@@ -2905,6 +2905,80 @@ mod gbuffer_gpu_contract_tests {
         canonical_surface_for_program(albedo, geometry_opacity, 0)
     }
 
+    fn full_openpbr_surface() -> GpuSurfaceParameters {
+        GpuSurfaceParameters {
+            base_color: [0.37, 0.22, 0.61, 1.0],
+            emission_color: [0.08, 0.12, 0.2, 1.0],
+            emission_luminance: 0.35,
+            base_metalness: 0.15,
+            specular_roughness: 0.32,
+            specular_weight: 0.82,
+            ambient_occlusion: 0.91,
+            base_weight: 0.86,
+            base_diffuse_roughness: 0.41,
+            specular_color: [0.91, 0.82, 0.73, 1.0],
+            specular_ior: 1.6,
+            geometry_opacity: 1.0,
+            transmission_weight: 0.18,
+            thickness: 0.7,
+            coat_weight: 0.34,
+            coat_roughness: 0.21,
+            coat_ior: 1.45,
+            coat_color: [0.96, 0.88, 0.78, 1.0],
+            coat_roughness_anisotropy: 0.37,
+            coat_darkening: 0.23,
+            anisotropy: 0.42,
+            anisotropy_rotation: 0.17,
+            fuzz_weight: 0.27,
+            fuzz_roughness: 0.63,
+            fuzz_color: [0.78, 0.84, 0.93, 1.0],
+            subsurface_weight: 0.22,
+            subsurface_color: [0.92, 0.48, 0.31, 1.0],
+            subsurface_radius: 0.74,
+            subsurface_radius_scale: [0.9, 0.62, 0.33, 1.0],
+            subsurface_scatter_anisotropy: -0.18,
+            index_of_refraction: 1.48,
+            transmission_dispersion_scale: 0.24,
+            transmission_color: [0.84, 0.93, 1.0, 1.0],
+            transmission_scatter: [0.12, 0.19, 0.24, 1.0],
+            thin_film_weight: 0.31,
+            thin_film_thickness: 0.42,
+            thin_film_ior: 1.38,
+            transmission_scatter_anisotropy: 0.16,
+            transmission_dispersion_abbe_number: 28.0,
+            ..GpuSurfaceParameters::default()
+        }
+    }
+
+    fn full_openpbr_surface_header() -> (GpuMaterialHeader, Vec<u32>) {
+        let surface = full_openpbr_surface();
+        let lobe_mask = LobeMask::EMISSION
+            .union(LobeMask::CLEARCOAT)
+            .union(LobeMask::SHEEN)
+            .union(LobeMask::SUBSURFACE)
+            .union(LobeMask::TRANSMISSION)
+            .union(LobeMask::ANISOTROPY)
+            .union(LobeMask::THIN_FILM);
+        let packed = SurfaceParameterBlock::from_full(&surface, lobe_mask).pack();
+        let mut heap = vec![0x7fc0_0000; 7];
+        let header = GpuMaterialHeader {
+            generation: 0x8123_4567,
+            revision: 0x9234_5678,
+            is_active: 1,
+            lobe_mask: lobe_mask.bits(),
+            parameter_offset: heap.len() as u32,
+            parameter_size: (packed.len() * 4) as u32,
+            execution_plan_index: 0,
+            execution_program_index: 0,
+            execution_package_index: 0,
+            execution_permutation_low: 0,
+            execution_permutation_high: 0,
+            ..GpuMaterialHeader::default()
+        };
+        heap.extend(packed);
+        (header, heap)
+    }
+
     fn canonical_npr_surface(
         albedo: [f32; 4],
         geometry_opacity: f32,
@@ -3119,7 +3193,11 @@ mod gbuffer_gpu_contract_tests {
             .queue()
             .write_buffer(headers, 0, cast_slice(&[initial_header; 4]));
         let parameters = runtime.device().create_buffer(&BufferDescriptor::new(
-            (core::mem::size_of::<u32>() * initial_heap.len().max(npr_heap.len())) as u64,
+            (core::mem::size_of::<u32>()
+                * initial_heap
+                    .len()
+                    .max(npr_heap.len())
+                    .max(7 + prism_render_material::SURFACE_MAX_WORDS)) as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         runtime
@@ -3233,7 +3311,10 @@ mod gbuffer_gpu_contract_tests {
                     headers_size_bytes: (4 * core::mem::size_of::<GpuMaterialHeader>()) as u64,
                     parameters: Some(parameters),
                     parameters_size_bytes: (core::mem::size_of::<u32>()
-                        * initial_heap.len().max(npr_heap.len()))
+                        * initial_heap
+                            .len()
+                            .max(npr_heap.len())
+                            .max(7 + prism_render_material::SURFACE_MAX_WORDS))
                         as u64,
                     texture_rows: Some(texture_rows),
                     texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES,
@@ -3706,6 +3787,158 @@ return RegisteredResponse(
         assert_eq!(
             response_words[15], 1.0,
             "sampled material response coverage"
+        );
+    }
+
+    #[test]
+    fn physical_gpu_full_openpbr_lobe_surface_matches_cpu_golden() {
+        let Some(f) = fixture() else {
+            return;
+        };
+        let queue = f.runtime.queue();
+        let target = f.target;
+        let (header, heap) = full_openpbr_surface_header();
+        let parameters = full_openpbr_surface();
+
+        // Slot one carries the full OpenPBR parameter block.  The compact
+        // producer planes are populated with the same authoritative values so
+        // this test exercises both packed decode and composite-time folding.
+        queue.write_buffer(
+            f.headers,
+            core::mem::size_of::<GpuMaterialHeader>() as u64,
+            bytemuck::bytes_of(&header),
+        );
+        queue.write_buffer(f.parameters, 0, cast_slice(&heap));
+
+        let write = |texture, bytes: &[u8]| {
+            queue.write_texture(
+                rhi::TextureWrite {
+                    texture,
+                    mip_level: 0,
+                    origin: [0, 0, 0],
+                    size: Extent3d::new_2d(1, 1),
+                },
+                bytes,
+                rhi::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes.len() as u32),
+                    rows_per_image: Some(1),
+                },
+            );
+        };
+        for texture in [
+            target.position_x_texture(),
+            target.position_y_texture(),
+            target.position_z_texture(),
+        ] {
+            write(texture, &0.0_f32.to_le_bytes());
+        }
+        write(
+            target.normal_texture(),
+            &half_rgba_bytes([0.0, 1.0, 0.0, 1.0]),
+        );
+        let srgb8 = |linear: f32| -> u8 {
+            let encoded = if linear <= 0.0031308 {
+                12.92 * linear
+            } else {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            };
+            (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        write(
+            target.albedo_texture(),
+            &[
+                srgb8(parameters.base_color[0]),
+                srgb8(parameters.base_color[1]),
+                srgb8(parameters.base_color[2]),
+                255,
+            ],
+        );
+        write(target.surface_id_texture(), &1_u32.to_le_bytes());
+        write(
+            target.surface_data_texture(),
+            &half_rgba_bytes([0.0, 0.0, 0.0, 1.0]),
+        );
+        write(
+            target.surface_material_a_texture(),
+            &half_rgba_bytes([
+                parameters.emission_color[0],
+                parameters.emission_color[1],
+                parameters.emission_color[2],
+                parameters.base_metalness,
+            ]),
+        );
+        write(
+            target.surface_material_b_texture(),
+            &half_rgba_bytes([
+                parameters.specular_roughness,
+                parameters.ambient_occlusion,
+                parameters.coat_weight,
+                0.0,
+            ]),
+        );
+        let coat_roughness = (parameters.coat_roughness.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let material_c = 127_u32
+            | (127_u32 << 8)
+            | (coat_roughness << 16)
+            | (3_u32 << 24);
+        write(
+            target.surface_material_c_texture(),
+            &material_c.to_le_bytes(),
+        );
+
+        let mut encoder = CommandEncoder::new();
+        encoder.push_compute_pass(None, composite_commands(f.pass));
+        queue.submit(&[encoder.finish()]);
+        assert!(
+            queue.wait_idle(),
+            "full OpenPBR composite dispatch completes"
+        );
+
+        let hdr = queue
+            .read_texture_rgba16f(target.texture(), WIDTH, HEIGHT)
+            .expect("full OpenPBR HDR readback must complete");
+        let response_bytes = queue
+            .read_buffer(f.pass.response_output, f.pass.response_output_size_bytes)
+            .expect("full OpenPBR ResponseOutput readback must complete");
+        let response_words = response_bytes
+            .chunks_exact(core::mem::size_of::<f32>())
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("response word")))
+            .collect::<Vec<_>>();
+        let frame = ShadingFrame {
+            normal: [0.0, 1.0, 0.0],
+            view: [0.0, 1.0, 0.0],
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 0.0, 1.0],
+        };
+        let expected = evaluate_principled_direct(
+            surface_sample_from_parameters(&parameters),
+            frame,
+            DirectLightSample {
+                direction: [0.0, 1.0, 0.0],
+                illuminance: [4.0, 2.0, 1.0],
+                visibility: 1.0,
+            },
+        );
+        for channel in 0..3 {
+            assert!(
+                (hdr[0][channel] - expected[channel]).abs() <= 0.004,
+                "full OpenPBR HDR channel {channel}: GPU {} != CPU {}",
+                hdr[0][channel],
+                expected[channel]
+            );
+            assert!(
+                (response_words[channel] - expected[channel]).abs() <= 0.004,
+                "full OpenPBR response channel {channel}: GPU {} != CPU {}",
+                response_words[channel],
+                expected[channel]
+            );
+        }
+        assert_eq!(hdr[0][3], 1.0, "full OpenPBR HDR coverage");
+        assert_eq!(response_words[15], 1.0, "full OpenPBR response coverage");
+        assert!(
+            hdr[0][0].is_finite() && hdr[0][1].is_finite() && hdr[0][2].is_finite(),
+            "full OpenPBR response must remain finite"
         );
     }
 
@@ -4947,6 +5180,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         assert!(normals.iter().all(|pixel| *pixel == [0.0; 4]) && hdr.iter().all(|pixel| *pixel == [0.0; 4]),
             "empty GBuffer must clear normal/coverage to zero and reject valid surface 0: normal={:?}, HDR={:?}", normals[0], hdr[0]);
     }
+
+    #[path = "lighting_gpu_reference_pt_parity_tests.rs"]
+    mod reference_pt_parity_tests;
 }
 
 /// The GPU objects used by one lighting execution bundle.
