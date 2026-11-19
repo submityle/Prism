@@ -819,6 +819,8 @@ fn native_lobe_mask_is_supported(response_kind: u32, lobe_mask: u32) -> bool {
         supported = PRISM_LOBE_EMISSION
             | PRISM_LOBE_CLEARCOAT
             | PRISM_LOBE_ANISOTROPY
+            | PRISM_LOBE_SHEEN
+            | PRISM_LOBE_SUBSURFACE
             | PRISM_LOBE_TRANSMISSION
             | PRISM_LOBE_THIN_FILM
             | PRISM_LOBE_GLINT;

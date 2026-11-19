@@ -3744,6 +3744,8 @@ mod tests {
             "header.sampler_offset != header.texture_offset",
             "header.sampler_count != header.texture_count",
             "supported = PRISM_LOBE_EMISSION | PRISM_LOBE_NPR_FACE",
+            "| PRISM_LOBE_SHEEN",
+            "| PRISM_LOBE_SUBSURFACE",
         ] {
             assert!(
                 source.contains(required),
