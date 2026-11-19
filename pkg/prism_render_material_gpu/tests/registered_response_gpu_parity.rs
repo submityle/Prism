@@ -25,6 +25,7 @@ use prism_render_architecture::{
 };
 use prism_render_material::{response_source::RESPONSE_FUNCTION_ABI, CompiledEntry};
 use std::borrow::Cow;
+use std::mem::size_of;
 use std::sync::mpsc;
 use wgpu::{
     util::DeviceExt, Adapter, AdapterInfo, BackendOptions, Backends, BindGroupDescriptor,
@@ -385,7 +386,7 @@ fn registered_response_gpu_matches_cpu_and_fails_closed() {
         contents: bytemuck::cast_slice(&input_cases),
         usage: BufferUsages::STORAGE,
     });
-    let output_bytes = (input_cases.len() * OUTPUT_WORDS * std::mem::size_of::<f32>()) as u64;
+    let output_bytes = (input_cases.len() * OUTPUT_WORDS * size_of::<f32>()) as u64;
     let output = device.create_buffer(&BufferDescriptor {
         label: Some("registered response parity output"),
         size: output_bytes,
@@ -430,7 +431,7 @@ fn registered_response_gpu_matches_cpu_and_fails_closed() {
 
     let bytes = map_readback(&device, &readback, output_bytes);
     let gpu: Vec<f32> = bytes
-        .chunks_exact(std::mem::size_of::<f32>())
+        .chunks_exact(size_of::<f32>())
         .map(|word| f32::from_le_bytes(word.try_into().expect("f32 word")))
         .collect();
     assert_eq!(gpu.len(), input_cases.len() * OUTPUT_WORDS);
