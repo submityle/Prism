@@ -2312,13 +2312,16 @@ impl LightingTraceGpu {
                 {
                     return Err(TraceGpuError::StorageBindingLimit);
                 }
-                let evaluation_buffer = ensure_resident_buffer(
+                let evaluation_buffer = ensure_resident_buffer_with_usages(
                     &*self.device,
                     &mut self.evaluations,
                     &mut self.retired_buffers,
                     &mut self.allocations,
                     evaluation_bytes.max(16),
                     limit,
+                    rhi::BufferUsages::STORAGE
+                        | rhi::BufferUsages::COPY_DST
+                        | rhi::BufferUsages::COPY_SRC,
                 );
                 let config_buffer = ensure_resident_buffer_with_usages(
                     &*self.device,
@@ -3752,6 +3755,48 @@ mod tests {
                 "missing evaluator hardening: {required}"
             );
         }
+        for required in [
+            "TEXTURE_SEMANTIC_TRANSMISSION_WEIGHT",
+            "TEXTURE_SEMANTIC_TRANSMISSION_COLOR",
+            "TEXTURE_SEMANTIC_TRANSMISSION_SCATTER",
+            "TEXTURE_SEMANTIC_TRANSMISSION_SCATTER_ANISOTROPY",
+            "TEXTURE_SEMANTIC_TRANSMISSION_DISPERSION_SCALE",
+            "TEXTURE_SEMANTIC_TRANSMISSION_DISPERSION_ABBE_NUMBER",
+            "TEXTURE_SEMANTIC_FUZZ_WEIGHT",
+            "TEXTURE_SEMANTIC_FUZZ_ROUGHNESS",
+            "TEXTURE_SEMANTIC_FUZZ_COLOR",
+            "TEXTURE_SEMANTIC_SUBSURFACE_WEIGHT",
+            "TEXTURE_SEMANTIC_SUBSURFACE_COLOR",
+            "TEXTURE_SEMANTIC_SUBSURFACE_RADIUS",
+            "TEXTURE_SEMANTIC_SUBSURFACE_RADIUS_SCALE",
+            "TEXTURE_SEMANTIC_SUBSURFACE_SCATTER_ANISOTROPY",
+            "TEXTURE_SEMANTIC_THIN_FILM_WEIGHT",
+            "TEXTURE_SEMANTIC_THIN_FILM_THICKNESS",
+            "TEXTURE_SEMANTIC_THIN_FILM_IOR",
+            "TEXTURE_SEMANTIC_THICKNESS",
+            "TEXTURE_SEMANTIC_BASE_WEIGHT",
+            "TEXTURE_SEMANTIC_BASE_DIFFUSE_ROUGHNESS",
+            "TEXTURE_SEMANTIC_SPECULAR_WEIGHT",
+            "TEXTURE_SEMANTIC_SPECULAR_COLOR",
+            "TEXTURE_SEMANTIC_SPECULAR_IOR",
+            "TEXTURE_SEMANTIC_ANISOTROPY",
+            "TEXTURE_SEMANTIC_ANISOTROPY_ROTATION",
+            "TEXTURE_SEMANTIC_COAT_IOR",
+            "TEXTURE_SEMANTIC_COAT_COLOR",
+            "TEXTURE_SEMANTIC_COAT_ROUGHNESS_ANISOTROPY",
+            "TEXTURE_SEMANTIC_COAT_DARKENING",
+            "TEXTURE_SEMANTIC_EMISSION_LUMINANCE",
+            "surface.transmission = sampled.transmission_weight",
+            "surface.sheen = sampled.fuzz_weight",
+            "surface.subsurface = sampled.subsurface_weight",
+            "surface.iridescence = sampled.thin_film_weight",
+            "surface.emissive = sampled.emissive * sampled.emission_luminance",
+        ] {
+            assert!(
+                source.contains(required),
+                "missing GI parameter-texture consumer: {required}"
+            );
+        }
     }
 
     #[test]
@@ -4114,6 +4159,142 @@ mod tests {
         assert!(sampled.has_normal_map && sampled.has_clearcoat_normal);
         assert!((sampled.clearcoat - 0.3).abs() < 1.0e-6);
         assert!((sampled.clearcoat_roughness - 0.2).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn native_material_evaluator_cpu_oracle_folds_openpbr_parameter_texture_semantics() {
+        use prism_render_shading::{
+            fold_material_texel, sampled_material_defaults, MaterialModulationParams,
+        };
+
+        // These appended values are the frozen material texture ABI.  The shading crate
+        // intentionally does not re-export them from its root, so keep this test local.
+        const SEMANTIC_TRANSMISSION_WEIGHT: u32 = 12;
+        const SEMANTIC_TRANSMISSION_COLOR: u32 = 13;
+        const SEMANTIC_TRANSMISSION_SCATTER: u32 = 14;
+        const SEMANTIC_TRANSMISSION_SCATTER_ANISOTROPY: u32 = 15;
+        const SEMANTIC_TRANSMISSION_DISPERSION_SCALE: u32 = 16;
+        const SEMANTIC_TRANSMISSION_DISPERSION_ABBE_NUMBER: u32 = 17;
+        const SEMANTIC_FUZZ_WEIGHT: u32 = 18;
+        const SEMANTIC_FUZZ_ROUGHNESS: u32 = 19;
+        const SEMANTIC_FUZZ_COLOR: u32 = 20;
+        const SEMANTIC_SUBSURFACE_WEIGHT: u32 = 21;
+        const SEMANTIC_SUBSURFACE_COLOR: u32 = 22;
+        const SEMANTIC_SUBSURFACE_RADIUS: u32 = 23;
+        const SEMANTIC_SUBSURFACE_RADIUS_SCALE: u32 = 24;
+        const SEMANTIC_SUBSURFACE_SCATTER_ANISOTROPY: u32 = 25;
+        const SEMANTIC_THIN_FILM_WEIGHT: u32 = 26;
+        const SEMANTIC_THIN_FILM_THICKNESS: u32 = 27;
+        const SEMANTIC_THIN_FILM_IOR: u32 = 28;
+        const SEMANTIC_THICKNESS: u32 = 29;
+        const SEMANTIC_BASE_WEIGHT: u32 = 30;
+        const SEMANTIC_BASE_DIFFUSE_ROUGHNESS: u32 = 31;
+        const SEMANTIC_SPECULAR_WEIGHT: u32 = 32;
+        const SEMANTIC_SPECULAR_COLOR: u32 = 33;
+        const SEMANTIC_SPECULAR_IOR: u32 = 34;
+        const SEMANTIC_ANISOTROPY: u32 = 35;
+        const SEMANTIC_ANISOTROPY_ROTATION: u32 = 36;
+        const SEMANTIC_COAT_IOR: u32 = 37;
+        const SEMANTIC_COAT_COLOR: u32 = 38;
+        const SEMANTIC_COAT_ROUGHNESS_ANISOTROPY: u32 = 39;
+        const SEMANTIC_COAT_DARKENING: u32 = 40;
+        const SEMANTIC_EMISSION_LUMINANCE: u32 = 41;
+
+        let parameters = MaterialModulationParams {
+            emission_luminance: 2.0,
+            base_weight: 0.8,
+            base_diffuse_roughness: 0.7,
+            specular_weight: 0.9,
+            specular_color: [0.8, 0.7, 0.6],
+            specular_ior: 1.5,
+            coat_ior: 1.6,
+            coat_color: [0.9, 0.8, 0.7],
+            coat_roughness_anisotropy: 0.7,
+            coat_darkening: 0.8,
+            anisotropy: 0.6,
+            anisotropy_rotation: 0.4,
+            fuzz_weight: 0.9,
+            fuzz_roughness: 0.8,
+            fuzz_color: [0.7, 0.6, 0.5],
+            subsurface_weight: 0.7,
+            subsurface_color: [0.8, 0.6, 0.4],
+            subsurface_radius: 0.9,
+            subsurface_radius_scale: [0.9, 0.8, 0.7],
+            subsurface_scatter_anisotropy: 0.3,
+            transmission_weight: 0.8,
+            thickness: 0.6,
+            index_of_refraction: 1.5,
+            transmission_dispersion_scale: 0.4,
+            transmission_color: [0.8, 0.7, 0.6],
+            transmission_scatter: [0.6, 0.5, 0.4],
+            transmission_scatter_anisotropy: 0.2,
+            transmission_dispersion_abbe_number: 20.0,
+            thin_film_weight: 0.5,
+            thin_film_thickness: 0.3,
+            thin_film_ior: 1.4,
+            ..MaterialModulationParams::default()
+        };
+        let mut sampled = sampled_material_defaults(&parameters);
+        let normal_scale = parameters.normal_scale;
+        for (semantic, texel) in [
+            (SEMANTIC_TRANSMISSION_WEIGHT, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_TRANSMISSION_COLOR, [0.5, 0.75, 1.0, 1.0]),
+            (SEMANTIC_TRANSMISSION_SCATTER, [0.75, 0.5, 0.25, 1.0]),
+            (
+                SEMANTIC_TRANSMISSION_SCATTER_ANISOTROPY,
+                [0.75, 1.0, 1.0, 1.0],
+            ),
+            (SEMANTIC_TRANSMISSION_DISPERSION_SCALE, [0.5, 1.0, 1.0, 1.0]),
+            (
+                SEMANTIC_TRANSMISSION_DISPERSION_ABBE_NUMBER,
+                [0.5, 1.0, 1.0, 1.0],
+            ),
+            (SEMANTIC_FUZZ_WEIGHT, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_FUZZ_ROUGHNESS, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_FUZZ_COLOR, [0.5, 0.75, 1.0, 1.0]),
+            (SEMANTIC_SUBSURFACE_WEIGHT, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_SUBSURFACE_COLOR, [0.5, 0.75, 1.0, 1.0]),
+            (SEMANTIC_SUBSURFACE_RADIUS, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_SUBSURFACE_RADIUS_SCALE, [0.5, 0.75, 1.0, 1.0]),
+            (
+                SEMANTIC_SUBSURFACE_SCATTER_ANISOTROPY,
+                [0.75, 1.0, 1.0, 1.0],
+            ),
+            (SEMANTIC_THIN_FILM_WEIGHT, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_THIN_FILM_THICKNESS, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_THIN_FILM_IOR, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_THICKNESS, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_BASE_WEIGHT, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_BASE_DIFFUSE_ROUGHNESS, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_SPECULAR_WEIGHT, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_SPECULAR_COLOR, [0.5, 0.75, 1.0, 1.0]),
+            (SEMANTIC_SPECULAR_IOR, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_ANISOTROPY, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_ANISOTROPY_ROTATION, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_COAT_IOR, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_COAT_COLOR, [0.5, 0.75, 1.0, 1.0]),
+            (SEMANTIC_COAT_ROUGHNESS_ANISOTROPY, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_COAT_DARKENING, [0.5, 1.0, 1.0, 1.0]),
+            (SEMANTIC_EMISSION_LUMINANCE, [0.5, 1.0, 1.0, 1.0]),
+        ] {
+            sampled = fold_material_texel(semantic, texel, normal_scale, sampled);
+        }
+
+        let srgb = |value: f32| prism_render_shading::srgb_channel_to_linear(value);
+        assert!((sampled.transmission_weight - 0.4).abs() < 1.0e-6);
+        assert!((sampled.transmission_color[0] - 0.8 * srgb(0.5)).abs() < 1.0e-6);
+        assert!((sampled.transmission_scatter[1] - 0.5 * 0.5).abs() < 1.0e-6);
+        assert!((sampled.transmission_scatter_anisotropy - 0.1).abs() < 1.0e-6);
+        assert!((sampled.fuzz_weight - 0.45).abs() < 1.0e-6);
+        assert!((sampled.subsurface_weight - 0.35).abs() < 1.0e-6);
+        assert!((sampled.thin_film_weight - 0.25).abs() < 1.0e-6);
+        assert!((sampled.base_weight - 0.4).abs() < 1.0e-6);
+        assert!((sampled.specular_weight - 0.45).abs() < 1.0e-6);
+        assert!((sampled.specular_ior - 0.75).abs() < 1.0e-6);
+        assert!((sampled.anisotropy - 0.3).abs() < 1.0e-6);
+        assert!((sampled.coat_ior - 0.8).abs() < 1.0e-6);
+        assert!((sampled.coat_darkening - 0.4).abs() < 1.0e-6);
+        assert!((sampled.emission_luminance - 1.0).abs() < 1.0e-6);
     }
 
     fn assert_layout_bindings(
@@ -4766,7 +4947,7 @@ mod tests {
             recorder.rays.id,
             recorder.rays.size_bytes,
         );
-        let mut hit_buffer = import(&mut graph, "evaluator-hits", hits, HIT_WORDS as u64 * 4);
+        let hit_buffer = import(&mut graph, "evaluator-hits", hits, HIT_WORDS as u64 * 4);
         let header_buffer = import(
             &mut graph,
             "evaluator-headers",
@@ -4814,6 +4995,8 @@ mod tests {
             evaluation_output.size_bytes,
         );
         let trace_recorder = recorder.clone();
+        let trace_hit_output = std::rc::Rc::new(std::cell::Cell::new(None));
+        let trace_hit_output_for_setup = std::rc::Rc::clone(&trace_hit_output);
         let trace_pass = graph
             .try_add_pass_with_dependencies(
                 "evaluator-trace",
@@ -4825,11 +5008,15 @@ mod tests {
                     builder.read_storage_buffer(triangles);
                     builder.read_storage_buffer(attributes);
                     builder.read_storage_buffer(ray_buffer);
-                    hit_buffer = builder.write_storage_buffer(hit_buffer);
+                    trace_hit_output_for_setup
+                        .set(Some(builder.write_storage_buffer(hit_buffer)));
                     move |context| trace_recorder.record_graph(context)
                 },
             )
             .expect("trace pass fits evaluator graph");
+        let hit_buffer = trace_hit_output
+            .get()
+            .expect("trace pass must publish the written hit version");
         let evaluator_recorder = recorder;
         graph
             .try_add_pass_with_dependencies(
@@ -4854,7 +5041,10 @@ mod tests {
             .expect("evaluator pass fits evaluator graph");
         let recorded = graph.execute(device.as_ref(), &queue).unwrap();
         let bytes = queue
-            .read_buffer(evaluation_output.id, evaluation_output.size_bytes)
+            .read_buffer(
+                evaluation_output.id,
+                core::mem::size_of::<NativeGiMaterialEvaluationRecord>() as u64,
+            )
             .expect("evaluator result readback must complete");
         let result = bytemuck::pod_read_unaligned::<NativeGiMaterialEvaluationRecord>(&bytes);
         result
