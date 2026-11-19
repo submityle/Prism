@@ -1311,3 +1311,21 @@ sample admission；但 `material_gpu_performance_evidence_gate -- --ignored` 仍
 
 因此，MaskBlend 当前状态为“execution contract 和一个真实 Metal 生产消费切片已完成”，不改变材质
 重构整体仍未完成的结论。
+
+## 8.10 2026-11-19 当前 checkout 增量（HEAD `329f7fbd71`）
+
+- 动态通道 GPU parity 已补齐测试装配器缺失的 `DISSOLVE_QUANTIZE_LIMIT` 常量，并在真实 Apple
+  M2/Metal 上通过 `dynamic_channels_match_on_device`（**1 passed / 0 failed**）。动态 dissolve
+  边界测试也已通过（**4 passed / 0 failed**）。这证明动态通道/极端坐标的 CPU/WESL 数值一致性，
+  不等于默认主帧完整动态材质 parity。
+- registered response 新增真实物理 GPU dispatch/readback 对拍：两个已注册 permutation 与独立
+  CPU oracle 一致；未知 program、越界 permutation 和非零高位 permutation 保持 quiet-NaN
+  fail-closed。Apple M2/Metal 定向测试共 **4 passed / 0 failed**（含 3 个 source/link contract
+  测试）。这关闭了 registered link 的独立 GPU parity 缺口，但不等于默认 Native 主帧已经消费
+  完整 registered response。
+- 本次增量提交为 `329f7fbd71`（`test(material): verify dynamic and registered GPU parity`）。
+
+当前总裁决仍为：原理化分层核心和 path-traced reference 基础已实现，材质重构仍是“局部完成、
+整体未完成”。默认 Native 全帧 CPU golden parity、GI evaluator 完整材质硬件 parity、
+realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整 MaterialX/editor 闭环和性能
+预算门禁仍未完成。

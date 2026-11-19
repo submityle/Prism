@@ -2082,3 +2082,16 @@ render-world 手工写入 material row、execution table 或 execution binding�
 本节确认 MaskBlend 的 execution 合约和一个真实 Metal 生产消费切片已闭合；registered 完整消费、完整
 channel/domain/texture/VT 组合、默认主帧全帧 golden parity、GI 硬件 parity、realtime↔path-traced
 图像 parity、跨 backend/adapter 和性能预算 gate 仍未完成。
+
+## 18.11 2026-11-19 当前材质重构增量（HEAD `329f7fbd71`）
+
+- 动态通道的 CPU/WESL quantization 和真实 Metal parity 已闭合；`dynamic_channels_match_on_device`
+  为 **1 passed / 0 failed**，dissolve 边界门禁为 **4 passed / 0 failed**。
+- registered response 已有独立真实 GPU dispatch/readback 对拍：两个已注册 permutation 与 CPU
+  oracle 一致，未知 program、越界 permutation 和非零高位 permutation 均保持 quiet-NaN
+  fail-closed；Apple M2/Metal 定向测试共 **4 passed / 0 failed**。
+- 这两项是独立 response/动态契约门禁，不是默认 Native 全帧验收。原理化分层核心和
+  path-traced reference 基础仍属于已实现的正确性基础；剩余工作是把所有组合接入默认生产主帧并
+  完成 GPU↔reference 图像级对拍、GI 全组合、跨 backend/adapter 和性能预算门禁。
+
+本节仍不改变“材质重构局部完成、整体未完成”的裁决。
