@@ -5085,6 +5085,537 @@ mod tests {
     }
 
     #[test]
+    fn hardware_material_evaluator_openpbr_semantics_match_cpu_golden() {
+        let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
+            Ok(pair) => pair,
+            Err(HardwareDeviceError::NoAdapter) => {
+                assert!(
+                    !require_hardware_gpu(),
+                    "PRISM_REQUIRE_GPU=1 but no physical adapter was found"
+                );
+                eprintln!("SKIPPED OpenPBR evaluator semantic parity: no adapter");
+                return;
+            }
+            Err(HardwareDeviceError::NonHardware(evidence)) => {
+                assert!(
+                    !require_hardware_gpu(),
+                    "PRISM_REQUIRE_GPU=1 requires physical GPU: {evidence}"
+                );
+                eprintln!("SKIPPED OpenPBR evaluator semantic parity: {evidence}");
+                return;
+            }
+            Err(HardwareDeviceError::Device(error)) => {
+                panic!("hardware GPU device creation failed: {error}")
+            }
+        };
+        let device = Arc::new(device);
+        let trace_device: Arc<dyn RenderDevice + Send + Sync> = device.clone();
+
+        // Each registered variant exposes one semantic group through the real
+        // evaluator output. This keeps the GPU probe independent of BRDF math:
+        // the CPU golden is the authored material plus the documented unit
+        // conversion for thin-film thickness.
+        let response_bodies = vec![
+            "return RegisteredResponse(vec3<f32>(surface.sample.transmission, surface.sample.thickness, surface.sample.index_of_refraction), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(surface.sample.transmission_color, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(surface.sample.transmission_scatter, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(vec3<f32>(surface.sample.transmission_scatter_anisotropy, surface.sample.dispersion, surface.sample.transmission_dispersion_abbe_number), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(vec3<f32>(surface.sample.sheen, surface.sample.fuzz_roughness, 0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(surface.sample.fuzz_color, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(vec3<f32>(surface.sample.subsurface, surface.sample.subsurface_radius, surface.sample.scatter_anisotropy), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(surface.sample.subsurface_color, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(surface.sample.subsurface_radius_scale, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(vec3<f32>(surface.sample.iridescence, surface.sample.iridescence_thickness_nm, surface.sample.iridescence_ior), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(vec3<f32>(surface.sample.clearcoat, surface.sample.clearcoat_roughness, surface.sample.coat_ior), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(surface.sample.coat_color, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(vec3<f32>(surface.sample.coat_roughness_anisotropy, surface.sample.coat_darkening, 0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(surface.sample.emissive, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+        ];
+        let variant_count = response_bodies.len() as u32;
+        let response_link =
+            prism_render_material::response_source::linked_registered_response_wgsl(&[
+                prism_render_material::response_source::RegisteredResponseSource::new(
+                    23,
+                    response_bodies,
+                ),
+            ]);
+
+        let mut surface = prism_render_material::GpuSurfaceParameters::default();
+        surface.emission_color = [0.21, 0.42, 0.63, 1.0];
+        surface.emission_luminance = 3.5;
+        surface.base_weight = 0.73;
+        surface.base_diffuse_roughness = 0.27;
+        surface.specular_weight = 0.81;
+        surface.specular_color = [0.91, 0.83, 0.77, 1.0];
+        surface.specular_ior = 1.47;
+        surface.transmission_weight = 0.64;
+        surface.thickness = 0.38;
+        surface.index_of_refraction = 1.52;
+        surface.transmission_dispersion_scale = 0.29;
+        surface.transmission_color = [0.23, 0.47, 0.71, 1.0];
+        surface.transmission_scatter = [0.17, 0.31, 0.53, 1.0];
+        surface.transmission_scatter_anisotropy = 0.22;
+        surface.transmission_dispersion_abbe_number = 27.0;
+        surface.fuzz_weight = 0.36;
+        surface.fuzz_roughness = 0.58;
+        surface.fuzz_color = [0.66, 0.44, 0.28, 1.0];
+        surface.subsurface_weight = 0.49;
+        surface.subsurface_color = [0.72, 0.38, 0.24, 1.0];
+        surface.subsurface_radius = 0.83;
+        surface.subsurface_radius_scale = [0.91, 0.57, 0.33, 1.0];
+        surface.subsurface_scatter_anisotropy = -0.18;
+        surface.thin_film_weight = 0.61;
+        surface.thin_film_thickness = 0.42;
+        surface.thin_film_ior = 1.38;
+        surface.coat_weight = 0.55;
+        surface.coat_roughness = 0.19;
+        surface.coat_ior = 1.61;
+        surface.coat_color = [0.88, 0.73, 0.51, 1.0];
+        surface.coat_roughness_anisotropy = 0.34;
+        surface.coat_darkening = 0.76;
+        surface.anisotropy = 0.31;
+        surface.anisotropy_rotation = 0.22;
+
+        let closure_mask = (1 << prism_render_material::ClosureKind::Emission as u32)
+            | (1 << prism_render_material::ClosureKind::ClearCoat as u32)
+            | (1 << prism_render_material::ClosureKind::Sheen as u32)
+            | (1 << prism_render_material::ClosureKind::Subsurface as u32)
+            | (1 << prism_render_material::ClosureKind::Transmission as u32);
+        let expected = [
+            [
+                surface.transmission_weight,
+                surface.thickness,
+                surface.index_of_refraction,
+            ],
+            [
+                surface.transmission_color[0],
+                surface.transmission_color[1],
+                surface.transmission_color[2],
+            ],
+            [
+                surface.transmission_scatter[0],
+                surface.transmission_scatter[1],
+                surface.transmission_scatter[2],
+            ],
+            [
+                surface.transmission_scatter_anisotropy,
+                surface.transmission_dispersion_scale,
+                surface.transmission_dispersion_abbe_number,
+            ],
+            [surface.fuzz_weight, surface.fuzz_roughness, 0.0],
+            [
+                surface.fuzz_color[0],
+                surface.fuzz_color[1],
+                surface.fuzz_color[2],
+            ],
+            [
+                surface.subsurface_weight,
+                surface.subsurface_radius,
+                surface.subsurface_scatter_anisotropy,
+            ],
+            [
+                surface.subsurface_color[0],
+                surface.subsurface_color[1],
+                surface.subsurface_color[2],
+            ],
+            [
+                surface.subsurface_radius_scale[0],
+                surface.subsurface_radius_scale[1],
+                surface.subsurface_radius_scale[2],
+            ],
+            [
+                surface.thin_film_weight,
+                surface.thin_film_thickness * 1000.0,
+                surface.thin_film_ior,
+            ],
+            [
+                surface.coat_weight,
+                surface.coat_roughness,
+                surface.coat_ior,
+            ],
+            [
+                surface.coat_color[0],
+                surface.coat_color[1],
+                surface.coat_color[2],
+            ],
+            [
+                surface.coat_roughness_anisotropy,
+                surface.coat_darkening,
+                0.0,
+            ],
+            [
+                surface.emission_color[0] * surface.emission_luminance,
+                surface.emission_color[1] * surface.emission_luminance,
+                surface.emission_color[2] * surface.emission_luminance,
+            ],
+        ];
+
+        let mut materials = Vec::with_capacity(expected.len());
+        let mut packed_parameters = Vec::new();
+        let mut headers = Vec::with_capacity(expected.len());
+        let mut parameter_offset = 0u32;
+        for (index, _) in expected.iter().enumerate() {
+            let mut material = prism_render_material::fallback_material_record(
+                prism_render_architecture::abi::GenerationalHandle::new(
+                    index as u32,
+                    7 + index as u32,
+                ),
+                11,
+            );
+            material.surface = surface;
+            material.closure_mask = closure_mask;
+            let packed = material.packed_parameters().pack();
+            let mut header = material.header(parameter_offset, 0, 23);
+            header.execution_plan_index = index as u32;
+            header.execution_program_index = index as u32;
+            header.execution_package_index = 0;
+            header.execution_permutation_low = index as u32;
+            header.execution_permutation_high = 0;
+            packed_parameters.extend_from_slice(&packed);
+            parameter_offset += packed.len() as u32;
+            headers.push(header);
+            materials.push(material);
+        }
+        assert_eq!(
+            materials[0].lobe_mask(),
+            prism_render_material::LobeMask::KHR_REGION
+        );
+
+        let triangles: Vec<_> = (0..expected.len())
+            .map(|index| {
+                let x = index as f32 * 3.0;
+                Triangle::new(
+                    [x - 0.8, -0.8, -1.0],
+                    [x + 0.8, -0.8, -1.0],
+                    [x, 0.8, -1.0],
+                    100 + index as u32,
+                )
+            })
+            .collect();
+        let bvh = Bvh::build(&triangles);
+        let packed = GpuBvhBuffers::from_bvh(&bvh);
+        let attributes: Vec<_> = packed
+            .primitives()
+            .iter()
+            .map(|triangle| {
+                let index = (triangle.primitive - 100) as usize;
+                RayHitAttributeRecord::new(
+                    prism_render_architecture::ray_scene::RayHitIdentity::new(
+                        1,
+                        triangle.primitive,
+                        7 + index as u32,
+                    )
+                    .with_material_proof(
+                        index as u32,
+                        11,
+                        23,
+                        [index as u32, index as u32, 0, index as u32, 0],
+                    ),
+                    [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                    [[0.0, 0.0, 1.0]; 3],
+                )
+            })
+            .collect();
+        let packed = packed
+            .with_hit_attributes(attributes)
+            .expect("semantic probe attributes match packed triangles");
+        let scene = PackedTraceScene::from(&packed);
+        let rays: Vec<_> = (0..expected.len())
+            .map(|index| TraceRay {
+                origin: [index as f32 * 3.0, 0.0, 0.0],
+                t_min: 0.001,
+                direction: [0.0, 0.0, -1.0],
+                t_max: 10.0,
+                direction_pdf: 1.0,
+                selection_u01: 0.5,
+            })
+            .collect();
+
+        let headers_buffer = device.create_buffer(&BufferDescriptor::new(
+            (headers.len() * core::mem::size_of::<prism_render_material::GpuMaterialHeader>())
+                as u64,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        ));
+        let parameters_buffer = device.create_buffer(&BufferDescriptor::new(
+            (packed_parameters.len() * 4) as u64,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        ));
+        let texture_rows_buffer = device.create_buffer(&BufferDescriptor::new(
+            core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        ));
+        let plans_buffer = device.create_buffer(&BufferDescriptor::new(
+            (expected.len() * EXECUTION_PLAN_ROW_WORDS * 4) as u64,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        ));
+        let programs_buffer = device.create_buffer(&BufferDescriptor::new(
+            (expected.len() * EXECUTION_PROGRAM_ROW_WORDS * 4) as u64,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        ));
+        let lobe_sample_budget = device.create_buffer(&BufferDescriptor::new(
+            32,
+            BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        ));
+        queue.write_buffer(headers_buffer, 0, bytemuck::cast_slice(&headers));
+        queue.write_buffer(
+            parameters_buffer,
+            0,
+            bytemuck::cast_slice(&packed_parameters),
+        );
+        queue.write_buffer(texture_rows_buffer, 0, bytemuck::cast_slice(&[0u32; 8]));
+        queue.write_buffer(lobe_sample_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
+
+        let evaluator = NativeGiMaterialEvaluatorInput {
+            config: NativeGiMaterialEvaluatorConfig {
+                abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
+                material_epoch_low: 23,
+                material_epoch_high: 0,
+                execution_table_version: 1,
+                vt_generation_low: 0,
+                vt_generation_high: 0,
+                material_header_count: headers.len() as u32,
+                parameter_word_count: packed_parameters.len() as u32,
+                texture_row_count: 1,
+                execution_plan_count: expected.len() as u32,
+                execution_program_count: expected.len() as u32,
+                texture_slot_count: 0,
+                vt_page_table_word_count: 0,
+                flags: 0,
+                _padding: [0; 2],
+            },
+            material_headers: TraceGraphBuffer {
+                id: headers_buffer,
+                size_bytes: (headers.len()
+                    * core::mem::size_of::<prism_render_material::GpuMaterialHeader>())
+                    as u64,
+            },
+            material_parameters: TraceGraphBuffer {
+                id: parameters_buffer,
+                size_bytes: (packed_parameters.len() * 4) as u64,
+            },
+            material_texture_rows: TraceGraphBuffer {
+                id: texture_rows_buffer,
+                size_bytes: core::mem::size_of::<prism_render_material::GpuMaterialTexture>()
+                    as u64,
+            },
+            execution_plans: TraceGraphBuffer {
+                id: plans_buffer,
+                size_bytes: (expected.len() * EXECUTION_PLAN_ROW_WORDS * 4) as u64,
+            },
+            execution_programs: TraceGraphBuffer {
+                id: programs_buffer,
+                size_bytes: (expected.len() * EXECUTION_PROGRAM_ROW_WORDS * 4) as u64,
+            },
+            execution_plan_rows: Arc::new(
+                (0..expected.len())
+                    .map(|index| [index as u32, u32::MAX, 1, 0, 0, 0, 0, 0])
+                    .collect(),
+            ),
+            execution_program_rows: Arc::new(
+                (0..expected.len())
+                    .map(|_| [3, 0, variant_count, 0, 23])
+                    .collect(),
+            ),
+            registered_response_wgsl: Arc::<str>::from(response_link),
+            vt: None,
+            direct_textures: None,
+            lobe_sample_budget: Some(TraceGraphBuffer {
+                id: lobe_sample_budget,
+                size_bytes: 32,
+            }),
+        };
+
+        let hits = device.create_buffer(&BufferDescriptor::new(
+            rays.len() as u64 * HIT_WORDS as u64 * 4,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        ));
+        let mut pass = LightingTraceGpu::new(trace_device);
+        let recorder = pass
+            .prepare_graph_with_material_evaluator(
+                &queue,
+                &BorrowedPackedTraceScene::from(&scene),
+                &rays,
+                hits,
+                rays.len() as u64 * HIT_WORDS as u64 * 4,
+                None,
+                Some(evaluator),
+            )
+            .expect("OpenPBR semantic evaluator fixture is admitted");
+        let evaluation_output = recorder
+            .material_evaluations
+            .expect("semantic evaluator output is present");
+        let mut graph = RenderGraph::new(rhi::Extent3d::new_2d(1, 1));
+        let import = |graph: &mut RenderGraph, name: &str, id, size| {
+            graph.import_buffer(
+                name,
+                BufferDesc::new(size, BufferUsages::STORAGE),
+                ImportedBuffer {
+                    buffer: id,
+                    entry_state: BufferState::initial(),
+                },
+            )
+        };
+        let nodes = import(
+            &mut graph,
+            "openpbr-nodes",
+            recorder.nodes.id,
+            recorder.nodes.size_bytes,
+        );
+        let triangles = import(
+            &mut graph,
+            "openpbr-triangles",
+            recorder.triangles.id,
+            recorder.triangles.size_bytes,
+        );
+        let attributes = import(
+            &mut graph,
+            "openpbr-attributes",
+            recorder.attributes.id,
+            recorder.attributes.size_bytes,
+        );
+        let ray_buffer = import(
+            &mut graph,
+            "openpbr-rays",
+            recorder.rays.id,
+            recorder.rays.size_bytes,
+        );
+        let hit_buffer = import(
+            &mut graph,
+            "openpbr-hits",
+            hits,
+            rays.len() as u64 * HIT_WORDS as u64 * 4,
+        );
+        let header_buffer = import(
+            &mut graph,
+            "openpbr-headers",
+            headers_buffer,
+            (headers.len() * core::mem::size_of::<prism_render_material::GpuMaterialHeader>())
+                as u64,
+        );
+        let parameter_buffer = import(
+            &mut graph,
+            "openpbr-parameters",
+            parameters_buffer,
+            (packed_parameters.len() * 4) as u64,
+        );
+        let texture_buffer = import(
+            &mut graph,
+            "openpbr-textures",
+            texture_rows_buffer,
+            core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,
+        );
+        let execution_table = recorder.execution_table.expect("semantic execution table");
+        let execution_table_buffer = import(
+            &mut graph,
+            "openpbr-execution-table",
+            execution_table.id,
+            execution_table.size_bytes,
+        );
+        let evaluator_config = recorder
+            .evaluator_config
+            .expect("semantic evaluator config");
+        let evaluator_config_buffer = graph.import_buffer(
+            "openpbr-config",
+            BufferDesc::new(evaluator_config.size_bytes, BufferUsages::UNIFORM),
+            ImportedBuffer {
+                buffer: evaluator_config.id,
+                entry_state: BufferState::initial(),
+            },
+        );
+        let lobe_budget_binding = recorder.lobe_sample_budget.expect("semantic lobe budget");
+        let lobe_sample_budget_buffer = graph.import_buffer(
+            "openpbr-lobe-budget",
+            BufferDesc::new(lobe_budget_binding.size_bytes, BufferUsages::UNIFORM),
+            ImportedBuffer {
+                buffer: lobe_budget_binding.id,
+                entry_state: BufferState::initial(),
+            },
+        );
+        let mut evaluation_buffer = import(
+            &mut graph,
+            "openpbr-output",
+            evaluation_output.id,
+            evaluation_output.size_bytes,
+        );
+        let trace_recorder = recorder.clone();
+        let trace_hit_output = std::rc::Rc::new(std::cell::Cell::new(None));
+        let trace_hit_output_for_setup = std::rc::Rc::clone(&trace_hit_output);
+        let trace_pass = graph
+            .try_add_pass_with_dependencies(
+                "openpbr-trace",
+                PassKind::Compute,
+                PassFlags::SIDE_EFFECT,
+                Vec::new(),
+                move |builder| {
+                    builder.read_storage_buffer(nodes);
+                    builder.read_storage_buffer(triangles);
+                    builder.read_storage_buffer(attributes);
+                    builder.read_storage_buffer(ray_buffer);
+                    trace_hit_output_for_setup.set(Some(builder.write_storage_buffer(hit_buffer)));
+                    move |context| trace_recorder.record_graph(context)
+                },
+            )
+            .expect("semantic trace pass fits evaluator graph");
+        let hit_buffer = trace_hit_output.get().expect("semantic trace output");
+        let evaluator_recorder = recorder;
+        graph
+            .try_add_pass_with_dependencies(
+                "openpbr-evaluator",
+                PassKind::Compute,
+                PassFlags::SIDE_EFFECT,
+                vec![trace_pass],
+                move |builder| {
+                    builder.read_storage_buffer(hit_buffer);
+                    builder.read_storage_buffer(execution_table_buffer);
+                    builder.read_uniform(evaluator_config_buffer);
+                    builder.read_uniform(lobe_sample_budget_buffer);
+                    builder.read_storage_buffer(header_buffer);
+                    builder.read_storage_buffer(parameter_buffer);
+                    builder.read_storage_buffer(texture_buffer);
+                    evaluation_buffer = builder.write_storage_buffer(evaluation_buffer);
+                    move |context| evaluator_recorder.record_evaluator_graph(context)
+                },
+            )
+            .expect("semantic evaluator pass fits graph");
+        let recorded = graph.execute(device.as_ref(), &queue).unwrap();
+        let bytes = queue
+            .read_buffer(
+                evaluation_output.id,
+                expected.len() as u64
+                    * core::mem::size_of::<NativeGiMaterialEvaluationRecord>() as u64,
+            )
+            .expect("OpenPBR evaluator readback must complete");
+        let results = bytemuck::cast_slice::<u8, NativeGiMaterialEvaluationRecord>(&bytes);
+        assert_eq!(results.len(), expected.len());
+        for (index, (result, expected)) in results.iter().zip(expected).enumerate() {
+            result
+                .validate()
+                .expect("GPU semantic result must be valid");
+            assert_eq!(result.material_index, index as u32);
+            assert_eq!(result.execution_permutation_low, index as u32);
+            for (actual, expected) in result.response_rgb.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2.0e-3,
+                    "variant {index}: {actual} != {expected}"
+                );
+            }
+        }
+        recorded.release(device.as_ref());
+        drop(pass);
+        device.destroy_buffer(hits);
+        for buffer in [
+            headers_buffer,
+            parameters_buffer,
+            texture_rows_buffer,
+            plans_buffer,
+            programs_buffer,
+            lobe_sample_budget,
+        ] {
+            device.destroy_buffer(buffer);
+        }
+    }
+
+    #[test]
     fn graph_bind_group_descriptors_preserve_ray_hit_abi_resource_order_and_ranges() {
         let (device, queue) = descriptor_device();
         let mut trace = LightingTraceGpu::new(device.clone());
