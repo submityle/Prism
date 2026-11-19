@@ -20,6 +20,9 @@ import prism_render_scene::shaders::lobe_sampling::{
 /// Mask cells per unit of the surface cell space. Fine enough to read as a
 /// ragged cut, coarse enough that a pixel does not straddle a cell on its own.
 const DISSOLVE_MASK_CELLS: f32 = 96.0;
+// Keep the CPU/WESL cast boundary exact in f32. Larger input coordinates have
+// no sub-cell precision and therefore do not benefit from a wider integer cap.
+const DISSOLVE_QUANTIZE_LIMIT: f32 = 16777216.0;
 /// Width of the cut line in mask units: the band over which coverage falls from
 /// `1` to `0` (and over which the shading resolve lights the rim).
 const DISSOLVE_EDGE_WIDTH: f32 = 0.12;
@@ -27,7 +30,7 @@ const DISSOLVE_EDGE_WIDTH: f32 = 0.12;
 /// Quantise one cell coordinate into a mask lattice index (saturating cast).
 fn dyn_quantize_cell(coord: f32) -> u32 {
     let scaled = coord * DISSOLVE_MASK_CELLS;
-    let floored = clamp(floor(scaled), -2147483600.0, 2147483600.0);
+    let floored = clamp(floor(scaled), -DISSOLVE_QUANTIZE_LIMIT, DISSOLVE_QUANTIZE_LIMIT);
     return bitcast<u32>(i32(floored));
 }
 

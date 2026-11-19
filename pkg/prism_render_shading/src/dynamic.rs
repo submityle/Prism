@@ -78,6 +78,9 @@ pub const DISSOLVE_MASK_CELLS: f32 = 96.0;
 pub const DISSOLVE_EDGE_WIDTH: f32 = 0.12;
 /// Peak emissive gain of the cut line, relative to the material's own emission.
 pub const DISSOLVE_EDGE_GAIN: f32 = 4.0;
+/// Largest integer cell coordinate that is exact in the shared f32 quantizer.
+/// Values beyond this already have no sub-cell precision in the input float.
+const DISSOLVE_QUANTIZE_LIMIT: f32 = 16_777_216.0;
 
 /// The procedural dissolve mask for one surface cell, in `[0, 1)`.
 ///
@@ -96,7 +99,8 @@ fn quantize_cell(coord: f32) -> u32 {
     let scaled = coord * DISSOLVE_MASK_CELLS;
     // `floor` then a saturating cast: a non-finite or absurd coordinate lands on
     // a defined cell instead of an undefined one.
-    let floored = bevy_math::ops::floor(scaled).clamp(-2_147_483_600.0, 2_147_483_600.0);
+    let floored =
+        bevy_math::ops::floor(scaled).clamp(-DISSOLVE_QUANTIZE_LIMIT, DISSOLVE_QUANTIZE_LIMIT);
     (floored as i32) as u32
 }
 
