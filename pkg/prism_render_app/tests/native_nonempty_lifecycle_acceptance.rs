@@ -29,6 +29,10 @@ use prism_render_architecture::geometry::{
     GeometryLodRecord, GeometryPrimitiveKind, GeometryRecord,
 };
 use prism_render_architecture::gpu_scene::{SceneHandle, SceneMaterialHandle};
+use prism_render_architecture::shader_package::{
+    ArtifactDigest, ManifestExpectation, ModuleId, PermutationSpace, ShaderPackageId,
+    ShaderPackageManifest, ShaderPackageRegistry, ShaderPackageVariantManifest,
+};
 use prism_render_architecture::lighting::{
     LightClass, LightClassification, LightEmission, LightGeometry, LightMobility, LightRecord,
     LightUnit,
@@ -39,8 +43,9 @@ use prism_render_driver_wgpu::{
     require_hardware_gpu, WgpuAdapter, WgpuDevice, WgpuInstance, WgpuQueue, WgpuSurface,
 };
 use prism_render_material::{
-    fallback_material_record, BlendDomain, BuiltinProgram, DynamicChannels,
-    MaterialExecutionTables, ProgramRef, ResponseMaskSource, ShadingPlan,
+    fallback_material_record, BlendDomain, BuiltinProgram, ChannelMask, CompiledEntry,
+    DynamicChannels, ExecutionFamily, MaterialExecutionTables, ProgramId, ProgramRef,
+    ResponseMaskSource, ShadingPlan,
 };
 use prism_render_visibility::{
     GeometryLod, GeometryLodChain, GpuRenderWorkItem, RenderPassMask, VisibilityStageMask,
@@ -335,7 +340,9 @@ fn scene_fixture_with_material(
         record.response_plan = response_plan;
         record.surface.base_color = [1.0; 4];
         scene.insert_material(record);
-        assert!(scene.set_material_dynamic_channels(material, dynamic_channels));
+        if dynamic_channels != DynamicChannels::NONE {
+            assert!(scene.set_material_dynamic_channels(material, dynamic_channels));
+        }
         scene.set_execution_tables(execution_tables);
     }
 
@@ -428,6 +435,76 @@ fn scene_fixture_with_material(
         }]);
 
     SceneFixture { camera, material }
+}
+
+fn registered_scene_material() -> (ShadingPlan, MaterialExecutionTables) {
+    let permutations = PermutationSpace::new([1]);
+    let manifest = ShaderPackageManifest {
+        id: ShaderPackageId::new("native-main-world-registered-response"),
+        source_revision: "native-main-world-registered-response-v1".into(),
+        entry_point: "main".into(),
+        abi_version: prism_render_architecture::abi::AbiVersion::from_parts(1, 0),
+        abi_hash: prism_render_architecture::abi::AbiHash::from_bytes(
+            prism_render_material::response_source::RESPONSE_FUNCTION_ABI.as_bytes(),
+        ),
+        variants: ShaderPackageVariantManifest::from_digests(
+            &permutations,
+            [ArtifactDigest([0x41; 32])],
+        )
+        .expect("registered response manifest has one permutation"),
+    };
+    let compiled = CompiledEntry::from_response_wgsl(
+        manifest.clone(),
+        vec![
+            "return RegisteredResponse(
+                vec3<f32>(0.25, 0.50, 0.75),
+                vec3<f32>(0.0),
+                vec3<f32>(0.0),
+                vec3<f32>(0.0),
+                vec3<f32>(0.0),
+                1.0
+            );"
+            .into(),
+        ],
+    )
+    .expect("registered response source validates against the production ABI");
+    let mut packages = ShaderPackageRegistry::new();
+    packages
+        .register_verified(compiled.artifact().clone())
+        .expect("registered response artifact is verified");
+    packages
+        .validate(
+            &manifest.id,
+            &ManifestExpectation::new(manifest.abi_version, manifest.abi_hash),
+        )
+        .expect("registered response package satisfies the ABI");
+
+    let mut tables = MaterialExecutionTables::new();
+    let package = tables
+        .register_package(&compiled, &packages)
+        .expect("registered response package enters the execution table");
+    let program = tables
+        .register_program(
+            ProgramRef::Registered(ProgramId(41)),
+            &compiled,
+            package,
+            ModuleId(0),
+            permutations,
+        )
+        .expect("registered response program enters the execution table");
+    let plan = ShadingPlan::Single {
+        program: ProgramRef::Registered(ProgramId(41)),
+    };
+    tables
+        .register_plan(
+            plan.clone(),
+            program,
+            None,
+            ExecutionFamily::SplitResponse,
+            ChannelMask::default(),
+        )
+        .expect("registered response plan enters the execution table");
+    (plan, tables)
 }
 
 fn target_snapshot(app: &App) -> (SurfaceViewTargetKey, prism_render_app::RenderTarget) {
@@ -840,4 +917,98 @@ fn native_main_world_mask_blend_consumes_dynamic_channel_and_matches_endpoints()
         "Lit and NPR endpoint responses must differ so the dynamic mask is observable"
     );
     assert_eq!(mid_response[15], 1.0);
+}
+
+#[test]
+fn native_main_world_registered_response_reaches_hdr_and_matches_cpu_golden() {
+    let Some((gate, instance)) = require_adapter() else {
+        return;
+    };
+    let mut app = App::new();
+    app.add_plugins(PrismRenderPlugin::with_config(
+        instance,
+        RenderAppConfig::new(rhi::Extent3d::new_2d(INITIAL_WIDTH, INITIAL_HEIGHT)),
+    ));
+    app.add_plugins(PrismVisibilityPlugin);
+    let (plan, tables) = registered_scene_material();
+    let fixture = scene_fixture_with_material(&mut app, plan, tables, DynamicChannels::NONE);
+
+    {
+        let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+        let queue = render
+            .world
+            .resource::<RenderRuntimeResource<DelayedInstance>>()
+            .runtime()
+            .queue();
+        gate.release(&queue.inner);
+    }
+    app.update();
+    {
+        let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<DelayedInstance>>()
+                .runtime()
+                .wait_idle(),
+            "registered response publication must complete before the draw"
+        );
+    }
+    app.update();
+
+    let (key, target) = target_snapshot(&app);
+    let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+    let queue = render
+        .world
+        .resource::<RenderRuntimeResource<DelayedInstance>>()
+        .runtime()
+        .queue();
+    let hdr = queue
+        .read_texture_rgba16f(target.texture(), key.width, key.height)
+        .expect("registered response HDR readback must complete");
+    let response = center_response_readback(queue, target, key.width, key.height);
+    let center = ((key.height / 2) * key.width + key.width / 2) as usize;
+
+    for (channel, expected) in [0.25_f32, 0.50, 0.75].into_iter().enumerate() {
+        assert!(
+            (hdr[center][channel] - expected).abs() <= 0.003,
+            "registered HDR channel {channel}: GPU {} != CPU {expected}",
+            hdr[center][channel]
+        );
+        assert!(
+            (response[channel] - expected).abs() <= 0.003,
+            "registered ResponseOutput channel {channel}: GPU {} != CPU {expected}",
+            response[channel]
+        );
+    }
+    assert_eq!(hdr[center][3], 1.0, "registered response coverage");
+    assert_eq!(response[15], 1.0, "registered response alpha");
+    for (channel, value) in response.iter().enumerate().take(15).skip(3) {
+        assert_eq!(*value, 0.0, "registered response lane {channel} must be zero");
+    }
+    let covered_pixels = hdr
+        .iter()
+        .filter(|pixel| **pixel != [0.0; 4])
+        .count();
+    assert!(covered_pixels > 1, "registered mesh produced only one covered pixel");
+    for (index, pixel) in hdr.iter().enumerate() {
+        if *pixel != [0.0; 4] {
+            assert_eq!(pixel[0], 0.25, "registered red response at pixel {index}");
+            assert_eq!(pixel[1], 0.5, "registered green response at pixel {index}");
+            assert_eq!(pixel[2], 0.75, "registered blue response at pixel {index}");
+            assert_eq!(pixel[3], 1.0, "registered coverage at pixel {index}");
+        }
+    }
+
+    let materials = render.world.resource::<RenderMaterials>();
+    let record = materials
+        .registry()
+        .record_at(fixture.material.index)
+        .expect("registered main-world material must be extracted");
+    assert!(matches!(
+        record.response_plan,
+        ShadingPlan::Single {
+            program: ProgramRef::Registered(ProgramId(41))
+        }
+    ));
 }
