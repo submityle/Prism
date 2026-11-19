@@ -2095,3 +2095,22 @@ channel/domain/texture/VT 组合、默认主帧全帧 golden parity、GI 硬件 
   完成 GPU↔reference 图像级对拍、GI 全组合、跨 backend/adapter 和性能预算门禁。
 
 本节仍不改变“材质重构局部完成、整体未完成”的裁决。
+
+## 18.12 2026-11-19 GI evaluator 参数纹理增量（HEAD `ca57c00477`）
+
+- `native_gi_material_evaluator.wesl` 的参数纹理 semantic admission/消费契约已扩展到
+  transmission、fuzz/sheen、subsurface、thin-film、thickness、base、specular、anisotropy、
+  coat 和 emission-luminance；shader 端重新构造 `SampledMaterial` 时会消费对应字段，而不是
+  只声明 semantic 常量。
+- 新增 Native evaluator CPU oracle 覆盖，当前 OpenPBR 参数纹理和已有 texture semantic 两组
+  定向测试为 **2 passed / 0 failed**。提交 `ca57c00477` 同时修复 evaluator 输出 buffer 的
+  `COPY_SRC` usage、trace hit SSA 版本传递和 readback 记录长度，避免真实 GPU readback 因资源
+  usage 或 resident capacity 读取而失败。
+- 已记录的 Apple M2/Metal 独立 evaluator VT sample dispatch/readback 对拍为 **1/1**，并且
+  trace → evaluator → candidate → GI → composite host graph 纵向门禁为 **1/1**；这些证据只
+  证明 evaluator 独立切片和图依赖可执行，不证明默认 Native 主帧或完整 OpenPBR 材质矩阵。
+
+当前仍未完成：GI evaluator 对完整 lobe/semantic/registered/MaskBlend/channel/domain/VT 组合的
+硬件 readback 与 CPU oracle parity，默认 Native 全帧 CPU golden parity，realtime ↔ path-traced
+图像级对拍，跨 backend/adapter，以及性能 P50/P95/P99 budget gate。因此本增量收窄了 evaluator
+证据缺口，但不改变“材质重构局部完成、整体未完成”的总裁决。

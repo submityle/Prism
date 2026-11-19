@@ -1329,3 +1329,19 @@ sample admission；但 `material_gpu_performance_evidence_gate -- --ignored` 仍
 整体未完成”。默认 Native 全帧 CPU golden parity、GI evaluator 完整材质硬件 parity、
 realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整 MaterialX/editor 闭环和性能
 预算门禁仍未完成。
+
+## 8.11 2026-11-19 GI evaluator 参数纹理验证增量（提交 `ca57c00477`）
+
+- `native_material_evaluator_cpu_oracle_folds_all_supported_texture_semantics` 与
+  `native_material_evaluator_cpu_oracle_folds_openpbr_parameter_texture_semantics` 在当前
+  checkout **2 passed / 0 failed**；第二项覆盖 transmission、fuzz/sheen、subsurface、
+  thin-film、thickness、base/specular、anisotropy、coat 和 emission-luminance 参数纹理。
+- evaluator 生产输出现在显式声明 `STORAGE | COPY_DST | COPY_SRC`，GPU readback 使用
+  `NativeGiMaterialEvaluationRecord` 的精确字节数；trace pass 通过 SSA handle 发布写版本，避免
+  evaluator 消费旧 hit buffer。此前 Apple M2/Metal 的独立 VT evaluator dispatch/readback 对拍
+  **1/1** 和 host graph **1/1** 记录仍然有效。
+- 该增量的证据等级是“CPU oracle + 独立 evaluator GPU slice”，不是默认 Native 全帧材质 parity。
+  未闭合项仍包括完整 lobe/semantic/registered/MaskBlend/channel/domain/VT evaluator 矩阵、
+  默认主帧 CPU golden、realtime ↔ path-traced image parity、跨 backend/adapter 和性能预算门。
+
+本节不改变总裁决：原理化分层核心和 path-traced reference 基础已实现，但材质重构整体仍未完成。
