@@ -214,6 +214,70 @@ fn texture_bindings_respect_materialx_graph_scope() {
 }
 
 #[test]
+fn multiple_sources_for_one_runtime_field_fail_closed() {
+    let document = parse_materialx(
+        r#"<materialx>
+          <nodegraph name="surface">
+            <image name="first" type="float" file="first.exr"/>
+            <image name="second" type="float" file="second.exr"/>
+            <standard_surface name="surface">
+              <input name="base" type="float" nodename="first"/>
+              <input name="base_weight" type="float" nodename="second"/>
+            </standard_surface>
+          </nodegraph>
+        </materialx>"#,
+    )
+    .expect("standard surface aliases may be authored independently");
+    let mut first = image_binding();
+    first.node = "first".into();
+    first.semantic = 2;
+    let mut second = image_binding();
+    second.node = "second".into();
+    second.semantic = 2;
+
+    let error = MaterialArtifact::build(
+        &document,
+        MaterialArtifactRequest::surface("surface", "surface"),
+        [first, second],
+    )
+    .expect_err("texture/texture aliases must not silently choose a winner");
+    assert!(matches!(
+        error,
+        MaterialArtifactError::Authoring(ref authoring)
+            if authoring.0.code == DiagnosticCode::InvalidStructure
+                && authoring.to_string().contains("base_weight")
+    ));
+
+    let document = parse_materialx(
+        r#"<materialx>
+          <nodegraph name="surface">
+            <image name="texture" type="float" file="texture.exr"/>
+            <standard_surface name="surface">
+              <input name="base" type="float" value="0.5"/>
+              <input name="base_weight" type="float" nodename="texture"/>
+            </standard_surface>
+          </nodegraph>
+        </materialx>"#,
+    )
+    .expect("scalar/texture sources are structurally representable");
+    let mut binding = image_binding();
+    binding.node = "texture".into();
+    binding.semantic = 2;
+    let error = MaterialArtifact::build(
+        &document,
+        MaterialArtifactRequest::surface("surface", "surface"),
+        [binding],
+    )
+    .expect_err("scalar/texture aliases must not silently choose a winner");
+    assert!(matches!(
+        error,
+        MaterialArtifactError::Authoring(ref authoring)
+            if authoring.0.code == DiagnosticCode::InvalidStructure
+                && authoring.to_string().contains("base_weight")
+    ));
+}
+
+#[test]
 fn nested_graph_texture_parameter_reaches_the_surface_vt_binding() {
     let document = parse_materialx(
         r#"<materialx>

@@ -38,10 +38,10 @@ fn export_nodedef(out: &mut String, node_def: &NodeDef, indent: usize) {
         ),
     );
     for input in &node_def.inputs {
-        export_input(out, input, indent + 1, true);
+        export_input(out, input, indent + 1);
     }
     for output in &node_def.outputs {
-        export_output(out, output, indent + 1, true);
+        export_output(out, output, indent + 1);
     }
     line(out, indent, "</nodedef>");
 }
@@ -61,13 +61,13 @@ fn export_nodegraph(out: &mut String, graph: &NodeGraph, indent: usize) {
         ),
     );
     for input in &graph.inputs {
-        export_input(out, input, indent + 1, false);
+        export_input(out, input, indent + 1);
     }
     for node in &graph.nodes {
         export_node(out, node, indent + 1);
     }
     for output in &graph.outputs {
-        export_output(out, output, indent + 1, false);
+        export_output(out, output, indent + 1);
     }
     line(out, indent, "</nodegraph>");
 }
@@ -105,10 +105,10 @@ fn export_node(out: &mut String, node: &Node, indent: usize) {
     }
     line(out, indent, &format!("<{}{}>", element, attrs));
     for input in &node.inputs {
-        export_input(out, input, indent + 1, false);
+        export_input(out, input, indent + 1);
     }
     for output in &node.outputs {
-        export_output(out, output, indent + 1, false);
+        export_output(out, output, indent + 1);
     }
     line(out, indent, &format!("</{}>", element));
 }
@@ -123,6 +123,26 @@ fn export_document_element(out: &mut String, element: &DocumentElement, indent: 
         attrs.push_str(&value_attributes(value));
     }
     attrs.push_str(&attributes(&element.attributes));
+    if element.category == "sourcecode"
+        && element.inputs.is_empty()
+        && element.outputs.is_empty()
+        && element.children.is_empty()
+        && element.value.is_none()
+        && let Some(text) = &element.text
+    {
+        line(
+            out,
+            indent,
+            &format!(
+                "<{}{}>{}</{}>",
+                escape(&element.category),
+                attrs,
+                escape(text),
+                escape(&element.category)
+            ),
+        );
+        return;
+    }
     if element.inputs.is_empty()
         && element.outputs.is_empty()
         && element.children.is_empty()
@@ -142,10 +162,10 @@ fn export_document_element(out: &mut String, element: &DocumentElement, indent: 
         &format!("<{}{}>", escape(&element.category), attrs),
     );
     for input in &element.inputs {
-        export_input(out, input, indent + 1, false);
+        export_input(out, input, indent + 1);
     }
     for output in &element.outputs {
-        export_output(out, output, indent + 1, false);
+        export_output(out, output, indent + 1);
     }
     for child in &element.children {
         export_document_element(out, child, indent + 1);
@@ -156,7 +176,7 @@ fn export_document_element(out: &mut String, element: &DocumentElement, indent: 
     line(out, indent, &format!("</{}>", escape(&element.category)));
 }
 
-fn export_input(out: &mut String, input: &Input, indent: usize, declaration: bool) {
+fn export_input(out: &mut String, input: &Input, indent: usize) {
     let mut attrs = format!(" name=\"{}\"", escape(&input.name));
     if let Some(type_name) = &input.type_name {
         attrs.push_str(&format!(" type=\"{}\"", escape(type_name)));
@@ -168,11 +188,10 @@ fn export_input(out: &mut String, input: &Input, indent: usize, declaration: boo
         attrs.push_str(&connection_attributes(connection));
     }
     attrs.push_str(&attributes(&input.attributes));
-    let _ = declaration;
     line(out, indent, &format!("<input{} />", attrs));
 }
 
-fn export_output(out: &mut String, output: &Output, indent: usize, _declaration: bool) {
+fn export_output(out: &mut String, output: &Output, indent: usize) {
     let mut attrs = format!(" name=\"{}\"", escape(&output.name));
     if let Some(type_name) = &output.type_name {
         attrs.push_str(&format!(" type=\"{}\"", escape(type_name)));

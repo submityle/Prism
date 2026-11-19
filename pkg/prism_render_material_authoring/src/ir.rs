@@ -346,14 +346,6 @@ pub struct Document {
 }
 
 impl Document {
-    /// Finds a node by identifier across nodegraphs.
-    pub fn node(&self, name: &str) -> Option<&Node> {
-        self.nodegraphs
-            .iter()
-            .flat_map(|graph| &graph.nodes)
-            .find(|node| node.name == name)
-    }
-
     /// Iterates authored image nodes with their owning graph in deterministic
     /// graph/node order. Node names are graph-scoped in MaterialX.
     pub(crate) fn nodegraph_images(&self) -> impl Iterator<Item = (&NodeGraph, &Node)> {

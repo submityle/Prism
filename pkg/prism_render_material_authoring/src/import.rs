@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use prism_render_material::GpuSurfaceParameters;
 
-use crate::{AuthoringError, Diagnostic, DiagnosticCode, Document, Severity, TypedValue};
+use crate::{AuthoringError, DiagnosticCode, Document, TypedValue};
 
-/// Runtime parameters and an explicit account of conversion losses.
+/// Runtime parameters and the fields consumed by the bounded adapter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeSurface {
     /// Source node category (`open_pbr_surface` or `standard_surface`).
@@ -31,7 +31,7 @@ pub struct RuntimeTextureInput {
     pub node: String,
 }
 
-/// Loss report for a successful MaterialX-to-runtime conversion.
+/// Report for a successful MaterialX-to-runtime conversion.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdapterReport {
     /// Canonical Prism parameter names recognized on this source node.
@@ -43,10 +43,6 @@ pub struct AdapterReport {
     pub textured_fields: Vec<String>,
     /// Texture bindings retained during an artifact-aware adaptation.
     pub texture_inputs: Vec<RuntimeTextureInput>,
-    /// Authored source fields without a runtime mapping.
-    pub unsupported_fields: Vec<String>,
-    /// Non-fatal diagnostics for unsupported-but-preserved source semantics.
-    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Adapt one OpenPBR or MaterialX Standard Surface node to Prism's canonical
@@ -130,27 +126,34 @@ fn adapt_surface(
     let evaluation_index = crate::evaluator::EvaluationIndex::new(document);
     let mut parameters = GpuSurfaceParameters::default();
     let mut report = AdapterReport::default();
+    let mut unsupported_fields = BTreeSet::new();
     let mut supplied_fields = BTreeSet::new();
     for input in &node.inputs {
         let Some(field) = aliases.get(input.name.as_str()).copied() else {
-            report.unsupported_fields.push(input.name.clone());
+            unsupported_fields.insert(input.name.clone());
             continue;
         };
         report.supported_fields.push(field.to_owned());
         let value = match resolve_input(&evaluation_index, document, graph, input) {
             Ok(value) => value,
-            Err(error) => {
+            Err(connection_error) => {
                 let Some(texture_node) = texture_source_node(document, graph, input) else {
-                    return Err(error);
+                    return Err(connection_error);
                 };
                 let Some(texture_nodes) = texture_nodes else {
-                    return Err(error);
+                    return Err(connection_error);
                 };
                 if !texture_nodes.contains_key(&texture_node) {
-                    return Err(error);
+                    return Err(connection_error);
                 }
                 if !texture_field_accepts(field) {
-                    return Err(error);
+                    return Err(connection_error);
+                }
+                if !supplied_fields.insert(field) {
+                    return Err(error(
+                        DiagnosticCode::InvalidStructure,
+                        format!("multiple inputs provide runtime field '{field}'"),
+                    ));
                 }
                 report.supported_fields.push(field.to_owned());
                 report.textured_fields.push(field.to_owned());
@@ -191,28 +194,19 @@ fn adapt_surface(
     report.applied_fields.sort();
     report.textured_fields.sort();
     report.textured_fields.dedup();
-    report.unsupported_fields.sort();
-    report.unsupported_fields.dedup();
-    if let Some(field) = report.unsupported_fields.first() {
+    if !unsupported_fields.is_empty() {
         return Err(error(
             DiagnosticCode::UnsupportedField,
             format!(
-                "MaterialX field '{field}' has no Prism runtime mapping; refusing to apply a default"
+                "MaterialX fields [{}] have no Prism runtime mapping; refusing to apply defaults",
+                unsupported_fields
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ));
     }
-    report.diagnostics = report
-        .unsupported_fields
-        .iter()
-        .map(|field| Diagnostic {
-            code: DiagnosticCode::UnsupportedField,
-            severity: Severity::Warning,
-            message: format!(
-                "MaterialX field '{field}' has no Prism runtime mapping and was not applied"
-            ),
-            location: None,
-        })
-        .collect();
     Ok(RuntimeSurface {
         source_category: node.category.clone(),
         parameters,
@@ -321,6 +315,7 @@ fn texture_field_accepts(field: &str) -> bool {
             | "subsurface_radius_scale"
             | "transmission_color"
             | "transmission_scatter"
+            | "base_weight"
             | "base_metalness"
             | "specular_roughness"
             | "ambient_occlusion"

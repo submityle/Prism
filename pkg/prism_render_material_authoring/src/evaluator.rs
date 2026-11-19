@@ -1,7 +1,20 @@
 //! Deterministic evaluator for the small, pure MaterialX expression subset.
 use std::collections::BTreeSet;
 
-use crate::{AuthoringError, Connection, DiagnosticCode, Document, Node, NodeGraph, TypedValue};
+use crate::{
+    AuthoringError, Connection, DiagnosticCode, Document, Node, NodeGraph, ShadeTimeProvider,
+    TypedValue,
+};
+
+struct EvalMode<'a> {
+    shade_time: Option<&'a dyn ShadeTimeProvider>,
+}
+
+impl<'a> EvalMode<'a> {
+    fn pure() -> Self {
+        Self { shade_time: None }
+    }
+}
 
 pub(crate) struct EvaluationIndex<'a> {
     graphs: std::collections::BTreeMap<&'a str, &'a NodeGraph>,
@@ -49,7 +62,49 @@ pub fn evaluate_connection(
         })
     })?;
     let mut stack = BTreeSet::new();
-    evaluate_connection_inner(&index, document, target_graph, connection, &mut stack)
+    evaluate_connection_inner(
+        &index,
+        document,
+        target_graph,
+        connection,
+        &mut stack,
+        &EvalMode::pure(),
+    )
+}
+
+/// Evaluate a graph connection with explicit host-provided shade-time values.
+///
+/// Pure operators use the same deterministic implementation as the authoring
+/// evaluator. Contextual nodes such as texcoord, position, time, geompropvalue,
+/// noise, and image are resolved through the supplied provider. Any required
+/// context that is absent is reported as an error rather than defaulted.
+pub fn evaluate_connection_at_shade_time(
+    document: &Document,
+    graph: &NodeGraph,
+    connection: &Connection,
+    provider: &dyn ShadeTimeProvider,
+) -> Result<TypedValue, AuthoringError> {
+    let index = EvaluationIndex::new(document);
+    let target_graph = connection.nodegraph.as_deref().map_or(Ok(graph), |name| {
+        index.graphs.get(name).copied().ok_or_else(|| {
+            error(
+                DiagnosticCode::InvalidReference,
+                format!("nodegraph '{name}' does not exist"),
+            )
+        })
+    })?;
+    let mut stack = BTreeSet::new();
+    let mode = EvalMode {
+        shade_time: Some(provider),
+    };
+    evaluate_connection_inner(
+        &index,
+        document,
+        target_graph,
+        connection,
+        &mut stack,
+        &mode,
+    )
 }
 
 /// Resolves one node input using the caller's per-document index. `None` means
@@ -62,7 +117,14 @@ pub(crate) fn evaluate_input_indexed(
     input: &crate::Input,
 ) -> Result<Option<TypedValue>, AuthoringError> {
     let mut stack = BTreeSet::new();
-    evaluate_input_inner(index, document, graph, input, &mut stack)
+    evaluate_input_inner(
+        index,
+        document,
+        graph,
+        input,
+        &mut stack,
+        &EvalMode::pure(),
+    )
 }
 
 fn eval_node(
@@ -72,6 +134,7 @@ fn eval_node(
     name: &str,
     output: Option<&str>,
     stack: &mut BTreeSet<String>,
+    mode: &EvalMode<'_>,
 ) -> Result<TypedValue, AuthoringError> {
     let key = format!("{}::{name}", graph.name);
     if !stack.insert(key.clone()) {
@@ -91,7 +154,7 @@ fn eval_node(
                 format!("connected node '{name}' does not exist"),
             )
         })?;
-    let result = eval_node_inner(index, document, graph, node, output, stack);
+    let result = eval_node_inner(index, document, graph, node, output, stack, mode);
     stack.remove(&key);
     result
 }
@@ -103,14 +166,24 @@ fn eval_node_inner(
     node: &Node,
     output: Option<&str>,
     stack: &mut BTreeSet<String>,
+    mode: &EvalMode<'_>,
 ) -> Result<TypedValue, AuthoringError> {
     if let Some(definition_name) = node.attributes.get("nodedef")
         && let Some(implementation) = index.implementations.get(definition_name.as_str()).copied()
     {
-        return eval_graph_instance(index, document, graph, node, implementation, output, stack);
+        return eval_graph_instance(
+            index,
+            document,
+            graph,
+            node,
+            implementation,
+            output,
+            stack,
+            mode,
+        );
     }
     if let Some((definition, _)) = crate::author_node::resolve(document, node)? {
-        return eval_author_node(index, document, graph, node, definition, output, stack);
+        return eval_author_node(index, document, graph, node, definition, output, stack, mode);
     }
     if let Some(value) = &node.value {
         if output.is_some_and(|name| name != "out") {
@@ -163,15 +236,48 @@ fn eval_node_inner(
             ),
         ));
     }
+    if mode.shade_time.is_some()
+        && matches!(
+            node.category.as_str(),
+            "texcoord"
+                | "texcoord2"
+                | "position"
+                | "normal"
+                | "tangent"
+                | "bitangent"
+                | "time"
+                | "frame"
+                | "geompropvalue"
+        )
+    {
+        return evaluate_shade_source(
+            mode.shade_time.expect("shade-time mode is present"),
+            graph,
+            node,
+            &[],
+            output,
+        )?
+        .ok_or_else(|| {
+            error(
+                DiagnosticCode::UnsafeConnection,
+                format!("node '{}' has no shade-time semantics", node.name),
+            )
+        });
+    }
     let mut values = Vec::with_capacity(node.inputs.len());
     for input in &node.inputs {
-        let Some(value) = evaluate_input_inner(index, document, graph, input, stack)? else {
+        let Some(value) = evaluate_input_inner(index, document, graph, input, stack, mode)? else {
             return Err(error(
                 DiagnosticCode::UnsafeConnection,
                 format!("node '{}' input '{}' is unconnected", node.name, input.name),
             ));
         };
         values.push(value);
+    }
+    if let Some(provider) = mode.shade_time {
+        if let Some(value) = evaluate_shade_source(provider, graph, node, &values, output)? {
+            return Ok(value);
+        }
     }
     evaluate_operator(&node.category, &values, output)
 }
@@ -184,6 +290,7 @@ fn eval_graph_instance(
     implementation: &NodeGraph,
     selected_output: Option<&str>,
     stack: &mut BTreeSet<String>,
+    mode: &EvalMode<'_>,
 ) -> Result<TypedValue, AuthoringError> {
     let definition_name = implementation
         .nodedef
@@ -221,7 +328,7 @@ fn eval_graph_instance(
             .iter()
             .find(|input| input.name == interface.name)
         {
-            let mut value = evaluate_input_inner(index, document, caller, override_input, stack)?
+            let mut value = evaluate_input_inner(index, document, caller, override_input, stack, mode)?
                 .ok_or_else(|| {
                 error(
                     DiagnosticCode::InvalidStructure,
@@ -295,7 +402,7 @@ fn eval_graph_instance(
                 ),
             )
         })?;
-    let value = eval_graph_output(index, document, &effective, output_name, stack)?;
+    let value = eval_graph_output(index, document, &effective, output_name, stack, mode)?;
     declared_output
         .type_name
         .as_deref()
@@ -317,6 +424,7 @@ fn eval_author_node(
     definition: &crate::NodeDef,
     output: Option<&str>,
     stack: &mut BTreeSet<String>,
+    mode: &EvalMode<'_>,
 ) -> Result<TypedValue, AuthoringError> {
     let declared_output = match output {
         Some(name) => definition
@@ -354,7 +462,7 @@ fn eval_author_node(
                     .is_some_and(|value| value.type_name == "string")
         });
         let mut value = if let Some(instance) = instance {
-            evaluate_input_inner(index, document, graph, instance, stack)?.ok_or_else(|| {
+            evaluate_input_inner(index, document, graph, instance, stack, mode)?.ok_or_else(|| {
                 error(
                     DiagnosticCode::InvalidStructure,
                     format!(
@@ -528,12 +636,210 @@ fn evaluate_operator(
     }
 }
 
+fn evaluate_shade_source(
+    provider: &dyn ShadeTimeProvider,
+    graph: &NodeGraph,
+    node: &Node,
+    values: &[TypedValue],
+    output: Option<&str>,
+) -> Result<Option<TypedValue>, AuthoringError> {
+    if output.is_some_and(|name| name != "out") {
+        return Ok(None);
+    }
+    let value = match node.category.as_str() {
+        "texcoord" | "texcoord2" => {
+            let index = node
+                .inputs
+                .iter()
+                .find(|input| matches!(input.name.as_str(), "index" | "in"))
+                .and_then(|input| input.explicit_default())
+                .map(|value| scalar_number(&value))
+                .transpose()?
+                .unwrap_or(0.0);
+            if index < 0.0 || index.fract() != 0.0 {
+                return Err(error(
+                    DiagnosticCode::InvalidValue,
+                    format!("node '{}' texcoord index must be a non-negative integer", node.name),
+                ));
+            }
+            Some(provider.texcoord(index as u32)?)
+        }
+        "position" => Some(provider.position()?),
+        "normal" => Some(provider.normal()?),
+        "tangent" => Some(provider.tangent()?),
+        "bitangent" => Some(provider.bitangent()?),
+        "time" => Some(provider.time()?),
+        "frame" => Some(provider.frame()?),
+        "geompropvalue" => {
+            let name = node.attributes.get("geomprop").cloned().or_else(|| {
+                node.inputs
+                    .iter()
+                    .find(|input| matches!(input.name.as_str(), "geomprop" | "property"))
+                    .and_then(|input| input.explicit_default())
+                    .map(|value| value.value)
+            });
+            let Some(name) = name.filter(|name| !name.is_empty()) else {
+                return Err(error(
+                    DiagnosticCode::InvalidStructure,
+                    format!("node '{}' geompropvalue requires a property name", node.name),
+                ));
+            };
+            Some(provider.geomprop(&name)?)
+        }
+        "image" | "tiledimage" => {
+            let uv = values
+                .iter()
+                .find_map(|value| {
+                    let components = numbers(value).ok()?;
+                    (components.len() >= 2).then_some([components[0], components[1]])
+                })
+                .unwrap_or([0.0, 0.0]);
+            Some(provider.image_sample(&graph.name, node, uv)?)
+        }
+        "noise" | "noise2d" | "noise3d" | "fractal3d" | "cellnoise2d"
+        | "cellnoise3d" | "voronoi" => {
+            let coordinates = values
+                .first()
+                .map(numbers)
+                .transpose()?
+                .unwrap_or_else(|| vec![0.0, 0.0]);
+            let scale = node
+                .inputs
+                .iter()
+                .find(|input| matches!(input.name.as_str(), "scale" | "frequency"))
+                .and_then(|input| input.explicit_default())
+                .map(|value| scalar_number(&value))
+                .transpose()?
+                .unwrap_or(1.0);
+            let seed = node
+                .inputs
+                .iter()
+                .find(|input| input.name == "seed")
+                .and_then(|input| input.explicit_default())
+                .map(|value| scalar_number(&value))
+                .transpose()?
+                .unwrap_or(0.0);
+            if !scale.is_finite() || !seed.is_finite() {
+                return Err(error(
+                    DiagnosticCode::InvalidValue,
+                    format!("node '{}' noise parameters are non-finite", node.name),
+                ));
+            }
+            Some(typed("float", vec![deterministic_noise(&coordinates, scale, seed)])?)
+        }
+        "curve" | "ramp" => {
+            let input = values.first().ok_or_else(|| {
+                error(
+                    DiagnosticCode::InvalidStructure,
+                    format!("node '{}' {} requires an input", node.name, node.category),
+                )
+            })?;
+            let value = scalar_number(input)?;
+            let raw = node.attributes.get("points").ok_or_else(|| {
+                error(
+                    DiagnosticCode::InvalidStructure,
+                    format!("node '{}' {} requires points", node.name, node.category),
+                )
+            })?;
+            let points = parse_curve_points(raw)?;
+            Some(typed("float", vec![sample_curve(&points, value)])?)
+        }
+        "normalmap" => values.first().cloned(),
+        _ => None,
+    };
+    value.map(|value| validate_runtime_value(value, &node.name)).transpose()
+}
+
+fn scalar_number(value: &TypedValue) -> Result<f32, AuthoringError> {
+    let components = numbers(value)?;
+    if components.len() != 1 {
+        return Err(error(
+            DiagnosticCode::InvalidValue,
+            format!("expected one scalar component, got '{}'", value.value),
+        ));
+    }
+    Ok(components[0])
+}
+
+fn validate_runtime_value(value: TypedValue, node: &str) -> Result<TypedValue, AuthoringError> {
+    if matches!(
+        value.kind(),
+        crate::ValueTypeKind::Float { .. } | crate::ValueTypeKind::Integer { .. }
+    ) && numbers(&value)?.iter().any(|component| !component.is_finite())
+    {
+        return Err(error(
+            DiagnosticCode::InvalidValue,
+            format!("shade-time node '{node}' produced a non-finite value"),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_curve_points(raw: &str) -> Result<Vec<[f32; 2]>, AuthoringError> {
+    let values = raw
+        .split(|character: char| character == ',' || character.is_ascii_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse::<f32>().map_err(|_| {
+                error(
+                    DiagnosticCode::InvalidValue,
+                    format!("invalid curve point value '{raw}'"),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if values.len() < 4 || values.len() % 2 != 0 {
+        return Err(error(
+            DiagnosticCode::InvalidValue,
+            "curve requires at least two x/y points",
+        ));
+    }
+    let points = values
+        .chunks_exact(2)
+        .map(|pair| [pair[0], pair[1]])
+        .collect::<Vec<_>>();
+    if points
+        .iter()
+        .any(|point| !point[0].is_finite() || !point[1].is_finite())
+        || points.windows(2).any(|pair| pair[1][0] <= pair[0][0])
+    {
+        return Err(error(
+            DiagnosticCode::InvalidValue,
+            "curve points must be finite and strictly increasing",
+        ));
+    }
+    Ok(points)
+}
+
+fn sample_curve(points: &[[f32; 2]], value: f32) -> f32 {
+    if value <= points[0][0] {
+        return points[0][1];
+    }
+    for pair in points.windows(2) {
+        if value <= pair[1][0] {
+            let t = (value - pair[0][0]) / (pair[1][0] - pair[0][0]);
+            return pair[0][1] + (pair[1][1] - pair[0][1]) * t;
+        }
+    }
+    points[points.len() - 1][1]
+}
+
+fn deterministic_noise(coordinates: &[f32], scale: f32, seed: f32) -> f32 {
+    let mut state = seed.to_bits().wrapping_add(0x9e37_79b9);
+    for coordinate in coordinates {
+        state ^= coordinate.mul_add(scale, 0.0).to_bits().rotate_left(13);
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    }
+    (state as f32 / u32::MAX as f32).clamp(0.0, 1.0)
+}
+
 fn evaluate_connection_inner(
     index: &EvaluationIndex<'_>,
     document: &Document,
     graph: &NodeGraph,
     c: &Connection,
     stack: &mut BTreeSet<String>,
+    mode: &EvalMode<'_>,
 ) -> Result<TypedValue, AuthoringError> {
     let target = c.nodegraph.as_deref().map_or(Ok(graph), |n| {
         index.graphs.get(n).copied().ok_or_else(|| {
@@ -544,7 +850,7 @@ fn evaluate_connection_inner(
         })
     })?;
     if let Some(name) = c.node.as_deref() {
-        return eval_node(index, document, target, name, c.output.as_deref(), stack);
+        return eval_node(index, document, target, name, c.output.as_deref(), stack, mode);
     }
     let output = c
         .output
@@ -559,7 +865,7 @@ fn evaluate_connection_inner(
             ),
         )
     })?;
-    eval_graph_output(index, document, target, output, stack)
+    eval_graph_output(index, document, target, output, stack, mode)
 }
 
 fn evaluate_input_inner(
@@ -568,15 +874,16 @@ fn evaluate_input_inner(
     graph: &NodeGraph,
     input: &crate::Input,
     stack: &mut BTreeSet<String>,
+    mode: &EvalMode<'_>,
 ) -> Result<Option<TypedValue>, AuthoringError> {
     if let Some(value) = input.explicit_default() {
         return Ok(Some(value));
     }
     if let Some(connection) = &input.connection {
-        return evaluate_connection_inner(index, document, graph, connection, stack).map(Some);
+        return evaluate_connection_inner(index, document, graph, connection, stack, mode).map(Some);
     }
     if let Some(interface) = input.attributes.get("interfacename") {
-        return evaluate_interface(index, document, graph, interface, stack).map(Some);
+        return evaluate_interface(index, document, graph, interface, stack, mode).map(Some);
     }
     Ok(None)
 }
@@ -587,6 +894,7 @@ fn evaluate_interface(
     graph: &NodeGraph,
     name: &str,
     stack: &mut BTreeSet<String>,
+    mode: &EvalMode<'_>,
 ) -> Result<TypedValue, AuthoringError> {
     let key = format!("{}::@interface::{name}", graph.name);
     if !stack.insert(key.clone()) {
@@ -611,9 +919,9 @@ fn evaluate_interface(
     let result = if let Some(value) = input.explicit_default() {
         Ok(value)
     } else if let Some(connection) = &input.connection {
-        evaluate_connection_inner(index, document, graph, connection, stack)
+        evaluate_connection_inner(index, document, graph, connection, stack, mode)
     } else if let Some(alias) = input.attributes.get("interfacename") {
-        evaluate_interface(index, document, graph, alias, stack)
+        evaluate_interface(index, document, graph, alias, stack, mode)
     } else {
         Err(error(
             DiagnosticCode::UnsafeConnection,
@@ -638,6 +946,7 @@ fn eval_graph_output(
     graph: &NodeGraph,
     name: &str,
     stack: &mut BTreeSet<String>,
+    mode: &EvalMode<'_>,
 ) -> Result<TypedValue, AuthoringError> {
     let key = format!("{}::@output::{name}", graph.name);
     if !stack.insert(key.clone()) {
@@ -662,7 +971,7 @@ fn eval_graph_output(
     let result = if let Some(value) = &output.value {
         Ok(value.clone())
     } else if let Some(connection) = &output.connection {
-        evaluate_connection_inner(index, document, graph, connection, stack)
+        evaluate_connection_inner(index, document, graph, connection, stack, mode)
     } else {
         Err(error(
             DiagnosticCode::UnsafeConnection,

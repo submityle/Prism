@@ -26,6 +26,8 @@ mod ir;
 mod parse;
 mod procedural;
 mod reference;
+mod shade_time;
+mod session;
 
 pub use archetype::MaterialArchetype;
 pub use artifact::{
@@ -34,7 +36,7 @@ pub use artifact::{
 };
 pub use author_node::{author_node_identity, author_node_manifest, AuthorNodeIdentity};
 pub use diagnostic::{AuthoringError, Diagnostic, DiagnosticCode, Severity, SourceLocation};
-pub use evaluator::evaluate_connection;
+pub use evaluator::{evaluate_connection, evaluate_connection_at_shade_time};
 pub use export::export_materialx;
 pub use import::{adapt_openpbr_surface, AdapterReport, RuntimeSurface, RuntimeTextureInput};
 pub use ir::{
@@ -48,3 +50,10 @@ pub use reference::{
     reference_material_from_parameters_with_context, reference_material_with_context,
     ReferenceMaterial, ReferenceMaterialError, ReferenceShadeContext,
 };
+pub use shade_time::{ShadeTimeProvider, StaticShadeTimeContext};
+pub use session::{AuthoringEdit, AuthoringEditError, AuthoringSession};
+/// Validate a parsed document before publishing or editing it.
+pub fn validate_document(document: &Document) -> Result<(), AuthoringError> {
+    author_node::validate_document(document)?;
+    parse::validate_references(document)
+}

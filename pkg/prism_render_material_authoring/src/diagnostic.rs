@@ -29,6 +29,8 @@ pub enum DiagnosticCode {
     /// A connection points at a graph expression that this restricted
     /// adapter cannot evaluate without baking or executing MaterialX.
     UnsafeConnection,
+    /// A shade-time node requires a value that the caller did not provide.
+    ShadeTimeUnavailable,
 }
 
 /// One diagnostic with an optional XML source location.
@@ -112,5 +114,6 @@ fn code_name(code: DiagnosticCode) -> &'static str {
         DiagnosticCode::UnsupportedMaterial => "unsupported_material",
         DiagnosticCode::UnsupportedField => "unsupported_field",
         DiagnosticCode::UnsafeConnection => "unsafe_connection",
+        DiagnosticCode::ShadeTimeUnavailable => "shade_time_unavailable",
     }
 }
