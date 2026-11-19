@@ -198,7 +198,11 @@ fn dynamic_channels_match_on_device() {
         shader.push_str(&extract_fn(DYNAMIC_MASK_WESL, "dynamic_mask.wesl", name));
         shader.push('\n');
     }
-    for name in ["DISSOLVE_MASK_CELLS", "DISSOLVE_EDGE_WIDTH"] {
+    for name in [
+        "DISSOLVE_MASK_CELLS",
+        "DISSOLVE_QUANTIZE_LIMIT",
+        "DISSOLVE_EDGE_WIDTH",
+    ] {
         let start = DYNAMIC_MASK_WESL
             .find(&format!("const {name}:"))
             .unwrap_or_else(|| panic!("{name} missing from dynamic_mask.wesl"));
