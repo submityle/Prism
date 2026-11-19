@@ -289,6 +289,11 @@ fn parse_node(xml: &XmlDocument<'_>, element: XmlNode<'_, '_>) -> Result<Node, A
             )
         })
         .transpose()?;
+    let mut attributes = attrs(xml, element, &[])?;
+    // `datatype` and `value_type` are alternate spellings of the node value
+    // type, which is represented structurally by `Node::value_type`.
+    attributes.remove("datatype");
+    attributes.remove("value_type");
     Ok(Node {
         name,
         category,
@@ -297,7 +302,7 @@ fn parse_node(xml: &XmlDocument<'_>, element: XmlNode<'_, '_>) -> Result<Node, A
         value_type,
         inputs,
         outputs,
-        attributes: attrs(xml, element, &[])?,
+        attributes,
     })
 }
 

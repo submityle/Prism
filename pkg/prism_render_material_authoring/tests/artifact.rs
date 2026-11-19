@@ -62,6 +62,29 @@ fn generic_node_element_preserves_structure_and_runtime_category() {
 }
 
 #[test]
+fn node_value_type_declarations_survive_editor_round_trip_without_literals() {
+    let document = parse_materialx(
+        r#"<materialx>
+          <nodegraph name="g">
+            <image name="albedo" type="color3" file="albedo.exr"/>
+            <node name="generic" type="constant" datatype="float"/>
+            <node name="legacy" type="constant" value_type="color3" value="0.1, 0.2, 0.3"/>
+          </nodegraph>
+        </materialx>"#,
+    )
+    .expect("node type declarations parse");
+
+    let exported = export_materialx(&document);
+    assert!(exported.contains("<image name=\"albedo\" type=\"color3\""));
+    assert!(exported.contains("<node name=\"generic\" type=\"constant\" datatype=\"float\""));
+    assert!(!exported.contains("datatype=\"color3\" value_type="));
+    assert_eq!(
+        parse_materialx(&exported).expect("node type declarations round trip"),
+        document
+    );
+}
+
+#[test]
 fn direct_nodedef_identity_is_canonical_and_graph_instances_are_not_mislabeled() {
     let document = parse_materialx(
         r#"<materialx>

@@ -82,21 +82,16 @@ fn export_node(out: &mut String, node: &Node, indent: usize) {
     if node.generic_element {
         attrs.push_str(&format!(" type=\"{}\"", escape(&node.category)));
     }
-    if let Some(value) = &node.value {
-        let value_type = node
-            .value_type
-            .as_deref()
-            .unwrap_or(value.type_name.as_str());
+    if let Some(value_type) = node.value_type.as_deref() {
         let value_attribute = if node.generic_element {
             "datatype"
         } else {
             "type"
         };
-        attrs.push_str(&format!(
-            " {value_attribute}=\"{}\"{}",
-            escape(value_type),
-            value_attributes(value)
-        ));
+        attrs.push_str(&format!(" {value_attribute}=\"{}\"", escape(value_type)));
+    }
+    if let Some(value) = &node.value {
+        attrs.push_str(&value_attributes(value));
     }
     attrs.push_str(&attributes(&node.attributes));
     if node.inputs.is_empty() && node.outputs.is_empty() {
