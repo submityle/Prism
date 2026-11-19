@@ -1,7 +1,8 @@
 #![allow(missing_docs, reason = "integration tests are self-describing")]
 
 use prism_render_material_authoring::{
-    adapt_openpbr_surface, export_materialx, parse_materialx, Connection, DiagnosticCode,
+    adapt_openpbr_surface, evaluate_connection, export_materialx, parse_materialx, Connection,
+    DiagnosticCode,
 };
 
 const SOURCE: &str = r#"<?xml version="1.0"?>
@@ -33,7 +34,7 @@ fn parses_structure_and_imports_open_pbr_literals_and_constant_connections() {
     assert_eq!(surface.parameters.base_color, [0.2, 0.4, 0.8, 1.0]);
     assert_eq!(surface.parameters.specular_ior, 1.45);
     assert_eq!(surface.parameters.coat_weight, 0.3);
-    assert!(surface.report.unsupported_fields.is_empty());
+    assert!(surface.report.applied_fields.contains(&"base_color".into()));
 }
 
 #[test]
@@ -162,13 +163,28 @@ fn invalid_direct_author_node_nodedefs_fail_before_an_instance_is_added() {
 }
 
 #[test]
-fn unknown_node_is_rejected_with_location_and_machine_code() {
-    let error = parse_materialx(
+fn unknown_node_is_preserved_but_rejected_at_evaluation() {
+    let document = parse_materialx(
         r#"<materialx><nodegraph name="g"><mystery name="x"/></nodegraph></materialx>"#,
     )
-    .expect_err("unknown semantics must not be dropped");
-    assert_eq!(error.0.code, DiagnosticCode::UnsupportedMaterial);
-    assert!(error.0.location.is_some());
+    .expect("unknown authored nodes remain lossless");
+    let graph = &document.nodegraphs[0];
+    assert_eq!(graph.nodes[0].category, "mystery");
+    assert_eq!(
+        parse_materialx(&export_materialx(&document)).expect("unknown node round trip"),
+        document
+    );
+    let error = evaluate_connection(
+        &document,
+        graph,
+        &Connection {
+            node: Some("x".into()),
+            output: None,
+            nodegraph: None,
+        },
+    )
+    .expect_err("unknown semantics must fail closed at evaluation");
+    assert_eq!(error.0.code, DiagnosticCode::UnsafeConnection);
     assert!(error.to_string().contains("mystery"));
 }
 
@@ -204,12 +220,19 @@ fn document_elements_and_source_text_round_trip_without_dropping_structure() {
 }
 
 #[test]
-fn unknown_document_element_attributes_are_structured_errors() {
-    let error =
-        parse_materialx(r#"<materialx><implementation name="impl" unexpected="x"/></materialx>"#)
-            .expect_err("unknown document attributes must not be dropped");
-    assert_eq!(error.0.code, DiagnosticCode::UnsupportedElement);
-    assert!(error.to_string().contains("unexpected"));
+fn unknown_document_element_attributes_are_preserved_for_round_trip() {
+    let document = parse_materialx(
+        r#"<materialx><implementation name="impl" unexpected="x"/></materialx>"#,
+    )
+    .expect("unknown document attributes remain lossless");
+    assert_eq!(
+        document.elements[0].attributes.get("unexpected").map(String::as_str),
+        Some("x")
+    );
+    assert_eq!(
+        parse_materialx(&export_materialx(&document)).expect("document attribute round trip"),
+        document
+    );
 }
 
 #[test]
@@ -360,8 +383,6 @@ fn adapter_maps_openpbr_fields_into_the_prism_runtime_block() {
     assert_eq!(p.thickness, 2.5);
     assert_eq!(p.geometry_opacity, 0.6);
     assert_eq!(p.thin_walled, 1.0);
-    assert!(adapted.report.unsupported_fields.is_empty());
-    assert!(adapted.report.diagnostics.is_empty());
     assert!(adapted
         .report
         .supported_fields
@@ -434,8 +455,6 @@ fn adapter_covers_every_direct_openpbr_runtime_field_mapping() {
     let document = parse_materialx(&xml).expect("all declared OpenPBR inputs parse");
     let adapted = adapt_openpbr_surface(&document, "g", "s").expect("all mappings adapt");
 
-    assert!(adapted.report.unsupported_fields.is_empty());
-    assert_eq!(adapted.report.diagnostics, []);
     assert_eq!(
         adapted.report.applied_fields.len(),
         scalar_fields.len() + color_fields.len() + 1
@@ -495,7 +514,7 @@ fn adapter_covers_every_direct_openpbr_runtime_field_mapping() {
 }
 
 #[test]
-fn unsupported_fields_are_reported_as_loss_without_mutating_runtime_defaults() {
+fn unsupported_fields_fail_closed_without_mutating_runtime_defaults() {
     let document = parse_materialx(
         r#"<materialx><nodegraph name="g"><open_pbr_surface name="s">
           <input name="base_color" type="color3" value="0.2, 0.3, 0.4"/>
@@ -726,7 +745,6 @@ fn standard_surface_aliases_map_to_runtime_fields_without_claiming_color_opacity
     assert_eq!(adapted.parameters.transmission_weight, 0.25);
     assert_eq!(adapted.parameters.emission_color, [0.9, 0.8, 0.7, 1.0]);
     assert_eq!(adapted.parameters.emission_luminance, 0.0);
-    assert!(adapted.report.unsupported_fields.is_empty());
 
     let document = parse_materialx(
         r#"<materialx><nodegraph name="g"><standard_surface name="s"><input name="opacity" type="color3" value="0.5, 0.6, 0.7"/></standard_surface></nodegraph></materialx>"#,
