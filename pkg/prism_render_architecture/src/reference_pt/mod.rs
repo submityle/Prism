@@ -102,6 +102,7 @@ pub mod fresnel_blend;
 pub mod ggx_energy;
 pub mod halton;
 pub mod integrator;
+pub mod layered;
 pub mod metal;
 pub mod microfacet;
 pub mod microfacet_aniso;

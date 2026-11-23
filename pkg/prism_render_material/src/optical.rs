@@ -1,0 +1,1709 @@
+//! Typed, bounded optical-composition IR for the L0 material admission gate.
+//!
+//! The IR keeps parameter interpolation separate from response composition and
+//! from geometric coverage.  A graph is admitted only after all reachable
+//! inputs have a valid type, the dependency graph is acyclic, and its measured
+//! cost fits the caller's finite budget.  The hash is derived from the
+//! dependency-first topology and never from authoring node ids.
+
+use alloc::{collections::BTreeMap, vec::Vec};
+use core::fmt;
+
+/// Version of the canonical L0 optical graph encoding.
+pub const OPTICAL_IR_VERSION: u16 = 1;
+
+/// A stable identity for the parameter schema of a terminal surface closure.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct ClosureSchemaId(u64);
+
+impl ClosureSchemaId {
+    /// Creates a schema identity. Zero is reserved and is rejected at admission.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the encoded schema identity.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Stable identity of an authoring node. It is used for diagnostics only and
+/// is deliberately excluded from the canonical graph hash.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct OpticalNodeId(u32);
+
+impl OpticalNodeId {
+    /// Creates a node identity.
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// Returns the node identity.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// The only port types admitted by the L0 optical IR.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub enum OpticalPortType {
+    /// A finite scalar, used by the initial weight operators.
+    Scalar,
+    /// A non-negative RGB value.
+    Color,
+    /// A finite non-zero normal vector.
+    Normal,
+    /// Geometric coverage in the closed unit interval.
+    Coverage,
+    /// A surface response or a composited surface closure.
+    SurfaceClosure,
+    /// A two-sided dielectric interface.
+    Interface,
+    /// A homogeneous absorbing medium.
+    Medium,
+}
+
+/// A typed scalar output port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ScalarPort {
+    node: OpticalNodeId,
+}
+
+/// A typed color output port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ColorPort {
+    node: OpticalNodeId,
+}
+
+/// A typed normal output port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct NormalPort {
+    node: OpticalNodeId,
+}
+
+/// A typed coverage output port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct CoveragePort {
+    node: OpticalNodeId,
+}
+
+/// A typed surface-closure output port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct SurfaceClosurePort {
+    node: OpticalNodeId,
+    schema: Option<ClosureSchemaId>,
+}
+
+/// A typed interface output port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct InterfacePort {
+    node: OpticalNodeId,
+}
+
+/// A typed medium output port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct MediumPort {
+    node: OpticalNodeId,
+}
+
+macro_rules! port_accessors {
+    ($($name:ident : $ty:ty),+ $(,)?) => {
+        $(
+            impl $ty {
+                /// Returns the node that produces this port.
+                pub const fn node_id(self) -> OpticalNodeId {
+                    self.node
+                }
+
+                /// Returns the statically known port type.
+                pub const fn port_type(self) -> OpticalPortType {
+                    OpticalPortType::$name
+                }
+            }
+        )+
+    };
+}
+
+port_accessors!(
+    Scalar: ScalarPort,
+    Color: ColorPort,
+    Normal: NormalPort,
+    Coverage: CoveragePort,
+    SurfaceClosure: SurfaceClosurePort,
+    Interface: InterfacePort,
+    Medium: MediumPort,
+);
+
+impl SurfaceClosurePort {
+    /// Returns the parameter schema when this port is still parameter-shaped.
+    /// Composed responses intentionally return `None` and cannot be blended as
+    /// parameters without an explicit terminal schema.
+    pub const fn schema(self) -> Option<ClosureSchemaId> {
+        self.schema
+    }
+}
+
+/// A raw node specification accepted by the graph validator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpticalNode {
+    /// Diagnostic/source identity. It does not participate in hashing.
+    pub id: OpticalNodeId,
+    /// The operation and its input references.
+    pub op: OpticalOp,
+}
+
+impl OpticalNode {
+    /// Creates a raw node specification.
+    pub const fn new(id: OpticalNodeId, op: OpticalOp) -> Self {
+        Self { id, op }
+    }
+}
+
+/// L0 optical operations and typed input references.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OpticalOp {
+    /// A scalar source. Weight consumers additionally require `[0, 1]`.
+    ScalarConstant { value: f32 },
+    /// A non-negative RGB source.
+    ColorConstant { value: [f32; 3] },
+    /// A finite non-zero normal source.
+    NormalConstant { value: [f32; 3] },
+    /// A geometric coverage source in `[0, 1]`.
+    CoverageConstant { value: f32 },
+    /// A terminal surface closure with a parameter schema and stable content key.
+    SurfaceClosure {
+        schema: ClosureSchemaId,
+        content_hash: u64,
+    },
+    /// A two-sided dielectric interface.
+    Interface { eta_a: f32, eta_b: f32 },
+    /// A homogeneous absorbing medium with scene-space thickness.
+    Medium {
+        absorption: [f32; 3],
+        thickness: f32,
+    },
+    /// Field-wise interpolation of two closures with the same parameter schema.
+    ParameterBlend {
+        a: OpticalNodeId,
+        b: OpticalNodeId,
+        weight: OpticalNodeId,
+    },
+    /// Area-fraction response mixture. The complete mixed PDF is retained.
+    Mix {
+        a: OpticalNodeId,
+        b: OpticalNodeId,
+        weight: OpticalNodeId,
+    },
+    /// Ordered interface composition: top, bottom, interface, and absorption medium.
+    Layer {
+        top: OpticalNodeId,
+        bottom: OpticalNodeId,
+        interface: OpticalNodeId,
+        medium: OpticalNodeId,
+    },
+    /// Applies geometric coverage to a surface closure.
+    Coverage {
+        surface: OpticalNodeId,
+        mask: OpticalNodeId,
+    },
+}
+
+impl OpticalOp {
+    /// Returns the fixed output port type of an operation.
+    pub const fn output_type(&self) -> OpticalPortType {
+        match self {
+            Self::ScalarConstant { .. } => OpticalPortType::Scalar,
+            Self::ColorConstant { .. } => OpticalPortType::Color,
+            Self::NormalConstant { .. } => OpticalPortType::Normal,
+            Self::CoverageConstant { .. } => OpticalPortType::Coverage,
+            Self::SurfaceClosure { .. }
+            | Self::ParameterBlend { .. }
+            | Self::Mix { .. }
+            | Self::Layer { .. }
+            | Self::Coverage { .. } => OpticalPortType::SurfaceClosure,
+            Self::Interface { .. } => OpticalPortType::Interface,
+            Self::Medium { .. } => OpticalPortType::Medium,
+        }
+    }
+
+    /// Returns the ordered input signature of this operation.
+    pub const fn input_types(&self) -> &'static [OpticalPortType] {
+        match self {
+            Self::ParameterBlend { .. } | Self::Mix { .. } => &[
+                OpticalPortType::SurfaceClosure,
+                OpticalPortType::SurfaceClosure,
+                OpticalPortType::Scalar,
+            ],
+            Self::Layer { .. } => &[
+                OpticalPortType::SurfaceClosure,
+                OpticalPortType::SurfaceClosure,
+                OpticalPortType::Interface,
+                OpticalPortType::Medium,
+            ],
+            Self::Coverage { .. } => &[OpticalPortType::SurfaceClosure, OpticalPortType::Coverage],
+            _ => &[],
+        }
+    }
+
+    fn dependencies(&self) -> Vec<(OpticalNodeId, &'static str)> {
+        match self {
+            Self::ParameterBlend { a, b, weight } | Self::Mix { a, b, weight } => {
+                vec![(*a, "a"), (*b, "b"), (*weight, "weight")]
+            }
+            Self::Layer {
+                top,
+                bottom,
+                interface,
+                medium,
+            } => vec![
+                (*top, "top"),
+                (*bottom, "bottom"),
+                (*interface, "interface"),
+                (*medium, "medium"),
+            ],
+            Self::Coverage { surface, mask } => {
+                vec![(*surface, "surface"), (*mask, "mask")]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Finite resource limits for L0 admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpticalBudget {
+    /// Maximum reachable node count.
+    pub max_nodes: u64,
+    /// Maximum number of dependency edges.
+    pub max_edges: u64,
+    /// Maximum dependency depth, with a source at depth one.
+    pub max_depth: u64,
+    /// Maximum estimated parameter words.
+    pub max_parameter_words: u64,
+    /// Maximum texture bindings reserved by the program.
+    pub max_texture_bindings: u64,
+    /// Maximum estimated optical instruction cost.
+    pub max_instruction_cost: u64,
+}
+
+impl OpticalBudget {
+    /// Creates a finite budget.
+    pub const fn new(
+        max_nodes: u64,
+        max_edges: u64,
+        max_depth: u64,
+        max_parameter_words: u64,
+        max_texture_bindings: u64,
+        max_instruction_cost: u64,
+    ) -> Self {
+        Self {
+            max_nodes,
+            max_edges,
+            max_depth,
+            max_parameter_words,
+            max_texture_bindings,
+            max_instruction_cost,
+        }
+    }
+}
+
+impl Default for OpticalBudget {
+    fn default() -> Self {
+        Self::new(256, 1_024, 64, 4_096, 128, 4_096)
+    }
+}
+
+/// Measured upper-bound cost of an admitted optical program.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OpticalCost {
+    /// Reachable node count.
+    pub nodes: u64,
+    /// Dependency edge count.
+    pub edges: u64,
+    /// Maximum dependency depth.
+    pub depth: u64,
+    /// Estimated parameter words.
+    pub parameter_words: u64,
+    /// Reserved texture bindings.
+    pub texture_bindings: u64,
+    /// Estimated optical instruction cost.
+    pub instruction_cost: u64,
+}
+
+/// Stable hash of the canonical dependency-first optical topology.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct OpticalGraphHash(u64);
+
+impl OpticalGraphHash {
+    /// Returns the hash as a portable integer.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A graph that has passed structural identity checks and can be admitted with
+/// a finite budget.
+#[derive(Clone, Debug)]
+pub struct OpticalGraph {
+    nodes: Vec<OpticalNode>,
+    root: OpticalNodeId,
+}
+
+impl OpticalGraph {
+    /// Creates a graph from raw nodes. Type, cycle, and budget checks happen in
+    /// [`Self::admit`] so callers can distinguish structure from admission.
+    pub fn new(nodes: Vec<OpticalNode>, root: OpticalNodeId) -> Result<Self, OpticalError> {
+        if nodes.is_empty() {
+            return Err(OpticalError::EmptyGraph);
+        }
+
+        let mut ids = BTreeMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            if ids.insert(node.id, index).is_some() {
+                return Err(OpticalError::DuplicateNodeId(node.id));
+            }
+        }
+        if !ids.contains_key(&root) {
+            return Err(OpticalError::MissingRoot(root));
+        }
+        Ok(Self { nodes, root })
+    }
+
+    /// Returns the root node identity.
+    pub const fn root(&self) -> OpticalNodeId {
+        self.root
+    }
+
+    /// Admits the graph and returns its canonical, dependency-first program.
+    pub fn admit(&self, budget: OpticalBudget) -> Result<OpticalProgram, OpticalError> {
+        let index = self.index_by_id();
+        let mut state = BTreeMap::<OpticalNodeId, VisitState>::new();
+        let mut topo = Vec::new();
+        let mut stack = vec![(self.root, false)];
+
+        while let Some((id, expanded)) = stack.pop() {
+            let node = &self.nodes[*index.get(&id).ok_or(OpticalError::MissingRoot(id))?];
+            if expanded {
+                state.insert(id, VisitState::Done);
+                topo.push(id);
+                continue;
+            }
+
+            match state.get(&id).copied() {
+                Some(VisitState::Done) => continue,
+                Some(VisitState::Active) => return Err(OpticalError::Cycle { node: id }),
+                None => {}
+            }
+            state.insert(id, VisitState::Active);
+            stack.push((id, true));
+
+            let dependencies = node.op.dependencies();
+            for (dependency, input) in dependencies.iter().rev() {
+                if !index.contains_key(dependency) {
+                    return Err(OpticalError::MissingInput {
+                        node: id,
+                        input,
+                        target: *dependency,
+                    });
+                }
+                if state.get(dependency).copied() == Some(VisitState::Active) {
+                    return Err(OpticalError::Cycle { node: *dependency });
+                }
+                if state.get(dependency).copied() != Some(VisitState::Done) {
+                    stack.push((*dependency, false));
+                }
+            }
+        }
+
+        let mut infos = BTreeMap::<OpticalNodeId, NodeInfo>::new();
+        let mut cost = OpticalCost {
+            nodes: topo.len() as u64,
+            ..OpticalCost::default()
+        };
+        let mut canonical_index = BTreeMap::new();
+        for (position, id) in topo.iter().copied().enumerate() {
+            canonical_index.insert(id, position as u32);
+        }
+
+        for id in topo.iter().copied() {
+            let node = &self.nodes[*index.get(&id).ok_or(OpticalError::MissingRoot(id))?];
+            let info = validate_and_measure(node, &infos)?;
+            cost.edges = checked_add(cost.edges, info.edges, BudgetResource::Edges)?;
+            cost.parameter_words = checked_add(
+                cost.parameter_words,
+                info.parameter_words,
+                BudgetResource::ParameterWords,
+            )?;
+            cost.texture_bindings = checked_add(
+                cost.texture_bindings,
+                info.texture_bindings,
+                BudgetResource::TextureBindings,
+            )?;
+            cost.instruction_cost = checked_add(
+                cost.instruction_cost,
+                info.instruction_cost,
+                BudgetResource::InstructionCost,
+            )?;
+            cost.depth = cost.depth.max(info.depth);
+            infos.insert(id, info);
+        }
+
+        root_type(
+            *infos
+                .get(&self.root)
+                .expect("root is always visited before admission"),
+        )?;
+        enforce_budget(&cost, budget)?;
+        let hash = hash_program(&topo, &index, &canonical_index, &self.nodes)?;
+        let nodes = topo
+            .iter()
+            .map(|id| self.nodes[*index.get(id).expect("topology id was indexed")].clone())
+            .collect();
+
+        Ok(OpticalProgram {
+            nodes,
+            root: self.root,
+            hash,
+            cost,
+        })
+    }
+
+    fn index_by_id(&self) -> BTreeMap<OpticalNodeId, usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.id, index))
+            .collect()
+    }
+}
+
+/// A validated, budget-admitted optical program.
+#[derive(Clone, Debug)]
+pub struct OpticalProgram {
+    nodes: Vec<OpticalNode>,
+    root: OpticalNodeId,
+    hash: OpticalGraphHash,
+    cost: OpticalCost,
+}
+
+impl OpticalProgram {
+    /// Returns nodes in canonical dependency-first order.
+    pub fn nodes(&self) -> &[OpticalNode] {
+        &self.nodes
+    }
+
+    /// Returns the root identity from the source graph.
+    pub const fn root(&self) -> OpticalNodeId {
+        self.root
+    }
+
+    /// Returns the stable topology hash.
+    pub const fn hash(&self) -> OpticalGraphHash {
+        self.hash
+    }
+
+    /// Returns the measured finite cost used for admission.
+    pub const fn cost(&self) -> OpticalCost {
+        self.cost
+    }
+
+    /// Returns the canonical dependency-first node identities.
+    pub fn topological_order(&self) -> impl Iterator<Item = OpticalNodeId> + '_ {
+        self.nodes.iter().map(|node| node.id)
+    }
+}
+
+/// Convenience builder whose methods expose typed ports rather than raw ids.
+#[derive(Clone, Debug, Default)]
+pub struct OpticalGraphBuilder {
+    nodes: Vec<OpticalNode>,
+    next_id: u32,
+}
+
+impl OpticalGraphBuilder {
+    /// Creates an empty typed graph builder.
+    pub const fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    /// Adds a scalar source.
+    pub fn scalar(&mut self, value: f32) -> Result<ScalarPort, OpticalError> {
+        let id = self.reserve_id()?;
+        if !value.is_finite() {
+            return Err(invalid(id, "value", InvalidValueReason::NonFinite));
+        }
+        self.nodes
+            .push(OpticalNode::new(id, OpticalOp::ScalarConstant { value }));
+        Ok(ScalarPort { node: id })
+    }
+
+    /// Adds a non-negative color source.
+    pub fn color(&mut self, value: [f32; 3]) -> Result<ColorPort, OpticalError> {
+        let id = self.reserve_id()?;
+        validate_color(id, value)?;
+        self.nodes
+            .push(OpticalNode::new(id, OpticalOp::ColorConstant { value }));
+        Ok(ColorPort { node: id })
+    }
+
+    /// Adds a finite non-zero normal source.
+    pub fn normal(&mut self, value: [f32; 3]) -> Result<NormalPort, OpticalError> {
+        let id = self.reserve_id()?;
+        validate_normal(id, value)?;
+        self.nodes
+            .push(OpticalNode::new(id, OpticalOp::NormalConstant { value }));
+        Ok(NormalPort { node: id })
+    }
+
+    /// Adds a geometric coverage source.
+    pub fn coverage_mask(&mut self, value: f32) -> Result<CoveragePort, OpticalError> {
+        let id = self.reserve_id()?;
+        validate_unit(id, "coverage", value)?;
+        self.nodes
+            .push(OpticalNode::new(id, OpticalOp::CoverageConstant { value }));
+        Ok(CoveragePort { node: id })
+    }
+
+    /// Adds a terminal surface closure with a zero content key.
+    pub fn surface(&mut self, schema: ClosureSchemaId) -> Result<SurfaceClosurePort, OpticalError> {
+        self.surface_with_content_hash(schema, 0)
+    }
+
+    /// Adds a terminal surface closure with an explicit stable content key.
+    pub fn surface_with_content_hash(
+        &mut self,
+        schema: ClosureSchemaId,
+        content_hash: u64,
+    ) -> Result<SurfaceClosurePort, OpticalError> {
+        let id = self.reserve_id()?;
+        validate_schema(id, schema)?;
+        self.nodes.push(OpticalNode::new(
+            id,
+            OpticalOp::SurfaceClosure {
+                schema,
+                content_hash,
+            },
+        ));
+        Ok(SurfaceClosurePort {
+            node: id,
+            schema: Some(schema),
+        })
+    }
+
+    /// Adds a two-sided interface.
+    pub fn interface(&mut self, eta_a: f32, eta_b: f32) -> Result<InterfacePort, OpticalError> {
+        let id = self.reserve_id()?;
+        validate_positive(id, "eta_a", eta_a)?;
+        validate_positive(id, "eta_b", eta_b)?;
+        self.nodes
+            .push(OpticalNode::new(id, OpticalOp::Interface { eta_a, eta_b }));
+        Ok(InterfacePort { node: id })
+    }
+
+    /// Adds a homogeneous absorbing medium.
+    pub fn medium(
+        &mut self,
+        absorption: [f32; 3],
+        thickness: f32,
+    ) -> Result<MediumPort, OpticalError> {
+        let id = self.reserve_id()?;
+        for (index, value) in absorption.into_iter().enumerate() {
+            validate_non_negative(id, COMPONENT_FIELDS[index], value)?;
+        }
+        validate_non_negative(id, "thickness", thickness)?;
+        self.nodes.push(OpticalNode::new(
+            id,
+            OpticalOp::Medium {
+                absorption,
+                thickness,
+            },
+        ));
+        Ok(MediumPort { node: id })
+    }
+
+    /// Adds typed field-wise parameter interpolation.
+    pub fn parameter_blend(
+        &mut self,
+        a: SurfaceClosurePort,
+        b: SurfaceClosurePort,
+        weight: ScalarPort,
+    ) -> Result<SurfaceClosurePort, OpticalError> {
+        let id = self.reserve_id()?;
+        let (Some(a_schema), Some(b_schema)) = (a.schema, b.schema) else {
+            return Err(OpticalError::ParameterBlendRequiresSchema { node: id });
+        };
+        if a_schema != b_schema {
+            return Err(OpticalError::SchemaMismatch {
+                node: id,
+                input: "b",
+                expected: a_schema,
+                actual: b_schema,
+            });
+        }
+        self.nodes.push(OpticalNode::new(
+            id,
+            OpticalOp::ParameterBlend {
+                a: a.node,
+                b: b.node,
+                weight: weight.node,
+            },
+        ));
+        Ok(SurfaceClosurePort {
+            node: id,
+            schema: Some(a_schema),
+        })
+    }
+
+    /// Adds typed area-fraction response mixing.
+    pub fn mix(
+        &mut self,
+        a: SurfaceClosurePort,
+        b: SurfaceClosurePort,
+        weight: ScalarPort,
+    ) -> Result<SurfaceClosurePort, OpticalError> {
+        let id = self.reserve_id()?;
+        self.nodes.push(OpticalNode::new(
+            id,
+            OpticalOp::Mix {
+                a: a.node,
+                b: b.node,
+                weight: weight.node,
+            },
+        ));
+        Ok(SurfaceClosurePort {
+            node: id,
+            schema: None,
+        })
+    }
+
+    /// Adds typed ordered optical layering.
+    pub fn layer(
+        &mut self,
+        top: SurfaceClosurePort,
+        bottom: SurfaceClosurePort,
+        interface: InterfacePort,
+        medium: MediumPort,
+    ) -> Result<SurfaceClosurePort, OpticalError> {
+        let id = self.reserve_id()?;
+        self.nodes.push(OpticalNode::new(
+            id,
+            OpticalOp::Layer {
+                top: top.node,
+                bottom: bottom.node,
+                interface: interface.node,
+                medium: medium.node,
+            },
+        ));
+        Ok(SurfaceClosurePort {
+            node: id,
+            schema: None,
+        })
+    }
+
+    /// Adds typed geometric coverage around a surface closure.
+    pub fn coverage(
+        &mut self,
+        surface: SurfaceClosurePort,
+        mask: CoveragePort,
+    ) -> Result<SurfaceClosurePort, OpticalError> {
+        let id = self.reserve_id()?;
+        self.nodes.push(OpticalNode::new(
+            id,
+            OpticalOp::Coverage {
+                surface: surface.node,
+                mask: mask.node,
+            },
+        ));
+        Ok(SurfaceClosurePort {
+            node: id,
+            schema: surface.schema,
+        })
+    }
+
+    /// Finishes the graph and runs the complete L0 admission gate.
+    pub fn finish(
+        self,
+        root: SurfaceClosurePort,
+        budget: OpticalBudget,
+    ) -> Result<OpticalProgram, OpticalError> {
+        OpticalGraph::new(self.nodes, root.node)?.admit(budget)
+    }
+
+    fn reserve_id(&mut self) -> Result<OpticalNodeId, OpticalError> {
+        let id = OpticalNodeId::new(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(OpticalError::NodeIdExhausted)?;
+        Ok(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VisitState {
+    Active,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NodeInfo {
+    kind: OpticalPortType,
+    schema: Option<ClosureSchemaId>,
+    scalar_value: Option<f32>,
+    depth: u64,
+    edges: u64,
+    parameter_words: u64,
+    texture_bindings: u64,
+    instruction_cost: u64,
+}
+
+/// Resource named by a budget failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BudgetResource {
+    /// Reachable nodes.
+    Nodes,
+    /// Dependency edges.
+    Edges,
+    /// Dependency depth.
+    Depth,
+    /// Parameter words.
+    ParameterWords,
+    /// Texture bindings.
+    TextureBindings,
+    /// Optical instruction cost.
+    InstructionCost,
+}
+
+/// Why a value failed semantic validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidValueReason {
+    /// The value contains NaN or infinity.
+    NonFinite,
+    /// The value is negative where the contract requires non-negative data.
+    Negative,
+    /// The value is outside `[0, 1]`.
+    OutsideUnitInterval,
+    /// The value must be strictly positive.
+    NonPositive,
+    /// The normal vector has zero length.
+    ZeroLength,
+    /// The schema identity is reserved.
+    ReservedSchema,
+}
+
+/// Explicit failure returned by graph construction or admission.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OpticalError {
+    /// No node was supplied.
+    EmptyGraph,
+    /// Two nodes use the same diagnostic identity.
+    DuplicateNodeId(OpticalNodeId),
+    /// The requested root is absent.
+    MissingRoot(OpticalNodeId),
+    /// A reachable input reference is absent.
+    MissingInput {
+        /// Referencing node.
+        node: OpticalNodeId,
+        /// Named input port.
+        input: &'static str,
+        /// Missing target.
+        target: OpticalNodeId,
+    },
+    /// A dependency cycle was found.
+    Cycle { node: OpticalNodeId },
+    /// An input has the wrong runtime type.
+    TypeMismatch {
+        /// Referencing node.
+        node: OpticalNodeId,
+        /// Named input port.
+        input: &'static str,
+        /// Required type.
+        expected: OpticalPortType,
+        /// Actual type.
+        actual: OpticalPortType,
+    },
+    /// Parameter blending was requested for different schemas.
+    SchemaMismatch {
+        /// Referencing node.
+        node: OpticalNodeId,
+        /// Named input port.
+        input: &'static str,
+        /// Required schema.
+        expected: ClosureSchemaId,
+        /// Actual schema.
+        actual: ClosureSchemaId,
+    },
+    /// A parameter blend consumed a composed response without a schema.
+    ParameterBlendRequiresSchema { node: OpticalNodeId },
+    /// A value failed finite/range validation.
+    InvalidValue {
+        /// Node containing the value.
+        node: OpticalNodeId,
+        /// Field name.
+        field: &'static str,
+        /// Validation reason.
+        reason: InvalidValueReason,
+    },
+    /// The root is not a surface closure.
+    RootType {
+        /// Actual root type.
+        actual: OpticalPortType,
+    },
+    /// A checked cost addition overflowed.
+    CostOverflow { resource: BudgetResource },
+    /// A builder exhausted the node id space.
+    NodeIdExhausted,
+    /// A finite resource limit was exceeded.
+    BudgetExceeded {
+        /// Resource that exceeded its limit.
+        resource: BudgetResource,
+        /// Configured limit.
+        limit: u64,
+        /// Measured cost.
+        actual: u64,
+    },
+}
+
+fn validate_and_measure(
+    node: &OpticalNode,
+    infos: &BTreeMap<OpticalNodeId, NodeInfo>,
+) -> Result<NodeInfo, OpticalError> {
+    let id = node.id;
+    let operation = &node.op;
+    let base = |kind, schema, scalar_value, depth, parameter_words, instruction_cost| NodeInfo {
+        kind,
+        schema,
+        scalar_value,
+        depth,
+        edges: operation.dependencies().len() as u64,
+        parameter_words,
+        texture_bindings: 0,
+        instruction_cost,
+    };
+    match operation {
+        OpticalOp::ScalarConstant { value } => {
+            if !value.is_finite() {
+                return Err(invalid(id, "value", InvalidValueReason::NonFinite));
+            }
+            Ok(base(OpticalPortType::Scalar, None, Some(*value), 1, 1, 0))
+        }
+        OpticalOp::ColorConstant { value } => {
+            validate_color(id, *value)?;
+            Ok(base(OpticalPortType::Color, None, None, 1, 3, 0))
+        }
+        OpticalOp::NormalConstant { value } => {
+            validate_normal(id, *value)?;
+            Ok(base(OpticalPortType::Normal, None, None, 1, 3, 0))
+        }
+        OpticalOp::CoverageConstant { value } => {
+            validate_unit(id, "coverage", *value)?;
+            Ok(base(OpticalPortType::Coverage, None, None, 1, 1, 0))
+        }
+        OpticalOp::SurfaceClosure {
+            schema,
+            content_hash: _,
+        } => {
+            validate_schema(id, *schema)?;
+            Ok(base(
+                OpticalPortType::SurfaceClosure,
+                Some(*schema),
+                None,
+                1,
+                16,
+                0,
+            ))
+        }
+        OpticalOp::Interface { eta_a, eta_b } => {
+            validate_positive(id, "eta_a", *eta_a)?;
+            validate_positive(id, "eta_b", *eta_b)?;
+            Ok(base(OpticalPortType::Interface, None, None, 1, 2, 1))
+        }
+        OpticalOp::Medium {
+            absorption,
+            thickness,
+        } => {
+            for (index, value) in absorption.iter().copied().enumerate() {
+                validate_non_negative(id, COMPONENT_FIELDS[index], value)?;
+            }
+            validate_non_negative(id, "thickness", *thickness)?;
+            Ok(base(OpticalPortType::Medium, None, None, 1, 4, 2))
+        }
+        OpticalOp::ParameterBlend { a, b, weight } => {
+            let a_info = require_info(infos, id, "a", *a, OpticalPortType::SurfaceClosure)?;
+            let b_info = require_info(infos, id, "b", *b, OpticalPortType::SurfaceClosure)?;
+            require_weight(infos, id, "weight", *weight)?;
+            let a_schema = a_info
+                .schema
+                .ok_or(OpticalError::ParameterBlendRequiresSchema { node: id })?;
+            let b_schema = b_info
+                .schema
+                .ok_or(OpticalError::ParameterBlendRequiresSchema { node: id })?;
+            if a_schema != b_schema {
+                return Err(OpticalError::SchemaMismatch {
+                    node: id,
+                    input: "b",
+                    expected: a_schema,
+                    actual: b_schema,
+                });
+            }
+            let depth = 1 + a_info.depth.max(b_info.depth);
+            Ok(base(
+                OpticalPortType::SurfaceClosure,
+                Some(a_schema),
+                None,
+                depth,
+                1,
+                2,
+            ))
+        }
+        OpticalOp::Mix { a, b, weight } => {
+            let a_info = require_info(infos, id, "a", *a, OpticalPortType::SurfaceClosure)?;
+            let b_info = require_info(infos, id, "b", *b, OpticalPortType::SurfaceClosure)?;
+            require_weight(infos, id, "weight", *weight)?;
+            let depth = 1 + a_info.depth.max(b_info.depth);
+            Ok(base(
+                OpticalPortType::SurfaceClosure,
+                None,
+                None,
+                depth,
+                1,
+                5,
+            ))
+        }
+        OpticalOp::Layer {
+            top,
+            bottom,
+            interface,
+            medium,
+        } => {
+            let top_info = require_info(infos, id, "top", *top, OpticalPortType::SurfaceClosure)?;
+            let bottom_info = require_info(
+                infos,
+                id,
+                "bottom",
+                *bottom,
+                OpticalPortType::SurfaceClosure,
+            )?;
+            let interface_info = require_info(
+                infos,
+                id,
+                "interface",
+                *interface,
+                OpticalPortType::Interface,
+            )?;
+            let medium_info = require_info(infos, id, "medium", *medium, OpticalPortType::Medium)?;
+            let depth = 1 + top_info
+                .depth
+                .max(bottom_info.depth)
+                .max(interface_info.depth)
+                .max(medium_info.depth);
+            Ok(base(
+                OpticalPortType::SurfaceClosure,
+                None,
+                None,
+                depth,
+                4,
+                12,
+            ))
+        }
+        OpticalOp::Coverage { surface, mask } => {
+            let surface_info = require_info(
+                infos,
+                id,
+                "surface",
+                *surface,
+                OpticalPortType::SurfaceClosure,
+            )?;
+            let mask_info = require_info(infos, id, "mask", *mask, OpticalPortType::Coverage)?;
+            let depth = 1 + surface_info.depth.max(mask_info.depth);
+            Ok(base(
+                OpticalPortType::SurfaceClosure,
+                surface_info.schema,
+                None,
+                depth,
+                1,
+                1,
+            ))
+        }
+    }
+}
+
+fn require_info<'a>(
+    infos: &'a BTreeMap<OpticalNodeId, NodeInfo>,
+    node: OpticalNodeId,
+    input: &'static str,
+    target: OpticalNodeId,
+    expected: OpticalPortType,
+) -> Result<&'a NodeInfo, OpticalError> {
+    let info = infos.get(&target).ok_or(OpticalError::MissingInput {
+        node,
+        input,
+        target,
+    })?;
+    if info.kind != expected {
+        return Err(OpticalError::TypeMismatch {
+            node,
+            input,
+            expected,
+            actual: info.kind,
+        });
+    }
+    Ok(info)
+}
+
+fn require_weight(
+    infos: &BTreeMap<OpticalNodeId, NodeInfo>,
+    node: OpticalNodeId,
+    input: &'static str,
+    target: OpticalNodeId,
+) -> Result<(), OpticalError> {
+    let info = require_info(infos, node, input, target, OpticalPortType::Scalar)?;
+    debug_assert_eq!(info.kind, OpticalPortType::Scalar);
+    if let Some(value) = info.scalar_value {
+        if !(0.0..=1.0).contains(&value) {
+            return Err(OpticalError::InvalidValue {
+                node: target,
+                field: "weight",
+                reason: InvalidValueReason::OutsideUnitInterval,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn enforce_budget(cost: &OpticalCost, budget: OpticalBudget) -> Result<(), OpticalError> {
+    let checks = [
+        (BudgetResource::Nodes, cost.nodes, budget.max_nodes),
+        (BudgetResource::Edges, cost.edges, budget.max_edges),
+        (BudgetResource::Depth, cost.depth, budget.max_depth),
+        (
+            BudgetResource::ParameterWords,
+            cost.parameter_words,
+            budget.max_parameter_words,
+        ),
+        (
+            BudgetResource::TextureBindings,
+            cost.texture_bindings,
+            budget.max_texture_bindings,
+        ),
+        (
+            BudgetResource::InstructionCost,
+            cost.instruction_cost,
+            budget.max_instruction_cost,
+        ),
+    ];
+    for (resource, actual, limit) in checks {
+        if actual > limit {
+            return Err(OpticalError::BudgetExceeded {
+                resource,
+                limit,
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn checked_add(lhs: u64, rhs: u64, resource: BudgetResource) -> Result<u64, OpticalError> {
+    lhs.checked_add(rhs)
+        .ok_or(OpticalError::CostOverflow { resource })
+}
+
+fn hash_program(
+    topo: &[OpticalNodeId],
+    index: &BTreeMap<OpticalNodeId, usize>,
+    canonical_index: &BTreeMap<OpticalNodeId, u32>,
+    nodes: &[OpticalNode],
+) -> Result<OpticalGraphHash, OpticalError> {
+    let mut hash = Fnv64::new();
+    hash.write_u16(OPTICAL_IR_VERSION);
+    hash.write_u32(topo.len() as u32);
+    for id in topo.iter().copied() {
+        let node = &nodes[*index.get(&id).ok_or(OpticalError::MissingRoot(id))?];
+        hash.write_u8(node.op.output_type() as u8);
+        match &node.op {
+            OpticalOp::ScalarConstant { value } => {
+                hash.write_u8(0);
+                hash.write_f32(*value);
+            }
+            OpticalOp::ColorConstant { value } => {
+                hash.write_u8(1);
+                for component in value {
+                    hash.write_f32(*component);
+                }
+            }
+            OpticalOp::NormalConstant { value } => {
+                hash.write_u8(2);
+                for component in value {
+                    hash.write_f32(*component);
+                }
+            }
+            OpticalOp::CoverageConstant { value } => {
+                hash.write_u8(3);
+                hash.write_f32(*value);
+            }
+            OpticalOp::SurfaceClosure {
+                schema,
+                content_hash,
+            } => {
+                hash.write_u8(4);
+                hash.write_u64(schema.get());
+                hash.write_u64(*content_hash);
+            }
+            OpticalOp::Interface { eta_a, eta_b } => {
+                hash.write_u8(5);
+                hash.write_f32(*eta_a);
+                hash.write_f32(*eta_b);
+            }
+            OpticalOp::Medium {
+                absorption,
+                thickness,
+            } => {
+                hash.write_u8(6);
+                for component in absorption {
+                    hash.write_f32(*component);
+                }
+                hash.write_f32(*thickness);
+            }
+            OpticalOp::ParameterBlend { a, b, weight } => {
+                hash.write_u8(7);
+                write_refs(&mut hash, canonical_index, [*a, *b, *weight])?;
+            }
+            OpticalOp::Mix { a, b, weight } => {
+                hash.write_u8(8);
+                write_refs(&mut hash, canonical_index, [*a, *b, *weight])?;
+            }
+            OpticalOp::Layer {
+                top,
+                bottom,
+                interface,
+                medium,
+            } => {
+                hash.write_u8(9);
+                write_refs(
+                    &mut hash,
+                    canonical_index,
+                    [*top, *bottom, *interface, *medium],
+                )?;
+            }
+            OpticalOp::Coverage { surface, mask } => {
+                hash.write_u8(10);
+                write_refs(&mut hash, canonical_index, [*surface, *mask])?;
+            }
+        }
+    }
+    Ok(OpticalGraphHash(hash.finish()))
+}
+
+fn write_refs<const N: usize>(
+    hash: &mut Fnv64,
+    canonical_index: &BTreeMap<OpticalNodeId, u32>,
+    refs: [OpticalNodeId; N],
+) -> Result<(), OpticalError> {
+    for id in refs {
+        hash.write_u32(
+            *canonical_index
+                .get(&id)
+                .ok_or(OpticalError::MissingRoot(id))?,
+        );
+    }
+    Ok(())
+}
+
+struct Fnv64(u64);
+
+impl Fnv64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.0 ^= u64::from(value);
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        for byte in value.to_le_bytes() {
+            self.write_u8(byte);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        for byte in value.to_le_bytes() {
+            self.write_u8(byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        for byte in value.to_le_bytes() {
+            self.write_u8(byte);
+        }
+    }
+
+    fn write_f32(&mut self, value: f32) {
+        self.write_u32(value.to_bits());
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+const COMPONENT_FIELDS: [&str; 3] = ["component_r", "component_g", "component_b"];
+
+fn invalid(node: OpticalNodeId, field: &'static str, reason: InvalidValueReason) -> OpticalError {
+    OpticalError::InvalidValue {
+        node,
+        field,
+        reason,
+    }
+}
+
+fn validate_schema(node: OpticalNodeId, schema: ClosureSchemaId) -> Result<(), OpticalError> {
+    if schema.get() == 0 {
+        return Err(invalid(node, "schema", InvalidValueReason::ReservedSchema));
+    }
+    Ok(())
+}
+
+fn validate_color(node: OpticalNodeId, value: [f32; 3]) -> Result<(), OpticalError> {
+    for (index, component) in value.into_iter().enumerate() {
+        validate_non_negative(node, COMPONENT_FIELDS[index], component)?;
+    }
+    Ok(())
+}
+
+fn validate_normal(node: OpticalNodeId, value: [f32; 3]) -> Result<(), OpticalError> {
+    let mut length_squared = 0.0;
+    for (index, component) in value.into_iter().enumerate() {
+        if !component.is_finite() {
+            return Err(invalid(
+                node,
+                COMPONENT_FIELDS[index],
+                InvalidValueReason::NonFinite,
+            ));
+        }
+        length_squared += component * component;
+    }
+    if !length_squared.is_finite() {
+        return Err(invalid(node, "normal", InvalidValueReason::NonFinite));
+    }
+    if length_squared == 0.0 {
+        return Err(invalid(node, "normal", InvalidValueReason::ZeroLength));
+    }
+    Ok(())
+}
+
+fn validate_unit(node: OpticalNodeId, field: &'static str, value: f32) -> Result<(), OpticalError> {
+    if !value.is_finite() {
+        return Err(invalid(node, field, InvalidValueReason::NonFinite));
+    }
+    if !(0.0..=1.0).contains(&value) {
+        return Err(invalid(
+            node,
+            field,
+            InvalidValueReason::OutsideUnitInterval,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_positive(
+    node: OpticalNodeId,
+    field: &'static str,
+    value: f32,
+) -> Result<(), OpticalError> {
+    if !value.is_finite() {
+        return Err(invalid(node, field, InvalidValueReason::NonFinite));
+    }
+    if value <= 0.0 {
+        return Err(invalid(node, field, InvalidValueReason::NonPositive));
+    }
+    Ok(())
+}
+
+fn validate_non_negative(
+    node: OpticalNodeId,
+    field: &'static str,
+    value: f32,
+) -> Result<(), OpticalError> {
+    if !value.is_finite() {
+        return Err(invalid(node, field, InvalidValueReason::NonFinite));
+    }
+    if value < 0.0 {
+        return Err(invalid(node, field, InvalidValueReason::Negative));
+    }
+    Ok(())
+}
+
+impl fmt::Display for OpticalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyGraph => formatter.write_str("optical graph is empty"),
+            Self::DuplicateNodeId(id) => write!(formatter, "duplicate optical node {}", id.get()),
+            Self::MissingRoot(id) => write!(formatter, "missing optical root {}", id.get()),
+            Self::MissingInput {
+                node,
+                input,
+                target,
+            } => write!(
+                formatter,
+                "node {} input {} references missing node {}",
+                node.get(),
+                input,
+                target.get()
+            ),
+            Self::Cycle { node } => {
+                write!(formatter, "optical dependency cycle at node {}", node.get())
+            }
+            Self::TypeMismatch {
+                node,
+                input,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "node {} input {} has type {:?}, expected {:?}",
+                node.get(),
+                input,
+                actual,
+                expected
+            ),
+            Self::SchemaMismatch {
+                node,
+                input,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "node {} input {} has schema {}, expected {}",
+                node.get(),
+                input,
+                actual.get(),
+                expected.get()
+            ),
+            Self::ParameterBlendRequiresSchema { node } => {
+                write!(
+                    formatter,
+                    "node {} parameter blend requires parameter schemas",
+                    node.get()
+                )
+            }
+            Self::InvalidValue {
+                node,
+                field,
+                reason,
+            } => write!(
+                formatter,
+                "node {} field {} is invalid ({:?})",
+                node.get(),
+                field,
+                reason
+            ),
+            Self::RootType { actual } => {
+                write!(
+                    formatter,
+                    "optical root has type {:?}, expected SurfaceClosure",
+                    actual
+                )
+            }
+            Self::CostOverflow { resource } => {
+                write!(formatter, "optical {:?} cost overflow", resource)
+            }
+            Self::NodeIdExhausted => formatter.write_str("optical node id space exhausted"),
+            Self::BudgetExceeded {
+                resource,
+                limit,
+                actual,
+            } => write!(
+                formatter,
+                "optical {:?} budget exceeded: {} > {}",
+                resource, actual, limit
+            ),
+        }
+    }
+}
+
+fn root_type(info: NodeInfo) -> Result<(), OpticalError> {
+    if info.kind != OpticalPortType::SurfaceClosure {
+        return Err(OpticalError::RootType { actual: info.kind });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema(value: u64) -> ClosureSchemaId {
+        ClosureSchemaId::new(value)
+    }
+
+    #[test]
+    fn typed_builder_admits_all_l0_operations() {
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let parameter_weight = builder.scalar(0.25).unwrap();
+        let blended = builder
+            .parameter_blend(top, bottom, parameter_weight)
+            .unwrap();
+        let mix_weight = builder.scalar(0.5).unwrap();
+        let mixed = builder.mix(blended, bottom, mix_weight).unwrap();
+        let interface = builder.interface(1.0, 1.5).unwrap();
+        let medium = builder.medium([0.1, 0.2, 0.3], 0.01).unwrap();
+        let layered = builder.layer(mixed, top, interface, medium).unwrap();
+        let mask = builder.coverage_mask(0.8).unwrap();
+        let root = builder.coverage(layered, mask).unwrap();
+        let program = builder.finish(root, OpticalBudget::default()).unwrap();
+
+        assert_eq!(program.nodes().last().unwrap().id, root.node_id());
+        assert_eq!(program.cost().nodes, 11);
+        assert!(program.cost().edges >= 10);
+        assert_ne!(program.hash().get(), 0);
+    }
+
+    #[test]
+    fn hash_ignores_source_ids_and_node_vector_order() {
+        fn make(ids: [u32; 5], reverse: bool) -> OpticalProgram {
+            let nodes = vec![
+                OpticalNode::new(
+                    OpticalNodeId::new(ids[0]),
+                    OpticalOp::SurfaceClosure {
+                        schema: schema(7),
+                        content_hash: 101,
+                    },
+                ),
+                OpticalNode::new(
+                    OpticalNodeId::new(ids[1]),
+                    OpticalOp::SurfaceClosure {
+                        schema: schema(7),
+                        content_hash: 202,
+                    },
+                ),
+                OpticalNode::new(
+                    OpticalNodeId::new(ids[2]),
+                    OpticalOp::ScalarConstant { value: 0.4 },
+                ),
+                OpticalNode::new(
+                    OpticalNodeId::new(ids[3]),
+                    OpticalOp::Mix {
+                        a: OpticalNodeId::new(ids[0]),
+                        b: OpticalNodeId::new(ids[1]),
+                        weight: OpticalNodeId::new(ids[2]),
+                    },
+                ),
+                OpticalNode::new(
+                    OpticalNodeId::new(ids[4]),
+                    OpticalOp::Coverage {
+                        surface: OpticalNodeId::new(ids[3]),
+                        mask: OpticalNodeId::new(ids[2]),
+                    },
+                ),
+            ];
+            let mut nodes = nodes;
+            if reverse {
+                nodes.reverse();
+            }
+            // A scalar is not a coverage mask, so use the same graph with a
+            // valid coverage source in the root fixture.
+            nodes.push(OpticalNode::new(
+                OpticalNodeId::new(ids[2] + 1000),
+                OpticalOp::CoverageConstant { value: 0.4 },
+            ));
+            if reverse {
+                nodes.reverse();
+            }
+            if let OpticalOp::Coverage { mask, .. } = &mut nodes
+                .iter_mut()
+                .find(|node| node.id == OpticalNodeId::new(ids[4]))
+                .unwrap()
+                .op
+            {
+                *mask = OpticalNodeId::new(ids[2] + 1000);
+            }
+            OpticalGraph::new(nodes, OpticalNodeId::new(ids[4]))
+                .unwrap()
+                .admit(OpticalBudget::default())
+                .unwrap()
+        }
+
+        let first = make([10, 20, 30, 40, 50], false);
+        let second = make([110, 120, 130, 140, 150], true);
+        assert_eq!(first.hash(), second.hash());
+    }
+
+    #[test]
+    fn layer_operand_order_changes_hash() {
+        fn layer(swapped: bool) -> OpticalProgram {
+            let nodes = vec![
+                OpticalNode::new(
+                    OpticalNodeId::new(1),
+                    OpticalOp::SurfaceClosure {
+                        schema: schema(1),
+                        content_hash: 10,
+                    },
+                ),
+                OpticalNode::new(
+                    OpticalNodeId::new(2),
+                    OpticalOp::SurfaceClosure {
+                        schema: schema(1),
+                        content_hash: 20,
+                    },
+                ),
+                OpticalNode::new(
+                    OpticalNodeId::new(3),
+                    OpticalOp::Interface {
+                        eta_a: 1.0,
+                        eta_b: 1.5,
+                    },
+                ),
+                OpticalNode::new(
+                    OpticalNodeId::new(4),
+                    OpticalOp::Medium {
+                        absorption: [0.1, 0.1, 0.1],
+                        thickness: 1.0,
+                    },
+                ),
+                OpticalNode::new(
+                    OpticalNodeId::new(5),
+                    OpticalOp::Layer {
+                        top: if swapped {
+                            OpticalNodeId::new(2)
+                        } else {
+                            OpticalNodeId::new(1)
+                        },
+                        bottom: if swapped {
+                            OpticalNodeId::new(1)
+                        } else {
+                            OpticalNodeId::new(2)
+                        },
+                        interface: OpticalNodeId::new(3),
+                        medium: OpticalNodeId::new(4),
+                    },
+                ),
+            ];
+            OpticalGraph::new(nodes, OpticalNodeId::new(5))
+                .unwrap()
+                .admit(OpticalBudget::default())
+                .unwrap()
+        }
+
+        assert_ne!(layer(false).hash(), layer(true).hash());
+    }
+
+    #[test]
+    fn cycles_are_rejected() {
+        let nodes = vec![
+            OpticalNode::new(
+                OpticalNodeId::new(1),
+                OpticalOp::Coverage {
+                    surface: OpticalNodeId::new(2),
+                    mask: OpticalNodeId::new(3),
+                },
+            ),
+            OpticalNode::new(
+                OpticalNodeId::new(2),
+                OpticalOp::Coverage {
+                    surface: OpticalNodeId::new(1),
+                    mask: OpticalNodeId::new(3),
+                },
+            ),
+            OpticalNode::new(
+                OpticalNodeId::new(3),
+                OpticalOp::CoverageConstant { value: 1.0 },
+            ),
+        ];
+        let error = OpticalGraph::new(nodes, OpticalNodeId::new(1))
+            .unwrap()
+            .admit(OpticalBudget::default())
+            .unwrap_err();
+        assert!(matches!(error, OpticalError::Cycle { .. }));
+    }
+
+    #[test]
+    fn invalid_types_and_missing_inputs_are_rejected() {
+        let invalid_type = vec![
+            OpticalNode::new(
+                OpticalNodeId::new(1),
+                OpticalOp::Mix {
+                    a: OpticalNodeId::new(2),
+                    b: OpticalNodeId::new(2),
+                    weight: OpticalNodeId::new(3),
+                },
+            ),
+            OpticalNode::new(
+                OpticalNodeId::new(2),
+                OpticalOp::ScalarConstant { value: 0.5 },
+            ),
+            OpticalNode::new(
+                OpticalNodeId::new(3),
+                OpticalOp::ScalarConstant { value: 0.5 },
+            ),
+        ];
+        assert!(matches!(
+            OpticalGraph::new(invalid_type, OpticalNodeId::new(1))
+                .unwrap()
+                .admit(OpticalBudget::default()),
+            Err(OpticalError::TypeMismatch { .. })
+        ));
+
+        let missing = vec![OpticalNode::new(
+            OpticalNodeId::new(1),
+            OpticalOp::Coverage {
+                surface: OpticalNodeId::new(2),
+                mask: OpticalNodeId::new(3),
+            },
+        )];
+        assert!(matches!(
+            OpticalGraph::new(missing, OpticalNodeId::new(1))
+                .unwrap()
+                .admit(OpticalBudget::default()),
+            Err(OpticalError::MissingInput { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_values_and_budget_are_rejected() {
+        let mut builder = OpticalGraphBuilder::new();
+        assert!(matches!(
+            builder.coverage_mask(f32::NAN),
+            Err(OpticalError::InvalidValue { .. })
+        ));
+
+        let surface = builder.surface(schema(1)).unwrap();
+        let mask = builder.coverage_mask(1.0).unwrap();
+        let root = builder.coverage(surface, mask).unwrap();
+        let error = builder
+            .finish(root, OpticalBudget::new(1, 0, 1, 1, 0, 0))
+            .unwrap_err();
+        assert!(matches!(error, OpticalError::BudgetExceeded { .. }));
+    }
+
+    #[test]
+    fn parameter_blend_requires_matching_schema() {
+        let mut builder = OpticalGraphBuilder::new();
+        let a = builder.surface(schema(1)).unwrap();
+        let b = builder.surface(schema(2)).unwrap();
+        let weight = builder.scalar(0.5).unwrap();
+        let error = builder.parameter_blend(a, b, weight).unwrap_err();
+        assert!(matches!(error, OpticalError::SchemaMismatch { .. }));
+    }
+
+    #[test]
+    fn dead_nodes_do_not_change_admitted_hash() {
+        let mut builder = OpticalGraphBuilder::new();
+        let root = builder.surface(schema(1)).unwrap();
+        let baseline = builder
+            .clone()
+            .finish(root, OpticalBudget::default())
+            .unwrap();
+        let _dead_color = builder.color([1.0, 0.0, 0.0]).unwrap();
+        let with_dead = builder.finish(root, OpticalBudget::default()).unwrap();
+        assert_eq!(baseline.hash(), with_dead.hash());
+    }
+}

@@ -12,6 +12,7 @@ mod handle;
 mod ir;
 mod normal_map;
 mod openpbr;
+pub mod optical;
 pub mod procedural_vt;
 mod record;
 mod registry;
@@ -104,6 +105,12 @@ pub use normal_map::{
 };
 pub use openpbr::{
     openpbr_conformance, project_to_openpbr, DroppedLobe, OpenPbrConformance, OpenPbrProjection,
+};
+pub use optical::{
+    BudgetResource, ClosureSchemaId, ColorPort, CoveragePort, InterfacePort, InvalidValueReason,
+    MediumPort, NormalPort, OpticalBudget, OpticalCost, OpticalError, OpticalGraph,
+    OpticalGraphBuilder, OpticalGraphHash, OpticalNode, OpticalNodeId, OpticalOp, OpticalPortType,
+    OpticalProgram, ScalarPort, SurfaceClosurePort, OPTICAL_IR_VERSION,
 };
 pub use procedural_vt::{
     bake_procedural_vt, ProceduralVtBakeConfig, ProceduralVtBakeError, MAX_PROCEDURAL_VT_BAKE_BYTES,
