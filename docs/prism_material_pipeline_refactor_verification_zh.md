@@ -1481,3 +1481,35 @@ P50/P95/P99 性能预算 gate。
 该增量只提高独立 reference oracle 的输入安全和 OpenPBR fixture 覆盖，不构成 realtime GPU ↔
 path-traced 图像级 parity、真实材质提取、多 bounce 生产 integrator、跨 backend/adapter 或性能
 预算完成证据。
+
+## 8.19 2026-11-24 Native 全 OpenPBR surface parity 门禁结果
+
+- `native_nonempty_lifecycle_acceptance` 新增完整 `GpuSurfaceParameters` fixture，覆盖 base、emission、
+  metallic/specular、transmission、coat、sheen、subsurface、anisotropy、thin-film 和完整 closure mask；
+  CPU golden 使用与 Native composite shader 相同的最低合法 lobe budget，并比较 direct、transmission、
+  emission、coverage 及 16-word `ResponseOutput`。
+- `cargo check --offline -p prism_render_app --test native_nonempty_lifecycle_acceptance --jobs 1` 已通过，
+  说明该 fixture 与生产 extraction/queue/surface/composite 调用链可编译。
+- 严格命令
+  `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal cargo test -p prism_render_app --test native_nonempty_lifecycle_acceptance native_main_world_full_openpbr_surface_matches_cpu_response_channels -- --nocapture`
+  在当前环境因没有 physical GPU adapter 而失败；没有发生 GPU dispatch/readback，因此不能记为
+  OpenPBR GPU parity，也不能用非 strict skip/通过替代。该门禁仍需在实际 adapter 上复跑。
+
+因此，原理化分层的核心公式和参数上传链可以记为局部完成；完整 OpenPBR surface 在默认 Native
+主帧中的 CPU golden parity、GI evaluator parity、realtime ↔ path-traced 图像 parity、跨
+backend/adapter 以及性能预算门禁仍属于未完成项。
+
+## 8.20 2026-11-24 GI evaluator 多 hit consumer stride 修复
+
+- `NativeGiMaterialEvaluationRecord` 是 20 个 `u32`（80 字节）；evaluator-aware candidate
+  shader 原先按每条记录 4 个 `vec4`（64 字节）推进，第二条 ray 起会把上一条记录的 proof
+  字段当成下一条响应。这是生产 evaluator → candidate 消费链的真实错位，不是测试 fixture 问题。
+- candidate shader 已改为按 5 个 `vec4` 推进，并保留 hit identity proof 校验；OpenPBR semantic
+  fixture 已接入真实 `trace → evaluator → candidate-build` graph，逐 ray readback candidate
+  radiance 与 evaluator CPU golden 对比。
+- 离线编译和不依赖硬件的 candidate layout/stride 门禁 **1 passed / 0 failed**；严格
+  `PRISM_REQUIRE_GPU=1` 运行在当前环境因没有 physical adapter 正确失败，尚无新增真实 GPU
+  多 hit readback 证据。
+
+该修复关闭了一个 evaluator-to-candidate 的 ABI stride 缺口，但不关闭 GI 完整材质矩阵、默认
+Native 全帧 parity、realtime ↔ path-traced 图像 parity、跨 backend/adapter 或性能门禁。

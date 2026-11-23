@@ -1864,14 +1864,14 @@ MaterialX / OpenPBR / Prism authoring → MaterialArtifact → MaterialGraph
 ### 部分完成
 
 - **Native composite**：group 2 已绑定同代 material headers/parameters、texture rows、VT page/config/atlas/sampler；bindless 设备再绑定 direct texture/sampler arrays 与 generation table。composite 执行 SurfaceIdentity admission、builtin Lit/Unlit/有限 NPR/MaskBlend 与 finite fail-closed，并在 shade time 重新 fold 完整 `SampledMaterial`，而不是只消费 compact sampled planes。Surface Identity pass 先写每像素 16-word identity，composite 在同一个 physical `surface_identity_buffer` 上原位覆盖为 16-word response；没有独立 response storage allocation/binding。该接线已通过 CPU/source contract，但默认主帧真实 GPU readback 与全组合 parity 仍未完成。
-- **GI evaluator**：已有生产 `prepare_with_material_evaluator`、trace 后 evaluator dispatch、candidate 依赖、texture rows/VT bind group、shader-side VT sampling/代际校验和完整 page-table allocation 校验；相关 evaluator CPU/契约测试已达到 22 项通过。bindless 路径绑定 direct texture heap，non-bindless 路径使用 VT/portable atlas；实际材质响应仍限有限 texture semantic 与受限 builtin/组合，注册/MaskBlend/Lit 组合和硬件 readback parity 尚未闭合。
+- **GI evaluator**：已有生产 `prepare_with_material_evaluator`、trace 后 evaluator dispatch、candidate 依赖、texture rows/VT bind group、shader-side VT sampling/代际校验和完整 page-table allocation 校验；相关 evaluator CPU/契约测试已达到 22 项通过。bindless 路径绑定 direct texture heap，non-bindless 路径使用 VT/portable atlas；本轮还修复了 evaluator record 到 candidate 的 20-word/5-`vec4` stride 错位，并把 OpenPBR semantic fixture 接成真实 `trace → evaluator → candidate` 多 ray 链。实际材质响应仍限有限 texture semantic 与受限 builtin/组合，注册/MaskBlend/Lit 组合和硬件 readback parity 尚未闭合。
 - **MaterialX/authoring**：MaterialX typed values、文档级结构、nested graph/interface/output、扩展纯数值 operator、canonical `author_node`、graph-scoped image/normalmap、procedural/VT artifact 和 runtime response seam 已有 CPU/契约门禁；完整 MaterialX vocabulary、任意图 shade-time 语义、编辑器集成和 GPU/full-frame artifact→response/reference parity 仍未完成。
 
 ### 仍未完成
 
 - 默认 Native 主 render pass 的完整 material extraction → Surface encode → response/composite → HDR 输出 GPU readback，以及与 CPU golden 的全帧 parity；当前 Unlit 与 builtin Lit fixture 已有真实 Metal 纵向切片，但仍不等于完整主链 parity。
 - 完整 Lit/registered/MaskBlend/channel/domain 组合、完整 texture semantic/VT resolver、真实动态通道和真实材质提取/打包；UV1 的主帧全链路 parity 仍未验收。
-- GI evaluator 的生产 dispatch 调度已接线；仍缺真实硬件 dispatch/readback 与 CPU oracle parity，以及其对完整材质响应的覆盖。
+- GI evaluator 的生产 dispatch 调度和多 hit evaluator → candidate 消费链已接线；仍缺真实硬件 dispatch/readback 与 CPU oracle parity，以及其对完整材质响应的覆盖。当前严格门禁因无 physical adapter 未取得新增 GPU 证据。
 - realtime GPU 与 path-traced reference 的图像级 parity、真实场景级生产 integrator 组合、GPU/backend/cross-adapter parity；当前 Native composite 受限纵向切片已有成功硬件 readback，但受限 realtime↔reference parity fixture 仍未闭合。P2-h 的独立 reference closure、adapter 和固定多 bounce CPU golden 已实现，不再列为占位。
 - 完整 MaterialX 图/编辑器闭环，以及性能 P50/P95/P99 和多适配器证据。
 
@@ -2257,3 +2257,16 @@ MaterialX/editor 业务调用和 P50/P95/P99 性能预算 gate。
 这关闭了 reference adapter 的未知 semantic 静默降级缺口，但不关闭 realtime GPU ↔ path-traced
 图像级 parity、真实材质/纹理/动态通道提取、生产多 bounce 场景矩阵、跨 backend/adapter 或性能
 预算 gate。
+
+## 18.17 2026-11-24 Native 全 OpenPBR surface parity 门禁结果
+
+- `native_nonempty_lifecycle_acceptance` 新增完整 `GpuSurfaceParameters` fixture，覆盖 base、emission、
+  metallic/specular、transmission、coat、sheen、subsurface、anisotropy、thin-film 和 closure mask；
+  CPU golden 使用与 Native composite shader 相同的最低合法 lobe budget，并比较 HDR 与 16-word
+  `ResponseOutput` 的 direct、transmission、emission、coverage 通道。
+- `cargo check --offline -p prism_render_app --test native_nonempty_lifecycle_acceptance --jobs 1` 已通过；
+  严格 GPU 复跑因当前环境没有 physical GPU adapter 而失败，没有产生新的 GPU readback 证据。
+
+因此该 fixture 只证明完整 OpenPBR surface 已进入可编译的 Native acceptance 入口；默认 Native
+全材质矩阵 parity、GI evaluator 硬件 parity、realtime ↔ path-traced 图像 parity、跨
+backend/adapter 和性能预算 gate 仍未完成。材质重构仍是“局部完成、整体未完成”。

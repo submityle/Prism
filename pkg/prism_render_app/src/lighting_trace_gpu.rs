@@ -2057,27 +2057,19 @@ impl LightingTraceGpu {
     }
 
     fn ensure_evaluator_pipeline(&mut self, response_link: &str) {
-        let requested = Arc::<str>::from(response_link);
+        // Keep the evaluator ABI identical for builtin-only and linked tables.
+        // The empty input is normalized to the validated fail-closed link so
+        // the optical dispatcher is always present in the generated shader.
+        let normalized_link = if response_link.trim().is_empty() {
+            prism_render_material::response_source::linked_registered_response_wgsl(&[])
+        } else {
+            response_link.to_owned()
+        };
+        let requested = Arc::<str>::from(normalized_link.as_str());
         if self.evaluator_link_source.as_ref() == requested.as_ref() {
             return;
         }
-        let source = if response_link.trim().is_empty() {
-            if self.bindless {
-                include_str!(concat!(
-                    env!("OUT_DIR"),
-                    "/native_gi_material_evaluator_bindless.wgsl"
-                ))
-                .to_owned()
-            } else {
-                include_str!(concat!(
-                    env!("OUT_DIR"),
-                    "/native_gi_material_evaluator.wgsl"
-                ))
-                .to_owned()
-            }
-        } else {
-            native_registered_evaluator_shader_source(response_link, self.bindless)
-        };
+        let source = native_registered_evaluator_shader_source(&normalized_link, self.bindless);
         let shader = self
             .device
             .create_shader_module(&rhi::ShaderModuleDescriptor {
@@ -3461,9 +3453,13 @@ fn native_registered_evaluator_shader_source(response_link: &str, bindless: bool
         .unwrap_or_else(|| {
             panic!("registered response link must use the validated response ABI prefix")
         });
-    let linked_evaluator_body = wgsl_function_body(linked, "prism_native_registered_evaluate")
-        .expect("registered response link must contain its evaluator entrypoint");
-    let linked_variants = remove_wgsl_function(linked, "prism_native_registered_evaluate")
+    let (registered_link, optical_link) = linked
+        .split_once(prism_render_material::OPTICAL_RESPONSE_ABI)
+        .unwrap_or((linked, ""));
+    let linked_evaluator_body =
+        wgsl_function_body(registered_link, "prism_native_registered_evaluate")
+            .expect("registered response link must contain its evaluator entrypoint");
+    let linked_variants = remove_wgsl_function(registered_link, "prism_native_registered_evaluate")
         .expect("registered response link must contain a removable evaluator entrypoint");
     let generated = replace_wgsl_function_body(
         generated,
@@ -3471,7 +3467,21 @@ fn native_registered_evaluator_shader_source(response_link: &str, bindless: bool
         linked_evaluator_body,
     )
     .expect("native evaluator must contain the fail-closed registered entrypoint");
-    format!("{generated}\n{linked_variants}")
+    let generated = if optical_link.is_empty() {
+        generated
+    } else {
+        let optical_body = wgsl_function_body(optical_link, "prism_native_optical_evaluate")
+            .expect("optical response link must contain its evaluator entrypoint");
+        replace_wgsl_function_body(&generated, "prism_native_optical_evaluate", optical_body)
+            .expect("native evaluator must contain the fail-closed optical entrypoint")
+    };
+    let optical_variants = if optical_link.is_empty() {
+        String::new()
+    } else {
+        remove_wgsl_function(optical_link, "prism_native_optical_evaluate")
+            .expect("optical response link must contain a removable evaluator entrypoint")
+    };
+    format!("{generated}\n{linked_variants}\n{optical_variants}")
 }
 
 fn wgsl_function_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
@@ -3577,7 +3587,8 @@ fn material_candidate_shader_source() -> String {
     );
     source = source.replace(old, replacement);
     let old = "let le=outgoing[tri].xyz; if(!finite3(le)||any(le<vec3<f32>(0.0))){c.visibility_padding.x=-1.0;candidates[base]=c;return;}";
-    let replacement = "let evaluation_base=ri*4u; if(evaluation_base+3u>=arrayLength(&evaluations)){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let evaluation_head=evaluations[evaluation_base]; let evaluation_identity_a=evaluations[evaluation_base+1u]; let evaluation_identity_b=evaluations[evaluation_base+2u]; let evaluation_identity_c=evaluations[evaluation_base+3u]; if(bitcast<u32>(evaluation_head.w)!=1u || bitcast<u32>(evaluation_identity_a.x)!=hits[hb+6u] || bitcast<u32>(evaluation_identity_a.y)!=hits[hb+7u] || bitcast<u32>(evaluation_identity_a.z)!=hits[hb+8u] || bitcast<u32>(evaluation_identity_a.w)!=hits[hb+9u] || bitcast<u32>(evaluation_identity_b.x)!=hits[hb+10u] || bitcast<u32>(evaluation_identity_b.y)!=hits[hb+11u] || bitcast<u32>(evaluation_identity_b.z)!=hits[hb+12u] || bitcast<u32>(evaluation_identity_b.w)!=hits[hb+13u] || bitcast<u32>(evaluation_identity_c.x)!=hits[hb+14u] || bitcast<u32>(evaluation_identity_c.y)!=hits[hb+15u] || bitcast<u32>(evaluation_identity_c.z)!=hits[hb+16u] || bitcast<u32>(evaluation_identity_c.w)!=hits[hb+17u]){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let le=evaluation_head.xyz; if(!finite3(le)||any(le<vec3<f32>(0.0))){c.visibility_padding.x=-1.0;candidates[base]=c;return;}";
+    // NativeGiMaterialEvaluationRecord is 20 u32 words, or five vec4 lanes.
+    let replacement = "let evaluation_base=ri*5u; if(evaluation_base+3u>=arrayLength(&evaluations)){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let evaluation_head=evaluations[evaluation_base]; let evaluation_identity_a=evaluations[evaluation_base+1u]; let evaluation_identity_b=evaluations[evaluation_base+2u]; let evaluation_identity_c=evaluations[evaluation_base+3u]; if(bitcast<u32>(evaluation_head.w)!=1u || bitcast<u32>(evaluation_identity_a.x)!=hits[hb+6u] || bitcast<u32>(evaluation_identity_a.y)!=hits[hb+7u] || bitcast<u32>(evaluation_identity_a.z)!=hits[hb+8u] || bitcast<u32>(evaluation_identity_a.w)!=hits[hb+9u] || bitcast<u32>(evaluation_identity_b.x)!=hits[hb+10u] || bitcast<u32>(evaluation_identity_b.y)!=hits[hb+11u] || bitcast<u32>(evaluation_identity_b.z)!=hits[hb+12u] || bitcast<u32>(evaluation_identity_b.w)!=hits[hb+13u] || bitcast<u32>(evaluation_identity_c.x)!=hits[hb+14u] || bitcast<u32>(evaluation_identity_c.y)!=hits[hb+15u] || bitcast<u32>(evaluation_identity_c.z)!=hits[hb+16u] || bitcast<u32>(evaluation_identity_c.w)!=hits[hb+17u]){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let le=evaluation_head.xyz; if(!finite3(le)||any(le<vec3<f32>(0.0))){c.visibility_padding.x=-1.0;candidates[base]=c;return;}";
     assert!(
         source.contains(old),
         "material candidate shader must replace triangle radiance consumption"
@@ -3733,12 +3744,25 @@ mod tests {
         assert!(
             source.contains(
                 "@if(MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>) -> TextureSample {"
-            ) && source.contains("if row.virtual_texture_id != NO_VIRTUAL_TEXTURE { return out; }")
-                && source.contains("out.value = sample_texture_slot(row, uv, 0.0);"),
-            "bindless rows must use only a validated direct authored-image heap"
+            ) && source.contains("out.value = sample_texture_slot(row, uv, 0.0);")
+                && !source.contains("if row.virtual_texture_id != NO_VIRTUAL_TEXTURE { return out; }"),
+            "bindless rows must use the validated direct heap even when they retain VT metadata"
         );
         for required in [
             "native_execution_table_is_valid",
+            "fn native_mask_contract_is_valid(plan: ExecutionPlanRow) -> bool",
+            "fn native_blend_domain_is_valid(plan: ExecutionPlanRow) -> bool",
+            "if !native_mask_contract_is_valid(plan)",
+            "|| !native_blend_domain_is_valid(plan)",
+            "MASK_KIND_NONE",
+            "MASK_KIND_TEXTURE",
+            "MASK_KIND_VERTEX_ATTRIBUTE",
+            "MASK_KIND_UV_CHANNEL",
+            "MASK_KIND_REGION",
+            "MASK_KIND_DYNAMIC_CHANNEL",
+            "BLEND_DOMAIN_FULL_RADIANCE",
+            "BLEND_DOMAIN_DIRECT_ONLY",
+            "BLEND_DOMAIN_CUSTOM_CHANNELS",
             "if plan.left_program != program_index && plan.right_program != program_index",
             "native_execution_arm_is_valid",
             "native_channels_are_supported(left_program.response_kind, plan.blended_channels)",
@@ -3746,6 +3770,9 @@ mod tests {
             "row.generation == 0u || row.index == INVALID || row.sampler_index == INVALID",
             "header.sampler_offset != header.texture_offset",
             "header.sampler_count != header.texture_count",
+            "row.virtual_texture_id == PORTABLE_TEXTURE_ATLAS",
+            "let request = material_vt_page_request(",
+            "material_vt_sample_resolved(material_vt_atlas, material_vt_sampler, resolution)",
             "supported = PRISM_LOBE_EMISSION | PRISM_LOBE_NPR_FACE",
             "| PRISM_LOBE_SHEEN",
             "| PRISM_LOBE_SUBSURFACE",
@@ -3826,6 +3853,79 @@ mod tests {
         assert!(no_source_shader.contains("prism_native_registered_evaluate("));
         assert!(no_source_shader.contains("invalid.direct"));
         assert!(no_source_shader.contains("return invalid"));
+        assert!(no_source_shader.contains("fn prism_native_optical_evaluate("));
+        assert!(no_source_shader.contains("invalid.valid = false;"));
+    }
+
+    #[test]
+    fn native_material_evaluator_links_static_optical_response_and_never_reads_rows() {
+        let optical_body =
+            "return RegisteredOpticalResponse(vec3<f32>(0.5), vec3<f32>(0.25), 1.0, true);";
+        let linked =
+            prism_render_material::response_source::linked_registered_response_wgsl_with_optical(
+                &[],
+                &[
+                    prism_render_material::response_source::OpticalResponseSource::new(
+                        7,
+                        optical_body.into(),
+                    ),
+                ],
+            );
+        let source = native_registered_evaluator_shader_source(&linked, false);
+        assert!(source.contains("fn prism_native_optical_p7"));
+        assert!(source.contains("case 7u: { return prism_native_optical_p7"));
+        assert!(source.contains("response.direct *= optical.reflectance"));
+        assert!(source.contains("response.transmission *= optical.transmittance"));
+        assert!(source.contains("response.alpha *= optical.coverage"));
+        assert!(source.contains("if plan.optical_program_index != INVALID"));
+        assert!(source.contains("!optical.valid"));
+        assert!(!source.contains("optical_nodes"));
+        assert!(!source.contains("optical_programs"));
+    }
+
+    #[test]
+    fn native_material_evaluator_cpu_vt_row_admission_requires_complete_metadata() {
+        const NO_VIRTUAL_TEXTURE: u32 = u32::MAX;
+        const PORTABLE_TEXTURE_ATLAS: u32 = u32::MAX - 1;
+
+        fn admitted(row: prism_render_material::GpuMaterialTexture, page_size: u32) -> bool {
+            row.generation != 0
+                && row.index != u32::MAX
+                && row.sampler_index != u32::MAX
+                && row.virtual_texture_id != NO_VIRTUAL_TEXTURE
+                && row.virtual_texture_width != 0
+                && row.virtual_texture_height != 0
+                && row.virtual_texture_page_size == page_size
+                && (row.virtual_texture_id != PORTABLE_TEXTURE_ATLAS
+                    || (row.virtual_texture_width <= page_size
+                        && row.virtual_texture_height <= page_size))
+        }
+
+        let row =
+            prism_render_material::GpuMaterialTexture::with_portable_atlas(3, 7, 0, 4, 64, 32, 128);
+        assert!(admitted(row, 128));
+        assert!(!admitted(
+            prism_render_material::GpuMaterialTexture::non_virtual(3, 7, 0, 4),
+            128
+        ));
+
+        let mut stale = row;
+        stale.generation = 0;
+        assert!(!admitted(stale, 128));
+        stale = row;
+        stale.virtual_texture_width = 0;
+        assert!(!admitted(stale, 128));
+        stale = row;
+        stale.virtual_texture_page_size = 64;
+        assert!(!admitted(stale, 128));
+        stale = row;
+        stale.virtual_texture_width = 129;
+        assert!(!admitted(stale, 128));
+
+        let virtual_row = prism_render_material::GpuMaterialTexture::with_virtual_texture(
+            3, 7, 0, 4, 17, 4096, 2048, 128,
+        );
+        assert!(admitted(virtual_row, 128));
     }
 
     #[test]
@@ -4552,6 +4652,8 @@ mod tests {
                 ),
             ],
         );
+        assert!(shader.contains("let evaluation_base=ri*5u;"));
+        assert!(!shader.contains("let evaluation_base=ri*4u;"));
         assert!(shader.contains("let evaluation_head=evaluations[evaluation_base];"));
         assert!(shader.contains("let le=evaluation_head.xyz;"));
         assert!(!shader.contains("outgoing"));
@@ -5008,8 +5110,7 @@ mod tests {
                     builder.read_storage_buffer(triangles);
                     builder.read_storage_buffer(attributes);
                     builder.read_storage_buffer(ray_buffer);
-                    trace_hit_output_for_setup
-                        .set(Some(builder.write_storage_buffer(hit_buffer)));
+                    trace_hit_output_for_setup.set(Some(builder.write_storage_buffer(hit_buffer)));
                     move |context| trace_recorder.record_graph(context)
                 },
             )
@@ -5017,8 +5118,8 @@ mod tests {
         let hit_buffer = trace_hit_output
             .get()
             .expect("trace pass must publish the written hit version");
-        let evaluator_recorder = recorder;
-        graph
+        let evaluator_recorder = recorder.clone();
+        let evaluator_pass = graph
             .try_add_pass_with_dependencies(
                 "native-gi-material-evaluator",
                 PassKind::Compute,
@@ -5294,7 +5395,7 @@ mod tests {
             .collect();
         let bvh = Bvh::build(&triangles);
         let packed = GpuBvhBuffers::from_bvh(&bvh);
-        let attributes: Vec<_> = packed
+        let attributes: Vec<_> = bvh
             .primitives()
             .iter()
             .map(|triangle| {
@@ -5364,6 +5465,52 @@ mod tests {
         );
         queue.write_buffer(texture_rows_buffer, 0, bytemuck::cast_slice(&[0u32; 8]));
         queue.write_buffer(lobe_sample_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
+
+        let mut surface_words = Vec::with_capacity(expected.len() * 20);
+        for index in 0..expected.len() {
+            surface_words.extend_from_slice(&[
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                1.0f32.to_bits(),
+                1.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                index as u32,
+                0,
+                0,
+                0,
+            ]);
+        }
+        let surfaces_buffer = device.create_buffer(&BufferDescriptor::new(
+            (surface_words.len() * 4) as u64,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        ));
+        queue.write_buffer(surfaces_buffer, 0, bytemuck::cast_slice(&surface_words));
+        let params_buffer = device.create_buffer(&BufferDescriptor::new(
+            32,
+            BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        ));
+        queue.write_buffer(
+            params_buffer,
+            0,
+            bytemuck::cast_slice(&[expected.len() as u32, 0, 0, 1, 0, 0, 0, 0]),
+        );
+        let radiance_buffer =
+            device.create_buffer(&BufferDescriptor::new(16, BufferUsages::STORAGE));
+        let candidates_buffer = device.create_buffer(&BufferDescriptor::new(
+            (expected.len() * core::mem::size_of::<LightingGiCandidateInput>()) as u64,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        ));
 
         let evaluator = NativeGiMaterialEvaluatorInput {
             config: NativeGiMaterialEvaluatorConfig {
@@ -5437,7 +5584,20 @@ mod tests {
                 &rays,
                 hits,
                 rays.len() as u64 * HIT_WORDS as u64 * 4,
-                None,
+                Some(LightingGiCandidateTarget {
+                    candidates: candidates_buffer,
+                    candidates_size_bytes: (expected.len()
+                        * core::mem::size_of::<LightingGiCandidateInput>())
+                        as u64,
+                    radiance: radiance_buffer,
+                    radiance_size_bytes: 16,
+                    surfaces: surfaces_buffer,
+                    surfaces_size_bytes: (expected.len() * 80) as u64,
+                    params: params_buffer,
+                    params_size_bytes: 32,
+                    surface_count: expected.len() as u32,
+                    rays_per_surface: 1,
+                }),
                 Some(evaluator),
             )
             .expect("OpenPBR semantic evaluator fixture is admitted");
@@ -5537,6 +5697,26 @@ mod tests {
             evaluation_output.id,
             evaluation_output.size_bytes,
         );
+        let surface_buffer = import(
+            &mut graph,
+            "openpbr-surfaces",
+            surfaces_buffer,
+            (expected.len() * 80) as u64,
+        );
+        let candidate_params_buffer = graph.import_buffer(
+            "openpbr-candidate-params",
+            BufferDesc::new(32, BufferUsages::UNIFORM),
+            ImportedBuffer {
+                buffer: params_buffer,
+                entry_state: BufferState::initial(),
+            },
+        );
+        let mut candidate_buffer = import(
+            &mut graph,
+            "openpbr-candidates",
+            candidates_buffer,
+            (expected.len() * core::mem::size_of::<LightingGiCandidateInput>()) as u64,
+        );
         let trace_recorder = recorder.clone();
         let trace_hit_output = std::rc::Rc::new(std::cell::Cell::new(None));
         let trace_hit_output_for_setup = std::rc::Rc::clone(&trace_hit_output);
@@ -5557,8 +5737,8 @@ mod tests {
             )
             .expect("semantic trace pass fits evaluator graph");
         let hit_buffer = trace_hit_output.get().expect("semantic trace output");
-        let evaluator_recorder = recorder;
-        graph
+        let evaluator_recorder = recorder.clone();
+        let evaluator_pass = graph
             .try_add_pass_with_dependencies(
                 "openpbr-evaluator",
                 PassKind::Compute,
@@ -5577,6 +5757,26 @@ mod tests {
                 },
             )
             .expect("semantic evaluator pass fits graph");
+        let candidate_recorder = recorder;
+        graph
+            .try_add_pass_with_dependencies(
+                "openpbr-candidate-build",
+                PassKind::Compute,
+                PassFlags::SIDE_EFFECT,
+                vec![evaluator_pass],
+                move |builder| {
+                    builder.read_storage_buffer(ray_buffer);
+                    builder.read_storage_buffer(hit_buffer);
+                    builder.read_storage_buffer(triangles);
+                    builder.read_storage_buffer(attributes);
+                    builder.read_storage_buffer(surface_buffer);
+                    builder.read_uniform(candidate_params_buffer);
+                    builder.read_storage_buffer(evaluation_buffer);
+                    candidate_buffer = builder.write_storage_buffer(candidate_buffer);
+                    move |context| candidate_recorder.record_candidate_graph(context)
+                },
+            )
+            .expect("semantic candidate pass fits graph");
         let recorded = graph.execute(device.as_ref(), &queue).unwrap();
         let bytes = queue
             .read_buffer(
@@ -5587,7 +5787,7 @@ mod tests {
             .expect("OpenPBR evaluator readback must complete");
         let results = bytemuck::cast_slice::<u8, NativeGiMaterialEvaluationRecord>(&bytes);
         assert_eq!(results.len(), expected.len());
-        for (index, (result, expected)) in results.iter().zip(expected).enumerate() {
+        for (index, (result, expected)) in results.iter().zip(expected.iter()).enumerate() {
             result
                 .validate()
                 .expect("GPU semantic result must be valid");
@@ -5597,6 +5797,23 @@ mod tests {
                 assert!(
                     (actual - expected).abs() < 2.0e-3,
                     "variant {index}: {actual} != {expected}"
+                );
+            }
+        }
+        let candidate_bytes = queue
+            .read_buffer(
+                candidates_buffer,
+                expected.len() as u64 * core::mem::size_of::<LightingGiCandidateInput>() as u64,
+            )
+            .expect("OpenPBR evaluator-to-candidate readback must complete");
+        let candidates = bytemuck::cast_slice::<u8, LightingGiCandidateInput>(&candidate_bytes);
+        assert_eq!(candidates.len(), expected.len());
+        for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(candidate.visibility, 1.0, "candidate {index} must be valid");
+            for (actual, expected) in candidate.radiance.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2.0e-3,
+                    "candidate {index}: {actual} != {expected}"
                 );
             }
         }
@@ -5610,6 +5827,10 @@ mod tests {
             plans_buffer,
             programs_buffer,
             lobe_sample_budget,
+            surfaces_buffer,
+            params_buffer,
+            radiance_buffer,
+            candidates_buffer,
         ] {
             device.destroy_buffer(buffer);
         }
