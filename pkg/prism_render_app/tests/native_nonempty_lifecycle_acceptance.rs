@@ -29,13 +29,14 @@ use prism_render_architecture::geometry::{
     GeometryLodRecord, GeometryPrimitiveKind, GeometryRecord,
 };
 use prism_render_architecture::gpu_scene::{SceneHandle, SceneMaterialHandle};
-use prism_render_architecture::shader_package::{
-    ArtifactDigest, ManifestExpectation, ModuleId, PermutationSpace, ShaderPackageId,
-    ShaderPackageManifest, ShaderPackageRegistry, ShaderPackageVariantManifest,
-};
 use prism_render_architecture::lighting::{
     LightClass, LightClassification, LightEmission, LightGeometry, LightMobility, LightRecord,
     LightUnit,
+};
+use prism_render_architecture::reference_pt::{layered::TerminalResponse, Vec3 as ReferenceVec3};
+use prism_render_architecture::shader_package::{
+    ArtifactDigest, ManifestExpectation, ModuleId, PermutationSpace, ShaderPackageId,
+    ShaderPackageManifest, ShaderPackageRegistry, ShaderPackageVariantManifest,
 };
 use prism_render_driver as rhi;
 use prism_render_driver::{Adapter, FrameSync, Instance, PrimitiveTopology, RenderQueue};
@@ -43,9 +44,15 @@ use prism_render_driver_wgpu::{
     require_hardware_gpu, WgpuAdapter, WgpuDevice, WgpuInstance, WgpuQueue, WgpuSurface,
 };
 use prism_render_material::{
-    fallback_material_record, BlendDomain, BuiltinProgram, ChannelMask, CompiledEntry,
-    DynamicChannels, ExecutionFamily, MaterialExecutionTables, ProgramId, ProgramRef,
-    ResponseMaskSource, ShadingPlan,
+    fallback_material_record, BlendDomain, BuiltinProgram, ChannelMask, ClosureSchemaId,
+    CompiledEntry, DynamicChannels, ExecutionFamily, MaterialExecutionTables, MaterialGraph,
+    MaterialNode, MaterialNodeId, MaterialValue, OpticalGraphBuilder, OpticalProgram,
+    OpticalGraph, OpticalNode, OpticalNodeId, OpticalOp, OpticalTerminalPayload, ProgramId,
+    ProgramRef, ResponseMaskSource, ShadingPlan,
+};
+use prism_render_material_authoring::{
+    parse_materialx, MaterialArtifact, MaterialArtifactRequest, OpticalParameterPayload,
+    OpticalParameterSchema, OpticalParameterValue, SchemaAwareTerminalResolver,
 };
 use prism_render_visibility::{
     GeometryLod, GeometryLodChain, GpuRenderWorkItem, RenderPassMask, VisibilityStageMask,
@@ -280,6 +287,7 @@ fn scene_fixture(app: &mut App) -> SceneFixture {
             wetness: 0.5,
             ..DynamicChannels::NONE
         },
+        None,
     )
 }
 
@@ -288,8 +296,10 @@ fn scene_fixture_with_material(
     response_plan: ShadingPlan,
     execution_tables: MaterialExecutionTables,
     dynamic_channels: DynamicChannels,
+    optical_program: Option<OpticalProgram>,
 ) -> SceneFixture {
     let has_mask_blend = matches!(response_plan, ShadingPlan::MaskBlend { .. });
+    let has_optical_program = optical_program.is_some();
     let mesh = Mesh::new(PrimitiveTopology::TriangleList)
         .with_attribute(
             MeshVertexAttribute::new("Vertex_Position", rhi::VertexFormat::Float32x3, 0),
@@ -338,12 +348,11 @@ fn scene_fixture_with_material(
         });
         let mut record = fallback_material_record(material, 1);
         record.response_plan = response_plan;
+        record.optical_program = optical_program;
         record.surface.base_color = [1.0; 4];
-        scene.insert_material(record);
-        if dynamic_channels != DynamicChannels::NONE {
-            assert!(scene.set_material_dynamic_channels(material, dynamic_channels));
-        }
-        scene.set_execution_tables(execution_tables);
+        scene
+            .publish_material_bundle(record, dynamic_channels, execution_tables)
+            .expect("material bundle publishes");
     }
 
     // The Lit/NPR composition slice needs a nonzero direct-light sample; keep
@@ -370,10 +379,15 @@ fn scene_fixture_with_material(
             .expect("MaskBlend fixture publishes a directional light");
     }
 
+    let camera_transform = if has_optical_program {
+        GlobalTransform::from_transform(&Transform::from_xyz(0.0, 0.0, 2.0))
+    } else {
+        GlobalTransform::IDENTITY
+    };
     let camera = app.world_mut().spawn((
         PrismCamera::new(Mat4::IDENTITY, [0, 0, INITIAL_WIDTH, INITIAL_HEIGHT]),
         broad_frustum(),
-        GlobalTransform::IDENTITY,
+        camera_transform,
     ));
     let instance = app.world_mut().spawn((
         PrismRenderable::new(geometry, material),
@@ -437,6 +451,201 @@ fn scene_fixture_with_material(
     SceneFixture { camera, material }
 }
 
+fn optical_layer_scene_material() -> (ShadingPlan, MaterialExecutionTables, OpticalProgram) {
+    let mut builder = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(0x4f50_5449_4341_4c01);
+    let top = builder
+        .surface_with_content_hash(schema, 0x11)
+        .expect("optical top terminal");
+    let bottom = builder
+        .surface_with_content_hash(schema, 0x22)
+        .expect("optical bottom terminal");
+    let interface = builder.interface(1.0, 1.0).expect("unit interface");
+    let medium = builder
+        .medium([0.0, 0.0, 0.0], 0.0)
+        .expect("clear optical medium");
+    let root = builder
+        .layer(top, bottom, interface, medium)
+        .expect("optical layer");
+    let optical = builder
+        .finish(root, Default::default())
+        .expect("admitted optical layer");
+
+    let mut tables = MaterialExecutionTables::builtin();
+    let optical_index = tables
+        .register_optical_program_with_resolver(optical.clone(), &|schema, hash| {
+            if schema != ClosureSchemaId::new(0x4f50_5449_4341_4c01) {
+                return None;
+            }
+            match hash {
+                0x11 => OpticalTerminalPayload::new([0.2; 3], [0.7; 3]).ok(),
+                0x22 => OpticalTerminalPayload::new([0.1; 3], [0.8; 3]).ok(),
+                _ => None,
+            }
+        })
+        .expect("optical source is statically linkable");
+    let response_plan = ShadingPlan::single_builtin(BuiltinProgram::Unlit);
+    let base = tables
+        .binding_for_plan(&response_plan)
+        .expect("builtin unlit binding");
+    tables
+        .register_plan_with_optical_program(
+            response_plan.clone(),
+            base.response_program_index,
+            None,
+            ExecutionFamily::SplitResponse,
+            ChannelMask::default(),
+            Some(optical_index),
+        )
+        .expect("optical plan enters the execution catalog");
+    (response_plan, tables, optical)
+}
+
+struct QuadraticTransportSchema;
+
+impl OpticalParameterSchema for QuadraticTransportSchema {
+    fn evaluate(
+        &self,
+        payload: &OpticalParameterPayload,
+    ) -> Result<TerminalResponse, prism_render_material_authoring::OpticalSchemaError> {
+        let roughness = payload.scalar("roughness").ok_or_else(|| {
+            prism_render_material_authoring::OpticalSchemaError::TypeMismatch {
+                field: "roughness".into(),
+            }
+        })?;
+        let reflectance = roughness * roughness;
+        Ok(TerminalResponse::new(
+            ReferenceVec3::splat(reflectance),
+            ReferenceVec3::splat(1.0 - reflectance),
+        ))
+    }
+}
+
+fn optical_parameter_blend_scene_material() -> (ShadingPlan, MaterialExecutionTables, OpticalProgram)
+{
+    let document = parse_materialx(
+        r#"<materialx><nodegraph name="surface"><open_pbr_surface name="surface"/></nodegraph></materialx>"#,
+    )
+    .expect("parameter-blend surface parses");
+    let mut artifact = MaterialArtifact::build(
+        &document,
+        MaterialArtifactRequest::surface("surface", "surface"),
+        [],
+    )
+    .expect("parameter-blend artifact builds");
+    artifact.plan = ShadingPlan::single_builtin(BuiltinProgram::Unlit);
+    let output = MaterialNodeId(1);
+    let schema = ClosureSchemaId::new(0x5041_5241_4d01);
+    let left = OpticalNodeId::new(0);
+    let right = OpticalNodeId::new(1);
+    let weight = OpticalNodeId::new(2);
+    let optical_root = OpticalNodeId::new(3);
+    let optical_graph = OpticalGraph::new(
+        vec![
+            OpticalNode::new(
+                left,
+                OpticalOp::SurfaceClosure {
+                    schema,
+                    content_hash: 0x31,
+                },
+            ),
+            OpticalNode::new(
+                right,
+                OpticalOp::SurfaceClosure {
+                    schema,
+                    content_hash: 0x32,
+                },
+            ),
+            OpticalNode::new(weight, OpticalOp::ScalarConstant { value: 0.5 }),
+            OpticalNode::new(
+                optical_root,
+                OpticalOp::ParameterBlend {
+                    a: left,
+                    b: right,
+                    weight,
+                },
+            ),
+        ],
+        optical_root,
+    )
+    .expect("admitted parameter blend");
+    artifact.procedural_graph = Some(MaterialGraph {
+        nodes: std::collections::BTreeMap::from([
+            (
+                output,
+                MaterialNode::Closure {
+                    kind: prism_render_material::ClosureKind::Diffuse,
+                    inputs: vec![MaterialNodeId(2)],
+                },
+            ),
+            (
+                MaterialNodeId(2),
+                MaterialNode::Constant(MaterialValue::Scalar(1.0)),
+            ),
+        ]),
+        output: Some(output),
+        plan: Some(ShadingPlan::single_builtin(BuiltinProgram::Unlit)),
+        optical_graph: Some(optical_graph),
+        ..Default::default()
+    });
+    let mut resolver = SchemaAwareTerminalResolver::new();
+    resolver
+        .register_schema(schema, QuadraticTransportSchema)
+        .expect("parameter-blend schema registration");
+    resolver
+        .register_terminal(
+            schema,
+            0x31,
+            OpticalParameterPayload::new()
+                .with_field("roughness", OpticalParameterValue::Scalar(0.0))
+                .expect("left authored payload"),
+        )
+        .expect("left authored terminal registration");
+    resolver
+        .register_terminal(
+            schema,
+            0x32,
+            OpticalParameterPayload::new()
+                .with_field("roughness", OpticalParameterValue::Scalar(1.0))
+                .expect("right authored payload"),
+        )
+        .expect("right authored terminal registration");
+    let response = artifact
+        .compile_runtime_response_with_optical_resolver(
+            prism_render_architecture::gpu_scene::SceneMaterialHandle::new(1, 1),
+            1,
+            &resolver,
+        )
+        .expect("authoring artifact lowers parameter blend into static source");
+    let optical = response
+        .optical_program
+        .clone()
+        .expect("artifact response carries optical program");
+    let source = response
+        .optical_response_source
+        .clone()
+        .expect("artifact response carries static optical source");
+    let response_plan = response.record.response_plan.clone();
+    let mut tables = MaterialExecutionTables::builtin();
+    let optical_index = tables
+        .register_optical_program_with_source(optical.clone(), source)
+        .expect("authoring source is statically linkable");
+    let base = tables
+        .binding_for_plan(&response_plan)
+        .expect("builtin unlit binding");
+    tables
+        .register_plan_with_optical_program(
+            response_plan.clone(),
+            base.response_program_index,
+            None,
+            ExecutionFamily::SplitResponse,
+            ChannelMask::default(),
+            Some(optical_index),
+        )
+        .expect("parameter-blend plan enters the execution catalog");
+    (response_plan, tables, optical)
+}
+
 fn registered_scene_material() -> (ShadingPlan, MaterialExecutionTables) {
     let permutations = PermutationSpace::new([1]);
     let manifest = ShaderPackageManifest {
@@ -455,8 +664,7 @@ fn registered_scene_material() -> (ShadingPlan, MaterialExecutionTables) {
     };
     let compiled = CompiledEntry::from_response_wgsl(
         manifest.clone(),
-        vec![
-            "return RegisteredResponse(
+        vec!["return RegisteredResponse(
                 vec3<f32>(0.25, 0.50, 0.75),
                 vec3<f32>(0.0),
                 vec3<f32>(0.0),
@@ -464,8 +672,7 @@ fn registered_scene_material() -> (ShadingPlan, MaterialExecutionTables) {
                 vec3<f32>(0.0),
                 1.0
             );"
-            .into(),
-        ],
+        .into()],
     )
     .expect("registered response source validates against the production ABI");
     let mut packages = ShaderPackageRegistry::new();
@@ -808,6 +1015,7 @@ fn native_main_world_mask_blend_consumes_dynamic_channel_and_matches_endpoints()
             wetness: 0.5,
             ..DynamicChannels::NONE
         },
+        None,
     );
 
     {
@@ -931,7 +1139,7 @@ fn native_main_world_registered_response_reaches_hdr_and_matches_cpu_golden() {
     ));
     app.add_plugins(PrismVisibilityPlugin);
     let (plan, tables) = registered_scene_material();
-    let fixture = scene_fixture_with_material(&mut app, plan, tables, DynamicChannels::NONE);
+    let fixture = scene_fixture_with_material(&mut app, plan, tables, DynamicChannels::NONE, None);
 
     {
         let render = app.get_sub_app(RenderApp).expect("native render sub-app");
@@ -984,13 +1192,16 @@ fn native_main_world_registered_response_reaches_hdr_and_matches_cpu_golden() {
     assert_eq!(hdr[center][3], 1.0, "registered response coverage");
     assert_eq!(response[15], 1.0, "registered response alpha");
     for (channel, value) in response.iter().enumerate().take(15).skip(3) {
-        assert_eq!(*value, 0.0, "registered response lane {channel} must be zero");
+        assert_eq!(
+            *value, 0.0,
+            "registered response lane {channel} must be zero"
+        );
     }
-    let covered_pixels = hdr
-        .iter()
-        .filter(|pixel| **pixel != [0.0; 4])
-        .count();
-    assert!(covered_pixels > 1, "registered mesh produced only one covered pixel");
+    let covered_pixels = hdr.iter().filter(|pixel| **pixel != [0.0; 4]).count();
+    assert!(
+        covered_pixels > 1,
+        "registered mesh produced only one covered pixel"
+    );
     for (index, pixel) in hdr.iter().enumerate() {
         if *pixel != [0.0; 4] {
             assert_eq!(pixel[0], 0.25, "registered red response at pixel {index}");
@@ -1011,4 +1222,209 @@ fn native_main_world_registered_response_reaches_hdr_and_matches_cpu_golden() {
             program: ProgramRef::Registered(ProgramId(41))
         }
     ));
+}
+
+#[test]
+fn native_main_world_optical_layer_consumes_static_response_link() {
+    let Some((gate, instance)) = require_adapter() else {
+        return;
+    };
+    let mut app = App::new();
+    app.add_plugins(PrismRenderPlugin::with_config(
+        instance,
+        RenderAppConfig::new(rhi::Extent3d::new_2d(INITIAL_WIDTH, INITIAL_HEIGHT)),
+    ));
+    app.add_plugins(PrismVisibilityPlugin);
+    let (plan, tables, optical) = optical_layer_scene_material();
+    let fixture = scene_fixture_with_material(
+        &mut app,
+        plan,
+        tables,
+        DynamicChannels::NONE,
+        Some(optical.clone()),
+    );
+
+    {
+        let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+        let queue = render
+            .world
+            .resource::<RenderRuntimeResource<DelayedInstance>>()
+            .runtime()
+            .queue();
+        gate.release(&queue.inner);
+    }
+    app.update();
+    {
+        let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<DelayedInstance>>()
+                .runtime()
+                .wait_idle(),
+            "optical material publication must complete before the draw"
+        );
+    }
+    app.update();
+
+    let (key, target) = target_snapshot(&app);
+    let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+    let queue = render
+        .world
+        .resource::<RenderRuntimeResource<DelayedInstance>>()
+        .runtime()
+        .queue();
+    let hdr = queue
+        .read_texture_rgba16f(target.texture(), key.width, key.height)
+        .expect("optical material HDR readback must complete");
+    let response = center_response_readback(queue, target, key.width, key.height);
+    let center = ((key.height / 2) * key.width + key.width / 2) as usize;
+    let expected = 0.25_f32;
+    for channel in 0..3 {
+        assert!(
+            (hdr[center][channel] - expected).abs() <= 0.003,
+            "optical HDR channel {channel}: GPU {} != CPU {expected}",
+            hdr[center][channel]
+        );
+        assert!(
+            (response[channel] - expected).abs() <= 0.003,
+            "optical ResponseOutput channel {channel}: GPU {} != CPU {expected}",
+            response[channel]
+        );
+    }
+    assert_eq!(hdr[center][3], 1.0, "optical coverage");
+    assert_eq!(response[15], 1.0, "optical response alpha");
+    for (channel, value) in response.iter().enumerate().take(15).skip(3) {
+        assert_eq!(*value, 0.0, "optical response lane {channel} must be zero");
+    }
+    for (index, pixel) in hdr.iter().enumerate() {
+        if *pixel != [0.0; 4] {
+            for channel in 0..3 {
+                assert!(
+                    (pixel[channel] - expected).abs() <= 0.003,
+                    "optical HDR channel {channel} at pixel {index}: {} != {expected}",
+                    pixel[channel]
+                );
+            }
+            assert_eq!(pixel[3], 1.0, "optical coverage at pixel {index}");
+        }
+    }
+
+    let materials = render.world.resource::<RenderMaterials>();
+    let record = materials
+        .registry()
+        .record_at(fixture.material.index)
+        .expect("optical main-world material must be extracted");
+    assert_eq!(record.optical_program.as_ref(), Some(&optical));
+    assert!(
+        materials
+            .registry()
+            .execution_binding_at(fixture.material.index)
+            .is_some(),
+        "optical material must receive a verified dense execution binding"
+    );
+}
+
+#[test]
+fn native_main_world_optical_parameter_blend_consumes_static_response_link() {
+    let Some((gate, instance)) = require_adapter() else {
+        return;
+    };
+    let mut app = App::new();
+    app.add_plugins(PrismRenderPlugin::with_config(
+        instance,
+        RenderAppConfig::new(rhi::Extent3d::new_2d(INITIAL_WIDTH, INITIAL_HEIGHT)),
+    ));
+    app.add_plugins(PrismVisibilityPlugin);
+    let (plan, tables, optical) = optical_parameter_blend_scene_material();
+    let fixture = scene_fixture_with_material(
+        &mut app,
+        plan,
+        tables,
+        DynamicChannels::NONE,
+        Some(optical.clone()),
+    );
+
+    {
+        let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+        let queue = render
+            .world
+            .resource::<RenderRuntimeResource<DelayedInstance>>()
+            .runtime()
+            .queue();
+        gate.release(&queue.inner);
+    }
+    app.update();
+    {
+        let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<DelayedInstance>>()
+                .runtime()
+                .wait_idle(),
+            "parameter-blend publication must complete before the draw"
+        );
+    }
+    app.update();
+
+    let (key, target) = target_snapshot(&app);
+    let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+    let queue = render
+        .world
+        .resource::<RenderRuntimeResource<DelayedInstance>>()
+        .runtime()
+        .queue();
+    let hdr = queue
+        .read_texture_rgba16f(target.texture(), key.width, key.height)
+        .expect("parameter-blend HDR readback must complete");
+    let response = center_response_readback(queue, target, key.width, key.height);
+    let center = ((key.height / 2) * key.width + key.width / 2) as usize;
+    let expected = 0.25_f32;
+    for channel in 0..3 {
+        assert!(
+            (hdr[center][channel] - expected).abs() <= 0.003,
+            "parameter-blend HDR channel {channel}: GPU {} != CPU {expected}",
+            hdr[center][channel]
+        );
+        assert!(
+            (response[channel] - expected).abs() <= 0.003,
+            "parameter-blend ResponseOutput channel {channel}: GPU {} != CPU {expected}",
+            response[channel]
+        );
+    }
+    assert_eq!(hdr[center][3], 1.0, "parameter-blend coverage");
+    assert_eq!(response[15], 1.0, "parameter-blend response alpha");
+    for (channel, value) in response.iter().enumerate().take(15).skip(3) {
+        assert_eq!(
+            *value, 0.0,
+            "parameter-blend response lane {channel} must be zero"
+        );
+    }
+    for (index, pixel) in hdr.iter().enumerate() {
+        if *pixel != [0.0; 4] {
+            for channel in 0..3 {
+                assert!(
+                    (pixel[channel] - expected).abs() <= 0.003,
+                    "parameter-blend HDR channel {channel} at pixel {index}: {} != {expected}",
+                    pixel[channel]
+                );
+            }
+            assert_eq!(pixel[3], 1.0, "parameter-blend coverage at pixel {index}");
+        }
+    }
+
+    let materials = render.world.resource::<RenderMaterials>();
+    let record = materials
+        .registry()
+        .record_at(fixture.material.index)
+        .expect("parameter-blend material must be extracted");
+    assert_eq!(record.optical_program.as_ref(), Some(&optical));
+    assert!(
+        materials
+            .registry()
+            .execution_binding_at(fixture.material.index)
+            .is_some(),
+        "parameter-blend material must receive a verified dense execution binding"
+    );
 }

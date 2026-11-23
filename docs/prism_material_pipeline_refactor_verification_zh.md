@@ -1446,3 +1446,25 @@ MaterialX/editor 业务调用及 P50/P95/P99 预算 gate。
 
 因此跨 backend/adapter 仍属于未完成项；该测试只有在物理 adapter 实际执行 unpacker、composite
 和 GI evaluator 后，才能升级为完成证据。
+
+## 8.17 2026-11-24 authoring ParameterBlend 到 Native acceptance 增量
+
+- `SchemaAwareTerminalResolver` 现在直接实现 runtime 的
+  `prism_render_material::OpticalTerminalResolver`。`ParameterBlend` 会先对 authored payload
+  做字段插值，再按 schema 求值；response-only terminal、schema/content hash 混用和非法结果仍
+  fail-closed。
+- authoring artifact 测试使用非线性 quadratic schema 验证 `roughness=0` 与 `roughness=1` 在
+  `0.5` 权重下得到 reflectance `0.25`、transmittance `0.75`，证明消费的是参数域求值而不是
+  response-space 的 `0.5/0.5`。该定向测试 **1 passed / 0 failed**。
+- Native acceptance fixture 已改为真实的
+  `MaterialArtifact -> SchemaAwareTerminalResolver -> MaterialRuntimeResponse -> static optical
+  source -> MaterialExecutionTables -> Native response/HDR readback` 链路；非 strict 定向测试
+  **1 passed / 0 failed**。`cargo check --offline -p prism_render_app --test
+  native_nonempty_lifecycle_acceptance` 也已通过。
+- `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal` 严格重跑在当前环境因没有 physical GPU adapter 失败，
+  因而本轮没有新增硬件 readback 证据；非 strict 通过不能升级为 GPU parity。
+
+这关闭了 authoring `ParameterBlend` resolver 与 Native fixture 之间的接线缺口，但不关闭
+`ParameterBlend` 全材质矩阵、GI evaluator 完整材质 parity、默认 Native 全帧 golden parity、
+realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整 MaterialX/editor 业务调用和
+P50/P95/P99 性能预算 gate。

@@ -2229,3 +2229,19 @@ MaterialX/editor 业务调用和性能预算 gate 仍未完成。
 
 本增量关闭 acceptance fixture 自身的错误拒绝和 mapping 编译缺口；跨 backend/adapter 实机
 证据、完整材质矩阵和性能预算 gate 仍未完成。
+
+## 18.15 2026-11-24 authoring ParameterBlend 到 Native acceptance 接线
+
+- `SchemaAwareTerminalResolver` 已实现 runtime `OpticalTerminalResolver`，authoring artifact 的
+  `ParameterBlend` 会沿 authored payload/schema 求值后生成 static optical response source；非线性
+  quadratic schema 的 `0.5` 参数混合得到 reflectance `0.25`、transmittance `0.75`，不是
+  response-space `0.5/0.5`。
+- Native acceptance 已使用真实 `MaterialArtifact -> runtime response -> static source ->
+  MaterialExecutionTables -> Native HDR readback` fixture；非 strict 定向测试 **1 passed / 0
+  failed**，相关 Native integration `cargo check --offline` 通过。
+- 严格 Metal 门禁在本机因没有 physical GPU adapter 失败，故本增量没有新增硬件 readback 或
+  realtime↔reference parity 证据；这只关闭 authoring resolver 到 Native fixture 的接线缺口。
+
+当前仍未完成：`ParameterBlend` 全材质矩阵和生产静态 GPU ABI、GI evaluator 完整材质 parity、
+默认 Native 全帧 golden、realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整
+MaterialX/editor 业务调用和 P50/P95/P99 性能预算 gate。

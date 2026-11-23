@@ -12,7 +12,8 @@ use prism_render_architecture::reference_pt::layered::{
 };
 use prism_render_architecture::reference_pt::Vec3;
 use prism_render_material::{
-    ClosureSchemaId, OpticalNode, OpticalNodeId, OpticalOp, OpticalProgram,
+    ClosureSchemaId, OpticalNode, OpticalNodeId, OpticalOp, OpticalProgram, OpticalTerminalPayload,
+    OpticalTerminalResolver,
 };
 
 /// A typed value in the minimal parameter payload carried by the reference
@@ -706,6 +707,54 @@ impl TerminalResolver for SchemaAwareTerminalResolver {
             .resolve_parameter_blend(&a_payload, &b_payload, weight)
             .map(Some)
     }
+}
+
+impl OpticalTerminalResolver for SchemaAwareTerminalResolver {
+    fn resolve_terminal(
+        &self,
+        schema: ClosureSchemaId,
+        content_hash: u64,
+    ) -> Option<OpticalTerminalPayload> {
+        self.resolve_schema_terminal(schema, content_hash)
+            .and_then(optical_terminal_payload)
+    }
+
+    fn resolve_parameter_blend_program(
+        &self,
+        program: &OpticalProgram,
+        node: &OpticalNode,
+    ) -> Option<OpticalTerminalPayload> {
+        let OpticalOp::ParameterBlend { a, b, weight } = node.op else {
+            return None;
+        };
+        let (schema, a_payload) = self.resolve_parameter_payload(program, a).ok()??;
+        let (b_schema, b_payload) = self.resolve_parameter_payload(program, b).ok()??;
+        if schema != b_schema {
+            return None;
+        }
+        let weight = program
+            .nodes()
+            .iter()
+            .find(|candidate| candidate.id == weight)
+            .and_then(|candidate| match candidate.op {
+                OpticalOp::ScalarConstant { value } => Some(value),
+                _ => None,
+            })?;
+        let response = self
+            .schemas
+            .get(&schema)?
+            .resolve_parameter_blend(&a_payload, &b_payload, weight)
+            .ok()?;
+        optical_terminal_payload(response)
+    }
+}
+
+fn optical_terminal_payload(response: TerminalResponse) -> Option<OpticalTerminalPayload> {
+    OpticalTerminalPayload::new(
+        response.reflectance.to_array(),
+        response.transmittance.to_array(),
+    )
+    .ok()
 }
 
 /// Failure while consuming an admitted optical program as a reference graph.

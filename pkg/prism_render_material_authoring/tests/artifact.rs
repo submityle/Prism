@@ -1,14 +1,45 @@
 use prism_render_architecture::abi::GenerationalHandle;
+use prism_render_architecture::reference_pt::layered::TerminalResponse;
 use prism_render_architecture::reference_pt::{sampler::Rng, Vec3};
 use prism_render_material::{
-    GpuSurfaceParameters, MaterialVtFormat, MaterialVtSourceDescriptor, MaterialVtSourceSnapshot,
-    ProceduralVtBakeConfig,
+    ClosureSchemaId, GpuSurfaceParameters, MaterialExecutionTables, MaterialGraph, MaterialNode,
+    MaterialNodeId, MaterialValue, MaterialVtFormat, MaterialVtSourceDescriptor,
+    MaterialVtSourceSnapshot, OpticalGraph, OpticalNode, OpticalNodeId, OpticalOp,
+    OpticalTerminalPayload, ProceduralVtBakeConfig,
 };
 use prism_render_material_authoring::{
     export_materialx, parse_materialx, AuthorNodeIdentity, DiagnosticCode, MaterialArtifact,
-    MaterialArtifactError, MaterialArtifactRequest, MaterialVtAuthoringBinding,
-    MaterialVtPublication, ReferenceMaterialError, ReferenceShadeContext,
+    MaterialArtifactError, MaterialArtifactRequest, MaterialOpticalSourceStatus,
+    MaterialVtAuthoringBinding, MaterialVtPublication, OpticalParameterPayload,
+    OpticalParameterSchema, OpticalParameterValue, ReferenceMaterialError, ReferenceShadeContext,
+    SchemaAwareTerminalResolver,
 };
+
+struct QuadraticTransportSchema;
+
+impl OpticalParameterSchema for QuadraticTransportSchema {
+    fn evaluate(
+        &self,
+        payload: &OpticalParameterPayload,
+    ) -> Result<TerminalResponse, prism_render_material_authoring::OpticalSchemaError> {
+        let roughness = payload.scalar("roughness").ok_or_else(|| {
+            prism_render_material_authoring::OpticalSchemaError::TypeMismatch {
+                field: "roughness".into(),
+            }
+        })?;
+        let reflectance = roughness * roughness;
+        Ok(TerminalResponse::new(
+            Vec3::splat(reflectance),
+            Vec3::splat(1.0 - reflectance),
+        ))
+    }
+}
+
+fn roughness_payload(value: f32) -> OpticalParameterPayload {
+    OpticalParameterPayload::new()
+        .with_field("roughness", OpticalParameterValue::Scalar(value))
+        .expect("valid transport payload")
+}
 
 fn source(texture_id: u32) -> MaterialVtSourceSnapshot {
     let descriptor =
@@ -411,6 +442,207 @@ fn invalid_procedural_response_is_rejected_before_publication() {
             prism_render_material::MaterialValidationError::MissingOutput
         )
     );
+}
+
+#[test]
+fn artifact_runtime_response_carries_admitted_optical_program() {
+    let document = parse_materialx(
+        r#"<materialx><nodegraph name="surface"><open_pbr_surface name="surface"/></nodegraph></materialx>"#,
+    )
+    .expect("surface parses");
+    let mut artifact = MaterialArtifact::build(
+        &document,
+        MaterialArtifactRequest::surface("surface", "surface"),
+        [],
+    )
+    .expect("surface artifact builds");
+    let output = MaterialNodeId(1);
+    let optical_root = OpticalNodeId::new(1);
+    artifact.procedural_graph = Some(MaterialGraph {
+        nodes: std::collections::BTreeMap::from([
+            (
+                output,
+                MaterialNode::Closure {
+                    kind: prism_render_material::ClosureKind::Diffuse,
+                    inputs: vec![MaterialNodeId(2)],
+                },
+            ),
+            (
+                MaterialNodeId(2),
+                MaterialNode::Constant(MaterialValue::Scalar(1.0)),
+            ),
+        ]),
+        output: Some(output),
+        plan: None,
+        optical_graph: Some(
+            OpticalGraph::new(
+                vec![OpticalNode::new(
+                    optical_root,
+                    OpticalOp::SurfaceClosure {
+                        schema: ClosureSchemaId::new(9),
+                        content_hash: 17,
+                    },
+                )],
+                optical_root,
+            )
+            .expect("single closure is valid"),
+        ),
+        ..Default::default()
+    });
+
+    let response = artifact
+        .compile_runtime_response(GenerationalHandle::new(5, 1), 1)
+        .expect("artifact runtime response compiles");
+    assert_eq!(response.optical_program.as_ref().unwrap().cost().nodes, 1);
+    assert!(response
+        .procedural
+        .as_ref()
+        .unwrap()
+        .optical_program
+        .is_some());
+    assert_eq!(
+        response.optical_source_status(),
+        MaterialOpticalSourceStatus::Missing
+    );
+    let mut tables = MaterialExecutionTables::new();
+    assert!(matches!(
+        response.publish_optical_program(&mut tables),
+        Err(prism_render_material::execution::MaterialExecutionError::MissingOpticalResponseSource)
+    ));
+
+    let error = artifact
+        .compile_runtime_response_with_optical_resolver(
+            GenerationalHandle::new(5, 1),
+            1,
+            &|_, _| None,
+        )
+        .expect_err("unresolved optical terminals must not receive a fallback source");
+    assert!(matches!(
+        error,
+        MaterialArtifactError::OpticalCodegen(
+            prism_render_material::OpticalCodegenError::MissingTerminal { .. }
+        )
+    ));
+
+    let response = artifact
+        .compile_runtime_response_with_optical_resolver(
+            GenerationalHandle::new(5, 1),
+            1,
+            &|schema, content_hash| {
+                (schema == ClosureSchemaId::new(9) && content_hash == 17)
+                    .then(|| OpticalTerminalPayload::new([0.2; 3], [0.7; 3]).unwrap())
+            },
+        )
+        .expect("verified optical terminal can be lowered to static source");
+    assert_eq!(
+        response.optical_source_status(),
+        MaterialOpticalSourceStatus::Ready
+    );
+    let static_source = response
+        .optical_response_source
+        .as_deref()
+        .expect("generated optical source");
+    assert!(static_source.contains("optical_result"));
+    let mut tables = MaterialExecutionTables::new();
+    let index = response
+        .publish_optical_program(&mut tables)
+        .expect("runtime response publishes its program and source")
+        .expect("optical program index");
+    assert_eq!(tables.optical_response_source(index), Some(static_source));
+}
+
+#[test]
+fn artifact_parameter_blend_reaches_static_runtime_source_through_authoring_resolver() {
+    let document = parse_materialx(
+        r#"<materialx><nodegraph name="surface"><open_pbr_surface name="surface"/></nodegraph></materialx>"#,
+    )
+    .expect("surface parses");
+    let mut artifact = MaterialArtifact::build(
+        &document,
+        MaterialArtifactRequest::surface("surface", "surface"),
+        [],
+    )
+    .expect("surface artifact builds");
+    let output = MaterialNodeId(1);
+    let schema = ClosureSchemaId::new(21);
+    let left = OpticalNodeId::new(0);
+    let right = OpticalNodeId::new(1);
+    let weight = OpticalNodeId::new(2);
+    let optical_root = OpticalNodeId::new(3);
+    let optical_graph = OpticalGraph::new(
+        vec![
+            OpticalNode::new(
+                left,
+                OpticalOp::SurfaceClosure {
+                    schema,
+                    content_hash: 101,
+                },
+            ),
+            OpticalNode::new(
+                right,
+                OpticalOp::SurfaceClosure {
+                    schema,
+                    content_hash: 202,
+                },
+            ),
+            OpticalNode::new(weight, OpticalOp::ScalarConstant { value: 0.5 }),
+            OpticalNode::new(
+                optical_root,
+                OpticalOp::ParameterBlend {
+                    a: left,
+                    b: right,
+                    weight,
+                },
+            ),
+        ],
+        optical_root,
+    )
+    .expect("optical graph is valid");
+    artifact.procedural_graph = Some(MaterialGraph {
+        nodes: std::collections::BTreeMap::from([
+            (
+                output,
+                MaterialNode::Closure {
+                    kind: prism_render_material::ClosureKind::Diffuse,
+                    inputs: vec![MaterialNodeId(2)],
+                },
+            ),
+            (
+                MaterialNodeId(2),
+                MaterialNode::Constant(MaterialValue::Scalar(1.0)),
+            ),
+        ]),
+        output: Some(output),
+        plan: None,
+        optical_graph: Some(optical_graph),
+        ..Default::default()
+    });
+
+    let mut resolver = SchemaAwareTerminalResolver::new();
+    resolver
+        .register_schema(schema, QuadraticTransportSchema)
+        .expect("schema registration");
+    resolver
+        .register_terminal(schema, 101, roughness_payload(0.0))
+        .expect("left payload registration");
+    resolver
+        .register_terminal(schema, 202, roughness_payload(1.0))
+        .expect("right payload registration");
+
+    let response = artifact
+        .compile_runtime_response_with_optical_resolver(
+            GenerationalHandle::new(11, 1),
+            1,
+            &resolver,
+        )
+        .expect("authoring schema resolver lowers parameter blend");
+    let source = response
+        .optical_response_source
+        .as_deref()
+        .expect("parameter blend has a static source");
+    assert!(source.contains("vec3<f32>(0.250000000, 0.250000000, 0.250000000)"));
+    assert!(source.contains("vec3<f32>(0.750000000, 0.750000000, 0.750000000)"));
+    assert!(source.contains("optical_r3"));
 }
 
 #[test]
