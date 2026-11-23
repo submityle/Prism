@@ -1434,3 +1434,15 @@ backend/adapter、完整 MaterialX/editor 业务调用；以及固定内容和�
 `ParameterBlend` 静态 GPU ABI/生产语义、GI 完整材质硬件 readback 与 CPU oracle parity、默认
 Native 全帧 golden、realtime ↔ reference 图像 parity、跨 backend/adapter、完整
 MaterialX/editor 业务调用及 P50/P95/P99 预算 gate。
+
+## 8.16 2026-11-24 cross-backend acceptance fixture
+
+- `pkg/prism_render_material_gpu/tests/cross_backend_adapter_acceptance.rs` 已修正 builtin
+  permutation count fixture，并显式处理 `get_mapped_range()` 的 `Result`；离线 `--no-run`
+  编译通过。
+- 无 `PRISM_REQUIRE_GPU` 时，Metal/Vulkan/DX12 均明确记录无物理 adapter 并以 skip 结束；
+  `PRISM_REQUIRE_GPU=1` 时因没有物理 adapter 正确失败。这证明严格门禁没有把 skip 当通过，
+  但本轮没有新增跨 backend/adapter GPU 证据。
+
+因此跨 backend/adapter 仍属于未完成项；该测试只有在物理 adapter 实际执行 unpacker、composite
+和 GI evaluator 后，才能升级为完成证据。

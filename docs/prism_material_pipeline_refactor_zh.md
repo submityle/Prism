@@ -2217,3 +2217,15 @@ channel/domain/texture/VT 组合、默认主帧全帧 golden parity、GI 硬件 
 fail-closed 边界；`ParameterBlend` 的生产静态 GPU ABI、GI 完整材质硬件 parity、默认 Native
 全帧 CPU golden、realtime ↔ path-traced 图像 parity、第二 backend/adapter、完整
 MaterialX/editor 业务调用和性能预算 gate 仍未完成。
+
+## 18.14 2026-11-24 cross-backend acceptance fixture 修正
+
+- 新增的 `cross_backend_adapter_acceptance` 现在使用一个真实有效的 builtin permutation
+  count，并正确处理 wgpu buffer mapping 错误；离线 `--no-run` 编译通过，普通运行在无物理
+  adapter 环境下明确输出 skip。
+- 严格 `PRISM_REQUIRE_GPU=1` 运行会在没有物理 adapter 时失败，当前环境因此没有新增 GPU
+  通过证据。该门禁覆盖 Metal/Vulkan/DX12 枚举和同一生产 unpacker/composite/GI evaluator
+  dispatch，但只有实际 adapter 执行后才能计入跨 backend/adapter 完成。
+
+本增量关闭 acceptance fixture 自身的错误拒绝和 mapping 编译缺口；跨 backend/adapter 实机
+证据、完整材质矩阵和性能预算 gate 仍未完成。
