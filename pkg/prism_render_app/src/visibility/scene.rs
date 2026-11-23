@@ -108,6 +108,26 @@ impl PrismRenderScene {
             self.material_epoch = self.material_epoch.wrapping_add(1).max(1);
         }
     }
+
+    /// Publishes one material record and its execution catalog as a single
+    /// logical generation. Authoring/runtime publishers should use this seam
+    /// when a material references a custom optical or registered plan so the
+    /// extraction boundary cannot observe a record without its matching table.
+    pub fn publish_material_bundle(
+        &mut self,
+        record: MaterialRecord,
+        dynamic: DynamicChannels,
+        tables: MaterialExecutionTables,
+    ) {
+        let handle = record.handle;
+        self.materials.insert(handle, record);
+        self.material_dynamic
+            .insert(handle, DynamicChannels::from_words(dynamic.to_words()));
+        self.execution_tables = Some(tables);
+        let epoch = self.material_epoch.wrapping_add(1).max(1);
+        self.material_epoch = epoch;
+        self.execution_epoch = epoch;
+    }
     /// Unregister material; subsequent culls report missing material.
     pub fn remove_material(&mut self, handle: SceneMaterialHandle) -> Option<MaterialRecord> {
         let removed = self.materials.remove(&handle);

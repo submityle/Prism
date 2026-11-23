@@ -735,15 +735,17 @@ mod tests {
         let mut secondary = World::new();
         let mut scene = PrismRenderScene::default();
         let handle = SceneMaterialHandle::new(1, 1);
-        scene.insert_material(fallback_material_record(handle, 1));
         let dynamic = DynamicChannels {
             wetness: 0.25,
             snow: 0.5,
             damage: 0.75,
             dissolve: 1.0,
         };
-        assert!(scene.set_material_dynamic_channels(handle, dynamic));
-        scene.set_execution_tables(MaterialExecutionTables::builtin());
+        scene.publish_material_bundle(
+            fallback_material_record(handle, 1),
+            dynamic,
+            MaterialExecutionTables::builtin(),
+        );
         main.insert_resource(scene);
 
         extract_native_scene::<NullInstance>(&mut main, &mut secondary);
@@ -757,6 +759,10 @@ mod tests {
         assert!(first.execution_tables.is_some());
         assert_ne!(first.material_epoch, 0);
         assert_ne!(first.execution_epoch, 0);
+        assert_eq!(
+            first.material_epoch, first.execution_epoch,
+            "a bundled publication must cross extraction with one logical generation"
+        );
         let first_material_epoch = first.material_epoch;
         let first_execution_epoch = first.execution_epoch;
 
