@@ -23,16 +23,17 @@ mod evaluator;
 mod export;
 mod import;
 mod ir;
+mod optical_reference;
 mod parse;
 mod procedural;
 mod reference;
-mod shade_time;
 mod session;
+mod shade_time;
 
 pub use archetype::MaterialArchetype;
 pub use artifact::{
-    MaterialArtifact, MaterialArtifactError, MaterialArtifactRequest, MaterialRuntimeResponse,
-    MaterialVtAuthoringBinding, MaterialVtPublication,
+    MaterialArtifact, MaterialArtifactError, MaterialArtifactRequest, MaterialOpticalSourceStatus,
+    MaterialRuntimeResponse, MaterialVtAuthoringBinding, MaterialVtPublication,
 };
 pub use author_node::{author_node_identity, author_node_manifest, AuthorNodeIdentity};
 pub use diagnostic::{AuthoringError, Diagnostic, DiagnosticCode, Severity, SourceLocation};
@@ -43,6 +44,12 @@ pub use ir::{
     value_type_kind, Connection, Document, DocumentElement, Input, Node, NodeDef, NodeGraph,
     Output, TypedValue, ValueTypeKind,
 };
+pub use optical_reference::{
+    resolve_optical_program, OpticalParameterPayload, OpticalParameterSchema,
+    OpticalParameterValue, OpticalReferenceError, OpticalSchemaError,
+    OpticalSchemaRegistrationError, SchemaAwareTerminalResolver, TerminalResolver,
+    TerminalResponseResolver,
+};
 pub use parse::parse_materialx;
 pub use procedural::{bake_procedural_graph, lower_procedural_graph, ProceduralGraphError};
 pub use reference::{
@@ -50,8 +57,8 @@ pub use reference::{
     reference_material_from_parameters_with_context, reference_material_with_context,
     ReferenceMaterial, ReferenceMaterialError, ReferenceShadeContext,
 };
-pub use shade_time::{ShadeTimeProvider, StaticShadeTimeContext};
 pub use session::{AuthoringEdit, AuthoringEditError, AuthoringSession};
+pub use shade_time::{ShadeTimeProvider, StaticShadeTimeContext};
 /// Validate a parsed document before publishing or editing it.
 pub fn validate_document(document: &Document) -> Result<(), AuthoringError> {
     author_node::validate_document(document)?;

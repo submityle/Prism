@@ -56,12 +56,47 @@ const TEXTURE_SEMANTIC_OCCLUSION: u32 = 4u;
 const TEXTURE_SEMANTIC_CLEAR_COAT: u32 = 5u;
 const TEXTURE_SEMANTIC_CLEAR_COAT_ROUGHNESS: u32 = 6u;
 const TEXTURE_SEMANTIC_CLEAR_COAT_NORMAL: u32 = 7u;
+const TEXTURE_SEMANTIC_TRANSMISSION_WEIGHT: u32 = 12u;
+const TEXTURE_SEMANTIC_TRANSMISSION_COLOR: u32 = 13u;
+const TEXTURE_SEMANTIC_TRANSMISSION_SCATTER: u32 = 14u;
+const TEXTURE_SEMANTIC_TRANSMISSION_SCATTER_ANISOTROPY: u32 = 15u;
+const TEXTURE_SEMANTIC_TRANSMISSION_DISPERSION_SCALE: u32 = 16u;
+const TEXTURE_SEMANTIC_TRANSMISSION_DISPERSION_ABBE_NUMBER: u32 = 17u;
+const TEXTURE_SEMANTIC_FUZZ_WEIGHT: u32 = 18u;
+const TEXTURE_SEMANTIC_FUZZ_ROUGHNESS: u32 = 19u;
+const TEXTURE_SEMANTIC_FUZZ_COLOR: u32 = 20u;
+const TEXTURE_SEMANTIC_SUBSURFACE_WEIGHT: u32 = 21u;
+const TEXTURE_SEMANTIC_SUBSURFACE_COLOR: u32 = 22u;
+const TEXTURE_SEMANTIC_SUBSURFACE_RADIUS: u32 = 23u;
+const TEXTURE_SEMANTIC_SUBSURFACE_RADIUS_SCALE: u32 = 24u;
+const TEXTURE_SEMANTIC_SUBSURFACE_SCATTER_ANISOTROPY: u32 = 25u;
+const TEXTURE_SEMANTIC_THIN_FILM_WEIGHT: u32 = 26u;
+const TEXTURE_SEMANTIC_THIN_FILM_THICKNESS: u32 = 27u;
+const TEXTURE_SEMANTIC_THIN_FILM_IOR: u32 = 28u;
+const TEXTURE_SEMANTIC_THICKNESS: u32 = 29u;
+const TEXTURE_SEMANTIC_BASE_WEIGHT: u32 = 30u;
+const TEXTURE_SEMANTIC_BASE_DIFFUSE_ROUGHNESS: u32 = 31u;
+const TEXTURE_SEMANTIC_SPECULAR_WEIGHT: u32 = 32u;
+const TEXTURE_SEMANTIC_SPECULAR_COLOR: u32 = 33u;
+const TEXTURE_SEMANTIC_SPECULAR_IOR: u32 = 34u;
+const TEXTURE_SEMANTIC_ANISOTROPY: u32 = 35u;
+const TEXTURE_SEMANTIC_ANISOTROPY_ROTATION: u32 = 36u;
+const TEXTURE_SEMANTIC_COAT_IOR: u32 = 37u;
+const TEXTURE_SEMANTIC_COAT_COLOR: u32 = 38u;
+const TEXTURE_SEMANTIC_COAT_ROUGHNESS_ANISOTROPY: u32 = 39u;
+const TEXTURE_SEMANTIC_COAT_DARKENING: u32 = 40u;
+const TEXTURE_SEMANTIC_EMISSION_LUMINANCE: u32 = 41u;
 const TEXTURE_SEMANTIC_NORMAL_VARIANCE: u32 = 11u;
 const NO_VIRTUAL_TEXTURE: u32 = 0xffffffffu;
 const PORTABLE_TEXTURE_ATLAS: u32 = 0xfffffffeu;
 const EXECUTION_FAMILY_FUSED_BUILTIN: u32 = 0u;
 const EXECUTION_FAMILY_SPLIT_RESPONSE: u32 = 1u;
 const EXECUTION_FAMILY_COMPOSITION: u32 = 2u;
+const MASK_KIND_NONE: u32 = 0u;
+const MASK_KIND_TEXTURE: u32 = 1u;
+const MASK_KIND_VERTEX_ATTRIBUTE: u32 = 2u;
+const MASK_KIND_UV_CHANNEL: u32 = 3u;
+const MASK_KIND_REGION: u32 = 4u;
 const MASK_KIND_DYNAMIC_CHANNEL: u32 = 5u;
 const BLEND_DOMAIN_FULL_RADIANCE: u32 = 0u;
 const BLEND_DOMAIN_DIRECT_ONLY: u32 = 1u;
@@ -117,7 +152,7 @@ struct ExecutionPlanRow {
     mask_kind: u32,
     mask_index: u32,
     blend_domain: u32,
-    reserved: u32,
+    optical_program_index: u32,
 };
 
 struct ExecutionProgramRow {
@@ -245,6 +280,27 @@ struct RegisteredView {
     clip_from_world: mat4x4<f32>, previous_clip_from_world: mat4x4<f32>,
 };
 struct RegisteredCustomData { header: RegisteredHeader, permutation_low: u32, permutation_high: u32 };
+
+// The build-time WESL source needs a complete declaration before the linked
+// response package is appended. The linker replaces this fail-closed body with
+// the exact static optical dispatcher from the execution snapshot.
+struct RegisteredOpticalResponse {
+    reflectance: vec3<f32>,
+    transmittance: vec3<f32>,
+    coverage: f32,
+    valid: bool,
+};
+fn prism_native_optical_evaluate(
+    surface: RegisteredSurfaceData,
+    lighting: RegisteredLightingContext,
+    view: RegisteredView,
+    custom: RegisteredCustomData,
+    optical_program_index: u32,
+) -> RegisteredOpticalResponse {
+    return RegisteredOpticalResponse(
+        vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false,
+    );
+}
 
 fn prism_native_registered_evaluate(
     surface: RegisteredSurfaceData,
@@ -462,19 +518,48 @@ fn invalid_native_response() -> NativeResponse {
     out.valid = native_texture_row_binding_is_valid(row);
     out.value = vec4<f32>(0.0);
     if (!out.valid) { return out; }
-    // The shared bindless sampler deliberately falls back to the authored
-    // image when a VT request misses. That policy is valid for the main
-    // surface resolve, but it would hide a stale/mismatched Native GI row.
-    // Native GI therefore admits only rows whose source contract is direct;
-    // a VT row is evaluated by the strict non-bindless path below instead of
-    // silently changing semantic sources.
-    if row.virtual_texture_id != NO_VIRTUAL_TEXTURE { return out; }
+    // In the bindless specialization the image heap is authoritative even
+    // when the row also carries portable/VT metadata. The same row is a
+    // direct heap row on this path; rejecting the marker would make a
+    // published row backend-dependent. Generation validation above still
+    // prevents a recycled texture or sampler slot from being sampled.
     out.value = sample_texture_slot(row, uv, 0.0);
     out.valid = finite(out.value.x)
         && finite(out.value.y)
         && finite(out.value.z)
         && finite(out.value.w);
     return out;
+}
+
+fn native_mask_contract_is_valid(plan: ExecutionPlanRow) -> bool {
+    if plan.right_program == INVALID {
+        return plan.mask_kind == MASK_KIND_NONE
+            && plan.mask_index == 0u
+            && plan.blended_channels == 0u
+            && plan.blend_domain == BLEND_DOMAIN_FULL_RADIANCE;
+    }
+    // The trace-hit ABI carries no vertex, UV-channel, region, or mask-texture
+    // payload. Dynamic header channels are the only mask source that this
+    // evaluator can consume without inventing an identity or sampling a
+    // resource from the wrong snapshot. All other admitted plan kinds remain
+    // explicit fail-closed cases until their producer contract is present.
+    return plan.mask_kind == MASK_KIND_DYNAMIC_CHANNEL
+        && plan.mask_index <= 3u;
+}
+
+fn native_blend_domain_is_valid(plan: ExecutionPlanRow) -> bool {
+    if plan.right_program == INVALID {
+        return plan.blend_domain == BLEND_DOMAIN_FULL_RADIANCE;
+    }
+    if plan.blend_domain == BLEND_DOMAIN_FULL_RADIANCE {
+        return plan.blended_channels == RESPONSE_CHANNEL_RADIANCE;
+    }
+    if plan.blend_domain == BLEND_DOMAIN_DIRECT_ONLY {
+        return plan.blended_channels == RESPONSE_CHANNEL_DIRECT;
+    }
+    return plan.blend_domain == BLEND_DOMAIN_CUSTOM_CHANNELS
+        && plan.blended_channels != 0u
+        && (plan.blended_channels & ~RESPONSE_CHANNEL_RADIANCE) == 0u;
 }
 
 fn native_texture_binding_contract_is_valid() -> bool {
@@ -599,6 +684,43 @@ fn native_folded_surface(
     folded.ambient_occlusion = sampled.occlusion;
     folded.coat_weight = sampled.clearcoat;
     folded.coat_roughness = sampled.clearcoat_roughness;
+    folded.emission_luminance = sampled.emission_luminance;
+    folded.base_weight = sampled.base_weight;
+    folded.base_diffuse_roughness = sampled.base_diffuse_roughness;
+    folded.specular_weight = sampled.specular_weight;
+    folded.specular_color = vec4<f32>(sampled.specular_color, surface.specular_color.w);
+    folded.specular_ior = sampled.specular_ior;
+    folded.coat_ior = sampled.coat_ior;
+    folded.coat_color = vec4<f32>(sampled.coat_color, surface.coat_color.w);
+    folded.coat_roughness_anisotropy = sampled.coat_roughness_anisotropy;
+    folded.coat_darkening = sampled.coat_darkening;
+    folded.anisotropy = sampled.anisotropy;
+    folded.anisotropy_rotation = sampled.anisotropy_rotation;
+    folded.fuzz_weight = sampled.fuzz_weight;
+    folded.fuzz_roughness = sampled.fuzz_roughness;
+    folded.fuzz_color = vec4<f32>(sampled.fuzz_color, surface.fuzz_color.w);
+    folded.subsurface_weight = sampled.subsurface_weight;
+    folded.subsurface_color = vec4<f32>(sampled.subsurface_color, surface.subsurface_color.w);
+    folded.subsurface_radius = sampled.subsurface_radius;
+    folded.subsurface_radius_scale = vec4<f32>(
+        sampled.subsurface_radius_scale,
+        surface.subsurface_radius_scale.w,
+    );
+    folded.subsurface_scatter_anisotropy = sampled.subsurface_scatter_anisotropy;
+    folded.transmission_weight = sampled.transmission_weight;
+    folded.thickness = sampled.thickness;
+    folded.index_of_refraction = sampled.index_of_refraction;
+    folded.transmission_dispersion_scale = sampled.transmission_dispersion_scale;
+    folded.transmission_color = vec4<f32>(sampled.transmission_color, surface.transmission_color.w);
+    folded.transmission_scatter = vec4<f32>(
+        sampled.transmission_scatter,
+        surface.transmission_scatter.w,
+    );
+    folded.transmission_scatter_anisotropy = sampled.transmission_scatter_anisotropy;
+    folded.transmission_dispersion_abbe_number = sampled.transmission_dispersion_abbe_number;
+    folded.thin_film_weight = sampled.thin_film_weight;
+    folded.thin_film_thickness = sampled.thin_film_thickness;
+    folded.thin_film_ior = sampled.thin_film_ior;
     return folded;
 }
 
@@ -699,6 +821,63 @@ fn native_registered_response(
     return out;
 }
 
+// Optical transport is a static response package, not a runtime row
+// interpreter.  Keep the evaluator adapter identical to the registered
+// response ABI so a single immutable execution snapshot serves both passes.
+fn native_optical_response(
+    surface: PrismSurfaceParameters,
+    sampled: SampledMaterial,
+    frame_input: ShadingFrame,
+    header: PrismMaterialHeader,
+    uv: vec2<f32>,
+    optical_program_index: u32,
+) -> RegisteredOpticalResponse {
+    let folded = native_folded_surface(surface, sampled);
+    let frame = RegisteredFrame(
+        frame_input.normal, frame_input.view, frame_input.tangent, frame_input.bitangent,
+    );
+    let geometry = RegisteredGeometry(
+        vec3<f32>(0.0), frame_input.normal, frame_input.tangent,
+        frame_input.bitangent, uv, 0u,
+    );
+    let environment = RegisteredEnvironment(
+        vec3<f32>(0.0), 1u,
+        array<vec4<f32>, 9>(
+            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
+            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
+            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
+        ),
+        0u, 0u, 1.0, 0u,
+        RegisteredStylizedParams(
+            1u, 0.0, 0.0, 0.5, 0.1, 0.0, 0.5, 0.1,
+            vec3<f32>(1.0), 0.0, vec3<f32>(1.0), 1.0,
+        ),
+    );
+    let lighting = RegisteredLightingContext(
+        environment, frame, vec3<f32>(0.0), 1u, 0u, 0u, 0u, 0u,
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0),
+    );
+    let view = RegisteredView(
+        frame_input.view, vec2<u32>(0u), vec2<u32>(0u), 0u,
+        mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        ),
+        mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        ),
+    );
+    let custom = RegisteredCustomData(native_registered_header(header), 0u, 0u);
+    return prism_native_optical_evaluate(
+        RegisteredSurfaceData(
+            native_registered_surface(folded, sampled, frame_input), frame, geometry,
+            native_registered_parameters(folded),
+        ),
+        lighting, view, custom, optical_program_index,
+    );
+}
+
 fn native_normalize_or(value: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let length_squared = dot(value, value);
     if finite(length_squared) && length_squared > 1.0e-12 {
@@ -720,7 +899,9 @@ fn native_texture_semantic_is_supported(semantic: u32) -> bool {
         || semantic == TEXTURE_SEMANTIC_CLEAR_COAT
         || semantic == TEXTURE_SEMANTIC_CLEAR_COAT_ROUGHNESS
         || semantic == TEXTURE_SEMANTIC_CLEAR_COAT_NORMAL
-        || semantic == TEXTURE_SEMANTIC_NORMAL_VARIANCE;
+        || semantic == TEXTURE_SEMANTIC_NORMAL_VARIANCE
+        || (semantic >= TEXTURE_SEMANTIC_TRANSMISSION_WEIGHT
+            && semantic <= TEXTURE_SEMANTIC_EMISSION_LUMINANCE);
 }
 
 fn native_tangent_frame(
@@ -755,50 +936,50 @@ fn native_surface_sample(
 ) -> SurfaceSample {
     var surface: SurfaceSample;
     surface.base_color = sampled.base_color;
-    surface.base_weight = parameters.base_weight;
-    surface.diffuse_roughness = parameters.base_diffuse_roughness;
+    surface.base_weight = sampled.base_weight;
+    surface.diffuse_roughness = sampled.base_diffuse_roughness;
     surface.metallic = sampled.metallic;
     surface.perceptual_roughness = sampled.perceptual_roughness;
-    surface.specular_weight = parameters.specular_weight;
-    surface.specular_color = parameters.specular_color.xyz;
-    surface.specular_ior = parameters.specular_ior;
-    surface.transmission = parameters.transmission_weight;
-    surface.index_of_refraction = parameters.index_of_refraction;
-    surface.dispersion = parameters.transmission_dispersion_scale;
+    surface.specular_weight = sampled.specular_weight;
+    surface.specular_color = sampled.specular_color;
+    surface.specular_ior = sampled.specular_ior;
+    surface.transmission = sampled.transmission_weight;
+    surface.index_of_refraction = sampled.index_of_refraction;
+    surface.dispersion = sampled.transmission_dispersion_scale;
     surface.thin_walled = parameters.thin_walled;
-    surface.transmission_color = parameters.transmission_color.xyz;
-    surface.transmission_scatter = parameters.transmission_scatter.xyz;
-    surface.transmission_scatter_anisotropy = parameters.transmission_scatter_anisotropy;
-    surface.transmission_dispersion_abbe_number = parameters.transmission_dispersion_abbe_number;
-    surface.coat_darkening = parameters.coat_darkening;
-    surface.scatter_anisotropy = parameters.subsurface_scatter_anisotropy;
+    surface.transmission_color = sampled.transmission_color;
+    surface.transmission_scatter = sampled.transmission_scatter;
+    surface.transmission_scatter_anisotropy = sampled.transmission_scatter_anisotropy;
+    surface.transmission_dispersion_abbe_number = sampled.transmission_dispersion_abbe_number;
+    surface.coat_darkening = sampled.coat_darkening;
+    surface.scatter_anisotropy = sampled.subsurface_scatter_anisotropy;
     surface.ambient_occlusion = sampled.occlusion;
-    surface.emissive = sampled.emissive * parameters.emission_luminance;
+    surface.emissive = sampled.emissive * sampled.emission_luminance;
     surface.clearcoat = sampled.clearcoat;
     surface.clearcoat_roughness = sampled.clearcoat_roughness;
-    surface.coat_ior = parameters.coat_ior;
-    surface.coat_color = parameters.coat_color.xyz;
+    surface.coat_ior = sampled.coat_ior;
+    surface.coat_color = sampled.coat_color;
     surface.coat_normal = select(
         vec3<f32>(0.0),
         native_apply_tangent_normal(sampled.clearcoat_normal_tangent, frame, frame.normal),
         sampled.has_clearcoat_normal,
     );
-    surface.coat_roughness_anisotropy = parameters.coat_roughness_anisotropy;
+    surface.coat_roughness_anisotropy = sampled.coat_roughness_anisotropy;
     surface.coat_tangent = vec3<f32>(0.0);
-    surface.sheen = parameters.fuzz_weight;
-    surface.fuzz_roughness = parameters.fuzz_roughness;
-    surface.fuzz_color = parameters.fuzz_color.xyz;
-    surface.subsurface = parameters.subsurface_weight;
-    surface.subsurface_color = parameters.subsurface_color.xyz;
-    surface.subsurface_radius = parameters.subsurface_radius;
-    surface.subsurface_radius_scale = parameters.subsurface_radius_scale.xyz;
-    surface.thickness = parameters.thickness;
-    surface.anisotropy = parameters.anisotropy;
-    surface.anisotropy_rotation = parameters.anisotropy_rotation;
+    surface.sheen = sampled.fuzz_weight;
+    surface.fuzz_roughness = sampled.fuzz_roughness;
+    surface.fuzz_color = sampled.fuzz_color;
+    surface.subsurface = sampled.subsurface_weight;
+    surface.subsurface_color = sampled.subsurface_color;
+    surface.subsurface_radius = sampled.subsurface_radius;
+    surface.subsurface_radius_scale = sampled.subsurface_radius_scale;
+    surface.thickness = sampled.thickness;
+    surface.anisotropy = sampled.anisotropy;
+    surface.anisotropy_rotation = sampled.anisotropy_rotation;
     surface.normal_variance = sampled.offline_normal_variance;
-    surface.iridescence = parameters.thin_film_weight;
-    surface.iridescence_thickness_nm = parameters.thin_film_thickness * 1000.0;
-    surface.iridescence_ior = parameters.thin_film_ior;
+    surface.iridescence = sampled.thin_film_weight;
+    surface.iridescence_thickness_nm = sampled.thin_film_thickness * 1000.0;
+    surface.iridescence_ior = sampled.thin_film_ior;
     surface.glint_weight = parameters.glint_weight;
     surface.glint_roughness = parameters.glint_roughness;
     surface.glint_density = parameters.glint_density;
@@ -1099,8 +1280,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     let plan = execution_plan_at(plan_index);
-    if (plan.reserved != 0u
-        || plan.execution_family > EXECUTION_FAMILY_COMPOSITION
+    // Optical graphs are selected by the immutable static response link below;
+    // the evaluator never reads optical instruction rows.
+    if (plan.execution_family > EXECUTION_FAMILY_COMPOSITION
         || plan.left_program >= evaluator_config.execution_program_count
         || (plan.right_program != INVALID && (plan.right_program >= evaluator_config.execution_program_count)
         )
@@ -1108,6 +1290,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             || plan.blended_channels != 0u || plan.mask_kind != 0u
             || plan.mask_index != 0u || plan.blend_domain != 0u))
         ) {
+        evaluations[ray_index] = result;
+        return;
+    }
+    if !native_mask_contract_is_valid(plan)
+        || !native_blend_domain_is_valid(plan) {
         evaluations[ray_index] = result;
         return;
     }
@@ -1167,15 +1354,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 && (builtin_pair && both_lit))
             || (plan.execution_family != EXECUTION_FAMILY_FUSED_BUILTIN
                 && plan.execution_family != EXECUTION_FAMILY_COMPOSITION) {
-            evaluations[ray_index] = result;
-            return;
-        }
-        if (plan.blend_domain == BLEND_DOMAIN_FULL_RADIANCE
-            && plan.blended_channels != RESPONSE_CHANNEL_RADIANCE)
-            || (plan.blend_domain == BLEND_DOMAIN_DIRECT_ONLY
-                && plan.blended_channels != RESPONSE_CHANNEL_DIRECT)
-            || (plan.blend_domain == BLEND_DOMAIN_CUSTOM_CHANNELS
-                && plan.blended_channels == 0u) {
             evaluations[ray_index] = result;
             return;
         }
@@ -1296,6 +1474,30 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
         // Alpha is a shared coverage contract, not a response channel.
         response.alpha = left.alpha;
+    }
+    if plan.optical_program_index != INVALID {
+        let optical = native_optical_response(
+            surface, sampled, sampled_frame, header, uv, plan.optical_program_index,
+        );
+        if (!optical.valid
+            || !finite3(optical.reflectance)
+            || !finite3(optical.transmittance)
+            || !finite(optical.coverage)
+            || any(optical.reflectance < vec3<f32>(0.0))
+            || any(optical.transmittance < vec3<f32>(0.0))
+            || any(optical.reflectance + optical.transmittance > vec3<f32>(1.00001))
+            || optical.coverage <= 0.0) {
+            evaluations[ray_index] = result;
+            return;
+        }
+        response.direct *= optical.reflectance;
+        response.indirect_diffuse *= optical.reflectance;
+        response.reflection *= optical.reflectance;
+        response.transmission *= optical.transmittance;
+        // Emission is an independent source term and is not passively
+        // attenuated by optical transport. Coverage affects evaluator
+        // validity because this record has no separate alpha output.
+        response.alpha *= optical.coverage;
     }
     let response_rgb = response.direct + response.indirect_diffuse + response.reflection
         + response.transmission + response.emission;

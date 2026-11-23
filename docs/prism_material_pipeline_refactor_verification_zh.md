@@ -1363,3 +1363,74 @@ realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整 Materia
 本节新增证据不改变总裁决：默认 Native 全帧 CPU golden parity、GI evaluator 完整材质硬件
 parity、realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整 MaterialX/editor 闭环和
 性能预算 gate 仍未完成。
+
+## 8.13 2026-11-24 authoring optical response 主世界发布增量
+
+- `PrismRenderScene::publish_material_runtime_response` 现在是 authoring/runtime optical
+  response 进入主世界 Scene 的生产发布入口：先校验 `MaterialRuntimeResponse::record` 与
+  `optical_program` 的身份一致性，再把带静态 response source 的 optical program 注册进同一份
+  `MaterialExecutionTables`，最后以同一逻辑 epoch 发布 `MaterialRecord`、动态通道和 execution
+  table。Native extraction 只从该 Scene snapshot 复制 records、dynamic channels 和 execution
+  table，不再要求调用方手工向 Scene 和 extraction 侧双写。
+- `authored_runtime_optical_response_reaches_native_extraction` 使用真实
+  `MaterialArtifact::compile_runtime_response_with_optical_resolver` 生成 response/source，经过
+  主世界发布后验证 optical source、plan optical index、material/execution epoch 均在
+  `ExtractedNativeMaterials` 中保持一致。
+- `missing_authoring_optical_source_is_rejected_before_scene_mutation` 与
+  `authored_optical_response_without_exact_plan_binding_is_rejected_before_scene_mutation` 覆盖
+  source 缺失和 execution binding 缺失；两条失败路径均在 material/execution epoch 和记录写入前
+  拒绝，保持 Scene 不变。
+- 当前证据：
+  `cargo test --offline -p prism_render_app --lib native_scene_gpu::tests::authored_runtime_optical_response_reaches_native_extraction --jobs 1 -- --nocapture`
+  **1 passed / 0 failed**；
+  `cargo test --offline -p prism_render_app --lib native_scene_gpu::tests::missing_authoring_optical_source_is_rejected_before_scene_mutation --jobs 1 -- --nocapture`
+  **1 passed / 0 failed**；生产库
+  `cargo check --offline -p prism_render_app --jobs 1` **通过**。
+- 本仓库当前没有既有的非测试 `MaterialRuntimeResponse` 业务调用者；上述公开方法是供主世界
+  authoring/runtime owner 调用的真实生产入口，定向测试不是业务调用者的替代品。仍未验证真实
+  authoring asset/editor 调用、optical response 的物理 GPU readback、默认 Native 全帧 parity、
+  `ParameterBlend` static ABI 支持，以及 realtime ↔ path-traced 图像级 parity。
+
+本增量只关闭“authoring optical response 无法以 fail-closed 方式进入主世界并跨 Native extraction”
+这一发布缺口，不改变材质重构整体仍为局部完成、整体未完成的裁决。
+
+## 8.14 2026-11-24 Native registered/optical 真实 Metal 消费增量
+
+- 修正 `native_execution_tables_are_valid` 对 execution-plan 第 8 个 word 的误拒绝：该 word 是
+  可选 static optical-program index，`0xffffffff` 是合法 sentinel，dense index 由 optical
+  table/source admission 校验；合法 registered/optical plan 不再因该字段被 CPU admission 拒绝。
+- Composite group 2 的 execution-plan 绑定现在按真实 shader binding `10` 返回尺寸错误，契约测试同步
+  覆盖 plan row、static optical link 和 fail-closed 规则；`composite_contract_tests` 当前为
+  **20 passed / 0 failed**。
+- 严格 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal cargo test -p prism_render_app --test
+  native_nonempty_lifecycle_acceptance -- --nocapture` 在 Apple M2/Metal 上 **4 passed / 0 failed**，
+  覆盖 resize 生命周期、dynamic DirectOnly MaskBlend、registered response HDR/16-word
+  `ResponseOutput` 对拍，以及 optical Layer 的静态 source link/HDR/`ResponseOutput` 对拍。
+  optical fixture 使用非共面相机位置，CPU oracle 与真实 `N·V` 入射角一致；不把掠射角 TIR 误报成
+  link 或数值失败。
+- 这关闭了“registered/optical 只能编译、不能被 Native composite 真实消费”的局部缺口；仍不等于
+  默认 Native 全组合全帧 parity。原理化分层消费仍是实时主链，path-traced reference 仍是独立
+  oracle，两者不能互相替代。
+
+本增量后的未完成项仍为：默认 Native extraction → Surface → response/composition → HDR 的全材质
+矩阵 CPU golden parity；GI evaluator 完整材质硬件 readback/parity；完整 Layer/Mix/Coverage、
+吸收/法线/coverage 和 `ParameterBlend` 的生产语义；realtime ↔ path-traced 图像级 parity；第二
+backend/adapter、完整 MaterialX/editor 业务调用；以及固定内容和审定预算下的 P50/P95/P99 gate。
+因此材质重构当前仍是“局部完成、整体未完成”。
+
+## 8.15 2026-11-24 authoring ParameterBlend 与 evaluator admission 增量
+
+- `prism_render_material_authoring` 新增 schema-aware `ParameterBlend` reference consumer：
+  authored payload 按字段插值后再求值，支持嵌套 parameter blend；response-only endpoint、
+  schema/content hash 混用和非有限 payload 均拒绝。定向测试：**10 passed / 0 failed**。
+- `native_gi_material_evaluator.wesl` 收紧动态 mask kind/domain 合约，并让 bindless 路径在
+  保持 generation 校验的前提下消费带 portable/VT 标记的 direct texture row；non-bindless
+  仍要求已发布 VT 资源。`cargo check --offline -p prism_render_app --test
+  native_nonempty_lifecycle_acceptance --jobs 1` 通过，证明生产 Rust/WESL target 可编译。
+- 本轮严格 Metal 主帧重跑因专用临时 target 在链接前仅剩约 2 GiB 而停止，未产生新的 GPU
+  通过证据；之前 §8.14 记录的 4/4 Metal 局部 acceptance 仍有效，但不能外推为全材质矩阵。
+
+因此新增证据等级为“authoring CPU reference + production compile/admission”；未完成项仍是
+`ParameterBlend` 静态 GPU ABI/生产语义、GI 完整材质硬件 readback 与 CPU oracle parity、默认
+Native 全帧 golden、realtime ↔ reference 图像 parity、跨 backend/adapter、完整
+MaterialX/editor 业务调用及 P50/P95/P99 预算 gate。
