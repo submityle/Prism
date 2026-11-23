@@ -1,14 +1,15 @@
-//! Scene-level CPU parity between the realtime clearcoat response and the
+//! Scene-level CPU parity between the realtime OpenPBR response and the
 //! independent path-traced reference.
 //!
-//! The fixture intentionally uses the supported `ClearcoatDiffuse` slice. It
-//! exercises real triangle intersection, camera rays, point-light visibility,
-//! the reference path integrator, and the realtime CPU direct evaluator in one
-//! deterministic image gate. It does not claim parity for unsupported
-//! realtime/reference lobes or for the GPU path.
+//! The fixture intentionally uses a supported OpenPBR slice. It exercises real
+//! triangle intersection, camera rays, point-light visibility, the reference
+//! path integrator, and the realtime CPU direct evaluator in one deterministic
+//! image gate. It does not claim parity for unsupported realtime/reference
+//! lobes or for the GPU path.
 
 use prism_render_architecture::ray_scene::triangle_mesh::{TriangleMesh, TriangleMeshBvh};
 use prism_render_architecture::reference_pt::{
+    bsdf::Bsdf,
     camera::PinholeCamera,
     compare::compare_films,
     estimator::Light,
@@ -17,9 +18,13 @@ use prism_render_architecture::reference_pt::{
     sampler::{Rng, Sample2},
     Vec3,
 };
+use prism_render_material::{DynamicChannels, GpuMaterialTexture, GpuSurfaceParameters};
 use prism_render_shading::{
-    evaluate_clearcoat_direct, reference_pt_adapter::ReferencePtMaterialAdapter, DirectLightSample,
-    ShadingFrame, SurfaceSample,
+    evaluate_principled_direct,
+    reference_pt_adapter::{
+        ReferencePtAdapterError, ReferencePtMaterialAdapter, ReferencePtShadeContext,
+    },
+    DirectLightSample, SampledTextureBinding, ShadingFrame, SurfaceSample,
 };
 
 const WIDTH: u32 = 24;
@@ -29,15 +34,16 @@ const LIGHT_INTENSITY: Vec3 = Vec3::new(18.0, 16.0, 14.0);
 
 fn fixture_surface() -> SurfaceSample {
     SurfaceSample {
-        base_color: [0.29, 0.51, 0.73],
+        // Keep this as a real OpenPBR reference fixture. A clearcoat/diffuse
+        // fixture selects the separate legacy ClearcoatDiffuse oracle and
+        // cannot prove the production OpenPBR mapping.
+        base_color: [0.74, 0.32, 0.08],
         base_weight: 0.87,
-        diffuse_roughness: 0.23,
+        diffuse_roughness: 0.0,
+        metallic: 1.0,
+        perceptual_roughness: 0.32,
         specular_weight: 0.0,
-        clearcoat: 0.63,
-        clearcoat_roughness: 0.24,
-        coat_ior: 1.61,
-        coat_color: [0.93, 0.81, 0.68],
-        coat_darkening: 0.42,
+        clearcoat: 0.0,
         emissive: [0.0; 3],
         ..SurfaceSample::default()
     }
@@ -59,7 +65,8 @@ fn fixture_scene(surface: SurfaceSample) -> Scene {
     .expect("fixture floor mesh is valid");
     let geometry = TriangleMeshBvh::build(mesh);
     let reference = ReferencePtMaterialAdapter::from_surface(surface)
-        .expect("the fixture is inside the ClearcoatDiffuse reference slice");
+        .expect("the fixture is inside the OpenPBR reference slice");
+    assert!(matches!(reference.bsdf(), Bsdf::OpenPbr { .. }));
     Scene::new(
         geometry,
         vec![Material::new(reference.bsdf()); 2],
@@ -112,7 +119,7 @@ fn realtime_pixel(
         tangent: [1.0, 0.0, 0.0],
         bitangent: [0.0, 0.0, -1.0],
     };
-    let direct = evaluate_clearcoat_direct(
+    let direct = evaluate_principled_direct(
         surface,
         frame,
         DirectLightSample {
@@ -125,7 +132,7 @@ fn realtime_pixel(
 }
 
 #[test]
-fn path_traced_reference_matches_realtime_cpu_scene_image_for_clearcoat_slice() {
+fn path_traced_openpbr_reference_matches_realtime_cpu_scene_image() {
     let surface = fixture_surface();
     let scene = fixture_scene(surface);
     let camera = camera();
@@ -146,10 +153,14 @@ fn path_traced_reference_matches_realtime_cpu_scene_image_for_clearcoat_slice() 
     let reference = Film::from_pixels(WIDTH, HEIGHT, reference_pixels);
     let realtime = Film::from_pixels(WIDTH, HEIGHT, realtime_pixels);
     let metrics = compare_films(&reference, &realtime).expect("image dimensions match");
-    eprintln!("clearcoat scene CPU parity metrics: {metrics:?}");
+    eprintln!("OpenPBR scene CPU parity metrics: {metrics:?}");
     assert!(
-        metrics.max_abs <= 2.0e-4 && metrics.rmse <= 5.0e-5,
-        "scene-level realtime/reference parity drifted: metrics={metrics:?}"
+        // The reference uses analytic GGX/EON terms while realtime uses its
+        // bounded lookup-table preintegration. Keep the independent image gate
+        // explicit about that numerical contract instead of requiring false
+        // bit identity.
+        metrics.max_abs <= 3.5e-4 && metrics.rmse <= 1.5e-4,
+        "scene-level realtime/OpenPBR-reference parity drifted: metrics={metrics:?}"
     );
 }
 
@@ -176,5 +187,31 @@ fn path_traced_reference_scene_gate_is_deterministic() {
     assert_eq!(
         Film::from_pixels(WIDTH, HEIGHT, first).pixels(),
         Film::from_pixels(WIDTH, HEIGHT, second).pixels()
+    );
+}
+
+#[test]
+fn path_traced_adapter_rejects_unknown_texture_semantics_before_building_reference_bsdf() {
+    let semantic = 0xfeed_u32;
+    let row = GpuMaterialTexture::non_virtual(7, 3, semantic, 2);
+    let sample = SampledTextureBinding {
+        semantic,
+        texel: [1.0; 4],
+        normal_map_forward_texels: None,
+    };
+
+    let result = ReferencePtMaterialAdapter::from_gpu_parameters_with_textures_and_dynamic(
+        GpuSurfaceParameters::default(),
+        &[row],
+        &[sample],
+        DynamicChannels::NONE,
+        ReferencePtShadeContext::default(),
+    );
+
+    assert_eq!(
+        result,
+        Err(ReferencePtAdapterError::UnsupportedTextureSemantic(
+            semantic,
+        ))
     );
 }

@@ -202,6 +202,65 @@ fn roughness_payload(value: f32) -> OpticalParameterPayload {
         .expect("valid roughness payload")
 }
 
+struct InvalidBlendResponseSchema;
+
+impl OpticalParameterSchema for InvalidBlendResponseSchema {
+    fn evaluate(
+        &self,
+        _payload: &OpticalParameterPayload,
+    ) -> Result<TerminalResponse, OpticalSchemaError> {
+        Ok(TerminalResponse::new(Vec3::splat(0.2), Vec3::splat(0.7)))
+    }
+
+    fn resolve_parameter_blend(
+        &self,
+        _a: &OpticalParameterPayload,
+        _b: &OpticalParameterPayload,
+        _weight: f32,
+    ) -> Result<TerminalResponse, OpticalSchemaError> {
+        Ok(TerminalResponse::new(Vec3::splat(0.8), Vec3::splat(0.8)))
+    }
+}
+
+#[test]
+fn schema_aware_parameter_blend_revalidates_custom_response_before_reference_admission() {
+    let mut builder = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(15);
+    let a = builder
+        .surface_with_content_hash(schema, 501)
+        .expect("first terminal");
+    let b = builder
+        .surface_with_content_hash(schema, 502)
+        .expect("second terminal");
+    let weight = builder.scalar(0.5).expect("blend weight");
+    let root = builder
+        .parameter_blend(a, b, weight)
+        .expect("parameter blend admission");
+    let program = builder
+        .finish(root, OpticalBudget::default())
+        .expect("admitted parameter blend");
+
+    let mut resolver = SchemaAwareTerminalResolver::new();
+    resolver
+        .register_schema(schema, InvalidBlendResponseSchema)
+        .expect("schema registration");
+    resolver
+        .register_terminal(schema, 501, roughness_payload(0.0))
+        .expect("first payload registration");
+    resolver
+        .register_terminal(schema, 502, roughness_payload(1.0))
+        .expect("second payload registration");
+
+    let error = resolve_optical_program(&program, &resolver)
+        .expect_err("invalid custom response must fail closed");
+    assert!(matches!(
+        error,
+        OpticalReferenceError::ParameterBlendRejected { node, source }
+            if node == root.node_id()
+                && source == OpticalSchemaError::InvalidResponse
+    ));
+}
+
 #[test]
 fn schema_aware_parameter_blend_evaluates_authored_fields_before_transport() {
     let mut builder = OpticalGraphBuilder::new();

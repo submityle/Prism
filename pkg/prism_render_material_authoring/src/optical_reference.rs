@@ -703,9 +703,9 @@ impl TerminalResolver for SchemaAwareTerminalResolver {
         let Some(evaluator) = self.schemas.get(&schema) else {
             return Ok(None);
         };
-        evaluator
-            .resolve_parameter_blend(&a_payload, &b_payload, weight)
-            .map(Some)
+        let response = evaluator.resolve_parameter_blend(&a_payload, &b_payload, weight)?;
+        validate_terminal_response(response)?;
+        Ok(Some(response))
     }
 }
 

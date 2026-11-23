@@ -2245,3 +2245,15 @@ MaterialX/editor 业务调用和性能预算 gate 仍未完成。
 当前仍未完成：`ParameterBlend` 全材质矩阵和生产静态 GPU ABI、GI evaluator 完整材质 parity、
 默认 Native 全帧 golden、realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整
 MaterialX/editor 业务调用和 P50/P95/P99 性能预算 gate。
+
+## 18.16 2026-11-24 reference adapter fail-closed 增量
+
+- `ReferencePtMaterialAdapter` 现在使用 checked texture sampling；未知 texture semantic 在构造
+  reference BSDF 前显式返回错误，不再经由兼容采样器静默生成失效材质。reference scene fixture
+  同时固定为生产 OpenPBR adapter 路径，而不是历史 clearcoat-only 路径。
+- `reference_pt_parity` 完整定向测试 **3 passed / 0 failed**：OpenPBR 场景 CPU parity、确定性
+  和未知 semantic fail-closed 均通过；该证据仍是 CPU/reference oracle 证据。
+
+这关闭了 reference adapter 的未知 semantic 静默降级缺口，但不关闭 realtime GPU ↔ path-traced
+图像级 parity、真实材质/纹理/动态通道提取、生产多 bounce 场景矩阵、跨 backend/adapter 或性能
+预算 gate。

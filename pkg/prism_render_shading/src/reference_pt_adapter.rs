@@ -21,7 +21,8 @@ use prism_render_material::{
     DynamicChannels, GpuMaterialTexture, GpuSurfaceParameters, NO_VIRTUAL_TEXTURE,
 };
 
-use crate::{sample_material, SampledTextureBinding, SurfaceSample};
+use crate::texture_sample::sample_material_checked;
+use crate::{SampledTextureBinding, SurfaceSample};
 
 /// A production material configuration that cannot be represented by the
 /// reference BSDF adapter without changing semantics.
@@ -220,7 +221,10 @@ impl ReferencePtMaterialAdapter {
             thin_film_thickness: parameters.thin_film_thickness,
             thin_film_ior: parameters.thin_film_ior,
         };
-        let sampled = sample_material(&modulation, sampled_textures);
+        // The reference boundary must preserve the checked error rather than
+        // accepting the compatibility helper's fail-closed material payload.
+        let sampled = sample_material_checked(&modulation, sampled_textures)
+            .map_err(|error| ReferencePtAdapterError::UnsupportedTextureSemantic(error.semantic))?;
         let mut surface = surface_from_gpu_parameters(parameters, context);
         surface.base_color = sampled.base_color;
         surface.base_weight = sampled.base_weight;
@@ -892,11 +896,9 @@ fn validate_texture_input(
             Err(ReferencePtAdapterError::UnsupportedNprLobe)
         }
         semantic => match crate::texture_sample::texture_semantic_route(semantic) {
-            crate::texture_sample::TextureSemanticRoute::SurfaceFold => Ok(()),
+            crate::texture_sample::TextureSemanticRoute::SurfaceFold
+            | crate::texture_sample::TextureSemanticRoute::Unsupported => Ok(()),
             crate::texture_sample::TextureSemanticRoute::DedicatedConsumer => Err(
-                ReferencePtAdapterError::UnsupportedTextureSemantic(semantic),
-            ),
-            crate::texture_sample::TextureSemanticRoute::Unsupported => Err(
                 ReferencePtAdapterError::UnsupportedTextureSemantic(semantic),
             ),
         },
@@ -2038,12 +2040,8 @@ mod tests {
             anisotropy: 0.8,
             ..GpuSurfaceParameters::default()
         };
-        let row = GpuMaterialTexture::non_virtual(
-            7,
-            1,
-            crate::texture_sample::SEMANTIC_ANISOTROPY,
-            0,
-        );
+        let row =
+            GpuMaterialTexture::non_virtual(7, 1, crate::texture_sample::SEMANTIC_ANISOTROPY, 0);
         let sample = SampledTextureBinding {
             semantic: crate::texture_sample::SEMANTIC_ANISOTROPY,
             texel: [0.5, 1.0, 1.0, 1.0],

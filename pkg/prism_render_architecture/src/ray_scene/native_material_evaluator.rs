@@ -23,6 +23,8 @@ pub const NATIVE_GI_MATERIAL_EVALUATION_WORDS: usize = 20;
 /// Byte stride of one per-hit evaluator result.
 pub const NATIVE_GI_MATERIAL_EVALUATION_BYTES: u64 =
     (NATIVE_GI_MATERIAL_EVALUATION_WORDS * core::mem::size_of::<u32>()) as u64;
+/// Number of `u32` words in one VT page-table entry consumed by the shader.
+pub const NATIVE_GI_VT_PAGE_TABLE_ENTRY_WORDS: u32 = 4;
 
 /// Binding group used by the candidate pass for Native material resources.
 pub const NATIVE_GI_MATERIAL_EVALUATOR_GROUP: u32 = 1;
@@ -186,6 +188,12 @@ impl NativeGiMaterialEvaluatorConfig {
         if has_vt_resources != has_vt_generation {
             return Err(NativeGiMaterialEvaluatorConfigError::IncompleteTextureOrVtState);
         }
+        if has_vt_resources
+            && (self.vt_page_table_word_count < NATIVE_GI_VT_PAGE_TABLE_ENTRY_WORDS
+                || self.vt_page_table_word_count % NATIVE_GI_VT_PAGE_TABLE_ENTRY_WORDS != 0)
+        {
+            return Err(NativeGiMaterialEvaluatorConfigError::InvalidVtPageTableLayout);
+        }
         if self.flags != 0 || self._padding != [0; 2] {
             return Err(NativeGiMaterialEvaluatorConfigError::ReservedWordsNonZero);
         }
@@ -202,6 +210,8 @@ pub enum NativeGiMaterialEvaluatorConfigError {
     IncompleteMaterialSnapshot,
     /// Texture rows, texture slots, or the VT page table are absent.
     IncompleteTextureOrVtState,
+    /// The VT page table is not a non-empty sequence of complete 4-word entries.
+    InvalidVtPageTableLayout,
     /// Reserved feature/padding words were populated before being specified.
     ReservedWordsNonZero,
 }
@@ -345,6 +355,43 @@ pub enum NativeGiMaterialEvaluationError {
 mod tests {
     use super::*;
 
+    const INVALID: u32 = u32::MAX;
+    const MASK_KIND_NONE: u32 = 0;
+    const MASK_KIND_TEXTURE: u32 = 1;
+    const MASK_KIND_VERTEX_ATTRIBUTE: u32 = 2;
+    const MASK_KIND_UV_CHANNEL: u32 = 3;
+    const MASK_KIND_REGION: u32 = 4;
+    const MASK_KIND_DYNAMIC_CHANNEL: u32 = 5;
+    const BLEND_DOMAIN_FULL_RADIANCE: u32 = 0;
+    const BLEND_DOMAIN_DIRECT_ONLY: u32 = 1;
+    const BLEND_DOMAIN_CUSTOM_CHANNELS: u32 = 2;
+    const RESPONSE_CHANNEL_DIRECT: u32 = 1;
+    const RESPONSE_CHANNEL_RADIANCE: u32 = 31;
+
+    fn native_mask_contract_is_valid(plan: [u32; 8]) -> bool {
+        if plan[1] == INVALID {
+            return plan[4] == MASK_KIND_NONE
+                && plan[5] == 0
+                && plan[3] == 0
+                && plan[6] == BLEND_DOMAIN_FULL_RADIANCE;
+        }
+        plan[4] == MASK_KIND_DYNAMIC_CHANNEL && plan[5] <= 3
+    }
+
+    fn native_blend_domain_is_valid(plan: [u32; 8]) -> bool {
+        if plan[1] == INVALID {
+            return plan[6] == BLEND_DOMAIN_FULL_RADIANCE;
+        }
+        match plan[6] {
+            BLEND_DOMAIN_FULL_RADIANCE => plan[3] == RESPONSE_CHANNEL_RADIANCE,
+            BLEND_DOMAIN_DIRECT_ONLY => plan[3] == RESPONSE_CHANNEL_DIRECT,
+            BLEND_DOMAIN_CUSTOM_CHANNELS => {
+                plan[3] != 0 && plan[3] & !RESPONSE_CHANNEL_RADIANCE == 0
+            }
+            _ => false,
+        }
+    }
+
     fn valid_config() -> NativeGiMaterialEvaluatorConfig {
         NativeGiMaterialEvaluatorConfig {
             abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
@@ -456,9 +503,20 @@ mod tests {
             vt_page_table_word_count: 0,
             ..NativeGiMaterialEvaluatorConfig::empty()
         };
-        assert_eq!(config.validate(), Ok(()));
         config.vt_page_table_word_count = 1;
         config.vt_generation_low = 1;
+        assert_eq!(
+            config.validate(),
+            Err(NativeGiMaterialEvaluatorConfigError::InvalidVtPageTableLayout)
+        );
+        config.vt_page_table_word_count = 4;
+        assert_eq!(config.validate(), Ok(()));
+        config.vt_page_table_word_count = 3;
+        assert_eq!(
+            config.validate(),
+            Err(NativeGiMaterialEvaluatorConfigError::InvalidVtPageTableLayout)
+        );
+        config.vt_page_table_word_count = 8;
         assert_eq!(config.validate(), Ok(()));
         config.vt_page_table_word_count = 0;
         assert_eq!(
@@ -490,6 +548,74 @@ mod tests {
         assert!(!native_gi_texture_row_is_valid(3, 7, 4, 5, &table));
         assert!(!native_gi_texture_row_is_valid(3, 7, 4, 6, &table[..5]));
         assert!(!native_gi_texture_row_is_valid(3, 0, 4, 6, &table));
+    }
+
+    #[test]
+    fn native_execution_plan_mask_kind_and_blend_domain_contract_is_fail_closed() {
+        let single = [0, INVALID, 0, 0, MASK_KIND_NONE, 0, BLEND_DOMAIN_FULL_RADIANCE, INVALID];
+        assert!(native_mask_contract_is_valid(single));
+        assert!(native_blend_domain_is_valid(single));
+
+        let mut malformed_single = single;
+        malformed_single[4] = MASK_KIND_TEXTURE;
+        assert!(!native_mask_contract_is_valid(malformed_single));
+
+        let mut blend = [0, 1, 2, RESPONSE_CHANNEL_RADIANCE, MASK_KIND_DYNAMIC_CHANNEL, 3,
+            BLEND_DOMAIN_FULL_RADIANCE, INVALID];
+        assert!(native_mask_contract_is_valid(blend));
+        assert!(native_blend_domain_is_valid(blend));
+
+        for kind in [
+            MASK_KIND_TEXTURE,
+            MASK_KIND_VERTEX_ATTRIBUTE,
+            MASK_KIND_UV_CHANNEL,
+            MASK_KIND_REGION,
+        ] {
+            blend[4] = kind;
+            assert!(
+                !native_mask_contract_is_valid(blend),
+                "unsupported trace mask kind must fail closed: {kind}"
+            );
+        }
+        blend[4] = MASK_KIND_DYNAMIC_CHANNEL;
+
+        for (domain, channels, expected) in [
+            (BLEND_DOMAIN_FULL_RADIANCE, RESPONSE_CHANNEL_RADIANCE, true),
+            (BLEND_DOMAIN_DIRECT_ONLY, RESPONSE_CHANNEL_DIRECT, true),
+            (BLEND_DOMAIN_CUSTOM_CHANNELS, RESPONSE_CHANNEL_DIRECT | 8, true),
+            (BLEND_DOMAIN_FULL_RADIANCE, RESPONSE_CHANNEL_DIRECT, false),
+            (BLEND_DOMAIN_DIRECT_ONLY, RESPONSE_CHANNEL_RADIANCE, false),
+            (BLEND_DOMAIN_CUSTOM_CHANNELS, 0, false),
+            (BLEND_DOMAIN_CUSTOM_CHANNELS, 1 << 5, false),
+            (99, RESPONSE_CHANNEL_RADIANCE, false),
+        ] {
+            blend[3] = channels;
+            blend[6] = domain;
+            assert_eq!(
+                native_blend_domain_is_valid(blend),
+                expected,
+                "unexpected domain/channel admission for domain={domain}, channels={channels}"
+            );
+        }
+
+        blend[5] = 4;
+        blend[6] = BLEND_DOMAIN_FULL_RADIANCE;
+        blend[3] = RESPONSE_CHANNEL_RADIANCE;
+        assert!(!native_mask_contract_is_valid(blend));
+    }
+
+    #[test]
+    fn native_execution_plan_preserves_registered_and_optical_sentinels() {
+        let builtin = [0, INVALID, 0, 0, MASK_KIND_NONE, 0, BLEND_DOMAIN_FULL_RADIANCE, INVALID];
+        let registered_with_optical = [2, INVALID, 1, 0, MASK_KIND_NONE, 0,
+            BLEND_DOMAIN_FULL_RADIANCE, 7];
+
+        assert_eq!(builtin[1], INVALID, "single plans use the right-arm sentinel");
+        assert_eq!(builtin[7], INVALID, "no optical response uses its sentinel");
+        assert_eq!(registered_with_optical[0], 2, "registered response stays a program index");
+        assert_eq!(registered_with_optical[7], 7, "optical response stays a separate static index");
+        assert!(native_mask_contract_is_valid(registered_with_optical));
+        assert!(native_blend_domain_is_valid(registered_with_optical));
     }
 
     #[test]
