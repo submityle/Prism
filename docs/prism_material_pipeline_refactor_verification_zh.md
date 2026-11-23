@@ -1345,3 +1345,21 @@ realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整 Materia
   默认主帧 CPU golden、realtime ↔ path-traced image parity、跨 backend/adapter 和性能预算门。
 
 本节不改变总裁决：原理化分层核心和 path-traced reference 基础已实现，但材质重构整体仍未完成。
+
+## 8.12 2026-11-23 当前 checkout 增量（材质 bundle 发布与 Native optical acceptance 编译）
+
+- 新增 `PrismRenderScene::publish_material_bundle`，将 `MaterialRecord`、动态通道和
+  `MaterialExecutionTables` 作为同一个逻辑 publication epoch 发布；Native extraction 回归现在
+  通过该 seam 验证 material/execution epoch 一致，定向测试
+  `extraction_captures_material_records_and_execution_publication_as_one_snapshot` 为
+  **1 passed / 0 failed**。这关闭了“调用方分别发布 record/table 导致同代关系只靠约定”的 CPU
+  发布缺口，但不等于 GPU frame owner、全帧 parity 或 authoring asset caller 已完成。
+- 修正 Native optical acceptance fixture 的 BVH 测试 API 使用，`cargo check --offline -p
+  prism_render_app --test native_nonempty_lifecycle_acceptance --jobs 1` 已通过；该结果只证明
+  当前 Rust/WESL 生产目标可编译，尚未执行真实 GPU optical layer readback。
+- 当前 `MaterialRuntimeResponse::publish_optical_program` 仍没有真实 authoring-to-scene 生产调用者；
+  `ParameterBlend` 也仍不能被 static response ABI 无损消费，不能把这两个部分写成已完成。
+
+本节新增证据不改变总裁决：默认 Native 全帧 CPU golden parity、GI evaluator 完整材质硬件
+parity、realtime ↔ path-traced 图像级 parity、跨 backend/adapter、完整 MaterialX/editor 闭环和
+性能预算 gate 仍未完成。
