@@ -2182,23 +2182,6 @@ channel/domain/texture/VT 组合、默认主帧全帧 golden parity、GI 硬件 
 
 本节仍不改变“材质重构局部完成、整体未完成”的裁决。
 
-## 18.13 2026-11-24 ParameterBlend authoring 与 GI evaluator 契约增量
-
-- path-traced reference 的 authoring 侧已新增类型化 `OpticalParameterPayload`、
-  `OpticalParameterSchema` 和 `SchemaAwareTerminalResolver`。`ParameterBlend` 现在先对同一
-  schema 的 authored fields 做字段级 blend，再由 schema evaluator 生成 terminal response；
-  response-only terminal、schema/content hash 不匹配和非法数值均 fail-closed，不会静默降级为
-  response-space `Mix`。authoring 定向测试为 **10 passed / 0 failed**。
-- Native GI evaluator shader 已补强 mask kind/domain、bindless/portable texture-row admission
-  与 generation 校验，并成功通过 `cargo check --offline -p prism_render_app
-  --test native_nonempty_lifecycle_acceptance --jobs 1`。这只是 Rust/WESL 编译及契约接线证据，
-  不是 GI 完整矩阵的真实 GPU readback 证据。
-
-本增量只关闭 authoring reference 对 `ParameterBlend` 的错误降级风险，并收紧 evaluator 的
-fail-closed 边界；`ParameterBlend` 的生产静态 GPU ABI、GI 完整材质硬件 parity、默认 Native
-全帧 CPU golden、realtime ↔ path-traced 图像 parity、第二 backend/adapter、完整
-MaterialX/editor 业务调用和性能预算 gate 仍未完成。
-
 ## 18.12 2026-11-19 GI evaluator 参数纹理增量（HEAD `ca57c00477`）
 
 - `native_gi_material_evaluator.wesl` 的参数纹理 semantic admission/消费契约已扩展到
@@ -2217,3 +2200,20 @@ MaterialX/editor 业务调用和性能预算 gate 仍未完成。
 硬件 readback 与 CPU oracle parity，默认 Native 全帧 CPU golden parity，realtime ↔ path-traced
 图像级对拍，跨 backend/adapter，以及性能 P50/P95/P99 budget gate。因此本增量收窄了 evaluator
 证据缺口，但不改变“材质重构局部完成、整体未完成”的总裁决。
+
+## 18.13 2026-11-24 ParameterBlend authoring 与 GI evaluator 契约增量
+
+- path-traced reference 的 authoring 侧已新增类型化 `OpticalParameterPayload`、
+  `OpticalParameterSchema` 和 `SchemaAwareTerminalResolver`。`ParameterBlend` 现在先对同一
+  schema 的 authored fields 做字段级 blend，再由 schema evaluator 生成 terminal response；
+  response-only terminal、schema/content hash 不匹配和非法数值均 fail-closed，不会静默降级为
+  response-space `Mix`。authoring 定向测试为 **10 passed / 0 failed**。
+- Native GI evaluator shader 已补强 mask kind/domain、bindless/portable texture-row admission
+  与 generation 校验，并成功通过 `cargo check --offline -p prism_render_app
+  --test native_nonempty_lifecycle_acceptance --jobs 1`。这只是 Rust/WESL 编译及契约接线证据，
+  不是 GI 完整矩阵的真实 GPU readback 证据。
+
+本增量只关闭 authoring reference 对 `ParameterBlend` 的错误降级风险，并收紧 evaluator 的
+fail-closed 边界；`ParameterBlend` 的生产静态 GPU ABI、GI 完整材质硬件 parity、默认 Native
+全帧 CPU golden、realtime ↔ path-traced 图像 parity、第二 backend/adapter、完整
+MaterialX/editor 业务调用和性能预算 gate 仍未完成。
