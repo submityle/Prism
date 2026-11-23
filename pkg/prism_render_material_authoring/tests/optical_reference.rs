@@ -10,12 +10,18 @@ use prism_render_material_authoring::{
 };
 
 fn resolver() -> TerminalResponseResolver {
+    resolver_for(ClosureSchemaId::new(7))
+}
+
+fn resolver_for(schema: ClosureSchemaId) -> TerminalResponseResolver {
     let mut resolver = TerminalResponseResolver::new();
-    resolver.insert(
+    resolver.insert_for_schema(
+        schema,
         11,
         TerminalResponse::new(Vec3::splat(0.08), Vec3::splat(0.78)),
     );
-    resolver.insert(
+    resolver.insert_for_schema(
+        schema,
         22,
         TerminalResponse::new(Vec3::splat(0.16), Vec3::splat(0.64)),
     );
@@ -97,7 +103,7 @@ fn mix_is_consumed_as_response_composition() {
     let program = builder
         .finish(root, OpticalBudget::default())
         .expect("admitted mix program");
-    let response = resolve_optical_program(&program, &resolver())
+    let response = resolve_optical_program(&program, &resolver_for(schema))
         .expect("mix reference")
         .evaluate(1.0)
         .expect("mix response");
@@ -116,8 +122,10 @@ fn coverage_is_deterministic_and_does_not_scale_transport() {
     let program = builder
         .finish(root, OpticalBudget::default())
         .expect("admitted coverage program");
-    let first = resolve_optical_program(&program, &resolver()).expect("first reference");
-    let second = resolve_optical_program(&program, &resolver()).expect("second reference");
+    let first = resolve_optical_program(&program, &resolver_for(ClosureSchemaId::new(8)))
+        .expect("first reference");
+    let second = resolve_optical_program(&program, &resolver_for(ClosureSchemaId::new(8)))
+        .expect("second reference");
     assert_eq!(first, second);
     assert_eq!(first.coverage(), 0.25);
 
@@ -165,7 +173,7 @@ fn parameter_blend_fails_closed_instead_of_becoming_response_mix() {
     let program = builder
         .finish(root, OpticalBudget::default())
         .expect("admitted parameter blend");
-    let error = resolve_optical_program(&program, &resolver())
+    let error = resolve_optical_program(&program, &resolver_for(schema))
         .expect_err("parameter blend must not be approximated");
     assert_eq!(
         error,

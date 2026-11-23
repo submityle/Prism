@@ -512,22 +512,12 @@ fn validate_terminal_response(response: TerminalResponse) -> Result<(), OpticalS
 /// Resolves a terminal optical content key into its independent reference
 /// transport response.
 pub trait TerminalResolver {
-    /// Returns the response for `content_hash`, or `None` when it is not
-    /// available in the reference fixture/resource set.
-    fn resolve_terminal(&self, content_hash: u64) -> Option<TerminalResponse>;
-
     /// Resolves a terminal with its exact schema/content identity.
-    ///
-    /// The legacy hash-only method remains the fallback for existing fixture
-    /// resolvers. Production registries should override this method so that
-    /// equal content hashes in different schemas cannot alias each other.
     fn resolve_terminal_for_schema(
         &self,
-        _schema: ClosureSchemaId,
+        schema: ClosureSchemaId,
         content_hash: u64,
-    ) -> Option<TerminalResponse> {
-        self.resolve_terminal(content_hash)
-    }
+    ) -> Option<TerminalResponse>;
 
     /// Resolves a schema-aware parameter interpolation.
     ///
@@ -586,19 +576,9 @@ pub trait TerminalResolver {
     }
 }
 
-impl<F> TerminalResolver for F
-where
-    F: Fn(u64) -> Option<TerminalResponse>,
-{
-    fn resolve_terminal(&self, content_hash: u64) -> Option<TerminalResponse> {
-        self(content_hash)
-    }
-}
-
 /// Deterministic content-key resolver backed by an ordered map.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TerminalResponseResolver {
-    responses: BTreeMap<u64, TerminalResponse>,
     schema_responses: BTreeMap<(ClosureSchemaId, u64), TerminalResponse>,
 }
 
@@ -609,16 +589,7 @@ impl TerminalResponseResolver {
         Self::default()
     }
 
-    /// Inserts or replaces the response for a terminal content key.
-    pub fn insert(&mut self, content_hash: u64, response: TerminalResponse) {
-        self.responses.insert(content_hash, response);
-    }
-
     /// Inserts or replaces a response for an exact schema/content identity.
-    ///
-    /// This is the schema-aware companion to [`Self::insert`]. It prevents a
-    /// content hash reused by two closure schemas from resolving through the
-    /// wrong schema.
     pub fn insert_for_schema(
         &mut self,
         schema: ClosureSchemaId,
@@ -628,42 +599,19 @@ impl TerminalResponseResolver {
         self.schema_responses
             .insert((schema, content_hash), response);
     }
-
-    /// Returns the response currently registered for a content key.
-    #[must_use]
-    pub fn get(&self, content_hash: u64) -> Option<TerminalResponse> {
-        self.responses.get(&content_hash).copied()
-    }
 }
 
 impl TerminalResolver for TerminalResponseResolver {
-    fn resolve_terminal(&self, content_hash: u64) -> Option<TerminalResponse> {
-        self.get(content_hash)
-    }
-
     fn resolve_terminal_for_schema(
         &self,
         schema: ClosureSchemaId,
         content_hash: u64,
     ) -> Option<TerminalResponse> {
-        self.schema_responses
-            .get(&(schema, content_hash))
-            .copied()
-            .or_else(|| self.get(content_hash))
+        self.schema_responses.get(&(schema, content_hash)).copied()
     }
 }
 
 impl TerminalResolver for SchemaAwareTerminalResolver {
-    fn resolve_terminal(&self, content_hash: u64) -> Option<TerminalResponse> {
-        let mut matches = self
-            .terminals
-            .iter()
-            .filter(|((_, registered_hash), _)| *registered_hash == content_hash)
-            .filter_map(|((schema, _), _)| self.resolve_schema_terminal(*schema, content_hash));
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
-    }
-
     fn resolve_terminal_for_schema(
         &self,
         schema: ClosureSchemaId,

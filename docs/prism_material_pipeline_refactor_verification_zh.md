@@ -1513,3 +1513,14 @@ backend/adapter 以及性能预算门禁仍属于未完成项。
 
 该修复关闭了一个 evaluator-to-candidate 的 ABI stride 缺口，但不关闭 GI 完整材质矩阵、默认
 Native 全帧 parity、realtime ↔ path-traced 图像 parity、跨 backend/adapter 或性能门禁。
+
+## 8.21 2026-11-24 reference authoring resolver 旧 API 收敛
+
+- 删除 `TerminalResolver::resolve_terminal(content_hash)` 及其默认 hash-only fallback；reference
+  terminal 现在必须通过 `(ClosureSchemaId, content_hash)` 精确解析。缺失 schema 注册会直接返回
+  `MissingTerminal`，不会因同 hash 的其他 schema 而误解析。
+- `TerminalResponseResolver` fixture API 同步改为 `insert_for_schema`；authoring 全 targets
+  **82 passed / 0 failed**，其中 optical reference **11 passed / 0 failed**。
+
+这关闭了 reference authoring 的旧 hash-only 兼容入口；它仍不代表完整 MaterialX vocabulary、编辑器
+业务入口或 realtime GPU ↔ path-traced 图像级 parity 已完成。
