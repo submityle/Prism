@@ -2,39 +2,50 @@ use super::*;
 
 use prism_render_architecture::ray_scene::triangle_mesh::{TriangleMesh, TriangleMeshBvh};
 use prism_render_architecture::reference_pt::{
+    bsdf::Bsdf,
     camera::PinholeCamera,
     estimator::Light,
     integrator::{Material, PathIntegrator, Scene},
     sampler::{Rng, Sample2},
     Vec3,
 };
-use prism_render_driver::{self as rhi, CommandEncoder, Extent3d, TextureWrite};
+use prism_render_driver::{self as rhi, CommandEncoder};
 use prism_render_material::{
-    GpuMaterialHeader, GpuSurfaceParameters, LobeMask, SurfaceParameterBlock,
+    GpuMaterialHeader, GpuMaterialTexture, GpuSurfaceParameters, LobeMask, SurfaceParameterBlock,
 };
 use prism_render_shading::reference_pt_adapter::ReferencePtMaterialAdapter;
+
+use crate::forward_lit::{
+    SurfaceEncodeProvider, SurfaceFrame, SurfaceMaterial, SurfaceResourceSet,
+};
+use crate::mesh_pipeline::{MeshPipelineKey, MeshPipelineProvider};
 
 const PARITY_WIDTH: u32 = WIDTH;
 const PARITY_HEIGHT: u32 = HEIGHT;
 const PARITY_SEED: u64 = 0x52_4546_5054_4750;
+const PARITY_ALBEDO_SRGB8: [u8; 4] = [223, 153, 80, 255];
+// Nearest binary16 value to 0.32, the precision of the material B plane.
+const PARITY_ROUGHNESS: f32 = 0.320_068_36;
 
 fn parity_surface() -> GpuSurfaceParameters {
+    // Author the same linear color for both renderers on the sRGB8 grid, so
+    // GBuffer quantization does not shift the reference's sharp highlight.
+    let [r, g, b, _] = PARITY_ALBEDO_SRGB8.map(srgb8_to_linear);
     GpuSurfaceParameters {
-        base_color: [1.0; 4],
-        specular_weight: 0.0,
+        // A nonzero metallic OpenPBR slice makes the adapter select its
+        // independent OpenPbrMaterial oracle instead of ClearcoatDiffuse.
+        base_color: [r, g, b, 1.0],
+        base_metalness: 1.0,
+        specular_weight: 0.5,
         base_weight: 0.82,
-        base_diffuse_roughness: 0.17,
-        coat_weight: 0.58,
-        coat_roughness: 0.2,
-        coat_ior: 1.6,
-        coat_color: [1.0; 4],
-        coat_darkening: 0.35,
+        base_diffuse_roughness: 0.0,
+        specular_roughness: PARITY_ROUGHNESS,
         ..GpuSurfaceParameters::default()
     }
 }
 
 fn parity_header(surface: GpuSurfaceParameters) -> (GpuMaterialHeader, Vec<u32>) {
-    let lobe_mask = LobeMask::EMISSION.union(LobeMask::CLEARCOAT);
+    let lobe_mask = LobeMask::EMISSION;
     let packed = SurfaceParameterBlock::from_full(&surface, lobe_mask).pack();
     let mut heap = vec![0x7fc0_0000; 7];
     let header = GpuMaterialHeader {
@@ -53,29 +64,7 @@ fn parity_header(surface: GpuSurfaceParameters) -> (GpuMaterialHeader, Vec<u32>)
     (header, heap)
 }
 
-fn write_plane(
-    queue: &rhi::RenderQueue,
-    texture: rhi::TextureId,
-    bytes: &[u8],
-    bytes_per_pixel: u32,
-) {
-    queue.write_texture(
-        TextureWrite {
-            texture,
-            mip_level: 0,
-            origin: [0, 0, 0],
-            size: Extent3d::new_2d(PARITY_WIDTH, PARITY_HEIGHT),
-        },
-        bytes,
-        rhi::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(PARITY_WIDTH * bytes_per_pixel),
-            rows_per_image: Some(PARITY_HEIGHT),
-        },
-    );
-}
-
-fn parity_scene() -> (Scene, PinholeCamera, Vec<[f32; 3]>) {
+fn parity_scene() -> (Scene, PinholeCamera) {
     let mesh = TriangleMesh::new(
         vec![
             [-10.0, -5.0, -10.0],
@@ -97,24 +86,9 @@ fn parity_scene() -> (Scene, PinholeCamera, Vec<[f32; 3]>) {
         PARITY_WIDTH as f32 / PARITY_HEIGHT as f32,
     )
     .expect("path-traced parity camera is valid");
-    let mut positions = Vec::with_capacity((PARITY_WIDTH * PARITY_HEIGHT) as usize);
-    for y in 0..PARITY_HEIGHT {
-        for x in 0..PARITY_WIDTH {
-            let ray = camera.primary_ray(
-                x,
-                y,
-                PARITY_WIDTH,
-                PARITY_HEIGHT,
-                Sample2 { x: 0.5, y: 0.5 },
-            );
-            let hit = geometry
-                .intersect(&ray)
-                .expect("parity camera ray must hit the floor");
-            positions.push(hit.position.to_array());
-        }
-    }
     let adapter = ReferencePtMaterialAdapter::from_gpu_parameters(parity_surface())
         .expect("parity material must be accepted by the reference adapter");
+    assert!(matches!(adapter.bsdf(), Bsdf::OpenPbr { .. }));
     let scene = Scene::new(
         geometry,
         vec![Material::new(adapter.bsdf()); 2],
@@ -125,11 +99,318 @@ fn parity_scene() -> (Scene, PinholeCamera, Vec<[f32; 3]>) {
         Vec3::ZERO,
     )
     .expect("path-traced parity scene is valid");
-    (scene, camera, positions)
+    (scene, camera)
+}
+
+/// Run the production two-pass Native surface encoder. The parity test must
+/// consume these attachments; writing a synthetic GBuffer would only test the
+/// downstream composite and could hide extraction or packing drift.
+fn encode_native_surface(f: &Fixture, header: GpuMaterialHeader) {
+    let device = f.runtime.device();
+    let queue = f.runtime.queue();
+    let target = f.target;
+    let provider = SurfaceEncodeProvider::new(device);
+    let vertex_layout = rhi::VertexBufferLayout {
+        array_stride: 40,
+        step_mode: rhi::VertexStepMode::Vertex,
+        attributes: vec![
+            rhi::VertexAttribute {
+                format: rhi::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            rhi::VertexAttribute {
+                format: rhi::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+            rhi::VertexAttribute {
+                format: rhi::VertexFormat::Float32x2,
+                offset: 24,
+                shader_location: 2,
+            },
+            rhi::VertexAttribute {
+                format: rhi::VertexFormat::Float32x2,
+                offset: 32,
+                shader_location: 4,
+            },
+        ],
+    };
+    let key = MeshPipelineKey {
+        execution_family: prism_render_architecture::shader_package::ExecutionFamily::FusedBuiltin,
+        response_module_id: prism_render_architecture::shader_package::ModuleId::SPINE,
+        permutation_index: prism_render_architecture::shader_package::PermutationIndex::ZERO,
+        fallback_permutation: None,
+        color_format: Some(target.normal_format()),
+        depth_format: None,
+        sample_count: 1,
+        topology: rhi::PrimitiveTopology::TriangleList,
+    };
+    let mut geometry_descriptor = provider
+        .try_descriptor(&key, &[vertex_layout.clone()])
+        .expect("Native geometry surface descriptor is valid");
+    geometry_descriptor.vertex.buffers = vec![vertex_layout.clone()];
+    let geometry_pipeline = device.create_render_pipeline(&geometry_descriptor);
+    let mut material_descriptor = provider
+        .secondary_descriptor(&key)
+        .expect("Native material surface descriptor is published");
+    material_descriptor.vertex.buffers = vec![vertex_layout];
+    let material_pipeline = device.create_render_pipeline(&material_descriptor);
+
+    // The reference camera looks down -Y with +X right and -Z up. At y=-5,
+    // its perspective projection maps the floor linearly to NDC, so this
+    // orthographic clip transform produces the same world hit per pixel.
+    let depth = 5.0_f32;
+    let tan_half_fov_y = 0.42_f32;
+    let tan_half_fov_x = tan_half_fov_y * PARITY_WIDTH as f32 / PARITY_HEIGHT as f32;
+    let extent_x = depth * tan_half_fov_x;
+    let extent_z = depth * tan_half_fov_y;
+    // Match the reference mesh's +Y winding. The -Z projection makes these
+    // triangles counterclockwise in clip space, as production culling expects.
+    let vertices: Vec<[f32; 10]> = [
+        ([-extent_x, -extent_z], [0.0, 0.0]),
+        ([extent_x, extent_z], [1.0, 1.0]),
+        ([extent_x, -extent_z], [1.0, 0.0]),
+        ([-extent_x, -extent_z], [0.0, 0.0]),
+        ([-extent_x, extent_z], [0.0, 1.0]),
+        ([extent_x, extent_z], [1.0, 1.0]),
+    ]
+    .into_iter()
+    .map(|([x, z], [u, v])| [x, -depth, z, 0.0, 1.0, 0.0, u, v, u, v])
+    .collect();
+    let vertex = device.create_buffer(&rhi::BufferDescriptor::new(
+        core::mem::size_of_val(vertices.as_slice()) as u64,
+        rhi::BufferUsages::VERTEX | rhi::BufferUsages::COPY_DST,
+    ));
+    queue.write_buffer(vertex, 0, bytemuck::cast_slice(&vertices));
+
+    let frame = device.create_buffer(&rhi::BufferDescriptor::new(
+        SurfaceFrame::SIZE_BYTES,
+        rhi::BufferUsages::UNIFORM | rhi::BufferUsages::COPY_DST,
+    ));
+    queue.write_buffer(
+        frame,
+        0,
+        bytemuck::bytes_of(&SurfaceFrame {
+            clip_from_world: [
+                [1.0 / extent_x, 0.0, 0.0, 0.0],
+                [0.0; 4],
+                [0.0, -1.0 / extent_z, 0.0, 0.0],
+                // Keep the parity plane inside the clip depth range, as the
+                // production surface raster test does, not on its near plane.
+                [0.0, 0.0, 0.5, 1.0],
+            ],
+            previous_clip_from_world: [[0.0; 4]; 4],
+            exposure_stops: 0.0,
+            camera_history_valid: 0,
+            _padding: [0.0; 2],
+        }),
+    );
+    let material = device.create_buffer(&rhi::BufferDescriptor::new(
+        SurfaceMaterial::SIZE_BYTES,
+        rhi::BufferUsages::UNIFORM | rhi::BufferUsages::COPY_DST,
+    ));
+    queue.write_buffer(
+        material,
+        0,
+        bytemuck::bytes_of(&SurfaceMaterial {
+            index: 1,
+            generation: header.generation,
+            revision: header.revision,
+            execution_plan_index: header.execution_plan_index,
+        }),
+    );
+    queue.write_buffer(
+        f.texture_rows,
+        0,
+        bytemuck::bytes_of(&GpuMaterialTexture::non_virtual(0, 1, 0, 0)),
+    );
+
+    let vt_page_table = device.create_buffer(&rhi::BufferDescriptor::new(
+        16,
+        rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_DST,
+    ));
+    let vt_config = device.create_buffer(&rhi::BufferDescriptor::new(
+        32,
+        rhi::BufferUsages::STORAGE
+            | rhi::BufferUsages::UNIFORM
+            | rhi::BufferUsages::COPY_DST,
+    ));
+    queue.write_buffer(vt_page_table, 0, &[0; 16]);
+    queue.write_buffer(vt_config, 0, &[0; 32]);
+    let vt_atlas = device.create_texture(&rhi::TextureDescriptor {
+        label: Some("reference-pt-parity-vt-atlas".into()),
+        size: rhi::Extent3d::new_2d(1, 1),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rhi::TextureDimension::D2,
+        format: rhi::TextureFormat::Rgba8Unorm,
+        usage: rhi::TextureUsages::TEXTURE_BINDING,
+    });
+    let vt_atlas_view = device.create_texture_view(
+        vt_atlas,
+        &rhi::TextureViewDescriptor {
+            dimension: rhi::TextureViewDimension::D2Array,
+            ..rhi::TextureViewDescriptor::default()
+        },
+    );
+    let vt_sampler = device.create_sampler(&rhi::SamplerDescriptor::default());
+    let group = device.create_bind_group(
+        &provider
+            .bind_group_descriptor(SurfaceResourceSet {
+                frame: Some(frame),
+                material: Some(material),
+                headers: Some(f.headers),
+                parameters: Some(f.parameters),
+                textures: Some(f.texture_rows),
+            })
+            .expect("Native surface group has complete canonical resources"),
+    );
+    let vt_group = device.create_bind_group(&provider.vt_bind_group_descriptor(
+        vt_page_table,
+        vt_config,
+        vt_atlas_view,
+        vt_sampler,
+    ));
+
+    let color_attachments = |views: [rhi::TextureViewId; 5]| {
+        views
+            .into_iter()
+            .map(|view| {
+                Some(rhi::ColorAttachment {
+                    view,
+                    resolve_target: None,
+                    load: rhi::LoadOp::Clear(rhi::Color::TRANSPARENT),
+                    store: rhi::StoreOp::Store,
+                })
+            })
+            .collect()
+    };
+    let mut encoder = CommandEncoder::new();
+    encoder.push_render_pass(
+        rhi::RenderPassDescriptor {
+            label: Some("reference-pt-parity-native-geometry".into()),
+            color_attachments: color_attachments([
+                target.position_x_view(),
+                target.position_y_view(),
+                target.position_z_view(),
+                target.normal_view(),
+                target.albedo_view(),
+            ]),
+            depth_stencil_attachment: None,
+        },
+        vec![
+            rhi::RenderCommand::SetPipeline(geometry_pipeline),
+            rhi::RenderCommand::SetBindGroup {
+                index: 0,
+                bind_group: group,
+                dynamic_offsets: vec![0, 0],
+            },
+            rhi::RenderCommand::SetBindGroup {
+                index: 1,
+                bind_group: vt_group,
+                dynamic_offsets: vec![],
+            },
+            rhi::RenderCommand::SetVertexBuffer {
+                slot: 0,
+                buffer: vertex,
+                offset: 0,
+                size: None,
+            },
+            rhi::RenderCommand::Draw {
+                vertices: 0..6,
+                instances: 0..1,
+            },
+        ],
+    );
+    encoder.push_render_pass(
+        rhi::RenderPassDescriptor {
+            label: Some("reference-pt-parity-native-material".into()),
+            color_attachments: color_attachments([
+                target.surface_id_view(),
+                target.surface_data_view(),
+                target.surface_material_a_view(),
+                target.surface_material_b_view(),
+                target.surface_material_c_view(),
+            ]),
+            depth_stencil_attachment: None,
+        },
+        vec![
+            rhi::RenderCommand::SetPipeline(material_pipeline),
+            rhi::RenderCommand::SetBindGroup {
+                index: 0,
+                bind_group: group,
+                dynamic_offsets: vec![0, 0],
+            },
+            rhi::RenderCommand::SetBindGroup {
+                index: 1,
+                bind_group: vt_group,
+                dynamic_offsets: vec![],
+            },
+            rhi::RenderCommand::SetVertexBuffer {
+                slot: 0,
+                buffer: vertex,
+                offset: 0,
+                size: None,
+            },
+            rhi::RenderCommand::Draw {
+                vertices: 0..6,
+                instances: 0..1,
+            },
+        ],
+    );
+    queue.submit(&[encoder.finish()]);
+    assert!(queue.wait_idle(), "Native surface encode passes complete");
+
+    let normal = queue
+        .read_texture_rgba16f(target.normal_texture(), PARITY_WIDTH, PARITY_HEIGHT)
+        .expect("Native surface normal readback must complete");
+    let albedo = queue
+        .read_texture_rgba8(target.albedo_texture(), PARITY_WIDTH, PARITY_HEIGHT)
+        .expect("Native surface albedo readback must complete");
+    let material_b = queue
+        .read_texture_rgba16f(
+            target.surface_material_b_texture(),
+            PARITY_WIDTH,
+            PARITY_HEIGHT,
+        )
+        .expect("Native surface material readback must complete");
+    let surface_data = queue
+        .read_texture_rgba16f(target.surface_data_texture(), PARITY_WIDTH, PARITY_HEIGHT)
+        .expect("Native surface coordinate readback must complete");
+    let covered = normal.iter().filter(|pixel| pixel[3] == 1.0).count();
+    assert_eq!(
+        covered,
+        (PARITY_WIDTH * PARITY_HEIGHT) as usize,
+        "Native raster must cover the full parity image; first row: {:?}",
+        &normal[..PARITY_WIDTH as usize],
+    );
+    for index in 0..(PARITY_WIDTH * PARITY_HEIGHT) as usize {
+        assert_eq!(
+            normal[index],
+            [0.0, 1.0, 0.0, 1.0],
+            "Native normal at {index}"
+        );
+        assert_eq!(
+            &albedo[index * 4..index * 4 + 4],
+            PARITY_ALBEDO_SRGB8,
+            "Native albedo at {index}"
+        );
+        assert_eq!(
+            material_b[index][0], PARITY_ROUGHNESS,
+            "Native roughness at {index}"
+        );
+        assert!((material_b[index][1] - 1.0).abs() <= 0.001);
+        assert!(material_b[index][2].abs() <= 0.001);
+        assert!(
+            surface_data[index][3] > 0.0,
+            "Native UV footprint at {index}"
+        );
+    }
 }
 
 #[test]
-fn physical_gpu_native_lit_matches_path_traced_reference_image_for_clearcoat_diffuse_slice() {
+fn physical_gpu_native_openpbr_matches_path_traced_reference_image() {
     let Some(f) = fixture() else {
         return;
     };
@@ -144,54 +425,8 @@ fn physical_gpu_native_lit_matches_path_traced_reference_image_for_clearcoat_dif
         bytemuck::bytes_of(&header),
     );
     queue.write_buffer(f.parameters, 0, cast_slice(&heap));
-
-    let (scene, camera, positions) = parity_scene();
-    let mut position_x = Vec::with_capacity(positions.len() * 4);
-    let mut position_y = Vec::with_capacity(positions.len() * 4);
-    let mut position_z = Vec::with_capacity(positions.len() * 4);
-    for [x, y, z] in positions {
-        position_x.extend_from_slice(&x.to_le_bytes());
-        position_y.extend_from_slice(&y.to_le_bytes());
-        position_z.extend_from_slice(&z.to_le_bytes());
-    }
-    write_plane(queue, target.position_x_texture(), &position_x, 4);
-    write_plane(queue, target.position_y_texture(), &position_y, 4);
-    write_plane(queue, target.position_z_texture(), &position_z, 4);
-
-    let normal = half_rgba_bytes([0.0, 1.0, 0.0, 1.0]);
-    let normals = normal.repeat((PARITY_WIDTH * PARITY_HEIGHT) as usize);
-    write_plane(queue, target.normal_texture(), &normals, 8);
-    let albedo = vec![255_u8; (PARITY_WIDTH * PARITY_HEIGHT * 4) as usize];
-    write_plane(queue, target.albedo_texture(), &albedo, 4);
-    let surface_ids = vec![1_u32; (PARITY_WIDTH * PARITY_HEIGHT) as usize];
-    write_plane(
-        queue,
-        target.surface_id_texture(),
-        cast_slice(&surface_ids),
-        4,
-    );
-    let surface_data =
-        half_rgba_bytes([0.0, 0.0, 0.0, 1.0]).repeat((PARITY_WIDTH * PARITY_HEIGHT) as usize);
-    write_plane(queue, target.surface_data_texture(), &surface_data, 8);
-    let material_a =
-        half_rgba_bytes([1.0, 1.0, 1.0, 0.0]).repeat((PARITY_WIDTH * PARITY_HEIGHT) as usize);
-    write_plane(queue, target.surface_material_a_texture(), &material_a, 8);
-    let material_b = half_rgba_bytes([
-        surface.specular_roughness,
-        surface.ambient_occlusion,
-        surface.coat_weight,
-        0.0,
-    ])
-    .repeat((PARITY_WIDTH * PARITY_HEIGHT) as usize);
-    write_plane(queue, target.surface_material_b_texture(), &material_b, 8);
-    let coat_roughness = (surface.coat_roughness * 255.0).round() as u32;
-    let material_c = 127_u32 | (127_u32 << 8) | (coat_roughness << 16) | (3_u32 << 24);
-    write_plane(
-        queue,
-        target.surface_material_c_texture(),
-        cast_slice(&vec![material_c; (PARITY_WIDTH * PARITY_HEIGHT) as usize]),
-        4,
-    );
+    encode_native_surface(&f, header);
+    let (scene, camera) = parity_scene();
 
     let mut encoder = CommandEncoder::new();
     encoder.push_compute_pass(None, composite_commands(f.pass));
@@ -231,6 +466,18 @@ fn physical_gpu_native_lit_matches_path_traced_reference_image_for_clearcoat_dif
         }
     }
 
+    assert_eq!(hdr.len(), expected.len(), "Native HDR pixel count");
+    assert_eq!(
+        response_words.len(),
+        expected.len() * 16,
+        "Native response word count"
+    );
+    let center = ((PARITY_HEIGHT / 2) * PARITY_WIDTH + PARITY_WIDTH / 2) as usize;
+    assert!(
+        expected[center].x > 1.0,
+        "reference must resolve the metallic highlight"
+    );
+
     let mut max_abs = 0.0_f32;
     let mut sum_squared = 0.0_f32;
     let mut samples = 0_u32;
@@ -257,7 +504,7 @@ fn physical_gpu_native_lit_matches_path_traced_reference_image_for_clearcoat_dif
         }
         assert!(
             response[3..15].iter().all(|value| value.abs() <= 0.0001),
-            "clearcoat-diffuse parity must not populate non-direct response lanes at pixel {index}"
+            "OpenPBR direct parity must not populate non-direct response lanes at pixel {index}"
         );
         assert_eq!(
             response[15], 1.0,
@@ -265,7 +512,7 @@ fn physical_gpu_native_lit_matches_path_traced_reference_image_for_clearcoat_dif
         );
     }
     eprintln!(
-        "Native/reference clearcoat-diffuse image parity: max_abs={max_abs}, rmse={}",
+        "Native/OpenPBR reference image parity: max_abs={max_abs}, rmse={}",
         (sum_squared / samples as f32).sqrt()
     );
     assert!(adapter.coverage_alpha() > 0.0);

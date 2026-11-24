@@ -1482,6 +1482,16 @@ P50/P95/P99 性能预算 gate。
 path-traced 图像级 parity、真实材质提取、多 bounce 生产 integrator、跨 backend/adapter 或性能
 预算完成证据。
 
+后续在当前工作树以 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal` 实测，production Surface raster → Native
+composite 的 OpenPBR 金属直射场景与独立 path-traced reference **1/1**。9×7 像素均来自真实
+raster，并逐像素比较 HDR、`ResponseOutput` 和 coverage；HDR 最大绝对误差 `0.0011808872`，
+RMSE `0.00054388103`，保持原 `0.006` 单通道容差。这是单反弹、单材质图像基线，不关闭真实
+作者资产、纹理与动态通道、光学组合、多反弹和跨后端的图像矩阵。
+
+同批 Surface encode → GBuffer → composite **1/1**，包含实际 GPU 参数绑定边界的越界拒绝。
+纹理／区域遮罩独立用例仍失败：纹理遮罩为 `0` 时 atlas 读回正确，HDR 却仍是 NPR 端点
+`4.0`（CPU 预期 `2.7947488`）；该次运行未执行到区域遮罩，二者均不能标为已验收。
+
 ## 8.19 2026-11-24 Native 全 OpenPBR surface parity 门禁结果
 
 - `native_nonempty_lifecycle_acceptance` 新增完整 `GpuSurfaceParameters` fixture，覆盖 base、emission、

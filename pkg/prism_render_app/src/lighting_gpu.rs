@@ -3207,6 +3207,7 @@ mod gbuffer_gpu_contract_tests {
             MATERIAL_PLAN_ROW_BYTES * 3,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
+        // Index zero names an optical program; these builtin plans have none.
         runtime.queue().write_buffer(
             execution_plans,
             0,
@@ -3218,7 +3219,7 @@ mod gbuffer_gpu_contract_tests {
                 0,
                 0,
                 0,
-                0,
+                u32::MAX,
                 1,
                 u32::MAX,
                 1,
@@ -3226,7 +3227,7 @@ mod gbuffer_gpu_contract_tests {
                 0,
                 0,
                 0,
-                0,
+                u32::MAX,
                 2,
                 0,
                 0,
@@ -3234,7 +3235,7 @@ mod gbuffer_gpu_contract_tests {
                 5,
                 0,
                 1,
-                0,
+                u32::MAX,
             ]),
         );
         let execution_programs = runtime.device().create_buffer(&BufferDescriptor::new(
@@ -4688,7 +4689,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         // This exercises the real identity reconstruction and Native composite
         // path; it is not a source-string or synthetic response check.
         let (npr_header, npr_heap) = canonical_npr_surface(transparent_albedo, 1.0);
-        let physical_heap_words = npr_heap.len() as u32;
+        let physical_heap_words = u32::try_from(
+            f.pass
+                .composite_material_buffers
+                .expect("canonical material fixture has a parameter binding")
+                .parameters_size_bytes
+                / core::mem::size_of::<u32>() as u64,
+        )
+        .expect("fixture parameter binding fits GPU word offsets");
         let npr_identity = SurfaceMaterial {
             index: 1,
             generation: npr_header.generation,
@@ -4898,8 +4906,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 "size_max" => header.parameter_size = u32::MAX,
                 "size_max_aligned" => header.parameter_size = u32::MAX - 3,
                 "offset" => header.parameter_offset = u32::MAX,
-                "heap_end" => header.parameter_offset = heap.len() as u32,
-                "past_heap_end" => header.parameter_offset = heap.len() as u32 + 1,
+                "heap_end" => header.parameter_offset = physical_heap_words,
+                "past_heap_end" => header.parameter_offset = physical_heap_words + 1,
                 // This fixture's storage buffer is large enough for the NPR
                 // variant, while the current row is Lit. Exercise the GPU
                 // binding's physical tail; the CPU fail-closed validator
@@ -5181,8 +5189,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             "empty GBuffer must clear normal/coverage to zero and reject valid surface 0: normal={:?}, HDR={:?}", normals[0], hdr[0]);
     }
 
-    #[path = "lighting_gpu_reference_pt_parity_tests.rs"]
-    mod reference_pt_parity_tests;
+    mod reference_pt_parity_tests {
+        include!("lighting_gpu_reference_pt_parity_tests.rs");
+    }
 }
 
 /// The GPU objects used by one lighting execution bundle.
