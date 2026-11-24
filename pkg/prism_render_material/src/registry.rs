@@ -87,6 +87,20 @@ impl MaterialRegistry {
             execution_tables: None,
         }
     }
+
+    /// Completes the first publication for the permanent slot-zero fallback.
+    ///
+    /// Slot zero is represented directly by the material-buffer mirror rather
+    /// than by an allocatable registry slot, so its bootstrap still needs a
+    /// non-zero epoch before a composite pass can admit the snapshot.
+    /// Once the registry has published, this does not change its epoch or rows.
+    pub fn bootstrap_fallback_publication(&mut self) {
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.dirty.insert(0);
+        }
+    }
+
     pub fn allocate(&mut self) -> Result<GenerationalHandle, MaterialCapacityError> {
         self.allocator.allocate()
     }
@@ -949,6 +963,35 @@ mod tests {
         assert_eq!(value.handle, unknown);
         assert_eq!(value.response_plan, crate::ShadingPlan::default());
         assert_eq!(value.closure_mask, 1);
+    }
+
+    #[test]
+    fn fallback_bootstrap_publishes_slot_zero_without_rewinding_the_registry() {
+        let mut registry = MaterialRegistry::new(8);
+        assert_eq!(registry.snapshot().epoch, 0);
+        assert_eq!(registry.take_dirty(), vec![0]);
+
+        registry.bootstrap_fallback_publication();
+        let initial = registry.snapshot();
+        assert_eq!(initial.epoch, 1);
+        assert_eq!(initial.active_materials, 0);
+        assert_eq!(registry.take_dirty(), vec![0]);
+        let (headers, _, _) = registry.gpu_tables();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].material_epoch_low, 1);
+        assert_eq!(headers[0].material_epoch_high, 0);
+
+        registry.bootstrap_fallback_publication();
+        assert_eq!(registry.snapshot(), initial);
+        assert!(registry.take_dirty().is_empty());
+
+        let handle = registry.allocate().unwrap();
+        registry.publish(record(handle, 1)).unwrap();
+        let live = registry.snapshot();
+        assert_eq!(live.epoch, 2);
+        registry.bootstrap_fallback_publication();
+        assert_eq!(registry.snapshot(), live);
+        assert_eq!(registry.take_dirty(), vec![handle.index]);
     }
 
     #[test]

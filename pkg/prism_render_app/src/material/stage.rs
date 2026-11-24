@@ -116,6 +116,7 @@ impl RenderMaterials {
         registry
             .install_execution_tables(&builtin_execution)
             .expect("canonical builtin execution catalog must validate");
+        registry.bootstrap_fallback_publication();
         Self {
             registry,
             builtin_execution: Some(builtin_execution),
