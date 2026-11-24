@@ -412,11 +412,10 @@ fn sample_texture_slot(
             && record.virtual_texture_width <= record.virtual_texture_page_size
             && record.virtual_texture_height <= record.virtual_texture_page_size
             && record.virtual_texture_page_size == vt_config.page_size {
-            let atlas_dimensions = textureDimensions(material_vt_atlas);
+            let atlas_dimensions = textureDimensions(material_vt_atlas, 0u);
             let atlas_layers = textureNumLayers(material_vt_atlas);
             let configured_extent = vt_config.tile_extent_px * vt_config.tiles_per_row;
-            if atlas_dimensions.x != configured_extent
-                || atlas_dimensions.y != configured_extent
+            if any(atlas_dimensions != vec2<u32>(configured_extent))
                 || atlas_layers < vt_config.atlas_layers {
                 return material_default_texture_texel(record.semantic);
             }

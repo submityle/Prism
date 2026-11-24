@@ -2258,6 +2258,11 @@ MaterialX/editor 业务调用和 P50/P95/P99 性能预算 gate。
 图像级 parity、真实材质/纹理/动态通道提取、生产多 bounce 场景矩阵、跨 backend/adapter 或性能
 预算 gate。
 
+后续工作树产物在物理 Metal 上通过 Native 纹理／区域遮罩的三档权重对拍；同时复跑了
+Surface/GBuffer、单材质单反弹独立 reference、GI OpenPBR 与 VT，共 **5/5**；另重编复验了
+共享 portable VT 采样 **1/1**。产物包含未入库的遮罩接线、VT 配置绑定和夹具；该结果不替代
+干净提交复验、默认主帧完整材质矩阵、GI 遮罩矩阵或独立参考的真实资产多反弹验收。见核验文档 §8.18。
+
 ## 18.17 2026-11-24 Native 全 OpenPBR surface parity 门禁结果
 
 - `native_nonempty_lifecycle_acceptance` 新增完整 `GpuSurfaceParameters` fixture，覆盖 base、emission、

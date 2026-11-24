@@ -1489,8 +1489,16 @@ RMSE `0.00054388103`，保持原 `0.006` 单通道容差。这是单反弹、单
 作者资产、纹理与动态通道、光学组合、多反弹和跨后端的图像矩阵。
 
 同批 Surface encode → GBuffer → composite **1/1**，包含实际 GPU 参数绑定边界的越界拒绝。
-纹理／区域遮罩独立用例仍失败：纹理遮罩为 `0` 时 atlas 读回正确，HDR 却仍是 NPR 端点
-`4.0`（CPU 预期 `2.7947488`）；该次运行未执行到区域遮罩，二者均不能标为已验收。
+该批纹理／区域遮罩独立用例失败：纹理遮罩为 `0` 时 atlas 读回正确，HDR 却仍是 NPR 端点
+`4.0`（CPU 预期 `2.7947488`）；该次运行未执行到区域遮罩。
+
+后续用工作树构建产物在物理 Metal 上严格复跑，纹理／区域遮罩以 `0/128/255` 三档权重逐项
+比较 HDR 与 `ResponseOutput`，在原 `0.004` 容差下通过。复跑同时包含上述独立 reference、
+Surface/GBuffer、GI OpenPBR 与 GI VT，共 **5 passed / 0 failed / 0 ignored**。该产物包含未提交的
+Native 遮罩接线、VT 配置绑定和验收夹具，记录为工作树局部验收，不是干净提交的复验结果。
+共享 portable VT 另用工作树重编，在 Apple M2/Metal 上通过 **1/1**，覆盖有效页与 atlas 尺寸／层数错配。
+共享 shader 显式查询 mip 0 并以向量比较校验 atlas 尺寸；遮罩夹具也将 GBuffer 粗糙度对齐 CPU，
+没有分别验证每项改动对原失败的贡献。
 
 ## 8.19 2026-11-24 Native 全 OpenPBR surface parity 门禁结果
 
