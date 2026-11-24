@@ -44,15 +44,19 @@ use prism_render_driver_wgpu::{
     require_hardware_gpu, WgpuAdapter, WgpuDevice, WgpuInstance, WgpuQueue, WgpuSurface,
 };
 use prism_render_material::{
-    fallback_material_record, BlendDomain, BuiltinProgram, ChannelMask, ClosureSchemaId,
-    CompiledEntry, DynamicChannels, ExecutionFamily, MaterialExecutionTables, MaterialGraph,
-    MaterialNode, MaterialNodeId, MaterialValue, OpticalGraphBuilder, OpticalProgram,
-    OpticalGraph, OpticalNode, OpticalNodeId, OpticalOp, OpticalTerminalPayload, ProgramId,
-    ProgramRef, ResponseMaskSource, ShadingPlan,
+    fallback_material_record, BlendDomain, BuiltinProgram, ChannelMask, ClosureKind,
+    ClosureSchemaId, CompiledEntry, DynamicChannels, ExecutionFamily, GpuSurfaceParameters,
+    MaterialExecutionTables, MaterialGraph, MaterialNode, MaterialNodeId, MaterialValue,
+    OpticalGraph, OpticalGraphBuilder, OpticalNode, OpticalNodeId, OpticalOp, OpticalProgram,
+    OpticalTerminalPayload, ProgramId, ProgramRef, ResponseMaskSource, ShadingPlan,
 };
 use prism_render_material_authoring::{
     parse_materialx, MaterialArtifact, MaterialArtifactRequest, OpticalParameterPayload,
     OpticalParameterSchema, OpticalParameterValue, SchemaAwareTerminalResolver,
+};
+use prism_render_shading::{
+    evaluate_principled_direct_channels_with_budget, principled_pre,
+    surface_sample_from_parameters, DirectLightSample, LobeSampleBudget, ShadingFrame,
 };
 use prism_render_visibility::{
     GeometryLod, GeometryLodChain, GpuRenderWorkItem, RenderPassMask, VisibilityStageMask,
@@ -291,6 +295,64 @@ fn scene_fixture(app: &mut App) -> SceneFixture {
     )
 }
 
+fn full_openpbr_surface() -> GpuSurfaceParameters {
+    GpuSurfaceParameters {
+        base_color: [0.37, 0.22, 0.61, 1.0],
+        emission_color: [0.08, 0.12, 0.2, 1.0],
+        emission_luminance: 0.35,
+        base_metalness: 0.15,
+        specular_roughness: 0.32,
+        specular_weight: 0.82,
+        ambient_occlusion: 0.91,
+        base_weight: 0.86,
+        base_diffuse_roughness: 0.41,
+        specular_color: [0.91, 0.82, 0.73, 1.0],
+        specular_ior: 1.6,
+        geometry_opacity: 1.0,
+        transmission_weight: 0.18,
+        thickness: 0.7,
+        coat_weight: 0.34,
+        coat_roughness: 0.21,
+        coat_ior: 1.45,
+        coat_color: [0.96, 0.88, 0.78, 1.0],
+        coat_roughness_anisotropy: 0.37,
+        coat_darkening: 0.23,
+        anisotropy: 0.42,
+        anisotropy_rotation: 0.17,
+        fuzz_weight: 0.27,
+        fuzz_roughness: 0.63,
+        fuzz_color: [0.78, 0.84, 0.93, 1.0],
+        subsurface_weight: 0.22,
+        subsurface_color: [0.92, 0.48, 0.31, 1.0],
+        subsurface_radius: 0.74,
+        subsurface_radius_scale: [0.9, 0.62, 0.33, 1.0],
+        subsurface_scatter_anisotropy: -0.18,
+        index_of_refraction: 1.48,
+        transmission_dispersion_scale: 0.24,
+        transmission_color: [0.84, 0.93, 1.0, 1.0],
+        transmission_scatter: [0.12, 0.19, 0.24, 1.0],
+        thin_film_weight: 0.31,
+        thin_film_thickness: 0.42,
+        thin_film_ior: 1.38,
+        transmission_scatter_anisotropy: 0.16,
+        transmission_dispersion_abbe_number: 28.0,
+        ..GpuSurfaceParameters::default()
+    }
+}
+
+fn full_openpbr_closure_mask() -> u32 {
+    [
+        ClosureKind::Diffuse,
+        ClosureKind::Emission,
+        ClosureKind::ClearCoat,
+        ClosureKind::Sheen,
+        ClosureKind::Subsurface,
+        ClosureKind::Transmission,
+    ]
+    .into_iter()
+    .fold(0_u32, |mask, kind| mask | (1_u32 << kind as u32))
+}
+
 fn scene_fixture_with_material(
     app: &mut App,
     response_plan: ShadingPlan,
@@ -298,7 +360,36 @@ fn scene_fixture_with_material(
     dynamic_channels: DynamicChannels,
     optical_program: Option<OpticalProgram>,
 ) -> SceneFixture {
+    scene_fixture_with_surface(
+        app,
+        response_plan,
+        execution_tables,
+        dynamic_channels,
+        optical_program,
+        GpuSurfaceParameters {
+            base_color: [1.0; 4],
+            ..GpuSurfaceParameters::default()
+        },
+        1 << ClosureKind::Diffuse as u32,
+    )
+}
+
+fn scene_fixture_with_surface(
+    app: &mut App,
+    response_plan: ShadingPlan,
+    execution_tables: MaterialExecutionTables,
+    dynamic_channels: DynamicChannels,
+    optical_program: Option<OpticalProgram>,
+    surface: GpuSurfaceParameters,
+    closure_mask: u32,
+) -> SceneFixture {
     let has_mask_blend = matches!(response_plan, ShadingPlan::MaskBlend { .. });
+    let has_lit_program = matches!(
+        &response_plan,
+        ShadingPlan::Single {
+            program: ProgramRef::Builtin(BuiltinProgram::Lit)
+        }
+    );
     let has_optical_program = optical_program.is_some();
     let mesh = Mesh::new(PrimitiveTopology::TriangleList)
         .with_attribute(
@@ -349,7 +440,8 @@ fn scene_fixture_with_material(
         let mut record = fallback_material_record(material, 1);
         record.response_plan = response_plan;
         record.optical_program = optical_program;
-        record.surface.base_color = [1.0; 4];
+        record.closure_mask = closure_mask;
+        record.surface = surface;
         scene
             .publish_material_bundle(record, dynamic_channels, execution_tables)
             .expect("material bundle publishes");
@@ -358,7 +450,7 @@ fn scene_fixture_with_material(
     // The Lit/NPR composition slice needs a nonzero direct-light sample; keep
     // the light in the main-world canonical lighting scene so extraction owns
     // the same path as production content.
-    if has_mask_blend {
+    if has_mask_blend || has_lit_program {
         app.insert_resource(LightingLightScene::default());
         app.world_mut()
             .resource_mut::<LightingLightScene>()
@@ -379,7 +471,7 @@ fn scene_fixture_with_material(
             .expect("MaskBlend fixture publishes a directional light");
     }
 
-    let camera_transform = if has_optical_program {
+    let camera_transform = if has_optical_program || has_lit_program {
         GlobalTransform::from_transform(&Transform::from_xyz(0.0, 0.0, 2.0))
     } else {
         GlobalTransform::IDENTITY
@@ -760,6 +852,11 @@ fn center_response_readback(
     width: u32,
     height: u32,
 ) -> [f32; 16] {
+    let center = ((height / 2) * width + width / 2) as usize;
+    response_readback(queue, target)[center]
+}
+
+fn response_readback(queue: &DelayedQueue, target: prism_render_app::RenderTarget) -> Vec<[f32; 16]> {
     let bytes = queue
         .inner
         .read_buffer(
@@ -767,16 +864,15 @@ fn center_response_readback(
             target.surface_identity_size_bytes(),
         )
         .expect("Native ResponseOutput readback must complete");
-    let center = ((height / 2) * width + width / 2) as usize;
-    let base = center * 16 * core::mem::size_of::<f32>();
-    core::array::from_fn(|index| {
-        let offset = base + index * core::mem::size_of::<f32>();
-        f32::from_le_bytes(
-            bytes[offset..offset + core::mem::size_of::<f32>()]
-                .try_into()
-                .expect("ResponseOutput word has four bytes"),
-        )
-    })
+    let (pixels, remainder) = bytes.as_chunks::<{ 16 * size_of::<f32>() }>();
+    assert!(remainder.is_empty(), "partial ResponseOutput row");
+    pixels
+        .iter()
+        .map(|pixel| {
+            let (words, _) = pixel.as_chunks::<{ size_of::<f32>() }>();
+            core::array::from_fn(|index| f32::from_le_bytes(words[index]))
+        })
+        .collect()
 }
 
 fn require_adapter() -> Option<(Arc<CompletionGate>, DelayedInstance)> {
@@ -1125,6 +1221,159 @@ fn native_main_world_mask_blend_consumes_dynamic_channel_and_matches_endpoints()
         "Lit and NPR endpoint responses must differ so the dynamic mask is observable"
     );
     assert_eq!(mid_response[15], 1.0);
+}
+
+#[test]
+fn native_main_world_full_openpbr_surface_matches_cpu_response_channels() {
+    let Some((gate, instance)) = require_adapter() else {
+        return;
+    };
+    let mut app = App::new();
+    app.add_plugins(PrismRenderPlugin::with_config(
+        instance,
+        RenderAppConfig::new(rhi::Extent3d::new_2d(INITIAL_WIDTH, INITIAL_HEIGHT)),
+    ));
+    app.add_plugins(PrismVisibilityPlugin);
+    let surface = full_openpbr_surface();
+    let fixture = scene_fixture_with_surface(
+        &mut app,
+        ShadingPlan::single_builtin(BuiltinProgram::Lit),
+        MaterialExecutionTables::builtin(),
+        DynamicChannels::NONE,
+        None,
+        surface,
+        full_openpbr_closure_mask(),
+    );
+
+    {
+        let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+        let queue = render
+            .world
+            .resource::<RenderRuntimeResource<DelayedInstance>>()
+            .runtime()
+            .queue();
+        gate.release(&queue.inner);
+    }
+    app.update();
+    {
+        let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<DelayedInstance>>()
+                .runtime()
+                .wait_idle(),
+            "full OpenPBR material publication must complete before the draw"
+        );
+    }
+    app.update();
+
+    let (key, target) = target_snapshot(&app);
+    let render = app.get_sub_app(RenderApp).expect("native render sub-app");
+    let queue = render
+        .world
+        .resource::<RenderRuntimeResource<DelayedInstance>>()
+        .runtime()
+        .queue();
+    let hdr = queue
+        .read_texture_rgba16f(target.texture(), key.width, key.height)
+        .expect("full OpenPBR HDR readback must complete");
+    let response = response_readback(queue, target);
+    assert_eq!(hdr.len(), (key.width * key.height) as usize);
+    assert_eq!(response.len(), hdr.len());
+
+    let sample = surface_sample_from_parameters(&surface);
+    let light = DirectLightSample {
+        direction: [0.0, 0.0, 1.0],
+        illuminance: [1.0; 3],
+        visibility: 1.0,
+    };
+    // The standalone Native composite has an explicit lowest legal budget in
+    // its shader ABI; use the same budget for the CPU golden instead of hiding
+    // a quality-tier mismatch behind an aggregate radiance comparison.
+    let budget = LobeSampleBudget {
+        sss_separable_taps: 3,
+        sss_preintegration_steps: 16,
+        translucency_profile_samples: 8,
+        multiscatter_dir_samples: 4,
+        multiscatter_march_samples: 8,
+    };
+    let mut covered = 0;
+    for (index, (gpu_hdr, gpu_response)) in hdr.iter().zip(response).enumerate() {
+        // Identity clip-from-world and a quad on z=0 give analytic pixel
+        // centers. Derive coverage independently of the GPU's alpha output.
+        let (x, y) = (index as u32 % key.width, index as u32 / key.width);
+        let world_x = 2.0 * (x as f32 + 0.5) / key.width as f32 - 1.0;
+        let world_y = 1.0 - 2.0 * (y as f32 + 0.5) / key.height as f32;
+        if world_x.abs() >= 0.5 || world_y.abs() >= 0.5 {
+            assert_eq!(*gpu_hdr, [0.0; 4], "background HDR at ({x}, {y})");
+            assert_eq!(gpu_response, [0.0; 16], "background response at ({x}, {y})");
+            continue;
+        }
+        covered += 1;
+        let frame = ShadingFrame {
+            normal: [0.0, 0.0, 1.0],
+            view: [-world_x, -world_y, 2.0],
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 1.0, 0.0],
+        };
+        let pre = principled_pre(&sample, &frame);
+        let channels =
+            evaluate_principled_direct_channels_with_budget(sample, frame, light, &pre, &budget);
+        let mut expected_response = [0.0_f32; 16];
+        expected_response[0..3].copy_from_slice(&channels.direct);
+        expected_response[9..12].copy_from_slice(&channels.transmission);
+        expected_response[12..15].copy_from_slice(&sample.emissive);
+        expected_response[15] = 1.0;
+        for (lane, (gpu, cpu)) in gpu_response.into_iter().zip(expected_response).enumerate() {
+            assert!(
+                (gpu - cpu).abs() <= 0.004,
+                "full OpenPBR ResponseOutput at ({x}, {y}), lane {lane}: GPU {gpu} != CPU {cpu}"
+            );
+        }
+        let expected_hdr = core::array::from_fn::<_, 4, _>(|channel| {
+            if channel == 3 {
+                1.0
+            } else {
+                channels.direct[channel] + channels.transmission[channel] + sample.emissive[channel]
+            }
+        });
+        for (lane, (gpu, cpu)) in gpu_hdr.iter().zip(expected_hdr).enumerate() {
+            assert!(
+                (gpu - cpu).abs() <= 0.004,
+                "full OpenPBR HDR at ({x}, {y}), lane {lane}: GPU {gpu} != CPU {cpu}"
+            );
+        }
+    }
+    assert_eq!(covered, 16);
+
+    let materials = render.world.resource::<RenderMaterials>();
+    let record = materials
+        .registry()
+        .record_at(fixture.material.index)
+        .expect("full OpenPBR material must be extracted");
+    assert_eq!(record.surface, surface);
+    assert!(record
+        .lobe_mask()
+        .contains(prism_render_material::LobeMask::EMISSION));
+    assert!(record
+        .lobe_mask()
+        .contains(prism_render_material::LobeMask::CLEARCOAT));
+    assert!(record
+        .lobe_mask()
+        .contains(prism_render_material::LobeMask::SHEEN));
+    assert!(record
+        .lobe_mask()
+        .contains(prism_render_material::LobeMask::SUBSURFACE));
+    assert!(record
+        .lobe_mask()
+        .contains(prism_render_material::LobeMask::TRANSMISSION));
+    assert!(record
+        .lobe_mask()
+        .contains(prism_render_material::LobeMask::ANISOTROPY));
+    assert!(record
+        .lobe_mask()
+        .contains(prism_render_material::LobeMask::THIN_FILM));
 }
 
 #[test]

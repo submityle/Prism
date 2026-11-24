@@ -1490,14 +1490,14 @@ path-traced 图像级 parity、真实材质提取、多 bounce 生产 integrator
   emission、coverage 及 16-word `ResponseOutput`。
 - `cargo check --offline -p prism_render_app --test native_nonempty_lifecycle_acceptance --jobs 1` 已通过，
   说明该 fixture 与生产 extraction/queue/surface/composite 调用链可编译。
-- 严格命令
-  `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal cargo test -p prism_render_app --test native_nonempty_lifecycle_acceptance native_main_world_full_openpbr_surface_matches_cpu_response_channels -- --nocapture`
-  在当前环境因没有 physical GPU adapter 而失败；没有发生 GPU dispatch/readback，因此不能记为
-  OpenPBR GPU parity，也不能用非 strict skip/通过替代。该门禁仍需在实际 adapter 上复跑。
+- 早期无物理适配器的执行未发生 GPU 读回。后续带 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`
+  在物理设备上实际通过：`native_full_frame_acceptance` **1/1**，
+  `native_nonempty_lifecycle_acceptance` **6/6**。多瓣用例独立计算覆盖与视向，比较全部 64
+  像素的 HDR 和 16-word `ResponseOutput`；其余用例覆盖动态遮罩、registered response、
+  `Layer`、作者态 `ParameterBlend` 和非空场景 resize 生命周期。
 
-因此，原理化分层的核心公式和参数上传链可以记为局部完成；完整 OpenPBR surface 在默认 Native
-主帧中的 CPU golden parity、GI evaluator parity、realtime ↔ path-traced 图像 parity、跨
-backend/adapter 以及性能预算门禁仍属于未完成项。
+这关闭了所测多瓣组合的默认 Native 主帧 CPU golden。全材质矩阵、GI 完整矩阵、realtime ↔
+path-traced 图像 parity、跨 backend/adapter 和性能预算门禁仍未完成。
 
 ## 8.20 2026-11-24 GI evaluator 多 hit consumer stride 修复
 
