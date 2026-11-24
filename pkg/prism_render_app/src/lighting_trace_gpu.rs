@@ -4873,11 +4873,9 @@ mod tests {
         queue.write_buffer(headers, 0, bytemuck::bytes_of(&header));
         queue.write_buffer(parameters, 0, bytemuck::cast_slice(&packed_parameters));
         queue.write_buffer(texture_rows, 0, bytemuck::bytes_of(&material.textures[0]));
-        queue.write_buffer(
-            plans,
-            0,
-            bytemuck::cast_slice(&[0_u32, u32::MAX, 1, 0, 0, 0, 0, 0]),
-        );
+        // The last word is the optional optical program index, not padding.
+        let execution_plan_row = [0_u32, u32::MAX, 1, 0, 0, 0, 0, u32::MAX];
+        queue.write_buffer(plans, 0, bytemuck::bytes_of(&execution_plan_row));
         queue.write_buffer(programs, 0, bytemuck::cast_slice(&[2_u32, 0, 1, 0, 2]));
         // Two sorted entries prove that the page-table bind is not truncated
         // to the first 16-byte record.
@@ -4985,7 +4983,7 @@ mod tests {
                 id: programs,
                 size_bytes: 5 * 4,
             },
-            execution_plan_rows: Arc::new(vec![[0, u32::MAX, 1, 0, 0, 0, 0, 0]]),
+            execution_plan_rows: Arc::new(vec![execution_plan_row]),
             execution_program_rows: Arc::new(vec![[2, 0, 1, 0, 2]]),
             registered_response_wgsl: Arc::<str>::from(""),
             vt: Some(NativeGiMaterialEvaluatorVtInput::from_lease(&lease)),
@@ -5215,15 +5213,31 @@ mod tests {
         // Each registered variant exposes one semantic group through the real
         // evaluator output. This keeps the GPU probe independent of BRDF math:
         // the CPU golden is the authored material plus the documented unit
+        // Even textureless probes need the full heap layout on bindless devices.
+        let direct_texture_owner = device
+            .capabilities()
+            .features
+            .contains(rhi::Features::BINDLESS)
+            .then(|| {
+                NativeMaterialTextureBindingOwner::build(
+                    trace_device.clone(),
+                    &queue,
+                    &crate::RenderAssets::<crate::GpuImage>::new(),
+                    &crate::TextureSlotHeap::new(MATERIAL_TEXTURE_HEAP_CAPACITY),
+                )
+                .expect("the bindless semantic probe needs a complete empty heap")
+            });
+
         // conversion for thin-film thickness.
         let response_bodies = vec![
             "return RegisteredResponse(vec3<f32>(surface.sample.transmission, surface.sample.thickness, surface.sample.index_of_refraction), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(surface.sample.transmission_color, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+        // Bias signed subsurface anisotropy for transport as nonnegative radiance.
             "return RegisteredResponse(surface.sample.transmission_scatter, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(vec3<f32>(surface.sample.transmission_scatter_anisotropy, surface.sample.dispersion, surface.sample.transmission_dispersion_abbe_number), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(vec3<f32>(surface.sample.sheen, surface.sample.fuzz_roughness, 0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(surface.sample.fuzz_color, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
-            "return RegisteredResponse(vec3<f32>(surface.sample.subsurface, surface.sample.subsurface_radius, surface.sample.scatter_anisotropy), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
+            "return RegisteredResponse(vec3<f32>(surface.sample.subsurface, surface.sample.subsurface_radius, 1.0 + surface.sample.scatter_anisotropy), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(surface.sample.subsurface_color, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(surface.sample.subsurface_radius_scale, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(vec3<f32>(surface.sample.iridescence, surface.sample.iridescence_thickness_nm, surface.sample.iridescence_ior), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
@@ -5555,7 +5569,7 @@ mod tests {
             },
             execution_plan_rows: Arc::new(
                 (0..expected.len())
-                    .map(|index| [index as u32, u32::MAX, 1, 0, 0, 0, 0, 0])
+                    .map(|index| [index as u32, u32::MAX, 1, 0, 0, 0, 0, u32::MAX])
                     .collect(),
             ),
             execution_program_rows: Arc::new(
@@ -5570,7 +5584,8 @@ mod tests {
                 id: lobe_sample_budget,
                 size_bytes: 32,
             }),
-        };
+        }
+        .with_direct_textures(direct_texture_owner);
 
         let hits = device.create_buffer(&BufferDescriptor::new(
             rays.len() as u64 * HIT_WORDS as u64 * 4,
@@ -5691,7 +5706,7 @@ mod tests {
                 entry_state: BufferState::initial(),
             },
         );
-        let mut evaluation_buffer = import(
+        let evaluation_buffer = import(
             &mut graph,
             "openpbr-output",
             evaluation_output.id,
@@ -5741,6 +5756,8 @@ mod tests {
         let evaluator_pass = graph
             .try_add_pass_with_dependencies(
                 "openpbr-evaluator",
+        let evaluated_output = std::rc::Rc::new(std::cell::Cell::new(None));
+        let evaluated_output_for_setup = std::rc::Rc::clone(&evaluated_output);
                 PassKind::Compute,
                 PassFlags::SIDE_EFFECT,
                 vec![trace_pass],
@@ -5752,7 +5769,8 @@ mod tests {
                     builder.read_storage_buffer(header_buffer);
                     builder.read_storage_buffer(parameter_buffer);
                     builder.read_storage_buffer(texture_buffer);
-                    evaluation_buffer = builder.write_storage_buffer(evaluation_buffer);
+                    evaluated_output_for_setup
+                        .set(Some(builder.write_storage_buffer(evaluation_buffer)));
                     move |context| evaluator_recorder.record_evaluator_graph(context)
                 },
             )
@@ -5760,6 +5778,7 @@ mod tests {
         let candidate_recorder = recorder;
         graph
             .try_add_pass_with_dependencies(
+        let evaluation_buffer = evaluated_output.get().expect("semantic evaluator output");
                 "openpbr-candidate-build",
                 PassKind::Compute,
                 PassFlags::SIDE_EFFECT,
@@ -5790,10 +5809,18 @@ mod tests {
         for (index, (result, expected)) in results.iter().zip(expected.iter()).enumerate() {
             result
                 .validate()
+        let decode_probe = |index, mut rgb: [f32; 3]| {
+            const SUBSURFACE_VARIANT: usize = 6;
+            if index == SUBSURFACE_VARIANT {
+                rgb[2] -= 1.0;
+            }
+            rgb
+        };
                 .expect("GPU semantic result must be valid");
             assert_eq!(result.material_index, index as u32);
             assert_eq!(result.execution_permutation_low, index as u32);
-            for (actual, expected) in result.response_rgb.into_iter().zip(expected) {
+            for (actual, expected) in decode_probe(index, result.response_rgb).into_iter().zip(expected)
+            {
                 assert!(
                     (actual - expected).abs() < 2.0e-3,
                     "variant {index}: {actual} != {expected}"
@@ -5810,7 +5837,8 @@ mod tests {
         assert_eq!(candidates.len(), expected.len());
         for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
             assert_eq!(candidate.visibility, 1.0, "candidate {index} must be valid");
-            for (actual, expected) in candidate.radiance.into_iter().zip(expected) {
+            for (actual, expected) in decode_probe(index, candidate.radiance).into_iter().zip(expected)
+            {
                 assert!(
                     (actual - expected).abs() < 2.0e-3,
                     "candidate {index}: {actual} != {expected}"

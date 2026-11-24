@@ -1507,9 +1507,9 @@ path-traced 图像 parity、跨 backend/adapter 和性能预算门禁仍未完�
 - candidate shader 已改为按 5 个 `vec4` 推进，并保留 hit identity proof 校验；OpenPBR semantic
   fixture 已接入真实 `trace → evaluator → candidate-build` graph，逐 ray readback candidate
   radiance 与 evaluator CPU golden 对比。
-- 离线编译和不依赖硬件的 candidate layout/stride 门禁 **1 passed / 0 failed**；严格
-  `PRISM_REQUIRE_GPU=1` 运行在当前环境因没有 physical adapter 正确失败，尚无新增真实 GPU
-  多 hit readback 证据。
+- 离线 candidate layout/stride 门禁 **1/1**。早期无物理适配器的严格执行正确失败；后续
+  `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal` 真实通过 OpenPBR semantic 和 VT sample 两个用例
+  **2/2**。前者逐 ray 对比 evaluator 和 candidate，后者验证 VT 采样。
 
 该修复关闭了一个 evaluator-to-candidate 的 ABI stride 缺口，但不关闭 GI 完整材质矩阵、默认
 Native 全帧 parity、realtime ↔ path-traced 图像 parity、跨 backend/adapter 或性能门禁。
