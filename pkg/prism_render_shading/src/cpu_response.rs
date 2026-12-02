@@ -31,6 +31,10 @@ pub struct CpuResponseContext<'a> {
     pub surface: &'a SurfaceSample,
     pub frame: ShadingFrame,
     pub position: [f32; 3],
+    /// Reconstructed world-space geometry before material normal perturbation.
+    pub geometry: crate::SurfaceSampleGeometry,
+    /// Explicit area supplied by resolve; zero denotes unknown footprint.
+    pub uv_footprint_area: f32,
     pub lighting: LightingEnvironment<'a>,
     pub screen_space_ao: f32,
 }

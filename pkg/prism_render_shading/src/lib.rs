@@ -43,6 +43,7 @@ mod kuwahara;
 mod lens_flare;
 mod light_routing;
 mod lighting;
+pub mod layered;
 mod lobe_sampling;
 mod measured_brdf;
 mod measured_lobe;

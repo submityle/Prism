@@ -582,6 +582,8 @@ fn resolve_pixel_impl(
                 surface: &surface,
                 frame,
                 position: geometry.position,
+                geometry,
+                uv_footprint_area: input.uv_footprint_area,
                 lighting: lights,
                 screen_space_ao: input.screen_space_ao,
             })
