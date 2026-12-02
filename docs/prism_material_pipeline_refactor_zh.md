@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（动态光学输入见 §17.7.12，运行证据见核验文档 §8.33；Metal 局部读回保留其实际范围。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（动态光学输入与共享执行入口见 §17.7.12–§17.7.13，运行证据见核验文档 §8.33、§8.33.a；Metal 局部读回保留其实际范围。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层运行时参数/纹理与动态光学源、实例 registry 事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.12，开发与验收状态见核验文档 §8.33。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，局部 GPU 对照不代表完整分层交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层运行时参数/纹理与动态光学源、跨资产共享执行入口、实例 registry 事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.13，开发与验收状态见核验文档 §8.33、§8.33.a。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，局部 GPU 对照不代表完整分层交付。
 
 ---
 
@@ -1987,8 +1987,8 @@ bound 源码与布局身份只包含有序拓扑、schema、ABI 和字段布局�
 不进入 executable；同编译产物与资源布局的定义修改这些默认值时保持 program topology key。CPU owner admission
 额外核对完整节点 ID 顺序，避免 canonical hash 相同但节点重编号时沿用错误的参数槽。
 定义准入也核对 override 的真实 target，不能仅因字段名、metadata/default 相同而接受旧索引。
-执行 catalog 当前仍按精确 authored optical program 注册；跨定义的可执行入口去重与整包
-PSO 稳定性仍需补齐，不能把相同函数 body 外推为整包不重建。
+执行 catalog 仍按精确 authored optical program 注册；相同源码的跨定义执行入口共享已由
+§17.7.13 接通。新代码/静态变体仍需编译，不能外推为任意整包变化都不重建。
 
 CPU `prepare_with_inputs` 将参数快照复制到预分配 workspace，编译期解析源索引；prepare 和
 逐光求值不新增分配，每光不查找图节点。Native/GI 静态程序在光循环外读取并验证输入、
@@ -2000,6 +2000,30 @@ Fresnel，退出介质时保留小于 1 的比值，避免表面 OpenPBR helper 
 Native 测试仍是 seeded GBuffer consumer，GI 仍是单位探针光上下文，不能签发完整 L1/L2。
 完整资产主帧分层、透明/阴影、真实 GI、ray footprint/LOD、runtime ParameterBlend、独立 PT
 图像、作者工具、跨 backend/adapter 和预算门禁继续开放。
+
+#### 17.7.13 独立资产身份与共享光学执行入口（2026-12-02）
+
+`MaterialExecutionTables` 将精确作者身份与生成函数分开：每个 `OpticalProgram` 仍有独立
+descriptor，CPU plan/binding 必须完整匹配该图；字节完全相同的源码共用一个 `Arc<str>`
+和稳定 source-owner descriptor。BLAKE3 摘要只缩小冷路径候选，命中后仍逐字节比较，
+不同源码、静态数值或布局不能因 hash 命中而合并。注册同一图的不同源码仍拒绝并保留旧值。
+
+GPU plan 的 optical selector 指向已发布的 source owner，沿用现有 descriptor/node 表、
+身份校验和静态 dispatcher。新增同源码资产只增加必要的资产/plan 数据，不再追加重复
+函数或 switch case。先保留但未编译的低编号图，后补源码时复用已有 owner，不能抢占并
+重命名活跃函数。旧表快照继续持有自己的身份和源码，参数/纹理 span 仍归各材质所有。
+
+Native 与 GI 的 pipeline cache 当前都按完整 link source 比较；相同源码资产追加后该
+key 逐字节不变。不同函数、registered body、编译器/设备能力改变仍按原路径重建，缓存
+生命周期及 GPU completion 所有权保持原契约。本增量不新增 GPU binding、storage 表或
+逐像素图解释，也不改变 OpenPBR/层间传输近似。
+
+多维评估：性能以冷路径摘要查找、源码共享和避免重复编译改善；效果保持原函数和独立
+输入；易用性不要求作者手工合并资产；维护性将去重收口 execution catalog；扩展性支持
+现有静态与 bound body；迭代性以旧快照和稳定入口隔离增量；健壮性验证后补身份及冲突
+失败保持；安全性以完整图匹配、字节比较和 GPU 既有 owner/span proof 防止错误别名。
+真机已覆盖 Native/GI 共享函数、独立参数/纹理和非零 owner，仍缺完整资产主帧矩阵、冷/热
+编译时延及 P50/P95/P99 预算，不能把源码不变写成毫秒预算通过。
 
 ### 17.8 核心分层之后的次时代升级路线
 

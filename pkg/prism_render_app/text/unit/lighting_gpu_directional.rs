@@ -6,9 +6,6 @@ use prism_render_material::directional_codegen::{
 use prism_render_material::directional_parameters::{
     DirectionalParameterBlock, DirectionalParameterLayout,
 };
-use prism_render_material::response_source::{
-    linked_registered_response_wgsl_with_optical, OpticalResponseSource,
-};
 use prism_render_material::{ClosureSchemaId, OpticalGraphBuilder};
 use prism_render_shading::layered::{
     CompiledLayeredResponse, LayeredShadingContext, LayeredSurfaceProvider, LayeredTerminal,
@@ -16,27 +13,55 @@ use prism_render_shading::layered::{
 
 #[test]
 fn physical_gpu_directional_layered_response_matches_cpu_with_independent_normals() {
-    run_directional_layered_response(false, false, false);
+    run_directional_layered_response(false, false, false, false);
 }
 
 #[test]
 fn physical_gpu_bound_layers_update_without_rebuilding_the_pipeline() {
-    run_directional_layered_response(true, false, false);
+    run_directional_layered_response(true, false, false, false);
 }
 
 #[test]
 fn physical_gpu_layers_sample_independent_portable_textures_and_normal_maps() {
-    run_directional_layered_response(true, true, false);
+    run_directional_layered_response(true, true, false, false);
 }
 
 // One compiled pipeline must consume changed physical sources and reject bad
 // lanes, types, padding and versions before publishing either response or HDR.
 #[test]
 fn physical_gpu_optical_inputs_update_without_recompiling_and_reject_corruption() {
-    run_directional_layered_response(true, false, true);
+    run_directional_layered_response(true, false, true, false);
 }
 
-fn run_directional_layered_response(bound: bool, textured: bool, controls: bool) {
+// Distinct authored identities must keep one link/pipeline while their real
+// GPU plan rows select a shared function and independent runtime spans.
+#[test]
+fn physical_gpu_layered_catalog_aliases_keep_one_shader_and_independent_data() {
+    run_directional_layered_response(true, false, false, true);
+}
+
+fn layered_catalog_alias(
+    program: &prism_render_material::OpticalProgram,
+) -> prism_render_material::OpticalProgram {
+    let mut nodes = program.nodes().to_vec();
+    for node in &mut nodes {
+        if let prism_render_material::OpticalOp::SurfaceClosure { content_hash, .. } = &mut node.op
+        {
+            *content_hash += 1000;
+        }
+    }
+    prism_render_material::OpticalGraph::new(nodes, program.root())
+        .unwrap()
+        .admit(Default::default())
+        .unwrap()
+}
+
+fn run_directional_layered_response(
+    bound: bool,
+    textured: bool,
+    controls: bool,
+    shared_catalog: bool,
+) {
     let mut baselines = Vec::new();
     for (tilted, nested, swapped, density) in [
         (false, false, false, 1.0),
@@ -132,14 +157,60 @@ fn run_directional_layered_response(bound: bool, textured: bool, controls: bool)
         } else {
             compile_directional_optical_response_body(&program, &resolver).unwrap()
         };
-        let link = linked_registered_response_wgsl_with_optical(
-            &[],
-            &[OpticalResponseSource::new(0, body.clone())],
-        );
         let mut tables = prism_render_material::MaterialExecutionTables::builtin();
-        tables
+        if shared_catalog && !tilted {
+            // Reserve descriptor zero without executable code. Its later
+            // publication must keep the live nonzero owner and shader stable.
+            tables
+                .register_optical_program(layered_catalog_alias(&program))
+                .unwrap();
+        }
+        let first = tables
             .register_optical_program_with_source(program.clone(), body)
             .unwrap();
+        let link = tables.registered_response_wgsl();
+        let mut alias_layout = None;
+        let mut shared_plans = None;
+        if shared_catalog {
+            use prism_render_architecture::shader_package::ExecutionFamily;
+            use prism_render_material::{BuiltinProgram, ChannelMask, ShadingPlan};
+            let alias = layered_catalog_alias(&program);
+            let alias_data_layout =
+                std::sync::Arc::new(DirectionalParameterLayout::compile(&alias).unwrap());
+            let second = tables
+                .register_optical_program_with_source(
+                    alias.clone(),
+                    compile_bound_directional_response_body(&alias, &alias_data_layout).unwrap(),
+                )
+                .unwrap();
+            assert_ne!(first, second);
+            assert_eq!(tables.optical_source_owner(second), Some(first));
+            assert_eq!(tables.optical_executables(), 1);
+            assert_eq!(link, tables.registered_response_wgsl());
+            let plan = ShadingPlan::single_builtin(BuiltinProgram::Lit);
+            let left = tables
+                .binding_for_plan(&plan)
+                .unwrap()
+                .response_program_index;
+            let mut plans = Vec::new();
+            for optical in [first, second] {
+                plans.push(
+                    tables
+                        .register_plan_with_optical_program(
+                            plan.clone(),
+                            left,
+                            None,
+                            ExecutionFamily::FusedBuiltin,
+                            ChannelMask::default(),
+                            Some(optical),
+                        )
+                        .unwrap(),
+                );
+            }
+            assert_eq!(tables.plan_optical_program(plans[1]).unwrap(), Some(second));
+            shared_plans = Some(plans);
+            alias_layout = Some(alias_data_layout);
+        }
         let Some(f) = fixture_with_layer_texture_capacity(
             Some(&link),
             Some(&tables),
@@ -208,8 +279,13 @@ fn run_directional_layered_response(bound: bool, textured: bool, controls: bool)
                         }
                     })
                     .collect();
+                let payload_layout = if shared_catalog && mutation == 1 {
+                    alias_layout.as_ref().unwrap().clone()
+                } else {
+                    layout.clone()
+                };
                 let mut block = dynamic_block.take().unwrap_or_else(|| {
-                    DirectionalParameterBlock::new(layout.clone(), terminals).unwrap()
+                    DirectionalParameterBlock::new(payload_layout, terminals).unwrap()
                 });
                 if let Some([interface, medium, weight, coverage]) = control_nodes {
                     use prism_render_material::directional_parameters::DirectionalInputValue as Input;
@@ -597,11 +673,14 @@ fn run_directional_layered_response(bound: bool, textured: bool, controls: bool)
             header.execution_program_index = 0;
             queue.write_buffer(f.headers, 0, cast_slice(&[header; 4]));
             queue.write_buffer(f.parameters, 0, cast_slice(&heap));
-            queue.write_buffer(
-                f.execution_plans,
-                0,
-                cast_slice(&[0u32, u32::MAX, 0, 0, 0, 0, 0, 0]),
-            );
+            let plan_row = if let Some(plans) = &shared_plans {
+                let row = tables.gpu_plan_rows()[plans[usize::from(mutation == 1)].get() as usize];
+                assert_eq!(row[7], first.get());
+                row
+            } else {
+                [0u32, u32::MAX, 0, 0, 0, 0, 0, 0]
+            };
+            queue.write_buffer(f.execution_plans, 0, cast_slice(&plan_row));
             let write = |texture, bytes: &[u8]| {
                 queue.write_texture(
                     rhi::TextureWrite {

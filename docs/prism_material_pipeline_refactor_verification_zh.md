@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.31 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.33。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.33、§8.33.a 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.33、§8.33.a。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -1849,3 +1849,26 @@ owner revision/offset 等，验证清零后仅恢复参数即可重用 pipeline�
 这些仍是 Native seeded GBuffer 与 GI 单位探针上下文的局部证据。完整资产到默认主帧的
 方向性层栈、透明/阴影覆盖、真实场景 GI、ray footprint/LOD、runtime ParameterBlend、
 更完整层间传输、独立 PT 整图、编辑器、第二 backend/adapter 与性能预算保持开放。
+
+### 8.33.a 2026-12-02 光学源码共享与稳定 GPU 选择器
+
+执行表保留每个 authored program 的完整身份，但按生成源码的精确字节共享函数和源码
+分配。GPU plan 从各自的 CPU optical index 映射到稳定 source-owner descriptor；旧表
+快照仍持有原有身份，低编号未编译身份后补源码不会重命名已链接函数。摘要查找后必须
+比较完整字节，碰撞不能导致不同代码复用。未改材质 header ABI，也没有新增 GPU binding。
+
+- 材质 all-targets 当前工作树 **1076 passed / 0 failed**（lib 988、integration 88）。
+  四个新增共享契约测试覆盖相同 body/不同作者图、旧快照、源码 Arc 共享、精确 binding、
+  后补身份、源码冲突、不同源码以及注入摘要碰撞。总数包含并行 publication 测试，
+  不能视为本提交单独新增或干净 HEAD 的结果。
+- authoring 全 targets **100 passed / 0 failed**，保留 runtime storage 预算报告门禁。
+- app material/composite CPU 契约 **46 passed / 0 failed**；app `--lib --no-run` exit **0**。
+- 物理 Metal、`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单测试线程，方向性分层
+  **11 passed / 0 failed / 0 ignored**。新增 Native 用例以真实 plan row 选择共享函数，
+  同一 pipeline 读取独立参数，覆盖先保留 descriptor 零、后发布非零 owner，再补旧身份。
+  新 GI 用例保留两个不同作者图并共用一个 link，执行真实 BVH hit→逐层纹理/normal map
+  →evaluator→candidate 读回。其余九项动态输入/纹理门禁同步通过。
+
+源码和 dispatcher 在追加同源码资产前后逐字节一致；Native/GI cache 按完整源码匹配的
+生产调用路径已核对。这证明该条件下不因重复入口改变编译 key，不代表测得 GPU 时间、
+编译吞吐或跨设备预算，也不替代默认资产主帧与独立 PT 的剩余验收。

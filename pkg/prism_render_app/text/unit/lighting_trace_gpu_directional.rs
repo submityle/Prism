@@ -19,35 +19,44 @@ use prism_render_shading::{
 
 #[test]
 fn hardware_directional_layered_hit_evaluator_and_candidate_match_cpu_probe() {
-    run_layered_probe(false, false, false);
+    run_layered_probe(false, false, false, false);
 }
 
 #[test]
 fn hardware_bound_layers_share_one_program_across_independent_hit_materials() {
-    run_layered_probe(true, false, false);
+    run_layered_probe(true, false, false, false);
 }
 
 #[test]
 fn hardware_bound_layers_consume_independent_texture_and_normal_resources() {
-    run_layered_probe(true, true, false);
+    run_layered_probe(true, true, false, false);
 }
 
 // Real independent BVH hits share one program, while physical source values,
 // terminal parameters and sampled layer resources all remain material-local.
 #[test]
 fn hardware_bound_optical_inputs_and_textures_are_independent_across_hits() {
-    run_layered_probe(true, true, true);
+    run_layered_probe(true, true, true, false);
 }
 
 #[test]
 fn hardware_bound_optical_inputs_match_cpu_for_independent_hit_controls() {
-    run_layered_probe(true, false, true);
+    run_layered_probe(true, false, true, false);
 }
 
-fn run_layered_probe(bound: bool, textured: bool, controls: bool) {
+// Independently admitted authored materials share one catalog source. Real
+// hit reconstruction still selects their own optical parameter/resource spans.
+#[test]
+fn hardware_layered_catalog_aliases_keep_independent_hit_materials() {
+    run_layered_probe(true, true, false, true);
+}
+
+fn run_layered_probe(bound: bool, textured: bool, controls: bool, shared_catalog: bool) {
     let mut sources = Vec::new();
     let mut expected = Vec::new();
     let mut blocks = Vec::new();
+    let mut catalog = prism_render_material::MaterialExecutionTables::builtin();
+    let mut first_link = None;
     let variants = if controls {
         // Isolate each source with identical terminal parameters, then retain
         // the combined edit with an independent frame/resource sample.
@@ -120,11 +129,62 @@ fn run_layered_probe(bound: bool, textured: bool, controls: bool) {
             }
         };
         if bound {
-            let layout = Arc::new(DirectionalParameterLayout::compile(&program).unwrap());
+            let catalog_program = if shared_catalog {
+                let mut nodes = program.nodes().to_vec();
+                for node in &mut nodes {
+                    if let prism_render_material::OpticalOp::SurfaceClosure {
+                        content_hash, ..
+                    } = &mut node.op
+                    {
+                        *content_hash += i as u64 * 1000;
+                    }
+                }
+                prism_render_material::OpticalGraph::new(nodes, program.root())
+                    .unwrap()
+                    .admit(Default::default())
+                    .unwrap()
+            } else {
+                program.clone()
+            };
+            let layout = Arc::new(DirectionalParameterLayout::compile(&catalog_program).unwrap());
+            if shared_catalog {
+                use prism_render_architecture::shader_package::ExecutionFamily;
+                use prism_render_material::{BuiltinProgram, ChannelMask, ShadingPlan};
+                let index = catalog
+                    .register_optical_program_with_source(
+                        catalog_program.clone(),
+                        compile_bound_directional_response_body(&catalog_program, &layout).unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(index.get(), i as u32);
+                let plan = ShadingPlan::single_builtin(BuiltinProgram::Lit);
+                let left = catalog
+                    .binding_for_plan(&plan)
+                    .unwrap()
+                    .response_program_index;
+                let plan_index = catalog
+                    .register_plan_with_optical_program(
+                        plan,
+                        left,
+                        None,
+                        ExecutionFamily::FusedBuiltin,
+                        ChannelMask::default(),
+                        Some(index),
+                    )
+                    .unwrap();
+                assert_eq!(catalog.gpu_plan_rows()[plan_index.get() as usize][7], 0);
+                assert_eq!(catalog.optical_executables(), 1);
+                let linked = catalog.registered_response_wgsl();
+                if let Some(first) = &first_link {
+                    assert_eq!(&linked, first);
+                } else {
+                    first_link = Some(linked);
+                }
+            }
             if i == 0 {
                 sources.push(OpticalResponseSource::new(
                     0,
-                    compile_bound_directional_response_body(&program, &layout).unwrap(),
+                    compile_bound_directional_response_body(&catalog_program, &layout).unwrap(),
                 ));
             }
             let mut block = DirectionalParameterBlock::new(layout, vec![top, bottom]).unwrap();
@@ -339,7 +399,11 @@ fn run_layered_probe(bound: bool, textured: bool, controls: bool) {
     }
     // No registered single-surface body is installed. A successful evaluation
     // proves the directional path skips the invalid compatibility arm.
-    let link = linked_registered_response_wgsl_with_optical(&[], &sources);
+    let link = if shared_catalog {
+        catalog.registered_response_wgsl()
+    } else {
+        linked_registered_response_wgsl_with_optical(&[], &sources)
+    };
     let texels = texture_probe_texels();
     run_hardware_material_evaluator_texture_probe(
         GpuSurfaceParameters::default(),

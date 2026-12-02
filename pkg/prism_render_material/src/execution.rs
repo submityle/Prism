@@ -5,7 +5,7 @@
 //! [`CompiledEntry`], and every binding is checked against the owning plan,
 //! program, package and permutation space before it is returned.
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
 use prism_render_architecture::abi::{AbiHash, AbiVersion};
 use prism_render_architecture::shader_package::{
@@ -19,6 +19,10 @@ use crate::{
     OpticalCodegenError, OpticalOp, OpticalProgram, OpticalTerminalResolver, ProgramId, ProgramRef,
     ResponseChannel, ResponseManifest, ResponseMaskSource, ShadingPlan,
 };
+
+#[cfg(test)]
+#[path = "../text/unit/optical_source_sharing.rs"]
+mod source_sharing_tests;
 
 /// GPU response-program kind written by the execution-table upload.
 pub const RESPONSE_PROGRAM_KIND_LIT: u32 = 0;
@@ -338,7 +342,14 @@ pub struct MaterialExecutionTables {
     programs: Vec<MaterialExecutionProgram>,
     packages: Vec<MaterialExecutionPackage>,
     optical_programs: Vec<OpticalProgram>,
-    optical_response_sources: Vec<Option<String>>,
+    optical_response_sources: Vec<Option<Arc<str>>>,
+    // Authored programs retain exact identities, while byte-identical code
+    // shares one stable representative descriptor and one source allocation.
+    optical_source_owners: Vec<Option<OpticalProgramIndex>>,
+    optical_executables: Vec<OpticalProgramIndex>,
+    // Digest lookup bounds cold-path comparisons to collision candidates;
+    // byte equality remains authoritative even for a digest collision.
+    optical_source_digest_index: BTreeMap<ArtifactDigest, Vec<OpticalProgramIndex>>,
 }
 
 impl MaterialExecutionTables {
@@ -523,12 +534,14 @@ impl MaterialExecutionTables {
     #[must_use]
     pub fn registered_response_wgsl(&self) -> String {
         let optical_sources = self
-            .optical_response_sources
+            .optical_executables
             .iter()
-            .enumerate()
-            .filter_map(|(index, body)| {
-                body.as_ref().map(|body| {
-                    crate::response_source::OpticalResponseSource::new(index as u32, body.clone())
+            .filter_map(|index| {
+                self.optical_response_source(*index).map(|body| {
+                    crate::response_source::OpticalResponseSource::new(
+                        index.get(),
+                        String::from(body),
+                    )
                 })
             })
             .collect::<Vec<_>>();
@@ -726,6 +739,7 @@ impl MaterialExecutionTables {
                 .get(optical_program.get() as usize)
                 .and_then(Option::as_ref)
                 .is_none()
+                || self.optical_source_owner(optical_program).is_none()
             {
                 return Err(MaterialExecutionError::MissingOpticalSource(
                     optical_program,
@@ -843,6 +857,7 @@ impl MaterialExecutionTables {
         let index = OpticalProgramIndex::from_raw(raw, self.optical_programs.len() + 1)?;
         self.optical_programs.push(program);
         self.optical_response_sources.push(None);
+        self.optical_source_owners.push(None);
         Ok(index)
     }
 
@@ -858,16 +873,35 @@ impl MaterialExecutionTables {
             return Err(MaterialExecutionError::InvalidOpticalProgram);
         }
         let index = self.register_optical_program(program)?;
-        let slot = self
-            .optical_response_sources
-            .get_mut(index.get() as usize)
-            .ok_or(MaterialExecutionError::InvalidOpticalProgram)?;
-        if let Some(existing) = slot {
-            if existing != &response_body {
+        if let Some(existing) = self.optical_response_source(index) {
+            if existing != response_body {
                 return Err(MaterialExecutionError::InvalidOpticalProgram);
             }
+            return Ok(index);
+        }
+        // Exact bytes decide sharing, including static constants and resource
+        // layouts. A topology hash alone must never merge different programs.
+        let digest = ArtifactDigest::from_bytes(response_body.as_bytes());
+        let owner = self
+            .optical_source_digest_index
+            .get(&digest)
+            .and_then(|owners| {
+                owners.iter().copied().find(|owner| {
+                    self.optical_response_source(*owner) == Some(response_body.as_str())
+                })
+            });
+        if let Some(owner) = owner {
+            self.optical_response_sources[index.get() as usize] =
+                self.optical_response_sources[owner.get() as usize].clone();
+            self.optical_source_owners[index.get() as usize] = Some(owner);
         } else {
-            *slot = Some(response_body);
+            self.optical_response_sources[index.get() as usize] = Some(Arc::from(response_body));
+            self.optical_source_owners[index.get() as usize] = Some(index);
+            self.optical_executables.push(index);
+            self.optical_source_digest_index
+                .entry(digest)
+                .or_default()
+                .push(index);
         }
         Ok(index)
     }
@@ -893,6 +927,23 @@ impl MaterialExecutionTables {
         self.optical_response_sources
             .get(index.get() as usize)
             .and_then(Option::as_deref)
+    }
+
+    /// Stable representative descriptor for an exact generated function body.
+    /// GPU plans dispatch through this owner; CPU binding admission still
+    /// requires the material's complete authored program and original index.
+    #[must_use]
+    pub fn optical_source_owner(&self, index: OpticalProgramIndex) -> Option<OpticalProgramIndex> {
+        self.optical_source_owners
+            .get(index.get() as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// Unique linked optical functions, excluding uncompiled identity entries.
+    #[must_use]
+    pub fn optical_executables(&self) -> usize {
+        self.optical_executables.len()
     }
 
     /// Registers a plan whose response contracts have already passed the
@@ -1002,6 +1053,8 @@ impl MaterialExecutionTables {
     /// accepted by the plan plus its verified execution family; the shader uses
     /// all three words to reject a forged plan/program tuple and to derive the
     /// response bucket key without a legacy-class projection.
+    /// The optical selector is the stable source-owner descriptor, so another
+    /// authored program with identical code does not change the linked shader.
     #[must_use]
     pub fn gpu_plan_rows(&self) -> Vec<[u32; EXECUTION_PLAN_ROW_WORDS]> {
         self.plans
@@ -1015,7 +1068,9 @@ impl MaterialExecutionTables {
                     plan.mask_kind,
                     plan.mask_index,
                     plan.blend_domain,
-                    plan.optical_program.map_or(u32::MAX, |index| index.get()),
+                    plan.optical_program
+                        .and_then(|index| self.optical_source_owner(index))
+                        .map_or(u32::MAX, OpticalProgramIndex::get),
                 ]
             })
             .collect()
