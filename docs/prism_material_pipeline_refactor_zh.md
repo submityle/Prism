@@ -11,6 +11,7 @@
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
 > 最后更新：2026-12-03（动态输入、默认主帧、逐层图片、ParameterBlend、sampler/VT、显式足印、独立覆盖、终端 alpha、GPU 空洞续追踪及图资源保留见 §17.7.12–§17.7.33，运行证据见核验文档 §8.33–§8.52。自动 receiver/完整多事件足印、完整作者工具、GI 页需求/遮挡环境积分、不可变 submission、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
+> 分层模型更新（2026-12-03）：§17.7.36 已接通平滑显式界面的 view/light 方向上下文与辐射测度；粗糙角卷积、完整层间多次散射、绝对介质栈及独立 layered PT 整图仍未完成。
 > 开发更新（2026-12-03）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享入口、主世界图片、runtime 参数混合、GI 几何及解析灯、VT 反馈/NPOT mip、作者 sampler、显式足印、独立覆盖、终端 alpha 一致性、单次 GPU covered traversal、图资源保留、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.33，最新严格 Metal 及默认主帧证据见核验 §8.51–§8.52。材质只保留 ABI10，Native GI evaluator 只保留 ABI4（28-word ray/44-word hit）；mip artifact schema 3、PNG importer 4。L0–L3 整体仍未完成，图 pin 不等于提交字节冻结；各节保留原始失败与复验，不用局部通过替代完整矩阵交付。
 
 ---
@@ -2721,6 +2722,44 @@ host 几何查询成本，未签发帧预算。效果使用真实投影和几何
 producer，Native 自动选择唯一视图。维护性将数学、缓存和调度分离；扩展性由严格 context
 承载实际视图。迭代性移除未发布旧 API。健壮性保留 unknown 和结构化拒绝。安全性无 unsafe，
 只查询已验证 immutable scene，外部资源生命周期沿用既有 graph/completion 所有权。
+
+#### 17.7.36 平滑界面的方向上下文与辐射测度（2026-12-03）
+
+方向性 response 不再假定下层与最外层使用同一观察/入射方向。`directional_transport`
+将 response DAG 按“规范节点索引＋有序界面路径”展开为 dependency-first 计划；同路径
+共享求值，不同路径独立求值。ParameterBlend 的源仍只是参数输入。计划构建使用显式栈、
+去重和有限 discovery budget，指数共享 DAG 在展开前受限；这不是固定材质层数上限。
+CPU 可显式选择 transport evaluation budget，Native 编译还保持64KiB源码准入。
+
+终端的参数、纹理和法线仍按源节点准备一次，方向相关的 frame/pre 按上下文生成。
+每个 Layer 的 bottom scope 从父 scope 经显式 Interface 的 `eta_b/eta_a` 做 Snell
+方向映射，再进入下层终端/子图。view 侧映射与预计算提出光循环，light 侧逐入射样本
+映射；动态 IOR、Mix 端点法线和实例参数只更新数据，不改变路径计划或生成实例 PSO。
+CPU workspace 在初始化后复用 context、normal 和 value 数组。
+
+测度明确分账：现有直接光内核返回含下层 `n·l` 的响应，因此入射侧使用
+`T_i * cos_i / cos_t`，出射辐射亮度使用 `T_o / eta²`；吸收仍沿各自折射后的物理路长。
+这与只乘两个功率透过率不同。下层发光仅通过出射侧，按同一辐射亮度尺度转换一次。
+背面/全反射是合法关闭路径，coverage 不随之变成洞；不能表示的数值映射返回 invalid。
+共享底材在不同界面下不会复用错误的 view-dependent pre 或照明结果。
+
+作者编译报告升至 version3，增加 canonical directional contexts、展开 response operations
+和 terminal evaluations 三项结构计数，目标 profile 可独立限额。它们不等于 GPU 指令数、
+实际活动瓣、寄存器、纹理查询或时间；这些无实测字段继续保留 unknown。代码/ABI布局不
+因方向上下文增加 storage binding、MRT 或额外 pass；shader源码变化按现有精确源码身份
+发布。普通单块材质仍使用原路径。
+
+性能取舍：独立方向确实增加 pre、临时值与逐光源工作，不能以“纹理共享”称为零成本。
+Metal 初轮将大型 BSDF 包在每 context 的条件分支内，暴露长时间冷编译；改为以合法
+备用方向执行线性内核，再显式清零关闭路径的贡献，避免扩大大型控制流区域。关闭路径
+仍可能执行 BSDF，实际 GPU 成本与寄存器压力须另测，不宣称预算通过。数值/冷编译经过
+见核验 §8.55。
+
+模型边界仍开放：这是同一点的平滑显式界面单次传输，不是粗糙角卷积、完整层间反弹、
+介质体散射、横向位移或足印沿虚拟层厚度传播。复合 top 的完整角度传输算子仍不能由
+标量 beam 与一个边界法线精确代表。终端 OpenPBR 使用各自局部介质参数，不暗中重写
+其 IOR；绝对介质栈、双向/复杂透射事件和完整独立 layered PT 需要后续明确实现。
+CPU同模型对照不代替独立PT整图，所有 L0–L3 与 AAA 预算要求继续有效。
 
 ### 17.8 核心分层之后的次时代升级路线
 

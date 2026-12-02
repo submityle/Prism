@@ -21,7 +21,7 @@ mod diagnostics;
 mod tests;
 
 /// Version of this report's data contract, independent of the optical IR.
-pub const COMPILE_REPORT_VERSION: u16 = 2;
+pub const COMPILE_REPORT_VERSION: u16 = 3;
 
 /// Evidence behind a value. Unknown values never behave like zero.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,6 +100,13 @@ pub enum CompileResource {
     OpticalReservedTextureBindings,
     /// IR instruction cost units; not machine instructions.
     OpticalInstructionCost,
+    /// Contexts in the canonical smooth-interface lowering plan. These are
+    /// structural counts before backend optimization, not hardware work/timing.
+    DirectionalContexts,
+    /// Response operations after specializing shared nodes by interface path.
+    DirectionalEvaluations,
+    /// Terminal BSDF evaluations in that plan; texture sampling stays shared.
+    DirectionalTerminalEvaluations,
     /// Distinct reachable terminal nodes; not BSDF lobes or active closures.
     TerminalNodes,
     /// Distinct ordered Layer operations in the reachable DAG.

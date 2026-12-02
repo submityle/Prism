@@ -3169,6 +3169,79 @@ producer 的 submission immutability/completion retirement、完整材质/semant
 分数覆盖/阴影/透明/介质和完整层间传输、独立 PT 整图、作者工具、多域全帧、第二 backend/
 adapter 和生产性能预算继续开放。本节不以已有世界空间 sample 的投影替代这些目标。
 
+## 8.55 2026-12-03 平滑界面的方向上下文与测度转换
+
+设计 §17.7.36 已接入方向性 CPU 与 Native/GI 静态/bound 编译。规范 source terminal
+保持共享采样，view-dependent pre 与逐方向响应按 interface path 分开；同一底材既可
+出现在外层 Mix，也可在两个不同 IOR 的叠层下面，不再共用错误的外层方向结果。
+view/入射方向都做 Snell 映射，入射投影测度与出射 radiance 的 eta² 因子分开；发光只
+过出射侧，coverage 独立。数值不可表示返回 invalid，合法全反射关闭路径不变成几何洞。
+
+冷编译的显式栈和有限 discovery budget 阻止共享 DAG 的指数展开；ParameterBlend 的
+参数来源不升级为独立 BSDF。作者报告 version3 增加上下文、展开操作与终端求值计数，
+支持 profile 限额，但不推导 GPU 指令、寄存器、查询数或纳秒。CPU sampled terminal
+与 context pre 分离，每个 context 仅准备一次 pre；workspace 容量复用。
+
+新增 CPU 门禁为：
+
+- 共享底材的三个路径、相同路径的去重、dependency-first 顺序和明确的父/子 scope。
+- ParameterBlend 只形成一个响应终端；小 IR 的指数共享图按有限预算拒绝，无宿主递归。
+- 独立 f64 Snell/Fresnel、吸收、投影测度与辐射亮度转换，包含 eta小于/等于/大于1和TIR。
+- 底材的折射 view/light、直接响应与发光；两个不同 IOR 下的同一金属底材独立组合。
+- 对齐平滑界面的互反性、512点半球积分对独立 Lambert/Fresnel 白炉上界；仅单次传输，
+  没有把缺失的层间返回能量补成“完整白炉精确解”。
+- 嵌套界面的出射辐射亮度乘积；CPU transport budget 和作者目标限额显式拒绝，报告
+  未测 GPU 时间/未推导指令仍是 unknown。
+
+本轮独立 target 为 `/private/tmp/prism-layer-direction-target.tXrNDh`，日志在
+`/private/tmp/prism-layer-direction-evidence.xbVOhO`。offline、jobs2、incremental0、
+dev/test debug0；硬件门禁使用 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单测试线程。
+共享工作树父提交为 `2f21e8624f`，包含其他并行改动，不声明干净HEAD或全workspace。
+
+| 已完成的过程验证 | 实际结果 |
+|---|---|
+| material `--lib --tests` | **1112 passed / 0 failed**，lib1018含3项新计划门禁，integration94；最终日志`material-frozen-tests.log` |
+| shading `--lib` | **3488 passed / 0 failed / 6 ignored**，含5项新传输门禁；ignored不计通过 |
+| authoring `--all-targets` | **102 passed / 0 failed**；含20项lib及既有integration，共1项新报告门禁 |
+| shading `layered_allocation` | **3 passed / 0 failed**；workspace初始化后prepare/求值/动态输入无分配；最终`allocation-frozen-final.log` |
+| Native/GI `directional_layered_tests`，严格Metal | **13 passed / 0 failed / 0 ignored**；最终源码复验`directional-frozen-metal.log`，既有真实HDR/response/hit/candidate夹具对CPU，数值门限保持 |
+| 默认Native非空主帧，严格Metal | **32 passed / 1 failed**，33项实际运行；失败在并行新增GI VT需求回收，不声明完整主帧通过；`native-main-metal.log` |
+
+保留真实开发过程：初版新 CPU fixture 使用不存在的 roughness 字段，改为现行
+perceptual_roughness 后编译；完整 CPU 首轮1018/3486/20均通过，再增加互反/白炉与嵌套
+用例后shading3488通过。没有把编译错误计为测试成功。
+
+Metal 首轮把整个大型 BSDF 放进每个 context 的条件分支，前一个bound用例通过后，
+静态用例的 MTLCompilerService 持续满核；主动终止本轮已确认的 cargo/test 两进程，
+exit143，不当作失败数值或通过。未终止共享 Metal 服务。改为合法备用方向的线性求值
+再显式select清零，静态5组夹具单项完成 **1/0**，测试wall time31.67s；随后13项完成
+**13/0**，测试wall time205.45s。这是夹具冷/热编译、dispatch与读回的混合wall time，
+不是GPU帧时间、P50/P95/P99或冷PSO预算通过。关闭路径仍可能执行BSDF，冷编译与寄存器
+成本仍需工程化解决，不能仅凭最终通过宣称性能问题已经闭合。
+
+主要日志：`build-cpu.log`、`cpu-all.log`、`cpu-all-typed.log`、`cpu-author-final.log`、
+`authoring-all.log`、`material-all-tests.log`、`layered-allocation.log`、`build-app.log`、
+`directional-first-metal.log`、`static-linear-metal.log`、`directional-final-metal.log`。
+最终`cpu-frozen-final.log`为material1018、shading3488/6ignored、authoring20，全部零失败；
+旧全targets的authoring102不与其lib20重复相加。去除旧的、已无调用者的全局pre生成开关后，
+最终硬件13项再次通过，测试wall time18.56s；其驱动缓存/热度不同，不能与205.45s相除得出
+性能加速比。`source-sha256.txt`记录6份关键计划、CPU、codegen和shader源码并复核一致。
+
+默认主帧失败为`native_default_app_gi_vt_completion_source_replacement_and_dead_input_fail_closed`：
+移除GI输入并等待48帧后active residency仍有3页，期望只有粗页1页，位置在独立新增夹具
+`native_gi_vt_feedback.rs:963`。保留失败和原断言；本轮不修改其fixture、VT scheduler或
+将输入移除后的资源行为改写成通过。该失败的生产原因与修复由其独立开发继续核验，
+本节不据此声称主帧全矩阵完成。既有分层主帧数值门禁实际通过，不能替代这项失败。
+
+该实现仍是同一点的平滑显式界面单次模型；复合top的完整角传输、粗糙卷积、层间多次
+散射、绝对介质栈/双向透射、虚拟厚度的横向位移与足印传播、独立layered PT整图仍开放。
+不修改现有独立reference来迎合同模型CPU结果，也不将小型f64方程测试冒充PT图像验证。
+作者工具、外部publication完整冻结/退休、跨后端与生产预算等完整L0–L3要求继续有效。
+
+上述本轮进程均已结束，独立target已用`cargo clean --target-dir`清理，移除2083文件、
+**1.5GiB**，目录不存在已复核。最终日志、原始失败/取消、源码摘要和分离共享文档的patch
+保留在证据目录，没有清理其他任务的target。
+
 六份关键 host/cache/fixture 源码的 SHA-256 在最终验收前后相同，原始摘要和冻结后摘要均
 保留。专用 target 已用 `cargo clean --target-dir` 清理，`target-clean.log` 记录移除2677文件、
 **1.5GiB**；目录不存在已复核。日志、原始失败与选取共享文件变更的 patch 保留，未清理

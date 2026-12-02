@@ -15,6 +15,7 @@ use alloc::{collections::BTreeMap, format, string::String};
 mod blend;
 pub use blend::blend_openpbr_terminals;
 mod coverage;
+mod transport;
 pub use coverage::{
     compile_bound_directional_coverage_body, compile_directional_optical_coverage_body,
 };
@@ -194,23 +195,8 @@ fn compile_directional(
                 dependency: id,
             })
     };
-    // ParameterBlend inputs contribute parameters, never independent lighting
-    // arms unless another response edge also consumes them. Resolve this once
-    // at compile time so neither precomputation nor per-light work is wasted.
-    let mut active = alloc::collections::BTreeSet::new();
-    let mut pending = alloc::vec![program.root()];
-    while let Some(id) = pending.pop() {
-        let i = index(id)?;
-        if !active.insert(i) {
-            continue;
-        }
-        match program.nodes()[i].op {
-            OpticalOp::Mix { a, b, .. } => pending.extend([a, b]),
-            OpticalOp::Layer { top, bottom, .. } => pending.extend([top, bottom]),
-            OpticalOp::Coverage { surface, .. } => pending.push(surface),
-            _ => {}
-        }
-    }
+    let transport =
+        crate::directional_transport::DirectionalTransportPlan::compile(program, 64 * 1024)?;
     let mut source = String::from("var layer_invalid: RegisteredOpticalResponse;\nif(lighting.directional_count>1024u || lighting.punctual_count>1024u || lighting.area_count!=0u || lighting.environment.flags==2u || lighting.environment.flags==3u || any(lighting.diffuse_irradiance!=vec3<f32>(0.0)) || any(lighting.environment_radiance!=vec3<f32>(0.0))) {return layer_invalid;}\nlet layer_geometry_normal = normalize(surface.geometry.normal);\nlet layer_view = normalize(surface.frame.view);\n");
     if let Some(layout) = layout {
         emit_bound_validation(&mut source, layout);
@@ -218,7 +204,7 @@ fn compile_directional(
     for (i, node) in program.nodes().iter().enumerate() {
         if let Some(layout) = layout {
             if let Some(slot) = layout.slots().iter().find(|slot| slot.node == node.id) {
-                emit_bound_terminal(&mut source, i, slot, active.contains(&i));
+                emit_bound_terminal(&mut source, i, slot);
             } else if matches!(node.op, OpticalOp::SurfaceClosure { .. }) {
                 return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
@@ -260,7 +246,7 @@ fn compile_directional(
         };
         if let Some(terminal) = terminal {
             terminal.validate()?;
-            emit_terminal(&mut source, i, terminal, active.contains(&i))?;
+            emit_terminal(&mut source, i, terminal)?;
         }
         match node.op {
             OpticalOp::ScalarConstant { value } | OpticalOp::CoverageConstant { value } => {
@@ -285,20 +271,21 @@ fn compile_directional(
                         index(a)?,
                         index(b)?,
                         index(weight)?,
-                        active.contains(&i),
                     );
                 }
             }
             OpticalOp::Mix { a, b, weight } => {
                 let (a, b, w) = (index(a)?, index(b)?, index(weight)?);
-                source.push_str(&format!("let layer_n{i} = select(select(layer_geometry_normal, layer_n{a}, layer_w{w} == 0.0), layer_n{b}, layer_w{w} == 1.0); let layer_e{i} = mix(layer_e{a},layer_e{b},layer_w{w}); let layer_o{i} = mix(layer_o{a},layer_o{b},layer_w{w}); let layer_c{i} = mix(layer_c{a},layer_c{b},layer_w{w});\n"));
+                source.push_str(&format!("let layer_n{i} = select(select(layer_geometry_normal, layer_n{a}, layer_w{w} == 0.0), layer_n{b}, layer_w{w} == 1.0); let layer_c{i} = mix(layer_c{a},layer_c{b},layer_w{w});\n"));
             }
             OpticalOp::Coverage {
                 surface: input,
                 mask,
             } => {
                 let (a, m) = (index(input)?, index(mask)?);
-                source.push_str(&format!("let layer_n{i}=layer_n{a}; let layer_e{i}=layer_e{a}; let layer_o{i}=layer_o{a}; let layer_c{i}=layer_c{a}*layer_w{m};\n"));
+                source.push_str(&format!(
+                    "let layer_n{i}=layer_n{a}; let layer_c{i}=layer_c{a}*layer_w{m};\n"
+                ));
             }
             OpticalOp::Layer {
                 top,
@@ -306,13 +293,15 @@ fn compile_directional(
                 interface,
                 medium,
             } => {
-                let (a, b, j, m) = (
+                let (a, b, _j, _m) = (
                     index(top)?,
                     index(bottom)?,
                     index(interface)?,
                     index(medium)?,
                 );
-                source.push_str(&format!("let layer_exit{i}=layer_o{a}*prism_layer_interface_beam(dot(layer_n{a},layer_view),layer_eta{j},layer_abs{m},layer_thickness{m}); let layer_n{i}=layer_n{a}; let layer_e{i}=layer_e{a}+layer_exit{i}*layer_e{b}; let layer_o{i}=layer_exit{i}*layer_o{b}; let layer_c{i}=layer_c{a}*layer_c{b};\n"));
+                source.push_str(&format!(
+                    "let layer_n{i}=layer_n{a}; let layer_c{i}=layer_c{a}*layer_c{b};\n"
+                ));
             }
             OpticalOp::ColorConstant { .. } | OpticalOp::NormalConstant { .. } => {}
         }
@@ -320,27 +309,10 @@ fn compile_directional(
             return Err(OpticalCodegenError::SourceTooLarge);
         }
     }
-    source.push_str("var layer_direct=vec3<f32>(0.0); var layer_transmission=vec3<f32>(0.0);\nfor(var layer_li=0u; layer_li<min(lighting.directional_count+lighting.punctual_count,2048u); layer_li+=1u) {\nlet layer_light=registered_light(lighting,layer_li); if(layer_light.valid == 0.0) {continue;}\n");
-    for (i, node) in program.nodes().iter().enumerate() {
-        if !active.contains(&i) {
-            continue;
-        }
-        match node.op {
-            OpticalOp::SurfaceClosure { .. } | OpticalOp::ParameterBlend { .. } => source.push_str(&format!("let layer_r{i}=prism_layer_direct(layer_p{i},layer_light,layer_geometry_normal); let layer_d{i}=layer_r{i}.direct; let layer_t{i}=layer_r{i}.transmission; let layer_b{i}=layer_beam{i};\n")),
-            OpticalOp::Mix { a,b,weight } => {
-                let (a,b,w)=(index(a)?,index(b)?,index(weight)?);
-                source.push_str(&format!("let layer_d{i}=mix(layer_d{a},layer_d{b},layer_w{w}); let layer_t{i}=mix(layer_t{a},layer_t{b},layer_w{w}); let layer_b{i}=mix(layer_b{a},layer_b{b},layer_w{w});\n"));
-            },
-            OpticalOp::Coverage { surface: a, .. } => { let a=index(a)?; source.push_str(&format!("let layer_d{i}=layer_d{a}; let layer_t{i}=layer_t{a}; let layer_b{i}=layer_b{a};\n")); },
-            OpticalOp::Layer { top,bottom,interface,medium } => {
-                let (a,b,j,m)=(index(top)?,index(bottom)?,index(interface)?,index(medium)?);
-                source.push_str(&format!("let layer_entry{i}=layer_b{a}*prism_layer_interface_beam(dot(layer_n{a},layer_light.direction),layer_eta{j},layer_abs{m},layer_thickness{m}); let layer_rt{i}=layer_entry{i}*layer_exit{i}; let layer_d{i}=layer_d{a}+layer_rt{i}*layer_d{b}; let layer_t{i}=layer_t{a}+layer_rt{i}*layer_t{b}; let layer_b{i}=layer_entry{i}*layer_b{b};\n"));
-            },
-            _ => {},
-        }
-    }
+    transport::emit_transport(&mut source, program, &indices, &transport)?;
     let root = index(program.root())?;
-    source.push_str(&format!("layer_direct+=layer_d{root}; layer_transmission+=layer_t{root};\n}}\nlet layer_response=RegisteredResponse(layer_direct,vec3<f32>(0.0),vec3<f32>(0.0),layer_transmission,layer_e{root},layer_c{root});\nlet layer_valid=all(layer_direct>=vec3<f32>(0.0)) && all(layer_transmission>=vec3<f32>(0.0)) && all(layer_e{root}>=vec3<f32>(0.0)) && prism_optical_finite(layer_direct.x+layer_direct.y+layer_direct.z+layer_transmission.x+layer_transmission.y+layer_transmission.z+layer_e{root}.x+layer_e{root}.y+layer_e{root}.z);\nreturn RegisteredOpticalResponse(vec3<f32>(0.0),vec3<f32>(0.0),layer_c{root},layer_valid,layer_response,true);\n"));
+    let r = transport.root;
+    source.push_str(&format!("layer_direct+=layer_cd{r}; layer_transmission+=layer_ct{r};\n}}\nlet layer_response=RegisteredResponse(layer_direct,vec3<f32>(0.0),vec3<f32>(0.0),layer_transmission,layer_ce{r},layer_c{root});\nlet layer_valid=all(layer_direct>=vec3<f32>(0.0)) && all(layer_transmission>=vec3<f32>(0.0)) && all(layer_ce{r}>=vec3<f32>(0.0)) && prism_optical_finite(layer_direct.x+layer_direct.y+layer_direct.z+layer_transmission.x+layer_transmission.y+layer_transmission.z+layer_ce{r}.x+layer_ce{r}.y+layer_ce{r}.z);\nreturn RegisteredOpticalResponse(vec3<f32>(0.0),vec3<f32>(0.0),layer_c{root},layer_valid,layer_response,true);\n"));
     if source.len() > 64 * 1024 {
         return Err(OpticalCodegenError::SourceTooLarge);
     }
@@ -401,7 +373,6 @@ fn emit_terminal(
     out: &mut String,
     i: usize,
     t: DirectionalOpticalTerminal,
-    prepare: bool,
 ) -> Result<(), OpticalCodegenError> {
     let p = t.parameters;
     let coverage = terminal_geometry_coverage(p.geometry_opacity, p.base_color[3])?;
@@ -427,11 +398,6 @@ fn emit_terminal(
     fuzz_color=rgb(p.fuzz_color),subsurface_color=rgb(p.subsurface_color),subsurface_radius_scale=rgb(p.subsurface_radius_scale),
     emissive=rgb(p.emission_color).map(|v|v*p.emission_luminance)}
     out.push_str(&format!("layer_s{i}.coat_tangent=layer_tangent{i}; layer_s{i}.glint_cell=surface.geometry.uv;\nlet layer_beam{i}={}; let layer_o{i}=layer_beam{i}; let layer_e{i}=layer_s{i}.emissive; let layer_c{i}={coverage:?};\n",v3(t.beam_transmittance)));
-    if prepare {
-        out.push_str(&format!(
-            "let layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"
-        ));
-    }
     Ok(())
 }
 
@@ -439,7 +405,6 @@ fn emit_bound_terminal(
     out: &mut String,
     i: usize,
     slot: &crate::directional_parameters::DirectionalParameterSlot,
-    prepare: bool,
 ) {
     let base = slot.offset_words;
     let count = slot.surface_words;
@@ -451,21 +416,9 @@ fn emit_bound_terminal(
     out.push_str(&format!("var layer_words{i}:array<u32,{}>;\nfor(var layer_word{i}=0u;layer_word{i}<{count}u;layer_word{i}+=1u) {{let word=prism_layer_parameter_word(custom,{base}u+layer_word{i}); if(!prism_optical_finite(bitcast<f32>(word))) {{return layer_invalid;}} layer_words{i}[layer_word{i}]=word;}}\nlet layer_parameters{i}=prism_layer_decode_surface(layer_words{i},{}u);\nlet layer_nn{i}={}; let layer_tt{i}={}; let layer_beam{i}={};\n",
         crate::SURFACE_MAX_WORDS, crate::directional_parameters::DIRECTIONAL_PARAMETER_LOBES.bits(),v(0),v(3),v(6)));
     out.push_str(&format!("if(!prism_layer_frame_valid(layer_nn{i},layer_tt{i},layer_beam{i}) || !prism_layer_terminal_coverage(layer_parameters{i}.geometry_opacity,layer_parameters{i}.base_color.w).valid || layer_parameters{i}.specular_ior<=0.0 || layer_parameters{i}.index_of_refraction<=0.0 || (layer_parameters{i}.thin_walled!=0.0 && layer_parameters{i}.thin_walled!=1.0)) {{return layer_invalid;}}\nlet layer_frame_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tr{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tr{i}-layer_frame_n{i}*dot(layer_tr{i},layer_frame_n{i}));\nlet layer_base_f{i}=RegisteredFrame(layer_frame_n{i},layer_view,layer_tangent{i},cross(layer_frame_n{i},layer_tangent{i}));\nlet layer_sample{i}=prism_layer_sample(layer_parameters{i},layer_base_f{i},surface.geometry,custom,prism_layer_parameter_word(custom,{texture_offset}u),prism_layer_parameter_word(custom,{texture_count}u)); if(!layer_sample{i}.valid) {{return layer_invalid;}} let layer_s{i}=layer_sample{i}.sample; let layer_f{i}=layer_sample{i}.frame; let layer_n{i}=layer_f{i}.normal; let layer_values{i}=layer_sample{i}.parameters;\nlet layer_e{i}=layer_s{i}.emissive; let layer_c{i}=layer_sample{i}.coverage; let layer_o{i}=layer_beam{i};\n"));
-    if prepare {
-        out.push_str(&format!(
-            "let layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"
-        ));
-    }
 }
 
-fn emit_bound_parameter_blend(
-    out: &mut String,
-    i: usize,
-    a: usize,
-    b: usize,
-    w: usize,
-    prepare: bool,
-) {
+fn emit_bound_parameter_blend(out: &mut String, i: usize, a: usize, b: usize, w: usize) {
     out.push_str(&format!("if(layer_w{w}>0.0 && layer_w{w}<1.0 && layer_values{a}.thin_walled!=layer_values{b}.thin_walled) {{return layer_invalid;}}\nvar layer_parameters{i}=layer_parameters{a};\n"));
     for field in crate::SURFACE_FIELDS {
         let name = field.surface_field;
@@ -476,11 +429,6 @@ fn emit_bound_parameter_blend(
         }
     }
     out.push_str(&format!("let layer_values{i}=prism_layer_registered_parameters(layer_parameters{i});\nlet layer_blend_n{i}=mix(layer_n{a},layer_n{b},layer_w{w}); let layer_blend_t{i}=mix(layer_f{a}.tangent,layer_f{b}.tangent,layer_w{w}); let layer_beam{i}=mix(layer_beam{a},layer_beam{b},layer_w{w});\nif(!prism_layer_frame_valid(layer_blend_n{i},layer_blend_t{i},layer_beam{i})) {{return layer_invalid;}}\nlet layer_n{i}=normalize(layer_blend_n{i}); let layer_bt{i}=normalize(layer_blend_t{i}-layer_n{i}*dot(layer_blend_t{i},layer_n{i})); let layer_f{i}=RegisteredFrame(layer_n{i},layer_view,layer_bt{i},cross(layer_n{i},layer_bt{i}));\nvar layer_s{i}=prism_layer_surface(layer_parameters{i},layer_f{i});\nlayer_s{i}.normal_variance=mix(layer_s{a}.normal_variance,layer_s{b}.normal_variance,layer_w{w}); layer_s{i}.coat_tangent=layer_bt{i};\nlet layer_cn_a{i}=select(layer_s{a}.coat_normal,layer_n{a},dot(layer_s{a}.coat_normal,layer_s{a}.coat_normal)<1e-12); let layer_cn_b{i}=select(layer_s{b}.coat_normal,layer_n{b},dot(layer_s{b}.coat_normal,layer_s{b}.coat_normal)<1e-12); let layer_cn{i}=mix(layer_cn_a{i},layer_cn_b{i},layer_w{w}); if(dot(layer_cn{i},layer_cn{i})<1e-12) {{return layer_invalid;}} layer_s{i}.coat_normal=normalize(layer_cn{i});\nif(layer_w{w}==0.0) {{layer_s{i}=layer_s{a};}} if(layer_w{w}==1.0) {{layer_s{i}=layer_s{b};}}\nlet layer_e{i}=layer_s{i}.emissive; let layer_coverage{i}=prism_layer_terminal_coverage(layer_parameters{i}.geometry_opacity,layer_parameters{i}.base_color.w); if(!layer_coverage{i}.valid) {{return layer_invalid;}} let layer_c{i}=layer_coverage{i}.coverage; let layer_o{i}=layer_beam{i};\n"));
-    if prepare {
-        out.push_str(&format!(
-            "let layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"
-        ));
-    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "../../text/unit/runtime_budget.rs"]
 mod runtime_budget;
+#[path = "../../text/unit/directional_transport_report.rs"]
+mod directional_transport_report;
 use core::mem::size_of;
 use prism_render_architecture::abi::GenerationalHandle;
 use prism_render_material::{

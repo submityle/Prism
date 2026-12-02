@@ -2,14 +2,16 @@
 //!
 //! Terminals keep independent OpenPBR samples and frames. Composition happens
 //! per incident direction, before integration over lights. The single-pass
-//! layer approximation accounts for both interface crossings and the actual
-//! refracted path lengths; it is not a multiple-scattering layer integrator.
+//! layer approximation maps both directions at smooth boundaries, accounts for
+//! projected measure/radiance conversion and refracted absorption path lengths.
+//! It is not a rough-interface convolution or multiple-scattering integrator.
 //! The independent path-traced oracle must remain independent of this module.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::cell::RefCell;
 use prism_render_material::{
     directional_parameters::{DirectionalInputValue, DirectionalParameterBlock},
+    directional_transport::{DirectionalTransportPlan, TransportOp},
     ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram,
 };
 
@@ -116,6 +118,7 @@ pub enum LayeredEvaluationError {
     InvalidLight,
     InvalidResult,
     SampleBudgetExceeded,
+    TransportBudgetExceeded,
     WorkspaceMismatch,
     InputLayoutMismatch,
     NotPrepared,
@@ -149,7 +152,6 @@ enum Op {
     },
     Layer {
         top: usize,
-        bottom: usize,
         eta: f32,
         absorption: [f32; 3],
         thickness: f32,
@@ -166,6 +168,15 @@ pub struct CompiledLayeredResponse {
     ops: Arc<[Op]>,
     input_nodes: Arc<[OpticalNodeId]>,
     root: usize,
+    transport: Arc<DirectionalTransportPlan>,
+    transport_ops: Arc<[usize]>,
+    scope_ops: Arc<[Option<usize>]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SampledTerminal {
+    terminal: LayeredTerminal,
+    frame: ShadingFrame,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -182,8 +193,17 @@ struct Value {
     emission: [f32; 3],
     beam_in: [f32; 3],
     beam_out: [f32; 3],
-    normal: [f32; 3],
     coverage: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ScopeState {
+    view: [f32; 3],
+    light: [f32; 3],
+    exit: [f32; 3],
+    entry: [f32; 3],
+    view_open: bool,
+    light_open: bool,
 }
 
 /// Reusable per-worker storage. Preparing a different shading point updates
@@ -193,8 +213,11 @@ pub struct LayeredWorkspace {
     layout: Arc<[Op]>,
     // Per-point coefficients, resolved once during prepare rather than per light.
     ops: Vec<Op>,
-    terminals: Vec<Option<PreparedTerminal>>,
+    terminals: Vec<Option<SampledTerminal>>,
     values: Vec<Value>,
+    normals: Vec<[f32; 3]>,
+    contexts: Vec<Option<PreparedTerminal>>,
+    scopes: Vec<ScopeState>,
     view: [f32; 3],
     geometry_normal: [f32; 3],
     prepared: bool,
@@ -202,6 +225,15 @@ pub struct LayeredWorkspace {
 
 impl CompiledLayeredResponse {
     pub fn compile(program: OpticalProgram) -> Result<Self, LayeredEvaluationError> {
+        Self::compile_with_transport_budget(program, 64 * 1024)
+    }
+
+    /// Finite context-expansion budget. Shared nodes in different optical paths
+    /// require distinct evaluations; offline callers may select a larger budget.
+    pub fn compile_with_transport_budget(
+        program: OpticalProgram,
+        max_evaluations: usize,
+    ) -> Result<Self, LayeredEvaluationError> {
         let mut indices = BTreeMap::new();
         let mut ops = Vec::new();
         let nodes: BTreeMap<_, _> = program.nodes().iter().map(|n| (n.id, &n.op)).collect();
@@ -301,9 +333,9 @@ impl CompiledLayeredResponse {
                     if !eta.is_finite() || eta <= 0.0 {
                         return Err(LayeredEvaluationError::InvalidContext);
                     }
+                    let _ = index(bottom)?;
                     Op::Layer {
                         top: index(top)?,
-                        bottom: index(bottom)?,
                         eta,
                         absorption: *absorption,
                         thickness: *thickness,
@@ -316,15 +348,38 @@ impl CompiledLayeredResponse {
             indices.insert(node.id, ops.len());
             ops.push(op);
         }
-        let root = indices
-            .get(&program.root())
-            .copied()
-            .ok_or(LayeredEvaluationError::MissingDependency(program.root()))?;
+        let transport =
+            DirectionalTransportPlan::compile(&program, max_evaluations).map_err(|error| {
+                match error {
+                    prism_render_material::OpticalCodegenError::SourceTooLarge => {
+                        LayeredEvaluationError::TransportBudgetExceeded
+                    }
+                    _ => LayeredEvaluationError::InvalidContext,
+                }
+            })?;
+        let transport_ops = transport
+            .nodes
+            .iter()
+            .map(|n| indices[&program.nodes()[n.source].id])
+            .collect::<Vec<_>>();
+        let scope_ops = transport
+            .scopes
+            .iter()
+            .map(|scope| {
+                scope
+                    .layer
+                    .map(|source| indices[&program.nodes()[source].id])
+            })
+            .collect::<Vec<_>>();
+        let root = transport.root;
         Ok(Self {
             program,
             ops: ops.into(),
             input_nodes: input_nodes.into(),
             root,
+            transport: Arc::new(transport),
+            transport_ops: transport_ops.into(),
+            scope_ops: scope_ops.into(),
         })
     }
 
@@ -337,7 +392,10 @@ impl CompiledLayeredResponse {
             layout: self.ops.clone(),
             ops: self.ops.to_vec(),
             terminals: vec![None; self.ops.len()],
-            values: vec![Value::default(); self.ops.len()],
+            values: vec![Value::default(); self.transport.nodes.len()],
+            normals: vec![[0.0; 3]; self.ops.len()],
+            contexts: vec![None; self.transport.nodes.len()],
+            scopes: vec![ScopeState::default(); self.transport.scopes.len()],
             view: [0.0; 3],
             geometry_normal: [0.0; 3],
             prepared: false,
@@ -495,10 +553,71 @@ impl CompiledLayeredResponse {
                     tangent: t,
                     bitangent: cross(n, t),
                 };
-                workspace.terminals[index] = Some(PreparedTerminal {
-                    terminal,
+                workspace.terminals[index] = Some(SampledTerminal { terminal, frame });
+            }
+        }
+        // Boundary frames are geometry/parameter values, independent of view.
+        for (index, op) in workspace.ops.iter().enumerate() {
+            workspace.normals[index] = match *op {
+                Op::Terminal { .. } | Op::Parameters(_) => {
+                    workspace.terminals[index].unwrap().frame.normal
+                }
+                Op::Mix { a, b, weight, .. } => {
+                    if weight == 0.0 {
+                        workspace.normals[a]
+                    } else if weight == 1.0 {
+                        workspace.normals[b]
+                    } else {
+                        workspace.geometry_normal
+                    }
+                }
+                Op::Coverage { input, .. } => workspace.normals[input],
+                Op::Layer { top, .. } => workspace.normals[top],
+            };
+        }
+        workspace.scopes[0] = ScopeState {
+            view: workspace.view,
+            view_open: true,
+            exit: [1.0; 3],
+            ..Default::default()
+        };
+        for (scope_index, scope) in self.transport.scopes.iter().enumerate().skip(1) {
+            let parent = workspace.scopes[scope.parent];
+            let Op::Layer {
+                top,
+                eta,
+                absorption,
+                thickness,
+                ..
+            } = workspace.ops[self.scope_ops[scope_index].unwrap()]
+            else {
+                unreachable!()
+            };
+            let mapped = map_interface(
+                parent.view,
+                workspace.normals[top],
+                eta,
+                absorption,
+                thickness,
+            )?;
+            workspace.scopes[scope_index] = ScopeState {
+                view: mapped.direction,
+                exit: mul_scalar(mapped.beam, mapped.inverse_eta_sq),
+                view_open: parent.view_open && mapped.open,
+                ..Default::default()
+            };
+        }
+        for (index, node) in self.transport.nodes.iter().enumerate() {
+            if matches!(node.op, TransportOp::Terminal) {
+                let sampled = workspace.terminals[self.transport_ops[index]].unwrap();
+                let frame = ShadingFrame {
+                    view: workspace.scopes[node.scope].view,
+                    ..sampled.frame
+                };
+                workspace.contexts[index] = Some(PreparedTerminal {
+                    terminal: sampled.terminal,
                     frame,
-                    pre: principled_pre(&terminal.surface, &frame),
+                    pre: principled_pre(&sampled.terminal.surface, &frame),
                 });
             }
         }
@@ -597,21 +716,58 @@ impl CompiledLayeredResponse {
         light: Option<DirectLightSample>,
         budget: &LobeSampleBudget,
     ) -> Result<(), LayeredEvaluationError> {
-        for (index, op) in workspace.ops.iter().enumerate() {
-            let value = match *op {
-                Op::Terminal { .. } | Op::Parameters(_) => {
+        if let Some(light) = light {
+            workspace.scopes[0].light = light.direction;
+            workspace.scopes[0].light_open = true;
+            workspace.scopes[0].entry = [1.0; 3];
+            for (index, scope) in self.transport.scopes.iter().enumerate().skip(1) {
+                let parent = workspace.scopes[scope.parent];
+                let Op::Layer {
+                    top,
+                    eta,
+                    absorption,
+                    thickness,
+                    ..
+                } = workspace.ops[self.scope_ops[index].unwrap()]
+                else {
+                    unreachable!()
+                };
+                let mapped = map_interface(
+                    parent.light,
+                    workspace.normals[top],
+                    eta,
+                    absorption,
+                    thickness,
+                )?;
+                workspace.scopes[index].light = mapped.direction;
+                workspace.scopes[index].light_open = parent.light_open && mapped.open;
+                workspace.scopes[index].entry = mul_scalar(mapped.beam, mapped.angular_ratio);
+            }
+        }
+        for (index, node) in self.transport.nodes.iter().enumerate() {
+            let source = self.transport_ops[index];
+            let scope = workspace.scopes[node.scope];
+            let value = match node.op {
+                TransportOp::Terminal => {
                     let prepared =
-                        workspace.terminals[index].ok_or(LayeredEvaluationError::NotPrepared)?;
+                        workspace.contexts[index].ok_or(LayeredEvaluationError::NotPrepared)?;
                     let terminal = prepared.terminal;
                     let mut value = Value {
                         beam_in: terminal.beam_transmittance,
                         beam_out: terminal.beam_transmittance,
-                        normal: prepared.frame.normal,
                         coverage: terminal.surface.geometry_opacity,
-                        emission: terminal.surface.emissive,
+                        emission: if scope.view_open {
+                            terminal.surface.emissive
+                        } else {
+                            [0.0; 3]
+                        },
                         ..Default::default()
                     };
-                    if let Some(light) = light {
+                    if let Some(light) = light.filter(|_| scope.view_open && scope.light_open) {
+                        let light = DirectLightSample {
+                            direction: scope.light,
+                            ..light
+                        };
                         // Prevent a perturbed layer normal from leaking reflected light
                         // through the back of the actual geometry.
                         let mut channels = evaluate_principled_direct_channels_with_budget(
@@ -622,7 +778,7 @@ impl CompiledLayeredResponse {
                             budget,
                         );
                         if dot(light.direction, workspace.geometry_normal) <= 0.0
-                            || dot(workspace.view, workspace.geometry_normal) <= 0.0
+                            || dot(scope.view, workspace.geometry_normal) <= 0.0
                         {
                             channels.direct = [0.0; 3];
                         }
@@ -631,7 +787,10 @@ impl CompiledLayeredResponse {
                     }
                     value
                 }
-                Op::Mix { a, b, weight, .. } => {
+                TransportOp::Mix { a, b } => {
+                    let Op::Mix { weight, .. } = workspace.ops[source] else {
+                        unreachable!()
+                    };
                     let a = workspace.values[a];
                     let b = workspace.values[b];
                     Value {
@@ -640,38 +799,27 @@ impl CompiledLayeredResponse {
                         emission: mix3(a.emission, b.emission, weight),
                         beam_in: mix3(a.beam_in, b.beam_in, weight),
                         beam_out: mix3(a.beam_out, b.beam_out, weight),
-                        // An area mixture has two shading frames. Inventing a
-                        // lerped normal would change both BSDFs. A later Layer
-                        // uses the common geometric boundary for this mixture.
-                        normal: if weight == 0.0 {
-                            a.normal
-                        } else if weight == 1.0 {
-                            b.normal
-                        } else {
-                            workspace.geometry_normal
-                        },
                         coverage: a.coverage * (1.0 - weight) + b.coverage * weight,
                     }
                 }
-                Op::Coverage { input, mask, .. } => Value {
-                    coverage: workspace.values[input].coverage * mask,
-                    ..workspace.values[input]
-                },
-                Op::Layer {
+                TransportOp::Coverage { input } => {
+                    let Op::Coverage { mask, .. } = workspace.ops[source] else {
+                        unreachable!()
+                    };
+                    Value {
+                        coverage: workspace.values[input].coverage * mask,
+                        ..workspace.values[input]
+                    }
+                }
+                TransportOp::Layer {
                     top,
                     bottom,
-                    eta,
-                    absorption,
-                    thickness,
-                    ..
+                    bottom_scope,
                 } => {
                     let top = workspace.values[top];
                     let bottom = workspace.values[bottom];
-                    let outgoing =
-                        interface_beam(dot(top.normal, workspace.view), eta, absorption, thickness);
-                    let incoming = light.map_or([1.0; 3], |l| {
-                        interface_beam(dot(top.normal, l.direction), eta, absorption, thickness)
-                    });
+                    let outgoing = workspace.scopes[bottom_scope].exit;
+                    let incoming = light.map_or([1.0; 3], |_| workspace.scopes[bottom_scope].entry);
                     let entry = mul(top.beam_in, incoming);
                     let exit = mul(top.beam_out, outgoing);
                     let round_trip = mul(entry, exit);
@@ -681,7 +829,6 @@ impl CompiledLayeredResponse {
                         emission: add(top.emission, mul(exit, bottom.emission)),
                         beam_in: mul(entry, bottom.beam_in),
                         beam_out: mul(exit, bottom.beam_out),
-                        normal: top.normal,
                         coverage: top.coverage * bottom.coverage,
                     }
                 }
@@ -801,6 +948,63 @@ impl<P: LayeredSurfaceProvider> crate::CpuResponseEvaluator for AnalyticLayeredC
             .integrate_direct_samples(&mut workspace, samples, self.max_lights, &self.budget)
             .map_err(|_| crate::CpuResponseError::EvaluationFailed)
     }
+}
+
+#[derive(Clone, Copy)]
+struct InterfaceMapping {
+    direction: [f32; 3],
+    beam: [f32; 3],
+    inverse_eta_sq: f32,
+    angular_ratio: f32,
+    open: bool,
+}
+
+// Directions point away from the scattering point, on either side of the
+// virtual boundary. Incoming irradiance changes by cos_i/cos_t; outgoing
+// radiance changes by 1/eta². Keeping these factors separate avoids applying
+// a power transmittance as a BRDF or losing the solid-angle Jacobian.
+fn map_interface(
+    direction: [f32; 3],
+    normal: [f32; 3],
+    eta: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+) -> Result<InterfaceMapping, LayeredEvaluationError> {
+    let cosine = dot(direction, normal).min(1.0);
+    let mut mapping = InterfaceMapping {
+        direction: normal,
+        beam: [0.0; 3],
+        inverse_eta_sq: 1.0,
+        angular_ratio: 0.0,
+        open: false,
+    };
+    if cosine <= 0.0 {
+        return Ok(mapping);
+    }
+    let inverse_eta = 1.0 / eta;
+    let inverse_eta_sq = inverse_eta * inverse_eta;
+    if !inverse_eta_sq.is_finite() || inverse_eta_sq == 0.0 {
+        return Err(LayeredEvaluationError::InvalidContext);
+    }
+    let sin2_t = (1.0 - cosine * cosine) * inverse_eta_sq;
+    if sin2_t >= 1.0 {
+        return Ok(mapping);
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let angular_ratio = cosine / cos_t;
+    let refracted = add(
+        mul_scalar(sub(direction, mul_scalar(normal, cosine)), inverse_eta),
+        mul_scalar(normal, cos_t),
+    );
+    if !angular_ratio.is_finite() || !finite3(refracted) || dot(refracted, refracted) < 1e-12 {
+        return Err(LayeredEvaluationError::InvalidResult);
+    }
+    mapping.direction = normalize_or(refracted, normal);
+    mapping.beam = interface_beam(cosine, eta, absorption, thickness);
+    mapping.inverse_eta_sq = inverse_eta_sq;
+    mapping.angular_ratio = angular_ratio;
+    mapping.open = true;
+    Ok(mapping)
 }
 
 /// One-way power transmission. The explicit eta ratio belongs to this Layer

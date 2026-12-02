@@ -75,3 +75,37 @@ fn prism_layer_interface_beam(cosine: f32, eta: f32, absorption: vec3<f32>, thic
     let transmission = 1.0 - 0.5 * (rs * rs + rp * rp);
     return transmission * exp(-absorption * thickness / max(cos_t, 1.0e-6));
 }
+
+// Local smooth-boundary transport. Power, radiance and angular measure are
+// deliberately separate: incoming irradiance uses cos_i/cos_t, while outgoing
+// radiance uses 1/eta². A closed TIR/back-facing path is valid, not corrupt data.
+struct NativeLayerInterfaceMapping {
+    direction: vec3<f32>,
+    beam: vec3<f32>,
+    inverse_eta_sq: f32,
+    angular_ratio: f32,
+    open: bool,
+    valid: bool,
+}
+
+fn prism_layer_map_interface(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, thickness: f32) -> NativeLayerInterfaceMapping {
+    var result=NativeLayerInterfaceMapping(normal,vec3<f32>(0.0),1.0,0.0,false,true);
+    let cosine=min(dot(direction,normal),1.0);
+    if cosine<=0.0 {return result;}
+    let inverse_eta=1.0/eta;
+    let inverse_eta_sq=inverse_eta*inverse_eta;
+    if !prism_optical_finite(inverse_eta_sq) || inverse_eta_sq==0.0 {result.valid=false; return result;}
+    let sin2_t=(1.0-cosine*cosine)*inverse_eta_sq;
+    if sin2_t>=1.0 {return result;}
+    let cos_t=sqrt(1.0-sin2_t);
+    let angular_ratio=cosine/cos_t;
+    let refracted=(direction-normal*cosine)*inverse_eta+normal*cos_t;
+    let length_sq=dot(refracted,refracted);
+    if !prism_optical_finite(angular_ratio) || !prism_optical_finite(length_sq) || length_sq<1e-12 {result.valid=false; return result;}
+    result.direction=normalize(refracted);
+    result.beam=prism_layer_interface_beam(cosine,eta,absorption,thickness);
+    result.inverse_eta_sq=inverse_eta_sq;
+    result.angular_ratio=angular_ratio;
+    result.open=true;
+    return result;
+}

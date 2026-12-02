@@ -48,7 +48,7 @@ fn compile_coverage(
     for (i, node) in program.nodes().iter().enumerate() {
         if let Some(layout) = layout {
             if let Some(slot) = layout.slots().iter().find(|slot| slot.node == node.id) {
-                emit_bound_terminal(&mut out, i, slot, false);
+                emit_bound_terminal(&mut out, i, slot);
             } else if matches!(node.op, OpticalOp::SurfaceClosure { .. }) {
                 return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
@@ -87,7 +87,7 @@ fn compile_coverage(
             };
             if let Some(terminal) = terminal {
                 terminal.validate()?;
-                emit_terminal(&mut out, i, terminal, false)?;
+                emit_terminal(&mut out, i, terminal)?;
             }
         }
         match node.op {
@@ -95,14 +95,7 @@ fn compile_coverage(
                 out.push_str(&format!("let layer_w{i}={value:?};\n"));
             }
             OpticalOp::ParameterBlend { a, b, weight } if layout.is_some() => {
-                emit_bound_parameter_blend(
-                    &mut out,
-                    i,
-                    index(a)?,
-                    index(b)?,
-                    index(weight)?,
-                    false,
-                );
+                emit_bound_parameter_blend(&mut out, i, index(a)?, index(b)?, index(weight)?);
             }
             OpticalOp::Mix { a, b, weight } => {
                 let (a, b, w) = (index(a)?, index(b)?, index(weight)?);

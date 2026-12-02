@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../../text/unit/layered_transport.rs"]
+mod transport;
 use crate::{evaluate_principled_direct_channels, ShadingQuality};
 use prism_render_material::{
     directional_codegen::DirectionalOpticalTerminal,

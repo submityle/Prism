@@ -19,6 +19,9 @@ pub(super) fn unknown_costs() -> BTreeMap<CompileResource, CompileObservation<u6
         LayerTextureRows,
         OpticalReservedTextureBindings,
         OpticalInstructionCost,
+        DirectionalContexts,
+        DirectionalEvaluations,
+        DirectionalTerminalEvaluations,
         TerminalNodes,
         LayerNodes,
         TextureRows,
@@ -85,7 +88,12 @@ pub(super) fn collect_input(report: &mut CompileReport, request: &CompileReportR
                         );
                         report.costs.insert(
                             CompileResource::OpticalCoverageSourceBytes,
-                            count(response.optical_coverage_source.as_ref().map_or(0, String::len)),
+                            count(
+                                response
+                                    .optical_coverage_source
+                                    .as_ref()
+                                    .map_or(0, String::len),
+                            ),
                         );
                     } else {
                         report.path = if response.record.response_plan == ShadingPlan::default() {
@@ -361,6 +369,38 @@ fn collect_program(
         CompileResource::LayerNodes,
         CompileObservation::Known(layers),
     );
+    use prism_render_material::directional_transport::{DirectionalTransportPlan, TransportOp};
+    match DirectionalTransportPlan::compile(program, 64 * 1024) {
+        Ok(plan) => {
+            for (resource, count) in [
+                (CompileResource::DirectionalContexts, plan.scopes.len()),
+                (CompileResource::DirectionalEvaluations, plan.nodes.len()),
+                (
+                    CompileResource::DirectionalTerminalEvaluations,
+                    plan.nodes
+                        .iter()
+                        .filter(|n| matches!(n.op, TransportOp::Terminal))
+                        .count(),
+                ),
+            ] {
+                report
+                    .costs
+                    .insert(resource, CompileObservation::Known(count as u64));
+            }
+        }
+        Err(_) => {
+            for resource in [
+                CompileResource::DirectionalContexts,
+                CompileResource::DirectionalEvaluations,
+                CompileResource::DirectionalTerminalEvaluations,
+            ] {
+                report.costs.insert(
+                    resource,
+                    CompileObservation::Unknown(CompileUnknown::CompilationFailed),
+                );
+            }
+        }
+    }
 }
 
 fn absent_optical_costs(report: &mut CompileReport) {
@@ -368,6 +408,9 @@ fn absent_optical_costs(report: &mut CompileReport) {
     for resource in [
         CompileResource::TerminalNodes,
         CompileResource::LayerNodes,
+        CompileResource::DirectionalContexts,
+        CompileResource::DirectionalEvaluations,
+        CompileResource::DirectionalTerminalEvaluations,
         CompileResource::OpticalSourceBytes,
         CompileResource::OpticalCoverageSourceBytes,
     ] {
