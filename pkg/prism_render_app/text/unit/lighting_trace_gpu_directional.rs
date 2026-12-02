@@ -1,4 +1,7 @@
 use super::*;
+mod parameter_blend_oracle {
+    include!("parameter_blend_oracle.rs");
+}
 use prism_render_material::directional_codegen::{
     compile_bound_directional_response_body, compile_directional_optical_response_body,
     DirectionalOpticalTerminal,
@@ -19,39 +22,52 @@ use prism_render_shading::{
 
 #[test]
 fn hardware_directional_layered_hit_evaluator_and_candidate_match_cpu_probe() {
-    run_layered_probe(false, false, false, false);
+    run_layered_probe(false, false, false, false, false);
 }
 
 #[test]
 fn hardware_bound_layers_share_one_program_across_independent_hit_materials() {
-    run_layered_probe(true, false, false, false);
+    run_layered_probe(true, false, false, false, false);
 }
 
 #[test]
 fn hardware_bound_layers_consume_independent_texture_and_normal_resources() {
-    run_layered_probe(true, true, false, false);
+    run_layered_probe(true, true, false, false, false);
 }
 
 // Real independent BVH hits share one program, while physical source values,
 // terminal parameters and sampled layer resources all remain material-local.
 #[test]
 fn hardware_bound_optical_inputs_and_textures_are_independent_across_hits() {
-    run_layered_probe(true, true, true, false);
+    run_layered_probe(true, true, true, false, false);
 }
 
 #[test]
 fn hardware_bound_optical_inputs_match_cpu_for_independent_hit_controls() {
-    run_layered_probe(true, false, true, false);
+    run_layered_probe(true, false, true, false, false);
 }
 
 // Independently admitted authored materials share one catalog source. Real
 // hit reconstruction still selects their own optical parameter/resource spans.
 #[test]
 fn hardware_layered_catalog_aliases_keep_independent_hit_materials() {
-    run_layered_probe(true, true, false, true);
+    run_layered_probe(true, true, false, true, false);
 }
 
-fn run_layered_probe(bound: bool, textured: bool, controls: bool, shared_catalog: bool) {
+// Actual independent BVH hits interpolate live parameters after layer texture
+// sampling. A response-space lerp cannot reproduce the nonlinear emission.
+#[test]
+fn hardware_runtime_parameter_blend_consumes_live_hit_parameters_and_textures() {
+    run_layered_probe(true, true, true, false, true);
+}
+
+fn run_layered_probe(
+    bound: bool,
+    textured: bool,
+    controls: bool,
+    shared_catalog: bool,
+    parameter_blend: bool,
+) {
     let mut sources = Vec::new();
     let mut expected = Vec::new();
     let mut blocks = Vec::new();
@@ -73,11 +89,27 @@ fn run_layered_probe(bound: bool, textured: bool, controls: bool, shared_catalog
         let z = b.surface_with_content_hash(schema, 2).unwrap();
         let boundary = b.interface(1.0, 1.2).unwrap();
         let medium = b.medium([0.1, 0.3, 0.7], 0.5).unwrap();
-        let root = b.layer(a, z, boundary, medium).unwrap();
+        let mut blend_weight = None;
+        let top_node = if parameter_blend {
+            let w = b.scalar(0.25).unwrap();
+            blend_weight = Some(w);
+            b.parameter_blend(a, z, w).unwrap()
+        } else {
+            a
+        };
+        let root = b.layer(top_node, z, boundary, medium).unwrap();
         let mut control_nodes = None;
         let root = if controls {
-            let weight = b.scalar(0.15).unwrap();
-            let mixed = b.mix(root, z, weight).unwrap();
+            let weight = if let Some(w) = blend_weight {
+                w
+            } else {
+                b.scalar(0.15).unwrap()
+            };
+            let mixed = if parameter_blend {
+                root
+            } else {
+                b.mix(root, z, weight).unwrap()
+            };
             let mask = b.coverage_mask(1.0).unwrap();
             control_nodes = Some([
                 boundary.node_id(),
@@ -104,7 +136,7 @@ fn run_layered_probe(bound: bool, textured: bool, controls: bool, shared_catalog
         if tilted {
             top.normal = [0.6, 0.0, 0.8];
         }
-        let bottom = DirectionalOpticalTerminal::new(
+        let mut bottom = DirectionalOpticalTerminal::new(
             GpuSurfaceParameters {
                 base_color: [0.17, 0.38, 0.71, 1.0],
                 base_metalness: 1.0,
@@ -117,6 +149,12 @@ fn run_layered_probe(bound: bool, textured: bool, controls: bool, shared_catalog
             [0.0; 3],
         )
         .unwrap();
+        if parameter_blend {
+            top.parameters.emission_color = [1.0, 0.0, 0.0, 1.0];
+            top.parameters.emission_luminance = 1.0;
+            bottom.parameters.emission_color = [0.0, 1.0, 0.0, 1.0];
+            bottom.parameters.emission_luminance = 4.0;
+        }
         let resolver = |s, h| {
             if s == schema {
                 match h {
@@ -146,7 +184,12 @@ fn run_layered_probe(bound: bool, textured: bool, controls: bool, shared_catalog
             } else {
                 program.clone()
             };
-            let layout = Arc::new(DirectionalParameterLayout::compile(&catalog_program).unwrap());
+            let layout = Arc::new(if parameter_blend {
+                DirectionalParameterLayout::compile_with_blend_schemas(&catalog_program, &[schema])
+                    .unwrap()
+            } else {
+                DirectionalParameterLayout::compile(&catalog_program).unwrap()
+            });
             if shared_catalog {
                 use prism_render_architecture::shader_package::ExecutionFamily;
                 use prism_render_material::{BuiltinProgram, ChannelMask, ShadingPlan};
@@ -325,11 +368,36 @@ fn run_layered_probe(bound: bool, textured: bool, controls: bool, shared_catalog
             }
             fn parameter_blend(
                 &self,
-                _: &prism_render_material::OpticalProgram,
-                _: prism_render_material::OpticalNodeId,
-                _: &LayeredShadingContext,
+                program: &prism_render_material::OpticalProgram,
+                node: prism_render_material::OpticalNodeId,
+                _: Option<&DirectionalParameterBlock>,
+                context: &LayeredShadingContext,
             ) -> Option<LayeredTerminal> {
-                None
+                let (raw, variance) =
+                    parameter_blend_oracle::resolve(program, node, None, &|schema, hash| {
+                        let sampled = self.terminal(schema, hash, context)?;
+                        let mut raw = *self.0.get(hash.checked_sub(1)? as usize)?;
+                        raw.parameters.base_color[..3].copy_from_slice(&sampled.surface.base_color);
+                        raw.normal = sampled.normal;
+                        let n = sampled.normal;
+                        let t = sampled.tangent;
+                        let dot = (0..3).map(|i| n[i] * t[i]).sum::<f32>();
+                        let projected: [f32; 3] = core::array::from_fn(|i| t[i] - n[i] * dot);
+                        let length = projected.iter().map(|v| v * v).sum::<f32>().sqrt();
+                        if length <= 1e-6 {
+                            return None;
+                        }
+                        raw.tangent = projected.map(|v| v / length);
+                        Some((raw, sampled.surface.normal_variance))
+                    })?;
+                let mut surface = surface_sample_from_parameters(&raw.parameters);
+                surface.normal_variance = variance;
+                Some(LayeredTerminal {
+                    surface,
+                    normal: raw.normal,
+                    tangent: raw.tangent,
+                    beam_transmittance: raw.beam_transmittance,
+                })
             }
         }
         let cpu = CompiledLayeredResponse::compile(reference_program).unwrap();

@@ -13,7 +13,7 @@ use prism_render_material::{
     directional_parameters::{
         DirectionalInputValue, DirectionalParameterBlock, DirectionalParameterLayout,
     },
-    ClosureSchemaId, OpticalGraph, OpticalGraphBuilder, OpticalNodeId, OpticalProgram,
+    ClosureSchemaId, OpticalGraphBuilder, OpticalNodeId, OpticalProgram,
 };
 use prism_render_shading::{
     layered::{
@@ -23,6 +23,9 @@ use prism_render_shading::{
     response_output::ResponseOutput,
     DirectLightSample, LobeSampleBudget, ShadingFrame, ShadingQuality, SurfaceSample,
 };
+
+#[path = "../text/integration/layered_blend_allocation.rs"]
+mod parameter_blend_allocation;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AllocationCounts {

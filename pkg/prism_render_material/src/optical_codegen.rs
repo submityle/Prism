@@ -16,6 +16,7 @@ struct RegisteredLayerSample {
     frame: RegisteredFrame,
     coverage: f32,
     valid: bool,
+    parameters: RegisteredParameters,
 }
 struct RegisteredOpticalResponse {
     reflectance: vec3<f32>,

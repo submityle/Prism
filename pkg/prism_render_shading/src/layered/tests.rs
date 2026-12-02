@@ -24,6 +24,7 @@ impl LayeredSurfaceProvider for Provider {
         &self,
         _: &OpticalProgram,
         _: OpticalNodeId,
+        _: Option<&DirectionalParameterBlock>,
         _: &LayeredShadingContext,
     ) -> Option<LayeredTerminal> {
         None
@@ -881,6 +882,7 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
             &self,
             _: &OpticalProgram,
             _: OpticalNodeId,
+            _: Option<&DirectionalParameterBlock>,
             _: &LayeredShadingContext,
         ) -> Option<LayeredTerminal> {
             None

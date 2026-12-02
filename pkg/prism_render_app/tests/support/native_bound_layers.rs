@@ -8,6 +8,60 @@ use prism_render_shading::layered::{
     CompiledLayeredResponse, LayeredShadingContext, LayeredSurfaceProvider, LayeredTerminal,
 };
 
+mod parameter_blend_oracle {
+    include!("../../text/unit/parameter_blend_oracle.rs");
+}
+
+fn parameter_blend_asset(swapped: bool) -> (MaterialArtifact, [DirectionalOpticalTerminal; 3]) {
+    let (mut artifact, mut terminals) = layered_asset(swapped);
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(71);
+    let a = b.surface_with_content_hash(schema, 1).unwrap();
+    let metal = b.surface_with_content_hash(schema, 2).unwrap();
+    let z = b.surface_with_content_hash(schema, 3).unwrap();
+    let w = b.scalar(0.25).unwrap();
+    let (top, second) = if swapped { (a, z) } else { (z, a) };
+    let mixed = b.parameter_blend(top, second, w).unwrap();
+    let interface = b.interface(1.0, 1.3).unwrap();
+    let medium = b.medium([0.05, 0.3, 0.1], 0.4).unwrap();
+    let layer = b.layer(mixed, metal, interface, medium).unwrap();
+    let mask = b.coverage_mask(1.0).unwrap();
+    let root = b.coverage(layer, mask).unwrap();
+    let program = b.finish(root, Default::default()).unwrap();
+    artifact.procedural_graph.as_mut().unwrap().optical_graph =
+        Some(OpticalGraph::new(program.nodes().to_vec(), program.root()).unwrap());
+    terminals[0].parameters.emission_color = [1.0, 0.0, 0.0, 1.0];
+    terminals[0].parameters.emission_luminance = 1.0;
+    terminals[2].parameters.emission_color = [0.0, 0.0, 1.0, 1.0];
+    terminals[2].parameters.emission_luminance = 3.0;
+    (artifact, terminals)
+}
+
+struct OpenPbrAssetResolver([DirectionalOpticalTerminal; 3]);
+impl prism_render_material::directional_codegen::DirectionalOpticalResolver
+    for OpenPbrAssetResolver
+{
+    fn terminal(&self, schema: ClosureSchemaId, hash: u64) -> Option<DirectionalOpticalTerminal> {
+        if schema != ClosureSchemaId::new(71) {
+            return None;
+        }
+        self.0.get(hash.checked_sub(1)? as usize).copied()
+    }
+    fn parameter_blend(
+        &self,
+        _: &OpticalProgram,
+        _: OpticalNodeId,
+    ) -> Option<DirectionalOpticalTerminal> {
+        None
+    }
+    fn parameter_blend_schema(
+        &self,
+        schema: ClosureSchemaId,
+    ) -> Option<prism_render_material::directional_codegen::DirectionalParameterBlendSchema> {
+        (schema==ClosureSchemaId::new(71)).then_some(prism_render_material::directional_codegen::DirectionalParameterBlendSchema::OpenPbrSurface)
+    }
+}
+
 fn layered_asset(swapped: bool) -> (MaterialArtifact, [DirectionalOpticalTerminal; 3]) {
     let document = parse_materialx(r#"<materialx><nodegraph name="surface"><open_pbr_surface name="surface"/></nodegraph></materialx>"#).unwrap();
     let mut artifact = MaterialArtifact::build(
@@ -146,12 +200,30 @@ impl LayeredSurfaceProvider for AssetProvider<'_> {
     }
     fn parameter_blend(
         &self,
-        _: &OpticalProgram,
-        _: OpticalNodeId,
-        _: Option<&DirectionalParameterBlock>,
+        program: &OpticalProgram,
+        node: OpticalNodeId,
+        inputs: Option<&DirectionalParameterBlock>,
         _: &LayeredShadingContext,
     ) -> Option<LayeredTerminal> {
-        None
+        let block = inputs.unwrap_or(self.block);
+        let (terminal, variance) = parameter_blend_oracle::resolve(
+            program,
+            node,
+            Some(block),
+            &|schema, hash| {
+                let index=block.layout().slots().iter().position(|slot|program.nodes().iter().any(|n|
+                n.id==slot.node && matches!(n.op,OpticalOp::SurfaceClosure {schema:s,content_hash:h} if s==schema && h==hash)))?;
+                Some((block.terminals()[index], 0.0))
+            },
+        )?;
+        let mut surface = surface_sample_from_parameters(&terminal.parameters);
+        surface.normal_variance = variance;
+        Some(LayeredTerminal {
+            surface,
+            normal: terminal.normal,
+            tangent: terminal.tangent,
+            beam_transmittance: terminal.beam_transmittance,
+        })
     }
 }
 
@@ -283,6 +355,15 @@ fn edit_response(
 
 #[test]
 fn native_main_world_bound_directional_asset_updates_and_pins_inflight_bytes() {
+    run_bound_directional_asset(false);
+}
+
+#[test]
+fn native_main_world_runtime_parameter_blend_updates_fields_before_lighting() {
+    run_bound_directional_asset(true);
+}
+
+fn run_bound_directional_asset(parameter_blend: bool) {
     let mut order_baselines = Vec::new();
     for swapped in [false, true] {
         let Some((gate, instance)) = require_adapter() else {
@@ -318,16 +399,16 @@ fn native_main_world_bound_directional_asset_updates_and_pins_inflight_bytes() {
             );
             render.world.insert_resource(observable);
         }
-        let (artifact, terminals) = layered_asset(swapped);
+        let (artifact, terminals) = if parameter_blend {
+            parameter_blend_asset(swapped)
+        } else {
+            layered_asset(swapped)
+        };
         let response = artifact
             .compile_runtime_response_with_bound_directional_resolver(
                 SceneMaterialHandle::new(1, 1),
                 1,
-                &|schema: ClosureSchemaId, hash: u64| {
-                    (schema == ClosureSchemaId::new(71))
-                        .then(|| terminals.get(hash.checked_sub(1)? as usize).copied())
-                        .flatten()
-                },
+                &OpenPbrAssetResolver(terminals),
             )
             .unwrap();
         let tables = table_for_response(&response);

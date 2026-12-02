@@ -55,6 +55,16 @@ pub struct DirectionalParameterLayout {
 
 impl DirectionalParameterLayout {
     pub fn compile(program: &OpticalProgram) -> Result<Self, OpticalCodegenError> {
+        Self::compile_with_blend_schemas(program, &[])
+    }
+    /// Each listed schema explicitly declares the dense OpenPBR interpolation
+    /// contract. Other/custom laws require their own trusted lowering policy.
+    /// Computed blends allocate no independent editable terminal span.
+    pub fn compile_with_blend_schemas(
+        program: &OpticalProgram,
+        schemas: &[crate::ClosureSchemaId],
+    ) -> Result<Self, OpticalCodegenError> {
+        use alloc::collections::BTreeMap;
         let surface_words =
             SurfaceParameterBlock::from_full(&Default::default(), DIRECTIONAL_PARAMETER_LOBES)
                 .pack()
@@ -62,17 +72,28 @@ impl DirectionalParameterLayout {
         let mut words = DIRECTIONAL_PARAMETER_HEADER_WORDS as u32;
         let mut slots = Vec::new();
         let mut inputs = Vec::new();
+        let mut node_schemas = BTreeMap::new();
         for node in program.nodes() {
-            if matches!(node.op, OpticalOp::ParameterBlend { .. }) {
-                return Err(OpticalCodegenError::UnsupportedOperation {
-                    node: node.id,
-                    operation: "runtime ParameterBlend",
-                });
+            match node.op {
+                OpticalOp::SurfaceClosure { schema, .. } => {
+                    node_schemas.insert(node.id, schema);
+                }
+                OpticalOp::ParameterBlend { a, b, .. } => {
+                    let schema = node_schemas
+                        .get(&a)
+                        .copied()
+                        .ok_or(OpticalCodegenError::InvalidTerminalPayload)?;
+                    if node_schemas.get(&b) != Some(&schema) || !schemas.contains(&schema) {
+                        return Err(OpticalCodegenError::UnsupportedOperation {
+                            node: node.id,
+                            operation: "runtime ParameterBlend",
+                        });
+                    }
+                    node_schemas.insert(node.id, schema);
+                }
+                _ => {}
             }
-            if matches!(
-                node.op,
-                OpticalOp::SurfaceClosure { .. } | OpticalOp::ParameterBlend { .. }
-            ) {
+            if matches!(node.op, OpticalOp::SurfaceClosure { .. }) {
                 slots.push(DirectionalParameterSlot {
                     node: node.id,
                     offset_words: words,
@@ -181,12 +202,7 @@ fn bound_topology_words(program: &OpticalProgram) -> Result<Vec<u32>, OpticalCod
             OpticalOp::Coverage { surface, mask } => (7, &[*surface, *mask]),
             OpticalOp::ColorConstant { .. } => (8, &[]),
             OpticalOp::NormalConstant { .. } => (9, &[]),
-            OpticalOp::ParameterBlend { .. } => {
-                return Err(OpticalCodegenError::UnsupportedOperation {
-                    node: node.id,
-                    operation: "runtime ParameterBlend",
-                })
-            }
+            OpticalOp::ParameterBlend { a, b, weight } => (10, &[*a, *b, *weight]),
         };
         words.push(tag);
         for id in refs {

@@ -303,6 +303,7 @@ struct RegisteredLayerSample {
     frame: RegisteredFrame,
     coverage: f32,
     valid: bool,
+    parameters: RegisteredParameters,
 };
 fn prism_optical_finite(value: f32) -> bool {
     return ((bitcast<u32>(value) >> 23u) & 255u) != 255u;
@@ -751,6 +752,9 @@ fn prism_layer_surface(parameters: PrismSurfaceParameters, frame: RegisteredFram
     let f=ShadingFrame(frame.normal,frame.view,frame.tangent,frame.bitangent);
     return native_registered_surface(parameters,sampled_material_defaults(parameters),f);
 }
+fn prism_layer_registered_parameters(parameters: PrismSurfaceParameters) -> RegisteredParameters {
+    return native_registered_parameters(parameters);
+}
 fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,geometry:RegisteredGeometry,custom:RegisteredCustomData,start:u32,count:u32) -> RegisteredLayerSample {
     var out:RegisteredLayerSample;
     let total=prism_layer_parameter_word(custom,9u);
@@ -776,6 +780,7 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,ge
     out.sample=native_registered_surface(folded,sampled,sampled_frame);
     if sampled.has_clearcoat_normal {out.sample.coat_normal=native_apply_tangent_normal(sampled.clearcoat_normal_tangent,base,base.normal);}
     out.frame=f;out.coverage=folded.geometry_opacity*sampled.base_alpha;
+    out.parameters=native_registered_parameters(folded);
     out.valid=sampled.texture_contract_valid && folded.specular_ior>0.0 && folded.index_of_refraction>0.0;
     return out;
 }

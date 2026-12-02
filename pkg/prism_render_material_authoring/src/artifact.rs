@@ -9,6 +9,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+#[cfg(test)]
+#[path = "../text/unit/runtime_parameter_blend.rs"]
+mod runtime_parameter_blend_tests;
+
 use prism_render_architecture::abi::GenerationalHandle;
 use prism_render_material::execution::MaterialExecutionError;
 use prism_render_material::{
@@ -629,12 +633,28 @@ impl MaterialArtifact {
         resolver: &impl prism_render_material::directional_codegen::DirectionalOpticalResolver,
     ) -> Result<MaterialRuntimeResponse, MaterialArtifactError> {
         use prism_render_material::{
+            directional_codegen::DirectionalParameterBlendSchema,
             directional_parameters::{DirectionalParameterBlock, DirectionalParameterLayout},
             OpticalOp,
         };
         let mut response = self.compile_runtime_response(handle, revision)?;
         if let Some(program) = response.optical_program.as_ref() {
-            let layout = std::sync::Arc::new(DirectionalParameterLayout::compile(program)?);
+            let schemas = program
+                .nodes()
+                .iter()
+                .filter_map(|node| {
+                    if let OpticalOp::SurfaceClosure { schema, .. } = node.op {
+                        (resolver.parameter_blend_schema(schema)
+                            == Some(DirectionalParameterBlendSchema::OpenPbrSurface))
+                        .then_some(schema)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let layout = std::sync::Arc::new(
+                DirectionalParameterLayout::compile_with_blend_schemas(program, &schemas)?,
+            );
             let mut terminals = Vec::with_capacity(layout.slots().len());
             for slot in layout.slots() {
                 let node = program
@@ -653,9 +673,6 @@ impl MaterialArtifact {
                             content_hash,
                         },
                     )?,
-                    OpticalOp::ParameterBlend { .. } => resolver
-                        .parameter_blend(program, node.id)
-                        .ok_or(OpticalCodegenError::ParameterBlendUnavailable { node: node.id })?,
                     _ => return Err(OpticalCodegenError::InvalidTerminalPayload.into()),
                 };
                 terminals.push(terminal);

@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.34 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.34。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -1983,3 +1983,59 @@ Inf 法线归一化可能得到 NaN，使 decal fade 不再有限。`angle_fade`
 按原有“缺失法线覆盖为 1”契约处理不可用法线，并澄清非有限位置仍 miss 的接口文档。
 局部 projection 门禁复跑 **11 passed / 0 failed**。该修正不改变有效法线或材质光学模型；
 并行工作树中的数学包迁移改动保留独立归属。
+
+## 8.36 2026-12-02 runtime ParameterBlend 与默认主帧闭环
+
+**开发完成范围**：显式声明 dense OpenPBR schema 的 bound directional `ParameterBlend`
+现在读取当前叶子/权重，独立采样后在参数域插值，再进入 BSDF；嵌套结果没有冻结的独立
+参数槽。编译消除仅供参数混合使用的叶子光照分支；CPU provider 新签名接收本次 runtime
+输入，旧签名不保留。Native/GI shader-local sample payload 携带完整 folded fields，新增
+mirror 结构测试防止 GI 保留段缺字段。细节与八维取舍见设计文档 §17.7.16。
+
+新增 CPU 门禁覆盖 schema 显式准入、两叶/嵌套布局、实例叶子/权重事务、旧快照不变、
+默认值修改不改程序、发光颜色×强度在参数混合后计算、离散 thin-wall 冲突和精确端点、
+帧退化/表示尺度，以及 prepare 恢复静态默认。参数叶子不单独准备 BSDF，嵌套结果在逐光
+积分前只准备一次。额外 allocation integration 在首个 prepare 起计数，128 轮动态/静态
+切换包含两权重、一叶子、直接光/发光/有界积分；positive control 保留，不能以空计数器通过。
+
+新 Metal fixture 覆盖两条消费路径：Native 的真实 shader 求值/readback 与 GI 的
+BVH hit→evaluator→candidate。独立纹理/normal、嵌套 payload、热更新粗糙度及发光、
+thin-wall 冲突拒绝和权重 0/1 端点均有检查。Native fixture 仍是 seeded GBuffer，GI
+仍是单位探针光；这两者本身不证明默认主帧或真实场景 GI。
+
+为验证生产入口，新增
+`native_main_world_runtime_parameter_blend_updates_fields_before_lighting`：由真正
+MaterialArtifact/bound compiler 发布两个 coat 参数混合再 Layer 金属的资产，默认
+App::update 走 extraction→prepare→visibility/queue→Surface→identity→composite。
+两种参数顺序共 14 张 8×8 输出，逐像素核对 HDR、16-word response、surface identity、
+header 和 optical span；response 绝对门限 0.003、HDR 0.004 保持。热更新检查实际提交
+pipeline IDs 与 execution version 不变；completion 未确认时新参数 COW，旧帧字节不改，
+队列明确拒绝下一提交，确认后恢复。没有手写 GPU 材质行或替换默认 recorder。
+
+本轮执行命令沿用独立 target、`CARGO_INCREMENTAL=0`、`profile.test.debug=0`、offline、
+jobs 2；GPU binary 使用 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal` 与单线程。
+
+| 范围 | 结果 |
+|---|---|
+| material `--all-targets` | **1082 passed / 0 failed**（lib 993 + integration 89） |
+| authoring `--all-targets` | **101 passed / 0 failed** |
+| shading `--lib` | **3473 passed / 0 failed / 6 ignored**，六项既有忽略未算通过 |
+| CPU allocation integration | **3 passed / 0 failed**，包含新增嵌套参数混合 |
+| Metal `directional_layered_tests` | **13 passed / 0 failed / 0 ignored** |
+| Metal `native_nonempty_lifecycle_acceptance` | **9 passed / 0 failed / 0 ignored** |
+
+失败证据保留：首次 GPU 重跑在沙盒内找不到适配器，未跳过后冒充通过；按已授权范围在
+沙盒外取得真实 Metal 后完成上表验证。更早一次 Native mutation 72 修改了非混合输入的
+bottom，却期待 thin-wall 冲突；改为实际参与混合的 upper 后复跑通过，未放宽响应门限。
+GI 早期编译失败是 retained `RegisteredLayerSample` 少新字段，已修正并增加 mirror 门禁。
+shading 全库暴露的既有非有限 decal 法线问题已由 `059905eeb1` 独立修复，见 §8.34.a。
+
+日志归档：`/private/tmp/prism-material-blend-evidence.XmHTMiR6/`；结论对应实际共享工作树，
+不宣称所有无关并行改动均已提交或通过全 workspace 验收。源码/布局与 pipeline 稳定、CPU
+零分配都不是 GPU 时间戳或 P50/P95/P99 预算通过。没有把当前单次传输层栈与 CPU 同模型
+golden 的一致性写成独立 path-traced reference parity。
+
+**仍未完成**：真实场景 GI 光照与 ray footprint/LOD、shadow/cutout/透明共享覆盖、下层折射
+方向重映射/粗糙角卷积/完整多次传输、独立 layered PT 整图、更多图片/mip/材质组合、完整
+作者工具、第二目标后端与生产性能预算。上述开发闭环只关闭 runtime OpenPBR 参数混合
+缺口，不关闭完整 L0–L3。

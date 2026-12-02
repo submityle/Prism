@@ -1,4 +1,7 @@
 use super::*;
+mod parameter_blend_oracle {
+    include!("parameter_blend_oracle.rs");
+}
 use prism_render_material::directional_codegen::{
     compile_bound_directional_response_body, compile_directional_optical_response_body,
     DirectionalOpticalTerminal,
@@ -13,31 +16,38 @@ use prism_render_shading::layered::{
 
 #[test]
 fn physical_gpu_directional_layered_response_matches_cpu_with_independent_normals() {
-    run_directional_layered_response(false, false, false, false);
+    run_directional_layered_response(false, false, false, false, false);
 }
 
 #[test]
 fn physical_gpu_bound_layers_update_without_rebuilding_the_pipeline() {
-    run_directional_layered_response(true, false, false, false);
+    run_directional_layered_response(true, false, false, false, false);
 }
 
 #[test]
 fn physical_gpu_layers_sample_independent_portable_textures_and_normal_maps() {
-    run_directional_layered_response(true, true, false, false);
+    run_directional_layered_response(true, true, false, false, false);
 }
 
 // One compiled pipeline must consume changed physical sources and reject bad
 // lanes, types, padding and versions before publishing either response or HDR.
 #[test]
 fn physical_gpu_optical_inputs_update_without_recompiling_and_reject_corruption() {
-    run_directional_layered_response(true, false, true, false);
+    run_directional_layered_response(true, false, true, false, false);
 }
 
 // Distinct authored identities must keep one link/pipeline while their real
 // GPU plan rows select a shared function and independent runtime spans.
 #[test]
 fn physical_gpu_layered_catalog_aliases_keep_one_shader_and_independent_data() {
-    run_directional_layered_response(true, false, false, true);
+    run_directional_layered_response(true, false, false, true, false);
+}
+
+// Dynamic weights and edited leaf payloads must interpolate authored fields,
+// including nonlinear source terms, after independent texture/normal sampling.
+#[test]
+fn physical_gpu_runtime_parameter_blend_uses_live_fields_textures_and_nested_payloads() {
+    run_directional_layered_response(true, true, true, false, true);
 }
 
 fn layered_catalog_alias(
@@ -61,6 +71,7 @@ fn run_directional_layered_response(
     textured: bool,
     controls: bool,
     shared_catalog: bool,
+    parameter_blend: bool,
 ) {
     let mut baselines = Vec::new();
     for (tilted, nested, swapped, density) in [
@@ -79,7 +90,19 @@ fn run_directional_layered_response(
         let medium = b
             .medium([0.1 * density, 0.3 * density, 0.7 * density], 0.5)
             .unwrap();
-        let root = if nested {
+        let mut blend_weight = None;
+        let root = if parameter_blend {
+            let w = b.scalar(0.25).unwrap();
+            blend_weight = Some(w);
+            let (a, z) = if swapped { (upper, top) } else { (top, upper) };
+            let mixed = b.parameter_blend(a, z, w).unwrap();
+            let mixed = if nested {
+                b.parameter_blend(mixed, bottom, w).unwrap()
+            } else {
+                mixed
+            };
+            b.layer(mixed, bottom, boundary, medium).unwrap()
+        } else if nested {
             let (first, second) = if swapped { (top, upper) } else { (upper, top) };
             let lower = b.layer(second, bottom, boundary, medium).unwrap();
             b.layer(first, lower, boundary, medium).unwrap()
@@ -88,8 +111,16 @@ fn run_directional_layered_response(
         };
         let mut control_nodes = None;
         let root = if controls {
-            let weight = b.scalar(0.15).unwrap();
-            let mixed = b.mix(root, bottom, weight).unwrap();
+            let weight = if let Some(w) = blend_weight {
+                w
+            } else {
+                b.scalar(0.15).unwrap()
+            };
+            let mixed = if parameter_blend {
+                root
+            } else {
+                b.mix(root, bottom, weight).unwrap()
+            };
             let mask = b.coverage_mask(0.85).unwrap();
             control_nodes = Some([
                 boundary.node_id(),
@@ -115,7 +146,7 @@ fn run_directional_layered_response(
         if tilted {
             top.normal = [0.6, 0.0, 0.8];
         }
-        let bottom = DirectionalOpticalTerminal::new(
+        let mut bottom = DirectionalOpticalTerminal::new(
             GpuSurfaceParameters {
                 base_color: [0.17, 0.38, 0.71, 1.0],
                 base_metalness: 1.0,
@@ -139,6 +170,14 @@ fn run_directional_layered_response(
         )
         .unwrap();
         upper.normal = [-0.3, 0.4, 0.8660254];
+        if parameter_blend {
+            top.parameters.emission_color = [1.0, 0.0, 0.0, 1.0];
+            top.parameters.emission_luminance = 1.0;
+            bottom.parameters.emission_color = [0.0, 1.0, 0.0, 1.0];
+            bottom.parameters.emission_luminance = 4.0;
+            upper.parameters.emission_color = [0.0, 0.0, 1.0, 1.0];
+            upper.parameters.emission_luminance = 2.0;
+        }
         let resolver = |s, h| {
             if s != schema {
                 None
@@ -151,7 +190,11 @@ fn run_directional_layered_response(
                 }
             }
         };
-        let layout = std::sync::Arc::new(DirectionalParameterLayout::compile(&program).unwrap());
+        let layout = std::sync::Arc::new(if parameter_blend {
+            DirectionalParameterLayout::compile_with_blend_schemas(&program, &[schema]).unwrap()
+        } else {
+            DirectionalParameterLayout::compile(&program).unwrap()
+        });
         let body = if bound {
             compile_bound_directional_response_body(&program, &layout).unwrap()
         } else {
@@ -230,6 +273,9 @@ fn run_directional_layered_response(
                 cases.extend([0, bad]);
             }
             cases.push(0);
+            if parameter_blend {
+                cases.extend([70, 71, 72, 73, 74]);
+            }
             cases
         } else {
             (0..if textured {
@@ -245,6 +291,21 @@ fn run_directional_layered_response(
         let mut input_baseline = None::<[f32; 16]>;
         let mut dynamic_block = None::<DirectionalParameterBlock>;
         for mutation in mutations {
+            if parameter_blend && mutation == 72 {
+                upper.parameters.thin_walled = 1.0;
+                dynamic_block = None;
+            }
+            if parameter_blend && mutation == 70 {
+                top.parameters.specular_roughness = 0.91;
+                top.parameters.emission_color = [0.7, 0.1, 0.3, 1.0];
+                top.parameters.emission_luminance = 3.0;
+                dynamic_block = None;
+            }
+            if parameter_blend && mutation == 71 {
+                bottom.parameters.specular_roughness = 0.32;
+                bottom.parameters.emission_luminance = 0.75;
+                dynamic_block = None;
+            }
             if mutation == 1 && !controls {
                 top.parameters.base_color = [0.52, 0.11, 0.34, 1.0];
                 top.parameters.specular_roughness = 0.67;
@@ -346,6 +407,8 @@ fn run_directional_layered_response(
                                 },
                             )
                             .unwrap(),
+                        73 => block.set_input(weight, Input::Scalar(0.0)).unwrap(),
+                        74 => block.set_input(weight, Input::Scalar(1.0)).unwrap(),
                         32 => block
                             .set_input(
                                 interface,
@@ -738,6 +801,7 @@ fn run_directional_layered_response(
                 .unwrap();
             let words = bytemuck::cast_slice::<u8, f32>(&words);
             if mutation >= 2
+                && !(parameter_blend && matches!(mutation, 70 | 71 | 73 | 74))
                 && !(controls && ((14..=20).contains(&mutation) || (32..=37).contains(&mutation)))
             {
                 assert!(
@@ -786,11 +850,37 @@ fn run_directional_layered_response(
                 }
                 fn parameter_blend(
                     &self,
-                    _: &prism_render_material::OpticalProgram,
-                    _: prism_render_material::OpticalNodeId,
-                    _: &LayeredShadingContext,
+                    program: &prism_render_material::OpticalProgram,
+                    node: prism_render_material::OpticalNodeId,
+                    _: Option<&DirectionalParameterBlock>,
+                    context: &LayeredShadingContext,
                 ) -> Option<LayeredTerminal> {
-                    None
+                    let (raw, variance) =
+                        parameter_blend_oracle::resolve(program, node, None, &|schema, hash| {
+                            let sampled = self.terminal(schema, hash, context)?;
+                            let mut raw = *self.0.get(hash.checked_sub(1)? as usize)?;
+                            raw.parameters.base_color[..3]
+                                .copy_from_slice(&sampled.surface.base_color);
+                            raw.normal = sampled.normal;
+                            let n = sampled.normal;
+                            let t = sampled.tangent;
+                            let dot = (0..3).map(|i| n[i] * t[i]).sum::<f32>();
+                            let projected: [f32; 3] = core::array::from_fn(|i| t[i] - n[i] * dot);
+                            let length = projected.iter().map(|v| v * v).sum::<f32>().sqrt();
+                            if length <= 1e-6 {
+                                return None;
+                            }
+                            raw.tangent = projected.map(|v| v / length);
+                            Some((raw, sampled.surface.normal_variance))
+                        })?;
+                    let mut surface = surface_sample_from_parameters(&raw.parameters);
+                    surface.normal_variance = variance;
+                    Some(LayeredTerminal {
+                        surface,
+                        normal: raw.normal,
+                        tangent: raw.tangent,
+                        beam_transmittance: raw.beam_transmittance,
+                    })
                 }
             }
             let cpu = CompiledLayeredResponse::compile(reference_program).unwrap();

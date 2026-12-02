@@ -1663,6 +1663,9 @@ fn prism_layer_parameter_word(custom: RegisteredCustomData, index: u32) -> u32 {
 fn prism_layer_surface(parameters: PrismSurfaceParameters, frame: RegisteredFrame) -> RegisteredSurface {
     return composite_registered_surface(composite_surface_sample(parameters));
 }
+fn prism_layer_registered_parameters(parameters: PrismSurfaceParameters) -> RegisteredParameters {
+    return composite_registered_parameters(parameters);
+}
 fn prism_layer_sample(parameters:PrismSurfaceParameters, frame:RegisteredFrame, geometry:RegisteredGeometry, custom:RegisteredCustomData, start:u32, count:u32) -> RegisteredLayerSample {
     let total=prism_layer_parameter_word(custom,9u);
     let sampled=composite_layer_sample(custom.header.texture_offset,parameters,geometry.uv,geometry.uv_footprint,start,count,total);
@@ -1676,7 +1679,8 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters, frame:RegisteredFrame, 
     s.normal_variance=sampled.offline_normal_variance;
     if sampled.has_clearcoat_normal {s.coat_normal=normalize_or(frame.tangent*sampled.clearcoat_normal_tangent.x+frame.bitangent*sampled.clearcoat_normal_tangent.y+frame.normal*sampled.clearcoat_normal_tangent.z,frame.normal);}
     return RegisteredLayerSample(s,f,folded.geometry_opacity*sampled.base_alpha,
-        sampled.texture_contract_valid && folded.specular_ior>0.0 && folded.index_of_refraction>0.0);
+        sampled.texture_contract_valid && folded.specular_ior>0.0 && folded.index_of_refraction>0.0,
+        composite_registered_parameters(folded));
 }
 fn composite_evaluate_native_optical(
     surface: SurfaceSample,

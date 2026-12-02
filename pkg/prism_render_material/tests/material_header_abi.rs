@@ -20,6 +20,9 @@ use std::borrow::Cow;
 use std::mem::size_of;
 use std::path::Path;
 
+#[path = "../text/integration/optical_response_abi.rs"]
+mod optical_response_abi;
+
 /// Extract `(name, type)` pairs from a `struct <name> { … }` body in WESL.
 fn wesl_fields(source: &str, struct_name: &str) -> Vec<(String, String)> {
     let marker = format!("struct {struct_name} {{");

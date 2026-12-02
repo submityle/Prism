@@ -25,6 +25,10 @@ use crate::{
 #[path = "../text/unit/layered_interface.rs"]
 mod interface_tests;
 
+#[cfg(test)]
+#[path = "../text/unit/layered_parameter_blend.rs"]
+mod parameter_blend_tests;
+
 /// A resolved terminal, after its own texture and normal-map sampling.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayeredTerminal {
@@ -62,10 +66,13 @@ pub trait LayeredSurfaceProvider {
         context: &LayeredShadingContext,
     ) -> Option<LayeredTerminal>;
 
+    /// `inputs` is the current runtime source/leaf snapshot for a bound
+    /// preparation. Resolve its fields before lighting, including nested blends.
     fn parameter_blend(
         &self,
         program: &OpticalProgram,
         node: OpticalNodeId,
+        inputs: Option<&DirectionalParameterBlock>,
         context: &LayeredShadingContext,
     ) -> Option<LayeredTerminal>;
 }
@@ -168,6 +175,21 @@ impl CompiledLayeredResponse {
         let mut indices = BTreeMap::new();
         let mut ops = Vec::new();
         let nodes: BTreeMap<_, _> = program.nodes().iter().map(|n| (n.id, &n.op)).collect();
+        // A parameter blend resolves its own authored payload. Its source
+        // leaves are not separate BSDFs unless another response edge uses them.
+        let mut active = alloc::collections::BTreeSet::new();
+        let mut pending = vec![program.root()];
+        while let Some(id) = pending.pop() {
+            if !active.insert(id) {
+                continue;
+            }
+            match nodes.get(&id).copied() {
+                Some(OpticalOp::Mix { a, b, .. }) => pending.extend([*a, *b]),
+                Some(OpticalOp::Layer { top, bottom, .. }) => pending.extend([*top, *bottom]),
+                Some(OpticalOp::Coverage { surface, .. }) => pending.push(*surface),
+                _ => {}
+            }
+        }
         // Match the parameter layout's source order, including shared sources.
         // Only compilation resolves node ids; preparation uses these dense slots.
         let mut input_nodes = Vec::new();
@@ -197,6 +219,9 @@ impl CompiledLayeredResponse {
                     .copied()
                     .ok_or(LayeredEvaluationError::MissingDependency(id))
             };
+            if !active.contains(&node.id) {
+                continue;
+            }
             let scalar = |id| match nodes.get(&id).copied() {
                 Some(
                     OpticalOp::ScalarConstant { value } | OpticalOp::CoverageConstant { value },
@@ -418,7 +443,7 @@ impl CompiledLayeredResponse {
                 }
                 Op::Parameters(node) => Some((
                     *node,
-                    provider.parameter_blend(&self.program, *node, context),
+                    provider.parameter_blend(&self.program, *node, inputs, context),
                 )),
                 _ => None,
             };

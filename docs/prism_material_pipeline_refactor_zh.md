@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧发布及逐层图片见 §17.7.12–§17.7.15，运行证据见核验文档 §8.33–§8.35。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧、逐层图片和 runtime ParameterBlend 见 §17.7.12–§17.7.16，运行证据见核验文档 §8.33–§8.36。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.15，最新严格 Metal 主帧 8/8，见核验文档 §8.35。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.16，最新严格 Metal 主帧 9/9、方向性 Native/GI 13/13，见核验文档 §8.36。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
 
 ---
 
@@ -2079,6 +2079,41 @@ execution epoch 及不变图片槽位，新图片身份替换则只使对应槽�
 这是 1×1 图片与 semantic 0/3/11 的生产切片；完整尺寸/mip/过滤/semantic 与多材质矩阵、
 透明/阴影、真实 GI、runtime ParameterBlend、完整层间传输、独立 PT 整图、作者工具、跨后端
 和性能预算继续开放。槽位稳定与避免 heap 克隆不转换成 GPU 毫秒或 P50/P95/P99 预算通过。
+
+#### 17.7.16 runtime OpenPBR 参数混合（2026-12-02）
+
+bound directional 编译现在支持 `ParameterBlend` 的运行时参数域求值。resolver 必须对相应
+schema 显式声明 `DirectionalParameterBlendSchema::OpenPbrSurface`；未声明或自定义的
+插值规律仍拒绝，不把任意 schema 误认为 OpenPBR。该更新取代前述历史增量中对 runtime
+ParameterBlend 的拒绝状态；静态 resolver 仍服务不可变参数包，不参与 bound blend 求值。
+
+布局只为真实 surface 叶子分配可编辑槽，混合结果没有可独立编辑的冻结副本。拓扑有序展开，
+权重来自同一 version 3 optical span；嵌套混合在独立纹理/法线采样后、BSDF 准备前执行。
+53 个 schema 字段由单源字段表生成插值，发光颜色与强度分别插值后才计算发光；coverage
+使用混合后 opacity 与 base alpha 的乘积，不能混合已完成的 lighting response。法线/切线在
+共同空间归一，normal variance、coat frame 和 beam 一起传递。内部混合要求 thin-wall 离散
+状态相同，精确端点保留所选 surface；退化帧、坏权重或未知规律显式失败。
+
+CPU provider 取得本次 `prepare_with_inputs` 的实际输入快照，静态 `prepare` 则恢复作者默认。
+编译期区分参数依赖与光照依赖，只有真正被光照消费的终端才分配准备槽/展开逐光求值；
+参数叶子不额外准备独立 BSDF。无新增 storage binding、全屏附件或像素图解释器；现有 ABI9
+与参数块 version 3 保持，之前不支持的拓扑得到自己的布局/源码身份。shader-local
+`RegisteredLayerSample` 新增完整 sampled parameter payload，Native/GI mirror 有结构门禁。
+
+Metal 已验证 Native/GI 动态叶子、权重、独立纹理/normal、嵌套混合和离散端点；默认主帧
+新用例由 MaterialArtifact 发布，覆盖两种参数输入顺序、14 张逐像素输出、同 pipeline 数值
+更新及旧帧 COW/完成证明，未 seed GBuffer。主帧 **9/9**，方向性 GPU **13/13**，额外的
+CPU 嵌套混合分配计数纳入 **3/3** 门禁。证据与失败修复记录见核验文档 §8.36。
+
+八维取舍：性能通过消除参数叶子的独立光照工作和复用静态源码改善，CPU 嵌套 prepare/
+求值的零分配已有计数，GPU 毫秒预算未签发；效果保证参数先混合及独立采样，仍保留现有
+单次层间传输近似；易用性沿用层字段与实例事务；维护性由单源字段表生成；扩展性通过显式
+schema policy 防止误解自定义规律；迭代性保持参数和程序身份分离，未保留旧 provider 签名；
+健壮性验证热更新、坏输入和静态恢复；安全性复用 owner/span/纹理分区检查且不新增 unsafe。
+
+继续开放：真实场景 GI 光源、ray footprint/LOD、共享 shadow/cutout/透明 coverage、完整
+折射方向重映射/粗糙角卷积/多次传输、独立 layered PT 整图、完整图片与材质矩阵、作者工具、
+第二后端和 P50/P95/P99 生产预算。参数混合闭环不代表完整 Substrate 或 AAA 生产交付。
 
 ### 17.8 核心分层之后的次时代升级路线
 
