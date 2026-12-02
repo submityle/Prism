@@ -1,10 +1,10 @@
 # Native Masked 材质细页反馈自启动
 
-状态（2026-12-03）：先提交有界 stream owner 与轮转准入基础；默认主帧接线及其验证在共享工作树推进，不能把本基础提交视为整个自启动缺口关闭。
+状态（2026-12-03）：有界 stream owner、轮转准入、缓存和默认主帧接线已实现；本接线提交依赖 `fed7719acf` 的 UV footprint 内核。它关闭所测 Native Masked 细页需求自启动切片，不代表 GI 续追踪、完整覆盖或 L0–L3 已完成。
 
 缓存策略增量：既有两槽 compute cache 先填满再淘汰，并只在已空闲的槽中替换最久未使用者。一个 stream 轮转后再做材质/图片换代时，固定替换第零槽会留下永远匹配不到的旧槽，并在每帧重建 bind group；新增回归同时覆盖轮转、publication 更新和两个槽仍在飞行时的背压。缓存和异步 readback 上限仍为二，没有以扩容或覆盖未完成 owner 消除问题。
 
-工作树证据：严格 Metal 的五项 Masked 默认主帧测试最终 **5/0**，包括两种图像版本各连续八帧的 `allocations` 不增加、`reuses/completed` 增加及原逐像素误差要求。最终默认主帧全 target **25/0**，VT feedback（包含新增缓存回归）**33/0**，stream/准入/程序身份 **4/0**，frame/view graph **18/0**。日志目录为 `/private/tmp/prism-masked-demand-evidence.T4Xzpp`。这是共享工作树证据，主帧接线提交与第二后端仍开放。
+工作树证据：严格 Metal 的五项 Masked 默认主帧测试最终 **5/0**，包括两种图像版本各连续八帧的 `allocations` 不增加、`reuses/completed` 增加及原逐像素误差要求。接线重编后默认主帧全 target **25/0**，VT feedback（包含新增缓存回归）**33/0**，stream/准入/程序身份 **4/0**，frame/view graph **18/0**，producer **15/0**，draw 筛选 **7/0**。初轮日志为 `/private/tmp/prism-masked-demand-evidence.T4Xzpp`，接线重编日志为 `/private/tmp/prism-masked-wiring-evidence.nIp2rL`。验证对应共享工作树，干净 HEAD、完整材质矩阵和第二后端仍须单独验收。
 
 ## 问题与生产路径
 

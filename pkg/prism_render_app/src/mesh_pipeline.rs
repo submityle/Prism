@@ -10,8 +10,8 @@
 //! reused.
 
 use prism_render_architecture::shader_package::{
-    DeviceFingerprint, ExecutionFamily, ModuleId, PermutationIndex, PermutationSpace,
-    PersistedPsoCache,
+    ArtifactDigest, DeviceFingerprint, ExecutionFamily, ModuleId, ModuleIdentity, ModuleInterner,
+    PermutationIndex, PermutationSpace, PersistedPsoCache, ShaderPackageId,
 };
 use prism_render_driver::{
     PrimitiveTopology, RenderDevice, RenderPipelineDescriptor, RenderPipelineId, TextureFormat,
@@ -25,6 +25,10 @@ use crate::pipeline_cache::{
     PipelineKeyMappingError, PipelineResolution, PipelineState,
 };
 use crate::pipeline_pass::PassDescriptor;
+
+#[cfg(test)]
+#[path = "mesh_pipeline/masked_feedback_tests.rs"]
+mod masked_feedback_tests;
 
 /// The variant part of a mesh pipeline key: everything but the vertex layout.
 ///
@@ -142,6 +146,7 @@ pub struct MeshPipelineSpecializer {
     cache: PipelineCache,
     key_index: HashMap<MeshSpecializationId, PipelineKey>,
     module_spaces: BTreeMap<ModuleId, (PermutationSpace, Option<PermutationIndex>)>,
+    renderer_modules: ModuleInterner,
 }
 
 /// Supplies the pipeline descriptor for a mesh variant.
@@ -151,6 +156,22 @@ pub struct MeshPipelineSpecializer {
 /// seam. A real renderer implements it with its mesh/PBR pipelines; a test
 /// implements it with a canned descriptor.
 pub trait MeshPipelineProvider {
+    /// Optional pre-discard demand recipe. Ordinary surface draws retain their
+    /// existing two-group layout; only admitted masked items use group 2.
+    fn masked_feedback_layout(&self) -> Option<prism_render_driver::BindGroupLayoutId> {
+        None
+    }
+    fn masked_feedback_identity(&self) -> Option<&ModuleIdentity> {
+        None
+    }
+    fn masked_feedback_descriptor(
+        &self,
+        _variant: &MeshPipelineKey,
+        _transformed: bool,
+        _secondary: bool,
+    ) -> Option<RenderPipelineDescriptor> {
+        None
+    }
     /// The pipeline descriptor for `variant`.
     ///
     /// The descriptor's *vertex stage* is not the provider's to decide: the
@@ -164,6 +185,29 @@ pub trait MeshPipelineProvider {
     /// 13, 14 and 15 (three `vec4<f32>` rows, stride 48). Providers that do
     /// not implement this contract reject transform-bound draws explicitly.
     fn transformed_descriptor(
+        &self,
+        _variant: &MeshPipelineKey,
+    ) -> Option<RenderPipelineDescriptor> {
+        None
+    }
+
+    /// Whether the provider consumes the canonical surface UV1 location. The
+    /// queue uses this to install the explicit UV0 alias for meshes without an
+    /// authored second UV set.
+    fn uses_surface_uv1_fallback(&self) -> bool {
+        false
+    }
+
+    /// Optional second raster recipe for a producer whose fragment outputs
+    /// exceed the device's per-pass color-attachment budget. The queue keeps
+    /// the primary and secondary PSOs paired by the primary pipeline id, and
+    /// the frame graph records the same geometry twice with disjoint targets.
+    fn secondary_descriptor(&self, _variant: &MeshPipelineKey) -> Option<RenderPipelineDescriptor> {
+        None
+    }
+
+    /// Transformed variant of [`Self::secondary_descriptor`].
+    fn transformed_secondary_descriptor(
         &self,
         _variant: &MeshPipelineKey,
     ) -> Option<RenderPipelineDescriptor> {
@@ -194,6 +238,7 @@ impl MeshPipelineSpecializer {
             cache: PipelineCache::new(),
             key_index: HashMap::new(),
             module_spaces: BTreeMap::new(),
+            renderer_modules: ModuleInterner::default(),
         }
     }
 
@@ -207,6 +252,7 @@ impl MeshPipelineSpecializer {
             cache: PipelineCache::with_worker(device),
             key_index: HashMap::new(),
             module_spaces: BTreeMap::new(),
+            renderer_modules: ModuleInterner::default(),
         }
     }
 
@@ -217,6 +263,7 @@ impl MeshPipelineSpecializer {
             cache: PipelineCache::with_compiler(compiler),
             key_index: HashMap::new(),
             module_spaces: BTreeMap::new(),
+            renderer_modules: ModuleInterner::default(),
         }
     }
 
@@ -450,6 +497,76 @@ impl MeshPipelineSpecializer {
         self.specialize_with(device, variant, layout, |variant| {
             provider.descriptor(variant)
         })
+    }
+
+    /// Specializes an explicit renderer-owned surface recipe while preserving
+    /// the input material selection. Shader entry points and binding ABI are
+    /// program identity, never disguised as fixed-function state differences.
+    pub(crate) fn specialize_masked_surface<D: RenderDevice, F>(
+        &mut self,
+        device: &D,
+        pass: Option<&PassDescriptor>,
+        variant: MeshPipelineKey,
+        layout: &[VertexBufferLayout],
+        recipe: &ModuleIdentity,
+        build: F,
+    ) -> Result<PipelineResolution, PipelineKeyMappingError>
+    where
+        F: Fn(&MeshPipelineKey) -> RenderPipelineDescriptor,
+    {
+        self.assert_valid_variant(&variant);
+        if let Some(pass) = pass {
+            if pass.response_module_id != variant.response_module_id
+                || pass.execution_family != variant.execution_family
+                || pass.permutation_index != variant.permutation_index
+            {
+                return Err(PipelineKeyMappingError::FrozenPassProvenanceMismatch {
+                    module_id: pass.response_module_id,
+                });
+            }
+            // Validate/register the original frozen identity BEFORE deriving
+            // the host producer. It remains the authorizing selection, rather
+            // than an unchecked substitution of its package/module fields.
+            let descriptor = with_mesh_layout(build(&variant), layout);
+            let parent = FeaturePipelineIdentity::from_pass_descriptor(
+                pass,
+                PipelineState::from_descriptor(&descriptor),
+            )?;
+            self.cache.register_feature_identity(&parent)?;
+        }
+        // This producer has one declared permutation. Material response
+        // permutations execute later in composite and must not duplicate the
+        // same raster PSO or manufacture a fallback for this fixed recipe.
+        let space = PermutationSpace::try_new([]).expect("single surface permutation");
+        let mut identity = recipe.clone();
+        // Package handles are process-local interned indices. Canonical cold
+        // identity uses names/digests, never Debug(ModuleId/ShaderPackageId).
+        let mut provenance = Vec::from(&b"prism.renderer.surface.recipe.v1"[..]);
+        let mut section = |bytes: &[u8]| {
+            provenance.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            provenance.extend_from_slice(bytes);
+        };
+        section(recipe.package.as_str().as_bytes());
+        section(&recipe.digest.0);
+        section(recipe.entry_point.as_bytes());
+        section(&recipe.binding_layout_digest);
+        let digest = ArtifactDigest::from_bytes(&provenance);
+        identity.package =
+            ShaderPackageId::new(format!("prism.surface.masked-demand/{:02x?}", digest.0));
+        let module = self
+            .renderer_modules
+            .intern(identity.clone(), space.clone(), None)
+            .expect("stable renderer recipe declaration");
+        self.register_response_module(module, space, None);
+        self.cache
+            .register_module_package(module, identity.package)?;
+        let child = MeshPipelineKey {
+            response_module_id: module,
+            permutation_index: PermutationIndex::ZERO,
+            fallback_permutation: None,
+            ..variant
+        };
+        Ok(self.specialize_with(device, child, layout, |_| build(&variant)))
     }
 
     /// Specializes one frozen pass and registers its exact package identity in

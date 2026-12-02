@@ -8,7 +8,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     mem::{offset_of, size_of},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
 };
 
 use prism_ecs::prelude::{Res, ResMut, Resource, World};
@@ -26,10 +29,12 @@ use prism_render_material::{
     MaterialSamplerPolicy, MaterialVtSourceDescriptor, NO_VIRTUAL_TEXTURE, PORTABLE_TEXTURE_ATLAS,
 };
 
+use super::masked_feedback::{MaskedFeedbackBatch, SAMPLES_PER_DRAW, SAMPLE_WORDS, STREAM_BYTES};
 use super::{
     NativeMaterialVt, NativeVtFeedbackOrigin, NativeVtScheduler, NativeVtSources,
     MAX_NATIVE_VT_FEEDBACK,
 };
+type MaskedInput<D> = Option<(Arc<MaskedFeedbackBatch<D>>, u32)>;
 use crate::{
     display_transform_gpu::OffscreenFrameOutput,
     material::{MaterialBufferSnapshot, MaterialParameterBuffers, RenderMaterials},
@@ -148,6 +153,10 @@ pub struct NativeVtFeedbackStatus {
     pub allocations: u64,
     /// Idle cached batches reused without GPU resource allocation.
     pub reuses: u64,
+    /// Replacements caused by changed physical material snapshot bindings.
+    pub material_binding_changes: u64,
+    /// Replacements caused by a different pre-discard stream allocation.
+    pub masked_binding_changes: u64,
     /// Number of currently retained readback tickets, always at most two.
     pub pending: usize,
     /// None until attempted; false explicitly identifies an unsupported RHI.
@@ -204,6 +213,7 @@ impl<D: RenderDevice + Send + Sync + 'static> Resource for NativeVtFeedbackState
 pub(crate) fn init_feedback<D: RenderDevice + Send + Sync + 'static>(world: &mut World) {
     world.init_resource::<NativeVtFeedbackState<D>>();
     world.init_resource::<NativeVtFeedbackStatus>();
+    world.init_resource::<super::masked_feedback::MaskedFeedbackPool<D>>();
 }
 
 /// Each ticket is polled once per extraction; completion does not require a
@@ -423,7 +433,7 @@ pub(crate) fn capture_feedback<I>(
     };
     // Desired targets can include a window whose acquisition was skipped.
     // Require the actual output's submission evidence before reading its GBuffer.
-    let views: Vec<RenderTarget> = targets
+    let submitted_views: Vec<_> = targets
         .iter(runtime)
         .filter(|(key, _)| {
             queues.get(key.camera).is_some()
@@ -446,20 +456,49 @@ pub(crate) fn capture_feedback<I>(
                     }
                 }
         })
-        .map(|(_, target)| *target)
+        .map(|(key, target)| (key.camera, *target))
         .collect();
-    if views.is_empty() {
+    if submitted_views.is_empty() {
         status.last_skip = Some("no camera target has a current output submission receipt");
         return;
     }
+    let mut views = Vec::new();
+    let mut masked = Vec::<MaskedInput<I::Device>>::new();
+    let mut extents = Vec::new();
+    for (camera, target) in submitted_views {
+        views.push(target);
+        masked.push(None);
+        extents.push([target.viewport().width, target.viewport().height]);
+        // A separate logical input per selected draw preserves demand even
+        // behind a visible background or another cold masked material.
+        let queues = &queues.get(camera).expect("submitted camera queue").queues;
+        for (index, _) in queues.phase(crate::RenderPhase::Opaque).iter().enumerate() {
+            for binding in queues.dynamic_bind_groups(crate::RenderPhase::Opaque, index) {
+                if binding.index != 2 {
+                    continue;
+                }
+                for owner in &binding.external_owners {
+                    let Ok(stream) = owner.clone().downcast::<MaskedFeedbackBatch<I::Device>>()
+                    else {
+                        continue;
+                    };
+                    if stream.frame() != frame
+                        || stream.generation != generation
+                        || !Arc::ptr_eq(&stream.device, &device)
+                    {
+                        continue;
+                    }
+                    let Some(draw) = stream.draw_index(binding.bind_group) else {
+                        continue;
+                    };
+                    views.push(target);
+                    masked.push(Some((stream, (draw * SAMPLES_PER_DRAW) as u32)));
+                    extents.push([SAMPLES_PER_DRAW as u32, 1]);
+                }
+            }
+        }
+    }
     let (max_rows, tap_budget) = capture_shape(&materials);
-    let extents: Vec<_> = views
-        .iter()
-        .map(|target| {
-            let viewport = target.viewport();
-            [viewport.width, viewport.height]
-        })
-        .collect();
     let sampling = plan_samples_with_tap_budget(&extents, max_rows, frame, tap_budget);
     let records = sampling
         .iter()
@@ -487,7 +526,15 @@ pub(crate) fn capture_feedback<I>(
             }
         }
     }
-    let key = BatchKey::new(&snapshot, &views, &sampling);
+    let mut key = BatchKey::new(&snapshot, &views, &sampling);
+    key.masked = masked
+        .iter()
+        .map(|input| {
+            input
+                .as_ref()
+                .map(|(batch, offset)| (batch.stream, *offset))
+        })
+        .collect();
     let batch = match batch_slot(&state.batches, &key) {
         BatchSlot::Reuse(slot) => {
             status.reuses = status.reuses.saturating_add(1);
@@ -498,13 +545,22 @@ pub(crate) fn capture_feedback<I>(
             return;
         }
         decision => {
+            if let BatchSlot::Replace(slot) = decision {
+                let previous = &state.batches[slot].key;
+                status.material_binding_changes += u64::from(
+                    previous.headers != key.headers
+                        || previous.rows != key.rows
+                        || previous.parameters != key.parameters,
+                );
+                status.masked_binding_changes += u64::from(previous.masked != key.masked);
+            }
             let pipeline = state
                 .pipeline
                 .as_ref()
                 .expect("feedback pipeline admitted")
                 .clone();
             let batch = match catch_unwind(AssertUnwindSafe(|| {
-                Batch::new(pipeline, snapshot, key, &views, &sampling, records)
+                Batch::new_mixed(pipeline, snapshot, key, &views, &sampling, records, &masked)
             })) {
                 Ok(batch) => Arc::new(batch),
                 Err(_) => {
@@ -846,6 +902,7 @@ fn feedback_shader() -> String {
             offset_of!(GpuMaterialTexture, sampler_anisotropy) / 4,
         ),
         ("$RECORDS_PER_LANE", RECORDS_PER_LANE),
+        ("$MASKED_SAMPLE_WORDS", SAMPLE_WORDS),
     ];
     // Raster, sampling and demand use the exact same footprint implementation.
     let mut source = String::from(MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE);
@@ -863,8 +920,8 @@ fn validate_limits(
     extents: &[[u32; 2]],
 ) -> Result<(), &'static str> {
     let limits = &device.capabilities().limits;
-    if limits.max_storage_buffers_per_shader_stage < 4
-        || limits.max_bindings_per_bind_group < 9
+    if limits.max_storage_buffers_per_shader_stage < 5
+        || limits.max_bindings_per_bind_group < 10
         || limits.max_compute_invocations_per_workgroup < WORKGROUP
         || limits.max_compute_workgroups_per_dimension
             < (MAX_NATIVE_VT_FEEDBACK as u32).div_ceil(WORKGROUP)
@@ -948,6 +1005,7 @@ impl<D: RenderDevice> Pipeline<D> {
                     buffer(6, rhi::BufferBindingType::Storage { read_only: true }, None),
                     texture(7, rhi::TextureSampleType::Float),
                     texture(8, rhi::TextureSampleType::Uint),
+                    buffer(9, rhi::BufferBindingType::Storage { read_only: true }, None),
                 ],
             });
         owner.layout = Some(layout);
@@ -1001,9 +1059,11 @@ struct BatchKey {
     headers: rhi::BufferId,
     rows: rhi::BufferId,
     parameters: rhi::BufferId,
-    // Full target identity includes A gradients and C certification.
+    // The full target identity includes both A gradients and C certification,
+    // their texture/view IDs and formats. Creator/generation is the pipeline's.
     views: Vec<RenderTarget>,
     sampling: Vec<(usize, u32, u32, u32, u32, u32)>,
+    masked: Vec<Option<(rhi::BufferId, u32)>>,
 }
 impl BatchKey {
     fn new(
@@ -1015,6 +1075,7 @@ impl BatchKey {
             headers: snapshot.headers(),
             rows: snapshot.textures(),
             parameters: snapshot.parameters(),
+            masked: vec![],
             views: views.to_vec(),
             sampling: sampling
                 .iter()
@@ -1033,6 +1094,9 @@ struct Batch<D: RenderDevice> {
     groups: Vec<rhi::BindGroupId>,
     records: usize,
     last_used: AtomicU64,
+    // Idle bind-group caches must not prevent the raster pool reusing a
+    // completed stream. The consuming graph upgrades and retains these leases.
+    masked: Vec<Option<(Weak<MaskedFeedbackBatch<D>>, u32)>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1067,6 +1131,7 @@ fn batch_slot<D: RenderDevice>(batches: &[Arc<Batch<D>>], key: &BatchKey) -> Bat
 }
 
 impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
+    #[cfg(test)]
     fn new(
         pipeline: Arc<Pipeline<D>>,
         snapshot: MaterialBufferSnapshot,
@@ -1074,6 +1139,18 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
         views: &[RenderTarget],
         sampling: &[Sampling],
         records: usize,
+    ) -> Self {
+        Self::new_mixed(pipeline, snapshot, key, views, sampling, records, &[])
+    }
+
+    fn new_mixed(
+        pipeline: Arc<Pipeline<D>>,
+        snapshot: MaterialBufferSnapshot,
+        key: BatchKey,
+        views: &[RenderTarget],
+        sampling: &[Sampling],
+        records: usize,
+        masked: &[MaskedInput<D>],
     ) -> Self {
         let mut batch = Self {
             key,
@@ -1084,6 +1161,14 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
             groups: Vec::new(),
             records,
             last_used: AtomicU64::new(0),
+            masked: masked
+                .iter()
+                .map(|input| {
+                    input
+                        .as_ref()
+                        .map(|(batch, offset)| (Arc::downgrade(batch), *offset))
+                })
+                .collect(),
         };
         let device = &batch.pipeline.device;
         let output = device.create_buffer(&rhi::BufferDescriptor::new(
@@ -1149,6 +1234,19 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                             target.surface_material_c_view(),
                         ),
                     },
+                    entry(
+                        9,
+                        masked
+                            .get(sample.view)
+                            .and_then(Option::as_ref)
+                            .map_or(batch.snapshot.headers(), |(stream, _)| stream.stream),
+                        if masked.get(sample.view).is_some_and(Option::is_some) {
+                            STREAM_BYTES
+                        } else {
+                            u64::from(batch.snapshot.header_capacity())
+                                * size_of::<GpuMaterialHeader>() as u64
+                        },
+                    ),
                 ],
             });
             batch.groups.push(group);
@@ -1164,12 +1262,25 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
     ) {
         for (index, sample) in sampling.iter().enumerate() {
             let target = &views[sample.view];
+            let raw_offset = self
+                .masked
+                .get(sample.view)
+                .and_then(Option::as_ref)
+                .map(|(_, offset)| *offset);
             queue.write_buffer(
                 self.uniforms[index],
                 0,
                 bytemuck::cast_slice(&[
-                    target.viewport().width,
-                    target.viewport().height,
+                    if raw_offset.is_some() {
+                        SAMPLES_PER_DRAW as u32
+                    } else {
+                        target.viewport().width
+                    },
+                    if raw_offset.is_some() {
+                        1
+                    } else {
+                        target.viewport().height
+                    },
                     sample.samples,
                     sample.lanes,
                     sample.offset,
@@ -1177,8 +1288,8 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                     sample.row_phase,
                     sample.sample_phase,
                     sample.tap_budget,
-                    0,
-                    0,
+                    u32::from(raw_offset.is_some()),
+                    raw_offset.unwrap_or(0),
                     0,
                 ]),
             );
@@ -1229,6 +1340,27 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
         );
         for (index, sample) in sampling.iter().enumerate() {
             let target = &views[sample.view];
+            let raw = self
+                .masked
+                .get(sample.view)
+                .and_then(Option::as_ref)
+                .map(|(owner, _)| {
+                    let owner = owner
+                        .upgrade()
+                        .expect("captured raster demand owner must remain live");
+                    let handle = graph.import_buffer(
+                        "native-vt-masked-demand",
+                        BufferDesc::new(STREAM_BYTES, rhi::BufferUsages::STORAGE),
+                        ImportedBuffer {
+                            buffer: owner.stream,
+                            entry_state: rhi::BufferState::storage_write(
+                                rhi::PipelineStages::FRAGMENT_SHADER,
+                            ),
+                        },
+                    );
+                    graph.retain_external_owner(owner);
+                    handle
+                });
             let texture = |graph: &mut RenderGraph, name, texture, default_view, format| {
                 let mut desc =
                     TextureDesc::color(format).with_usage(rhi::TextureUsages::TEXTURE_BINDING);
@@ -1294,6 +1426,9 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                 builder.read_storage_buffer(headers);
                 builder.read_storage_buffer(rows);
                 builder.read_storage_buffer(parameters);
+                if let Some(raw) = raw {
+                    builder.read_storage_buffer(raw);
+                }
                 builder.read_uniform(uniform);
                 output = builder.write_storage_buffer(output);
                 move |ctx| {

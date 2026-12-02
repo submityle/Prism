@@ -2411,7 +2411,9 @@ GI 传输和作者工具仍须独立完成，本节不关闭完整 L0–L3。
 只声明自己的单一排列，材质 response 的排列和数值不复制相同光栅程序。
 
 有界 owner 与准入基础已提交 `7819b4bc7b`，缓存修复已提交 `b92db13a32`；默认主帧接线
-及其 Metal 验证在共享工作树推进，尚待整理接线提交。五项 Masked 读回最终 **5/0**，
+现已实现，依赖 `fed7719acf` 的 UV footprint 内核，并包含必需的 canonical draw binding、
+UV1 admission 与 paired-raster provider 契约。接线重编后完整主帧 **25/0**、反馈与缓存
+**33/0**；producer **15/0**、draw 筛选 **7/0**。五项 Masked 读回最终 **5/0**，
 包括所有粗 mip 低于 cutoff、可见背景、两个独立图片源重叠，以及同 Image identity
 更新后孔洞移动；稳定驻留与热更后连续八帧没有新增反馈资源，原像素阈值保持。
 详见核验 §8.43 和 `prism_material_masked_feedback_implementation_zh.md`。

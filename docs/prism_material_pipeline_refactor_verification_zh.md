@@ -2582,3 +2582,28 @@ stream/轮转/冻结来源及程序身份组 **4/0**，frame/view graph **18/0**
 
 继续开放：完整接线提交、光学根覆盖进入 depth/shadow、GI 空洞后的下一交点、逐命中
 visibility、透明/介质与完整层间传输、ray footprint、作者工具、第二后端及生产时间预算。
+
+### 8.43.1 默认主帧接线落地与重编（2026-12-03）
+
+上一节的“尚待整理接线提交”由本增量取代。沿 `fed7719acf` 已提交的梯度实现，接通
+discard 前 stream、独立 renderer recipe、canonical group2 draw、图中的 storage 写入与
+SSA publication，以及 compute 原始样本输入。包括必需的 canonical material binding、
+UV1 fallback 与 paired-raster provider 契约，未改动其他任务的后端/资产/物理实现。
+
+重编使用独立 `/private/tmp/prism-masked-wiring-target.fDpm2r`，dev/test debug=0、关闭
+incremental；`cargo test -p prism_render_app --lib --test native_nonempty_lifecycle_acceptance --no-run`
+通过。producer 筛选初轮 **14/1**：旧测试仍要求 header116/texture32 bytes，更新为当前
+ABI10 的精确124/48 bytes 后 **15/0**，生产布局没有修改，也没有放宽 binding 下限。
+
+| 验证 | 最终结果 |
+|---|---|
+| `forward_lit::tests` | **15/0** |
+| `masked_feedback` | **4/0** |
+| `frame::tests`（含 camera queue 子模块） | **18/0** |
+| `draw::tests` 筛选 | **7/0** |
+| `material::virtual_texture::feedback`，严格 Metal | **33/0** |
+| `native_nonempty_lifecycle_acceptance` 完整 target，严格 Metal | **25/0**，无 ignored/filtered |
+
+日志归档 `/private/tmp/prism-masked-wiring-evidence.nIp2rL`。这是共享工作树重编与真实 GPU
+证据，仍不是干净 HEAD、全 workspace 或完整 L0–L3 签发。GI 空洞续追踪、完整 optical
+depth/shadow、分数覆盖估计器、透明/介质、独立 layered PT 与跨后端/性能门禁继续开放。

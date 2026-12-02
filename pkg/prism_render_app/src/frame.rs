@@ -467,7 +467,10 @@ impl FrameGraphBuffers {
                     for resource in &binding.buffers {
                         let usage = match resource.access {
                             RenderBindGroupBufferAccess::Uniform => BufferUsages::UNIFORM,
-                            RenderBindGroupBufferAccess::Storage => BufferUsages::STORAGE,
+                            RenderBindGroupBufferAccess::Storage
+                            | RenderBindGroupBufferAccess::StorageReadWrite => {
+                                BufferUsages::STORAGE
+                            }
                         };
                         self.require(resource.buffer, BufferDesc::new(0, usage));
                     }
@@ -1075,7 +1078,8 @@ fn append_target_graph(
                 for resource in &binding.buffers {
                     let usage = match resource.access {
                         RenderBindGroupBufferAccess::Uniform => BufferUsages::UNIFORM,
-                        RenderBindGroupBufferAccess::Storage => BufferUsages::STORAGE,
+                        RenderBindGroupBufferAccess::Storage
+                        | RenderBindGroupBufferAccess::StorageReadWrite => BufferUsages::STORAGE,
                     };
                     required_usages
                         .entry(resource.buffer)
@@ -1087,7 +1091,8 @@ fn append_target_graph(
                 for resource in &binding.buffers {
                     let usage = match resource.access {
                         RenderBindGroupBufferAccess::Uniform => BufferUsages::UNIFORM,
-                        RenderBindGroupBufferAccess::Storage => BufferUsages::STORAGE,
+                        RenderBindGroupBufferAccess::Storage
+                        | RenderBindGroupBufferAccess::StorageReadWrite => BufferUsages::STORAGE,
                     };
                     required_usages
                         .entry(resource.buffer)
@@ -1220,6 +1225,7 @@ fn append_target_graph(
         let mut indirect_reads = Vec::new();
         let mut uniform_reads = Vec::new();
         let mut storage_reads = Vec::new();
+        let mut storage_writes = Vec::new();
         let mut sampled_texture_reads = Vec::new();
         for (item_index, item) in queues.phase(phase).iter().enumerate() {
             sampled_texture_reads.extend(sampled_texture_handles(
@@ -1249,6 +1255,9 @@ fn append_target_graph(
                         match resource.access {
                             RenderBindGroupBufferAccess::Uniform => uniform_reads.push(*handle),
                             RenderBindGroupBufferAccess::Storage => storage_reads.push(*handle),
+                            RenderBindGroupBufferAccess::StorageReadWrite => {
+                                storage_writes.push(resource.buffer)
+                            }
                         }
                     }
                 }
@@ -1259,6 +1268,9 @@ fn append_target_graph(
                         match resource.access {
                             RenderBindGroupBufferAccess::Uniform => uniform_reads.push(*handle),
                             RenderBindGroupBufferAccess::Storage => storage_reads.push(*handle),
+                            RenderBindGroupBufferAccess::StorageReadWrite => {
+                                storage_writes.push(resource.buffer)
+                            }
                         }
                     }
                 }
@@ -1269,6 +1281,9 @@ fn append_target_graph(
         let secondary_indirect_reads = indirect_reads.clone();
         let secondary_uniform_reads = uniform_reads.clone();
         let secondary_storage_reads = storage_reads.clone();
+        storage_writes.sort();
+        storage_writes.dedup();
+        let secondary_storage_writes = storage_writes.clone();
         let secondary_sampled_texture_reads = sampled_texture_reads.clone();
         graph.add_raster_pass(
             format!("prism-render-app-{phase:?}"),
@@ -1291,6 +1306,10 @@ fn append_target_graph(
                 }
                 for handle in &uniform_reads {
                     let _ = builder.read_uniform(*handle);
+                }
+                for buffer in &storage_writes {
+                    let latest = buffers.handles[buffer];
+                    buffers.publish(*buffer, builder.write_storage_buffer(latest));
                 }
                 for handle in &storage_reads {
                     let _ = builder.read_storage_buffer(*handle);
@@ -1324,6 +1343,12 @@ fn append_target_graph(
                 }
                 for handle in &secondary_uniform_reads {
                     let _ = builder.read_uniform(*handle);
+                }
+                for buffer in &secondary_storage_writes {
+                    let latest = buffers.handles[buffer];
+                    // The material recipe shares the three-group layout, but
+                    // only its geometry partner writes the demand stream.
+                    let _ = builder.read_storage_buffer(latest);
                 }
                 for handle in &secondary_storage_reads {
                     let _ = builder.read_storage_buffer(*handle);
@@ -1407,7 +1432,10 @@ fn append_target_graph(
         let identity_optical_nodes_handle = buffers.import(
             graph,
             "prism-material-optical-nodes-identity",
-            BufferDesc::new(identity_materials.optical_nodes_size_bytes, BufferUsages::STORAGE),
+            BufferDesc::new(
+                identity_materials.optical_nodes_size_bytes,
+                BufferUsages::STORAGE,
+            ),
             identity_optical_nodes,
         );
         let identity_mapping_handle = buffers.import(
@@ -1808,6 +1836,7 @@ fn append_target_graph(
             let mut indirect_reads = Vec::new();
             let mut uniform_reads = Vec::new();
             let mut storage_reads = Vec::new();
+            let mut storage_writes = Vec::new();
             let mut sampled_texture_reads = Vec::new();
             for (item_index, item) in queues.phase(phase).iter().enumerate() {
                 sampled_texture_reads.extend(sampled_texture_handles(
@@ -1837,6 +1866,9 @@ fn append_target_graph(
                             match resource.access {
                                 RenderBindGroupBufferAccess::Uniform => uniform_reads.push(*handle),
                                 RenderBindGroupBufferAccess::Storage => storage_reads.push(*handle),
+                                RenderBindGroupBufferAccess::StorageReadWrite => {
+                                    storage_writes.push(resource.buffer)
+                                }
                             }
                         }
                     }
@@ -1847,6 +1879,9 @@ fn append_target_graph(
                             match resource.access {
                                 RenderBindGroupBufferAccess::Uniform => uniform_reads.push(*handle),
                                 RenderBindGroupBufferAccess::Storage => storage_reads.push(*handle),
+                                RenderBindGroupBufferAccess::StorageReadWrite => {
+                                    storage_writes.push(resource.buffer)
+                                }
                             }
                         }
                     }
@@ -1873,6 +1908,10 @@ fn append_target_graph(
                     }
                     for handle in &uniform_reads {
                         let _ = builder.read_uniform(*handle);
+                    }
+                    for buffer in &storage_writes {
+                        let latest = buffers.handles[buffer];
+                        buffers.publish(*buffer, builder.write_storage_buffer(latest));
                     }
                     for handle in &storage_reads {
                         let _ = builder.read_storage_buffer(*handle);
@@ -1992,7 +2031,9 @@ fn append_target_graph(
         ),
         (
             "prism-material-texture-rows",
-            materials.texture_rows.expect("validated material texture rows"),
+            materials
+                .texture_rows
+                .expect("validated material texture rows"),
             materials.texture_rows_size_bytes,
         ),
         (
@@ -2011,32 +2052,24 @@ fn append_target_graph(
             buffer,
         )
     });
-    let [
-        material_headers,
-        material_parameters,
-        material_texture_rows,
-        material_execution_plans,
-    ] = material_reads;
-    let material_vt_page_table = lighting
-        .composite_material_resources()
-        .map(|resources| {
-            buffers.import(
-                graph,
-                "prism-material-vt-page-table-composite",
-                BufferDesc::new(resources.vt_page_table_size_bytes, BufferUsages::STORAGE),
-                resources.vt_page_table,
-            )
-        });
-    let material_vt_config = lighting
-        .composite_material_resources()
-        .map(|resources| {
-            buffers.import(
-                graph,
-                "prism-material-vt-config-composite",
-                BufferDesc::new(resources.vt_config_size_bytes, BufferUsages::UNIFORM),
-                resources.vt_config,
-            )
-        });
+    let [material_headers, material_parameters, material_texture_rows, material_execution_plans] =
+        material_reads;
+    let material_vt_page_table = lighting.composite_material_resources().map(|resources| {
+        buffers.import(
+            graph,
+            "prism-material-vt-page-table-composite",
+            BufferDesc::new(resources.vt_page_table_size_bytes, BufferUsages::STORAGE),
+            resources.vt_page_table,
+        )
+    });
+    let material_vt_config = lighting.composite_material_resources().map(|resources| {
+        buffers.import(
+            graph,
+            "prism-material-vt-config-composite",
+            BufferDesc::new(resources.vt_config_size_bytes, BufferUsages::UNIFORM),
+            resources.vt_config,
+        )
+    });
     let material_vt_atlas = lighting
         .composite_material_resources()
         .and_then(|resources| {
@@ -2046,15 +2079,8 @@ fn append_target_graph(
         });
     if let (Some(trace), Some(hits), Some((trace_triangles, trace_attributes, trace_rays)), true) =
         (trace, trace_hits, trace_inputs, lighting.run_gi)
-        && let (
-            Some(candidate_output),
-            Some(candidate_surfaces),
-            Some(candidate_params),
-        ) = (
-            trace.candidates,
-            trace.surfaces,
-            trace.params,
-        )
+        && let (Some(candidate_output), Some(candidate_surfaces), Some(candidate_params)) =
+            (trace.candidates, trace.surfaces, trace.params)
     {
         let radiance = trace.radiance.map(|radiance| {
             buffers.import(
@@ -2219,6 +2245,7 @@ fn append_target_graph(
         let mut indirect_reads = Vec::new();
         let mut uniform_reads = Vec::new();
         let mut storage_reads = Vec::new();
+        let mut storage_writes = Vec::new();
         let mut sampled_texture_reads = Vec::new();
         for (item_index, item) in queues.phase(phase).iter().enumerate() {
             sampled_texture_reads.extend(sampled_texture_handles(
@@ -2248,6 +2275,9 @@ fn append_target_graph(
                         match resource.access {
                             RenderBindGroupBufferAccess::Uniform => uniform_reads.push(*handle),
                             RenderBindGroupBufferAccess::Storage => storage_reads.push(*handle),
+                            RenderBindGroupBufferAccess::StorageReadWrite => {
+                                storage_writes.push(resource.buffer)
+                            }
                         }
                     }
                 }
@@ -2258,6 +2288,9 @@ fn append_target_graph(
                         match resource.access {
                             RenderBindGroupBufferAccess::Uniform => uniform_reads.push(*handle),
                             RenderBindGroupBufferAccess::Storage => storage_reads.push(*handle),
+                            RenderBindGroupBufferAccess::StorageReadWrite => {
+                                storage_writes.push(resource.buffer)
+                            }
                         }
                     }
                 }
@@ -2284,6 +2317,10 @@ fn append_target_graph(
                 }
                 for handle in &uniform_reads {
                     let _ = builder.read_uniform(*handle);
+                }
+                for buffer in &storage_writes {
+                    let latest = buffers.handles[buffer];
+                    buffers.publish(*buffer, builder.write_storage_buffer(latest));
                 }
                 for handle in &storage_reads {
                     let _ = builder.read_storage_buffer(*handle);

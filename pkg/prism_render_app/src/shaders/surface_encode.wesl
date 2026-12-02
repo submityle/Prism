@@ -38,6 +38,15 @@ struct SurfaceMaterial {
 @group(1) @binding(7) var material_vt_atlas: texture_2d_array<f32>;
 @group(1) @binding(8) var material_vt_sampler: sampler;
 
+// Only fs_geometry_masked_feedback references this optional third group.
+struct MaskedDemandRecord {
+    claimed: atomic<u32>, material_index: u32, generation: u32, revision: u32,
+    uv: vec2<f32>, footprint: f32, reserved: u32, gradients: vec4<f32>,
+};
+struct MaskedDemandParams { offset: u32, count: u32, phase: u32, reserved: u32 };
+@group(2) @binding(0) var<storage, read_write> masked_demand: array<MaskedDemandRecord>;
+@group(2) @binding(1) var<uniform> masked_demand_params: MaskedDemandParams;
+
 struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>,
@@ -303,7 +312,7 @@ fn vs_transform(
     return vertex_output(world, transform_normal(row0, row1, row2, normal), uv0, uv1);
 }
 
-fn evaluate_surface(input: VertexOut) -> SurfaceSample {
+fn evaluate_surface(input: VertexOut, surface_data: SurfaceDataFrame) -> SurfaceSample {
     // Reject stale handles and malformed ranges before any indexed heap read.
     // Subtraction-based bounds checks cannot overflow at u32::MAX.
     if (material.index >= arrayLength(&material_headers)) { discard; }
@@ -322,7 +331,6 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
     }
     let surface = prism_unpack_surface(words, header.lobe_mask);
     // Derivatives are evaluated once, before any material-coverage discard.
-    let surface_data = surface_data_frame(input);
     if !surface_data.valid { discard; }
     let sampled = sample_surface_material(header, surface, input.uv1, surface_data.footprint, surface_data.gradients);
     let coverage = prism_material_coverage(header.render_class, sampled.base_alpha,
@@ -386,7 +394,7 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
 
 @fragment
 fn fs_geometry(input: VertexOut) -> GeometryGBufferOut {
-    let sample = evaluate_surface(input);
+    let sample = evaluate_surface(input, surface_data_frame(input));
     var output: GeometryGBufferOut;
     output.position_x = sample.position_x;
     output.position_y = sample.position_y;
@@ -398,12 +406,57 @@ fn fs_geometry(input: VertexOut) -> GeometryGBufferOut {
 
 @fragment
 fn fs_material(input: VertexOut) -> MaterialGBufferOut {
-    let sample = evaluate_surface(input);
+    let sample = evaluate_surface(input, surface_data_frame(input));
     var output: MaterialGBufferOut;
     output.surface_id = sample.surface_id;
     output.surface_data = sample.surface_data;
     output.sampled_material_a = sample.sampled_material_a;
     output.sampled_material_b = sample.sampled_material_b;
     output.sampled_material_c = sample.sampled_material_c;
+    return output;
+}
+
+fn capture_masked_demand(input: VertexOut, data: SurfaceDataFrame) {
+    if !data.valid || material.index >= arrayLength(&material_headers) { return; }
+    let header = material_headers[material.index];
+    if !prism_material_is_valid(header, material.generation)
+        || header.revision != material.revision
+        || header.execution_plan_index != material.execution_plan_index
+        || header.render_class < 2u || header.render_class > 3u { return; }
+    let offset = masked_demand_params.offset;
+    let count = masked_demand_params.count;
+    if count == 0u || count > 32u || offset > arrayLength(&masked_demand)
+        || count > arrayLength(&masked_demand)-offset { return; }
+    let pixel = vec2<u32>(input.clip_position.xy);
+    let phase = masked_demand_params.phase;
+    // One of 16 pixel lattices per frame; no atomic work at the other pixels.
+    if (pixel.x & 3u) != (phase & 3u) || (pixel.y & 3u) != ((phase >> 2u) & 3u) { return; }
+    let slot = offset + ((pixel.x >> 2u) * 1664525u + (pixel.y >> 2u) * 1013904223u) % count;
+    // One bounded attempt, never spin. Overlapping primitives within one draw
+    // select one valid footprint; different draws have disjoint partitions.
+    let claim = atomicCompareExchangeWeak(&masked_demand[slot].claimed, 0u, 1u);
+    if !claim.exchanged { return; }
+    masked_demand[slot].material_index = material.index;
+    masked_demand[slot].generation = material.generation;
+    masked_demand[slot].revision = material.revision;
+    masked_demand[slot].uv = input.uv1;
+    masked_demand[slot].footprint = data.footprint;
+    masked_demand[slot].reserved = 0u;
+    masked_demand[slot].gradients = data.gradients;
+    // Shader completion plus the raster->compute queue barrier publishes the
+    // complete payload; the atomic is ownership, not an early-ready protocol.
+}
+
+@fragment
+fn fs_geometry_masked_feedback(input: VertexOut) -> GeometryGBufferOut {
+    let data = surface_data_frame(input);
+    capture_masked_demand(input, data);
+    let sample = evaluate_surface(input, data);
+    var output: GeometryGBufferOut;
+    output.position_x = sample.position_x;
+    output.position_y = sample.position_y;
+    output.position_z = sample.position_z;
+    output.normal = sample.normal;
+    output.albedo = sample.albedo;
     return output;
 }

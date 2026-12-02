@@ -447,6 +447,25 @@ impl MeshPipelines {
 }
 
 impl MeshPipelineProvider for MeshPipelines {
+    fn masked_feedback_identity(&self) -> Option<&ModuleIdentity> {
+        self.provider.masked_feedback_identity()
+    }
+    fn masked_feedback_layout(&self) -> Option<BindGroupLayoutId> {
+        self.provider.masked_feedback_layout()
+    }
+    fn masked_feedback_descriptor(
+        &self,
+        variant: &MeshPipelineKey,
+        transformed: bool,
+        secondary: bool,
+    ) -> Option<RenderPipelineDescriptor> {
+        self.provider
+            .masked_feedback_descriptor(variant, transformed, secondary)
+    }
+    fn uses_surface_uv1_fallback(&self) -> bool {
+        self.provider.uses_surface_uv1_fallback()
+    }
+
     fn descriptor(&self, variant: &MeshPipelineKey) -> RenderPipelineDescriptor {
         self.provider.descriptor(variant)
     }
@@ -456,6 +475,17 @@ impl MeshPipelineProvider for MeshPipelines {
         variant: &MeshPipelineKey,
     ) -> Option<RenderPipelineDescriptor> {
         self.provider.transformed_descriptor(variant)
+    }
+
+    fn secondary_descriptor(&self, variant: &MeshPipelineKey) -> Option<RenderPipelineDescriptor> {
+        self.provider.secondary_descriptor(variant)
+    }
+
+    fn transformed_secondary_descriptor(
+        &self,
+        variant: &MeshPipelineKey,
+    ) -> Option<RenderPipelineDescriptor> {
+        self.provider.transformed_secondary_descriptor(variant)
     }
 }
 
@@ -668,9 +698,7 @@ mod tests {
         assert_eq!(custom.surface_bind_group_layout(), None);
         let recoverable = MeshPipelines::with_recovery_factory(
             SurfaceEncodeProvider::new(&device),
-            |device, _| {
-                Ok(Box::new(SurfaceEncodeProvider::new(device)))
-            },
+            |device, _| Ok(Box::new(SurfaceEncodeProvider::new(device))),
         );
         assert_eq!(recoverable.surface_bind_group_layout(), None);
     }

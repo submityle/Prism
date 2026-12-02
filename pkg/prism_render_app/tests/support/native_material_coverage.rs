@@ -163,6 +163,25 @@ fn native_main_world_masked_and_dissolve_coverage_control_surface_identity() {
 
 #[test]
 fn native_main_world_masked_image_alpha_updates_actual_holes() {
+    run_masked_alpha_feedback(false, false, false);
+}
+
+#[test]
+fn native_main_world_fully_rejected_coarse_mask_refines_from_raster_demand() {
+    run_masked_alpha_feedback(true, false, false);
+}
+
+#[test]
+fn native_main_world_cold_mask_refines_over_visible_opaque_background() {
+    run_masked_alpha_feedback(true, true, false);
+}
+
+#[test]
+fn native_main_world_overlapping_cold_masks_each_refine_over_background() {
+    run_masked_alpha_feedback(true, true, true);
+}
+
+fn run_masked_alpha_feedback(sparse: bool, background: bool, overlapping: bool) {
     use prism_image::{Image, ImageMipChain, MipGenerationSettings, TextureSemantic};
     use prism_render_app::{NativeVtConfig, TextureRequest};
     use prism_render_material::{
@@ -179,9 +198,11 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
             NativeVtConfig {
                 page_size: 4,
                 gutter_px: 1,
-                tiles_per_row: 2,
+                // Each 4x4 source retains its 2x2 and 1x1 ancestors as well
+                // as the fine page: two independent sources require six slots.
+                tiles_per_row: if overlapping { 3 } else { 2 },
                 atlas_layers: 1,
-                max_entries: 4,
+                max_entries: if overlapping { 6 } else { 4 },
                 format: MaterialVtFormat::Rgba8Unorm,
             },
         ),
@@ -190,7 +211,8 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
     let make_image = |edited: bool| {
         let bytes: Vec<u8> = (0..16)
             .flat_map(|i| {
-                let high = ((i % 4 + i / 4) % 2 == 0) != edited;
+                let high = if sparse { i == if edited { 3 } else { 0 } }
+                    else { ((i % 4 + i / 4) % 2 == 0) != edited };
                 [128, 64, 192, if high { 204 } else { 51 }]
             })
             .collect();
@@ -212,6 +234,10 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
         .unwrap()
     };
     let image = make_image(false);
+    if sparse {
+        assert!(image.mip_data(1).unwrap().chunks_exact(4).all(|texel| texel[3] < 128));
+        assert!(image.mip_data(2).unwrap().chunks_exact(4).all(|texel| texel[3] < 128));
+    }
     let mut images = Assets::new();
     let id = images.insert(image.clone()).id();
     app.world_mut().insert_resource(images);
@@ -260,6 +286,51 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
         scene_fixture_with_record(&mut app, tables.clone(), DynamicChannels::NONE, |_| {
             response.record.clone()
         });
+    let mut overlay_material = None;
+    let mut overlay_image = None;
+    if background {
+        // Keep real opaque geometry visible through every cold alpha hole.
+        // A demand prefill in the final GBuffer would be overwritten here.
+        let query = app.world_mut().query::<(Entity, &PrismRenderable)>();
+        let instances: Vec<_> = query.iter(app.world())
+            .filter(|(_, item)| item.material == fixture.material).map(|(entity, _)| entity).collect();
+        for entity in instances {
+            *app.world_mut().get_mut::<GlobalTransform>(entity).unwrap() =
+                GlobalTransform::from_transform(&Transform::from_xyz(0.0, 0.0, 0.4));
+        }
+        let handle = app.sub_app_mut(RenderApp).unwrap().world.resource_mut::<RenderMaterials>()
+            .registry_mut().allocate().unwrap();
+        let mut record = fallback_material_record(handle, 1);
+        record.response_plan = ShadingPlan::single_builtin(BuiltinProgram::Unlit);
+        record.surface.base_color = [0.05, 0.1, 0.15, 1.0];
+        app.world_mut().resource_mut::<PrismRenderScene>()
+            .publish_material_bundle(record, DynamicChannels::NONE, tables.clone()).unwrap();
+        app.world_mut().spawn((PrismRenderable::new(GeometryHandle::new(1, 1), handle),
+            LocalBounds(Aabb3::from_center_half_extents(Vec3::ZERO, Vec3::splat(0.5))),
+            GlobalTransform::IDENTITY, prism_render_app::visibility::PrismViewVisibility::default()));
+    }
+    if overlapping {
+        let bytes: Vec<u8> = (0..16).flat_map(|i| [128,64,192,if i == 12 { 204 } else { 51 }]).collect();
+        let chain = ImageMipChain::generate(4,4,&bytes,MipGenerationSettings {
+            semantic: TextureSemantic::ColorLinear, ..Default::default() }).unwrap();
+        let overlay = Image::from_mip_chain(&chain,rhi::TextureFormat::Rgba8Unorm,rhi::SamplerDescriptor::default()).unwrap();
+        let image_id = app.world_mut().resource_mut::<Assets<Image>>().insert(overlay).id();
+        let handle = app.sub_app_mut(RenderApp).unwrap().world.resource_mut::<RenderMaterials>()
+            .registry_mut().allocate().unwrap();
+        let mut response = artifact.compile_runtime_response(handle,1).unwrap();
+        response.record.render_class = MaterialRenderClass::Masked;
+        response.record.surface.base_color = [1.0;4];
+        response.record.surface.alpha_cutoff = 0.5;
+        app.world_mut().resource_mut::<PrismRenderScene>()
+            .publish_material_runtime_response_with_textures(response, DynamicChannels::NONE, tables.clone(),
+                vec![(0, TextureRequest::Image(image_id))]).unwrap();
+        app.world_mut().spawn((PrismRenderable::new(GeometryHandle::new(1,1),handle),
+            LocalBounds(Aabb3::from_center_half_extents(Vec3::ZERO,Vec3::splat(0.5))),
+            GlobalTransform::from_transform(&Transform::from_xyz(0.0,0.0,0.7)),
+            prism_render_app::visibility::PrismViewVisibility::default()));
+        overlay_material = Some(handle); overlay_image = Some(image_id);
+    }
+    sync_scene(app.world_mut());
     app.world_mut()
         .resource_mut::<PrismRenderScene>()
         .publish_material_runtime_response_with_textures(
@@ -288,7 +359,7 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
         }
         let mut ready_before = false;
         let mut settled = false;
-        for _ in 0..40 {
+        for _ in 0..96 {
             app.update();
             assert!(app
                 .get_sub_app(RenderApp)
@@ -312,7 +383,9 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
                             .any(|(page, _)| page.texture == slot.index && page.mip == 0)
                             || plan.residency.portable.contains(&slot.index)
                     })
-                });
+                }) && overlay_image.is_none_or(|image| materials.texture_slot(image).is_some_and(|slot|
+                    scheduler.plan().is_some_and(|plan| plan.residency.pages.iter()
+                        .any(|(page, _)| page.texture == slot.index && page.mip == 0))));
             if ready_before
                 && ready
                 && render.world.resource::<NativeFrameExecution>().submissions() > 0
@@ -324,8 +397,31 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
         }
         assert!(
             settled,
-            "real fine page and a consuming normal frame must complete"
+            "real fine page and a consuming normal frame must complete: scheduler={:?}, feedback={:?}, slots={:?}/{:?}",
+            app.get_sub_app(RenderApp).unwrap().world.resource::<prism_render_app::NativeVtScheduler>().plan(),
+            app.get_sub_app(RenderApp).unwrap().world.resource::<prism_render_app::NativeVtFeedbackStatus>(),
+            app.get_sub_app(RenderApp).unwrap().world.resource::<RenderMaterials>().texture_slot(id),
+            overlay_image.and_then(|image| app.get_sub_app(RenderApp).unwrap().world.resource::<RenderMaterials>().texture_slot(image))
         );
+        // Finish refinement publications before measuring steady residency.
+        // These remain real App frames; do not inject rows/pages or drain a
+        // fake feedback source to obtain an artificial allocation result.
+        for _ in 0..4 {
+            app.update();
+            assert!(app.get_sub_app(RenderApp).unwrap().world
+                .resource::<RenderRuntimeResource<DelayedInstance>>().runtime().wait_idle());
+        }
+        let before = app.get_sub_app(RenderApp).unwrap().world
+            .resource::<prism_render_app::NativeVtFeedbackStatus>().clone();
+        for _ in 0..8 {
+            app.update();
+            assert!(app.get_sub_app(RenderApp).unwrap().world
+                .resource::<RenderRuntimeResource<DelayedInstance>>().runtime().wait_idle());
+        }
+        let after = app.get_sub_app(RenderApp).unwrap().world
+            .resource::<prism_render_app::NativeVtFeedbackStatus>();
+        assert_eq!(after.allocations,before.allocations,"steady masked demand must reuse compute resources: {before:?} -> {after:?}");
+        assert!(after.reuses > before.reuses && after.completed > before.completed);
         let (key, target) = target_snapshot(&app);
         let render = app.get_sub_app(RenderApp).unwrap();
         let queue = render
@@ -361,17 +457,21 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
         for y in 2..6 {
             for x in 2..6 {
                 let index = (y * 8 + x) as usize;
-                let high = (((x - 2 + 5 - y) % 2) == 0) != edited;
+                let texel = (x-2) + (5-y)*4;
+                let primary_high = if sparse { texel == if edited { 3 } else { 0 } }
+                    else { (((x - 2 + 5 - y) % 2) == 0) != edited };
+                let overlay_high = overlapping && texel == 12;
+                let high = primary_high || overlay_high;
                 assert_eq!(
                     normals[index][3],
-                    f32::from(u8::from(high)),
+                    f32::from(u8::from(high || background)),
                     "sampled image alpha {x},{y} edit={edited}, albedo={:?}, data={:?}, row={:?}, plan={:?}",
                     &albedo[index * 4..index * 4 + 4], surface_data[index], material.textures[0],
                     render.world.resource::<prism_render_app::NativeVtScheduler>().plan()
                 );
                 if high {
                     survivors += 1;
-                    assert_eq!(ids[index], fixture.material.index);
+                    assert_eq!(ids[index], if overlay_high { overlay_material.unwrap().index } else { fixture.material.index });
                     for (c, encoded) in [128.0_f32 / 255.0, 64.0 / 255.0, 192.0 / 255.0]
                         .into_iter()
                         .enumerate()
@@ -379,18 +479,22 @@ fn native_main_world_masked_image_alpha_updates_actual_holes() {
                         let expected = ((encoded + 0.055) / 1.055).powf(2.4);
                         assert!((hdr[index][c] - expected).abs() <= 0.004);
                     }
+                } else if background {
+                    for (channel, expected) in [0.05,0.1,0.15].into_iter().enumerate() {
+                        assert!((hdr[index][channel]-expected).abs() <= 0.004);
+                    }
                 } else {
                     assert_eq!(&hdr[index][..3], &[0.0; 3]);
                 }
             }
         }
-        assert_eq!(survivors, 8);
+        assert_eq!(survivors, if sparse { 1 + usize::from(overlapping) } else { 8 });
         if let Some(old) = prior {
             assert_ne!(
-                normals, old,
+                ids, old,
                 "same Image identity hot update must move the actual holes"
             );
         }
-        prior = Some(normals);
+        prior = Some(ids);
     }
 }

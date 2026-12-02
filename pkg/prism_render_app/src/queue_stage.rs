@@ -77,17 +77,23 @@ pub(crate) fn fill_queues<I>(
         Res<MaterialParameterBuffers>,
         Res<ExtractedSurfaceViews>,
     ),
-    (mut stats, runtime, mut transforms, record): (
+    (mut stats, runtime, mut transforms, record, mut masked_feedback): (
         ResMut<RenderFrameStats>,
         Res<RenderRuntimeResource<I>>,
         ResMut<crate::RenderTransforms>,
         Res<crate::RenderRecord>,
+        Option<
+            ResMut<
+                crate::material::virtual_texture::masked_feedback::MaskedFeedbackPool<I::Device>,
+            >,
+        >,
     ),
-    (config, scheduler, vt_owner, vt_sources): (
+    (config, scheduler, vt_owner, vt_sources, runtime_materials): (
         Option<Res<crate::config::RenderAppConfig>>,
         Option<Res<NativeVtScheduler>>,
         Option<Res<NativeMaterialVt<I::Device>>>,
         Option<Res<NativeVtSources>>,
+        Option<Res<crate::material::RenderMaterials>>,
     ),
     #[cfg(feature = "physics-resident")] mut resident: (
         Option<Res<crate::physics_surface::resident::ResidentSurfaceHost>>,
@@ -198,11 +204,55 @@ pub(crate) fn fill_queues<I>(
         .map(|submissions| clst_draw::ensure_draw_function(&mut draw_functions, submissions));
     let mut camera_queues = Vec::with_capacity(views.len());
     let mut queued = 0;
+    use crate::material::virtual_texture::masked_feedback::selected_draw;
+    let eligible = |work: &prism_render_visibility::GpuRenderWorkItem| {
+        runtime_materials
+            .as_deref()
+            .and_then(|materials| materials.registry().get(work.material))
+            .is_some_and(|material| {
+                matches!(
+                    material.render_class,
+                    prism_render_material::MaterialRenderClass::Masked
+                        | prism_render_material::MaterialRenderClass::MaskedTwoSided
+                ) && material.textures.iter().any(|row| {
+                    vt_sources
+                        .as_deref()
+                        .and_then(|sources| sources.get(row.virtual_texture_id))
+                        .is_some_and(|source| source.layout().descriptor().mip_count() > 1)
+                })
+            })
+    };
+    let candidates = views
+        .iter()
+        .flat_map(|view| &view.work)
+        .filter(|work| eligible(work))
+        .count();
+    let demand = pipelines.masked_feedback_layout().and_then(|layout| {
+        masked_feedback.as_deref_mut().and_then(|pool| {
+            pool.prepare(
+                runtime.device_handle(),
+                runtime.queue(),
+                runtime.device_generation(),
+                record.frame_index,
+                layout,
+                candidates,
+            )
+        })
+    });
+    let mut candidate = 0;
     for (slot, view) in views.iter().enumerate() {
         // The preflight checked that every dense slot is representable.
         let frame_slot = slot as u32;
         let mut queues = RenderQueues::new();
         for work_item in &view.work {
+            let feedback_slot = if eligible(work_item) {
+                let selected = selected_draw(candidate, candidates, record.frame_index);
+                candidate += 1;
+                selected
+            } else {
+                None
+            };
+            let mut feedback_used = false;
             let cpu_requests = || {
                 registry
                     .resolve_passes(
@@ -291,7 +341,18 @@ pub(crate) fn fill_queues<I>(
                     };
                     transformed
                 };
+                let capture_demand = default_mesh_draw
+                    && surface_layout.is_some()
+                    && request.phase == crate::RenderPhase::Opaque
+                    && !feedback_used
+                    && feedback_slot.is_some()
+                    && demand.is_some();
                 let descriptor = |variant: &crate::MeshPipelineKey| {
+                    if capture_demand {
+                        return pipelines
+                            .masked_feedback_descriptor(variant, transformed, false)
+                            .expect("masked surface demand recipe");
+                    }
                     if transformed {
                         pipelines
                             .transformed_descriptor(variant)
@@ -308,8 +369,29 @@ pub(crate) fn fill_queues<I>(
                             request.material, request.variant, request.phase
                         )
                     });
-                let pipeline = if let Some(pass) = pass.filter(|pass| pass.shader_package.is_some())
+                if registry.material_is_frozen(request.material)
+                    && pass.is_none_or(|pass| pass.shader_package.is_none())
                 {
+                    panic!("frozen material draw lost its shader package provenance: material {:?}, variant {:?}, phase {:?}",
+                        request.material,request.variant,request.phase);
+                }
+                let pipeline = if capture_demand {
+                    specializer
+                        .specialize_masked_surface(
+                            runtime.device(),
+                            pass.as_ref().filter(|pass| pass.shader_package.is_some()),
+                            request.variant,
+                            &request.layout,
+                            pipelines
+                                .masked_feedback_identity()
+                                .expect("masked producer identity"),
+                            descriptor,
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("masked producer identity rejected: {error:?}")
+                        })
+                        .id()
+                } else if let Some(pass) = pass.filter(|pass| pass.shader_package.is_some()) {
                     specializer
                         .specialize_frozen_pass(
                             runtime.device(),
@@ -338,13 +420,20 @@ pub(crate) fn fill_queues<I>(
                         )
                         .id()
                 };
-                let draw = if default_mesh_draw && surface_layout.is_none() {
+                let draw = if capture_demand {
+                    canonical::MESH_MASKED_FEEDBACK
+                } else if default_mesh_draw && surface_layout.is_none() {
                     canonical::MESH_UNBOUND
                 } else {
                     request.draw
                 };
                 if default_mesh_draw && surface_layout.is_some() {
                     let secondary_descriptor = |variant: &crate::MeshPipelineKey| {
+                        if capture_demand {
+                            return pipelines
+                                .masked_feedback_descriptor(variant, transformed, true)
+                                .expect("masked surface material recipe");
+                        }
                         if transformed {
                             pipelines
                                 .transformed_secondary_descriptor(variant)
@@ -355,33 +444,48 @@ pub(crate) fn fill_queues<I>(
                                 .expect("validated secondary surface provider")
                         }
                     };
-                    let secondary =
-                        if let Some(pass) = pass.filter(|pass| pass.shader_package.is_some()) {
-                            specializer
-                                .specialize_frozen_pass(
-                                    runtime.device(),
-                                    &pass,
-                                    request.variant,
-                                    &request.layout,
-                                    secondary_descriptor,
-                                )
-                                .unwrap_or_else(|error| {
-                                    panic!("frozen secondary pipeline identity rejected: {error:?}")
-                                })
-                                .id()
-                        } else {
-                            specializer
-                                .specialize_with(
-                                    runtime.device(),
-                                    request.variant,
-                                    &request.layout,
-                                    secondary_descriptor,
-                                )
-                                .id()
-                        };
+                    let secondary = if capture_demand {
+                        specializer
+                            .specialize_masked_surface(
+                                runtime.device(),
+                                pass.as_ref().filter(|pass| pass.shader_package.is_some()),
+                                request.variant,
+                                &request.layout,
+                                pipelines
+                                    .masked_feedback_identity()
+                                    .expect("masked producer identity"),
+                                secondary_descriptor,
+                            )
+                            .unwrap_or_else(|error| {
+                                panic!("masked material identity rejected: {error:?}")
+                            })
+                            .id()
+                    } else if let Some(pass) = pass.filter(|pass| pass.shader_package.is_some()) {
+                        specializer
+                            .specialize_frozen_pass(
+                                runtime.device(),
+                                &pass,
+                                request.variant,
+                                &request.layout,
+                                secondary_descriptor,
+                            )
+                            .unwrap_or_else(|error| {
+                                panic!("frozen secondary pipeline identity rejected: {error:?}")
+                            })
+                            .id()
+                    } else {
+                        specializer
+                            .specialize_with(
+                                runtime.device(),
+                                request.variant,
+                                &request.layout,
+                                secondary_descriptor,
+                            )
+                            .id()
+                    };
                     queues.register_secondary_pipeline(pipeline, secondary);
                 }
-                let bind_groups = if default_mesh_draw || resident_draw {
+                let mut bind_groups = if default_mesh_draw || resident_draw {
                     let Some(record) = registry.material(request.material) else {
                         #[cfg(feature = "physics-resident")]
                         if resident_draw {
@@ -422,6 +526,32 @@ pub(crate) fn fill_queues<I>(
                 } else {
                     alloc::vec::Vec::new()
                 };
+                if capture_demand {
+                    use crate::draw::{
+                        BindGroupBindingId, RenderBindGroupBinding, RenderBindGroupBuffer,
+                        RenderBindGroupBufferAccess,
+                    };
+                    let demand = demand.as_ref().unwrap();
+                    bind_groups.push(RenderBindGroupBinding {
+                        identity: BindGroupBindingId(2),
+                        index: 2,
+                        bind_group: demand.group(feedback_slot.unwrap()),
+                        dynamic_offsets: vec![],
+                        buffers: vec![
+                            RenderBindGroupBuffer {
+                                buffer: demand.stream,
+                                access: RenderBindGroupBufferAccess::StorageReadWrite,
+                            },
+                            RenderBindGroupBuffer {
+                                buffer: demand.uniforms(),
+                                access: RenderBindGroupBufferAccess::Uniform,
+                            },
+                        ],
+                        sampled_textures: vec![],
+                        external_owners: vec![demand.clone()],
+                    });
+                    feedback_used = true;
+                }
                 queues.push_with_external_indirect(
                     request.phase,
                     crate::PhaseItem {

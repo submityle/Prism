@@ -14,8 +14,9 @@
 //! world-position x/y/z (`R32Float` each), normal/coverage (`Rgba16Float`),
 //! and albedo (`Rgba8UnormSrgb`) in the geometry recipe, followed by surface
 //! identity (`R32Uint`) and canonical SurfaceData (`Rgba16Float`) in the
-//! material recipe, including sampled channels and a packed integer
-//! octahedral clearcoat normal. Normal alpha is binary
+//! material recipe, including the UV Jacobian, roughness/occlusion/clearcoat/
+//! normal variance, and packed clearcoat normal/roughness plus response flags.
+//! Emissive and metallic are re-folded at shade time. Normal alpha is binary
 //! coverage (one for every opaque fragment, independent of material opacity;
 //! zero must be supplied by the background clear). Position retains f32 storage
 //! precision, normal retains binary16 precision, and identity retains all u32
@@ -38,7 +39,8 @@ use prism_render_driver::{
     FragmentState, MultisampleState, PipelineLayoutDescriptor, PipelineLayoutId, PrimitiveState,
     PrimitiveTopology, RenderDevice, RenderPipelineDescriptor, SamplerBindingType, SamplerId,
     ShaderModuleDescriptor, ShaderModuleId, ShaderStages, TextureFormat, TextureSampleType,
-    TextureViewDimension, TextureViewId, VertexBufferLayout, VertexFormat, VertexState,
+    TextureViewDimension, TextureViewId, VertexAttribute, VertexBufferLayout, VertexFormat,
+    VertexState,
 };
 
 use crate::mesh_pipeline::{MeshPipelineKey, MeshPipelineProvider};
@@ -65,6 +67,9 @@ pub const SURFACE_VT_ATLAS_BINDING: u32 = 7;
 pub const SURFACE_VT_SAMPLER_BINDING: u32 = 8;
 /// Canonical mesh UV0 vertex location and format.
 pub const SURFACE_UV0_LOCATION: u32 = 2;
+/// Canonical mesh UV1 vertex location and format. Location 3 is reserved for
+/// the tangent attribute in the Prism mesh adapter.
+pub const SURFACE_UV1_LOCATION: u32 = 4;
 /// The first raster recipe writes geometry and material color data. It stays
 /// below the WebGPU 32-byte color-attachment budget.
 pub const SURFACE_GEOMETRY_TARGET_FORMATS: [TextureFormat; 5] = [
@@ -86,6 +91,10 @@ pub const SURFACE_MATERIAL_TARGET_FORMATS: [TextureFormat; 5] = [
 /// The complete logical GBuffer target count across both raster recipes.
 pub const SURFACE_GBUFFER_TARGET_COUNT: usize =
     SURFACE_GEOMETRY_TARGET_FORMATS.len() + SURFACE_MATERIAL_TARGET_FORMATS.len();
+
+/// The material recipe is intentionally exactly 32 bytes per sample. The
+/// packed C plane carries flags instead of adding another MRT attachment.
+pub const SURFACE_MATERIAL_BYTES_PER_SAMPLE: u32 = 32;
 
 /// The exact resource ABI consumed by the surface-encode shader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,6 +344,10 @@ pub enum SurfaceRejection {
     DuplicateUv0,
     /// Canonical UV0 is not represented as Float32x2.
     UnsupportedUv0Format(VertexFormat),
+    /// More than one attribute claims canonical UV1 shader location 4.
+    DuplicateUv1,
+    /// Canonical UV1 is present but is not represented as Float32x2.
+    UnsupportedUv1Format(VertexFormat),
     /// The mesh key did not select the normal-plane format used as the opaque
     /// GBuffer profile marker; the provider declares all six actual targets.
     RequiresRgba16FloatTarget,
@@ -380,6 +393,12 @@ impl core::fmt::Display for SurfaceRejection {
             ),
             Self::UnsupportedUv0Format(format) => {
                 write!(f, "surface-encode UV0 format {format:?} is not Float32x2")
+            }
+            Self::DuplicateUv1 => f.write_str(
+                "surface-encode mesh has duplicate canonical UV1 attributes at location 4",
+            ),
+            Self::UnsupportedUv1Format(format) => {
+                write!(f, "surface-encode UV1 format {format:?} is not Float32x2")
             }
             Self::RequiresRgba16FloatTarget => f.write_str(
                 "surface-encode requires the current six-attachment opaque GBuffer profile",
@@ -436,6 +455,9 @@ pub struct SurfaceEncodeProvider {
     pipeline_layout: PipelineLayoutId,
     bind_group_layout: prism_render_driver::BindGroupLayoutId,
     vt_bind_group_layout: prism_render_driver::BindGroupLayoutId,
+    masked_feedback_layout: prism_render_driver::BindGroupLayoutId,
+    masked_pipeline_layout: PipelineLayoutId,
+    masked_identity: prism_render_architecture::shader_package::ModuleIdentity,
     contract: SurfaceBindingContract,
 }
 
@@ -446,6 +468,18 @@ impl SurfaceEncodeProvider {
         let contract = SurfaceBindingContract::new();
         let bind_group_layout = device.create_bind_group_layout(&contract.layout_descriptor());
         let vt_bind_group_layout = device.create_bind_group_layout(&surface_vt_layout_descriptor());
+        let masked_feedback_layout = device.create_bind_group_layout(
+            &crate::material::virtual_texture::masked_feedback::layout_descriptor(),
+        );
+        let masked_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("prism-surface-masked-demand-layout".into()),
+            bind_group_layouts: vec![
+                bind_group_layout,
+                vt_bind_group_layout,
+                masked_feedback_layout,
+            ],
+            push_constant_ranges: Vec::new(),
+        });
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("prism-surface-encode-pipeline-layout".into()),
             bind_group_layouts: vec![bind_group_layout, vt_bind_group_layout],
@@ -453,11 +487,32 @@ impl SurfaceEncodeProvider {
         });
         let module =
             device.create_shader_module(&ShaderModuleDescriptor::wgsl(SURFACE_ENCODE_WGSL));
+        use prism_render_architecture::shader_package::{
+            ArtifactDigest, ModuleIdentity, ShaderPackageId,
+        };
+        let masked_identity = ModuleIdentity {
+            package: ShaderPackageId::new("prism.surface.masked-demand"),
+            digest: ArtifactDigest::from_bytes(SURFACE_ENCODE_WGSL.as_bytes()),
+            entry_point: "vs/vs_transform:fs_geometry_masked_feedback/fs_material".into(),
+            binding_layout_digest: ArtifactDigest::from_bytes(
+                format!(
+                    "{:?}/{:?}/{:?}",
+                    contract.layout_descriptor(),
+                    surface_vt_layout_descriptor(),
+                    crate::material::virtual_texture::masked_feedback::layout_descriptor()
+                )
+                .as_bytes(),
+            )
+            .0,
+        };
         Self {
             module,
             pipeline_layout,
             bind_group_layout,
             vt_bind_group_layout,
+            masked_feedback_layout,
+            masked_pipeline_layout,
+            masked_identity,
             contract,
         }
     }
@@ -486,11 +541,52 @@ impl SurfaceEncodeProvider {
         self.pipeline_layout
     }
 
-    /// Validates the canonical surface vertex ABI: position 0, normal 1, UV0 2.
+    /// Validates the canonical surface vertex ABI: position 0, normal 1, UV0 2
+    /// and optional UV1 4. UV1 is optional because admission supplies an
+    /// explicit UV0 alias for meshes that do not author a second set.
     pub fn validate_mesh_layout(layout: &[VertexBufferLayout]) -> Result<(), SurfaceRejection> {
         validate_attribute(layout, 0, true)?;
         validate_attribute(layout, 1, false)?;
-        validate_uv0(layout)
+        validate_uv0(layout)?;
+        validate_uv1(layout)
+    }
+
+    /// Returns the vertex layout consumed by both surface raster recipes.
+    ///
+    /// An authored UV1 remains at its real offset. If it is absent, the UV0
+    /// attribute is aliased in the same vertex buffer at location 4, preserving
+    /// the exact UV0 values without allocating or uploading a second stream.
+    pub fn surface_uv1_layout(
+        layout: &[VertexBufferLayout],
+    ) -> Result<Vec<VertexBufferLayout>, SurfaceRejection> {
+        Self::validate_mesh_layout(layout)?;
+        if layout
+            .iter()
+            .flat_map(|buffer| buffer.attributes.iter())
+            .any(|attribute| attribute.shader_location == SURFACE_UV1_LOCATION)
+        {
+            return Ok(layout.to_vec());
+        }
+
+        let mut normalized = layout.to_vec();
+        let (buffer_index, uv0) = normalized
+            .iter()
+            .enumerate()
+            .flat_map(|(index, buffer)| {
+                buffer
+                    .attributes
+                    .iter()
+                    .filter(|attribute| attribute.shader_location == SURFACE_UV0_LOCATION)
+                    .map(move |attribute| (index, *attribute))
+            })
+            .next()
+            .expect("validate_mesh_layout guarantees canonical UV0");
+        normalized[buffer_index].attributes.push(VertexAttribute {
+            format: uv0.format,
+            offset: uv0.offset,
+            shader_location: SURFACE_UV1_LOCATION,
+        });
+        Ok(normalized)
     }
 
     /// Validates the target portion of a mesh variant, including single sampling.
@@ -702,6 +798,15 @@ impl SurfaceEncodeProvider {
     }
 }
 
+/// Normalizes a mesh layout for the production surface encoder. This free
+/// function keeps queue admission independent from provider internals while
+/// preserving one canonical UV1 fallback rule for direct and bin paths.
+pub fn surface_uv1_layout(
+    layout: &[VertexBufferLayout],
+) -> Result<Vec<VertexBufferLayout>, SurfaceRejection> {
+    SurfaceEncodeProvider::surface_uv1_layout(layout)
+}
+
 fn buffer_entry(binding: u32, buffer: BufferId, size: u64) -> BindGroupEntry {
     BindGroupEntry {
         binding,
@@ -761,6 +866,20 @@ fn validate_uv0(layout: &[VertexBufferLayout]) -> Result<(), SurfaceRejection> {
     }
 }
 
+fn validate_uv1(layout: &[VertexBufferLayout]) -> Result<(), SurfaceRejection> {
+    let matches: Vec<_> = layout
+        .iter()
+        .flat_map(|buffer| buffer.attributes.iter())
+        .filter(|attribute| attribute.shader_location == SURFACE_UV1_LOCATION)
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(()),
+        [attribute] if attribute.format == VertexFormat::Float32x2 => Ok(()),
+        [attribute] => Err(SurfaceRejection::UnsupportedUv1Format(attribute.format)),
+        _ => Err(SurfaceRejection::DuplicateUv1),
+    }
+}
+
 /// Returns a shader source descriptor that callers can register in diagnostics.
 #[must_use]
 pub fn surface_encode_shader_descriptor() -> ShaderModuleDescriptor {
@@ -772,6 +891,37 @@ pub const SURFACE_ENCODE_WGSL: &str =
     include_str!(concat!(env!("OUT_DIR"), "/surface_encode.wgsl"));
 
 impl MeshPipelineProvider for SurfaceEncodeProvider {
+    fn masked_feedback_identity(
+        &self,
+    ) -> Option<&prism_render_architecture::shader_package::ModuleIdentity> {
+        Some(&self.masked_identity)
+    }
+    fn masked_feedback_layout(&self) -> Option<prism_render_driver::BindGroupLayoutId> {
+        Some(self.masked_feedback_layout)
+    }
+    fn masked_feedback_descriptor(
+        &self,
+        variant: &MeshPipelineKey,
+        transformed: bool,
+        secondary: bool,
+    ) -> Option<RenderPipelineDescriptor> {
+        let mut descriptor = if secondary {
+            self.make_secondary_descriptor(variant, transformed)
+        } else {
+            self.make_descriptor(variant, transformed)
+        };
+        descriptor.layout = Some(self.masked_pipeline_layout);
+        descriptor.label = Some("prism-surface-masked-demand".into());
+        if !secondary {
+            descriptor.fragment.as_mut().unwrap().entry_point =
+                "fs_geometry_masked_feedback".into();
+        }
+        Some(descriptor)
+    }
+    fn uses_surface_uv1_fallback(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self, variant: &MeshPipelineKey) -> RenderPipelineDescriptor {
         self.make_descriptor(variant, false)
     }
@@ -828,6 +978,27 @@ mod tests {
             step_mode: VertexStepMode::Vertex,
             attributes,
         }]
+    }
+
+    fn masked_identity() -> prism_render_architecture::shader_package::ModuleIdentity {
+        use prism_render_architecture::shader_package::{
+            ArtifactDigest, ModuleIdentity, ShaderPackageId,
+        };
+        ModuleIdentity {
+            package: ShaderPackageId::new("prism.surface.masked-demand"),
+            digest: ArtifactDigest::from_bytes(SURFACE_ENCODE_WGSL.as_bytes()),
+            entry_point: "vs/vs_transform:fs_geometry_masked_feedback/fs_material".into(),
+            binding_layout_digest: ArtifactDigest::from_bytes(
+                format!(
+                    "{:?}/{:?}/{:?}",
+                    SurfaceBindingContract::new().layout_descriptor(),
+                    surface_vt_layout_descriptor(),
+                    crate::material::virtual_texture::masked_feedback::layout_descriptor()
+                )
+                .as_bytes(),
+            )
+            .0,
+        }
     }
 
     fn variant() -> MeshPipelineKey {
@@ -959,11 +1130,101 @@ mod tests {
     }
 
     #[test]
-    fn shader_declares_and_forwards_uv0_without_synthesizing_coordinates() {
+    fn uv1_is_optional_but_real_or_explicitly_aliased_in_the_surface_layout() {
+        let no_uv1 = layout(true, true, true);
+        let normalized = SurfaceEncodeProvider::surface_uv1_layout(&no_uv1)
+            .expect("UV0 supplies the explicit UV1 fallback");
+        let uv0 = normalized[0]
+            .attributes
+            .iter()
+            .find(|attribute| attribute.shader_location == SURFACE_UV0_LOCATION)
+            .expect("UV0 remains present");
+        let uv1 = normalized[0]
+            .attributes
+            .iter()
+            .find(|attribute| attribute.shader_location == SURFACE_UV1_LOCATION)
+            .expect("UV1 fallback is declared");
+        assert_eq!(uv1.format, VertexFormat::Float32x2);
+        assert_eq!(uv1.offset, uv0.offset);
+        assert_eq!(SurfaceEncodeProvider::validate_mesh_layout(&no_uv1), Ok(()));
+
+        let mut authored = no_uv1.clone();
+        authored[0].attributes.push(VertexAttribute {
+            format: VertexFormat::Float32x2,
+            offset: 32,
+            shader_location: SURFACE_UV1_LOCATION,
+        });
+        assert_eq!(
+            SurfaceEncodeProvider::surface_uv1_layout(&authored).unwrap(),
+            authored,
+            "an authored UV1 keeps its real offset"
+        );
+
+        let mut bad = no_uv1;
+        bad[0].attributes.push(VertexAttribute {
+            format: VertexFormat::Float32x3,
+            offset: 32,
+            shader_location: SURFACE_UV1_LOCATION,
+        });
+        assert_eq!(
+            SurfaceEncodeProvider::validate_mesh_layout(&bad),
+            Err(SurfaceRejection::UnsupportedUv1Format(
+                VertexFormat::Float32x3
+            ))
+        );
+    }
+
+    #[test]
+    fn shader_declares_both_uv_sets_and_does_not_synthesize_coordinates() {
         let source = SURFACE_ENCODE_WGSL;
         assert!(source.contains("@location(2) uv0: vec2<f32>"));
+        assert!(source.contains("@location(4) uv1: vec2<f32>"));
         assert!(source.contains("output.uv0 = uv0;"));
+        assert!(source.contains("output.uv1 = uv1;"));
+        assert!(source.contains("input.uv1"));
         assert!(!source.contains("world_position.xy"));
+    }
+
+    #[test]
+    fn material_gbuffer_packs_the_complete_current_sampled_response_in_budget() {
+        let bytes: u32 = SURFACE_MATERIAL_TARGET_FORMATS
+            .into_iter()
+            .map(TextureFormat::bytes_per_texel)
+            .sum();
+        assert_eq!(bytes, SURFACE_MATERIAL_BYTES_PER_SAMPLE);
+        assert_eq!(SURFACE_MATERIAL_TARGET_FORMATS[4], TextureFormat::R32Uint);
+        for declaration in [
+            "MATERIAL_C_FLAG_SURFACE_VALID",
+            "MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID",
+            "MATERIAL_C_FLAG_HAS_NORMAL_MAP",
+            "MATERIAL_C_FLAG_HAS_CLEARCOAT_NORMAL",
+            "sampled.texture_contract_valid",
+            "sampled.has_normal_map",
+            "sampled.has_clearcoat_normal",
+        ] {
+            assert!(
+                SURFACE_ENCODE_WGSL.contains(declaration),
+                "missing packed sampled-response ABI field: {declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_encode_rejects_malformed_texture_ranges_before_default_sampling() {
+        let source = SURFACE_ENCODE_WGSL;
+        let range_guard = source
+            .find("header.texture_offset > rows_len || header.texture_count > rows_len - header.texture_offset")
+            .expect("surface encode must guard the authored texture row range");
+        let invalidation = source[range_guard..]
+            .find("sampled.texture_contract_valid = false;")
+            .expect("malformed texture ranges must invalidate the sampled contract");
+        let return_after_invalidation = source[range_guard..]
+            .find("return sampled;")
+            .expect("malformed texture ranges must return the invalid sampled record");
+        assert!(
+            invalidation < return_after_invalidation,
+            "surface encode must invalidate before returning its sampled defaults"
+        );
     }
 
     #[test]
@@ -1008,9 +1269,13 @@ mod tests {
         assert_eq!(descriptor.entries[1].visibility, ShaderStages::FRAGMENT);
         assert_eq!(
             core::mem::size_of::<prism_render_material::GpuMaterialHeader>(),
-            116
+            124 // ABI10: 31 header words, including the optical parameter span.
         );
-        for (entry, size) in descriptor.entries[2..].iter().zip([116, 4, 32]) {
+        assert_eq!(
+            core::mem::size_of::<prism_render_material::GpuMaterialTexture>(),
+            48
+        );
+        for (entry, size) in descriptor.entries[2..].iter().zip([124, 4, 48]) {
             assert_eq!(
                 entry.ty,
                 BindingType::Buffer {
@@ -1043,6 +1308,9 @@ mod tests {
             pipeline_layout: PipelineLayoutId::from_parts(3, 4),
             bind_group_layout: prism_render_driver::BindGroupLayoutId::from_parts(5, 6),
             vt_bind_group_layout: prism_render_driver::BindGroupLayoutId::from_parts(7, 8),
+            masked_feedback_layout: prism_render_driver::BindGroupLayoutId::from_parts(11, 12),
+            masked_pipeline_layout: PipelineLayoutId::from_parts(9, 10),
+            masked_identity: masked_identity(),
             contract: SurfaceBindingContract::new(),
         };
         let mesh_layout = layout(true, true, true);
@@ -1125,6 +1393,9 @@ mod tests {
             pipeline_layout: PipelineLayoutId::from_parts(3, 4),
             bind_group_layout: prism_render_driver::BindGroupLayoutId::from_parts(5, 6),
             vt_bind_group_layout: prism_render_driver::BindGroupLayoutId::from_parts(7, 8),
+            masked_feedback_layout: prism_render_driver::BindGroupLayoutId::from_parts(11, 12),
+            masked_pipeline_layout: PipelineLayoutId::from_parts(9, 10),
+            masked_identity: masked_identity(),
             contract: SurfaceBindingContract::new(),
         };
         let descriptor = provider
@@ -1196,6 +1467,9 @@ mod tests {
             pipeline_layout: PipelineLayoutId::from_parts(0, 0),
             bind_group_layout: prism_render_driver::BindGroupLayoutId::from_parts(0, 0),
             vt_bind_group_layout: prism_render_driver::BindGroupLayoutId::from_parts(0, 0),
+            masked_feedback_layout: prism_render_driver::BindGroupLayoutId::from_parts(0, 0),
+            masked_pipeline_layout: PipelineLayoutId::from_parts(0, 0),
+            masked_identity: masked_identity(),
             contract: SurfaceBindingContract::new(),
         };
         let complete = SurfaceResourceSet {
@@ -1259,6 +1533,9 @@ mod tests {
             pipeline_layout: PipelineLayoutId::from_parts(3, 4),
             bind_group_layout: prism_render_driver::BindGroupLayoutId::from_parts(5, 6),
             vt_bind_group_layout: prism_render_driver::BindGroupLayoutId::from_parts(7, 8),
+            masked_feedback_layout: prism_render_driver::BindGroupLayoutId::from_parts(11, 12),
+            masked_pipeline_layout: PipelineLayoutId::from_parts(9, 10),
+            masked_identity: masked_identity(),
             contract: SurfaceBindingContract::new(),
         };
         let frame = BufferId::from_parts(7, 8);
@@ -1340,7 +1617,8 @@ mod tests {
         };
 
         let provider = SurfaceEncodeProvider::new(&device);
-        let layout = layout(true, true, true);
+        let layout = SurfaceEncodeProvider::surface_uv1_layout(&layout(true, true, true))
+            .expect("the physical surface fixture must publish the canonical UV1 alias");
         let mut descriptor = provider
             .try_descriptor(&variant(), &layout)
             .expect("valid surface-encode descriptor");

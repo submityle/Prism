@@ -23,6 +23,7 @@ const ROW_SAMPLER_LOD_MIN: u32 = $ROW_SAMPLER_LOD_MINu;
 const ROW_SAMPLER_LOD_MAX: u32 = $ROW_SAMPLER_LOD_MAXu;
 const ROW_SAMPLER_ANISOTROPY: u32 = $ROW_SAMPLER_ANISOTROPYu;
 const RECORDS_PER_LANE: u32 = $RECORDS_PER_LANEu;
+const MASKED_SAMPLE_WORDS: u32 = $MASKED_SAMPLE_WORDSu;
 
 struct Params {
     width: u32,
@@ -34,8 +35,8 @@ struct Params {
     row_phase: u32,
     sample_phase: u32,
     tap_budget: u32,
-    padding0: u32,
-    padding1: u32,
+    input_mode: u32,
+    raw_offset: u32,
     padding2: u32,
 }
 @group(0) @binding(0) var surface_id: texture_2d<u32>;
@@ -47,6 +48,7 @@ struct Params {
 @group(0) @binding(6) var<storage, read> parameters: array<u32>;
 @group(0) @binding(7) var surface_gradients: texture_2d<f32>;
 @group(0) @binding(8) var surface_certification: texture_2d<u32>;
+@group(0) @binding(9) var<storage, read> masked_samples: array<u32>;
 
 // Reduce before scaling to keep finite, very large UVs out of integer casts.
 // Addressing still happens for each texel, including taps across wrap seams.
@@ -102,12 +104,32 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     else { phase += center; }
     let pixel_index = start + phase;
     let pixel = vec2<i32>(i32(pixel_index % params.width), i32(pixel_index / params.width));
-    let data = textureLoad(surface_data, pixel, 0);
-    // C authenticates A's derivative interpretation.
-    let certification = textureLoad(surface_certification, pixel, 0).x >> 24u;
-    if (certification & ~31u) != 0u || (certification & 0x13u) != 0x13u { return; }
-    let gradients = textureLoad(surface_gradients, pixel, 0);
-    let material = textureLoad(surface_id, pixel, 0).x;
+    var data: vec4<f32>;
+    var gradients: vec4<f32>;
+    var material: u32;
+    var generation: u32 = 0u;
+    var revision: u32 = 0u;
+    if params.input_mode == 0u {
+        data = textureLoad(surface_data, pixel, 0);
+        // C authenticates A's derivative interpretation; legacy emissive/metallic
+        // payloads must never be interpreted as UV derivatives.
+        let certification = textureLoad(surface_certification, pixel, 0).x >> 24u;
+        if (certification & ~31u) != 0u || (certification & 0x13u) != 0x13u { return; }
+        gradients = textureLoad(surface_gradients, pixel, 0);
+        material = textureLoad(surface_id, pixel, 0).x;
+    } else if params.input_mode == 1u {
+        if params.width != 32u || params.height != 1u { return; }
+        let capacity = arrayLength(&masked_samples) / MASKED_SAMPLE_WORDS;
+        if params.raw_offset > capacity || pixel_index >= capacity - params.raw_offset { return; }
+        let base = (params.raw_offset + pixel_index) * MASKED_SAMPLE_WORDS;
+        if masked_samples[base] != 1u || masked_samples[base+7u] != 0u { return; }
+        material = masked_samples[base+1u];
+        generation = masked_samples[base+2u]; revision = masked_samples[base+3u];
+        data = vec4<f32>(bitcast<f32>(masked_samples[base+4u]),
+            bitcast<f32>(masked_samples[base+5u]), 0.0, bitcast<f32>(masked_samples[base+6u]));
+        gradients = bitcast<vec4<f32>>(vec4<u32>(masked_samples[base+8u], masked_samples[base+9u],
+            masked_samples[base+10u], masked_samples[base+11u]));
+    } else { return; }
     // Surface encode admits only finite, strictly positive UV footprints.
     // Clears and discarded fragments have zero data, even when material 0
     // is live. They must not consume residency for that unrelated material.
@@ -119,6 +141,8 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     if material >= arrayLength(&headers) / HEADER_WORDS { return; }
     let header = material * HEADER_WORDS;
     if headers[header + HEADER_ACTIVE] != 1u { return; }
+    if params.input_mode == 1u && (headers[header+HEADER_GENERATION] != generation
+        || headers[header+HEADER_REVISION] != revision) { return; }
     let offset = headers[header + HEADER_OFFSET];
     var count = headers[header + HEADER_COUNT];
     let optical_size = headers[header + HEADER_OPTICAL_SIZE];
