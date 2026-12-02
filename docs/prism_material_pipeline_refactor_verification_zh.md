@@ -2250,3 +2250,24 @@ ParameterBlend；GPU-only 篡改 magic、mode、数量、NaN energy、reserved w
 本轮只关闭解析灯入射数据的生产接线及 GPU 消费：secondary-hit 遮挡重追踪、area/IBL、
 ray footprint/LOD、完整 view、共享透明/阴影 coverage、完整层间传输、独立 PT 整图、作者
 工具、第二后端和 P50/P95/P99 预算仍开放，不能据此签发完整默认 GI 或 Substrate 完成。
+
+### 8.39.1 重新编译当前共享树后的主帧复验
+
+§8.39 的两个失败来自该节已经编译完成的旧二进制；共享树的 sampler feedback 实现随后
+继续更新。保留旧失败日志，用新独立 target
+`/private/tmp/prism-material-frame-demand.x5QWxi8x` 重新编译全部当前 integration 源码及依赖，
+配置仍为 offline、incremental=0、test debug=0、jobs 2。没有采用旧二进制冒充当前源码。
+
+- 矩形 mip 用例单独严格 Metal：**1 passed / 0 failed**。
+- 当前主帧完整 13 项，严格 Metal、单线程：**13 passed / 0 failed / 0 ignored**。
+- 移除定位时添加的末次 missing-page 日志后，重新编译并再次运行全套：
+  **13 passed / 0 failed / 0 ignored / 0 filtered out**。40 帧等待上限、原有断言、
+  response 0.003 / HDR 0.004 容差均未更改；未改生产逻辑来消除这两项失败。
+
+这次结果包含当前并行 sampler/反馈代码，不是解析灯提交的独立 HEAD 验证，不把同一共享树
+的通过宣称为完整 workspace、完整 GI 或独立 PT 验收。原始编译及读回日志归档到
+`/private/tmp/prism-material-frame-evidence.tqJh4fil`，本轮约 0.95 GiB 的独立 target 在归档后
+清理。失败和修正后的成功均保留，不覆盖 §8.39 的原始记录。
+
+设计 §17.7.6 同步当前发布前策略：不增加旧 API/ABI reader 兼容层，producer、consumer、
+shader、缓存和门禁一起更新。该策略不放松当前协议内帧飞行资源的 ownership/completion。
