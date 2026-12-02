@@ -123,6 +123,7 @@ impl CoveredTraceGpu {
         scene: &BorrowedPackedTraceScene<'_>,
         buffers: [TraceGraphBuffer; 4], // rays, configuration, hits, quality
         ray_count: u32,
+        feedback: Option<super::TraceGiFeedbackConfig>,
         response_link: &str,
         bindless: bool,
     ) -> Result<
@@ -311,6 +312,14 @@ impl CoveredTraceGpu {
                 textures[1].words,
                 textures[2].words,
                 ray_count,
+                if feedback.is_some() {
+                    ray_count * super::HIT_WORDS as u32
+                } else {
+                    0
+                },
+                if feedback.is_some() { ray_count } else { 0 },
+                feedback.map_or(0, |config| config.phase as u32),
+                feedback.map_or(0, |config| (config.phase >> 32) as u32),
             ]),
         );
         if self
@@ -359,7 +368,7 @@ impl CoveredTraceGpu {
                 resource: rhi::BindingResource::Buffer {
                     buffer: frame.counts,
                     offset: 0,
-                    size: Some(16),
+                    size: Some(32),
                 },
             });
             for (binding, view) in [3, 4, 5].into_iter().zip(views) {
@@ -440,7 +449,7 @@ pub(super) struct CoveredFrameBindings {
 impl CoveredFrameBindings {
     pub fn new(device: Arc<dyn RenderDevice + Send + Sync>) -> Self {
         let counts = device.create_buffer(&rhi::BufferDescriptor::new(
-            16,
+            32,
             rhi::BufferUsages::UNIFORM | rhi::BufferUsages::COPY_DST,
         ));
         Self {
@@ -452,7 +461,7 @@ impl CoveredFrameBindings {
     pub fn counts_buffer(&self) -> TraceGraphBuffer {
         TraceGraphBuffer {
             id: self.counts,
-            size_bytes: 16,
+            size_bytes: 32,
         }
     }
 }
@@ -507,6 +516,13 @@ pub(super) fn shader_source(response_link: &str, bindless: bool) -> String {
         if ri>=covered_counts.w || ri>=arrayLength(&trace_hits)/28u || ri>=arrayLength(&covered_output)/44u {return;}
         let result=covered_trace(ri);
         for(var i=0u;i<44u;i++) {covered_output[ri*44u+i]=result[i];}
+        if covered_counts.feedback.y==covered_counts.w && covered_counts.feedback.y>0u
+            && covered_counts.feedback.x==covered_counts.w*44u
+            && covered_counts.feedback.x<=arrayLength(&covered_output)
+            && covered_counts.feedback.y<=(arrayLength(&covered_output)-covered_counts.feedback.x)/12u {
+            let base=covered_counts.feedback.x+ri*12u;
+            for(var i=0u;i<12u;i++) {covered_output[base+i]=covered_feedback_sample[i];}
+        }
     "#).expect("native evaluator entry");
     let source = source.replace(
         "var<storage, read_write> evaluations: array<NativeGiMaterialEvaluationRecord>",
@@ -520,7 +536,38 @@ const TEXTURE_READS: &str = r#"
 @group(0) @binding(3) var covered_nodes:texture_2d_array<u32>;
 @group(0) @binding(4) var covered_triangles:texture_2d_array<u32>;
 @group(0) @binding(5) var covered_attributes:texture_2d_array<u32>;
-@group(0) @binding(7) var<uniform> covered_counts:vec4<u32>;
+struct CoveredCounts { x:u32, y:u32, z:u32, w:u32, feedback:vec4<u32>, }
+@group(0) @binding(7) var<uniform> covered_counts:CoveredCounts;
+var<private> covered_feedback_sample:array<u32,12>;
+var<private> covered_feedback_rank:u32;
+var<private> covered_feedback_triangle:u32;
+fn covered_feedback_hash(value:u32)->u32 {
+    var x=value;x=(x^(x>>16u))*0x7feb352du;
+    x=(x^(x>>15u))*0x846ca68bu;return x^(x>>16u);
+}
+fn covered_feedback_consider(ri:u32,hit:array<u32,44>) {
+    if covered_counts.feedback.y==0u || hit[41u]!=1u {return;}
+    // The caller already verified this boundary's independent coverage. A
+    // legal hole contributes demand before it is skipped; invalid identities
+    // and unknown footprints never acquire a known LOD0 request.
+    let footprint=native_hit_footprint(hit);
+    if !footprint.valid || footprint.known!=1u {return;}
+    let seed=covered_feedback_hash(covered_counts.feedback.z
+        ^covered_feedback_hash(covered_counts.feedback.w^0x9e3779b9u)^ri);
+    let rank=covered_feedback_hash(hit[5u]^seed);
+    if covered_feedback_sample[0u]!=0u && (rank>covered_feedback_rank
+        || (rank==covered_feedback_rank && hit[5u]>=covered_feedback_triangle)) {return;}
+    covered_feedback_rank=rank;covered_feedback_triangle=hit[5u];
+    covered_feedback_sample[0u]=1u;
+    covered_feedback_sample[1u]=hit[8u];
+    covered_feedback_sample[2u]=hit[9u];
+    covered_feedback_sample[3u]=hit[10u];
+    covered_feedback_sample[4u]=hit[18u];
+    covered_feedback_sample[5u]=hit[19u];
+    covered_feedback_sample[6u]=bitcast<u32>(footprint.scalar);
+    covered_feedback_sample[7u]=0u;
+    for(var i=0u;i<4u;i++){covered_feedback_sample[8u+i]=hit[36u+i];}
+}
 fn nodes_length()->u32{return covered_counts.x;}
 fn attributes_length()->u32{return covered_counts.z;}
 fn nodes_word(i:u32)->u32{if i>=covered_counts.x {return 0xffffffffu;}let n=textureDimensions(covered_nodes);let t=i/4u;let row=t/n.x;return textureLoad(covered_nodes,vec2<i32>(i32(t%n.x),i32(row%n.y)),i32(row/n.y),0)[i%4u];}
@@ -684,6 +731,7 @@ fn covered_trace(ri:u32)->array<u32,44> {
                     if covered_hit[0u]==1u {
                         let coverage=native_query_hit_coverage(covered_hit);
                         if coverage.valid {
+                            covered_feedback_consider(ri,covered_hit);
                             // Fractional coverage still represents a boundary;
                             // transmittance estimators own its stochastic use.
                             if coverage.coverage==0.0 {continue;}

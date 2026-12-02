@@ -12,9 +12,9 @@ use prism_render_architecture::ray_scene::{
     Bvh, GpuBvhBuffers, RayHitAttributeRecord, RayHitIdentity, Triangle, TRIANGLE_WORDS,
 };
 
-const RECEIVER_RAYS: u32 = 32;
+pub(super) const RECEIVER_RAYS: u32 = 32;
 
-fn projection_queue(app: &App) -> &DelayedQueue {
+pub(super) fn projection_queue(app: &App) -> &DelayedQueue {
     app.get_sub_app(RenderApp)
         .expect("native render sub-app")
         .world
@@ -23,7 +23,7 @@ fn projection_queue(app: &App) -> &DelayedQueue {
         .queue()
 }
 
-fn projection_wait(app: &App) {
+pub(super) fn projection_wait(app: &App) {
     assert!(
         app.get_sub_app(RenderApp)
             .expect("native render sub-app")
@@ -35,7 +35,7 @@ fn projection_wait(app: &App) {
     );
 }
 
-fn projection_frame(app: &App) -> u64 {
+pub(super) fn projection_frame(app: &App) -> u64 {
     app.get_sub_app(RenderApp)
         .expect("native render sub-app")
         .world
@@ -43,7 +43,7 @@ fn projection_frame(app: &App) -> u64 {
         .frame_index()
 }
 
-fn projection_counters(app: &App) -> (u64, u64, u64) {
+pub(super) fn projection_counters(app: &App) -> (u64, u64, u64) {
     let stats = app
         .get_sub_app(RenderApp)
         .expect("native render sub-app")
@@ -64,7 +64,7 @@ fn projection_report(app: &App) -> ReceiverFootprintReport {
         .receiver_footprint_report()
 }
 
-fn assert_projection_source(app: &App) {
+pub(super) fn assert_projection_source(app: &App) {
     let plan = app
         .get_sub_app(RenderApp)
         .expect("native render sub-app")
@@ -113,7 +113,7 @@ fn assert_projection_submitted(app: &App) -> ReceiverFootprintReport {
     report
 }
 
-fn projection_center(app: &App) -> [f32; 4] {
+pub(super) fn projection_center(app: &App) -> [f32; 4] {
     let (key, target) = target_snapshot(app);
     let queue = projection_queue(app);
     let normals = queue
@@ -216,7 +216,7 @@ fn projection_scene(app: &App, fixture: &SceneFixture) -> LightingTraceSceneInpu
     input
 }
 
-fn projection_app() -> Option<(App, Arc<CompletionGate>, SceneFixture, [f32; 4])> {
+pub(super) fn projection_app() -> Option<(App, Arc<CompletionGate>, SceneFixture, [f32; 4])> {
     let (gate, instance) = require_adapter()?;
     let mut config = RenderAppConfig::new(rhi::Extent3d::new_2d(INITIAL_WIDTH, INITIAL_HEIGHT));
     config.lighting_tier = Tier::Balanced;

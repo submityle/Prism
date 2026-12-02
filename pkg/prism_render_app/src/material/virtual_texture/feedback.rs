@@ -1,4 +1,4 @@
-//! Automatic, queue-ordered Native camera feedback. No CPU pixel substitute.
+//! Automatic, queue-ordered Native camera, masked and GI feedback.
 //!
 //! Cleanup submits one auxiliary graph across all submitted views. The next
 //! PrepareAssets polls at most two RHI tickets once and delivers their original
@@ -15,6 +15,7 @@ use std::{
 };
 
 use prism_ecs::prelude::{Res, ResMut, Resource, World};
+use prism_render_architecture::ray_scene::NATIVE_GI_TRACE_HIT_WORDS;
 use prism_render_architecture::texture_streaming::TexturePageKey;
 use prism_render_driver::{self as rhi, FrameSync, Instance, RenderDevice, RenderQueue};
 use prism_render_graph::{
@@ -37,6 +38,9 @@ use super::{
 type MaskedInput<D> = Option<(Arc<MaskedFeedbackBatch<D>>, u32)>;
 use crate::{
     display_transform_gpu::OffscreenFrameOutput,
+    lighting_trace_gpu::{
+        gi_feedback::GiFeedbackPublication, LightingTraceState, TraceGraphBuffer,
+    },
     material::{MaterialBufferSnapshot, MaterialParameterBuffers, RenderMaterials},
     runtime_resource::RenderRuntimeResource,
     surface_view_targets::{SurfaceViewOutput, SurfaceViewTargets},
@@ -54,6 +58,45 @@ const WORKGROUP: u32 = 64;
 // Directional sampling reserves this many records for EACH anisotropic tap.
 const RECORDS_PER_LANE: usize = 8;
 const WORKING_SET_TTL: u64 = 32;
+
+/// Physical binding identity only: a cached recipe must not own a trace frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GiInputKey {
+    view: usize,
+    mode: u32,
+    buffer: TraceGraphBuffer,
+    offset_words: u32,
+    samples: u32,
+}
+
+impl GiInputKey {
+    fn new(view: usize, buffer: TraceGraphBuffer, offset_words: u32, samples: u32) -> Option<Self> {
+        let words = buffer.size_bytes / 4;
+        let expected_offset = u64::from(samples).checked_mul(NATIVE_GI_TRACE_HIT_WORDS as u64)?;
+        let end = u64::from(offset_words).checked_add(u64::from(samples) * SAMPLE_WORDS as u64)?;
+        if samples == 0
+            || u64::from(offset_words) != expected_offset
+            || buffer.size_bytes % 4 != 0
+            || words > u64::from(u32::MAX)
+            || end > words
+        {
+            return None;
+        }
+        Some(Self {
+            view,
+            mode: 2,
+            buffer,
+            offset_words,
+            samples,
+        })
+    }
+}
+
+fn gi_fits_limits(device: &impl RenderDevice, buffer: TraceGraphBuffer) -> bool {
+    let limits = &device.capabilities().limits;
+    buffer.size_bytes <= limits.max_storage_buffer_binding_size
+        && buffer.size_bytes <= limits.max_buffer_size
+}
 
 /// One exact submission identity owns the aggregate. A page retains its last
 /// observed submission frame, never the frame of an unrelated later readback.
@@ -137,6 +180,11 @@ pub struct NativeVtFeedbackStatus {
     pub last_skip: Option<&'static str>,
     /// Auxiliary graphs successfully submitted on the Native runtime.
     pub submissions: u64,
+    /// Submitted auxiliary graphs that actually selected the GI logical input.
+    pub gi_submissions: u64,
+    /// Ray sample positions selected by those graphs, before GPU validity checks;
+    /// excludes material-row/tap expansion and unsampled producer capacity.
+    pub gi_samples: u64,
     /// Successfully delivered and decoded readbacks, including empty batches.
     pub completed: u64,
     /// Unique requests delivered to the scheduler, before its stale filtering.
@@ -176,6 +224,8 @@ impl NativeVtFeedbackStatus {
 struct Pending<D: RenderDevice> {
     ticket: Box<dyn rhi::BufferReadback>,
     owner: Arc<Batch<D>>,
+    // Delivery and queue completion independently pin the exact trace allocation.
+    _gi_owner: Option<Arc<GiFeedbackPublication>>,
     origin: NativeVtFeedbackOrigin,
     sources: BTreeMap<u32, MaterialVtSourceDescriptor>,
     generation: u64,
@@ -223,6 +273,7 @@ pub(crate) fn poll_feedback<I>(
     record: Res<RenderRecord>,
     mut state: ResMut<NativeVtFeedbackState<I::Device>>,
     mut status: ResMut<NativeVtFeedbackStatus>,
+    mut trace: ResMut<LightingTraceState>,
     mut scheduler: Option<ResMut<NativeVtScheduler>>,
     vt: Option<Res<NativeMaterialVt<I::Device>>>,
     sources: Option<Res<NativeVtSources>>,
@@ -323,6 +374,9 @@ pub(crate) fn poll_feedback<I>(
         }
     }
     status.pending = state.pending.len();
+    // The auxiliary copy's owners were processed above. Retire only slots
+    // without any graph/readback reader, before VT Prepare tries either slice.
+    trace.retire_feedback_inputs(record.frame_index, generation);
 }
 
 /// Runs after Phase on the same device/queue. One batch and origin cover the
@@ -350,6 +404,7 @@ pub(crate) fn capture_feedback<I>(
         Res<OffscreenFrameOutput>,
         Res<TextureTargetRegistry<I::Device>>,
     ),
+    trace: Res<LightingTraceState>,
 ) where
     I: Instance + Send + Sync + 'static,
     I::Adapter: Send + Sync + 'static,
@@ -498,6 +553,37 @@ pub(crate) fn capture_feedback<I>(
             }
         }
     }
+    // A stale, mismatched or oversized GI stream omits only this input. The
+    // camera and pre-discard masked inputs retain their existing admission.
+    let gi = trace
+        .feedback_publication()
+        .filter(|publication| {
+            publication.matches(&erased, generation, frame, &snapshot)
+                && GiInputKey::new(
+                    views.len(),
+                    publication.buffer,
+                    publication.offset_words,
+                    publication.samples,
+                )
+                .is_some()
+                && gi_fits_limits(&*device, publication.buffer)
+        })
+        .cloned();
+    let gi_key = gi.as_ref().and_then(|publication| {
+        GiInputKey::new(
+            views.len(),
+            publication.buffer,
+            publication.offset_words,
+            publication.samples,
+        )
+    });
+    if let Some(input) = gi_key {
+        // Raw input does not sample these textures, but all layout entries
+        // still need valid bindings from an actually submitted view.
+        views.push(views[0]);
+        masked.push(None);
+        extents.push([input.samples, 1]);
+    }
     let (max_rows, tap_budget) = capture_shape(&materials);
     let sampling = plan_samples_with_tap_budget(&extents, max_rows, frame, tap_budget);
     let records = sampling
@@ -535,6 +621,7 @@ pub(crate) fn capture_feedback<I>(
                 .map(|(batch, offset)| (batch.stream, *offset))
         })
         .collect();
+    key.gi = gi_key;
     let batch = match batch_slot(&state.batches, &key) {
         BatchSlot::Reuse(slot) => {
             status.reuses = status.reuses.saturating_add(1);
@@ -581,12 +668,16 @@ pub(crate) fn capture_feedback<I>(
     // ticket, graph lease or completion callback prevents entering this path.
     batch.last_used.store(frame, Ordering::Relaxed);
     batch.write_uniforms(&views, &sampling, runtime.queue());
-    let graph = batch.graph(&views, &sampling);
+    let graph = batch.graph_with_gi(&views, &sampling, gi.as_ref());
+    // Only selected GI work contributes to evidence or pins a pending ticket.
+    let gi_samples = selected_gi_samples(gi_key, &sampling);
+    let gi_owner = gi.filter(|_| gi_samples != 0);
     state.last_capture = Some(frame);
     let submitted = crate::native_frame::execute_native_graph(&mut execution, runtime, graph);
     let ticket = match submitted {
         Ok(_) => {
             status.submissions = status.submissions.saturating_add(1);
+            record_gi_submission(&mut status, gi_samples);
             status.last_submitted_frame = Some(frame);
             runtime.queue().request_buffer_readback(
                 &[rhi::BufferReadbackRange {
@@ -602,6 +693,7 @@ pub(crate) fn capture_feedback<I>(
             // Register retention even when submission reported failure: a
             // backend may already have consumed recorded commands.
             retain_through_completion(runtime.queue(), batch.clone());
+            retain_gi_through_completion(runtime.queue(), gi_owner);
             if let Err(error) = targets.seal_submissions(runtime) {
                 status.error(error);
             }
@@ -611,6 +703,7 @@ pub(crate) fn capture_feedback<I>(
     // This callback is AFTER the readback copy, including failed admission.
     // Dropping state/ticket or recovering cannot retire submitted GPU objects.
     retain_through_completion(runtime.queue(), batch.clone());
+    retain_gi_through_completion(runtime.queue(), gi_owner.clone());
     if let Err(error) = targets.seal_submissions(runtime) {
         status.error(error);
         return;
@@ -621,6 +714,7 @@ pub(crate) fn capture_feedback<I>(
             state.pending.push(Pending {
                 ticket,
                 owner: batch,
+                _gi_owner: gi_owner,
                 origin,
                 sources: source_metadata,
                 generation,
@@ -633,6 +727,30 @@ pub(crate) fn capture_feedback<I>(
         }
     }
     status.pending = state.pending.len();
+}
+
+fn record_gi_submission(status: &mut NativeVtFeedbackStatus, samples: u32) {
+    if samples != 0 {
+        status.gi_submissions = status.gi_submissions.saturating_add(1);
+        status.gi_samples = status.gi_samples.saturating_add(u64::from(samples));
+    }
+}
+
+fn selected_gi_samples(input: Option<GiInputKey>, sampling: &[Sampling]) -> u32 {
+    input
+        .and_then(|input| {
+            sampling
+                .iter()
+                .find(|sample| sample.view == input.view)
+                .map(|sample| sample.samples)
+        })
+        .unwrap_or(0)
+}
+
+fn retain_gi_through_completion(queue: &impl FrameSync, owner: Option<Arc<GiFeedbackPublication>>) {
+    if let Some(owner) = owner {
+        queue.on_submitted_work_done(Box::new(move || drop(owner)));
+    }
 }
 
 fn retain_through_completion<D: RenderDevice + Send + Sync + 'static>(
@@ -903,6 +1021,7 @@ fn feedback_shader() -> String {
         ),
         ("$RECORDS_PER_LANE", RECORDS_PER_LANE),
         ("$MASKED_SAMPLE_WORDS", SAMPLE_WORDS),
+        ("$GI_HIT_WORDS", NATIVE_GI_TRACE_HIT_WORDS),
     ];
     // Raster, sampling and demand use the exact same footprint implementation.
     let mut source = String::from(MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE);
@@ -1064,6 +1183,7 @@ struct BatchKey {
     views: Vec<RenderTarget>,
     sampling: Vec<(usize, u32, u32, u32, u32, u32)>,
     masked: Vec<Option<(rhi::BufferId, u32)>>,
+    gi: Option<GiInputKey>,
 }
 impl BatchKey {
     fn new(
@@ -1076,6 +1196,7 @@ impl BatchKey {
             rows: snapshot.textures(),
             parameters: snapshot.parameters(),
             masked: vec![],
+            gi: None,
             views: views.to_vec(),
             sampling: sampling
                 .iter()
@@ -1178,6 +1299,7 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
         batch.output = Some(output);
         for sample in sampling {
             let target = &views[sample.view];
+            let raw = batch.raw_binding(sample.view);
             let uniform = device.create_buffer(&rhi::BufferDescriptor::new(
                 PARAM_BYTES,
                 rhi::BufferUsages::UNIFORM | rhi::BufferUsages::COPY_DST,
@@ -1234,24 +1356,27 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                             target.surface_material_c_view(),
                         ),
                     },
-                    entry(
-                        9,
-                        masked
-                            .get(sample.view)
-                            .and_then(Option::as_ref)
-                            .map_or(batch.snapshot.headers(), |(stream, _)| stream.stream),
-                        if masked.get(sample.view).is_some_and(Option::is_some) {
-                            STREAM_BYTES
-                        } else {
-                            u64::from(batch.snapshot.header_capacity())
-                                * size_of::<GpuMaterialHeader>() as u64
-                        },
-                    ),
+                    entry(9, raw.0, raw.1),
                 ],
             });
             batch.groups.push(group);
         }
         batch
+    }
+
+    fn raw_binding(&self, view: usize) -> (rhi::BufferId, u64) {
+        if let Some(input) = self.key.gi.filter(|input| input.view == view) {
+            return (input.buffer.id, input.buffer.size_bytes);
+        }
+        if let Some((owner, _)) = self.masked.get(view).and_then(Option::as_ref) {
+            if let Some(owner) = owner.upgrade() {
+                return (owner.stream, STREAM_BYTES);
+            }
+        }
+        (
+            self.snapshot.headers(),
+            u64::from(self.snapshot.header_capacity()) * size_of::<GpuMaterialHeader>() as u64,
+        )
     }
 
     fn write_uniforms(
@@ -1267,16 +1392,19 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                 .get(sample.view)
                 .and_then(Option::as_ref)
                 .map(|(_, offset)| *offset);
+            let gi = self.key.gi.filter(|input| input.view == sample.view);
             queue.write_buffer(
                 self.uniforms[index],
                 0,
                 bytemuck::cast_slice(&[
-                    if raw_offset.is_some() {
+                    if let Some(input) = gi {
+                        input.samples
+                    } else if raw_offset.is_some() {
                         SAMPLES_PER_DRAW as u32
                     } else {
                         target.viewport().width
                     },
-                    if raw_offset.is_some() {
+                    if gi.is_some() || raw_offset.is_some() {
                         1
                     } else {
                         target.viewport().height
@@ -1288,15 +1416,26 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                     sample.row_phase,
                     sample.sample_phase,
                     sample.tap_budget,
-                    u32::from(raw_offset.is_some()),
-                    raw_offset.unwrap_or(0),
+                    gi.map_or(u32::from(raw_offset.is_some()), |input| input.mode),
+                    gi.map_or(raw_offset.unwrap_or(0), |input| input.offset_words),
                     0,
                 ]),
             );
         }
     }
 
+    /// Legacy/no-GI tests own any bare external buffers in their fixtures.
+    #[cfg(test)]
     fn graph(self: &Arc<Self>, views: &[RenderTarget], sampling: &[Sampling]) -> RenderGraph {
+        self.graph_with_gi(views, sampling, None)
+    }
+
+    fn graph_with_gi(
+        self: &Arc<Self>,
+        views: &[RenderTarget],
+        sampling: &[Sampling],
+        gi: Option<&Arc<GiFeedbackPublication>>,
+    ) -> RenderGraph {
         let mut graph = RenderGraph::new(views[sampling[0].view].viewport().extent());
         graph.retain_external_owner(self.clone());
         let buffer = |graph: &mut RenderGraph, name, id, size, usage| {
@@ -1338,6 +1477,29 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
             (self.records * RECORD_BYTES) as u64,
             rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_SRC,
         );
+        let gi = self
+            .key
+            .gi
+            .filter(|input| sampling.iter().any(|sample| sample.view == input.view))
+            .map(|input| {
+                let owner = gi.expect("selected GI demand requires the current publication");
+                debug_assert_eq!(
+                    Some(input),
+                    GiInputKey::new(input.view, owner.buffer, owner.offset_words, owner.samples),
+                );
+                let handle = graph.import_buffer(
+                    "native-vt-gi-demand",
+                    BufferDesc::new(input.buffer.size_bytes, rhi::BufferUsages::STORAGE),
+                    ImportedBuffer {
+                        buffer: input.buffer.id,
+                        entry_state: rhi::BufferState::storage_write(
+                            rhi::PipelineStages::COMPUTE_SHADER,
+                        ),
+                    },
+                );
+                graph.retain_external_owner(owner.clone());
+                (input.view, handle)
+            });
         for (index, sample) in sampling.iter().enumerate() {
             let target = &views[sample.view];
             let raw = self
@@ -1429,6 +1591,9 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                 if let Some(raw) = raw {
                     builder.read_storage_buffer(raw);
                 }
+                if let Some((_, handle)) = gi.filter(|(view, _)| *view == sample.view) {
+                    builder.read_storage_buffer(handle);
+                }
                 builder.read_uniform(uniform);
                 output = builder.write_storage_buffer(output);
                 move |ctx| {
@@ -1457,8 +1622,12 @@ impl<D: RenderDevice> Drop for Batch<D> {
 }
 
 #[cfg(test)]
-#[path = "feedback_tests.rs"]
-mod tests;
+mod tests {
+    include!("feedback_tests.rs");
+    mod gi_vt_feedback {
+        include!("../../../text/unit/gi_vt_feedback.rs");
+    }
+}
 
 #[cfg(test)]
 #[path = "masked_cache_tests.rs"]

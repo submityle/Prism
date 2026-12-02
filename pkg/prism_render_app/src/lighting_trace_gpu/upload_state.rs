@@ -123,6 +123,11 @@ impl TraceUploadState {
             }
             self.retired_evaluator_texture_owners.clear();
             self.retired_evaluator_vt_leases.clear();
+            // A reusable bind-group recipe is not an outstanding reader. Its
+            // last VT lease must not pin an inactive atlas slice forever when
+            // GI is disabled. The next preparation reacquires the exact lease;
+            // unchanged physical bindings can still reuse the cached group.
+            self.evaluator_vt_leases = None;
         }
     }
     pub fn pin_scene(&mut self, owner: Arc<dyn core::any::Any + Send + Sync>) {

@@ -172,3 +172,13 @@ view6/0、candidate8/0、producer1/0；严格 Metal 默认非空主帧30/0，含
 发光基线增加GI；同几何在不同extent下读取红mip0/蓝粗mip。详见材质核验§8.54和设计
 §17.7.35。该结果不代表逐像素receiver提取、normal-map/粗糙/介质多事件、GI页需求、
 完整全帧、独立PT、跨设备或生产性能预算完成。
+
+## 真实次级足印到 VT 页需求（2026-12-03）
+
+后续 GI raw12 producer 在独立 coverage 合法后、零覆盖 continue 之前保存真实命中UV与
+同一canonical梯度/scalar。每ray一个随phase轮转的候选，不改变hit44/ray28或最终可见性。
+原反馈shader新增有界GI输入，和camera/Masked共用sampler、页转换与异步聚合；未知仍
+不请求LOD0，已知零足印可请求mip0。精确尾部offset/count/creator/material snapshot与
+同帧Native提交认证后才捕获。停止GI后的完成期lease释放已有生产修正，详见材质设计
+§17.7.37、核验§8.56。该接线不关闭完整材质/semantic矩阵、normal-map/粗糙/介质多事件、
+逐像素receiver或完整GI/独立PT/跨设备预算。

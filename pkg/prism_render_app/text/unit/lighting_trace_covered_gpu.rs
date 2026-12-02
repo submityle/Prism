@@ -426,6 +426,7 @@ impl CoveredGpuFixture {
                 size,
                 None,
                 Some(self.input.clone()),
+                None,
             )
             .expect("real geometry and material tables must admit fused coverage");
         assert_eq!(recorder.hits.size_bytes, size);
@@ -1144,6 +1145,7 @@ fn hardware_covered_trace_evaluator_candidate_chain_selects_back_material_and_cl
                 hit_bytes,
                 Some(target),
                 Some(gpu.input.clone()),
+                None,
             )
             .expect("covered trace/evaluator/candidate chain must be admitted");
         assert!(recorder.covered_dispatch.is_some());
@@ -1562,4 +1564,9 @@ fn covered_word_texture_extent_pages_without_overflow_or_extra_storage_bindings(
         let (w, h, d) = word_texture_extent(u32::MAX as usize, 16384, 256).unwrap();
         assert!(u64::from(w) * u64::from(h) * u64::from(d) * 4 >= u64::from(u32::MAX));
     }
+}
+
+mod gi_feedback_tests {
+    use super::*;
+    include!("lighting_trace_gi_feedback.rs");
 }

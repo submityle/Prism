@@ -3246,3 +3246,70 @@ exit143，不当作失败数值或通过。未终止共享 Metal 服务。改为
 保留。专用 target 已用 `cargo clean --target-dir` 清理，`target-clean.log` 记录移除2677文件、
 **1.5GiB**；目录不存在已复核。日志、原始失败与选取共享文件变更的 patch 保留，未清理
 其他开发任务的 target 或改动。
+
+## 8.56 2026-12-03 GI 次级边界 VT 页需求与停止输入后的真实回收
+
+设计 §17.7.37 的 producer 和 consumer 已接入 Native 默认系统。covered BVH walk 在
+合法 coverage 求值之后、跳过零覆盖之前，从实际访问的候选中按 phase/ray/triangle
+确定性轮转选择每 ray 一个 raw12 样本。真实 hit44 后的尾部保存 material proof、UV 和
+canonical gradient/scalar；ray28、hit44、材质 ABI10 和 evaluator ABI4 不变。covered
+counts uniform 为32B，无新增 storage binding、独立 BVH walk 或全屏附件。低层调用
+必须显式选择反馈，所有旧调用均迁移，不保留旧签名。
+
+camera、Masked 和 GI 共用4096条记录、两个 pending 槽、原 GPU 页转换、origin/TTL 与
+同帧 working set。CPU/shader 均证明尾部恰好从 live ray count×44 words 开始并覆盖完整
+raw12 范围，拒绝把合法外观的 hit 前缀解释成反馈。GI 已知零足印可请求 mip0，unknown
+不伪造LOD0；普通 raster 背景零足印仍拒绝。精确 recorder/output/material/creator owner、
+记录标记和同帧成功 Native submission receipt 共同认证捕获。复制完成前 graph、pending
+及 completion callback 保留原 publication；缓存只存物理绑定，不增加暖帧 mutex。
+
+本轮真实生命周期测试发现，停止 GI 后空闲 trace upload slot 仍持有当前 VT lease，导致
+需求过期后两 atlas slice 被 pin，实际驻留3页无法退回尾页1页。生产修复将完成票据处理
+之后、VT Prepare 之前的旧 handoff/idle lease 退休接入反馈 poll；仅在 seal 没有任何
+recorder/graph/readback reader 时清除当前 lease，保留暖 upload/bind-group 配方。没有
+放松3→1断言，也不以帧数、record 或 CPU producer 退出替代 GPU completion。
+
+验收来自父提交 `b29b966689` 上含并行变更的共享工作树，不声明干净 HEAD、全 workspace
+或完整材质重构完成。关键8份生产/夹具源码在最终验收后以 `verified-source.sha256` 逐份
+复核一致。独立 target 为 `/private/tmp/prism-gi-demand-target.OUe2Q2nr`，日志保留于
+`/private/tmp/prism-gi-demand-evidence.vKnp5Jc5`。offline、jobs2、incremental0、test debug0；
+硬件运行使用 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal` 和单测试线程。
+
+| 实际验证范围 | 结果与边界 |
+|---|---|
+| app production check / lib与Native目标 no-run | 均通过；最终编译日志 `build-frozen.log`；不声明 Clippy 零告警 |
+| 完整 `lighting_trace_gpu` 筛选 | **139 passed / 0 failed / 0 ignored**，979项筛选外；含CPU/Null与物理GPU，`trace-complete-metal.log`，276.88s是混合测试wall time |
+| 完整 VT feedback 筛选 | **42 passed / 0 failed / 0 ignored**；包含9项新增GI consumer门禁，`feedback-complete-metal.log` |
+| material buffer ownership 筛选 | **8 passed / 0 failed / 0 ignored**；含 snapshot实际纹理行high-water、COW和生命周期，`material-ownership.log` |
+| 新增默认 App GI VT 子集 | **3 passed / 0 failed / 0 ignored**，已包含下方33项；`native-gi-retirement-metal.log` |
+| 完整 Native 非空主帧目标 | **33 passed / 0 failed / 0 ignored / 0 filtered out**；含4项既有CPU oracle，不全部计作硬件；`native-complete-metal.log`，35.47s混合wall time |
+
+新增真实 App 夹具通过主世界 MaterialArtifact、真实图片 Assets/VT、默认 extraction、queue
+和 Native graph 执行。raster receiver 没有纹理，屏幕外 secondary material 没有 raster
+draw，BVH 从本帧 registry proof 构造。只有真实 GI 能请求该图片细页；实测粗蓝→细红驻留
+使 HDR 间接光改变。冷 Masked 粗页alpha0仍生成页需求，细化后前景真实阻挡后方绿色材质。
+延迟 completion、源失效/热替换及恢复均检查实际GPU行、publication、驻留与HDR；停止
+ray producer后 GI samples 不再增加，细页需求过期、实际驻留退回单尾页，HDR返回基线。
+
+完整 producer 子集含9项物理GPU门禁和1项CPU源码/link门禁，均包含139项，不重复相加。
+consumer9项含5项CPU、4项物理GPU，均包含42项。另有Null门禁证明只在最后reader退出后
+释放当前VT lease且保留warm buffer。局部名字遮蔽门禁覆盖Registered源码中的
+`covered_counts`/`covered_feedback`，禁止全源字符串替换损坏用户程序。
+
+保留开发失败：`build.log` 两个既有fixture漏新参数，修正调用；首轮 Native **2/1** 在
+source恢复时过早把ready+mip key当成有效GPU行，改为检查当前source/publication/真实行；
+次轮 Native **2/1** 暴露上述真实lease pin，修复生产退休；Null lease首轮 **0/1** 因fixture
+未执行生产startup的 `activate_empty()`，补齐初始化后由完整139项通过。原始日志
+`native-gi-first-metal.log`、`native-gi-final-metal.log`、`idle-lease.log` 全部保留，不把
+取消、编译错误或旧失败记为通过。§8.55的32/1是修复前截点，以本节最终33/0为当前结果。
+
+性能有界但尚未签发预算：每候选增加hash/足印检查、每ray最多48B写入及共用页转换dispatch；
+小批次复用11MiB输出余量，满65536 rays最多额外3MiB。没有增加BVH扫描、storage binding
+或独立反馈池；私有变量/寄存器压力、GPU毫秒、显存峰值和P50/P95/P99未测，不能由测试
+wall time推导。每ray只采一个实际访问候选，轮转不是穷尽所有交点；范围仍为现行UV0命中契约。
+
+本轮专用target已用 `cargo clean --target-dir` 清理，`target-clean.log` 记录移除2456文件、
+**1.3GiB**，目录不存在已复核。原始通过/失败日志和源码摘要保留，未清理其他任务产物。
+自动逐像素receiver、normal-map/粗糙/介质完整多事件足印、全材质/semantic/响应矩阵、
+所有外部producer不可变提交/完成期退休、分数覆盖/阴影/透明/介质及完整层间传输、独立
+layered PT整图、作者工具、全域Native全帧、第二backend/physical adapter与生产预算继续开放。

@@ -33,6 +33,7 @@ fn hardware_native_covered_graph_outlives_trace_producer() {
             size,
             None,
             Some(fixture.input.clone()),
+            None,
         )
         .unwrap();
     assert!(recorder.covered_scene_textures.is_some());

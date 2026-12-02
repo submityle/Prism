@@ -2761,6 +2761,55 @@ Metal 初轮将大型 BSDF 包在每 context 的条件分支内，暴露长时�
 其 IOR；绝对介质栈、双向/复杂透射事件和完整独立 layered PT 需要后续明确实现。
 CPU同模型对照不代替独立PT整图，所有 L0–L3 与 AAA 预算要求继续有效。
 
+#### 17.7.37 GI 次级边界的有界 VT 页需求（2026-12-03）
+
+有实际纹理行的 Native GI 在同一次 covered BVH walk 中，给每条 ray 保留一个 raw12
+material/UV/gradient 样本。候选来自已经合法求值的独立 coverage，包含 coverage=0 的
+合法空洞；先选样再跳过空洞，不仅依赖最后提交的 hit。phase 的高低字与 ray/triangle
+身份进入确定性 hash priority，同优先级按 triangle index 决定。不会扫描被 BVH 剪掉的
+后景，不改变最终最近边界、无效材质阻挡、PDF 或透明覆盖估计器。
+
+原 hit 仍是44 words，ray仍是28 words，材质/evaluator ABI10/4不变。raw12 是 live hit
+前缀后的独立 ancillary tail：valid、material/generation/revision、UV、scalar、reserved0、
+四个 UV 导数。只有显式反馈配置才声明/写入尾部；None仍只使用hit范围。所有边界记录
+都在GPU求交后生成，没有host hit或page需求注入。miss/非法身份/unknown足印不沿用上一帧
+样本；已知零导数保留合法point查询。covered counts扩为32B uniform，不增加storage binding。
+
+高层通过 immutable material snapshot 的纹理行 high-water mark 区分实际纹理和dummy
+binding；这不是活动引用数，退休洞仍可位于mark以内。小ray批次使用既有host output空余
+容量，满65536ray时尾部最多额外3MiB；不另建sample buffer。slot/output沿已验证的COW
+协议冻结，publication保留精确recorder/output/material/creator；记录标记还必须配合同帧
+成功Native提交receipt，准备或单独record不能授权捕获。
+
+Cleanup将GI作为额外逻辑输入，和camera、Masked共用原GPU页转换shader、4096记录预算、
+两个pending ticket及同一working set。raw offset以word计，与Masked的sample offset不同。
+CPU和GPU都证明offset恰为ray_count×canonical hit words，并验证完整尾部范围，不能把
+看似合法的hit前缀当作反馈。GI允许canonical零足印，普通raster背景零足印仍拒绝。
+material generation/revision、reserved、有限性、scalar/gradient一致性和作者sampler继续校验。
+
+缓存只保存物理binding身份和范围，不持有GI frame或新增锁；每次构图直接保留当前已认证
+publication，并声明compute-write→storage-read。readback copy后的callback和pending owner
+继续保留它，取消、creator/device替换或ticket退出不能提前复用。原origin/源内容身份、
+观测帧TTL和同帧聚合水位保持；GI没有独立调用set_feedback覆盖相机需求。错GI输入只撤销
+该输入。新gi_submissions/gi_samples计数仅记录实际提交的选择，不把计划当作执行。
+
+PrepareAssets的反馈poll处理完成票据后，撤下producer上一帧handoff，并对没有任何
+recorder/graph/readback reader的slot释放当前VT lease。暖upload与bind-group配方保留，
+下次准备重新取得精确lease；不能仅清理retired列表而把当前lease永远留在空闲slot中。
+这使停止GI后的细页需求过期后，VT确实可以取得空闲slice并退回尾页。仍被reader保留的
+slot不变，不以record、帧号或CPU对象退出代替GPU completion。
+
+八维取舍：性能不新增BVH walk/storage binding/独立反馈池，但每有效候选增加hash/足印
+处理、每ray最多48B GPU写入及转换dispatch；私有临时值可能增加寄存器压力，未测GPU预算。
+效果覆盖冷空洞自启动和屏幕外边界，采样有界且不是全交点穷尽。易用性默认系统自动接入，
+低层显式选择反馈。维护性复用既有footprint/page shader和调度器；扩展性保留独立typed
+publication。迭代性迁移低层prepare调用，不保留旧签名。健壮性隔离错输入、清空旧样本，
+保留completion/source拒绝语义。安全性无unsafe，exact creator/范围/快照贯穿实际copy。
+
+实际GPU及默认App门禁见核验§8.56。完整semantic/材质矩阵、自动逐像素receiver、完整
+normal-map/粗糙/介质多事件、所有外部producer生命周期、独立PT和跨设备生产预算仍开放；
+此页需求生产链不等于完整GI/分层传输或全域全帧完成。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

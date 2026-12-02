@@ -24,6 +24,7 @@ const ROW_SAMPLER_LOD_MAX: u32 = $ROW_SAMPLER_LOD_MAXu;
 const ROW_SAMPLER_ANISOTROPY: u32 = $ROW_SAMPLER_ANISOTROPYu;
 const RECORDS_PER_LANE: u32 = $RECORDS_PER_LANEu;
 const MASKED_SAMPLE_WORDS: u32 = $MASKED_SAMPLE_WORDSu;
+const GI_HIT_WORDS: u32 = $GI_HIT_WORDSu;
 
 struct Params {
     width: u32,
@@ -117,11 +118,30 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         if (certification & ~31u) != 0u || (certification & 0x13u) != 0x13u { return; }
         gradients = textureLoad(surface_gradients, pixel, 0);
         material = textureLoad(surface_id, pixel, 0).x;
-    } else if params.input_mode == 1u {
-        if params.width != 32u || params.height != 1u { return; }
-        let capacity = arrayLength(&masked_samples) / MASKED_SAMPLE_WORDS;
-        if params.raw_offset > capacity || pixel_index >= capacity - params.raw_offset { return; }
-        let base = (params.raw_offset + pixel_index) * MASKED_SAMPLE_WORDS;
+    } else if params.input_mode == 1u || params.input_mode == 2u {
+        if params.height != 1u { return; }
+        var base: u32;
+        if params.input_mode == 1u {
+            if params.width != 32u { return; }
+            let capacity = arrayLength(&masked_samples) / MASKED_SAMPLE_WORDS;
+            if params.raw_offset > capacity || pixel_index >= capacity - params.raw_offset { return; }
+            base = (params.raw_offset + pixel_index) * MASKED_SAMPLE_WORDS;
+        } else {
+            // GI binds the FULL trace output, including canonical live hits.
+            // raw_offset is a word offset, unlike masked mode's sample offset.
+            // Division proves the entire selected range before multiplication,
+            // so a corrupt offset/count cannot wrap into the hit records.
+            let words = arrayLength(&masked_samples);
+            // width is the full ray/sample count, not params.samples (the
+            // bounded sampling quota). Prove the exact hit-tail boundary as
+            // well as bounds: an in-bounds offset must not alias the hit prefix.
+            if params.width > words / GI_HIT_WORDS { return; }
+            if params.raw_offset != params.width * GI_HIT_WORDS { return; }
+            if params.raw_offset > words { return; }
+            if params.width > (words - params.raw_offset) / MASKED_SAMPLE_WORDS { return; }
+            if pixel_index >= params.width { return; }
+            base = params.raw_offset + pixel_index * MASKED_SAMPLE_WORDS;
+        }
         if masked_samples[base] != 1u || masked_samples[base+7u] != 0u { return; }
         material = masked_samples[base+1u];
         generation = masked_samples[base+2u]; revision = masked_samples[base+3u];
@@ -133,15 +153,26 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     // Surface encode admits only finite, strictly positive UV footprints.
     // Clears and discarded fragments have zero data, even when material 0
     // is live. They must not consume residency for that unrelated material.
-    if !(all(data.xy >= vec2<f32>(-1.0e30)) && all(data.xy <= vec2<f32>(1.0e30)))
-        || !(data.w > 0.0 && data.w <= 1.0e30) { return; }
-    if any((bitcast<vec4<u32>>(gradients) & vec4<u32>(0x7f800000u)) == vec4<u32>(0x7f800000u))
-        || !(all(gradients >= vec4<f32>(-1.0e30)) && all(gradients <= vec4<f32>(1.0e30)))
-        || all(gradients == vec4<f32>(0.0)) { return; }
+    if !(all(data.xy >= vec2<f32>(-1.0e30)) && all(data.xy <= vec2<f32>(1.0e30))) { return; }
+    if (bitcast<u32>(data.w) & 0x7f800000u) == 0x7f800000u
+        || any((bitcast<vec4<u32>>(gradients) & vec4<u32>(0x7f800000u)) == vec4<u32>(0x7f800000u)) { return; }
+    if params.input_mode == 2u {
+        // A valid GI sample certifies a known footprint. An exact point query
+        // has zero scalar and gradients and legitimately demands mip zero.
+        let length_x = prism_texture_footprint_length(gradients.xy);
+        let length_y = prism_texture_footprint_length(gradients.zw);
+        if length_x < 0.0 || length_y < 0.0 || data.w != max(length_x, length_y) { return; }
+        let zero_gradients = all((bitcast<vec4<u32>>(gradients) & vec4<u32>(0x7fffffffu)) == vec4<u32>(0u));
+        if (data.w == 0.0) != zero_gradients { return; }
+    } else {
+        if !(data.w > 0.0 && data.w <= 1.0e30)
+            || !(all(gradients >= vec4<f32>(-1.0e30)) && all(gradients <= vec4<f32>(1.0e30)))
+            || all(gradients == vec4<f32>(0.0)) { return; }
+    }
     if material >= arrayLength(&headers) / HEADER_WORDS { return; }
     let header = material * HEADER_WORDS;
     if headers[header + HEADER_ACTIVE] != 1u { return; }
-    if params.input_mode == 1u && (headers[header+HEADER_GENERATION] != generation
+    if params.input_mode != 0u && (headers[header+HEADER_GENERATION] != generation
         || headers[header+HEADER_REVISION] != revision) { return; }
     let offset = headers[header + HEADER_OFFSET];
     var count = headers[header + HEADER_COUNT];

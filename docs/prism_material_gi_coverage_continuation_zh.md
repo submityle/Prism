@@ -90,6 +90,20 @@ shader/layout 的 storage 数量为 non-bindless 8、bindless 9。超过单绑�
 已验证真实 BVH/材质的多个孔洞、共面/ULP、无效数据遮挡、全部孔洞 miss、后方 evaluator/
 candidate 身份，以及 producer 移除后 Native 图仍可执行。动态图片/参数、VT 发布与恢复
 已有各自切片；本次补齐 trace 自有状态的多帧提交前隔离、同地址几何修改和取消后复用。
-自动 receiver/完整场景与外部 publication 的快照/中途退休仍须各自闭合。后续
+自动逐像素 receiver/完整场景与外部 publication 的快照/中途退休仍须各自闭合。后续
 继续记录候选访问、纹理 miss/采样数、冷/热 PSO、上传/显存与 GPU 尾延迟；历史 CPU11项
 和 GPU67项不能替代各新增路径的独立证据，更不能充当完整分层 PT 或生产预算验收。
+
+## 2026-12-03 次级边界 raw 页需求与空闲 lease 退休
+
+既有世界空间receiver的Native相机投影已见设计§17.7.35/核验§8.54。后续§17.7.37在同一次
+covered walk的合法coverage之后、hole continue之前写每ray一个轮转raw12样本；几何
+hit44 ABI保持。反馈来自实际candidate而非最终hit专有，冷Masked空洞因此也能请求细页。
+camera/Masked/GI共用原记录预算、pending队列、origin与TTL；完整范围和精确材质快照双侧
+认证，unknown足印仍不猜LOD0。低层调用显式选择反馈与完整尾部容量。
+
+真实默认App已覆盖屏幕外材质的VT/HDR变化、冷空洞变为前景，以及completion/source替换。
+扩大生命周期门禁发现空闲trace slot保留当前VT lease会阻止需求消失后的尾页回收；已改为
+只在无recorder/graph/readback reader时释放该lease，保留暖upload和descriptor配方。
+实际通过、初始失败与清理记录见核验§8.56；逐像素receiver、所有材质/semantic组合、完整
+外部producer退休、分数覆盖与多事件传输、独立PT和生产GPU预算继续开放。

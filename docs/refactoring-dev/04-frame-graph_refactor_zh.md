@@ -51,7 +51,7 @@ desired plan 或另一个可能被合法拒绝的帧替代。实跑记录见材�
 ## 2026-12-03 Native GI 覆盖遍历资源
 
 有材质 snapshot 的 trace 使用 coverage-aware 单次 BVH walk；三份 canonical geometry
-以 `Rgba32Uint D2Array` 精确读取，另有16B live-count uniform，不新增 pass 或MRT。
+以 `Rgba32Uint D2Array` 精确读取；当前live-count/反馈uniform为32B，不新增MRT。
 图在 trace 前导入这些真实 texture/view/extent/layers，并声明与 evaluator 共享的材质、
 execution、VT、quality 输入；ray/hit/candidate 保持既有 ABI和读写关系。producer 的
 资源保活与 submission 字节不可变性分开验收；完整 completion 退休、多域/31-pass、
@@ -65,6 +65,15 @@ Native receiver context 仅来自本帧成功 reconcile 的 desired target、精
 target 生成本帧足印。唯一相机可自动选择，多相机必须指定 reference，同相机不同尺寸输出
 明确拒绝。该增量没有新增 GPU pass/MRT，也没有自动提取逐像素 receiver。默认 App、注册
 Texture、真实 HDR 增量及 completion resize 的门禁见材质核验 §8.54 / 设计 §17.7.35。
+
+## 2026-12-03 GI raw 样本与共用反馈图
+
+GI页需求使用live hit前缀后的raw12尾部，不增加storage binding或独立BVH pass。辅助
+反馈图导入该精确buffer/range，并声明compute-write→storage-read；其owner直接来自本帧
+已记录且有成功Native提交receipt的publication，复制后的callback继续保留。camera、
+Masked和GI只用同一全局记录预算及ticket队列，不能各自set_feedback覆盖需求。PrepareAssets
+在完成票据后释放reader-free trace slot的当前VT lease，防止停止GI后空闲缓存锁死atlas
+slice；暖upload/bind-group配方仍复用。实际输出、失败及门禁见材质§17.7.37/核验§8.56。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

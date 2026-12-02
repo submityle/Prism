@@ -36,7 +36,9 @@ mod covered_reference;
 pub use covered_reference::{trace_covered_reference, CoveredTraceHit, TraceMaterialCoverage};
 mod scene_layout;
 use scene_layout::PackedSceneLayout;
+pub(crate) mod gi_feedback;
 mod ray_footprint;
+pub use gi_feedback::{TraceGiFeedbackConfig, TraceGiFeedbackRegion, GI_FEEDBACK_SAMPLE_WORDS};
 mod receiver_footprint;
 use receiver_footprint::ReceiverFootprintCache;
 pub use receiver_footprint::{
@@ -955,6 +957,7 @@ pub struct LightingTraceState {
     ray_scratch: Vec<TraceRay>,
     raygen_scratch: Vec<GiRay>,
     receiver_footprints: ReceiverFootprintCache,
+    gi_feedback: Option<Arc<gi_feedback::GiFeedbackPublication>>,
     material_proof_scratch: Vec<LightingMaterialProof>,
     material_proof_identity: Option<(usize, usize, usize, u64)>,
 }
@@ -966,6 +969,25 @@ impl Default for TracePreparationStatus {
 }
 
 impl LightingTraceState {
+    /// Last prepared stream; capture must authenticate its exact native frame
+    /// and successful writer submission before using it.
+    pub(crate) fn feedback_publication(&self) -> Option<&Arc<gi_feedback::GiFeedbackPublication>> {
+        self.gi_feedback.as_ref()
+    }
+
+    /// Release the producer's prior-frame handoff and external leases from
+    /// reader-free slots. Runtime graphs/readbacks retain independent pins.
+    pub(crate) fn retire_feedback_inputs(&mut self, frame: u64, generation: u64) {
+        if self.gi_feedback.as_ref().is_some_and(|publication| {
+            publication.frame_index != frame || publication.device_generation != generation
+        }) {
+            self.gi_feedback = None;
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.retire_idle_input_leases();
+        }
+    }
+
     /// Receiver footprint availability and cumulative geometric query counters.
     pub fn receiver_footprint_report(&self) -> ReceiverFootprintReport {
         self.receiver_footprints.report()
@@ -1032,6 +1054,8 @@ impl LightingTraceState {
         // even when this frame has no trace input.  Do this before the early
         // returns below so recovery cannot leave the previous device's GPU
         // resources retained indefinitely during an input-free frame.
+        self.gi_feedback = None;
+        if let Some(gpu) = self.gpu.as_mut() { gpu.retire_idle_input_leases(); }
         if self.generation != Some(device_generation) {
             self.gpu = None;
             self.output = None;
@@ -1102,34 +1126,60 @@ impl LightingTraceState {
         if self.gpu.is_none() {
             self.gpu = Some(LightingTraceGpu::new(Arc::clone(&device)));
         }
-        if self
-            .output
+        let feedback_config = material_evaluator
             .as_ref()
-            .is_some_and(|output| Arc::strong_count(output) > 1)
-        {
+            .filter(|evaluator| {
+                evaluator
+                    .frame_owner
+                    .as_ref()
+                    .map_or(evaluator.config.texture_row_count != 0, |owner| {
+                        owner.material().used_texture_rows() != 0
+                    })
+                    && evaluator.vt.is_some()
+            })
+            .map(|_| TraceGiFeedbackConfig { phase: frame_index });
+        // A small live batch uses spare space in the existing allocation.
+        // Only near the full host ray budget does the ancillary tail grow it.
+        let output_capacity = HOST_TRACE_OUTPUT_BYTES.max(
+            (ray_count
+                * (HIT_WORDS
+                    + if feedback_config.is_some() {
+                        GI_FEEDBACK_SAMPLE_WORDS
+                    } else {
+                        0
+                    })
+                * 4) as u64,
+        );
+        if self.output.as_ref().is_some_and(|output| {
+            Arc::strong_count(output) > 1 || output.capacity_bytes < output_capacity
+        }) {
             let previous = self.output.take().expect("output was present");
             self.output = self
                 .output_pool
                 .iter()
-                .position(|output| Arc::strong_count(output) == 1)
+                .position(|output| {
+                    Arc::strong_count(output) == 1 && output.capacity_bytes >= output_capacity
+                })
                 .map(|index| self.output_pool.swap_remove(index));
             self.output_pool.push(previous);
         }
         if self.output.is_none() {
-            let limit = device.capabilities().limits.max_storage_buffer_binding_size;
-            if HOST_TRACE_OUTPUT_BYTES > limit {
+            let limits = device.capabilities().limits;
+            if output_capacity > limits.max_storage_buffer_binding_size
+                || output_capacity > limits.max_buffer_size
+            {
                 self.status = TracePreparationStatus::Failed(TracePreparationError::Trace(
                     TraceGpuError::StorageBindingLimit,
                 ));
                 return None;
             }
             let id = device.create_buffer(&rhi::BufferDescriptor::new(
-                HOST_TRACE_OUTPUT_BYTES,
+                output_capacity,
                 rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_SRC,
             ));
             self.output = Some(Arc::new(TraceOutputBuffer {
                 id,
-                capacity_bytes: HOST_TRACE_OUTPUT_BYTES,
+                capacity_bytes: output_capacity,
                 device: Arc::clone(&device),
             }));
         }
@@ -1271,6 +1321,7 @@ impl LightingTraceState {
                     output.capacity_bytes,
                     candidate_target,
                     Some(evaluator),
+                    feedback_config,
                 ),
             None => self
                 .gpu
@@ -1288,6 +1339,13 @@ impl LightingTraceState {
         match recorder {
             Ok(mut recorder) => {
                 recorder.output_owner = self.output.clone();
+                self.gi_feedback = gi_feedback::GiFeedbackPublication::new(
+                    recorder.clone(),
+                    device,
+                    frame_index,
+                    device_generation,
+                )
+                .map(Arc::new);
                 self.status = TracePreparationStatus::Prepared {
                     rays: ray_count as u32,
                     frame_index,
@@ -1707,6 +1765,8 @@ pub struct TraceGraphRecorder {
     pub attributes: TraceGraphBuffer,
     pub rays: TraceGraphBuffer,
     pub hits: TraceGraphBuffer,
+    /// Optional pre-coverage material/UV samples in the hit allocation's tail.
+    pub gi_feedback: Option<TraceGiFeedbackRegion>,
     /// Candidate buffer written by the post-trace candidate-build dispatch.
     pub candidates: Option<TraceGraphBuffer>,
     /// Radiance buffer consumed by candidate build.
@@ -1770,6 +1830,9 @@ impl TraceGraphRecorder {
     /// Appends geometry traversal, or material-aware covered traversal when a
     /// snapshot is bound, to a caller-owned encoder; never submits it.
     pub fn record(&self, encoder: &mut rhi::CommandEncoder) {
+        if let Some(region) = &self.gi_feedback {
+            region.mark_recorded();
+        }
         if let Some((pipeline, groups)) = self.covered_dispatch {
             let mut commands = vec![rhi::ComputeCommand::SetPipeline(pipeline)];
             for (index, bind_group) in groups.into_iter().enumerate() {
@@ -1807,6 +1870,9 @@ impl TraceGraphRecorder {
 
     /// Records this dispatch into the render graph's compute execute context.
     pub fn record_graph(&self, context: &mut prism_render_graph::ExecuteContext<'_>) {
+        if let Some(region) = &self.gi_feedback {
+            region.mark_recorded();
+        }
         if let Some((pipeline, groups)) = self.covered_dispatch {
             context
                 .set_compute_pipeline(pipeline)
@@ -1928,6 +1994,11 @@ pub struct LightingTraceGpu {
 }
 
 impl LightingTraceGpu {
+    fn retire_idle_input_leases(&mut self) {
+        self.upload.clear_idle_scene_pins();
+        for slot in &mut self.upload_pool { slot.clear_idle_scene_pins(); }
+    }
+
     // A slot can be reused only after all recorders and completion-owned graphs
     // have released it. Pipelines and geometry are cached separately.
     fn select_upload_snapshot(&mut self) {
@@ -2482,11 +2553,14 @@ impl LightingTraceGpu {
             output_size_bytes,
             candidate_target,
             None,
+            None,
         )
     }
 
     /// Prepares the trace graph. A Native material snapshot selects covered
     /// traversal, followed by authoritative shading and candidate evaluation.
+    /// With feedback enabled, the output must additionally cover one raw
+    /// `GI_FEEDBACK_SAMPLE_WORDS` record per ray after all live hit records.
     pub fn prepare_graph_with_material_evaluator(
         &mut self,
         queue: &dyn RenderQueue,
@@ -2496,6 +2570,7 @@ impl LightingTraceGpu {
         output_size_bytes: u64,
         candidate_target: Option<LightingGiCandidateTarget>,
         material_evaluator: Option<NativeGiMaterialEvaluatorInput<'_>>,
+        feedback: Option<TraceGiFeedbackConfig>,
     ) -> Result<TraceGraphRecorder, TraceGpuError> {
         let same_publication = scene
             .immutable_publication()
@@ -2511,6 +2586,9 @@ impl LightingTraceGpu {
         if rays.is_empty() {
             return Err(TraceGpuError::EmptyRays);
         }
+        if feedback.is_some() && material_evaluator.is_none() {
+            return Err(TraceGpuError::InvalidMaterialEvaluator);
+        }
         let sizes = [
             byte_size(scene.nodes.len(), 4)?,
             byte_size(scene.triangles.len(), 4)?,
@@ -2521,7 +2599,16 @@ impl LightingTraceGpu {
                 core::mem::size_of::<RayHitAttributeRecord>(),
             )?,
             byte_size(rays.len(), RAY_WORDS * 4)?,
-            byte_size(rays.len(), HIT_WORDS * 4)?,
+            byte_size(
+                rays.len(),
+                (HIT_WORDS
+                    + if feedback.is_some() {
+                        GI_FEEDBACK_SAMPLE_WORDS
+                    } else {
+                        0
+                    })
+                    * 4,
+            )?,
         ];
         if let Some(evaluator) = material_evaluator.as_ref() {
             if evaluator.frame_owner.as_ref().is_some_and(|owner| {
@@ -3100,6 +3187,7 @@ impl LightingTraceGpu {
                         .expect("validated quality budget"),
                 ],
                 rays.len() as u32,
+                feedback,
                 &self.evaluator_link_source,
                 self.bindless,
             )?;
@@ -3148,6 +3236,17 @@ impl LightingTraceGpu {
                 id: output,
                 size_bytes: sizes[4],
             },
+            gi_feedback: feedback
+                .map(|_| {
+                    TraceGiFeedbackRegion::new(
+                        TraceGraphBuffer {
+                            id: output,
+                            size_bytes: sizes[4],
+                        },
+                        rays.len(),
+                    )
+                })
+                .transpose()?,
             pipeline: if use_packed_scene {
                 self.packed_pipeline
             } else {
@@ -5527,9 +5626,16 @@ mod tests {
                     .map(|triangle| {
                         RayHitAttributeRecord::new(
                             prism_render_architecture::ray_scene::RayHitIdentity::new(
-                                1, triangle.primitive, 7,
+                                1,
+                                triangle.primitive,
+                                7,
                             )
-                            .with_material_proof(0, 11, 23, [0, 0, 0, 0, 0]),
+                            .with_material_proof(
+                                0,
+                                11,
+                                23,
+                                [0, 0, 0, 0, 0],
+                            ),
                             [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
                             [[0.0, 0.0, if triangle.primitive == 20 { -1.0 } else { 1.0 }]; 3],
                         )
@@ -5751,7 +5857,10 @@ mod tests {
         let mut manual_pass = None;
         let mut manual_hits = None;
         let recorder = if let Some(extent) = automatic_extent {
-            assert!(derivatives.is_none(), "automatic probe supplies no footprint");
+            assert!(
+                derivatives.is_none(),
+                "automatic probe supplies no footprint"
+            );
             receiver_gpu_tests::prepare_automatic_probe(
                 &mut state,
                 extent,
@@ -5775,6 +5884,7 @@ mod tests {
                 HIT_WORDS as u64 * 4,
                 None,
                 Some(evaluator),
+                None,
             )
             .expect("valid evaluator fixture is admitted")
         };
@@ -6671,6 +6781,7 @@ mod tests {
                     rays_per_surface: 1,
                 }),
                 Some(evaluator),
+                None,
             )
             .expect("OpenPBR semantic evaluator fixture is admitted");
         if let Some((offset, value)) = scene_probe.and_then(|probe| probe.corruption) {

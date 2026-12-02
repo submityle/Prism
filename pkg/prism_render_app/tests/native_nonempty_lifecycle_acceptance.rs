@@ -1753,3 +1753,6 @@ mod material_coverage {
 
 #[path = "../text/integration/native_receiver_projection.rs"]
 mod native_receiver_projection;
+
+#[path = "../text/integration/native_gi_vt_feedback.rs"]
+mod native_gi_vt_feedback;

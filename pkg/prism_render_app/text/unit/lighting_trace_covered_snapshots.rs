@@ -136,6 +136,7 @@ fn hardware_covered_prepared_snapshots_reverse_native_graphs() {
                     hits.size_bytes,
                     Some(target),
                     Some(input),
+                    None,
                 )
                 .unwrap(),
         );
@@ -326,6 +327,7 @@ fn hardware_covered_borrowed_edits_preserve_unsubmitted_geometry() {
                     hits.size_bytes,
                     None,
                     Some(gpu.input.clone()),
+                    None,
                 )
                 .unwrap(),
         );

@@ -659,6 +659,7 @@ pub struct MaterialBufferSnapshot {
     header_capacity: u32,
     parameter_capacity_words: u32,
     texture_capacity_rows: u32,
+    used_texture_rows: u32,
     execution_table_version: u32,
     vt_publication_generation: u64,
     material_epoch: u64,
@@ -803,6 +804,14 @@ impl MaterialBufferSnapshot {
         self.texture_capacity_rows
     }
 
+    /// Logical row high-water mark captured with this immutable publication.
+    /// An allocated dummy binding does not imply an authored texture. Retired
+    /// holes can remain below this mark; it is not an active-reference count.
+    #[must_use]
+    pub const fn used_texture_rows(&self) -> u32 {
+        self.used_texture_rows
+    }
+
     /// Execution-table registry version used when these material rows were
     /// last synchronized. Consumers must pair this snapshot only with the
     /// matching immutable execution-table snapshot.
@@ -918,6 +927,7 @@ impl MaterialParameterBuffers {
             header_capacity: self.header_capacity,
             parameter_capacity_words: self.parameter_capacity_words,
             texture_capacity_rows: self.texture_capacity_rows,
+            used_texture_rows: self.used_texture_rows(),
             execution_table_version: self.execution_table_version,
             vt_publication_generation: self.vt_publication_generation,
             material_epoch: self.material_epoch,
@@ -1532,6 +1542,7 @@ impl MaterialParameterBuffers {
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+    include!("../../text/unit/material_snapshot_texture_count.rs");
     use prism_render_architecture::{
         abi::{AbiHash, AbiVersion},
         shader_package::{

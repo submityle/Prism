@@ -99,6 +99,16 @@ GBuffer 尺寸和匹配 BVH 三角形自动生成未扰动 position/vertex-norma
 设计见材质 §17.7.35，实际门禁见核验 §8.54；这不是逐像素 raster receiver 提取，后者及
 normal-map/粗糙/介质多事件足印、GI 页需求和其余完整材质目标继续开放。
 
+### 2026-12-03 Native GI 次级边界 VT 页需求
+
+当前 Native UV0 命中契约内，covered walk 已在跳过合法空洞前生成每ray一个轮转样本，
+和camera/Masked共用有界GPU页转换、4096记录、两个异步槽与原origin/TTL。已有真实
+屏幕外次级材质细化/HDR变色、冷Masked自启动、源替换与completion拒绝/恢复证据。
+停止GI后，reader-free trace slot释放当前VT lease，细页需求过期后实际退回尾页；未完成
+graph/readback保留原pin。设计§17.7.37、核验§8.56不替代完整材质/semantic矩阵、多事件
+足印、自动逐像素receiver、全域全帧、独立PT或跨设备性能预算。前文GI页需求开放记录
+保留其旧截点，不表示本增量的producer仍缺失。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 本篇的“已完成”只指当前 checkout 中有源码和相匹配的 native Prism 证据；契约、CPU 单测、null backend、Bevy/SceneRhi 历史记录不能升级为 native 全帧完成。

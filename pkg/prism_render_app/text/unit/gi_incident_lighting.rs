@@ -260,6 +260,7 @@ fn incident_light_edits_reuse_the_prepared_execution_allocation_and_binding() {
                 4096,
                 None,
                 Some(evaluator),
+                None,
             )
             .unwrap();
         let identity = (
