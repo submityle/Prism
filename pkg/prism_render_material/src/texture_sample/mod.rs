@@ -54,8 +54,9 @@ use super::texture_lod::{
     VirtualTexture,
 };
 
-/// Resolve a sample for a primary visibility hit using screen-space UV
-/// derivatives (anisotropic, `textureGrad`-equivalent).
+/// Resolve a sample using UV derivatives in the ray producer's two sample
+/// axes (anisotropic, `textureGrad`-equivalent). This accepts raster derivatives
+/// or a checked path hit through `RayDifferential::from(surface)`.
 ///
 /// The footprint drives both the trilinear LOD (minor axis) and the number of
 /// anisotropic taps (major/minor ratio), independently of how the centre UV is
@@ -121,6 +122,43 @@ mod tests {
 
     fn vt() -> VirtualTexture {
         VirtualTexture::new(256, 256, 128)
+    }
+
+    #[test]
+    fn reflected_path_footprint_drives_the_material_sampler() {
+        use prism_render_architecture::ray_scene::ray_differential::PathRayDifferential;
+
+        let primary = PathRayDifferential::new(
+            [0.25, 0.25, 1.0],
+            [0.0, 0.0, -1.0],
+            [[8.0 / 256.0, 0.0, 0.0], [0.0, 1.0 / 256.0, 0.0]],
+            [[0.0; 3]; 2],
+        )
+        .unwrap();
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let normals = [[0.0, 0.0, 1.0]; 3];
+        let first = primary.at_triangle(1.0, positions, uvs, normals).unwrap();
+        let reflected = first.reflected().unwrap();
+        let second = reflected
+            .at_triangle(
+                2.0,
+                positions.map(|p| [p[0], p[1], p[2] + 2.0]),
+                uvs,
+                normals,
+            )
+            .unwrap();
+        // Parallel planar reflection preserves this known 8x1 texel patch.
+        // The actual sampler must lower LOD only when multiple taps cover it.
+        for (cap, expected_lod, expected_taps) in [(1.0, 3.0, 1), (2.0, 2.0, 2), (8.0, 0.0, 8)] {
+            let request = SampleRequest::new(second.uv(), WrapMode::Repeat, cap);
+            let resolved = resolve_differential(vt(), &request, second.into());
+            assert_eq!(resolved.lod, expected_lod);
+            assert_eq!(resolved.taps.len(), expected_taps);
+            assert!(!resolved.border);
+            assert_eq!(resolved.pages[0].mip, expected_lod as u32);
+        }
+        assert_eq!(second.uv_area().unwrap(), 8.0 / (256.0 * 256.0));
     }
 
     #[test]

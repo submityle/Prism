@@ -34,6 +34,17 @@ pub struct RayDifferential {
     pub d_dy: [f32; 2],
 }
 
+impl From<prism_render_architecture::ray_scene::ray_differential::SurfaceRayDifferential>
+    for RayDifferential
+{
+    fn from(
+        surface: prism_render_architecture::ray_scene::ray_differential::SurfaceRayDifferential,
+    ) -> Self {
+        let [d_dx, d_dy] = surface.uv_derivatives();
+        Self { d_dx, d_dy }
+    }
+}
+
 impl RayDifferential {
     /// Build from explicit screen-space UV derivatives.
     #[inline]

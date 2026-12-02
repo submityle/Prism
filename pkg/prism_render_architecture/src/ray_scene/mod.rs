@@ -803,6 +803,7 @@ pub mod paraboloid_gpu_layout;
 pub mod patch_grid;
 pub mod patch_tessellation;
 pub mod rational_bezier_patch;
+pub mod ray_differential;
 pub mod ray_offset;
 pub mod rectangle;
 pub mod rectangle_gpu_layout;

@@ -2748,3 +2748,42 @@ GPU 数值、范围和 Invalid 断言没有放宽。证据目录
 覆盖方案、GPU 空洞后的下一有效 hit、完整不可变 scene/state owner 和工作预算；阴影/
 透明/介质、独立 layered PT、作者工具、第二 backend/adapter 与 P50/P95/P99仍开放。
 不由这次测试或少两个 storage binding 推导 GPU 时间、画质收益或完整 Substrate 完成。
+
+## 8.47 2026-12-03 相机、三角形和镜面路径的光线微分组件
+
+设计见§17.7.28与 `prism_material_ray_differential_implementation_zh.md`。新增 checked
+`PathRayDifferential` / `SurfaceRayDifferential`、针孔/薄透镜相机解析导数、世界平面与 UV
+投影、插值/调用方法线导数、理想反射及 Snell 透射；UV 导数可进入已有 CPU 材质 sampler。
+不保留一个把失效值钳成零的兼容入口。无资源 WESL 核心沿同一契约，当前不改变 GI ABI3
+或36-word hit；**默认 GI ray/hit 足印及纹理消费者仍未接入**。
+
+独立 target `/private/tmp/prism-ray-differential-target.AY57KFGC`，offline、incremental0、
+test debug0、jobs2。硬件为 Apple M2/Metal、`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、
+单测试线程；当前共享工作树父提交 `59f1fb9f8e`，不签发干净 HEAD 或全 workspace。
+
+| 门禁 | 最终执行结果 |
+|---|---|
+| architecture `reference_pt::camera::tests` | **16 passed / 0 failed**，含7项新增相机微分门禁 |
+| architecture `--test ray_differential` | **22 passed / 0 failed / 0 ignored / 0 filtered out**；独立f64标量追踪和双步长中心差分 |
+| material `--all-targets` | **1103 passed / 0 failed**；unit1009加integration94，含反射后下一表面驱动 mip/tap/page |
+| material GPU `--test material_ray_differential_gpu`，严格Metal | **3 passed / 0 failed / 0 ignored / 0 filtered out**；CPU fixture、Naga以及1项942组真实compute/readback |
+
+GPU 942组固定 constructor/首交点/反射/折射/反射后交点/透射后交点六阶段，以及三个hit的
+cap1/2/4/16共12种足印计划。相机由独立CPU门禁验证；GPU组件不采真实纹理，不证明完整
+Native GI 或独立PT整图。矩阵包括已知零微分、非单位输入方向/法线、UV shear/退化、
+调用方法线变化、尺度扫描、所有可达错误状态，以及精确临界折射和相邻1 ULP。
+
+初次严格Metal最小矩阵为 **2 passed / 1 failed**，原始 `gpu-initial-metal.log` 保留：精确
+临界角的GPU状态为0而CPU为11；下侧1 ULP的透射导数误差进入第二表面及LOD。将生产判别
+改为切向Snell形式与 `(1-s)*(1+s)`，未改expected/ULP距离/容差。扩展940组通过后，补齐
+最终942组并重编，`gpu-final-metal.log` 为上述3/0。
+
+日志保留 `/private/tmp/prism-ray-differential-evidence.VmE5spYs`：
+`camera-final.log`、`independent-cpu-snells.log`、`material-all-final.log`、
+`gpu-final-build.log`、`gpu-final-metal.log`，另保留初次失败及修复后940组日志。
+独立target归档后清理，记录见 `target-clean.log`。
+
+固定数组/两个采样轴无CPU堆分配；模块本身不增加MRT、binding或pass。后续生产集成仍需
+处理ray/hit带宽、寄存器压力、真实footprint来源、normal-map/粗糙采样函数的微分、帧飞行
+owner及性能预算，不能用理想镜面组件推导这些已完成。GI续追踪、透明/阴影/介质、完整
+层间传输、作者工具、第二backend/adapter与完整L0–L3仍开放。

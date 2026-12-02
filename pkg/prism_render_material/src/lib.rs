@@ -56,6 +56,9 @@ pub mod shaders {
     /// Resource-free directional texture footprint shared with VT feedback.
     pub const MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE: &str =
         include_str!("shaders/material_texture_footprint.wesl");
+    /// Resource-free camera, triangle and specular-path ray differentials.
+    pub const MATERIAL_RAY_DIFFERENTIAL_SHADER_SOURCE: &str =
+        include_str!("shaders/material_ray_differential.wesl");
     /// Source for material virtual-texture page resolution.
     pub const MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE: &str =
         include_str!("shaders/material_virtual_texture.wesl");

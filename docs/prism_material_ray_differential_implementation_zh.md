@@ -1,0 +1,86 @@
+# 材质光线微分与足印传播
+
+当前范围（2026-12-03）：已实现相机及三角形的解析一阶微分、理想镜面反射和 Snell 折射，
+并将命中 UV 微分连接到已有 CPU 材质 mip／各向异性采样器。默认 Native GI 的射线和命中
+缓冲仍未传递这些字段；该开发增量不能表述为 GI 纹理 LOD、完整路径追踪或 L0–L3 完成。
+
+## 输入与传播
+
+`prism_render_architecture::ray_scene::ray_differential` 持有检查后的值类型：
+
+- `PathRayDifferential` 保存 origin、单位 direction 及各自对两个连续采样轴的导数。
+  构造器用归一化的完整 Jacobian 转换输入方向导数；后续 distance 是世界长度。
+- `SurfaceRayDifferential` 保存真实命中位置、独立 winding normal、归一化插值 shading
+  normal、UV 及三者导数。几何平面决定交点微分，shading normal 不改变相交边界。
+- `at_triangle` 验证距离与三角形归属；通过世界边的对偶基求 barycentric 导数，再投影到
+  UV。它不反演 UV，因此常量 UV 和单轴 UV 是合法的已知退化足印。几何缩放用相对边尺度，
+  不通过固定世界面积阈值把微小但合法的三角形丢掉。
+- `reflected` 对 `d - 2 dot(d,n)n` 求导，包含插值法线变化；`refracted` 对 Snell 方向
+  求导，明确使用 incident/transmitted IOR 比。全反射、精确临界奇点和非法输入区分返回。
+  eta=1 保留原方向及导数，不产生虚假的临界角奇点。
+
+折射判别从切向分量计算 `s = eta * length(d + cos_i * n)`，用 `s>1` / `s==1`
+区分全反射与临界奇点，再以 `(1-s)*(1+s)` 求透射余弦平方。透射方向也用切向形式，避免
+`1-eta²*(1-cos²)` 的消减及后端 FMA 改变临界分支。shading normal 恰好切向且 eta<1 时
+face-forward 的两侧没有唯一透射方向，显式返回 `AmbiguousRefractionSide`；已知 eta=1
+和全反射情形仍按各自契约处理。
+
+已知零导数与未知足印不同。构造器不把 NaN、Infinity、数值溢出或退化方向钳成零；调用方
+须显式保存未知状态，不能拿错误值请求 LOD0。平行相交返回错误，有限近掠射足印不做经验
+钳位。传播不移动射线 origin，自相交排除由 trace interval 的契约处理。
+
+相机 `primary_ray_differential` 对真实 film 尺寸及像素位置解析求导；针孔与薄透镜共用已有
+坐标映射。`primary_ray_lens_differential` 在固定 lens sample 下对 screen 求导，保留焦平面
+会聚及离焦行为。它不是镜头随机变量本身的导数，也不以相邻整像素光线代替微分。
+
+`RayDifferential::from(surface)` 将相同的 UV 两轴传给现有材质采样器。已有采样器继续按
+实际纹理尺寸选择 mip、各向异性 taps 和页请求。`uv_area` 使用 Jacobian 行列式，而非
+两个轴长度的乘积，保留 shear 对面积和 glint cell 足印的影响。
+
+## GPU 核心与性能边界
+
+`prism_render_material/src/shaders/material_ray_differential.wesl` 是无资源、无 entry point 的
+对应核心；状态编号与 CPU `RayDifferentialError` 对齐，错误不能冒充有效零足印。组件门禁
+直接链接该源码及已有 `material_texture_footprint.wesl`，不维护测试专用微分算法。
+
+CPU 值类型使用固定数组，无堆分配、图遍历或运行时派发；两个采样轴的工作量固定。三角形
+投影只在命中时需要，反射/折射不引入材质程序置换。该模块本身不增加 MRT、storage binding
+或图 pass。实际 GI 集成仍需度量 ray/hit stride、寄存器压力、带宽和保留帧的内存成本，
+不能把组件零分配当作生产帧零成本或性能预算通过。
+
+这些公式精确描述当前连续方向函数的一阶导数；粗糙 BSDF 随机采样、normal-map 的变化、
+介质事件和新采样维度需要对各自函数求导，不能套用理想镜面公式并声称完整传播。相机
+和独立组件通过也不证明生产多反弹 integrator 或完整材质 GPU 图像对照。
+
+## 当前证据
+
+本轮使用独立 target `/private/tmp/prism-ray-differential-target.AY57KFGC`，offline、
+incremental=0、test debug=0、jobs2。日志保留于
+`/private/tmp/prism-ray-differential-evidence.VmE5spYs`。
+
+| 范围 | 已执行结果 |
+|---|---|
+| reference camera 全组 | 16 passed / 0 failed；含7项新增相机微分与非法输入门禁 |
+| 独立 ray differential integration target | 22 passed / 0 failed；f64 标量追踪、双步长中心差分 |
+| material 全 targets | 1103 passed / 0 failed；含反射后第二表面足印进入实际 CPU sampler |
+| material ray differential GPU target，严格 Metal | 3 passed / 0 failed / 0 ignored；CPU fixture、Naga 及1项真实942组 compute/readback |
+
+独立组覆盖原点变化、非单位输入方向、平滑法线、UV shear/反向/退化、两跳反射及透射、
+几何尺度 `1e-12..1e12`、全反射/临界角、掠射、失效输入和数值溢出。此处的“独立”指
+期望导数由 f64 标量追踪的数值差分获得，不是复制待测一阶公式。
+
+GPU 在 Apple M2/Metal 上运行，`PRISM_REQUIRE_GPU=1`，无物理设备即失败。942组逐条验证
+constructor、首交点、反射、折射及两种下一表面这六个阶段；对三个 hit 分别执行 cap1/2/4/16
+共12种实际足印计划。覆盖几何尺度、透视/正交/斜入射、非单位法线、UV 剪切/退化、已知零
+微分、调用方法线导数、所有可达错误状态及临界角相邻1 ULP。Naga 验证实际 input/output
+storage stride；未知输出或错误状态不能只靠一个 valid=false 混过去。
+
+初轮 `gpu-initial-metal.log` 为 **2 passed / 1 failed**：4组最小矩阵中，精确临界角的 GPU
+状态为0而CPU为11；相邻透射的方向导数及第二表面 LOD 也有真实差异。生产公式改为上述
+切向形式后，`gpu-tangential-metal.log` 的940组及 `gpu-final-metal.log` 的最终942组均为
+**3/0**。保留原始失败，没有改 expected、拓宽临界区间、删除相邻 ULP 或放宽数值门限。
+
+最终来源是共享工作树，父提交为 `59f1fb9f8e`，不声明干净 HEAD 或整个 workspace 验证。
+组件不采真实纹理；实际 mip/tap/page 的 CPU sampler 接线有独立门禁，而默认 Native GI
+生产缓冲和纹理消费者仍须接入。该结果不覆盖整图 PT、粗糙事件传播、第二 backend/adapter
+或 GPU 帧时间预算。独立 target 归档后清理，原始日志保留。

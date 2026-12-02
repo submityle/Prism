@@ -12,6 +12,7 @@
 use super::concentric::concentric_disk;
 use super::sampler::Sample2;
 use super::Vec3;
+use crate::ray_scene::ray_differential::{PathRayDifferential, RayDifferentialError};
 use crate::ray_scene::traversal::Ray;
 
 /// A pinhole camera defined by an eye point and an orthonormal view frame.
@@ -44,6 +45,8 @@ impl PinholeCamera {
     /// Returns [`None`] when the frame is degenerate: `eye` coincides with
     /// `target`, `up_hint` is parallel to the view direction, or `aspect` /
     /// `tan_half_fov_y` are non-positive, so no valid frame can be formed.
+    /// Non-finite inputs and overflow or underflow that prevents a finite,
+    /// nondegenerate frame or horizontal field of view are also rejected.
     #[must_use]
     pub fn look_at(
         eye: Vec3,
@@ -52,26 +55,39 @@ impl PinholeCamera {
         tan_half_fov_y: f32,
         aspect: f32,
     ) -> Option<Self> {
-        if tan_half_fov_y <= 0.0 || aspect <= 0.0 {
+        let tan_half_fov_x = tan_half_fov_y * aspect;
+        if !eye.is_finite()
+            || !target.is_finite()
+            || !up_hint.is_finite()
+            || !tan_half_fov_y.is_finite()
+            || !aspect.is_finite()
+            || !tan_half_fov_x.is_finite()
+            || tan_half_fov_y <= 0.0
+            || aspect <= 0.0
+            || tan_half_fov_x <= 0.0
+        {
             return None;
         }
         let forward = target.sub(eye).normalize_or_zero();
-        if forward.length_squared() <= 0.0 {
+        if !forward.is_finite() || forward.length_squared() <= 0.0 {
             return None;
         }
         let right = forward.cross(up_hint).normalize_or_zero();
-        if right.length_squared() <= 0.0 {
+        if !right.is_finite() || right.length_squared() <= 0.0 {
             return None;
         }
         // Recompute an exactly orthonormal up from the completed frame.
         let up = right.cross(forward);
+        if !up.is_finite() || up.length_squared() <= 0.0 {
+            return None;
+        }
         Some(Self {
             origin: eye,
             forward,
             right,
             up,
             tan_half_fov_y,
-            tan_half_fov_x: tan_half_fov_y * aspect,
+            tan_half_fov_x,
             aperture_radius: 0.0,
             focus_distance: 1.0,
         })
@@ -168,6 +184,76 @@ impl PinholeCamera {
         )
     }
 
+    /// Generates a primary ray and its analytic derivatives with respect to
+    /// continuous screen coordinates, measured in pixels, in `[x, y]` order.
+    /// The pixel jitter is held fixed and increasing `y` moves down the film.
+    /// The eye is fixed, so both origin derivatives are exactly zero.
+    ///
+    /// Finite samples and out-of-film pixel coordinates retain the linear
+    /// mapping of [`Self::primary_ray`]. A zero film dimension returns
+    /// [`RayDifferentialError::InvalidCamera`], and a non-finite sample returns
+    /// [`RayDifferentialError::NonFiniteInput`]. Unrepresentable or degenerate
+    /// rays are rejected by [`PathRayDifferential::new`].
+    pub fn primary_ray_differential(
+        &self,
+        px: u32,
+        py: u32,
+        width: u32,
+        height: u32,
+        sample: Sample2,
+    ) -> Result<PathRayDifferential, RayDifferentialError> {
+        self.validate_differential_input(width, height, sample)?;
+        let direction = self.image_plane_direction(px, py, width, height, sample);
+        let derivatives = self.image_plane_derivatives(width, height);
+        // The constructor applies (I - d d^T) / |direction| to each raw
+        // direction derivative, including the normalization Jacobian exactly.
+        PathRayDifferential::new(
+            self.origin.to_array(),
+            direction.to_array(),
+            [[0.0; 3]; 2],
+            derivatives.map(Vec3::to_array),
+        )
+    }
+
+    fn validate_differential_input(
+        &self,
+        width: u32,
+        height: u32,
+        sample: Sample2,
+    ) -> Result<(), RayDifferentialError> {
+        if !sample.x.is_finite() || !sample.y.is_finite() {
+            return Err(RayDifferentialError::NonFiniteInput);
+        }
+        if width == 0
+            || height == 0
+            || !self.origin.is_finite()
+            || !self.forward.is_finite()
+            || !self.right.is_finite()
+            || !self.up.is_finite()
+            || !self.tan_half_fov_x.is_finite()
+            || !self.tan_half_fov_y.is_finite()
+            || self.tan_half_fov_x <= 0.0
+            || self.tan_half_fov_y <= 0.0
+            || !self.aperture_radius.is_finite()
+            || self.aperture_radius < 0.0
+            || !self.focus_distance.is_finite()
+            || self.focus_distance <= 0.0
+        {
+            return Err(RayDifferentialError::InvalidCamera);
+        }
+        Ok(())
+    }
+
+    /// Derivatives of the unnormalized image-plane direction per screen pixel.
+    fn image_plane_derivatives(&self, width: u32, height: u32) -> [Vec3; 2] {
+        [
+            self.right
+                .scale((self.tan_half_fov_x * (1.0 / width as f32)) * 2.0),
+            self.up
+                .scale((self.tan_half_fov_y * (1.0 / height as f32)) * -2.0),
+        ]
+    }
+
     /// Generates a primary ray through pixel `(px, py)` using the thin-lens
     /// model, so the camera's finite aperture produces depth-of-field blur.
     ///
@@ -214,6 +300,48 @@ impl PinholeCamera {
             direction.to_array(),
             0.0,
             f32::INFINITY,
+        )
+    }
+
+    /// Generates a thin-lens ray and analytic screen derivatives in pixel
+    /// units, in `[x, y]` order, with the same mapping as
+    /// [`Self::primary_ray_lens`]. The lens sample is held fixed while the
+    /// screen position varies: origin derivatives are zero and the raw
+    /// direction derivatives are the image-plane derivatives multiplied by
+    /// the focus distance. Direction normalization uses its full Jacobian.
+    ///
+    /// Uses the input errors documented by [`Self::primary_ray_differential`]
+    /// and additionally rejects non-finite lens samples, even at zero aperture.
+    pub fn primary_ray_lens_differential(
+        &self,
+        px: u32,
+        py: u32,
+        width: u32,
+        height: u32,
+        sample: Sample2,
+        lens: Sample2,
+    ) -> Result<PathRayDifferential, RayDifferentialError> {
+        self.validate_differential_input(width, height, sample)?;
+        if !lens.x.is_finite() || !lens.y.is_finite() {
+            return Err(RayDifferentialError::NonFiniteInput);
+        }
+        let pinhole_dir = self.image_plane_direction(px, py, width, height, sample);
+        let focal_point = self.origin.add(pinhole_dir.scale(self.focus_distance));
+        let (lens_x, lens_y) = concentric_disk(lens);
+        let lens_offset = self
+            .right
+            .scale(lens_x * self.aperture_radius)
+            .add(self.up.scale(lens_y * self.aperture_radius));
+        let lens_origin = self.origin.add(lens_offset);
+        let direction = focal_point.sub(lens_origin);
+        let derivatives = self
+            .image_plane_derivatives(width, height)
+            .map(|derivative| derivative.scale(self.focus_distance).to_array());
+        PathRayDifferential::new(
+            lens_origin.to_array(),
+            direction.to_array(),
+            [[0.0; 3]; 2],
+            derivatives,
         )
     }
 }
@@ -387,5 +515,349 @@ mod tests {
         let dp = Vec3::from_array(pin.direction());
         assert!(dl.sub(dp).length_squared() < 1e-10);
         assert_eq!(lens.origin(), pin.origin());
+    }
+
+    fn oblique_camera(aspect: f32) -> PinholeCamera {
+        PinholeCamera::look_at(
+            Vec3::new(1.25, -0.75, 2.0),
+            Vec3::new(-0.5, 0.25, -2.0),
+            Vec3::new(0.1, 1.0, 0.2),
+            0.7,
+            aspect,
+        )
+        .expect("valid oblique camera")
+    }
+
+    fn assert_vector_close(actual: [f32; 3], expected: [f32; 3], tolerance: f32) {
+        let difference = Vec3::from_array(actual)
+            .sub(Vec3::from_array(expected))
+            .length();
+        assert!(
+            difference <= tolerance,
+            "actual={actual:?}, expected={expected:?}, error={difference}, tolerance={tolerance}"
+        );
+    }
+
+    fn offset_sample(mut sample: Sample2, axis: usize, offset: f32) -> Sample2 {
+        if axis == 0 {
+            sample.x += offset;
+        } else {
+            sample.y += offset;
+        }
+        sample
+    }
+
+    /// Independent oracle: only scalar rays at fractional screen offsets are
+    /// differenced; no analytic camera derivative is used to form expectations.
+    fn assert_ray_central_differences(
+        differential: &PathRayDifferential,
+        sample: Sample2,
+        scalar_ray: impl Fn(Sample2) -> Ray,
+    ) {
+        let base = scalar_ray(sample);
+        assert_eq!(differential.origin(), base.origin());
+        assert_vector_close(differential.direction(), base.direction(), 3e-7);
+        assert_eq!(differential.origin_derivatives(), [[0.0; 3]; 2]);
+        let direction = Vec3::from_array(differential.direction());
+        assert!((direction.length() - 1.0).abs() < 2e-7);
+        let epsilon = 1.0 / 32.0;
+        for axis in 0..2 {
+            let minus = scalar_ray(offset_sample(sample, axis, -epsilon));
+            let plus = scalar_ray(offset_sample(sample, axis, epsilon));
+            let origin_derivative = Vec3::from_array(plus.origin())
+                .sub(Vec3::from_array(minus.origin()))
+                .scale(0.5 / epsilon);
+            let direction_derivative = Vec3::from_array(plus.direction())
+                .sub(Vec3::from_array(minus.direction()))
+                .scale(0.5 / epsilon);
+            assert_vector_close(
+                differential.origin_derivatives()[axis],
+                origin_derivative.to_array(),
+                1e-6,
+            );
+            assert_vector_close(
+                differential.direction_derivatives()[axis],
+                direction_derivative.to_array(),
+                3e-6 + 5e-4 * direction_derivative.length(),
+            );
+            let analytic = Vec3::from_array(differential.direction_derivatives()[axis]);
+            assert!(analytic.length() > 0.0);
+            assert!(direction.dot(analytic).abs() < 2e-7);
+        }
+    }
+
+    #[test]
+    fn pinhole_differentials_match_scalar_central_differences() {
+        for (width, height) in [(9, 9), (37, 19), (19, 37)] {
+            let cameras = [basic_camera(), oblique_camera(width as f32 / height as f32)];
+            // Include all exact film corners and the exact image center. The
+            // corner oracle deliberately samples just outside the film too.
+            for cam in cameras {
+                for (px, py, sample) in [
+                    (0, 0, Sample2 { x: 0.0, y: 0.0 }),
+                    (width - 1, 0, Sample2 { x: 1.0, y: 0.0 }),
+                    (0, height - 1, Sample2 { x: 0.0, y: 1.0 }),
+                    (width - 1, height - 1, Sample2 { x: 1.0, y: 1.0 }),
+                    (width / 2, height / 2, Sample2 { x: 0.5, y: 0.5 }),
+                ] {
+                    let differential = cam
+                        .primary_ray_differential(px, py, width, height, sample)
+                        .expect("valid primary differential");
+                    assert_ray_central_differences(&differential, sample, |jitter| {
+                        cam.primary_ray(px, py, width, height, jitter)
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pinhole_center_derivatives_have_pixel_units_and_downward_y() {
+        let differential = basic_camera()
+            .primary_ray_differential(5, 3, 11, 7, Sample2 { x: 0.5, y: 0.5 })
+            .expect("valid primary differential");
+        assert_vector_close(
+            differential.direction_derivatives()[0],
+            [2.0 / 11.0, 0.0, 0.0],
+            1e-7,
+        );
+        assert_vector_close(
+            differential.direction_derivatives()[1],
+            [0.0, -2.0 / 7.0, 0.0],
+            1e-7,
+        );
+    }
+
+    #[test]
+    fn thin_lens_differentials_match_scalar_central_differences_at_fixed_lens() {
+        let cam = oblique_camera(37.0 / 19.0)
+            .with_thin_lens(0.8, 4.0)
+            .expect("valid lens");
+        for lens in [
+            Sample2 { x: 0.5, y: 0.5 },
+            Sample2 { x: 0.1, y: 0.8 },
+            Sample2 { x: 1.0, y: 0.0 },
+        ] {
+            for (px, py, sample) in [
+                (0, 0, Sample2 { x: 0.0, y: 0.0 }),
+                (18, 9, Sample2 { x: 0.5, y: 0.5 }),
+                (36, 18, Sample2 { x: 1.0, y: 1.0 }),
+            ] {
+                let differential = cam
+                    .primary_ray_lens_differential(px, py, 37, 19, sample, lens)
+                    .expect("valid thin-lens differential");
+                assert_ray_central_differences(&differential, sample, |jitter| {
+                    cam.primary_ray_lens(px, py, 37, 19, jitter, lens)
+                });
+            }
+        }
+    }
+
+    fn scalar_plane_hit(cam: &PinholeCamera, ray: Ray, depth: f32) -> Vec3 {
+        let origin = Vec3::from_array(ray.origin());
+        let direction = Vec3::from_array(ray.direction());
+        let t = (depth - origin.sub(cam.origin).dot(cam.forward)) / direction.dot(cam.forward);
+        origin.add(direction.scale(t))
+    }
+
+    /// Differentiate a ray/plane intersection independently of camera mapping.
+    fn differential_plane_hit(
+        cam: &PinholeCamera,
+        ray: &PathRayDifferential,
+        depth: f32,
+    ) -> (Vec3, [Vec3; 2]) {
+        let origin = Vec3::from_array(ray.origin());
+        let direction = Vec3::from_array(ray.direction());
+        let denominator = direction.dot(cam.forward);
+        let t = (depth - origin.sub(cam.origin).dot(cam.forward)) / denominator;
+        let derivatives = core::array::from_fn(|axis| {
+            let do_ds = Vec3::from_array(ray.origin_derivatives()[axis]);
+            let dd_ds = Vec3::from_array(ray.direction_derivatives()[axis]);
+            let dt_ds = -(do_ds.dot(cam.forward) + t * dd_ds.dot(cam.forward)) / denominator;
+            do_ds.add(dd_ds.scale(t)).add(direction.scale(dt_ds))
+        });
+        (origin.add(direction.scale(t)), derivatives)
+    }
+
+    #[test]
+    fn thin_lens_focus_and_defocus_plane_derivatives_match_central_differences() {
+        let cam = oblique_camera(37.0 / 19.0)
+            .with_thin_lens(0.8, 4.0)
+            .expect("valid lens");
+        let sample = Sample2 { x: 0.3, y: 0.6 };
+        let lenses = [Sample2 { x: 0.1, y: 0.8 }, Sample2 { x: 0.9, y: 0.2 }];
+        let epsilon = 1.0 / 32.0;
+        for depth in [1.5, 4.0, 9.0] {
+            let mut hits = Vec::new();
+            for lens in lenses {
+                let differential = cam
+                    .primary_ray_lens_differential(13, 7, 37, 19, sample, lens)
+                    .expect("valid thin-lens differential");
+                let (hit, derivatives) = differential_plane_hit(&cam, &differential, depth);
+                hits.push((hit, derivatives));
+                for (axis, derivative) in derivatives.iter().enumerate() {
+                    let minus = scalar_plane_hit(
+                        &cam,
+                        cam.primary_ray_lens(
+                            13,
+                            7,
+                            37,
+                            19,
+                            offset_sample(sample, axis, -epsilon),
+                            lens,
+                        ),
+                        depth,
+                    );
+                    let plus = scalar_plane_hit(
+                        &cam,
+                        cam.primary_ray_lens(
+                            13,
+                            7,
+                            37,
+                            19,
+                            offset_sample(sample, axis, epsilon),
+                            lens,
+                        ),
+                        depth,
+                    );
+                    let expected = plus.sub(minus).scale(0.5 / epsilon);
+                    assert_vector_close(
+                        derivative.to_array(),
+                        expected.to_array(),
+                        2e-5 + 5e-4 * expected.length(),
+                    );
+                }
+            }
+            if depth == cam.focus_distance() {
+                assert_vector_close(hits[0].0.to_array(), hits[1].0.to_array(), 2e-6);
+                for axis in 0..2 {
+                    assert_vector_close(
+                        hits[0].1[axis].to_array(),
+                        hits[1].1[axis].to_array(),
+                        2e-6,
+                    );
+                }
+            } else {
+                assert!(hits[0].0.sub(hits[1].0).length() > 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_aperture_differentials_match_pinhole() {
+        let cam = oblique_camera(1.7)
+            .with_thin_lens(0.0, 3.0)
+            .expect("valid lens");
+        let sample = Sample2 { x: 0.3, y: 0.6 };
+        let pinhole = cam
+            .primary_ray_differential(5, 7, 17, 10, sample)
+            .expect("valid primary differential");
+        for lens in [Sample2 { x: 0.1, y: 0.8 }, Sample2 { x: 0.9, y: 0.2 }] {
+            let differential = cam
+                .primary_ray_lens_differential(5, 7, 17, 10, sample, lens)
+                .expect("valid thin-lens differential");
+            assert_eq!(differential.origin(), pinhole.origin());
+            assert_eq!(
+                differential.origin_derivatives(),
+                pinhole.origin_derivatives()
+            );
+            assert_vector_close(differential.direction(), pinhole.direction(), 3e-7);
+            for axis in 0..2 {
+                assert_vector_close(
+                    differential.direction_derivatives()[axis],
+                    pinhole.direction_derivatives()[axis],
+                    3e-7,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn differentials_reject_zero_film_and_non_finite_samples() {
+        let cam = basic_camera();
+        let sample = Sample2 { x: 0.5, y: 0.5 };
+        for (width, height) in [(0, 0), (0, 19), (37, 0)] {
+            assert!(matches!(
+                cam.primary_ray_differential(0, 0, width, height, sample),
+                Err(RayDifferentialError::InvalidCamera)
+            ));
+            assert!(matches!(
+                cam.primary_ray_lens_differential(0, 0, width, height, sample, sample),
+                Err(RayDifferentialError::InvalidCamera)
+            ));
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for invalid in [Sample2 { x: value, y: 0.5 }, Sample2 { x: 0.5, y: value }] {
+                assert!(matches!(
+                    cam.primary_ray_differential(0, 0, 37, 19, invalid),
+                    Err(RayDifferentialError::NonFiniteInput)
+                ));
+                assert!(matches!(
+                    cam.primary_ray_lens_differential(0, 0, 37, 19, invalid, sample),
+                    Err(RayDifferentialError::NonFiniteInput)
+                ));
+                // A zero aperture must still reject an invalid lens sample.
+                assert!(matches!(
+                    cam.primary_ray_lens_differential(0, 0, 37, 19, sample, invalid),
+                    Err(RayDifferentialError::NonFiniteInput)
+                ));
+            }
+        }
+        // Preserve the scalar camera's linear extrapolation for finite inputs.
+        let outside = Sample2 { x: -0.25, y: 1.25 };
+        let differential = cam
+            .primary_ray_differential(42, 27, 37, 19, outside)
+            .expect("finite extrapolated screen position");
+        assert_ray_central_differences(&differential, outside, |jitter| {
+            cam.primary_ray(42, 27, 37, 19, jitter)
+        });
+    }
+
+    #[test]
+    fn look_at_rejects_non_finite_inputs_and_overflowed_frames() {
+        let eye = Vec3::ZERO;
+        let target = Vec3::new(0.0, 0.0, -1.0);
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for axis in 0..3 {
+                let mut bad_eye = eye.to_array();
+                bad_eye[axis] = value;
+                let mut bad_target = target.to_array();
+                bad_target[axis] = value;
+                let mut bad_up = up.to_array();
+                bad_up[axis] = value;
+                assert!(
+                    PinholeCamera::look_at(Vec3::from_array(bad_eye), target, up, 1.0, 1.0)
+                        .is_none()
+                );
+                assert!(
+                    PinholeCamera::look_at(eye, Vec3::from_array(bad_target), up, 1.0, 1.0)
+                        .is_none()
+                );
+                assert!(
+                    PinholeCamera::look_at(eye, target, Vec3::from_array(bad_up), 1.0, 1.0)
+                        .is_none()
+                );
+            }
+            assert!(PinholeCamera::look_at(eye, target, up, value, 1.0).is_none());
+            assert!(PinholeCamera::look_at(eye, target, up, 1.0, value).is_none());
+        }
+        assert!(PinholeCamera::look_at(eye, target, up, f32::MAX, 2.0).is_none());
+        assert!(
+            PinholeCamera::look_at(eye, target, up, f32::MIN_POSITIVE, f32::MIN_POSITIVE).is_none()
+        );
+        assert!(PinholeCamera::look_at(
+            Vec3::new(f32::MAX, 0.0, 0.0),
+            Vec3::new(-f32::MAX, 0.0, 0.0),
+            up,
+            1.0,
+            1.0,
+        )
+        .is_none());
+        assert!(PinholeCamera::look_at(eye, Vec3::new(f32::MAX, 0.0, 0.0), up, 1.0, 1.0).is_none());
+        assert!(
+            PinholeCamera::look_at(eye, target, Vec3::new(f32::MAX, f32::MAX, 0.0), 1.0, 1.0)
+                .is_none()
+        );
     }
 }

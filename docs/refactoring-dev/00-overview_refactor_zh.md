@@ -69,6 +69,11 @@ composite/Registered/optical 与 VT feedback 消费同一足印。cap1 保留 sc
 选择与fractional clamp。单纹理物理门禁及默认帧结果见材质核验§8.44；本机缺少bindless
 能力，未将这些结果外推为数组索引/代际路径的硬件验收。
 
+新增光线微分组件已覆盖相机、真实三角形、理想反射/折射及两跳足印；独立 CPU 差分
+22/0，严格 Metal 组件3/0（含942组硬件数值矩阵）。默认 GI ray/hit 仍未传递足印，
+不改变下面的生产缺口。详见材质核验§8.47和
+`docs/prism_material_ray_differential_implementation_zh.md`。
+
 完整材质/semantic/响应组合矩阵、GI ray footprint 与穿洞续追踪、透明/阴影/介质传输、
 完整层间传输、独立 PT 整图、作者工具、全域 Native 全帧、多后端/adapter 与 P50/P95/P99
 仍未闭合；历史 SceneRhi/Bevy 结果不计为上述目标完成。
