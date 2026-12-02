@@ -44,7 +44,7 @@ fn hardware_native_covered_graph_outlives_trace_producer() {
         None,
         Some(recorder),
     );
-    assert_eq!(graph.external_owner_count(), 1);
+    assert_eq!(graph.external_owner_count(), 2);
     // This previously destroyed pipelines, integer scene textures and buffers
     // while the graph still held only a copied set of native IDs.
     drop(fixture.trace.take());

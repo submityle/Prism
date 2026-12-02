@@ -264,7 +264,7 @@ fn incident_light_edits_reuse_the_prepared_execution_allocation_and_binding() {
             .unwrap();
         let identity = (
             pass.evaluator_pipeline,
-            pass.evaluator_execution_bind_group.unwrap(),
+            pass.upload.evaluator_execution_bind_group.unwrap(),
         );
         if let Some(previous) = previous {
             assert_eq!(identity, previous);

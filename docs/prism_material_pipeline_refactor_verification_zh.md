@@ -3058,6 +3058,64 @@ frame 宽筛选失败仍是 `frame_admission_rejects_missing_stale_and_invalid_f
 scene/state immutable snapshot、中途 completion retirement、分数覆盖估计器和完整
 L0–L3 继续开放，不能把本节生命周期验证写成全部材质重构完成。
 
+## 8.53 2026-12-03 Trace 提交前上传快照与场景复用
+
+设计 §17.7.34 已接入 `LightingTraceGpu` 和 host `LightingTraceState`。可写上传 slot 随
+recorder/图 pin 冻结，geometry/pipeline 独立共享；host output 使用独占复用池。精确 scene
+proof 随 packed buffer/整数纹理 storage 保存，A→B→A 可复用仍被旧图读取的 A。borrowed
+输入按完整 words 比较，同地址/长度修改仍产生独立版本。slot 空闲后释放增长旧 buffer/
+group 和旧 texture/VT owner，再复用容量。descriptor cache 补齐实际范围和直接纹理 owner
+身份；execution buffer 增加 COPY_SRC 供捕获/诊断，生产没有增加 dispatch 或 binding。
+
+新增门禁：
+
+- 3份 recorder 全部准备后反序录制/提交：131、1、130条 ray，两个不同 geometry publication，
+  有效/过期 epoch、不同 execution program/light suffix 与不同 ray interval。实际读取每份
+  immutable execution table，再读取 GPU hit、evaluator 身份/颜色和 candidate。A→B→A
+  的 scene uploads 与整数纹理 uploads 都精确保持2，mutable slot 精确为3。
+  Native 图负责 trace/evaluator；fixture 没有安装 lighting pass，因此显式追加生产 candidate
+  pipeline，并持有全部外部输入至完成，不冒充默认完整 lighting graph 验收。
+- borrowed scene 原地址修改在两图都未提交时产生独立 packed buffer/整数纹理；反序执行
+  分别仍选中距离1/2的正确边界。geometry-only 查询也独立覆盖反序执行与旧场景共享。
+- Null 资源表验证 prepared/declaration 图取消后的 host output/rays slot 复用：A仍被图持有
+  时B必须独立，取消A而B仍存活时C精确复用A。随后32帧不增加 allocation，producer退出后
+  native resource count 精确归零。此项是所有权/回收门禁，不算物理 GPU 数值证据。
+- 同一外部 BufferId 改变 binding range 必须重绑；范围不变的暖帧复用 descriptor。旧
+  borrowed 已完成 fixture 也检查真实前后交点变化、无额外容量增长及单 slot 复用。
+
+验证环境为共享 dirty 工作树，期间 HEAD 从 `97c2e73f2e` 推进到并行 receiver 数学提交
+`437f01cec9`。offline、jobs2、incremental0、dev/test debug0；物理 GPU 使用严格
+`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`，单测试线程。不是干净 HEAD 或全 workspace
+通过声明。证据目录 `/private/tmp/prism-trace-cow-evidence.2bwNKN`。
+
+| 已完成验证 | 实际结果 |
+|---|---|
+| `cargo check -p prism_render_app --lib` | 通过；日志 `check-cow.log` |
+| 新增 `snapshot_tests`，严格 Metal | **3 passed / 0 failed / 0 ignored**；日志 `snapshots-final-metal.log` |
+| `lighting_trace_gpu::tests`，严格 Metal | **97 passed / 0 failed / 0 ignored**；含 CPU/Null，1000项筛选外不计通过；日志 `trace-cow-complete-metal.log` |
+| 整个 `lighting_trace_gpu` 模块，严格 Metal | **128 passed / 0 failed / 0 ignored**；包括模块外层receiver门禁与上述97项，不重复相加；日志 `trace-cow-all-modules-metal.log` |
+| 默认 `native_nonempty_lifecycle_acceptance`，严格 Metal | **30 passed / 0 failed / 0 ignored / 0 filtered out**；含4项既有CPU oracle及并行新增receiver门禁；日志 `main-cow-complete-metal.log` |
+
+保留失败及修正：首轮既有 trace 为89/1，唯一旧断言要求每次 borrowed 修改都增加 retired
+纹理；该 fixture 已完成读回并释放 recorder，正确语义是可独占复用。保留真实交点变化、
+上传计数、无分配增长断言，并新增旧图仍存活时的不可覆盖硬件门禁，没有放宽数值门限。
+新反序夹具首轮2/1，execution table 没有 COPY_SRC 导致诊断读回 ResourceUnavailable；
+后续全组96/1则是夹具未安装 lighting pass 却期望 Native 自动执行 candidate。显式追加
+真实 candidate dispatch 后3/0和97/0，invalid visibility=-1及所有颜色/身份断言保持。
+共享 receiver 新增文件尚未写入导致的一次构建失败、初版 fixture 将 validate 的 unit
+返回值当作 record、并行 receiver queue 类型错误均保留在 build 日志，不计为成功。
+
+默认主帧首轮26通过/3失败，失败均是并行新增 receiver 测试的初始化输出断言，保留
+`main-cow-metal.log`；并行修正后上述完整30项通过，receiver能力边界仍以其独立交付为准。
+trace 内部快照不替代外部材质/VT/lighting/candidate 的内容冻结与完整 completion retirement。
+分数覆盖、阴影/透明/介质、折射重映射/粗糙卷积/多次散射、独立 layered PT、作者工具、
+跨后端/设备与生产 P50/P95/P99 继续开放。已暴露容量是逻辑驻留，不是实测物理显存或帧时。
+
+上述命令均已结束；独立 target `/private/tmp/prism-trace-cow-target.3aAUZ2` 已用
+`cargo clean --target-dir` 清理，日志记录移除2435文件、**1.3GiB**，目录不存在已复核。
+原始失败、最终日志、`source-sha256.txt` 与选取共享文件变更的 patch 保留在证据目录，
+5份关键 host/storage/fixture 源码摘要复核一致；没有清理其他任务的 target。
+
 ## 8.54 2026-12-03 既有 receiver 的 Native 相机足印与真实 GI 输出
 
 设计 §17.7.35 实现了既有 authored 世界空间 receiver 的 camera-projected footprint。

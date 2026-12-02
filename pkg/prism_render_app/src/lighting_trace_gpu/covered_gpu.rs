@@ -19,17 +19,8 @@ pub(super) struct CoveredTraceGpu {
     pipeline_layout: rhi::PipelineLayoutId,
     executable: Option<(Arc<str>, rhi::ShaderModuleId, rhi::ComputePipelineId)>,
     retired_executables: Vec<(rhi::ShaderModuleId, rhi::ComputePipelineId)>,
-    textures: Option<[WordTexture; 3]>,
-    retired_textures: Vec<WordTexture>,
-    publication: Option<Arc<prism_render_architecture::ray_scene::GpuBvhBuffers>>,
-    borrowed_words: Option<[Vec<u32>; 3]>,
-    group: Option<(
-        rhi::BindGroupId,
-        [TraceGraphBuffer; 4],
-        [rhi::TextureViewId; 3],
-    )>,
-    retired_groups: Vec<rhi::BindGroupId>,
-    counts: rhi::BufferId,
+    textures: Option<Arc<CoveredSceneStorage>>,
+    retired_textures: Vec<Arc<CoveredSceneStorage>>,
     scratch: Vec<u32>,
     pub scene_uploads: u64,
 }
@@ -43,21 +34,9 @@ struct WordTexture {
 
 impl CoveredTraceGpu {
     pub fn matches_scene(&self, scene: &BorrowedPackedTraceScene<'_>) -> bool {
-        match (scene.immutable_publication(), self.publication.as_ref()) {
-            (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
-            (None, None) => self.borrowed_words.as_ref().is_some_and(|previous| {
-                let attributes = scene.hit_attributes.unwrap_or(&[]);
-                previous
-                    .iter()
-                    .zip([
-                        scene.nodes,
-                        scene.triangles,
-                        bytemuck::cast_slice(attributes),
-                    ])
-                    .all(|(a, b)| a.as_slice() == b)
-            }),
-            _ => false,
-        }
+        self.textures
+            .as_ref()
+            .is_some_and(|storage| storage.matches(scene))
     }
 
     pub fn metrics(&self) -> (u64, u64, usize, u64) {
@@ -70,8 +49,12 @@ impl CoveredTraceGpu {
         (
             self.textures
                 .as_ref()
-                .map_or(0, |textures| textures.iter().map(bytes).sum()),
-            self.retired_textures.iter().map(bytes).sum(),
+                .map_or(0, |storage| storage.textures.iter().map(bytes).sum()),
+            self.retired_textures
+                .iter()
+                .flat_map(|s| s.textures.iter())
+                .map(bytes)
+                .sum(),
             self.scratch.capacity() * 4,
             self.scene_uploads,
         )
@@ -120,10 +103,6 @@ impl CoveredTraceGpu {
             bind_group_layouts: vec![layout, material_layout, execution_layout],
             push_constant_ranges: vec![],
         });
-        let counts = device.create_buffer(&rhi::BufferDescriptor::new(
-            16,
-            rhi::BufferUsages::UNIFORM | rhi::BufferUsages::COPY_DST,
-        ));
         Self {
             device,
             layout,
@@ -132,11 +111,6 @@ impl CoveredTraceGpu {
             retired_executables: vec![],
             textures: None,
             retired_textures: vec![],
-            publication: None,
-            borrowed_words: None,
-            group: None,
-            retired_groups: vec![],
-            counts,
             scratch: vec![],
             scene_uploads: 0,
         }
@@ -144,6 +118,7 @@ impl CoveredTraceGpu {
 
     pub fn prepare(
         &mut self,
+        frame: &mut CoveredFrameBindings,
         queue: &dyn RenderQueue,
         scene: &BorrowedPackedTraceScene<'_>,
         buffers: [TraceGraphBuffer; 4], // rays, configuration, hits, quality
@@ -155,6 +130,7 @@ impl CoveredTraceGpu {
             rhi::ComputePipelineId,
             rhi::BindGroupId,
             [TraceGraphTexture; 3],
+            Arc<CoveredSceneStorage>,
         ),
         TraceGpuError,
     > {
@@ -166,9 +142,20 @@ impl CoveredTraceGpu {
             scene.triangles,
             bytemuck::cast_slice(attributes),
         ];
-        let unchanged = self.matches_scene(scene);
+        // A -> B -> A can share immutable A even while an older graph reads it.
+        // Source proof belongs to the allocation, not to the mutable producer.
+        let unchanged = self.matches_scene(scene) || {
+            if let Some(index) = self.retired_textures.iter().position(|s| s.matches(scene)) {
+                let storage = self.retired_textures.swap_remove(index);
+                if let Some(previous) = self.textures.replace(storage) {
+                    self.retired_textures.push(previous);
+                }
+                true
+            } else {
+                false
+            }
+        };
         if !unchanged {
-            let mut prepared = Vec::with_capacity(3);
             let limits = self.device.capabilities().limits;
             // Validate the entire generation before creating or publishing any
             // replacement resource. No partial scene can become visible.
@@ -182,29 +169,53 @@ impl CoveredTraceGpu {
             let [Ok(nodes), Ok(triangles), Ok(attributes)] = extents else {
                 return Err(TraceGpuError::StorageBindingLimit);
             };
-            for (data, (width, height, layers)) in
-                words.into_iter().zip([nodes, triangles, attributes])
+            if let Some(previous) = self.textures.take() {
+                self.retired_textures.push(previous);
+            }
+            let extents = [nodes, triangles, attributes];
+            let reuse = self.retired_textures.iter().position(|storage| {
+                Arc::strong_count(storage) == 1
+                    && storage.textures.iter().zip(extents).all(|(t, (w, h, l))| {
+                        t.extent.width == w
+                            && t.extent.height == h
+                            && t.extent.depth_or_array_layers == l
+                    })
+            });
+            let mut storage = reuse.map(|index| self.retired_textures.swap_remove(index));
+            self.retired_textures
+                .retain(|storage| Arc::strong_count(storage) > 1);
+            let mut prepared = Vec::with_capacity(3);
+            for (index, (data, (width, height, layers))) in
+                words.into_iter().zip(extents).enumerate()
             {
-                let texture = self.device.create_texture(&rhi::TextureDescriptor {
-                    label: Some("native-covered-trace-words".into()),
-                    size: rhi::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: layers,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: rhi::TextureDimension::D2,
-                    format: rhi::TextureFormat::Rgba32Uint,
-                    usage: rhi::TextureUsages::COPY_DST | rhi::TextureUsages::TEXTURE_BINDING,
-                });
-                let view = self.device.create_texture_view(
-                    texture,
-                    &rhi::TextureViewDescriptor {
-                        dimension: rhi::TextureViewDimension::D2Array,
-                        ..Default::default()
-                    },
-                );
+                let (texture, view) = if let Some(storage) = storage.as_ref() {
+                    (
+                        storage.textures[index].texture,
+                        storage.textures[index].view,
+                    )
+                } else {
+                    let texture = self.device.create_texture(&rhi::TextureDescriptor {
+                        label: Some("native-covered-trace-words".into()),
+                        size: rhi::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: layers,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: rhi::TextureDimension::D2,
+                        format: rhi::TextureFormat::Rgba32Uint,
+                        usage: rhi::TextureUsages::COPY_DST | rhi::TextureUsages::TEXTURE_BINDING,
+                    });
+                    let view = self.device.create_texture_view(
+                        texture,
+                        &rhi::TextureViewDescriptor {
+                            dimension: rhi::TextureViewDimension::D2Array,
+                            ..Default::default()
+                        },
+                    );
+                    (texture, view)
+                };
                 let row_words = width as usize * 4;
                 let layer_words = row_words * height as usize;
                 for layer in 0..layers {
@@ -259,21 +270,41 @@ impl CoveredTraceGpu {
                     },
                 });
             }
-            if let Some(previous) = self.textures.take() {
-                self.retired_textures.extend(previous);
+            let textures = prepared.try_into().ok().expect("three scene regions");
+            if let Some(storage) = storage.as_mut() {
+                Arc::get_mut(storage)
+                    .expect("idle texture storage is exclusive")
+                    .textures = textures;
+            } else {
+                storage = Some(Arc::new(CoveredSceneStorage {
+                    device: self.device.clone(),
+                    textures,
+                    publication: None,
+                    borrowed_words: None,
+                }));
             }
-            self.textures = Some(prepared.try_into().ok().expect("three scene regions"));
-            self.publication = scene.immutable_publication().cloned();
-            self.borrowed_words = scene
-                .immutable_publication()
-                .is_none()
-                .then(|| words.map(<[u32]>::to_vec));
+            let snapshot = Arc::get_mut(storage.as_mut().expect("scene storage exists"))
+                .expect("uploaded scene storage is exclusive");
+            snapshot.publication = scene.immutable_publication().cloned();
+            if snapshot.publication.is_some() {
+                snapshot.borrowed_words = None;
+            } else {
+                let stored = snapshot
+                    .borrowed_words
+                    .get_or_insert_with(|| core::array::from_fn(|_| Vec::new()));
+                for (stored, source) in stored.iter_mut().zip(words) {
+                    stored.clear();
+                    stored.extend_from_slice(source);
+                }
+            }
+            self.textures = storage;
             self.scene_uploads += 1;
         }
-        let textures = self.textures.as_ref().expect("scene uploaded");
+        let storage = self.textures.as_ref().expect("scene uploaded");
+        let textures = &storage.textures;
         let views = textures.each_ref().map(|t| t.view);
         queue.write_buffer(
-            self.counts,
+            frame.counts,
             0,
             bytemuck::cast_slice(&[
                 textures[0].words,
@@ -307,7 +338,7 @@ impl CoveredTraceGpu {
             }
             self.executable = Some((Arc::from(response_link), shader, pipeline));
         }
-        if self
+        if frame
             .group
             .as_ref()
             .is_none_or(|(_, old, old_views)| old != &buffers || old_views != &views)
@@ -326,7 +357,7 @@ impl CoveredTraceGpu {
             entries.push(rhi::BindGroupEntry {
                 binding: 7,
                 resource: rhi::BindingResource::Buffer {
-                    buffer: self.counts,
+                    buffer: frame.counts,
                     offset: 0,
                     size: Some(16),
                 },
@@ -342,8 +373,8 @@ impl CoveredTraceGpu {
                 layout: Some(self.layout),
                 entries,
             });
-            if let Some((old, _, _)) = self.group.replace((group, buffers, views)) {
-                self.retired_groups.push(old);
+            if let Some((old, _, _)) = frame.group.replace((group, buffers, views)) {
+                self.device.destroy_bind_group(old);
             }
         }
         let textures = textures.each_ref().map(|t| TraceGraphTexture {
@@ -353,16 +384,10 @@ impl CoveredTraceGpu {
         });
         Ok((
             self.executable.as_ref().unwrap().2,
-            self.group.as_ref().unwrap().0,
+            frame.group.as_ref().unwrap().0,
             textures,
+            storage.clone(),
         ))
-    }
-
-    pub fn counts_buffer(&self) -> TraceGraphBuffer {
-        TraceGraphBuffer {
-            id: self.counts,
-            size_bytes: 16,
-        }
     }
 }
 
@@ -388,12 +413,6 @@ pub(super) fn word_texture_extent(
 
 impl Drop for CoveredTraceGpu {
     fn drop(&mut self) {
-        if let Some((group, _, _)) = self.group.take() {
-            self.device.destroy_bind_group(group);
-        }
-        for group in self.retired_groups.drain(..) {
-            self.device.destroy_bind_group(group);
-        }
         if let Some((_, shader, pipeline)) = self.executable.take() {
             self.retired_executables.push((shader, pipeline));
         }
@@ -401,16 +420,83 @@ impl Drop for CoveredTraceGpu {
             self.device.destroy_compute_pipeline(pipeline);
             self.device.destroy_shader_module(shader);
         }
-        if let Some(textures) = self.textures.take() {
-            self.retired_textures.extend(textures);
-        }
-        for t in self.retired_textures.drain(..) {
-            self.device.destroy_texture_view(t.view);
-            self.device.destroy_texture(t.texture);
-        }
-        self.device.destroy_buffer(self.counts);
+        self.textures = None;
+        self.retired_textures.clear();
         self.device.destroy_pipeline_layout(self.pipeline_layout);
         self.device.destroy_bind_group_layout(self.layout);
+    }
+}
+// Frame-local mutable state. Only an idle upload slot can update these bytes
+// or replace the descriptor; scene textures and pipelines remain shared.
+pub(super) struct CoveredFrameBindings {
+    device: Arc<dyn RenderDevice + Send + Sync>,
+    counts: rhi::BufferId,
+    group: Option<(
+        rhi::BindGroupId,
+        [TraceGraphBuffer; 4],
+        [rhi::TextureViewId; 3],
+    )>,
+}
+impl CoveredFrameBindings {
+    pub fn new(device: Arc<dyn RenderDevice + Send + Sync>) -> Self {
+        let counts = device.create_buffer(&rhi::BufferDescriptor::new(
+            16,
+            rhi::BufferUsages::UNIFORM | rhi::BufferUsages::COPY_DST,
+        ));
+        Self {
+            device,
+            counts,
+            group: None,
+        }
+    }
+    pub fn counts_buffer(&self) -> TraceGraphBuffer {
+        TraceGraphBuffer {
+            id: self.counts,
+            size_bytes: 16,
+        }
+    }
+}
+impl Drop for CoveredFrameBindings {
+    fn drop(&mut self) {
+        if let Some((group, _, _)) = self.group.take() {
+            self.device.destroy_bind_group(group);
+        }
+        self.device.destroy_buffer(self.counts);
+    }
+}
+
+pub(super) struct CoveredSceneStorage {
+    device: Arc<dyn RenderDevice + Send + Sync>,
+    textures: [WordTexture; 3],
+    publication: Option<Arc<prism_render_architecture::ray_scene::GpuBvhBuffers>>,
+    borrowed_words: Option<[Vec<u32>; 3]>,
+}
+impl CoveredSceneStorage {
+    fn matches(&self, scene: &BorrowedPackedTraceScene<'_>) -> bool {
+        match (scene.immutable_publication(), self.publication.as_ref()) {
+            (Some(current), Some(previous)) => Arc::ptr_eq(current, previous),
+            (None, None) => self.borrowed_words.as_ref().is_some_and(|previous| {
+                previous
+                    .iter()
+                    .zip([
+                        scene.nodes,
+                        scene.triangles,
+                        bytemuck::cast_slice(scene.hit_attributes.unwrap_or(&[])),
+                    ])
+                    .all(|(a, b)| a.as_slice() == b)
+            }),
+            _ => false,
+        }
+    }
+}
+impl Drop for CoveredSceneStorage {
+    fn drop(&mut self) {
+        for texture in &self.textures {
+            self.device.destroy_texture_view(texture.view);
+        }
+        for texture in &self.textures {
+            self.device.destroy_texture(texture.texture);
+        }
     }
 }
 

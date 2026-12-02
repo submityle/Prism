@@ -2650,8 +2650,8 @@ IDs、execution version 和 material epoch；不同设备上相同数值的 ID �
 验证覆盖 clone、取消、录制后 pin、Native 自动接线、旧设备与 output 换代；物理 Metal
 还在 producer 已销毁后录制并执行普通 trace 与含两个空洞的 Native covered graph，读取
 真实 GPU 交点。它证明对象 lifetime，不证明任意多帧 prepare 的 upload immutability。
-当前同一 producer 仍要求前一图在同一有序队列实际 submit 后才 prepare 下一帧；完整
-不可变 scene/state 分离、提交前 COW/重放隔离和完成驱动的中途 retirement 继续开放。
+本节交付时同一 producer 仍要求先 submit 再 prepare；§17.7.34 后续关闭了 trace 自有
+上传/几何与 host output 的提交前隔离。外部 publication 的完整快照和退休继续开放。
 
 八维取舍：性能不新增 GPU pass/binding/场景副本，clone 只增加引用计数；每个 producer/
 output 建立一次 owner，teardown batch 的锁和 Box 只在退出时使用，未证明毫秒预算；效果
@@ -2659,6 +2659,34 @@ output 建立一次 owner，teardown batch 的锁和 Box 只在退出时使用�
 复用 graph/runtime 完成协议；扩展性允许多图独立保留同一 generation；迭代性移除旧 Copy
 契约；健壮性覆盖取消和设备换代；安全性不新增 unsafe，也不跨设备销毁。整体现存 retired
 资源仍可能随 producer 长期驻留，不能据此签发峰值显存或 P50/P95/P99。
+
+#### 17.7.34 Trace 上传快照与静态场景复用（2026-12-03）
+
+在 §17.7.33 的对象保留之上，trace producer 把可写上传状态移入独立 slot：rays、
+evaluator config/output、execution/light suffix、covered counts 和相应 bind group 随
+recorder/图 pin 冻结。只有最后一个 reader 释放后才可重新写入该 slot；新 prepare 在
+当前 slot 仍被引用时取空闲 slot 或新建分配。Native 图将 slot seal 一起移交既有完成期
+owner，取消图可立即归还，已提交图仍要求实际 completion。host hit output 采用同样的
+独占复用池。没有固定双缓冲假设，也不使用帧号代替 reader/completion 证明。
+
+静态 pipeline/layout 与几何不随 slot 复制。canonical packed buffer 和 covered 整数纹理
+分别持有不可变 scene snapshot；稳定 Arc publication 直接共享，borrowed source 用完整
+words 比较以识别原地址修改。A→B→A 可以重新选中仍被旧图持有的 A，无须再次上传；只有
+改变的场景没有可共享版本时才写入独占分配。scene allocation/texture storage 都只能在
+没有 reader 时改写或增长。descriptor key 同时比较实际 range/layout、资源身份及直接
+纹理 owner，避免同 ID 下的合法范围变化或 owner 更换沿用旧绑定。
+
+代价按并发未完成快照的高水位增长：每个可写 slot 有自己的上传/evaluation/counts，
+变化场景在旧版仍被读取时增加 packed buffer 和整数纹理驻留。稳定几何没有逐帧完整复制，
+slot 释放后的增长旧 buffer/group 和旧纹理 lease 可回收；pipeline 历史仍沿 producer
+生命周期保留。统计显式暴露 slot 数、当前/池化上传容量、池化 scene 和整数纹理容量，
+这些是逻辑容量，不冒充后端物理显存、GPU 时间或 P50/P95/P99。
+
+边界：该机制冻结 trace 自己上传的内容和 host-owned hit output；低层调用者提供的
+hits、candidate/surface/quality buffer、材质/VT 内容仍须由各自 producer 保证不可变版本
+与 completion 所有权。传入相同外部可写 output 不会自动变为两个独立结果。不能据此
+宣称所有外部输入已获得完整 replay isolation，或完整 scene/state/材质重构已经完成。
+新增反序执行、同地址修改和取消复用门禁的实际结果见核验 §8.53。
 
 #### 17.7.35 Native 相机投影 receiver 足印（2026-12-03）
 

@@ -3,9 +3,10 @@
 状态（2026-12-03）：最近有覆盖交点的 CPU 参考和 Native GPU accept-before-commit 均已接入。
 GPU 在同一次 BVH walk 中跳过合法空洞，最后才运行完整材质响应与 candidate；三份整数
 scene texture 支持原 split 场景范围。recorder/图 owner 已保留 trace 对象及 host output
-到实际完成或取消。完整 scene/state 不可变分离、提交前 COW、完成驱动的中途 retirement、
+到实际完成或取消。trace 自有上传与几何已按 reader pin 做提交前 COW，host output 独占
+复用；外部 material/VT/candidate/quality 内容的完整快照与 retirement、
 分数覆盖估计器和生产预算仍开放，不能据此宣布完整 L2 或材质重构完成。当前实现与证据见
-材质设计 §17.7.32–33、核验 §8.51–52。
+材质设计 §17.7.32–34、核验 §8.51–53。
 
 ## 已落地的 GPU 资源前置
 
@@ -22,9 +23,10 @@ hit 输出由访问器共享，避免两份几何数学漂移。candidate 的两
 这一步释放了后续融合覆盖判断所需的两个 storage binding，但目前 kernel 仍只判断几何。
 该前置之后，Native covered traversal 已改用整数 sampled scene，避免增加 evaluator 的
 storage 数量；它与 canonical buffer 同时驻留，有真实字节统计而非零成本声明。完整
-immutable scene/state 和廉价 alpha-only sampling 仍需完成。当前顺序 prepare→record→
-submit 的约束保持，recorder Clone 及图 pin 只保护 lifetime，不能当作 upload freeze 或
-GPU completion。资源前置的历史验证记录见总验证文档 §8.46。
+外部 scene/state publication 和廉价 alpha-only sampling 仍需完成。trace 自有状态使用
+独立上传 slot，几何 snapshot 独立共享；可以多次 prepare 后再反序录制/提交。slot 只有
+在所有 recorder/graph reader 释放后才能改写，图 pin 仍不能独自当作 GPU completion。
+低层外部可写 output 必须由调用者版本化。资源前置历史见 §8.46，快照增量见 §8.53。
 
 ## 可执行的可见性语义
 
@@ -87,6 +89,7 @@ shader/layout 的 storage 数量为 non-bindless 8、bindless 9。超过单绑�
 
 已验证真实 BVH/材质的多个孔洞、共面/ULP、无效数据遮挡、全部孔洞 miss、后方 evaluator/
 candidate 身份，以及 producer 移除后 Native 图仍可执行。动态图片/参数、VT 发布与恢复
-已有各自切片，但自动 receiver/完整场景、多帧提交前快照隔离和中途退休仍需闭合。后续
+已有各自切片；本次补齐 trace 自有状态的多帧提交前隔离、同地址几何修改和取消后复用。
+自动 receiver/完整场景与外部 publication 的快照/中途退休仍须各自闭合。后续
 继续记录候选访问、纹理 miss/采样数、冷/热 PSO、上传/显存与 GPU 尾延迟；历史 CPU11项
 和 GPU67项不能替代各新增路径的独立证据，更不能充当完整分层 PT 或生产预算验收。

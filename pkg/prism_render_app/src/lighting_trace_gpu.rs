@@ -45,6 +45,10 @@ pub use receiver_footprint::{
 };
 mod resource_lifetime;
 use resource_lifetime::TraceResourceLifetime;
+mod upload_state;
+use upload_state::TraceUploadState;
+mod scene_snapshot;
+use scene_snapshot::NativeSceneCache;
 
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_STACK: usize = 64;
@@ -944,6 +948,7 @@ pub struct LightingTraceState {
     generation: Option<u64>,
     gpu: Option<LightingTraceGpu>,
     output: Option<Arc<TraceOutputBuffer>>,
+    output_pool: Vec<Arc<TraceOutputBuffer>>,
     status: TracePreparationStatus,
     validated_scene: Option<Arc<GpuBvhBuffers>>,
     surface_id_scratch: Vec<u64>,
@@ -969,6 +974,19 @@ impl LightingTraceState {
     /// Latest trace preparation status, suitable for diagnostics and tests.
     pub const fn status(&self) -> TracePreparationStatus {
         self.status
+    }
+
+    /// Cached hit-output allocations and their logical resident bytes, including
+    /// snapshots still pinned by recorded or submitted graphs.
+    pub fn output_snapshot_capacity(&self) -> (usize, u64) {
+        (
+            self.output_pool.len() + usize::from(self.output.is_some()),
+            self.output
+                .iter()
+                .chain(&self.output_pool)
+                .map(|o| o.capacity_bytes)
+                .sum(),
+        )
     }
 
     /// Prepares a deterministic per-surface trace batch for this frame.
@@ -1017,6 +1035,7 @@ impl LightingTraceState {
         if self.generation != Some(device_generation) {
             self.gpu = None;
             self.output = None;
+            self.output_pool.clear();
             self.receiver_footprints = ReceiverFootprintCache::default();
             self.generation = Some(device_generation);
         }
@@ -1082,6 +1101,19 @@ impl LightingTraceState {
         }
         if self.gpu.is_none() {
             self.gpu = Some(LightingTraceGpu::new(Arc::clone(&device)));
+        }
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|output| Arc::strong_count(output) > 1)
+        {
+            let previous = self.output.take().expect("output was present");
+            self.output = self
+                .output_pool
+                .iter()
+                .position(|output| Arc::strong_count(output) == 1)
+                .map(|index| self.output_pool.swap_remove(index));
+            self.output_pool.push(previous);
         }
         if self.output.is_none() {
             let limit = device.capabilities().limits.max_storage_buffer_binding_size;
@@ -1594,7 +1626,16 @@ pub struct TraceBufferCapacityStats {
     pub attributes_bytes: u64,
     /// Capacity of the packed ray upload buffer, in bytes.
     pub rays_bytes: u64,
-    /// Number of buffers retained after capacity growth until this pass drops.
+    /// Number of cached mutable upload slots, including prepared/in-flight slots.
+    pub upload_snapshots: usize,
+    /// Current reusable buffers in the active slot, including evaluator/counts.
+    /// Does not include replaced growth buffers, geometry or external inputs.
+    pub upload_bytes: u64,
+    /// Same capacities for other cached upload slots; disjoint from upload_bytes.
+    pub pooled_upload_bytes: u64,
+    /// Other immutable packed-scene allocations, disjoint from scene_bytes.
+    pub pooled_scene_bytes: u64,
+    /// Number of replaced buffers across all upload slots, retired when idle.
     pub retired_buffers: usize,
     /// Number of upload-buffer allocations performed by this pass.
     pub allocations: u64,
@@ -1603,7 +1644,7 @@ pub struct TraceBufferCapacityStats {
     pub scene_uploads: u64,
     /// Integer scene texture payload, in addition to `scene_bytes`.
     pub covered_texture_bytes: u64,
-    /// Replaced integer scene payload retained until this pass drops.
+    /// Other integer scene payloads, retained while pinned or cached for reuse.
     pub retired_covered_texture_bytes: u64,
     /// CPU padding scratch capacity; bounded by one geometry texture row.
     pub covered_upload_scratch_bytes: usize,
@@ -1645,10 +1686,14 @@ pub struct TraceGraphTexture {
 /// retained by the evaluator group; the evaluator dispatch uses a second
 /// material group for the VT page table/atlas. The three geometry imports alias
 /// one physical allocation and must be deduplicated by native buffer identity.
-/// A cloned recorder does not freeze upload bytes: prepare the next frame only
-/// after submitting the previous recorded graph on the same ordered queue.
+/// Trace-owned uploads and geometry are immutable while this recorder or its
+/// graph pins them. Multiple preparations may precede recording/submission.
+/// External hit/candidate/quality/material/VT buffers must independently retain
+/// their exact contents and owners until completion; low-level output aliases
+/// are not made private by cloning a recorder. Host-owned hit outputs are pooled.
 #[derive(Clone)]
 pub struct TraceGraphRecorder {
+    snapshot_owner: Arc<upload_state::TraceSnapshotPin>,
     resource_owner: Arc<TraceResourceLifetime>,
     output_owner: Option<Arc<TraceOutputBuffer>>,
     frame_owner: Option<Arc<MaterialFrameSnapshotBundle>>,
@@ -1712,6 +1757,7 @@ impl TraceGraphRecorder {
     /// The graph transfers these pins to its completion-owned allocations.
     /// External candidate/quality buffers remain owned by their caller.
     pub fn retain_in_graph(&self, graph: &mut prism_render_graph::RenderGraph) {
+        graph.retain_external_owner(self.snapshot_owner.clone());
         graph.retain_external_owner(self.resource_owner.clone());
         if let Some(output) = &self.output_owner {
             graph.retain_external_owner(output.clone());
@@ -1833,6 +1879,9 @@ impl Drop for TraceOutputBuffer {
 /// its objects to the recorder lifetime; its final owner retires them through
 /// the creating device after the graph's caller proves completion/cancellation.
 pub struct LightingTraceGpu {
+    scene_cache: NativeSceneCache,
+    upload: TraceUploadState,
+    upload_pool: Vec<TraceUploadState>,
     resource_owner: Arc<TraceResourceLifetime>,
     covered: Option<covered_gpu::CoveredTraceGpu>,
     validated_scene: Option<Arc<GpuBvhBuffers>>,
@@ -1866,62 +1915,38 @@ pub struct LightingTraceGpu {
     material_candidate_pipeline: rhi::ComputePipelineId,
     scene_buffer: Option<ResidentBuffer>,
     scene_layout: Option<PackedSceneLayout>,
-    rays: Option<ResidentBuffer>,
-    retired_buffers: Vec<rhi::BufferId>,
-    graph_bind_group: Option<(
-        rhi::BindGroupId,
-        [rhi::BufferId; 5],
-        Option<PackedSceneLayout>,
-    )>,
-    retired_bind_groups: Vec<rhi::BindGroupId>,
-    candidate_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 8], PackedSceneLayout)>,
-    retired_candidate_bind_groups: Vec<rhi::BindGroupId>,
-    material_candidate_bind_group:
-        Option<(rhi::BindGroupId, [rhi::BufferId; 8], PackedSceneLayout)>,
-    retired_material_candidate_bind_groups: Vec<rhi::BindGroupId>,
-    evaluator_config: Option<ResidentBuffer>,
-    evaluations: Option<ResidentBuffer>,
-    evaluator_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 4])>,
-    retired_evaluator_bind_groups: Vec<rhi::BindGroupId>,
-    evaluator_vt_bind_group: Option<(
-        rhi::BindGroupId,
-        [rhi::BufferId; 5],
-        rhi::TextureViewId,
-        rhi::SamplerId,
-        Option<rhi::BufferId>,
-    )>,
-    retired_evaluator_vt_bind_groups: Vec<rhi::BindGroupId>,
-    evaluator_execution_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 1], u64)>,
-    retired_evaluator_execution_bind_groups: Vec<rhi::BindGroupId>,
-    evaluator_texture_owner: Option<Arc<NativeMaterialTextureBindingOwner>>,
-    retired_evaluator_texture_owners: Vec<Arc<NativeMaterialTextureBindingOwner>>,
-    evaluator_vt_leases: Option<MaterialVtLeaseSnapshot>,
-    retired_evaluator_vt_leases: Vec<MaterialVtLeaseSnapshot>,
     evaluator_dummy_vt_page_table: rhi::BufferId,
     evaluator_dummy_vt_config: rhi::BufferId,
     evaluator_dummy_vt_atlas: rhi::TextureId,
     evaluator_dummy_vt_atlas_view: rhi::TextureViewId,
     evaluator_dummy_vt_sampler: rhi::SamplerId,
     bindless: bool,
-    execution_table: Option<ResidentBuffer>,
     packed_execution_table: Vec<u32>,
     packed_rays: Vec<u32>,
-    uploaded_scene_identity: Option<(
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        usize,
-        rhi::BufferId,
-        rhi::BufferId,
-        rhi::BufferId,
-    )>,
     allocations: u64,
     scene_uploads: u64,
 }
 
 impl LightingTraceGpu {
+    // A slot can be reused only after all recorders and completion-owned graphs
+    // have released it. Pipelines and geometry are cached separately.
+    fn select_upload_snapshot(&mut self) {
+        for slot in &mut self.upload_pool {
+            slot.clear_idle_scene_pins();
+        }
+        if !self.upload.is_idle() {
+            let mut next = self
+                .upload_pool
+                .iter()
+                .position(TraceUploadState::is_idle)
+                .map(|index| self.upload_pool.swap_remove(index))
+                .unwrap_or_else(|| TraceUploadState::new(self.device.clone()));
+            core::mem::swap(&mut self.upload, &mut next);
+            self.upload_pool.push(next);
+        }
+        self.upload.clear_idle_scene_pins();
+    }
+
     pub fn new(device: Arc<dyn RenderDevice + Send + Sync>) -> Self {
         let layout = device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
             label: Some("lighting-trace-gpu-layout".into()),
@@ -2293,6 +2318,9 @@ impl LightingTraceGpu {
             entry_point: "main".into(),
         });
         Self {
+            scene_cache: NativeSceneCache::new(device.clone()),
+            upload: TraceUploadState::new(device.clone()),
+            upload_pool: Vec::new(),
             covered: None,
             validated_scene: None,
             validated_secondary: false,
@@ -2325,37 +2353,15 @@ impl LightingTraceGpu {
             material_candidate_pipeline,
             scene_buffer: None,
             scene_layout: None,
-            rays: None,
-            retired_buffers: Vec::new(),
-            graph_bind_group: None,
-            retired_bind_groups: Vec::new(),
-            candidate_bind_group: None,
-            retired_candidate_bind_groups: Vec::new(),
-            material_candidate_bind_group: None,
-            retired_material_candidate_bind_groups: Vec::new(),
-            evaluator_config: None,
-            evaluations: None,
-            evaluator_bind_group: None,
-            retired_evaluator_bind_groups: Vec::new(),
             evaluator_vt_layout,
-            evaluator_vt_bind_group: None,
-            retired_evaluator_vt_bind_groups: Vec::new(),
-            evaluator_execution_bind_group: None,
-            retired_evaluator_execution_bind_groups: Vec::new(),
-            evaluator_texture_owner: None,
-            retired_evaluator_texture_owners: Vec::new(),
             bindless,
-            evaluator_vt_leases: None,
-            retired_evaluator_vt_leases: Vec::new(),
             evaluator_dummy_vt_page_table,
             evaluator_dummy_vt_config,
             evaluator_dummy_vt_atlas,
             evaluator_dummy_vt_atlas_view,
             evaluator_dummy_vt_sampler,
             packed_rays: Vec::new(),
-            execution_table: None,
             packed_execution_table: Vec::new(),
-            uploaded_scene_identity: None,
             allocations: 0,
             scene_uploads: 0,
         }
@@ -2429,8 +2435,21 @@ impl LightingTraceGpu {
             attributes_bytes: self
                 .scene_layout
                 .map_or(0, |layout| layout.ranges[2].capacity),
-            rays_bytes: self.rays.map_or(0, |buffer| buffer.capacity_bytes),
-            retired_buffers: self.retired_buffers.len(),
+            rays_bytes: self.upload.rays.map_or(0, |buffer| buffer.capacity_bytes),
+            upload_snapshots: 1 + self.upload_pool.len(),
+            upload_bytes: self.upload.resident_bytes(),
+            pooled_upload_bytes: self
+                .upload_pool
+                .iter()
+                .map(TraceUploadState::resident_bytes)
+                .sum(),
+            pooled_scene_bytes: self.scene_cache.pooled_bytes(),
+            retired_buffers: self.upload.retired_buffers.len()
+                + self
+                    .upload_pool
+                    .iter()
+                    .map(|slot| slot.retired_buffers.len())
+                    .sum::<usize>(),
             allocations: self.allocations,
             scene_uploads: self.scene_uploads,
         }
@@ -2444,8 +2463,8 @@ impl LightingTraceGpu {
     /// record (`NATIVE_GI_TRACE_HIT_WORDS * 4` bytes for each ray).
     /// The recorder retains this producer's resources. Pin it to a graph with
     /// `retain_in_graph` before adding callbacks; Native appenders do so. This
-    /// protects lifetime, not upload immutability: submit the current frame on
-    /// the same ordered queue before preparing another frame on this producer.
+    /// freezes trace-owned uploads and geometry until completion/cancellation.
+    /// The caller owns and versions the external output and secondary inputs.
     pub fn prepare_graph(
         &mut self,
         queue: &dyn RenderQueue,
@@ -2591,23 +2610,21 @@ impl LightingTraceGpu {
             limit,
             caps.limits.max_buffer_size,
         )?;
-        let scene_buffer = ensure_resident_buffer(
-            &*self.device,
-            &mut self.scene_buffer,
-            &mut self.retired_buffers,
-            &mut self.allocations,
-            scene_layout.size,
-            // Regions already carry bounded growth capacity. Do not round the
-            // whole sum a second time and double the scene's spare residency.
-            scene_layout.size,
-        );
+        self.select_upload_snapshot();
+        let (snapshot, allocated, uploaded) = self.scene_cache.prepare(queue, scene, scene_layout);
+        self.scene_buffer = Some(snapshot.buffer);
+        self.scene_layout = Some(scene_layout);
+        self.allocations = self.allocations.saturating_add(u64::from(allocated));
+        self.scene_uploads = self.scene_uploads.saturating_add(u64::from(uploaded));
+        let scene_buffer = snapshot.buffer.id;
+        self.upload.pin_scene(snapshot);
         let [node_view, triangle_view, attribute_view] = scene_layout.ranges;
         let (node_buffer, triangle_buffer, attribute_buffer) =
             (scene_buffer, scene_buffer, scene_buffer);
         let ray_buffer = ensure_resident_buffer(
             &*self.device,
-            &mut self.rays,
-            &mut self.retired_buffers,
+            &mut self.upload.rays,
+            &mut self.upload.retired_buffers,
             &mut self.allocations,
             sizes[3],
             limit,
@@ -2626,13 +2643,16 @@ impl LightingTraceGpu {
                 if table_size > limit {
                     return Err(TraceGpuError::StorageBindingLimit);
                 }
-                let table = ensure_resident_buffer(
+                let table = ensure_resident_buffer_with_usages(
                     &*self.device,
-                    &mut self.execution_table,
-                    &mut self.retired_buffers,
+                    &mut self.upload.execution_table,
+                    &mut self.upload.retired_buffers,
                     &mut self.allocations,
                     table_size.max(16),
                     limit,
+                    rhi::BufferUsages::STORAGE
+                        | rhi::BufferUsages::COPY_DST
+                        | rhi::BufferUsages::COPY_SRC,
                 );
                 queue.write_buffer(table, 0, bytemuck::cast_slice(&self.packed_execution_table));
                 (Some(table), table_size)
@@ -2655,8 +2675,8 @@ impl LightingTraceGpu {
                 }
                 let evaluation_buffer = ensure_resident_buffer_with_usages(
                     &*self.device,
-                    &mut self.evaluations,
-                    &mut self.retired_buffers,
+                    &mut self.upload.evaluations,
+                    &mut self.upload.retired_buffers,
                     &mut self.allocations,
                     evaluation_bytes.max(16),
                     limit,
@@ -2666,8 +2686,8 @@ impl LightingTraceGpu {
                 );
                 let config_buffer = ensure_resident_buffer_with_usages(
                     &*self.device,
-                    &mut self.evaluator_config,
-                    &mut self.retired_buffers,
+                    &mut self.upload.evaluator_config,
+                    &mut self.upload.retired_buffers,
                     &mut self.allocations,
                     (NATIVE_GI_MATERIAL_EVALUATOR_CONFIG_WORDS * 4) as u64,
                     limit,
@@ -2678,63 +2698,6 @@ impl LightingTraceGpu {
             } else {
                 (None, None)
             };
-        let scene_identity = (
-            scene.nodes.as_ptr() as usize,
-            scene.nodes.len(),
-            scene.triangles.as_ptr() as usize,
-            scene.triangles.len(),
-            scene
-                .hit_attributes()
-                .map_or(0, |attributes| attributes.as_ptr() as usize),
-            scene
-                .hit_attributes()
-                .map_or(0, <[RayHitAttributeRecord]>::len),
-            node_buffer,
-            triangle_buffer,
-            attribute_buffer,
-        );
-        if self.uploaded_scene_identity != Some(scene_identity)
-            || self.scene_layout != Some(scene_layout)
-            || (material_evaluator.is_some()
-                && self
-                    .covered
-                    .as_ref()
-                    .is_none_or(|covered| !covered.matches_scene(scene)))
-        {
-            queue.write_buffer(
-                scene_buffer,
-                0,
-                bytemuck::cast_slice(&scene_layout.prefix(scene.hit_attributes().is_some())),
-            );
-            queue.write_buffer(
-                node_buffer,
-                node_view.offset,
-                bytemuck::cast_slice(scene.nodes),
-            );
-            queue.write_buffer(
-                triangle_buffer,
-                triangle_view.offset,
-                bytemuck::cast_slice(scene.triangles),
-            );
-            let attributes = scene.hit_attributes().unwrap_or(&[]);
-            if attributes.is_empty() {
-                let invalid = [0u32; RayHitAttributeRecord::WORDS];
-                queue.write_buffer(
-                    attribute_buffer,
-                    attribute_view.offset,
-                    bytemuck::cast_slice(&invalid),
-                );
-            } else {
-                queue.write_buffer(
-                    attribute_buffer,
-                    attribute_view.offset,
-                    bytemuck::cast_slice(attributes),
-                );
-            }
-            self.uploaded_scene_identity = Some(scene_identity);
-            self.scene_layout = Some(scene_layout);
-            self.scene_uploads = self.scene_uploads.saturating_add(1);
-        }
         self.pack_rays(rays, sizes[3])?;
         queue.write_buffer(ray_buffer, 0, bytemuck::cast_slice(&self.packed_rays));
         let buffers = [
@@ -2756,24 +2719,40 @@ impl LightingTraceGpu {
             } else {
                 node_view.size
             },
-            triangle_view.size,
-            attribute_view.size,
-            self.rays.expect("ray buffer was ensured").capacity_bytes,
+            if use_packed_scene {
+                0
+            } else {
+                triangle_view.size
+            },
+            if use_packed_scene {
+                0
+            } else {
+                attribute_view.size
+            },
+            self.upload
+                .rays
+                .expect("ray buffer was ensured")
+                .capacity_bytes,
             output_size_bytes,
         ];
-        let group = if let Some((group, previous_buffers, previous_layout)) = self.graph_bind_group
+        let group = if let Some((group, previous_buffers, previous_layout, previous_sizes)) =
+            self.upload.graph_bind_group
         {
-            if previous_buffers == buffers && previous_layout == graph_scene_views {
+            if previous_buffers == buffers
+                && previous_layout == graph_scene_views
+                && previous_sizes == binding_sizes
+            {
                 group
             } else {
-                self.retired_bind_groups.push(group);
+                self.upload.retired_bind_groups.push(group);
                 let group = self.create_graph_bind_group(buffers, binding_sizes, graph_scene_views);
-                self.graph_bind_group = Some((group, buffers, graph_scene_views));
+                self.upload.graph_bind_group =
+                    Some((group, buffers, graph_scene_views, binding_sizes));
                 group
             }
         } else {
             let group = self.create_graph_bind_group(buffers, binding_sizes, graph_scene_views);
-            self.graph_bind_group = Some((group, buffers, graph_scene_views));
+            self.upload.graph_bind_group = Some((group, buffers, graph_scene_views, binding_sizes));
             group
         };
         let candidate = if let Some(target) = candidate_target {
@@ -2788,7 +2767,10 @@ impl LightingTraceGpu {
                 target.candidates,
             ];
             let candidate_sizes = [
-                self.rays.expect("ray buffer was ensured").capacity_bytes,
+                self.upload
+                    .rays
+                    .expect("ray buffer was ensured")
+                    .capacity_bytes,
                 output_size_bytes,
                 triangle_view.size,
                 attribute_view.size,
@@ -2797,18 +2779,23 @@ impl LightingTraceGpu {
                 target.params_size_bytes,
                 target.candidates_size_bytes,
             ];
-            let group = if let Some((group, previous, previous_layout)) = self.candidate_bind_group
+            let group = if let Some((group, previous, previous_layout, previous_sizes)) =
+                self.upload.candidate_bind_group
             {
-                if previous == candidate_buffers && previous_layout == scene_layout {
+                if previous == candidate_buffers
+                    && previous_layout == scene_layout
+                    && previous_sizes == candidate_sizes
+                {
                     group
                 } else {
-                    self.retired_candidate_bind_groups.push(group);
+                    self.upload.retired_candidate_bind_groups.push(group);
                     let group = self.create_candidate_bind_group(
                         candidate_buffers,
                         candidate_sizes,
                         scene_layout,
                     );
-                    self.candidate_bind_group = Some((group, candidate_buffers, scene_layout));
+                    self.upload.candidate_bind_group =
+                        Some((group, candidate_buffers, scene_layout, candidate_sizes));
                     group
                 }
             } else {
@@ -2817,7 +2804,8 @@ impl LightingTraceGpu {
                     candidate_sizes,
                     scene_layout,
                 );
-                self.candidate_bind_group = Some((group, candidate_buffers, scene_layout));
+                self.upload.candidate_bind_group =
+                    Some((group, candidate_buffers, scene_layout, candidate_sizes));
                 group
             };
             Some((group, candidate_buffers))
@@ -2836,25 +2824,27 @@ impl LightingTraceGpu {
             let sizes = [
                 output_size_bytes,
                 (NATIVE_GI_MATERIAL_EVALUATOR_CONFIG_WORDS * 4) as u64,
-                self.evaluations
+                self.upload
+                    .evaluations
                     .expect("evaluation buffer was ensured")
                     .capacity_bytes,
                 lobe_sample_budget.size_bytes,
             ];
-            let group = if let Some((group, previous)) = self.evaluator_bind_group {
-                if previous == buffers {
-                    group
+            let group =
+                if let Some((group, previous, previous_sizes)) = self.upload.evaluator_bind_group {
+                    if previous == buffers && previous_sizes == sizes {
+                        group
+                    } else {
+                        self.upload.retired_evaluator_bind_groups.push(group);
+                        let group = self.create_evaluator_bind_group(buffers, sizes);
+                        self.upload.evaluator_bind_group = Some((group, buffers, sizes));
+                        group
+                    }
                 } else {
-                    self.retired_evaluator_bind_groups.push(group);
                     let group = self.create_evaluator_bind_group(buffers, sizes);
-                    self.evaluator_bind_group = Some((group, buffers));
+                    self.upload.evaluator_bind_group = Some((group, buffers, sizes));
                     group
-                }
-            } else {
-                let group = self.create_evaluator_bind_group(buffers, sizes);
-                self.evaluator_bind_group = Some((group, buffers));
-                group
-            };
+                };
             let material_group_buffers = [
                 evaluator.material_headers.id,
                 evaluator.material_parameters.id,
@@ -2892,16 +2882,16 @@ impl LightingTraceGpu {
             let direct_generation = direct_owner
                 .as_ref()
                 .and_then(|owner| owner.generation_buffer());
-            let owner_changed = match (&self.evaluator_texture_owner, &direct_owner) {
+            let owner_changed = match (&self.upload.evaluator_texture_owner, &direct_owner) {
                 (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
                 (None, None) => false,
                 _ => true,
             };
             if owner_changed {
-                if let Some(previous) = self.evaluator_texture_owner.take() {
-                    self.retired_evaluator_texture_owners.push(previous);
+                if let Some(previous) = self.upload.evaluator_texture_owner.take() {
+                    self.upload.retired_evaluator_texture_owners.push(previous);
                 }
-                self.evaluator_texture_owner = direct_owner.clone();
+                self.upload.evaluator_texture_owner = direct_owner.clone();
             }
             let material_group = if let Some((
                 group,
@@ -2909,16 +2899,19 @@ impl LightingTraceGpu {
                 previous_view,
                 previous_sampler,
                 previous_generation,
-            )) = self.evaluator_vt_bind_group
+                previous_sizes,
+            )) = self.upload.evaluator_vt_bind_group
             {
                 if previous == material_group_buffers
                     && previous_view == atlas_view
                     && previous_sampler == sampler
                     && previous_generation == direct_generation
+                    && previous_sizes == material_group_sizes
+                    && !owner_changed
                 {
                     group
                 } else {
-                    self.retired_evaluator_vt_bind_groups.push(group);
+                    self.upload.retired_evaluator_vt_bind_groups.push(group);
                     let group = self.create_evaluator_material_bind_group(
                         material_group_buffers,
                         material_group_sizes,
@@ -2926,12 +2919,13 @@ impl LightingTraceGpu {
                         sampler,
                         direct_owner.as_deref(),
                     );
-                    self.evaluator_vt_bind_group = Some((
+                    self.upload.evaluator_vt_bind_group = Some((
                         group,
                         material_group_buffers,
                         atlas_view,
                         sampler,
                         direct_generation,
+                        material_group_sizes,
                     ));
                     group
                 }
@@ -2943,12 +2937,13 @@ impl LightingTraceGpu {
                     sampler,
                     direct_owner.as_deref(),
                 );
-                self.evaluator_vt_bind_group = Some((
+                self.upload.evaluator_vt_bind_group = Some((
                     group,
                     material_group_buffers,
                     atlas_view,
                     sampler,
                     direct_generation,
+                    material_group_sizes,
                 ));
                 group
             };
@@ -2959,45 +2954,53 @@ impl LightingTraceGpu {
             // its checked counts. A light-count edit within capacity must not
             // create and retain another bind group every frame.
             let execution_sizes = [self
+                .upload
                 .execution_table
                 .expect("execution allocation exists")
                 .capacity_bytes];
             let execution_group = if let Some((group, previous, previous_size)) =
-                self.evaluator_execution_bind_group
+                self.upload.evaluator_execution_bind_group
             {
                 if previous == execution_buffers && previous_size == execution_sizes[0] {
                     group
                 } else {
-                    self.retired_evaluator_execution_bind_groups.push(group);
+                    self.upload
+                        .retired_evaluator_execution_bind_groups
+                        .push(group);
                     let group = self
                         .create_evaluator_execution_bind_group(execution_buffers, execution_sizes);
-                    self.evaluator_execution_bind_group =
+                    self.upload.evaluator_execution_bind_group =
                         Some((group, execution_buffers, execution_sizes[0]));
                     group
                 }
             } else {
                 let group =
                     self.create_evaluator_execution_bind_group(execution_buffers, execution_sizes);
-                self.evaluator_execution_bind_group =
+                self.upload.evaluator_execution_bind_group =
                     Some((group, execution_buffers, execution_sizes[0]));
                 group
             };
             if let Some(vt) = evaluator.vt.as_ref() {
-                if self.evaluator_vt_leases.as_ref().is_none_or(|current| {
-                    current.publication_generation() != vt.publication_generation
-                        || current.device_generation() != vt.lease.device_generation()
-                        || current.page_table() != vt.page_table
-                        || current.config() != vt.config
-                        || current.atlas_view() != vt.atlas_view
-                        || current.sampler() != vt.sampler
-                }) {
-                    if let Some(previous) = self.evaluator_vt_leases.take() {
-                        self.retired_evaluator_vt_leases.push(previous);
+                if self
+                    .upload
+                    .evaluator_vt_leases
+                    .as_ref()
+                    .is_none_or(|current| {
+                        current.publication_generation() != vt.publication_generation
+                            || current.device_generation() != vt.lease.device_generation()
+                            || current.page_table() != vt.page_table
+                            || current.config() != vt.config
+                            || current.atlas_view() != vt.atlas_view
+                            || current.sampler() != vt.sampler
+                    })
+                {
+                    if let Some(previous) = self.upload.evaluator_vt_leases.take() {
+                        self.upload.retired_evaluator_vt_leases.push(previous);
                     }
-                    self.evaluator_vt_leases = Some(vt.lease.clone());
+                    self.upload.evaluator_vt_leases = Some(vt.lease.clone());
                 }
-            } else if let Some(previous) = self.evaluator_vt_leases.take() {
-                self.retired_evaluator_vt_leases.push(previous);
+            } else if let Some(previous) = self.upload.evaluator_vt_leases.take() {
+                self.upload.retired_evaluator_vt_leases.push(previous);
             }
             Some(([group, material_group, execution_group], buffers))
         } else {
@@ -3017,32 +3020,41 @@ impl LightingTraceGpu {
                 evaluations,
             ];
             let sizes = [
-                self.rays.expect("ray buffer was ensured").capacity_bytes,
+                self.upload
+                    .rays
+                    .expect("ray buffer was ensured")
+                    .capacity_bytes,
                 output_size_bytes,
                 triangle_view.size,
                 attribute_view.size,
                 target.surfaces_size_bytes,
                 target.params_size_bytes,
                 target.candidates_size_bytes,
-                self.evaluations
+                self.upload
+                    .evaluations
                     .expect("evaluation buffer was ensured")
                     .capacity_bytes,
             ];
-            let group = if let Some((group, previous, previous_layout)) =
-                self.material_candidate_bind_group
+            let group = if let Some((group, previous, previous_layout, previous_sizes)) =
+                self.upload.material_candidate_bind_group
             {
-                if previous == buffers && previous_layout == scene_layout {
+                if previous == buffers && previous_layout == scene_layout && previous_sizes == sizes
+                {
                     group
                 } else {
-                    self.retired_material_candidate_bind_groups.push(group);
+                    self.upload
+                        .retired_material_candidate_bind_groups
+                        .push(group);
                     let group =
                         self.create_material_candidate_bind_group(buffers, sizes, scene_layout);
-                    self.material_candidate_bind_group = Some((group, buffers, scene_layout));
+                    self.upload.material_candidate_bind_group =
+                        Some((group, buffers, scene_layout, sizes));
                     group
                 }
             } else {
                 let group = self.create_material_candidate_bind_group(buffers, sizes, scene_layout);
-                self.material_candidate_bind_group = Some((group, buffers, scene_layout));
+                self.upload.material_candidate_bind_group =
+                    Some((group, buffers, scene_layout, sizes));
                 group
             };
             Some((group, buffers))
@@ -3062,7 +3074,12 @@ impl LightingTraceGpu {
                     self.evaluator_execution_layout,
                 )
             });
-            let (pipeline, group, textures) = covered.prepare(
+            let frame = self
+                .upload
+                .covered
+                .get_or_insert_with(|| covered_gpu::CoveredFrameBindings::new(self.device.clone()));
+            let (pipeline, group, textures, storage) = covered.prepare(
+                frame,
                 queue,
                 scene,
                 [
@@ -3086,15 +3103,14 @@ impl LightingTraceGpu {
                 &self.evaluator_link_source,
                 self.bindless,
             )?;
-            Some((
-                (pipeline, [group, groups[1], groups[2]]),
-                textures,
-                covered.counts_buffer(),
-            ))
+            let counts = frame.counts_buffer();
+            self.upload.pin_scene(storage);
+            Some(((pipeline, [group, groups[1], groups[2]]), textures, counts))
         } else {
             None
         };
         Ok(TraceGraphRecorder {
+            snapshot_owner: self.upload.seal.clone(),
             resource_owner: self.resource_owner.clone(),
             output_owner: None,
             frame_owner: material_evaluator
@@ -3171,6 +3187,7 @@ impl LightingTraceGpu {
             execution_table: execution_table_buffer.map(|id| TraceGraphBuffer {
                 id,
                 size_bytes: self
+                    .upload
                     .execution_table
                     .expect("execution allocation exists")
                     .capacity_bytes,
@@ -3203,6 +3220,7 @@ impl LightingTraceGpu {
             material_evaluations: evaluation_buffer.map(|id| TraceGraphBuffer {
                 id,
                 size_bytes: self
+                    .upload
                     .evaluations
                     .expect("evaluation buffer was ensured")
                     .capacity_bytes,
@@ -3475,159 +3493,79 @@ impl LightingTraceGpu {
 
 impl Drop for LightingTraceGpu {
     fn drop(&mut self) {
-        // Graph/recorder pins outlive producer replacement. Move every native
-        // object into one cold-path retirement batch; only its last owner may
-        // destroy through the creating device. No queue completion is inferred.
-        let mut covered = core::mem::take(&mut self.covered);
-        let mut graph_bind_group = core::mem::take(&mut self.graph_bind_group);
+        let upload =
+            core::mem::replace(&mut self.upload, TraceUploadState::new(self.device.clone()));
+        let upload_pool = core::mem::take(&mut self.upload_pool);
+        let covered = self.covered.take();
+        let scene_cache = core::mem::replace(
+            &mut self.scene_cache,
+            NativeSceneCache::new(self.device.clone()),
+        );
+        let pipelines = [
+            self.pipeline,
+            self.packed_pipeline,
+            self.candidate_pipeline,
+            self.evaluator_pipeline,
+            self.material_candidate_pipeline,
+        ];
+        let shaders = [
+            self.shader,
+            self.packed_shader,
+            self.candidate_shader,
+            self.evaluator_shader,
+            self.material_candidate_shader,
+        ];
+        let layouts = [
+            self.pipeline_layout,
+            self.packed_pipeline_layout,
+            self.candidate_pipeline_layout,
+            self.evaluator_pipeline_layout,
+            self.material_candidate_pipeline_layout,
+        ];
+        let groups = [
+            self.layout,
+            self.packed_layout,
+            self.candidate_layout,
+            self.evaluator_layout,
+            self.evaluator_vt_layout,
+            self.evaluator_execution_layout,
+            self.material_candidate_layout,
+        ];
+        let retired_pipelines = core::mem::take(&mut self.retired_evaluator_pipelines);
+        let retired_shaders = core::mem::take(&mut self.retired_evaluator_shaders);
+        let buffers = [
+            self.evaluator_dummy_vt_page_table,
+            self.evaluator_dummy_vt_config,
+        ];
+        let (texture, view, sampler) = (
+            self.evaluator_dummy_vt_atlas,
+            self.evaluator_dummy_vt_atlas_view,
+            self.evaluator_dummy_vt_sampler,
+        );
         let device = self.device.clone();
-        let mut retired_bind_groups = core::mem::take(&mut self.retired_bind_groups);
-        let mut candidate_bind_group = core::mem::take(&mut self.candidate_bind_group);
-        let mut retired_candidate_bind_groups =
-            core::mem::take(&mut self.retired_candidate_bind_groups);
-        let mut material_candidate_bind_group =
-            core::mem::take(&mut self.material_candidate_bind_group);
-        let mut retired_material_candidate_bind_groups =
-            core::mem::take(&mut self.retired_material_candidate_bind_groups);
-        let mut evaluator_bind_group = core::mem::take(&mut self.evaluator_bind_group);
-        let mut retired_evaluator_bind_groups =
-            core::mem::take(&mut self.retired_evaluator_bind_groups);
-        let mut evaluator_vt_bind_group = core::mem::take(&mut self.evaluator_vt_bind_group);
-        let mut retired_evaluator_vt_bind_groups =
-            core::mem::take(&mut self.retired_evaluator_vt_bind_groups);
-        let mut evaluator_execution_bind_group =
-            core::mem::take(&mut self.evaluator_execution_bind_group);
-        let mut retired_evaluator_execution_bind_groups =
-            core::mem::take(&mut self.retired_evaluator_execution_bind_groups);
-        let evaluator_texture_owner = core::mem::take(&mut self.evaluator_texture_owner);
-        let retired_evaluator_texture_owners =
-            core::mem::take(&mut self.retired_evaluator_texture_owners);
-        let evaluator_vt_leases = core::mem::take(&mut self.evaluator_vt_leases);
-        let retired_evaluator_vt_leases =
-            core::mem::take(&mut self.retired_evaluator_vt_leases);
-        let scene_buffer = self.scene_buffer;
-        let rays = self.rays;
-        let evaluator_config = self.evaluator_config;
-        let evaluations = self.evaluations;
-        let execution_table = self.execution_table;
-        let mut retired_buffers = core::mem::take(&mut self.retired_buffers);
-        let evaluator_dummy_vt_page_table = self.evaluator_dummy_vt_page_table;
-        let evaluator_dummy_vt_config = self.evaluator_dummy_vt_config;
-        let evaluator_dummy_vt_atlas_view = self.evaluator_dummy_vt_atlas_view;
-        let evaluator_dummy_vt_atlas = self.evaluator_dummy_vt_atlas;
-        let evaluator_dummy_vt_sampler = self.evaluator_dummy_vt_sampler;
-        let pipeline = self.pipeline;
-        let packed_pipeline = self.packed_pipeline;
-        let packed_shader = self.packed_shader;
-        let packed_pipeline_layout = self.packed_pipeline_layout;
-        let packed_layout = self.packed_layout;
-        let candidate_pipeline = self.candidate_pipeline;
-        let evaluator_pipeline = self.evaluator_pipeline;
-        let mut retired_evaluator_pipelines =
-            core::mem::take(&mut self.retired_evaluator_pipelines);
-        let material_candidate_pipeline = self.material_candidate_pipeline;
-        let shader = self.shader;
-        let candidate_shader = self.candidate_shader;
-        let evaluator_shader = self.evaluator_shader;
-        let mut retired_evaluator_shaders = core::mem::take(&mut self.retired_evaluator_shaders);
-        let material_candidate_shader = self.material_candidate_shader;
-        let pipeline_layout = self.pipeline_layout;
-        let candidate_pipeline_layout = self.candidate_pipeline_layout;
-        let evaluator_pipeline_layout = self.evaluator_pipeline_layout;
-        let material_candidate_pipeline_layout = self.material_candidate_pipeline_layout;
-        let layout = self.layout;
-        let candidate_layout = self.candidate_layout;
-        let evaluator_layout = self.evaluator_layout;
-        let evaluator_vt_layout = self.evaluator_vt_layout;
-        let evaluator_execution_layout = self.evaluator_execution_layout;
-        let material_candidate_layout = self.material_candidate_layout;
         self.resource_owner.retire(Box::new(move || {
-            drop(covered.take());
-            if let Some((bind_group, _, _)) = graph_bind_group.take() {
-                device.destroy_bind_group(bind_group);
-            }
-            for bind_group in retired_bind_groups.drain(..) {
-                device.destroy_bind_group(bind_group);
-            }
-            if let Some((bind_group, _, _)) = candidate_bind_group.take() {
-                device.destroy_bind_group(bind_group);
-            }
-            for bind_group in retired_candidate_bind_groups.drain(..) {
-                device.destroy_bind_group(bind_group);
-            }
-            if let Some((bind_group, _, _)) = material_candidate_bind_group.take() {
-                device.destroy_bind_group(bind_group);
-            }
-            for bind_group in retired_material_candidate_bind_groups.drain(..) {
-                device.destroy_bind_group(bind_group);
-            }
-            if let Some((bind_group, _)) = evaluator_bind_group.take() {
-                device.destroy_bind_group(bind_group);
-            }
-            for bind_group in retired_evaluator_bind_groups.drain(..) {
-                device.destroy_bind_group(bind_group);
-            }
-            if let Some((bind_group, _, _, _, _)) = evaluator_vt_bind_group.take() {
-                device.destroy_bind_group(bind_group);
-            }
-            for bind_group in retired_evaluator_vt_bind_groups.drain(..) {
-                device.destroy_bind_group(bind_group);
-            }
-            if let Some((bind_group, _, _)) = evaluator_execution_bind_group.take() {
-                device.destroy_bind_group(bind_group);
-            }
-            for bind_group in retired_evaluator_execution_bind_groups.drain(..) {
-                device.destroy_bind_group(bind_group);
-            }
-            drop(evaluator_texture_owner);
-            drop(retired_evaluator_texture_owners);
-            drop(evaluator_vt_leases);
-            drop(retired_evaluator_vt_leases);
-            for buffer in [scene_buffer, rays].into_iter().flatten() {
-                device.destroy_buffer(buffer.id);
-            }
-            for buffer in [evaluator_config, evaluations].into_iter().flatten() {
-                device.destroy_buffer(buffer.id);
-            }
-            if let Some(buffer) = execution_table {
-                device.destroy_buffer(buffer.id);
-            }
-            for buffer in retired_buffers.drain(..) {
+            drop(upload);
+            drop(upload_pool);
+            drop(covered);
+            drop(scene_cache);
+            for buffer in buffers {
                 device.destroy_buffer(buffer);
             }
-            device.destroy_buffer(evaluator_dummy_vt_page_table);
-            device.destroy_buffer(evaluator_dummy_vt_config);
-            device.destroy_texture_view(evaluator_dummy_vt_atlas_view);
-            device.destroy_texture(evaluator_dummy_vt_atlas);
-            device.destroy_sampler(evaluator_dummy_vt_sampler);
-            device.destroy_compute_pipeline(pipeline);
-            device.destroy_compute_pipeline(packed_pipeline);
-            device.destroy_shader_module(packed_shader);
-            device.destroy_pipeline_layout(packed_pipeline_layout);
-            device.destroy_bind_group_layout(packed_layout);
-            device.destroy_compute_pipeline(candidate_pipeline);
-            device.destroy_compute_pipeline(evaluator_pipeline);
-            for pipeline in retired_evaluator_pipelines.drain(..) {
+            device.destroy_texture_view(view);
+            device.destroy_texture(texture);
+            device.destroy_sampler(sampler);
+            for pipeline in pipelines.into_iter().chain(retired_pipelines) {
                 device.destroy_compute_pipeline(pipeline);
             }
-            device.destroy_compute_pipeline(material_candidate_pipeline);
-            device.destroy_shader_module(shader);
-            device.destroy_shader_module(candidate_shader);
-            device.destroy_shader_module(evaluator_shader);
-            for shader in retired_evaluator_shaders.drain(..) {
+            for shader in shaders.into_iter().chain(retired_shaders) {
                 device.destroy_shader_module(shader);
             }
-            device.destroy_shader_module(material_candidate_shader);
-            device.destroy_pipeline_layout(pipeline_layout);
-            device.destroy_pipeline_layout(candidate_pipeline_layout);
-            device.destroy_pipeline_layout(evaluator_pipeline_layout);
-            device.destroy_pipeline_layout(material_candidate_pipeline_layout);
-            device.destroy_bind_group_layout(layout);
-            device.destroy_bind_group_layout(candidate_layout);
-            device.destroy_bind_group_layout(evaluator_layout);
-            device.destroy_bind_group_layout(evaluator_vt_layout);
-            device.destroy_bind_group_layout(evaluator_execution_layout);
-            device.destroy_bind_group_layout(material_candidate_layout);
+            for layout in layouts {
+                device.destroy_pipeline_layout(layout);
+            }
+            for layout in groups {
+                device.destroy_bind_group_layout(layout);
+            }
         }));
     }
 }
@@ -7104,7 +7042,7 @@ mod tests {
         let scene_buffer = trace.scene_buffer.unwrap();
         let scene_layout = trace.scene_layout.unwrap();
         let [_, triangles, attributes] = scene_layout.ranges;
-        let rays = trace.rays.unwrap();
+        let rays = trace.upload.rays.unwrap();
         let groups = device.groups.lock().unwrap();
         assert_eq!(groups.len(), 2);
         for (group, layout, label, expected) in [

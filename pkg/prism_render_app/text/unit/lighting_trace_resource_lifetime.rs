@@ -122,7 +122,7 @@ fn recorded_allocations_pin_trace_after_callback_captures_are_gone() {
     drop(recorder);
     let recorded = graph.prepare().unwrap().record(device.as_ref());
     let (commands, _, allocations) = recorded.into_parts();
-    assert_eq!(allocations.external_owner_count(), 1);
+    assert_eq!(allocations.external_owner_count(), 2);
     assert!(
         device.live_resource_count() > 1,
         "recording is not submission or completion"
@@ -187,6 +187,112 @@ fn host_recovery_preserves_old_output_and_trace_while_recorder_is_live() {
     );
 }
 
+#[test]
+fn host_outputs_and_upload_slots_reuse_only_after_graph_cancellation() {
+    let (device, queue) = null_pair();
+    let bvh = Bvh::build(&[Triangle::new(
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [0.0, 1.0, -1.0],
+        7,
+    )]);
+    let input = crate::LightingTraceSceneInput::new(
+        Arc::new(GpuBvhBuffers::from_bvh(&bvh)),
+        vec![42],
+        crate::lighting::LightingReceiverFootprints::Explicit(Arc::from([None])),
+        1,
+        0.001,
+        10.0,
+        Arc::from([crate::LightingTriangleRadiance {
+            primitive_id: 7,
+            rgb: [1.0; 3],
+        }]),
+        1,
+    );
+    let mut state = LightingTraceState::default();
+    let surfaces = [crate::LightingSurfaceInput::default()];
+    let a = state
+        .prepare(Some(&input), &surfaces, 0, 1, device.clone(), &queue, None)
+        .unwrap();
+    let a_hits = a.hits.id;
+    let a_rays = a.rays.id;
+    let graph_a = graph(&a).prepare().unwrap();
+    drop(a);
+    let b = state
+        .prepare(Some(&input), &surfaces, 1, 1, device.clone(), &queue, None)
+        .unwrap();
+    assert_ne!(b.hits.id, a_hits, "prepared graph retains exact old output");
+    assert_ne!(b.rays.id, a_rays);
+    let b_hits = b.hits.id;
+    let graph_b = graph(&b);
+    drop(b);
+    assert_eq!(
+        state.output_snapshot_capacity(),
+        (2, 2 * HOST_TRACE_OUTPUT_BYTES)
+    );
+    assert_eq!(
+        state
+            .gpu
+            .as_ref()
+            .unwrap()
+            .buffer_capacity_stats()
+            .upload_snapshots,
+        2
+    );
+    drop(graph_a); // cancellation releases A even though B is still prepared
+    let c = state
+        .prepare(Some(&input), &surfaces, 2, 1, device.clone(), &queue, None)
+        .unwrap();
+    assert_eq!(
+        c.hits.id, a_hits,
+        "reuse released A rather than allocate a third output"
+    );
+    assert_eq!(c.rays.id, a_rays);
+    assert_ne!(c.hits.id, b_hits);
+    drop(c);
+    drop(graph_b);
+    let allocations = state
+        .gpu
+        .as_ref()
+        .unwrap()
+        .buffer_capacity_stats()
+        .allocations;
+    for frame in 3..35 {
+        let recorder = state
+            .prepare(
+                Some(&input),
+                &surfaces,
+                frame,
+                1,
+                device.clone(),
+                &queue,
+                None,
+            )
+            .unwrap();
+        assert_eq!(recorder.hits.id, a_hits);
+        drop(recorder);
+    }
+    assert_eq!(
+        state.output_snapshot_capacity(),
+        (2, 2 * HOST_TRACE_OUTPUT_BYTES)
+    );
+    assert_eq!(
+        state
+            .gpu
+            .as_ref()
+            .unwrap()
+            .buffer_capacity_stats()
+            .allocations,
+        allocations
+    );
+    drop(state);
+    assert_eq!(
+        device.live_resource_count(),
+        0,
+        "cancelled snapshots leave no native objects"
+    );
+}
+
 // Exercise the actual Native appender rather than manually attaching the pin.
 #[test]
 fn native_appender_retains_trace_without_caller_side_pin() {
@@ -201,7 +307,7 @@ fn native_appender_retains_trace_without_caller_side_pin() {
         None,
         Some(recorder),
     );
-    assert_eq!(graph.external_owner_count(), 1);
+    assert_eq!(graph.external_owner_count(), 2);
     drop(producer);
     let recorded = graph.prepare().unwrap().record(device.as_ref());
     let (commands, _, allocations) = recorded.into_parts();
@@ -236,7 +342,7 @@ fn hardware_trace_records_and_executes_after_producer_replacement() {
     drop(recorder);
     let recorded = graph.prepare().unwrap().record(device.as_ref());
     let (commands, _, allocations) = recorded.into_parts();
-    assert_eq!(allocations.external_owner_count(), 1);
+    assert_eq!(allocations.external_owner_count(), 2);
     queue.submit(&[commands]);
     allocations.mark_submitted();
     assert!(queue.wait_idle());

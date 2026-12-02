@@ -1,5 +1,43 @@
 use super::*;
 
+#[test]
+fn descriptor_cache_rebinds_same_ids_when_external_ranges_change() {
+    let (device, queue) = descriptor_device();
+    let mut trace = LightingTraceGpu::new(device.clone());
+    let (scene, ray, _) = candidate_fixture();
+    let hits = device.create_buffer(&BufferDescriptor::new(4096, BufferUsages::STORAGE));
+    let mut previous = None;
+    for size in [(HIT_WORDS * 4) as u64, 4096, 4096] {
+        let recorder = trace
+            .prepare_graph(
+                &queue,
+                &BorrowedPackedTraceScene::from(&scene),
+                &[ray],
+                hits,
+                size,
+                None,
+            )
+            .unwrap();
+        if let Some((old_size, old_group)) = previous {
+            assert_eq!(old_group == recorder.bind_group, old_size == size);
+        }
+        let descriptors = device.groups.lock().unwrap();
+        assert_eq!(
+            descriptors.last().unwrap().entries.last().unwrap().resource,
+            rhi::BindingResource::Buffer {
+                buffer: hits,
+                offset: 0,
+                size: Some(size)
+            }
+        );
+        previous = Some((size, recorder.bind_group));
+    }
+    assert_eq!(device.groups.lock().unwrap().len(), 2);
+    drop(trace);
+    device.destroy_buffer(hits);
+    assert_eq!(device.inner.live_resource_count(), 0);
+}
+
 fn repeated_scene(count: usize) -> PackedTraceScene {
     let (mut scene, _, _) = candidate_fixture();
     let triangle = scene.triangles.clone();
@@ -173,9 +211,9 @@ fn packed_scene_exceeding_one_binding_keeps_exact_separate_views() {
             None,
         )
         .unwrap();
-    assert_eq!(
-        compact.nodes, recorder.nodes,
-        "shrinking must retain the physical allocation"
+    assert_ne!(
+        compact.nodes.id, recorder.nodes.id,
+        "a live earlier recorder freezes its scene even when the new scene shrinks"
     );
     assert_eq!(compact.pipeline, trace.packed_pipeline);
     let groups = device.groups.lock().unwrap();
@@ -190,11 +228,14 @@ fn packed_scene_exceeding_one_binding_keeps_exact_separate_views() {
         }
     );
     drop(groups);
-    assert_eq!(trace.buffer_capacity_stats().allocations, 2);
+    assert_eq!(trace.buffer_capacity_stats().allocations, 4);
     let retained = device.inner.live_resource_count();
     drop(trace);
-    assert_eq!(device.inner.live_resource_count(), retained,
-        "both recorders retain the original device objects after producer teardown");
+    assert_eq!(
+        device.inner.live_resource_count(),
+        retained,
+        "both recorders retain the original device objects after producer teardown"
+    );
     drop(compact);
     drop(recorder);
     device.destroy_buffer(output);

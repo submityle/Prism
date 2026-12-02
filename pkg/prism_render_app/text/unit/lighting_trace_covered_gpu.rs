@@ -6,6 +6,10 @@ mod resource_lifetime_tests {
     use super::*;
     include!("lighting_trace_covered_lifetime.rs");
 }
+mod snapshot_tests {
+    use super::*;
+    include!("lighting_trace_covered_snapshots.rs");
+}
 
 const COVERED_EPOCH: u64 = 23;
 const COVERED_REVISION: u32 = 11;
@@ -507,7 +511,10 @@ fn hardware_covered_trace_reads_real_alpha_and_blocks_unproven_texture_inputs() 
         return;
     };
     let device = gpu.trace.as_ref().unwrap().device.clone();
-    assert!(!device.capabilities().features.contains(rhi::Features::BINDLESS));
+    assert!(!device
+        .capabilities()
+        .features
+        .contains(rhi::Features::BINDLESS));
     assert!(gpu.input.direct_textures.is_none());
     assert_eq!(gpu.input.config.texture_slot_count, 0);
 
@@ -600,9 +607,7 @@ fn hardware_covered_trace_reads_real_alpha_and_blocks_unproven_texture_inputs() 
     // The wrapper selects the shipping non-bindless specialization on either
     // kind of adapter; the hardware device and queue remain real throughout.
     for row in [
-        prism_render_material::GpuMaterialTexture::with_virtual_texture(
-            0, 1, 0, 0, 100, 1, 1, 1,
-        ),
+        prism_render_material::GpuMaterialTexture::with_virtual_texture(0, 1, 0, 0, 100, 1, 1, 1),
         prism_render_material::GpuMaterialTexture::with_portable_atlas(0, 1, 0, 0, 1, 1, 1),
     ] {
         front.textures = vec![row];
@@ -623,7 +628,8 @@ fn hardware_covered_trace_reads_real_alpha_and_blocks_unproven_texture_inputs() 
             0,
             bytemuck::bytes_of(&row),
         );
-        gpu.queue.write_buffer(atlas.pages, 0, bytemuck::cast_slice(&[100u32, 0, 0, 0]));
+        gpu.queue
+            .write_buffer(atlas.pages, 0, bytemuck::cast_slice(&[100u32, 0, 0, 0]));
         atlas.upload_alpha(&gpu.queue, 0);
         assert_alpha_boundary(&gpu.trace(&scene, &rays), &scene, &rays, 1, 1);
         // Only the uploaded alpha changes: the same front material, geometry,
@@ -674,9 +680,11 @@ fn hardware_covered_trace_reads_real_alpha_and_blocks_unproven_texture_inputs() 
         if row.virtual_texture_id == 100 {
             // A stale table for another texture is structurally well formed
             // but cannot prove this texture's requested page is resident.
-            gpu.queue.write_buffer(atlas.pages, 0, bytemuck::cast_slice(&[99u32, 0, 0, 0]));
+            gpu.queue
+                .write_buffer(atlas.pages, 0, bytemuck::cast_slice(&[99u32, 0, 0, 0]));
             assert_alpha_boundary(&gpu.trace(&scene, &rays), &scene, &rays, 0, 2);
-            gpu.queue.write_buffer(atlas.pages, 0, bytemuck::cast_slice(&[100u32, 0, 0, 0]));
+            gpu.queue
+                .write_buffer(atlas.pages, 0, bytemuck::cast_slice(&[100u32, 0, 0, 0]));
             assert_alpha_boundary(&gpu.trace(&scene, &rays), &scene, &rays, 1, 1);
         }
         assert!(
@@ -723,15 +731,22 @@ fn assert_alpha_boundary(
         assert_eq!(
             &hit[6..13],
             &[
-                17, primitive, identity.material_index, identity.material_generation,
-                COVERED_REVISION, COVERED_EPOCH as u32, 0,
+                17,
+                primitive,
+                identity.material_index,
+                identity.material_generation,
+                COVERED_REVISION,
+                COVERED_EPOCH as u32,
+                0,
             ]
         );
         assert_eq!(
             &hit[13..18],
             &[
-                identity.execution_plan_index, identity.execution_program_index,
-                identity.execution_package_index, identity.execution_permutation_low,
+                identity.execution_plan_index,
+                identity.execution_program_index,
+                identity.execution_package_index,
+                identity.execution_permutation_low,
                 identity.execution_permutation_high,
             ]
         );
@@ -747,7 +762,8 @@ fn assert_alpha_boundary(
             "point Jacobian and area"
         );
         assert_eq!(
-            hit[41], u32::from(ray.differentials.is_some()),
+            hit[41],
+            u32::from(ray.differentials.is_some()),
             "explicit footprint validity"
         );
         if ray.differentials.is_none() {
@@ -1377,7 +1393,12 @@ fn hardware_covered_trace_reuses_arc_owner_and_reuploads_in_place_borrowed_edits
         updated.covered_texture_bytes,
         before_edit.covered_texture_bytes
     );
-    assert!(updated.retired_covered_texture_bytes > before_edit.retired_covered_texture_bytes);
+    assert_eq!(
+        updated.retired_covered_texture_bytes, before_edit.retired_covered_texture_bytes,
+        "completed recorders release their snapshot so the same allocation can be updated"
+    );
+    assert_eq!(updated.allocations, before_edit.allocations);
+    assert_eq!(updated.upload_snapshots, 1);
     let repeated = gpu.trace(&borrowed, &rays);
     assert_eq!(repeated, after);
     assert_eq!(
