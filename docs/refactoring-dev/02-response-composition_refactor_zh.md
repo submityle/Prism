@@ -11,13 +11,20 @@ Native/GI 静态程序逐入射方向组合独立 OpenPBR 终端，分别传播�
 独立 shader fixtures 的原 response 0.003 / HDR 0.004 门限保持。前次默认主帧严格 Metal
 **7/7** 含真实 bound `MaterialArtifact` 的两涂层/金属基底发布与逐像素读回、层序及数值更新。
 GI 独立 fixture 仍为单位探针上下文；完整作者资产/逐层纹理矩阵、真实 GI、透明/阴影、
-runtime ParameterBlend、response MaskBlend 与层栈的完整组合、独立 PT 整图以及跨后端/
+response MaskBlend 与层栈的完整组合、独立 PT 整图以及跨后端/
 性能验收仍开放。证据见材质核验报告 §8.34。
 
 最新严格 Metal 默认主帧 **8/8** 进一步覆盖真实作者图片→VT→层栈采样→response/HDR：
 三层各有独立颜色与法线图，普通 normal alpha 忽略、variance alpha 按显式 semantic 消费；
 两种层序共 26 张图像保持原误差门限。失效/移除 source 后不提交旧纹理帧，修复或换图片后
 恢复。该 1×1、semantic 0/3/11 切片不扩张为 GI/透明/阴影或完整纹理矩阵，见核验报告 §8.35。
+
+后续 runtime OpenPBR ParameterBlend 已在独立层采样后、BSDF/lighting 前按单源 53 字段求值，
+覆盖动态权重、嵌套混合与离散端点。GI evaluator ABI2 传递真实位置和独立几何/着色帧；
+照明仍为单位探针，ray footprint 未知。默认主帧最新严格 Metal **10/10，零跳过**，新增
+六张 NPOT 图片、细页自动反馈、三种输出尺寸与两种层序、热替换及延迟 completion，12 张
+完整 response/HDR/ID 图像维持 0.003/0.004 门限。详见核验报告 §8.36–§8.38；不扩大为完整
+semantic/sampler/材质矩阵、trilinear/anisotropic、透明/阴影、真实 GI 或独立 PT parity。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

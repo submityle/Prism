@@ -212,7 +212,7 @@ impl Fixture {
 fn descriptor_exposes_versioned_settings_types_and_honest_cancellation_capability() {
     let descriptor = CanonicalPngProcessor.descriptor();
     assert_eq!(descriptor.identity, CanonicalPngProcessor::identity());
-    assert_eq!(descriptor.identity.version, 3);
+    assert_eq!(descriptor.identity.version, 4);
     assert_eq!(descriptor.category, ProcessorCategory::Importer);
     assert!(descriptor.deterministic);
     // Decoder and mip CPU loops cannot currently be interrupted internally.
@@ -283,7 +283,7 @@ fn real_sdk_odd_rgb_mips_match_legacy_and_reopened_ddc_is_warm() {
             .iter()
             .map(|level| (level.width, level.height))
             .collect::<Vec<_>>(),
-        [(3, 5), (2, 3), (1, 2), (1, 1)]
+        [(3, 5), (1, 2), (1, 1)]
     );
     assert_eq!(
         decoded.levels[0].rgba8,
@@ -524,8 +524,8 @@ fn ihdr_preflight_rejects_dimensions_decoded_mip_and_encoded_caps_without_pixels
         (8193, 1, "dimension limit"),
         (8192, 8192, "decoded byte limit"),
         (4096, 4096, "mip byte"),
-        // Raw mip pixels fit by 32 bytes; level headers exceed the wire budget.
-        (1548, 8128, "encoded byte limit"),
+        // Floor-chain pixels fit by four bytes; 14 level headers exceed the wire budget.
+        (1536, 8192, "encoded byte limit"),
     ] {
         let fixture = Fixture::new(header_only(width, height));
         let error = fixture
@@ -543,7 +543,7 @@ fn ihdr_preflight_rejects_dimensions_decoded_mip_and_encoded_caps_without_pixels
         fixture.assert_unpublished(None);
     }
     // Nearby legal dimensions plan successfully without an IDAT or pixel allocation.
-    let fixture = Fixture::new(header_only(1548, 8127));
+    let fixture = Fixture::new(header_only(1536, 8191));
     assert!(fixture
         .prepare(
             request(),

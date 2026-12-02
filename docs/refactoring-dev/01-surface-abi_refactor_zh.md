@@ -20,6 +20,13 @@ refresh 进入同代行/span；两种层序共 26 张图像覆盖逐层颜色/�
 authored snapshot 与 runtime VT rows 分离，数值更新保留当前 rows；缺 source 不准入。
 没有新增 GPU ABI/binding。当前仍只覆盖 1×1、semantic 0/3/11，详见材质核验报告 §8.35。
 
+后续 §8.36–§8.38 保持材质 ABI9、光学 span v3，runtime ParameterBlend 在逐层采样后、
+BSDF 准备前求值。GI hit 升为 36 words/144 bytes，evaluator ABI2 保留真实位置及 winding
+normal，删除旧 ABI1 读取。Native VT feedback 读取 canonical 参数 span 的完整层纹理计数，
+不把 header 的 base-prefix count 当作全层计数。默认严格 Metal 主帧 **10/10，零跳过**，
+材质 all-targets **1082/0**；新增 NPOT/mip、热替换和 completion 证据见核验报告 §8.38。
+完整 semantic/sampler/材质矩阵、真实 GI/ray footprint、多设备和预算仍未完成。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已完成的范围**：`surface.toml` → Rust/WESL codegen、Surface mirror、header dense execution binding、lobe/slot/word 校验和 native lobe-budget 32-byte uniform ABI 有当前源码与定向契约证据。当前 Native composite 的 group 2 已接入同代 canonical headers/parameters、texture rows、VT page/config/atlas/sampler；bindless 变体还接入 direct texture/sampler arrays 与 generation table。Surface encode 仍写 compact sampled planes，composite 在 shade time 重新 fold 完整 `SampledMaterial`，避免字段截断；这有 CPU/source contract 证据，但不等于完整主帧 GPU parity。

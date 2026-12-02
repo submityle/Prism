@@ -9,8 +9,9 @@ use crate::{
 
 /// Schema version for canonical RGBA8 image artifacts.
 pub const IMAGE_ARTIFACT_SCHEMA: u32 = 1;
-/// Schema version for the complete semantic RGBA8 mip-chain artifact.
-pub const IMAGE_MIP_ARTIFACT_SCHEMA: u32 = 2;
+/// Complete GPU-geometry mip chain with area-weighted odd-size reduction.
+/// Earlier ceil-halved artifacts require rebuilding rather than reinterpretation.
+pub const IMAGE_MIP_ARTIFACT_SCHEMA: u32 = 3;
 const MAGIC: &[u8; 8] = b"PRIMG001";
 const MIP_MAGIC: &[u8; 8] = b"PRIMG002";
 const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 4;

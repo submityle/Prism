@@ -21,6 +21,12 @@ render/compute pipeline IDs 与 execution epoch。数值更新在引用和作者
 当前 runtime texture rows，不克隆 heap 或重新 acquire/release；换图片身份仅换对应槽位
 generation。完整 driver binary/跨设备/帧预算仍开放，详见材质核验报告 §8.35。
 
+后续默认严格 Metal 主帧 **10/10，零跳过**，runtime ParameterBlend 仍复用数值更新前的
+pipeline/执行表身份。Native VT feedback 有自己的静态 compute pipeline，quiet 帧复用
+GPU batch/bind groups，跨 resize 保留该 executable；OCIO 的 target cache 可独立重建，
+不把它误报为材质程序变体。mip artifact schema 3 与 PNG importer/settings 4 使错误的
+旧 ceil-mip 缓存失效。详见核验报告 §8.36–§8.38；完整 driver binary、跨设备与预算仍开放。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native package identity、permutation/descriptor 校验、PSO/cache key、queue/lifecycle 契约以及 Rust/WESL ABI 检查已有源码和局部测试证据；Metal 非空场景 surface encode/GBuffer、固定 Unlit composite readback 和固定单材质 Lit response/composite parity 均已通过，composite ABI 已收敛到 Metal 可用的 storage-buffer 预算。它们证明身份和局部 command path 的约束，不证明整个 shader package 已产生正确画面。

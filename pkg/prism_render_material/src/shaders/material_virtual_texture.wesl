@@ -159,9 +159,10 @@ fn material_vt_page_request(
         return out;
     }
 
-    // Texture dimensions are u32, so mip 31 is the coarsest representable
-    // extent. Mips above that all address the same 1x1 tail page.
-    let mip = min(u32(max(floor(max(lod, 0.0)), 0.0)), 31u);
+    // Match VirtualTexture::page_at: minification beyond the complete source
+    // pyramid addresses its real 1x1 tail, never a nonexistent higher mip.
+    let max_mip = firstLeadingBit(max(texture_width, texture_height));
+    let mip = min(u32(clamp(floor(lod), 0.0, 31.0)), max_mip);
     let mip_width = material_vt_mip_extent(texture_width, mip);
     let mip_height = material_vt_mip_extent(texture_height, mip);
     let pages_x = (mip_width - 1u) / page_size + 1u;

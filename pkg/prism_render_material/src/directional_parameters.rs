@@ -23,6 +23,8 @@ mod input_tests;
 pub const DIRECTIONAL_PARAMETER_VERSION: u32 = 3;
 pub const DIRECTIONAL_PARAMETER_HEADER_WORDS: usize = 12;
 pub const DIRECTIONAL_PARAMETER_OWNER_WORD: usize = 4;
+/// Total texture-row count, including the base prefix and every layer partition.
+pub const DIRECTIONAL_PARAMETER_TEXTURE_COUNT_WORD: usize = 9;
 /// Every supported physical lobe has a stable slot, including a zero-weight
 /// lobe that an instance may enable without changing executable topology.
 pub const DIRECTIONAL_PARAMETER_LOBES: LobeMask = LobeMask::KHR_REGION.union(LobeMask::THIN_FILM);
@@ -383,7 +385,8 @@ impl DirectionalParameterBlock {
             self.layout.words,
         ]);
         words.extend([0, 0, 0, crate::MATERIAL_ABI_VERSION]);
-        words.extend([self.base_texture_count, self.texture_count(), 0, 0]);
+        words.extend([self.base_texture_count, 0, 0, 0]);
+        words[DIRECTIONAL_PARAMETER_TEXTURE_COUNT_WORD] = self.texture_count();
         for (terminal, range) in self.terminals.iter().zip(&self.texture_ranges) {
             words.extend(
                 SurfaceParameterBlock::from_full(&terminal.parameters, DIRECTIONAL_PARAMETER_LOBES)

@@ -19,9 +19,18 @@ Native/GI 已静态降低方向性光学层栈，并消费每层运行时 OpenPB
 恢复读回；严格 Metal 主帧最新 **8/8**，app material 筛选 **190/0**。数值更新不克隆 heap，
 相同图片引用不换代。证据见材质核验报告 §8.35，限定 1×1、semantic 0/3/11。
 
-完整多材质/逐层纹理的尺寸/mip/过滤/semantic 矩阵、透明/阴影覆盖、真实 GI、runtime ParameterBlend、独立 PT 整图、作者
+完整多材质/逐层纹理的尺寸/mip/过滤/semantic 矩阵、透明/阴影覆盖、真实 GI、独立 PT 整图、作者
 工具、跨 backend/adapter 与性能预算仍开放。逐项证据见
 `docs/prism_material_pipeline_refactor_verification_zh.md` §8.35；下文带旧日期的审计保留其历史范围。
+
+后续 §8.36–§8.38 已接入 runtime OpenPBR ParameterBlend、GI 真实命中几何/ABI2，以及默认
+主帧的异步 GPU VT 页反馈。最新严格 Metal 非空主帧 **10/10，零跳过**，材质 all-targets
+**1082/0**、app material **203/0**；新增六张 NPOT 图片在三种输出尺寸、两种层序下，经
+真实细页驻留、尺寸热替换、延迟 completion 和极端 UV 读回共 12 张图像。图片/RHI mip
+统一 floor 几何与面积过滤，mip artifact schema 3、PNG importer 4；旧缓存必须重建。
+该证据仍限定 opaque camera feedback 与单 mip 线性采样，GI 仍为单位探针上下文。
+trilinear/anisotropic、完整 semantic/材质矩阵、透明/阴影、真实 GI/ray footprint、独立 PT、
+作者工具、多后端和 P50/P95/P99 仍开放。当前权威详见材质核验报告 §8.36–§8.38。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

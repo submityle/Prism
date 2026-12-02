@@ -131,7 +131,8 @@ pub struct ImageMipChain {
 }
 
 impl ImageMipChain {
-    /// Generates all levels, using ceil-halving for odd dimensions.
+    /// Generates the complete GPU mip chain, floor-halving each axis down to one.
+    /// Odd dimensions use area-weighted filtering so every source texel contributes.
     pub fn generate(
         width: u32,
         height: u32,
@@ -148,28 +149,33 @@ impl ImageMipChain {
         if rgba8.len() != expected {
             return Err(MipChainError::InvalidSourceLength);
         }
-        let mut levels = Vec::new();
-        let mut current = ImageMipLevel::new(width, height, rgba8.to_vec())?;
-        let mut total = current.rgba8.len();
+        let level_count = u32::BITS - width.max(height).leading_zeros();
+        if level_count > settings.max_levels {
+            return Err(MipChainError::LevelBudgetExceeded);
+        }
+        // Check the entire chain before copying the source or allocating any output.
+        let mut total = expected;
+        let (mut mip_width, mut mip_height) = (width, height);
+        for _ in 1..level_count {
+            mip_width = (mip_width / 2).max(1);
+            mip_height = (mip_height / 2).max(1);
+            total = total
+                .checked_add(
+                    pixel_bytes(mip_width, mip_height).ok_or(MipChainError::ByteBudgetExceeded)?,
+                )
+                .ok_or(MipChainError::ByteBudgetExceeded)?;
+        }
         if total > settings.max_total_bytes {
             return Err(MipChainError::ByteBudgetExceeded);
         }
-        levels.push(current.clone());
-        while current.width > 1 || current.height > 1 {
-            if levels.len() as u32 >= settings.max_levels {
-                return Err(MipChainError::LevelBudgetExceeded);
-            }
-            let next_width = current.width.div_ceil(2);
-            let next_height = current.height.div_ceil(2);
-            let next = reduce_level(&current, next_width, next_height, settings);
-            total = total
-                .checked_add(next.rgba8.len())
-                .ok_or(MipChainError::ByteBudgetExceeded)?;
-            if total > settings.max_total_bytes {
-                return Err(MipChainError::ByteBudgetExceeded);
-            }
-            current = next;
-            levels.push(current.clone());
+        let mut levels = Vec::with_capacity(level_count as usize);
+        levels.push(ImageMipLevel::new(width, height, rgba8.to_vec())?);
+        for _ in 1..level_count {
+            let current = levels.last().unwrap();
+            let next_width = (current.width / 2).max(1);
+            let next_height = (current.height / 2).max(1);
+            let next = reduce_level(current, next_width, next_height, settings)?;
+            levels.push(next);
         }
         Ok(Self {
             levels,
@@ -185,22 +191,27 @@ impl ImageMipChain {
         alpha: AlphaCoveragePolicy,
         settings: MipGenerationSettings,
     ) -> Result<Self, MipChainError> {
-        if levels.is_empty() || levels.len() as u32 > settings.max_levels {
+        if levels.is_empty()
+            || u32::try_from(levels.len()).map_err(|_| MipChainError::LevelBudgetExceeded)?
+                > settings.max_levels
+        {
             return Err(MipChainError::LevelBudgetExceeded);
+        }
+        let level_count = u32::BITS - levels[0].width.max(levels[0].height).leading_zeros();
+        if levels.len() != level_count as usize {
+            return Err(MipChainError::InvalidChain);
         }
         let mut total = 0usize;
         for (index, level) in levels.iter().enumerate() {
-            let expected_width = levels[0].width.div_ceil(1u32 << index.min(31));
-            let expected_height = levels[0].height.div_ceil(1u32 << index.min(31));
+            // The exact level count above bounds index to 0..32.
+            let expected_width = (levels[0].width >> index).max(1);
+            let expected_height = (levels[0].height >> index).max(1);
             if level.width != expected_width || level.height != expected_height {
                 return Err(MipChainError::InvalidChain);
             }
             total = total
                 .checked_add(level.rgba8.len())
                 .ok_or(MipChainError::ByteBudgetExceeded)?;
-        }
-        if levels.last().map(|level| (level.width, level.height)) != Some((1, 1)) {
-            return Err(MipChainError::InvalidChain);
         }
         if total > settings.max_total_bytes {
             return Err(MipChainError::ByteBudgetExceeded);
@@ -248,57 +259,57 @@ fn reduce_level(
     width: u32,
     height: u32,
     settings: MipGenerationSettings,
-) -> ImageMipLevel {
-    let mut output = vec![0u8; (width as usize) * (height as usize) * 4];
+) -> Result<ImageMipLevel, MipChainError> {
+    let output_bytes = pixel_bytes(width, height).ok_or(MipChainError::ByteBudgetExceeded)?;
+    let mut output = vec![0u8; output_bytes];
+    let even = (source.width == 1 || source.width % 2 == 0)
+        && (source.height == 1 || source.height % 2 == 0);
     for y in 0..height {
         for x in 0..width {
-            let x0 = x * 2;
-            let y0 = y * 2;
-            let x1 = (x0 + 1).min(source.width - 1);
-            let y1 = (y0 + 1).min(source.height - 1);
-            let mut samples = [(0u8, 0u8, 0u8, 0u8); 4];
-            let mut count = 0usize;
-            for sy in [y0, y1] {
-                for sx in [x0, x1] {
-                    if sx < source.width
-                        && sy < source.height
-                        && (count == 0 || sx != x0 || sy != y0)
-                    {
-                        let offset = ((sy * source.width + sx) as usize) * 4;
-                        samples[count] = (
-                            source.rgba8[offset],
-                            source.rgba8[offset + 1],
-                            source.rgba8[offset + 2],
-                            source.rgba8[offset + 3],
-                        );
-                        count += 1;
+            let mut sum = [0.0f64; 4];
+            let weight_sum = if even {
+                // The common 2x2 (or 1x2 / 2x1) case needs no footprint divisions.
+                let x0 = x * 2;
+                let y0 = y * 2;
+                let x1 = (x0 + 2).min(source.width);
+                let y1 = (y0 + 2).min(source.height);
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        accumulate_texel(&mut sum, source, sx, sy, 1, settings.semantic);
                     }
                 }
-            }
-            let out = ((y * width + x) as usize) * 4;
-            let mut rgb = [0.0f32; 3];
-            let mut alpha = 0.0f32;
-            for &(r, g, b, a) in samples.iter().take(count) {
-                let values = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
-                let values = match settings.semantic {
-                    TextureSemantic::ColorSrgb => values.map(srgb_to_linear),
-                    TextureSemantic::NormalMap => [
-                        values[0] * 2.0 - 1.0,
-                        values[1] * 2.0 - 1.0,
-                        values[2] * 2.0 - 1.0,
-                    ],
-                    _ => values,
-                };
-                rgb[0] += values[0];
-                rgb[1] += values[1];
-                rgb[2] += values[2];
-                alpha += a as f32 / 255.0;
-            }
-            let divisor = count as f32;
-            rgb[0] /= divisor;
-            rgb[1] /= divisor;
-            rgb[2] /= divisor;
-            alpha /= divisor;
+                u64::from(x1 - x0) * u64::from(y1 - y0)
+            } else {
+                // Represent destination footprints in integer units of 1/width
+                // and 1/height source texels. This exactly splits boundary texels
+                // without floating-point coordinate rounding or dropping edges.
+                let dw = u64::from(width);
+                let dh = u64::from(height);
+                let left = u64::from(x) * u64::from(source.width);
+                let right = (u64::from(x) + 1) * u64::from(source.width);
+                let top = u64::from(y) * u64::from(source.height);
+                let bottom = (u64::from(y) + 1) * u64::from(source.height);
+                // A floor-halved footprint intersects at most 3x3 actual texels.
+                for sy in top / dh..bottom.div_ceil(dh) {
+                    let wy = bottom.min((sy + 1) * dh) - top.max(sy * dh);
+                    for sx in left / dw..right.div_ceil(dw) {
+                        let wx = right.min((sx + 1) * dw) - left.max(sx * dw);
+                        accumulate_texel(
+                            &mut sum,
+                            source,
+                            sx as u32,
+                            sy as u32,
+                            wx * wy,
+                            settings.semantic,
+                        );
+                    }
+                }
+                u64::from(source.width) * u64::from(source.height)
+            };
+            let out = (y as usize * width as usize + x as usize) * 4;
+            let mut rgb: [f32; 3] =
+                core::array::from_fn(|channel| (sum[channel] / weight_sum as f64) as f32);
+            let alpha = (sum[3] / weight_sum as f64) as f32;
             if settings.semantic == TextureSemantic::NormalMap {
                 let length = (rgb[0] * rgb[0] + rgb[1] * rgb[1] + rgb[2] * rgb[2]).sqrt();
                 if length > f32::EPSILON {
@@ -322,7 +333,35 @@ fn reduce_level(
         rgba8: output,
     };
     apply_alpha_policy(&mut level, source, settings.alpha);
-    level
+    Ok(level)
+}
+
+fn accumulate_texel(
+    sum: &mut [f64; 4],
+    source: &ImageMipLevel,
+    x: u32,
+    y: u32,
+    weight: u64,
+    semantic: TextureSemantic,
+) {
+    // Source and destination byte sizes were checked before allocation. Widen
+    // before indexing so large, valid images cannot overflow a u32 row offset.
+    let offset = (y as usize * source.width as usize + x as usize) * 4;
+    let pixel = &source.rgba8[offset..offset + 4];
+    let values = [
+        pixel[0] as f32 / 255.0,
+        pixel[1] as f32 / 255.0,
+        pixel[2] as f32 / 255.0,
+    ];
+    let values = match semantic {
+        TextureSemantic::ColorSrgb => values.map(srgb_to_linear),
+        TextureSemantic::NormalMap => values.map(|value| value * 2.0 - 1.0),
+        _ => values,
+    };
+    for channel in 0..3 {
+        sum[channel] += f64::from(values[channel]) * weight as f64;
+    }
+    sum[3] += f64::from(pixel[3]) / 255.0 * weight as f64;
 }
 
 fn apply_alpha_policy(

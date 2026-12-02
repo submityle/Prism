@@ -50,7 +50,7 @@ impl CanonicalPngProcessor {
     pub const MAX_DIMENSION: u32 = 8192;
     /// Upper bound for the transformed decoder buffer and base RGBA8 pixels.
     pub const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
-    /// Maximum aggregate RGBA8 bytes in the complete, ceil-halved mip chain.
+    /// Maximum aggregate RGBA8 bytes in the complete GPU mip chain.
     pub const MAX_MIP_BYTES: u64 = 64 * 1024 * 1024;
     /// Maximum complete encoded artifact, including the mip table.
     pub const MAX_ENCODED_BYTES: u64 = 64 * 1024 * 1024;
@@ -61,7 +61,7 @@ impl CanonicalPngProcessor {
     /// Contract: expand palette/transparency, strip 16-bit to 8-bit, ColorSrgb,
     /// Preserve alpha, complete mip chain; ignore text/ICC metadata, reject animation.
     /// All caps are implementation policy and versioned with this exact encoding.
-    pub const CANONICAL_SETTINGS: &'static [u8] = b"prism.png.v3;rgba8;srgb;alpha=preserve;mips=full;metadata=ignore-text-icc;animation=reject;source=33554432;dimension=8192;decoded=67108864;mips-bytes=67108864;encoded=67108864;decoder=8388608";
+    pub const CANONICAL_SETTINGS: &'static [u8] = b"prism.png.v4;rgba8;srgb;alpha=preserve;mips=full-floor-area;metadata=ignore-text-icc;animation=reject;source=33554432;dimension=8192;decoded=67108864;mips-bytes=67108864;encoded=67108864;decoder=8388608";
 
     /// Canonical request settings for the SDK; no ambient defaults are inferred.
     pub fn canonical_settings() -> Vec<u8> {
@@ -105,7 +105,7 @@ struct PngLayout {
 }
 
 impl PngLayout {
-    /// No allocations: size every ceil-halved level and its wire header first.
+    /// No allocations: size every GPU mip level and its wire header first.
     fn new(mut width: u32, mut height: u32) -> Result<Self, ProcessorError> {
         if width == 0
             || height == 0
@@ -129,8 +129,8 @@ impl PngLayout {
             if width == 1 && height == 1 {
                 break;
             }
-            width = width.div_ceil(2);
-            height = height.div_ceil(2);
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
         }
         // PRIMG002: 28-byte header, then a 16-byte header per mip.
         let encoded_bytes = 28 + 16 * levels + mip_bytes;
@@ -274,7 +274,7 @@ impl crate::processor::Processor for CanonicalPngProcessor {
                 kind: IMAGE_ARTIFACT_KIND,
                 schema: prism_image::IMAGE_MIP_ARTIFACT_SCHEMA,
             }],
-            settings_schema: 0x5052_4953_4d5f_504e_475f_5345_545f_3033,
+            settings_schema: 0x5052_4953_4d5f_504e_475f_5345_545f_3034,
             deterministic: true,
             // PNG inflation and mip generation have no intra-loop polling.
             supports_cancellation: false,
@@ -377,7 +377,7 @@ impl Processor for CanonicalPngProcessor {
 
 impl ImportProcessor for CanonicalPngProcessor {
     const IMPORTER_ID: u128 = 0x504e47;
-    const IMPORTER_VERSION: u32 = 3;
+    const IMPORTER_VERSION: u32 = 4;
 }
 
 impl ImporterPlugin for CanonicalPngProcessor {
@@ -442,8 +442,15 @@ mod tests {
                 .iter()
                 .map(|level| (level.width, level.height))
                 .collect::<Vec<_>>(),
-            vec![(3, 5), (2, 3), (1, 2), (1, 1)]
+            vec![(3, 5), (1, 2), (1, 1)]
         );
+        assert_eq!(
+            artifact.to_image().unwrap().mip_extent(1),
+            Some(prism_render_driver::Extent3d::new_2d(1, 2))
+        );
+        let layout = PngLayout::new(3, 5).unwrap();
+        assert_eq!(layout.mip_bytes, 60 + 8 + 4);
+        assert_eq!(layout.encoded_bytes, bytes.len() as u64);
     }
 
     #[test]

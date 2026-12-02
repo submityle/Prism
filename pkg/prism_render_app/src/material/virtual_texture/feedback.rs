@@ -1,0 +1,1085 @@
+//! Automatic, queue-ordered Native camera feedback. No CPU pixel substitute.
+//!
+//! Cleanup submits one auxiliary graph across all submitted views. The next
+//! PrepareAssets polls at most two RHI tickets once and delivers their original
+//! submission stamp to the scheduler. Every GPU owner retains its creator.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem::{offset_of, size_of},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::Arc,
+};
+
+use prism_ecs::prelude::{Res, ResMut, Resource, World};
+use prism_render_architecture::texture_streaming::TexturePageKey;
+use prism_render_driver::{self as rhi, FrameSync, Instance, RenderDevice, RenderQueue};
+use prism_render_graph::{
+    BufferDesc, ImportedBuffer, ImportedTexture, PassFlags, RenderGraph, SizeClass, TextureDesc,
+};
+use prism_render_material::directional_parameters::{
+    DIRECTIONAL_PARAMETER_HEADER_WORDS, DIRECTIONAL_PARAMETER_OWNER_WORD,
+    DIRECTIONAL_PARAMETER_TEXTURE_COUNT_WORD, DIRECTIONAL_PARAMETER_VERSION,
+};
+use prism_render_material::{
+    GpuMaterialHeader, GpuMaterialTexture, MaterialVtSourceDescriptor, NO_VIRTUAL_TEXTURE,
+    PORTABLE_TEXTURE_ATLAS,
+};
+
+use super::{
+    NativeMaterialVt, NativeVtFeedbackOrigin, NativeVtScheduler, NativeVtSources,
+    MAX_NATIVE_VT_FEEDBACK,
+};
+use crate::{
+    display_transform_gpu::OffscreenFrameOutput,
+    material::{MaterialBufferSnapshot, MaterialParameterBuffers, RenderMaterials},
+    runtime_resource::RenderRuntimeResource,
+    surface_view_targets::{SurfaceViewOutput, SurfaceViewTargets},
+    target::TextureTargetRegistry,
+    NativeFrameExecution, NativeFramePhase, RenderRecord, RenderTarget, SurfaceViewQueues,
+    WindowFrameStatus, WindowRenderRequests, WindowRenderTargets,
+};
+
+const MAX_PENDING: usize = 2;
+const RECORD_BYTES: usize = 16;
+const PARAM_BYTES: u64 = 32;
+const WORKGROUP: u32 = 64;
+
+/// Observable production feedback evidence. Counters never count fabricated
+/// requests; `supported` becomes known after an actual RHI readback admission.
+#[derive(Clone, Debug, Default, Resource)]
+pub struct NativeVtFeedbackStatus {
+    /// Default Cleanup invocations, including frames without eligible views.
+    pub capture_checks: u64,
+    /// Last normal admission wait, without allocating a diagnostic each frame.
+    pub last_skip: Option<&'static str>,
+    /// Auxiliary graphs successfully submitted on the Native runtime.
+    pub submissions: u64,
+    /// Successfully delivered and decoded readbacks, including empty batches.
+    pub completed: u64,
+    /// Unique requests delivered to the scheduler, before its stale filtering.
+    pub requests: u64,
+    /// Admission, submission, readback, or malformed-payload failures.
+    pub errors: u64,
+    /// Records rejected by the bounded parser (background is not an error).
+    pub rejected_records: u64,
+    /// Completed batches superseded by newer frames or device recovery.
+    pub discarded_batches: u64,
+    /// Captures skipped because both asynchronous slots are occupied.
+    pub backpressure: u64,
+    /// GPU buffer/bind-group batch allocations (at most two cached at a time).
+    pub allocations: u64,
+    /// Idle cached batches reused without GPU resource allocation.
+    pub reuses: u64,
+    /// Number of currently retained readback tickets, always at most two.
+    pub pending: usize,
+    /// None until attempted; false explicitly identifies an unsupported RHI.
+    pub supported: Option<bool>,
+    pub last_submitted_frame: Option<u64>,
+    pub last_completed_frame: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+impl NativeVtFeedbackStatus {
+    fn error(&mut self, error: impl core::fmt::Debug) {
+        self.errors = self.errors.saturating_add(1);
+        self.last_error = Some(format!("{error:?}"));
+    }
+}
+
+struct Pending<D: RenderDevice> {
+    ticket: Box<dyn rhi::BufferReadback>,
+    owner: Arc<Batch<D>>,
+    origin: NativeVtFeedbackOrigin,
+    sources: BTreeMap<u32, MaterialVtSourceDescriptor>,
+    generation: u64,
+    frame: u64,
+    records: usize,
+}
+
+pub(crate) struct NativeVtFeedbackState<D: RenderDevice> {
+    pending: Vec<Pending<D>>,
+    pipeline: Option<Arc<Pipeline<D>>>,
+    batches: Vec<Arc<Batch<D>>>,
+    unsupported: Option<(Arc<D>, u64)>,
+    last_polled: Option<u64>,
+    last_capture: Option<u64>,
+    last_delivered: Option<(u64, u64)>,
+}
+
+impl<D: RenderDevice> Default for NativeVtFeedbackState<D> {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            pipeline: None,
+            batches: Vec::new(),
+            unsupported: None,
+            last_polled: None,
+            last_capture: None,
+            last_delivered: None,
+        }
+    }
+}
+impl<D: RenderDevice + Send + Sync + 'static> Resource for NativeVtFeedbackState<D> {}
+
+pub(crate) fn init_feedback<D: RenderDevice + Send + Sync + 'static>(world: &mut World) {
+    world.init_resource::<NativeVtFeedbackState<D>>();
+    world.init_resource::<NativeVtFeedbackStatus>();
+}
+
+/// Each ticket is polled once per extraction; completion does not require a
+/// subsequent capture, and unsupported/no-image frames never allocate a ticket.
+pub(crate) fn poll_feedback<I>(
+    runtime: Res<RenderRuntimeResource<I>>,
+    record: Res<RenderRecord>,
+    mut state: ResMut<NativeVtFeedbackState<I::Device>>,
+    mut status: ResMut<NativeVtFeedbackStatus>,
+    mut scheduler: Option<ResMut<NativeVtScheduler>>,
+) where
+    I: Instance + Send + Sync + 'static,
+    I::Adapter: Send + Sync + 'static,
+    I::Device: Send + Sync + 'static,
+    I::Queue: Send + Sync + FrameSync + 'static,
+    I::Surface: Send + Sync + 'static,
+{
+    if state.last_polled == Some(record.frame_index) {
+        return;
+    }
+    state.last_polled = Some(record.frame_index);
+    let runtime = runtime.runtime();
+    let device = runtime.device_handle();
+    let generation = runtime.device_generation();
+    // Old-device batches may remain pinned by graph/copy callbacks. Eviction
+    // only removes the cache's reference; their creator is retained with them.
+    state.batches.retain(|batch| {
+        batch.pipeline.generation == generation && Arc::ptr_eq(&batch.pipeline.device, &device)
+    });
+    for mut pending in core::mem::take(&mut state.pending) {
+        if pending.generation != generation || !Arc::ptr_eq(&pending.owner.pipeline.device, &device)
+        {
+            // The queue callback and runtime graph owner still retain resources
+            // after cancellation; a cancelled ticket never authorizes feedback.
+            status.discarded_batches = status.discarded_batches.saturating_add(1);
+            continue;
+        }
+        match pending.ticket.try_complete() {
+            Ok(None) => state.pending.push(pending),
+            Err(error) => status.error(error),
+            Ok(Some(ranges)) => {
+                if state
+                    .last_delivered
+                    .is_some_and(|(epoch, frame)| epoch == generation && frame >= pending.frame)
+                {
+                    status.discarded_batches = status.discarded_batches.saturating_add(1);
+                    continue;
+                }
+                match parse_feedback(&ranges, pending.records, &pending.sources) {
+                    Ok((pages, rejected)) => {
+                        let Some(scheduler) = scheduler.as_mut() else {
+                            status.error("NativeVtScheduler missing at feedback completion");
+                            continue;
+                        };
+                        status.rejected_records =
+                            status.rejected_records.saturating_add(rejected as u64);
+                        status.requests = status
+                            .requests
+                            .saturating_add(scheduler.set_feedback(pending.origin, pages) as u64);
+                        status.completed = status.completed.saturating_add(1);
+                        status.last_completed_frame = Some(pending.frame);
+                        state.last_delivered = Some((generation, pending.frame));
+                    }
+                    Err(error) => status.error(error),
+                }
+            }
+        }
+    }
+    status.pending = state.pending.len();
+}
+
+/// Runs after Phase on the same device/queue. One batch and origin cover the
+/// union of views; no per-camera set_feedback can erase another camera's demand.
+pub(crate) fn capture_feedback<I>(
+    (runtime, record, queues, buffers, materials, scheduler, vt, sources): (
+        Res<RenderRuntimeResource<I>>,
+        Res<RenderRecord>,
+        Res<SurfaceViewQueues>,
+        Res<MaterialParameterBuffers>,
+        Res<RenderMaterials>,
+        Option<Res<NativeVtScheduler>>,
+        Option<Res<NativeMaterialVt<I::Device>>>,
+        Option<Res<NativeVtSources>>,
+    ),
+    (mut targets, mut execution, mut state, mut status): (
+        ResMut<SurfaceViewTargets<I::Device>>,
+        ResMut<NativeFrameExecution>,
+        ResMut<NativeVtFeedbackState<I::Device>>,
+        ResMut<NativeVtFeedbackStatus>,
+    ),
+    (windows, requests, offscreen, textures): (
+        Res<WindowRenderTargets<I>>,
+        Res<WindowRenderRequests<I>>,
+        Res<OffscreenFrameOutput>,
+        Res<TextureTargetRegistry<I::Device>>,
+    ),
+) where
+    I: Instance + Send + Sync + 'static,
+    I::Adapter: Send + Sync + 'static,
+    I::Device: Send + Sync + 'static,
+    I::Queue: Send + Sync + FrameSync + 'static,
+    I::Surface: Send + Sync + 'static,
+{
+    let runtime = runtime.runtime();
+    let frame = record.frame_index;
+    let generation = runtime.device_generation();
+    status.capture_checks = status.capture_checks.saturating_add(1);
+    status.last_skip = None;
+    if execution.frame_index() != frame
+        || !matches!(
+            execution.phase(),
+            NativeFramePhase::Submitted | NativeFramePhase::Completed
+        )
+        || !queues.is_ready()
+        || queues.frame_index != frame
+        || queues.device_generation != generation
+        || state.last_capture == Some(frame)
+    {
+        status.last_skip = Some("frame or camera queues were not submitted for this extraction");
+        return;
+    }
+    let (Some(scheduler), Some(vt), Some(sources)) =
+        (scheduler.as_deref(), vt.as_deref(), sources.as_deref())
+    else {
+        status.last_skip = Some("VT scheduler, owner or sources absent");
+        return;
+    };
+    if !scheduler.is_ready() {
+        status.last_skip = Some("VT residency is not ready");
+        return;
+    }
+    let source_metadata: BTreeMap<_, _> = materials
+        .referenced_texture_images()
+        .values()
+        .filter_map(|slot| sources.get(slot.index))
+        .map(|source| {
+            let descriptor = source.layout().descriptor();
+            (descriptor.texture_id(), descriptor)
+        })
+        .collect();
+    // This gate precedes GPU allocation, snapshots and pipeline creation. The
+    // existing no-image/one-mip frame graph and submission counts stay intact.
+    if !source_metadata
+        .values()
+        .any(|source| source.mip_count() > 1)
+    {
+        status.last_skip = Some("no referenced multi-mip source");
+        return;
+    }
+    let device = runtime.device_handle();
+    if state
+        .unsupported
+        .as_ref()
+        .is_some_and(|(creator, epoch)| *epoch == generation && Arc::ptr_eq(creator, &device))
+    {
+        return;
+    }
+    if state.pending.len() == MAX_PENDING {
+        status.backpressure = status.backpressure.saturating_add(1);
+        return;
+    }
+    let Some(snapshot) = buffers.snapshot() else {
+        status.error("Native VT feedback requires an owned material snapshot");
+        return;
+    };
+    let erased: Arc<dyn RenderDevice + Send + Sync> = device.clone();
+    if !Arc::ptr_eq(&erased, &snapshot.device_identity()) {
+        status.error("Native VT feedback material creator mismatch");
+        return;
+    }
+    let origin = match scheduler.feedback_origin(runtime, vt, sources, &materials) {
+        Ok(origin) => origin,
+        Err(error) => {
+            status.error(error);
+            return;
+        }
+    };
+    // Desired targets can include a window whose acquisition was skipped.
+    // Require the actual output's submission evidence before reading its GBuffer.
+    let views: Vec<RenderTarget> = targets
+        .iter(runtime)
+        .filter(|(key, _)| {
+            queues.get(key.camera).is_some()
+                && match key.output {
+                    SurfaceViewOutput::Offscreen(0) => offscreen.latest().is_some_and(|receipt| {
+                        receipt.frame_index() == frame && receipt.device_generation() == generation
+                    }),
+                    SurfaceViewOutput::Offscreen(route) => textures
+                        .resolve(runtime, route)
+                        .and_then(|(handle, _)| textures.receipt(handle))
+                        .is_some_and(|receipt| receipt.frame_index == frame && receipt.submitted),
+                    SurfaceViewOutput::Window(id) => {
+                        requests
+                            .render_outputs()
+                            .is_some_and(|outputs| outputs.iter().any(|(window, _)| *window == id))
+                            && matches!(
+                                windows.status(id),
+                                Some(WindowFrameStatus::Presented { .. })
+                            )
+                    }
+                }
+        })
+        .map(|(_, target)| *target)
+        .collect();
+    if views.is_empty() {
+        status.last_skip = Some("no camera target has a current output submission receipt");
+        return;
+    }
+    let max_rows = (0..materials.registry().capacity())
+        .filter_map(|index| materials.registry().record_at(index))
+        .map(|record| record.textures.len() as u32)
+        .max()
+        .unwrap_or(0);
+    let extents: Vec<_> = views
+        .iter()
+        .map(|target| {
+            let viewport = target.viewport();
+            [viewport.width, viewport.height]
+        })
+        .collect();
+    let sampling = plan_samples(&extents, max_rows, frame);
+    let records = sampling
+        .iter()
+        .map(|sample| sample.slots as usize)
+        .sum::<usize>();
+    if records == 0 {
+        return;
+    }
+    if let Err(error) = validate_limits(&*device, &snapshot, &extents) {
+        status.error(error);
+        return;
+    }
+    if state.pipeline.as_ref().is_none_or(|pipeline| {
+        pipeline.generation != generation || !Arc::ptr_eq(&pipeline.device, &device)
+    }) {
+        state.unsupported = None;
+        status.supported = None;
+        match catch_unwind(AssertUnwindSafe(|| {
+            Pipeline::new(device.clone(), generation)
+        })) {
+            Ok(pipeline) => state.pipeline = Some(Arc::new(pipeline)),
+            Err(_) => {
+                status.error("Native VT feedback pipeline creation failed");
+                return;
+            }
+        }
+    }
+    let key = BatchKey::new(&snapshot, &views, &sampling);
+    let batch = match batch_slot(&state.batches, &key) {
+        BatchSlot::Reuse(slot) => {
+            status.reuses = status.reuses.saturating_add(1);
+            state.batches[slot].clone()
+        }
+        BatchSlot::Busy => {
+            status.backpressure = status.backpressure.saturating_add(1);
+            return;
+        }
+        decision => {
+            let pipeline = state
+                .pipeline
+                .as_ref()
+                .expect("feedback pipeline admitted")
+                .clone();
+            let batch = match catch_unwind(AssertUnwindSafe(|| {
+                Batch::new(pipeline, snapshot, key, &views, &sampling, records)
+            })) {
+                Ok(batch) => Arc::new(batch),
+                Err(_) => {
+                    status.error("Native VT feedback batch allocation failed");
+                    return;
+                }
+            };
+            if let BatchSlot::Replace(slot) = decision {
+                state.batches[slot] = batch.clone();
+            } else {
+                state.batches.push(batch.clone());
+            }
+            status.allocations = status.allocations.saturating_add(1);
+            batch
+        }
+    };
+    // Eligibility was proven before cloning the cache reference. A pending
+    // ticket, graph lease or completion callback prevents entering this path.
+    batch.write_uniforms(&views, &sampling, runtime.queue());
+    let graph = batch.graph(&views, &sampling);
+    state.last_capture = Some(frame);
+    let submitted = crate::native_frame::execute_native_graph(&mut execution, runtime, graph);
+    let ticket = match submitted {
+        Ok(_) => {
+            status.submissions = status.submissions.saturating_add(1);
+            status.last_submitted_frame = Some(frame);
+            runtime.queue().request_buffer_readback(
+                &[rhi::BufferReadbackRange {
+                    buffer: batch.output.expect("allocated feedback output"),
+                    offset: 0,
+                    size: (records * RECORD_BYTES) as u64,
+                }],
+                (MAX_NATIVE_VT_FEEDBACK * RECORD_BYTES) as u64,
+            )
+        }
+        Err(error) => {
+            status.error(error);
+            // Register retention even when submission reported failure: a
+            // backend may already have consumed recorded commands.
+            retain_through_completion(runtime.queue(), batch.clone());
+            if let Err(error) = targets.seal_submissions(runtime) {
+                status.error(error);
+            }
+            return;
+        }
+    };
+    // This callback is AFTER the readback copy, including failed admission.
+    // Dropping state/ticket or recovering cannot retire submitted GPU objects.
+    retain_through_completion(runtime.queue(), batch.clone());
+    if let Err(error) = targets.seal_submissions(runtime) {
+        status.error(error);
+        return;
+    }
+    match ticket {
+        Ok(ticket) => {
+            status.supported = Some(true);
+            state.pending.push(Pending {
+                ticket,
+                owner: batch,
+                origin,
+                sources: source_metadata,
+                generation,
+                frame,
+                records,
+            });
+        }
+        Err(error) => {
+            readback_failure(&mut state, &mut status, device, generation, error);
+        }
+    }
+    status.pending = state.pending.len();
+}
+
+fn retain_through_completion<D: RenderDevice + Send + Sync + 'static>(
+    queue: &impl FrameSync,
+    owner: Arc<Batch<D>>,
+) {
+    queue.on_submitted_work_done(Box::new(move || drop(owner)));
+}
+
+fn readback_failure<D: RenderDevice>(
+    state: &mut NativeVtFeedbackState<D>,
+    status: &mut NativeVtFeedbackStatus,
+    device: Arc<D>,
+    generation: u64,
+    error: rhi::BufferReadbackError,
+) {
+    status.error(error);
+    if error == rhi::BufferReadbackError::Unsupported {
+        status.supported = Some(false);
+        state.unsupported = Some((device, generation));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sampling {
+    view: usize,
+    offset: u32,
+    slots: u32,
+    samples: u32,
+    lanes: u32,
+    row_phase: u32,
+}
+
+fn plan_samples(extents: &[[u32; 2]], rows: u32, frame: u64) -> Vec<Sampling> {
+    if extents.is_empty() || rows == 0 {
+        return Vec::new();
+    }
+    let count = extents.len().min(MAX_NATIVE_VT_FEEDBACK);
+    let first = if extents.len() > count {
+        (frame % extents.len() as u64) as usize
+    } else {
+        0
+    };
+    let mut offset = 0;
+    (0..count)
+        .filter_map(|index| {
+            let view = (first + index) % extents.len();
+            let quota = (MAX_NATIVE_VT_FEEDBACK / count
+                + usize::from(index < MAX_NATIVE_VT_FEEDBACK % count))
+                as u32;
+            let lanes = rows.min(quota);
+            let pixels = u64::from(extents[view][0]) * u64::from(extents[view][1]);
+            let samples = pixels.min(u64::from(quota / lanes)) as u32;
+            if samples == 0 {
+                return None;
+            }
+            let slots = samples * lanes;
+            let sample = Sampling {
+                view,
+                offset,
+                slots,
+                samples,
+                lanes,
+                row_phase: frame as u32,
+            };
+            offset += slots;
+            Some(sample)
+        })
+        .collect()
+}
+
+fn parse_feedback(
+    ranges: &[Vec<u8>],
+    records: usize,
+    sources: &BTreeMap<u32, MaterialVtSourceDescriptor>,
+) -> Result<(Vec<TexturePageKey>, usize), &'static str> {
+    if records == 0
+        || records > MAX_NATIVE_VT_FEEDBACK
+        || ranges.len() != 1
+        || ranges[0].len() != records * RECORD_BYTES
+    {
+        return Err("Native VT feedback readback length/budget mismatch");
+    }
+    let mut seen = BTreeSet::new();
+    let mut rejected = 0;
+    for record in ranges[0].chunks_exact(RECORD_BYTES) {
+        let word = |index: usize| {
+            u32::from_le_bytes(
+                record[index * 4..index * 4 + 4]
+                    .try_into()
+                    .expect("four-byte word"),
+            )
+        };
+        let texture = word(0);
+        if texture == NO_VIRTUAL_TEXTURE {
+            continue;
+        }
+        let (mip, x, y) = (word(1), word(2), word(3));
+        let valid = sources.get(&texture).is_some_and(|source| {
+            if texture == PORTABLE_TEXTURE_ATLAS
+                || mip >= u32::from(source.mip_count())
+                || x > u16::MAX.into()
+                || y > u16::MAX.into()
+            {
+                return false;
+            }
+            let width = (source.width() >> mip).max(1);
+            let height = (source.height() >> mip).max(1);
+            x < width.div_ceil(source.page_size()) && y < height.div_ceil(source.page_size())
+        });
+        if !valid {
+            rejected += 1;
+            continue;
+        }
+        let page = TexturePageKey {
+            texture,
+            mip: mip as u8,
+            layer: 0,
+            x: x as u16,
+            y: y as u16,
+        };
+        seen.insert(page);
+    }
+    Ok((seen.into_iter().collect(), rejected))
+}
+
+fn feedback_shader() -> String {
+    let constants = [
+        ("$HEADER_WORDS", size_of::<GpuMaterialHeader>() / 4),
+        (
+            "$HEADER_ACTIVE",
+            offset_of!(GpuMaterialHeader, is_active) / 4,
+        ),
+        (
+            "$HEADER_OFFSET",
+            offset_of!(GpuMaterialHeader, texture_offset) / 4,
+        ),
+        (
+            "$HEADER_COUNT",
+            offset_of!(GpuMaterialHeader, texture_count) / 4,
+        ),
+        (
+            "$HEADER_OPTICAL_OFFSET",
+            offset_of!(GpuMaterialHeader, optical_parameter_offset) / 4,
+        ),
+        (
+            "$HEADER_OPTICAL_SIZE",
+            offset_of!(GpuMaterialHeader, optical_parameter_size) / 4,
+        ),
+        (
+            "$HEADER_PARAMETER_OFFSET",
+            offset_of!(GpuMaterialHeader, parameter_offset) / 4,
+        ),
+        (
+            "$HEADER_GENERATION",
+            offset_of!(GpuMaterialHeader, generation) / 4,
+        ),
+        (
+            "$HEADER_REVISION",
+            offset_of!(GpuMaterialHeader, revision) / 4,
+        ),
+        ("$OPTICAL_HEADER_WORDS", DIRECTIONAL_PARAMETER_HEADER_WORDS),
+        ("$OPTICAL_OWNER_WORD", DIRECTIONAL_PARAMETER_OWNER_WORD),
+        (
+            "$OPTICAL_TEXTURE_COUNT_WORD",
+            DIRECTIONAL_PARAMETER_TEXTURE_COUNT_WORD,
+        ),
+        ("$OPTICAL_VERSION", DIRECTIONAL_PARAMETER_VERSION as usize),
+        (
+            "$MATERIAL_ABI_VERSION",
+            prism_render_material::MATERIAL_ABI_VERSION as usize,
+        ),
+        ("$ROW_WORDS", size_of::<GpuMaterialTexture>() / 4),
+        (
+            "$ROW_ID",
+            offset_of!(GpuMaterialTexture, virtual_texture_id) / 4,
+        ),
+        (
+            "$ROW_WIDTH",
+            offset_of!(GpuMaterialTexture, virtual_texture_width) / 4,
+        ),
+        (
+            "$ROW_HEIGHT",
+            offset_of!(GpuMaterialTexture, virtual_texture_height) / 4,
+        ),
+        (
+            "$ROW_PAGE_SIZE",
+            offset_of!(GpuMaterialTexture, virtual_texture_page_size) / 4,
+        ),
+    ];
+    let mut source = include_str!("feedback.wgsl").to_owned();
+    for (name, value) in constants {
+        source = source.replace(name, &value.to_string());
+    }
+    source
+}
+
+fn validate_limits(
+    device: &impl RenderDevice,
+    snapshot: &MaterialBufferSnapshot,
+    extents: &[[u32; 2]],
+) -> Result<(), &'static str> {
+    let limits = &device.capabilities().limits;
+    if limits.max_storage_buffers_per_shader_stage < 4
+        || limits.max_bindings_per_bind_group < 7
+        || limits.max_compute_invocations_per_workgroup < WORKGROUP
+        || limits.max_compute_workgroups_per_dimension
+            < (MAX_NATIVE_VT_FEEDBACK as u32).div_ceil(WORKGROUP)
+        || limits.max_uniform_buffer_binding_size < PARAM_BYTES
+        || [
+            u64::from(snapshot.header_capacity()) * size_of::<GpuMaterialHeader>() as u64,
+            u64::from(snapshot.texture_capacity_rows()) * size_of::<GpuMaterialTexture>() as u64,
+            u64::from(snapshot.parameter_capacity_words()) * 4,
+            (MAX_NATIVE_VT_FEEDBACK * RECORD_BYTES) as u64,
+        ]
+        .into_iter()
+        .any(|size| {
+            size == 0
+                || size > limits.max_storage_buffer_binding_size
+                || size > limits.max_buffer_size
+        })
+        || extents.iter().any(|extent| {
+            extent.contains(&0) || u64::from(extent[0]) * u64::from(extent[1]) > u64::from(u32::MAX)
+        })
+    {
+        return Err("Native VT feedback exceeds creator device limits");
+    }
+    Ok(())
+}
+
+// Optional IDs make partial construction unwind-safe on backends that panic
+// during resource creation. Every destroy uses the original creator device.
+struct Pipeline<D: RenderDevice> {
+    device: Arc<D>,
+    generation: u64,
+    layout: Option<rhi::BindGroupLayoutId>,
+    pipeline_layout: Option<rhi::PipelineLayoutId>,
+    shader: Option<rhi::ShaderModuleId>,
+    pipeline: Option<rhi::ComputePipelineId>,
+}
+impl<D: RenderDevice> Pipeline<D> {
+    fn new(device: Arc<D>, generation: u64) -> Self {
+        let mut owner = Self {
+            device,
+            generation,
+            layout: None,
+            pipeline_layout: None,
+            shader: None,
+            pipeline: None,
+        };
+        let buffer = |binding, ty, size| rhi::BindGroupLayoutEntry {
+            binding,
+            visibility: rhi::ShaderStages::COMPUTE,
+            ty: rhi::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: size,
+            },
+            count: None,
+        };
+        let texture = |binding, sample_type| rhi::BindGroupLayoutEntry {
+            binding,
+            visibility: rhi::ShaderStages::COMPUTE,
+            ty: rhi::BindingType::Texture {
+                sample_type,
+                view_dimension: rhi::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = owner
+            .device
+            .create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
+                label: Some("native-vt-feedback".into()),
+                entries: vec![
+                    texture(0, rhi::TextureSampleType::Uint),
+                    texture(1, rhi::TextureSampleType::Float),
+                    buffer(2, rhi::BufferBindingType::Storage { read_only: true }, None),
+                    buffer(3, rhi::BufferBindingType::Storage { read_only: true }, None),
+                    buffer(
+                        4,
+                        rhi::BufferBindingType::Storage { read_only: false },
+                        None,
+                    ),
+                    buffer(5, rhi::BufferBindingType::Uniform, Some(PARAM_BYTES)),
+                    buffer(6, rhi::BufferBindingType::Storage { read_only: true }, None),
+                ],
+            });
+        owner.layout = Some(layout);
+        let pipeline_layout = owner
+            .device
+            .create_pipeline_layout(&rhi::PipelineLayoutDescriptor {
+                label: Some("native-vt-feedback".into()),
+                bind_group_layouts: vec![layout],
+                push_constant_ranges: vec![],
+            });
+        owner.pipeline_layout = Some(pipeline_layout);
+        let shader = owner
+            .device
+            .create_shader_module(&rhi::ShaderModuleDescriptor {
+                label: Some("native-vt-feedback".into()),
+                source: rhi::ShaderSource::Wgsl(feedback_shader().into()),
+            });
+        owner.shader = Some(shader);
+        owner.pipeline = Some(owner.device.create_compute_pipeline(
+            &rhi::ComputePipelineDescriptor {
+                label: Some("native-vt-feedback".into()),
+                layout: Some(pipeline_layout),
+                module: shader,
+                entry_point: "main".into(),
+            },
+        ));
+        owner
+    }
+}
+impl<D: RenderDevice> Drop for Pipeline<D> {
+    fn drop(&mut self) {
+        if let Some(id) = self.pipeline {
+            self.device.destroy_compute_pipeline(id);
+        }
+        if let Some(id) = self.shader {
+            self.device.destroy_shader_module(id);
+        }
+        if let Some(id) = self.pipeline_layout {
+            self.device.destroy_pipeline_layout(id);
+        }
+        if let Some(id) = self.layout {
+            self.device.destroy_bind_group_layout(id);
+        }
+    }
+}
+
+/// Uniform row rotation is deliberately excluded: it changes requests without
+/// changing any binding or allocation. Physical material IDs pin exact bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatchKey {
+    headers: rhi::BufferId,
+    rows: rhi::BufferId,
+    parameters: rhi::BufferId,
+    views: Vec<RenderTarget>,
+    sampling: Vec<(usize, u32, u32, u32, u32)>,
+}
+impl BatchKey {
+    fn new(
+        snapshot: &MaterialBufferSnapshot,
+        views: &[RenderTarget],
+        sampling: &[Sampling],
+    ) -> Self {
+        Self {
+            headers: snapshot.headers(),
+            rows: snapshot.textures(),
+            parameters: snapshot.parameters(),
+            views: views.to_vec(),
+            sampling: sampling
+                .iter()
+                .map(|s| (s.view, s.offset, s.slots, s.samples, s.lanes))
+                .collect(),
+        }
+    }
+}
+
+struct Batch<D: RenderDevice> {
+    key: BatchKey,
+    pipeline: Arc<Pipeline<D>>,
+    snapshot: MaterialBufferSnapshot,
+    output: Option<rhi::BufferId>,
+    uniforms: Vec<rhi::BufferId>,
+    groups: Vec<rhi::BindGroupId>,
+    records: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BatchSlot {
+    Reuse(usize),
+    Replace(usize),
+    Allocate,
+    Busy,
+}
+
+fn batch_slot<D: RenderDevice>(batches: &[Arc<Batch<D>>], key: &BatchKey) -> BatchSlot {
+    if let Some(index) = batches
+        .iter()
+        .position(|batch| Arc::strong_count(batch) == 1 && batch.key == *key)
+    {
+        BatchSlot::Reuse(index)
+    } else if let Some(index) = batches
+        .iter()
+        .position(|batch| Arc::strong_count(batch) == 1)
+    {
+        BatchSlot::Replace(index)
+    } else if batches.len() < MAX_PENDING {
+        BatchSlot::Allocate
+    } else {
+        BatchSlot::Busy
+    }
+}
+
+impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
+    fn new(
+        pipeline: Arc<Pipeline<D>>,
+        snapshot: MaterialBufferSnapshot,
+        key: BatchKey,
+        views: &[RenderTarget],
+        sampling: &[Sampling],
+        records: usize,
+    ) -> Self {
+        let mut batch = Self {
+            key,
+            pipeline,
+            snapshot,
+            output: None,
+            uniforms: Vec::new(),
+            groups: Vec::new(),
+            records,
+        };
+        let device = &batch.pipeline.device;
+        let output = device.create_buffer(&rhi::BufferDescriptor::new(
+            (records * RECORD_BYTES) as u64,
+            rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_SRC,
+        ));
+        batch.output = Some(output);
+        for sample in sampling {
+            let target = &views[sample.view];
+            let uniform = device.create_buffer(&rhi::BufferDescriptor::new(
+                PARAM_BYTES,
+                rhi::BufferUsages::UNIFORM | rhi::BufferUsages::COPY_DST,
+            ));
+            batch.uniforms.push(uniform);
+            let entry = |binding, buffer, size| rhi::BindGroupEntry {
+                binding,
+                resource: rhi::BindingResource::Buffer {
+                    buffer,
+                    offset: 0,
+                    size: Some(size),
+                },
+            };
+            let group = device.create_bind_group(&rhi::BindGroupDescriptor {
+                label: Some("native-vt-feedback".into()),
+                layout: batch.pipeline.layout,
+                entries: vec![
+                    rhi::BindGroupEntry {
+                        binding: 0,
+                        resource: rhi::BindingResource::TextureView(target.surface_id_view()),
+                    },
+                    rhi::BindGroupEntry {
+                        binding: 1,
+                        resource: rhi::BindingResource::TextureView(target.surface_data_view()),
+                    },
+                    entry(
+                        2,
+                        batch.snapshot.headers(),
+                        u64::from(batch.snapshot.header_capacity())
+                            * size_of::<GpuMaterialHeader>() as u64,
+                    ),
+                    entry(
+                        3,
+                        batch.snapshot.textures(),
+                        u64::from(batch.snapshot.texture_capacity_rows())
+                            * size_of::<GpuMaterialTexture>() as u64,
+                    ),
+                    entry(4, output, (records * RECORD_BYTES) as u64),
+                    entry(5, uniform, PARAM_BYTES),
+                    entry(
+                        6,
+                        batch.snapshot.parameters(),
+                        u64::from(batch.snapshot.parameter_capacity_words()) * 4,
+                    ),
+                ],
+            });
+            batch.groups.push(group);
+        }
+        batch
+    }
+
+    fn write_uniforms(
+        &self,
+        views: &[RenderTarget],
+        sampling: &[Sampling],
+        queue: &impl RenderQueue,
+    ) {
+        for (index, sample) in sampling.iter().enumerate() {
+            let target = &views[sample.view];
+            queue.write_buffer(
+                self.uniforms[index],
+                0,
+                bytemuck::cast_slice(&[
+                    target.viewport().width,
+                    target.viewport().height,
+                    sample.samples,
+                    sample.lanes,
+                    sample.offset,
+                    sample.slots,
+                    sample.row_phase,
+                    0,
+                ]),
+            );
+        }
+    }
+
+    fn graph(self: &Arc<Self>, views: &[RenderTarget], sampling: &[Sampling]) -> RenderGraph {
+        let mut graph = RenderGraph::new(views[sampling[0].view].viewport().extent());
+        graph.retain_external_owner(self.clone());
+        let buffer = |graph: &mut RenderGraph, name, id, size, usage| {
+            graph.import_buffer(
+                name,
+                BufferDesc::new(size, usage),
+                ImportedBuffer {
+                    buffer: id,
+                    entry_state: rhi::BufferState::initial(),
+                },
+            )
+        };
+        let headers = buffer(
+            &mut graph,
+            "native-vt-headers",
+            self.snapshot.headers(),
+            u64::from(self.snapshot.header_capacity()) * size_of::<GpuMaterialHeader>() as u64,
+            rhi::BufferUsages::STORAGE,
+        );
+        let rows = buffer(
+            &mut graph,
+            "native-vt-rows",
+            self.snapshot.textures(),
+            u64::from(self.snapshot.texture_capacity_rows())
+                * size_of::<GpuMaterialTexture>() as u64,
+            rhi::BufferUsages::STORAGE,
+        );
+        let parameters = buffer(
+            &mut graph,
+            "native-vt-parameters",
+            self.snapshot.parameters(),
+            u64::from(self.snapshot.parameter_capacity_words()) * 4,
+            rhi::BufferUsages::STORAGE,
+        );
+        let mut output = buffer(
+            &mut graph,
+            "native-vt-feedback-output",
+            self.output.expect("feedback output"),
+            (self.records * RECORD_BYTES) as u64,
+            rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_SRC,
+        );
+        for (index, sample) in sampling.iter().enumerate() {
+            let target = &views[sample.view];
+            let texture = |graph: &mut RenderGraph, name, texture, default_view, format| {
+                let mut desc =
+                    TextureDesc::color(format).with_usage(rhi::TextureUsages::TEXTURE_BINDING);
+                desc.size =
+                    SizeClass::absolute_2d(target.viewport().width, target.viewport().height);
+                let state = rhi::TextureState::shader_read(rhi::PipelineStages::COMPUTE_SHADER);
+                graph.import_texture(
+                    name,
+                    desc,
+                    ImportedTexture {
+                        texture,
+                        default_view,
+                        entry_state: state,
+                        exit_state: state,
+                        mip_levels: 1,
+                        array_layers: 1,
+                    },
+                )
+            };
+            let id = texture(
+                &mut graph,
+                "native-vt-surface-id",
+                target.surface_id_texture(),
+                target.surface_id_view(),
+                target.surface_id_format(),
+            );
+            let data = texture(
+                &mut graph,
+                "native-vt-surface-data",
+                target.surface_data_texture(),
+                target.surface_data_view(),
+                target.surface_data_format(),
+            );
+            let uniform = buffer(
+                &mut graph,
+                "native-vt-feedback-params",
+                self.uniforms[index],
+                PARAM_BYTES,
+                rhi::BufferUsages::UNIFORM | rhi::BufferUsages::COPY_DST,
+            );
+            let group = self.groups[index];
+            let pipeline = self.pipeline.pipeline.expect("feedback pipeline");
+            let dispatch = sample.slots.div_ceil(WORKGROUP);
+            graph.add_compute_pass("native-vt-feedback", PassFlags::SIDE_EFFECT, |builder| {
+                builder.sample(id);
+                builder.sample(data);
+                builder.read_storage_buffer(headers);
+                builder.read_storage_buffer(rows);
+                builder.read_storage_buffer(parameters);
+                builder.read_uniform(uniform);
+                output = builder.write_storage_buffer(output);
+                move |ctx| {
+                    ctx.set_compute_pipeline(pipeline)
+                        .set_compute_bind_group(0, group, Vec::new())
+                        .dispatch(dispatch, 1, 1);
+                }
+            });
+        }
+        graph
+    }
+}
+impl<D: RenderDevice> Drop for Batch<D> {
+    fn drop(&mut self) {
+        let device = &self.pipeline.device;
+        for id in self.groups.drain(..) {
+            device.destroy_bind_group(id);
+        }
+        for id in self.uniforms.drain(..) {
+            device.destroy_buffer(id);
+        }
+        if let Some(id) = self.output {
+            device.destroy_buffer(id);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "feedback_tests.rs"]
+mod tests;

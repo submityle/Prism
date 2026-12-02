@@ -18,6 +18,14 @@ completion→默认图的生产链；两种层序共 26 张图像含颜色/法�
 移除/恢复。source 未捕获或被撤销时禁止队列提交，不能用空 VT publication 准入旧数据；
 该切片保持 pipeline identities，不新增手动 recorder。多域/31-pass 仍开放，见核验报告 §8.35。
 
+后续默认严格 Metal 主帧 **10/10，零跳过**。VT feedback 从实际已提交相机 GBuffer 在同一
+RHI/queue 追加辅助图，最多 4096 条记录、两个异步槽，下一 PrepareAssets 校验原提交身份
+并驱动细页驻留；图持有材质快照且复制后再次 seal target。物理 readback 完成而 Prism proof
+未确认时，原 runtime pacing 拒绝下一主图，`CompletionUnconfirmed` 对应 `ExecutionFailed`，
+该帧零 submission 且反馈不增长；释放 proof 后恢复。它与 §8.34 的 queue-admission
+`AdmissionFailed` 是不同阶段，均保留原生产契约。详见核验报告 §8.36–§8.38；不关闭全域/
+31-pass、全 schedule 生命周期、独立 PT、跨设备或性能预算。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：`prism_render_graph` 的声明/compile/prepare/execute 以及 native RenderApp 的 graph record/submit/completion 和失败关闭语义有当前源码证据；Metal 非空场景 GBuffer 图合同与固定 composite readback 已通过，composite material group 已满足 Metal storage-buffer 限制。`passes_declared > 0` 只说明图被声明，不能替代真实非空 draw 的像素结果。

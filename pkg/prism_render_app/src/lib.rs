@@ -175,7 +175,8 @@ pub use m15_topology_surface::{
 };
 pub use material::virtual_texture::{
     plan_residency, NativeMaterialVt, NativeVtBinding, NativeVtConfig, NativeVtError,
-    NativeVtFeedbackOrigin, NativeVtGpuConfig, NativeVtPlan, NativeVtPlanIssue, NativeVtPlanStats,
+    NativeVtFeedbackOrigin, NativeVtFeedbackStatus, NativeVtGpuConfig, NativeVtPlan,
+    NativeVtPlanIssue, NativeVtPlanStats,
     NativeVtPublish, NativeVtRejectedSource, NativeVtResidency, NativeVtScheduleReport,
     NativeVtScheduler, NativeVtSource, NativeVtSourceRequest, NativeVtSources, NativeVtSubmitError,
     NativeVtUnmetDemand, NativeVtUploadDriver, MAX_NATIVE_VT_FEEDBACK,

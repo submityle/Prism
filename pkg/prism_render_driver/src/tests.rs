@@ -152,7 +152,55 @@ fn extent_mip_math() {
     let big = e.mip_level_size(100, TextureDimension::D2);
     assert_eq!((big.width, big.height), (1, 1));
     let odd = Extent3d::new_2d(3, 5).mip_level_size(1, TextureDimension::D2);
-    assert_eq!((odd.width, odd.height), (2, 3));
+    assert_eq!((odd.width, odd.height), (1, 2));
+}
+
+#[test]
+fn npot_mip_extents_match_gpu_storage_and_keep_array_layers() {
+    let array = Extent3d {
+        width: 5,
+        height: 3,
+        depth_or_array_layers: 7,
+    };
+    assert_eq!(array.max_mip_levels(TextureDimension::D2), 3);
+    assert_eq!(
+        array.mip_level_size(1, TextureDimension::D2),
+        Extent3d {
+            width: 2,
+            height: 1,
+            depth_or_array_layers: 7,
+        }
+    );
+    assert_eq!(
+        array.mip_level_size(2, TextureDimension::D2),
+        Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 7,
+        }
+    );
+    let volume = Extent3d {
+        width: 3,
+        height: 5,
+        depth_or_array_layers: 9,
+    };
+    assert_eq!(volume.max_mip_levels(TextureDimension::D3), 4);
+    assert_eq!(
+        volume.mip_level_size(1, TextureDimension::D3),
+        Extent3d {
+            width: 1,
+            height: 2,
+            depth_or_array_layers: 4,
+        }
+    );
+    assert_eq!(
+        volume.mip_level_size(3, TextureDimension::D3),
+        Extent3d::new_2d(1, 1)
+    );
+    assert_eq!(
+        volume.mip_level_size(u32::MAX, TextureDimension::D3),
+        Extent3d::new_2d(1, 1)
+    );
 }
 
 #[test]

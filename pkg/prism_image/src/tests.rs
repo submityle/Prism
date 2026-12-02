@@ -17,8 +17,8 @@ use std::sync::Arc;
 use crate::upload::checked_row_range;
 use crate::{
     AlphaCoveragePolicy, Image, ImageArtifact, ImageArtifactError, ImageError, ImageMipArtifact,
-    ImageMipChain, ImageUploadPlan, MipGenerationSettings, RuntimeImageLoadError,
-    RuntimeImageLoader, TextureSemantic, IMAGE_UPLOAD_ROW_ALIGNMENT,
+    ImageMipChain, ImageMipLevel, ImageUploadPlan, MipChainError, MipGenerationSettings,
+    RuntimeImageLoadError, RuntimeImageLoader, TextureSemantic, IMAGE_UPLOAD_ROW_ALIGNMENT,
 };
 
 #[derive(Default)]
@@ -179,6 +179,354 @@ fn canonical_artifact_decodes_into_the_runtime_image_asset() {
 }
 
 #[test]
+fn npot_mip_chains_match_gpu_extents_and_roundtrip_every_level() {
+    let cases: &[(u32, u32, &[(u32, u32)])] = &[
+        (5, 3, &[(5, 3), (2, 1), (1, 1)]),
+        (3, 5, &[(3, 5), (1, 2), (1, 1)]),
+        (1, 9, &[(1, 9), (1, 4), (1, 2), (1, 1)]),
+        (9, 1, &[(9, 1), (4, 1), (2, 1), (1, 1)]),
+        (1, 3, &[(1, 3), (1, 1)]),
+        (3, 1, &[(3, 1), (1, 1)]),
+        (1, 1, &[(1, 1)]),
+        (20, 12, &[(20, 12), (10, 6), (5, 3), (2, 1), (1, 1)]),
+        (12, 36, &[(12, 36), (6, 18), (3, 9), (1, 4), (1, 2), (1, 1)]),
+        (
+            36,
+            20,
+            &[(36, 20), (18, 10), (9, 5), (4, 2), (2, 1), (1, 1)],
+        ),
+        (28, 20, &[(28, 20), (14, 10), (7, 5), (3, 2), (1, 1)]),
+    ];
+    for &(width, height, expected) in cases {
+        let rgba8 = (0..width * height * 4)
+            .map(|value| (value % 256) as u8)
+            .collect::<Vec<_>>();
+        let settings = MipGenerationSettings {
+            max_levels: expected.len() as u32,
+            max_total_bytes: expected.iter().map(|&(w, h)| (w * h * 4) as usize).sum(),
+            ..Default::default()
+        };
+        let chain = ImageMipChain::generate(width, height, &rgba8, settings).unwrap();
+        assert_eq!(chain.levels().len(), expected.len(), "{width}x{height}");
+        assert_eq!(chain.total_bytes(), settings.max_total_bytes);
+        assert_eq!(
+            ImageMipChain::from_levels(
+                chain.levels().to_vec(),
+                chain.semantic(),
+                chain.alpha_policy(),
+                settings,
+            )
+            .unwrap(),
+            chain
+        );
+        let image = Image::from_mip_chain(
+            &chain,
+            TextureFormat::Rgba8Unorm,
+            SamplerDescriptor::default(),
+        )
+        .unwrap();
+        assert_eq!(image.mip_level_count(), expected.len() as u32);
+        assert_eq!(
+            image.mip_level_count(),
+            image
+                .extent()
+                .max_mip_levels(prism_render_driver::TextureDimension::D2)
+        );
+        let artifact = ImageMipArtifact::from_chain(&chain).unwrap();
+        let encoded = artifact.encode().unwrap();
+        let decoded = ImageMipArtifact::decode(&encoded).unwrap();
+        assert_eq!(decoded, artifact);
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        let restored = decoded.to_image().unwrap();
+        assert_eq!(restored, image);
+        for (index, &(w, h)) in expected.iter().enumerate() {
+            let level = chain.level(index).unwrap();
+            assert_eq!((level.width(), level.height()), (w, h));
+            assert_eq!(image.mip_extent(index as u32), Some(Extent3d::new_2d(w, h)));
+            assert_eq!(image.mip_data(index as u32), Some(level.rgba8()));
+        }
+        assert_eq!(image.mip_extent(expected.len() as u32), None);
+        assert_eq!(image.mip_data(expected.len() as u32), None);
+    }
+}
+
+#[test]
+fn npot_mip_last_row_and_column_contribute_their_exact_area() {
+    for (width, height) in [(5, 3), (3, 5), (1, 5), (5, 1)] {
+        let mut rgba8 = vec![0; width * height * 4];
+        // A single trailing corner texel must survive both odd axis reductions.
+        rgba8[(width * height - 1) * 4..].copy_from_slice(&[150, 90, 30, 210]);
+        let chain = ImageMipChain::generate(
+            width as u32,
+            height as u32,
+            &rgba8,
+            MipGenerationSettings {
+                semantic: TextureSemantic::ColorLinear,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (edge, final_texel) = if width * height == 15 {
+            // The last destination footprint covers 2.5 * 3 source texels.
+            ([20, 12, 4, 28], [10, 6, 2, 14])
+        } else {
+            ([60, 36, 12, 84], [30, 18, 6, 42])
+        };
+        let mut expected = vec![0; 4];
+        expected.extend_from_slice(&edge);
+        assert_eq!(
+            chain.level(1).unwrap().rgba8(),
+            expected,
+            "{width}x{height}"
+        );
+        assert_eq!(chain.level(2).unwrap().rgba8(), final_texel);
+    }
+}
+
+#[test]
+fn npot_mip_splits_the_middle_texel_between_adjacent_footprints() {
+    for (width, height) in [(5, 3), (3, 5)] {
+        let mut rgba8 = vec![0; width * height * 4];
+        let center = ((height / 2) * width + width / 2) * 4;
+        rgba8[center..center + 4].copy_from_slice(&[150, 90, 30, 210]);
+        let chain = ImageMipChain::generate(
+            width as u32,
+            height as u32,
+            &rgba8,
+            MipGenerationSettings {
+                semantic: TextureSemantic::ColorLinear,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Half of the center texel belongs to each 7.5-texel footprint.
+        assert_eq!(chain.level(1).unwrap().rgba8(), &[10, 6, 2, 14].repeat(2));
+        assert_eq!(chain.level(2).unwrap().rgba8(), &[10, 6, 2, 14]);
+    }
+}
+
+#[test]
+fn npot_mip_filters_srgb_in_linear_light_and_alpha_as_a_scalar() {
+    let mut rgba8 = vec![0; 5 * 3 * 4];
+    rgba8[14 * 4..].copy_from_slice(&[255; 4]);
+    let chain = ImageMipChain::generate(5, 3, &rgba8, MipGenerationSettings::default()).unwrap();
+    // Linear-light white contributes 2/15 to the second footprint: sRGB 102,
+    // while scalar alpha remains 34. Averaging encoded RGB would yield 34.
+    assert_eq!(
+        chain.level(1).unwrap().rgba8(),
+        &[0, 0, 0, 0, 102, 102, 102, 34]
+    );
+    assert_eq!(chain.level(2).unwrap().rgba8(), &[73, 73, 73, 17]);
+}
+
+#[test]
+fn npot_mip_splits_a_texel_across_both_fractional_axes() {
+    let mut rgba8 = vec![0; 7 * 5 * 4];
+    let offset = (2 * 7 + 2) * 4;
+    rgba8[offset..offset + 4].copy_from_slice(&[210, 70, 140, 210]);
+    let chain = ImageMipChain::generate(
+        7,
+        5,
+        &rgba8,
+        MipGenerationSettings {
+            semantic: TextureSemantic::ColorLinear,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Source (2,2) splits 1/3 : 2/3 horizontally and 1/2 : 1/2 vertically.
+    // Each destination footprint covers 35/6 source texels.
+    assert_eq!(
+        chain.level(1).unwrap().rgba8(),
+        &[6, 2, 4, 6, 12, 4, 8, 12, 0, 0, 0, 0].repeat(2)
+    );
+    assert_eq!(chain.level(2).unwrap().rgba8(), &[6, 2, 4, 6]);
+}
+
+#[test]
+fn npot_mip_area_weights_normals_before_renormalizing() {
+    let mut rgba8 = [128, 128, 255, 0].repeat(5 * 3);
+    rgba8[14 * 4..].copy_from_slice(&[255, 128, 128, 255]);
+    let chain = ImageMipChain::generate(
+        5,
+        3,
+        &rgba8,
+        MipGenerationSettings {
+            semantic: TextureSemantic::NormalMap,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // The second footprint contains +X with weight 2/15 and +Z with 13/15.
+    // Renormalization produces [147, 128, 253], not the encoded RGB average.
+    assert_eq!(
+        chain.level(1).unwrap().rgba8(),
+        &[128, 128, 255, 0, 147, 128, 253, 34]
+    );
+    assert_eq!(chain.level(2).unwrap().rgba8(), &[138, 128, 255, 17]);
+}
+
+#[test]
+fn npot_mip_applies_alpha_policies_after_weighted_reduction() {
+    // Last-column alpha averages to 102 in the second 2.5x3 footprint.
+    let mut rgba8 = vec![0; 5 * 3 * 4];
+    for y in 0..3 {
+        rgba8[(y * 5 + 4) * 4..(y * 5 + 5) * 4].copy_from_slice(&[150, 90, 30, 255]);
+    }
+    for (alpha, first_level, final_level) in [
+        (AlphaCoveragePolicy::Preserve, [0, 102], 51),
+        (AlphaCoveragePolicy::Mask { threshold: 100 }, [0, 255], 255),
+        (AlphaCoveragePolicy::Mask { threshold: 103 }, [0, 0], 0),
+        (AlphaCoveragePolicy::Coverage { threshold: 128 }, [0, 0], 0),
+    ] {
+        let chain = ImageMipChain::generate(
+            5,
+            3,
+            &rgba8,
+            MipGenerationSettings {
+                semantic: if matches!(alpha, AlphaCoveragePolicy::Mask { .. }) {
+                    TextureSemantic::Mask
+                } else {
+                    TextureSemantic::ColorLinear
+                },
+                alpha,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            chain.level(1).unwrap().rgba8(),
+            &[0, 0, 0, first_level[0], 60, 36, 12, first_level[1]]
+        );
+        assert_eq!(chain.level(2).unwrap().rgba8(), &[30, 18, 6, final_level]);
+    }
+    // Nine covered texels round to one covered texel at level one. Coverage
+    // raises the final averaged alpha back to the threshold without changing RGB.
+    for y in 0..3 {
+        for x in 2..5 {
+            rgba8[(y * 5 + x) * 4..(y * 5 + x + 1) * 4].copy_from_slice(&[150, 90, 30, 255]);
+        }
+    }
+    let chain = ImageMipChain::generate(
+        5,
+        3,
+        &rgba8,
+        MipGenerationSettings {
+            semantic: TextureSemantic::ColorLinear,
+            alpha: AlphaCoveragePolicy::Coverage { threshold: 128 },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        chain.level(1).unwrap().rgba8(),
+        &[30, 18, 6, 0, 150, 90, 30, 255]
+    );
+    assert_eq!(chain.level(2).unwrap().rgba8(), &[90, 54, 18, 128]);
+}
+
+#[test]
+fn mip_even_and_single_axis_reductions_average_each_texel_once() {
+    for (width, height, rgba8) in [
+        (
+            2,
+            2,
+            vec![
+                0, 0, 0, 0, 60, 120, 180, 240, 120, 60, 0, 120, 180, 180, 180, 0,
+            ],
+        ),
+        (2, 1, vec![0, 0, 0, 0, 180, 180, 180, 180]),
+        (1, 2, vec![0, 0, 0, 0, 180, 180, 180, 180]),
+    ] {
+        let chain = ImageMipChain::generate(
+            width,
+            height,
+            &rgba8,
+            MipGenerationSettings {
+                semantic: TextureSemantic::ColorLinear,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(chain.level(1).unwrap().rgba8(), &[90; 4]);
+    }
+}
+
+#[test]
+fn npot_mip_validator_rejects_ceil_geometry_and_incomplete_or_extra_levels() {
+    for dimensions in [
+        vec![(5, 3), (3, 2), (2, 1), (1, 1)],
+        vec![(5, 3), (3, 2), (1, 1)],
+        vec![(5, 3), (2, 1)],
+        vec![(5, 3), (1, 1)],
+        vec![(5, 3), (2, 1), (1, 1), (1, 1)],
+        vec![(1, 1), (1, 1)],
+    ] {
+        let levels = dimensions
+            .iter()
+            .map(|&(w, h)| ImageMipLevel::new(w, h, vec![0; (w * h * 4) as usize]).unwrap())
+            .collect();
+        assert_eq!(
+            ImageMipChain::from_levels(
+                levels,
+                TextureSemantic::ColorLinear,
+                AlphaCoveragePolicy::Preserve,
+                MipGenerationSettings::default(),
+            ),
+            Err(MipChainError::InvalidChain),
+            "{dimensions:?}"
+        );
+    }
+}
+
+#[test]
+fn npot_mip_generation_and_validation_enforce_exact_budgets() {
+    let settings = MipGenerationSettings {
+        semantic: TextureSemantic::ColorLinear,
+        max_levels: 3,
+        max_total_bytes: 72, // 5x3 + 2x1 + 1x1 RGBA8 texels.
+        ..Default::default()
+    };
+    let rgba8 = vec![0; 60];
+    let chain = ImageMipChain::generate(5, 3, &rgba8, settings).unwrap();
+    for (limited, error) in [
+        (
+            MipGenerationSettings {
+                max_levels: 2,
+                ..settings
+            },
+            MipChainError::LevelBudgetExceeded,
+        ),
+        (
+            MipGenerationSettings {
+                max_total_bytes: 71,
+                ..settings
+            },
+            MipChainError::ByteBudgetExceeded,
+        ),
+    ] {
+        assert_eq!(ImageMipChain::generate(5, 3, &rgba8, limited), Err(error));
+        assert_eq!(
+            ImageMipChain::from_levels(
+                chain.levels().to_vec(),
+                chain.semantic(),
+                chain.alpha_policy(),
+                limited
+            ),
+            Err(error)
+        );
+    }
+    assert_eq!(
+        ImageMipChain::generate(u32::MAX, u32::MAX, &[], settings),
+        Err(MipChainError::InvalidDimensions)
+    );
+    assert_eq!(
+        ImageMipChain::generate(5, 3, &rgba8[..59], settings),
+        Err(MipChainError::InvalidSourceLength)
+    );
+}
+
+#[test]
 fn mip_artifact_roundtrips_metadata_and_encoding_is_deterministic() {
     let rgba8 = (0..(3 * 5 * 4))
         .map(|value| value as u8)
@@ -202,8 +550,11 @@ fn mip_artifact_roundtrips_metadata_and_encoding_is_deterministic() {
     let decoded = ImageMipArtifact::decode(&first).unwrap();
     assert_eq!(decoded, artifact);
     let image = decoded.to_image().unwrap();
-    assert_eq!(image.mip_level_count(), 4);
-    assert_eq!(image.mip_extent(1), Some(Extent3d::new_2d(2, 3)));
+    assert_eq!(image.mip_level_count(), 3);
+    assert_eq!(image.mip_extent(1), Some(Extent3d::new_2d(1, 2)));
+    for (index, level) in chain.levels().iter().enumerate() {
+        assert_eq!(image.mip_data(index as u32), Some(level.rgba8()));
+    }
 }
 
 #[test]
@@ -215,6 +566,13 @@ fn mip_artifact_rejects_truncation_trailing_bytes_and_invalid_dimensions() {
     }
     .encode_with_mips(MipGenerationSettings::default())
     .unwrap();
+
+    let mut obsolete_geometry = artifact.clone();
+    obsolete_geometry[8..12].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        ImageMipArtifact::decode(&obsolete_geometry),
+        Err(ImageArtifactError::InvalidHeader)
+    );
 
     assert_eq!(
         ImageMipArtifact::decode(&artifact[..artifact.len() - 1]),
@@ -317,23 +675,31 @@ fn upload_plan_writes_each_mip_with_its_own_extent_and_padding() {
     )
     .unwrap();
     let plan = ImageUploadPlan::for_image(&image).unwrap();
-    assert_eq!(plan.mip_count(), 4);
+    assert_eq!(plan.mip_count(), 3);
     assert_eq!(plan.mip(0).unwrap().extent(), Extent3d::new_2d(3, 5));
-    assert_eq!(plan.mip(1).unwrap().extent(), Extent3d::new_2d(2, 3));
-    assert_eq!(plan.mip(2).unwrap().extent(), Extent3d::new_2d(1, 2));
-    assert_eq!(plan.mip(3).unwrap().extent(), Extent3d::new_2d(1, 1));
+    assert_eq!(plan.mip(1).unwrap().extent(), Extent3d::new_2d(1, 2));
+    assert_eq!(plan.mip(2).unwrap().extent(), Extent3d::new_2d(1, 1));
 
     let queue = CapturingQueue::default();
     let texture = TextureId::from_parts(12, 7);
     plan.write_to(&queue, texture);
     let writes = queue.writes.lock().unwrap();
-    assert_eq!(writes.len(), 4);
+    assert_eq!(writes.len(), 3);
     for (level, (destination, data, layout)) in writes.iter().enumerate() {
         assert_eq!(destination.texture, texture);
         assert_eq!(destination.mip_level, level as u32);
         assert_eq!(destination.size, plan.mip(level as u32).unwrap().extent());
         assert_eq!(*layout, plan.mip(level as u32).unwrap().layout());
         assert_eq!(data, plan.mip(level as u32).unwrap().data());
+        let source = chain.level(level).unwrap();
+        let row_bytes = source.width() as usize * 4;
+        for row in 0..source.height() as usize {
+            let padded = row * layout.bytes_per_row.unwrap() as usize;
+            assert_eq!(
+                &data[padded..padded + row_bytes],
+                &source.rgba8()[row * row_bytes..(row + 1) * row_bytes]
+            );
+        }
         assert_eq!(
             layout.bytes_per_row.unwrap() % IMAGE_UPLOAD_ROW_ALIGNMENT,
             0

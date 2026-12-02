@@ -16,6 +16,7 @@
 //! registry transaction. Authored revisions and texture identities, execution
 //! bindings and dynamic channels remain unchanged, including at revision MAX.
 
+pub(crate) mod feedback;
 mod gpu;
 mod publication;
 mod residency;
@@ -29,6 +30,7 @@ mod scheduler;
 mod source;
 mod upload_driver;
 
+pub use feedback::NativeVtFeedbackStatus;
 pub use gpu::{
     MaterialVtLeaseSnapshot, NativeVtBinding, NativeVtConfig, NativeVtGpuConfig,
     NativeVtSubmitError,

@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧、逐层图片、runtime ParameterBlend 与 GI 命中上下文见 §17.7.12–§17.7.17，运行证据见核验文档 §8.33–§8.37。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧、逐层图片、runtime ParameterBlend、GI 命中上下文及自动 VT 页反馈/NPOT mip 见 §17.7.12–§17.7.18，运行证据见核验文档 §8.33–§8.38。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.17，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.37。材质只保留 ABI9，Native GI evaluator 只保留 ABI2。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧、自动 VT 页反馈、NPOT mip、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.18，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.37–§8.38。材质只保留 ABI9，Native GI evaluator 只保留 ABI2；mip artifact schema 3、PNG importer 4。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
 
 ---
 
@@ -2153,6 +2153,40 @@ Native 分层 **6/0**；当前共享工作树默认主帧 **10/0**，含并行 m
 该增量没有把 GI 的单位探针照明替换为真实场景光源。ray footprint/LOD 仍显式 unknown，
 没有把零足印冒充已知足印；完整 view 矩阵/目标像素上下文、共享阴影覆盖、完整层间传输、
 独立 PT 图像、作者工具、第二后端与性能预算仍开放。命中几何正确是这些开发的前置条件。
+
+#### 17.7.18 Native 真实页反馈、NPOT mip 与过滤（2026-12-02）
+
+默认 RenderApp 现在在 Cleanup 从实际已提交的相机 GBuffer 采集 VT 页需求，经同一 RHI/队列
+上的辅助 RenderGraph 和有界异步 readback，在下一 PrepareAssets 送入原驻留调度器。多视图
+共享一份最多 4096 条的采样预算，需求排序去重以稳定 quiet-frame 计划；超过预算时轮转视图/
+纹理行窗口，不改变材质求值拓扑。没有图片或只有单 mip 时不创建反馈 GPU 资源。
+
+反馈同时读取 canonical headers、texture rows 与光学参数 span。header.texture_count 只是
+基础表面前缀；层栈必须使用经过版本、范围、owner、generation/revision 和 texture offset
+核对的完整纹理计数，不能把零前缀当成无纹理。shader 字节 stride/offset 来自 Rust ABI，
+独立反馈 pass 使用四个 storage binding，不增加既有 composite 的 Metal binding 压力。
+
+提交时冻结 device/owner/heap/source 身份，迟到 readback 继续交给原 scheduler 做 stale 拒绝。
+两个缓存槽只在没有 graph、ticket 或 completion callback 引用时复用；resize/hot reload 则
+替换 idle 槽。反馈图持有 material snapshot，复制后再次 seal 相机 target 生命周期。RHI
+readback 不做同步等待；辅助图遵守 runtime 原有 submission pacing，不能把物理复制完成当成
+Prism completion proof。静止帧复用 feedback buffers/bind groups，尚无毫秒预算结论。
+
+RHI extent、图片生成器、PNG 预检统一为 `max(base >> mip, 1)`。NPOT 边缘按精确面积权重
+归入目标纹素，保留 sRGB 线性光、normal renormalization 和 alpha policy；常见偶数 2×2 有
+快路径，生成前预检完整字节/level 预算。mip artifact 升为 schema 3，PNG importer/settings
+升为 4，旧 ceil 产物必须重建。采样超出源最大 LOD 时钳位真实尾 mip，不请求不存在的 mip。
+
+严格 Metal 主帧 **10/10，零跳过**：新增用例从六张真实 NPOT 图片、默认发布/抽取进入细页
+反馈，验证两种层序、8×8/16×12/32×32、图片尺寸热替换、延迟 completion 与 UV×32 的尾 mip。
+共 12 张完整图像对照，保持 response 0.003 / HDR 0.004 门限，并要求所需细页实际驻留、
+输出可区别于仅尾 mip；quiet 帧不新增反馈 GPU batch。材质 all-targets **1082/0**，app
+material **203/0**，RHI **99/0**，image **28/0**，PNG SDK **15/0**、导入单测 **4/0**。
+详细命令、失败修正和证据边界见核验文档 §8.38。
+
+该结果是 opaque camera GBuffer 的有界反馈与单 mip 线性 atlas 采样；完整多材质/semantic/
+sampler、trilinear/anisotropic、透明/阴影、真实场景 GI 与 ray footprint、独立 PT、作者工具、
+跨设备和 P50/P95/P99 预算仍开放，不将所测矩阵扩张为完整材质系统完成。
 
 ### 17.8 核心分层之后的次时代升级路线
 

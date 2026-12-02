@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.37 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.37。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36–§8.38 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.38。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -2100,3 +2100,65 @@ hit position，未降低新几何校验或既有图像公差。主帧首轮的�
 shadow/cutout/透明覆盖、折射方向重映射/粗糙角卷积/完整多次传输、独立 layered PT 整图、
 完整作者工具、第二后端和 P50/P95/P99 预算。`footprint_valid` 继续为 unknown，不伪造已知
 足印；此次 ABI2 仅关闭真实 hit geometry 与绑定契约缺口，完整 L0–L3 保持未完成。
+## 8.38 2026-12-02 自动 Native VT 页反馈、NPOT mip 与完整主帧读回
+
+默认 plugin 在 PrepareAssets 先非阻塞轮询上次 RHI readback，在 Cleanup 对本 extraction
+真正提交的相机输出追加反馈图。它读取实际 surface ID、UV/footprint 与同代 material snapshot，
+不由 CPU 伪造像素或测试手填反馈。最多 4096 条记录、两个 pending/cache 槽；多视图在一个
+批次合并，视图/纹理行轮转，排序去重后交给 `NativeVtScheduler::set_feedback`。原 submission
+stamp 保留 device/owner/heap/source 校验，不能在读回抵达时重新盖章。
+
+生产接线还修正了真实层栈 seam：header.texture_count 只覆盖 base prefix（本例为零），所以
+反馈 shader 额外读取 canonical parameter buffer，验证 v3 span/owner/版本/offset 后使用
+完整层纹理计数。四个 storage binding 位于独立 pass，既有 composite 布局不变。两槽缓存
+按真实物理 IDs、view 和采样形状匹配，uniform 行轮转不改变 cache key；只有 graph、ticket
+和 completion callback 均释放后才能复用。图保留 snapshot，复制后再次 seal view target。
+公开 `NativeVtFeedbackStatus` 区分真实提交/完成/请求、错误、背压、分配/复用与正常准入等待。
+
+NPOT 生产修复覆盖 RHI `Extent3d::mip_level_size`、`ImageMipChain`、PNG 分析/输出预算与缓存
+版本：空间轴 floor-shift、array layer 不缩减；奇数边缘采用整数面积权重，sRGB 在 linear
+light 下生成、normal 归一化、alpha policy 保持，偶数尺寸有快路径。生成与恢复都验证精确
+完整 level count/byte budget。mip artifact schema **3**、PNG importer/settings **4** 拒绝旧
+缓存的错误几何。共同 WESL page request 将超大 LOD 钳到源实际最大 mip，与 CPU VT 一致。
+
+新增 `native_main_world_layer_mips_refine_from_real_feedback_and_filter_rectangular_images`：
+
+- 六张真实图像组成 20×12、12×36、36×20 的三层 color/normal/variance 组合，每张有完整
+  mip chain，经 MaterialX source-backed artifact 与主世界 `Assets<Image>` 正常抽取、上传、
+  细页反馈、调度和默认主帧消费。用例从不调用 `set_feedback`、手工上传 atlas 或 seed GBuffer。
+- 两种层序各测 8×8、16×12、32×32，逐 covered pixel 计算所需 source mip/page，并要求全部
+  实际驻留后读回。与独立 bilinear source-mip 采样＋CPU 分层模型对照完整 HDR/response/ID，
+  同时要求输出可区别于 pinned-tail-only 图像，避免把粗 mip 成功冒充细页闭环。
+- 同 AssetId 热替换为 28×20、新 mip pyramid，材质 revision/slot 保持；GPU 来源身份与实际
+  rows 更新。另用正常 Mesh asset 热更新把 UV 放大 32 倍，证明极端 minification 仍取真实
+  1×1 尾 mip。加上 completion 恢复图，两种层序共 **12 张**图像；response **0.003**、
+  HDR **0.004** 门限保持。这仍是同模型 response golden，不是独立 PT 签发。
+- quiet 帧比较全部实际提交 pipeline IDs、feedback allocation/reuse 计数及 execution epoch；
+  跨 resize 保持 feedback executable。OCIO display transform 有自己的 target cache，不把它
+  的 resize 重建错误计入材质程序变体。GPU batch 重用不等于 RHI staging ticket 零分配。
+- 延迟 Prism completion 后仍通过真实 queue 读回，随后 pacing 拒绝下一主图，明确为
+  `native graph submission failed: CompletionUnconfirmed`，该帧零 submission，队列发布
+  `ExecutionFailed`。反馈没有新增提交、allocation 或 reuse；释放 proof 后恢复默认图与像素。
+  该稳定内容路径在 runtime 拒绝；§8.34 参数/COW 路径在 queue admission 拒绝，两者不混淆。
+
+本轮独立 target、offline、关闭 incremental/debug info、jobs 1，实际最终结果：
+
+| 范围 | 结果 |
+|---|---|
+| `prism_render_material --all-targets` | **1082 passed / 0 failed**（lib 993、integration 89） |
+| app lib `material::` | **203 passed / 0 failed**，含新增 13 个 feedback CPU/所有权门禁；普通模式不计作物理 GPU 证据 |
+| `prism_render_driver --lib` | **99 passed / 0 failed** |
+| `prism_image --lib` | **28 passed / 0 failed** |
+| `prism_asset_build_core --test png_sdk` | **15 passed / 0 failed**，含真实 cold/warm DDC、严格预算与错误拒绝 |
+| core lib `import::image::tests` | **4 passed / 0 failed** |
+| `native_nonempty_lifecycle_acceptance`，`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`，单线程 | **10 passed / 0 failed / 0 ignored / 0 filtered out** |
+
+app lib 首次普通编译因本机空间不足触发 LLVM I/O failure，没有计为通过。保留同一 target 后，
+仅对 app package 配置 `profile.test.package.prism_render_app.opt-level=1` 和 `codegen-units=1`
+完成 203 项，未排除测试。其余命令不使用此 package override；结果均对应当时工作树，不声称
+完整 workspace 或干净提交验证。PNG 线预算用例改为 floor-chain 1536×8192：raw bytes 比
+64 MiB 小 4B、加 14 个 level header 则越界；1536×8191 仍可只解析 IHDR 后通过预检。
+
+当前不关闭：完整多材质/semantic/sampler、trilinear/anisotropic、透明/阴影共享覆盖、真实 GI
+光照与 ray footprint/LOD、独立 PT 整图、作者工具、第二 backend/adapter 和性能预算。新增反馈
+辅助图遵守 runtime 原有 submission pacing；异步 readback 不声称消除正常图提交的 pacing 等待。

@@ -528,6 +528,7 @@ where
         render.world.insert_resource(native_vt);
         render.world.insert_resource(NativeVtScheduler::default());
         render.world.insert_resource(NativeVtSources::default());
+        crate::material::virtual_texture::feedback::init_feedback::<I::Device>(&mut render.world);
         render
             .world
             .insert_resource(crate::material::NativeVtSourceStatus::default());
@@ -627,7 +628,11 @@ where
             // registry revision. Publish material rows before that validation,
             // not in PrepareResources (which runs after Queue).
             schedule.add_systems(
-                (prepare_native_vt::<I>, sync_material_buffers::<I>)
+                (
+                    crate::material::virtual_texture::feedback::poll_feedback::<I>,
+                    prepare_native_vt::<I>,
+                    sync_material_buffers::<I>,
+                )
                     .chain()
                     .in_set(RenderSystems::PrepareAssets),
             );
@@ -652,6 +657,10 @@ where
             );
             schedule.add_systems(fill_queues::<I>.in_set(RenderSystems::Queue));
             schedule.add_systems(execute_frame::<I>.in_set(RenderSystems::Phase));
+            schedule.add_systems(
+                crate::material::virtual_texture::feedback::capture_feedback::<I>
+                    .in_set(RenderSystems::Cleanup),
+            );
             schedule.add_systems(clear_queues.in_set(RenderSystems::Cleanup));
         }
         render

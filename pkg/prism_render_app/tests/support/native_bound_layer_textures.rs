@@ -31,6 +31,10 @@ fn source_image(texel: [u8; 4]) -> Image {
 }
 
 fn textured_asset(swapped: bool) -> MaterialRuntimeResponse {
+    textured_asset_with_images(swapped, &core::array::from_fn(|i| source_image(TEXELS[i])))
+}
+
+fn textured_asset_with_images(swapped: bool, images: &[Image; 6]) -> MaterialRuntimeResponse {
     let (mut artifact, terminals) = layered_asset(swapped);
     let document = parse_materialx(
         r#"<materialx><nodegraph name="surface">
@@ -62,15 +66,17 @@ fn textured_asset(swapped: bool) -> MaterialRuntimeResponse {
         source: MaterialVtSourceSnapshot::new(
             MaterialVtSourceDescriptor::new(
                 900 + index as u32,
-                1,
-                1,
+                images[index].extent().width,
+                images[index].extent().height,
                 1,
                 8,
-                1,
+                images[index].mip_level_count() as u8,
                 MaterialVtFormat::Rgba8Unorm,
             )
             .unwrap(),
-            TEXELS[index].to_vec(),
+            (0..images[index].mip_level_count())
+                .flat_map(|mip| images[index].mip_data(mip).unwrap().iter().copied())
+                .collect::<Vec<_>>(),
         )
         .unwrap(),
     });
@@ -110,58 +116,9 @@ impl LayeredSurfaceProvider for TexturedProvider<'_> {
         hash: u64,
         context: &LayeredShadingContext,
     ) -> Option<LayeredTerminal> {
-        let program = self.response.optical_program.as_ref()?;
-        let block = self.response.record.optical_parameters.as_ref()?;
-        let mut terminal = AssetProvider { program, block }.terminal(schema, hash, context)?;
-        let index = block.layout().slots().iter().position(|slot| {
-            program.nodes().iter().any(|node| node.id == slot.node && matches!(node.op,
-                OpticalOp::SurfaceClosure { schema: s, content_hash: h } if s == schema && h == hash))
-        })?;
-        let parameters = block.terminals()[index].parameters;
-        let mut sampled = sampled_material_defaults(&MaterialModulationParams {
-            base_color: parameters.base_color,
-            normal_scale: parameters.normal_scale,
-            ..Default::default()
-        });
-        let range = block.texture_ranges()[index];
-        for row in range.start as usize..(range.start + range.count) as usize {
-            sampled = fold_material_texel(
-                self.response.record.textures[row].semantic,
-                self.texels[row].map(|v| f32::from(v) / 255.0),
-                parameters.normal_scale,
-                sampled,
-            );
-            if !sampled.texture_contract_valid {
-                return None;
-            }
-        }
-        let normalize = |v: [f32; 3]| {
-            let length = v.iter().map(|v| v * v).sum::<f32>().sqrt();
-            v.map(|v| v / length)
-        };
-        let normal = normalize(terminal.normal);
-        let dot = (0..3).map(|i| normal[i] * terminal.tangent[i]).sum::<f32>();
-        let tangent = normalize(core::array::from_fn(|i| {
-            terminal.tangent[i] - normal[i] * dot
-        }));
-        let bitangent = [
-            normal[1] * tangent[2] - normal[2] * tangent[1],
-            normal[2] * tangent[0] - normal[0] * tangent[2],
-            normal[0] * tangent[1] - normal[1] * tangent[0],
-        ];
-        terminal.surface.base_color = sampled.base_color;
-        terminal.surface.normal_variance = sampled.offline_normal_variance;
-        terminal.normal = apply_tangent_space_normal(
-            TangentBasis {
-                tangent,
-                bitangent,
-                degenerate: false,
-            },
-            normal,
-            sampled.normal_tangent,
-        );
-        terminal.tangent = tangent;
-        Some(terminal)
+        sampled_layer_terminal(self.response, schema, hash, context, |row| {
+            Some(self.texels[row].map(|v| f32::from(v) / 255.0))
+        })
     }
     fn parameter_blend(
         &self,
@@ -172,6 +129,67 @@ impl LayeredSurfaceProvider for TexturedProvider<'_> {
     ) -> Option<LayeredTerminal> {
         None
     }
+}
+
+fn sampled_layer_terminal(
+    response: &MaterialRuntimeResponse,
+    schema: ClosureSchemaId,
+    hash: u64,
+    context: &LayeredShadingContext,
+    mut sample: impl FnMut(usize) -> Option<[f32; 4]>,
+) -> Option<LayeredTerminal> {
+    let program = response.optical_program.as_ref()?;
+    let block = response.record.optical_parameters.as_ref()?;
+    let mut terminal = AssetProvider { program, block }.terminal(schema, hash, context)?;
+    let index = block.layout().slots().iter().position(|slot| {
+            program.nodes().iter().any(|node| node.id == slot.node && matches!(node.op,
+                OpticalOp::SurfaceClosure { schema: s, content_hash: h } if s == schema && h == hash))
+        })?;
+    let parameters = block.terminals()[index].parameters;
+    let mut sampled = sampled_material_defaults(&MaterialModulationParams {
+        base_color: parameters.base_color,
+        normal_scale: parameters.normal_scale,
+        ..Default::default()
+    });
+    let range = block.texture_ranges()[index];
+    for row in range.start as usize..(range.start + range.count) as usize {
+        sampled = fold_material_texel(
+            response.record.textures[row].semantic,
+            sample(row)?,
+            parameters.normal_scale,
+            sampled,
+        );
+        if !sampled.texture_contract_valid {
+            return None;
+        }
+    }
+    let normalize = |v: [f32; 3]| {
+        let length = v.iter().map(|v| v * v).sum::<f32>().sqrt();
+        v.map(|v| v / length)
+    };
+    let normal = normalize(terminal.normal);
+    let dot = (0..3).map(|i| normal[i] * terminal.tangent[i]).sum::<f32>();
+    let tangent = normalize(core::array::from_fn(|i| {
+        terminal.tangent[i] - normal[i] * dot
+    }));
+    let bitangent = [
+        normal[1] * tangent[2] - normal[2] * tangent[1],
+        normal[2] * tangent[0] - normal[0] * tangent[2],
+        normal[0] * tangent[1] - normal[1] * tangent[0],
+    ];
+    terminal.surface.base_color = sampled.base_color;
+    terminal.surface.normal_variance = sampled.offline_normal_variance;
+    terminal.normal = apply_tangent_space_normal(
+        TangentBasis {
+            tangent,
+            bitangent,
+            degenerate: false,
+        },
+        normal,
+        sampled.normal_tangent,
+    );
+    terminal.tangent = tangent;
+    Some(terminal)
 }
 
 fn drain_frame(app: &App) {
@@ -221,6 +239,15 @@ fn texture_readback(
     texels: &[[u8; 4]; 6],
     label: &str,
 ) -> Vec<[f32; 16]> {
+    texture_readback_with_provider(app, response, &TexturedProvider { response, texels }, label)
+}
+
+fn texture_readback_with_provider(
+    app: &App,
+    response: &MaterialRuntimeResponse,
+    provider: &impl LayeredSurfaceProvider,
+    label: &str,
+) -> Vec<[f32; 16]> {
     let (key, target) = target_snapshot(app);
     let render = app.get_sub_app(RenderApp).unwrap();
     let stats = render.world.resource::<RenderFrameStats>();
@@ -247,12 +274,7 @@ fn texture_readback(
         .inner
         .read_texture_r32uint(target.surface_id_texture(), key.width, key.height)
         .unwrap();
-    let expected = reference_pixels_with_provider(
-        response,
-        key.width,
-        key.height,
-        &TexturedProvider { response, texels },
-    );
+    let expected = reference_pixels_with_provider(response, key.width, key.height, provider);
     let mut covered = 0;
     for (index, (gpu, cpu)) in actual.iter().zip(&expected).enumerate() {
         if cpu[15] != 0.0 {
@@ -280,8 +302,13 @@ fn texture_readback(
             );
         }
     }
-    assert_eq!(covered, 16);
+    assert_eq!(covered, (key.width / 2 * (key.height / 2)) as usize);
     actual
+}
+
+mod mips {
+    use super::*;
+    include!("native_bound_layer_mips.rs");
 }
 
 #[test]
