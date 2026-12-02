@@ -50,7 +50,7 @@ pub struct NativeVtPlanStats {
     pub admitted_sources: usize,
     /// Pinned coarsest pages across all admitted source layers.
     pub tail_pages: u32,
-    /// Additional pages on explicitly demanded ancestor chains.
+    /// Additional pages in explicitly demanded covering ancestor groups.
     pub detail_pages: u32,
     /// Feedback list length before deduplication.
     pub demand_count: usize,
@@ -73,9 +73,6 @@ pub enum NativeVtPlanIssue {
     SourceImageMismatch,
     /// Source page size or texel format differs from the current atlas.
     AtlasMismatch,
-    /// Shifted page coordinates cannot reach the valid coarsest tail for every
-    /// source page. Admitting only tails would leave some pages without fallback.
-    UnresolvableTail,
     /// Feedback addresses a nonexistent mip, layer, or page coordinate.
     InvalidPage(MaterialVtError),
     /// The entire coarsest-layer group could not fit; nothing was admitted.
@@ -107,7 +104,8 @@ pub struct NativeVtUnmetDemand {
     pub key: TexturePageKey,
     /// Why the exact key is absent.
     pub reason: NativeVtPlanIssue,
-    /// Nearest resident covering ancestor, only for valid admitted requests.
+    /// Nearest single resident coarse page covering the entire valid request.
+    /// A member of a covering group is not sufficient on its own.
     pub fallback: Option<TexturePageKey>,
 }
 
@@ -117,14 +115,15 @@ pub struct NativeVtUnmetDemand {
 /// is greedy in deterministic source priority: an oversized group is skipped
 /// whole, so a later smaller group can still fit. Detail allocation then walks
 /// each unique valid demand from coarsest toward the requested mip, retaining
-/// every admitted ancestor. No-feedback plans contain only pinned tail pages.
+/// every admitted covering group. Groups are admitted atomically, including
+/// across NPOT page boundaries. No-feedback plans contain only pinned tail pages.
 /// Those tails resolve every valid page of each admitted source, including all
 /// layers. A source rejected as a whole has no VT fallback in this plan; callers
 /// must observe `rejected_sources` rather than publish it as VT-resident.
-/// Sources whose edge coordinates cannot shift into the coarsest tail are
-/// rejected as `UnresolvableTail`. In particular, one-texel pages with an NPOT
-/// largest dimension are incompatible with the current shift-only CPU/GPU
-/// resolver. No invalid tail keys or unrequested fine pages are synthesized.
+/// Coverage uses each mip's actual floor dimensions and the original requested
+/// page's normalized UV interval, including clipped edge pages. All complete
+/// legal chains reach their 1x1 tail, including NPOT sources with one-texel pages.
+/// No invalid keys or unrequested fine pages are synthesized.
 ///
 /// Invalid global geometry/format and duplicate referenced slot indices return
 /// an error. Missing/incompatible sources, malformed feedback and insufficient
@@ -163,9 +162,6 @@ pub fn plan_residency(
                     || source.layout().descriptor().format() != config.format =>
             {
                 Some(NativeVtPlanIssue::AtlasMismatch)
-            }
-            Some(source) if !coarsest_covers_source(source.layout()) => {
-                Some(NativeVtPlanIssue::UnresolvableTail)
             }
             Some(source) => {
                 available.insert(texture, source.as_ref());
@@ -247,20 +243,13 @@ pub fn plan_residency(
         let source = available[&key.texture].layout();
         let coarsest = source.descriptor().mip_count() - 1;
         for mip in (key.mip..coarsest).rev() {
-            let page = ancestor(key, mip);
-            if pages.contains(&page) {
-                continue;
-            }
-            if used == budget {
+            let group = covering_pages(source, key, mip);
+            let required = group.clone().filter(|page| !pages.contains(page)).count() as u32;
+            if required > budget - used {
                 break;
             }
-            // Truncated odd dimensions can have no page at a shifted parent
-            // coordinate. Never synthesize it or clamp to a different footprint.
-            if source.page_metadata(page).is_err() {
-                continue;
-            }
-            pages.insert(page);
-            used += 1;
+            pages.extend(group);
+            used += required;
         }
     }
 
@@ -273,10 +262,13 @@ pub fn plan_residency(
                 fallback: None,
             });
         } else if !pages.contains(&key) {
-            let coarsest = available[&key.texture].layout().descriptor().mip_count() - 1;
-            let fallback = (key.mip..=coarsest)
-                .map(|mip| ancestor(key, mip))
-                .find(|page| pages.contains(page));
+            let source = available[&key.texture].layout();
+            let coarsest = source.descriptor().mip_count() - 1;
+            let fallback = (key.mip + 1..=coarsest).find_map(|mip| {
+                let mut group = covering_pages(source, key, mip);
+                let page = group.next()?;
+                (group.next().is_none() && pages.contains(&page)).then_some(page)
+            });
             unmet_demand.push(NativeVtUnmetDemand {
                 key,
                 reason: NativeVtPlanIssue::PageBudget,
@@ -319,34 +311,47 @@ pub fn plan_residency(
     })
 }
 
-fn coarsest_covers_source(source: &MaterialVtSourceLayout) -> bool {
-    let coarsest = source.descriptor().mip_count() - 1;
-    // The largest coordinate bounds every page in a mip, independently of the
-    // number of layers. Check at most 32 metadata rows, never source texels or
-    // the page pyramid. This mirrors the shift-only CPU/shader resolver rather
-    // than assuming the final 1x1 mip is reachable from every NPOT edge page.
-    source.mips().iter().all(|mip| {
-        let shift = u32::from(coarsest - mip.mip);
-        (mip.pages_x - 1).checked_shr(shift).unwrap_or(0) == 0
-            && (mip.pages_y - 1).checked_shr(shift).unwrap_or(0) == 0
+/// Cover a validated request at the same or a coarser mip, without scanning it.
+fn covering_pages(
+    source: &MaterialVtSourceLayout,
+    key: TexturePageKey,
+    mip: u8,
+) -> impl Iterator<Item = TexturePageKey> + Clone {
+    debug_assert!(mip >= key.mip);
+    let requested = &source.mips()[usize::from(key.mip)];
+    let candidate = &source.mips()[usize::from(mip)];
+    let page_size = u64::from(source.descriptor().page_size());
+    let axis = |coordinate: u16, requested: u32, candidate: u32| {
+        let requested = u64::from(requested);
+        let candidate = u64::from(candidate);
+        let start = u64::from(coordinate) * page_size;
+        let end = (start + page_size).min(requested);
+        let denominator = requested * page_size;
+        // Half-open UV interval: a boundary exactly on a page edge must not
+        // include the page on its right. Products of two u32 extents fit u64.
+        let first = start * candidate / denominator;
+        let end = (end * candidate).div_ceil(denominator);
+        debug_assert!(end > first && end - first <= 2);
+        first..end
+    };
+    let xs = axis(key.x, requested.width, candidate.width);
+    let ys = axis(key.y, requested.height, candidate.height);
+    // A coarser footprint is at most one page wide per axis, and can straddle
+    // at most two pages on each axis. Every coordinate is inside the real mip.
+    ys.flat_map(move |y| {
+        xs.clone().map(move |x| TexturePageKey {
+            mip,
+            x: x as u16,
+            y: y as u16,
+            ..key
+        })
     })
-}
-
-fn ancestor(key: TexturePageKey, mip: u8) -> TexturePageKey {
-    let shift = u32::from(mip - key.mip);
-    TexturePageKey {
-        mip,
-        x: key.x.checked_shr(shift).unwrap_or(0),
-        y: key.y.checked_shr(shift).unwrap_or(0),
-        ..key
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use prism_asset::AssetIndex;
-    use prism_render_architecture::texture_streaming::GpuPageTable;
     use prism_render_material::{MaterialVtSourceDescriptor, MaterialVtSourceSnapshot};
 
     fn config(entries: u32) -> NativeVtConfig {
@@ -423,6 +428,50 @@ mod tests {
         }
     }
 
+    // Keep the strong original shift expectations specifically for POT tests.
+    fn ancestor(key: TexturePageKey, mip: u8) -> TexturePageKey {
+        TexturePageKey {
+            mip,
+            x: key.x >> (mip - key.mip),
+            y: key.y >> (mip - key.mip),
+            ..key
+        }
+    }
+
+    // Independent oracle: compare normalized page bounds by cross products,
+    // rather than reusing the planner's floor/ceil rectangle calculation.
+    fn covers(
+        source: &MaterialVtSourceLayout,
+        outer: TexturePageKey,
+        inner: TexturePageKey,
+    ) -> bool {
+        if outer.texture != inner.texture || outer.layer != inner.layer || outer.mip < inner.mip {
+            return false;
+        }
+        let outer = source.page_metadata(outer).unwrap();
+        let inner = source.page_metadata(inner).unwrap();
+        let axis = |a: u32, a_len: u32, a_dim: u32, b: u32, b_len: u32, b_dim: u32| {
+            u64::from(a) * u64::from(b_dim) <= u64::from(b) * u64::from(a_dim)
+                && (u64::from(a) + u64::from(a_len)) * u64::from(b_dim)
+                    >= (u64::from(b) + u64::from(b_len)) * u64::from(a_dim)
+        };
+        axis(
+            outer.origin_x,
+            outer.extent_width,
+            outer.mip_width,
+            inner.origin_x,
+            inner.extent_width,
+            inner.mip_width,
+        ) && axis(
+            outer.origin_y,
+            outer.extent_height,
+            outer.mip_height,
+            inner.origin_y,
+            inner.extent_height,
+            inner.mip_height,
+        )
+    }
+
     fn check(plan: &NativeVtPlan, config: NativeVtConfig, sources: &NativeVtSources) {
         assert!(plan.residency.portable.is_empty());
         assert!(plan.residency.pages.len() <= config.max_entries as usize);
@@ -445,7 +494,6 @@ mod tests {
         }
         let textures: BTreeSet<_> = pages.iter().map(|page| page.texture).collect();
         assert_eq!(textures.len(), plan.stats.admitted_sources);
-        let table = GpuPageTable::from_bindings(&plan.residency.pages);
         let mut tails = 0;
         for texture in textures {
             let source = sources.get(texture).unwrap().layout();
@@ -457,10 +505,7 @@ mod tests {
             // Enumerate only these tiny test sources, never in the planner.
             // Even a no-feedback plan must resolve every valid source page.
             for page in source.page_keys() {
-                let resolved = table.resolve(page, descriptor.mip_count() - 1).unwrap();
-                assert!(pages.contains(&resolved.key));
-                assert_eq!(resolved.key.texture, page.texture);
-                assert_eq!(resolved.key.layer, page.layer);
+                assert!(pages.iter().any(|&resident| covers(source, resident, page)));
             }
         }
         assert_eq!(tails, plan.stats.tail_pages);
@@ -470,15 +515,16 @@ mod tests {
                 unmet.reason == NativeVtPlanIssue::PageBudget
             );
             if let Some(fallback) = unmet.fallback {
-                let coarsest = sources
-                    .get(unmet.key.texture)
-                    .unwrap()
-                    .layout()
-                    .descriptor()
-                    .mip_count()
-                    - 1;
-                let resolved = table.resolve(unmet.key, coarsest).unwrap();
-                assert_eq!(resolved.key, fallback);
+                let source = sources.get(unmet.key.texture).unwrap().layout();
+                assert!(pages.contains(&fallback));
+                assert!(fallback.mip > unmet.key.mip);
+                assert!(covers(source, fallback, unmet.key));
+                let nearest = pages
+                    .iter()
+                    .filter(|&&page| covers(source, page, unmet.key))
+                    .min_by_key(|page| page.mip)
+                    .copied();
+                assert_eq!(nearest, Some(fallback));
             }
         }
     }
@@ -804,15 +850,150 @@ mod tests {
         add(&mut sources, 10, 5, 3, 2);
         let references = BTreeMap::from([reference(10)]);
         let wanted = key(10, 0, 1, 2, 1);
-        let plan = plan_residency(config(3), &sources, &references, &[wanted]).unwrap();
-        check(&plan, config(3), &sources);
-        assert_eq!((plan.stats.tail_pages, plan.stats.detail_pages), (2, 1));
-        assert_eq!(plan.stats.satisfied_demand, 1);
-        assert!(!plan.residency.pages.iter().any(|(key, _)| key.mip == 1));
+        for budget in 2..=4 {
+            let plan = plan_residency(config(budget), &sources, &references, &[wanted]).unwrap();
+            check(&plan, config(budget), &sources);
+            assert_eq!(
+                (plan.stats.tail_pages, plan.stats.detail_pages),
+                (2, budget - 2)
+            );
+            if budget < 4 {
+                assert_eq!(plan.stats.satisfied_demand, 0);
+                assert_eq!(
+                    plan.unmet_demand[0].fallback,
+                    Some(key(10, if budget == 2 { 2 } else { 1 }, 1, 0, 0))
+                );
+            } else {
+                assert_eq!(plan.stats.satisfied_demand, 1);
+            }
+        }
     }
 
     #[test]
-    fn unresolvable_tail_sources_are_rejected_without_starving_compatible_sources() {
+    fn npot_shifted_parent_can_exist_but_miss_the_entire_request() {
+        let mut sources = NativeVtSources::default();
+        add(&mut sources, 10, 31, 1, 1);
+        let references = BTreeMap::from([reference(10)]);
+        let wanted = key(10, 0, 0, 8, 0);
+        let source = sources.get(10).unwrap().layout();
+        let wrong = ancestor(wanted, 3);
+        source.page_metadata(wrong).unwrap();
+        // Requested U=[16/31,18/31); shifted U=[2/3,1) is disjoint.
+        assert_eq!(wrong, key(10, 3, 0, 1, 0));
+        assert!(!covers(source, wrong, wanted));
+        let correct = key(10, 3, 0, 0, 0);
+        assert!(covers(source, correct, wanted));
+        let plan = plan_residency(config(2), &sources, &references, &[wanted]).unwrap();
+        check(&plan, config(2), &sources);
+        assert_eq!(
+            plan.residency.pages,
+            [(correct, 0), (key(10, 4, 0, 0, 0), 1)]
+        );
+        assert_eq!(plan.unmet_demand[0].fallback, Some(correct));
+    }
+
+    #[test]
+    fn npot_cross_parent_groups_are_atomic_and_single_fallback_covers_every_uv() {
+        let mut sources = NativeVtSources::default();
+        add(&mut sources, 10, 11, 11, 1);
+        let references = BTreeMap::from([reference(10)]);
+        let wanted = key(10, 0, 0, 2, 2);
+        let source = sources.get(10).unwrap().layout();
+        let group = [
+            key(10, 1, 0, 0, 0),
+            key(10, 1, 0, 1, 0),
+            key(10, 1, 0, 0, 1),
+            key(10, 1, 0, 1, 1),
+        ];
+        assert_eq!(covering_pages(source, wanted, 1).collect::<Vec<_>>(), group);
+        // The old shifted parent exists, but covers only part of the request.
+        source.page_metadata(ancestor(wanted, 1)).unwrap();
+        assert!(!covers(source, ancestor(wanted, 1), wanted));
+        let mut previous = BTreeSet::new();
+        for budget in 1..=7 {
+            let plan = plan_residency(config(budget), &sources, &references, &[wanted]).unwrap();
+            check(&plan, config(budget), &sources);
+            let pages: BTreeSet<_> = plan.residency.pages.iter().map(|(page, _)| *page).collect();
+            assert!(previous.is_subset(&pages));
+            assert_eq!(
+                pages.len(),
+                match budget {
+                    1 => 1,
+                    2..=5 => 2,
+                    _ => budget as usize,
+                }
+            );
+            for page in group {
+                assert_eq!(pages.contains(&page), budget >= 6);
+            }
+            if budget < 7 {
+                // Even when all four mip-1 pages are resident, none alone is
+                // an honest fallback. Keep the covering mip-2 page reported.
+                assert_eq!(
+                    plan.unmet_demand[0].fallback,
+                    Some(key(10, if budget == 1 { 3 } else { 2 }, 0, 0, 0))
+                );
+            } else {
+                assert!(plan.unmet_demand.is_empty());
+            }
+            previous = pages;
+        }
+    }
+
+    #[test]
+    fn overlapping_covering_groups_charge_only_missing_pages_without_partial_admission() {
+        let mut sources = NativeVtSources::default();
+        add(&mut sources, 10, 11, 11, 1);
+        let references = BTreeMap::from([reference(10)]);
+        let first = key(10, 1, 0, 0, 0);
+        let second = key(10, 0, 0, 2, 2);
+        for budget in 3..=7 {
+            let plan = plan_residency(
+                config(budget),
+                &sources,
+                &references,
+                &[first, second, second],
+            )
+            .unwrap();
+            check(&plan, config(budget), &sources);
+            assert_eq!(plan.stats.duplicate_demand, 1);
+            assert_eq!(plan.stats.satisfied_demand, if budget < 7 { 1 } else { 2 });
+            assert_eq!(
+                plan.residency.pages.len(),
+                if budget < 6 { 3 } else { budget as usize }
+            );
+            assert!(plan.residency.pages.iter().any(|&(page, _)| page == first));
+            if budget < 7 {
+                assert_eq!(plan.unmet_demand[0].key, second);
+                assert_eq!(plan.unmet_demand[0].fallback, Some(key(10, 2, 0, 0, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_npot_edges_and_exact_uv_boundaries_do_not_add_extra_pages() {
+        for (width, height, wanted, parent) in [
+            (11, 7, key(10, 0, 0, 5, 3), key(10, 1, 0, 2, 1)),
+            (12, 7, key(10, 0, 0, 2, 3), key(10, 1, 0, 1, 1)),
+        ] {
+            let mut sources = NativeVtSources::default();
+            add(&mut sources, 10, width, height, 1);
+            let references = BTreeMap::from([reference(10)]);
+            let source = sources.get(10).unwrap().layout();
+            assert_eq!(
+                covering_pages(source, wanted, 1).collect::<Vec<_>>(),
+                [parent]
+            );
+            assert!(covers(source, parent, wanted));
+            let plan = plan_residency(config(3), &sources, &references, &[wanted]).unwrap();
+            check(&plan, config(3), &sources);
+            assert_eq!(plan.unmet_demand[0].fallback, Some(parent));
+            assert_eq!((plan.stats.tail_pages, plan.stats.detail_pages), (1, 2));
+        }
+    }
+
+    #[test]
+    fn one_texel_npot_sources_admit_complete_tail_groups_and_refine_edges() {
         let config = NativeVtConfig {
             page_size: 1,
             ..config(8)
@@ -828,16 +1009,6 @@ mod tests {
         }
         let references = BTreeMap::from([reference(10), reference(20), reference(30)]);
         let edge = key(10, 0, 1, 4, 2);
-        // The source accepts this page, but the shared lookup cannot reach its
-        // tail by shifting: x=4 >> 2 = 1, while the tail's only valid x is zero.
-        sources
-            .get(10)
-            .unwrap()
-            .layout()
-            .page_metadata(edge)
-            .unwrap();
-        let tail_table = GpuPageTable::from_bindings(&[(key(10, 2, 1, 0, 0), 0)]);
-        assert!(tail_table.resolve(edge, 2).is_none());
         let demand = [edge, edge, key(20, 0, 0, 2, 4)];
         for feedback in [&[][..], &demand[..]] {
             for budget in [2, 8] {
@@ -847,21 +1018,36 @@ mod tests {
                 };
                 let plan = plan_residency(config, &sources, &references, feedback).unwrap();
                 check(&plan, config, &sources);
-                assert_eq!(plan.stats.admitted_sources, 1);
-                assert_eq!((plan.stats.tail_pages, plan.stats.detail_pages), (2, 0));
-                assert!(plan
-                    .residency
-                    .pages
-                    .iter()
-                    .all(|(page, _)| page.texture == 30));
-                assert_eq!(plan.rejected_sources.len(), 2);
-                for (rejected, texture) in plan.rejected_sources.iter().zip([10, 20]) {
-                    assert_eq!(rejected.texture, texture);
-                    assert_eq!(rejected.reason, NativeVtPlanIssue::UnresolvableTail);
+                assert_eq!(plan.stats.admitted_sources, if budget == 2 { 1 } else { 3 });
+                assert_eq!(plan.stats.tail_pages, if budget == 2 { 2 } else { 6 });
+                assert!(plan.rejected_sources.iter().all(|rejected| matches!(
+                    rejected.reason,
+                    NativeVtPlanIssue::TailBudget { .. }
+                )));
+                if budget == 2 {
+                    assert_eq!(plan.rejected_sources.len(), 2);
+                    assert!(plan
+                        .residency
+                        .pages
+                        .iter()
+                        .all(|(page, _)| page.texture == 10));
+                    if !feedback.is_empty() {
+                        assert_eq!(plan.unmet_demand[0].fallback, Some(key(10, 2, 1, 0, 0)));
+                    }
+                } else {
+                    assert!(plan.rejected_sources.is_empty());
+                    assert_eq!(
+                        plan.stats.detail_pages,
+                        if feedback.is_empty() { 0 } else { 2 }
+                    );
+                    assert_eq!(
+                        plan.stats.satisfied_demand,
+                        if feedback.is_empty() { 0 } else { 1 }
+                    );
+                    if !feedback.is_empty() {
+                        assert!(plan.residency.pages.iter().any(|&(page, _)| page == edge));
+                    }
                 }
-                assert!(plan.unmet_demand.iter().all(|unmet| {
-                    unmet.reason == NativeVtPlanIssue::UnresolvableTail && unmet.fallback.is_none()
-                }));
                 assert_eq!(
                     plan.stats.unique_demand,
                     if feedback.is_empty() { 0 } else { 2 }
@@ -871,10 +1057,9 @@ mod tests {
     }
 
     #[test]
-    fn tail_coverage_preflight_matches_shared_resolver_for_small_geometries() {
+    fn all_small_complete_chains_reach_their_tail_including_one_texel_npot_pages() {
         // Cover both NPOT axes, non-square sources, multi-layer tails and page
-        // sizes including one. Metadata preflight must not reject compatible
-        // geometries merely because an axis or the page size is not POT.
+        // sizes including one. Every complete legal chain must be admitted.
         for page_size in 1..=4 {
             let config = NativeVtConfig {
                 page_size,
@@ -883,34 +1068,17 @@ mod tests {
             for width in 1..=9 {
                 for height in 1..=9 {
                     let snapshot = snapshot(10, width, height, 2, page_size, config.format);
-                    let coarsest = snapshot.descriptor().mip_count() - 1;
-                    let tail_table = GpuPageTable::from_bindings(&[
-                        (key(10, coarsest, 0, 0, 0), 0),
-                        (key(10, coarsest, 1, 0, 0), 1),
-                    ]);
-                    let fully_covered = snapshot
-                        .page_keys()
-                        .all(|page| tail_table.resolve(page, coarsest).is_some());
                     let mut sources = NativeVtSources::default();
                     sources.insert(image(10), snapshot).unwrap();
                     let references = BTreeMap::from([reference(10)]);
                     let plan = plan_residency(config, &sources, &references, &[]).unwrap();
                     assert_eq!(
-                        plan.stats.admitted_sources == 1,
-                        fully_covered,
+                        plan.stats.admitted_sources, 1,
                         "{width}x{height}, page_size={page_size}"
                     );
                     check(&plan, config, &sources);
-                    if fully_covered {
-                        assert!(plan.rejected_sources.is_empty());
-                        assert_eq!((plan.stats.tail_pages, plan.stats.detail_pages), (2, 0));
-                    } else {
-                        assert!(plan.residency.pages.is_empty());
-                        assert_eq!(
-                            plan.rejected_sources[0].reason,
-                            NativeVtPlanIssue::UnresolvableTail
-                        );
-                    }
+                    assert!(plan.rejected_sources.is_empty());
+                    assert_eq!((plan.stats.tail_pages, plan.stats.detail_pages), (2, 0));
                 }
             }
         }

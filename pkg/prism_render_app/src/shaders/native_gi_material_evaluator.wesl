@@ -33,7 +33,6 @@ import prism_render_material::shaders::material_virtual_texture::{
     material_vt_atlas_uv,
     material_vt_empty_resolution,
     material_vt_geometry_is_valid,
-    material_vt_page_request,
     material_vt_resolve,
     material_vt_sample_resolved,
     material_vt_slot_is_valid,
@@ -487,25 +486,14 @@ fn invalid_native_response() -> NativeResponse {
             material_vt_config.gutter_px,
         );
     } else if row.virtual_texture_id != NO_VIRTUAL_TEXTURE {
-        let request = material_vt_page_request(
-            row.virtual_texture_id,
-            row.virtual_texture_width,
-            row.virtual_texture_height,
-            row.virtual_texture_page_size,
-            uv,
-            0.0,
-        );
-        if !request.valid {
-            return out;
-        }
         resolution = material_vt_resolve(
             material_vt_config,
             row.virtual_texture_id,
             0u,
-            request.mip,
-            request.page_x,
-            request.page_y,
-            request.local_uv,
+            row.virtual_texture_width,
+            row.virtual_texture_height,
+            uv,
+            0.0,
         );
     } else {
         return out;

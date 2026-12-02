@@ -2188,6 +2188,25 @@ material **203/0**，RHI **99/0**，image **28/0**，PNG SDK **15/0**、导入�
 sampler、trilinear/anisotropic、透明/阴影、真实场景 GI 与 ray footprint、独立 PT、作者工具、
 跨设备和 P50/P95/P99 预算仍开放，不将所测矩阵扩张为完整材质系统完成。
 
+##### 17.7.18.1 NPOT 粗页回退与普通 VT 消费修正（2026-12-02）
+
+CPU 材质页查找与 Native/GI 共用 resolver 现在保留原始 UV 和源尺寸，每个候选 mip 使用
+该级实际 floor extent 重新计算页坐标与页内 UV。删除 shift-only helper/旧 resolver 参数，
+部分末页及 UV=1 保持真实边界；一次最多检查源的 32 级，不新增 GPU binding 或 pass。
+原有按二分父页计算的路径会在 NPOT 上命中相邻页或错置页内采样，即使该页已经驻留也会
+产生错误画面；不能以尾 mip 常色或页表命中来代替空间正确性。
+
+驻留规划使用 u64 的归一化区间比，为请求页的每个粗 mip 计算最多 2×2 个覆盖页，按完整
+覆盖组预算准入，并保留已准入祖先。删除 `UnresolvableTail` 限制，合法完整 NPOT 链在
+page_size=1 时也可发布尾组；单 key 的 unmet fallback 只报告能覆盖整个请求页的 resident
+粗页。页表/key ABI 不变，源尺寸不进入另一套缓存身份。普通 non-bindless
+`sample_texture_slot` 也已移除提前返回语义默认值的分支，source-backed VT 到达真实 resolver。
+
+新增默认主帧门禁读取普通 Unlit 彩图，以及六张奇数尺寸图片在 12 页预算下的两种层序、
+page_size=1/8。独立 source-mip bilinear oracle 比较完整 response/HDR/ID，并要求确实消费
+有空间变化且旧二分坐标会错置的粗 mip，维持 0.003/0.004 误差。实跑结果见核验报告
+§8.38.1；当前作者 sampler 仍未完整传入 VT，trilinear/anisotropic 仍是开发缺口。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

@@ -26,6 +26,10 @@ RHI/queue 追加辅助图，最多 4096 条记录、两个异步槽，下一 Pre
 `AdmissionFailed` 是不同阶段，均保留原生产契约。详见核验报告 §8.36–§8.38；不关闭全域/
 31-pass、全 schedule 生命周期、独立 PT、跨设备或性能预算。
 
+本轮 §8.38.1 修正共用 VT 空间 resolver 和完整覆盖组预算，不增加图 pass 或全屏附件。
+严格 Metal 主帧 **12/12** 含 ordinary VT 彩图与预算受限的 NPOT 回退；GI 分层 fixture
+**7/7**。这些仍是所测材质/图范围，不扩张为多域/全 schedule 或性能完成。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：`prism_render_graph` 的声明/compile/prepare/execute 以及 native RenderApp 的 graph record/submit/completion 和失败关闭语义有当前源码证据；Metal 非空场景 GBuffer 图合同与固定 composite readback 已通过，composite material group 已满足 Metal storage-buffer 限制。`passes_declared > 0` 只说明图被声明，不能替代真实非空 draw 的像素结果。

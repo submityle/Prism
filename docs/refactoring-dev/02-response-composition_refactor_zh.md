@@ -26,6 +26,10 @@ response MaskBlend 与层栈的完整组合、独立 PT 整图以及跨后端/
 完整 response/HDR/ID 图像维持 0.003/0.004 门限。详见核验报告 §8.36–§8.38；不扩大为完整
 semantic/sampler/材质矩阵、trilinear/anisotropic、透明/阴影、真实 GI 或独立 PT parity。
 
+本轮 §8.38.1 修正 NPOT 粗页空间采样及 ordinary non-bindless VT 提前回退，新增普通
+Unlit 彩图和 12 页预算下两层序/page_size=1/8 的逐像素门禁。严格 Metal 主帧 **12/12**、
+GI 分层 fixture **7/7**，仍维持 response 0.003/HDR 0.004 门限。完整 sampler/组合矩阵未闭合。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native response/composition 的 `ShadingPlan`、MaskBlend identity、output contract、lobe-budget ABI 和 composite pipeline 有源码/契约证据；非空场景 GBuffer 及 GBuffer → composite Metal readback 已通过。2026-11-12 严格 Metal 复验了固定单材质 `Unlit` 和 `Lit` 原生垂直切片：真实 mesh/material 经 identity、GBuffer、对应 response、composite 写入 HDR，其中 Lit 与 CPU lighting oracle 对拍；同日 lifecycle 用例确认 execution-table 冷启动和 resize completion admission fail-closed。composite group-2 绑定同代 canonical headers/parameters、texture rows、VT page/config 与 atlas/sampler，Surface encode 解析的纹理/VT 结果通过 GBuffer material planes 进入 composite，并受 Metal storage-buffer 限制约束。

@@ -31,7 +31,6 @@ import prism_render_material::shaders::material_virtual_texture::{
     material_vt_atlas_uv,
     material_vt_empty_resolution,
     material_vt_geometry_is_valid,
-    material_vt_page_request,
     material_vt_resolve,
     material_vt_sample_resolved,
     material_vt_slot_is_valid,
@@ -492,9 +491,7 @@ fn sample_layer_texture(record:PrismMaterialTexture,uv:vec2<f32>,lod:f32) -> Mat
             resolution.atlas_layer=record.index/(config.tiles_per_row*config.tiles_per_row);
             resolution.atlas_uv=material_vt_atlas_uv(source_uv,record.index,config.tile_extent_px,config.tiles_per_row,config.page_size,config.gutter_px);
         } else if record.virtual_texture_id!=0xffffffffu {
-            let request=material_vt_page_request(record.virtual_texture_id,record.virtual_texture_width,record.virtual_texture_height,config.page_size,uv,lod);
-            if !request.valid {return out;}
-            resolution=material_vt_resolve(config,record.virtual_texture_id,0u,request.mip,request.page_x,request.page_y,request.local_uv);
+            resolution=material_vt_resolve(config,record.virtual_texture_id,0u,record.virtual_texture_width,record.virtual_texture_height,uv,lod);
         } else {return out;}
         if !resolution.hit || !material_vt_slot_is_valid(resolution.slot,config) {return out;}
         out.value=material_vt_sample_resolved(material_vt_atlas,material_vt_sampler,resolution);
@@ -553,23 +550,6 @@ fn sample_texture_slot(
             );
             return material_vt_sample_resolved(material_vt_atlas, material_vt_sampler, portable);
         }
-        return material_default_texture_texel(record.semantic);
-    }
-    let request = material_vt_page_request(
-        record.virtual_texture_id,
-        record.virtual_texture_width,
-        record.virtual_texture_height,
-        record.virtual_texture_page_size,
-        uv,
-        lod,
-    );
-    if !request.valid {
-        @if(MATERIAL_BINDLESS) {
-            return sample_texture_slot_direct(record, uv, lod);
-        }
-        @if(!MATERIAL_BINDLESS) {
-            return material_default_texture_texel(record.semantic);
-        }
     }
     // One page table/configuration describes one atlas geometry. A row with a
     // different page size cannot be resolved safely and remains direct-bound.
@@ -586,10 +566,10 @@ fn sample_texture_slot(
         vt_config,
         record.virtual_texture_id,
         0u,
-        request.mip,
-        request.page_x,
-        request.page_y,
-        request.local_uv,
+        record.virtual_texture_width,
+        record.virtual_texture_height,
+        uv,
+        lod,
     );
     if !resolution.vt_enabled || !resolution.hit {
         @if(MATERIAL_BINDLESS) {

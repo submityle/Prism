@@ -2162,3 +2162,47 @@ app lib 首次普通编译因本机空间不足触发 LLVM I/O failure，没有�
 当前不关闭：完整多材质/semantic/sampler、trilinear/anisotropic、透明/阴影共享覆盖、真实 GI
 光照与 ray footprint/LOD、独立 PT 整图、作者工具、第二 backend/adapter 和性能预算。新增反馈
 辅助图遵守 runtime 原有 submission pacing；异步 readback 不声称消除正常图提交的 pacing 等待。
+
+### 8.38.1 NPOT 空间回退、预算覆盖组与普通材质消费（2026-12-02）
+
+本增量修复实际消费者，不能只算增加测试：
+
+- shared WESL resolver 的输入改为源尺寸、原始 UV 和 LOD，每个粗 mip 重新寻页，删除
+  `material_vt_shift_page` / `material_vt_coarse_page_uv` 及旧参数形式；Native 与 GI 调用同步。
+  末页 local UV 使用真实 texel 坐标减去页起点，不把部分末页拉伸到整个 tile。
+- CPU `VirtualTexture::lookup_pages` 同样逐 mip 精确 lookup，保留原始需求与真实 mip bias，
+  上界不超源 max mip；错父页即使已驻留也不能取用。原通用 `GpuPageTable::resolve` 仍是
+  key-only 二分树工具，材质 NPOT 消费者不再调用它作为归一化空间 resolver。
+- Native planner 用精确 u64 半开 UV 区间投影获得最多 2×2 覆盖页，粗到细整组准入，重复页
+  不重复计费，预算不足不发布半组。删除错误的 NPOT one-texel-page 拒绝；尾组、反馈优先、
+  层身份与不超预算契约保留。单 key fallback 不能把四页中的一个冒充整个请求页的覆盖。
+- ordinary non-bindless `sample_texture_slot` 原先在 portable marker 分支后直接返回语义
+  默认值，使 source-backed VT 路径不可达；现可消费真正 page table/atlas。保持无效、无源、
+  缺页的语义 fallback；分层显式输入的 invalid/fail-closed 责任不变。
+
+新硬件用例 `native_main_world_nonlayered_vt_samples_authored_color` 由 MaterialX image artifact、
+主世界 Image 与普通 Unlit 计划发布，在正常图中读取完整 response/HDR/ID，对照源 mip
+双线性和 CPU 颜色调制；没有注入 GBuffer、atlas 或反馈。
+`native_main_world_npot_budgeted_fallback_preserves_source_coordinates` 使用六张 21×13、13×37、
+37×21 图片，限制为 12 页，page_size=1/8、两种层序共四张 32×32 图像；要求实际细页不足、
+实际使用非 1×1 粗 mip，而且 oracle 覆盖旧二分方法会错置的地址，随后按实际驻留集合选择
+source mip 做逐像素对照。两项保持 response 0.003 / HDR 0.004 门限。patterned fixture
+显式使用 Linear min/mag、Nearest mipmap；不把默认 Nearest 作者策略误称为已正确执行。
+
+独立 offline target、关闭 incremental/debug、jobs 1 的实际结果：
+
+| 范围 | 结果 |
+|---|---|
+| `prism_render_material --all-targets` | **1090 passed / 0 failed**（lib 1001、integration 89） |
+| app lib `material::`，沿用 §8.38 的 app-package opt/codegen 配置 | **207 passed / 0 failed** |
+| 严格 Metal `native_nonempty_lifecycle_acceptance` | **12 passed / 0 failed / 0 ignored** |
+| 严格 Metal `lighting_trace_gpu::tests::directional_layered_tests` | **7 passed / 0 failed / 0 ignored** |
+
+最后一项验证共享 resolver 的 GI 调用及既有独立层参数/纹理/输入/混合 fixture 不回归，不宣称
+完成真实场景 GI 或 ray footprint。旧 Scene WESL link fixture 只迁移签名，未启动 Bevy/SceneRhi
+验收。没有新增 storage binding、GPU pass 或全屏附件；覆盖组计算不枚举整图，shader fallback
+最多 32 次精确 lookup。未签发毫秒、显存峰值或 P50/P95/P99 预算。
+
+明确仍缺的生产能力是作者 `Image::sampler()` 策略进入同代 VT shader 数据、nearest/linear
+min/mag/mipmap、LOD clamp、address modes 与 anisotropy 的一致消费。现有 CPU 过滤原语及
+bindless sampler handle 不能替代这条接线；固定线性 atlas 不等于完整 sampler 支持。

@@ -2,6 +2,11 @@ use prism_image::{ImageMipChain, MipGenerationSettings, TextureSemantic};
 use prism_render_architecture::texture_streaming::TexturePageKey;
 use std::collections::BTreeSet;
 
+mod fallback {
+    use super::*;
+    include!("native_bound_layer_fallback.rs");
+}
+
 fn patterned_image(row: usize, width: u32, height: u32, edited: bool) -> Image {
     let mut bytes = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
@@ -47,7 +52,11 @@ fn patterned_image(row: usize, width: u32, height: u32, edited: bool) -> Image {
     Image::from_mip_chain(
         &chain,
         rhi::TextureFormat::Rgba8Unorm,
-        rhi::SamplerDescriptor::default(),
+        rhi::SamplerDescriptor {
+            min_filter: rhi::FilterMode::Linear,
+            mag_filter: rhi::FilterMode::Linear,
+            ..Default::default()
+        },
     )
     .unwrap()
 }

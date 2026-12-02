@@ -25,15 +25,14 @@ fn shader_id(tag: u128) -> AssetId<Shader> {
 }
 
 const LINK_TEST_SOURCE: &str = r#"
-import prism_render_scene::shaders::material_virtual_texture::{
+import prism_render_material::shaders::material_virtual_texture::{
     MATERIAL_VT_MISS,
     MATERIAL_VT_NON_VIRTUAL_TEXTURE,
     MaterialVirtualTextureConfig,
     MaterialVirtualTextureResolution,
     material_vt_compare_words,
     material_vt_exact_slot,
-    material_vt_shift_page,
-    material_vt_coarse_page_uv,
+    material_vt_page_request,
     material_vt_atlas_uv,
     material_vt_empty_resolution,
     material_vt_resolve,
@@ -51,8 +50,7 @@ fn material_virtual_texture_link_test(@builtin(global_invocation_id) id: vec3<u3
 
     let order = material_vt_compare_words(3u, 0x01000200u, 0x00040005u, 3u, 0x01000200u, 0x00040006u);
     let slot = material_vt_exact_slot(0u, 3u, 0x01000200u, 0x00040005u);
-    let shifted = material_vt_shift_page(0xffffu, 16u);
-    let coarse_uv = material_vt_coarse_page_uv(3u, 2u, vec2<f32>(0.25, 0.75), 1u);
+    let request = material_vt_page_request(7u, 5u, 9u, 128u, vec2<f32>(0.5), 1.0);
     let atlas_uv = material_vt_atlas_uv(vec2<f32>(0.5, 0.5), 5u, 136u, 8u, 128u, 4u);
     let empty: MaterialVirtualTextureResolution = material_vt_empty_resolution(false);
 
@@ -67,24 +65,24 @@ fn material_virtual_texture_link_test(@builtin(global_invocation_id) id: vec3<u3
     config.coarsest_mip = 8u;
     let disabled = material_vt_resolve(
         config, MATERIAL_VT_NON_VIRTUAL_TEXTURE,
-        0u, 0u, 0u, 0u, vec2<f32>(0.5, 0.5),
+        0u, 256u, 256u, vec2<f32>(0.5), 0.0,
     );
     config.enabled = 1u;
     config.entry_count = 1u;
     let non_vt = material_vt_resolve(
         config, MATERIAL_VT_NON_VIRTUAL_TEXTURE,
-        0u, 0u, 0u, 0u, vec2<f32>(0.5, 0.5),
+        0u, 256u, 256u, vec2<f32>(0.5), 0.0,
     );
     let miss = material_vt_resolve(
         config, 7u,
-        0u, 0u, 0u, 0u, vec2<f32>(0.5, 0.5),
+        0u, 256u, 256u, vec2<f32>(0.5), 0.0,
     );
 
     link_output[0] = vec4<u32>(
-        bitcast<u32>(f32(order)), slot, shifted, MATERIAL_VT_MISS,
+        bitcast<u32>(f32(order)), slot, request.mip, MATERIAL_VT_MISS,
     );
     link_output[1] = vec4<u32>(
-        bitcast<u32>(coarse_uv.x), bitcast<u32>(coarse_uv.y),
+        bitcast<u32>(request.local_uv.x), bitcast<u32>(request.local_uv.y),
         bitcast<u32>(atlas_uv.x), bitcast<u32>(atlas_uv.y),
     );
     link_output[2] = vec4<u32>(
@@ -103,7 +101,7 @@ fn material_virtual_texture_link_test(@builtin(global_invocation_id) id: vec3<u3
 "#;
 
 /// Links a real compute entry point that references the page-table search,
-/// coarse fallback UV, atlas gutter mapping, and disabled/miss result paths.
+/// NPOT page requests, atlas gutter mapping, and disabled/miss result paths.
 #[test]
 fn material_virtual_texture_wesl_compiles_and_links_every_helper() {
     let mut cache = ShaderCache::new((), load_source);
@@ -112,8 +110,8 @@ fn material_virtual_texture_wesl_compiles_and_links_every_helper() {
     cache.set_shader(
         module,
         Shader::from_wesl(
-            include_str!("../src/shaders/material_virtual_texture.wesl"),
-            "embedded://prism_render_scene/shaders/material_virtual_texture.wesl",
+            prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_virtual_texture.wesl",
         ),
     );
 

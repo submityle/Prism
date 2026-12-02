@@ -27,6 +27,10 @@ GPU batch/bind groups，跨 resize 保留该 executable；OCIO 的 target cache 
 不把它误报为材质程序变体。mip artifact schema 3 与 PNG importer/settings 4 使错误的
 旧 ceil-mip 缓存失效。详见核验报告 §8.36–§8.38；完整 driver binary、跨设备与预算仍开放。
 
+本轮 §8.38.1 删除旧 shift-only VT resolver API，Native/GI 共用以原始 UV/源尺寸寻页的
+入口，无新增 binding/pass。严格 Metal 主帧 **12/12**、GI 分层 fixture **7/7**；普通材质
+source-backed VT 不再提前返回默认值。该修正不替代完整 sampler 或 driver binary 验收。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native package identity、permutation/descriptor 校验、PSO/cache key、queue/lifecycle 契约以及 Rust/WESL ABI 检查已有源码和局部测试证据；Metal 非空场景 surface encode/GBuffer、固定 Unlit composite readback 和固定单材质 Lit response/composite parity 均已通过，composite ABI 已收敛到 Metal 可用的 storage-buffer 预算。它们证明身份和局部 command path 的约束，不证明整个 shader package 已产生正确画面。

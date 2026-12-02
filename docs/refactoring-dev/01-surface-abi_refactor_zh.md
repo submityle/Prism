@@ -27,6 +27,10 @@ normal，删除旧 ABI1 读取。Native VT feedback 读取 canonical 参数 span
 材质 all-targets **1082/0**；新增 NPOT/mip、热替换和 completion 证据见核验报告 §8.38。
 完整 semantic/sampler/材质矩阵、真实 GI/ray footprint、多设备和预算仍未完成。
 
+本轮 §8.38.1 保持 header/texture-row ABI 和现有绑定，resolver 改用源尺寸、原始 UV 与
+LOD，逐实际 floor mip 重算坐标并删除旧 shift-only helper。严格 Metal 主帧 **12/12**、
+材质 all-targets **1090/0**；完整 sampler 策略数据尚未进入 VT shader，不能计为 ABI 全覆盖。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已完成的范围**：`surface.toml` → Rust/WESL codegen、Surface mirror、header dense execution binding、lobe/slot/word 校验和 native lobe-budget 32-byte uniform ABI 有当前源码与定向契约证据。当前 Native composite 的 group 2 已接入同代 canonical headers/parameters、texture rows、VT page/config/atlas/sampler；bindless 变体还接入 direct texture/sampler arrays 与 generation table。Surface encode 仍写 compact sampled planes，composite 在 shade time 重新 fold 完整 `SampledMaterial`，避免字段截断；这有 CPU/source contract 证据，但不等于完整主帧 GPU parity。

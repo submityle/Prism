@@ -32,6 +32,11 @@ Native/GI 已静态降低方向性光学层栈，并消费每层运行时 OpenPB
 trilinear/anisotropic、完整 semantic/材质矩阵、透明/阴影、真实 GI/ray footprint、独立 PT、
 作者工具、多后端和 P50/P95/P99 仍开放。当前权威详见材质核验报告 §8.36–§8.38。
 
+本轮 §8.38.1 已修正 NPOT 粗 mip 的页选择/页内 UV、完整覆盖组预算及普通 non-bindless
+材质的 source-backed VT 消费。page_size=1 的完整 NPOT 链不再被错误拒绝。严格 Metal
+默认主帧 **12/12，零跳过**，材质 all-targets **1090/0**、app material **207/0**，既有 GI
+分层 fixture **7/7**。作者 sampler 策略向 VT 的同代发布及完整过滤/寻址仍是实际开发缺口。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 本篇的“已完成”只指当前 checkout 中有源码和相匹配的 native Prism 证据；契约、CPU 单测、null backend、Bevy/SceneRhi 历史记录不能升级为 native 全帧完成。

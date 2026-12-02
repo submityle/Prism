@@ -19,7 +19,6 @@
 
 const MATERIAL_VT_ENTRY_WORDS: u32 = 4u;
 const MATERIAL_VT_MISS: u32 = 0xffffffffu;
-const MATERIAL_VT_MAX_KEY_MIP: u32 = 255u;
 const MATERIAL_VT_MAX_KEY_COORD: u32 = 65535u;
 const MATERIAL_VT_MAX_KEY_LAYER: u32 = 65535u;
 const MATERIAL_VT_NON_VIRTUAL_TEXTURE: u32 = 0xffffffffu;
@@ -122,11 +121,6 @@ fn material_vt_exact_slot(
     return MATERIAL_VT_MISS;
 }
 
-fn material_vt_shift_page(value: u32, delta: u32) -> u32 {
-    if delta >= 16u { return 0u; }
-    return value >> delta;
-}
-
 fn material_vt_mip_extent(value: u32, mip: u32) -> u32 {
     if mip >= 32u { return 1u; }
     return max(value >> mip, 1u);
@@ -178,12 +172,9 @@ fn material_vt_page_request(
     let page_position = texel / f32(page_size);
     let page_x = min(u32(floor(page_position.x)), pages_x - 1u);
     let page_y = min(u32(floor(page_position.y)), pages_y - 1u);
-    var local_uv = fract(page_position);
-    // UV == 1 is the outer image edge, not the start of a phantom page. Keep
-    // that edge on the final page's far boundary so populated gutters filter
-    // consistently with the direct clamp-to-edge fallback.
-    if safe_uv.x >= 1.0 { local_uv.x = 1.0; }
-    if safe_uv.y >= 1.0 { local_uv.y = 1.0; }
+    // The final page can be partial. Preserve the real image boundary within
+    // that tile instead of stretching it to page_size (including UV == 1).
+    let local_uv = page_position - vec2<f32>(f32(page_x), f32(page_y));
 
     out.valid = true;
     out.mip = mip;
@@ -191,33 +182,6 @@ fn material_vt_page_request(
     out.page_y = page_y;
     out.local_uv = local_uv;
     return out;
-}
-
-// A fine page's sub-page position within the coarser page that covers it.
-// Page coordinates are u16 in GpuPageTable; deltas >= 16 collapse the page
-// grid coordinate to zero, matching the CPU and page_resolve.wgsl contracts.
-fn material_vt_coarse_page_uv(
-    page_x: u32,
-    page_y: u32,
-    local_uv: vec2<f32>,
-    mip_delta: u32,
-) -> vec2<f32> {
-    let safe_local = clamp(local_uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    var sub_page = vec2<u32>(page_x, page_y);
-    if mip_delta >= 16u {
-        // Page coordinates are u16, so every coordinate is within the first
-        // 65536-way subdivision of a mip-16-or-coarser parent page.
-        sub_page = sub_page & vec2<u32>(MATERIAL_VT_MAX_KEY_COORD);
-    } else {
-        let mask = (1u << mip_delta) - 1u;
-        sub_page = sub_page & vec2<u32>(mask, mask);
-    }
-    let scale = exp2(-f32(mip_delta));
-    return clamp(
-        (vec2<f32>(sub_page) + safe_local) * scale,
-        vec2<f32>(0.0),
-        vec2<f32>(1.0),
-    );
 }
 
 // Map page-local [0,1] coordinates to the normalized full-atlas UV. Tile
@@ -307,45 +271,44 @@ fn material_vt_slot_is_valid(slot: u32, config: MaterialVirtualTextureConfig) ->
 
 // Resolve a material page to an exact resident tile or the nearest available
 // coarser covering tile. The page table is the production binding above; the
-// config and request remain explicit values so the sampling consumer controls
-// its fallback policy.
-// Inputs use the packed page-table key's representable ranges (u8 mip/u16
-// layer/u16 page coordinates). Non-VT and disabled requests return inactive;
+// original source geometry and UV remain explicit. NPOT mip sizes are not
+// exactly half their parents: every candidate must reconstruct its own key and
+// local UV, rather than shifting a fine page and scaling its local position.
+// Non-VT and disabled requests return inactive;
 // invalid config, key, atlas slot, or an exhausted fallback walk returns an
 // enabled miss with hit=false.
 fn material_vt_resolve(
     config: MaterialVirtualTextureConfig,
     texture_id: u32,
     texture_layer: u32,
-    requested_mip: u32,
-    requested_page_x: u32,
-    requested_page_y: u32,
-    local_uv: vec2<f32>,
+    texture_width: u32,
+    texture_height: u32,
+    uv: vec2<f32>,
+    lod: f32,
 ) -> MaterialVirtualTextureResolution {
     if config.enabled == 0u || texture_id == MATERIAL_VT_NON_VIRTUAL_TEXTURE {
         return material_vt_empty_resolution(false);
     }
 
     var miss = material_vt_empty_resolution(true);
-    if requested_mip > MATERIAL_VT_MAX_KEY_MIP
-        || texture_layer > MATERIAL_VT_MAX_KEY_LAYER
-        || requested_page_x > MATERIAL_VT_MAX_KEY_COORD
-        || requested_page_y > MATERIAL_VT_MAX_KEY_COORD
+    if texture_layer > MATERIAL_VT_MAX_KEY_LAYER
         || config.entry_count == 0u
         || !material_vt_geometry_is_valid(config)
     {
         return miss;
     }
 
+    let first = material_vt_page_request(
+        texture_id, texture_width, texture_height, config.page_size, uv, lod,
+    );
+    if !first.valid { return miss; }
     let per_layer = config.tiles_per_row * config.tiles_per_row;
-    let last_mip = min(max(config.coarsest_mip, requested_mip), MATERIAL_VT_MAX_KEY_MIP);
-    var mip = requested_mip;
+    let max_mip = firstLeadingBit(max(texture_width, texture_height));
+    let last_mip = min(max(config.coarsest_mip, first.mip), max_mip);
+    var request = first;
     loop {
-        let delta = mip - requested_mip;
-        let page_x = material_vt_shift_page(requested_page_x, delta);
-        let page_y = material_vt_shift_page(requested_page_y, delta);
-        let key1 = (mip << 24u) | (texture_layer << 8u);
-        let key2 = (page_x << 16u) | page_y;
+        let key1 = (request.mip << 24u) | (texture_layer << 8u);
+        let key2 = (request.page_x << 16u) | request.page_y;
         let slot = material_vt_exact_slot(
             config.entry_count,
             texture_id,
@@ -357,21 +320,15 @@ fn material_vt_resolve(
                 return miss;
             }
             let atlas_layer = slot / per_layer;
-            let resolved_local_uv = material_vt_coarse_page_uv(
-                requested_page_x,
-                requested_page_y,
-                local_uv,
-                delta,
-            );
             var out: MaterialVirtualTextureResolution;
             out.vt_enabled = true;
             out.hit = true;
             out.slot = slot;
-            out.resolved_mip = mip;
+            out.resolved_mip = request.mip;
             out.atlas_layer = atlas_layer;
-            out.page_local_uv = resolved_local_uv;
+            out.page_local_uv = request.local_uv;
             out.atlas_uv = material_vt_atlas_uv(
-                resolved_local_uv,
+                request.local_uv,
                 slot,
                 config.tile_extent_px,
                 config.tiles_per_row,
@@ -380,8 +337,11 @@ fn material_vt_resolve(
             );
             return out;
         }
-        if mip == last_mip { break; }
-        mip = mip + 1u;
+        if request.mip == last_mip { break; }
+        request = material_vt_page_request(
+            texture_id, texture_width, texture_height, config.page_size, uv, f32(request.mip + 1u),
+        );
+        if !request.valid { return miss; }
     }
     return miss;
 }
