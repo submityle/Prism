@@ -4,7 +4,19 @@
 
 > **2026-11-09 目标边界（当前权威）**：本系列的目标实现与验收只走 Prism 原生 prism_render_app、Prism RHI 和 prism_render_graph/RenderGraph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 均为历史记录或排除项，不是当前实现前提，也不构成当前验收证据。下文保留这些名称时，仅表示历史证据、对照或明确排除的路线；原生全帧证据必须来自同一 Prism RHI 设备与原生 RenderGraph 的真实调用链。
 
-## 当前审计结论（2026-11-12，native Prism）
+## 2026-12-02 材质分层增量
+
+Native/GI 已静态降低方向性光学层栈，并消费每层运行时 OpenPBR 参数、纹理/normal map/VT
+和 v3 scalar/coverage/interface/medium 输入；实例事务及精确 owner/字段 target 校验已有实现。
+本轮严格物理 Metal 方向性筛选 **9/9**，材质 all-targets **1071/0**，作者层 **100/0**，CPU
+分层相关筛选 **20/0**。Native 是 seeded GBuffer consumer，GI 使用单位探针光；bindless
+专用绑定门禁在当前适配器因缺少能力失败，不能把上述结果算作 bindless 或完整 L0–L3 完成。
+
+完整资产主帧分层、透明/阴影覆盖、真实 GI、runtime ParameterBlend、独立 PT 整图、作者
+工具、跨 backend/adapter 与性能预算仍开放。逐项证据见
+`docs/prism_material_pipeline_refactor_verification_zh.md` §8.33；下文带旧日期的审计保留其历史范围。
+
+## 历史审计结论（2026-11-12，native Prism）
 
 本篇的“已完成”只指当前 checkout 中有源码和相匹配的 native Prism 证据；契约、CPU 单测、null backend、Bevy/SceneRhi 历史记录不能升级为 native 全帧完成。
 

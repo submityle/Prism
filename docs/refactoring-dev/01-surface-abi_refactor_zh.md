@@ -2,7 +2,19 @@
 
 > **2026-11-09 目标边界（当前权威）**：Surface ABI 的目标消费者是 Prism 原生 prism_render_app、Prism RHI 与 prism_render_graph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 只作为历史/排除项保留；它们不作为 ABI 实现、资源提供者或验收前提。当前未完成项必须按原生提取、绑定、RenderGraph 编译/录制/提交和 GPU 证据重新列出。
 
-## 当前审计结论（2026-11-12，native Prism）
+## 2026-12-02 光学参数 span 当前版本
+
+Surface schema 的材质 ABI 为 **9**；31-word header 追加 optical offset/word-count，原 surface
+span 长度不变。独立方向性参数块当前为 **v3**：12-word owner/layout header、各 terminal 的
+固定字段与纹理分区，再追加每个 scalar/coverage/interface/medium 源的四 word 输入。
+项目未发布，旧 ABI8 decoder 与旧参数块版本均不保留。
+
+CPU owner admission 核对 authored 图及节点 ID 顺序；GPU 检查 layout、span、surface/texture
+offset、generation/revision、类型范围、有限性与 padding。动态输入不新增 storage binding。
+材质 all-targets **1071/0** 含 header/geometry mirrors；严格 Metal 方向性 Native/GI **9/9**
+仅覆盖该局部消费矩阵。完整主帧、多设备及预算仍开放，详见材质核验报告 §8.33。
+
+## 历史审计结论（2026-11-12，native Prism）
 
 **已完成的范围**：`surface.toml` → Rust/WESL codegen、Surface mirror、header dense execution binding、lobe/slot/word 校验和 native lobe-budget 32-byte uniform ABI 有当前源码与定向契约证据。当前 Native composite 的 group 2 已接入同代 canonical headers/parameters、texture rows、VT page/config/atlas/sampler；bindless 变体还接入 direct texture/sampler arrays 与 generation table。Surface encode 仍写 compact sampled planes，composite 在 shade time 重新 fold 完整 `SampledMaterial`，避免字段截断；这有 CPU/source contract 证据，但不等于完整主帧 GPU parity。
 

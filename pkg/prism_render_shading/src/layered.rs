@@ -8,7 +8,10 @@
 
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::cell::RefCell;
-use prism_render_material::{ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram};
+use prism_render_material::{
+    directional_parameters::{DirectionalInputValue, DirectionalParameterBlock},
+    ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram,
+};
 
 use crate::{
     lighting::evaluate_principled_direct_channels_with_budget,
@@ -77,6 +80,7 @@ pub enum LayeredEvaluationError {
     InvalidResult,
     SampleBudgetExceeded,
     WorkspaceMismatch,
+    InputLayoutMismatch,
     NotPrepared,
 }
 
@@ -99,10 +103,12 @@ enum Op {
         a: usize,
         b: usize,
         weight: f32,
+        weight_slot: usize,
     },
     Coverage {
         input: usize,
         mask: f32,
+        mask_slot: usize,
     },
     Layer {
         top: usize,
@@ -110,6 +116,8 @@ enum Op {
         eta: f32,
         absorption: [f32; 3],
         thickness: f32,
+        interface_slot: usize,
+        medium_slot: usize,
     },
 }
 
@@ -119,6 +127,7 @@ enum Op {
 pub struct CompiledLayeredResponse {
     program: OpticalProgram,
     ops: Arc<[Op]>,
+    input_nodes: Arc<[OpticalNodeId]>,
     root: usize,
 }
 
@@ -145,6 +154,8 @@ struct Value {
 /// construction. Workers own distinct workspaces; there is no shared mutex.
 pub struct LayeredWorkspace {
     layout: Arc<[Op]>,
+    // Per-point coefficients, resolved once during prepare rather than per light.
+    ops: Vec<Op>,
     terminals: Vec<Option<PreparedTerminal>>,
     values: Vec<Value>,
     view: [f32; 3],
@@ -157,6 +168,28 @@ impl CompiledLayeredResponse {
         let mut indices = BTreeMap::new();
         let mut ops = Vec::new();
         let nodes: BTreeMap<_, _> = program.nodes().iter().map(|n| (n.id, &n.op)).collect();
+        // Match the parameter layout's source order, including shared sources.
+        // Only compilation resolves node ids; preparation uses these dense slots.
+        let mut input_nodes = Vec::new();
+        let mut input_indices = BTreeMap::new();
+        for node in program.nodes() {
+            if matches!(
+                node.op,
+                OpticalOp::ScalarConstant { .. }
+                    | OpticalOp::CoverageConstant { .. }
+                    | OpticalOp::Interface { .. }
+                    | OpticalOp::Medium { .. }
+            ) {
+                input_indices.insert(node.id, input_nodes.len());
+                input_nodes.push(node.id);
+            }
+        }
+        let input_slot = |id| {
+            input_indices
+                .get(&id)
+                .copied()
+                .ok_or(LayeredEvaluationError::MissingDependency(id))
+        };
         for node in program.nodes() {
             let index = |id| {
                 indices
@@ -184,10 +217,12 @@ impl CompiledLayeredResponse {
                     a: index(a)?,
                     b: index(b)?,
                     weight: scalar(weight)?,
+                    weight_slot: input_slot(weight)?,
                 },
                 OpticalOp::Coverage { surface, mask } => Op::Coverage {
                     input: index(surface)?,
                     mask: scalar(mask)?,
+                    mask_slot: input_slot(mask)?,
                 },
                 OpticalOp::Layer {
                     top,
@@ -217,6 +252,8 @@ impl CompiledLayeredResponse {
                         eta,
                         absorption: *absorption,
                         thickness: *thickness,
+                        interface_slot: input_slot(interface)?,
+                        medium_slot: input_slot(medium)?,
                     }
                 }
                 _ => continue,
@@ -231,6 +268,7 @@ impl CompiledLayeredResponse {
         Ok(Self {
             program,
             ops: ops.into(),
+            input_nodes: input_nodes.into(),
             root,
         })
     }
@@ -242,6 +280,7 @@ impl CompiledLayeredResponse {
     pub fn workspace(&self) -> LayeredWorkspace {
         LayeredWorkspace {
             layout: self.ops.clone(),
+            ops: self.ops.to_vec(),
             terminals: vec![None; self.ops.len()],
             values: vec![Value::default(); self.ops.len()],
             view: [0.0; 3],
@@ -252,15 +291,55 @@ impl CompiledLayeredResponse {
 
     /// All sampling must succeed before the workspace becomes executable.
     /// A failed update invalidates the previous point rather than reusing it.
+    /// This static path restores authored optical defaults after runtime use.
     pub fn prepare<P: LayeredSurfaceProvider + ?Sized>(
         &self,
         workspace: &mut LayeredWorkspace,
         provider: &P,
         context: &LayeredShadingContext,
     ) -> Result<(), LayeredEvaluationError> {
+        self.prepare_inner(workspace, provider, context, None)
+    }
+
+    /// Snapshot runtime scalar, coverage, interface and medium inputs into an
+    /// existing workspace. Terminals still come from the sampling provider.
+    /// The block must belong to this exact authored program, even if another
+    /// program has the same executable layout hash. Failure clears preparation.
+    /// No block is retained: edits take effect on the next preparation only.
+    pub fn prepare_with_inputs<P: LayeredSurfaceProvider + ?Sized>(
+        &self,
+        workspace: &mut LayeredWorkspace,
+        provider: &P,
+        context: &LayeredShadingContext,
+        inputs: &DirectionalParameterBlock,
+    ) -> Result<(), LayeredEvaluationError> {
+        self.prepare_inner(workspace, provider, context, Some(inputs))
+    }
+
+    fn prepare_inner<P: LayeredSurfaceProvider + ?Sized>(
+        &self,
+        workspace: &mut LayeredWorkspace,
+        provider: &P,
+        context: &LayeredShadingContext,
+        inputs: Option<&DirectionalParameterBlock>,
+    ) -> Result<(), LayeredEvaluationError> {
         workspace.prepared = false;
         if !Arc::ptr_eq(&workspace.layout, &self.ops) {
             return Err(LayeredEvaluationError::WorkspaceMismatch);
+        }
+        if let Some(inputs) = inputs {
+            if !inputs.layout().matches(&self.program)
+                || inputs.inputs().len() != self.input_nodes.len()
+                || inputs.layout().inputs().len() != self.input_nodes.len()
+                || inputs
+                    .layout()
+                    .inputs()
+                    .iter()
+                    .zip(self.input_nodes.iter())
+                    .any(|(slot, node)| slot.node != *node)
+            {
+                return Err(LayeredEvaluationError::InputLayoutMismatch);
+            }
         }
         if !finite3(context.position)
             || !finite3(context.frame.view)
@@ -276,6 +355,59 @@ impl CompiledLayeredResponse {
                 .is_some_and(|a| !a.is_finite() || a < 0.0)
         {
             return Err(LayeredEvaluationError::InvalidContext);
+        }
+        workspace.ops.copy_from_slice(&self.ops);
+        if let Some(inputs) = inputs {
+            // The block's setters already admit the physical ranges. Check the
+            // expected source types here before making the workspace executable.
+            let inputs = inputs.inputs();
+            for op in &mut workspace.ops {
+                match op {
+                    Op::Mix {
+                        weight,
+                        weight_slot,
+                        ..
+                    } => {
+                        let DirectionalInputValue::Scalar(value) = inputs[*weight_slot] else {
+                            return Err(LayeredEvaluationError::InputLayoutMismatch);
+                        };
+                        *weight = value;
+                    }
+                    Op::Coverage {
+                        mask, mask_slot, ..
+                    } => {
+                        let DirectionalInputValue::Coverage(value) = inputs[*mask_slot] else {
+                            return Err(LayeredEvaluationError::InputLayoutMismatch);
+                        };
+                        *mask = value;
+                    }
+                    Op::Layer {
+                        eta,
+                        absorption,
+                        thickness,
+                        interface_slot,
+                        medium_slot,
+                        ..
+                    } => {
+                        let DirectionalInputValue::Interface { eta_a, eta_b } =
+                            inputs[*interface_slot]
+                        else {
+                            return Err(LayeredEvaluationError::InputLayoutMismatch);
+                        };
+                        let DirectionalInputValue::Medium {
+                            absorption: value,
+                            thickness: depth,
+                        } = inputs[*medium_slot]
+                        else {
+                            return Err(LayeredEvaluationError::InputLayoutMismatch);
+                        };
+                        *eta = eta_b / eta_a;
+                        *absorption = value;
+                        *thickness = depth;
+                    }
+                    _ => {}
+                }
+            }
         }
         workspace.view = normalize_or(context.frame.view, [0.0; 3]);
         workspace.geometry_normal = normalize_or(context.geometry_normal, [0.0; 3]);
@@ -410,7 +542,7 @@ impl CompiledLayeredResponse {
         light: Option<DirectLightSample>,
         budget: &LobeSampleBudget,
     ) -> Result<(), LayeredEvaluationError> {
-        for (index, op) in self.ops.iter().enumerate() {
+        for (index, op) in workspace.ops.iter().enumerate() {
             let value = match *op {
                 Op::Terminal { .. } | Op::Parameters(_) => {
                     let prepared =
@@ -444,7 +576,7 @@ impl CompiledLayeredResponse {
                     }
                     value
                 }
-                Op::Mix { a, b, weight } => {
+                Op::Mix { a, b, weight, .. } => {
                     let a = workspace.values[a];
                     let b = workspace.values[b];
                     Value {
@@ -466,7 +598,7 @@ impl CompiledLayeredResponse {
                         coverage: a.coverage * (1.0 - weight) + b.coverage * weight,
                     }
                 }
-                Op::Coverage { input, mask } => Value {
+                Op::Coverage { input, mask, .. } => Value {
                     coverage: workspace.values[input].coverage * mask,
                     ..workspace.values[input]
                 },
@@ -476,6 +608,7 @@ impl CompiledLayeredResponse {
                     eta,
                     absorption,
                     thickness,
+                    ..
                 } => {
                     let top = workspace.values[top];
                     let bottom = workspace.values[bottom];

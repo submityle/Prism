@@ -45,6 +45,262 @@ fn layered_store() -> MaterialInstanceStore {
     store
 }
 
+fn controlled_descriptor() -> MaterialDefinitionDescriptor {
+    let mut d = layered_descriptor();
+    let mut b = crate::OpticalGraphBuilder::new();
+    let a = b
+        .surface_with_content_hash(ClosureSchemaId::new(7), 1)
+        .unwrap();
+    let z = b
+        .surface_with_content_hash(ClosureSchemaId::new(7), 2)
+        .unwrap();
+    let interface = b.interface(1.0, 1.5).unwrap();
+    let medium = b.medium([0.1; 3], 0.5).unwrap();
+    let layer = b.layer(a, z, interface, medium).unwrap();
+    let weight = b.scalar(0.25).unwrap();
+    let mix = b.mix(layer, z, weight).unwrap();
+    let mask = b.coverage_mask(0.8).unwrap();
+    let root = b.coverage(mix, mask).unwrap();
+    let program = b.finish(root, Default::default()).unwrap();
+    d.graph.optical_graph =
+        Some(OpticalGraph::new(program.nodes().to_vec(), program.root()).unwrap());
+    d.template.optical_program = d.graph.normalize().unwrap().optical_program;
+    let layout = Arc::new(
+        DirectionalParameterLayout::compile(d.template.optical_program.as_ref().unwrap()).unwrap(),
+    );
+    let terminal = DirectionalOpticalTerminal::new(Default::default(), [0.7; 3]).unwrap();
+    let terminals = vec![terminal; layout.slots().len()];
+    d.template.optical_parameters =
+        Some(DirectionalParameterBlock::new(layout, terminals).unwrap());
+    d.override_schema = InstanceOverrideSchema::from_surface(&d.template, &[]).unwrap();
+    d
+}
+
+#[test]
+fn optical_source_overrides_publish_together_without_changing_the_program() {
+    use crate::directional_parameters::DirectionalInputValue as Input;
+    let descriptor = controlled_descriptor();
+    let inputs = descriptor
+        .template
+        .optical_parameters
+        .as_ref()
+        .unwrap()
+        .layout()
+        .inputs()
+        .to_vec();
+    let mut overrides = vec![];
+    for slot in &inputs {
+        let prefix = alloc::format!("optical:{}:", slot.node.get());
+        match slot.default {
+            Input::Scalar(_) | Input::Coverage(_) => {
+                overrides.push(scalar(&(prefix + "value"), 0.4))
+            }
+            Input::Interface { .. } => {
+                // Individually this eta_a would make the old eta_b ratio
+                // overflow. Validate the final pair, independent of field order.
+                overrides.push(scalar(&(prefix.clone() + "eta_a"), f32::MIN_POSITIVE));
+                overrides.push(scalar(&(prefix + "eta_b"), f32::MIN_POSITIVE));
+            }
+            Input::Medium { .. } => {
+                let field = descriptor
+                    .override_schema
+                    .field(&(prefix.clone() + "absorption"))
+                    .unwrap();
+                assert_eq!(field.metadata.unit, InstanceUnit::InverseSceneLength);
+                overrides.push(InstanceOverride {
+                    field: prefix.clone() + "absorption",
+                    value: Some(InstanceOverrideValue::Vector([0.3, 0.4, 0.5, 0.0])),
+                });
+                overrides.push(scalar(&(prefix + "thickness"), 1.2));
+            }
+        }
+    }
+    let mut store = MaterialInstanceStore::new(context()).unwrap();
+    store
+        .publish_definition(MaterialDefinition::new(descriptor).unwrap())
+        .unwrap();
+    let initial = store
+        .prepare(&[request(1, 1, vec![])], &Resolver::default())
+        .unwrap();
+    let before = store.commit(initial).unwrap().published[0].clone();
+    let batch = store
+        .prepare(&[request(1, 2, overrides.clone())], &Resolver::default())
+        .unwrap();
+    assert!(batch.rejected().is_empty(), "{:?}", batch.rejected());
+    let after = store.commit(batch).unwrap().published[0].clone();
+    assert_eq!(
+        before.definition().program_key(),
+        after.definition().program_key()
+    );
+    assert_ne!(before.content_hash(), after.content_hash());
+    let values = after.record().optical_parameters.as_ref().unwrap().inputs();
+    assert!(values.contains(&Input::Interface {
+        eta_a: f32::MIN_POSITIVE,
+        eta_b: f32::MIN_POSITIVE
+    }));
+    assert!(values.contains(&Input::Medium {
+        absorption: [0.3, 0.4, 0.5],
+        thickness: 1.2
+    }));
+    let resets = overrides
+        .into_iter()
+        .map(|value| InstanceOverride {
+            field: value.field,
+            value: None,
+        })
+        .collect();
+    let batch = store
+        .prepare(&[request(1, 3, resets)], &Resolver::default())
+        .unwrap();
+    let reset = store.commit(batch).unwrap().published[0].clone();
+    assert_eq!(reset.content_hash(), before.content_hash());
+    assert_eq!(
+        reset.record().optical_parameters,
+        before.record().optical_parameters
+    );
+}
+
+#[test]
+fn invalid_optical_source_pairs_preserve_the_published_instance() {
+    use crate::directional_parameters::DirectionalInputValue as Input;
+    let descriptor = controlled_descriptor();
+    let interface = descriptor
+        .template
+        .optical_parameters
+        .as_ref()
+        .unwrap()
+        .layout()
+        .inputs()
+        .iter()
+        .find(|slot| matches!(slot.default, Input::Interface { .. }))
+        .unwrap()
+        .node;
+    let mut store = MaterialInstanceStore::new(context()).unwrap();
+    store
+        .publish_definition(MaterialDefinition::new(descriptor).unwrap())
+        .unwrap();
+    let batch = store
+        .prepare(&[request(1, 1, vec![])], &Resolver::default())
+        .unwrap();
+    let before = store.commit(batch).unwrap().published[0].clone();
+    let batch = store
+        .prepare(
+            &[
+                request(
+                    1,
+                    2,
+                    vec![scalar(
+                        &alloc::format!("optical:{}:eta_a", interface.get()),
+                        f32::MAX,
+                    )],
+                ),
+                request(2, 1, vec![]),
+            ],
+            &Resolver::default(),
+        )
+        .unwrap();
+    assert_eq!(batch.accepted().len(), 1);
+    assert_eq!(batch.rejected().len(), 1);
+    assert!(matches!(
+        batch.rejected()[0].reason,
+        InstanceValidationError::Optical(_)
+    ));
+    store.commit(batch).unwrap();
+    assert!(Arc::ptr_eq(
+        store.snapshot(before.record().handle).unwrap(),
+        &before
+    ));
+}
+
+#[test]
+fn definition_rejects_override_targets_from_another_node_order() {
+    let mut descriptor = controlled_descriptor();
+    let inputs = descriptor
+        .template
+        .optical_parameters
+        .as_ref()
+        .unwrap()
+        .layout()
+        .inputs();
+    let (index, slot) = inputs
+        .iter()
+        .enumerate()
+        .find(|(_, slot)| {
+            matches!(
+                slot.default,
+                crate::directional_parameters::DirectionalInputValue::Scalar(_)
+            )
+        })
+        .unwrap();
+    let name = alloc::format!("optical:{}:value", slot.node.get());
+    // Preserve the public name, metadata and default but use a stale target.
+    descriptor
+        .override_schema
+        .fields
+        .get_mut(&name)
+        .unwrap()
+        .target =
+        crate::instance::schema::OverrideTarget::OpticalInput((index + 1) % inputs.len(), 0);
+    assert!(matches!(
+        MaterialDefinition::new(descriptor),
+        Err(InstanceValidationError::SchemaMismatch)
+    ));
+}
+
+#[test]
+fn authored_bound_defaults_share_definition_program_topology() {
+    let a = MaterialDefinition::new(controlled_descriptor()).unwrap();
+    let mut descriptor = controlled_descriptor();
+    let original = descriptor.template.optical_program.as_ref().unwrap();
+    descriptor.graph.optical_graph = Some(
+        OpticalGraph::new(
+            original
+                .nodes()
+                .iter()
+                .map(|node| {
+                    OpticalNode::new(
+                        node.id,
+                        match node.op {
+                            OpticalOp::ScalarConstant { .. } => {
+                                OpticalOp::ScalarConstant { value: 0.6 }
+                            }
+                            OpticalOp::Interface { .. } => OpticalOp::Interface {
+                                eta_a: 1.3,
+                                eta_b: 1.6,
+                            },
+                            OpticalOp::SurfaceClosure {
+                                schema,
+                                content_hash,
+                            } => OpticalOp::SurfaceClosure {
+                                schema,
+                                content_hash: content_hash + 10,
+                            },
+                            ref op => op.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            original.root(),
+        )
+        .unwrap(),
+    );
+    descriptor.template.optical_program = descriptor.graph.normalize().unwrap().optical_program;
+    let old = descriptor.template.optical_parameters.as_ref().unwrap();
+    let terminals = old.terminals().to_vec();
+    let layout = Arc::new(
+        DirectionalParameterLayout::compile(descriptor.template.optical_program.as_ref().unwrap())
+            .unwrap(),
+    );
+    descriptor.template.optical_parameters =
+        Some(DirectionalParameterBlock::new(layout, terminals).unwrap());
+    descriptor.override_schema =
+        InstanceOverrideSchema::from_surface(&descriptor.template, &[]).unwrap();
+    let b = MaterialDefinition::new(descriptor).unwrap();
+    assert_eq!(a.program_key(), b.program_key());
+    assert_ne!(a.template.optical_parameters, b.template.optical_parameters);
+    assert_ne!(a.template.optical_program, b.template.optical_program);
+}
+
 #[test]
 fn layer_texture_overrides_use_one_unambiguous_slot_and_keep_program_identity() {
     let mut d = layered_descriptor();

@@ -19,24 +19,45 @@ use prism_render_shading::{
 
 #[test]
 fn hardware_directional_layered_hit_evaluator_and_candidate_match_cpu_probe() {
-    run_layered_probe(false, false);
+    run_layered_probe(false, false, false);
 }
 
 #[test]
 fn hardware_bound_layers_share_one_program_across_independent_hit_materials() {
-    run_layered_probe(true, false);
+    run_layered_probe(true, false, false);
 }
 
 #[test]
 fn hardware_bound_layers_consume_independent_texture_and_normal_resources() {
-    run_layered_probe(true, true);
+    run_layered_probe(true, true, false);
 }
 
-fn run_layered_probe(bound: bool, textured: bool) {
+// Real independent BVH hits share one program, while physical source values,
+// terminal parameters and sampled layer resources all remain material-local.
+#[test]
+fn hardware_bound_optical_inputs_and_textures_are_independent_across_hits() {
+    run_layered_probe(true, true, true);
+}
+
+#[test]
+fn hardware_bound_optical_inputs_match_cpu_for_independent_hit_controls() {
+    run_layered_probe(true, false, true);
+}
+
+fn run_layered_probe(bound: bool, textured: bool, controls: bool) {
     let mut sources = Vec::new();
     let mut expected = Vec::new();
     let mut blocks = Vec::new();
-    for (i, tilted) in [false, true].into_iter().enumerate() {
+    let variants = if controls {
+        // Isolate each source with identical terminal parameters, then retain
+        // the combined edit with an independent frame/resource sample.
+        vec![
+            false, false, false, false, false, false, false, false, true, false,
+        ]
+    } else {
+        vec![false, true]
+    };
+    for (i, tilted) in variants.into_iter().enumerate() {
         let schema = ClosureSchemaId::new(71);
         let mut b = OpticalGraphBuilder::new();
         let a = b.surface_with_content_hash(schema, 1).unwrap();
@@ -44,7 +65,23 @@ fn run_layered_probe(bound: bool, textured: bool) {
         let boundary = b.interface(1.0, 1.2).unwrap();
         let medium = b.medium([0.1, 0.3, 0.7], 0.5).unwrap();
         let root = b.layer(a, z, boundary, medium).unwrap();
+        let mut control_nodes = None;
+        let root = if controls {
+            let weight = b.scalar(0.15).unwrap();
+            let mixed = b.mix(root, z, weight).unwrap();
+            let mask = b.coverage_mask(1.0).unwrap();
+            control_nodes = Some([
+                boundary.node_id(),
+                medium.node_id(),
+                weight.node_id(),
+                mask.node_id(),
+            ]);
+            b.coverage(mixed, mask).unwrap()
+        } else {
+            root
+        };
         let program = b.finish(root, Default::default()).unwrap();
+        let mut reference_program = program.clone();
         let mut top = DirectionalOpticalTerminal::new(
             GpuSurfaceParameters {
                 base_color: [0.32, 0.24, 0.12, 1.0],
@@ -91,6 +128,105 @@ fn run_layered_probe(bound: bool, textured: bool) {
                 ));
             }
             let mut block = DirectionalParameterBlock::new(layout, vec![top, bottom]).unwrap();
+            if let Some([interface, medium, weight, coverage]) = control_nodes {
+                use prism_render_material::directional_parameters::DirectionalInputValue as Input;
+                match i {
+                    1 => block
+                        .set_input(
+                            interface,
+                            Input::Interface {
+                                eta_a: 1.0,
+                                eta_b: 1.65,
+                            },
+                        )
+                        .unwrap(),
+                    2 => block
+                        .set_input(
+                            interface,
+                            Input::Interface {
+                                eta_a: 1.15,
+                                eta_b: 1.2,
+                            },
+                        )
+                        .unwrap(),
+                    3 => block
+                        .set_input(
+                            medium,
+                            Input::Medium {
+                                absorption: [0.1, 0.3, 0.7],
+                                thickness: 1.5,
+                            },
+                        )
+                        .unwrap(),
+                    4 => block
+                        .set_input(
+                            medium,
+                            Input::Medium {
+                                absorption: [0.8, 0.15, 0.25],
+                                thickness: 0.5,
+                            },
+                        )
+                        .unwrap(),
+                    5 => block.set_input(weight, Input::Scalar(0.0)).unwrap(),
+                    6 => block.set_input(weight, Input::Scalar(1.0)).unwrap(),
+                    7 => block.set_input(coverage, Input::Coverage(0.25)).unwrap(),
+                    9 => {
+                        // Explicitly undo a prior edit on the same data block.
+                        block.set_input(weight, Input::Scalar(0.9)).unwrap();
+                        for slot in block.layout().inputs().to_vec() {
+                            block.set_input(slot.node, slot.default).unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+                if tilted {
+                    block
+                        .set_input(
+                            interface,
+                            Input::Interface {
+                                eta_a: 1.1,
+                                eta_b: 1.6,
+                            },
+                        )
+                        .unwrap();
+                    block
+                        .set_input(
+                            medium,
+                            Input::Medium {
+                                absorption: [0.6, 0.1, 0.3],
+                                thickness: 1.2,
+                            },
+                        )
+                        .unwrap();
+                    block.set_input(weight, Input::Scalar(0.8)).unwrap();
+                    block.set_input(coverage, Input::Coverage(0.4)).unwrap();
+                }
+                let mut nodes = program.nodes().to_vec();
+                for (slot, input) in block.layout().inputs().iter().zip(block.inputs()) {
+                    nodes.iter_mut().find(|n| n.id == slot.node).unwrap().op = match *input {
+                        Input::Scalar(value) => {
+                            prism_render_material::OpticalOp::ScalarConstant { value }
+                        }
+                        Input::Coverage(value) => {
+                            prism_render_material::OpticalOp::CoverageConstant { value }
+                        }
+                        Input::Interface { eta_a, eta_b } => {
+                            prism_render_material::OpticalOp::Interface { eta_a, eta_b }
+                        }
+                        Input::Medium {
+                            absorption,
+                            thickness,
+                        } => prism_render_material::OpticalOp::Medium {
+                            absorption,
+                            thickness,
+                        },
+                    };
+                }
+                reference_program = prism_render_material::OpticalGraph::new(nodes, program.root())
+                    .unwrap()
+                    .admit(Default::default())
+                    .unwrap();
+            }
             if textured {
                 block.set_texture_partition(0, &[2, 2]).unwrap();
             }
@@ -136,7 +272,7 @@ fn run_layered_probe(bound: bool, textured: bool) {
                 None
             }
         }
-        let cpu = CompiledLayeredResponse::compile(program).unwrap();
+        let cpu = CompiledLayeredResponse::compile(reference_program).unwrap();
         let mut workspace = cpu.workspace();
         let context = LayeredShadingContext {
             position: [i as f32 * 3.0, 0.0, -1.0],
@@ -167,6 +303,39 @@ fn run_layered_probe(bound: bool, textured: bool) {
             .unwrap()
             .radiance(),
         );
+    }
+    if controls {
+        assert_eq!(
+            sources.len(),
+            1,
+            "all hit materials must use one bound shader body"
+        );
+        for index in 1..=6 {
+            assert!(
+                (0..3).any(|c| (expected[index][c] - expected[0][c]).abs() > 1.0e-5),
+                "variant {index}: isolated optical edit must affect the CPU oracle"
+            );
+        }
+        // Coverage is separate from unpremultiplied response RGB. Native
+        // response/HDR tests check alpha; this hit evaluator exports RGB only.
+        assert_eq!(expected[7], expected[0]);
+        assert_eq!(expected[9], expected[0]);
+        let baseline = blocks[0].pack();
+        for (index, block) in blocks.iter().enumerate() {
+            assert_eq!(block.layout().hash(), blocks[0].layout().hash());
+            let packed = block.pack();
+            assert_eq!(
+                &packed[..12],
+                &baseline[..12],
+                "variant {index}: input edits must preserve layout/owner words"
+            );
+            if matches!(index, 1..=7) {
+                assert_ne!(
+                    packed, baseline,
+                    "variant {index}: runtime input data must differ"
+                );
+            }
+        }
     }
     // No registered single-surface body is installed. A successful evaluation
     // proves the directional path skips the invalid compatibility arm.

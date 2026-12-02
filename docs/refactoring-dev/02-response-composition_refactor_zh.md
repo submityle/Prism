@@ -2,7 +2,18 @@
 
 > **2026-11-09 目标边界（当前权威）**：响应与组合的目标实现/验收只走 Prism 原生 prism_render_app、Prism RHI 与 prism_render_graph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 是历史/排除项，不是当前 composition recorder、TAA/history 或 GPU parity 的前提。局部历史 harness 不能替代原生全帧证据。
 
-## 当前审计结论（2026-11-12，native Prism）
+## 2026-12-02 方向性闭包与动态输入增量
+
+Native/GI 静态程序逐入射方向组合独立 OpenPBR 终端，分别传播入/出 beam、两程吸收、
+发光和 coverage；每层参数/纹理及 v3 光学源来自同代参数 span。CPU 动态 workspace 与
+重编图 oracle 已对照，并修复退出介质 `eta<1` 被表面 helper 钳位的问题。
+
+严格物理 Metal 的方向性筛选 **9/9**，包含三项新动态输入用例；原 response 0.003 / HDR
+0.004 门限未放宽。Native 用例仍为 seeded GBuffer，GI 仍为单位探针上下文：完整作者资产
+主帧、真实 GI、透明/阴影、runtime ParameterBlend、response MaskBlend 与层栈的完整组合、
+独立 PT 整图以及跨后端/性能验收仍开放。证据见材质核验报告 §8.33。
+
+## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native response/composition 的 `ShadingPlan`、MaskBlend identity、output contract、lobe-budget ABI 和 composite pipeline 有源码/契约证据；非空场景 GBuffer 及 GBuffer → composite Metal readback 已通过。2026-11-12 严格 Metal 复验了固定单材质 `Unlit` 和 `Lit` 原生垂直切片：真实 mesh/material 经 identity、GBuffer、对应 response、composite 写入 HDR，其中 Lit 与 CPU lighting oracle 对拍；同日 lifecycle 用例确认 execution-table 冷启动和 resize completion admission fail-closed。composite group-2 绑定同代 canonical headers/parameters、texture rows、VT page/config 与 atlas/sampler，Surface encode 解析的纹理/VT 结果通过 GBuffer material planes 进入 composite，并受 Metal storage-buffer 限制约束。
 

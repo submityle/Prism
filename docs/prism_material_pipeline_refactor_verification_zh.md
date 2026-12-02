@@ -2,7 +2,7 @@
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
 - 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.31 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.31。
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.33。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -1799,8 +1799,7 @@ CPU 改为直接使用双侧界面 Fresnel；GPU 近似和门槛均未改。新�
 
 - 以独立临时 target 执行 `cargo check --offline -p prism_render_app --lib --jobs 1`，退出码为
   **0**；`prism_render_app` 的材质绑定、参数/纹理上传、Surface encode 和 Native shader
-  接线均可在当前工作树完成编译。输出中的 567 个 warning 是既有缺失文档告警，不是错误，
-  未把 warning 伪装成验收失败或成功。
+  接线均可在当时工作树完成编译。567 个 warning 包含缺失文档和其它 lint 告警，退出码为 0。
 - 本轮材质范围执行 `git diff --check` 通过；独立 target 与日志已清理。`prism_render_material`
   的 **969 passed / 0 failed** 和 `prism_render_material_gpu` 的 `--tests` 离线编译通过仍是
   本轮可复现的 CPU/编译证据；GPU crate 编译不等于物理适配器执行。
@@ -1811,3 +1810,42 @@ CPU 改为直接使用双侧界面 Fresnel；GPU 近似和门槛均未改。新�
   阴影共享消费、完整 registered/MaskBlend/channel/domain/VT 组合、真实场景 GI 光照与 ray
   footprint/LOD、ParameterBlend 生产求值、层间多次传输、独立 path-traced 整图 parity、
   MaterialX/editor 业务闭环、第二适配器/跨 backend 以及 P50/P95/P99 性能预算门禁。
+
+## 8.33 2026-12-02 动态光学源、身份校验与严格 Metal 复验
+
+参数块升为 v3：四 word 的 scalar/coverage/interface/medium 输入与 terminal 数据及纹理分区
+分离，实例可覆盖对应类型/量纲字段；成对字段在完整事务后校验。Native/GI 在逐光循环外读取
+并验证有限性、IOR 比值及平方、吸收乘厚度、范围和 padding，无新增 storage binding。
+CPU `prepare_with_inputs` 复用 workspace 的致密 op 数组，快照每个 worker 的数值，失败后撤销
+prepared，静态 prepare 恢复定义默认值；无新增每光 map 查找或准备阶段分配。
+
+审查并修复两处真实身份问题：canonical 图 hash 不含节点 ID，layout owner 必须同时核对节点
+顺序；实例 schema 准入必须比较 canonical override target，拒绝同名旧索引。bound definition
+程序键排除动态光学默认值与 terminal content，精确 owner 校验仍保留。执行 catalog 的
+跨定义入口去重尚未闭合，不声明整个链接包或 PSO 数量保持不变。
+
+本轮在独立 target、offline、单目录复用、关闭增量和 debug info、`--jobs 2` 下验证：
+
+| 范围 | 结果 | 实际含义 |
+|---|---|---|
+| `prism_render_material --all-targets` | **1071 passed / 0 failed**，其中 lib 983、integration 88 | 包含 typed input、节点重编号、schema target、实例事务/reset、ABI mirrors 与 codegen freshness |
+| `prism_render_material_authoring --all-targets` | **100 passed / 0 failed** | 包含已提交 runtime span 预算报告增量（§8.31.b）；不代表完整 MaterialX/editor |
+| `prism_render_shading --lib layered` | **20 passed / 0 failed** | 含两项既有参考筛选；运行时输入对重编图、共享源、失败恢复，以及独立 Fresnel/Beer 性质验证 |
+| `prism_render_app --lib --no-run` | exit **0** | 当前生产 shader、host ABI 与九项方向性 GPU 用例可编译 |
+| `directional_layered_tests` 严格 Metal | **9 passed / 0 failed / 0 ignored** | 六项既有 Native/GI 分层/纹理门禁和三项动态输入硬件用例；无 skip |
+| `native_nonempty_lifecycle_acceptance` 严格 Metal | **6 passed / 0 failed / 0 ignored** | 默认主世界 OpenPBR、Registered、动态 MaskBlend、静态 optical Layer/ParameterBlend 和 resize/completion 回归；不是 v3 完整方向性层栈发布 |
+| `material::` 严格 Metal | **179 passed / 1 failed** | 唯一失败为 bindless 专用 `the_material_binding_creates_on_a_gpu`：当前实际 adapter 未暴露该能力。保留失败，不改 strict gate、不计为 bindless 通过 |
+
+第一次 GPU 复验为 7/1：`eta<1` 的退出介质样例揭示 CPU 使用了会钳位 IOR 的 OpenPBR 表面
+helper。改为该光学界面的精确 rs/rp Fresnel 后，原 case 与 0.003 response / 0.004 HDR
+绝对误差门限保持；重编后的最终九项全部通过。独立闭式法向反射、倒数 IOR、斜向互易性、
+TIR 和 Beer 路径测试防止同一模型两侧同步出错。
+
+Native 新用例在同一 fixture/pipeline 上逐次更新 IOR、吸收、厚度、Mix 端点与连续权重、
+coverage（包括零）；随后注入 NaN/Inf、IOR 极值、吸收乘厚度溢出、padding、旧版本、错误
+owner revision/offset 等，验证清零后仅恢复参数即可重用 pipeline。GI 两个新增用例分别
+使用独立命中的控制矩阵，以及真实逐层纹理/normal map→evaluator→candidate readback。
+
+这些仍是 Native seeded GBuffer 与 GI 单位探针上下文的局部证据。完整资产到默认主帧的
+方向性层栈、透明/阴影覆盖、真实场景 GI、ray footprint/LOD、runtime ParameterBlend、
+更完整层间传输、独立 PT 整图、编辑器、第二 backend/adapter 与性能预算保持开放。

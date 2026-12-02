@@ -10,7 +10,17 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 
-pub const DIRECTIONAL_PARAMETER_VERSION: u32 = 2;
+mod input;
+pub use input::{DirectionalInputSlot, DirectionalInputValue};
+
+#[cfg(test)]
+mod validation_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/directional_inputs.rs"]
+mod input_tests;
+
+pub const DIRECTIONAL_PARAMETER_VERSION: u32 = 3;
 pub const DIRECTIONAL_PARAMETER_HEADER_WORDS: usize = 12;
 pub const DIRECTIONAL_PARAMETER_OWNER_WORD: usize = 4;
 /// Every supported physical lobe has a stable slot, including a zero-weight
@@ -36,9 +46,11 @@ pub struct DirectionalParameterSlot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DirectionalParameterLayout {
     graph_hash: u64,
+    nodes: Vec<OpticalNodeId>,
     hash: u64,
     words: u32,
     slots: Vec<DirectionalParameterSlot>,
+    inputs: Vec<DirectionalInputSlot>,
 }
 
 impl DirectionalParameterLayout {
@@ -49,6 +61,7 @@ impl DirectionalParameterLayout {
                 .len() as u32;
         let mut words = DIRECTIONAL_PARAMETER_HEADER_WORDS as u32;
         let mut slots = Vec::new();
+        let mut inputs = Vec::new();
         for node in program.nodes() {
             if matches!(node.op, OpticalOp::ParameterBlend { .. }) {
                 return Err(OpticalCodegenError::UnsupportedOperation {
@@ -70,6 +83,21 @@ impl DirectionalParameterLayout {
                     .ok_or(OpticalCodegenError::SourceTooLarge)?;
             }
         }
+        // Sources follow terminal data; resource partitions and terminal offsets
+        // remain independent of how many optical controls the graph consumes.
+        for node in program.nodes() {
+            if let Some(default) = DirectionalInputValue::from_op(&node.op) {
+                default.validate()?;
+                inputs.push(DirectionalInputSlot {
+                    node: node.id,
+                    offset_words: words,
+                    default,
+                });
+                words = words
+                    .checked_add(4)
+                    .ok_or(OpticalCodegenError::SourceTooLarge)?;
+            }
+        }
         if words as usize > MAX_DIRECTIONAL_PARAMETER_WORDS {
             return Err(OpticalCodegenError::SourceTooLarge);
         }
@@ -78,21 +106,24 @@ impl DirectionalParameterLayout {
         for word in [
             DIRECTIONAL_PARAMETER_VERSION,
             crate::MATERIAL_ABI_VERSION,
-            graph_hash as u32,
-            (graph_hash >> 32) as u32,
             DIRECTIONAL_PARAMETER_LOBES.bits(),
             surface_words,
             slots.len() as u32,
-        ] {
+        ]
+        .into_iter()
+        .chain(bound_topology_words(program)?)
+        {
             for byte in word.to_le_bytes() {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
             }
         }
         Ok(Self {
             graph_hash,
+            nodes: program.nodes().iter().map(|node| node.id).collect(),
             hash,
             words,
             slots,
+            inputs,
         })
     }
     pub fn hash(&self) -> u64 {
@@ -104,9 +135,77 @@ impl DirectionalParameterLayout {
     pub fn slots(&self) -> &[DirectionalParameterSlot] {
         &self.slots
     }
+    /// Runtime scalar, coverage, interface and absorbing-medium sources.
+    pub fn inputs(&self) -> &[DirectionalInputSlot] {
+        &self.inputs
+    }
     pub fn matches(&self, program: &OpticalProgram) -> bool {
         self.graph_hash == program.hash().get()
+            && self
+                .nodes
+                .iter()
+                .copied()
+                .eq(program.nodes().iter().map(|node| node.id))
     }
+}
+
+// Executable identity retains ordered dependencies and closure schema, but
+// excludes authored content keys and defaults now supplied by parameter spans.
+// The exact graph hash is still retained separately for CPU owner admission.
+fn bound_topology_words(program: &OpticalProgram) -> Result<Vec<u32>, OpticalCodegenError> {
+    use alloc::collections::BTreeMap;
+    let indices: BTreeMap<_, _> = program
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id, i as u32))
+        .collect();
+    let mut words = alloc::vec![program.nodes().len() as u32];
+    for node in program.nodes() {
+        let (tag, refs): (u32, &[OpticalNodeId]) = match &node.op {
+            OpticalOp::ScalarConstant { .. } => (0, &[]),
+            OpticalOp::CoverageConstant { .. } => (1, &[]),
+            OpticalOp::Interface { .. } => (2, &[]),
+            OpticalOp::Medium { .. } => (3, &[]),
+            OpticalOp::SurfaceClosure { schema, .. } => {
+                words.extend([4, schema.get() as u32, (schema.get() >> 32) as u32]);
+                continue;
+            }
+            OpticalOp::Mix { a, b, weight } => (5, &[*a, *b, *weight]),
+            OpticalOp::Layer {
+                top,
+                bottom,
+                interface,
+                medium,
+            } => (6, &[*top, *bottom, *interface, *medium]),
+            OpticalOp::Coverage { surface, mask } => (7, &[*surface, *mask]),
+            OpticalOp::ColorConstant { .. } => (8, &[]),
+            OpticalOp::NormalConstant { .. } => (9, &[]),
+            OpticalOp::ParameterBlend { .. } => {
+                return Err(OpticalCodegenError::UnsupportedOperation {
+                    node: node.id,
+                    operation: "runtime ParameterBlend",
+                })
+            }
+        };
+        words.push(tag);
+        for id in refs {
+            words.push(
+                *indices
+                    .get(id)
+                    .ok_or(OpticalCodegenError::MissingDependency {
+                        node: node.id,
+                        dependency: *id,
+                    })?,
+            );
+        }
+    }
+    words.push(
+        *indices
+            .get(&program.root())
+            .ok_or(OpticalCodegenError::InvalidTerminalPayload)?,
+    );
+    Ok(words)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +214,7 @@ pub struct DirectionalParameterBlock {
     terminals: Vec<DirectionalOpticalTerminal>,
     base_texture_count: u32,
     texture_ranges: Vec<DirectionalTextureRange>,
+    inputs: Vec<DirectionalInputValue>,
 }
 
 impl DirectionalParameterBlock {
@@ -129,11 +229,13 @@ impl DirectionalParameterBlock {
             terminal.validate()?;
         }
         let texture_ranges = alloc::vec![DirectionalTextureRange::default();terminals.len()];
+        let inputs = layout.inputs.iter().map(|slot| slot.default).collect();
         Ok(Self {
             layout,
             terminals,
             base_texture_count: 0,
             texture_ranges,
+            inputs,
         })
     }
     pub fn layout(&self) -> &Arc<DirectionalParameterLayout> {
@@ -152,6 +254,49 @@ impl DirectionalParameterBlock {
         self.texture_ranges
             .last()
             .map_or(self.base_texture_count, |r| r.start + r.count)
+    }
+    /// Current values in the immutable layout's source order.
+    pub fn inputs(&self) -> &[DirectionalInputValue] {
+        &self.inputs
+    }
+    /// Replace a complete source set in layout order, validating before any
+    /// mutation. Instance publication uses this linear pass instead of repeated
+    /// node lookups; invalid batches preserve every previous source value.
+    pub fn set_inputs(
+        &mut self,
+        values: &[DirectionalInputValue],
+    ) -> Result<(), OpticalCodegenError> {
+        if values.len() != self.layout.inputs.len() {
+            return Err(OpticalCodegenError::InvalidTerminalPayload);
+        }
+        for (slot, value) in self.layout.inputs.iter().zip(values) {
+            if slot.default.tag() != value.tag() {
+                return Err(OpticalCodegenError::InvalidTerminalPayload);
+            }
+            value.validate()?;
+        }
+        self.inputs.copy_from_slice(values);
+        Ok(())
+    }
+    /// A failed typed or physical admission leaves the previous value intact.
+    /// Shared graph sources update every consumer together.
+    pub fn set_input(
+        &mut self,
+        node: OpticalNodeId,
+        value: DirectionalInputValue,
+    ) -> Result<(), OpticalCodegenError> {
+        let index = self
+            .layout
+            .inputs
+            .iter()
+            .position(|slot| slot.node == node)
+            .ok_or(OpticalCodegenError::InvalidTerminalPayload)?;
+        if self.layout.inputs[index].default.tag() != value.tag() {
+            return Err(OpticalCodegenError::InvalidTerminalPayload);
+        }
+        value.validate()?;
+        self.inputs[index] = value;
+        Ok(())
     }
     pub fn validate_textures(
         &self,
@@ -237,6 +382,9 @@ impl DirectionalParameterBlock {
                     .map(f32::to_bits),
             );
             words.extend([range.start, range.count]);
+        }
+        for input in &self.inputs {
+            words.extend(input.words());
         }
         words
     }

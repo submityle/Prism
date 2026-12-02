@@ -5332,7 +5332,7 @@ mod tests {
     }
 
     mod directional_layered_tests {
-        include!("lighting_trace_gpu_directional_tests.rs");
+        include!("../text/unit/lighting_trace_gpu_directional.rs");
     }
 
     // Exercises actual BVH hits -> material evaluator -> GI candidate on hardware.

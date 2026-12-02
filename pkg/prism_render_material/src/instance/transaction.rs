@@ -440,6 +440,10 @@ impl MaterialInstanceStore {
                 })
                 .collect::<Vec<_>>()
         });
+        let mut optical_inputs = record
+            .optical_parameters
+            .as_ref()
+            .map(|p| p.inputs().to_vec());
         let mut dynamic = [0_u32; 4];
         let mut parameters = BTreeMap::new();
         let mut seeds = BTreeMap::new();
@@ -530,6 +534,35 @@ impl MaterialInstanceStore {
                         _ => return Err(InstanceValidationError::SchemaMismatch),
                     }
                 }
+                OverrideTarget::OpticalInput(index, lane) => {
+                    use crate::directional_parameters::DirectionalInputValue as Input;
+                    let input = optical_inputs
+                        .as_mut()
+                        .and_then(|v| v.get_mut(index))
+                        .ok_or(InstanceValidationError::SchemaMismatch)?;
+                    match (input, lane, value) {
+                        (
+                            Input::Scalar(v) | Input::Coverage(v),
+                            0,
+                            InstanceOverrideValue::Scalar(x),
+                        ) => *v = *x,
+                        (Input::Interface { eta_a, .. }, 0, InstanceOverrideValue::Scalar(x)) => {
+                            *eta_a = *x
+                        }
+                        (Input::Interface { eta_b, .. }, 1, InstanceOverrideValue::Scalar(x)) => {
+                            *eta_b = *x
+                        }
+                        (Input::Medium { absorption, .. }, 0, InstanceOverrideValue::Vector(v))
+                            if v[3] == 0.0 =>
+                        {
+                            *absorption = [v[0], v[1], v[2]];
+                        }
+                        (Input::Medium { thickness, .. }, 1, InstanceOverrideValue::Scalar(x)) => {
+                            *thickness = *x
+                        }
+                        _ => return Err(InstanceValidationError::SchemaMismatch),
+                    }
+                }
                 OverrideTarget::Texture(index) => {
                     let InstanceOverrideValue::Texture(value) = value else {
                         return Err(InstanceValidationError::SchemaMismatch);
@@ -566,6 +599,10 @@ impl MaterialInstanceStore {
                 data.set_terminal(i, *terminal)
                     .map_err(InstanceValidationError::Optical)?;
             }
+        }
+        if let (Some(data), Some(inputs)) = (&mut record.optical_parameters, optical_inputs) {
+            data.set_inputs(&inputs)
+                .map_err(InstanceValidationError::Optical)?;
         }
         if record.lobe_mask() != mask {
             return Err(InstanceValidationError::DefinitionChangeRequired(

@@ -1,7 +1,7 @@
 # Prism 材质系统 — 破坏性重构设计（v10 / OpenPBR Surface 规范参数化 · 开放 über · 每材质静态特化 · 无全局硬顶 · 无塌缩 · 四线正交 · 传递无关缓存 · 统一执行模型版）
 
 > 状态：正式重构执行设计（允许破坏性重构；§17.7 光学组合保留现有 OpenPBR 资产与快路径）
-> 面向版本：Prism 下一代渲染底座（Bevy fork，`pkg/` workspace）
+> 面向版本：Prism 下一代原生渲染底座（`pkg/` workspace，Prism RHI / RenderGraph）
 > Shader 语言：**WESL**（经 naga → WGSL/SPIR-V/Metal/DXIL），不引入 Slang
 > 运行时后端：**wgpu**（Metal/Vulkan/D3D12/WebGPU/主机/移动全覆盖）
 > 烘焙归属： 材质层栈烘焙（§6）与打包期瓣单态化（§5.4.2「打包即烘焙」）为 `OfflineShipped`；编辑器热重载预览走同一内核的进程内调度（`RuntimeDerived`），不允许编辑器专用近似分支。离线 DAG、缓存键与 DDC/CAS 归 `Prism Asset Build`（`prism_asset_build_design_zh.md` §2.7/§6.6）；逐项契约登记见 `prism_derived_data_contract_zh.md`（A3 / A4）。
@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（开发增量见 §17.7.11、§17.9.6 和核验文档 §8.31；Metal 方向性层参数/纹理/VT 及既有主帧、GI 与单材质 reference 结果保留其原始范围。完整动态 GPU 层栈、作者工具、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（动态光学输入见 §17.7.12，运行证据见核验文档 §8.33；Metal 局部读回保留其实际范围。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层运行时参数与纹理、实例 registry 事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.11，开发与验收状态见核验文档 §8.31。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，局部 GPU 对照不代表完整分层交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层运行时参数/纹理与动态光学源、实例 registry 事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.12，开发与验收状态见核验文档 §8.33。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，局部 GPU 对照不代表完整分层交付。
 
 ---
 
@@ -1906,7 +1906,6 @@ punctual 光。面积光、IBL、ambient 的完整积分需要 lighting owner �
 该统计在作者冷路径执行，不新增 GPU binding 或逐像素成本；fetch、寄存器、驻留和毫秒数
 仍需各自证据。它改善性能准入、作者诊断、维护与扩展，并保留画质/时序/恢复的独立门禁。
 调用方必须检查 target admission，不能因返回了可编译 response 就绕过目标 profile 的拒绝。
-调用方必须检查 target admission，不能因返回了可编译 response 就绕过目标 profile 的拒绝。
 
 #### 17.7.9 静态方向性 GPU 分层开发增量（2026-12-02）
 
@@ -1955,7 +1954,7 @@ owner、跨度、地址、IOR 和薄壁布尔值清除响应。仍缺每层 text
 
 #### 17.7.11 每层纹理归属、独立采样与当前版本（2026-12-02）
 
-方向性参数块统一为 version 2：基础表面的纹理前缀与各层依赖顺序区间形成完整分区，
+本节首次实现使用参数块 version 2，现行版本见 §17.7.12。基础表面的纹理前缀与各层依赖顺序区间形成完整分区，
 每层最多 32 行、总计最多 128 行。区间由 CPU 构造，不允许交叠、遗漏或越过材质资源范围；
 registry/definition 在发布前验证总数和层可消费语义。header.texture_count 仅暴露基础前缀，
 texture allocation、资源快照与 lease 仍持有所有行，避免基础 fold 重复消费层贴图。
@@ -1975,6 +1974,32 @@ authoring 提供事务式 `bind_layer_texture_partition`，实例使用唯一 `l
 owner 失配及越界/交叠/未知语义/失效 generation 的局部门禁。完整资产主帧发布、阴影/cutout
 共享覆盖、ray footprint、真实 GI 光照、动态界面/介质/权重、参数域混合、PT 参考、作者工具
 与跨后端/性能预算仍需完成；不能将本轮通过扩展为完整 Substrate 或 AAA 签发。
+
+#### 17.7.12 动态光学输入与 CPU/GPU 一致性（2026-12-02）
+
+方向性参数块当前版本为 **3**，不保留旧参数块兼容入口。每个可达 scalar、coverage、
+interface 和 medium 源分配四个 word，置于所有终端/纹理区间之后；共享源只有一个槽，
+更新同时影响所有引用。实例目录按 `optical:节点ID:value/eta_a/eta_b/absorption/thickness`
+声明字段，吸收量纲为 scene-unit 的倒数。一次事务先收集字段，再验证完整 IOR 对和吸收乘
+厚度；非法值、错误类型、未知源和溢出不改变上一有效实例。
+
+bound 源码与布局身份只包含有序拓扑、schema、ABI 和字段布局，默认数值与 terminal content
+不进入 executable；同编译产物与资源布局的定义修改这些默认值时保持 program topology key。CPU owner admission
+额外核对完整节点 ID 顺序，避免 canonical hash 相同但节点重编号时沿用错误的参数槽。
+定义准入也核对 override 的真实 target，不能仅因字段名、metadata/default 相同而接受旧索引。
+执行 catalog 当前仍按精确 authored optical program 注册；跨定义的可执行入口去重与整包
+PSO 稳定性仍需补齐，不能把相同函数 body 外推为整包不重建。
+
+CPU `prepare_with_inputs` 将参数快照复制到预分配 workspace，编译期解析源索引；prepare 和
+逐光求值不新增分配，每光不查找图节点。Native/GI 静态程序在光循环外读取并验证输入、
+padding 与物理范围，无新增 storage binding 或全屏附件。CPU 的介质边界修复为两侧 IOR
+Fresnel，退出介质时保留小于 1 的比值，避免表面 OpenPBR helper 的 IOR 钳位造成错误。
+
+严格物理 Metal 的方向性 Native/GI 测试 **9/9** 通过，包含同 pipeline 输入更新、独立 hit
+材质及纹理、coverage 分账、坏输入/owner 清零与恢复；CPU 分层相关筛选 **20/20** 通过。
+Native 测试仍是 seeded GBuffer consumer，GI 仍是单位探针光上下文，不能签发完整 L1/L2。
+完整资产主帧分层、透明/阴影、真实 GI、ray footprint/LOD、runtime ParameterBlend、独立 PT
+图像、作者工具、跨 backend/adapter 和预算门禁继续开放。
 
 ### 17.8 核心分层之后的次时代升级路线
 
@@ -2179,7 +2204,16 @@ receipt 使用 Arc 身份防止计数绕回/ABA，版本耗尽拒绝新发布但
 这里仍只保证 CPU 原子发布。纹理/VT owner 必须同步提供权威 context；GPU 上传成功后的
 帧发布、旧帧直至 completion 的保活以及设备恢复后的资源重建还没有由本接口完成。
 
+#### 17.9.7 2026-12-02 Bevy-free Native app 编译核验
 
+在动态光学输入增量之前，以独立临时 target 执行
+`cargo check --offline -p prism_render_app --lib --jobs 1`，退出码为 0；材质库当时为
+969/0，GPU crate 的 tests 已完成离线编译检查。该历史切片只证明编译一致性，当前增量与
+实际硬件范围以 §17.7.12、核验文档 §8.33 为准。
+
+生产边界为 `prism_render_app + Prism RHI + prism_render_graph`。WESL 解析器中的
+`bevy_shader`/`bevy_render` canonical 名称服务 shader package 兼容解析，不构成 Bevy
+Rust 运行时依赖；`legacy-bevy`、SceneRhi 和旧 direct recorder 均不作为当前验收证据。
 
 ## 18.1 2026-11-11 reference_pt / MaterialX 侧线增量
 
@@ -2450,24 +2484,6 @@ channel/domain/texture/VT 组合、默认主帧全帧 golden parity、GI 硬件 
 fail-closed 边界；`ParameterBlend` 的生产静态 GPU ABI、GI 完整材质硬件 parity、默认 Native
 全帧 CPU golden、realtime ↔ path-traced 图像 parity、第二 backend/adapter、完整
 MaterialX/editor 业务调用和性能预算 gate 仍未完成。
-
-#### 17.9.7 2026-12-02 Bevy-free Native app 编译核验
-
-本轮在独立临时 target 执行 `cargo check --offline -p prism_render_app --lib --jobs 1`，退出码为
-0。该结果覆盖当前材质绑定、ABI9 参数/纹理 span、VT 资源准入、Surface encode 与 Native
-shader 接线的 Rust 编译一致性；输出的缺失文档 warning 不改变编译结果。材质库当前可复现的
-独立结果为 **969 passed / 0 failed**，`prism_render_material_gpu --tests` 已完成离线编译
-检查，且本轮 `git diff --check` 通过。
-
-这里的生产边界是明确的 Bevy-free Native 路径：`prism_render_app + Prism RHI +
-prism_render_graph`。WESL 解析器中保留的 `bevy_shader`/`bevy_render` canonical 名称只服务
-shader package 兼容解析，不构成 Bevy Rust 依赖；`legacy-bevy`、SceneRhi 和旧 direct recorder
-不作为材质重构完成证据。
-
-这次核验只关闭编译/静态边界，不能把局部 GPU fixture 或 CPU contract 升级为完整交付。完整
-材质矩阵到默认主帧、透明/阴影消费、真实 GI 光照、ray footprint/LOD、ParameterBlend、层间
-多次传输、独立 path-traced 图像 parity、MaterialX/editor 业务闭环、跨 backend/adapter 和
-P50/P95/P99 性能预算仍是开放项。
 
 ## 18.14 2026-11-24 cross-backend acceptance fixture 修正
 

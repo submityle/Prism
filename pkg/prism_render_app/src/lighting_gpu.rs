@@ -5760,7 +5760,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     mod directional_layered_tests {
-        include!("lighting_gpu_directional_tests.rs");
+        include!("../text/unit/lighting_gpu_directional.rs");
     }
 }
 

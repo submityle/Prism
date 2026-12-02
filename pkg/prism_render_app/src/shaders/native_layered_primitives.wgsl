@@ -8,7 +8,7 @@ struct NativeLayerPrepared {
 
 fn prism_layer_block_matches(custom: RegisteredCustomData, low: u32, high: u32, words: u32) -> bool {
     if prism_layer_parameter_length(custom) != words || words < 12u { return false; }
-    return prism_layer_parameter_word(custom,0u)==2u
+    return prism_layer_parameter_word(custom,0u)==3u
         && prism_layer_parameter_word(custom,1u)==low
         && prism_layer_parameter_word(custom,2u)==high
         && prism_layer_parameter_word(custom,3u)==words
@@ -27,7 +27,8 @@ fn prism_layer_frame_valid(n: vec3<f32>, t: vec3<f32>, beam: vec3<f32>) -> bool 
     let n2=dot(n,n);
     let t2=dot(t,t);
     let d=dot(n,t);
-    return prism_optical_finite(n2+t2+d) && n2>1e-12 && t2-d*d/n2>1e-12
+    return prism_optical_finite(n2) && prism_optical_finite(t2) && prism_optical_finite(d)
+        && n2>1e-12 && t2-d*d/n2>1e-12
         && all(beam>=vec3<f32>(0.0)) && all(beam<=vec3<f32>(1.0));
 }
 

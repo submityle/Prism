@@ -166,6 +166,24 @@ fn compile_directional(
         if let Some(layout) = layout {
             if let Some(slot) = layout.slots().iter().find(|slot| slot.node == node.id) {
                 emit_bound_terminal(&mut source, i, slot);
+            } else if matches!(
+                node.op,
+                OpticalOp::SurfaceClosure { .. } | OpticalOp::ParameterBlend { .. }
+            ) {
+                return Err(OpticalCodegenError::InvalidTerminalPayload);
+            }
+            if let Some(slot) = layout.inputs().iter().find(|slot| slot.node == node.id) {
+                emit_bound_input(&mut source, i, slot);
+                continue;
+            }
+            if matches!(
+                node.op,
+                OpticalOp::ScalarConstant { .. }
+                    | OpticalOp::CoverageConstant { .. }
+                    | OpticalOp::Interface { .. }
+                    | OpticalOp::Medium { .. }
+            ) {
+                return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
         }
         let terminal = if let Some(resolver) = resolver {
@@ -266,6 +284,32 @@ fn compile_directional(
 
 fn v3(v: [f32; 3]) -> String {
     format!("vec3<f32>({:?},{:?},{:?})", v[0], v[1], v[2])
+}
+
+fn emit_bound_input(
+    out: &mut String,
+    i: usize,
+    slot: &crate::directional_parameters::DirectionalInputSlot,
+) {
+    use crate::directional_parameters::DirectionalInputValue;
+    let offset = slot.offset_words;
+    for lane in 0..4 {
+        out.push_str(&format!(
+            "let layer_input{i}_{lane}=prism_layer_parameter_word(custom,{}u);\n",
+            offset + lane
+        ));
+    }
+    match slot.default {
+        DirectionalInputValue::Scalar(_) | DirectionalInputValue::Coverage(_) => {
+            out.push_str(&format!("let layer_w{i}=bitcast<f32>(layer_input{i}_0); if(!prism_optical_finite(layer_w{i}) || layer_w{i}<0.0 || layer_w{i}>1.0 || (layer_input{i}_1|layer_input{i}_2|layer_input{i}_3)!=0u) {{return layer_invalid;}}\n"));
+        }
+        DirectionalInputValue::Interface { .. } => {
+            out.push_str(&format!("let layer_eta_a{i}=bitcast<f32>(layer_input{i}_0); let layer_eta_b{i}=bitcast<f32>(layer_input{i}_1); let layer_eta{i}=layer_eta_b{i}/layer_eta_a{i}; let layer_eta2_{i}=layer_eta{i}*layer_eta{i}; if(!prism_optical_finite(layer_eta_a{i}) || !prism_optical_finite(layer_eta_b{i}) || !prism_optical_finite(layer_eta{i}) || !prism_optical_finite(layer_eta2_{i}) || layer_eta_a{i}<1.17549435e-38 || layer_eta_b{i}<1.17549435e-38 || layer_eta2_{i}<1.17549435e-38 || (layer_input{i}_2|layer_input{i}_3)!=0u) {{return layer_invalid;}}\n"));
+        }
+        DirectionalInputValue::Medium { .. } => {
+            out.push_str(&format!("let layer_abs{i}=vec3<f32>(bitcast<f32>(layer_input{i}_0),bitcast<f32>(layer_input{i}_1),bitcast<f32>(layer_input{i}_2)); let layer_thickness{i}=bitcast<f32>(layer_input{i}_3); let layer_depth{i}=layer_abs{i}*layer_thickness{i}; if(!prism_optical_finite(layer_abs{i}.x) || !prism_optical_finite(layer_abs{i}.y) || !prism_optical_finite(layer_abs{i}.z) || !prism_optical_finite(layer_thickness{i}) || !prism_optical_finite(layer_depth{i}.x) || !prism_optical_finite(layer_depth{i}.y) || !prism_optical_finite(layer_depth{i}.z) || any(layer_abs{i}<vec3<f32>(0.0)) || layer_thickness{i}<0.0) {{return layer_invalid;}}\n"));
+        }
+    }
 }
 
 fn emit_terminal(out: &mut String, i: usize, t: DirectionalOpticalTerminal) {

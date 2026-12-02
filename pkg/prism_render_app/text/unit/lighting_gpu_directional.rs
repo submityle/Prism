@@ -16,20 +16,27 @@ use prism_render_shading::layered::{
 
 #[test]
 fn physical_gpu_directional_layered_response_matches_cpu_with_independent_normals() {
-    run_directional_layered_response(false, false);
+    run_directional_layered_response(false, false, false);
 }
 
 #[test]
 fn physical_gpu_bound_layers_update_without_rebuilding_the_pipeline() {
-    run_directional_layered_response(true, false);
+    run_directional_layered_response(true, false, false);
 }
 
 #[test]
 fn physical_gpu_layers_sample_independent_portable_textures_and_normal_maps() {
-    run_directional_layered_response(true, true);
+    run_directional_layered_response(true, true, false);
 }
 
-fn run_directional_layered_response(bound: bool, textured: bool) {
+// One compiled pipeline must consume changed physical sources and reject bad
+// lanes, types, padding and versions before publishing either response or HDR.
+#[test]
+fn physical_gpu_optical_inputs_update_without_recompiling_and_reject_corruption() {
+    run_directional_layered_response(true, false, true);
+}
+
+fn run_directional_layered_response(bound: bool, textured: bool, controls: bool) {
     let mut baselines = Vec::new();
     for (tilted, nested, swapped, density) in [
         (false, false, false, 1.0),
@@ -53,6 +60,21 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
             b.layer(first, lower, boundary, medium).unwrap()
         } else {
             b.layer(top, bottom, boundary, medium).unwrap()
+        };
+        let mut control_nodes = None;
+        let root = if controls {
+            let weight = b.scalar(0.15).unwrap();
+            let mixed = b.mix(root, bottom, weight).unwrap();
+            let mask = b.coverage_mask(0.85).unwrap();
+            control_nodes = Some([
+                boundary.node_id(),
+                medium.node_id(),
+                weight.node_id(),
+                mask.node_id(),
+            ]);
+            b.coverage(mixed, mask).unwrap()
+        } else {
+            root
         };
         let program = b.finish(root, Default::default()).unwrap();
         let mut top = DirectionalOpticalTerminal::new(
@@ -129,20 +151,40 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
         };
         let queue = f.runtime.queue();
         let target = f.target;
-        for mutation in 0..if textured {
-            14
-        } else if bound {
-            8
+        let mutations: Vec<u32> = if controls {
+            let mut cases = vec![0, 1, 14, 15, 16, 17, 18, 19, 20, 32, 33, 34, 35, 36, 37];
+            // Seed a live response before every corrupt upload and prove that
+            // restoring only the parameter data recovers the same pipeline.
+            for bad in (2..14).chain(21..32).chain(38..70) {
+                cases.extend([0, bad]);
+            }
+            cases.push(0);
+            cases
         } else {
-            1
-        } {
-            if mutation == 1 {
+            (0..if textured {
+                14
+            } else if bound {
+                8
+            } else {
+                1
+            })
+                .collect()
+        };
+        let mut baseline_recorded = false;
+        let mut input_baseline = None::<[f32; 16]>;
+        let mut dynamic_block = None::<DirectionalParameterBlock>;
+        for mutation in mutations {
+            if mutation == 1 && !controls {
                 top.parameters.base_color = [0.52, 0.11, 0.34, 1.0];
                 top.parameters.specular_roughness = 0.67;
                 top.normal = [0.0, 0.6, 0.8];
             }
             let (mut header, mut heap) = canonical_surface([1.0; 4], 1.0);
-            header.revision += mutation;
+            let mut reference_program = program.clone();
+            let mut reference_terminals = [top, bottom, upper];
+            if !controls {
+                header.revision += mutation;
+            }
             if bound {
                 let terminals = layout
                     .slots()
@@ -166,7 +208,185 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
                         }
                     })
                     .collect();
-                let mut block = DirectionalParameterBlock::new(layout.clone(), terminals).unwrap();
+                let mut block = dynamic_block.take().unwrap_or_else(|| {
+                    DirectionalParameterBlock::new(layout.clone(), terminals).unwrap()
+                });
+                if let Some([interface, medium, weight, coverage]) = control_nodes {
+                    use prism_render_material::directional_parameters::DirectionalInputValue as Input;
+                    for slot in layout.inputs() {
+                        block.set_input(slot.node, slot.default).unwrap();
+                    }
+                    if mutation == 1 {
+                        block
+                            .set_input(
+                                interface,
+                                Input::Interface {
+                                    eta_a: 1.0,
+                                    eta_b: 1.5,
+                                },
+                            )
+                            .unwrap();
+                        block
+                            .set_input(
+                                medium,
+                                Input::Medium {
+                                    absorption: [0.5, 0.1, 0.02],
+                                    thickness: 1.1,
+                                },
+                            )
+                            .unwrap();
+                        block.set_input(weight, Input::Scalar(0.65)).unwrap();
+                        block.set_input(coverage, Input::Coverage(0.4)).unwrap();
+                    }
+                    match mutation {
+                        14 => block.set_input(weight, Input::Scalar(0.0)).unwrap(),
+                        15 => block.set_input(weight, Input::Scalar(1.0)).unwrap(),
+                        16 => block.set_input(coverage, Input::Coverage(0.25)).unwrap(),
+                        17 => block.set_input(coverage, Input::Coverage(1.0)).unwrap(),
+                        18 => block
+                            .set_input(
+                                interface,
+                                Input::Interface {
+                                    eta_a: 1.4,
+                                    eta_b: 1.1,
+                                },
+                            )
+                            .unwrap(),
+                        19 => block
+                            .set_input(
+                                medium,
+                                Input::Medium {
+                                    absorption: [0.1; 3],
+                                    thickness: 0.0,
+                                },
+                            )
+                            .unwrap(),
+                        20 => block
+                            .set_input(
+                                medium,
+                                Input::Medium {
+                                    absorption: [0.0; 3],
+                                    thickness: 0.5,
+                                },
+                            )
+                            .unwrap(),
+                        32 => block
+                            .set_input(
+                                interface,
+                                Input::Interface {
+                                    eta_a: 1.0,
+                                    eta_b: 1.65,
+                                },
+                            )
+                            .unwrap(),
+                        33 => block
+                            .set_input(
+                                interface,
+                                Input::Interface {
+                                    eta_a: 1.15,
+                                    eta_b: 1.2,
+                                },
+                            )
+                            .unwrap(),
+                        34 => block
+                            .set_input(
+                                medium,
+                                Input::Medium {
+                                    absorption: [0.1 * density, 0.3 * density, 0.7 * density],
+                                    thickness: 1.5,
+                                },
+                            )
+                            .unwrap(),
+                        35 => block
+                            .set_input(
+                                medium,
+                                Input::Medium {
+                                    absorption: [0.8, 0.15, 0.25],
+                                    thickness: 0.5,
+                                },
+                            )
+                            .unwrap(),
+                        37 => {
+                            let mut terminal = block.terminals()[0];
+                            terminal.normal = [0.0, 0.0, 1.4e19];
+                            terminal.tangent = [1.4e19, 0.0, 0.0];
+                            block.set_terminal(0, terminal).unwrap();
+                            let hash = match program
+                                .nodes()
+                                .iter()
+                                .find(|n| n.id == layout.slots()[0].node)
+                                .unwrap()
+                                .op
+                            {
+                                prism_render_material::OpticalOp::SurfaceClosure {
+                                    content_hash,
+                                    ..
+                                } => content_hash,
+                                _ => unreachable!(),
+                            };
+                            reference_terminals[hash as usize - 1].normal = [0.0, 0.0, 1.0];
+                            reference_terminals[hash as usize - 1].tangent = [1.0, 0.0, 0.0];
+                        }
+                        _ => {}
+                    }
+                    // The large frame is legal runtime data. Its CPU oracle
+                    // uses the equivalent unit frame to avoid a shared test
+                    // normalization overflow hiding a GPU regression.
+                    if mutation != 37 {
+                        for (index, slot) in layout.slots().iter().enumerate() {
+                            let hash = match program
+                                .nodes()
+                                .iter()
+                                .find(|n| n.id == slot.node)
+                                .unwrap()
+                                .op
+                            {
+                                prism_render_material::OpticalOp::SurfaceClosure {
+                                    content_hash,
+                                    ..
+                                } => content_hash,
+                                _ => unreachable!(),
+                            };
+                            block
+                                .set_terminal(
+                                    index,
+                                    match hash {
+                                        1 => top,
+                                        2 => bottom,
+                                        3 => upper,
+                                        _ => unreachable!(),
+                                    },
+                                )
+                                .unwrap();
+                        }
+                    }
+                    let mut nodes = program.nodes().to_vec();
+                    for (slot, input) in layout.inputs().iter().zip(block.inputs()) {
+                        nodes.iter_mut().find(|n| n.id == slot.node).unwrap().op = match *input {
+                            Input::Scalar(value) => {
+                                prism_render_material::OpticalOp::ScalarConstant { value }
+                            }
+                            Input::Coverage(value) => {
+                                prism_render_material::OpticalOp::CoverageConstant { value }
+                            }
+                            Input::Interface { eta_a, eta_b } => {
+                                prism_render_material::OpticalOp::Interface { eta_a, eta_b }
+                            }
+                            Input::Medium {
+                                absorption,
+                                thickness,
+                            } => prism_render_material::OpticalOp::Medium {
+                                absorption,
+                                thickness,
+                            },
+                        };
+                    }
+                    reference_program =
+                        prism_render_material::OpticalGraph::new(nodes, program.root())
+                            .unwrap()
+                            .admit(Default::default())
+                            .unwrap();
+                }
                 if textured {
                     let counts = layout
                         .slots()
@@ -274,6 +494,9 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
                     header.generation,
                     header.revision,
                 ));
+                if controls {
+                    dynamic_block = Some(block);
+                }
                 let base = header.optical_parameter_offset as usize;
                 match mutation {
                     2 => heap[base + 1] ^= 1,
@@ -288,13 +511,13 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
                         heap[base + layout.slots()[0].offset_words as usize + 17] =
                             0.5_f32.to_bits()
                     }
-                    8 => {
+                    8 if textured => {
                         heap[base
                             + layout.slots()[1].offset_words as usize
                             + layout.slots()[1].surface_words as usize
                             + 9] = u32::MAX
                     }
-                    9 => {
+                    9 if textured => {
                         heap[base
                             + layout.slots()[0].offset_words as usize
                             + layout.slots()[0].surface_words as usize
@@ -303,6 +526,71 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
                     12 => heap[base + 10] ^= 1,
                     13 => header.texture_offset = 1,
                     _ => {}
+                }
+                if let Some([interface, medium, weight, coverage]) = control_nodes {
+                    let address = |node| {
+                        base + layout
+                            .inputs()
+                            .iter()
+                            .find(|s| s.node == node)
+                            .unwrap()
+                            .offset_words as usize
+                    };
+                    match mutation {
+                        8 | 21 => heap[address(interface)] = (-1.0f32).to_bits(),
+                        9 | 22 => heap[address(interface) + 1] = f32::NAN.to_bits(),
+                        10 | 23 => heap[address(interface) + 2] = 1,
+                        11 | 24 => heap[address(medium)] = (-0.1f32).to_bits(),
+                        25 => {
+                            heap[address(medium)] = f32::MAX.to_bits();
+                            heap[address(medium) + 3] = 2f32.to_bits();
+                        }
+                        26 => heap[address(weight)] = 1.1f32.to_bits(),
+                        27 => heap[address(coverage)] = f32::NAN.to_bits(),
+                        28 => heap[base] = 2,
+                        29 => heap[address(weight) + 1] = 1,
+                        30 => heap[address(interface) + 1] = f32::MAX.to_bits(),
+                        31 => heap[address(interface) + 1] = 1,
+                        38 => heap[base + 6] ^= 1, // Wrong owner revision.
+                        39 => heap[base + 4] ^= 1, // Wrong owner surface offset.
+                        40 => heap[address(weight)] = f32::NAN.to_bits(),
+                        41 => heap[address(weight)] = f32::INFINITY.to_bits(),
+                        42 => heap[address(weight)] = (-0.1f32).to_bits(),
+                        43 => heap[address(coverage)] = f32::INFINITY.to_bits(),
+                        44 => heap[address(coverage)] = (-0.1f32).to_bits(),
+                        45 => heap[address(coverage)] = 1.1f32.to_bits(),
+                        46 => heap[address(interface)] = f32::INFINITY.to_bits(),
+                        47 => heap[address(interface) + 1] = f32::INFINITY.to_bits(),
+                        48 => heap[address(interface)] = f32::NAN.to_bits(),
+                        49 => heap[address(medium)] = f32::NAN.to_bits(),
+                        50 => heap[address(medium) + 1] = f32::INFINITY.to_bits(),
+                        51 => heap[address(medium) + 3] = f32::NAN.to_bits(),
+                        52 => heap[address(medium) + 3] = f32::INFINITY.to_bits(),
+                        53 => heap[address(medium) + 3] = (-0.1f32).to_bits(),
+                        // Both IORs and their ratio are finite and normal;
+                        // only squaring the ratio overflows/underflows.
+                        54 => heap[address(interface) + 1] = 1.0e20f32.to_bits(),
+                        55 => heap[address(interface) + 1] = 1.0e-20f32.to_bits(),
+                        56 => {
+                            heap[address(interface)] = f32::MIN_POSITIVE.to_bits();
+                            heap[address(interface) + 1] = f32::MAX.to_bits();
+                        }
+                        57 => {
+                            heap[address(interface)] = f32::MAX.to_bits();
+                            heap[address(interface) + 1] = f32::MIN_POSITIVE.to_bits();
+                        }
+                        58 => heap[address(weight) + 2] = 1,
+                        59 => heap[address(weight) + 3] = 1,
+                        60..=62 => heap[address(coverage) + (mutation - 59) as usize] = 1,
+                        63 => heap[address(interface) + 3] = 1,
+                        64 => heap[address(medium) + 2] = f32::NAN.to_bits(),
+                        65 => heap[address(medium)] = f32::INFINITY.to_bits(),
+                        66 => heap[address(weight)] = f32::NEG_INFINITY.to_bits(),
+                        67 => heap[address(coverage)] = f32::NEG_INFINITY.to_bits(),
+                        68 => heap[address(interface)] = 0,
+                        69 => heap[address(interface) + 1] = 0,
+                        _ => {}
+                    }
                 }
             }
             header.execution_plan_index = 0;
@@ -370,7 +658,9 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
                 .read_buffer(f.pass.response_output, f.pass.response_output_size_bytes)
                 .unwrap();
             let words = bytemuck::cast_slice::<u8, f32>(&words);
-            if mutation >= 2 {
+            if mutation >= 2
+                && !(controls && ((14..=20).contains(&mutation) || (32..=37).contains(&mutation)))
+            {
                 assert!(
                     words[..16].iter().all(|value| *value == 0.0),
                     "mutation={mutation}: invalid span/layout/owner must clear response"
@@ -424,7 +714,7 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
                     None
                 }
             }
-            let cpu = CompiledLayeredResponse::compile(program.clone()).unwrap();
+            let cpu = CompiledLayeredResponse::compile(reference_program).unwrap();
             let mut work = cpu.workspace();
             let ctx = LayeredShadingContext {
                 frame: ShadingFrame {
@@ -442,7 +732,7 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
             cpu.prepare(
                 &mut work,
                 &Provider(
-                    [top, bottom, upper],
+                    reference_terminals,
                     textured.then(|| layer_test_texels(mutation == 1)),
                     textured && mutation == 1,
                 ),
@@ -469,7 +759,7 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
                 for c in 0..3 {
                     assert!(
                         (words[group + c] - values[c]).abs() < 0.003,
-                        "tilted={tilted}, response[{}]: GPU {} CPU {}",
+                        "tilted={tilted}, mutation={mutation}, response[{}]: GPU {} CPU {}",
                         group + c,
                         words[group + c],
                         values[c]
@@ -484,9 +774,54 @@ fn run_directional_layered_response(bound: bool, textured: bool) {
                     expected.radiance()
                 );
             }
-            assert_eq!(words[15], 1.0);
-            if mutation == 0 {
+            if controls {
+                assert!((words[15] - expected.alpha).abs() < 0.00001);
+            } else {
+                assert_eq!(words[15], 1.0);
+            }
+            assert!((hdr[0][3] - expected.alpha).abs() < 0.001);
+            if controls {
+                if mutation == 0 {
+                    if let Some(baseline) = input_baseline {
+                        assert_eq!(
+                            &words[..16],
+                            &baseline,
+                            "restoring valid input must recover the response"
+                        );
+                    } else {
+                        input_baseline = Some(words[..16].try_into().unwrap());
+                    }
+                } else if matches!(mutation, 14 | 15 | 32 | 33 | 34 | 35) && density != 0.0 {
+                    let baseline = input_baseline.unwrap();
+                    assert!(
+                        (0..15).any(|c| (words[c] - baseline[c]).abs() > 1.0e-5),
+                        "mutation={mutation}: isolated optical input must change GPU response"
+                    );
+                } else if matches!(mutation, 16 | 17) {
+                    let baseline = input_baseline.unwrap();
+                    assert_ne!(
+                        words[15], baseline[15],
+                        "coverage must update response alpha"
+                    );
+                    for c in 0..15 {
+                        assert!(
+                            (words[c] - baseline[c]).abs() < 1.0e-5,
+                            "coverage must leave unpremultiplied radiance unchanged"
+                        );
+                    }
+                } else if mutation == 37 && !tilted {
+                    let baseline = input_baseline.unwrap();
+                    for c in 0..16 {
+                        assert!(
+                            (words[c] - baseline[c]).abs() < 0.003,
+                            "large legal frame must match the equivalent unit frame"
+                        );
+                    }
+                }
+            }
+            if mutation == 0 && !baseline_recorded {
                 baselines.push(hdr[0]);
+                baseline_recorded = true;
             }
         }
     }

@@ -93,7 +93,10 @@ impl MaterialDefinition {
             let mut metadata = provided.metadata.clone();
             metadata.dynamic = generated.metadata.dynamic;
             metadata.network_sync = generated.metadata.network_sync;
-            if metadata != generated.metadata || provided.default != generated.default {
+            if metadata != generated.metadata
+                || provided.default != generated.default
+                || provided.target != generated.target
+            {
                 return Err(InstanceValidationError::SchemaMismatch);
             }
         }
@@ -136,7 +139,15 @@ impl MaterialDefinition {
         let program_key = MaterialProgramTopologyKey {
             material_abi_version: crate::MATERIAL_ABI_VERSION,
             compiled_artifact: descriptor.compiled_artifact,
-            topology_hash: schema_topology_hash(&normalized, &descriptor.override_schema),
+            topology_hash: schema_topology_hash(
+                &normalized,
+                &descriptor.override_schema,
+                descriptor
+                    .template
+                    .optical_parameters
+                    .as_ref()
+                    .map(|data| data.layout().hash()),
+            ),
             resource_layout_hash: layout_hash(&descriptor.template),
         };
         Ok(Self {
@@ -233,9 +244,9 @@ pub(super) fn canonical_float(value: f32) -> u32 {
     }
 }
 
-fn topology_hash(material: &NormalizedMaterial) -> u64 {
+fn topology_hash(material: &NormalizedMaterial, bound_optical_layout: Option<u64>) -> u64 {
     let mut hash = ContentHasher::new();
-    hash.text("Prism.MaterialTopology.v1");
+    hash.text("Prism.MaterialTopology.v2");
     hash.u32(material.output.0);
     hash.u64(material.nodes.len() as u64);
     for (id, node) in &material.nodes {
@@ -342,12 +353,13 @@ fn topology_hash(material: &NormalizedMaterial) -> u64 {
             }
         }
     }
-    hash.u64(
+    hash.u32(u32::from(bound_optical_layout.is_some()));
+    hash.u64(bound_optical_layout.unwrap_or_else(|| {
         material
             .optical_program
             .as_ref()
-            .map_or(0, |p| p.hash().get()),
-    );
+            .map_or(0, |p| p.hash().get())
+    }));
     hash.finish()
 }
 
@@ -364,10 +376,14 @@ fn hash_program(hash: &mut ContentHasher, program: crate::ProgramRef) {
     }
 }
 
-fn schema_topology_hash(material: &NormalizedMaterial, schema: &InstanceOverrideSchema) -> u64 {
+fn schema_topology_hash(
+    material: &NormalizedMaterial,
+    schema: &InstanceOverrideSchema,
+    bound_optical_layout: Option<u64>,
+) -> u64 {
     let mut hash = ContentHasher::new();
     hash.text("Prism.MaterialStaticParameters.v1");
-    hash.u64(topology_hash(material));
+    hash.u64(topology_hash(material, bound_optical_layout));
     for field in schema.fields.values() {
         if let OverrideTarget::Parameter(slot) = field.target {
             hash.u32(slot);

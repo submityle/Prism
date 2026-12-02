@@ -1,6 +1,9 @@
 use super::*;
 use crate::{evaluate_principled_direct_channels, ShadingQuality};
-use prism_render_material::OpticalGraphBuilder;
+use prism_render_material::{
+    directional_codegen::DirectionalOpticalTerminal,
+    directional_parameters::DirectionalParameterLayout, OpticalGraph, OpticalGraphBuilder,
+};
 
 struct Provider {
     terminals: Vec<(u64, LayeredTerminal)>,
@@ -98,6 +101,497 @@ fn near(actual: [f32; 3], expected: [f32; 3]) {
         assert!(
             (actual[c] - expected[c]).abs() < 1.0e-5,
             "{actual:?} != {expected:?}"
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpticalInputs {
+    weight: f32,
+    coverage: f32,
+    eta_a: f32,
+    eta_b: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+}
+
+impl Default for OpticalInputs {
+    fn default() -> Self {
+        Self {
+            weight: 0.2,
+            coverage: 0.8,
+            eta_a: 1.0,
+            eta_b: 1.2,
+            absorption: [0.1, 0.2, 0.3],
+            thickness: 0.5,
+        }
+    }
+}
+
+// Every source has two consumers. Source slots are interleaved with surface
+// operations so a surface-op index cannot accidentally act as an input index.
+fn shared_input_graph(values: OpticalInputs) -> (CompiledLayeredResponse, [OpticalNodeId; 4]) {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let a = b.surface_with_content_hash(schema, 1).unwrap();
+    let z = b.surface_with_content_hash(schema, 2).unwrap();
+    let weight = b.scalar(values.weight).unwrap();
+    let mixed = b.mix(a, z, weight).unwrap();
+    let mask = b.coverage_mask(values.coverage).unwrap();
+    let covered_a = b.coverage(a, mask).unwrap();
+    let covered_mix = b.coverage(mixed, mask).unwrap();
+    let interface = b.interface(values.eta_a, values.eta_b).unwrap();
+    let medium = b.medium(values.absorption, values.thickness).unwrap();
+    let first = b.layer(covered_a, covered_mix, interface, medium).unwrap();
+    let second = b.layer(covered_a, first, interface, medium).unwrap();
+    let root = b.mix(first, second, weight).unwrap();
+    (
+        CompiledLayeredResponse::compile(b.finish(root, Default::default()).unwrap()).unwrap(),
+        [
+            weight.node_id(),
+            mask.node_id(),
+            interface.node_id(),
+            medium.node_id(),
+        ],
+    )
+}
+
+fn input_block(program: &CompiledLayeredResponse) -> DirectionalParameterBlock {
+    let layout = Arc::new(DirectionalParameterLayout::compile(program.program()).unwrap());
+    // Optical input preparation uses the provider, independently of these
+    // unsampled terminal payloads in the material parameter block.
+    let terminals = layout
+        .slots()
+        .iter()
+        .map(|_| DirectionalOpticalTerminal::new(Default::default(), [1.0; 3]).unwrap())
+        .collect();
+    DirectionalParameterBlock::new(layout, terminals).unwrap()
+}
+
+fn set_inputs(
+    block: &mut DirectionalParameterBlock,
+    nodes: [OpticalNodeId; 4],
+    values: OpticalInputs,
+) {
+    for (node, value) in nodes.into_iter().zip([
+        DirectionalInputValue::Scalar(values.weight),
+        DirectionalInputValue::Coverage(values.coverage),
+        DirectionalInputValue::Interface {
+            eta_a: values.eta_a,
+            eta_b: values.eta_b,
+        },
+        DirectionalInputValue::Medium {
+            absorption: values.absorption,
+            thickness: values.thickness,
+        },
+    ]) {
+        block.set_input(node, value).unwrap();
+    }
+}
+
+fn optical_provider() -> Provider {
+    let mut top = terminal(
+        SurfaceSample {
+            base_color: [0.7, 0.2, 0.1],
+            perceptual_roughness: 0.3,
+            transmission: 0.4,
+            thin_walled: 1.0,
+            geometry_opacity: 0.7,
+            emissive: [0.03, 0.01, 0.02],
+            ..Default::default()
+        },
+        [0.9, 0.8, 0.7],
+    );
+    top.normal = [0.0, 0.6, 0.8];
+    provider(
+        top,
+        terminal(
+            SurfaceSample {
+                base_color: [0.1, 0.3, 0.8],
+                perceptual_roughness: 0.6,
+                transmission: 0.6,
+                thin_walled: 1.0,
+                geometry_opacity: 0.9,
+                emissive: [0.2, 0.4, 0.1],
+                ..Default::default()
+            },
+            [0.4, 0.5, 0.6],
+        ),
+    )
+}
+
+fn near_response(actual: &ResponseOutput, expected: &ResponseOutput) {
+    near(actual.direct, expected.direct);
+    near(actual.transmission, expected.transmission);
+    near(actual.emission, expected.emission);
+    assert!((actual.alpha - expected.alpha).abs() < 1.0e-6);
+}
+
+#[test]
+fn runtime_optical_inputs_match_independently_recompiled_graphs() {
+    let defaults = OpticalInputs::default();
+    let (program, nodes) = shared_input_graph(defaults);
+    let mut block = input_block(&program);
+    let p = optical_provider();
+    let mut workspace = program.workspace();
+    let budget = ShadingQuality::High.budget();
+    let samples = [
+        light(),
+        DirectLightSample {
+            direction: [0.6, 0.0, 0.8],
+            ..light()
+        },
+        DirectLightSample {
+            direction: [0.0, 0.8, 0.6],
+            ..light()
+        },
+        DirectLightSample {
+            direction: [0.0, 0.0, -1.0],
+            ..light()
+        },
+    ];
+    for values in [
+        defaults,
+        OpticalInputs {
+            weight: 0.0,
+            ..defaults
+        },
+        OpticalInputs {
+            weight: 1.0,
+            ..defaults
+        },
+        OpticalInputs {
+            coverage: 0.0,
+            ..defaults
+        },
+        OpticalInputs {
+            coverage: 1.0,
+            ..defaults
+        },
+        OpticalInputs {
+            eta_a: 1.33,
+            eta_b: 1.7,
+            ..defaults
+        },
+        // The oblique views/lights also exercise runtime total internal reflection.
+        OpticalInputs {
+            eta_a: 1.7,
+            eta_b: 1.0,
+            ..defaults
+        },
+        OpticalInputs {
+            absorption: [0.4, 0.1, 0.7],
+            ..defaults
+        },
+        OpticalInputs {
+            thickness: 0.0,
+            ..defaults
+        },
+        OpticalInputs {
+            thickness: 1.8,
+            ..defaults
+        },
+        OpticalInputs {
+            weight: 0.73,
+            coverage: 0.25,
+            eta_a: 1.33,
+            eta_b: 1.6,
+            absorption: [0.5, 0.2, 0.8],
+            thickness: 1.3,
+        },
+    ] {
+        set_inputs(&mut block, nodes, values);
+        // Rebuild the authored graph from values, without reading the block or
+        // patching the runtime workspace, to form the static CPU oracle.
+        let (oracle, _) = shared_input_graph(values);
+        let mut reference = oracle.workspace();
+        for view in [[0.0, 0.0, 1.0], [0.6, 0.0, 0.8]] {
+            let mut ctx = context();
+            ctx.frame.view = view;
+            program
+                .prepare_with_inputs(&mut workspace, &p, &ctx, &block)
+                .unwrap();
+            oracle.prepare(&mut reference, &p, &ctx).unwrap();
+            for sample in samples {
+                near_response(
+                    &program
+                        .evaluate_direct(&mut workspace, sample, &budget)
+                        .unwrap(),
+                    &oracle
+                        .evaluate_direct(&mut reference, sample, &budget)
+                        .unwrap(),
+                );
+            }
+            near_response(
+                &program.emission(&mut workspace, &budget).unwrap(),
+                &oracle.emission(&mut reference, &budget).unwrap(),
+            );
+            near_response(
+                &program
+                    .integrate_direct_samples(&mut workspace, samples, samples.len(), &budget)
+                    .unwrap(),
+                &oracle
+                    .integrate_direct_samples(&mut reference, samples, samples.len(), &budget)
+                    .unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_runtime_coverage_changes_alpha_without_changing_transport() {
+    let defaults = OpticalInputs::default();
+    let (program, nodes) = shared_input_graph(defaults);
+    let mut block = input_block(&program);
+    let mut w = program.workspace();
+    let p = optical_provider();
+    let budget = ShadingQuality::High.budget();
+    let mut baseline: Option<ResponseOutput> = None;
+    for coverage in [1.0, 0.25, 0.0] {
+        block
+            .set_input(nodes[1], DirectionalInputValue::Coverage(coverage))
+            .unwrap();
+        program
+            .prepare_with_inputs(&mut w, &p, &context(), &block)
+            .unwrap();
+        let actual = program
+            .integrate_direct_samples(&mut w, [light()], 1, &budget)
+            .unwrap();
+        let a = p.terminals[0].1.surface.geometry_opacity;
+        let z = p.terminals[1].1.surface.geometry_opacity;
+        let mixed = a * (1.0 - defaults.weight) + z * defaults.weight;
+        let first = a * coverage * mixed * coverage;
+        let expected = first * (1.0 - defaults.weight) + a * coverage * first * defaults.weight;
+        assert!((actual.alpha - expected).abs() < 1.0e-6);
+        if let Some(base) = &baseline {
+            near(actual.direct, base.direct);
+            near(actual.transmission, base.transmission);
+            near(actual.emission, base.emission);
+        } else {
+            assert!(actual.direct.iter().any(|v| *v > 0.0));
+            assert!(actual.transmission.iter().any(|v| *v > 0.0));
+            assert!(actual.emission.iter().any(|v| *v > 0.0));
+            baseline = Some(actual);
+        }
+    }
+}
+
+#[test]
+fn runtime_prepare_snapshots_each_workspace_and_static_prepare_restores_defaults() {
+    let defaults = OpticalInputs::default();
+    let changed = OpticalInputs {
+        weight: 0.75,
+        coverage: 0.2,
+        eta_a: 1.33,
+        eta_b: 1.6,
+        absorption: [0.5, 0.2, 0.8],
+        thickness: 2.0,
+    };
+    let (program, nodes) = shared_input_graph(defaults);
+    let (oracle, _) = shared_input_graph(changed);
+    let mut block = input_block(&program);
+    let p = optical_provider();
+    let budget = ShadingQuality::High.budget();
+    let mut a = program.workspace();
+    let mut b = program.workspace();
+    let storage = (a.ops.as_ptr(), a.terminals.as_ptr(), a.values.as_ptr());
+    program
+        .prepare_with_inputs(&mut a, &p, &context(), &block)
+        .unwrap();
+    let baseline = program
+        .integrate_direct_samples(&mut a, [light()], 1, &budget)
+        .unwrap();
+    set_inputs(&mut block, nodes, changed);
+    program
+        .prepare_with_inputs(&mut b, &p, &context(), &block)
+        .unwrap();
+    let updated = program
+        .integrate_direct_samples(&mut b, [light()], 1, &budget)
+        .unwrap();
+    near_response(&updated, &{
+        let mut w = oracle.workspace();
+        oracle.prepare(&mut w, &p, &context()).unwrap();
+        oracle
+            .integrate_direct_samples(&mut w, [light()], 1, &budget)
+            .unwrap()
+    });
+    assert_ne!(baseline, updated);
+    // Mutating the material and preparing another worker cannot change a point
+    // already prepared by this worker.
+    near_response(
+        &program
+            .integrate_direct_samples(&mut a, [light()], 1, &budget)
+            .unwrap(),
+        &baseline,
+    );
+    for _ in 0..4 {
+        program
+            .prepare_with_inputs(&mut a, &p, &context(), &block)
+            .unwrap();
+        near_response(
+            &program
+                .integrate_direct_samples(&mut a, [light()], 1, &budget)
+                .unwrap(),
+            &updated,
+        );
+        program.prepare(&mut a, &p, &context()).unwrap();
+        near_response(
+            &program
+                .integrate_direct_samples(&mut a, [light()], 1, &budget)
+                .unwrap(),
+            &baseline,
+        );
+        assert_eq!(
+            storage,
+            (a.ops.as_ptr(), a.terminals.as_ptr(), a.values.as_ptr())
+        );
+    }
+}
+
+fn assert_not_prepared(program: &CompiledLayeredResponse, w: &mut LayeredWorkspace) {
+    let budget = ShadingQuality::High.budget();
+    assert_eq!(
+        program.evaluate_direct(w, light(), &budget).unwrap_err(),
+        LayeredEvaluationError::NotPrepared
+    );
+    assert_eq!(
+        program.emission(w, &budget).unwrap_err(),
+        LayeredEvaluationError::NotPrepared
+    );
+    assert_eq!(
+        program
+            .integrate_direct_samples(w, [], 0, &budget)
+            .unwrap_err(),
+        LayeredEvaluationError::NotPrepared
+    );
+}
+
+#[test]
+fn foreign_optical_layouts_invalidate_preparation_and_allow_recovery() {
+    let defaults = OpticalInputs::default();
+    let (program, sources) = shared_input_graph(defaults);
+    let (foreign, _) = shared_input_graph(OpticalInputs {
+        weight: 0.6,
+        ..defaults
+    });
+    let valid = input_block(&program);
+    let same_topology = input_block(&foreign);
+    assert_eq!(valid.layout().hash(), same_topology.layout().hash());
+    assert!(!same_topology.layout().matches(program.program()));
+    // Canonical hashes omit node ids. The layout's matches() contract must
+    // still reject different source identities before binding dense slots.
+    let mut nodes = program.program().nodes().to_vec();
+    let shifted = OpticalNodeId::new(1_000);
+    for node in &mut nodes {
+        if node.id == sources[0] {
+            node.id = shifted;
+        }
+        if let OpticalOp::Mix { weight, .. } = &mut node.op {
+            if *weight == sources[0] {
+                *weight = shifted;
+            }
+        }
+    }
+    let renumbered = CompiledLayeredResponse::compile(
+        OpticalGraph::new(nodes, program.program().root())
+            .unwrap()
+            .admit(Default::default())
+            .unwrap(),
+    )
+    .unwrap();
+    let wrong_sources = input_block(&renumbered);
+    assert_eq!(renumbered.program().hash(), program.program().hash());
+    assert_eq!(wrong_sources.layout().hash(), valid.layout().hash());
+    assert!(!wrong_sources.layout().matches(program.program()));
+    let incompatible = input_block(&layer([0.1; 3], 0.2, 1.3));
+    let p = optical_provider();
+    let mut w = program.workspace();
+    let budget = ShadingQuality::High.budget();
+    for bad in [&same_topology, &wrong_sources, &incompatible] {
+        program
+            .prepare_with_inputs(&mut w, &p, &context(), &valid)
+            .unwrap();
+        assert_eq!(
+            program
+                .prepare_with_inputs(&mut w, &p, &context(), bad)
+                .unwrap_err(),
+            LayeredEvaluationError::InputLayoutMismatch,
+        );
+        assert_not_prepared(&program, &mut w);
+        // A separately constructed layout for the exact authored program is valid.
+        let equivalent = input_block(&program);
+        program
+            .prepare_with_inputs(&mut w, &p, &context(), &equivalent)
+            .unwrap();
+        near_response(
+            &program.evaluate_direct(&mut w, light(), &budget).unwrap(),
+            &eval(&program, &p, &context(), light()),
+        );
+    }
+    assert_eq!(
+        foreign
+            .prepare_with_inputs(&mut w, &p, &context(), &same_topology)
+            .unwrap_err(),
+        LayeredEvaluationError::WorkspaceMismatch,
+    );
+    assert_not_prepared(&program, &mut w);
+    program
+        .prepare_with_inputs(&mut w, &p, &context(), &valid)
+        .unwrap();
+    assert!(program.evaluate_direct(&mut w, light(), &budget).is_ok());
+}
+
+#[test]
+fn runtime_prepare_context_and_sampling_failures_invalidate_and_recover() {
+    let (program, nodes) = shared_input_graph(OpticalInputs::default());
+    let mut block = input_block(&program);
+    set_inputs(
+        &mut block,
+        nodes,
+        OpticalInputs {
+            weight: 0.65,
+            ..Default::default()
+        },
+    );
+    let p = optical_provider();
+    let mut w = program.workspace();
+    let budget = ShadingQuality::High.budget();
+    program
+        .prepare_with_inputs(&mut w, &p, &context(), &block)
+        .unwrap();
+    let expected = program
+        .integrate_direct_samples(&mut w, [light()], 1, &budget)
+        .unwrap();
+    let mut invalid_context = context();
+    invalid_context.frame.view[0] = f32::NAN;
+    assert_eq!(
+        program
+            .prepare_with_inputs(&mut w, &p, &invalid_context, &block)
+            .unwrap_err(),
+        LayeredEvaluationError::InvalidContext,
+    );
+    assert_not_prepared(&program, &mut w);
+    let missing = Provider { terminals: vec![] };
+    let mut invalid = optical_provider();
+    invalid.terminals[1].1.surface.emissive[0] = f32::NAN;
+    for bad in [&missing, &invalid] {
+        program
+            .prepare_with_inputs(&mut w, &p, &context(), &block)
+            .unwrap();
+        assert!(matches!(
+            program.prepare_with_inputs(&mut w, bad, &context(), &block),
+            Err(LayeredEvaluationError::MissingTerminal(_)
+                | LayeredEvaluationError::InvalidTerminal(_))
+        ));
+        assert_not_prepared(&program, &mut w);
+        program
+            .prepare_with_inputs(&mut w, &p, &context(), &block)
+            .unwrap();
+        near_response(
+            &program
+                .integrate_direct_samples(&mut w, [light()], 1, &budget)
+                .unwrap(),
+            &expected,
         );
     }
 }
@@ -219,6 +713,28 @@ fn total_internal_reflection_and_geometry_backfaces_close_the_path() {
     assert_eq!(
         eval(&program, &provider(clear(), bottom), &context(), l).direct,
         [0.0; 3]
+    );
+}
+
+#[test]
+fn exiting_interface_keeps_exact_dielectric_fresnel_below_unit_ior_ratio() {
+    // At normal incidence the independent two-index expression is closed form.
+    // A material helper clamping eta above one would incorrectly return 1 here.
+    for eta in [1.0_f32 / 1.5, 1.1 / 1.4, 1.0, 1.5] {
+        let reflection = ((1.0 - eta) / (1.0 + eta)).powi(2);
+        near(
+            interface_beam(1.0, eta, [0.0; 3], 0.0),
+            [1.0 - reflection; 3],
+        );
+    }
+    // Reciprocity: the same lossless interface has equal power reflectance
+    // from the two matched Snell directions, including an exiting ray.
+    let eta = 1.0_f32 / 1.5;
+    let cos_i = 0.9_f32;
+    let cos_t = (1.0 - (1.0 - cos_i * cos_i) / (eta * eta)).sqrt();
+    near(
+        interface_beam(cos_i, eta, [0.0; 3], 0.0),
+        interface_beam(cos_t, 1.0 / eta, [0.0; 3], 0.0),
     );
 }
 

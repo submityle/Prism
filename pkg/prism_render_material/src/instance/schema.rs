@@ -24,6 +24,8 @@ pub enum InstanceColorSpace {
 pub enum InstanceUnit {
     Unitless,
     SceneLength,
+    /// Absorption coefficients expressed per scene unit.
+    InverseSceneLength,
     Micrometers,
     Nits,
     Radians,
@@ -81,11 +83,12 @@ pub struct InstanceOverrideMetadata {
     pub required_capabilities: CapabilitySet,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum OverrideTarget {
     Surface(usize),
     LayerSurface(usize, usize),
     LayerFrame(usize, u8),
+    OpticalInput(usize, u8),
     Dynamic(u32),
     Texture(usize),
     Parameter(u32),
@@ -307,6 +310,83 @@ impl InstanceOverrideSchema {
                                 value[0], value[1], value[2], 0.0,
                             ]),
                             target: OverrideTarget::LayerFrame(layer, kind),
+                        },
+                    );
+                }
+            }
+            use crate::directional_parameters::DirectionalInputValue as Input;
+            for (index, (slot, value)) in optical
+                .layout()
+                .inputs()
+                .iter()
+                .zip(optical.inputs())
+                .enumerate()
+            {
+                // One source has one set of names even when several layers use
+                // it. IOR pairs and absorption/thickness validate together later.
+                let mut declarations = Vec::new();
+                match *value {
+                    Input::Scalar(v) | Input::Coverage(v) => declarations.push((
+                        "value",
+                        InstanceOverrideValue::Scalar(v),
+                        InstanceValueType::Scalar,
+                        InstanceUnit::Unitless,
+                        0.0,
+                        1.0,
+                    )),
+                    Input::Interface { eta_a, eta_b } => {
+                        for (name, v) in [("eta_a", eta_a), ("eta_b", eta_b)] {
+                            declarations.push((
+                                name,
+                                InstanceOverrideValue::Scalar(v),
+                                InstanceValueType::Scalar,
+                                InstanceUnit::Unitless,
+                                f32::MIN_POSITIVE,
+                                f32::MAX,
+                            ));
+                        }
+                    }
+                    Input::Medium {
+                        absorption,
+                        thickness,
+                    } => {
+                        declarations.push((
+                            "absorption",
+                            InstanceOverrideValue::Vector([
+                                absorption[0],
+                                absorption[1],
+                                absorption[2],
+                                0.0,
+                            ]),
+                            InstanceValueType::Vector,
+                            InstanceUnit::InverseSceneLength,
+                            0.0,
+                            f32::MAX,
+                        ));
+                        declarations.push((
+                            "thickness",
+                            InstanceOverrideValue::Scalar(thickness),
+                            InstanceValueType::Scalar,
+                            InstanceUnit::SceneLength,
+                            0.0,
+                            f32::MAX,
+                        ));
+                    }
+                }
+                if schema.fields.len() + declarations.len() > MAX_INSTANCE_SCHEMA_FIELDS {
+                    return Err(InstanceValidationError::InputLimit);
+                }
+                for (lane, (suffix, default, kind, unit, min, max)) in
+                    declarations.into_iter().enumerate()
+                {
+                    let name = alloc::format!("optical:{}:{suffix}", slot.node.get());
+                    schema.fields.insert(
+                        name.clone(),
+                        InstanceOverrideField {
+                            name,
+                            default,
+                            target: OverrideTarget::OpticalInput(index, lane as u8),
+                            metadata: numeric_metadata(kind, InstanceValueRange { min, max }, unit),
                         },
                     );
                 }

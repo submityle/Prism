@@ -2,7 +2,19 @@
 
 > **2026-11-09 目标边界（当前权威）**：Shader package、PSO、队列与缓存的目标消费者是 Prism 原生 prism_render_app、Prism RHI 与 prism_render_graph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 仅为历史/排除项，不是 shader package、driver binary 或验收闭环的实现前提。
 
-## 当前审计结论（2026-11-12，native Prism）
+## 2026-12-02 bound 光学程序身份边界
+
+方向性 bound 源码/布局 hash 排除 runtime terminal 数值、content key 与光学源默认值，
+保留有序拓扑、closure schema、ABI 和固定字段布局；对应 definition topology key 使用该
+bound 布局。原始 authored 图 hash 与完整节点顺序另用于 owner admission，避免重编号绕过
+槽位校验。实例 schema 准入核对真实 override target，拒绝同名旧索引。
+
+严格物理 Metal 已验证同一 Native fixture/pipeline 上的层参数、纹理与光学源更新；GI 多个
+独立 hit 材质也共享同一程序。精确 authored optical program 的 catalog 注册尚未实现跨定义
+可执行入口去重，故不声称新增相同布局定义后整个链接包/PSO 不重建。完整 driver binary、
+跨设备与性能门禁仍开放，详见材质核验报告 §8.33。
+
+## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native package identity、permutation/descriptor 校验、PSO/cache key、queue/lifecycle 契约以及 Rust/WESL ABI 检查已有源码和局部测试证据；Metal 非空场景 surface encode/GBuffer、固定 Unlit composite readback 和固定单材质 Lit response/composite parity 均已通过，composite ABI 已收敛到 Metal 可用的 storage-buffer 预算。它们证明身份和局部 command path 的约束，不证明整个 shader package 已产生正确画面。
 

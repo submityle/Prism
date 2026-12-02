@@ -6,6 +6,9 @@ mod registry_tests;
 #[path = "layer_tests.rs"]
 mod layer_tests;
 
+#[path = "../../text/unit/instance_optical_inputs.rs"]
+mod optical_input_tests;
+
 use super::*;
 use crate::{ClosureKind, MaterialGraph, MaterialNode, MaterialNodeId, MaterialValue};
 use alloc::{string::ToString, vec};
