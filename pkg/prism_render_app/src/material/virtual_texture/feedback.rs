@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     mem::{offset_of, size_of},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
 };
 
 use prism_ecs::prelude::{Res, ResMut, Resource, World};
@@ -526,6 +526,7 @@ pub(crate) fn capture_feedback<I>(
     };
     // Eligibility was proven before cloning the cache reference. A pending
     // ticket, graph lease or completion callback prevents entering this path.
+    batch.last_used.store(frame, Ordering::Relaxed);
     batch.write_uniforms(&views, &sampling, runtime.queue());
     let graph = batch.graph(&views, &sampling);
     state.last_capture = Some(frame);
@@ -989,6 +990,7 @@ struct Batch<D: RenderDevice> {
     uniforms: Vec<rhi::BufferId>,
     groups: Vec<rhi::BindGroupId>,
     records: usize,
+    last_used: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1005,13 +1007,18 @@ fn batch_slot<D: RenderDevice>(batches: &[Arc<Batch<D>>], key: &BatchKey) -> Bat
         .position(|batch| Arc::strong_count(batch) == 1 && batch.key == *key)
     {
         BatchSlot::Reuse(index)
-    } else if let Some(index) = batches
+    } else if batches.len() < MAX_PENDING {
+        // Two rotating raster streams need two idle binding recipes. Evicting
+        // the first idle recipe before filling the fixed cache causes a new
+        // bind group every frame, even after all GPU work has completed.
+        BatchSlot::Allocate
+    } else if let Some((index, _)) = batches
         .iter()
-        .position(|batch| Arc::strong_count(batch) == 1)
+        .enumerate()
+        .filter(|(_, batch)| Arc::strong_count(batch) == 1)
+        .min_by_key(|(_, batch)| batch.last_used.load(Ordering::Relaxed))
     {
         BatchSlot::Replace(index)
-    } else if batches.len() < MAX_PENDING {
-        BatchSlot::Allocate
     } else {
         BatchSlot::Busy
     }
@@ -1034,6 +1041,7 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
             uniforms: Vec::new(),
             groups: Vec::new(),
             records,
+            last_used: AtomicU64::new(0),
         };
         let device = &batch.pipeline.device;
         let output = device.create_buffer(&rhi::BufferDescriptor::new(
@@ -1242,3 +1250,7 @@ impl<D: RenderDevice> Drop for Batch<D> {
 #[cfg(test)]
 #[path = "feedback_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "masked_cache_tests.rs"]
+mod masked_cache_tests;
