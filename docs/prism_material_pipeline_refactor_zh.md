@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（开发增量见 §17.7.8、§17.9.5 和核验文档 §8.27；既有 Metal 局部主帧、GI 与单材质 reference 结果保留其原始范围。完整方向性 GPU 层栈、作者工具、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（开发增量见 §17.7.9、§17.9.6 和核验文档 §8.29；Metal 方向性分层及既有主帧、GI 与单材质 reference 结果保留其原始范围。完整动态 GPU 层栈、作者工具、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU 核心、定义/实例事务及作者编译报告已落地；模型边界见 §17.7.8，开发与验收状态见核验文档 §8.27。L0–L3 整体仍未完成，既有静态 transport shader 不代表独立多层 BSDF 完成。
+> 开发更新（2026-12-02）：方向性层栈 CPU/静态 GPU 核心、实例到 registry 的 CPU 事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.9，开发与验收状态见核验文档 §8.29。L0–L3 整体仍未完成，静态 GPU 局部对照不代表完整分层交付。
 
 ---
 
@@ -1892,6 +1892,33 @@ punctual 光。面积光、IBL、ambient 的完整积分需要 lighting owner �
 预算决策、源节点和近似/替代资产诊断。终端节点数不是活动 BSDF 瓣数，IR instruction cost
 不是机器指令数，静态字节数不是峰值 GPU 驻留；缺少这些证据时报告保留 Unknown/Unverified。
 调用方必须检查 target admission，不能因返回了可编译 response 就绕过目标 profile 的拒绝。
+
+#### 17.7.9 静态方向性 GPU 分层开发增量（2026-12-02）
+
+`directional_codegen` 已把准入的光学拓扑展开为逐方向静态程序。每个终端保留独立 OpenPBR
+参数与切线空间法线/切线，调用 Native 与 GI 共用的生产 OpenPBR primitive；view-only pre
+在逐光循环外准备，图运算直线展开。入射 beam、出射 beam、两程介质吸收、发光和 coverage
+独立传递；嵌套层保留顺序。源节点 ID 不影响 executable，f32 常量保持可往返精度，生成源码
+另有 64 KiB 上限。当前 measured/glint 没有该路径的 table/footprint binding，明确拒绝。
+
+`MaterialArtifact::compile_runtime_response_with_directional_resolver` 使用既有不可变 optical
+执行表与 response link 进入 Native/GI。shader-local optical result 区分旧 transport payload
+与完整方向性响应，没有新增 storage buffer 布局或全屏闭包附件。方向性响应先求值并跳过
+不再使用的单块左右臂；当前与 response-level MaskBlend 同时出现时拒绝，避免悄悄覆盖合成。
+光学描述表只供 identity admission，composite 按静态程序求值；实际读取的 execution plan
+在 frame graph 中声明。新增 fabric 资源追加身份，不移动已有 lighting-map/params/identity ID。
+
+工作树已有物理 Metal 证据：Native seeded GBuffer fixture 中的单涂层与双独立涂层＋金属
+基底，包含独立法线、交换层序、吸收变化，response/HDR 与 CPU 单次传输模型对照；GI fixture
+执行真实 BVH hit→evaluator→candidate，并读取两个独立法线样本。**这些不是默认主世界发布
+到完整场景的 L1/L2 签发，也不是 realtime↔独立 path-traced reference parity。**
+
+仍缺少的开发内容必须继续实现：终端目前冻结到静态 package，尚未接入每层动态参数切片、
+纹理/normal map/VT 与实例资源布局，参数变化仍可能改变源码。Native 当前仅处理 directional/
+punctual，area/IBL/ambient/GI 环境输入明确拒绝；GI evaluator 仍使用既有单位法向探针光照
+上下文，没有场景真实光源的生产传递。下层 BSDF 折射方向重映射、粗糙角卷积和完整层间
+多次散射、完整作者编辑、跨后端与性能/参考图像门禁仍开放。不能把这次硬件局部对照写成
+Substrate 完成或 AAA 画质/预算达标。
 
 ## 18. 2026-11-12 当前 code-truth（不改写历史）
 

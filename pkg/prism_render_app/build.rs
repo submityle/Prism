@@ -134,13 +134,20 @@ fn main() {
     })
     .to_string();
     fs::write(out.join("surface_identity.wgsl"), linked).expect("linked surface identity WGSL");
+    // The evaluator is a runtime link library as well as an entry point.
+    // Registered/layered packages may use any declared ABI helper after this
+    // compile, so retain declarations that are not used by the builtin body.
+    let gi_options = wesl::CompileOptions {
+        strip: false,
+        ..options.clone()
+    };
     let linked = wesl::compile_sourcemap(
         &"prism_native_gi_material_evaluator"
             .parse()
             .expect("native GI material evaluator entry path"),
         &material_resolver(),
         &wesl::EscapeMangler,
-        &options,
+        &gi_options,
     )
     .unwrap_or_else(|error| {
         panic!(
@@ -151,7 +158,7 @@ fn main() {
     .to_string();
     fs::write(out.join("native_gi_material_evaluator.wgsl"), linked)
         .expect("linked native GI material evaluator WGSL");
-    let mut bindless_options = options.clone();
+    let mut bindless_options = gi_options;
     bindless_options
         .features
         .flags

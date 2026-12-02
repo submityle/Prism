@@ -2541,6 +2541,12 @@ pub(super) fn dispatch_lighting_test_composite<I>(
             * (prism_render_material::EXECUTION_PLAN_ROW_WORDS * 4) as u64,
         execution_programs: Some(execution_snapshot.program_buffer()),
         execution_programs_size_bytes: execution_snapshot.program_rows().len() as u64 * 20,
+        optical_programs: Some(execution_snapshot.optical_program_buffer()),
+        optical_programs_size_bytes: execution_snapshot.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: Some(execution_snapshot.optical_node_buffer()),
+        optical_nodes_size_bytes: execution_snapshot.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
         material_version: material_snapshot.execution_table_version(),
         execution_version: execution_snapshot.version(),
         material_epoch: material_snapshot.material_epoch(),
@@ -2646,7 +2652,7 @@ where
     ));
     let vt_config = device.create_buffer(&prism_render_driver::BufferDescriptor::new(
         32,
-        prism_render_driver::BufferUsages::STORAGE,
+        prism_render_driver::BufferUsages::STORAGE | prism_render_driver::BufferUsages::UNIFORM,
     ));
     let atlas = device.create_texture(&prism_render_driver::TextureDescriptor {
         label: Some("test-composite-vt-atlas".into()),
@@ -2670,6 +2676,12 @@ where
         parameters: material.parameters(),
         execution_plans: execution.plan_buffer(),
         execution_programs: execution.program_buffer(),
+        optical_programs: execution.optical_program_buffer(),
+        optical_programs_size_bytes: execution.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: execution.optical_node_buffer(),
+        optical_nodes_size_bytes: execution.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
         texture_rows: material.textures(),
         texture_rows_size_bytes: u64::from(material.texture_capacity_rows())
             * core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,
@@ -2742,6 +2754,12 @@ where
             * (prism_render_material::EXECUTION_PLAN_ROW_WORDS * 4) as u64,
         execution_programs: Some(execution_snapshot.program_buffer()),
         execution_programs_size_bytes: execution_snapshot.program_rows().len() as u64 * 20,
+        optical_programs: Some(execution_snapshot.optical_program_buffer()),
+        optical_programs_size_bytes: execution_snapshot.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: Some(execution_snapshot.optical_node_buffer()),
+        optical_nodes_size_bytes: execution_snapshot.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
         material_version: material_snapshot.execution_table_version(),
         execution_version: execution_snapshot.version(),
         material_epoch: material_snapshot.material_epoch(),
@@ -5913,6 +5931,12 @@ fn physical_gpu_offscreen_host_graph_traces_builds_gi_and_composites() {
             * (prism_render_material::EXECUTION_PLAN_ROW_WORDS * 4) as u64,
         execution_programs: Some(execution_snapshot.program_buffer()),
         execution_programs_size_bytes: execution_snapshot.program_rows().len() as u64 * 20,
+        optical_programs: Some(execution_snapshot.optical_program_buffer()),
+        optical_programs_size_bytes: execution_snapshot.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: Some(execution_snapshot.optical_node_buffer()),
+        optical_nodes_size_bytes: execution_snapshot.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
         material_version: material_snapshot.execution_table_version(),
         execution_version: execution_snapshot.version(),
         material_epoch: material_snapshot.material_epoch(),

@@ -3481,7 +3481,8 @@ fn native_registered_evaluator_shader_source(response_link: &str, bindless: bool
         remove_wgsl_function(optical_link, "prism_native_optical_evaluate")
             .expect("optical response link must contain a removable evaluator entrypoint")
     };
-    format!("{generated}\n{linked_variants}\n{optical_variants}")
+    format!("{generated}\n{linked_variants}\n{optical_variants}\n{}",
+        crate::lighting_gpu::NATIVE_LAYERED_PRIMITIVES_WGSL)
 }
 
 fn wgsl_function_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
@@ -3703,11 +3704,14 @@ mod tests {
             "TEXTURE_SEMANTIC_METALLIC_ROUGHNESS",
             "TEXTURE_SEMANTIC_NORMAL_VARIANCE",
             "native_mask_value",
+            "native_texture_mask_value",
+            "native_region_mask_value",
             "if !texel_sample.valid",
             "if !left.valid",
             "if !right.valid || !mask.valid",
             "RESPONSE_PROGRAM_KIND_CUSTOM",
-            "plan.mask_kind != MASK_KIND_DYNAMIC_CHANNEL",
+            "MASK_KIND_TEXTURE",
+            "MASK_KIND_REGION",
             "return invalid_native_response();",
         ] {
             assert!(
@@ -3860,7 +3864,7 @@ mod tests {
     #[test]
     fn native_material_evaluator_links_static_optical_response_and_never_reads_rows() {
         let optical_body =
-            "return RegisteredOpticalResponse(vec3<f32>(0.5), vec3<f32>(0.25), 1.0, true);";
+            "return RegisteredOpticalResponse(vec3<f32>(0.5), vec3<f32>(0.25), 1.0, true, RegisteredResponse(), false);";
         let linked =
             prism_render_material::response_source::linked_registered_response_wgsl_with_optical(
                 &[],
@@ -5185,54 +5189,14 @@ mod tests {
 
     #[test]
     fn hardware_material_evaluator_openpbr_semantics_match_cpu_golden() {
-        let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
-            Ok(pair) => pair,
-            Err(HardwareDeviceError::NoAdapter) => {
-                assert!(
-                    !require_hardware_gpu(),
-                    "PRISM_REQUIRE_GPU=1 but no physical adapter was found"
-                );
-                eprintln!("SKIPPED OpenPBR evaluator semantic parity: no adapter");
-                return;
-            }
-            Err(HardwareDeviceError::NonHardware(evidence)) => {
-                assert!(
-                    !require_hardware_gpu(),
-                    "PRISM_REQUIRE_GPU=1 requires physical GPU: {evidence}"
-                );
-                eprintln!("SKIPPED OpenPBR evaluator semantic parity: {evidence}");
-                return;
-            }
-            Err(HardwareDeviceError::Device(error)) => {
-                panic!("hardware GPU device creation failed: {error}")
-            }
-        };
-        let device = Arc::new(device);
-        let trace_device: Arc<dyn RenderDevice + Send + Sync> = device.clone();
-
         // Each registered variant exposes one semantic group through the real
         // evaluator output. This keeps the GPU probe independent of BRDF math:
         // the CPU golden is the authored material plus the documented unit
-        // Even textureless probes need the full heap layout on bindless devices.
-        let direct_texture_owner = device
-            .capabilities()
-            .features
-            .contains(rhi::Features::BINDLESS)
-            .then(|| {
-                NativeMaterialTextureBindingOwner::build(
-                    trace_device.clone(),
-                    &queue,
-                    &crate::RenderAssets::<crate::GpuImage>::new(),
-                    &crate::TextureSlotHeap::new(MATERIAL_TEXTURE_HEAP_CAPACITY),
-                )
-                .expect("the bindless semantic probe needs a complete empty heap")
-            });
-
         // conversion for thin-film thickness.
+        // Bias signed subsurface anisotropy for transport as nonnegative radiance.
         let response_bodies = vec![
             "return RegisteredResponse(vec3<f32>(surface.sample.transmission, surface.sample.thickness, surface.sample.index_of_refraction), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(surface.sample.transmission_color, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
-        // Bias signed subsurface anisotropy for transport as nonnegative radiance.
             "return RegisteredResponse(surface.sample.transmission_scatter, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(vec3<f32>(surface.sample.transmission_scatter_anisotropy, surface.sample.dispersion, surface.sample.transmission_dispersion_abbe_number), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(vec3<f32>(surface.sample.sheen, surface.sample.fuzz_roughness, 0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
@@ -5246,7 +5210,6 @@ mod tests {
             "return RegisteredResponse(vec3<f32>(surface.sample.coat_roughness_anisotropy, surface.sample.coat_darkening, 0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
             "return RegisteredResponse(surface.sample.emissive, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);".into(),
         ];
-        let variant_count = response_bodies.len() as u32;
         let response_link =
             prism_render_material::response_source::linked_registered_response_wgsl(&[
                 prism_render_material::response_source::RegisteredResponseSource::new(
@@ -5326,7 +5289,7 @@ mod tests {
             [
                 surface.subsurface_weight,
                 surface.subsurface_radius,
-                surface.subsurface_scatter_anisotropy,
+                1.0 + surface.subsurface_scatter_anisotropy,
             ],
             [
                 surface.subsurface_color[0],
@@ -5365,6 +5328,41 @@ mod tests {
             ],
         ];
 
+        run_hardware_material_evaluator_probe(surface, closure_mask, response_link, &expected, false);
+    }
+
+    mod directional_layered_tests {
+        include!("lighting_trace_gpu_directional_tests.rs");
+    }
+
+    // Exercises actual BVH hits -> material evaluator -> GI candidate on hardware.
+    // Its lighting context is the evaluator's existing unit normal-incidence
+    // probe, not a scene-light or full GI integration acceptance.
+    fn run_hardware_material_evaluator_probe(
+        surface: prism_render_material::GpuSurfaceParameters,
+        closure_mask: u32,
+        response_link: String,
+        expected: &[[f32; 3]],
+        directional_optical: bool,
+    ) {
+        let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
+            Ok(pair) => pair,
+            Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_)) => {
+                assert!(!require_hardware_gpu(), "physical GPU required for evaluator probe");
+                eprintln!("SKIPPED evaluator probe: no physical adapter");
+                return;
+            }
+            Err(HardwareDeviceError::Device(error)) => panic!("hardware GPU device creation failed: {error}"),
+        };
+        let device = Arc::new(device);
+        let trace_device: Arc<dyn RenderDevice + Send + Sync> = device.clone();
+        let direct_texture_owner = device.capabilities().features.contains(rhi::Features::BINDLESS).then(|| {
+            NativeMaterialTextureBindingOwner::build(trace_device.clone(), &queue,
+                &crate::RenderAssets::<crate::GpuImage>::new(),
+                &crate::TextureSlotHeap::new(MATERIAL_TEXTURE_HEAP_CAPACITY))
+                .expect("evaluator probe needs complete empty texture heap")
+        });
+        let variant_count = expected.len() as u32;
         let mut materials = Vec::with_capacity(expected.len());
         let mut packed_parameters = Vec::new();
         let mut headers = Vec::with_capacity(expected.len());
@@ -5391,10 +5389,9 @@ mod tests {
             headers.push(header);
             materials.push(material);
         }
-        assert_eq!(
-            materials[0].lobe_mask(),
-            prism_render_material::LobeMask::KHR_REGION
-        );
+        if !directional_optical {
+            assert_eq!(materials[0].lobe_mask(), prism_render_material::LobeMask::KHR_REGION);
+        }
 
         let triangles: Vec<_> = (0..expected.len())
             .map(|index| {
@@ -5569,7 +5566,8 @@ mod tests {
             },
             execution_plan_rows: Arc::new(
                 (0..expected.len())
-                    .map(|index| [index as u32, u32::MAX, 1, 0, 0, 0, 0, u32::MAX])
+                    .map(|index| [index as u32, u32::MAX, 1, 0, 0, 0, 0,
+                        if directional_optical { index as u32 } else { u32::MAX }])
                     .collect(),
             ),
             execution_program_rows: Arc::new(
@@ -5753,11 +5751,11 @@ mod tests {
             .expect("semantic trace pass fits evaluator graph");
         let hit_buffer = trace_hit_output.get().expect("semantic trace output");
         let evaluator_recorder = recorder.clone();
+        let evaluated_output = std::rc::Rc::new(std::cell::Cell::new(None));
+        let evaluated_output_for_setup = std::rc::Rc::clone(&evaluated_output);
         let evaluator_pass = graph
             .try_add_pass_with_dependencies(
                 "openpbr-evaluator",
-        let evaluated_output = std::rc::Rc::new(std::cell::Cell::new(None));
-        let evaluated_output_for_setup = std::rc::Rc::clone(&evaluated_output);
                 PassKind::Compute,
                 PassFlags::SIDE_EFFECT,
                 vec![trace_pass],
@@ -5775,10 +5773,10 @@ mod tests {
                 },
             )
             .expect("semantic evaluator pass fits graph");
+        let evaluation_buffer = evaluated_output.get().expect("semantic evaluator output");
         let candidate_recorder = recorder;
         graph
             .try_add_pass_with_dependencies(
-        let evaluation_buffer = evaluated_output.get().expect("semantic evaluator output");
                 "openpbr-candidate-build",
                 PassKind::Compute,
                 PassFlags::SIDE_EFFECT,
@@ -5809,17 +5807,10 @@ mod tests {
         for (index, (result, expected)) in results.iter().zip(expected.iter()).enumerate() {
             result
                 .validate()
-        let decode_probe = |index, mut rgb: [f32; 3]| {
-            const SUBSURFACE_VARIANT: usize = 6;
-            if index == SUBSURFACE_VARIANT {
-                rgb[2] -= 1.0;
-            }
-            rgb
-        };
                 .expect("GPU semantic result must be valid");
             assert_eq!(result.material_index, index as u32);
             assert_eq!(result.execution_permutation_low, index as u32);
-            for (actual, expected) in decode_probe(index, result.response_rgb).into_iter().zip(expected)
+            for (actual, expected) in result.response_rgb.into_iter().zip(expected)
             {
                 assert!(
                     (actual - expected).abs() < 2.0e-3,
@@ -5837,7 +5828,7 @@ mod tests {
         assert_eq!(candidates.len(), expected.len());
         for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
             assert_eq!(candidate.visibility, 1.0, "candidate {index} must be valid");
-            for (actual, expected) in decode_probe(index, candidate.radiance).into_iter().zip(expected)
+            for (actual, expected) in candidate.radiance.into_iter().zip(expected)
             {
                 assert!(
                     (actual - expected).abs() < 2.0e-3,

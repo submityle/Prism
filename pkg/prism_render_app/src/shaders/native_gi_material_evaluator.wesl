@@ -86,6 +86,7 @@ const TEXTURE_SEMANTIC_COAT_COLOR: u32 = 38u;
 const TEXTURE_SEMANTIC_COAT_ROUGHNESS_ANISOTROPY: u32 = 39u;
 const TEXTURE_SEMANTIC_COAT_DARKENING: u32 = 40u;
 const TEXTURE_SEMANTIC_EMISSION_LUMINANCE: u32 = 41u;
+const TEXTURE_SEMANTIC_ILLUMINATION_MASK: u32 = 10u;
 const TEXTURE_SEMANTIC_NORMAL_VARIANCE: u32 = 11u;
 const NO_VIRTUAL_TEXTURE: u32 = 0xffffffffu;
 const PORTABLE_TEXTURE_ATLAS: u32 = 0xfffffffeu;
@@ -289,7 +290,12 @@ struct RegisteredOpticalResponse {
     transmittance: vec3<f32>,
     coverage: f32,
     valid: bool,
+    response: RegisteredResponse,
+    directional: bool,
 };
+fn prism_optical_finite(value: f32) -> bool {
+    return ((bitcast<u32>(value) >> 23u) & 255u) != 255u;
+}
 fn prism_native_optical_evaluate(
     surface: RegisteredSurfaceData,
     lighting: RegisteredLightingContext,
@@ -298,7 +304,7 @@ fn prism_native_optical_evaluate(
     optical_program_index: u32,
 ) -> RegisteredOpticalResponse {
     return RegisteredOpticalResponse(
-        vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false,
+        vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false, RegisteredResponse(), false,
     );
 }
 
@@ -538,13 +544,13 @@ fn native_mask_contract_is_valid(plan: ExecutionPlanRow) -> bool {
             && plan.blended_channels == 0u
             && plan.blend_domain == BLEND_DOMAIN_FULL_RADIANCE;
     }
-    // The trace-hit ABI carries no vertex, UV-channel, region, or mask-texture
-    // payload. Dynamic header channels are the only mask source that this
-    // evaluator can consume without inventing an identity or sampling a
-    // resource from the wrong snapshot. All other admitted plan kinds remain
-    // explicit fail-closed cases until their producer contract is present.
-    return plan.mask_kind == MASK_KIND_DYNAMIC_CHANNEL
-        && plan.mask_index <= 3u;
+    if (plan.mask_kind == MASK_KIND_DYNAMIC_CHANNEL) {
+        return plan.mask_index <= 3u;
+    }
+    // Texture masks are material-local texture-row indices. Region masks use
+    // the canonical illumination-mask semantic and therefore keep index zero.
+    return (plan.mask_kind == MASK_KIND_TEXTURE)
+        || (plan.mask_kind == MASK_KIND_REGION && plan.mask_index == 0u);
 }
 
 fn native_blend_domain_is_valid(plan: ExecutionPlanRow) -> bool {
@@ -1091,18 +1097,92 @@ fn native_builtin_response(
     return out;
 }
 
-fn native_mask_value(header: PrismMaterialHeader, index: u32) -> TextureSample {
+fn native_dynamic_mask_value(header: PrismMaterialHeader, index: u32) -> TextureSample {
     var out: TextureSample;
-    out.valid = index <= 3u;
     out.value = vec4<f32>(0.0);
-    if !out.valid { return out; }
-    let raw = select(
-        select(select(header.dynamic_wetness, header.dynamic_snow, index == 1u), header.dynamic_damage, index == 2u),
-        header.dynamic_dissolve, index == 3u,
-    );
-    let value = bitcast<f32>(raw);
-    out.valid = finite(value) && value >= 0.0 && value <= 1.0;
-    out.value = vec4<f32>(clamp(value, 0.0, 1.0));
+    out.valid = false;
+    if (index <= 3u) {
+        let raw = select(
+            select(select(header.dynamic_wetness, header.dynamic_snow, index == 1u), header.dynamic_damage, index == 2u),
+            header.dynamic_dissolve, index == 3u,
+        );
+        let value = bitcast<f32>(raw);
+        out.valid = finite(value) && value >= 0.0 && value <= 1.0;
+        out.value = vec4<f32>(clamp(value, 0.0, 1.0));
+    }
+    return out;
+}
+
+fn native_texture_mask_value(
+    header: PrismMaterialHeader,
+    index: u32,
+    uv: vec2<f32>,
+) -> TextureSample {
+    var out: TextureSample;
+    out.valid = false;
+    out.value = vec4<f32>(0.0);
+    if (index >= header.texture_count
+        || header.texture_offset > arrayLength(&material_texture_rows)
+        || index >= arrayLength(&material_texture_rows) - header.texture_offset) {
+        return out;
+    }
+    let row = material_texture_rows[header.texture_offset + index];
+    if (!material_texture_record_is_valid(row)) {
+        return out;
+    }
+    let sampled = sample_texture_row(row, uv);
+    out.valid = sampled.valid && finite(sampled.value.x)
+        && sampled.value.x >= 0.0 && sampled.value.x <= 1.0;
+    out.value = vec4<f32>(clamp(sampled.value.x, 0.0, 1.0));
+    return out;
+}
+
+fn native_region_mask_value(
+    header: PrismMaterialHeader,
+    uv: vec2<f32>,
+) -> TextureSample {
+    var out: TextureSample;
+    out.valid = false;
+    out.value = vec4<f32>(0.0);
+    for (var index = 0u; index < header.texture_count; index += 1u) {
+        if (header.texture_offset > arrayLength(&material_texture_rows)
+            || index >= arrayLength(&material_texture_rows) - header.texture_offset) {
+            return out;
+        }
+        let row = material_texture_rows[header.texture_offset + index];
+        if (row.semantic != TEXTURE_SEMANTIC_ILLUMINATION_MASK) {
+            continue;
+        }
+        if (!material_texture_record_is_valid(row)) {
+            return out;
+        }
+        let sampled = sample_texture_row(row, uv);
+        out.valid = sampled.valid && finite(sampled.value.x)
+            && sampled.value.x >= 0.0 && sampled.value.x <= 1.0;
+        out.value = vec4<f32>(clamp(sampled.value.x, 0.0, 1.0));
+        return out;
+    }
+    return out;
+}
+
+fn native_mask_value(
+    header: PrismMaterialHeader,
+    kind: u32,
+    index: u32,
+    uv: vec2<f32>,
+) -> TextureSample {
+    if (kind == MASK_KIND_DYNAMIC_CHANNEL) {
+        return native_dynamic_mask_value(header, index);
+    }
+    if (kind == MASK_KIND_TEXTURE) {
+        return native_texture_mask_value(header, index, uv);
+    }
+    if (kind == MASK_KIND_REGION) {
+        return native_region_mask_value(header, uv);
+    }
+    var out: TextureSample;
+    out.valid = false;
+    out.value = vec4<f32>(0.0);
     return out;
 }
 
@@ -1339,7 +1419,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             || !native_channels_are_supported(left_program.response_kind, plan.blended_channels)
             || !native_channels_are_supported(right_program.response_kind, plan.blended_channels)
             || plan.blend_domain > BLEND_DOMAIN_CUSTOM_CHANNELS
-            || plan.mask_kind != MASK_KIND_DYNAMIC_CHANNEL || plan.mask_index > 3u
             || plan.execution_family == EXECUTION_FAMILY_SPLIT_RESPONSE {
             evaluations[ray_index] = result;
             return;
@@ -1384,6 +1463,15 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var sampled = sampled_material_defaults(surface);
     for (var row_index = 0u; row_index < header.texture_count; row_index += 1u) {
         let row = material_texture_rows[header.texture_offset + row_index];
+        // A response mask row is consumed by the composition branch below,
+        // not folded into the OpenPBR surface parameters.
+        let is_mask_row = (plan.mask_kind == MASK_KIND_TEXTURE
+            && plan.mask_index == row_index)
+            || (plan.mask_kind == MASK_KIND_REGION
+                && row.semantic == TEXTURE_SEMANTIC_ILLUMINATION_MASK);
+        if (is_mask_row) {
+            continue;
+        }
         if !native_texture_row_binding_is_valid(row)
             || !native_texture_semantic_is_supported(row.semantic) {
             // A semantic that this evaluator cannot fold is a missing material
@@ -1436,47 +1524,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     );
     let sampled_surface = native_surface_sample(surface, sampled, sampled_frame);
     let alpha = clamp(sampled.base_alpha * surface.geometry_opacity, 0.0, 1.0);
-    let left = native_arm_response(
-        surface, sampled, sampled_surface, header, left_program, sampled_frame, uv, alpha,
-        permutation_low, permutation_high,
-    );
-    if !left.valid {
-        evaluations[ray_index] = result;
-        return;
-    }
-    var response = left;
-    if plan.right_program != INVALID {
-        let right_program = execution_program_at(plan.right_program);
-        let right = native_arm_response(
-            surface, sampled, sampled_surface, header, right_program, sampled_frame, uv, alpha,
-            permutation_low, permutation_high,
-        );
-        let mask = native_mask_value(header, plan.mask_index);
-        if !right.valid || !mask.valid {
-            evaluations[ray_index] = result;
-            return;
-        }
-        let blend_mask = mask.value.x;
-        if (plan.blended_channels & 1u) != 0u {
-            response.direct = mix(left.direct, right.direct, blend_mask);
-        }
-        if (plan.blended_channels & 2u) != 0u {
-            response.indirect_diffuse = mix(left.indirect_diffuse, right.indirect_diffuse, blend_mask);
-        }
-        if (plan.blended_channels & 4u) != 0u {
-            response.reflection = mix(left.reflection, right.reflection, blend_mask);
-        }
-        if (plan.blended_channels & 8u) != 0u {
-            response.transmission = mix(left.transmission, right.transmission, blend_mask);
-        }
-        if (plan.blended_channels & 16u) != 0u {
-            response.emission = mix(left.emission, right.emission, blend_mask);
-        }
-        // Alpha is a shared coverage contract, not a response channel.
-        response.alpha = left.alpha;
-    }
+    var optical: RegisteredOpticalResponse;
     if plan.optical_program_index != INVALID {
-        let optical = native_optical_response(
+        optical = native_optical_response(
             surface, sampled, sampled_frame, header, uv, plan.optical_program_index,
         );
         if (!optical.valid
@@ -1486,18 +1536,67 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             || any(optical.reflectance < vec3<f32>(0.0))
             || any(optical.transmittance < vec3<f32>(0.0))
             || any(optical.reflectance + optical.transmittance > vec3<f32>(1.00001))
-            || optical.coverage <= 0.0) {
+            || optical.coverage <= 0.0 || optical.coverage > 1.0
+            || (optical.directional && plan.right_program != INVALID)) {
             evaluations[ray_index] = result;
             return;
         }
-        response.direct *= optical.reflectance;
-        response.indirect_diffuse *= optical.reflectance;
-        response.reflection *= optical.reflectance;
-        response.transmission *= optical.transmittance;
-        // Emission is an independent source term and is not passively
-        // attenuated by optical transport. Coverage affects evaluator
-        // validity because this record has no separate alpha output.
-        response.alpha *= optical.coverage;
+    }
+    var response = invalid_native_response();
+    if optical.directional {
+        let r = optical.response;
+        response = NativeResponse(r.direct, r.indirect_diffuse, r.reflection,
+            r.transmission, r.emission, r.alpha * alpha, true);
+    } else {
+        let left = native_arm_response(
+            surface, sampled, sampled_surface, header, left_program, sampled_frame, uv, alpha,
+            permutation_low, permutation_high,
+        );
+        if !left.valid {
+            evaluations[ray_index] = result;
+            return;
+        }
+        response = left;
+        if plan.right_program != INVALID {
+            let right_program = execution_program_at(plan.right_program);
+            let right = native_arm_response(
+                surface, sampled, sampled_surface, header, right_program, sampled_frame, uv, alpha,
+                permutation_low, permutation_high,
+            );
+            let mask = native_mask_value(header, plan.mask_kind, plan.mask_index, uv);
+            if !right.valid || !mask.valid {
+                evaluations[ray_index] = result;
+                return;
+            }
+            let blend_mask = mask.value.x;
+            if (plan.blended_channels & 1u) != 0u {
+                response.direct = mix(left.direct, right.direct, blend_mask);
+            }
+            if (plan.blended_channels & 2u) != 0u {
+                response.indirect_diffuse = mix(left.indirect_diffuse, right.indirect_diffuse, blend_mask);
+            }
+            if (plan.blended_channels & 4u) != 0u {
+                response.reflection = mix(left.reflection, right.reflection, blend_mask);
+            }
+            if (plan.blended_channels & 8u) != 0u {
+                response.transmission = mix(left.transmission, right.transmission, blend_mask);
+            }
+            if (plan.blended_channels & 16u) != 0u {
+                response.emission = mix(left.emission, right.emission, blend_mask);
+            }
+            // Alpha is a shared coverage contract, not a response channel.
+            response.alpha = left.alpha;
+        }
+        if plan.optical_program_index != INVALID {
+            response.direct *= optical.reflectance;
+            response.indirect_diffuse *= optical.reflectance;
+            response.reflection *= optical.reflectance;
+            response.transmission *= optical.transmittance;
+            // Emission is an independent source term and is not passively
+            // attenuated by optical transport. Coverage affects evaluator
+            // validity because this record has no separate alpha output.
+            response.alpha *= optical.coverage;
+        }
     }
     let response_rgb = response.direct + response.indirect_diffuse + response.reflection
         + response.transmission + response.emission;

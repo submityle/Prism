@@ -126,6 +126,12 @@ fn composite_material_buffers(
             * (prism_render_material::EXECUTION_PLAN_ROW_WORDS * 4) as u64,
         execution_programs: Some(execution_snapshot.program_buffer()),
         execution_programs_size_bytes: execution_snapshot.program_rows().len() as u64 * 20,
+        optical_programs: Some(execution_snapshot.optical_program_buffer()),
+        optical_programs_size_bytes: execution_snapshot.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: Some(execution_snapshot.optical_node_buffer()),
+        optical_nodes_size_bytes: execution_snapshot.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
         material_version: bundle.version(),
         execution_version: execution_snapshot.version(),
         material_epoch: material_snapshot.material_epoch(),
@@ -190,6 +196,12 @@ where
             * (prism_render_material::EXECUTION_PLAN_ROW_WORDS * 4) as u64,
         execution_programs: Some(execution_snapshot.program_buffer()),
         execution_programs_size_bytes: execution_snapshot.program_rows().len() as u64 * 20,
+        optical_programs: Some(execution_snapshot.optical_program_buffer()),
+        optical_programs_size_bytes: execution_snapshot.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: Some(execution_snapshot.optical_node_buffer()),
+        optical_nodes_size_bytes: execution_snapshot.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
         material_version: bundle.version(),
         execution_version: execution_snapshot.version(),
         material_epoch: material_snapshot.material_epoch(),
@@ -202,6 +214,12 @@ where
         parameters: material_snapshot.parameters(),
         execution_plans: execution_snapshot.plan_buffer(),
         execution_programs: execution_snapshot.program_buffer(),
+        optical_programs: execution_snapshot.optical_program_buffer(),
+        optical_programs_size_bytes: execution_snapshot.optical_program_rows().len() as u64
+            * (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+        optical_nodes: execution_snapshot.optical_node_buffer(),
+        optical_nodes_size_bytes: execution_snapshot.optical_node_rows().len() as u64
+            * (prism_render_material::OPTICAL_NODE_ROW_WORDS * 4) as u64,
         texture_rows: material_snapshot.textures(),
         texture_rows_size_bytes: u64::from(material_snapshot.texture_capacity_rows())
             * core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,

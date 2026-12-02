@@ -7,6 +7,7 @@ extern crate alloc;
 mod authoring;
 pub mod bake;
 pub mod capability;
+pub mod directional_codegen;
 pub mod execution;
 mod handle;
 pub mod instance;

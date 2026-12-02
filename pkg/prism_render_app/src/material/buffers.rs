@@ -22,11 +22,11 @@ use alloc::sync::Arc;
 use prism_render_driver::{
     BufferDescriptor, BufferId, BufferUsages, FrameSync, RenderDevice, RenderQueue,
 };
-use prism_render_material::EXECUTION_PLAN_ROW_WORDS;
 use prism_render_material::{
     fallback_material_record, inactive_material_header, DynamicChannels, GpuMaterialHeader,
     GpuMaterialTexture, MaterialExecutionBinding, MaterialExecutionTables, MaterialRecord,
-    MaterialRegistry,
+    MaterialRegistry, EXECUTION_PLAN_ROW_WORDS, OPTICAL_NODE_ROW_WORDS,
+    OPTICAL_PROGRAM_ROW_WORDS,
 };
 
 use super::virtual_texture::MaterialVtLeaseSnapshot;
@@ -49,12 +49,16 @@ struct ExecutionTableBufferOwner {
     device: Arc<dyn RenderDevice + Send + Sync>,
     plans: BufferId,
     programs: BufferId,
+    optical_programs: BufferId,
+    optical_nodes: BufferId,
 }
 
 impl Drop for ExecutionTableBufferOwner {
     fn drop(&mut self) {
         self.device.destroy_buffer(self.plans);
         self.device.destroy_buffer(self.programs);
+        self.device.destroy_buffer(self.optical_programs);
+        self.device.destroy_buffer(self.optical_nodes);
     }
 }
 
@@ -62,6 +66,8 @@ struct ExecutionTableSnapshotInner {
     version: u32,
     plan_rows: Vec<[u32; EXECUTION_PLAN_ROW_WORDS]>,
     program_rows: Vec<[u32; 5]>,
+    optical_program_rows: Vec<[u32; OPTICAL_PROGRAM_ROW_WORDS]>,
+    optical_node_rows: Vec<[u32; OPTICAL_NODE_ROW_WORDS]>,
     registered_response_wgsl: Arc<str>,
     buffers: ExecutionTableBufferOwner,
     ready: AtomicBool,
@@ -92,6 +98,18 @@ impl NativeExecutionTableSnapshot {
         self.0.buffers.programs
     }
 
+    /// Immutable optical-program descriptor table.
+    #[must_use]
+    pub fn optical_program_buffer(&self) -> BufferId {
+        self.0.buffers.optical_programs
+    }
+
+    /// Immutable flattened optical-node table.
+    #[must_use]
+    pub fn optical_node_buffer(&self) -> BufferId {
+        self.0.buffers.optical_nodes
+    }
+
     /// CPU mirror of the exact plan rows uploaded to this snapshot.
     #[must_use]
     pub fn plan_rows(&self) -> &[[u32; EXECUTION_PLAN_ROW_WORDS]] {
@@ -102,6 +120,18 @@ impl NativeExecutionTableSnapshot {
     #[must_use]
     pub fn program_rows(&self) -> &[[u32; 5]] {
         &self.0.program_rows
+    }
+
+    /// CPU mirror of the optical-program descriptor rows.
+    #[must_use]
+    pub fn optical_program_rows(&self) -> &[[u32; OPTICAL_PROGRAM_ROW_WORDS]] {
+        &self.0.optical_program_rows
+    }
+
+    /// CPU mirror of the flattened optical-node rows.
+    #[must_use]
+    pub fn optical_node_rows(&self) -> &[[u32; OPTICAL_NODE_ROW_WORDS]] {
+        &self.0.optical_node_rows
     }
 
     /// Exact registered response link section for this execution generation.
@@ -132,6 +162,8 @@ pub struct NativeExecutionTableBuffers {
     pending: Option<Arc<ExecutionTableSnapshotInner>>,
     plan_rows: Vec<[u32; EXECUTION_PLAN_ROW_WORDS]>,
     program_rows: Vec<[u32; 5]>,
+    optical_program_rows: Vec<[u32; OPTICAL_PROGRAM_ROW_WORDS]>,
+    optical_node_rows: Vec<[u32; OPTICAL_NODE_ROW_WORDS]>,
     registered_response_wgsl: String,
     requested_version: u32,
     completion_generation: Arc<AtomicU32>,
@@ -146,6 +178,8 @@ pub enum ExecutionTableSyncError {
     /// Native linker can consume. An artifact-only SPIR-V registration is not
     /// a Native response implementation.
     RegisteredResponseSourceUnavailable,
+    /// An admitted optical program could not be lowered to canonical GPU rows.
+    InvalidOpticalProgram,
 }
 
 fn native_execution_tables_are_linkable(tables: &MaterialExecutionTables) -> bool {
@@ -163,6 +197,8 @@ impl NativeExecutionTableBuffers {
             pending: None,
             plan_rows: Vec::new(),
             program_rows: Vec::new(),
+            optical_program_rows: Vec::new(),
+            optical_node_rows: Vec::new(),
             requested_version: 0,
             completion_generation: Arc::new(AtomicU32::new(0)),
             registered_response_wgsl: String::new(),
@@ -179,6 +215,18 @@ impl NativeExecutionTableBuffers {
     #[must_use]
     pub fn program_buffer(&self) -> Option<BufferId> {
         self.snapshot().map(|snapshot| snapshot.program_buffer())
+    }
+
+    /// Optical-program descriptor buffer, available only for a completed snapshot.
+    #[must_use]
+    pub fn optical_program_buffer(&self) -> Option<BufferId> {
+        self.snapshot().map(|snapshot| snapshot.optical_program_buffer())
+    }
+
+    /// Flattened optical-node buffer, available only for a completed snapshot.
+    #[must_use]
+    pub fn optical_node_buffer(&self) -> Option<BufferId> {
+        self.snapshot().map(|snapshot| snapshot.optical_node_buffer())
     }
 
     /// Number of valid plan rows in the mirror (a one-row sentinel for empty tables).
@@ -236,6 +284,22 @@ impl NativeExecutionTableBuffers {
             .unwrap_or(&self.program_rows)
     }
 
+    /// CPU mirror of optical-program rows, including the empty-table sentinel.
+    #[must_use]
+    pub fn optical_program_rows(&self) -> &[[u32; OPTICAL_PROGRAM_ROW_WORDS]] {
+        self.ready_inner()
+            .map(|snapshot| snapshot.optical_program_rows.as_slice())
+            .unwrap_or(&self.optical_program_rows)
+    }
+
+    /// CPU mirror of optical-node rows, including the empty-table sentinel.
+    #[must_use]
+    pub fn optical_node_rows(&self) -> &[[u32; OPTICAL_NODE_ROW_WORDS]] {
+        self.ready_inner()
+            .map(|snapshot| snapshot.optical_node_rows.as_slice())
+            .unwrap_or(&self.optical_node_rows)
+    }
+
     /// Copies the registry's authoritative GPU rows and queues a full upload.
     /// A fresh allocation is used for each version; no queue-wide idle is
     /// required, and an incomplete upload cannot replace the active snapshot.
@@ -278,6 +342,10 @@ impl NativeExecutionTableBuffers {
 
         let mut plans = tables.gpu_plan_rows();
         let mut programs = tables.gpu_program_rows();
+        let mut optical_programs = tables.gpu_optical_program_rows();
+        let mut optical_nodes = tables
+            .gpu_optical_node_rows()
+            .map_err(|_| ExecutionTableSyncError::InvalidOpticalProgram)?;
         self.registered_response_wgsl = tables.registered_response_wgsl();
         if plans.is_empty() {
             plans.push([u32::MAX; EXECUTION_PLAN_ROW_WORDS]);
@@ -285,10 +353,22 @@ impl NativeExecutionTableBuffers {
         if programs.is_empty() {
             programs.push([0; 5]);
         }
+        if optical_programs.is_empty() {
+            optical_programs.push([u32::MAX; OPTICAL_PROGRAM_ROW_WORDS]);
+        }
+        if optical_nodes.is_empty() {
+            optical_nodes.push([u32::MAX; OPTICAL_NODE_ROW_WORDS]);
+        }
         self.plan_rows = plans;
         self.program_rows = programs;
+        self.optical_program_rows = optical_programs;
+        self.optical_node_rows = optical_nodes;
         let plan_capacity = (self.plan_rows.len() as u32).next_power_of_two().max(1);
         let program_capacity = (self.program_rows.len() as u32).next_power_of_two().max(1);
+        let optical_program_capacity =
+            (self.optical_program_rows.len() as u32).next_power_of_two().max(1);
+        let optical_node_capacity =
+            (self.optical_node_rows.len() as u32).next_power_of_two().max(1);
         let plans_id = device.create_buffer(&BufferDescriptor {
             label: Some("prism native material execution plans".into()),
             size: u64::from(plan_capacity) * (EXECUTION_PLAN_ROW_WORDS * 4) as u64,
@@ -301,19 +381,46 @@ impl NativeExecutionTableBuffers {
             usage: HEADER_USAGES,
             mapped_at_creation: false,
         });
+        let optical_programs_id = device.create_buffer(&BufferDescriptor {
+            label: Some("prism native material optical programs".into()),
+            size: u64::from(optical_program_capacity)
+                * (OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+            usage: HEADER_USAGES,
+            mapped_at_creation: false,
+        });
+        let optical_nodes_id = device.create_buffer(&BufferDescriptor {
+            label: Some("prism native material optical nodes".into()),
+            size: u64::from(optical_node_capacity) * (OPTICAL_NODE_ROW_WORDS * 4) as u64,
+            usage: HEADER_USAGES,
+            mapped_at_creation: false,
+        });
         queue.write_buffer(plans_id, 0, bytemuck::cast_slice(&self.plan_rows));
         queue.write_buffer(programs_id, 0, bytemuck::cast_slice(&self.program_rows));
+        queue.write_buffer(
+            optical_programs_id,
+            0,
+            bytemuck::cast_slice(&self.optical_program_rows),
+        );
+        queue.write_buffer(
+            optical_nodes_id,
+            0,
+            bytemuck::cast_slice(&self.optical_node_rows),
+        );
         self.requested_version = version;
         let device: Arc<dyn RenderDevice + Send + Sync> = device;
         let snapshot = Arc::new(ExecutionTableSnapshotInner {
             version,
             plan_rows: self.plan_rows.clone(),
             program_rows: self.program_rows.clone(),
+            optical_program_rows: self.optical_program_rows.clone(),
+            optical_node_rows: self.optical_node_rows.clone(),
             registered_response_wgsl: self.registered_response_wgsl.clone().into(),
             buffers: ExecutionTableBufferOwner {
                 device,
                 plans: plans_id,
                 programs: programs_id,
+                optical_programs: optical_programs_id,
+                optical_nodes: optical_nodes_id,
             },
             ready: AtomicBool::new(false),
         });
@@ -359,8 +466,32 @@ impl NativeExecutionTableBuffers {
             usage: HEADER_USAGES,
             mapped_at_creation: false,
         });
+        let optical_programs_id = device.create_buffer(&BufferDescriptor {
+            label: Some("prism native material optical programs".into()),
+            size: (self.optical_program_rows.len() as u64).next_power_of_two().max(1)
+                * (OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+            usage: HEADER_USAGES,
+            mapped_at_creation: false,
+        });
+        let optical_nodes_id = device.create_buffer(&BufferDescriptor {
+            label: Some("prism native material optical nodes".into()),
+            size: (self.optical_node_rows.len() as u64).next_power_of_two().max(1)
+                * (OPTICAL_NODE_ROW_WORDS * 4) as u64,
+            usage: HEADER_USAGES,
+            mapped_at_creation: false,
+        });
         queue.write_buffer(plans_id, 0, bytemuck::cast_slice(&self.plan_rows));
         queue.write_buffer(programs_id, 0, bytemuck::cast_slice(&self.program_rows));
+        queue.write_buffer(
+            optical_programs_id,
+            0,
+            bytemuck::cast_slice(&self.optical_program_rows),
+        );
+        queue.write_buffer(
+            optical_nodes_id,
+            0,
+            bytemuck::cast_slice(&self.optical_node_rows),
+        );
         // `invalidate` clears the published/requested version. Restore the
         // authoritative CPU mirror's version before scheduling completion so
         // the callback can publish this replayed allocation.
@@ -370,11 +501,15 @@ impl NativeExecutionTableBuffers {
             version,
             plan_rows: self.plan_rows.clone(),
             program_rows: self.program_rows.clone(),
+            optical_program_rows: self.optical_program_rows.clone(),
+            optical_node_rows: self.optical_node_rows.clone(),
             registered_response_wgsl: self.registered_response_wgsl.clone().into(),
             buffers: ExecutionTableBufferOwner {
                 device,
                 plans: plans_id,
                 programs: programs_id,
+                optical_programs: optical_programs_id,
+                optical_nodes: optical_nodes_id,
             },
             ready: AtomicBool::new(false),
         });
@@ -1587,15 +1722,27 @@ mod ownership_tests {
         let material = buffers.snapshot().expect("material allocation snapshot");
         let plans = device.create_buffer(&BufferDescriptor::new(16, HEADER_USAGES));
         let programs = device.create_buffer(&BufferDescriptor::new(20, HEADER_USAGES));
+        let optical_programs = device.create_buffer(&BufferDescriptor::new(
+            (OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+            HEADER_USAGES,
+        ));
+        let optical_nodes = device.create_buffer(&BufferDescriptor::new(
+            (OPTICAL_NODE_ROW_WORDS * 4) as u64,
+            HEADER_USAGES,
+        ));
         let execution = NativeExecutionTableSnapshot(Arc::new(ExecutionTableSnapshotInner {
             version: 1,
             plan_rows: vec![[0; EXECUTION_PLAN_ROW_WORDS]],
             program_rows: vec![[0; 5]],
+            optical_program_rows: vec![[u32::MAX; OPTICAL_PROGRAM_ROW_WORDS]],
+            optical_node_rows: vec![[u32::MAX; OPTICAL_NODE_ROW_WORDS]],
             registered_response_wgsl: Arc::<str>::from(""),
             buffers: ExecutionTableBufferOwner {
                 device: Arc::clone(&device) as Arc<dyn RenderDevice + Send + Sync>,
                 plans,
                 programs,
+                optical_programs,
+                optical_nodes,
             },
             ready: AtomicBool::new(true),
         }));
@@ -1635,15 +1782,27 @@ mod ownership_tests {
         let material = buffers.snapshot().expect("material allocation snapshot");
         let plans = device.create_buffer(&BufferDescriptor::new(16, HEADER_USAGES));
         let programs = device.create_buffer(&BufferDescriptor::new(20, HEADER_USAGES));
+        let optical_programs = device.create_buffer(&BufferDescriptor::new(
+            (OPTICAL_PROGRAM_ROW_WORDS * 4) as u64,
+            HEADER_USAGES,
+        ));
+        let optical_nodes = device.create_buffer(&BufferDescriptor::new(
+            (OPTICAL_NODE_ROW_WORDS * 4) as u64,
+            HEADER_USAGES,
+        ));
         let execution = NativeExecutionTableSnapshot(Arc::new(ExecutionTableSnapshotInner {
             version: 1,
             plan_rows: vec![[0; EXECUTION_PLAN_ROW_WORDS]],
             program_rows: vec![[0; 5]],
+            optical_program_rows: vec![[u32::MAX; OPTICAL_PROGRAM_ROW_WORDS]],
+            optical_node_rows: vec![[u32::MAX; OPTICAL_NODE_ROW_WORDS]],
             registered_response_wgsl: Arc::<str>::from(""),
             buffers: ExecutionTableBufferOwner {
                 device: Arc::clone(&device) as Arc<dyn RenderDevice + Send + Sync>,
                 plans,
                 programs,
+                optical_programs,
+                optical_nodes,
             },
             ready: AtomicBool::new(true),
         }));

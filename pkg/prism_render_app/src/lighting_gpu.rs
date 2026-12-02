@@ -668,34 +668,42 @@ struct CompositeMaskValue {
     value: f32,
 }
 
-fn composite_mask_value(identity: SurfaceIdentity) -> CompositeMaskValue {
+fn composite_mask_value(
+    identity: SurfaceIdentity,
+    uv: vec2<f32>,
+    footprint: f32,
+) -> CompositeMaskValue {
     if (identity.right_program_index == 0xffffffffu) {
         return CompositeMaskValue(true, 0.0);
     }
-    // The material helper is linked separately from this raw WGSL module, so
-    // keep its generated header type out of the public composite signature.
-    let header = composite_material_headers[identity.material_index];
-    // Dynamic channels are the only mask source with a complete Native
-    // per-pixel producer in this target. Other sources must remain explicit
-    // failures until their UV/vertex/texture/region payload is part of the
-    // SurfaceData contract; they must never silently reuse alpha or albedo.
-    if (identity.mask_kind != 5u || identity.mask_index > 3u) {
-        return CompositeMaskValue(false, 0.0);
+    if (identity.mask_kind == 5u) {
+        let header = composite_material_headers[identity.material_index];
+        if (identity.mask_index > 3u) {
+            return CompositeMaskValue(false, 0.0);
+        }
+        var raw = 0.0;
+        if (identity.mask_index == 0u) {
+            raw = bitcast<f32>(header.dynamic_wetness);
+        } else if (identity.mask_index == 1u) {
+            raw = bitcast<f32>(header.dynamic_snow);
+        } else if (identity.mask_index == 2u) {
+            raw = bitcast<f32>(header.dynamic_damage);
+        } else {
+            raw = bitcast<f32>(header.dynamic_dissolve);
+        }
+        if (!finite(raw) || raw < 0.0 || raw > 1.0) {
+            return CompositeMaskValue(false, 0.0);
+        }
+        return CompositeMaskValue(true, raw);
     }
-    var raw = 0.0;
-    if (identity.mask_index == 0u) {
-        raw = bitcast<f32>(header.dynamic_wetness);
-    } else if (identity.mask_index == 1u) {
-        raw = bitcast<f32>(header.dynamic_snow);
-    } else if (identity.mask_index == 2u) {
-        raw = bitcast<f32>(header.dynamic_damage);
-    } else {
-        raw = bitcast<f32>(header.dynamic_dissolve);
-    }
-    if (!finite(raw) || raw < 0.0 || raw > 1.0) {
-        return CompositeMaskValue(false, 0.0);
-    }
-    return CompositeMaskValue(true, raw);
+    let sampled = composite_sample_mask_value(
+        composite_material_headers[identity.material_index],
+        identity.mask_kind,
+        identity.mask_index,
+        uv,
+        footprint,
+    );
+    return CompositeMaskValue(sampled.x > 0.5, sampled.y);
 }
 
 fn composite_lerp(left: f32, right: f32, mask: f32) -> f32 {
@@ -718,8 +726,12 @@ fn composite_blend_contract_is_valid(identity: SurfaceIdentity) -> bool {
         || identity.blended_channels == 0u
         || (identity.blended_channels & ~31u) != 0u
         || identity.blend_domain > 2u
-        || identity.mask_kind != 5u
-        || identity.mask_index > 3u) {
+        || identity.mask_kind < 1u
+        || identity.mask_kind > 5u
+        || (identity.mask_kind == 4u && identity.mask_index != 0u)
+        || (identity.mask_kind == 5u && identity.mask_index > 3u)
+        || identity.mask_kind == 2u
+        || identity.mask_kind == 3u) {
         return false;
     }
     if (identity.blend_domain == 0u && identity.blended_channels != 31u) {
@@ -1049,6 +1061,35 @@ fn composite_evaluate_program(
     return result;
 }
 
+fn composite_apply_optical_response(
+    response: CompositeResponseOutput,
+    optical: RegisteredOpticalResponse,
+) -> CompositeResponseOutput {
+    if (optical.directional) {
+        let r = optical.response;
+        return composite_response_from_channels(r.direct, r.indirect_diffuse,
+            r.reflection, r.transmission, r.emission, r.alpha * response.words[15]);
+    }
+    var result = response;
+    // Optical transport scales only the corresponding response channels.
+    // Emission remains an independent source term and is never attenuated by
+    // passive reflectance/transmittance.
+    result.words[0] = response.words[0] * optical.reflectance.x;
+    result.words[1] = response.words[1] * optical.reflectance.y;
+    result.words[2] = response.words[2] * optical.reflectance.z;
+    result.words[3] = response.words[3] * optical.reflectance.x;
+    result.words[4] = response.words[4] * optical.reflectance.y;
+    result.words[5] = response.words[5] * optical.reflectance.z;
+    result.words[6] = response.words[6] * optical.reflectance.x;
+    result.words[7] = response.words[7] * optical.reflectance.y;
+    result.words[8] = response.words[8] * optical.reflectance.z;
+    result.words[9] = response.words[9] * optical.transmittance.x;
+    result.words[10] = response.words[10] * optical.transmittance.y;
+    result.words[11] = response.words[11] * optical.transmittance.z;
+    result.words[15] = response.words[15] * optical.coverage;
+    return result;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let extent = textureDimensions(hdr_target);
@@ -1224,38 +1265,29 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // invalid UV/footprint data is rejected above instead of replaced.
     surface.glint_cell = surface_data.xy;
     surface.glint_footprint_area = surface_data.w * surface_data.w;
-    let left_evaluation = composite_evaluate_program(
-        identity.left_program_kind,
-        identity.left_program_id,
-        surface,
-        frame,
-        world_position,
-        identity,
-        material.npr_modifiers,
-        sampled_parameters,
-        surface_data.xy,
-        normal_sample.a,
-    );
-    if (!left_evaluation.valid) {
-        textureStore(hdr_target, pixel, vec4<f32>(0.0));
-        return;
+    let optical_program_index = composite_execution_plans[identity.execution_plan_index].optical_program_index;
+    var optical: RegisteredOpticalResponse;
+    if (optical_program_index != 0xffffffffu) {
+        optical = composite_evaluate_native_optical(
+            surface, frame, world_position, identity, optical_program_index,
+            sampled_parameters, surface_data.xy,
+        );
+        if (!optical.valid || (optical.directional && identity.right_program_index != 0xffffffffu)) {
+            textureStore(hdr_target, pixel, vec4<f32>(0.0));
+            return;
+        }
     }
-
-    var response = left_evaluation.response;
-    if (identity.right_program_index != 0xffffffffu) {
-        if (!composite_blend_contract_is_valid(identity)) {
-            textureStore(hdr_target, pixel, vec4<f32>(0.0));
-            return;
-        }
-        let header = composite_material_headers[identity.material_index];
-        let mask = composite_mask_value(identity);
-        if (!mask.valid) {
-            textureStore(hdr_target, pixel, vec4<f32>(0.0));
-            return;
-        }
-        let right_evaluation = composite_evaluate_program(
-            identity.right_program_kind,
-            identity.right_program_id,
+    var response = composite_response_zero();
+    if (optical.directional) {
+        let r = optical.response;
+        response = composite_response_from_channels(
+            r.direct, r.indirect_diffuse, r.reflection, r.transmission,
+            r.emission, r.alpha * normal_sample.a,
+        );
+    } else {
+        let left_evaluation = composite_evaluate_program(
+            identity.left_program_kind,
+            identity.left_program_id,
             surface,
             frame,
             world_position,
@@ -1265,17 +1297,51 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             surface_data.xy,
             normal_sample.a,
         );
-        if (!right_evaluation.valid) {
+        if (!left_evaluation.valid) {
             textureStore(hdr_target, pixel, vec4<f32>(0.0));
             return;
         }
-        response = composite_blend_response(
-            left_evaluation.response,
-            right_evaluation.response,
-            identity,
-            mask.value,
-            normal_sample.a,
-        );
+
+        response = left_evaluation.response;
+        if (identity.right_program_index != 0xffffffffu) {
+            if (!composite_blend_contract_is_valid(identity)) {
+                textureStore(hdr_target, pixel, vec4<f32>(0.0));
+                return;
+            }
+            let header = composite_material_headers[identity.material_index];
+            let mask = composite_mask_value(identity, surface_data.xy, surface_data.w);
+            if (!mask.valid) {
+                textureStore(hdr_target, pixel, vec4<f32>(0.0));
+                return;
+            }
+            let right_evaluation = composite_evaluate_program(
+                identity.right_program_kind,
+                identity.right_program_id,
+                surface,
+                frame,
+                world_position,
+                identity,
+                material.npr_modifiers,
+                sampled_parameters,
+                surface_data.xy,
+                normal_sample.a,
+            );
+            if (!right_evaluation.valid) {
+                textureStore(hdr_target, pixel, vec4<f32>(0.0));
+                return;
+            }
+            response = composite_blend_response(
+                left_evaluation.response,
+                right_evaluation.response,
+                identity,
+                mask.value,
+                normal_sample.a,
+            );
+        }
+
+        if (optical_program_index != 0xffffffffu) {
+            response = composite_apply_optical_response(response, optical);
+        }
     }
 
     if (!composite_response_is_finite(response)) {
@@ -1301,35 +1367,55 @@ fn build_composite_shader_source(response_link: Option<&str>, bindless: bool) ->
     } else {
         include_str!(concat!(env!("OUT_DIR"), "/composite_material.wgsl"))
     };
-    match response_link {
+    let source = match response_link {
         Some(response_link) if !response_link.trim().is_empty() => format!(
-            "{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{response_link}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+            "{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{response_link}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
             NATIVE_REGISTERED_HELPERS_WGSL,
             NATIVE_REGISTERED_ADAPTER_WGSL,
+            NATIVE_OPTICAL_ADAPTER_WGSL,
         ),
-        _ => format!(
-            "{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+        _ => {
+            let optical_link =
+                prism_render_material::response_source::linked_optical_response_wgsl(&[]);
+            format!(
+            "{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{}\n{}\n{}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+            prism_render_material::response_source::RESPONSE_FUNCTION_ABI,
+            NATIVE_REGISTERED_HELPERS_WGSL,
+            NATIVE_REGISTERED_ADAPTER_WGSL,
             NATIVE_REGISTERED_UNAVAILABLE_WGSL,
-        ),
-    }
+            NATIVE_OPTICAL_ADAPTER_WGSL,
+            optical_link,
+        )
+        }
+    };
+    format!("{source}\n{NATIVE_LAYERED_PRIMITIVES_WGSL}")
 }
 
+/// Pure shader-local bridge shared by Native and GI optical packages.
+pub(crate) const NATIVE_LAYERED_PRIMITIVES_WGSL: &str =
+    include_str!("shaders/native_layered_primitives.wgsl");
+
 /// The builtin pipeline must still link when no registered execution table is
-/// published. It rejects kind 3 instead of silently evaluating a different
-/// response; the material-aware path replaces this module with the validated
-/// registered link before dispatch.
+/// published. The unavailable registered dispatcher returns a non-finite
+/// response, so a registered arm cannot silently become a builtin response.
 const NATIVE_REGISTERED_UNAVAILABLE_WGSL: &str = r#"
-fn composite_evaluate_native_registered(
-    surface: SurfaceSample,
-    frame: ShadingFrame,
-    world_position: vec3<f32>,
-    identity: SurfaceIdentity,
+fn prism_native_registered_evaluate(
+    surface: RegisteredSurfaceData,
+    lighting: RegisteredLightingContext,
+    view: RegisteredView,
+    custom: RegisteredCustomData,
     program_id: u32,
-    parameters: PrismSurfaceParameters,
-    uv: vec2<f32>,
-    alpha: f32,
-) -> CompositeProgramEvaluation {
-    return CompositeProgramEvaluation(false, composite_response_zero());
+    permutation_low: u32,
+    permutation_high: u32,
+) -> RegisteredResponse {
+    var invalid: RegisteredResponse;
+    invalid.direct = vec3<f32>(bitcast<f32>(0x7fc00000u), 0.0, 0.0);
+    invalid.indirect_diffuse = vec3<f32>(0.0);
+    invalid.reflection = vec3<f32>(0.0);
+    invalid.transmission = vec3<f32>(0.0);
+    invalid.emission = vec3<f32>(0.0);
+    invalid.alpha = 0.0;
+    return invalid;
 }
 "#;
 
@@ -1558,6 +1644,82 @@ fn composite_evaluate_native_registered(
 }
 "#;
 
+/// Builds the canonical ABI context for a static optical program. Optical
+/// transport is applied to the composed response; directional packages produce
+/// their complete response before the single-surface arms are evaluated.
+const NATIVE_OPTICAL_ADAPTER_WGSL: &str = r#"
+fn composite_evaluate_native_optical(
+    surface: SurfaceSample,
+    frame: ShadingFrame,
+    world_position: vec3<f32>,
+    identity: SurfaceIdentity,
+    optical_program_index: u32,
+    parameters: PrismSurfaceParameters,
+    uv: vec2<f32>,
+) -> RegisteredOpticalResponse {
+    var invalid: RegisteredOpticalResponse;
+    invalid.reflectance = vec3<f32>(0.0);
+    invalid.transmittance = vec3<f32>(0.0);
+    invalid.coverage = 0.0;
+    invalid.valid = false;
+    if (identity.material_index >= arrayLength(&composite_material_headers)) {
+        return invalid;
+    }
+    let header = composite_material_headers[identity.material_index];
+    let registered_surface = composite_registered_surface(surface);
+    let registered_frame = RegisteredFrame(frame.normal, frame.view, frame.tangent, frame.bitangent);
+    let registered_geometry = RegisteredGeometry(
+        world_position, frame.normal, frame.tangent, frame.bitangent, uv, 0u,
+    );
+    let environment = RegisteredEnvironment(
+        vec3<f32>(0.0), 0u,
+        array<vec4<f32>, 9>(
+            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
+            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
+            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
+        ),
+        0u, 0u, 1.0, params.flags.x,
+        RegisteredStylizedParams(
+            0u, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0,
+        ),
+    );
+    let lighting = RegisteredLightingContext(
+        environment, registered_frame, world_position,
+        min(params.counts.y, 1024u), min(params.counts.z, 1024u), min(params.flags.y, 1024u), 0u, 0u,
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+        vec3<f32>(surface.specular_weight),
+    );
+    let view = RegisteredView(
+        camera_view.position.xyz, vec2<u32>(0u), vec2<u32>(0u),
+        params.flags.z,
+        mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        ),
+        mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        ),
+    );
+    let custom = RegisteredCustomData(
+        composite_registered_header(header),
+        header.execution_permutation_low, header.execution_permutation_high,
+    );
+    return prism_native_optical_evaluate(
+        RegisteredSurfaceData(
+            registered_surface, registered_frame, registered_geometry,
+            composite_registered_parameters(parameters),
+        ),
+        lighting, view, custom, optical_program_index,
+    );
+}
+"#;
+
 /// Per-target resources consumed by the lighting composite.
 ///
 /// The producer must supply distinct 2D, single-sample planes with identical
@@ -1749,6 +1911,8 @@ fn surface_identity_layout_descriptor() -> BindGroupLayoutDescriptor {
             storage_layout(5, crate::target::SURFACE_IDENTITY_BYTES_PER_PIXEL, false),
             storage_layout(6, MATERIAL_LIGHTING_SURFACE_BYTES, true),
             uniform_layout(7),
+            storage_layout(8, MATERIAL_OPTICAL_PROGRAM_ROW_BYTES, true),
+            storage_layout(9, MATERIAL_OPTICAL_NODE_ROW_BYTES, true),
         ],
     }
 }
@@ -1759,6 +1923,10 @@ pub(crate) const COMPOSITE_MATERIAL_GROUP: u32 = 2;
 pub(crate) const COMPOSITE_RESPONSE_BYTES_PER_PIXEL: u64 = 16 * 4;
 const MATERIAL_TEXTURE_ROW_BYTES: u64 =
     core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64;
+const MATERIAL_OPTICAL_PROGRAM_ROW_BYTES: u64 =
+    (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * core::mem::size_of::<u32>()) as u64;
+const MATERIAL_OPTICAL_NODE_ROW_BYTES: u64 =
+    (prism_render_material::OPTICAL_NODE_ROW_WORDS * core::mem::size_of::<u32>()) as u64;
 const MATERIAL_VT_PAGE_TABLE_BYTES: u64 = 16;
 const MATERIAL_VT_CONFIG_BYTES: u64 = 32;
 
@@ -1777,6 +1945,10 @@ pub(crate) struct LightingCompositeMaterialBuffers {
     pub execution_plans_size_bytes: u64,
     pub execution_programs: Option<prism_render_driver::BufferId>,
     pub execution_programs_size_bytes: u64,
+    pub optical_programs: Option<prism_render_driver::BufferId>,
+    pub optical_programs_size_bytes: u64,
+    pub optical_nodes: Option<prism_render_driver::BufferId>,
+    pub optical_nodes_size_bytes: u64,
     pub material_version: u32,
     pub execution_version: u32,
     pub material_epoch: u64,
@@ -1795,6 +1967,10 @@ pub(crate) struct LightingCompositeMaterialResourceIds {
     pub parameters: BufferId,
     pub execution_plans: BufferId,
     pub execution_programs: BufferId,
+    pub optical_programs: BufferId,
+    pub optical_programs_size_bytes: u64,
+    pub optical_nodes: BufferId,
+    pub optical_nodes_size_bytes: u64,
     pub texture_rows: BufferId,
     pub texture_rows_size_bytes: u64,
     pub vt_page_table: BufferId,
@@ -1820,6 +1996,8 @@ pub(crate) enum LightingCompositeMaterialBindingError {
     MissingTextureRows,
     MissingExecutionPlans,
     MissingExecutionPrograms,
+    MissingOpticalPrograms,
+    MissingOpticalNodes,
     MissingTextureOwner,
     InvalidResourceId {
         binding: u32,
@@ -1846,6 +2024,10 @@ impl core::fmt::Display for LightingCompositeMaterialBindingError {
             Self::MissingExecutionPrograms => {
                 "canonical material execution program buffer is missing"
             }
+            Self::MissingOpticalPrograms => {
+                "canonical material optical program buffer is missing"
+            }
+            Self::MissingOpticalNodes => "canonical material optical node buffer is missing",
             Self::MissingTextureOwner => "bindless composite is missing its texture owner",
             Self::InvalidResourceId { .. } => "canonical material resource id is invalid",
             Self::InvalidBindingSize { .. } => "canonical material storage binding size is invalid",
@@ -1866,8 +2048,12 @@ fn composite_material_layout_descriptor_for(bindless: bool) -> BindGroupLayoutDe
         storage_layout(0, MATERIAL_HEADER_BYTES, true),
         storage_layout(1, MATERIAL_PARAMETER_WORD_BYTES, true),
         storage_layout(2, MATERIAL_TEXTURE_ROW_BYTES, true),
+        // Composite only needs the plan row to reject optical plans until a
+        // generated static optical module is linked. Optical rows belong to
+        // the identity admission ABI, not to a composite interpreter.
+        storage_layout(10, MATERIAL_PLAN_ROW_BYTES, true),
         storage_layout(5, MATERIAL_VT_PAGE_TABLE_BYTES, true),
-        storage_layout(6, MATERIAL_VT_CONFIG_BYTES, true),
+        uniform_buffer_layout(6, MATERIAL_VT_CONFIG_BYTES),
         BindGroupLayoutEntry {
             binding: 7,
             visibility: ShaderStages::COMPUTE,
@@ -1922,8 +2108,12 @@ fn validate_composite_material_resources(
         (0, resources.headers),
         (1, resources.parameters),
         (2, resources.texture_rows),
-        (7, resources.execution_plans),
+        (10, resources.execution_plans),
         (8, resources.execution_programs),
+        // These rows are validated for the identity pass snapshot but are not
+        // part of the composite group-2 ABI.
+        (12, resources.optical_programs),
+        (13, resources.optical_nodes),
     ] {
         if id == invalid_buffer {
             return Err(LightingCompositeMaterialBindingError::InvalidResourceId { binding });
@@ -1937,12 +2127,26 @@ fn validate_composite_material_resources(
     {
         return Err(LightingCompositeMaterialBindingError::MissingGenerationProof);
     }
-    for (binding, size_bytes, minimum_bytes, row_bytes) in [(
-        2,
-        resources.texture_rows_size_bytes,
-        MATERIAL_TEXTURE_ROW_BYTES,
-        MATERIAL_TEXTURE_ROW_BYTES,
-    )] {
+    for (binding, size_bytes, minimum_bytes, row_bytes) in [
+        (
+            2,
+            resources.texture_rows_size_bytes,
+            MATERIAL_TEXTURE_ROW_BYTES,
+            MATERIAL_TEXTURE_ROW_BYTES,
+        ),
+        (
+            12,
+            resources.optical_programs_size_bytes,
+            MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+            MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+        ),
+        (
+            13,
+            resources.optical_nodes_size_bytes,
+            MATERIAL_OPTICAL_NODE_ROW_BYTES,
+            MATERIAL_OPTICAL_NODE_ROW_BYTES,
+        ),
+    ] {
         if size_bytes < minimum_bytes || size_bytes % row_bytes != 0 {
             return Err(LightingCompositeMaterialBindingError::InvalidBindingSize {
                 binding,
@@ -1968,6 +2172,10 @@ fn validate_composite_material_generation(
         || buffers.parameters != Some(resources.parameters)
         || buffers.execution_plans != Some(resources.execution_plans)
         || buffers.execution_programs != Some(resources.execution_programs)
+        || buffers.optical_programs != Some(resources.optical_programs)
+        || buffers.optical_programs_size_bytes != resources.optical_programs_size_bytes
+        || buffers.optical_nodes != Some(resources.optical_nodes)
+        || buffers.optical_nodes_size_bytes != resources.optical_nodes_size_bytes
     {
         return Err(LightingCompositeMaterialBindingError::GenerationMismatch {
             field: "texture_rows",
@@ -2019,7 +2227,7 @@ fn validate_composite_material_generation(
 
 fn validate_composite_material_buffers(
     buffers: LightingCompositeMaterialBuffers,
-) -> Result<[(prism_render_driver::BufferId, u64); 2], LightingCompositeMaterialBindingError> {
+) -> Result<[(prism_render_driver::BufferId, u64); 3], LightingCompositeMaterialBindingError> {
     let bindings = [
         (
             buffers
@@ -2037,12 +2245,21 @@ fn validate_composite_material_buffers(
             MATERIAL_PARAMETER_WORD_BYTES,
             MATERIAL_PARAMETER_WORD_BYTES,
         ),
+        (
+            buffers
+                .execution_plans
+                .ok_or(LightingCompositeMaterialBindingError::MissingExecutionPlans)?,
+            buffers.execution_plans_size_bytes,
+            MATERIAL_PLAN_ROW_BYTES,
+            MATERIAL_PLAN_ROW_BYTES,
+        ),
     ];
-    for (binding, (_, size_bytes, minimum_bytes, row_bytes)) in bindings.iter().copied().enumerate()
+    for (binding, (_, size_bytes, minimum_bytes, row_bytes)) in
+        [0u32, 1, 10].into_iter().zip(bindings)
     {
         if size_bytes < minimum_bytes || size_bytes % row_bytes != 0 {
             return Err(LightingCompositeMaterialBindingError::InvalidBindingSize {
-                binding: binding as u32,
+                binding,
                 size_bytes,
                 minimum_bytes,
                 row_bytes,
@@ -2054,7 +2271,7 @@ fn validate_composite_material_buffers(
 
 fn validate_material_buffers(
     buffers: LightingCompositeMaterialBuffers,
-) -> Result<[(prism_render_driver::BufferId, u64); 5], LightingCompositeMaterialBindingError> {
+) -> Result<[(prism_render_driver::BufferId, u64); 7], LightingCompositeMaterialBindingError> {
     let bindings = [
         (
             buffers
@@ -2087,6 +2304,22 @@ fn validate_material_buffers(
             buffers.execution_programs_size_bytes,
             MATERIAL_PROGRAM_ROW_BYTES,
             MATERIAL_PROGRAM_ROW_BYTES,
+        ),
+        (
+            buffers
+                .optical_programs
+                .ok_or(LightingCompositeMaterialBindingError::MissingOpticalPrograms)?,
+            buffers.optical_programs_size_bytes,
+            MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+            MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+        ),
+        (
+            buffers
+                .optical_nodes
+                .ok_or(LightingCompositeMaterialBindingError::MissingOpticalNodes)?,
+            buffers.optical_nodes_size_bytes,
+            MATERIAL_OPTICAL_NODE_ROW_BYTES,
+            MATERIAL_OPTICAL_NODE_ROW_BYTES,
         ),
         (
             buffers
@@ -2134,7 +2367,10 @@ pub(crate) fn native_execution_tables_are_valid(
     }
 
     plan_rows.iter().all(|plan| {
-        if plan[7] != 0 || plan[0] == u32::MAX || plan[0] as usize >= program_rows.len() {
+        // Word seven is the optional static optical-program index. Its
+        // sentinel and dense indices are validated by table/source admission;
+        // it must not invalidate an otherwise valid response plan here.
+        if plan[0] == u32::MAX || plan[0] as usize >= program_rows.len() {
             return false;
         }
         let left = program_rows[plan[0] as usize];
@@ -2393,7 +2629,7 @@ mod composite_contract_tests {
         assert_eq!(COMPOSITE_MATERIAL_GROUP, 2);
         assert_eq!(
             layout.entries.iter().map(|entry| entry.binding).collect::<Vec<_>>(),
-            vec![0, 1, 2, 5, 6, 7, 8]
+            vec![0, 1, 2, 10, 5, 6, 7, 8]
         );
         assert!(layout.entries.iter().all(|entry| {
             entry.validate().is_ok() && entry.visibility == ShaderStages::COMPUTE
@@ -2402,18 +2638,25 @@ mod composite_contract_tests {
             (0, MATERIAL_HEADER_BYTES),
             (1, MATERIAL_PARAMETER_WORD_BYTES),
             (2, MATERIAL_TEXTURE_ROW_BYTES),
+            (10, MATERIAL_PLAN_ROW_BYTES),
             (5, MATERIAL_VT_PAGE_TABLE_BYTES),
             (6, MATERIAL_VT_CONFIG_BYTES),
         ] {
             let entry = layout.entries.iter().find(|entry| entry.binding == binding).unwrap();
-            assert_eq!(
-                entry.ty,
+            let expected = if binding == 6 {
+                BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: Some(minimum),
+                }
+            } else {
                 BindingType::Buffer {
                     ty: BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
                     min_binding_size: Some(minimum),
                 }
-            );
+            };
+            assert_eq!(entry.ty, expected);
         }
         assert!(matches!(
             layout.entries.iter().find(|entry| entry.binding == 7).unwrap().ty,
@@ -2427,7 +2670,7 @@ mod composite_contract_tests {
         let bindless = composite_material_layout_descriptor_for(true);
         assert_eq!(
             bindless.entries.iter().map(|entry| entry.binding).collect::<Vec<_>>(),
-            vec![0, 1, 2, 5, 6, 7, 8, 3, 4, 9]
+            vec![0, 1, 2, 10, 5, 6, 7, 8, 3, 4, 9]
         );
         assert_eq!(
             bindless.entries.iter().find(|entry| entry.binding == 9).unwrap().ty,
@@ -2461,16 +2704,22 @@ mod composite_contract_tests {
         };
         assert_eq!(
             validate_composite_material_buffers(valid),
-            Ok([(ids[0], sizes[0]), (ids[1], sizes[1]),])
+            Ok([
+                (ids[0], sizes[0]),
+                (ids[1], sizes[1]),
+                (ids[2], sizes[2]),
+            ])
         );
         for (missing, expected) in [
             (0, LightingCompositeMaterialBindingError::MissingHeaders),
             (1, LightingCompositeMaterialBindingError::MissingParameters),
+            (10, LightingCompositeMaterialBindingError::MissingExecutionPlans),
         ] {
             let mut incomplete = valid;
             match missing {
                 0 => incomplete.headers = None,
                 1 => incomplete.parameters = None,
+                10 => incomplete.execution_plans = None,
                 _ => unreachable!(),
             }
             assert_eq!(
@@ -2478,11 +2727,16 @@ mod composite_contract_tests {
                 Err(expected)
             );
         }
-        for (binding, invalid_size) in [(0, MATERIAL_HEADER_BYTES - 1), (1, 3)] {
+        for (binding, invalid_size) in [
+            (0, MATERIAL_HEADER_BYTES - 1),
+            (1, 3),
+            (10, MATERIAL_PLAN_ROW_BYTES - 1),
+        ] {
             let mut invalid = valid;
             match binding {
                 0 => invalid.headers_size_bytes = invalid_size,
                 1 => invalid.parameters_size_bytes = invalid_size,
+                10 => invalid.execution_plans_size_bytes = invalid_size,
                 _ => unreachable!(),
             }
             assert!(matches!(
@@ -2503,6 +2757,10 @@ mod composite_contract_tests {
             parameters: BufferId::from_parts(11, 7),
             execution_plans: BufferId::from_parts(12, 7),
             execution_programs: BufferId::from_parts(13, 7),
+            optical_programs: BufferId::from_parts(14, 7),
+            optical_programs_size_bytes: MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+            optical_nodes: BufferId::from_parts(15, 7),
+            optical_nodes_size_bytes: MATERIAL_OPTICAL_NODE_ROW_BYTES,
             texture_rows: BufferId::from_parts(20, 7),
             texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES * 4,
             vt_page_table: BufferId::from_parts(21, 7),
@@ -2549,6 +2807,10 @@ mod composite_contract_tests {
             parameters: BufferId::from_parts(31, 7),
             execution_plans: BufferId::from_parts(32, 7),
             execution_programs: BufferId::from_parts(33, 7),
+            optical_programs: BufferId::from_parts(34, 7),
+            optical_programs_size_bytes: MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+            optical_nodes: BufferId::from_parts(35, 7),
+            optical_nodes_size_bytes: MATERIAL_OPTICAL_NODE_ROW_BYTES,
             texture_rows: BufferId::from_parts(20, 7),
             texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES,
             vt_page_table: BufferId::from_parts(21, 7),
@@ -2577,6 +2839,10 @@ mod composite_contract_tests {
             execution_plans_size_bytes: MATERIAL_PLAN_ROW_BYTES,
             execution_programs: Some(BufferId::from_parts(33, 7)),
             execution_programs_size_bytes: MATERIAL_PROGRAM_ROW_BYTES,
+            optical_programs: Some(resources.optical_programs),
+            optical_programs_size_bytes: resources.optical_programs_size_bytes,
+            optical_nodes: Some(resources.optical_nodes),
+            optical_nodes_size_bytes: resources.optical_nodes_size_bytes,
             material_version: 4,
             execution_version: 4,
             material_epoch: 12,
@@ -2666,7 +2932,9 @@ mod composite_contract_tests {
             "identity.program_kind != identity.left_program_kind",
             "any pair of builtin arms is a fused builtin blend",
             "let builtin_pair = identity.left_program_kind < 3u",
-            "identity.mask_kind != 5u || identity.mask_index > 3u",
+            "identity.mask_kind == 2u",
+            "identity.mask_kind == 3u",
+            "composite_sample_mask_value",
         ] {
             assert!(
                 material.contains(contract),
@@ -2681,6 +2949,22 @@ mod composite_contract_tests {
         assert!(!material.contains("composite_material_vt_"));
         assert!(!shader.contains("mix(left.words"));
         assert!(shader.contains("composite_lerp(left.words[3]"));
+    }
+
+    #[test]
+    fn composite_optical_path_requires_a_linked_static_program() {
+        let material = include_str!("shaders/composite_material.wesl");
+        assert!(material.contains("struct CompositeExecutionPlanRow"));
+        assert!(material.contains("@group(2) @binding(10)"));
+        assert!(material.contains("optical_program_index: u32"));
+        assert!(material.contains("composite_static_plan_is_valid"));
+        assert!(super::LIGHTING_COMPOSITE_WGSL.contains(
+            "if (optical_program_index != 0xffffffffu)"
+        ));
+        assert!(!material.contains("OpticalProgramRow"));
+        assert!(!material.contains("OpticalNodeRow"));
+        assert!(!material.contains("opcode"));
+        assert!(!material.contains("composite_optical_nodes"));
     }
 
     #[test]
@@ -2777,6 +3061,24 @@ mod composite_contract_tests {
                 "missing Native sampled channel consumer: {declaration}"
             );
         }
+    }
+
+    #[test]
+    fn composite_rejects_malformed_texture_ranges_before_default_sampling() {
+        let material = include_str!("shaders/composite_material.wesl");
+        let range_guard = material
+            .find("header.texture_offset > rows_len")
+            .expect("composite must guard the authored texture row range");
+        let invalidation = material[range_guard..]
+            .find("sampled.texture_contract_valid = false;")
+            .expect("malformed texture ranges must invalidate the sampled contract");
+        let return_after_invalidation = material[range_guard..]
+            .find("return sampled;")
+            .expect("malformed texture ranges must return the invalid sampled record");
+        assert!(
+            invalidation < return_after_invalidation,
+            "composite must invalidate before returning its sampled defaults"
+        );
     }
 
     #[test]
@@ -3087,9 +3389,16 @@ mod gbuffer_gpu_contract_tests {
         texture_rows: BufferId,
         execution_plans: BufferId,
         execution_programs: BufferId,
+        vt_page_table: BufferId,
+        vt_config: BufferId,
+        vt_atlas: rhi::TextureId,
     }
 
     fn fixture() -> Option<Fixture> {
+        fixture_with_response_link(None, None)
+    }
+
+    fn fixture_with_response_link(response_link: Option<&str>, optical: Option<&prism_render_material::MaterialExecutionTables>) -> Option<Fixture> {
         let extent = rhi::Extent3d::new_2d(WIDTH, HEIGHT);
         let mut runtime = match RenderRuntime::headless(WgpuInstance::new(), extent) {
             Ok(runtime) => runtime,
@@ -3248,7 +3557,7 @@ mod gbuffer_gpu_contract_tests {
             cast_slice(&[0u32, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0]),
         );
         let texture_rows = runtime.device().create_buffer(&BufferDescriptor::new(
-            MATERIAL_TEXTURE_ROW_BYTES,
+            MATERIAL_TEXTURE_ROW_BYTES * 2,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let vt_page_table = runtime.device().create_buffer(&BufferDescriptor::new(
@@ -3257,7 +3566,7 @@ mod gbuffer_gpu_contract_tests {
         ));
         let vt_config = runtime.device().create_buffer(&BufferDescriptor::new(
             MATERIAL_VT_CONFIG_BYTES,
-            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            BufferUsages::STORAGE | BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         ));
         let vt_atlas = runtime.device().create_texture(&TextureDescriptor {
             label: Some("lighting-test-vt-atlas".into()),
@@ -3266,7 +3575,7 @@ mod gbuffer_gpu_contract_tests {
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
         });
         let vt_atlas_view = runtime.device().create_texture_view(
             vt_atlas,
@@ -3278,13 +3587,57 @@ mod gbuffer_gpu_contract_tests {
         let vt_sampler = runtime
             .device()
             .create_sampler(&SamplerDescriptor::default());
+        // Keep the fixture's portable atlas to one texel. This is a valid
+        // non-bindless VT publication and makes mask readback independent of
+        // adapter-specific binding-array support.
+        runtime.queue().write_buffer(
+            vt_page_table,
+            0,
+            cast_slice(&[0u32, 0, 0, 0]),
+        );
+        runtime.queue().write_buffer(
+            vt_config,
+            0,
+            cast_slice(&[1u32, 1, 1, 1, 1, 1, 0, 0]),
+        );
+        runtime.queue().write_texture(
+            rhi::TextureWrite {
+                texture: vt_atlas,
+                mip_level: 0,
+                origin: [0, 0, 0],
+                size: Extent3d::new_2d(1, 1),
+            },
+            &[128, 128, 128, 255],
+            rhi::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+        );
+        let (optical_programs, optical_programs_size_bytes, optical_nodes, optical_nodes_size_bytes) = if let Some(tables) = optical {
+            let programs = tables.gpu_optical_program_rows();
+            let nodes = tables.gpu_optical_node_rows().expect("admitted optical descriptor rows");
+            let program_bytes = bytemuck::cast_slice(&programs);
+            let node_bytes = bytemuck::cast_slice(&nodes);
+            let programs = runtime.device().create_buffer(&BufferDescriptor::new(program_bytes.len() as u64, BufferUsages::STORAGE | BufferUsages::COPY_DST));
+            let nodes = runtime.device().create_buffer(&BufferDescriptor::new(node_bytes.len() as u64, BufferUsages::STORAGE | BufferUsages::COPY_DST));
+            runtime.queue().write_buffer(programs, 0, program_bytes);
+            runtime.queue().write_buffer(nodes, 0, node_bytes);
+            (programs, program_bytes.len() as u64, nodes, node_bytes.len() as u64)
+        } else {
+            (execution_plans, MATERIAL_OPTICAL_PROGRAM_ROW_BYTES, execution_programs, MATERIAL_OPTICAL_NODE_ROW_BYTES)
+        };
         let material_resources = LightingCompositeMaterialResourceIds {
             headers,
             parameters,
             execution_plans,
             execution_programs,
+            optical_programs,
+            optical_programs_size_bytes,
+            optical_nodes,
+            optical_nodes_size_bytes,
             texture_rows,
-            texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES,
+            texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES * 2,
             vt_page_table,
             vt_page_table_size_bytes: MATERIAL_VT_PAGE_TABLE_BYTES,
             vt_config,
@@ -3318,11 +3671,15 @@ mod gbuffer_gpu_contract_tests {
                             .max(7 + prism_render_material::SURFACE_MAX_WORDS))
                         as u64,
                     texture_rows: Some(texture_rows),
-                    texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES,
+                    texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES * 2,
                     execution_plans: Some(execution_plans),
                     execution_plans_size_bytes: MATERIAL_PLAN_ROW_BYTES * 3,
                     execution_programs: Some(execution_programs),
                     execution_programs_size_bytes: MATERIAL_PROGRAM_ROW_BYTES * 3,
+                    optical_programs: Some(optical_programs),
+                    optical_programs_size_bytes,
+                    optical_nodes: Some(optical_nodes),
+                    optical_nodes_size_bytes,
                     material_version: 1,
                     execution_version: 1,
                     material_epoch: 1,
@@ -3330,7 +3687,7 @@ mod gbuffer_gpu_contract_tests {
                     texture_binding_version: 1,
                     texture_image_version: 1,
                 },
-                None,
+                response_link,
             )
             .unwrap();
         pass.run_gi = false;
@@ -3344,7 +3701,173 @@ mod gbuffer_gpu_contract_tests {
             texture_rows,
             execution_plans,
             execution_programs,
+            vt_page_table,
+            vt_config,
+            vt_atlas,
         })
+    }
+
+    #[test]
+    fn physical_gpu_texture_and_region_masks_match_cpu_composition() {
+        let Some(f) = fixture() else {
+            return;
+        };
+        let queue = f.runtime.queue();
+        let target = f.target;
+
+        let (mut header, heap) = canonical_surface([1.0, 1.0, 1.0, 1.0], 1.0);
+        header.texture_offset = 0;
+        header.texture_count = 1;
+        header.execution_plan_index = 0;
+        header.execution_program_index = 0;
+        queue.write_buffer(f.headers, 0, cast_slice(&[header; 4]));
+        queue.write_buffer(f.parameters, 0, cast_slice(&heap));
+
+        // Lit + NPR is the split composition path, so the mask changes a
+        // visible direct-response lane instead of blending two identical Lit
+        // arms. The same row is valid for both texture and region semantics.
+        queue.write_buffer(
+            f.execution_plans,
+            0,
+            cast_slice(&[
+                0u32,
+                1,
+                2,
+                1,
+                1,
+                0,
+                1,
+                u32::MAX,
+                0,
+                1,
+                2,
+                1,
+                4,
+                0,
+                1,
+                u32::MAX,
+                0,
+                u32::MAX,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]),
+        );
+        queue.write_buffer(
+            f.execution_programs,
+            0,
+            cast_slice(&[
+                0u32, 0, 1, 0, 0,
+                1, 0, 1, 0, 1,
+                0, 0, 1, 0, 0,
+            ]),
+        );
+        queue.write_buffer(
+            f.texture_rows,
+            0,
+            bytemuck::bytes_of(&GpuMaterialTexture::with_portable_atlas(
+                0, 1, 10, 0, 1, 1, 1,
+            )),
+        );
+
+        let write = |texture, bytes: &[u8]| {
+            queue.write_texture(
+                rhi::TextureWrite {
+                    texture,
+                    mip_level: 0,
+                    origin: [0, 0, 0],
+                    size: Extent3d::new_2d(1, 1),
+                },
+                bytes,
+                rhi::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes.len() as u32),
+                    rows_per_image: Some(1),
+                },
+            );
+        };
+        for texture in [
+            target.position_x_texture(),
+            target.position_y_texture(),
+            target.position_z_texture(),
+        ] {
+            write(texture, &0.0_f32.to_le_bytes());
+        }
+        write(
+            target.normal_texture(),
+            &half_rgba_bytes([0.0, 1.0, 0.0, 1.0]),
+        );
+        write(target.albedo_texture(), &[255, 255, 255, 255]);
+        write(target.surface_id_texture(), &1_u32.to_le_bytes());
+        write(
+            target.surface_data_texture(),
+            &half_rgba_bytes([0.0, 0.0, 0.0, 1.0]),
+        );
+        write(
+            target.surface_material_a_texture(),
+            &half_rgba_bytes([0.0, 0.0, 0.0, 0.0]),
+        );
+        write(
+            target.surface_material_b_texture(),
+            &half_rgba_bytes([
+                GpuSurfaceParameters::default().specular_roughness,
+                1.0,
+                0.0,
+                0.0,
+            ]),
+        );
+        write(target.surface_material_c_texture(), &0xff008080_u32.to_le_bytes());
+
+        let lit = canonical_principled_reference([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0; 3]);
+        let npr = canonical_stylized_reference([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0; 3]);
+        for (kind, name) in [(1, "texture"), (4, "region")] {
+            queue.write_buffer(
+                f.execution_plans,
+                0,
+                cast_slice(&[0u32, 1, 2, 1, kind, 0, 1, u32::MAX]),
+            );
+            for value in [0u8, 128, 255] {
+                let texel = [value, value, value, 255];
+                write(f.vt_atlas, &texel);
+                let mut encoder = CommandEncoder::new();
+                encoder.push_compute_pass(None, composite_commands(f.pass));
+                queue.submit(&[encoder.finish()]);
+                assert!(queue.wait_idle(), "{name} mask dispatch completes");
+                assert_eq!(
+                    queue
+                        .read_texture_rgba8(f.vt_atlas, 1, 1)
+                        .expect("mask atlas readback must complete")
+                        .as_slice(),
+                    texel.as_slice(),
+                    "{name} mask atlas upload"
+                );
+                let hdr = queue
+                    .read_texture_rgba16f(target.texture(), WIDTH, HEIGHT)
+                    .expect("mask HDR readback must complete");
+                let response = queue
+                    .read_buffer(f.pass.response_output, f.pass.response_output_size_bytes)
+                    .expect("mask response readback must complete");
+                let response = response
+                    .chunks_exact(core::mem::size_of::<f32>())
+                    .take(16)
+                    .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("response word")))
+                    .collect::<Vec<_>>();
+                let mask = f32::from(value) / 255.0;
+                for channel in 0..3 {
+                    let expected = lit[channel] + (npr[channel] - lit[channel]) * mask;
+                    for (output, actual) in [("HDR", hdr[0][channel]), ("response", response[channel])] {
+                        assert!(
+                            (actual - expected).abs() <= 0.004,
+                            "{name} mask {value}, {output} channel {channel}: GPU {actual} != CPU {expected}; Lit {lit:?}, NPR {npr:?}"
+                        );
+                    }
+                }
+                assert_eq!(response[15], 1.0);
+            }
+        }
     }
 
     #[test]
@@ -3417,6 +3940,10 @@ return RegisteredResponse(
             execution_plans_size_bytes: MATERIAL_PLAN_ROW_BYTES * 3,
             execution_programs: Some(execution_programs),
             execution_programs_size_bytes: MATERIAL_PROGRAM_ROW_BYTES * 3,
+            optical_programs: Some(execution_plans),
+            optical_programs_size_bytes: MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+            optical_nodes: Some(execution_programs),
+            optical_nodes_size_bytes: MATERIAL_OPTICAL_NODE_ROW_BYTES,
             texture_rows: Some(f.texture_rows),
             texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES,
             material_version: 1,
@@ -4248,7 +4775,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         ));
         let vt_config = device.create_buffer(&BufferDescriptor::new(
             32,
-            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            BufferUsages::STORAGE | BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         ));
         queue.write_buffer(vt_page_table, 0, &[0; 16]);
         queue.write_buffer(vt_config, 0, &[0; 32]);
@@ -5192,6 +5719,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     mod reference_pt_parity_tests {
         include!("lighting_gpu_reference_pt_parity_tests.rs");
     }
+
+    mod directional_layered_tests {
+        include!("lighting_gpu_directional_tests.rs");
+    }
 }
 
 /// The GPU objects used by one lighting execution bundle.
@@ -5334,12 +5865,17 @@ impl LightingGpuPass {
     ) -> Result<BindGroupId, LightingCompositeMaterialBindingError> {
         validate_composite_material_resources(resources)?;
         validate_composite_material_generation(buffers, resources)?;
-        let [(headers, headers_size), (parameters, parameters_size)] =
+        let [
+            (headers, headers_size),
+            (parameters, parameters_size),
+            (execution_plans, execution_plans_size),
+        ] =
             validate_composite_material_buffers(buffers)?;
         let mut entries = vec![
             buffer_binding(0, headers, headers_size),
             buffer_binding(1, parameters, parameters_size),
             buffer_binding(2, resources.texture_rows, resources.texture_rows_size_bytes),
+            buffer_binding(10, execution_plans, execution_plans_size),
             buffer_binding(5, resources.vt_page_table, resources.vt_page_table_size_bytes),
             buffer_binding(6, resources.vt_config, resources.vt_config_size_bytes),
             BindGroupEntry {
@@ -5529,6 +6065,10 @@ impl LightingGpuPass {
         execution_plans_size_bytes: u64,
         execution_programs: BufferId,
         execution_programs_size_bytes: u64,
+        optical_programs: BufferId,
+        optical_programs_size_bytes: u64,
+        optical_nodes: BufferId,
+        optical_nodes_size_bytes: u64,
     ) -> BindGroupId {
         device.create_bind_group(&BindGroupDescriptor {
             label: Some("lighting-surface-identity-bind-group".into()),
@@ -5545,6 +6085,8 @@ impl LightingGpuPass {
                 buffer_binding(2, headers, headers_size_bytes),
                 buffer_binding(3, execution_plans, execution_plans_size_bytes),
                 buffer_binding(4, execution_programs, execution_programs_size_bytes),
+                buffer_binding(8, optical_programs, optical_programs_size_bytes),
+                buffer_binding(9, optical_nodes, optical_nodes_size_bytes),
                 BindGroupEntry {
                     binding: 5,
                     resource: BindingResource::Buffer {
@@ -5640,7 +6182,17 @@ struct CompositeTargetCache {
     device: Option<Arc<dyn RenderDevice + Send + Sync>>,
     groups: BTreeMap<CompositeTargetKey, BindGroupId>,
     camera_groups: BTreeMap<(CompositeTargetKey, [u32; 3]), (BindGroupId, BufferId)>,
-    identity_groups: BTreeMap<(CompositeTargetKey, BufferId, BufferId, BufferId), BindGroupId>,
+    identity_groups: BTreeMap<
+        (
+            CompositeTargetKey,
+            BufferId,
+            BufferId,
+            BufferId,
+            BufferId,
+            BufferId,
+        ),
+        BindGroupId,
+    >,
     material_buffers: Option<LightingCompositeMaterialBuffers>,
     material_resources: Option<LightingCompositeMaterialResourceIds>,
     material_group: Option<BindGroupId>,
@@ -5703,7 +6255,7 @@ impl CompositeTargetCache {
             .identity_groups
             .keys()
             .copied()
-            .filter(|(target_key, _, _, _)| *target_key == key)
+            .filter(|(target_key, _, _, _, _, _)| *target_key == key)
             .collect::<Vec<_>>();
         for identity_key in identity_keys {
             if let Some(group) = self.identity_groups.remove(&identity_key) {
@@ -6657,7 +7209,16 @@ where
         let headers = buffers.headers?;
         let execution_plans = buffers.execution_plans?;
         let execution_programs = buffers.execution_programs?;
-        let identity_key = (key, headers, execution_plans, execution_programs);
+        let optical_programs = buffers.optical_programs?;
+        let optical_nodes = buffers.optical_nodes?;
+        let identity_key = (
+            key,
+            headers,
+            execution_plans,
+            execution_programs,
+            optical_programs,
+            optical_nodes,
+        );
         let identity_group = if let Some(group) = cache.identity_groups.get(&identity_key).copied()
         {
             group
@@ -6689,16 +7250,29 @@ where
                 buffers.execution_plans_size_bytes,
                 execution_programs,
                 buffers.execution_programs_size_bytes,
+                optical_programs,
+                buffers.optical_programs_size_bytes,
+                optical_nodes,
+                buffers.optical_nodes_size_bytes,
             );
             let old_keys = cache
                 .identity_groups
                 .keys()
                 .copied()
-                .filter(|(target_key, old_headers, old_plans, old_programs)| {
+                .filter(|(
+                    target_key,
+                    old_headers,
+                    old_plans,
+                    old_programs,
+                    old_optical_programs,
+                    old_optical_nodes,
+                )| {
                     *target_key == key
                         && (*old_headers != headers
                             || *old_plans != execution_plans
-                            || *old_programs != execution_programs)
+                            || *old_programs != execution_programs
+                            || *old_optical_programs != optical_programs
+                            || *old_optical_nodes != optical_nodes)
                 })
                 .collect::<Vec<_>>();
             for old_key in old_keys {
@@ -7761,6 +8335,10 @@ mod prepare_tests {
             parameters,
             execution_plans,
             execution_programs,
+            optical_programs: execution_plans,
+            optical_programs_size_bytes: MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+            optical_nodes: execution_programs,
+            optical_nodes_size_bytes: MATERIAL_OPTICAL_NODE_ROW_BYTES,
             texture_rows: headers,
             texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES,
             vt_page_table: parameters,
@@ -7795,6 +8373,10 @@ mod prepare_tests {
                     execution_plans_size_bytes: MATERIAL_PLAN_ROW_BYTES,
                     execution_programs: Some(execution_programs),
                     execution_programs_size_bytes: MATERIAL_PROGRAM_ROW_BYTES,
+                    optical_programs: Some(execution_plans),
+                    optical_programs_size_bytes: MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+                    optical_nodes: Some(execution_programs),
+                    optical_nodes_size_bytes: MATERIAL_OPTICAL_NODE_ROW_BYTES,
                     material_version: 1,
                     execution_version: 1,
                     material_epoch: 1,
@@ -8354,6 +8936,19 @@ fn uniform_layout(binding: u32) -> BindGroupLayoutEntry {
             ty: BufferBindingType::Uniform,
             has_dynamic_offset: false,
             min_binding_size: Some(PARAM_BYTES),
+        },
+        count: None,
+    }
+}
+
+fn uniform_buffer_layout(binding: u32, min_binding_size: u64) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: Some(min_binding_size),
         },
         count: None,
     }

@@ -216,6 +216,8 @@ pub const SURFACE_EXECUTION_PROGRAMS_RESOURCE: ResourceKey = ResourceKey::of(SUR
 pub const SURFACE_LIGHTING_MAP_RESOURCE: ResourceKey = ResourceKey::of(SURFACE_FEATURE_ID, 5);
 pub const SURFACE_PARAMS_RESOURCE: ResourceKey = ResourceKey::of(SURFACE_FEATURE_ID, 6);
 pub const SURFACE_IDENTITY_RESOURCE: ResourceKey = ResourceKey::of(SURFACE_FEATURE_ID, 7);
+pub const SURFACE_OPTICAL_PROGRAMS_RESOURCE: ResourceKey = ResourceKey::of(SURFACE_FEATURE_ID, 8);
+pub const SURFACE_OPTICAL_NODES_RESOURCE: ResourceKey = ResourceKey::of(SURFACE_FEATURE_ID, 9);
 
 /// Response-composition resources are owned by the water/frame fabric and
 /// mirrored here so response variants use the same semantic identities.
@@ -574,6 +576,20 @@ const SURFACE_IDENTITY_ACCESSES: &[ResourceUse] = &[
     },
     ResourceUse {
         input: ResourceInput::Initial,
+        key: SURFACE_OPTICAL_PROGRAMS_RESOURCE,
+        access: AccessKind::StorageRead,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: SURFACE_OPTICAL_NODES_RESOURCE,
+        access: AccessKind::StorageRead,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
         key: SURFACE_LIGHTING_MAP_RESOURCE,
         access: AccessKind::StorageRead,
         scope: ResourceScope::Whole,
@@ -899,7 +915,7 @@ const SERVICE_FEATURES: [FeatureDefinition; 17] = [
     SPRAY_FEEDBACK,
 ];
 
-const BUILTIN_RESOURCE_KEYS: [ResourceKey; 64] = [
+const BUILTIN_RESOURCE_KEYS: [ResourceKey; 66] = [
     WATER_SURFACE_RESOURCE,
     WATER_FOAM_RESOURCE,
     VOLUME_SCATTERING_RESOURCE,
@@ -961,6 +977,8 @@ const BUILTIN_RESOURCE_KEYS: [ResourceKey; 64] = [
     SURFACE_MATERIAL_HEADERS_RESOURCE,
     SURFACE_EXECUTION_PLANS_RESOURCE,
     SURFACE_EXECUTION_PROGRAMS_RESOURCE,
+    SURFACE_OPTICAL_PROGRAMS_RESOURCE,
+    SURFACE_OPTICAL_NODES_RESOURCE,
     SURFACE_LIGHTING_MAP_RESOURCE,
     SURFACE_PARAMS_RESOURCE,
     SURFACE_IDENTITY_RESOURCE,
@@ -1161,6 +1179,8 @@ pub const BUILTIN_RESOURCE_TEMPLATES: &[ResourceTemplate] = &[
     resource_template(SURFACE_MATERIAL_HEADERS_RESOURCE),
     resource_template(SURFACE_EXECUTION_PLANS_RESOURCE),
     resource_template(SURFACE_EXECUTION_PROGRAMS_RESOURCE),
+    resource_template(SURFACE_OPTICAL_PROGRAMS_RESOURCE),
+    resource_template(SURFACE_OPTICAL_NODES_RESOURCE),
     resource_template(SURFACE_LIGHTING_MAP_RESOURCE),
     ResourceTemplate {
         key: SURFACE_PARAMS_RESOURCE,
@@ -1344,6 +1364,17 @@ pub const fn volume_required_services() -> ServiceSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optical_resources_preserve_existing_surface_resource_identities() {
+        assert_eq!(SURFACE_LIGHTING_MAP_RESOURCE, ResourceKey::of(SURFACE_FEATURE_ID, 5));
+        assert_eq!(SURFACE_PARAMS_RESOURCE, ResourceKey::of(SURFACE_FEATURE_ID, 6));
+        assert_eq!(SURFACE_IDENTITY_RESOURCE, ResourceKey::of(SURFACE_FEATURE_ID, 7));
+        let legacy = [SURFACE_LIGHTING_MAP_RESOURCE, SURFACE_PARAMS_RESOURCE, SURFACE_IDENTITY_RESOURCE];
+        assert!(!legacy.contains(&SURFACE_OPTICAL_PROGRAMS_RESOURCE));
+        assert!(!legacy.contains(&SURFACE_OPTICAL_NODES_RESOURCE));
+        assert_ne!(SURFACE_OPTICAL_PROGRAMS_RESOURCE, SURFACE_OPTICAL_NODES_RESOURCE);
+    }
     use crate::render_fabric::{
         FeatureSelection, PassDescriptorIdentity, RenderQualityTier, ShaderBindingCache,
         ShaderBindingCacheStatus, ShaderBindingError,

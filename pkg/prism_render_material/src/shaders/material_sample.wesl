@@ -133,7 +133,10 @@ const NORMAL_EPSILON: f32 = 1e-12;
 // The page-table declaration lives in material_virtual_texture.wesl because the
 // lookup helpers in that module read the runtime array directly.
 @if(MATERIAL_GROUP_2) {
-    @group(2) @binding(6) var<storage, read> material_vt_config_words: array<u32>;
+    // The Native composite already has eight storage-buffer bindings on
+    // Metal-class devices. Keep the fixed-size VT config in uniform memory
+    // for this consumer; the page table remains the storage-buffer ABI.
+    @group(2) @binding(6) var<uniform> material_vt_config_uniform: MaterialVirtualTextureConfig;
     @group(2) @binding(7) var material_vt_atlas: texture_2d_array<f32>;
     @group(2) @binding(8) var material_vt_sampler: sampler;
 }
@@ -143,7 +146,11 @@ const NORMAL_EPSILON: f32 = 1e-12;
     @group(1) @binding(8) var material_vt_sampler: sampler;
 }
 
-fn material_vt_config() -> MaterialVirtualTextureConfig {
+@if(MATERIAL_GROUP_2) fn material_vt_config() -> MaterialVirtualTextureConfig {
+    return material_vt_config_uniform;
+}
+
+@if(!MATERIAL_GROUP_2) fn material_vt_config() -> MaterialVirtualTextureConfig {
     var out: MaterialVirtualTextureConfig;
     if arrayLength(&material_vt_config_words) < 8u {
         out.enabled = 0u;

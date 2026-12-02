@@ -580,6 +580,27 @@ impl MaterialArtifact {
         Ok(response)
     }
 
+    /// Compile independent directional terminal BSDFs to the same immutable
+    /// optical execution publication. The resolver owns exact, versioned
+    /// terminal data; it is not a response-space approximation of those data.
+    pub fn compile_runtime_response_with_directional_resolver(
+        &self,
+        handle: GenerationalHandle,
+        revision: u64,
+        resolver: &impl prism_render_material::directional_codegen::DirectionalOpticalResolver,
+    ) -> Result<MaterialRuntimeResponse, MaterialArtifactError> {
+        let mut response = self.compile_runtime_response(handle, revision)?;
+        if let Some(program) = response.optical_program.as_ref() {
+            response.optical_response_source = Some(
+                prism_render_material::directional_codegen::compile_directional_optical_response_body(
+                    program, resolver,
+                )
+                .map_err(MaterialArtifactError::OpticalCodegen)?,
+            );
+        }
+        Ok(response)
+    }
+
     /// Converts the adapted surface to the independent path-traced reference
     /// contract, preserving non-BRDF outputs beside the OpenPBR closure.
     pub fn reference_material(

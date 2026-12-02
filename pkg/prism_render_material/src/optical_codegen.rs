@@ -16,6 +16,8 @@ struct RegisteredOpticalResponse {
     transmittance: vec3<f32>,
     coverage: f32,
     valid: bool,
+    response: RegisteredResponse,
+    directional: bool,
 }
 fn prism_optical_finite(value: f32) -> bool {
     return ((bitcast<u32>(value) >> 23u) & 255u) != 255u;
@@ -243,7 +245,7 @@ impl<R: OpticalTerminalResolver> Codegen<'_, R> {
         let root_t = self.value_name(self.program.root(), "t")?;
         let root_c = self.value_name(self.program.root(), "c")?;
         self.lines.push(format!(
-            "var optical_result = RegisteredOpticalResponse({root}, {root_t}, clamp({root_c}, 0.0, 1.0), true);"
+            "var optical_result = RegisteredOpticalResponse({root}, {root_t}, clamp({root_c}, 0.0, 1.0), true, RegisteredResponse(), false);"
         ));
         self.lines.push(
             "optical_result.valid = all(optical_result.reflectance >= vec3<f32>(0.0)) && all(optical_result.transmittance >= vec3<f32>(0.0)) && all(optical_result.reflectance + optical_result.transmittance <= vec3<f32>(1.00001)) && prism_optical_finite(optical_result.coverage);"

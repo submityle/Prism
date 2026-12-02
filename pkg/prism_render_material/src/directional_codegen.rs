@@ -1,0 +1,254 @@
+//! Static per-direction lowering of the admitted optical graph.
+//!
+//! This compiler emits calls to the renderer's shared OpenPBR primitive. It
+//! does not contain another BRDF, interpret graph rows on the GPU or reuse a
+//! finished single-surface lighting response as a substitute for layer BSDFs.
+//! Terminal values here are immutable package inputs; runtime instance slots
+//! require their own validated binding layout rather than changing this source.
+
+use crate::{
+    ClosureSchemaId, GpuSurfaceParameters, OpticalCodegenError, OpticalNodeId, OpticalOp,
+    OpticalProgram,
+};
+use alloc::{collections::BTreeMap, format, string::String};
+
+/// Independent terminal parameters frozen into a static material package.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectionalOpticalTerminal {
+    pub parameters: GpuSurfaceParameters,
+    /// Tangent-space shading frame; transformed by the actual sampled frame.
+    pub normal: [f32; 3],
+    pub tangent: [f32; 3],
+    /// Remaining one-way beam transport, excluding the explicit Layer boundary.
+    pub beam_transmittance: [f32; 3],
+}
+
+impl DirectionalOpticalTerminal {
+    pub fn new(
+        parameters: GpuSurfaceParameters,
+        beam_transmittance: [f32; 3],
+    ) -> Result<Self, OpticalCodegenError> {
+        let terminal = Self {
+            parameters,
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            beam_transmittance,
+        };
+        terminal.validate()?;
+        Ok(terminal)
+    }
+
+    fn validate(&self) -> Result<(), OpticalCodegenError> {
+        let words: &[f32] = bytemuck::cast_slice(core::slice::from_ref(&self.parameters));
+        let n2: f32 = self.normal.iter().map(|v| v * v).sum();
+        let t2: f32 = self.tangent.iter().map(|v| v * v).sum();
+        let d: f32 = self
+            .normal
+            .iter()
+            .zip(self.tangent)
+            .map(|(a, b)| a * b)
+            .sum();
+        if !words
+            .iter()
+            .chain(self.normal.iter())
+            .chain(self.tangent.iter())
+            .all(|v| v.is_finite())
+            || !n2.is_finite()
+            || !t2.is_finite()
+            || n2 <= 1.0e-12
+            || t2 - d * d / n2 <= 1.0e-12
+            || !self
+                .beam_transmittance
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            || !(0.0..=1.0).contains(&self.parameters.geometry_opacity)
+            || self.parameters.specular_ior <= 0.0
+            || self.parameters.index_of_refraction <= 0.0
+        {
+            return Err(OpticalCodegenError::InvalidTerminalPayload);
+        }
+        // The analytic primitive has no table-binding contract for measured BRDFs.
+        if self.parameters.measured_weight != 0.0 || self.parameters.glint_weight != 0.0 {
+            return Err(OpticalCodegenError::InvalidTerminalPayload);
+        }
+        Ok(())
+    }
+}
+
+pub trait DirectionalOpticalResolver {
+    fn terminal(
+        &self,
+        schema: ClosureSchemaId,
+        content_hash: u64,
+    ) -> Option<DirectionalOpticalTerminal>;
+    /// Resolve authored fields before lighting. A response-space lerp is invalid.
+    fn parameter_blend(
+        &self,
+        program: &OpticalProgram,
+        node: OpticalNodeId,
+    ) -> Option<DirectionalOpticalTerminal>;
+}
+
+impl<F: Fn(ClosureSchemaId, u64) -> Option<DirectionalOpticalTerminal>> DirectionalOpticalResolver
+    for F
+{
+    fn terminal(&self, schema: ClosureSchemaId, hash: u64) -> Option<DirectionalOpticalTerminal> {
+        self(schema, hash)
+    }
+    fn parameter_blend(
+        &self,
+        _: &OpticalProgram,
+        _: OpticalNodeId,
+    ) -> Option<DirectionalOpticalTerminal> {
+        None
+    }
+}
+
+/// Emit an optical function body returning a complete directional response.
+/// Generated graph work is straight-line; only the bounded analytic-light list
+/// is looped. Per-terminal view terms are hoisted out of that loop.
+pub fn compile_directional_optical_response_body(
+    program: &OpticalProgram,
+    resolver: &impl DirectionalOpticalResolver,
+) -> Result<String, OpticalCodegenError> {
+    let indices: BTreeMap<_, _> = program
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id, i))
+        .collect();
+    let index = |id| {
+        indices
+            .get(&id)
+            .copied()
+            .ok_or(OpticalCodegenError::MissingDependency {
+                node: program.root(),
+                dependency: id,
+            })
+    };
+    let mut source = String::from("var layer_invalid: RegisteredOpticalResponse;\nif(lighting.directional_count>1024u || lighting.punctual_count>1024u || lighting.area_count!=0u || lighting.environment.flags==2u || lighting.environment.flags==3u || any(lighting.diffuse_irradiance!=vec3<f32>(0.0)) || any(lighting.environment_radiance!=vec3<f32>(0.0))) {return layer_invalid;}\nlet layer_geometry_normal = normalize(surface.geometry.normal);\nlet layer_view = normalize(surface.frame.view);\n");
+    for (i, node) in program.nodes().iter().enumerate() {
+        let terminal = match node.op {
+            OpticalOp::SurfaceClosure {
+                schema,
+                content_hash,
+            } => Some(resolver.terminal(schema, content_hash).ok_or(
+                OpticalCodegenError::MissingTerminal {
+                    node: node.id,
+                    schema,
+                    content_hash,
+                },
+            )?),
+            OpticalOp::ParameterBlend { .. } => Some(
+                resolver
+                    .parameter_blend(program, node.id)
+                    .ok_or(OpticalCodegenError::ParameterBlendUnavailable { node: node.id })?,
+            ),
+            _ => None,
+        };
+        if let Some(terminal) = terminal {
+            terminal.validate()?;
+            emit_terminal(&mut source, i, terminal);
+        }
+        match node.op {
+            OpticalOp::ScalarConstant { value } | OpticalOp::CoverageConstant { value } => {
+                source.push_str(&format!("let layer_w{i} = {value:?};\n"))
+            }
+            OpticalOp::Interface { eta_a, eta_b } => {
+                source.push_str(&format!("let layer_eta{i} = {:?};\n", eta_b / eta_a))
+            }
+            OpticalOp::Medium {
+                absorption,
+                thickness,
+            } => source.push_str(&format!(
+                "let layer_abs{i} = {}; let layer_thickness{i} = {thickness:?};\n",
+                v3(absorption)
+            )),
+            OpticalOp::SurfaceClosure { .. } | OpticalOp::ParameterBlend { .. } => {}
+            OpticalOp::Mix { a, b, weight } => {
+                let (a, b, w) = (index(a)?, index(b)?, index(weight)?);
+                source.push_str(&format!("let layer_n{i} = select(select(layer_geometry_normal, layer_n{a}, layer_w{w} == 0.0), layer_n{b}, layer_w{w} == 1.0); let layer_e{i} = mix(layer_e{a},layer_e{b},layer_w{w}); let layer_o{i} = mix(layer_o{a},layer_o{b},layer_w{w}); let layer_c{i} = mix(layer_c{a},layer_c{b},layer_w{w});\n"));
+            }
+            OpticalOp::Coverage {
+                surface: input,
+                mask,
+            } => {
+                let (a, m) = (index(input)?, index(mask)?);
+                source.push_str(&format!("let layer_n{i}=layer_n{a}; let layer_e{i}=layer_e{a}; let layer_o{i}=layer_o{a}; let layer_c{i}=layer_c{a}*layer_w{m};\n"));
+            }
+            OpticalOp::Layer {
+                top,
+                bottom,
+                interface,
+                medium,
+            } => {
+                let (a, b, j, m) = (
+                    index(top)?,
+                    index(bottom)?,
+                    index(interface)?,
+                    index(medium)?,
+                );
+                source.push_str(&format!("let layer_exit{i}=layer_o{a}*prism_layer_interface_beam(dot(layer_n{a},layer_view),layer_eta{j},layer_abs{m},layer_thickness{m}); let layer_n{i}=layer_n{a}; let layer_e{i}=layer_e{a}+layer_exit{i}*layer_e{b}; let layer_o{i}=layer_exit{i}*layer_o{b}; let layer_c{i}=layer_c{a}*layer_c{b};\n"));
+            }
+            OpticalOp::ColorConstant { .. } | OpticalOp::NormalConstant { .. } => {}
+        }
+        if source.len() > 64 * 1024 {
+            return Err(OpticalCodegenError::SourceTooLarge);
+        }
+    }
+    source.push_str("var layer_direct=vec3<f32>(0.0); var layer_transmission=vec3<f32>(0.0);\nfor(var layer_li=0u; layer_li<min(lighting.directional_count+lighting.punctual_count,2048u); layer_li+=1u) {\nlet layer_light=registered_light(lighting,layer_li); if(layer_light.valid == 0.0) {continue;}\n");
+    for (i, node) in program.nodes().iter().enumerate() {
+        match node.op {
+            OpticalOp::SurfaceClosure { .. } | OpticalOp::ParameterBlend { .. } => source.push_str(&format!("let layer_r{i}=prism_layer_direct(layer_p{i},layer_light,layer_geometry_normal); let layer_d{i}=layer_r{i}.direct; let layer_t{i}=layer_r{i}.transmission; let layer_b{i}=layer_beam{i};\n")),
+            OpticalOp::Mix { a,b,weight } => {
+                let (a,b,w)=(index(a)?,index(b)?,index(weight)?);
+                source.push_str(&format!("let layer_d{i}=mix(layer_d{a},layer_d{b},layer_w{w}); let layer_t{i}=mix(layer_t{a},layer_t{b},layer_w{w}); let layer_b{i}=mix(layer_b{a},layer_b{b},layer_w{w});\n"));
+            },
+            OpticalOp::Coverage { surface: a, .. } => { let a=index(a)?; source.push_str(&format!("let layer_d{i}=layer_d{a}; let layer_t{i}=layer_t{a}; let layer_b{i}=layer_b{a};\n")); },
+            OpticalOp::Layer { top,bottom,interface,medium } => {
+                let (a,b,j,m)=(index(top)?,index(bottom)?,index(interface)?,index(medium)?);
+                source.push_str(&format!("let layer_entry{i}=layer_b{a}*prism_layer_interface_beam(dot(layer_n{a},layer_light.direction),layer_eta{j},layer_abs{m},layer_thickness{m}); let layer_rt{i}=layer_entry{i}*layer_exit{i}; let layer_d{i}=layer_d{a}+layer_rt{i}*layer_d{b}; let layer_t{i}=layer_t{a}+layer_rt{i}*layer_t{b}; let layer_b{i}=layer_entry{i}*layer_b{b};\n"));
+            },
+            _ => {},
+        }
+    }
+    let root = index(program.root())?;
+    source.push_str(&format!("layer_direct+=layer_d{root}; layer_transmission+=layer_t{root};\n}}\nlet layer_response=RegisteredResponse(layer_direct,vec3<f32>(0.0),vec3<f32>(0.0),layer_transmission,layer_e{root},layer_c{root});\nlet layer_valid=all(layer_direct>=vec3<f32>(0.0)) && all(layer_transmission>=vec3<f32>(0.0)) && all(layer_e{root}>=vec3<f32>(0.0)) && prism_optical_finite(layer_direct.x+layer_direct.y+layer_direct.z+layer_transmission.x+layer_transmission.y+layer_transmission.z+layer_e{root}.x+layer_e{root}.y+layer_e{root}.z);\nreturn RegisteredOpticalResponse(vec3<f32>(0.0),vec3<f32>(0.0),layer_c{root},layer_valid,layer_response,true);\n"));
+    if source.len() > 64 * 1024 {
+        return Err(OpticalCodegenError::SourceTooLarge);
+    }
+    Ok(source)
+}
+
+fn v3(v: [f32; 3]) -> String {
+    format!("vec3<f32>({:?},{:?},{:?})", v[0], v[1], v[2])
+}
+
+fn emit_terminal(out: &mut String, i: usize, t: DirectionalOpticalTerminal) {
+    let p = t.parameters;
+    out.push_str(&format!("let layer_nn{i}={}; let layer_tt{i}={};\nlet layer_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tangent_raw{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tangent_raw{i}-layer_n{i}*dot(layer_tangent_raw{i},layer_n{i}));\nlet layer_f{i}=RegisteredFrame(layer_n{i},layer_view,layer_tangent{i},cross(layer_n{i},layer_tangent{i}));\nvar layer_s{i}:RegisteredSurface;\n",v3(t.normal),v3(t.tangent)));
+    macro_rules! scalar { ($($name:ident = $value:expr),* $(,)?) => { $(out.push_str(&format!("layer_s{i}.{}={:?};\n",stringify!($name),$value));)* }; }
+    macro_rules! color { ($($name:ident = $value:expr),* $(,)?) => { $(out.push_str(&format!("layer_s{i}.{}={};\n",stringify!($name),v3($value)));)* }; }
+    let rgb = |v: [f32; 4]| [v[0], v[1], v[2]];
+    scalar! {base_weight=p.base_weight,diffuse_roughness=p.base_diffuse_roughness,metallic=p.base_metalness,
+    perceptual_roughness=p.specular_roughness,specular_weight=p.specular_weight,specular_ior=p.specular_ior,
+    transmission=p.transmission_weight,index_of_refraction=p.index_of_refraction,dispersion=p.transmission_dispersion_scale,
+    thin_walled=p.thin_walled,transmission_scatter_anisotropy=p.transmission_scatter_anisotropy,
+    transmission_dispersion_abbe_number=p.transmission_dispersion_abbe_number,coat_darkening=p.coat_darkening,
+    scatter_anisotropy=p.subsurface_scatter_anisotropy,ambient_occlusion=p.ambient_occlusion,
+    clearcoat=p.coat_weight,clearcoat_roughness=p.coat_roughness,coat_ior=p.coat_ior,
+    coat_roughness_anisotropy=p.coat_roughness_anisotropy,sheen=p.fuzz_weight,fuzz_roughness=p.fuzz_roughness,
+    subsurface=p.subsurface_weight,subsurface_radius=p.subsurface_radius,thickness=p.thickness,
+    anisotropy=p.anisotropy,anisotropy_rotation=p.anisotropy_rotation,normal_variance=0.0_f32,
+    iridescence=p.thin_film_weight,iridescence_thickness_nm=p.thin_film_thickness*1000.0,
+    iridescence_ior=p.thin_film_ior,glint_weight=p.glint_weight,glint_roughness=p.glint_roughness,
+    glint_density=p.glint_density,glint_bin_half_width=p.glint_bin_half_width,glint_state=-1.0_f32,glint_footprint_area=0.0_f32}
+    color! {base_color=rgb(p.base_color),specular_color=rgb(p.specular_color),transmission_color=rgb(p.transmission_color),
+    transmission_scatter=rgb(p.transmission_scatter),coat_color=rgb(p.coat_color),coat_normal=[0.0;3],
+    fuzz_color=rgb(p.fuzz_color),subsurface_color=rgb(p.subsurface_color),subsurface_radius_scale=rgb(p.subsurface_radius_scale),
+    emissive=rgb(p.emission_color).map(|v|v*p.emission_luminance)}
+    out.push_str(&format!("layer_s{i}.coat_tangent=layer_tangent{i}; layer_s{i}.glint_cell=surface.geometry.uv;\nlet layer_beam{i}={}; let layer_o{i}=layer_beam{i}; let layer_e{i}=layer_s{i}.emissive; let layer_c{i}={:?};\nlet layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n",v3(t.beam_transmittance),p.geometry_opacity));
+}
+
+#[cfg(test)]
+mod tests;

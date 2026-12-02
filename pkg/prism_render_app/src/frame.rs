@@ -534,6 +534,18 @@ impl FrameGraphBuffers {
                         .expect("validated material execution programs"),
                     materials.execution_programs_size_bytes,
                 ),
+                (
+                    materials
+                        .optical_programs
+                        .expect("validated material optical programs"),
+                    materials.optical_programs_size_bytes,
+                ),
+                (
+                    materials
+                        .optical_nodes
+                        .expect("validated material optical nodes"),
+                    materials.optical_nodes_size_bytes,
+                ),
             ] {
                 self.require(buffer, BufferDesc::new(size, BufferUsages::STORAGE));
             }
@@ -1377,6 +1389,27 @@ fn append_target_graph(
             ),
             identity_programs,
         );
+        let identity_optical_programs = identity_materials
+            .optical_programs
+            .expect("surface identity pass requires canonical optical programs");
+        let identity_optical_nodes = identity_materials
+            .optical_nodes
+            .expect("surface identity pass requires canonical optical nodes");
+        let identity_optical_programs_handle = buffers.import(
+            graph,
+            "prism-material-optical-programs-identity",
+            BufferDesc::new(
+                identity_materials.optical_programs_size_bytes,
+                BufferUsages::STORAGE,
+            ),
+            identity_optical_programs,
+        );
+        let identity_optical_nodes_handle = buffers.import(
+            graph,
+            "prism-material-optical-nodes-identity",
+            BufferDesc::new(identity_materials.optical_nodes_size_bytes, BufferUsages::STORAGE),
+            identity_optical_nodes,
+        );
         let identity_mapping_handle = buffers.import(
             graph,
             "prism-lighting-material-surface-map",
@@ -1480,6 +1513,32 @@ fn append_target_graph(
                     handle: NativeSurfaceIdentityHandle::Buffer(identity_programs_handle),
                 },
                 NativeSurfaceIdentityResource {
+                    key: prism_render_architecture::render_fabric::SURFACE_OPTICAL_PROGRAMS_RESOURCE,
+                    layout: buffer_layout(
+                        identity_materials.optical_programs_size_bytes,
+                        BufferUsages::STORAGE,
+                    ),
+                    alignment: 16,
+                    physical: prism_render_architecture::render_fabric::PhysicalResource::Buffer {
+                        id: identity_optical_programs,
+                        offset: 0,
+                    },
+                    handle: NativeSurfaceIdentityHandle::Buffer(identity_optical_programs_handle),
+                },
+                NativeSurfaceIdentityResource {
+                    key: prism_render_architecture::render_fabric::SURFACE_OPTICAL_NODES_RESOURCE,
+                    layout: buffer_layout(
+                        identity_materials.optical_nodes_size_bytes,
+                        BufferUsages::STORAGE,
+                    ),
+                    alignment: 16,
+                    physical: prism_render_architecture::render_fabric::PhysicalResource::Buffer {
+                        id: identity_optical_nodes,
+                        offset: 0,
+                    },
+                    handle: NativeSurfaceIdentityHandle::Buffer(identity_optical_nodes_handle),
+                },
+                NativeSurfaceIdentityResource {
                     key: prism_render_architecture::render_fabric::SURFACE_LIGHTING_MAP_RESOURCE,
                     layout: buffer_layout(
                         crate::lighting_gpu::MATERIAL_LIGHTING_SURFACE_BYTES,
@@ -1543,6 +1602,8 @@ fn append_target_graph(
                     let _ = builder.read_storage_buffer(identity_headers_handle);
                     let _ = builder.read_storage_buffer(identity_plans_handle);
                     let _ = builder.read_storage_buffer(identity_programs_handle);
+                    let _ = builder.read_storage_buffer(identity_optical_programs_handle);
+                    let _ = builder.read_storage_buffer(identity_optical_nodes_handle);
                     let _ = builder.read_storage_buffer(identity_mapping_handle);
                     let _ = builder.read_uniform(identity_params_handle);
                     surface_identity = builder.write_storage_buffer(surface_identity);
@@ -1591,12 +1652,13 @@ fn append_target_graph(
             BufferDesc::new(trace.rays.size_bytes, BufferUsages::STORAGE),
             trace.rays.id,
         );
-        let mut hits = buffers.import(
+        let hits = buffers.import(
             graph,
             "prism-lighting-trace-hits",
             BufferDesc::new(trace.hits.size_bytes, BufferUsages::STORAGE),
             trace.hits.id,
         );
+        let trace_hit_output = core::cell::Cell::new(None);
         let trace_pass = graph
             .try_add_pass_with_dependencies(
                 "prism-lighting-trace-dispatch",
@@ -1611,11 +1673,14 @@ fn append_target_graph(
                     let _triangles = builder.read_storage_buffer(triangles);
                     let _attributes = builder.read_storage_buffer(attributes);
                     let _rays = builder.read_storage_buffer(rays);
-                    hits = builder.write_storage_buffer(hits);
+                    trace_hit_output.set(Some(builder.write_storage_buffer(hits)));
                     move |context| trace.record_graph(context)
                 },
             )
             .expect("trace pass fits the host frame graph");
+        let hits = trace_hit_output
+            .get()
+            .expect("trace pass must publish the written hit version");
         buffers.publish(trace.hits.id, hits);
         trace_pass_dependency = Some(trace_pass);
         trace_hits = Some(hits);
@@ -1930,6 +1995,13 @@ fn append_target_graph(
             materials.texture_rows.expect("validated material texture rows"),
             materials.texture_rows_size_bytes,
         ),
+        (
+            "prism-material-execution-plans-composite",
+            materials
+                .execution_plans
+                .expect("validated material execution plans"),
+            materials.execution_plans_size_bytes,
+        ),
     ];
     let material_reads = material_bindings.map(|(name, buffer, size)| {
         buffers.import(
@@ -1939,7 +2011,12 @@ fn append_target_graph(
             buffer,
         )
     });
-    let [material_headers, material_parameters, material_texture_rows] = material_reads;
+    let [
+        material_headers,
+        material_parameters,
+        material_texture_rows,
+        material_execution_plans,
+    ] = material_reads;
     let material_vt_page_table = lighting
         .composite_material_resources()
         .map(|resources| {
@@ -1956,7 +2033,7 @@ fn append_target_graph(
             buffers.import(
                 graph,
                 "prism-material-vt-config-composite",
-                BufferDesc::new(resources.vt_config_size_bytes, BufferUsages::STORAGE),
+                BufferDesc::new(resources.vt_config_size_bytes, BufferUsages::UNIFORM),
                 resources.vt_config,
             )
         });
@@ -2092,11 +2169,12 @@ fn append_target_graph(
             let _headers = builder.read_storage_buffer(material_headers);
             let _parameters = builder.read_storage_buffer(material_parameters);
             let _texture_rows = builder.read_storage_buffer(material_texture_rows);
+            let _execution_plans = builder.read_storage_buffer(material_execution_plans);
             if let Some(page_table) = material_vt_page_table {
                 let _page_table = builder.read_storage_buffer(page_table);
             }
             if let Some(config) = material_vt_config {
-                let _config = builder.read_storage_buffer(config);
+                let _config = builder.read_uniform(config);
             }
             if let Some(atlas) = material_vt_atlas {
                 let _atlas = builder.read_texture(atlas);

@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.27 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.27。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.29 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.29。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -1586,3 +1586,45 @@ Native 全帧 parity、realtime ↔ path-traced 图像 parity、跨 backend/adap
 
 仍未完成：真实纹理/VT owner 同步、GPU 批量上传及 indirection、上传成功后的帧边界发布、
 旧帧资源直至提交 completion 的保活和编辑器。CPU Arc 持有不能代替 GPU fence。
+
+## 8.29 2026-12-02 Native/GI 静态方向性分层与硬件局部对照
+
+开发新增 `directional_codegen`、共用 shader-local OpenPBR bridge 和 authoring directional
+resolver 入口；按光源方向求独立终端后组合，发光只计算一次，嵌套入/出 beam 分开。
+Native/GI 在方向性结果有效后跳过单块兼容臂，未处理的 response MaskBlend 拒绝。GI 的
+runtime link 保留完整 ABI/helper，修复 stripped helper 及光学 finite helper 缺失；Native
+identity fixture 使用真实 optical descriptor rows，而非借用其它表的字节冒充。
+
+性能/兼容约束：静态展开、有限解析光循环、64 KiB 源码上限、view-only pre 提出光循环；
+没有逐像素 optical-row interpreter 或新增全屏闭包附件。composite 的 VT config 使用 uniform
+以满足 Metal storage binding 限制，frame graph 声明真实执行计划读取；新增 fabric 光学资源
+追加 ID，保留既有 lighting-map/params/identity 身份。这里没有 GPU 时间戳、寄存器、显存峰值
+或 P50/P95/P99 预算签发，不能由结构设计推导毫秒收益。
+
+物理 Metal、`PRISM_REQUIRE_GPU=1`、`WGPU_BACKEND=metal`、串行运行：
+
+- Native 方向性分层：**通过**。5 组 seeded GBuffer 输入，含两个独立涂层＋金属基底、独立
+  法线、层序交换与吸收变化；读取 16-word response 和 HDR。response 绝对误差门限 0.003、
+  HDR 门限 0.004，并要求独立法线/层序/吸收确实改变 GPU 输出。
+- GI 方向性 hit evaluator→candidate：**通过**。真实 BVH 命中两张三角形，两种独立法线
+  层栈均对 CPU；readback 验证 evaluation 身份/响应及 candidate visibility/radiance。
+  未安装有效 registered 单块兼容函数，验证方向性路径不会先跑无效兼容臂。
+- 既有 surface encode/GBuffer/composite 与 OpenPBR GI semantic probes：**通过**。
+  上述四项定向硬件测试合计 **4 passed / 0 failed / 0 ignored**。
+- 材质库工作树：**960 passed / 0 failed**，含实例 **41/41** 和方向性 codegen **5/5**。
+  authoring all-targets：**96 passed / 0 failed**。不把工作树结果写成干净 HEAD 验证。
+- composite 契约、snapshot ownership、静态 optical link 与额外硬件 texture/region mask、
+  offscreen host graph 集合：**31 passed / 0 failed**；fabric builtin/旧资源 ID 兼容集合：
+  **11 passed / 0 failed**。后者首轮链接失败，清理本轮已验证包的临时构建产物后重试通过。
+
+**开发尚未完成，不能只归因为验收滞后：**
+
+1. GPU 终端是静态 package 常量；每层运行时参数、纹理/normal map/VT、实例资源 binding 和
+   参数变化不增加 PSO 的正式路径仍缺失。
+2. Native 仅支持 directional/punctual，area/IBL/ambient/GI 环境输入拒绝。GI fixture 沿用
+   evaluator 的单位法向探针光照上下文；它验证 GPU 分层数学及 hit→candidate 接线，不证明
+   场景真实光源、阴影或生产 GI 积分。实际 hit world position/几何帧/footprint 也待完整传递。
+3. 模型仍为单次传输近似；下层方向折射、粗糙界面卷积、完整多次散射及独立层栈 PT 整图
+   对照尚未闭合。不能把 CPU 同模型 golden 当作独立物理 oracle。
+4. 默认主世界双涂层完整帧、跨 backend/adapter、时序/恢复/帧飞行矩阵、作者编辑工具和性能
+   门禁未签发，L0–L3 完整交付目标保持开放。

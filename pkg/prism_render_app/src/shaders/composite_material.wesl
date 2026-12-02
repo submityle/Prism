@@ -3,7 +3,15 @@
 // opaque raster. The frame owner pins the referenced allocations for the
 // complete graph lifetime.
 import prism_render_material::shaders::material::{PrismMaterialHeader, PrismSurfaceParameters};
+import prism_render_material::shaders::material::{PrismMaterialTexture};
 import prism_render_material::shaders::material_unpack::{PRISM_LOBE_ALL, PRISM_SURFACE_MAX_WORDS, prism_neutral_surface, prism_packed_word_count, prism_unpack_surface};
+import prism_render_material::shaders::material_sample::{
+    SampledMaterial,
+    fold_material_texel,
+    material_texture_record_is_valid,
+    sampled_material_defaults,
+    sample_texture_slot,
+};
 import prism_render_app::shaders::brdf::{
     DirectLightSample,
     PrincipledPre,
@@ -14,6 +22,8 @@ import prism_render_app::shaders::brdf::{
     stylized_direct,
 };
 import prism_render_app::shaders::lighting::StylizedParams;
+
+@if(MATERIAL_BINDLESS) enable wgpu_binding_array;
 
 struct CompositeMaterialSurface {
     valid: bool,
@@ -41,12 +51,137 @@ struct SurfaceIdentity {
     right_program_id: u32,
 };
 
+// Composite admits optical plans only when their static response function is
+// present in the linked shader package. The row carries the immutable selector
+// but is never interpreted as optical instructions.
+struct CompositeExecutionPlanRow {
+    left: u32,
+    right: u32,
+    family: u32,
+    blended_channels: u32,
+    mask_kind: u32,
+    mask_index: u32,
+    blend_domain: u32,
+    optical_program_index: u32,
+};
+
 @group(2) @binding(0) var<storage, read> composite_material_headers: array<PrismMaterialHeader>;
 @group(2) @binding(1) var<storage, read> composite_material_parameters: array<u32>;
+@group(2) @binding(2) var<storage, read> composite_material_textures: array<PrismMaterialTexture>;
+@group(2) @binding(10) var<storage, read> composite_execution_plans: array<CompositeExecutionPlanRow>;
 
 fn composite_neutral_surface() -> PrismSurfaceParameters {
     // This value is never consumed when `valid` is false.
     return prism_neutral_surface();
+}
+
+fn composite_surface_texture_lod(row: PrismMaterialTexture, footprint: f32) -> f32 {
+    let width = max(row.virtual_texture_width, 1u);
+    let height = max(row.virtual_texture_height, 1u);
+    let extent = max(footprint * f32(max(width, height)), 1.0);
+    if (!finite(extent) || extent <= 1.0) {
+        return 0.0;
+    }
+    return log2(extent);
+}
+
+fn composite_sample_material(
+    header: PrismMaterialHeader,
+    surface: PrismSurfaceParameters,
+    uv: vec2<f32>,
+    footprint: f32,
+) -> SampledMaterial {
+    var sampled = sampled_material_defaults(surface);
+    let rows_len = arrayLength(&composite_material_textures);
+    if (header.texture_offset > rows_len
+        || header.texture_count > rows_len - header.texture_offset) {
+        // A malformed authored range must not fall back to authored factors.
+        sampled.texture_contract_valid = false;
+        return sampled;
+    }
+    for (var index = 0u; index < header.texture_count; index += 1u) {
+        let row = composite_material_textures[header.texture_offset + index];
+        if !material_texture_record_is_valid(row) {
+            // Do not turn a stale authored row into a semantic default texel.
+            sampled.texture_contract_valid = false;
+            break;
+        }
+        let texel = sample_texture_slot(
+            row,
+            uv,
+            composite_surface_texture_lod(row, footprint),
+        );
+        sampled = fold_material_texel(row, texel, surface.normal_scale, sampled);
+    }
+    return sampled;
+}
+
+// Returns (valid, mask_value). Texture masks use a material-local row index;
+// region masks resolve the canonical illumination-mask semantic. Keeping the
+// lookup beside the texture-row consumer ensures the mask and surface fold
+// use the same generation/VT/direct-image validation.
+fn composite_sample_mask_value(
+    header: PrismMaterialHeader,
+    kind: u32,
+    index: u32,
+    uv: vec2<f32>,
+    footprint: f32,
+) -> vec2<f32> {
+    let row_count = arrayLength(&composite_material_textures);
+    if (kind == 1u) {
+        if (index >= header.texture_count
+            || header.texture_offset > row_count
+            || index >= row_count - header.texture_offset) {
+            return vec2<f32>(0.0, 0.0);
+        }
+        let row = composite_material_textures[header.texture_offset + index];
+        if (!material_texture_record_is_valid(row)) {
+            return vec2<f32>(0.0, 0.0);
+        }
+        let texel = sample_texture_slot(
+            row,
+            uv,
+            composite_surface_texture_lod(row, footprint),
+        );
+        if (!finite(texel.x) || texel.x < 0.0 || texel.x > 1.0) {
+            return vec2<f32>(0.0, 0.0);
+        }
+        return vec2<f32>(1.0, texel.x);
+    }
+    if (kind == 4u && index == 0u) {
+        for (var row_index = 0u; row_index < header.texture_count; row_index += 1u) {
+            if (header.texture_offset > row_count
+                || row_index >= row_count - header.texture_offset) {
+                return vec2<f32>(0.0, 0.0);
+            }
+            let row = composite_material_textures[header.texture_offset + row_index];
+            if (row.semantic != 10u) {
+                continue;
+            }
+            if (!material_texture_record_is_valid(row)) {
+                return vec2<f32>(0.0, 0.0);
+            }
+            let texel = sample_texture_slot(
+                row,
+                uv,
+                composite_surface_texture_lod(row, footprint),
+            );
+            if (!finite(texel.x) || texel.x < 0.0 || texel.x > 1.0) {
+                return vec2<f32>(0.0, 0.0);
+            }
+            return vec2<f32>(1.0, texel.x);
+        }
+    }
+    return vec2<f32>(0.0, 0.0);
+}
+
+fn composite_static_plan_is_valid(identity: SurfaceIdentity) -> bool {
+    if (identity.execution_plan_index >= arrayLength(&composite_execution_plans)) {
+        return false;
+    }
+    // The linked dispatcher performs the source-admission check for a
+    // non-sentinel optical index. No row interpreter is legal in this pass.
+    return true;
 }
 
 fn composite_execution_identity_is_valid(
@@ -83,14 +218,11 @@ fn composite_execution_identity_is_valid(
 
     // SurfaceIdentity does not carry the execution-family word. Therefore the
     // consumer admits only shapes whose family is derivable from the arms:
-    // builtin MaskBlend is the canonical fused Lit/Lit form; every other
-    // supported blend must contain a registered arm and is composition.
+    // any pair of builtin arms is a fused builtin blend; every other supported
+    // blend must contain a registered arm and is composition. The execution
+    // table has already checked each builtin's fused capability.
     let builtin_pair = identity.left_program_kind < 3u &&
         identity.right_program_kind < 3u;
-    if (builtin_pair && (identity.left_program_kind != 0u ||
-        identity.right_program_kind != 0u)) {
-        return false;
-    }
     if (!builtin_pair && identity.left_program_kind != 3u &&
         identity.right_program_kind != 3u) {
         return false;
@@ -108,6 +240,7 @@ fn prism_composite_material_surface(identity: SurfaceIdentity) -> CompositeMater
     let header_count = arrayLength(&composite_material_headers);
     if (identity.material_index >= header_count) { return result; }
     let header = composite_material_headers[identity.material_index];
+    if (!composite_static_plan_is_valid(identity)) { return result; }
     if (header.is_active == 0u ||
         (header.generation != identity.generation) ||
         header.revision != identity.revision ||
@@ -124,7 +257,6 @@ fn prism_composite_material_surface(identity: SurfaceIdentity) -> CompositeMater
     if (!composite_execution_identity_is_valid(identity, header)) {
         return result;
     }
-
     if (identity.right_program_index == 0xffffffffu) {
         if (identity.right_program_kind != 0xffffffffu ||
             identity.blended_channels != 0u || identity.mask_kind != 0u ||
@@ -148,10 +280,14 @@ fn prism_composite_material_surface(identity: SurfaceIdentity) -> CompositeMater
             (identity.blended_channels == 0u || (identity.blended_channels & ~31u) != 0u)) {
             return result;
         }
-        // Dynamic channels are the only complete Native mask producer in this
-        // composite ABI. Unsupported vertex/UV/region/texture sources reject
-        // before either response arm is evaluated.
-        if (identity.mask_kind != 5u || identity.mask_index > 3u) {
+        // Vertex and UV-channel masks still have no per-pixel producer in the
+        // SurfaceData ABI. Texture and region masks are sampled from the same
+        // validated material rows used by the surface fold.
+        if (identity.mask_kind < 1u || identity.mask_kind > 5u
+            || identity.mask_kind == 2u
+            || identity.mask_kind == 3u
+            || (identity.mask_kind == 4u && identity.mask_index != 0u)
+            || (identity.mask_kind == 5u && identity.mask_index > 3u)) {
             return result;
         }
     }
@@ -342,14 +478,14 @@ fn composite_evaluate_builtin_direct(
 }
 
 // Canonical builtin Unlit evaluator. Unlit has no analytic-light or
-// transmission response; its radiance is the authored base color plus
-// emission exactly once.
+// transmission response; its authored base color is the direct response and
+// emission remains its own canonical response channel.
 fn composite_evaluate_builtin_unlit(surface: SurfaceSample) -> CompositeDirectChannels {
     return CompositeDirectChannels(
         true,
+        surface.base_color,
         vec3<f32>(0.0),
         vec3<f32>(0.0),
-        surface.base_color + surface.emissive,
     );
 }
 
