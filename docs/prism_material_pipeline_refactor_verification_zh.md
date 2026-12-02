@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-03（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态见 §8.36–§8.49，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.49。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-03（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态见 §8.36–§8.52，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.52。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -2944,6 +2944,11 @@ candidate 位置/辐射/PDF/visibility；特意给 trace-only radiance 不同数
 真实材质结果。静态光学程序用实际 compiler 生成 coverage，完整 response 故意 invalid，
 分别验证 optical hole、有效边界和缺失 coverage 阻挡。
 
+新增真实1×1 alpha 用例使用明确 portable device specialization，分别执行 VT page-table
+和 portable-atlas 两种寻址：alpha0 选后方、alpha1 选前方；unknown 足印、失效 texture
+generation、错 source/slot 与过期页表均为前方 Invalid，修复后恢复。没有 seed hit，
+lease owner 保留到读回结束；此项不宣称 VT producer 的完整调度/图片生命周期通过。
+
 稳定 Arc publication 同时复用几何校验和纹理上传，持有 owner 后 `Arc::get_mut` 失败。
 低层 borrowed source 的同地址/同长度修改会更新原 buffer 及纹理，并改变真实选择交点；
 不是只比较上传计数。新增 texture/current/retired/scratch/validation 指标；上传 padding
@@ -2954,8 +2959,30 @@ String/Arc。新增资源会增加 scene 驻留和逐候选采样/寄存器压�
 `/private/tmp/prism-covered-gpu-evidence.ZBj9hEJ7`。offline、incremental0、jobs2、test
 debug0，app test opt-level1/codegen-units1；严格 GPU 使用 Apple M2/Metal、
 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单测试线程。证据来自含并行终端 alpha
-工作的共享 dirty 树，运行期间 HEAD 从 `8d4963aff8` 推进至 `cfed001909`；不是干净 HEAD
+工作的共享 dirty 树，运行期间 HEAD 从 `8d4963aff8` 经 `cfed001909` 推进至共同提交
+`dab3d278fc`；不是干净 HEAD
 或全 workspace 通过声明。
+
+| 最终门禁 | 实际结果与边界 |
+|---|---|
+| material `--all-targets` | **1109 passed / 0 failed**；unit1015及integration94，含并行终端 alpha 工作 |
+| 完整 `lighting_trace_gpu` 筛选，严格 Metal | **105 passed / 0 failed / 0 ignored**；包含 CPU/Null及真实硬件，961项筛选外不计通过 |
+| 上述新增 `covered_gpu_tests` | **8/0**，已包含在105中；其中6项实际硬件、2项源码链接/extent门禁，不重复相加 |
+| 完整 Native 非空主帧，严格 Metal | **26 passed / 0 failed / 0 ignored / 0 filtered out**；含4项既有CPU oracle |
+
+最终日志 `trace-complete-final-metal.log`、`native-complete-final-metal.log`、
+`material-final.log` 与 `build-alpha-final.log`。静态双表面 fixture 的实际计数为 scene
+buffer768B加整数纹理逻辑payload464B，padding scratch0；两次准备的 scene upload、
+texture upload和完整scene validation均保持1，buffer allocation保持5。该数字不是
+后端物理显存或生产GPU时间，不能从小夹具推断真实大场景预算。
+
+资源 owner 接线后的扩大复验曾为 **100/1**；唯一失败是旧 packed-scene 断言在仍持有
+recorder 时要求所有资源立即销毁。修正为 producer 退出后资源仍在、两份 recorder 都
+释放后才精确归零；定向 **1/0**，随后上述完整105项通过。该修正没有改 shader 数值或
+弱化资源回收检查，原始失败保留在 `trace-final-metal.log`。
+
+独立 target 已用 `cargo clean --target-dir` 清理，`target-clean.log` 记录移除2010文件、
+**1.4GiB**；目录不存在已复核。原始日志与证据摘要保留，未清理其他任务的 target。
 
 初轮完整 trace 为 **81 passed / 13 failed**：旧合法光学夹具没有独立 coverage，旧断言
 还将合法空洞当作 invalid 候选；另有新 shader 预检的问题。夹具改为同 program/layout/

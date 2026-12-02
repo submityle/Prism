@@ -80,7 +80,13 @@ trace组严格Metal **87/0**，默认非空主帧 **25/0**，均含各自CPU门�
 独立光学 coverage 源码和成对目录发布已实现，严格 Metal 查询 **2/0**；该结果不包含
 GPU 空洞后的下一有效交点，详见材质核验 §8.49。
 
-完整材质/semantic/响应组合矩阵、自动receiver及完整多事件足印、GI穿洞续追踪、透明/阴影/介质传输、
+后续 Native GI 已在单次 GPU BVH walk 中查询覆盖，跳过合法空洞、保留无效材质阻挡，
+并把后方交点送入真实 response evaluator/candidate。新增门禁覆盖130层空洞、共面/1ULP、
+131 rays、超过单 storage binding 的准入和整数纹理跨数组层。最新严格 Metal 完整 trace
+筛选 **105/0**、Native 非空主帧 **26/0**，均含各自CPU/Null门禁；范围与失败见核验 §8.51。
+自动 receiver、GI page demand、不可变 submission 与完整 completion 退休仍开放。
+
+完整材质/semantic/响应组合矩阵、自动receiver及完整多事件足印、GI完整场景/生命周期、透明/阴影/介质传输、
 完整层间传输、独立 PT 整图、作者工具、全域 Native 全帧、多后端/adapter 与 P50/P95/P99
 仍未闭合；历史 SceneRhi/Bevy 结果不计为上述目标完成。
 

@@ -57,7 +57,11 @@ callback 接收真实 hit 的 instance/geometry/material generation/revision/epo
 - 缺少 secondary proof 在采样前拒绝；有效顶点法线在 hit 处抵消的退化插值不能变成洞。
 - 调用共用 `evaluate_material_coverage` 的 Masked、全 dissolve、optical 零覆盖和 NaN 输入，分别进入 Hole、Covered 或 Invalid。
 
-11项参考测试通过；包含既有 GPU 几何 CPU golden 的 trace/evaluator/candidate 全组严格 Metal **67/0**，没有因此修改当前 evaluator ABI3、36-word hit 或材质 ABI10。日志见 `/private/tmp/prism-masked-wiring-evidence.nIp2rL/covered-final.log`、`trace-covered-metal.log`。
+历史 CPU 前置的11项参考测试及当时 trace/evaluator/candidate 严格 Metal **67/0**，只对应
+该截点的 evaluator ABI3、36-word hit 和材质 ABI10；日志见
+`/private/tmp/prism-masked-wiring-evidence.nIp2rL/covered-final.log`、`trace-covered-metal.log`。
+当前使用 evaluator ABI4、28-word ray/44-word hit。后续完整 trace 筛选严格 Metal
+**105/0**、默认 Native 非空主帧 **26/0**；含 CPU/Null 门禁，详见核验 §8.51。
 
 ## 当前 GPU 接线与剩余成本约束
 

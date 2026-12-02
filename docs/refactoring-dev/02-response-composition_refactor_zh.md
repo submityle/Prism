@@ -47,7 +47,9 @@ GI 分层 fixture **7/7**，仍维持 response 0.003/HDR 0.004 门限。完整 s
 RGB 中进行。cap1 与 cap2–16 的设计、实际主帧及组件证据见 §17.7.23 / 核验 §8.42。
 后续已将显式receiver足印接到GI host cosine raygen、真实trace与严格gradient sampler；
 base、逐层和texture/region mask共用同一hit的UV Jacobian，unknown纹理输入明确拒绝。
-实际mip0红/mip2蓝及主帧回归见材质核验§8.48。自动receiver足印、GI空洞后续追踪、
+实际mip0红/mip2蓝及主帧回归见材质核验§8.48。后续 GI 单次 GPU walk 已在材质独立
+coverage 证明为空洞时继续寻找交点，无效材质仍阻挡；选中后再运行完整响应和 candidate，
+实际后方颜色/身份/辐射读回见核验§8.51。自动receiver足印、GI完整场景及生命周期、
 完整多事件足印、area/IBL、透明/阴影/介质、完整响应/层栈组合、
 独立 PT 整图、作者工具、跨设备和性能预算仍开放。
 

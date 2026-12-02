@@ -48,6 +48,15 @@ RHI/queue 追加辅助图，最多 4096 条记录、两个异步槽，下一 Pre
 desired plan 或另一个可能被合法拒绝的帧替代。实跑记录见材质核验 §8.42；全域/完整 pass
 覆盖、多队列、完整生命周期、多设备和 P50/P95/P99 仍未完成。
 
+## 2026-12-03 Native GI 覆盖遍历资源
+
+有材质 snapshot 的 trace 使用 coverage-aware 单次 BVH walk；三份 canonical geometry
+以 `Rgba32Uint D2Array` 精确读取，另有16B live-count uniform，不新增 pass 或MRT。
+图在 trace 前导入这些真实 texture/view/extent/layers，并声明与 evaluator 共享的材质、
+execution、VT、quality 输入；ray/hit/candidate 保持既有 ABI和读写关系。producer 的
+资源保活与 submission 字节不可变性分开验收；完整 completion 退休、多域/31-pass、
+跨设备和帧预算仍开放。实际命令与失败记录见材质核验 §8.51。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：`prism_render_graph` 的声明/compile/prepare/execute 以及 native RenderApp 的 graph record/submit/completion 和失败关闭语义有当前源码证据；Metal 非空场景 GBuffer 图合同与固定 composite readback 已通过，composite material group 已满足 Metal storage-buffer 限制。`passes_declared > 0` 只说明图被声明，不能替代真实非空 draw 的像素结果。
