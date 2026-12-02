@@ -2421,6 +2421,22 @@ UV1 admission 与 paired-raster provider 契约。接线重编后完整主帧 **
 该增量不关闭完整 optical 根覆盖的 depth/shadow、GI 穿洞续追踪、透明/介质传输或
 完整 L0–L3；固定字节上界和稳定帧分配计数也不替代 GPU 时间、跨后端和 P50/P95/P99。
 
+#### 17.7.26 GI 最近有覆盖交点的 CPU 参考（2026-12-03）
+
+`trace_covered_reference` 在既有 packed-BVH 遍历内先判定 coverage，再决定是否提交最近
+交点。合法 Hole 不缩短原射线区间，Invalid 保留为阻挡的不确定边界并继续寻找更近表面；
+输出明确区分 Hit、Miss 和 InvalidMaterial。它处理共面和相邻 f32 距离，没有 epsilon
+推进、累计距离或小透明层数截断。材质/执行 proof 与插值先验证，插值退化不能伪装成洞。
+
+11项 CPU 门禁包括实际共用 Masked/dissolve/optical 零覆盖、NaN、80层、共面/ULP 间隔
+及无效数据的前后遮挡关系。几何 `trace_reference` 继续保留其单独语义；既有 trace /
+evaluator / candidate 严格 Metal **67/0**，含上述11项和原GPU几何golden，ABI未改变。
+
+**GPU 空洞续追踪仍未实现**：当前GPU仍在首个几何 hit 上清除未覆盖 candidate。后续
+采用 accept-before-commit 并处理 Portable storage 上限、共享采样、上传/别名/所有权和
+工作预算；不能用 CPU oracle 或原 GPU 通过替代新路径。深化设计与剩余门禁见
+`prism_material_gi_coverage_continuation_zh.md`，核验见 §8.45。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

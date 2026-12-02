@@ -30,6 +30,8 @@ const EXECUTION_PROGRAM_ROW_WORDS: usize = 5;
 
 mod incident_lighting;
 pub use incident_lighting::NativeGiIncidentLighting;
+mod covered_reference;
+pub use covered_reference::{trace_covered_reference, CoveredTraceHit, TraceMaterialCoverage};
 
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_STACK: usize = 64;
@@ -1424,7 +1426,8 @@ fn validate_material_snapshots(
     Ok(())
 }
 
-/// CPU oracle over the exact packed input accepted by the GPU component.
+/// Geometry-only CPU oracle over the packed input accepted by the GPU component.
+/// Material-aware visibility uses [`trace_covered_reference`] instead.
 pub fn trace_reference(
     scene: &PackedTraceScene,
     rays: &[TraceRay],
@@ -3257,11 +3260,20 @@ fn validate_rays(rays: &[TraceRay]) -> Result<(), TraceGpuError> {
 }
 
 fn trace_one(scene: &BorrowedPackedTraceScene<'_>, ray: TraceRay) -> TraceHit {
+    trace_one_classified(scene, ray, &mut |_, _| TraceMaterialCoverage::Covered).0
+}
+
+fn trace_one_classified(
+    scene: &BorrowedPackedTraceScene<'_>,
+    ray: TraceRay,
+    coverage: &mut impl FnMut(&TraceRay, &TraceHit) -> TraceMaterialCoverage,
+) -> (TraceHit, bool) {
     let mut stack = [0u32; MAX_STACK];
     let mut sp = 0usize;
     let mut node = 0usize;
     let mut closest = ray.t_max;
     let mut hit = TraceHit::MISS;
+    let mut invalid = false;
     loop {
         let b = node * NODE_WORDS;
         if box_hit(&scene.nodes, b, ray, closest) {
@@ -3272,8 +3284,7 @@ fn trace_one(scene: &BorrowedPackedTraceScene<'_>, ray: TraceRay) -> TraceHit {
                     if let Some((t, u, v)) =
                         triangle_hit(&scene.triangles, tri * TRIANGLE_WORDS, ray, closest)
                     {
-                        closest = t;
-                        hit = TraceHit {
+                        let mut candidate = TraceHit {
                             hit: true,
                             primitive: scene.triangles[tri * TRIANGLE_WORDS + 9],
                             triangle_index: tri as u32,
@@ -3309,16 +3320,40 @@ fn trace_one(scene: &BorrowedPackedTraceScene<'_>, ray: TraceRay) -> TraceHit {
                             .and_then(|records| records.get(tri))
                             .and_then(|record| record.interpolate(u, v).ok())
                         {
-                            hit.instance_id = attributes.identity.instance_id;
-                            hit.geometry_id = attributes.identity.geometry_id;
-                            hit.material_index = attributes.identity.material_index;
-                            hit.material_generation = attributes.identity.material_generation;
-                            hit.material_revision = attributes.identity.material_revision;
-                            hit.material_epoch = attributes.identity.material_epoch;
-                            hit.execution_binding = attributes.identity.execution_binding;
-                            hit.uv = attributes.uv;
-                            hit.shading_normal = attributes.shading_normal;
-                            hit.tangent = attributes.tangent;
+                            candidate.instance_id = attributes.identity.instance_id;
+                            candidate.geometry_id = attributes.identity.geometry_id;
+                            candidate.material_index = attributes.identity.material_index;
+                            candidate.material_generation = attributes.identity.material_generation;
+                            candidate.material_revision = attributes.identity.material_revision;
+                            candidate.material_epoch = attributes.identity.material_epoch;
+                            candidate.execution_binding = attributes.identity.execution_binding;
+                            candidate.uv = attributes.uv;
+                            candidate.shading_normal = attributes.shading_normal;
+                            candidate.tangent = attributes.tangent;
+                        }
+                        let decision = if candidate.position.iter().all(|v| v.is_finite())
+                            && unit_vector(candidate.geometry_normal)
+                        {
+                            coverage(&ray, &candidate)
+                        } else {
+                            TraceMaterialCoverage::Invalid
+                        };
+                        match decision {
+                            TraceMaterialCoverage::Hole => {}
+                            TraceMaterialCoverage::Covered if !invalid || t < closest => {
+                                closest = t;
+                                hit = candidate;
+                                invalid = false;
+                            }
+                            TraceMaterialCoverage::Covered => {}
+                            TraceMaterialCoverage::Invalid => {
+                                // Invalid material is an occluding uncertainty,
+                                // never transparent. A strictly nearer accepted
+                                // surface can supersede it; a coplanar one cannot.
+                                closest = t;
+                                hit = candidate;
+                                invalid = true;
+                            }
                         }
                     }
                 }
@@ -3347,7 +3382,7 @@ fn trace_one(scene: &BorrowedPackedTraceScene<'_>, ray: TraceRay) -> TraceHit {
             break;
         }
     }
-    hit
+    (hit, invalid)
 }
 
 fn vec3(w: &[u32], b: usize) -> [f32; 3] {

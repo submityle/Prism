@@ -2607,3 +2607,26 @@ ABI10 的精确124/48 bytes 后 **15/0**，生产布局没有修改，也没有�
 日志归档 `/private/tmp/prism-masked-wiring-evidence.nIp2rL`。这是共享工作树重编与真实 GPU
 证据，仍不是干净 HEAD、全 workspace 或完整 L0–L3 签发。GI 空洞续追踪、完整 optical
 depth/shadow、分数覆盖估计器、透明/介质、独立 layered PT 与跨后端/性能门禁继续开放。
+
+## 8.45 2026-12-03 最近有覆盖交点 CPU oracle 与几何回归
+
+`lighting_trace_gpu::trace_covered_reference` 与原几何查询共用遍历和交点插值，覆盖判断在
+收紧最近距离之前进行；合法空洞继续遍历，数据失效保留为阻挡结果。详见设计 §17.7.26
+与 `prism_material_gi_coverage_continuation_zh.md`。
+
+`cargo test -p prism_render_app --lib covered_reference -- --test-threads=1` 最终 **11/0**：
+完整hit proof、多个空洞、原始闭区间、共面/ULP邻接、79洞后第80面、缺失proof与退化
+插值、无效材质在前/在后，以及共用 Masked/dissolve/optical 语义。未注入近似推进距离。
+最初9项通过后补充了退化插值与共用 coverage 两项，保持所有原断言。
+
+重编后的 lib 二进制 `prism_render_app-467dd6ebf6834340`，使用
+`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal ... lighting_trace_gpu --test-threads=1`，
+完整 trace/evaluator/candidate 筛选 **67 passed / 0 failed**，包含11项新增CPU测试及既有
+真实GPU几何、材质与candidate门禁。日志归档
+`/private/tmp/prism-masked-wiring-evidence.nIp2rL/covered-final.log`、
+`/private/tmp/prism-masked-wiring-evidence.nIp2rL/trace-covered-metal.log`。
+
+没有实现或验收 GPU covered traversal：现行GPU仍取首个几何最近交点，未覆盖则清除
+candidate；CPU oracle 不等于默认场景 GI 续追踪，也不是独立 layered PT 或跨后端签发。
+没有新增 GPU binding、pass、ABI 或 per-pixel 工作。完整GPU接线、阴影/透明/介质、分数
+覆盖估计器与性能预算继续开放。
