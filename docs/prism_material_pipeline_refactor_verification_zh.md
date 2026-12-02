@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-11-12（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；当前工作树以 §7.26、§8 为准
-- 核验范围（用户口径）：**只核验文档中的完成项与未完成项**，不实现任何新功能
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.27 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.27。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -1542,3 +1542,31 @@ Native 全帧 parity、realtime ↔ path-traced 图像 parity、跨 backend/adap
 
 这关闭了 reference authoring 的旧 hash-only 兼容入口；它仍不代表完整 MaterialX vocabulary、编辑器
 业务入口或 realtime GPU ↔ path-traced 图像级 parity 已完成。
+
+## 8.27 2026-12-02 方向性分层、实例事务与编译报告开发
+
+本轮按“开发先推进、验收随后补齐”执行，完整材质重构目标未缩减。以下为当前工作树的开发
+证据，不能外推为干净 HEAD、物理 GPU、跨后端或 AAA 画质/预算签发。
+
+| 开发项 | 当前实现 | 验收及生产边界 |
+|---|---|---|
+| 方向性层栈 CPU 求值 | `prism_render_shading::layered` 编译 typed optical DAG；终端各自携带完整 OpenPBR sample/normal/tangent，复用生产 direct 内核；逐入射方向组合后积分。beam 入/出分开，Fresnel/TIR/两程吸收、独立发光和几何 coverage 明确分账 | 当前是单次传输近似，没有下层方向折射重映射、粗糙角卷积或完整层间多次散射；Native/GI 尚未切换到该方向性内核。不是“Substrate 完成” |
+| CPU registered-response 装配 | resolve 把真实 geometry/UV 与 footprint area 传入 `CpuResponseContext`；analytic adapter 处理 directional/punctual，并可进入既有 CPU response registry | 缺失方向性 footprint 显式为未知。窄 adapter 拒绝尚未积分的 area/IBL/ambient；不能用单块环境响应代替分层响应 |
+| 定义/实例契约 | `prism_render_material::instance` 提供版本化 definition/override schema、类型/范围/单位/颜色空间/权限校验、独立程序与内容键、有界批次 prepare/commit、资源 lease 持有、热更/恢复/退休和失败隔离 | 这是 CPU 帧边界发布，未接入真实 MaterialRegistry/execution binding、GPU 结构化上传/indirection 和提交 completion；不把 Arc 持有当作 GPU fence |
+| 作者编译报告 | `compile_runtime_response_with_report` 保留原始编译结果，并输出确定性有序拓扑、schema、能力和目标预算诊断；已确证/估算/未知严格区分 | 未测时间戳、寄存器/溢出、活动瓣、展开指令和峰值驻留不得写零或通过；图能编译不等于 target admission 通过 |
+| 静态源码规范化 | optical codegen 按 dependency-first 索引命名临时值，源节点 ID 只用于诊断；浮点常量改为 f32 可往返表示，避免九位小数吞掉微小厚度/吸收 | 修复报告测试揭示的同拓扑改名导致源码/编译键变化。它仍是 transport 模型编译器，不是完整方向性 GPU 求值 |
+
+最终工作树验证：
+
+- `cargo test --offline -p prism_render_material --lib`：**940 passed / 0 failed / 0 ignored**，
+  含最终实例测试 **26/26**，以及 static codegen/准入定向 **6/6**。
+- `cargo test --offline -p prism_render_material_authoring --all-targets`：**96 passed / 0 failed**，
+  含编译报告 **14/14**。报告发现的作者 ID 影响源码问题已修正；artifact 测试同步使用可往返
+  浮点表示，参数混合的 `0.25/0.75` 数值断言保持。
+- `cargo test --offline -p prism_render_shading --lib -- layered::tests registered --nocapture`：
+  **13 passed / 0 failed**，含新层栈 **10/10** 与既有 registered-response **3/3**。
+
+本轮复用独立临时 target，`CARGO_INCREMENTAL=0`、`profile.test.debug=0`、`--jobs 2`。
+未新增物理 GPU、图像、性能或跨后端验收；这些 CPU 结果不替代 §17.7.7 的完整门禁。
+新模块没有 TODO、空实现或默认成功路径。开发目标继续开放，重点是 GPU 方向性静态 lowering、
+实例真实发布与完整作者工具，不把验收滞后解释为可以保留缺失实现。

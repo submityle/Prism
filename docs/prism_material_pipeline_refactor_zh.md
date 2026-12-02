@@ -9,8 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-11-12（当前材质状态以本文 §18.7 和核验文档 §7.26/§8 为准；P2-h 原理化分层 BSDF 核心公式与 path-traced reference 基础已完成，`ReferencePtMaterialAdapter` 当前定向测试为 24/24；Native extraction/reconcile、builtin Unlit/Lit 的 Apple M2/Metal 纵向切片已通过，但默认主帧全组合 parity、realtime GPU ↔ reference 图像 parity、跨 backend/adapter 和真实性能 artifact 仍未完成。作者层仍是受限 MaterialX/authoring 闭环，不宣称完整编辑器或任意图完成。）
+> 最后更新：2026-12-02（开发增量见 §17.7.8、§17.9.5 和核验文档 §8.27；既有 Metal 局部主帧、GI 与单材质 reference 结果保留其原始范围。完整方向性 GPU 层栈、作者工具、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
+> 开发更新（2026-12-02）：方向性层栈 CPU 核心、定义/实例事务及作者编译报告已落地；模型边界见 §17.7.8，开发与验收状态见核验文档 §8.27。L0–L3 整体仍未完成，既有静态 transport shader 不代表独立多层 BSDF 完成。
 
 ---
 
@@ -1849,6 +1850,49 @@ MaterialX / OpenPBR / Prism authoring → MaterialArtifact → MaterialGraph
 
 **八维评估（按仓库设计规范，均为设计状态）**：性能部分（快路径与静态上界明确，待全帧证据）；效果部分（已有单块参考，层栈与图像待验）；易用性部分（模板可复用，层编辑与诊断待接线）；维护性部分（单源 schema 和职责明确，禁止各 pass 复制公式）；扩展性部分（类型端口/PCM 开放，复杂 ABI 待评审）；迭代性部分（版本化产物及 L0–L4，迁移待实现）；健壮性部分（事务发布与明确失败分流，恢复矩阵待验）；安全部分（不可信图/资源有分层边界，额度和测试待落地）。关键取舍：牺牲一部分任意实时可编程性换取可验证成本、跨平台一致性与安全；用静态专用程序换波前效率，同时对 PSO 膨胀设门禁。默认采用最小增量，证据不足时保持 opt-in。
 
+#### 17.7.8 方向性闭包与开发边界（2026-12-02）
+
+**开发目标仍是 L0–L3 完整交付。** 验收可以滞后于开发，但不能把既有 RGB transport multiplier、
+CPU 数学测试或一个 Unlit Layer 样例当作独立多层 BSDF 的生产完成。AAA 画质要求以具体误差、
+稳定性和成本证明，不能由产品定位替代。既有 `optical_codegen` 继续代表受限 transport 模型；
+方向性闭包路径必须在 Native/GI 都完成切换后，才可以关闭这个开发缺口。
+
+`prism_render_shading::layered` 已增加可执行的方向性 CPU 核心：
+
+- 编译已准入的 `OpticalProgram` 到致密依赖顺序。终端保留独立的完整 `SurfaceSample`、法线、
+  切线和 beam transmittance；重用既有 OpenPBR 直接光内核，各向异性、coat、sheen、SSS 等
+  不复制第二套公式。`ParameterBlend` 由 provider 在参数域求值，缺少对应 evaluator 时拒绝。
+- texture/normal-map 由不可变 snapshot provider 按每层语义解析。共同上下文包含真实 UV、
+  几何法线、位置与可选 footprint；未知导数不是零导数。CPU registered-response resolve 已传入
+  重建 geometry 与调用方 footprint area，不用固定 UV 构造“已采样”的表面。
+- 每个入射方向先求各终端，再执行有序 `Layer`/`Mix`/`Coverage`，最后按光源积分。`Layer`
+  分别计算入射和出射 Fresnel 与 Snell 路径长度，Beer 吸收使用两段实际长度；入/出 beam
+  分开传递，不能把嵌套层的出射衰减当成入射衰减。全反射关闭被遮挡的传输，几何背面抑制
+  法线偏转造成的反射漏光。`Mix` 混闭包响应，不 lerp 法线；几何 coverage 单独返回。
+- 发光在独立 source 求值中计算一次，下层光源穿过上层介质时只衰减出射段；增加解析光数量不会
+  重复添加 emission。直接光接口返回线性、未预乘响应，不把 coverage 当透射或吸收。
+- `LayeredWorkspace` 在 worker 建立时分配，后续 prepare/逐光求值复用；节点查找和边解析在
+  编译时完成，每层 view-only `PrincipledPre` 在采样准备阶段计算。workspace 以共享编译布局
+  身份做常数时间匹配；坏 prepare 先撤销可执行状态，不复用上一着色点。积分显式限制样本数。
+
+**该 CPU 模型是明确的单次传输近似。** 它还不重映射下层 BSDF 的折射方向、不积分粗糙界面的
+角分布卷积，也不计算层间全部多次散射；不能据此宣称层栈白炉已守恒。独立 reference 保持独立，
+后续方向重映射/粗糙层/多次散射模型必须有版本化近似规则及误差证据。beam 系数是排除显式
+Layer 界面的终端传输，不能把同一界面再编码一次。面积混合后不存在唯一着色法线，非端点
+`Mix` 的后续界面使用共同几何边界，两个端点仍保留原闭包边界。
+
+CPU 的 `AnalyticLayeredCpuResponse` 可进入既有 `CpuResponseRegistry`，当前处理 directional/
+punctual 光。面积光、IBL、ambient 的完整积分需要 lighting owner 提供方向与估计器权重；该
+窄 adapter 对这些未处理输入显式拒绝。通用 `integrate_direct_samples` 可接有界已加权方向样本，
+不把缺失环境项静默置零。Native/GI 的静态 shader lowering、完整生产发布及 GPU/reference
+矩阵继续开放；GPU 不引入逐像素 optical-row interpreter 或新增全屏闭包缓冲。
+
+作者编译现在可以通过 `MaterialArtifact::compile_runtime_response_with_report` 同时取得原始
+编译结果和目标报告。报告区分结构确证、编译器估算和未知测量，输出有序拓扑/schema、能力、
+预算决策、源节点和近似/替代资产诊断。终端节点数不是活动 BSDF 瓣数，IR instruction cost
+不是机器指令数，静态字节数不是峰值 GPU 驻留；缺少这些证据时报告保留 Unknown/Unverified。
+调用方必须检查 target admission，不能因返回了可编译 response 就绕过目标 profile 的拒绝。
+
 ## 18. 2026-11-12 当前 code-truth（不改写历史）
 
 本节只覆盖当前工作树的材质切片状态；历史路线图、旧验证快照和旧结论保留原样。当前 checkout 的 `HEAD` 为 `6d3cbaeaac1e`（后续只更新跨模块重构文档），材质功能边界以 `45bc1af6ab`（`test(material): capture production frame timing`）及其工作树改动为准；本节按当前工作树源码和最新证据记录，不把未重新运行的旧二进制结果当作当前通过证据。
@@ -1947,6 +1991,51 @@ registered response 已有经校验的生产 link seam，并由 evaluator/compos
 - **作者迭代闭环 / 可观测性**：热重载 + über 回退 PSO 的零卡顿迭代、内建确定性调试视图（lobe_mask / 置换 / 缓存 / 波前 / furnace 残差）、验证门禁前移、代价可观测；对所有 PCM kind 一视同仁自动继承，不逐 kind 手写工具（§4.6）。
 - **行为作者三档 / 受限 Rust 瓣**：自定义瓣行为分三档——① 节点图组合已验证原语（覆盖 ~95%，无新金标准）→ ② **受限 Rust 子集**经 `proc-macro` 生成 WESL 孪生（CPU 金标准即原生 Rust，零转译，`golden="auto"`）→ ③ 裸 WESL + 手写金标准逃生口（`golden="none"`）；取代早期"受限 DSL"，不自造语言；② 为受检子集（禁 heap/dyn/递归/无界循环），浮点确定性靠两侧共享 `no_std` 数学库（§5.4.1）。
 - **编辑器渲染插件 / 打包即烘焙**：渲染插件在**编辑器运行时**动态加载 / 热重载，**打包即单态化烘焙**成出货运行时的静态零 dispatch 特化；插件不随出货、只烘产物进包；编辑器预览与出货**同源一份 WESL**（WYSIWYG），双线门禁落在打包口；插件边界即**信任边界**（签名 / wasm 沙箱 + CI 字节对拍）（§5.4.2）。
+
+### 17.9 材质实例与参数覆盖体系
+
+> **目标**：将“材质图/编译拓扑”和“材质实例/运行时状态”彻底分离。基础材质决定光学结构和 shader permutation；实例只覆盖经过声明、校验和版本化的参数与资源，不因每次实例修改生成新的程序变体。
+
+#### 17.9.1 两级资产模型
+
+- **MaterialDefinition**：保存作者图、OpenPBR/Prism 闭包、`Layer`/`Mix` 拓扑、静态开关、资源布局和编译产物身份。改变光学拓扑、闭包种类、响应模式或静态采样策略时，生成新的 definition revision。
+- **MaterialInstance**：引用一个 definition，只覆盖允许的参数槽、纹理引用、动态通道和状态值。实例不得添加节点、改变层序、改变闭包类型或绕过 definition 的安全/性能契约。
+- **InstanceOverrideSchema**：由 schema/PCM 生成，声明字段类型、单位、颜色空间、合法范围、可否动态更新、是否影响 permutation、是否允许网络同步和所需失效范围。未声明的字段拒绝写入，不使用静默默认值吞错。
+
+#### 17.9.2 覆盖和编译规则
+
+1. 颜色、粗糙度、IOR、厚度、湿润、损伤、溶解、纹理和层权重等常量或动态值可作为实例覆盖，但必须遵守字段的物理范围和层语义。
+2. 实例覆盖不生成新的 shader permutation；只有改变拓扑、闭包、响应模式、静态分支或绑定布局的修改才触发 definition 编译。
+3. 参数使用内容哈希和 definition revision 组织 GPU 上传与 DDC 缓存；实例句柄、运行时地址和设备指针不得进入持久化编译键。
+4. 同一 definition 的实例采用结构化数组/批量上传和 GPU-driven indirection；资源布局一致的实例可合批，资源代际或能力不一致时显式拆桶。
+5. 参数变更在帧边界以 generation/revision 原子发布；飞行帧继续持有旧快照，禁止新旧 definition、纹理和 VT page 混用。
+
+#### 17.9.3 状态、权限和生产诊断
+
+- 编辑器显示每个实例相对 definition 的覆盖项、来源、单位、当前值、默认值和影响范围；提供“恢复 definition 默认值”和“定位产生 permutation 的字段”。
+- 运行时记录 instance → definition → program/资源布局的完整链路，以及 fallback、预算超限、资源未驻留和代际失配原因。
+- 网络同步和回放只传输 schema 允许的状态值、资源身份和确定性种子，不传输 GPU 地址或未验证的作者代码；服务端/工具端拒绝越界、未知版本和未授权字段。
+- 批量实例化必须支持失败隔离：一个实例的坏纹理、非法参数或失效资源不能污染同 definition 的其它实例；该实例回退到上一有效快照或明确的诊断材质。
+
+#### 17.9.4 验收门禁
+
+至少覆盖：definition 与 instance 的 ABI/版本迁移、覆盖字段范围与颜色空间、实例修改不增 permutation、批量上传和合批、VT/纹理 generation、帧飞行热更新、设备恢复、网络回放确定性、恶意/超大实例输入，以及跨 Metal/Vulkan/DX12 的同 definition 结果和成本。性能报告应分别给出 definition 编译成本、实例上传成本、资源绑定成本和批处理收益，不能把实例数量简单折算成 shader 数量。
+
+#### 17.9.5 CPU 定义/实例开发增量（2026-12-02）
+
+`prism_render_material::instance` 已实现不可变定义、由 surface schema/PCM 派生的覆盖目录和
+`MaterialInstanceStore`。定义引用使用稳定资产 ID/revision；程序键独立于实例 handle、GPU
+地址和资源 epoch。只有声明的字段/纹理/动态通道/参数槽/种子可更新，类型、物理范围、颜色
+空间、能力和网络/回放权限均先校验；未发布功能不保留隐式兼容入口，未知版本显式拒绝。
+
+`prepare` 不修改当前 store；同一批次中的坏实例独立拒绝并携带仍有效的上一快照。`commit`
+以 store owner 与 publication epoch 校验不可伪造 receipt，过期 prepare、热更、设备恢复、VT
+publication 改变均不能拼接新旧资源。退休留下 generation tombstone，旧 handle 不能复活。
+实例与 frame 持有定义和资源 lease；同程序实例按实际资源/能力分组，纹理代际可拆组而不改程序键。
+
+这完成的是 CPU 实例数据与事务边界。真实资源 resolver、既有 MaterialRegistry/execution
+binding、GPU 批量上传/indirection、submission completion 和编辑器视图仍须接入；snapshot
+分组不等于 GPU 合批，网络许可/确定性内容键也不等于网络传输或回放系统已集成。
 
 ## 18.1 2026-11-11 reference_pt / MaterialX 侧线增量
 
