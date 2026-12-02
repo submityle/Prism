@@ -400,6 +400,7 @@ mod tests {
             ]),
             output: Some(output),
             plan: None,
+            ..Default::default()
         };
         let snapshot = bake_procedural_vt(&graph, ProceduralVtBakeConfig::new(7, 4, 2, 2))
             .expect("procedural graph should bake");
@@ -425,6 +426,7 @@ mod tests {
             ]),
             output: Some(MaterialNodeId(1)),
             plan: None,
+            ..Default::default()
         };
         assert!(matches!(
             bake_procedural_vt(&graph, ProceduralVtBakeConfig::new(1, 2, 2, 2)),
@@ -448,6 +450,7 @@ mod tests {
             ]),
             output: Some(curve),
             plan: None,
+            ..Default::default()
         };
         assert!(matches!(
             bake_procedural_vt(&curve_graph, ProceduralVtBakeConfig::new(1, 2, 2, 2)),
@@ -465,6 +468,7 @@ mod tests {
             )]),
             output: Some(noise),
             plan: None,
+            ..Default::default()
         };
         assert!(matches!(
             bake_procedural_vt(&noise_graph, ProceduralVtBakeConfig::new(1, 2, 2, 2)),
@@ -481,6 +485,7 @@ mod tests {
             )]),
             output: Some(MaterialNodeId(1)),
             plan: None,
+            ..Default::default()
         };
         assert!(matches!(
             bake_procedural_vt(&graph, ProceduralVtBakeConfig::new(1, 16_384, 16_384, 128)),

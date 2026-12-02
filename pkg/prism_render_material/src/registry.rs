@@ -426,6 +426,14 @@ impl MaterialRegistry {
         let plan_rows = tables.gpu_plan_rows();
         let program_rows = tables.gpu_program_rows();
         let package_count = tables.gpu_package_count();
+        let optical_program_count =
+            u32::try_from(tables.gpu_optical_program_rows().len())
+                .map_err(|_| MaterialRegistryError::InvalidExecutionBinding)?;
+        if plan_rows.iter().any(|plan| {
+            plan[7] != u32::MAX && plan[7] >= optical_program_count
+        }) {
+            return Err(MaterialRegistryError::InvalidExecutionBinding);
+        }
         for binding in self.execution_bindings.iter().flatten().copied() {
             let Some(plan) = plan_rows.get(binding.shading_plan_index.get() as usize) else {
                 return Err(MaterialRegistryError::InvalidExecutionBinding);
@@ -550,6 +558,7 @@ mod tests {
             render_domain: RenderDomain::Surface,
             render_class: MaterialRenderClass::Opaque,
             response_plan: crate::ShadingPlan::default(),
+            optical_program: None,
             features: MaterialFeatureFlags::default(),
             closure_mask: 1,
             surface: GpuSurfaceParameters::default(),

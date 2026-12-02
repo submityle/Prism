@@ -1,5 +1,6 @@
 use crate::execution::MaterialExecutionBinding;
 use crate::ir::ClosureKind;
+use crate::optical::OpticalProgram;
 use crate::shading_plan::ShadingPlan;
 use crate::surface::{LobeMask, SurfaceParameterBlock};
 use core::ops::{BitOr, BitOrAssign};
@@ -686,6 +687,7 @@ pub fn fallback_material_record(handle: GenerationalHandle, revision: u64) -> Ma
         render_domain: RenderDomain::Surface,
         render_class: MaterialRenderClass::Opaque,
         response_plan: ShadingPlan::default(),
+        optical_program: None,
         features: MaterialFeatureFlags::default(),
         closure_mask: 1,
         surface: GpuSurfaceParameters::default(),
@@ -705,6 +707,10 @@ pub struct MaterialRecord {
     /// authoring data; verified dense execution identities live in the registry
     /// binding and in the ABI8 execution words.
     pub response_plan: ShadingPlan,
+    /// Optional admitted optical-composition program associated with the plan.
+    /// The execution table owns the dense GPU index; this field preserves the
+    /// authoring-to-runtime identity until that table is validated.
+    pub optical_program: Option<OpticalProgram>,
     pub features: MaterialFeatureFlags,
     pub closure_mask: u32,
     pub surface: GpuSurfaceParameters,
@@ -872,6 +878,7 @@ mod tests {
             render_domain: RenderDomain::Surface,
             render_class: MaterialRenderClass::Opaque,
             response_plan: ShadingPlan::default(),
+            optical_program: None,
             features: MaterialFeatureFlags::default(),
             closure_mask,
             surface: GpuSurfaceParameters::default(),

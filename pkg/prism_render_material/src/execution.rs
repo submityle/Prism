@@ -5,7 +5,7 @@
 //! [`CompiledEntry`], and every binding is checked against the owning plan,
 //! program, package and permutation space before it is returned.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use prism_render_architecture::abi::{AbiHash, AbiVersion};
 use prism_render_architecture::shader_package::{
@@ -15,7 +15,8 @@ use prism_render_architecture::shader_package::{
 };
 
 use crate::{
-    BlendDomain, BuiltinProgram, ChannelMask, CompiledEntry, ProgramId, ProgramRef,
+    compile_optical_response_body, BlendDomain, BuiltinProgram, ChannelMask, CompiledEntry,
+    OpticalCodegenError, OpticalOp, OpticalProgram, OpticalTerminalResolver, ProgramId, ProgramRef,
     ResponseChannel, ResponseManifest, ResponseMaskSource, ShadingPlan,
 };
 
@@ -29,6 +30,10 @@ pub const RESPONSE_PROGRAM_KIND_CUSTOM: u32 = 3;
 /// 16 bytes makes storage-buffer indexing portable and leaves explicit slots
 /// for mask resolution rather than encoding semantics in a hash.
 pub const EXECUTION_PLAN_ROW_WORDS: usize = 8;
+/// Fixed ABI width of one admitted optical-program descriptor row.
+pub const OPTICAL_PROGRAM_ROW_WORDS: usize = 8;
+/// Fixed ABI width of one canonical optical instruction row.
+pub const OPTICAL_NODE_ROW_WORDS: usize = 12;
 pub const EXECUTION_MASK_NONE: u32 = 0;
 pub const EXECUTION_MASK_TEXTURE: u32 = 1;
 pub const EXECUTION_MASK_VERTEX_ATTRIBUTE: u32 = 2;
@@ -42,6 +47,7 @@ pub enum ExecutionTable {
     Plan,
     Program,
     Package,
+    OpticalProgram,
 }
 
 /// A checked dense index into one execution table.
@@ -58,6 +64,11 @@ pub struct ResponseProgramIndex(u32);
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
 pub struct PackageIndex(u32);
+
+/// A checked dense index into the admitted optical-program table.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
+pub struct OpticalProgramIndex(u32);
 
 pub type ShadingPlanIndex = PlanIndex;
 pub type ProgramIndex = ResponseProgramIndex;
@@ -95,6 +106,7 @@ macro_rules! dense_index_impl {
 dense_index_impl!(PlanIndex, ExecutionTable::Plan);
 dense_index_impl!(ResponseProgramIndex, ExecutionTable::Program);
 dense_index_impl!(PackageIndex, ExecutionTable::Package);
+dense_index_impl!(OpticalProgramIndex, ExecutionTable::OpticalProgram);
 
 /// Errors raised while building or resolving execution bindings.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -135,6 +147,10 @@ pub enum MaterialExecutionError {
     },
     VariantManifest(VariantManifestError),
     UnresolvedMaskSource(String),
+    InvalidOpticalProgram,
+    MissingOpticalSource(OpticalProgramIndex),
+    MissingOpticalResponseSource,
+    OpticalCodegen(OpticalCodegenError),
 }
 
 /// One verified package table entry.
@@ -215,6 +231,7 @@ struct MaterialExecutionPlan {
     mask_kind: u32,
     mask_index: u32,
     blend_domain: u32,
+    optical_program: Option<OpticalProgramIndex>,
 }
 
 /// Resolves authoring mask names to stable runtime indices. Intrinsic masks
@@ -320,6 +337,8 @@ pub struct MaterialExecutionTables {
     plans: Vec<MaterialExecutionPlan>,
     programs: Vec<MaterialExecutionProgram>,
     packages: Vec<MaterialExecutionPackage>,
+    optical_programs: Vec<OpticalProgram>,
+    optical_response_sources: Vec<Option<String>>,
 }
 
 impl MaterialExecutionTables {
@@ -398,6 +417,7 @@ impl MaterialExecutionTables {
                 mask_kind: EXECUTION_MASK_NONE,
                 mask_index: 0,
                 blend_domain: 0,
+                optical_program: None,
             });
         }
         tables
@@ -441,10 +461,30 @@ impl MaterialExecutionTables {
     /// silently alias a builtin single-response binding.
     #[must_use]
     pub fn binding_for_plan(&self, source: &ShadingPlan) -> Option<MaterialExecutionBinding> {
-        let plan = self
-            .plans
-            .iter()
-            .position(|entry| &entry.source == source)?;
+        self.binding_for_plan_and_optical_program(source, None)
+    }
+
+    /// Returns the zero-permutation binding for an exact response plan and
+    /// optical program tuple. Optical program equality is checked against the
+    /// immutable table entry, not just its topology hash, so an authored
+    /// record cannot alias a different admitted program.
+    #[must_use]
+    pub fn binding_for_plan_and_optical_program(
+        &self,
+        source: &ShadingPlan,
+        optical_program: Option<&OpticalProgram>,
+    ) -> Option<MaterialExecutionBinding> {
+        let plan = self.plans.iter().position(|entry| {
+            &entry.source == source
+                && match (entry.optical_program, optical_program) {
+                    (None, None) => true,
+                    (Some(index), Some(expected)) => self
+                        .optical_programs
+                        .get(index.get() as usize)
+                        .is_some_and(|actual| actual == expected),
+                    _ => false,
+                }
+        })?;
         let plan = PlanIndex(u32::try_from(plan).ok()?);
         let entry = self.plans.get(plan.get() as usize)?;
         let program = entry.left;
@@ -482,7 +522,20 @@ impl MaterialExecutionTables {
     /// Emits the finite WESL/WGSL link section for this exact execution table.
     #[must_use]
     pub fn registered_response_wgsl(&self) -> String {
-        crate::response_source::linked_registered_response_wgsl(&self.registered_response_sources())
+        let optical_sources = self
+            .optical_response_sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, body)| {
+                body.as_ref().map(|body| {
+                    crate::response_source::OpticalResponseSource::new(index as u32, body.clone())
+                })
+            })
+            .collect::<Vec<_>>();
+        crate::response_source::linked_registered_response_wgsl_with_optical(
+            &self.registered_response_sources(),
+            &optical_sources,
+        )
     }
 
     /// Adds a package only after checking that the registry contains the same
@@ -611,6 +664,29 @@ impl MaterialExecutionTables {
         )
     }
 
+    /// Registers a plan and associates it with one admitted optical program.
+    /// The association is stored in the immutable plan row so every binding
+    /// selecting this plan observes the same canonical descriptor.
+    pub fn register_plan_with_optical_program(
+        &mut self,
+        source: ShadingPlan,
+        left: ResponseProgramIndex,
+        right: Option<ResponseProgramIndex>,
+        execution_family: ExecutionFamily,
+        blended_channels: ChannelMask,
+        optical_program: Option<OpticalProgramIndex>,
+    ) -> Result<PlanIndex, MaterialExecutionError> {
+        self.register_plan_with_optical_program_and_mask_resolver(
+            source,
+            left,
+            right,
+            execution_family,
+            blended_channels,
+            optical_program,
+            None,
+        )
+    }
+
     pub fn register_plan_with_mask_resolver(
         &mut self,
         source: ShadingPlan,
@@ -620,8 +696,42 @@ impl MaterialExecutionTables {
         blended_channels: ChannelMask,
         resolver: Option<&dyn MaskSourceResolver>,
     ) -> Result<PlanIndex, MaterialExecutionError> {
+        self.register_plan_with_optical_program_and_mask_resolver(
+            source,
+            left,
+            right,
+            execution_family,
+            blended_channels,
+            None,
+            resolver,
+        )
+    }
+
+    fn register_plan_with_optical_program_and_mask_resolver(
+        &mut self,
+        source: ShadingPlan,
+        left: ResponseProgramIndex,
+        right: Option<ResponseProgramIndex>,
+        execution_family: ExecutionFamily,
+        blended_channels: ChannelMask,
+        optical_program: Option<OpticalProgramIndex>,
+        resolver: Option<&dyn MaskSourceResolver>,
+    ) -> Result<PlanIndex, MaterialExecutionError> {
         validate_blended_channels(&source, blended_channels)?;
         let (mask_kind, mask_index) = resolve_mask_source(&source, resolver)?;
+        if let Some(optical_program) = optical_program {
+            self.optical_program(optical_program)?;
+            if self
+                .optical_response_sources
+                .get(optical_program.get() as usize)
+                .and_then(Option::as_ref)
+                .is_none()
+            {
+                return Err(MaterialExecutionError::MissingOpticalSource(
+                    optical_program,
+                ));
+            }
+        }
         let left_entry = self.program(left)?;
         if let Some(right) = right {
             self.program(right)?;
@@ -691,6 +801,7 @@ impl MaterialExecutionTables {
                 && entry.mask_kind == mask_kind
                 && entry.mask_index == mask_index
                 && entry.blend_domain == blend_domain_word(&source)
+                && entry.optical_program == optical_program
         }) {
             return Err(MaterialExecutionError::DuplicatePlan);
         }
@@ -705,8 +816,83 @@ impl MaterialExecutionTables {
             mask_kind,
             mask_index,
             blend_domain,
+            optical_program,
         });
         Ok(index)
+    }
+
+    /// Adds an already-admitted optical program to the immutable execution
+    /// catalog. Equality is checked in addition to the stable topology hash so
+    /// a hash collision cannot alias executable data.
+    pub fn register_optical_program(
+        &mut self,
+        program: OpticalProgram,
+    ) -> Result<OpticalProgramIndex, MaterialExecutionError> {
+        if let Some((index, _)) = self
+            .optical_programs
+            .iter()
+            .enumerate()
+            .find(|(_, existing)| **existing == program)
+        {
+            let raw =
+                u32::try_from(index).map_err(|_| MaterialExecutionError::InvalidOpticalProgram)?;
+            return OpticalProgramIndex::from_raw(raw, self.optical_programs.len());
+        }
+        let raw = u32::try_from(self.optical_programs.len())
+            .map_err(|_| MaterialExecutionError::InvalidOpticalProgram)?;
+        let index = OpticalProgramIndex::from_raw(raw, self.optical_programs.len() + 1)?;
+        self.optical_programs.push(program);
+        self.optical_response_sources.push(None);
+        Ok(index)
+    }
+
+    /// Registers an admitted optical program together with its statically
+    /// generated response body. A program without this body remains available
+    /// for CPU/identity inspection but cannot pass GPU optical admission.
+    pub fn register_optical_program_with_source(
+        &mut self,
+        program: OpticalProgram,
+        response_body: String,
+    ) -> Result<OpticalProgramIndex, MaterialExecutionError> {
+        if response_body.trim().is_empty() || response_body.len() > 64 * 1024 {
+            return Err(MaterialExecutionError::InvalidOpticalProgram);
+        }
+        let index = self.register_optical_program(program)?;
+        let slot = self
+            .optical_response_sources
+            .get_mut(index.get() as usize)
+            .ok_or(MaterialExecutionError::InvalidOpticalProgram)?;
+        if let Some(existing) = slot {
+            if existing != &response_body {
+                return Err(MaterialExecutionError::InvalidOpticalProgram);
+            }
+        } else {
+            *slot = Some(response_body);
+        }
+        Ok(index)
+    }
+
+    /// Admits an optical program and generates its finite response source from
+    /// the immutable terminal resolver in the same table mutation. A missing
+    /// terminal, unsupported operation, or invalid payload prevents any
+    /// optical table row from being published.
+    pub fn register_optical_program_with_resolver<R: OpticalTerminalResolver>(
+        &mut self,
+        program: OpticalProgram,
+        resolver: &R,
+    ) -> Result<OpticalProgramIndex, MaterialExecutionError> {
+        let response_body = compile_optical_response_body(&program, resolver)
+            .map_err(MaterialExecutionError::OpticalCodegen)?;
+        self.register_optical_program_with_source(program, response_body)
+    }
+
+    /// Returns the generated source for an admitted optical program. `None`
+    /// means the program exists only as an unpublishable CPU/identity entry.
+    #[must_use]
+    pub fn optical_response_source(&self, index: OpticalProgramIndex) -> Option<&str> {
+        self.optical_response_sources
+            .get(index.get() as usize)
+            .and_then(Option::as_deref)
     }
 
     /// Registers a plan whose response contracts have already passed the
@@ -829,10 +1015,120 @@ impl MaterialExecutionTables {
                     plan.mask_kind,
                     plan.mask_index,
                     plan.blend_domain,
-                    0,
+                    plan.optical_program.map_or(u32::MAX, |index| index.get()),
                 ]
             })
             .collect()
+    }
+
+    /// Returns one descriptor row per admitted optical program. `node_offset`
+    /// addresses the flattened rows returned by [`Self::gpu_optical_node_rows`].
+    #[must_use]
+    pub fn gpu_optical_program_rows(&self) -> Vec<[u32; OPTICAL_PROGRAM_ROW_WORDS]> {
+        let mut node_offset = 0u32;
+        self.optical_programs
+            .iter()
+            .map(|program| {
+                let root = program
+                    .nodes()
+                    .iter()
+                    .position(|node| node.id == program.root())
+                    .map_or(u32::MAX, |index| index as u32);
+                let hash = program.hash().get();
+                let row = [
+                    node_offset,
+                    program.nodes().len() as u32,
+                    root,
+                    hash as u32,
+                    (hash >> 32) as u32,
+                    program.cost().instruction_cost as u32,
+                    program.cost().depth as u32,
+                    0,
+                ];
+                node_offset = node_offset.saturating_add(program.nodes().len() as u32);
+                row
+            })
+            .collect()
+    }
+
+    /// Returns canonical optical instruction rows in program order. References
+    /// use dependency-first indices, while scalar payloads use IEEE-754 bits.
+    pub fn gpu_optical_node_rows(
+        &self,
+    ) -> Result<Vec<[u32; OPTICAL_NODE_ROW_WORDS]>, MaterialExecutionError> {
+        let mut rows = Vec::new();
+        for program in &self.optical_programs {
+            let indices: BTreeMap<_, _> = program
+                .nodes()
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (node.id, index as u32))
+                .collect();
+            for node in program.nodes() {
+                let reference = |id| {
+                    indices
+                        .get(&id)
+                        .copied()
+                        .ok_or(MaterialExecutionError::InvalidOpticalProgram)
+                };
+                let mut row = [u32::MAX; OPTICAL_NODE_ROW_WORDS];
+                row[0] = optical_opcode(&node.op);
+                match &node.op {
+                    OpticalOp::ScalarConstant { value } | OpticalOp::CoverageConstant { value } => {
+                        row[5] = value.to_bits()
+                    }
+                    OpticalOp::ColorConstant { value } | OpticalOp::NormalConstant { value } => {
+                        row[5] = value[0].to_bits();
+                        row[6] = value[1].to_bits();
+                        row[7] = value[2].to_bits();
+                    }
+                    OpticalOp::SurfaceClosure {
+                        schema,
+                        content_hash,
+                    } => {
+                        row[5] = *content_hash as u32;
+                        row[6] = (*content_hash >> 32) as u32;
+                        row[11] = schema.get() as u32;
+                    }
+                    OpticalOp::Interface { eta_a, eta_b } => {
+                        row[5] = eta_a.to_bits();
+                        row[6] = eta_b.to_bits();
+                    }
+                    OpticalOp::Medium {
+                        absorption,
+                        thickness,
+                    } => {
+                        row[5] = absorption[0].to_bits();
+                        row[6] = absorption[1].to_bits();
+                        row[7] = absorption[2].to_bits();
+                        row[8] = thickness.to_bits();
+                    }
+                    OpticalOp::ParameterBlend { a, b, weight }
+                    | OpticalOp::Mix { a, b, weight } => {
+                        row[1] = reference(*a)?;
+                        row[2] = reference(*b)?;
+                        row[3] = reference(*weight)?;
+                    }
+                    OpticalOp::Layer {
+                        top,
+                        bottom,
+                        interface,
+                        medium,
+                    } => {
+                        row[1] = reference(*top)?;
+                        row[2] = reference(*bottom)?;
+                        row[3] = reference(*interface)?;
+                        row[4] = reference(*medium)?;
+                    }
+                    OpticalOp::Coverage { surface, mask } => {
+                        row[1] = reference(*surface)?;
+                        row[2] = reference(*mask)?;
+                    }
+                }
+                rows.push(row);
+            }
+        }
+        Ok(rows)
     }
 
     /// Returns compact GPU program rows: response kind, owning package and the
@@ -901,10 +1197,35 @@ impl MaterialExecutionTables {
         Ok(self.plan(plan)?.blended_channels)
     }
 
+    /// Returns the optional dense optical-program index attached to a plan.
+    /// Consumers use this to prove that an authored optical program and the
+    /// immutable execution snapshot describe the same material tuple.
+    pub fn plan_optical_program(
+        &self,
+        plan: PlanIndex,
+    ) -> Result<Option<OpticalProgramIndex>, MaterialExecutionError> {
+        Ok(self.plan(plan)?.optical_program)
+    }
+
     /// Number of verified package rows exposed to the GPU bounds check.
     #[must_use]
     pub const fn gpu_package_count(&self) -> u32 {
         self.packages.len() as u32
+    }
+
+    /// Returns an admitted optical program by dense index.
+    #[must_use]
+    pub fn optical_program(
+        &self,
+        index: OpticalProgramIndex,
+    ) -> Result<&OpticalProgram, MaterialExecutionError> {
+        self.optical_programs.get(index.get() as usize).ok_or(
+            MaterialExecutionError::IndexOutOfBounds {
+                kind: ExecutionTable::OpticalProgram,
+                index: index.get(),
+                len: self.optical_programs.len(),
+            },
+        )
     }
 
     #[must_use]
@@ -969,6 +1290,22 @@ fn checked_new_package_index(len: usize) -> Result<PackageIndex, MaterialExecuti
     Ok(PackageIndex(checked_raw(ExecutionTable::Package, len)?))
 }
 
+fn optical_opcode(operation: &OpticalOp) -> u32 {
+    match operation {
+        OpticalOp::ScalarConstant { .. } => 0,
+        OpticalOp::ColorConstant { .. } => 1,
+        OpticalOp::NormalConstant { .. } => 2,
+        OpticalOp::CoverageConstant { .. } => 3,
+        OpticalOp::SurfaceClosure { .. } => 4,
+        OpticalOp::Interface { .. } => 5,
+        OpticalOp::Medium { .. } => 6,
+        OpticalOp::ParameterBlend { .. } => 7,
+        OpticalOp::Mix { .. } => 8,
+        OpticalOp::Layer { .. } => 9,
+        OpticalOp::Coverage { .. } => 10,
+    }
+}
+
 fn program_supports_fused(program: ProgramRef) -> bool {
     match program {
         ProgramRef::Builtin(builtin) => ResponseManifest::from_builtin(builtin)
@@ -1002,6 +1339,9 @@ fn same_manifest(left: &ShaderPackageManifest, right: &ShaderPackageManifest) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ClosureSchemaId, OpticalBudget, OpticalGraphBuilder, OpticalNodeId, OpticalTerminalPayload,
+    };
     use prism_render_architecture::abi::{AbiHash, AbiVersion};
     use prism_render_architecture::shader_package::{
         ArtifactDigest, ManifestExpectation, PermutationSpace, ShaderPackageId,
@@ -1078,6 +1418,54 @@ mod tests {
             .validate(&package_manifest().id, &expectation)
             .unwrap();
         packages
+    }
+
+    fn optical_program_fixture_with_weight(weight_value: f32) -> OpticalProgram {
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder
+            .surface_with_content_hash(ClosureSchemaId::new(7), 0x1122_3344_5566_7788)
+            .unwrap();
+        let bottom = builder
+            .surface_with_content_hash(ClosureSchemaId::new(7), 0x99aa_bbcc_ddee_ff00)
+            .unwrap();
+        let weight = builder.scalar(weight_value).unwrap();
+        let mixed = builder.mix(top, bottom, weight).unwrap();
+        let interface = builder.interface(1.0, 1.5).unwrap();
+        let medium = builder.medium([0.1, 0.2, 0.3], 2.0).unwrap();
+        let layered = builder.layer(mixed, bottom, interface, medium).unwrap();
+        let coverage = builder.coverage_mask(0.75).unwrap();
+        let root = builder.coverage(layered, coverage).unwrap();
+        builder.finish(root, OpticalBudget::default()).unwrap()
+    }
+
+    fn optical_program_fixture() -> OpticalProgram {
+        optical_program_fixture_with_weight(0.25)
+    }
+
+    fn optical_resolver(
+        schema: ClosureSchemaId,
+        content_hash: u64,
+    ) -> Option<OpticalTerminalPayload> {
+        if schema != ClosureSchemaId::new(7) {
+            return None;
+        }
+        match content_hash {
+            0x1122_3344_5566_7788 => {
+                OpticalTerminalPayload::new([0.2, 0.2, 0.2], [0.7, 0.7, 0.7]).ok()
+            }
+            0x99aa_bbcc_ddee_ff00 => {
+                OpticalTerminalPayload::new([0.1, 0.1, 0.1], [0.8, 0.8, 0.8]).ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn optical_node_index(program: &OpticalProgram, id: OpticalNodeId) -> u32 {
+        program
+            .nodes()
+            .iter()
+            .position(|node| node.id == id)
+            .unwrap() as u32
     }
 
     #[test]
@@ -1179,7 +1567,7 @@ mod tests {
                 0,
                 0,
                 0,
-                0,
+                u32::MAX,
             ]]
         );
         assert_eq!(
@@ -1253,9 +1641,213 @@ mod tests {
                 EXECUTION_MASK_DYNAMIC_CHANNEL,
                 0,
                 1,
-                0
+                u32::MAX
             ]
         );
+    }
+
+    #[test]
+    fn optical_binding_requires_an_exact_admitted_program() {
+        let source = ShadingPlan::single_builtin(BuiltinProgram::Unlit);
+        let optical = optical_program_fixture();
+        let different = optical_program_fixture_with_weight(0.75);
+        let mut tables = MaterialExecutionTables::builtin();
+        let optical_index = tables
+            .register_optical_program_with_resolver(optical.clone(), &optical_resolver)
+            .unwrap();
+        let base = tables
+            .binding_for_plan(&source)
+            .expect("builtin source has a no-optical binding");
+        let optical_plan = tables
+            .register_plan_with_optical_program(
+                source.clone(),
+                base.response_program_index,
+                None,
+                ExecutionFamily::SplitResponse,
+                ChannelMask::default(),
+                Some(optical_index),
+            )
+            .unwrap();
+
+        let binding = tables
+            .binding_for_plan_and_optical_program(&source, Some(&optical))
+            .expect("matching optical program has a binding");
+        assert_eq!(binding.shading_plan_index, optical_plan);
+        assert!(tables
+            .binding_for_plan_and_optical_program(&source, Some(&different))
+            .is_none());
+        assert!(tables
+            .binding_for_plan_and_optical_program(&source, None)
+            .is_some());
+    }
+
+    #[test]
+    fn gpu_optical_rows_encode_program_identity_nodes_and_plan_binding() {
+        let optical = optical_program_fixture();
+        let mut tables = MaterialExecutionTables::new();
+        let optical_index = tables
+            .register_optical_program_with_resolver(optical.clone(), &optical_resolver)
+            .unwrap();
+
+        let program_rows = tables.gpu_optical_program_rows();
+        assert_eq!(program_rows.len(), 1);
+        let root_index = optical_node_index(&optical, optical.root());
+        let hash = optical.hash().get();
+        assert_eq!(
+            program_rows[0],
+            [
+                0,
+                optical.nodes().len() as u32,
+                root_index,
+                hash as u32,
+                (hash >> 32) as u32,
+                optical.cost().instruction_cost as u32,
+                optical.cost().depth as u32,
+                0,
+            ]
+        );
+
+        let node_rows = tables.gpu_optical_node_rows().unwrap();
+        assert_eq!(node_rows.len(), optical.nodes().len());
+        for node in &optical.nodes()[..] {
+            let index = optical_node_index(&optical, node.id) as usize;
+            assert_eq!(node_rows[index][0], optical_opcode(&node.op));
+        }
+
+        let scalar_index = optical
+            .nodes()
+            .iter()
+            .position(|node| matches!(node.op, OpticalOp::ScalarConstant { .. }))
+            .unwrap();
+        assert_eq!(node_rows[scalar_index][5], 0.25f32.to_bits());
+
+        let surface_index = optical
+            .nodes()
+            .iter()
+            .position(|node| {
+                matches!(
+                    node.op,
+                    OpticalOp::SurfaceClosure {
+                        content_hash: 0x1122_3344_5566_7788,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert_eq!(node_rows[surface_index][5], 0x5566_7788);
+        assert_eq!(node_rows[surface_index][6], 0x1122_3344);
+        assert_eq!(node_rows[surface_index][11], 7);
+
+        let mix_index = optical
+            .nodes()
+            .iter()
+            .position(|node| matches!(node.op, OpticalOp::Mix { .. }))
+            .unwrap();
+        let OpticalOp::Mix { a, b, weight } = &optical.nodes()[mix_index].op else {
+            unreachable!();
+        };
+        assert_eq!(
+            &node_rows[mix_index][1..4],
+            &[
+                optical_node_index(&optical, *a),
+                optical_node_index(&optical, *b),
+                optical_node_index(&optical, *weight),
+            ]
+        );
+
+        let entry = compiled();
+        let packages = ready_packages(&entry);
+        let package = tables.register_package(&entry, &packages).unwrap();
+        let response = tables
+            .register_program(
+                ProgramRef::Builtin(BuiltinProgram::Lit),
+                &entry,
+                package,
+                ModuleId(7),
+                PermutationSpace::try_new([2]).unwrap(),
+            )
+            .unwrap();
+        let plan = tables
+            .register_plan_with_optical_program(
+                ShadingPlan::single_builtin(BuiltinProgram::Lit),
+                response,
+                None,
+                ExecutionFamily::FusedBuiltin,
+                ChannelMask::default(),
+                Some(optical_index),
+            )
+            .unwrap();
+        assert_eq!(
+            tables.gpu_plan_rows()[plan.get() as usize][7],
+            optical_index.get()
+        );
+    }
+
+    #[test]
+    fn optical_plan_without_static_source_is_rejected_before_binding() {
+        let source = ShadingPlan::single_builtin(BuiltinProgram::Unlit);
+        let optical = optical_program_fixture();
+        let mut tables = MaterialExecutionTables::builtin();
+        let optical_index = tables.register_optical_program(optical).unwrap();
+        let base = tables
+            .binding_for_plan(&source)
+            .expect("builtin source has a no-optical binding");
+
+        assert_eq!(
+            tables.register_plan_with_optical_program(
+                source,
+                base.response_program_index,
+                None,
+                ExecutionFamily::SplitResponse,
+                ChannelMask::default(),
+                Some(optical_index),
+            ),
+            Err(MaterialExecutionError::MissingOpticalSource(optical_index))
+        );
+        assert!(tables
+            .binding_for_plan_and_optical_program(
+                &ShadingPlan::single_builtin(BuiltinProgram::Unlit),
+                Some(tables.optical_program(optical_index).unwrap())
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn same_execution_generation_links_generated_optical_source() {
+        let optical = optical_program_fixture();
+        let mut tables = MaterialExecutionTables::new();
+        let index = tables
+            .register_optical_program_with_resolver(optical, &optical_resolver)
+            .unwrap();
+        let source = tables.registered_response_wgsl();
+
+        assert!(source.contains("RegisteredOpticalResponse"));
+        assert!(source.contains(&format!("prism_native_optical_p{}", index.get())));
+        assert!(source.contains(&format!("case {}u", index.get())));
+        assert!(tables.optical_response_source(index).is_some());
+        let module = naga::front::wgsl::parse_str(&source).expect("linked optical source parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("linked optical source validates");
+    }
+
+    #[test]
+    fn failed_optical_codegen_does_not_publish_a_partial_table_entry() {
+        let mut tables = MaterialExecutionTables::new();
+        let error = tables
+            .register_optical_program_with_resolver(optical_program_fixture(), &|_, _| None)
+            .expect_err("unresolved terminal must stop optical publication");
+        assert!(matches!(
+            error,
+            MaterialExecutionError::OpticalCodegen(OpticalCodegenError::MissingTerminal { .. })
+        ));
+        assert!(tables.gpu_optical_program_rows().is_empty());
+        assert!(!tables
+            .registered_response_wgsl()
+            .contains("prism_native_optical_p0"));
     }
 
     #[test]

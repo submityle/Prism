@@ -1,5 +1,6 @@
 use crate::{
-    BuiltinProgram, MaterialFeatureFlags, MaterialRenderClass, MaterialValidationError, ShadingPlan,
+    BuiltinProgram, MaterialFeatureFlags, MaterialRenderClass, MaterialValidationError,
+    OpticalBudget, OpticalGraph, OpticalProgram, ShadingPlan,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +81,12 @@ pub struct MaterialGraph {
     /// Explicit lowering intent for registered programs and response composition.
     /// A graph with no override selects Lit or Npr from its live closures.
     pub plan: Option<ShadingPlan>,
+    /// Optional typed optical composition admitted alongside the procedural graph.
+    /// It is kept separate from generic numeric nodes so `Layer`/`Mix` cannot be
+    /// silently treated as parameter interpolation.
+    pub optical_graph: Option<OpticalGraph>,
+    /// Finite admission limits for `optical_graph`.
+    pub optical_budget: OpticalBudget,
 }
 
 /// The lowered, live-pruned material. The closure graph is **preserved** as an
@@ -94,10 +101,19 @@ pub struct NormalizedMaterial {
     pub render_class: MaterialRenderClass,
     pub plan: ShadingPlan,
     pub closure_mask: u32,
+    /// Budget-admitted optical program, when the graph declares one.
+    pub optical_program: Option<OpticalProgram>,
 }
 
 impl MaterialGraph {
     pub fn normalize(&self) -> Result<NormalizedMaterial, MaterialValidationError> {
+        self.normalize_with_optical_budget(self.optical_budget)
+    }
+
+    pub fn normalize_with_optical_budget(
+        &self,
+        optical_budget: OpticalBudget,
+    ) -> Result<NormalizedMaterial, MaterialValidationError> {
         crate::validate_graph(self)?;
         let output = self.output.expect("validated output");
 
@@ -156,6 +172,13 @@ impl MaterialGraph {
             return Err(MaterialValidationError::MissingCustomProgram);
         }
 
+        let optical_program = self
+            .optical_graph
+            .as_ref()
+            .map(|graph| graph.admit(optical_budget))
+            .transpose()
+            .map_err(MaterialValidationError::Optical)?;
+
         Ok(NormalizedMaterial {
             nodes,
             output,
@@ -163,6 +186,7 @@ impl MaterialGraph {
             render_class,
             plan,
             closure_mask,
+            optical_program,
         })
     }
 }

@@ -14,6 +14,7 @@ fn record(
         render_domain: RenderDomain::Surface,
         render_class: MaterialRenderClass::Opaque,
         response_plan: ShadingPlan::default(),
+        optical_program: None,
         features: MaterialFeatureFlags::default(),
         closure_mask: 1,
         surface: GpuSurfaceParameters::default(),
@@ -99,6 +100,7 @@ fn graph_normalization_removes_dead_nodes_and_classifies_npr() {
         ]),
         output: Some(output),
         plan: None,
+        ..Default::default()
     };
     let normalized = graph.normalize().unwrap();
     assert_eq!(normalized.nodes.len(), 2);
@@ -106,6 +108,74 @@ fn graph_normalization_removes_dead_nodes_and_classifies_npr() {
     assert_eq!(
         normalized.plan,
         ShadingPlan::single_builtin(BuiltinProgram::Npr)
+    );
+}
+
+#[test]
+fn graph_normalization_admits_declared_optical_program() {
+    let input = MaterialNodeId(1);
+    let output = MaterialNodeId(2);
+    let optical_root = OpticalNodeId::new(3);
+    let optical = OpticalGraph::new(
+        vec![
+            OpticalNode::new(
+                OpticalNodeId::new(0),
+                OpticalOp::SurfaceClosure {
+                    schema: ClosureSchemaId::new(7),
+                    content_hash: 11,
+                },
+            ),
+            OpticalNode::new(
+                OpticalNodeId::new(1),
+                OpticalOp::SurfaceClosure {
+                    schema: ClosureSchemaId::new(7),
+                    content_hash: 13,
+                },
+            ),
+            OpticalNode::new(
+                OpticalNodeId::new(2),
+                OpticalOp::ScalarConstant { value: 0.25 },
+            ),
+            OpticalNode::new(
+                optical_root,
+                OpticalOp::Mix {
+                    a: OpticalNodeId::new(0),
+                    b: OpticalNodeId::new(1),
+                    weight: OpticalNodeId::new(2),
+                },
+            ),
+        ],
+        optical_root,
+    )
+    .expect("optical graph structure is valid");
+    let graph = MaterialGraph {
+        nodes: BTreeMap::from([
+            (
+                input,
+                MaterialNode::Constant(MaterialValue::Vector([1.0; 4])),
+            ),
+            (
+                output,
+                MaterialNode::Closure {
+                    kind: ClosureKind::Diffuse,
+                    inputs: vec![input],
+                },
+            ),
+        ]),
+        output: Some(output),
+        plan: None,
+        optical_graph: Some(optical),
+        ..Default::default()
+    };
+
+    let normalized = graph.normalize().expect("optical graph is admitted");
+    let program = normalized
+        .optical_program
+        .expect("normalized material carries the admitted program");
+    assert_eq!(program.cost().nodes, 4);
+    assert_eq!(
+        program.nodes().last().map(|node| node.id),
+        Some(optical_root)
     );
 }
 
@@ -146,6 +216,7 @@ fn graph_normalization_accepts_an_arbitrarily_deep_closure_slab() {
         nodes,
         output: Some(last),
         plan: None,
+        ..Default::default()
     };
     let normalized = graph
         .normalize()

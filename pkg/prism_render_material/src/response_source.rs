@@ -8,6 +8,7 @@
 //! are supported. Device compilation of the final linked resolve is still required.
 
 use crate::{CompiledEntry, CompiledEntryError};
+use crate::optical_codegen::{optical_response_function, OPTICAL_RESPONSE_ABI};
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use prism_render_architecture::shader_package::ShaderPackageManifest;
 
@@ -45,6 +46,35 @@ pub struct RegisteredResponseSource {
     bodies: Vec<String>,
 }
 
+/// A statically generated optical response body keyed by its admitted optical
+/// program index.  The body is linked into the same finite shader package as
+/// registered response bodies; it is never interpreted from GPU rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpticalResponseSource {
+    program_index: u32,
+    body: String,
+}
+
+impl OpticalResponseSource {
+    /// Creates a source from an already validated optical codegen result.
+    pub fn new(program_index: u32, body: String) -> Self {
+        Self {
+            program_index,
+            body,
+        }
+    }
+
+    #[must_use]
+    pub const fn program_index(&self) -> u32 {
+        self.program_index
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
 impl RegisteredResponseSource {
     /// Creates one linker source from an already validated registered program.
     /// Callers should obtain `bodies` from `CompiledEntry::response_source`;
@@ -69,6 +99,17 @@ impl RegisteredResponseSource {
 /// fail-closed adapter; no package source can add bindings or globals.
 #[must_use]
 pub fn linked_registered_response_wgsl(sources: &[RegisteredResponseSource]) -> String {
+    linked_registered_response_wgsl_with_optical(sources, &[])
+}
+
+/// Emits the registered response link plus finite static optical functions.
+/// Optical functions are selected by the immutable optical-program index and
+/// have no access to runtime optical instruction rows.
+#[must_use]
+pub fn linked_registered_response_wgsl_with_optical(
+    sources: &[RegisteredResponseSource],
+    optical_sources: &[OpticalResponseSource],
+) -> String {
     let mut output = String::from(RESPONSE_FUNCTION_ABI);
     for source in sources {
         for (variant, body) in source.bodies.iter().enumerate() {
@@ -96,6 +137,37 @@ pub fn linked_registered_response_wgsl(sources: &[RegisteredResponseSource]) -> 
                 ));
         }
         output.push_str("default: { return invalid; }\n} }\n");
+    }
+    output.push_str("default: { return invalid; }\n}\n}\n");
+    output.push_str(&linked_optical_response_wgsl(optical_sources));
+    output
+}
+
+/// Emits the optical link for a response package, including an explicit
+/// invalid dispatcher when no static optical program was published. Keeping
+/// the dispatcher present in both cases lets consumers share one shader ABI:
+/// an optical plan without a linked source fails closed at execution time.
+#[must_use]
+pub fn linked_optical_response_wgsl(optical_sources: &[OpticalResponseSource]) -> String {
+    let mut output = String::from(OPTICAL_RESPONSE_ABI);
+    for source in optical_sources {
+        output.push_str(&optical_response_function(
+            source.program_index,
+            source.body(),
+        ));
+    }
+    output.push_str(
+        "fn prism_native_optical_evaluate(\n    surface: RegisteredSurfaceData,\n    lighting: RegisteredLightingContext,\n    view: RegisteredView,\n    custom: RegisteredCustomData,\n    optical_program_index: u32,\n) -> RegisteredOpticalResponse {\n",
+    );
+    output.push_str(
+        "var invalid: RegisteredOpticalResponse; invalid.reflectance = vec3<f32>(0.0); invalid.transmittance = vec3<f32>(0.0); invalid.coverage = 0.0; invalid.valid = false; switch optical_program_index {\n",
+    );
+    for source in optical_sources {
+        output.push_str(&format!(
+            "case {}u: {{ return prism_native_optical_p{}(surface, lighting, view, custom); }}\n",
+            source.program_index,
+            source.program_index,
+        ));
     }
     output.push_str("default: { return invalid; }\n}\n}\n");
     output

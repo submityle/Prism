@@ -344,7 +344,7 @@ impl OpticalGraphHash {
 
 /// A graph that has passed structural identity checks and can be admitted with
 /// a finite budget.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OpticalGraph {
     nodes: Vec<OpticalNode>,
     root: OpticalNodeId,
@@ -479,7 +479,7 @@ impl OpticalGraph {
 }
 
 /// A validated, budget-admitted optical program.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OpticalProgram {
     nodes: Vec<OpticalNode>,
     root: OpticalNodeId,

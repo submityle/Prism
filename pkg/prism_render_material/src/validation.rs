@@ -1,4 +1,4 @@
-use crate::{MaterialGraph, MaterialNode, MaterialNodeId};
+use crate::{MaterialGraph, MaterialNode, MaterialNodeId, OpticalError};
 use alloc::collections::BTreeSet;
 use core::fmt;
 
@@ -9,6 +9,7 @@ pub enum MaterialValidationError {
     Cycle(MaterialNodeId),
     EmptyClosure(MaterialNodeId),
     MissingCustomProgram,
+    Optical(OpticalError),
 }
 
 impl fmt::Display for MaterialValidationError {
@@ -94,6 +95,7 @@ mod tests {
             nodes: BTreeMap::new(),
             output: Some(output),
             plan: None,
+            ..Default::default()
         };
         assert_eq!(
             validate_graph(&graph),
@@ -108,6 +110,7 @@ mod tests {
             nodes: BTreeMap::from([(output, MaterialNode::Multiply(output, output))]),
             output: Some(output),
             plan: None,
+            ..Default::default()
         };
         assert_eq!(
             validate_graph(&graph),
@@ -123,6 +126,7 @@ mod tests {
             nodes: BTreeMap::from([(a, MaterialNode::Add(b, b)), (b, MaterialNode::Add(a, a))]),
             output: Some(a),
             plan: None,
+            ..Default::default()
         };
         assert!(matches!(
             validate_graph(&graph),
@@ -143,6 +147,7 @@ mod tests {
             )]),
             output: Some(output),
             plan: None,
+            ..Default::default()
         };
         assert_eq!(
             validate_graph(&graph),
@@ -169,6 +174,7 @@ mod tests {
             ]),
             output: Some(output),
             plan: None,
+            ..Default::default()
         };
         assert_eq!(validate_graph(&graph), Ok(()));
     }

@@ -9,10 +9,12 @@ pub mod bake;
 pub mod capability;
 pub mod execution;
 mod handle;
+pub mod instance;
 mod ir;
 mod normal_map;
 mod openpbr;
 pub mod optical;
+pub mod optical_codegen;
 pub mod procedural_vt;
 mod record;
 mod registry;
@@ -79,10 +81,11 @@ pub use bake::{
 pub use execution::{
     ExecutionTable, MaskSourceResolver, MaterialExecutionBinding, MaterialExecutionError,
     MaterialExecutionPackage, MaterialExecutionProgram, MaterialExecutionTables, PackageIndex,
-    PlanIndex, ProgramIndex, ResponseProgramIndex, ShadingPlanIndex,
+    OpticalProgramIndex, PlanIndex, ProgramIndex, ResponseProgramIndex, ShadingPlanIndex,
     EXECUTION_MASK_DYNAMIC_CHANNEL, EXECUTION_MASK_NONE, EXECUTION_MASK_REGION,
     EXECUTION_MASK_TEXTURE, EXECUTION_MASK_UV_CHANNEL, EXECUTION_MASK_VERTEX_ATTRIBUTE,
-    EXECUTION_PLAN_ROW_WORDS, RESPONSE_PROGRAM_KIND_CUSTOM, RESPONSE_PROGRAM_KIND_LIT,
+    EXECUTION_PLAN_ROW_WORDS, OPTICAL_NODE_ROW_WORDS, OPTICAL_PROGRAM_ROW_WORDS,
+    RESPONSE_PROGRAM_KIND_CUSTOM, RESPONSE_PROGRAM_KIND_LIT,
     RESPONSE_PROGRAM_KIND_NPR, RESPONSE_PROGRAM_KIND_UNLIT,
 };
 pub use handle::{MaterialCapacityError, MaterialHandleAllocator, MaterialHandleError};
@@ -111,6 +114,10 @@ pub use optical::{
     MediumPort, NormalPort, OpticalBudget, OpticalCost, OpticalError, OpticalGraph,
     OpticalGraphBuilder, OpticalGraphHash, OpticalNode, OpticalNodeId, OpticalOp, OpticalPortType,
     OpticalProgram, ScalarPort, SurfaceClosurePort, OPTICAL_IR_VERSION,
+};
+pub use optical_codegen::{
+    compile_optical_response_body, optical_response_function, OpticalCodegenError,
+    OpticalTerminalPayload, OpticalTerminalResolver, OPTICAL_RESPONSE_ABI,
 };
 pub use procedural_vt::{
     bake_procedural_vt, ProceduralVtBakeConfig, ProceduralVtBakeError, MAX_PROCEDURAL_VT_BAKE_BYTES,
