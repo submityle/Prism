@@ -53,6 +53,21 @@ completion 仍认证精确 token。默认主帧物理 Metal 用例已观察三�
 通用 GpuImage 上传和生产性能预算不在“零 VT 上传”结论内；详见设计 §17.7.22 与核验
 §8.40.1，不改变完整材质矩阵、GI、作者工具、多域/多后端与性能仍未完成的总裁决。
 
+## 2026-12-03 Native 材质当前边界
+
+共用 Masked/dissolve 覆盖、真实图片 alpha 更新及 sampler-only atlas 复用已取得默认主帧
+证据，见材质核验 §8.40.1–§8.41。GI 已消费真实命中几何与场景解析灯；上文“单位探针光”
+只保留对应旧版本范围，不再表示当前默认生产装配。
+
+Native 现将真实 UV Jacobian 写入既有 Material-A，Material-C 高字节以 bit4 认证新语义，
+composite/Registered/optical 与 VT feedback 消费同一足印。cap1 保留 scalar LOD，cap2–16
+采用有界屏幕轴过滤；放大时单中心采样，颜色过滤在 linear-light RGB 中进行。源码设计见
+材质设计 §17.7.23，实际测试与失败记录见核验 §8.42，不能从源码存在推断验收通过。
+
+完整材质/semantic/响应组合矩阵、GI ray footprint 与穿洞续追踪、透明/阴影/介质传输、
+完整层间传输、独立 PT 整图、作者工具、全域 Native 全帧、多后端/adapter 与 P50/P95/P99
+仍未闭合；历史 SceneRhi/Bevy 结果不计为上述目标完成。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 本篇的“已完成”只指当前 checkout 中有源码和相匹配的 native Prism 证据；契约、CPU 单测、null backend、Bevy/SceneRhi 历史记录不能升级为 native 全帧完成。

@@ -22,8 +22,8 @@ use prism_render_material::directional_parameters::{
     DIRECTIONAL_PARAMETER_TEXTURE_COUNT_WORD, DIRECTIONAL_PARAMETER_VERSION,
 };
 use prism_render_material::{
-    GpuMaterialHeader, GpuMaterialTexture, MaterialVtSourceDescriptor, NO_VIRTUAL_TEXTURE,
-    PORTABLE_TEXTURE_ATLAS,
+    shaders::MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE, GpuMaterialHeader, GpuMaterialTexture,
+    MaterialSamplerPolicy, MaterialVtSourceDescriptor, NO_VIRTUAL_TEXTURE, PORTABLE_TEXTURE_ATLAS,
 };
 
 use super::{
@@ -42,10 +42,11 @@ use crate::{
 
 const MAX_PENDING: usize = 2;
 const RECORD_BYTES: usize = 16;
-const PARAM_BYTES: u64 = 32;
+const PARAM_BYTES: u64 = 48;
 const WORKGROUP: u32 = 64;
 // One pixel/material-row lane reserves two mips with four texels each. These
 // are records within the existing global budget, not eight extra samples.
+// Directional sampling reserves this many records for EACH anisotropic tap.
 const RECORDS_PER_LANE: usize = 8;
 const WORKING_SET_TTL: u64 = 32;
 
@@ -451,11 +452,7 @@ pub(crate) fn capture_feedback<I>(
         status.last_skip = Some("no camera target has a current output submission receipt");
         return;
     }
-    let max_rows = (0..materials.registry().capacity())
-        .filter_map(|index| materials.registry().record_at(index))
-        .map(|record| record.textures.len() as u32)
-        .max()
-        .unwrap_or(0);
+    let (max_rows, tap_budget) = capture_shape(&materials);
     let extents: Vec<_> = views
         .iter()
         .map(|target| {
@@ -463,7 +460,7 @@ pub(crate) fn capture_feedback<I>(
             [viewport.width, viewport.height]
         })
         .collect();
-    let sampling = plan_samples(&extents, max_rows, frame);
+    let sampling = plan_samples_with_tap_budget(&extents, max_rows, frame, tap_budget);
     let records = sampling
         .iter()
         .map(|sample| sample.slots as usize)
@@ -609,16 +606,54 @@ struct Sampling {
     offset: u32,
     slots: u32,
     samples: u32,
-    lanes: u32, // Logical material-row lanes per sampled pixel, each eight records.
+    lanes: u32,      // Logical material-row lanes per sampled pixel.
+    tap_budget: u32, // Each lane reserves eight records per directional tap.
     row_phase: u32,
     sample_phase: u32,
 }
 
+fn capture_shape(materials: &RenderMaterials) -> (u32, u32) {
+    let mut max_rows = 0;
+    let mut tap_budget = 1;
+    for record in (0..materials.registry().capacity())
+        .filter_map(|index| materials.registry().record_at(index))
+    {
+        max_rows = max_rows.max(record.textures.len() as u32);
+        for row in &record.textures {
+            if row.virtual_texture_id < PORTABLE_TEXTURE_ATLAS
+                && row.virtual_texture_width > 0
+                && row.virtual_texture_height > 0
+                && row.virtual_texture_width <= 0x00ff_ffff
+                && row.virtual_texture_height <= 0x00ff_ffff
+                && row.virtual_texture_page_size > 0
+                && row.sampler_policy().is_valid()
+            {
+                tap_budget = tap_budget.max(row.sampler_anisotropy);
+            }
+        }
+    }
+    (max_rows, tap_budget)
+}
+
+#[cfg(test)]
 fn plan_samples(extents: &[[u32; 2]], rows: u32, frame: u64) -> Vec<Sampling> {
-    if extents.is_empty() || rows == 0 {
+    plan_samples_with_tap_budget(extents, rows, frame, 1)
+}
+
+fn plan_samples_with_tap_budget(
+    extents: &[[u32; 2]],
+    rows: u32,
+    frame: u64,
+    tap_budget: u32,
+) -> Vec<Sampling> {
+    if extents.is_empty()
+        || rows == 0
+        || !(1..=MaterialSamplerPolicy::MAX_ANISOTROPY).contains(&tap_budget)
+    {
         return Vec::new();
     }
-    let lane_budget = MAX_NATIVE_VT_FEEDBACK / RECORDS_PER_LANE;
+    let records_per_lane = RECORDS_PER_LANE * tap_budget as usize;
+    let lane_budget = MAX_NATIVE_VT_FEEDBACK / records_per_lane;
     let count = extents.len().min(lane_budget);
     let first = if extents.len() > count {
         (frame % extents.len() as u64) as usize
@@ -636,7 +671,7 @@ fn plan_samples(extents: &[[u32; 2]], rows: u32, frame: u64) -> Vec<Sampling> {
             if samples == 0 {
                 return None;
             }
-            let slots = samples * lanes * RECORDS_PER_LANE as u32;
+            let slots = samples * lanes * records_per_lane as u32;
             // When views rotate, advance a view's row only when that view is
             // sampled. Using frame % rows can permanently starve rows when
             // the view count and row count share a period.
@@ -660,6 +695,7 @@ fn plan_samples(extents: &[[u32; 2]], rows: u32, frame: u64) -> Vec<Sampling> {
                 slots,
                 samples,
                 lanes,
+                tap_budget,
                 row_phase: (visits % u64::from(rows)) as u32,
                 // If rows need multiple captures, finish a complete row sweep
                 // before moving pixels so row/stratum periods cannot alias.
@@ -811,7 +847,10 @@ fn feedback_shader() -> String {
         ),
         ("$RECORDS_PER_LANE", RECORDS_PER_LANE),
     ];
-    let mut source = include_str!("feedback.wgsl").to_owned();
+    // Raster, sampling and demand use the exact same footprint implementation.
+    let mut source = String::from(MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE);
+    source.push('\n');
+    source.push_str(include_str!("feedback.wgsl"));
     for (name, value) in constants {
         source = source.replace(name, &value.to_string());
     }
@@ -825,7 +864,7 @@ fn validate_limits(
 ) -> Result<(), &'static str> {
     let limits = &device.capabilities().limits;
     if limits.max_storage_buffers_per_shader_stage < 4
-        || limits.max_bindings_per_bind_group < 7
+        || limits.max_bindings_per_bind_group < 9
         || limits.max_compute_invocations_per_workgroup < WORKGROUP
         || limits.max_compute_workgroups_per_dimension
             < (MAX_NATIVE_VT_FEEDBACK as u32).div_ceil(WORKGROUP)
@@ -907,6 +946,8 @@ impl<D: RenderDevice> Pipeline<D> {
                     ),
                     buffer(5, rhi::BufferBindingType::Uniform, Some(PARAM_BYTES)),
                     buffer(6, rhi::BufferBindingType::Storage { read_only: true }, None),
+                    texture(7, rhi::TextureSampleType::Float),
+                    texture(8, rhi::TextureSampleType::Uint),
                 ],
             });
         owner.layout = Some(layout);
@@ -960,8 +1001,9 @@ struct BatchKey {
     headers: rhi::BufferId,
     rows: rhi::BufferId,
     parameters: rhi::BufferId,
+    // Full target identity includes A gradients and C certification.
     views: Vec<RenderTarget>,
-    sampling: Vec<(usize, u32, u32, u32, u32)>,
+    sampling: Vec<(usize, u32, u32, u32, u32, u32)>,
 }
 impl BatchKey {
     fn new(
@@ -976,7 +1018,7 @@ impl BatchKey {
             views: views.to_vec(),
             sampling: sampling
                 .iter()
-                .map(|s| (s.view, s.offset, s.slots, s.samples, s.lanes))
+                .map(|s| (s.view, s.offset, s.slots, s.samples, s.lanes, s.tap_budget))
                 .collect(),
         }
     }
@@ -1095,6 +1137,18 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                         batch.snapshot.parameters(),
                         u64::from(batch.snapshot.parameter_capacity_words()) * 4,
                     ),
+                    rhi::BindGroupEntry {
+                        binding: 7,
+                        resource: rhi::BindingResource::TextureView(
+                            target.surface_material_a_view(),
+                        ),
+                    },
+                    rhi::BindGroupEntry {
+                        binding: 8,
+                        resource: rhi::BindingResource::TextureView(
+                            target.surface_material_c_view(),
+                        ),
+                    },
                 ],
             });
             batch.groups.push(group);
@@ -1122,6 +1176,10 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                     sample.slots,
                     sample.row_phase,
                     sample.sample_phase,
+                    sample.tap_budget,
+                    0,
+                    0,
+                    0,
                 ]),
             );
         }
@@ -1204,6 +1262,20 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                 target.surface_data_view(),
                 target.surface_data_format(),
             );
+            let gradients = texture(
+                &mut graph,
+                "native-vt-surface-gradients",
+                target.surface_material_a_texture(),
+                target.surface_material_a_view(),
+                target.surface_material_a_format(),
+            );
+            let certification = texture(
+                &mut graph,
+                "native-vt-surface-gradient-certification",
+                target.surface_material_c_texture(),
+                target.surface_material_c_view(),
+                target.surface_material_c_format(),
+            );
             let uniform = buffer(
                 &mut graph,
                 "native-vt-feedback-params",
@@ -1217,6 +1289,8 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
             graph.add_compute_pass("native-vt-feedback", PassFlags::SIDE_EFFECT, |builder| {
                 builder.sample(id);
                 builder.sample(data);
+                builder.sample(gradients);
+                builder.sample(certification);
                 builder.read_storage_buffer(headers);
                 builder.read_storage_buffer(rows);
                 builder.read_storage_buffer(parameters);

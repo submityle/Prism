@@ -83,6 +83,8 @@ struct SurfaceSampleGeometry {
     flags: u32,
     uv_footprint: f32,
     footprint_valid: u32,
+    uv_gradients: vec4<f32>,
+    gradients_valid: u32,
 }
 
 // Normalizes `value`, falling back to `fallback` for degenerate inputs.

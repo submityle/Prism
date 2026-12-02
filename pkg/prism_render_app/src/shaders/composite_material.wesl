@@ -10,9 +10,9 @@ import prism_render_material::shaders::material_sample::{
     fold_material_texel,
     material_texture_record_is_valid,
     sampled_material_defaults,
-    sample_texture_slot,
+    sample_texture_slot_grad,
     material_folded_parameters,
-    sample_layer_texture,
+    sample_layer_texture_grad,
     material_layer_tangent,
 };
 import prism_render_app::shaders::brdf::{
@@ -88,31 +88,21 @@ fn composite_layer_tangent(normal:vec3<f32>,tangent:vec3<f32>) -> vec3<f32> {
     return material_layer_tangent(normal,tangent);
 }
 
-fn composite_layer_sample(texture_offset:u32, parameters:PrismSurfaceParameters, uv:vec2<f32>, footprint:f32, start:u32, count:u32, total:u32) -> SampledMaterial {
+fn composite_layer_sample(texture_offset:u32, parameters:PrismSurfaceParameters, uv:vec2<f32>, footprint:f32, gradients:vec4<f32>, gradients_valid:u32, start:u32, count:u32, total:u32) -> SampledMaterial {
     var sampled=sampled_material_defaults(parameters);
     sampled.texture_contract_valid=false;
-    if count>32u || start>total || count>total-start {return sampled;}
+    if gradients_valid!=1u || count>32u || start>total || count>total-start {return sampled;}
     let length=arrayLength(&composite_material_textures);
     if texture_offset>length || total>length-texture_offset {return sampled;}
     sampled.texture_contract_valid=true;
     for(var i=0u;i<count;i+=1u) {
         let row=composite_material_textures[texture_offset+start+i];
         if !material_texture_record_is_valid(row) || !(row.semantic<=7u || (row.semantic>=11u && row.semantic<=41u)) {sampled.texture_contract_valid=false;return sampled;}
-        let texel=sample_layer_texture(row,uv,composite_surface_texture_lod(row,footprint));
+        let texel=sample_layer_texture_grad(row,uv,footprint,gradients);
         if !texel.valid {sampled.texture_contract_valid=false;return sampled;}
         sampled=fold_material_texel(row,texel.value,parameters.normal_scale,sampled);
     }
     return sampled;
-}
-
-fn composite_surface_texture_lod(row: PrismMaterialTexture, footprint: f32) -> f32 {
-    let width = max(row.virtual_texture_width, 1u);
-    let height = max(row.virtual_texture_height, 1u);
-    let extent = max(footprint * f32(max(width, height)), 1.0);
-    if (!finite(extent) || extent <= 1.0) {
-        return 0.0;
-    }
-    return log2(extent);
 }
 
 fn composite_sample_material(
@@ -120,6 +110,7 @@ fn composite_sample_material(
     surface: PrismSurfaceParameters,
     uv: vec2<f32>,
     footprint: f32,
+    gradients: vec4<f32>,
 ) -> SampledMaterial {
     var sampled = sampled_material_defaults(surface);
     let rows_len = arrayLength(&composite_material_textures);
@@ -136,10 +127,11 @@ fn composite_sample_material(
             sampled.texture_contract_valid = false;
             break;
         }
-        let texel = sample_texture_slot(
+        let texel = sample_texture_slot_grad(
             row,
             uv,
-            composite_surface_texture_lod(row, footprint),
+            footprint,
+            gradients,
         );
         sampled = fold_material_texel(row, texel, surface.normal_scale, sampled);
     }
@@ -156,6 +148,7 @@ fn composite_sample_mask_value(
     index: u32,
     uv: vec2<f32>,
     footprint: f32,
+    gradients: vec4<f32>,
 ) -> vec2<f32> {
     let row_count = arrayLength(&composite_material_textures);
     if (kind == 1u) {
@@ -168,10 +161,11 @@ fn composite_sample_mask_value(
         if (!material_texture_record_is_valid(row)) {
             return vec2<f32>(0.0, 0.0);
         }
-        let texel = sample_texture_slot(
+        let texel = sample_texture_slot_grad(
             row,
             uv,
-            composite_surface_texture_lod(row, footprint),
+            footprint,
+            gradients,
         );
         if (!finite(texel.x) || texel.x < 0.0 || texel.x > 1.0) {
             return vec2<f32>(0.0, 0.0);
@@ -191,10 +185,11 @@ fn composite_sample_mask_value(
             if (!material_texture_record_is_valid(row)) {
                 return vec2<f32>(0.0, 0.0);
             }
-            let texel = sample_texture_slot(
+            let texel = sample_texture_slot_grad(
                 row,
                 uv,
-                composite_surface_texture_lod(row, footprint),
+                footprint,
+                gradients,
             );
             if (!finite(texel.x) || texel.x < 0.0 || texel.x > 1.0) {
                 return vec2<f32>(0.0, 0.0);

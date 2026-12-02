@@ -61,7 +61,49 @@ fn sample_locations(
     )
 }
 
-fn image_sample_level(image: &Image, mip: u32, uv: [f32; 2], linear: bool) -> [f32; 4] {
+// Image::from_mip_chain retains bytes/format but discards the chain semantic.
+// These fixtures upload encoded RGBA8 UNORM for both color and data, so take
+// the authoritative semantic from the material row rather than guessing from
+// Image::format() or the texel values. Keep this oracle independent of WESL.
+pub(super) fn image_texel_to_linear(semantic: u32, texel: [f32; 4]) -> [f32; 4] {
+    if !matches!(semantic, 0 | 1 | 13 | 20 | 22 | 33 | 38) {
+        return texel;
+    }
+    core::array::from_fn(|lane| {
+        let value = f64::from(texel[lane]);
+        if lane == 3 {
+            texel[lane]
+        } else if value <= 0.04045 {
+            (value / 12.92) as f32
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4) as f32
+        }
+    })
+}
+
+pub(super) fn image_texel_from_linear(semantic: u32, texel: [f32; 4]) -> [f32; 4] {
+    if !matches!(semantic, 0 | 1 | 13 | 20 | 22 | 33 | 38) {
+        return texel;
+    }
+    core::array::from_fn(|lane| {
+        let value = f64::from(texel[lane]);
+        if lane == 3 {
+            texel[lane]
+        } else if value <= 0.0031308 {
+            (value * 12.92) as f32
+        } else {
+            (1.055 * value.powf(1.0 / 2.4) - 0.055) as f32
+        }
+    })
+}
+
+fn image_sample_level(
+    image: &Image,
+    semantic: u32,
+    mip: u32,
+    uv: [f32; 2],
+    linear: bool,
+) -> [f32; 4] {
     let extent = image.mip_extent(mip).unwrap();
     let bytes = image.mip_data(mip).unwrap();
     let sampler = image.sampler();
@@ -83,25 +125,40 @@ fn image_sample_level(image: &Image, mip: u32, uv: [f32; 2], linear: bool) -> [f
     if !linear {
         return fetch(locations[0]);
     }
-    let values: Vec<_> = locations.into_iter().map(fetch).collect();
-    core::array::from_fn(|lane| {
+    let values: Vec<_> = locations
+        .into_iter()
+        .map(|location| image_texel_to_linear(semantic, fetch(location)))
+        .collect();
+    let filtered = core::array::from_fn(|lane| {
         let top = values[0][lane] * (1.0 - weight[0]) + values[1][lane] * weight[0];
         let bottom = values[2][lane] * (1.0 - weight[0]) + values[3][lane] * weight[0];
         top * (1.0 - weight[1]) + bottom * weight[1]
-    })
+    });
+    image_texel_from_linear(semantic, filtered)
 }
 
-pub(super) fn image_sample(image: &Image, footprint: f32, uv: [f32; 2]) -> [f32; 4] {
+pub(super) fn image_sample(image: &Image, semantic: u32, footprint: f32, uv: [f32; 2]) -> [f32; 4] {
     let lod = (footprint * image.extent().width.max(image.extent().height) as f32)
         .max(1.0)
         .log2();
+    image_sample_lod(image, semantic, lod, uv)
+}
+
+fn image_sample_lod(image: &Image, semantic: u32, lod: f32, uv: [f32; 2]) -> [f32; 4] {
     let (fine, coarse, weight, linear) = image_mip_pair(image, lod);
-    let first = image_sample_level(image, fine, uv, linear);
+    let first = image_sample_level(image, semantic, fine, uv, linear);
     let Some(coarse) = coarse else {
         return first;
     };
-    let second = image_sample_level(image, coarse, uv, linear);
-    core::array::from_fn(|lane| first[lane] * (1.0 - weight) + second[lane] * weight)
+    let first = image_texel_to_linear(semantic, first);
+    let second = image_texel_to_linear(
+        semantic,
+        image_sample_level(image, semantic, coarse, uv, linear),
+    );
+    image_texel_from_linear(
+        semantic,
+        core::array::from_fn(|lane| first[lane] * (1.0 - weight) + second[lane] * weight),
+    )
 }
 
 pub(super) fn image_sample_pages(
@@ -114,6 +171,16 @@ pub(super) fn image_sample_pages(
     let lod = (footprint * image.extent().width.max(image.extent().height) as f32)
         .max(1.0)
         .log2();
+    image_sample_pages_lod(image, texture, lod, uv, page_size)
+}
+
+fn image_sample_pages_lod(
+    image: &Image,
+    texture: u32,
+    lod: f32,
+    uv: [f32; 2],
+    page_size: u32,
+) -> BTreeSet<TexturePageKey> {
     let (fine, coarse, _, linear) = image_mip_pair(image, lod);
     let mut pages = BTreeSet::new();
     for mip in core::iter::once(fine).chain(coarse) {
@@ -173,15 +240,26 @@ impl LayeredSurfaceProvider for SamplerProvider<'_> {
         context: &LayeredShadingContext,
     ) -> Option<LayeredTerminal> {
         let uv = core::array::from_fn(|axis| context.uv[axis] * self.scale[axis] + self.bias[axis]);
-        let footprint = context
-            .uv_footprint?
+        // The reference context describes the fixture's untransformed UVs.
+        // Apply the same mesh UV transform to both signed derivatives; a
+        // scalar length cannot recover their direction or rectangular density.
+        let source_gradients = context.uv_footprint?;
+        let gradients =
+            source_gradients.map(|g| core::array::from_fn(|axis| g[axis] * self.scale[axis]));
+        let footprint = source_gradients
             .into_iter()
             .map(|g| {
                 (g[0].powi(2) * self.scale[0].powi(2) + g[1].powi(2) * self.scale[1].powi(2)).sqrt()
             })
             .fold(0.0f32, f32::max);
         sampled_layer_terminal(self.response, schema, hash, context, |row| {
-            Some(image_sample(&self.images[row], footprint, uv))
+            Some(image_sample_grad(
+                &self.images[row],
+                self.response.record.textures[row].semantic,
+                footprint,
+                uv,
+                gradients,
+            ))
         })
     }
     fn parameter_blend(
@@ -194,6 +272,8 @@ impl LayeredSurfaceProvider for SamplerProvider<'_> {
         None
     }
 }
+
+include!("native_bound_layer_anisotropy.rs");
 
 fn update_mesh_uv(app: &mut App, scale: [f32; 2], bias: [f32; 2]) {
     let mesh_id = app
@@ -495,10 +575,11 @@ fn native_main_world_sampler_policies_filter_wrap_and_update_without_recompiling
             assert_eq!(slots, previous, "sampler-only updates preserve image slots");
         }
         prior_slots = Some(slots);
-        gate.take_pipelines();
-        app.update();
-        drain_frame(&app);
         let current = gate.take_pipelines();
+        assert!(
+            !current.is_empty(),
+            "{label}: accepted frame submits pipelines"
+        );
         if let Some(previous) = &pipelines {
             assert_eq!(
                 &current, previous,
@@ -644,6 +725,24 @@ fn native_main_world_sampler_only_updates_reuse_completed_atlas_without_texture_
             min_filter: rhi::FilterMode::Linear,
             mag_filter: rhi::FilterMode::Linear,
             mipmap_filter: rhi::FilterMode::Linear,
+            lod_min_clamp: 0.25,
+            lod_max_clamp: 2.5,
+            ..Default::default()
+        },
+        rhi::SamplerDescriptor {
+            min_filter: rhi::FilterMode::Linear,
+            mag_filter: rhi::FilterMode::Linear,
+            mipmap_filter: rhi::FilterMode::Linear,
+            anisotropy_clamp: 2,
+            ..Default::default()
+        },
+        rhi::SamplerDescriptor {
+            address_mode_u: rhi::AddressMode::MirrorRepeat,
+            address_mode_v: rhi::AddressMode::Repeat,
+            min_filter: rhi::FilterMode::Linear,
+            mag_filter: rhi::FilterMode::Linear,
+            mipmap_filter: rhi::FilterMode::Linear,
+            anisotropy_clamp: 16,
             lod_min_clamp: 0.25,
             lod_max_clamp: 2.5,
             ..Default::default()

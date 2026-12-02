@@ -779,7 +779,7 @@ fn run_directional_layered_response(
             );
             write(
                 target.surface_material_a_texture(),
-                &half_rgba_bytes([0.0; 4]),
+                &half_rgba_bytes([1.0, 0.0, 0.0, -1.0]),
             );
             write(
                 target.surface_material_b_texture(),
@@ -787,7 +787,7 @@ fn run_directional_layered_response(
             );
             write(
                 target.surface_material_c_texture(),
-                &0xff008080u32.to_le_bytes(),
+                &0x13008080u32.to_le_bytes(),
             );
             let mut encoder = CommandEncoder::new();
             encoder.push_compute_pass(None, composite_commands(f.pass));

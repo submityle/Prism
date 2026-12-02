@@ -73,6 +73,12 @@ pub struct SurfaceSampleGeometry {
     /// unknown when `footprint_valid` is zero.
     pub uv_footprint: f32,
     pub footprint_valid: u32,
+    /// Directional UV derivatives, ordered `(ddx.u, ddx.v, ddy.u, ddy.v)`.
+    /// Unknown reconstruction supplies zeros with `gradients_valid == 0`.
+    pub uv_gradients: [f32; 4],
+    /// Zero means unknown; one admits finite derivatives, including zero.
+    /// Other values are invalid context, never an unknown-footprint fallback.
+    pub gradients_valid: u32,
 }
 
 /// Non-fatal conditions recorded alongside a reconstructed sample.
@@ -218,6 +224,8 @@ pub fn reconstruct_surface(
         flags,
         uv_footprint: 0.0,
         footprint_valid: 0,
+        uv_gradients: [0.0; 4],
+        gradients_valid: 0,
     })
 }
 
@@ -336,6 +344,9 @@ mod tests {
         assert_eq!(sample.position, [0.5, 0.25, 0.0]);
         assert_eq!(sample.uv, [0.5, 0.25]);
         assert_eq!(sample.normal, [0.0, 0.0, 1.0]);
+        // Triangle UVs define a tangent basis, not screen/ray derivatives.
+        assert_eq!(sample.uv_gradients, [0.0; 4]);
+        assert_eq!(sample.gradients_valid, 0);
         assert_eq!(size_of::<GpuShadingVertex>(), 64);
         assert_eq!(size_of::<GpuShadingPrimitive>(), 16);
     }

@@ -2346,6 +2346,54 @@ GpuImage prepare 仍可能上传 direct image；本增量只证明所测相同�
 方向性 footprint、完整 ray LOD、coverage 的细页自启动与穿洞续追踪、完整传输/作者工具、
 跨 backend/adapter 和 P50/P95/P99 仍须完成，材质重构整体保持未完成。
 
+#### 17.7.23 Native UV Jacobian 与有界方向性过滤（2026-12-03）
+
+Native Surface encode 在 coverage discard 前计算真实 `dUV/dx`、`dUV/dy`，按实际 RGBA16
+格式量化后供本次光栅采样、deferred composite 和反馈消费。既有 Material-A 平面改存
+`(du/dx,dv/dx,du/dy,dv/dy)`；emissive/metallic 从已经存在的完整 shade-time texture fold
+取值，B/C 的其他紧凑通道继续按原格式消费。没有增加 MRT、全屏分配或 GPU pass，material
+raster 的 32-byte/sample 上限保持。Material-C 高字节新增 bit4，必须连同 surface/texture
+valid 位存在，reserved bits 必须为零；旧 A 平面和旧 C 有效位明确拒绝，不保留兼容读取。
+
+`material_texture_footprint.wesl` 是无资源的共同计算源，材质 WESL 导入它，独立反馈 WGSL
+直接拼接同一源码。cap1 保留既有 scalar LOD 和一次中心采样；cap2–16 使用实际源图尺寸
+把两个屏幕导数转成 texel-space 长度，选择较长轴，以有界 major/minor 比求 LOD，再沿
+原始 UV 方向放置 `ceil(ratio)` 个等权中心对称 taps。有效 major/minor 至少为一个 texel，
+完全放大时只取中心一次，不因小于一个 texel 的轴比放大采样成本。该模型与 CPU `RayDifferential`
+和 `anisotropic_taps` 对拍，是屏幕轴近似；不将它声称为精确椭圆/EWA 积分。每个 tap 分别
+执行作者寻址、LOD clamp、双 mip 和页回退；严格层只在全部 tap 合法时成立。均值限制于
+已验证输入 texel 的凸包，消除非二次幂 tap 数导致 alpha 稍大于 1 的舍入错误，不把非法
+作者 opacity 或无效纹理改成合法材质。
+
+颜色 semantic 的双线性、mip 混合和方向性 tap 平均在 linear-light RGB 中进行；alpha、
+normal、variance 与其他数据通道保持线性数值。公共 texel/fold 边界继续使用显式的编码
+约定，不能把编码 sRGB 的均值再解码冒充光能平均。共用 UNORM atlas 的颜色行不能使用
+编码空间的硬件双线性快路径，必须解码各 texel 后混合；normal/data 行仍可使用页内硬件
+过滤。方向性循环直接累计 linear texel，避免每个 tap 反复编码。该修正的额外解码、编码
+和颜色寻页成本计入实际采样路径，不以“无新附件”推断没有成本。
+
+Native 的 `Rgba8Srgb` source/layout 身份仍保留，但 atlas 物理纹理使用 `Rgba8Unorm` 保存
+原始编码字节，避免硬件 sRGB view 先解码后软件再次解码；同源 normal/data 行也按自己的
+semantic 解释原始字节。直接 bindless sRGB image view 的原始字节/transfer 元数据契约
+尚未闭合，当前物理图像证据不外推到该格式路线。
+
+Registered/optical 的几何函数 ABI 同步加入 `uv_gradients` 与 `gradients_valid`；Native
+传真实数据，CPU adapter 只在 valid1 且有限时构造方向足印，GI 继续显式零/valid0。该函数
+ABI 的源摘要随字段变化失效，材质表 ABI10、48-byte texture row 和 GI buffer ABI3 未变。
+未知 ray footprint 的 scalar 路径仍是明确的近似消费者；完整 ray LOD 和续追踪继续开放。
+
+反馈为既有 A/C 纹理增加两个只读 binding，在消费 A 前先解析 C 的高字节。cap1 的原像素/行采样
+shape 保持；只有存在方向性行时才按最大 cap 为每 lane 预留 `8×cap` 条记录，一次请求
+全部实际 taps 的双 mip/邻 texel 页。全局仍最多 4096 条、两个异步槽、最多 4096-key 同源
+工作集；不新增 tap phase。cap16 至多 32 个逻辑 lane，采样覆盖密度相应降低，32 帧 TTL
+与稀疏/大视图的长期稳定性仍需专门验证，不能把有限 fixture 收敛推广到所有场景。
+
+本增量的性能上界是每材质行至多 16 个逻辑纹理采样，各采样仍承担既有滤波和 resolver
+成本，不能换算成固定 16 次硬件 fetch。feedback uniform 为 48 bytes，多绑定两个已有
+平面；没有新全屏附件，不代表没有额外读取/ALU 成本。默认主帧、共享 kernel、非法数据和
+热更/旧快照的实际证据见核验 §8.42；生产 P50/P95/P99、跨后端/adapter、完整材质矩阵、
+GI 传输和作者工具仍须独立完成，本节不关闭完整 L0–L3。
+
 #### 17.7.24 Masked 粗 mip 细页反馈自启动开发（2026-12-03）
 
 现有最终 GBuffer 反馈无法看到被粗 mip 全部裁掉的 Masked 表面。新增有界、按绘制项

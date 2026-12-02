@@ -683,6 +683,22 @@ pub struct AnalyticLayeredCpuResponse<P> {
     max_lights: usize,
 }
 
+fn geometry_uv_footprint(
+    geometry: &crate::SurfaceSampleGeometry,
+) -> Result<Option<[[f32; 2]; 2]>, LayeredEvaluationError> {
+    if !geometry.uv_gradients.iter().all(|value| value.is_finite()) {
+        return Err(LayeredEvaluationError::InvalidContext);
+    }
+    match geometry.gradients_valid {
+        0 => Ok(None),
+        1 => {
+            let [dxu, dxv, dyu, dyv] = geometry.uv_gradients;
+            Ok(Some([[dxu, dxv], [dyu, dyv]]))
+        }
+        _ => Err(LayeredEvaluationError::InvalidContext),
+    }
+}
+
 impl<P: LayeredSurfaceProvider> AnalyticLayeredCpuResponse<P> {
     pub fn new(
         program: CompiledLayeredResponse,
@@ -729,7 +745,8 @@ impl<P: LayeredSurfaceProvider> crate::CpuResponseEvaluator for AnalyticLayeredC
             geometry_normal: context.geometry.normal,
             position: context.position,
             uv: context.geometry.uv,
-            uv_footprint: None,
+            uv_footprint: geometry_uv_footprint(&context.geometry)
+                .map_err(|_| crate::CpuResponseError::EvaluationFailed)?,
             uv_footprint_area: (context.uv_footprint_area > 0.0)
                 .then_some(context.uv_footprint_area),
         };

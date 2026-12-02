@@ -74,7 +74,7 @@ impl Image {
         format: TextureFormat,
         sampler: SamplerDescriptor,
     ) -> Result<Self, ImageError> {
-        if format != TextureFormat::Rgba8Unorm {
+        if !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb) {
             return Err(ImageError::SizeMismatch {
                 expected: 0,
                 found: format.bytes_per_texel() as usize,

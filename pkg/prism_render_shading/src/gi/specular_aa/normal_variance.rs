@@ -348,6 +348,7 @@ mod tests {
         // shader twin. Resource declarations are deliberately excluded: this
         // is a source/type gate, not a pipeline-layout or device execution gate.
         const SAMPLE: &str = prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE;
+        const TRANSFER: &str = prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE;
         const MATERIAL: &str = prism_render_material::shaders::MATERIAL_SHADER_SOURCE;
         fn declaration<'a>(source: &'a str, prefix: &str) -> &'a str {
             let start = source.find(prefix).unwrap();
@@ -396,7 +397,8 @@ mod tests {
             "fail_closed_sampled_material",
             "fold_material_texel",
         ] {
-            source.push_str(declaration(SAMPLE, &format!("fn {name}(")));
+            let owner = if name.starts_with("srgb_") { TRANSFER } else { SAMPLE };
+            source.push_str(declaration(owner, &format!("fn {name}(")));
             source.push('\n');
         }
         source.push_str(r#"

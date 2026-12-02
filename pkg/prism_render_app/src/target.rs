@@ -51,7 +51,8 @@ pub(crate) const SURFACE_ID_GBUFFER_FORMAT: TextureFormat =
 /// composite. It is kept separate from albedo so the texture-row result and
 /// the surface coordinate contract cannot alias one another.
 pub(crate) const SURFACE_DATA_GBUFFER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
-/// Sampled non-base material channels: emissive RGB and metallic.
+/// Canonical UV Jacobian `(du/dx, dv/dx, du/dy, dv/dy)`, reused by deferred
+/// material sampling and feedback. Material-C authenticates this interpretation.
 pub(crate) const SURFACE_MATERIAL_A_GBUFFER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Sampled non-base material channels: roughness, occlusion, coat, and normal variance.
 pub(crate) const SURFACE_MATERIAL_B_GBUFFER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -60,6 +61,11 @@ pub(crate) const SURFACE_MATERIAL_B_GBUFFER_FORMAT: TextureFormat = TextureForma
 /// pixel cost despite its 4-byte texel size, so the integer word is required
 /// to keep the material raster pass within the baseline 32-byte budget.
 pub(crate) const SURFACE_MATERIAL_C_GBUFFER_FORMAT: TextureFormat = TextureFormat::R32Uint;
+
+/// Material-A contains a valid UV Jacobian rather than a previous GBuffer ABI.
+pub(crate) const SURFACE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID: u32 = 1 << 4;
+/// Current Material-C bits; reserved flags and the unpublished old ABI are rejected.
+pub(crate) const SURFACE_MATERIAL_C_KNOWN_FLAGS: u32 = 0x1f;
 
 /// Bytes per pixel in the post-raster surface identity tuple. The tuple keeps
 /// the complete verified execution metadata needed by the composite without
@@ -1555,6 +1561,8 @@ mod tests {
         assert_eq!(target.normal_format(), GBUFFER_FORMAT);
         assert_eq!(target.albedo_format(), ALBEDO_GBUFFER_FORMAT);
         assert_eq!(target.surface_id_format(), SURFACE_ID_GBUFFER_FORMAT);
+        assert_eq!(SURFACE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID, 16);
+        assert_eq!(SURFACE_MATERIAL_C_KNOWN_FLAGS, 0x1f);
 
         let textures = [
             target.position_x_texture(),

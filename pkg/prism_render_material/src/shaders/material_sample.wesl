@@ -17,9 +17,8 @@
 //! roughness in G, metallic in B; occlusion is linear in R; normal maps are
 //! linear, `[0, 1]`-remapped tangent-space normals.
 //!
-//! Sampling uses `textureSampleLevel(..., 0.0)`: the compute resolve has no
-//! screen-space derivatives, so an explicit LOD is mandatory.  `pow`, `dot` and
-//! `inverseSqrt` are WGSL builtins used directly.
+//! Scalar entry points use an explicit LOD. Gradient entry points walk a shared
+//! directional footprint, sampling each tap through the same VT/direct route.
 
 @publish import prism_render_material::shaders::material::{
     PrismMaterialHeader,
@@ -28,8 +27,20 @@
 };
 import prism_render_material::shaders::material_virtual_texture::{
     MaterialVirtualTextureConfig,
+    material_sampler_border,
+    material_sampler_index,
     material_sampler_is_valid,
-    material_vt_sample_texture,
+    material_sampler_uv,
+    material_texel_from_linear,
+    material_texel_is_srgb,
+    material_texel_to_linear,
+    material_vt_sample_texture_linear,
+    srgb_to_linear,
+};
+import prism_render_material::shaders::material_texture_footprint::{
+    PrismTextureFootprint,
+    prism_texture_footprint,
+    prism_texture_footprint_uv,
 };
 
 @if(MATERIAL_BINDLESS) enable wgpu_binding_array;
@@ -219,24 +230,6 @@ struct SampledMaterial {
     thin_film_ior: f32,
 }
 
-// Exact IEC 61966-2-1 sRGB electro-optical transfer function (single channel).
-// Mirrors `srgb_channel_to_linear` on the CPU golden.
-fn srgb_channel_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        return c / 12.92;
-    }
-    return pow((c + 0.055) / 1.055, 2.4);
-}
-
-// Channel-wise sRGB -> linear. Mirrors `srgb_to_linear`.
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        srgb_channel_to_linear(c.x),
-        srgb_channel_to_linear(c.y),
-        srgb_channel_to_linear(c.z),
-    );
-}
-
 // Decodes a `[0, 1]`-remapped tangent-space normal, scaling XY by
 // `normal_scale`, renormalizing, and collapsing a degenerate result to +Z.
 // Mirrors `decode_tangent_normal`.
@@ -406,7 +399,41 @@ fn material_default_texture_texel(semantic: u32) -> vec4<f32> {
 // for the hardware to pick a mip with: the caller passes the level it derived
 // analytically (`prism_texture_lod` below, §7.1). Callers that look up a
 // *data* map rather than a filtered albedo pass `0.0` explicitly.
-fn sample_texture_slot_direct(
+@if(MATERIAL_BINDLESS) fn material_direct_fetch_texel_linear(
+    image: texture_2d<f32>,
+    record: PrismMaterialTexture,
+    coordinate: vec2<i32>,
+    extent: vec2<u32>,
+    mip: u32,
+) -> vec4<f32> {
+    let x = material_sampler_index(coordinate.x, i32(extent.x), record.sampler_flags & 3u);
+    let y = material_sampler_index(coordinate.y, i32(extent.y), (record.sampler_flags >> 2u) & 3u);
+    if x < 0 || y < 0 { return material_sampler_border(record.sampler_flags); }
+    return material_texel_to_linear(record.semantic, textureLoad(image, vec2<i32>(x, y), i32(mip)));
+}
+
+@if(MATERIAL_BINDLESS) fn material_direct_sample_level_linear(
+    image: texture_2d<f32>,
+    record: PrismMaterialTexture,
+    uv: vec2<f32>,
+    mip: u32,
+    linear: bool,
+) -> vec4<f32> {
+    let extent = textureDimensions(image, i32(mip));
+    let position = uv * vec2<f32>(extent);
+    if !linear {
+        return material_direct_fetch_texel_linear(image, record, vec2<i32>(floor(position)), extent, mip);
+    }
+    let low = vec2<i32>(floor(position - vec2<f32>(0.5)));
+    let weight = fract(position - vec2<f32>(0.5));
+    let a = material_direct_fetch_texel_linear(image, record, low, extent, mip);
+    let b = material_direct_fetch_texel_linear(image, record, low + vec2<i32>(1, 0), extent, mip);
+    let c = material_direct_fetch_texel_linear(image, record, low + vec2<i32>(0, 1), extent, mip);
+    let d = material_direct_fetch_texel_linear(image, record, low + vec2<i32>(1), extent, mip);
+    return mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y);
+}
+
+fn sample_texture_slot_direct_linear(
     record: PrismMaterialTexture,
     uv: vec2<f32>,
     lod: f32,
@@ -415,6 +442,28 @@ fn sample_texture_slot_direct(
         return material_default_texture_texel(record.semantic);
     }
     @if(MATERIAL_BINDLESS) {
+        // Color heaps use the same encoded-texel convention as the atlas.
+        // Decode individual texels before both bilinear and mip interpolation;
+        // hardware filtering remains available for normal/data rows.
+        if material_texel_is_srgb(record.semantic) {
+            if !material_texture_gradient_uv_valid(uv)
+                || (bitcast<u32>(lod) & 0x7f800000u) == 0x7f800000u {
+                return material_default_texture_texel(record.semantic);
+            }
+            let addressed_uv = vec2<f32>(material_sampler_uv(uv.x, record.sampler_flags & 3u),
+                material_sampler_uv(uv.y, (record.sampler_flags >> 2u) & 3u));
+            let last_mip = textureNumLevels(material_texture_heap[record.index]) - 1u;
+            let sampler_lod = clamp(lod, bitcast<f32>(record.sampler_lod_min), bitcast<f32>(record.sampler_lod_max));
+            let level = clamp(sampler_lod, 0.0, f32(last_mip));
+            let linear = select((record.sampler_flags & 32u) != 0u, (record.sampler_flags & 16u) != 0u, sampler_lod <= 0.0);
+            let mip_linear = (record.sampler_flags & 64u) != 0u;
+            let mip = u32(select(floor(level + 0.5), floor(level), mip_linear));
+            let first = material_direct_sample_level_linear(material_texture_heap[record.index], record, addressed_uv, mip, linear);
+            let fraction = fract(level);
+            if !mip_linear || fraction == 0.0 || mip >= last_mip { return first; }
+            let second = material_direct_sample_level_linear(material_texture_heap[record.index], record, addressed_uv, mip + 1u, linear);
+            return mix(first, second, fraction);
+        }
         return textureSampleLevel(
             material_texture_heap[record.index],
             material_sampler_heap[record.sampler_index],
@@ -463,23 +512,29 @@ struct MaterialLayerTexel {
 // Layer resources are explicit authored inputs. Missing binding/publication
 // cannot silently become a white or flat-normal texel. Resolve VT once and
 // reuse its physical address for sampling; direct heaps retain generation checks.
-fn sample_layer_texture(record: PrismMaterialTexture, uv: vec2<f32>, lod: f32) -> MaterialLayerTexel {
+fn sample_layer_texture_linear(record: PrismMaterialTexture, uv: vec2<f32>, lod: f32) -> MaterialLayerTexel {
     var out: MaterialLayerTexel;
     if !material_texture_record_is_valid(record) { return out; }
     @if(MATERIAL_BINDLESS) {
-        out.value = sample_texture_slot(record, uv, lod);
+        out.value = sample_texture_slot_linear(record, uv, lod);
         out.valid = all(abs(out.value) <= vec4<f32>(3.402823e38));
         return out;
     }
     @if(!MATERIAL_BINDLESS) {
-        let sampled = material_vt_sample_texture(material_vt_atlas, material_vt_sampler, material_vt_config(), record, uv, lod);
+        let sampled = material_vt_sample_texture_linear(material_vt_atlas, material_vt_sampler, material_vt_config(), record, uv, lod);
         out.value = sampled.value;
         out.valid = sampled.valid && all(abs(sampled.value) <= vec4<f32>(3.402823e38));
         return out;
     }
 }
 
-fn sample_texture_slot(
+fn sample_layer_texture(record: PrismMaterialTexture, uv: vec2<f32>, lod: f32) -> MaterialLayerTexel {
+    var out = sample_layer_texture_linear(record, uv, lod);
+    if out.valid { out.value = material_texel_from_linear(record.semantic, out.value); }
+    return out;
+}
+
+fn sample_texture_slot_linear(
     record: PrismMaterialTexture,
     uv: vec2<f32>,
     lod: f32,
@@ -487,14 +542,110 @@ fn sample_texture_slot(
     if !material_texture_record_is_valid(record) {
         return material_default_texture_texel(record.semantic);
     }
-    let sampled = material_vt_sample_texture(material_vt_atlas, material_vt_sampler, material_vt_config(), record, uv, lod);
+    let sampled = material_vt_sample_texture_linear(material_vt_atlas, material_vt_sampler, material_vt_config(), record, uv, lod);
     if sampled.valid { return sampled.value; }
     @if(MATERIAL_BINDLESS) {
-        return sample_texture_slot_direct(record, uv, lod);
+        return sample_texture_slot_direct_linear(record, uv, lod);
     }
     @if(!MATERIAL_BINDLESS) {
         return material_default_texture_texel(record.semantic);
     }
+}
+
+fn sample_texture_slot(record: PrismMaterialTexture, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    return material_texel_from_linear(record.semantic, sample_texture_slot_linear(record, uv, lod));
+}
+
+// A direct bindless row need not carry VT metadata. Query its real image only
+// after checking both heap bounds and generation; zero dimensions must never
+// be substituted with an invented directional footprint.
+fn material_texture_footprint_plan(
+    record: PrismMaterialTexture,
+    scalar_footprint: f32,
+    gradients: vec4<f32>,
+) -> PrismTextureFootprint {
+    var invalid: PrismTextureFootprint;
+    if !material_texture_record_is_valid(record) { return invalid; }
+    var dimensions = vec2<u32>(record.virtual_texture_width, record.virtual_texture_height);
+    @if(MATERIAL_BINDLESS) {
+        if record.virtual_texture_id == 0xffffffffu {
+            dimensions = textureDimensions(material_texture_heap[record.index]);
+        }
+    }
+    return prism_texture_footprint(dimensions, record.sampler_anisotropy, scalar_footprint, gradients);
+}
+
+fn material_texture_gradient_uv_valid(uv: vec2<f32>) -> bool {
+    return all(abs(uv) <= vec2<f32>(1.0e30))
+        && all((bitcast<vec2<u32>>(uv) & vec2<u32>(0x7f800000u)) != vec2<u32>(0x7f800000u));
+}
+
+fn sample_texture_slot_grad(
+    record: PrismMaterialTexture,
+    uv: vec2<f32>,
+    scalar_footprint: f32,
+    gradients: vec4<f32>,
+) -> vec4<f32> {
+    let fallback = material_default_texture_texel(record.semantic);
+    let plan = material_texture_footprint_plan(record, scalar_footprint, gradients);
+    if !plan.valid || !material_texture_gradient_uv_valid(uv) { return fallback; }
+    // Preserve the cap-one arithmetic and single lookup, including rounding.
+    if plan.tap_count == 1u { return sample_texture_slot(record, uv, plan.lod); }
+    var value = vec4<f32>(0.0);
+    var minimum = vec4<f32>(3.402823e38);
+    var maximum = vec4<f32>(-3.402823e38);
+    let weight = 1.0 / f32(plan.tap_count);
+    for (var index = 0u; index < 16u; index = index + 1u) {
+        if index >= plan.tap_count { break; }
+        let tap_uv = prism_texture_footprint_uv(plan, uv, index);
+        if !material_texture_gradient_uv_valid(tap_uv) { return fallback; }
+        let tap = sample_texture_slot_linear(record, tap_uv, plan.lod);
+        if !all(abs(tap) <= vec4<f32>(3.402823e38)) { return fallback; }
+        minimum = min(minimum, tap);
+        maximum = max(maximum, tap);
+        // Weight before summing so large finite texels cannot overflow merely
+        // because the directional plan contains multiple taps.
+        value = value + tap * weight;
+    }
+    // Rounding 1/N for odd N can push an average of alpha=1 above one.
+    // The convex hull of validated texels bounds the true mean; this bounds
+    // arithmetic error without clamping malformed authored data into range.
+    value = clamp(value, minimum, maximum);
+    if !all(abs(value) <= vec4<f32>(3.402823e38)) { return fallback; }
+    return material_texel_from_linear(record.semantic, value);
+}
+
+fn sample_layer_texture_grad(
+    record: PrismMaterialTexture,
+    uv: vec2<f32>,
+    scalar_footprint: f32,
+    gradients: vec4<f32>,
+) -> MaterialLayerTexel {
+    var invalid: MaterialLayerTexel;
+    var out: MaterialLayerTexel;
+    let plan = material_texture_footprint_plan(record, scalar_footprint, gradients);
+    if !plan.valid || !material_texture_gradient_uv_valid(uv) { return out; }
+    if plan.tap_count == 1u { return sample_layer_texture(record, uv, plan.lod); }
+    var minimum = vec4<f32>(3.402823e38);
+    var maximum = vec4<f32>(-3.402823e38);
+    let weight = 1.0 / f32(plan.tap_count);
+    for (var index = 0u; index < 16u; index = index + 1u) {
+        if index >= plan.tap_count { break; }
+        let tap_uv = prism_texture_footprint_uv(plan, uv, index);
+        if !material_texture_gradient_uv_valid(tap_uv) { return invalid; }
+        let tap = sample_layer_texture_linear(record, tap_uv, plan.lod);
+        // An authored layer is indivisible: never accept a partial average
+        // when any addressed page or direct generation is unavailable.
+        if !tap.valid { return invalid; }
+        minimum = min(minimum, tap.value);
+        maximum = max(maximum, tap.value);
+        out.value = out.value + tap.value * weight;
+    }
+    out.value = clamp(out.value, minimum, maximum);
+    if !all(abs(out.value) <= vec4<f32>(3.402823e38)) { return invalid; }
+    out.value = material_texel_from_linear(record.semantic, out.value);
+    out.valid = true;
+    return out;
 }
 
 // Screen-space triangles at or below this area (px²) are treated as degenerate

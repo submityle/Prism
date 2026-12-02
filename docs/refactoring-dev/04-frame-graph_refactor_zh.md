@@ -39,6 +39,15 @@ RHI/queue 追加辅助图，最多 4096 条记录、两个异步槽，下一 Pre
 §8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
 作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
 
+## 2026-12-03 Native 方向性反馈图
+
+方向性采样复用既有 Material-A/C，反馈图显式导入并声明读取这两个真实纹理，cache key
+保留完整 target identity 与 tap quota。每 lane 为全部 taps 的双 mip/邻页预留 `8×cap`
+记录，总量仍不超过4096；uniform 为48 bytes，没有新增全屏附件或专用方向性 GPU pass。
+主帧验收在同一次成功提交上核对真实 active residency、像素和 pipeline journal，不能以
+desired plan 或另一个可能被合法拒绝的帧替代。实跑记录见材质核验 §8.42；全域/完整 pass
+覆盖、多队列、完整生命周期、多设备和 P50/P95/P99 仍未完成。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：`prism_render_graph` 的声明/compile/prepare/execute 以及 native RenderApp 的 graph record/submit/completion 和失败关闭语义有当前源码证据；Metal 非空场景 GBuffer 图合同与固定 composite readback 已通过，composite material group 已满足 Metal storage-buffer 限制。`passes_declared > 0` 只说明图被声明，不能替代真实非空 draw 的像素结果。

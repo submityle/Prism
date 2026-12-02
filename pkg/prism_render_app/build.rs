@@ -22,6 +22,10 @@ fn material_resolver() -> MaterialResolver {
             "../prism_render_material/src/shaders/material_sample.wesl",
         ),
         (
+            "prism_render_material::shaders::material_texture_footprint",
+            "../prism_render_material/src/shaders/material_texture_footprint.wesl",
+        ),
+        (
             "prism_render_material::shaders::material_virtual_texture",
             "../prism_render_material/src/shaders/material_virtual_texture.wesl",
         ),

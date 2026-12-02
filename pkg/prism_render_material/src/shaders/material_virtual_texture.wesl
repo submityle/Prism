@@ -24,6 +24,41 @@ const MATERIAL_VT_MAX_KEY_COORD: u32 = 65535u;
 const MATERIAL_VT_MAX_KEY_LAYER: u32 = 65535u;
 const MATERIAL_VT_NON_VIRTUAL_TEXTURE: u32 = 0xffffffffu;
 
+// Material color rows store encoded sRGB RGB; alpha, normals and data remain
+// linear. All filtering operates in linear light, with encoding only at the
+// public texel boundary consumed by fold_material_texel.
+fn material_texel_is_srgb(semantic: u32) -> bool {
+    return semantic == 0u || semantic == 1u || semantic == 13u
+        || semantic == 20u || semantic == 22u || semantic == 33u || semantic == 38u;
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { return c / 12.92; }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_channel_to_linear(c.x), srgb_channel_to_linear(c.y), srgb_channel_to_linear(c.z));
+}
+
+fn linear_channel_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 { return c * 12.92; }
+    // Keep identity fallback/opaque-white endpoints exact.
+    if c == 1.0 { return 1.0; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn material_texel_to_linear(semantic: u32, texel: vec4<f32>) -> vec4<f32> {
+    if !material_texel_is_srgb(semantic) { return texel; }
+    return vec4<f32>(srgb_to_linear(texel.xyz), texel.w);
+}
+
+fn material_texel_from_linear(semantic: u32, texel: vec4<f32>) -> vec4<f32> {
+    if !material_texel_is_srgb(semantic) { return texel; }
+    return vec4<f32>(linear_channel_to_srgb(texel.x), linear_channel_to_srgb(texel.y),
+        linear_channel_to_srgb(texel.z), texel.w);
+}
+
 // Stable material-VT config ABI. The production consumer binds this exact
 // eight-word record as a 32-byte read-only storage record at group(1), binding(6). Binding(5)
 // is the page-table word buffer, (7) the 2D-array atlas, (8) its filtering
@@ -425,7 +460,7 @@ fn material_vt_record_resolution(
         row.virtual_texture_width, row.virtual_texture_height, uv, f32(mip));
 }
 
-fn material_vt_fetch_texel(
+fn material_vt_fetch_texel_linear(
     atlas: texture_2d_array<f32>,
     config: MaterialVirtualTextureConfig,
     row: PrismMaterialTexture,
@@ -449,13 +484,13 @@ fn material_vt_fetch_texel(
     let address = vec2<i32>(floor(resolution.atlas_uv * vec2<f32>(physical_extent)));
     if any(address < vec2<i32>(0)) || any(address >= vec2<i32>(physical_extent))
         || resolution.atlas_layer >= textureNumLayers(atlas) { return out; }
-    out.value = textureLoad(atlas, address, i32(resolution.atlas_layer), 0);
+    out.value = material_texel_to_linear(row.semantic, textureLoad(atlas, address, i32(resolution.atlas_layer), 0));
     out.valid = true;
     out.resolved_mip = resolution.resolved_mip;
     return out;
 }
 
-fn material_vt_sample_level(
+fn material_vt_sample_level_linear(
     atlas: texture_2d_array<f32>,
     atlas_sampler: sampler,
     config: MaterialVirtualTextureConfig,
@@ -470,25 +505,27 @@ fn material_vt_sample_level(
     let extent = vec2<u32>(material_vt_mip_extent(row.virtual_texture_width, center.resolved_mip),
         material_vt_mip_extent(row.virtual_texture_height, center.resolved_mip));
     if !linear {
-        return material_vt_fetch_texel(atlas, config, row, vec2<i32>(floor(uv * vec2<f32>(extent))), extent, center.resolved_mip);
+        return material_vt_fetch_texel_linear(atlas, config, row, vec2<i32>(floor(uv * vec2<f32>(extent))), extent, center.resolved_mip);
     }
     let position = uv * vec2<f32>(extent) - vec2<f32>(0.5);
     let low = vec2<i32>(floor(position));
     let high = low + vec2<i32>(1);
-    // One hardware bilinear sample is exact inside a single resident page.
+    // Hardware bilinear is exact for linear data inside one resident page.
+    // The shared UNORM atlas cannot decode color rows before hardware mixing.
     // At page/source/wrap boundaries fetch and address individual texels;
     // gutters cannot encode another source's addressing policy or residency.
-    if all(low >= vec2<i32>(0)) && all(high < vec2<i32>(extent))
+    if !material_texel_is_srgb(row.semantic)
+        && all(low >= vec2<i32>(0)) && all(high < vec2<i32>(extent))
         && all(vec2<u32>(low) / config.page_size == vec2<u32>(high) / config.page_size) {
         out.value = material_vt_sample_resolved(atlas, atlas_sampler, center);
         out.valid = true;
         out.resolved_mip = center.resolved_mip;
         return out;
     }
-    let a = material_vt_fetch_texel(atlas, config, row, low, extent, center.resolved_mip);
-    let b = material_vt_fetch_texel(atlas, config, row, vec2<i32>(high.x, low.y), extent, center.resolved_mip);
-    let c = material_vt_fetch_texel(atlas, config, row, vec2<i32>(low.x, high.y), extent, center.resolved_mip);
-    let d = material_vt_fetch_texel(atlas, config, row, high, extent, center.resolved_mip);
+    let a = material_vt_fetch_texel_linear(atlas, config, row, low, extent, center.resolved_mip);
+    let b = material_vt_fetch_texel_linear(atlas, config, row, vec2<i32>(high.x, low.y), extent, center.resolved_mip);
+    let c = material_vt_fetch_texel_linear(atlas, config, row, vec2<i32>(low.x, high.y), extent, center.resolved_mip);
+    let d = material_vt_fetch_texel_linear(atlas, config, row, high, extent, center.resolved_mip);
     if !a.valid || !b.valid || !c.valid || !d.valid { return out; }
     let weight = fract(position);
     out.value = mix(mix(a.value, b.value, weight.x), mix(c.value, d.value, weight.x), weight.y);
@@ -497,7 +534,7 @@ fn material_vt_sample_level(
     return out;
 }
 
-fn material_vt_sample_texture(
+fn material_vt_sample_texture_linear(
     atlas: texture_2d_array<f32>,
     atlas_sampler: sampler,
     config: MaterialVirtualTextureConfig,
@@ -524,16 +561,31 @@ fn material_vt_sample_texture(
     let linear = select((row.sampler_flags & 32u) != 0u, (row.sampler_flags & 16u) != 0u, sampler_lod <= 0.0);
     let mip_linear = (row.sampler_flags & 64u) != 0u;
     let first_mip = u32(select(floor(clamped_lod + 0.5), floor(clamped_lod), mip_linear));
-    let first = material_vt_sample_level(atlas, atlas_sampler, config, row, uv, first_mip, linear);
+    let first = material_vt_sample_level_linear(atlas, atlas_sampler, config, row, uv, first_mip, linear);
     if !first.valid { return out; }
     let fraction = fract(clamped_lod);
     if !mip_linear || fraction == 0.0 || first_mip >= max_mip || first.resolved_mip >= first_mip + 1u {
         return first;
     }
-    let second = material_vt_sample_level(atlas, atlas_sampler, config, row, uv, first_mip + 1u, linear);
+    let second = material_vt_sample_level_linear(atlas, atlas_sampler, config, row, uv, first_mip + 1u, linear);
     if !second.valid { return out; }
     out.value = mix(first.value, second.value, fraction);
     out.valid = true;
     out.resolved_mip = first.resolved_mip;
+    return out;
+}
+
+// Preserve the encoded-texel contract for scalar callers; gradient callers use
+// the linear entry to avoid encoding/decoding every directional tap.
+fn material_vt_sample_texture(
+    atlas: texture_2d_array<f32>,
+    atlas_sampler: sampler,
+    config: MaterialVirtualTextureConfig,
+    row: PrismMaterialTexture,
+    original_uv: vec2<f32>,
+    lod: f32,
+) -> MaterialVirtualTextureSample {
+    var out = material_vt_sample_texture_linear(atlas, atlas_sampler, config, row, original_uv, lod);
+    if out.valid { out.value = material_texel_from_linear(row.semantic, out.value); }
     return out;
 }

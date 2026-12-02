@@ -598,6 +598,7 @@ const COMPOSITE_MATERIAL_C_FLAG_SURFACE_VALID: u32 = 1u;
 const COMPOSITE_MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID: u32 = 2u;
 const COMPOSITE_MATERIAL_C_FLAG_HAS_NORMAL_MAP: u32 = 4u;
 const COMPOSITE_MATERIAL_C_FLAG_HAS_CLEARCOAT_NORMAL: u32 = 8u;
+const COMPOSITE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID: u32 = 16u;
 
 struct CompositeMaterialC {
     coat_normal_oct: vec2<f32>,
@@ -672,6 +673,7 @@ fn composite_mask_value(
     identity: SurfaceIdentity,
     uv: vec2<f32>,
     footprint: f32,
+    gradients: vec4<f32>,
 ) -> CompositeMaskValue {
     if (identity.right_program_index == 0xffffffffu) {
         return CompositeMaskValue(true, 0.0);
@@ -702,6 +704,7 @@ fn composite_mask_value(
         identity.mask_index,
         uv,
         footprint,
+        gradients,
     );
     return CompositeMaskValue(sampled.x > 0.5, sampled.y);
 }
@@ -863,6 +866,8 @@ fn composite_evaluate_program(
     npr_modifiers: vec3<f32>,
     parameters: PrismSurfaceParameters,
     uv: vec2<f32>,
+    footprint: f32,
+    gradients: vec4<f32>,
     alpha: f32,
 ) -> CompositeProgramEvaluation {
     var result = CompositeProgramEvaluation(false, composite_response_zero());
@@ -960,6 +965,8 @@ fn composite_evaluate_program(
             program_id,
             parameters,
             uv,
+            footprint,
+            gradients,
             alpha,
         );
     }
@@ -1141,7 +1148,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let normal_input = normal_sample.xyz;
     let sampled_base_color = textureLoad(albedo_gbuffer, pixel, 0).xyz;
     let surface_data = textureLoad(surface_data_gbuffer, pixel, 0);
-    let sampled_material_a = textureLoad(sampled_material_a_gbuffer, pixel, 0);
+    let uv_gradients = textureLoad(sampled_material_a_gbuffer, pixel, 0);
     let sampled_material_b = textureLoad(sampled_material_b_gbuffer, pixel, 0);
     let sampled_material_c = composite_unpack_material_c(
         textureLoad(sampled_material_c_gbuffer, pixel, 0).x,
@@ -1161,13 +1168,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         !finite(sampled_base_color.z) || !finite(surface_data.x) ||
         !finite(surface_data.y) || !finite(surface_data.z) ||
         !finite(surface_data.w) || surface_data.w <= 0.0 ||
-        !finite(sampled_material_a.x) || !finite(sampled_material_a.y) ||
-        !finite(sampled_material_a.z) || !finite(sampled_material_a.w) ||
+        !finite(uv_gradients.x) || !finite(uv_gradients.y) ||
+        !finite(uv_gradients.z) || !finite(uv_gradients.w) ||
         !finite(sampled_material_b.x) || !finite(sampled_material_b.y) ||
         !finite(sampled_material_b.z) || !finite(sampled_material_b.w) ||
         !finite(sampled_material_c.coat_normal_oct.x) ||
         !finite(sampled_material_c.coat_normal_oct.y) ||
         !finite(sampled_material_c.coat_roughness) ||
+        (sampled_material_c.flags & ~31u) != 0u ||
+        !composite_material_c_has_flag(
+            sampled_material_c,
+            COMPOSITE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID,
+        ) ||
         !composite_material_c_has_flag(
             sampled_material_c,
             COMPOSITE_MATERIAL_C_FLAG_SURFACE_VALID,
@@ -1191,20 +1203,21 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         material.surface,
         surface_data.xy,
         surface_data.w,
+        uv_gradients,
     );
     if (!sampled_material.texture_contract_valid) {
         textureStore(hdr_target, pixel, vec4<f32>(0.0));
         return;
     }
     var surface = composite_surface_sample(material.surface);
-    // The compact producer planes are the authoritative result of the
-    // Surface encode texture fold. Reuse them here while retaining the full
-    // re-fold for fields that do not have a dedicated GBuffer lane.
+    // Keep compact fields at their declared producer precision. Emission and
+    // metallic now come from the complete fold; their former plane carries
+    // the real UV Jacobian used by that same fold and every layer below.
     surface.base_color = sampled_base_color;
     surface.base_weight = sampled_material.base_weight;
     surface.diffuse_roughness = sampled_material.base_diffuse_roughness;
-    surface.emissive = sampled_material_a.xyz * material.surface.emission_luminance;
-    surface.metallic = sampled_material_a.w;
+    surface.emissive = sampled_material.emissive * material.surface.emission_luminance;
+    surface.metallic = sampled_material.metallic;
     surface.perceptual_roughness = sampled_material_b.x;
     surface.specular_weight = sampled_material.specular_weight;
     surface.specular_color = sampled_material.specular_color;
@@ -1264,13 +1277,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // surface, even when the current BRDF permutation does not use glints;
     // invalid UV/footprint data is rejected above instead of replaced.
     surface.glint_cell = surface_data.xy;
-    surface.glint_footprint_area = surface_data.w * surface_data.w;
+    surface.glint_footprint_area = abs(uv_gradients.x * uv_gradients.w - uv_gradients.y * uv_gradients.z);
     let optical_program_index = composite_execution_plans[identity.execution_plan_index].optical_program_index;
     var optical: RegisteredOpticalResponse;
     if (optical_program_index != 0xffffffffu) {
         optical = composite_evaluate_native_optical(
             surface, frame, world_position, identity, optical_program_index,
-            sampled_parameters, surface_data.xy, surface_data.w,
+            sampled_parameters, surface_data.xy, surface_data.w, uv_gradients,
         );
         if (!optical.valid || (optical.directional && identity.right_program_index != 0xffffffffu)) {
             textureStore(hdr_target, pixel, vec4<f32>(0.0));
@@ -1295,6 +1308,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             material.npr_modifiers,
             sampled_parameters,
             surface_data.xy,
+            surface_data.w,
+            uv_gradients,
             normal_sample.a,
         );
         if (!left_evaluation.valid) {
@@ -1309,7 +1324,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 return;
             }
             let header = composite_material_headers[identity.material_index];
-            let mask = composite_mask_value(identity, surface_data.xy, surface_data.w);
+            let mask = composite_mask_value(identity, surface_data.xy, surface_data.w, uv_gradients);
             if (!mask.valid) {
                 textureStore(hdr_target, pixel, vec4<f32>(0.0));
                 return;
@@ -1324,6 +1339,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 material.npr_modifiers,
                 sampled_parameters,
                 surface_data.xy,
+                surface_data.w,
+                uv_gradients,
                 normal_sample.a,
             );
             if (!right_evaluation.valid) {
@@ -1559,6 +1576,8 @@ fn composite_evaluate_native_registered(
     program_id: u32,
     parameters: PrismSurfaceParameters,
     uv: vec2<f32>,
+    footprint: f32,
+    gradients: vec4<f32>,
     alpha: f32,
 ) -> CompositeProgramEvaluation {
     var result = CompositeProgramEvaluation(false, composite_response_zero());
@@ -1581,7 +1600,8 @@ fn composite_evaluate_native_registered(
     let registered_surface = composite_registered_surface(surface);
     let registered_frame = RegisteredFrame(frame.normal, frame.view, frame.tangent, frame.bitangent);
     let registered_geometry = RegisteredGeometry(
-        world_position, frame.normal, frame.tangent, frame.bitangent, uv, 0u, 0.0, 0u,
+        world_position, frame.normal, frame.tangent, frame.bitangent, uv, 0u, footprint, 1u,
+        gradients, 1u,
     );
     let environment = RegisteredEnvironment(
         indirect_diffuse, min(params.counts.y, 1024u),
@@ -1672,7 +1692,7 @@ fn prism_layer_registered_parameters(parameters: PrismSurfaceParameters) -> Regi
 }
 fn prism_layer_sample(parameters:PrismSurfaceParameters, frame:RegisteredFrame, geometry:RegisteredGeometry, custom:RegisteredCustomData, start:u32, count:u32) -> RegisteredLayerSample {
     let total=prism_layer_parameter_word(custom,9u);
-    let sampled=composite_layer_sample(custom.header.texture_offset,parameters,geometry.uv,geometry.uv_footprint,start,count,total);
+    let sampled=composite_layer_sample(custom.header.texture_offset,parameters,geometry.uv,geometry.uv_footprint,geometry.uv_gradients,geometry.gradients_valid,start,count,total);
     let folded=composite_layer_fold(parameters,sampled);
     var n=frame.normal;
     if sampled.has_normal_map {n=normalize_or(frame.tangent*sampled.normal_tangent.x+frame.bitangent*sampled.normal_tangent.y+frame.normal*sampled.normal_tangent.z,frame.normal);}
@@ -1695,6 +1715,7 @@ fn composite_evaluate_native_optical(
     parameters: PrismSurfaceParameters,
     uv: vec2<f32>,
     footprint: f32,
+    gradients: vec4<f32>,
 ) -> RegisteredOpticalResponse {
     var invalid: RegisteredOpticalResponse;
     invalid.reflectance = vec3<f32>(0.0);
@@ -1709,6 +1730,7 @@ fn composite_evaluate_native_optical(
     let registered_frame = RegisteredFrame(frame.normal, frame.view, frame.tangent, frame.bitangent);
     let registered_geometry = RegisteredGeometry(
         world_position, frame.normal, frame.tangent, frame.bitangent, uv, 0u, footprint, 1u,
+        gradients, 1u,
     );
     let environment = RegisteredEnvironment(
         vec3<f32>(0.0), 0u,
@@ -1771,13 +1793,12 @@ fn composite_evaluate_native_optical(
 /// coverage), sRGB albedo `Rgba8UnormSrgb`, surface id `R32Uint`, and HDR
 /// output `Rgba16Float`. SurfaceData is an additional `Rgba16Float` plane
 /// carrying UV, footprint, and tangent orientation. Two more `Rgba16Float`
-/// planes carry sampled emissive/metallic and roughness/occlusion/coat/
-/// normal-variance channels; C is a packed `R32Uint` word carrying
-/// oct-encoded coat normal, coat roughness, and four response flags. The
+/// planes carry the UV Jacobian and roughness/occlusion/coat/normal-variance
+/// channels; C is a packed `R32Uint` word carrying oct-encoded coat normal,
+/// coat roughness, and five validity/normal-map flags. The
 /// normal plane carries the sampled base normal in world space, while albedo
 /// carries sampled base RGB plus linear alpha; together these planes carry
-/// every field in the current `SampledMaterial` contract without adding an
-/// MRT attachment.
+/// the complete shade-time texture fold without adding an MRT attachment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LightingCompositeTarget {
     pub position_x_view: TextureViewId,
@@ -3077,8 +3098,9 @@ mod composite_contract_tests {
             "@group(1) @binding(12)",
             "let sampled_material = composite_sample_material(",
             "surface.base_color = sampled_base_color",
-            "surface.emissive = sampled_material_a.xyz * material.surface.emission_luminance",
-            "surface.metallic = sampled_material_a.w",
+            "surface.emissive = sampled_material.emissive * material.surface.emission_luminance",
+            "surface.metallic = sampled_material.metallic",
+            "let uv_gradients = textureLoad(sampled_material_a_gbuffer, pixel, 0)",
             "surface.perceptual_roughness = sampled_material_b.x",
             "surface.ambient_occlusion = sampled_material_b.y",
             "surface.clearcoat = sampled_material_b.z",
@@ -3089,6 +3111,7 @@ mod composite_contract_tests {
             "surface.iridescence = sampled_material.thin_film_weight",
             "composite_material_c_has_flag",
             "COMPOSITE_MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID",
+            "COMPOSITE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID",
             "COMPOSITE_MATERIAL_C_FLAG_HAS_CLEARCOAT_NORMAL",
             "composite_unpack_material_c",
         ] {
@@ -3866,7 +3889,7 @@ mod gbuffer_gpu_contract_tests {
                 0.0,
             ]),
         );
-        write(target.surface_material_c_texture(), &0xff008080_u32.to_le_bytes());
+        write(target.surface_material_c_texture(), &0x13008080_u32.to_le_bytes());
 
         let lit = canonical_principled_reference([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0; 3]);
         let npr = canonical_stylized_reference([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0; 3]);
@@ -4056,7 +4079,7 @@ return RegisteredResponse(
         );
         write(
             target.surface_material_c_texture(),
-            &0xff008080_u32.to_le_bytes(),
+            &0x13008080_u32.to_le_bytes(),
         );
 
         let mut encoder = CommandEncoder::new();
@@ -4204,6 +4227,42 @@ return RegisteredResponse(
     }
 
     #[test]
+    fn physical_gpu_composite_rejects_legacy_or_reserved_gradient_metadata() {
+        let Some(f) = fixture() else { return; };
+        let queue = f.runtime.queue();
+        let target = f.target;
+        let write = |texture, bytes: &[u8]| queue.write_texture(
+            rhi::TextureWrite { texture, mip_level: 0, origin: [0; 3], size: Extent3d::new_2d(1, 1) },
+            bytes,
+            rhi::ImageDataLayout { offset: 0, bytes_per_row: Some(bytes.len() as u32), rows_per_image: Some(1) },
+        );
+        write(target.normal_texture(), &half_rgba_bytes([0.0, 1.0, 0.0, 1.0]));
+        write(target.albedo_texture(), &[255; 4]);
+        write(target.surface_id_texture(), &1u32.to_le_bytes());
+        write(target.surface_data_texture(), &half_rgba_bytes([0.0, 0.0, 0.0, 1.0]));
+        write(target.surface_material_a_texture(), &half_rgba_bytes([1.0, 0.0, 0.0, -1.0]));
+        write(target.surface_material_b_texture(), &half_rgba_bytes([0.3, 1.0, 0.0, 0.0]));
+        for flags in [19u32, 3, 19 | 32, 255, 19] {
+            write(target.surface_material_c_texture(), &((flags << 24) | 0x008080).to_le_bytes());
+            let mut encoder = CommandEncoder::new();
+            encoder.push_compute_pass(None, composite_commands(f.pass));
+            queue.submit(&[encoder.finish()]);
+            assert!(queue.wait_idle());
+            let hdr = queue.read_texture_rgba16f(target.texture(), WIDTH, HEIGHT).unwrap();
+            let response = queue.read_buffer(f.pass.response_output, f.pass.response_output_size_bytes).unwrap();
+            let words = bytemuck::cast_slice::<u8, f32>(&response);
+            if flags == 19 {
+                assert!(hdr[0][..3].iter().any(|&value| value > 0.0));
+                assert_eq!(hdr[0][3], 1.0);
+                assert_eq!(words[15], 1.0);
+            } else {
+                assert_eq!(hdr[0], [0.0; 4], "invalid gradient metadata {flags:#x}");
+                assert_eq!(&words[..16], &[0.0; 16], "invalid metadata must clear response");
+            }
+        }
+    }
+
+    #[test]
     fn physical_gpu_non_neutral_sampled_material_matches_cpu_golden() {
         let Some(f) = fixture() else {
             return;
@@ -4211,12 +4270,19 @@ return RegisteredResponse(
         let queue = f.runtime.queue();
         let target = f.target;
 
-        // These are deliberately non-neutral across all three sampled planes.
-        // A/B are written as the actual RGBA16F attachment payloads and C is
-        // the actual R32Uint oct-normal/roughness/validity packing.
-        let sampled_a = half_rgba_values([0.23, 0.61, 0.37, 0.65]);
+        // A carries a real Jacobian. B/C still carry non-neutral sampled
+        // channels, while metallic now comes from the shade-time word heap.
+        let sampled_a = half_rgba_values([0.25, 0.0, 0.0, -0.125]);
         let sampled_b = half_rgba_values([0.58, 0.82, 0.72, 0.18]);
-        let sampled_c = [160_u8, 192, 96, 255];
+        let sampled_c = [160_u8, 192, 96, 31];
+        let authored = GpuSurfaceParameters {
+            base_metalness: 0.65,
+            ..GpuSurfaceParameters::default()
+        };
+        let (header, mut heap) = canonical_surface([1.0; 4], 1.0);
+        let packed = SurfaceParameterBlock::from_full(&authored, LobeMask::EMISSION).pack();
+        heap[header.parameter_offset as usize..].copy_from_slice(&packed);
+        queue.write_buffer(f.parameters, 0, cast_slice(&heap));
         let albedo = [128_u8, 96, 64, 255];
         let write = |texture, bytes: &[u8]| {
             queue.write_texture(
@@ -4287,7 +4353,7 @@ return RegisteredResponse(
         let sampled_albedo = albedo.map(srgb8_to_linear);
         let mut surface = surface_sample_from_parameters(&GpuSurfaceParameters::default());
         surface.base_color = sampled_albedo[..3].try_into().unwrap();
-        surface.metallic = sampled_a[3];
+        surface.metallic = authored.base_metalness;
         surface.perceptual_roughness = sampled_b[0];
         surface.ambient_occlusion = sampled_b[1];
         surface.clearcoat = sampled_b[2];
@@ -4323,7 +4389,7 @@ return RegisteredResponse(
                 .into_iter()
                 .zip(neutral)
                 .any(|(sampled, neutral)| (sampled - neutral).abs() > 0.01),
-            "non-neutral sampled A/B/C payload must change the golden response"
+            "non-neutral shade-time material and sampled B/C must change the golden response"
         );
         for channel in 0..3 {
             assert!(
@@ -4417,12 +4483,7 @@ return RegisteredResponse(
         );
         write(
             target.surface_material_a_texture(),
-            &half_rgba_bytes([
-                parameters.emission_color[0],
-                parameters.emission_color[1],
-                parameters.emission_color[2],
-                parameters.base_metalness,
-            ]),
+            &half_rgba_bytes([1.0, 0.0, 0.0, -1.0]),
         );
         write(
             target.surface_material_b_texture(),
@@ -4437,7 +4498,7 @@ return RegisteredResponse(
         let material_c = 127_u32
             | (127_u32 << 8)
             | (coat_roughness << 16)
-            | (3_u32 << 24);
+            | (19_u32 << 24);
         write(
             target.surface_material_c_texture(),
             &material_c.to_le_bytes(),
@@ -4472,10 +4533,8 @@ return RegisteredResponse(
         // Keep the independent CPU BRDF and the original error thresholds.
         let mut sampled_surface = surface_sample_from_parameters(&parameters);
         sampled_surface.base_color = core::array::from_fn(|c| srgb8_to_linear(srgb8(parameters.base_color[c])));
-        let a = half_rgba_values([parameters.emission_color[0], parameters.emission_color[1],
-            parameters.emission_color[2], parameters.base_metalness]);
-        sampled_surface.emissive = core::array::from_fn(|c| a[c] * parameters.emission_luminance);
-        sampled_surface.metallic = a[3];
+        sampled_surface.emissive = core::array::from_fn(|c| parameters.emission_color[c] * parameters.emission_luminance);
+        sampled_surface.metallic = parameters.base_metalness;
         let b = half_rgba_values([parameters.specular_roughness, parameters.ambient_occlusion, parameters.coat_weight, 0.0]);
         sampled_surface.perceptual_roughness = b[0];
         sampled_surface.ambient_occlusion = b[1];
@@ -5095,12 +5154,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                         assert!((f32::from_bits(sample[4 + channel]) - expected).abs() <= 0.0005);
                     }
                     assert_eq!(sample[7], surface_id, "canonical header row identity");
-                    // The neutral OpenPBR emission color is white; its zero
-                    // luminance keeps the default material non-emissive.
-                    for channel in 12..15 {
-                        assert_eq!(f32::from_bits(sample[channel]), 1.0);
+                    let expected_gradients = half_rgba_values([
+                        2.0 / WIDTH as f32, 0.0, 0.0, -2.0 / HEIGHT as f32,
+                    ]);
+                    for (channel, expected) in expected_gradients.into_iter().enumerate() {
+                        assert_eq!(f32::from_bits(sample[12 + channel]), expected,
+                            "actual UV derivative {channel} at {x},{y}");
                     }
-                    assert_eq!(f32::from_bits(sample[15]), 0.0, "sampled metallic");
                     // RGBA16Float stores the authored roughness with half-float
                     // quantization; validate the format error, not f32 identity.
                     assert!(
@@ -5119,7 +5179,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     assert_eq!((packed_c >> 16) & 0xff, 0, "sampled clearcoat roughness");
                     // The default surface is valid and its texture contract is
                     // valid; no authored base/coat normal maps are present.
-                    assert_eq!((packed_c >> 24) & 0xff, 3, "sampled material C validity");
+                    assert_eq!((packed_c >> 24) & 0xff, 19, "sampled material C validity");
                     assert_eq!(sample[21], 0);
                     assert_eq!(sample[22], 0);
                     assert_eq!(sample[23], 0);
@@ -5617,7 +5677,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             );
             upload(
                 target.surface_material_c_texture(),
-                &0xff008080_u32.to_le_bytes(),
+                &0x13008080_u32.to_le_bytes(),
             );
         }
         let mut identity = CommandEncoder::new();

@@ -39,6 +39,15 @@ GI 分层 fixture **7/7**，仍维持 response 0.003/HDR 0.004 门限。完整 s
 §8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
 作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
 
+## 2026-12-03 当前响应采样与覆盖
+
+共用覆盖已用于 Native Masked/dissolve 与 GI 命中拒绝，局部验收见核验 §8.41；GI 默认
+生产装配已消费场景解析灯，旧“单位探针”记录不代表当前模式。Native composite、Registered
+及 optical layer 共用真实 UV Jacobian 的方向性采样，颜色双线性/mip/tap 混合在 linear-light
+RGB 中进行。cap1 与 cap2–16 的设计、实际主帧及组件证据见 §17.7.23 / 核验 §8.42。
+这不关闭 GI 空洞后续追踪、ray footprint、area/IBL、透明/阴影/介质、完整响应/层栈组合、
+独立 PT 整图、作者工具、跨设备和性能预算。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native response/composition 的 `ShadingPlan`、MaskBlend identity、output contract、lobe-budget ABI 和 composite pipeline 有源码/契约证据；非空场景 GBuffer 及 GBuffer → composite Metal readback 已通过。2026-11-12 严格 Metal 复验了固定单材质 `Unlit` 和 `Lit` 原生垂直切片：真实 mesh/material 经 identity、GBuffer、对应 response、composite 写入 HDR，其中 Lit 与 CPU lighting oracle 对拍；同日 lifecycle 用例确认 execution-table 冷启动和 resize completion admission fail-closed。composite group-2 绑定同代 canonical headers/parameters、texture rows、VT page/config 与 atlas/sampler，Surface encode 解析的纹理/VT 结果通过 GBuffer material planes 进入 composite，并受 Metal storage-buffer 限制约束。

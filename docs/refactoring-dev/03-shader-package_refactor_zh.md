@@ -40,6 +40,13 @@ source-backed VT 不再提前返回默认值。该修正不替代完整 sampler 
 §8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
 作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
 
+## 2026-12-03 足印共享源码与缓存身份
+
+Native 材质采样和反馈共用无资源 `material_texture_footprint.wesl`，所有相关 WESL resolver
+与 embedded source 注册同一模块。RegisteredGeometry 的梯度字段进入函数 ABI 源摘要；
+数值 UV/作者 sampler 不进入材质程序拓扑。实际成功提交帧的 pipeline IDs、旧纹理行快照和
+热更恢复证据见材质核验 §8.42。该项不签发完整 driver binary、第二后端/adapter 或帧预算。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native package identity、permutation/descriptor 校验、PSO/cache key、queue/lifecycle 契约以及 Rust/WESL ABI 检查已有源码和局部测试证据；Metal 非空场景 surface encode/GBuffer、固定 Unlit composite readback 和固定单材质 Lit response/composite parity 均已通过，composite ABI 已收敛到 Metal 可用的 storage-buffer 预算。它们证明身份和局部 command path 的约束，不证明整个 shader package 已产生正确画面。

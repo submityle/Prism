@@ -153,7 +153,7 @@ fn native_main_world_nonlayered_vt_samples_authored_color() {
                     .unwrap();
                 let sampled = fold_material_texel(
                     0,
-                    sample_image_mip(&image, mip, uv),
+                    sample_image_mip(&image, 0, mip, uv),
                     response.record.surface.normal_scale,
                     sampled_material_defaults(&MaterialModulationParams {
                         base_color: response.record.surface.base_color,
@@ -250,7 +250,12 @@ impl LayeredSurfaceProvider for ResidentMipProvider<'_> {
                         .set(self.shifted_address_errors.get() + 1);
                 }
             }
-            Some(sample_image_mip(image, mip, context.uv))
+            Some(sample_image_mip(
+                image,
+                self.response.record.textures[row].semantic,
+                mip,
+                context.uv,
+            ))
         })
     }
 

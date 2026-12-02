@@ -662,6 +662,40 @@ fn upload_plan_writes_only_through_the_supplied_real_texture_id() {
 }
 
 #[test]
+fn srgb_mip_image_preserves_encoded_bytes_and_format() {
+    let chain = ImageMipChain::generate(
+        2,
+        2,
+        &[
+            0, 32, 64, 128, 255, 192, 160, 255, 64, 96, 128, 255, 224, 240, 255, 0,
+        ],
+        MipGenerationSettings {
+            semantic: TextureSemantic::ColorSrgb,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let image = Image::from_mip_chain(
+        &chain,
+        TextureFormat::Rgba8UnormSrgb,
+        SamplerDescriptor::default(),
+    )
+    .unwrap();
+    assert_eq!(image.format(), TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(image.mip_level_count(), chain.levels().len() as u32);
+    for (level, source) in chain.levels().iter().enumerate() {
+        assert_eq!(image.mip_data(level as u32).unwrap(), source.rgba8());
+    }
+    for format in [
+        TextureFormat::R8Unorm,
+        TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgba16Float,
+    ] {
+        assert!(Image::from_mip_chain(&chain, format, SamplerDescriptor::default()).is_err());
+    }
+}
+
+#[test]
 fn upload_plan_writes_each_mip_with_its_own_extent_and_padding() {
     let rgba8 = (0..(3 * 5 * 4))
         .map(|value| value as u8)

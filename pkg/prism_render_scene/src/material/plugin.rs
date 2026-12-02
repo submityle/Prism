@@ -47,6 +47,11 @@ fn register_material_shader_assets(app: &mut App) {
         prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_BYTES,
     );
     embedded.insert_asset(
+        source_root.join("material_texture_footprint.wesl"),
+        Path::new("prism_render_material/shaders/material_texture_footprint.wesl"),
+        prism_render_material::shaders::MATERIAL_TEXTURE_FOOTPRINT_SHADER_BYTES,
+    );
+    embedded.insert_asset(
         source_root.join("material_coverage.wesl"),
         Path::new("prism_render_material/shaders/material_coverage.wesl"),
         prism_render_material::shaders::MATERIAL_COVERAGE_SHADER_BYTES,

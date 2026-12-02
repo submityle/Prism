@@ -93,6 +93,10 @@ pub fn compile(source: &str, root: &str, bindless: bool) -> String {
             prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE,
         ),
         (
+            "material_texture_footprint",
+            prism_render_material::shaders::MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE,
+        ),
+        (
             "material_virtual_texture",
             prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
         ),

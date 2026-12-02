@@ -518,7 +518,10 @@ fn texture_format(format: MaterialVtFormat) -> Result<TextureFormat, NativeVtErr
         MaterialVtFormat::R8Unorm => TextureFormat::R8Unorm,
         MaterialVtFormat::Rg8Unorm => TextureFormat::Rg8Unorm,
         MaterialVtFormat::Rgba8Unorm => TextureFormat::Rgba8Unorm,
-        MaterialVtFormat::Rgba8Srgb => TextureFormat::Rgba8UnormSrgb,
+        // Keep encoded source bytes in a raw atlas. Material semantics perform
+        // the transfer before filtering, including data rows sharing a source;
+        // an sRGB view would decode first and make that transfer happen twice.
+        MaterialVtFormat::Rgba8Srgb => TextureFormat::Rgba8Unorm,
         MaterialVtFormat::Rgba16Float => TextureFormat::Rgba16Float,
         MaterialVtFormat::Rgba32Float => return Err(NativeVtError::UnsupportedFormat),
     })

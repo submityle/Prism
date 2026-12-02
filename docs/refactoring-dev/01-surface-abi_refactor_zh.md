@@ -41,6 +41,15 @@ LOD，逐实际 floor mip 重算坐标并删除旧 shift-only helper。严格 Me
 §8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
 作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
 
+## 2026-12-03 Native 足印 ABI
+
+既有 RGBA16F Material-A 改存 `(du/dx,dv/dx,du/dy,dv/dy)`，emissive/metallic 从完整
+shade-time fold 取值；C 高字节新增 bit4，要求 surface/texture/gradient 位齐全且拒绝
+reserved bits 和旧平面语义。光栅与 deferred 消费相同 binary16 精度，不增加 MRT。
+RegisteredGeometry/CPU geometry 增加梯度和独立有效位，GI 未知足印显式零/valid0。
+材质表 ABI10、48-byte 纹理行和 GI buffer ABI3 保持；函数 ABI 源摘要随字段更新。
+设计与实跑范围见材质 §17.7.23、核验 §8.42；完整 ray footprint、全矩阵与多设备仍开放。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已完成的范围**：`surface.toml` → Rust/WESL codegen、Surface mirror、header dense execution binding、lobe/slot/word 校验和 native lobe-budget 32-byte uniform ABI 有当前源码与定向契约证据。当前 Native composite 的 group 2 已接入同代 canonical headers/parameters、texture rows、VT page/config/atlas/sampler；bindless 变体还接入 direct texture/sampler arrays 与 generation table。Surface encode 仍写 compact sampled planes，composite 在 shade time 重新 fold 完整 `SampledMaterial`，避免字段截断；这有 CPU/source contract 证据，但不等于完整主帧 GPU parity。

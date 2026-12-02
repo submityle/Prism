@@ -130,6 +130,10 @@ fn resolver() -> Resolver {
             prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE,
         ),
         (
+            "prism_render_material::shaders::material_texture_footprint",
+            prism_render_material::shaders::MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE,
+        ),
+        (
             "prism_render_material::shaders::material_virtual_texture",
             prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
         ),

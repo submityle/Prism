@@ -865,7 +865,11 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
         SurfaceReconstructionFlags, SurfaceSampleGeometry,
     };
     use prism_render_material::{MaterialExecutionTables, ProgramId, ShadingPlan};
-    struct CheckedProvider(Provider);
+    struct CheckedProvider {
+        inner: Provider,
+        expected: core::cell::Cell<Option<[[f32; 2]; 2]>>,
+        calls: core::cell::Cell<usize>,
+    }
     impl LayeredSurfaceProvider for CheckedProvider {
         fn terminal(
             &self,
@@ -875,8 +879,9 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
         ) -> Option<LayeredTerminal> {
             assert_eq!(c.uv, [0.25, 0.75]);
             assert_eq!(c.uv_footprint_area, Some(0.01));
-            assert_eq!(c.uv_footprint, None);
-            self.0.terminal(s, h, c)
+            assert_eq!(c.uv_footprint, self.expected.get());
+            self.calls.set(self.calls.get() + 1);
+            self.inner.terminal(s, h, c)
         }
         fn parameter_blend(
             &self,
@@ -892,7 +897,11 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
     let bottom = terminal(SurfaceSample::default(), [0.0; 3]);
     let adapter = AnalyticLayeredCpuResponse::new(
         program,
-        CheckedProvider(provider(clear(), bottom)),
+        CheckedProvider {
+            inner: provider(clear(), bottom),
+            expected: core::cell::Cell::new(None),
+            calls: core::cell::Cell::new(0),
+        },
         ShadingQuality::High.budget(),
         4,
     );
@@ -912,6 +921,8 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
         flags: SurfaceReconstructionFlags::default(),
         uv_footprint: 0.1,
         footprint_valid: 1,
+        uv_gradients: [0.0; 4],
+        gradients_valid: 0,
     };
     let ctx = CpuResponseContext {
         program_id: ProgramId(42),
@@ -932,6 +943,84 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
         adapter.evaluate(ctx).unwrap().direct,
         evaluate_principled_direct_channels(bottom.surface, context().frame, light()).direct,
     );
+    assert_eq!(adapter.provider.calls.get(), 2);
+    // Preserve signed, skewed derivatives and their ordering independently of
+    // scalar footprint validity. Known zero is also distinct from unknown.
+    for gradients in [[0.03, -0.02, 0.004, 0.01], [0.0; 4]] {
+        adapter.provider.expected.set(Some([
+            [gradients[0], gradients[1]],
+            [gradients[2], gradients[3]],
+        ]));
+        let directional = CpuResponseContext {
+            geometry: SurfaceSampleGeometry {
+                uv_gradients: gradients,
+                gradients_valid: 1,
+                footprint_valid: 0,
+                ..geometry
+            },
+            ..ctx
+        };
+        near(
+            adapter.evaluate(directional).unwrap().direct,
+            evaluate_principled_direct_channels(bottom.surface, context().frame, light()).direct,
+        );
+    }
+    assert_eq!(adapter.provider.calls.get(), 6);
+    // Invalid flags or any non-finite component fail before providers can
+    // sample a terminal, even when the derivative-valid flag is unknown.
+    for invalid_flag in [2, u32::MAX] {
+        let invalid_geometry = SurfaceSampleGeometry {
+            gradients_valid: invalid_flag,
+            ..geometry
+        };
+        assert_eq!(
+            geometry_uv_footprint(&invalid_geometry),
+            Err(LayeredEvaluationError::InvalidContext)
+        );
+        assert_eq!(
+            adapter.evaluate(CpuResponseContext {
+                geometry: invalid_geometry,
+                ..ctx
+            }),
+            Err(crate::CpuResponseError::EvaluationFailed)
+        );
+    }
+    for gradients_valid in [0, 1] {
+        for lane in 0..4 {
+            for invalid_value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut invalid_geometry = SurfaceSampleGeometry {
+                    gradients_valid,
+                    ..geometry
+                };
+                invalid_geometry.uv_gradients[lane] = invalid_value;
+                assert_eq!(
+                    geometry_uv_footprint(&invalid_geometry),
+                    Err(LayeredEvaluationError::InvalidContext)
+                );
+                assert_eq!(
+                    adapter.evaluate(CpuResponseContext {
+                        geometry: invalid_geometry,
+                        ..ctx
+                    }),
+                    Err(crate::CpuResponseError::EvaluationFailed)
+                );
+            }
+        }
+    }
+    assert_eq!(adapter.provider.calls.get(), 6);
+    // A failed evaluation cannot poison a later valid unknown context.
+    adapter.provider.expected.set(None);
+    assert!(adapter
+        .evaluate(CpuResponseContext {
+            geometry: SurfaceSampleGeometry {
+                uv_gradients: [0.03, -0.02, 0.004, 0.01],
+                gradients_valid: 0,
+                ..geometry
+            },
+            ..ctx
+        })
+        .is_ok());
+    assert_eq!(adapter.provider.calls.get(), 8);
     let invalid = CpuResponseContext {
         lighting: LightingEnvironment {
             ambient: [0.1; 3],

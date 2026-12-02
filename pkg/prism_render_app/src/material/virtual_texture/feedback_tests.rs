@@ -493,6 +493,122 @@ fn row_rotation_survives_u32_frame_rollover_without_resetting() {
 }
 
 #[test]
+fn directional_budget_preserves_default_shape_and_reserves_all_taps() {
+    for budget in [0, 17, u32::MAX] {
+        assert!(plan_samples_with_tap_budget(&[[32, 32]], 6, 7, budget).is_empty());
+    }
+    for budget in 1..=16 {
+        assert!(plan_samples_with_tap_budget(&[], 6, 0, budget).is_empty());
+        assert!(plan_samples_with_tap_budget(&[[1, 1]], 0, 0, budget).is_empty());
+        assert!(plan_samples_with_tap_budget(&[[0, 0]], 6, 0, budget).is_empty());
+        for rows in [1, 6, 513, u32::MAX] {
+            let extents = [[32, 32], [16, 12], [8, 8]];
+            let plan = plan_samples_with_tap_budget(&extents, rows, 7, budget);
+            let mut offset = 0;
+            for sample in plan {
+                assert_eq!(sample.offset, offset);
+                assert_eq!(sample.tap_budget, budget);
+                assert_eq!(sample.slots, sample.samples * sample.lanes * 8 * budget);
+                offset += sample.slots;
+            }
+            assert!(offset as usize <= MAX_NATIVE_VT_FEEDBACK);
+        }
+    }
+    let scalar = plan_samples_with_tap_budget(&[[32, 32]], 6, 7, 1)[0];
+    assert_eq!((scalar.samples, scalar.lanes, scalar.slots), (85, 6, 4080));
+    assert_eq!((scalar.row_phase, scalar.sample_phase), (1, 7));
+    let directional = plan_samples_with_tap_budget(&[[32, 32]], 6, 7, 16)[0];
+    assert_eq!(
+        (directional.samples, directional.lanes, directional.slots),
+        (5, 6, 3840)
+    );
+    assert_eq!((directional.row_phase, directional.sample_phase), (1, 7));
+}
+
+#[test]
+fn directional_budget_rotates_rows_views_and_pixels_without_a_tap_phase() {
+    let count = MAX_NATIVE_VT_FEEDBACK / (RECORDS_PER_LANE * 16);
+    let extents = vec![[2, 1]; count * 2];
+    let rows = extents.len() as u32;
+    let mut seen = vec![BTreeSet::new(); extents.len()];
+    for frame in 0..extents.len() as u64 * 4 {
+        let plan = plan_samples_with_tap_budget(&extents, rows, frame, 16);
+        assert_eq!(
+            plan.iter().map(|s| s.slots as usize).sum::<usize>(),
+            MAX_NATIVE_VT_FEEDBACK
+        );
+        for sample in plan {
+            assert_eq!(
+                (sample.samples, sample.lanes, sample.tap_budget),
+                (1, 1, 16)
+            );
+            let pixel = pixel_index(0, 2, 1, sample.sample_phase);
+            seen[sample.view].insert((sample.row_phase, pixel));
+        }
+    }
+    assert!(
+        seen.iter().all(|pairs| pairs.len() == rows as usize * 2),
+        "every selected pixel/row records all directional taps together"
+    );
+}
+
+#[test]
+fn capture_budget_uses_only_live_valid_virtual_rows_and_all_layer_rows() {
+    let mut materials = RenderMaterials::new(4);
+    assert_eq!(capture_shape(&materials), (0, 1));
+    let handle = materials.registry_mut().allocate().unwrap();
+    let mut record = prism_render_material::fallback_material_record(handle, 1);
+    let mut row = feedback_row(0x70, 0.0, 32.0);
+    row.sampler_anisotropy = 16;
+    row.virtual_texture_id = NO_VIRTUAL_TEXTURE;
+    record.textures = vec![row];
+    materials.publish(record.clone()).unwrap();
+    assert_eq!(
+        capture_shape(&materials),
+        (1, 1),
+        "direct rows need no VT tap quota"
+    );
+    for (id, width, height, page) in [
+        (PORTABLE_TEXTURE_ATLAS, 32, 32, 4),
+        (7, 0, 32, 4),
+        (7, 32, 0, 4),
+        (7, 32, 32, 0),
+        (7, 0x0100_0000, 32, 4),
+        (7, 32, 0x0100_0000, 4),
+    ] {
+        record.revision += 1;
+        record.textures[0].virtual_texture_id = id;
+        record.textures[0].virtual_texture_width = width;
+        record.textures[0].virtual_texture_height = height;
+        record.textures[0].virtual_texture_page_size = page;
+        materials.publish(record.clone()).unwrap();
+        assert_eq!(capture_shape(&materials), (1, 1));
+    }
+    record.revision += 1;
+    let mut scalar = feedback_row(0, 0.0, 32.0);
+    scalar.sampler_anisotropy = 1;
+    record.textures = vec![scalar, scalar, feedback_row(0x70, 0.0, 32.0)];
+    record.textures[2].sampler_anisotropy = 16;
+    materials.publish(record.clone()).unwrap();
+    assert_eq!(capture_shape(&materials), (3, 16));
+    record.revision += 1;
+    record.textures[2].sampler_anisotropy = 0;
+    assert!(
+        materials.publish(record).is_err(),
+        "invalid policy cannot inflate the budget"
+    );
+    assert_eq!(capture_shape(&materials), (3, 16));
+    materials
+        .registry_mut()
+        .retire(
+            handle,
+            prism_render_architecture::gpu_scene::GpuCompletionValue(1),
+        )
+        .unwrap();
+    assert_eq!(capture_shape(&materials), (0, 1));
+}
+
+#[test]
 fn generated_shader_constants_follow_canonical_material_schema() {
     let source = feedback_shader();
     assert!(!source.contains('$'));
@@ -552,6 +668,7 @@ fn generated_shader_constants_follow_canonical_material_schema() {
     }
     assert_eq!(size_of::<GpuMaterialHeader>() % 4, 0);
     assert_eq!(size_of::<GpuMaterialTexture>(), 12 * size_of::<u32>());
+    assert_eq!(PARAM_BYTES, 12 * size_of::<u32>() as u64);
     assert_eq!(source.matches("var<storage,").count(), 4);
     assert_eq!(
         shader_word_constant("OPTICAL_TEXTURE_COUNT_WORD"),
@@ -565,7 +682,8 @@ fn generated_shader_constants_follow_canonical_material_schema() {
         shader_word_constant("HEADER_OPTICAL_SIZE"),
         offset_of!(GpuMaterialHeader, optical_parameter_size) / 4
     );
-    assert_eq!(source.matches("texture_2d<").count(), 2);
+    assert_eq!(source.matches("texture_2d<").count(), 4);
+    assert!(source.starts_with(MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE));
 }
 
 /// Read using the generated shader schema, rather than known numeric offsets.
@@ -683,7 +801,8 @@ impl ShaderFixture {
             MaterialParameterBuffers::new_owned(device.clone(), 4, 8, 8, rhi::BufferUsages::NONE);
         let target = RenderTarget::new(&*device, rhi::Extent3d::new_2d(1, 1));
         let snapshot = buffers.snapshot().unwrap();
-        let sampling = plan_samples(&[[1, 1]], 1, 0);
+        // One bounded output accommodates every policy exercised by this fixture.
+        let sampling = plan_samples_with_tap_budget(&[[1, 1]], 1, 0, 16);
         let key = BatchKey::new(&snapshot, &[target], &sampling);
         let pipeline = Arc::new(Pipeline::new(device.clone(), 0));
         let batch = Arc::new(Batch::new(
@@ -692,7 +811,7 @@ impl ShaderFixture {
             key,
             &[target],
             &sampling,
-            RECORDS_PER_LANE,
+            sampling[0].slots as usize,
         ));
         Some(Self {
             device,
@@ -712,6 +831,35 @@ impl ShaderFixture {
         material: u32,
         row: GpuMaterialTexture,
         data: [f32; 4],
+    ) -> Vec<[u32; 4]> {
+        self.sample_material_gradients(
+            material,
+            row,
+            data,
+            [data[3], 0.0, 0.0, data[3]],
+            row.sampler_anisotropy.clamp(1, 16),
+        )
+    }
+
+    fn sample_material_gradients(
+        &self,
+        material: u32,
+        row: GpuMaterialTexture,
+        data: [f32; 4],
+        gradients: [f32; 4],
+        tap_budget: u32,
+    ) -> Vec<[u32; 4]> {
+        self.sample_material_metadata(material, row, data, gradients, tap_budget, 0x13)
+    }
+
+    fn sample_material_metadata(
+        &self,
+        material: u32,
+        row: GpuMaterialTexture,
+        data: [f32; 4],
+        gradients: [f32; 4],
+        tap_budget: u32,
+        certification: u32,
     ) -> Vec<[u32; 4]> {
         use prism_render_architecture::particle::half_float_f16::f32_to_f16_bits;
         let snapshot = self.buffers.snapshot().unwrap();
@@ -744,11 +892,25 @@ impl ShaderFixture {
         };
         write(self.target.surface_id_texture(), &material.to_le_bytes(), 4);
         write(
+            self.target.surface_material_c_texture(),
+            &((certification << 24) | 0x0040_a080).to_le_bytes(),
+            4,
+        );
+        write(
             self.target.surface_data_texture(),
             bytemuck::cast_slice(&data.map(f32_to_f16_bits)),
             8,
         );
-        let sampling = plan_samples(&[[1, 1]], 1, 0);
+        write(
+            self.target.surface_material_a_texture(),
+            bytemuck::cast_slice(&gradients.map(f32_to_f16_bits)),
+            8,
+        );
+        let mut sampling = plan_samples_with_tap_budget(&[[1, 1]], 1, 0, tap_budget.clamp(1, 16));
+        // Invalid uniform budgets still dispatch and overwrite their entire
+        // allocated range, proving fail-closed behavior on the physical GPU.
+        sampling[0].tap_budget = tap_budget;
+        let records = sampling[0].slots as usize;
         self.batch
             .write_uniforms(&[self.target], &sampling, &self.queue);
         let recorded = self
@@ -763,7 +925,7 @@ impl ShaderFixture {
                 &[rhi::BufferReadbackRange {
                     buffer: self.batch.output.unwrap(),
                     offset: 0,
-                    size: (RECORDS_PER_LANE * RECORD_BYTES) as u64,
+                    size: (records * RECORD_BYTES) as u64,
                 }],
                 (MAX_NATIVE_VT_FEEDBACK * RECORD_BYTES) as u64,
             )
@@ -775,7 +937,7 @@ impl ShaderFixture {
             .unwrap()
             .expect("GPU ticket completed after wait");
         assert_eq!(ranges.len(), 1);
-        assert_eq!(ranges[0].len(), RECORDS_PER_LANE * RECORD_BYTES);
+        assert_eq!(ranges[0].len(), records * RECORD_BYTES);
         let records = ranges[0]
             .chunks_exact(RECORD_BYTES)
             .map(|record| {
@@ -1111,13 +1273,18 @@ fn gpu_feedback_policy_validation_matches_cpu_and_overwrites_all_eight_slots() {
         // Seed real requests first, so rejection cannot pass with stale slots.
         assert_eq!(fixture.sample(valid, center).as_slice(), four);
         let row = valid.with_sampler_policy(policy);
-        let expected = if !policy.is_valid() {
+        let first_tap = if !policy.is_valid() {
             EMPTY_LANE
         } else if policy.flags & 0x10 != 0 {
             four
         } else {
             expected_lane(&[(0, 0, 4, 4)])
         };
+        let mut expected = first_tap.to_vec();
+        expected.resize(
+            RECORDS_PER_LANE * policy.anisotropy.clamp(1, 16) as usize,
+            [NO_VIRTUAL_TEXTURE, 0, 0, 0],
+        );
         assert_eq!(
             fixture.sample(row, center).as_slice(),
             expected,
@@ -1134,6 +1301,260 @@ fn gpu_feedback_policy_validation_matches_cpu_and_overwrites_all_eight_slots() {
     ] {
         assert_eq!(fixture.sample(valid, data).as_slice(), EMPTY_LANE);
     }
+}
+
+#[test]
+fn gpu_feedback_rejects_invalid_gradients_and_budgets_without_stale_taps() {
+    let Some(fixture) = ShaderFixture::new() else {
+        return;
+    };
+    let center = [0.5, 0.5, 0.0, 1.0 / 32.0];
+    let valid_gradients = [0.5, 0.0, 0.0, 1.0 / 32.0];
+    let mut bad_gradients = vec![[0.0; 4]];
+    for axis in 0..4 {
+        for value in [
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0e10,
+        ] {
+            let mut gradients = valid_gradients;
+            gradients[axis] = value;
+            bad_gradients.push(gradients);
+        }
+    }
+    for cap in [1, 16] {
+        let mut row = feedback_row(0x70, 0.0, 32.0);
+        row.sampler_anisotropy = cap;
+        let empty = vec![[NO_VIRTUAL_TEXTURE, 0, 0, 0]; cap as usize * RECORDS_PER_LANE];
+        for &gradients in &bad_gradients {
+            let seed = fixture.sample_material_gradients(0, row, center, valid_gradients, cap);
+            assert!(seed.iter().any(|r| r[0] == 7));
+            assert_eq!(
+                fixture.sample_material_gradients(0, row, center, gradients, cap),
+                empty,
+                "cap={cap}, gradients={gradients:?}"
+            );
+        }
+        assert_eq!(
+            fixture.sample_material_gradients(0, row, [0.0; 4], valid_gradients, cap),
+            empty,
+            "cleared footprint rejects even valid gradients and material zero"
+        );
+    }
+    let mut row = feedback_row(0x70, 0.0, 32.0);
+    row.sampler_anisotropy = 16;
+    for budget in [0, 1, 15, 17, u32::MAX] {
+        let empty =
+            vec![[NO_VIRTUAL_TEXTURE, 0, 0, 0]; budget.clamp(1, 16) as usize * RECORDS_PER_LANE];
+        assert_eq!(
+            fixture.sample_material_gradients(0, row, center, valid_gradients, budget),
+            empty,
+            "an insufficient or invalid budget must never publish a partial tap set"
+        );
+    }
+    // Cap one must preserve scalar LOD even when the true footprint is long.
+    row.sampler_anisotropy = 1;
+    assert_eq!(
+        fixture.sample_material_gradients(0, row, center, valid_gradients, 1),
+        expected_lane(&[(0, 0, 3, 3), (1, 0, 4, 3), (2, 0, 3, 4), (3, 0, 4, 4)])
+    );
+    // Directional sampling uses actual gradients, not the conservative scalar.
+    row.sampler_anisotropy = 16;
+    let mut expected =
+        expected_lane(&[(0, 0, 3, 3), (1, 0, 4, 3), (2, 0, 3, 4), (3, 0, 4, 4)]).to_vec();
+    expected.resize(16 * RECORDS_PER_LANE, [NO_VIRTUAL_TEXTURE, 0, 0, 0]);
+    assert_eq!(
+        fixture.sample_material_gradients(
+            0,
+            row,
+            [0.5, 0.5, 0.0, 0.5],
+            [1.0 / 32.0, 0.0, 0.0, 1.0 / 32.0],
+            16
+        ),
+        expected
+    );
+}
+
+#[test]
+fn gpu_feedback_requires_new_gradient_metadata_and_rejects_reserved_flags() {
+    let Some(fixture) = ShaderFixture::new() else {
+        return;
+    };
+    let data = [0.5, 0.5, 0.0, 1.0 / 32.0];
+    // Also a plausible legacy emissive/metallic value: only C certifies A.
+    let gradients = [0.5, 0.0, 0.0, 1.0 / 32.0];
+    for cap in [1, 16] {
+        let mut row = feedback_row(0x70, 0.0, 32.0);
+        row.sampler_anisotropy = cap;
+        let valid = fixture.sample_material_metadata(0, row, data, gradients, cap, 0x13);
+        assert!(valid.iter().any(|r| r[0] == 7));
+        let mut bad_flags: Vec<u32> = (0..32).filter(|bits| bits & 0x13 != 0x13).collect();
+        bad_flags.extend((5..8).map(|bit| 0x13 | (1 << bit)));
+        bad_flags.push(0xff);
+        for flags in bad_flags {
+            assert_eq!(
+                fixture.sample_material_metadata(0, row, data, gradients, cap, 0x13),
+                valid
+            );
+            assert_eq!(
+                fixture.sample_material_metadata(0, row, data, gradients, cap, flags),
+                vec![[NO_VIRTUAL_TEXTURE, 0, 0, 0]; cap as usize * RECORDS_PER_LANE],
+                "legacy/missing/reserved metadata: cap={cap}, flags={flags:#x}"
+            );
+        }
+        for flags in [0x13, 0x17, 0x1b, 0x1f] {
+            assert_eq!(
+                fixture.sample_material_metadata(0, row, data, gradients, cap, flags),
+                valid,
+                "pre-existing low flag bits remain legal: {flags:#x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_feedback_directional_all_sixteen_taps_request_both_mips_and_neighbor_pages() {
+    let Some(fixture) = ShaderFixture::new() else {
+        return;
+    };
+    let mut row = feedback_row(0x70, 0.0, 32.0);
+    row.virtual_texture_width = 512;
+    row.virtual_texture_height = 128;
+    row.sampler_anisotropy = 16;
+    let gradients = [0.1875, 0.0, 0.0, 1.0 / 128.0];
+    let rd = prism_render_material::RayDifferential::new(
+        [gradients[0], gradients[1]],
+        [gradients[2], gradients[3]],
+    );
+    let aniso = rd.anisotropic_mip(512, 128, 9.0, 16.0);
+    assert!((2.0..3.0).contains(&aniso.lod));
+    assert_eq!(
+        prism_render_material::anisotropic_taps([0.5, 0.5], rd.major_axis_uv(512, 128), &aniso)
+            .len(),
+        16
+    );
+    // Explicit texel bases from these exactly representable RGBA16 gradients.
+    // Eight slots for each tap: four at mip 2 followed by four at mip 3.
+    let base2 = [
+        52, 53, 55, 56, 58, 59, 61, 62, 64, 65, 67, 68, 70, 71, 73, 74,
+    ];
+    let base3 = [
+        25, 26, 27, 28, 28, 29, 30, 31, 31, 32, 33, 34, 34, 35, 36, 37,
+    ];
+    let expected: Vec<_> = base2
+        .into_iter()
+        .zip(base3)
+        .flat_map(|(a, b)| {
+            [
+                [7, 2, a / 4, 3],
+                [7, 2, (a + 1) / 4, 3],
+                [7, 2, a / 4, 4],
+                [7, 2, (a + 1) / 4, 4],
+                [7, 3, b / 4, 1],
+                [7, 3, (b + 1) / 4, 1],
+                [7, 3, b / 4, 2],
+                [7, 3, (b + 1) / 4, 2],
+            ]
+        })
+        .collect();
+    let center = [0.5, 0.5, 0.0, 0.1875];
+    for gradients in [gradients, [0.0, 1.0 / 128.0, 0.1875, 0.0]] {
+        let actual = fixture.sample_material_gradients(0, row, center, gradients, 16);
+        assert_eq!(
+            actual, expected,
+            "screen axis selection must preserve every tap"
+        );
+        let (pages, rejected) = parse_feedback(
+            &[bytes(&actual)],
+            actual.len(),
+            &BTreeMap::from([(7, descriptor(7, 512, 128, 4))]),
+        )
+        .unwrap();
+        assert_eq!(rejected, 0);
+        let expected_pages: BTreeSet<_> = expected.iter().copied().collect();
+        assert_eq!(pages.len(), expected_pages.len());
+    }
+    let reversed: Vec<_> = expected.chunks_exact(8).rev().flatten().copied().collect();
+    assert_eq!(
+        fixture.sample_material_gradients(0, row, center, [-0.1875, 0.0, 0.0, 1.0 / 128.0], 16),
+        reversed
+    );
+    row.virtual_texture_width = 128;
+    row.virtual_texture_height = 512;
+    // Transpose the footprint and the per-mip bilinear lane ordering.
+    let transposed: Vec<_> = expected
+        .chunks_exact(4)
+        .flat_map(|texels| [0, 2, 1, 3].map(|i| [7, texels[i][1], texels[i][3], texels[i][2]]))
+        .collect();
+    assert_eq!(
+        fixture.sample_material_gradients(0, row, center, [0.0, 0.1875, 1.0 / 128.0, 0.0], 16),
+        transposed
+    );
+}
+
+#[test]
+fn gpu_feedback_directional_uses_texel_axis_lengths_and_preserves_diagonal_direction() {
+    let Some(fixture) = ShaderFixture::new() else {
+        return;
+    };
+    let mut row = feedback_row(0x70, 0.0, 32.0);
+    row.virtual_texture_width = 512;
+    row.virtual_texture_height = 32;
+    row.sampler_anisotropy = 16;
+    let mut expected = vec![[NO_VIRTUAL_TEXTURE, 0, 0, 0]; 16 * 8];
+    // U's shorter UV vector is the longer texel-space axis: lengths 16 and 4,
+    // LOD 2, four actual taps, with no requests from the other twelve quotas.
+    for (i, base) in [62, 63, 64, 65].into_iter().enumerate() {
+        expected[i * 8..i * 8 + 4].copy_from_slice(&[
+            [7, 2, base / 4, 0],
+            [7, 2, (base + 1) / 4, 0],
+            [7, 2, base / 4, 1],
+            [7, 2, (base + 1) / 4, 1],
+        ]);
+    }
+    assert_eq!(
+        fixture.sample_material_gradients(
+            2,
+            row,
+            [0.5, 0.5, 0.0, 0.125],
+            [0.03125, 0.0, 0.0, 0.125],
+            16
+        ),
+        expected
+    );
+    row.virtual_texture_width = 128;
+    row.virtual_texture_height = 128;
+    row.sampler_anisotropy = 8;
+    let base1 = [28, 29, 30, 31, 32, 33, 34, 35];
+    let base2 = [13, 14, 14, 15, 15, 16, 16, 17];
+    let expected: Vec<_> = base1
+        .into_iter()
+        .zip(base2)
+        .flat_map(|(a, b)| {
+            [
+                [7, 1, a / 4, a / 4],
+                [7, 1, (a + 1) / 4, a / 4],
+                [7, 1, a / 4, (a + 1) / 4],
+                [7, 1, (a + 1) / 4, (a + 1) / 4],
+                [7, 2, b / 4, b / 4],
+                [7, 2, (b + 1) / 4, b / 4],
+                [7, 2, b / 4, (b + 1) / 4],
+                [7, 2, (b + 1) / 4, (b + 1) / 4],
+            ]
+        })
+        .collect();
+    assert_eq!(
+        fixture.sample_material_gradients(
+            2,
+            row,
+            [0.5, 0.5, 0.0, 0.125],
+            [0.125, 0.125, -0.015625, 0.015625],
+            8
+        ),
+        expected
+    );
 }
 
 fn batch_fixture() -> (
@@ -1180,6 +1601,30 @@ fn cache_key_ignores_row_and_sample_phases_but_tracks_allocations_and_sampling_s
     assert_ne!(
         BatchKey::new(&snapshot, &[target], &a),
         BatchKey::new(&snapshot, &[target], &c)
+    );
+    let mut directional = a.clone();
+    directional[0].tap_budget = 16;
+    assert_ne!(
+        BatchKey::new(&snapshot, &[target], &a),
+        BatchKey::new(&snapshot, &[target], &directional),
+        "tap budget is part of the cached shape even when other fields match"
+    );
+    let key = BatchKey::new(&snapshot, &[target], &a);
+    assert_eq!(
+        key.views[0].surface_material_a_texture(),
+        target.surface_material_a_texture()
+    );
+    assert_eq!(
+        key.views[0].surface_material_a_view(),
+        target.surface_material_a_view()
+    );
+    assert_eq!(
+        key.views[0].surface_material_c_texture(),
+        target.surface_material_c_texture()
+    );
+    assert_eq!(
+        key.views[0].surface_material_c_view(),
+        target.surface_material_c_view()
     );
     let other =
         MaterialParameterBuffers::new_owned(device.clone(), 4, 8, 8, rhi::BufferUsages::NONE);
@@ -1295,6 +1740,8 @@ fn completion_and_graph_leases_pin_batch_and_metadata_after_cache_drop() {
     let queue = DelayedCompletion::default();
     let sampling = plan_samples(&[[8, 8]], 2, 1);
     let graph = batch.graph(&[target], &sampling);
+    assert!(graph.has_imported_texture(target.surface_material_a_texture()));
+    assert!(graph.has_imported_texture(target.surface_material_c_texture()));
     let weak = Arc::downgrade(&batch);
     let original_count = device.live_resource_count();
     retain_through_completion(&queue, batch.clone());

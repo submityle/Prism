@@ -65,6 +65,9 @@ struct RegisteredGeometry {
     flags: u32,
     uv_footprint: f32,
     footprint_valid: u32,
+    // (ddxUV, ddyUV); validity is independent of the scalar footprint.
+    uv_gradients: vec4<f32>,
+    gradients_valid: u32,
 }
 
 struct RegisteredParameters {

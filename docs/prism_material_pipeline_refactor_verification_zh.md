@@ -2479,6 +2479,74 @@ test debug=0、jobs 2；最终结果：
 footprint/LOD、area/IBL、完整层间传输、作者工具、第二 backend 和 P50/P95/P99。不能
 把共用覆盖核心、局部 candidate 清零和这些通过结果写成完整 visibility query 或 L0–L3 完成。
 
+## 8.42 2026-12-03 Native UV Jacobian、方向性过滤与线性光颜色
+
+设计见 §17.7.23。Surface 在 discard 前计算并量化真实 UV 四导数，复用 Material-A；
+emissive/metallic 来自完整 shade-time fold。C 高字节须具备0x13有效位且无保留位，旧
+平面语义明确拒绝。Native composite、Registered/optical 与反馈消费同一梯度；GI 显式
+保留 unknown/valid0，没有把未知 ray footprint 伪装为已实现。无新增 MRT 或方向性 pass。
+
+共享 kernel 与 CPU RayDifferential 对照源尺寸、轴方向、符号、各向异性上限和 tap 位置。
+有效轴至少一个 texel；完全放大时仅中心一次。cap1 保留 scalar LOD，cap2–16 为屏幕轴
+近似，不是 SVD/EWA。反馈每 lane 预留8×cap记录，全部实际 taps 的双 mip/邻页在同批
+覆盖，总量不超过4096；A/C被真实导入图，cache key保留完整target与tap quota。
+
+颜色 semantic 0/1/13/20/22/33/38 在逐 texel 解码后执行双线性、mip与tap混合，alpha和
+数据不经过颜色转换。方向性循环直接累计 linear texel，输出遵守既有 encoded-texel/fold
+约定。数值门禁要求黑白等权结果在fold后为0.5，而非编码均值再解码所得约0.214；同时
+覆盖normal/data不做sRGB转换、全透明/不透明alpha和非二次幂tap数的合法凸包。
+
+新增默认主帧矩阵以六张非方形NPOT图片、两种主轴、repeat/mirror、cap1/2/4/8/16与
+LOD clamp共28种配置，分别测试UNORM与sRGB作者源，总56种配置。真实主世界资产经
+extractor/source/VT/queue/RenderGraph进入HDR、response与ID逐像素读回。核对Material-A
+真实四导数、slots/execution epoch/pipeline IDs，以及可见的方向性效果差异。sRGB源的
+Native物理atlas采用UNORM保存原始字节；Image::from_mip_chain接纳相同RGBA8布局的
+sRGB格式并保持每级字节。主帧不seed GBuffer、atlas或scheduler feedback。
+
+独立offline target `/private/tmp/prism-native-anisotropy.PswRQgDT`，incremental=0、jobs1、
+test debug=0；app package opt-level=1/codegen-units=1。硬件测试为严格
+`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`，Apple M2，单线程。实际结果：
+
+| 范围 | 结果与边界 |
+|---|---|
+| `prism_render_material --all-targets` | **1102 passed / 0 failed**，unit1008加integration94，含3项放大/退化足印回归 |
+| `prism_render_shading --lib` | **3479 passed / 0 failed / 6 ignored**；ignored不计通过，包含真实transfer源码的normal-variance校验 |
+| `prism_image --lib` | **29 passed / 0 failed**，含sRGB mip字节/格式保真与非法布局拒绝 |
+| app `material::`，严格Metal | **251 passed / 0 failed**；显式排除本机缺少能力的bindless专用门禁，不签发bindless通过 |
+| app GBuffer contracts，严格Metal | **15 passed / 0 failed**；含旧/保留位拒绝和恢复、方向性层及受限OpenPBR/reference对照 |
+| app GI trace筛选，严格Metal | **56 passed / 0 failed**，20硬件加36CPU/Null门禁，不全计作GPU |
+| `material_texture_footprint_gpu`，严格Metal | **4 passed / 0 failed**；两个源码/链接门禁加两个硬件用例，196组足印及实际atlas颜色/alpha/缺页拒绝 |
+| `material_vt_gpu_parity`，严格Metal | **3 passed / 0 failed**；排除本机不支持的bindless用例，含portable真采样和源码布局 |
+| `native_nonempty_lifecycle_acceptance`完整target，严格Metal | **25 passed / 0 failed / 0 ignored / 0 filtered out**，含4项CPU oracle及并行Masked组；其实现归属另见§8.43 |
+
+复现app编译入口：
+
+```sh
+CARGO_TARGET_DIR=/private/tmp/prism-native-anisotropy.PswRQgDT CARGO_INCREMENTAL=0 \
+cargo test --offline -p prism_render_app --lib --test native_nonempty_lifecycle_acceptance \
+  --no-run --jobs 1 --config profile.test.debug=0 \
+  --config profile.test.package.prism_render_app.opt-level=1 \
+  --config profile.test.package.prism_render_app.codegen-units=1
+```
+
+保留失败与修复依据：早期多tap平均舍入使alpha超过1，按已验证texel凸包限制舍入误差，
+没有钳位非法作者输入；C fixture使用旧255标记造成6项拒绝，改为现行19位；readiness曾
+误把desired plan当active publication，现要求40帧内同一次真实成功提交消费active映射。
+pipeline检查也改读该成功帧，保留非空/身份不变断言，禁止用额外一个可能合法拒绝的帧
+替代。另修正了feedback读取C时漏右移24位的问题。中间完整主帧**21/2**是并行Masked
+pipeline/layout绑定缺失，保留日志；颜色版**24/1**的唯一失败是Image构造拒绝sRGB格式，
+补齐格式支持后重编得到最终25/0。共享cache迁移中的临时编译错误与原始失败全部保留，
+不改写为成功，不放宽response0.003/HDR0.004门限或40帧等待上限。
+
+日志归档 `/private/tmp/prism-native-anisotropy-evidence.W2PvcUai`；独立target在归档后清理。
+验证对应共享dirty树，期间HEAD推进至`b92db13a32`；不声称干净HEAD或全workspace通过。
+暂存按归属分离Masked producer/stream/queue/compute模式，实际完整主帧包含这些并行改动。
+
+继续开放：直接bindless的sRGB view原始字节/transfer契约与物理数值验收、完整材质矩阵、
+GI ray footprint/续追踪、透明/阴影/介质与完整层间传输、独立PT整图、作者工具、多后端/
+adapter及P50/P95/P99。颜色VT不能用UNORM硬件双线性快路径，新增ALU/寻页有成本；
+16tap上限、零新增MRT和所测pipeline复用均不替代生产性能预算或L0–L3完成。
+
 ## 8.43 2026-12-03 Masked VT 自启动、资源复用与提交边界
 
 设计见 §17.7.24 及 `prism_material_masked_feedback_implementation_zh.md`。独立提交

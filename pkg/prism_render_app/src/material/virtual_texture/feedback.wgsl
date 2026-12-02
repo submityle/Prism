@@ -33,6 +33,10 @@ struct Params {
     slots: u32,
     row_phase: u32,
     sample_phase: u32,
+    tap_budget: u32,
+    padding0: u32,
+    padding1: u32,
+    padding2: u32,
 }
 @group(0) @binding(0) var surface_id: texture_2d<u32>;
 @group(0) @binding(1) var surface_data: texture_2d<f32>;
@@ -41,6 +45,8 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> requests: array<vec4<u32>>;
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read> parameters: array<u32>;
+@group(0) @binding(7) var surface_gradients: texture_2d<f32>;
+@group(0) @binding(8) var surface_certification: texture_2d<u32>;
 
 // Reduce before scaling to keep finite, very large UVs out of integer casts.
 // Addressing still happens for each texel, including taps across wrap seams.
@@ -74,7 +80,10 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     if output_index >= arrayLength(&requests) { return; }
     requests[output_index] = vec4<u32>(0xffffffffu, 0u, 0u, 0u);
     if params.samples == 0u || params.lanes == 0u || params.width == 0u || params.height == 0u { return; }
-    let logical = slot / RECORDS_PER_LANE;
+    if params.tap_budget == 0u || params.tap_budget > 16u { return; }
+    let records_per_lane = RECORDS_PER_LANE * params.tap_budget;
+    let logical = slot / records_per_lane;
+    let directional_tap = (slot % records_per_lane) / RECORDS_PER_LANE;
     let tap_slot = slot % RECORDS_PER_LANE;
     let sample_index = logical / params.lanes;
     let lane = logical % params.lanes;
@@ -94,12 +103,19 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let pixel_index = start + phase;
     let pixel = vec2<i32>(i32(pixel_index % params.width), i32(pixel_index / params.width));
     let data = textureLoad(surface_data, pixel, 0);
+    // C authenticates A's derivative interpretation.
+    let certification = textureLoad(surface_certification, pixel, 0).x >> 24u;
+    if (certification & ~31u) != 0u || (certification & 0x13u) != 0x13u { return; }
+    let gradients = textureLoad(surface_gradients, pixel, 0);
+    let material = textureLoad(surface_id, pixel, 0).x;
     // Surface encode admits only finite, strictly positive UV footprints.
     // Clears and discarded fragments have zero data, even when material 0
     // is live. They must not consume residency for that unrelated material.
     if !(all(data.xy >= vec2<f32>(-1.0e30)) && all(data.xy <= vec2<f32>(1.0e30)))
         || !(data.w > 0.0 && data.w <= 1.0e30) { return; }
-    let material = textureLoad(surface_id, pixel, 0).x;
+    if any((bitcast<vec4<u32>>(gradients) & vec4<u32>(0x7f800000u)) == vec4<u32>(0x7f800000u))
+        || !(all(gradients >= vec4<f32>(-1.0e30)) && all(gradients <= vec4<f32>(1.0e30)))
+        || all(gradients == vec4<f32>(0.0)) { return; }
     if material >= arrayLength(&headers) / HEADER_WORDS { return; }
     let header = material * HEADER_WORDS;
     if headers[header + HEADER_ACTIVE] != 1u { return; }
@@ -144,14 +160,13 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         || (lod_min_bits & 0x7f800000u) == 0x7f800000u
         || (lod_max_bits & 0x7f800000u) == 0x7f800000u
         || !(lod_min >= 0.0 && lod_max >= lod_min)
-        || anisotropy < 1u || anisotropy > 16u
+        || anisotropy < 1u || anisotropy > 16u || anisotropy > params.tap_budget
         || (anisotropy > 1u && (flags & 0x70u) != 0x70u) { return; }
     let axis = max(width, height);
     let max_mip = 31u - countLeadingZeros(axis);
-    // Only a scalar UV footprint is published. Valid anisotropy is admitted,
-    // but directional anisotropic taps cannot be inferred from this payload.
-    let source_lod = log2(max(data.w * f32(axis), 1.0));
-    let sampler_lod = clamp(source_lod, lod_min, lod_max);
+    let footprint = prism_texture_footprint(vec2<u32>(width, height), anisotropy, data.w, gradients);
+    if !footprint.valid || directional_tap >= footprint.tap_count { return; }
+    let sampler_lod = clamp(footprint.lod, lod_min, lod_max);
     let lod = min(sampler_lod, f32(max_mip));
     let mip_lane = tap_slot / 4u;
     let texel_lane = tap_slot % 4u;
@@ -165,7 +180,9 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     if any(pages > vec2<u32>(65536u)) { return; }
     let mode_u = flags & 3u;
     let mode_v = (flags >> 2u) & 3u;
-    let uv = vec2<f32>(bounded_uv(data.x, mode_u), bounded_uv(data.y, mode_v));
+    let tap_uv = prism_texture_footprint_uv(footprint, data.xy, directional_tap);
+    if !(all(tap_uv >= vec2<f32>(-1.0e30)) && all(tap_uv <= vec2<f32>(1.0e30))) { return; }
+    let uv = vec2<f32>(bounded_uv(tap_uv.x, mode_u), bounded_uv(tap_uv.y, mode_v));
     let base = vec2<i32>(floor(uv * vec2<f32>(extent) - vec2<f32>(select(0.0, 0.5, linear))));
     let tap = base + vec2<i32>(i32(texel_lane & 1u), i32(texel_lane >> 1u));
     let texel = vec2<u32>(address_texel(tap.x, extent.x, mode_u), address_texel(tap.y, extent.y, mode_v));

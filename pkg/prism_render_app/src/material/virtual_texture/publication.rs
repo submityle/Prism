@@ -269,6 +269,15 @@ impl<D: RenderDevice + Send + Sync + 'static> NativeMaterialVt<D> {
         self.pending.is_some()
     }
 
+    /// Physical mapping authenticated by the currently completed publication.
+    /// A desired scheduler plan or pending upload is never returned here.
+    /// Empty/disabled bindings have no resident source certificate.
+    pub fn active_residency(&self) -> Option<&NativeVtResidency> {
+        self.active
+            .and_then(|_| self.published.first())
+            .map(|source| &source.upload.residency)
+    }
+
     /// Installs the zero-initialized disabled binding used before the first
     /// authored VT source is resident. It performs no queue work and is only
     /// used by the production plugin's cold-start path.

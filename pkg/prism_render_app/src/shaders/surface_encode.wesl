@@ -5,8 +5,8 @@ import prism_render_material::shaders::material_sample::{
     SampledMaterial,
     fold_material_texel,
     material_texture_record_is_valid,
-    sample_layer_texture,
-    sample_texture_slot,
+    sample_layer_texture_grad,
+    sample_texture_slot_grad,
     sampled_material_defaults,
 };
 import prism_render_material::shaders::material_virtual_texture::MaterialVirtualTextureConfig;
@@ -79,12 +79,12 @@ struct SurfaceDataFrame {
     valid: bool,
     tangent_angle: f32,
     footprint: f32,
+    gradients: vec4<f32>,
 };
 
-// WGSL has no portable isNan/isInf built-ins.  The self-subtraction check
-// rejects both NaN and infinities while remaining valid for every backend.
+// Bit classification remains exact under backend fast-math optimization.
 fn surface_is_finite(value: f32) -> bool {
-    return (value - value) == 0.0;
+    return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
 }
 
 fn surface_vec2_is_finite(value: vec2<f32>) -> bool {
@@ -123,6 +123,7 @@ const MATERIAL_C_FLAG_SURFACE_VALID: u32 = 1u;
 const MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID: u32 = 2u;
 const MATERIAL_C_FLAG_HAS_NORMAL_MAP: u32 = 4u;
 const MATERIAL_C_FLAG_HAS_CLEARCOAT_NORMAL: u32 = 8u;
+const MATERIAL_C_FLAG_UV_GRADIENTS_VALID: u32 = 16u;
 
 fn pack_material_c(
     oct: vec2<f32>,
@@ -137,7 +138,7 @@ fn pack_material_c(
     let z = u32(clamp(roughness, 0.0, 1.0) * 255.0 + 0.5);
     var w = 0u;
     if (surface_valid) {
-        w = w | MATERIAL_C_FLAG_SURFACE_VALID;
+        w = w | MATERIAL_C_FLAG_SURFACE_VALID | MATERIAL_C_FLAG_UV_GRADIENTS_VALID;
     }
     if (texture_contract_valid) {
         w = w | MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID;
@@ -162,21 +163,12 @@ fn transform_normal(row0: vec4<f32>, row1: vec4<f32>, row2: vec4<f32>, normal: v
     return normalize_or(normal, vec3<f32>(0.0, 1.0, 0.0));
 }
 
-fn surface_texture_lod(row: PrismMaterialTexture, footprint: f32) -> f32 {
-    let width = max(row.virtual_texture_width, 1u);
-    let height = max(row.virtual_texture_height, 1u);
-    let extent = max(footprint * f32(max(width, height)), 1.0);
-    if (!surface_is_finite(extent) || extent <= 1.0) {
-        return 0.0;
-    }
-    return log2(extent);
-}
-
 fn sample_surface_material(
     header: PrismMaterialHeader,
     surface: prism_render_material::shaders::material::PrismSurfaceParameters,
     uv: vec2<f32>,
     footprint: f32,
+    gradients: vec4<f32>,
 ) -> SampledMaterial {
     var sampled = sampled_material_defaults(surface);
     let rows_len = arrayLength(&material_textures);
@@ -194,18 +186,17 @@ fn sample_surface_material(
             sampled.texture_contract_valid = false;
             break;
         }
-        let lod = surface_texture_lod(row, footprint);
         if header.render_class == 2u || header.render_class == 3u {
             // A missing alpha sample cannot manufacture an opaque white mask.
             // Use the same checked resource path as explicit optical inputs.
-            let texel = sample_layer_texture(row, uv, lod);
+            let texel = sample_layer_texture_grad(row, uv, footprint, gradients);
             if !texel.valid {
                 sampled.texture_contract_valid = false;
                 break;
             }
             sampled = fold_material_texel(row, texel.value, surface.normal_scale, sampled);
         } else {
-            sampled = fold_material_texel(row, sample_texture_slot(row, uv, lod), surface.normal_scale, sampled);
+            sampled = fold_material_texel(row, sample_texture_slot_grad(row, uv, footprint, gradients), surface.normal_scale, sampled);
         }
     }
     return sampled;
@@ -239,7 +230,7 @@ fn vertex_output(
 }
 
 fn surface_data_frame(input: VertexOut) -> SurfaceDataFrame {
-    var result = SurfaceDataFrame(false, 0.0, 0.0);
+    var result = SurfaceDataFrame(false, 0.0, 0.0, vec4<f32>(0.0));
     let position_dx = dpdx(input.world_position);
     let position_dy = dpdy(input.world_position);
     // UV1 is the canonical surface coordinate. Queue admission aliases UV0
@@ -247,12 +238,18 @@ fn surface_data_frame(input: VertexOut) -> SurfaceDataFrame {
     let uv_dx = dpdx(input.uv1);
     let uv_dy = dpdy(input.uv1);
     let determinant = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x;
-    let footprint = max(length(uv_dx), length(uv_dy));
+    // Raster sampling and deferred sampling consume the same binary16 inputs.
+    // This is also the representation stored in the existing Material-A MRT.
+    let gradients = vec4<f32>(unpack2x16float(pack2x16float(uv_dx)),
+        unpack2x16float(pack2x16float(uv_dy)));
+    let footprint = unpack2x16float(pack2x16float(vec2<f32>(
+        max(length(gradients.xy), length(gradients.zw)), 0.0))).x;
     if (!surface_vec2_is_finite(input.uv1)
         || !surface_vec3_is_finite(position_dx)
         || !surface_vec3_is_finite(position_dy)
         || !surface_vec2_is_finite(uv_dx)
         || !surface_vec2_is_finite(uv_dy)
+        || !surface_vec2_is_finite(gradients.xy) || !surface_vec2_is_finite(gradients.zw)
         || !surface_is_finite(determinant)
         || abs(determinant) <= 1.0e-8
         || !surface_is_finite(footprint) || footprint <= 0.0) {
@@ -277,6 +274,7 @@ fn surface_data_frame(input: VertexOut) -> SurfaceDataFrame {
     result.valid = true;
     result.tangent_angle = angle;
     result.footprint = footprint;
+    result.gradients = gradients;
     return result;
 }
 
@@ -326,7 +324,7 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
     // Derivatives are evaluated once, before any material-coverage discard.
     let surface_data = surface_data_frame(input);
     if !surface_data.valid { discard; }
-    let sampled = sample_surface_material(header, surface, input.uv1, surface_data.footprint);
+    let sampled = sample_surface_material(header, surface, input.uv1, surface_data.footprint, surface_data.gradients);
     let coverage = prism_material_coverage(header.render_class, sampled.base_alpha,
         surface.geometry_opacity, 1.0, surface.alpha_cutoff,
         bitcast<f32>(header.dynamic_dissolve), input.uv1);
@@ -365,10 +363,9 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
         surface_data.tangent_angle,
         surface_data.footprint,
     );
-    output.sampled_material_a = vec4<f32>(
-        sampled.emissive,
-        sampled.metallic,
-    );
+    // Emissive/metallic are already re-folded at shade time. Reuse their MRT
+    // for the real UV Jacobian instead of allocating another full-screen plane.
+    output.sampled_material_a = surface_data.gradients;
     output.sampled_material_b = vec4<f32>(
         sampled.perceptual_roughness,
         sampled.occlusion,

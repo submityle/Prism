@@ -75,7 +75,7 @@ fn mip_for_image(image: &Image, footprint: f32) -> u32 {
 
 /// Independent ordinary bilinear interpolation in source mip coordinates. The
 /// default Native atlas clamps source edges and samples a single selected mip.
-fn sample_image_mip(image: &Image, mip: u32, uv: [f32; 2]) -> [f32; 4] {
+fn sample_image_mip(image: &Image, semantic: u32, mip: u32, uv: [f32; 2]) -> [f32; 4] {
     let mip = mip.min(image.mip_level_count() - 1);
     let extent = image.mip_extent(mip).unwrap();
     let bytes = image.mip_data(mip).unwrap();
@@ -86,17 +86,23 @@ fn sample_image_mip(image: &Image, mip: u32, uv: [f32; 2]) -> [f32; 4] {
     let fetch = |dx: i32, dy: i32| {
         let ix = (x.floor() as i32 + dx).clamp(0, extent.width as i32 - 1) as usize;
         let iy = (y.floor() as i32 + dy).clamp(0, extent.height as i32 - 1) as usize;
-        core::array::from_fn::<_, 4, _>(|i| {
-            f32::from(bytes[(iy * extent.width as usize + ix) * 4 + i]) / 255.0
-        })
+        samplers::image_texel_to_linear(
+            semantic,
+            core::array::from_fn::<_, 4, _>(|i| {
+                f32::from(bytes[(iy * extent.width as usize + ix) * 4 + i]) / 255.0
+            }),
+        )
     };
     let a = fetch(0, 0);
     let b = fetch(1, 0);
     let c = fetch(0, 1);
     let d = fetch(1, 1);
-    core::array::from_fn(|i| {
-        (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty
-    })
+    samplers::image_texel_from_linear(
+        semantic,
+        core::array::from_fn(|i| {
+            (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty
+        }),
+    )
 }
 
 struct MipProvider<'a> {
@@ -120,9 +126,19 @@ impl LayeredSurfaceProvider for MipProvider<'_> {
         sampled_layer_terminal(self.response, schema, hash, context, |row| {
             let image = &self.images[row];
             Some(if self.force_tail {
-                sample_image_mip(image, image.mip_level_count() - 1, context.uv)
+                sample_image_mip(
+                    image,
+                    self.response.record.textures[row].semantic,
+                    image.mip_level_count() - 1,
+                    context.uv,
+                )
             } else {
-                samplers::image_sample(image, footprint, context.uv)
+                samplers::image_sample(
+                    image,
+                    self.response.record.textures[row].semantic,
+                    footprint,
+                    context.uv,
+                )
             })
         })
     }
@@ -154,18 +170,26 @@ fn expected_pages_transformed(
     scale: [f32; 2],
     bias: [f32; 2],
 ) -> BTreeSet<TexturePageKey> {
-    let footprint = (2.0 * scale[0] / width as f32).max(2.0 * scale[1] / height as f32);
+    let gradients = [
+        [2.0 * scale[0] / width as f32, 0.0],
+        [0.0, -2.0 * scale[1] / height as f32],
+    ];
+    let footprint = gradients
+        .into_iter()
+        .map(|g| (g[0] * g[0] + g[1] * g[1]).sqrt())
+        .fold(0.0f32, f32::max);
     let mut pages = BTreeSet::new();
     for row in 0..images.len() {
         for y in height / 4..height * 3 / 4 {
             for x in width / 4..width * 3 / 4 {
                 let u = (2.0 * (x as f32 + 0.5) / width as f32 - 0.5) * scale[0] + bias[0];
                 let v = (1.5 - 2.0 * (y as f32 + 0.5) / height as f32) * scale[1] + bias[1];
-                pages.extend(samplers::image_sample_pages(
+                pages.extend(samplers::image_sample_pages_grad(
                     &images[row],
                     slots[row].index,
                     footprint,
                     [u, v],
+                    gradients,
                     8,
                 ));
             }
@@ -188,6 +212,14 @@ fn settle_refined_pages_transformed(
     // Only real frame submissions may produce demand. The harness never calls
     // scheduler.set_feedback or injects an atlas/source/page-table publication.
     for _ in 0..40 {
+        app.get_sub_app(RenderApp)
+            .unwrap()
+            .world
+            .resource::<RenderRuntimeResource<DelayedInstance>>()
+            .runtime()
+            .queue()
+            .gate
+            .take_pipelines();
         app.sub_app_mut(RenderApp)
             .unwrap()
             .world
@@ -216,24 +248,25 @@ fn settle_refined_pages_transformed(
         };
         let wanted = expected_pages_transformed(images, &slots, key.width, key.height, scale, bias);
         let scheduler = render.world.resource::<NativeVtScheduler>();
+        let owner = render
+            .world
+            .resource::<prism_render_app::NativeMaterialVt<WgpuDevice>>();
+        let stats = render.world.resource::<RenderFrameStats>();
         if scheduler.is_ready()
-            && scheduler.plan().is_some_and(|plan| {
-                wanted.iter().all(|page| {
-                    plan.residency
-                        .pages
-                        .iter()
-                        .any(|(resident, _)| resident == page)
-                })
+            && stats.frames_submitted == 1
+            && stats.draws_queued == 1
+            && stats.draws_recorded == 1
+            && stats.frames_failed == 0
+            && owner.active_residency().is_some_and(|residency| {
+                wanted
+                    .iter()
+                    .all(|page| residency.pages.iter().any(|(resident, _)| resident == page))
             })
         {
-            // Publication happens before the draw. Require another normal
-            // frame so the pixels being inspected consume that residency.
-            app.sub_app_mut(RenderApp)
-                .unwrap()
-                .world
-                .insert_resource(RenderFrameStats::default());
-            app.update();
-            drain_frame(app);
+            // Prepare publishes before Queue. This actual submitted frame
+            // consumed the authenticated active mapping, not a desired plan.
+            // A further frame can legitimately expire old feedback and begin
+            // another upload, so it is not evidence for these pixels.
             return;
         }
     }

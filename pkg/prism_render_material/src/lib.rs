@@ -53,6 +53,9 @@ pub mod shaders {
     pub const MATERIAL_SHADER_SOURCE: &str = include_str!("shaders/material.wesl");
     /// Source for bindless material texture sampling.
     pub const MATERIAL_SAMPLE_SHADER_SOURCE: &str = include_str!("shaders/material_sample.wesl");
+    /// Resource-free directional texture footprint shared with VT feedback.
+    pub const MATERIAL_TEXTURE_FOOTPRINT_SHADER_SOURCE: &str =
+        include_str!("shaders/material_texture_footprint.wesl");
     /// Source for material virtual-texture page resolution.
     pub const MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE: &str =
         include_str!("shaders/material_virtual_texture.wesl");
@@ -68,6 +71,9 @@ pub mod shaders {
     pub const MATERIAL_COVERAGE_SHADER_BYTES: &[u8] = include_bytes!("shaders/material_coverage.wesl");
     /// Embedded bytes for the material sample shader source.
     pub const MATERIAL_SAMPLE_SHADER_BYTES: &[u8] = include_bytes!("shaders/material_sample.wesl");
+    /// Embedded bytes for the shared directional texture footprint.
+    pub const MATERIAL_TEXTURE_FOOTPRINT_SHADER_BYTES: &[u8] =
+        include_bytes!("shaders/material_texture_footprint.wesl");
     /// Embedded bytes for the material virtual-texture shader source.
     pub const MATERIAL_VIRTUAL_TEXTURE_SHADER_BYTES: &[u8] =
         include_bytes!("shaders/material_virtual_texture.wesl");
