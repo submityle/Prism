@@ -345,21 +345,6 @@ fn sanitize_channel(value: f32) -> f32 {
 }
 
 impl GpuMaterialHeader {
-    /// Offline/read-window migration. ABI8 records have no optical runtime
-    /// span; executable packages must still be rebuilt for the target ABI.
-    pub fn decode_versioned_words(version: u32, words: &[u32]) -> Result<Self, &'static str> {
-        let count = match version {
-            8 => 29,
-            9 => 31,
-            _ => return Err("unsupported material header ABI"),
-        };
-        if words.len() != count {
-            return Err("invalid material header word count");
-        }
-        let mut current = [0u32; 31];
-        current[..count].copy_from_slice(words);
-        Ok(bytemuck::pod_read_unaligned(bytemuck::cast_slice(&current)))
-    }
     /// Sentinel used by the ABI for an unbound execution identity.
     pub const EXECUTION_BINDING_SENTINEL: u32 = MATERIAL_EXECUTION_BINDING_SENTINEL;
 
@@ -851,9 +836,15 @@ impl MaterialRecord {
             parameter_offset,
             parameter_size: self.packed_parameters().packed_size_bytes() as u32,
             texture_offset,
-            texture_count: self.textures.len() as u32,
+            texture_count: self
+                .optical_parameters
+                .as_ref()
+                .map_or(self.textures.len() as u32, |p| p.base_texture_count()),
             sampler_offset: texture_offset,
-            sampler_count: self.textures.len() as u32,
+            sampler_count: self
+                .optical_parameters
+                .as_ref()
+                .map_or(self.textures.len() as u32, |p| p.base_texture_count()),
             is_active: 1,
             material_epoch_low: epoch as u32,
             material_epoch_high: (epoch >> 32) as u32,

@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.29 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.29。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.31 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.31。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -1656,3 +1656,36 @@ schema codegen、九个 mirror、CLST stride 和 Native/GI RegisteredHeader 同�
 求值、场景真实 GI 光照、方向折射/粗糙卷积/多次散射、PT 整图参考、作者工具和生产预算。
 runtime ParameterBlend 在布局编译时明确拒绝，避免源层参数改变而混合结果悄悄保持旧值。
 硬件局部对照及 CPU 数据生命周期不能外推为完整生产分层验收。
+
+## 8.31 2026-12-02 每层纹理、法线与 VT 消费
+
+新增方向性参数块 v2 纹理分区，基础前缀与层区间分开消费；每层 32 行、总体 128 行上界。
+CPU 与 GPU 检查连续分区/总数/语义，参数 proof 追加实际 texture offset，避免跨材质读错
+合法资源；header 只给基础 sampler 前缀，allocation/lease 保留全部行。实例层纹理字段唯一，
+authoring 资源分配失败保持上一有效 response。用户明确项目未发布，因此移除 ABI8 decoder；
+§8.30 的读取兼容窗口是历史证据，当前不再支持该 API 或旧参数块。
+
+Native/GI 逐层采样并复用 OpenPBR texture fold、sRGB、法线/coat normal 和离线方差；共享
+字段映射，重建正交切线。Native portable/VT 严格采样有真实资源准入，缺失不能冒充默认
+白色/平法线。无新增 storage binding 或全屏附件；VT 解析一次后采样。Native footprint 显式
+进入 RegisteredGeometry，scene bridge 同步字段；GI LOD0 仍是标明的近似。
+
+最终工作树证据（不能外推为干净 HEAD）：
+
+- 物理 Metal，PRISM_REQUIRE_GPU=1，6 项硬件测试 **6 passed / 0 failed / 0 ignored**。
+  新 Native fixture 使用每层不同颜色/normal map，第二次更新切换真实 VT 页表和法线方差；
+  同 pipeline 读取数值及资源变化，response/HDR 对 CPU。错误 proof、地址、区间、语义、
+  generation 均清除输出。新 GI fixture 做真实 BVH hit→逐层纹理求值→candidate 读回；
+  该设备按实际 capability 使用 direct heap 或 VT，不能据此宣称两种设备配置均已验收。
+- 材质 all-targets **1057 passed / 0 failed**（lib 969，integration 88）；包含 v2 bounded
+  partition、事务失败保持、实例层纹理唯一字段、9 个 header mirror 和 geometry footprint
+  mirror。旧 ABI8 decoder 测试随 API 删除，没有保留兼容入口。
+- authoring all-targets **96 passed / 0 failed**；纹理区间分配保持源码，错误分配不改旧响应。
+- app material/composite/ownership **53 passed / 0 failed**，上传测试覆盖非零 texture offset
+  proof、层贴图不进入基础 fold，以及旧帧被持有时 COW allocation 分离。
+- shading layered/surface **62 passed / 0 failed**，包含 geometry 新字段和既有方向性 CPU 核心。
+
+临时构建目录曾在验证期间消失；已重新建独立 target，并重跑上述最终代码测试，不把旧
+二进制结果作为最终证明。仍缺完整资产到默认主帧、透明/阴影共享覆盖、ray footprint/LOD、
+真实 GI 光源、动态界面/介质/权重、runtime ParameterBlend、层间更完整传输、独立 PT 整图、
+编辑器工具及跨 backend/性能门禁。开发总目标继续开放。

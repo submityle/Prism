@@ -81,6 +81,8 @@ struct SurfaceSampleGeometry {
     bitangent: vec3<f32>,
     uv: vec2<f32>,
     flags: u32,
+    uv_footprint: f32,
+    footprint_valid: u32,
 }
 
 // Normalizes `value`, falling back to `fallback` for degenerate inputs.

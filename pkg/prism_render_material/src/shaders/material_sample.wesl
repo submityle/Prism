@@ -258,6 +258,66 @@ fn decode_tangent_normal(texel: vec3<f32>, normal_scale: f32) -> vec3<f32> {
 
 // Seeds a `SampledMaterial` from the authored factors alone, before any texture
 // is folded in. Mirrors `sampled_material_defaults`.
+fn material_layer_tangent(normal:vec3<f32>,tangent:vec3<f32>) -> vec3<f32> {
+    let projected=tangent-normal*dot(tangent,normal);
+    if dot(projected,projected)>1e-12 {return normalize(projected);}
+    let axis=select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(0.0,1.0,0.0),abs(normal.z)>0.99);
+    return normalize(cross(axis,normal));
+}
+
+fn material_folded_parameters(
+    surface: PrismSurfaceParameters,
+    sampled: SampledMaterial,
+) -> PrismSurfaceParameters {
+    var folded = surface;
+    folded.base_color = vec4<f32>(sampled.base_color, sampled.base_alpha);
+    folded.emission_color = vec4<f32>(sampled.emissive, surface.emission_color.w);
+    folded.base_metalness = sampled.metallic;
+    folded.specular_roughness = sampled.perceptual_roughness;
+    folded.ambient_occlusion = sampled.occlusion;
+    folded.coat_weight = sampled.clearcoat;
+    folded.coat_roughness = sampled.clearcoat_roughness;
+    folded.emission_luminance = sampled.emission_luminance;
+    folded.base_weight = sampled.base_weight;
+    folded.base_diffuse_roughness = sampled.base_diffuse_roughness;
+    folded.specular_weight = sampled.specular_weight;
+    folded.specular_color = vec4<f32>(sampled.specular_color, surface.specular_color.w);
+    folded.specular_ior = sampled.specular_ior;
+    folded.coat_ior = sampled.coat_ior;
+    folded.coat_color = vec4<f32>(sampled.coat_color, surface.coat_color.w);
+    folded.coat_roughness_anisotropy = sampled.coat_roughness_anisotropy;
+    folded.coat_darkening = sampled.coat_darkening;
+    folded.anisotropy = sampled.anisotropy;
+    folded.anisotropy_rotation = sampled.anisotropy_rotation;
+    folded.fuzz_weight = sampled.fuzz_weight;
+    folded.fuzz_roughness = sampled.fuzz_roughness;
+    folded.fuzz_color = vec4<f32>(sampled.fuzz_color, surface.fuzz_color.w);
+    folded.subsurface_weight = sampled.subsurface_weight;
+    folded.subsurface_color = vec4<f32>(sampled.subsurface_color, surface.subsurface_color.w);
+    folded.subsurface_radius = sampled.subsurface_radius;
+    folded.subsurface_radius_scale = vec4<f32>(
+        sampled.subsurface_radius_scale,
+        surface.subsurface_radius_scale.w,
+    );
+    folded.subsurface_scatter_anisotropy = sampled.subsurface_scatter_anisotropy;
+    folded.transmission_weight = sampled.transmission_weight;
+    folded.thickness = sampled.thickness;
+    folded.index_of_refraction = sampled.index_of_refraction;
+    folded.transmission_dispersion_scale = sampled.transmission_dispersion_scale;
+    folded.transmission_color = vec4<f32>(sampled.transmission_color, surface.transmission_color.w);
+    folded.transmission_scatter = vec4<f32>(
+        sampled.transmission_scatter,
+        surface.transmission_scatter.w,
+    );
+    folded.transmission_scatter_anisotropy = sampled.transmission_scatter_anisotropy;
+    folded.transmission_dispersion_abbe_number = sampled.transmission_dispersion_abbe_number;
+    folded.thin_film_weight = sampled.thin_film_weight;
+    folded.thin_film_thickness = sampled.thin_film_thickness;
+    folded.thin_film_ior = sampled.thin_film_ior;
+    return folded;
+}
+
+
 fn sampled_material_defaults(parameters: PrismSurfaceParameters) -> SampledMaterial {
     var out: SampledMaterial;
     out.base_color = parameters.base_color.xyz;
@@ -400,6 +460,49 @@ fn material_texture_dimensions(slot: u32) -> vec2<u32> {
 // authored-texture route is a valid, resident source-backed VT row; every
 // non-VT, malformed, unavailable, or non-resident row keeps the semantic
 // fallback below.
+struct MaterialLayerTexel {
+    valid: bool,
+    value: vec4<f32>,
+}
+
+// Layer resources are explicit authored inputs. Missing binding/publication
+// cannot silently become a white or flat-normal texel. Resolve VT once and
+// reuse its physical address for sampling; direct heaps retain generation checks.
+fn sample_layer_texture(record:PrismMaterialTexture,uv:vec2<f32>,lod:f32) -> MaterialLayerTexel {
+    var out:MaterialLayerTexel;
+    if !material_texture_record_is_valid(record) {return out;}
+    @if(MATERIAL_BINDLESS) {
+        out.value=sample_texture_slot(record,uv,lod);
+        out.valid=all(out.value==out.value) && all(abs(out.value)<=vec4<f32>(3.402823e38));
+        return out;
+    }
+    @if(!MATERIAL_BINDLESS) {
+        let config=material_vt_config();
+        if config.enabled==0u || !material_vt_geometry_is_valid(config)
+            || record.virtual_texture_width==0u || record.virtual_texture_height==0u
+            || record.virtual_texture_page_size!=config.page_size {return out;}
+        let extent=config.tile_extent_px*config.tiles_per_row;
+        if any(textureDimensions(material_vt_atlas)!=vec2<u32>(extent)) || textureNumLayers(material_vt_atlas)<config.atlas_layers {return out;}
+        var resolution=material_vt_empty_resolution(true);
+        if record.virtual_texture_id==0xfffffffeu {
+            if record.virtual_texture_width>config.page_size || record.virtual_texture_height>config.page_size
+                || !material_vt_slot_is_valid(record.index,config) {return out;}
+            let source_uv=clamp(uv*vec2<f32>(f32(record.virtual_texture_width),f32(record.virtual_texture_height))/f32(config.page_size),vec2<f32>(0.0),vec2<f32>(1.0));
+            resolution.hit=true;resolution.slot=record.index;
+            resolution.atlas_layer=record.index/(config.tiles_per_row*config.tiles_per_row);
+            resolution.atlas_uv=material_vt_atlas_uv(source_uv,record.index,config.tile_extent_px,config.tiles_per_row,config.page_size,config.gutter_px);
+        } else if record.virtual_texture_id!=0xffffffffu {
+            let request=material_vt_page_request(record.virtual_texture_id,record.virtual_texture_width,record.virtual_texture_height,config.page_size,uv,lod);
+            if !request.valid {return out;}
+            resolution=material_vt_resolve(config,record.virtual_texture_id,0u,request.mip,request.page_x,request.page_y,request.local_uv);
+        } else {return out;}
+        if !resolution.hit || !material_vt_slot_is_valid(resolution.slot,config) {return out;}
+        out.value=material_vt_sample_resolved(material_vt_atlas,material_vt_sampler,resolution);
+        out.valid=all(out.value==out.value) && all(abs(out.value)<=vec4<f32>(3.402823e38));
+        return out;
+    }
+}
+
 fn sample_texture_slot(
     record: PrismMaterialTexture,
     uv: vec2<f32>,

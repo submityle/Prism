@@ -1125,13 +1125,6 @@ impl MaterialParameterBuffers {
                     placement.offset, record.handle.generation, record.revision,
                 ]);
             }
-            let slot = &mut self.words[start..start + len as usize];
-            if slot != block.as_slice() {
-                slot.copy_from_slice(&block);
-                dirty_words.push((placement.offset, placement.words));
-                report.parameters_written += 1;
-            }
-
             // The material's texture entries own their own variable-length run
             // in the texture table, addressed by the header's `texture_offset` /
             // `texture_count` exactly as parameters are by `parameter_offset`.
@@ -1166,6 +1159,15 @@ impl MaterialParameterBuffers {
 
             // Construct the row only after heap placement: registry GPU tables
             // use a different parameter address space and cannot be copied here.
+            if record.optical_parameters.is_some() {
+                block[surface_words as usize+10]=texture_placement.offset;
+            }
+            let slot=&mut self.words[start..start+len as usize];
+            if slot!=block.as_slice() {
+                slot.copy_from_slice(&block);
+                dirty_words.push((placement.offset,placement.words));
+                report.parameters_written+=1;
+            }
             let mut row = record.header_with_execution(
                 placement.offset,
                 texture_placement.offset,

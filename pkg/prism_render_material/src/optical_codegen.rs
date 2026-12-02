@@ -11,6 +11,12 @@ use crate::optical::{ClosureSchemaId, OpticalNode, OpticalNodeId, OpticalOp, Opt
 
 /// ABI fragment shared by the optical static response functions.
 pub const OPTICAL_RESPONSE_ABI: &str = r#"
+struct RegisteredLayerSample {
+    sample: RegisteredSurface,
+    frame: RegisteredFrame,
+    coverage: f32,
+    valid: bool,
+}
 struct RegisteredOpticalResponse {
     reflectance: vec3<f32>,
     transmittance: vec3<f32>,

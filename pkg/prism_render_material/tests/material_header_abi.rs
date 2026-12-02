@@ -172,6 +172,34 @@ fn every_wesl_material_header_mirrors_the_rust_struct_exactly() {
 }
 
 #[test]
+fn registered_geometry_footprint_contract_matches_scene_and_gi() {
+    let expected = wesl_fields(
+        prism_render_material::response_source::RESPONSE_FUNCTION_ABI,
+        "RegisteredGeometry",
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (path, name) in [
+        (
+            "../prism_render_scene/src/shaders/surface.wesl",
+            "SurfaceSampleGeometry",
+        ),
+        (
+            "../prism_render_app/src/shaders/native_gi_material_evaluator.wesl",
+            "RegisteredGeometry",
+        ),
+    ] {
+        let text = std::fs::read_to_string(root.join(path)).unwrap();
+        assert_eq!(wesl_fields(&text, name), expected, "{path}");
+    }
+    assert!(expected
+        .iter()
+        .any(|(name, ty)| name == "uv_footprint" && ty == "f32"));
+    assert!(expected
+        .iter()
+        .any(|(name, ty)| name == "footprint_valid" && ty == "u32"));
+}
+
+#[test]
 fn dynamic_channel_header_words_follow_schema_order() {
     let rust = rust_fields(include_str!("../src/record.rs"));
     let expected = prism_render_material::SURFACE_CHANNELS

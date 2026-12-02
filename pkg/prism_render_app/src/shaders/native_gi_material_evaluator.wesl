@@ -16,6 +16,8 @@ import prism_render_material::shaders::material_sample::{
     material_texture_generation_table_matches,
     sample_texture_slot,
     sampled_material_defaults,
+    material_folded_parameters,
+    material_layer_tangent,
 };
 import prism_render_app::shaders::brdf::{
     DirectLightSample,
@@ -211,6 +213,7 @@ struct RegisteredFrame { normal: vec3<f32>, view: vec3<f32>, tangent: vec3<f32>,
 struct RegisteredGeometry {
     position: vec3<f32>, normal: vec3<f32>, tangent: vec3<f32>, bitangent: vec3<f32>,
     uv: vec2<f32>, flags: u32,
+    uv_footprint: f32, footprint_valid: u32,
 };
 struct RegisteredParameters {
     base_color: vec4<f32>, emission_color: vec4<f32>, emission_luminance: f32,
@@ -294,6 +297,12 @@ struct RegisteredOpticalResponse {
     valid: bool,
     response: RegisteredResponse,
     directional: bool,
+};
+struct RegisteredLayerSample {
+    sample: RegisteredSurface,
+    frame: RegisteredFrame,
+    coverage: f32,
+    valid: bool,
 };
 fn prism_optical_finite(value: f32) -> bool {
     return ((bitcast<u32>(value) >> 23u) & 255u) != 255u;
@@ -680,58 +689,9 @@ fn native_registered_surface(
     );
 }
 
-fn native_folded_surface(
-    surface: PrismSurfaceParameters,
-    sampled: SampledMaterial,
-) -> PrismSurfaceParameters {
-    var folded = surface;
-    folded.base_color = vec4<f32>(sampled.base_color, sampled.base_alpha);
-    folded.emission_color = vec4<f32>(sampled.emissive, surface.emission_color.w);
-    folded.base_metalness = sampled.metallic;
-    folded.specular_roughness = sampled.perceptual_roughness;
-    folded.ambient_occlusion = sampled.occlusion;
-    folded.coat_weight = sampled.clearcoat;
-    folded.coat_roughness = sampled.clearcoat_roughness;
-    folded.emission_luminance = sampled.emission_luminance;
-    folded.base_weight = sampled.base_weight;
-    folded.base_diffuse_roughness = sampled.base_diffuse_roughness;
-    folded.specular_weight = sampled.specular_weight;
-    folded.specular_color = vec4<f32>(sampled.specular_color, surface.specular_color.w);
-    folded.specular_ior = sampled.specular_ior;
-    folded.coat_ior = sampled.coat_ior;
-    folded.coat_color = vec4<f32>(sampled.coat_color, surface.coat_color.w);
-    folded.coat_roughness_anisotropy = sampled.coat_roughness_anisotropy;
-    folded.coat_darkening = sampled.coat_darkening;
-    folded.anisotropy = sampled.anisotropy;
-    folded.anisotropy_rotation = sampled.anisotropy_rotation;
-    folded.fuzz_weight = sampled.fuzz_weight;
-    folded.fuzz_roughness = sampled.fuzz_roughness;
-    folded.fuzz_color = vec4<f32>(sampled.fuzz_color, surface.fuzz_color.w);
-    folded.subsurface_weight = sampled.subsurface_weight;
-    folded.subsurface_color = vec4<f32>(sampled.subsurface_color, surface.subsurface_color.w);
-    folded.subsurface_radius = sampled.subsurface_radius;
-    folded.subsurface_radius_scale = vec4<f32>(
-        sampled.subsurface_radius_scale,
-        surface.subsurface_radius_scale.w,
-    );
-    folded.subsurface_scatter_anisotropy = sampled.subsurface_scatter_anisotropy;
-    folded.transmission_weight = sampled.transmission_weight;
-    folded.thickness = sampled.thickness;
-    folded.index_of_refraction = sampled.index_of_refraction;
-    folded.transmission_dispersion_scale = sampled.transmission_dispersion_scale;
-    folded.transmission_color = vec4<f32>(sampled.transmission_color, surface.transmission_color.w);
-    folded.transmission_scatter = vec4<f32>(
-        sampled.transmission_scatter,
-        surface.transmission_scatter.w,
-    );
-    folded.transmission_scatter_anisotropy = sampled.transmission_scatter_anisotropy;
-    folded.transmission_dispersion_abbe_number = sampled.transmission_dispersion_abbe_number;
-    folded.thin_film_weight = sampled.thin_film_weight;
-    folded.thin_film_thickness = sampled.thin_film_thickness;
-    folded.thin_film_ior = sampled.thin_film_ior;
-    return folded;
+fn native_folded_surface(surface: PrismSurfaceParameters, sampled: SampledMaterial) -> PrismSurfaceParameters {
+    return material_folded_parameters(surface,sampled);
 }
-
 fn native_registered_parameters(surface: PrismSurfaceParameters) -> RegisteredParameters {
     return RegisteredParameters(
         surface.base_color, surface.emission_color, surface.emission_luminance,
@@ -791,6 +751,34 @@ fn prism_layer_surface(parameters: PrismSurfaceParameters, frame: RegisteredFram
     let f=ShadingFrame(frame.normal,frame.view,frame.tangent,frame.bitangent);
     return native_registered_surface(parameters,sampled_material_defaults(parameters),f);
 }
+fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,geometry:RegisteredGeometry,custom:RegisteredCustomData,start:u32,count:u32) -> RegisteredLayerSample {
+    var out:RegisteredLayerSample;
+    let total=prism_layer_parameter_word(custom,9u);
+    let length=arrayLength(&material_texture_rows);
+    if count>32u || start>total || count>total-start || custom.header.texture_offset>length || total>length-custom.header.texture_offset {return out;}
+    var sampled=sampled_material_defaults(parameters);
+    for(var i=0u;i<count;i+=1u) {
+        let row=material_texture_rows[custom.header.texture_offset+start+i];
+        if !native_texture_row_binding_is_valid(row) || !native_texture_semantic_is_supported(row.semantic) {return out;}
+        // The current hit ABI has no ray differential: this is the existing
+        // explicit LOD0 GI approximation, not a fabricated known footprint.
+        let texel=sample_texture_row(row,geometry.uv);
+        if !texel.valid {return out;}
+        sampled=fold_material_texel(row,texel.value,parameters.normal_scale,sampled);
+    }
+    let folded=material_folded_parameters(parameters,sampled);
+    let base=ShadingFrame(frame.normal,frame.view,frame.tangent,frame.bitangent);
+    var n=frame.normal;
+    if sampled.has_normal_map {n=native_apply_tangent_normal(sampled.normal_tangent,base,frame.normal);}
+    let t=material_layer_tangent(n,frame.tangent);
+    let f=RegisteredFrame(n,frame.view,t,native_normalize_or(cross(n,t),frame.bitangent));
+    let sampled_frame=ShadingFrame(n,frame.view,t,f.bitangent);
+    out.sample=native_registered_surface(folded,sampled,sampled_frame);
+    if sampled.has_clearcoat_normal {out.sample.coat_normal=native_apply_tangent_normal(sampled.clearcoat_normal_tangent,base,base.normal);}
+    out.frame=f;out.coverage=folded.geometry_opacity*sampled.base_alpha;
+    out.valid=sampled.texture_contract_valid && folded.specular_ior>0.0 && folded.index_of_refraction>0.0;
+    return out;
+}
 
 fn native_registered_response(
     surface: PrismSurfaceParameters,
@@ -809,7 +797,7 @@ fn native_registered_response(
     );
     let geometry = RegisteredGeometry(
         vec3<f32>(0.0), frame_input.normal, frame_input.tangent,
-        frame_input.bitangent, uv, 0u,
+        frame_input.bitangent, uv, 0u, 0.0, 0u,
     );
     let environment = RegisteredEnvironment(
         vec3<f32>(0.0), 1u,
@@ -866,7 +854,7 @@ fn native_optical_response(
     );
     let geometry = RegisteredGeometry(
         vec3<f32>(0.0), frame_input.normal, frame_input.tangent,
-        frame_input.bitangent, uv, 0u,
+        frame_input.bitangent, uv, 0u, 0.0, 0u,
     );
     let environment = RegisteredEnvironment(
         vec3<f32>(0.0), 1u,

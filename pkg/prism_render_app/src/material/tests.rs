@@ -109,7 +109,12 @@ fn runtime_optical_spans_upload_with_owner_proof_and_detach_pinned_frames() {
         directional_parameters::{DirectionalParameterBlock,DirectionalParameterLayout},
         ClosureSchemaId,OpticalGraphBuilder};
     let (device,queue)=null_device(); let device=Arc::new(device);
-    let mut registry=registry_fixture(1); let handle=registry.allocate().unwrap();
+    let mut registry=registry_fixture(2);
+    let prefix=registry.allocate().unwrap();
+    let mut prefix_record=fallback_material_record(prefix,1);
+    prefix_record.textures=vec![GpuMaterialTexture::non_virtual(3,1,0,3)];
+    registry.publish(prefix_record).unwrap();
+    let handle=registry.allocate().unwrap();
     let mut builder=OpticalGraphBuilder::new();
     let root=builder.surface_with_content_hash(ClosureSchemaId::new(7),1).unwrap();
     let program=builder.finish(root,Default::default()).unwrap();
@@ -117,9 +122,11 @@ fn runtime_optical_spans_upload_with_owner_proof_and_detach_pinned_frames() {
     let terminal=DirectionalOpticalTerminal::new(Default::default(),[0.7;3]).unwrap();
     let mut record=fallback_material_record(handle,1);
     record.optical_parameters=Some(DirectionalParameterBlock::new(layout.clone(),vec![terminal]).unwrap());
+    record.textures=vec![GpuMaterialTexture::non_virtual(4,1,3,4)];
+    record.optical_parameters.as_mut().unwrap().set_texture_partition(0,&[1]).unwrap();
     record.optical_program=Some(program);
     registry.publish(record.clone()).unwrap();
-    let mut buffers=MaterialParameterBuffers::new_owned(device.clone(),2,512,1,BufferUsages::NONE);
+    let mut buffers=MaterialParameterBuffers::new_owned(device.clone(),3,512,1,BufferUsages::NONE);
     let dirty=registry.take_dirty();buffers.sync_registry(&*device,&queue,&registry,dirty);
     let header=*buffers.header(handle.index).unwrap();
     let words=buffers.parameters_of(handle.index).unwrap().to_vec();
@@ -127,6 +134,10 @@ fn runtime_optical_spans_upload_with_owner_proof_and_detach_pinned_frames() {
     assert_eq!(header.optical_parameter_offset,header.parameter_offset+surface_words as u32);
     assert_eq!(header.optical_parameter_size,layout.word_count());
     assert_eq!(&words[surface_words+4..surface_words+8],&[header.parameter_offset,handle.generation,1,prism_render_material::MATERIAL_ABI_VERSION]);
+    assert!(header.texture_offset>0,"fixture proves nonzero texture owner offsets");
+    assert_eq!(words[surface_words+10],header.texture_offset);
+    assert_eq!(header.texture_count,0,"base fold must exclude layer-owned rows");
+    assert_eq!(buffers.textures_of(handle.index).unwrap().len(),1);
     let old=buffers.snapshot().unwrap();
     let old_ids=(old.headers(),old.parameters(),old.textures());
     record.revision=2; let mut changed=terminal;changed.parameters.specular_roughness=0.77;

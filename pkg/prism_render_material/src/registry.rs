@@ -698,6 +698,9 @@ impl MaterialRegistry {
     }
     fn validate_optical_parameters(record: &MaterialRecord) -> Result<(), MaterialRegistryError> {
         if let Some(parameters) = &record.optical_parameters {
+            if parameters.validate_textures(&record.textures).is_err() {
+                return Err(MaterialRegistryError::InvalidOpticalParameters);
+            }
             if !record
                 .optical_program
                 .as_ref()

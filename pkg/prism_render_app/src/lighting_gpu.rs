@@ -1270,7 +1270,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (optical_program_index != 0xffffffffu) {
         optical = composite_evaluate_native_optical(
             surface, frame, world_position, identity, optical_program_index,
-            sampled_parameters, surface_data.xy,
+            sampled_parameters, surface_data.xy, surface_data.w,
         );
         if (!optical.valid || (optical.directional && identity.right_program_index != 0xffffffffu)) {
             textureStore(hdr_target, pixel, vec4<f32>(0.0));
@@ -1577,7 +1577,7 @@ fn composite_evaluate_native_registered(
     let registered_surface = composite_registered_surface(surface);
     let registered_frame = RegisteredFrame(frame.normal, frame.view, frame.tangent, frame.bitangent);
     let registered_geometry = RegisteredGeometry(
-        world_position, frame.normal, frame.tangent, frame.bitangent, uv, 0u,
+        world_position, frame.normal, frame.tangent, frame.bitangent, uv, 0u, 0.0, 0u,
     );
     let environment = RegisteredEnvironment(
         indirect_diffuse, min(params.counts.y, 1024u),
@@ -1663,6 +1663,21 @@ fn prism_layer_parameter_word(custom: RegisteredCustomData, index: u32) -> u32 {
 fn prism_layer_surface(parameters: PrismSurfaceParameters, frame: RegisteredFrame) -> RegisteredSurface {
     return composite_registered_surface(composite_surface_sample(parameters));
 }
+fn prism_layer_sample(parameters:PrismSurfaceParameters, frame:RegisteredFrame, geometry:RegisteredGeometry, custom:RegisteredCustomData, start:u32, count:u32) -> RegisteredLayerSample {
+    let total=prism_layer_parameter_word(custom,9u);
+    let sampled=composite_layer_sample(custom.header.texture_offset,parameters,geometry.uv,geometry.uv_footprint,start,count,total);
+    let folded=composite_layer_fold(parameters,sampled);
+    var n=frame.normal;
+    if sampled.has_normal_map {n=normalize_or(frame.tangent*sampled.normal_tangent.x+frame.bitangent*sampled.normal_tangent.y+frame.normal*sampled.normal_tangent.z,frame.normal);}
+    let t=composite_layer_tangent(n,frame.tangent);
+    let f=RegisteredFrame(n,frame.view,t,normalize_or(cross(n,t),frame.bitangent));
+    var s=composite_registered_surface(composite_surface_sample(folded));
+    s.coat_tangent=t;
+    s.normal_variance=sampled.offline_normal_variance;
+    if sampled.has_clearcoat_normal {s.coat_normal=normalize_or(frame.tangent*sampled.clearcoat_normal_tangent.x+frame.bitangent*sampled.clearcoat_normal_tangent.y+frame.normal*sampled.clearcoat_normal_tangent.z,frame.normal);}
+    return RegisteredLayerSample(s,f,folded.geometry_opacity*sampled.base_alpha,
+        sampled.texture_contract_valid && folded.specular_ior>0.0 && folded.index_of_refraction>0.0);
+}
 fn composite_evaluate_native_optical(
     surface: SurfaceSample,
     frame: ShadingFrame,
@@ -1671,6 +1686,7 @@ fn composite_evaluate_native_optical(
     optical_program_index: u32,
     parameters: PrismSurfaceParameters,
     uv: vec2<f32>,
+    footprint: f32,
 ) -> RegisteredOpticalResponse {
     var invalid: RegisteredOpticalResponse;
     invalid.reflectance = vec3<f32>(0.0);
@@ -1684,7 +1700,7 @@ fn composite_evaluate_native_optical(
     let registered_surface = composite_registered_surface(surface);
     let registered_frame = RegisteredFrame(frame.normal, frame.view, frame.tangent, frame.bitangent);
     let registered_geometry = RegisteredGeometry(
-        world_position, frame.normal, frame.tangent, frame.bitangent, uv, 0u,
+        world_position, frame.normal, frame.tangent, frame.bitangent, uv, 0u, footprint, 1u,
     );
     let environment = RegisteredEnvironment(
         vec3<f32>(0.0), 0u,
@@ -3415,6 +3431,11 @@ mod gbuffer_gpu_contract_tests {
     }
 
     fn fixture_with_parameter_capacity(response_link: Option<&str>, optical: Option<&prism_render_material::MaterialExecutionTables>, minimum_words: usize) -> Option<Fixture> {
+        fixture_with_layer_texture_capacity(response_link,optical,minimum_words,2,1)
+    }
+
+    fn fixture_with_layer_texture_capacity(response_link:Option<&str>,optical:Option<&prism_render_material::MaterialExecutionTables>,minimum_words:usize,texture_count:u64,atlas_edge:u32) -> Option<Fixture> {
+        let vt_page_table_bytes=if atlas_edge>1 {MATERIAL_VT_PAGE_TABLE_BYTES*texture_count}else{MATERIAL_VT_PAGE_TABLE_BYTES};
         let extent = rhi::Extent3d::new_2d(WIDTH, HEIGHT);
         let mut runtime = match RenderRuntime::headless(WgpuInstance::new(), extent) {
             Ok(runtime) => runtime,
@@ -3574,11 +3595,11 @@ mod gbuffer_gpu_contract_tests {
             cast_slice(&[0u32, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0]),
         );
         let texture_rows = runtime.device().create_buffer(&BufferDescriptor::new(
-            MATERIAL_TEXTURE_ROW_BYTES * 2,
+            MATERIAL_TEXTURE_ROW_BYTES * texture_count,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let vt_page_table = runtime.device().create_buffer(&BufferDescriptor::new(
-            MATERIAL_VT_PAGE_TABLE_BYTES,
+            vt_page_table_bytes,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let vt_config = runtime.device().create_buffer(&BufferDescriptor::new(
@@ -3587,7 +3608,7 @@ mod gbuffer_gpu_contract_tests {
         ));
         let vt_atlas = runtime.device().create_texture(&TextureDescriptor {
             label: Some("lighting-test-vt-atlas".into()),
-            size: prism_render_driver::Extent3d::new_2d(1, 1),
+            size: prism_render_driver::Extent3d::new_2d(atlas_edge,atlas_edge),
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -3654,9 +3675,9 @@ mod gbuffer_gpu_contract_tests {
             optical_nodes,
             optical_nodes_size_bytes,
             texture_rows,
-            texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES * 2,
+            texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES * texture_count,
             vt_page_table,
-            vt_page_table_size_bytes: MATERIAL_VT_PAGE_TABLE_BYTES,
+            vt_page_table_size_bytes: vt_page_table_bytes,
             vt_config,
             vt_config_size_bytes: MATERIAL_VT_CONFIG_BYTES,
             vt_atlas_view,
@@ -3689,7 +3710,7 @@ mod gbuffer_gpu_contract_tests {
                             .max(7 + prism_render_material::SURFACE_MAX_WORDS))
                         as u64,
                     texture_rows: Some(texture_rows),
-                    texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES * 2,
+                    texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES * texture_count,
                     execution_plans: Some(execution_plans),
                     execution_plans_size_bytes: MATERIAL_PLAN_ROW_BYTES * 3,
                     execution_programs: Some(execution_programs),

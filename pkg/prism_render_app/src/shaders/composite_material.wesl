@@ -11,6 +11,9 @@ import prism_render_material::shaders::material_sample::{
     material_texture_record_is_valid,
     sampled_material_defaults,
     sample_texture_slot,
+    material_folded_parameters,
+    sample_layer_texture,
+    material_layer_tangent,
 };
 import prism_render_app::shaders::brdf::{
     DirectLightSample,
@@ -77,6 +80,29 @@ fn composite_neutral_surface() -> PrismSurfaceParameters {
 
 fn prism_layer_decode_surface(words: array<u32, PRISM_SURFACE_MAX_WORDS>, mask: u32) -> PrismSurfaceParameters {
     return prism_unpack_surface(words, mask);
+}
+fn composite_layer_fold(surface: PrismSurfaceParameters,sampled: SampledMaterial) -> PrismSurfaceParameters {
+    return material_folded_parameters(surface,sampled);
+}
+fn composite_layer_tangent(normal:vec3<f32>,tangent:vec3<f32>) -> vec3<f32> {
+    return material_layer_tangent(normal,tangent);
+}
+
+fn composite_layer_sample(texture_offset:u32, parameters:PrismSurfaceParameters, uv:vec2<f32>, footprint:f32, start:u32, count:u32, total:u32) -> SampledMaterial {
+    var sampled=sampled_material_defaults(parameters);
+    sampled.texture_contract_valid=false;
+    if count>32u || start>total || count>total-start {return sampled;}
+    let length=arrayLength(&composite_material_textures);
+    if texture_offset>length || total>length-texture_offset {return sampled;}
+    sampled.texture_contract_valid=true;
+    for(var i=0u;i<count;i+=1u) {
+        let row=composite_material_textures[texture_offset+start+i];
+        if !material_texture_record_is_valid(row) || !(row.semantic<=7u || (row.semantic>=11u && row.semantic<=41u)) {sampled.texture_contract_valid=false;return sampled;}
+        let texel=sample_layer_texture(row,uv,composite_surface_texture_lod(row,footprint));
+        if !texel.valid {sampled.texture_contract_valid=false;return sampled;}
+        sampled=fold_material_texel(row,texel.value,parameters.normal_scale,sampled);
+    }
+    return sampled;
 }
 
 fn composite_surface_texture_lod(row: PrismMaterialTexture, footprint: f32) -> f32 {

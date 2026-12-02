@@ -155,6 +155,12 @@ fn compile_directional(
             (layout.hash() >> 32) as u32,
             layout.word_count()
         ));
+        source.push_str("var layer_texture_end=custom.header.texture_count;\n");
+        for slot in layout.slots() {
+            let offset = slot.offset_words + slot.surface_words + 9;
+            source.push_str(&format!("let layer_texture_start{offset}=prism_layer_parameter_word(custom,{offset}u); let layer_texture_count{offset}=prism_layer_parameter_word(custom,{}u); if(layer_texture_start{offset}!=layer_texture_end || layer_texture_count{offset}>32u || layer_texture_end>128u || layer_texture_count{offset}>128u-layer_texture_end) {{return layer_invalid;}} layer_texture_end+=layer_texture_count{offset};\n",offset+1));
+        }
+        source.push_str("if(layer_texture_end!=prism_layer_parameter_word(custom,9u)) {return layer_invalid;}\n");
     }
     for (i, node) in program.nodes().iter().enumerate() {
         if let Some(layout) = layout {
@@ -295,12 +301,14 @@ fn emit_bound_terminal(
 ) {
     let base = slot.offset_words;
     let count = slot.surface_words;
+    let texture_offset = base + count + 9;
+    let texture_count = texture_offset + 1;
     let v = |start| {
         format!("vec3<f32>(bitcast<f32>(prism_layer_parameter_word(custom,{}u)),bitcast<f32>(prism_layer_parameter_word(custom,{}u)),bitcast<f32>(prism_layer_parameter_word(custom,{}u)))",base+count+start,base+count+start+1,base+count+start+2)
     };
     out.push_str(&format!("var layer_words{i}:array<u32,{}>;\nfor(var layer_word{i}=0u;layer_word{i}<{count}u;layer_word{i}+=1u) {{let word=prism_layer_parameter_word(custom,{base}u+layer_word{i}); if(!prism_optical_finite(bitcast<f32>(word))) {{return layer_invalid;}} layer_words{i}[layer_word{i}]=word;}}\nlet layer_parameters{i}=prism_layer_decode_surface(layer_words{i},{}u);\nlet layer_nn{i}={}; let layer_tt{i}={}; let layer_beam{i}={};\n",
         crate::SURFACE_MAX_WORDS, crate::directional_parameters::DIRECTIONAL_PARAMETER_LOBES.bits(),v(0),v(3),v(6)));
-    out.push_str(&format!("if(!prism_layer_frame_valid(layer_nn{i},layer_tt{i},layer_beam{i}) || layer_parameters{i}.geometry_opacity<0.0 || layer_parameters{i}.geometry_opacity>1.0 || layer_parameters{i}.specular_ior<=0.0 || layer_parameters{i}.index_of_refraction<=0.0 || (layer_parameters{i}.thin_walled!=0.0 && layer_parameters{i}.thin_walled!=1.0)) {{return layer_invalid;}}\nlet layer_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tr{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tr{i}-layer_n{i}*dot(layer_tr{i},layer_n{i}));\nlet layer_f{i}=RegisteredFrame(layer_n{i},layer_view,layer_tangent{i},cross(layer_n{i},layer_tangent{i}));\nlet layer_s{i}=prism_layer_surface(layer_parameters{i},layer_f{i});\nlet layer_e{i}=layer_s{i}.emissive; let layer_c{i}=layer_parameters{i}.geometry_opacity; let layer_o{i}=layer_beam{i};\nlet layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"));
+    out.push_str(&format!("if(!prism_layer_frame_valid(layer_nn{i},layer_tt{i},layer_beam{i}) || layer_parameters{i}.geometry_opacity<0.0 || layer_parameters{i}.geometry_opacity>1.0 || layer_parameters{i}.specular_ior<=0.0 || layer_parameters{i}.index_of_refraction<=0.0 || (layer_parameters{i}.thin_walled!=0.0 && layer_parameters{i}.thin_walled!=1.0)) {{return layer_invalid;}}\nlet layer_frame_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tr{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tr{i}-layer_frame_n{i}*dot(layer_tr{i},layer_frame_n{i}));\nlet layer_base_f{i}=RegisteredFrame(layer_frame_n{i},layer_view,layer_tangent{i},cross(layer_frame_n{i},layer_tangent{i}));\nlet layer_sample{i}=prism_layer_sample(layer_parameters{i},layer_base_f{i},surface.geometry,custom,prism_layer_parameter_word(custom,{texture_offset}u),prism_layer_parameter_word(custom,{texture_count}u)); if(!layer_sample{i}.valid) {{return layer_invalid;}} let layer_s{i}=layer_sample{i}.sample; let layer_f{i}=layer_sample{i}.frame; let layer_n{i}=layer_f{i}.normal;\nlet layer_e{i}=layer_s{i}.emissive; let layer_c{i}=layer_sample{i}.coverage; let layer_o{i}=layer_beam{i};\nlet layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"));
 }
 
 #[cfg(test)]

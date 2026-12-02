@@ -274,6 +274,25 @@ pub enum MaterialOpticalSourceStatus {
 }
 
 impl MaterialRuntimeResponse {
+    /// Assign the artifact's existing texture rows to the base prefix and
+    /// dependency-ordered layers. This changes resource data, not executable
+    /// source. A rejected partition preserves the previous response.
+    pub fn bind_layer_texture_partition(
+        &mut self,
+        base: u32,
+        counts: &[u32],
+    ) -> Result<(), MaterialArtifactError> {
+        let data = self
+            .record
+            .optical_parameters
+            .as_ref()
+            .ok_or(OpticalCodegenError::InvalidTerminalPayload)?;
+        let mut candidate = data.clone();
+        candidate.set_texture_partition(base, counts)?;
+        candidate.validate_textures(&self.record.textures)?;
+        self.record.optical_parameters = Some(candidate);
+        Ok(())
+    }
     /// Returns the explicit optical source state without inferring it from a
     /// renderer-side table or from a default program.
     #[must_use]
@@ -642,8 +661,10 @@ impl MaterialArtifact {
                 terminals.push(terminal);
             }
             response.optical_response_source=Some(prism_render_material::directional_codegen::compile_bound_directional_response_body(program,&layout)?);
-            response.record.optical_parameters =
-                Some(DirectionalParameterBlock::new(layout, terminals)?);
+            let counts = vec![0; terminals.len()];
+            let mut block = DirectionalParameterBlock::new(layout, terminals)?;
+            block.set_texture_partition(response.record.textures.len() as u32, &counts)?;
+            response.record.optical_parameters = Some(block);
         }
         Ok(response)
     }

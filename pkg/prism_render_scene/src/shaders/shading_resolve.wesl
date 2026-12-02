@@ -2899,6 +2899,8 @@ fn shading_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             );
         }
     }
+    geometry.uv_footprint=max(length(uv_gradients[0]),length(uv_gradients[1]));
+    geometry.footprint_valid=select(0u,1u,normal_uv_footprint_valid);
     let parameter_words = prism_packed_word_count(material_header.lobe_mask);
     let parameter_heap_words = arrayLength(&material_parameters);
     if material_header.parameter_size != parameter_words * 4u

@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（开发增量见 §17.7.9、§17.9.6 和核验文档 §8.29；Metal 方向性分层及既有主帧、GI 与单材质 reference 结果保留其原始范围。完整动态 GPU 层栈、作者工具、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（开发增量见 §17.7.11、§17.9.6 和核验文档 §8.31；Metal 方向性层参数/纹理/VT 及既有主帧、GI 与单材质 reference 结果保留其原始范围。完整动态 GPU 层栈、作者工具、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/静态 GPU 核心、实例到 registry 的 CPU 事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.9，开发与验收状态见核验文档 §8.29。L0–L3 整体仍未完成，静态 GPU 局部对照不代表完整分层交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层运行时参数与纹理、实例 registry 事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.11，开发与验收状态见核验文档 §8.31。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，局部 GPU 对照不代表完整分层交付。
 
 ---
 
@@ -1924,8 +1924,8 @@ Substrate 完成或 AAA 画质/预算达标。
 
 方向性终端增加独立、版本化参数 span，复用既有参数 heap 和 COW allocation，不新增 GPU
 storage binding。ABI9 在 header 尾部追加 offset/word-count，原 surface span 保持精确长度；
-schema 生成 ABI 版本，九个 header mirror 有位置/类型一致性门禁。ABI8 读取窗口补零新增
-字段，未知版本或截断拒绝；旧 shader/package 必须按 ABI9 重编译，不能跨版本直接混用。
+schema 生成 ABI 版本，九个 header mirror 有位置/类型一致性门禁。当前只支持 ABI9；项目
+未发布，不保留 ABI8 读取窗口或旧字段别名。shader/package 必须按当前 ABI 重编译。
 
 `DirectionalParameterLayout` 由图与固定字段布局生成，数值、实例身份、heap 地址不进入
 executable。每层使用既有 packed OpenPBR schema，独立 normal/tangent/beam；上传时填入
@@ -1937,6 +1937,30 @@ Metal 测试证明同 pipeline 数值更新、两个 GI hit 材质共用一程�
 owner、跨度、地址、IOR 和薄壁布尔值清除响应。仍缺每层 texture/normal-map/VT 的归属与
 绑定、动态界面/介质/权重输入。runtime ParameterBlend 当前明确拒绝，不能把已混合终端
 当成独立参数继续更新；静态 resolver 入口保留。该增量不关闭完整 L0–L3。
+
+#### 17.7.11 每层纹理归属、独立采样与当前版本（2026-12-02）
+
+方向性参数块统一为 version 2：基础表面的纹理前缀与各层依赖顺序区间形成完整分区，
+每层最多 32 行、总计最多 128 行。区间由 CPU 构造，不允许交叠、遗漏或越过材质资源范围；
+registry/definition 在发布前验证总数和层可消费语义。header.texture_count 仅暴露基础前缀，
+texture allocation、资源快照与 lease 仍持有所有行，避免基础 fold 重复消费层贴图。
+上传填入真实 texture heap 起点，shader 同时核对它及参数 span owner/generation/revision。
+
+Native/GI 每层独立折叠 OpenPBR 参数与法线，复用已有 sampler/VT、sRGB、normal scale 和
+离线法线方差语义；法线改变后重建正交切线帧，coat normal 保持自己的局部变换。共享
+`material_folded_parameters` 避免两端复制字段映射。Native 使用显式 UV footprint 选择 LOD，
+registered geometry 带 footprint/valid；GI 当前无 ray differential，明确使用 LOD0 近似。
+层的显式贴图在资源失效时拒绝，不能自动变为白色或平法线；VT 地址只解析一次再采样。
+
+authoring 提供事务式 `bind_layer_texture_partition`，实例使用唯一 `layer:N:texture:M` 字段，
+没有同一槽位的平面别名。纹理/驻留和数值更新不生成 shader 新源码；资源布局与实际 lease
+进入既有分组和不可变 publication。按未发布项目要求移除 ABI8 decoder，不保留旧参数块版本。
+
+物理 Metal 已通过独立颜色/法线、法线方差、portable→VT 切换、GI hit→candidate、纹理
+owner 失配及越界/交叠/未知语义/失效 generation 的局部门禁。完整资产主帧发布、阴影/cutout
+共享覆盖、ray footprint、真实 GI 光照、动态界面/介质/权重、参数域混合、PT 参考、作者工具
+与跨后端/性能预算仍需完成；不能将本轮通过扩展为完整 Substrate 或 AAA 签发。
+
 
 
 ## 18. 2026-11-12 当前 code-truth（不改写历史）

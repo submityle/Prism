@@ -225,7 +225,22 @@ impl InstanceOverrideSchema {
             );
         }
         for (index, reference) in textures.iter().enumerate() {
-            let name = alloc::format!("texture:{index}");
+            let name = record
+                .optical_parameters
+                .as_ref()
+                .and_then(|data| {
+                    data.texture_ranges()
+                        .iter()
+                        .enumerate()
+                        .find(|(_, range)| {
+                            index >= range.start as usize
+                                && index < (range.start + range.count) as usize
+                        })
+                        .map(|(layer, range)| {
+                            alloc::format!("layer:{layer}:texture:{}", index - range.start as usize)
+                        })
+                })
+                .unwrap_or_else(|| alloc::format!("texture:{index}"));
             schema.fields.insert(
                 name.clone(),
                 InstanceOverrideField {

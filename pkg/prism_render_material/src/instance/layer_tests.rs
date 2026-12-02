@@ -46,6 +46,59 @@ fn layered_store() -> MaterialInstanceStore {
 }
 
 #[test]
+fn layer_texture_overrides_use_one_unambiguous_slot_and_keep_program_identity() {
+    let mut d = layered_descriptor();
+    d.template.textures = vec![crate::GpuMaterialTexture::non_virtual(11, 1, 3, 2)];
+    d.default_textures = vec![texture_ref(1)];
+    d.template
+        .optical_parameters
+        .as_mut()
+        .unwrap()
+        .set_texture_partition(0, &[1])
+        .unwrap();
+    d.override_schema =
+        InstanceOverrideSchema::from_surface(&d.template, &d.default_textures).unwrap();
+    assert!(d.override_schema.field("texture:0").is_none());
+    assert!(d.override_schema.field("layer:0:texture:0").is_some());
+    let mut store = MaterialInstanceStore::new(context()).unwrap();
+    let definition = MaterialDefinition::new(d).unwrap();
+    let key = definition.program_key();
+    store.publish_definition(definition).unwrap();
+    let prepared = store
+        .prepare(
+            &[request(
+                1,
+                1,
+                vec![InstanceOverride {
+                    field: "layer:0:texture:0".into(),
+                    value: Some(InstanceOverrideValue::Texture(texture_ref(2))),
+                }],
+            )],
+            &Resolver::default(),
+        )
+        .unwrap();
+    assert_eq!(prepared.accepted().len(), 1, "{:?}", prepared.rejected());
+    let result = store.commit(prepared).unwrap();
+    let instance = &result.published[0];
+    assert_eq!(instance.definition().program_key(), key);
+    assert_eq!(instance.record().textures[0].generation, 2);
+    assert_eq!(
+        instance.record().header(0, 0, 1).texture_count,
+        0,
+        "layer maps must not enter base fold"
+    );
+    assert_eq!(
+        instance
+            .record()
+            .optical_parameters
+            .as_ref()
+            .unwrap()
+            .texture_count(),
+        1
+    );
+}
+
+#[test]
 fn layer_values_change_content_and_preserve_program_and_layout() {
     let mut store = layered_store();
     let batch = store

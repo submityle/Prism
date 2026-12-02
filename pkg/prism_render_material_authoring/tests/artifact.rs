@@ -587,6 +587,23 @@ fn artifact_runtime_response_carries_admitted_optical_program() {
     assert_eq!(first_data.layout(), second_data.layout());
     assert_ne!(first_data.pack(), second_data.pack());
     assert_eq!(first.record.optical_program, second.record.optical_program);
+    let mut textured = first.clone();
+    textured.record.textures = vec![
+        prism_render_material::GpuMaterialTexture::non_virtual(3, 1, 0, 3),
+        prism_render_material::GpuMaterialTexture::non_virtual(4, 1, 3, 4),
+    ];
+    textured.bind_layer_texture_partition(0, &[2]).unwrap();
+    assert_eq!(
+        textured.optical_response_source,
+        first.optical_response_source
+    );
+    assert_eq!(textured.record.header(0, 0, 1).texture_count, 0);
+    let previous = textured.clone();
+    assert!(textured.bind_layer_texture_partition(0, &[1]).is_err());
+    assert_eq!(
+        textured, previous,
+        "failed resource assignment must leave previous response intact"
+    );
 }
 
 #[test]

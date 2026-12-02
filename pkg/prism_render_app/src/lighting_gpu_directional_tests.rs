@@ -16,15 +16,20 @@ use prism_render_shading::layered::{
 
 #[test]
 fn physical_gpu_directional_layered_response_matches_cpu_with_independent_normals() {
-    run_directional_layered_response(false);
+    run_directional_layered_response(false, false);
 }
 
 #[test]
 fn physical_gpu_bound_layers_update_without_rebuilding_the_pipeline() {
-    run_directional_layered_response(true);
+    run_directional_layered_response(true, false);
 }
 
-fn run_directional_layered_response(bound: bool) {
+#[test]
+fn physical_gpu_layers_sample_independent_portable_textures_and_normal_maps() {
+    run_directional_layered_response(true, true);
+}
+
+fn run_directional_layered_response(bound: bool, textured: bool) {
     let mut baselines = Vec::new();
     for (tilted, nested, swapped, density) in [
         (false, false, false, 1.0),
@@ -113,16 +118,24 @@ fn run_directional_layered_response(bound: bool) {
         tables
             .register_optical_program_with_source(program.clone(), body)
             .unwrap();
-        let Some(f) = fixture_with_parameter_capacity(
+        let Some(f) = fixture_with_layer_texture_capacity(
             Some(&link),
             Some(&tables),
             if bound { 1024 } else { 0 },
+            if textured { 4 } else { 2 },
+            if textured { 2 } else { 1 },
         ) else {
             return;
         };
         let queue = f.runtime.queue();
         let target = f.target;
-        for mutation in 0..if bound { 8 } else { 1 } {
+        for mutation in 0..if textured {
+            14
+        } else if bound {
+            8
+        } else {
+            1
+        } {
             if mutation == 1 {
                 top.parameters.base_color = [0.52, 0.11, 0.34, 1.0];
                 top.parameters.specular_roughness = 0.67;
@@ -153,11 +166,111 @@ fn run_directional_layered_response(bound: bool) {
                         }
                     })
                     .collect();
-                let block = DirectionalParameterBlock::new(layout.clone(), terminals).unwrap();
+                let mut block = DirectionalParameterBlock::new(layout.clone(), terminals).unwrap();
+                if textured {
+                    let counts = layout
+                        .slots()
+                        .iter()
+                        .map(|slot| {
+                            match program
+                                .nodes()
+                                .iter()
+                                .find(|n| n.id == slot.node)
+                                .unwrap()
+                                .op
+                            {
+                                prism_render_material::OpticalOp::SurfaceClosure {
+                                    content_hash: 1 | 2,
+                                    ..
+                                } => 2,
+                                _ => 0,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    block.set_texture_partition(0, &counts).unwrap();
+                    header.texture_offset = 0;
+                    header.texture_count = 0;
+                    let mut rows = Vec::new();
+                    for slot in layout.slots() {
+                        let hash = match program
+                            .nodes()
+                            .iter()
+                            .find(|n| n.id == slot.node)
+                            .unwrap()
+                            .op
+                        {
+                            prism_render_material::OpticalOp::SurfaceClosure {
+                                content_hash,
+                                ..
+                            } => content_hash,
+                            _ => 0,
+                        };
+                        if matches!(hash, 1 | 2) {
+                            for (slot, semantic) in [
+                                (if hash == 1 { 0 } else { 2 }, 0),
+                                (if hash == 1 { 1 } else { 3 }, 3),
+                            ] {
+                                let semantic = if mutation == 1 && semantic == 3 {
+                                    11
+                                } else {
+                                    semantic
+                                };
+                                rows.push(if mutation == 1 {
+                                    GpuMaterialTexture::with_virtual_texture(
+                                        slot,
+                                        1,
+                                        semantic,
+                                        0,
+                                        100 + slot,
+                                        1,
+                                        1,
+                                        1,
+                                    )
+                                } else {
+                                    GpuMaterialTexture::with_portable_atlas(
+                                        slot, 1, semantic, 0, 1, 1, 1,
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    if mutation == 10 {
+                        rows[0].semantic = u32::MAX;
+                    }
+                    if mutation == 11 {
+                        rows[0].generation = 0;
+                    }
+                    queue.write_buffer(f.texture_rows, 0, cast_slice(&rows));
+                    queue.write_buffer(f.vt_config, 0, cast_slice(&[1u32, 4, 1, 1, 2, 1, 0, 0]));
+                    queue.write_buffer(
+                        f.vt_page_table,
+                        0,
+                        cast_slice(&[100u32, 0, 0, 0, 101, 0, 0, 1, 102, 0, 0, 2, 103, 0, 0, 3]),
+                    );
+                    let texels = layer_test_texels(mutation == 1)
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<u8>>();
+                    queue.write_texture(
+                        rhi::TextureWrite {
+                            texture: f.vt_atlas,
+                            mip_level: 0,
+                            origin: [0, 0, 0],
+                            size: Extent3d::new_2d(2, 2),
+                        },
+                        &texels,
+                        rhi::ImageDataLayout {
+                            offset: 0,
+                            bytes_per_row: Some(8),
+                            rows_per_image: Some(2),
+                        },
+                    );
+                }
                 header.optical_parameter_offset = heap.len() as u32;
                 header.optical_parameter_size = layout.word_count();
                 heap.extend(block.pack_for_owner(
                     header.parameter_offset,
+                    header.texture_offset,
                     header.generation,
                     header.revision,
                 ));
@@ -175,6 +288,20 @@ fn run_directional_layered_response(bound: bool) {
                         heap[base + layout.slots()[0].offset_words as usize + 17] =
                             0.5_f32.to_bits()
                     }
+                    8 => {
+                        heap[base
+                            + layout.slots()[1].offset_words as usize
+                            + layout.slots()[1].surface_words as usize
+                            + 9] = u32::MAX
+                    }
+                    9 => {
+                        heap[base
+                            + layout.slots()[0].offset_words as usize
+                            + layout.slots()[0].surface_words as usize
+                            + 10] = u32::MAX
+                    }
+                    12 => heap[base + 10] ^= 1,
+                    13 => header.texture_offset = 1,
                     _ => {}
                 }
             }
@@ -246,7 +373,7 @@ fn run_directional_layered_response(bound: bool) {
             if mutation >= 2 {
                 assert!(
                     words[..16].iter().all(|value| *value == 0.0),
-                    "invalid span/layout/owner must clear response"
+                    "mutation={mutation}: invalid span/layout/owner must clear response"
                 );
                 assert_eq!(
                     hdr[0], [0.0; 4],
@@ -254,7 +381,7 @@ fn run_directional_layered_response(bound: bool) {
                 );
                 continue;
             }
-            struct Provider([DirectionalOpticalTerminal; 3]);
+            struct Provider([DirectionalOpticalTerminal; 3], Option<[[u8; 4]; 4]>, bool);
             impl LayeredSurfaceProvider for Provider {
                 fn terminal(
                     &self,
@@ -263,11 +390,28 @@ fn run_directional_layered_response(bound: bool) {
                     _: &LayeredShadingContext,
                 ) -> Option<LayeredTerminal> {
                     let t = *self.0.get(h.checked_sub(1)? as usize)?;
-                    // Actual tangent basis of the seeded Y-up surface: T=Z, B=X.
+                    let mut surface = surface_sample_from_parameters(&t.parameters);
+                    let mut normal = [t.normal[1], t.normal[2], t.normal[0]];
+                    let tangent = [t.tangent[1], t.tangent[2], t.tangent[0]];
+                    if let Some(texels) = self.1 {
+                        if matches!(h, 1 | 2) {
+                            let index = if h == 1 { 0 } else { 2 };
+                            for c in 0..3 {
+                                surface.base_color[c] *=
+                                    prism_render_shading::srgb_channel_to_linear(
+                                        f32::from(texels[index][c]) / 255.0,
+                                    );
+                            }
+                            normal = layer_test_normal(normal, tangent, texels[index + 1]);
+                            if self.2 {
+                                surface.normal_variance = f32::from(texels[index + 1][3]) / 255.0;
+                            }
+                        }
+                    }
                     Some(LayeredTerminal {
-                        surface: surface_sample_from_parameters(&t.parameters),
-                        normal: [t.normal[1], t.normal[2], t.normal[0]],
-                        tangent: [t.tangent[1], t.tangent[2], t.tangent[0]],
+                        surface,
+                        normal,
+                        tangent,
                         beam_transmittance: t.beam_transmittance,
                     })
                 }
@@ -295,8 +439,16 @@ fn run_directional_layered_response(bound: bool) {
                 uv_footprint: None,
                 uv_footprint_area: None,
             };
-            cpu.prepare(&mut work, &Provider([top, bottom, upper]), &ctx)
-                .unwrap();
+            cpu.prepare(
+                &mut work,
+                &Provider(
+                    [top, bottom, upper],
+                    textured.then(|| layer_test_texels(mutation == 1)),
+                    textured && mutation == 1,
+                ),
+                &ctx,
+            )
+            .unwrap();
             let expected = cpu
                 .integrate_direct_samples(
                     &mut work,
@@ -344,4 +496,34 @@ fn run_directional_layered_response(bound: bool) {
             "independent normal, layer order and absorption must affect actual GPU output"
         );
     }
+}
+
+fn layer_test_texels(changed: bool) -> [[u8; 4]; 4] {
+    [
+        [if changed { 220 } else { 128 }, 170, 80, 255],
+        [191, 128, 238, 255],
+        [90, if changed { 110 } else { 210 }, 240, 255],
+        [128, 166, 249, 255],
+    ]
+}
+
+fn layer_test_normal(n: [f32; 3], t: [f32; 3], texel: [u8; 4]) -> [f32; 3] {
+    let normalize = |v: [f32; 3]| {
+        let len = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.map(|x| x / len)
+    };
+    let n = normalize(n);
+    let d = (0..3).map(|c| t[c] * n[c]).sum::<f32>();
+    let t = normalize(core::array::from_fn(|c| t[c] - d * n[c]));
+    let b = [
+        n[1] * t[2] - n[2] * t[1],
+        n[2] * t[0] - n[0] * t[2],
+        n[0] * t[1] - n[1] * t[0],
+    ];
+    let map = normalize(core::array::from_fn(|c| {
+        f32::from(texel[c]) / 255.0 * 2.0 - 1.0
+    }));
+    normalize(core::array::from_fn(|c| {
+        t[c] * map[0] + b[c] * map[1] + n[c] * map[2]
+    }))
 }

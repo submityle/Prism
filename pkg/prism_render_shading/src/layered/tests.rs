@@ -392,6 +392,8 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
         bitangent: context().frame.bitangent,
         uv: [0.25, 0.75],
         flags: SurfaceReconstructionFlags::default(),
+        uv_footprint: 0.1,
+        footprint_valid: 1,
     };
     let ctx = CpuResponseContext {
         program_id: ProgramId(42),

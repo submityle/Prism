@@ -7,15 +7,20 @@ struct NativeLayerPrepared {
 }
 
 fn prism_layer_block_matches(custom: RegisteredCustomData, low: u32, high: u32, words: u32) -> bool {
-    if prism_layer_parameter_length(custom) != words || words < 8u { return false; }
-    return prism_layer_parameter_word(custom,0u)==1u
+    if prism_layer_parameter_length(custom) != words || words < 12u { return false; }
+    return prism_layer_parameter_word(custom,0u)==2u
         && prism_layer_parameter_word(custom,1u)==low
         && prism_layer_parameter_word(custom,2u)==high
         && prism_layer_parameter_word(custom,3u)==words
         && prism_layer_parameter_word(custom,4u)==custom.header.parameter_offset
         && prism_layer_parameter_word(custom,5u)==custom.header.generation
         && prism_layer_parameter_word(custom,6u)==custom.header.revision
-        && prism_layer_parameter_word(custom,7u)==9u;
+        && prism_layer_parameter_word(custom,7u)==9u
+        && prism_layer_parameter_word(custom,8u)==custom.header.texture_count
+        && prism_layer_parameter_word(custom,9u)<=128u
+        && prism_layer_parameter_word(custom,8u)<=prism_layer_parameter_word(custom,9u)
+        && prism_layer_parameter_word(custom,10u)==custom.header.texture_offset
+        && prism_layer_parameter_word(custom,11u)==0u;
 }
 
 fn prism_layer_frame_valid(n: vec3<f32>, t: vec3<f32>, beam: vec3<f32>) -> bool {

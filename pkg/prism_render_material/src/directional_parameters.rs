@@ -10,13 +10,21 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 
-pub const DIRECTIONAL_PARAMETER_VERSION: u32 = 1;
-pub const DIRECTIONAL_PARAMETER_HEADER_WORDS: usize = 8;
+pub const DIRECTIONAL_PARAMETER_VERSION: u32 = 2;
+pub const DIRECTIONAL_PARAMETER_HEADER_WORDS: usize = 12;
 pub const DIRECTIONAL_PARAMETER_OWNER_WORD: usize = 4;
 /// Every supported physical lobe has a stable slot, including a zero-weight
 /// lobe that an instance may enable without changing executable topology.
 pub const DIRECTIONAL_PARAMETER_LOBES: LobeMask = LobeMask::KHR_REGION.union(LobeMask::THIN_FILM);
 pub const MAX_DIRECTIONAL_PARAMETER_WORDS: usize = 16_384;
+pub const MAX_LAYER_TEXTURES: u32 = 32;
+pub const MAX_OPTICAL_TEXTURES: u32 = 128;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DirectionalTextureRange {
+    pub start: u32,
+    pub count: u32,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DirectionalParameterSlot {
@@ -58,7 +66,7 @@ impl DirectionalParameterLayout {
                     surface_words,
                 });
                 words = words
-                    .checked_add(surface_words + 9)
+                    .checked_add(surface_words + 11)
                     .ok_or(OpticalCodegenError::SourceTooLarge)?;
             }
         }
@@ -105,6 +113,8 @@ impl DirectionalParameterLayout {
 pub struct DirectionalParameterBlock {
     layout: Arc<DirectionalParameterLayout>,
     terminals: Vec<DirectionalOpticalTerminal>,
+    base_texture_count: u32,
+    texture_ranges: Vec<DirectionalTextureRange>,
 }
 
 impl DirectionalParameterBlock {
@@ -118,13 +128,76 @@ impl DirectionalParameterBlock {
         for terminal in &terminals {
             terminal.validate()?;
         }
-        Ok(Self { layout, terminals })
+        let texture_ranges = alloc::vec![DirectionalTextureRange::default();terminals.len()];
+        Ok(Self {
+            layout,
+            terminals,
+            base_texture_count: 0,
+            texture_ranges,
+        })
     }
     pub fn layout(&self) -> &Arc<DirectionalParameterLayout> {
         &self.layout
     }
     pub fn terminals(&self) -> &[DirectionalOpticalTerminal] {
         &self.terminals
+    }
+    pub fn base_texture_count(&self) -> u32 {
+        self.base_texture_count
+    }
+    pub fn texture_ranges(&self) -> &[DirectionalTextureRange] {
+        &self.texture_ranges
+    }
+    pub fn texture_count(&self) -> u32 {
+        self.texture_ranges
+            .last()
+            .map_or(self.base_texture_count, |r| r.start + r.count)
+    }
+    pub fn validate_textures(
+        &self,
+        rows: &[crate::GpuMaterialTexture],
+    ) -> Result<(), OpticalCodegenError> {
+        if rows.len() != self.texture_count() as usize {
+            return Err(OpticalCodegenError::InvalidTerminalPayload);
+        }
+        for range in &self.texture_ranges {
+            for row in &rows[range.start as usize..(range.start + range.count) as usize] {
+                if !matches!(row.semantic,0..=7|11..=41)
+                    || row.generation == 0
+                    || row.index == u32::MAX
+                    || row.sampler_index == u32::MAX
+                {
+                    return Err(OpticalCodegenError::InvalidTerminalPayload);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// All rows form one exact partition: base prefix, then dependency-ordered
+    /// layers. No overlap, orphaned row or cross-material address is permitted.
+    pub fn set_texture_partition(
+        &mut self,
+        base: u32,
+        counts: &[u32],
+    ) -> Result<(), OpticalCodegenError> {
+        if counts.len() != self.terminals.len() || base > MAX_OPTICAL_TEXTURES {
+            return Err(OpticalCodegenError::InvalidTerminalPayload);
+        }
+        let mut end = base;
+        let mut ranges = Vec::with_capacity(counts.len());
+        for &count in counts {
+            if count > MAX_LAYER_TEXTURES {
+                return Err(OpticalCodegenError::InvalidTerminalPayload);
+            }
+            ranges.push(DirectionalTextureRange { start: end, count });
+            end = end
+                .checked_add(count)
+                .filter(|&n| n <= MAX_OPTICAL_TEXTURES)
+                .ok_or(OpticalCodegenError::InvalidTerminalPayload)?;
+        }
+        self.base_texture_count = base;
+        self.texture_ranges = ranges;
+        Ok(())
     }
     /// Failure preserves the previous admitted value and all other slots.
     pub fn set_terminal(
@@ -149,7 +222,8 @@ impl DirectionalParameterBlock {
             self.layout.words,
         ]);
         words.extend([0, 0, 0, crate::MATERIAL_ABI_VERSION]);
-        for terminal in &self.terminals {
+        words.extend([self.base_texture_count, self.texture_count(), 0, 0]);
+        for (terminal, range) in self.terminals.iter().zip(&self.texture_ranges) {
             words.extend(
                 SurfaceParameterBlock::from_full(&terminal.parameters, DIRECTIONAL_PARAMETER_LOBES)
                     .pack(),
@@ -162,13 +236,21 @@ impl DirectionalParameterBlock {
                     .chain(terminal.beam_transmittance)
                     .map(f32::to_bits),
             );
+            words.extend([range.start, range.count]);
         }
         words
     }
-    pub fn pack_for_owner(&self, surface_offset: u32, generation: u32, revision: u32) -> Vec<u32> {
+    pub fn pack_for_owner(
+        &self,
+        surface_offset: u32,
+        texture_offset: u32,
+        generation: u32,
+        revision: u32,
+    ) -> Vec<u32> {
         let mut words = self.pack();
         words[DIRECTIONAL_PARAMETER_OWNER_WORD..DIRECTIONAL_PARAMETER_OWNER_WORD + 3]
             .copy_from_slice(&[surface_offset, generation, revision]);
+        words[10] = texture_offset;
         words
     }
 }
@@ -180,7 +262,7 @@ mod tests {
         directional_codegen::{
             compile_bound_directional_response_body, DirectionalOpticalTerminal,
         },
-        ClosureSchemaId, GpuMaterialHeader, GpuSurfaceParameters, OpticalGraphBuilder,
+        ClosureSchemaId, GpuSurfaceParameters, OpticalGraphBuilder,
     };
     use alloc::vec;
 
@@ -251,7 +333,7 @@ mod tests {
     #[test]
     fn owner_proof_and_data_span_are_explicit_words() {
         let data = block();
-        let words = data.pack_for_owner(43, 7, 11);
+        let words = data.pack_for_owner(43, 19, 7, 11);
         assert_eq!(words.len(), data.layout().word_count() as usize);
         assert_eq!(
             &words[..4],
@@ -263,35 +345,45 @@ mod tests {
             ]
         );
         assert_eq!(&words[4..8], &[43, 7, 11, crate::MATERIAL_ABI_VERSION]);
+        assert_eq!(words[10], 19);
     }
 
     #[test]
-    fn abi8_read_window_preserves_old_fields_and_clears_complex_span() {
-        let current = GpuMaterialHeader {
-            generation: 7,
-            revision: 13,
-            parameter_offset: 31,
-            optical_parameter_offset: 67,
-            optical_parameter_size: 128,
-            ..Default::default()
-        };
-        let words: &[u32] = bytemuck::cast_slice(core::slice::from_ref(&current));
-        let old = GpuMaterialHeader::decode_versioned_words(8, &words[..29]).unwrap();
+    fn texture_partition_is_bounded_transactional_and_separate_from_executable() {
+        let mut data = block();
+        let source = compile_bound_directional_response_body(&program(1), data.layout()).unwrap();
+        data.set_texture_partition(2, &[2]).unwrap();
         assert_eq!(
-            (old.generation, old.revision, old.parameter_offset),
-            (7, 13, 31)
+            data.texture_ranges(),
+            &[DirectionalTextureRange { start: 2, count: 2 }]
         );
+        assert_eq!(data.texture_count(), 4);
         assert_eq!(
-            (old.optical_parameter_offset, old.optical_parameter_size),
-            (0, 0)
+            source,
+            compile_bound_directional_response_body(&program(1), data.layout()).unwrap()
         );
-        assert_eq!(
-            GpuMaterialHeader::decode_versioned_words(9, words).unwrap(),
-            current
+        let old = data.clone();
+        for (base, counts) in [
+            (0, alloc::vec![]),
+            (0, alloc::vec![33]),
+            (128, alloc::vec![1]),
+            (u32::MAX, alloc::vec![2]),
+        ] {
+            assert!(data.set_texture_partition(base, &counts).is_err());
+            assert_eq!(data, old);
+        }
+        let mut rows = alloc::vec![crate::GpuMaterialTexture::non_virtual(3,1,0,3);4];
+        assert!(data.validate_textures(&rows).is_ok());
+        rows[0].semantic = 10;
+        assert!(
+            data.validate_textures(&rows).is_ok(),
+            "base semantics are independent"
         );
-        assert!(GpuMaterialHeader::decode_versioned_words(8, words).is_err());
-        assert!(GpuMaterialHeader::decode_versioned_words(9, &words[..29]).is_err());
-        assert!(GpuMaterialHeader::decode_versioned_words(10, words).is_err());
+        rows[2].semantic = 10;
+        assert!(
+            data.validate_textures(&rows).is_err(),
+            "unconsumed response masks cannot be layered BSDF inputs"
+        );
     }
 
     #[test]

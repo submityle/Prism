@@ -73,10 +73,11 @@ impl MaterialDefinition {
             || template.optical_program != normalized.optical_program
             || !matches!(template.surface.thin_walled, 0.0 | 1.0)
             || template.optical_parameters.as_ref().is_some_and(|p| {
-                !template
-                    .optical_program
-                    .as_ref()
-                    .is_some_and(|program| p.layout().matches(program))
+                p.validate_textures(&template.textures).is_err()
+                    || !template
+                        .optical_program
+                        .as_ref()
+                        .is_some_and(|program| p.layout().matches(program))
             })
         {
             return Err(InstanceValidationError::InvalidDefinition);
@@ -394,6 +395,13 @@ fn layout_hash(record: &MaterialRecord) -> u64 {
             .map_or(0, |p| p.layout().hash()),
     );
     hash.u32(record.domain as u32);
+    if let Some(data) = &record.optical_parameters {
+        hash.u32(data.base_texture_count());
+        for range in data.texture_ranges() {
+            hash.u32(range.start);
+            hash.u32(range.count);
+        }
+    }
     hash.u32(record.render_domain as u32);
     hash.u32(record.lobe_mask().0);
     hash.u32(canonical_float(record.surface.thin_walled));

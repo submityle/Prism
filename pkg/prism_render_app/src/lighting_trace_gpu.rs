@@ -5356,6 +5356,14 @@ mod tests {
         directional_optical: bool,
         optical_blocks: Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
     ) {
+        run_hardware_material_evaluator_texture_probe(surface,closure_mask,response_link,expected,directional_optical,optical_blocks,None);
+    }
+
+    fn run_hardware_material_evaluator_texture_probe(
+        surface:prism_render_material::GpuSurfaceParameters,closure_mask:u32,response_link:String,expected:&[[f32;3]],directional_optical:bool,
+        optical_blocks:Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
+        texels:Option<&[[u8;4];4]>,
+    ) {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
             Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_)) => {
@@ -5367,11 +5375,42 @@ mod tests {
         };
         let device = Arc::new(device);
         let trace_device: Arc<dyn RenderDevice + Send + Sync> = device.clone();
-        let direct_texture_owner = device.capabilities().features.contains(rhi::Features::BINDLESS).then(|| {
+        let mut direct_images=crate::RenderAssets::<crate::GpuImage>::new();
+        let mut direct_heap=crate::TextureSlotHeap::new(MATERIAL_TEXTURE_HEAP_CAPACITY);
+        let bindless=device.capabilities().features.contains(rhi::Features::BINDLESS);
+        let mut probe_rows=Vec::new();
+        if let Some(texels)=texels {
+            for (i,texel) in texels.iter().enumerate() {
+                let (index,generation,sampler)=if bindless {
+                    let id=prism_asset::AssetId::<prism_image::Image>::new(prism_asset::AssetIndex::from_parts(1200+i as u32,1));
+                    let image=prism_image::Image::new(rhi::Extent3d::new_2d(1,1),rhi::TextureFormat::Rgba8Unorm,texel.to_vec()).unwrap();
+                    direct_images.insert(id,crate::GpuImage::prepare(&image,id,&*device,&queue,None).unwrap());
+                    let slot=direct_heap.acquire(id).unwrap();(slot.index,slot.generation,slot.index)
+                }else{(i as u32,1,0)};
+                probe_rows.push(prism_render_material::GpuMaterialTexture::with_virtual_texture(index,generation,if i%2==0{0}else{3},sampler,100+i as u32,1,1,1));
+            }
+        }
+        let direct_texture_owner = bindless.then(|| {
             NativeMaterialTextureBindingOwner::build(trace_device.clone(), &queue,
-                &crate::RenderAssets::<crate::GpuImage>::new(),
-                &crate::TextureSlotHeap::new(MATERIAL_TEXTURE_HEAP_CAPACITY))
+                &direct_images,&direct_heap)
                 .expect("evaluator probe needs complete empty texture heap")
+        });
+        let vt_resources=texels.map(|texels| {
+            let pages=device.create_buffer(&BufferDescriptor::new(64,BufferUsages::STORAGE|BufferUsages::COPY_DST));
+            let config=device.create_buffer(&BufferDescriptor::new(32,BufferUsages::STORAGE|BufferUsages::COPY_DST));
+            queue.write_buffer(pages,0,bytemuck::cast_slice(&[100u32,0,0,0,101,0,0,1,102,0,0,2,103,0,0,3]));
+            queue.write_buffer(config,0,bytemuck::cast_slice(&[1u32,4,1,1,2,1,0,0]));
+            let atlas=device.create_texture(&rhi::TextureDescriptor {
+                label:Some("layered-hit-texture-atlas".into()),size:rhi::Extent3d::new_2d(2,2),mip_level_count:1,sample_count:1,
+                dimension:rhi::TextureDimension::D2,format:rhi::TextureFormat::Rgba8Unorm,
+                usage:rhi::TextureUsages::TEXTURE_BINDING|rhi::TextureUsages::COPY_DST,
+            });
+            let view=device.create_texture_view(atlas,&rhi::TextureViewDescriptor{dimension:rhi::TextureViewDimension::D2Array,..Default::default()});
+            let sampler=device.create_sampler(&rhi::SamplerDescriptor::default());
+            queue.write_texture(rhi::TextureWrite{texture:atlas,mip_level:0,origin:[0;3],size:rhi::Extent3d::new_2d(2,2)},
+                bytemuck::cast_slice(texels),rhi::ImageDataLayout{offset:0,bytes_per_row:Some(8),rows_per_image:Some(2)});
+            let lease=MaterialVtLeaseSnapshot::for_test(Arc::new(()),trace_device.clone(),pages,config,view,sampler,1,7);
+            (pages,config,atlas,view,sampler,lease)
         });
         let variant_count = expected.len() as u32;
         let mut materials = Vec::with_capacity(expected.len());
@@ -5401,7 +5440,7 @@ mod tests {
                 let block=&blocks[index];
                 header.optical_parameter_offset=parameter_offset;
                 header.optical_parameter_size=block.layout().word_count();
-                let data=block.pack_for_owner(header.parameter_offset,header.generation,header.revision);
+                let data=block.pack_for_owner(header.parameter_offset,header.texture_offset,header.generation,header.revision);
                 parameter_offset+=data.len() as u32;
                 packed_parameters.extend(data);
             }
@@ -5472,7 +5511,7 @@ mod tests {
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let texture_rows_buffer = device.create_buffer(&BufferDescriptor::new(
-            core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,
+            (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()*probe_rows.len().max(1)) as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let plans_buffer = device.create_buffer(&BufferDescriptor::new(
@@ -5493,7 +5532,8 @@ mod tests {
             0,
             bytemuck::cast_slice(&packed_parameters),
         );
-        queue.write_buffer(texture_rows_buffer, 0, bytemuck::cast_slice(&[0u32; 8]));
+        if probe_rows.is_empty() {queue.write_buffer(texture_rows_buffer, 0, bytemuck::cast_slice(&[0u32; 8]));}
+        else {queue.write_buffer(texture_rows_buffer,0,bytemuck::cast_slice(&probe_rows));}
         queue.write_buffer(lobe_sample_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
 
         let mut surface_words = Vec::with_capacity(expected.len() * 20);
@@ -5548,15 +5588,15 @@ mod tests {
                 material_epoch_low: 23,
                 material_epoch_high: 0,
                 execution_table_version: 1,
-                vt_generation_low: 0,
+                vt_generation_low: if texels.is_some(){7}else{0},
                 vt_generation_high: 0,
                 material_header_count: headers.len() as u32,
                 parameter_word_count: packed_parameters.len() as u32,
-                texture_row_count: 1,
+                texture_row_count: probe_rows.len().max(1) as u32,
                 execution_plan_count: expected.len() as u32,
                 execution_program_count: expected.len() as u32,
                 texture_slot_count: 0,
-                vt_page_table_word_count: 0,
+                vt_page_table_word_count: if texels.is_some(){16}else{0},
                 flags: 0,
                 _padding: [0; 2],
             },
@@ -5572,8 +5612,7 @@ mod tests {
             },
             material_texture_rows: TraceGraphBuffer {
                 id: texture_rows_buffer,
-                size_bytes: core::mem::size_of::<prism_render_material::GpuMaterialTexture>()
-                    as u64,
+                size_bytes: (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()*probe_rows.len().max(1)) as u64,
             },
             execution_plans: TraceGraphBuffer {
                 id: plans_buffer,
@@ -5595,7 +5634,7 @@ mod tests {
                     .collect(),
             ),
             registered_response_wgsl: Arc::<str>::from(response_link),
-            vt: None,
+            vt: vt_resources.as_ref().map(|r|NativeGiMaterialEvaluatorVtInput::from_lease(&r.5)),
             direct_textures: None,
             lobe_sample_budget: Some(TraceGraphBuffer {
                 id: lobe_sample_budget,
@@ -5694,8 +5733,17 @@ mod tests {
             &mut graph,
             "openpbr-textures",
             texture_rows_buffer,
-            core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,
+            (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()*probe_rows.len().max(1)) as u64,
         );
+        let layer_vt_buffers=vt_resources.as_ref().map(|r|(
+            import(&mut graph,"layer-vt-pages",r.0,64),
+            import(&mut graph,"layer-vt-config",r.1,32),
+        ));
+        let layer_atlas=vt_resources.as_ref().map(|r|graph.import_texture(
+            "layer-vt-atlas",prism_render_graph::TextureDesc::color(rhi::TextureFormat::Rgba8Unorm)
+                .with_size(prism_render_graph::SizeClass::absolute_2d(2,2)).with_usage(rhi::TextureUsages::TEXTURE_BINDING),
+            prism_render_graph::ImportedTexture{texture:r.2,default_view:r.3,entry_state:rhi::TextureState::initial(),exit_state:rhi::TextureState::initial(),mip_levels:1,array_layers:1},
+        ));
         let execution_table = recorder.execution_table.expect("semantic execution table");
         let execution_table_buffer = import(
             &mut graph,
@@ -5786,6 +5834,8 @@ mod tests {
                     builder.read_storage_buffer(header_buffer);
                     builder.read_storage_buffer(parameter_buffer);
                     builder.read_storage_buffer(texture_buffer);
+                    if let Some((pages,config))=layer_vt_buffers {builder.read_storage_buffer(pages);builder.read_storage_buffer(config);}
+                    if let Some(atlas)=layer_atlas {builder.read_texture(atlas);}
                     evaluated_output_for_setup
                         .set(Some(builder.write_storage_buffer(evaluation_buffer)));
                     move |context| evaluator_recorder.record_evaluator_graph(context)
@@ -5871,6 +5921,10 @@ mod tests {
             candidates_buffer,
         ] {
             device.destroy_buffer(buffer);
+        }
+        if let Some((pages,config,atlas,view,sampler,lease))=vt_resources {
+            drop(lease);device.destroy_buffer(pages);device.destroy_buffer(config);
+            device.destroy_texture_view(view);device.destroy_texture(atlas);device.destroy_sampler(sampler);
         }
     }
 

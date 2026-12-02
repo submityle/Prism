@@ -69,6 +69,10 @@ pub struct SurfaceSampleGeometry {
     pub bitangent: [f32; 3],
     pub uv: [f32; 2],
     pub flags: SurfaceReconstructionFlags,
+    /// Scalar UV footprint supplied by raster/ray reconstruction; zero is
+    /// unknown when `footprint_valid` is zero.
+    pub uv_footprint: f32,
+    pub footprint_valid: u32,
 }
 
 /// Non-fatal conditions recorded alongside a reconstructed sample.
@@ -212,6 +216,8 @@ pub fn reconstruct_surface(
         bitangent: basis.bitangent,
         uv,
         flags,
+        uv_footprint: 0.0,
+        footprint_valid: 0,
     })
 }
 
