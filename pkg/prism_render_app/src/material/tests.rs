@@ -345,7 +345,7 @@ fn deferred_execution_table_replacement_keeps_active_snapshot_until_completion()
     assert_eq!(mirror.program_buffer(), Some(first_program_buffer));
     assert_eq!(
         device.live_resource_count(),
-        4,
+        8,
         "both generations stay allocated"
     );
 
@@ -356,7 +356,7 @@ fn deferred_execution_table_replacement_keeps_active_snapshot_until_completion()
     assert_ne!(replacement.program_buffer(), first_program_buffer);
     assert_eq!(
         device.live_resource_count(),
-        4,
+        8,
         "retained owner pins old buffers"
     );
 
@@ -367,7 +367,7 @@ fn deferred_execution_table_replacement_keeps_active_snapshot_until_completion()
     drop(first_owner);
     assert_eq!(
         device.live_resource_count(),
-        2,
+        4,
         "old buffers retire after owner release"
     );
     mirror.release();
@@ -397,7 +397,7 @@ fn execution_table_recovery_replays_rows_and_retires_through_the_creator_device(
     let old_snapshot = mirror.snapshot().unwrap();
     let old_owner = old_snapshot.external_owner();
     drop(old_snapshot);
-    assert_eq!(old_device.live_resource_count(), 2);
+    assert_eq!(old_device.live_resource_count(), 4);
 
     mirror.recover(Arc::clone(&new_device), &queue).unwrap();
     assert_eq!(
@@ -409,10 +409,10 @@ fn execution_table_recovery_replays_rows_and_retires_through_the_creator_device(
     assert_eq!(mirror.program_rows(), expected_programs);
     assert_eq!(
         old_device.live_resource_count(),
-        2,
+        4,
         "recovery never destroys via new device"
     );
-    assert_eq!(new_device.live_resource_count(), 2);
+    assert_eq!(new_device.live_resource_count(), 4);
 
     queue.0.complete(0);
     let recovered = mirror.snapshot().expect("replayed snapshot is published");
@@ -421,7 +421,7 @@ fn execution_table_recovery_replays_rows_and_retires_through_the_creator_device(
     assert_eq!(recovered.program_rows(), expected_programs);
     assert_eq!(
         old_device.live_resource_count(),
-        2,
+        4,
         "external graph owner still pins old buffers"
     );
 

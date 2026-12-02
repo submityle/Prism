@@ -54,7 +54,7 @@ struct ResponseBucket {
     execution_family: u32,
     program_id: u32,
     render_phase: u32,
-    reserved: u32,
+    optical_program_index: u32,
 }
 
 struct ExecutionPlanRow {

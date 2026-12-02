@@ -167,7 +167,7 @@ fn unlit_contract_and_execution_row_are_decode_only_and_unlit_typed() {
             0,
             0,
             0,
-            0,
+            u32::MAX,
         ]]
     );
     assert_eq!(

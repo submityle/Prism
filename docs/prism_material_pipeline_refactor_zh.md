@@ -1961,6 +1961,47 @@ owner 失配及越界/交叠/未知语义/失效 generation 的局部门禁。�
 共享覆盖、ray footprint、真实 GI 光照、动态界面/介质/权重、参数域混合、PT 参考、作者工具
 与跨后端/性能预算仍需完成；不能将本轮通过扩展为完整 Substrate 或 AAA 签发。
 
+### 17.8 核心分层之后的次时代升级路线
+
+> **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
+
+#### 17.8.1 多尺度微表面与方向性外观
+
+材质表面拆成微观、介观和宏观三个尺度：微表面负责 BRDF 统计，介观层负责划痕/拉丝/织物纤维，宏观层负责几何或视差。粗糙度、法线和各向异性必须共享方向和 footprint；使用 Toksvig、LEAN、VNDF 或等价统计模型控制远距离高光闪烁。首批覆盖拉丝金属、汽车漆、皮革和织物，并为每类提供白炉、掠射角、运动和 mip 稳定性门禁。
+
+#### 17.8.2 薄膜、干涉与可选光谱路径
+
+在 RGB OpenPBR 主路径上增加可选高端路径：薄膜干涉、虹彩、阳极氧化、油膜、珍珠漆、色散和波长相关吸收。实时采用经参考验证的近似，路径追踪/离线参考可使用 hero-wavelength 或光谱采样；光谱模式不得改变普通材质的 ABI、默认 shader 变体或移动/Web 快路径。
+
+#### 17.8.3 分层介质与体积传输
+
+在表面层之后扩展介质栈：厚玻璃、冰、水、蜡、玉石、皮肤和半透明材料需要统一管理进出界面、IOR、吸收、散射、内部多次反射、折射阴影和 GI。介质栈必须与透明队列、阴影、路径追踪和屏幕历史共享边界语义。厚介质、体积散射和嵌套折射属于独立能力档，不能以表面 `Layer` 或 alpha 混合冒充完成。
+
+#### 17.8.4 状态、损伤与几何联动
+
+提供统一的可回放材质状态图，支持湿润、积水、结冰、融化、氧化、污染、温度、划痕和磨损。状态需可烘焙、网络同步、撤销和确定性重放。剥落、腐蚀、切割和断面不仅改变颜色，还可联动微位移、视差、遮蔽、露底层和边缘厚度；与虚拟几何/高精度几何的材质边界保持连续。
+
+#### 17.8.5 高级实时采样与时空重建
+
+复杂层、反射、透射、薄膜和 glint 使用可解释的 blue-noise/Sobol 采样、按层采样预算、材质响应 history 和 reactive mask。history 必须以表面身份、层拓扑、资源 generation、法线/运动变化为失效条件，禁止未经重投影的屏幕坐标作为稳定随机种子。分别测试噪声、闪烁、鬼影、层切换、VT miss 和动态状态变化。
+
+#### 17.8.6 GPU 驱动的材质编译与调度
+
+以规范拓扑、资源布局、能力和编译器版本聚类材质，自动生成 archetype/permutation；热门变体预热，冷门变体异步编译，请求合并并设置 PSO、编译队列、显存和每帧分派上限。按波前、纹理布局和光学复杂度分桶，但不按单个像素隐式砍层。运行时必须报告实际闭包成本、纹理读取、寄存器/溢出、波前分歧、缓存命中和首次显示成本。
+
+#### 17.8.7 材质自动验证与作者工具
+
+材质编辑器提供图、层、介质栈三种视图，显示每层反射/透射/吸收贡献、编译成本、显存和平台能力；无法归约为单块 OpenPBR 时给出明确解释。资产提交自动生成白炉、掠射、透射、能量、NaN、闪烁和实时/参考对拍报告，并定位层序、法线、IOR、吸收或采样误差。预览必须使用目标运行时产物，禁止编辑器专用近似掩盖生产问题。
+
+#### 17.8.8 升级优先级与完成边界
+
+1. **第一优先级**：多尺度微表面、时空采样稳定性、自动参考验证；它们直接改善现有分层的画质和可靠性。
+2. **第二优先级**：薄膜/干涉和状态/损伤/几何联动；服务汽车漆、金属、皮革、磨损和环境变化。
+3. **第三优先级**：分层介质、体积传输、折射阴影和 GI 一致性；复杂度最高，单独设能力等级。
+4. **第四优先级**：可选光谱、复杂 glint、纤维和离线高保真能力；不阻塞核心 RGB 实时路径。
+
+这些增强必须分别通过画质、时序、性能、安全和跨后端门禁。神经材质或更多自定义节点不是优先项；在缺少稳定的多尺度模型、介质语义和自动验证前，不以增加表达自由度替代基础质量。
+
 
 
 ## 18. 2026-11-12 当前 code-truth（不改写历史）
@@ -2122,6 +2163,8 @@ receipt 使用 Arc 身份防止计数绕回/ABA，版本耗尽拒绝新发布但
 
 这里仍只保证 CPU 原子发布。纹理/VT owner 必须同步提供权威 context；GPU 上传成功后的
 帧发布、旧帧直至 completion 的保活以及设备恢复后的资源重建还没有由本接口完成。
+
+
 
 ## 18.1 2026-11-11 reference_pt / MaterialX 侧线增量
 
@@ -2393,6 +2436,24 @@ fail-closed 边界；`ParameterBlend` 的生产静态 GPU ABI、GI 完整材质�
 全帧 CPU golden、realtime ↔ path-traced 图像 parity、第二 backend/adapter、完整
 MaterialX/editor 业务调用和性能预算 gate 仍未完成。
 
+#### 17.9.7 2026-12-02 Bevy-free Native app 编译核验
+
+本轮在独立临时 target 执行 `cargo check --offline -p prism_render_app --lib --jobs 1`，退出码为
+0。该结果覆盖当前材质绑定、ABI9 参数/纹理 span、VT 资源准入、Surface encode 与 Native
+shader 接线的 Rust 编译一致性；输出的缺失文档 warning 不改变编译结果。材质库当前可复现的
+独立结果为 **969 passed / 0 failed**，`prism_render_material_gpu --tests` 已完成离线编译
+检查，且本轮 `git diff --check` 通过。
+
+这里的生产边界是明确的 Bevy-free Native 路径：`prism_render_app + Prism RHI +
+prism_render_graph`。WESL 解析器中保留的 `bevy_shader`/`bevy_render` canonical 名称只服务
+shader package 兼容解析，不构成 Bevy Rust 依赖；`legacy-bevy`、SceneRhi 和旧 direct recorder
+不作为材质重构完成证据。
+
+这次核验只关闭编译/静态边界，不能把局部 GPU fixture 或 CPU contract 升级为完整交付。完整
+材质矩阵到默认主帧、透明/阴影消费、真实 GI 光照、ray footprint/LOD、ParameterBlend、层间
+多次传输、独立 path-traced 图像 parity、MaterialX/editor 业务闭环、跨 backend/adapter 和
+P50/P95/P99 性能预算仍是开放项。
+
 ## 18.14 2026-11-24 cross-backend acceptance fixture 修正
 
 - 新增的 `cross_backend_adapter_acceptance` 现在使用一个真实有效的 builtin permutation
@@ -2444,9 +2505,74 @@ Surface/GBuffer、单材质单反弹独立 reference、GI OpenPBR 与 VT，共 *
   metallic/specular、transmission、coat、sheen、subsurface、anisotropy、thin-film 和 closure mask；
   CPU golden 使用与 Native composite shader 相同的最低合法 lobe budget，并比较 HDR 与 16-word
   `ResponseOutput` 的 direct、transmission、emission、coverage 通道。
-- `cargo check --offline -p prism_render_app --test native_nonempty_lifecycle_acceptance --jobs 1` 已通过；
-  严格 GPU 复跑因当前环境没有 physical GPU adapter 而失败，没有产生新的 GPU readback 证据。
+- 早期复跑因无物理适配器未产生读回。后续以 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`
+  在物理设备上验收：默认首帧与恢复 **1/1**，非空主帧及生命周期 **6/6**。多瓣 OpenPBR
+  用例独立计算覆盖与视向，逐像素比较 8×8 HDR 和 16-word `ResponseOutput`。
 
-因此该 fixture 只证明完整 OpenPBR surface 已进入可编译的 Native acceptance 入口；默认 Native
-全材质矩阵 parity、GI evaluator 硬件 parity、realtime ↔ path-traced 图像 parity、跨
-backend/adapter 和性能预算 gate 仍未完成。材质重构仍是“局部完成、整体未完成”。
+这关闭了所测多瓣组合的默认 Native 主帧 golden，不代表全材质矩阵。GI 完整矩阵、
+realtime ↔ path-traced 图像 parity、跨 backend/adapter 和性能预算 gate 仍未完成。
+材质重构仍是“局部完成、整体未完成”。
+
+## 18.18 2026-11-24 Native texture/region mask 消费切片
+
+- Native composite 的 mask consumer 已接入 material-local texture row 和 illumination-mask
+  region semantic；texture/region 采样与 surface texture fold 共用 generation、VT/direct
+  admission，vertex attribute 与 UV-channel 仍保持 fail-closed。SurfaceIdentity producer
+  同步放行 region mask，避免 producer/consumer 合约不一致。
+- 新增 physical GPU acceptance fixture：portable atlas 使用 1 texel 的真实非 bindless VT
+  资源，依次执行 texture mask 与 region mask 的 identity → composite → HDR/16-word
+  `ResponseOutput`，CPU Lit/NPR DirectOnly composition oracle 已接线。WESL build/link、Rust
+  编译和 source/contract tests 均通过。
+- 当前 checkout 无 physical adapter，定向 GPU 测试明确 **1 passed（skip）/0 failed**，没有新增
+  GPU parity 证据；严格 GPU 门禁仍需在 Metal/Vulkan/DX12 等真实 adapter 上复跑。
+
+本增量关闭了 texture/region mask 的 Native consumer 接线和 producer admission 缺口，但不关闭
+GI evaluator 同矩阵硬件 readback、完整 vertex/UV mask producer、默认 Native 全帧 parity、
+realtime ↔ path-traced 图像级 parity、跨 backend/adapter 或性能预算 gate。材质重构仍是
+“局部完成、整体未完成”。
+
+## 18.19 2026-11-24 ParameterBlend 旧 hook 删除
+
+- 删除 authoring `TerminalResolver` 的 option-shaped `resolve_parameter_blend`/
+  `resolve_parameter_blend_program` 默认入口，统一为带完整 `OpticalProgram` context 的
+  `resolve_parameter_blend_program_checked`；没有 schema evaluator 的 resolver 只能显式
+  `Ok(None)` fail-closed。
+- 删除 runtime `OpticalTerminalResolver` 的旧小 hook 和默认参数混合实现，要求实现方直接提供
+  `resolve_parameter_blend_program`；闭包 resolver 对 `ParameterBlend` 明确拒绝，只有
+  `SchemaAwareTerminalResolver` 走 authored payload → schema evaluator → static source。
+- authoring 全 targets、`prism_render_material` 全 targets 和 `prism_render_app --lib` 均通过；
+  这次是 API 收敛和回归证据，不代表 ParameterBlend 已获得 GPU runtime node interpreter，当前
+  设计仍是 publication-time 静态 codegen。
+
+本增量关闭了未发布旧 API 和隐式兼容入口；ParameterBlend 的完整生产调用者、完整 MaterialX/editor
+语义、GI evaluator 硬件矩阵、默认 Native 全帧 parity、realtime ↔ path-traced 图像 parity、
+跨 backend/adapter 和性能预算 gate 仍未完成。
+
+## 18.20 2026-11-24 Surface UV1 输入与 mask producer 边界复核
+
+- Surface encode 现在在 direct、bin 和 queue-stage 三条 admission 入口统一安装 canonical UV1
+  vertex input；作者提供 UV1 时保留其真实 offset，缺失时显式 alias UV0，重复或非 `Float32x2`
+  的 UV1 直接拒绝。Surface shader 的 footprint、纹理 fold 和材质 GBuffer 使用同一 UV1 输入。
+- Material-C 的当前 flags、malformed texture-row admission 和完整材质 GBuffer contract 已有
+  source/unit 门禁；`cargo check --offline -p prism_render_app --lib --jobs 1` 通过，
+  `forward_lit::tests` 为 **15 passed / 0 failed**。
+- 这只关闭 canonical UV1 输入/alias 的 producer 缺口，不等于 UV-channel mask 已完成。execution
+  ABI 目前仍把 `VertexAttr`/`UvChannel` 的 `mask_index` 固定为零，SurfaceData 没有独立 mask
+  payload，SurfaceIdentity/Composite 因而继续对这两类 mask 显式 fail-closed。
+
+在明确作者语义（vertex location、UV channel/component）以及对应 payload/attachment ABI 前，不能
+凭固定 location 或复用 UV1 猜测 mask。当前仍未完成 GI evaluator 同矩阵硬件 parity、默认 Native
+全帧 parity、realtime ↔ path-traced 图像 parity、跨 backend/adapter 和性能预算 gate。
+
+## 18.26 2026-11-24 默认 Native fallback publication 修复
+
+- `RenderMaterials::new_with_builtin_execution` 现在在安装 canonical builtin execution catalog 后，
+  为永久 slot-zero fallback 完成一次显式 bootstrap publication，material epoch 从零进入有效的
+  非零状态；普通测试用 `MaterialRegistry::new` 的未发布 `epoch == 0` 语义保持不变。
+- 这修复了默认 Native offscreen 首帧的真实 admission 错误：此前 material/VT/执行表资源均已准备，
+  但 fallback header 的 `material_epoch` 仍为零，被 composite generation proof 正确拒绝；修复后
+  `native_app_update_drives_full_frame_and_fail_closed_recovery` 为 **1 passed / 0 failed**，首帧
+  提交、12 个 graph pass 记录及 deferred completion/recovery 均通过。
+
+该增量只关闭默认空场景首帧的 fallback publication/admission 缺口，不关闭非空完整材质矩阵、GI
+evaluator 硬件 parity、realtime ↔ path-traced 图像 parity、跨 backend/adapter 或性能预算 gate。

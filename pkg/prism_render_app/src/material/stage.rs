@@ -363,6 +363,22 @@ impl RenderMaterials {
             .and_then(|tables| tables.binding_for_plan(plan))
     }
 
+    /// Resolves a material only when its authored response and optical program
+    /// describe the same immutable execution-table tuple. Any missing or
+    /// mismatched optical half remains unbound so queue admission fails closed.
+    #[must_use]
+    pub fn execution_binding_for_record(
+        &self,
+        record: &MaterialRecord,
+    ) -> Option<MaterialExecutionBinding> {
+        self.registry.execution_tables().and_then(|tables| {
+            tables.binding_for_plan_and_optical_program(
+                &record.response_plan,
+                record.optical_program.as_ref(),
+            )
+        })
+    }
+
     /// Returns the canonical builtin table used when the scene has no custom
     /// execution publication. A scene-owned table is never silently merged into
     /// this catalog; its plan indices and registered link are one generation.
@@ -496,7 +512,7 @@ pub(crate) fn reconcile_native_materials<I>(
                     .unwrap_or_else(|error| panic!("native material adoption failed: {error:?}"));
             }
         }
-        if let Some(binding) = materials.builtin_execution_binding(&record.response_plan) {
+        if let Some(binding) = materials.execution_binding_for_record(&record) {
             materials
                 .registry_mut()
                 .set_execution_binding(record.handle, binding)
@@ -623,6 +639,13 @@ pub(crate) fn sync_material_buffers<I>(
             // Do not upload headers for a new table generation when its
             // registered response cannot be linked. That would pair material
             // rows with the previous execution snapshot and admit a mixed ABI.
+            buffers.set_execution_table_version(execution_buffers.execution_table_version());
+            return;
+        }
+        Err(ExecutionTableSyncError::InvalidOpticalProgram) => {
+            stats.execution_tables_ready = false;
+            stats.execution_tables_error =
+                Some(ExecutionTableSyncError::InvalidOpticalProgram);
             buffers.set_execution_table_version(execution_buffers.execution_table_version());
             return;
         }

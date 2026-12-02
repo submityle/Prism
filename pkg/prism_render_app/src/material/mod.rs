@@ -48,7 +48,9 @@ pub(crate) use composition_oracle::{
 };
 pub use parameter_heap::ParameterHeap;
 pub use stage::TextureResolutionError;
-pub(crate) use stage::{prepare_native_texture_bindings, sync_material_buffers};
+pub(crate) use stage::{
+    prepare_native_texture_bindings, reconcile_native_materials, sync_material_buffers,
+};
 pub use stage::{MaterialUploadStats, RenderMaterials, TextureRequest};
 pub use texture_heap::{
     BindlessSlot, TextureFallback, TextureHeapAcquireError, TextureHeapStats, TextureSlotHeap,

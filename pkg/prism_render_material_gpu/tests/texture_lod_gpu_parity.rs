@@ -24,8 +24,7 @@ use wgpu::{
     RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource, ShaderStages,
 };
 
-const MATERIAL_SAMPLE_WESL: &str =
-    include_str!("../../prism_render_scene/src/shaders/material_sample.wesl");
+const MATERIAL_SAMPLE_WESL: &str = prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE;
 
 /// Extract one `fn NAME(...) -> ... { ... }` body verbatim from the WESL source.
 fn extract_fn(name: &str) -> String {

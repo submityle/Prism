@@ -1543,6 +1543,81 @@ Native 全帧 parity、realtime ↔ path-traced 图像 parity、跨 backend/adap
 这关闭了 reference authoring 的旧 hash-only 兼容入口；它仍不代表完整 MaterialX vocabulary、编辑器
 业务入口或 realtime GPU ↔ path-traced 图像级 parity 已完成。
 
+## 8.22 2026-11-24 material GPU crate regression sweep
+
+- `cargo test --offline -p prism_render_material_gpu --all-targets --quiet` 完成：**91 passed / 0
+  failed / 2 ignored**。覆盖 registered response、dynamic channels/boundary、Material-VT、resolve
+  surface order、texture LOD、lobe sampling、measured BRDF、glint 和 cross-backend fixture 的
+  编译/契约门禁。
+- 该结果是 crate-level regression evidence；其中 ignored 项和无 physical adapter 的环境限制不能
+  升级为跨 backend/adapter 的真实硬件 parity。严格 GPU 门禁仍需在实际 adapter 上执行。
+
+## 8.23 2026-11-24 Native texture/region mask acceptance slice
+
+- `physical_gpu_texture_and_region_masks_match_cpu_composition` 使用真实 composite pipeline、
+  portable atlas、material-local texture row 和 illumination-mask semantic，覆盖 texture mask
+  与 region mask 两条 identity → composite → HDR/`ResponseOutput` 路径，并以 CPU Lit/NPR
+  DirectOnly composition 结果作为 oracle。
+- `cargo test --offline -p prism_render_app --lib
+  gbuffer_gpu_contract_tests::physical_gpu_texture_and_region_masks_match_cpu_composition --
+  --nocapture` 在当前环境 **1 passed（明确 skip）/0 failed**；无 physical adapter，未产生
+  GPU dispatch/readback parity。WESL link 由 `prism_render_app` build script 实际完成，静态
+  composite contract **21 passed / 0 failed**，Native evaluator contract **1 passed / 0 failed**。
+- identity prepass 已由拒绝 texture/region 的旧规则收敛为只拒绝尚无 producer payload 的 vertex
+  attribute/UV-channel mask；坏 row、坏 generation、越界 row 仍 fail-closed。
+
+本节只证明 texture/region mask 的生产接线、shader link 和 acceptance fixture 完整性，不把
+无 adapter 的 skip 记为 parity。GI evaluator 的同矩阵硬件 readback、vertex/UV mask producer、
+默认 Native 全帧 golden、realtime ↔ path-traced 图像 parity、跨 backend/adapter 和性能预算
+gate 仍未完成。
+
+## 8.24 2026-11-24 ParameterBlend 旧 API 收敛
+
+- `TerminalResolver` 不再提供旧的 option-shaped parameter-blend hook；调用方必须进入
+  `resolve_parameter_blend_program_checked(program, node)`，schema 缺失返回显式 unavailable，
+  非有限或非法结果保留 checked error，不会降级成 `Mix`。
+- `OpticalTerminalResolver` 同样删除默认 `resolve_parameter_blend`/program fallback；
+  `ParameterBlend` 的 static codegen 现在要求实现方提供完整 program-context resolver。普通闭包
+  resolver 明确拒绝该节点，`SchemaAwareTerminalResolver` 是当前生产实现。
+- 验证：authoring 全 targets 通过，`prism_render_material` 全 targets 通过（unit **911 passed**），
+  `cargo check --offline -p prism_render_app --lib --jobs 1` 通过；material GPU regression sweep
+  运行完成，含 **2 ignored**，无失败。
+
+该增量只证明旧 API 已删除且静态 ParameterBlend 接口保持 fail-closed；不证明完整 authoring/editor
+业务调用、GPU runtime optical interpreter、GI 完整材质 parity、默认 Native 全帧 golden、realtime
+↔ reference 图像 parity、跨 backend/adapter 或性能预算 gate 已完成。
+
+## 8.25 2026-11-24 canonical UV1 producer 验证边界
+
+- `SurfaceEncodeProvider`、bin queue 和 queue-stage 均使用同一个 UV1 normalization：真实 UV1
+  保留 authored offset，缺失 UV1 时显式复制 UV0 的 format/offset；duplicate 或非
+  `Float32x2` 的 canonical UV1 不进入 pipeline specialization。
+- `cargo check --offline -p prism_render_app --lib --jobs 1` 通过；
+  `cargo test --offline -p prism_render_app --lib forward_lit::tests -- --nocapture` 为
+  **15 passed / 0 failed**。测试覆盖 UV1 alias、真实 offset、格式拒绝、shader location 和
+  32-byte material GBuffer contract。
+- 该结果是 source/unit ABI evidence，不是 physical GPU parity。它也不关闭 vertex attribute /
+  UV-channel mask：execution plan 没有 location/channel/component 语义，现有 SurfaceData ABI
+  没有 mask producer payload，因此 SurfaceIdentity/Composite 对两类 mask 继续 fail-closed。
+
+下一步若要打开这两类 mask，必须先确定 schema/authoring 语义并版本化 execution/producer ABI，
+再同步 raster、identity、composite、GI hit attributes 和 CPU/GPU layout；不能把 canonical UV1
+输入支持直接当作 UV-channel mask 消费完成。
+
+## 8.26 2026-11-24 默认 Native 首帧 admission 修复
+
+- 生产构造器 `RenderMaterials::new_with_builtin_execution` 在 builtin execution table 安装后调用
+  fallback bootstrap publication，使永久 slot-zero fallback 具有非零 material epoch；普通
+  `MaterialRegistry::new` 仍保留零 epoch 的未发布状态，用于 fail-closed 与测试契约。
+- 运行 `cargo test --offline -p prism_render_app --test native_full_frame_acceptance
+  native_app_update_drives_full_frame_and_fail_closed_recovery -- --nocapture`：**1 passed / 0
+  failed**。默认 offscreen 首帧现已提交，graph 数为 1、记录 pass 为 12，deferred completion
+  和 recovery 断言通过。
+
+这只关闭 fallback publication 导致的默认 Native 首帧 admission 缺口；无 physical adapter 的
+环境仍不能提供完整 GPU readback 证据，非空材质矩阵、GI evaluator 硬件 parity、realtime ↔
+path-traced 图像 parity、跨 backend/adapter 和性能预算 gate 继续列为未完成。
+
 ## 8.27 2026-12-02 方向性分层、实例事务与编译报告开发
 
 本轮按“开发先推进、验收随后补齐”执行，完整材质重构目标未缩减。以下为当前工作树的开发
@@ -1689,3 +1764,20 @@ Native/GI 逐层采样并复用 OpenPBR texture fold、sRGB、法线/coat normal
 二进制结果作为最终证明。仍缺完整资产到默认主帧、透明/阴影共享覆盖、ray footprint/LOD、
 真实 GI 光源、动态界面/介质/权重、runtime ParameterBlend、层间更完整传输、独立 PT 整图、
 编辑器工具及跨 backend/性能门禁。开发总目标继续开放。
+
+## 8.32 2026-12-02 Bevy-free Native app 编译与本轮收口核对
+
+- 以独立临时 target 执行 `cargo check --offline -p prism_render_app --lib --jobs 1`，退出码为
+  **0**；`prism_render_app` 的材质绑定、参数/纹理上传、Surface encode 和 Native shader
+  接线均可在当前工作树完成编译。输出中的 567 个 warning 是既有缺失文档告警，不是错误，
+  未把 warning 伪装成验收失败或成功。
+- 本轮材质范围执行 `git diff --check` 通过；独立 target 与日志已清理。`prism_render_material`
+  的 **969 passed / 0 failed** 和 `prism_render_material_gpu` 的 `--tests` 离线编译通过仍是
+  本轮可复现的 CPU/编译证据；GPU crate 编译不等于物理适配器执行。
+- 当前 Native 材质生产目标不依赖 Bevy、Bevy RenderApp、SceneRhi 或旧 direct recorder。
+  命中的 `bevy_shader`/`bevy_render` 文字只用于 WESL 包解析的兼容名称或测试说明；不应把它们
+  误读成材质 Rust 运行时依赖。历史 `legacy-bevy` GPU harness 不再作为当前门禁。
+- 结论仍为“材质重构局部完成、整体未完成”。仍未关闭：完整资产到默认主帧的材质矩阵、透明/
+  阴影共享消费、完整 registered/MaskBlend/channel/domain/VT 组合、真实场景 GI 光照与 ray
+  footprint/LOD、ParameterBlend 生产求值、层间多次传输、独立 path-traced 整图 parity、
+  MaterialX/editor 业务闭环、第二适配器/跨 backend 以及 P50/P95/P99 性能预算门禁。

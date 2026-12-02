@@ -180,15 +180,16 @@ impl<D: RenderDevice + Send + Sync + 'static> GpuSlice<D> {
                 ..Default::default()
             },
         ));
-        let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
+        let table_usage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
         slice.table = Some(slice.device.create_buffer(&BufferDescriptor::new(
             u64::from(config.max_entries.max(1)) * 16,
-            usage,
+            table_usage,
         )));
+        let config_usage = BufferUsages::STORAGE | BufferUsages::UNIFORM | BufferUsages::COPY_DST;
         slice.config = Some(
             slice
                 .device
-                .create_buffer(&BufferDescriptor::new(32, usage)),
+                .create_buffer(&BufferDescriptor::new(32, config_usage)),
         );
         slice.sampler = Some(slice.device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,

@@ -21,7 +21,8 @@ use prism_render_driver_null::{NullDevice, NullInstance};
 use prism_render_material::{
     fallback_material_record, inactive_material_header, BuiltinProgram, ChannelMask, ClosureKind,
     CompiledEntry, DynamicChannels, ExecutionFamily, GpuMaterialHeader, GpuMaterialTexture,
-    MaterialExecutionBinding, MaterialExecutionTables, ProgramRef, ShadingPlan,
+    ClosureSchemaId, MaterialExecutionBinding, MaterialExecutionTables, OpticalBudget,
+    OpticalGraphBuilder, OpticalProgram, OpticalTerminalPayload, ProgramRef, ShadingPlan,
 };
 
 use super::{
@@ -172,6 +173,16 @@ fn channels() -> DynamicChannels {
     }
 }
 
+fn optical_program_fixture() -> OpticalProgram {
+    let mut builder = OpticalGraphBuilder::new();
+    let terminal = builder
+        .surface_with_content_hash(ClosureSchemaId::new(7), 0x1122_3344_5566_7788)
+        .unwrap();
+    let mask = builder.coverage_mask(0.5).unwrap();
+    let root = builder.coverage(terminal, mask).unwrap();
+    builder.finish(root, OpticalBudget::default()).unwrap()
+}
+
 /// Use the real package verification, dense-table and registry validation APIs;
 /// no synthetic execution identities or alternate runtime state are installed.
 fn install_execution(materials: &mut RenderMaterials) -> [MaterialExecutionBinding; 2] {
@@ -252,6 +263,64 @@ fn install_execution(materials: &mut RenderMaterials) -> [MaterialExecutionBindi
         .install_execution_tables(&tables)
         .unwrap();
     bindings.unwrap()
+}
+
+#[test]
+fn execution_binding_for_record_requires_matching_optical_execution_identity() {
+    let mut materials = RenderMaterials::new_with_builtin_execution(8);
+    let handle = GenerationalHandle {
+        index: 1,
+        generation: 1,
+    };
+    let mut record = fallback_material_record(handle, 1);
+    record.response_plan = ShadingPlan::single_builtin(BuiltinProgram::Unlit);
+    let optical = optical_program_fixture();
+    record.optical_program = Some(optical.clone());
+
+    assert!(materials
+        .execution_binding_for_record(&record)
+        .is_none(), "an optical record cannot bind to a no-optical plan");
+
+    let mut tables = MaterialExecutionTables::builtin();
+    let optical_index = tables
+        .register_optical_program_with_resolver(optical.clone(), &|schema, hash| {
+            (schema == ClosureSchemaId::new(7) && hash == 0x1122_3344_5566_7788)
+                .then(|| OpticalTerminalPayload::new([0.2; 3], [0.7; 3]).ok())
+                .flatten()
+        })
+        .unwrap();
+    let base = tables
+        .binding_for_plan(&record.response_plan)
+        .expect("builtin response binding");
+    tables
+        .register_plan_with_optical_program(
+            record.response_plan.clone(),
+            base.response_program_index,
+            None,
+            ExecutionFamily::SplitResponse,
+            ChannelMask::default(),
+            Some(optical_index),
+        )
+        .unwrap();
+    materials
+        .registry_mut()
+        .install_execution_tables(&tables)
+        .unwrap();
+
+    assert!(materials.execution_binding_for_record(&record).is_some());
+    let mut different = record;
+    different.optical_program = Some({
+        let mut builder = OpticalGraphBuilder::new();
+        let terminal = builder
+            .surface_with_content_hash(ClosureSchemaId::new(7), 0x99aa_bbcc_ddee_ff00)
+            .unwrap();
+        let mask = builder.coverage_mask(0.5).unwrap();
+        let root = builder.coverage(terminal, mask).unwrap();
+        builder.finish(root, OpticalBudget::default()).unwrap()
+    });
+    assert!(materials
+        .execution_binding_for_record(&different)
+        .is_none());
 }
 
 fn assert_tail(

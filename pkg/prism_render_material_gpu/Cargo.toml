@@ -8,14 +8,18 @@ publish = false
 
 [dependencies]
 prism_render_material = { path = "../prism_render_material" }
-wgpu = { version = "30", default-features = false, features = ["wgsl", "metal"] }
+wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "vulkan", "dx12"] }
 futures-lite = "2"
 
 [dev-dependencies]
 prism_render_material_gpu = { path = "." }
+prism_render_architecture = { path = "../prism_render_architecture" }
 # The analytic texture-LOD parity gate diffs the shipping WESL footprint maths
 # against the CPU golden the resolve's contract is written against.
 prism_render_shading = { path = "../prism_render_shading" }
+# Native test harness for shipping WESL imports; no legacy-bevy dependency.
+wesl = { version = "0.4.2", features = ["naga-ext"] }
+bytemuck = "1.5"
 
 [features]
 default = []

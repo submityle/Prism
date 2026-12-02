@@ -4,6 +4,7 @@ import prism_render_material::shaders::material::{PrismMaterialTexture};
 import prism_render_material::shaders::material_sample::{
     SampledMaterial,
     fold_material_texel,
+    material_texture_record_is_valid,
     sample_texture_slot,
     sampled_material_defaults,
 };
@@ -40,6 +41,7 @@ struct VertexOut {
     @location(0) world_position: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 struct SurfaceSample {
@@ -109,11 +111,41 @@ fn oct_encode_normal(normal: vec3<f32>) -> vec2<f32> {
     return p * 0.5 + vec2<f32>(0.5);
 }
 
-fn pack_material_c(oct: vec2<f32>, roughness: f32, valid: bool) -> u32 {
+// Material-C ABI (R32Uint, little-endian byte lanes):
+//   byte 0: clearcoat normal oct.x
+//   byte 1: clearcoat normal oct.y
+//   byte 2: clearcoat roughness
+//   byte 3: flags: bit 0 surface-data valid, bit 1 texture contract valid,
+//            bit 2 has base normal map, bit 3 has clearcoat normal map.
+const MATERIAL_C_FLAG_SURFACE_VALID: u32 = 1u;
+const MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID: u32 = 2u;
+const MATERIAL_C_FLAG_HAS_NORMAL_MAP: u32 = 4u;
+const MATERIAL_C_FLAG_HAS_CLEARCOAT_NORMAL: u32 = 8u;
+
+fn pack_material_c(
+    oct: vec2<f32>,
+    roughness: f32,
+    surface_valid: bool,
+    texture_contract_valid: bool,
+    has_normal_map: bool,
+    has_clearcoat_normal: bool,
+) -> u32 {
     let x = u32(clamp(oct.x, 0.0, 1.0) * 255.0 + 0.5);
     let y = u32(clamp(oct.y, 0.0, 1.0) * 255.0 + 0.5);
     let z = u32(clamp(roughness, 0.0, 1.0) * 255.0 + 0.5);
-    let w = select(0u, 255u, valid);
+    var w = 0u;
+    if (surface_valid) {
+        w = w | MATERIAL_C_FLAG_SURFACE_VALID;
+    }
+    if (texture_contract_valid) {
+        w = w | MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID;
+    }
+    if (has_normal_map) {
+        w = w | MATERIAL_C_FLAG_HAS_NORMAL_MAP;
+    }
+    if (has_clearcoat_normal) {
+        w = w | MATERIAL_C_FLAG_HAS_CLEARCOAT_NORMAL;
+    }
     return x | (y << 8u) | (z << 16u) | (w << 24u);
 }
 
@@ -147,10 +179,19 @@ fn sample_surface_material(
     var sampled = sampled_material_defaults(surface);
     let rows_len = arrayLength(&material_textures);
     if (header.texture_offset > rows_len || header.texture_count > rows_len - header.texture_offset) {
+        // A malformed authored range is invalid input, not an untextured
+        // material. Keep the packed admission flag fail-closed.
+        sampled.texture_contract_valid = false;
         return sampled;
     }
     for (var i = 0u; i < header.texture_count; i += 1u) {
         let row = material_textures[header.texture_offset + i];
+        if !material_texture_record_is_valid(row) {
+            // An authored row with a stale generation is invalid input, not an
+            // untextured material. Keep raster and GI admission consistent.
+            sampled.texture_contract_valid = false;
+            break;
+        }
         let texel = sample_texture_slot(row, uv, surface_texture_lod(row, footprint));
         sampled = fold_material_texel(row, texel, surface.normal_scale, sampled);
     }
@@ -169,12 +210,18 @@ fn surface_basis_tangent(normal_input: vec3<f32>, angle: f32) -> vec3<f32> {
     return normalize_or(basis_tangent * cos(angle) + basis_bitangent * sin(angle), basis_tangent);
 }
 
-fn vertex_output(world: vec4<f32>, normal: vec3<f32>, uv0: vec2<f32>) -> VertexOut {
+fn vertex_output(
+    world: vec4<f32>,
+    normal: vec3<f32>,
+    uv0: vec2<f32>,
+    uv1: vec2<f32>,
+) -> VertexOut {
     var output: VertexOut;
     output.clip_position = frame.clip_from_world * world;
     output.world_position = world.xyz;
     output.world_normal = normalize_or(normal, vec3<f32>(0.0, 1.0, 0.0));
     output.uv0 = uv0;
+    output.uv1 = uv1;
     return output;
 }
 
@@ -182,11 +229,13 @@ fn surface_data_frame(input: VertexOut) -> SurfaceDataFrame {
     var result = SurfaceDataFrame(false, 0.0, 0.0);
     let position_dx = dpdx(input.world_position);
     let position_dy = dpdy(input.world_position);
-    let uv_dx = dpdx(input.uv0);
-    let uv_dy = dpdy(input.uv0);
+    // UV1 is the canonical surface coordinate. Queue admission aliases UV0
+    // into this location when the mesh has no authored second set.
+    let uv_dx = dpdx(input.uv1);
+    let uv_dy = dpdy(input.uv1);
     let determinant = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x;
     let footprint = max(length(uv_dx), length(uv_dy));
-    if (!surface_vec2_is_finite(input.uv0)
+    if (!surface_vec2_is_finite(input.uv1)
         || !surface_vec3_is_finite(position_dx)
         || !surface_vec3_is_finite(position_dy)
         || !surface_vec2_is_finite(uv_dx)
@@ -223,8 +272,9 @@ fn vs(
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
 ) -> VertexOut {
-    return vertex_output(vec4<f32>(position, 1.0), normal, uv0);
+    return vertex_output(vec4<f32>(position, 1.0), normal, uv0, uv1);
 }
 
 @vertex
@@ -232,13 +282,14 @@ fn vs_transform(
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
     @location(13) row0: vec4<f32>,
     @location(14) row1: vec4<f32>,
     @location(15) row2: vec4<f32>,
 ) -> VertexOut {
     let local = vec4<f32>(position, 1.0);
     let world = vec4<f32>(dot(row0, local), dot(row1, local), dot(row2, local), 1.0);
-    return vertex_output(world, transform_normal(row0, row1, row2, normal), uv0);
+    return vertex_output(world, transform_normal(row0, row1, row2, normal), uv0, uv1);
 }
 
 fn evaluate_surface(input: VertexOut) -> SurfaceSample {
@@ -259,7 +310,7 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
         words[i] = material_parameters[header.parameter_offset + i];
     }
     let surface = prism_unpack_surface(words, header.lobe_mask);
-    let sampled = sample_surface_material(header, surface, input.uv0, surface_data_frame(input).footprint);
+    let sampled = sample_surface_material(header, surface, input.uv1, surface_data_frame(input).footprint);
     var output: SurfaceSample;
     output.position_x = input.world_position.x;
     output.position_y = input.world_position.y;
@@ -291,7 +342,7 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
     output.albedo = vec4<f32>(sampled.base_color, sampled.base_alpha * surface.geometry_opacity);
     output.surface_id = material.index;
     output.surface_data = vec4<f32>(
-        input.uv0,
+        input.uv1,
         surface_data.tangent_angle,
         surface_data.footprint,
     );
@@ -310,6 +361,9 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
         clearcoat_oct,
         sampled.clearcoat_roughness,
         surface_data.valid,
+        sampled.texture_contract_valid,
+        sampled.has_normal_map,
+        sampled.has_clearcoat_normal,
     );
     return output;
 }

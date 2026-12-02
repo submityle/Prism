@@ -15,13 +15,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use prism_asset::AssetId;
 use prism_ecs::prelude::Resource;
 use prism_image::Image;
 use prism_render_driver::{
     BindGroupDescriptor, BindGroupEntry, BindGroupId, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindGroupLayoutId, BindingResource, BindingType, BufferBindingType,
     BufferDescriptor, BufferId, BufferUsages, Extent3d, Features, RenderDevice, RenderQueue,
-    SamplerBindingType, SamplerId, ShaderStages, TextureFormat, TextureSampleType,
+    SamplerBindingType, SamplerId, ShaderStages, TextureFormat, TextureId, TextureSampleType,
     TextureViewDimension, TextureViewId,
 };
 
@@ -179,15 +180,26 @@ impl Drop for NativeMaterialTextureBindingOwner {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ReferencedImageBinding {
+    slot: u32,
+    image: AssetId<Image>,
+    texture: Option<TextureId>,
+    view: Option<TextureViewId>,
+    sampler: Option<SamplerId>,
+}
+
 /// Current published authored-image binding generation for native compute
-/// consumers. The resource is rebuilt only when the material heap, prepared
-/// image table, or device generation changes.
+/// consumers. The resource is rebuilt only when the material heap, a resident
+/// prepared image, or the device generation changes.
 #[derive(Resource, Default)]
 pub struct NativeMaterialTextureBindings {
     owner: Option<Arc<NativeMaterialTextureBindingOwner>>,
+    initialized: bool,
     device_generation: u64,
     material_version: u64,
     image_version: u64,
+    referenced_images: Vec<ReferencedImageBinding>,
 }
 
 impl NativeMaterialTextureBindings {
@@ -201,11 +213,11 @@ impl NativeMaterialTextureBindings {
         images: &RenderAssets<GpuImage>,
     ) {
         let material_version = materials.texture_binding_version();
-        let image_version = images.version();
-        if self.owner.is_some()
+        let images_changed = !self.referenced_images_match(images, materials.textures());
+        if self.initialized
             && self.device_generation == device_generation
             && self.material_version == material_version
-            && self.image_version == image_version
+            && !images_changed
         {
             return;
         }
@@ -219,9 +231,31 @@ impl NativeMaterialTextureBindings {
         } else {
             None
         };
+        if images_changed {
+            self.image_version = self.image_version.wrapping_add(1);
+        }
+        self.referenced_images = referenced_image_bindings(images, materials.textures());
+        self.initialized = true;
         self.device_generation = device_generation;
         self.material_version = material_version;
-        self.image_version = image_version;
+    }
+
+    fn referenced_images_match(
+        &self,
+        images: &RenderAssets<GpuImage>,
+        heap: &TextureSlotHeap,
+    ) -> bool {
+        let mut count = 0;
+        for (slot, image) in heap.iter_slots() {
+            let Some(previous) = self.referenced_images.get(count) else {
+                return false;
+            };
+            if *previous != referenced_image_binding(images, slot, image) {
+                return false;
+            }
+            count += 1;
+        }
+        count == self.referenced_images.len()
     }
 
     /// Returns the immutable binding generation for a frame.
@@ -247,6 +281,36 @@ impl NativeMaterialTextureBindings {
     pub const fn device_generation(&self) -> u64 {
         self.device_generation
     }
+}
+
+fn referenced_image_binding(
+    images: &RenderAssets<GpuImage>,
+    slot: u32,
+    image: AssetId<Image>,
+) -> ReferencedImageBinding {
+    let (texture, view, sampler) = images.get(image).map_or((None, None, None), |prepared| {
+        (
+            Some(prepared.texture),
+            Some(prepared.view),
+            Some(prepared.sampler),
+        )
+    });
+    ReferencedImageBinding {
+        slot,
+        image,
+        texture,
+        view,
+        sampler,
+    }
+}
+
+fn referenced_image_bindings(
+    images: &RenderAssets<GpuImage>,
+    heap: &TextureSlotHeap,
+) -> Vec<ReferencedImageBinding> {
+    heap.iter_slots()
+        .map(|(slot, image)| referenced_image_binding(images, slot, image))
+        .collect()
 }
 
 impl MaterialTextureSlots {
@@ -296,23 +360,21 @@ impl MaterialTextureSlots {
                 0
             };
             generations.push(generation);
-            let view = heap
-                .image_at(slot)
-                .and_then(|image| images.get(image))
-                .or_else(|| fallbacks.for_slot(slot));
-            match view {
-                Some(image) => {
-                    views.push(image.view);
-                    samplers.push(image.sampler);
-                }
-                // A slot with neither a resident image nor a reserved fallback
-                // cannot happen: the heap only hands out dynamic slots, and every
-                // reserved slot has a fallback. Falling back to white keeps the
-                // array dense rather than producing a short one.
-                None => {
-                    views.push(fallbacks.white.view);
-                    samplers.push(fallbacks.white.sampler);
-                }
+            // Start with the correct reserved/default fallback. Resident
+            // dynamic slots are overlaid in one pass below; calling
+            // `image_at` here would scan the heap map once per slot.
+            let fallback = fallbacks.for_slot(slot).unwrap_or(&fallbacks.white);
+            views.push(fallback.view);
+            samplers.push(fallback.sampler);
+        }
+        // `image_at` is intentionally an inverse map implemented as a scan for
+        // callers that need one lookup. Binding publication touches every slot,
+        // so iterate the resident entries once instead of turning a 1,000-slot
+        // rebuild into O(capacity * live_images).
+        for (slot, image) in heap.iter_slots() {
+            if let Some(image) = images.get(image) {
+                views[slot as usize] = image.view;
+                samplers[slot as usize] = image.sampler;
             }
         }
         let byte_len = usize::try_from(byte_len)
