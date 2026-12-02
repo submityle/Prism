@@ -178,7 +178,9 @@ fn sampled_layer_terminal(
         normal[0] * tangent[1] - normal[1] * tangent[0],
     ];
     terminal.surface.base_color = sampled.base_color;
-    terminal.surface.geometry_opacity = parameters.geometry_opacity * sampled.base_alpha;
+    terminal.surface.geometry_opacity = prism_render_material::directional_codegen::terminal_geometry_coverage(
+        parameters.geometry_opacity, sampled.base_alpha,
+    ).ok()?;
     terminal.surface.normal_variance = sampled.offline_normal_variance;
     terminal.normal = apply_tangent_space_normal(
         TangentBasis {

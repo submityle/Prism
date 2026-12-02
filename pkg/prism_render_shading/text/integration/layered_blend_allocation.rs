@@ -38,12 +38,9 @@ impl LayeredSurfaceProvider for BlendProvider {
         };
         let mixed = blend_openpbr_terminals(*a, *b, *inner).ok()?;
         let result = blend_openpbr_terminals(mixed, *c, *outer).ok()?;
-        Some(LayeredTerminal {
-            surface: prism_render_shading::surface_sample_from_parameters(&result.parameters),
-            normal: result.normal,
-            tangent: result.tangent,
-            beam_transmittance: result.beam_transmittance,
-        })
+        LayeredTerminal::from_sampled_parameters(
+            &result.parameters, result.normal, result.tangent, result.beam_transmittance,
+        ).ok()
     }
 }
 

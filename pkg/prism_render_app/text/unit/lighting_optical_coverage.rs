@@ -4,7 +4,8 @@
 
 use super::*;
 use prism_render_material::directional_codegen::{
-    compile_bound_directional_coverage_body, compile_directional_optical_coverage_body,
+    compile_bound_directional_coverage_body, compile_bound_directional_response_body,
+    compile_directional_optical_coverage_body, compile_directional_optical_response_body,
     DirectionalOpticalTerminal,
 };
 use prism_render_material::directional_parameters::{
@@ -16,6 +17,113 @@ use prism_render_material::response_source::{
 use prism_render_material::{ClosureSchemaId, GpuSurfaceParameters, OpticalGraphBuilder};
 
 const READ_COVERAGE: &str = "let c=prism_native_optical_coverage(surface,custom,custom.permutation_low); let value=select(0.0,c.coverage,c.valid); return RegisteredResponse(vec3<f32>(value,select(0.0,1.0,c.valid),0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),1.0);";
+
+// Full static/bound response and independent coverage must preserve the same
+// non-unit terminal alpha, including legitimate zero coverage. The enclosing
+// diagnostic has coverage one so the evaluator can publish those zero values.
+#[test]
+fn hardware_terminal_alpha_matches_static_bound_response_and_coverage() {
+    let mut b = OpticalGraphBuilder::new();
+    let leaf = b
+        .surface_with_content_hash(ClosureSchemaId::new(7), 1)
+        .unwrap();
+    let program = b.finish(leaf, Default::default()).unwrap();
+    let layout = Arc::new(DirectionalParameterLayout::compile(&program).unwrap());
+    let bound_coverage = compile_bound_directional_coverage_body(&program, &layout).unwrap();
+    let cases = [
+        (1.0, 0.0),
+        (0.5, 0.25),
+        (0.5, 0.5),
+        (1.0, 1.0),
+        (0.75, 0.8),
+        (0.0, 0.5),
+    ];
+    let bound_index = cases.len() as u32 + 1;
+    let mut diagnostic = String::from("var full:RegisteredOpticalResponse; var c:RegisteredOpticalCoverage; switch custom.header.execution_permutation_low {\n");
+    let mut sources = Vec::new();
+    let mut blocks = Vec::new();
+    let mut expected = Vec::new();
+    for (index, (opacity, alpha)) in cases.into_iter().enumerate() {
+        let mut parameters = GpuSurfaceParameters::default();
+        parameters.geometry_opacity = opacity;
+        parameters.base_color[3] = alpha;
+        let terminal = DirectionalOpticalTerminal::new(parameters, [0.0; 3]).unwrap();
+        let selector = index as u32 + 1;
+        sources.push(OpticalResponseSource::new(
+            selector,
+            compile_directional_optical_response_body(&program, &|_, _| Some(terminal)).unwrap(),
+            Some(
+                compile_directional_optical_coverage_body(&program, &|_, _| Some(terminal))
+                    .unwrap(),
+            ),
+        ));
+        // Direct calls avoid creating recursion through the response dispatcher.
+        diagnostic.push_str(&format!("case {index}u: {{full=prism_native_optical_p{selector}(surface,lighting,view,custom); c=prism_native_optical_coverage_p{selector}(surface,custom);}}\n"));
+        blocks.push(DirectionalParameterBlock::new(layout.clone(), vec![terminal]).unwrap());
+        expected.push([opacity * alpha, opacity * alpha, 1.0]);
+    }
+    diagnostic.push_str(&format!("default: {{return RegisteredOpticalResponse();}}\n}}\nlet bound=prism_native_optical_p{bound_index}(surface,lighting,view,custom); let bc=prism_native_optical_coverage_p{bound_index}(surface,custom);\nlet valid=full.valid && full.directional && bound.valid && bound.directional && c.valid && bc.valid && abs(full.coverage-c.coverage)<1e-6 && abs(full.response.alpha-c.coverage)<1e-6 && abs(bound.coverage-bc.coverage)<1e-6 && abs(bound.response.alpha-bc.coverage)<1e-6;\nreturn RegisteredOpticalResponse(vec3<f32>(0.0),vec3<f32>(0.0),1.0,true,RegisteredResponse(vec3<f32>(c.coverage,bc.coverage,select(0.0,1.0,valid)),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),1.0),true);"));
+    sources.push(OpticalResponseSource::new(
+        0,
+        diagnostic,
+        Some("return RegisteredOpticalCoverage(1.0,true);".into()),
+    ));
+    sources.push(OpticalResponseSource::new(
+        bound_index,
+        compile_bound_directional_response_body(&program, &layout).unwrap(),
+        Some(bound_coverage),
+    ));
+    let link = linked_registered_response_wgsl_with_optical(&[], &sources);
+    run_hardware_material_evaluator_probe_with_parameters(
+        GpuSurfaceParameters::default(),
+        1 << prism_render_material::ClosureKind::Emission as u32,
+        link,
+        &expected,
+        true,
+        Some(&blocks),
+    );
+}
+
+// Reject operands before multiplying: zero must not hide NaN, infinity or a
+// physically invalid fraction. This executes the canonical linked WGSL helper.
+#[test]
+fn hardware_terminal_coverage_rejects_invalid_operands_even_at_zero() {
+    let cases = [
+        (0.0, f32::NAN, [0.0, 0.0, 0.0]),
+        (0.0, f32::INFINITY, [0.0, 0.0, 0.0]),
+        (0.0, -0.25, [0.0, 0.0, 0.0]),
+        (0.0, 1.25, [0.0, 0.0, 0.0]),
+        (f32::NAN, 0.0, [0.0, 0.0, 0.0]),
+        (f32::INFINITY, 0.0, [0.0, 0.0, 0.0]),
+        (-0.25, 0.0, [0.0, 0.0, 0.0]),
+        (1.25, 0.0, [0.0, 0.0, 0.0]),
+        (0.5, 0.25, [0.125, 1.0, 0.0]),
+        (0.0, 0.5, [0.0, 1.0, 0.0]),
+    ];
+    let bodies=cases.iter().map(|(opacity,alpha,_)|format!("let c=prism_layer_terminal_coverage(bitcast<f32>({}u),bitcast<f32>({}u)); return RegisteredResponse(vec3<f32>(c.coverage,select(0.0,1.0,c.valid),0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),1.0);",opacity.to_bits(),alpha.to_bits())).collect();
+    let link = linked_registered_response_wgsl_with_optical(
+        &[RegisteredResponseSource::new(23, bodies)],
+        &[],
+    );
+    let expected: Vec<_> = cases.into_iter().map(|(_, _, rgb)| rgb).collect();
+    let lights = crate::lighting::ExtractedLightingInputs::default();
+    run_hardware_material_evaluator_geometry_probe(
+        GpuSurfaceParameters::default(),
+        1 << prism_render_material::ClosureKind::Emission as u32,
+        link,
+        &expected,
+        false,
+        None,
+        None,
+        None,
+        Some(incident_lighting_tests::SceneProbe {
+            inputs: &lights,
+            arm: incident_lighting_tests::Arm::Registered,
+            corruption: None,
+            coverage: None,
+        }),
+    );
+}
 
 #[test]
 fn hardware_static_optical_coverage_is_independent_of_response_and_missing_source() {
@@ -103,12 +211,14 @@ fn hardware_bound_coverage_blends_live_fields_and_textures_before_geometry_compo
         DirectionalParameterLayout::compile_with_blend_schemas(&program, &[schema]).unwrap(),
     );
     let coverage = compile_bound_directional_coverage_body(&program, &layout).unwrap();
-    let diagnostic = "var query=surface; var owner=custom; if(custom.header.execution_permutation_low==5u) {query.geometry.uv_footprint=0.0;query.geometry.footprint_valid=0u;query.geometry.uv_gradients=vec4<f32>(0.0);query.geometry.gradients_valid=0u;} if(custom.header.execution_permutation_low==6u) {owner.header.revision+=1u;} let c=prism_native_optical_coverage(query,owner,0u); let value=select(0.0,c.coverage,c.valid); return RegisteredOpticalResponse(vec3<f32>(0.0),vec3<f32>(0.0),1.0,true,RegisteredResponse(vec3<f32>(value,select(0.0,1.0,c.valid),0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),1.0),true);";
-    let sources = [OpticalResponseSource::new(
-        0,
-        diagnostic.into(),
-        Some(coverage),
-    )];
+    let diagnostic = "var query=surface; var owner=custom; if(custom.header.execution_permutation_low==5u) {query.geometry.uv_footprint=0.0;query.geometry.footprint_valid=0u;query.geometry.uv_gradients=vec4<f32>(0.0);query.geometry.gradients_valid=0u;} if(custom.header.execution_permutation_low==6u) {owner.header.revision+=1u;} let c=prism_native_optical_coverage(query,owner,1u); let value=select(0.0,c.coverage,c.valid); return RegisteredOpticalResponse(vec3<f32>(0.0),vec3<f32>(0.0),1.0,true,RegisteredResponse(vec3<f32>(value,select(0.0,1.0,c.valid),0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),1.0),true);";
+    // Keep the enclosing diagnostic visible through material-aware traversal;
+    // the independent queried program may legitimately report a hole/invalid.
+    let sources = [
+        OpticalResponseSource::new(0, diagnostic.into(),
+            Some("return RegisteredOpticalCoverage(1.0,true);".into())),
+        OpticalResponseSource::new(1,"return RegisteredOpticalResponse();".into(),Some(coverage)),
+    ];
     let link = linked_registered_response_wgsl_with_optical(&[], &sources);
     for textured in [false, true] {
         let texels = [

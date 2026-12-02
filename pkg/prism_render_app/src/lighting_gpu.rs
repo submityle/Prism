@@ -1285,7 +1285,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             surface, frame, world_position, identity, optical_program_index,
             sampled_parameters, surface_data.xy, surface_data.w, uv_gradients,
         );
-        if (!optical.valid || (optical.directional && identity.right_program_index != 0xffffffffu)) {
+        // Coverage is geometry, not a radiance multiplier. A legitimate hole
+        // must publish no response, including emission and zero-alpha RGB.
+        if (!optical.valid || !finite(optical.coverage)
+            || optical.coverage <= 0.0 || optical.coverage > 1.0
+            || (optical.directional && identity.right_program_index != 0xffffffffu)) {
             textureStore(hdr_target, pixel, vec4<f32>(0.0));
             return;
         }
@@ -1694,6 +1698,7 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters, frame:RegisteredFrame, 
     let total=prism_layer_parameter_word(custom,9u);
     let sampled=composite_layer_sample(custom.header.texture_offset,parameters,geometry.uv,geometry.uv_footprint,geometry.uv_gradients,geometry.gradients_valid,start,count,total);
     let folded=composite_layer_fold(parameters,sampled);
+    let coverage=prism_layer_terminal_coverage(folded.geometry_opacity,sampled.base_alpha);
     var n=frame.normal;
     if sampled.has_normal_map {n=normalize_or(frame.tangent*sampled.normal_tangent.x+frame.bitangent*sampled.normal_tangent.y+frame.normal*sampled.normal_tangent.z,frame.normal);}
     let t=composite_layer_tangent(n,frame.tangent);
@@ -1702,8 +1707,8 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters, frame:RegisteredFrame, 
     s.coat_tangent=t;
     s.normal_variance=sampled.offline_normal_variance;
     if sampled.has_clearcoat_normal {s.coat_normal=normalize_or(frame.tangent*sampled.clearcoat_normal_tangent.x+frame.bitangent*sampled.clearcoat_normal_tangent.y+frame.normal*sampled.clearcoat_normal_tangent.z,frame.normal);}
-    return RegisteredLayerSample(s,f,folded.geometry_opacity*sampled.base_alpha,
-        sampled.texture_contract_valid && folded.specular_ior>0.0 && folded.index_of_refraction>0.0,
+    return RegisteredLayerSample(s,f,coverage.coverage,
+        sampled.texture_contract_valid && coverage.valid && folded.specular_ior>0.0 && folded.index_of_refraction>0.0,
         composite_registered_parameters(folded));
 }
 fn composite_evaluate_native_optical(

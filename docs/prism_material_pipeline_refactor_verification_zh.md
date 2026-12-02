@@ -2876,3 +2876,50 @@ footprint CPU/GPU oracle 的两项断言；属于当时并行 ABI/足印开发�
 交点，也未关闭静态/运行时终端的 base-alpha 语义差异、GPU 融合遍历、大场景绑定、完整
 scene/state owner、分数覆盖估计器、阴影/透明/介质、独立 layered PT、作者工具、跨设备
 与生产性能预算。诊断 response 的绿色标记不是完整 visibility query 或 Substrate 验收。
+
+## 8.50 2026-12-03 终端 alpha 跨模式一致性与默认主帧零覆盖
+
+设计 §17.7.31 已实现。静态 directional response/coverage、bound 逐层采样/参数混合和
+CPU 转换均验证原始 opacity/alpha 后求乘积；零值不能掩盖非法操作数。普通 owning Opaque
+source alpha 与显式光学 coverage 保持不同契约。GPU helper 来自单一 optical ABI，GI
+WESL 通过既有链接机制安装相同正文，不保留本地近似公式。
+
+本轮 offline、jobs2、incremental0、dev/test debug0，物理 Metal 严格要求
+`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`，GPU 门禁串行执行。结果对应共享 dirty 树，
+HEAD 为 `8d4963aff8`，包含并行 GPU covered-traversal 开发；不声明干净 HEAD 或全 workspace。
+
+| 验证范围 | 实际结果与边界 |
+|---|---|
+| material `--lib --tests` | **1109 passed / 0 failed**，其中 lib1015、integration94；新增非法 alpha、静态源码与更新事务门禁；新测试位于 text/unit |
+| shading `--lib` | **3483 passed / 0 failed / 6 ignored**；忽略项不计通过，新增 optical 转换、Opaque payload、未预乘响应和参数域混合门禁 |
+| shading `layered_allocation` | **3 passed / 0 failed**；包含嵌套混合与动态输入 prepare/求值的分配计数 |
+| `optical_coverage_tests`，严格 Metal | **4 passed / 0 failed / 0 ignored**；包括完整静态/bound response 与独立 coverage 的六组乘积、十组原始操作数合法性，以及既有纹理/嵌套覆盖门禁 |
+| Native/GI `directional_layered_tests`，严格 Metal | **13 passed / 0 failed / 0 ignored**；覆盖已迁移的 CPU sampled-alpha provider、逐层纹理/法线、运行时参数混合与独立命中材质 |
+| 默认 `native_nonempty_lifecycle_acceptance`，严格 Metal | **26 passed / 0 failed / 0 ignored / 0 filtered out**；含4项既有 CPU oracle，不全部计为 GPU 测试 |
+
+新主帧用例以真实 MaterialArtifact、双独立涂层＋金属基底、主世界发布与默认 graph 执行。
+静态和 bound 各六张逐像素图像，覆盖 0、0.125、0.25、0.6、1 等份额；response 保持0.003、
+HDR 保持0.004公差，另检查未预乘 RGB、显式 coverage、背景清零和合法 surface ID。
+静态路径的 CPU-only bound 参数克隆只用于参考求值，未注入 GPU 参数、GBuffer、atlas 或命中。
+该 oracle 仍是同一单次传输模型，不是独立 PT；零 optical coverage 不代表深度已让出给后景。
+
+保留首轮失败：
+
+1. 独立 coverage 首轮 **2/2**。共享树新增 material-aware traversal 后，诊断承载面自身
+   coverage 为零会在 RGB 读回之前被跳过。修正为 coverage 恒一的承载程序直接查询独立被测
+   程序，保留所有零/invalid/纹理/owner 数值断言；完整 response 的直接函数调用避免 WGSL
+   dispatcher 递归。该诊断不冒充生产 visibility query。
+2. 新主帧首轮 **0/1**，静态零 opacity 仍写出了 RGB；默认 composite 原来仅验证
+   optical.valid。生产代码现在拒绝非法范围/非有限覆盖，并使有效零 coverage 保持整个
+   response/HDR 清零。重编后的新用例及完整26项通过，没有放宽公差或删除零覆盖输入。
+
+日志在 `/private/tmp/prism-terminal-alpha-evidence.Ttp9v8`，包含 `cpu-alpha-final.log`、
+`material-final-tests.log`、`allocation-material-final.log`、`coverage-alpha-metal.log`、
+`coverage-alpha-final-metal.log`、`main-alpha-metal.log`、`main-alpha-final-metal.log`、
+`directional-alpha-metal.log`。
+allocation/material 的一次 `--all-targets` 也运行了既有未优化 CPU benchmark，该运行没有
+物理 GPU 时间证据，不用于任何 P50/P95/P99 生产签发。
+
+本节关闭 §8.49 的 static/bound 终端 base-alpha 差异和新发现的零覆盖 RGB 漏写；并行
+GPU 穿洞遍历、完整 scene/state owner、分数覆盖估计器、阴影/透明/介质、折射重映射/粗糙
+卷积/多次散射、独立 layered PT、作者工具、多 backend/adapter 与生产预算仍需各自交付。

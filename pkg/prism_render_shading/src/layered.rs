@@ -29,6 +29,10 @@ mod interface_tests;
 #[path = "../text/unit/layered_parameter_blend.rs"]
 mod parameter_blend_tests;
 
+#[cfg(test)]
+#[path = "../text/unit/layered_coverage.rs"]
+mod coverage_tests;
+
 /// A resolved terminal, after its own texture and normal-map sampling.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayeredTerminal {
@@ -40,6 +44,32 @@ pub struct LayeredTerminal {
     /// Remaining one-way beam transport through this terminal, excluding the
     /// explicit Layer interface and medium. This is not a BRDF or coverage.
     pub beam_transmittance: [f32; 3],
+}
+
+impl LayeredTerminal {
+    /// Convert already-sampled parameters and a world-space terminal frame.
+    /// Optical coverage is folded once, after parameter blending; radiance and
+    /// beam transport stay unweighted. Full BSDF/frame validation occurs in
+    /// `CompiledLayeredResponse::prepare` as for other providers.
+    pub fn from_sampled_parameters(
+        parameters: &prism_render_material::GpuSurfaceParameters,
+        normal: [f32; 3],
+        tangent: [f32; 3],
+        beam_transmittance: [f32; 3],
+    ) -> Result<Self, prism_render_material::OpticalCodegenError> {
+        let coverage = prism_render_material::directional_codegen::terminal_geometry_coverage(
+            parameters.geometry_opacity,
+            parameters.base_color[3],
+        )?;
+        let mut surface = crate::surface_sample_from_parameters(parameters);
+        surface.geometry_opacity = coverage;
+        Ok(Self {
+            surface,
+            normal,
+            tangent,
+            beam_transmittance,
+        })
+    }
 }
 
 /// One common geometry context; providers resolve each layer's own resources.

@@ -87,7 +87,7 @@ fn compile_coverage(
             };
             if let Some(terminal) = terminal {
                 terminal.validate()?;
-                emit_terminal(&mut out, i, terminal, false);
+                emit_terminal(&mut out, i, terminal, false)?;
             }
         }
         match node.op {

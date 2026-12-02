@@ -3832,6 +3832,17 @@ fn native_registered_evaluator_shader_source(response_link: &str, bindless: bool
         linked_evaluator_body,
     )
     .expect("native evaluator must contain the fail-closed registered entrypoint");
+    let terminal_coverage_body = wgsl_function_body(
+        prism_render_material::OPTICAL_RESPONSE_ABI,
+        "prism_layer_terminal_coverage",
+    )
+    .expect("canonical optical ABI must contain terminal coverage");
+    let generated = replace_wgsl_function_body(
+        &generated,
+        "prism_layer_terminal_coverage",
+        terminal_coverage_body,
+    )
+    .expect("native evaluator must contain the fail-closed terminal coverage helper");
     let generated = if optical_link.is_empty() {
         generated
     } else {

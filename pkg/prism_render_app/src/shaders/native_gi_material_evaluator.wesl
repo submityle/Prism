@@ -310,6 +310,10 @@ struct RegisteredLayerSample {
 fn prism_optical_finite(value: f32) -> bool {
     return ((bitcast<u32>(value) >> 23u) & 255u) != 255u;
 }
+// The runtime linker installs the canonical resource-free material helper.
+fn prism_layer_terminal_coverage(opacity: f32, alpha: f32) -> RegisteredOpticalCoverage {
+    return RegisteredOpticalCoverage();
+}
 fn prism_native_optical_evaluate(
     surface: RegisteredSurfaceData,
     lighting: RegisteredLightingContext,
@@ -855,6 +859,8 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,ge
         sampled=fold_material_texel(row,texel.value,parameters.normal_scale,sampled);
     }
     let folded=material_folded_parameters(parameters,sampled);
+    let coverage=prism_layer_terminal_coverage(folded.geometry_opacity,sampled.base_alpha);
+    if !coverage.valid {return out;}
     let base=ShadingFrame(frame.normal,frame.view,frame.tangent,frame.bitangent);
     var n=frame.normal;
     if sampled.has_normal_map {n=native_apply_tangent_normal(sampled.normal_tangent,base,frame.normal);}
@@ -863,7 +869,7 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,ge
     let sampled_frame=ShadingFrame(n,frame.view,t,f.bitangent);
     out.sample=native_registered_surface(folded,sampled,sampled_frame,footprint.area);
     if sampled.has_clearcoat_normal {out.sample.coat_normal=native_apply_tangent_normal(sampled.clearcoat_normal_tangent,base,base.normal);}
-    out.frame=f;out.coverage=folded.geometry_opacity*sampled.base_alpha;
+    out.frame=f;out.coverage=coverage.coverage;
     out.parameters=native_registered_parameters(folded);
     out.valid=sampled.texture_contract_valid && folded.specular_ior>0.0 && folded.index_of_refraction>0.0;
     return out;

@@ -12,6 +12,11 @@ mod parameter_blend_oracle {
     include!("../../text/unit/parameter_blend_oracle.rs");
 }
 
+mod terminal_alpha {
+    use super::*;
+    include!("../../text/integration/native_terminal_alpha.rs");
+}
+
 fn parameter_blend_asset(swapped: bool) -> (MaterialArtifact, [DirectionalOpticalTerminal; 3]) {
     let (mut artifact, mut terminals) = layered_asset(swapped);
     let mut b = OpticalGraphBuilder::new();
@@ -191,12 +196,9 @@ impl LayeredSurfaceProvider for AssetProvider<'_> {
                 OpticalOp::SurfaceClosure { schema: s, content_hash: h } if s == schema && h == hash))
         })?;
         let terminal = self.block.terminals()[index];
-        Some(LayeredTerminal {
-            surface: surface_sample_from_parameters(&terminal.parameters),
-            normal: terminal.normal,
-            tangent: terminal.tangent,
-            beam_transmittance: terminal.beam_transmittance,
-        })
+        LayeredTerminal::from_sampled_parameters(
+            &terminal.parameters, terminal.normal, terminal.tangent, terminal.beam_transmittance,
+        ).ok()
     }
     fn parameter_blend(
         &self,
@@ -216,14 +218,11 @@ impl LayeredSurfaceProvider for AssetProvider<'_> {
                 Some((block.terminals()[index], 0.0))
             },
         )?;
-        let mut surface = surface_sample_from_parameters(&terminal.parameters);
-        surface.normal_variance = variance;
-        Some(LayeredTerminal {
-            surface,
-            normal: terminal.normal,
-            tangent: terminal.tangent,
-            beam_transmittance: terminal.beam_transmittance,
-        })
+        let mut layer = LayeredTerminal::from_sampled_parameters(
+            &terminal.parameters, terminal.normal, terminal.tangent, terminal.beam_transmittance,
+        ).ok()?;
+        layer.surface.normal_variance = variance;
+        Some(layer)
     }
 }
 

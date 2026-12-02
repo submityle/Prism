@@ -34,6 +34,21 @@ pub struct DirectionalOpticalTerminal {
     pub beam_transmittance: [f32; 3],
 }
 
+/// Geometric coverage of an optical terminal, after texture sampling and
+/// parameter-domain interpolation. This does not classify an owning material:
+/// ordinary Opaque source alpha remains a payload in the visibility contract.
+/// Check operands before multiplication so zero opacity cannot hide bad alpha.
+pub fn terminal_geometry_coverage(opacity: f32, alpha: f32) -> Result<f32, OpticalCodegenError> {
+    if !opacity.is_finite()
+        || !alpha.is_finite()
+        || !(0.0..=1.0).contains(&opacity)
+        || !(0.0..=1.0).contains(&alpha)
+    {
+        return Err(OpticalCodegenError::InvalidTerminalPayload);
+    }
+    Ok(opacity * alpha)
+}
+
 impl DirectionalOpticalTerminal {
     pub fn new(
         parameters: GpuSurfaceParameters,
@@ -72,7 +87,11 @@ impl DirectionalOpticalTerminal {
                 .beam_transmittance
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            || !(0.0..=1.0).contains(&self.parameters.geometry_opacity)
+            || terminal_geometry_coverage(
+                self.parameters.geometry_opacity,
+                self.parameters.base_color[3],
+            )
+            .is_err()
             || self.parameters.specular_ior <= 0.0
             || self.parameters.index_of_refraction <= 0.0
             || !matches!(self.parameters.thin_walled, 0.0 | 1.0)
@@ -241,7 +260,7 @@ fn compile_directional(
         };
         if let Some(terminal) = terminal {
             terminal.validate()?;
-            emit_terminal(&mut source, i, terminal, active.contains(&i));
+            emit_terminal(&mut source, i, terminal, active.contains(&i))?;
         }
         match node.op {
             OpticalOp::ScalarConstant { value } | OpticalOp::CoverageConstant { value } => {
@@ -347,7 +366,9 @@ fn emit_bound_validation(
         let offset = slot.offset_words + slot.surface_words + 9;
         out.push_str(&format!("let layer_texture_start{offset}=prism_layer_parameter_word(custom,{offset}u); let layer_texture_count{offset}=prism_layer_parameter_word(custom,{}u); if(layer_texture_start{offset}!=layer_texture_end || layer_texture_count{offset}>32u || layer_texture_end>128u || layer_texture_count{offset}>128u-layer_texture_end) {{return layer_invalid;}} layer_texture_end+=layer_texture_count{offset};\n", offset+1));
     }
-    out.push_str("if(layer_texture_end!=prism_layer_parameter_word(custom,9u)) {return layer_invalid;}\n");
+    out.push_str(
+        "if(layer_texture_end!=prism_layer_parameter_word(custom,9u)) {return layer_invalid;}\n",
+    );
 }
 
 fn emit_bound_input(
@@ -376,8 +397,14 @@ fn emit_bound_input(
     }
 }
 
-fn emit_terminal(out: &mut String, i: usize, t: DirectionalOpticalTerminal, prepare: bool) {
+fn emit_terminal(
+    out: &mut String,
+    i: usize,
+    t: DirectionalOpticalTerminal,
+    prepare: bool,
+) -> Result<(), OpticalCodegenError> {
     let p = t.parameters;
+    let coverage = terminal_geometry_coverage(p.geometry_opacity, p.base_color[3])?;
     out.push_str(&format!("let layer_nn{i}={}; let layer_tt{i}={};\nlet layer_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tangent_raw{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tangent_raw{i}-layer_n{i}*dot(layer_tangent_raw{i},layer_n{i}));\nlet layer_f{i}=RegisteredFrame(layer_n{i},layer_view,layer_tangent{i},cross(layer_n{i},layer_tangent{i}));\nvar layer_s{i}:RegisteredSurface;\n",v3(t.normal),v3(t.tangent)));
     macro_rules! scalar { ($($name:ident = $value:expr),* $(,)?) => { $(out.push_str(&format!("layer_s{i}.{}={:?};\n",stringify!($name),$value));)* }; }
     macro_rules! color { ($($name:ident = $value:expr),* $(,)?) => { $(out.push_str(&format!("layer_s{i}.{}={};\n",stringify!($name),v3($value)));)* }; }
@@ -399,10 +426,13 @@ fn emit_terminal(out: &mut String, i: usize, t: DirectionalOpticalTerminal, prep
     transmission_scatter=rgb(p.transmission_scatter),coat_color=rgb(p.coat_color),coat_normal=[0.0;3],
     fuzz_color=rgb(p.fuzz_color),subsurface_color=rgb(p.subsurface_color),subsurface_radius_scale=rgb(p.subsurface_radius_scale),
     emissive=rgb(p.emission_color).map(|v|v*p.emission_luminance)}
-    out.push_str(&format!("layer_s{i}.coat_tangent=layer_tangent{i}; layer_s{i}.glint_cell=surface.geometry.uv;\nlet layer_beam{i}={}; let layer_o{i}=layer_beam{i}; let layer_e{i}=layer_s{i}.emissive; let layer_c{i}={:?};\n",v3(t.beam_transmittance),p.geometry_opacity));
+    out.push_str(&format!("layer_s{i}.coat_tangent=layer_tangent{i}; layer_s{i}.glint_cell=surface.geometry.uv;\nlet layer_beam{i}={}; let layer_o{i}=layer_beam{i}; let layer_e{i}=layer_s{i}.emissive; let layer_c{i}={coverage:?};\n",v3(t.beam_transmittance)));
     if prepare {
-        out.push_str(&format!("let layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"));
+        out.push_str(&format!(
+            "let layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"
+        ));
     }
+    Ok(())
 }
 
 fn emit_bound_terminal(
@@ -420,7 +450,7 @@ fn emit_bound_terminal(
     };
     out.push_str(&format!("var layer_words{i}:array<u32,{}>;\nfor(var layer_word{i}=0u;layer_word{i}<{count}u;layer_word{i}+=1u) {{let word=prism_layer_parameter_word(custom,{base}u+layer_word{i}); if(!prism_optical_finite(bitcast<f32>(word))) {{return layer_invalid;}} layer_words{i}[layer_word{i}]=word;}}\nlet layer_parameters{i}=prism_layer_decode_surface(layer_words{i},{}u);\nlet layer_nn{i}={}; let layer_tt{i}={}; let layer_beam{i}={};\n",
         crate::SURFACE_MAX_WORDS, crate::directional_parameters::DIRECTIONAL_PARAMETER_LOBES.bits(),v(0),v(3),v(6)));
-    out.push_str(&format!("if(!prism_layer_frame_valid(layer_nn{i},layer_tt{i},layer_beam{i}) || layer_parameters{i}.geometry_opacity<0.0 || layer_parameters{i}.geometry_opacity>1.0 || layer_parameters{i}.specular_ior<=0.0 || layer_parameters{i}.index_of_refraction<=0.0 || (layer_parameters{i}.thin_walled!=0.0 && layer_parameters{i}.thin_walled!=1.0)) {{return layer_invalid;}}\nlet layer_frame_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tr{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tr{i}-layer_frame_n{i}*dot(layer_tr{i},layer_frame_n{i}));\nlet layer_base_f{i}=RegisteredFrame(layer_frame_n{i},layer_view,layer_tangent{i},cross(layer_frame_n{i},layer_tangent{i}));\nlet layer_sample{i}=prism_layer_sample(layer_parameters{i},layer_base_f{i},surface.geometry,custom,prism_layer_parameter_word(custom,{texture_offset}u),prism_layer_parameter_word(custom,{texture_count}u)); if(!layer_sample{i}.valid) {{return layer_invalid;}} let layer_s{i}=layer_sample{i}.sample; let layer_f{i}=layer_sample{i}.frame; let layer_n{i}=layer_f{i}.normal; let layer_values{i}=layer_sample{i}.parameters;\nlet layer_e{i}=layer_s{i}.emissive; let layer_c{i}=layer_sample{i}.coverage; let layer_o{i}=layer_beam{i};\n"));
+    out.push_str(&format!("if(!prism_layer_frame_valid(layer_nn{i},layer_tt{i},layer_beam{i}) || !prism_layer_terminal_coverage(layer_parameters{i}.geometry_opacity,layer_parameters{i}.base_color.w).valid || layer_parameters{i}.specular_ior<=0.0 || layer_parameters{i}.index_of_refraction<=0.0 || (layer_parameters{i}.thin_walled!=0.0 && layer_parameters{i}.thin_walled!=1.0)) {{return layer_invalid;}}\nlet layer_frame_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tr{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tr{i}-layer_frame_n{i}*dot(layer_tr{i},layer_frame_n{i}));\nlet layer_base_f{i}=RegisteredFrame(layer_frame_n{i},layer_view,layer_tangent{i},cross(layer_frame_n{i},layer_tangent{i}));\nlet layer_sample{i}=prism_layer_sample(layer_parameters{i},layer_base_f{i},surface.geometry,custom,prism_layer_parameter_word(custom,{texture_offset}u),prism_layer_parameter_word(custom,{texture_count}u)); if(!layer_sample{i}.valid) {{return layer_invalid;}} let layer_s{i}=layer_sample{i}.sample; let layer_f{i}=layer_sample{i}.frame; let layer_n{i}=layer_f{i}.normal; let layer_values{i}=layer_sample{i}.parameters;\nlet layer_e{i}=layer_s{i}.emissive; let layer_c{i}=layer_sample{i}.coverage; let layer_o{i}=layer_beam{i};\n"));
     if prepare {
         out.push_str(&format!(
             "let layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"
@@ -445,7 +475,7 @@ fn emit_bound_parameter_blend(
             out.push_str(&format!("layer_parameters{i}.{name}=layer_values{a}.{name}*(1.0-layer_w{w})+layer_values{b}.{name}*layer_w{w};\n"));
         }
     }
-    out.push_str(&format!("let layer_values{i}=prism_layer_registered_parameters(layer_parameters{i});\nlet layer_blend_n{i}=mix(layer_n{a},layer_n{b},layer_w{w}); let layer_blend_t{i}=mix(layer_f{a}.tangent,layer_f{b}.tangent,layer_w{w}); let layer_beam{i}=mix(layer_beam{a},layer_beam{b},layer_w{w});\nif(!prism_layer_frame_valid(layer_blend_n{i},layer_blend_t{i},layer_beam{i})) {{return layer_invalid;}}\nlet layer_n{i}=normalize(layer_blend_n{i}); let layer_bt{i}=normalize(layer_blend_t{i}-layer_n{i}*dot(layer_blend_t{i},layer_n{i})); let layer_f{i}=RegisteredFrame(layer_n{i},layer_view,layer_bt{i},cross(layer_n{i},layer_bt{i}));\nvar layer_s{i}=prism_layer_surface(layer_parameters{i},layer_f{i});\nlayer_s{i}.normal_variance=mix(layer_s{a}.normal_variance,layer_s{b}.normal_variance,layer_w{w}); layer_s{i}.coat_tangent=layer_bt{i};\nlet layer_cn_a{i}=select(layer_s{a}.coat_normal,layer_n{a},dot(layer_s{a}.coat_normal,layer_s{a}.coat_normal)<1e-12); let layer_cn_b{i}=select(layer_s{b}.coat_normal,layer_n{b},dot(layer_s{b}.coat_normal,layer_s{b}.coat_normal)<1e-12); let layer_cn{i}=mix(layer_cn_a{i},layer_cn_b{i},layer_w{w}); if(dot(layer_cn{i},layer_cn{i})<1e-12) {{return layer_invalid;}} layer_s{i}.coat_normal=normalize(layer_cn{i});\nif(layer_w{w}==0.0) {{layer_s{i}=layer_s{a};}} if(layer_w{w}==1.0) {{layer_s{i}=layer_s{b};}}\nlet layer_e{i}=layer_s{i}.emissive; let layer_c{i}=layer_parameters{i}.geometry_opacity*layer_parameters{i}.base_color.w; let layer_o{i}=layer_beam{i};\n"));
+    out.push_str(&format!("let layer_values{i}=prism_layer_registered_parameters(layer_parameters{i});\nlet layer_blend_n{i}=mix(layer_n{a},layer_n{b},layer_w{w}); let layer_blend_t{i}=mix(layer_f{a}.tangent,layer_f{b}.tangent,layer_w{w}); let layer_beam{i}=mix(layer_beam{a},layer_beam{b},layer_w{w});\nif(!prism_layer_frame_valid(layer_blend_n{i},layer_blend_t{i},layer_beam{i})) {{return layer_invalid;}}\nlet layer_n{i}=normalize(layer_blend_n{i}); let layer_bt{i}=normalize(layer_blend_t{i}-layer_n{i}*dot(layer_blend_t{i},layer_n{i})); let layer_f{i}=RegisteredFrame(layer_n{i},layer_view,layer_bt{i},cross(layer_n{i},layer_bt{i}));\nvar layer_s{i}=prism_layer_surface(layer_parameters{i},layer_f{i});\nlayer_s{i}.normal_variance=mix(layer_s{a}.normal_variance,layer_s{b}.normal_variance,layer_w{w}); layer_s{i}.coat_tangent=layer_bt{i};\nlet layer_cn_a{i}=select(layer_s{a}.coat_normal,layer_n{a},dot(layer_s{a}.coat_normal,layer_s{a}.coat_normal)<1e-12); let layer_cn_b{i}=select(layer_s{b}.coat_normal,layer_n{b},dot(layer_s{b}.coat_normal,layer_s{b}.coat_normal)<1e-12); let layer_cn{i}=mix(layer_cn_a{i},layer_cn_b{i},layer_w{w}); if(dot(layer_cn{i},layer_cn{i})<1e-12) {{return layer_invalid;}} layer_s{i}.coat_normal=normalize(layer_cn{i});\nif(layer_w{w}==0.0) {{layer_s{i}=layer_s{a};}} if(layer_w{w}==1.0) {{layer_s{i}=layer_s{b};}}\nlet layer_e{i}=layer_s{i}.emissive; let layer_coverage{i}=prism_layer_terminal_coverage(layer_parameters{i}.geometry_opacity,layer_parameters{i}.base_color.w); if(!layer_coverage{i}.valid) {{return layer_invalid;}} let layer_c{i}=layer_coverage{i}.coverage; let layer_o{i}=layer_beam{i};\n"));
     if prepare {
         out.push_str(&format!(
             "let layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"

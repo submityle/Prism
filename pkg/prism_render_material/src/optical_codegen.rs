@@ -33,6 +33,14 @@ struct RegisteredOpticalResponse {
 fn prism_optical_finite(value: f32) -> bool {
     return ((bitcast<u32>(value) >> 23u) & 255u) != 255u;
 }
+fn prism_layer_terminal_coverage(opacity: f32, alpha: f32) -> RegisteredOpticalCoverage {
+    var out: RegisteredOpticalCoverage;
+    if !prism_optical_finite(opacity) || !prism_optical_finite(alpha)
+        || opacity < 0.0 || opacity > 1.0 || alpha < 0.0 || alpha > 1.0 {
+        return out;
+    }
+    return RegisteredOpticalCoverage(opacity * alpha, true);
+}
 "#;
 
 /// A terminal transport payload frozen into one static optical program.

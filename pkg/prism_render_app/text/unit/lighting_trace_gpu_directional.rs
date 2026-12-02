@@ -16,9 +16,7 @@ use prism_render_material::{ClosureSchemaId, GpuSurfaceParameters, OpticalGraphB
 use prism_render_shading::layered::{
     CompiledLayeredResponse, LayeredShadingContext, LayeredSurfaceProvider, LayeredTerminal,
 };
-use prism_render_shading::{
-    surface_sample_from_parameters, DirectLightSample, LobeSampleBudget, ShadingFrame,
-};
+use prism_render_shading::{DirectLightSample, LobeSampleBudget, ShadingFrame};
 
 #[test]
 fn hardware_directional_layered_hit_evaluator_and_candidate_match_cpu_probe() {
@@ -359,6 +357,24 @@ pub(super) fn run_layered_probe_with_scene(
             sources.push(OpticalResponseSource::new(i as u32, source, None));
         }
         struct Provider([DirectionalOpticalTerminal; 2], bool);
+        impl Provider {
+            fn sampled(&self, hash: u64) -> Option<DirectionalOpticalTerminal> {
+                let mut t = *self.0.get(hash.checked_sub(1)? as usize)?;
+                if self.1 {
+                    let texels = texture_probe_texels();
+                    let index = if hash == 1 { 0 } else { 2 };
+                    for c in 0..3 {
+                        t.parameters.base_color[c] *= prism_render_shading::srgb_channel_to_linear(
+                            f32::from(texels[index][c]) / 255.0,
+                        );
+                    }
+                    t.parameters.base_color[3] *= f32::from(texels[index][3]) / 255.0;
+                    t.normal = texture_probe_normal(t.normal, [1.0, 0.0, 0.0], texels[index + 1]);
+                }
+                t.tangent = [1.0, 0.0, 0.0];
+                Some(t)
+            }
+        }
         impl LayeredSurfaceProvider for Provider {
             fn terminal(
                 &self,
@@ -366,41 +382,23 @@ pub(super) fn run_layered_probe_with_scene(
                 hash: u64,
                 _: &LayeredShadingContext,
             ) -> Option<LayeredTerminal> {
-                let t = *self.0.get(hash.checked_sub(1)? as usize)?;
-                let mut surface = surface_sample_from_parameters(&t.parameters);
-                let mut normal = t.normal;
-                if self.1 {
-                    let texels = texture_probe_texels();
-                    let index = if hash == 1 { 0 } else { 2 };
-                    for c in 0..3 {
-                        surface.base_color[c] *= prism_render_shading::srgb_channel_to_linear(
-                            f32::from(texels[index][c]) / 255.0,
-                        );
-                    }
-                    normal = texture_probe_normal(t.normal, [1.0, 0.0, 0.0], texels[index + 1]);
-                }
-                Some(LayeredTerminal {
-                    surface,
-                    normal,
-                    tangent: [1.0, 0.0, 0.0],
-                    beam_transmittance: t.beam_transmittance,
-                })
+                let t = self.sampled(hash)?;
+                LayeredTerminal::from_sampled_parameters(
+                    &t.parameters, t.normal, t.tangent, t.beam_transmittance,
+                ).ok()
             }
             fn parameter_blend(
                 &self,
                 program: &prism_render_material::OpticalProgram,
                 node: prism_render_material::OpticalNodeId,
                 _: Option<&DirectionalParameterBlock>,
-                context: &LayeredShadingContext,
+                _: &LayeredShadingContext,
             ) -> Option<LayeredTerminal> {
                 let (raw, variance) =
-                    parameter_blend_oracle::resolve(program, node, None, &|schema, hash| {
-                        let sampled = self.terminal(schema, hash, context)?;
-                        let mut raw = *self.0.get(hash.checked_sub(1)? as usize)?;
-                        raw.parameters.base_color[..3].copy_from_slice(&sampled.surface.base_color);
-                        raw.normal = sampled.normal;
-                        let n = sampled.normal;
-                        let t = sampled.tangent;
+                    parameter_blend_oracle::resolve(program, node, None, &|_, hash| {
+                        let mut raw = self.sampled(hash)?;
+                        let n = raw.normal;
+                        let t = raw.tangent;
                         let dot = (0..3).map(|i| n[i] * t[i]).sum::<f32>();
                         let projected: [f32; 3] = core::array::from_fn(|i| t[i] - n[i] * dot);
                         let length = projected.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -408,16 +406,13 @@ pub(super) fn run_layered_probe_with_scene(
                             return None;
                         }
                         raw.tangent = projected.map(|v| v / length);
-                        Some((raw, sampled.surface.normal_variance))
+                        Some((raw, 0.0))
                     })?;
-                let mut surface = surface_sample_from_parameters(&raw.parameters);
-                surface.normal_variance = variance;
-                Some(LayeredTerminal {
-                    surface,
-                    normal: raw.normal,
-                    tangent: raw.tangent,
-                    beam_transmittance: raw.beam_transmittance,
-                })
+                let mut terminal = LayeredTerminal::from_sampled_parameters(
+                    &raw.parameters, raw.normal, raw.tangent, raw.beam_transmittance,
+                ).ok()?;
+                terminal.surface.normal_variance = variance;
+                Some(terminal)
             }
         }
         let cpu = CompiledLayeredResponse::compile(reference_program).unwrap();

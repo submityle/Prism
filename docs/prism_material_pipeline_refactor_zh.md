@@ -1770,7 +1770,7 @@ schema **只声明布局 + 元数据 + 契约**（在哪、多宽、谁消费、
 
 ### 17.7 Substrate 式光学组合：在现有材质管线内升级
 
-> **交付状态：纳入本次重构，核心能力尚未交付（2026-11-23）**。现有 coat/base 耦合是可复用原语，双层涂层是首个验收资产。本次必交付能力是：**不可等价归约的光学拓扑经同一条生产链编译、执行、计费、回退和验证**。保留 OpenPBR Surface 与现有快路径，不复制 UE 的像素存储格式，不引入第二套材质管线。
+> **交付状态：核心分层已有实现与默认主帧切片，L0–L3 整体尚未交付（2026-12-03）**。后续 §17.7.8 起的增量记录已落地的 IR、静态程序、运行时逐层参数/纹理、Native/GI 与默认主帧能力；早期缺口以相应后续增量为准。双层涂层是首个验收资产。本次必交付能力是：**不可等价归约的光学拓扑经同一条生产链编译、执行、计费、回退和验证**。保留 OpenPBR Surface 与现有快路径，不复制 UE 的像素存储格式，不引入第二套材质管线。
 
 #### 17.7.1 语义：参数、闭包、覆盖和响应是四件事
 
@@ -2556,6 +2556,38 @@ alpha 或已取得时间预算。GPU accept-before-commit 与大场景 covered t
 完整 scene/state owner、分数覆盖估计器、阴影/透明/介质与独立 PT 继续开放。另需修复既有
 静态终端只用 geometry_opacity、运行时采样终端还乘 base-color alpha 的差异，再签发同数据
 跨模式 coverage parity；本轮复用现有响应规则，没有把该差异写成已解决。
+
+#### 17.7.31 光学终端 alpha 一致性与零覆盖响应（2026-12-03）
+
+静态 directional 完整响应、独立 coverage、bound 逐层采样及 CPU optical 转换统一采用
+`geometry_opacity × sampled_base_alpha`。两个操作数先独立验证 finite 和 `[0,1]`，再相乘；
+零 opacity 不能掩盖非法 alpha，零 root mask 也不豁免终端校验。参数混合先插值原始 opacity
+和采样后 alpha，再求乘积；不能 lerp 两个已乘好的 coverage，也不能除以 opacity 恢复 alpha。
+该规则关闭 §17.7.30 记录的静态/运行时终端差异，普通拥有者 Opaque 的 source alpha 仍是
+payload，不改变其 render-class 分类或将显式分数 coverage 隐式变为 alpha test。
+
+CPU `LayeredTerminal::from_sampled_parameters` 接收已采样参数和世界空间帧，复用 checked
+标量 helper，保留未预乘的颜色、发光及 beam；完整 BSDF/帧验证仍归 prepare。Native 和 GI
+使用单一 `OPTICAL_RESPONSE_ABI` 中的资源无关 WGSL helper；GI WESL 的 fail-closed 声明
+在运行时由同一 helper 正文链接替换，避免各 pass 手写不同规则。终端参数更新在写回前校验，
+失败保留原参数块。静态 body 和完整 link 源码身份随语义变化更新，没有保留旧执行入口。
+
+默认 Native composite 额外修复：有效 optical coverage 为零时，response 和 HDR 都保持零，
+不允许零 alpha 的 RGB/发光继续写入；非有限或越界 coverage 同样拒绝。非零分数 coverage
+只写入 coverage 通道，RGB 不乘该份额。本节不改变已栅格化深度/identity，也不宣称已经
+解决遮罩后方表面、透明排序或分数覆盖估计器。
+
+验证包含静态/bound 完整响应与独立 coverage 的物理 GPU 对照、非法操作数，以及作者
+双涂层资产经默认主世界发布后的逐像素 response/HDR、零覆盖和静态/bound 图像比较。
+参考使用 CPU 同一单次传输近似，不能当作独立 layered PT；结果和首轮失败见核验 §8.50。
+
+八维取舍：性能只增加有界标量校验和乘法，不新增 binding、pass、全屏附件或 CPU 热路径
+分配；效果修复跨模式 coverage 与零覆盖漏光，保留现有传输近似；易用性使相同作者值跨
+静态/实例模式一致；维护性将公式收口到共享 helper；扩展性保持参数/响应/覆盖边界；迭代性
+依赖当前编译产物重建，无旧 API 双轨；健壮性保留合法零与 invalid 区别及更新事务；安全性
+在乘法前拒绝 NaN/Inf/越界值，不新增 unsafe。GPU 时间、驻留峰值与 P50/P95/P99 仍须实测。
+GPU 穿洞遍历的生产接线及其 scene/state 所有权另行交付；本节不关闭阴影/透明/介质、完整
+层间传输、独立 PT 整图、作者工具与多 backend/adapter 的 L0–L3 门禁。
 
 ### 17.8 核心分层之后的次时代升级路线
 

@@ -40,12 +40,9 @@ impl LayeredSurfaceProvider for Provider {
         if self.nested {
             result = blend_openpbr_terminals(result, inputs.terminals()[2], weight).ok()?;
         }
-        Some(LayeredTerminal {
-            surface: crate::surface_sample_from_parameters(&result.parameters),
-            normal: result.normal,
-            tangent: result.tangent,
-            beam_transmittance: result.beam_transmittance,
-        })
+        LayeredTerminal::from_sampled_parameters(
+            &result.parameters, result.normal, result.tangent, result.beam_transmittance,
+        ).ok()
     }
 }
 
@@ -100,6 +97,24 @@ fn context() -> LayeredShadingContext {
         uv: [0.0; 2],
         uv_footprint: None,
         uv_footprint_area: None,
+    }
+}
+
+#[test]
+fn parameter_blend_coverage_is_product_of_blended_fields_not_blended_coverages() {
+    let (compiled,mut block,weight)=fixture(false);
+    for (index,opacity,alpha) in [(0,0.5,0.25),(1,1.0,0.75)] {
+        let mut t=block.terminals()[index];
+        t.parameters.geometry_opacity=opacity;
+        t.parameters.base_color[3]=alpha;
+        block.set_terminal(index,t).unwrap();
+    }
+    let provider=Provider {defaults:block.clone(),nested:false,calls:Cell::new(0)};
+    let mut workspace=compiled.workspace();
+    for (w,coverage) in [(0.0,0.125),(0.25,0.234375),(0.5,0.375),(1.0,0.75)] {
+        block.set_input(weight,DirectionalInputValue::Scalar(w)).unwrap();
+        compiled.prepare_with_inputs(&mut workspace,&provider,&context(),&block).unwrap();
+        assert_eq!(compiled.emission(&mut workspace,&LobeSampleBudget::default()).unwrap().alpha,coverage);
     }
 }
 
