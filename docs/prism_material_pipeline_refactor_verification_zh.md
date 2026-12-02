@@ -2478,3 +2478,39 @@ test debug=0、jobs 2；最终结果：
 与透明/介质传输、完整 optical 根覆盖进入 Native depth/shadow、分数覆盖估计器、ray
 footprint/LOD、area/IBL、完整层间传输、作者工具、第二 backend 和 P50/P95/P99。不能
 把共用覆盖核心、局部 candidate 清零和这些通过结果写成完整 visibility query 或 L0–L3 完成。
+
+## 8.43 2026-12-03 Masked VT 自启动、资源复用与提交边界
+
+设计见 §17.7.24 及 `prism_material_masked_feedback_implementation_zh.md`。独立提交
+`7819b4bc7b` 包含有界 stream owner/准入及设计记录，`b92db13a32` 包含两槽 LRU 缓存
+和回归；主帧 producer、queue/binding、compute 输入模式及图像门禁当前在共享工作树，
+尚待整理为接线提交。因此下列 GPU 证据不能标为干净 HEAD 或整体 L0–L3 验收。
+
+严格 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单线程默认主帧 Masked 组最终
+**5 passed / 0 failed**，见 `masked-lru-final-metal.log`。测试不 seed GBuffer、不手写材质
+GPU 行、不注入 scheduler demand：真实作者图片与主世界资产经默认 extraction、visibility、
+queue、RenderGraph 和异步反馈上传细页，再读回 HDR、normal occupancy 和 material ID。
+
+矩阵包含 base 仅一个 texel alpha204、其他 alpha51、所有粗 mip 低于0.5 cutoff；空背景、
+可见不透明背景、两张独立图片源的重叠冷 Masked；同 Image identity 编辑使孔洞移动。
+每次稳定驻留及热更后，连续八帧要求 allocations 不增加且 reuses/completed 增加。
+图像原0.004阈值保持；背景与前景都按真实 material/occupancy 验证。
+
+保留失败依据：
+
+1. 首轮3/5，新增 entry/layout 与普通生产者共用 ModuleId，背景 draw 触发 group2 缺失；
+   改为独立、明确声明的 renderer recipe，仍先验证原冻结 selection，未修改固定功能制造差异。
+2. 随后4/5，重叠夹具只给四槽；GPU已发出两个独立细页需求，scheduler正确报告 PageBudget。
+   两张三 mip 源保留完整祖先链需要六槽，补足夹具预算后图像通过，未放宽 alpha/cutoff。
+3. 新增八帧复用断言后发现每帧重建：先替换单个闲槽使轮换绑定互相驱逐；填满两槽后又暴露
+   热更时固定替换第零槽、永远保留旧快照的失效。最终只淘汰空闲 LRU，保持两槽与背压上限。
+
+stream/轮转/冻结来源及程序身份组 **4/0**，frame/view graph **18/0**；最终 VT feedback
+组（包含新增缓存回归）**33/0**，默认 Native 主帧完整 target **25/0**，无 ignored/filtered
+测试。分别见 `core-final.log`、`frame-final.log`、`feedback-lru-final-metal.log` 与
+`main-final-metal.log`。初轮全 target **22/1** 的并行各向异性 CPU 期望失败也保留，最终
+全 target 在其修正后重编通过，不将该修正归为 Masked 实现。原始日志归档
+`/private/tmp/prism-masked-demand-evidence.T4Xzpp`；不覆盖中间失败。
+
+继续开放：完整接线提交、光学根覆盖进入 depth/shadow、GI 空洞后的下一交点、逐命中
+visibility、透明/介质与完整层间传输、ray footprint、作者工具、第二后端及生产时间预算。

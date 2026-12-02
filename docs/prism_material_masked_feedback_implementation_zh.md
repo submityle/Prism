@@ -4,7 +4,7 @@
 
 缓存策略增量：既有两槽 compute cache 先填满再淘汰，并只在已空闲的槽中替换最久未使用者。一个 stream 轮转后再做材质/图片换代时，固定替换第零槽会留下永远匹配不到的旧槽，并在每帧重建 bind group；新增回归同时覆盖轮转、publication 更新和两个槽仍在飞行时的背压。缓存和异步 readback 上限仍为二，没有以扩容或覆盖未完成 owner 消除问题。
 
-工作树证据：严格 Metal 的五项 Masked 默认主帧测试最终 **5/0**，包括两种图像版本各连续八帧的 `allocations` 不增加、`reuses/completed` 增加及原逐像素误差要求。stream/准入/程序身份 **4/0**，缓存回归 **1/0**，frame/view graph **18/0**，既有 VT feedback **32/0**；最后两组在缓存最终修正前通过，后续仍需复验。日志目录为 `/private/tmp/prism-masked-demand-evidence.T4Xzpp`。这是共享工作树证据，主帧接线提交、完整 target 最终回归与第二后端仍开放。
+工作树证据：严格 Metal 的五项 Masked 默认主帧测试最终 **5/0**，包括两种图像版本各连续八帧的 `allocations` 不增加、`reuses/completed` 增加及原逐像素误差要求。最终默认主帧全 target **25/0**，VT feedback（包含新增缓存回归）**33/0**，stream/准入/程序身份 **4/0**，frame/view graph **18/0**。日志目录为 `/private/tmp/prism-masked-demand-evidence.T4Xzpp`。这是共享工作树证据，主帧接线提交与第二后端仍开放。
 
 ## 问题与生产路径
 
@@ -14,7 +14,7 @@
 
 ## 有界预算和所有权
 
-- 每帧最多入选 32 个绘制项，每项 32 条、每条 48 bytes，总 stream 为 48 KiB；uniform arena 为 8 KiB。最多四个 owner，总 arena 上界 224 KiB，不包含已有反馈 output/readback 和 driver 对象。
+- 每帧最多入选 32 个绘制项，每项 32 条、每条 48 bytes，总 stream 为 48 KiB；uniform arena 为 8 KiB。当前同代 pool 最多四个 owner，arena 上界 224 KiB，不包含已有反馈 output/readback、driver 对象及恢复/布局切换后仍在飞行的旧 owner。
 - 每帧选择 4×4 像素格中的一相，只在选中像素做一次非自旋 atomic claim；绘制项之间不会竞争同一分区。同一绘制项内的重叠原语允许选取一个合法 footprint。
 - 一个入选 cohort 保持 16 帧完成像素相位扫描，然后轮转绘制项；超预算不会永久固定为最先遍历到的材质。它是有界需求采样，不承诺每帧完整覆盖每个原语或像素。
 - pool 只复用唯一强引用的 owner。camera queue、实际 GPU submission、异步 compute/readback 消费所需 lease 都必须持有强引用；仍有使用者时背压，不能覆盖旧帧。闲置 compute bind-group cache 使用弱引用，避免永久锁住 stream。

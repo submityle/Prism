@@ -2346,6 +2346,31 @@ GpuImage prepare 仍可能上传 direct image；本增量只证明所测相同�
 方向性 footprint、完整 ray LOD、coverage 的细页自启动与穿洞续追踪、完整传输/作者工具、
 跨 backend/adapter 和 P50/P95/P99 仍须完成，材质重构整体保持未完成。
 
+#### 17.7.24 Masked 粗 mip 细页反馈自启动开发（2026-12-03）
+
+现有最终 GBuffer 反馈无法看到被粗 mip 全部裁掉的 Masked 表面。新增有界、按绘制项
+分区的 discard 前需求 stream，收集真实 UV、footprint、方向导数和材质代际；随后沿
+既有异步反馈、同源校验、scheduler 和 upload/publication 进入后续默认主帧。不写需求
+预填充到最终材质附件，避免被可见背景覆盖；重叠冷材质拥有各自分区。
+
+普通 Opaque 和无多 mip VT 的材质保持原路径。每帧最多入选 32 项、每项 32 条，stream
+48 KiB、uniform 8 KiB；16 个像素相位与绘制项 cohort 轮转。仍在飞行的 owner 不复用，
+不扩大既有 4096 条页反馈、两个 readback 槽和同源工作集上限。compute cache 先填满
+现有两槽，再按空闲 LRU 替换，避免 stream 轮转或图片更新后每帧重建 bind group。
+
+生产者变体必须有明确的代码/入口/绑定身份。原冻结 selection 在 renderer recipe 准入前
+校验，不能把新入口混入旧 ModuleId，也不能靠伪造固定功能状态绕过校验。宿主生产者
+只声明自己的单一排列，材质 response 的排列和数值不复制相同光栅程序。
+
+有界 owner 与准入基础已提交 `7819b4bc7b`，缓存修复已提交 `b92db13a32`；默认主帧接线
+及其 Metal 验证在共享工作树推进，尚待整理接线提交。五项 Masked 读回最终 **5/0**，
+包括所有粗 mip 低于 cutoff、可见背景、两个独立图片源重叠，以及同 Image identity
+更新后孔洞移动；稳定驻留与热更后连续八帧没有新增反馈资源，原像素阈值保持。
+详见核验 §8.43 和 `prism_material_masked_feedback_implementation_zh.md`。
+
+该增量不关闭完整 optical 根覆盖的 depth/shadow、GI 穿洞续追踪、透明/介质传输或
+完整 L0–L3；固定字节上界和稳定帧分配计数也不替代 GPU 时间、跨后端和 P50/P95/P99。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
