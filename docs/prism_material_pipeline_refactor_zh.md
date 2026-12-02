@@ -2278,6 +2278,36 @@ device/owner/heap/source origin 下累计最多 4096 keys，按真实观察帧�
 不代表方向性各向异性过滤已完成。完整 ray footprint、材质/semantic/透明/阴影矩阵、独立
 PT、作者工具、多 backend/adapter 与 P50/P95/P99 继续开放。
 
+#### 17.7.22 sampler 元数据发布复用已完成 atlas（2026-12-03）
+
+Native VT 现在分别保存不可变的像素/布局内容身份与 sampler publication 身份。只有对当前
+合法 source 的 sampler 修改可以继承内容身份；图片像素或布局变化、移除后重注册、显式
+替换 source、heap incarnation/slot generation 或设备变化均不继承旧上传资格。普通
+publication 和 pending completion 仍验证精确 source token，不能用相同内容绕过取消或
+提前发布未完成上传。
+
+复用要求 active atlas 已完成发布，全部选中 source 的内容、图片身份、heap/slot、纹理行
+几何以及完整 page→physical-slot 映射一致。验证全部通过后，由同一 registry 事务更新
+sampler 行并递增 publication generation；atlas、page table 和 config 不变，不生成 tile、
+不执行 VT decode/pack、不写 atlas/table/config、不提交上传或登记新 fence。材质 GPU 行
+继续通过既有快照/COW 同步；旧帧保留旧 sampler 和旧 generation，可共享不可变 atlas。
+
+反馈 origin 按精确内容身份认证，sampler-only 修改保留已有合法细页需求；pending 上传的
+身份仍按完整 publication token 认证。内容或 heap/slot/设备更换立即使旧需求或完成证明
+失效。新路径保留原有容量、背压与回收契约，没有新增材质 ABI、binding、pass 或全屏附件。
+
+默认 Native 主帧门禁使用六张真实作者图片，观测实际 queue texture writes：三轮 sampler
+更新不上传 active 或 inactive atlas，完整 response/HDR 与独立 CPU oracle 一致；随后在
+同一 Image ID、尺寸和 sampler 下修改真实像素，必须重新上传 padded tile 并改变图像。
+背景/裁切像素的零 footprint 也不再给合法 material 0 生成伪反馈；真实 UV=0、正 footprint
+仍可请求该材质的页面。具体命令、失败及最终结果见核验 §8.40.1。
+
+性能边界：图片事件捕获仍会比较像素，重规划仍有有界 CPU 工作，材质行仍需同步，通用
+GpuImage prepare 仍可能上传 direct image；本增量只证明所测相同驻留下的 VT 上传消除，
+不是全链零分配、零上传或毫秒预算签发。改变采样策略而确实需要新页面时仍走正常上传。
+方向性 footprint、完整 ray LOD、coverage 的细页自启动与穿洞续追踪、完整传输/作者工具、
+跨 backend/adapter 和 P50/P95/P99 仍须完成，材质重构整体保持未完成。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

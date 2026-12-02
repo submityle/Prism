@@ -2346,3 +2346,68 @@ sampler-only 捕获共享 CPU 像素，但当前源 token 更新仍使 VT stagin
 `native_material_coverage.rs:78` 的 surface-ID 断言为 actual **0**、expected **u32::MAX**，
 最终全 target 为 **13 passed / 1 failed / 0 ignored / 0 filtered out**。保留失败原始日志，
 不把该新增门禁算通过，也不改其断言；coverage 接线/验收仍须继续完成。
+
+### 8.40.1 2026-12-03 sampler-only 的已完成 atlas 复用与背景反馈
+
+本节关闭 §8.40 明示的 sampler-only VT 重传缺口。内容 token 仅在当前 source 的像素、
+完整 mip/layout 和图片身份都不变时继承；sampler 修改仍创建新 immutable publication
+token。复用校验同设备、同 owner、同 heap incarnation、同 slot generation、同完整物理
+驻留映射及全部选中内容后，才在 registry 事务中发布新 sampler 并递增 generation。复用
+没有 tile 构造、VT decode/pack、atlas/table/config 写入、上传 submission 或新 fence。
+过期/取消的 pending completion 仍要求精确 source token，不因内容相同而获得发布资格。
+
+反馈 origin 使用内容 token，保留 sampler 编辑前合法的细页需求；来源、heap/slot、设备
+变化仍使旧需求失效。新增 12 项 CPU 契约覆盖普通/portable atlas、旧帧 lease、多行原子
+更新、A→B→A sampler、真实像素修改、重新注册、heap 同数字槽替换、重排/重复映射、
+冷上传中策略替换、取消后迟到 completion、设备恢复和非法 policy；通过 queue counters
+及拒绝调用 backend uploader 的断言验证无重传，不能代认 GPU 时间。
+
+新增默认主帧门禁
+`native_main_world_sampler_only_updates_reuse_completed_atlas_without_texture_uploads`
+通过真实主世界、六张 1×1 作者图片、常规 extractor/source/VT/queue/RenderGraph 执行。
+三轮 sampler 编辑中实际 queue texture writes 没有 active 或 inactive atlas 的 padded
+tile 上传，atlas/page-table IDs 不变，publication generation 递增，slot/execution epoch
+保持，当前行策略与 source 匹配；完整 response/HDR 与独立 CPU oracle 对拍。保留旧 source
+和 atlas lease，随后在同一 Image ID、尺寸、sampler、驻留 keys 下修改像素，必须观察到
+真实 6×6 padded tile 上传与不同图像。通用 GpuImage 的 1×1 上传仍存在，未隐藏为零上传。
+
+另修复背景伪需求：Surface encode 只发布正 footprint，反馈在访问 material header 前
+拒绝零 footprint 的 clear/coverage-hole 数据。物理 GPU 用 active material 0 和 2 分别
+核对背景无请求、真实 UV=0 且正 footprint 有请求，不把 material 0 定义为无效哨兵。
+原 sampler texel/mip/邻页与非法 policy 覆盖保留，每次无效采样必须覆盖清空全部八槽。
+
+本轮使用独立 target `/private/tmp/prism-material-completion.PScDFDPc`，offline、
+`CARGO_INCREMENTAL=0`、jobs 1、test debug=0，app package opt-level=1/codegen-units=1。
+CPU 与 GPU 使用同一重编产物；硬件执行为 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、
+单线程 Apple M2/Metal。最终实际结果：
+
+| 范围 | 结果与边界 |
+|---|---|
+| app lib `material::`，显式排除本机不支持的 bindless 专用门禁 | **241 passed / 0 failed / 0 ignored**；包含新增 12 项复用契约与 3 项物理 GPU feedback 门禁 |
+| 新增 sampler-only 默认主帧用例单独运行 | **1 passed / 0 failed** |
+| 当前完整 `native_nonempty_lifecycle_acceptance` | **16 passed / 0 failed / 0 ignored / 0 filtered out**；包含共享树的两项 coverage 用例，不宣称这些并行实现属于本节 |
+| app lib `lighting_trace_gpu::tests::` | **56 passed / 0 failed / 0 ignored**；含硬件与 CPU 契约，不全计作硬件用例 |
+
+复现编译入口为：
+
+```sh
+CARGO_TARGET_DIR=/private/tmp/prism-material-completion.PScDFDPc CARGO_INCREMENTAL=0 \
+cargo test --offline -p prism_render_app --lib --test native_nonempty_lifecycle_acceptance \
+  --no-run --jobs 1 --config profile.test.debug=0 \
+  --config profile.test.package.prism_render_app.opt-level=1 \
+  --config profile.test.package.prism_render_app.codegen-units=1
+```
+
+保留初次失败：完整 material strict 筛选为 **239/3**。其中 bindless 专用
+`the_material_binding_creates_on_a_gpu` 因 M2 缺少能力明确失败，最终 241 项显式排除此项，
+不把能力排除记作 bindless 通过。另两项反馈 fixture 仍使用零 footprint 的有效样本，且
+四个 min/mag golden 错误地在 LOD clamp 前选择滤波；改用合法正 footprint，并按既有
+生产契约在 clamp 后选择 min/mag。保留四个混合滤波用例、全部寻址/mip/非法输入断言，
+没有放宽阈值。早期主帧另为 **15/1**，失败为并行图片 coverage 用例；重编当前共享树后
+得到上面的 **16/0**，不覆盖原失败日志，也不宣称干净 HEAD 或整个 workspace 通过。
+
+原始编译、失败、最终 CPU/GPU 日志归档于
+`/private/tmp/prism-material-reuse-evidence.mwyIlo0D`，独立 target 在归档后清理。
+本节不签发毫秒、峰值显存或 P50/P95/P99；像素比较、规划、材质行同步、通用 GPU Image
+上传及确需改变驻留的策略更新仍有成本。方向性 footprint/完整 ray LOD、coverage 细页
+自启动和穿洞续追踪、完整传输/作者工具/材质矩阵、多 backend/adapter 仍未完成。

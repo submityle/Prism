@@ -5,6 +5,9 @@
 #[path = "scheduler_tests.rs"]
 mod scheduler_tests;
 
+#[path = "sampler_reuse_tests.rs"]
+mod sampler_reuse_tests;
+
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},

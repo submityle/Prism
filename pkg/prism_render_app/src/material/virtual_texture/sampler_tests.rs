@@ -16,7 +16,7 @@ use prism_render_material::{
 use super::super::{
     sampler::capture_sampler, NativeVtError, NativeVtSourceRequest, NativeVtSources,
 };
-use super::{prepare_row_updates, row_identity, PublishedSource, ResidentSource};
+use super::{prepare_row_updates, row_identity, PublishedSource, ResidentSource, UploadLayout};
 use crate::material::TextureSlotHeap;
 
 fn image_id(index: u32) -> AssetId<Image> {
@@ -38,6 +38,13 @@ fn request(texture_id: u32) -> NativeVtSourceRequest {
         texture_id,
         page_size: 2,
     }
+}
+
+fn upload_layout(heap: &TextureSlotHeap) -> Arc<UploadLayout> {
+    Arc::new(UploadLayout {
+        heap: heap.incarnation(),
+        residency: Default::default(),
+    })
 }
 
 #[test]
@@ -244,6 +251,7 @@ fn native_sampler_only_capture_rotates_token_shares_bytes_and_retains_old_snapsh
         )
         .unwrap();
     assert!(!Arc::ptr_eq(&old, &changed));
+    assert!(Arc::ptr_eq(&old.content, &changed.content));
     assert!(changed.revision() > old.revision());
     assert!(!sources.is_current(&old));
     assert!(sources.is_current(&changed));
@@ -318,6 +326,7 @@ fn native_sampler_virtual_and_portable_templates_override_authored_policy() {
             source,
             slot,
             portable,
+            upload: upload_layout(&heap),
         };
         let authored = GpuMaterialTexture::non_virtual(slot.index, slot.generation, 11, 13);
         let published = PublishedSource::new(&resident);
@@ -358,6 +367,7 @@ fn native_sampler_publication_replacement_and_revocation_write_policy_atomically
             source,
             slot,
             portable,
+            upload: upload_layout(&heap),
         };
         let first = PublishedSource::new(&resident);
         let previous = BTreeSet::from([row_identity(&first.template)]);
@@ -385,7 +395,7 @@ fn native_sampler_publication_replacement_and_revocation_write_policy_atomically
             .all(|row| { row.sampler_policy() == resident.source.sampler_policy() }));
 
         // Same payload and heap slot, different sampler: the old token is no
-        // longer qualified. Before another upload completes, revoke its policy.
+        // longer qualified. Without an explicit reuse publication, revoke it.
         let replacement = sources
             .capture_image(
                 image_id(1),
@@ -409,6 +419,7 @@ fn native_sampler_publication_replacement_and_revocation_write_policy_atomically
             source: replacement,
             slot,
             portable,
+            upload: upload_layout(&heap),
         });
         let updates = prepare_row_updates(&registry, &previous, &[replacement]);
         assert_eq!(registry.update_texture_residency(&updates), Ok(1));
@@ -440,6 +451,7 @@ fn native_sampler_publication_replacement_and_revocation_write_policy_atomically
             source,
             slot,
             portable,
+            upload: upload_layout(&heap),
         });
         assert!(next.valid(&sources, &heap));
         let updates = prepare_row_updates(&registry, &previous, &[next]);
@@ -496,6 +508,7 @@ fn native_sampler_revocation_leaves_unowned_policy_and_reused_slot_generation_al
         source,
         slot,
         portable: false,
+        upload: upload_layout(&heap),
     });
     let old = published.template;
     let previous = BTreeSet::from([row_identity(&old)]);
@@ -546,6 +559,7 @@ fn native_sampler_published_template_retains_policy_without_pinning_source_bytes
         source,
         slot,
         portable: false,
+        upload: upload_layout(&heap),
     });
     sources.remove_image(image_id(1));
     assert!(weak.upgrade().is_none());

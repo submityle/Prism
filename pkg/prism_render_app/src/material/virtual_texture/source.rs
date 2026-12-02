@@ -27,10 +27,14 @@ pub struct NativeVtSourceRequest {
 pub struct NativeVtSource {
     pub(super) image: AssetId<Image>,
     pub(super) revision: u64,
+    // Pixel/layout identity is independent of this allocation's publication
+    // identity. Only a sampler edit of a still-current source may inherit it.
+    pub(super) content: Arc<()>,
     sampler_policy: MaterialSamplerPolicy,
     payload: NativeVtPayload,
 }
 
+#[derive(Clone)]
 enum NativeVtPayload {
     Cpu(MaterialVtSourceSnapshot),
     #[cfg(feature = "resident-page-streaming")]
@@ -160,6 +164,16 @@ impl NativeVtSources {
         payload: NativeVtPayload,
         sampler_policy: MaterialSamplerPolicy,
     ) -> Result<Arc<NativeVtSource>, NativeVtError> {
+        self.insert_payload_with_content(image, payload, sampler_policy, Arc::new(()))
+    }
+
+    fn insert_payload_with_content(
+        &mut self,
+        image: AssetId<Image>,
+        payload: NativeVtPayload,
+        sampler_policy: MaterialSamplerPolicy,
+        content: Arc<()>,
+    ) -> Result<Arc<NativeVtSource>, NativeVtError> {
         if !sampler_policy.is_valid() {
             return Err(NativeVtError::InvalidSampler);
         }
@@ -178,6 +192,7 @@ impl NativeVtSources {
         let source = Arc::new(NativeVtSource {
             image,
             revision,
+            content,
             sampler_policy,
             payload,
         });
@@ -188,6 +203,33 @@ impl NativeVtSources {
         self.images.insert(image, texture);
         self.revision = revision;
         Ok(source)
+    }
+
+    /// Replace only sampler publication state on a live immutable source.
+    /// Pixels, manifest authority and layout remain identical. Pending uploads
+    /// still require the exact new source token; this does not qualify any old
+    /// completion. Invalid policies leave the current source untouched.
+    pub fn update_sampler(
+        &mut self,
+        texture: u32,
+        policy: MaterialSamplerPolicy,
+    ) -> Result<Arc<NativeVtSource>, NativeVtError> {
+        if !policy.is_valid() {
+            return Err(NativeVtError::InvalidSampler);
+        }
+        let current = self
+            .sources
+            .get(&texture)
+            .ok_or(NativeVtError::MissingSource(texture))?;
+        if current.sampler_policy == policy {
+            return Ok(Arc::clone(current));
+        }
+        self.insert_payload_with_content(
+            current.image,
+            current.payload.clone(),
+            policy,
+            Arc::clone(&current.content),
+        )
     }
 
     pub fn remove_image(&mut self, image: AssetId<Image>) {
@@ -259,10 +301,9 @@ impl NativeVtSources {
             if current.sampler_policy == policy {
                 return Ok(Arc::clone(current));
             }
-            // A sampler-only edit rotates the immutable publication token,
-            // while snapshot cloning shares the existing Arc-backed bytes.
-            let snapshot = snapshot.clone();
-            return self.insert_with_sampler(image_id, snapshot, policy);
+            // Exact image, descriptor, mip geometry and bytes matched above.
+            // Rotate publication identity without changing content authority.
+            return self.update_sampler(request.texture_id, policy);
         }
         let mut bytes = Vec::new();
         for mip in 0..image.mip_level_count() {

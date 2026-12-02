@@ -553,3 +553,199 @@ fn native_main_world_sampler_policies_filter_wrap_and_update_without_recompiling
         "recovered sampler after typed rejection",
     );
 }
+
+#[test]
+fn native_main_world_sampler_only_updates_reuse_completed_atlas_without_texture_uploads() {
+    use prism_render_app::NativeMaterialVt;
+    let Some((gate, instance)) = require_adapter() else {
+        return;
+    };
+    let mut app = App::new();
+    app.add_plugins(PrismRenderPlugin::with_config(
+        instance,
+        RenderAppConfig::new(rhi::Extent3d::new_2d(8, 8)).with_material_virtual_texture(
+            NativeVtConfig {
+                page_size: 4,
+                gutter_px: 1,
+                tiles_per_row: 4,
+                atlas_layers: 1,
+                max_entries: 16,
+                format: MaterialVtFormat::Rgba8Unorm,
+            },
+        ),
+    ));
+    app.add_plugins(PrismVisibilityPlugin);
+    let originals: [Image; 6] = core::array::from_fn(|row| source_image(TEXELS[row]));
+    let mut images = originals.clone();
+    let mut assets = Assets::new();
+    let ids: [AssetId<Image>; 6] =
+        core::array::from_fn(|row| assets.insert(images[row].clone()).id());
+    app.world_mut().insert_resource(assets);
+    let response = textured_asset_with_images(false, &images);
+    let tables = table_for_response(&response);
+    scene_fixture_with_record(&mut app, tables.clone(), DynamicChannels::NONE, |_| {
+        response.record.clone()
+    });
+    app.world_mut()
+        .resource_mut::<PrismRenderScene>()
+        .publish_material_runtime_response_with_textures(
+            response.clone(),
+            DynamicChannels::NONE,
+            tables,
+            ids.iter()
+                .zip(SEMANTICS)
+                .map(|(&id, semantic)| (semantic, TextureRequest::Image(id)))
+                .collect(),
+        )
+        .unwrap();
+    gate.release(
+        &app.get_sub_app(RenderApp)
+            .unwrap()
+            .world
+            .resource::<RenderRuntimeResource<DelayedInstance>>()
+            .runtime()
+            .queue()
+            .inner,
+    );
+    settle_textures(&mut app);
+    let (pinned_atlas, slots, old_sources, mut publication) = {
+        let render = app.get_sub_app(RenderApp).unwrap();
+        let runtime = render
+            .world
+            .resource::<RenderRuntimeResource<DelayedInstance>>()
+            .runtime();
+        let owner = render.world.resource::<NativeMaterialVt<WgpuDevice>>();
+        let materials = render.world.resource::<RenderMaterials>();
+        let slots = ids.map(|id| materials.texture_slot(id).unwrap());
+        let sources = render.world.resource::<NativeVtSources>();
+        (
+            owner.active_binding(runtime).unwrap().unwrap(),
+            slots,
+            slots.map(|slot| Arc::clone(sources.get(slot.index).unwrap())),
+            owner.publication_generation(),
+        )
+    };
+    let atlas = pinned_atlas.atlas_import().texture;
+    let initial_writes = gate.take_texture_writes();
+    assert!(initial_writes
+        .iter()
+        .any(|(write, _)| write.texture == atlas));
+    let execution_epoch = app.world().resource::<PrismRenderScene>().execution_epoch();
+    let mut previous_pixels = None;
+    for policy in [
+        rhi::SamplerDescriptor {
+            min_filter: rhi::FilterMode::Linear,
+            mag_filter: rhi::FilterMode::Linear,
+            ..Default::default()
+        },
+        rhi::SamplerDescriptor {
+            address_mode_u: rhi::AddressMode::Repeat,
+            address_mode_v: rhi::AddressMode::MirrorRepeat,
+            min_filter: rhi::FilterMode::Linear,
+            mag_filter: rhi::FilterMode::Linear,
+            mipmap_filter: rhi::FilterMode::Linear,
+            lod_min_clamp: 0.25,
+            lod_max_clamp: 2.5,
+            ..Default::default()
+        },
+        rhi::SamplerDescriptor::default(),
+    ] {
+        for row in 0..6 {
+            images[row] = image_with_sampler(&originals[row], policy.clone());
+            *app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .get_mut(ids[row])
+                .unwrap() = images[row].clone();
+        }
+        settle_textures(&mut app);
+        let writes = gate.take_texture_writes();
+        // Generic GPU Image preparation still uploads its one-texel images.
+        // VT writes are padded 6x6 tiles, including the inactive atlas slice.
+        assert!(
+            writes.iter().all(|(write, _)| {
+                write.texture != atlas && write.size.width == 1 && write.size.height == 1
+            }),
+            "sampler-only edits must not upload either atlas: {writes:?}"
+        );
+        let render = app.get_sub_app(RenderApp).unwrap();
+        let runtime = render
+            .world
+            .resource::<RenderRuntimeResource<DelayedInstance>>()
+            .runtime();
+        let owner = render.world.resource::<NativeMaterialVt<WgpuDevice>>();
+        let active = owner.active_binding(runtime).unwrap().unwrap();
+        assert_eq!(active.atlas_import().texture, atlas);
+        assert_eq!(active.page_table(), pinned_atlas.page_table());
+        assert!(owner.publication_generation() > publication);
+        publication = owner.publication_generation();
+        assert!(!owner.has_pending_upload());
+        assert!(render.world.resource::<NativeVtScheduler>().is_ready());
+        let materials = render.world.resource::<RenderMaterials>();
+        assert_eq!(ids.map(|id| materials.texture_slot(id).unwrap()), slots);
+        let record = materials
+            .registry()
+            .record_at(response.record.handle.index)
+            .unwrap();
+        assert_eq!(record.textures.len(), slots.len());
+        let sources = render.world.resource::<NativeVtSources>();
+        for (row, slot) in record.textures.iter().zip(slots) {
+            let current = sources.get(slot.index).unwrap();
+            assert_eq!(row.sampler_policy(), current.sampler_policy());
+        }
+        let pixels = texture_readback_with_provider(
+            &app,
+            &response,
+            &SamplerProvider {
+                response: &response,
+                images: &images,
+                scale: [1.0; 2],
+                bias: [0.0; 2],
+            },
+            "sampler metadata reuses actual completed atlas",
+        );
+        if let Some(previous) = &previous_pixels {
+            assert_eq!(
+                &pixels, previous,
+                "constant one-texel sources keep identical radiance"
+            );
+        }
+        previous_pixels = Some(pixels);
+        assert_eq!(
+            app.world().resource::<PrismRenderScene>().execution_epoch(),
+            execution_epoch
+        );
+    }
+    for source in old_sources {
+        assert_eq!(
+            source.sampler_policy(),
+            prism_render_material::MaterialSamplerPolicy::DEFAULT
+        );
+    }
+    // A real texel edit must not take the metadata-only path, even though the
+    // asset ID, dimensions, sampler and residency keys are unchanged.
+    images[0] = source_image([32, 240, 80, 255]);
+    *app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .get_mut(ids[0])
+        .unwrap() = images[0].clone();
+    settle_textures(&mut app);
+    let writes = gate.take_texture_writes();
+    assert!(
+        writes
+            .iter()
+            .any(|(write, _)| write.size.width == 6 && write.size.height == 6),
+        "changed texels require a real padded atlas upload: {writes:?}"
+    );
+    let edited = texture_readback_with_provider(
+        &app,
+        &response,
+        &SamplerProvider {
+            response: &response,
+            images: &images,
+            scale: [1.0; 2],
+            bias: [0.0; 2],
+        },
+        "actual texel update leaves sampler-only fast path",
+    );
+    assert_ne!(Some(edited), previous_pixels);
+}

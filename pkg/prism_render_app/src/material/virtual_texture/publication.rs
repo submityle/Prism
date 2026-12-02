@@ -48,6 +48,32 @@ pub(super) struct ResidentSource {
     pub(super) source: Arc<NativeVtSource>,
     slot: BindlessSlot,
     portable: bool,
+    upload: Arc<UploadLayout>,
+}
+
+/// Exact heap and complete physical layout authenticated by an upload. Shared
+/// by its selected sources; retaining it never retains any pixel payload.
+#[derive(Clone)]
+struct UploadLayout {
+    heap: Weak<()>,
+    residency: NativeVtResidency,
+}
+
+impl UploadLayout {
+    fn canonical_residency(residency: &NativeVtResidency) -> NativeVtResidency {
+        let mut canonical = residency.clone();
+        canonical.pages.sort_unstable();
+        canonical.portable.sort_unstable();
+        canonical
+    }
+
+    fn matches(&self, heap: &TextureSlotHeap, residency: &NativeVtResidency) -> bool {
+        self.heap.ptr_eq(&heap.incarnation())
+            && (self.residency == *residency
+                || (self.residency.pages.len() == residency.pages.len()
+                    && self.residency.portable.len() == residency.portable.len()
+                    && self.residency == Self::canonical_residency(residency)))
+    }
 }
 
 impl ResidentSource {
@@ -60,7 +86,9 @@ impl ResidentSource {
         if !sources.is_current(&self.source) {
             return Err(NativeVtError::StaleSource(texture));
         }
-        if heap.slot_of(self.source.image) != Some(self.slot) {
+        if !self.upload.heap.ptr_eq(&heap.incarnation())
+            || heap.slot_of(self.source.image) != Some(self.slot)
+        {
             return Err(NativeVtError::StaleSlot(texture));
         }
         Ok(())
@@ -93,6 +121,8 @@ impl ResidentSource {
 #[derive(Clone)]
 struct PublishedSource {
     token: Weak<NativeVtSource>,
+    content: Weak<()>,
+    upload: Arc<UploadLayout>,
     image: AssetId<Image>,
     texture: u32,
     slot: BindlessSlot,
@@ -103,6 +133,8 @@ impl PublishedSource {
     fn new(resident: &ResidentSource) -> Self {
         Self {
             token: Arc::downgrade(&resident.source),
+            content: Arc::downgrade(&resident.source.content),
+            upload: Arc::clone(&resident.upload),
             image: resident.source.image,
             texture: resident.source.layout().descriptor().texture_id(),
             slot: resident.slot,
@@ -120,7 +152,19 @@ impl PublishedSource {
             // The retained Weak prevents pointer reuse; checking the pointer
             // directly avoids weak-count atomics on quiet-frame checks.
             std::ptr::eq(self.token.as_ptr(), Arc::as_ptr(source))
-        }) && heap.slot_of(self.image) == Some(self.slot)
+        }) && self.upload.heap.ptr_eq(&heap.incarnation())
+            && heap.slot_of(self.image) == Some(self.slot)
+    }
+
+    fn same_uploaded_content(&self, resident: &ResidentSource) -> bool {
+        std::ptr::eq(self.content.as_ptr(), Arc::as_ptr(&resident.source.content))
+            && self.image == resident.source.image
+            && self.texture == resident.source.layout().descriptor().texture_id()
+            && self.slot == resident.slot
+            && Arc::ptr_eq(&self.upload, &resident.upload)
+            // Include portable-vs-virtual row geometry, independently of the
+            // sampler and authored semantic/sampler-heap index.
+            && row_identity(&self.template) == row_identity(&resident.row(&self.template))
     }
 
     fn row(&self, row: &GpuMaterialTexture) -> GpuMaterialTexture {
@@ -342,15 +386,83 @@ impl<D: RenderDevice + Send + Sync + 'static> NativeMaterialVt<D> {
             }
         }
         let published: Vec<_> = pending.sources.iter().map(PublishedSource::new).collect();
+        let slice = pending.slice;
+        let count = self.commit_publication(materials, published)?;
+        self.pending.take().expect("validated pending upload");
+        self.active = Some(slice);
+        Ok(NativeVtPublish::Published {
+            refreshed_rows: count,
+        })
+    }
+
+    /// Publish current sampler state against a previously completion-qualified
+    /// active atlas. This never promotes a pending upload, mutates GPU data, or
+    /// changes the old publication. Every selected content token, heap lease,
+    /// source layout and physical page mapping must match exactly. A held old
+    /// frame lease is safe: the atlas stays immutable and its material rows are
+    /// retained by the material buffer's normal snapshot/COW contract.
+    pub(super) fn try_republish_sampler<I: Instance<Device = D> + 'static>(
+        &mut self,
+        runtime: &RenderRuntime<I>,
+        sources: &NativeVtSources,
+        materials: &mut RenderMaterials,
+        residency: &NativeVtResidency,
+    ) -> Result<Option<u32>, NativeVtError> {
+        check_owner_runtime(&self.slices, runtime)?;
+        if self.active.is_none() || self.active_is_empty || self.pending.is_some() {
+            return Ok(None);
+        }
+        let Some(upload) = self.published.first().map(|source| &source.upload) else {
+            return Ok(None);
+        };
+        if !upload.matches(materials.textures(), residency) {
+            return Ok(None);
+        }
+        // Compare the full physical layout once, then O(selected sources)
+        // metadata. No tile construction, page-table rebuild, decode, GPU
+        // packing, queue write, submission or fence registration on this path.
+        let mut published = Vec::with_capacity(self.published.len());
+        for previous in &self.published {
+            let Some(source) = sources.get(previous.texture) else {
+                return Ok(None);
+            };
+            let Some(slot) = materials.textures().slot_of(source.image) else {
+                return Ok(None);
+            };
+            let current = ResidentSource {
+                source: Arc::clone(source),
+                slot,
+                portable: previous.template.virtual_texture_id
+                    == prism_render_material::PORTABLE_TEXTURE_ATLAS,
+                upload: Arc::clone(upload),
+            };
+            if !previous.same_uploaded_content(&current) {
+                return Ok(None);
+            }
+            // Qualify the exact current publication, never a pending token
+            // with the same content. This remains the normal strict check.
+            current.validate(sources, materials.textures())?;
+            published.push(PublishedSource::new(&current));
+        }
+        self.commit_publication(materials, published).map(Some)
+    }
+
+    fn commit_publication(
+        &mut self,
+        materials: &mut RenderMaterials,
+        published: Vec<PublishedSource>,
+    ) -> Result<u32, NativeVtError> {
+        let generation = self
+            .publication_generation
+            .checked_add(1)
+            .ok_or(NativeVtError::IdentityExhausted)?;
         let updates = prepare_row_updates(materials.registry(), &self.owned_rows, &published);
         let count = materials
             .registry_mut()
             .update_texture_residency(&updates)
             .map_err(NativeVtError::MaterialRegistry)?;
-        let pending = self.pending.take().expect("validated pending upload");
-        self.active = Some(pending.slice);
         self.active_is_empty = published.is_empty();
-        self.publication_generation = self.publication_generation.wrapping_add(1).max(1);
+        self.publication_generation = generation;
         self.owned_rows.extend(
             published
                 .iter()
@@ -361,14 +473,13 @@ impl<D: RenderDevice + Send + Sync + 'static> NativeMaterialVt<D> {
             materials.registry().snapshot(),
             vec![true; self.published.len()],
         ));
-        Ok(NativeVtPublish::Published {
-            refreshed_rows: count,
-        })
+        Ok(count)
     }
 
     /// Run every frame, even without uploads: new authored rows need metadata,
     /// and replaced/removed sources must lose metadata before the buffer sync.
-    /// Invalid sources are not adopted again without a fresh completed upload.
+    /// Invalid sources are not adopted again without a completed upload or an
+    /// explicit sampler republication against its exact active content proof.
     /// Returns the number of changed material records, not individual texture
     /// entries. On failure no record is changed; callers must not sync/consume
     /// invalid VT rows as though revocation had succeeded.
@@ -438,6 +549,10 @@ pub(super) fn prepare_upload(
     }
     let mut keys = BTreeSet::new();
     let mut slots = BTreeSet::new();
+    let upload = Arc::new(UploadLayout {
+        heap: heap.incarnation(),
+        residency: UploadLayout::canonical_residency(residency),
+    });
     let mut selected = BTreeMap::<u32, ResidentSource>::new();
     for &(key, slot) in &residency.pages {
         if !keys.insert(key) {
@@ -445,7 +560,14 @@ pub(super) fn prepare_upload(
         }
         reserve_slot(&mut slots, slot, capacity)?;
         if let std::collections::btree_map::Entry::Vacant(entry) = selected.entry(key.texture) {
-            entry.insert(select_source(config, sources, heap, key.texture, false)?);
+            entry.insert(select_source(
+                config,
+                sources,
+                heap,
+                key.texture,
+                false,
+                &upload,
+            )?);
         }
         selected[&key.texture]
             .source
@@ -476,7 +598,7 @@ pub(super) fn prepare_upload(
         if selected.contains_key(&texture) {
             return Err(NativeVtError::InvalidPortableSource(texture));
         }
-        let resident = select_source(config, sources, heap, texture, true)?;
+        let resident = select_source(config, sources, heap, texture, true, &upload)?;
         let descriptor = resident.source.layout().descriptor();
         if descriptor.layers() != 1
             || descriptor.width() > config.page_size
@@ -567,6 +689,7 @@ fn select_source(
     heap: &TextureSlotHeap,
     texture: u32,
     portable: bool,
+    upload: &Arc<UploadLayout>,
 ) -> Result<ResidentSource, NativeVtError> {
     let source = sources
         .get(texture)
@@ -582,6 +705,7 @@ fn select_source(
         source: Arc::clone(source),
         slot,
         portable,
+        upload: Arc::clone(upload),
     })
 }
 

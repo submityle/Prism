@@ -46,6 +46,13 @@ trilinear/anisotropic、完整 semantic/材质矩阵、透明/阴影、真实 GI
 §8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
 作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
 
+后续 2026-12-03 sampler 复用增量将内容身份与策略发布身份分离：同内容、同 heap/slot、
+同完整驻留映射可原子发布新 sampler，复用已完成 atlas，旧帧继续保留自身快照；pending
+completion 仍认证精确 token。默认主帧物理 Metal 用例已观察三轮策略更新无 atlas 上传，
+真实像素编辑则确实上传。反馈另拒绝背景零 footprint，保留真实 material 0/UV0 请求。
+通用 GpuImage 上传和生产性能预算不在“零 VT 上传”结论内；详见设计 §17.7.22 与核验
+§8.40.1，不改变完整材质矩阵、GI、作者工具、多域/多后端与性能仍未完成的总裁决。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 本篇的“已完成”只指当前 checkout 中有源码和相匹配的 native Prism 证据；契约、CPU 单测、null backend、Bevy/SceneRhi 历史记录不能升级为 native 全帧完成。

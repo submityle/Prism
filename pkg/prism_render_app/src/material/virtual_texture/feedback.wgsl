@@ -93,6 +93,12 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     else { phase += center; }
     let pixel_index = start + phase;
     let pixel = vec2<i32>(i32(pixel_index % params.width), i32(pixel_index / params.width));
+    let data = textureLoad(surface_data, pixel, 0);
+    // Surface encode admits only finite, strictly positive UV footprints.
+    // Clears and discarded fragments have zero data, even when material 0
+    // is live. They must not consume residency for that unrelated material.
+    if !(all(data.xy >= vec2<f32>(-1.0e30)) && all(data.xy <= vec2<f32>(1.0e30)))
+        || !(data.w > 0.0 && data.w <= 1.0e30) { return; }
     let material = textureLoad(surface_id, pixel, 0).x;
     if material >= arrayLength(&headers) / HEADER_WORDS { return; }
     let header = material * HEADER_WORDS;
@@ -140,9 +146,6 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
         || !(lod_min >= 0.0 && lod_max >= lod_min)
         || anisotropy < 1u || anisotropy > 16u
         || (anisotropy > 1u && (flags & 0x70u) != 0x70u) { return; }
-    let data = textureLoad(surface_data, pixel, 0);
-    if !(all(data.xy >= vec2<f32>(-1.0e30)) && all(data.xy <= vec2<f32>(1.0e30)))
-        || !(data.w >= 0.0 && data.w <= 1.0e30) { return; }
     let axis = max(width, height);
     let max_mip = 31u - countLeadingZeros(axis);
     // Only a scalar UV footprint is published. Valid anisotropy is admitted,

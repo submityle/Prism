@@ -704,13 +704,22 @@ impl ShaderFixture {
     }
 
     fn sample(&self, row: GpuMaterialTexture, data: [f32; 4]) -> Vec<[u32; 4]> {
+        self.sample_material(2, row, data)
+    }
+
+    fn sample_material(
+        &self,
+        material: u32,
+        row: GpuMaterialTexture,
+        data: [f32; 4],
+    ) -> Vec<[u32; 4]> {
         use prism_render_architecture::particle::half_float_f16::f32_to_f16_bits;
         let snapshot = self.buffers.snapshot().unwrap();
         // Nonzero material ID and texture offset exercise the actual raw ABI.
         let mut headers = [GpuMaterialHeader::default(); 4];
-        headers[2].is_active = 1;
-        headers[2].texture_offset = 3;
-        headers[2].texture_count = 1;
+        headers[material as usize].is_active = 1;
+        headers[material as usize].texture_offset = 3;
+        headers[material as usize].texture_count = 1;
         let mut rows = [GpuMaterialTexture::default(); 8];
         rows[3] = row;
         self.queue
@@ -733,7 +742,7 @@ impl ShaderFixture {
                 },
             )
         };
-        write(self.target.surface_id_texture(), &2_u32.to_le_bytes(), 4);
+        write(self.target.surface_id_texture(), &material.to_le_bytes(), 4);
         write(
             self.target.surface_data_texture(),
             bytemuck::cast_slice(&data.map(f32_to_f16_bits)),
@@ -788,6 +797,29 @@ impl Drop for ShaderFixture {
 }
 
 #[test]
+fn gpu_feedback_ignores_cleared_pixels_with_active_material_zero() {
+    let Some(fixture) = ShaderFixture::new() else {
+        return;
+    };
+    for material in [0, 2] {
+        assert_eq!(
+            fixture.sample_material(material, feedback_row(0, 0.0, 32.0), [0.0; 4]),
+            EMPTY_LANE,
+            "background and coverage holes must not request an active material {material}",
+        );
+        assert_eq!(
+            fixture.sample_material(
+                material,
+                feedback_row(0, 0.0, 32.0),
+                [0.0, 0.0, 0.0, 1.0 / 32.0]
+            ),
+            expected_lane(&[(0, 0, 0, 0)]),
+            "real UV zero must remain eligible, including material {material}",
+        );
+    }
+}
+
+#[test]
 fn gpu_feedback_requests_sampler_texels_mips_and_neighbor_pages() {
     let Some(fixture) = ShaderFixture::new() else {
         return;
@@ -806,7 +838,7 @@ fn gpu_feedback_requests_sampler_texels_mips_and_neighbor_pages() {
             "zero footprint",
             feedback_row(0, 0.0, 32.0),
             [0.5, 0.5, 0.0, 0.0],
-            expected_lane(&[(0, 0, 4, 4)]),
+            EMPTY_LANE,
         ),
         (
             "four independent neighbor pages",
@@ -860,99 +892,99 @@ fn gpu_feedback_requests_sampler_texels_mips_and_neighbor_pages() {
             expected_lane(&[(0, 5, 0, 0), (1, 5, 0, 0), (2, 5, 0, 0), (3, 5, 0, 0)]),
         ),
         (
-            "raw zero uses mag despite positive clamp",
+            "positive clamp selects min and ignores mag",
             feedback_row(0x10, 1.0, 1.0),
-            center,
-            four_mip1,
-        ),
-        (
-            "raw zero ignores min despite positive clamp",
-            feedback_row(0x20, 1.0, 1.0),
             center,
             expected_lane(&[(0, 1, 2, 2)]),
         ),
         (
-            "raw positive uses min despite zero clamp",
-            feedback_row(0x20, 0.0, 0.0),
-            [0.5, 0.5, 0.0, 0.0625],
-            four,
+            "positive clamp selects linear min",
+            feedback_row(0x20, 1.0, 1.0),
+            center,
+            four_mip1,
         ),
         (
-            "raw positive ignores mag despite zero clamp",
-            feedback_row(0x10, 0.0, 0.0),
+            "zero clamp selects mag and ignores min",
+            feedback_row(0x20, 0.0, 0.0),
             [0.5, 0.5, 0.0, 0.0625],
             expected_lane(&[(0, 0, 4, 4)]),
         ),
         (
+            "zero clamp selects linear mag",
+            feedback_row(0x10, 0.0, 0.0),
+            [0.5, 0.5, 0.0, 0.0625],
+            four,
+        ),
+        (
             "repeat seam requests opposite pages",
             feedback_row(0x35, 0.0, 32.0),
-            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0 / 32.0],
             expected_lane(&[(0, 0, 7, 7), (1, 0, 0, 7), (2, 0, 7, 0), (3, 0, 0, 0)]),
         ),
         (
             "repeat negative and positive periods",
             feedback_row(0x05, 0.0, 32.0),
-            [-0.125, 1.125, 0.0, 0.0],
+            [-0.125, 1.125, 0.0, 1.0 / 32.0],
             expected_lane(&[(0, 0, 7, 1)]),
         ),
         (
             "mirror period two",
             feedback_row(0x0a, 0.0, 32.0),
-            [-0.125, 1.125, 0.0, 0.0],
+            [-0.125, 1.125, 0.0, 1.0 / 32.0],
             expected_lane(&[(0, 0, 1, 7)]),
         ),
         (
             "mirror folded nearest tie",
             feedback_row(0x0a, 0.0, 32.0),
-            [1.5, -0.5, 0.0, 0.0],
+            [1.5, -0.5, 0.0, 1.0 / 32.0],
             expected_lane(&[(0, 0, 4, 4)]),
         ),
         (
             "mirror bilinear seam stays on edge",
             feedback_row(0x3a, 0.0, 32.0),
-            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0 / 32.0],
             expected_lane(&[(0, 0, 7, 0), (1, 0, 7, 0), (2, 0, 7, 0), (3, 0, 7, 0)]),
         ),
         (
             "border UV one nearest is pure border",
             feedback_row(0x0f, 0.0, 32.0),
-            [1.0, 0.5, 0.0, 0.0],
+            [1.0, 0.5, 0.0, 1.0 / 32.0],
             EMPTY_LANE,
         ),
         (
             "border negative nearest is pure border",
             feedback_row(0x0f, 0.0, 32.0),
-            [-0.00390625, 0.5, 0.0, 0.0],
+            [-0.00390625, 0.5, 0.0, 1.0 / 32.0],
             EMPTY_LANE,
         ),
         (
             "border bilinear origin has one source tap",
             feedback_row(0x3f, 0.0, 32.0),
-            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0 / 32.0],
             expected_lane(&[(3, 0, 0, 0)]),
         ),
         (
             "border bilinear UV one has one source tap",
             feedback_row(0x3f, 0.0, 32.0),
-            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 1.0 / 32.0],
             expected_lane(&[(0, 0, 7, 7)]),
         ),
         (
             "border outside center retains half-texel neighbors",
             feedback_row(0x3f, 0.0, 32.0),
-            [-0.00390625, 0.5, 0.0, 0.0],
+            [-0.00390625, 0.5, 0.0, 1.0 / 32.0],
             expected_lane(&[(1, 0, 0, 3), (3, 0, 0, 4)]),
         ),
         (
             "mixed repeat U border V",
             feedback_row(0x3d, 0.0, 32.0),
-            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 1.0 / 32.0],
             expected_lane(&[(0, 0, 7, 7), (1, 0, 0, 7)]),
         ),
         (
             "edge clamps UV one nearest",
             feedback_row(0, 0.0, 32.0),
-            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 1.0 / 32.0],
             expected_lane(&[(0, 0, 7, 7)]),
         ),
     ];
@@ -1011,7 +1043,7 @@ fn gpu_feedback_policy_validation_matches_cpu_and_overwrites_all_eight_slots() {
     let Some(fixture) = ShaderFixture::new() else {
         return;
     };
-    let center = [0.5, 0.5, 0.0, 0.0];
+    let center = [0.5, 0.5, 0.0, 1.0 / 32.0];
     let valid = feedback_row(0x70, 0.0, 32.0);
     let four = expected_lane(&[(0, 0, 3, 3), (1, 0, 4, 3), (2, 0, 3, 4), (3, 0, 4, 4)]);
     let mut policies = vec![MaterialSamplerPolicy::DEFAULT];
@@ -1093,9 +1125,9 @@ fn gpu_feedback_policy_validation_matches_cpu_and_overwrites_all_eight_slots() {
         );
     }
     for data in [
-        [f32::NAN, 0.5, 0.0, 0.0],
-        [f32::INFINITY, 0.5, 0.0, 0.0],
-        [0.5, f32::NAN, 0.0, 0.0],
+        [f32::NAN, 0.5, 0.0, 1.0 / 32.0],
+        [f32::INFINITY, 0.5, 0.0, 1.0 / 32.0],
+        [0.5, f32::NAN, 0.0, 1.0 / 32.0],
         [0.5, 0.5, 0.0, f32::NAN],
         [0.5, 0.5, 0.0, f32::INFINITY],
         [0.5, 0.5, 0.0, -1.0],

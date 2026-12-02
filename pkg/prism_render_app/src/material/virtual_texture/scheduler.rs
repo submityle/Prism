@@ -62,13 +62,36 @@ impl PartialEq for Reference {
 }
 impl Eq for Reference {}
 
+/// Pixel-authorized feedback stays useful across sampler-only publications.
+/// Full publication tokens remain in planning and pending upload identities;
+/// only page demand uses this exact content token plus image/slot/epoch.
+#[derive(Clone, Debug)]
+struct ContentReference {
+    image: AssetId<Image>,
+    slot: BindlessSlot,
+    content: Option<Weak<()>>,
+}
+
+impl PartialEq for ContentReference {
+    fn eq(&self, other: &Self) -> bool {
+        self.image == other.image
+            && self.slot == other.slot
+            && match (&self.content, &other.content) {
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+impl Eq for ContentReference {}
+
 /// Capture at feedback-producing submission time, never at readback arrival.
 /// The immutable token stamps device/owner, heap, full image identity, slot
-/// generation and source allocation. Weak ownership does not pin source bytes.
+/// generation and content allocation. Weak ownership does not pin source bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeVtFeedbackOrigin {
     epoch: Epoch,
-    references: Vec<Reference>,
+    references: Vec<ContentReference>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -145,7 +168,7 @@ impl NativeVtScheduler {
         check_owner_runtime(&owner.slices, runtime)?;
         Ok(NativeVtFeedbackOrigin {
             epoch: epoch(runtime, owner, materials),
-            references: references(sources, materials),
+            references: content_references(sources, materials.referenced_texture_images()),
         })
     }
 
@@ -237,18 +260,27 @@ impl NativeVtScheduler {
             let publish_ok = self.publish(runtime, owner, sources, materials, &mut report);
             let desired = &self.cached.as_ref().expect("prepared plan").upload;
             if publish_ok && self.active.as_ref() != Some(desired) && !owner.has_pending_upload() {
-                match stage(
-                    runtime,
-                    owner,
-                    sources,
-                    materials.textures(),
-                    &desired.residency,
-                ) {
-                    Ok(()) => {
-                        self.pending = Some(desired.clone());
-                        report.staged = true;
-                        self.publish(runtime, owner, sources, materials, &mut report);
+                match owner.try_republish_sampler(runtime, sources, materials, &desired.residency) {
+                    Ok(Some(refreshed_rows)) => {
+                        self.active = Some(desired.clone());
+                        report.published = true;
+                        report.refreshed_rows =
+                            report.refreshed_rows.saturating_add(refreshed_rows);
                     }
+                    Ok(None) => match stage(
+                        runtime,
+                        owner,
+                        sources,
+                        materials.textures(),
+                        &desired.residency,
+                    ) {
+                        Ok(()) => {
+                            self.pending = Some(desired.clone());
+                            report.staged = true;
+                            self.publish(runtime, owner, sources, materials, &mut report);
+                        }
+                        Err(error) => report.errors.push(error),
+                    },
                     Err(error) => report.errors.push(error),
                 }
             }
@@ -296,7 +328,13 @@ impl NativeVtScheduler {
         let mut demand = Vec::new();
         let mut seen = BTreeSet::new();
         if let Some((origin, keys)) = &self.feedback {
-            let current: BTreeMap<_, _> = references.iter().map(|r| (r.slot.index, r)).collect();
+            let content = content_references(
+                sources,
+                references
+                    .iter()
+                    .map(|reference| (reference.image, reference.slot)),
+            );
+            let current: BTreeMap<_, _> = content.iter().map(|r| (r.slot.index, r)).collect();
             let produced: BTreeMap<_, _> = origin
                 .references
                 .iter()
@@ -422,6 +460,22 @@ fn references(sources: &NativeVtSources, materials: &RenderMaterials) -> Vec<Ref
             image,
             slot,
             source: sources.get(slot.index).map(Arc::downgrade),
+        })
+        .collect()
+}
+
+fn content_references(
+    sources: &NativeVtSources,
+    images: impl IntoIterator<Item = (AssetId<Image>, BindlessSlot)>,
+) -> Vec<ContentReference> {
+    images
+        .into_iter()
+        .map(|(image, slot)| ContentReference {
+            image,
+            slot,
+            content: sources
+                .get(slot.index)
+                .map(|source| Arc::downgrade(&source.content)),
         })
         .collect()
 }

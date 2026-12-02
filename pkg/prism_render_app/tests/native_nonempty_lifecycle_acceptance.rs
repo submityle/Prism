@@ -74,6 +74,7 @@ struct CompletionGate {
     released: AtomicBool,
     callbacks: Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
     pipelines: Mutex<Vec<SubmittedPipeline>>,
+    texture_writes: Mutex<Vec<(rhi::TextureWrite, usize)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +111,10 @@ impl CompletionGate {
 
     fn take_pipelines(&self) -> Vec<SubmittedPipeline> {
         core::mem::take(&mut *self.pipelines.lock().expect("submitted pipeline lock"))
+    }
+
+    fn take_texture_writes(&self) -> Vec<(rhi::TextureWrite, usize)> {
+        core::mem::take(&mut *self.texture_writes.lock().expect("texture upload lock"))
     }
     fn is_released(&self) -> bool {
         self.released.load(Ordering::Acquire)
@@ -183,6 +188,11 @@ impl RenderQueue for DelayedQueue {
         data: &[u8],
         layout: rhi::ImageDataLayout,
     ) {
+        self.gate
+            .texture_writes
+            .lock()
+            .expect("texture upload lock")
+            .push((destination, data.len()));
         self.inner.write_texture(destination, data, layout);
     }
 
