@@ -34,7 +34,8 @@ const MAX_NODE_COUNT: usize = 1_000_000;
 const MAX_TRIANGLE_COUNT: usize = 2_000_000;
 const MAX_RAY_COUNT: usize = 1_000_000;
 const RAY_WORDS: usize = 12;
-const HIT_WORDS: usize = 32;
+const HIT_WORDS: usize =
+    prism_render_architecture::ray_scene::native_material_evaluator::NATIVE_GI_TRACE_HIT_WORDS;
 /// Host GI trace work is explicitly bounded to 64 rays for each of 1024
 /// extracted surfaces; a following GPU pass builds surface-major candidates.
 pub const MAX_HOST_TRACE_RAYS: usize = 65_536;
@@ -87,6 +88,10 @@ pub struct TraceHit {
     pub uv: [f32; 2],
     /// Interpolated shading normal carried by the hit payload.
     pub shading_normal: [f32; 3],
+    /// World-space intersection, independent of authored or normal-map frames.
+    pub position: [f32; 3],
+    /// Unit world-space winding normal from the intersected triangle edges.
+    pub geometry_normal: [f32; 3],
     /// Interpolated tangent and handedness carried by the hit payload.
     pub tangent: [f32; 4],
     /// Ray parameter of the nearest hit; zero for a miss.
@@ -111,6 +116,8 @@ impl TraceHit {
         execution_binding: [u32::MAX; 5],
         uv: [0.0; 2],
         shading_normal: [0.0; 3],
+        position: [0.0; 3],
+        geometry_normal: [0.0; 3],
         tangent: [0.0; 4],
         t: 0.0,
         u: 0.0,
@@ -327,6 +334,14 @@ pub fn build_gi_candidates_reference(
                 if !position.into_iter().all(f32::is_finite) {
                     return Err(GiCandidateReferenceError::InvalidHit(ray_index));
                 }
+                if !unit_vector(hit.geometry_normal)
+                    || hit.geometry_normal.into_iter().zip(geometric_normal)
+                        .any(|(actual, expected)| (actual - expected).abs() > 1.0e-5)
+                    || hit.position.into_iter().zip(position).any(|(actual, expected)|
+                        !actual.is_finite() || (actual - expected).abs() > 1.0e-5 * expected.abs().max(1.0))
+                {
+                    return Err(GiCandidateReferenceError::InvalidHitAttributes(ray_index));
+                }
                 let barycentric_position = add(
                     add(mul(a, 1.0 - hit.u - hit.v), mul(b, hit.u)),
                     mul(c, hit.v),
@@ -432,6 +447,8 @@ pub enum TraceGpuError {
     InvalidHitAttributePayload(usize),
     /// A ray is non-finite or has an invalid interval/direction.
     InvalidRay(usize),
+    /// A committed hit cannot produce finite world geometry or a unit normal.
+    InvalidHitGeometry(usize),
     /// The node records do not form one valid reachable tree.
     InvalidTree,
     /// The tree exceeds the bounded WGSL traversal stack.
@@ -1402,7 +1419,18 @@ pub fn trace_reference(
     scene.validate()?;
     validate_rays(rays)?;
     let borrowed = BorrowedPackedTraceScene::from(scene);
-    Ok(rays.iter().map(|ray| trace_one(&borrowed, *ray)).collect())
+    rays.iter()
+        .enumerate()
+        .map(|(index, ray)| {
+            let hit = trace_one(&borrowed, *ray);
+            if hit.hit
+                && (!hit.position.iter().all(|v| v.is_finite()) || !unit_vector(hit.geometry_normal))
+            {
+                return Err(TraceGpuError::InvalidHitGeometry(index));
+            }
+            Ok(hit)
+        })
+        .collect()
 }
 
 /// Real resident upload-buffer capacities owned by a trace pass.
@@ -2108,7 +2136,8 @@ impl LightingTraceGpu {
     /// then prepares a recorder for insertion into a caller-owned graph pass.
     ///
     /// No command buffer is created and the queue is never submitted here.
-    /// `output` must have storage usage and at least `rays.len() * 32` bytes.
+    /// `output` must have storage usage and cover every current Native hit
+    /// record (`NATIVE_GI_TRACE_HIT_WORDS * 4` bytes for each ray).
     /// Keep `self` alive through graph execution and submission. Bind groups
     /// are retained until `self` is dropped; the returned recorder is a small
     /// copyable command description suitable for a `'static` graph closure.
@@ -3240,6 +3269,19 @@ fn trace_one(scene: &BorrowedPackedTraceScene<'_>, ray: TraceRay) -> TraceHit {
                             execution_binding: [u32::MAX; 5],
                             uv: [0.0; 2],
                             shading_normal: [0.0; 3],
+                            position: core::array::from_fn(|axis| {
+                                ray.origin[axis] + ray.direction[axis] * t
+                            }),
+                            geometry_normal: {
+                                let base = tri * TRIANGLE_WORDS;
+                                let a = vec3(&scene.triangles, base);
+                                let n = cross(
+                                    sub(vec3(&scene.triangles, base + 3), a),
+                                    sub(vec3(&scene.triangles, base + 6), a),
+                                );
+                                let length = dot(n, n).sqrt();
+                                n.map(|v| v / length)
+                            },
                             tangent: [0.0; 4],
                             t,
                             u,
@@ -3368,6 +3410,7 @@ fn triangle_hit(w: &[u32], b: usize, r: TraceRay, max_t: f32) -> Option<(f32, f3
 }
 
 const TRACE_WGSL: &str = r#"
+const HIT_WORDS:u32=36u;
 @group(0) @binding(0) var<storage, read> nodes: array<u32>;
 @group(0) @binding(1) var<storage, read> triangles: array<u32>;
 @group(0) @binding(2) var<storage, read> attributes: array<u32>;
@@ -3384,22 +3427,32 @@ fn slab(b:u32,o:vec3<f32>,d:vec3<f32>,tmin:f32,tmax:f32)->bool{
 fn tri_hit(b:u32,o:vec3<f32>,d:vec3<f32>,tmin:f32,tmax:f32)->vec3<f32>{
  let a=vec3at(b);let e1=vec3at(b+3u)-a;let e2=vec3at(b+6u)-a;let p=cross(d,e2);let det=dot(e1,p);if(abs(det)<=1.0e-8){return vec3<f32>(-1.0);}let inv=1.0/det;let tv=o-a;let u=dot(tv,p)*inv;if(u<0.0||u>1.0){return vec3<f32>(-1.0);}let q=cross(tv,e1);let v=dot(d,q)*inv;if(v<0.0||u+v>1.0){return vec3<f32>(-1.0);}let t=dot(e2,q)*inv;if(t<tmin||t>tmax){return vec3<f32>(-1.0);}return vec3<f32>(t,u,v);
 }
-fn clear_hit(hb:u32,state:u32){hits[hb]=state;for(var i=1u;i<32u;i++){hits[hb+i]=0u;}hits[hb+1u]=0xffffffffu;hits[hb+5u]=0xffffffffu;for(var i=6u;i<16u;i++){hits[hb+i]=0xffffffffu;}}
+fn clear_hit(hb:u32,state:u32){hits[hb]=state;for(var i=1u;i<HIT_WORDS;i++){hits[hb+i]=0u;}hits[hb+1u]=0xffffffffu;hits[hb+5u]=0xffffffffu;for(var i=6u;i<16u;i++){hits[hb+i]=0xffffffffu;}}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
  let ri=gid.x;if(ri>=arrayLength(&rays)/12u){return;}
- let rb=ri*12u;let hb=ri*32u;let o=vec3<f32>(f(rays[rb]),f(rays[rb+1u]),f(rays[rb+2u]));let tmin=f(rays[rb+3u]);let d=vec3<f32>(f(rays[rb+4u]),f(rays[rb+5u]),f(rays[rb+6u]));var closest=f(rays[rb+7u]);var best_id=0xffffffffu;var best_triangle=0xffffffffu;var bu=0.0;var bv=0.0;var node=0u;var stack:array<u32,64>;var sp=0u;var steps=0u;
+ let rb=ri*12u;let hb=ri*HIT_WORDS;let o=vec3<f32>(f(rays[rb]),f(rays[rb+1u]),f(rays[rb+2u]));let tmin=f(rays[rb+3u]);let d=vec3<f32>(f(rays[rb+4u]),f(rays[rb+5u]),f(rays[rb+6u]));var closest=f(rays[rb+7u]);var best_id=0xffffffffu;var best_triangle=0xffffffffu;var bu=0.0;var bv=0.0;var node=0u;var stack:array<u32,64>;var sp=0u;var steps=0u;
  loop{if(steps>=arrayLength(&nodes)/12u*2u+1u){clear_hit(hb,2u);return;}steps++;let nb=node*12u;if(slab(nb,o,d,tmin,closest)){let count=nodes[nb+8u];if(count>0u){let start=nodes[nb+6u];for(var i=0u;i<count;i++){let ti=start+i;let tb=ti*12u;let h=tri_hit(tb,o,d,tmin,closest);if(h.x>=0.0){closest=h.x;best_id=triangles[tb+9u];best_triangle=ti;bu=h.y;bv=h.z;}}if(sp==0u){break;}sp--;node=stack[sp];}else{let left=node+1u;let right=nodes[nb+7u];let axis=nodes[nb+9u];var near=left;var far=right;if(d[axis]<0.0){near=right;far=left;}if(sp>=64u){clear_hit(hb,2u);return;}stack[sp]=far;sp++;node=near;}}else{if(sp==0u){break;}sp--;node=stack[sp];}}
  if(best_id==0xffffffffu){clear_hit(hb,0u);return;}
  let ab=best_triangle*40u;if(ab+39u>=arrayLength(&attributes)){clear_hit(hb,2u);return;}
  let material_index=attributes[ab+2u];let material_generation=attributes[ab+3u];let material_revision=attributes[ab+4u];let epoch_low=attributes[ab+5u];let epoch_high=attributes[ab+6u];if(attributes[ab]==0xffffffffu||attributes[ab+1u]==0xffffffffu||material_index==0xffffffffu||material_generation==0xffffffffu||material_revision==0xffffffffu||epoch_low==0xffffffffu&&epoch_high==0xffffffffu){clear_hit(hb,2u);return;}
  for(var proof=7u;proof<12u;proof++){if(attributes[ab+proof]==0xffffffffu){clear_hit(hb,2u);return;}}
  let w=1.0-bu-bv;let uv=vec2<f32>(w*f(attributes[ab+12u])+bu*f(attributes[ab+14u])+bv*f(attributes[ab+16u]),w*f(attributes[ab+13u])+bu*f(attributes[ab+15u])+bv*f(attributes[ab+17u]));let nraw=vec3<f32>(w*f(attributes[ab+18u])+bu*f(attributes[ab+21u])+bv*f(attributes[ab+24u]),w*f(attributes[ab+19u])+bu*f(attributes[ab+22u])+bv*f(attributes[ab+25u]),w*f(attributes[ab+20u])+bu*f(attributes[ab+23u])+bv*f(attributes[ab+26u]));let traw=vec4<f32>(w*f(attributes[ab+27u])+bu*f(attributes[ab+31u])+bv*f(attributes[ab+35u]),w*f(attributes[ab+28u])+bu*f(attributes[ab+32u])+bv*f(attributes[ab+36u]),w*f(attributes[ab+29u])+bu*f(attributes[ab+33u])+bv*f(attributes[ab+37u]),w*f(attributes[ab+30u])+bu*f(attributes[ab+34u])+bv*f(attributes[ab+38u]));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){clear_hit(hb,2u);return;}let n=nraw*inverseSqrt(nlen);let tangent=vec4<f32>(traw.xyz*inverseSqrt(tlen),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){clear_hit(hb,2u);return;}
+ let tb=best_triangle*12u;
+ let pa=vec3<f32>(f(triangles[tb]),f(triangles[tb+1u]),f(triangles[tb+2u]));
+ let pb=vec3<f32>(f(triangles[tb+3u]),f(triangles[tb+4u]),f(triangles[tb+5u]));
+ let pc=vec3<f32>(f(triangles[tb+6u]),f(triangles[tb+7u]),f(triangles[tb+8u]));
+ let ng_raw=cross(pb-pa,pc-pa);let ng_len=dot(ng_raw,ng_raw);let hit_position=o+d*closest;
+ if(!finite3(hit_position)||!finite3(ng_raw)||!finite(ng_len)||ng_len<=1.0e-20){clear_hit(hb,2u);return;}
+ let ng=ng_raw*inverseSqrt(ng_len);
  hits[hb]=1u;hits[hb+1u]=best_id;hits[hb+2u]=bitcast<u32>(closest);hits[hb+3u]=bitcast<u32>(bu);hits[hb+4u]=bitcast<u32>(bv);hits[hb+5u]=best_triangle;hits[hb+6u]=attributes[ab];hits[hb+7u]=attributes[ab+1u];hits[hb+8u]=material_index;hits[hb+9u]=material_generation;hits[hb+10u]=material_revision;hits[hb+11u]=epoch_low;hits[hb+12u]=epoch_high;for(var proof=0u;proof<5u;proof++){hits[hb+13u+proof]=attributes[ab+7u+proof];}hits[hb+18u]=bitcast<u32>(uv.x);hits[hb+19u]=bitcast<u32>(uv.y);hits[hb+20u]=bitcast<u32>(n.x);hits[hb+21u]=bitcast<u32>(n.y);hits[hb+22u]=bitcast<u32>(n.z);hits[hb+23u]=bitcast<u32>(tangent.x);hits[hb+24u]=bitcast<u32>(tangent.y);hits[hb+25u]=bitcast<u32>(tangent.z);hits[hb+26u]=bitcast<u32>(tangent.w);hits[hb+27u]=rays[rb+4u];hits[hb+28u]=rays[rb+5u];hits[hb+29u]=rays[rb+6u];
+ hits[hb+30u]=bitcast<u32>(hit_position.x);hits[hb+31u]=bitcast<u32>(hit_position.y);hits[hb+32u]=bitcast<u32>(hit_position.z);
+ hits[hb+33u]=bitcast<u32>(ng.x);hits[hb+34u]=bitcast<u32>(ng.y);hits[hb+35u]=bitcast<u32>(ng.z);
 }
 "#;
 
 const CANDIDATE_WGSL: &str = r#"
+const HIT_WORDS:u32=36u;
 struct Params { counts: vec4<u32>, flags: vec4<u32> }
 struct Surface { position: vec4<f32>, normal: vec4<f32>, albedo: vec4<f32>, ambient: vec4<f32>, candidate_range: vec4<u32> }
 struct Candidate { position_source_pdf: vec4<f32>, normal_target_pdf: vec4<f32>, radiance_selection_u01: vec4<f32>, visibility_padding: vec4<f32> }
@@ -3420,7 +3473,7 @@ fn luminance(v:vec3<f32>)->f32{return dot(v,vec3<f32>(0.2126,0.7152,0.0722));}
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
  let ri=gid.x; let rays_per_surface=params.counts.w; if(rays_per_surface==0u||ri>=arrayLength(&rays)/12u){return;}
  let si=ri/rays_per_surface; let local=ri%rays_per_surface; if(si>=params.counts.x||local>=64u){return;}
- let surface=surfaces[si]; let rb=ri*12u; let hb=ri*32u; let base=surface.candidate_range.x+local; if(base>=arrayLength(&candidates)){return;}
+ let surface=surfaces[si]; let rb=ri*12u; let hb=ri*HIT_WORDS; let base=surface.candidate_range.x+local; if(base>=arrayLength(&candidates)){return;}
  var c:Candidate; c.position_source_pdf=vec4<f32>(0.0,0.0,0.0,f(rays[rb+8u])); c.normal_target_pdf=vec4<f32>(0.0,1.0,0.0,0.0); c.radiance_selection_u01=vec4<f32>(0.0,0.0,0.0,0.0); c.visibility_padding=vec4<f32>(0.0);
  c.radiance_selection_u01.w=f(rays[rb+9u]);
  if(!finite(c.radiance_selection_u01.w)||c.radiance_selection_u01.w<0.0||c.radiance_selection_u01.w>=1.0){return;}
@@ -3431,7 +3484,10 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
  if(attributes[ab]!=hits[hb+6u]||attributes[ab+1u]!=hits[hb+7u]||attributes[ab+2u]!=hits[hb+8u]||attributes[ab+3u]!=hits[hb+9u]||attributes[ab+4u]!=hits[hb+10u]||attributes[ab+5u]!=hits[hb+11u]||attributes[ab+6u]!=hits[hb+12u]){c.visibility_padding.x=-1.0;candidates[base]=c;return;} for(var proof=0u;proof<5u;proof++){if(attributes[ab+7u+proof]!=hits[hb+13u+proof]){c.visibility_padding.x=-1.0;candidates[base]=c;return;}}
  let o=vec3<f32>(f(rays[rb]),f(rays[rb+1u]),f(rays[rb+2u])); let d=vec3<f32>(f(rays[rb+4u]),f(rays[rb+5u]),f(rays[rb+6u])); let t=f(hits[hb+2u]); let u=f(hits[hb+3u]); let v=f(hits[hb+4u]);
  if(!finite(t)||!finite(u)||!finite(v)||t<f(rays[rb+3u])||t>f(rays[rb+7u])||u<0.0||v<0.0||u+v>1.00001){c.visibility_padding.x=-1.0;candidates[base]=c;return;}
- let w=1.0-u-v;let uv=vec2<f32>(w*f(attributes[ab+12u])+u*f(attributes[ab+14u])+v*f(attributes[ab+16u]),w*f(attributes[ab+13u])+u*f(attributes[ab+15u])+v*f(attributes[ab+17u]));let nraw=vec3<f32>(w*f(attributes[ab+18u])+u*f(attributes[ab+21u])+v*f(attributes[ab+24u]),w*f(attributes[ab+19u])+u*f(attributes[ab+22u])+v*f(attributes[ab+25u]),w*f(attributes[ab+20u])+u*f(attributes[ab+23u])+v*f(attributes[ab+26u]));let traw=vec4<f32>(w*f(attributes[ab+27u])+u*f(attributes[ab+31u])+v*f(attributes[ab+35u]),w*f(attributes[ab+28u])+u*f(attributes[ab+32u])+v*f(attributes[ab+36u]),w*f(attributes[ab+29u])+u*f(attributes[ab+33u])+v*f(attributes[ab+37u]),w*f(attributes[ab+30u])+u*f(attributes[ab+34u])+v*f(attributes[ab+38u]));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let n=nraw*inverseSqrt(nlen);let tangent=vec4<f32>(traw.xyz*inverseSqrt(tlen),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let hit_uv=vec2<f32>(f(hits[hb+18u]),f(hits[hb+19u]));let hit_n=vec3<f32>(f(hits[hb+20u]),f(hits[hb+21u]),f(hits[hb+22u]));let hit_t=vec4<f32>(f(hits[hb+23u]),f(hits[hb+24u]),f(hits[hb+25u]),f(hits[hb+26u]));if(any(abs(uv-hit_uv)>vec2<f32>(1.0e-5))||any(abs(n-hit_n)>vec3<f32>(1.0e-5))||any(abs(tangent-hit_t)>vec4<f32>(1.0e-5))){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let p=o+d*t; let wi=safe_normalize(d); let cos_primary=max(dot(safe_normalize(surface.normal.xyz),wi),0.0); let le=outgoing[tri].xyz; if(!finite3(le)||any(le<vec3<f32>(0.0))){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let target_density=luminance(surface.albedo.xyz*le*(cos_primary/3.141592653589793)); if(!finite(target_density)||target_density<0.0){c.visibility_padding.x=-1.0;candidates[base]=c;return;}
+ let w=1.0-u-v;let uv=vec2<f32>(w*f(attributes[ab+12u])+u*f(attributes[ab+14u])+v*f(attributes[ab+16u]),w*f(attributes[ab+13u])+u*f(attributes[ab+15u])+v*f(attributes[ab+17u]));let nraw=vec3<f32>(w*f(attributes[ab+18u])+u*f(attributes[ab+21u])+v*f(attributes[ab+24u]),w*f(attributes[ab+19u])+u*f(attributes[ab+22u])+v*f(attributes[ab+25u]),w*f(attributes[ab+20u])+u*f(attributes[ab+23u])+v*f(attributes[ab+26u]));let traw=vec4<f32>(w*f(attributes[ab+27u])+u*f(attributes[ab+31u])+v*f(attributes[ab+35u]),w*f(attributes[ab+28u])+u*f(attributes[ab+32u])+v*f(attributes[ab+36u]),w*f(attributes[ab+29u])+u*f(attributes[ab+33u])+v*f(attributes[ab+37u]),w*f(attributes[ab+30u])+u*f(attributes[ab+34u])+v*f(attributes[ab+38u]));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let n=nraw*inverseSqrt(nlen);let tangent=vec4<f32>(traw.xyz*inverseSqrt(tlen),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let hit_uv=vec2<f32>(f(hits[hb+18u]),f(hits[hb+19u]));let hit_n=vec3<f32>(f(hits[hb+20u]),f(hits[hb+21u]),f(hits[hb+22u]));let hit_t=vec4<f32>(f(hits[hb+23u]),f(hits[hb+24u]),f(hits[hb+25u]),f(hits[hb+26u]));if(any(abs(uv-hit_uv)>vec2<f32>(1.0e-5))||any(abs(n-hit_n)>vec3<f32>(1.0e-5))||any(abs(tangent-hit_t)>vec4<f32>(1.0e-5))){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let p=o+d*t; let hit_p=vec3<f32>(f(hits[hb+30u]),f(hits[hb+31u]),f(hits[hb+32u]));let hit_ng=vec3<f32>(f(hits[hb+33u]),f(hits[hb+34u]),f(hits[hb+35u]));
+ let pa=vec3<f32>(f(triangles[tc]),f(triangles[tc+1u]),f(triangles[tc+2u]));let pb=vec3<f32>(f(triangles[tc+3u]),f(triangles[tc+4u]),f(triangles[tc+5u]));let pc=vec3<f32>(f(triangles[tc+6u]),f(triangles[tc+7u]),f(triangles[tc+8u]));let ng_raw=cross(pb-pa,pc-pa);let ng_len=dot(ng_raw,ng_raw);
+ if(!finite3(hit_p)||!finite3(hit_ng)||!finite(ng_len)||ng_len<=1.0e-20||abs(dot(hit_ng,hit_ng)-1.0)>0.001||any(abs(hit_ng-ng_raw*inverseSqrt(ng_len))>vec3<f32>(0.00001))||any(abs(hit_p-p)>vec3<f32>(0.00001)*max(abs(p),vec3<f32>(1.0)))){c.visibility_padding.x=-1.0;candidates[base]=c;return;}
+ let wi=safe_normalize(d); let cos_primary=max(dot(safe_normalize(surface.normal.xyz),wi),0.0); let le=outgoing[tri].xyz; if(!finite3(le)||any(le<vec3<f32>(0.0))){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let target_density=luminance(surface.albedo.xyz*le*(cos_primary/3.141592653589793)); if(!finite(target_density)||target_density<0.0){c.visibility_padding.x=-1.0;candidates[base]=c;return;}
  c.position_source_pdf=vec4<f32>(p,f(rays[rb+8u])); c.normal_target_pdf=vec4<f32>(n,target_density); c.radiance_selection_u01=vec4<f32>(le,c.radiance_selection_u01.w); c.visibility_padding=vec4<f32>(1.0,0.0,0.0,0.0); candidates[base]=c;
 }
 "#;
@@ -3614,6 +3670,9 @@ fn material_candidate_shader_source() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod hit_context_tests {
+        include!("../text/unit/lighting_trace_hit_context.rs");
+    }
     use prism_render_architecture::ray_scene::{Bvh, BvhBuildConfig, Triangle};
     use prism_render_driver::{BufferDescriptor, BufferState, BufferUsages, Instance as _};
     use prism_render_driver_wgpu::{require_hardware_gpu, HardwareDeviceError, WgpuInstance};
@@ -5364,6 +5423,15 @@ mod tests {
         optical_blocks:Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
         texels:Option<&[[u8;4];4]>,
     ) {
+        run_hardware_material_evaluator_geometry_probe(surface,closure_mask,response_link,expected,directional_optical,optical_blocks,texels,None);
+    }
+
+    fn run_hardware_material_evaluator_geometry_probe(
+        surface:prism_render_material::GpuSurfaceParameters,closure_mask:u32,response_link:String,expected:&[[f32;3]],directional_optical:bool,
+        optical_blocks:Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
+        texels:Option<&[[u8;4];4]>,
+        hit_geometry:Option<hit_context_tests::GeometryProbe>,
+    ) {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
             Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_)) => {
@@ -5454,10 +5522,12 @@ mod tests {
         let triangles: Vec<_> = (0..expected.len())
             .map(|index| {
                 let x = index as f32 * 3.0;
+                let depth = hit_geometry.map_or(-1.0, |g| g.depth);
+                let slope = hit_geometry.map_or(0.0, |g| g.slope);
                 Triangle::new(
-                    [x - 0.8, -0.8, -1.0],
-                    [x + 0.8, -0.8, -1.0],
-                    [x, 0.8, -1.0],
+                    [x - 0.8, -0.8, depth - 0.8 * slope],
+                    [x + 0.8, -0.8, depth + 0.8 * slope],
+                    [x, 0.8, depth],
                     100 + index as u32,
                 )
             })
@@ -5482,7 +5552,7 @@ mod tests {
                         [index as u32, index as u32, 0, index as u32, 0],
                     ),
                     [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-                    [[0.0, 0.0, 1.0]; 3],
+                    [hit_geometry.map_or([0.0, 0.0, 1.0], |g| g.smooth_normal); 3],
                 )
             })
             .collect();
@@ -5492,9 +5562,9 @@ mod tests {
         let scene = PackedTraceScene::from(&packed);
         let rays: Vec<_> = (0..expected.len())
             .map(|index| TraceRay {
-                origin: [index as f32 * 3.0, 0.0, 0.0],
+                origin: [index as f32 * 3.0, 0.0, hit_geometry.map_or(0.0, |g| g.observer_z)],
                 t_min: 0.001,
-                direction: [0.0, 0.0, -1.0],
+                direction: [0.0, 0.0, -hit_geometry.map_or(1.0, |g| g.direction_scale)],
                 t_max: 10.0,
                 direction_pdf: 1.0,
                 selection_u01: 0.5,
@@ -5873,10 +5943,26 @@ mod tests {
             .expect("OpenPBR evaluator readback must complete");
         let results = bytemuck::cast_slice::<u8, NativeGiMaterialEvaluationRecord>(&bytes);
         assert_eq!(results.len(), expected.len());
+        if hit_geometry.is_some() {
+            let hit_bytes = queue.read_buffer(hits, (rays.len() * HIT_WORDS * 4) as u64).unwrap();
+            let hit_words: &[u32] = bytemuck::cast_slice(&hit_bytes);
+            let reference = trace_reference(&scene, &rays).unwrap();
+            for (index, hit) in reference.iter().enumerate() {
+                assert!(hit.hit);
+                let base = index * HIT_WORDS;
+                assert_eq!(hit_words[base], 1, "geometry probe trace {index} must hit");
+                for (offset, expected) in [(30, hit.position), (33, hit.geometry_normal)] {
+                    for (axis, expected) in expected.into_iter().enumerate() {
+                        let actual = f32::from_bits(hit_words[base + offset + axis]);
+                        assert!((actual - expected).abs() < 1.0e-5, "geometry probe {index}/{offset}/{axis}: {actual} != {expected}");
+                    }
+                }
+            }
+        }
         for (index, (result, expected)) in results.iter().zip(expected.iter()).enumerate() {
             result
                 .validate()
-                .expect("GPU semantic result must be valid");
+                .unwrap_or_else(|error| panic!("GPU semantic variant {index} must be valid: {error:?}, {result:?}"));
             assert_eq!(result.material_index, index as u32);
             assert_eq!(result.execution_permutation_low, index as u32);
             for (actual, expected) in result.response_rgb.into_iter().zip(expected)
@@ -5934,7 +6020,7 @@ mod tests {
         let mut trace = LightingTraceGpu::new(device.clone());
         let (scene, ray, _) = candidate_fixture();
         // Distinct, padded ranges expose swapped resources and size indices.
-        let sizes = [128, 144, 160, 176, 192];
+        let sizes = [160, 144, 176, 192, 208];
         let buffers = sizes.map(|size| {
             device.create_buffer(&BufferDescriptor::new(
                 size,
@@ -6063,6 +6149,8 @@ mod tests {
             execution_binding: [1, 2, 3, 4, 5],
             uv: [0.25, 0.5],
             shading_normal: [0.0, 0.0, 1.0],
+            position: [0.0, 0.0, -1.0],
+            geometry_normal: [0.0, 0.0, 1.0],
             tangent: [1.0, 0.0, 0.0, 1.0],
             t: 1.0,
             u: 0.25,
@@ -6186,6 +6274,7 @@ mod tests {
         let mut second_hit = hit;
         second_hit.u = 0.15;
         second_hit.uv = [second_hit.u, second_hit.v];
+        second_hit.position[0] = second_ray.origin[0];
         let ray_indexed = build_gi_candidates_reference(
             &scene,
             &[ray, second_ray],
@@ -7172,6 +7261,7 @@ mod tests {
             }
             assert_eq!(words[b + 5], hit.triangle_index, "ray {i} triangle index");
             if !hit.hit {
+                assert_eq!(&words[b + 30..b + HIT_WORDS], &[0; 6], "ray {i} miss geometry must clear");
                 continue;
             }
             assert_eq!(words[b + 6], hit.instance_id, "ray {i} instance identity");
@@ -7221,6 +7311,14 @@ mod tests {
                     (f32::from_bits(words[b + 23 + offset]) - expected_value).abs() < 1e-5,
                     "ray {i} tangent word {offset}"
                 );
+            }
+            for (start, expected) in [(30, hit.position), (33, hit.geometry_normal)] {
+                for (offset, expected_value) in expected.into_iter().enumerate() {
+                    assert!(
+                        (f32::from_bits(words[b + start + offset]) - expected_value).abs() < 1e-5,
+                        "ray {i} geometry word {}", start + offset
+                    );
+                }
             }
         }
         recorded.release(device.as_ref());

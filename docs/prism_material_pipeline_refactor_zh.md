@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧、逐层图片和 runtime ParameterBlend 见 §17.7.12–§17.7.16，运行证据见核验文档 §8.33–§8.36。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧、逐层图片、runtime ParameterBlend 与 GI 命中上下文见 §17.7.12–§17.7.17，运行证据见核验文档 §8.33–§8.37。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.16，最新严格 Metal 主帧 9/9、方向性 Native/GI 13/13，见核验文档 §8.36。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.17，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.37。材质只保留 ABI9，Native GI evaluator 只保留 ABI2。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
 
 ---
 
@@ -2114,6 +2114,45 @@ schema policy 防止误解自定义规律；迭代性保持参数和程序身份
 继续开放：真实场景 GI 光源、ray footprint/LOD、共享 shadow/cutout/透明 coverage、完整
 折射方向重映射/粗糙角卷积/多次传输、独立 layered PT 整图、完整图片与材质矩阵、作者工具、
 第二后端和 P50/P95/P99 生产预算。参数混合闭环不代表完整 Substrate 或 AAA 生产交付。
+
+#### 17.7.17 GI 命中几何上下文与 evaluator ABI2（2026-12-02）
+
+GI 的 registered/optical adapter 不再把 world position 固定为零，也不再用采样后的着色法线
+替代几何边界。trace producer 由真实三角形边叉积生成 world winding normal，同时记录
+`origin + direction * t`；插值平滑法线、每层法线和普通 normal map 保持独立。evaluator
+分别构造几何与着色帧，将真实位置/几何帧传给两条响应入口；`RegisteredView.position`
+是当前射线的起点，通过原始未归一化方向和 t 重建，非单位射线保持原参数化。
+
+Native hit 记录从 32 增至 **36 words / 144 bytes**，新增的六个 float 使用原末尾两个空槽
+和四个新 word。Native evaluator ABI 升为 **2**，不保留 ABI1 或 128-byte hit 的兼容读取；
+材质 header ABI9 与 optical span version 3 不变。host、trace shader、evaluator 和 candidate
+使用同一现行 stride。布局不增加 storage binding、GPU pass 或全屏附件；既有 host
+65,536-ray 容量下额外 hit allocation 上界 **1 MiB**，尚非实测峰值驻留或毫秒预算。
+
+trace 对非有限位置/退化几何法线清除为故障；evaluator 检查几何/平滑法线长度、view 方向及
+observer 有限性，坏输入不发布有效响应。candidate 再用三角形和射线核对 hit position 与
+winding normal，正确 identity 不能授权被篡改的几何数据。CPU reference 保持同一入参/失败
+契约。旧 fixture 的第二条射线移动后，新的世界位置也必须随之更新，不能保留陈旧 hit。
+
+同时修正导出的绑定契约：state 为 group 0 的 hit/config/evaluation 与 quality uniform，
+group 1 为 material/VT 及可选 bindless heap，group 2 为合并 execution table。删除已经不
+存在的独立 execution plans/programs、hit attributes 和 trace rays evaluator binding 名称；
+direct heap/sampler/generation 改为真实 binding 3/4/9，不保留 `u32::MAX` 占位。portable
+material 有七个稀疏 binding，bindless 有十个；Null descriptor 门禁同时核对两种能力档。
+
+多维评估：性能以每射线 16-byte 代价保留完整 f32 几何，避免追加绑定/dispatch；效果修复
+位置相关程序与几何侧约束，保持既有传输近似；易用性让公开 ABI 反映真实资源；维护性由
+shared stride 和 descriptor 门禁守护；扩展性为点光方向、距离和 ray footprint 留下正确输入；
+迭代性明确 ABI2 重编边界且删除旧 API；健壮性覆盖非单位射线、逆绕序、字段篡改与 miss；
+安全性在 producer/consumer/candidate 分层校验且不新增 unsafe。真机证据见核验文档 §8.37。
+
+本轮严格 Metal trace/evaluator/candidate 门禁 **47/0**（14 项硬件、33 项 CPU/descriptor），
+Native 分层 **6/0**；当前共享工作树默认主帧 **10/0**，含并行 mip 用例的最终修正版。
+其纹理反馈实现与 fixture 保持独立提交归属，不扩大为本节已实现真实场景 GI 的证据。
+
+该增量没有把 GI 的单位探针照明替换为真实场景光源。ray footprint/LOD 仍显式 unknown，
+没有把零足印冒充已知足印；完整 view 矩阵/目标像素上下文、共享阴影覆盖、完整层间传输、
+独立 PT 图像、作者工具、第二后端与性能预算仍开放。命中几何正确是这些开发的前置条件。
 
 ### 17.8 核心分层之后的次时代升级路线
 

@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.37 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.37。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -2039,3 +2039,64 @@ golden 的一致性写成独立 path-traced reference parity。
 方向重映射/粗糙角卷积/完整多次传输、独立 layered PT 整图、更多图片/mip/材质组合、完整
 作者工具、第二目标后端与生产性能预算。上述开发闭环只关闭 runtime OpenPBR 参数混合
 缺口，不关闭完整 L0–L3。
+
+## 8.37 2026-12-02 GI 真实命中几何与 ABI2
+
+**开发范围**：补齐 trace→evaluator→registered/optical→candidate 的真实世界位置、三角形
+winding normal 和当前射线 observer。原先 adapter 将位置固定为零，并用采样后的着色法线
+构造 `RegisteredGeometry`；现在几何帧与平滑/normal-map 着色帧分开，位置相关自定义响应和
+分层几何侧约束得到真实输入。保持当前单位探针光和单次层间传输近似，未替换为真实场景 GI。
+
+Native hit 为 **36 words / 144 bytes**，evaluator ABI **2**；host allocation、shader stride、
+consumer 范围与 CPU mirror 一起更新，ABI1 不兼容。新增字段为 world position 和 winding
+normal，每射线比旧布局增加 16 bytes；既有 host 65,536-ray 容量下增量上界 **1 MiB**。
+这不是实测峰值驻留或 GPU 时间。无新增绑定/pass/全屏附件，材质 ABI9 与 optical v3 不变。
+
+同时纠正 architecture 的旧 binding 常量：config/evaluation 是 group 0 的 1/2，quality 为 6；
+group 1 的 bindless heap/sampler/generation 为 3/4/9，portable 七条稀疏 entry，bindless 十条；
+plans/programs 合并在 group 2 binding 0。删除不再存在的独立表、ray/attribute evaluator
+binding API；不保留无效占位别名。Null descriptor 测试核对两种能力档和 drop 后资源归零。
+
+新增 `lighting_trace_hit_context` 的六项门禁：
+
+- CPU 真实位置、非单位方向的 t、逆绕序几何法线、平滑法线独立及 miss 清零。
+- CPU candidate 拒绝正确 identity 下的位置篡改、NaN 与错误几何法线。
+- 三个 shader/host stride 与 ABI2/拒绝 ABI1 的结构契约。
+- portable/bindless 真正 descriptor 与公开 ABI 绑定常量一致。
+- Registered 和 Optical 两个 Metal 用例各执行三个不同位置的倾斜三角形命中，使用非单位
+  射线；几何法线 `(-0.6,0,0.8)` 与平滑法线 `(0,0.6,0.8)` 不同，响应同时读取真实位置和
+  observer。实际 trace fields 先与 CPU 比对，再读 evaluator RGB 与 candidate radiance，
+  保持原 0.002 门限。程序通过错误几何帧会输出可辨的零结果，不能靠 identity 对上通过。
+
+producer 对不可构造的几何清除为故障；evaluator 拒绝坏长度、非有限位置/observer 和零 view
+方向；candidate 从真实射线和三角形再次核对位置/法线。既有跨 workgroup readback 新增
+世界位置/几何法线比对，miss 的最后六个 word 也必须清零。
+
+验证沿用独立 target、offline、jobs 2、`CARGO_INCREMENTAL=0`、test debug 0。GPU 在
+已授权沙盒外以 `PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单线程实际执行。
+
+| 范围 | 结果 |
+|---|---|
+| architecture evaluator ABI CPU | **6 passed / 0 failed** |
+| app `lighting_trace_gpu::tests`，严格 Metal | **47 passed / 0 failed / 0 ignored**；其中 14 项硬件用例、33 项 CPU/descriptor 门禁，无内部 skip 日志 |
+| Native 方向性分层/ParameterBlend，严格 Metal | **6 passed / 0 failed / 0 ignored** |
+| 默认非空主帧，严格 Metal | 最终 **10 passed / 0 failed / 0 ignored**，包含当前并行新增 mip 反馈用例；前两轮各 **9/1** 失败日志保留 |
+
+初轮 fixture 修复保留日志：语义探针原先把 lobe bits 当 closure bits，修正为真实闭包集合与
+参数活动位；光学上下文探针按其固定 selector 提供三个静态 source，避免将共享 owner 与
+原始 descriptor index 混用。CPU selection-hash fixture 的第二条射线移动后补齐对应 world
+hit position，未降低新几何校验或既有图像公差。主帧首轮的新 mip 用例比较了 resize 前后
+整串 pipeline；当前并行源码改为只比较其负责的 feedback pipeline，显示变换有自己的目标
+尺寸缓存。第二轮继续暴露该未提交夹具向已含 UV 的 mesh 重插 location 2；当前源码改为
+重建完整 mesh 后，十项全部通过。该 mip/feedback 实现与夹具不属于本提交；本轮没有改其
+生产逻辑或放宽像素公差。重编前后该夹具摘要均为
+`d07ab06ea5fefcd1f370fc34e620cddd0c96324a`，避免把旧 binary 的结果冒充当前源码复验。
+
+日志归档：`/private/tmp/prism-gi-hit-context-evidence.NBtgVYmh/`。证据来自当前共享工作树，
+不宣称所有无关并行改动均已提交或完成。新用例证明命中几何上下文到实际 GPU candidate
+的通路，不是完整默认场景 GI 验收、独立 PT 图像 parity 或 GPU 性能预算。
+
+**仍开放**：真实场景入射光/可见性、ray footprint/LOD、完整 target view 上下文、共享
+shadow/cutout/透明覆盖、折射方向重映射/粗糙角卷积/完整多次传输、独立 layered PT 整图、
+完整作者工具、第二后端和 P50/P95/P99 预算。`footprint_valid` 继续为 unknown，不伪造已知
+足印；此次 ABI2 仅关闭真实 hit geometry 与绑定契约缺口，完整 L0–L3 保持未完成。

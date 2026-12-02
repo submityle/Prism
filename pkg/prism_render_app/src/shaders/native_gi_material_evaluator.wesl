@@ -40,9 +40,9 @@ import prism_render_material::shaders::material_virtual_texture::{
 };
 
 const INVALID: u32 = 0xffffffffu;
-const HIT_WORDS: u32 = 32u;
+const HIT_WORDS: u32 = 36u;
 const HIT_ATTRIBUTE_WORDS: u32 = 40u;
-const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 1u;
+const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 2u;
 const RESPONSE_PROGRAM_KIND_UNLIT: u32 = 2u;
 const RESPONSE_PROGRAM_KIND_NPR: u32 = 1u;
 const RESPONSE_PROGRAM_KIND_LIT: u32 = 0u;
@@ -790,7 +790,8 @@ fn native_registered_response(
     sampled: SampledMaterial,
     frame_input: ShadingFrame,
     header: PrismMaterialHeader,
-    uv: vec2<f32>,
+    geometry: RegisteredGeometry,
+    observer: vec3<f32>,
     program_id: u32,
     permutation_low: u32,
     permutation_high: u32,
@@ -799,10 +800,6 @@ fn native_registered_response(
     let folded = native_folded_surface(surface, sampled);
     let frame = RegisteredFrame(
         frame_input.normal, frame_input.view, frame_input.tangent, frame_input.bitangent,
-    );
-    let geometry = RegisteredGeometry(
-        vec3<f32>(0.0), frame_input.normal, frame_input.tangent,
-        frame_input.bitangent, uv, 0u, 0.0, 0u,
     );
     let environment = RegisteredEnvironment(
         vec3<f32>(0.0), 1u,
@@ -816,7 +813,7 @@ fn native_registered_response(
         vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0),
     );
     let view = RegisteredView(
-        frame_input.view, vec2<u32>(0u), vec2<u32>(0u), 0u,
+        observer, vec2<u32>(0u), vec2<u32>(0u), 0u,
         mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0)),
         mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0)),
     );
@@ -850,16 +847,13 @@ fn native_optical_response(
     sampled: SampledMaterial,
     frame_input: ShadingFrame,
     header: PrismMaterialHeader,
-    uv: vec2<f32>,
+    geometry: RegisteredGeometry,
+    observer: vec3<f32>,
     optical_program_index: u32,
 ) -> RegisteredOpticalResponse {
     let folded = native_folded_surface(surface, sampled);
     let frame = RegisteredFrame(
         frame_input.normal, frame_input.view, frame_input.tangent, frame_input.bitangent,
-    );
-    let geometry = RegisteredGeometry(
-        vec3<f32>(0.0), frame_input.normal, frame_input.tangent,
-        frame_input.bitangent, uv, 0u, 0.0, 0u,
     );
     let environment = RegisteredEnvironment(
         vec3<f32>(0.0), 1u,
@@ -879,7 +873,7 @@ fn native_optical_response(
         vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0),
     );
     let view = RegisteredView(
-        frame_input.view, vec2<u32>(0u), vec2<u32>(0u), 0u,
+        observer, vec2<u32>(0u), vec2<u32>(0u), 0u,
         mat4x4<f32>(
             vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0),
             vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0),
@@ -1241,14 +1235,15 @@ fn native_arm_response(
     header: PrismMaterialHeader,
     program: ExecutionProgramRow,
     frame: ShadingFrame,
-    uv: vec2<f32>,
+    geometry: RegisteredGeometry,
+    observer: vec3<f32>,
     alpha: f32,
     permutation_low: u32,
     permutation_high: u32,
 ) -> NativeResponse {
     if program.response_kind == RESPONSE_PROGRAM_KIND_CUSTOM {
         return native_registered_response(
-            parameters, sampled, frame, header, uv, program.program_id,
+            parameters, sampled, frame, header, geometry, observer, program.program_id,
             permutation_low, permutation_high,
         );
     }
@@ -1503,7 +1498,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
         sampled = fold_material_texel(row, texel_sample.value, surface.normal_scale, sampled);
     }
-    let geometry_normal = vec3<f32>(
+    let vertex_normal = vec3<f32>(
         bitcast<f32>(trace_hits[hit_base + 20u]),
         bitcast<f32>(trace_hits[hit_base + 21u]),
         bitcast<f32>(trace_hits[hit_base + 22u]),
@@ -1519,30 +1514,57 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         bitcast<f32>(trace_hits[hit_base + 28u]),
         bitcast<f32>(trace_hits[hit_base + 29u]),
     );
-    if !finite3(geometry_normal) || !finite3(tangent_input.xyz)
+    let position = vec3<f32>(
+        bitcast<f32>(trace_hits[hit_base + 30u]),
+        bitcast<f32>(trace_hits[hit_base + 31u]),
+        bitcast<f32>(trace_hits[hit_base + 32u]),
+    );
+    let geometry_normal = vec3<f32>(
+        bitcast<f32>(trace_hits[hit_base + 33u]),
+        bitcast<f32>(trace_hits[hit_base + 34u]),
+        bitcast<f32>(trace_hits[hit_base + 35u]),
+    );
+    let distance = bitcast<f32>(trace_hits[hit_base + 2u]);
+    let observer = position + view_direction * distance;
+    let geometry_length = dot(geometry_normal, geometry_normal);
+    let vertex_length = dot(vertex_normal, vertex_normal);
+    let view_length = dot(view_direction, view_direction);
+    if !finite3(position) || !finite3(observer) || !finite(distance) || distance < 0.0
+        || !finite3(geometry_normal) || !finite(geometry_length)
+        || abs(geometry_length - 1.0) > 1.0e-3
+        || !finite(vertex_length) || abs(vertex_length - 1.0) > 1.0e-3
+        || !finite(view_length) || view_length <= 1.0e-20
+        || !finite3(vertex_normal) || !finite3(tangent_input.xyz)
         || !finite(tangent_input.w) || abs(abs(tangent_input.w) - 1.0) > 1.0e-3
         || !finite3(view_direction) {
         evaluations[ray_index] = result;
         return;
     }
+    // The interpolated/normal-mapped shading frame must not redefine the
+    // geometric boundary consumed by layered transport or custom programs.
     let geometry_frame = native_tangent_frame(geometry_normal, tangent_input);
+    let vertex_frame = native_tangent_frame(vertex_normal, tangent_input);
+    let geometry = RegisteredGeometry(
+        position, geometry_normal, geometry_frame.tangent, geometry_frame.bitangent,
+        uv, 0u, 0.0, 0u,
+    );
     let sampled_normal = select(
-        geometry_frame.normal,
-        native_apply_tangent_normal(sampled.normal_tangent, geometry_frame, geometry_frame.normal),
+        vertex_frame.normal,
+        native_apply_tangent_normal(sampled.normal_tangent, vertex_frame, vertex_frame.normal),
         sampled.has_normal_map,
     );
     let sampled_frame = ShadingFrame(
         sampled_normal,
         native_normalize_or(view_direction, sampled_normal),
-        geometry_frame.tangent,
-        geometry_frame.bitangent,
+        vertex_frame.tangent,
+        vertex_frame.bitangent,
     );
     let sampled_surface = native_surface_sample(surface, sampled, sampled_frame);
     let alpha = clamp(sampled.base_alpha * surface.geometry_opacity, 0.0, 1.0);
     var optical: RegisteredOpticalResponse;
     if plan.optical_program_index != INVALID {
         optical = native_optical_response(
-            surface, sampled, sampled_frame, header, uv, plan.optical_program_index,
+            surface, sampled, sampled_frame, header, geometry, observer, plan.optical_program_index,
         );
         if (!optical.valid
             || !finite3(optical.reflectance)
@@ -1564,7 +1586,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             r.transmission, r.emission, r.alpha * alpha, true);
     } else {
         let left = native_arm_response(
-            surface, sampled, sampled_surface, header, left_program, sampled_frame, uv, alpha,
+            surface, sampled, sampled_surface, header, left_program, sampled_frame, geometry, observer, alpha,
             permutation_low, permutation_high,
         );
         if !left.valid {
@@ -1575,7 +1597,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         if plan.right_program != INVALID {
             let right_program = execution_program_at(plan.right_program);
             let right = native_arm_response(
-                surface, sampled, sampled_surface, header, right_program, sampled_frame, uv, alpha,
+                surface, sampled, sampled_surface, header, right_program, sampled_frame, geometry, observer, alpha,
                 permutation_low, permutation_high,
             );
             let mask = native_mask_value(header, plan.mask_kind, plan.mask_index, uv);

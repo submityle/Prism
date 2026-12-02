@@ -4,18 +4,24 @@
 //! a material evaluation. The native evaluator must consume one coherent
 //! material snapshot (headers, packed parameters, texture rows and execution
 //! tables), and the matching VT publication, then publish a per-hit response
-//! stamped with the hit identity. The current portable evaluator deliberately
-//! has no direct-image heap: a non-VT authored row is rejected rather than
-//! sampled through an unproven resource. The render-app trace pass binds this
-//! contract through two groups: per-dispatch trace/output state at group 0 and
-//! the immutable material/VT snapshot at group 1.
+//! stamped with the hit identity. Portable sampling uses the source-backed VT
+//! path; bindless sampling additionally proves the exact image-heap owner and
+//! generations. Group 0 owns hit/output state, group 1 the material/VT snapshot,
+//! and group 2 the packed execution table. World position and winding normal
+//! remain independent of interpolated or normal-mapped shading frames.
 
 use bytemuck::{Pod, Zeroable};
 
 use super::hit_attributes::RayHitIdentity;
 
 /// Version of the Native GI material-evaluator binding contract.
-pub const NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION: u32 = 1;
+pub const NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION: u32 = 2;
+/// Hit payload consumed by the Native evaluator, including unmodified ray
+/// direction, world hit position and the triangle's winding normal. This is
+/// distinct from the architecture's geometry-only traversal query ABI.
+/// Words 0..30 retain hit identity/interpolants and ray direction; 30..33 are
+/// world position, and 33..36 the unit winding normal. Stride is 144 bytes.
+pub const NATIVE_GI_TRACE_HIT_WORDS: usize = 36;
 /// Number of words in [`NativeGiMaterialEvaluatorConfig`].
 pub const NATIVE_GI_MATERIAL_EVALUATOR_CONFIG_WORDS: usize = 16;
 /// Number of words in one per-hit evaluator result.
@@ -34,10 +40,10 @@ pub const NATIVE_GI_MATERIAL_HEADERS_BINDING: u32 = 0;
 pub const NATIVE_GI_MATERIAL_PARAMETERS_BINDING: u32 = 1;
 /// Material texture-row snapshot binding in the material group.
 pub const NATIVE_GI_MATERIAL_TEXTURE_ROWS_BINDING: u32 = 2;
-/// Verified execution-plan table binding in the material group.
-pub const NATIVE_GI_EXECUTION_PLANS_BINDING: u32 = 3;
-/// Verified response-program table binding in the material group.
-pub const NATIVE_GI_EXECUTION_PROGRAMS_BINDING: u32 = 4;
+/// Packed execution tables use a separate group to preserve the storage limit.
+pub const NATIVE_GI_EXECUTION_TABLE_GROUP: u32 = 2;
+/// Consecutive plan/program rows share this single storage binding.
+pub const NATIVE_GI_EXECUTION_TABLE_BINDING: u32 = 0;
 /// VT page-table storage binding.
 pub const NATIVE_GI_VT_PAGE_TABLE_BINDING: u32 = 5;
 /// VT configuration storage binding.
@@ -46,29 +52,26 @@ pub const NATIVE_GI_VT_CONFIG_BINDING: u32 = 6;
 pub const NATIVE_GI_VT_ATLAS_BINDING: u32 = 7;
 /// VT atlas sampler binding.
 pub const NATIVE_GI_VT_SAMPLER_BINDING: u32 = 8;
-/// Number of material-group bindings. Bindings 3 and 4 are intentionally not
-/// direct-image arrays: the portable slice consumes only source-backed/VT rows.
-pub const NATIVE_GI_MATERIAL_EVALUATOR_BINDING_COUNT: u32 = 9;
+/// Number of portable material-group entries; binding numbers contain gaps.
+pub const NATIVE_GI_MATERIAL_EVALUATOR_BINDING_COUNT: u32 = 7;
+/// Bindless material-group entries include image/sampler/generation arrays.
+pub const NATIVE_GI_BINDLESS_MATERIAL_EVALUATOR_BINDING_COUNT: u32 = 10;
 /// Per-dispatch evaluator configuration group.
 pub const NATIVE_GI_EVALUATOR_STATE_GROUP: u32 = 0;
 /// Per-dispatch trace-hit input binding.
 pub const NATIVE_GI_TRACE_HITS_BINDING: u32 = 0;
-/// Per-dispatch hit-attribute input binding.
-pub const NATIVE_GI_HIT_ATTRIBUTES_BINDING: u32 = 1;
 /// Per-dispatch evaluator configuration binding.
-pub const NATIVE_GI_EVALUATOR_CONFIG_BINDING: u32 = 3;
+pub const NATIVE_GI_EVALUATOR_CONFIG_BINDING: u32 = 1;
 /// Per-hit material-evaluator output binding.
-pub const NATIVE_GI_EVALUATIONS_BINDING: u32 = 4;
-/// Per-dispatch packed trace-ray input binding.
-pub const NATIVE_GI_TRACE_RAYS_BINDING: u32 = 2;
-/// Direct-image heap names remain exported for the architecture module's
-/// public surface, but this ABI has no such bindings. A non-VT authored row is
-/// rejected before an image index can be consumed.
-pub const NATIVE_GI_TEXTURE_HEAP_BINDING: u32 = u32::MAX;
-/// See [`NATIVE_GI_TEXTURE_HEAP_BINDING`].
-pub const NATIVE_GI_SAMPLER_HEAP_BINDING: u32 = u32::MAX;
-/// See [`NATIVE_GI_TEXTURE_HEAP_BINDING`]. Row generations are carried inline.
-pub const NATIVE_GI_TEXTURE_GENERATIONS_BINDING: u32 = u32::MAX;
+pub const NATIVE_GI_EVALUATIONS_BINDING: u32 = 2;
+/// Shared shading-quality uniform binding in group 0.
+pub const NATIVE_GI_LOBE_SAMPLE_BUDGET_BINDING: u32 = 6;
+/// Authored image array in the bindless material group.
+pub const NATIVE_GI_TEXTURE_HEAP_BINDING: u32 = 3;
+/// Matching sampler array in the bindless material group.
+pub const NATIVE_GI_SAMPLER_HEAP_BINDING: u32 = 4;
+/// Same-owner texture/sampler generation storage in the bindless material group.
+pub const NATIVE_GI_TEXTURE_GENERATIONS_BINDING: u32 = 9;
 
 /// Returns whether one authored texture row names the exact texture/sampler
 /// generation published for the evaluator dispatch.

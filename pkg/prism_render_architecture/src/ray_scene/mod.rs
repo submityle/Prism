@@ -703,6 +703,8 @@
 //!   ([`hardware_ray_query::HARDWARE_RAY_QUERY_WESL`]), which delegates
 //!   traversal to the device `acceleration_structure` and writes the shared
 //!   [`gpu_trace_io`] hit record, aligning with `Lumen`-style `HWRT`.
+//! - [`hit_attributes`] — explicit instance/geometry/material identity plus
+//!   UV and shading-normal payload required before a secondary hit is shaded.
 
 pub mod aabb_primitive;
 pub mod aabb_primitive_gpu_layout;
@@ -745,6 +747,7 @@ pub mod gpu_trace_kernel;
 pub mod hardware_ray_query;
 pub mod heightfield;
 pub mod heightfield_gpu_layout;
+pub mod hit_attributes;
 pub mod hyperboloid;
 pub mod hyperboloid_gpu_layout;
 pub mod indexed_bilinear_patch_mesh;
@@ -791,6 +794,7 @@ pub mod mesh_voxelize;
 pub mod mesh_welding;
 pub mod motion;
 pub mod motion_gpu_layout;
+pub mod native_material_evaluator;
 pub mod nurbs_surface;
 pub mod obb;
 pub mod obb_gpu_layout;
@@ -876,6 +880,10 @@ pub use gpu_layout::{
 };
 pub use heightfield::{Heightfield, HeightfieldBvh, HeightfieldError, HeightfieldHit};
 pub use heightfield_gpu_layout::{GpuHeightfieldBvhBuffers, HEIGHTFIELD_HEADER_WORDS};
+pub use hit_attributes::{
+    RayHitAttributeError, RayHitAttributeRecord, RayHitAttributes, RayHitIdentity,
+    RayHitMaterialSnapshot, INVALID_HIT_ID,
+};
 pub use hyperboloid::{Hyperboloid, HyperboloidBvh, HyperboloidHit};
 pub use hyperboloid_gpu_layout::{GpuHyperboloidBvhBuffers, HYPERBOLOID_WORDS};
 pub use indexed_bilinear_patch_mesh::{
@@ -931,6 +939,22 @@ pub use mesh_voxelize::{triangle_box_overlap, voxelize_surface, VoxelGrid};
 pub use mesh_welding::{weld_vertices, WeldError};
 pub use motion::{MotionInstance, MotionTlas};
 pub use motion_gpu_layout::{GpuMotionTlasBuffers, MOTION_INSTANCE_WORDS};
+pub use native_material_evaluator::{
+    NativeGiMaterialEvaluationError, NativeGiMaterialEvaluationRecord,
+    NativeGiMaterialEvaluatorConfig, NativeGiMaterialEvaluatorConfigError,
+    NATIVE_GI_BINDLESS_MATERIAL_EVALUATOR_BINDING_COUNT, NATIVE_GI_EVALUATIONS_BINDING,
+    NATIVE_GI_EVALUATOR_CONFIG_BINDING, NATIVE_GI_EVALUATOR_STATE_GROUP,
+    NATIVE_GI_EXECUTION_TABLE_BINDING, NATIVE_GI_EXECUTION_TABLE_GROUP,
+    NATIVE_GI_LOBE_SAMPLE_BUDGET_BINDING, NATIVE_GI_MATERIAL_EVALUATION_BYTES,
+    NATIVE_GI_MATERIAL_EVALUATION_WORDS, NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
+    NATIVE_GI_MATERIAL_EVALUATOR_BINDING_COUNT, NATIVE_GI_MATERIAL_EVALUATOR_CONFIG_WORDS,
+    NATIVE_GI_MATERIAL_EVALUATOR_GROUP, NATIVE_GI_MATERIAL_HEADERS_BINDING,
+    NATIVE_GI_MATERIAL_PARAMETERS_BINDING, NATIVE_GI_MATERIAL_TEXTURE_ROWS_BINDING,
+    NATIVE_GI_SAMPLER_HEAP_BINDING, NATIVE_GI_TEXTURE_GENERATIONS_BINDING,
+    NATIVE_GI_TEXTURE_HEAP_BINDING, NATIVE_GI_TRACE_HITS_BINDING, NATIVE_GI_TRACE_HIT_WORDS,
+    NATIVE_GI_VT_ATLAS_BINDING, NATIVE_GI_VT_CONFIG_BINDING,
+    NATIVE_GI_VT_PAGE_TABLE_BINDING, NATIVE_GI_VT_SAMPLER_BINDING,
+};
 pub use nurbs_surface::{NurbsSurface, NurbsSurfaceError};
 pub use obb::{Obb, ObbBvh, ObbHit};
 pub use obb_gpu_layout::{GpuObbBvhBuffers, OBB_WORDS};
