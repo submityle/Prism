@@ -2660,6 +2660,40 @@ output 建立一次 owner，teardown batch 的锁和 Box 只在退出时使用�
 契约；健壮性覆盖取消和设备换代；安全性不新增 unsafe，也不跨设备销毁。整体现存 retired
 资源仍可能随 producer 长期驻留，不能据此签发峰值显存或 P50/P95/P99。
 
+#### 17.7.35 Native 相机投影 receiver 足印（2026-12-03）
+
+既有 GI receiver 仍是主世界提供的世界空间 sample，不将它描述为逐像素 GBuffer 提取。
+`LightingTraceSceneInput` 必须选择 `LightingReceiverFootprints::Explicit` 或 `NativeView`；
+移除旧 `surface_differentials` 字段与 setter。显式 unknown 不会被相机 producer 自动补齐。
+NativeView 在本帧 desired targets 成功 reconcile 后，以精确 camera Entity、真实 camera-local
+GBuffer extent 和已经转换到 render world 的 column-major clip matrix 形成 context。
+未指定 reference camera 时要求唯一相机；同相机多个输出只有矩阵/尺寸相同时才可合并。
+缺失、冲突、过期 frame/device context 均拒绝准备，不能选首个相机或旧 resize target。
+注册 Texture 输出也在 trace 准备后消费真实 trace recorder。
+
+receiver 按 canonical material slot 在已验证 BVH 中做 point query，只访问包含该点的节点。
+实际三角形及插值 vertex normal 经 checked analytic producer 求导：先验证平面/重心/法线，
+再对齐次投影商求 Jacobian，求逆后得到每屏幕像素的 dP，并应用完整 normal normalization
+Jacobian。中间量使用 f64，输出检查 f32 overflow/非零下溢；不猜测投影类型、世界半径或LOD。
+透视、正交、偏轴/剪切均使用同一方程。多个匹配三角形若有不同导数则保留 unknown；
+没有匹配几何、法线不符、视锥外或奇异投影也不伪造已知零值。
+
+缓存持有强 BVH/显式 derivative Arc，阻止同地址原地修改与 ABA；Native key 包括 camera、
+matrix、实际 extent、device generation 和每 receiver 的 stable ID/position/normal/material。
+frame stamp 每次认证但不进入暖帧重建键。albedo/ambient 改动不重查几何，稳定帧复用 Vec
+容量并跳过 BVH query。公开 report 区分 explicit/projected/unknown、首个失败 stable ID/
+原因及累计 query/projection 次数，不用缓存命中计数冒充 GPU 时间。
+
+该增量仅生成既有 receiver 的未扰动 vertex-normal 微分；自动 raster receiver 列表、normal-map
+微分、GI 页需求和完整粗糙/介质多事件仍未关闭。实际默认 App、硬件纹理采样与失效/缓存门禁
+的验收结果单独记录，不将解析数学组件等同于完整全帧验收。
+
+八维取舍：性能采用 BVH 剪枝、每点失效和容量复用，无新 GPU pass/MRT；首次/视图变更有
+host 几何查询成本，未签发帧预算。效果使用真实投影和几何并保守拒绝歧义。易用性要求显式
+producer，Native 自动选择唯一视图。维护性将数学、缓存和调度分离；扩展性由严格 context
+承载实际视图。迭代性移除未发布旧 API。健壮性保留 unknown 和结构化拒绝。安全性无 unsafe，
+只查询已验证 immutable scene，外部资源生命周期沿用既有 graph/completion 所有权。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

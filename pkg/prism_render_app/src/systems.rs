@@ -682,6 +682,65 @@ pub(crate) fn execute_frame<I>(
     let registered_response_wgsl = material_binding.as_ref().map(|(_, owner)| {
         std::sync::Arc::<str>::from(owner.execution().registered_response_wgsl())
     });
+    let lighting_plan_pass = lighting_gpu.pass(&plan.plan);
+    let material_evaluator = material_evaluator.and_then(|evaluator| {
+        lighting_plan_pass.filter(|pass| pass.run_gi).map(|pass| {
+            evaluator
+                .with_scene_lighting(&inputs)
+                .with_lobe_sample_budget(pass.lobe_sample_budget)
+        })
+    });
+    // Resolve only after this frame's complete desired set was reconciled.
+    // Retained targets from a rejected resize are never receiver-view inputs.
+    let receiver_context =
+        inputs
+            .trace_scene
+            .as_ref()
+            .and_then(|input| match &input.receiver_footprints {
+                crate::LightingReceiverFootprints::Explicit(_) => None,
+                crate::LightingReceiverFootprints::NativeView { reference_camera } => {
+                    Some(crate::LightingReceiverContext {
+                        view: resolve_lighting_receiver_view(
+                            *reference_camera,
+                            &desired,
+                            record.frame_index,
+                            runtime.device_generation(),
+                            |key| {
+                                let camera = cameras.get(key.camera)?;
+                                let target = camera_targets.get(runtime, key)?;
+                                Some((camera.surface, target.viewport()))
+                            },
+                        ),
+                        material_indices: &inputs.surface_material_indices,
+                    })
+                }
+            });
+    let trace_device: std::sync::Arc<dyn prism_render_driver::RenderDevice + Send + Sync> =
+        runtime.device_handle();
+    let trace = trace_gpu.prepare_with_material_evaluator(
+        (plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu)
+            .then_some(inputs.trace_scene.as_ref())
+            .flatten(),
+        &inputs.surfaces,
+        record.frame_index,
+        runtime.device_generation(),
+        trace_device,
+        runtime.queue(),
+        lighting_plan_pass
+            .filter(|pass| pass.run_gi)
+            .map(crate::lighting_gpu::LightingGpuPass::gi_candidate_target),
+        material_evaluator,
+        receiver_context,
+    );
+    if plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu
+        && lighting_plan_pass.is_some_and(|pass| pass.run_gi)
+        && trace.is_none()
+    {
+        stats.frames_failed += 1;
+        stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
+        native_frame.failed_with("GPU trace preparation failed");
+        return;
+    }
     // Every registered texture output gets its own graph and receipt. It is
     // intentionally independent from the window presentation path and the
     // legacy default offscreen output.
@@ -773,7 +832,7 @@ pub(crate) fn execute_frame<I>(
             &queues,
             &functions,
             lighting_pass,
-            None,
+            trace.clone(),
             &view_inputs,
             &frame_texture_imports,
             fabric_frame.as_deref(),
@@ -917,41 +976,6 @@ pub(crate) fn execute_frame<I>(
                 // keep this branch explicit for the output receipt path.
             }
         }
-    }
-    let lighting_plan_pass = lighting_gpu.pass(&plan.plan);
-    let material_evaluator = material_evaluator.and_then(|evaluator| {
-        lighting_plan_pass
-            .filter(|pass| pass.run_gi)
-            .map(|pass| {
-                evaluator
-                    .with_scene_lighting(&inputs)
-                    .with_lobe_sample_budget(pass.lobe_sample_budget)
-            })
-    });
-    let trace_device: std::sync::Arc<dyn prism_render_driver::RenderDevice + Send + Sync> =
-        runtime.device_handle();
-    let trace = trace_gpu.prepare_with_material_evaluator(
-        (plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu)
-            .then_some(inputs.trace_scene.as_ref())
-            .flatten(),
-        &inputs.surfaces,
-        record.frame_index,
-        runtime.device_generation(),
-        trace_device,
-        runtime.queue(),
-        lighting_plan_pass
-            .filter(|pass| pass.run_gi)
-            .map(crate::lighting_gpu::LightingGpuPass::gi_candidate_target),
-        material_evaluator,
-    );
-    if plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu
-        && lighting_plan_pass.is_some_and(|pass| pass.run_gi)
-        && trace.is_none()
-    {
-        stats.frames_failed += 1;
-        stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
-        native_frame.failed_with("GPU trace preparation failed");
-        return;
     }
     let submitted_before = stats.frames_submitted;
     let skipped_before = stats.frames_skipped;
@@ -1279,6 +1303,74 @@ pub(crate) fn execute_frame<I>(
     native_frame.observe_completion(runtime.completed_value());
 }
 
+/// Resolve a receiver camera from the successfully reconciled, frame-local
+/// desired set. The lookup must pair a validated queue surface with the actual
+/// target extent from the current runtime, never a cached requested size.
+pub(crate) fn resolve_lighting_receiver_view(
+    reference_camera: Option<prism_ecs::prelude::Entity>,
+    desired: &[crate::surface_view_targets::SurfaceViewTargetKey],
+    frame_index: u64,
+    device_generation: u64,
+    mut target: impl FnMut(
+        crate::surface_view_targets::SurfaceViewTargetKey,
+    ) -> Option<(crate::SurfaceView, crate::RenderViewport)>,
+) -> Result<crate::LightingReceiverView, crate::ReceiverViewRejection> {
+    use crate::ReceiverViewRejection;
+
+    let camera = match reference_camera {
+        Some(camera) => {
+            if !desired.iter().any(|key| key.camera == camera) {
+                return Err(ReceiverViewRejection::MissingCamera(camera));
+            }
+            camera
+        }
+        None => {
+            let camera = desired
+                .first()
+                .ok_or(ReceiverViewRejection::NoEligibleView)?
+                .camera;
+            if desired.iter().any(|key| key.camera != camera) {
+                return Err(ReceiverViewRejection::AmbiguousCameras);
+            }
+            camera
+        }
+    };
+
+    let mut resolved: Option<crate::LightingReceiverView> = None;
+    for &key in desired.iter().filter(|key| key.camera == camera) {
+        let (surface, extent) =
+            target(key).ok_or(ReceiverViewRejection::TargetUnavailable(camera))?;
+        if surface.camera != camera
+            || extent.is_empty()
+            || !surface
+                .clip_from_world
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        {
+            return Err(ReceiverViewRejection::InvalidView);
+        }
+        if extent.width != key.width || extent.height != key.height {
+            return Err(ReceiverViewRejection::TargetUnavailable(camera));
+        }
+        let extent = [extent.width, extent.height];
+        if let Some(previous) = resolved.as_ref() {
+            if previous.clip_from_world != surface.clip_from_world || previous.extent != extent {
+                return Err(ReceiverViewRejection::AmbiguousTargets(camera));
+            }
+        } else {
+            resolved = Some(crate::LightingReceiverView {
+                camera,
+                clip_from_world: surface.clip_from_world,
+                extent,
+                frame_index,
+                device_generation,
+            });
+        }
+    }
+    resolved.ok_or(ReceiverViewRejection::NoEligibleView)
+}
+
 fn camera_target_matches_output(
     target: prism_camera::RenderTarget,
     output: crate::surface_view_targets::SurfaceViewOutput,
@@ -1326,6 +1418,10 @@ fn seal_surface_view_submission_bookkeeping<I>(
         stats.surface_view_error = Some(crate::stats::SurfaceViewExecutionError::Target(error));
     }
 }
+
+#[cfg(test)]
+#[path = "../text/unit/lighting_receiver_view.rs"]
+mod lighting_receiver_view_tests;
 
 #[cfg(test)]
 mod tests {

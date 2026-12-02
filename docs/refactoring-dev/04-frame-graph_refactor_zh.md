@@ -57,6 +57,15 @@ execution、VT、quality 输入；ray/hit/candidate 保持既有 ABI和读写关
 资源保活与 submission 字节不可变性分开验收；完整 completion 退休、多域/31-pass、
 跨设备和帧预算仍开放。实际命令与失败记录见材质核验 §8.51。
 
+## 2026-12-03 Native receiver 视图与 Texture 输出
+
+trace 准备移到注册 Texture 输出的 graph loop 之前，各输出传递 trace recorder clone。
+Native receiver context 仅来自本帧成功 reconcile 的 desired target、精确 camera Entity、
+实际 camera-local extent 和已转换的 clip matrix；被 completion 拒绝的 resize 不能沿用旧
+target 生成本帧足印。唯一相机可自动选择，多相机必须指定 reference，同相机不同尺寸输出
+明确拒绝。该增量没有新增 GPU pass/MRT，也没有自动提取逐像素 receiver。默认 App、注册
+Texture、真实 HDR 增量及 completion resize 的门禁见材质核验 §8.54 / 设计 §17.7.35。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：`prism_render_graph` 的声明/compile/prepare/execute 以及 native RenderApp 的 graph record/submit/completion 和失败关闭语义有当前源码证据；Metal 非空场景 GBuffer 图合同与固定 composite readback 已通过，composite material group 已满足 Metal storage-buffer 限制。`passes_declared > 0` 只说明图被声明，不能替代真实非空 draw 的像素结果。

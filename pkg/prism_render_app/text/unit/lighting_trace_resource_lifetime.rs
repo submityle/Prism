@@ -146,6 +146,7 @@ fn host_recovery_preserves_old_output_and_trace_while_recorder_is_live() {
     let input = crate::LightingTraceSceneInput::new(
         Arc::new(GpuBvhBuffers::from_bvh(&bvh)),
         vec![42],
+        crate::lighting::LightingReceiverFootprints::Explicit(Arc::from([None])),
         1,
         0.001,
         10.0,

@@ -161,13 +161,15 @@ pub use label::{Render, RenderApp, RenderStartup};
 pub use lighting::{
     ExtractedLightingInputs, LightingDirectionalInput, LightingGiCandidateInput,
     LightingMaterialProof, LightingMaterialTraceError, LightingPlanState, LightingPunctualInput,
-    LightingSceneInputs, LightingSurfaceInput, LightingTraceSceneInput, LightingTriangleMaterial,
-    LightingTriangleRadiance,
+    LightingReceiverFootprints, LightingSceneInputs, LightingSurfaceInput, LightingTraceSceneInput,
+    LightingTriangleMaterial, LightingTriangleRadiance,
 };
 pub use lighting_gpu::LightingGpuPrepareError;
 pub use lighting_scene::{LightingLightScene, LightingSceneExtractError, NativeLights};
 pub use lighting_trace_gpu::{
-    LightingTraceState, TracePreparationError, TracePreparationStatus, MAX_HOST_TRACE_RAYS,
+    LightingReceiverContext, LightingReceiverView, LightingTraceState, ReceiverFootprintReport,
+    ReceiverFootprintUnavailable, ReceiverViewRejection, TracePreparationError,
+    TracePreparationStatus, MAX_HOST_TRACE_RAYS,
 };
 #[cfg(feature = "physics")]
 pub use m15_topology_surface::{

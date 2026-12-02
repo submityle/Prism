@@ -1,8 +1,9 @@
 # 材质光线微分与足印传播
 
 当前范围（2026-12-03）：相机/三角形/镜面事件的解析微分已实现；后续已将显式 receiver
-位置/法线导数接入 Native host cosine raygen、真实 BVH trace、材质纹理和 candidate。
-输入未知时保持未知，需要纹理的 hit 拒绝求值。自动 raster/camera receiver 提取、完整
+位置/法线导数接入 Native host cosine raygen、真实 BVH trace、材质纹理和 candidate。现有
+世界空间 receiver 也可由 NativeView 使用真实相机/目标尺寸和匹配三角形自动投影出足印。
+输入未知时保持未知，需要纹理的 hit 拒绝求值。自动逐像素 raster receiver 提取、完整
 多事件传输、GI 页需求与完整帧生命周期仍须独立闭合，不表述为完整 GI 或 L0–L3 完成。
 
 ## 输入与传播
@@ -88,7 +89,7 @@ storage stride；未知输出或错误状态不能只靠一个 valid=false 混�
 
 ## Native GI 显式 receiver 足印接线（2026-12-03）
 
-`LightingTraceSceneInput::with_surface_differentials` 将每个 receiver 的已知/未知导数按
+`LightingReceiverFootprints::Explicit` 将每个 receiver 的已知/未知导数按
 stable-ID 顺序发布；尺寸和有限性在发布/准备阶段验证。默认构造器显式创建 unknown 条目，
 不从 triangle UV、ray PDF 或渲染尺寸猜测一个已知足印。CPU publication 使用 Arc，稳定帧
 借用已有足印数组，保持既有BVH的上传缓存。
@@ -151,3 +152,23 @@ GBuffer/hit或将脚本化输出当作shader执行。Native主帧结果仍是所
 提供合法world tangent，GPU投影规则收敛到现有CPU hit插值契约，未放宽数值门限。最终
 `trace-final-metadata-metal.log`87/0，`native-complete-metal.log`25/0；完整命令、失败和
 剩余边界见材质核验§8.48。独立target归档后清理，`target-clean.log`保留实际回收量。
+
+## NativeView 自动投影既有世界空间 receiver（2026-12-03）
+
+构造 `LightingTraceSceneInput` 必须选择 Explicit 或 NativeView；checked
+`with_receiver_footprints` 可替换 producer，旧字段/setter 已删除。显式 unknown 不由相机
+自动补齐。NativeView 使用本帧成功 reconcile 的精确相机 Entity、真实 GBuffer extent、
+clip matrix 与匹配 BVH 三角形，解析求 position 和未扰动 vertex-normal 的每像素微分。
+camera ambiguity、缺失/过期 context 拒绝准备；几何/法线不符、投影奇异或候选导数冲突
+保持 unknown。extent 是 camera-local 尺寸，不将 viewport offset 当成额外像素尺度。
+
+projection 使用 f64 中间量与 checked f32 输出，不猜测相机种类、世界半径或 LOD。缓存
+持有强 scene Arc，并按 view/extent/camera/device 与 receiver 几何身份失效，暖帧及颜色
+改动不重查 BVH。注册 Texture 输出也提交真实 trace/evaluator/candidate。
+
+实际门禁：投影数学28/0；完整 trace128/0（含16项 cache 与1项自动投影 mip硬件门禁）；
+view6/0、candidate8/0、producer1/0；严格 Metal 默认非空主帧30/0，含4项既有CPU oracle，
+新增4项是真实默认App/GPU。没有提供receiver导数或seed hit/candidate，实际HDR相对自身
+发光基线增加GI；同几何在不同extent下读取红mip0/蓝粗mip。详见材质核验§8.54和设计
+§17.7.35。该结果不代表逐像素receiver提取、normal-map/粗糙/介质多事件、GI页需求、
+完整全帧、独立PT、跨设备或生产性能预算完成。

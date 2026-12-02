@@ -90,6 +90,15 @@ GPU 空洞后的下一有效交点，详见材质核验 §8.49。
 完整层间传输、独立 PT 整图、作者工具、全域 Native 全帧、多后端/adapter 与 P50/P95/P99
 仍未闭合；历史 SceneRhi/Bevy 结果不计为上述目标完成。
 
+### 2026-12-03 既有 receiver 的 Native 相机足印
+
+主世界提供的世界空间 receiver 可显式选择 NativeView，由本帧成功协调的真实相机矩阵、
+GBuffer 尺寸和匹配 BVH 三角形自动生成未扰动 position/vertex-normal 微分；显式 unknown
+保持 unknown。多相机、冲突目标、过期 context 拒绝准备，几何不符或歧义保留 unknown。
+注册 Texture 输出也消费真实 trace。缓存按几何/视图/receiver 身份失效，颜色更新不重查。
+设计见材质 §17.7.35，实际门禁见核验 §8.54；这不是逐像素 raster receiver 提取，后者及
+normal-map/粗糙/介质多事件足印、GI 页需求和其余完整材质目标继续开放。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 本篇的“已完成”只指当前 checkout 中有源码和相匹配的 native Prism 证据；契约、CPU 单测、null backend、Bevy/SceneRhi 历史记录不能升级为 native 全帧完成。

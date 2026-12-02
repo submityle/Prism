@@ -21,7 +21,8 @@ use crate::label::{Render, RenderApp};
 use crate::lighting::{
     evaluate_deterministic_direct, evaluate_deterministic_gi, ExtractedLightingInputs,
     LightingAreaInput, LightingDebugViewState, LightingDirectionalInput, LightingGiCandidateInput,
-    LightingPlanState, LightingPunctualInput, LightingSceneInputs, LightingSurfaceInput,
+    LightingPlanState, LightingPunctualInput, LightingReceiverFootprints, LightingSceneInputs,
+    LightingSurfaceInput,
 };
 use crate::lighting_gpu::{LightingCompositeMaterialBuffers, LightingGpuState};
 use crate::plugin::{save_persisted_pso_cache, PrismRenderPlugin};
@@ -2906,6 +2907,7 @@ fn lighting_candidate_test_trace_scene(surface_count: usize) -> crate::LightingT
     crate::LightingTraceSceneInput::new(
         Arc::new(packed_bvh),
         (0..surface_count).map(|index| index as u64 + 100).collect(),
+        LightingReceiverFootprints::Explicit(vec![None; surface_count].into()),
         1,
         0.001,
         10.0,
@@ -3000,6 +3002,8 @@ fn lighting_candidate_availability_accepts_software_bvh_without_hardware_ray_tra
     );
 }
 
+include!("../text/unit/lighting_receiver_candidate.rs");
+
 #[test]
 fn lighting_candidate_availability_rejects_invalid_trace_without_host_fallback() {
     let caps = lighting_candidate_test_capabilities();
@@ -3016,6 +3020,9 @@ fn lighting_candidate_availability_rejects_invalid_trace_without_host_fallback()
     let mut scene = valid.clone();
     scene.surface_ids.pop();
     invalid.push(("surface ID count", scene));
+    let mut scene = valid.clone();
+    scene.receiver_footprints = LightingReceiverFootprints::Explicit(Arc::from([None]));
+    invalid.push(("explicit receiver footprint count", scene));
     let mut scene = valid.clone();
     scene.surface_ids[1] = scene.surface_ids[0];
     invalid.push(("duplicate surface ID", scene));
@@ -5644,6 +5651,7 @@ fn frame_graph_records_optional_trace_between_scene_and_gi() {
     extracted.trace_scene = Some(LightingTraceSceneInput::new(
         packed_bvh,
         vec![1],
+        LightingReceiverFootprints::Explicit(Arc::from([None])),
         1,
         0.001,
         10.0,
@@ -5867,6 +5875,7 @@ fn physical_gpu_offscreen_host_graph_traces_builds_gi_and_composites() {
     let trace_scene = LightingTraceSceneInput::new(
         bvh.clone(),
         vec![SURFACE_ID],
+        LightingReceiverFootprints::Explicit(Arc::from([None])),
         1,
         0.001,
         10.0,

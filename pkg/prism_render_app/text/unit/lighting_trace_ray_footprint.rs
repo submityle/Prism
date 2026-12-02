@@ -1,3 +1,4 @@
+use crate::lighting::LightingReceiverFootprints;
 use super::*;
 
 fn with_footprint(ray: TraceRay, zero: bool) -> TraceRay {
@@ -35,6 +36,7 @@ fn host_footprint_input(scene: &PackedTraceScene) -> crate::LightingTraceSceneIn
     crate::LightingTraceSceneInput::new(
         Arc::new(bvh),
         vec![101],
+        LightingReceiverFootprints::Explicit(Arc::from([None])),
         32,
         0.001,
         20.0,
@@ -48,25 +50,73 @@ fn host_differential_publication_rejects_misalignment_and_nonfinite_input() {
     let scene = footprint_scene();
     let input = host_footprint_input(&scene);
     assert!(matches!(
-        input.clone().with_surface_differentials(Arc::from([])),
+        input
+            .clone()
+            .with_receiver_footprints(LightingReceiverFootprints::Explicit(Arc::from([]))),
         Err(TracePreparationError::SurfaceDifferentialCountMismatch {
             surfaces: 1,
             differentials: 0
         })
     ));
-    let bad = prism_render_architecture::lighting::raygen::SurfaceRayGenDifferential {
-        position_derivatives: [[f32::NAN; 3]; 2],
+    assert!(matches!(
+        input.clone().with_receiver_footprints(
+            LightingReceiverFootprints::Explicit(Arc::from([None, None]))
+        ),
+        Err(TracePreparationError::SurfaceDifferentialCountMismatch {
+            surfaces: 1,
+            differentials: 2
+        })
+    ));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for normal in [false, true] {
+            for axis in 0..2 {
+                for component in 0..3 {
+                    let mut differential =
+                        prism_render_architecture::lighting::raygen::SurfaceRayGenDifferential {
+                            position_derivatives: [[0.0; 3]; 2],
+                            normal_derivatives: [[0.0; 3]; 2],
+                        };
+                    if normal {
+                        differential.normal_derivatives[axis][component] = bad;
+                    } else {
+                        differential.position_derivatives[axis][component] = bad;
+                    }
+                    assert!(matches!(
+                        input.clone().with_receiver_footprints(
+                            LightingReceiverFootprints::Explicit(Arc::from([Some(differential)]))
+                        ),
+                        Err(TracePreparationError::RayGeneration(
+                            prism_render_architecture::lighting::raygen::RayGenError::NonFiniteDifferential
+                        ))
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        input.receiver_footprints,
+        LightingReceiverFootprints::Explicit(Arc::from([None]))
+    );
+}
+
+#[test]
+fn host_receiver_footprint_publication_preserves_known_zero_and_unknown() {
+    let input = host_footprint_input(&footprint_scene());
+    let zero = prism_render_architecture::lighting::raygen::SurfaceRayGenDifferential {
+        position_derivatives: [[0.0; 3]; 2],
         normal_derivatives: [[0.0; 3]; 2],
     };
-    assert!(matches!(
-        input
-            .clone()
-            .with_surface_differentials(Arc::from([Some(bad)])),
-        Err(TracePreparationError::RayGeneration(
-            prism_render_architecture::lighting::raygen::RayGenError::NonFiniteDifferential
-        ))
-    ));
-    assert_eq!(input.surface_differentials.as_ref(), &[None]);
+    let producer = LightingReceiverFootprints::Explicit(Arc::from([Some(zero)]));
+    let changed = input
+        .clone()
+        .with_receiver_footprints(producer.clone())
+        .unwrap();
+    assert_eq!(changed.receiver_footprints, producer);
+    assert_ne!(changed.receiver_footprints, input.receiver_footprints);
+    let unknown = changed
+        .with_receiver_footprints(input.receiver_footprints.clone())
+        .unwrap();
+    assert_eq!(unknown.receiver_footprints, input.receiver_footprints);
 }
 
 #[test]
@@ -82,7 +132,9 @@ fn hardware_host_raygen_publication_reaches_trace_footprints_and_reuses_capacity
         normal_derivatives: [[0.0; 3]; 2],
     };
     let input = host_footprint_input(&scene)
-        .with_surface_differentials(Arc::from([Some(differential)]))
+        .with_receiver_footprints(LightingReceiverFootprints::Explicit(Arc::from([Some(
+            differential,
+        )])))
         .unwrap();
     let surfaces = [crate::LightingSurfaceInput {
         normal: [0.0, 0.0, -1.0],
@@ -903,7 +955,7 @@ fn hardware_trace_rejects_reserved_and_unknown_ray_payload_pollution_packed_and_
         // clear a prior footprint, not accidentally pass on zero-filled memory.
         let clean = run_footprint_graph(device.as_ref(), &queue, recorder.clone());
         assert_gpu_footprints(&scene, &rays, &clean);
-        let ray_buffer = trace.rays.unwrap().id;
+        let ray_buffer = trace.upload.rays.unwrap().id;
         assert_eq!(ray_buffer, recorder.rays.id);
         for (index, (_, word, value)) in mutations.iter().enumerate() {
             queue.write_buffer(

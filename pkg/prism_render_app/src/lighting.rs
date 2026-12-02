@@ -1,13 +1,14 @@
 //! Render-world ownership of the unified lighting plan.
 
 use bytemuck::{Pod, Zeroable};
-use prism_ecs::prelude::{Res, ResMut, Resource};
+use prism_ecs::prelude::{Entity, Res, ResMut, Resource};
 use prism_ecs::world::World;
 use prism_render_architecture::abi::GenerationalHandle;
 use prism_render_architecture::lighting::contract::{
     BudgetCompiler, ChangeFields, ChangeJournal, GiCandidateAvailability, GiCandidateRejection,
     LightingPlan, PlanCaps, RecipeExecution, RecipeId, RejectionExplanation, SceneStats, Tier,
 };
+use prism_render_architecture::lighting::raygen::SurfaceRayGenDifferential;
 use prism_render_architecture::lighting::{DebugMeta, DebugView, LightScene};
 use prism_render_architecture::ray_scene::GpuBvhBuffers;
 use prism_render_driver::RenderDevice;
@@ -595,6 +596,25 @@ pub enum LightingMaterialTraceError {
     Trace(crate::lighting_trace_gpu::TracePreparationError),
 }
 
+/// Producer of receiver position/normal derivatives for software-BVH GI rays.
+///
+/// Extraction retains this publication or view-selection request; Native view
+/// derivatives are resolved by the render-world producer for the current frame.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LightingReceiverFootprints {
+    /// Immutable known/unknown derivatives in continuous sample coordinates,
+    /// aligned one-to-one with the trace scene's stable surface-ID ordering.
+    /// `None` means unknown; `Some` with zero derivatives is a known point
+    /// footprint and is not interchangeable with unknown data.
+    Explicit(Arc<[Option<SurfaceRayGenDifferential>]>),
+    /// Derive pixel footprints from a Native view and receiver geometry.
+    NativeView {
+        /// Exact camera entity to use. `None` requests selection by the Native
+        /// view producer rather than supplying an explicit derivative array.
+        reference_camera: Option<Entity>,
+    },
+}
+
 /// Optional host-owned packed scene used by the software-BVH GI trace pass.
 /// Surface IDs are stable identities aligned one-to-one with `surfaces` in
 /// [`LightingSceneInputs`]; malformed alignment is rejected by host preparation.
@@ -604,10 +624,8 @@ pub struct LightingTraceSceneInput {
     pub bvh: Arc<GpuBvhBuffers>,
     /// Stable identities for the current lighting surfaces, in matching order.
     pub surface_ids: Vec<u64>,
-    /// Position/normal derivatives in each receiver's continuous sample axes.
-    /// Every receiver has an explicit known or unknown footprint in matching
-    /// stable-ID order. Extraction retains this immutable publication.
-    pub surface_differentials: Arc<[Option<prism_render_architecture::lighting::raygen::SurfaceRayGenDifferential>]>,
+    /// Required producer of receiver footprints, retained during extraction.
+    pub receiver_footprints: LightingReceiverFootprints,
     /// Deterministic cosine rays generated for each surface each frame.
     pub rays_per_surface: u32,
     /// Positive minimum trace distance used for self-intersection rejection.
@@ -639,34 +657,47 @@ struct PackedRadianceCache {
 }
 
 impl LightingTraceSceneInput {
-    /// Pairs known/unknown receiver derivatives with the exact surface-ID
-    /// ordering. Invalid values fail before this immutable publication replaces
-    /// the caller's current input; no ray batch or upload is produced here.
-    pub fn with_surface_differentials(
+    /// Replaces the receiver-footprint producer after checking explicit array
+    /// alignment and finite position/normal derivatives. Native view requests
+    /// have no derivative array; camera resolution belongs to their producer.
+    /// No ray batch, view lookup or upload is performed here.
+    pub fn with_receiver_footprints(
         mut self,
-        differentials: Arc<[Option<prism_render_architecture::lighting::raygen::SurfaceRayGenDifferential>]>,
+        receiver_footprints: LightingReceiverFootprints,
     ) -> Result<Self, crate::lighting_trace_gpu::TracePreparationError> {
         use crate::lighting_trace_gpu::TracePreparationError;
-        if differentials.len() != self.surface_ids.len() {
-            return Err(TracePreparationError::SurfaceDifferentialCountMismatch {
-                surfaces: self.surface_ids.len(), differentials: differentials.len(),
-            });
+        if let LightingReceiverFootprints::Explicit(differentials) = &receiver_footprints {
+            if differentials.len() != self.surface_ids.len() {
+                return Err(TracePreparationError::SurfaceDifferentialCountMismatch {
+                    surfaces: self.surface_ids.len(),
+                    differentials: differentials.len(),
+                });
+            }
+            if differentials.iter().flatten().any(|d| {
+                d.position_derivatives
+                    .iter()
+                    .chain(d.normal_derivatives.iter())
+                    .flatten()
+                    .any(|v| !v.is_finite())
+            }) {
+                return Err(TracePreparationError::RayGeneration(
+                    prism_render_architecture::lighting::raygen::RayGenError::NonFiniteDifferential,
+                ));
+            }
         }
-        if differentials.iter().flatten().any(|d| d.position_derivatives.iter()
-            .chain(d.normal_derivatives.iter()).flatten().any(|v| !v.is_finite())) {
-            return Err(TracePreparationError::RayGeneration(
-                prism_render_architecture::lighting::raygen::RayGenError::NonFiniteDifferential,
-            ));
-        }
-        self.surface_differentials = differentials;
+        self.receiver_footprints = receiver_footprints;
         Ok(self)
     }
 
     /// Creates an immutable trace snapshot and its revision-scoped upload cache.
+    /// The caller must choose a footprint producer. As with the other scene
+    /// fields, preparation validates this input; use
+    /// [`Self::with_receiver_footprints`] for checked producer replacement.
     #[must_use]
     pub fn new(
         bvh: Arc<GpuBvhBuffers>,
         surface_ids: Vec<u64>,
+        receiver_footprints: LightingReceiverFootprints,
         rays_per_surface: u32,
         ray_epsilon: f32,
         ray_tmax: f32,
@@ -675,8 +706,8 @@ impl LightingTraceSceneInput {
     ) -> Self {
         Self {
             bvh,
-            surface_differentials: vec![None; surface_ids.len()].into(),
             surface_ids,
+            receiver_footprints,
             rays_per_surface,
             ray_epsilon,
             ray_tmax,
@@ -800,9 +831,12 @@ impl LightingTraceSceneInput {
             });
         }
 
+        let receiver_footprints =
+            LightingReceiverFootprints::Explicit(vec![None; surface_ids.len()].into());
         let mut input = Self::new(
             bvh,
             surface_ids,
+            receiver_footprints,
             rays_per_surface,
             ray_epsilon,
             ray_tmax,
@@ -1062,7 +1096,11 @@ impl ExtractedLightingInputs {
         }
         if let Some(trace) = self.trace_scene.as_ref() {
             if trace.surface_ids.len() != self.surfaces.len()
-                || trace.surface_differentials.len() != self.surfaces.len()
+                || matches!(
+                    &trace.receiver_footprints,
+                    LightingReceiverFootprints::Explicit(differentials)
+                        if differentials.len() != self.surfaces.len()
+                )
                 || trace.rays_per_surface == 0
                 || trace.rays_per_surface as usize > GI_CANDIDATES_PER_SURFACE
                 || !trace.ray_epsilon.is_finite()
@@ -1932,6 +1970,8 @@ mod radiance_tests {
         )
     }
 
+    include!("../text/unit/lighting_receiver_producer.rs");
+
     #[test]
     fn authoritative_unlit_materials_feed_trace_and_candidate_radiance() {
         let (tables, binding) = execution_fixture(ProgramRef::Builtin(BuiltinProgram::Unlit));
@@ -2019,6 +2059,10 @@ mod radiance_tests {
         let expected_73 =
             evaluate_unlit_response(surface_sample_from_parameters(&material_73.surface));
         assert_eq!(input.radiance_revision, 41);
+        assert_eq!(
+            input.receiver_footprints,
+            LightingReceiverFootprints::Explicit(Arc::from([None, None]))
+        );
         assert_eq!(input.outgoing_radiance[0].rgb, expected_11);
         assert_eq!(input.outgoing_radiance[1].rgb, expected_73);
         assert_eq!(
@@ -2265,6 +2309,7 @@ mod radiance_tests {
         let input = LightingTraceSceneInput::new(
             Arc::clone(&bvh),
             vec![1],
+            LightingReceiverFootprints::Explicit(Arc::from([None])),
             1,
             0.001,
             10.0,
@@ -2329,6 +2374,7 @@ mod radiance_tests {
         let duplicate = LightingTraceSceneInput::new(
             Arc::clone(&bvh),
             vec![1],
+            LightingReceiverFootprints::Explicit(Arc::from([None])),
             1,
             0.001,
             10.0,
@@ -2351,6 +2397,7 @@ mod radiance_tests {
         let mismatch = LightingTraceSceneInput::new(
             bvh,
             vec![1],
+            LightingReceiverFootprints::Explicit(Arc::from([None])),
             1,
             0.001,
             10.0,

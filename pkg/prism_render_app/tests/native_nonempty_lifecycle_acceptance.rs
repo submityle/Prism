@@ -1750,3 +1750,6 @@ mod material_coverage {
     use super::*;
     include!("support/native_material_coverage.rs");
 }
+
+#[path = "../text/integration/native_receiver_projection.rs"]
+mod native_receiver_projection;

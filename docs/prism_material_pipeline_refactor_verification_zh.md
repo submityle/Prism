@@ -3057,3 +3057,61 @@ frame 宽筛选失败仍是 `frame_admission_rejects_missing_stale_and_invalid_f
 未确认完成时仍遵守 runtime 保留 pin 的策略。任意提交前再次 prepare 的 COW、完整
 scene/state immutable snapshot、中途 completion retirement、分数覆盖估计器和完整
 L0–L3 继续开放，不能把本节生命周期验证写成全部材质重构完成。
+
+## 8.54 2026-12-03 既有 receiver 的 Native 相机足印与真实 GI 输出
+
+设计 §17.7.35 实现了既有 authored 世界空间 receiver 的 camera-projected footprint。
+它不是逐像素 GBuffer receiver extractor。构造 trace scene 必须选择 Explicit 或 NativeView，
+旧字段/setter 已删除；显式 unknown 不从相机补齐。真实 reconciled camera-local extent、
+column-major clip matrix、精确 camera Entity 和 frame/device stamp 由默认系统提供。
+checked projection 使用实际匹配三角形及插值 vertex normal，歧义与不可证明的几何保持
+unknown；context 缺失/过期/冲突则拒绝准备。注册 Texture 输出不再传入空 trace。
+
+独立 target `/private/tmp/prism-receiver-projection-target.nchV576P`，证据目录
+`/private/tmp/prism-receiver-projection-evidence.3NvHxKbK`。offline、incremental0、jobs2、
+test debug0，app test opt-level1/codegen-units1；硬件门禁在沙盒外以
+`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单测试线程运行。投影数学独立提交为
+`437f01cec9`。验收来自含并行 trace submission snapshot 改动的共享 dirty 树，不是干净
+HEAD、全 workspace 或完整 L0–L3 验收。
+
+| 范围 | 实际结果及边界 |
+|---|---|
+| architecture `receiver_projection` | **28 passed / 0 failed / 0 ignored**；真实 crate 内的 f64 双步长投影/重追踪 oracle，覆盖透视、正交、偏轴/剪切、尺度、插值法线归一化和非法/不可表示输入 |
+| app lib production check | `cargo check --offline -p prism_render_app --lib` 通过；保留现有非本轮 warnings，不声明 Clippy 零告警 |
+| 完整 `lighting_trace_gpu`，严格 Metal | **128 passed / 0 failed / 0 ignored**；含 CPU/Null 和硬件，969项筛选外不计通过 |
+| 上述 receiver cache 子集 | **16 passed**，已包含在128中；覆盖 point-query 剪枝、相交/共享边歧义、显式 unknown、context、每点/视图失效、Arc 保留和暖帧容量复用，不重复相加 |
+| 上述 automatic receiver mip 硬件门禁 | **1 passed**，已包含在128中；两种真实视图尺寸经 host cosine raygen、真实求交、gradient sampler 分别选择红 mip0/蓝粗 mip |
+| Native view resolver | **6/0**；包含真实 target-local 尺寸、viewport offset、非整数 scale 的 ceil、精确 camera generation、冲突/缺 target 与非法矩阵 |
+| candidate availability | **8/0**；包含两个 producer declaration 的准入及显式数组长度拒绝 |
+| producer ownership/API | **1/0**；显式 Arc 与 Native camera 请求在构造/切换时精确保留 |
+| 完整 `native_nonempty_lifecycle_acceptance`，严格 Metal | **30 passed / 0 failed / 0 ignored / 0 filtered out**；含4项既有 CPU oracle，不全部计作硬件用例；新增4项为真实默认 App/GPU |
+
+新增默认 App 门禁从真实 MaterialArtifact/mesh/camera/registry snapshot 构造有属性 BVH。
+没有传入 receiver 导数、命中或 GPU candidate。真实软件 BVH trace/evaluator/candidate
+使 HDR 相比同输出 emission-only baseline 增加间接光；queue/frame/plan 也检查实际
+SoftwareBvhGpu 和生产提交。第二项验证 missing camera、多相机、无相机的失败关闭和
+显式 reference 恢复。第三项延迟 Prism completion proof，resize 必须拒绝且不重查旧 target，
+释放后才换 target/重算并回收旧资源。第四项路由到实际注册 Texture 输出：检查独立 receipt、
+真实 camera-local GBuffer、三条新增 compute pipeline 和该输出自己的 HDR 间接光增量。
+
+暖帧测试保持 Vec 地址/容量、geometry query 和 triangle projection 计数不变；albedo/ambient
+改动不重算。position/normal/material/stable ID、camera generation、matrix、extent、device
+generation 或 BVH Arc 更换均触发对应失效。缓存保留 strong owner，`Arc::get_mut` 不能修改
+已缓存场景。该证据证明缓存行为，不是实际 GPU 毫秒、显存峰值或 P50/P95/P99 签发。
+
+日志：`check.log`、`projection-math.log`、`build-complete.log`、`build-native-frozen.log`、
+`trace-complete-metal.log`、`view-tests.log`、`candidate-tests.log`、`producer-tests.log`、
+`native-complete-metal.log` 与 `native-frozen-complete-metal.log`；原始单项 GPU 日志也保留。
+首轮 `build.log` 在并行 worker 尚未落盘完整 test 文件时失败；`build-final.log` 记录旧构造
+调用漏 producer、readback 使用过窄 trait 类型以及并行 snapshot test 将 validate 的 unit
+返回值当作 record。均修正为真实 API 并重新编译，没有删除数值/可见性断言或放宽门限。
+
+自动逐像素 raster receiver、完整 normal-map/粗糙/介质事件微分、GI 专用页需求、所有外部
+producer 的 submission immutability/completion retirement、完整材质/semantic/响应矩阵、
+分数覆盖/阴影/透明/介质和完整层间传输、独立 PT 整图、作者工具、多域全帧、第二 backend/
+adapter 和生产性能预算继续开放。本节不以已有世界空间 sample 的投影替代这些目标。
+
+六份关键 host/cache/fixture 源码的 SHA-256 在最终验收前后相同，原始摘要和冻结后摘要均
+保留。专用 target 已用 `cargo clean --target-dir` 清理，`target-clean.log` 记录移除2677文件、
+**1.5GiB**；目录不存在已复核。日志、原始失败与选取共享文件变更的 patch 保留，未清理
+其他开发任务的 target 或改动。

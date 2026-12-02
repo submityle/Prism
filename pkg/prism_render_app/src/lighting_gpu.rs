@@ -7698,7 +7698,8 @@ fn acknowledge_pending_light_uploads(
 mod prepare_tests {
     use super::*;
     use crate::lighting::{
-        LightingSurfaceInput, LightingTraceSceneInput, LightingTriangleRadiance,
+        LightingReceiverFootprints, LightingSurfaceInput, LightingTraceSceneInput,
+        LightingTriangleRadiance,
     };
     use prism_render_architecture::lighting::contract::{FrameResourceBudget, Tier};
     use prism_render_architecture::ray_scene::{Bvh, GpuBvhBuffers, Triangle};
@@ -7852,6 +7853,7 @@ mod prepare_tests {
             (0..surface_count)
                 .map(|index| (1_u64 << 40) + index as u64)
                 .collect(),
+            LightingReceiverFootprints::Explicit(vec![None; surface_count].into()),
             rays_per_surface,
             0.001,
             10.0,

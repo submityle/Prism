@@ -37,6 +37,12 @@ pub use covered_reference::{trace_covered_reference, CoveredTraceHit, TraceMater
 mod scene_layout;
 use scene_layout::PackedSceneLayout;
 mod ray_footprint;
+mod receiver_footprint;
+use receiver_footprint::ReceiverFootprintCache;
+pub use receiver_footprint::{
+    LightingReceiverContext, LightingReceiverView, ReceiverFootprintReport,
+    ReceiverFootprintUnavailable, ReceiverViewRejection,
+};
 mod resource_lifetime;
 use resource_lifetime::TraceResourceLifetime;
 
@@ -860,6 +866,15 @@ pub enum TracePreparationError {
         /// Number of known/unknown differential entries.
         differentials: usize,
     },
+    /// Automatic receiver projection has no unambiguous current native view.
+    ReceiverView(ReceiverViewRejection),
+    /// Canonical material slots must align with the receiver batch.
+    SurfaceMaterialCountMismatch {
+        /// Number of receiver samples.
+        surfaces: usize,
+        /// Number of canonical material slots.
+        materials: usize,
+    },
     /// Per-surface samples are zero or exceed the bounded frame capacity.
     RayCapacity,
     /// Two surfaces claim the same stable identity.
@@ -934,6 +949,7 @@ pub struct LightingTraceState {
     surface_id_scratch: Vec<u64>,
     ray_scratch: Vec<TraceRay>,
     raygen_scratch: Vec<GiRay>,
+    receiver_footprints: ReceiverFootprintCache,
     material_proof_scratch: Vec<LightingMaterialProof>,
     material_proof_identity: Option<(usize, usize, usize, u64)>,
 }
@@ -945,6 +961,11 @@ impl Default for TracePreparationStatus {
 }
 
 impl LightingTraceState {
+    /// Receiver footprint availability and cumulative geometric query counters.
+    pub fn receiver_footprint_report(&self) -> ReceiverFootprintReport {
+        self.receiver_footprints.report()
+    }
+
     /// Latest trace preparation status, suitable for diagnostics and tests.
     pub const fn status(&self) -> TracePreparationStatus {
         self.status
@@ -970,6 +991,7 @@ impl LightingTraceState {
             queue,
             candidate_target,
             None,
+            None,
         )
     }
 
@@ -986,6 +1008,7 @@ impl LightingTraceState {
         queue: &dyn RenderQueue,
         candidate_target: Option<LightingGiCandidateTarget>,
         material_evaluator: Option<NativeGiMaterialEvaluatorInput<'_>>,
+        receiver_context: Option<LightingReceiverContext<'_>>,
     ) -> Option<TraceGraphRecorder> {
         // A device-generation change invalidates every trace/candidate object,
         // even when this frame has no trace input.  Do this before the early
@@ -994,6 +1017,7 @@ impl LightingTraceState {
         if self.generation != Some(device_generation) {
             self.gpu = None;
             self.output = None;
+            self.receiver_footprints = ReceiverFootprintCache::default();
             self.generation = Some(device_generation);
         }
         let Some(input) = input else {
@@ -1144,13 +1168,14 @@ impl LightingTraceState {
                 return None;
             }
         }
-        if input.surface_differentials.len() != surfaces.len() {
-            self.status = TracePreparationStatus::Failed(
-                TracePreparationError::SurfaceDifferentialCountMismatch {
-                    surfaces: surfaces.len(),
-                    differentials: input.surface_differentials.len(),
-                },
-            );
+        if let Err(error) = self.receiver_footprints.prepare(
+            input,
+            surfaces,
+            frame_index,
+            device_generation,
+            receiver_context,
+        ) {
+            self.status = TracePreparationStatus::Failed(error);
             return None;
         }
         for (surface_index, (surface, &stable_id)) in
@@ -1158,7 +1183,7 @@ impl LightingTraceState {
         {
             if let Err(error) = append_surface_gi_rays(
                 SurfaceRayGenInput {
-                    differentials: input.surface_differentials[surface_index],
+                    differentials: self.receiver_footprints.get(surface_index),
                     position: prism_math::Vec3::new(
                         surface.position[0],
                         surface.position[1],
@@ -4301,6 +4326,9 @@ mod tests {
     mod ray_footprint_tests {
         include!("../text/unit/lighting_trace_ray_footprint.rs");
     }
+    mod receiver_gpu_tests {
+        include!("../text/unit/lighting_receiver_gpu.rs");
+    }
     use prism_render_architecture::ray_scene::{Bvh, BvhBuildConfig, Triangle};
     use prism_render_driver::{BufferDescriptor, BufferState, BufferUsages, Instance as _};
     use prism_render_driver_wgpu::{require_hardware_gpu, HardwareDeviceError, WgpuInstance};
@@ -5443,6 +5471,14 @@ mod tests {
         derivatives: Option<[[f32; 3]; 2]>,
         expected: Option<[f32; 3]>,
     ) {
+        run_material_footprint_texture_probe_extended(derivatives, expected, None);
+    }
+
+    fn run_material_footprint_texture_probe_extended(
+        derivatives: Option<[[f32; 3]; 2]>,
+        expected: Option<[f32; 3]>,
+        automatic_extent: Option<[u32; 2]>,
+    ) {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
             Err(HardwareDeviceError::NoAdapter) => {
@@ -5531,19 +5567,37 @@ mod tests {
             None
         };
 
-        let bvh = Bvh::build(&[Triangle::new(
+        let mut geometry = vec![Triangle::new(
             [-1.0, -1.0, -1.0],
             [1.0, -1.0, -1.0],
             [0.0, 1.0, -1.0],
             19,
-        )]);
+        )];
+        if automatic_extent.is_some() {
+            geometry.push(Triangle::new(
+                [-1.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                20,
+            ));
+        }
+        let bvh = Bvh::build(&geometry);
         let packed = GpuBvhBuffers::from_bvh(&bvh)
-            .with_hit_attributes(vec![RayHitAttributeRecord::new(
-                prism_render_architecture::ray_scene::RayHitIdentity::new(1, 19, 7)
-                    .with_material_proof(0, 11, 23, [0, 0, 0, 0, 0]),
-                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-                [[0.0, 0.0, 1.0]; 3],
-            )])
+            .with_hit_attributes(
+                bvh.primitives()
+                    .iter()
+                    .map(|triangle| {
+                        RayHitAttributeRecord::new(
+                            prism_render_architecture::ray_scene::RayHitIdentity::new(
+                                1, triangle.primitive, 7,
+                            )
+                            .with_material_proof(0, 11, 23, [0, 0, 0, 0, 0]),
+                            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                            [[0.0, 0.0, if triangle.primitive == 20 { -1.0 } else { 1.0 }]; 3],
+                        )
+                    })
+                    .collect(),
+            )
             .expect("evaluator fixture attributes match the triangle");
         let scene = PackedTraceScene::from(&packed);
         let rays = [TraceRay {
@@ -5755,13 +5809,27 @@ mod tests {
         .with_direct_textures(direct_texture_owner)
         .with_lobe_sample_budget(lobe_sample_budget);
 
-        let hits = device.create_buffer(&BufferDescriptor::new(
-            HIT_WORDS as u64 * 4,
-            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-        ));
-        let mut pass = LightingTraceGpu::new(trace_device);
-        let recorder = pass
-            .prepare_graph_with_material_evaluator(
+        let mut state = LightingTraceState::default();
+        let mut manual_pass = None;
+        let mut manual_hits = None;
+        let recorder = if let Some(extent) = automatic_extent {
+            assert!(derivatives.is_none(), "automatic probe supplies no footprint");
+            receiver_gpu_tests::prepare_automatic_probe(
+                &mut state,
+                extent,
+                &scene,
+                trace_device,
+                &queue,
+                evaluator,
+            )
+        } else {
+            let hits = device.create_buffer(&BufferDescriptor::new(
+                HIT_WORDS as u64 * 4,
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            ));
+            manual_hits = Some(hits);
+            let pass = manual_pass.insert(LightingTraceGpu::new(trace_device));
+            pass.prepare_graph_with_material_evaluator(
                 &queue,
                 &BorrowedPackedTraceScene::from(&scene),
                 &rays,
@@ -5770,7 +5838,8 @@ mod tests {
                 None,
                 Some(evaluator),
             )
-            .expect("valid evaluator fixture is admitted");
+            .expect("valid evaluator fixture is admitted")
+        };
         let evaluation_output = recorder
             .material_evaluations
             .expect("evaluator output is present");
@@ -5809,7 +5878,12 @@ mod tests {
             recorder.rays.id,
             recorder.rays.size_bytes,
         );
-        let hit_buffer = import(&mut graph, "evaluator-hits", hits, HIT_WORDS as u64 * 4);
+        let hit_buffer = import(
+            &mut graph,
+            "evaluator-hits",
+            recorder.hits.id,
+            recorder.hits.size_bytes,
+        );
         let header_buffer = import(
             &mut graph,
             "evaluator-headers",
@@ -5906,6 +5980,9 @@ mod tests {
             )
             .expect("evaluator pass fits evaluator graph");
         let recorded = graph.execute(device.as_ref(), &queue).unwrap();
+        if let Some(extent) = automatic_extent {
+            receiver_gpu_tests::assert_automatic_gpu_hit(&state, extent, &scene, &queue, &recorder);
+        }
         let bytes = queue
             .read_buffer(
                 evaluation_output.id,
@@ -5936,8 +6013,11 @@ mod tests {
         }
         recorded.release(device.as_ref());
         drop(recorder);
-        drop(pass);
-        device.destroy_buffer(hits);
+        drop(state);
+        drop(manual_pass);
+        if let Some(hits) = manual_hits {
+            device.destroy_buffer(hits);
+        }
         for buffer in [
             headers,
             parameters,
@@ -7377,6 +7457,7 @@ mod tests {
         let input = crate::LightingTraceSceneInput::new(
             Arc::new(GpuBvhBuffers::from_bvh(&bvh)),
             vec![42],
+            crate::LightingReceiverFootprints::Explicit(Arc::from([None])),
             2,
             0.001,
             10.0,
@@ -7391,6 +7472,7 @@ mod tests {
         let bad_radiance = crate::LightingTraceSceneInput::new(
             Arc::clone(&input.bvh),
             input.surface_ids.clone(),
+            input.receiver_footprints.clone(),
             input.rays_per_surface,
             input.ray_epsilon,
             input.ray_tmax,
@@ -7449,6 +7531,7 @@ mod tests {
         let duplicate_ids = crate::LightingTraceSceneInput::new(
             Arc::clone(&input.bvh),
             vec![42, 42],
+            crate::LightingReceiverFootprints::Explicit(Arc::from([None, None])),
             input.rays_per_surface,
             input.ray_epsilon,
             input.ray_tmax,
@@ -7499,6 +7582,7 @@ mod tests {
             crate::LightingTraceSceneInput::new(
                 Arc::new(GpuBvhBuffers::from_bvh(&bvh)),
                 vec![42],
+                crate::LightingReceiverFootprints::Explicit(Arc::from([None])),
                 1,
                 0.001,
                 10.0,
@@ -7609,6 +7693,7 @@ mod tests {
         let input = crate::LightingTraceSceneInput::new(
             Arc::new(GpuBvhBuffers::from_bvh(&bvh)),
             vec![42],
+            crate::LightingReceiverFootprints::Explicit(Arc::from([None])),
             1,
             0.001,
             10.0,

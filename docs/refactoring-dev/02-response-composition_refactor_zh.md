@@ -53,6 +53,12 @@ coverage 证明为空洞时继续寻找交点，无效材质仍阻挡；选中�
 完整多事件足印、area/IBL、透明/阴影/介质、完整响应/层栈组合、
 独立 PT 整图、作者工具、跨设备和性能预算仍开放。
 
+既有世界空间 receiver 新增 NativeView producer，以真实 reconciled view/extent 与匹配
+三角形的解析 Jacobian 自动生成 GI raygen 足印。显式 unknown 不自动补齐，歧义几何保持
+unknown；注册 Texture 输出现在消费 trace/evaluator/candidate。实际默认 App 与真实 mip
+验收见材质核验 §8.54，设计见 §17.7.35。逐像素 raster receiver、normal-map/完整多事件
+足印与 GI 页需求仍未完成，不能把现有 authored sample 的投影等同于完整 raster GI。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native response/composition 的 `ShadingPlan`、MaskBlend identity、output contract、lobe-budget ABI 和 composite pipeline 有源码/契约证据；非空场景 GBuffer 及 GBuffer → composite Metal readback 已通过。2026-11-12 严格 Metal 复验了固定单材质 `Unlit` 和 `Lit` 原生垂直切片：真实 mesh/material 经 identity、GBuffer、对应 response、composite 写入 HDR，其中 Lit 与 CPU lighting oracle 对拍；同日 lifecycle 用例确认 execution-table 冷启动和 resize completion admission fail-closed。composite group-2 绑定同代 canonical headers/parameters、texture rows、VT page/config 与 atlas/sampler，Surface encode 解析的纹理/VT 结果通过 GBuffer material planes 进入 composite，并受 Metal storage-buffer 限制约束。
