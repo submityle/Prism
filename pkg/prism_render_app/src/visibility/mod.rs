@@ -25,7 +25,7 @@ pub use prism_render_architecture::gpu_scene::{GeometryHandle, SceneHandle, Scen
 pub use prism_render_material::MaterialRecord;
 pub use prism_render_visibility::{GeometryLod, GeometryLodChain, ViewFlags, ViewHandle};
 pub use prism_transform::ecs::LocalBounds;
-pub use scene::{PrismRenderScene, PrismViewResult};
+pub use scene::{MaterialPublicationError, PrismRenderScene, PrismViewResult};
 pub use systems::{cull_views, sync_scene, PrismVisibilityPlugin, PrismVisibilitySystems};
 
 #[cfg(test)]

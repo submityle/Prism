@@ -73,9 +73,44 @@ const RESIZED_HEIGHT: u32 = 6;
 struct CompletionGate {
     released: AtomicBool,
     callbacks: Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+    pipelines: Mutex<Vec<SubmittedPipeline>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmittedPipeline {
+    Compute(rhi::ComputePipelineId),
+    Render(rhi::RenderPipelineId),
 }
 
 impl CompletionGate {
+    fn record_pipelines(&self, buffers: &[rhi::CommandBuffer]) {
+        let mut pipelines = self.pipelines.lock().expect("submitted pipeline lock");
+        for buffer in buffers {
+            for pass in &buffer.passes {
+                match pass {
+                    rhi::Pass::Compute { commands, .. } => {
+                        for command in commands {
+                            if let rhi::ComputeCommand::SetPipeline(pipeline) = command {
+                                pipelines.push(SubmittedPipeline::Compute(*pipeline));
+                            }
+                        }
+                    }
+                    rhi::Pass::Render { commands, .. } => {
+                        for command in commands {
+                            if let rhi::RenderCommand::SetPipeline(pipeline) = command {
+                                pipelines.push(SubmittedPipeline::Render(*pipeline));
+                            }
+                        }
+                    }
+                    rhi::Pass::Transfer { .. } => {}
+                }
+            }
+        }
+    }
+
+    fn take_pipelines(&self) -> Vec<SubmittedPipeline> {
+        core::mem::take(&mut *self.pipelines.lock().expect("submitted pipeline lock"))
+    }
     fn is_released(&self) -> bool {
         self.released.load(Ordering::Acquire)
     }
@@ -152,6 +187,7 @@ impl RenderQueue for DelayedQueue {
     }
 
     fn submit(&self, command_buffers: &[rhi::CommandBuffer]) {
+        self.gate.record_pipelines(command_buffers);
         self.inner.submit(command_buffers);
     }
 
@@ -166,6 +202,7 @@ impl RenderQueue for DelayedQueue {
 
 impl FrameSync for DelayedQueue {
     fn submit_tracked(&self, command_buffers: &[rhi::CommandBuffer]) -> rhi::CompletionToken {
+        self.gate.record_pipelines(command_buffers);
         Box::new(self.inner.submit_tracked(command_buffers))
     }
 
@@ -383,14 +420,22 @@ fn scene_fixture_with_surface(
     surface: GpuSurfaceParameters,
     closure_mask: u32,
 ) -> SceneFixture {
-    let has_mask_blend = matches!(response_plan, ShadingPlan::MaskBlend { .. });
-    let has_lit_program = matches!(
-        &response_plan,
-        ShadingPlan::Single {
-            program: ProgramRef::Builtin(BuiltinProgram::Lit)
-        }
-    );
-    let has_optical_program = optical_program.is_some();
+    scene_fixture_with_record(app, execution_tables, dynamic_channels, |material| {
+        let mut record = fallback_material_record(material, 1);
+        record.response_plan = response_plan;
+        record.optical_program = optical_program;
+        record.closure_mask = closure_mask;
+        record.surface = surface;
+        record
+    })
+}
+
+fn scene_fixture_with_record(
+    app: &mut App,
+    execution_tables: MaterialExecutionTables,
+    dynamic_channels: DynamicChannels,
+    make_record: impl FnOnce(SceneMaterialHandle) -> prism_render_material::MaterialRecord,
+) -> SceneFixture {
     let mesh = Mesh::new(PrimitiveTopology::TriangleList)
         .with_attribute(
             MeshVertexAttribute::new("Vertex_Position", rhi::VertexFormat::Float32x3, 0),
@@ -426,6 +471,16 @@ fn scene_fixture_with_surface(
         .registry_mut()
         .allocate()
         .expect("the native material fixture allocates a stable handle");
+    let record = make_record(material);
+    assert_eq!(record.handle, material);
+    let has_mask_blend = matches!(record.response_plan, ShadingPlan::MaskBlend { .. });
+    let has_lit_program = matches!(
+        record.response_plan,
+        ShadingPlan::Single {
+            program: ProgramRef::Builtin(BuiltinProgram::Lit)
+        }
+    );
+    let has_optical_program = record.optical_program.is_some();
     {
         let scene = app.world_mut().resource_mut::<PrismRenderScene>();
         scene.insert_geometry(GeometryLodChain {
@@ -437,11 +492,6 @@ fn scene_fixture_with_surface(
                 fallback: true,
             }],
         });
-        let mut record = fallback_material_record(material, 1);
-        record.response_plan = response_plan;
-        record.optical_program = optical_program;
-        record.closure_mask = closure_mask;
-        record.surface = surface;
         scene
             .publish_material_bundle(record, dynamic_channels, execution_tables)
             .expect("material bundle publishes");
@@ -856,7 +906,10 @@ fn center_response_readback(
     response_readback(queue, target)[center]
 }
 
-fn response_readback(queue: &DelayedQueue, target: prism_render_app::RenderTarget) -> Vec<[f32; 16]> {
+fn response_readback(
+    queue: &DelayedQueue,
+    target: prism_render_app::RenderTarget,
+) -> Vec<[f32; 16]> {
     let bytes = queue
         .inner
         .read_buffer(
@@ -1676,4 +1729,9 @@ fn native_main_world_optical_parameter_blend_consumes_static_response_link() {
             .is_some(),
         "parameter-blend material must receive a verified dense execution binding"
     );
+}
+
+mod bound_layers {
+    use super::*;
+    include!("support/native_bound_layers.rs");
 }

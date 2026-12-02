@@ -8,13 +8,15 @@
 
 Native/GI 已静态降低方向性光学层栈，并消费每层运行时 OpenPBR 参数、纹理/normal map/VT
 和 v3 scalar/coverage/interface/medium 输入；实例事务及精确 owner/字段 target 校验已有实现。
-本轮严格物理 Metal 方向性筛选 **9/9**，材质 all-targets **1071/0**，作者层 **100/0**，CPU
-分层相关筛选 **20/0**。Native 是 seeded GBuffer consumer，GI 使用单位探针光；bindless
-专用绑定门禁在当前适配器因缺少能力失败，不能把上述结果算作 bindless 或完整 L0–L3 完成。
+最新增量已将所测 bound `MaterialArtifact` 发布到默认主世界：两涂层＋金属基底、两种层序和
+数值更新经实际 queue/graph，对 HDR、response、surface ID 和参数字节读回；严格 Metal
+非空主帧 **7/7**。材质 all-targets **1076/0**，准入/extraction **13/0 + 12/0**，独立 CPU
+零分配门禁 **2/0**。既有独立 Native/GI shader fixtures 见核验报告 §8.33；GI 仍使用单位
+探针光，bindless 专用门禁因当前适配器缺少能力未通过，均不扩张为完整 L0–L3 完成。
 
-完整资产主帧分层、透明/阴影覆盖、真实 GI、runtime ParameterBlend、独立 PT 整图、作者
+完整多材质/逐层纹理主帧矩阵、透明/阴影覆盖、真实 GI、runtime ParameterBlend、独立 PT 整图、作者
 工具、跨 backend/adapter 与性能预算仍开放。逐项证据见
-`docs/prism_material_pipeline_refactor_verification_zh.md` §8.33；下文带旧日期的审计保留其历史范围。
+`docs/prism_material_pipeline_refactor_verification_zh.md` §8.34；下文带旧日期的审计保留其历史范围。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

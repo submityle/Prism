@@ -10,9 +10,11 @@ bound 布局。原始 authored 图 hash 与完整节点顺序另用于 owner adm
 槽位校验。实例 schema 准入核对真实 override target，拒绝同名旧索引。
 
 严格物理 Metal 已验证同一 Native fixture/pipeline 上的层参数、纹理与光学源更新；GI 多个
-独立 hit 材质也共享同一程序。精确 authored optical program 的 catalog 注册尚未实现跨定义
-可执行入口去重，故不声称新增相同布局定义后整个链接包/PSO 不重建。完整 driver binary、
-跨设备与性能门禁仍开放，详见材质核验报告 §8.33。
+独立 hit 材质也共享同一程序。跨定义的字节相同源码已共享 source-owner 入口，保留精确
+authored 图 admission。最新默认主帧 **7/7** 验证数值更新实际提交的 render/compute pipeline
+ID 序列保持；同一 catalog publication receipt 的参数更新不推进 execution epoch，不重传
+执行表。receipt 只随实际表内容改变；独立重建仍保守重新发布。完整 driver binary、跨设备
+与性能门禁仍开放，详见材质核验报告 §8.34。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

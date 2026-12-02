@@ -11,8 +11,9 @@ span 长度不变。独立方向性参数块当前为 **v3**：12-word owner/lay
 
 CPU owner admission 核对 authored 图及节点 ID 顺序；GPU 检查 layout、span、surface/texture
 offset、generation/revision、类型范围、有限性与 padding。动态输入不新增 storage binding。
-材质 all-targets **1071/0** 含 header/geometry mirrors；严格 Metal 方向性 Native/GI **9/9**
-仅覆盖该局部消费矩阵。完整主帧、多设备及预算仍开放，详见材质核验报告 §8.33。
+材质 all-targets **1076/0** 含 header/geometry mirrors。最新严格 Metal 默认主帧 **7/7**，
+读取真实 header/span、surface ID 与 HDR/response，证明所测 bound 作者产物及 COW 更新。
+完整多材质/逐层纹理矩阵、多设备及预算仍开放，详见材质核验报告 §8.34。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

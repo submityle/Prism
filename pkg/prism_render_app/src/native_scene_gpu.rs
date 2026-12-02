@@ -447,7 +447,13 @@ mod tests {
     use prism_render_driver::Extent3d;
     use prism_render_driver_null::NullInstance;
     use prism_render_material::{
-        fallback_material_record, DynamicChannels, MaterialExecutionTables,
+        fallback_material_record, BuiltinProgram, ChannelMask, ClosureKind, DynamicChannels,
+        ExecutionFamily, MaterialExecutionTables, MaterialGraph, MaterialNode, MaterialNodeId,
+        MaterialValue, OpticalGraph, OpticalNode, OpticalNodeId, OpticalOp, OpticalTerminalPayload,
+        ShadingPlan,
+    };
+    use prism_render_material_authoring::{
+        parse_materialx, MaterialArtifact, MaterialArtifactRequest, MaterialRuntimeResponse,
     };
     use prism_render_runtime::RenderRuntime;
 
@@ -543,6 +549,93 @@ mod tests {
             rows,
             full_snapshot,
         }
+    }
+
+    fn authored_optical_response(
+        handle: SceneMaterialHandle,
+    ) -> (MaterialRuntimeResponse, MaterialExecutionTables) {
+        let document = parse_materialx(
+            r#"<materialx><nodegraph name="surface"><open_pbr_surface name="surface"/></nodegraph></materialx>"#,
+        )
+        .expect("surface document parses");
+        let mut artifact = MaterialArtifact::build(
+            &document,
+            MaterialArtifactRequest::surface("surface", "surface"),
+            [],
+        )
+        .expect("surface artifact builds");
+        let output = MaterialNodeId(1);
+        let optical_root = OpticalNodeId::new(1);
+        artifact.procedural_graph = Some(MaterialGraph {
+            nodes: std::collections::BTreeMap::from([
+                (
+                    output,
+                    MaterialNode::Closure {
+                        kind: ClosureKind::Diffuse,
+                        inputs: vec![MaterialNodeId(2)],
+                    },
+                ),
+                (
+                    MaterialNodeId(2),
+                    MaterialNode::Constant(MaterialValue::Scalar(1.0)),
+                ),
+            ]),
+            output: Some(output),
+            plan: Some(ShadingPlan::single_builtin(BuiltinProgram::Lit)),
+            optical_graph: Some(
+                OpticalGraph::new(
+                    vec![OpticalNode::new(
+                        optical_root,
+                        OpticalOp::SurfaceClosure {
+                            schema: prism_render_material::ClosureSchemaId::new(9),
+                            content_hash: 17,
+                        },
+                    )],
+                    optical_root,
+                )
+                .expect("optical graph is valid"),
+            ),
+            ..Default::default()
+        });
+        let response = artifact
+            .compile_runtime_response_with_optical_resolver(
+                handle,
+                1,
+                &|schema, content_hash| {
+                    (schema == prism_render_material::ClosureSchemaId::new(9)
+                        && content_hash == 17)
+                        .then(|| OpticalTerminalPayload::new([0.2; 3], [0.7; 3]).unwrap())
+                },
+            )
+            .expect("authoring response compiles");
+
+        let plan = response.record.response_plan.clone();
+        let optical = response
+            .optical_program
+            .clone()
+            .expect("authoring response carries optical program");
+        let source = response
+            .optical_response_source
+            .clone()
+            .expect("authoring response carries generated source");
+        let mut tables = MaterialExecutionTables::builtin();
+        let base = tables
+            .binding_for_plan(&plan)
+            .expect("builtin plan has a verified binding");
+        let optical_index = tables
+            .register_optical_program_with_source(optical, source)
+            .expect("optical program is admitted into the table");
+        tables
+            .register_plan_with_optical_program(
+                plan,
+                base.response_program_index,
+                None,
+                ExecutionFamily::FusedBuiltin,
+                ChannelMask::default(),
+                Some(optical_index),
+            )
+            .expect("optical plan has a verified binding");
+        (response, tables)
     }
 
     #[test]
@@ -745,7 +838,8 @@ mod tests {
             fallback_material_record(handle, 1),
             dynamic,
             MaterialExecutionTables::builtin(),
-        );
+        )
+        .expect("builtin material bundle publishes");
         main.insert_resource(scene);
 
         extract_native_scene::<NullInstance>(&mut main, &mut secondary);
@@ -794,6 +888,110 @@ mod tests {
         assert!(dynamic_update.changed);
         assert_eq!(dynamic_update.records.len(), 1);
         assert_eq!(dynamic_update.dynamic[0].1.wetness, 0.75);
+    }
+
+    #[test]
+    fn authored_runtime_optical_response_reaches_native_extraction() {
+        let mut main = World::new();
+        let mut secondary = World::new();
+        let handle = SceneMaterialHandle::new(7, 1);
+        let (response, tables) = authored_optical_response(handle);
+        let expected_program = response
+            .optical_program
+            .clone()
+            .expect("fixture carries an optical program");
+        let expected_source = response
+            .optical_response_source
+            .clone()
+            .expect("fixture carries an optical source");
+        let binding = tables
+            .binding_for_plan_and_optical_program(
+                &response.record.response_plan,
+                Some(&expected_program),
+            )
+            .expect("fixture carries an exact optical plan binding");
+
+        let mut scene = PrismRenderScene::default();
+        let optical_index = scene
+            .publish_material_runtime_response(
+                response.clone(),
+                DynamicChannels {
+                    wetness: 0.25,
+                    ..DynamicChannels::NONE
+                },
+                tables,
+            )
+            .expect("authoring response publishes into the main-world scene")
+            .expect("optical response receives a dense table index");
+        assert_eq!(
+            scene.material_epoch(),
+            scene.execution_epoch(),
+            "material and execution publication must share one epoch"
+        );
+        main.insert_resource(scene);
+
+        extract_native_scene::<NullInstance>(&mut main, &mut secondary);
+        let extracted = secondary
+            .get_resource::<ExtractedNativeMaterials>()
+            .expect("native extraction publishes material snapshot");
+        assert!(extracted.changed);
+        assert!(extracted.execution_tables_changed);
+        assert_eq!(extracted.records, vec![response.record.clone()]);
+        let extracted_tables = extracted
+            .execution_tables
+            .as_ref()
+            .expect("execution table crosses extraction with the material");
+        assert_eq!(
+            extracted_tables.optical_response_source(optical_index),
+            Some(expected_source.as_str())
+        );
+        assert_eq!(
+            extracted_tables
+                .plan_optical_program(binding.shading_plan_index)
+                .expect("extracted plan index remains valid"),
+            Some(optical_index)
+        );
+    }
+
+    #[test]
+    fn missing_authoring_optical_source_is_rejected_before_scene_mutation() {
+        let handle = SceneMaterialHandle::new(8, 1);
+        let (mut response, tables) = authored_optical_response(handle);
+        response.optical_response_source = None;
+        let mut scene = PrismRenderScene::default();
+        let error = scene
+            .publish_material_runtime_response(response, DynamicChannels::NONE, tables)
+            .expect_err("an optical response without source must fail closed");
+        assert!(matches!(
+            error,
+            crate::visibility::MaterialPublicationError::Execution(
+                prism_render_material::MaterialExecutionError::MissingOpticalResponseSource
+            )
+        ));
+        assert_eq!(scene.material_epoch(), 0);
+        assert_eq!(scene.execution_epoch(), 0);
+        assert_eq!(scene.material_records().count(), 0);
+    }
+
+    #[test]
+    fn authored_optical_response_without_exact_plan_binding_is_rejected_before_scene_mutation() {
+        let handle = SceneMaterialHandle::new(9, 1);
+        let (response, _) = authored_optical_response(handle);
+        let mut scene = PrismRenderScene::default();
+        let error = scene
+            .publish_material_runtime_response(
+                response,
+                DynamicChannels::NONE,
+                MaterialExecutionTables::builtin(),
+            )
+            .expect_err("an admitted optical program without its plan binding must fail closed");
+        assert_eq!(
+            error,
+            crate::visibility::MaterialPublicationError::MissingExecutionBinding
+        );
+        assert_eq!(scene.material_epoch(), 0);
+        assert_eq!(scene.execution_epoch(), 0);
+        assert_eq!(scene.material_records().count(), 0);
     }
 
     #[test]

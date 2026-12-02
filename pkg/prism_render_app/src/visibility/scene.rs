@@ -5,7 +5,11 @@ use prism_render_architecture::gpu_scene::{
     CpuRenderScene, GeometryHandle, SceneApplyReport, SceneHandle, SceneMaterialHandle,
     SceneTransaction,
 };
-use prism_render_material::{DynamicChannels, MaterialExecutionTables, MaterialRecord};
+use prism_render_material::{
+    execution::MaterialExecutionError, DynamicChannels, MaterialExecutionTables, MaterialRecord,
+    OpticalCodegenError, OpticalProgramIndex,
+};
+use prism_render_material_authoring::MaterialRuntimeResponse;
 use prism_render_visibility::{
     GeometryLodChain, GpuRenderWorkItem, GpuViewRecord, ViewHandle, VisibilityDiagnostics,
 };
@@ -21,6 +25,58 @@ pub struct PrismViewResult {
     pub work: Vec<GpuRenderWorkItem>,
     /// Rejections, missing resources and capacity overflow from the core culler.
     pub diagnostics: VisibilityDiagnostics,
+}
+
+/// A material publication with invalid optical parameters or without a verified
+/// Native execution binding is rejected before the main-world scene is mutated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaterialPublicationError {
+    /// The duplicated response identity in the authoring/runtime envelope was
+    /// changed independently of the canonical record.
+    RecordOpticalProgramMismatch,
+    /// The response plan and its optical program have no exact verified table
+    /// binding in this publication.
+    MissingExecutionBinding,
+    /// Runtime optical parameters require an owning optical program.
+    OpticalParametersWithoutProgram,
+    /// The parameter layout belongs to another program or authored node set.
+    OpticalParameterLayoutMismatch,
+    /// The parameter block's texture partition does not admit the record's rows.
+    InvalidOpticalParameters(OpticalCodegenError),
+    /// The optical response could not be admitted into the execution table.
+    Execution(MaterialExecutionError),
+}
+
+impl core::fmt::Display for MaterialPublicationError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::RecordOpticalProgramMismatch => {
+                formatter.write_str("material record and runtime response optical programs differ")
+            }
+            Self::MissingExecutionBinding => formatter.write_str(
+                "material response plan and optical program have no verified execution binding",
+            ),
+            Self::OpticalParametersWithoutProgram => {
+                formatter.write_str("material optical parameters have no owning optical program")
+            }
+            Self::OpticalParameterLayoutMismatch => {
+                formatter.write_str("material optical parameter layout does not match its program")
+            }
+            Self::InvalidOpticalParameters(error) => {
+                write!(formatter, "invalid material optical parameters: {error}")
+            }
+            Self::Execution(error) => write!(formatter, "{error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for MaterialPublicationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidOpticalParameters(error) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 /// Native entity mirror and culling registries. No GPU resources are required.
@@ -47,6 +103,39 @@ pub struct PrismRenderScene {
     pub(super) report: SceneApplyReport,
     pub(super) transform_error: Option<TransformEcsError>,
 }
+
+fn validate_material_bundle(
+    record: &MaterialRecord,
+    tables: &MaterialExecutionTables,
+) -> Result<(), MaterialPublicationError> {
+    // Match MaterialRegistry's optical admission before publishing any scene
+    // state. Static optical programs may legitimately have no runtime block.
+    if let Some(parameters) = &record.optical_parameters {
+        let program = record
+            .optical_program
+            .as_ref()
+            .ok_or(MaterialPublicationError::OpticalParametersWithoutProgram)?;
+        // The executable hash excludes authored node IDs; matches also checks
+        // the exact node identities that own the runtime parameter slots.
+        if !parameters.layout().matches(program) {
+            return Err(MaterialPublicationError::OpticalParameterLayoutMismatch);
+        }
+        parameters
+            .validate_textures(&record.textures)
+            .map_err(MaterialPublicationError::InvalidOpticalParameters)?;
+    }
+    if tables
+        .binding_for_plan_and_optical_program(
+            &record.response_plan,
+            record.optical_program.as_ref(),
+        )
+        .is_none()
+    {
+        return Err(MaterialPublicationError::MissingExecutionBinding);
+    }
+    Ok(())
+}
+
 impl Resource for PrismRenderScene {}
 impl Default for PrismRenderScene {
     fn default() -> Self {
@@ -113,20 +202,50 @@ impl PrismRenderScene {
     /// logical generation. Authoring/runtime publishers should use this seam
     /// when a material references a custom optical or registered plan so the
     /// extraction boundary cannot observe a record without its matching table.
+    /// Parameter updates sharing the current table publication advance only
+    /// the material epoch; a new table publication advances the execution epoch.
     pub fn publish_material_bundle(
         &mut self,
         record: MaterialRecord,
         dynamic: DynamicChannels,
         tables: MaterialExecutionTables,
-    ) {
+    ) -> Result<(), MaterialPublicationError> {
+        validate_material_bundle(&record, &tables)?;
         let handle = record.handle;
         self.materials.insert(handle, record);
         self.material_dynamic
             .insert(handle, DynamicChannels::from_words(dynamic.to_words()));
-        self.execution_tables = Some(tables);
         let epoch = self.material_epoch.wrapping_add(1).max(1);
+        if self
+            .execution_tables
+            .as_ref()
+            .is_none_or(|current| !current.same_publication(&tables))
+        {
+            self.execution_tables = Some(tables);
+            self.execution_epoch = self.execution_epoch.wrapping_add(1).max(epoch);
+        }
         self.material_epoch = epoch;
-        self.execution_epoch = epoch;
+        Ok(())
+    }
+
+    /// Publishes an authoring/runtime response into the authoritative main-world
+    /// scene and carries the same verified execution table across Native
+    /// extraction. Optical source generation, table admission, plan binding,
+    /// and scene mutation are one fail-closed transaction.
+    pub fn publish_material_runtime_response(
+        &mut self,
+        response: MaterialRuntimeResponse,
+        dynamic: DynamicChannels,
+        mut tables: MaterialExecutionTables,
+    ) -> Result<Option<OpticalProgramIndex>, MaterialPublicationError> {
+        if response.record.optical_program != response.optical_program {
+            return Err(MaterialPublicationError::RecordOpticalProgramMismatch);
+        }
+        let optical_index = response
+            .publish_optical_program(&mut tables)
+            .map_err(MaterialPublicationError::Execution)?;
+        self.publish_material_bundle(response.record, dynamic, tables)?;
+        Ok(optical_index)
     }
     /// Unregister material; subsequent culls report missing material.
     pub fn remove_material(&mut self, handle: SceneMaterialHandle) -> Option<MaterialRecord> {
@@ -195,7 +314,15 @@ impl PrismRenderScene {
     /// Publishes the verified execution table used by the native material
     /// extraction path. The table is copied across the world boundary together
     /// with the material records; it is never reconstructed from a plan hash.
+    /// Reinstalling the same table publication leaves the execution epoch intact.
     pub fn set_execution_tables(&mut self, tables: MaterialExecutionTables) {
+        if self
+            .execution_tables
+            .as_ref()
+            .is_some_and(|current| current.same_publication(&tables))
+        {
+            return;
+        }
         self.execution_tables = Some(tables);
         self.execution_epoch = self.execution_epoch.wrapping_add(1).max(1);
     }

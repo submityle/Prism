@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.33、§8.33.a 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.33、§8.33.a。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.34 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.34。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -1872,3 +1872,47 @@ owner revision/offset 等，验证清零后仅恢复参数即可重用 pipeline�
 源码和 dispatcher 在追加同源码资产前后逐字节一致；Native/GI cache 按完整源码匹配的
 生产调用路径已核对。这证明该条件下不因重复入口改变编译 key，不代表测得 GPU 时间、
 编译吞吐或跨设备预算，也不替代默认资产主帧与独立 PT 的剩余验收。
+
+## 8.34 2026-12-02 bound 作者产物到默认主帧、准入与零分配
+
+新增 `native_main_world_bound_directional_asset_updates_and_pins_inflight_bytes`：从真实
+`MaterialArtifact`（MaterialX surface 与 typed optical graph）编译 bound response，经
+`publish_material_runtime_response` 发布 record/源码/执行表，沿默认 Native App/visibility/
+queue/RenderGraph 读取两涂层＋金属基底。没有 seed GBuffer、direct recorder 或手动 GPU
+参数上传；参数 buffer 仅在首帧前通过既有 producer constructor 加 COPY_SRC 供观察。
+
+两种层序各有 7 组图像：默认、关顶层、独立法线、无吸收、退出介质 IOR、Mix 更新、coverage
+更新。每组读取完整 8×8 HDR、16-word response 和 surface ID，独立计算 16 像素几何覆盖并
+校验背景。CPU 使用真实视向与 `prepare_with_inputs` 的同模型 golden，response 0.003 / HDR
+0.004 门限保持；该对照仍不是独立 PT 物理正确性签发。
+
+生命周期/性能验证直接观察生产行为：
+
+- 实际提交的 render/compute pipeline ID 序列在参数更新后保持，execution GPU version 不变。
+- 首帧保留旧 publication 后，更新创建不同物理 allocation；GPU readback 比较旧 header 与
+  parameter 全容量字节不变，同时检查新 span 的 owner/generation/revision 和实际参数字节。
+- completion proof 被延迟时，队列明确 `CompletionUnconfirmed`，Native receipt 为
+  `AdmissionFailed`，没有提交命令；更新已通过 COW 上传。释放 proof 后重新走默认队列，
+  提交并读取新画面。没有修改生产队列的拒绝条件。
+- 执行表的 Arc publication receipt 由 clone 共享，实际表/源码变更替换，精确重复注册保持。
+  主世界仅数据更新不推进 execution epoch，避免每次重传执行表和所有 header。
+- 主世界共同准入边界拒绝无 program 参数、异源/重编号 layout、错误纹理区间/语义，失败
+  保留旧材质、执行表、动态值及两个 epoch；合法静态 optical 的无参数块路径仍受覆盖。
+- 独立 integration allocator 对五个 CPU 分层 API 做 128 轮实测：workspace 初始化后
+  prepare_with_inputs、prepare、evaluate_direct、emission、integrate_direct_samples 零分配；
+  包含计数器自身的正向分配/重分配检查，且只统计测量线程。
+
+本轮独立 target、offline、关闭 incremental/debug info，实际结果：
+
+| 命令/范围 | 结果 |
+|---|---|
+| `cargo test -p prism_render_material --all-targets` | **1076 passed / 0 failed**（lib 988、integration 88） |
+| `cargo test -p prism_render_shading --test layered_allocation` | **2 passed / 0 failed** |
+| `prism_render_app --lib visibility::native_tests` | **13 passed / 0 failed** |
+| `prism_render_app --lib native_scene_gpu::tests` | **12 passed / 0 failed** |
+| `native_nonempty_lifecycle_acceptance`，`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`，单线程 | **7 passed / 0 failed / 0 ignored** |
+| 相关源码/测试/文档 `git diff --check` | 通过 |
+
+本轮补齐所测 bound 作者产物的默认主帧链路；完整多材质/逐层纹理矩阵、透明/阴影共享消费、
+真实 GI、ray footprint/LOD、runtime ParameterBlend、独立 PT 整图、作者编辑器、第二
+adapter/backend 和性能预算仍未完成。零 CPU 分配与 pipeline 复用不构成 P50/P95/P99 通过。

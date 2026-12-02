@@ -2,7 +2,18 @@
 
 > **2026-11-09 目标边界（当前权威）**：Frame Graph 的目标实现与验收只走 Prism 原生 prism_render_app、Prism RHI 与唯一的 prism_render_graph/RenderGraph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 是历史/排除项，不是 31-pass 生产入口、资源导入或 GPU 验收前提。所有未完成项按原生 compile → prepare → record → submit → completion 重新核验。
 
-## 当前审计结论（2026-11-12，native Prism）
+## 2026-12-02 材质默认主帧与飞行帧增量
+
+严格物理 Metal 的非空默认主帧验收 **7/7**：新增 bound `MaterialArtifact` 经实际主世界、
+队列与 RenderGraph 读回两涂层/金属基底的完整图像、response、surface ID 和参数 span。
+数值更新保持执行表版本和实际提交 pipeline IDs；旧 publication 被持有时 COW 分离，GPU
+读回证明旧 header/参数字节不变。上一帧 completion 未确认时，队列仍返回
+`CompletionUnconfirmed` 且 receipt 为 `AdmissionFailed`；释放 proof 后恢复提交及新画面。
+
+该结果覆盖所测 opaque 材质的默认图和更新生命周期，不关闭多域/31-pass、透明/阴影、
+真实 GI、独立 PT、跨后端和性能预算。详细边界与命令见材质核验报告 §8.34。
+
+## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：`prism_render_graph` 的声明/compile/prepare/execute 以及 native RenderApp 的 graph record/submit/completion 和失败关闭语义有当前源码证据；Metal 非空场景 GBuffer 图合同与固定 composite readback 已通过，composite material group 已满足 Metal storage-buffer 限制。`passes_declared > 0` 只说明图被声明，不能替代真实非空 draw 的像素结果。
 

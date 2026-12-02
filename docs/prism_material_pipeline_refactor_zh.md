@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（动态光学输入与共享执行入口见 §17.7.12–§17.7.13，运行证据见核验文档 §8.33、§8.33.a；Metal 局部读回保留其实际范围。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（动态输入、共享执行入口和默认主帧发布见 §17.7.12–§17.7.14，运行证据见核验文档 §8.33–§8.34。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层运行时参数/纹理与动态光学源、跨资产共享执行入口、实例 registry 事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.13，开发与验收状态见核验文档 §8.33、§8.33.a。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，局部 GPU 对照不代表完整分层交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界发布、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.14，最新验收见核验文档 §8.34。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
 
 ---
 
@@ -2024,6 +2024,39 @@ key 逐字节不变。不同函数、registered body、编译器/设备能力改
 失败保持；安全性以完整图匹配、字节比较和 GPU 既有 owner/span proof 防止错误别名。
 真机已覆盖 Native/GI 共享函数、独立参数/纹理和非零 owner，仍缺完整资产主帧矩阵、冷/热
 编译时延及 P50/P95/P99 预算，不能把源码不变写成毫秒预算通过。
+
+#### 17.7.14 默认主帧中的 bound 资产与发布成本（2026-12-02）
+
+`PrismRenderScene::publish_material_runtime_response` 将 authoring envelope、完整 record、
+静态源码和精确执行计划作为同一发布事务；包络/record 图不一致、缺源码/绑定、异源 layout
+和错误纹理分区在主世界拒绝，旧材质及执行表/epoch 保持不变，避免延迟到 extraction 才 panic。
+合法静态 optical 没有 runtime 参数块时仍按静态契约准入。
+
+执行表增加不可伪造的共享 publication receipt：clone 保留 receipt，实际修改 package、program、
+plan、optical descriptor 或 source 时更换；精确重复注册不变。主世界参数更新复用同一
+receipt 时只推进 material epoch，既有 execution GPU version 和链接源码保持，避免无谓的
+整表重传。比较是常数时间 Arc 身份检查；独立重建的表仍保守重发，不能用 hash 相同替代
+同一 publication。旧 receipt 被持有时不会因地址复用产生 ABA。
+
+新增严格 Metal 用例以 MaterialX surface + typed optical graph 构造真实 `MaterialArtifact`，
+调用 bound authoring 编译器，把两个独立涂层与金属基底发布到主世界。默认 `App::update`
+经过 extraction、prepare、可见集合队列、Surface encode、identity 和 composite，逐像素
+读回 HDR、16-word response、surface ID、真实 header 和 optical span，与 CPU 同模型 golden
+比较。两种层序各测关顶层、独立法线、吸收扫值、退出介质 IOR、Mix 和 coverage，共 14 张
+8×8 输出；每张独立几何覆盖为 16 像素，背景也校验清零。response 绝对门限 0.003、HDR
+0.004 保持。仅为观察参数字节，在首帧前通过现有 constructor 添加 COPY_SRC；没有手写
+GPU 材质行、替换 recorder、seed GBuffer 或绕过默认 graph。
+
+同一表数值更新的实际提交 render/compute pipeline IDs 及 execution version 保持。
+上一帧 completion 未确认时，COW 已上传新参数，旧图/快照字节不变；队列返回
+`CompletionUnconfirmed` 且不提交下一帧。确认 completion 后恢复默认队列并验证新画面，
+不放宽队列所有权约束。CPU 独立分配计数还测得 workspace 建好后五个分层求值接口在
+128 轮动态/静态切换中零分配；这不是 GPU 时间或帧预算结论。
+
+本轮非空默认主帧严格 Metal **7/7**、材质 all-targets **1076/0**、主世界准入 **13/0**、
+Native extraction **12/0**、分配计数 **2/0**。关闭的是本例 bound 作者产物的默认主帧
+发布与数值/COW 回归；完整多材质/逐层纹理矩阵、阴影/透明、真实 GI、ray footprint、
+runtime ParameterBlend、独立 PT 整图、编辑器、跨后端和 P50/P95/P99 预算继续开放。
 
 ### 17.8 核心分层之后的次时代升级路线
 

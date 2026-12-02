@@ -338,6 +338,9 @@ impl MaterialExecutionBinding {
 /// Compiled plan/program/package tables used to resolve material headers.
 #[derive(Clone, Debug, Default)]
 pub struct MaterialExecutionTables {
+    // Clones retain an immutable publication receipt. Actual mutations replace
+    // it before changing rows; no counter or content hash can wrap/alias it.
+    publication: Arc<()>,
     plans: Vec<MaterialExecutionPlan>,
     programs: Vec<MaterialExecutionProgram>,
     packages: Vec<MaterialExecutionPackage>,
@@ -356,6 +359,18 @@ impl MaterialExecutionTables {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether both catalogs are unchanged clones of one exact publication.
+    /// Independently rebuilt catalogs conservatively require re-publication.
+    /// Holding either receipt prevents allocator address reuse from aliasing it.
+    #[must_use]
+    pub fn same_publication(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.publication, &other.publication)
+    }
+
+    fn begin_catalog_change(&mut self) {
+        self.publication = Arc::new(());
     }
 
     /// Builds the canonical builtin execution catalog used by the Native
@@ -602,6 +617,7 @@ impl MaterialExecutionTables {
         }
 
         let index = checked_new_package_index(self.packages.len())?;
+        self.begin_catalog_change();
         self.packages.push(MaterialExecutionPackage {
             manifest: manifest.clone(),
             digest: compiled.digest(),
@@ -645,6 +661,7 @@ impl MaterialExecutionTables {
             return Err(MaterialExecutionError::DuplicateProgram(program));
         }
         let index = checked_new_program_index(self.programs.len())?;
+        self.begin_catalog_change();
         self.programs.push(MaterialExecutionProgram {
             program,
             package,
@@ -821,6 +838,7 @@ impl MaterialExecutionTables {
         }
         let index = checked_new_plan_index(self.plans.len())?;
         let blend_domain = blend_domain_word(&source);
+        self.begin_catalog_change();
         self.plans.push(MaterialExecutionPlan {
             source,
             execution_family,
@@ -855,6 +873,7 @@ impl MaterialExecutionTables {
         let raw = u32::try_from(self.optical_programs.len())
             .map_err(|_| MaterialExecutionError::InvalidOpticalProgram)?;
         let index = OpticalProgramIndex::from_raw(raw, self.optical_programs.len() + 1)?;
+        self.begin_catalog_change();
         self.optical_programs.push(program);
         self.optical_response_sources.push(None);
         self.optical_source_owners.push(None);
@@ -890,6 +909,7 @@ impl MaterialExecutionTables {
                     self.optical_response_source(*owner) == Some(response_body.as_str())
                 })
             });
+        self.begin_catalog_change();
         if let Some(owner) = owner {
             self.optical_response_sources[index.get() as usize] =
                 self.optical_response_sources[owner.get() as usize].clone();
@@ -1390,6 +1410,10 @@ fn same_manifest(left: &ShaderPackageManifest, right: &ShaderPackageManifest) ->
         && left.permutation_count() == right.permutation_count()
         && left.variants == right.variants
 }
+
+#[cfg(test)]
+#[path = "../text/unit/execution_publication.rs"]
+mod publication_tests;
 
 #[cfg(test)]
 mod tests {
