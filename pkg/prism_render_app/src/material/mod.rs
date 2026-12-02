@@ -28,6 +28,8 @@ pub mod virtual_texture;
 mod vt_source_stage;
 
 #[cfg(test)]
+mod native_texture_tests;
+#[cfg(test)]
 mod schedule_tests;
 #[cfg(test)]
 mod tests;

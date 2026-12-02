@@ -20,8 +20,8 @@ use prism_render_driver::{
 use prism_render_driver_null::{NullDevice, NullInstance};
 use prism_render_material::{
     fallback_material_record, inactive_material_header, BuiltinProgram, ChannelMask, ClosureKind,
-    CompiledEntry, DynamicChannels, ExecutionFamily, GpuMaterialHeader, GpuMaterialTexture,
-    ClosureSchemaId, MaterialExecutionBinding, MaterialExecutionTables, OpticalBudget,
+    ClosureSchemaId, CompiledEntry, DynamicChannels, ExecutionFamily, GpuMaterialHeader,
+    GpuMaterialTexture, MaterialExecutionBinding, MaterialExecutionTables, OpticalBudget,
     OpticalGraphBuilder, OpticalProgram, OpticalTerminalPayload, ProgramRef, ShadingPlan,
 };
 
@@ -277,9 +277,10 @@ fn execution_binding_for_record_requires_matching_optical_execution_identity() {
     let optical = optical_program_fixture();
     record.optical_program = Some(optical.clone());
 
-    assert!(materials
-        .execution_binding_for_record(&record)
-        .is_none(), "an optical record cannot bind to a no-optical plan");
+    assert!(
+        materials.execution_binding_for_record(&record).is_none(),
+        "an optical record cannot bind to a no-optical plan"
+    );
 
     let mut tables = MaterialExecutionTables::builtin();
     let optical_index = tables
@@ -318,9 +319,7 @@ fn execution_binding_for_record_requires_matching_optical_execution_identity() {
         let root = builder.coverage(terminal, mask).unwrap();
         builder.finish(root, OpticalBudget::default()).unwrap()
     });
-    assert!(materials
-        .execution_binding_for_record(&different)
-        .is_none());
+    assert!(materials.execution_binding_for_record(&different).is_none());
 }
 
 fn assert_tail(
@@ -1145,6 +1144,7 @@ fn texture_resolution_overflow_rolls_back_and_preserves_published_material() {
     let failure = f.materials.resolve_textures(
         handle.index,
         [
+            (2, TextureRequest::Image(original)),
             (0, TextureRequest::Image(first_new)),
             (1, TextureRequest::Image(overflowing)),
         ],

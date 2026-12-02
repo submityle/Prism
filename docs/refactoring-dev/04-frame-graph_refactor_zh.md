@@ -4,7 +4,7 @@
 
 ## 2026-12-02 材质默认主帧与飞行帧增量
 
-严格物理 Metal 的非空默认主帧验收 **7/7**：新增 bound `MaterialArtifact` 经实际主世界、
+前次严格物理 Metal 的非空默认主帧验收 **7/7**：新增 bound `MaterialArtifact` 经实际主世界、
 队列与 RenderGraph 读回两涂层/金属基底的完整图像、response、surface ID 和参数 span。
 数值更新保持执行表版本和实际提交 pipeline IDs；旧 publication 被持有时 COW 分离，GPU
 读回证明旧 header/参数字节不变。上一帧 completion 未确认时，队列仍返回
@@ -12,6 +12,11 @@
 
 该结果覆盖所测 opaque 材质的默认图和更新生命周期，不关闭多域/31-pass、透明/阴影、
 真实 GI、独立 PT、跨后端和性能预算。详细边界与命令见材质核验报告 §8.34。
+
+最新严格 Metal 主帧 **8/8** 补入主世界六张图片→正常 extractor/source capture→VT 调度与
+completion→默认图的生产链；两种层序共 26 张图像含颜色/法线/方差更新、非法格式和图片
+移除/恢复。source 未捕获或被撤销时禁止队列提交，不能用空 VT publication 准入旧数据；
+该切片保持 pipeline identities，不新增手动 recorder。多域/31-pass 仍开放，见核验报告 §8.35。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

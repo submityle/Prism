@@ -1917,6 +1917,64 @@ queue/RenderGraph 读取两涂层＋金属基底。没有 seed GBuffer、direct 
 真实 GI、ray footprint/LOD、runtime ParameterBlend、独立 PT 整图、作者编辑器、第二
 adapter/backend 和性能预算仍未完成。零 CPU 分配与 pipeline 复用不构成 P50/P95/P99 通过。
 
+## 8.35 2026-12-02 主世界逐层图片、VT 驻留与默认帧热更新
+
+主世界新增 `publish_material_runtime_response_with_textures`，将 runtime response、精确执行表
+和有序 `TextureRequest` 一起发布。请求数量和 semantic 必须逐行匹配；包络、光学分区及
+metadata 仍经过既有共同准入，失败保留旧记录、图片引用、动态值和 epoch。普通发布清除旧
+图片引用，同 index 换代移除旧 generation 的主世界状态。extraction 携带同一次发布的引用。
+
+render reconcile 在 registry 发布前解析真实 heap 地址，保留作者 metadata；失败回滚 heap、
+lease 与版本，容量/退休压力在 quiet extraction 后继续重试。精确 authored snapshot 与 VT
+改写的 runtime rows 分离，同 revision 重抽取不因驻留刷新而报错，同 revision 作者改动仍拒绝。
+重复图片和跨材质共享按每个实际 lease 计数；同图片重新解析保留 slot/generation。仅数值
+revision 更新且引用、作者 rows 与 live leases 相同，直接保留当前 VT rows，不克隆整个 heap，
+不释放/重获图片槽；不同 metadata 不进入此快路径。
+
+首次 source extraction 可早于当帧 reconcile。buffer sync 对新引用检查真实 immutable source，
+缺失则撤销 scheduler readiness、保留 dirty rows 并报告 `MissingSource`，不能让空 VT 或白图
+通过准入。成功帧的新增检查借用 live leases，不另造一份图片 BTreeMap。
+
+新增物理门禁 `native_main_world_layer_images_stream_update_and_recover_without_rebinding`：
+
+- MaterialX 六个真实 image node 及 source-backed artifact rows，经 bound response 分成三层；
+  `Assets<Image>` 的真实新增/修改/移除事件经过默认 extractor、VT source capture、scheduler、
+  atlas upload/completion、runtime row refresh 和默认主帧。没有手动注入 source/atlas/GBuffer。
+- 三层分别绑定不同 base-color 图和 normal 图，其中两层 semantic 11 带 projected variance，
+  另一层为普通 semantic 3。每张图独立热更，另测方差 alpha 归零与普通法线 alpha 改变；后者
+  图像保持不变。对两种层序共 **26 张 8×8 图像**读取 HDR、16-word response 和 surface ID，
+  与真实 view/几何覆盖及 CPU 同模型采样 golden 对照；每张 16 covered pixels，背景也核对，
+  response **0.003**、HDR **0.004** 绝对门限保持。
+- 数值更新和图片内容更新保持实际提交的 render/compute pipeline ID 序列、execution epoch、
+  图片 slot/generation。非法格式热替换以及实际移除图片均撤销旧 source，scheduler 不 ready，
+  当帧 `draws_recorded == 0`；同 asset 修复和换新 asset 身份均沿默认调度恢复。换新图片只使
+  对应槽位 generation 改变，其余五个槽位保持。
+
+本轮使用独立 target、offline、关闭 incremental/debug info、`--jobs 2`，最终结果：
+
+| 范围 | 结果 |
+|---|---|
+| app lib `material::` 普通模式 | **190 passed / 0 failed**；其中新增 10 个 CPU 图片发布/所有权门禁，物理证据单列 |
+| app lib `visibility::native_tests` | **13 passed / 0 failed** |
+| app lib `native_scene_gpu::tests` | **12 passed / 0 failed** |
+| `native_nonempty_lifecycle_acceptance` 本次范围，`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`，单线程 | **8 passed / 0 failed / 0 ignored** |
+
+结果对应当时工作树，不声称干净 HEAD 复验。最终加强检查还逐帧验证 source 撤销后的第一帧
+即拒绝提交；该次重编时同一 fixture 文件已有另一并行任务的 runtime ParameterBlend 增量，
+使用 `--skip native_main_world_runtime_parameter_blend_updates_fields_before_lighting` 排除
+那一个未纳入本提交的新增用例，最终为 **8/0/0，1 filtered out**。本提交只暂存共享 fixture
+的 provider 抽取及图片子模块，不包含并行 ParameterBlend 代码；此前尚无该新增用例时
+同一 target 的八项也已全部通过。
+
+较广回归的两项旧夹具已保留原验证目标：overflow 用例显式请求三张不同图片以超过两槽容量；
+slot reuse 用例先验证保留引用不换代，再显式释放最后 lease，继续验证旧反馈拒绝与新反馈恢复。
+方差扫值曾落入同一个 specular-AA cap，最终改用零方差使对照可辨，没有放宽像素误差门限。
+
+本增量关闭三层、1×1 图片、semantic 0/3/11 的真实作者引用→默认主帧及热更新生命周期切片。
+多尺寸/mip/过滤/其余 semantic、多材质完整组合、透明/阴影共享覆盖、真实场景 GI、ray
+footprint/LOD、runtime ParameterBlend、完整层间传输、独立 PT 整图、作者工具、跨
+backend/adapter 与 P50/P95/P99 预算仍需各自生产证据，不将本用例扩大为整体完成。
+
 ### 8.34.a 2026-12-02 decal 不可用法线的有限值防护
 
 材质混合期间的额外 shading 全库扩扫出现 **3472 passed / 1 failed / 6 ignored**；失败是

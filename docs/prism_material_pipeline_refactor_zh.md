@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（动态输入、共享执行入口和默认主帧发布见 §17.7.12–§17.7.14，运行证据见核验文档 §8.33–§8.34。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧发布及逐层图片见 §17.7.12–§17.7.15，运行证据见核验文档 §8.33–§8.35。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界发布、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.14，最新验收见核验文档 §8.34。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.15，最新严格 Metal 主帧 8/8，见核验文档 §8.35。未发布项目不保留 ABI8 API。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
 
 ---
 
@@ -2057,6 +2057,28 @@ GPU 材质行、替换 recorder、seed GBuffer 或绕过默认 graph。
 Native extraction **12/0**、分配计数 **2/0**。关闭的是本例 bound 作者产物的默认主帧
 发布与数值/COW 回归；完整多材质/逐层纹理矩阵、阴影/透明、真实 GI、ray footprint、
 runtime ParameterBlend、独立 PT 整图、编辑器、跨后端和 P50/P95/P99 预算继续开放。
+
+#### 17.7.15 逐层真实图片发布与驻留（2026-12-02）
+
+`publish_material_runtime_response_with_textures` 原子发布 response、catalog 与有序图片引用，
+逐行校验 count/semantic；普通发布和换代清除旧引用。render reconcile 事务式解析真实 slot、
+generation 和 sampler，保留作者 metadata，并持有每次使用的 lease；重复图片和跨材质共享
+均精确计数，容量失败保留旧状态并支持 quiet-frame 重试。
+
+authored snapshot 独立于 VT residency 改写：同 revision 的相同作者输入可安全重抽取，作者
+输入被改则拒绝。同引用、同作者 texture rows 的数值更新验证 live leases 后复用 runtime rows，
+省去整 heap 克隆及图片重新 acquire/release。未捕获真实 source 时撤销 readiness，不以空 VT
+或白图通过材质上传；正常帧检查借用 lease，避免新增临时图片 map。
+
+真实 MaterialX image bindings 与主世界 `Assets<Image>` 已在默认主帧验证：三层六张独立图片，
+颜色、普通法线、带方差法线的逐项更新，以及非法格式、图片移除、同身份修复、新身份替换。
+两种层序共 26 张逐像素 golden，response/HDR 误差门限不变；更新保持实际 pipeline IDs、
+execution epoch 及不变图片槽位，新图片身份替换则只使对应槽位换代。严格物理 Metal 主帧
+**8/8**，app material 筛选 **190/0**，Native 准入/extraction **13/0 + 12/0**，见核验文档 §8.35。
+
+这是 1×1 图片与 semantic 0/3/11 的生产切片；完整尺寸/mip/过滤/semantic 与多材质矩阵、
+透明/阴影、真实 GI、runtime ParameterBlend、完整层间传输、独立 PT 整图、作者工具、跨后端
+和性能预算继续开放。槽位稳定与避免 heap 克隆不转换成 GPU 毫秒或 P50/P95/P99 预算通过。
 
 ### 17.8 核心分层之后的次时代升级路线
 

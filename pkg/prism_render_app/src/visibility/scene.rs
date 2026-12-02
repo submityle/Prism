@@ -15,6 +15,8 @@ use prism_render_visibility::{
 };
 use prism_transform::ecs::TransformEcsError;
 
+use crate::material::TextureRequest;
+
 /// Most recent cull result for one camera. Work stays associated with its view.
 pub struct PrismViewResult {
     /// Current parameters and previous clip matrix supplied to `cull_view`.
@@ -31,6 +33,14 @@ pub struct PrismViewResult {
 /// Native execution binding is rejected before the main-world scene is mutated.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaterialPublicationError {
+    /// Requests must name every texture row, in its authored order.
+    TextureRequestCountMismatch { expected: usize, actual: usize },
+    /// A request's semantic must match the corresponding authored row.
+    TextureRequestSemanticMismatch {
+        row: usize,
+        expected: u32,
+        actual: u32,
+    },
     /// The duplicated response identity in the authoring/runtime envelope was
     /// changed independently of the canonical record.
     RecordOpticalProgramMismatch,
@@ -50,6 +60,22 @@ pub enum MaterialPublicationError {
 impl core::fmt::Display for MaterialPublicationError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::TextureRequestCountMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "material expects {expected} texture requests, received {actual}"
+                )
+            }
+            Self::TextureRequestSemanticMismatch {
+                row,
+                expected,
+                actual,
+            } => {
+                write!(
+                    formatter,
+                    "material texture request {row} has semantic {actual}, expected {expected}"
+                )
+            }
             Self::RecordOpticalProgramMismatch => {
                 formatter.write_str("material record and runtime response optical programs differ")
             }
@@ -86,6 +112,7 @@ pub struct PrismRenderScene {
     pub(super) geometry: BTreeMap<GeometryHandle, GeometryLodChain>,
     pub(super) materials: BTreeMap<SceneMaterialHandle, MaterialRecord>,
     pub(super) material_dynamic: BTreeMap<SceneMaterialHandle, DynamicChannels>,
+    material_textures: BTreeMap<SceneMaterialHandle, Vec<(u32, TextureRequest)>>,
     pub(super) entities: BTreeMap<Entity, SceneHandle>,
     pub(super) owners: BTreeMap<SceneHandle, Entity>,
     pub(super) views: BTreeMap<Entity, PrismViewResult>,
@@ -144,6 +171,7 @@ impl Default for PrismRenderScene {
             geometry: BTreeMap::new(),
             materials: BTreeMap::new(),
             material_dynamic: BTreeMap::new(),
+            material_textures: BTreeMap::new(),
             entities: BTreeMap::new(),
             owners: BTreeMap::new(),
             views: BTreeMap::new(),
@@ -188,7 +216,9 @@ impl PrismRenderScene {
     }
     /// Register or replace a material, consumed afresh by every cull.
     pub fn insert_material(&mut self, record: MaterialRecord) {
-        if self.materials.get(&record.handle) != Some(&record) {
+        self.remove_other_material_generations(record.handle);
+        let cleared_refs = self.material_textures.remove(&record.handle).is_some();
+        if self.materials.get(&record.handle) != Some(&record) || cleared_refs {
             let handle = record.handle;
             self.materials.insert(record.handle, record);
             self.material_dynamic
@@ -212,6 +242,8 @@ impl PrismRenderScene {
     ) -> Result<(), MaterialPublicationError> {
         validate_material_bundle(&record, &tables)?;
         let handle = record.handle;
+        self.remove_other_material_generations(handle);
+        self.material_textures.remove(&handle);
         self.materials.insert(handle, record);
         self.material_dynamic
             .insert(handle, DynamicChannels::from_words(dynamic.to_words()));
@@ -247,11 +279,63 @@ impl PrismRenderScene {
         self.publish_material_bundle(response.record, dynamic, tables)?;
         Ok(optical_index)
     }
+
+    fn remove_other_material_generations(&mut self, handle: SceneMaterialHandle) {
+        self.materials
+            .retain(|other, _| other.index != handle.index || *other == handle);
+        self.material_dynamic
+            .retain(|other, _| other.index != handle.index || *other == handle);
+        self.material_textures
+            .retain(|other, _| other.index != handle.index || *other == handle);
+    }
+
+    /// Atomically publishes a runtime response, execution tables and ordered
+    /// image ownership. Texture metadata and per-layer partitions remain those
+    /// validated by the response's optical parameter block.
+    pub fn publish_material_runtime_response_with_textures(
+        &mut self,
+        response: MaterialRuntimeResponse,
+        dynamic: DynamicChannels,
+        tables: MaterialExecutionTables,
+        requests: Vec<(u32, TextureRequest)>,
+    ) -> Result<Option<OpticalProgramIndex>, MaterialPublicationError> {
+        if requests.len() != response.record.textures.len() {
+            return Err(MaterialPublicationError::TextureRequestCountMismatch {
+                expected: response.record.textures.len(),
+                actual: requests.len(),
+            });
+        }
+        for (row, (texture, (semantic, _))) in
+            response.record.textures.iter().zip(&requests).enumerate()
+        {
+            if texture.semantic != *semantic {
+                return Err(MaterialPublicationError::TextureRequestSemanticMismatch {
+                    row,
+                    expected: texture.semantic,
+                    actual: *semantic,
+                });
+            }
+        }
+        let handle = response.record.handle;
+        let optical_index = self.publish_material_runtime_response(response, dynamic, tables)?;
+        self.material_textures.insert(handle, requests);
+        Ok(optical_index)
+    }
+
+    /// Authored requests in the exact order of this material's texture rows.
+    /// `None` denotes a publication through the metadata-only API.
+    pub fn material_texture_requests(
+        &self,
+        handle: SceneMaterialHandle,
+    ) -> Option<&[(u32, TextureRequest)]> {
+        self.material_textures.get(&handle).map(Vec::as_slice)
+    }
     /// Unregister material; subsequent culls report missing material.
     pub fn remove_material(&mut self, handle: SceneMaterialHandle) -> Option<MaterialRecord> {
         let removed = self.materials.remove(&handle);
         if removed.is_some() {
             self.material_dynamic.remove(&handle);
+            self.material_textures.remove(&handle);
             self.material_epoch = self.material_epoch.wrapping_add(1).max(1);
         }
         removed

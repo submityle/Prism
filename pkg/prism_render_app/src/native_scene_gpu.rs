@@ -21,6 +21,7 @@ use prism_render_driver::{BufferId, BufferUsages, FrameSync, Instance, RenderDev
 use prism_render_material::{DynamicChannels, MaterialExecutionTables, MaterialRecord};
 use prism_render_runtime::RenderRuntime;
 
+use crate::material::TextureRequest;
 use crate::runtime_resource::RenderRuntimeResource;
 use crate::visibility::PrismRenderScene;
 
@@ -65,6 +66,9 @@ pub struct ExtractedNativeMaterials {
     pub records: Vec<MaterialRecord>,
     /// Sanitized runtime channels paired with the same material publication.
     pub dynamic: Vec<(SceneMaterialHandle, DynamicChannels)>,
+    /// Ordered authored image/fallback references from the same publication.
+    /// Missing entries denote metadata-only materials, not fallback images.
+    pub textures: Vec<(SceneMaterialHandle, Vec<(u32, TextureRequest)>)>,
     /// Whether the records differ from the previous extraction.
     pub changed: bool,
     /// The scene-owned execution table when its publication changed. `None`
@@ -365,6 +369,18 @@ where
             })
             .unwrap_or_default(),
         changed: material_changed || execution_changed,
+        textures: (material_changed || execution_changed)
+            .then(|| {
+                scene
+                    .material_records()
+                    .filter_map(|record| {
+                        scene
+                            .material_texture_requests(record.handle)
+                            .map(|requests| (record.handle, requests.to_vec()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         execution_tables: execution_changed
             .then(|| scene.execution_tables().cloned())
             .flatten(),
@@ -598,15 +614,10 @@ mod tests {
             ..Default::default()
         });
         let response = artifact
-            .compile_runtime_response_with_optical_resolver(
-                handle,
-                1,
-                &|schema, content_hash| {
-                    (schema == prism_render_material::ClosureSchemaId::new(9)
-                        && content_hash == 17)
-                        .then(|| OpticalTerminalPayload::new([0.2; 3], [0.7; 3]).unwrap())
-                },
-            )
+            .compile_runtime_response_with_optical_resolver(handle, 1, &|schema, content_hash| {
+                (schema == prism_render_material::ClosureSchemaId::new(9) && content_hash == 17)
+                    .then(|| OpticalTerminalPayload::new([0.2; 3], [0.7; 3]).unwrap())
+            })
             .expect("authoring response compiles");
 
         let plan = response.record.response_plan.clone();
@@ -834,12 +845,13 @@ mod tests {
             damage: 0.75,
             dissolve: 1.0,
         };
-        scene.publish_material_bundle(
-            fallback_material_record(handle, 1),
-            dynamic,
-            MaterialExecutionTables::builtin(),
-        )
-        .expect("builtin material bundle publishes");
+        scene
+            .publish_material_bundle(
+                fallback_material_record(handle, 1),
+                dynamic,
+                MaterialExecutionTables::builtin(),
+            )
+            .expect("builtin material bundle publishes");
         main.insert_resource(scene);
 
         extract_native_scene::<NullInstance>(&mut main, &mut secondary);

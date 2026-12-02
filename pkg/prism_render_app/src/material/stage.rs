@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use prism_asset::AssetId;
 use prism_ecs::prelude::{Res, ResMut, Resource};
 use prism_image::Image;
-use prism_render_architecture::gpu_scene::GpuCompletionValue;
+use prism_render_architecture::gpu_scene::{GpuCompletionValue, SceneMaterialHandle};
 use prism_render_driver::{FrameSync, Instance, RenderDevice, RenderQueue};
 use prism_render_material::{
     DynamicChannels, MaterialExecutionBinding, MaterialExecutionTables, MaterialRecord,
@@ -61,10 +61,23 @@ pub enum TextureResolutionError {
 /// One successful acquisition, not an authored dependency or an overflow
 /// fallback. Keep the lease's slot generation so cleanup cannot release a
 /// different residency created through the mutable texture-heap API.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct HeldTexture {
     image: AssetId<Image>,
     slot: BindlessSlot,
+}
+
+/// Authored input is independent of the registry's mutable VT residency rows.
+#[derive(Clone, PartialEq)]
+struct NativeAuthoredMaterial {
+    record: MaterialRecord,
+    textures: Option<Vec<(u32, TextureRequest)>>,
+}
+
+#[derive(Debug)]
+pub(super) enum NativeMaterialPublicationError {
+    Registry(MaterialRegistryError),
+    Texture(TextureResolutionError),
 }
 
 /// The render world's material registry.
@@ -90,6 +103,9 @@ pub struct RenderMaterials {
     held: BTreeMap<u32, Vec<HeldTexture>>,
     /// Publication number for the authored texture heap bindings.
     texture_binding_version: u64,
+    native_authored: BTreeMap<SceneMaterialHandle, NativeAuthoredMaterial>,
+    /// A retirement fence or heap pressure may outlive the extraction event.
+    pending_native: Option<ExtractedNativeMaterials>,
 }
 
 impl RenderMaterials {
@@ -102,6 +118,8 @@ impl RenderMaterials {
             textures: TextureSlotHeap::default(),
             held: BTreeMap::new(),
             texture_binding_version: 0,
+            native_authored: BTreeMap::new(),
+            pending_native: None,
         }
     }
 
@@ -123,6 +141,8 @@ impl RenderMaterials {
             textures: TextureSlotHeap::default(),
             held: BTreeMap::new(),
             texture_binding_version: 0,
+            native_authored: BTreeMap::new(),
+            pending_native: None,
         }
     }
 
@@ -166,26 +186,29 @@ impl RenderMaterials {
         index: u32,
         requests: impl IntoIterator<Item = (u32, TextureRequest)>,
     ) -> Result<Vec<prism_render_material::GpuMaterialTexture>, TextureResolutionError> {
-        // Resolve against a private heap snapshot. This releases the old
-        // material leases before reacquiring slots, while preserving the
-        // published heap and leases if any request exceeds capacity.
+        // Reuse individual live leases, including repeated uses of one image.
+        // Only surplus leases are released in the private candidate heap.
+        // This both preserves generations on numeric updates and lets a full
+        // heap replace images without mutating published state on overflow.
         let requests: Vec<_> = requests.into_iter().collect();
-        let requested_images: BTreeSet<_> = requests
-            .iter()
-            .filter_map(|(_, request)| match request {
-                TextureRequest::Image(image) => Some(*image),
-                TextureRequest::Fallback(_) => None,
-            })
-            .collect();
+        let mut needed = BTreeMap::<AssetId<Image>, usize>::new();
+        for (_, request) in &requests {
+            if let TextureRequest::Image(image) = request {
+                *needed.entry(*image).or_default() += 1;
+            }
+        }
         let previous = self.held.get(&index).cloned().unwrap_or_default();
         let mut heap = self.textures.clone();
-        // Keep omitted old images resident until the replacement is known to
-        // fit. Releasing only images that are being re-resolved both preserves
-        // the published material on overflow and advances a same-image slot
-        // generation for stale-row rejection.
+        let mut retained = BTreeMap::<AssetId<Image>, Vec<BindlessSlot>>::new();
         for held in &previous {
-            if requested_images.contains(&held.image) && heap.slot_of(held.image) == Some(held.slot)
-            {
+            if heap.slot_of(held.image) != Some(held.slot) {
+                continue;
+            }
+            let remaining = needed.entry(held.image).or_default();
+            if *remaining != 0 {
+                *remaining -= 1;
+                retained.entry(held.image).or_default().push(held.slot);
+            } else {
                 heap.release(held.image);
             }
         }
@@ -194,14 +217,16 @@ impl RenderMaterials {
         for (semantic, request) in requests {
             let slot = match request {
                 TextureRequest::Image(image) => {
-                    let slot = match heap.acquire(image) {
-                        Ok(slot) => slot,
-                        Err(TextureHeapAcquireError::CapacityExhausted) => {
-                            return Err(TextureResolutionError::CapacityExhausted {
-                                material_index: index,
-                                semantic,
-                            });
-                        }
+                    let slot = match retained.get_mut(&image).and_then(Vec::pop) {
+                        Some(slot) => slot,
+                        None => heap.acquire(image).map_err(|error| match error {
+                            TextureHeapAcquireError::CapacityExhausted => {
+                                TextureResolutionError::CapacityExhausted {
+                                    material_index: index,
+                                    semantic,
+                                }
+                            }
+                        })?,
                     };
                     images.push(HeldTexture { image, slot });
                     slot
@@ -220,20 +245,169 @@ impl RenderMaterials {
                 slot.index,
             ));
         }
-        for held in &previous {
-            if !requested_images.contains(&held.image)
-                && heap.slot_of(held.image) == Some(held.slot)
-            {
-                heap.release(held.image);
-            }
-        }
         self.textures = heap;
-        self.texture_binding_version = self.texture_binding_version.wrapping_add(1);
+        if previous != images {
+            self.texture_binding_version = self.texture_binding_version.wrapping_add(1);
+        }
         self.held.remove(&index);
         if !images.is_empty() {
             self.held.insert(index, images);
         }
         Ok(rows)
+    }
+
+    /// Resolve addresses before registry admission, and roll back ownership if
+    /// admission fails. Keep an exact authored snapshot, never a VT-mutated row,
+    /// for same-revision comparison.
+    pub(super) fn publish_native_record(
+        &mut self,
+        authored: &MaterialRecord,
+        requests: Option<&[(u32, TextureRequest)]>,
+    ) -> Result<MaterialRecord, NativeMaterialPublicationError> {
+        use NativeMaterialPublicationError::{Registry, Texture};
+        if let Some(previous) = self.native_authored.get(&authored.handle) {
+            if previous.record == *authored && previous.textures.as_deref() == requests {
+                if let Some(current) = self.registry.get(authored.handle) {
+                    return Ok(current.clone());
+                }
+            } else if authored.revision <= previous.record.revision {
+                return Err(Registry(MaterialRegistryError::StaleRevision {
+                    current: previous.record.revision,
+                    incoming: authored.revision,
+                }));
+            }
+            if previous.textures.as_deref() == requests
+                && previous.record.textures == authored.textures
+                && let Some(requests) = requests
+                && let Some(current) = self.registry.get(authored.handle)
+                && authored.revision > current.revision
+                && self.native_texture_leases_live(
+                    authored.handle.index,
+                    requests,
+                    &current.textures,
+                )
+            {
+                // A numeric update has no heap transaction. Preserve the VT
+                // owner's runtime metadata as well as stable address words;
+                // compare the complete authored rows above so an authored
+                // metadata edit can never be hidden by that runtime state.
+                let mut resolved = authored.clone();
+                resolved.textures.clone_from(&current.textures);
+                self.registry.publish(resolved.clone()).map_err(Registry)?;
+                self.native_authored.insert(
+                    authored.handle,
+                    NativeAuthoredMaterial {
+                        record: authored.clone(),
+                        textures: Some(requests.to_vec()),
+                    },
+                );
+                return Ok(resolved);
+            }
+        }
+        if let Some(current) = self.registry.get(authored.handle) {
+            if current == authored && requests.is_none() {
+                self.native_authored.insert(
+                    authored.handle,
+                    NativeAuthoredMaterial {
+                        record: authored.clone(),
+                        textures: None,
+                    },
+                );
+                return Ok(current.clone());
+            }
+            if authored.revision <= current.revision {
+                return Err(Registry(MaterialRegistryError::StaleRevision {
+                    current: current.revision,
+                    incoming: authored.revision,
+                }));
+            }
+        }
+        if let Some(requests) = requests {
+            if requests.len() != authored.textures.len()
+                || requests
+                    .iter()
+                    .zip(&authored.textures)
+                    .any(|((semantic, _), row)| *semantic != row.semantic)
+            {
+                return Err(Registry(MaterialRegistryError::InvalidOpticalParameters));
+            }
+        }
+        let index = authored.handle.index;
+        let old_heap = self.textures.clone();
+        let old_held = self.held.get(&index).cloned();
+        let old_version = self.texture_binding_version;
+        let mut resolved = authored.clone();
+        if let Some(requests) = requests {
+            let rows = self
+                .resolve_textures(index, requests.iter().copied())
+                .map_err(Texture)?;
+            for (metadata, address) in resolved.textures.iter_mut().zip(rows) {
+                // Layer UV/VT contracts belong to the authored input. Only
+                // these heap-owned address words are allocated by rendering.
+                metadata.index = address.index;
+                metadata.generation = address.generation;
+                metadata.sampler_index = address.sampler_index;
+            }
+        }
+        let result = if self.registry.get(authored.handle).is_some() {
+            self.registry.publish(resolved.clone())
+        } else {
+            self.registry.adopt_and_publish(resolved.clone())
+        };
+        if let Err(error) = result {
+            self.textures = old_heap;
+            self.texture_binding_version = old_version;
+            self.held.remove(&index);
+            if let Some(held) = old_held {
+                self.held.insert(index, held);
+            }
+            return Err(Registry(error));
+        }
+        if requests.is_none() {
+            self.release_textures(index);
+        }
+        self.native_authored.insert(
+            authored.handle,
+            NativeAuthoredMaterial {
+                record: authored.clone(),
+                textures: requests.map(|requests| requests.to_vec()),
+            },
+        );
+        Ok(resolved)
+    }
+
+    fn native_texture_leases_live(
+        &self,
+        index: u32,
+        requests: &[(u32, TextureRequest)],
+        rows: &[prism_render_material::GpuMaterialTexture],
+    ) -> bool {
+        if requests.len() != rows.len() {
+            return false;
+        }
+        let mut held = self.held.get(&index).into_iter().flatten();
+        for ((semantic, request), row) in requests.iter().zip(rows) {
+            let slot = match request {
+                TextureRequest::Image(image) => {
+                    let Some(lease) = held.next() else {
+                        return false;
+                    };
+                    if lease.image != *image || self.textures.slot_of(*image) != Some(lease.slot) {
+                        return false;
+                    }
+                    lease.slot
+                }
+                TextureRequest::Fallback(fallback) => TextureSlotHeap::fallback_slot(*fallback),
+            };
+            if row.semantic != *semantic
+                || row.index != slot.index
+                || row.generation != slot.generation
+                || row.sampler_index != slot.index
+            {
+                return false;
+            }
+        }
+        held.next().is_none()
     }
 
     /// The bindless slot an image currently occupies, if it is resident.
@@ -248,21 +422,25 @@ impl RenderMaterials {
     /// and never drains the registry's buffer-upload dirty queue.
     #[must_use]
     pub fn referenced_texture_images(&self) -> BTreeMap<AssetId<Image>, BindlessSlot> {
-        let mut images = BTreeMap::new();
-        for (&index, held) in &self.held {
-            let Some(record) = self.registry.record_at(index) else {
-                continue;
-            };
-            for lease in held {
-                if record.textures.iter().any(|row| {
-                    row.index == lease.slot.index && row.generation == lease.slot.generation
-                }) && self.textures.slot_of(lease.image) == Some(lease.slot)
-                {
-                    images.insert(lease.image, lease.slot);
-                }
-            }
-        }
-        images
+        self.referenced_texture_image_leases().collect()
+    }
+
+    /// Borrow live rows for admission without allocating another image map on
+    /// every quiet frame. Repeated images intentionally retain their leases.
+    fn referenced_texture_image_leases(
+        &self,
+    ) -> impl Iterator<Item = (AssetId<Image>, BindlessSlot)> + '_ {
+        self.held.iter().flat_map(move |(&index, held)| {
+            let record = self.registry.record_at(index);
+            held.iter().filter_map(move |lease| {
+                (record.is_some_and(|record| {
+                    record.textures.iter().any(|row| {
+                        row.index == lease.slot.index && row.generation == lease.slot.generation
+                    })
+                }) && self.textures.slot_of(lease.image) == Some(lease.slot))
+                .then_some((lease.image, lease.slot))
+            })
+        })
     }
 
     /// Drops every tracked slot reference `index` holds, without releasing a
@@ -411,9 +589,14 @@ pub(crate) fn reconcile_native_materials<I>(
     I::Queue: Send + Sync + FrameSync + 'static,
     I::Surface: Send + Sync + 'static,
 {
-    if !extracted.changed && !extracted.execution_tables_changed {
+    let mut snapshot = if extracted.changed || extracted.execution_tables_changed {
+        extracted.clone()
+    } else if let Some(pending) = materials.pending_native.take() {
+        pending
+    } else {
         return;
-    }
+    };
+    materials.pending_native = None;
 
     if extracted.execution_tables_changed {
         let handles: Vec<_> = (1..materials.registry().capacity())
@@ -443,12 +626,17 @@ pub(crate) fn reconcile_native_materials<I>(
             .unwrap_or_else(|error| panic!("native execution table install failed: {error:?}"));
     }
 
-    let incoming: BTreeMap<_, _> = extracted
+    let incoming: BTreeMap<_, _> = snapshot
         .records
         .iter()
         .map(|record| (record.handle.index, record))
         .collect();
-    let incoming_dynamic: BTreeMap<_, _> = extracted.dynamic.iter().copied().collect();
+    let incoming_dynamic: BTreeMap<_, _> = snapshot.dynamic.iter().copied().collect();
+    let incoming_textures: BTreeMap<_, _> = snapshot
+        .textures
+        .iter()
+        .map(|(handle, requests)| (*handle, requests.as_slice()))
+        .collect();
     let completed = GpuCompletionValue(runtime.runtime().completed_value());
     materials.registry_mut().reclaim_completed(completed);
 
@@ -464,6 +652,7 @@ pub(crate) fn reconcile_native_materials<I>(
             continue;
         }
         materials.release_textures(record.handle.index);
+        materials.native_authored.remove(&record.handle);
         materials
             .registry_mut()
             .retire(
@@ -483,35 +672,29 @@ pub(crate) fn reconcile_native_materials<I>(
     // Publish only records whose exact handle can be admitted this frame. A
     // generation replacement that is still retiring stays fail-closed until a
     // later extraction observes completed GPU work.
-    for record in extracted.records.iter().cloned() {
+    let mut pending = false;
+    for record in &snapshot.records {
         if retired.contains(&record.handle.index) {
+            pending = true;
             continue;
         }
-        match materials.registry().get(record.handle) {
-            Some(current) if current == &record => {}
-            Some(current) if record.revision > current.revision => {
-                materials
-                    .publish(record.clone())
-                    .unwrap_or_else(|error| panic!("native material republish failed: {error:?}"));
+        let record = match materials
+            .publish_native_record(record, incoming_textures.get(&record.handle).copied())
+        {
+            Ok(record) => record,
+            Err(NativeMaterialPublicationError::Texture(
+                TextureResolutionError::CapacityExhausted { .. },
+            ))
+            | Err(NativeMaterialPublicationError::Registry(
+                MaterialRegistryError::InvalidHandle(_),
+            )) => {
+                // Heap pressure and a still-retiring generation are retried
+                // even when the authoritative scene has no newer extraction.
+                pending = true;
+                continue;
             }
-            Some(current) => panic!(
-                "native material revision did not advance for {:?}: current={}, incoming={}",
-                record.handle, current.revision, record.revision
-            ),
-            None => {
-                if materials
-                    .registry()
-                    .record_at(record.handle.index)
-                    .is_some()
-                {
-                    continue;
-                }
-                materials
-                    .registry_mut()
-                    .adopt_and_publish(record.clone())
-                    .unwrap_or_else(|error| panic!("native material adoption failed: {error:?}"));
-            }
-        }
+            Err(error) => panic!("native material publication failed: {error:?}"),
+        };
         if let Some(binding) = materials.execution_binding_for_record(&record) {
             materials
                 .registry_mut()
@@ -533,6 +716,10 @@ pub(crate) fn reconcile_native_materials<I>(
             .unwrap_or_else(|error| panic!("native dynamic channel publication failed: {error:?}"));
         scene_registry.insert_material(record);
     }
+    if pending {
+        snapshot.execution_tables_changed = false;
+        materials.pending_native = Some(snapshot);
+    }
 }
 
 /// Publishes the bindless authored-image arrays after GPU images and material
@@ -550,6 +737,22 @@ pub(crate) fn prepare_native_texture_bindings<I>(
     I::Queue: Send + Sync + FrameSync + 'static,
     I::Surface: Send + Sync + 'static,
 {
+    if materials
+        .referenced_texture_images()
+        .keys()
+        .any(|image| images.get(*image).is_none())
+    {
+        // A dynamic slot backed by a default white view is not a prepared
+        // authored image. Revoke the direct publication until preparation
+        // supplies every referenced view; existing frame leases stay owned.
+        if bindings.device_generation() != runtime.runtime().device_generation() {
+            if let Some(owner) = bindings.snapshot() {
+                owner.abandon_device();
+            }
+        }
+        *bindings = NativeMaterialTextureBindings::default();
+        return;
+    }
     bindings.prepare(
         runtime.runtime().device_handle(),
         runtime.runtime().queue(),
@@ -590,9 +793,9 @@ pub(crate) fn sync_material_buffers<I>(
     mut materials: ResMut<RenderMaterials>,
     mut stats: ResMut<MaterialUploadStats>,
     runtime: Res<RenderRuntimeResource<I>>,
-    (config, scheduler, owner, sources): (
+    (config, mut scheduler, owner, sources): (
         Option<Res<crate::config::RenderAppConfig>>,
-        Option<Res<NativeVtScheduler>>,
+        Option<ResMut<NativeVtScheduler>>,
         Option<Res<NativeMaterialVt<I::Device>>>,
         Option<Res<NativeVtSources>>,
     ),
@@ -603,6 +806,29 @@ pub(crate) fn sync_material_buffers<I>(
     I::Queue: Send + Sync + FrameSync + 'static,
     I::Surface: Send + Sync + 'static,
 {
+    if let Some(sources) = sources.as_deref() {
+        let missing: Vec<_> = materials
+            .referenced_texture_image_leases()
+            .filter_map(|(image, slot)| {
+                sources
+                    .get(slot.index)
+                    .is_none_or(|source| source.image() != image)
+                    .then_some(slot.index)
+            })
+            .collect();
+        if !missing.is_empty() {
+            // The extraction finalizer can precede this frame's reconcile.
+            // An empty VT publication must not make new image rows ready.
+            if let Some(scheduler) = scheduler.as_deref_mut() {
+                scheduler.invalidate();
+            }
+            stats.native_vt_ready = false;
+            stats
+                .native_vt_errors
+                .extend(missing.into_iter().map(NativeVtError::MissingSource));
+            return;
+        }
+    }
     if !crate::plugin::native_vt_resources_ready(
         config.is_some(),
         scheduler.as_deref(),
@@ -644,8 +870,7 @@ pub(crate) fn sync_material_buffers<I>(
         }
         Err(ExecutionTableSyncError::InvalidOpticalProgram) => {
             stats.execution_tables_ready = false;
-            stats.execution_tables_error =
-                Some(ExecutionTableSyncError::InvalidOpticalProgram);
+            stats.execution_tables_error = Some(ExecutionTableSyncError::InvalidOpticalProgram);
             buffers.set_execution_table_version(execution_buffers.execution_table_version());
             return;
         }

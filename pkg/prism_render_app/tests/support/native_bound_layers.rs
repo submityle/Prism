@@ -158,9 +158,20 @@ impl LayeredSurfaceProvider for AssetProvider<'_> {
 fn reference_pixels(response: &MaterialRuntimeResponse, width: u32, height: u32) -> Vec<[f32; 16]> {
     let program = response.optical_program.as_ref().unwrap();
     let block = response.record.optical_parameters.as_ref().unwrap();
+    let provider = AssetProvider { program, block };
+    reference_pixels_with_provider(response, width, height, &provider)
+}
+
+fn reference_pixels_with_provider(
+    response: &MaterialRuntimeResponse,
+    width: u32,
+    height: u32,
+    provider: &impl LayeredSurfaceProvider,
+) -> Vec<[f32; 16]> {
+    let program = response.optical_program.as_ref().unwrap();
+    let block = response.record.optical_parameters.as_ref().unwrap();
     let compiled = CompiledLayeredResponse::compile(program.clone()).unwrap();
     let mut workspace = compiled.workspace();
-    let provider = AssetProvider { program, block };
     let mut image = vec![[0.0; 16]; (width * height) as usize];
     for (index, pixel) in image.iter_mut().enumerate() {
         let x = 2.0 * (index as u32 % width) as f32 / width as f32 + 1.0 / width as f32 - 1.0;
@@ -182,7 +193,7 @@ fn reference_pixels(response: &MaterialRuntimeResponse, width: u32, height: u32)
             uv_footprint_area: Some(4.0 / (width * height) as f32),
         };
         compiled
-            .prepare_with_inputs(&mut workspace, &provider, &context, block)
+            .prepare_with_inputs(&mut workspace, provider, &context, block)
             .unwrap();
         let value = compiled
             .integrate_direct_samples(
@@ -202,6 +213,11 @@ fn reference_pixels(response: &MaterialRuntimeResponse, width: u32, height: u32)
         pixel[15] = value.alpha;
     }
     image
+}
+
+mod textures {
+    use super::*;
+    include!("native_bound_layer_textures.rs");
 }
 
 fn edit_response(

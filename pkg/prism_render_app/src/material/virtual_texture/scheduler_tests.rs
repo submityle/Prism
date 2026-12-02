@@ -242,9 +242,17 @@ fn scheduler_reused_slot_generation_rejects_old_feedback_but_accepts_fresh_origi
     let source = Arc::clone(s.fixture.sources.get(old_slot.index).unwrap());
     let fine = key(old_slot.index, 0, 0);
 
-    // Resolve the same image again, releasing its last tracked lease first.
-    // Only the slot generation changes: owner, heap and source stay identical.
+    // Re-resolving a retained image preserves its lease. Explicitly release
+    // the last lease to exercise actual slot reuse with a new generation;
+    // owner, heap allocation and immutable source remain identical.
     let f = &mut s.fixture;
+    let stable = f
+        .materials
+        .resolve_textures(f.handle.index, [(11, TextureRequest::Image(image_id(1)))])
+        .expect("retained image stays resident");
+    assert_eq!(stable[0].generation, old_slot.generation);
+    assert_eq!(f.materials.texture_slot(image_id(1)), Some(old_slot));
+    assert_eq!(f.materials.release_textures(f.handle.index), 1);
     let rows = f
         .materials
         .resolve_textures(f.handle.index, [(11, TextureRequest::Image(image_id(1)))])

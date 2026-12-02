@@ -186,8 +186,9 @@ pub use material::virtual_texture::{
 };
 pub use material::{
     BindlessSlot, FallbackTextures, MaterialBindingLayout, MaterialParameterBuffers,
-    MaterialSyncReport, MaterialTextureSlots, MaterialUploadStats, ParameterHeap, RenderMaterials,
-    TextureFallback, TextureHeapStats, TextureRequest, TextureSlotHeap,
+    MaterialSyncReport, MaterialTextureSlots, MaterialUploadStats, NativeVtSourceIssue,
+    NativeVtSourceStatus, ParameterHeap, RenderMaterials, TextureFallback, TextureHeapStats,
+    TextureRequest, TextureSlotHeap,
 };
 pub use mesh::deformation::{
     DeformationCache, DeformationCacheError, DeformationOutput, DeformationSource,

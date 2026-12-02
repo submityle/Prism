@@ -8,11 +8,16 @@ Native/GI 静态程序逐入射方向组合独立 OpenPBR 终端，分别传播�
 发光和 coverage；每层参数/纹理及 v3 光学源来自同代参数 span。CPU 动态 workspace 与
 重编图 oracle 已对照，并修复退出介质 `eta<1` 被表面 helper 钳位的问题。
 
-独立 shader fixtures 的原 response 0.003 / HDR 0.004 门限保持。最新默认主帧严格 Metal
+独立 shader fixtures 的原 response 0.003 / HDR 0.004 门限保持。前次默认主帧严格 Metal
 **7/7** 含真实 bound `MaterialArtifact` 的两涂层/金属基底发布与逐像素读回、层序及数值更新。
 GI 独立 fixture 仍为单位探针上下文；完整作者资产/逐层纹理矩阵、真实 GI、透明/阴影、
 runtime ParameterBlend、response MaskBlend 与层栈的完整组合、独立 PT 整图以及跨后端/
 性能验收仍开放。证据见材质核验报告 §8.34。
+
+最新严格 Metal 默认主帧 **8/8** 进一步覆盖真实作者图片→VT→层栈采样→response/HDR：
+三层各有独立颜色与法线图，普通 normal alpha 忽略、variance alpha 按显式 semantic 消费；
+两种层序共 26 张图像保持原误差门限。失效/移除 source 后不提交旧纹理帧，修复或换图片后
+恢复。该 1×1、semantic 0/3/11 切片不扩张为 GI/透明/阴影或完整纹理矩阵，见核验报告 §8.35。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

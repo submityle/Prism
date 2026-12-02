@@ -11,10 +11,15 @@ bound 布局。原始 authored 图 hash 与完整节点顺序另用于 owner adm
 
 严格物理 Metal 已验证同一 Native fixture/pipeline 上的层参数、纹理与光学源更新；GI 多个
 独立 hit 材质也共享同一程序。跨定义的字节相同源码已共享 source-owner 入口，保留精确
-authored 图 admission。最新默认主帧 **7/7** 验证数值更新实际提交的 render/compute pipeline
+authored 图 admission。前次默认主帧 **7/7** 验证数值更新实际提交的 render/compute pipeline
 ID 序列保持；同一 catalog publication receipt 的参数更新不推进 execution epoch，不重传
 执行表。receipt 只随实际表内容改变；独立重建仍保守重新发布。完整 driver binary、跨设备
 与性能门禁仍开放，详见材质核验报告 §8.34。
+
+最新默认主帧严格 Metal **8/8** 还验证逐层真实图片内容/normal/variance 更新继续复用实际
+render/compute pipeline IDs 与 execution epoch。数值更新在引用和作者 rows 未变时保留
+当前 runtime texture rows，不克隆 heap 或重新 acquire/release；换图片身份仅换对应槽位
+generation。完整 driver binary/跨设备/帧预算仍开放，详见材质核验报告 §8.35。
 
 ## 历史审计结论（2026-11-12，native Prism）
 
