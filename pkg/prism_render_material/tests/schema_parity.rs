@@ -19,6 +19,7 @@ use prism_render_material::{
 #[test]
 fn surface_schema_tracks_the_runtime_material_abi_version() {
     assert_eq!(surface_schema().abi_version, MATERIAL_ABI_VERSION);
+    assert_eq!(MATERIAL_ABI_VERSION, 10);
 }
 
 /// The same authored fat parameters used by the `surface.rs` unit tests, so the

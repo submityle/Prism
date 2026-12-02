@@ -72,6 +72,10 @@ impl MaterialDefinition {
             || template.response_plan != normalized.plan
             || template.optical_program != normalized.optical_program
             || !matches!(template.surface.thin_walled, 0.0 | 1.0)
+            || template
+                .textures
+                .iter()
+                .any(|row| !row.sampler_policy().is_valid())
             || template.optical_parameters.as_ref().is_some_and(|p| {
                 p.validate_textures(&template.textures).is_err()
                     || !template

@@ -10,6 +10,7 @@
 //   word 2 = (page_x << 16) | page_y
 //   word 3 = physical slot
 // Entries are sorted by unsigned lexicographic order over words 0..2.
+import prism_render_material::shaders::material::PrismMaterialTexture;
 //
 // AtlasGeometry defines slot -> array-layer/tile-origin and tile extent, but
 // does not define a texel gutter or the uploaded tile's content footprint.
@@ -344,4 +345,195 @@ fn material_vt_resolve(
         if !request.valid { return miss; }
     }
     return miss;
+}
+
+// The policy travels in the same immutable row as texture generation and VT
+// identity. This scalar-LOD entry is isotropic; directional footprints have a
+// separate caller contract and cannot be recovered from an anisotropy cap.
+struct MaterialVirtualTextureSample {
+    valid: bool,
+    value: vec4<f32>,
+    resolved_mip: u32,
+}
+
+fn material_sampler_is_valid(row: PrismMaterialTexture) -> bool {
+    let flags = row.sampler_flags;
+    if (flags & ~511u) != 0u || ((flags >> 7u) & 3u) == 3u
+        || (row.sampler_lod_min & 0x7f800000u) == 0x7f800000u
+        || (row.sampler_lod_max & 0x7f800000u) == 0x7f800000u
+        || row.sampler_anisotropy < 1u || row.sampler_anisotropy > 16u {
+        return false;
+    }
+    let low = bitcast<f32>(row.sampler_lod_min);
+    let high = bitcast<f32>(row.sampler_lod_max);
+    return low >= 0.0 && high >= low
+        && (row.sampler_anisotropy == 1u || (flags & 112u) == 112u);
+}
+
+fn material_sampler_border(flags: u32) -> vec4<f32> {
+    let color = (flags >> 7u) & 3u;
+    if color == 2u { return vec4<f32>(1.0); }
+    if color == 1u { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    return vec4<f32>(0.0);
+}
+
+fn material_sampler_uv(value: f32, mode: u32) -> f32 {
+    if mode == 0u { return clamp(value, 0.0, 1.0); }
+    if mode == 1u { return fract(value); }
+    if mode == 2u {
+        let period = value - 2.0 * floor(value * 0.5);
+        return 1.0 - abs(period - 1.0);
+    }
+    // Far border samples are pure border at every mip. Bounding coordinates
+    // here avoids overflowing signed texel math for finite authored UVs.
+    return clamp(value, -1.0, 2.0);
+}
+
+fn material_sampler_index(value: i32, size: i32, mode: u32) -> i32 {
+    if mode == 0u { return clamp(value, 0, size - 1); }
+    if mode == 3u {
+        if value < 0 || value >= size { return -1; }
+        return value;
+    }
+    if mode == 1u { return ((value % size) + size) % size; }
+    let period = 2 * size;
+    let mirrored = ((value % period) + period) % period;
+    return select(period - mirrored - 1, mirrored, mirrored < size);
+}
+
+fn material_vt_record_resolution(
+    config: MaterialVirtualTextureConfig,
+    row: PrismMaterialTexture,
+    uv: vec2<f32>,
+    mip: u32,
+) -> MaterialVirtualTextureResolution {
+    if row.virtual_texture_id == 0xfffffffeu {
+        var out = material_vt_empty_resolution(true);
+        if row.virtual_texture_width > config.page_size
+            || row.virtual_texture_height > config.page_size
+            || !material_vt_slot_is_valid(row.index, config) { return out; }
+        out.hit = true;
+        out.slot = row.index;
+        out.resolved_mip = 0u;
+        out.atlas_layer = row.index / (config.tiles_per_row * config.tiles_per_row);
+        out.page_local_uv = uv * vec2<f32>(f32(row.virtual_texture_width), f32(row.virtual_texture_height)) / f32(config.page_size);
+        out.atlas_uv = material_vt_atlas_uv(out.page_local_uv, row.index, config.tile_extent_px,
+            config.tiles_per_row, config.page_size, config.gutter_px);
+        return out;
+    }
+    return material_vt_resolve(config, row.virtual_texture_id, 0u,
+        row.virtual_texture_width, row.virtual_texture_height, uv, f32(mip));
+}
+
+fn material_vt_fetch_texel(
+    atlas: texture_2d_array<f32>,
+    config: MaterialVirtualTextureConfig,
+    row: PrismMaterialTexture,
+    coordinate: vec2<i32>,
+    extent: vec2<u32>,
+    mip: u32,
+) -> MaterialVirtualTextureSample {
+    var out: MaterialVirtualTextureSample;
+    let x = material_sampler_index(coordinate.x, i32(extent.x), row.sampler_flags & 3u);
+    let y = material_sampler_index(coordinate.y, i32(extent.y), (row.sampler_flags >> 2u) & 3u);
+    if x < 0 || y < 0 {
+        out.valid = true;
+        out.value = material_sampler_border(row.sampler_flags);
+        out.resolved_mip = mip;
+        return out;
+    }
+    let uv = (vec2<f32>(f32(x), f32(y)) + vec2<f32>(0.5)) / vec2<f32>(extent);
+    let resolution = material_vt_record_resolution(config, row, uv, mip);
+    if !resolution.hit { return out; }
+    let physical_extent = textureDimensions(atlas);
+    let address = vec2<i32>(floor(resolution.atlas_uv * vec2<f32>(physical_extent)));
+    if any(address < vec2<i32>(0)) || any(address >= vec2<i32>(physical_extent))
+        || resolution.atlas_layer >= textureNumLayers(atlas) { return out; }
+    out.value = textureLoad(atlas, address, i32(resolution.atlas_layer), 0);
+    out.valid = true;
+    out.resolved_mip = resolution.resolved_mip;
+    return out;
+}
+
+fn material_vt_sample_level(
+    atlas: texture_2d_array<f32>,
+    atlas_sampler: sampler,
+    config: MaterialVirtualTextureConfig,
+    row: PrismMaterialTexture,
+    uv: vec2<f32>,
+    mip: u32,
+    linear: bool,
+) -> MaterialVirtualTextureSample {
+    var out: MaterialVirtualTextureSample;
+    let center = material_vt_record_resolution(config, row, uv, mip);
+    if !center.hit { return out; }
+    let extent = vec2<u32>(material_vt_mip_extent(row.virtual_texture_width, center.resolved_mip),
+        material_vt_mip_extent(row.virtual_texture_height, center.resolved_mip));
+    if !linear {
+        return material_vt_fetch_texel(atlas, config, row, vec2<i32>(floor(uv * vec2<f32>(extent))), extent, center.resolved_mip);
+    }
+    let position = uv * vec2<f32>(extent) - vec2<f32>(0.5);
+    let low = vec2<i32>(floor(position));
+    let high = low + vec2<i32>(1);
+    // One hardware bilinear sample is exact inside a single resident page.
+    // At page/source/wrap boundaries fetch and address individual texels;
+    // gutters cannot encode another source's addressing policy or residency.
+    if all(low >= vec2<i32>(0)) && all(high < vec2<i32>(extent))
+        && all(vec2<u32>(low) / config.page_size == vec2<u32>(high) / config.page_size) {
+        out.value = material_vt_sample_resolved(atlas, atlas_sampler, center);
+        out.valid = true;
+        out.resolved_mip = center.resolved_mip;
+        return out;
+    }
+    let a = material_vt_fetch_texel(atlas, config, row, low, extent, center.resolved_mip);
+    let b = material_vt_fetch_texel(atlas, config, row, vec2<i32>(high.x, low.y), extent, center.resolved_mip);
+    let c = material_vt_fetch_texel(atlas, config, row, vec2<i32>(low.x, high.y), extent, center.resolved_mip);
+    let d = material_vt_fetch_texel(atlas, config, row, high, extent, center.resolved_mip);
+    if !a.valid || !b.valid || !c.valid || !d.valid { return out; }
+    let weight = fract(position);
+    out.value = mix(mix(a.value, b.value, weight.x), mix(c.value, d.value, weight.x), weight.y);
+    out.valid = true;
+    out.resolved_mip = center.resolved_mip;
+    return out;
+}
+
+fn material_vt_sample_texture(
+    atlas: texture_2d_array<f32>,
+    atlas_sampler: sampler,
+    config: MaterialVirtualTextureConfig,
+    row: PrismMaterialTexture,
+    original_uv: vec2<f32>,
+    lod: f32,
+) -> MaterialVirtualTextureSample {
+    var out: MaterialVirtualTextureSample;
+    if !material_sampler_is_valid(row) || config.enabled == 0u || !material_vt_geometry_is_valid(config)
+        || row.virtual_texture_id == MATERIAL_VT_NON_VIRTUAL_TEXTURE
+        || row.virtual_texture_width == 0u || row.virtual_texture_height == 0u
+        || row.virtual_texture_width > 0x00ffffffu || row.virtual_texture_height > 0x00ffffffu
+        || row.virtual_texture_page_size != config.page_size
+        || any(textureDimensions(atlas) != vec2<u32>(config.tile_extent_px * config.tiles_per_row))
+        || textureNumLayers(atlas) < config.atlas_layers
+        || any(abs(original_uv) > vec2<f32>(1.0e30)) || !all(original_uv == original_uv)
+        || (bitcast<u32>(lod) & 0x7f800000u) == 0x7f800000u { return out; }
+    let uv = vec2<f32>(material_sampler_uv(original_uv.x, row.sampler_flags & 3u),
+        material_sampler_uv(original_uv.y, (row.sampler_flags >> 2u) & 3u));
+    let max_mip = select(firstLeadingBit(max(row.virtual_texture_width, row.virtual_texture_height)),
+        0u, row.virtual_texture_id == 0xfffffffeu);
+    let sampler_lod = clamp(lod, bitcast<f32>(row.sampler_lod_min), bitcast<f32>(row.sampler_lod_max));
+    let clamped_lod = clamp(sampler_lod, 0.0, f32(max_mip));
+    let linear = select((row.sampler_flags & 32u) != 0u, (row.sampler_flags & 16u) != 0u, sampler_lod <= 0.0);
+    let mip_linear = (row.sampler_flags & 64u) != 0u;
+    let first_mip = u32(select(floor(clamped_lod + 0.5), floor(clamped_lod), mip_linear));
+    let first = material_vt_sample_level(atlas, atlas_sampler, config, row, uv, first_mip, linear);
+    if !first.valid { return out; }
+    let fraction = fract(clamped_lod);
+    if !mip_linear || fraction == 0.0 || first_mip >= max_mip || first.resolved_mip >= first_mip + 1u {
+        return first;
+    }
+    let second = material_vt_sample_level(atlas, atlas_sampler, config, row, uv, first_mip + 1u, linear);
+    if !second.valid { return out; }
+    out.value = mix(first.value, second.value, fraction);
+    out.valid = true;
+    out.resolved_mip = first.resolved_mip;
+    return out;
 }

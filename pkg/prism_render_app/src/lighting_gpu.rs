@@ -1388,12 +1388,16 @@ fn build_composite_shader_source(response_link: Option<&str>, bindless: bool) ->
         )
         }
     };
-    format!("{source}\n{NATIVE_LAYERED_PRIMITIVES_WGSL}")
+    format!("{source}\n{}", native_layered_primitives_wgsl())
 }
 
 /// Pure shader-local bridge shared by Native and GI optical packages.
-pub(crate) const NATIVE_LAYERED_PRIMITIVES_WGSL: &str =
-    include_str!("shaders/native_layered_primitives.wgsl");
+pub(crate) fn native_layered_primitives_wgsl() -> String {
+    include_str!("shaders/native_layered_primitives.wgsl").replace(
+        "__PRISM_MATERIAL_ABI_VERSION__",
+        &prism_render_material::MATERIAL_ABI_VERSION.to_string(),
+    )
+}
 
 /// The builtin pipeline must still link when no registered execution table is
 /// published. The unavailable registered dispatcher returns a non-finite

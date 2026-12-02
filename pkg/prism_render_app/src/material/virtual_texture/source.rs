@@ -11,11 +11,11 @@ use prism_ecs::prelude::Resource;
 use prism_image::Image;
 use prism_render_driver::TextureFormat;
 use prism_render_material::{
-    MaterialVtFormat, MaterialVtSourceDescriptor, MaterialVtSourceLayout, MaterialVtSourceSnapshot,
-    NO_VIRTUAL_TEXTURE, PORTABLE_TEXTURE_ATLAS,
+    MaterialSamplerPolicy, MaterialVtFormat, MaterialVtSourceDescriptor, MaterialVtSourceLayout,
+    MaterialVtSourceSnapshot, NO_VIRTUAL_TEXTURE, PORTABLE_TEXTURE_ATLAS,
 };
 
-use super::NativeVtError;
+use super::{sampler::capture_sampler, NativeVtError};
 use crate::{image::GpuImage, render_asset::ExtractedAssets};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +27,7 @@ pub struct NativeVtSourceRequest {
 pub struct NativeVtSource {
     pub(super) image: AssetId<Image>,
     pub(super) revision: u64,
+    sampler_policy: MaterialSamplerPolicy,
     payload: NativeVtPayload,
 }
 
@@ -45,6 +46,7 @@ impl core::fmt::Debug for NativeVtSource {
         f.debug_struct("NativeVtSource")
             .field("image", &self.image)
             .field("revision", &self.revision)
+            .field("sampler_policy", &self.sampler_policy)
             .field("layout", self.layout())
             .field("cpu_backed", &self.cpu_snapshot().is_some())
             .finish()
@@ -57,6 +59,9 @@ impl NativeVtSource {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    pub fn sampler_policy(&self) -> MaterialSamplerPolicy {
+        self.sampler_policy
     }
     pub fn layout(&self) -> &MaterialVtSourceLayout {
         match &self.payload {
@@ -99,17 +104,30 @@ impl NativeVtSources {
 
     /// Replaces both texture-ID and image-ID aliases. An older immutable
     /// snapshot remains readable but can no longer qualify a publication.
+    /// Raw snapshots always use `MaterialSamplerPolicy::DEFAULT`.
     pub fn insert(
         &mut self,
         image: AssetId<Image>,
         snapshot: MaterialVtSourceSnapshot,
     ) -> Result<Arc<NativeVtSource>, NativeVtError> {
-        self.insert_payload(image, NativeVtPayload::Cpu(snapshot))
+        self.insert_with_sampler(image, snapshot, MaterialSamplerPolicy::DEFAULT)
+    }
+
+    /// Registers explicit color-sampler state with the immutable payload.
+    /// Invalid policies fail before mutating either alias or the revision.
+    pub fn insert_with_sampler(
+        &mut self,
+        image: AssetId<Image>,
+        snapshot: MaterialVtSourceSnapshot,
+        policy: MaterialSamplerPolicy,
+    ) -> Result<Arc<NativeVtSource>, NativeVtError> {
+        self.insert_payload(image, NativeVtPayload::Cpu(snapshot), policy)
     }
 
     /// Registers an immutable Manifest-authorized mip payload on its original
     /// device. Only metadata is materialized on the CPU. `offset` is relative
     /// to the asset, not its chunk; the complete mip chain must fit the entry.
+    /// Raw resident registrations use `MaterialSamplerPolicy::DEFAULT`.
     #[cfg(feature = "resident-page-streaming")]
     pub fn insert_resident(
         &mut self,
@@ -132,6 +150,7 @@ impl NativeVtSources {
                 layout,
                 offset,
             },
+            MaterialSamplerPolicy::DEFAULT,
         )
     }
 
@@ -139,7 +158,11 @@ impl NativeVtSources {
         &mut self,
         image: AssetId<Image>,
         payload: NativeVtPayload,
+        sampler_policy: MaterialSamplerPolicy,
     ) -> Result<Arc<NativeVtSource>, NativeVtError> {
+        if !sampler_policy.is_valid() {
+            return Err(NativeVtError::InvalidSampler);
+        }
         let texture = match &payload {
             NativeVtPayload::Cpu(snapshot) => snapshot.descriptor().texture_id(),
             #[cfg(feature = "resident-page-streaming")]
@@ -155,6 +178,7 @@ impl NativeVtSources {
         let source = Arc::new(NativeVtSource {
             image,
             revision,
+            sampler_policy,
             payload,
         });
         self.remove_image(image);
@@ -206,6 +230,7 @@ impl NativeVtSources {
         ) {
             return Err(NativeVtError::ReservedTextureId);
         }
+        let policy = capture_sampler(image.sampler())?;
         let extent = image.extent();
         let descriptor = MaterialVtSourceDescriptor::new(
             request.texture_id,
@@ -231,7 +256,13 @@ impl NativeVtSources {
                     })
             })
         {
-            return Ok(Arc::clone(current));
+            if current.sampler_policy == policy {
+                return Ok(Arc::clone(current));
+            }
+            // A sampler-only edit rotates the immutable publication token,
+            // while snapshot cloning shares the existing Arc-backed bytes.
+            let snapshot = snapshot.clone();
+            return self.insert_with_sampler(image_id, snapshot, policy);
         }
         let mut bytes = Vec::new();
         for mip in 0..image.mip_level_count() {
@@ -251,7 +282,7 @@ impl NativeVtSources {
                 return Err(NativeVtError::ImageMipLayout);
             }
         }
-        self.insert(image_id, snapshot)
+        self.insert_with_sampler(image_id, snapshot, policy)
     }
 
     /// Call once after image extraction, before `prepare_assets::<I, GpuImage>`

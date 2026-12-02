@@ -3555,7 +3555,7 @@ fn native_registered_evaluator_shader_source(response_link: &str, bindless: bool
             .expect("optical response link must contain a removable evaluator entrypoint")
     };
     format!("{generated}\n{linked_variants}\n{optical_variants}\n{}",
-        crate::lighting_gpu::NATIVE_LAYERED_PRIMITIVES_WGSL)
+        crate::lighting_gpu::native_layered_primitives_wgsl())
 }
 
 fn wgsl_function_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
@@ -3853,9 +3853,8 @@ mod tests {
             "row.generation == 0u || row.index == INVALID || row.sampler_index == INVALID",
             "header.sampler_offset != header.texture_offset",
             "header.sampler_count != header.texture_count",
-            "row.virtual_texture_id == PORTABLE_TEXTURE_ATLAS",
-            "let request = material_vt_page_request(",
-            "material_vt_sample_resolved(material_vt_atlas, material_vt_sampler, resolution)",
+            "material_vt_sample_texture(material_vt_atlas, material_vt_sampler, material_vt_config, row, uv, 0.0)",
+            "if !sampled.valid { return out; }",
             "supported = PRISM_LOBE_EMISSION | PRISM_LOBE_NPR_FACE",
             "| PRISM_LOBE_SHEEN",
             "| PRISM_LOBE_SUBSURFACE",

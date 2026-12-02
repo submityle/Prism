@@ -15,7 +15,7 @@ fn prism_layer_block_matches(custom: RegisteredCustomData, low: u32, high: u32, 
         && prism_layer_parameter_word(custom,4u)==custom.header.parameter_offset
         && prism_layer_parameter_word(custom,5u)==custom.header.generation
         && prism_layer_parameter_word(custom,6u)==custom.header.revision
-        && prism_layer_parameter_word(custom,7u)==9u
+        && prism_layer_parameter_word(custom,7u)==__PRISM_MATERIAL_ABI_VERSION__u
         && prism_layer_parameter_word(custom,8u)==custom.header.texture_count
         && prism_layer_parameter_word(custom,9u)<=128u
         && prism_layer_parameter_word(custom,8u)<=prism_layer_parameter_word(custom,9u)

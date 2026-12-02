@@ -30,7 +30,7 @@ use prism_render_material::{
 };
 use std::mem::{offset_of, size_of};
 
-const MATERIAL_TEXTURE_FIELDS: [(&str, &str); 8] = [
+const MATERIAL_TEXTURE_FIELDS: [(&str, &str); 12] = [
     ("index", "u32"),
     ("generation", "u32"),
     ("semantic", "u32"),
@@ -39,6 +39,10 @@ const MATERIAL_TEXTURE_FIELDS: [(&str, &str); 8] = [
     ("virtual_texture_width", "u32"),
     ("virtual_texture_height", "u32"),
     ("virtual_texture_page_size", "u32"),
+    ("sampler_flags", "u32"),
+    ("sampler_lod_min", "u32"),
+    ("sampler_lod_max", "u32"),
+    ("sampler_anisotropy", "u32"),
 ];
 
 const MATERIAL_VT_CONFIG_FIELDS: [(&str, &str); 8] = [
@@ -83,11 +87,11 @@ fn wesl_struct_fields(source: &str, name: &str) -> Vec<(String, String)> {
 }
 
 /// Guards every duplicated material-texture row against the Rust storage
-/// record's exact eight-word order, stride, and member offsets. The companion
+/// record's exact twelve-word order, stride, and member offsets. The companion
 /// material-sample test below compiles the canonical imported WESL type.
 #[test]
 fn material_texture_wesl_abi_mirrors_rust_layout() {
-    assert_eq!(size_of::<GpuMaterialTexture>(), 8 * size_of::<u32>());
+    assert_eq!(size_of::<GpuMaterialTexture>(), 12 * size_of::<u32>());
     let rust_offsets = [
         offset_of!(GpuMaterialTexture, index),
         offset_of!(GpuMaterialTexture, generation),
@@ -97,13 +101,17 @@ fn material_texture_wesl_abi_mirrors_rust_layout() {
         offset_of!(GpuMaterialTexture, virtual_texture_width),
         offset_of!(GpuMaterialTexture, virtual_texture_height),
         offset_of!(GpuMaterialTexture, virtual_texture_page_size),
+        offset_of!(GpuMaterialTexture, sampler_flags),
+        offset_of!(GpuMaterialTexture, sampler_lod_min),
+        offset_of!(GpuMaterialTexture, sampler_lod_max),
+        offset_of!(GpuMaterialTexture, sampler_anisotropy),
     ];
-    assert_eq!(rust_offsets, [0, 4, 8, 12, 16, 20, 24, 28]);
+    assert_eq!(rust_offsets, [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44]);
 
     let mirrors = [
         (
             "material.wesl",
-            include_str!("../../shaders/material.wesl"),
+            prism_render_material::shaders::MATERIAL_SHADER_SOURCE,
             "PrismMaterialTexture",
         ),
         (

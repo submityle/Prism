@@ -23,6 +23,9 @@ pub enum MaterialRegistryError {
     },
     InvalidExecutionBinding,
     InvalidOpticalParameters,
+    InvalidSamplerPolicy {
+        texture_index: usize,
+    },
     StaleInstancePreparation,
     EpochExhausted,
     InvalidTextureResidencyUpdate {
@@ -33,8 +36,8 @@ pub enum MaterialRegistryError {
 
 /// A compare-and-update patch for one texture's runtime residency metadata.
 /// `expected` must match the entire current texture row. `replacement` may only
-/// change its four virtual-texture fields, never the authored slot identity,
-/// semantic or sampler. This also guards against stale same-revision residency.
+/// change virtual-texture metadata and sampler policy, never the authored slot
+/// identity, semantic or sampler index. This also guards stale same-revision rows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaterialTextureResidencyUpdate {
     pub handle: GenerationalHandle,
@@ -120,7 +123,7 @@ impl MaterialRegistry {
         result
     }
     pub fn publish(&mut self, record: MaterialRecord) -> Result<(), MaterialRegistryError> {
-        Self::validate_optical_parameters(&record)?;
+        Self::validate_record(&record)?;
         if !self.allocator.validate(record.handle) {
             return Err(MaterialRegistryError::InvalidHandle(record.handle));
         }
@@ -170,7 +173,7 @@ impl MaterialRegistry {
         &mut self,
         record: MaterialRecord,
     ) -> Result<(), MaterialRegistryError> {
-        Self::validate_optical_parameters(&record)?;
+        Self::validate_record(&record)?;
         if self.epoch == u64::MAX {
             return Err(MaterialRegistryError::EpochExhausted);
         }
@@ -200,7 +203,8 @@ impl MaterialRegistry {
     ///
     /// Every handle, exact authored revision and expected texture row is checked
     /// before any mutation. Missing textures, duplicate targets, stale rows and
-    /// attempts to change slot/generation/semantic/sampler reject the whole batch
+    /// invalid sampler policies and changes to slot/generation/semantic/sampler
+    /// index reject the whole batch
     /// with `InvalidTextureResidencyUpdate`. No material record is cloned.
     ///
     /// Returns the number of changed material rows. Changed rows are marked
@@ -230,6 +234,7 @@ impl MaterialRegistry {
             let replacement = update.replacement;
             if !targets.insert((update.handle.index, update.texture_index))
                 || record.textures.get(update.texture_index) != Some(&expected)
+                || !replacement.sampler_policy().is_valid()
                 || (
                     expected.index,
                     expected.generation,
@@ -260,7 +265,7 @@ impl MaterialRegistry {
             .ok_or(MaterialRegistryError::EpochExhausted)?;
         self.invalidate_instance_preparations();
         // The exclusive borrow keeps the fully preflighted rows valid through
-        // commit. Only the four residency words are ever assigned.
+        // commit. Identity words were checked above; copy all runtime metadata.
         for update in updates {
             if update.expected == update.replacement {
                 continue;
@@ -269,10 +274,7 @@ impl MaterialRegistry {
                 .as_mut()
                 .expect("preflighted texture residency handle");
             let texture = &mut slot.record.textures[update.texture_index];
-            texture.virtual_texture_id = update.replacement.virtual_texture_id;
-            texture.virtual_texture_width = update.replacement.virtual_texture_width;
-            texture.virtual_texture_height = update.replacement.virtual_texture_height;
-            texture.virtual_texture_page_size = update.replacement.virtual_texture_page_size;
+            *texture = update.replacement;
         }
         let count = changed_rows.len() as u32;
         self.dirty.extend(changed_rows);
@@ -557,7 +559,7 @@ impl MaterialRegistry {
         record: &MaterialRecord,
         selected: Option<MaterialExecutionBinding>,
     ) -> Result<crate::instance::InstanceExecutionSnapshot, MaterialRegistryError> {
-        Self::validate_optical_parameters(record)?;
+        Self::validate_record(record)?;
         if !self.allocator.validate(record.handle) {
             return Err(MaterialRegistryError::InvalidHandle(record.handle));
         }
@@ -696,7 +698,12 @@ impl MaterialRegistry {
             .as_ref()
             .map(|slot| &slot.record)
     }
-    fn validate_optical_parameters(record: &MaterialRecord) -> Result<(), MaterialRegistryError> {
+    fn validate_record(record: &MaterialRecord) -> Result<(), MaterialRegistryError> {
+        for (texture_index, texture) in record.textures.iter().enumerate() {
+            if !texture.sampler_policy().is_valid() {
+                return Err(MaterialRegistryError::InvalidSamplerPolicy { texture_index });
+            }
+        }
         if let Some(parameters) = &record.optical_parameters {
             if parameters.validate_textures(&record.textures).is_err() {
                 return Err(MaterialRegistryError::InvalidOpticalParameters);
@@ -806,6 +813,63 @@ mod tests {
                 ..expected
             },
         }
+    }
+
+    #[test]
+    fn sampler_policy_only_updates_preserve_identity_and_reject_stale_rows() {
+        let mut registry = MaterialRegistry::new(4);
+        let handle = registry.allocate().unwrap();
+        let record = texture_record(handle, u32::MAX);
+        registry.publish(record.clone()).unwrap();
+        registry.take_dirty();
+        let expected = record.textures[0];
+        let policy = crate::MaterialSamplerPolicy::new(
+            crate::MaterialSamplerPolicy::LINEAR_FILTER_MASK,
+            0.5f32.to_bits(),
+            12.0f32.to_bits(),
+            8,
+        );
+        let update = MaterialTextureResidencyUpdate {
+            handle,
+            expected_revision: u32::MAX,
+            texture_index: 0,
+            expected,
+            replacement: expected.with_sampler_policy(policy),
+        };
+        let before = registry.snapshot();
+        assert_eq!(registry.update_texture_residency(&[update]), Ok(1));
+        assert_eq!(
+            registry.get(handle).unwrap().textures[0],
+            update.replacement
+        );
+        assert_eq!(registry.get(handle).unwrap().revision, u32::MAX);
+        assert_eq!(registry.snapshot().epoch, before.epoch + 1);
+        assert_eq!(registry.take_dirty(), vec![handle.index]);
+        assert!(matches!(
+            registry.update_texture_residency(&[update]),
+            Err(MaterialRegistryError::InvalidTextureResidencyUpdate { .. })
+        ));
+        let (_, _, uploaded) = registry.gpu_tables();
+        assert_eq!(uploaded[0].sampler_policy(), policy);
+    }
+
+    #[test]
+    fn invalid_sampler_policy_rejects_authored_publication_without_mutation() {
+        let mut registry = MaterialRegistry::new(4);
+        let handle = registry.allocate().unwrap();
+        let mut record = texture_record(handle, 1);
+        record.textures[1].sampler_anisotropy = 0;
+        let before = registry.snapshot();
+        assert_eq!(
+            registry.publish(record.clone()),
+            Err(MaterialRegistryError::InvalidSamplerPolicy { texture_index: 1 })
+        );
+        assert_eq!(
+            registry.adopt_and_publish(record),
+            Err(MaterialRegistryError::InvalidSamplerPolicy { texture_index: 1 })
+        );
+        assert_eq!(registry.snapshot(), before);
+        assert!(registry.get(handle).is_none());
     }
 
     #[test]
@@ -979,6 +1043,41 @@ mod tests {
             rejected.push((
                 MaterialTextureResidencyUpdate {
                     replacement,
+                    ..last
+                },
+                invalid_texture(0),
+            ));
+        }
+        // Every policy failure must roll back earlier valid rows as well.
+        for policy in [
+            crate::MaterialSamplerPolicy {
+                flags: 1 << 9,
+                ..Default::default()
+            },
+            crate::MaterialSamplerPolicy {
+                flags: 3 << 7,
+                ..Default::default()
+            },
+            crate::MaterialSamplerPolicy {
+                lod_min_bits: f32::NAN.to_bits(),
+                ..Default::default()
+            },
+            crate::MaterialSamplerPolicy {
+                lod_max_bits: f32::INFINITY.to_bits(),
+                ..Default::default()
+            },
+            crate::MaterialSamplerPolicy {
+                anisotropy: 0,
+                ..Default::default()
+            },
+            crate::MaterialSamplerPolicy {
+                anisotropy: 2,
+                ..Default::default()
+            },
+        ] {
+            rejected.push((
+                MaterialTextureResidencyUpdate {
+                    replacement: last.replacement.with_sampler_policy(policy),
                     ..last
                 },
                 invalid_texture(0),

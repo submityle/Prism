@@ -6,8 +6,8 @@
 //! changed in the simulation reaches the GPU without the renderer knowing
 //! anything about the image's authoring side.
 
-use prism_asset::AssetId;
 use core::sync::atomic::AtomicBool;
+use prism_asset::AssetId;
 use prism_image::Image;
 use prism_render_driver::{
     Extent3d, ImageDataLayout, RenderDevice, RenderQueue, SamplerDescriptor, SamplerId,
@@ -123,12 +123,8 @@ impl GpuImage {
     ) -> Result<Self, PrepareAssetError<Image>> {
         let mut budget = crate::render_asset::GpuPrepareBudget::unlimited();
         let cancellation = AtomicBool::new(false);
-        let mut context = crate::render_asset::PrepareContext::new(
-            device,
-            queue,
-            &mut budget,
-            &cancellation,
-        );
+        let mut context =
+            crate::render_asset::PrepareContext::new(device, queue, &mut budget, &cancellation);
         <Self as RenderAsset>::prepare_with_context(source, id, &mut context, previous)
     }
 
@@ -166,7 +162,17 @@ pub fn prepare_image(
             (previous.sampler, true)
         }
         _ => {
-            let sampler = transaction.create_sampler(desired_sampler);
+            // Image resources are 2D/2D-array: W addressing is unobservable,
+            // and an unused border color must not require an optional feature.
+            let mut hardware_sampler = desired_sampler.clone();
+            hardware_sampler.address_mode_w = prism_render_driver::AddressMode::ClampToEdge;
+            if hardware_sampler.address_mode_u != prism_render_driver::AddressMode::ClampToBorder
+                && hardware_sampler.address_mode_v
+                    != prism_render_driver::AddressMode::ClampToBorder
+            {
+                hardware_sampler.border_color = None;
+            }
+            let sampler = transaction.create_sampler(&hardware_sampler);
             (sampler, false)
         }
     };
@@ -223,9 +229,21 @@ impl RenderAsset for GpuImage {
         context: &mut crate::render_asset::PrepareContext<'_>,
         previous: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<Image>> {
-        // `Image::new` already validated the data; re-validating here would
-        // duplicate the check, so an image that exists is uploadable.
-        if source.extent().width == 0 || source.extent().height == 0 {
+        // Image validated the pixel layout. Sampler state and optional device
+        // capabilities still require admission before any allocation.
+        if source.extent().width == 0
+            || source.extent().height == 0
+            || crate::material::virtual_texture::sampler::capture_sampler(source.sampler()).is_err()
+            || ((source.sampler().address_mode_u
+                == prism_render_driver::AddressMode::ClampToBorder
+                || source.sampler().address_mode_v
+                    == prism_render_driver::AddressMode::ClampToBorder)
+                && !context
+                    .device()
+                    .capabilities()
+                    .features
+                    .contains(prism_render_driver::Features::SAMPLER_CLAMP_TO_BORDER))
+        {
             return Err(PrepareAssetError::Unpreparable { id });
         }
         let bytes = (0..source.mip_level_count())
@@ -235,7 +253,12 @@ impl RenderAsset for GpuImage {
         context
             .reserve(bytes)
             .map_err(|_| PrepareAssetError::RetryNextUpdate(id))?;
-        Ok(prepare_image(context.device(), context.queue(), source, previous))
+        Ok(prepare_image(
+            context.device(),
+            context.queue(),
+            source,
+            previous,
+        ))
     }
 
     fn unload(prepared: &Self, device: &dyn RenderDevice) {
@@ -274,5 +297,61 @@ mod tests {
 
         drop(transaction);
         assert_eq!(device.live_resource_count(), 0);
+    }
+
+    #[test]
+    fn invalid_color_sampler_is_unpreparable_before_gpu_allocation() {
+        use crate::render_asset::{GpuPrepareBudget, PrepareContext};
+        use prism_asset::Assets;
+        let instance = NullInstance::new();
+        let adapter = instance
+            .request_adapter(&RequestAdapterOptions::default())
+            .unwrap();
+        let (device, queue) = instance
+            .create_device(&adapter, &DeviceDescriptor::default())
+            .unwrap();
+        let invalid = [
+            SamplerDescriptor {
+                lod_min_clamp: f32::NAN,
+                ..Default::default()
+            },
+            SamplerDescriptor {
+                lod_min_clamp: 2.0,
+                lod_max_clamp: 1.0,
+                ..Default::default()
+            },
+            SamplerDescriptor {
+                anisotropy_clamp: 0,
+                ..Default::default()
+            },
+            SamplerDescriptor {
+                anisotropy_clamp: 4,
+                ..Default::default()
+            },
+            SamplerDescriptor {
+                compare: Some(prism_render_driver::CompareFunction::Less),
+                ..Default::default()
+            },
+        ];
+        let mut images = Assets::new();
+        for sampler in invalid {
+            let source = Image::with_sampler(
+                Extent3d::new_2d(1, 1),
+                TextureFormat::Rgba8Unorm,
+                vec![255; 4],
+                sampler,
+            )
+            .unwrap();
+            let id = images.insert(source.clone()).id();
+            let mut budget = GpuPrepareBudget::new(16);
+            let cancelled = AtomicBool::new(false);
+            let mut context = PrepareContext::new(&device, &queue, &mut budget, &cancelled);
+            assert!(
+                matches!(GpuImage::prepare_with_context(&source, id, &mut context, None), Err(PrepareAssetError::Unpreparable { id: failed }) if failed == id)
+            );
+            drop(context);
+            assert_eq!(device.live_resource_count(), 0);
+            assert_eq!(budget.used(), 0);
+        }
     }
 }

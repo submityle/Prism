@@ -555,24 +555,39 @@ pub struct GpuMaterialTexture {
     pub virtual_texture_height: u32,
     /// Square VT page edge in texels, meaningful only when VT is enabled.
     pub virtual_texture_page_size: u32,
+    pub sampler_flags: u32,
+    pub sampler_lod_min: u32,
+    pub sampler_lod_max: u32,
+    pub sampler_anisotropy: u32,
 }
 
 impl Default for GpuMaterialTexture {
     fn default() -> Self {
-        Self {
-            index: 0,
-            generation: 0,
-            semantic: 0,
-            sampler_index: 0,
-            virtual_texture_id: NO_VIRTUAL_TEXTURE,
-            virtual_texture_width: 0,
-            virtual_texture_height: 0,
-            virtual_texture_page_size: 0,
-        }
+        Self::non_virtual(0, 0, 0, 0)
     }
 }
 
 impl GpuMaterialTexture {
+    #[must_use]
+    pub const fn sampler_policy(self) -> crate::MaterialSamplerPolicy {
+        crate::MaterialSamplerPolicy::new(
+            self.sampler_flags,
+            self.sampler_lod_min,
+            self.sampler_lod_max,
+            self.sampler_anisotropy,
+        )
+    }
+
+    /// Copy the exact policy words; validate untrusted policies before publishing.
+    #[must_use]
+    pub const fn with_sampler_policy(mut self, policy: crate::MaterialSamplerPolicy) -> Self {
+        self.sampler_flags = policy.flags;
+        self.sampler_lod_min = policy.lod_min_bits;
+        self.sampler_lod_max = policy.lod_max_bits;
+        self.sampler_anisotropy = policy.anisotropy;
+        self
+    }
+
     /// Build an ordinary bindless row with virtual texturing explicitly off.
     #[must_use]
     pub const fn non_virtual(
@@ -590,6 +605,10 @@ impl GpuMaterialTexture {
             virtual_texture_width: 0,
             virtual_texture_height: 0,
             virtual_texture_page_size: 0,
+            sampler_flags: crate::MaterialSamplerPolicy::DEFAULT.flags,
+            sampler_lod_min: crate::MaterialSamplerPolicy::DEFAULT.lod_min_bits,
+            sampler_lod_max: crate::MaterialSamplerPolicy::DEFAULT.lod_max_bits,
+            sampler_anisotropy: crate::MaterialSamplerPolicy::DEFAULT.anisotropy,
         }
     }
 
@@ -615,6 +634,10 @@ impl GpuMaterialTexture {
             virtual_texture_width: width,
             virtual_texture_height: height,
             virtual_texture_page_size: page_size,
+            sampler_flags: crate::MaterialSamplerPolicy::DEFAULT.flags,
+            sampler_lod_min: crate::MaterialSamplerPolicy::DEFAULT.lod_min_bits,
+            sampler_lod_max: crate::MaterialSamplerPolicy::DEFAULT.lod_max_bits,
+            sampler_anisotropy: crate::MaterialSamplerPolicy::DEFAULT.anisotropy,
         }
     }
 
@@ -641,6 +664,10 @@ impl GpuMaterialTexture {
             virtual_texture_width,
             virtual_texture_height,
             virtual_texture_page_size,
+            sampler_flags: crate::MaterialSamplerPolicy::DEFAULT.flags,
+            sampler_lod_min: crate::MaterialSamplerPolicy::DEFAULT.lod_min_bits,
+            sampler_lod_max: crate::MaterialSamplerPolicy::DEFAULT.lod_max_bits,
+            sampler_anisotropy: crate::MaterialSamplerPolicy::DEFAULT.anisotropy,
         }
     }
 }

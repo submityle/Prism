@@ -37,6 +37,15 @@ trilinear/anisotropic、完整 semantic/材质矩阵、透明/阴影、真实 GI
 默认主帧 **12/12，零跳过**，材质 all-targets **1090/0**、app material **207/0**，既有 GI
 分层 fixture **7/7**。作者 sampler 策略向 VT 的同代发布及完整过滤/寻址仍是实际开发缺口。
 
+最新 §8.40 已接入 Image 默认 sampler：材质 ABI10、12-word 纹理行，在同代 publication
+消费 min/mag、nearest/trilinear、LOD clamp 与逐轴 clamp/repeat/mirror/border。反馈仍限
+4096 记录，轮转与同源有界累计覆盖滤波邻页；没有新增 binding/pass。默认严格 Metal
+主帧既有 **13 项通过**，但并行新增 coverage 用例失败（最终全 target **13/1**），不得
+宣称完整主帧全通过；材质 all-targets **1099/0**、app material **229/0**。sampler-only
+更新保持 pipeline/slot/execution epoch，旧 GPU 行快照不可覆盖。真实 GI 解析灯增量另见
+§8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
+作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 本篇的“已完成”只指当前 checkout 中有源码和相匹配的 native Prism 证据；契约、CPU 单测、null backend、Bevy/SceneRhi 历史记录不能升级为 native 全帧完成。

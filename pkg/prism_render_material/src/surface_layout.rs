@@ -10,7 +10,7 @@
 /// Schema format version for this generated surface layout.
 pub const SURFACE_SCHEMA_VERSION: u32 = 3;
 /// Runtime material ABI version owned by `schema/surface.toml`.
-pub const SURFACE_ABI_VERSION: u32 = 9;
+pub const SURFACE_ABI_VERSION: u32 = 10;
 
 /// Number of `u32` words in the always-present surface core.
 pub const SURFACE_CORE_WORDS: usize = 20;

@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36–§8.39 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.39。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36–§8.40 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.40。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -2271,3 +2271,78 @@ ray footprint/LOD、完整 view、共享透明/阴影 coverage、完整层间传
 
 设计 §17.7.6 同步当前发布前策略：不增加旧 API/ABI reader 兼容层，producer、consumer、
 shader、缓存和门禁一起更新。该策略不放松当前协议内帧飞行资源的 ownership/completion。
+
+## 8.40 2026-12-02 作者 sampler 到 Native/GI 与默认主帧
+
+本增量落实 Image 默认 sampler 的真实消费。材质 ABI **10**、texture row **48 bytes/12 words**，
+header 仍为 31 words、optical span v3、GI evaluator ABI3。四个新增 u32 是 bit-exact
+flags、LOD min/max 与 anisotropy cap；CPU registry、实例分桶/内容 hash、Rust/WESL/CLST
+mirror 与缓存 key 同步，不保留旧 ABI9 读取。没有新增 storage binding、pass 或全屏附件。
+
+源捕获区分像素身份和 sampler 策略：相同策略/像素复用 token，sampler-only 变化换 token
+但共享像素 Arc，publication 在 completion 后将完整策略原子写入同代行。非法 policy、
+比较 sampler、NaN/反向 clamp、非法 anisotropy 组合返回结构化错误；source 失效撤销旧
+publication，GPU image prepare 在分配前返回 Unpreparable，禁止提交陈旧纹理帧。
+
+共享 shader 显式实现 nearest/linear min/mag、nearest mip 四舍五入、trilinear、LOD clamp
+与逐轴 clamp/repeat/mirror/border。页内单 tile 的双线性使用硬件快路径；页/源边界逐 texel
+寻页，border 半 texel 正确混色，整数/尾 mip 不重复采样。GI 当前显式 scalar LOD=0，作者
+LOD clamp 仍生效；没有把未知 ray footprint 或 anisotropy cap 当成方向性足印。
+
+生产 feedback 每逻辑 pixel/row 预留八条（双 mip×四 texel），总 GPU 记录仍 ≤4096。
+窗口内轮转采样点，并仅对相同 device/owner/heap/source origin 做 ≤4096 keys、32 观察帧
+的累计，确定性 oldest 淘汰。来源变化立即清空，迟到批次不能重新盖章；相位不改变 batch
+cache key。CPU 门禁覆盖覆盖率、陈旧拒绝、TTL/容量、换代、多视图/大 row 和缓存生命周期。
+
+新增默认主帧用例：
+
+`native_main_world_sampler_policies_filter_wrap_and_update_without_recompiling` 由真实作者
+artifact、六张 NPOT Image、正常 extraction/source/feedback/queue/graph 执行。十二种策略为
+nearest、linear、trilinear、repeat、mirror、透明黑 border、不透明白 border、混合轴/黑 border、
+LOD clamp、独立 min/mag 放大，以及 minimum-clamp 选择 min 与 maximum-zero-clamp 选择
+mag 的混合滤波边界。min/mag 判断在 sampler LOD clamp 后、图像可用 mip 钳位前。每种
+都等待实际所需滤波邻页驻留，再对照独立源 mip/寻址
+oracle 的完整 response/HDR/ID；linear/trilinear 必须与前一种策略明显不同。另验证非法
+sampler 热更连续五帧拒绝后恢复，合计 **13 张** sampler 图像，维持 0.003/0.004 门限。
+slot、实际 pipeline IDs 与 execution epoch 保持；外部保留第一版纹理行快照，策略热更后
+验证不同 GPU buffer 及旧 row bytes 不变。CPU coverage oracle 补齐 base alpha，并按实际
+几何覆盖核对 ID，不能用 alpha=0 把已绘制像素当背景跳过。
+纹理行观测只在首次 normal producer 分配时增加 COPY_SRC，不手填 GPU row，也不扩大
+生产 buffer 的默认 usage。首次 readback 因没有 COPY_SRC 被明确拒绝，随后用正确诊断
+usage 重建 fixture 并重新运行，拒绝不算通过。
+
+本轮实际验证：
+
+| 范围 | 结果 |
+|---|---|
+| `prism_render_material --all-targets` | **1099/0**（lib 1005、integration 94，包含 codegen freshness） |
+| app lib `material::`，沿用 §8.38 的 package opt/codegen 配置 | **229/0** |
+| app lib `image::tests` | **2/0**，含非法 sampler 分配前拒绝 |
+| VT shader link/layout gate（portable 与 bindless 变体） | **1/0**，CPU WESL/Naga 验证，不计作 bindless 硬件证据 |
+| 严格 Metal portable VT 组件读回 | **1/0**，保留全部非法配置与语义折叠断言 |
+| RHI driver lib / wgpu convert 筛选 | **99/0 + 20/0**，含 border capability 双向映射 |
+| 严格 Metal 默认 `native_nonempty_lifecycle_acceptance`，本节既有用例 | **13 项通过，零跳过**；最终共享树新增 coverage 后全 target 为 **13 passed / 1 failed**，见下 |
+| 严格 Metal GI `directional_layered_tests` | **7/0，零跳过** |
+| 严格 Metal GI `incident_lighting_tests` | **8/0**（5 项硬件、3 项 CPU/分配契约） |
+
+失败修正保持真实记录：首轮暴露共享分层 bridge 硬编码 ABI9，改为注入 Rust 现行版本；固定
+stratum 会漏小页，补轮转及同源累计；WGSL 变量重名在真实编译中发现并修正；硬件 border
+sampler 因 feature 未启用而拒绝，补 RHI capability 双向映射及支持时启用，受限设备在
+prepare 阶段拒绝。CPU fixture 原先错误重置 live texture heap，改为真实 owner 替换再准入
+引用，生产 heap 状态机没有放宽。最终结果来自重新编译后的代码，原失败不算通过。
+portable 组件的旧断言曾把 ordinary VT 一律当白色 fallback；本轮它已进入真实 page table，
+故按 fixture 中已驻留的 mip1 绿色页修正 nearest-mip 的 0.999/1.0 两例，未降低容差或删除
+非法输入。未驻留的 mip2、portable marker、失效 generation 和无 direct heap 等断言保留。
+
+以上仍不关闭方向性各向异性、真实 ray footprint/LOD、完整 semantic/材质/透明/阴影矩阵、
+per-hit GI 遮挡/area/IBL、完整层间传输、独立 PT、作者工具、第二 backend/adapter 或生产预算。
+新行增加每纹理 16 bytes；GPU 反馈总预算不变，shader fast path 与 quiet-frame 缓存复用已有
+所测证据，尚无 GPU 毫秒、峰值驻留和 P50/P95/P99 签发。
+sampler-only 捕获共享 CPU 像素，但当前源 token 更新仍使 VT staging/upload 身份更新，
+本节没有证明零 atlas 上传；该成本仍需纳入生产预算。结果对应本轮各次编译的共享工作树，
+不声称干净 HEAD/全 workspace 通过，也不将并行 coverage 开发计为本节完成。
+最终重新编译时共享树新增 `material_coverage::native_main_world_masked_and_dissolve_coverage_control_surface_identity`，
+全 target 变为 14 项。sampler 矩阵与其余既有 13 项均通过；新增 coverage 用例在
+`native_material_coverage.rs:78` 的 surface-ID 断言为 actual **0**、expected **u32::MAX**，
+最终全 target 为 **13 passed / 1 failed / 0 ignored / 0 filtered out**。保留失败原始日志，
+不把该新增门禁算通过，也不改其断言；coverage 接线/验收仍须继续完成。

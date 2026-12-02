@@ -656,7 +656,7 @@ impl MaterialInstanceStore {
             dynamic,
             &parameters,
             &seeds,
-            &references,
+            &textures,
             record.optical_parameters.as_ref(),
         );
         Ok(MaterialInstanceSnapshot {
@@ -675,7 +675,7 @@ impl MaterialInstanceStore {
     }
 }
 
-fn texture_words(row: crate::GpuMaterialTexture) -> [u32; 8] {
+fn texture_words(row: crate::GpuMaterialTexture) -> [u32; 12] {
     [
         row.index,
         row.generation,
@@ -685,6 +685,10 @@ fn texture_words(row: crate::GpuMaterialTexture) -> [u32; 8] {
         row.virtual_texture_width,
         row.virtual_texture_height,
         row.virtual_texture_page_size,
+        row.sampler_flags,
+        row.sampler_lod_min,
+        row.sampler_lod_max,
+        row.sampler_anisotropy,
     ]
 }
 
@@ -725,6 +729,9 @@ fn validate_texture(
         return Err(InstanceTextureError::LayoutMismatch);
     }
     let row = texture.row;
+    if !row.sampler_policy().is_valid() {
+        return Err(InstanceTextureError::InvalidSamplerPolicy);
+    }
     if texture_kind(row) == 0 {
         if row.virtual_texture_width != 0
             || row.virtual_texture_height != 0
@@ -762,7 +769,7 @@ fn content_hash(
     dynamic: crate::DynamicChannels,
     parameters: &BTreeMap<u32, crate::MaterialValue>,
     seeds: &BTreeMap<String, u32>,
-    textures: &[InstanceTextureRef],
+    textures: &[ResolvedInstanceTexture],
     optical: Option<&crate::directional_parameters::DirectionalParameterBlock>,
 ) -> InstanceContentHash {
     let mut hash = ContentHasher::new();
@@ -799,9 +806,15 @@ fn content_hash(
     }
     hash.u64(textures.len() as u64);
     for texture in textures {
-        hash.bytes(&texture.asset);
-        hash.u32(texture.generation);
-        hash.u32(texture.color_space as u32);
+        hash.bytes(&texture.reference.asset);
+        hash.u32(texture.reference.generation);
+        hash.u32(texture.reference.color_space as u32);
+        // Policy is content. Hash raw ABI words, not float-canonicalized flags
+        // or anisotropy, and exclude the runtime heap/VT placement words.
+        hash.u32(texture.row.sampler_flags);
+        hash.u32(texture.row.sampler_lod_min);
+        hash.u32(texture.row.sampler_lod_max);
+        hash.u32(texture.row.sampler_anisotropy);
     }
     InstanceContentHash(hash.finish())
 }

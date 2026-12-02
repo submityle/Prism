@@ -30,6 +30,15 @@ semantic/sampler/材质矩阵、trilinear/anisotropic、透明/阴影、真实 G
 Unlit 彩图和 12 页预算下两层序/page_size=1/8 的逐像素门禁。严格 Metal 主帧 **12/12**、
 GI 分层 fixture **7/7**，仍维持 response 0.003/HDR 0.004 门限。完整 sampler/组合矩阵未闭合。
 
+最新 §8.40 已接入 Image 默认 sampler：材质 ABI10、12-word 纹理行，在同代 publication
+消费 min/mag、nearest/trilinear、LOD clamp 与逐轴 clamp/repeat/mirror/border。反馈仍限
+4096 记录，轮转与同源有界累计覆盖滤波邻页；没有新增 binding/pass。默认严格 Metal
+主帧既有 **13 项通过**，但并行新增 coverage 用例失败（最终全 target **13/1**），不得
+宣称完整主帧全通过；材质 all-targets **1099/0**、app material **229/0**。sampler-only
+更新保持 pipeline/slot/execution epoch，旧 GPU 行快照不可覆盖。真实 GI 解析灯增量另见
+§8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
+作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native response/composition 的 `ShadingPlan`、MaskBlend identity、output contract、lobe-budget ABI 和 composite pipeline 有源码/契约证据；非空场景 GBuffer 及 GBuffer → composite Metal readback 已通过。2026-11-12 严格 Metal 复验了固定单材质 `Unlit` 和 `Lit` 原生垂直切片：真实 mesh/material 经 identity、GBuffer、对应 response、composite 写入 HDR，其中 Lit 与 CPU lighting oracle 对拍；同日 lifecycle 用例确认 execution-table 冷启动和 resize completion admission fail-closed。composite group-2 绑定同代 canonical headers/parameters、texture rows、VT page/config 与 atlas/sampler，Surface encode 解析的纹理/VT 结果通过 GBuffer material planes 进入 composite，并受 Metal storage-buffer 限制约束。

@@ -60,12 +60,12 @@ fn bindless_features() -> Features {
         | Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
 }
 
-/// The storage layout is 8 words for `PrismMaterialTexture`, followed by a
-/// vec2, an f32 and a pad f32: 48 bytes per case.
+/// The storage layout is 12 words for `PrismMaterialTexture`, followed by a
+/// vec2, an f32 and a pad f32: 64 bytes per case.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SampleCase {
-    texture_record: [u32; 8],
+    texture_record: [u32; 12],
     uv: [f32; 2],
     lod: f32,
     _pad: f32,
@@ -77,7 +77,7 @@ import prism_render_scene::shaders::material_vt_parity_bridge::{sample_texture_s
 enable wgpu_binding_array;
 
 struct SampleCase {
-    texture_record: array<u32, 8>,
+    texture_record: array<u32, 12>,
     uv: vec2<f32>,
     lod: f32,
     pad: f32,
@@ -95,13 +95,13 @@ fn material_vt_parity(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 const BRIDGE_WESL: &str = r#"
-import prism_render_scene::shaders::material::{PrismMaterialTexture};
-import prism_render_scene::shaders::material_sample::{sample_texture_slot};
+import prism_render_material::shaders::material::{PrismMaterialTexture};
+import prism_render_material::shaders::material_sample::{sample_texture_slot};
 
 enable wgpu_binding_array;
 
 fn sample_texture_slot_words(
-    words: array<u32, 8>,
+    words: array<u32, 12>,
     uv: vec2<f32>,
     lod: f32,
 ) -> vec4<f32> {
@@ -114,6 +114,10 @@ fn sample_texture_slot_words(
         words[5],
         words[6],
         words[7],
+        words[8],
+        words[9],
+        words[10],
+        words[11],
     );
     return sample_texture_slot(record, uv, lod);
 }
@@ -147,22 +151,22 @@ fn compile_material_sample_wgsl() -> String {
     cache.set_shader(
         material,
         Shader::from_wesl(
-            include_str!("../src/shaders/material.wesl"),
-            "embedded://prism_render_scene/shaders/material.wesl",
+            prism_render_material::shaders::MATERIAL_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material.wesl",
         ),
     );
     cache.set_shader(
         virtual_texture,
         Shader::from_wesl(
-            include_str!("../src/shaders/material_virtual_texture.wesl"),
-            "embedded://prism_render_scene/shaders/material_virtual_texture.wesl",
+            prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_virtual_texture.wesl",
         ),
     );
     cache.set_shader(
         sample,
         Shader::from_wesl(
-            include_str!("../src/shaders/material_sample.wesl"),
-            "embedded://prism_render_scene/shaders/material_sample.wesl",
+            prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_sample.wesl",
         ),
     );
     cache.set_shader(
@@ -303,7 +307,7 @@ fn sample_case_with_index(
     lod: f32,
 ) -> SampleCase {
     SampleCase {
-        texture_record: [index, generation, 0, 0, virtual_texture_id, 4, 4, 2],
+        texture_record: [index, generation, 0, 0, virtual_texture_id, 4, 4, 2, 0, 0, 32.0f32.to_bits(), 1],
         uv,
         lod,
         _pad: 0.0,

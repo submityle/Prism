@@ -275,10 +275,10 @@ fn gpu_material_rows_match_the_shader_abi() {
     // transmission_scatter) sized the fat authoring view, with trailing pad
     // words keeping it a 16-byte multiple.
     assert_eq!(size_of::<GpuSurfaceParameters>(), 320);
-    assert_eq!(size_of::<GpuMaterialTexture>(), 32);
+    assert_eq!(size_of::<GpuMaterialTexture>(), 48);
     // A storage-buffer array requires only the element's natural alignment
     // (4 for a struct of `u32`s); the header was never padded to 16, and
-    // the ABI9 header is a dense 31-word u32 array.
+    // the ABI10 header is a dense 31-word u32 array.
     assert_eq!(size_of::<GpuMaterialHeader>() % 4, 0);
     assert_eq!(size_of::<GpuSurfaceParameters>() % 16, 0);
     assert_eq!(size_of::<GpuMaterialTexture>() % 16, 0);

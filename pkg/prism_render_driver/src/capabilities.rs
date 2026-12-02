@@ -54,6 +54,8 @@ bitflags! {
         /// group (e.g. `textures[vertex_data]`), not just with a
         /// dynamically-uniform value.
         const BINDLESS_NON_UNIFORM_INDEXING = 1 << 16;
+        /// Hardware samplers with ClampToBorder addressing and fixed border colors.
+        const SAMPLER_CLAMP_TO_BORDER = 1 << 17;
     }
 }
 

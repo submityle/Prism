@@ -18,6 +18,11 @@ const ROW_ID: u32 = $ROW_IDu;
 const ROW_WIDTH: u32 = $ROW_WIDTHu;
 const ROW_HEIGHT: u32 = $ROW_HEIGHTu;
 const ROW_PAGE_SIZE: u32 = $ROW_PAGE_SIZEu;
+const ROW_SAMPLER_FLAGS: u32 = $ROW_SAMPLER_FLAGSu;
+const ROW_SAMPLER_LOD_MIN: u32 = $ROW_SAMPLER_LOD_MINu;
+const ROW_SAMPLER_LOD_MAX: u32 = $ROW_SAMPLER_LOD_MAXu;
+const ROW_SAMPLER_ANISOTROPY: u32 = $ROW_SAMPLER_ANISOTROPYu;
+const RECORDS_PER_LANE: u32 = $RECORDS_PER_LANEu;
 
 struct Params {
     width: u32,
@@ -27,7 +32,7 @@ struct Params {
     output_offset: u32,
     slots: u32,
     row_phase: u32,
-    padding: u32,
+    sample_phase: u32,
 }
 @group(0) @binding(0) var surface_id: texture_2d<u32>;
 @group(0) @binding(1) var surface_data: texture_2d<f32>;
@@ -37,6 +42,30 @@ struct Params {
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read> parameters: array<u32>;
 
+// Reduce before scaling to keep finite, very large UVs out of integer casts.
+// Addressing still happens for each texel, including taps across wrap seams.
+fn bounded_uv(uv: f32, mode: u32) -> f32 {
+    if mode == 0u { return clamp(uv, 0.0, 1.0); }
+    if mode == 1u { return uv - floor(uv); }
+    if mode == 2u {
+        let period = uv - 2.0 * floor(uv * 0.5);
+        return 1.0 - abs(period - 1.0);
+    }
+    return clamp(uv, -1.0, 2.0);
+}
+
+// A border texel has no source page. Other modes resolve the individual tap
+// rather than clamping the center page (which loses bilinear neighbor pages).
+fn address_texel(texel: i32, extent: u32, mode: u32) -> u32 {
+    let size = i32(extent);
+    if mode == 3u && (texel < 0 || texel >= size) { return 0xffffffffu; }
+    if mode == 0u || mode == 3u { return u32(clamp(texel, 0, size - 1)); }
+    if mode == 1u { return u32(((texel % size) + size) % size); }
+    let period = size * 2;
+    let wrapped = ((texel % period) + period) % period;
+    return u32(select(wrapped, period - 1 - wrapped, wrapped >= size));
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let slot = invocation.x;
@@ -44,13 +73,25 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let output_index = params.output_offset + slot;
     if output_index >= arrayLength(&requests) { return; }
     requests[output_index] = vec4<u32>(0xffffffffu, 0u, 0u, 0u);
-    let sample_index = slot / params.lanes;
-    let lane = slot % params.lanes;
+    if params.samples == 0u || params.lanes == 0u || params.width == 0u || params.height == 0u { return; }
+    let logical = slot / RECORDS_PER_LANE;
+    let tap_slot = slot % RECORDS_PER_LANE;
+    let sample_index = logical / params.lanes;
+    let lane = logical % params.lanes;
+    if sample_index >= params.samples { return; }
     let pixels = params.width * params.height;
-    // Center of each full-image stratum. Split the product to avoid u32
-    // overflow even for a large target; samples and remainder are <= 4096.
-    let pixel_index = sample_index * (pixels / params.samples)
-        + (sample_index * (pixels % params.samples) + params.samples / 2u) / params.samples;
+    // Partition the entire image into nonempty strata, then rotate within
+    // each stratum. Split products so even the u32 pixel limit cannot overflow.
+    let quotient = pixels / params.samples;
+    let remainder = pixels % params.samples;
+    let start = sample_index * quotient + (sample_index * remainder) / params.samples;
+    let end = (sample_index + 1u) * quotient + ((sample_index + 1u) * remainder) / params.samples;
+    let span = end - start;
+    let center = span / 2u;
+    var phase = params.sample_phase % span;
+    if phase >= span - center { phase -= span - center; }
+    else { phase += center; }
+    let pixel_index = start + phase;
     let pixel = vec2<i32>(i32(pixel_index % params.width), i32(pixel_index / params.width));
     let material = textureLoad(surface_id, pixel, 0).x;
     if material >= arrayLength(&headers) / HEADER_WORDS { return; }
@@ -76,24 +117,56 @@ fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let row_capacity = arrayLength(&rows) / ROW_WORDS;
     if count == 0u || offset > row_capacity || count > row_capacity - offset || lane >= count { return; }
     // No material row cap: move the bounded window through a large material.
-    let relative = (params.row_phase % count + lane) % count;
+    let row_phase = params.row_phase % count;
+    let relative = select(row_phase + lane, lane - (count - row_phase), lane >= count - row_phase);
     let row = (offset + relative) * ROW_WORDS;
     let texture = rows[row + ROW_ID];
     let width = rows[row + ROW_WIDTH];
     let height = rows[row + ROW_HEIGHT];
     let page_size = rows[row + ROW_PAGE_SIZE];
-    if texture >= 0xfffffffeu || width == 0u || height == 0u || page_size == 0u { return; }
+    if texture >= 0xfffffffeu || width == 0u || height == 0u || page_size == 0u
+        || width > 0x00ffffffu || height > 0x00ffffffu { return; }
+    let flags = rows[row + ROW_SAMPLER_FLAGS];
+    let lod_min_bits = rows[row + ROW_SAMPLER_LOD_MIN];
+    let lod_max_bits = rows[row + ROW_SAMPLER_LOD_MAX];
+    let lod_min = bitcast<f32>(lod_min_bits);
+    let lod_max = bitcast<f32>(lod_max_bits);
+    let anisotropy = rows[row + ROW_SAMPLER_ANISOTROPY];
+    // All reserved flag bits, border type 3, nonfinite/reversed/negative LOD
+    // clamps and invalid anisotropy caps fail closed, before generating demand.
+    if (flags & ~0x1ffu) != 0u || ((flags >> 7u) & 3u) == 3u
+        || (lod_min_bits & 0x7f800000u) == 0x7f800000u
+        || (lod_max_bits & 0x7f800000u) == 0x7f800000u
+        || !(lod_min >= 0.0 && lod_max >= lod_min)
+        || anisotropy < 1u || anisotropy > 16u
+        || (anisotropy > 1u && (flags & 0x70u) != 0x70u) { return; }
     let data = textureLoad(surface_data, pixel, 0);
     if !(all(data.xy >= vec2<f32>(-1.0e30)) && all(data.xy <= vec2<f32>(1.0e30)))
         || !(data.w >= 0.0 && data.w <= 1.0e30) { return; }
     let axis = max(width, height);
-    let lod = floor(log2(max(data.w * f32(axis), 1.0)));
-    let mip = min(u32(min(lod, 31.0)), u32(floor(log2(f32(axis)))));
+    let max_mip = 31u - countLeadingZeros(axis);
+    // Only a scalar UV footprint is published. Valid anisotropy is admitted,
+    // but directional anisotropic taps cannot be inferred from this payload.
+    let source_lod = log2(max(data.w * f32(axis), 1.0));
+    let sampler_lod = clamp(source_lod, lod_min, lod_max);
+    let lod = min(sampler_lod, f32(max_mip));
+    let mip_lane = tap_slot / 4u;
+    let texel_lane = tap_slot % 4u;
+    let mip_linear = (flags & 0x40u) != 0u;
+    if mip_lane != 0u && (!mip_linear || fract(lod) == 0.0) { return; }
+    let mip = min(u32(select(floor(lod + 0.5), floor(lod) + f32(mip_lane), mip_linear)), max_mip);
+    let linear = (flags & select(0x20u, 0x10u, sampler_lod <= 0.0)) != 0u;
+    if !linear && texel_lane != 0u { return; }
     let extent = vec2<u32>(max(width >> mip, 1u), max(height >> mip, 1u));
     let pages = (extent - vec2<u32>(1u)) / page_size + vec2<u32>(1u);
     if any(pages > vec2<u32>(65536u)) { return; }
-    // Same clamp/texel/page formula as material_vt_page_request, including UV=1.
-    let texel = clamp(data.xy, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(extent);
-    let page = min(vec2<u32>(floor(texel / f32(page_size))), pages - vec2<u32>(1u));
+    let mode_u = flags & 3u;
+    let mode_v = (flags >> 2u) & 3u;
+    let uv = vec2<f32>(bounded_uv(data.x, mode_u), bounded_uv(data.y, mode_v));
+    let base = vec2<i32>(floor(uv * vec2<f32>(extent) - vec2<f32>(select(0.0, 0.5, linear))));
+    let tap = base + vec2<i32>(i32(texel_lane & 1u), i32(texel_lane >> 1u));
+    let texel = vec2<u32>(address_texel(tap.x, extent.x, mode_u), address_texel(tap.y, extent.y, mode_v));
+    if any(texel == vec2<u32>(0xffffffffu)) { return; }
+    let page = texel / vec2<u32>(page_size);
     requests[output_index] = vec4<u32>(texture, mip, page.x, page.y);
 }

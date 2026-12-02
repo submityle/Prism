@@ -4,10 +4,11 @@
 
 ## 2026-12-02 光学参数 span 当前版本
 
-Surface schema 的材质 ABI 为 **9**；31-word header 追加 optical offset/word-count，原 surface
+Surface schema 的材质 ABI 为 **10**；31-word header 追加 optical offset/word-count，原 surface
 span 长度不变。独立方向性参数块当前为 **v3**：12-word owner/layout header、各 terminal 的
 固定字段与纹理分区，再追加每个 scalar/coverage/interface/medium 源的四 word 输入。
-项目未发布，旧 ABI8 decoder 与旧参数块版本均不保留。
+texture row 当前为 12 words/48 bytes，追加 sampler policy；项目未发布，旧 ABI9 decoder
+与旧参数块版本均不保留。
 
 CPU owner admission 核对 authored 图及节点 ID 顺序；GPU 检查 layout、span、surface/texture
 offset、generation/revision、类型范围、有限性与 padding。动态输入不新增 storage binding。
@@ -30,6 +31,15 @@ normal，删除旧 ABI1 读取。Native VT feedback 读取 canonical 参数 span
 本轮 §8.38.1 保持 header/texture-row ABI 和现有绑定，resolver 改用源尺寸、原始 UV 与
 LOD，逐实际 floor mip 重算坐标并删除旧 shift-only helper。严格 Metal 主帧 **12/12**、
 材质 all-targets **1090/0**；完整 sampler 策略数据尚未进入 VT shader，不能计为 ABI 全覆盖。
+
+最新 §8.40 已接入 Image 默认 sampler：材质 ABI10、12-word 纹理行，在同代 publication
+消费 min/mag、nearest/trilinear、LOD clamp 与逐轴 clamp/repeat/mirror/border。反馈仍限
+4096 记录，轮转与同源有界累计覆盖滤波邻页；没有新增 binding/pass。默认严格 Metal
+主帧既有 **13 项通过**，但并行新增 coverage 用例失败（最终全 target **13/1**），不得
+宣称完整主帧全通过；材质 all-targets **1099/0**、app material **229/0**。sampler-only
+更新保持 pipeline/slot/execution epoch，旧 GPU 行快照不可覆盖。真实 GI 解析灯增量另见
+§8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
+作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

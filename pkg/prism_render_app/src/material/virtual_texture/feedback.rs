@@ -44,6 +44,82 @@ const MAX_PENDING: usize = 2;
 const RECORD_BYTES: usize = 16;
 const PARAM_BYTES: u64 = 32;
 const WORKGROUP: u32 = 64;
+// One pixel/material-row lane reserves two mips with four texels each. These
+// are records within the existing global budget, not eight extra samples.
+const RECORDS_PER_LANE: usize = 8;
+const WORKING_SET_TTL: u64 = 32;
+
+/// One exact submission identity owns the aggregate. A page retains its last
+/// observed submission frame, never the frame of an unrelated later readback.
+#[derive(Default)]
+struct FeedbackWorkingSet {
+    origin: Option<NativeVtFeedbackOrigin>,
+    pages: BTreeMap<TexturePageKey, u64>,
+    oldest: BTreeSet<(u64, TexturePageKey)>,
+}
+
+impl FeedbackWorkingSet {
+    fn set_origin(&mut self, origin: Option<NativeVtFeedbackOrigin>) -> bool {
+        if self.origin == origin {
+            return false;
+        }
+        self.origin = origin;
+        self.pages.clear();
+        self.oldest.clear();
+        true
+    }
+
+    fn expire(&mut self, frame: u64) -> bool {
+        let mut changed = false;
+        while let Some(&(seen, page)) = self.oldest.first() {
+            if frame.saturating_sub(seen) <= WORKING_SET_TTL {
+                break;
+            }
+            self.oldest.pop_first();
+            self.pages.remove(&page);
+            changed = true;
+        }
+        changed
+    }
+
+    fn merge(
+        &mut self,
+        origin: &NativeVtFeedbackOrigin,
+        captured: u64,
+        frame: u64,
+        pages: impl IntoIterator<Item = TexturePageKey>,
+    ) -> bool {
+        if self.origin.as_ref() != Some(origin) || frame.saturating_sub(captured) > WORKING_SET_TTL
+        {
+            return false;
+        }
+        for page in pages.into_iter().take(MAX_NATIVE_VT_FEEDBACK) {
+            let seen = if let Some(&previous) = self.pages.get(&page) {
+                self.oldest.remove(&(previous, page));
+                previous.max(captured)
+            } else {
+                if self.pages.len() == MAX_NATIVE_VT_FEEDBACK {
+                    let &(old_frame, old_page) = self.oldest.first().expect("full working set");
+                    // Equal-age eviction is key ordered, independent of input
+                    // traversal. Never grow either index past the fixed cap.
+                    if (captured, page) <= (old_frame, old_page) {
+                        continue;
+                    }
+                    self.oldest.pop_first();
+                    self.pages.remove(&old_page);
+                }
+                captured
+            };
+            self.pages.insert(page, seen);
+            self.oldest.insert((seen, page));
+        }
+        true
+    }
+
+    fn demand(&self) -> Vec<TexturePageKey> {
+        self.pages.keys().copied().collect()
+    }
+}
 
 /// Observable production feedback evidence. Counters never count fabricated
 /// requests; `supported` becomes known after an actual RHI readback admission.
@@ -105,6 +181,7 @@ pub(crate) struct NativeVtFeedbackState<D: RenderDevice> {
     last_polled: Option<u64>,
     last_capture: Option<u64>,
     last_delivered: Option<(u64, u64)>,
+    working_set: FeedbackWorkingSet,
 }
 
 impl<D: RenderDevice> Default for NativeVtFeedbackState<D> {
@@ -117,6 +194,7 @@ impl<D: RenderDevice> Default for NativeVtFeedbackState<D> {
             last_polled: None,
             last_capture: None,
             last_delivered: None,
+            working_set: FeedbackWorkingSet::default(),
         }
     }
 }
@@ -135,6 +213,9 @@ pub(crate) fn poll_feedback<I>(
     mut state: ResMut<NativeVtFeedbackState<I::Device>>,
     mut status: ResMut<NativeVtFeedbackStatus>,
     mut scheduler: Option<ResMut<NativeVtScheduler>>,
+    vt: Option<Res<NativeMaterialVt<I::Device>>>,
+    sources: Option<Res<NativeVtSources>>,
+    materials: Res<RenderMaterials>,
 ) where
     I: Instance + Send + Sync + 'static,
     I::Adapter: Send + Sync + 'static,
@@ -149,13 +230,34 @@ pub(crate) fn poll_feedback<I>(
     let runtime = runtime.runtime();
     let device = runtime.device_handle();
     let generation = runtime.device_generation();
+    let origin = match (scheduler.as_deref(), vt.as_deref(), sources.as_deref()) {
+        (Some(scheduler), Some(vt), Some(sources)) => scheduler
+            .feedback_origin(runtime, vt, sources, &materials)
+            .ok(),
+        _ => None,
+    };
+    let previous = state.working_set.origin.clone();
+    let changed = state.working_set.set_origin(origin);
+    let expired = state.working_set.expire(record.frame_index);
+    if changed || expired {
+        if let (Some(scheduler), Some(origin)) = (
+            scheduler.as_mut(),
+            state.working_set.origin.clone().or(previous),
+        ) {
+            // On identity loss this is an empty demand stamped with its old
+            // identity; old pages can never acquire the new origin.
+            scheduler.set_feedback(origin, state.working_set.demand());
+        }
+    }
     // Old-device batches may remain pinned by graph/copy callbacks. Eviction
     // only removes the cache's reference; their creator is retained with them.
     state.batches.retain(|batch| {
         batch.pipeline.generation == generation && Arc::ptr_eq(&batch.pipeline.device, &device)
     });
     for mut pending in core::mem::take(&mut state.pending) {
-        if pending.generation != generation || !Arc::ptr_eq(&pending.owner.pipeline.device, &device)
+        if pending.generation != generation
+            || !Arc::ptr_eq(&pending.owner.pipeline.device, &device)
+            || state.working_set.origin.as_ref() != Some(&pending.origin)
         {
             // The queue callback and runtime graph owner still retain resources
             // after cancellation; a cancelled ticket never authorizes feedback.
@@ -181,9 +283,25 @@ pub(crate) fn poll_feedback<I>(
                         };
                         status.rejected_records =
                             status.rejected_records.saturating_add(rejected as u64);
-                        status.requests = status
-                            .requests
-                            .saturating_add(scheduler.set_feedback(pending.origin, pages) as u64);
+                        if !state.working_set.merge(
+                            &pending.origin,
+                            pending.frame,
+                            record.frame_index,
+                            pages,
+                        ) {
+                            status.discarded_batches = status.discarded_batches.saturating_add(1);
+                            continue;
+                        }
+                        status.requests = status.requests.saturating_add(
+                            scheduler.set_feedback(
+                                state
+                                    .working_set
+                                    .origin
+                                    .clone()
+                                    .expect("matching feedback origin"),
+                                state.working_set.demand(),
+                            ) as u64,
+                        );
                         status.completed = status.completed.saturating_add(1);
                         status.last_completed_frame = Some(pending.frame);
                         state.last_delivered = Some((generation, pending.frame));
@@ -490,15 +608,17 @@ struct Sampling {
     offset: u32,
     slots: u32,
     samples: u32,
-    lanes: u32,
+    lanes: u32, // Logical material-row lanes per sampled pixel, each eight records.
     row_phase: u32,
+    sample_phase: u32,
 }
 
 fn plan_samples(extents: &[[u32; 2]], rows: u32, frame: u64) -> Vec<Sampling> {
     if extents.is_empty() || rows == 0 {
         return Vec::new();
     }
-    let count = extents.len().min(MAX_NATIVE_VT_FEEDBACK);
+    let lane_budget = MAX_NATIVE_VT_FEEDBACK / RECORDS_PER_LANE;
+    let count = extents.len().min(lane_budget);
     let first = if extents.len() > count {
         (frame % extents.len() as u64) as usize
     } else {
@@ -508,23 +628,45 @@ fn plan_samples(extents: &[[u32; 2]], rows: u32, frame: u64) -> Vec<Sampling> {
     (0..count)
         .filter_map(|index| {
             let view = (first + index) % extents.len();
-            let quota = (MAX_NATIVE_VT_FEEDBACK / count
-                + usize::from(index < MAX_NATIVE_VT_FEEDBACK % count))
-                as u32;
+            let quota = (lane_budget / count + usize::from(index < lane_budget % count)) as u32;
             let lanes = rows.min(quota);
             let pixels = u64::from(extents[view][0]) * u64::from(extents[view][1]);
             let samples = pixels.min(u64::from(quota / lanes)) as u32;
             if samples == 0 {
                 return None;
             }
-            let slots = samples * lanes;
+            let slots = samples * lanes * RECORDS_PER_LANE as u32;
+            // When views rotate, advance a view's row only when that view is
+            // sampled. Using frame % rows can permanently starve rows when
+            // the view count and row count share a period.
+            let visits = if extents.len() > count {
+                let cycle = frame / extents.len() as u64;
+                let position = (frame % extents.len() as u64) as usize;
+                let end = view + 1;
+                let start = (end + extents.len() - count) % extents.len();
+                let before = if start < end {
+                    position.min(end).saturating_sub(start)
+                } else {
+                    position.min(end) + position.saturating_sub(start)
+                };
+                cycle * count as u64 + before as u64
+            } else {
+                frame
+            };
             let sample = Sampling {
                 view,
                 offset,
                 slots,
                 samples,
                 lanes,
-                row_phase: frame as u32,
+                row_phase: (visits % u64::from(rows)) as u32,
+                // If rows need multiple captures, finish a complete row sweep
+                // before moving pixels so row/stratum periods cannot alias.
+                sample_phase: ((if lanes < rows {
+                    visits / u64::from(rows)
+                } else {
+                    visits
+                }) % pixels) as u32,
             };
             offset += slots;
             Some(sample)
@@ -650,6 +792,23 @@ fn feedback_shader() -> String {
             "$ROW_PAGE_SIZE",
             offset_of!(GpuMaterialTexture, virtual_texture_page_size) / 4,
         ),
+        (
+            "$ROW_SAMPLER_FLAGS",
+            offset_of!(GpuMaterialTexture, sampler_flags) / 4,
+        ),
+        (
+            "$ROW_SAMPLER_LOD_MIN",
+            offset_of!(GpuMaterialTexture, sampler_lod_min) / 4,
+        ),
+        (
+            "$ROW_SAMPLER_LOD_MAX",
+            offset_of!(GpuMaterialTexture, sampler_lod_max) / 4,
+        ),
+        (
+            "$ROW_SAMPLER_ANISOTROPY",
+            offset_of!(GpuMaterialTexture, sampler_anisotropy) / 4,
+        ),
+        ("$RECORDS_PER_LANE", RECORDS_PER_LANE),
     ];
     let mut source = include_str!("feedback.wgsl").to_owned();
     for (name, value) in constants {
@@ -793,7 +952,7 @@ impl<D: RenderDevice> Drop for Pipeline<D> {
     }
 }
 
-/// Uniform row rotation is deliberately excluded: it changes requests without
+/// Uniform row and pixel rotations are excluded: they change requests without
 /// changing any binding or allocation. Physical material IDs pin exact bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BatchKey {
@@ -954,7 +1113,7 @@ impl<D: RenderDevice + Send + Sync + 'static> Batch<D> {
                     sample.offset,
                     sample.slots,
                     sample.row_phase,
-                    0,
+                    sample.sample_phase,
                 ]),
             );
         }

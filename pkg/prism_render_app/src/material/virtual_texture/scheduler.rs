@@ -65,7 +65,7 @@ impl Eq for Reference {}
 /// Capture at feedback-producing submission time, never at readback arrival.
 /// The immutable token stamps device/owner, heap, full image identity, slot
 /// generation and source allocation. Weak ownership does not pin source bytes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeVtFeedbackOrigin {
     epoch: Epoch,
     references: Vec<Reference>,

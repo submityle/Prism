@@ -26,6 +26,7 @@ mod resident_pack;
 mod resident_plugin;
 #[cfg(feature = "resident-page-streaming")]
 mod resident_upload;
+pub(crate) mod sampler;
 mod scheduler;
 mod source;
 mod upload_driver;
@@ -62,6 +63,8 @@ pub enum NativeVtError {
     DeviceMismatch,
     DeviceLost,
     UnsupportedFormat,
+    /// The image or explicit policy cannot be represented as a color sampler.
+    InvalidSampler,
     ReservedTextureId,
     Source(MaterialVtError),
     ImageMipLayout,

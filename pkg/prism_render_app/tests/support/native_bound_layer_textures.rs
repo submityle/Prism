@@ -178,6 +178,7 @@ fn sampled_layer_terminal(
         normal[0] * tangent[1] - normal[1] * tangent[0],
     ];
     terminal.surface.base_color = sampled.base_color;
+    terminal.surface.geometry_opacity = parameters.geometry_opacity * sampled.base_alpha;
     terminal.surface.normal_variance = sampled.offline_normal_variance;
     terminal.normal = apply_tangent_space_normal(
         TangentBasis {
@@ -277,7 +278,13 @@ fn texture_readback_with_provider(
     let expected = reference_pixels_with_provider(response, key.width, key.height, provider);
     let mut covered = 0;
     for (index, (gpu, cpu)) in actual.iter().zip(&expected).enumerate() {
-        if cpu[15] != 0.0 {
+        let x = index as u32 % key.width;
+        let y = index as u32 / key.width;
+        if x >= key.width / 4
+            && x < key.width * 3 / 4
+            && y >= key.height / 4
+            && y < key.height * 3 / 4
+        {
             covered += 1;
             assert_eq!(ids[index], response.record.handle.index);
         }

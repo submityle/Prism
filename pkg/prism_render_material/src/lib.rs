@@ -23,6 +23,7 @@ mod registry;
 pub mod render_state;
 mod resources;
 pub mod response_source;
+mod sampler;
 pub mod shading_plan;
 mod surface;
 mod surface_layout;
@@ -140,6 +141,7 @@ pub use render_state::{
     MaterialDepthTest, MaterialPipelineState, MaterialRenderPhase, MaterialRenderTarget,
 };
 pub use resources::{MaterialResourceHandle, MaterialResourceKind, MaterialResourceTable};
+pub use sampler::{MaterialSamplerPolicy, MaterialSamplerPolicyError};
 pub use shading_plan::{
     is_exact_stylized_lobe_name, BlendDomain, BuiltinProgram, CacheChannel, CacheContract,
     ChannelMask, CompiledEntry, CompiledEntryError, ContractError, CostClass,

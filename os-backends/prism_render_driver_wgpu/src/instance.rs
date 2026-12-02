@@ -349,6 +349,12 @@ impl WgpuInstance {
         if adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
             required_features |= wgpu::Features::PIPELINE_CACHE;
         }
+        // Images may author fixed border colors through the RHI sampler API.
+        // Enable only advertised hardware support on the ordinary device path;
+        // feature-constrained bring-up still requires its explicit feature bit.
+        if adapter.features().contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER) {
+            required_features |= wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER;
+        }
         wgpu::DeviceDescriptor {
             label: descriptor
                 .label

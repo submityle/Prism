@@ -67,7 +67,7 @@ impl ResidentSource {
     }
 
     fn row(&self, row: &GpuMaterialTexture) -> GpuMaterialTexture {
-        if self.portable {
+        let resident = if self.portable {
             let descriptor = self.source.layout().descriptor();
             GpuMaterialTexture::with_portable_atlas(
                 row.index,
@@ -83,7 +83,8 @@ impl ResidentSource {
                 .layout()
                 .texture_row(row.index, row.generation, row.semantic, row.sampler_index)
                 .gpu
-        }
+        };
+        resident.with_sampler_policy(self.source.sampler_policy())
     }
 }
 
@@ -131,7 +132,8 @@ impl PublishedSource {
     }
 }
 
-// Semantic/sampler are authored state and deliberately not ownership identity.
+// Semantic and sampler heap index are authored state. The captured sampler
+// policy belongs to the source publication; a tombstone revokes it as well.
 fn row_identity(row: &GpuMaterialTexture) -> [u32; 6] {
     [
         row.index,
@@ -649,6 +651,8 @@ fn prepare_row_updates(
             let updated = if let Some(source) = next.get(&key) {
                 source.row(row)
             } else if previous.contains(&row_identity(row)) {
+                // Constructors reset the captured policy to DEFAULT. Never
+                // retain a revoked source's policy for a replacement image.
                 GpuMaterialTexture::non_virtual(
                     row.index,
                     row.generation,
@@ -671,3 +675,7 @@ fn prepare_row_updates(
     }
     updates
 }
+
+#[cfg(test)]
+#[path = "sampler_tests.rs"]
+mod sampler_tests;

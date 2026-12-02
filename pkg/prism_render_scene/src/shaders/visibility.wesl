@@ -38,6 +38,10 @@ struct MaterialTexture {
     virtual_texture_width: u32,
     virtual_texture_height: u32,
     virtual_texture_page_size: u32,
+    sampler_flags: u32,
+    sampler_lod_min: u32,
+    sampler_lod_max: u32,
+    sampler_anisotropy: u32,
 }
 struct GeometryHeader {
     generation: u32, revision: u32, lod_offset: u32, lod_count: u32,

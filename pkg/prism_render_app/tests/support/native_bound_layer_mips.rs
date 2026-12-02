@@ -2,6 +2,11 @@ use prism_image::{ImageMipChain, MipGenerationSettings, TextureSemantic};
 use prism_render_architecture::texture_streaming::TexturePageKey;
 use std::collections::BTreeSet;
 
+mod samplers {
+    use super::*;
+    include!("native_bound_layer_samplers.rs");
+}
+
 mod fallback {
     use super::*;
     include!("native_bound_layer_fallback.rs");
@@ -62,11 +67,10 @@ fn patterned_image(row: usize, width: u32, height: u32, edited: bool) -> Image {
 }
 
 fn mip_for_image(image: &Image, footprint: f32) -> u32 {
-    (footprint * image.extent().width.max(image.extent().height) as f32)
+    let lod = (footprint * image.extent().width.max(image.extent().height) as f32)
         .max(1.0)
-        .log2()
-        .floor()
-        .max(0.0) as u32
+        .log2();
+    samplers::image_mip_pair(image, lod).0
 }
 
 /// Independent ordinary bilinear interpolation in source mip coordinates. The
@@ -115,12 +119,11 @@ impl LayeredSurfaceProvider for MipProvider<'_> {
             .fold(0.0f32, f32::max);
         sampled_layer_terminal(self.response, schema, hash, context, |row| {
             let image = &self.images[row];
-            let mip = if self.force_tail {
-                image.mip_level_count() - 1
+            Some(if self.force_tail {
+                sample_image_mip(image, image.mip_level_count() - 1, context.uv)
             } else {
-                mip_for_image(image, footprint)
-            };
-            Some(sample_image_mip(image, mip, context.uv))
+                samplers::image_sample(image, footprint, context.uv)
+            })
         })
     }
     fn parameter_blend(
@@ -140,24 +143,31 @@ fn expected_pages(
     width: u32,
     height: u32,
 ) -> BTreeSet<TexturePageKey> {
-    let footprint = (2.0 / width as f32).max(2.0 / height as f32);
+    expected_pages_transformed(images, slots, width, height, [1.0; 2], [0.0; 2])
+}
+
+fn expected_pages_transformed(
+    images: &[Image; 6],
+    slots: &[prism_render_app::BindlessSlot; 6],
+    width: u32,
+    height: u32,
+    scale: [f32; 2],
+    bias: [f32; 2],
+) -> BTreeSet<TexturePageKey> {
+    let footprint = (2.0 * scale[0] / width as f32).max(2.0 * scale[1] / height as f32);
     let mut pages = BTreeSet::new();
     for row in 0..images.len() {
-        let mip = mip_for_image(&images[row], footprint).min(images[row].mip_level_count() - 1);
-        let extent = images[row].mip_extent(mip).unwrap();
         for y in height / 4..height * 3 / 4 {
             for x in width / 4..width * 3 / 4 {
-                let u = (2.0 * (x as f32 + 0.5) / width as f32 - 0.5).clamp(0.0, 1.0);
-                let v = (1.5 - 2.0 * (y as f32 + 0.5) / height as f32).clamp(0.0, 1.0);
-                pages.insert(TexturePageKey {
-                    texture: slots[row].index,
-                    layer: 0,
-                    mip: mip as u8,
-                    x: ((u * extent.width as f32 / 8.0).floor() as u32).min((extent.width - 1) / 8)
-                        as u16,
-                    y: ((v * extent.height as f32 / 8.0).floor() as u32)
-                        .min((extent.height - 1) / 8) as u16,
-                });
+                let u = (2.0 * (x as f32 + 0.5) / width as f32 - 0.5) * scale[0] + bias[0];
+                let v = (1.5 - 2.0 * (y as f32 + 0.5) / height as f32) * scale[1] + bias[1];
+                pages.extend(samplers::image_sample_pages(
+                    &images[row],
+                    slots[row].index,
+                    footprint,
+                    [u, v],
+                    8,
+                ));
             }
         }
     }
@@ -165,6 +175,16 @@ fn expected_pages(
 }
 
 fn settle_refined_pages(app: &mut App, images: &[Image; 6], ids: &[AssetId<Image>; 6]) {
+    settle_refined_pages_transformed(app, images, ids, [1.0; 2], [0.0; 2]);
+}
+
+fn settle_refined_pages_transformed(
+    app: &mut App,
+    images: &[Image; 6],
+    ids: &[AssetId<Image>; 6],
+    scale: [f32; 2],
+    bias: [f32; 2],
+) {
     // Only real frame submissions may produce demand. The harness never calls
     // scheduler.set_feedback or injects an atlas/source/page-table publication.
     for _ in 0..40 {
@@ -194,7 +214,7 @@ fn settle_refined_pages(app: &mut App, images: &[Image; 6], ids: &[AssetId<Image
         else {
             continue;
         };
-        let wanted = expected_pages(images, &slots, key.width, key.height);
+        let wanted = expected_pages_transformed(images, &slots, key.width, key.height, scale, bias);
         let scheduler = render.world.resource::<NativeVtScheduler>();
         if scheduler.is_ready()
             && scheduler.plan().is_some_and(|plan| {

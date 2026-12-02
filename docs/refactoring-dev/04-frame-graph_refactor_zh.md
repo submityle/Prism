@@ -30,6 +30,15 @@ RHI/queue 追加辅助图，最多 4096 条记录、两个异步槽，下一 Pre
 严格 Metal 主帧 **12/12** 含 ordinary VT 彩图与预算受限的 NPOT 回退；GI 分层 fixture
 **7/7**。这些仍是所测材质/图范围，不扩张为多域/全 schedule 或性能完成。
 
+最新 §8.40 已接入 Image 默认 sampler：材质 ABI10、12-word 纹理行，在同代 publication
+消费 min/mag、nearest/trilinear、LOD clamp 与逐轴 clamp/repeat/mirror/border。反馈仍限
+4096 记录，轮转与同源有界累计覆盖滤波邻页；没有新增 binding/pass。默认严格 Metal
+主帧既有 **13 项通过**，但并行新增 coverage 用例失败（最终全 target **13/1**），不得
+宣称完整主帧全通过；材质 all-targets **1099/0**、app material **229/0**。sampler-only
+更新保持 pipeline/slot/execution epoch，旧 GPU 行快照不可覆盖。真实 GI 解析灯增量另见
+§8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
+作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：`prism_render_graph` 的声明/compile/prepare/execute 以及 native RenderApp 的 graph record/submit/completion 和失败关闭语义有当前源码证据；Metal 非空场景 GBuffer 图合同与固定 composite readback 已通过，composite material group 已满足 Metal storage-buffer 限制。`passes_declared > 0` 只说明图被声明，不能替代真实非空 draw 的像素结果。

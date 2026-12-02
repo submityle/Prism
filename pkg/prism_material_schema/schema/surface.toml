@@ -15,7 +15,8 @@ schema_version = 3
 # block; v6 adds the eight-word material texture row with optional VT metadata.
 # VT sampling is not implied by this ABI metadata: the material resolve consumer
 # and streaming-resource bindings remain a separate implementation step.
-abi_version = 9
+# v10 extends the texture row to twelve words with the portable sampler policy.
+abi_version = 10
 
 # Bake-time specialization identity layout. This is metadata only: the
 # current runtime carries execution-table bindings in the material header.

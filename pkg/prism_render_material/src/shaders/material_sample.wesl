@@ -28,12 +28,8 @@
 };
 import prism_render_material::shaders::material_virtual_texture::{
     MaterialVirtualTextureConfig,
-    material_vt_atlas_uv,
-    material_vt_empty_resolution,
-    material_vt_geometry_is_valid,
-    material_vt_resolve,
-    material_vt_sample_resolved,
-    material_vt_slot_is_valid,
+    material_sampler_is_valid,
+    material_vt_sample_texture,
 };
 
 @if(MATERIAL_BINDLESS) enable wgpu_binding_array;
@@ -372,7 +368,7 @@ fn sampled_material_defaults(parameters: PrismSurfaceParameters) -> SampledMater
 // checked against the resources published for the current heap epoch before
 // either array can be indexed.
 fn material_texture_record_is_valid(record: PrismMaterialTexture) -> bool {
-    if record.generation == 0u {
+    if record.generation == 0u || !material_sampler_is_valid(record) {
         return false;
     }
     @if(MATERIAL_BINDLESS) {
@@ -467,35 +463,18 @@ struct MaterialLayerTexel {
 // Layer resources are explicit authored inputs. Missing binding/publication
 // cannot silently become a white or flat-normal texel. Resolve VT once and
 // reuse its physical address for sampling; direct heaps retain generation checks.
-fn sample_layer_texture(record:PrismMaterialTexture,uv:vec2<f32>,lod:f32) -> MaterialLayerTexel {
-    var out:MaterialLayerTexel;
-    if !material_texture_record_is_valid(record) {return out;}
+fn sample_layer_texture(record: PrismMaterialTexture, uv: vec2<f32>, lod: f32) -> MaterialLayerTexel {
+    var out: MaterialLayerTexel;
+    if !material_texture_record_is_valid(record) { return out; }
     @if(MATERIAL_BINDLESS) {
-        out.value=sample_texture_slot(record,uv,lod);
-        out.valid=all(out.value==out.value) && all(abs(out.value)<=vec4<f32>(3.402823e38));
+        out.value = sample_texture_slot(record, uv, lod);
+        out.valid = all(abs(out.value) <= vec4<f32>(3.402823e38));
         return out;
     }
     @if(!MATERIAL_BINDLESS) {
-        let config=material_vt_config();
-        if config.enabled==0u || !material_vt_geometry_is_valid(config)
-            || record.virtual_texture_width==0u || record.virtual_texture_height==0u
-            || record.virtual_texture_page_size!=config.page_size {return out;}
-        let extent=config.tile_extent_px*config.tiles_per_row;
-        if any(textureDimensions(material_vt_atlas)!=vec2<u32>(extent)) || textureNumLayers(material_vt_atlas)<config.atlas_layers {return out;}
-        var resolution=material_vt_empty_resolution(true);
-        if record.virtual_texture_id==0xfffffffeu {
-            if record.virtual_texture_width>config.page_size || record.virtual_texture_height>config.page_size
-                || !material_vt_slot_is_valid(record.index,config) {return out;}
-            let source_uv=clamp(uv*vec2<f32>(f32(record.virtual_texture_width),f32(record.virtual_texture_height))/f32(config.page_size),vec2<f32>(0.0),vec2<f32>(1.0));
-            resolution.hit=true;resolution.slot=record.index;
-            resolution.atlas_layer=record.index/(config.tiles_per_row*config.tiles_per_row);
-            resolution.atlas_uv=material_vt_atlas_uv(source_uv,record.index,config.tile_extent_px,config.tiles_per_row,config.page_size,config.gutter_px);
-        } else if record.virtual_texture_id!=0xffffffffu {
-            resolution=material_vt_resolve(config,record.virtual_texture_id,0u,record.virtual_texture_width,record.virtual_texture_height,uv,lod);
-        } else {return out;}
-        if !resolution.hit || !material_vt_slot_is_valid(resolution.slot,config) {return out;}
-        out.value=material_vt_sample_resolved(material_vt_atlas,material_vt_sampler,resolution);
-        out.valid=all(out.value==out.value) && all(abs(out.value)<=vec4<f32>(3.402823e38));
+        let sampled = material_vt_sample_texture(material_vt_atlas, material_vt_sampler, material_vt_config(), record, uv, lod);
+        out.value = sampled.value;
+        out.valid = sampled.valid && all(abs(sampled.value) <= vec4<f32>(3.402823e38));
         return out;
     }
 }
@@ -505,97 +484,17 @@ fn sample_texture_slot(
     uv: vec2<f32>,
     lod: f32,
 ) -> vec4<f32> {
-    let vt_config = material_vt_config();
     if !material_texture_record_is_valid(record) {
         return material_default_texture_texel(record.semantic);
     }
+    let sampled = material_vt_sample_texture(material_vt_atlas, material_vt_sampler, material_vt_config(), record, uv, lod);
+    if sampled.valid { return sampled.value; }
+    @if(MATERIAL_BINDLESS) {
+        return sample_texture_slot_direct(record, uv, lod);
+    }
     @if(!MATERIAL_BINDLESS) {
-        if record.virtual_texture_id == 0xfffffffeu
-            && vt_config.enabled != 0u
-            && material_vt_geometry_is_valid(vt_config)
-            && material_vt_slot_is_valid(record.index, vt_config)
-            && record.virtual_texture_width > 0u
-            && record.virtual_texture_height > 0u
-            && record.virtual_texture_width <= record.virtual_texture_page_size
-            && record.virtual_texture_height <= record.virtual_texture_page_size
-            && record.virtual_texture_page_size == vt_config.page_size {
-            let atlas_dimensions = textureDimensions(material_vt_atlas, 0u);
-            let atlas_layers = textureNumLayers(material_vt_atlas);
-            let configured_extent = vt_config.tile_extent_px * vt_config.tiles_per_row;
-            if any(atlas_dimensions != vec2<u32>(configured_extent))
-                || atlas_layers < vt_config.atlas_layers {
-                return material_default_texture_texel(record.semantic);
-            }
-            let source_uv = clamp(
-                uv * vec2<f32>(
-                    f32(record.virtual_texture_width) / f32(record.virtual_texture_page_size),
-                    f32(record.virtual_texture_height) / f32(record.virtual_texture_page_size),
-                ),
-                vec2<f32>(0.0),
-                vec2<f32>(1.0),
-            );
-            let resolution = material_vt_empty_resolution(true);
-            var portable = resolution;
-            portable.hit = true;
-            portable.slot = record.index;
-            portable.atlas_layer = record.index / max(vt_config.tiles_per_row * vt_config.tiles_per_row, 1u);
-            portable.page_local_uv = source_uv;
-            portable.atlas_uv = material_vt_atlas_uv(
-                source_uv,
-                record.index,
-                vt_config.tile_extent_px,
-                vt_config.tiles_per_row,
-                vt_config.page_size,
-                vt_config.gutter_px,
-            );
-            return material_vt_sample_resolved(material_vt_atlas, material_vt_sampler, portable);
-        }
+        return material_default_texture_texel(record.semantic);
     }
-    // One page table/configuration describes one atlas geometry. A row with a
-    // different page size cannot be resolved safely and remains direct-bound.
-    if vt_config.enabled == 0u || record.virtual_texture_page_size != vt_config.page_size {
-        @if(MATERIAL_BINDLESS) {
-            return sample_texture_slot_direct(record, uv, lod);
-        }
-        @if(!MATERIAL_BINDLESS) {
-            return material_default_texture_texel(record.semantic);
-        }
-    }
-
-    let resolution = material_vt_resolve(
-        vt_config,
-        record.virtual_texture_id,
-        0u,
-        record.virtual_texture_width,
-        record.virtual_texture_height,
-        uv,
-        lod,
-    );
-    if !resolution.vt_enabled || !resolution.hit {
-        @if(MATERIAL_BINDLESS) {
-            return sample_texture_slot_direct(record, uv, lod);
-        }
-        @if(!MATERIAL_BINDLESS) {
-            return material_default_texture_texel(record.semantic);
-        }
-    }
-    let atlas_dimensions = textureDimensions(material_vt_atlas);
-    let atlas_layers = textureNumLayers(material_vt_atlas);
-    let configured_extent = vt_config.tile_extent_px * vt_config.tiles_per_row;
-    if atlas_dimensions.x == 0u
-        || atlas_dimensions.y == 0u
-        || atlas_dimensions.x != configured_extent
-        || atlas_dimensions.y != configured_extent
-        || atlas_layers < vt_config.atlas_layers
-        || resolution.atlas_layer >= atlas_layers {
-        @if(MATERIAL_BINDLESS) {
-            return sample_texture_slot_direct(record, uv, lod);
-        }
-        @if(!MATERIAL_BINDLESS) {
-            return material_default_texture_texel(record.semantic);
-        }
-    }
-    return material_vt_sample_resolved(material_vt_atlas, material_vt_sampler, resolution);
 }
 
 // Screen-space triangles at or below this area (px²) are treated as degenerate

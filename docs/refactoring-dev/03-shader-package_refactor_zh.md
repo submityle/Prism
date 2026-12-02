@@ -31,6 +31,15 @@ GPU batch/bind groups，跨 resize 保留该 executable；OCIO 的 target cache 
 入口，无新增 binding/pass。严格 Metal 主帧 **12/12**、GI 分层 fixture **7/7**；普通材质
 source-backed VT 不再提前返回默认值。该修正不替代完整 sampler 或 driver binary 验收。
 
+最新 §8.40 已接入 Image 默认 sampler：材质 ABI10、12-word 纹理行，在同代 publication
+消费 min/mag、nearest/trilinear、LOD clamp 与逐轴 clamp/repeat/mirror/border。反馈仍限
+4096 记录，轮转与同源有界累计覆盖滤波邻页；没有新增 binding/pass。默认严格 Metal
+主帧既有 **13 项通过**，但并行新增 coverage 用例失败（最终全 target **13/1**），不得
+宣称完整主帧全通过；材质 all-targets **1099/0**、app material **229/0**。sampler-only
+更新保持 pipeline/slot/execution epoch，旧 GPU 行快照不可覆盖。真实 GI 解析灯增量另见
+§8.39；当前仍缺方向性各向异性/完整 ray footprint、全材质/透明/阴影矩阵、独立 PT、
+作者工具、跨设备与性能预算。最新生产/验收边界以 §8.40 为准。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：native package identity、permutation/descriptor 校验、PSO/cache key、queue/lifecycle 契约以及 Rust/WESL ABI 检查已有源码和局部测试证据；Metal 非空场景 surface encode/GBuffer、固定 Unlit composite readback 和固定单材质 Lit response/composite parity 均已通过，composite ABI 已收敛到 Metal 可用的 storage-buffer 预算。它们证明身份和局部 command path 的约束，不证明整个 shader package 已产生正确画面。

@@ -12,7 +12,7 @@ const CLST_MAGIC: u32 = 0x54534c43u;
 const CLST_VERSION_V3: u32 = 3u;
 const CLST_PAGE_ROW_WORDS: u32 = 8u;
 const CLST_CLUSTER_ROW_WORDS: u32 = 8u;
-const PRISM_MATERIAL_HEADER_WORDS: u32 = 31u; // GpuMaterialHeader ABI9 is 124 bytes.
+const PRISM_MATERIAL_HEADER_WORDS: u32 = 31u; // GpuMaterialHeader ABI10 is 124 bytes.
 const PRISM_LOBE_ALL: u32 = 458879u;
 const PRISM_LOBE_EMISSION: u32 = 1u;
 const PRISM_LOBE_CLEARCOAT: u32 = 2u;
@@ -176,6 +176,10 @@ struct MaterialTexture {
     virtual_texture_width: u32,
     virtual_texture_height: u32,
     virtual_texture_page_size: u32,
+    sampler_flags: u32,
+    sampler_lod_min: u32,
+    sampler_lod_max: u32,
+    sampler_anisotropy: u32,
 };
 
 struct MaterialVirtualTextureConfig {

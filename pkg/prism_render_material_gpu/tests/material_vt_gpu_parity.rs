@@ -278,11 +278,11 @@ fn assert_struct(module: &naga::Module, name: &str, offsets: &[u32], size: u32) 
 /// the wrapper ABI against the same explicit layouts used by the GPU tests.
 #[test]
 fn material_vt_shader_link_layout_gate() {
-    assert_eq!(size_of::<GpuMaterialTexture>(), 32);
-    assert_eq!(size_of::<SampleCase>(), 48);
-    assert_eq!(std::mem::offset_of!(SampleCase, uv), 32);
-    assert_eq!(std::mem::offset_of!(SampleCase, lod), 40);
-    assert_eq!(std::mem::offset_of!(SampleCase, pad), 44);
+    assert_eq!(size_of::<GpuMaterialTexture>(), 48);
+    assert_eq!(size_of::<SampleCase>(), 64);
+    assert_eq!(std::mem::offset_of!(SampleCase, uv), 48);
+    assert_eq!(std::mem::offset_of!(SampleCase, lod), 56);
+    assert_eq!(std::mem::offset_of!(SampleCase, pad), 60);
     for bindless in [false, true] {
         let module = wesl_support::parse_and_validate(&linked(bindless));
         assert_eq!(module.entry_points.len(), 1);
@@ -290,15 +290,15 @@ fn material_vt_shader_link_layout_gate() {
         let canonical = |path: &str, item: &str| {
             wesl::EscapeMangler.mangle(&path.parse().expect("canonical module path"), item)
         };
-        assert_struct(&module, "SampleCase", &[0, 32, 40, 44], 48);
+        assert_struct(&module, "SampleCase", &[0, 48, 56, 60], 64);
         assert_struct(
             &module,
             &canonical(
                 "prism_render_material::shaders::material",
                 "PrismMaterialTexture",
             ),
-            &[0, 4, 8, 12, 16, 20, 24, 28],
-            32,
+            &[0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44],
+            48,
         );
         assert_struct(
             &module,
@@ -369,13 +369,10 @@ fn material_vt_shader_link_layout_gate() {
                         6 if binding.group == 1 => {
                             // The production consumer binds the config as eight u32 words
                             // and reconstructs the named struct in `material_vt_config()`.
-                            assert!(matches!(
-                                ty,
-                                naga::TypeInner::Array { stride: 4, .. }
-                            ));
+                            assert!(matches!(ty, naga::TypeInner::Array { stride: 4, .. }));
                         }
                         0 if binding.group == 0 => {
-                            assert!(matches!(ty, naga::TypeInner::Array { stride: 48, .. }))
+                            assert!(matches!(ty, naga::TypeInner::Array { stride: 64, .. }))
                         }
                         1 if binding.group == 0 => {
                             assert!(matches!(ty, naga::TypeInner::Array { stride: 16, .. }))
@@ -808,7 +805,7 @@ fn portable_material_vt_sampling_gpu_parity() {
             GREEN,
         ));
     }
-    for lod in [-2.0, 0.999, 1.0, 2.0, 31.0] {
+    for (lod, vt_texel) in [(-2.0, WHITE), (0.999, GREEN), (1.0, GREEN), (2.0, WHITE), (31.0, WHITE)] {
         cases.push(case(
             "portable normalized tile has no mip selection",
             portable(0),
@@ -817,11 +814,11 @@ fn portable_material_vt_sampling_gpu_parity() {
             RED,
         ));
         cases.push(case(
-            "ordinary VT row is not a portable source tile",
+            "ordinary VT uses its nearest virtual mip, independently of portable tiles",
             virtual_row(7),
             [0.25; 2],
             lod,
-            WHITE,
+            vt_texel,
         ));
     }
     for semantic in [0, 1, 2, 3, 4, 5, 6, 7, 11] {

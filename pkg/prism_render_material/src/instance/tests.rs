@@ -1071,6 +1071,7 @@ fn runtime_addresses_never_enter_persistent_program_keys() {
     changed.template.textures[0].index = 890;
     changed.template.textures[0].generation = 789;
     changed.template.textures[0].sampler_index = 456;
+    changed.template.textures[0].sampler_flags = crate::MaterialSamplerPolicy::MAG_LINEAR;
     let changed = MaterialDefinition::new(changed).unwrap();
     assert_eq!(baseline.program_key(), changed.program_key());
     let mut static_switch = descriptor(false);
@@ -1085,6 +1086,121 @@ fn runtime_addresses_never_enter_persistent_program_keys() {
             .unwrap()
             .program_key()
     );
+}
+
+struct PolicyResolver {
+    policy: crate::MaterialSamplerPolicy,
+    heap_index: u32,
+}
+
+impl InstanceTextureResolver for PolicyResolver {
+    fn resolve(
+        &self,
+        reference: &InstanceTextureRef,
+    ) -> Result<ResolvedInstanceTexture, InstanceTextureError> {
+        let mut texture = Resolver::default().resolve(reference)?;
+        texture.row.index = self.heap_index;
+        texture.row = texture.row.with_sampler_policy(self.policy);
+        Ok(texture)
+    }
+}
+
+#[test]
+fn sampler_words_split_batches_content_hashes_and_invalidate_shading() {
+    use crate::MaterialSamplerPolicy as Policy;
+    let mut store = store(true);
+    let baseline_policy = Policy {
+        flags: Policy::LINEAR_FILTER_MASK,
+        ..Policy::DEFAULT
+    };
+    let resolver = PolicyResolver {
+        policy: baseline_policy,
+        heap_index: 11,
+    };
+    let prepared = store.prepare(&[request(1, 1, vec![])], &resolver).unwrap();
+    let baseline = store.commit(prepared).unwrap().published[0].clone();
+    assert_eq!(baseline.batch_key().resources[0].row.len(), 12);
+    let encoded: &[u32] =
+        bytemuck::cast_slice(core::slice::from_ref(&baseline.record().textures[0]));
+    assert_eq!(&baseline.batch_key().resources[0].row[..], encoded);
+
+    for policy in [
+        Policy {
+            flags: baseline_policy.flags | Policy::ADDRESS_REPEAT,
+            ..baseline_policy
+        },
+        Policy {
+            lod_min_bits: 0.5f32.to_bits(),
+            ..baseline_policy
+        },
+        Policy {
+            lod_max_bits: 8.0f32.to_bits(),
+            ..baseline_policy
+        },
+        Policy {
+            anisotropy: 16,
+            ..baseline_policy
+        },
+    ] {
+        let resolver = PolicyResolver {
+            policy,
+            heap_index: 11,
+        };
+        let prepared = store.prepare(&[request(1, 2, vec![])], &resolver).unwrap();
+        let current = &prepared.accepted()[0];
+        assert_ne!(baseline.batch_key(), current.batch_key());
+        assert_ne!(baseline.content_hash(), current.content_hash());
+        assert_eq!(
+            baseline.definition().program_key(),
+            current.definition().program_key()
+        );
+        assert_eq!(current.record().textures[0].sampler_policy(), policy);
+        assert!(current
+            .invalidation()
+            .contains(InstanceInvalidation::RESOURCES));
+        assert!(current
+            .invalidation()
+            .contains(InstanceInvalidation::SHADING_CACHE));
+        assert!(current
+            .invalidation()
+            .contains(InstanceInvalidation::TEMPORAL_HISTORY));
+    }
+    // Runtime heap placement splits batches without changing content.
+    let relocated = PolicyResolver {
+        policy: baseline_policy,
+        heap_index: 101,
+    };
+    let prepared = store.prepare(&[request(1, 2, vec![])], &relocated).unwrap();
+    let current = &prepared.accepted()[0];
+    assert_ne!(baseline.batch_key(), current.batch_key());
+    assert_eq!(baseline.content_hash(), current.content_hash());
+}
+
+#[test]
+fn invalid_sampler_policy_is_rejected_by_definitions_and_instance_resolution() {
+    let mut descriptor = descriptor(true);
+    descriptor.template.textures[0].sampler_anisotropy = 0;
+    assert!(matches!(
+        MaterialDefinition::new(descriptor),
+        Err(InstanceValidationError::InvalidDefinition)
+    ));
+    let store = store(true);
+    let resolver = PolicyResolver {
+        policy: crate::MaterialSamplerPolicy {
+            anisotropy: 0,
+            ..Default::default()
+        },
+        heap_index: 11,
+    };
+    let prepared = store.prepare(&[request(1, 1, vec![])], &resolver).unwrap();
+    assert!(prepared.accepted().is_empty());
+    assert!(matches!(
+        prepared.rejected()[0].reason,
+        InstanceValidationError::Texture {
+            slot: 0,
+            reason: InstanceTextureError::InvalidSamplerPolicy,
+        }
+    ));
 }
 
 #[test]

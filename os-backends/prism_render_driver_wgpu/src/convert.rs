@@ -836,6 +836,9 @@ fn bindless_from_wgpu(features: wgpu::Features) -> rhi::Features {
 /// creation. `INDIRECT_DRAW` is core in wgpu and carries no flag.
 pub(crate) fn features_to_wgpu(features: rhi::Features) -> wgpu::Features {
     let mut out = wgpu::Features::empty();
+    if features.contains(rhi::Features::SAMPLER_CLAMP_TO_BORDER) {
+        out |= wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER;
+    }
     if features.contains(rhi::Features::MULTI_DRAW_INDIRECT) {
         out |= wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
     }
@@ -874,6 +877,9 @@ pub(crate) fn features_to_wgpu(features: rhi::Features) -> wgpu::Features {
 /// `INDIRECT_DRAW` is always reported because wgpu supports it unconditionally.
 pub(crate) fn features_from_wgpu(features: wgpu::Features) -> rhi::Features {
     let mut out = rhi::Features::INDIRECT_DRAW;
+    if features.contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER) {
+        out |= rhi::Features::SAMPLER_CLAMP_TO_BORDER;
+    }
     if features.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT) {
         out |= rhi::Features::MULTI_DRAW_INDIRECT;
     }
@@ -990,6 +996,7 @@ mod tests {
             rhi::Features::BINDLESS_SAMPLER_ARRAY,
             rhi::Features::BINDLESS_STORAGE_TEXTURE_ARRAY,
             rhi::Features::BINDLESS_NON_UNIFORM_INDEXING,
+            rhi::Features::SAMPLER_CLAMP_TO_BORDER,
         ];
         for &bit in FEATURES {
             let wgpu_features = features_to_wgpu(bit);

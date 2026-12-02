@@ -139,6 +139,7 @@ pub enum InstanceTextureError {
     CapabilityMismatch,
     LayoutMismatch,
     InvalidVirtualTexture,
+    InvalidSamplerPolicy,
 }
 
 /// CPU admission boundary implemented by the texture/VT owner. Resolution must
@@ -214,7 +215,7 @@ impl MaterialInstanceSnapshot {
 
 /// Deterministic content fingerprint for upload/DDC lookup. It is a lookup
 /// accelerator, not a cryptographic identity: caches must also compare content.
-/// It includes definition revision and stable resource identities, never runtime
+/// It includes definition revision, stable resource identities and sampler policy, never runtime
 /// handles, heap indices, device pointers, provenance or instance revision.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct InstanceContentHash(pub u64);
@@ -234,7 +235,7 @@ pub struct InstanceBatchKey {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct InstanceBatchResource {
     pub reference: InstanceTextureRef,
-    pub row: [u32; 8],
+    pub row: [u32; 12],
     pub vt_generation: u64,
     pub required_capabilities: u32,
 }

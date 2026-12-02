@@ -30,12 +30,9 @@ import prism_render_app::shaders::brdf::{
 import prism_render_app::shaders::lighting::StylizedParams;
 import prism_render_material::shaders::material_virtual_texture::{
     MaterialVirtualTextureConfig,
-    material_vt_atlas_uv,
-    material_vt_empty_resolution,
     material_vt_geometry_is_valid,
-    material_vt_resolve,
-    material_vt_sample_resolved,
-    material_vt_slot_is_valid,
+    material_vt_sample_texture,
+    material_sampler_is_valid,
 };
 
 const INVALID: u32 = 0xffffffffu;
@@ -450,64 +447,9 @@ fn invalid_native_response() -> NativeResponse {
         return out;
     }
 
-    var resolution = material_vt_empty_resolution(true);
-    if row.virtual_texture_id == PORTABLE_TEXTURE_ATLAS {
-        if !material_vt_slot_is_valid(row.index, material_vt_config)
-            || row.virtual_texture_width > row.virtual_texture_page_size
-            || row.virtual_texture_height > row.virtual_texture_page_size {
-            return out;
-        }
-        let slots_per_layer = material_vt_config.tiles_per_row
-            * material_vt_config.tiles_per_row;
-        let atlas_dimensions = textureDimensions(material_vt_atlas);
-        if atlas_dimensions.x != material_vt_config.tile_extent_px * material_vt_config.tiles_per_row
-            || atlas_dimensions.y != material_vt_config.tile_extent_px * material_vt_config.tiles_per_row
-            || textureNumLayers(material_vt_atlas) < material_vt_config.atlas_layers {
-            return out;
-        }
-        let source_uv = clamp(
-            uv * vec2<f32>(
-                f32(row.virtual_texture_width) / f32(row.virtual_texture_page_size),
-                f32(row.virtual_texture_height) / f32(row.virtual_texture_page_size),
-            ),
-            vec2<f32>(0.0),
-            vec2<f32>(1.0),
-        );
-        resolution.hit = true;
-        resolution.slot = row.index;
-        resolution.atlas_layer = row.index / max(slots_per_layer, 1u);
-        resolution.page_local_uv = source_uv;
-        resolution.atlas_uv = material_vt_atlas_uv(
-            source_uv,
-            row.index,
-            material_vt_config.tile_extent_px,
-            material_vt_config.tiles_per_row,
-            material_vt_config.page_size,
-            material_vt_config.gutter_px,
-        );
-    } else if row.virtual_texture_id != NO_VIRTUAL_TEXTURE {
-        resolution = material_vt_resolve(
-            material_vt_config,
-            row.virtual_texture_id,
-            0u,
-            row.virtual_texture_width,
-            row.virtual_texture_height,
-            uv,
-            0.0,
-        );
-    } else {
-        return out;
-    }
-    if !resolution.hit || !material_vt_slot_is_valid(resolution.slot, material_vt_config) {
-        return out;
-    }
-    let atlas_dimensions = textureDimensions(material_vt_atlas);
-    if resolution.atlas_layer >= textureNumLayers(material_vt_atlas)
-        || atlas_dimensions.x == 0u
-        || atlas_dimensions.y == 0u {
-        return out;
-    }
-    out.value = material_vt_sample_resolved(material_vt_atlas, material_vt_sampler, resolution);
+    let sampled = material_vt_sample_texture(material_vt_atlas, material_vt_sampler, material_vt_config, row, uv, 0.0);
+    if !sampled.valid { return out; }
+    out.value = sampled.value;
     out.valid = finite(out.value.x)
         && finite(out.value.y)
         && finite(out.value.z)
@@ -587,7 +529,7 @@ fn native_texture_binding_contract_is_valid() -> bool {
 }
 
 fn native_texture_row_binding_is_valid(row: PrismMaterialTexture) -> bool {
-    if row.generation == 0u || row.index == INVALID || row.sampler_index == INVALID {
+    if row.generation == 0u || row.index == INVALID || row.sampler_index == INVALID || !material_sampler_is_valid(row) {
         return false;
     }
     @if(MATERIAL_BINDLESS) {
