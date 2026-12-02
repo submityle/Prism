@@ -11,12 +11,16 @@ use core::cell::RefCell;
 use prism_render_material::{ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram};
 
 use crate::{
-    lighting::{evaluate_principled_direct_channels_with_budget, fresnel_dielectric},
+    lighting::evaluate_principled_direct_channels_with_budget,
     principled_pre,
     response_output::ResponseOutput,
     vecmath::{add, cross, dot, mix3, mul, mul_scalar, normalize_or, sub},
     DirectLightSample, LobeSampleBudget, PrincipledPre, ShadingFrame, SurfaceSample,
 };
+
+#[cfg(test)]
+#[path = "../text/unit/layered_interface.rs"]
+mod interface_tests;
 
 /// A resolved terminal, after its own texture and normal-map sampling.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -607,7 +611,11 @@ fn interface_beam(cosine: f32, eta: f32, absorption: [f32; 3], thickness: f32) -
         return [0.0; 3];
     }
     let cos_t = (1.0 - sin2_t).sqrt();
-    let transmission = 1.0 - fresnel_dielectric(cosine, eta);
+    // This is an arbitrary two-sided IOR ratio. The OpenPBR surface helper
+    // clamps its material IOR above one and is invalid for an exiting medium.
+    let rs = (cosine - eta * cos_t) / (cosine + eta * cos_t).max(1.0e-6);
+    let rp = (eta * cosine - cos_t) / (eta * cosine + cos_t).max(1.0e-6);
+    let transmission = 1.0 - 0.5 * (rs * rs + rp * rp);
     core::array::from_fn(|c| {
         transmission * prism_math::ops::exp(-absorption[c] * thickness / cos_t.max(1.0e-6))
     })

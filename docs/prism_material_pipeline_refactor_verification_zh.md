@@ -1765,6 +1765,19 @@ Native/GI 逐层采样并复用 OpenPBR texture fold、sRGB、法线/coat normal
 真实 GI 光源、动态界面/介质/权重、runtime ParameterBlend、层间更完整传输、独立 PT 整图、
 编辑器工具及跨 backend/性能门禁。开发总目标继续开放。
 
+### 8.31.a 2026-12-02 双侧界面 CPU 基准修正
+
+动态 IOR 扫值暴露旧 CPU 参考错误：`layered::interface_beam` 复用 OpenPBR 表面 IOR helper，
+使 `eta_b / eta_a < 1` 被抬高，Native GPU 与 CPU 的红通道超过原有 0.003 绝对误差门槛。
+CPU 改为直接使用双侧界面 Fresnel；GPU 近似和门槛均未改。新增两个解析测试覆盖法向反射
+`((eta-1)/(eta+1))²`、倒数 IOR、全反射、无边界反射与 Beer 吸收路径。
+
+- 解析测试 **2 passed / 0 failed**。
+- 当前工作树 `layered::` / `surface::` **70 passed / 0 failed**。
+- 严格物理 Metal 的动态光学输入用例 **1 passed / 0 failed / 0 ignored**；同 pipeline 覆盖
+  动态 IOR、吸收/厚度、Mix/Coverage、损坏数据清零和恢复。此为局部 fixture 对照，含仍在
+  开发中的 v3 输入路径，不能外推为默认资产主帧、独立 PT 或完整生产分层验收。
+
 ## 8.32 2026-12-02 Bevy-free Native app 编译与本轮收口核对
 
 - 以独立临时 target 执行 `cargo check --offline -p prism_render_app --lib --jobs 1`，退出码为

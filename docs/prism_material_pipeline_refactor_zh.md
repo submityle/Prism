@@ -1881,6 +1881,11 @@ CPU 数学测试或一个 Unlit Layer 样例当作独立多层 BSDF 的生产完
 Layer 界面的终端传输，不能把同一界面再编码一次。面积混合后不存在唯一着色法线，非端点
 `Mix` 的后续界面使用共同几何边界，两个端点仍保留原闭包边界。
 
+**双侧界面基准修正（2026-12-02）**：层间 `eta_b / eta_a` 可以小于 1，不能复用会将
+OpenPBR 表面 IOR 抬高到至少 1 的 helper。CPU 现在直接按该界面的 Snell 结果计算两偏振
+Fresnel，与 GPU 的双侧界面语义一致；法向解析式、倒数比值、全反射和 Beer 路径长度有
+独立解析测试。该修正保持现有单次传输近似，不代表折射方向重映射或多次散射已实现。
+
 CPU 的 `AnalyticLayeredCpuResponse` 可进入既有 `CpuResponseRegistry`，当前处理 directional/
 punctual 光。面积光、IBL、ambient 的完整积分需要 lighting owner 提供方向与估计器权重；该
 窄 adapter 对这些未处理输入显式拒绝。通用 `integrate_direct_samples` 可接有界已加权方向样本，
