@@ -17,6 +17,7 @@
 //! bindings and dynamic channels remain unchanged, including at revision MAX.
 
 pub(crate) mod feedback;
+pub(crate) mod masked_feedback;
 mod gpu;
 mod publication;
 mod residency;
