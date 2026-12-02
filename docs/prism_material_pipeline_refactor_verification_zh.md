@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36–§8.38 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.38。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36–§8.39 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.39。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -2206,3 +2206,47 @@ source mip 做逐像素对照。两项保持 response 0.003 / HDR 0.004 门限�
 明确仍缺的生产能力是作者 `Image::sampler()` 策略进入同代 VT shader 数据、nearest/linear
 min/mag/mipmap、LOD clamp、address modes 与 anisotropy 的一致消费。现有 CPU 过滤原语及
 bindless sampler handle 不能替代这条接线；固定线性 atlas 不等于完整 sampler 支持。
+
+## 8.39 2026-12-02 GI 真实解析灯、ABI3 与容量复用
+
+开发内容对应设计 §17.7.19。生产 evaluator 在捕获材质后显式借用本帧
+`ExtractedLightingInputs`；未配灯状态不能 dispatch，旧单位白光仅保留为 `cfg(test)` 显式
+oracle。真实方向光、点/聚光及 NPR 控制打包至既有 execution table suffix，CPU/GPU 均验证
+范围、有限性、预留字和物理参数。点光方向使用真实 hit position，距离、范围、聚光及发布的
+标量 visibility 按 Native 约定消费；空灯场景不生成虚构入射光，独立 emission 只计一次。
+Native GI evaluator 只保留 ABI3 的 `lighting_mode`，材质 ABI9、optical v3、36-word hit 不变。
+
+执行表绑定实际 allocation capacity，以经检查的 live counts 隔离旧尾数据；缓存键含 buffer
+及绑定大小。同容量内灯数量变化复用 buffer、bind group 和 pipeline。Null RHI 资源门禁及
+128 轮打包 Vec 指针复用只证明相应对象/存储复用，不是全 prepare 零分配或 GPU 时间预算。
+沿当前 1024/1024 容量，灯 suffix 上界 114,768 bytes，没有新增 storage binding、pass 或附件。
+架构元数据验证删除“非零 texture slot 一律拒绝”的过时限制；实际 heap/owner/generation
+继续由消费方检查，元数据计数不能替代资源所有权证明。
+
+独立 target `/private/tmp/prism-gi-incident-lights.MfywdGvu`，offline、incremental=0、
+test debug=0、jobs 2 完成 lib 与主帧 integration 编译。实际结果：
+
+| 范围 | 结果与证据边界 |
+|---|---|
+| architecture evaluator ABI/metadata | **6 passed / 0 failed** |
+| `lighting_trace_gpu::tests`，严格 Metal、单线程 | **55 passed / 0 failed**：19 个硬件测试、36 个 CPU/Null 门禁 |
+| Native directional layered，严格 Metal、单线程 | **6 passed / 0 failed** |
+| `native_nonempty_lifecycle_acceptance` 全套，严格 Metal、单线程 | **11 passed / 2 failed / 0 ignored**，包含并行 sampler 开发内容；没有排除失败项后宣称整套通过 |
+
+新增 8 项中，5 个硬件测试覆盖 OpenPBR、NPR、registered response、纹理 Layer 和
+ParameterBlend；GPU-only 篡改 magic、mode、数量、NaN energy、reserved word、style wrap
+均要求 evaluation 清零/无效及 candidate visibility=-1。3 个 CPU/Null 测试验证显式输入、
+事务拒绝、空灯、打包存储和实际 prepared binding 复用。数值容差没有放宽。
+
+初次整组 trace 为 **54 passed / 1 failed**：旧 VT 源码断言仍匹配独立 resolver 调用，当前
+共享树已由并行 sampler 开发改为公共 `material_vt_sample_texture`；调整断言后得到上述 55/0。
+这项断言调整和 sampler 实现归并行改动，不纳入解析灯提交。主帧两个失败均在
+`settle_refined_pages_transformed`：矩形 mip 用例及新增 sampler 策略用例要求的页集合未在
+40 次正常帧内全部驻留；feedback 有提交/完成且无 rejected record，不能判为无 GPU 或跳过。
+该结果记录共享树的真实回归，尚未确定根因，也不改写之前提交的历史通过结果。
+
+原始日志归档 `/private/tmp/prism-gi-incident-evidence.E6oHIPSS`；本轮二进制验证的是包含
+并行 sampler 改动的工作树，不能宣称干净 HEAD 或全 workspace 验证。独立 target 在归档后清理。
+本轮只关闭解析灯入射数据的生产接线及 GPU 消费：secondary-hit 遮挡重追踪、area/IBL、
+ray footprint/LOD、完整 view、共享透明/阴影 coverage、完整层间传输、独立 PT 整图、作者
+工具、第二后端和 P50/P95/P99 预算仍开放，不能据此签发完整默认 GI 或 Substrate 完成。

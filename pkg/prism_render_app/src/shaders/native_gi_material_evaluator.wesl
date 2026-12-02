@@ -41,7 +41,7 @@ import prism_render_material::shaders::material_virtual_texture::{
 const INVALID: u32 = 0xffffffffu;
 const HIT_WORDS: u32 = 36u;
 const HIT_ATTRIBUTE_WORDS: u32 = 40u;
-const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 2u;
+const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 3u;
 const RESPONSE_PROGRAM_KIND_UNLIT: u32 = 2u;
 const RESPONSE_PROGRAM_KIND_NPR: u32 = 1u;
 const RESPONSE_PROGRAM_KIND_LIT: u32 = 0u;
@@ -142,7 +142,7 @@ struct NativeGiMaterialEvaluatorConfig {
     execution_program_count: u32,
     texture_slot_count: u32,
     vt_page_table_word_count: u32,
-    flags: u32,
+    lighting_mode: u32,
     padding: vec2<u32>,
 };
 
@@ -615,6 +615,67 @@ fn native_registered_light_count(lighting: RegisteredLightingContext) -> u32 {
     return lighting.directional_count + lighting.punctual_count;
 }
 
+fn native_incident_base() -> u32 {
+    return evaluator_config.execution_plan_count*8u+evaluator_config.execution_program_count*5u;
+}
+fn native_incident_f32(index:u32) -> f32 { return bitcast<f32>(execution_table[index]); }
+fn native_incident_vec3(index:u32) -> vec3<f32> {
+    return vec3<f32>(native_incident_f32(index),native_incident_f32(index+1u),native_incident_f32(index+2u));
+}
+fn native_incident_directional_count() -> u32 {
+    if evaluator_config.lighting_mode==2u {return 1u;}
+    return execution_table[native_incident_base()+2u];
+}
+fn native_incident_punctual_count() -> u32 {
+    if evaluator_config.lighting_mode==2u {return 0u;}
+    return execution_table[native_incident_base()+3u];
+}
+fn native_incident_lighting_is_valid() -> bool {
+    let base=native_incident_base();let words=arrayLength(&execution_table);
+    if base>words || words-base<20u {return false;}
+    let mode=execution_table[base+1u];let dc=execution_table[base+2u];let pc=execution_table[base+3u];
+    if execution_table[base]!=0x50474931u || mode!=evaluator_config.lighting_mode
+        || (mode!=1u && mode!=2u) || dc>1024u || pc>1024u
+        || (mode==2u && (dc!=0u || pc!=0u)) || words-base<20u+dc*8u+pc*20u {return false;}
+    if execution_table[base+4u]==0u {return false;}
+    for(var i=5u;i<20u+dc*8u+pc*20u;i++) {if !finite(native_incident_f32(base+i)) {return false;}}
+    let style=native_incident_stylized();
+    if style.wrap<0.0||style.wrap>1.0||style.ramp_softness<0.0||style.ramp_softness>1.0
+        ||style.shadow_threshold<0.0||style.shadow_threshold>1.0||style.shadow_softness<0.0||style.shadow_softness>1.0
+        ||style.specular_intensity<0.0||style.specular_threshold<0.0||style.specular_threshold>1.0
+        ||style.specular_softness<0.0||style.specular_softness>1.0||any(style.specular_color<vec3<f32>(0.0))
+        ||style.rim_intensity<0.0||any(style.rim_color<vec3<f32>(0.0))||style.rim_power<0.0 {return false;}
+    for(var i=0u;i<dc;i++) {
+        let b=base+20u+i*8u;let d=native_incident_vec3(b);let energy=native_incident_vec3(b+4u);
+        let len=dot(d,d);let visibility=native_incident_f32(b+3u);
+        if !finite(len)||len<=1e-12||any(energy<vec3<f32>(0.0))||visibility<0.0||visibility>1.0||execution_table[b+7u]!=0u {return false;}
+    }
+    for(var i=0u;i<pc;i++) {
+        let b=base+20u+dc*8u+i*20u;let scale=native_incident_f32(b+7u);
+        let d=native_incident_vec3(b+8u);let len=dot(d,d);let visibility=native_incident_f32(b+12u);
+        if native_incident_f32(b+3u)<0.0||scale<0.0||any(native_incident_vec3(b+4u)<vec3<f32>(0.0))||visibility<0.0||visibility>1.0
+            || (scale!=0.0 && (!finite(len)||abs(len-1.0)>0.001)) {return false;}
+        for(var pad=13u;pad<20u;pad++) {if execution_table[b+pad]!=0u {return false;}}
+    }
+    return true;
+}
+fn native_incident_stylized() -> RegisteredStylizedParams {
+    let b=native_incident_base()+4u;
+    return RegisteredStylizedParams(execution_table[b],native_incident_f32(b+1u),native_incident_f32(b+2u),native_incident_f32(b+3u),
+        native_incident_f32(b+4u),native_incident_f32(b+5u),native_incident_f32(b+6u),native_incident_f32(b+7u),
+        native_incident_vec3(b+8u),native_incident_f32(b+11u),native_incident_vec3(b+12u),native_incident_f32(b+15u));
+}
+fn native_incident_context(frame:RegisteredFrame,position:vec3<f32>) -> RegisteredLightingContext {
+    var lighting:RegisteredLightingContext;
+    lighting.frame=frame;lighting.world_position=position;
+    lighting.directional_count=native_incident_directional_count();lighting.punctual_count=native_incident_punctual_count();
+    lighting.specular_weight=vec3<f32>(1.0);lighting.environment.exposure=1.0;
+    lighting.environment.directional_count=lighting.directional_count;
+    lighting.environment.punctual_count=lighting.punctual_count;
+    lighting.environment.stylized=native_incident_stylized();
+    return lighting;
+}
+
 fn registered_light(lighting: RegisteredLightingContext, index: u32) -> RegisteredLight {
     var invalid: RegisteredLight;
     invalid.direction = vec3<f32>(0.0, 1.0, 0.0);
@@ -622,12 +683,30 @@ fn registered_light(lighting: RegisteredLightingContext, index: u32) -> Register
     invalid.visibility = 0.0;
     invalid.valid = 0.0;
     if index >= native_registered_light_count(lighting) { return invalid; }
-    return RegisteredLight(
-        native_normalize_or(lighting.frame.normal, vec3<f32>(0.0, 1.0, 0.0)),
-        vec3<f32>(1.0),
-        1.0,
-        1.0,
-    );
+    if evaluator_config.lighting_mode==2u {
+        return RegisteredLight(native_normalize_or(lighting.frame.normal,vec3<f32>(0.0,1.0,0.0)),vec3<f32>(1.0),1.0,1.0);
+    }
+    let base=native_incident_base()+20u;
+    if index<lighting.directional_count {
+        let b=base+index*8u;
+        return RegisteredLight(normalize(native_incident_vec3(b)),native_incident_vec3(b+4u),native_incident_f32(b+3u),1.0);
+    }
+    let b=base+lighting.directional_count*8u+(index-lighting.directional_count)*20u;
+    let delta=native_incident_vec3(b)-lighting.world_position;let d2=dot(delta,delta);
+    if !finite(d2)||d2<=1e-8 {return invalid;}
+    let direction=delta*inverseSqrt(d2);var attenuation=1.0/max(d2,1e-4);
+    let range=native_incident_f32(b+3u);
+    if range>0.0 {
+        let ratio=min(d2/(range*range),1.0);let window=max(1.0-ratio*ratio,0.0);attenuation*=window*window;
+    }
+    let scale=native_incident_f32(b+7u);
+    if scale!=0.0 {
+        let cone=clamp(dot(native_incident_vec3(b+8u),-direction)*scale+native_incident_f32(b+11u),0.0,1.0);
+        attenuation*=cone*cone;
+    }
+    // Match Native's punctual convention: the published emitter visibility
+    // is part of attenuation. It is not a newly traced per-hit shadow sample.
+    return RegisteredLight(direction,native_incident_vec3(b+4u)*attenuation*native_incident_f32(b+12u),1.0,1.0);
 }
 
 fn registered_area(lighting: RegisteredLightingContext, index: u32) -> RegisteredArea {
@@ -789,17 +868,7 @@ fn native_registered_response(
     let frame = RegisteredFrame(
         frame_input.normal, frame_input.view, frame_input.tangent, frame_input.bitangent,
     );
-    let environment = RegisteredEnvironment(
-        vec3<f32>(0.0), 1u,
-        array<vec4<f32>, 9>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0)),
-        0u, 0u, 1.0, 0u,
-        RegisteredStylizedParams(1u, 0.0, 0.0, 0.5, 0.1, 0.0, 0.5, 0.1,
-            vec3<f32>(1.0), 0.0, vec3<f32>(1.0), 1.0),
-    );
-    let lighting = RegisteredLightingContext(
-        environment, frame, vec3<f32>(0.0), 1u, 0u, 0u, 0u, 0u,
-        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0),
-    );
+    let lighting = native_incident_context(frame, geometry.position);
     let view = RegisteredView(
         observer, vec2<u32>(0u), vec2<u32>(0u), 0u,
         mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0)),
@@ -843,23 +912,7 @@ fn native_optical_response(
     let frame = RegisteredFrame(
         frame_input.normal, frame_input.view, frame_input.tangent, frame_input.bitangent,
     );
-    let environment = RegisteredEnvironment(
-        vec3<f32>(0.0), 1u,
-        array<vec4<f32>, 9>(
-            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
-            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
-            vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
-        ),
-        0u, 0u, 1.0, 0u,
-        RegisteredStylizedParams(
-            1u, 0.0, 0.0, 0.5, 0.1, 0.0, 0.5, 0.1,
-            vec3<f32>(1.0), 0.0, vec3<f32>(1.0), 1.0,
-        ),
-    );
-    let lighting = RegisteredLightingContext(
-        environment, frame, vec3<f32>(0.0), 1u, 0u, 0u, 0u, 0u,
-        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(1.0),
-    );
+    let lighting = native_incident_context(frame, geometry.position);
     let view = RegisteredView(
         observer, vec2<u32>(0u), vec2<u32>(0u), 0u,
         mat4x4<f32>(
@@ -1039,6 +1092,7 @@ fn native_builtin_response(
     surface: SurfaceSample,
     alpha: f32,
     frame: ShadingFrame,
+    world_position: vec3<f32>,
     response_kind: u32,
 ) -> NativeResponse {
     var out = invalid_native_response();
@@ -1050,11 +1104,11 @@ fn native_builtin_response(
             && out.alpha >= 0.0 && out.alpha <= 1.0;
         return out;
     }
+    let lighting=native_incident_context(RegisteredFrame(frame.normal,frame.view,frame.tangent,frame.bitangent),world_position);
     if response_kind == RESPONSE_PROGRAM_KIND_NPR {
-        var stylized = StylizedParams(
-            4u, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.05,
-            vec3<f32>(1.0), 0.0, vec3<f32>(1.0), 4.0,
-        );
+        let p=lighting.environment.stylized;
+        var stylized = StylizedParams(p.bands,p.wrap,p.ramp_softness,p.shadow_threshold,p.shadow_softness,p.specular_intensity,
+            p.specular_threshold,p.specular_softness,p.specular_color,p.rim_intensity,p.rim_color,p.rim_power);
         stylized.ramp_softness = stylized.ramp_softness
             * clamp(parameters.npr_stylized_ramp_softness, 0.0, 1.0);
         stylized.specular_intensity = stylized.specular_intensity
@@ -1063,8 +1117,11 @@ fn native_builtin_response(
             * max(parameters.npr_stylized_rim_scale, 0.0);
         var direct_surface = surface;
         direct_surface.emissive = vec3<f32>(0.0);
-        let light = DirectLightSample(frame.normal, vec3<f32>(1.0), 1.0);
-        out.direct = stylized_direct(direct_surface, frame, light, stylized);
+        out.direct=vec3<f32>(0.0);
+        for(var i=0u;i<native_registered_light_count(lighting);i++) {
+            let incident=registered_light(lighting,i);if incident.valid==0.0 {continue;}
+            out.direct+=stylized_direct(direct_surface,frame,DirectLightSample(incident.direction,incident.illuminance,incident.visibility),stylized);
+        }
         out.emission = surface.emissive;
         out.alpha = alpha;
         let response = out.direct + out.emission;
@@ -1075,17 +1132,13 @@ fn native_builtin_response(
     if response_kind != RESPONSE_PROGRAM_KIND_LIT {
         return out;
     }
-    // The evaluator ABI has no incident-light buffer. Its canonical reference
-    // convention is one unit-white light aligned to the sampled hit normal.
-    let light = DirectLightSample(frame.normal, vec3<f32>(1.0), 1.0);
-    let channels = principled_direct_channels_with(
-        surface,
-        frame,
-        light,
-        principled_pre(surface, frame),
-    );
-    out.direct = channels.direct;
-    out.transmission = channels.transmission;
+    let pre=principled_pre(surface,frame);
+    out.direct=vec3<f32>(0.0);out.transmission=vec3<f32>(0.0);
+    for(var i=0u;i<native_registered_light_count(lighting);i++) {
+        let incident=registered_light(lighting,i);if incident.valid==0.0 {continue;}
+        let channels=principled_direct_channels_with(surface,frame,DirectLightSample(incident.direction,incident.illuminance,incident.visibility),pre);
+        out.direct+=channels.direct;out.transmission+=channels.transmission;
+    }
     out.emission = surface.emissive;
     out.alpha = alpha;
     let response = out.direct + out.transmission + out.emission;
@@ -1245,7 +1298,7 @@ fn native_arm_response(
         return invalid_native_response();
     }
     return native_builtin_response(
-        parameters, sampled_surface, alpha, frame, program.response_kind,
+        parameters, sampled_surface, alpha, frame, geometry.position, program.response_kind,
     );
 }
 
@@ -1269,6 +1322,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         evaluations[ray_index] = result;
         return;
     }
+    if !native_incident_lighting_is_valid() {
+        evaluations[ray_index] = result;
+        return;
+    }
 
     if (evaluator_config.abi_version != MATERIAL_EVALUATOR_ABI_VERSION
         || evaluator_config.execution_table_version == 0u
@@ -1285,7 +1342,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         || (evaluator_config.vt_page_table_word_count != 0u
             && (evaluator_config.vt_page_table_word_count < 4u
                 || (evaluator_config.vt_page_table_word_count & 3u) != 0u))
-        || evaluator_config.flags != 0u
+        || (evaluator_config.lighting_mode != 1u && evaluator_config.lighting_mode != 2u)
         || any(evaluator_config.padding != vec2<u32>(0u))) {
         evaluations[ray_index] = result;
         return;

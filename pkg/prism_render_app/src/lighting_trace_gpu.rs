@@ -28,6 +28,9 @@ use rhi::{RenderDevice, RenderQueue};
 const EXECUTION_PLAN_ROW_WORDS: usize = prism_render_material::EXECUTION_PLAN_ROW_WORDS;
 const EXECUTION_PROGRAM_ROW_WORDS: usize = 5;
 
+mod incident_lighting;
+pub use incident_lighting::NativeGiIncidentLighting;
+
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_STACK: usize = 64;
 const MAX_NODE_COUNT: usize = 1_000_000;
@@ -460,6 +463,12 @@ pub enum TraceGpuError {
     MaterialEvaluatorUnavailable,
     /// The typed Native evaluator seam is malformed or incomplete.
     InvalidMaterialEvaluator,
+    /// The evaluator was not paired with an explicit incident-light source.
+    IncidentLightingUnavailable,
+    /// The incident-light data contain malformed physical values or padding.
+    InvalidIncidentLighting,
+    /// The scene requests an incident-light capability not yet implemented.
+    UnsupportedIncidentLighting,
     /// A bindless evaluator was requested without a coherent authored image
     /// heap owner and generation table.
     InvalidMaterialTextureHeap,
@@ -542,7 +551,9 @@ impl NativeGiMaterialTextureInput {
 /// same-generation bindless image heap, and the source-backed/VT atlas path.
 /// Non-bindless devices intentionally leave the direct heap absent.
 #[derive(Clone)]
-pub struct NativeGiMaterialEvaluatorInput {
+pub struct NativeGiMaterialEvaluatorInput<'a> {
+    /// Borrowed frame lighting, explicitly selected before dispatch admission.
+    pub incident_lighting: NativeGiIncidentLighting<'a>,
     /// Snapshot/configuration proof for the material frame.
     pub config: NativeGiMaterialEvaluatorConfig,
     /// Material header storage buffer and logical byte range.
@@ -572,7 +583,7 @@ pub struct NativeGiMaterialEvaluatorInput {
     pub lobe_sample_budget: Option<TraceGraphBuffer>,
 }
 
-impl NativeGiMaterialEvaluatorInput {
+impl<'a> NativeGiMaterialEvaluatorInput<'a> {
     /// Captures the exact resources of one coherent material frame.
     #[must_use]
     pub fn from_material_bundle(bundle: &MaterialFrameSnapshotBundle) -> Self {
@@ -584,6 +595,7 @@ impl NativeGiMaterialEvaluatorInput {
             .vt()
             .map(NativeGiMaterialEvaluatorVtInput::from_lease);
         Self {
+            incident_lighting: NativeGiIncidentLighting::Unavailable,
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
                 material_epoch_low: epoch as u32,
@@ -602,7 +614,7 @@ impl NativeGiMaterialEvaluatorInput {
                 // runtime-array length, so this field is only the ABI's
                 // non-empty VT proof rather than a binding-size clamp.
                 vt_page_table_word_count: vt.as_ref().map_or(0, |_| 4),
-                flags: 0,
+                lighting_mode: 0,
                 _padding: [0; 2],
             },
             material_headers: TraceGraphBuffer {
@@ -637,6 +649,15 @@ impl NativeGiMaterialEvaluatorInput {
         }
     }
 
+    /// Pair the captured material with the exact scene inputs prepared by the
+    /// current lighting owner. Empty scenes remain dark except for emission.
+    #[must_use]
+    pub fn with_scene_lighting(mut self, inputs: &'a crate::lighting::ExtractedLightingInputs) -> Self {
+        self.incident_lighting = NativeGiIncidentLighting::Analytic(inputs);
+        self.config.lighting_mode = self.incident_lighting.mode();
+        self
+    }
+
     /// Adds the immutable direct image heap for this frame, updating the ABI
     /// proof that the shader may index it.
     #[must_use]
@@ -664,19 +685,11 @@ impl NativeGiMaterialEvaluatorInput {
     }
 
     fn validate(self, bindless: bool) -> Result<(), TraceGpuError> {
-        // The architecture crate still exposes the pre-bindless validator,
-        // whose non-zero texture_slot_count rejection predates this consumer's
-        // real heap binding. Validate the shared ABI here and validate the
-        // selected resource path below instead of reintroducing that gate.
-        if self.config.abi_version != NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION
-            || self.config.execution_table_version == 0
-            || self.config.material_header_count == 0
-            || self.config.parameter_word_count == 0
-            || self.config.texture_row_count == 0
-            || self.config.execution_plan_count == 0
-            || self.config.execution_program_count == 0
-            || self.config.flags != 0
-            || self.config._padding != [0; 2]
+        self.incident_lighting.validate()?;
+        // Common metadata admission is followed by the actual resource/owner
+        // checks below; a logical heap count alone never proves a binding.
+        if self.config.validate().is_err()
+            || self.config.lighting_mode != self.incident_lighting.mode()
         {
             return Err(TraceGpuError::InvalidMaterialEvaluator);
         }
@@ -907,7 +920,7 @@ impl LightingTraceState {
         device: Arc<dyn RenderDevice + Send + Sync>,
         queue: &dyn RenderQueue,
         candidate_target: Option<LightingGiCandidateTarget>,
-        material_evaluator: Option<NativeGiMaterialEvaluatorInput>,
+        material_evaluator: Option<NativeGiMaterialEvaluatorInput<'_>>,
     ) -> Option<TraceGraphRecorder> {
         // A device-generation change invalidates every trace/candidate object,
         // even when this frame has no trace input.  Do this before the early
@@ -1656,7 +1669,7 @@ pub struct LightingTraceGpu {
         Option<rhi::BufferId>,
     )>,
     retired_evaluator_vt_bind_groups: Vec<rhi::BindGroupId>,
-    evaluator_execution_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 1])>,
+    evaluator_execution_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 1], u64)>,
     retired_evaluator_execution_bind_groups: Vec<rhi::BindGroupId>,
     evaluator_texture_owner: Option<Arc<NativeMaterialTextureBindingOwner>>,
     retired_evaluator_texture_owners: Vec<Arc<NativeMaterialTextureBindingOwner>>,
@@ -2171,7 +2184,7 @@ impl LightingTraceGpu {
         output: rhi::BufferId,
         output_size_bytes: u64,
         candidate_target: Option<LightingGiCandidateTarget>,
-        material_evaluator: Option<NativeGiMaterialEvaluatorInput>,
+        material_evaluator: Option<NativeGiMaterialEvaluatorInput<'_>>,
     ) -> Result<TraceGraphRecorder, TraceGpuError> {
         scene.validate()?;
         validate_rays(rays)?;
@@ -2302,6 +2315,7 @@ impl LightingTraceGpu {
                     &evaluator.execution_plan_rows,
                     &evaluator.execution_program_rows,
                 )?;
+                evaluator.incident_lighting.append(&mut self.packed_execution_table)?;
                 let table_size = byte_size(self.packed_execution_table.len(), 4)?;
                 if table_size > limit {
                     return Err(TraceGpuError::StorageBindingLimit);
@@ -2595,23 +2609,26 @@ impl LightingTraceGpu {
             let execution_buffer =
                 execution_table_buffer.expect("execution table was ensured for the evaluator");
             let execution_buffers = [execution_buffer];
-            let execution_sizes = [execution_table_size_bytes.max(4)];
-            let execution_group = if let Some((group, previous)) =
+            // Bind the retained allocation, then delimit the live suffix with
+            // its checked counts. A light-count edit within capacity must not
+            // create and retain another bind group every frame.
+            let execution_sizes = [self.execution_table.expect("execution allocation exists").capacity_bytes];
+            let execution_group = if let Some((group, previous, previous_size)) =
                 self.evaluator_execution_bind_group
             {
-                if previous == execution_buffers {
+                if previous == execution_buffers && previous_size == execution_sizes[0] {
                     group
                 } else {
                     self.retired_evaluator_execution_bind_groups.push(group);
                     let group = self
                         .create_evaluator_execution_bind_group(execution_buffers, execution_sizes);
-                    self.evaluator_execution_bind_group = Some((group, execution_buffers));
+                    self.evaluator_execution_bind_group = Some((group, execution_buffers, execution_sizes[0]));
                     group
                 }
             } else {
                 let group =
                     self.create_evaluator_execution_bind_group(execution_buffers, execution_sizes);
-                self.evaluator_execution_bind_group = Some((group, execution_buffers));
+                self.evaluator_execution_bind_group = Some((group, execution_buffers, execution_sizes[0]));
                 group
             };
             if let Some(vt) = evaluator.vt.as_ref() {
@@ -2737,7 +2754,7 @@ impl LightingTraceGpu {
                 .map(|evaluator| evaluator.material_texture_rows),
             execution_table: execution_table_buffer.map(|id| TraceGraphBuffer {
                 id,
-                size_bytes: execution_table_size_bytes.max(4),
+                size_bytes: self.execution_table.expect("execution allocation exists").capacity_bytes,
             }),
             evaluator_config: evaluator_config_buffer.map(|id| TraceGraphBuffer {
                 id,
@@ -3042,7 +3059,7 @@ impl Drop for LightingTraceGpu {
         for bind_group in self.retired_evaluator_vt_bind_groups.drain(..) {
             self.device.destroy_bind_group(bind_group);
         }
-        if let Some((bind_group, _)) = self.evaluator_execution_bind_group.take() {
+        if let Some((bind_group, _, _)) = self.evaluator_execution_bind_group.take() {
             self.device.destroy_bind_group(bind_group);
         }
         for bind_group in self.retired_evaluator_execution_bind_groups.drain(..) {
@@ -3140,7 +3157,7 @@ fn pack_execution_table(
         .ok_or(TraceGpuError::BufferSizeOverflow)?;
     packed.clear();
     if packed.capacity() < total_words {
-        packed.reserve(total_words - packed.capacity());
+        packed.reserve(total_words);
     }
     for row in plan_rows {
         packed.extend_from_slice(row);
@@ -3673,6 +3690,9 @@ mod tests {
     mod hit_context_tests {
         include!("../text/unit/lighting_trace_hit_context.rs");
     }
+    mod incident_lighting_tests {
+        include!("../text/unit/gi_incident_lighting.rs");
+    }
     use prism_render_architecture::ray_scene::{Bvh, BvhBuildConfig, Triangle};
     use prism_render_driver::{BufferDescriptor, BufferState, BufferUsages, Instance as _};
     use prism_render_driver_wgpu::{require_hardware_gpu, HardwareDeviceError, WgpuInstance};
@@ -4057,6 +4077,7 @@ mod tests {
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         ));
         let evaluator = NativeGiMaterialEvaluatorInput {
+            incident_lighting: NativeGiIncidentLighting::UnitNormalProbe,
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
                 material_epoch_low: 1,
@@ -4071,7 +4092,7 @@ mod tests {
                 execution_program_count: 1,
                 texture_slot_count: 0,
                 vt_page_table_word_count: 0,
-                flags: 0,
+                lighting_mode: 2,
                 _padding: [0; 2],
             },
             material_headers: TraceGraphBuffer {
@@ -4182,7 +4203,9 @@ mod tests {
     fn native_material_evaluator_rejects_misaligned_texture_row_bindings() {
         let row_bytes = core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64;
         let evaluator = || NativeGiMaterialEvaluatorInput {
+            incident_lighting: NativeGiIncidentLighting::UnitNormalProbe,
             config: NativeGiMaterialEvaluatorConfig {
+                lighting_mode: 2,
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
                 material_epoch_low: 1,
                 execution_table_version: 1,
@@ -5009,6 +5032,7 @@ mod tests {
         ));
         queue.write_buffer(lobe_sample_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
         let evaluator = NativeGiMaterialEvaluatorInput {
+            incident_lighting: NativeGiIncidentLighting::UnitNormalProbe,
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
                 material_epoch_low: 23,
@@ -5023,7 +5047,7 @@ mod tests {
                 execution_program_count: 1,
                 texture_slot_count: 0,
                 vt_page_table_word_count: 8,
-                flags: 0,
+                lighting_mode: 2,
                 _padding: [0; 2],
             },
             material_headers: TraceGraphBuffer {
@@ -5123,7 +5147,7 @@ mod tests {
             parameters,
             (packed_parameters.len() * 4) as u64,
         );
-        let texture_buffer = import(&mut graph, "evaluator-textures", texture_rows, 32);
+        let texture_buffer = import(&mut graph, "evaluator-textures", texture_rows, core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64);
         let execution_table = recorder.execution_table.expect("packed execution table");
         let execution_table_buffer = import(
             &mut graph,
@@ -5423,7 +5447,7 @@ mod tests {
         optical_blocks:Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
         texels:Option<&[[u8;4];4]>,
     ) {
-        run_hardware_material_evaluator_geometry_probe(surface,closure_mask,response_link,expected,directional_optical,optical_blocks,texels,None);
+        run_hardware_material_evaluator_geometry_probe(surface,closure_mask,response_link,expected,directional_optical,optical_blocks,texels,None,None);
     }
 
     fn run_hardware_material_evaluator_geometry_probe(
@@ -5431,6 +5455,7 @@ mod tests {
         optical_blocks:Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
         texels:Option<&[[u8;4];4]>,
         hit_geometry:Option<hit_context_tests::GeometryProbe>,
+        scene_probe:Option<incident_lighting_tests::SceneProbe<'_>>,
     ) {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
@@ -5515,7 +5540,7 @@ mod tests {
             headers.push(header);
             materials.push(material);
         }
-        if !directional_optical {
+        if !directional_optical && scene_probe.is_none() {
             assert_eq!(materials[0].lobe_mask(), prism_render_material::LobeMask::KHR_REGION);
         }
 
@@ -5602,7 +5627,7 @@ mod tests {
             0,
             bytemuck::cast_slice(&packed_parameters),
         );
-        if probe_rows.is_empty() {queue.write_buffer(texture_rows_buffer, 0, bytemuck::cast_slice(&[0u32; 8]));}
+        if probe_rows.is_empty() {queue.write_buffer(texture_rows_buffer, 0, bytemuck::bytes_of(&prism_render_material::GpuMaterialTexture::default()));}
         else {queue.write_buffer(texture_rows_buffer,0,bytemuck::cast_slice(&probe_rows));}
         queue.write_buffer(lobe_sample_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
 
@@ -5653,6 +5678,7 @@ mod tests {
         ));
 
         let evaluator = NativeGiMaterialEvaluatorInput {
+            incident_lighting: NativeGiIncidentLighting::UnitNormalProbe,
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
                 material_epoch_low: 23,
@@ -5667,7 +5693,7 @@ mod tests {
                 execution_program_count: expected.len() as u32,
                 texture_slot_count: 0,
                 vt_page_table_word_count: if texels.is_some(){16}else{0},
-                flags: 0,
+                lighting_mode: 2,
                 _padding: [0; 2],
             },
             material_headers: TraceGraphBuffer {
@@ -5694,13 +5720,17 @@ mod tests {
             },
             execution_plan_rows: Arc::new(
                 (0..expected.len())
-                    .map(|index| [index as u32, u32::MAX, 1, 0, 0, 0, 0,
+                    .map(|index| [index as u32, u32::MAX, if scene_probe.is_some_and(|probe|probe.arm==incident_lighting_tests::Arm::Lit){0}else{1}, 0, 0, 0, 0,
                         if optical_blocks.is_some() {0} else if directional_optical { index as u32 } else { u32::MAX }])
                     .collect(),
             ),
             execution_program_rows: Arc::new(
                 (0..expected.len())
-                    .map(|_| [3, 0, variant_count, 0, 23])
+                    .map(|_| match scene_probe.map(|probe|probe.arm) {
+                        Some(incident_lighting_tests::Arm::Lit)=>[0,0,variant_count,0,0],
+                        Some(incident_lighting_tests::Arm::Npr)=>[1,0,variant_count,0,1],
+                        _=>[3,0,variant_count,0,23],
+                    })
                     .collect(),
             ),
             registered_response_wgsl: Arc::<str>::from(response_link),
@@ -5712,6 +5742,7 @@ mod tests {
             }),
         }
         .with_direct_textures(direct_texture_owner);
+        let evaluator=if let Some(probe)=scene_probe {evaluator.with_scene_lighting(probe.inputs)} else {evaluator};
 
         let hits = device.create_buffer(&BufferDescriptor::new(
             rays.len() as u64 * HIT_WORDS as u64 * 4,
@@ -5742,6 +5773,11 @@ mod tests {
                 Some(evaluator),
             )
             .expect("OpenPBR semantic evaluator fixture is admitted");
+        if let Some((offset,value))=scene_probe.and_then(|probe|probe.corruption) {
+            let table=recorder.execution_table.unwrap();
+            let base=expected.len() as u64*(EXECUTION_PLAN_ROW_WORDS+EXECUTION_PROGRAM_ROW_WORDS) as u64;
+            queue.write_buffer(table.id,(base+u64::from(offset))*4,bytemuck::bytes_of(&value));
+        }
         let evaluation_output = recorder
             .material_evaluations
             .expect("semantic evaluator output is present");
@@ -5960,6 +5996,11 @@ mod tests {
             }
         }
         for (index, (result, expected)) in results.iter().zip(expected.iter()).enumerate() {
+            if scene_probe.is_some_and(|probe|probe.corruption.is_some()) {
+                assert_eq!(result.valid,0,"corrupt incident publication must not evaluate");
+                assert_eq!(result.response_rgb,[0.0;3]);
+                continue;
+            }
             result
                 .validate()
                 .unwrap_or_else(|error| panic!("GPU semantic variant {index} must be valid: {error:?}, {result:?}"));
@@ -5982,6 +6023,11 @@ mod tests {
         let candidates = bytemuck::cast_slice::<u8, LightingGiCandidateInput>(&candidate_bytes);
         assert_eq!(candidates.len(), expected.len());
         for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
+            if scene_probe.is_some_and(|probe|probe.corruption.is_some()) {
+                assert_eq!(candidate.visibility,-1.0,"invalid incident snapshot must reject its candidate");
+                assert_eq!(candidate.radiance,[0.0;3]);
+                continue;
+            }
             assert_eq!(candidate.visibility, 1.0, "candidate {index} must be valid");
             for (actual, expected) in candidate.radiance.into_iter().zip(expected)
             {

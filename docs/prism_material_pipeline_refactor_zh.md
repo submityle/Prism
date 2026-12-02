@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧、逐层图片、runtime ParameterBlend、GI 命中上下文及自动 VT 页反馈/NPOT mip 见 §17.7.12–§17.7.18，运行证据见核验文档 §8.33–§8.38。完整作者工具、真实 GI 光照、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧、逐层图片、runtime ParameterBlend、GI 命中上下文、自动 VT 页反馈/NPOT mip 及 GI 解析灯见 §17.7.12–§17.7.19，运行证据见核验文档 §8.33–§8.39。完整作者工具、逐命中 GI 遮挡/环境积分、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧、自动 VT 页反馈、NPOT mip、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.18，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.37–§8.38。材质只保留 ABI9，Native GI evaluator 只保留 ABI2；mip artifact schema 3、PNG importer 4。L0–L3 整体仍未完成，所测主帧不代表完整材质矩阵交付。
+> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧及解析灯、自动 VT 页反馈、NPOT mip、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.19，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.37–§8.39。材质只保留 ABI9，Native GI evaluator 只保留 ABI3；mip artifact schema 3、PNG importer 4。L0–L3 整体仍未完成；§8.39 共享工作树主帧回归有两项 VT/sampler 失败，不覆盖 §8.38 的历史结果。
 
 ---
 
@@ -2206,6 +2206,45 @@ page_size=1 时也可发布尾组；单 key 的 unmet fallback 只报告能覆�
 page_size=1/8。独立 source-mip bilinear oracle 比较完整 response/HDR/ID，并要求确实消费
 有空间变化且旧二分坐标会错置的粗 mip，维持 0.003/0.004 误差。实跑结果见核验报告
 §8.38.1；当前作者 sampler 仍未完整传入 VT，trilinear/anisotropic 仍是开发缺口。
+
+#### 17.7.19 GI 解析入射光与 evaluator ABI3（2026-12-02）
+
+默认生产装配在 material snapshot 捕获后，将当前 `ExtractedLightingInputs` 通过
+`with_scene_lighting` 配给 GI evaluator。捕获状态默认 unavailable；生产不能隐式获得白色
+单位探针。`NativeGiIncidentLighting::Analytic` 借用本帧方向光、点/聚光与 NPR 控制，Rust
+生命周期限制借用范围，准备时打包到既有执行表的紧凑 suffix。单位法向探针只在 `cfg(test)`
+中显式选择。Native evaluator ABI 升为 **3**，原 `flags` 删除，现行字段为 `lighting_mode`；
+材质 header ABI9、optical v3 和 36-word hit 几何布局保持。
+
+suffix 为 20-word header（magic、mode、两类数量与 16-word NPR controls）加每方向光
+8 words、每点/聚光 20 words。CPU 在上传前检查数量、物理范围、有限性、预留 word、
+光源转换错误及目标能力；目前非空 area 输入明确拒绝。GPU 复核 suffix 范围、mode、
+控制值及灯数据，坏输入不发布响应/candidate。mode 1 的零灯场景保持零入射散射，不退回
+单位光；Lit/NPR/光学材质的独立发光只计一次，Unlit/Custom 仍遵守其声明的响应语义。
+
+builtin Lit/NPR、Registered 与静态方向性 Layer/ParameterBlend 共用入射灯访问。点光方向
+由真实 hit position 计算；距离平方、范围窗口、聚光锥及发布的标量 visibility 按 Native
+约定消费，punctual visibility 包含在 attenuation 中。每层仍在逐入射方向组合，发光保持
+独立。NPR 消费发布的 frame controls 及材质缩放，不另建一套材质公式。
+
+性能取舍：继续占用现有八个 portable storage 槽，不新增 buffer binding、pass、全屏附件或
+每实例程序。捕获不复制灯数组，已有打包 Vec 在容量足够时复用。执行表绑定保留 allocation
+capacity，shader 用经过校验的 live counts 限定数据；避免灯数量改变时沿用短 binding，或
+每帧创建并保留新的 bind group。graph 声明覆盖实际绑定容量。沿现行 1024/1024 灯容量，
+suffix 上界为 **114,768 bytes**，包含 header，不是峰值 GPU 驻留；实际耗时还受每 hit 的
+灯校验、每灯每活动闭包求值影响，尚未签发 P50/P95/P99。整个 prepare 的零分配未在此证明。
+
+八维评估：性能采用借用、既有存储与容量复用，仍需 GPU 预算；效果关闭解析灯和暗场发光
+缺口，保留既有单次层传输；易用性由默认 producer 自动配对；维护性复用 OpenPBR/NPR
+primitive；扩展性将 area、环境和 per-hit visibility 保留独立契约；迭代性以 ABI3 明确重编
+边界，不保留旧 flags/API；健壮性校验动态数量与损坏 suffix；安全性将配置元数据验证与
+实际 texture/VT owner 证明分开，删除架构层错误的“非零 bindless slot 一律拒绝”旧门禁，
+消费方仍验证真实 heap/generation/lease。没有新增 unsafe。
+
+本节只接入**真实场景解析灯的入射数据**，当前 visibility 是已发布的 emitter 标量，尚未
+从 secondary hit 重新追踪遮挡；area/IBL、ray footprint/LOD、完整 view、共享透明/阴影
+coverage、完整层间传输、独立 PT 图像、作者工具、跨后端和性能预算继续开放。GPU fixture
+与默认装配代码接通不等于完整默认场景 GI 验收；证据范围见核验文档 §8.39。
 
 ### 17.8 核心分层之后的次时代升级路线
 

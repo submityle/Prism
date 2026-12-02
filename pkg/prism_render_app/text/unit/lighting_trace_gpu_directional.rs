@@ -68,6 +68,24 @@ fn run_layered_probe(
     shared_catalog: bool,
     parameter_blend: bool,
 ) {
+    run_layered_probe_with_scene(
+        bound,
+        textured,
+        controls,
+        shared_catalog,
+        parameter_blend,
+        None,
+    );
+}
+
+pub(super) fn run_layered_probe_with_scene(
+    bound: bool,
+    textured: bool,
+    controls: bool,
+    shared_catalog: bool,
+    parameter_blend: bool,
+    scene: Option<&crate::lighting::ExtractedLightingInputs>,
+) {
     let mut sources = Vec::new();
     let mut expected = Vec::new();
     let mut blocks = Vec::new();
@@ -417,15 +435,20 @@ fn run_layered_probe(
         };
         cpu.prepare(&mut workspace, &Provider([top, bottom], textured), &context)
             .unwrap();
+        let samples = if let Some(scene) = scene {
+            super::incident_lighting_tests::cpu_samples(scene, context.position)
+        } else {
+            vec![DirectLightSample {
+                direction: [0.0, 0.0, 1.0],
+                illuminance: [1.0; 3],
+                visibility: 1.0,
+            }]
+        };
         expected.push(
             cpu.integrate_direct_samples(
                 &mut workspace,
-                [DirectLightSample {
-                    direction: [0.0, 0.0, 1.0],
-                    illuminance: [1.0; 3],
-                    visibility: 1.0,
-                }],
-                1,
+                samples.iter().copied(),
+                samples.len(),
                 &LobeSampleBudget::default(),
             )
             .unwrap()
@@ -473,7 +496,7 @@ fn run_layered_probe(
         linked_registered_response_wgsl_with_optical(&[], &sources)
     };
     let texels = texture_probe_texels();
-    run_hardware_material_evaluator_texture_probe(
+    run_hardware_material_evaluator_geometry_probe(
         GpuSurfaceParameters::default(),
         0,
         link,
@@ -481,6 +504,12 @@ fn run_layered_probe(
         true,
         if bound { Some(&blocks) } else { None },
         if textured { Some(&texels) } else { None },
+        None,
+        scene.map(|inputs| super::incident_lighting_tests::SceneProbe {
+            inputs,
+            arm: super::incident_lighting_tests::Arm::Registered,
+            corruption: None,
+        }),
     );
 }
 

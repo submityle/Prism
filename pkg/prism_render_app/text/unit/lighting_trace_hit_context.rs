@@ -106,7 +106,7 @@ fn hit_context_stride_and_evaluator_abi_have_one_current_version() {
     assert!(CANDIDATE_WGSL.contains("const HIT_WORDS:u32=36u;"));
     let evaluator = include_str!("../../src/shaders/native_gi_material_evaluator.wesl");
     assert!(evaluator.contains("const HIT_WORDS: u32 = 36u;"));
-    assert!(evaluator.contains("const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 2u;"));
+    assert!(evaluator.contains("const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 3u;"));
     let mut old = NativeGiMaterialEvaluatorConfig::empty();
     old.abi_version = 1;
     assert!(matches!(old.validate(), Err(
@@ -247,6 +247,7 @@ fn hardware_registered_response_consumes_true_hit_geometry_and_observer() {
         None,
         None,
         Some(geometry()),
+        None,
     );
 }
 
@@ -274,5 +275,6 @@ fn hardware_optical_response_consumes_true_hit_geometry_and_observer() {
         None,
         None,
         Some(geometry()),
+        None,
     );
 }

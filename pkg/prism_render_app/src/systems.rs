@@ -922,7 +922,11 @@ pub(crate) fn execute_frame<I>(
     let material_evaluator = material_evaluator.and_then(|evaluator| {
         lighting_plan_pass
             .filter(|pass| pass.run_gi)
-            .map(|pass| evaluator.with_lobe_sample_budget(pass.lobe_sample_budget))
+            .map(|pass| {
+                evaluator
+                    .with_scene_lighting(&inputs)
+                    .with_lobe_sample_budget(pass.lobe_sample_budget)
+            })
     });
     let trace_device: std::sync::Arc<dyn prism_render_driver::RenderDevice + Send + Sync> =
         runtime.device_handle();

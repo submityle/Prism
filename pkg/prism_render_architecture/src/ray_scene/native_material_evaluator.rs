@@ -15,7 +15,7 @@ use bytemuck::{Pod, Zeroable};
 use super::hit_attributes::RayHitIdentity;
 
 /// Version of the Native GI material-evaluator binding contract.
-pub const NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION: u32 = 2;
+pub const NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION: u32 = 3;
 /// Hit payload consumed by the Native evaluator, including unmodified ray
 /// direction, world hit position and the triangle's winding normal. This is
 /// distinct from the architecture's geometry-only traversal query ABI.
@@ -133,8 +133,9 @@ pub struct NativeGiMaterialEvaluatorConfig {
     pub texture_slot_count: u32,
     /// Number of words in the VT page table.
     pub vt_page_table_word_count: u32,
-    /// Reserved feature flags. Must be zero until a flag is specified.
-    pub flags: u32,
+    /// Explicit incident source: 1 is analytic scene input, 2 a test oracle.
+    /// Zero is unavailable and cannot authorize a material dispatch.
+    pub lighting_mode: u32,
     /// Keeps the uniform at the declared 16-word ABI size.
     pub _padding: [u32; 2],
 }
@@ -157,7 +158,7 @@ impl NativeGiMaterialEvaluatorConfig {
             execution_program_count: 0,
             texture_slot_count: 0,
             vt_page_table_word_count: 0,
-            flags: 0,
+            lighting_mode: 0,
             _padding: [0; 2],
         }
     }
@@ -181,11 +182,8 @@ impl NativeGiMaterialEvaluatorConfig {
         {
             return Err(NativeGiMaterialEvaluatorConfigError::IncompleteMaterialSnapshot);
         }
-        // This slice has no direct-image heap. A non-zero slot count would
-        // authorize a resource that is not represented by this bind group.
-        if self.texture_slot_count != 0 {
-            return Err(NativeGiMaterialEvaluatorConfigError::IncompleteTextureOrVtState);
-        }
+        // Logical slot counts alone cannot prove a direct-image heap. The
+        // render owner separately validates actual resources and generations.
         let has_vt_resources = self.vt_page_table_word_count != 0;
         let has_vt_generation = self.vt_generation_low != 0 || self.vt_generation_high != 0;
         if has_vt_resources != has_vt_generation {
@@ -197,7 +195,12 @@ impl NativeGiMaterialEvaluatorConfig {
         {
             return Err(NativeGiMaterialEvaluatorConfigError::InvalidVtPageTableLayout);
         }
-        if self.flags != 0 || self._padding != [0; 2] {
+        if !matches!(self.lighting_mode, 1 | 2) {
+            return Err(
+                NativeGiMaterialEvaluatorConfigError::UnsupportedLightingMode(self.lighting_mode),
+            );
+        }
+        if self._padding != [0; 2] {
             return Err(NativeGiMaterialEvaluatorConfigError::ReservedWordsNonZero);
         }
         Ok(())
@@ -207,6 +210,8 @@ impl NativeGiMaterialEvaluatorConfig {
 /// Why a Native evaluator config cannot authorize a candidate pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeGiMaterialEvaluatorConfigError {
+    /// No explicit supported incident-light publication was supplied.
+    UnsupportedLightingMode(u32),
     /// The producer and consumer do not agree on the seam version.
     UnsupportedAbiVersion(u32),
     /// A material snapshot or its verified execution tables are absent.
@@ -397,6 +402,7 @@ mod tests {
 
     fn valid_config() -> NativeGiMaterialEvaluatorConfig {
         NativeGiMaterialEvaluatorConfig {
+            lighting_mode: 1,
             abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
             material_epoch_low: 9,
             execution_table_version: 2,
@@ -495,6 +501,7 @@ mod tests {
             ))
         );
         let mut config = NativeGiMaterialEvaluatorConfig {
+            lighting_mode: 1,
             abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
             execution_table_version: 1,
             material_header_count: 1,
@@ -536,7 +543,8 @@ mod tests {
         config.texture_slot_count = 1;
         assert_eq!(
             config.validate(),
-            Err(NativeGiMaterialEvaluatorConfigError::IncompleteTextureOrVtState)
+            Ok(()),
+            "metadata admission does not replace the consumer's heap-owner proof"
         );
     }
 
