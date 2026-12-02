@@ -120,21 +120,21 @@ fn hit_context_stride_and_evaluator_abi_have_one_current_version() {
 fn evaluator_binding_contract_matches_portable_and_bindless_descriptors() {
     use prism_render_architecture::ray_scene::native_material_evaluator as abi;
     for bindless in [false, true] {
+        let capabilities = rhi::DeviceCapabilities {
+            backend: rhi::Backend::Noop,
+            features: if bindless {
+                rhi::Features::BINDLESS
+            } else {
+                rhi::Features::NONE
+            },
+            limits: rhi::Limits {
+                max_bindings_per_bind_group: MATERIAL_TEXTURE_HEAP_CAPACITY,
+                ..rhi::Limits::baseline()
+            },
+        };
         let device = Arc::new(DescriptorDevice {
-            inner: prism_render_driver_null::NullDevice::new_with_capabilities(
-                rhi::DeviceCapabilities {
-                    backend: rhi::Backend::Noop,
-                    features: if bindless {
-                        rhi::Features::BINDLESS
-                    } else {
-                        rhi::Features::NONE
-                    },
-                    limits: rhi::Limits {
-                        max_bindings_per_bind_group: MATERIAL_TEXTURE_HEAP_CAPACITY,
-                        ..rhi::Limits::baseline()
-                    },
-                },
-            ),
+            inner: prism_render_driver_null::NullDevice::new_with_capabilities(capabilities),
+            capabilities,
             layouts: std::sync::Mutex::new(Vec::new()),
             groups: std::sync::Mutex::new(Vec::new()),
         });

@@ -2701,3 +2701,50 @@ semantic/lobe/domain矩阵、GI ray footprint/GPU续追踪、透明/阴影/介�
 candidate；CPU oracle 不等于默认场景 GI 续追踪，也不是独立 layered PT 或跨后端签发。
 没有新增 GPU binding、pass、ABI 或 per-pixel 工作。完整GPU接线、阴影/透明/介质、分数
 覆盖估计器与性能预算继续开放。
+
+## 8.46 2026-12-03 单 allocation 场景与三绑定 GPU 几何遍历
+
+设计 §17.7.27 的生产前置已实现：nodes/triangles/attributes 只有一份 GPU allocation；
+单绑定可容纳的 live scene 以 scene/rays/hits 三个 storage binding 执行，与分区绑定路径
+共享相交、插值和36-word hit。candidate 仍消费精确子区间。prefix 为内部版本1，不改变
+材质 ABI10 或 evaluator ABI3。完整 GPU covered traversal **仍未实现**。
+
+容量与缓存门禁：每区独立增长、近总上限去除容量预留、整块不二次取整；单绑定与总
+allocation 分别准入。Null 描述符门禁验证大 allocation 的分区路径，并在不重建 allocation
+的情况下缩小 live scene、裁定单绑定范围后恢复三绑定路径。三绑定组保持稳定，candidate
+在相同 BufferId 下按 offset/实际长度重建；大→小→中→稳定中场景只分配 scene/rays 两个
+上传 buffer，scene 上传次数为3，第四帧不重传、不新建 bind group。释放 trace 后 Null
+资源数归零。这不等于完整 completion/COW 交付或 GPU 尾延迟预算通过。
+
+严格 Metal 新用例在同一实际 GPU allocation 上执行三种场景，逐次对 CPU 几何 oracle 核对
+primitive、triangle index、完整身份与 t/u/v；小场景逐项破坏16个 prefix word，均要求
+state2/invalid primitive，不能把损坏元数据清为 miss。现有 GI 纹理、分层、真实解析灯和
+candidate 的原数值公差保持。
+
+最终验证对应共享 dirty 树，起始 HEAD `347340fcc6`：
+
+| 范围 | 结果与边界 |
+|---|---|
+| `prism_render_app --lib` + `native_nonempty_lifecycle_acceptance --no-run` | 通过；offline、jobs2、incremental0、dev/test debug0 |
+| `lighting_trace_gpu`，`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单线程 | **74 passed / 0 failed / 0 ignored**；含 CPU/Null 和硬件测试，不全部计为 GPU 用例 |
+| 完整默认 `native_nonempty_lifecycle_acceptance`，同严格 Metal 条件 | **25 passed / 0 failed / 0 ignored / 0 filtered out**；含4项既有CPU oracle |
+| `frame::tests` 定向 frame/view/native-frame 契约 | **18 passed / 0 failed** |
+| 扩大 `frame::` 筛选及改动前对照 | 两次均 **35 passed / 2 failed**；两项 Fabric 失败未计为通过 |
+
+宽筛选失败是 `frame_admission_rejects_missing_stale_and_invalid_frames_without_recording`
+与 `render_schedule_publishes_gpu_particle_roles_and_revokes_disabled_routes`，分别在
+`fabric_frame/tests.rs:394` 和`:852`。为做归属对照，将本轮两个已修改的既有源码文件还原
+为 HEAD 内容，确认 `git diff --quiet`，重编后得到相同失败、相同实际/期望值；随后恢复
+全部本轮实现并重编/复验。未修改 Fabric 测试或降低断言。
+
+保留首轮编译失败（新增用例的类型/submit借用，以及扩展描述符夹具遗漏字段）和中间
+严格 Metal **73/1** 日志；后者只有旧布局总数仍期待6，正式新增三绑定布局后同步为7。
+GPU 数值、范围和 Invalid 断言没有放宽。证据目录
+`/private/tmp/prism-covered-scene-evidence.ALZuHB`；最终硬件日志为
+`restored-trace-metal.log`、`restored-main-metal.log`，Fabric 对照为
+`frame-cpu.log`、`frame-baseline-control.log`。独立构建 target 在归档后清理。
+
+三绑定是 covered traversal 的资源前置，尚缺共享材质/VT与光学根覆盖的融合求值、大场景
+覆盖方案、GPU 空洞后的下一有效 hit、完整不可变 scene/state owner 和工作预算；阴影/
+透明/介质、独立 layered PT、作者工具、第二 backend/adapter 与 P50/P95/P99仍开放。
+不由这次测试或少两个 storage binding 推导 GPU 时间、画质收益或完整 Substrate 完成。

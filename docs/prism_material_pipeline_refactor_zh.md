@@ -2468,6 +2468,31 @@ evaluator / candidate 严格 Metal **67/0**，含上述11项和原GPU几何golde
 工作预算；不能用 CPU oracle 或原 GPU 通过替代新路径。深化设计与剩余门禁见
 `prism_material_gi_coverage_continuation_zh.md`，核验见 §8.45。
 
+#### 17.7.27 GI 场景单 allocation 与三绑定遍历（2026-12-03）
+
+Native trace 的 nodes/triangles/secondary attributes 合并为同一 GPU allocation，保留各自
+对齐区间和实际长度。16-word、内部版本1的 prefix 描述区域 offset/word count/record count；
+GPU 在遍历前验证 magic、版本、总范围、区域顺序/非重叠、stride/count 和预留字。失效输出
+hit state2，不伪装成 miss。材质 ABI10、evaluator ABI3 和36-word hit均不变。
+
+单绑定可容纳的 live scene 使用 scene/rays/hits 三个 storage binding；较大场景仍以三个
+精确子区间绑定同一 allocation，保留五绑定遍历路径，不截掉几何。即使保留的物理 allocation
+超过单绑定上限，缩小后的 live scene 仍可绑定有界前缀重新进入三绑定路径。三绑定路径和
+分区路径共享相交、插值与命中输出代码；candidate 继续绑定精确 triangle/attribute 视图。
+
+每区域容量独立增长，接近 max_buffer_size 时先去除预留容量，再决定是否拒绝；总 allocation
+不再二次向上取整。单区域用 storage-binding limit，总体用 max-buffer limit，offset 使用
+真实设备对齐。当前 caps 下无法容纳的整体 allocation 显式拒绝，不静默丢弃任何 primitive。
+scene_bytes 是实际物理容量，nodes/triangles/attributes 字段是其中的区域容量，不能重复累加。
+
+静态输入继续按既有 scene identity 缓存上传，普通帧不复制 BVH。整块绑定在区间迁移时复用，
+candidate 缓存则同时核对 allocation、offset 和实际长度；大→小→中场景覆盖旧尾部隔离。
+现有 trace pass 的有序提交和 retired-allocation 生命周期保持，复制 recorder 不构成不可变
+frame snapshot。覆盖遍历还需显式接入共享材质/VT、光学根 coverage、预算与提交 owner。
+
+本增量只是 GPU covered traversal 的资源前置，**尚未实现空洞后的 GPU 下一有效交点查询**。
+三绑定不等于完整覆盖、透明/阴影/介质传输、独立 PT 或性能预算通过。验证见 §8.46。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

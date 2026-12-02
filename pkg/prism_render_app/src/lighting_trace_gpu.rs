@@ -32,6 +32,8 @@ mod incident_lighting;
 pub use incident_lighting::NativeGiIncidentLighting;
 mod covered_reference;
 pub use covered_reference::{trace_covered_reference, CoveredTraceHit, TraceMaterialCoverage};
+mod scene_layout;
+use scene_layout::PackedSceneLayout;
 
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_STACK: usize = 64;
@@ -1452,10 +1454,16 @@ pub fn trace_reference(
 /// Real resident upload-buffer capacities owned by a trace pass.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TraceBufferCapacityStats {
-    /// Capacity of the packed node upload buffer, in bytes.
+    /// Physical capacity of the single packed scene allocation, including
+    /// prefix, region padding and retained slack. Region fields below overlap
+    /// this allocation and must not be added to this value.
+    pub scene_bytes: u64,
+    /// Capacity of the node region within `scene_bytes`, in bytes.
     pub nodes_bytes: u64,
-    /// Capacity of the packed triangle upload buffer, in bytes.
+    /// Capacity of the triangle region within `scene_bytes`, in bytes.
     pub triangles_bytes: u64,
+    /// Capacity of the attribute region within `scene_bytes`, in bytes.
+    pub attributes_bytes: u64,
     /// Capacity of the packed ray upload buffer, in bytes.
     pub rays_bytes: u64,
     /// Number of buffers retained after capacity growth until this pass drops.
@@ -1486,10 +1494,10 @@ pub struct TraceGraphBuffer {
 /// read the four material buffers and its config uniform, then write
 /// `material_evaluations`. The material texture rows and VT bindings are also
 /// retained by the evaluator group; the evaluator dispatch uses a second
-/// material group for the VT page table/atlas. The prepared input buffers are
-/// not replaced while
-/// this recorder exists because preparation requires a mutable borrow of the
-/// pass.
+/// material group for the VT page table/atlas. The three geometry imports alias
+/// one physical allocation and must be deduplicated by native buffer identity.
+/// A copied recorder does not freeze upload bytes: prepare the next frame only
+/// after submitting the previous recorded graph on the same ordered queue.
 #[derive(Clone, Copy)]
 pub struct TraceGraphRecorder {
     pub nodes: TraceGraphBuffer,
@@ -1632,6 +1640,10 @@ pub struct LightingTraceGpu {
     pipeline_layout: rhi::PipelineLayoutId,
     shader: rhi::ShaderModuleId,
     pipeline: rhi::ComputePipelineId,
+    packed_layout: rhi::BindGroupLayoutId,
+    packed_pipeline_layout: rhi::PipelineLayoutId,
+    packed_shader: rhi::ShaderModuleId,
+    packed_pipeline: rhi::ComputePipelineId,
     candidate_layout: rhi::BindGroupLayoutId,
     candidate_pipeline_layout: rhi::PipelineLayoutId,
     candidate_shader: rhi::ShaderModuleId,
@@ -1649,16 +1661,15 @@ pub struct LightingTraceGpu {
     material_candidate_pipeline_layout: rhi::PipelineLayoutId,
     material_candidate_shader: rhi::ShaderModuleId,
     material_candidate_pipeline: rhi::ComputePipelineId,
-    nodes: Option<ResidentBuffer>,
-    triangles: Option<ResidentBuffer>,
-    attributes: Option<ResidentBuffer>,
+    scene_buffer: Option<ResidentBuffer>,
+    scene_layout: Option<PackedSceneLayout>,
     rays: Option<ResidentBuffer>,
     retired_buffers: Vec<rhi::BufferId>,
-    graph_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 5])>,
+    graph_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 5], Option<PackedSceneLayout>)>,
     retired_bind_groups: Vec<rhi::BindGroupId>,
-    candidate_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 8])>,
+    candidate_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 8], PackedSceneLayout)>,
     retired_candidate_bind_groups: Vec<rhi::BindGroupId>,
-    material_candidate_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 8])>,
+    material_candidate_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 8], PackedSceneLayout)>,
     retired_material_candidate_bind_groups: Vec<rhi::BindGroupId>,
     evaluator_config: Option<ResidentBuffer>,
     evaluations: Option<ResidentBuffer>,
@@ -2039,12 +2050,44 @@ impl LightingTraceGpu {
                 module: material_candidate_shader,
                 entry_point: "main".into(),
             });
+        let packed_layout = device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
+            label: Some("lighting-trace-packed-scene-layout".into()),
+            entries: [0, 3, 4].into_iter().map(|binding| rhi::BindGroupLayoutEntry {
+                binding,
+                visibility: rhi::ShaderStages::COMPUTE,
+                ty: rhi::BindingType::Buffer {
+                    ty: rhi::BufferBindingType::Storage { read_only: binding != 4 },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }).collect(),
+        });
+        let packed_pipeline_layout = device.create_pipeline_layout(&rhi::PipelineLayoutDescriptor {
+            label: Some("lighting-trace-packed-scene-pipeline-layout".into()),
+            bind_group_layouts: vec![packed_layout],
+            push_constant_ranges: vec![],
+        });
+        let packed_shader = device.create_shader_module(&rhi::ShaderModuleDescriptor {
+            label: Some("lighting-trace-packed-scene".into()),
+            source: rhi::ShaderSource::Wgsl(Cow::Owned(scene_layout::packed_trace_shader_source())),
+        });
+        let packed_pipeline = device.create_compute_pipeline(&rhi::ComputePipelineDescriptor {
+            label: Some("lighting-trace-packed-scene".into()),
+            layout: Some(packed_pipeline_layout),
+            module: packed_shader,
+            entry_point: "main".into(),
+        });
         Self {
             device,
             layout,
             pipeline_layout,
             shader,
             pipeline,
+            packed_layout,
+            packed_pipeline_layout,
+            packed_shader,
+            packed_pipeline,
             candidate_layout,
             candidate_pipeline_layout,
             candidate_shader,
@@ -2061,9 +2104,8 @@ impl LightingTraceGpu {
             material_candidate_pipeline_layout,
             material_candidate_shader,
             material_candidate_pipeline,
-            nodes: None,
-            triangles: None,
-            attributes: None,
+            scene_buffer: None,
+            scene_layout: None,
             rays: None,
             retired_buffers: Vec::new(),
             graph_bind_group: None,
@@ -2139,8 +2181,10 @@ impl LightingTraceGpu {
     /// Reports the actual resident upload capacities and allocation count.
     pub fn buffer_capacity_stats(&self) -> TraceBufferCapacityStats {
         TraceBufferCapacityStats {
-            nodes_bytes: self.nodes.map_or(0, |buffer| buffer.capacity_bytes),
-            triangles_bytes: self.triangles.map_or(0, |buffer| buffer.capacity_bytes),
+            scene_bytes: self.scene_buffer.map_or(0, |buffer| buffer.capacity_bytes),
+            nodes_bytes: self.scene_layout.map_or(0, |layout| layout.ranges[0].capacity),
+            triangles_bytes: self.scene_layout.map_or(0, |layout| layout.ranges[1].capacity),
+            attributes_bytes: self.scene_layout.map_or(0, |layout| layout.ranges[2].capacity),
             rays_bytes: self.rays.map_or(0, |buffer| buffer.capacity_bytes),
             retired_buffers: self.retired_buffers.len(),
             allocations: self.allocations,
@@ -2279,30 +2323,25 @@ impl LightingTraceGpu {
         if workgroups > caps.limits.max_compute_workgroups_per_dimension {
             return Err(TraceGpuError::DispatchLimit);
         }
-        let node_buffer = ensure_resident_buffer(
+        let scene_layout = PackedSceneLayout::new(
+            [sizes[0], sizes[1], sizes[2]],
+            caps.limits.min_storage_buffer_offset_alignment,
+            limit,
+            caps.limits.max_buffer_size,
+        )?;
+        let scene_buffer = ensure_resident_buffer(
             &*self.device,
-            &mut self.nodes,
+            &mut self.scene_buffer,
             &mut self.retired_buffers,
             &mut self.allocations,
-            sizes[0],
-            limit,
+            scene_layout.size,
+            // Regions already carry bounded growth capacity. Do not round the
+            // whole sum a second time and double the scene's spare residency.
+            scene_layout.size,
         );
-        let triangle_buffer = ensure_resident_buffer(
-            &*self.device,
-            &mut self.triangles,
-            &mut self.retired_buffers,
-            &mut self.allocations,
-            sizes[1],
-            limit,
-        );
-        let attribute_buffer = ensure_resident_buffer(
-            &*self.device,
-            &mut self.attributes,
-            &mut self.retired_buffers,
-            &mut self.allocations,
-            sizes[2],
-            limit,
-        );
+        let [node_view, triangle_view, attribute_view] = scene_layout.ranges;
+        let (node_buffer, triangle_buffer, attribute_buffer) =
+            (scene_buffer, scene_buffer, scene_buffer);
         let ray_buffer = ensure_resident_buffer(
             &*self.device,
             &mut self.rays,
@@ -2390,17 +2429,21 @@ impl LightingTraceGpu {
             triangle_buffer,
             attribute_buffer,
         );
-        if self.uploaded_scene_identity != Some(scene_identity) {
-            queue.write_buffer(node_buffer, 0, bytemuck::cast_slice(scene.nodes));
-            queue.write_buffer(triangle_buffer, 0, bytemuck::cast_slice(scene.triangles));
+        if self.uploaded_scene_identity != Some(scene_identity)
+            || self.scene_layout != Some(scene_layout)
+        {
+            queue.write_buffer(scene_buffer, 0, bytemuck::cast_slice(&scene_layout.prefix(scene.hit_attributes().is_some())));
+            queue.write_buffer(node_buffer, node_view.offset, bytemuck::cast_slice(scene.nodes));
+            queue.write_buffer(triangle_buffer, triangle_view.offset, bytemuck::cast_slice(scene.triangles));
             let attributes = scene.hit_attributes().unwrap_or(&[]);
             if attributes.is_empty() {
                 let invalid = [0u32; RayHitAttributeRecord::WORDS];
-                queue.write_buffer(attribute_buffer, 0, bytemuck::cast_slice(&invalid));
+                queue.write_buffer(attribute_buffer, attribute_view.offset, bytemuck::cast_slice(&invalid));
             } else {
-                queue.write_buffer(attribute_buffer, 0, bytemuck::cast_slice(attributes));
+                queue.write_buffer(attribute_buffer, attribute_view.offset, bytemuck::cast_slice(attributes));
             }
             self.uploaded_scene_identity = Some(scene_identity);
+            self.scene_layout = Some(scene_layout);
             self.scene_uploads = self.scene_uploads.saturating_add(1);
         }
         self.pack_rays(rays, sizes[3])?;
@@ -2412,29 +2455,28 @@ impl LightingTraceGpu {
             ray_buffer,
             output,
         ];
+        let scene_capacity = self.scene_buffer.expect("scene allocation exists").capacity_bytes;
+        let use_packed_scene = scene_layout.size <= limit;
+        let graph_scene_views = (!use_packed_scene).then_some(scene_layout);
         let binding_sizes = [
-            self.nodes.expect("node buffer was ensured").capacity_bytes,
-            self.triangles
-                .expect("triangle buffer was ensured")
-                .capacity_bytes,
-            self.attributes
-                .expect("attribute buffer was ensured")
-                .capacity_bytes,
+            if use_packed_scene { scene_capacity.min(limit) } else { node_view.size },
+            triangle_view.size,
+            attribute_view.size,
             self.rays.expect("ray buffer was ensured").capacity_bytes,
             output_size_bytes,
         ];
-        let group = if let Some((group, previous_buffers)) = self.graph_bind_group {
-            if previous_buffers == buffers {
+        let group = if let Some((group, previous_buffers, previous_layout)) = self.graph_bind_group {
+            if previous_buffers == buffers && previous_layout == graph_scene_views {
                 group
             } else {
                 self.retired_bind_groups.push(group);
-                let group = self.create_graph_bind_group(buffers, binding_sizes);
-                self.graph_bind_group = Some((group, buffers));
+                let group = self.create_graph_bind_group(buffers, binding_sizes, graph_scene_views);
+                self.graph_bind_group = Some((group, buffers, graph_scene_views));
                 group
             }
         } else {
-            let group = self.create_graph_bind_group(buffers, binding_sizes);
-            self.graph_bind_group = Some((group, buffers));
+            let group = self.create_graph_bind_group(buffers, binding_sizes, graph_scene_views);
+            self.graph_bind_group = Some((group, buffers, graph_scene_views));
             group
         };
         let candidate = if let Some(target) = candidate_target {
@@ -2451,30 +2493,26 @@ impl LightingTraceGpu {
             let candidate_sizes = [
                 self.rays.expect("ray buffer was ensured").capacity_bytes,
                 output_size_bytes,
-                self.triangles
-                    .expect("triangle buffer was ensured")
-                    .capacity_bytes,
-                self.attributes
-                    .expect("attribute buffer was ensured")
-                    .capacity_bytes,
+                triangle_view.size,
+                attribute_view.size,
                 target.radiance_size_bytes,
                 target.surfaces_size_bytes,
                 target.params_size_bytes,
                 target.candidates_size_bytes,
             ];
-            let group = if let Some((group, previous)) = self.candidate_bind_group {
-                if previous == candidate_buffers {
+            let group = if let Some((group, previous, previous_layout)) = self.candidate_bind_group {
+                if previous == candidate_buffers && previous_layout == scene_layout {
                     group
                 } else {
                     self.retired_candidate_bind_groups.push(group);
                     let group =
-                        self.create_candidate_bind_group(candidate_buffers, candidate_sizes);
-                    self.candidate_bind_group = Some((group, candidate_buffers));
+                        self.create_candidate_bind_group(candidate_buffers, candidate_sizes, scene_layout);
+                    self.candidate_bind_group = Some((group, candidate_buffers, scene_layout));
                     group
                 }
             } else {
-                let group = self.create_candidate_bind_group(candidate_buffers, candidate_sizes);
-                self.candidate_bind_group = Some((group, candidate_buffers));
+                let group = self.create_candidate_bind_group(candidate_buffers, candidate_sizes, scene_layout);
+                self.candidate_bind_group = Some((group, candidate_buffers, scene_layout));
                 group
             };
             Some((group, candidate_buffers))
@@ -2670,12 +2708,8 @@ impl LightingTraceGpu {
                 let sizes = [
                     self.rays.expect("ray buffer was ensured").capacity_bytes,
                     output_size_bytes,
-                    self.triangles
-                        .expect("triangle buffer was ensured")
-                        .capacity_bytes,
-                    self.attributes
-                        .expect("attribute buffer was ensured")
-                        .capacity_bytes,
+                    triangle_view.size,
+                    attribute_view.size,
                     target.surfaces_size_bytes,
                     target.params_size_bytes,
                     target.candidates_size_bytes,
@@ -2683,18 +2717,18 @@ impl LightingTraceGpu {
                         .expect("evaluation buffer was ensured")
                         .capacity_bytes,
                 ];
-                let group = if let Some((group, previous)) = self.material_candidate_bind_group {
-                    if previous == buffers {
+                let group = if let Some((group, previous, previous_layout)) = self.material_candidate_bind_group {
+                    if previous == buffers && previous_layout == scene_layout {
                         group
                     } else {
                         self.retired_material_candidate_bind_groups.push(group);
-                        let group = self.create_material_candidate_bind_group(buffers, sizes);
-                        self.material_candidate_bind_group = Some((group, buffers));
+                        let group = self.create_material_candidate_bind_group(buffers, sizes, scene_layout);
+                        self.material_candidate_bind_group = Some((group, buffers, scene_layout));
                         group
                     }
                 } else {
-                    let group = self.create_material_candidate_bind_group(buffers, sizes);
-                    self.material_candidate_bind_group = Some((group, buffers));
+                    let group = self.create_material_candidate_bind_group(buffers, sizes, scene_layout);
+                    self.material_candidate_bind_group = Some((group, buffers, scene_layout));
                     group
                 };
                 Some((group, buffers))
@@ -2705,15 +2739,15 @@ impl LightingTraceGpu {
         Ok(TraceGraphRecorder {
             nodes: TraceGraphBuffer {
                 id: node_buffer,
-                size_bytes: sizes[0],
+                size_bytes: self.scene_buffer.expect("scene allocation exists").capacity_bytes,
             },
             triangles: TraceGraphBuffer {
                 id: triangle_buffer,
-                size_bytes: sizes[1],
+                size_bytes: self.scene_buffer.expect("scene allocation exists").capacity_bytes,
             },
             attributes: TraceGraphBuffer {
                 id: attribute_buffer,
-                size_bytes: sizes[2],
+                size_bytes: self.scene_buffer.expect("scene allocation exists").capacity_bytes,
             },
             rays: TraceGraphBuffer {
                 id: ray_buffer,
@@ -2723,7 +2757,7 @@ impl LightingTraceGpu {
                 id: output,
                 size_bytes: sizes[4],
             },
-            pipeline: self.pipeline,
+            pipeline: if use_packed_scene { self.packed_pipeline } else { self.pipeline },
             bind_group: group,
             workgroups,
             candidates: candidate_target.map(|target| TraceGraphBuffer {
@@ -2807,6 +2841,7 @@ impl LightingTraceGpu {
         &self,
         buffers: [rhi::BufferId; 8],
         sizes: [u64; 8],
+        scene: PackedSceneLayout,
     ) -> rhi::BindGroupId {
         self.device.create_bind_group(&rhi::BindGroupDescriptor {
             label: Some("lighting-gi-candidate-build-bind-group".into()),
@@ -2819,7 +2854,7 @@ impl LightingTraceGpu {
                     binding: binding as u32,
                     resource: rhi::BindingResource::Buffer {
                         buffer,
-                        offset: 0,
+                        offset: match binding { 2 => scene.ranges[1].offset, 3 => scene.ranges[2].offset, _ => 0 },
                         size: Some(size),
                     },
                 })
@@ -2831,6 +2866,7 @@ impl LightingTraceGpu {
         &self,
         buffers: [rhi::BufferId; 8],
         sizes: [u64; 8],
+        scene: PackedSceneLayout,
     ) -> rhi::BindGroupId {
         self.device.create_bind_group(&rhi::BindGroupDescriptor {
             label: Some("lighting-gi-material-candidate-build-bind-group".into()),
@@ -2843,7 +2879,7 @@ impl LightingTraceGpu {
                     binding: binding as u32,
                     resource: rhi::BindingResource::Buffer {
                         buffer,
-                        offset: 0,
+                        offset: match binding { 2 => scene.ranges[1].offset, 3 => scene.ranges[2].offset, _ => 0 },
                         size: Some(size),
                     },
                 })
@@ -2983,19 +3019,21 @@ impl LightingTraceGpu {
         &self,
         buffers: [rhi::BufferId; 5],
         sizes: [u64; 5],
+        scene: Option<PackedSceneLayout>,
     ) -> rhi::BindGroupId {
         self.device.create_bind_group(&rhi::BindGroupDescriptor {
             label: Some("lighting-trace-gpu-graph-resources".into()),
-            layout: Some(self.layout),
+            layout: Some(if scene.is_some() { self.layout } else { self.packed_layout }),
             entries: buffers
                 .into_iter()
                 .zip(sizes)
                 .enumerate()
+                .filter(|(binding, _)| scene.is_some() || (*binding != 1 && *binding != 2))
                 .map(|(binding, (buffer, size))| rhi::BindGroupEntry {
                     binding: binding as u32,
                     resource: rhi::BindingResource::Buffer {
                         buffer,
-                        offset: 0,
+                        offset: scene.and_then(|scene| scene.ranges.get(binding).map(|range| range.offset)).unwrap_or(0),
                         size: Some(size),
                     },
                 })
@@ -3032,19 +3070,19 @@ impl LightingTraceGpu {
 
 impl Drop for LightingTraceGpu {
     fn drop(&mut self) {
-        if let Some((bind_group, _)) = self.graph_bind_group.take() {
+        if let Some((bind_group, _, _)) = self.graph_bind_group.take() {
             self.device.destroy_bind_group(bind_group);
         }
         for bind_group in self.retired_bind_groups.drain(..) {
             self.device.destroy_bind_group(bind_group);
         }
-        if let Some((bind_group, _)) = self.candidate_bind_group.take() {
+        if let Some((bind_group, _, _)) = self.candidate_bind_group.take() {
             self.device.destroy_bind_group(bind_group);
         }
         for bind_group in self.retired_candidate_bind_groups.drain(..) {
             self.device.destroy_bind_group(bind_group);
         }
-        if let Some((bind_group, _)) = self.material_candidate_bind_group.take() {
+        if let Some((bind_group, _, _)) = self.material_candidate_bind_group.take() {
             self.device.destroy_bind_group(bind_group);
         }
         for bind_group in self.retired_material_candidate_bind_groups.drain(..) {
@@ -3072,7 +3110,7 @@ impl Drop for LightingTraceGpu {
         self.retired_evaluator_texture_owners.clear();
         self.evaluator_vt_leases = None;
         self.retired_evaluator_vt_leases.clear();
-        for buffer in [self.nodes, self.triangles, self.attributes, self.rays]
+        for buffer in [self.scene_buffer, self.rays]
             .into_iter()
             .flatten()
         {
@@ -3098,6 +3136,10 @@ impl Drop for LightingTraceGpu {
         self.device.destroy_texture(self.evaluator_dummy_vt_atlas);
         self.device.destroy_sampler(self.evaluator_dummy_vt_sampler);
         self.device.destroy_compute_pipeline(self.pipeline);
+        self.device.destroy_compute_pipeline(self.packed_pipeline);
+        self.device.destroy_shader_module(self.packed_shader);
+        self.device.destroy_pipeline_layout(self.packed_pipeline_layout);
+        self.device.destroy_bind_group_layout(self.packed_layout);
         self.device
             .destroy_compute_pipeline(self.candidate_pipeline);
         self.device
@@ -3468,13 +3510,19 @@ const HIT_WORDS:u32=36u;
 @group(0) @binding(2) var<storage, read> attributes: array<u32>;
 @group(0) @binding(3) var<storage, read> rays: array<u32>;
 @group(0) @binding(4) var<storage, read_write> hits: array<u32>;
+fn nodes_word(i:u32)->u32{return nodes[i];}
+fn nodes_length()->u32{return arrayLength(&nodes);}
+fn triangles_word(i:u32)->u32{return triangles[i];}
+fn triangles_length()->u32{return arrayLength(&triangles);}
+fn attributes_word(i:u32)->u32{return attributes[i];}
+fn attributes_length()->u32{return arrayLength(&attributes);}
 fn f(w:u32)->f32{return bitcast<f32>(w);}
-fn vec3at(b:u32)->vec3<f32>{return vec3<f32>(f(triangles[b]),f(triangles[b+1u]),f(triangles[b+2u]));}
+fn vec3at(b:u32)->vec3<f32>{return vec3<f32>(f(triangles_word(b)),f(triangles_word(b+1u)),f(triangles_word(b+2u)));}
 fn finite(x:f32)->bool{return ((bitcast<u32>(x)>>23u)&255u)!=255u;}
 fn finite3(v:vec3<f32>)->bool{return finite(v.x)&&finite(v.y)&&finite(v.z);}
 fn slab(b:u32,o:vec3<f32>,d:vec3<f32>,tmin:f32,tmax:f32)->bool{
  var lo=tmin; var hi=tmax;
- for(var a=0u;a<3u;a++){let mn=f(nodes[b+a]);let mx=f(nodes[b+3u+a]);let x=o[a];let v=d[a];if(v==0.0){if(x<mn||x>mx){return false;}}else{let inv=1.0/v;var t0=(mn-x)*inv;var t1=(mx-x)*inv;if(t0>t1){let tmp=t0;t0=t1;t1=tmp;}lo=max(lo,t0);hi=min(hi,t1);if(lo>hi){return false;}}} return true;
+ for(var a=0u;a<3u;a++){let mn=f(nodes_word(b+a));let mx=f(nodes_word(b+3u+a));let x=o[a];let v=d[a];if(v==0.0){if(x<mn||x>mx){return false;}}else{let inv=1.0/v;var t0=(mn-x)*inv;var t1=(mx-x)*inv;if(t0>t1){let tmp=t0;t0=t1;t1=tmp;}lo=max(lo,t0);hi=min(hi,t1);if(lo>hi){return false;}}} return true;
 }
 fn tri_hit(b:u32,o:vec3<f32>,d:vec3<f32>,tmin:f32,tmax:f32)->vec3<f32>{
  let a=vec3at(b);let e1=vec3at(b+3u)-a;let e2=vec3at(b+6u)-a;let p=cross(d,e2);let det=dot(e1,p);if(abs(det)<=1.0e-8){return vec3<f32>(-1.0);}let inv=1.0/det;let tv=o-a;let u=dot(tv,p)*inv;if(u<0.0||u>1.0){return vec3<f32>(-1.0);}let q=cross(tv,e1);let v=dot(d,q)*inv;if(v<0.0||u+v>1.0){return vec3<f32>(-1.0);}let t=dot(e2,q)*inv;if(t<tmin||t>tmax){return vec3<f32>(-1.0);}return vec3<f32>(t,u,v);
@@ -3484,20 +3532,20 @@ fn clear_hit(hb:u32,state:u32){hits[hb]=state;for(var i=1u;i<HIT_WORDS;i++){hits
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
  let ri=gid.x;if(ri>=arrayLength(&rays)/12u){return;}
  let rb=ri*12u;let hb=ri*HIT_WORDS;let o=vec3<f32>(f(rays[rb]),f(rays[rb+1u]),f(rays[rb+2u]));let tmin=f(rays[rb+3u]);let d=vec3<f32>(f(rays[rb+4u]),f(rays[rb+5u]),f(rays[rb+6u]));var closest=f(rays[rb+7u]);var best_id=0xffffffffu;var best_triangle=0xffffffffu;var bu=0.0;var bv=0.0;var node=0u;var stack:array<u32,64>;var sp=0u;var steps=0u;
- loop{if(steps>=arrayLength(&nodes)/12u*2u+1u){clear_hit(hb,2u);return;}steps++;let nb=node*12u;if(slab(nb,o,d,tmin,closest)){let count=nodes[nb+8u];if(count>0u){let start=nodes[nb+6u];for(var i=0u;i<count;i++){let ti=start+i;let tb=ti*12u;let h=tri_hit(tb,o,d,tmin,closest);if(h.x>=0.0){closest=h.x;best_id=triangles[tb+9u];best_triangle=ti;bu=h.y;bv=h.z;}}if(sp==0u){break;}sp--;node=stack[sp];}else{let left=node+1u;let right=nodes[nb+7u];let axis=nodes[nb+9u];var near=left;var far=right;if(d[axis]<0.0){near=right;far=left;}if(sp>=64u){clear_hit(hb,2u);return;}stack[sp]=far;sp++;node=near;}}else{if(sp==0u){break;}sp--;node=stack[sp];}}
+ loop{if(steps>=nodes_length()/12u*2u+1u){clear_hit(hb,2u);return;}steps++;let nb=node*12u;if(slab(nb,o,d,tmin,closest)){let count=nodes_word(nb+8u);if(count>0u){let start=nodes_word(nb+6u);for(var i=0u;i<count;i++){let ti=start+i;let tb=ti*12u;let h=tri_hit(tb,o,d,tmin,closest);if(h.x>=0.0){closest=h.x;best_id=triangles_word(tb+9u);best_triangle=ti;bu=h.y;bv=h.z;}}if(sp==0u){break;}sp--;node=stack[sp];}else{let left=node+1u;let right=nodes_word(nb+7u);let axis=nodes_word(nb+9u);var near=left;var far=right;if(d[axis]<0.0){near=right;far=left;}if(sp>=64u){clear_hit(hb,2u);return;}stack[sp]=far;sp++;node=near;}}else{if(sp==0u){break;}sp--;node=stack[sp];}}
  if(best_id==0xffffffffu){clear_hit(hb,0u);return;}
- let ab=best_triangle*40u;if(ab+39u>=arrayLength(&attributes)){clear_hit(hb,2u);return;}
- let material_index=attributes[ab+2u];let material_generation=attributes[ab+3u];let material_revision=attributes[ab+4u];let epoch_low=attributes[ab+5u];let epoch_high=attributes[ab+6u];if(attributes[ab]==0xffffffffu||attributes[ab+1u]==0xffffffffu||material_index==0xffffffffu||material_generation==0xffffffffu||material_revision==0xffffffffu||epoch_low==0xffffffffu&&epoch_high==0xffffffffu){clear_hit(hb,2u);return;}
- for(var proof=7u;proof<12u;proof++){if(attributes[ab+proof]==0xffffffffu){clear_hit(hb,2u);return;}}
- let w=1.0-bu-bv;let uv=vec2<f32>(w*f(attributes[ab+12u])+bu*f(attributes[ab+14u])+bv*f(attributes[ab+16u]),w*f(attributes[ab+13u])+bu*f(attributes[ab+15u])+bv*f(attributes[ab+17u]));let nraw=vec3<f32>(w*f(attributes[ab+18u])+bu*f(attributes[ab+21u])+bv*f(attributes[ab+24u]),w*f(attributes[ab+19u])+bu*f(attributes[ab+22u])+bv*f(attributes[ab+25u]),w*f(attributes[ab+20u])+bu*f(attributes[ab+23u])+bv*f(attributes[ab+26u]));let traw=vec4<f32>(w*f(attributes[ab+27u])+bu*f(attributes[ab+31u])+bv*f(attributes[ab+35u]),w*f(attributes[ab+28u])+bu*f(attributes[ab+32u])+bv*f(attributes[ab+36u]),w*f(attributes[ab+29u])+bu*f(attributes[ab+33u])+bv*f(attributes[ab+37u]),w*f(attributes[ab+30u])+bu*f(attributes[ab+34u])+bv*f(attributes[ab+38u]));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){clear_hit(hb,2u);return;}let n=nraw*inverseSqrt(nlen);let tangent=vec4<f32>(traw.xyz*inverseSqrt(tlen),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){clear_hit(hb,2u);return;}
+ let ab=best_triangle*40u;if(ab+39u>=attributes_length()){clear_hit(hb,2u);return;}
+ let material_index=attributes_word(ab+2u);let material_generation=attributes_word(ab+3u);let material_revision=attributes_word(ab+4u);let epoch_low=attributes_word(ab+5u);let epoch_high=attributes_word(ab+6u);if(attributes_word(ab)==0xffffffffu||attributes_word(ab+1u)==0xffffffffu||material_index==0xffffffffu||material_generation==0xffffffffu||material_revision==0xffffffffu||epoch_low==0xffffffffu&&epoch_high==0xffffffffu){clear_hit(hb,2u);return;}
+ for(var proof=7u;proof<12u;proof++){if(attributes_word(ab+proof)==0xffffffffu){clear_hit(hb,2u);return;}}
+ let w=1.0-bu-bv;let uv=vec2<f32>(w*f(attributes_word(ab+12u))+bu*f(attributes_word(ab+14u))+bv*f(attributes_word(ab+16u)),w*f(attributes_word(ab+13u))+bu*f(attributes_word(ab+15u))+bv*f(attributes_word(ab+17u)));let nraw=vec3<f32>(w*f(attributes_word(ab+18u))+bu*f(attributes_word(ab+21u))+bv*f(attributes_word(ab+24u)),w*f(attributes_word(ab+19u))+bu*f(attributes_word(ab+22u))+bv*f(attributes_word(ab+25u)),w*f(attributes_word(ab+20u))+bu*f(attributes_word(ab+23u))+bv*f(attributes_word(ab+26u)));let traw=vec4<f32>(w*f(attributes_word(ab+27u))+bu*f(attributes_word(ab+31u))+bv*f(attributes_word(ab+35u)),w*f(attributes_word(ab+28u))+bu*f(attributes_word(ab+32u))+bv*f(attributes_word(ab+36u)),w*f(attributes_word(ab+29u))+bu*f(attributes_word(ab+33u))+bv*f(attributes_word(ab+37u)),w*f(attributes_word(ab+30u))+bu*f(attributes_word(ab+34u))+bv*f(attributes_word(ab+38u)));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){clear_hit(hb,2u);return;}let n=nraw*inverseSqrt(nlen);let tangent=vec4<f32>(traw.xyz*inverseSqrt(tlen),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){clear_hit(hb,2u);return;}
  let tb=best_triangle*12u;
- let pa=vec3<f32>(f(triangles[tb]),f(triangles[tb+1u]),f(triangles[tb+2u]));
- let pb=vec3<f32>(f(triangles[tb+3u]),f(triangles[tb+4u]),f(triangles[tb+5u]));
- let pc=vec3<f32>(f(triangles[tb+6u]),f(triangles[tb+7u]),f(triangles[tb+8u]));
+ let pa=vec3<f32>(f(triangles_word(tb)),f(triangles_word(tb+1u)),f(triangles_word(tb+2u)));
+ let pb=vec3<f32>(f(triangles_word(tb+3u)),f(triangles_word(tb+4u)),f(triangles_word(tb+5u)));
+ let pc=vec3<f32>(f(triangles_word(tb+6u)),f(triangles_word(tb+7u)),f(triangles_word(tb+8u)));
  let ng_raw=cross(pb-pa,pc-pa);let ng_len=dot(ng_raw,ng_raw);let hit_position=o+d*closest;
  if(!finite3(hit_position)||!finite3(ng_raw)||!finite(ng_len)||ng_len<=1.0e-20){clear_hit(hb,2u);return;}
  let ng=ng_raw*inverseSqrt(ng_len);
- hits[hb]=1u;hits[hb+1u]=best_id;hits[hb+2u]=bitcast<u32>(closest);hits[hb+3u]=bitcast<u32>(bu);hits[hb+4u]=bitcast<u32>(bv);hits[hb+5u]=best_triangle;hits[hb+6u]=attributes[ab];hits[hb+7u]=attributes[ab+1u];hits[hb+8u]=material_index;hits[hb+9u]=material_generation;hits[hb+10u]=material_revision;hits[hb+11u]=epoch_low;hits[hb+12u]=epoch_high;for(var proof=0u;proof<5u;proof++){hits[hb+13u+proof]=attributes[ab+7u+proof];}hits[hb+18u]=bitcast<u32>(uv.x);hits[hb+19u]=bitcast<u32>(uv.y);hits[hb+20u]=bitcast<u32>(n.x);hits[hb+21u]=bitcast<u32>(n.y);hits[hb+22u]=bitcast<u32>(n.z);hits[hb+23u]=bitcast<u32>(tangent.x);hits[hb+24u]=bitcast<u32>(tangent.y);hits[hb+25u]=bitcast<u32>(tangent.z);hits[hb+26u]=bitcast<u32>(tangent.w);hits[hb+27u]=rays[rb+4u];hits[hb+28u]=rays[rb+5u];hits[hb+29u]=rays[rb+6u];
+ hits[hb]=1u;hits[hb+1u]=best_id;hits[hb+2u]=bitcast<u32>(closest);hits[hb+3u]=bitcast<u32>(bu);hits[hb+4u]=bitcast<u32>(bv);hits[hb+5u]=best_triangle;hits[hb+6u]=attributes_word(ab);hits[hb+7u]=attributes_word(ab+1u);hits[hb+8u]=material_index;hits[hb+9u]=material_generation;hits[hb+10u]=material_revision;hits[hb+11u]=epoch_low;hits[hb+12u]=epoch_high;for(var proof=0u;proof<5u;proof++){hits[hb+13u+proof]=attributes_word(ab+7u+proof);}hits[hb+18u]=bitcast<u32>(uv.x);hits[hb+19u]=bitcast<u32>(uv.y);hits[hb+20u]=bitcast<u32>(n.x);hits[hb+21u]=bitcast<u32>(n.y);hits[hb+22u]=bitcast<u32>(n.z);hits[hb+23u]=bitcast<u32>(tangent.x);hits[hb+24u]=bitcast<u32>(tangent.y);hits[hb+25u]=bitcast<u32>(tangent.z);hits[hb+26u]=bitcast<u32>(tangent.w);hits[hb+27u]=rays[rb+4u];hits[hb+28u]=rays[rb+5u];hits[hb+29u]=rays[rb+6u];
  hits[hb+30u]=bitcast<u32>(hit_position.x);hits[hb+31u]=bitcast<u32>(hit_position.y);hits[hb+32u]=bitcast<u32>(hit_position.z);
  hits[hb+33u]=bitcast<u32>(ng.x);hits[hb+34u]=bitcast<u32>(ng.y);hits[hb+35u]=bitcast<u32>(ng.z);
 }
@@ -3728,6 +3776,9 @@ mod tests {
     mod incident_lighting_tests {
         include!("../text/unit/gi_incident_lighting.rs");
     }
+    mod packed_scene_tests {
+        include!("../text/unit/lighting_trace_packed_scene.rs");
+    }
     use prism_render_architecture::ray_scene::{Bvh, BvhBuildConfig, Triangle};
     use prism_render_driver::{BufferDescriptor, BufferState, BufferUsages, Instance as _};
     use prism_render_driver_wgpu::{require_hardware_gpu, HardwareDeviceError, WgpuInstance};
@@ -3737,6 +3788,7 @@ mod tests {
     // the null backend itself intentionally does not validate storage access.
     struct DescriptorDevice {
         inner: prism_render_driver_null::NullDevice,
+        capabilities: rhi::DeviceCapabilities,
         layouts: std::sync::Mutex<Vec<rhi::BindGroupLayoutDescriptor>>,
         groups: std::sync::Mutex<Vec<rhi::BindGroupDescriptor>>,
     }
@@ -3751,7 +3803,7 @@ mod tests {
 
     impl RenderDevice for DescriptorDevice {
         fn capabilities(&self) -> &rhi::DeviceCapabilities {
-            self.inner.capabilities()
+            &self.capabilities
         }
 
         fn create_bind_group_layout(
@@ -3799,6 +3851,7 @@ mod tests {
             .unwrap();
         (
             Arc::new(DescriptorDevice {
+                capabilities: *inner.capabilities(),
                 inner,
                 layouts: std::sync::Mutex::new(Vec::new()),
                 groups: std::sync::Mutex::new(Vec::new()),
@@ -4553,7 +4606,7 @@ mod tests {
         let (device, _) = descriptor_device();
         let _trace = LightingTraceGpu::new(device.clone());
         let layouts = device.layouts.lock().unwrap();
-        assert_eq!(layouts.len(), 6);
+        assert_eq!(layouts.len(), 7);
         assert_eq!(
             layouts[0].label.as_deref(),
             Some("lighting-trace-gpu-layout")
@@ -4612,7 +4665,7 @@ mod tests {
         let (device, _) = descriptor_device();
         let _trace = LightingTraceGpu::new(device.clone());
         let layouts = device.layouts.lock().unwrap();
-        assert_eq!(layouts.len(), 6);
+        assert_eq!(layouts.len(), 7);
         assert_eq!(
             layouts[1].label.as_deref(),
             Some("lighting-gi-candidate-build-layout")
@@ -6133,23 +6186,21 @@ mod tests {
                 }),
             )
             .unwrap();
-        let nodes = trace.nodes.unwrap();
-        let triangles = trace.triangles.unwrap();
-        let attributes = trace.attributes.unwrap();
+        let scene_buffer = trace.scene_buffer.unwrap();
+        let scene_layout = trace.scene_layout.unwrap();
+        let [_, triangles, attributes] = scene_layout.ranges;
         let rays = trace.rays.unwrap();
         let groups = device.groups.lock().unwrap();
         assert_eq!(groups.len(), 2);
         for (group, layout, label, expected) in [
             (
                 &groups[0],
-                trace.layout,
+                trace.packed_layout,
                 "lighting-trace-gpu-graph-resources",
                 vec![
-                    (nodes.id, nodes.capacity_bytes),
-                    (triangles.id, triangles.capacity_bytes),
-                    (attributes.id, attributes.capacity_bytes),
-                    (rays.id, rays.capacity_bytes),
-                    (hits, sizes[0]),
+                    (0, scene_buffer.id, 0, scene_buffer.capacity_bytes),
+                    (3, rays.id, 0, rays.capacity_bytes),
+                    (4, hits, 0, sizes[0]),
                 ],
             ),
             (
@@ -6157,14 +6208,14 @@ mod tests {
                 trace.candidate_layout,
                 "lighting-gi-candidate-build-bind-group",
                 vec![
-                    (rays.id, rays.capacity_bytes),
-                    (hits, sizes[0]),
-                    (triangles.id, triangles.capacity_bytes),
-                    (attributes.id, attributes.capacity_bytes),
-                    (radiance, sizes[1]),
-                    (surfaces, sizes[2]),
-                    (params, sizes[3]),
-                    (candidates, sizes[4]),
+                    (0, rays.id, 0, rays.capacity_bytes),
+                    (1, hits, 0, sizes[0]),
+                    (2, scene_buffer.id, triangles.offset, triangles.size),
+                    (3, scene_buffer.id, attributes.offset, attributes.size),
+                    (4, radiance, 0, sizes[1]),
+                    (5, surfaces, 0, sizes[2]),
+                    (6, params, 0, sizes[3]),
+                    (7, candidates, 0, sizes[4]),
                 ],
             ),
         ] {
@@ -6173,12 +6224,11 @@ mod tests {
             assert!(group.has_unique_bindings());
             let entries: Vec<_> = expected
                 .into_iter()
-                .enumerate()
-                .map(|(binding, (buffer, size))| rhi::BindGroupEntry {
-                    binding: binding as u32,
+                .map(|(binding, buffer, offset, size)| rhi::BindGroupEntry {
+                    binding,
                     resource: rhi::BindingResource::Buffer {
                         buffer,
-                        offset: 0,
+                        offset,
                         size: Some(size),
                     },
                 })

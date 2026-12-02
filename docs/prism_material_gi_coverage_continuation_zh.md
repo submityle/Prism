@@ -1,6 +1,23 @@
 # GI 几何覆盖遍历与空洞续追踪
 
-状态（2026-12-03）：最近有覆盖交点的 CPU 参考及11项行为门禁已实现，既有 trace/evaluator/candidate 组严格 Metal **67/0**。GPU 目前仍取几何最近交点后求材质，空洞清除 candidate，尚未寻找后面的交点。本节不将参考实现写成 GPU 或 L2 完成。
+状态（2026-12-03）：最近有覆盖交点的 CPU 参考及11项行为门禁已实现。后续已接入单 allocation 场景和三 storage binding 几何遍历，详见下节；GPU 仍在几何最近交点后求材质，空洞清除 candidate，尚未寻找后面的交点。资源前置不能写成 covered traversal 或 L2 完成。
+
+## 已落地的 GPU 资源前置
+
+`lighting_trace_gpu/scene_layout.rs` 定义16-word内部 prefix 和三个对齐区间。节点、三角形、
+secondary attributes 无额外几何副本；区域保留增长空间，整块不再二次取整。GPU 三绑定
+kernel 从 prefix 取实际长度，在遍历前验证包络及区域，非法包络输出 state2。原相交/插值/
+hit 输出由访问器共享，避免两份几何数学漂移。candidate 的两个子区间保留精确 offset/size。
+
+超过单 storage binding 的 scene 仍使用分区绑定；max_buffer_size 与单绑定上限分别校验。
+近总量上限时先去掉容量预留，仍放不下才明确拒绝；不截断几何。缩小 live scene 时，即便
+保留的大 allocation 仍超单绑定上限，也可以绑定有界前缀恢复三绑定路径。复用条件同时包含
+真实 view 范围；同 BufferId 下的区域迁移不能复用旧 candidate descriptor。
+
+这一步释放了后续融合覆盖判断所需的两个 storage binding，但目前 kernel 仍只判断几何。
+大场景的融合覆盖方案、完整不可变 scene/state owner、光学根 coverage 的廉价静态求值与
+实际 covered-hit 调度尚未落地。当前顺序 prepare→record→submit 的约束保持，不能把
+Copy recorder 或普通资源 Drop 当作 GPU completion。验证记录见总验证文档 §8.46。
 
 ## 可执行的可见性语义
 
@@ -30,11 +47,17 @@ callback 接收真实 hit 的 instance/geometry/material generation/revision/epo
 
 11项参考测试通过；包含既有 GPU 几何 CPU golden 的 trace/evaluator/candidate 全组严格 Metal **67/0**，没有因此修改当前 evaluator ABI3、36-word hit 或材质 ABI10。日志见 `/private/tmp/prism-masked-wiring-evidence.nIp2rL/covered-final.log`、`trace-covered-metal.log`。
 
-## GPU 接线方向与成本约束（待实现）
+## 剩余 GPU 覆盖接线与成本约束
 
 优先采用与 CPU oracle 相同的 accept-before-commit：在候选交点处只做有界的 coverage/资源验证，最近确定交点才进入完整 BRDF/照明。避免对已知空洞重复解析灯、层间光学响应或提交完整 shading pass。几何 alpha 与光学根 coverage 的计算需要共享采样/参数规律及静态拓扑降低，不能从最终响应 RGB、透射率或 alpha 猜测可见性。
 
-当前 Portable evaluator 已使用8个 storage binding，不能直接再绑定 nodes/triangles/attributes/rays。实施前必须明确物理视图布局：在同一个受 owner 管理的 allocation 中为执行表、BVH 和 ray 数据建立有界区域，或合并可写 hit/evaluation 状态以释放 binding。每个 offset/count/stride、对齐、别名和实际绑定容量都需要 CPU/GPU 双侧检查；描述符缓存身份包含真实 offset/range，不能只比较 BufferId。
+当前 Portable evaluator 已使用8个 storage binding，不能直接再绑定 nodes/triangles/attributes/rays。
+本轮已实现独立的单 allocation 场景：单绑定可容纳时 trace 只需 scene/rays/hits 三个 storage，
+加上 header/parameter/texture rows、VT page table 与 execution table 后的融合预算为8。
+这只是资源计数，尚未创建融合 shader/layout；bindless generation table 还需要额外能力。
+超过单绑定的场景目前仍走几何分区路径，融合覆盖的大场景方案不能靠静默改回几何最近命中。
+每个 offset/count/stride、对齐、别名和实际绑定容量都需要双侧校验；candidate 描述符缓存已
+包含真实 offset/range，后续新增资源同样不能只比较 BufferId。
 
 合并布局不能造成每帧复制整个 BVH：静态几何只在 scene revision、allocation 或区域迁移时上传，普通帧只更新执行/光源前缀、ray 和逻辑计数。每区域区分实际数量与保留容量，新增容量不能使旧尾部成为合法候选。区域移动时重绑所有受影响的 trace/candidate 视图；旧 frame 的 allocation 与材质/VT lease 保留到真实 completion，不能以当前帧号推测 GPU 已完成。
 
