@@ -147,7 +147,8 @@ impl DecalProjector {
     /// (zero-length) normal is treated as perfectly front-facing so geometry
     /// without a usable normal still receives the decal body (angle fade `1`).
     ///
-    /// Non-finite inputs always miss.
+    /// Non-finite positions miss. Unusable normals use the missing-normal
+    /// angle-fade rule documented above.
     #[inline]
     pub fn project(&self, world_pos: Vec3, world_normal: Vec3) -> Option<DecalHit> {
         if !vec3_is_finite(world_pos) {
@@ -182,6 +183,11 @@ impl DecalProjector {
     /// surfaces (`facing <= 0`) always yield `0`.
     #[inline]
     pub fn angle_fade(&self, world_normal: Vec3) -> f32 {
+        // Invalid normals have the same defined coverage as missing normals;
+        // do not rely on a math backend to normalize infinity into zero.
+        if !vec3_is_finite(world_normal) {
+            return 1.0;
+        }
         let n = world_normal.normalize_or_zero();
         // A missing normal cannot be back-facing; treat it as fully aligned so
         // the decal body is not silently erased.

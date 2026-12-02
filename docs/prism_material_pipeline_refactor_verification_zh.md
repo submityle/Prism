@@ -1916,3 +1916,12 @@ queue/RenderGraph 读取两涂层＋金属基底。没有 seed GBuffer、direct 
 本轮补齐所测 bound 作者产物的默认主帧链路；完整多材质/逐层纹理矩阵、透明/阴影共享消费、
 真实 GI、ray footprint/LOD、runtime ParameterBlend、独立 PT 整图、作者编辑器、第二
 adapter/backend 和性能预算仍未完成。零 CPU 分配与 pipeline 复用不构成 P50/P95/P99 通过。
+
+### 8.34.a 2026-12-02 decal 不可用法线的有限值防护
+
+材质混合期间的额外 shading 全库扩扫出现 **3472 passed / 1 failed / 6 ignored**；失败是
+既有 `gi::decal::projection::tests::non_finite_inputs_miss_without_panic`。当前数学后端对
+Inf 法线归一化可能得到 NaN，使 decal fade 不再有限。`angle_fade` 现先检查输入有限性，
+按原有“缺失法线覆盖为 1”契约处理不可用法线，并澄清非有限位置仍 miss 的接口文档。
+局部 projection 门禁复跑 **11 passed / 0 failed**。该修正不改变有效法线或材质光学模型；
+并行工作树中的数学包迁移改动保留独立归属。
