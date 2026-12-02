@@ -1,6 +1,7 @@
 // Resource-free first derivatives of unit rays and triangle hits. Sample axes
 // are supplied by the ray producer; no screen scale is invented here.
-// status 0 means known/valid, 1..12 match RayDifferentialError. Unknown input
+// status 0 means known/valid, 1..12 match the shared RayDifferentialError cases.
+// Error 13 belongs to the CPU producer's exact-unit constructor only. Unknown input
 // must be represented by the caller, independently of known zero derivatives.
 struct PrismRayNormalDifferential {
     normal: vec3<f32>,

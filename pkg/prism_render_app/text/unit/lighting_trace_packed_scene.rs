@@ -23,7 +23,7 @@ fn packed_scene_relocation_and_live_range_changes_rebind_without_gpu_allocation_
     let (device, queue) = descriptor_device();
     let mut trace = LightingTraceGpu::new(device.clone());
     let (_, ray, _) = candidate_fixture();
-    let buffers = [144, 128, 80, 32, 64].map(|size| {
+    let buffers = [(HIT_WORDS * 4) as u64, 128, 80, 32, 64].map(|size| {
         device.create_buffer(&BufferDescriptor::new(
             size,
             BufferUsages::STORAGE | BufferUsages::UNIFORM,
@@ -54,7 +54,7 @@ fn packed_scene_relocation_and_live_range_changes_rebind_without_gpu_allocation_
                 &BorrowedPackedTraceScene::from(scene),
                 &[ray],
                 hits,
-                144,
+                (HIT_WORDS * 4) as u64,
                 Some(target),
             )
             .unwrap();
@@ -130,14 +130,17 @@ fn packed_scene_exceeding_one_binding_keeps_exact_separate_views() {
     let mut trace = LightingTraceGpu::new(device.clone());
     let (_, ray, _) = candidate_fixture();
     let scene = repeated_scene(3);
-    let output = device.create_buffer(&BufferDescriptor::new(144, BufferUsages::STORAGE));
+    let output = device.create_buffer(&BufferDescriptor::new(
+        (HIT_WORDS * 4) as u64,
+        BufferUsages::STORAGE,
+    ));
     let recorder = trace
         .prepare_graph(
             &queue,
             &BorrowedPackedTraceScene::from(&scene),
             &[ray],
             output,
-            144,
+            (HIT_WORDS * 4) as u64,
             None,
         )
         .unwrap();
@@ -166,7 +169,7 @@ fn packed_scene_exceeding_one_binding_keeps_exact_separate_views() {
             &BorrowedPackedTraceScene::from(&small),
             &[ray],
             output,
-            144,
+            (HIT_WORDS * 4) as u64,
             None,
         )
         .unwrap();

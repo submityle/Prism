@@ -15,13 +15,19 @@ use bytemuck::{Pod, Zeroable};
 use super::hit_attributes::RayHitIdentity;
 
 /// Version of the Native GI material-evaluator binding contract.
-pub const NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION: u32 = 3;
+pub const NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION: u32 = 4;
+/// Native trace ray stride: geometry/PDF, known flag and four world derivatives.
+/// The final four words are reserved zero; no ABI3 ray reader is retained.
+pub const NATIVE_GI_TRACE_RAY_WORDS: usize = 28;
 /// Hit payload consumed by the Native evaluator, including unmodified ray
 /// direction, world hit position and the triangle's winding normal. This is
 /// distinct from the architecture's geometry-only traversal query ABI.
 /// Words 0..30 retain hit identity/interpolants and ray direction; 30..33 are
-/// world position, and 33..36 the unit winding normal. Stride is 144 bytes.
-pub const NATIVE_GI_TRACE_HIT_WORDS: usize = 36;
+/// world position, and 33..36 the unit winding normal. Words 36..40 carry UV
+/// derivatives, 40 their absolute determinant area, 41 the known-footprint
+/// flag, and 42..44 reserved zero. Unknown footprints require zero payload;
+/// known zero derivatives remain distinct. Stride is 176 bytes.
+pub const NATIVE_GI_TRACE_HIT_WORDS: usize = 44;
 /// Number of words in [`NativeGiMaterialEvaluatorConfig`].
 pub const NATIVE_GI_MATERIAL_EVALUATOR_CONFIG_WORDS: usize = 16;
 /// Number of words in one per-hit evaluator result.
@@ -563,7 +569,16 @@ mod tests {
 
     #[test]
     fn native_execution_plan_mask_kind_and_blend_domain_contract_is_fail_closed() {
-        let single = [0, INVALID, 0, 0, MASK_KIND_NONE, 0, BLEND_DOMAIN_FULL_RADIANCE, INVALID];
+        let single = [
+            0,
+            INVALID,
+            0,
+            0,
+            MASK_KIND_NONE,
+            0,
+            BLEND_DOMAIN_FULL_RADIANCE,
+            INVALID,
+        ];
         assert!(native_mask_contract_is_valid(single));
         assert!(native_blend_domain_is_valid(single));
 
@@ -571,8 +586,16 @@ mod tests {
         malformed_single[4] = MASK_KIND_TEXTURE;
         assert!(!native_mask_contract_is_valid(malformed_single));
 
-        let mut blend = [0, 1, 2, RESPONSE_CHANNEL_RADIANCE, MASK_KIND_DYNAMIC_CHANNEL, 3,
-            BLEND_DOMAIN_FULL_RADIANCE, INVALID];
+        let mut blend = [
+            0,
+            1,
+            2,
+            RESPONSE_CHANNEL_RADIANCE,
+            MASK_KIND_DYNAMIC_CHANNEL,
+            3,
+            BLEND_DOMAIN_FULL_RADIANCE,
+            INVALID,
+        ];
         assert!(native_mask_contract_is_valid(blend));
         assert!(native_blend_domain_is_valid(blend));
 
@@ -593,7 +616,11 @@ mod tests {
         for (domain, channels, expected) in [
             (BLEND_DOMAIN_FULL_RADIANCE, RESPONSE_CHANNEL_RADIANCE, true),
             (BLEND_DOMAIN_DIRECT_ONLY, RESPONSE_CHANNEL_DIRECT, true),
-            (BLEND_DOMAIN_CUSTOM_CHANNELS, RESPONSE_CHANNEL_DIRECT | 8, true),
+            (
+                BLEND_DOMAIN_CUSTOM_CHANNELS,
+                RESPONSE_CHANNEL_DIRECT | 8,
+                true,
+            ),
             (BLEND_DOMAIN_FULL_RADIANCE, RESPONSE_CHANNEL_DIRECT, false),
             (BLEND_DOMAIN_DIRECT_ONLY, RESPONSE_CHANNEL_RADIANCE, false),
             (BLEND_DOMAIN_CUSTOM_CHANNELS, 0, false),
@@ -617,14 +644,40 @@ mod tests {
 
     #[test]
     fn native_execution_plan_preserves_registered_and_optical_sentinels() {
-        let builtin = [0, INVALID, 0, 0, MASK_KIND_NONE, 0, BLEND_DOMAIN_FULL_RADIANCE, INVALID];
-        let registered_with_optical = [2, INVALID, 1, 0, MASK_KIND_NONE, 0,
-            BLEND_DOMAIN_FULL_RADIANCE, 7];
+        let builtin = [
+            0,
+            INVALID,
+            0,
+            0,
+            MASK_KIND_NONE,
+            0,
+            BLEND_DOMAIN_FULL_RADIANCE,
+            INVALID,
+        ];
+        let registered_with_optical = [
+            2,
+            INVALID,
+            1,
+            0,
+            MASK_KIND_NONE,
+            0,
+            BLEND_DOMAIN_FULL_RADIANCE,
+            7,
+        ];
 
-        assert_eq!(builtin[1], INVALID, "single plans use the right-arm sentinel");
+        assert_eq!(
+            builtin[1], INVALID,
+            "single plans use the right-arm sentinel"
+        );
         assert_eq!(builtin[7], INVALID, "no optical response uses its sentinel");
-        assert_eq!(registered_with_optical[0], 2, "registered response stays a program index");
-        assert_eq!(registered_with_optical[7], 7, "optical response stays a separate static index");
+        assert_eq!(
+            registered_with_optical[0], 2,
+            "registered response stays a program index"
+        );
+        assert_eq!(
+            registered_with_optical[7], 7,
+            "optical response stays a separate static index"
+        );
         assert!(native_mask_contract_is_valid(registered_with_optical));
         assert!(native_blend_domain_is_valid(registered_with_optical));
     }

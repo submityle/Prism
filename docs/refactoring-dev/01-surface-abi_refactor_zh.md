@@ -53,6 +53,15 @@ RegisteredGeometry/CPU geometry 增加梯度和独立有效位，GI 未知足印
 统一消费该view；材质行/header/Registered函数ABI未增加格式字段。显式mip规则用于所有
 semantic，数据及normal保持线性数值。单纹理Metal证据不等于bindless数组硬件验收。
 
+## 2026-12-03 Native GI 足印 ABI4
+
+材质仍为ABI10、48-byte纹理行；Native GI evaluator升级为ABI4，ray为28 words/112B，
+hit为44 words/176B。hit追加真实UV Jacobian、abs determinant面积和known标记；unknown
+附加payload必须全为正零，known零梯度是合法point footprint。CPU/GPU拒绝旧evaluator
+ABI、非法标记/reserved、非有限值及单位方向/切向导数失配。没有新增MRT或binding。
+严格Metal完整trace/evaluator/candidate **87/0**，默认非空主帧 **25/0**；实际范围见
+材质核验§8.48，不能外推为自动receiver提取、完整传输或完整帧生命周期。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已完成的范围**：`surface.toml` → Rust/WESL codegen、Surface mirror、header dense execution binding、lobe/slot/word 校验和 native lobe-budget 32-byte uniform ABI 有当前源码与定向契约证据。当前 Native composite 的 group 2 已接入同代 canonical headers/parameters、texture rows、VT page/config/atlas/sampler；bindless 变体还接入 direct texture/sampler arrays 与 generation table。Surface encode 仍写 compact sampled planes，composite 在 shade time 重新 fold 完整 `SampledMaterial`，避免字段截断；这有 CPU/source contract 证据，但不等于完整主帧 GPU parity。

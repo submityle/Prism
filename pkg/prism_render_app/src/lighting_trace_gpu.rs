@@ -16,6 +16,7 @@ use prism_ecs::prelude::Resource;
 use prism_render_architecture::lighting::raygen::{
     append_surface_gi_rays, GiRay, SurfaceRayGenInput,
 };
+use prism_render_architecture::ray_scene::ray_differential::PathRayDifferential;
 use prism_render_architecture::ray_scene::{
     native_material_evaluator::native_gi_texture_row_is_valid, GpuBvhBuffers,
     NativeGiMaterialEvaluationRecord, NativeGiMaterialEvaluatorConfig, RayHitAttributeRecord,
@@ -34,13 +35,15 @@ mod covered_reference;
 pub use covered_reference::{trace_covered_reference, CoveredTraceHit, TraceMaterialCoverage};
 mod scene_layout;
 use scene_layout::PackedSceneLayout;
+mod ray_footprint;
 
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_STACK: usize = 64;
 const MAX_NODE_COUNT: usize = 1_000_000;
 const MAX_TRIANGLE_COUNT: usize = 2_000_000;
 const MAX_RAY_COUNT: usize = 1_000_000;
-const RAY_WORDS: usize = 12;
+pub(crate) const RAY_WORDS: usize =
+    prism_render_architecture::ray_scene::native_material_evaluator::NATIVE_GI_TRACE_RAY_WORDS;
 const HIT_WORDS: usize =
     prism_render_architecture::ray_scene::native_material_evaluator::NATIVE_GI_TRACE_HIT_WORDS;
 /// Host GI trace work is explicitly bounded to 64 rays for each of 1024
@@ -65,6 +68,10 @@ pub struct TraceRay {
     pub direction_pdf: f32,
     /// Deterministic reservoir-selection variate, shared by CPU and GPU paths.
     pub selection_u01: f32,
+    /// Checked unit ray and derivatives in the producer's two sample axes.
+    /// When present its base origin/direction must exactly match this ray.
+    /// Unknown footprints remain explicit and cannot shade authored textures.
+    pub differentials: Option<PathRayDifferential>,
 }
 
 /// Stable result. A miss has `hit == false`, `primitive == u32::MAX`, and zero
@@ -99,6 +106,8 @@ pub struct TraceHit {
     pub position: [f32; 3],
     /// Unit world-space winding normal from the intersected triangle edges.
     pub geometry_normal: [f32; 3],
+    /// Known UV derivatives in the producer's sample axes, or explicitly unknown.
+    pub uv_differentials: Option<[[f32; 2]; 2]>,
     /// Interpolated tangent and handedness carried by the hit payload.
     pub tangent: [f32; 4],
     /// Ray parameter of the nearest hit; zero for a miss.
@@ -125,6 +134,7 @@ impl TraceHit {
         shading_normal: [0.0; 3],
         position: [0.0; 3],
         geometry_normal: [0.0; 3],
+        uv_differentials: None,
         tangent: [0.0; 4],
         t: 0.0,
         u: 0.0,
@@ -251,6 +261,7 @@ pub fn build_gi_candidates_reference(
                 || ray.direction_pdf <= 0.0
                 || !ray.selection_u01.is_finite()
                 || !(0.0..1.0).contains(&ray.selection_u01)
+                || ray.differentials.is_some_and(|d| d.origin()!=ray.origin || d.direction()!=ray.direction)
             {
                 return Err(GiCandidateReferenceError::InvalidRay(ray_index));
             }
@@ -342,10 +353,26 @@ pub fn build_gi_candidates_reference(
                     return Err(GiCandidateReferenceError::InvalidHit(ray_index));
                 }
                 if !unit_vector(hit.geometry_normal)
-                    || hit.geometry_normal.into_iter().zip(geometric_normal)
+                    || ray_footprint::hit_footprint(
+                        &BorrowedPackedTraceScene::from(scene),
+                        ray,
+                        hit,
+                    )
+                    .map_err(|_| GiCandidateReferenceError::InvalidHitAttributes(ray_index))?
+                        != hit.uv_differentials
+                    || hit
+                        .geometry_normal
+                        .into_iter()
+                        .zip(geometric_normal)
                         .any(|(actual, expected)| (actual - expected).abs() > 1.0e-5)
-                    || hit.position.into_iter().zip(position).any(|(actual, expected)|
-                        !actual.is_finite() || (actual - expected).abs() > 1.0e-5 * expected.abs().max(1.0))
+                    || hit
+                        .position
+                        .into_iter()
+                        .zip(position)
+                        .any(|(actual, expected)| {
+                            !actual.is_finite()
+                                || (actual - expected).abs() > 1.0e-5 * expected.abs().max(1.0)
+                        })
                 {
                     return Err(GiCandidateReferenceError::InvalidHitAttributes(ray_index));
                 }
@@ -656,7 +683,10 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
     /// Pair the captured material with the exact scene inputs prepared by the
     /// current lighting owner. Empty scenes remain dark except for emission.
     #[must_use]
-    pub fn with_scene_lighting(mut self, inputs: &'a crate::lighting::ExtractedLightingInputs) -> Self {
+    pub fn with_scene_lighting(
+        mut self,
+        inputs: &'a crate::lighting::ExtractedLightingInputs,
+    ) -> Self {
         self.incident_lighting = NativeGiIncidentLighting::Analytic(inputs);
         self.config.lighting_mode = self.incident_lighting.mode();
         self
@@ -798,6 +828,13 @@ pub enum TracePreparationError {
         surfaces: usize,
         /// Number of provided stable surface IDs.
         ids: usize,
+    },
+    /// Receiver differential publication is not aligned with surface samples.
+    SurfaceDifferentialCountMismatch {
+        /// Number of extracted surface samples.
+        surfaces: usize,
+        /// Number of known/unknown differential entries.
+        differentials: usize,
     },
     /// Per-surface samples are zero or exceed the bounded frame capacity.
     RayCapacity,
@@ -1083,9 +1120,21 @@ impl LightingTraceState {
                 return None;
             }
         }
-        for (surface, &stable_id) in surfaces.iter().zip(&input.surface_ids) {
+        if input.surface_differentials.len() != surfaces.len() {
+            self.status = TracePreparationStatus::Failed(
+                TracePreparationError::SurfaceDifferentialCountMismatch {
+                    surfaces: surfaces.len(),
+                    differentials: input.surface_differentials.len(),
+                },
+            );
+            return None;
+        }
+        for (surface_index, (surface, &stable_id)) in
+            surfaces.iter().zip(&input.surface_ids).enumerate()
+        {
             if let Err(error) = append_surface_gi_rays(
                 SurfaceRayGenInput {
+                    differentials: input.surface_differentials[surface_index],
                     position: prism_math::Vec3::new(
                         surface.position[0],
                         surface.position[1],
@@ -1124,6 +1173,7 @@ impl LightingTraceState {
                     t_max: ray.tmax,
                     direction_pdf: ray.pdf,
                     selection_u01: selection_hash(frame_index, stable_id, sample_index as u64),
+                    differentials: ray.differentials,
                 }));
         }
         let output = self.output.as_ref().expect("output allocated above");
@@ -1442,7 +1492,9 @@ pub fn trace_reference(
         .map(|(index, ray)| {
             let hit = trace_one(&borrowed, *ray);
             if hit.hit
-                && (!hit.position.iter().all(|v| v.is_finite()) || !unit_vector(hit.geometry_normal))
+                && (!hit.position.iter().all(|v| v.is_finite())
+                    || !unit_vector(hit.geometry_normal)
+                    || (ray.differentials.is_some() && hit.uv_differentials.is_none()))
             {
                 return Err(TraceGpuError::InvalidHitGeometry(index));
             }
@@ -1665,11 +1717,16 @@ pub struct LightingTraceGpu {
     scene_layout: Option<PackedSceneLayout>,
     rays: Option<ResidentBuffer>,
     retired_buffers: Vec<rhi::BufferId>,
-    graph_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 5], Option<PackedSceneLayout>)>,
+    graph_bind_group: Option<(
+        rhi::BindGroupId,
+        [rhi::BufferId; 5],
+        Option<PackedSceneLayout>,
+    )>,
     retired_bind_groups: Vec<rhi::BindGroupId>,
     candidate_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 8], PackedSceneLayout)>,
     retired_candidate_bind_groups: Vec<rhi::BindGroupId>,
-    material_candidate_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 8], PackedSceneLayout)>,
+    material_candidate_bind_group:
+        Option<(rhi::BindGroupId, [rhi::BufferId; 8], PackedSceneLayout)>,
     retired_material_candidate_bind_groups: Vec<rhi::BindGroupId>,
     evaluator_config: Option<ResidentBuffer>,
     evaluations: Option<ResidentBuffer>,
@@ -2052,22 +2109,28 @@ impl LightingTraceGpu {
             });
         let packed_layout = device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
             label: Some("lighting-trace-packed-scene-layout".into()),
-            entries: [0, 3, 4].into_iter().map(|binding| rhi::BindGroupLayoutEntry {
-                binding,
-                visibility: rhi::ShaderStages::COMPUTE,
-                ty: rhi::BindingType::Buffer {
-                    ty: rhi::BufferBindingType::Storage { read_only: binding != 4 },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }).collect(),
+            entries: [0, 3, 4]
+                .into_iter()
+                .map(|binding| rhi::BindGroupLayoutEntry {
+                    binding,
+                    visibility: rhi::ShaderStages::COMPUTE,
+                    ty: rhi::BindingType::Buffer {
+                        ty: rhi::BufferBindingType::Storage {
+                            read_only: binding != 4,
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                })
+                .collect(),
         });
-        let packed_pipeline_layout = device.create_pipeline_layout(&rhi::PipelineLayoutDescriptor {
-            label: Some("lighting-trace-packed-scene-pipeline-layout".into()),
-            bind_group_layouts: vec![packed_layout],
-            push_constant_ranges: vec![],
-        });
+        let packed_pipeline_layout =
+            device.create_pipeline_layout(&rhi::PipelineLayoutDescriptor {
+                label: Some("lighting-trace-packed-scene-pipeline-layout".into()),
+                bind_group_layouts: vec![packed_layout],
+                push_constant_ranges: vec![],
+            });
         let packed_shader = device.create_shader_module(&rhi::ShaderModuleDescriptor {
             label: Some("lighting-trace-packed-scene".into()),
             source: rhi::ShaderSource::Wgsl(Cow::Owned(scene_layout::packed_trace_shader_source())),
@@ -2182,9 +2245,15 @@ impl LightingTraceGpu {
     pub fn buffer_capacity_stats(&self) -> TraceBufferCapacityStats {
         TraceBufferCapacityStats {
             scene_bytes: self.scene_buffer.map_or(0, |buffer| buffer.capacity_bytes),
-            nodes_bytes: self.scene_layout.map_or(0, |layout| layout.ranges[0].capacity),
-            triangles_bytes: self.scene_layout.map_or(0, |layout| layout.ranges[1].capacity),
-            attributes_bytes: self.scene_layout.map_or(0, |layout| layout.ranges[2].capacity),
+            nodes_bytes: self
+                .scene_layout
+                .map_or(0, |layout| layout.ranges[0].capacity),
+            triangles_bytes: self
+                .scene_layout
+                .map_or(0, |layout| layout.ranges[1].capacity),
+            attributes_bytes: self
+                .scene_layout
+                .map_or(0, |layout| layout.ranges[2].capacity),
             rays_bytes: self.rays.map_or(0, |buffer| buffer.capacity_bytes),
             retired_buffers: self.retired_buffers.len(),
             allocations: self.allocations,
@@ -2357,7 +2426,9 @@ impl LightingTraceGpu {
                     &evaluator.execution_plan_rows,
                     &evaluator.execution_program_rows,
                 )?;
-                evaluator.incident_lighting.append(&mut self.packed_execution_table)?;
+                evaluator
+                    .incident_lighting
+                    .append(&mut self.packed_execution_table)?;
                 let table_size = byte_size(self.packed_execution_table.len(), 4)?;
                 if table_size > limit {
                     return Err(TraceGpuError::StorageBindingLimit);
@@ -2432,15 +2503,35 @@ impl LightingTraceGpu {
         if self.uploaded_scene_identity != Some(scene_identity)
             || self.scene_layout != Some(scene_layout)
         {
-            queue.write_buffer(scene_buffer, 0, bytemuck::cast_slice(&scene_layout.prefix(scene.hit_attributes().is_some())));
-            queue.write_buffer(node_buffer, node_view.offset, bytemuck::cast_slice(scene.nodes));
-            queue.write_buffer(triangle_buffer, triangle_view.offset, bytemuck::cast_slice(scene.triangles));
+            queue.write_buffer(
+                scene_buffer,
+                0,
+                bytemuck::cast_slice(&scene_layout.prefix(scene.hit_attributes().is_some())),
+            );
+            queue.write_buffer(
+                node_buffer,
+                node_view.offset,
+                bytemuck::cast_slice(scene.nodes),
+            );
+            queue.write_buffer(
+                triangle_buffer,
+                triangle_view.offset,
+                bytemuck::cast_slice(scene.triangles),
+            );
             let attributes = scene.hit_attributes().unwrap_or(&[]);
             if attributes.is_empty() {
                 let invalid = [0u32; RayHitAttributeRecord::WORDS];
-                queue.write_buffer(attribute_buffer, attribute_view.offset, bytemuck::cast_slice(&invalid));
+                queue.write_buffer(
+                    attribute_buffer,
+                    attribute_view.offset,
+                    bytemuck::cast_slice(&invalid),
+                );
             } else {
-                queue.write_buffer(attribute_buffer, attribute_view.offset, bytemuck::cast_slice(attributes));
+                queue.write_buffer(
+                    attribute_buffer,
+                    attribute_view.offset,
+                    bytemuck::cast_slice(attributes),
+                );
             }
             self.uploaded_scene_identity = Some(scene_identity);
             self.scene_layout = Some(scene_layout);
@@ -2455,17 +2546,25 @@ impl LightingTraceGpu {
             ray_buffer,
             output,
         ];
-        let scene_capacity = self.scene_buffer.expect("scene allocation exists").capacity_bytes;
+        let scene_capacity = self
+            .scene_buffer
+            .expect("scene allocation exists")
+            .capacity_bytes;
         let use_packed_scene = scene_layout.size <= limit;
         let graph_scene_views = (!use_packed_scene).then_some(scene_layout);
         let binding_sizes = [
-            if use_packed_scene { scene_capacity.min(limit) } else { node_view.size },
+            if use_packed_scene {
+                scene_capacity.min(limit)
+            } else {
+                node_view.size
+            },
             triangle_view.size,
             attribute_view.size,
             self.rays.expect("ray buffer was ensured").capacity_bytes,
             output_size_bytes,
         ];
-        let group = if let Some((group, previous_buffers, previous_layout)) = self.graph_bind_group {
+        let group = if let Some((group, previous_buffers, previous_layout)) = self.graph_bind_group
+        {
             if previous_buffers == buffers && previous_layout == graph_scene_views {
                 group
             } else {
@@ -2500,18 +2599,26 @@ impl LightingTraceGpu {
                 target.params_size_bytes,
                 target.candidates_size_bytes,
             ];
-            let group = if let Some((group, previous, previous_layout)) = self.candidate_bind_group {
+            let group = if let Some((group, previous, previous_layout)) = self.candidate_bind_group
+            {
                 if previous == candidate_buffers && previous_layout == scene_layout {
                     group
                 } else {
                     self.retired_candidate_bind_groups.push(group);
-                    let group =
-                        self.create_candidate_bind_group(candidate_buffers, candidate_sizes, scene_layout);
+                    let group = self.create_candidate_bind_group(
+                        candidate_buffers,
+                        candidate_sizes,
+                        scene_layout,
+                    );
                     self.candidate_bind_group = Some((group, candidate_buffers, scene_layout));
                     group
                 }
             } else {
-                let group = self.create_candidate_bind_group(candidate_buffers, candidate_sizes, scene_layout);
+                let group = self.create_candidate_bind_group(
+                    candidate_buffers,
+                    candidate_sizes,
+                    scene_layout,
+                );
                 self.candidate_bind_group = Some((group, candidate_buffers, scene_layout));
                 group
             };
@@ -2653,7 +2760,10 @@ impl LightingTraceGpu {
             // Bind the retained allocation, then delimit the live suffix with
             // its checked counts. A light-count edit within capacity must not
             // create and retain another bind group every frame.
-            let execution_sizes = [self.execution_table.expect("execution allocation exists").capacity_bytes];
+            let execution_sizes = [self
+                .execution_table
+                .expect("execution allocation exists")
+                .capacity_bytes];
             let execution_group = if let Some((group, previous, previous_size)) =
                 self.evaluator_execution_bind_group
             {
@@ -2663,13 +2773,15 @@ impl LightingTraceGpu {
                     self.retired_evaluator_execution_bind_groups.push(group);
                     let group = self
                         .create_evaluator_execution_bind_group(execution_buffers, execution_sizes);
-                    self.evaluator_execution_bind_group = Some((group, execution_buffers, execution_sizes[0]));
+                    self.evaluator_execution_bind_group =
+                        Some((group, execution_buffers, execution_sizes[0]));
                     group
                 }
             } else {
                 let group =
                     self.create_evaluator_execution_bind_group(execution_buffers, execution_sizes);
-                self.evaluator_execution_bind_group = Some((group, execution_buffers, execution_sizes[0]));
+                self.evaluator_execution_bind_group =
+                    Some((group, execution_buffers, execution_sizes[0]));
                 group
             };
             if let Some(vt) = evaluator.vt.as_ref() {
@@ -2693,61 +2805,74 @@ impl LightingTraceGpu {
         } else {
             None
         };
-        let material_candidate =
-            if let (Some(target), Some(evaluations)) = (candidate_target, evaluation_buffer) {
-                let buffers = [
-                    ray_buffer,
-                    output,
-                    triangle_buffer,
-                    attribute_buffer,
-                    target.surfaces,
-                    target.params,
-                    target.candidates,
-                    evaluations,
-                ];
-                let sizes = [
-                    self.rays.expect("ray buffer was ensured").capacity_bytes,
-                    output_size_bytes,
-                    triangle_view.size,
-                    attribute_view.size,
-                    target.surfaces_size_bytes,
-                    target.params_size_bytes,
-                    target.candidates_size_bytes,
-                    self.evaluations
-                        .expect("evaluation buffer was ensured")
-                        .capacity_bytes,
-                ];
-                let group = if let Some((group, previous, previous_layout)) = self.material_candidate_bind_group {
-                    if previous == buffers && previous_layout == scene_layout {
-                        group
-                    } else {
-                        self.retired_material_candidate_bind_groups.push(group);
-                        let group = self.create_material_candidate_bind_group(buffers, sizes, scene_layout);
-                        self.material_candidate_bind_group = Some((group, buffers, scene_layout));
-                        group
-                    }
+        let material_candidate = if let (Some(target), Some(evaluations)) =
+            (candidate_target, evaluation_buffer)
+        {
+            let buffers = [
+                ray_buffer,
+                output,
+                triangle_buffer,
+                attribute_buffer,
+                target.surfaces,
+                target.params,
+                target.candidates,
+                evaluations,
+            ];
+            let sizes = [
+                self.rays.expect("ray buffer was ensured").capacity_bytes,
+                output_size_bytes,
+                triangle_view.size,
+                attribute_view.size,
+                target.surfaces_size_bytes,
+                target.params_size_bytes,
+                target.candidates_size_bytes,
+                self.evaluations
+                    .expect("evaluation buffer was ensured")
+                    .capacity_bytes,
+            ];
+            let group = if let Some((group, previous, previous_layout)) =
+                self.material_candidate_bind_group
+            {
+                if previous == buffers && previous_layout == scene_layout {
+                    group
                 } else {
-                    let group = self.create_material_candidate_bind_group(buffers, sizes, scene_layout);
+                    self.retired_material_candidate_bind_groups.push(group);
+                    let group =
+                        self.create_material_candidate_bind_group(buffers, sizes, scene_layout);
                     self.material_candidate_bind_group = Some((group, buffers, scene_layout));
                     group
-                };
-                Some((group, buffers))
+                }
             } else {
-                None
+                let group = self.create_material_candidate_bind_group(buffers, sizes, scene_layout);
+                self.material_candidate_bind_group = Some((group, buffers, scene_layout));
+                group
             };
+            Some((group, buffers))
+        } else {
+            None
+        };
         let candidate_enabled = candidate.is_some();
         Ok(TraceGraphRecorder {
             nodes: TraceGraphBuffer {
                 id: node_buffer,
-                size_bytes: self.scene_buffer.expect("scene allocation exists").capacity_bytes,
+                size_bytes: self
+                    .scene_buffer
+                    .expect("scene allocation exists")
+                    .capacity_bytes,
             },
             triangles: TraceGraphBuffer {
                 id: triangle_buffer,
-                size_bytes: self.scene_buffer.expect("scene allocation exists").capacity_bytes,
+                size_bytes: self
+                    .scene_buffer
+                    .expect("scene allocation exists")
+                    .capacity_bytes,
             },
             attributes: TraceGraphBuffer {
                 id: attribute_buffer,
-                size_bytes: self.scene_buffer.expect("scene allocation exists").capacity_bytes,
+                size_bytes: self
+                    .scene_buffer
+                    .expect("scene allocation exists")
+                    .capacity_bytes,
             },
             rays: TraceGraphBuffer {
                 id: ray_buffer,
@@ -2757,7 +2882,11 @@ impl LightingTraceGpu {
                 id: output,
                 size_bytes: sizes[4],
             },
-            pipeline: if use_packed_scene { self.packed_pipeline } else { self.pipeline },
+            pipeline: if use_packed_scene {
+                self.packed_pipeline
+            } else {
+                self.pipeline
+            },
             bind_group: group,
             workgroups,
             candidates: candidate_target.map(|target| TraceGraphBuffer {
@@ -2791,7 +2920,10 @@ impl LightingTraceGpu {
                 .map(|evaluator| evaluator.material_texture_rows),
             execution_table: execution_table_buffer.map(|id| TraceGraphBuffer {
                 id,
-                size_bytes: self.execution_table.expect("execution allocation exists").capacity_bytes,
+                size_bytes: self
+                    .execution_table
+                    .expect("execution allocation exists")
+                    .capacity_bytes,
             }),
             evaluator_config: evaluator_config_buffer.map(|id| TraceGraphBuffer {
                 id,
@@ -2854,7 +2986,11 @@ impl LightingTraceGpu {
                     binding: binding as u32,
                     resource: rhi::BindingResource::Buffer {
                         buffer,
-                        offset: match binding { 2 => scene.ranges[1].offset, 3 => scene.ranges[2].offset, _ => 0 },
+                        offset: match binding {
+                            2 => scene.ranges[1].offset,
+                            3 => scene.ranges[2].offset,
+                            _ => 0,
+                        },
                         size: Some(size),
                     },
                 })
@@ -2879,7 +3015,11 @@ impl LightingTraceGpu {
                     binding: binding as u32,
                     resource: rhi::BindingResource::Buffer {
                         buffer,
-                        offset: match binding { 2 => scene.ranges[1].offset, 3 => scene.ranges[2].offset, _ => 0 },
+                        offset: match binding {
+                            2 => scene.ranges[1].offset,
+                            3 => scene.ranges[2].offset,
+                            _ => 0,
+                        },
                         size: Some(size),
                     },
                 })
@@ -3023,7 +3163,11 @@ impl LightingTraceGpu {
     ) -> rhi::BindGroupId {
         self.device.create_bind_group(&rhi::BindGroupDescriptor {
             label: Some("lighting-trace-gpu-graph-resources".into()),
-            layout: Some(if scene.is_some() { self.layout } else { self.packed_layout }),
+            layout: Some(if scene.is_some() {
+                self.layout
+            } else {
+                self.packed_layout
+            }),
             entries: buffers
                 .into_iter()
                 .zip(sizes)
@@ -3033,7 +3177,9 @@ impl LightingTraceGpu {
                     binding: binding as u32,
                     resource: rhi::BindingResource::Buffer {
                         buffer,
-                        offset: scene.and_then(|scene| scene.ranges.get(binding).map(|range| range.offset)).unwrap_or(0),
+                        offset: scene
+                            .and_then(|scene| scene.ranges.get(binding).map(|range| range.offset))
+                            .unwrap_or(0),
                         size: Some(size),
                     },
                 })
@@ -3060,9 +3206,18 @@ impl LightingTraceGpu {
                 ray.t_max.to_bits(),
                 ray.direction_pdf.to_bits(),
                 ray.selection_u01.to_bits(),
-                0,
+                u32::from(ray.differentials.is_some()),
                 0,
             ]);
+            let (origin, direction) = ray
+                .differentials
+                .map_or(([[0.0; 3]; 2], [[0.0; 3]; 2]), |ray| {
+                    (ray.origin_derivatives(), ray.direction_derivatives())
+                });
+            for derivative in origin.into_iter().chain(direction) {
+                self.packed_rays.extend(derivative.map(f32::to_bits));
+            }
+            self.packed_rays.extend([0; 4]);
         }
         Ok(())
     }
@@ -3110,10 +3265,7 @@ impl Drop for LightingTraceGpu {
         self.retired_evaluator_texture_owners.clear();
         self.evaluator_vt_leases = None;
         self.retired_evaluator_vt_leases.clear();
-        for buffer in [self.scene_buffer, self.rays]
-            .into_iter()
-            .flatten()
-        {
+        for buffer in [self.scene_buffer, self.rays].into_iter().flatten() {
             self.device.destroy_buffer(buffer.id);
         }
         for buffer in [self.evaluator_config, self.evaluations]
@@ -3138,7 +3290,8 @@ impl Drop for LightingTraceGpu {
         self.device.destroy_compute_pipeline(self.pipeline);
         self.device.destroy_compute_pipeline(self.packed_pipeline);
         self.device.destroy_shader_module(self.packed_shader);
-        self.device.destroy_pipeline_layout(self.packed_pipeline_layout);
+        self.device
+            .destroy_pipeline_layout(self.packed_pipeline_layout);
         self.device.destroy_bind_group_layout(self.packed_layout);
         self.device
             .destroy_compute_pipeline(self.candidate_pipeline);
@@ -3294,6 +3447,8 @@ fn validate_rays(rays: &[TraceRay]) -> Result<(), TraceGpuError> {
             || r.t_min < 0.0
             || r.t_max < r.t_min
             || dot(r.direction, r.direction) <= 1.0e-20
+            || r.differentials
+                .is_some_and(|d| d.origin() != r.origin || d.direction() != r.direction)
         {
             return Err(TraceGpuError::InvalidRay(i));
         }
@@ -3339,6 +3494,7 @@ fn trace_one_classified(
                             execution_binding: [u32::MAX; 5],
                             uv: [0.0; 2],
                             shading_normal: [0.0; 3],
+                            uv_differentials: None,
                             position: core::array::from_fn(|axis| {
                                 ray.origin[axis] + ray.direction[axis] * t
                             }),
@@ -3373,8 +3529,13 @@ fn trace_one_classified(
                             candidate.shading_normal = attributes.shading_normal;
                             candidate.tangent = attributes.tangent;
                         }
+                        candidate.uv_differentials =
+                            ray_footprint::hit_footprint(scene, ray, candidate)
+                                .ok()
+                                .flatten();
                         let decision = if candidate.position.iter().all(|v| v.is_finite())
                             && unit_vector(candidate.geometry_normal)
+                            && (ray.differentials.is_none() || candidate.uv_differentials.is_some())
                         {
                             coverage(&ray, &candidate)
                         } else {
@@ -3503,8 +3664,10 @@ fn triangle_hit(w: &[u32], b: usize, r: TraceRay, max_t: f32) -> Option<(f32, f3
     }
 }
 
-const TRACE_WGSL: &str = r#"
-const HIT_WORDS:u32=36u;
+const TRACE_WGSL: &str = concat!(
+    include_str!("../../prism_render_material/src/shaders/material_ray_differential.wesl"),
+    r#"
+const HIT_WORDS:u32=44u;
 @group(0) @binding(0) var<storage, read> nodes: array<u32>;
 @group(0) @binding(1) var<storage, read> triangles: array<u32>;
 @group(0) @binding(2) var<storage, read> attributes: array<u32>;
@@ -3530,14 +3693,15 @@ fn tri_hit(b:u32,o:vec3<f32>,d:vec3<f32>,tmin:f32,tmax:f32)->vec3<f32>{
 fn clear_hit(hb:u32,state:u32){hits[hb]=state;for(var i=1u;i<HIT_WORDS;i++){hits[hb+i]=0u;}hits[hb+1u]=0xffffffffu;hits[hb+5u]=0xffffffffu;for(var i=6u;i<16u;i++){hits[hb+i]=0xffffffffu;}}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
- let ri=gid.x;if(ri>=arrayLength(&rays)/12u){return;}
- let rb=ri*12u;let hb=ri*HIT_WORDS;let o=vec3<f32>(f(rays[rb]),f(rays[rb+1u]),f(rays[rb+2u]));let tmin=f(rays[rb+3u]);let d=vec3<f32>(f(rays[rb+4u]),f(rays[rb+5u]),f(rays[rb+6u]));var closest=f(rays[rb+7u]);var best_id=0xffffffffu;var best_triangle=0xffffffffu;var bu=0.0;var bv=0.0;var node=0u;var stack:array<u32,64>;var sp=0u;var steps=0u;
+ let ri=gid.x;if(ri>=arrayLength(&rays)/28u){return;}
+ let rb=ri*28u;let hb=ri*HIT_WORDS;let o=vec3<f32>(f(rays[rb]),f(rays[rb+1u]),f(rays[rb+2u]));let tmin=f(rays[rb+3u]);let d=vec3<f32>(f(rays[rb+4u]),f(rays[rb+5u]),f(rays[rb+6u]));var closest=f(rays[rb+7u]);var best_id=0xffffffffu;var best_triangle=0xffffffffu;var bu=0.0;var bv=0.0;var node=0u;var stack:array<u32,64>;var sp=0u;var steps=0u;
+ if(!trace_ray_footprint_valid(rb)){clear_hit(hb,2u);return;}
  loop{if(steps>=nodes_length()/12u*2u+1u){clear_hit(hb,2u);return;}steps++;let nb=node*12u;if(slab(nb,o,d,tmin,closest)){let count=nodes_word(nb+8u);if(count>0u){let start=nodes_word(nb+6u);for(var i=0u;i<count;i++){let ti=start+i;let tb=ti*12u;let h=tri_hit(tb,o,d,tmin,closest);if(h.x>=0.0){closest=h.x;best_id=triangles_word(tb+9u);best_triangle=ti;bu=h.y;bv=h.z;}}if(sp==0u){break;}sp--;node=stack[sp];}else{let left=node+1u;let right=nodes_word(nb+7u);let axis=nodes_word(nb+9u);var near=left;var far=right;if(d[axis]<0.0){near=right;far=left;}if(sp>=64u){clear_hit(hb,2u);return;}stack[sp]=far;sp++;node=near;}}else{if(sp==0u){break;}sp--;node=stack[sp];}}
  if(best_id==0xffffffffu){clear_hit(hb,0u);return;}
  let ab=best_triangle*40u;if(ab+39u>=attributes_length()){clear_hit(hb,2u);return;}
  let material_index=attributes_word(ab+2u);let material_generation=attributes_word(ab+3u);let material_revision=attributes_word(ab+4u);let epoch_low=attributes_word(ab+5u);let epoch_high=attributes_word(ab+6u);if(attributes_word(ab)==0xffffffffu||attributes_word(ab+1u)==0xffffffffu||material_index==0xffffffffu||material_generation==0xffffffffu||material_revision==0xffffffffu||epoch_low==0xffffffffu&&epoch_high==0xffffffffu){clear_hit(hb,2u);return;}
  for(var proof=7u;proof<12u;proof++){if(attributes_word(ab+proof)==0xffffffffu){clear_hit(hb,2u);return;}}
- let w=1.0-bu-bv;let uv=vec2<f32>(w*f(attributes_word(ab+12u))+bu*f(attributes_word(ab+14u))+bv*f(attributes_word(ab+16u)),w*f(attributes_word(ab+13u))+bu*f(attributes_word(ab+15u))+bv*f(attributes_word(ab+17u)));let nraw=vec3<f32>(w*f(attributes_word(ab+18u))+bu*f(attributes_word(ab+21u))+bv*f(attributes_word(ab+24u)),w*f(attributes_word(ab+19u))+bu*f(attributes_word(ab+22u))+bv*f(attributes_word(ab+25u)),w*f(attributes_word(ab+20u))+bu*f(attributes_word(ab+23u))+bv*f(attributes_word(ab+26u)));let traw=vec4<f32>(w*f(attributes_word(ab+27u))+bu*f(attributes_word(ab+31u))+bv*f(attributes_word(ab+35u)),w*f(attributes_word(ab+28u))+bu*f(attributes_word(ab+32u))+bv*f(attributes_word(ab+36u)),w*f(attributes_word(ab+29u))+bu*f(attributes_word(ab+33u))+bv*f(attributes_word(ab+37u)),w*f(attributes_word(ab+30u))+bu*f(attributes_word(ab+34u))+bv*f(attributes_word(ab+38u)));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){clear_hit(hb,2u);return;}let n=nraw*inverseSqrt(nlen);let tangent=vec4<f32>(traw.xyz*inverseSqrt(tlen),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){clear_hit(hb,2u);return;}
+ let w=1.0-bu-bv;let uv=vec2<f32>(w*f(attributes_word(ab+12u))+bu*f(attributes_word(ab+14u))+bv*f(attributes_word(ab+16u)),w*f(attributes_word(ab+13u))+bu*f(attributes_word(ab+15u))+bv*f(attributes_word(ab+17u)));let nraw=vec3<f32>(w*f(attributes_word(ab+18u))+bu*f(attributes_word(ab+21u))+bv*f(attributes_word(ab+24u)),w*f(attributes_word(ab+19u))+bu*f(attributes_word(ab+22u))+bv*f(attributes_word(ab+25u)),w*f(attributes_word(ab+20u))+bu*f(attributes_word(ab+23u))+bv*f(attributes_word(ab+26u)));let traw=vec4<f32>(w*f(attributes_word(ab+27u))+bu*f(attributes_word(ab+31u))+bv*f(attributes_word(ab+35u)),w*f(attributes_word(ab+28u))+bu*f(attributes_word(ab+32u))+bv*f(attributes_word(ab+36u)),w*f(attributes_word(ab+29u))+bu*f(attributes_word(ab+33u))+bv*f(attributes_word(ab+37u)),w*f(attributes_word(ab+30u))+bu*f(attributes_word(ab+34u))+bv*f(attributes_word(ab+38u)));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){clear_hit(hb,2u);return;}let n=nraw*inverseSqrt(nlen);let raw_tangent=traw.xyz*inverseSqrt(tlen);let projected_tangent=raw_tangent-n*dot(raw_tangent,n);let projected_length=dot(projected_tangent,projected_tangent);if(!finite(projected_length)||projected_length<=1.0e-20){clear_hit(hb,2u);return;}let tangent=vec4<f32>(projected_tangent*inverseSqrt(projected_length),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){clear_hit(hb,2u);return;}
  let tb=best_triangle*12u;
  let pa=vec3<f32>(f(triangles_word(tb)),f(triangles_word(tb+1u)),f(triangles_word(tb+2u)));
  let pb=vec3<f32>(f(triangles_word(tb+3u)),f(triangles_word(tb+4u)),f(triangles_word(tb+5u)));
@@ -3548,11 +3712,34 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
  hits[hb]=1u;hits[hb+1u]=best_id;hits[hb+2u]=bitcast<u32>(closest);hits[hb+3u]=bitcast<u32>(bu);hits[hb+4u]=bitcast<u32>(bv);hits[hb+5u]=best_triangle;hits[hb+6u]=attributes_word(ab);hits[hb+7u]=attributes_word(ab+1u);hits[hb+8u]=material_index;hits[hb+9u]=material_generation;hits[hb+10u]=material_revision;hits[hb+11u]=epoch_low;hits[hb+12u]=epoch_high;for(var proof=0u;proof<5u;proof++){hits[hb+13u+proof]=attributes_word(ab+7u+proof);}hits[hb+18u]=bitcast<u32>(uv.x);hits[hb+19u]=bitcast<u32>(uv.y);hits[hb+20u]=bitcast<u32>(n.x);hits[hb+21u]=bitcast<u32>(n.y);hits[hb+22u]=bitcast<u32>(n.z);hits[hb+23u]=bitcast<u32>(tangent.x);hits[hb+24u]=bitcast<u32>(tangent.y);hits[hb+25u]=bitcast<u32>(tangent.z);hits[hb+26u]=bitcast<u32>(tangent.w);hits[hb+27u]=rays[rb+4u];hits[hb+28u]=rays[rb+5u];hits[hb+29u]=rays[rb+6u];
  hits[hb+30u]=bitcast<u32>(hit_position.x);hits[hb+31u]=bitcast<u32>(hit_position.y);hits[hb+32u]=bitcast<u32>(hit_position.z);
  hits[hb+33u]=bitcast<u32>(ng.x);hits[hb+34u]=bitcast<u32>(ng.y);hits[hb+35u]=bitcast<u32>(ng.z);
+ for(var i=36u;i<HIT_WORDS;i++){hits[hb+i]=0u;}
+ if(!trace_ray_footprint_valid(rb)){clear_hit(hb,2u);return;}
+ if(rays[rb+10u]==1u){
+  let rd=prism_path_ray(o,d,array<vec3<f32>,2>(ray_vec3(rb+12u),ray_vec3(rb+15u)),array<vec3<f32>,2>(ray_vec3(rb+18u),ray_vec3(rb+21u)));
+  let footprint=prism_ray_at_triangle(rd,closest,array<vec3<f32>,3>(pa,pb,pc),array<vec2<f32>,3>(attribute_uv(ab+12u),attribute_uv(ab+14u),attribute_uv(ab+16u)),array<vec3<f32>,3>(attribute_vec3(ab+18u),attribute_vec3(ab+21u),attribute_vec3(ab+24u)));
+  if(footprint.status!=0u){clear_hit(hb,2u);return;}
+  let dx=footprint.uv_derivatives[0];let dy=footprint.uv_derivatives[1];let area=abs(dx.x*dy.y-dx.y*dy.x);
+  if(!finite(area)){clear_hit(hb,2u);return;}
+  hits[hb+36u]=bitcast<u32>(dx.x);hits[hb+37u]=bitcast<u32>(dx.y);hits[hb+38u]=bitcast<u32>(dy.x);hits[hb+39u]=bitcast<u32>(dy.y);hits[hb+40u]=bitcast<u32>(area);hits[hb+41u]=1u;
+ }
 }
-"#;
+fn ray_vec3(b:u32)->vec3<f32>{return vec3<f32>(f(rays[b]),f(rays[b+1u]),f(rays[b+2u]));}
+fn attribute_uv(b:u32)->vec2<f32>{return vec2<f32>(f(attributes_word(b)),f(attributes_word(b+1u)));}
+fn attribute_vec3(b:u32)->vec3<f32>{return vec3<f32>(f(attributes_word(b)),f(attributes_word(b+1u)),f(attributes_word(b+2u)));}
+fn trace_ray_footprint_valid(rb:u32)->bool{
+ if(rays[rb+10u]>1u||rays[rb+11u]!=0u){return false;}
+ for(var i=24u;i<28u;i++){if(rays[rb+i]!=0u){return false;}}
+ for(var i=12u;i<24u;i++){if(!finite(f(rays[rb+i]))||(rays[rb+10u]==0u&&rays[rb+i]!=0u)){return false;}}
+ if(rays[rb+10u]==1u){let d=ray_vec3(rb+4u);let n=dot(d,d);if(!finite(n)||abs(n-1.0)>1e-5){return false;}for(var axis=0u;axis<2u;axis++){let dd=ray_vec3(rb+18u+axis*3u);let scale=max(max(abs(dd.x),abs(dd.y)),abs(dd.z));if(scale>0.0&&abs(dot(d,dd/scale))>7.62939453125e-6){return false;}}}
+ return true;
+}
+"#
+);
 
-const CANDIDATE_WGSL: &str = r#"
-const HIT_WORDS:u32=36u;
+const CANDIDATE_WGSL: &str = concat!(
+    include_str!("../../prism_render_material/src/shaders/material_ray_differential.wesl"),
+    r#"
+const HIT_WORDS:u32=44u;
 struct Params { counts: vec4<u32>, flags: vec4<u32> }
 struct Surface { position: vec4<f32>, normal: vec4<f32>, albedo: vec4<f32>, ambient: vec4<f32>, candidate_range: vec4<u32> }
 struct Candidate { position_source_pdf: vec4<f32>, normal_target_pdf: vec4<f32>, radiance_selection_u01: vec4<f32>, visibility_padding: vec4<f32> }
@@ -3571,9 +3758,9 @@ fn safe_normalize(v:vec3<f32>)->vec3<f32>{let n=dot(v,v);if(n>1.0e-20&&finite(n)
 fn luminance(v:vec3<f32>)->f32{return dot(v,vec3<f32>(0.2126,0.7152,0.0722));}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid:vec3<u32>){
- let ri=gid.x; let rays_per_surface=params.counts.w; if(rays_per_surface==0u||ri>=arrayLength(&rays)/12u){return;}
+ let ri=gid.x; let rays_per_surface=params.counts.w; if(rays_per_surface==0u||ri>=arrayLength(&rays)/28u){return;}
  let si=ri/rays_per_surface; let local=ri%rays_per_surface; if(si>=params.counts.x||local>=64u){return;}
- let surface=surfaces[si]; let rb=ri*12u; let hb=ri*HIT_WORDS; let base=surface.candidate_range.x+local; if(base>=arrayLength(&candidates)){return;}
+ let surface=surfaces[si]; let rb=ri*28u; let hb=ri*HIT_WORDS; let base=surface.candidate_range.x+local; if(base>=arrayLength(&candidates)){return;}
  var c:Candidate; c.position_source_pdf=vec4<f32>(0.0,0.0,0.0,f(rays[rb+8u])); c.normal_target_pdf=vec4<f32>(0.0,1.0,0.0,0.0); c.radiance_selection_u01=vec4<f32>(0.0,0.0,0.0,0.0); c.visibility_padding=vec4<f32>(0.0);
  c.radiance_selection_u01.w=f(rays[rb+9u]);
  if(!finite(c.radiance_selection_u01.w)||c.radiance_selection_u01.w<0.0||c.radiance_selection_u01.w>=1.0){return;}
@@ -3584,13 +3771,35 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
  if(attributes[ab]!=hits[hb+6u]||attributes[ab+1u]!=hits[hb+7u]||attributes[ab+2u]!=hits[hb+8u]||attributes[ab+3u]!=hits[hb+9u]||attributes[ab+4u]!=hits[hb+10u]||attributes[ab+5u]!=hits[hb+11u]||attributes[ab+6u]!=hits[hb+12u]){c.visibility_padding.x=-1.0;candidates[base]=c;return;} for(var proof=0u;proof<5u;proof++){if(attributes[ab+7u+proof]!=hits[hb+13u+proof]){c.visibility_padding.x=-1.0;candidates[base]=c;return;}}
  let o=vec3<f32>(f(rays[rb]),f(rays[rb+1u]),f(rays[rb+2u])); let d=vec3<f32>(f(rays[rb+4u]),f(rays[rb+5u]),f(rays[rb+6u])); let t=f(hits[hb+2u]); let u=f(hits[hb+3u]); let v=f(hits[hb+4u]);
  if(!finite(t)||!finite(u)||!finite(v)||t<f(rays[rb+3u])||t>f(rays[rb+7u])||u<0.0||v<0.0||u+v>1.00001){c.visibility_padding.x=-1.0;candidates[base]=c;return;}
- let w=1.0-u-v;let uv=vec2<f32>(w*f(attributes[ab+12u])+u*f(attributes[ab+14u])+v*f(attributes[ab+16u]),w*f(attributes[ab+13u])+u*f(attributes[ab+15u])+v*f(attributes[ab+17u]));let nraw=vec3<f32>(w*f(attributes[ab+18u])+u*f(attributes[ab+21u])+v*f(attributes[ab+24u]),w*f(attributes[ab+19u])+u*f(attributes[ab+22u])+v*f(attributes[ab+25u]),w*f(attributes[ab+20u])+u*f(attributes[ab+23u])+v*f(attributes[ab+26u]));let traw=vec4<f32>(w*f(attributes[ab+27u])+u*f(attributes[ab+31u])+v*f(attributes[ab+35u]),w*f(attributes[ab+28u])+u*f(attributes[ab+32u])+v*f(attributes[ab+36u]),w*f(attributes[ab+29u])+u*f(attributes[ab+33u])+v*f(attributes[ab+37u]),w*f(attributes[ab+30u])+u*f(attributes[ab+34u])+v*f(attributes[ab+38u]));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let n=nraw*inverseSqrt(nlen);let tangent=vec4<f32>(traw.xyz*inverseSqrt(tlen),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let hit_uv=vec2<f32>(f(hits[hb+18u]),f(hits[hb+19u]));let hit_n=vec3<f32>(f(hits[hb+20u]),f(hits[hb+21u]),f(hits[hb+22u]));let hit_t=vec4<f32>(f(hits[hb+23u]),f(hits[hb+24u]),f(hits[hb+25u]),f(hits[hb+26u]));if(any(abs(uv-hit_uv)>vec2<f32>(1.0e-5))||any(abs(n-hit_n)>vec3<f32>(1.0e-5))||any(abs(tangent-hit_t)>vec4<f32>(1.0e-5))){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let p=o+d*t; let hit_p=vec3<f32>(f(hits[hb+30u]),f(hits[hb+31u]),f(hits[hb+32u]));let hit_ng=vec3<f32>(f(hits[hb+33u]),f(hits[hb+34u]),f(hits[hb+35u]));
+ let w=1.0-u-v;let uv=vec2<f32>(w*f(attributes[ab+12u])+u*f(attributes[ab+14u])+v*f(attributes[ab+16u]),w*f(attributes[ab+13u])+u*f(attributes[ab+15u])+v*f(attributes[ab+17u]));let nraw=vec3<f32>(w*f(attributes[ab+18u])+u*f(attributes[ab+21u])+v*f(attributes[ab+24u]),w*f(attributes[ab+19u])+u*f(attributes[ab+22u])+v*f(attributes[ab+25u]),w*f(attributes[ab+20u])+u*f(attributes[ab+23u])+v*f(attributes[ab+26u]));let traw=vec4<f32>(w*f(attributes[ab+27u])+u*f(attributes[ab+31u])+v*f(attributes[ab+35u]),w*f(attributes[ab+28u])+u*f(attributes[ab+32u])+v*f(attributes[ab+36u]),w*f(attributes[ab+29u])+u*f(attributes[ab+33u])+v*f(attributes[ab+37u]),w*f(attributes[ab+30u])+u*f(attributes[ab+34u])+v*f(attributes[ab+38u]));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let n=nraw*inverseSqrt(nlen);let raw_tangent=traw.xyz*inverseSqrt(tlen);let projected_tangent=raw_tangent-n*dot(raw_tangent,n);let projected_length=dot(projected_tangent,projected_tangent);if(!finite(projected_length)||projected_length<=1.0e-20){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let tangent=vec4<f32>(projected_tangent*inverseSqrt(projected_length),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){c.visibility_padding.x=-1.0;candidates[base]=c;return;}let hit_uv=vec2<f32>(f(hits[hb+18u]),f(hits[hb+19u]));let hit_n=vec3<f32>(f(hits[hb+20u]),f(hits[hb+21u]),f(hits[hb+22u]));let hit_t=vec4<f32>(f(hits[hb+23u]),f(hits[hb+24u]),f(hits[hb+25u]),f(hits[hb+26u]));if(any(abs(uv-hit_uv)>vec2<f32>(1.0e-5))||any(abs(n-hit_n)>vec3<f32>(1.0e-5))||any(abs(tangent-hit_t)>vec4<f32>(1.0e-5))){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let p=o+d*t; let hit_p=vec3<f32>(f(hits[hb+30u]),f(hits[hb+31u]),f(hits[hb+32u]));let hit_ng=vec3<f32>(f(hits[hb+33u]),f(hits[hb+34u]),f(hits[hb+35u]));
  let pa=vec3<f32>(f(triangles[tc]),f(triangles[tc+1u]),f(triangles[tc+2u]));let pb=vec3<f32>(f(triangles[tc+3u]),f(triangles[tc+4u]),f(triangles[tc+5u]));let pc=vec3<f32>(f(triangles[tc+6u]),f(triangles[tc+7u]),f(triangles[tc+8u]));let ng_raw=cross(pb-pa,pc-pa);let ng_len=dot(ng_raw,ng_raw);
  if(!finite3(hit_p)||!finite3(hit_ng)||!finite(ng_len)||ng_len<=1.0e-20||abs(dot(hit_ng,hit_ng)-1.0)>0.001||any(abs(hit_ng-ng_raw*inverseSqrt(ng_len))>vec3<f32>(0.00001))||any(abs(hit_p-p)>vec3<f32>(0.00001)*max(abs(p),vec3<f32>(1.0)))){c.visibility_padding.x=-1.0;candidates[base]=c;return;}
+ if(!candidate_footprint_valid(rb,hb,t,array<vec3<f32>,3>(pa,pb,pc),ab)){c.visibility_padding.x=-1.0;candidates[base]=c;return;}
  let wi=safe_normalize(d); let cos_primary=max(dot(safe_normalize(surface.normal.xyz),wi),0.0); let le=outgoing[tri].xyz; if(!finite3(le)||any(le<vec3<f32>(0.0))){c.visibility_padding.x=-1.0;candidates[base]=c;return;} let target_density=luminance(surface.albedo.xyz*le*(cos_primary/3.141592653589793)); if(!finite(target_density)||target_density<0.0){c.visibility_padding.x=-1.0;candidates[base]=c;return;}
  c.position_source_pdf=vec4<f32>(p,f(rays[rb+8u])); c.normal_target_pdf=vec4<f32>(n,target_density); c.radiance_selection_u01=vec4<f32>(le,c.radiance_selection_u01.w); c.visibility_padding=vec4<f32>(1.0,0.0,0.0,0.0); candidates[base]=c;
 }
-"#;
+fn candidate_ray3(b:u32)->vec3<f32>{return vec3<f32>(f(rays[b]),f(rays[b+1u]),f(rays[b+2u]));}
+fn candidate_attr3(b:u32)->vec3<f32>{return vec3<f32>(f(attributes[b]),f(attributes[b+1u]),f(attributes[b+2u]));}
+fn candidate_uv(b:u32)->vec2<f32>{return vec2<f32>(f(attributes[b]),f(attributes[b+1u]));}
+fn candidate_footprint_valid(rb:u32,hb:u32,t:f32,positions:array<vec3<f32>,3>,ab:u32)->bool{
+ let known=rays[rb+10u];
+ if(known>1u||hits[hb+41u]!=known||hits[hb+42u]!=0u||hits[hb+43u]!=0u){return false;}
+ if(rays[rb+11u]!=0u){return false;}for(var i=24u;i<28u;i++){if(rays[rb+i]!=0u){return false;}}
+ for(var i=12u;i<24u;i++){if(!finite(f(rays[rb+i]))||(known==0u&&rays[rb+i]!=0u)){return false;}}
+ if(known==0u){for(var i=36u;i<41u;i++){if(hits[hb+i]!=0u){return false;}}return true;}
+ let direction=candidate_ray3(rb+4u);if(!finite(dot(direction,direction))||abs(dot(direction,direction)-1.0)>1e-5){return false;}
+ for(var axis=0u;axis<2u;axis++){let dd=candidate_ray3(rb+18u+axis*3u);let scale=max(max(abs(dd.x),abs(dd.y)),abs(dd.z));if(scale>0.0&&abs(dot(direction,dd/scale))>7.62939453125e-6){return false;}}
+ let ray=prism_path_ray(candidate_ray3(rb),candidate_ray3(rb+4u),array<vec3<f32>,2>(candidate_ray3(rb+12u),candidate_ray3(rb+15u)),array<vec3<f32>,2>(candidate_ray3(rb+18u),candidate_ray3(rb+21u)));
+ let surface=prism_ray_at_triangle(ray,t,positions,array<vec2<f32>,3>(candidate_uv(ab+12u),candidate_uv(ab+14u),candidate_uv(ab+16u)),array<vec3<f32>,3>(candidate_attr3(ab+18u),candidate_attr3(ab+21u),candidate_attr3(ab+24u)));
+ if(surface.status!=0u){return false;}
+ let expected=vec4<f32>(surface.uv_derivatives[0],surface.uv_derivatives[1]);
+ let actual=vec4<f32>(f(hits[hb+36u]),f(hits[hb+37u]),f(hits[hb+38u]),f(hits[hb+39u]));
+ for(var i=0u;i<4u;i++){if(!finite(actual[i])||abs(actual[i]-expected[i])>1e-5*max(abs(expected[i]),1e-20)){return false;}}
+ let area=abs(expected.x*expected.w-expected.y*expected.z);let observed=f(hits[hb+40u]);
+ return finite(area)&&finite(observed)&&abs(area-observed)<=1e-4*max(area,observed);
+}
+"#
+);
 
 fn native_registered_evaluator_shader_source(response_link: &str, bindless: bool) -> String {
     let generated = if bindless {
@@ -3637,8 +3846,10 @@ fn native_registered_evaluator_shader_source(response_link: &str, bindless: bool
         remove_wgsl_function(optical_link, "prism_native_optical_evaluate")
             .expect("optical response link must contain a removable evaluator entrypoint")
     };
-    format!("{generated}\n{linked_variants}\n{optical_variants}\n{}",
-        crate::lighting_gpu::native_layered_primitives_wgsl())
+    format!(
+        "{generated}\n{linked_variants}\n{optical_variants}\n{}",
+        crate::lighting_gpu::native_layered_primitives_wgsl()
+    )
 }
 
 fn wgsl_function_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
@@ -3782,6 +3993,9 @@ mod tests {
     mod optical_coverage_tests {
         include!("../text/unit/lighting_optical_coverage.rs");
     }
+    mod ray_footprint_tests {
+        include!("../text/unit/lighting_trace_ray_footprint.rs");
+    }
     use prism_render_architecture::ray_scene::{Bvh, BvhBuildConfig, Triangle};
     use prism_render_driver::{BufferDescriptor, BufferState, BufferUsages, Instance as _};
     use prism_render_driver_wgpu::{require_hardware_gpu, HardwareDeviceError, WgpuInstance};
@@ -3905,20 +4119,20 @@ mod tests {
         );
         assert!(
             source.contains(
-                "evaluator_config.vt_page_table_word_count > material_vt_config.entry_count * 4u"
+                "evaluator_config.vt_page_table_word_count > vt_config.entry_count * 4u"
             ),
             "VT evaluation must validate the published page-table range"
         );
         assert!(
             source.contains(
-                "@if(!MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>) -> TextureSample {\n    return sample_vt_row(row, uv);"
+                "@if(!MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>, footprint: Footprint) -> TextureSample {\n    return sample_vt_row(row, uv, footprint);"
             ),
             "non-bindless rows must remain explicitly VT-backed"
         );
         assert!(
             source.contains(
-                "@if(MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>) -> TextureSample {"
-            ) && source.contains("out.value = sample_texture_slot(row, uv, 0.0);")
+                "@if(MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>, footprint: Footprint) -> TextureSample {"
+            ) && source.contains("sample_layer_texture_grad(row, uv, footprint.scalar, footprint.gradients)")
                 && !source.contains("if row.virtual_texture_id != NO_VIRTUAL_TEXTURE { return out; }"),
             "bindless rows must use the validated direct heap even when they retain VT metadata"
         );
@@ -3944,7 +4158,8 @@ mod tests {
             "row.generation == 0u || row.index == INVALID || row.sampler_index == INVALID",
             "header.sampler_offset != header.texture_offset",
             "header.sampler_count != header.texture_count",
-            "material_vt_sample_texture(material_vt_atlas, material_vt_sampler, material_vt_config, row, uv, 0.0)",
+            "sample_layer_texture_grad(row, uv, footprint.scalar, footprint.gradients)",
+            "footprint.known != 1u",
             "if !sampled.valid { return out; }",
             "supported = PRISM_LOBE_EMISSION | PRISM_LOBE_NPR_FACE",
             "| PRISM_LOBE_SHEEN",
@@ -4900,6 +5115,24 @@ mod tests {
 
     #[test]
     fn hardware_material_evaluator_vt_sample_matches_cpu_oracle() {
+        run_material_footprint_texture_probe(Some([[0.0; 3]; 2]), Some([0.8, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn hardware_material_evaluator_known_ray_footprint_selects_real_coarse_mip() {
+        // The triangle's UV map sends these world axes to exactly 1/16 UV
+        // per sample axis. At 64 texels that is mip2, rather than red mip0.
+        run_material_footprint_texture_probe(Some([[0.125, 0.0, 0.0], [0.0625, 0.125, 0.0]]), Some([0.0, 0.0, 0.8]));
+    }
+
+    #[test]
+    fn hardware_material_evaluator_unknown_ray_footprint_rejects_textured_hit() {
+        run_material_footprint_texture_probe(None, None);
+    }
+
+    fn run_material_footprint_texture_probe(
+        derivatives: Option<[[f32; 3]; 2]>, expected: Option<[f32; 3]>,
+    ) {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
             Err(HardwareDeviceError::NoAdapter) => {
@@ -4938,12 +5171,16 @@ mod tests {
             let image_id = prism_asset::AssetId::<prism_image::Image>::new(
                 prism_asset::AssetIndex::from_parts(991, 1),
             );
-            let source = prism_image::Image::new(
-                rhi::Extent3d::new_2d(1, 1),
-                rhi::TextureFormat::Rgba8Unorm,
-                vec![255, 0, 0, 255],
-            )
-            .expect("direct evaluator fixture image is valid");
+            let levels = (0..7).map(|mip| {
+                let size=64>>mip;
+                prism_image::ImageMipLevel::new(size,size,
+                    if mip==0 {[255,0,0,255]}else{[0,0,255,255]}.repeat((size*size) as usize)).unwrap()
+            }).collect();
+            let chain=prism_image::ImageMipChain::from_levels(levels,
+                prism_image::TextureSemantic::ColorSrgb,prism_image::AlphaCoveragePolicy::Preserve,
+                prism_image::MipGenerationSettings::default()).unwrap();
+            let source = prism_image::Image::from_mip_chain(&chain,
+                rhi::TextureFormat::Rgba8Unorm,rhi::SamplerDescriptor::default()).unwrap();
             direct_images.insert(
                 image_id,
                 crate::GpuImage::prepare(&source, image_id, &*device, &queue, None)
@@ -4987,6 +5224,9 @@ mod tests {
             t_max: 10.0,
             direction_pdf: 1.0,
             selection_u01: 0.5,
+            differentials: derivatives.map(|d| PathRayDifferential::new(
+                [0.0;3],[0.0,0.0,-1.0],d,[[0.0;3];2],
+            ).unwrap()),
         }];
 
         let mut material = prism_render_material::fallback_material_record(
@@ -5040,7 +5280,7 @@ mod tests {
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let page_table = device.create_buffer(&BufferDescriptor::new(
-            8 * 4,
+            12 * 4,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let vt_config = device.create_buffer(&BufferDescriptor::new(
@@ -5059,12 +5299,12 @@ mod tests {
         queue.write_buffer(
             page_table,
             0,
-            bytemuck::cast_slice(&[7_u32, 0, 0, 0, 8, 0, 0, 0]),
+            bytemuck::cast_slice(&[7_u32, 0, 0, 0, 8, 0, 0, 0, 8, 2, 0, 1]),
         );
         queue.write_buffer(
             vt_config,
             0,
-            bytemuck::cast_slice(&[1_u32, 2, 64, 66, 1, 1, 1, 0]),
+            bytemuck::cast_slice(&[1_u32, 3, 64, 66, 1, 2, 1, 6]),
         );
 
         let atlas = device.create_texture(&rhi::TextureDescriptor {
@@ -5072,7 +5312,7 @@ mod tests {
             size: rhi::Extent3d {
                 width: 66,
                 height: 66,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: 2,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -5107,6 +5347,11 @@ mod tests {
             },
         );
 
+        queue.write_texture(
+            rhi::TextureWrite {texture:atlas,mip_level:0,origin:[0,0,1],size:rhi::Extent3d::new_2d(66,66)},
+            &[0_u8,0,255,255].repeat(66*66),
+            rhi::ImageDataLayout{offset:0,bytes_per_row:Some(66*4),rows_per_image:Some(66)},
+        );
         let lease = MaterialVtLeaseSnapshot::for_test(
             Arc::new(()),
             trace_device.clone(),
@@ -5137,7 +5382,7 @@ mod tests {
                 execution_plan_count: 1,
                 execution_program_count: 1,
                 texture_slot_count: 0,
-                vt_page_table_word_count: 8,
+                vt_page_table_word_count: 12,
                 lighting_mode: 2,
                 _padding: [0; 2],
             },
@@ -5238,7 +5483,12 @@ mod tests {
             parameters,
             (packed_parameters.len() * 4) as u64,
         );
-        let texture_buffer = import(&mut graph, "evaluator-textures", texture_rows, core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64);
+        let texture_buffer = import(
+            &mut graph,
+            "evaluator-textures",
+            texture_rows,
+            core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64,
+        );
         let execution_table = recorder.execution_table.expect("packed execution table");
         let execution_table_buffer = import(
             &mut graph,
@@ -5246,7 +5496,7 @@ mod tests {
             execution_table.id,
             execution_table.size_bytes,
         );
-        let page_table_buffer = import(&mut graph, "evaluator-page-table", page_table, 32);
+        let page_table_buffer = import(&mut graph, "evaluator-page-table", page_table, 48);
         let vt_config_buffer = import(&mut graph, "evaluator-vt-config", vt_config, 32);
         let evaluator_config = recorder.evaluator_config.expect("evaluator config");
         let evaluator_config_buffer = graph.import_buffer(
@@ -5324,13 +5574,14 @@ mod tests {
             )
             .expect("evaluator result readback must complete");
         let result = bytemuck::pod_read_unaligned::<NativeGiMaterialEvaluationRecord>(&bytes);
+        if let Some(expected)=expected {
         result
             .validate()
             .expect("GPU evaluator must publish a valid record");
         // CPU oracle: the fixture is unlit, base color is the default 0.8,
         // and either the direct heap image or the resident VT tile is exact
         // sRGB red, depending on the adapter's binding model.
-        for (actual, expected) in result.response_rgb.into_iter().zip([0.8, 0.0, 0.0]) {
+        for (actual, expected) in result.response_rgb.into_iter().zip(expected) {
             assert!((actual - expected).abs() < 2.0e-3, "{actual} != {expected}");
         }
         assert_eq!(result.material_index, 0);
@@ -5340,6 +5591,7 @@ mod tests {
         assert_eq!(result.execution_program_index, 0);
         assert_eq!(result.execution_package_index, 0);
         assert_eq!(result.execution_family, 1);
+        }else{assert_eq!(result.valid,0);assert_eq!(result.response_rgb,[0.0;3]);}
         recorded.release(device.as_ref());
         drop(recorder);
         drop(pass);
@@ -5502,7 +5754,13 @@ mod tests {
             ],
         ];
 
-        run_hardware_material_evaluator_probe(surface, closure_mask, response_link, &expected, false);
+        run_hardware_material_evaluator_probe(
+            surface,
+            closure_mask,
+            response_link,
+            &expected,
+            false,
+        );
     }
 
     mod directional_layered_tests {
@@ -5519,82 +5777,202 @@ mod tests {
         expected: &[[f32; 3]],
         directional_optical: bool,
     ) {
-        run_hardware_material_evaluator_probe_with_parameters(surface,closure_mask,response_link,expected,directional_optical,None);
+        run_hardware_material_evaluator_probe_with_parameters(
+            surface,
+            closure_mask,
+            response_link,
+            expected,
+            directional_optical,
+            None,
+        );
     }
 
     fn run_hardware_material_evaluator_probe_with_parameters(
         surface: prism_render_material::GpuSurfaceParameters,
         closure_mask: u32,
         response_link: String,
-        expected: &[[f32;3]],
+        expected: &[[f32; 3]],
         directional_optical: bool,
-        optical_blocks: Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
+        optical_blocks: Option<
+            &[prism_render_material::directional_parameters::DirectionalParameterBlock],
+        >,
     ) {
-        run_hardware_material_evaluator_texture_probe(surface,closure_mask,response_link,expected,directional_optical,optical_blocks,None);
+        run_hardware_material_evaluator_texture_probe(
+            surface,
+            closure_mask,
+            response_link,
+            expected,
+            directional_optical,
+            optical_blocks,
+            None,
+        );
     }
 
     fn run_hardware_material_evaluator_texture_probe(
-        surface:prism_render_material::GpuSurfaceParameters,closure_mask:u32,response_link:String,expected:&[[f32;3]],directional_optical:bool,
-        optical_blocks:Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
-        texels:Option<&[[u8;4];4]>,
+        surface: prism_render_material::GpuSurfaceParameters,
+        closure_mask: u32,
+        response_link: String,
+        expected: &[[f32; 3]],
+        directional_optical: bool,
+        optical_blocks: Option<
+            &[prism_render_material::directional_parameters::DirectionalParameterBlock],
+        >,
+        texels: Option<&[[u8; 4]; 4]>,
     ) {
-        run_hardware_material_evaluator_geometry_probe(surface,closure_mask,response_link,expected,directional_optical,optical_blocks,texels,None,None);
+        run_hardware_material_evaluator_geometry_probe(
+            surface,
+            closure_mask,
+            response_link,
+            expected,
+            directional_optical,
+            optical_blocks,
+            texels,
+            None,
+            None,
+        );
     }
 
     fn run_hardware_material_evaluator_geometry_probe(
-        surface:prism_render_material::GpuSurfaceParameters,closure_mask:u32,response_link:String,expected:&[[f32;3]],directional_optical:bool,
-        optical_blocks:Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
-        texels:Option<&[[u8;4];4]>,
-        hit_geometry:Option<hit_context_tests::GeometryProbe>,
-        scene_probe:Option<incident_lighting_tests::SceneProbe<'_>>,
+        surface: prism_render_material::GpuSurfaceParameters,
+        closure_mask: u32,
+        response_link: String,
+        expected: &[[f32; 3]],
+        directional_optical: bool,
+        optical_blocks: Option<
+            &[prism_render_material::directional_parameters::DirectionalParameterBlock],
+        >,
+        texels: Option<&[[u8; 4]; 4]>,
+        hit_geometry: Option<hit_context_tests::GeometryProbe>,
+        scene_probe: Option<incident_lighting_tests::SceneProbe<'_>>,
     ) {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
             Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_)) => {
-                assert!(!require_hardware_gpu(), "physical GPU required for evaluator probe");
+                assert!(
+                    !require_hardware_gpu(),
+                    "physical GPU required for evaluator probe"
+                );
                 eprintln!("SKIPPED evaluator probe: no physical adapter");
                 return;
             }
-            Err(HardwareDeviceError::Device(error)) => panic!("hardware GPU device creation failed: {error}"),
+            Err(HardwareDeviceError::Device(error)) => {
+                panic!("hardware GPU device creation failed: {error}")
+            }
         };
         let device = Arc::new(device);
         let trace_device: Arc<dyn RenderDevice + Send + Sync> = device.clone();
-        let mut direct_images=crate::RenderAssets::<crate::GpuImage>::new();
-        let mut direct_heap=crate::TextureSlotHeap::new(MATERIAL_TEXTURE_HEAP_CAPACITY);
-        let bindless=device.capabilities().features.contains(rhi::Features::BINDLESS);
-        let mut probe_rows=Vec::new();
-        if let Some(texels)=texels {
-            for (i,texel) in texels.iter().enumerate() {
-                let (index,generation,sampler)=if bindless {
-                    let id=prism_asset::AssetId::<prism_image::Image>::new(prism_asset::AssetIndex::from_parts(1200+i as u32,1));
-                    let image=prism_image::Image::new(rhi::Extent3d::new_2d(1,1),rhi::TextureFormat::Rgba8Unorm,texel.to_vec()).unwrap();
-                    direct_images.insert(id,crate::GpuImage::prepare(&image,id,&*device,&queue,None).unwrap());
-                    let slot=direct_heap.acquire(id).unwrap();(slot.index,slot.generation,slot.index)
-                }else{(i as u32,1,0)};
-                probe_rows.push(prism_render_material::GpuMaterialTexture::with_virtual_texture(index,generation,if i%2==0{0}else{3},sampler,100+i as u32,1,1,1));
+        let mut direct_images = crate::RenderAssets::<crate::GpuImage>::new();
+        let mut direct_heap = crate::TextureSlotHeap::new(MATERIAL_TEXTURE_HEAP_CAPACITY);
+        let bindless = device
+            .capabilities()
+            .features
+            .contains(rhi::Features::BINDLESS);
+        let mut probe_rows = Vec::new();
+        if let Some(texels) = texels {
+            for (i, texel) in texels.iter().enumerate() {
+                let (index, generation, sampler) = if bindless {
+                    let id = prism_asset::AssetId::<prism_image::Image>::new(
+                        prism_asset::AssetIndex::from_parts(1200 + i as u32, 1),
+                    );
+                    let image = prism_image::Image::new(
+                        rhi::Extent3d::new_2d(1, 1),
+                        rhi::TextureFormat::Rgba8Unorm,
+                        texel.to_vec(),
+                    )
+                    .unwrap();
+                    direct_images.insert(
+                        id,
+                        crate::GpuImage::prepare(&image, id, &*device, &queue, None).unwrap(),
+                    );
+                    let slot = direct_heap.acquire(id).unwrap();
+                    (slot.index, slot.generation, slot.index)
+                } else {
+                    (i as u32, 1, 0)
+                };
+                probe_rows.push(
+                    prism_render_material::GpuMaterialTexture::with_virtual_texture(
+                        index,
+                        generation,
+                        if i % 2 == 0 { 0 } else { 3 },
+                        sampler,
+                        100 + i as u32,
+                        1,
+                        1,
+                        1,
+                    ),
+                );
             }
         }
         let direct_texture_owner = bindless.then(|| {
-            NativeMaterialTextureBindingOwner::build(trace_device.clone(), &queue,
-                &direct_images,&direct_heap)
-                .expect("evaluator probe needs complete empty texture heap")
+            NativeMaterialTextureBindingOwner::build(
+                trace_device.clone(),
+                &queue,
+                &direct_images,
+                &direct_heap,
+            )
+            .expect("evaluator probe needs complete empty texture heap")
         });
-        let vt_resources=texels.map(|texels| {
-            let pages=device.create_buffer(&BufferDescriptor::new(64,BufferUsages::STORAGE|BufferUsages::COPY_DST));
-            let config=device.create_buffer(&BufferDescriptor::new(32,BufferUsages::STORAGE|BufferUsages::COPY_DST));
-            queue.write_buffer(pages,0,bytemuck::cast_slice(&[100u32,0,0,0,101,0,0,1,102,0,0,2,103,0,0,3]));
-            queue.write_buffer(config,0,bytemuck::cast_slice(&[1u32,4,1,1,2,1,0,0]));
-            let atlas=device.create_texture(&rhi::TextureDescriptor {
-                label:Some("layered-hit-texture-atlas".into()),size:rhi::Extent3d::new_2d(2,2),mip_level_count:1,sample_count:1,
-                dimension:rhi::TextureDimension::D2,format:rhi::TextureFormat::Rgba8Unorm,
-                usage:rhi::TextureUsages::TEXTURE_BINDING|rhi::TextureUsages::COPY_DST,
+        let vt_resources = texels.map(|texels| {
+            let pages = device.create_buffer(&BufferDescriptor::new(
+                64,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            ));
+            let config = device.create_buffer(&BufferDescriptor::new(
+                32,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            ));
+            queue.write_buffer(
+                pages,
+                0,
+                bytemuck::cast_slice(&[100u32, 0, 0, 0, 101, 0, 0, 1, 102, 0, 0, 2, 103, 0, 0, 3]),
+            );
+            queue.write_buffer(
+                config,
+                0,
+                bytemuck::cast_slice(&[1u32, 4, 1, 1, 2, 1, 0, 0]),
+            );
+            let atlas = device.create_texture(&rhi::TextureDescriptor {
+                label: Some("layered-hit-texture-atlas".into()),
+                size: rhi::Extent3d::new_2d(2, 2),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: rhi::TextureDimension::D2,
+                format: rhi::TextureFormat::Rgba8Unorm,
+                usage: rhi::TextureUsages::TEXTURE_BINDING | rhi::TextureUsages::COPY_DST,
             });
-            let view=device.create_texture_view(atlas,&rhi::TextureViewDescriptor{dimension:rhi::TextureViewDimension::D2Array,..Default::default()});
-            let sampler=device.create_sampler(&rhi::SamplerDescriptor::default());
-            queue.write_texture(rhi::TextureWrite{texture:atlas,mip_level:0,origin:[0;3],size:rhi::Extent3d::new_2d(2,2)},
-                bytemuck::cast_slice(texels),rhi::ImageDataLayout{offset:0,bytes_per_row:Some(8),rows_per_image:Some(2)});
-            let lease=MaterialVtLeaseSnapshot::for_test(Arc::new(()),trace_device.clone(),pages,config,view,sampler,1,7);
-            (pages,config,atlas,view,sampler,lease)
+            let view = device.create_texture_view(
+                atlas,
+                &rhi::TextureViewDescriptor {
+                    dimension: rhi::TextureViewDimension::D2Array,
+                    ..Default::default()
+                },
+            );
+            let sampler = device.create_sampler(&rhi::SamplerDescriptor::default());
+            queue.write_texture(
+                rhi::TextureWrite {
+                    texture: atlas,
+                    mip_level: 0,
+                    origin: [0; 3],
+                    size: rhi::Extent3d::new_2d(2, 2),
+                },
+                bytemuck::cast_slice(texels),
+                rhi::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(8),
+                    rows_per_image: Some(2),
+                },
+            );
+            let lease = MaterialVtLeaseSnapshot::for_test(
+                Arc::new(()),
+                trace_device.clone(),
+                pages,
+                config,
+                view,
+                sampler,
+                1,
+                7,
+            );
+            (pages, config, atlas, view, sampler, lease)
         });
         let variant_count = expected.len() as u32;
         let mut materials = Vec::with_capacity(expected.len());
@@ -5624,19 +6002,27 @@ mod tests {
             header.execution_permutation_high = 0;
             packed_parameters.extend_from_slice(&packed);
             parameter_offset += packed.len() as u32;
-            if let Some(blocks)=optical_blocks {
-                let block=&blocks[index];
-                header.optical_parameter_offset=parameter_offset;
-                header.optical_parameter_size=block.layout().word_count();
-                let data=block.pack_for_owner(header.parameter_offset,header.texture_offset,header.generation,header.revision);
-                parameter_offset+=data.len() as u32;
+            if let Some(blocks) = optical_blocks {
+                let block = &blocks[index];
+                header.optical_parameter_offset = parameter_offset;
+                header.optical_parameter_size = block.layout().word_count();
+                let data = block.pack_for_owner(
+                    header.parameter_offset,
+                    header.texture_offset,
+                    header.generation,
+                    header.revision,
+                );
+                parameter_offset += data.len() as u32;
                 packed_parameters.extend(data);
             }
             headers.push(header);
             materials.push(material);
         }
         if !directional_optical && scene_probe.is_none() {
-            assert_eq!(materials[0].lobe_mask(), prism_render_material::LobeMask::KHR_REGION);
+            assert_eq!(
+                materials[0].lobe_mask(),
+                prism_render_material::LobeMask::KHR_REGION
+            );
         }
 
         let triangles: Vec<_> = (0..expected.len())
@@ -5682,12 +6068,26 @@ mod tests {
         let scene = PackedTraceScene::from(&packed);
         let rays: Vec<_> = (0..expected.len())
             .map(|index| TraceRay {
-                origin: [index as f32 * 3.0, 0.0, hit_geometry.map_or(0.0, |g| g.observer_z)],
+                origin: [
+                    index as f32 * 3.0,
+                    0.0,
+                    hit_geometry.map_or(0.0, |g| g.observer_z),
+                ],
                 t_min: 0.001,
                 direction: [0.0, 0.0, -hit_geometry.map_or(1.0, |g| g.direction_scale)],
                 t_max: 10.0,
                 direction_pdf: 1.0,
                 selection_u01: 0.5,
+                differentials: None,
+            })
+            .map(|mut ray| {
+                // These 1x1 texture fixtures are explicit point probes. They
+                // claim a known zero patch; geometry-only fixtures stay unknown.
+                if texels.is_some() {
+                    let differential=PathRayDifferential::new(ray.origin,ray.direction,[[0.0;3];2],[[0.0;3];2]).unwrap();
+                    ray.direction=differential.direction();ray.differentials=Some(differential);
+                }
+                ray
             })
             .collect();
 
@@ -5701,7 +6101,8 @@ mod tests {
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let texture_rows_buffer = device.create_buffer(&BufferDescriptor::new(
-            (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()*probe_rows.len().max(1)) as u64,
+            (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()
+                * probe_rows.len().max(1)) as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
         let plans_buffer = device.create_buffer(&BufferDescriptor::new(
@@ -5722,8 +6123,15 @@ mod tests {
             0,
             bytemuck::cast_slice(&packed_parameters),
         );
-        if probe_rows.is_empty() {queue.write_buffer(texture_rows_buffer, 0, bytemuck::bytes_of(&prism_render_material::GpuMaterialTexture::default()));}
-        else {queue.write_buffer(texture_rows_buffer,0,bytemuck::cast_slice(&probe_rows));}
+        if probe_rows.is_empty() {
+            queue.write_buffer(
+                texture_rows_buffer,
+                0,
+                bytemuck::bytes_of(&prism_render_material::GpuMaterialTexture::default()),
+            );
+        } else {
+            queue.write_buffer(texture_rows_buffer, 0, bytemuck::cast_slice(&probe_rows));
+        }
         queue.write_buffer(lobe_sample_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
 
         let mut surface_words = Vec::with_capacity(expected.len() * 20);
@@ -5779,7 +6187,7 @@ mod tests {
                 material_epoch_low: 23,
                 material_epoch_high: 0,
                 execution_table_version: 1,
-                vt_generation_low: if texels.is_some(){7}else{0},
+                vt_generation_low: if texels.is_some() { 7 } else { 0 },
                 vt_generation_high: 0,
                 material_header_count: headers.len() as u32,
                 parameter_word_count: packed_parameters.len() as u32,
@@ -5787,7 +6195,7 @@ mod tests {
                 execution_plan_count: expected.len() as u32,
                 execution_program_count: expected.len() as u32,
                 texture_slot_count: 0,
-                vt_page_table_word_count: if texels.is_some(){16}else{0},
+                vt_page_table_word_count: if texels.is_some() { 16 } else { 0 },
                 lighting_mode: 2,
                 _padding: [0; 2],
             },
@@ -5803,7 +6211,8 @@ mod tests {
             },
             material_texture_rows: TraceGraphBuffer {
                 id: texture_rows_buffer,
-                size_bytes: (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()*probe_rows.len().max(1)) as u64,
+                size_bytes: (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()
+                    * probe_rows.len().max(1)) as u64,
             },
             execution_plans: TraceGraphBuffer {
                 id: plans_buffer,
@@ -5815,21 +6224,45 @@ mod tests {
             },
             execution_plan_rows: Arc::new(
                 (0..expected.len())
-                    .map(|index| [index as u32, u32::MAX, if scene_probe.is_some_and(|probe|probe.arm==incident_lighting_tests::Arm::Lit){0}else{1}, 0, 0, 0, 0,
-                        if optical_blocks.is_some() {0} else if directional_optical { index as u32 } else { u32::MAX }])
+                    .map(|index| {
+                        [
+                            index as u32,
+                            u32::MAX,
+                            if scene_probe
+                                .is_some_and(|probe| probe.arm == incident_lighting_tests::Arm::Lit)
+                            {
+                                0
+                            } else {
+                                1
+                            },
+                            0,
+                            0,
+                            0,
+                            0,
+                            if optical_blocks.is_some() {
+                                0
+                            } else if directional_optical {
+                                index as u32
+                            } else {
+                                u32::MAX
+                            },
+                        ]
+                    })
                     .collect(),
             ),
             execution_program_rows: Arc::new(
                 (0..expected.len())
-                    .map(|_| match scene_probe.map(|probe|probe.arm) {
-                        Some(incident_lighting_tests::Arm::Lit)=>[0,0,variant_count,0,0],
-                        Some(incident_lighting_tests::Arm::Npr)=>[1,0,variant_count,0,1],
-                        _=>[3,0,variant_count,0,23],
+                    .map(|_| match scene_probe.map(|probe| probe.arm) {
+                        Some(incident_lighting_tests::Arm::Lit) => [0, 0, variant_count, 0, 0],
+                        Some(incident_lighting_tests::Arm::Npr) => [1, 0, variant_count, 0, 1],
+                        _ => [3, 0, variant_count, 0, 23],
                     })
                     .collect(),
             ),
             registered_response_wgsl: Arc::<str>::from(response_link),
-            vt: vt_resources.as_ref().map(|r|NativeGiMaterialEvaluatorVtInput::from_lease(&r.5)),
+            vt: vt_resources
+                .as_ref()
+                .map(|r| NativeGiMaterialEvaluatorVtInput::from_lease(&r.5)),
             direct_textures: None,
             lobe_sample_budget: Some(TraceGraphBuffer {
                 id: lobe_sample_budget,
@@ -5837,7 +6270,11 @@ mod tests {
             }),
         }
         .with_direct_textures(direct_texture_owner);
-        let evaluator=if let Some(probe)=scene_probe {evaluator.with_scene_lighting(probe.inputs)} else {evaluator};
+        let evaluator = if let Some(probe) = scene_probe {
+            evaluator.with_scene_lighting(probe.inputs)
+        } else {
+            evaluator
+        };
 
         let hits = device.create_buffer(&BufferDescriptor::new(
             rays.len() as u64 * HIT_WORDS as u64 * 4,
@@ -5868,10 +6305,15 @@ mod tests {
                 Some(evaluator),
             )
             .expect("OpenPBR semantic evaluator fixture is admitted");
-        if let Some((offset,value))=scene_probe.and_then(|probe|probe.corruption) {
-            let table=recorder.execution_table.unwrap();
-            let base=expected.len() as u64*(EXECUTION_PLAN_ROW_WORDS+EXECUTION_PROGRAM_ROW_WORDS) as u64;
-            queue.write_buffer(table.id,(base+u64::from(offset))*4,bytemuck::bytes_of(&value));
+        if let Some((offset, value)) = scene_probe.and_then(|probe| probe.corruption) {
+            let table = recorder.execution_table.unwrap();
+            let base = expected.len() as u64
+                * (EXECUTION_PLAN_ROW_WORDS + EXECUTION_PROGRAM_ROW_WORDS) as u64;
+            queue.write_buffer(
+                table.id,
+                (base + u64::from(offset)) * 4,
+                bytemuck::bytes_of(&value),
+            );
         }
         let evaluation_output = recorder
             .material_evaluations
@@ -5934,17 +6376,31 @@ mod tests {
             &mut graph,
             "openpbr-textures",
             texture_rows_buffer,
-            (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()*probe_rows.len().max(1)) as u64,
+            (core::mem::size_of::<prism_render_material::GpuMaterialTexture>()
+                * probe_rows.len().max(1)) as u64,
         );
-        let layer_vt_buffers=vt_resources.as_ref().map(|r|(
-            import(&mut graph,"layer-vt-pages",r.0,64),
-            import(&mut graph,"layer-vt-config",r.1,32),
-        ));
-        let layer_atlas=vt_resources.as_ref().map(|r|graph.import_texture(
-            "layer-vt-atlas",prism_render_graph::TextureDesc::color(rhi::TextureFormat::Rgba8Unorm)
-                .with_size(prism_render_graph::SizeClass::absolute_2d(2,2)).with_usage(rhi::TextureUsages::TEXTURE_BINDING),
-            prism_render_graph::ImportedTexture{texture:r.2,default_view:r.3,entry_state:rhi::TextureState::initial(),exit_state:rhi::TextureState::initial(),mip_levels:1,array_layers:1},
-        ));
+        let layer_vt_buffers = vt_resources.as_ref().map(|r| {
+            (
+                import(&mut graph, "layer-vt-pages", r.0, 64),
+                import(&mut graph, "layer-vt-config", r.1, 32),
+            )
+        });
+        let layer_atlas = vt_resources.as_ref().map(|r| {
+            graph.import_texture(
+                "layer-vt-atlas",
+                prism_render_graph::TextureDesc::color(rhi::TextureFormat::Rgba8Unorm)
+                    .with_size(prism_render_graph::SizeClass::absolute_2d(2, 2))
+                    .with_usage(rhi::TextureUsages::TEXTURE_BINDING),
+                prism_render_graph::ImportedTexture {
+                    texture: r.2,
+                    default_view: r.3,
+                    entry_state: rhi::TextureState::initial(),
+                    exit_state: rhi::TextureState::initial(),
+                    mip_levels: 1,
+                    array_layers: 1,
+                },
+            )
+        });
         let execution_table = recorder.execution_table.expect("semantic execution table");
         let execution_table_buffer = import(
             &mut graph,
@@ -6035,8 +6491,13 @@ mod tests {
                     builder.read_storage_buffer(header_buffer);
                     builder.read_storage_buffer(parameter_buffer);
                     builder.read_storage_buffer(texture_buffer);
-                    if let Some((pages,config))=layer_vt_buffers {builder.read_storage_buffer(pages);builder.read_storage_buffer(config);}
-                    if let Some(atlas)=layer_atlas {builder.read_texture(atlas);}
+                    if let Some((pages, config)) = layer_vt_buffers {
+                        builder.read_storage_buffer(pages);
+                        builder.read_storage_buffer(config);
+                    }
+                    if let Some(atlas) = layer_atlas {
+                        builder.read_texture(atlas);
+                    }
                     evaluated_output_for_setup
                         .set(Some(builder.write_storage_buffer(evaluation_buffer)));
                     move |context| evaluator_recorder.record_evaluator_graph(context)
@@ -6075,7 +6536,9 @@ mod tests {
         let results = bytemuck::cast_slice::<u8, NativeGiMaterialEvaluationRecord>(&bytes);
         assert_eq!(results.len(), expected.len());
         if hit_geometry.is_some() {
-            let hit_bytes = queue.read_buffer(hits, (rays.len() * HIT_WORDS * 4) as u64).unwrap();
+            let hit_bytes = queue
+                .read_buffer(hits, (rays.len() * HIT_WORDS * 4) as u64)
+                .unwrap();
             let hit_words: &[u32] = bytemuck::cast_slice(&hit_bytes);
             let reference = trace_reference(&scene, &rays).unwrap();
             for (index, hit) in reference.iter().enumerate() {
@@ -6085,24 +6548,31 @@ mod tests {
                 for (offset, expected) in [(30, hit.position), (33, hit.geometry_normal)] {
                     for (axis, expected) in expected.into_iter().enumerate() {
                         let actual = f32::from_bits(hit_words[base + offset + axis]);
-                        assert!((actual - expected).abs() < 1.0e-5, "geometry probe {index}/{offset}/{axis}: {actual} != {expected}");
+                        assert!(
+                            (actual - expected).abs() < 1.0e-5,
+                            "geometry probe {index}/{offset}/{axis}: {actual} != {expected}"
+                        );
                     }
                 }
             }
         }
         for (index, (result, expected)) in results.iter().zip(expected.iter()).enumerate() {
-            if scene_probe.is_some_and(|probe|probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.reject)) {
-                assert_eq!(result.valid,0,"corrupt incident publication must not evaluate");
-                assert_eq!(result.response_rgb,[0.0;3]);
+            if scene_probe.is_some_and(|probe| {
+                probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.reject)
+            }) {
+                assert_eq!(
+                    result.valid, 0,
+                    "corrupt incident publication must not evaluate"
+                );
+                assert_eq!(result.response_rgb, [0.0; 3]);
                 continue;
             }
-            result
-                .validate()
-                .unwrap_or_else(|error| panic!("GPU semantic variant {index} must be valid: {error:?}, {result:?}"));
+            result.validate().unwrap_or_else(|error| {
+                panic!("GPU semantic variant {index} must be valid: {error:?}, {result:?}")
+            });
             assert_eq!(result.material_index, index as u32);
             assert_eq!(result.execution_permutation_low, index as u32);
-            for (actual, expected) in result.response_rgb.into_iter().zip(expected)
-            {
+            for (actual, expected) in result.response_rgb.into_iter().zip(expected) {
                 assert!(
                     (actual - expected).abs() < 2.0e-3,
                     "variant {index}: {actual} != {expected}"
@@ -6118,14 +6588,18 @@ mod tests {
         let candidates = bytemuck::cast_slice::<u8, LightingGiCandidateInput>(&candidate_bytes);
         assert_eq!(candidates.len(), expected.len());
         for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
-            if scene_probe.is_some_and(|probe|probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.reject)) {
-                assert_eq!(candidate.visibility,-1.0,"invalid incident snapshot must reject its candidate");
-                assert_eq!(candidate.radiance,[0.0;3]);
+            if scene_probe.is_some_and(|probe| {
+                probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.reject)
+            }) {
+                assert_eq!(
+                    candidate.visibility, -1.0,
+                    "invalid incident snapshot must reject its candidate"
+                );
+                assert_eq!(candidate.radiance, [0.0; 3]);
                 continue;
             }
             assert_eq!(candidate.visibility, 1.0, "candidate {index} must be valid");
-            for (actual, expected) in candidate.radiance.into_iter().zip(expected)
-            {
+            for (actual, expected) in candidate.radiance.into_iter().zip(expected) {
                 assert!(
                     (actual - expected).abs() < 2.0e-3,
                     "candidate {index}: {actual} != {expected}"
@@ -6149,9 +6623,13 @@ mod tests {
         ] {
             device.destroy_buffer(buffer);
         }
-        if let Some((pages,config,atlas,view,sampler,lease))=vt_resources {
-            drop(lease);device.destroy_buffer(pages);device.destroy_buffer(config);
-            device.destroy_texture_view(view);device.destroy_texture(atlas);device.destroy_sampler(sampler);
+        if let Some((pages, config, atlas, view, sampler, lease)) = vt_resources {
+            drop(lease);
+            device.destroy_buffer(pages);
+            device.destroy_buffer(config);
+            device.destroy_texture_view(view);
+            device.destroy_texture(atlas);
+            device.destroy_sampler(sampler);
         }
     }
 
@@ -6161,7 +6639,7 @@ mod tests {
         let mut trace = LightingTraceGpu::new(device.clone());
         let (scene, ray, _) = candidate_fixture();
         // Distinct, padded ranges expose swapped resources and size indices.
-        let sizes = [160, 144, 176, 192, 208];
+        let sizes = [192, 144, 176, 224, 208];
         let buffers = sizes.map(|size| {
             device.create_buffer(&BufferDescriptor::new(
                 size,
@@ -6273,6 +6751,7 @@ mod tests {
             t_max: 10.0,
             direction_pdf: 0.25,
             selection_u01: 0.5,
+            differentials: None,
         };
         let hit = TraceHit {
             hit: true,
@@ -6289,6 +6768,7 @@ mod tests {
             shading_normal: [0.0, 0.0, 1.0],
             position: [0.0, 0.0, -1.0],
             geometry_normal: [0.0, 0.0, 1.0],
+            uv_differentials: None,
             tangent: [1.0, 0.0, 0.0, 1.0],
             t: 1.0,
             u: 0.25,
@@ -6516,6 +6996,7 @@ mod tests {
                 t_max: 10.0,
                 direction_pdf: 1.0 / core::f32::consts::PI,
                 selection_u01: 0.5,
+                differentials: None,
             })
             .collect();
         (packed_scene_with_attributes(&packed), rays)
@@ -7008,6 +7489,7 @@ mod tests {
                 t_max: 10.0,
                 direction_pdf: 1.0 / core::f32::consts::PI,
                 selection_u01: selection_hash(frame_index, stable_id, 0),
+                differentials: None,
             },
             TraceRay {
                 origin: [10.0, 0.0, 0.0],
@@ -7016,6 +7498,7 @@ mod tests {
                 t_max: 10.0,
                 direction_pdf: 1.0 / core::f32::consts::PI,
                 selection_u01: selection_hash(frame_index, stable_id, 1),
+                differentials: None,
             },
         ];
         let surfaces = [LightingSurfaceInput {
@@ -7399,7 +7882,11 @@ mod tests {
             }
             assert_eq!(words[b + 5], hit.triangle_index, "ray {i} triangle index");
             if !hit.hit {
-                assert_eq!(&words[b + 30..b + HIT_WORDS], &[0; 6], "ray {i} miss geometry must clear");
+                assert_eq!(
+                    &words[b + 30..b + HIT_WORDS],
+                    &[0; HIT_WORDS - 30],
+                    "ray {i} miss geometry must clear"
+                );
                 continue;
             }
             assert_eq!(words[b + 6], hit.instance_id, "ray {i} instance identity");
@@ -7454,7 +7941,8 @@ mod tests {
                 for (offset, expected_value) in expected.into_iter().enumerate() {
                     assert!(
                         (f32::from_bits(words[b + start + offset]) - expected_value).abs() < 1e-5,
-                        "ray {i} geometry word {}", start + offset
+                        "ray {i} geometry word {}",
+                        start + offset
                     );
                 }
             }

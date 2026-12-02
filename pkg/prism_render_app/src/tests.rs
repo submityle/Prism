@@ -5663,6 +5663,7 @@ fn frame_graph_records_optional_trace_between_scene_and_gi() {
         t_max: 10.0,
         direction_pdf: 1.0 / core::f32::consts::PI,
         selection_u01: 0.5,
+        differentials: None,
     }];
     let output = runtime.device().create_buffer(&BufferDescriptor::new(
         crate::lighting_trace_gpu::HOST_TRACE_OUTPUT_BYTES,
@@ -5879,6 +5880,7 @@ fn physical_gpu_offscreen_host_graph_traces_builds_gi_and_composites() {
         t_max: trace_scene.ray_tmax,
         direction_pdf: 1.0 / core::f32::consts::PI,
         selection_u01: 0.5,
+        differentials: None,
     }];
     let mut extracted = ExtractedLightingInputs::default();
     extracted.surfaces = vec![surface];

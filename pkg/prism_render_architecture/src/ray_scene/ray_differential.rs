@@ -38,6 +38,9 @@ pub enum RayDifferentialError {
     CriticalRefraction,
     /// Face-forwarding a tangent shading normal has no unique transmitted side.
     AmbiguousRefractionSide,
+    /// A producer claiming a unit ray supplied a non-unit direction or a
+    /// direction derivative outside its sphere's tangent plane.
+    InconsistentUnitRay,
 }
 
 /// A unit ray with origin and direction derivatives in two sample axes.
@@ -68,6 +71,41 @@ pub struct SurfaceRayDifferential {
 }
 
 impl PathRayDifferential {
+    /// Retains a producer's already normalized ray bit for bit, including its
+    /// differentiated normalization. This rejects inconsistent unit/tangent
+    /// data instead of normalizing a ray a second time and shifting its base.
+    pub fn from_unit_ray(
+        origin: [f32; 3],
+        direction: [f32; 3],
+        origin_derivatives: [[f32; 3]; 2],
+        direction_derivatives: [[f32; 3]; 2],
+    ) -> Result<Self, RayDifferentialError> {
+        for value in [origin, direction]
+            .into_iter()
+            .chain(origin_derivatives)
+            .chain(direction_derivatives)
+        {
+            if value.iter().any(|v| !v.is_finite()) {
+                return Err(RayDifferentialError::NonFiniteInput);
+            }
+        }
+        if (dot(direction, direction) - 1.0).abs() > 64.0 * f32::EPSILON {
+            return Err(RayDifferentialError::InconsistentUnitRay);
+        }
+        for derivative in direction_derivatives {
+            let scale = max_abs(derivative);
+            if scale != 0.0 && dot(direction, div(derivative, scale)).abs() > 64.0 * f32::EPSILON {
+                return Err(RayDifferentialError::InconsistentUnitRay);
+            }
+        }
+        Ok(Self {
+            origin,
+            direction,
+            origin_derivatives,
+            direction_derivatives,
+        })
+    }
+
     /// Validates all inputs, normalizes the direction and differentiates that
     /// normalization. Distances used subsequently are therefore world lengths.
     pub fn new(

@@ -137,7 +137,7 @@ pub(super) fn packed_trace_shader_source() -> String {
             },
         );
     }
-    let dispatch = "let ri=gid.x;if(ri>=arrayLength(&rays)/12u){return;}";
+    let dispatch = "let ri=gid.x;if(ri>=arrayLength(&rays)/28u){return;}";
     assert!(source.contains(dispatch));
     source = source.replace(
         dispatch,

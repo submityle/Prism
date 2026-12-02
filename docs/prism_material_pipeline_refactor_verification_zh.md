@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-03（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36–§8.41 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.41。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-03（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态见 §8.36–§8.49，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.49。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -2787,6 +2787,49 @@ Native GI 或独立PT整图。矩阵包括已知零微分、非单位输入方�
 处理ray/hit带宽、寄存器压力、真实footprint来源、normal-map/粗糙采样函数的微分、帧飞行
 owner及性能预算，不能用理想镜面组件推导这些已完成。GI续追踪、透明/阴影/介质、完整
 层间传输、作者工具、第二backend/adapter与完整L0–L3仍开放。
+
+## 8.48 2026-12-03 Native GI 足印生产接线、ABI4与真实mip
+
+设计§17.7.29及 `prism_material_ray_differential_implementation_zh.md`。显式receiver导数
+进入host cosine raygen、28-word ray、真实packed/split trace、44-word hit与evaluator
+ABI4；candidate按原ray/triangle重算校验足印。base/layer/Registered及texture/region mask
+共用strict gradient sampler。known-zero与unknown不同，后者实际纹理读取明确invalid。
+
+独立target `/private/tmp/prism-gi-footprint-target.BF81zZVF`，offline、jobs2、incremental0、
+dev/test debug0；app test opt-level1/codegen-units1。物理GPU为Apple M2/Metal、
+`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`，单测试线程。执行期间HEAD为`4a08e1cd99`，
+包含并行coverage及其他共享树改动，不作为干净HEAD或全workspace签发。
+
+| 范围 | 实际结果 |
+|---|---|
+| architecture `lighting::raygen` | **13 passed / 0 failed**，含独立f64重追踪、normalization、seam和batch rollback |
+| architecture `--test ray_differential` | **23 passed / 0 failed**，新增unit producer base/tangent契约 |
+| architecture `ray_scene::native_material_evaluator` | **6 passed / 0 failed** |
+| material `--all-targets` | **1107 passed / 0 failed**，unit1013加integration94；含并行coverage增量 |
+| app `lighting_trace_gpu`完整筛选，严格Metal | **87 passed / 0 failed / 0 ignored**；CPU/Null/硬件混合 |
+| 完整`native_nonempty_lifecycle_acceptance`，严格Metal | **25 passed / 0 failed / 0 ignored / 0 filtered out**；含4项既有CPU oracle |
+
+新增GPU证据包含host真实raygen→trace读回、131条ray跨工作组、packed/split两种实际绑定、
+大→小→大批次、真实反射后的第二次trace及非法flag/reserved/nonfinite/非切向导数拒绝。
+expected UV来自独立f64 affine solve，未seed hit或脚本化结果。host稳定帧scratch/GPU
+capacity及scene upload计数保持。真实材质采样用mip0红/mip2蓝：相同命中、已知point读取
+红色，真实非零UV导数读取蓝色，unknown输出invalid；不是只读取footprint uniform。
+
+首轮 `trace-initial-metal.log` 为 **81 passed / 4 failed**：旧160B输出夹具不足44-word
+新stride、miss尾部旧断言只覆盖6 words，以及新斜面/垂直面夹具暴露的切线问题。为垂直
+面提供合法world tangent，GPU trace/candidate按实际CPU `interpolate` 契约执行切平面投影；
+没有放宽独立数值门限。随后87/0；最终再加有限非切向/非单位GPU packet拒绝，重编完整
+组仍87/0。初次编译缺少尚在并行撰写的test文件、helper trait对象不满足Sized，以及新
+host容量tuple推断失败均保留在build日志，不改写成成功。
+
+日志 `/private/tmp/prism-gi-footprint-evidence.LljKCxgr`：`app-build-final.log`、
+`trace-final-metadata-metal.log`、`native-complete-metal.log`、`raygen-cpu.log`、
+`ray-differential-cpu.log`、`evaluator-abi-cpu.log`、`material-all.log`；初轮失败和中间
+`trace-final-metal.log`继续保留。独立target归档后清理，见`target-clean.log`。
+
+无新MRT/binding/pass；已知足印增加实际ray/hit字节和candidate投影成本，未签发GPU
+帧时间或P50/P95/P99预算。自动receiver提取、GI page feedback、完整normal-map/粗糙/
+介质事件传播、immutable submission owner、空洞续追踪及完整L0–L3仍开放。
 
 ## 8.49 2026-12-03 独立光学 coverage、成对源码与硬件查询
 

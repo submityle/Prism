@@ -45,8 +45,11 @@ GI 分层 fixture **7/7**，仍维持 response 0.003/HDR 0.004 门限。完整 s
 生产装配已消费场景解析灯，旧“单位探针”记录不代表当前模式。Native composite、Registered
 及 optical layer 共用真实 UV Jacobian 的方向性采样，颜色双线性/mip/tap 混合在 linear-light
 RGB 中进行。cap1 与 cap2–16 的设计、实际主帧及组件证据见 §17.7.23 / 核验 §8.42。
-这不关闭 GI 空洞后续追踪、ray footprint、area/IBL、透明/阴影/介质、完整响应/层栈组合、
-独立 PT 整图、作者工具、跨设备和性能预算。
+后续已将显式receiver足印接到GI host cosine raygen、真实trace与严格gradient sampler；
+base、逐层和texture/region mask共用同一hit的UV Jacobian，unknown纹理输入明确拒绝。
+实际mip0红/mip2蓝及主帧回归见材质核验§8.48。自动receiver足印、GI空洞后续追踪、
+完整多事件足印、area/IBL、透明/阴影/介质、完整响应/层栈组合、
+独立 PT 整图、作者工具、跨设备和性能预算仍开放。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

@@ -12,6 +12,47 @@ use prism_render_architecture::ray_scene::ray_differential::{
 
 type V3 = [f64; 3];
 
+#[test]
+fn checked_unit_producer_retains_base_and_rejects_inconsistent_tangent_data() {
+    let ray = PathRayDifferential::new(
+        [0.1, -0.2, 3.0],
+        [0.3, 0.4, -1.0],
+        [[0.0; 3]; 2],
+        [[0.1, -0.2, 0.3], [-0.1, 0.4, 0.2]],
+    )
+    .unwrap();
+    let retained = PathRayDifferential::from_unit_ray(
+        ray.origin(),
+        ray.direction(),
+        ray.origin_derivatives(),
+        ray.direction_derivatives(),
+    )
+    .unwrap();
+    assert_eq!(retained, ray);
+    assert_eq!(
+        PathRayDifferential::from_unit_ray([0.0; 3], [0.0, 0.0, 2.0], [[0.0; 3]; 2], [[0.0; 3]; 2]),
+        Err(Error::InconsistentUnitRay)
+    );
+    assert_eq!(
+        PathRayDifferential::from_unit_ray(
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [[0.0; 3]; 2],
+            [[0.0, 0.0, 0.1], [0.0; 3]]
+        ),
+        Err(Error::InconsistentUnitRay)
+    );
+    assert_eq!(
+        PathRayDifferential::from_unit_ray(
+            [f32::NAN, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [[0.0; 3]; 2],
+            [[0.0; 3]; 2]
+        ),
+        Err(Error::NonFiniteInput)
+    );
+}
+
 const ZERO: [[f32; 3]; 2] = [[0.0; 3]; 2];
 const FLAT_UV: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
 const FLAT_NORMAL: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];

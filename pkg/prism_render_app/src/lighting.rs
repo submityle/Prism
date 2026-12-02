@@ -604,6 +604,10 @@ pub struct LightingTraceSceneInput {
     pub bvh: Arc<GpuBvhBuffers>,
     /// Stable identities for the current lighting surfaces, in matching order.
     pub surface_ids: Vec<u64>,
+    /// Position/normal derivatives in each receiver's continuous sample axes.
+    /// Every receiver has an explicit known or unknown footprint in matching
+    /// stable-ID order. Extraction retains this immutable publication.
+    pub surface_differentials: Arc<[Option<prism_render_architecture::lighting::raygen::SurfaceRayGenDifferential>]>,
     /// Deterministic cosine rays generated for each surface each frame.
     pub rays_per_surface: u32,
     /// Positive minimum trace distance used for self-intersection rejection.
@@ -635,6 +639,29 @@ struct PackedRadianceCache {
 }
 
 impl LightingTraceSceneInput {
+    /// Pairs known/unknown receiver derivatives with the exact surface-ID
+    /// ordering. Invalid values fail before this immutable publication replaces
+    /// the caller's current input; no ray batch or upload is produced here.
+    pub fn with_surface_differentials(
+        mut self,
+        differentials: Arc<[Option<prism_render_architecture::lighting::raygen::SurfaceRayGenDifferential>]>,
+    ) -> Result<Self, crate::lighting_trace_gpu::TracePreparationError> {
+        use crate::lighting_trace_gpu::TracePreparationError;
+        if differentials.len() != self.surface_ids.len() {
+            return Err(TracePreparationError::SurfaceDifferentialCountMismatch {
+                surfaces: self.surface_ids.len(), differentials: differentials.len(),
+            });
+        }
+        if differentials.iter().flatten().any(|d| d.position_derivatives.iter()
+            .chain(d.normal_derivatives.iter()).flatten().any(|v| !v.is_finite())) {
+            return Err(TracePreparationError::RayGeneration(
+                prism_render_architecture::lighting::raygen::RayGenError::NonFiniteDifferential,
+            ));
+        }
+        self.surface_differentials = differentials;
+        Ok(self)
+    }
+
     /// Creates an immutable trace snapshot and its revision-scoped upload cache.
     #[must_use]
     pub fn new(
@@ -648,6 +675,7 @@ impl LightingTraceSceneInput {
     ) -> Self {
         Self {
             bvh,
+            surface_differentials: vec![None; surface_ids.len()].into(),
             surface_ids,
             rays_per_surface,
             ray_epsilon,
@@ -1034,6 +1062,7 @@ impl ExtractedLightingInputs {
         }
         if let Some(trace) = self.trace_scene.as_ref() {
             if trace.surface_ids.len() != self.surfaces.len()
+                || trace.surface_differentials.len() != self.surfaces.len()
                 || trace.rays_per_surface == 0
                 || trace.rays_per_surface as usize > GI_CANDIDATES_PER_SURFACE
                 || !trace.ray_epsilon.is_finite()
@@ -1059,7 +1088,7 @@ impl ExtractedLightingInputs {
             if [
                 node_bytes,
                 triangle_bytes,
-                ray_count * 48,
+                ray_count * (crate::lighting_trace_gpu::RAY_WORDS * 4) as u64,
                 crate::lighting_trace_gpu::HOST_TRACE_OUTPUT_BYTES,
                 TRACE_RADIANCE_BYTES,
             ]
@@ -2037,6 +2066,7 @@ mod radiance_tests {
                 t_max: 10.0,
                 direction_pdf: 0.25,
                 selection_u01: 0.25,
+                differentials: None,
             },
             crate::lighting_trace_gpu::TraceRay {
                 origin: [1.5, 0.0, 0.0],
@@ -2045,6 +2075,7 @@ mod radiance_tests {
                 t_max: 10.0,
                 direction_pdf: 0.25,
                 selection_u01: 0.75,
+                differentials: None,
             },
         ];
         let hits = crate::lighting_trace_gpu::trace_reference(&scene, &rays).unwrap();

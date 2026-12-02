@@ -14,7 +14,8 @@ import prism_render_material::shaders::material_sample::{
     fold_material_texel,
     material_texture_record_is_valid,
     material_texture_generation_table_matches,
-    sample_texture_slot,
+    sample_layer_texture_grad,
+    material_vt_config,
     sampled_material_defaults,
     material_folded_parameters,
     material_layer_tangent,
@@ -30,16 +31,15 @@ import prism_render_app::shaders::brdf::{
 import prism_render_app::shaders::lighting::StylizedParams;
 import prism_render_material::shaders::material_coverage::prism_material_coverage;
 import prism_render_material::shaders::material_virtual_texture::{
-    MaterialVirtualTextureConfig,
     material_vt_geometry_is_valid,
-    material_vt_sample_texture,
     material_sampler_is_valid,
 };
+import prism_render_material::shaders::material_texture_footprint::prism_texture_footprint_length;
 
 const INVALID: u32 = 0xffffffffu;
-const HIT_WORDS: u32 = 36u;
+const HIT_WORDS: u32 = 44u;
 const HIT_ATTRIBUTE_WORDS: u32 = 40u;
-const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 3u;
+const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 4u;
 const RESPONSE_PROGRAM_KIND_UNLIT: u32 = 2u;
 const RESPONSE_PROGRAM_KIND_NPR: u32 = 1u;
 const RESPONSE_PROGRAM_KIND_LIT: u32 = 0u;
@@ -354,11 +354,79 @@ fn prism_native_registered_evaluate(
 // keeps the evaluator below Metal's combined storage-buffer stage limit while
 // preserving both validated tables as real GPU data.
 @group(2) @binding(0) var<storage, read> execution_table: array<u32>;
-// Binding 5 is owned by the imported VT resolver. Its runtime array is
-// clipped against the published entry_count inside material_vt_exact_slot.
-@if(!MATERIAL_BINDLESS) @group(1) @binding(6) var<storage, read> material_vt_config: MaterialVirtualTextureConfig;
-@if(!MATERIAL_BINDLESS) @group(1) @binding(7) var material_vt_atlas: texture_2d_array<f32>;
-@if(!MATERIAL_BINDLESS) @group(1) @binding(8) var material_vt_sampler: sampler;
+// The shared strict sampler owns the existing material bindings 5..8, including
+// the runtime page table clipped against its published entry_count.
+
+// Invocation-local data only: linked layer calls receive the same hit gradients
+// through RegisteredGeometry, never through mutable module state.
+struct Footprint {
+    valid: bool,
+    known: u32,
+    gradients: vec4<f32>,
+    scalar: f32,
+    area: f32,
+}
+
+fn native_footprint(gradients: vec4<f32>, area: f32, known: u32) -> Footprint {
+    var out: Footprint;
+    if known > 1u { return out; }
+    if known == 0u {
+        // Unknown is canonical positive zero, not a known LOD0 footprint.
+        if any(bitcast<vec4<u32>>(gradients) != vec4<u32>(0u))
+            || bitcast<u32>(area) != 0u { return out; }
+        out.valid = true;
+        return out;
+    }
+    if any((bitcast<vec4<u32>>(gradients) & vec4<u32>(0x7f800000u)) == vec4<u32>(0x7f800000u))
+        || !finite(area) || area < 0.0 { return out; }
+    // Reject overflowing products as well as an overflowing determinant. A
+    // cancellation of unrepresentable intermediates cannot validate the hit.
+    let positive = gradients.x * gradients.w;
+    let negative = gradients.y * gradients.z;
+    if !finite(positive) || !finite(negative) { return out; }
+    let determinant = positive - negative;
+    if !finite(determinant) { return out; }
+    let expected_area = abs(determinant);
+    // Relative tolerance only; zero area and rank-deficient gradients are
+    // legal, but a fabricated positive area must not pass an absolute floor.
+    if abs(area - expected_area) > 1.0e-4 * max(area, expected_area) { return out; }
+    let dx_length = prism_texture_footprint_length(gradients.xy);
+    let dy_length = prism_texture_footprint_length(gradients.zw);
+    if !finite(dx_length) || !finite(dy_length)
+        || dx_length < 0.0 || dy_length < 0.0 { return out; }
+    out.gradients = gradients;
+    out.scalar = max(dx_length, dy_length);
+    out.area = area;
+    out.known = 1u;
+    out.valid = true;
+    return out;
+}
+
+fn native_hit_footprint(hit_base: u32) -> Footprint {
+    var invalid: Footprint;
+    let words = arrayLength(&trace_hits);
+    if hit_base > words || HIT_WORDS > words - hit_base { return invalid; }
+    if trace_hits[hit_base + 42u] != 0u || trace_hits[hit_base + 43u] != 0u { return invalid; }
+    return native_footprint(
+        vec4<f32>(
+            bitcast<f32>(trace_hits[hit_base + 36u]),
+            bitcast<f32>(trace_hits[hit_base + 37u]),
+            bitcast<f32>(trace_hits[hit_base + 38u]),
+            bitcast<f32>(trace_hits[hit_base + 39u]),
+        ),
+        bitcast<f32>(trace_hits[hit_base + 40u]), trace_hits[hit_base + 41u],
+    );
+}
+
+fn native_geometry_footprint(geometry: RegisteredGeometry) -> Footprint {
+    let g = geometry.uv_gradients;
+    var out = native_footprint(g, abs(g.x * g.w - g.y * g.z), geometry.gradients_valid);
+    if geometry.footprint_valid != out.known
+        || !finite(geometry.uv_footprint) || geometry.uv_footprint != out.scalar {
+        out.valid = false;
+    }
+    return out;
+}
 
 fn invalid_evaluation() -> NativeGiMaterialEvaluationRecord {
     return NativeGiMaterialEvaluationRecord(
@@ -436,24 +504,26 @@ fn invalid_native_response() -> NativeResponse {
     );
 }
 
-@if(!MATERIAL_BINDLESS) fn sample_vt_row(row: PrismMaterialTexture, uv: vec2<f32>) -> TextureSample {
+@if(!MATERIAL_BINDLESS) fn sample_vt_row(row: PrismMaterialTexture, uv: vec2<f32>, footprint: Footprint) -> TextureSample {
     var out: TextureSample;
     out.valid = false;
     out.value = vec4<f32>(0.0);
-    if row.generation == 0u
+    let vt_config = material_vt_config();
+    if !footprint.valid || footprint.known != 1u || !native_texture_row_binding_is_valid(row)
         || evaluator_config.vt_page_table_word_count == 0u
-        || evaluator_config.vt_page_table_word_count > material_vt_config.entry_count * 4u
+        || vt_config.entry_count > 0x3fffffffu
+        || evaluator_config.vt_page_table_word_count > vt_config.entry_count * 4u
         || !(evaluator_config.vt_generation_low != 0u
             || evaluator_config.vt_generation_high != 0u)
-        || material_vt_config.enabled == 0u
-        || !material_vt_geometry_is_valid(material_vt_config)
+        || vt_config.enabled == 0u
+        || !material_vt_geometry_is_valid(vt_config)
         || row.virtual_texture_width == 0u
         || row.virtual_texture_height == 0u
-        || row.virtual_texture_page_size != material_vt_config.page_size {
+        || row.virtual_texture_page_size != vt_config.page_size {
         return out;
     }
 
-    let sampled = material_vt_sample_texture(material_vt_atlas, material_vt_sampler, material_vt_config, row, uv, 0.0);
+    let sampled = sample_layer_texture_grad(row, uv, footprint.scalar, footprint.gradients);
     if !sampled.valid { return out; }
     out.value = sampled.value;
     out.valid = finite(out.value.x)
@@ -463,22 +533,20 @@ fn invalid_native_response() -> NativeResponse {
     return out;
 }
 
-@if(!MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>) -> TextureSample {
-    return sample_vt_row(row, uv);
+@if(!MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>, footprint: Footprint) -> TextureSample {
+    return sample_vt_row(row, uv, footprint);
 }
 
-@if(MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>) -> TextureSample {
+@if(MATERIAL_BINDLESS) fn sample_texture_row(row: PrismMaterialTexture, uv: vec2<f32>, footprint: Footprint) -> TextureSample {
     var out: TextureSample;
-    out.valid = native_texture_row_binding_is_valid(row);
+    out.valid = footprint.valid && footprint.known == 1u && native_texture_row_binding_is_valid(row);
     out.value = vec4<f32>(0.0);
     if (!out.valid) { return out; }
-    // In the bindless specialization the image heap is authoritative even
-    // when the row also carries portable/VT metadata. The same row is a
-    // direct heap row on this path; rejecting the marker would make a
-    // published row backend-dependent. Generation validation above still
-    // prevents a recycled texture or sampler slot from being sampled.
-    out.value = sample_texture_slot(row, uv, 0.0);
-    out.valid = finite(out.value.x)
+    // Portable/VT metadata never bypasses heap generation validation on the
+    // bindless path. The shared strict sampler selects the VT/direct route.
+    let sampled = sample_layer_texture_grad(row, uv, footprint.scalar, footprint.gradients);
+    out.value = sampled.value;
+    out.valid = sampled.valid && finite(out.value.x)
         && finite(out.value.y)
         && finite(out.value.z)
         && finite(out.value.w);
@@ -678,6 +746,7 @@ fn native_registered_surface(
     surface: PrismSurfaceParameters,
     sampled: SampledMaterial,
     frame: ShadingFrame,
+    footprint_area: f32,
 ) -> RegisteredSurface {
     return RegisteredSurface(
         surface.base_color.xyz, surface.base_weight, surface.base_diffuse_roughness,
@@ -701,7 +770,7 @@ fn native_registered_surface(
         surface.anisotropy_rotation, sampled.offline_normal_variance, surface.thin_film_weight,
         surface.thin_film_thickness * 1000.0, surface.thin_film_ior, surface.glint_weight,
         surface.glint_roughness, surface.glint_density, surface.glint_bin_half_width,
-        -1.0, vec2<f32>(0.0), 0.0,
+        -1.0, vec2<f32>(0.0), footprint_area,
     );
 }
 
@@ -765,13 +834,15 @@ fn prism_layer_decode_surface(words: array<u32, PRISM_SURFACE_MAX_WORDS>, mask: 
 }
 fn prism_layer_surface(parameters: PrismSurfaceParameters, frame: RegisteredFrame) -> RegisteredSurface {
     let f=ShadingFrame(frame.normal,frame.view,frame.tangent,frame.bitangent);
-    return native_registered_surface(parameters,sampled_material_defaults(parameters),f);
+    return native_registered_surface(parameters,sampled_material_defaults(parameters),f,0.0);
 }
 fn prism_layer_registered_parameters(parameters: PrismSurfaceParameters) -> RegisteredParameters {
     return native_registered_parameters(parameters);
 }
 fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,geometry:RegisteredGeometry,custom:RegisteredCustomData,start:u32,count:u32) -> RegisteredLayerSample {
     var out:RegisteredLayerSample;
+    let footprint=native_geometry_footprint(geometry);
+    if !footprint.valid {return out;}
     let total=prism_layer_parameter_word(custom,9u);
     let length=arrayLength(&material_texture_rows);
     if count>32u || start>total || count>total-start || custom.header.texture_offset>length || total>length-custom.header.texture_offset {return out;}
@@ -779,9 +850,7 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,ge
     for(var i=0u;i<count;i+=1u) {
         let row=material_texture_rows[custom.header.texture_offset+start+i];
         if !native_texture_row_binding_is_valid(row) || !native_texture_semantic_is_supported(row.semantic) {return out;}
-        // The current hit ABI has no ray differential: this is the existing
-        // explicit LOD0 GI approximation, not a fabricated known footprint.
-        let texel=sample_texture_row(row,geometry.uv);
+        let texel=sample_texture_row(row,geometry.uv,footprint);
         if !texel.valid {return out;}
         sampled=fold_material_texel(row,texel.value,parameters.normal_scale,sampled);
     }
@@ -792,7 +861,7 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,ge
     let t=material_layer_tangent(n,frame.tangent);
     let f=RegisteredFrame(n,frame.view,t,native_normalize_or(cross(n,t),frame.bitangent));
     let sampled_frame=ShadingFrame(n,frame.view,t,f.bitangent);
-    out.sample=native_registered_surface(folded,sampled,sampled_frame);
+    out.sample=native_registered_surface(folded,sampled,sampled_frame,footprint.area);
     if sampled.has_clearcoat_normal {out.sample.coat_normal=native_apply_tangent_normal(sampled.clearcoat_normal_tangent,base,base.normal);}
     out.frame=f;out.coverage=folded.geometry_opacity*sampled.base_alpha;
     out.parameters=native_registered_parameters(folded);
@@ -825,7 +894,7 @@ fn native_registered_response(
     let custom = RegisteredCustomData(native_registered_header(header), permutation_low, permutation_high);
     let response = prism_native_registered_evaluate(
         RegisteredSurfaceData(
-            native_registered_surface(folded, sampled, frame_input), frame, geometry,
+            native_registered_surface(folded, sampled, frame_input, native_geometry_footprint(geometry).area), frame, geometry,
             native_registered_parameters(folded),
         ),
         lighting, view, custom, program_id, permutation_low, permutation_high,
@@ -875,7 +944,7 @@ fn native_optical_response(
     let custom = RegisteredCustomData(native_registered_header(header), 0u, 0u);
     return prism_native_optical_evaluate(
         RegisteredSurfaceData(
-            native_registered_surface(folded, sampled, frame_input), frame, geometry,
+            native_registered_surface(folded, sampled, frame_input, native_geometry_footprint(geometry).area), frame, geometry,
             native_registered_parameters(folded),
         ),
         lighting, view, custom, optical_program_index,
@@ -937,6 +1006,7 @@ fn native_surface_sample(
     parameters: PrismSurfaceParameters,
     sampled: SampledMaterial,
     frame: ShadingFrame,
+    footprint: Footprint,
 ) -> SurfaceSample {
     var surface: SurfaceSample;
     surface.base_color = sampled.base_color;
@@ -990,7 +1060,8 @@ fn native_surface_sample(
     surface.glint_bin_half_width = parameters.glint_bin_half_width;
     surface.glint_state = -1.0;
     surface.glint_cell = vec2<f32>(0.0);
-    surface.glint_footprint_area = 0.0;
+    // Area publication alone does not initialize the stochastic glint state.
+    surface.glint_footprint_area = footprint.area;
     return surface;
 }
 
@@ -1115,6 +1186,7 @@ fn native_texture_mask_value(
     header: PrismMaterialHeader,
     index: u32,
     uv: vec2<f32>,
+    footprint: Footprint,
 ) -> TextureSample {
     var out: TextureSample;
     out.valid = false;
@@ -1128,7 +1200,7 @@ fn native_texture_mask_value(
     if (!material_texture_record_is_valid(row)) {
         return out;
     }
-    let sampled = sample_texture_row(row, uv);
+    let sampled = sample_texture_row(row, uv, footprint);
     out.valid = sampled.valid && finite(sampled.value.x)
         && sampled.value.x >= 0.0 && sampled.value.x <= 1.0;
     out.value = vec4<f32>(clamp(sampled.value.x, 0.0, 1.0));
@@ -1138,6 +1210,7 @@ fn native_texture_mask_value(
 fn native_region_mask_value(
     header: PrismMaterialHeader,
     uv: vec2<f32>,
+    footprint: Footprint,
 ) -> TextureSample {
     var out: TextureSample;
     out.valid = false;
@@ -1154,7 +1227,7 @@ fn native_region_mask_value(
         if (!material_texture_record_is_valid(row)) {
             return out;
         }
-        let sampled = sample_texture_row(row, uv);
+        let sampled = sample_texture_row(row, uv, footprint);
         out.valid = sampled.valid && finite(sampled.value.x)
             && sampled.value.x >= 0.0 && sampled.value.x <= 1.0;
         out.value = vec4<f32>(clamp(sampled.value.x, 0.0, 1.0));
@@ -1168,15 +1241,16 @@ fn native_mask_value(
     kind: u32,
     index: u32,
     uv: vec2<f32>,
+    footprint: Footprint,
 ) -> TextureSample {
     if (kind == MASK_KIND_DYNAMIC_CHANNEL) {
         return native_dynamic_mask_value(header, index);
     }
     if (kind == MASK_KIND_TEXTURE) {
-        return native_texture_mask_value(header, index, uv);
+        return native_texture_mask_value(header, index, uv, footprint);
     }
     if (kind == MASK_KIND_REGION) {
-        return native_region_mask_value(header, uv);
+        return native_region_mask_value(header, uv, footprint);
     }
     var out: TextureSample;
     out.valid = false;
@@ -1256,17 +1330,22 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (ray_index >= arrayLength(&evaluations)) { return; }
     var result = invalid_evaluation();
 
-    let hit_base = ray_index * HIT_WORDS;
     if (ray_index >= arrayLength(&trace_hits) / HIT_WORDS) {
         evaluations[ray_index] = result;
         return;
     }
+    let hit_base = ray_index * HIT_WORDS;
     if (trace_hits[hit_base] == 0u) {
         evaluations[ray_index] = result;
         return;
     }
     let triangle_index = trace_hits[hit_base + 5u];
     if (trace_hits[hit_base] != 1u || triangle_index == INVALID) {
+        evaluations[ray_index] = result;
+        return;
+    }
+    let footprint = native_hit_footprint(hit_base);
+    if !footprint.valid {
         evaluations[ray_index] = result;
         return;
     }
@@ -1482,7 +1561,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             evaluations[ray_index] = result;
             return;
         }
-        let texel_sample = sample_texture_row(row, uv);
+        let texel_sample = sample_texture_row(row, uv, footprint);
         if !texel_sample.valid {
             // Direct authored images and stale texture generations are not
             // silently replaced by a fallback in this portable evaluator.
@@ -1546,7 +1625,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let vertex_frame = native_tangent_frame(vertex_normal, tangent_input);
     let geometry = RegisteredGeometry(
         position, geometry_normal, geometry_frame.tangent, geometry_frame.bitangent,
-        uv, 0u, 0.0, 0u, vec4<f32>(0.0), 0u,
+        uv, 0u, footprint.scalar, footprint.known, footprint.gradients, footprint.known,
     );
     let sampled_normal = select(
         vertex_frame.normal,
@@ -1559,7 +1638,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         vertex_frame.tangent,
         vertex_frame.bitangent,
     );
-    let sampled_surface = native_surface_sample(surface, sampled, sampled_frame);
+    let sampled_surface = native_surface_sample(surface, sampled, sampled_frame, footprint);
     let alpha = clamp(sampled.base_alpha * surface.geometry_opacity, 0.0, 1.0);
     var optical: RegisteredOpticalResponse;
     if plan.optical_program_index != INVALID {
@@ -1600,7 +1679,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 surface, sampled, sampled_surface, header, right_program, sampled_frame, geometry, observer, alpha,
                 permutation_low, permutation_high,
             );
-            let mask = native_mask_value(header, plan.mask_kind, plan.mask_index, uv);
+            let mask = native_mask_value(header, plan.mask_kind, plan.mask_index, uv, footprint);
             if !right.valid || !mask.valid {
                 evaluations[ray_index] = result;
                 return;

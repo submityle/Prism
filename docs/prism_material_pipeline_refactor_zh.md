@@ -11,7 +11,7 @@
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
 > 最后更新：2026-12-03（动态输入、共享执行入口、默认主帧、逐层图片、runtime ParameterBlend、GI 命中上下文、VT 页反馈/NPOT mip、GI 解析灯、作者 sampler、共用覆盖及已完成 atlas 复用见 §17.7.12–§17.7.22，运行证据见核验文档 §8.33–§8.41。方向性 footprint、完整作者工具、穿洞续追踪、逐命中 GI 遮挡/环境积分、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-03）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧及解析灯、VT 页反馈/NPOT mip、作者 sampler、共用几何覆盖、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.22，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.41。材质只保留 ABI10，Native GI evaluator 只保留 ABI3；mip artifact schema 3、PNG importer 4。L0–L3 整体仍未完成；各节保留原始失败与后续复验，不用局部通过替代完整矩阵交付。
+> 开发更新（2026-12-03）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧及解析灯、VT 页反馈/NPOT mip、作者 sampler、共用几何覆盖、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.22，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.41。材质只保留 ABI10，Native GI evaluator 只保留 ABI4（28-word ray/44-word hit，显式足印见 §17.7.29 和核验 §8.48）；mip artifact schema 3、PNG importer 4。L0–L3 整体仍未完成；各节保留原始失败与后续复验，不用局部通过替代完整矩阵交付。
 
 ---
 
@@ -2507,6 +2507,27 @@ GPU 无资源核心与 CPU 按同一契约验证；切向 Snell 形式修复 Met
 
 默认 GI ray/hit ABI 仍未携带这些字段，未将该组件结果签发为 GI 生产 LOD、normal-map
 采样函数的自动求导、粗糙散射传播、独立 PT 整图或完整 L0–L3 完成。
+
+#### 17.7.29 Native GI 显式足印与真实梯度采样（2026-12-03）
+
+显式receiver位置/法线导数已进入生产host cosine raygen，并在同一sample维度下求出
+origin/direction导数。单位ray保留producer base bits；真正跨越frame图表seam的输入拒绝。
+trace在实际world triangle与UV上求足印，candidate重新核对原ray/geometry，evaluator将同一
+UV Jacobian用于base、layer、Registered、texture/region mask与glint UV area。unknown
+无纹理输入可求值，实际纹理读取明确拒绝，不再用LOD0替代未知。
+
+Native evaluator仅支持ABI4、28-word ray/44-word hit；材质ABI10、48B纹理行、MRT和binding
+数量不变。附加payload的known/reserved/finite/单位及切向约束由CPU/GPU共同检查；GPU
+切线也按CPU hit contract投影到法线切平面。没有旧stride或ABI3兼容reader。
+
+严格Metal完整trace/evaluator/candidate **87/0**，完整默认非空主帧 **25/0**；独立数值
+**23/0**、cosine raygen **13/0**、evaluator ABI **6/0**、material all-targets **1107/0**。
+这些是共享树结果，含并行coverage工作，既不全计GPU也不签发干净HEAD。证据及首轮失败见
+核验§8.48，契约与性能边界见 `prism_material_ray_differential_implementation_zh.md`。
+
+在65536条host rays下，ray/hit逻辑GPU存储分别增加4MiB/2MiB；稳定scratch/scene容量复用
+有门禁，candidate重算仍增加ALU。自动raster/camera receiver提取、GI page demand、完整
+多事件/介质传输、不可变GPU帧owner、第二backend/adapter和生产性能预算仍未关闭。
 
 #### 17.7.30 独立光学几何覆盖源码与成对发布（2026-12-03）
 

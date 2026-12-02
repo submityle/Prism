@@ -50,6 +50,7 @@ fn hit_context_preserves_world_position_winding_and_non_unit_ray_parameter() {
             t_max: 10.0,
             direction_pdf: 1.0,
             selection_u01: 0.5,
+            differentials: None,
         };
         let hit = trace_reference(&scene, &[ray]).unwrap()[0];
         assert!(hit.hit);
@@ -101,12 +102,12 @@ fn hit_context_corruption_is_rejected_by_candidate_reference() {
 /// authorize a v2 hit, even if other snapshot counts happen to be plausible.
 #[test]
 fn hit_context_stride_and_evaluator_abi_have_one_current_version() {
-    assert_eq!(HIT_WORDS, 36);
-    assert!(TRACE_WGSL.contains("const HIT_WORDS:u32=36u;"));
-    assert!(CANDIDATE_WGSL.contains("const HIT_WORDS:u32=36u;"));
+    assert_eq!(HIT_WORDS, 44);
+    assert!(TRACE_WGSL.contains("const HIT_WORDS:u32=44u;"));
+    assert!(CANDIDATE_WGSL.contains("const HIT_WORDS:u32=44u;"));
     let evaluator = include_str!("../../src/shaders/native_gi_material_evaluator.wesl");
-    assert!(evaluator.contains("const HIT_WORDS: u32 = 36u;"));
-    assert!(evaluator.contains("const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 3u;"));
+    assert!(evaluator.contains("const HIT_WORDS: u32 = 44u;"));
+    assert!(evaluator.contains("const MATERIAL_EVALUATOR_ABI_VERSION: u32 = 4u;"));
     let mut old = NativeGiMaterialEvaluatorConfig::empty();
     old.abi_version = 1;
     assert!(matches!(old.validate(), Err(

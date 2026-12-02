@@ -1,8 +1,9 @@
 # 材质光线微分与足印传播
 
-当前范围（2026-12-03）：已实现相机及三角形的解析一阶微分、理想镜面反射和 Snell 折射，
-并将命中 UV 微分连接到已有 CPU 材质 mip／各向异性采样器。默认 Native GI 的射线和命中
-缓冲仍未传递这些字段；该开发增量不能表述为 GI 纹理 LOD、完整路径追踪或 L0–L3 完成。
+当前范围（2026-12-03）：相机/三角形/镜面事件的解析微分已实现；后续已将显式 receiver
+位置/法线导数接入 Native host cosine raygen、真实 BVH trace、材质纹理和 candidate。
+输入未知时保持未知，需要纹理的 hit 拒绝求值。自动 raster/camera receiver 提取、完整
+多事件传输、GI 页需求与完整帧生命周期仍须独立闭合，不表述为完整 GI 或 L0–L3 完成。
 
 ## 输入与传播
 
@@ -80,7 +81,73 @@ storage stride；未知输出或错误状态不能只靠一个 valid=false 混�
 切向形式后，`gpu-tangential-metal.log` 的940组及 `gpu-final-metal.log` 的最终942组均为
 **3/0**。保留原始失败，没有改 expected、拓宽临界区间、删除相邻 ULP 或放宽数值门限。
 
-最终来源是共享工作树，父提交为 `59f1fb9f8e`，不声明干净 HEAD 或整个 workspace 验证。
+本节初版组件来源是共享工作树，父提交为 `59f1fb9f8e`，不声明干净 HEAD 或整个 workspace 验证。
 组件不采真实纹理；实际 mip/tap/page 的 CPU sampler 接线有独立门禁，而默认 Native GI
-生产缓冲和纹理消费者仍须接入。该结果不覆盖整图 PT、粗糙事件传播、第二 backend/adapter
+生产缓冲和纹理消费者在此截点仍未接入，后续实现见下节。该结果不覆盖整图 PT、粗糙事件传播、第二 backend/adapter
 或 GPU 帧时间预算。独立 target 归档后清理，原始日志保留。
+
+## Native GI 显式 receiver 足印接线（2026-12-03）
+
+`LightingTraceSceneInput::with_surface_differentials` 将每个 receiver 的已知/未知导数按
+stable-ID 顺序发布；尺寸和有限性在发布/准备阶段验证。默认构造器显式创建 unknown 条目，
+不从 triangle UV、ray PDF 或渲染尺寸猜测一个已知足印。CPU publication 使用 Arc，稳定帧
+借用已有足印数组，保持既有BVH的上传缓存。
+
+`SurfaceRayGenInput` 的已知位置及输入法线导数经过当前 cosine sampling map：法线、
+tangent、bitangent 和最终 direction 的 normalization Jacobian 均参与。采样维度固定，
+PDF 和 primal ray 序列保持；least-cardinal frame 图表的真实不连续 seam 显式拒绝。
+零位置导数、rank-one 及零法线导数不等同于缺失。`from_unit_ray` 校验单位方向与切向
+方向导数后保留 producer 的 base bits，不再归一化一次导致 ray/proof 不一致。
+
+Native evaluator 仅支持 ABI4，ray stride 为28 words/112B，hit stride为44 words/176B：
+
+| 记录 | 字段 |
+|---|---|
+| ray 0..10 | 原点、方向、闭区间、PDF和RIS随机数 |
+| ray 10..12 | known标记、reserved0 |
+| ray 12..24 | dOrigin/dx、dOrigin/dy、dDirection/dx、dDirection/dy |
+| ray 24..28 | reserved0 |
+| hit 0..36 | 既有身份、真实几何、UV、帧和输入方向 |
+| hit 36..40 | dUV/dx和dUV/dy |
+| hit 40..44 | abs(det UV Jacobian)、known标记、两个reserved0 |
+
+unknown 的附加 payload 必须全为正零；known 的零导数是合法 point footprint。非法标记、
+reserved、非有限值、不一致单位/切向数据和无法表示的面积输出 fault，而非 miss/零足印。
+packed 与 split storage-view 共享同一 trace 核心；距离、world edges、每顶点 UV/normal
+用于真实投影，固定36-word旧读者全部删除。candidate 从原ray/triangle重新核对足印，
+evaluator 再核对面积与同代材质/纹理身份。
+
+base fold、optical terminal、RegisteredGeometry、texture/region mask 和 glint UV area
+使用同一hit数据。真正读取纹理时调用既有 strict gradient sampler：cap1使用既有scalar
+规则，cap2..16使用真实两轴；寻址、mip clamp、颜色线性光过滤和VT/direct契约保持。
+unknown 的无纹理材质可求值，有纹理的材质不再默认为LOD0。完整glint与normal-map采样
+函数的导数不由字段接线自动宣布完成。
+
+新增记录没有增加storage binding、MRT或图pass，也不按每次参数更新重建pipeline。以
+65536条host rays计算，逻辑GPU ray增加4MiB、hit增加2MiB；保留容量、退休分配和帧飞行
+峰值须另测。raygen及trace CPU scratch增大但复用容量；candidate的重新投影增加ALU，
+实际GPU寄存器/带宽/尾延迟不由“无新binding”推断为零成本。此路径仍消费既有VT publication，
+没有新增GI专用page-demand producer，也不证明完整immutable submission owner。
+
+该接线使用独立 `/private/tmp/prism-gi-footprint-target.BF81zZVF`，证据保留于
+`/private/tmp/prism-gi-footprint-evidence.LljKCxgr`。执行期间HEAD为`4a08e1cd99`，对应共享
+dirty树，含并行coverage等改动；不声明干净HEAD或全workspace通过。
+
+| 门禁 | 实际结果 |
+|---|---|
+| cosine raygen | 13/0，独立f64重追踪、normalization、seam、追加回滚 |
+| 独立ray differential | 23/0，含unit producer保留base及切向约束 |
+| evaluator ABI | 6/0 |
+| material全targets | 1107/0，含并行coverage增量 |
+| app完整trace/evaluator/candidate筛选，严格Metal | 87/0，无ignored；CPU/Null及真实GPU混合 |
+| 完整默认Native非空主帧，严格Metal | 25/0，无ignored/filtered；含4项既有CPU oracle |
+
+新GPU门禁包含host真实cosine生成到trace、131 rays跨工作组、packed/split、批次缩放、
+反射后第二次trace、reserved/unknown污染/nonfinite/有限非切向输入拒绝。真实材质采样
+用相同命中的mip0红与mip2蓝验证已知point/非零足印，unknown材质求值无效。没有seed
+GBuffer/hit或将脚本化输出当作shader执行。Native主帧结果仍是所测材质矩阵。
+
+首轮完整trace筛选81/4，保留旧buffer长度/miss尾部断言与斜面/垂直面切线失败。新fixture
+提供合法world tangent，GPU投影规则收敛到现有CPU hit插值契约，未放宽数值门限。最终
+`trace-final-metadata-metal.log`87/0，`native-complete-metal.log`25/0；完整命令、失败和
+剩余边界见材质核验§8.48。独立target归档后清理，`target-clean.log`保留实际回收量。

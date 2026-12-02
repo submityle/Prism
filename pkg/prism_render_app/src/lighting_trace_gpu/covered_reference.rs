@@ -125,6 +125,7 @@ mod tests {
             t_max: 100.0,
             direction_pdf: 0.25,
             selection_u01: 0.5,
+            differentials: None,
         }
     }
     fn trace(
