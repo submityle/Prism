@@ -7,10 +7,12 @@
 //! and synchronize the resource context with its texture/VT owner.
 
 mod definition;
+mod registry;
 mod schema;
 mod transaction;
 
 pub use definition::*;
+pub use registry::*;
 pub use schema::*;
 pub use transaction::*;
 
@@ -167,9 +169,15 @@ pub struct MaterialInstanceSnapshot {
     pub(crate) content_hash: InstanceContentHash,
     pub(crate) batch_key: InstanceBatchKey,
     pub(crate) invalidation: InstanceInvalidation,
+    pub(crate) execution: Option<InstanceExecutionSnapshot>,
 }
 
 impl MaterialInstanceSnapshot {
+    /// Exact execution catalog pinned by a registry publication. CPU-only
+    /// preparations have no execution binding.
+    pub fn execution(&self) -> Option<&InstanceExecutionSnapshot> {
+        self.execution.as_ref()
+    }
     pub fn definition(&self) -> &Arc<MaterialDefinition> {
         &self.definition
     }

@@ -2033,9 +2033,25 @@ registered response 已有经校验的生产 link seam，并由 evaluator/compos
 publication 改变均不能拼接新旧资源。退休留下 generation tombstone，旧 handle 不能复活。
 实例与 frame 持有定义和资源 lease；同程序实例按实际资源/能力分组，纹理代际可拆组而不改程序键。
 
-这完成的是 CPU 实例数据与事务边界。真实资源 resolver、既有 MaterialRegistry/execution
-binding、GPU 批量上传/indirection、submission completion 和编辑器视图仍须接入；snapshot
+这完成的是 CPU 实例数据与事务边界。真实资源 resolver、GPU 批量上传/indirection、
+submission completion 和编辑器视图仍须接入；snapshot
 分组不等于 GPU 合批，网络许可/确定性内容键也不等于网络传输或回放系统已集成。
+
+#### 17.9.6 既有 registry 的实例事务接线（2026-12-02）
+
+`prepare_registry` 与 `prepare_registry_with_bindings` 现在使用真实 `MaterialRegistry` 的
+allocator、精确 response-plan/optical tuple 和不可变 execution catalog 做预检。显式选择可
+指定合法 endpoint/permutation，但不能移用另一张图的计划；找不到精确绑定只拒绝该实例。
+`commit_registry` 在写入前核对 store owner/epoch、registry identity receipt、资源上下文与
+lease，然后在两个 owner 的独占借用内发布 record、动态通道、execution binding 和实例
+snapshot。检查之后不再串联可能部分成功的公开 setter，也不复制整张 registry。
+
+registry 持有最新实例 snapshot 的资源 lease 与共享 execution tables；外部发布/退休、
+分配取消再重用、动态通道和执行表切换都会使准备凭据失效，包括不改变 epoch 的更新。
+receipt 使用 Arc 身份防止计数绕回/ABA，版本耗尽拒绝新发布但仍允许资源退休。
+
+这里仍只保证 CPU 原子发布。纹理/VT owner 必须同步提供权威 context；GPU 上传成功后的
+帧发布、旧帧直至 completion 的保活以及设备恢复后的资源重建还没有由本接口完成。
 
 ## 18.1 2026-11-11 reference_pt / MaterialX 侧线增量
 

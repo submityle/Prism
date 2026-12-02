@@ -1,5 +1,8 @@
 //! CPU contracts only. These tests do not claim GPU publication or parity.
 
+#[path = "registry_tests.rs"]
+mod registry_tests;
+
 use super::*;
 use crate::{ClosureKind, MaterialGraph, MaterialNode, MaterialNodeId, MaterialValue};
 use alloc::{string::ToString, vec};

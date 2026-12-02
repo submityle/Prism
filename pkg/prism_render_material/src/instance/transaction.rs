@@ -29,8 +29,8 @@ pub struct PreparedInstanceBatch {
     owner: Arc<()>,
     expected_epoch: u64,
     context: InstanceResourceContext,
-    accepted: Vec<Arc<MaterialInstanceSnapshot>>,
-    rejected: Vec<RejectedMaterialInstance>,
+    pub(super) accepted: Vec<Arc<MaterialInstanceSnapshot>>,
+    pub(super) rejected: Vec<RejectedMaterialInstance>,
 }
 
 impl PreparedInstanceBatch {
@@ -256,17 +256,33 @@ impl MaterialInstanceStore {
         &mut self,
         prepared: PreparedInstanceBatch,
     ) -> Result<InstanceCommitReport, InstanceCommitError> {
+        let epoch = self.preflight_commit(&prepared)?;
+        Ok(self.commit_prevalidated(prepared, epoch))
+    }
+
+    pub(super) fn preflight_commit(
+        &self,
+        prepared: &PreparedInstanceBatch,
+    ) -> Result<u64, InstanceCommitError> {
         if !Arc::ptr_eq(&self.owner, &prepared.owner) {
             return Err(InstanceCommitError::ForeignPreparation);
         }
         if prepared.expected_epoch != self.epoch || prepared.context != self.context {
             return Err(InstanceCommitError::StalePreparation);
         }
-        let epoch = if prepared.accepted.is_empty() {
-            self.epoch
+        if prepared.accepted.is_empty() {
+            Ok(self.epoch)
         } else {
-            self.next_epoch()?
-        };
+            self.next_epoch()
+        }
+    }
+
+    /// Only called while holding the same exclusive borrow as preflight.
+    pub(super) fn commit_prevalidated(
+        &mut self,
+        prepared: PreparedInstanceBatch,
+        epoch: u64,
+    ) -> InstanceCommitReport {
         for snapshot in &prepared.accepted {
             self.slots.insert(
                 snapshot.record.handle.index,
@@ -278,11 +294,11 @@ impl MaterialInstanceStore {
             );
         }
         self.epoch = epoch;
-        Ok(InstanceCommitReport {
+        InstanceCommitReport {
             epoch,
             published: prepared.accepted,
             rejected: prepared.rejected,
-        })
+        }
     }
 
     fn next_epoch(&self) -> Result<u64, InstanceCommitError> {
@@ -543,6 +559,7 @@ impl MaterialInstanceStore {
             content_hash,
             batch_key,
             invalidation,
+            execution: None,
         })
     }
 }

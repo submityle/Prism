@@ -1570,3 +1570,19 @@ Native 全帧 parity、realtime ↔ path-traced 图像 parity、跨 backend/adap
 未新增物理 GPU、图像、性能或跨后端验收；这些 CPU 结果不替代 §17.7.7 的完整门禁。
 新模块没有 TODO、空实现或默认成功路径。开发目标继续开放，重点是 GPU 方向性静态 lowering、
 实例真实发布与完整作者工具，不把验收滞后解释为可以保留缺失实现。
+
+## 8.28 2026-12-02 实例接入真实 MaterialRegistry
+
+新增 `prepare_registry`/显式 binding 选择与 `commit_registry`，关闭 §8.27 中“实例未接入
+真实 registry/execution binding”的 CPU 开发缺口。预检绑定精确 plan/optical tuple，提交前
+统一校验 store、registry identity 和资源上下文；每批只复制改变的 record，catalog 与 lease
+共享持有。坏实例隔离，过期/异源 receipt 与 allocator ABA 均拒绝，避免部分发布。
+
+工作树 `cargo test --offline -p prism_render_material --lib`：**959 passed / 0 failed**，
+其中实例 **41/41**（新增 registry 测试 **15**），方向性 codegen 新测试 **4**。该工作树结果
+包含正在开发的 GPU 编译模块，不能外推为干净 HEAD 或 GPU 完成。registry 测试实际读取
+已发布 headers、dynamic channels、execution binding 和共享 snapshot，并检查失败不修改
+两端 epoch/旧快照、资源 lease 保活、外部修改和同 epoch ABA。
+
+仍未完成：真实纹理/VT owner 同步、GPU 批量上传及 indirection、上传成功后的帧边界发布、
+旧帧资源直至提交 completion 的保活和编辑器。CPU Arc 持有不能代替 GPU fence。

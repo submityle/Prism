@@ -408,6 +408,7 @@ pub enum InstanceValidationError {
     InputLimit,
     InvalidHandle,
     StaleRevision,
+    Registry(crate::MaterialRegistryError),
     UnknownDefinition(MaterialDefinitionRef),
     UnknownField(String),
     DuplicateField(String),

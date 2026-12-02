@@ -3,7 +3,7 @@ use crate::{
     MaterialCapacityError, MaterialExecutionBinding, MaterialExecutionTables,
     MaterialHandleAllocator, MaterialHandleError, MaterialRecord, EXECUTION_PLAN_ROW_WORDS,
 };
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use prism_render_architecture::{abi::GenerationalHandle, gpu_scene::GpuCompletionValue};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -22,6 +22,8 @@ pub enum MaterialRegistryError {
         incoming: u32,
     },
     InvalidExecutionBinding,
+    StaleInstancePreparation,
+    EpochExhausted,
     InvalidTextureResidencyUpdate {
         handle: GenerationalHandle,
         texture_index: usize,
@@ -45,6 +47,8 @@ pub struct MaterialTextureResidencyUpdate {
 struct Slot {
     revision: u32,
     record: MaterialRecord,
+    // Retain all leases even if the instance store/report is dropped.
+    instance_snapshot: Option<Arc<crate::instance::MaterialInstanceSnapshot>>,
 }
 
 pub struct MaterialRegistry {
@@ -66,7 +70,11 @@ pub struct MaterialRegistry {
     execution_program_rows: Vec<[u32; 5]>,
     execution_package_count: u32,
     execution_table_version: u32,
-    execution_tables: Option<MaterialExecutionTables>,
+    execution_tables: Option<Arc<MaterialExecutionTables>>,
+    /// Identity receipt covering mutations that do not advance `epoch`, too.
+    /// Renewed only when a preparation holds the current identity; no counter
+    /// wrapping, registry copies, or per-row allocation without active receipts.
+    instance_publication_stamp: Arc<()>,
 }
 
 impl MaterialRegistry {
@@ -85,6 +93,7 @@ impl MaterialRegistry {
             execution_package_count: 0,
             execution_table_version: 1,
             execution_tables: None,
+            instance_publication_stamp: Arc::new(()),
         }
     }
 
@@ -96,13 +105,18 @@ impl MaterialRegistry {
     /// Once the registry has published, this does not change its epoch or rows.
     pub fn bootstrap_fallback_publication(&mut self) {
         if self.epoch == 0 {
+            self.invalidate_instance_preparations();
             self.epoch = 1;
             self.dirty.insert(0);
         }
     }
 
     pub fn allocate(&mut self) -> Result<GenerationalHandle, MaterialCapacityError> {
-        self.allocator.allocate()
+        let result = self.allocator.allocate();
+        if result.is_ok() {
+            self.invalidate_instance_preparations();
+        }
+        result
     }
     pub fn publish(&mut self, record: MaterialRecord) -> Result<(), MaterialRegistryError> {
         if !self.allocator.validate(record.handle) {
@@ -119,6 +133,11 @@ impl MaterialRegistry {
                 incoming: record.revision,
             });
         }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(MaterialRegistryError::EpochExhausted)?;
+        self.invalidate_instance_preparations();
         self.generations
             .resize(self.generations.len().max(index + 1), 0);
         self.generations[index] = record.handle.generation;
@@ -136,9 +155,10 @@ impl MaterialRegistry {
         self.slots[index] = Some(Slot {
             revision: record.revision,
             record,
+            instance_snapshot: None,
         });
         self.dirty.insert(index as u32);
-        self.epoch += 1;
+        self.epoch = epoch;
         Ok(())
     }
 
@@ -148,6 +168,9 @@ impl MaterialRegistry {
         &mut self,
         record: MaterialRecord,
     ) -> Result<(), MaterialRegistryError> {
+        if self.epoch == u64::MAX {
+            return Err(MaterialRegistryError::EpochExhausted);
+        }
         if let Some(current) = self.get(record.handle)
             && record.revision <= current.revision
         {
@@ -159,6 +182,7 @@ impl MaterialRegistry {
         self.allocator
             .adopt(record.handle)
             .map_err(|_| MaterialRegistryError::InvalidHandle(record.handle))?;
+        self.invalidate_instance_preparations();
         self.publish(record)
     }
     pub fn get(&self, handle: GenerationalHandle) -> Option<&MaterialRecord> {
@@ -227,6 +251,11 @@ impl MaterialRegistry {
         if changed_rows.is_empty() {
             return Ok(0);
         }
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(MaterialRegistryError::EpochExhausted)?;
+        self.invalidate_instance_preparations();
         // The exclusive borrow keeps the fully preflighted rows valid through
         // commit. Only the four residency words are ever assigned.
         for update in updates {
@@ -244,7 +273,7 @@ impl MaterialRegistry {
         }
         let count = changed_rows.len() as u32;
         self.dirty.extend(changed_rows);
-        self.epoch += 1;
+        self.epoch = epoch;
         Ok(count)
     }
     pub fn retire(
@@ -253,6 +282,7 @@ impl MaterialRegistry {
         completion: GpuCompletionValue,
     ) -> Result<(), MaterialHandleError> {
         self.allocator.retire(handle, completion)?;
+        self.invalidate_instance_preparations();
         if let Some(slot) = self.slots.get_mut(handle.index as usize) {
             *slot = None;
         }
@@ -260,17 +290,29 @@ impl MaterialRegistry {
             *binding = None;
         }
         self.dirty.insert(handle.index);
-        self.epoch += 1;
+        // Retirement must remain possible after publication epochs exhaust.
+        // Receipts also use an identity stamp, so saturation cannot cause ABA;
+        // all later nonempty publications fail with EpochExhausted.
+        self.epoch = self.epoch.saturating_add(1);
         Ok(())
     }
     pub fn reclaim_completed(&mut self, completed: GpuCompletionValue) -> u32 {
-        self.allocator.reclaim_completed(completed)
+        let retiring = self.allocator.retirement_count();
+        let count = self.allocator.reclaim_completed(completed);
+        if self.allocator.retirement_count() != retiring {
+            self.invalidate_instance_preparations();
+        }
+        count
     }
     pub fn cancel_allocation(
         &mut self,
         handle: GenerationalHandle,
     ) -> Result<(), MaterialHandleError> {
-        self.allocator.cancel(handle)
+        let result = self.allocator.cancel(handle);
+        if result.is_ok() {
+            self.invalidate_instance_preparations();
+        }
+        result
     }
     pub fn snapshot(&self) -> MaterialSnapshot {
         MaterialSnapshot {
@@ -280,9 +322,13 @@ impl MaterialRegistry {
         }
     }
     pub fn take_dirty(&mut self) -> Vec<u32> {
+        if !self.dirty.is_empty() {
+            self.invalidate_instance_preparations();
+        }
         core::mem::take(&mut self.dirty).into_iter().collect()
     }
     pub fn mark_all_dirty(&mut self) {
+        self.invalidate_instance_preparations();
         self.dirty.extend(0..self.slots.len() as u32);
         self.buffer_version = self.buffer_version.wrapping_add(1).max(1);
     }
@@ -321,6 +367,7 @@ impl MaterialRegistry {
             // that re-asserts its state every frame would re-upload every frame.
             return Ok(());
         }
+        self.invalidate_instance_preparations();
         self.dynamic[index] = channels;
         self.dirty.insert(index as u32);
         Ok(())
@@ -379,6 +426,7 @@ impl MaterialRegistry {
         if self.execution_bindings[index] == Some(binding) {
             return Ok(());
         }
+        self.invalidate_instance_preparations();
         self.execution_bindings[index] = Some(binding);
         self.dirty.insert(handle.index);
         Ok(())
@@ -401,7 +449,9 @@ impl MaterialRegistry {
         let index = handle.index as usize;
         self.execution_bindings
             .resize(self.execution_bindings.len().max(index + 1), None);
-        if self.execution_bindings[index].take().is_some() {
+        if self.execution_bindings[index].is_some() {
+            self.invalidate_instance_preparations();
+            self.execution_bindings[index] = None;
             self.dirty.insert(handle.index);
         }
         Ok(())
@@ -454,10 +504,11 @@ impl MaterialRegistry {
                 return Err(MaterialRegistryError::InvalidExecutionBinding);
             }
         }
+        self.invalidate_instance_preparations();
         self.execution_plan_rows = plan_rows;
         self.execution_program_rows = program_rows;
         self.execution_package_count = package_count;
-        self.execution_tables = Some(tables.clone());
+        self.execution_tables = Some(Arc::new(tables.clone()));
         self.execution_table_version = self.execution_table_version.wrapping_add(1).max(1);
         // Headers contain dense plan/program/package indices. A table rebuild
         // is therefore a material-buffer mutation even when authored records
@@ -470,7 +521,149 @@ impl MaterialRegistry {
 
     #[must_use]
     pub fn execution_tables(&self) -> Option<&MaterialExecutionTables> {
-        self.execution_tables.as_ref()
+        self.execution_tables.as_deref()
+    }
+
+    /// Last instance publication for this row, retaining its exact resource
+    /// leases and execution catalog. Later runtime residency/dynamic/binding
+    /// updates may differ from this immutable snapshot.
+    pub fn instance_snapshot(
+        &self,
+        handle: GenerationalHandle,
+    ) -> Option<&Arc<crate::instance::MaterialInstanceSnapshot>> {
+        let slot = self.slots.get(handle.index as usize)?.as_ref()?;
+        (slot.record.handle == handle)
+            .then_some(slot.instance_snapshot.as_ref())
+            .flatten()
+    }
+
+    pub(crate) fn instance_publication_stamp(&self) -> Arc<()> {
+        self.instance_publication_stamp.clone()
+    }
+
+    fn invalidate_instance_preparations(&mut self) {
+        if Arc::strong_count(&self.instance_publication_stamp) > 1 {
+            self.instance_publication_stamp = Arc::new(());
+        }
+    }
+
+    /// Resolves from the installed catalog, never from a hash or an index
+    /// copied from another registry. Callers must allocate handles first.
+    pub(crate) fn preflight_instance_record(
+        &self,
+        record: &MaterialRecord,
+        selected: Option<MaterialExecutionBinding>,
+    ) -> Result<crate::instance::InstanceExecutionSnapshot, MaterialRegistryError> {
+        if !self.allocator.validate(record.handle) {
+            return Err(MaterialRegistryError::InvalidHandle(record.handle));
+        }
+        if let Some(current) = self.get(record.handle)
+            && record.revision <= current.revision
+        {
+            return Err(MaterialRegistryError::StaleRevision {
+                current: current.revision,
+                incoming: record.revision,
+            });
+        }
+        let tables = self
+            .execution_tables
+            .as_ref()
+            .ok_or(MaterialRegistryError::InvalidExecutionBinding)?;
+        let canonical = tables
+            .binding_for_plan_and_optical_program(
+                &record.response_plan,
+                record.optical_program.as_ref(),
+            )
+            .ok_or(MaterialRegistryError::InvalidExecutionBinding)?;
+        let binding = if let Some(selected) = selected {
+            // A selection may choose a permutation or response endpoint, but
+            // cannot substitute another authored plan/optical tuple. The
+            // existing catalog lookup defines the canonical plan coordinate.
+            if selected.shading_plan_index != canonical.shading_plan_index {
+                return Err(MaterialRegistryError::InvalidExecutionBinding);
+            }
+            tables
+                .bind(
+                    selected.shading_plan_index,
+                    selected.response_program_index,
+                    selected.package_index,
+                    selected.permutation_index,
+                )
+                .map_err(|_| MaterialRegistryError::InvalidExecutionBinding)?
+        } else {
+            canonical
+        };
+        Ok(crate::instance::InstanceExecutionSnapshot {
+            binding,
+            tables: tables.clone(),
+            table_version: self.execution_table_version,
+        })
+    }
+
+    /// All checks and changed-record copies precede the first write. The
+    /// exclusive borrow covers preflight and application; no fallible setters
+    /// are chained after publication starts.
+    pub(crate) fn publish_instance_snapshots(
+        &mut self,
+        expected: &Arc<()>,
+        snapshots: &[Arc<crate::instance::MaterialInstanceSnapshot>],
+    ) -> Result<(), MaterialRegistryError> {
+        if !Arc::ptr_eq(expected, &self.instance_publication_stamp) {
+            return Err(MaterialRegistryError::StaleInstancePreparation);
+        }
+        let epoch = if snapshots.is_empty() {
+            self.epoch
+        } else {
+            self.epoch
+                .checked_add(1)
+                .ok_or(MaterialRegistryError::EpochExhausted)?
+        };
+        let mut indices = BTreeSet::new();
+        let mut writes = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let execution = snapshot
+                .execution()
+                .ok_or(MaterialRegistryError::InvalidExecutionBinding)?;
+            let current =
+                self.preflight_instance_record(snapshot.record(), Some(execution.binding))?;
+            if !indices.insert(snapshot.record().handle.index)
+                || current.binding != execution.binding
+                || current.table_version != execution.table_version
+                || !Arc::ptr_eq(&current.tables, &execution.tables)
+            {
+                return Err(MaterialRegistryError::InvalidExecutionBinding);
+            }
+            writes.push((
+                Slot {
+                    revision: snapshot.record().revision,
+                    record: snapshot.record().clone(),
+                    instance_snapshot: Some(snapshot.clone()),
+                },
+                snapshot.dynamic_channels(),
+                current.binding,
+            ));
+        }
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let len = writes.iter().fold(self.slots.len(), |len, (slot, _, _)| {
+            len.max(slot.record.handle.index as usize + 1)
+        });
+        self.slots.resize_with(len, || None);
+        self.generations.resize(len, 0);
+        self.dynamic.resize(len, DynamicChannels::NONE);
+        self.execution_bindings.resize(len, None);
+        self.invalidate_instance_preparations();
+        for (slot, dynamic, binding) in writes {
+            let index = slot.record.handle.index as usize;
+            self.generations[index] = slot.record.handle.generation;
+            self.dynamic[index] = dynamic;
+            self.execution_bindings[index] = Some(binding);
+            self.slots[index] = Some(slot);
+            self.dirty.insert(index as u32);
+        }
+        self.epoch = epoch;
+        Ok(())
     }
 
     #[must_use]

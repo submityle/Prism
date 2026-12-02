@@ -55,6 +55,12 @@ impl MaterialHandleAllocator {
         self.inner.reclaim_completed(completed)
     }
 
+    // Reclamation can consume a generation-exhausted retirement while returning
+    // zero reusable slots. Registry receipts must observe that mutation too.
+    pub(crate) fn retirement_count(&self) -> u32 {
+        self.inner.stats().retiring
+    }
+
     pub fn validate(&self, handle: GenerationalHandle) -> bool {
         self.inner.validate(handle)
     }
