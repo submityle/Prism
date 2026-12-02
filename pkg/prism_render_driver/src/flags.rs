@@ -172,8 +172,8 @@ macro_rules! bitflags {
 pub(crate) use bitflags;
 
 bitflags! {
-    /// How a texture may be used by the GPU. The validator rejects textures
-    /// used in ways their creation flags did not permit.
+    /// Permitted texture views and GPU accesses. The validator rejects views
+    /// or accesses that creation did not permit.
     pub struct TextureUsages {
         /// Readable as the source of a copy.
         const COPY_SRC = 1 << 0;
@@ -185,6 +185,9 @@ bitflags! {
         const STORAGE_BINDING = 1 << 3;
         /// Usable as a color or depth/stencil render attachment.
         const RENDER_ATTACHMENT = 1 << 4;
+        /// Permit a matching non-sRGB view of sRGB color storage. This is a
+        /// creation/view capability, not a pipeline access or pixel conversion.
+        const RAW_SRGB_VIEW = 1 << 5;
     }
 }
 

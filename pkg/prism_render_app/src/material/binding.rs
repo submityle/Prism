@@ -291,7 +291,7 @@ fn referenced_image_binding(
     let (texture, view, sampler) = images.get(image).map_or((None, None, None), |prepared| {
         (
             Some(prepared.texture),
-            Some(prepared.view),
+            Some(prepared.material_view()),
             Some(prepared.sampler),
         )
     });
@@ -316,7 +316,7 @@ fn referenced_image_bindings(
 impl MaterialTextureSlots {
     /// Materializes the arrays and generation table for `heap`'s occupancy.
     ///
-    /// Entry `slot` is the resident image's prepared view and sampler, or the
+    /// Entry `slot` is the resident image's raw material view and sampler, or the
     /// reserved fallback when nothing (or nothing valid) lives there. The arrays
     /// run to `heap.capacity()`, because a binding array's length is fixed at
     /// layout time and every addressable slot has to resolve. The generation
@@ -373,7 +373,7 @@ impl MaterialTextureSlots {
         // rebuild into O(capacity * live_images).
         for (slot, image) in heap.iter_slots() {
             if let Some(image) = images.get(image) {
-                views[slot as usize] = image.view;
+                views[slot as usize] = image.material_view();
                 samplers[slot as usize] = image.sampler;
             }
         }

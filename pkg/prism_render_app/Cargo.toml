@@ -25,6 +25,7 @@ prism_particle_render = { path = "../prism_particle_render" }
 prism_physics_ecs = { path = "../prism_physics_ecs", optional = true }
 prism_physics_gpu = { path = "../prism_physics_gpu", optional = true }
 prism_render_material = { path = "../prism_render_material" }
+prism_render_material_authoring = { path = "../prism_render_material_authoring" }
 prism_render_gpudriven = { path = "../prism_render_gpudriven" }
 prism_render_shading = { path = "../prism_render_shading" }
 prism_render_visibility = { path = "../prism_render_visibility" }
@@ -60,6 +61,11 @@ camera-cutscene = ["prism_camera_ecs/cutscene"]
 prism_render_driver_null = { path = "../../os-backends/prism_render_driver_null" }
 # The shipped hardware backend, used by the GPU-gated readback test.
 prism_render_driver_wgpu = { path = "../../os-backends/prism_render_driver_wgpu" }
+wesl = { version = "0.4.2", features = ["naga-ext"] }
+
+[[test]]
+name = "material_texture_view_gpu"
+path = "text/integration/material_texture_view_gpu.rs"
 
 [build-dependencies]
 # Link the shipping canonical material decoder once, not on the render thread.

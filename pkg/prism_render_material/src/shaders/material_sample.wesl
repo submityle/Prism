@@ -390,16 +390,9 @@ fn material_default_texture_texel(semantic: u32) -> vec4<f32> {
     return vec4<f32>(1.0, 1.0, 1.0, 1.0);
 }
 
-// Samples one bound texture record from the bindless heap at an explicit level
-// of detail. The slot and sampler indices are the ones the CPU
-// `BindlessTextureHeap` assigned; an unbound semantic points at a reserved
-// default slot, never out of range.
-//
-// The resolve is a compute dispatch, so there are no `dpdx`/`dpdy` derivatives
-// for the hardware to pick a mip with: the caller passes the level it derived
-// analytically (`prism_texture_lod` below, §7.1). Callers that look up a
-// *data* map rather than a filtered albedo pass `0.0` explicitly.
-@if(MATERIAL_BINDLESS) fn material_direct_fetch_texel_linear(
+// Direct images expose encoded UNORM texels through GpuImage::material_view.
+// Decode each color texel before interpolation; alpha and data stay linear.
+fn material_direct_fetch_texel_linear(
     image: texture_2d<f32>,
     record: PrismMaterialTexture,
     coordinate: vec2<i32>,
@@ -412,13 +405,25 @@ fn material_default_texture_texel(semantic: u32) -> vec4<f32> {
     return material_texel_to_linear(record.semantic, textureLoad(image, vec2<i32>(x, y), i32(mip)));
 }
 
-@if(MATERIAL_BINDLESS) fn material_direct_sample_level_linear(
+fn material_direct_sample_level_linear(
     image: texture_2d<f32>,
+    image_sampler: sampler,
     record: PrismMaterialTexture,
     uv: vec2<f32>,
     mip: u32,
     linear: bool,
 ) -> vec4<f32> {
+    // Select mip interpolation explicitly for every semantic. An integer LOD
+    // may still be changed by a fractional hardware sampler clamp, so retain
+    // hardware within-mip filtering only when the selected level is admitted
+    // unchanged and min/mag cannot disagree about this level's filter.
+    let hardware_filter_matches = ((record.sampler_flags & 16u) != 0u)
+        == ((record.sampler_flags & 32u) != 0u);
+    if !material_texel_is_srgb(record.semantic) && hardware_filter_matches
+        && f32(mip) >= bitcast<f32>(record.sampler_lod_min)
+        && f32(mip) <= bitcast<f32>(record.sampler_lod_max) {
+        return textureSampleLevel(image, image_sampler, uv, f32(mip));
+    }
     let extent = textureDimensions(image, i32(mip));
     let position = uv * vec2<f32>(extent);
     if !linear {
@@ -433,6 +438,35 @@ fn material_default_texture_texel(semantic: u32) -> vec4<f32> {
     return mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y);
 }
 
+// Canonical direct sampler shared by heap consumers and single-image bindings.
+// The caller owns the image/sampler publication and validates heap generation.
+// Compute consumers supply an explicit LOD instead of hardware derivatives.
+fn material_direct_sample_linear(
+    image: texture_2d<f32>,
+    image_sampler: sampler,
+    record: PrismMaterialTexture,
+    uv: vec2<f32>,
+    lod: f32,
+) -> vec4<f32> {
+    if !material_sampler_is_valid(record) || !material_texture_gradient_uv_valid(uv)
+        || (bitcast<u32>(lod) & 0x7f800000u) == 0x7f800000u {
+        return material_default_texture_texel(record.semantic);
+    }
+    let addressed_uv = vec2<f32>(material_sampler_uv(uv.x, record.sampler_flags & 3u),
+        material_sampler_uv(uv.y, (record.sampler_flags >> 2u) & 3u));
+    let last_mip = textureNumLevels(image) - 1u;
+    let sampler_lod = clamp(lod, bitcast<f32>(record.sampler_lod_min), bitcast<f32>(record.sampler_lod_max));
+    let level = clamp(sampler_lod, 0.0, f32(last_mip));
+    let linear = select((record.sampler_flags & 32u) != 0u, (record.sampler_flags & 16u) != 0u, sampler_lod <= 0.0);
+    let mip_linear = (record.sampler_flags & 64u) != 0u;
+    let mip = u32(select(floor(level + 0.5), floor(level), mip_linear));
+    let first = material_direct_sample_level_linear(image, image_sampler, record, addressed_uv, mip, linear);
+    let fraction = fract(level);
+    if !mip_linear || fraction == 0.0 || mip >= last_mip { return first; }
+    let second = material_direct_sample_level_linear(image, image_sampler, record, addressed_uv, mip + 1u, linear);
+    return mix(first, second, fraction);
+}
+
 fn sample_texture_slot_direct_linear(
     record: PrismMaterialTexture,
     uv: vec2<f32>,
@@ -442,31 +476,10 @@ fn sample_texture_slot_direct_linear(
         return material_default_texture_texel(record.semantic);
     }
     @if(MATERIAL_BINDLESS) {
-        // Color heaps use the same encoded-texel convention as the atlas.
-        // Decode individual texels before both bilinear and mip interpolation;
-        // hardware filtering remains available for normal/data rows.
-        if material_texel_is_srgb(record.semantic) {
-            if !material_texture_gradient_uv_valid(uv)
-                || (bitcast<u32>(lod) & 0x7f800000u) == 0x7f800000u {
-                return material_default_texture_texel(record.semantic);
-            }
-            let addressed_uv = vec2<f32>(material_sampler_uv(uv.x, record.sampler_flags & 3u),
-                material_sampler_uv(uv.y, (record.sampler_flags >> 2u) & 3u));
-            let last_mip = textureNumLevels(material_texture_heap[record.index]) - 1u;
-            let sampler_lod = clamp(lod, bitcast<f32>(record.sampler_lod_min), bitcast<f32>(record.sampler_lod_max));
-            let level = clamp(sampler_lod, 0.0, f32(last_mip));
-            let linear = select((record.sampler_flags & 32u) != 0u, (record.sampler_flags & 16u) != 0u, sampler_lod <= 0.0);
-            let mip_linear = (record.sampler_flags & 64u) != 0u;
-            let mip = u32(select(floor(level + 0.5), floor(level), mip_linear));
-            let first = material_direct_sample_level_linear(material_texture_heap[record.index], record, addressed_uv, mip, linear);
-            let fraction = fract(level);
-            if !mip_linear || fraction == 0.0 || mip >= last_mip { return first; }
-            let second = material_direct_sample_level_linear(material_texture_heap[record.index], record, addressed_uv, mip + 1u, linear);
-            return mix(first, second, fraction);
-        }
-        return textureSampleLevel(
+        return material_direct_sample_linear(
             material_texture_heap[record.index],
             material_sampler_heap[record.sampler_index],
+            record,
             uv,
             lod,
         );

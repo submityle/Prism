@@ -2608,6 +2608,77 @@ ABI10 的精确124/48 bytes 后 **15/0**，生产布局没有修改，也没有�
 证据，仍不是干净 HEAD、全 workspace 或完整 L0–L3 签发。GI 空洞续追踪、完整 optical
 depth/shadow、分数覆盖估计器、透明/介质、独立 layered PT 与跨后端/性能门禁继续开放。
 
+## 8.44 2026-12-03 直接材质 raw view、显式 mip 与资源生命周期
+
+设计见§17.7.25。`GpuImage`保留作者默认view，仅sRGB图像在同一纹理上增加raw UNORM view；
+linear图像复用默认view。材质heap和referenced-image cache统一选择material_view，不新增
+纹理像素存储或上传。RHI的`RAW_SRGB_VIEW`仅是显式创建/view权限，wgpu仅在该权限下登记
+匹配的非sRGB格式；普通sRGB渲染目标没有自动开启重解释。两个view一起进入prepare事务、
+回滚、替换和unload。材质表ABI10、48-byte行、绑定数量与Registered函数ABI均保持。
+
+Cargo同步收录已被HEAD生产`visibility::scene`和Native测试引用的material-authoring依赖，
+并注册WESL dev依赖及text/integration门禁；不将manifest补齐视为作者工具链完成。
+
+heap wrapper仍先校验索引、generation和sampler发布，随后调用无数组依赖的生产
+`material_direct_sample_linear`。颜色/data/normal均执行显式LOD clamp、nearest mip四舍五入
+与双mip混合。只有所选整数level不会被硬件fractional clamp改变且min/mag一致时，data
+使用页内硬件过滤；颜色和特殊data策略采用逐texel路径。没有复制一份采样器充当GPU oracle。
+
+新增`material_texture_view_gpu`链接当前WESL，以真实RenderAsset prepare、Prism RHI与物理
+Metal纹理/compute/readback运行。使用单纹理绑定，不启用或伪造本机缺少的bindless数组能力。
+覆盖：
+
+- RGBA8/BGRA8的sRGB及UNORM四种格式。作者view读回硬件解码的midgray，material view
+  保留原始数值；0–41全部42个semantic检查七种颜色与其余normal/data路径，非不透明alpha
+  独立比较。BGRA输入使用真实通道布局，不能靠灰色图片掩盖swizzle错误。
+- 3×3 NPOT的nearest/bilinear、逐轴repeat/mirror/clamp、显式border及其半texel/角点混合；
+  5×3→2×1→1×1作者mip、nearest/trilinear、0.25..1.75和1.25..1.75 fractional clamp，以及
+  mixed min/mag与clamp后由负LOD变为minification的情况。expected来自明确texel贡献和权重。
+- 非法policy、NaN/Inf/超范围UV、非有限LOD及后续合法控制；两种sRGB格式在旧队列输出尚未
+  读回时替换图片，释放旧RHI纹理/views后仍读取正确旧快照，再核对新快照和sampler复用。
+- 无RAW_SRGB_VIEW时两种sRGB纹理的raw view创建都被真实wgpu validation拒绝；显式授权后
+  成功。预期拒绝被捕获，默认作者view仍能创建，最后poll_wait成功，不视为GPU测试失败。
+
+独立target `/private/tmp/prism-material-raw-views.5LpVziNf`，offline、incremental=0、jobs2、
+test debug=0，app package opt-level=1/codegen-units=1；严格GPU运行均为
+`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单线程Apple M2。最终结果：
+
+| 范围 | 实际结果与限制 |
+|---|---|
+| 新`material_texture_view_gpu` | **3 passed / 0 failed / 0 ignored**，1项源码链接加2项物理GPU门禁 |
+| app `image::` | **6 passed / 0 failed**，含新增4项raw view选择/快照/回滚/替换资源计数 |
+| app `image_tests::`，严格Metal | **4 passed / 0 failed**，3项CPU生命周期加原有真实采样draw/readback |
+| app `material::`，严格Metal | **251 passed / 0 failed**；仅显式排除本机不支持的bindless专用门禁 |
+| 完整`native_nonempty_lifecycle_acceptance`，严格Metal | **25 passed / 0 failed / 0 ignored / 0 filtered out**，包含4项CPU oracle；不全计作硬件测试 |
+| `prism_render_driver --lib` | **99 passed / 0 failed**，RHI共享树回归，不签发第二backend |
+| `material_texture_footprint_gpu`，严格Metal | **4 passed / 0 failed**，含portable/bindless两组位置的WESL链接与既有物理footprint/atlas门禁 |
+
+保留首次真实失败`raw-view-metal.log`：**1 passed / 1 failed**。颜色、raw view与NPOT寻址
+已通过，但data semantic 2在LOD0.51仍由当前Metal硬件采样返回mip0，违反现行材质nearest
+mip1契约。没有改expected或误差门限；将mip选择/混合移出color专属分支，并防止整数tap
+被硬件fractional clamp再次改写。新增mixed min/mag控制后得到`raw-view-explicit-mip-metal.log`
+**2/0**；加入显式view权限门禁后`raw-view-final-metal.log`为最终**3/0**。
+
+app复现编译入口：
+
+```sh
+CARGO_TARGET_DIR=/private/tmp/prism-material-raw-views.5LpVziNf CARGO_INCREMENTAL=0 \
+cargo test --offline -p prism_render_app --lib --test material_texture_view_gpu \
+  --test native_nonempty_lifecycle_acceptance --no-run --jobs 2 \
+  --config profile.test.debug=0 --config profile.test.package.prism_render_app.opt-level=1 \
+  --config profile.test.package.prism_render_app.codegen-units=1
+```
+
+证据归档 `/private/tmp/prism-material-raw-views-evidence.WfAi48wm`，独立target在归档后清理。
+验证对应共享dirty树，期间HEAD推进到`5e3c221aae`；保留既有image readback Result迁移等
+非本轮改动，不宣称干净HEAD或全workspace通过。默认主帧response0.003/HDR0.004和有界
+等待均保持；没有用单纹理shader替代bindless数组索引/generation的物理门禁。
+
+本节关闭raw-view生产接线、直接采样数值与局部资源生命周期。数组硬件准入、完整材质/
+semantic/lobe/domain矩阵、GI ray footprint/GPU续追踪、透明/阴影/介质与完整层间传输、
+独立PT整图、作者工具、第二backend/adapter及P50/P95/P99仍开放。一个额外view和明确的
+采样上界不等于零成本；特殊clamp/min-mag的显式data过滤有额外取样/ALU，需真实预算。
+
 ## 8.45 2026-12-03 最近有覆盖交点 CPU oracle 与几何回归
 
 `lighting_trace_gpu::trace_covered_reference` 与原几何查询共用遍历和交点插值，覆盖判断在

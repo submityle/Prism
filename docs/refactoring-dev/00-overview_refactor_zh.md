@@ -64,6 +64,11 @@ composite/Registered/optical 与 VT feedback 消费同一足印。cap1 保留 sc
 采用有界屏幕轴过滤；放大时单中心采样，颜色过滤在 linear-light RGB 中进行。源码设计见
 材质设计 §17.7.23，实际测试与失败记录见核验 §8.42，不能从源码存在推断验收通过。
 
+后续直接采样已将sRGB原始视图与默认作者视图区分：同一纹理多一个UNORM view，heap和
+绑定缓存选择该view，normal/data/alpha不做硬件sRGB解码。共享直接采样函数显式统一mip
+选择与fractional clamp。单纹理物理门禁及默认帧结果见材质核验§8.44；本机缺少bindless
+能力，未将这些结果外推为数组索引/代际路径的硬件验收。
+
 完整材质/semantic/响应组合矩阵、GI ray footprint 与穿洞续追踪、透明/阴影/介质传输、
 完整层间传输、独立 PT 整图、作者工具、全域 Native 全帧、多后端/adapter 与 P50/P95/P99
 仍未闭合；历史 SceneRhi/Bevy 结果不计为上述目标完成。

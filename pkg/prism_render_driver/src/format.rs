@@ -131,6 +131,17 @@ impl TextureFormat {
         matches!(self, Self::Rgba8UnormSrgb | Self::Bgra8UnormSrgb)
     }
 
+    /// Matching format with no hardware sRGB transfer, preserving channel
+    /// order and texel storage. This does not convert the stored pixels.
+    #[must_use]
+    pub const fn without_srgb(self) -> Self {
+        match self {
+            Self::Rgba8UnormSrgb => Self::Rgba8Unorm,
+            Self::Bgra8UnormSrgb => Self::Bgra8Unorm,
+            other => other,
+        }
+    }
+
     /// Whether the format has a depth plane.
     #[must_use]
     pub const fn has_depth(self) -> bool {

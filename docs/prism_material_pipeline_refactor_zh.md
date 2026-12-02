@@ -2421,6 +2421,37 @@ UV1 admission 与 paired-raster provider 契约。接线重编后完整主帧 **
 该增量不关闭完整 optical 根覆盖的 depth/shadow、GI 穿洞续追踪、透明/介质传输或
 完整 L0–L3；固定字节上界和稳定帧分配计数也不替代 GPU 时间、跨后端和 P50/P95/P99。
 
+#### 17.7.25 直接材质纹理的原始视图与显式颜色转换（2026-12-03）
+
+`GpuImage::view` 保留作者格式的硬件 transfer；材质统一通过 `material_view()` 取得没有
+硬件 sRGB 解码的视图。RGBA8/BGRA8 sRGB 图像在同一纹理上多建一个匹配的 UNORM view，
+其他格式复用默认 view，不克隆像素、不增加纹理分配或上传。RHI `without_srgb()` 保持
+通道顺序与字节布局；图片prepare显式申请 `RAW_SRGB_VIEW`，wgpu仅为该标志登记兼容格式，
+普通sRGB渲染目标不改变分配策略，不放开任意重解释。
+导入的外部纹理仍须由其原始创建方提供相应 view-format 能力。
+
+材质 heap 数组和 referenced-image cache 选择同一个 raw view。texture/slot/generation/
+sampler 身份保持原契约，材质表 ABI10 与48-byte行不变。`ImageResourceTransaction` 同时
+托管两个 view，失败回滚不影响旧发布；成功替换和 RenderAsset unload 均释放额外 view，
+线性图像不重复释放别名。默认图片消费者继续使用作者 view。
+
+直接采样的颜色/数据路径共用 `material_direct_sample_linear`，heap wrapper 先验证索引、
+generation和sampler发布再传入真实纹理；单纹理消费者可调用同一函数。所有semantic先检查
+sampler、UV范围与LOD有限性。全部semantic显式执行sampler clamp、nearest mip四舍五入
+或双mip混合，避免后端explicit-LOD nearest行为不同。颜色逐texel解码后过滤；data/normal
+仅在min/mag一致且所选整数mip不被硬件fractional clamp改变时使用页内硬件过滤，其余用
+同一checked texel路径，alpha保持线性。没有维护第二份测试算法或未调用的旧入口。
+
+CPU门禁核对raw view选择、快照ID、替换、回滚与资源计数；严格Metal门禁以生产GpuImage
+创建的真实sRGB/raw views调用同一直接采样函数。它们能验证单纹理及transfer契约，不能
+把本机缺少bindless能力的数组索引/代际整链硬件门禁记为通过。实际结果见核验§8.44。
+
+性能成本是每个准备的sRGB图片多一个view对象，已有纹理和mip字节仅上传一次；view在
+prepare冷路径创建，查询和稳定帧绑定复用不做转换或分配。GPU颜色过滤成本沿§17.7.23的
+逐texel解码与有界tap计算；data双mip最多两次页内硬件采样，特殊clamp/min-mag组合需显式
+texel过滤。此项不签发显存峰值、时间戳或P50/P95/P99，
+不关闭完整材质/传输矩阵、GI ray footprint/续追踪、作者工具、独立PT整图或多设备验收。
+
 #### 17.7.26 GI 最近有覆盖交点的 CPU 参考（2026-12-03）
 
 `trace_covered_reference` 在既有 packed-BVH 遍历内先判定 coverage，再决定是否提交最近

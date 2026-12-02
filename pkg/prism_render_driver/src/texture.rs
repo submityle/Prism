@@ -169,7 +169,9 @@ pub struct TextureViewDescriptor {
     /// A debug label surfaced in GPU tooling.
     pub label: Option<String>,
     /// The format the view reinterprets the texture as (defaults to the
-    /// texture's own format when `None`).
+    /// texture's own format when `None`). sRGB textures created with
+    /// [`TextureUsages::RAW_SRGB_VIEW`] admit their matching
+    /// [`TextureFormat::without_srgb`] view for explicit transfer.
     pub format: Option<TextureFormat>,
     /// How the view is dimensioned.
     pub dimension: TextureViewDimension,

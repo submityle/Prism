@@ -1046,6 +1046,18 @@ impl WgpuDevice {
         &self,
         descriptor: &rhi::TextureDescriptor,
     ) -> Result<rhi::TextureId, BackendError> {
+        // Opt in only for explicit raw-view users, preserving normal target
+        // allocation policy. Unrelated view formats remain invalid.
+        let raw_format = [convert::try_texture_format(
+            descriptor.format.without_srgb(),
+        )?];
+        let view_formats = if descriptor.format.is_srgb()
+            && descriptor.usage.contains(rhi::TextureUsages::RAW_SRGB_VIEW)
+        {
+            &raw_format[..]
+        } else {
+            &[]
+        };
         let texture = self.inner.device.create_texture(&wgpu::TextureDescriptor {
             label: descriptor.label.as_deref(),
             size: convert::extent3d(descriptor.size),
@@ -1054,7 +1066,7 @@ impl WgpuDevice {
             dimension: convert::texture_dimension(descriptor.dimension),
             format: convert::try_texture_format(descriptor.format)?,
             usage: convert::texture_usages(descriptor.usage),
-            view_formats: &[],
+            view_formats,
         });
         let id = lock(&self.inner.textures).insert(StoredTexture { texture });
         Ok(convert::convert_id(id))

@@ -49,6 +49,9 @@ reserved bits 和旧平面语义。光栅与 deferred 消费相同 binary16 精�
 RegisteredGeometry/CPU geometry 增加梯度和独立有效位，GI 未知足印显式零/valid0。
 材质表 ABI10、48-byte 纹理行和 GI buffer ABI3 保持；函数 ABI 源摘要随字段更新。
 设计与实跑范围见材质 §17.7.23、核验 §8.42；完整 ray footprint、全矩阵与多设备仍开放。
+后续§17.7.25/核验§8.44为sRGB图片增加同存储的raw UNORM view，material heap及cache
+统一消费该view；材质行/header/Registered函数ABI未增加格式字段。显式mip规则用于所有
+semantic，数据及normal保持线性数值。单纹理Metal证据不等于bindless数组硬件验收。
 
 ## 历史审计结论（2026-11-12，native Prism）
 

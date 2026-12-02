@@ -28,6 +28,7 @@ struct ImageResourceTransaction<'a> {
     device: &'a dyn RenderDevice,
     texture: Option<TextureId>,
     view: Option<TextureViewId>,
+    material_view: Option<TextureViewId>,
     sampler: Option<SamplerId>,
     committed: bool,
 }
@@ -38,6 +39,7 @@ impl<'a> ImageResourceTransaction<'a> {
             device,
             texture: None,
             view: None,
+            material_view: None,
             sampler: None,
             committed: false,
         }
@@ -66,6 +68,25 @@ impl<'a> ImageResourceTransaction<'a> {
         self.sampler = Some(sampler);
         sampler
     }
+
+    fn create_material_view(
+        &mut self,
+        texture: TextureId,
+        format: TextureFormat,
+    ) -> Option<TextureViewId> {
+        if !format.is_srgb() {
+            return None;
+        }
+        let view = self.device.create_texture_view(
+            texture,
+            &TextureViewDescriptor {
+                format: Some(format.without_srgb()),
+                ..Default::default()
+            },
+        );
+        self.material_view = Some(view);
+        Some(view)
+    }
 }
 
 impl Drop for ImageResourceTransaction<'_> {
@@ -75,6 +96,9 @@ impl Drop for ImageResourceTransaction<'_> {
         }
         if let Some(sampler) = self.sampler.take() {
             self.device.destroy_sampler(sampler);
+        }
+        if let Some(view) = self.material_view.take() {
+            self.device.destroy_texture_view(view);
         }
         if let Some(view) = self.view.take() {
             self.device.destroy_texture_view(view);
@@ -96,8 +120,12 @@ pub(crate) const IMAGE_TEXTURE_USAGES: TextureUsages =
 pub struct GpuImage {
     /// The texture holding the texels.
     pub texture: TextureId,
-    /// The texture's default view, what a binding binds.
+    /// The authored view, retaining the texture format's hardware transfer.
+    /// Material bindings use [`Self::material_view`] instead.
     pub view: TextureViewId,
+    // Only sRGB storage needs a second view. Other formats reuse `view`, with
+    // no additional texture allocation, upload, or per-frame conversion.
+    material_view: Option<TextureViewId>,
     /// The sampler the image declared.
     pub sampler: SamplerId,
     /// The texture's extents.
@@ -112,6 +140,17 @@ pub struct GpuImage {
 }
 
 impl GpuImage {
+    /// View exposing stored material texels without a hardware sRGB transfer.
+    /// Color decoding is controlled by material semantics; normal/data/alpha
+    /// retain their stored numeric values. The authored view is separate.
+    #[must_use]
+    pub const fn material_view(&self) -> TextureViewId {
+        match self.material_view {
+            Some(view) => view,
+            None => self.view,
+        }
+    }
+
     /// Internal test/fixture helper; production registration uses the
     /// contextual render-asset stage directly.
     pub(crate) fn prepare(
@@ -151,10 +190,16 @@ pub fn prepare_image(
     let extent = source.extent();
     let format = source.format();
     let mut transaction = ImageResourceTransaction::new(device);
-    let mut descriptor = TextureDescriptor::new_2d(extent, format, IMAGE_TEXTURE_USAGES);
+    let usage = if format.is_srgb() {
+        IMAGE_TEXTURE_USAGES | TextureUsages::RAW_SRGB_VIEW
+    } else {
+        IMAGE_TEXTURE_USAGES
+    };
+    let mut descriptor = TextureDescriptor::new_2d(extent, format, usage);
     descriptor.mip_level_count = source.mip_level_count();
     let texture = transaction.create_texture(&descriptor);
     let view = transaction.create_view(texture);
+    let material_view = transaction.create_material_view(texture, format);
 
     let desired_sampler = source.sampler();
     let (sampler, reuses_previous_sampler) = match previous {
@@ -202,6 +247,9 @@ pub fn prepare_image(
 
     transaction.commit();
     if let Some(previous) = previous {
+        if let Some(view) = previous.material_view {
+            device.destroy_texture_view(view);
+        }
         device.destroy_texture_view(previous.view);
         device.destroy_texture(previous.texture);
         if !reuses_previous_sampler {
@@ -212,6 +260,7 @@ pub fn prepare_image(
     GpuImage {
         texture,
         view,
+        material_view,
         sampler,
         extent,
         format,
@@ -263,10 +312,17 @@ impl RenderAsset for GpuImage {
 
     fn unload(prepared: &Self, device: &dyn RenderDevice) {
         device.destroy_sampler(prepared.sampler);
+        if let Some(view) = prepared.material_view {
+            device.destroy_texture_view(view);
+        }
         device.destroy_texture_view(prepared.view);
         device.destroy_texture(prepared.texture);
     }
 }
+
+#[cfg(test)]
+#[path = "../text/unit/image_material_views.rs"]
+mod material_view_tests;
 
 #[cfg(test)]
 mod tests {
