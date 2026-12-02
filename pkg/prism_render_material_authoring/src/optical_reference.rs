@@ -519,60 +519,16 @@ pub trait TerminalResolver {
         content_hash: u64,
     ) -> Option<TerminalResponse>;
 
-    /// Resolves a schema-aware parameter interpolation.
-    ///
-    /// Implementations must interpolate the authored fields for `schema` and
-    /// evaluate the resulting closure. Returning `None` keeps the reference
-    /// consumer fail-closed; it must never silently become `LayerNode::Mix`.
-    fn resolve_parameter_blend(
-        &self,
-        _schema: ClosureSchemaId,
-        _a_content_hash: u64,
-        _b_content_hash: u64,
-        _weight: f32,
-    ) -> Option<TerminalResponse> {
-        None
-    }
-
-    /// Resolves a parameter blend in full program context.
-    ///
-    /// Override this for nested authored parameter values. The default handles
-    /// two direct terminals through [`Self::resolve_parameter_blend`].
-    fn resolve_parameter_blend_program(
-        &self,
-        program: &OpticalProgram,
-        node: &OpticalNode,
-    ) -> Option<TerminalResponse> {
-        let OpticalOp::ParameterBlend { a, b, weight } = node.op else {
-            return None;
-        };
-        let (schema, a_content_hash) = terminal_identity(program, a)?;
-        let (b_schema, b_content_hash) = terminal_identity(program, b)?;
-        if schema != b_schema {
-            return None;
-        }
-        let weight = program
-            .nodes()
-            .iter()
-            .find(|candidate| candidate.id == weight)
-            .and_then(|candidate| match candidate.op {
-                OpticalOp::ScalarConstant { value } => Some(value),
-                _ => None,
-            })?;
-        self.resolve_parameter_blend(schema, a_content_hash, b_content_hash, weight)
-    }
-
-    /// Resolves a parameter blend while retaining schema evaluation errors.
-    ///
-    /// The compatibility method above is intentionally option-shaped. New
-    /// schema-aware registries override this checked entry point so malformed
-    /// payloads are reported instead of being mistaken for a missing terminal.
+    /// Resolves a parameter blend in full program context, retaining schema
+    /// evaluation errors. A resolver without an authored schema evaluator
+    /// must return `Ok(None)`; it may not fall back to response-space mixing.
     fn resolve_parameter_blend_program_checked(
         &self,
         program: &OpticalProgram,
         node: &OpticalNode,
     ) -> Result<Option<TerminalResponse>, OpticalSchemaError> {
-        Ok(self.resolve_parameter_blend_program(program, node))
+        let _ = (program, node);
+        Ok(None)
     }
 }
 
@@ -608,6 +564,14 @@ impl TerminalResolver for TerminalResponseResolver {
         content_hash: u64,
     ) -> Option<TerminalResponse> {
         self.schema_responses.get(&(schema, content_hash)).copied()
+    }
+
+    fn resolve_parameter_blend_program_checked(
+        &self,
+        _program: &OpticalProgram,
+        _node: &OpticalNode,
+    ) -> Result<Option<TerminalResponse>, OpticalSchemaError> {
+        Ok(None)
     }
 }
 
@@ -938,19 +902,6 @@ impl ResolvedValue {
             Self::Interface(_) => "interface",
             Self::Medium(_) => "medium",
         }
-    }
-}
-
-fn terminal_identity(
-    program: &OpticalProgram,
-    id: OpticalNodeId,
-) -> Option<(ClosureSchemaId, u64)> {
-    match program.nodes().iter().find(|node| node.id == id)?.op {
-        OpticalOp::SurfaceClosure {
-            schema,
-            content_hash,
-        } => Some((schema, content_hash)),
-        _ => None,
     }
 }
 

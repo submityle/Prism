@@ -10,10 +10,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use prism_render_architecture::abi::GenerationalHandle;
+use prism_render_material::execution::MaterialExecutionError;
 use prism_render_material::{
-    fallback_material_record, ClosureKind, GpuMaterialTexture, MaterialFeatureFlags, MaterialGraph,
-    MaterialRecord, MaterialRenderClass, MaterialValidationError, MaterialVtSourceSnapshot,
-    NormalizedMaterial, ProceduralVtBakeConfig, ShadingPlan,
+    compile_optical_response_body, fallback_material_record, ClosureKind, GpuMaterialTexture,
+    MaterialExecutionTables, MaterialFeatureFlags, MaterialGraph, MaterialRecord,
+    MaterialRenderClass, MaterialValidationError, MaterialVtSourceSnapshot, NormalizedMaterial,
+    OpticalCodegenError, OpticalProgram, OpticalProgramIndex, OpticalTerminalResolver,
+    ProceduralVtBakeConfig, ShadingPlan,
 };
 
 use crate::import::TextureNodeKey;
@@ -148,6 +151,9 @@ pub enum MaterialArtifactError {
     /// The lowered procedural graph cannot be admitted by the runtime graph
     /// validator without changing its semantics.
     RuntimeValidation(MaterialValidationError),
+    /// The admitted optical graph cannot be lowered into a static response
+    /// source for the immutable runtime publication snapshot.
+    OpticalCodegen(OpticalCodegenError),
 }
 
 impl fmt::Display for MaterialArtifactError {
@@ -187,6 +193,7 @@ impl fmt::Display for MaterialArtifactError {
                 "material revision {revision} exceeds the runtime u32 ABI",
             ),
             Self::RuntimeValidation(error) => write!(formatter, "{error}"),
+            Self::OpticalCodegen(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -202,6 +209,12 @@ impl From<AuthoringError> for MaterialArtifactError {
 impl From<ProceduralGraphError> for MaterialArtifactError {
     fn from(error: ProceduralGraphError) -> Self {
         Self::Procedural(error)
+    }
+}
+
+impl From<OpticalCodegenError> for MaterialArtifactError {
+    fn from(error: OpticalCodegenError) -> Self {
+        Self::OpticalCodegen(error)
     }
 }
 
@@ -241,6 +254,57 @@ pub struct MaterialRuntimeResponse {
     pub record: MaterialRecord,
     /// Validated procedural response, when the artifact contains one.
     pub procedural: Option<NormalizedMaterial>,
+    /// Budget-admitted optical program carried from the authored runtime graph.
+    pub optical_program: Option<OpticalProgram>,
+    /// Static response body generated for `optical_program`. A `Some` program
+    /// with `None` here is an explicit missing-source state and is not
+    /// publishable to an execution table.
+    pub optical_response_source: Option<String>,
+}
+
+/// Reports whether an authored runtime response has a linkable optical source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaterialOpticalSourceStatus {
+    /// The material has no optical program.
+    Absent,
+    /// The material has an admitted program but no static source.
+    Missing,
+    /// The material has an admitted program and a generated source body.
+    Ready,
+}
+
+impl MaterialRuntimeResponse {
+    /// Returns the explicit optical source state without inferring it from a
+    /// renderer-side table or from a default program.
+    #[must_use]
+    pub fn optical_source_status(&self) -> MaterialOpticalSourceStatus {
+        match (&self.optical_program, &self.optical_response_source) {
+            (None, None) => MaterialOpticalSourceStatus::Absent,
+            (Some(_), Some(source)) if !source.trim().is_empty() => {
+                MaterialOpticalSourceStatus::Ready
+            }
+            (Some(_), None) => MaterialOpticalSourceStatus::Missing,
+            (Some(_), Some(_)) => MaterialOpticalSourceStatus::Missing,
+            (None, Some(_)) => MaterialOpticalSourceStatus::Missing,
+        }
+    }
+
+    /// Publishes this response's optical program and static source into one
+    /// mutable execution-table generation. A missing source is rejected
+    /// before a plan can reference the optical entry.
+    pub fn publish_optical_program(
+        &self,
+        tables: &mut MaterialExecutionTables,
+    ) -> Result<Option<OpticalProgramIndex>, MaterialExecutionError> {
+        match (&self.optical_program, &self.optical_response_source) {
+            (None, None) => Ok(None),
+            (Some(program), Some(source)) => tables
+                .register_optical_program_with_source(program.clone(), source.clone())
+                .map(Some),
+            (Some(_), None) => Err(MaterialExecutionError::MissingOpticalResponseSource),
+            (None, Some(_)) => Err(MaterialExecutionError::MissingOpticalResponseSource),
+        }
+    }
 }
 
 impl MaterialArtifact {
@@ -476,14 +540,44 @@ impl MaterialArtifact {
         handle: GenerationalHandle,
         revision: u64,
     ) -> Result<MaterialRuntimeResponse, MaterialArtifactError> {
-        let record = self.material_record(handle, revision)?;
+        let mut record = self.material_record(handle, revision)?;
         let procedural = self
             .procedural_graph
             .as_ref()
             .map(MaterialGraph::normalize)
             .transpose()
             .map_err(MaterialArtifactError::RuntimeValidation)?;
-        Ok(MaterialRuntimeResponse { record, procedural })
+        let optical_program = procedural
+            .as_ref()
+            .and_then(|material| material.optical_program.clone());
+        record.optical_program = optical_program.clone();
+        Ok(MaterialRuntimeResponse {
+            record,
+            procedural,
+            optical_program,
+            optical_response_source: None,
+        })
+    }
+
+    /// Compiles the runtime response and lowers an admitted optical program
+    /// into a static source using the caller's immutable terminal snapshot.
+    /// The ordinary [`Self::compile_runtime_response`] method intentionally
+    /// leaves optical source absent, making accidental artifact-only
+    /// publication observable instead of inventing a fallback.
+    pub fn compile_runtime_response_with_optical_resolver<R: OpticalTerminalResolver>(
+        &self,
+        handle: GenerationalHandle,
+        revision: u64,
+        resolver: &R,
+    ) -> Result<MaterialRuntimeResponse, MaterialArtifactError> {
+        let mut response = self.compile_runtime_response(handle, revision)?;
+        if let Some(program) = response.optical_program.as_ref() {
+            response.optical_response_source = Some(
+                compile_optical_response_body(program, resolver)
+                    .map_err(MaterialArtifactError::OpticalCodegen)?,
+            );
+        }
+        Ok(response)
     }
 
     /// Converts the adapted surface to the independent path-traced reference

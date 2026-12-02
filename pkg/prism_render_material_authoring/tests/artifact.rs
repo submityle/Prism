@@ -640,8 +640,8 @@ fn artifact_parameter_blend_reaches_static_runtime_source_through_authoring_reso
         .optical_response_source
         .as_deref()
         .expect("parameter blend has a static source");
-    assert!(source.contains("vec3<f32>(0.250000000, 0.250000000, 0.250000000)"));
-    assert!(source.contains("vec3<f32>(0.750000000, 0.750000000, 0.750000000)"));
+    assert!(source.contains("vec3<f32>(0.25, 0.25, 0.25)"));
+    assert!(source.contains("vec3<f32>(0.75, 0.75, 0.75)"));
     assert!(source.contains("optical_r3"));
 }
 

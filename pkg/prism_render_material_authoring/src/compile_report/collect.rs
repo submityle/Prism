@@ -1,0 +1,389 @@
+//! Collect only quantities justified by public immutable compiler outputs.
+
+use super::*;
+use core::mem::size_of;
+use prism_render_material::{GpuMaterialTexture, GpuSurfaceParameters, ShadingPlan};
+
+pub(super) fn unknown_costs() -> BTreeMap<CompileResource, CompileObservation<u64>> {
+    use CompileResource::*;
+    let mut costs = BTreeMap::new();
+    for resource in [
+        OpticalNodes,
+        OpticalEdges,
+        OpticalDepth,
+        OpticalParameterWords,
+        OpticalParameterBytesEstimate,
+        OpticalReservedTextureBindings,
+        OpticalInstructionCost,
+        TerminalNodes,
+        LayerNodes,
+        TextureRows,
+        TextureRowBytes,
+        SurfaceParameterBytes,
+        SourceTextureBytes,
+        OpticalSourceBytes,
+    ] {
+        costs.insert(
+            resource,
+            CompileObservation::Unknown(CompileUnknown::NotProvided),
+        );
+    }
+    for resource in [
+        MaximumActiveClosures,
+        ExpandedInstructions,
+        TextureQueries,
+        VtQueries,
+        TemporaryValues,
+    ] {
+        costs.insert(
+            resource,
+            CompileObservation::Unknown(CompileUnknown::NotDerivable),
+        );
+    }
+    for resource in [
+        PersistentGpuBytes,
+        TransientGpuBytes,
+        GpuTimeNanoseconds,
+        Registers,
+        SpillBytes,
+    ] {
+        costs.insert(
+            resource,
+            CompileObservation::Unknown(CompileUnknown::NotMeasured),
+        );
+    }
+    costs
+}
+
+pub(super) fn collect_input(report: &mut CompileReport, request: &CompileReportRequest<'_>) {
+    match request.input {
+        CompileReportInput::Optical { program, source } => {
+            collect_program(report, request, program);
+            collect_source(report, request, source);
+        }
+        CompileReportInput::Rejected(error) => {
+            diagnostics::optical_error(report, request, error);
+        }
+        CompileReportInput::Artifact { artifact, response } => {
+            collect_artifact(report, artifact);
+            match response {
+                Err(error) => diagnostics::artifact_error(report, request, error),
+                Ok(response) => {
+                    report.response_plan = Some(response.record.response_plan.clone());
+                    if let Some(program) = &response.optical_program {
+                        collect_program(report, request, program);
+                        collect_source(
+                            report,
+                            request,
+                            Ok(response.optical_response_source.as_deref()),
+                        );
+                    } else {
+                        report.path = if response.record.response_plan == ShadingPlan::default() {
+                            CompilePath::SurfaceFastPath
+                        } else {
+                            CompilePath::ExistingResponsePlan
+                        };
+                        report.required_capabilities.insert(match report.path {
+                            CompilePath::SurfaceFastPath => CompileCapability::SurfaceFastPath,
+                            _ => CompileCapability::ExistingResponsePlan,
+                        });
+                        absent_optical_costs(report);
+                        if response.optical_response_source.is_some() {
+                            inconsistent(
+                                report,
+                                request,
+                                "optical source exists without an optical program",
+                            );
+                        }
+                    }
+                    check_snapshot(report, request, artifact, response);
+                }
+            }
+        }
+    }
+}
+
+fn check_snapshot(
+    report: &mut CompileReport,
+    request: &CompileReportRequest<'_>,
+    artifact: &MaterialArtifact,
+    response: &MaterialRuntimeResponse,
+) {
+    let normalized_program = response
+        .procedural
+        .as_ref()
+        .and_then(|value| value.optical_program.as_ref());
+    let declares_optical = artifact
+        .procedural_graph
+        .as_ref()
+        .is_some_and(|graph| graph.optical_graph.is_some());
+    if response.record.optical_program != response.optical_program
+        || normalized_program != response.optical_program.as_ref()
+        || declares_optical != response.optical_program.is_some()
+    {
+        inconsistent(
+            report,
+            request,
+            "artifact, normalized response and record disagree on the optical program",
+        );
+    }
+    if artifact.procedural_graph.is_some() != response.procedural.is_some()
+        || artifact.texture_rows() != response.record.textures
+        || artifact.plan != response.record.response_plan
+        || artifact.surface.parameters != response.record.surface
+        || artifact.render_class != response.record.render_class
+        || artifact.render_domain != response.record.render_domain
+    {
+        inconsistent(
+            report,
+            request,
+            "artifact and compiled record disagree on surface, plan, domain or texture rows",
+        );
+    }
+    if artifact.procedural_source.is_some() != artifact.procedural_publication.is_some() {
+        inconsistent(
+            report,
+            request,
+            "procedural source and publication metadata must be present together",
+        );
+    }
+}
+
+fn inconsistent(report: &mut CompileReport, request: &CompileReportRequest<'_>, reason: &str) {
+    diagnostics::push(
+        report,
+        request,
+        CompileReportDiagnosticCode::InconsistentArtifact,
+        CompileDecision::Rejected,
+        reason.to_owned(),
+        &[],
+    );
+}
+
+fn collect_artifact(report: &mut CompileReport, artifact: &MaterialArtifact) {
+    use CompileResource::*;
+    let rows = count(artifact.texture_rows().len());
+    report.costs.insert(
+        TextureRowBytes,
+        multiply(&rows, size_of::<GpuMaterialTexture>()),
+    );
+    report.costs.insert(TextureRows, rows);
+    report.costs.insert(
+        SurfaceParameterBytes,
+        count(size_of::<GpuSurfaceParameters>()),
+    );
+    let source_bytes = artifact
+        .textures
+        .iter()
+        .map(|texture| texture.source.byte_len())
+        .chain(
+            artifact
+                .procedural_source
+                .iter()
+                .map(prism_render_material::MaterialVtSourceSnapshot::byte_len),
+        )
+        .try_fold(0_u64, u64::checked_add);
+    report.costs.insert(
+        SourceTextureBytes,
+        source_bytes.map_or(
+            CompileObservation::Unknown(CompileUnknown::Overflow),
+            CompileObservation::Known,
+        ),
+    );
+    if !artifact.textures.is_empty() || artifact.procedural_source.is_some() {
+        report
+            .required_capabilities
+            .insert(CompileCapability::MaterialVt);
+    }
+}
+
+fn collect_source(
+    report: &mut CompileReport,
+    request: &CompileReportRequest<'_>,
+    source: Result<Option<&str>, &OpticalCodegenError>,
+) {
+    match source {
+        Ok(Some(source)) if !source.trim().is_empty() => {
+            report
+                .costs
+                .insert(CompileResource::OpticalSourceBytes, count(source.len()));
+        }
+        Ok(_) => {
+            let root = diagnostics::root_nodes(report);
+            diagnostics::push(
+                report,
+                request,
+                CompileReportDiagnosticCode::MissingOpticalSource,
+                CompileDecision::Incomplete,
+                "admitted optical IR has no generated static response body".to_owned(),
+                &root,
+            );
+        }
+        Err(error) => {
+            report.costs.insert(
+                CompileResource::OpticalSourceBytes,
+                CompileObservation::Unknown(CompileUnknown::CompilationFailed),
+            );
+            diagnostics::codegen_error(report, request, error);
+        }
+    }
+}
+
+fn collect_program(
+    report: &mut CompileReport,
+    request: &CompileReportRequest<'_>,
+    program: &OpticalProgram,
+) {
+    report.path = CompilePath::StaticOpticalProgram;
+    report.topology_hash = Some(program.hash());
+    report.optical_cost = Some(program.cost());
+    report
+        .required_capabilities
+        .insert(CompileCapability::StaticOpticalProgram);
+    let indices: BTreeMap<_, _> = program
+        .topological_order()
+        .enumerate()
+        .map(|(index, id)| (id, index))
+        .collect();
+    report.root = indices.get(&program.root()).copied();
+    let mut schemas = BTreeMap::new();
+    let mut terminals = 0_u64;
+    let mut layers = 0_u64;
+    for node in program.nodes() {
+        let schema = match &node.op {
+            OpticalOp::SurfaceClosure { schema, .. } => {
+                terminals += 1;
+                report.schemas.insert(*schema);
+                Some(*schema)
+            }
+            OpticalOp::ParameterBlend { a, .. } => schemas.get(a).copied().flatten(),
+            _ => None,
+        };
+        schemas.insert(node.id, schema);
+        if matches!(&node.op, OpticalOp::Layer { .. }) {
+            layers += 1;
+        }
+        if let Some(capability) = capability(&node.op) {
+            report.required_capabilities.insert(capability);
+        }
+        let inputs = dependencies(&node.op)
+            .into_iter()
+            .filter_map(|(input, id)| {
+                indices.get(&id).map(|index| CompileReportEdge {
+                    input,
+                    node: *index,
+                })
+            })
+            .collect();
+        report.nodes.push(CompileReportNode {
+            source: CompileNodeReference {
+                node: node.id,
+                canonical_index: indices.get(&node.id).copied(),
+                source: request.sources.get(&node.id).cloned(),
+            },
+            operation: node.op.clone(),
+            inputs,
+            schema,
+        });
+    }
+    insert_ir_costs(report, program.cost());
+    report.costs.insert(
+        CompileResource::TerminalNodes,
+        CompileObservation::Known(terminals),
+    );
+    report.costs.insert(
+        CompileResource::LayerNodes,
+        CompileObservation::Known(layers),
+    );
+}
+
+fn absent_optical_costs(report: &mut CompileReport) {
+    insert_ir_costs(report, OpticalCost::default());
+    for resource in [
+        CompileResource::TerminalNodes,
+        CompileResource::LayerNodes,
+        CompileResource::OpticalSourceBytes,
+    ] {
+        report.costs.insert(resource, CompileObservation::Known(0));
+    }
+}
+
+fn insert_ir_costs(report: &mut CompileReport, cost: OpticalCost) {
+    use CompileResource::*;
+    for (resource, value) in [
+        (OpticalNodes, cost.nodes),
+        (OpticalEdges, cost.edges),
+        (OpticalDepth, cost.depth),
+        (OpticalReservedTextureBindings, cost.texture_bindings),
+    ] {
+        report
+            .costs
+            .insert(resource, CompileObservation::Known(value));
+    }
+    report.costs.insert(
+        OpticalParameterWords,
+        CompileObservation::Estimated(cost.parameter_words),
+    );
+    report.costs.insert(
+        OpticalInstructionCost,
+        CompileObservation::Estimated(cost.instruction_cost),
+    );
+    report.costs.insert(
+        OpticalParameterBytesEstimate,
+        cost.parameter_words.checked_mul(4).map_or(
+            CompileObservation::Unknown(CompileUnknown::Overflow),
+            CompileObservation::Estimated,
+        ),
+    );
+}
+
+pub(super) fn capability(op: &OpticalOp) -> Option<CompileCapability> {
+    match op {
+        OpticalOp::ParameterBlend { .. } => Some(CompileCapability::ParameterBlend),
+        OpticalOp::Mix { .. } => Some(CompileCapability::Mix),
+        OpticalOp::Layer { .. } => Some(CompileCapability::OrderedLayer),
+        OpticalOp::Coverage { .. } => Some(CompileCapability::Coverage),
+        _ => None,
+    }
+}
+
+fn dependencies(op: &OpticalOp) -> Vec<(&'static str, OpticalNodeId)> {
+    match op {
+        OpticalOp::ParameterBlend { a, b, weight } | OpticalOp::Mix { a, b, weight } => {
+            vec![("a", *a), ("b", *b), ("weight", *weight)]
+        }
+        OpticalOp::Layer {
+            top,
+            bottom,
+            interface,
+            medium,
+        } => vec![
+            ("top", *top),
+            ("bottom", *bottom),
+            ("interface", *interface),
+            ("medium", *medium),
+        ],
+        OpticalOp::Coverage { surface, mask } => vec![("surface", *surface), ("mask", *mask)],
+        _ => Vec::new(),
+    }
+}
+
+fn count(value: usize) -> CompileObservation<u64> {
+    u64::try_from(value).map_or(
+        CompileObservation::Unknown(CompileUnknown::Overflow),
+        CompileObservation::Known,
+    )
+}
+
+fn multiply(value: &CompileObservation<u64>, width: usize) -> CompileObservation<u64> {
+    match value {
+        CompileObservation::Known(value) => u64::try_from(width)
+            .ok()
+            .and_then(|width| value.checked_mul(width))
+            .map_or(
+                CompileObservation::Unknown(CompileUnknown::Overflow),
+                CompileObservation::Known,
+            ),
+        other => other.clone(),
+    }
+}

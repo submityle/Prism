@@ -18,6 +18,7 @@
 mod archetype;
 mod artifact;
 mod author_node;
+pub mod compile_report;
 mod diagnostic;
 mod evaluator;
 mod export;
@@ -36,6 +37,7 @@ pub use artifact::{
     MaterialRuntimeResponse, MaterialVtAuthoringBinding, MaterialVtPublication,
 };
 pub use author_node::{author_node_identity, author_node_manifest, AuthorNodeIdentity};
+pub use compile_report::{compile_report, CompileReport, CompileReportInput, CompileReportRequest};
 pub use diagnostic::{AuthoringError, Diagnostic, DiagnosticCode, Severity, SourceLocation};
 pub use evaluator::{evaluate_connection, evaluate_connection_at_shade_time};
 pub use export::export_materialx;
