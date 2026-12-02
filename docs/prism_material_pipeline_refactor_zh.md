@@ -1896,6 +1896,16 @@ punctual 光。面积光、IBL、ambient 的完整积分需要 lighting owner �
 编译结果和目标报告。报告区分结构确证、编译器估算和未知测量，输出有序拓扑/schema、能力、
 预算决策、源节点和近似/替代资产诊断。终端节点数不是活动 BSDF 瓣数，IR instruction cost
 不是机器指令数，静态字节数不是峰值 GPU 驻留；缺少这些证据时报告保留 Unknown/Unverified。
+
+**运行时预算报告 v2（2026-12-02）**：bound directional 编译提供同入口的目标报告，新增
+实际 optical span 的 word/byte 数、独立终端槽数量及层专属纹理行数。数值由已验证的布局和
+资源分区取得，包含参数块 header，但不包含基础 surface、allocator 对齐和 COW 双版本。
+目标必须声明 `RuntimeOpticalParameters` 能力；严格字节额度可在资产发布前拒绝超额产物。
+无 optical span 的普通材质为确证零；只有 IR、缺少编译产物时保持未知，错误归属或纹理
+分区直接拒绝，不能以零字节通过预算。报告仍保留原编译结果，由调用方执行准入决策。
+该统计在作者冷路径执行，不新增 GPU binding 或逐像素成本；fetch、寄存器、驻留和毫秒数
+仍需各自证据。它改善性能准入、作者诊断、维护与扩展，并保留画质/时序/恢复的独立门禁。
+调用方必须检查 target admission，不能因返回了可编译 response 就绕过目标 profile 的拒绝。
 调用方必须检查 target admission，不能因返回了可编译 response 就绕过目标 profile 的拒绝。
 
 #### 17.7.9 静态方向性 GPU 分层开发增量（2026-12-02）

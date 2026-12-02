@@ -13,6 +13,10 @@ pub(super) fn unknown_costs() -> BTreeMap<CompileResource, CompileObservation<u6
         OpticalDepth,
         OpticalParameterWords,
         OpticalParameterBytesEstimate,
+        RuntimeOpticalParameterWords,
+        RuntimeOpticalParameterBytes,
+        RuntimeOpticalTerminals,
+        LayerTextureRows,
         OpticalReservedTextureBindings,
         OpticalInstructionCost,
         TerminalNodes,
@@ -70,6 +74,7 @@ pub(super) fn collect_input(report: &mut CompileReport, request: &CompileReportR
                 Err(error) => diagnostics::artifact_error(report, request, error),
                 Ok(response) => {
                     report.response_plan = Some(response.record.response_plan.clone());
+                    collect_runtime_parameters(report, request, response);
                     if let Some(program) = &response.optical_program {
                         collect_program(report, request, program);
                         collect_source(
@@ -101,6 +106,60 @@ pub(super) fn collect_input(report: &mut CompileReport, request: &CompileReportR
             }
         }
     }
+}
+
+fn collect_runtime_parameters(
+    report: &mut CompileReport,
+    request: &CompileReportRequest<'_>,
+    response: &MaterialRuntimeResponse,
+) {
+    use CompileResource::*;
+    let resources = [
+        RuntimeOpticalParameterWords,
+        RuntimeOpticalParameterBytes,
+        RuntimeOpticalTerminals,
+        LayerTextureRows,
+    ];
+    let Some(data) = response.record.optical_parameters.as_ref() else {
+        for resource in resources {
+            report.costs.insert(resource, CompileObservation::Known(0));
+        }
+        return;
+    };
+    report
+        .required_capabilities
+        .insert(CompileCapability::RuntimeOpticalParameters);
+    if !response
+        .optical_program
+        .as_ref()
+        .is_some_and(|p| data.layout().matches(p))
+        || data.validate_textures(&response.record.textures).is_err()
+    {
+        for resource in resources {
+            report.costs.insert(
+                resource,
+                CompileObservation::Unknown(CompileUnknown::CompilationFailed),
+            );
+        }
+        inconsistent(
+            report,
+            request,
+            "runtime optical layout or texture partition does not belong to the compiled response",
+        );
+        return;
+    }
+    let words = CompileObservation::Known(u64::from(data.layout().word_count()));
+    report
+        .costs
+        .insert(RuntimeOpticalParameterBytes, multiply(&words, 4));
+    report.costs.insert(RuntimeOpticalParameterWords, words);
+    report
+        .costs
+        .insert(RuntimeOpticalTerminals, count(data.layout().slots().len()));
+    report.costs.insert(
+        LayerTextureRows,
+        CompileObservation::Known(u64::from(data.texture_count() - data.base_texture_count())),
+    );
 }
 
 fn check_snapshot(

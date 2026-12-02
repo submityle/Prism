@@ -1778,6 +1778,23 @@ CPU 改为直接使用双侧界面 Fresnel；GPU 近似和门槛均未改。新�
   动态 IOR、吸收/厚度、Mix/Coverage、损坏数据清零和恢复。此为局部 fixture 对照，含仍在
   开发中的 v3 输入路径，不能外推为默认资产主帧、独立 PT 或完整生产分层验收。
 
+### 8.31.b 2026-12-02 运行时 optical span 预算报告
+
+编译报告升级为 v2，新增确证的 `RuntimeOpticalParameterWords`、
+`RuntimeOpticalParameterBytes`、`RuntimeOpticalTerminals` 和 `LayerTextureRows`。
+`compile_runtime_response_with_bound_directional_report` 同时保留原始编译结果与目标裁决，
+发布调用方必须检查裁决。新的 `RuntimeOpticalParameters` 能力避免仅支持静态源码的目标
+误收参数块 ABI；完整 span 字节额度按真实布局判定，基础 surface、对齐和 COW 另计。
+无 span 为零、仅 IR 为未知，错误的 program/layout/纹理分区拒绝且保持统计未知。
+
+- authoring 全 targets **100 passed / 0 failed**，其中 compile-report **18 passed**。
+  新门禁覆盖实际 pack 长度、层纹理分区计数、精确字节预算边界、缺失能力、错误资源、
+  普通材质与缺少产物的区别，以及“编译成功但预算拒绝”的原结果保留。
+- 同一工作树物理 Metal 分层最终回归 **9 passed / 0 failed / 0 ignored**，包括 §8.31.a
+  的低 IOR 比值修正；app material/composite CPU 契约 **46 passed / 0 failed**。
+- 报告不把字节数或 IR cost 转换成 GPU 毫秒、查询数或峰值显存。本轮不关闭 P50/P95/P99
+  帧预算、默认资产主帧、独立 PT、共享覆盖和完整 Substrate 生产交付。
+
 ## 8.32 2026-12-02 Bevy-free Native app 编译与本轮收口核对
 
 - 以独立临时 target 执行 `cargo check --offline -p prism_render_app --lib --jobs 1`，退出码为

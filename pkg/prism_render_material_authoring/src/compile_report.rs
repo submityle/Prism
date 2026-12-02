@@ -21,7 +21,7 @@ mod diagnostics;
 mod tests;
 
 /// Version of this report's data contract, independent of the optical IR.
-pub const COMPILE_REPORT_VERSION: u16 = 1;
+pub const COMPILE_REPORT_VERSION: u16 = 2;
 
 /// Evidence behind a value. Unknown values never behave like zero.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,6 +58,8 @@ pub enum CompileCapability {
     ExistingResponsePlan,
     /// Static optical response source can be consumed by the target.
     StaticOpticalProgram,
+    /// The target validates and consumes a versioned runtime optical span.
+    RuntimeOpticalParameters,
     /// Schema-aware parameter interpolation.
     ParameterBlend,
     /// Area-fraction optical response mixture.
@@ -84,6 +86,16 @@ pub enum CompileResource {
     OpticalParameterWords,
     /// Parameter-word estimate multiplied by four; not GPU residency.
     OpticalParameterBytesEstimate,
+    /// Exact serialized optical parameter span length, including its header.
+    /// Excludes the base surface block, allocator alignment and COW copies.
+    RuntimeOpticalParameterWords,
+    /// Exact span byte length; this is neither residency nor a GPU measurement.
+    RuntimeOpticalParameterBytes,
+    /// Independently sampled terminal slots in the frozen runtime layout.
+    RuntimeOpticalTerminals,
+    /// Layer-owned texture rows, excluding the base prefix. This is a resource
+    /// count, not a measured or estimated number of shader texture fetches.
+    LayerTextureRows,
     /// Bindings reserved by OpticalCost; excludes opaque terminal internals.
     OpticalReservedTextureBindings,
     /// IR instruction cost units; not machine instructions.
@@ -451,6 +463,33 @@ pub fn compile_report(request: CompileReportRequest<'_>) -> CompileReport {
 }
 
 impl MaterialArtifact {
+    /// Compile the runtime-bound directional path and report its actual packed
+    /// optical span against the target policy. Compiler errors and successful
+    /// outputs are preserved; callers enforce `report.decision` before publish.
+    /// Residency, texture fetches and GPU duration still need separate evidence.
+    #[must_use]
+    pub fn compile_runtime_response_with_bound_directional_report(
+        &self,
+        handle: prism_render_architecture::abi::GenerationalHandle,
+        revision: u64,
+        resolver: &impl prism_render_material::directional_codegen::DirectionalOpticalResolver,
+        profile: &CompileReportProfile,
+    ) -> (
+        Result<MaterialRuntimeResponse, MaterialArtifactError>,
+        CompileReport,
+    ) {
+        let result = self
+            .compile_runtime_response_with_bound_directional_resolver(handle, revision, resolver);
+        let report = compile_report(CompileReportRequest::new(
+            CompileReportInput::Artifact {
+                artifact: self,
+                response: result.as_ref(),
+            },
+            profile,
+        ));
+        (result, report)
+    }
+
     /// Compile through the existing production resolver entry and return its
     /// original result together with a deterministic target report.
     ///

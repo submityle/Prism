@@ -1,6 +1,9 @@
 //! CPU-only contract tests. Kept under compile_report to respect task scope.
 
 use super::*;
+
+#[path = "../../text/unit/runtime_budget.rs"]
+mod runtime_budget;
 use core::mem::size_of;
 use prism_render_architecture::abi::GenerationalHandle;
 use prism_render_material::{
