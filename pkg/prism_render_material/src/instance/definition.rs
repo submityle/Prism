@@ -54,7 +54,7 @@ impl MaterialDefinition {
             || descriptor.reference.revision == 0
             || descriptor.compiled_artifact == [0; 32]
             || descriptor.graph.nodes.len() > 1024
-            || descriptor.override_schema.fields.len() > MAX_INSTANCE_OVERRIDES
+            || descriptor.override_schema.fields.len() > MAX_INSTANCE_SCHEMA_FIELDS
         {
             return Err(InstanceValidationError::InvalidDefinition);
         }
@@ -72,6 +72,12 @@ impl MaterialDefinition {
             || template.response_plan != normalized.plan
             || template.optical_program != normalized.optical_program
             || !matches!(template.surface.thin_walled, 0.0 | 1.0)
+            || template.optical_parameters.as_ref().is_some_and(|p| {
+                !template
+                    .optical_program
+                    .as_ref()
+                    .is_some_and(|program| p.layout().matches(program))
+            })
         {
             return Err(InstanceValidationError::InvalidDefinition);
         }
@@ -381,6 +387,12 @@ fn layout_hash(record: &MaterialRecord) -> u64 {
     let mut hash = ContentHasher::new();
     hash.text("Prism.MaterialLayout.v1");
     hash.u32(crate::MATERIAL_ABI_VERSION);
+    hash.u64(
+        record
+            .optical_parameters
+            .as_ref()
+            .map_or(0, |p| p.layout().hash()),
+    );
     hash.u32(record.domain as u32);
     hash.u32(record.render_domain as u32);
     hash.u32(record.lobe_mask().0);
@@ -409,6 +421,7 @@ pub enum InstanceValidationError {
     InvalidHandle,
     StaleRevision,
     Registry(crate::MaterialRegistryError),
+    Optical(crate::OpticalCodegenError),
     UnknownDefinition(MaterialDefinitionRef),
     UnknownField(String),
     DuplicateField(String),

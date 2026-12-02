@@ -12,7 +12,7 @@ const CLST_MAGIC: u32 = 0x54534c43u;
 const CLST_VERSION_V3: u32 = 3u;
 const CLST_PAGE_ROW_WORDS: u32 = 8u;
 const CLST_CLUSTER_ROW_WORDS: u32 = 8u;
-const PRISM_MATERIAL_HEADER_WORDS: u32 = 29u; // GpuMaterialHeader is 116 bytes.
+const PRISM_MATERIAL_HEADER_WORDS: u32 = 31u; // GpuMaterialHeader ABI9 is 124 bytes.
 const PRISM_LOBE_ALL: u32 = 458879u;
 const PRISM_LOBE_EMISSION: u32 = 1u;
 const PRISM_LOBE_CLEARCOAT: u32 = 2u;
@@ -128,7 +128,7 @@ struct SceneTransform {
     rows: array<vec4<f32>, 3>,
 };
 
-// GpuMaterialHeader ABI v8, 29 words / 116 bytes. Keep field order identical
+// GpuMaterialHeader ABI v9, 31 words / 124 bytes. Keep field order identical
 // to prism_render_material::GpuMaterialHeader and material.wesl.
 struct MaterialHeader {
     generation: u32,
@@ -160,6 +160,8 @@ struct MaterialHeader {
     execution_package_index: u32,
     execution_permutation_low: u32,
     execution_permutation_high: u32,
+    optical_parameter_offset: u32,
+    optical_parameter_size: u32,
 };
 
 // Canonical GpuMaterialTexture row (32-byte storage ABI). Texture rows are

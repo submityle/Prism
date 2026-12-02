@@ -1086,7 +1086,11 @@ impl MaterialParameterBuffers {
             }
 
             let packed = record.packed_parameters();
-            let block = packed.pack();
+            let mut block = packed.pack();
+            let surface_words = block.len() as u32;
+            if let Some(optical) = &record.optical_parameters {
+                block.extend(optical.pack());
+            }
             let len = block.len() as u32;
 
             let placement = match self.placements.get(&index) {
@@ -1114,6 +1118,13 @@ impl MaterialParameterBuffers {
             }
 
             let start = placement.offset as usize;
+            if record.optical_parameters.is_some() {
+                let owner = surface_words as usize
+                    + prism_render_material::directional_parameters::DIRECTIONAL_PARAMETER_OWNER_WORD;
+                block[owner..owner + 3].copy_from_slice(&[
+                    placement.offset, record.handle.generation, record.revision,
+                ]);
+            }
             let slot = &mut self.words[start..start + len as usize];
             if slot != block.as_slice() {
                 slot.copy_from_slice(&block);
@@ -1161,6 +1172,10 @@ impl MaterialParameterBuffers {
                 epoch,
                 execution,
             );
+            if record.optical_parameters.is_some() {
+                row.optical_parameter_offset = placement.offset + surface_words;
+                row.optical_parameter_size = len - surface_words;
+            }
             let [wetness, snow, damage, dissolve] = dynamic.to_words();
             row.dynamic_wetness = wetness;
             row.dynamic_snow = snow;

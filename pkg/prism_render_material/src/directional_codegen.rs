@@ -38,7 +38,7 @@ impl DirectionalOpticalTerminal {
         Ok(terminal)
     }
 
-    fn validate(&self) -> Result<(), OpticalCodegenError> {
+    pub(crate) fn validate(&self) -> Result<(), OpticalCodegenError> {
         let words: &[f32] = bytemuck::cast_slice(core::slice::from_ref(&self.parameters));
         let n2: f32 = self.normal.iter().map(|v| v * v).sum();
         let t2: f32 = self.tangent.iter().map(|v| v * v).sum();
@@ -64,6 +64,7 @@ impl DirectionalOpticalTerminal {
             || !(0.0..=1.0).contains(&self.parameters.geometry_opacity)
             || self.parameters.specular_ior <= 0.0
             || self.parameters.index_of_refraction <= 0.0
+            || !matches!(self.parameters.thin_walled, 0.0 | 1.0)
         {
             return Err(OpticalCodegenError::InvalidTerminalPayload);
         }
@@ -111,6 +112,26 @@ pub fn compile_directional_optical_response_body(
     program: &OpticalProgram,
     resolver: &impl DirectionalOpticalResolver,
 ) -> Result<String, OpticalCodegenError> {
+    compile_directional(program, Some(resolver), None)
+}
+
+/// Runtime parameters use a checked span and a frozen layout. Neither current
+/// values nor heap placement are emitted into executable source.
+pub fn compile_bound_directional_response_body(
+    program: &OpticalProgram,
+    layout: &crate::directional_parameters::DirectionalParameterLayout,
+) -> Result<String, OpticalCodegenError> {
+    if !layout.matches(program) {
+        return Err(OpticalCodegenError::InvalidTerminalPayload);
+    }
+    compile_directional(program, None, Some(layout))
+}
+
+fn compile_directional(
+    program: &OpticalProgram,
+    resolver: Option<&dyn DirectionalOpticalResolver>,
+    layout: Option<&crate::directional_parameters::DirectionalParameterLayout>,
+) -> Result<String, OpticalCodegenError> {
     let indices: BTreeMap<_, _> = program
         .nodes()
         .iter()
@@ -127,24 +148,41 @@ pub fn compile_directional_optical_response_body(
             })
     };
     let mut source = String::from("var layer_invalid: RegisteredOpticalResponse;\nif(lighting.directional_count>1024u || lighting.punctual_count>1024u || lighting.area_count!=0u || lighting.environment.flags==2u || lighting.environment.flags==3u || any(lighting.diffuse_irradiance!=vec3<f32>(0.0)) || any(lighting.environment_radiance!=vec3<f32>(0.0))) {return layer_invalid;}\nlet layer_geometry_normal = normalize(surface.geometry.normal);\nlet layer_view = normalize(surface.frame.view);\n");
+    if let Some(layout) = layout {
+        source.push_str(&format!(
+            "if(!prism_layer_block_matches(custom,{}u,{}u,{}u)) {{return layer_invalid;}}\n",
+            layout.hash() as u32,
+            (layout.hash() >> 32) as u32,
+            layout.word_count()
+        ));
+    }
     for (i, node) in program.nodes().iter().enumerate() {
-        let terminal = match node.op {
-            OpticalOp::SurfaceClosure {
-                schema,
-                content_hash,
-            } => Some(resolver.terminal(schema, content_hash).ok_or(
-                OpticalCodegenError::MissingTerminal {
-                    node: node.id,
+        if let Some(layout) = layout {
+            if let Some(slot) = layout.slots().iter().find(|slot| slot.node == node.id) {
+                emit_bound_terminal(&mut source, i, slot);
+            }
+        }
+        let terminal = if let Some(resolver) = resolver {
+            match node.op {
+                OpticalOp::SurfaceClosure {
                     schema,
                     content_hash,
-                },
-            )?),
-            OpticalOp::ParameterBlend { .. } => Some(
-                resolver
-                    .parameter_blend(program, node.id)
-                    .ok_or(OpticalCodegenError::ParameterBlendUnavailable { node: node.id })?,
-            ),
-            _ => None,
+                } => Some(resolver.terminal(schema, content_hash).ok_or(
+                    OpticalCodegenError::MissingTerminal {
+                        node: node.id,
+                        schema,
+                        content_hash,
+                    },
+                )?),
+                OpticalOp::ParameterBlend { .. } => Some(
+                    resolver
+                        .parameter_blend(program, node.id)
+                        .ok_or(OpticalCodegenError::ParameterBlendUnavailable { node: node.id })?,
+                ),
+                _ => None,
+            }
+        } else {
+            None
         };
         if let Some(terminal) = terminal {
             terminal.validate()?;
@@ -248,6 +286,21 @@ fn emit_terminal(out: &mut String, i: usize, t: DirectionalOpticalTerminal) {
     fuzz_color=rgb(p.fuzz_color),subsurface_color=rgb(p.subsurface_color),subsurface_radius_scale=rgb(p.subsurface_radius_scale),
     emissive=rgb(p.emission_color).map(|v|v*p.emission_luminance)}
     out.push_str(&format!("layer_s{i}.coat_tangent=layer_tangent{i}; layer_s{i}.glint_cell=surface.geometry.uv;\nlet layer_beam{i}={}; let layer_o{i}=layer_beam{i}; let layer_e{i}=layer_s{i}.emissive; let layer_c{i}={:?};\nlet layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n",v3(t.beam_transmittance),p.geometry_opacity));
+}
+
+fn emit_bound_terminal(
+    out: &mut String,
+    i: usize,
+    slot: &crate::directional_parameters::DirectionalParameterSlot,
+) {
+    let base = slot.offset_words;
+    let count = slot.surface_words;
+    let v = |start| {
+        format!("vec3<f32>(bitcast<f32>(prism_layer_parameter_word(custom,{}u)),bitcast<f32>(prism_layer_parameter_word(custom,{}u)),bitcast<f32>(prism_layer_parameter_word(custom,{}u)))",base+count+start,base+count+start+1,base+count+start+2)
+    };
+    out.push_str(&format!("var layer_words{i}:array<u32,{}>;\nfor(var layer_word{i}=0u;layer_word{i}<{count}u;layer_word{i}+=1u) {{let word=prism_layer_parameter_word(custom,{base}u+layer_word{i}); if(!prism_optical_finite(bitcast<f32>(word))) {{return layer_invalid;}} layer_words{i}[layer_word{i}]=word;}}\nlet layer_parameters{i}=prism_layer_decode_surface(layer_words{i},{}u);\nlet layer_nn{i}={}; let layer_tt{i}={}; let layer_beam{i}={};\n",
+        crate::SURFACE_MAX_WORDS, crate::directional_parameters::DIRECTIONAL_PARAMETER_LOBES.bits(),v(0),v(3),v(6)));
+    out.push_str(&format!("if(!prism_layer_frame_valid(layer_nn{i},layer_tt{i},layer_beam{i}) || layer_parameters{i}.geometry_opacity<0.0 || layer_parameters{i}.geometry_opacity>1.0 || layer_parameters{i}.specular_ior<=0.0 || layer_parameters{i}.index_of_refraction<=0.0 || (layer_parameters{i}.thin_walled!=0.0 && layer_parameters{i}.thin_walled!=1.0)) {{return layer_invalid;}}\nlet layer_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tr{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tr{i}-layer_n{i}*dot(layer_tr{i},layer_n{i}));\nlet layer_f{i}=RegisteredFrame(layer_n{i},layer_view,layer_tangent{i},cross(layer_n{i},layer_tangent{i}));\nlet layer_s{i}=prism_layer_surface(layer_parameters{i},layer_f{i});\nlet layer_e{i}=layer_s{i}.emissive; let layer_c{i}=layer_parameters{i}.geometry_opacity; let layer_o{i}=layer_beam{i};\nlet layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"));
 }
 
 #[cfg(test)]

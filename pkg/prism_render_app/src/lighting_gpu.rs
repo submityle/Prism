@@ -1543,6 +1543,7 @@ fn composite_registered_header(header: PrismMaterialHeader) -> RegisteredHeader 
         header.dynamic_dissolve, header.execution_plan_index,
         header.execution_program_index, header.execution_package_index,
         header.execution_permutation_low, header.execution_permutation_high,
+        header.optical_parameter_offset, header.optical_parameter_size,
     );
 }
 
@@ -1648,6 +1649,20 @@ fn composite_evaluate_native_registered(
 /// transport is applied to the composed response; directional packages produce
 /// their complete response before the single-surface arms are evaluated.
 const NATIVE_OPTICAL_ADAPTER_WGSL: &str = r#"
+fn prism_layer_parameter_length(custom: RegisteredCustomData) -> u32 {
+    let h=custom.header;
+    let length=arrayLength(&composite_material_parameters);
+    if h.optical_parameter_offset>length || h.optical_parameter_size>length-h.optical_parameter_offset { return 0u; }
+    if h.parameter_offset>h.optical_parameter_offset || h.parameter_size/4u>h.optical_parameter_offset-h.parameter_offset { return 0u; }
+    return h.optical_parameter_size;
+}
+fn prism_layer_parameter_word(custom: RegisteredCustomData, index: u32) -> u32 {
+    if index>=prism_layer_parameter_length(custom) { return 0u; }
+    return composite_material_parameters[custom.header.optical_parameter_offset+index];
+}
+fn prism_layer_surface(parameters: PrismSurfaceParameters, frame: RegisteredFrame) -> RegisteredSurface {
+    return composite_registered_surface(composite_surface_sample(parameters));
+}
 fn composite_evaluate_native_optical(
     surface: SurfaceSample,
     frame: ShadingFrame,
@@ -2901,11 +2916,9 @@ mod composite_contract_tests {
 
     #[test]
     fn composite_registered_blend_arms_use_distinct_program_ids() {
-        let shader = LIGHTING_COMPOSITE_WGSL;
-        assert!(shader.contains("identity.left_program_kind,\n        identity.left_program_id,"));
-        assert!(
-            shader.contains("identity.right_program_kind,\n            identity.right_program_id,")
-        );
+        let shader = LIGHTING_COMPOSITE_WGSL.split_whitespace().collect::<String>();
+        assert!(shader.contains("identity.left_program_kind,identity.left_program_id,"));
+        assert!(shader.contains("identity.right_program_kind,identity.right_program_id,"));
         assert!(super::NATIVE_REGISTERED_ADAPTER_WGSL.contains("program_id: u32,"));
         assert!(super::NATIVE_REGISTERED_ADAPTER_WGSL.contains("        program_id,\n"));
     }
@@ -2917,10 +2930,9 @@ mod composite_contract_tests {
         assert!(shader.contains(
             "let sampled_parameters = composite_parameters_from_sampled_surface("
         ));
-        assert!(shader.contains("        sampled_parameters,\n        surface_data.xy,"));
-        assert!(!shader.contains(
-            "        material.surface,\n        surface_data.xy,\n        normal_sample.a,"
-        ));
+        let compact=shader.split_whitespace().collect::<String>();
+        assert!(compact.contains("sampled_parameters,surface_data.xy,"));
+        assert!(!compact.contains("material.surface,surface_data.xy,normal_sample.a,"));
     }
 
     #[test]
@@ -3399,6 +3411,10 @@ mod gbuffer_gpu_contract_tests {
     }
 
     fn fixture_with_response_link(response_link: Option<&str>, optical: Option<&prism_render_material::MaterialExecutionTables>) -> Option<Fixture> {
+        fixture_with_parameter_capacity(response_link, optical, 0)
+    }
+
+    fn fixture_with_parameter_capacity(response_link: Option<&str>, optical: Option<&prism_render_material::MaterialExecutionTables>, minimum_words: usize) -> Option<Fixture> {
         let extent = rhi::Extent3d::new_2d(WIDTH, HEIGHT);
         let mut runtime = match RenderRuntime::headless(WgpuInstance::new(), extent) {
             Ok(runtime) => runtime,
@@ -3506,6 +3522,7 @@ mod gbuffer_gpu_contract_tests {
                 * initial_heap
                     .len()
                     .max(npr_heap.len())
+                    .max(minimum_words)
                     .max(7 + prism_render_material::SURFACE_MAX_WORDS)) as u64,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         ));
@@ -3668,6 +3685,7 @@ mod gbuffer_gpu_contract_tests {
                         * initial_heap
                             .len()
                             .max(npr_heap.len())
+                            .max(minimum_words)
                             .max(7 + prism_render_material::SURFACE_MAX_WORDS))
                         as u64,
                     texture_rows: Some(texture_rows),

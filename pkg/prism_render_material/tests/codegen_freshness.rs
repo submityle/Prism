@@ -445,7 +445,7 @@ fn generated_layout_exports_schema_versions_and_field_metadata() {
     let fresh = emit_rust_layout(&schema);
     for generated_fact in [
         "pub const SURFACE_SCHEMA_VERSION: u32 = 3;",
-        "pub const SURFACE_ABI_VERSION: u32 = 8;",
+        "pub const SURFACE_ABI_VERSION: u32 = 9;",
         "pub mask_bits: u32,",
         "pub surface_field: &'static str,",
         "pub storage_type: &'static str,",

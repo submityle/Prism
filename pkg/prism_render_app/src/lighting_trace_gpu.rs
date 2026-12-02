@@ -5345,6 +5345,17 @@ mod tests {
         expected: &[[f32; 3]],
         directional_optical: bool,
     ) {
+        run_hardware_material_evaluator_probe_with_parameters(surface,closure_mask,response_link,expected,directional_optical,None);
+    }
+
+    fn run_hardware_material_evaluator_probe_with_parameters(
+        surface: prism_render_material::GpuSurfaceParameters,
+        closure_mask: u32,
+        response_link: String,
+        expected: &[[f32;3]],
+        directional_optical: bool,
+        optical_blocks: Option<&[prism_render_material::directional_parameters::DirectionalParameterBlock]>,
+    ) {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
             Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_)) => {
@@ -5386,6 +5397,14 @@ mod tests {
             header.execution_permutation_high = 0;
             packed_parameters.extend_from_slice(&packed);
             parameter_offset += packed.len() as u32;
+            if let Some(blocks)=optical_blocks {
+                let block=&blocks[index];
+                header.optical_parameter_offset=parameter_offset;
+                header.optical_parameter_size=block.layout().word_count();
+                let data=block.pack_for_owner(header.parameter_offset,header.generation,header.revision);
+                parameter_offset+=data.len() as u32;
+                packed_parameters.extend(data);
+            }
             headers.push(header);
             materials.push(material);
         }
@@ -5567,7 +5586,7 @@ mod tests {
             execution_plan_rows: Arc::new(
                 (0..expected.len())
                     .map(|index| [index as u32, u32::MAX, 1, 0, 0, 0, 0,
-                        if directional_optical { index as u32 } else { u32::MAX }])
+                        if optical_blocks.is_some() {0} else if directional_optical { index as u32 } else { u32::MAX }])
                     .collect(),
             ),
             execution_program_rows: Arc::new(

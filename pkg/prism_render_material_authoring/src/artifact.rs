@@ -601,6 +601,53 @@ impl MaterialArtifact {
         Ok(response)
     }
 
+    /// Compile topology once and attach separately uploaded runtime values.
+    /// Numeric terminal edits retain the exact source/layout and permutation.
+    pub fn compile_runtime_response_with_bound_directional_resolver(
+        &self,
+        handle: GenerationalHandle,
+        revision: u64,
+        resolver: &impl prism_render_material::directional_codegen::DirectionalOpticalResolver,
+    ) -> Result<MaterialRuntimeResponse, MaterialArtifactError> {
+        use prism_render_material::{
+            directional_parameters::{DirectionalParameterBlock, DirectionalParameterLayout},
+            OpticalOp,
+        };
+        let mut response = self.compile_runtime_response(handle, revision)?;
+        if let Some(program) = response.optical_program.as_ref() {
+            let layout = std::sync::Arc::new(DirectionalParameterLayout::compile(program)?);
+            let mut terminals = Vec::with_capacity(layout.slots().len());
+            for slot in layout.slots() {
+                let node = program
+                    .nodes()
+                    .iter()
+                    .find(|n| n.id == slot.node)
+                    .ok_or(OpticalCodegenError::InvalidTerminalPayload)?;
+                let terminal = match node.op {
+                    OpticalOp::SurfaceClosure {
+                        schema,
+                        content_hash,
+                    } => resolver.terminal(schema, content_hash).ok_or(
+                        OpticalCodegenError::MissingTerminal {
+                            node: node.id,
+                            schema,
+                            content_hash,
+                        },
+                    )?,
+                    OpticalOp::ParameterBlend { .. } => resolver
+                        .parameter_blend(program, node.id)
+                        .ok_or(OpticalCodegenError::ParameterBlendUnavailable { node: node.id })?,
+                    _ => return Err(OpticalCodegenError::InvalidTerminalPayload.into()),
+                };
+                terminals.push(terminal);
+            }
+            response.optical_response_source=Some(prism_render_material::directional_codegen::compile_bound_directional_response_body(program,&layout)?);
+            response.record.optical_parameters =
+                Some(DirectionalParameterBlock::new(layout, terminals)?);
+        }
+        Ok(response)
+    }
+
     /// Converts the adapted surface to the independent path-traced reference
     /// contract, preserving non-BRDF outputs beside the OpenPBR closure.
     pub fn reference_material(

@@ -252,6 +252,10 @@ pub struct GpuMaterialHeader {
     pub execution_permutation_low: u32,
     /// High word of the complete checked permutation index.
     pub execution_permutation_high: u32,
+    /// ABI9: independent optical data span in the shared u32 parameter heap.
+    /// Zero size means no optical runtime data. The surface span is unchanged.
+    pub optical_parameter_offset: u32,
+    pub optical_parameter_size: u32,
 }
 
 /// The four runtime dynamic channels of §17.1 — the axes the PCM catalogue
@@ -341,6 +345,21 @@ fn sanitize_channel(value: f32) -> f32 {
 }
 
 impl GpuMaterialHeader {
+    /// Offline/read-window migration. ABI8 records have no optical runtime
+    /// span; executable packages must still be rebuilt for the target ABI.
+    pub fn decode_versioned_words(version: u32, words: &[u32]) -> Result<Self, &'static str> {
+        let count = match version {
+            8 => 29,
+            9 => 31,
+            _ => return Err("unsupported material header ABI"),
+        };
+        if words.len() != count {
+            return Err("invalid material header word count");
+        }
+        let mut current = [0u32; 31];
+        current[..count].copy_from_slice(words);
+        Ok(bytemuck::pod_read_unaligned(bytemuck::cast_slice(&current)))
+    }
     /// Sentinel used by the ABI for an unbound execution identity.
     pub const EXECUTION_BINDING_SENTINEL: u32 = MATERIAL_EXECUTION_BINDING_SENTINEL;
 
@@ -688,6 +707,7 @@ pub fn fallback_material_record(handle: GenerationalHandle, revision: u64) -> Ma
         render_class: MaterialRenderClass::Opaque,
         response_plan: ShadingPlan::default(),
         optical_program: None,
+        optical_parameters: None,
         features: MaterialFeatureFlags::default(),
         closure_mask: 1,
         surface: GpuSurfaceParameters::default(),
@@ -711,6 +731,9 @@ pub struct MaterialRecord {
     /// The execution table owns the dense GPU index; this field preserves the
     /// authoring-to-runtime identity until that table is validated.
     pub optical_program: Option<OpticalProgram>,
+    /// Validated values for a statically compiled directional layout. These do
+    /// not participate in the response plan or shader-source identity.
+    pub optical_parameters: Option<crate::directional_parameters::DirectionalParameterBlock>,
     pub features: MaterialFeatureFlags,
     pub closure_mask: u32,
     pub surface: GpuSurfaceParameters,
@@ -858,6 +881,8 @@ impl MaterialRecord {
             execution_package_index,
             execution_permutation_low,
             execution_permutation_high,
+            optical_parameter_offset: 0,
+            optical_parameter_size: 0,
         }
     }
 }
@@ -879,6 +904,7 @@ mod tests {
             render_class: MaterialRenderClass::Opaque,
             response_plan: ShadingPlan::default(),
             optical_program: None,
+            optical_parameters: None,
             features: MaterialFeatureFlags::default(),
             closure_mask,
             surface: GpuSurfaceParameters::default(),

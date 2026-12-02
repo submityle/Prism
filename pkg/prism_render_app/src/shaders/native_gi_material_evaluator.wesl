@@ -245,6 +245,8 @@ struct RegisteredHeader {
     dynamic_wetness: u32, dynamic_snow: u32, dynamic_damage: u32, dynamic_dissolve: u32,
     execution_plan_index: u32, execution_program_index: u32, execution_package_index: u32,
     execution_permutation_low: u32, execution_permutation_high: u32,
+    optical_parameter_offset: u32,
+    optical_parameter_size: u32,
 };
 struct RegisteredStylizedParams {
     bands: u32, wrap: f32, ramp_softness: f32, shadow_threshold: f32,
@@ -767,7 +769,27 @@ fn native_registered_header(header: PrismMaterialHeader) -> RegisteredHeader {
         header.execution_plan_index, header.execution_program_index,
         header.execution_package_index, header.execution_permutation_low,
         header.execution_permutation_high,
+        header.optical_parameter_offset, header.optical_parameter_size,
     );
+}
+
+fn prism_layer_parameter_length(custom: RegisteredCustomData) -> u32 {
+    let h=custom.header;
+    let length=arrayLength(&material_parameters);
+    if h.optical_parameter_offset>length || h.optical_parameter_size>length-h.optical_parameter_offset { return 0u; }
+    if h.parameter_offset>h.optical_parameter_offset || h.parameter_size/4u>h.optical_parameter_offset-h.parameter_offset { return 0u; }
+    return h.optical_parameter_size;
+}
+fn prism_layer_parameter_word(custom: RegisteredCustomData, index: u32) -> u32 {
+    if index>=prism_layer_parameter_length(custom) { return 0u; }
+    return material_parameters[custom.header.optical_parameter_offset+index];
+}
+fn prism_layer_decode_surface(words: array<u32, PRISM_SURFACE_MAX_WORDS>, mask: u32) -> PrismSurfaceParameters {
+    return prism_unpack_surface(words, mask);
+}
+fn prism_layer_surface(parameters: PrismSurfaceParameters, frame: RegisteredFrame) -> RegisteredSurface {
+    let f=ShadingFrame(frame.normal,frame.view,frame.tangent,frame.bitangent);
+    return native_registered_surface(parameters,sampled_material_defaults(parameters),f);
 }
 
 fn native_registered_response(

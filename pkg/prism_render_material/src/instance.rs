@@ -26,6 +26,8 @@ pub const MATERIAL_INSTANCE_VERSION: u32 = 1;
 pub const MATERIAL_DEFINITION_VERSION: u32 = 1;
 /// Hard admission bound, applied before traversing an override request.
 pub const MAX_INSTANCE_OVERRIDES: usize = 256;
+/// Definitions may expose more fields than one bounded instance update writes.
+pub const MAX_INSTANCE_SCHEMA_FIELDS: usize = 4096;
 /// Hard admission bound for one CPU preparation batch.
 pub const MAX_INSTANCE_BATCH: usize = 4096;
 

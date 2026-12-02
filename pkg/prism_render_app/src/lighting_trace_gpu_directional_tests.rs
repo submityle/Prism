@@ -1,6 +1,10 @@
 use super::*;
 use prism_render_material::directional_codegen::{
-    compile_directional_optical_response_body, DirectionalOpticalTerminal,
+    compile_bound_directional_response_body, compile_directional_optical_response_body,
+    DirectionalOpticalTerminal,
+};
+use prism_render_material::directional_parameters::{
+    DirectionalParameterBlock, DirectionalParameterLayout,
 };
 use prism_render_material::response_source::{
     linked_registered_response_wgsl_with_optical, OpticalResponseSource,
@@ -15,8 +19,18 @@ use prism_render_shading::{
 
 #[test]
 fn hardware_directional_layered_hit_evaluator_and_candidate_match_cpu_probe() {
+    run_layered_probe(false);
+}
+
+#[test]
+fn hardware_bound_layers_share_one_program_across_independent_hit_materials() {
+    run_layered_probe(true);
+}
+
+fn run_layered_probe(bound: bool) {
     let mut sources = Vec::new();
     let mut expected = Vec::new();
+    let mut blocks = Vec::new();
     for (i, tilted) in [false, true].into_iter().enumerate() {
         let schema = ClosureSchemaId::new(71);
         let mut b = OpticalGraphBuilder::new();
@@ -63,8 +77,19 @@ fn hardware_directional_layered_hit_evaluator_and_candidate_match_cpu_probe() {
                 None
             }
         };
-        let source = compile_directional_optical_response_body(&program, &resolver).unwrap();
-        sources.push(OpticalResponseSource::new(i as u32, source));
+        if bound {
+            let layout = Arc::new(DirectionalParameterLayout::compile(&program).unwrap());
+            if i == 0 {
+                sources.push(OpticalResponseSource::new(
+                    0,
+                    compile_bound_directional_response_body(&program, &layout).unwrap(),
+                ));
+            }
+            blocks.push(DirectionalParameterBlock::new(layout, vec![top, bottom]).unwrap());
+        } else {
+            let source = compile_directional_optical_response_body(&program, &resolver).unwrap();
+            sources.push(OpticalResponseSource::new(i as u32, source));
+        }
         struct Provider([DirectionalOpticalTerminal; 2]);
         impl LayeredSurfaceProvider for Provider {
             fn terminal(
@@ -125,11 +150,12 @@ fn hardware_directional_layered_hit_evaluator_and_candidate_match_cpu_probe() {
     // No registered single-surface body is installed. A successful evaluation
     // proves the directional path skips the invalid compatibility arm.
     let link = linked_registered_response_wgsl_with_optical(&[], &sources);
-    run_hardware_material_evaluator_probe(
+    run_hardware_material_evaluator_probe_with_parameters(
         GpuSurfaceParameters::default(),
         0,
         link,
         &expected,
         true,
+        if bound { Some(&blocks) } else { None },
     );
 }

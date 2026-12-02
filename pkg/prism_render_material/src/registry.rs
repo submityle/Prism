@@ -22,6 +22,7 @@ pub enum MaterialRegistryError {
         incoming: u32,
     },
     InvalidExecutionBinding,
+    InvalidOpticalParameters,
     StaleInstancePreparation,
     EpochExhausted,
     InvalidTextureResidencyUpdate {
@@ -119,6 +120,7 @@ impl MaterialRegistry {
         result
     }
     pub fn publish(&mut self, record: MaterialRecord) -> Result<(), MaterialRegistryError> {
+        Self::validate_optical_parameters(&record)?;
         if !self.allocator.validate(record.handle) {
             return Err(MaterialRegistryError::InvalidHandle(record.handle));
         }
@@ -168,6 +170,7 @@ impl MaterialRegistry {
         &mut self,
         record: MaterialRecord,
     ) -> Result<(), MaterialRegistryError> {
+        Self::validate_optical_parameters(&record)?;
         if self.epoch == u64::MAX {
             return Err(MaterialRegistryError::EpochExhausted);
         }
@@ -476,12 +479,12 @@ impl MaterialRegistry {
         let plan_rows = tables.gpu_plan_rows();
         let program_rows = tables.gpu_program_rows();
         let package_count = tables.gpu_package_count();
-        let optical_program_count =
-            u32::try_from(tables.gpu_optical_program_rows().len())
-                .map_err(|_| MaterialRegistryError::InvalidExecutionBinding)?;
-        if plan_rows.iter().any(|plan| {
-            plan[7] != u32::MAX && plan[7] >= optical_program_count
-        }) {
+        let optical_program_count = u32::try_from(tables.gpu_optical_program_rows().len())
+            .map_err(|_| MaterialRegistryError::InvalidExecutionBinding)?;
+        if plan_rows
+            .iter()
+            .any(|plan| plan[7] != u32::MAX && plan[7] >= optical_program_count)
+        {
             return Err(MaterialRegistryError::InvalidExecutionBinding);
         }
         for binding in self.execution_bindings.iter().flatten().copied() {
@@ -554,6 +557,7 @@ impl MaterialRegistry {
         record: &MaterialRecord,
         selected: Option<MaterialExecutionBinding>,
     ) -> Result<crate::instance::InstanceExecutionSnapshot, MaterialRegistryError> {
+        Self::validate_optical_parameters(record)?;
         if !self.allocator.validate(record.handle) {
             return Err(MaterialRegistryError::InvalidHandle(record.handle));
         }
@@ -692,6 +696,18 @@ impl MaterialRegistry {
             .as_ref()
             .map(|slot| &slot.record)
     }
+    fn validate_optical_parameters(record: &MaterialRecord) -> Result<(), MaterialRegistryError> {
+        if let Some(parameters) = &record.optical_parameters {
+            if !record
+                .optical_program
+                .as_ref()
+                .is_some_and(|p| parameters.layout().matches(p))
+            {
+                return Err(MaterialRegistryError::InvalidOpticalParameters);
+            }
+        }
+        Ok(())
+    }
     pub fn record_or_fallback(&self, handle: GenerationalHandle) -> MaterialRecord {
         self.get(handle)
             .cloned()
@@ -752,6 +768,7 @@ mod tests {
             render_class: MaterialRenderClass::Opaque,
             response_plan: crate::ShadingPlan::default(),
             optical_program: None,
+            optical_parameters: None,
             features: MaterialFeatureFlags::default(),
             closure_mask: 1,
             surface: GpuSurfaceParameters::default(),

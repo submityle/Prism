@@ -98,16 +98,37 @@ fn strip_comment(line: &str) -> &str {
 }
 
 /// Every WESL shader that mirrors the header, with its struct name.
-const MIRRORS: [(&str, &str); 6] = [
+const MIRRORS: [(&str, &str); 9] = [
     ("material.wesl", "PrismMaterialHeader"),
     ("opaque.wesl", "MaterialHeader"),
     ("transparent.wesl", "MaterialHeader"),
     ("visibility.wesl", "MaterialHeader"),
     ("visibility_raster.wesl", "MaterialHeader"),
     ("material_classification.wesl", "MaterialHeader"),
+    ("clst_surface.wgsl", "MaterialHeader"),
+    ("response_abi.wgsl", "RegisteredHeader"),
+    ("native_gi_material_evaluator.wesl", "RegisteredHeader"),
 ];
 
 fn mirror_source(file: &str) -> Cow<'static, str> {
+    if file == "response_abi.wgsl" {
+        return Cow::Borrowed(prism_render_material::response_source::RESPONSE_FUNCTION_ABI);
+    }
+    if matches!(
+        file,
+        "clst_surface.wgsl" | "native_gi_material_evaluator.wesl"
+    ) {
+        let directory = if file == "clst_surface.wgsl" {
+            "render_asset"
+        } else {
+            "shaders"
+        };
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../prism_render_app/src")
+            .join(directory)
+            .join(file);
+        return Cow::Owned(std::fs::read_to_string(path).unwrap());
+    }
     if file == "material.wesl" {
         return Cow::Borrowed(prism_render_material::shaders::MATERIAL_SHADER_SOURCE);
     }
@@ -231,7 +252,7 @@ fn abi8_execution_binding_replaces_legacy_specialization_packing() {
     );
     assert_eq!(
         std::mem::size_of::<prism_render_material::GpuMaterialHeader>(),
-        29 * std::mem::size_of::<u32>()
+        31 * std::mem::size_of::<u32>()
     );
 
     let unbound = prism_render_material::fallback_material_header(0);

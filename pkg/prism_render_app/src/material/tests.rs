@@ -103,6 +103,45 @@ fn registry_fixture(capacity: u32) -> MaterialRegistry {
     registry
 }
 
+#[test]
+fn runtime_optical_spans_upload_with_owner_proof_and_detach_pinned_frames() {
+    use prism_render_material::{directional_codegen::DirectionalOpticalTerminal,
+        directional_parameters::{DirectionalParameterBlock,DirectionalParameterLayout},
+        ClosureSchemaId,OpticalGraphBuilder};
+    let (device,queue)=null_device(); let device=Arc::new(device);
+    let mut registry=registry_fixture(1); let handle=registry.allocate().unwrap();
+    let mut builder=OpticalGraphBuilder::new();
+    let root=builder.surface_with_content_hash(ClosureSchemaId::new(7),1).unwrap();
+    let program=builder.finish(root,Default::default()).unwrap();
+    let layout=Arc::new(DirectionalParameterLayout::compile(&program).unwrap());
+    let terminal=DirectionalOpticalTerminal::new(Default::default(),[0.7;3]).unwrap();
+    let mut record=fallback_material_record(handle,1);
+    record.optical_parameters=Some(DirectionalParameterBlock::new(layout.clone(),vec![terminal]).unwrap());
+    record.optical_program=Some(program);
+    registry.publish(record.clone()).unwrap();
+    let mut buffers=MaterialParameterBuffers::new_owned(device.clone(),2,512,1,BufferUsages::NONE);
+    let dirty=registry.take_dirty();buffers.sync_registry(&*device,&queue,&registry,dirty);
+    let header=*buffers.header(handle.index).unwrap();
+    let words=buffers.parameters_of(handle.index).unwrap().to_vec();
+    let surface_words=header.parameter_size as usize/4;
+    assert_eq!(header.optical_parameter_offset,header.parameter_offset+surface_words as u32);
+    assert_eq!(header.optical_parameter_size,layout.word_count());
+    assert_eq!(&words[surface_words+4..surface_words+8],&[header.parameter_offset,handle.generation,1,prism_render_material::MATERIAL_ABI_VERSION]);
+    let old=buffers.snapshot().unwrap();
+    let old_ids=(old.headers(),old.parameters(),old.textures());
+    record.revision=2; let mut changed=terminal;changed.parameters.specular_roughness=0.77;
+    record.optical_parameters.as_mut().unwrap().set_terminal(0,changed).unwrap();
+    registry.publish(record).unwrap();let dirty=registry.take_dirty();
+    let report=buffers.sync_registry(&*device,&queue,&registry,dirty);
+    assert_eq!(report.parameters_written,1);
+    let new=buffers.snapshot().unwrap();
+    assert_ne!((new.headers(),new.parameters(),new.textures()),old_ids);
+    let updated=buffers.parameters_of(handle.index).unwrap();
+    assert_ne!(updated,words.as_slice());
+    assert_eq!(updated[surface_words+6],2);
+    assert!(new.material_epoch()>old.material_epoch());
+}
+
 /// Install a real verified package/table binding and nonzero dynamic channels;
 /// resynchronizing a live row must not reconstruct an inert runtime tail.
 fn install_runtime_tail(

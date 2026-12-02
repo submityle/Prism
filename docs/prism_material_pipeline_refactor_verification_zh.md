@@ -1628,3 +1628,31 @@ identity fixture 使用真实 optical descriptor rows，而非借用其它表的
    对照尚未闭合。不能把 CPU 同模型 golden 当作独立物理 oracle。
 4. 默认主世界双涂层完整帧、跨 backend/adapter、时序/恢复/帧飞行矩阵、作者编辑工具和性能
    门禁未签发，L0–L3 完整交付目标保持开放。
+
+## 8.30 2026-12-02 运行时层参数、实例消费和 ABI9
+
+关闭 §8.29 中“终端数值只能冻结进源码”的缺口：新增固定布局/可变数值参数块，Native/GI
+复用现有 parameter heap 按独立 span 消费；authoring bound resolver 与 instance layer 字段
+可生成/更新数据，数值变化不改变 layout/source/program。界面、介质和权重仍为静态。
+
+ABI9 header 从 29 到 31 words，新增 optical offset/word-count；surface size 仍是 byte-count。
+schema codegen、九个 mirror、CLST stride 和 Native/GI RegisteredHeader 同步，ABI8 离线读取
+补零并要求执行包重编译。上传写 owner proof；坏 span/layout/owner、非法 IOR/thin_walled
+拒绝，不能依赖 robust access 返回零。无新增 storage binding，保留 COW/旧帧 allocation。
+
+工作树证据（不等于干净 HEAD）：
+
+- Metal 严格物理 GPU 五项测试 **5 passed / 0 failed**：Native 同 pipeline 改层颜色/粗糙度/
+  法线及六类坏输入；GI 两材质共用一程序；原 GBuffer、GI semantics 与 offscreen 主图回归。
+- 材质 all-targets **1055 passed / 0 failed**（lib **968**，integration **87**），覆盖 codegen
+  freshness、九个 header mirror、schema/ABI/cache 和既有 shading-plan；实例 layer 覆盖/
+  坏法线隔离/重置、ABI8 迁移与数据布局均通过。
+- authoring all-targets **96 passed / 0 failed**，包含同 artifact 数值变化保持相同 source/layout。
+- app material/composite/ownership 集合 **53 passed / 0 failed**。两项旧源码断言依赖缩进，
+  改为忽略空白核对同样的实参关系；没有删除语义断言。新上传测试核对 span owner/revision、
+  实际参数字节和 pinned allocation 更新分离。
+
+仍有开发缺口：每层纹理/VT/normal map、动态界面/吸收/权重、runtime ParameterBlend 参数域
+求值、场景真实 GI 光照、方向折射/粗糙卷积/多次散射、PT 整图参考、作者工具和生产预算。
+runtime ParameterBlend 在布局编译时明确拒绝，避免源层参数改变而混合结果悄悄保持旧值。
+硬件局部对照及 CPU 数据生命周期不能外推为完整生产分层验收。

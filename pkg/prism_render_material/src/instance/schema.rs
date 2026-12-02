@@ -84,6 +84,8 @@ pub struct InstanceOverrideMetadata {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum OverrideTarget {
     Surface(usize),
+    LayerSurface(usize, usize),
+    LayerFrame(usize, u8),
     Dynamic(u32),
     Texture(usize),
     Parameter(u32),
@@ -246,6 +248,55 @@ impl InstanceOverrideSchema {
                 },
             );
         }
+        if let Some(optical) = &record.optical_parameters {
+            for (layer, terminal) in optical.terminals().iter().enumerate() {
+                if schema.fields.len() + SURFACE_FIELDS.len() + 3 > MAX_INSTANCE_SCHEMA_FIELDS {
+                    return Err(InstanceValidationError::InputLimit);
+                }
+                let mut template = crate::fallback_material_record(record.handle, 1);
+                template.surface = terminal.parameters;
+                let generated = Self::from_surface(&template, &[])?;
+                for (_, mut field) in generated.fields {
+                    let OverrideTarget::Surface(index) = field.target else {
+                        continue;
+                    };
+                    if surface_offset(
+                        &SURFACE_FIELDS[index],
+                        crate::directional_parameters::DIRECTIONAL_PARAMETER_LOBES,
+                    )
+                    .is_none()
+                    {
+                        continue;
+                    }
+                    field.name = alloc::format!("layer:{layer}:{}", field.name);
+                    field.metadata.affects_permutation = false;
+                    field.target = OverrideTarget::LayerSurface(layer, index);
+                    schema.fields.insert(field.name.clone(), field);
+                }
+                for (kind, name, value, min, max) in [
+                    (0, "normal", terminal.normal, -1.0, 1.0),
+                    (1, "tangent", terminal.tangent, -1.0, 1.0),
+                    (2, "beam", terminal.beam_transmittance, 0.0, 1.0),
+                ] {
+                    let name = alloc::format!("layer:{layer}:{name}");
+                    schema.fields.insert(
+                        name.clone(),
+                        InstanceOverrideField {
+                            name,
+                            metadata: numeric_metadata(
+                                InstanceValueType::Vector,
+                                InstanceValueRange { min, max },
+                                InstanceUnit::Unitless,
+                            ),
+                            default: InstanceOverrideValue::Vector([
+                                value[0], value[1], value[2], 0.0,
+                            ]),
+                            target: OverrideTarget::LayerFrame(layer, kind),
+                        },
+                    );
+                }
+            }
+        }
         Ok(schema)
     }
 
@@ -348,7 +399,7 @@ impl InstanceOverrideSchema {
         metadata: InstanceOverrideMetadata,
         target: OverrideTarget,
     ) -> Result<(), InstanceValidationError> {
-        if self.fields.len() >= MAX_INSTANCE_OVERRIDES || self.fields.contains_key(&name) {
+        if self.fields.len() >= MAX_INSTANCE_SCHEMA_FIELDS || self.fields.contains_key(&name) {
             return Err(InstanceValidationError::InputLimit);
         }
         validate_metadata(&metadata)?;

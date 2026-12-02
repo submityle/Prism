@@ -1920,6 +1920,25 @@ punctual，area/IBL/ambient/GI 环境输入明确拒绝；GI evaluator 仍使用
 多次散射、完整作者编辑、跨后端与性能/参考图像门禁仍开放。不能把这次硬件局部对照写成
 Substrate 完成或 AAA 画质/预算达标。
 
+#### 17.7.10 运行时层参数与 ABI9（2026-12-02）
+
+方向性终端增加独立、版本化参数 span，复用既有参数 heap 和 COW allocation，不新增 GPU
+storage binding。ABI9 在 header 尾部追加 offset/word-count，原 surface span 保持精确长度；
+schema 生成 ABI 版本，九个 header mirror 有位置/类型一致性门禁。ABI8 读取窗口补零新增
+字段，未知版本或截断拒绝；旧 shader/package 必须按 ABI9 重编译，不能跨版本直接混用。
+
+`DirectionalParameterLayout` 由图与固定字段布局生成，数值、实例身份、heap 地址不进入
+executable。每层使用既有 packed OpenPBR schema，独立 normal/tangent/beam；上传时填入
+surface offset/generation/revision owner proof。Native/GI 校验版本、layout hash、span 范围、
+owner 和有限数值后读取。authoring bound resolver、实例 `layer:N:字段` 覆盖、registry 发布及
+真实参数上传已接通；旧帧被持有时更新分离整组 allocation。层 schema 和批次/覆盖额度分开。
+
+Metal 测试证明同 pipeline 数值更新、两个 GI hit 材质共用一程序且保持独立数据；错误 hash、
+owner、跨度、地址、IOR 和薄壁布尔值清除响应。仍缺每层 texture/normal-map/VT 的归属与
+绑定、动态界面/介质/权重输入。runtime ParameterBlend 当前明确拒绝，不能把已混合终端
+当成独立参数继续更新；静态 resolver 入口保留。该增量不关闭完整 L0–L3。
+
+
 ## 18. 2026-11-12 当前 code-truth（不改写历史）
 
 本节只覆盖当前工作树的材质切片状态；历史路线图、旧验证快照和旧结论保留原样。当前 checkout 的 `HEAD` 为 `6d3cbaeaac1e`（后续只更新跨模块重构文档），材质功能边界以 `45bc1af6ab`（`test(material): capture production frame timing`）及其工作树改动为准；本节按当前工作树源码和最新证据记录，不把未重新运行的旧二进制结果当作当前通过证据。

@@ -75,6 +75,10 @@ fn composite_neutral_surface() -> PrismSurfaceParameters {
     return prism_neutral_surface();
 }
 
+fn prism_layer_decode_surface(words: array<u32, PRISM_SURFACE_MAX_WORDS>, mask: u32) -> PrismSurfaceParameters {
+    return prism_unpack_surface(words, mask);
+}
+
 fn composite_surface_texture_lod(row: PrismMaterialTexture, footprint: f32) -> f32 {
     let width = max(row.virtual_texture_width, 1u);
     let height = max(row.virtual_texture_height, 1u);

@@ -39,6 +39,8 @@ struct MaterialHeader {
     execution_plan_index: u32, execution_program_index: u32,
     execution_package_index: u32, execution_permutation_low: u32,
     execution_permutation_high: u32,
+    optical_parameter_offset: u32,
+    optical_parameter_size: u32,
 }
 struct MaterialTexture {
     index: u32,

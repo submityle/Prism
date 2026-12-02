@@ -549,6 +549,44 @@ fn artifact_runtime_response_carries_admitted_optical_program() {
         .expect("runtime response publishes its program and source")
         .expect("optical program index");
     assert_eq!(tables.optical_response_source(index), Some(static_source));
+    let runtime_resolver = |roughness: f32| {
+        move |schema: ClosureSchemaId, hash: u64| {
+            if schema != ClosureSchemaId::new(9) || hash != 17 {
+                return None;
+            }
+            prism_render_material::directional_codegen::DirectionalOpticalTerminal::new(
+                prism_render_material::GpuSurfaceParameters {
+                    specular_roughness: roughness,
+                    ..Default::default()
+                },
+                [0.7; 3],
+            )
+            .ok()
+        }
+    };
+    let first = artifact
+        .compile_runtime_response_with_bound_directional_resolver(
+            GenerationalHandle::new(5, 1),
+            1,
+            &runtime_resolver(0.2),
+        )
+        .unwrap();
+    let second = artifact
+        .compile_runtime_response_with_bound_directional_resolver(
+            GenerationalHandle::new(5, 1),
+            2,
+            &runtime_resolver(0.71),
+        )
+        .unwrap();
+    assert_eq!(
+        first.optical_response_source,
+        second.optical_response_source
+    );
+    let first_data = first.record.optical_parameters.as_ref().unwrap();
+    let second_data = second.record.optical_parameters.as_ref().unwrap();
+    assert_eq!(first_data.layout(), second_data.layout());
+    assert_ne!(first_data.pack(), second_data.pack());
+    assert_eq!(first.record.optical_program, second.record.optical_program);
 }
 
 #[test]

@@ -6,6 +6,26 @@ struct NativeLayerPrepared {
     pre: _2prism_render_app_shaders_brdf_PrincipledPre,
 }
 
+fn prism_layer_block_matches(custom: RegisteredCustomData, low: u32, high: u32, words: u32) -> bool {
+    if prism_layer_parameter_length(custom) != words || words < 8u { return false; }
+    return prism_layer_parameter_word(custom,0u)==1u
+        && prism_layer_parameter_word(custom,1u)==low
+        && prism_layer_parameter_word(custom,2u)==high
+        && prism_layer_parameter_word(custom,3u)==words
+        && prism_layer_parameter_word(custom,4u)==custom.header.parameter_offset
+        && prism_layer_parameter_word(custom,5u)==custom.header.generation
+        && prism_layer_parameter_word(custom,6u)==custom.header.revision
+        && prism_layer_parameter_word(custom,7u)==9u;
+}
+
+fn prism_layer_frame_valid(n: vec3<f32>, t: vec3<f32>, beam: vec3<f32>) -> bool {
+    let n2=dot(n,n);
+    let t2=dot(t,t);
+    let d=dot(n,t);
+    return prism_optical_finite(n2+t2+d) && n2>1e-12 && t2-d*d/n2>1e-12
+        && all(beam>=vec3<f32>(0.0)) && all(beam<=vec3<f32>(1.0));
+}
+
 fn prism_layer_prepare(s: RegisteredSurface, f: RegisteredFrame) -> NativeLayerPrepared {
     let sample = _2prism_render_app_shaders_brdf_SurfaceSample(
         s.base_color, s.base_weight, s.diffuse_roughness, s.metallic, s.perceptual_roughness,

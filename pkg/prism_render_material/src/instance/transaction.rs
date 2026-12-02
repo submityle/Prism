@@ -424,6 +424,22 @@ impl MaterialInstanceStore {
         record.revision = instance.revision;
         let mask = record.lobe_mask();
         let mut words = record.packed_parameters().pack();
+        let mut layer_terminals = record
+            .optical_parameters
+            .as_ref()
+            .map(|p| p.terminals().to_vec());
+        let mut layer_words = layer_terminals.as_ref().map(|terminals| {
+            terminals
+                .iter()
+                .map(|t| {
+                    crate::SurfaceParameterBlock::from_full(
+                        &t.parameters,
+                        crate::directional_parameters::DIRECTIONAL_PARAMETER_LOBES,
+                    )
+                    .pack()
+                })
+                .collect::<Vec<_>>()
+        });
         let mut dynamic = [0_u32; 4];
         let mut parameters = BTreeMap::new();
         let mut seeds = BTreeMap::new();
@@ -471,6 +487,49 @@ impl MaterialInstanceStore {
                         .ok_or(InstanceValidationError::SchemaMismatch)?;
                     *word = value.to_bits();
                 }
+                OverrideTarget::LayerSurface(layer, index) => {
+                    let offset = surface_offset(
+                        &crate::SURFACE_FIELDS[index],
+                        crate::directional_parameters::DIRECTIONAL_PARAMETER_LOBES,
+                    )
+                    .ok_or(InstanceValidationError::SchemaMismatch)?;
+                    let words = layer_words
+                        .as_mut()
+                        .and_then(|layers| layers.get_mut(layer))
+                        .ok_or(InstanceValidationError::SchemaMismatch)?;
+                    match value {
+                        InstanceOverrideValue::Scalar(value) => words[offset] = value.to_bits(),
+                        InstanceOverrideValue::Boolean(value) => {
+                            words[offset] = if *value { 1.0_f32 } else { 0.0_f32 }.to_bits()
+                        }
+                        InstanceOverrideValue::Vector(value)
+                        | InstanceOverrideValue::Color { value, .. } => {
+                            for (lane, value) in value.iter().enumerate() {
+                                words[offset + lane] = value.to_bits();
+                            }
+                        }
+                        _ => return Err(InstanceValidationError::SchemaMismatch),
+                    }
+                }
+                OverrideTarget::LayerFrame(layer, kind) => {
+                    let InstanceOverrideValue::Vector(value) = value else {
+                        return Err(InstanceValidationError::SchemaMismatch);
+                    };
+                    if value[3] != 0.0 {
+                        return Err(InstanceValidationError::SchemaMismatch);
+                    }
+                    let terminal = layer_terminals
+                        .as_mut()
+                        .and_then(|layers| layers.get_mut(layer))
+                        .ok_or(InstanceValidationError::SchemaMismatch)?;
+                    let vector = [value[0], value[1], value[2]];
+                    match kind {
+                        0 => terminal.normal = vector,
+                        1 => terminal.tangent = vector,
+                        2 => terminal.beam_transmittance = vector,
+                        _ => return Err(InstanceValidationError::SchemaMismatch),
+                    }
+                }
                 OverrideTarget::Texture(index) => {
                     let InstanceOverrideValue::Texture(value) = value else {
                         return Err(InstanceValidationError::SchemaMismatch);
@@ -494,6 +553,20 @@ impl MaterialInstanceStore {
         record.surface = crate::SurfaceParameterBlock::unpack(mask, &words)
             .map_err(|_| InstanceValidationError::SchemaMismatch)?
             .to_full();
+        if let (Some(data), Some(mut terminals), Some(words)) =
+            (&mut record.optical_parameters, layer_terminals, layer_words)
+        {
+            for (i, (terminal, words)) in terminals.iter_mut().zip(words).enumerate() {
+                terminal.parameters = crate::SurfaceParameterBlock::unpack(
+                    crate::directional_parameters::DIRECTIONAL_PARAMETER_LOBES,
+                    &words,
+                )
+                .map_err(|_| InstanceValidationError::SchemaMismatch)?
+                .to_full();
+                data.set_terminal(i, *terminal)
+                    .map_err(InstanceValidationError::Optical)?;
+            }
+        }
         if record.lobe_mask() != mask {
             return Err(InstanceValidationError::DefinitionChangeRequired(
                 "surface.lobe_mask".to_string(),
@@ -547,6 +620,7 @@ impl MaterialInstanceStore {
             &parameters,
             &seeds,
             &references,
+            record.optical_parameters.as_ref(),
         );
         Ok(MaterialInstanceSnapshot {
             definition: definition.clone(),
@@ -652,6 +726,7 @@ fn content_hash(
     parameters: &BTreeMap<u32, crate::MaterialValue>,
     seeds: &BTreeMap<String, u32>,
     textures: &[InstanceTextureRef],
+    optical: Option<&crate::directional_parameters::DirectionalParameterBlock>,
 ) -> InstanceContentHash {
     let mut hash = ContentHasher::new();
     hash.text("Prism.MaterialInstance.v1");
@@ -664,6 +739,13 @@ fn content_hash(
     hash.u64(words.len() as u64);
     for word in words {
         hash.u32(canonical_float(f32::from_bits(*word)));
+    }
+    if let Some(data) = optical {
+        for word in
+            &data.pack()[crate::directional_parameters::DIRECTIONAL_PARAMETER_HEADER_WORDS..]
+        {
+            hash.u32(canonical_float(f32::from_bits(*word)));
+        }
     }
     for word in dynamic.to_words() {
         hash.u32(canonical_float(f32::from_bits(word)));
