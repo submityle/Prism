@@ -2,7 +2,18 @@
 
 > **2026-11-09 目标边界（当前权威）**：Surface ABI 的目标消费者是 Prism 原生 prism_render_app、Prism RHI 与 prism_render_graph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 只作为历史/排除项保留；它们不作为 ABI 实现、资源提供者或验收前提。当前未完成项必须按原生提取、绑定、RenderGraph 编译/录制/提交和 GPU 证据重新列出。
 
-## 2026-12-02 光学参数 span 当前版本
+## 2026-12-03 当前 Native ABI 与验收边界
+
+当前材质 ABI10、31-word header、12-word texture row、光学 span v3；Native evaluator
+仅接受ABI4，ray28/hit44包含显式known与UV Jacobian。GI页需求采用live hit前缀后的raw12
+辅助尾部，covered counts uniform32B，不改变hit ABI或增加storage binding。详情见材质
+设计§17.7.29/§17.7.37与核验§8.48/§8.56；下文旧版本号与旧失败只对应各自历史截点。
+
+最新严格Metal非空主帧目标33/0、完整trace139/0、VT feedback42/0，均零ignored；前两者
+含CPU/Null门禁，不全算物理GPU。该结果限定所测材质与生命周期，不关闭全域ABI、多设备
+及性能预算。所有外部producer不可变提交/完成期退休仍须完整验收。
+
+## 2026-12-02 光学参数 span 增量记录
 
 Surface schema 的材质 ABI 为 **10**；31-word header 追加 optical offset/word-count，原 surface
 span 长度不变。独立方向性参数块当前为 **v3**：12-word owner/layout header、各 terminal 的

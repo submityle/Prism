@@ -2,6 +2,18 @@
 
 > **2026-11-09 目标边界（当前权威）**：Shader package、PSO、队列与缓存的目标消费者是 Prism 原生 prism_render_app、Prism RHI 与 prism_render_graph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 仅为历史/排除项，不是 shader package、driver binary 或验收闭环的实现前提。
 
+## 2026-12-03 当前 Native 程序与性能边界
+
+最新严格Metal默认非空主帧目标33/0、完整trace139/0，均零ignored；含CPU/Null门禁，
+不是全部硬件测试或全workspace。所测数值/图片/sampler更新继续遵守既有程序与执行表
+身份；GI raw12页需求复用同一反馈shader和预算，phase是数据，不生成逐帧PSO。
+
+方向性分层计划按规范节点与有序界面路径区分上下文，终端纹理共享，方向相关pre独立；
+新代码生成确实增加ALU与临时值。Metal曾暴露条件包围大BSDF的长冷编译，线性求值后
+13项硬件fixture通过；关闭路径仍可能执行BSDF。不能从通过或冷热wall time差值推导
+GPU加速、寄存器或冷PSO预算。详见材质核验§8.55–56；完整driver binary生命周期、
+第二backend/adapter和P50/P95/P99仍未验收。以下旧记录均按其原始范围阅读。
+
 ## 2026-12-02 bound 光学程序身份边界
 
 方向性 bound 源码/布局 hash 排除 runtime terminal 数值、content key 与光学源默认值，

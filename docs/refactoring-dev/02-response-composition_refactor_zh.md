@@ -2,6 +2,18 @@
 
 > **2026-11-09 目标边界（当前权威）**：响应与组合的目标实现/验收只走 Prism 原生 prism_render_app、Prism RHI 与 prism_render_graph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 是历史/排除项，不是当前 composition recorder、TAA/history 或 GPU parity 的前提。局部历史 harness 不能替代原生全帧证据。
 
+## 2026-12-03 当前 Native 响应验收边界
+
+最新严格Metal默认非空主帧目标33/0、零ignored/filtered，包含4项既有CPU oracle。所测
+Registered、MaskBlend、ParameterBlend、分层材质与真实GI已到HDR；这不等于所有响应、
+semantic、层栈与render class组合完成。历史“Registered未到HDR”仅保留其旧截点。
+
+平滑显式界面的Native/GI方向上下文已消费Snell、入射投影测度及出射radiance的eta²转换，
+独立分层fixture13/0；仍是同一点的单次模型。GI次级VT页需求已在冷coverage空洞跳过前
+产生真实需求，屏幕外细化/HDR与停止GI后的单尾页回收已验证。详见材质设计§17.7.36–37、
+核验§8.55–56。自动逐像素receiver、粗糙卷积/层间多次传输、完整透明/阴影/介质、独立PT
+整图、作者工具、多域全帧、多设备及性能预算仍开放。
+
 ## 2026-12-02 方向性闭包与动态输入增量
 
 Native/GI 静态程序逐入射方向组合独立 OpenPBR 终端，分别传播入/出 beam、两程吸收、

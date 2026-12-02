@@ -75,6 +75,11 @@ Masked和GI只用同一全局记录预算及ticket队列，不能各自set_feedb
 在完成票据后释放reader-free trace slot的当前VT lease，防止停止GI后空闲缓存锁死atlas
 slice；暖upload/bind-group配方仍复用。实际输出、失败及门禁见材质§17.7.37/核验§8.56。
 
+最终严格Metal非空主帧目标33/0、零ignored/filtered，完整trace139/0、VT feedback42/0；
+含各自CPU/Null门禁，不全部算物理GPU。此前32/1的GI空闲lease回收失败已按原断言修复。
+这些仍只验收所测材质图；完整目标pass、多域/多视图、真实多队列、全资源完成期退休、
+第二设备及性能预算继续开放，不能把验收程序名中的full/main frame等同于整个渲染器。
+
 ## 历史审计结论（2026-11-12，native Prism）
 
 **已确认**：`prism_render_graph` 的声明/compile/prepare/execute 以及 native RenderApp 的 graph record/submit/completion 和失败关闭语义有当前源码证据；Metal 非空场景 GBuffer 图合同与固定 composite readback 已通过，composite material group 已满足 Metal storage-buffer 限制。`passes_declared > 0` 只说明图被声明，不能替代真实非空 draw 的像素结果。

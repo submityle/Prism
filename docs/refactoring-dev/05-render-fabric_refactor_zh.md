@@ -2,7 +2,20 @@
 
 > **2026-11-09 目标边界（当前权威）**：当前目标只走 Prism 原生 prism_render_app、Prism RHI 与 prism_render_graph/RenderGraph。Bevy、Bevy RenderApp、prism_render_scene 的 Bevy 集成路径、SceneRhi 与 legacy-bevy 均为历史/排除项；它们不能作为当前 Fabric 实现或验收前提。原生全场景统一 recorder 与完整验收仍未闭合。
 
-## 当前审计结论（2026-11-12，native Prism）
+## 2026-12-03 当前 Native 材质与 Fabric 边界
+
+所测Native材质已从主世界资产经默认queue/RenderGraph到实际response/HDR，包括
+Registered、MaskBlend、ParameterBlend、逐层纹理、相机投影既有receiver和GI次级VT
+需求。严格Metal默认非空主帧目标33/0、完整trace139/0、VT feedback42/0，均零ignored；
+混合集合中的CPU/Null不计硬件。细节及原始失败见材质核验§8.54–56。
+
+这些关闭具体材质producer/consumer与生命周期缺口，不提升Fabric为全场景完成。
+Surface/Particle/Water/Volume/Hair/Decal同帧统一资源与recorder、多视图fan-out、完整目标
+pass、所有外部producer不可变提交/完成期退休、第二backend/adapter、全帧独立图像和
+生产性能预算仍未闭合。以下2026-11-12及更早记录只对应历史截点；不继续把当时的固定
+Unlit/Lit切片当作当前材质能力上限，也不把后续材质33项外推为全域Fabric证据。
+
+## 历史审计结论（2026-11-12，native Prism）
 
 本篇的 Render Fabric 完成度必须按 native Prism 单独记账；Bevy/SceneRhi/`legacy-bevy` 的 owner、recorder、fixture、CPU compiler 或历史 GPU 记录不计入当前目标。
 
