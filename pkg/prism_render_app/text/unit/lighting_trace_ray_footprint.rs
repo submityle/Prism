@@ -649,11 +649,14 @@ fn run_footprint_graph<D: RenderDevice>(
     graph.add_compute_pass(
         "physical-trace-footprint",
         PassFlags::SIDE_EFFECT,
-        move |builder| {
+        {
+            let recorder = recorder.clone();
+            move |builder| {
             builder.read_storage_buffer(scene);
             builder.read_storage_buffer(rays);
             builder.write_storage_buffer(hits);
             move |context| recorder.record_graph(context)
+            }
         },
     );
     let recorded = graph
@@ -813,7 +816,7 @@ fn hardware_trace_footprints_match_affine_oracle_across_workgroups_packed_and_sp
                 recorder.workgroups,
                 (rays.len() as u32).div_ceil(WORKGROUP_SIZE)
             );
-            assert_footprint_pipeline(&trace, recorder, split);
+            assert_footprint_pipeline(&trace, recorder.clone(), split);
             let words = run_footprint_graph(device.as_ref(), &queue, recorder);
             assert_gpu_footprints(&scene, rays, &words);
             if split {
@@ -895,10 +898,10 @@ fn hardware_trace_rejects_reserved_and_unknown_ray_payload_pollution_packed_and_
                 None,
             )
             .unwrap();
-        assert_footprint_pipeline(&trace, recorder, split);
+        assert_footprint_pipeline(&trace, recorder.clone(), split);
         // First populate every output with a real hit. A subsequent error must
         // clear a prior footprint, not accidentally pass on zero-filled memory.
-        let clean = run_footprint_graph(device.as_ref(), &queue, recorder);
+        let clean = run_footprint_graph(device.as_ref(), &queue, recorder.clone());
         assert_gpu_footprints(&scene, &rays, &clean);
         let ray_buffer = trace.rays.unwrap().id;
         assert_eq!(ray_buffer, recorder.rays.id);

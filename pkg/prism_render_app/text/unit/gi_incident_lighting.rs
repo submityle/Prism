@@ -25,7 +25,7 @@ pub(super) struct SceneProbe<'a> {
 pub(super) struct CoverageProbe {
     pub(super) render_class: u32,
     pub(super) dissolve: f32,
-    pub(super) reject: bool,
+    pub(super) visibility: f32,
 }
 
 pub(super) fn scene() -> ExtractedLightingInputs {
@@ -207,6 +207,7 @@ fn incident_light_edits_reuse_the_prepared_execution_allocation_and_binding() {
             input.directionals[0].illuminance[0] += 0.25;
         }
         let evaluator = NativeGiMaterialEvaluatorInput {
+            frame_owner: None,
             incident_lighting: NativeGiIncidentLighting::Analytic(&input),
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
@@ -478,9 +479,14 @@ fn hardware_material_coverage_rejects_masked_and_dissolved_secondary_responses()
         surface.base_color[3] = alpha;
         surface.geometry_opacity = opacity;
         surface.alpha_cutoff = cutoff;
-        let reject = prism_render_shading::evaluate_material_coverage(
+        let coverage = prism_render_shading::evaluate_material_coverage(
             class, alpha, opacity, 1.0, cutoff, dissolve, [0.25, 0.5],
-        ).is_none_or(|sample| sample.coverage == 0.0);
+        );
+        let visibility = match coverage {
+            None => -1.0,
+            Some(sample) if sample.coverage == 0.0 => 0.0,
+            Some(_) => 1.0,
+        };
         let expected = expected(&input, Arm::Lit);
         run_hardware_material_evaluator_geometry_probe(
             surface,
@@ -488,7 +494,7 @@ fn hardware_material_coverage_rejects_masked_and_dissolved_secondary_responses()
             String::new(), &expected, false, None, None, None,
             Some(SceneProbe {
                 inputs: &input, arm: Arm::Lit, corruption: None,
-                coverage: Some(CoverageProbe { render_class: class as u32, dissolve, reject }),
+                coverage: Some(CoverageProbe { render_class: class as u32, dissolve, visibility }),
             }),
         );
     }

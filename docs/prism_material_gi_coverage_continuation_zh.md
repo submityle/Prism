@@ -1,6 +1,11 @@
 # GI 几何覆盖遍历与空洞续追踪
 
-状态（2026-12-03）：最近有覆盖交点的 CPU 参考及11项行为门禁已实现。后续已接入单 allocation 场景和三 storage binding 几何遍历，详见下节；GPU 仍在几何最近交点后求材质，空洞清除 candidate，尚未寻找后面的交点。资源前置不能写成 covered traversal 或 L2 完成。
+状态（2026-12-03）：最近有覆盖交点的 CPU 参考和 Native GPU accept-before-commit 均已接入。
+GPU 在同一次 BVH walk 中跳过合法空洞，最后才运行完整材质响应与 candidate；三份整数
+scene texture 支持原 split 场景范围。recorder/图 owner 已保留 trace 对象及 host output
+到实际完成或取消。完整 scene/state 不可变分离、提交前 COW、完成驱动的中途 retirement、
+分数覆盖估计器和生产预算仍开放，不能据此宣布完整 L2 或材质重构完成。当前实现与证据见
+材质设计 §17.7.32–33、核验 §8.51–52。
 
 ## 已落地的 GPU 资源前置
 
@@ -15,16 +20,18 @@ hit 输出由访问器共享，避免两份几何数学漂移。candidate 的两
 真实 view 范围；同 BufferId 下的区域迁移不能复用旧 candidate descriptor。
 
 这一步释放了后续融合覆盖判断所需的两个 storage binding，但目前 kernel 仍只判断几何。
-大场景的融合覆盖方案、完整不可变 scene/state owner、光学根 coverage 的廉价静态求值与
-实际 covered-hit 调度尚未落地。当前顺序 prepare→record→submit 的约束保持，不能把
-Copy recorder 或普通资源 Drop 当作 GPU completion。验证记录见总验证文档 §8.46。
+该前置之后，Native covered traversal 已改用整数 sampled scene，避免增加 evaluator 的
+storage 数量；它与 canonical buffer 同时驻留，有真实字节统计而非零成本声明。完整
+immutable scene/state 和廉价 alpha-only sampling 仍需完成。当前顺序 prepare→record→
+submit 的约束保持，recorder Clone 及图 pin 只保护 lifetime，不能当作 upload freeze 或
+GPU completion。资源前置的历史验证记录见总验证文档 §8.46。
 
 ## 可执行的可见性语义
 
 后续前置已补齐独立 optical coverage 源码：覆盖函数不接收 lighting，返回独立的
 coverage/valid，两份源码按精确二元组共享并原子发布。实测零覆盖可与缺入口、stale owner
-及未知纹理足印区分，详见设计 §17.7.30、验证 §8.49。该入口当前尚未接到 BVH 提交最近
-交点之前，不能将其硬件诊断读回写成 GPU 空洞续追踪完成。
+及未知纹理足印区分，详见设计 §17.7.30、验证 §8.49。它已接到 Native BVH 提交最近
+交点之前；独立诊断查询与真实 covered-hit 调度分别验收，后者见 §8.51。
 
 `lighting_trace_gpu::trace_covered_reference` 与几何查询共享同一个 packed-BVH 遍历、相交和插值代码，但覆盖判定发生在提交最近边界之前。输入保持原始射线 origin、direction 和闭区间，跳过空洞时不移动 origin、不增加 t_min，也不累计新距离。
 
@@ -52,15 +59,15 @@ callback 接收真实 hit 的 instance/geometry/material generation/revision/epo
 
 11项参考测试通过；包含既有 GPU 几何 CPU golden 的 trace/evaluator/candidate 全组严格 Metal **67/0**，没有因此修改当前 evaluator ABI3、36-word hit 或材质 ABI10。日志见 `/private/tmp/prism-masked-wiring-evidence.nIp2rL/covered-final.log`、`trace-covered-metal.log`。
 
-## 剩余 GPU 覆盖接线与成本约束
+## 当前 GPU 接线与剩余成本约束
 
-优先采用与 CPU oracle 相同的 accept-before-commit：在候选交点处只做有界的 coverage/资源验证，最近确定交点才进入完整 BRDF/照明。避免对已知空洞重复解析灯、层间光学响应或提交完整 shading pass。几何 alpha 与光学根 coverage 的计算需要共享采样/参数规律及静态拓扑降低，不能从最终响应 RGB、透射率或 alpha 猜测可见性。
+Native 采用与 CPU oracle 相同的 accept-before-commit：候选交点执行 coverage/资源验证，最近确定交点才进入完整 BRDF/照明。光学根通过独立静态 coverage 源码求值，不从响应 RGB、透射率或 alpha 猜测可见性。当前 coverage 仍共享完整 sampled-material fold/法线准备，裁剪不相关纹理/BSDF字段和降低逐候选读取成本仍需实现与测量。
 
 当前 Portable evaluator 已使用8个 storage binding，不能直接再绑定 nodes/triangles/attributes/rays。
-本轮已实现独立的单 allocation 场景：单绑定可容纳时 trace 只需 scene/rays/hits 三个 storage，
-加上 header/parameter/texture rows、VT page table 与 execution table 后的融合预算为8。
-这只是资源计数，尚未创建融合 shader/layout；bindless generation table 还需要额外能力。
-超过单绑定的场景目前仍走几何分区路径，融合覆盖的大场景方案不能靠静默改回几何最近命中。
+普通几何查询保留单 allocation/三 storage 路径和必要的分区视图。融合覆盖已把 nodes/
+triangles/attributes 放入 `Rgba32Uint` D2Array，由 textureLoad 精确取回 words；实际
+shader/layout 的 storage 数量为 non-bindless 8、bindless 9。超过单绑定的场景不静默
+退回几何最近命中；整数纹理 extent/layers 按能力校验，真机收紧 limits 的用例已覆盖。
 每个 offset/count/stride、对齐、别名和实际绑定容量都需要双侧校验；candidate 描述符缓存已
 包含真实 offset/range，后续新增资源同样不能只比较 BufferId。
 
@@ -74,4 +81,8 @@ callback 接收真实 hit 的 instance/geometry/material generation/revision/epo
 
 ## 下一步验收
 
-GPU 必须走同代材质/VT 与真实场景 BVH，在同一生产图中输出最终交点和 candidate：覆盖至少两次孔洞、共面、ULP 间隔、前后无效数据、动态参数/图片、设备恢复与飞行中更新。与此 CPU oracle 对比距离、身份、几何及 outcome，再验证独立照明结果。额外记录候选访问次数、纹理 miss/采样数、PSO/上传/显存与 GPU 尾延迟。CPU11项和既有 GPU67项不能代替这些新路径证据。
+已验证真实 BVH/材质的多个孔洞、共面/ULP、无效数据遮挡、全部孔洞 miss、后方 evaluator/
+candidate 身份，以及 producer 移除后 Native 图仍可执行。动态图片/参数、VT 发布与恢复
+已有各自切片，但自动 receiver/完整场景、多帧提交前快照隔离和中途退休仍需闭合。后续
+继续记录候选访问、纹理 miss/采样数、冷/热 PSO、上传/显存与 GPU 尾延迟；历史 CPU11项
+和 GPU67项不能替代各新增路径的独立证据，更不能充当完整分层 PT 或生产预算验收。

@@ -2589,6 +2589,77 @@ CPU `LayeredTerminal::from_sampled_parameters` 接收已采样参数和世界空
 GPU 穿洞遍历的生产接线及其 scene/state 所有权另行交付；本节不关闭阴影/透明/介质、完整
 层间传输、独立 PT 整图、作者工具与多 backend/adapter 的 L0–L3 门禁。
 
+#### 17.7.32 Native GI 有覆盖交点的单次 GPU 遍历（2026-12-03）
+
+提供 Native 材质输入的 trace 在同一次 BVH walk 中执行独立 coverage 查询。合法零覆盖
+不收紧原始闭区间；有覆盖和无效材质都参与最近阻挡选择，共面时 invalid 优先，严格更近
+的有效表面可覆盖远处 invalid。没有 epsilon 原点移动、按三角形数量展开的 host dispatch
+循环或透明层数上限。几何查询仍保留独立含义；生产材质路径不降级为几何最近命中。
+
+`native_prepare_hit_context` 共用精确身份、执行表、参数、纹理、几何帧和足印校验。
+`native_query_hit_coverage` 不读照明或调用完整光学响应；只有选中的有效交点进入原有
+response evaluator 和 candidate pass。缺少独立 coverage 的 response-only 光学程序
+明确 invalid，不能把不可见性猜成白色/默认覆盖。合法空洞的 miss 与错误候选的 -1 可见性
+保留区别；分数覆盖只保留几何边界，不借此宣称无偏透射估计器。
+
+三份 canonical scene words 以 `Rgba32Uint` sampled `D2Array` 保存，`textureLoad` 精确
+取回原 u32，再按原契约 bitcast；节点、三角形、插值及足印数学复用既有 kernel。逻辑范围
+在读取前校验，padding 不成为几何。checked extent 依设备纹理尺寸/层数分层并平衡行数，
+避免单个 storage binding 强制合并原 split 场景。此变体与原 evaluator 使用相同 storage
+数量（non-bindless 8，bindless 9），另占三份整数 sampled texture 和一个16B uniform；
+不增加图 pass、MRT 或材质 ABI。新增几何纹理和 coverage 输入由 Native graph 显式声明读取。
+
+生产借用并持有原始 `Arc<GpuBvhBuffers>`，核对 view 确实来自该 owner；同一 immutable
+publication 不重传，也复用完整几何/secondary 验证证明。持有 Arc 阻止原地修改和地址复用
+伪装成同一内容。低层无 owner 的 borrowed 输入保留内容副本并逐字比较，变化后
+同时重传原 buffer 与整数纹理，不能仅凭指针/长度跳过。上传直接借用完整行，额外 CPU
+padding scratch 最多一行；整数纹理及被替换 generation 的逻辑 payload 字节和上传次数
+对外统计，后端 tiling/分配对齐后的物理显存仍需另外测量。
+
+代价包括额外 scene texture 驻留/上传、整数 texture loads、逐候选材质采样和 context
+寄存器压力。当前 replaced generations 随 trace owner 及其 graph pins 保留，完整 submission 不可变性、
+completion 退休和性能预算仍开放；不能从静态帧零重传推断动态场景零成本。实际门禁及
+初次失败见材质核验 §8.51；独立 PT、阴影/透明/介质与完整 L0–L3 仍按各自证据验收。
+
+八维取舍：性能以一次遍历和暖帧复用换取整数纹理驻留及逐候选工作；效果保留空洞后方
+表面和共面边界；易用性由既有材质准备入口选择正确路径；维护性复用几何 kernel 和共享
+material context；扩展性保持 coverage/response/传输估计器分工；迭代性不保留旧 stride
+或缺失覆盖 fallback；健壮性区分 Hole/Invalid 并保留原闭区间；安全性使用 checked
+尺寸及逻辑边界、精确 publication 身份，不新增 unsafe。未覆盖项仍按上述实际边界记录。
+
+#### 17.7.33 Trace 图资源的完成期保留（2026-12-03）
+
+`TraceGraphRecorder` 不再是 Copy 的裸命令描述。clone 保留共享资源 lifetime；主机生成的
+recorder 同时持有命中 output allocation 和精确的 MaterialFrameSnapshotBundle。Native
+appender 在声明 trace 之前将这些 owner 放入既有 RenderGraph external-owner 集合，录制
+结束后由 GraphAllocations/FrameSubmission 持有到真实完成；不能以 callback capture 析构
+或 producer 替换作为完成依据。低层图构造者使用 `retain_in_graph`，手工 encoder 使用者
+仍须保留 recorder 到该队列完成；外部 candidate、quality、lighting 资源仍由各自 owner 管理。
+
+producer 退出时，当前及已退休的 buffer、bind group、pipeline、shader、layout、dummy VT、
+纹理 heap/VT lease 和 covered-trace 整数场景资源转移到一个 teardown batch。最后的
+recorder/图 pin 释放后才通过原设备析构，避免 device-generation 切换或主机资源移除提前
+销毁旧图对象。host output 改为共享 allocation；空输入的设备恢复仍会清除 producer 状态，
+但旧 recorder 所持对象按原图生命周期回收。材质 owner 准入额外核对创建设备、真实 buffer
+IDs、execution version 和 material epoch；不同设备上相同数值的 ID 不能当作所有权证明。
+
+取消 declaration/prepared graph 可立即回收尚未提交的 batch；已录制图必须在丢弃所有
+命令后显式 release，或交给 runtime 的实际 completion owner。当前既有 runtime 在未确认
+完成时保留 external pins 的策略保持，不把丢失 callback 当作回收许可。
+
+验证覆盖 clone、取消、录制后 pin、Native 自动接线、旧设备与 output 换代；物理 Metal
+还在 producer 已销毁后录制并执行普通 trace 与含两个空洞的 Native covered graph，读取
+真实 GPU 交点。它证明对象 lifetime，不证明任意多帧 prepare 的 upload immutability。
+当前同一 producer 仍要求前一图在同一有序队列实际 submit 后才 prepare 下一帧；完整
+不可变 scene/state 分离、提交前 COW/重放隔离和完成驱动的中途 retirement 继续开放。
+
+八维取舍：性能不新增 GPU pass/binding/场景副本，clone 只增加引用计数；每个 producer/
+output 建立一次 owner，teardown batch 的锁和 Box 只在退出时使用，未证明毫秒预算；效果
+保持相同 trace/材质数学；易用性由 Native 自动 pin，低层接口显式说明提交边界；维护性
+复用 graph/runtime 完成协议；扩展性允许多图独立保留同一 generation；迭代性移除旧 Copy
+契约；健壮性覆盖取消和设备换代；安全性不新增 unsafe，也不跨设备销毁。整体现存 retired
+资源仍可能随 producer 长期驻留，不能据此签发峰值显存或 P50/P95/P99。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

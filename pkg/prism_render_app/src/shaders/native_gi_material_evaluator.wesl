@@ -29,7 +29,10 @@ import prism_render_app::shaders::brdf::{
     stylized_direct,
 };
 import prism_render_app::shaders::lighting::StylizedParams;
-import prism_render_material::shaders::material_coverage::prism_material_coverage;
+import prism_render_material::shaders::material_coverage::{
+    PrismMaterialCoverage,
+    prism_material_coverage,
+};
 import prism_render_material::shaders::material_virtual_texture::{
     material_vt_geometry_is_valid,
     material_sampler_is_valid,
@@ -326,6 +329,16 @@ fn prism_native_optical_evaluate(
     );
 }
 
+// Static-link ABI entry. The runtime replaces this body with the coverage-only
+// dispatcher from the exact optical package; absent coverage source is invalid.
+fn prism_native_optical_coverage(
+    surface: RegisteredSurfaceData,
+    custom: RegisteredCustomData,
+    optical_program_index: u32,
+) -> RegisteredOpticalCoverage {
+    return RegisteredOpticalCoverage(0.0, false);
+}
+
 fn prism_native_registered_evaluate(
     surface: RegisteredSurfaceData,
     lighting: RegisteredLightingContext,
@@ -406,19 +419,17 @@ fn native_footprint(gradients: vec4<f32>, area: f32, known: u32) -> Footprint {
     return out;
 }
 
-fn native_hit_footprint(hit_base: u32) -> Footprint {
+fn native_hit_footprint(hit: array<u32, 44>) -> Footprint {
     var invalid: Footprint;
-    let words = arrayLength(&trace_hits);
-    if hit_base > words || HIT_WORDS > words - hit_base { return invalid; }
-    if trace_hits[hit_base + 42u] != 0u || trace_hits[hit_base + 43u] != 0u { return invalid; }
+    if hit[42u] != 0u || hit[43u] != 0u { return invalid; }
     return native_footprint(
         vec4<f32>(
-            bitcast<f32>(trace_hits[hit_base + 36u]),
-            bitcast<f32>(trace_hits[hit_base + 37u]),
-            bitcast<f32>(trace_hits[hit_base + 38u]),
-            bitcast<f32>(trace_hits[hit_base + 39u]),
+            bitcast<f32>(hit[36u]),
+            bitcast<f32>(hit[37u]),
+            bitcast<f32>(hit[38u]),
+            bitcast<f32>(hit[39u]),
         ),
-        bitcast<f32>(trace_hits[hit_base + 40u]), trace_hits[hit_base + 41u],
+        bitcast<f32>(hit[40u]), hit[41u],
     );
 }
 
@@ -824,7 +835,7 @@ fn native_registered_header(header: PrismMaterialHeader) -> RegisteredHeader {
 
 fn prism_layer_parameter_length(custom: RegisteredCustomData) -> u32 {
     let h=custom.header;
-    let length=arrayLength(&material_parameters);
+    let length=min(arrayLength(&material_parameters),evaluator_config.parameter_word_count);
     if h.optical_parameter_offset>length || h.optical_parameter_size>length-h.optical_parameter_offset { return 0u; }
     if h.parameter_offset>h.optical_parameter_offset || h.parameter_size/4u>h.optical_parameter_offset-h.parameter_offset { return 0u; }
     return h.optical_parameter_size;
@@ -848,7 +859,7 @@ fn prism_layer_sample(parameters:PrismSurfaceParameters,frame:RegisteredFrame,ge
     let footprint=native_geometry_footprint(geometry);
     if !footprint.valid {return out;}
     let total=prism_layer_parameter_word(custom,9u);
-    let length=arrayLength(&material_texture_rows);
+    let length=min(arrayLength(&material_texture_rows),evaluator_config.texture_row_count);
     if count>32u || start>total || count>total-start || custom.header.texture_offset>length || total>length-custom.header.texture_offset {return out;}
     var sampled=sampled_material_defaults(parameters);
     for(var i=0u;i<count;i+=1u) {
@@ -1330,30 +1341,35 @@ fn native_arm_response(
     );
 }
 
-@compute @workgroup_size(64, 1, 1)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let ray_index = global_id.x;
-    if (ray_index >= arrayLength(&evaluations)) { return; }
-    var result = invalid_evaluation();
+// Shared admission for full response evaluation and fused traversal. All fields
+// are invocation-local; valid is published only after the entire hit is checked.
+// Lighting mode and incident records belong exclusively to the response entry;
+// visibility must remain callable with only the published plans/programs.
+struct NativeHitContext {
+    valid: bool,
+    header: PrismMaterialHeader,
+    plan: ExecutionPlanRow,
+    program: ExecutionProgramRow,
+    left_program: ExecutionProgramRow,
+    surface: PrismSurfaceParameters,
+    sampled: SampledMaterial,
+    footprint: Footprint,
+    geometry: RegisteredGeometry,
+    observer: vec3<f32>,
+    sampled_frame: ShadingFrame,
+    geometry_coverage: PrismMaterialCoverage,
+    mask: TextureSample,
+}
 
-    if (ray_index >= arrayLength(&trace_hits) / HIT_WORDS) {
-        evaluations[ray_index] = result;
-        return;
+fn native_prepare_hit_context(hit: array<u32, 44>) -> NativeHitContext {
+    var context: NativeHitContext;
+    let triangle_index = hit[5u];
+    if (hit[0u] != 1u || triangle_index == INVALID) {
+        return context;
     }
-    let hit_base = ray_index * HIT_WORDS;
-    if (trace_hits[hit_base] == 0u) {
-        evaluations[ray_index] = result;
-        return;
-    }
-    let triangle_index = trace_hits[hit_base + 5u];
-    if (trace_hits[hit_base] != 1u || triangle_index == INVALID) {
-        evaluations[ray_index] = result;
-        return;
-    }
-    let footprint = native_hit_footprint(hit_base);
+    let footprint = native_hit_footprint(hit);
     if !footprint.valid {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
 
     if (evaluator_config.abi_version != MATERIAL_EVALUATOR_ABI_VERSION
@@ -1371,36 +1387,28 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         || (evaluator_config.vt_page_table_word_count != 0u
             && (evaluator_config.vt_page_table_word_count < 4u
                 || (evaluator_config.vt_page_table_word_count & 3u) != 0u))
-        || (evaluator_config.lighting_mode != 1u && evaluator_config.lighting_mode != 2u)
         || any(evaluator_config.padding != vec2<u32>(0u))) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     if !native_texture_binding_contract_is_valid() {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     if !native_execution_table_is_valid() {
-        evaluations[ray_index] = result;
-        return;
-    }
-    if !native_incident_lighting_is_valid() {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
 
-    let instance_id = trace_hits[hit_base + 6u];
-    let geometry_id = trace_hits[hit_base + 7u];
-    let material_index = trace_hits[hit_base + 8u];
-    let material_generation = trace_hits[hit_base + 9u];
-    let material_revision = trace_hits[hit_base + 10u];
-    let material_epoch_low = trace_hits[hit_base + 11u];
-    let material_epoch_high = trace_hits[hit_base + 12u];
-    let plan_index = trace_hits[hit_base + 13u];
-    let program_index = trace_hits[hit_base + 14u];
-    let package_index = trace_hits[hit_base + 15u];
-    let permutation_low = trace_hits[hit_base + 16u];
-    let permutation_high = trace_hits[hit_base + 17u];
+    let instance_id = hit[6u];
+    let geometry_id = hit[7u];
+    let material_index = hit[8u];
+    let material_generation = hit[9u];
+    let material_revision = hit[10u];
+    let material_epoch_low = hit[11u];
+    let material_epoch_high = hit[12u];
+    let plan_index = hit[13u];
+    let program_index = hit[14u];
+    let package_index = hit[15u];
+    let permutation_low = hit[16u];
+    let permutation_high = hit[17u];
     if (instance_id == INVALID || geometry_id == INVALID || material_index == INVALID
         || material_generation == INVALID
         || material_revision == INVALID
@@ -1415,8 +1423,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         || plan_index >= evaluator_config.execution_plan_count
         || program_index >= evaluator_config.execution_program_count
         || plan_index >= evaluator_config.execution_plan_count) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
 
     let header = material_headers[material_index];
@@ -1443,11 +1450,22 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         || header.sampler_offset > evaluator_config.texture_row_count
         || header.sampler_count > evaluator_config.texture_row_count - header.sampler_offset
         || header.sampler_offset + header.sampler_count > arrayLength(&material_texture_rows)) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
 
     let plan = execution_plan_at(plan_index);
+    if plan.optical_program_index != INVALID && header.optical_parameter_size != 0u {
+        // Optical offsets/sizes are words. Validate the published logical
+        // span as well as the physical buffer, including a zero-coverage root.
+        // Static optical packages legitimately have no runtime parameter span.
+        let length = evaluator_config.parameter_word_count;
+        if header.optical_parameter_offset > length
+            || header.optical_parameter_size > length - header.optical_parameter_offset
+            || header.parameter_offset > header.optical_parameter_offset
+            || header.parameter_size / 4u > header.optical_parameter_offset - header.parameter_offset {
+            return context;
+        }
+    }
     // Optical graphs are selected by the immutable static response link below;
     // the evaluator never reads optical instruction rows.
     if (plan.execution_family > EXECUTION_FAMILY_COMPOSITION
@@ -1458,30 +1476,25 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             || plan.blended_channels != 0u || plan.mask_kind != 0u
             || plan.mask_index != 0u || plan.blend_domain != 0u))
         ) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     if !native_mask_contract_is_valid(plan)
         || !native_blend_domain_is_valid(plan) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     if plan.left_program != program_index && plan.right_program != program_index {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
 
     let program = execution_program_at(program_index);
     if !native_execution_program_is_valid(program, package_index, permutation_low, permutation_high)
         || !native_lobe_mask_is_supported(program.response_kind, header.lobe_mask) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     let left_program = execution_program_at(plan.left_program);
     if !native_execution_arm_is_valid(left_program, permutation_low, permutation_high)
         || !native_lobe_mask_is_supported(left_program.response_kind, header.lobe_mask) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     if plan.right_program == INVALID {
         if plan.execution_family == EXECUTION_FAMILY_COMPOSITION
@@ -1495,8 +1508,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 || left_program.response_kind == RESPONSE_PROGRAM_KIND_UNLIT
                 || left_program.response_kind == RESPONSE_PROGRAM_KIND_CUSTOM)
                 && plan.execution_family != EXECUTION_FAMILY_SPLIT_RESPONSE) {
-            evaluations[ray_index] = result;
-            return;
+            return context;
         }
     } else {
         let right_program = execution_program_at(plan.right_program);
@@ -1508,8 +1520,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             || !native_channels_are_supported(right_program.response_kind, plan.blended_channels)
             || plan.blend_domain > BLEND_DOMAIN_CUSTOM_CHANNELS
             || plan.execution_family == EXECUTION_FAMILY_SPLIT_RESPONSE {
-            evaluations[ray_index] = result;
-            return;
+            return context;
         }
         let builtin_pair = left_program.response_kind != RESPONSE_PROGRAM_KIND_CUSTOM
             && right_program.response_kind != RESPONSE_PROGRAM_KIND_CUSTOM;
@@ -1521,8 +1532,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 && (builtin_pair && both_lit))
             || (plan.execution_family != EXECUTION_FAMILY_FUSED_BUILTIN
                 && plan.execution_family != EXECUTION_FAMILY_COMPOSITION) {
-            evaluations[ray_index] = result;
-            return;
+            return context;
         }
     }
 
@@ -1532,8 +1542,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         || header.parameter_offset > evaluator_config.parameter_word_count
         || parameter_words > evaluator_config.parameter_word_count - header.parameter_offset
         || evaluator_config.parameter_word_count > arrayLength(&material_parameters)) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     var packed_words: array<u32, PRISM_SURFACE_MAX_WORDS>;
     for (var word = 0u; word < parameter_words; word += 1u) {
@@ -1541,12 +1550,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let surface = prism_unpack_surface(packed_words, header.lobe_mask);
     let uv = vec2<f32>(
-        bitcast<f32>(trace_hits[hit_base + 18u]),
-        bitcast<f32>(trace_hits[hit_base + 19u]),
+        bitcast<f32>(hit[18u]),
+        bitcast<f32>(hit[19u]),
     );
     if !finite(uv.x) || !finite(uv.y) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     var sampled = sampled_material_defaults(surface);
     for (var row_index = 0u; row_index < header.texture_count; row_index += 1u) {
@@ -1557,59 +1565,56 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             && plan.mask_index == row_index)
             || (plan.mask_kind == MASK_KIND_REGION
                 && row.semantic == TEXTURE_SEMANTIC_ILLUMINATION_MASK);
+        if !native_texture_row_binding_is_valid(row) { return context; }
         if (is_mask_row) {
             continue;
         }
-        if !native_texture_row_binding_is_valid(row)
-            || !native_texture_semantic_is_supported(row.semantic) {
+        if !native_texture_semantic_is_supported(row.semantic) {
             // A semantic that this evaluator cannot fold is a missing material
             // input, never an identity/white texture.
-            evaluations[ray_index] = result;
-            return;
+            return context;
         }
         let texel_sample = sample_texture_row(row, uv, footprint);
         if !texel_sample.valid {
             // Direct authored images and stale texture generations are not
             // silently replaced by a fallback in this portable evaluator.
-            evaluations[ray_index] = result;
-            return;
+            return context;
         }
         sampled = fold_material_texel(row, texel_sample.value, surface.normal_scale, sampled);
     }
-    var geometry_coverage = prism_material_coverage(header.render_class, sampled.base_alpha,
+    let geometry_coverage = prism_material_coverage(header.render_class, sampled.base_alpha,
         surface.geometry_opacity, 1.0, surface.alpha_cutoff,
         bitcast<f32>(header.dynamic_dissolve), uv);
-    if !geometry_coverage.valid || geometry_coverage.coverage == 0.0 {
-        evaluations[ray_index] = result;
-        return;
+    if !geometry_coverage.valid {
+        return context;
     }
     let vertex_normal = vec3<f32>(
-        bitcast<f32>(trace_hits[hit_base + 20u]),
-        bitcast<f32>(trace_hits[hit_base + 21u]),
-        bitcast<f32>(trace_hits[hit_base + 22u]),
+        bitcast<f32>(hit[20u]),
+        bitcast<f32>(hit[21u]),
+        bitcast<f32>(hit[22u]),
     );
     let tangent_input = vec4<f32>(
-        bitcast<f32>(trace_hits[hit_base + 23u]),
-        bitcast<f32>(trace_hits[hit_base + 24u]),
-        bitcast<f32>(trace_hits[hit_base + 25u]),
-        bitcast<f32>(trace_hits[hit_base + 26u]),
+        bitcast<f32>(hit[23u]),
+        bitcast<f32>(hit[24u]),
+        bitcast<f32>(hit[25u]),
+        bitcast<f32>(hit[26u]),
     );
     let view_direction = -vec3<f32>(
-        bitcast<f32>(trace_hits[hit_base + 27u]),
-        bitcast<f32>(trace_hits[hit_base + 28u]),
-        bitcast<f32>(trace_hits[hit_base + 29u]),
+        bitcast<f32>(hit[27u]),
+        bitcast<f32>(hit[28u]),
+        bitcast<f32>(hit[29u]),
     );
     let position = vec3<f32>(
-        bitcast<f32>(trace_hits[hit_base + 30u]),
-        bitcast<f32>(trace_hits[hit_base + 31u]),
-        bitcast<f32>(trace_hits[hit_base + 32u]),
+        bitcast<f32>(hit[30u]),
+        bitcast<f32>(hit[31u]),
+        bitcast<f32>(hit[32u]),
     );
     let geometry_normal = vec3<f32>(
-        bitcast<f32>(trace_hits[hit_base + 33u]),
-        bitcast<f32>(trace_hits[hit_base + 34u]),
-        bitcast<f32>(trace_hits[hit_base + 35u]),
+        bitcast<f32>(hit[33u]),
+        bitcast<f32>(hit[34u]),
+        bitcast<f32>(hit[35u]),
     );
-    let distance = bitcast<f32>(trace_hits[hit_base + 2u]);
+    let distance = bitcast<f32>(hit[2u]);
     let observer = position + view_direction * distance;
     let geometry_length = dot(geometry_normal, geometry_normal);
     let vertex_length = dot(vertex_normal, vertex_normal);
@@ -1622,8 +1627,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         || !finite3(vertex_normal) || !finite3(tangent_input.xyz)
         || !finite(tangent_input.w) || abs(abs(tangent_input.w) - 1.0) > 1.0e-3
         || !finite3(view_direction) {
-        evaluations[ray_index] = result;
-        return;
+        return context;
     }
     // The interpolated/normal-mapped shading frame must not redefine the
     // geometric boundary consumed by layered transport or custom programs.
@@ -1644,6 +1648,113 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         vertex_frame.tangent,
         vertex_frame.bitangent,
     );
+    // A composition mask is part of material admission even when its root
+    // coverage is zero. Validate and sample it once for both consumers.
+    if plan.right_program != INVALID {
+        context.mask = native_mask_value(header, plan.mask_kind, plan.mask_index, uv, footprint);
+        if !context.mask.valid { return context; }
+    }
+    context.header = header;
+    context.plan = plan;
+    context.program = program;
+    context.left_program = left_program;
+    context.surface = surface;
+    context.sampled = sampled;
+    context.footprint = footprint;
+    context.geometry = geometry;
+    context.observer = observer;
+    context.sampled_frame = sampled_frame;
+    context.geometry_coverage = geometry_coverage;
+    context.valid = true;
+    return context;
+}
+
+// Returns valid zero for a genuine hole, invalid for malformed/stale inputs.
+// The optical dispatcher has no lighting argument and never evaluates response.
+// Do not short-circuit zero geometric coverage: its optical snapshot, layer
+// parameters, rows and footprint still require full coverage-program admission.
+fn native_query_hit_coverage(hit: array<u32, 44>) -> RegisteredOpticalCoverage {
+    let context = native_prepare_hit_context(hit);
+    if !context.valid { return RegisteredOpticalCoverage(0.0, false); }
+    let header = context.header;
+    let surface = context.surface;
+    var optical_coverage = 1.0;
+    if context.plan.optical_program_index != INVALID {
+        let folded = native_folded_surface(surface, context.sampled);
+        let frame = context.sampled_frame;
+        let registered_frame = RegisteredFrame(frame.normal, frame.view, frame.tangent, frame.bitangent);
+        let optical = prism_native_optical_coverage(
+            RegisteredSurfaceData(
+                native_registered_surface(folded, context.sampled, frame, context.footprint.area),
+                registered_frame, context.geometry, native_registered_parameters(folded),
+            ),
+            RegisteredCustomData(native_registered_header(header), 0u, 0u),
+            context.plan.optical_program_index,
+        );
+        if !optical.valid || !finite(optical.coverage)
+            || optical.coverage < 0.0 || optical.coverage > 1.0 {
+            return RegisteredOpticalCoverage(0.0, false);
+        }
+        optical_coverage = optical.coverage;
+    }
+    let coverage = prism_material_coverage(
+        header.render_class, context.sampled.base_alpha, surface.geometry_opacity,
+        optical_coverage, surface.alpha_cutoff, bitcast<f32>(header.dynamic_dissolve),
+        context.geometry.uv,
+    );
+    return RegisteredOpticalCoverage(coverage.coverage, coverage.valid);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let ray_index = global_id.x;
+    if (ray_index >= arrayLength(&evaluations)) { return; }
+    var result = invalid_evaluation();
+    if ray_index >= arrayLength(&trace_hits) / HIT_WORDS {
+        evaluations[ray_index] = result;
+        return;
+    }
+    let hit_base = ray_index * HIT_WORDS;
+    // Preserve the full evaluator's cheap miss/invalid path before copying
+    // the hit packet. Fused traversal supplies its packet directly to context.
+    if trace_hits[hit_base] != 1u || trace_hits[hit_base + 5u] == INVALID {
+        evaluations[ray_index] = result;
+        return;
+    }
+    var hit: array<u32, 44>;
+    for (var word = 0u; word < HIT_WORDS; word += 1u) {
+        hit[word] = trace_hits[hit_base + word];
+    }
+    let context = native_prepare_hit_context(hit);
+    if !context.valid || context.geometry_coverage.coverage == 0.0
+        || !native_incident_lighting_is_valid() {
+        evaluations[ray_index] = result;
+        return;
+    }
+    let header = context.header;
+    let plan = context.plan;
+    let program = context.program;
+    let left_program = context.left_program;
+    let surface = context.surface;
+    let sampled = context.sampled;
+    let footprint = context.footprint;
+    let geometry = context.geometry;
+    let observer = context.observer;
+    let sampled_frame = context.sampled_frame;
+    var geometry_coverage = context.geometry_coverage;
+    let uv = geometry.uv;
+    let instance_id = hit[6u];
+    let geometry_id = hit[7u];
+    let material_index = hit[8u];
+    let material_generation = hit[9u];
+    let material_revision = hit[10u];
+    let material_epoch_low = hit[11u];
+    let material_epoch_high = hit[12u];
+    let plan_index = hit[13u];
+    let program_index = hit[14u];
+    let package_index = hit[15u];
+    let permutation_low = hit[16u];
+    let permutation_high = hit[17u];
     let sampled_surface = native_surface_sample(surface, sampled, sampled_frame, footprint);
     let alpha = clamp(sampled.base_alpha * surface.geometry_opacity, 0.0, 1.0);
     var optical: RegisteredOpticalResponse;
@@ -1685,7 +1796,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 surface, sampled, sampled_surface, header, right_program, sampled_frame, geometry, observer, alpha,
                 permutation_low, permutation_high,
             );
-            let mask = native_mask_value(header, plan.mask_kind, plan.mask_index, uv, footprint);
+            let mask = context.mask;
             if !right.valid || !mask.valid {
                 evaluations[ray_index] = result;
                 return;

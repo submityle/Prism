@@ -81,14 +81,14 @@ impl FrameGraphStages {
                 "host trace must match the compiled candidate source"
             );
             assert_eq!(
-                trace.is_some_and(|trace| trace.candidates.is_some()),
+                trace.as_ref().is_some_and(|trace| trace.candidates.is_some()),
                 expects_trace,
                 "the planned GPU trace requires its candidate-build pass"
             );
         }
         let trace_dispatches = u32::from(trace.is_some());
         let candidate_build_dispatches = u32::from(
-            trace.is_some_and(|trace| trace.candidates.is_some())
+            trace.as_ref().is_some_and(|trace| trace.candidates.is_some())
                 && lighting.is_some_and(|pass| pass.run_gi),
         );
         let direct_recipes = lighting.is_some_and(|pass| pass.run_direct) as u32;
@@ -395,7 +395,7 @@ fn target_graph_output_with_trace_and_particles_and_external_views(
 ) {
     let mut graph = RenderGraph::new(target.viewport().extent());
     let mut buffers = FrameGraphBuffers::default();
-    buffers.reserve_target(queues, functions, lighting, trace);
+    buffers.reserve_target(queues, functions, lighting, trace.as_ref());
     let mut textures = BTreeMap::new();
     let appended = append_target_graph(
         &mut graph,
@@ -443,7 +443,7 @@ impl FrameGraphBuffers {
         queues: &RenderQueues,
         functions: &DrawFunctions,
         lighting: Option<LightingGpuPass>,
-        trace: Option<TraceGraphRecorder>,
+        trace: Option<&TraceGraphRecorder>,
     ) {
         for phase in RenderPhase::ORDER {
             for (index, item) in queues.phase(phase).iter().enumerate() {
@@ -587,6 +587,8 @@ impl FrameGraphBuffers {
             for (buffer, usage) in [
                 (trace.params, BufferUsages::UNIFORM),
                 (trace.evaluator_config, BufferUsages::UNIFORM),
+                (trace.lobe_sample_budget, BufferUsages::UNIFORM),
+                (trace.covered_counts, BufferUsages::UNIFORM),
             ]
             .into_iter()
             .filter_map(|(buffer, usage)| buffer.map(|buffer| (buffer, usage)))
@@ -1655,7 +1657,8 @@ fn append_target_graph(
     let mut trace_pass_dependency = None;
     let mut trace_evaluator_dependency = None;
     let mut trace_material_evaluations = None;
-    if let Some(trace) = trace {
+    if let Some(trace) = trace.as_ref() {
+        trace.retain_in_graph(graph);
         let nodes = buffers.import(
             graph,
             "prism-lighting-trace-nodes",
@@ -1686,6 +1689,103 @@ fn append_target_graph(
             BufferDesc::new(trace.hits.size_bytes, BufferUsages::STORAGE),
             trace.hits.id,
         );
+        // Covered traversal samples the same material snapshot as the later
+        // evaluator. Import it before either pass so both use one registry entry.
+        let mut import_material_buffer =
+            |name, buffer: Option<crate::lighting_trace_gpu::TraceGraphBuffer>, usage| {
+                buffer.map(|buffer| {
+                    buffers.import(
+                        graph,
+                        name,
+                        BufferDesc::new(buffer.size_bytes, usage),
+                        buffer.id,
+                    )
+                })
+            };
+        let material_headers = import_material_buffer(
+            "prism-lighting-native-material-headers",
+            trace.material_headers,
+            BufferUsages::STORAGE,
+        );
+        let material_parameters = import_material_buffer(
+            "prism-lighting-native-material-parameters",
+            trace.material_parameters,
+            BufferUsages::STORAGE,
+        );
+        let material_texture_rows = import_material_buffer(
+            "prism-lighting-native-material-texture-rows",
+            trace.material_texture_rows,
+            BufferUsages::STORAGE,
+        );
+        let execution_table = import_material_buffer(
+            "prism-lighting-native-material-execution-table",
+            trace.execution_table,
+            BufferUsages::STORAGE,
+        );
+        let vt_page_table = import_material_buffer(
+            "prism-lighting-native-material-vt-page-table",
+            trace.vt_page_table,
+            BufferUsages::STORAGE,
+        );
+        let vt_config = import_material_buffer(
+            "prism-lighting-native-material-vt-config",
+            trace.vt_config,
+            BufferUsages::STORAGE,
+        );
+        let evaluator_config = import_material_buffer(
+            "prism-lighting-native-material-evaluator-config",
+            trace.evaluator_config,
+            BufferUsages::UNIFORM,
+        );
+        let lobe_sample_budget = import_material_buffer(
+            "prism-lighting-native-material-lobe-sample-budget",
+            trace.lobe_sample_budget,
+            BufferUsages::UNIFORM,
+        );
+        let covered_counts = import_material_buffer(
+            "prism-lighting-trace-covered-counts",
+            trace.covered_counts,
+            BufferUsages::UNIFORM,
+        );
+        let vt_atlas = trace.vt_atlas_view.map(|view| {
+            *external_texture_handles
+                .get(&view)
+                .expect("native material VT atlas must be imported before trace")
+        });
+        let covered_scene_textures = trace.covered_scene_textures.map(|textures| {
+            textures.map(|texture| {
+                if let Some(handle) = external_texture_handles.get(&texture.view) {
+                    return *handle;
+                }
+                let handle = graph.import_texture(
+                    "prism-lighting-trace-covered-scene",
+                    TextureDesc {
+                        size: prism_render_graph::SizeClass::Absolute {
+                            width: texture.extent.width,
+                            height: texture.extent.height,
+                            depth_or_array_layers: texture.extent.depth_or_array_layers,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: prism_render_driver::TextureDimension::D2,
+                        format: TextureFormat::Rgba32Uint,
+                        usage: TextureUsages::TEXTURE_BINDING,
+                    },
+                    ImportedTexture {
+                        texture: texture.texture,
+                        default_view: texture.view,
+                        entry_state: TextureState::initial(),
+                        exit_state: TextureState::shader_read(
+                            prism_render_driver::PipelineStages::COMPUTE_SHADER,
+                        ),
+                        mip_levels: 1,
+                        array_layers: texture.extent.depth_or_array_layers,
+                    },
+                );
+                external_texture_handles.insert(texture.view, handle);
+                handle
+            })
+        });
         let trace_hit_output = core::cell::Cell::new(None);
         let trace_pass = graph
             .try_add_pass_with_dependencies(
@@ -1701,7 +1801,37 @@ fn append_target_graph(
                     let _triangles = builder.read_storage_buffer(triangles);
                     let _attributes = builder.read_storage_buffer(attributes);
                     let _rays = builder.read_storage_buffer(rays);
+                    if let Some(textures) = covered_scene_textures {
+                        for texture in textures {
+                            let _ = builder.read_texture(texture);
+                        }
+                        for buffer in [
+                            material_headers.expect("covered traversal material headers"),
+                            material_parameters.expect("covered traversal material parameters"),
+                            material_texture_rows.expect("covered traversal texture rows"),
+                            execution_table.expect("covered traversal execution table"),
+                        ] {
+                            let _ = builder.read_storage_buffer(buffer);
+                        }
+                        if let Some(vt_page_table) = vt_page_table {
+                            let _ = builder.read_storage_buffer(vt_page_table);
+                        }
+                        if let Some(vt_config) = vt_config {
+                            let _ = builder.read_storage_buffer(vt_config);
+                        }
+                        if let Some(vt_atlas) = vt_atlas {
+                            let _ = builder.read_texture(vt_atlas);
+                        }
+                        for buffer in [
+                            evaluator_config.expect("covered traversal evaluator config"),
+                            lobe_sample_budget.expect("covered traversal lobe budget"),
+                            covered_counts.expect("covered traversal scene counts"),
+                        ] {
+                            let _ = builder.read_uniform(buffer);
+                        }
+                    }
                     trace_hit_output.set(Some(builder.write_storage_buffer(hits)));
+                    let trace = trace.clone();
                     move |context| trace.record_graph(context)
                 },
             )
@@ -1721,59 +1851,13 @@ fn append_target_graph(
             Some(evaluator_config),
             Some(evaluations),
         ) = (
-            trace.material_headers,
-            trace.material_parameters,
-            trace.material_texture_rows,
-            trace.execution_table,
-            trace.evaluator_config,
+            material_headers,
+            material_parameters,
+            material_texture_rows,
+            execution_table,
+            evaluator_config,
             trace.material_evaluations,
         ) {
-            let material_headers = buffers.import(
-                graph,
-                "prism-lighting-native-material-headers",
-                BufferDesc::new(material_headers.size_bytes, BufferUsages::STORAGE),
-                material_headers.id,
-            );
-            let material_parameters = buffers.import(
-                graph,
-                "prism-lighting-native-material-parameters",
-                BufferDesc::new(material_parameters.size_bytes, BufferUsages::STORAGE),
-                material_parameters.id,
-            );
-            let material_texture_rows = buffers.import(
-                graph,
-                "prism-lighting-native-material-texture-rows",
-                BufferDesc::new(material_texture_rows.size_bytes, BufferUsages::STORAGE),
-                material_texture_rows.id,
-            );
-            let execution_table = buffers.import(
-                graph,
-                "prism-lighting-native-material-execution-table",
-                BufferDesc::new(execution_table.size_bytes, BufferUsages::STORAGE),
-                execution_table.id,
-            );
-            let vt_page_table = trace.vt_page_table.map(|vt_page_table| {
-                buffers.import(
-                    graph,
-                    "prism-lighting-native-material-vt-page-table",
-                    BufferDesc::new(vt_page_table.size_bytes, BufferUsages::STORAGE),
-                    vt_page_table.id,
-                )
-            });
-            let vt_config = trace.vt_config.map(|vt_config| {
-                buffers.import(
-                    graph,
-                    "prism-lighting-native-material-vt-config",
-                    BufferDesc::new(vt_config.size_bytes, BufferUsages::STORAGE),
-                    vt_config.id,
-                )
-            });
-            let evaluator_config = buffers.import(
-                graph,
-                "prism-lighting-native-material-evaluator-config",
-                BufferDesc::new(evaluator_config.size_bytes, BufferUsages::UNIFORM),
-                evaluator_config.id,
-            );
             let mut evaluation_buffer = buffers.import(
                 graph,
                 "prism-lighting-native-material-evaluations",
@@ -1799,17 +1883,15 @@ fn append_target_graph(
                         if let Some(vt_config) = vt_config {
                             let _vt_config = builder.read_storage_buffer(vt_config);
                         }
-                        if let Some(vt_atlas_view) = trace.vt_atlas_view {
-                            if let Some(vt_atlas) =
-                                external_texture_handles.iter().find_map(|(view, handle)| {
-                                    (*view == vt_atlas_view).then_some(*handle)
-                                })
-                            {
-                                let _vt_atlas = builder.read_texture(vt_atlas);
-                            }
+                        if let Some(vt_atlas) = vt_atlas {
+                            let _vt_atlas = builder.read_texture(vt_atlas);
                         }
                         let _evaluator_config = builder.read_uniform(evaluator_config);
+                        if let Some(lobe_sample_budget) = lobe_sample_budget {
+                            let _lobe_sample_budget = builder.read_uniform(lobe_sample_budget);
+                        }
                         evaluation_buffer = builder.write_storage_buffer(evaluation_buffer);
+                        let trace = trace.clone();
                         move |context| trace.record_evaluator_graph(context)
                     },
                 )
@@ -2078,7 +2160,7 @@ fn append_target_graph(
                 .find_map(|(view, handle)| (*view == resources.vt_atlas_view).then_some(*handle))
         });
     if let (Some(trace), Some(hits), Some((trace_triangles, trace_attributes, trace_rays)), true) =
-        (trace, trace_hits, trace_inputs, lighting.run_gi)
+        (trace.as_ref(), trace_hits, trace_inputs, lighting.run_gi)
         && let (Some(candidate_output), Some(candidate_surfaces), Some(candidate_params)) =
             (trace.candidates, trace.surfaces, trace.params)
     {
@@ -2120,6 +2202,7 @@ fn append_target_graph(
                         let _evaluations = builder.read_storage_buffer(evaluations);
                     }
                     candidates = builder.write_storage_buffer(candidates);
+                    let trace = trace.clone();
                     move |context| trace.record_candidate_graph(context)
                 },
             )

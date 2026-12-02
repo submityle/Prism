@@ -1,6 +1,6 @@
-//! Material-aware closest-hit oracle for the upcoming GPU coverage traversal.
-//! This is CPU visibility, not a production GPU continuation implementation or
-//! an independent layered BSDF/path-traced image reference.
+//! CPU material-aware closest-hit oracle for Native GPU coverage traversal.
+//! This verifies visibility semantics independently of the GPU traversal, but
+//! is not an independent layered BSDF/path-traced image reference.
 
 use super::{
     trace_one_classified, unit_vector, validate_rays, validate_secondary_attributes,

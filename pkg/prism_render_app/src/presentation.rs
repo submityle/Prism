@@ -777,7 +777,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                 overrides.0.get(&id).unwrap_or(queues),
                 functions,
                 lighting_context,
-                trace,
+                trace.clone(),
                 particle,
                 context.as_mut(),
                 native_frame.as_deref_mut(),

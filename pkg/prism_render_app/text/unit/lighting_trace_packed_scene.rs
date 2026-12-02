@@ -191,7 +191,12 @@ fn packed_scene_exceeding_one_binding_keeps_exact_separate_views() {
     );
     drop(groups);
     assert_eq!(trace.buffer_capacity_stats().allocations, 2);
+    let retained = device.inner.live_resource_count();
     drop(trace);
+    assert_eq!(device.inner.live_resource_count(), retained,
+        "both recorders retain the original device objects after producer teardown");
+    drop(compact);
+    drop(recorder);
     device.destroy_buffer(output);
     assert_eq!(device.inner.live_resource_count(), 0);
 }

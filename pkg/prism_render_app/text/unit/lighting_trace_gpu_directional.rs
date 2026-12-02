@@ -3,7 +3,8 @@ mod parameter_blend_oracle {
     include!("parameter_blend_oracle.rs");
 }
 use prism_render_material::directional_codegen::{
-    compile_bound_directional_response_body, compile_directional_optical_response_body,
+    compile_bound_directional_coverage_body, compile_bound_directional_response_body,
+    compile_directional_optical_coverage_body, compile_directional_optical_response_body,
     DirectionalOpticalTerminal,
 };
 use prism_render_material::directional_parameters::{
@@ -213,7 +214,10 @@ pub(super) fn run_layered_probe_with_scene(
                     .register_optical_program_with_sources(
                         catalog_program.clone(),
                         compile_bound_directional_response_body(&catalog_program, &layout).unwrap(),
-                        None,
+                        Some(
+                            compile_bound_directional_coverage_body(&catalog_program, &layout)
+                                .unwrap(),
+                        ),
                     )
                     .unwrap();
                 assert_eq!(index.get(), i as u32);
@@ -245,7 +249,9 @@ pub(super) fn run_layered_probe_with_scene(
                 sources.push(OpticalResponseSource::new(
                     0,
                     compile_bound_directional_response_body(&catalog_program, &layout).unwrap(),
-                    None,
+                    Some(
+                        compile_bound_directional_coverage_body(&catalog_program, &layout).unwrap(),
+                    ),
                 ));
             }
             let mut block = DirectionalParameterBlock::new(layout, vec![top, bottom]).unwrap();
@@ -354,7 +360,8 @@ pub(super) fn run_layered_probe_with_scene(
             blocks.push(block);
         } else {
             let source = compile_directional_optical_response_body(&program, &resolver).unwrap();
-            sources.push(OpticalResponseSource::new(i as u32, source, None));
+            let coverage = compile_directional_optical_coverage_body(&program, &resolver).unwrap();
+            sources.push(OpticalResponseSource::new(i as u32, source, Some(coverage)));
         }
         struct Provider([DirectionalOpticalTerminal; 2], bool);
         impl Provider {

@@ -2923,3 +2923,110 @@ allocation/material 的一次 `--all-targets` 也运行了既有未优化 CPU be
 本节关闭 §8.49 的 static/bound 终端 base-alpha 差异和新发现的零覆盖 RGB 漏写；并行
 GPU 穿洞遍历、完整 scene/state owner、分数覆盖估计器、阴影/透明/介质、折射重映射/粗糙
 卷积/多次散射、独立 layered PT、作者工具、多 backend/adapter 与生产预算仍需各自交付。
+
+## 8.51 2026-12-03 Native GPU 覆盖遍历与后方材质候选
+
+设计 §17.7.32 已接入生产 `prepare_graph_with_material_evaluator`。有材质 snapshot 时
+使用单次 coverage-aware BVH walk，再执行既有 response evaluator 和 candidate；没有
+epsilon 步进、透明层数 cap 或 host 按三角形数展开的 dispatch。零覆盖为 miss，无效身份/
+参数/纹理/覆盖源码为阻挡，共面 invalid 优先，严格更近的有效交点仍可覆盖远处 invalid。
+
+共用 `native_prepare_hit_context` 验证精确 material/execution/texture/footprint；独立
+coverage 不调用完整光学响应或照明。三份 canonical geometry words 使用真实整数数组
+纹理，在 shader 按原逻辑范围取回。默认和人为收紧的 storage/texture limits 都实际
+dispatch；后者使原 packed scene 超过单 binding、每个原 split view 仍合法，且真实
+attribute load 跨数组层。CPU checked extent 另覆盖百万节点/两百万三角形的布局计算，
+并非真的分配或测量了百万对象场景。
+
+新增硬件门禁包括共面/1ULP、130层空洞、131 rays 跨工作组、全空洞清空、失效 header
+阻挡及恢复。三阶段串联实际读回后方 hit 的原 triangle/UV/proof、response 颜色与身份、
+candidate 位置/辐射/PDF/visibility；特意给 trace-only radiance 不同数据，不能冒充
+真实材质结果。静态光学程序用实际 compiler 生成 coverage，完整 response 故意 invalid，
+分别验证 optical hole、有效边界和缺失 coverage 阻挡。
+
+稳定 Arc publication 同时复用几何校验和纹理上传，持有 owner 后 `Arc::get_mut` 失败。
+低层 borrowed source 的同地址/同长度修改会更新原 buffer 及纹理，并改变真实选择交点；
+不是只比较上传计数。新增 texture/current/retired/scratch/validation 指标；上传 padding
+scratch 只是一行，正常行直接借用 CPU source。非空 canonical link 的暖帧也避免复制完整
+String/Arc。新增资源会增加 scene 驻留和逐候选采样/寄存器压力，不签发 GPU 帧预算。
+
+独立 target `/private/tmp/prism-covered-gpu-target.4wAQ3Ftn`，证据目录
+`/private/tmp/prism-covered-gpu-evidence.ZBj9hEJ7`。offline、incremental0、jobs2、test
+debug0，app test opt-level1/codegen-units1；严格 GPU 使用 Apple M2/Metal、
+`PRISM_REQUIRE_GPU=1 WGPU_BACKEND=metal`、单测试线程。证据来自含并行终端 alpha
+工作的共享 dirty 树，运行期间 HEAD 从 `8d4963aff8` 推进至 `cfed001909`；不是干净 HEAD
+或全 workspace 通过声明。
+
+初轮完整 trace 为 **81 passed / 13 failed**：旧合法光学夹具没有独立 coverage，旧断言
+还将合法空洞当作 invalid 候选；另有新 shader 预检的问题。夹具改为同 program/layout/
+terminal 的成对 coverage，几何诊断显式声明自身全覆盖，缺失入口负例继续拒绝。合法
+空洞检查 miss=0，无效参数仍检查 visibility=-1，原颜色/身份数值门限保持。
+
+初轮 covered 筛选为 **4/1**，后续新增 optical/候选串联后的中间结果 **6/1**；均是新
+WESL 预检失败而硬件门禁通过。先修正 canonical trace 中混合逻辑运算的显式括号，再在
+测试调用 `SyntaxUtil::retarget_idents` 后执行 WGSL linkage 检查；该 API 要求标识符先
+连接声明。修正后独立 link 预检 **1/0**。保留失败，没有删除预检或放宽数值期望。
+
+首个物理 mip 诊断因空 link 尚未沿用 canonical normalization 失败；后续使用已验证的
+同一 canonical link。编译期的 helper/import、revision 类型和新测试字段错误也保留在
+build 日志，不计为 GPU 成功。初轮全组日志、后续严格复验和 cleanup 结果均在该证据目录。
+
+本节不关闭自动 receiver 足印、GI 专用页需求、完整 normal-map/粗糙/介质事件传输、
+不可变 GPU submission/完整 completion retirement、分数覆盖估计器、阴影/透明/介质、
+独立 layered PT、作者工具、全域全帧、第二 backend/adapter 与 P50/P95/P99。
+
+## 8.52 2026-12-03 Trace recorder、图与完成期资源保留
+
+设计 §17.7.33 接入既有 RenderGraph/FrameSubmission external-owner 协议。recorder
+从 Copy 改为显式 Clone；Native appender 自动 pin trace lifetime、host hit output 和
+精确材质 frame bundle。producer 析构只移交 teardown batch，不再提前销毁旧图仍引用的
+buffer/group/pipeline/layout/VT/整数场景资源。各对象通过创建它的设备释放，低层外部
+candidate/quality/lighting buffer 的所有权没有被隐式推测。
+
+本轮 offline、jobs2、incremental0、dev/test debug0；GPU 串行并严格要求物理 Metal。
+证据是含并行 covered-traversal 工作的共享 dirty 树，HEAD 为 `cfed001909`；不是干净
+HEAD 或全 workspace 验收。独立 target 为 `/private/tmp/prism-trace-owner-target.WZe6zJ`，
+日志目录 `/private/tmp/prism-trace-owner-evidence.RzgHRP`。
+
+| 范围 | 实际结果与边界 |
+|---|---|
+| app lib + 默认主帧 test `--no-run` | 重编通过，包含所有权 API 修改和调用点迁移 |
+| `resource_lifetime_tests`，严格 Metal | **8 passed / 0 failed / 0 ignored**；其中6项 Null 所有权/回收门禁、2项实际 GPU 命中读回 |
+| 默认 `native_nonempty_lifecycle_acceptance`，严格 Metal | **26 passed / 0 failed / 0 ignored**；含4项既有 CPU oracle，不全部计作 GPU 用例 |
+| 最终 `lighting_trace_gpu::tests`，严格 Metal | **90 passed / 0 failed / 0 ignored**；包括 covered traversal、原 trace/evaluator/candidate、足印、真实纹理 alpha 与新增资源所有权门禁 |
+| 最终 covered 筛选与源码摘要核对 | **9 passed / 0 failed / 0 ignored**；测试前后 covered 夹具、trace host、covered shader 的 SHA-256 一致，覆盖并行更新后的最终源码 |
+| 扩大 `frame::` 筛选 | **35 passed / 2 failed**；两项 Fabric 失败不计通过，详见下文 |
+
+Null 门禁覆盖多个 recorder clone、declaration/prepared 取消、录制后 callback capture
+消失、Native 自动 pin，以及 producer/device generation 替换时 host output 保留。
+另验证真实 MaterialFrameSnapshotBundle 的对应关系：改变 header ID、epoch 或创建设备均
+拒绝，外设备的同值句柄不能沿用该 owner，且在动态 trace buffer 上传前失败。
+所有 caller pin 释放后，真实 Null resource table 最终归零；没有把 recording 或旧设备
+移除当作 GPU 已完成。录制包只有在丢弃命令后才显式 release。
+
+普通 Metal 用例先销毁 producer 和本地 recorder，再录制 graph、实际 submit/wait/readback，
+对65条 ray 的 hit/primitive/triangle/material/t 与 CPU 几何 oracle 比较。covered 用例
+通过 Native appender 声明全部真实资源，在 producer 销毁后再录制并执行129条 ray，
+必须跳过两个空洞，读出后方表面的材质、primitive 和原始 t=3。未 seed hit 或替换 recorder。
+
+扩大 trace 筛选首轮 **87 passed / 1 failed**。失败是旧 packed-scene 资源计数仍要求
+两个 live recorder 存在时 producer drop 后即归零，与新增所有权契约相反。改为先核对
+producer drop 后资源保持，再显式 drop 两个 recorder，原有最终零资源断言保持。构建时
+发现的旧 Copy 调用点错误也保留在 `build.log`/`build-final.log`，不计为验收成功。
+修正后的整组先为 **88/0**，补创建设备负例后为 **89/0**。并行新增真实 alpha/VT 与
+portable-atlas 失效输入门禁后，重新编译的最终整组为 **90/0**，没有使用旧 binary。
+新用例仅更新真实 atlas alpha 即改变前后交点，未知足印、失效 page/slot 和非法 row 均
+保留为阻挡；纹理输入恢复后重新选择后方表面。
+
+frame 宽筛选失败仍是 `frame_admission_rejects_missing_stale_and_invalid_frames_without_recording`
+和 `render_schedule_publishes_gpu_particle_roles_and_revokes_disabled_routes`，分别在394行
+实际0/期望1、852行实际1/期望0，与 §8.46 已记录的改动前对照相同。本轮未重做该历史
+对照，也未修改 Fabric 测试或声称整个 frame/workspace 通过。
+
+日志含 `build-typed.log`、`lifetime-metal.log`、`lifetime-owner-final-metal.log`、
+`trace-all-metal.log`、`trace-all-final-metal.log`、`trace-owner-final-metal.log`、`trace-staged-final-metal.log`、
+`covered-frozen-final-metal.log`、`native-main-metal.log`、`native-main-owner-final-metal.log`、`frame-metal.log`。该改动无新 GPU pass/binding 或场景
+副本，正常 clone 不锁 teardown batch；没有实测 GPU 时间、驻留峰值或 P50/P95/P99。
+未确认完成时仍遵守 runtime 保留 pin 的策略。任意提交前再次 prepare 的 COW、完整
+scene/state immutable snapshot、中途 completion retirement、分数覆盖估计器和完整
+L0–L3 继续开放，不能把本节生命周期验证写成全部材质重构完成。

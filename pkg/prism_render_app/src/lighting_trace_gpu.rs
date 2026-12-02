@@ -31,11 +31,14 @@ const EXECUTION_PROGRAM_ROW_WORDS: usize = 5;
 
 mod incident_lighting;
 pub use incident_lighting::NativeGiIncidentLighting;
+mod covered_gpu;
 mod covered_reference;
 pub use covered_reference::{trace_covered_reference, CoveredTraceHit, TraceMaterialCoverage};
 mod scene_layout;
 use scene_layout::PackedSceneLayout;
 mod ray_footprint;
+mod resource_lifetime;
+use resource_lifetime::TraceResourceLifetime;
 
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_STACK: usize = 64;
@@ -261,7 +264,9 @@ pub fn build_gi_candidates_reference(
                 || ray.direction_pdf <= 0.0
                 || !ray.selection_u01.is_finite()
                 || !(0.0..1.0).contains(&ray.selection_u01)
-                || ray.differentials.is_some_and(|d| d.origin()!=ray.origin || d.direction()!=ray.direction)
+                || ray
+                    .differentials
+                    .is_some_and(|d| d.origin() != ray.origin || d.direction() != ray.direction)
             {
                 return Err(GiCandidateReferenceError::InvalidRay(ray_index));
             }
@@ -583,6 +588,9 @@ impl NativeGiMaterialTextureInput {
 /// Non-bindless devices intentionally leave the direct heap absent.
 #[derive(Clone)]
 pub struct NativeGiMaterialEvaluatorInput<'a> {
+    /// Exact immutable material publication retained by graph recorders.
+    /// Low-level callers supplying bare buffers retain those buffers themselves.
+    pub frame_owner: Option<Arc<MaterialFrameSnapshotBundle>>,
     /// Borrowed frame lighting, explicitly selected before dispatch admission.
     pub incident_lighting: NativeGiIncidentLighting<'a>,
     /// Snapshot/configuration proof for the material frame.
@@ -617,7 +625,7 @@ pub struct NativeGiMaterialEvaluatorInput<'a> {
 impl<'a> NativeGiMaterialEvaluatorInput<'a> {
     /// Captures the exact resources of one coherent material frame.
     #[must_use]
-    pub fn from_material_bundle(bundle: &MaterialFrameSnapshotBundle) -> Self {
+    pub fn from_material_bundle(bundle: &Arc<MaterialFrameSnapshotBundle>) -> Self {
         let material = bundle.material();
         let execution = bundle.execution();
         let epoch = material.material_epoch();
@@ -626,6 +634,7 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
             .vt()
             .map(NativeGiMaterialEvaluatorVtInput::from_lease);
         Self {
+            frame_owner: Some(bundle.clone()),
             incident_lighting: NativeGiIncidentLighting::Unavailable,
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
@@ -720,6 +729,21 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
 
     fn validate(self, bindless: bool) -> Result<(), TraceGpuError> {
         self.incident_lighting.validate()?;
+        if let Some(owner) = &self.frame_owner {
+            let material = owner.material();
+            let execution = owner.execution();
+            if self.material_headers.id != material.headers()
+                || self.material_parameters.id != material.parameters()
+                || self.material_texture_rows.id != material.textures()
+                || self.execution_plans.id != execution.plan_buffer()
+                || self.execution_programs.id != execution.program_buffer()
+                || self.config.execution_table_version != execution.version()
+                || self.config.material_epoch_low != material.material_epoch() as u32
+                || self.config.material_epoch_high != (material.material_epoch() >> 32) as u32
+            {
+                return Err(TraceGpuError::InvalidMaterialEvaluator);
+            }
+        }
         // Common metadata admission is followed by the actual resource/owner
         // checks below; a logical heap count alone never proves a binding.
         if self.config.validate().is_err()
@@ -904,7 +928,7 @@ pub enum TracePreparationStatus {
 pub struct LightingTraceState {
     generation: Option<u64>,
     gpu: Option<LightingTraceGpu>,
-    output: Option<TraceOutputBuffer>,
+    output: Option<Arc<TraceOutputBuffer>>,
     status: TracePreparationStatus,
     validated_scene: Option<Arc<GpuBvhBuffers>>,
     surface_id_scratch: Vec<u64>,
@@ -1047,11 +1071,11 @@ impl LightingTraceState {
                 HOST_TRACE_OUTPUT_BYTES,
                 rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_SRC,
             ));
-            self.output = Some(TraceOutputBuffer {
+            self.output = Some(Arc::new(TraceOutputBuffer {
                 id,
                 capacity_bytes: HOST_TRACE_OUTPUT_BYTES,
                 device: Arc::clone(&device),
-            });
+            }));
         }
 
         if self.ray_scratch.capacity() < ray_count
@@ -1074,7 +1098,7 @@ impl LightingTraceState {
         }
         self.ray_scratch.clear();
         self.raygen_scratch.clear();
-        let scene = BorrowedPackedTraceScene::from(input.bvh.as_ref());
+        let scene = BorrowedPackedTraceScene::from(&input.bvh);
         if self
             .validated_scene
             .as_ref()
@@ -1205,7 +1229,8 @@ impl LightingTraceState {
                 ),
         };
         match recorder {
-            Ok(recorder) => {
+            Ok(mut recorder) => {
+                recorder.output_owner = self.output.clone();
                 self.status = TracePreparationStatus::Prepared {
                     rays: ray_count as u32,
                     frame_index,
@@ -1250,6 +1275,7 @@ pub struct BorrowedPackedTraceScene<'a> {
     pub triangles: &'a [u32],
     /// Optional borrowed per-triangle secondary-shading payload.
     pub hit_attributes: Option<&'a [RayHitAttributeRecord]>,
+    publication: Option<&'a Arc<GpuBvhBuffers>>,
 }
 
 impl<'a> From<&'a GpuBvhBuffers> for BorrowedPackedTraceScene<'a> {
@@ -1258,6 +1284,7 @@ impl<'a> From<&'a GpuBvhBuffers> for BorrowedPackedTraceScene<'a> {
             nodes: &value.nodes,
             triangles: &value.triangles,
             hit_attributes: value.hit_attributes.as_deref(),
+            publication: None,
         }
     }
 }
@@ -1268,7 +1295,31 @@ impl<'a> From<&'a PackedTraceScene> for BorrowedPackedTraceScene<'a> {
             nodes: &value.nodes,
             triangles: &value.triangles,
             hit_attributes: value.hit_attributes.as_deref(),
+            publication: None,
         }
+    }
+}
+
+impl<'a> From<&'a Arc<GpuBvhBuffers>> for BorrowedPackedTraceScene<'a> {
+    fn from(value: &'a Arc<GpuBvhBuffers>) -> Self {
+        Self {
+            publication: Some(value),
+            ..Self::from(value.as_ref())
+        }
+    }
+}
+
+impl BorrowedPackedTraceScene<'_> {
+    fn immutable_publication(&self) -> Option<&Arc<GpuBvhBuffers>> {
+        self.publication.filter(|owner| {
+            core::ptr::eq(self.nodes, owner.nodes.as_slice())
+                && core::ptr::eq(self.triangles, owner.triangles.as_slice())
+                && match (self.hit_attributes, owner.hit_attributes.as_deref()) {
+                    (Some(current), Some(original)) => core::ptr::eq(current, original),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
     }
 }
 
@@ -1525,6 +1576,16 @@ pub struct TraceBufferCapacityStats {
     /// Number of times the packed BVH node and triangle data was uploaded.
     /// A stable scene should increment this once for the lifetime of the pass.
     pub scene_uploads: u64,
+    /// Integer scene texture payload, in addition to `scene_bytes`.
+    pub covered_texture_bytes: u64,
+    /// Replaced integer scene payload retained until this pass drops.
+    pub retired_covered_texture_bytes: u64,
+    /// CPU padding scratch capacity; bounded by one geometry texture row.
+    pub covered_upload_scratch_bytes: usize,
+    /// Complete immutable scene generations uploaded to integer textures.
+    pub covered_scene_uploads: u64,
+    /// Full immutable scene validation passes; stable Arc frames reuse proof.
+    pub scene_validations: u64,
 }
 
 /// A buffer that the render graph must import before recording a trace pass.
@@ -1536,11 +1597,22 @@ pub struct TraceGraphBuffer {
     pub size_bytes: u64,
 }
 
+/// Exact sampled geometry resource imported by material-aware traversal.
+#[derive(Clone, Copy, Debug)]
+pub struct TraceGraphTexture {
+    /// Native allocation with exact integer geometry words.
+    pub texture: rhi::TextureId,
+    /// Sampled array view bound by the covered traversal.
+    pub view: rhi::TextureViewId,
+    /// Physical dimensions used for graph import and logical bounds checking.
+    pub extent: rhi::Extent3d,
+}
+
 /// Persistent input resources and dispatch recorder for one graph trace pass.
 ///
-/// The originating pass retains every graph bind group until it is dropped,
-/// and retired input buffers are retained for the same period. Keep the pass
-/// alive through graph execution and queue submission. The graph must import
+/// Clones retain the creating pass's resources independently of the mutable
+/// producer. Call `retain_in_graph` before adding its commands so pins survive
+/// recording until actual queue completion. Native appenders do so. Import
 /// `nodes`, `triangles`, `attributes`, and `rays` as storage reads and `hits`
 /// as a storage write. When present, the evaluator pass must also import and
 /// read the four material buffers and its config uniform, then write
@@ -1548,10 +1620,17 @@ pub struct TraceGraphBuffer {
 /// retained by the evaluator group; the evaluator dispatch uses a second
 /// material group for the VT page table/atlas. The three geometry imports alias
 /// one physical allocation and must be deduplicated by native buffer identity.
-/// A copied recorder does not freeze upload bytes: prepare the next frame only
+/// A cloned recorder does not freeze upload bytes: prepare the next frame only
 /// after submitting the previous recorded graph on the same ordered queue.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct TraceGraphRecorder {
+    resource_owner: Arc<TraceResourceLifetime>,
+    output_owner: Option<Arc<TraceOutputBuffer>>,
+    frame_owner: Option<Arc<MaterialFrameSnapshotBundle>>,
+    /// Exact integer geometry resources read by material-aware traversal.
+    pub covered_scene_textures: Option<[TraceGraphTexture; 3]>,
+    /// Live node/triangle/attribute word counts and the admitted ray count.
+    pub covered_counts: Option<TraceGraphBuffer>,
     pub nodes: TraceGraphBuffer,
     pub triangles: TraceGraphBuffer,
     /// Per-triangle material-facing hit attributes.
@@ -1600,11 +1679,43 @@ pub struct TraceGraphRecorder {
     material_candidate_pipeline: Option<rhi::ComputePipelineId>,
     material_candidate_bind_group: Option<rhi::BindGroupId>,
     candidate_workgroups: u32,
+    covered_dispatch: Option<(rhi::ComputePipelineId, [rhi::BindGroupId; 3])>,
 }
 
 impl TraceGraphRecorder {
-    /// Appends the traversal to a caller-owned encoder; never submits it.
+    /// Pins trace-owned objects and the captured material publication to a graph.
+    /// The graph transfers these pins to its completion-owned allocations.
+    /// External candidate/quality buffers remain owned by their caller.
+    pub fn retain_in_graph(&self, graph: &mut prism_render_graph::RenderGraph) {
+        graph.retain_external_owner(self.resource_owner.clone());
+        if let Some(output) = &self.output_owner {
+            graph.retain_external_owner(output.clone());
+        }
+        if let Some(material) = &self.frame_owner {
+            graph.retain_external_owner(material.clone());
+        }
+    }
+
+    /// Appends geometry traversal, or material-aware covered traversal when a
+    /// snapshot is bound, to a caller-owned encoder; never submits it.
     pub fn record(&self, encoder: &mut rhi::CommandEncoder) {
+        if let Some((pipeline, groups)) = self.covered_dispatch {
+            let mut commands = vec![rhi::ComputeCommand::SetPipeline(pipeline)];
+            for (index, bind_group) in groups.into_iter().enumerate() {
+                commands.push(rhi::ComputeCommand::SetBindGroup {
+                    index: index as u32,
+                    bind_group,
+                    dynamic_offsets: vec![],
+                });
+            }
+            commands.push(rhi::ComputeCommand::Dispatch {
+                x: self.workgroups,
+                y: 1,
+                z: 1,
+            });
+            encoder.push_compute_pass(Some("native-covered-bvh-trace".into()), commands);
+            return;
+        }
         encoder.push_compute_pass(
             Some("lighting-software-bvh-trace".into()),
             vec![
@@ -1625,6 +1736,15 @@ impl TraceGraphRecorder {
 
     /// Records this dispatch into the render graph's compute execute context.
     pub fn record_graph(&self, context: &mut prism_render_graph::ExecuteContext<'_>) {
+        if let Some((pipeline, groups)) = self.covered_dispatch {
+            context
+                .set_compute_pipeline(pipeline)
+                .set_compute_bind_group(0, groups[0], vec![])
+                .set_compute_bind_group(1, groups[1], vec![])
+                .set_compute_bind_group(2, groups[2], vec![])
+                .dispatch(self.workgroups, 1, 1);
+            return;
+        }
         context
             .set_compute_pipeline(self.pipeline)
             .set_compute_bind_group(0, self.bind_group, vec![])
@@ -1684,9 +1804,15 @@ impl Drop for TraceOutputBuffer {
 /// to [`Self::new`]. Calls require exclusive mutable access and are intended
 /// for sequential render-thread dispatches. Grown-out buffers remain resident
 /// until this pass is dropped because the RHI exposes ordered submissions but
-/// no completion token for safe earlier retirement. Dropping the pass releases
-/// every resident and retired allocation through that same device.
+/// no completion token for safe earlier retirement. Producer teardown transfers
+/// its objects to the recorder lifetime; its final owner retires them through
+/// the creating device after the graph's caller proves completion/cancellation.
 pub struct LightingTraceGpu {
+    resource_owner: Arc<TraceResourceLifetime>,
+    covered: Option<covered_gpu::CoveredTraceGpu>,
+    validated_scene: Option<Arc<GpuBvhBuffers>>,
+    validated_secondary: bool,
+    scene_validations: u64,
     device: Arc<dyn RenderDevice + Send + Sync>,
     layout: rhi::BindGroupLayoutId,
     pipeline_layout: rhi::PipelineLayoutId,
@@ -2142,6 +2268,11 @@ impl LightingTraceGpu {
             entry_point: "main".into(),
         });
         Self {
+            covered: None,
+            validated_scene: None,
+            validated_secondary: false,
+            scene_validations: 0,
+            resource_owner: Arc::new(TraceResourceLifetime::default()),
             device,
             layout,
             pipeline_layout,
@@ -2206,6 +2337,11 @@ impl LightingTraceGpu {
     }
 
     fn ensure_evaluator_pipeline(&mut self, response_link: &str) {
+        // Production snapshots carry the complete canonical link. Compare the
+        // borrowed bytes before making a String/Arc copy on stable frames.
+        if !response_link.is_empty() && self.evaluator_link_source.as_ref() == response_link {
+            return;
+        }
         // Keep the evaluator ABI identical for builtin-only and linked tables.
         // The empty input is normalized to the validated fail-closed link so
         // the optical dispatcher is always present in the generated shader.
@@ -2243,7 +2379,21 @@ impl LightingTraceGpu {
 
     /// Reports the actual resident upload capacities and allocation count.
     pub fn buffer_capacity_stats(&self) -> TraceBufferCapacityStats {
+        let (
+            covered_texture_bytes,
+            retired_covered_texture_bytes,
+            covered_upload_scratch_bytes,
+            covered_scene_uploads,
+        ) = self
+            .covered
+            .as_ref()
+            .map_or((0, 0, 0, 0), |covered| covered.metrics());
         TraceBufferCapacityStats {
+            scene_validations: self.scene_validations,
+            covered_texture_bytes,
+            retired_covered_texture_bytes,
+            covered_upload_scratch_bytes,
+            covered_scene_uploads,
             scene_bytes: self.scene_buffer.map_or(0, |buffer| buffer.capacity_bytes),
             nodes_bytes: self
                 .scene_layout
@@ -2267,9 +2417,10 @@ impl LightingTraceGpu {
     /// No command buffer is created and the queue is never submitted here.
     /// `output` must have storage usage and cover every current Native hit
     /// record (`NATIVE_GI_TRACE_HIT_WORDS * 4` bytes for each ray).
-    /// Keep `self` alive through graph execution and submission. Bind groups
-    /// are retained until `self` is dropped; the returned recorder is a small
-    /// copyable command description suitable for a `'static` graph closure.
+    /// The recorder retains this producer's resources. Pin it to a graph with
+    /// `retain_in_graph` before adding callbacks; Native appenders do so. This
+    /// protects lifetime, not upload immutability: submit the current frame on
+    /// the same ordered queue before preparing another frame on this producer.
     pub fn prepare_graph(
         &mut self,
         queue: &dyn RenderQueue,
@@ -2290,8 +2441,8 @@ impl LightingTraceGpu {
         )
     }
 
-    /// Prepares the trace graph and, when supplied, the authoritative Native
-    /// material evaluator followed by its evaluator-aware candidate pass.
+    /// Prepares the trace graph. A Native material snapshot selects covered
+    /// traversal, followed by authoritative shading and candidate evaluation.
     pub fn prepare_graph_with_material_evaluator(
         &mut self,
         queue: &dyn RenderQueue,
@@ -2302,7 +2453,16 @@ impl LightingTraceGpu {
         candidate_target: Option<LightingGiCandidateTarget>,
         material_evaluator: Option<NativeGiMaterialEvaluatorInput<'_>>,
     ) -> Result<TraceGraphRecorder, TraceGpuError> {
-        scene.validate()?;
+        let same_publication = scene
+            .immutable_publication()
+            .zip(self.validated_scene.as_ref())
+            .is_some_and(|(current, previous)| Arc::ptr_eq(current, previous));
+        if !same_publication {
+            scene.validate()?;
+            self.validated_scene = scene.immutable_publication().cloned();
+            self.validated_secondary = false;
+            self.scene_validations = self.scene_validations.saturating_add(1);
+        }
         validate_rays(rays)?;
         if rays.is_empty() {
             return Err(TraceGpuError::EmptyRays);
@@ -2320,6 +2480,11 @@ impl LightingTraceGpu {
             byte_size(rays.len(), HIT_WORDS * 4)?,
         ];
         if let Some(evaluator) = material_evaluator.as_ref() {
+            if evaluator.frame_owner.as_ref().is_some_and(|owner| {
+                !Arc::ptr_eq(&owner.material().device_identity(), &self.device)
+            }) {
+                return Err(TraceGpuError::InvalidMaterialEvaluator);
+            }
             evaluator.clone().validate(self.bindless)?;
             if self.bindless
                 && !evaluator.direct_textures.as_ref().is_some_and(|textures| {
@@ -2334,8 +2499,11 @@ impl LightingTraceGpu {
             }
             self.ensure_evaluator_pipeline(&evaluator.registered_response_wgsl);
         }
-        if candidate_target.is_some() {
-            scene.validate_secondary_attributes()?;
+        if candidate_target.is_some() || material_evaluator.is_some() {
+            if !same_publication || !self.validated_secondary {
+                scene.validate_secondary_attributes()?;
+                self.validated_secondary = scene.immutable_publication().is_some();
+            }
         }
         validate_output_size(output_size_bytes, sizes[4])?;
         let caps = self.device.capabilities();
@@ -2502,6 +2670,11 @@ impl LightingTraceGpu {
         );
         if self.uploaded_scene_identity != Some(scene_identity)
             || self.scene_layout != Some(scene_layout)
+            || (material_evaluator.is_some()
+                && self
+                    .covered
+                    .as_ref()
+                    .is_none_or(|covered| !covered.matches_scene(scene)))
         {
             queue.write_buffer(
                 scene_buffer,
@@ -2852,7 +3025,59 @@ impl LightingTraceGpu {
             None
         };
         let candidate_enabled = candidate.is_some();
+        let covered_dispatch = if let (Some(evaluator), Some((groups, _)), Some(config)) = (
+            material_evaluator.as_ref(),
+            evaluator_group,
+            evaluator_config_buffer,
+        ) {
+            let covered = self.covered.get_or_insert_with(|| {
+                covered_gpu::CoveredTraceGpu::new(
+                    self.device.clone(),
+                    self.evaluator_vt_layout,
+                    self.evaluator_execution_layout,
+                )
+            });
+            let (pipeline, group, textures) = covered.prepare(
+                queue,
+                scene,
+                [
+                    TraceGraphBuffer {
+                        id: ray_buffer,
+                        size_bytes: sizes[3],
+                    },
+                    TraceGraphBuffer {
+                        id: config,
+                        size_bytes: (NATIVE_GI_MATERIAL_EVALUATOR_CONFIG_WORDS * 4) as u64,
+                    },
+                    TraceGraphBuffer {
+                        id: output,
+                        size_bytes: sizes[4],
+                    },
+                    evaluator
+                        .lobe_sample_budget
+                        .expect("validated quality budget"),
+                ],
+                rays.len() as u32,
+                &self.evaluator_link_source,
+                self.bindless,
+            )?;
+            Some((
+                (pipeline, [group, groups[1], groups[2]]),
+                textures,
+                covered.counts_buffer(),
+            ))
+        } else {
+            None
+        };
         Ok(TraceGraphRecorder {
+            resource_owner: self.resource_owner.clone(),
+            output_owner: None,
+            frame_owner: material_evaluator
+                .as_ref()
+                .and_then(|evaluator| evaluator.frame_owner.clone()),
+            covered_dispatch: covered_dispatch.map(|(dispatch, _, _)| dispatch),
+            covered_scene_textures: covered_dispatch.map(|(_, textures, _)| textures),
+            covered_counts: covered_dispatch.map(|(_, _, counts)| counts),
             nodes: TraceGraphBuffer {
                 id: node_buffer,
                 size_bytes: self
@@ -3225,107 +3450,160 @@ impl LightingTraceGpu {
 
 impl Drop for LightingTraceGpu {
     fn drop(&mut self) {
-        if let Some((bind_group, _, _)) = self.graph_bind_group.take() {
-            self.device.destroy_bind_group(bind_group);
-        }
-        for bind_group in self.retired_bind_groups.drain(..) {
-            self.device.destroy_bind_group(bind_group);
-        }
-        if let Some((bind_group, _, _)) = self.candidate_bind_group.take() {
-            self.device.destroy_bind_group(bind_group);
-        }
-        for bind_group in self.retired_candidate_bind_groups.drain(..) {
-            self.device.destroy_bind_group(bind_group);
-        }
-        if let Some((bind_group, _, _)) = self.material_candidate_bind_group.take() {
-            self.device.destroy_bind_group(bind_group);
-        }
-        for bind_group in self.retired_material_candidate_bind_groups.drain(..) {
-            self.device.destroy_bind_group(bind_group);
-        }
-        if let Some((bind_group, _)) = self.evaluator_bind_group.take() {
-            self.device.destroy_bind_group(bind_group);
-        }
-        for bind_group in self.retired_evaluator_bind_groups.drain(..) {
-            self.device.destroy_bind_group(bind_group);
-        }
-        if let Some((bind_group, _, _, _, _)) = self.evaluator_vt_bind_group.take() {
-            self.device.destroy_bind_group(bind_group);
-        }
-        for bind_group in self.retired_evaluator_vt_bind_groups.drain(..) {
-            self.device.destroy_bind_group(bind_group);
-        }
-        if let Some((bind_group, _, _)) = self.evaluator_execution_bind_group.take() {
-            self.device.destroy_bind_group(bind_group);
-        }
-        for bind_group in self.retired_evaluator_execution_bind_groups.drain(..) {
-            self.device.destroy_bind_group(bind_group);
-        }
-        self.evaluator_texture_owner = None;
-        self.retired_evaluator_texture_owners.clear();
-        self.evaluator_vt_leases = None;
-        self.retired_evaluator_vt_leases.clear();
-        for buffer in [self.scene_buffer, self.rays].into_iter().flatten() {
-            self.device.destroy_buffer(buffer.id);
-        }
-        for buffer in [self.evaluator_config, self.evaluations]
-            .into_iter()
-            .flatten()
-        {
-            self.device.destroy_buffer(buffer.id);
-        }
-        if let Some(buffer) = self.execution_table {
-            self.device.destroy_buffer(buffer.id);
-        }
-        for buffer in self.retired_buffers.drain(..) {
-            self.device.destroy_buffer(buffer);
-        }
-        self.device
-            .destroy_buffer(self.evaluator_dummy_vt_page_table);
-        self.device.destroy_buffer(self.evaluator_dummy_vt_config);
-        self.device
-            .destroy_texture_view(self.evaluator_dummy_vt_atlas_view);
-        self.device.destroy_texture(self.evaluator_dummy_vt_atlas);
-        self.device.destroy_sampler(self.evaluator_dummy_vt_sampler);
-        self.device.destroy_compute_pipeline(self.pipeline);
-        self.device.destroy_compute_pipeline(self.packed_pipeline);
-        self.device.destroy_shader_module(self.packed_shader);
-        self.device
-            .destroy_pipeline_layout(self.packed_pipeline_layout);
-        self.device.destroy_bind_group_layout(self.packed_layout);
-        self.device
-            .destroy_compute_pipeline(self.candidate_pipeline);
-        self.device
-            .destroy_compute_pipeline(self.evaluator_pipeline);
-        for pipeline in self.retired_evaluator_pipelines.drain(..) {
-            self.device.destroy_compute_pipeline(pipeline);
-        }
-        self.device
-            .destroy_compute_pipeline(self.material_candidate_pipeline);
-        self.device.destroy_shader_module(self.shader);
-        self.device.destroy_shader_module(self.candidate_shader);
-        self.device.destroy_shader_module(self.evaluator_shader);
-        for shader in self.retired_evaluator_shaders.drain(..) {
-            self.device.destroy_shader_module(shader);
-        }
-        self.device
-            .destroy_shader_module(self.material_candidate_shader);
-        self.device.destroy_pipeline_layout(self.pipeline_layout);
-        self.device
-            .destroy_pipeline_layout(self.candidate_pipeline_layout);
-        self.device
-            .destroy_pipeline_layout(self.evaluator_pipeline_layout);
-        self.device
-            .destroy_pipeline_layout(self.material_candidate_pipeline_layout);
-        self.device.destroy_bind_group_layout(self.layout);
-        self.device.destroy_bind_group_layout(self.candidate_layout);
-        self.device.destroy_bind_group_layout(self.evaluator_layout);
-        self.device
-            .destroy_bind_group_layout(self.evaluator_vt_layout);
-        self.device
-            .destroy_bind_group_layout(self.evaluator_execution_layout);
-        self.device
-            .destroy_bind_group_layout(self.material_candidate_layout);
+        // Graph/recorder pins outlive producer replacement. Move every native
+        // object into one cold-path retirement batch; only its last owner may
+        // destroy through the creating device. No queue completion is inferred.
+        let mut covered = core::mem::take(&mut self.covered);
+        let mut graph_bind_group = core::mem::take(&mut self.graph_bind_group);
+        let device = self.device.clone();
+        let mut retired_bind_groups = core::mem::take(&mut self.retired_bind_groups);
+        let mut candidate_bind_group = core::mem::take(&mut self.candidate_bind_group);
+        let mut retired_candidate_bind_groups =
+            core::mem::take(&mut self.retired_candidate_bind_groups);
+        let mut material_candidate_bind_group =
+            core::mem::take(&mut self.material_candidate_bind_group);
+        let mut retired_material_candidate_bind_groups =
+            core::mem::take(&mut self.retired_material_candidate_bind_groups);
+        let mut evaluator_bind_group = core::mem::take(&mut self.evaluator_bind_group);
+        let mut retired_evaluator_bind_groups =
+            core::mem::take(&mut self.retired_evaluator_bind_groups);
+        let mut evaluator_vt_bind_group = core::mem::take(&mut self.evaluator_vt_bind_group);
+        let mut retired_evaluator_vt_bind_groups =
+            core::mem::take(&mut self.retired_evaluator_vt_bind_groups);
+        let mut evaluator_execution_bind_group =
+            core::mem::take(&mut self.evaluator_execution_bind_group);
+        let mut retired_evaluator_execution_bind_groups =
+            core::mem::take(&mut self.retired_evaluator_execution_bind_groups);
+        let evaluator_texture_owner = core::mem::take(&mut self.evaluator_texture_owner);
+        let retired_evaluator_texture_owners =
+            core::mem::take(&mut self.retired_evaluator_texture_owners);
+        let evaluator_vt_leases = core::mem::take(&mut self.evaluator_vt_leases);
+        let retired_evaluator_vt_leases =
+            core::mem::take(&mut self.retired_evaluator_vt_leases);
+        let scene_buffer = self.scene_buffer;
+        let rays = self.rays;
+        let evaluator_config = self.evaluator_config;
+        let evaluations = self.evaluations;
+        let execution_table = self.execution_table;
+        let mut retired_buffers = core::mem::take(&mut self.retired_buffers);
+        let evaluator_dummy_vt_page_table = self.evaluator_dummy_vt_page_table;
+        let evaluator_dummy_vt_config = self.evaluator_dummy_vt_config;
+        let evaluator_dummy_vt_atlas_view = self.evaluator_dummy_vt_atlas_view;
+        let evaluator_dummy_vt_atlas = self.evaluator_dummy_vt_atlas;
+        let evaluator_dummy_vt_sampler = self.evaluator_dummy_vt_sampler;
+        let pipeline = self.pipeline;
+        let packed_pipeline = self.packed_pipeline;
+        let packed_shader = self.packed_shader;
+        let packed_pipeline_layout = self.packed_pipeline_layout;
+        let packed_layout = self.packed_layout;
+        let candidate_pipeline = self.candidate_pipeline;
+        let evaluator_pipeline = self.evaluator_pipeline;
+        let mut retired_evaluator_pipelines =
+            core::mem::take(&mut self.retired_evaluator_pipelines);
+        let material_candidate_pipeline = self.material_candidate_pipeline;
+        let shader = self.shader;
+        let candidate_shader = self.candidate_shader;
+        let evaluator_shader = self.evaluator_shader;
+        let mut retired_evaluator_shaders = core::mem::take(&mut self.retired_evaluator_shaders);
+        let material_candidate_shader = self.material_candidate_shader;
+        let pipeline_layout = self.pipeline_layout;
+        let candidate_pipeline_layout = self.candidate_pipeline_layout;
+        let evaluator_pipeline_layout = self.evaluator_pipeline_layout;
+        let material_candidate_pipeline_layout = self.material_candidate_pipeline_layout;
+        let layout = self.layout;
+        let candidate_layout = self.candidate_layout;
+        let evaluator_layout = self.evaluator_layout;
+        let evaluator_vt_layout = self.evaluator_vt_layout;
+        let evaluator_execution_layout = self.evaluator_execution_layout;
+        let material_candidate_layout = self.material_candidate_layout;
+        self.resource_owner.retire(Box::new(move || {
+            drop(covered.take());
+            if let Some((bind_group, _, _)) = graph_bind_group.take() {
+                device.destroy_bind_group(bind_group);
+            }
+            for bind_group in retired_bind_groups.drain(..) {
+                device.destroy_bind_group(bind_group);
+            }
+            if let Some((bind_group, _, _)) = candidate_bind_group.take() {
+                device.destroy_bind_group(bind_group);
+            }
+            for bind_group in retired_candidate_bind_groups.drain(..) {
+                device.destroy_bind_group(bind_group);
+            }
+            if let Some((bind_group, _, _)) = material_candidate_bind_group.take() {
+                device.destroy_bind_group(bind_group);
+            }
+            for bind_group in retired_material_candidate_bind_groups.drain(..) {
+                device.destroy_bind_group(bind_group);
+            }
+            if let Some((bind_group, _)) = evaluator_bind_group.take() {
+                device.destroy_bind_group(bind_group);
+            }
+            for bind_group in retired_evaluator_bind_groups.drain(..) {
+                device.destroy_bind_group(bind_group);
+            }
+            if let Some((bind_group, _, _, _, _)) = evaluator_vt_bind_group.take() {
+                device.destroy_bind_group(bind_group);
+            }
+            for bind_group in retired_evaluator_vt_bind_groups.drain(..) {
+                device.destroy_bind_group(bind_group);
+            }
+            if let Some((bind_group, _, _)) = evaluator_execution_bind_group.take() {
+                device.destroy_bind_group(bind_group);
+            }
+            for bind_group in retired_evaluator_execution_bind_groups.drain(..) {
+                device.destroy_bind_group(bind_group);
+            }
+            drop(evaluator_texture_owner);
+            drop(retired_evaluator_texture_owners);
+            drop(evaluator_vt_leases);
+            drop(retired_evaluator_vt_leases);
+            for buffer in [scene_buffer, rays].into_iter().flatten() {
+                device.destroy_buffer(buffer.id);
+            }
+            for buffer in [evaluator_config, evaluations].into_iter().flatten() {
+                device.destroy_buffer(buffer.id);
+            }
+            if let Some(buffer) = execution_table {
+                device.destroy_buffer(buffer.id);
+            }
+            for buffer in retired_buffers.drain(..) {
+                device.destroy_buffer(buffer);
+            }
+            device.destroy_buffer(evaluator_dummy_vt_page_table);
+            device.destroy_buffer(evaluator_dummy_vt_config);
+            device.destroy_texture_view(evaluator_dummy_vt_atlas_view);
+            device.destroy_texture(evaluator_dummy_vt_atlas);
+            device.destroy_sampler(evaluator_dummy_vt_sampler);
+            device.destroy_compute_pipeline(pipeline);
+            device.destroy_compute_pipeline(packed_pipeline);
+            device.destroy_shader_module(packed_shader);
+            device.destroy_pipeline_layout(packed_pipeline_layout);
+            device.destroy_bind_group_layout(packed_layout);
+            device.destroy_compute_pipeline(candidate_pipeline);
+            device.destroy_compute_pipeline(evaluator_pipeline);
+            for pipeline in retired_evaluator_pipelines.drain(..) {
+                device.destroy_compute_pipeline(pipeline);
+            }
+            device.destroy_compute_pipeline(material_candidate_pipeline);
+            device.destroy_shader_module(shader);
+            device.destroy_shader_module(candidate_shader);
+            device.destroy_shader_module(evaluator_shader);
+            for shader in retired_evaluator_shaders.drain(..) {
+                device.destroy_shader_module(shader);
+            }
+            device.destroy_shader_module(material_candidate_shader);
+            device.destroy_pipeline_layout(pipeline_layout);
+            device.destroy_pipeline_layout(candidate_pipeline_layout);
+            device.destroy_pipeline_layout(evaluator_pipeline_layout);
+            device.destroy_pipeline_layout(material_candidate_pipeline_layout);
+            device.destroy_bind_group_layout(layout);
+            device.destroy_bind_group_layout(candidate_layout);
+            device.destroy_bind_group_layout(evaluator_layout);
+            device.destroy_bind_group_layout(evaluator_vt_layout);
+            device.destroy_bind_group_layout(evaluator_execution_layout);
+            device.destroy_bind_group_layout(material_candidate_layout);
+        }));
     }
 }
 
@@ -3699,7 +3977,7 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
  loop{if(steps>=nodes_length()/12u*2u+1u){clear_hit(hb,2u);return;}steps++;let nb=node*12u;if(slab(nb,o,d,tmin,closest)){let count=nodes_word(nb+8u);if(count>0u){let start=nodes_word(nb+6u);for(var i=0u;i<count;i++){let ti=start+i;let tb=ti*12u;let h=tri_hit(tb,o,d,tmin,closest);if(h.x>=0.0){closest=h.x;best_id=triangles_word(tb+9u);best_triangle=ti;bu=h.y;bv=h.z;}}if(sp==0u){break;}sp--;node=stack[sp];}else{let left=node+1u;let right=nodes_word(nb+7u);let axis=nodes_word(nb+9u);var near=left;var far=right;if(d[axis]<0.0){near=right;far=left;}if(sp>=64u){clear_hit(hb,2u);return;}stack[sp]=far;sp++;node=near;}}else{if(sp==0u){break;}sp--;node=stack[sp];}}
  if(best_id==0xffffffffu){clear_hit(hb,0u);return;}
  let ab=best_triangle*40u;if(ab+39u>=attributes_length()){clear_hit(hb,2u);return;}
- let material_index=attributes_word(ab+2u);let material_generation=attributes_word(ab+3u);let material_revision=attributes_word(ab+4u);let epoch_low=attributes_word(ab+5u);let epoch_high=attributes_word(ab+6u);if(attributes_word(ab)==0xffffffffu||attributes_word(ab+1u)==0xffffffffu||material_index==0xffffffffu||material_generation==0xffffffffu||material_revision==0xffffffffu||epoch_low==0xffffffffu&&epoch_high==0xffffffffu){clear_hit(hb,2u);return;}
+ let material_index=attributes_word(ab+2u);let material_generation=attributes_word(ab+3u);let material_revision=attributes_word(ab+4u);let epoch_low=attributes_word(ab+5u);let epoch_high=attributes_word(ab+6u);if(attributes_word(ab)==0xffffffffu||attributes_word(ab+1u)==0xffffffffu||material_index==0xffffffffu||material_generation==0xffffffffu||material_revision==0xffffffffu||(epoch_low==0xffffffffu&&epoch_high==0xffffffffu)){clear_hit(hb,2u);return;}
  for(var proof=7u;proof<12u;proof++){if(attributes_word(ab+proof)==0xffffffffu){clear_hit(hb,2u);return;}}
  let w=1.0-bu-bv;let uv=vec2<f32>(w*f(attributes_word(ab+12u))+bu*f(attributes_word(ab+14u))+bv*f(attributes_word(ab+16u)),w*f(attributes_word(ab+13u))+bu*f(attributes_word(ab+15u))+bv*f(attributes_word(ab+17u)));let nraw=vec3<f32>(w*f(attributes_word(ab+18u))+bu*f(attributes_word(ab+21u))+bv*f(attributes_word(ab+24u)),w*f(attributes_word(ab+19u))+bu*f(attributes_word(ab+22u))+bv*f(attributes_word(ab+25u)),w*f(attributes_word(ab+20u))+bu*f(attributes_word(ab+23u))+bv*f(attributes_word(ab+26u)));let traw=vec4<f32>(w*f(attributes_word(ab+27u))+bu*f(attributes_word(ab+31u))+bv*f(attributes_word(ab+35u)),w*f(attributes_word(ab+28u))+bu*f(attributes_word(ab+32u))+bv*f(attributes_word(ab+36u)),w*f(attributes_word(ab+29u))+bu*f(attributes_word(ab+33u))+bv*f(attributes_word(ab+37u)),w*f(attributes_word(ab+30u))+bu*f(attributes_word(ab+34u))+bv*f(attributes_word(ab+38u)));let nlen=dot(nraw,nraw);let tlen=dot(traw.xyz,traw.xyz);if(!finite(uv.x)||!finite(uv.y)||!finite3(nraw)||!finite3(traw.xyz)||!finite(traw.w)||!finite(nlen)||!finite(tlen)||nlen<=1.0e-20||tlen<=1.0e-20||abs(abs(traw.w)-1.0)>1.0e-3){clear_hit(hb,2u);return;}let n=nraw*inverseSqrt(nlen);let raw_tangent=traw.xyz*inverseSqrt(tlen);let projected_tangent=raw_tangent-n*dot(raw_tangent,n);let projected_length=dot(projected_tangent,projected_tangent);if(!finite(projected_length)||projected_length<=1.0e-20){clear_hit(hb,2u);return;}let tangent=vec4<f32>(projected_tangent*inverseSqrt(projected_length),traw.w);if(!finite3(n)||!finite3(tangent.xyz)){clear_hit(hb,2u);return;}
  let tb=best_triangle*12u;
@@ -3851,11 +4129,21 @@ fn native_registered_evaluator_shader_source(response_link: &str, bindless: bool
         replace_wgsl_function_body(&generated, "prism_native_optical_evaluate", optical_body)
             .expect("native evaluator must contain the fail-closed optical entrypoint")
     };
-    let optical_variants = if optical_link.is_empty() {
+    let mut optical_variants = if optical_link.is_empty() {
         String::new()
     } else {
         remove_wgsl_function(optical_link, "prism_native_optical_evaluate")
             .expect("optical response link must contain a removable evaluator entrypoint")
+    };
+    let generated = if let Some(body) =
+        wgsl_function_body(optical_link, "prism_native_optical_coverage")
+    {
+        optical_variants = remove_wgsl_function(&optical_variants, "prism_native_optical_coverage")
+            .expect("linked coverage dispatcher");
+        replace_wgsl_function_body(&generated, "prism_native_optical_coverage", body)
+            .expect("native coverage dispatcher")
+    } else {
+        generated
     };
     format!(
         "{generated}\n{linked_variants}\n{optical_variants}\n{}",
@@ -4004,6 +4292,12 @@ mod tests {
     mod optical_coverage_tests {
         include!("../text/unit/lighting_optical_coverage.rs");
     }
+    mod covered_gpu_tests {
+        include!("../text/unit/lighting_trace_covered_gpu.rs");
+    }
+    mod resource_lifetime_tests {
+        include!("../text/unit/lighting_trace_resource_lifetime.rs");
+    }
     mod ray_footprint_tests {
         include!("../text/unit/lighting_trace_ray_footprint.rs");
     }
@@ -4129,9 +4423,8 @@ mod tests {
             "non-bindless evaluation must reject direct heap state explicitly"
         );
         assert!(
-            source.contains(
-                "evaluator_config.vt_page_table_word_count > vt_config.entry_count * 4u"
-            ),
+            source
+                .contains("evaluator_config.vt_page_table_word_count > vt_config.entry_count * 4u"),
             "VT evaluation must validate the published page-table range"
         );
         assert!(
@@ -4394,6 +4687,7 @@ mod tests {
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         ));
         let evaluator = NativeGiMaterialEvaluatorInput {
+            frame_owner: None,
             incident_lighting: NativeGiIncidentLighting::UnitNormalProbe,
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
@@ -4520,6 +4814,7 @@ mod tests {
     fn native_material_evaluator_rejects_misaligned_texture_row_bindings() {
         let row_bytes = core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64;
         let evaluator = || NativeGiMaterialEvaluatorInput {
+            frame_owner: None,
             incident_lighting: NativeGiIncidentLighting::UnitNormalProbe,
             config: NativeGiMaterialEvaluatorConfig {
                 lighting_mode: 2,
@@ -5133,7 +5428,10 @@ mod tests {
     fn hardware_material_evaluator_known_ray_footprint_selects_real_coarse_mip() {
         // The triangle's UV map sends these world axes to exactly 1/16 UV
         // per sample axis. At 64 texels that is mip2, rather than red mip0.
-        run_material_footprint_texture_probe(Some([[0.125, 0.0, 0.0], [0.0625, 0.125, 0.0]]), Some([0.0, 0.0, 0.8]));
+        run_material_footprint_texture_probe(
+            Some([[0.125, 0.0, 0.0], [0.0625, 0.125, 0.0]]),
+            Some([0.0, 0.0, 0.8]),
+        );
     }
 
     #[test]
@@ -5142,7 +5440,8 @@ mod tests {
     }
 
     fn run_material_footprint_texture_probe(
-        derivatives: Option<[[f32; 3]; 2]>, expected: Option<[f32; 3]>,
+        derivatives: Option<[[f32; 3]; 2]>,
+        expected: Option<[f32; 3]>,
     ) {
         let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
             Ok(pair) => pair,
@@ -5182,16 +5481,35 @@ mod tests {
             let image_id = prism_asset::AssetId::<prism_image::Image>::new(
                 prism_asset::AssetIndex::from_parts(991, 1),
             );
-            let levels = (0..7).map(|mip| {
-                let size=64>>mip;
-                prism_image::ImageMipLevel::new(size,size,
-                    if mip==0 {[255,0,0,255]}else{[0,0,255,255]}.repeat((size*size) as usize)).unwrap()
-            }).collect();
-            let chain=prism_image::ImageMipChain::from_levels(levels,
-                prism_image::TextureSemantic::ColorSrgb,prism_image::AlphaCoveragePolicy::Preserve,
-                prism_image::MipGenerationSettings::default()).unwrap();
-            let source = prism_image::Image::from_mip_chain(&chain,
-                rhi::TextureFormat::Rgba8Unorm,rhi::SamplerDescriptor::default()).unwrap();
+            let levels = (0..7)
+                .map(|mip| {
+                    let size = 64 >> mip;
+                    prism_image::ImageMipLevel::new(
+                        size,
+                        size,
+                        if mip == 0 {
+                            [255, 0, 0, 255]
+                        } else {
+                            [0, 0, 255, 255]
+                        }
+                        .repeat((size * size) as usize),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let chain = prism_image::ImageMipChain::from_levels(
+                levels,
+                prism_image::TextureSemantic::ColorSrgb,
+                prism_image::AlphaCoveragePolicy::Preserve,
+                prism_image::MipGenerationSettings::default(),
+            )
+            .unwrap();
+            let source = prism_image::Image::from_mip_chain(
+                &chain,
+                rhi::TextureFormat::Rgba8Unorm,
+                rhi::SamplerDescriptor::default(),
+            )
+            .unwrap();
             direct_images.insert(
                 image_id,
                 crate::GpuImage::prepare(&source, image_id, &*device, &queue, None)
@@ -5235,9 +5553,9 @@ mod tests {
             t_max: 10.0,
             direction_pdf: 1.0,
             selection_u01: 0.5,
-            differentials: derivatives.map(|d| PathRayDifferential::new(
-                [0.0;3],[0.0,0.0,-1.0],d,[[0.0;3];2],
-            ).unwrap()),
+            differentials: derivatives.map(|d| {
+                PathRayDifferential::new([0.0; 3], [0.0, 0.0, -1.0], d, [[0.0; 3]; 2]).unwrap()
+            }),
         }];
 
         let mut material = prism_render_material::fallback_material_record(
@@ -5359,9 +5677,18 @@ mod tests {
         );
 
         queue.write_texture(
-            rhi::TextureWrite {texture:atlas,mip_level:0,origin:[0,0,1],size:rhi::Extent3d::new_2d(66,66)},
-            &[0_u8,0,255,255].repeat(66*66),
-            rhi::ImageDataLayout{offset:0,bytes_per_row:Some(66*4),rows_per_image:Some(66)},
+            rhi::TextureWrite {
+                texture: atlas,
+                mip_level: 0,
+                origin: [0, 0, 1],
+                size: rhi::Extent3d::new_2d(66, 66),
+            },
+            &[0_u8, 0, 255, 255].repeat(66 * 66),
+            rhi::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(66 * 4),
+                rows_per_image: Some(66),
+            },
         );
         let lease = MaterialVtLeaseSnapshot::for_test(
             Arc::new(()),
@@ -5379,6 +5706,7 @@ mod tests {
         ));
         queue.write_buffer(lobe_sample_budget, 0, bytemuck::cast_slice(&[0u32; 8]));
         let evaluator = NativeGiMaterialEvaluatorInput {
+            frame_owner: None,
             incident_lighting: NativeGiIncidentLighting::UnitNormalProbe,
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
@@ -5585,24 +5913,27 @@ mod tests {
             )
             .expect("evaluator result readback must complete");
         let result = bytemuck::pod_read_unaligned::<NativeGiMaterialEvaluationRecord>(&bytes);
-        if let Some(expected)=expected {
-        result
-            .validate()
-            .expect("GPU evaluator must publish a valid record");
-        // CPU oracle: the fixture is unlit, base color is the default 0.8,
-        // and either the direct heap image or the resident VT tile is exact
-        // sRGB red, depending on the adapter's binding model.
-        for (actual, expected) in result.response_rgb.into_iter().zip(expected) {
-            assert!((actual - expected).abs() < 2.0e-3, "{actual} != {expected}");
+        if let Some(expected) = expected {
+            result
+                .validate()
+                .expect("GPU evaluator must publish a valid record");
+            // CPU oracle: the fixture is unlit, base color is the default 0.8,
+            // and either the direct heap image or the resident VT tile is exact
+            // sRGB red, depending on the adapter's binding model.
+            for (actual, expected) in result.response_rgb.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 2.0e-3, "{actual} != {expected}");
+            }
+            assert_eq!(result.material_index, 0);
+            assert_eq!(result.material_generation, 7);
+            assert_eq!(result.material_revision, 11);
+            assert_eq!(result.execution_plan_index, 0);
+            assert_eq!(result.execution_program_index, 0);
+            assert_eq!(result.execution_package_index, 0);
+            assert_eq!(result.execution_family, 1);
+        } else {
+            assert_eq!(result.valid, 0);
+            assert_eq!(result.response_rgb, [0.0; 3]);
         }
-        assert_eq!(result.material_index, 0);
-        assert_eq!(result.material_generation, 7);
-        assert_eq!(result.material_revision, 11);
-        assert_eq!(result.execution_plan_index, 0);
-        assert_eq!(result.execution_program_index, 0);
-        assert_eq!(result.execution_package_index, 0);
-        assert_eq!(result.execution_family, 1);
-        }else{assert_eq!(result.valid,0);assert_eq!(result.response_rgb,[0.0;3]);}
         recorded.release(device.as_ref());
         drop(recorder);
         drop(pass);
@@ -6095,8 +6426,15 @@ mod tests {
                 // These 1x1 texture fixtures are explicit point probes. They
                 // claim a known zero patch; geometry-only fixtures stay unknown.
                 if texels.is_some() {
-                    let differential=PathRayDifferential::new(ray.origin,ray.direction,[[0.0;3];2],[[0.0;3];2]).unwrap();
-                    ray.direction=differential.direction();ray.differentials=Some(differential);
+                    let differential = PathRayDifferential::new(
+                        ray.origin,
+                        ray.direction,
+                        [[0.0; 3]; 2],
+                        [[0.0; 3]; 2],
+                    )
+                    .unwrap();
+                    ray.direction = differential.direction();
+                    ray.differentials = Some(differential);
                 }
                 ray
             })
@@ -6192,6 +6530,7 @@ mod tests {
         ));
 
         let evaluator = NativeGiMaterialEvaluatorInput {
+            frame_owner: None,
             incident_lighting: NativeGiIncidentLighting::UnitNormalProbe,
             config: NativeGiMaterialEvaluatorConfig {
                 abi_version: NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
@@ -6569,11 +6908,11 @@ mod tests {
         }
         for (index, (result, expected)) in results.iter().zip(expected.iter()).enumerate() {
             if scene_probe.is_some_and(|probe| {
-                probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.reject)
+                probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.visibility != 1.0)
             }) {
                 assert_eq!(
                     result.valid, 0,
-                    "corrupt incident publication must not evaluate"
+                    "invalid or uncovered hit must not evaluate"
                 );
                 assert_eq!(result.response_rgb, [0.0; 3]);
                 continue;
@@ -6600,11 +6939,14 @@ mod tests {
         assert_eq!(candidates.len(), expected.len());
         for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
             if scene_probe.is_some_and(|probe| {
-                probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.reject)
+                probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.visibility != 1.0)
             }) {
                 assert_eq!(
-                    candidate.visibility, -1.0,
-                    "invalid incident snapshot must reject its candidate"
+                    candidate.visibility,
+                    scene_probe
+                        .and_then(|probe| probe.coverage)
+                        .map_or(-1.0, |c| c.visibility),
+                    "uncovered geometry is a miss; invalid material remains blocking"
                 );
                 assert_eq!(candidate.radiance, [0.0; 3]);
                 continue;
@@ -7441,7 +7783,7 @@ mod tests {
                 entry_state: BufferState::initial(),
             },
         );
-        let graph_recorder = recorder;
+        let graph_recorder = recorder.clone();
         graph.add_compute_pass("trace", PassFlags::SIDE_EFFECT, |builder| {
             builder.read_storage_buffer(nodes);
             builder.read_storage_buffer(triangles);
@@ -7681,7 +8023,7 @@ mod tests {
                 entry_state: BufferState::initial(),
             },
         );
-        let trace_recorder = recorder;
+        let trace_recorder = recorder.clone();
         let trace_pass = graph
             .try_add_pass_with_dependencies(
                 "trace",
@@ -7714,7 +8056,8 @@ mod tests {
                     builder.read_storage_buffer(surface_buffer);
                     builder.read_uniform(params_buffer);
                     candidate_buffer = builder.write_storage_buffer(candidate_buffer);
-                    move |context| recorder.record_candidate_graph(context)
+                    let candidate_recorder = recorder.clone();
+                    move |context| candidate_recorder.record_candidate_graph(context)
                 },
             )
             .expect("candidate pass fits the parity graph");
@@ -7861,7 +8204,7 @@ mod tests {
                 entry_state: BufferState::initial(),
             },
         );
-        let graph_recorder = recorder;
+        let graph_recorder = recorder.clone();
         graph.add_compute_pass(
             "software-bvh-trace",
             PassFlags::SIDE_EFFECT,

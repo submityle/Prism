@@ -209,7 +209,7 @@ pub(crate) fn prepare_surface_view_graph(
 
     let mut graph = RenderGraph::new(output.viewport().extent());
     let mut buffers = FrameGraphBuffers::default();
-    buffers.reserve_target(manual, functions, lighting, trace);
+    buffers.reserve_target(manual, functions, lighting, trace.as_ref());
     for view in &ordered {
         buffers.reserve_target(view.queues, functions, view.lighting, None);
     }
@@ -218,7 +218,7 @@ pub(crate) fn prepare_surface_view_graph(
     // A camera-only lighting plan must see its trace on that first camera,
     // rather than consuming the trace in an unrelated unlit manual target.
     let manual_trace = if lighting.is_some() || first_lighting.is_none() {
-        trace
+        trace.clone()
     } else {
         None
     };
@@ -248,7 +248,7 @@ pub(crate) fn prepare_surface_view_graph(
             }
             Some(pass) => {
                 used_lighting = true;
-                (Some(pass), trace)
+                (Some(pass), trace.clone())
             }
             None => (None, None),
         };

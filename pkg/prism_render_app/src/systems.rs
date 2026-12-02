@@ -963,7 +963,7 @@ pub(crate) fn execute_frame<I>(
         &queues,
         &functions,
         lighting_available.then_some((&*lighting_gpu, &plan.plan)),
-        trace,
+        trace.clone(),
         particle.as_ref().map(|value| &**value),
         &mut native_frame,
         crate::presentation::SurfaceViewDriveContext {
