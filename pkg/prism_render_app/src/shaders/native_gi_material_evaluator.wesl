@@ -28,6 +28,7 @@ import prism_render_app::shaders::brdf::{
     stylized_direct,
 };
 import prism_render_app::shaders::lighting::StylizedParams;
+import prism_render_material::shaders::material_coverage::prism_material_coverage;
 import prism_render_material::shaders::material_virtual_texture::{
     MaterialVirtualTextureConfig,
     material_vt_geometry_is_valid,
@@ -210,6 +211,7 @@ struct RegisteredGeometry {
     position: vec3<f32>, normal: vec3<f32>, tangent: vec3<f32>, bitangent: vec3<f32>,
     uv: vec2<f32>, flags: u32,
     uv_footprint: f32, footprint_valid: u32,
+    uv_gradients: vec4<f32>, gradients_valid: u32,
 };
 struct RegisteredParameters {
     base_color: vec4<f32>, emission_color: vec4<f32>, emission_luminance: f32,
@@ -1264,10 +1266,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         evaluations[ray_index] = result;
         return;
     }
-    if !native_incident_lighting_is_valid() {
-        evaluations[ray_index] = result;
-        return;
-    }
 
     if (evaluator_config.abi_version != MATERIAL_EVALUATOR_ABI_VERSION
         || evaluator_config.execution_table_version == 0u
@@ -1294,6 +1292,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     if !native_execution_table_is_valid() {
+        evaluations[ray_index] = result;
+        return;
+    }
+    if !native_incident_lighting_is_valid() {
         evaluations[ray_index] = result;
         return;
     }
@@ -1485,6 +1487,13 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
         sampled = fold_material_texel(row, texel_sample.value, surface.normal_scale, sampled);
     }
+    var geometry_coverage = prism_material_coverage(header.render_class, sampled.base_alpha,
+        surface.geometry_opacity, 1.0, surface.alpha_cutoff,
+        bitcast<f32>(header.dynamic_dissolve), uv);
+    if !geometry_coverage.valid || geometry_coverage.coverage == 0.0 {
+        evaluations[ray_index] = result;
+        return;
+    }
     let vertex_normal = vec3<f32>(
         bitcast<f32>(trace_hits[hit_base + 20u]),
         bitcast<f32>(trace_hits[hit_base + 21u]),
@@ -1533,7 +1542,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let vertex_frame = native_tangent_frame(vertex_normal, tangent_input);
     let geometry = RegisteredGeometry(
         position, geometry_normal, geometry_frame.tangent, geometry_frame.bitangent,
-        uv, 0u, 0.0, 0u,
+        uv, 0u, 0.0, 0u, vec4<f32>(0.0), 0u,
     );
     let sampled_normal = select(
         vertex_frame.normal,
@@ -1624,8 +1633,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let response_rgb = response.direct + response.indirect_diffuse + response.reflection
         + response.transmission + response.emission;
+    if plan.optical_program_index != INVALID {
+        geometry_coverage = prism_material_coverage(header.render_class, sampled.base_alpha,
+            surface.geometry_opacity, optical.coverage, surface.alpha_cutoff,
+            bitcast<f32>(header.dynamic_dissolve), uv);
+    }
     if !finite3(response_rgb) || any(response_rgb < vec3<f32>(0.0))
-        || !finite(response.alpha) || response.alpha < 0.0 || response.alpha > 1.0 {
+        || !finite(response.alpha) || response.alpha < 0.0 || response.alpha > 1.0
+        || !geometry_coverage.valid || geometry_coverage.coverage == 0.0 {
         evaluations[ray_index] = result;
         return;
     }

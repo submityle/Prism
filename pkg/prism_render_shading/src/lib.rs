@@ -20,6 +20,7 @@ mod cloth_advanced;
 mod cluster;
 mod color_grade;
 mod cpu_response;
+mod coverage;
 mod dielectric_albedo_table;
 mod dof;
 mod dynamic;
@@ -120,6 +121,7 @@ pub use color_grade::{
     offset, standard_illuminant_y, white_balance, ColorGradeParams, COLOR_GRADE_LUMA_WEIGHTS,
     D65_LMS,
 };
+pub use coverage::{evaluate_material_coverage, MaterialCoverage};
 pub use cpu_response::{
     CpuResponseContext, CpuResponseError, CpuResponseEvaluator, CpuResponseRegistry,
 };

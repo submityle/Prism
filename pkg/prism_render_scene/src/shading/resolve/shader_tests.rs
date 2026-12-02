@@ -647,6 +647,11 @@ fn shading_resolve_wesl_compiles_and_resolves_all_imports() {
         // The dynamic-channel twin delegates its dissolve coverage to
         // `dynamic_mask.wesl` (§17.1).
         (
+            0x5052_4953_4d5f_434f_5645_5241_4745_0001,
+            include_str!("../../../../prism_render_material/src/shaders/material_coverage.wesl"),
+            "embedded://prism_render_material/shaders/material_coverage.wesl",
+        ),
+        (
             0x5052_4953_4d5f_4459_4d5f_4d41_534b_0001,
             include_str!("../../shaders/dynamic_mask.wesl"),
             "embedded://prism_render_scene/shaders/dynamic_mask.wesl",

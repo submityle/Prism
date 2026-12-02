@@ -509,6 +509,7 @@ pub(super) fn run_layered_probe_with_scene(
             inputs,
             arm: super::incident_lighting_tests::Arm::Registered,
             corruption: None,
+            coverage: None,
         }),
     );
 }

@@ -64,6 +64,8 @@ pub mod shaders {
 
     /// Embedded bytes for the material shader source.
     pub const MATERIAL_SHADER_BYTES: &[u8] = include_bytes!("shaders/material.wesl");
+    /// Embedded geometry-coverage shader shared by raster and ray consumers.
+    pub const MATERIAL_COVERAGE_SHADER_BYTES: &[u8] = include_bytes!("shaders/material_coverage.wesl");
     /// Embedded bytes for the material sample shader source.
     pub const MATERIAL_SAMPLE_SHADER_BYTES: &[u8] = include_bytes!("shaders/material_sample.wesl");
     /// Embedded bytes for the material virtual-texture shader source.

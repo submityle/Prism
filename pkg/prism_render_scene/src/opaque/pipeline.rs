@@ -209,8 +209,9 @@ mod tests {
         // mask twin and the hash chain it reads, for the same reason.
         let dynamic_mask = include_str!("../shaders/dynamic_mask.wesl");
         let dynamic_mask = &dynamic_mask[dynamic_mask
-            .find("const DISSOLVE_MASK_CELLS")
-            .expect("dynamic_mask.wesl must define DISSOLVE_MASK_CELLS")..];
+            .find("fn dyn_dissolve_mask")
+            .expect("dynamic mask delegate entry")..];
+        let coverage = include_str!("../../../prism_render_material/src/shaders/material_coverage.wesl");
         let lobe_sampling = include_str!("../shaders/lobe_sampling.wesl");
         let lobe_sampling = &lobe_sampling[lobe_sampling
             .find("const LS_SEED_SALT")
@@ -253,7 +254,7 @@ fn decompress_vertex_position(
         cache.set_shader(
             shader_id,
             Shader::from_wesl(
-                format!("{stubs}{lobe_sampling}{dynamic_mask}\n{surface_type}{unpack}\n{source}"),
+                format!("{stubs}{lobe_sampling}{coverage}{dynamic_mask}\n{surface_type}{unpack}\n{source}"),
                 "shaders/prism_opaque.wesl",
             ),
         );

@@ -3940,7 +3940,7 @@ mod gbuffer_gpu_contract_tests {
             0,
             // A single registered response is a split-response plan. The
             // composition family is reserved for a two-arm blend.
-            cast_slice(&[0u32, u32::MAX, 1, 0, 0, 0, 0, 0]),
+            cast_slice(&[0u32, u32::MAX, 1, 0, 0, 0, 0, u32::MAX]),
         );
         let execution_programs = f.execution_programs;
         queue.write_buffer(
@@ -3978,29 +3978,10 @@ return RegisteredResponse(
             budget: Default::default(),
             rejected: Vec::new(),
         };
-        let buffers = LightingCompositeMaterialBuffers {
-            headers: Some(headers),
-            headers_size_bytes: (4 * core::mem::size_of::<GpuMaterialHeader>()) as u64,
-            parameters: Some(parameters),
-            parameters_size_bytes: (heap.len() * core::mem::size_of::<u32>()) as u64,
-            execution_plans: Some(execution_plans),
-            execution_plans_size_bytes: MATERIAL_PLAN_ROW_BYTES * 3,
-            execution_programs: Some(execution_programs),
-            execution_programs_size_bytes: MATERIAL_PROGRAM_ROW_BYTES * 3,
-            optical_programs: Some(execution_plans),
-            optical_programs_size_bytes: MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
-            optical_nodes: Some(execution_programs),
-            optical_nodes_size_bytes: MATERIAL_OPTICAL_NODE_ROW_BYTES,
-            texture_rows: Some(f.texture_rows),
-            texture_rows_size_bytes: MATERIAL_TEXTURE_ROW_BYTES,
-            material_version: 1,
-            execution_version: 1,
-            material_epoch: 1,
-            vt_publication_generation: 1,
-            texture_binding_version: 1,
-            texture_image_version: 1,
-            ..Default::default()
-        };
+        // Keep the fixture's exact published ranges/identities. The logical
+        // neutral heap is shorter than the allocation, and cannot replace the
+        // owner descriptor merely because this registered body uses fewer fields.
+        let buffers = f.pass.composite_material_buffers.expect("published fixture material buffers");
         let mut pass = f
             ._lighting
             .target_pass(
@@ -4131,7 +4112,7 @@ return RegisteredResponse(
         queue.write_buffer(
             execution_plans,
             0,
-            cast_slice(&[0u32, 1, 2, 31, 5, 0, 0, 0]),
+            cast_slice(&[0u32, 1, 2, 31, 5, 0, 0, u32::MAX]),
         );
         let mut blend_header = header;
         blend_header.dynamic_wetness = 0.5_f32.to_bits();
@@ -4486,8 +4467,22 @@ return RegisteredResponse(
             tangent: [1.0, 0.0, 0.0],
             bitangent: [0.0, 0.0, 1.0],
         };
-        let expected = evaluate_principled_direct(
-            surface_sample_from_parameters(&parameters),
+        // Match the declared producer formats, not an imaginary unquantized
+        // GBuffer. In particular, R32Uint C carries UNORM8 coat roughness.
+        // Keep the independent CPU BRDF and the original error thresholds.
+        let mut sampled_surface = surface_sample_from_parameters(&parameters);
+        sampled_surface.base_color = core::array::from_fn(|c| srgb8_to_linear(srgb8(parameters.base_color[c])));
+        let a = half_rgba_values([parameters.emission_color[0], parameters.emission_color[1],
+            parameters.emission_color[2], parameters.base_metalness]);
+        sampled_surface.emissive = core::array::from_fn(|c| a[c] * parameters.emission_luminance);
+        sampled_surface.metallic = a[3];
+        let b = half_rgba_values([parameters.specular_roughness, parameters.ambient_occlusion, parameters.coat_weight, 0.0]);
+        sampled_surface.perceptual_roughness = b[0];
+        sampled_surface.ambient_occlusion = b[1];
+        sampled_surface.clearcoat = b[2];
+        sampled_surface.clearcoat_roughness = coat_roughness as f32 / 255.0;
+        let channels = prism_render_shading::evaluate_principled_direct_channels(
+            sampled_surface,
             frame,
             DirectLightSample {
                 direction: [0.0, 1.0, 0.0],
@@ -4495,6 +4490,9 @@ return RegisteredResponse(
                 visibility: 1.0,
             },
         );
+        let expected = channels.radiance;
+        let expected_response = response_oracle(channels.direct, [0.0; 3], [0.0; 3],
+            channels.transmission, sampled_surface.emissive, 1.0);
         for channel in 0..3 {
             assert!(
                 (hdr[0][channel] - expected[channel]).abs() <= 0.004,
@@ -4502,12 +4500,11 @@ return RegisteredResponse(
                 hdr[0][channel],
                 expected[channel]
             );
-            assert!(
-                (response_words[channel] - expected[channel]).abs() <= 0.004,
-                "full OpenPBR response channel {channel}: GPU {} != CPU {}",
-                response_words[channel],
-                expected[channel]
-            );
+        }
+        for lane in 0..16 {
+            assert!((response_words[lane] - expected_response[lane]).abs() <= 0.004,
+                "full OpenPBR response lane {lane}: GPU {} != CPU {}",
+                response_words[lane], expected_response[lane]);
         }
         assert_eq!(hdr[0][3], 1.0, "full OpenPBR HDR coverage");
         assert_eq!(response_words[15], 1.0, "full OpenPBR response coverage");

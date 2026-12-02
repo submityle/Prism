@@ -10,6 +10,10 @@ fn material_resolver() -> MaterialResolver {
             "../prism_render_material/src/shaders/material.wesl",
         ),
         (
+            "prism_render_material::shaders::material_coverage",
+            "../prism_render_material/src/shaders/material_coverage.wesl",
+        ),
+        (
             "prism_render_material::shaders::material_unpack",
             "../prism_render_material/src/shaders/material_unpack.wesl",
         ),

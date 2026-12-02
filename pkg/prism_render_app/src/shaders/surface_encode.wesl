@@ -5,10 +5,12 @@ import prism_render_material::shaders::material_sample::{
     SampledMaterial,
     fold_material_texel,
     material_texture_record_is_valid,
+    sample_layer_texture,
     sample_texture_slot,
     sampled_material_defaults,
 };
 import prism_render_material::shaders::material_virtual_texture::MaterialVirtualTextureConfig;
+import prism_render_material::shaders::material_coverage::prism_material_coverage;
 
 struct SurfaceFrame {
     clip_from_world: mat4x4<f32>,
@@ -192,8 +194,19 @@ fn sample_surface_material(
             sampled.texture_contract_valid = false;
             break;
         }
-        let texel = sample_texture_slot(row, uv, surface_texture_lod(row, footprint));
-        sampled = fold_material_texel(row, texel, surface.normal_scale, sampled);
+        let lod = surface_texture_lod(row, footprint);
+        if header.render_class == 2u || header.render_class == 3u {
+            // A missing alpha sample cannot manufacture an opaque white mask.
+            // Use the same checked resource path as explicit optical inputs.
+            let texel = sample_layer_texture(row, uv, lod);
+            if !texel.valid {
+                sampled.texture_contract_valid = false;
+                break;
+            }
+            sampled = fold_material_texel(row, texel.value, surface.normal_scale, sampled);
+        } else {
+            sampled = fold_material_texel(row, sample_texture_slot(row, uv, lod), surface.normal_scale, sampled);
+        }
     }
     return sampled;
 }
@@ -310,15 +323,21 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
         words[i] = material_parameters[header.parameter_offset + i];
     }
     let surface = prism_unpack_surface(words, header.lobe_mask);
-    let sampled = sample_surface_material(header, surface, input.uv1, surface_data_frame(input).footprint);
+    // Derivatives are evaluated once, before any material-coverage discard.
+    let surface_data = surface_data_frame(input);
+    if !surface_data.valid { discard; }
+    let sampled = sample_surface_material(header, surface, input.uv1, surface_data.footprint);
+    let coverage = prism_material_coverage(header.render_class, sampled.base_alpha,
+        surface.geometry_opacity, 1.0, surface.alpha_cutoff,
+        bitcast<f32>(header.dynamic_dissolve), input.uv1);
+    if !coverage.valid || coverage.coverage == 0.0
+        || (header.render_class >= 2u && header.render_class <= 3u && !sampled.texture_contract_valid) { discard; }
     var output: SurfaceSample;
     output.position_x = input.world_position.x;
     output.position_y = input.world_position.y;
     output.position_z = input.world_position.z;
     // Normal alpha is the opaque-coverage bit consumed by composite. Temporal
     // reactivity is carried by the dedicated motion/reactive attachment.
-    let surface_data = surface_data_frame(input);
-    if (!surface_data.valid) { discard; }
     let geometry_normal = normalize_or(input.world_normal, vec3<f32>(0.0, 1.0, 0.0));
     let tangent = surface_basis_tangent(geometry_normal, surface_data.tangent_angle);
     let bitangent = normalize_or(cross(geometry_normal, tangent), vec3<f32>(0.0, 0.0, 1.0));
@@ -339,7 +358,7 @@ fn evaluate_surface(input: VertexOut) -> SurfaceSample {
         output_normal = sampled_normal;
     }
     output.normal = vec4<f32>(output_normal, 1.0);
-    output.albedo = vec4<f32>(sampled.base_color, sampled.base_alpha * surface.geometry_opacity);
+    output.albedo = vec4<f32>(sampled.base_color, coverage.source_opacity);
     output.surface_id = material.index;
     output.surface_data = vec4<f32>(
         input.uv1,

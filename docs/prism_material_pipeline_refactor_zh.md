@@ -9,9 +9,9 @@
 > 核心命题：**保留 OpenPBR Surface 快路径，沿同一条生产管线增加可编译的有序光学闭包（§17.7，本次重构必交付）。** 参数混合仍按 §6 烘焙；不可等价归约的光学层保留拓扑并静态编译，不在运行时解释作者图。模型开放不等于执行无界：导入、编译、产物及设备执行均须定界；不做隐式塌缩和逐像素预算裁剪。
 > 规范参数化：**运行时 über 以 OpenPBR Surface（ASWF/Adobe/Autodesk 2024）为规范核心，Prism über 是 OpenPBR 的真超集**——`Prism über = OpenPBR Surface（全字段） ∪ { NPR_FACE 私有瓣 } ∪ { 开放词汇表后续瓣 }`。现有 7 瓣只是今天未补齐的实现子集；补齐缺口（thin_film 虹彩、coat/fuzz/subsurface 全字段等）是对开放词汇表的**加法扩充**，不是改架构。超集成立的三条硬约束见 §4.5（纯 OpenPBR 子集合规对拍 / 扩展位段隔离 / 向下投影）。NPR_FACE 作为 OpenPBR 之外的 Prism 私有瓣服务 NPR。
 > 四线正交：**PBR / NPR / 混合 / 自定义不是四条管线，而是同一条 OpenPBR über 上的正交响应模式**，由 `axis.rs` 的 `illumination` 轴 + `render_class` + 可选 `custom_program` 钩子选择；共享同一套参数解包、per-tile 分类与降级。
-> 最后更新：2026-12-02（动态输入、共享执行入口、默认主帧、逐层图片、runtime ParameterBlend、GI 命中上下文、VT 页反馈/NPOT mip、GI 解析灯及作者 sampler 见 §17.7.12–§17.7.20，运行证据见核验文档 §8.33–§8.40。方向性 footprint、完整作者工具、逐命中 GI 遮挡/环境积分、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
+> 最后更新：2026-12-03（动态输入、共享执行入口、默认主帧、逐层图片、runtime ParameterBlend、GI 命中上下文、VT 页反馈/NPOT mip、GI 解析灯、作者 sampler、共用覆盖及已完成 atlas 复用见 §17.7.12–§17.7.22，运行证据见核验文档 §8.33–§8.41。方向性 footprint、完整作者工具、穿洞续追踪、逐命中 GI 遮挡/环境积分、跨后端和生产预算仍未完成；已有性能采样 artifact 不等于预算通过。）
 > 设计增订（2026-11-23）：§17.7 定义 Substrate 式光学组合；§18 保留历史实现证据。
-> 开发更新（2026-12-02）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧及解析灯、VT 页反馈/NPOT mip、作者 sampler、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.20，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.40。材质只保留 ABI10，Native GI evaluator 只保留 ABI3；mip artifact schema 3、PNG importer 4。L0–L3 整体仍未完成；§8.39 保留早期共享树失败及后续复验，§8.40 记录 sampler 最终生产接线，不覆盖历史证据。
+> 开发更新（2026-12-03）：方向性层栈 CPU/GPU、每层参数/纹理、动态光学源、跨资产共享执行入口、主世界图片发布、runtime OpenPBR 参数混合、GI 真实位置/几何帧及解析灯、VT 页反馈/NPOT mip、作者 sampler、共用几何覆盖、实例事务及作者编译报告已落地；模型和生产边界见 §17.7.8–§17.7.22，最新严格 Metal GI/Native 与默认主帧结果见核验文档 §8.41。材质只保留 ABI10，Native GI evaluator 只保留 ABI3；mip artifact schema 3、PNG importer 4。L0–L3 整体仍未完成；各节保留原始失败与后续复验，不用局部通过替代完整矩阵交付。
 
 ---
 
@@ -2277,6 +2277,44 @@ device/owner/heap/source origin 下累计最多 4096 keys，按真实观察帧�
 被覆盖。验收结果见核验报告 §8.40。当前只有 scalar footprint；anisotropy cap 的合法传递
 不代表方向性各向异性过滤已完成。完整 ray footprint、材质/semantic/透明/阴影矩阵、独立
 PT、作者工具、多 backend/adapter 与 P50/P95/P99 继续开放。
+
+#### 17.7.21 共用几何覆盖、Native Masked 与 dissolve（2026-12-03）
+
+`prism_render_shading::evaluate_material_coverage` 与无资源绑定的
+`material_coverage.wesl::prism_material_coverage` 提供同一覆盖契约。输入为材质 render class、
+采样后的 base alpha、geometry opacity、显式 optical coverage、cutoff、动态 dissolve 和实际
+surface UV；非有限/越界输入显式无效，不用 clamp 把坏材质改成合法表面。source opacity
+保留为独立载荷，不把几何覆盖、BSDF 混合份额或光学透射相互替代。
+
+- Opaque/TwoSided 保持现行二值光栅分类，base alpha 仍可作为载荷；dissolve 做几何裁切，
+  显式 optical coverage 的非零份额保留，不擅自把分层 `Coverage(0.25)` 变成 alpha test。
+- Masked/MaskedTwoSided 对 sampled alpha × geometry opacity × optical coverage ×
+  dissolve coverage 做 cutoff（等于 cutoff 时保留）。零覆盖和完全 dissolve 即使 cutoff=0
+  也不保留。Transparent/Transmissive/Additive 的共用函数返回覆盖份额，不能据此宣称这些
+  队列、折射或 OIT 已实现。
+- dissolve 使用既有 96-cell 量化哈希和 0.12 边宽。Scene 的 `dynamic_mask.wesl` 也委托同一
+  material WESL kernel；CPU 保留已有 dynamic 参考。共同单元不含照明公式、绑定或帧状态。
+
+Native Surface encode 的 geometry/material 两阶段先计算一次真实导数，再统一执行覆盖
+discard，不为被裁掉的像素写 normal occupancy、depth 或 material ID。Masked 的坏 texture
+contract 同样不生成覆盖；albedo alpha 仍存 source opacity。背景 ID 的实际清屏值为 0，
+normal alpha=0 才是无表面的权威判定，不能把有效 material index 0 当空洞哨兵。
+
+GI 在照明求值前先拒绝公共参数已判为空洞的命中，optical 求值后再校验其显式覆盖；不能把
+动态 dissolve 或零覆盖的响应写进 candidate。非零 optical fraction 保留原语义，不截断
+既有分层输入。该增量没有增加材质 ABI 字段、storage slot、GPU pass、全屏附件或数值
+更新专用 PSO。移出重复的 raster 导数计算，空洞跳过后续 GI BSDF/光源循环；GPU 时间和
+分层/透明矩阵仍须独立测量，不能从源码推导 P50/P95/P99 已达标。
+
+八维取舍：性能复用现有采样/资源和静态程序；效果使 Masked 与 dissolve 的可见几何一致；
+易用性使用现有 class/cutoff/dynamic API；维护性让多个 GPU 消费者共用 kernel；扩展性保留
+光学覆盖份额与传输独立；迭代性不新增旧 ABI/API 兼容层；健壮性检查非法输入及数值更新；
+安全性在写 geometry/response 前拒绝无效覆盖，不新增 unsafe。
+
+**仍未关闭的开发缺口**：GI 空洞目前使当前命中无效，尚未继续寻找后方下一交点；真实
+secondary-hit 阴影遍历、透明边界/介质传输、完整光学根覆盖进入 Native depth/shadow、
+跨传递的随机/部分覆盖估计器与 ray footprint 仍需接线。CPU helper、raster discard 和局部
+GI candidate 清零不等于完整 visibility query 或 L2 完成。硬件与回归记录见核验 §8.41。
 
 #### 17.7.22 sampler 元数据发布复用已完成 atlas（2026-12-03）
 

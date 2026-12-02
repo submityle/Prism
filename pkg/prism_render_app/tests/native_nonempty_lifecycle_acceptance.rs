@@ -1745,3 +1745,8 @@ mod bound_layers {
     use super::*;
     include!("support/native_bound_layers.rs");
 }
+
+mod material_coverage {
+    use super::*;
+    include!("support/native_material_coverage.rs");
+}

@@ -5521,6 +5521,10 @@ mod tests {
             material.closure_mask = closure_mask;
             let packed = material.packed_parameters().pack();
             let mut header = material.header(parameter_offset, 0, 23);
+            if let Some(coverage) = scene_probe.and_then(|probe| probe.coverage) {
+                header.render_class = coverage.render_class;
+                header.dynamic_dissolve = coverage.dissolve.to_bits();
+            }
             header.execution_plan_index = index as u32;
             header.execution_program_index = index as u32;
             header.execution_package_index = 0;
@@ -5995,7 +5999,7 @@ mod tests {
             }
         }
         for (index, (result, expected)) in results.iter().zip(expected.iter()).enumerate() {
-            if scene_probe.is_some_and(|probe|probe.corruption.is_some()) {
+            if scene_probe.is_some_and(|probe|probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.reject)) {
                 assert_eq!(result.valid,0,"corrupt incident publication must not evaluate");
                 assert_eq!(result.response_rgb,[0.0;3]);
                 continue;
@@ -6022,7 +6026,7 @@ mod tests {
         let candidates = bytemuck::cast_slice::<u8, LightingGiCandidateInput>(&candidate_bytes);
         assert_eq!(candidates.len(), expected.len());
         for (index, (candidate, expected)) in candidates.iter().zip(expected.iter()).enumerate() {
-            if scene_probe.is_some_and(|probe|probe.corruption.is_some()) {
+            if scene_probe.is_some_and(|probe|probe.corruption.is_some() || probe.coverage.is_some_and(|c| c.reject)) {
                 assert_eq!(candidate.visibility,-1.0,"invalid incident snapshot must reject its candidate");
                 assert_eq!(candidate.radiance,[0.0;3]);
                 continue;

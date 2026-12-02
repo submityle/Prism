@@ -18,6 +18,14 @@ pub(super) struct SceneProbe<'a> {
     pub(super) inputs: &'a ExtractedLightingInputs,
     pub(super) arm: Arm,
     pub(super) corruption: Option<(u32, u32)>,
+    pub(super) coverage: Option<CoverageProbe>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CoverageProbe {
+    pub(super) render_class: u32,
+    pub(super) dissolve: f32,
+    pub(super) reject: bool,
 }
 
 pub(super) fn scene() -> ExtractedLightingInputs {
@@ -371,6 +379,7 @@ fn run_scene(arm: Arm) {
                 inputs: &input,
                 arm,
                 corruption: None,
+                coverage: None,
             }),
         );
     }
@@ -444,6 +453,42 @@ fn hardware_corrupt_incident_publications_clear_evaluation_and_candidates() {
                 inputs: &input,
                 arm: Arm::Lit,
                 corruption: Some(corruption),
+                coverage: None,
+            }),
+        );
+    }
+}
+
+/// Real hit evaluation must apply the same material-class and dissolve cut
+/// as raster; a rejected hit must not publish radiance or a valid candidate.
+#[test]
+fn hardware_material_coverage_rejects_masked_and_dissolved_secondary_responses() {
+    use prism_render_material::MaterialRenderClass::*;
+    let input = scene();
+    for (class, alpha, opacity, dissolve, cutoff) in [
+        (Masked, 0.49, 1.0, 0.0, 0.5),
+        (Masked, 0.5, 1.0, 0.0, 0.5),
+        (MaskedTwoSided, 0.8, 0.5, 0.0, 0.5),
+        (Opaque, 0.0, 0.0, 0.0, 0.5),
+        (Opaque, 1.0, 1.0, 1.0, 0.0),
+        (Masked, 1.0, 1.0, 1.0, 0.0),
+        (Masked, 1.0, 1.0, f32::NAN, 0.5),
+    ] {
+        let mut surface = material();
+        surface.base_color[3] = alpha;
+        surface.geometry_opacity = opacity;
+        surface.alpha_cutoff = cutoff;
+        let reject = prism_render_shading::evaluate_material_coverage(
+            class, alpha, opacity, 1.0, cutoff, dissolve, [0.25, 0.5],
+        ).is_none_or(|sample| sample.coverage == 0.0);
+        let expected = expected(&input, Arm::Lit);
+        run_hardware_material_evaluator_geometry_probe(
+            surface,
+            1 << prism_render_material::ClosureKind::Emission as u32,
+            String::new(), &expected, false, None, None, None,
+            Some(SceneProbe {
+                inputs: &input, arm: Arm::Lit, corruption: None,
+                coverage: Some(CoverageProbe { render_class: class as u32, dissolve, reject }),
             }),
         );
     }

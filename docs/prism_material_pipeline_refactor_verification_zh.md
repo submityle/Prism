@@ -1,8 +1,8 @@
 # Prism 材质重构文档 — 完成项 / 未完成项 核验报告
 
 - 核验对象：`docs/prism_material_pipeline_refactor_zh.md`（v10；历史行号随增量变化）
-- 初始核验时间：2026-10-20；后续增量记录至 2026-12-02（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36–§8.40 为准，硬件验收保留原始证据范围
-- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.40。
+- 初始核验时间：2026-10-20；后续增量记录至 2026-12-03（各节按日期标注）；仓库 `/Users/wangkailong/Documents/GitHub/Prism`，历史核验基线按各节记录；最新开发状态以 §8.36–§8.41 为准，硬件验收保留原始证据范围
+- 初始核验范围（历史用户口径）：只核验完成项与未完成项；2026-12-02 已转为完整开发目标，开发与验收分列记录，最新增量见 §8.36–§8.41。
 - 方法：只读代码核对（含 6 路并行只读子代理逐项对抗核验）+ 本轮真跑部分门禁
 - 裁决档位：**成立** / **部分成立** / **不成立** / **未执行（无法判定）**
 
@@ -2411,3 +2411,70 @@ cargo test --offline -p prism_render_app --lib --test native_nonempty_lifecycle_
 本节不签发毫秒、峰值显存或 P50/P95/P99；像素比较、规划、材质行同步、通用 GPU Image
 上传及确需改变驻留的策略更新仍有成本。方向性 footprint/完整 ray LOD、coverage 细页
 自启动和穿洞续追踪、完整传输/作者工具/材质矩阵、多 backend/adapter 仍未完成。
+
+## 8.41 2026-12-03 共用覆盖、Native Masked/dissolve 与完整局部回归
+
+设计与边界见 §17.7.21。新增 CPU `evaluate_material_coverage` 与无绑定的 material WESL
+kernel，区分 source opacity、render-class cutoff、显式 optical coverage 和 dissolve。
+非法输入显式无效；零覆盖不会因 cutoff=0 保留。显式 optical fraction 不被改成 Masked，
+Opaque 的普通 base alpha 仍遵守现行载荷约定。Scene dissolve shader 委托同一 kernel，
+同时更新 embedded module 注册和源码链接夹具；默认 Native 不引入 Bevy。
+
+Native geometry/material 阶段在真实 UV/导数上做覆盖判定；导数只算一次，在覆盖 discard
+之前完成。Masked 使用 checked texture sampling，不把缺少 alpha 样本变成白色遮挡。
+GI 在 BSDF/灯循环前拒绝已知空洞，optical 求值后检查其覆盖；无效输入和被裁掉的命中
+不发布 radiance/candidate。incident suffix 校验保留在配置及 table 范围检查之后。
+没有材质/命中 ABI 变更，没有新增 storage slot、GPU pass 或全屏附件。
+
+新增真实默认主帧用例：
+
+- Masked、MaskedTwoSided、Opaque 三类各做 7 次数值/状态更新，逐像素读 normal、ID、HDR
+  与 response，包含 exact cutoff、alpha×opacity、部分/完全 dissolve、cutoff=0 与恢复。
+  比较实际提交 pipeline ID，保持同一 execution catalog，参数/状态更新不改变这些 ID。
+- MaterialX 图片资产发布到正常 Native，4×4 alpha 棋盘图以真实 VT 细页采样。修改同一
+  Image 身份的像素后，原先的 8 个空洞与 8 个保留像素互换；未注入 GBuffer、atlas 或 rows。
+  必须先观察实际 mip0 驻留，再经历消费该发布的正常提交，才读回图像；有界等待最多40帧。
+- GI 新增真实 BVH hit→evaluator→candidate 门禁，覆盖 Masked cutoff、TwoSided、opacity、
+  Opaque 载荷、完全 dissolve 和 NaN dissolve。被拒绝输入要求 response 全零/valid=0，
+  candidate visibility=-1；未放宽既有响应误差。
+- 6 个新 CPU/源码门禁检查 class policy、非法输入、零覆盖、显式 optical fraction、既有
+  dissolve mask 一致性，以及共用 WESL 加 Scene delegate 的实际 Naga 解析/验证。
+
+独立 offline target `/private/tmp/prism-material-coverage.lScO6o9X`，incremental=0、
+test debug=0、jobs 2；最终结果：
+
+| 范围 | 实际结果 |
+|---|---|
+| `prism_render_shading --lib coverage` | **42 passed / 0 failed**，包含新增 6 项 |
+| app lib + `native_nonempty_lifecycle_acceptance --no-run` | 编译成功 |
+| `lighting_trace_gpu::tests`，严格 Metal、单线程 | **56 passed / 0 failed**，20 个硬件测试、36 个 CPU/Null 门禁 |
+| `lighting_gpu::gbuffer_gpu_contract_tests`，严格 Metal、单线程 | **14 passed / 0 failed**，包含 6 项方向性分层和既有受限 OpenPBR/PT 图像对照 |
+| `native_nonempty_lifecycle_acceptance` 全 target，严格 Metal、单线程 | **16 passed / 0 failed / 0 ignored / 0 filtered out**，含本轮新增 2 项与并行 sampler 用例 |
+
+保留中间失败和修正依据：
+
+1. 新主帧夹具最初错误地把背景 ID 当成 `u32::MAX`；生产实际清零 ID，并由 normal alpha
+   表示是否有表面。修正为同时验证零 ID、零 occupancy、零 RGB 和零 response，未改清屏。
+2. 数值更新夹具每次创建新 execution catalog，触发合法的待完成快照拒绝；改为复用同一
+   publication。图片夹具还修正了不完整 mip 输入与过早读取旧粗 mip 帧，保留真实细页和
+   像素要求，不通过放宽 alpha/cutoff 消除失败。
+3. 首次 trace 为 **53/3**：Opaque 显式 optical fraction 被误当 cutoff。修正共用契约，
+   非零 optical fraction 保留，增加独立 CPU 门禁；原 3 个 GPU 分层断言原样保留，最终56/0。
+4. 扩大 Native 契约后最初 **12/2**。registered 夹具的手写范围不匹配真实 owner，且把
+   “无 optical”写成有效 index 0；现沿用已发布 descriptor 并用正确 sentinel。完整 OpenPBR
+   CPU golden 未计入 sRGB8/half/UNORM8 量化，且把 RGB 总辐亮度与 direct-only lane 比较；
+   现独立 CPU BSDF 使用 producer 的真实格式输入，额外检查全部16个 response lane。
+   原0.004门限保持，未改变生产 BSDF；经 **13/1** 的中间结果后最终14/0。
+
+日志归档 `/private/tmp/prism-material-coverage-evidence.OvjaZQiQ`，约1.31GiB独立 target
+在归档后清理。构建和 GPU 测试对应共享工作树（期间 sampler 提交推进到 `4338bf0710`），
+不是干净 HEAD 或全 workspace 证明；中间并行 `ResidentSource` 字段初始化编译错误同样
+保留在日志，最终重编已通过，不归为本轮覆盖代码修复。Scene delegate 做了源码/Naga
+校验，未启动 optional legacy Bevy 渲染验收；图像门禁仍非完整 layered PT 或跨后端签发。
+暂存时同文件已有后续 UV footprint 开发，本提交按归属保留经过上述验证的 scalar-LOD
+覆盖版本；并行梯度/采样实现留在工作树，未夹带进覆盖提交或宣称通过。
+
+继续开放：Masked 的粗 mip 全裁切时细页反馈自启动、GI 空洞后的下一交点、逐命中阴影
+与透明/介质传输、完整 optical 根覆盖进入 Native depth/shadow、分数覆盖估计器、ray
+footprint/LOD、area/IBL、完整层间传输、作者工具、第二 backend 和 P50/P95/P99。不能
+把共用覆盖核心、局部 candidate 清零和这些通过结果写成完整 visibility query 或 L0–L3 完成。
