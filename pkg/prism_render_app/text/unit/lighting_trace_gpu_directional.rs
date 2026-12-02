@@ -212,9 +212,10 @@ pub(super) fn run_layered_probe_with_scene(
                 use prism_render_architecture::shader_package::ExecutionFamily;
                 use prism_render_material::{BuiltinProgram, ChannelMask, ShadingPlan};
                 let index = catalog
-                    .register_optical_program_with_source(
+                    .register_optical_program_with_sources(
                         catalog_program.clone(),
                         compile_bound_directional_response_body(&catalog_program, &layout).unwrap(),
+                        None,
                     )
                     .unwrap();
                 assert_eq!(index.get(), i as u32);
@@ -246,6 +247,7 @@ pub(super) fn run_layered_probe_with_scene(
                 sources.push(OpticalResponseSource::new(
                     0,
                     compile_bound_directional_response_body(&catalog_program, &layout).unwrap(),
+                    None,
                 ));
             }
             let mut block = DirectionalParameterBlock::new(layout, vec![top, bottom]).unwrap();
@@ -354,7 +356,7 @@ pub(super) fn run_layered_probe_with_scene(
             blocks.push(block);
         } else {
             let source = compile_directional_optical_response_body(&program, &resolver).unwrap();
-            sources.push(OpticalResponseSource::new(i as u32, source));
+            sources.push(OpticalResponseSource::new(i as u32, source, None));
         }
         struct Provider([DirectionalOpticalTerminal; 2], bool);
         impl LayeredSurfaceProvider for Provider {

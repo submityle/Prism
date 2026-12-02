@@ -6,6 +6,32 @@ fn terminal() -> DirectionalOpticalTerminal {
     DirectionalOpticalTerminal::new(GpuSurfaceParameters::default(), [0.7; 3]).unwrap()
 }
 
+#[test]
+fn coverage_entry_type_checks_without_any_lighting_or_brdf_helpers() {
+    let program = graph(0);
+    let coverage = compile_directional_optical_coverage_body(&program, &|_, _| Some(terminal())).unwrap();
+    assert_eq!(coverage, compile_directional_optical_coverage_body(&graph(100), &|_, _| Some(terminal())).unwrap());
+    for forbidden in ["lighting", "prism_layer_prepare", "prism_layer_direct", "prism_layer_interface_beam", "layer_response"] {
+        assert!(!coverage.contains(forbidden), "coverage must not depend on {forbidden}");
+    }
+    let source = format!("{}\n{}\nfn coverage(surface:RegisteredSurfaceData,custom:RegisteredCustomData)->RegisteredOpticalCoverage {{\n{coverage}\n}}", crate::response_source::RESPONSE_FUNCTION_ABI, crate::OPTICAL_RESPONSE_ABI);
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+}
+
+#[test]
+fn bound_coverage_uses_the_same_layout_and_rejects_different_authored_owners() {
+    let program = graph(0);
+    let layout = crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+    let source = compile_bound_directional_coverage_body(&program, &layout).unwrap();
+    assert!(source.contains("prism_layer_block_matches"));
+    assert_eq!(source.matches("=prism_layer_sample(").count(), 2);
+    for forbidden in ["lighting", "prism_layer_prepare", "prism_layer_direct", "prism_layer_interface_beam"] {
+        assert!(!source.contains(forbidden));
+    }
+    assert_eq!(compile_bound_directional_coverage_body(&graph(100), &layout), Err(OpticalCodegenError::InvalidTerminalPayload));
+}
+
 fn graph(id_offset: u32) -> OpticalProgram {
     let id = |i| OpticalNodeId::new(i + id_offset);
     OpticalGraph::new(

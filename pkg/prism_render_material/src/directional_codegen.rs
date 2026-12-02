@@ -14,6 +14,10 @@ use alloc::{collections::BTreeMap, format, string::String};
 
 mod blend;
 pub use blend::blend_openpbr_terminals;
+mod coverage;
+pub use coverage::{
+    compile_bound_directional_coverage_body, compile_directional_optical_coverage_body,
+};
 
 #[cfg(test)]
 #[path = "../text/unit/runtime_parameter_blend.rs"]
@@ -190,18 +194,7 @@ fn compile_directional(
     }
     let mut source = String::from("var layer_invalid: RegisteredOpticalResponse;\nif(lighting.directional_count>1024u || lighting.punctual_count>1024u || lighting.area_count!=0u || lighting.environment.flags==2u || lighting.environment.flags==3u || any(lighting.diffuse_irradiance!=vec3<f32>(0.0)) || any(lighting.environment_radiance!=vec3<f32>(0.0))) {return layer_invalid;}\nlet layer_geometry_normal = normalize(surface.geometry.normal);\nlet layer_view = normalize(surface.frame.view);\n");
     if let Some(layout) = layout {
-        source.push_str(&format!(
-            "if(!prism_layer_block_matches(custom,{}u,{}u,{}u)) {{return layer_invalid;}}\n",
-            layout.hash() as u32,
-            (layout.hash() >> 32) as u32,
-            layout.word_count()
-        ));
-        source.push_str("var layer_texture_end=custom.header.texture_count;\n");
-        for slot in layout.slots() {
-            let offset = slot.offset_words + slot.surface_words + 9;
-            source.push_str(&format!("let layer_texture_start{offset}=prism_layer_parameter_word(custom,{offset}u); let layer_texture_count{offset}=prism_layer_parameter_word(custom,{}u); if(layer_texture_start{offset}!=layer_texture_end || layer_texture_count{offset}>32u || layer_texture_end>128u || layer_texture_count{offset}>128u-layer_texture_end) {{return layer_invalid;}} layer_texture_end+=layer_texture_count{offset};\n",offset+1));
-        }
-        source.push_str("if(layer_texture_end!=prism_layer_parameter_word(custom,9u)) {return layer_invalid;}\n");
+        emit_bound_validation(&mut source, layout);
     }
     for (i, node) in program.nodes().iter().enumerate() {
         if let Some(layout) = layout {
@@ -248,7 +241,7 @@ fn compile_directional(
         };
         if let Some(terminal) = terminal {
             terminal.validate()?;
-            emit_terminal(&mut source, i, terminal);
+            emit_terminal(&mut source, i, terminal, active.contains(&i));
         }
         match node.op {
             OpticalOp::ScalarConstant { value } | OpticalOp::CoverageConstant { value } => {
@@ -339,6 +332,24 @@ fn v3(v: [f32; 3]) -> String {
     format!("vec3<f32>({:?},{:?},{:?})", v[0], v[1], v[2])
 }
 
+fn emit_bound_validation(
+    out: &mut String,
+    layout: &crate::directional_parameters::DirectionalParameterLayout,
+) {
+    out.push_str(&format!(
+        "if(!prism_layer_block_matches(custom,{}u,{}u,{}u)) {{return layer_invalid;}}\n",
+        layout.hash() as u32,
+        (layout.hash() >> 32) as u32,
+        layout.word_count()
+    ));
+    out.push_str("var layer_texture_end=custom.header.texture_count;\n");
+    for slot in layout.slots() {
+        let offset = slot.offset_words + slot.surface_words + 9;
+        out.push_str(&format!("let layer_texture_start{offset}=prism_layer_parameter_word(custom,{offset}u); let layer_texture_count{offset}=prism_layer_parameter_word(custom,{}u); if(layer_texture_start{offset}!=layer_texture_end || layer_texture_count{offset}>32u || layer_texture_end>128u || layer_texture_count{offset}>128u-layer_texture_end) {{return layer_invalid;}} layer_texture_end+=layer_texture_count{offset};\n", offset+1));
+    }
+    out.push_str("if(layer_texture_end!=prism_layer_parameter_word(custom,9u)) {return layer_invalid;}\n");
+}
+
 fn emit_bound_input(
     out: &mut String,
     i: usize,
@@ -365,7 +376,7 @@ fn emit_bound_input(
     }
 }
 
-fn emit_terminal(out: &mut String, i: usize, t: DirectionalOpticalTerminal) {
+fn emit_terminal(out: &mut String, i: usize, t: DirectionalOpticalTerminal, prepare: bool) {
     let p = t.parameters;
     out.push_str(&format!("let layer_nn{i}={}; let layer_tt{i}={};\nlet layer_n{i}=normalize(surface.frame.tangent*layer_nn{i}.x+surface.frame.bitangent*layer_nn{i}.y+surface.frame.normal*layer_nn{i}.z);\nlet layer_tangent_raw{i}=surface.frame.tangent*layer_tt{i}.x+surface.frame.bitangent*layer_tt{i}.y+surface.frame.normal*layer_tt{i}.z;\nlet layer_tangent{i}=normalize(layer_tangent_raw{i}-layer_n{i}*dot(layer_tangent_raw{i},layer_n{i}));\nlet layer_f{i}=RegisteredFrame(layer_n{i},layer_view,layer_tangent{i},cross(layer_n{i},layer_tangent{i}));\nvar layer_s{i}:RegisteredSurface;\n",v3(t.normal),v3(t.tangent)));
     macro_rules! scalar { ($($name:ident = $value:expr),* $(,)?) => { $(out.push_str(&format!("layer_s{i}.{}={:?};\n",stringify!($name),$value));)* }; }
@@ -388,7 +399,10 @@ fn emit_terminal(out: &mut String, i: usize, t: DirectionalOpticalTerminal) {
     transmission_scatter=rgb(p.transmission_scatter),coat_color=rgb(p.coat_color),coat_normal=[0.0;3],
     fuzz_color=rgb(p.fuzz_color),subsurface_color=rgb(p.subsurface_color),subsurface_radius_scale=rgb(p.subsurface_radius_scale),
     emissive=rgb(p.emission_color).map(|v|v*p.emission_luminance)}
-    out.push_str(&format!("layer_s{i}.coat_tangent=layer_tangent{i}; layer_s{i}.glint_cell=surface.geometry.uv;\nlet layer_beam{i}={}; let layer_o{i}=layer_beam{i}; let layer_e{i}=layer_s{i}.emissive; let layer_c{i}={:?};\nlet layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n",v3(t.beam_transmittance),p.geometry_opacity));
+    out.push_str(&format!("layer_s{i}.coat_tangent=layer_tangent{i}; layer_s{i}.glint_cell=surface.geometry.uv;\nlet layer_beam{i}={}; let layer_o{i}=layer_beam{i}; let layer_e{i}=layer_s{i}.emissive; let layer_c{i}={:?};\n",v3(t.beam_transmittance),p.geometry_opacity));
+    if prepare {
+        out.push_str(&format!("let layer_p{i}=prism_layer_prepare(layer_s{i},layer_f{i});\n"));
+    }
 }
 
 fn emit_bound_terminal(

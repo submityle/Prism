@@ -2787,3 +2787,49 @@ Native GI 或独立PT整图。矩阵包括已知零微分、非单位输入方�
 处理ray/hit带宽、寄存器压力、真实footprint来源、normal-map/粗糙采样函数的微分、帧飞行
 owner及性能预算，不能用理想镜面组件推导这些已完成。GI续追踪、透明/阴影/介质、完整
 层间传输、作者工具、第二backend/adapter与完整L0–L3仍开放。
+
+## 8.49 2026-12-03 独立光学 coverage、成对源码与硬件查询
+
+设计 §17.7.30 已实现。静态 transport/directional 与运行时 bound 编译器生成独立 coverage；
+返回类型只有 coverage/valid，没有照明输入、完整响应 fallback、BRDF pre、逐光或 beam
+求值。参数/纹理/实例校验与响应编译共享，零 root mask 也不会跳过这些检查。目录共享、
+source owner、不可变快照和 publication 均以两份源码的精确字节决定；缺失 coverage 的
+response-only 程序仍可响应着色，但其可见性入口明确 invalid。
+
+本轮 offline、jobs2、incremental0、dev/test debug0，证据对应共享 dirty 树，期间 HEAD 为
+`4a08e1cd99`，GPU 路径还包含并行开发的 evaluator ABI4、28-word ray/44-word hit：
+
+| 验证范围 | 实际结果与边界 |
+|---|---|
+| material `--all-targets` | **1107 passed / 0 failed**，其中 lib1013、integration94；含独立入口 Naga 验证、二元组共享/冲突/缺失源和 publication 门禁 |
+| authoring `--all-targets` | **101 passed / 0 failed**；含作者产物成对发布、孤立 coverage 拒绝和独立源码字节预算 |
+| app lib + 默认主帧 integration `--no-run` | 通过；不是干净 HEAD 构建声明 |
+| `optical_coverage_tests`，严格物理 Metal、单线程 | **2 passed / 0 failed / 0 ignored**；最终类型为独立 coverage/valid，原数值公差保持 |
+| 默认 `native_nonempty_lifecycle_acceptance`，同严格 Metal 条件 | **25 passed / 0 failed / 0 ignored / 0 filtered out**；含4项既有 CPU oracle，不全部计为 GPU 测试 |
+| 扩大 `lighting_trace_gpu` 筛选的中间共享树 | **81 passed / 4 failed**，保留失败，不将该矩阵写成全通过 |
+
+新增硬件用例通过实际 BVH hit→材质 snapshot/参数/纹理 binding→诊断 response→candidate
+读回。静态用例将完整 response 故意设为 invalid，独立 coverage 仍分别返回0、0.14、0.35；
+缺失 coverage 返回 valid=false，不能调用完整 response 冒充覆盖。bound 用例使用同一源码
+和独立 owner span，包含 ParameterBlend→Layer→Mix→Coverage；七个控制值各运行无纹理/
+真实 alpha 与 normal 纹理两种情况。零 mask 的正常查询 valid=true；零 mask 下缺失足印的
+纹理查询或 stale owner 则 valid=false。解析 expected 直接按字段与几何覆盖方程计算，
+没有调用完整分层响应来生成该门禁的 expected。
+
+保留首次 **1/1**：纹理点查询夹具在并行足印改造中尚未提供已知微分，新的采样契约按预期
+拒绝 unknown；共享夹具随后补齐显式点查询微分。曾临时给失败返回加编号定位，再移除编号
+并用原断言复验，最后改为独立返回类型并补齐负例。没有以放宽 valid/数值阈值消除失败。
+
+扩大 trace 的四个失败分别是旧固定 hit buffer 尺寸、旧 miss 尾部长度，以及新 affine
+footprint CPU/GPU oracle 的两项断言；属于当时并行 ABI/足印开发的真实失败。后续源码已
+在调整，不能把旧 binary 结果当作当前全部通过。覆盖源码与主帧的独立结果见上表。
+
+日志位于 `/private/tmp/prism-optical-coverage-evidence.8NyxAH`：
+`material-authoring-release.log`、`app-typed-build.log`、`coverage-typed-final-metal.log`、
+`main-typed-final-metal.log` 和中间 `trace-final-metal.log`；保留首轮/诊断失败与源码摘要。
+本轮独立 target 在归档后清理，不清理其他开发任务的构建目录。
+
+该结果只关闭独立覆盖可执行源码及成对目录发布的缺口。尚未执行 GPU 空洞后的下一有效
+交点，也未关闭静态/运行时终端的 base-alpha 语义差异、GPU 融合遍历、大场景绑定、完整
+scene/state owner、分数覆盖估计器、阴影/透明/介质、独立 layered PT、作者工具、跨设备
+与生产性能预算。诊断 response 的绿色标记不是完整 visibility query 或 Substrate 验收。

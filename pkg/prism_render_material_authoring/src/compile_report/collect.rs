@@ -26,6 +26,7 @@ pub(super) fn unknown_costs() -> BTreeMap<CompileResource, CompileObservation<u6
         SurfaceParameterBytes,
         SourceTextureBytes,
         OpticalSourceBytes,
+        OpticalCoverageSourceBytes,
     ] {
         costs.insert(
             resource,
@@ -82,6 +83,10 @@ pub(super) fn collect_input(report: &mut CompileReport, request: &CompileReportR
                             request,
                             Ok(response.optical_response_source.as_deref()),
                         );
+                        report.costs.insert(
+                            CompileResource::OpticalCoverageSourceBytes,
+                            count(response.optical_coverage_source.as_ref().map_or(0, String::len)),
+                        );
                     } else {
                         report.path = if response.record.response_plan == ShadingPlan::default() {
                             CompilePath::SurfaceFastPath
@@ -93,7 +98,9 @@ pub(super) fn collect_input(report: &mut CompileReport, request: &CompileReportR
                             _ => CompileCapability::ExistingResponsePlan,
                         });
                         absent_optical_costs(report);
-                        if response.optical_response_source.is_some() {
+                        if response.optical_response_source.is_some()
+                            || response.optical_coverage_source.is_some()
+                        {
                             inconsistent(
                                 report,
                                 request,
@@ -362,6 +369,7 @@ fn absent_optical_costs(report: &mut CompileReport) {
         CompileResource::TerminalNodes,
         CompileResource::LayerNodes,
         CompileResource::OpticalSourceBytes,
+        CompileResource::OpticalCoverageSourceBytes,
     ] {
         report.costs.insert(resource, CompileObservation::Known(0));
     }

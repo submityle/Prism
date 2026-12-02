@@ -53,14 +53,16 @@ pub struct RegisteredResponseSource {
 pub struct OpticalResponseSource {
     program_index: u32,
     body: String,
+    coverage_body: Option<String>,
 }
 
 impl OpticalResponseSource {
     /// Creates a source from an already validated optical codegen result.
-    pub fn new(program_index: u32, body: String) -> Self {
+    pub fn new(program_index: u32, body: String, coverage_body: Option<String>) -> Self {
         Self {
             program_index,
             body,
+            coverage_body,
         }
     }
 
@@ -72,6 +74,10 @@ impl OpticalResponseSource {
     #[must_use]
     pub fn body(&self) -> &str {
         &self.body
+    }
+
+    pub fn coverage_body(&self) -> Option<&str> {
+        self.coverage_body.as_deref()
     }
 }
 
@@ -155,6 +161,9 @@ pub fn linked_optical_response_wgsl(optical_sources: &[OpticalResponseSource]) -
             source.program_index,
             source.body(),
         ));
+        if let Some(body) = source.coverage_body() {
+            output.push_str(&format!("fn prism_native_optical_coverage_p{}(surface: RegisteredSurfaceData, custom: RegisteredCustomData) -> RegisteredOpticalCoverage {{\n{body}\n}}\n", source.program_index));
+        }
     }
     output.push_str(
         "fn prism_native_optical_evaluate(\n    surface: RegisteredSurfaceData,\n    lighting: RegisteredLightingContext,\n    view: RegisteredView,\n    custom: RegisteredCustomData,\n    optical_program_index: u32,\n) -> RegisteredOpticalResponse {\n",
@@ -170,6 +179,11 @@ pub fn linked_optical_response_wgsl(optical_sources: &[OpticalResponseSource]) -
         ));
     }
     output.push_str("default: { return invalid; }\n}\n}\n");
+    output.push_str("fn prism_native_optical_coverage(surface: RegisteredSurfaceData, custom: RegisteredCustomData, optical_program_index: u32) -> RegisteredOpticalCoverage {\nvar invalid: RegisteredOpticalCoverage;\nswitch optical_program_index {\n");
+    for source in optical_sources.iter().filter(|source| source.coverage_body().is_some()) {
+        output.push_str(&format!("case {}u: {{return prism_native_optical_coverage_p{}(surface, custom);}}\n", source.program_index, source.program_index));
+    }
+    output.push_str("default: {return invalid;}\n}\n}\n");
     output
 }
 

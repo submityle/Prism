@@ -2508,6 +2508,34 @@ GPU 无资源核心与 CPU 按同一契约验证；切向 Snell 形式修复 Met
 默认 GI ray/hit ABI 仍未携带这些字段，未将该组件结果签发为 GI 生产 LOD、normal-map
 采样函数的自动求导、粗糙散射传播、独立 PT 整图或完整 L0–L3 完成。
 
+#### 17.7.30 独立光学几何覆盖源码与成对发布（2026-12-03）
+
+光学程序现在可以同时发布完整 response 和独立 geometry-coverage 两份静态源码。覆盖入口
+只有 surface/custom/program 输入和 `RegisteredOpticalCoverage { coverage, valid }` 输出，
+没有 lighting/view 参数，也不以完整响应的 RGB、transmittance 或 alpha 推断几何。源码
+生成复用相同参数块、owner、纹理分区、逐层采样与 ParameterBlend 校验，Layer/Mix/Coverage
+组合发生在参数求值之后；不会调用 BRDF pre、逐光内核或 Fresnel/吸收 beam 求值。
+
+源码目录按完整 response/coverage 二元组进行精确共享。response digest 只是查找提示；
+同 response、不同 coverage 不得共用 source owner。旧快照保留原二元组；重复注册成对
+相同源码不制造 publication，冲突和空 coverage body 在发布前拒绝。作者资产的 transport、
+静态 directional 和 bound directional 三种编译入口均生成对应 coverage；未发布旧的
+单源码注册 API 收敛为 `register_optical_program_with_sources`。
+
+允许明确的 response-only 源用于现有响应消费，但 visibility 不能借此推测 coverage：
+缺少 coverage 的 dispatcher 返回 invalid，没有完整 response fallback。编译报告单独
+列出 `OpticalCoverageSourceBytes` 并应用目标预算；两份 body 各保持64KiB上限。
+
+零覆盖必须与 invalid 分开。真实 GPU 查询已覆盖零/分数覆盖、Layer/Mix/运行时参数混合、
+逐层纹理 alpha、缺失入口，以及零 mask 下的错误参数 owner/缺失纹理足印。测试通过 RGB
+通道观察两个返回字段，仅是诊断编码，不是用 radiance 推断生产可见性。详见 §8.49。
+
+覆盖入口仍共享逐层完整纹理 fold/法线准备，尚未裁剪非 alpha 采样，不声明每候选只读一次
+alpha 或已取得时间预算。GPU accept-before-commit 与大场景 covered traversal 仍未接入；
+完整 scene/state owner、分数覆盖估计器、阴影/透明/介质与独立 PT 继续开放。另需修复既有
+静态终端只用 geometry_opacity、运行时采样终端还乘 base-color alpha 的差异，再签发同数据
+跨模式 coverage parity；本轮复用现有响应规则，没有把该差异写成已解决。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

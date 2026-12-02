@@ -263,7 +263,7 @@ fn hardware_optical_response_consumes_true_hit_geometry_and_observer() {
     // another BRDF or an independent model of the production layer transport.
     let body = format!("{} return RegisteredOpticalResponse(vec3<f32>(0.0),vec3<f32>(0.0),1.0,true,RegisteredResponse(rgb,vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),vec3<f32>(0.0),1.0),true);", context_inputs());
     let sources: Vec<_> = (0..3)
-        .map(|index| OpticalResponseSource::new(index, body.clone()))
+        .map(|index| OpticalResponseSource::new(index, body.clone(), None))
         .collect();
     let (surface, closures) = probe_surface();
     run_hardware_material_evaluator_geometry_probe(

@@ -264,6 +264,9 @@ pub struct MaterialRuntimeResponse {
     /// with `None` here is an explicit missing-source state and is not
     /// publishable to an execution table.
     pub optical_response_source: Option<String>,
+    /// Independent geometry-coverage executable paired with the response.
+    /// Absence cannot authorize an optical visibility query.
+    pub optical_coverage_source: Option<String>,
 }
 
 /// Reports whether an authored runtime response has a linkable optical source.
@@ -302,13 +305,13 @@ impl MaterialRuntimeResponse {
     #[must_use]
     pub fn optical_source_status(&self) -> MaterialOpticalSourceStatus {
         match (&self.optical_program, &self.optical_response_source) {
-            (None, None) => MaterialOpticalSourceStatus::Absent,
+            (None, None) if self.optical_coverage_source.is_none() => MaterialOpticalSourceStatus::Absent,
             (Some(_), Some(source)) if !source.trim().is_empty() => {
                 MaterialOpticalSourceStatus::Ready
             }
             (Some(_), None) => MaterialOpticalSourceStatus::Missing,
             (Some(_), Some(_)) => MaterialOpticalSourceStatus::Missing,
-            (None, Some(_)) => MaterialOpticalSourceStatus::Missing,
+            (None, _) => MaterialOpticalSourceStatus::Missing,
         }
     }
 
@@ -320,12 +323,14 @@ impl MaterialRuntimeResponse {
         tables: &mut MaterialExecutionTables,
     ) -> Result<Option<OpticalProgramIndex>, MaterialExecutionError> {
         match (&self.optical_program, &self.optical_response_source) {
-            (None, None) => Ok(None),
+            (None, None) if self.optical_coverage_source.is_none() => Ok(None),
             (Some(program), Some(source)) => tables
-                .register_optical_program_with_source(program.clone(), source.clone())
+                .register_optical_program_with_sources(
+                    program.clone(), source.clone(), self.optical_coverage_source.clone(),
+                )
                 .map(Some),
             (Some(_), None) => Err(MaterialExecutionError::MissingOpticalResponseSource),
-            (None, Some(_)) => Err(MaterialExecutionError::MissingOpticalResponseSource),
+            (None, _) => Err(MaterialExecutionError::MissingOpticalResponseSource),
         }
     }
 }
@@ -579,6 +584,7 @@ impl MaterialArtifact {
             procedural,
             optical_program,
             optical_response_source: None,
+            optical_coverage_source: None,
         })
     }
 
@@ -597,6 +603,10 @@ impl MaterialArtifact {
         if let Some(program) = response.optical_program.as_ref() {
             response.optical_response_source = Some(
                 compile_optical_response_body(program, resolver)
+                    .map_err(MaterialArtifactError::OpticalCodegen)?,
+            );
+            response.optical_coverage_source = Some(
+                prism_render_material::optical_codegen::compile_optical_coverage_body(program, resolver)
                     .map_err(MaterialArtifactError::OpticalCodegen)?,
             );
         }
@@ -619,6 +629,10 @@ impl MaterialArtifact {
                     program, resolver,
                 )
                 .map_err(MaterialArtifactError::OpticalCodegen)?,
+            );
+            response.optical_coverage_source = Some(
+                prism_render_material::directional_codegen::compile_directional_optical_coverage_body(program, resolver)
+                    .map_err(MaterialArtifactError::OpticalCodegen)?,
             );
         }
         Ok(response)
@@ -678,6 +692,7 @@ impl MaterialArtifact {
                 terminals.push(terminal);
             }
             response.optical_response_source=Some(prism_render_material::directional_codegen::compile_bound_directional_response_body(program,&layout)?);
+            response.optical_coverage_source=Some(prism_render_material::directional_codegen::compile_bound_directional_coverage_body(program,&layout)?);
             let counts = vec![0; terminals.len()];
             let mut block = DirectionalParameterBlock::new(layout, terminals)?;
             block.set_texture_partition(response.record.textures.len() as u32, &counts)?;

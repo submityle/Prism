@@ -11,6 +11,10 @@ use crate::optical::{ClosureSchemaId, OpticalNode, OpticalNodeId, OpticalOp, Opt
 
 /// ABI fragment shared by the optical static response functions.
 pub const OPTICAL_RESPONSE_ABI: &str = r#"
+struct RegisteredOpticalCoverage {
+    coverage: f32,
+    valid: bool,
+}
 struct RegisteredLayerSample {
     sample: RegisteredSurface,
     frame: RegisteredFrame,
@@ -222,6 +226,60 @@ pub fn compile_optical_response_body<R: OpticalTerminalResolver>(
         return Err(OpticalCodegenError::SourceTooLarge);
     }
     Ok(body)
+}
+
+/// Emits geometry coverage for a static transport graph. Terminal transport
+/// fractions never become geometric alpha; only explicit Coverage/Mix/Layer
+/// topology contributes. The entry has no access to a lighting context.
+pub fn compile_optical_coverage_body<R: OpticalTerminalResolver>(
+    program: &OpticalProgram,
+    resolver: &R,
+) -> Result<String, OpticalCodegenError> {
+    let indices: BTreeMap<_, _> = program.nodes().iter().enumerate()
+        .map(|(i, node)| (node.id, i)).collect();
+    let index = |dependency| indices.get(&dependency).copied().ok_or(
+        OpticalCodegenError::MissingDependency { node: program.root(), dependency }
+    );
+    let mut out = String::new();
+    for (i, node) in program.nodes().iter().enumerate() {
+        match node.op {
+            OpticalOp::SurfaceClosure { schema, content_hash } => {
+                resolver.resolve_terminal(schema, content_hash).ok_or(
+                    OpticalCodegenError::MissingTerminal { node: node.id, schema, content_hash }
+                )?.validate()?;
+                out.push_str(&format!("let coverage_c{i}=1.0;\n"));
+            }
+            OpticalOp::ParameterBlend { .. } => {
+                resolver.resolve_parameter_blend_program(program, node).ok_or(
+                    OpticalCodegenError::ParameterBlendUnavailable { node: node.id }
+                )?.validate()?;
+                out.push_str(&format!("let coverage_c{i}=1.0;\n"));
+            }
+            OpticalOp::ScalarConstant { value } | OpticalOp::CoverageConstant { value } => {
+                out.push_str(&format!("let coverage_w{i}={};\n", literal(value)?));
+            }
+            OpticalOp::Coverage { surface, mask } => {
+                let (a, w) = (index(surface)?, index(mask)?);
+                out.push_str(&format!("let coverage_c{i}=coverage_c{a}*coverage_w{w};\n"));
+            }
+            OpticalOp::Mix { a, b, weight } => {
+                let (a, b, w) = (index(a)?, index(b)?, index(weight)?);
+                out.push_str(&format!("let coverage_c{i}=mix(coverage_c{a},coverage_c{b},coverage_w{w});\n"));
+            }
+            OpticalOp::Layer { top, bottom, .. } => {
+                let (a, b) = (index(top)?, index(bottom)?);
+                out.push_str(&format!("let coverage_c{i}=coverage_c{a}*coverage_c{b};\n"));
+            }
+            OpticalOp::Interface { .. }
+            | OpticalOp::Medium { .. }
+            | OpticalOp::ColorConstant { .. }
+            | OpticalOp::NormalConstant { .. } => {}
+        }
+    }
+    let root = index(program.root())?;
+    out.push_str(&format!("return RegisteredOpticalCoverage(coverage_c{root},true);\n"));
+    if out.len() > 64 * 1024 { return Err(OpticalCodegenError::SourceTooLarge); }
+    Ok(out)
 }
 
 /// Emits one named optical function for the runtime linker.

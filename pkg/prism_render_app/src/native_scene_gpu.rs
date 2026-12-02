@@ -634,7 +634,7 @@ mod tests {
             .binding_for_plan(&plan)
             .expect("builtin plan has a verified binding");
         let optical_index = tables
-            .register_optical_program_with_source(optical, source)
+            .register_optical_program_with_sources(optical, source, response.optical_coverage_source.clone())
             .expect("optical program is admitted into the table");
         tables
             .register_plan_with_optical_program(

@@ -505,6 +505,15 @@ fn artifact_keeps_optical_path_and_detects_missing_or_inconsistent_publication()
     assert_eq!(inspect(&response).decision, CompileDecision::Incomplete);
     response.optical_response_source = Some(source(&program));
     assert_eq!(inspect(&response).decision, CompileDecision::Admitted);
+    response.optical_coverage_source = Some("return RegisteredOpticalCoverage();".into());
+    assert_eq!(inspect(&response).costs[&CompileResource::OpticalCoverageSourceBytes],
+        CompileObservation::Known(response.optical_coverage_source.as_ref().unwrap().len() as u64));
+    let mut limited = profile();
+    limited.limits.insert(CompileResource::OpticalCoverageSourceBytes, 0);
+    let budget = compile_report(CompileReportRequest::new(
+        CompileReportInput::Artifact { artifact: &artifact, response: Ok(&response) }, &limited,
+    ));
+    assert_eq!(budget.decision, CompileDecision::Rejected);
     response.record.optical_program = None;
     let result = inspect(&response);
     assert_eq!(result.path, CompilePath::StaticOpticalProgram);

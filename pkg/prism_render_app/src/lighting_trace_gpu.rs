@@ -3779,6 +3779,9 @@ mod tests {
     mod packed_scene_tests {
         include!("../text/unit/lighting_trace_packed_scene.rs");
     }
+    mod optical_coverage_tests {
+        include!("../text/unit/lighting_optical_coverage.rs");
+    }
     use prism_render_architecture::ray_scene::{Bvh, BvhBuildConfig, Triangle};
     use prism_render_driver::{BufferDescriptor, BufferState, BufferUsages, Instance as _};
     use prism_render_driver_wgpu::{require_hardware_gpu, HardwareDeviceError, WgpuInstance};
@@ -4038,6 +4041,7 @@ mod tests {
                     prism_render_material::response_source::OpticalResponseSource::new(
                         7,
                         optical_body.into(),
+                        None,
                     ),
                 ],
             );

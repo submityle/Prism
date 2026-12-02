@@ -130,7 +130,8 @@ pub use optical::{
     OpticalProgram, ScalarPort, SurfaceClosurePort, OPTICAL_IR_VERSION,
 };
 pub use optical_codegen::{
-    compile_optical_response_body, optical_response_function, OpticalCodegenError,
+    compile_optical_coverage_body, compile_optical_response_body, optical_response_function,
+    OpticalCodegenError,
     OpticalTerminalPayload, OpticalTerminalResolver, OPTICAL_RESPONSE_ABI,
 };
 pub use procedural_vt::{

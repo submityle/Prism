@@ -33,9 +33,10 @@ fn clones_share_receipts_but_mutations_and_independent_catalogs_do_not() {
     assert_eq!(edited.register_optical_program(p.clone()).unwrap(), index);
     assert!(compiled.same_publication(&edited));
     edited
-        .register_optical_program_with_source(
+        .register_optical_program_with_sources(
             p.clone(),
             compiled.optical_response_source(index).unwrap().into(),
+            compiled.optical_coverage_source(index).map(String::from),
         )
         .unwrap();
     assert!(
@@ -43,7 +44,7 @@ fn clones_share_receipts_but_mutations_and_independent_catalogs_do_not() {
         "an exact re-registration is data-quiet"
     );
     assert!(edited
-        .register_optical_program_with_source(p, String::new())
+        .register_optical_program_with_sources(p, String::new(), None)
         .is_err());
     assert!(
         compiled.same_publication(&edited),

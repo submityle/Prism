@@ -288,6 +288,10 @@ struct RegisteredCustomData { header: RegisteredHeader, permutation_low: u32, pe
 // The build-time WESL source needs a complete declaration before the linked
 // response package is appended. The linker replaces this fail-closed body with
 // the exact static optical dispatcher from the execution snapshot.
+struct RegisteredOpticalCoverage {
+    coverage: f32,
+    valid: bool,
+};
 struct RegisteredOpticalResponse {
     reflectance: vec3<f32>,
     transmittance: vec3<f32>,

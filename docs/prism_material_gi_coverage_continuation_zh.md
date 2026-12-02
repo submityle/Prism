@@ -21,6 +21,11 @@ Copy recorder 或普通资源 Drop 当作 GPU completion。验证记录见总验
 
 ## 可执行的可见性语义
 
+后续前置已补齐独立 optical coverage 源码：覆盖函数不接收 lighting，返回独立的
+coverage/valid，两份源码按精确二元组共享并原子发布。实测零覆盖可与缺入口、stale owner
+及未知纹理足印区分，详见设计 §17.7.30、验证 §8.49。该入口当前尚未接到 BVH 提交最近
+交点之前，不能将其硬件诊断读回写成 GPU 空洞续追踪完成。
+
 `lighting_trace_gpu::trace_covered_reference` 与几何查询共享同一个 packed-BVH 遍历、相交和插值代码，但覆盖判定发生在提交最近边界之前。输入保持原始射线 origin、direction 和闭区间，跳过空洞时不移动 origin、不增加 t_min，也不累计新距离。
 
 | 经过身份/资源校验后的判定 | 遍历处理 | 最终输出 |

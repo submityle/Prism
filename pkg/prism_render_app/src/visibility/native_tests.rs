@@ -94,7 +94,7 @@ fn optical_source(record: &MaterialRecord) -> Option<String> {
 fn register_material_optical(tables: &mut MaterialExecutionTables, record: &MaterialRecord) {
     if let Some(program) = &record.optical_program {
         let optical = tables
-            .register_optical_program_with_source(program.clone(), optical_source(record).unwrap())
+            .register_optical_program_with_sources(program.clone(), optical_source(record).unwrap(), None)
             .unwrap();
         let left = tables
             .binding_for_plan(&record.response_plan)
@@ -130,6 +130,7 @@ fn publish_material_candidate(
         let response = MaterialRuntimeResponse {
             optical_program: record.optical_program.clone(),
             optical_response_source: optical_source(&record),
+            optical_coverage_source: None,
             record,
             procedural: None,
         };

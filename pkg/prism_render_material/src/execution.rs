@@ -346,6 +346,7 @@ pub struct MaterialExecutionTables {
     packages: Vec<MaterialExecutionPackage>,
     optical_programs: Vec<OpticalProgram>,
     optical_response_sources: Vec<Option<Arc<str>>>,
+    optical_coverage_sources: Vec<Option<Arc<str>>>,
     // Authored programs retain exact identities, while byte-identical code
     // shares one stable representative descriptor and one source allocation.
     optical_source_owners: Vec<Option<OpticalProgramIndex>>,
@@ -556,6 +557,7 @@ impl MaterialExecutionTables {
                     crate::response_source::OpticalResponseSource::new(
                         index.get(),
                         String::from(body),
+                        self.optical_coverage_source(*index).map(String::from),
                     )
                 })
             })
@@ -876,30 +878,35 @@ impl MaterialExecutionTables {
         self.begin_catalog_change();
         self.optical_programs.push(program);
         self.optical_response_sources.push(None);
+        self.optical_coverage_sources.push(None);
         self.optical_source_owners.push(None);
         Ok(index)
     }
 
-    /// Registers an admitted optical program together with its statically
-    /// generated response body. A program without this body remains available
-    /// for CPU/identity inspection but cannot pass GPU optical admission.
-    pub fn register_optical_program_with_source(
+    /// Registers an admitted program with an atomic response/coverage pair.
+    /// A missing coverage executable remains explicit: full response shading
+    /// is available, but geometry-only visibility must fail closed.
+    pub fn register_optical_program_with_sources(
         &mut self,
         program: OpticalProgram,
         response_body: String,
+        coverage_body: Option<String>,
     ) -> Result<OpticalProgramIndex, MaterialExecutionError> {
         if response_body.trim().is_empty() || response_body.len() > 64 * 1024 {
             return Err(MaterialExecutionError::InvalidOpticalProgram);
         }
+        if coverage_body.as_ref().is_some_and(|body| body.trim().is_empty() || body.len() > 64 * 1024) {
+            return Err(MaterialExecutionError::InvalidOpticalProgram);
+        }
         let index = self.register_optical_program(program)?;
         if let Some(existing) = self.optical_response_source(index) {
-            if existing != response_body {
+            if existing != response_body || self.optical_coverage_source(index) != coverage_body.as_deref() {
                 return Err(MaterialExecutionError::InvalidOpticalProgram);
             }
             return Ok(index);
         }
-        // Exact bytes decide sharing, including static constants and resource
-        // layouts. A topology hash alone must never merge different programs.
+        // Both complete bodies decide sharing. The response digest is only a
+        // lookup hint; a matching response cannot alias different coverage.
         let digest = ArtifactDigest::from_bytes(response_body.as_bytes());
         let owner = self
             .optical_source_digest_index
@@ -907,15 +914,19 @@ impl MaterialExecutionTables {
             .and_then(|owners| {
                 owners.iter().copied().find(|owner| {
                     self.optical_response_source(*owner) == Some(response_body.as_str())
+                        && self.optical_coverage_source(*owner) == coverage_body.as_deref()
                 })
             });
         self.begin_catalog_change();
         if let Some(owner) = owner {
             self.optical_response_sources[index.get() as usize] =
                 self.optical_response_sources[owner.get() as usize].clone();
+            self.optical_coverage_sources[index.get() as usize] =
+                self.optical_coverage_sources[owner.get() as usize].clone();
             self.optical_source_owners[index.get() as usize] = Some(owner);
         } else {
             self.optical_response_sources[index.get() as usize] = Some(Arc::from(response_body));
+            self.optical_coverage_sources[index.get() as usize] = coverage_body.map(Arc::from);
             self.optical_source_owners[index.get() as usize] = Some(index);
             self.optical_executables.push(index);
             self.optical_source_digest_index
@@ -937,7 +948,9 @@ impl MaterialExecutionTables {
     ) -> Result<OpticalProgramIndex, MaterialExecutionError> {
         let response_body = compile_optical_response_body(&program, resolver)
             .map_err(MaterialExecutionError::OpticalCodegen)?;
-        self.register_optical_program_with_source(program, response_body)
+        let coverage_body = crate::optical_codegen::compile_optical_coverage_body(&program, resolver)
+            .map_err(MaterialExecutionError::OpticalCodegen)?;
+        self.register_optical_program_with_sources(program, response_body, Some(coverage_body))
     }
 
     /// Returns the generated source for an admitted optical program. `None`
@@ -947,6 +960,12 @@ impl MaterialExecutionTables {
         self.optical_response_sources
             .get(index.get() as usize)
             .and_then(Option::as_deref)
+    }
+
+    /// Explicit geometry-only executable. Missing coverage source is invalid
+    /// for visibility queries; a full lighting response is never a fallback.
+    pub fn optical_coverage_source(&self, index: OpticalProgramIndex) -> Option<&str> {
+        self.optical_coverage_sources.get(index.get() as usize).and_then(Option::as_deref)
     }
 
     /// Stable representative descriptor for an exact generated function body.

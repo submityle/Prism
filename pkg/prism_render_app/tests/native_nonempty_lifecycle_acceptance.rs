@@ -780,7 +780,7 @@ fn optical_parameter_blend_scene_material() -> (ShadingPlan, MaterialExecutionTa
     let response_plan = response.record.response_plan.clone();
     let mut tables = MaterialExecutionTables::builtin();
     let optical_index = tables
-        .register_optical_program_with_source(optical.clone(), source)
+        .register_optical_program_with_sources(optical.clone(), source, None)
         .expect("authoring source is statically linkable");
     let base = tables
         .binding_for_plan(&response_plan)

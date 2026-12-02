@@ -209,7 +209,7 @@ fn run_directional_layered_response(
                 .unwrap();
         }
         let first = tables
-            .register_optical_program_with_source(program.clone(), body)
+            .register_optical_program_with_sources(program.clone(), body, None)
             .unwrap();
         let link = tables.registered_response_wgsl();
         let mut alias_layout = None;
@@ -221,9 +221,10 @@ fn run_directional_layered_response(
             let alias_data_layout =
                 std::sync::Arc::new(DirectionalParameterLayout::compile(&alias).unwrap());
             let second = tables
-                .register_optical_program_with_source(
+                .register_optical_program_with_sources(
                     alias.clone(),
                     compile_bound_directional_response_body(&alias, &alias_data_layout).unwrap(),
+                    None,
                 )
                 .unwrap();
             assert_ne!(first, second);

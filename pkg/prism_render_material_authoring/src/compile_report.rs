@@ -123,6 +123,8 @@ pub enum CompileResource {
     SourceTextureBytes,
     /// UTF-8 bytes in the supplied optical function body, excluding linker ABI.
     OpticalSourceBytes,
+    /// UTF-8 bytes in the independent geometry-coverage body, excluding linker ABI.
+    OpticalCoverageSourceBytes,
     /// Lowered temporary values, unavailable from OpticalCost.
     TemporaryValues,
     /// Actual persistent device allocations, including owners and alignment.

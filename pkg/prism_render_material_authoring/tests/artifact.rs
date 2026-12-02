@@ -549,6 +549,16 @@ fn artifact_runtime_response_carries_admitted_optical_program() {
         .expect("runtime response publishes its program and source")
         .expect("optical program index");
     assert_eq!(tables.optical_response_source(index), Some(static_source));
+    let coverage_source = response.optical_coverage_source.as_deref().expect("independent coverage source");
+    assert_eq!(tables.optical_coverage_source(index), Some(coverage_source));
+    assert!(!coverage_source.contains("lighting"));
+    let mut orphan = response.clone();
+    orphan.optical_program = None;
+    orphan.optical_response_source = None;
+    let stable = tables.clone();
+    assert_eq!(orphan.optical_source_status(), MaterialOpticalSourceStatus::Missing);
+    assert!(orphan.publish_optical_program(&mut tables).is_err());
+    assert!(tables.same_publication(&stable));
     let runtime_resolver = |roughness: f32| {
         move |schema: ClosureSchemaId, hash: u64| {
             if schema != ClosureSchemaId::new(9) || hash != 17 {

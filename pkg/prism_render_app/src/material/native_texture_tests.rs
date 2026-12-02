@@ -86,7 +86,7 @@ fn response(index: u32, revision: u32) -> (MaterialRuntimeResponse, MaterialExec
     ];
     let mut tables = MaterialExecutionTables::builtin();
     let optical = tables
-        .register_optical_program_with_source(program.clone(), source.clone())
+        .register_optical_program_with_sources(program.clone(), source.clone(), None)
         .unwrap();
     let left = tables
         .binding_for_plan(&record.response_plan)
@@ -107,6 +107,7 @@ fn response(index: u32, revision: u32) -> (MaterialRuntimeResponse, MaterialExec
             record,
             optical_program: Some(program),
             optical_response_source: Some(source),
+            optical_coverage_source: None,
             procedural: None,
         },
         tables,
