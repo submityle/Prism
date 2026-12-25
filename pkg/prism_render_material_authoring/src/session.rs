@@ -4,8 +4,73 @@ use std::fmt;
 
 use crate::{
     export_materialx, parse_materialx, validate_document, AuthoringError, Connection, Document,
-    Input, TypedValue,
+    Input, LayerParameter, LayerParameterValue, LayerSpec, LayerStack, LayerStackError,
+    SurfaceIdentity, TypedValue,
 };
+
+/// One validated layer-stack mutation an editor can apply to an authored document.
+///
+/// The session document must contain exactly one `prism_layer_stack` element.
+/// Layer order is top-to-bottom: index `0` is the topmost layer and
+/// `index == stack.layer_count()` appends a new bottommost layer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayerStackEdit {
+    /// Replace the static substrate surface identity below the bottom layer.
+    SetSubstrate {
+        /// New substrate surface identity.
+        substrate: SurfaceIdentity,
+    },
+    /// Insert a layer at a top-to-bottom index.
+    InsertLayer {
+        /// Top-to-bottom insertion index; `0` is topmost and
+        /// `layer_count()` appends at the bottom.
+        index: usize,
+        /// Complete validated layer specification.
+        layer: LayerSpec,
+    },
+    /// Remove the layer with the given stable identity.
+    RemoveLayer {
+        /// Stable layer identity.
+        id: String,
+    },
+    /// Swap two layer positions.
+    SwapLayers {
+        /// First top-to-bottom layer index.
+        first: usize,
+        /// Second top-to-bottom layer index.
+        second: usize,
+    },
+    /// Move the layer at `from` so it ends up at index `to`.
+    MoveLayer {
+        /// Current top-to-bottom layer index.
+        from: usize,
+        /// Destination top-to-bottom layer index.
+        to: usize,
+    },
+    /// Set one validated parameter on a layer.
+    SetParameter {
+        /// Stable layer identity.
+        layer: String,
+        /// Parameter to assign.
+        parameter: LayerParameter,
+        /// Complete typed parameter value.
+        value: LayerParameterValue,
+    },
+}
+
+impl LayerStackEdit {
+    /// Convenience constructor for inserting a new topmost layer (index `0`).
+    #[must_use]
+    pub const fn insert_top(layer: LayerSpec) -> Self {
+        Self::InsertLayer { index: 0, layer }
+    }
+
+    /// Convenience constructor for removing a layer by stable identity.
+    #[must_use]
+    pub fn remove(id: impl Into<String>) -> Self {
+        Self::RemoveLayer { id: id.into() }
+    }
+}
 
 /// One validated mutation an editor can apply to an authored document.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +126,19 @@ pub enum AuthoringEdit {
         /// New node name.
         to: String,
     },
+    /// Edit the document's single layer stack atomically.
+    LayerStack {
+        /// Layer-stack mutation to apply.
+        edit: LayerStackEdit,
+    },
+}
+
+impl AuthoringEdit {
+    /// Wraps one layer-stack edit as an [`AuthoringEdit`].
+    #[must_use]
+    pub const fn layer_stack(edit: LayerStackEdit) -> Self {
+        Self::LayerStack { edit }
+    }
 }
 
 /// A failed editor mutation.
@@ -72,6 +150,8 @@ pub enum AuthoringEditError {
     InvalidTarget(String),
     /// The monotonic document revision cannot be represented.
     RevisionOverflow(u64),
+    /// The edit was rejected by the layer-stack contract.
+    LayerStack(LayerStackError),
 }
 
 impl fmt::Display for AuthoringEditError {
@@ -80,8 +160,12 @@ impl fmt::Display for AuthoringEditError {
             Self::Authoring(error) => error.fmt(formatter),
             Self::InvalidTarget(target) => write!(formatter, "invalid authoring target '{target}'"),
             Self::RevisionOverflow(revision) => {
-                write!(formatter, "authoring revision {revision} cannot be incremented")
+                write!(
+                    formatter,
+                    "authoring revision {revision} cannot be incremented"
+                )
             }
+            Self::LayerStack(error) => error.fmt(formatter),
         }
     }
 }
@@ -91,6 +175,12 @@ impl std::error::Error for AuthoringEditError {}
 impl From<AuthoringError> for AuthoringEditError {
     fn from(error: AuthoringError) -> Self {
         Self::Authoring(error)
+    }
+}
+
+impl From<LayerStackError> for AuthoringEditError {
+    fn from(error: LayerStackError) -> Self {
+        Self::LayerStack(error)
     }
 }
 
@@ -136,6 +226,21 @@ impl AuthoringSession {
     #[must_use]
     pub fn export(&self) -> String {
         export_materialx(&self.document)
+    }
+
+    /// Extract the document's single layer stack, if it has exactly one.
+    ///
+    /// Fails with [`LayerStackError::MissingStack`] or
+    /// [`LayerStackError::MultipleStacks`] when the document does not contain
+    /// exactly one `prism_layer_stack` element.
+    pub fn layer_stack(&self) -> Result<LayerStack, LayerStackError> {
+        LayerStack::from_document(&self.document)
+    }
+
+    /// Apply one layer-stack edit atomically through the same revision and
+    /// undo/redo history as [`Self::apply`].
+    pub fn apply_layer_stack(&mut self, edit: LayerStackEdit) -> Result<u64, AuthoringEditError> {
+        self.apply(AuthoringEdit::layer_stack(edit))
     }
 
     /// Apply one edit atomically. Failed edits leave the session unchanged.
@@ -190,6 +295,7 @@ impl AuthoringSession {
 
 fn apply_edit(document: &mut Document, edit: AuthoringEdit) -> Result<(), AuthoringEditError> {
     match edit {
+        AuthoringEdit::LayerStack { edit } => apply_layer_stack_edit(document, edit)?,
         AuthoringEdit::SetInputValue {
             graph,
             node,
@@ -197,7 +303,10 @@ fn apply_edit(document: &mut Document, edit: AuthoringEdit) -> Result<(), Author
             value,
         } => {
             let target = node_mut(document, &graph, &node)?;
-            let slot_index = target.inputs.iter().position(|candidate| candidate.name == input);
+            let slot_index = target
+                .inputs
+                .iter()
+                .position(|candidate| candidate.name == input);
             let slot_index = slot_index.unwrap_or_else(|| {
                 target.inputs.push(Input {
                     name: input.clone(),
@@ -318,6 +427,32 @@ fn apply_edit(document: &mut Document, edit: AuthoringEdit) -> Result<(), Author
             }
         }
     }
+    Ok(())
+}
+
+fn apply_layer_stack_edit(
+    document: &mut Document,
+    edit: LayerStackEdit,
+) -> Result<(), AuthoringEditError> {
+    // Everything below mutates only the staged copy; any error leaves both the
+    // document and the caller's session untouched.
+    let mut stack = LayerStack::from_document(document)?;
+    match edit {
+        LayerStackEdit::SetSubstrate { substrate } => stack.set_substrate(substrate)?,
+        LayerStackEdit::InsertLayer { index, layer } => stack.insert_layer(index, layer)?,
+        LayerStackEdit::RemoveLayer { id } => {
+            stack.remove_layer(&id)?;
+        }
+        LayerStackEdit::SwapLayers { first, second } => stack.swap_layers(first, second)?,
+        LayerStackEdit::MoveLayer { from, to } => stack.move_layer(from, to)?,
+        LayerStackEdit::SetParameter {
+            layer,
+            parameter,
+            value,
+        } => stack.set_parameter(&layer, parameter, value)?,
+    }
+    stack.validate()?;
+    stack.apply_to_document(document)?;
     Ok(())
 }
 

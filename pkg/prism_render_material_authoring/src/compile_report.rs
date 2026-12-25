@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use prism_render_material::directional_parameters::DirectionalParameterLayout;
 use prism_render_material::{
     ClosureSchemaId, OpticalBudget, OpticalCodegenError, OpticalCost, OpticalError,
     OpticalGraphHash, OpticalNodeId, OpticalOp, OpticalProgram, OPTICAL_IR_VERSION,
@@ -262,6 +263,27 @@ pub enum CompileReportInput<'a> {
         /// Exact static source result for this program and resolver snapshot.
         source: Result<Option<&'a str>, &'a OpticalCodegenError>,
     },
+    /// Admitted optical program together with the bound directional response
+    /// and coverage bodies and the compiled runtime parameter layout.
+    ///
+    /// This is the inspection input for a preview that ran the production
+    /// code generators: the report charges the exact source lengths and
+    /// runtime parameter shape that publishing the artifact will carry, and
+    /// a code-generation failure is reported as `CodegenRejected`.
+    OpticalSources {
+        /// Admitted IR.
+        program: &'a OpticalProgram,
+        /// Bound directional response body result, or `None` when response
+        /// generation was not attempted because an earlier stage failed.
+        response: Option<Result<Option<&'a str>, &'a OpticalCodegenError>>,
+        /// Bound directional coverage body result, or `None` when coverage
+        /// generation was not attempted because an earlier stage failed.
+        coverage: Option<Result<Option<&'a str>, &'a OpticalCodegenError>>,
+        /// Runtime parameter layout result, or `Ok(None)` when layout
+        /// compilation was not attempted. `Err` charges unknown runtime
+        /// parameter costs and records the exact code generator error.
+        layout: Result<Option<&'a DirectionalParameterLayout>, &'a OpticalCodegenError>,
+    },
     /// Artifact and the corresponding production compilation result.
     Artifact {
         /// Immutable authoring artifact.
@@ -367,6 +389,12 @@ pub enum CompileReportDiagnosticCode {
     Approximation,
     /// The target has not approved a selected approximation rule.
     UnapprovedApproximation,
+    /// An admitted optical program was proven equivalent to one OpenPBR
+    /// Surface and the response uses the existing single-block fast path.
+    OpenPbrReductionApplied,
+    /// The artifact configures OpenPBR reduction but this program remains
+    /// layered/directional; the reason carries the stable reduction rule code.
+    OpenPbrReductionRetained,
 }
 
 /// Overall evidence-based decision. This never authorizes publication itself.

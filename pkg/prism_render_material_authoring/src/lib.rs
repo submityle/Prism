@@ -24,9 +24,13 @@ mod evaluator;
 mod export;
 mod import;
 mod ir;
+mod layer_stack;
+mod layer_stack_validation;
+pub mod layer_stack_workbench;
 mod optical_reference;
 mod parse;
 mod procedural;
+mod reduction;
 mod reference;
 mod session;
 mod shade_time;
@@ -46,6 +50,27 @@ pub use ir::{
     value_type_kind, Connection, Document, DocumentElement, Input, Node, NodeDef, NodeGraph,
     Output, TypedValue, ValueTypeKind,
 };
+pub use layer_stack::{
+    LAYER_CATEGORY, LAYER_STACK_CATEGORY, LAYER_STACK_SOURCE_DIAGNOSTIC_VERSION,
+    LAYER_STACK_VERSION, LayerNodeMap, LayerOverrideNames, LayerParameter,
+    LayerParameterDescriptor, LayerParameterValue, LayerSpec, LayerStack, LayerStackError,
+    LayerStackPreview, LayerStackSourceDiagnostic,
+    LayerStackSourceDiagnosticCode, LayerStackSourceStage, LayerStackStrategy,
+    MAX_IDENTITY_BYTES, SUBSTRATE_SOURCE_NODE, SurfaceIdentity,
+};
+pub use layer_stack_validation::{
+    validate_layer_stack, LayerStackCheckStatus, LayerStackDirectionalMeasurement,
+    LayerStackValidationCheck, LayerStackValidationError, LayerStackValidationIssue,
+    LayerStackValidationMeasurement, LayerStackValidationMeasurements,
+    LayerStackValidationOptions, LayerStackValidationReport, LayerStackValidationSourceBytes,
+    LayerStackValidationStatus, LayerStackValidationThresholds, LayerStackViewEnergy,
+    TirValidationConfig, ValidationDirection, ValidationDirectionGrid,
+    LAYER_STACK_VALIDATION_REPORT_VERSION,
+};
+pub use layer_stack_workbench::{
+    LAYER_STACK_WORKBENCH_VIEW_VERSION, LayerStackWorkbench, LayerStackWorkbenchLayer,
+    LayerStackWorkbenchParameter, LayerStackWorkbenchPreview, LayerStackWorkbenchView,
+};
 pub use optical_reference::{
     resolve_optical_program, OpticalParameterPayload, OpticalParameterSchema,
     OpticalParameterValue, OpticalReferenceError, OpticalSchemaError,
@@ -54,12 +79,13 @@ pub use optical_reference::{
 };
 pub use parse::parse_materialx;
 pub use procedural::{bake_procedural_graph, lower_procedural_graph, ProceduralGraphError};
+pub use reduction::MaterialOpenPbrReduction;
 pub use reference::{
     reference_material, reference_material_from_parameters,
     reference_material_from_parameters_with_context, reference_material_with_context,
     ReferenceMaterial, ReferenceMaterialError, ReferenceShadeContext,
 };
-pub use session::{AuthoringEdit, AuthoringEditError, AuthoringSession};
+pub use session::{AuthoringEdit, AuthoringEditError, AuthoringSession, LayerStackEdit};
 pub use shade_time::{ShadeTimeProvider, StaticShadeTimeContext};
 /// Validate a parsed document before publishing or editing it.
 pub fn validate_document(document: &Document) -> Result<(), AuthoringError> {

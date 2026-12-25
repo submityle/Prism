@@ -1,0 +1,540 @@
+//! Headless author-view workbench over [`AuthoringSession`].
+//!
+//! This module is the editor/CLI-facing read model for a layer-stack
+//! document. It owns the same validated [`AuthoringSession`] used by the
+//! authoring frontend and exposes:
+//!
+//! - an immutable, top-to-bottom [`LayerStackWorkbenchView`] with every
+//!   parameter value, descriptor metadata, runtime override name and preview
+//!   diagnostics;
+//! - transactional edit commands that go through
+//!   [`AuthoringSession::apply_layer_stack`] and therefore share its revision,
+//!   undo/redo history and atomic failure semantics; and
+//! - deterministic export retrieval (full MaterialX document or layer-stack
+//!   XML) together with simple saved/clean tracking.
+//!
+//! Nothing in this module touches a UI toolkit or publishes runtime state: it
+//! only reads and edits the validated authoring document and asks
+//! [`LayerStack::preview`] for target diagnostics against a caller-supplied
+//! compile report profile.
+//!
+//! # Selection
+//!
+//! The selected layer is editor cursor state, not document data. Selecting a
+//! layer validates that the layer exists but never changes the revision,
+//! document, export or undo/redo history. A successful edit or undo/redo clears
+//! the selection when its layer no longer exists; a failed edit leaves both
+//! the document and the selection untouched.
+
+use std::collections::BTreeMap;
+
+use crate::compile_report::{
+    CompileBudgetDecision, CompileDecision, CompileFallback, CompileObservation,
+    CompileReportDiagnostic, CompileReportProfile, CompileResource,
+};
+use crate::layer_stack::{
+    LayerNodeMap, LayerOverrideNames, LayerParameter, LayerParameterDescriptor,
+    LayerParameterValue, LayerSpec, LayerStack, LayerStackError, LayerStackPreview,
+    LayerStackSourceDiagnostic, LayerStackStrategy, SurfaceIdentity,
+};
+use crate::session::{AuthoringEditError, AuthoringSession, LayerStackEdit};
+use crate::Document;
+
+/// Version of the headless workbench diagnostic view contract.
+pub const LAYER_STACK_WORKBENCH_VIEW_VERSION: u16 = 1;
+
+/// Transactional, headless layer-stack authoring state and read model.
+///
+/// Construct one from a [`LayerStack`], a parsed [`Document`], MaterialX XML or
+/// an existing [`AuthoringSession`]. `saved_revision` starts equal to the
+/// session revision, so a freshly opened workbench is clean; call
+/// [`Self::mark_clean`] after persisting a new revision.
+#[derive(Clone, Debug)]
+pub struct LayerStackWorkbench {
+    session: AuthoringSession,
+    saved_revision: u64,
+    selected_layer: Option<String>,
+}
+
+impl LayerStackWorkbench {
+    /// Opens a workbench from a validated [`LayerStack`].
+    ///
+    /// The stack becomes the only element of a fresh MaterialX document.
+    pub fn from_layer_stack(stack: LayerStack) -> Result<Self, LayerStackError> {
+        let mut document = Document::default();
+        stack.apply_to_document(&mut document)?;
+        Self::from_document(document)
+    }
+
+    /// Opens a workbench from MaterialX XML.
+    ///
+    /// Fails when the XML does not parse or validate, or when the document does
+    /// not contain exactly one `prism_layer_stack` element.
+    pub fn open_materialx(xml: &str) -> Result<Self, LayerStackError> {
+        let session = AuthoringSession::open(xml).map_err(LayerStackError::from)?;
+        Self::from_session(session)
+    }
+
+    /// Opens a workbench from an already parsed MaterialX document.
+    pub fn from_document(document: Document) -> Result<Self, LayerStackError> {
+        let session = AuthoringSession::from_document(document).map_err(LayerStackError::from)?;
+        Self::from_session(session)
+    }
+
+    /// Opens a workbench around an existing authoring session.
+    ///
+    /// The session revision is recorded as the clean revision. The document
+    /// must contain exactly one `prism_layer_stack` element.
+    pub fn from_session(session: AuthoringSession) -> Result<Self, LayerStackError> {
+        session.layer_stack()?;
+        let saved_revision = session.revision();
+        Ok(Self {
+            session,
+            saved_revision,
+            selected_layer: None,
+        })
+    }
+
+    /// Borrows the underlying authoring session.
+    #[must_use]
+    pub fn session(&self) -> &AuthoringSession {
+        &self.session
+    }
+
+    /// Consumes the workbench and returns the underlying session.
+    #[must_use]
+    pub fn into_session(self) -> AuthoringSession {
+        self.session
+    }
+
+    /// Borrows the current validated MaterialX document.
+    #[must_use]
+    pub fn document(&self) -> &Document {
+        self.session.document()
+    }
+
+    /// Exports the full MaterialX document deterministically.
+    #[must_use]
+    pub fn export(&self) -> String {
+        self.session.export()
+    }
+
+    /// Returns the deterministic stack-only XML representation.
+    pub fn xml(&self) -> Result<String, LayerStackError> {
+        self.layer_stack()?.to_xml()
+    }
+
+    /// Extracts the current stack from the validated document.
+    pub fn layer_stack(&self) -> Result<LayerStack, LayerStackError> {
+        self.session.layer_stack()
+    }
+
+    /// Current monotonic authoring revision.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.session.revision()
+    }
+
+    /// Returns `true` when the current revision differs from the last clean
+    /// revision.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.session.revision() != self.saved_revision
+    }
+
+    /// Marks the current revision as saved/clean.
+    pub fn mark_clean(&mut self) {
+        self.saved_revision = self.session.revision();
+    }
+
+    /// Current selected layer identity, if any.
+    #[must_use]
+    pub fn selected_layer(&self) -> Option<&str> {
+        self.selected_layer.as_deref()
+    }
+
+    /// Selects an existing layer by stable identity.
+    ///
+    /// Selection is editor state: it does not change the document, revision or
+    /// undo/redo history.
+    pub fn select_layer(&mut self, id: &str) -> Result<(), LayerStackError> {
+        let stack = self.session.layer_stack()?;
+        stack.layer(id)?;
+        self.selected_layer = Some(id.to_owned());
+        Ok(())
+    }
+
+    /// Clears the current selection.
+    pub fn clear_selection(&mut self) {
+        self.selected_layer = None;
+    }
+
+    /// Applies a raw [`LayerStackEdit`] atomically and returns the new revision.
+    ///
+    /// Failed edits leave the document, revision, history and selection
+    /// unchanged.
+    pub fn apply_edit(&mut self, edit: LayerStackEdit) -> Result<u64, AuthoringEditError> {
+        let revision = self.session.apply_layer_stack(edit)?;
+        self.reconcile_selection();
+        Ok(revision)
+    }
+
+    /// Inserts `layer` at top-to-bottom `index` (`0` is topmost, `len` appends
+    /// at the bottom).
+    pub fn insert_layer(
+        &mut self,
+        index: usize,
+        layer: LayerSpec,
+    ) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::InsertLayer { index, layer })
+    }
+
+    /// Inserts `layer` as the new topmost layer.
+    pub fn insert_top(&mut self, layer: LayerSpec) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::insert_top(layer))
+    }
+
+    /// Appends `layer` as the new bottommost layer.
+    pub fn insert_bottom(&mut self, layer: LayerSpec) -> Result<u64, AuthoringEditError> {
+        let index = self.session.layer_stack()?.layer_count();
+        self.apply_edit(LayerStackEdit::InsertLayer { index, layer })
+    }
+
+    /// Removes the layer with stable identity `id`.
+    pub fn remove_layer(&mut self, id: &str) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::remove(id))
+    }
+
+    /// Moves the layer at `from` so it ends up at top-to-bottom index `to`.
+    pub fn move_layer(&mut self, from: usize, to: usize) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::MoveLayer { from, to })
+    }
+
+    /// Swaps two top-to-bottom layer positions.
+    pub fn swap_layers(&mut self, first: usize, second: usize) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::SwapLayers { first, second })
+    }
+
+    /// Sets one validated parameter on `layer_id`.
+    pub fn set_parameter(
+        &mut self,
+        layer_id: &str,
+        parameter: LayerParameter,
+        value: LayerParameterValue,
+    ) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::SetParameter {
+            layer: layer_id.to_owned(),
+            parameter,
+            value,
+        })
+    }
+
+    /// Replaces the static substrate surface identity.
+    pub fn set_substrate(&mut self, substrate: SurfaceIdentity) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::SetSubstrate { substrate })
+    }
+
+    /// Undoes the last successful edit.
+    pub fn undo(&mut self) -> Result<bool, AuthoringEditError> {
+        let changed = self.session.undo()?;
+        self.reconcile_selection();
+        Ok(changed)
+    }
+
+    /// Redoes the last undone edit.
+    pub fn redo(&mut self) -> Result<bool, AuthoringEditError> {
+        let changed = self.session.redo()?;
+        self.reconcile_selection();
+        Ok(changed)
+    }
+
+    /// Runs the production bounded-source preview for the current stack.
+    pub fn preview(
+        &self,
+        profile: &CompileReportProfile,
+    ) -> Result<LayerStackPreview, LayerStackError> {
+        Ok(self.session.layer_stack()?.preview(profile))
+    }
+
+    /// Runs the production preview and offers `replacement` when blocked.
+    pub fn preview_with_replacement(
+        &self,
+        profile: &CompileReportProfile,
+        replacement: Option<CompileFallback>,
+    ) -> Result<LayerStackPreview, LayerStackError> {
+        Ok(self
+            .session
+            .layer_stack()?
+            .preview_with_replacement(profile, replacement))
+    }
+
+    /// Builds the deterministic author view against `profile`.
+    pub fn view(
+        &self,
+        profile: &CompileReportProfile,
+    ) -> Result<LayerStackWorkbenchView, LayerStackError> {
+        self.view_with_replacement(profile, None)
+    }
+
+    /// Builds the author view and includes `replacement` in the preview
+    /// strategy when the authored stack is blocked.
+    pub fn view_with_replacement(
+        &self,
+        profile: &CompileReportProfile,
+        replacement: Option<CompileFallback>,
+    ) -> Result<LayerStackWorkbenchView, LayerStackError> {
+        let stack = self.session.layer_stack()?;
+        let preview = stack.preview_with_replacement(profile, replacement);
+        let layers = stack
+            .layers()
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| {
+                let nodes = preview
+                    .layer_nodes
+                    .iter()
+                    .find(|nodes| nodes.layer == layer.id());
+                Self::layer_view(index, layer, nodes)
+            })
+            .collect::<Result<Vec<_>, LayerStackError>>()?;
+        let preview_view = Self::preview_view(&preview);
+        Ok(LayerStackWorkbenchView {
+            version: LAYER_STACK_WORKBENCH_VIEW_VERSION,
+            name: stack.name().to_owned(),
+            graph: stack.graph().to_owned(),
+            revision: self.session.revision(),
+            dirty: self.is_dirty(),
+            selected_layer: self.selected_layer.clone(),
+            substrate: stack.substrate(),
+            layer_count: layers.len(),
+            layers,
+            preview: preview_view,
+        })
+    }
+
+    fn layer_view(
+        index: usize,
+        layer: &LayerSpec,
+        nodes: Option<&LayerNodeMap>,
+    ) -> Result<LayerStackWorkbenchLayer, LayerStackError> {
+        let overrides = nodes.map(LayerNodeMap::dynamic_override_names);
+        let parameters = LayerParameter::ALL
+            .into_iter()
+            .map(|parameter| {
+                let value = layer.parameter(parameter)?;
+                let override_name = overrides
+                    .as_ref()
+                    .and_then(|names| override_name(parameter, names));
+                Ok(LayerStackWorkbenchParameter {
+                    descriptor: parameter.descriptor(),
+                    value,
+                    override_name,
+                })
+            })
+            .collect::<Result<Vec<_>, LayerStackError>>()?;
+        let (interface_eta_a, interface_eta_b) = layer.interface();
+        let (medium_absorption, medium_thickness) = layer.medium();
+        Ok(LayerStackWorkbenchLayer {
+            index,
+            id: layer.id().to_owned(),
+            surface: layer.surface(),
+            interface_eta_a,
+            interface_eta_b,
+            interface_roughness: layer.interface_roughness(),
+            medium_absorption,
+            medium_thickness,
+            parameters,
+            dynamic_override_names: overrides,
+        })
+    }
+
+    fn preview_view(preview: &LayerStackPreview) -> LayerStackWorkbenchPreview {
+        let blocking: Vec<CompileReportDiagnostic> = preview
+            .blocking_diagnostics()
+            .into_iter()
+            .cloned()
+            .collect();
+        let incomplete = blocking
+            .iter()
+            .filter(|diagnostic| diagnostic.decision == CompileDecision::Incomplete)
+            .cloned()
+            .collect();
+        let admitted_diagnostics = preview
+            .report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.decision == CompileDecision::Admitted)
+            .cloned()
+            .collect();
+        let blocking_reason = if blocking.is_empty() {
+            None
+        } else {
+            Some(
+                blocking
+                    .iter()
+                    .map(|diagnostic| format!("{:?}: {}", diagnostic.code, diagnostic.reason))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        };
+        LayerStackWorkbenchPreview {
+            version: LAYER_STACK_WORKBENCH_VIEW_VERSION,
+            decision: preview.report.decision,
+            strategy: preview.strategy.clone(),
+            admitted: preview.target_admitted(),
+            blocking,
+            incomplete,
+            admitted_diagnostics,
+            blocking_reason,
+            source_blocker: preview.source_diagnostic.clone(),
+            costs: preview.report.costs.clone(),
+            budgets: preview.report.budgets.clone(),
+        }
+    }
+
+    fn reconcile_selection(&mut self) {
+        let Some(selected) = self.selected_layer.as_deref() else {
+            return;
+        };
+        let still_exists = self
+            .session
+            .layer_stack()
+            .is_ok_and(|stack| stack.layer_index(selected).is_some());
+        if !still_exists {
+            self.selected_layer = None;
+        }
+    }
+}
+
+fn override_name(parameter: LayerParameter, names: &LayerOverrideNames) -> Option<String> {
+    match parameter {
+        LayerParameter::SurfaceSchema | LayerParameter::SurfaceContentHash => None,
+        LayerParameter::InterfaceEtaA => Some(names.eta_a.clone()),
+        LayerParameter::InterfaceEtaB => Some(names.eta_b.clone()),
+        LayerParameter::InterfaceRoughness => Some(names.roughness.clone()),
+        LayerParameter::MediumAbsorption => Some(names.absorption.clone()),
+        LayerParameter::MediumThickness => Some(names.thickness.clone()),
+    }
+}
+
+/// Immutable, deterministic author view of one layer stack and its target
+/// preview.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerStackWorkbenchView {
+    /// Version of this view contract.
+    pub version: u16,
+    /// Stable stack identity.
+    pub name: String,
+    /// Containing graph identity.
+    pub graph: String,
+    /// Monotonic authoring revision.
+    pub revision: u64,
+    /// Whether the current revision differs from the last clean revision.
+    pub dirty: bool,
+    /// Editor selection, if any.
+    pub selected_layer: Option<String>,
+    /// Static substrate surface below the bottom layer.
+    pub substrate: SurfaceIdentity,
+    /// Number of layers; equals `layers.len()`.
+    pub layer_count: usize,
+    /// Layer rows in top-to-bottom order (index `0` is topmost).
+    pub layers: Vec<LayerStackWorkbenchLayer>,
+    /// Target profile preview diagnostics and costs.
+    pub preview: LayerStackWorkbenchPreview,
+}
+
+impl LayerStackWorkbenchView {
+    /// Finds a row by stable layer identity.
+    #[must_use]
+    pub fn layer(&self, id: &str) -> Option<&LayerStackWorkbenchLayer> {
+        self.layers.iter().find(|layer| layer.id == id)
+    }
+}
+
+/// One ordered layer row in the author view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerStackWorkbenchLayer {
+    /// Top-to-bottom position; index `0` is topmost.
+    pub index: usize,
+    /// Stable layer identity.
+    pub id: String,
+    /// Static terminal surface identity (`schema` + `content_hash`).
+    pub surface: SurfaceIdentity,
+    /// Refractive index on the incident side of the interface.
+    pub interface_eta_a: f32,
+    /// Refractive index on the transmitted side of the interface.
+    pub interface_eta_b: f32,
+    /// GGX interface roughness in `[0, 1]`.
+    pub interface_roughness: f32,
+    /// Linear-sRGB absorption coefficient per scene unit.
+    pub medium_absorption: [f32; 3],
+    /// Homogeneous medium thickness in scene units.
+    pub medium_thickness: f32,
+    /// All seven parameters in declaration order with their descriptors.
+    pub parameters: Vec<LayerStackWorkbenchParameter>,
+    /// Runtime override names for dynamic parameters, or `None` when lowering
+    /// failed before node identities were produced.
+    pub dynamic_override_names: Option<LayerOverrideNames>,
+}
+
+impl LayerStackWorkbenchLayer {
+    /// Finds one parameter record by parameter identity.
+    #[must_use]
+    pub fn parameter(&self, parameter: LayerParameter) -> Option<&LayerStackWorkbenchParameter> {
+        self.parameters
+            .iter()
+            .find(|record| record.descriptor.parameter == parameter)
+    }
+}
+
+/// One parameter value together with its static/dynamic metadata and runtime
+/// override name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerStackWorkbenchParameter {
+    /// Type, unit, color space, range, dynamic flag, permutation impact and
+    /// invalidation policy.
+    pub descriptor: LayerParameterDescriptor,
+    /// Validated parameter value.
+    pub value: LayerParameterValue,
+    /// Runtime override name for dynamic parameters; `None` for static
+    /// parameters or when lowering did not produce a layer node map.
+    pub override_name: Option<String>,
+}
+
+/// Target preview diagnostics and costs for a workbench view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerStackWorkbenchPreview {
+    /// Version of this preview view contract.
+    pub version: u16,
+    /// Overall compile report decision.
+    pub decision: CompileDecision,
+    /// Explicit keep/retain/offer-replacement strategy.
+    pub strategy: LayerStackStrategy,
+    /// `true` only when the target admits the authored stack and its bound
+    /// directional sources fit their fixed budgets (`KeepAuthored`).
+    pub admitted: bool,
+    /// All diagnostics that prevent admission (non-`Admitted`, excluding the
+    /// legacy `MissingOpticalSource` inspection placeholder).
+    pub blocking: Vec<CompileReportDiagnostic>,
+    /// Subset of `blocking` whose decision is `CompileDecision::Incomplete`.
+    pub incomplete: Vec<CompileReportDiagnostic>,
+    /// Informational diagnostics whose decision is `CompileDecision::Admitted`.
+    pub admitted_diagnostics: Vec<CompileReportDiagnostic>,
+    /// Deterministic summary of `blocking` diagnostics, when blocked.
+    pub blocking_reason: Option<String>,
+    /// Versioned blocker from bound directional source generation, when that
+    /// stage failed.
+    pub source_blocker: Option<LayerStackSourceDiagnostic>,
+    /// Exact/estimated/unknown resource observations from the compile report.
+    pub costs: BTreeMap<CompileResource, CompileObservation<u64>>,
+    /// Per-resource budget decisions from the compile report.
+    pub budgets: Vec<CompileBudgetDecision>,
+}
+
+impl LayerStackWorkbenchPreview {
+    /// Returns `true` when at least one diagnostic blocks admission.
+    #[must_use]
+    pub fn is_blocked(&self) -> bool {
+        !self.blocking.is_empty()
+    }
+}

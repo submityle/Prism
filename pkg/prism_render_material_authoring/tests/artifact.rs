@@ -748,6 +748,7 @@ fn procedural_publication_metadata_is_required_and_revision_overflow_fails_close
             plan: prism_render_material::ShadingPlan::default(),
             render_class: prism_render_material::MaterialRenderClass::default(),
             render_domain: prism_render_material::RenderDomain::Surface,
+            layer_stack: None,
         },
         [],
     )

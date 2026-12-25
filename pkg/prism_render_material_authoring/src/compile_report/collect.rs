@@ -69,6 +69,37 @@ pub(super) fn collect_input(report: &mut CompileReport, request: &CompileReportR
             collect_program(report, request, program);
             collect_source(report, request, source);
         }
+        CompileReportInput::OpticalSources {
+            program,
+            response,
+            coverage,
+            layout,
+        } => {
+            collect_program(report, request, program);
+            match layout {
+                Ok(Some(layout)) => collect_layout(report, request, program, layout),
+                Ok(None) => {}
+                Err(error) => {
+                    for resource in [
+                        CompileResource::RuntimeOpticalParameterWords,
+                        CompileResource::RuntimeOpticalParameterBytes,
+                        CompileResource::RuntimeOpticalTerminals,
+                    ] {
+                        report.costs.insert(
+                            resource,
+                            CompileObservation::Unknown(CompileUnknown::CompilationFailed),
+                        );
+                    }
+                    diagnostics::codegen_error(report, request, error);
+                }
+            }
+            if let Some(response) = response {
+                collect_source(report, request, response);
+            }
+            if let Some(coverage) = coverage {
+                collect_coverage_source(report, request, coverage);
+            }
+        }
         CompileReportInput::Rejected(error) => {
             diagnostics::optical_error(report, request, error);
         }
@@ -79,6 +110,38 @@ pub(super) fn collect_input(report: &mut CompileReport, request: &CompileReportR
                 Ok(response) => {
                     report.response_plan = Some(response.record.response_plan.clone());
                     collect_runtime_parameters(report, request, response);
+                    let admitted_program = response
+                        .procedural
+                        .as_ref()
+                        .and_then(|value| value.optical_program.as_ref());
+                    let layer_stack_program = artifact
+                        .layer_stack
+                        .as_ref()
+                        .and_then(|preview| preview.program.as_ref());
+                    // An authored layer stack is the unique optical program
+                    // source and is published verbatim; OpenPBR reduction
+                    // diagnostics only describe the procedural graph path.
+                    if layer_stack_program.is_none() {
+                        if let Some(program) = admitted_program {
+                            let evaluation =
+                                crate::reduction::evaluate_material_reduction(artifact, program);
+                            if let Some(diagnostic) = evaluation.diagnostic {
+                                let nodes: Vec<_> = diagnostic.node.into_iter().collect();
+                                diagnostics::push(
+                                    report,
+                                    request,
+                                    if evaluation.retained {
+                                        CompileReportDiagnosticCode::OpenPbrReductionRetained
+                                    } else {
+                                        CompileReportDiagnosticCode::OpenPbrReductionApplied
+                                    },
+                                    CompileDecision::Admitted,
+                                    format!("{}: {}", diagnostic.code, diagnostic.reason),
+                                    &nodes,
+                                );
+                            }
+                        }
+                    }
                     if let Some(program) = &response.optical_program {
                         collect_program(report, request, program);
                         collect_source(
@@ -183,17 +246,33 @@ fn check_snapshot(
     artifact: &MaterialArtifact,
     response: &MaterialRuntimeResponse,
 ) {
-    let normalized_program = response
+    let procedural_program = response
         .procedural
         .as_ref()
         .and_then(|value| value.optical_program.as_ref());
+    let layer_stack_program = artifact
+        .layer_stack
+        .as_ref()
+        .and_then(|preview| preview.program.as_ref());
     let declares_optical = artifact
         .procedural_graph
         .as_ref()
         .is_some_and(|graph| graph.optical_graph.is_some());
+    let expected_program = match layer_stack_program {
+        Some(program) => Some(program),
+        None => match procedural_program {
+            Some(program) => {
+                let evaluation = crate::reduction::evaluate_material_reduction(artifact, program);
+                evaluation.retained.then_some(program)
+            }
+            None => None,
+        },
+    };
+    let conflicting_programs = layer_stack_program.is_some() && procedural_program.is_some();
     if response.record.optical_program != response.optical_program
-        || normalized_program != response.optical_program.as_ref()
-        || declares_optical != response.optical_program.is_some()
+        || expected_program != response.optical_program.as_ref()
+        || declares_optical != procedural_program.is_some()
+        || conflicting_programs
     {
         inconsistent(
             report,
@@ -301,6 +380,67 @@ fn collect_source(
             diagnostics::codegen_error(report, request, error);
         }
     }
+}
+
+fn collect_coverage_source(
+    report: &mut CompileReport,
+    request: &CompileReportRequest<'_>,
+    source: Result<Option<&str>, &OpticalCodegenError>,
+) {
+    match source {
+        Ok(source) => {
+            report.costs.insert(
+                CompileResource::OpticalCoverageSourceBytes,
+                count(source.map_or(0, str::len)),
+            );
+        }
+        Err(error) => {
+            report.costs.insert(
+                CompileResource::OpticalCoverageSourceBytes,
+                CompileObservation::Unknown(CompileUnknown::CompilationFailed),
+            );
+            diagnostics::codegen_error(report, request, error);
+        }
+    }
+}
+
+fn collect_layout(
+    report: &mut CompileReport,
+    request: &CompileReportRequest<'_>,
+    program: &OpticalProgram,
+    layout: &DirectionalParameterLayout,
+) {
+    use CompileResource::*;
+    let resources = [
+        RuntimeOpticalParameterWords,
+        RuntimeOpticalParameterBytes,
+        RuntimeOpticalTerminals,
+    ];
+    if !layout.matches(program) {
+        for resource in resources {
+            report.costs.insert(
+                resource,
+                CompileObservation::Unknown(CompileUnknown::CompilationFailed),
+            );
+        }
+        inconsistent(
+            report,
+            request,
+            "runtime optical layout does not belong to the reported program",
+        );
+        return;
+    }
+    report
+        .required_capabilities
+        .insert(CompileCapability::RuntimeOpticalParameters);
+    let words = CompileObservation::Known(u64::from(layout.word_count()));
+    report
+        .costs
+        .insert(RuntimeOpticalParameterBytes, multiply(&words, 4));
+    report.costs.insert(RuntimeOpticalParameterWords, words);
+    report
+        .costs
+        .insert(RuntimeOpticalTerminals, count(layout.slots().len()));
 }
 
 fn collect_program(

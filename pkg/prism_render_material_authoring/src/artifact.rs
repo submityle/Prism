@@ -23,7 +23,9 @@ use prism_render_material::{
     ProceduralVtBakeConfig, ShadingPlan,
 };
 
+use crate::compile_report::CompileReportProfile;
 use crate::import::TextureNodeKey;
+use crate::layer_stack::{LayerStack, LayerStackError, LayerStackPreview, LayerStackStrategy};
 use crate::{
     author_node_identity, lower_procedural_graph, AuthorNodeIdentity, AuthoringError, Document,
     ProceduralGraphError, RuntimeSurface,
@@ -86,6 +88,9 @@ pub struct MaterialArtifactRequest {
     pub render_class: MaterialRenderClass,
     /// Runtime object domain selected by authoring.
     pub render_domain: prism_render_material::RenderDomain,
+    /// Optional authored layer stack and the target profile used to lower and
+    /// admit it. The stack is re-validated and lowered during build.
+    pub layer_stack: Option<(LayerStack, CompileReportProfile)>,
 }
 
 impl MaterialArtifactRequest {
@@ -101,6 +106,7 @@ impl MaterialArtifactRequest {
             plan: ShadingPlan::default(),
             render_class: MaterialRenderClass::default(),
             render_domain: prism_render_material::RenderDomain::Surface,
+            layer_stack: None,
         }
     }
 
@@ -116,6 +122,30 @@ impl MaterialArtifactRequest {
         self.procedural_vt = Some(config);
         self.procedural_publication = Some(publication);
         self
+    }
+
+    /// Adds an authored layer stack and the target profile that must admit it.
+    ///
+    /// The stack is re-validated and lowered during [`MaterialArtifact::build`];
+    /// invalid, unlowerable or target-rejected stacks fail closed instead of
+    /// producing a partially publishable artifact.
+    #[must_use]
+    pub fn with_layer_stack(mut self, stack: LayerStack, profile: CompileReportProfile) -> Self {
+        self.layer_stack = Some((stack, profile));
+        self
+    }
+
+    /// Reads the document's single `prism_layer_stack` element and adds it as
+    /// the artifact's layer stack. A missing, duplicate or malformed stack is
+    /// reported before any artifact is built.
+    pub fn with_layer_stack_from_document(
+        mut self,
+        document: &Document,
+        profile: CompileReportProfile,
+    ) -> Result<Self, LayerStackError> {
+        let stack = LayerStack::from_document(document)?;
+        self.layer_stack = Some((stack, profile));
+        Ok(self)
     }
 }
 
@@ -158,6 +188,22 @@ pub enum MaterialArtifactError {
     /// The admitted optical graph cannot be lowered into a static response
     /// source for the immutable runtime publication snapshot.
     OpticalCodegen(OpticalCodegenError),
+    /// The authored layer stack is invalid or cannot be read from the document.
+    LayerStack(LayerStackError),
+    /// The authored layer stack could not be lowered into an optical program.
+    LayerStackLoweringFailed {
+        /// Deterministic diagnostic summary.
+        reason: String,
+    },
+    /// The target profile does not admit the authored layer stack.
+    LayerStackRejected {
+        /// Deterministic summary of the blocking diagnostics.
+        reason: String,
+    },
+    /// A procedural optical program and an authored layer stack would both
+    /// supply the artifact's optical program. Authoring never silently picks
+    /// one over the other.
+    ConflictingOpticalPrograms,
 }
 
 impl fmt::Display for MaterialArtifactError {
@@ -198,6 +244,16 @@ impl fmt::Display for MaterialArtifactError {
             ),
             Self::RuntimeValidation(error) => write!(formatter, "{error}"),
             Self::OpticalCodegen(error) => write!(formatter, "{error}"),
+            Self::LayerStack(error) => write!(formatter, "layer stack: {error}"),
+            Self::LayerStackLoweringFailed { reason } => {
+                write!(formatter, "layer stack lowering failed: {reason}")
+            }
+            Self::LayerStackRejected { reason } => {
+                write!(formatter, "layer stack rejected by target: {reason}")
+            }
+            Self::ConflictingOpticalPrograms => formatter.write_str(
+                "artifact authoring supplies both a procedural optical program and a layer stack; exactly one optical program source is allowed",
+            ),
         }
     }
 }
@@ -222,6 +278,12 @@ impl From<OpticalCodegenError> for MaterialArtifactError {
     }
 }
 
+impl From<LayerStackError> for MaterialArtifactError {
+    fn from(error: LayerStackError) -> Self {
+        Self::LayerStack(error)
+    }
+}
+
 /// A validated authoring output built on the existing Prism runtime contracts.
 #[derive(Clone, Debug)]
 pub struct MaterialArtifact {
@@ -243,6 +305,13 @@ pub struct MaterialArtifact {
     pub render_class: MaterialRenderClass,
     /// Runtime object domain selected by authoring.
     pub render_domain: prism_render_material::RenderDomain,
+    /// Optional OpenPBR equivalence reduction policy. `None` preserves the
+    /// historical layered/directional program behavior for every artifact.
+    pub openpbr_reduction: Option<crate::MaterialOpenPbrReduction>,
+    /// Admitted layer stack preview: lowered optical program, layer node
+    /// mapping, target report and strategy. `None` when no layer stack was
+    /// authored.
+    pub layer_stack: Option<LayerStackPreview>,
 }
 
 /// The complete authoring-to-runtime response produced for one artifact.
@@ -474,6 +543,43 @@ impl MaterialArtifact {
             (Some(_), None, None) | (None, None, None) => None,
         };
 
+        let layer_stack = match request.layer_stack.as_ref() {
+            Some((stack, profile)) => {
+                stack.validate()?;
+                let preview = stack.preview(profile);
+                if preview.program.is_none() {
+                    return Err(MaterialArtifactError::LayerStackLoweringFailed {
+                        reason: layer_stack_reason(&preview),
+                    });
+                }
+                match &preview.strategy {
+                    LayerStackStrategy::KeepAuthored => {}
+                    LayerStackStrategy::RetainAndReject { reason } => {
+                        return Err(MaterialArtifactError::LayerStackRejected {
+                            reason: reason.clone(),
+                        });
+                    }
+                    LayerStackStrategy::OfferReplacement(_) => {
+                        return Err(MaterialArtifactError::LayerStackRejected {
+                            reason: layer_stack_reason(&preview),
+                        });
+                    }
+                }
+                if let Some(procedural) = procedural_graph.as_ref() {
+                    if procedural
+                        .normalize()
+                        .ok()
+                        .and_then(|material| material.optical_program)
+                        .is_some()
+                    {
+                        return Err(MaterialArtifactError::ConflictingOpticalPrograms);
+                    }
+                }
+                Some(preview)
+            }
+            None => None,
+        };
+
         let mut author_nodes = document
             .nodegraphs
             .iter()
@@ -496,6 +602,8 @@ impl MaterialArtifact {
             author_nodes,
             render_class: request.render_class,
             render_domain: request.render_domain,
+            openpbr_reduction: None,
+            layer_stack,
         })
     }
 
@@ -575,9 +683,29 @@ impl MaterialArtifact {
             .map(MaterialGraph::normalize)
             .transpose()
             .map_err(MaterialArtifactError::RuntimeValidation)?;
-        let optical_program = procedural
+        let procedural_optical_program = procedural
             .as_ref()
             .and_then(|material| material.optical_program.clone());
+        let layer_stack_program = self
+            .layer_stack
+            .as_ref()
+            .and_then(|preview| preview.program.as_ref());
+        if procedural_optical_program.is_some() && layer_stack_program.is_some() {
+            return Err(MaterialArtifactError::ConflictingOpticalPrograms);
+        }
+        let optical_program = if let Some(program) = layer_stack_program {
+            // Layer stacks compose ordered Layer/Interface/Medium nodes and are
+            // published verbatim: OpenPBR reduction must never rewrite or drop
+            // an authored layer program.
+            Some(program.clone())
+        } else {
+            procedural_optical_program
+                .as_ref()
+                .filter(|program| {
+                    crate::reduction::evaluate_material_reduction(self, program).retained
+                })
+                .cloned()
+        };
         record.optical_program = optical_program.clone();
         Ok(MaterialRuntimeResponse {
             record,
@@ -740,6 +868,24 @@ fn closure_mask(surface: prism_render_material::GpuSurfaceParameters) -> u32 {
 
 fn qualified_texture_node(key: &TextureNodeKey) -> String {
     format!("{}::{}", key.graph, key.node)
+}
+
+fn layer_stack_reason(preview: &LayerStackPreview) -> String {
+    match &preview.strategy {
+        LayerStackStrategy::RetainAndReject { reason } => reason.clone(),
+        _ => {
+            let diagnostics = preview
+                .blocking_diagnostics()
+                .into_iter()
+                .map(|diagnostic| format!("{:?}: {}", diagnostic.code, diagnostic.reason))
+                .collect::<Vec<_>>();
+            if diagnostics.is_empty() {
+                "target profile did not admit the layer stack".to_owned()
+            } else {
+                diagnostics.join("; ")
+            }
+        }
+    }
 }
 
 fn expected_semantic(field: &str) -> u32 {
