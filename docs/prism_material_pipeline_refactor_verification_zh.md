@@ -3630,3 +3630,85 @@ NDF/Smith 权重、完整层间多次散射随机游走、绝对介质栈与跨�
 本轮完成时 `/private/tmp/prism-l7-physics-target` 约 1.6 GiB；lead 清理 authoring 1.0 GiB
 （清后 `/private/tmp` 约 4.9 GiB free）。未做编辑器 UI 实际接入、绝对/外部介质栈、
 跨后端性能 P50/P95/P99 与完整材质/语义/响应矩阵；goal 保持 active。
+
+## 8.62 2026-12-25 L8 逐瓣 VNDF 分层传输、角分布多次散射与半球通量反照率
+
+### 8.62.1 CPU 侧物理
+
+- `pkg/prism_render_shading/src/layered.rs`（+345）：粗糙透射改为 8 个 NDF 分位
+  半向量的 VNDF 分支权重（`interface_branch_weight`：Fresnel 透射、G2、几何比、
+  attenuation，view 侧乘 `inverse_eta_sq`，light 侧乘 `cos_l/cos_t_l`，η==1 特判），
+  G2 不再重复进 round_trip；新增 `PROFILE_NODES=16`、`LOBE_QUANTILES=8`、
+  `LOBE_AZIMUTHS=8`、`LayerOptics{return_factor,escape,diffuse_reflectance,profile,
+  lobe_return}`、`LobeDescriptor{specular,roughness}`、`ScopeLobe{bottom,view_lobe}`；
+  `layer_optics` 计算 E/escape/半球外反射及 16 节点 profile（8+8 分段中点，rough 内部
+  反射走 16 余弦×8 NDF 积分）；`lobe_table`/`lobe_return` 用 8×8 各向同性 GGX 网格
+  对底部角分布求平均。多层 light 侧 `effective = mix(return_factor,
+  min(view_lobe,light_lobe), specular)`，`gain=1/max(1-clamp(albedo)·clamp(E,0,0.999),
+  1e-3)`；albedo 改为半球通量平衡 `clamp(diffuse_reflectance + η²·escape²·bottom·
+  gain_rf, 0, 1)`。保留 `interface_reflection_response` 的宏法线解析 GGX/Fresnel 反射
+  瓣（每界面 branch 0 一次）。修复 parity fixture 层序反转缺陷（反序 `spec.layers`
+  对齐 top/bottom）。
+- lead 验证：`layered::tests` 28/28 通过；`layered_pt_parity` 10/10 通过（移除旧
+  `#[ignore]` 与 scratch diag 后复跑 30.77s）。
+
+### 8.62.2 WGSL 同步与共享 helper
+
+- `pkg/prism_render_material/src/directional_codegen/transport.rs`（+445）：静态回退与
+  线性循环 emitter 同步新 CPU 物理：32 次循环（16 余弦积分点含 eta>1 临界角 TIR 段与
+  非 TIR 段 + 16 profile 节点；rough 内部反射 8 GGX 采样）、16 节点 `lobe_table`、
+  descriptors（Terminal/Mix/Coverage/Layer，线性栈 bottom 取 substrate terminal)、
+  light 侧有效 return 与 albedo 公式；view 侧权重只在 `layer_bw=0.125` 乘一次，light
+  侧不乘，旧 `layer_gs` 不进 round_trip。修正三个实现 bug：`layer_qc` 的 `select`
+  参数顺序、quadrature 权重 `select` 嵌套顺序、粗糙入射切线 helper 选反；`lobe_average`
+  的 half-vector alpha 补 `max(alpha_sq,1e-4)` 下限（Smith 仍用未加下限的 alpha²）。
+- `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`（+113）：新增
+  `prism_layer_branch_weight`、`prism_layer_lobe_table`、`prism_layer_lobe_return`，与
+  CPU `interface_branch_weight`/`lobe_average`/`lobe_table`/`lobe_return` 同式；
+  `directional_codegen/tests.rs` 的 `LAYER_TEST_PREAMBLE` 加严格同签名 stub 与结构
+  断言（+159）。源码 body 字节：2 层 rough 31,819、3 层 43,095、4 层 54,364、static
+  Mix 两层 rough fallback 34,643；均 <56 KiB，64 KiB 硬上限未改。
+
+### 8.62.3 测试与数值结果
+
+| 项 | 结果 |
+| --- | --- |
+| `prism_render_material --lib --tests`（agent） | lib 1047 passed、集成 19/6/5/8/7/4/10/33/2 全部通过；`directional_codegen` 20/0（lead 复跑 20/0） |
+| `prism_render_shading --lib`（agent） | 3494 passed / 1 failed / 6 ignored；失败为既有无关 `reference_pt_adapter::tests::openpbr_cpu_golden_matrix_is_distinct_from_clearcoat_fixture`（`reference_pt_adapter.rs:1819`） |
+| `layered::tests`（lead） | 28 passed / 0 failed |
+| `--test layered_pt_parity`（lead 复跑 30.77s） | 10 passed / 0 failed（含前 ignore 用例 `rough_and_multilayer_stacks_report_approximation_gap`） |
+| `--test layered_allocation`（agent） | 3 passed / 0 failed |
+| `prism_render_material_authoring --all-targets`（agent） | 154 passed / 0 failed（20/2/17/12/16/11/5/10/6/33/4/11/7） |
+| `cargo check -p prism_render_app --tests` | 失败于既有无关 `pkg/prism_render_app/tests/support/native_bound_layers.rs:573,679`（bytemuck E0283，脏工作区 `native_nonempty_lifecycle_acceptance.rs` 触发） |
+| GPU Apple M2/Metal 4 `directional_layered_tests`（agent） | 16/16 passed（224.58s） |
+| GPU `physical_gpu_rough_*`（lead 复跑 124.36s） | 3/3 passed |
+
+GPU 数值（同步后）：`physical_gpu_rough_linear_stack_matches_cpu_across_roughness_and_ior`
+11 用例 max_abs 0.005597 / max_rel 0.000816；`..._roughness_updates_at_runtime_without_
+rebuilding_the_pipeline` 6 用例 max_abs 0.003455 / max_rel 0.000614；
+`..._energy_and_weight_semantics` max_abs 0.000779 / max_rel 0.000611。
+
+实时 vs PT（64×64 fine 能量比，APPROX_GAP）：rough_0.1 0.998、rough_0.4 0.982、
+rough_0.8 0.992、smooth_then_rough 1.066、three_layer 1.151、smooth_over_metal
+[1.081,1.106,1.060]、rough_over_metal [0.854,0.900,0.923]；白炉 rough 0.9956/
+0.9871/1.0250（ref 0.972/0.822/0.446）；8×8 网格 grid_ratio：rough_0.1 0.855、
+rough_0.4 0.995、rough_0.8 0.996、smooth_then_rough 0.985、three_layer 1.202、
+smooth_over_metal [0.931,1.035,1.032]、rough_over_metal [0.695,0.785,0.855]。
+点态方向残差：rough_0.1 rel_rms 20.89（max_abs 1.606）、rough_0.4 0.539、
+rough_0.8 0.851；金属 r0.4 rel_rms 0.0211、r0.1 0.428（窄峰能量表定位）。互易
+max_rel_asymmetry 0.000000–0.000001。
+
+**勘误**：`layered_pt_parity` 原先 `compile_realtime` 把 `spec.layers` 反序传给实时
+链，使多层栈（smooth_then_rough、three_layer、smooth_over_metal、rough_over_metal）
+与参考的层序不一致；§8.59.2、§8.60、§8.61.1 中这些多层数字因此无效，以本节为准。
+单层（rough_0.1/0.4/0.8、smooth slab、metal）数字与结论不受影响。
+
+### 8.62.4 限制与未完成
+
+- 非线性 rough static fallback 只有 naga parse/validate 与结构断言，无专门 GPU 数值
+  parity 用例；线性栈由 16 项 GPU 测试覆盖。
+- 粗糙透射仍为 8 分位半向量的确定性近似（非 VNDF 随机游走多次弹射）；反射为宏法线
+  解析 GGX/Fresnel 瓣；albedo 为半球通量平衡近似（对 Lambertian 精确，非 Lambertian
+  基底为近似）；`evaluate_layer_stack` 仍为离线参考。
+- 仅 Metal 实测；未做绝对/外部介质栈、跨后端性能 P50/P95/P99、完整材质/语义/响应
+  矩阵与编辑器完整闭环；goal 保持 active。

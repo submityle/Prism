@@ -3182,6 +3182,67 @@ max_abs 0.002241/max_rel 0.000752、能量权重 max_abs 0.000779、运行时粗
 实测；未做编辑器 UI 实际接入（编辑器层尚无材质/层栈入口），未做跨后端性能/外部介质栈；
 goal 继续保留。
 
+#### 17.7.43 L8：逐瓣 VNDF 分层传输、角分布多次散射与半球通量反照率（2026-12-25）
+
+##### 17.7.43.1 CPU 侧物理升级（layered.rs）
+
+- 透射分支改为逐瓣 VNDF 权重：8 个 NDF 分位半向量 `h_i = ggx_lobe_normal(r,i,8)`，
+  view 侧 `(1-F)·G2·(x·h)/(cos_x·cos_nh)·att / η²`，light 侧同式乘以
+  `cos_l / cos_t_l`，`round_trip = entry·exit·(1/8)·gain`；旧 `geometry = smith_g2`
+  不再重复进 `round_trip`，G2 进入分支权重（`interface_branch_weight`）。`η==1` 为
+  全透射 identity（仅保留衰减），高粗糙走 `rough_internal_reflectance` 的 16 余弦节点
+  ×8 NDF 分支积分；`interface_reflection_response`（宏法线解析 GGX/Fresnel 反射瓣）
+  保持每界面 branch 0 只加一次。
+- 新 `LayerOptics`：`return_factor`（E）、`escape`（内部单向透射逃逸通量）、
+  `diffuse_reflectance = clamp(1-η²(1-E0),0,1)`、16 节点内部返回 `profile`、
+  按底部粗糙度预计算的 `lobe_return`。`LobeDescriptor{specular,roughness}` 描述子树
+  （Terminal=metallic/perceptual_roughness，Mix 线性插值，Coverage/Layer 透传），
+  `ScopeLobe{bottom,view_lobe}` 在 prepare 阶段计算。
+- 多层多次散射的 light 侧有效返回为
+  `effective = mix(return_factor, min(view_lobe, light_lobe), specular)`，其中
+  `view_lobe`/`light_lobe` 来自 `lobe_return`（8 分位×8 方位 = 64 cell 平均），
+  `gain = 1/max(1-clamp(albedo)·clamp(E,0,0.999),1e-3)`；albedo 改用半球通量平衡
+  `clamp(diffuse_reflectance + η²·escape²·bottom_albedo·gain_rf, 0, 1)`（lossless
+  Lambertian 下精确为 1），取代原正入射代理。
+- 修复 parity fixture 层序反转缺陷：`compile_realtime` 将 `spec.layers` 的反序
+  对齐到参考 top/bottom；此前 L5/L7 的多层实时对拍数字受此影响（见 17.7.43.3
+  勘误），单层结果不受影响。
+
+##### 17.7.43.2 WGSL 同步与共享 helper
+
+- `pkg/prism_render_material/src/directional_codegen/transport.rs`（+445）把新 CPU
+  物理同步到静态回退与线性循环两种 emitter：32 次循环（16 余弦积分点含
+  TIR/非 TIR 分段 + 16 profile 节点、rough 内部 8 GGX 采样）、16 节点 lobe 表、
+  descriptors、`prism_layer_branch_weight`/`prism_layer_lobe_return` 调用、view 侧
+  权重只乘一次（`layer_bw=0.125`）、light 侧不乘、旧 `layer_gs` 不入
+  `round_trip`、保留连续反射瓣。
+- 为把 4 层源码控制在 64 KiB 内，向
+  `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`（+113）新增
+  `prism_layer_branch_weight`、`prism_layer_lobe_table`、`prism_layer_lobe_return`
+  三个 WGSL helper（与 CPU 同式、带对称性/η==1/guards/finite 注释），并在 material
+  `directional_codegen/tests.rs` 的 `LAYER_TEST_PREAMBLE` 加严格同签名 stub 与测试
+  断言。源码字节（compact body）：2 层 rough 31,819、3 层 43,095、4 层 54,364、
+  static Mix 两层 rough fallback 34,643，均 <56 KiB（硬上限 64 KiB 未改）。
+
+##### 17.7.43.3 验证、勘误与限制
+
+- 验证（lead 复跑）：material `--lib` 1047/0（`directional_codegen` 20/0）、
+  `--test layered_pt_parity` 10/10、shading `layered::tests` 28/0、authoring
+  `--all-targets` 154/0；GPU Apple M2/Metal 4：agent 16/16（224.58s）、lead
+  `physical_gpu_rough_*` 3/0（124.36s，max_abs 0.005597/0.003455/0.000779）。
+  对拍（64×64 fine 能量比）：rough_0.1 0.998、rough_0.4 0.982、rough_0.8 0.992、
+  smooth_then_rough 1.066、three_layer 1.151、smooth_over_metal [1.081,1.106,1.060]、
+  rough_over_metal [0.854,0.900,0.923]；白炉 rough 0.9956/0.9871/1.0250；
+  互易残差 ≤1e-6；点态方向 rough_0.1 rel_rms 20.9（窄瓣在 8×8 网格上的采样假象与
+  近似共同作用）、rough_0.4 0.539、rough_0.8 0.851。
+- **勘误**：§8.59.2/§8.60/§8.61 中多层（two/three_layer、smooth_then_rough、
+  smooth_over_metal、rough_over_metal）实时对拍数字使用层序反转的 fixture，已被
+  §8.62 重测取代；单层数字、参考侧修复与作者工具结论不受影响。
+- 限制：非线性 DAG 的 rough static fallback 只有 naga/结构断言，无 GPU 数值
+  parity；albedo 是半球通量平衡近似（对 Lambertian 精确，对非 Lambertian 基底为
+  近似）；粗糙透射仍是 8 分位半向量近似，不是完整 VNDF 随机游走多次弹射；仅 Metal
+  实测；`evaluate_layer_stack` 仍为离线参考。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
