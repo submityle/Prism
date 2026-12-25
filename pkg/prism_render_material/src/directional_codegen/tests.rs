@@ -132,6 +132,119 @@ fn prism_layer_map_interface(direction: vec3<f32>, normal: vec3<f32>, eta: f32, 
     return result;
 }
 
+// Mirrors `prism_layer_branch_weight` in
+// `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`; keep this
+// stub signature and formula identical so the generated body validates against
+// the same semantics as the production shader.
+// CPU `interface_branch_weight` (pkg/prism_render_shading/src/layered.rs):
+// symmetric view/light dielectric branch weight. Guards: open mapping, eta > 0
+// and finite, cos_x/cos_t/cos_nh > 1e-6, cos_xh > 0. Attenuation is
+// exp(-absorption * thickness / cos_t) with cos_t = dot(mapped.direction,
+// macro_normal), and depth <= 0 maps to 1. `eta == 1` skips transmission/G2/
+// angular ratio and returns clamped attenuation. Otherwise weight =
+// interface_beam(min(cos_xh, 1), eta) * Smith G2(clamp(cos_x), clamp(cos_t),
+// roughness) * angular ratio (view: cos_xh/(cos_x*cos_nh); light:
+// cos_xh/(cos_nh*max(cos_t, 1e-6))) * (view ? inverse_eta_sq : 1); result =
+// weight * attenuation. Non-finite or negative weight/result is rejected.
+// Returns (rgb, 1) for a valid branch and (0, 0) when the branch is closed.
+fn prism_layer_branch_weight(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, thickness: f32, view: bool) -> vec4<f32> {
+    if !mapped.open || !(eta > 0.0) || !prism_optical_finite(eta) { return vec4<f32>(0.0); }
+    let cos_x = dot(direction, macro_normal);
+    let cos_t = dot(mapped.direction, macro_normal);
+    let cos_nh = dot(macro_normal, interface_normal);
+    let cos_xh = dot(direction, interface_normal);
+    if cos_x <= 1.0e-6 || cos_t <= 1.0e-6 || cos_nh <= 1.0e-6 || cos_xh <= 0.0 { return vec4<f32>(0.0); }
+    let depth = absorption * thickness;
+    let attenuation = select(vec3<f32>(1.0), exp(-depth / max(cos_t, 1.0e-6)), depth > vec3<f32>(0.0));
+    if eta == 1.0 {
+        let w = clamp(attenuation, vec3<f32>(0.0), vec3<f32>(1.0));
+        let finite = prism_optical_finite(w.x) && prism_optical_finite(w.y) && prism_optical_finite(w.z);
+        return vec4<f32>(w, select(0.0, 1.0, finite));
+    }
+    let transmission = clamp(prism_layer_interface_beam(min(cos_xh, 1.0), eta, vec3<f32>(0.0), 0.0).x, 0.0, 1.0);
+    let alpha = clamp(roughness, 0.0, 1.0);
+    let alpha_sq = alpha * alpha;
+    let c1 = clamp(cos_x, 0.0, 1.0);
+    let t1 = clamp(cos_t, 0.0, 1.0);
+    let geometry = 1.0 / (1.0 + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - c1 * c1) / (c1 * c1)) - 1.0) + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - t1 * t1) / (t1 * t1)) - 1.0));
+    let ratio = select(cos_xh / (cos_nh * max(cos_t, 1.0e-6)), cos_xh / (cos_x * cos_nh), view);
+    let weight = transmission * geometry * ratio * select(1.0, mapped.inverse_eta_sq, view);
+    let result = weight * attenuation;
+    if !prism_optical_finite(weight) || weight < 0.0 || !prism_optical_finite(result.x) || !prism_optical_finite(result.y) || !prism_optical_finite(result.z) { return vec4<f32>(0.0); }
+    return vec4<f32>(result, 1.0);
+}
+
+
+// Mirrors `prism_layer_lobe_table` in
+// `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`.
+// CPU `lobe_table` for one layer (16 cosine nodes): `lobe_average(profile,
+// (node+0.5)/16, roughness)` with the fixed 8 quantile x 8 azimuth samples,
+// Smith geometry weighting, linear profile interpolation and [0,1] clamp.
+// `profile` and `table` are the shared 64-entry per-layer storage; this layer
+// occupies `base .. base+16`. Mirrors `lobe_average`/`lobe_table` in
+// `pkg/prism_render_shading/src/layered.rs`.
+fn prism_layer_lobe_table(profile: ptr<function, array<vec3<f32>, 64>>, table: ptr<function, array<vec3<f32>, 64>>, base: u32, roughness: f32) {
+    let alpha = clamp(roughness, 0.0, 1.0);
+    let alpha_sq = alpha * alpha;
+    let alpha_sq2 = alpha_sq * alpha_sq;
+    // `lobe_average` floors the half-vector alpha at 1e-4 before squaring,
+    // while the Smith geometry term uses the unfloored `alpha^2`.
+    let half_alpha = max(alpha_sq, 1.0e-4);
+    let half_alpha_sq = half_alpha * half_alpha;
+    for (var node = 0u; node < 16u; node += 1u) {
+        let c = (f32(node) + 0.5) * 0.0625;
+        let sin_theta = sqrt(max(0.0, 1.0 - c * c));
+        var result = vec3<f32>(0.0);
+        var denominator = 0.0;
+        if (prism_optical_finite(roughness)) {
+            for (var sample = 0u; sample < 64u; sample += 1u) {
+                let u1 = clamp((f32(sample / 8u) + 0.5) * 0.125, 1.0e-6, 1.0 - 1.0e-6);
+                let phi = 6.283185307179586 * (f32(sample % 8u) + 0.5) * 0.125;
+                let cos_half = sqrt(max(0.0, (1.0 - u1) / (1.0 + (half_alpha_sq - 1.0) * u1)));
+                let sin_half = sqrt(max(0.0, 1.0 - cos_half * cos_half));
+                let cos_xh = sin_theta * sin_half * cos(phi) + c * cos_half;
+                if (cos_xh > 1.0e-6) {
+                    let outgoing = 2.0 * cos_xh * cos_half - c;
+                    if (outgoing > 1.0e-6) {
+                        let c1 = clamp(c, 0.0, 1.0);
+                        let o1 = clamp(min(outgoing, 1.0), 0.0, 1.0);
+                        let geometry = 1.0 / (1.0 + 0.5 * (sqrt(1.0 + alpha_sq2 * (1.0 - c1 * c1) / (c1 * c1)) - 1.0) + 0.5 * (sqrt(1.0 + alpha_sq2 * (1.0 - o1 * o1) / (o1 * o1)) - 1.0));
+                        if (geometry > 0.0) {
+                            let weight = geometry / (cos_xh * cos_xh);
+                            let pos = clamp(outgoing * 16.0 - 0.5, 0.0, 15.0);
+                            let lower = floor(pos);
+                            let frac = pos - lower;
+                            let li = u32(lower);
+                            let ui = min(li + 1u, 15u);
+                            let value = mix((*profile)[base + li], (*profile)[base + ui], frac);
+                            result = result + weight * value;
+                            denominator = denominator + weight;
+                        }
+                    }
+                }
+            }
+        }
+        (*table)[base + node] = select(vec3<f32>(0.0), clamp(result / max(denominator, 1.0e-12), vec3<f32>(0.0), vec3<f32>(1.0)), denominator > 0.0);
+    }
+}
+
+// Mirrors `prism_layer_lobe_return` in
+// `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`.
+// CPU `lobe_return`: linear interpolation in the 16-node lobe table, guarded
+// by `cosine > 1e-6` and finite cosine/roughness.
+fn prism_layer_lobe_return(table: ptr<function, array<vec3<f32>, 64>>, base: u32, cosine: f32, roughness: f32) -> vec3<f32> {
+    var result = vec3<f32>(0.0);
+    if (cosine > 1.0e-6 && prism_optical_finite(cosine) && prism_optical_finite(roughness)) {
+        let pos = clamp(cosine * 16.0 - 0.5, 0.0, 15.0);
+        let lower = floor(pos);
+        let frac = pos - lower;
+        let li = u32(lower);
+        let ui = min(li + 1u, 15u);
+        result = mix((*table)[base + li], (*table)[base + ui], frac);
+    }
+    return result;
+}
+
 fn registered_light(lighting: RegisteredLightingContext, index: u32) -> RegisteredLight {
     return RegisteredLight(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0), 1.0, 1.0);
 }
@@ -292,7 +405,7 @@ fn nested_rough_layers_compile_valid_bounded_wgsl() {
             "one direct evaluation per layer plus the substrate for {roughnesses:?}"
         );
         assert!(body.contains("let layer_lobe_u1=array<f32,8>("));
-        assert!(body.contains("for(var layer_b1=0u; layer_b1<8u; layer_b1+=1u)"));
+        assert!(body.contains("for(var layer_b1=0u;layer_b1<8u;layer_b1+=1u)"));
         assert!(body.contains("layer_bw1=0.125"));
         if expected_lobes.len() >= 2 {
             assert!(body.contains("layer_hn1="));
@@ -340,10 +453,29 @@ fn linear_rough_stack_bakes_cpu_lobe_samples_and_applies_weight_once() {
     )));
     // The 1/count weight enters the outgoing view beam once; the light entry
     // beam stays unweighted and gains the weight only in the round-trip terms.
-    assert!(body.contains("let layer_so1=layer_bw1*(layer_vm1.beam*layer_vm1.inverse_eta_sq);"));
-    assert!(body.contains("let layer_l_so1=layer_bw1*(layer_l_vm1.beam*layer_l_vm1.inverse_eta_sq);"));
-    assert!(body.contains("let layer_l_si1=layer_l_lm1.beam*(min(dot(layer_lsl0.direction,layer_n0),1.0)/max(dot(layer_l_lm1.direction,layer_n0),1.0e-4));"));
+    // Both sides carry the CPU VNDF branch weight (transmission * Smith G2 *
+    // angular ratio * attenuation); only the view side multiplies
+    // inverse_eta_sq, and eta == 1 takes the attenuation-only branch.
+    assert!(body.contains("let layer_so1=layer_bw1*layer_wv1.xyz;"));
+    assert!(body.contains("let layer_l_so1=layer_bw1*layer_l_wv1.xyz;"));
+    assert!(body.contains("let layer_l_si1=layer_l_wl1.xyz;"));
+    // Both sides call the shared CPU-exact branch-weight helper with the same
+    // arguments except the direction and the view flag; the light side passes
+    // its own perturbed half-vector normal and mapped direction.
+    assert!(body.contains("=prism_layer_branch_weight(layer_sv0,layer_n0,layer_hn1,layer_vm1,layer_eta6,layer_rough6,layer_abs7,layer_thickness7,true);"));
+    assert!(body.contains("=prism_layer_branch_weight(layer_lsl0.direction,layer_n0,layer_hln1,layer_l_lm1,layer_eta6,layer_rough6,layer_abs7,layer_thickness7,false);"));
+    assert!(body.contains("=prism_layer_branch_weight(layer_sv0,layer_n0,layer_l_hn1,layer_l_vm1,layer_eta6,layer_rough6,layer_abs7,layer_thickness7,true);"));
+    assert!(body.contains("layer_wv1.w>0.5"));
+    assert!(body.contains("layer_l_wl1.w>0.5"));
     assert!(!body.contains("layer_bw1*layer_l_si1"));
+    // New layer optics: the shared 16-node lobe table, escape-based diffuse
+    // albedo (`df + eta^2 * escape^2 * bottom * gain`) and the light-side
+    // effective return (`return * (1 - spec) + min(view_lobe, light_lobe) * spec`).
+    assert!(body.contains("prism_layer_lobe_table(&layer_ol_p,&layer_lobe_tab,"));
+    assert!(body.contains("prism_layer_lobe_return(&layer_lobe_tab,0u,"));
+    assert!(body.contains("layer_ol_df[1]"));
+    assert!(body.contains("layer_l_eff1="));
+    assert!(body.contains("min(layer_l_vlb1,layer_l_llb1)"));
 }
 
 #[test]
@@ -362,7 +494,12 @@ fn smooth_bound_interface_wgsl_keeps_single_branch_text_and_validates() {
     let body = validate_bound_rough_source(&program);
     assert!(!body.contains("layer_bw"), "smooth branch must not gain rough weight terms");
     assert!(!body.contains("layer_hn"), "smooth branch must not gain lobe normalization");
-    assert!(body.contains("let layer_so1=layer_vm1.beam*layer_vm1.inverse_eta_sq;"), "smooth view beam remains unweighted");
+    assert!(body.contains("let layer_so1=layer_wv1.xyz;"), "smooth view weight is the branch weight");
+    assert!(
+        body.contains("=prism_layer_branch_weight(layer_sv0,layer_n0,layer_n0,layer_vm1,layer_eta2,0.0,layer_abs3,layer_thickness3,true);"),
+        "smooth branch passes the macro normal as the interface normal"
+    );
+    assert!(body.contains("layer_wv1.w>0.5"), "smooth branch carries its VNDF weight validity");
     assert!(body.contains("let layer_cb"), "light beam accumulation remains present");
 }
 
@@ -393,6 +530,18 @@ fn rough_nonlinear_static_fallback_wgsl_parses_and_validates() {
     assert_eq!(body.matches('{').count(), body.matches('}').count());
     assert!(body.contains("layer_rr"), "static rough fallback must emit its reflection lobe");
     assert!(body.contains("layer_gain"), "static fallback must apply the series gain");
+    assert!(
+        body.contains("prism_layer_branch_weight("),
+        "static fallback must call the shared CPU-exact branch-weight helper"
+    );
+    assert!(
+        body.contains("prism_layer_lobe_table(&layer_ol_p,&layer_lobe_tab,"),
+        "static fallback must build the shared CPU-exact lobe table"
+    );
+    assert!(
+        body.contains("prism_layer_lobe_return(&layer_lobe_tab,"),
+        "static fallback must interpolate its lobe table through the shared helper"
+    );
     let source = format!(
         "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn validate_static_rough(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{}\n}}\n",
         crate::response_source::RESPONSE_FUNCTION_ABI,

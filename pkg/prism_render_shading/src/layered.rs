@@ -238,6 +238,66 @@ struct ScopeState {
     light_open: bool,
 }
 
+/// Number of cell-centered internal-cosine nodes of the layer return profile.
+const PROFILE_NODES: usize = 16;
+/// Deterministic bottom-lobe quadrature: 8 GGX NDF quantiles times 8 azimuth
+/// cells. The same cells are used by the CPU and the emitted WGSL so both
+/// sides sum identical weights.
+const LOBE_QUANTILES: usize = 8;
+const LOBE_AZIMUTHS: usize = 8;
+const LOBE_SAMPLES: usize = LOBE_QUANTILES * LOBE_AZIMUTHS;
+
+/// Angular distribution descriptor of the subtree below a layer: how specular
+/// its reflection is and how wide the returning lobe is. It lets the
+/// interlayer multiple-scattering series use a return factor that matches the
+/// actual returning light distribution instead of a hemispherical average.
+#[derive(Clone, Copy, Debug, Default)]
+struct LobeDescriptor {
+    specular: f32,
+    roughness: f32,
+}
+
+/// Per-layer internal optics, computed once during preparation.
+///
+/// * `return_factor` — hemispherical mean internal reflectance with the
+///   two-way medium attenuation (`E`).
+/// * `escape` — internal hemisphere flux that transmits out of the layer
+///   (`2 * integral T(c) exp(-depth / c) c dc`, the one-way attenuation).
+/// * `diffuse_reflectance` — lossless exterior hemisphere reflectance
+///   `R_hem = 1 - eta^2 * (1 - E0)`.
+/// * `profile` — cell-centered `R(c) * exp(-2 depth / c)` used to average the
+///   internal return over an angular lobe.
+/// * `lobe_return` — cell-centered average of `profile` over an isotropic GGX
+///   lobe of the roughness passed at lookup time (the bottom's roughness).
+#[derive(Clone, Copy, Debug)]
+struct LayerOptics {
+    return_factor: [f32; 3],
+    escape: [f32; 3],
+    diffuse_reflectance: f32,
+    profile: [[f32; 3]; PROFILE_NODES],
+    lobe_return: [[f32; 3]; PROFILE_NODES],
+}
+
+impl Default for LayerOptics {
+    fn default() -> Self {
+        Self {
+            return_factor: [0.0; 3],
+            escape: [0.0; 3],
+            diffuse_reflectance: 0.0,
+            profile: [[0.0; 3]; PROFILE_NODES],
+            lobe_return: [[0.0; 3]; PROFILE_NODES],
+        }
+    }
+}
+
+/// Per-scope view-side lobe data: the description of the subtree below the
+/// crossed layer and the view-side lobe-averaged internal return.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScopeLobe {
+    bottom: LobeDescriptor,
+    view_lobe: [f32; 3],
+}
+
 /// Reusable per-worker storage. Preparing a different shading point updates
 /// values in place. Neither preparation nor direct evaluation allocates after
 /// construction. Workers own distinct workspaces; there is no shared mutex.
@@ -250,10 +310,16 @@ pub struct LayeredWorkspace {
     normals: Vec<[f32; 3]>,
     contexts: Vec<Option<PreparedTerminal>>,
     scopes: Vec<ScopeState>,
-    /// Per-layer bounded internal-return factor. Computed once during
-    /// preparation (it depends only on layer parameters and the macro normal)
-    /// instead of once per branch node.
-    return_factors: Vec<[f32; 3]>,
+    /// Per-layer ordered internal optics (ops-indexed). Computed once during
+    /// preparation because it depends only on layer parameters, the macro
+    /// normal and the bottom's angular descriptor.
+    layer_optics: Vec<LayerOptics>,
+    /// Angular descriptor of each transport node's subtree.
+    descriptors: Vec<LobeDescriptor>,
+    /// Angular descriptor of each layer op's bottom subtree (ops-indexed).
+    layer_descriptors: Vec<LobeDescriptor>,
+    /// Per-scope bottom descriptor and view-side lobe average.
+    scope_lobes: Vec<ScopeLobe>,
     view: [f32; 3],
     geometry_normal: [f32; 3],
     prepared: bool,
@@ -433,7 +499,10 @@ impl CompiledLayeredResponse {
             normals: vec![[0.0; 3]; self.ops.len()],
             contexts: vec![None; self.transport.nodes.len()],
             scopes: vec![ScopeState::default(); self.transport.scopes.len()],
-            return_factors: vec![[0.0; 3]; self.ops.len()],
+            layer_optics: vec![LayerOptics::default(); self.ops.len()],
+            descriptors: vec![LobeDescriptor::default(); self.transport.nodes.len()],
+            layer_descriptors: vec![LobeDescriptor::default(); self.ops.len()],
+            scope_lobes: vec![ScopeLobe::default(); self.transport.scopes.len()],
             view: [0.0; 3],
             geometry_normal: [0.0; 3],
             prepared: false,
@@ -628,7 +697,7 @@ impl CompiledLayeredResponse {
                 ..
             } = workspace.ops[index]
             {
-                workspace.return_factors[index] = internal_return_factor(
+                workspace.layer_optics[index] = layer_optics(
                     workspace.normals[top],
                     eta,
                     roughness,
@@ -711,6 +780,62 @@ impl CompiledLayeredResponse {
                     pre: principled_pre(&sampled.terminal.surface, &frame),
                 });
             }
+        }
+        for lobe in &mut workspace.scope_lobes {
+            *lobe = ScopeLobe::default();
+        }
+        for (index, node) in self.transport.nodes.iter().enumerate() {
+            workspace.descriptors[index] = match node.op {
+                TransportOp::Terminal => {
+                    let terminal = workspace.contexts[index].unwrap().terminal;
+                    LobeDescriptor {
+                        specular: terminal.surface.metallic.clamp(0.0, 1.0),
+                        roughness: terminal.surface.perceptual_roughness.clamp(0.0, 1.0),
+                    }
+                }
+                TransportOp::Mix { a, b } => {
+                    let Op::Mix { weight, .. } = workspace.ops[self.transport_ops[index]] else {
+                        unreachable!()
+                    };
+                    let a = workspace.descriptors[a];
+                    let b = workspace.descriptors[b];
+                    LobeDescriptor {
+                        specular: a.specular * (1.0 - weight) + b.specular * weight,
+                        roughness: a.roughness * (1.0 - weight) + b.roughness * weight,
+                    }
+                }
+                TransportOp::Coverage { input } => workspace.descriptors[input],
+                TransportOp::Layer {
+                    bottom, bottom_scope, ..
+                } => {
+                    let descriptor = workspace.descriptors[bottom];
+                    workspace.scope_lobes[bottom_scope].bottom = descriptor;
+                    workspace.layer_descriptors[self.transport_ops[index]] = descriptor;
+                    descriptor
+                }
+            };
+        }
+        for index in 0..workspace.ops.len() {
+            if matches!(workspace.ops[index], Op::Layer { .. }) {
+                let profile = workspace.layer_optics[index].profile;
+                workspace.layer_optics[index].lobe_return =
+                    lobe_table(&profile, workspace.layer_descriptors[index].roughness);
+            }
+        }
+        for index in 1..workspace.scopes.len() {
+            let descriptor = workspace.scope_lobes[index].bottom;
+            if descriptor.specular <= 0.0 {
+                continue;
+            }
+            let Some(layer_op) = self.scope_ops[index] else {
+                continue;
+            };
+            let cosine = dot(workspace.scopes[index].view, workspace.normals[layer_op]);
+            workspace.scope_lobes[index].view_lobe = lobe_return(
+                &workspace.layer_optics[layer_op],
+                cosine,
+                descriptor.roughness,
+            );
         }
         workspace.prepared = true;
         Ok(())
@@ -941,8 +1066,6 @@ impl CompiledLayeredResponse {
                     let Op::Layer {
                         eta,
                         roughness,
-                        absorption,
-                        thickness,
                         ..
                     } = workspace.ops[source]
                     else {
@@ -964,13 +1087,27 @@ impl CompiledLayeredResponse {
                     // subtree. It only rescales the round-trip transmission
                     // into the bottom subtree, so emission, beams and coverage
                     // keep their single-pass semantics.
-                    let return_factor = workspace.return_factors[source];
+                    let optics = workspace.layer_optics[source];
+                    let bottom_descriptor = workspace.scope_lobes[bottom_scope].bottom;
+                    let specular = bottom_descriptor.specular.clamp(0.0, 1.0);
+                    let view_lobe = workspace.scope_lobes[bottom_scope].view_lobe;
+                    let light_lobe = if light.is_some() && specular > 0.0 {
+                        let cosine = dot(branch_scope.light, workspace.normals[source]);
+                        lobe_return(&optics, cosine, bottom_descriptor.roughness)
+                    } else {
+                        [0.0; 3]
+                    };
                     let mut gain = [1.0f32; 3];
                     for channel in 0..3 {
-                        gain[channel] = multiple_scattering_gain(
-                            bottom.albedo[channel],
-                            return_factor[channel],
-                        );
+                        let return_factor = optics.return_factor[channel];
+                        let effective = if light.is_some() {
+                            return_factor * (1.0 - specular)
+                                + view_lobe[channel].min(light_lobe[channel]) * specular
+                        } else {
+                            return_factor
+                        };
+                        gain[channel] =
+                            multiple_scattering_gain(bottom.albedo[channel], effective);
                     }
                     let round_trip = mul(mul_scalar(mul(entry, exit), weight), gain);
                     let previous_value = previous.map(|index| workspace.values[index]);
@@ -1019,14 +1156,26 @@ impl CompiledLayeredResponse {
                             }
                         }
                     }
-                    let tangent_factor = interface_beam(1.0, eta, [0.0; 3], 0.0)[0];
-                    let normal_reflectance = (1.0 - tangent_factor).clamp(0.0, 1.0);
-                    let transmitted = interface_beam(1.0, eta, absorption, thickness);
+                    // Hemisphere flux balance of the layer: exterior diffuse
+                    // reflectance plus the light that enters, bounces inside
+                    // (geometric series over the hemispherical return) and
+                    // escapes again. For a lossless Lambertian substrate this
+                    // is exactly one at unit albedo; for an index-matched
+                    // interface it reduces to the absorbed one-way round trip.
+                    let eta_sq = eta * eta;
                     let mut albedo = [0.0f32; 3];
                     for channel in 0..3 {
+                        let entry = eta_sq * optics.escape[channel];
+                        let diffuse_gain = multiple_scattering_gain(
+                            bottom.albedo[channel],
+                            optics.return_factor[channel],
+                        );
+                        let transmitted = entry
+                            * optics.escape[channel]
+                            * bottom.albedo[channel]
+                            * diffuse_gain;
                         albedo[channel] = clamp01(
-                            normal_reflectance
-                                + transmitted[channel] * bottom.albedo[channel] * gain[channel],
+                            optics.diffuse_reflectance + transmitted,
                         );
                     }
                     Value {
@@ -1312,7 +1461,7 @@ fn rough_internal_reflectance(
     (sum / SAMPLES as f32).clamp(0.0, 1.0)
 }
 
-/// Bounded internal-return factor of one interface / medium pair.
+/// Ordered internal optics of one interface / medium pair.
 ///
 /// `E = integral_0^1 R_in(c) exp(-2 sigma d / c) 2c dc` with `R_in` the
 /// unpolarized dielectric reflectance for a ray travelling inside the layer
@@ -1324,27 +1473,25 @@ fn rough_internal_reflectance(
 /// [`rough_internal_reflectance`] at the same 16 cosine samples. The same
 /// scheme is emitted verbatim in WGSL, keeping CPU and GPU numerically
 /// identical while every loop bound stays a compile-time constant (8 + 8).
-fn internal_return_factor(
+///
+/// The quadrature also yields the internal flux that escapes the layer
+/// (`escape = integral (1 - R_in(c)) exp(-sigma d / c) 2c dc`) and the lossless
+/// exterior hemisphere reflectance (`R_hem = 1 - eta^2 (1 - E0)`). Both feed
+/// the hemisphere flux-balance albedo proxy, which is exact for a Lambertian
+/// substrate and stays bounded for every roughness, absorption and eta.
+fn layer_optics(
     macro_normal: [f32; 3],
     eta: f32,
     roughness: f32,
     absorption: [f32; 3],
     thickness: f32,
-) -> [f32; 3] {
+) -> LayerOptics {
     const STEPS: usize = 8;
-    let mut result = [0.0f32; 3];
+    let mut optics = LayerOptics::default();
     if !(eta > 0.0) || !eta.is_finite() {
-        return result;
+        return optics;
     }
     let rough = roughness > 1.0e-6;
-    let attenuation = |channel: usize, cosine: f32| -> f32 {
-        let depth = absorption[channel] * thickness;
-        if depth <= 0.0 {
-            1.0
-        } else {
-            (-2.0 * depth / cosine.max(1.0e-6)).exp()
-        }
-    };
     let reflectance = |cosine: f32| -> f32 {
         if rough {
             rough_internal_reflectance(macro_normal, cosine, roughness, eta)
@@ -1352,16 +1499,39 @@ fn internal_return_factor(
             (1.0 - interface_beam(cosine.max(1.0e-6), 1.0 / eta, [0.0; 3], 0.0)[0]).clamp(0.0, 1.0)
         }
     };
+    let depth = [
+        absorption[0] * thickness,
+        absorption[1] * thickness,
+        absorption[2] * thickness,
+    ];
+    let attenuation = |channel: usize, cosine: f32, twice: bool| -> f32 {
+        let d = depth[channel];
+        if d <= 0.0 {
+            1.0
+        } else {
+            let exponent = if twice { -2.0 } else { -1.0 };
+            (exponent * d / cosine.max(1.0e-6)).exp()
+        }
+    };
+    let mut accumulate = |cosine: f32, weight: f32, e0: &mut f32| -> f32 {
+        let reflection = reflectance(cosine);
+        *e0 += weight * reflection;
+        let transmission = 1.0 - reflection;
+        for channel in 0..3 {
+            optics.return_factor[channel] +=
+                weight * reflection * attenuation(channel, cosine, true);
+            optics.escape[channel] += weight * transmission * attenuation(channel, cosine, false);
+        }
+        reflection
+    };
+    let mut e0 = 0.0f32;
     if eta > 1.0 {
         let critical = (1.0 - 1.0 / (eta * eta)).max(0.0).sqrt();
         let part_weight = critical * critical / STEPS as f32;
         for step in 0..STEPS {
             let v = (step as f32 + 0.5) / STEPS as f32;
             let cosine = critical * v.sqrt();
-            let reflection = reflectance(cosine);
-            for channel in 0..3 {
-                result[channel] += part_weight * reflection * attenuation(channel, cosine);
-            }
+            accumulate(cosine, part_weight, &mut e0);
         }
     }
     // u = cos^2(exterior): c(u) = sqrt(1 - (1-u)/eta^2), 2c dc = du/eta^2.
@@ -1369,16 +1539,108 @@ fn internal_return_factor(
     for step in 0..STEPS {
         let u = lower + (1.0 - lower) * ((step as f32 + 0.5) / STEPS as f32);
         let cosine = (1.0 - (1.0 - u) / (eta * eta)).max(0.0).sqrt();
-        let reflection = reflectance(cosine);
         let weight = (1.0 - lower) / (STEPS as f32 * eta * eta);
+        accumulate(cosine, weight, &mut e0);
+    }
+    optics.diffuse_reflectance = (1.0 - eta * eta * (1.0 - e0)).clamp(0.0, 1.0);
+    for channel in 0..3 {
+        optics.return_factor[channel] = optics.return_factor[channel].clamp(0.0, 0.999);
+        optics.escape[channel] = optics.escape[channel].clamp(0.0, 1.0);
+    }
+    for (index, node) in optics.profile.iter_mut().enumerate() {
+        let cosine = (index as f32 + 0.5) / PROFILE_NODES as f32;
+        let reflection = reflectance(cosine);
         for channel in 0..3 {
-            result[channel] += reflection * weight * attenuation(channel, cosine);
+            node[channel] = reflection * attenuation(channel, cosine, true);
         }
     }
-    for value in &mut result {
-        *value = value.clamp(0.0, 0.999);
+    optics
+}
+
+/// Linear interpolation in the cell-centered internal-return profile.
+fn interpolate_profile(profile: &[[f32; 3]; PROFILE_NODES], cosine: f32) -> [f32; 3] {
+    let position = (cosine * PROFILE_NODES as f32 - 0.5).clamp(0.0, (PROFILE_NODES - 1) as f32);
+    let lower = position.floor() as usize;
+    let fraction = position - lower as f32;
+    let upper = (lower + 1).min(PROFILE_NODES - 1);
+    let mut result = [0.0f32; 3];
+    for channel in 0..3 {
+        result[channel] =
+            profile[lower][channel] * (1.0 - fraction) + profile[upper][channel] * fraction;
     }
     result
+}
+
+/// Average of the internal return over an isotropic GGX lobe of the bottom
+/// surface, evaluated with a deterministic 8x8 (NDF quantile, azimuth) grid.
+///
+/// For a Lambertian bottom this is only ever blended with weight zero (its
+/// series stays the exact hemispherical `return_factor`); for a specular or
+/// metallic bottom it is the actual distribution of returning light, so the
+/// interlayer series no longer assumes a hemispherical diffuse return.
+fn lobe_average(profile: &[[f32; 3]; PROFILE_NODES], cosine: f32, roughness: f32) -> [f32; 3] {
+    let mut result = [0.0f32; 3];
+    if !(cosine > 1.0e-6) || !cosine.is_finite() || !roughness.is_finite() {
+        return result;
+    }
+    let c = cosine.min(1.0);
+    let sin_theta = (1.0 - c * c).max(0.0).sqrt();
+    let alpha = (roughness.clamp(0.0, 1.0) * roughness.clamp(0.0, 1.0)).max(1.0e-4);
+    let alpha_sq = alpha * alpha;
+    let mut denominator = 0.0f32;
+    for sample in 0..LOBE_SAMPLES {
+        let quantile = sample / LOBE_AZIMUTHS;
+        let azimuth = sample % LOBE_AZIMUTHS;
+        let u1 = ((quantile as f32 + 0.5) / LOBE_QUANTILES as f32).clamp(1.0e-6, 1.0 - 1.0e-6);
+        let phi = core::f32::consts::TAU * (azimuth as f32 + 0.5) / LOBE_AZIMUTHS as f32;
+        let cos_half = ((1.0 - u1) / (1.0 + (alpha_sq - 1.0) * u1)).max(0.0).sqrt();
+        let sin_half = (1.0 - cos_half * cos_half).max(0.0).sqrt();
+        let cos_phi = prism_math::ops::cos(phi);
+        let cos_xh = sin_theta * sin_half * cos_phi + c * cos_half;
+        if !(cos_xh > 1.0e-6) {
+            continue;
+        }
+        let outgoing = 2.0 * cos_xh * cos_half - c;
+        if !(outgoing > 1.0e-6) {
+            continue;
+        }
+        let geometry = smith_g2(c, outgoing.min(1.0), roughness);
+        if !(geometry > 0.0) {
+            continue;
+        }
+        let weight = geometry / (cos_xh * cos_xh);
+        let sample_value = interpolate_profile(profile, outgoing);
+        for channel in 0..3 {
+            result[channel] += weight * sample_value[channel];
+        }
+        denominator += weight;
+    }
+    if denominator > 0.0 {
+        for channel in 0..3 {
+            result[channel] = (result[channel] / denominator).clamp(0.0, 1.0);
+        }
+    } else {
+        result = [0.0; 3];
+    }
+    result
+}
+
+/// Cell-centered lobe-averaged internal return at an internal cosine.
+fn lobe_return(optics: &LayerOptics, cosine: f32, roughness: f32) -> [f32; 3] {
+    if !(cosine > 1.0e-6) || !cosine.is_finite() || !roughness.is_finite() {
+        return [0.0; 3];
+    }
+    interpolate_profile(&optics.lobe_return, cosine)
+}
+
+/// Tabulate [`lobe_average`] at the cell centers for one bottom roughness.
+fn lobe_table(profile: &[[f32; 3]; PROFILE_NODES], roughness: f32) -> [[f32; 3]; PROFILE_NODES] {
+    let mut table = [[0.0; 3]; PROFILE_NODES];
+    for (index, node) in table.iter_mut().enumerate() {
+        let cosine = (index as f32 + 0.5) / PROFILE_NODES as f32;
+        *node = lobe_average(profile, cosine, roughness);
+    }
+    table
 }
 
 /// Physical single-scatter branch weight for one side of a rough interface.
@@ -1454,8 +1716,9 @@ fn interface_branch_weight(
 
 /// Gain of the geometric series of internal returns (one bounded term).
 fn multiple_scattering_gain(albedo: f32, return_factor: f32) -> f32 {
-    let product = albedo.clamp(0.0, 1.0) * return_factor.clamp(0.0, 0.999);
-    (1.0 - product).max(1.0e-3).recip()
+    (1.0 - albedo.clamp(0.0, 1.0) * return_factor.clamp(0.0, 0.999))
+        .max(1.0e-3)
+        .recip()
 }
 
 /// Continuous dielectric reflection lobe response `f * cos(light, n)`.

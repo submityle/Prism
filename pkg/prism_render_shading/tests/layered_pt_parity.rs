@@ -1076,7 +1076,6 @@ fn metal_roughness_matches_reference_where_energy_tables_resolve() {
 /// per-roughness 64x64 NDF reflection proposals) against the sample-based
 /// reference energy.
 #[test]
-#[ignore = "L8: nested/metal albedo over-energy fix in progress (l8-vndf-interface)"]
 fn rough_and_multilayer_stacks_report_approximation_gap() {
     let all = stacks();
     for index in [7usize, 8, 9, 10, 11, 12, 13] {
