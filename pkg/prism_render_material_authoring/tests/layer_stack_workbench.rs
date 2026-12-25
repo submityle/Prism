@@ -949,3 +949,414 @@ fn export_xml_document_and_session_roundtrip_deterministically() {
         Err(LayerStackError::InvalidXml(_))
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Workbench document application, export and explicit validation.
+// ---------------------------------------------------------------------------
+
+use prism_render_architecture::reference_pt::{bsdf::Bsdf, Vec3};
+use prism_render_material::{
+    directional_parameters::DirectionalParameterBlock, OpticalNodeId, OpticalProgram,
+};
+use prism_render_shading::{
+    layered::{LayeredShadingContext, LayeredSurfaceProvider, LayeredTerminal},
+    SurfaceSample,
+};
+use std::time::Duration;
+
+fn smooth_stack() -> LayerStack {
+    let mut stack = LayerStack::new("smooth", "material", surface(4, 2)).expect("valid empty stack");
+    stack
+        .add_bottom_layer(layer("coat", 4, 1, 1.0, 1.5, [0.0; 3], 0.05))
+        .expect("add coat");
+    stack
+}
+
+fn smooth_workbench() -> LayerStackWorkbench {
+    LayerStackWorkbench::from_layer_stack(smooth_stack()).expect("valid smooth workbench")
+}
+
+fn transparent_terminal() -> LayeredTerminal {
+    LayeredTerminal {
+        surface: SurfaceSample {
+            base_weight: 0.0,
+            specular_weight: 0.0,
+            metallic: 0.0,
+            ..SurfaceSample::default()
+        },
+        normal: [0.0, 0.0, 1.0],
+        tangent: [1.0, 0.0, 0.0],
+        beam_transmittance: [1.0; 3],
+    }
+}
+
+fn lambert_terminal(albedo: [f32; 3]) -> LayeredTerminal {
+    LayeredTerminal {
+        surface: SurfaceSample {
+            base_color: albedo,
+            base_weight: 1.0,
+            metallic: 0.0,
+            specular_weight: 0.0,
+            diffuse_roughness: 0.0,
+            ..SurfaceSample::default()
+        },
+        normal: [0.0, 0.0, 1.0],
+        tangent: [1.0, 0.0, 0.0],
+        beam_transmittance: [1.0; 3],
+    }
+}
+
+struct WhiteProvider {
+    top: LayeredTerminal,
+    bottom: LayeredTerminal,
+}
+
+impl WhiteProvider {
+    fn white() -> Self {
+        Self {
+            top: transparent_terminal(),
+            bottom: lambert_terminal([1.0; 3]),
+        }
+    }
+}
+
+impl LayeredSurfaceProvider for WhiteProvider {
+    fn terminal(
+        &self,
+        _: ClosureSchemaId,
+        hash: u64,
+        _: &LayeredShadingContext,
+    ) -> Option<LayeredTerminal> {
+        match hash {
+            1 => Some(self.top),
+            2 => Some(self.bottom),
+            _ => None,
+        }
+    }
+
+    fn parameter_blend(
+        &self,
+        _: &OpticalProgram,
+        _: OpticalNodeId,
+        _: Option<&DirectionalParameterBlock>,
+        _: &LayeredShadingContext,
+    ) -> Option<LayeredTerminal> {
+        None
+    }
+}
+
+fn white_options() -> LayerStackValidationOptions {
+    let mut options = LayerStackValidationOptions::default();
+    options.reference_substrate = Bsdf::Lambert { albedo: Vec3::ONE };
+    options
+}
+
+#[test]
+fn apply_edits_is_atomic_and_commits_only_when_every_edit_succeeds() {
+    let mut workbench = workbench_with_two_layers();
+    workbench.select_layer("coat").expect("select coat");
+    workbench
+        .set_parameter(
+            "coat",
+            LayerParameter::MediumThickness,
+            LayerParameterValue::Scalar(0.5),
+        )
+        .expect("set thickness");
+    let clean_revision = workbench.revision();
+
+    // An empty transaction is a no-op.
+    let before_export = workbench.export();
+    let before_selection = workbench.selected_layer().map(str::to_owned);
+    assert_eq!(
+        workbench.apply_edits(Vec::new()).expect("empty transaction"),
+        clean_revision
+    );
+    assert_eq!(workbench.export(), before_export);
+    assert_eq!(workbench.revision(), clean_revision);
+    assert_eq!(
+        workbench.selected_layer().map(str::to_owned),
+        before_selection
+    );
+
+    // A successful multi-edit transaction applies each edit in order and the
+    // selected layer survives because it still exists.
+    let revision = workbench
+        .apply_edits(vec![
+            LayerStackEdit::SetParameter {
+                layer: "coat".to_owned(),
+                parameter: LayerParameter::InterfaceRoughness,
+                value: LayerParameterValue::Scalar(0.25),
+            },
+            LayerStackEdit::SetParameter {
+                layer: "base".to_owned(),
+                parameter: LayerParameter::MediumAbsorption,
+                value: LayerParameterValue::Color([0.05, 0.1, 0.15]),
+            },
+        ])
+        .expect("valid transaction");
+    assert_eq!(revision, clean_revision + 2);
+    assert_eq!(workbench.revision(), revision);
+    let stack = workbench.layer_stack().expect("stack");
+    assert_eq!(
+        stack
+            .layer("coat")
+            .expect("coat")
+            .parameter(LayerParameter::InterfaceRoughness)
+            .expect("roughness"),
+        LayerParameterValue::Scalar(0.25)
+    );
+    assert_eq!(
+        stack
+            .layer("base")
+            .expect("base")
+            .parameter(LayerParameter::MediumAbsorption)
+            .expect("absorption"),
+        LayerParameterValue::Color([0.05, 0.1, 0.15])
+    );
+    assert_eq!(workbench.selected_layer(), Some("coat"));
+
+    // A transaction that fails halfway leaves document, revision, selection
+    // and undo/redo history untouched.
+    let snapshot_export = workbench.export();
+    let snapshot_revision = workbench.revision();
+    let failure = workbench.apply_edits(vec![
+        LayerStackEdit::SetParameter {
+            layer: "coat".to_owned(),
+            parameter: LayerParameter::InterfaceEtaB,
+            value: LayerParameterValue::Scalar(1.7),
+        },
+        LayerStackEdit::SetParameter {
+            layer: "missing".to_owned(),
+            parameter: LayerParameter::InterfaceEtaB,
+            value: LayerParameterValue::Scalar(1.1),
+        },
+    ]);
+    assert!(failure.is_err());
+    assert_eq!(workbench.export(), snapshot_export);
+    assert_eq!(workbench.revision(), snapshot_revision);
+    assert_eq!(workbench.selected_layer(), Some("coat"));
+
+    // Undo/redo proves the failed transaction never entered history: undo
+    // reverts only the last successful edit (base absorption), keeping the
+    // coat roughness, and redo restores the snapshot.
+    assert!(workbench.undo().expect("undo"));
+    let undone = workbench.layer_stack().expect("stack");
+    assert_eq!(
+        undone
+            .layer("coat")
+            .expect("coat")
+            .parameter(LayerParameter::InterfaceRoughness)
+            .expect("roughness"),
+        LayerParameterValue::Scalar(0.25)
+    );
+    assert_eq!(
+        undone
+            .layer("base")
+            .expect("base")
+            .parameter(LayerParameter::MediumAbsorption)
+            .expect("absorption"),
+        LayerParameterValue::Color([0.0; 3])
+    );
+    assert!(workbench.redo().expect("redo"));
+    assert_eq!(workbench.export(), snapshot_export);
+}
+
+#[test]
+fn save_and_save_xml_export_and_mark_clean_without_touching_revision() {
+    let mut workbench = workbench_with_two_layers();
+    assert!(!workbench.is_dirty());
+
+    workbench
+        .set_parameter(
+            "coat",
+            LayerParameter::InterfaceEtaB,
+            LayerParameterValue::Scalar(1.6),
+        )
+        .expect("edit");
+    assert!(workbench.is_dirty());
+    let revision = workbench.revision();
+    let document = workbench.export();
+    assert_eq!(workbench.save(), document);
+    assert!(!workbench.is_dirty());
+    assert_eq!(workbench.revision(), revision);
+    assert_eq!(workbench.export(), document);
+
+    // A failed edit after save leaves the workbench clean.
+    assert!(workbench
+        .set_parameter(
+            "missing",
+            LayerParameter::InterfaceEtaB,
+            LayerParameterValue::Scalar(1.2),
+        )
+        .is_err());
+    assert!(!workbench.is_dirty());
+    assert_eq!(workbench.revision(), revision);
+
+    workbench
+        .set_parameter(
+            "coat",
+            LayerParameter::InterfaceRoughness,
+            LayerParameterValue::Scalar(0.25),
+        )
+        .expect("edit");
+    assert!(workbench.is_dirty());
+    let xml_revision = workbench.revision();
+    let xml = workbench.xml().expect("stack xml");
+    assert_eq!(workbench.save_xml().expect("save xml"), xml);
+    assert!(!workbench.is_dirty());
+    assert_eq!(workbench.revision(), xml_revision);
+}
+
+#[test]
+fn validate_reports_white_furnace_without_mutating_workbench_state() {
+    let workbench = smooth_workbench();
+    let target = capable_profile(&[4]);
+    let provider = WhiteProvider::white();
+    let before_export = workbench.export();
+    let before_revision = workbench.revision();
+    let before_view = workbench.view(&target).expect("view");
+
+    let report = workbench
+        .validate(&target, Some(&provider), &white_options())
+        .expect("validation succeeds");
+    assert_eq!(report.status, LayerStackValidationStatus::Passed);
+    for id in [
+        "compile_preview",
+        "compile_source_budget",
+        "compile_budgets",
+        "ior_chain",
+        "realtime_finite",
+        "white_furnace",
+        "beer_absorption_trend",
+        "reciprocity",
+        "grazing_stability",
+        "pt_comparison",
+    ] {
+        let check = report.check(id).unwrap_or_else(|| panic!("missing check {id}"));
+        let acceptable = if id == "beer_absorption_trend" {
+            matches!(
+                check.status,
+                LayerStackCheckStatus::Pass
+                    | LayerStackCheckStatus::Warn
+                    | LayerStackCheckStatus::Skipped
+            )
+        } else {
+            matches!(
+                check.status,
+                LayerStackCheckStatus::Pass | LayerStackCheckStatus::Warn
+            )
+        };
+        assert!(acceptable, "{id}: {:?}", check.status);
+    }
+    assert_eq!(
+        report.check("white_furnace").expect("white").status,
+        LayerStackCheckStatus::Pass
+    );
+    assert_eq!(
+        report.check("pt_comparison").expect("parity").status,
+        LayerStackCheckStatus::Pass
+    );
+
+    // Validation is read-only: document, revision, selection and history are
+    // untouched and undo still targets the last real edit.
+    assert_eq!(workbench.export(), before_export);
+    assert_eq!(workbench.revision(), before_revision);
+    assert_eq!(workbench.selected_layer(), None);
+    assert!(!workbench.is_dirty());
+    assert_eq!(workbench.view(&target).expect("view after"), before_view);
+}
+
+#[test]
+fn validate_bounded_is_deterministic_and_reports_budget_exhaustion_as_state() {
+    let workbench = smooth_workbench();
+    let target = capable_profile(&[4]);
+    let provider = WhiteProvider::white();
+
+    let first = workbench
+        .validate_bounded(&target, Some(&provider))
+        .expect("bounded validation");
+    let second = workbench
+        .validate_bounded(&target, Some(&provider))
+        .expect("bounded validation");
+    assert_eq!(first, second);
+    assert!(!first.checks.is_empty());
+
+    // With a matching white reference substrate the bounded preset passes.
+    let mut bounded_white = LayerStackValidationOptions::bounded();
+    bounded_white.reference_substrate = Bsdf::Lambert { albedo: Vec3::ONE };
+    let white = workbench
+        .validate(&target, Some(&provider), &bounded_white)
+        .expect("bounded white validation");
+    assert_eq!(
+        white.status,
+        LayerStackValidationStatus::Passed,
+        "bounded white issues: {:?}",
+        white.issues
+    );
+    assert_eq!(
+        white.check("white_furnace").expect("white check").status,
+        LayerStackCheckStatus::Pass
+    );
+    assert_eq!(
+        white,
+        workbench
+            .validate(&target, Some(&provider), &bounded_white)
+            .expect("repeated bounded white validation")
+    );
+
+    // A zero wall-clock budget expires before the directional checks and is
+    // reported as structured state rather than an error or panic.
+    let mut exhausted_options = LayerStackValidationOptions::bounded_within(Duration::ZERO);
+    exhausted_options.reference_substrate = Bsdf::Lambert { albedo: Vec3::ONE };
+    let exhausted = workbench
+        .validate(&target, Some(&provider), &exhausted_options)
+        .expect("valid options with exhausted budget");
+    assert_eq!(exhausted.status, LayerStackValidationStatus::Incomplete);
+    assert!(exhausted
+        .issues
+        .iter()
+        .any(|issue| issue.code == "time_budget_exhausted"));
+    assert_eq!(
+        exhausted
+            .check("white_furnace")
+            .expect("white check presence")
+            .status,
+        LayerStackCheckStatus::Skipped
+    );
+    assert_eq!(
+        exhausted.error.as_ref().map(|issue| issue.code),
+        Some("time_budget_exhausted")
+    );
+    assert_eq!(workbench.revision(), 0);
+
+    // Missing provider is reported in the report, not as a function error.
+    let missing = workbench
+        .validate(&target, None, &white_options())
+        .expect("validation report without provider");
+    assert_eq!(missing.status, LayerStackValidationStatus::Incomplete);
+    assert!(missing.issues.iter().any(|issue| issue.code == "missing_provider"));
+    assert_eq!(missing.check("white_furnace").expect("white").status, LayerStackCheckStatus::Skipped);
+}
+
+#[test]
+fn validate_returns_structured_errors_for_invalid_options_and_keeps_state() {
+    let workbench = smooth_workbench();
+    let target = capable_profile(&[4]);
+    let provider = WhiteProvider::white();
+    let before = workbench.export();
+
+    let mut options = white_options();
+    options.reference_batches = 0;
+    let error = workbench
+        .validate(&target, Some(&provider), &options)
+        .expect_err("invalid batches must be rejected");
+    assert!(matches!(
+        error,
+        LayerStackWorkbenchValidationError::Validation(
+            LayerStackValidationError::InvalidOptions(_)
+        )
+    ));
+    assert!(!error.to_string().is_empty());
+    assert_eq!(workbench.export(), before);
+    assert_eq!(workbench.revision(), 0);
+}

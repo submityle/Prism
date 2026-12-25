@@ -69,7 +69,8 @@ pub use layer_stack_validation::{
 };
 pub use layer_stack_workbench::{
     LAYER_STACK_WORKBENCH_VIEW_VERSION, LayerStackWorkbench, LayerStackWorkbenchLayer,
-    LayerStackWorkbenchParameter, LayerStackWorkbenchPreview, LayerStackWorkbenchView,
+    LayerStackWorkbenchParameter, LayerStackWorkbenchPreview,
+    LayerStackWorkbenchValidationError, LayerStackWorkbenchView,
 };
 pub use optical_reference::{
     resolve_optical_program, OpticalParameterPayload, OpticalParameterSchema,

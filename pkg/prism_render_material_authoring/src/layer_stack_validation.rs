@@ -10,6 +10,7 @@
 
 use core::f32::consts::PI;
 use std::fmt::{Display, Formatter};
+use std::time::{Duration, Instant};
 
 use prism_render_architecture::reference_pt::{
     bsdf::Bsdf,
@@ -41,6 +42,15 @@ const DEFAULT_REFERENCE_WALKS: u32 = 256;
 const DEFAULT_REFERENCE_BATCHES: u32 = 4;
 const DEFAULT_REFERENCE_ENERGY_SAMPLES: u32 = 64;
 const DEFAULT_GRAZING_THETA_DEGREES: f32 = 89.0;
+const BOUNDED_GRID_THETAS: [f32; 4] = [0.0, 36.0, 68.0, 84.0];
+const BOUNDED_GRID_PHIS: [f32; 4] = [0.0, 90.0, 180.0, 270.0];
+const BOUNDED_REFERENCE_BATCHES: u32 = 4;
+const BOUNDED_REFERENCE_ENERGY_SAMPLES: u32 = 64;
+const BOUNDED_MAX_EVENTS: u32 = 1024;
+const BOUNDED_ROULETTE_START: u32 = 1024;
+const BOUNDED_EVALUATION_WALKS: u32 = 128;
+const BOUNDED_MAX_DRAWS: u64 = 1_000_000;
+const TIME_BUDGET_REASON: &str = "validation time budget exhausted";
 
 /// Direction on the hemisphere, expressed as polar and azimuth angles.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -200,6 +210,14 @@ pub struct LayerStackValidationOptions {
     pub grazing_theta_degrees: f32,
     /// Optional TIR scenario.
     pub tir: Option<TirValidationConfig>,
+    /// Optional wall-clock ceiling for one validation call, checked between
+    /// phases. The sample, walk and draw budgets are always the primary
+    /// bounds; when this ceiling is reached before a phase starts, the
+    /// remaining directional checks are reported as skipped with a
+    /// `time_budget_exhausted` issue and the report status becomes
+    /// `Incomplete` (unless another check failed). `None` disables the
+    /// wall-clock ceiling, which makes repeated runs bit-for-bit identical.
+    pub time_budget: Option<Duration>,
 }
 
 impl Default for LayerStackValidationOptions {
@@ -223,6 +241,51 @@ impl Default for LayerStackValidationOptions {
             lobe_budget: ShadingQuality::High.budget(),
             grazing_theta_degrees: DEFAULT_GRAZING_THETA_DEGREES,
             tir: None,
+            time_budget: None,
+        }
+    }
+}
+
+impl LayerStackValidationOptions {
+    /// Deterministic bounded preset intended for interactive editors and
+    /// workbench validation.
+    ///
+    /// It reduces the directional grid to four polar/azimuth pairs, uses four
+    /// reference batches with 64 energy samples per batch, and caps the
+    /// reference path at 1024 events, 128 evaluation walks and 1_000_000
+    /// draws. Every bound is explicit and deterministic: with no time budget
+    /// the same stack, profile and provider always produce the same report.
+    pub fn bounded() -> Self {
+        let views = BOUNDED_GRID_THETAS
+            .iter()
+            .zip(BOUNDED_GRID_PHIS)
+            .map(|(theta_degrees, phi_degrees)| ValidationDirection {
+                theta_degrees: *theta_degrees,
+                phi_degrees,
+            })
+            .collect::<Vec<_>>();
+        let lights = views.clone();
+        Self {
+            reference_budget: LayeredPathBudget {
+                max_events: BOUNDED_MAX_EVENTS,
+                roulette_start: BOUNDED_ROULETTE_START,
+                evaluation_walks: BOUNDED_EVALUATION_WALKS,
+                max_draws: BOUNDED_MAX_DRAWS,
+            },
+            grid: ValidationDirectionGrid { views, lights },
+            reference_batches: BOUNDED_REFERENCE_BATCHES,
+            reference_energy_samples: BOUNDED_REFERENCE_ENERGY_SAMPLES,
+            ..Self::default()
+        }
+    }
+
+    /// Bounded preset with an explicit wall-clock ceiling for one validation
+    /// call. Determinism across runs is only guaranteed while the ceiling is
+    /// not reached.
+    pub fn bounded_within(time_budget: Duration) -> Self {
+        Self {
+            time_budget: Some(time_budget),
+            ..Self::bounded()
         }
     }
 }
@@ -625,6 +688,11 @@ pub fn validate_layer_stack(
     options: &LayerStackValidationOptions,
 ) -> Result<LayerStackValidationReport, LayerStackValidationError> {
     validate_options(options)?;
+    let deadline = options
+        .time_budget
+        .and_then(|time_budget| Instant::now().checked_add(time_budget));
+    let time_budget_exhausted =
+        |deadline: Option<Instant>| deadline.is_some_and(|deadline| Instant::now() >= deadline);
 
     let reference_substrate = ReflectiveSubstrate::new(options.reference_substrate)
         .map_err(LayerStackValidationError::InvalidReferenceSubstrate)?;
@@ -861,7 +929,19 @@ pub fn validate_layer_stack(
 
     let directional_required = decision != CompileDecision::Rejected;
     let provider_available = provider.is_some();
-    if !admitted || !provider_available || preview.program.is_none() {
+    if time_budget_exhausted(deadline) {
+        issues.push(issue(
+            "time_budget_exhausted",
+            "validation stopped before directional checks because its time budget was exhausted"
+                .to_owned(),
+        ));
+        checks.extend(skipped_directional_checks(
+            TIME_BUDGET_REASON,
+            directional_required,
+            stack,
+            options,
+        ));
+    } else if !admitted || !provider_available || preview.program.is_none() {
         let reason = if !admitted {
             "compile preview is not admitted"
         } else if !provider_available {
@@ -974,6 +1054,18 @@ pub fn validate_layer_stack(
                     checks.extend(skipped_directional_checks_after_realtime(
                         "realtime response is unavailable or non-finite",
                         false,
+                        stack,
+                        options,
+                    ));
+                } else if time_budget_exhausted(deadline) {
+                    issues.push(issue(
+                        "time_budget_exhausted",
+                        "validation stopped before reference checks because its time budget was exhausted"
+                            .to_owned(),
+                    ));
+                    checks.extend(skipped_directional_checks_after_realtime(
+                        TIME_BUDGET_REASON,
+                        directional_required,
                         stack,
                         options,
                     ));

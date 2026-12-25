@@ -20,7 +20,9 @@ prism_editor_shell = { path = "../prism_editor_shell" }
 prism_editor_world = { path = "../prism_editor_world" }
 prism_editor_timeline = { path = "../prism_editor_timeline" }
 prism_editor_graph = { path = "../prism_editor_graph" }
+prism_render_material = { path = "../prism_render_material" }
 prism_render_material_authoring = { path = "../prism_render_material_authoring" }
+prism_render_shading = { path = "../prism_render_shading" }
 prism_asset = { path = "../prism_asset" }
 prism_app = { path = "../prism_app", default-features = false, features = ["std"] }
 prism_camera_ecs = { path = "../prism_camera_ecs", default-features = false, features = ["composition_aid"], optional = true }
@@ -42,7 +44,6 @@ runtime-preview = ["desktop", "prism_editor_ui/frame-graph-preview", "prism_edit
 
 [dev-dependencies]
 png = "0.18.1"
-prism_render_material = { path = "../prism_render_material" }
 prism_editor_profiler = { path = "../prism_editor_profiler", features = ["render-graph"] }
 prism_render_architecture = { path = "../prism_render_architecture" }
 prism_render_graph = { path = "../prism_render_graph" }

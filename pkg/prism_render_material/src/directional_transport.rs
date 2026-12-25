@@ -83,7 +83,7 @@ pub const MAX_LEAF_BRANCHES: u64 = 8;
 /// General-DAG graphs are lowered to static WGSL (one branch per node), so the
 /// node count directly bounds the generated source. Linear layer stacks emit
 /// runtime loops and are not subject to this cap.
-const MAX_STATIC_EXPANDED_NODES: usize = 18;
+pub const MAX_STATIC_EXPANDED_NODES: usize = 18;
 
 /// One layer of a linear layer stack, outermost first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

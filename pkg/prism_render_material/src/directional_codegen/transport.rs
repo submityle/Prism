@@ -254,9 +254,18 @@ fn emit_static_transport(
             unreachable!()
         };
         let (n, j, m) = (indices[&top], indices[&interface], indices[&medium]);
+        // A rough-capable interface can be allocated a single macro-normal
+        // lobe by the static DAG fallback. Its branch weight still uses the
+        // runtime roughness for Smith geometry, matching the CPU evaluator;
+        // smooth interfaces have no `layer_rough` input and use zero.
+        let roughness = if program.is_rough_capable(interface) {
+            format!("layer_rough{j}")
+        } else {
+            "0.0".to_string()
+        };
         if scope.branch_count <= 1 {
             out.push_str(&format!("let layer_vm{s}=prism_layer_map_interface(layer_sv{p},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{s}.valid) {{return layer_invalid;}} let layer_sv{s}=layer_vm{s}.direction;\n"));
-            out.push_str(&format!("let layer_wv{s}=prism_layer_branch_weight(layer_sv{p},layer_n{n},layer_n{n},layer_vm{s},layer_eta{j},0.0,layer_abs{m},layer_thickness{m},true); let layer_so{s}=layer_wv{s}.xyz; let layer_sopen{s}=layer_sopen{p} && layer_wv{s}.w>0.5;\n"));
+            out.push_str(&format!("let layer_wv{s}=prism_layer_branch_weight(layer_sv{p},layer_n{n},layer_n{n},layer_vm{s},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_so{s}=layer_wv{s}.xyz; let layer_sopen{s}=layer_sopen{p} && layer_wv{s}.w>0.5;\n"));
         } else {
             let lobe = crate::rough_transport::ggx_lobe_sampling(scope.branch, scope.branch_count);
             let layer_index = scope.layer.unwrap();
@@ -302,9 +311,14 @@ fn emit_static_transport(
             unreachable!()
         };
         let (n, j, m) = (indices[&top], indices[&interface], indices[&medium]);
+        let roughness = if program.is_rough_capable(interface) {
+            format!("layer_rough{j}")
+        } else {
+            "0.0".to_string()
+        };
         if scope.branch_count <= 1 {
             out.push_str(&format!("let layer_lm{s}=prism_layer_map_interface(layer_sl{p}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_lm{s}.valid) {{return layer_invalid;}} var layer_sl{s}=layer_sl{p}; layer_sl{s}.direction=layer_lm{s}.direction;\n"));
-            out.push_str(&format!("let layer_wl{s}=prism_layer_branch_weight(layer_sl{p}.direction,layer_n{n},layer_n{n},layer_lm{s},layer_eta{j},0.0,layer_abs{m},layer_thickness{m},false); let layer_si{s}=layer_wl{s}.xyz; let layer_slopen{s}=layer_slopen{p} && layer_wl{s}.w>0.5;\n"));
+            out.push_str(&format!("let layer_wl{s}=prism_layer_branch_weight(layer_sl{p}.direction,layer_n{n},layer_n{n},layer_lm{s},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false); let layer_si{s}=layer_wl{s}.xyz; let layer_slopen{s}=layer_slopen{p} && layer_wl{s}.w>0.5;\n"));
         } else {
             let lobe = crate::rough_transport::ggx_lobe_sampling(scope.branch, scope.branch_count);
             let layer_index = scope.layer.unwrap();
@@ -329,8 +343,9 @@ fn emit_static_transport(
             },
             TransportOp::Coverage {input:a} => out.push_str(&format!("let layer_cd{i}=layer_cd{a}; let layer_ct{i}=layer_ct{a}; let layer_cb{i}=layer_cb{a};\n")),
             TransportOp::Layer {top:a,bottom:b,bottom_scope:s,previous} => {
-                let rough = plan.scopes[s].branch_count > 1;
+                let branched = plan.scopes[s].branch_count > 1;
                 let OpticalOp::Layer { top, interface, bottom: layer_bottom, .. } = program.nodes()[n].op else { unreachable!() };
+                let rough = program.is_rough_capable(interface);
                 let (n_top, j, b_node) = (indices[&top], indices[&interface], indices[&layer_bottom]);
                 let pscope = node.scope;
                 let slot = layer_slots[&n];
@@ -374,7 +389,7 @@ fn emit_static_transport(
                         Some(prev) => format!("layer_cb{prev}+"),
                         None => String::new(),
                     };
-                    if rough {
+                    if branched {
                         format!("{base}layer_bw{s}*layer_cin{i}*layer_cb{b}")
                     } else {
                         format!("{base}layer_cin{i}*layer_cb{b}")

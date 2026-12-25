@@ -766,3 +766,206 @@ fn admitted_graph_cannot_bypass_executable_source_budget() {
         Err(OpticalCodegenError::SourceTooLarge)
     );
 }
+
+fn validate_static_rough_source(program: &OpticalProgram) -> String {
+    let body = compile_directional_optical_response_body(program, &|_, _| Some(terminal())).unwrap();
+    let source = format!(
+        "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn validate_rough_static(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{}\n}}\n",
+        crate::response_source::RESPONSE_FUNCTION_ABI,
+        crate::OPTICAL_RESPONSE_ABI,
+        crate::SURFACE_MAX_WORDS,
+        LAYER_TEST_PREAMBLE,
+        body,
+    );
+    let module = naga::front::wgsl::parse_str(&source)
+        .unwrap_or_else(|e| panic!("rough static WGSL parse failed: {}", e.emit_to_string(&source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("rough static WGSL validation failed: {e:?}"));
+    body
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NonlinearRoughTopology {
+    MixedLayers,
+    CoverageStack,
+    LayerOverMix,
+}
+
+fn nonlinear_rough_program(topology: NonlinearRoughTopology) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let (root, _) = match topology {
+        NonlinearRoughTopology::MixedLayers => {
+            let top_a = b.surface_with_content_hash(schema, 1).unwrap();
+            let bottom_a = b.surface_with_content_hash(schema, 2).unwrap();
+            let top_b = b.surface_with_content_hash(schema, 3).unwrap();
+            let bottom_b = b.surface_with_content_hash(schema, 4).unwrap();
+            let interface_a = b.rough_interface(1.0, 1.5, 0.45).unwrap();
+            let interface_b = b.rough_interface(1.5, 1.0, 0.65).unwrap();
+            let medium_a = b.medium([0.1, 0.2, 0.3], 0.25).unwrap();
+            let medium_b = b.medium([0.05, 0.1, 0.2], 0.15).unwrap();
+            let layer_a = b.layer(top_a, bottom_a, interface_a, medium_a).unwrap();
+            let layer_b = b.layer(top_b, bottom_b, interface_b, medium_b).unwrap();
+            let weight = b.scalar(0.35).unwrap();
+            let root = b.mix(layer_a, layer_b, weight).unwrap();
+            (root, ())
+        }
+        NonlinearRoughTopology::CoverageStack => {
+            let top = b.surface_with_content_hash(schema, 1).unwrap();
+            let middle = b.surface_with_content_hash(schema, 2).unwrap();
+            let substrate = b.surface_with_content_hash(schema, 3).unwrap();
+            let outer_interface = b.rough_interface(1.0, 1.5, 0.3).unwrap();
+            let inner_interface = b.rough_interface(1.5, 1.0, 0.7).unwrap();
+            let outer_medium = b.medium([0.08, 0.12, 0.16], 0.2).unwrap();
+            let inner_medium = b.medium([0.04, 0.06, 0.08], 0.1).unwrap();
+            let inner = b
+                .layer(middle, substrate, inner_interface, inner_medium)
+                .unwrap();
+            let outer = b
+                .layer(top, inner, outer_interface, outer_medium)
+                .unwrap();
+            let mask = b.coverage_mask(0.85).unwrap();
+            let root = b.coverage(outer, mask).unwrap();
+            (root, ())
+        }
+        NonlinearRoughTopology::LayerOverMix => {
+            let top = b.surface_with_content_hash(schema, 1).unwrap();
+            let substrate_a = b.surface_with_content_hash(schema, 2).unwrap();
+            let substrate_b = b.surface_with_content_hash(schema, 3).unwrap();
+            let interface = b.rough_interface(1.5, 1.0, 0.5).unwrap();
+            let medium = b.medium([0.06, 0.09, 0.12], 0.18).unwrap();
+            let weight = b.scalar(0.4).unwrap();
+            let bottom = b.mix(substrate_a, substrate_b, weight).unwrap();
+            let root = b.layer(top, bottom, interface, medium).unwrap();
+            (root, ())
+        }
+    };
+    b.finish(root, Default::default()).unwrap()
+}
+
+#[test]
+fn nonlinear_rough_static_fallback_source_and_plan_stay_inside_budgets() {
+    use crate::directional_transport::{
+        DirectionalTransportPlan, MAX_EXPANDED_SCOPES, MAX_LEAF_BRANCHES,
+        MAX_STATIC_EXPANDED_NODES,
+    };
+    use crate::rough_transport::ROUGH_LOBE_COUNTS;
+
+    const STATIC_FALLBACK_SOURCE_BUDGET: usize = 56 * 1024;
+    let mut report = String::new();
+    for (label, topology) in [
+        ("mix-two-rough-layers", NonlinearRoughTopology::MixedLayers),
+        ("coverage-two-layer-stack", NonlinearRoughTopology::CoverageStack),
+        ("rough-layer-over-mix", NonlinearRoughTopology::LayerOverMix),
+    ] {
+        let program = nonlinear_rough_program(topology);
+        assert!(
+            crate::directional_transport::linear_layer_stack(&program).is_none(),
+            "{label}: topology must take the static fallback path"
+        );
+        let plan = DirectionalTransportPlan::compile(
+            &program,
+            crate::response_source::MAX_RESPONSE_BODY_BYTES,
+        )
+        .unwrap();
+        assert!(
+            plan.nodes.len() <= MAX_STATIC_EXPANDED_NODES,
+            "{label}: {} transport nodes exceed the static expansion cap {MAX_STATIC_EXPANDED_NODES}",
+            plan.nodes.len()
+        );
+        assert!(
+            plan.scopes.len() <= MAX_EXPANDED_SCOPES,
+            "{label}: {} scopes exceed the expansion cap {MAX_EXPANDED_SCOPES}",
+            plan.scopes.len()
+        );
+        let mut path_branches = vec![1u64; plan.scopes.len()];
+        for (index, scope) in plan.scopes.iter().enumerate().skip(1) {
+            assert!(
+                scope.parent < index,
+                "{label}: scope {index} must parent an earlier scope"
+            );
+            assert!(
+                ROUGH_LOBE_COUNTS.contains(&scope.branch_count),
+                "{label}: scope branch count {} is not a budgeted lobe count",
+                scope.branch_count
+            );
+            assert!(
+                scope.branch < scope.branch_count,
+                "{label}: branch {} outside {}",
+                scope.branch,
+                scope.branch_count
+            );
+            assert!(
+                (scope.lobe_weight * scope.branch_count as f32 - 1.0).abs() <= 1.0e-6,
+                "{label}: branch weight {} does not split the parent weight",
+                scope.lobe_weight
+            );
+            path_branches[index] = path_branches[scope.parent] * scope.branch_count as u64;
+            assert!(
+                path_branches[index] <= MAX_LEAF_BRANCHES,
+                "{label}: scope {index} path product {} exceeds {MAX_LEAF_BRANCHES}",
+                path_branches[index]
+            );
+        }
+        assert!(
+            path_branches.iter().any(|branches| *branches > 1),
+            "{label}: topology must exercise static rough lobe branches"
+        );
+        assert!(!plan.interface_lobes.is_empty());
+        for lobes in plan.interface_lobes.values() {
+            assert!(
+                ROUGH_LOBE_COUNTS.contains(lobes),
+                "{label}: interface lobe count {lobes} is not budgeted"
+            );
+        }
+        assert!(
+            plan.interface_lobes.values().any(|lobes| *lobes > 1),
+            "{label}: at least one rough interface must use multiple static lobes"
+        );
+        let mut lobes: Vec<usize> = plan.interface_lobes.values().copied().collect();
+        lobes.sort_unstable();
+
+        let static_body = validate_static_rough_source(&program);
+        let bound_body = validate_bound_rough_source(&program);
+        eprintln!(
+            "[rough-dag-size] {label}: static={}B bound={}B",
+            static_body.len(),
+            bound_body.len()
+        );
+        for (kind, body) in [("static", &static_body), ("bound", &bound_body)] {
+            assert!(
+                body.len() < crate::response_source::MAX_RESPONSE_BODY_BYTES,
+                "{label}: {kind} source {} bytes reaches the hard 64 KiB limit",
+                body.len()
+            );
+            assert!(
+                body.len() <= STATIC_FALLBACK_SOURCE_BUDGET,
+                "{label}: {kind} source {} bytes exceeds the {STATIC_FALLBACK_SOURCE_BUDGET}-byte fallback budget",
+                body.len()
+            );
+        }
+        assert_eq!(
+            static_body,
+            validate_static_rough_source(&program),
+            "{label}: static fallback source must be deterministic"
+        );
+        assert_eq!(
+            static_body.matches('{').count(),
+            static_body.matches('}').count(),
+            "{label}: static source braces must balance"
+        );
+        report.push_str(&format!(
+            "{label}: nodes={}/{MAX_STATIC_EXPANDED_NODES} scopes={}/{MAX_EXPANDED_SCOPES} leaf_branches={} lobes={lobes:?} static={}B bound={}B\n",
+            plan.nodes.len(),
+            plan.scopes.len(),
+            path_branches.iter().copied().max().unwrap(),
+            static_body.len(),
+            bound_body.len(),
+        ));
+    }
+    eprintln!("[rough-dag-budget] {report}");
+}

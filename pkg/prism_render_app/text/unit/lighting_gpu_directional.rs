@@ -9,6 +9,11 @@ use prism_render_material::directional_codegen::{
 use prism_render_material::directional_parameters::{
     DirectionalParameterBlock, DirectionalParameterLayout,
 };
+use prism_render_material::directional_transport::{
+    linear_layer_stack, DirectionalTransportPlan, MAX_EXPANDED_SCOPES, MAX_LEAF_BRANCHES,
+    MAX_STATIC_EXPANDED_NODES,
+};
+use prism_render_material::rough_transport::ROUGH_LOBE_COUNTS;
 use prism_render_material::{ClosureSchemaId, OpticalGraphBuilder};
 use prism_render_shading::layered::{
     CompiledLayeredResponse, LayeredShadingContext, LayeredSurfaceProvider, LayeredTerminal,
@@ -1443,8 +1448,8 @@ fn compare_rough_output(
         );
     }
     assert_eq!(
-        gpu.response[15], 1.0,
-        "{label}: opaque stack must publish alpha 1"
+        gpu.response[15], expected.alpha,
+        "{label}: response alpha must match the expected coverage"
     );
     assert!(
         (gpu.hdr[3] - expected.alpha).abs() < 0.001,
@@ -1452,6 +1457,179 @@ fn compare_rough_output(
         gpu.hdr[3],
         expected.alpha
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RoughDagTopology {
+    MixedLayers,
+    CoverageStack,
+    LayerOverMix,
+}
+
+impl RoughDagTopology {
+    fn interfaces(self) -> usize {
+        match self {
+            Self::MixedLayers | Self::CoverageStack => 2,
+            Self::LayerOverMix => 1,
+        }
+    }
+
+    fn surfaces(self) -> usize {
+        match self {
+            Self::MixedLayers => 4,
+            Self::CoverageStack | Self::LayerOverMix => 3,
+        }
+    }
+}
+
+struct RoughDag {
+    program: OpticalProgram,
+    interfaces: Vec<OpticalNodeId>,
+    terminals: Vec<DirectionalOpticalTerminal>,
+}
+
+fn build_rough_dag(
+    topology: RoughDagTopology,
+    roughness: &[f32],
+    eta: &[(f32, f32)],
+    surfaces: &[GpuSurfaceParameters],
+    beams: &[[f32; 3]],
+    absorption: &[[f32; 3]],
+    thickness: &[f32],
+    tilted: Option<[f32; 3]>,
+) -> RoughDag {
+    assert_eq!(eta.len(), topology.interfaces());
+    assert_eq!(roughness.len(), topology.interfaces());
+    assert_eq!(surfaces.len(), topology.surfaces());
+    assert_eq!(beams.len(), surfaces.len());
+    assert_eq!(absorption.len(), topology.interfaces());
+    assert_eq!(thickness.len(), topology.interfaces());
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(ROUGH_STACK_SCHEMA);
+    let handles: Vec<_> = (1..=surfaces.len() as u64)
+        .map(|hash| b.surface_with_content_hash(schema, hash).unwrap())
+        .collect();
+    let mut interfaces = Vec::new();
+    let root = match topology {
+        RoughDagTopology::MixedLayers => {
+            let interface_a = b.rough_interface(eta[0].0, eta[0].1, roughness[0]).unwrap();
+            let interface_b = b.rough_interface(eta[1].0, eta[1].1, roughness[1]).unwrap();
+            interfaces = vec![interface_a.node_id(), interface_b.node_id()];
+            let medium_a = b.medium(absorption[0], thickness[0]).unwrap();
+            let medium_b = b.medium(absorption[1], thickness[1]).unwrap();
+            let layer_a = b
+                .layer(handles[0], handles[1], interface_a, medium_a)
+                .unwrap();
+            let layer_b = b
+                .layer(handles[2], handles[3], interface_b, medium_b)
+                .unwrap();
+            let weight = b.scalar(0.35).unwrap();
+            b.mix(layer_a, layer_b, weight).unwrap()
+        }
+        RoughDagTopology::CoverageStack => {
+            let outer = b.rough_interface(eta[0].0, eta[0].1, roughness[0]).unwrap();
+            let inner = b.rough_interface(eta[1].0, eta[1].1, roughness[1]).unwrap();
+            interfaces = vec![outer.node_id(), inner.node_id()];
+            let outer_medium = b.medium(absorption[0], thickness[0]).unwrap();
+            let inner_medium = b.medium(absorption[1], thickness[1]).unwrap();
+            let inner_layer = b
+                .layer(handles[1], handles[2], inner, inner_medium)
+                .unwrap();
+            let outer_layer = b
+                .layer(handles[0], inner_layer, outer, outer_medium)
+                .unwrap();
+            let mask = b.coverage_mask(0.85).unwrap();
+            b.coverage(outer_layer, mask).unwrap()
+        }
+        RoughDagTopology::LayerOverMix => {
+            let interface = b.rough_interface(eta[0].0, eta[0].1, roughness[0]).unwrap();
+            interfaces = vec![interface.node_id()];
+            let medium = b.medium(absorption[0], thickness[0]).unwrap();
+            let weight = b.scalar(0.4).unwrap();
+            let bottom = b.mix(handles[1], handles[2], weight).unwrap();
+            b.layer(handles[0], bottom, interface, medium).unwrap()
+        }
+    };
+    let program = b.finish(root, Default::default()).unwrap();
+    let mut terminals: Vec<_> = surfaces
+        .iter()
+        .zip(beams)
+        .map(|(surface, beam)| DirectionalOpticalTerminal::new(*surface, *beam).unwrap())
+        .collect();
+    if let Some(world_normal) = tilted {
+        // The surface frame reconstructs world = [stored[1], stored[2], stored[0]].
+        terminals[0].normal = [world_normal[2], world_normal[0], world_normal[1]];
+    }
+    RoughDag {
+        program,
+        interfaces,
+        terminals,
+    }
+}
+
+fn rough_dag_inputs(
+    topology: RoughDagTopology,
+) -> (
+    Vec<GpuSurfaceParameters>,
+    Vec<[f32; 3]>,
+    Vec<[f32; 3]>,
+    Vec<f32>,
+) {
+    match topology {
+        RoughDagTopology::MixedLayers => {
+            let (top_a, bottom_a) = rough_surface_pair(false);
+            let top_b = GpuSurfaceParameters {
+                base_color: [0.12, 0.18, 0.3, 1.0],
+                specular_roughness: 0.35,
+                base_weight: 0.4,
+                ..Default::default()
+            };
+            let bottom_b = GpuSurfaceParameters {
+                base_color: [0.5, 0.3, 0.2, 1.0],
+                base_metalness: 0.8,
+                specular_roughness: 0.5,
+                ..Default::default()
+            };
+            (
+                vec![top_a, bottom_a, top_b, bottom_b],
+                vec![[0.7; 3], [0.0; 3], [0.85, 0.75, 0.6], [0.0; 3]],
+                vec![[0.1, 0.3, 0.7], [0.05, 0.1, 0.2]],
+                vec![0.5, 0.25],
+            )
+        }
+        RoughDagTopology::CoverageStack => {
+            let (top, substrate) = rough_surface_pair(false);
+            let middle = GpuSurfaceParameters {
+                base_color: [0.05, 0.15, 0.25, 1.0],
+                specular_roughness: 0.29,
+                base_weight: 0.12,
+                ..Default::default()
+            };
+            (
+                vec![top, middle, substrate],
+                vec![[0.7; 3], [0.85, 0.75, 0.6], [0.0; 3]],
+                vec![[0.08, 0.12, 0.16], [0.04, 0.06, 0.08]],
+                vec![0.2, 0.1],
+            )
+        }
+        RoughDagTopology::LayerOverMix => {
+            let (top, substrate) = rough_surface_pair(false);
+            let other = GpuSurfaceParameters {
+                base_color: [0.6, 0.2, 0.15, 1.0],
+                base_metalness: 0.6,
+                specular_roughness: 0.55,
+                emission_color: [0.1, 0.2, 0.3, 1.0],
+                emission_luminance: 0.2,
+                ..Default::default()
+            };
+            (
+                vec![top, substrate, other],
+                vec![[0.7; 3], [0.0; 3], [0.6; 3]],
+                vec![[0.06, 0.09, 0.12]],
+                vec![0.18],
+            )
+        }
+    }
 }
 
 #[test]
@@ -2038,4 +2216,294 @@ fn physical_gpu_rough_linear_stack_energy_and_weight_semantics() {
         eprintln!("[rough-energy] tir_closed direct={:?}", &gpu.response[..3]);
     }
     eprintln!("[rough-energy] max_abs={max_abs:.6} max_rel={max_rel:.6}");
+}
+
+#[test]
+fn physical_gpu_nonlinear_rough_dag_static_fallback_matches_cpu() {
+    struct Case {
+        label: &'static str,
+        topology: RoughDagTopology,
+        roughness: &'static [f32],
+        eta: &'static [(f32, f32)],
+        tilted: Option<[f32; 3]>,
+    }
+    let cases = [
+        Case {
+            label: "mix_head_on",
+            topology: RoughDagTopology::MixedLayers,
+            roughness: &[0.45, 0.65],
+            eta: &[(1.0, 1.5), (1.5, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "mix_low_eta",
+            topology: RoughDagTopology::MixedLayers,
+            roughness: &[0.3, 0.5],
+            eta: &[(1.0, 1.05), (1.0, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "mix_tilted_transmit",
+            topology: RoughDagTopology::MixedLayers,
+            roughness: &[0.4, 0.6],
+            eta: &[(1.5, 1.0), (1.5, 1.2)],
+            tilted: Some([0.5, 0.8660254, 0.0]),
+        },
+        Case {
+            label: "mix_tilted_tir",
+            topology: RoughDagTopology::MixedLayers,
+            roughness: &[0.4, 0.6],
+            eta: &[(1.5, 1.0), (1.5, 1.2)],
+            tilted: Some([0.9, 0.4358899, 0.0]),
+        },
+        Case {
+            label: "coverage_head_on",
+            topology: RoughDagTopology::CoverageStack,
+            roughness: &[0.3, 0.7],
+            eta: &[(1.0, 1.5), (1.5, 1.0)],
+            tilted: None,
+        },
+        Case {
+            label: "coverage_high_eta",
+            topology: RoughDagTopology::CoverageStack,
+            roughness: &[0.8, 0.8],
+            eta: &[(1.0, 2.4), (1.5, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "coverage_tilted_transmit",
+            topology: RoughDagTopology::CoverageStack,
+            roughness: &[0.4, 0.6],
+            eta: &[(1.5, 1.0), (1.5, 1.2)],
+            tilted: Some([0.5, 0.8660254, 0.0]),
+        },
+        Case {
+            label: "coverage_tilted_tir",
+            topology: RoughDagTopology::CoverageStack,
+            roughness: &[0.4, 0.6],
+            eta: &[(1.5, 1.0), (1.5, 1.2)],
+            tilted: Some([0.9, 0.4358899, 0.0]),
+        },
+        Case {
+            label: "layer_over_mix_head_on",
+            topology: RoughDagTopology::LayerOverMix,
+            roughness: &[0.5],
+            eta: &[(1.5, 1.0)],
+            tilted: None,
+        },
+        Case {
+            label: "layer_over_mix_low_eta",
+            topology: RoughDagTopology::LayerOverMix,
+            roughness: &[0.05],
+            eta: &[(1.0, 1.05)],
+            tilted: None,
+        },
+        Case {
+            label: "layer_over_mix_tilted_transmit",
+            topology: RoughDagTopology::LayerOverMix,
+            roughness: &[0.4],
+            eta: &[(1.5, 1.0)],
+            tilted: Some([0.5, 0.8660254, 0.0]),
+        },
+        Case {
+            label: "layer_over_mix_tilted_tir",
+            topology: RoughDagTopology::LayerOverMix,
+            roughness: &[0.4],
+            eta: &[(1.5, 1.0)],
+            tilted: Some([0.9, 0.4358899, 0.0]),
+        },
+    ];
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let mut tested = 0usize;
+    for case in &cases {
+        let (surfaces, beams, absorption, thickness) = rough_dag_inputs(case.topology);
+        let stack = build_rough_dag(
+            case.topology,
+            case.roughness,
+            case.eta,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            case.tilted,
+        );
+        assert!(
+            linear_layer_stack(&stack.program).is_none(),
+            "{}: nonlinear rough DAG must use the static fallback path",
+            case.label
+        );
+        let plan = DirectionalTransportPlan::compile(
+            &stack.program,
+            prism_render_material::response_source::MAX_RESPONSE_BODY_BYTES,
+        )
+        .unwrap();
+        assert!(plan.nodes.len() <= MAX_STATIC_EXPANDED_NODES);
+        assert!(plan.scopes.len() <= MAX_EXPANDED_SCOPES);
+        let mut path_branches = vec![1u64; plan.scopes.len()];
+        for (index, scope) in plan.scopes.iter().enumerate().skip(1) {
+            assert!(scope.parent < index);
+            assert!(ROUGH_LOBE_COUNTS.contains(&scope.branch_count));
+            assert!(scope.branch < scope.branch_count);
+            path_branches[index] = path_branches[scope.parent] * scope.branch_count as u64;
+            assert!(path_branches[index] <= MAX_LEAF_BRANCHES);
+        }
+        assert!(path_branches.iter().any(|branches| *branches > 1));
+        assert!(plan.interface_lobes.values().any(|lobes| *lobes > 1));
+        let Some((f, _)) = rough_gpu_fixture(&stack.program, false, &stack.terminals) else {
+            return;
+        };
+        let gpu = rough_gpu_run(&f, None, &stack.program, &stack.terminals, &[], None);
+        let expected = rough_cpu_response(&stack.program, &stack.terminals);
+        compare_rough_output(case.label, &gpu, &expected, &mut max_abs, &mut max_rel);
+        assert!(
+            gpu.response[..16].iter().all(|value| value.is_finite())
+                && gpu.hdr.iter().all(|value| value.is_finite()),
+            "{}: GPU output must stay finite",
+            case.label
+        );
+        assert!(
+            gpu.response[..13].iter().all(|value| *value >= -1.0e-5),
+            "{}: GPU response channels must stay non-negative: {:?}",
+            case.label,
+            &gpu.response[..13]
+        );
+        if case.tilted.is_none() {
+            assert!(
+                expected
+                    .direct
+                    .iter()
+                    .chain(expected.transmission.iter())
+                    .chain(expected.emission.iter())
+                    .any(|value| *value > 1.0e-4),
+                "{}: head-on case must carry a non-zero response",
+                case.label
+            );
+        }
+        tested += 1;
+        eprintln!(
+            "[rough-dag] {} nodes={} scopes={} branches={} max_abs={max_abs:.6} max_rel={max_rel:.6} ok",
+            case.label,
+            plan.nodes.len(),
+            plan.scopes.len(),
+            path_branches.iter().copied().max().unwrap_or(1),
+        );
+    }
+    eprintln!("[rough-dag] tested={tested} max_abs={max_abs:.6} max_rel={max_rel:.6}");
+}
+
+#[test]
+fn physical_gpu_nonlinear_rough_dag_runtime_roughness_updates_match_cpu() {
+    let topology = RoughDagTopology::MixedLayers;
+    let eta = [(1.0, 1.5), (1.5, 1.2)];
+    let (surfaces, beams, absorption, thickness) = rough_dag_inputs(topology);
+    let initial = build_rough_dag(
+        topology,
+        &[0.4, 0.3],
+        &eta,
+        &surfaces,
+        &beams,
+        &absorption,
+        &thickness,
+        None,
+    );
+    assert!(linear_layer_stack(&initial.program).is_none());
+    let Some((f, layout)) = rough_gpu_fixture(&initial.program, true, &initial.terminals) else {
+        return;
+    };
+    let layout = layout.unwrap();
+    for interface in &initial.interfaces {
+        let slot = layout
+            .inputs()
+            .iter()
+            .find(|slot| slot.node == *interface)
+            .unwrap();
+        assert!(slot.rough_capable, "rough interface must expose roughness");
+    }
+    let sequence = [
+        (0.05f32, 0.3f32),
+        (0.5, 0.3),
+        (0.9, 0.3),
+        (0.5, 0.05),
+        (0.5, 0.9),
+        (0.0, 0.0),
+    ];
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let mut previous: Option<[f32; 16]> = None;
+    for (roughness_top, roughness_bottom) in sequence {
+        let overrides = [
+            (
+                initial.interfaces[0],
+                RoughInput::Interface {
+                    eta_a: eta[0].0,
+                    eta_b: eta[0].1,
+                    roughness: roughness_top,
+                },
+            ),
+            (
+                initial.interfaces[1],
+                RoughInput::Interface {
+                    eta_a: eta[1].0,
+                    eta_b: eta[1].1,
+                    roughness: roughness_bottom,
+                },
+            ),
+        ];
+        let gpu = rough_gpu_run(
+            &f,
+            Some(&layout),
+            &initial.program,
+            &initial.terminals,
+            &overrides,
+            None,
+        );
+        // The CPU oracle bakes the same runtime values into static defaults of
+        // an identically shaped graph; node identities must be unchanged.
+        let reference = build_rough_dag(
+            topology,
+            &[roughness_top, roughness_bottom],
+            &eta,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            None,
+        );
+        assert_eq!(reference.program.nodes(), initial.program.nodes());
+        assert_eq!(reference.program.root(), initial.program.root());
+        assert_eq!(reference.interfaces, initial.interfaces);
+        let expected = rough_cpu_response(&reference.program, &reference.terminals);
+        let label = format!("mix runtime r=({roughness_top},{roughness_bottom})");
+        compare_rough_output(&label, &gpu, &expected, &mut max_abs, &mut max_rel);
+        if let Some(previous) = previous {
+            assert!(
+                (0..15).any(|c| (gpu.response[c] - previous[c]).abs() > 1.0e-4),
+                "{label}: changing runtime roughness must change the GPU response"
+            );
+        }
+        previous = Some(gpu.response);
+        eprintln!("[rough-dag-runtime] {label} ok");
+    }
+    // Static defaults are untouched by runtime overrides.
+    assert_eq!(initial.program.interface_roughness(initial.interfaces[0]), 0.4);
+    assert_eq!(initial.program.interface_roughness(initial.interfaces[1]), 0.3);
+    // Out-of-range runtime roughness must be rejected by the GPU validator.
+    let invalid = rough_gpu_run(
+        &f,
+        Some(&layout),
+        &initial.program,
+        &initial.terminals,
+        &[],
+        Some((initial.interfaces[0], 2, 1.5f32.to_bits())),
+    );
+    assert!(
+        invalid.response.iter().all(|value| *value == 0.0),
+        "roughness > 1 must clear the response"
+    );
+    assert_eq!(invalid.hdr, [0.0; 4], "roughness > 1 must clear the HDR");
+    eprintln!(
+        "[rough-dag-runtime] tested={} max_abs={max_abs:.6} max_rel={max_rel:.6}",
+        sequence.len()
+    );
 }

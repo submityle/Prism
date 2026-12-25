@@ -331,3 +331,124 @@ fn nested_interfaces_compose_outgoing_radiance_and_budget_failures_are_explicit(
         mul(mul(first, second), emitter.surface.emissive),
     );
 }
+
+#[test]
+fn nonlinear_rough_static_fallback_cost_is_budgeted_and_deterministic() {
+    use prism_render_material::directional_transport::{
+        linear_layer_stack, MAX_EXPANDED_SCOPES, MAX_LEAF_BRANCHES, MAX_STATIC_EXPANDED_NODES,
+    };
+
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let top_a = b.surface_with_content_hash(schema, 1).unwrap();
+    let bottom_a = b.surface_with_content_hash(schema, 2).unwrap();
+    let top_b = b.surface_with_content_hash(schema, 3).unwrap();
+    let bottom_b = b.surface_with_content_hash(schema, 4).unwrap();
+    let interface_a = b.rough_interface(1.0, 1.5, 0.45).unwrap();
+    let interface_b = b.rough_interface(1.5, 1.0, 0.65).unwrap();
+    let medium_a = b.medium([0.1, 0.2, 0.3], 0.25).unwrap();
+    let medium_b = b.medium([0.05, 0.1, 0.2], 0.15).unwrap();
+    let layer_a = b.layer(top_a, bottom_a, interface_a, medium_a).unwrap();
+    let layer_b = b.layer(top_b, bottom_b, interface_b, medium_b).unwrap();
+    let weight = b.scalar(0.35).unwrap();
+    let root = b.mix(layer_a, layer_b, weight).unwrap();
+    let admitted = b.finish(root, Default::default()).unwrap();
+    assert!(
+        linear_layer_stack(&admitted).is_none(),
+        "mixed rough layers must use the general-DAG static fallback"
+    );
+    let reference_plan = DirectionalTransportPlan::compile(&admitted, 64 * 1024).unwrap();
+    let compiled = CompiledLayeredResponse::compile(admitted.clone()).unwrap();
+    assert_eq!(compiled.program().root(), admitted.root());
+    let cost = compiled.transport_cost();
+    assert_eq!(cost.operations, 7, "four layers/terminals, two layers and one mix");
+    assert!(cost.operations <= admitted.nodes().len());
+    assert_eq!(cost.transport_nodes, reference_plan.nodes.len());
+    assert_eq!(cost.transport_scopes, reference_plan.scopes.len());
+    assert_eq!(
+        cost.terminal_evaluations,
+        reference_plan
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.op, TransportOp::Terminal))
+            .count()
+    );
+    let mut path_branches = vec![1u64; reference_plan.scopes.len()];
+    for (index, scope) in reference_plan.scopes.iter().enumerate().skip(1) {
+        path_branches[index] = path_branches[scope.parent] * scope.branch_count as u64;
+    }
+    assert_eq!(
+        cost.leaf_branches,
+        path_branches.iter().copied().max().unwrap()
+    );
+    assert!(cost.leaf_branches > 1, "rough branches must expand the static path");
+    assert!(cost.transport_nodes <= MAX_STATIC_EXPANDED_NODES);
+    assert!(cost.transport_scopes <= MAX_EXPANDED_SCOPES);
+    assert!(cost.leaf_branches <= MAX_LEAF_BRANCHES);
+    assert!(cost.terminal_evaluations > 0);
+    assert!(cost.terminal_evaluations <= cost.transport_nodes);
+
+    // The structural budget is enforced before evaluation work begins.
+    assert!(matches!(
+        CompiledLayeredResponse::compile_with_transport_budget(admitted.clone(), 0),
+        Err(LayeredEvaluationError::TransportBudgetExceeded)
+    ));
+    let exact = CompiledLayeredResponse::compile_with_transport_budget(
+        admitted.clone(),
+        64 * 1024,
+    )
+    .unwrap();
+    assert_eq!(exact.transport_cost(), cost);
+    let compiled_again = CompiledLayeredResponse::compile(admitted).unwrap();
+    assert_eq!(compiled_again.transport_cost(), cost);
+
+    let provider = Provider {
+        terminals: vec![
+            (1, transparent()),
+            (2, transparent()),
+            (3, transparent()),
+            (4, transparent()),
+        ],
+    };
+    let ctx = context();
+    let budget = ShadingQuality::High.budget();
+    let mut workspace = compiled.workspace();
+    compiled.prepare(&mut workspace, &provider, &ctx).unwrap();
+    let first = compiled
+        .evaluate_direct(&mut workspace, light(), &budget)
+        .unwrap();
+    let second = compiled
+        .evaluate_direct(&mut workspace, light(), &budget)
+        .unwrap();
+    assert_eq!(first, second, "repeated evaluation must be deterministic");
+    for channel in [first.direct, first.transmission, first.emission] {
+        assert!(channel.iter().all(|value| value.is_finite() && *value >= 0.0));
+    }
+    assert!(first.alpha.is_finite() && first.alpha >= 0.0);
+
+    // Deterministic work count is the primary gate; the wall clock only
+    // catches an order-of-magnitude regression and stays deliberately loose.
+    let iterations = 256usize;
+    let started = std::time::Instant::now();
+    for _ in 0..iterations {
+        let output = compiled
+            .evaluate_direct(&mut workspace, light(), &budget)
+            .unwrap();
+        assert_eq!(output, first);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "{iterations} evaluations took {elapsed:?}"
+    );
+    eprintln!(
+        "[layered-dag-cost] operations={} transport_nodes={} transport_scopes={} terminal_evaluations={} leaf_branches={} iterations={iterations} per_eval_nodes={} elapsed_ms={:.3}",
+        cost.operations,
+        cost.transport_nodes,
+        cost.transport_scopes,
+        cost.terminal_evaluations,
+        cost.leaf_branches,
+        iterations * cost.terminal_evaluations,
+        elapsed.as_secs_f64() * 1000.0,
+    );
+}

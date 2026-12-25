@@ -27,6 +27,9 @@
 //! the document and the selection untouched.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+use prism_render_shading::layered::LayeredSurfaceProvider;
 
 use crate::compile_report::{
     CompileBudgetDecision, CompileDecision, CompileFallback, CompileObservation,
@@ -37,11 +40,48 @@ use crate::layer_stack::{
     LayerParameterValue, LayerSpec, LayerStack, LayerStackError, LayerStackPreview,
     LayerStackSourceDiagnostic, LayerStackStrategy, SurfaceIdentity,
 };
+use crate::layer_stack_validation::{
+    validate_layer_stack, LayerStackValidationError, LayerStackValidationOptions,
+    LayerStackValidationReport,
+};
 use crate::session::{AuthoringEditError, AuthoringSession, LayerStackEdit};
 use crate::Document;
 
 /// Version of the headless workbench diagnostic view contract.
 pub const LAYER_STACK_WORKBENCH_VIEW_VERSION: u16 = 1;
+
+/// Why on-demand validation of the current workbench stack was rejected.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayerStackWorkbenchValidationError {
+    /// The current document could not be read as a valid layer stack.
+    Stack(LayerStackError),
+    /// The validation options, reference substrate or reference path were
+    /// rejected before any measurement ran.
+    Validation(LayerStackValidationError),
+}
+
+impl std::fmt::Display for LayerStackWorkbenchValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stack(error) => write!(formatter, "layer stack validation failed: {error}"),
+            Self::Validation(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for LayerStackWorkbenchValidationError {}
+
+impl From<LayerStackError> for LayerStackWorkbenchValidationError {
+    fn from(error: LayerStackError) -> Self {
+        Self::Stack(error)
+    }
+}
+
+impl From<LayerStackValidationError> for LayerStackWorkbenchValidationError {
+    fn from(error: LayerStackValidationError) -> Self {
+        Self::Validation(error)
+    }
+}
 
 /// Transactional, headless layer-stack authoring state and read model.
 ///
@@ -147,6 +187,30 @@ impl LayerStackWorkbench {
         self.saved_revision = self.session.revision();
     }
 
+    /// Exports the full MaterialX document and records the current revision as
+    /// saved/clean.
+    ///
+    /// Export is deterministic and infallible; the returned string is the
+    /// exact document that corresponds to the now-clean revision. The document
+    /// and history are unchanged.
+    #[must_use]
+    pub fn save(&mut self) -> String {
+        let exported = self.session.export();
+        self.mark_clean();
+        exported
+    }
+
+    /// Exports the stack-only XML and records the current revision as
+    /// saved/clean.
+    ///
+    /// When extraction or serialization fails, the error is returned and the
+    /// clean revision is left unchanged, so the workbench stays dirty.
+    pub fn save_xml(&mut self) -> Result<String, LayerStackError> {
+        let xml = self.xml()?;
+        self.mark_clean();
+        Ok(xml)
+    }
+
     /// Current selected layer identity, if any.
     #[must_use]
     pub fn selected_layer(&self) -> Option<&str> {
@@ -176,6 +240,27 @@ impl LayerStackWorkbench {
     pub fn apply_edit(&mut self, edit: LayerStackEdit) -> Result<u64, AuthoringEditError> {
         let revision = self.session.apply_layer_stack(edit)?;
         self.reconcile_selection();
+        Ok(revision)
+    }
+
+    /// Applies a sequence of edits as one atomic transaction and returns the
+    /// final revision.
+    ///
+    /// Every edit is first replayed on a private clone of the workbench. The
+    /// live workbench is replaced only when all edits succeed, so a failure at
+    /// any position leaves the document, revision, undo/redo history and
+    /// selection exactly as they were. An empty sequence succeeds without
+    /// changing anything.
+    pub fn apply_edits(
+        &mut self,
+        edits: impl IntoIterator<Item = LayerStackEdit>,
+    ) -> Result<u64, AuthoringEditError> {
+        let mut trial = self.clone();
+        let mut revision = trial.revision();
+        for edit in edits {
+            revision = trial.apply_edit(edit)?;
+        }
+        *self = trial;
         Ok(revision)
     }
 
@@ -246,6 +331,52 @@ impl LayerStackWorkbench {
         let changed = self.session.redo()?;
         self.reconcile_selection();
         Ok(changed)
+    }
+
+    /// Validates the current stack with explicit sampling and work budgets,
+    /// delegating to [`validate_layer_stack`].
+    ///
+    /// This runs the realtime response and independent reference tracer, so it
+    /// is intended for an explicit user action, never for a render or view
+    /// build pass. The stack, document, revision, history and selection are
+    /// never modified. Invalid inputs or a broken reference path are returned
+    /// as a [`LayerStackWorkbenchValidationError`]; budget exhaustion inside a
+    /// valid call is reported in the returned report as a `Failed` or
+    /// `Incomplete` status (depending on whether a required check failed)
+    /// plus a `time_budget_exhausted`/`budget_exhausted` issue.
+    pub fn validate(
+        &self,
+        profile: &CompileReportProfile,
+        provider: Option<&dyn LayeredSurfaceProvider>,
+        options: &LayerStackValidationOptions,
+    ) -> Result<LayerStackValidationReport, LayerStackWorkbenchValidationError> {
+        let stack = self.session.layer_stack()?;
+        Ok(validate_layer_stack(&stack, profile, provider, options)?)
+    }
+
+    /// Convenience wrapper around [`Self::validate`] using the deterministic
+    /// bounded preset ([`LayerStackValidationOptions::bounded`]).
+    pub fn validate_bounded(
+        &self,
+        profile: &CompileReportProfile,
+        provider: Option<&dyn LayeredSurfaceProvider>,
+    ) -> Result<LayerStackValidationReport, LayerStackWorkbenchValidationError> {
+        self.validate(profile, provider, &LayerStackValidationOptions::bounded())
+    }
+
+    /// Convenience wrapper around [`Self::validate`] using the bounded preset
+    /// with an explicit wall-clock ceiling ([`LayerStackValidationOptions::bounded_within`]).
+    pub fn validate_bounded_within(
+        &self,
+        profile: &CompileReportProfile,
+        provider: Option<&dyn LayeredSurfaceProvider>,
+        time_budget: Duration,
+    ) -> Result<LayerStackValidationReport, LayerStackWorkbenchValidationError> {
+        self.validate(
+            profile,
+            provider,
+            &LayerStackValidationOptions::bounded_within(time_budget),
+        )
     }
 
     /// Runs the production bounded-source preview for the current stack.

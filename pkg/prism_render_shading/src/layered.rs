@@ -188,6 +188,24 @@ enum Op {
     },
 }
 
+/// Deterministic structural cost of one compiled layered response.
+///
+/// Counts are derived from the finite lowering work, never from a clock, so
+/// they can gate offline complexity and budget regressions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LayeredTransportCost {
+    /// Active evaluation operations (terminals, blends, mixes, coverages and layers).
+    pub operations: usize,
+    /// Expanded transport nodes including every rough lobe branch.
+    pub transport_nodes: usize,
+    /// Expanded transport scopes, including one scope per rough branch.
+    pub transport_scopes: usize,
+    /// Terminal evaluations across all expanded transport nodes.
+    pub terminal_evaluations: usize,
+    /// Maximum product of rough branch counts along one optical path.
+    pub leaf_branches: u64,
+}
+
 /// Dense, dependency-first work compiled once per admitted topology. Node ids
 /// are resolved here and do not incur maps, searches or recursion per light.
 #[derive(Clone, Debug)]
@@ -488,6 +506,32 @@ impl CompiledLayeredResponse {
 
     pub fn program(&self) -> &OpticalProgram {
         &self.program
+    }
+
+    /// Structural work counts for this compiled response.
+    pub fn transport_cost(&self) -> LayeredTransportCost {
+        let terminal_evaluations = self
+            .transport
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.op, TransportOp::Terminal))
+            .count();
+        let mut path_branches = Vec::with_capacity(self.transport.scopes.len());
+        for (index, scope) in self.transport.scopes.iter().enumerate() {
+            let branches = if index == 0 {
+                1
+            } else {
+                path_branches[scope.parent] * scope.branch_count as u64
+            };
+            path_branches.push(branches);
+        }
+        LayeredTransportCost {
+            operations: self.ops.len(),
+            transport_nodes: self.transport.nodes.len(),
+            transport_scopes: self.transport.scopes.len(),
+            terminal_evaluations,
+            leaf_branches: path_branches.iter().copied().max().unwrap_or(1),
+        }
     }
 
     pub fn workspace(&self) -> LayeredWorkspace {
