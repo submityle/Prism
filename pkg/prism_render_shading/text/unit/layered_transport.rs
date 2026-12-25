@@ -28,6 +28,60 @@ fn reference(w: [f32; 3], eta: f64, sigma: [f32; 3], depth: f32) -> ([f32; 3], [
     )
 }
 
+// Independent f64 replica of the bounded internal-return factor and its
+// geometric-series gain. The pair of 8-point rules below mirrors the
+// critical-angle split documented on the production helper.
+fn interface_beam_reference(cosine: f64, eta: f64) -> f64 {
+    let c = cosine.min(1.0);
+    let sin2 = (1.0 - c * c) / (eta * eta);
+    if sin2 >= 1.0 {
+        return 0.0;
+    }
+    let ct = (1.0 - sin2).sqrt();
+    let rs = (c - eta * ct) / (c + eta * ct);
+    let rp = (eta * c - ct) / (eta * c + ct);
+    1.0 - 0.5 * (rs * rs + rp * rp)
+}
+fn internal_return_reference(eta: f64, sigma: [f32; 3], depth: f32) -> [f64; 3] {
+    const STEPS: usize = 8;
+    let mut result = [0.0f64; 3];
+    let attenuation = |channel: usize, cosine: f64| -> f64 {
+        let d = f64::from(sigma[channel]) * f64::from(depth);
+        if d <= 0.0 {
+            1.0
+        } else {
+            (-2.0 * d / cosine.max(1.0e-6)).exp()
+        }
+    };
+    if eta > 1.0 {
+        let critical = (1.0 - 1.0 / (eta * eta)).max(0.0).sqrt();
+        let weight = critical * critical / STEPS as f64;
+        for step in 0..STEPS {
+            let v = (step as f64 + 0.5) / STEPS as f64;
+            let cosine = critical * v.sqrt();
+            for channel in 0..3 {
+                result[channel] += weight * attenuation(channel, cosine);
+            }
+        }
+    }
+    let lower = (1.0 - eta * eta).max(0.0);
+    for step in 0..STEPS {
+        let u = lower + (1.0 - lower) * ((step as f64 + 0.5) / STEPS as f64);
+        let cosine = (1.0 - (1.0 - u) / (eta * eta)).max(0.0).sqrt();
+        let reflectance = 1.0 - interface_beam_reference(cosine.max(1.0e-6), 1.0 / eta);
+        let weight = (1.0 - lower) / (STEPS as f64 * eta * eta);
+        for channel in 0..3 {
+            result[channel] += reflectance * weight * attenuation(channel, cosine);
+        }
+    }
+    result.map(|value| value.clamp(0.0, 0.999))
+}
+fn internal_return_gain(albedo: [f32; 3], factor: [f64; 3]) -> [f64; 3] {
+    core::array::from_fn(|channel| {
+        1.0 / (1.0 - f64::from(albedo[channel]) * factor[channel]).max(1.0e-3)
+    })
+}
+
 #[test]
 fn smooth_interface_preserves_snell_and_separate_measures() {
     for eta in [0.85f32, 1.0, 1.5, 2.4] {
@@ -83,7 +137,19 @@ fn substrate_direct_and_emission_use_refracted_frames_and_radiance() {
         frame,
         DirectLightSample { direction: wi, ..l },
     );
-    let expected = mul(mul(exit, entry), baseline.direct);
+    let factor = internal_return_reference(f64::from(eta), sigma, depth);
+    let gain = internal_return_gain(
+        [
+            bottom.surface.base_color[0] * bottom.surface.base_weight,
+            bottom.surface.base_color[1] * bottom.surface.base_weight,
+            bottom.surface.base_color[2] * bottom.surface.base_weight,
+        ],
+        factor,
+    );
+    let single_pass = mul(mul(exit, entry), baseline.direct);
+    let expected = core::array::from_fn(|channel| {
+        (f64::from(single_pass[channel]) * gain[channel]) as f32
+    });
     let mut workspace = program.workspace();
     program.prepare(&mut workspace, &provider, &ctx).unwrap();
     let actual = program
@@ -177,6 +243,8 @@ fn aligned_smooth_substrate_obeys_reciprocity_and_single_pass_furnace_bound() {
         mul_scalar(forward.direct, 1.0 / b.direction[2]),
         mul_scalar(backward.direct, 1.0 / a.frame.view[2]),
     );
+    let factor = internal_return_reference(f64::from(eta), [0.0; 3], 0.0);
+    let gain = internal_return_gain(albedo, factor);
     let mut workspace = program.workspace();
     program
         .prepare(&mut workspace, &provider, &context())
@@ -203,7 +271,7 @@ fn aligned_smooth_substrate_obeys_reciprocity_and_single_pass_furnace_bound() {
         let ti = 1.0 - 0.5 * (rs * rs + rp * rp);
         for c in 0..3 {
             integral[c] += f64::from(output.direct[c]) * 2.0 * core::f64::consts::PI / 512.0;
-            oracle[c] += f64::from(albedo[c] * exit[c]) * ti * ci * 2.0 / 512.0;
+            oracle[c] += f64::from(albedo[c] * exit[c]) * ti * ci * 2.0 / 512.0 * gain[c];
         }
     }
     for c in 0..3 {
@@ -211,7 +279,14 @@ fn aligned_smooth_substrate_obeys_reciprocity_and_single_pass_furnace_bound() {
             (integral[c] - oracle[c]).abs() < 2e-5,
             "{integral:?} vs {oracle:?}"
         );
-        assert!(integral[c] <= f64::from(albedo[c] * exit[c]) + 2e-5);
+        // The bounded series is the analytic sum of every internal return at
+        // this view angle; the numeric quadrature must neither lose nor
+        // duplicate one round trip.
+        assert!(
+            integral[c] <= f64::from(albedo[c] * exit[c]) * gain[c] + 2e-5,
+            "{integral:?} escaped the series bound for channel {c}"
+        );
+        assert!(integral[c] <= 1.0);
     }
 }
 

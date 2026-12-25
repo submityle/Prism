@@ -361,6 +361,7 @@ fn run_directional_layered_response(
                                 Input::Interface {
                                     eta_a: 1.0,
                                     eta_b: 1.5,
+                                                                    roughness: 0.0,
                                 },
                             )
                             .unwrap();
@@ -387,6 +388,7 @@ fn run_directional_layered_response(
                                 Input::Interface {
                                     eta_a: 1.4,
                                     eta_b: 1.1,
+                                                                    roughness: 0.0,
                                 },
                             )
                             .unwrap(),
@@ -416,6 +418,7 @@ fn run_directional_layered_response(
                                 Input::Interface {
                                     eta_a: 1.0,
                                     eta_b: 1.65,
+                                                                    roughness: 0.0,
                                 },
                             )
                             .unwrap(),
@@ -425,6 +428,7 @@ fn run_directional_layered_response(
                                 Input::Interface {
                                     eta_a: 1.15,
                                     eta_b: 1.2,
+                                                                    roughness: 0.0,
                                 },
                             )
                             .unwrap(),
@@ -509,7 +513,7 @@ fn run_directional_layered_response(
                             Input::Coverage(value) => {
                                 prism_render_material::OpticalOp::CoverageConstant { value }
                             }
-                            Input::Interface { eta_a, eta_b } => {
+                            Input::Interface { eta_a, eta_b, .. } => {
                                 prism_render_material::OpticalOp::Interface { eta_a, eta_b }
                             }
                             Input::Medium {
@@ -1034,4 +1038,1004 @@ fn layer_test_normal(n: [f32; 3], t: [f32; 3], texel: [u8; 4]) -> [f32; 3] {
     normalize(core::array::from_fn(|c| {
         t[c] * map[0] + b[c] * map[1] + n[c] * map[2]
     }))
+}
+
+// ---------------------------------------------------------------------------
+// L6: rough-capable linear layer stacks execute runtime nested GGX lobe loops.
+// ---------------------------------------------------------------------------
+
+use prism_render_material::directional_parameters::DirectionalInputValue as RoughInput;
+use prism_render_material::{OpticalNodeId, OpticalProgram};
+
+const ROUGH_STACK_SCHEMA: u64 = 71;
+const ROUGH_LIGHT: [f32; 3] = [4.0, 2.0, 1.0];
+const ROUGH_LIGHT_DIRECTION: [f32; 3] = [0.0, 1.0, 0.0];
+// f32 GPU vs CPU tolerance: response words are compared with the same bound
+// as the existing layered response contract (0.003), HDR RGBA16F with 0.004.
+const ROUGH_RESPONSE_TOLERANCE: f32 = 0.003;
+const ROUGH_HDR_TOLERANCE: f32 = 0.004;
+
+fn rough_surface_pair(white: bool) -> (GpuSurfaceParameters, GpuSurfaceParameters) {
+    if white {
+        let white_surface = GpuSurfaceParameters {
+            base_color: [1.0; 4],
+            base_weight: 1.0,
+            specular_weight: 0.0,
+            specular_roughness: 0.5,
+            ..Default::default()
+        };
+        (white_surface, white_surface)
+    } else {
+        (
+            GpuSurfaceParameters {
+                base_color: [0.32, 0.24, 0.12, 1.0],
+                specular_roughness: 0.45,
+                base_weight: 0.2,
+                ..Default::default()
+            },
+            GpuSurfaceParameters {
+                base_color: [0.17, 0.38, 0.71, 1.0],
+                base_metalness: 1.0,
+                specular_roughness: 0.6,
+                anisotropy: 0.35,
+                emission_color: [0.2, 0.1, 0.3, 1.0],
+                emission_luminance: 0.5,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+struct RoughStack {
+    program: OpticalProgram,
+    interfaces: Vec<OpticalNodeId>,
+    terminals: Vec<DirectionalOpticalTerminal>,
+}
+
+fn build_rough_stack(
+    roughness: &[f32],
+    eta: &[(f32, f32)],
+    smooth: bool,
+    surfaces: &[GpuSurfaceParameters],
+    beams: &[[f32; 3]],
+    absorption: &[[f32; 3]],
+    thickness: &[f32],
+    tilted: Option<[f32; 3]>,
+) -> RoughStack {
+    let layers = roughness.len();
+    assert_eq!(eta.len(), layers);
+    assert_eq!(surfaces.len(), layers + 1);
+    assert_eq!(beams.len(), layers + 1);
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(ROUGH_STACK_SCHEMA);
+    let handles: Vec<_> = (1..=(layers + 1) as u64)
+        .map(|hash| b.surface_with_content_hash(schema, hash).unwrap())
+        .collect();
+    let top = handles[0];
+    let substrate = handles[1];
+    let mids = handles[2..].to_vec();
+    let mut interfaces = vec![None; layers];
+    let mut root = substrate;
+    for k in (0..layers).rev() {
+        let top_node = if k == 0 { top } else { mids[k - 1] };
+        let interface = if smooth {
+            b.interface(eta[k].0, eta[k].1).unwrap()
+        } else {
+            b.rough_interface(eta[k].0, eta[k].1, roughness[k]).unwrap()
+        };
+        interfaces[k] = Some(interface.node_id());
+        let medium = b.medium(absorption[k], thickness[k]).unwrap();
+        root = b.layer(top_node, root, interface, medium).unwrap();
+    }
+    let program = b.finish(root, Default::default()).unwrap();
+    let mut terminals: Vec<_> = surfaces
+        .iter()
+        .zip(beams)
+        .map(|(surface, beam)| DirectionalOpticalTerminal::new(*surface, *beam).unwrap())
+        .collect();
+    if let Some(world_normal) = tilted {
+        // The surface frame reconstructs world = [stored[1], stored[2], stored[0]].
+        terminals[0].normal = [world_normal[2], world_normal[0], world_normal[1]];
+    }
+    RoughStack {
+        program,
+        interfaces: interfaces.into_iter().map(Option::unwrap).collect(),
+        terminals,
+    }
+}
+
+struct RoughGpuOutput {
+    response: [f32; 16],
+    hdr: [f32; 4],
+}
+
+fn rough_gpu_fixture(
+    program: &OpticalProgram,
+    bound: bool,
+    terminals: &[DirectionalOpticalTerminal],
+) -> Option<(Fixture, Option<Arc<DirectionalParameterLayout>>)> {
+    let layout = if bound {
+        Some(Arc::new(
+            DirectionalParameterLayout::compile(program).unwrap(),
+        ))
+    } else {
+        None
+    };
+    let body = if let Some(layout) = &layout {
+        compile_bound_directional_response_body(program, layout).unwrap()
+    } else {
+        let schema = ClosureSchemaId::new(ROUGH_STACK_SCHEMA);
+        let resolver = |s: ClosureSchemaId, h: u64| {
+            if s == schema {
+                terminals.get(h.checked_sub(1)? as usize).copied()
+            } else {
+                None
+            }
+        };
+        compile_directional_optical_response_body(program, &resolver).unwrap()
+    };
+    let mut tables = prism_render_material::MaterialExecutionTables::builtin();
+    tables
+        .register_optical_program_with_sources(program.clone(), body, None)
+        .unwrap();
+    let link = tables.registered_response_wgsl();
+    let f = fixture_with_layer_texture_capacity(Some(&link), Some(&tables), 2048, 2, 1)?;
+    Some((f, layout))
+}
+
+fn rough_slot_terminals(
+    layout: &DirectionalParameterLayout,
+    program: &OpticalProgram,
+    terminals: &[DirectionalOpticalTerminal],
+) -> Vec<DirectionalOpticalTerminal> {
+    layout
+        .slots()
+        .iter()
+        .map(|slot| {
+            let hash = match program
+                .nodes()
+                .iter()
+                .find(|n| n.id == slot.node)
+                .unwrap()
+                .op
+            {
+                prism_render_material::OpticalOp::SurfaceClosure { content_hash, .. } => {
+                    content_hash
+                }
+                _ => unreachable!(),
+            };
+            terminals[hash as usize - 1]
+        })
+        .collect()
+}
+
+fn rough_gpu_run(
+    f: &Fixture,
+    layout: Option<&Arc<DirectionalParameterLayout>>,
+    program: &OpticalProgram,
+    terminals: &[DirectionalOpticalTerminal],
+    overrides: &[(OpticalNodeId, RoughInput)],
+    raw_patch: Option<(OpticalNodeId, usize, u32)>,
+) -> RoughGpuOutput {
+    let queue = f.runtime.queue();
+    let target = f.target;
+    let (mut header, mut heap) = canonical_surface([1.0; 4], 1.0);
+    if let Some(layout) = layout {
+        let slot_terminals = rough_slot_terminals(layout, program, terminals);
+        let mut block = DirectionalParameterBlock::new(layout.clone(), slot_terminals).unwrap();
+        for slot in layout.inputs() {
+            let value = overrides
+                .iter()
+                .find(|(node, _)| *node == slot.node)
+                .map(|(_, value)| *value)
+                .unwrap_or(slot.default);
+            block.set_input(slot.node, value).unwrap();
+        }
+        header.optical_parameter_offset = heap.len() as u32;
+        header.optical_parameter_size = layout.word_count();
+        heap.extend(block.pack_for_owner(
+            header.parameter_offset,
+            header.texture_offset,
+            header.generation,
+            header.revision,
+        ));
+        if let Some((node, word, bits)) = raw_patch {
+            let base = header.optical_parameter_offset as usize;
+            let slot = layout
+                .inputs()
+                .iter()
+                .find(|slot| slot.node == node)
+                .unwrap();
+            heap[base + slot.offset_words as usize + word] = bits;
+        }
+    } else {
+        assert!(raw_patch.is_none(), "raw lane patches require the bound path");
+    }
+    header.execution_plan_index = 0;
+    header.execution_program_index = 0;
+    queue.write_buffer(f.headers, 0, cast_slice(&[header; 4]));
+    queue.write_buffer(f.parameters, 0, cast_slice(&heap));
+    queue.write_buffer(
+        f.execution_plans,
+        0,
+        cast_slice(&[0u32, u32::MAX, 0, 0, 0, 0, 0, 0]),
+    );
+    let write = |texture, bytes: &[u8]| {
+        queue.write_texture(
+            rhi::TextureWrite {
+                texture,
+                mip_level: 0,
+                origin: [0, 0, 0],
+                size: Extent3d::new_2d(1, 1),
+            },
+            bytes,
+            rhi::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes.len() as u32),
+                rows_per_image: Some(1),
+            },
+        )
+    };
+    for t in [
+        target.position_x_texture(),
+        target.position_y_texture(),
+        target.position_z_texture(),
+    ] {
+        write(t, &0.0f32.to_le_bytes());
+    }
+    write(
+        target.normal_texture(),
+        &half_rgba_bytes([0.0, 1.0, 0.0, 1.0]),
+    );
+    write(target.albedo_texture(), &[255; 4]);
+    write(target.surface_id_texture(), &1u32.to_le_bytes());
+    write(
+        target.surface_data_texture(),
+        &half_rgba_bytes([0.0, 0.0, 0.0, 1.0]),
+    );
+    write(
+        target.surface_material_a_texture(),
+        &half_rgba_bytes([1.0, 0.0, 0.0, -1.0]),
+    );
+    write(
+        target.surface_material_b_texture(),
+        &half_rgba_bytes([0.3, 1.0, 0.0, 0.0]),
+    );
+    write(
+        target.surface_material_c_texture(),
+        &0x13008080u32.to_le_bytes(),
+    );
+    let mut encoder = CommandEncoder::new();
+    encoder.push_compute_pass(None, composite_commands(f.pass));
+    queue.submit(&[encoder.finish()]);
+    assert!(queue.wait_idle());
+    let hdr = queue
+        .read_texture_rgba16f(target.texture(), WIDTH, HEIGHT)
+        .unwrap();
+    let words = queue
+        .read_buffer(f.pass.response_output, f.pass.response_output_size_bytes)
+        .unwrap();
+    let words = cast_slice::<u8, f32>(&words);
+    let mut response = [0.0f32; 16];
+    response.copy_from_slice(&words[..16]);
+    RoughGpuOutput {
+        response,
+        hdr: hdr[0],
+    }
+}
+
+struct RoughProvider(Vec<DirectionalOpticalTerminal>);
+
+impl LayeredSurfaceProvider for RoughProvider {
+    fn terminal(
+        &self,
+        _: ClosureSchemaId,
+        h: u64,
+        _: &LayeredShadingContext,
+    ) -> Option<LayeredTerminal> {
+        let mut t = *self.0.get(h.checked_sub(1)? as usize)?;
+        t.normal = [t.normal[1], t.normal[2], t.normal[0]];
+        t.tangent = [t.tangent[1], t.tangent[2], t.tangent[0]];
+        LayeredTerminal::from_sampled_parameters(
+            &t.parameters,
+            t.normal,
+            t.tangent,
+            t.beam_transmittance,
+        )
+        .ok()
+    }
+
+    fn parameter_blend(
+        &self,
+        _: &OpticalProgram,
+        _: OpticalNodeId,
+        _: Option<&DirectionalParameterBlock>,
+        _: &LayeredShadingContext,
+    ) -> Option<LayeredTerminal> {
+        None
+    }
+}
+
+fn rough_cpu_response(
+    program: &OpticalProgram,
+    terminals: &[DirectionalOpticalTerminal],
+) -> prism_render_shading::ResponseOutput {
+    let cpu = CompiledLayeredResponse::compile(program.clone()).unwrap();
+    let mut work = cpu.workspace();
+    let ctx = LayeredShadingContext {
+        frame: ShadingFrame {
+            normal: [0.0, 1.0, 0.0],
+            view: [0.0, 1.0, 0.0],
+            tangent: [0.0, 0.0, 1.0],
+            bitangent: [1.0, 0.0, 0.0],
+        },
+        geometry_normal: [0.0, 1.0, 0.0],
+        position: [0.0; 3],
+        uv: [0.0; 2],
+        uv_footprint: None,
+        uv_footprint_area: None,
+    };
+    cpu.prepare(&mut work, &RoughProvider(terminals.to_vec()), &ctx)
+        .unwrap();
+    cpu.integrate_direct_samples(
+        &mut work,
+        [DirectLightSample {
+            direction: ROUGH_LIGHT_DIRECTION,
+            illuminance: ROUGH_LIGHT,
+            visibility: 1.0,
+        }],
+        1,
+        &ShadingQuality::High.budget(),
+    )
+    .unwrap()
+}
+
+fn compare_rough_output(
+    label: &str,
+    gpu: &RoughGpuOutput,
+    expected: &prism_render_shading::ResponseOutput,
+    max_abs: &mut f32,
+    max_rel: &mut f32,
+) {
+    let groups = [
+        (0usize, expected.direct),
+        (9usize, expected.transmission),
+        (12usize, expected.emission),
+    ];
+    for (offset, values) in groups {
+        for channel in 0..3 {
+            let actual = gpu.response[offset + channel];
+            let target = values[channel];
+            let error = (actual - target).abs();
+            *max_abs = max_abs.max(error);
+            *max_rel = max_rel.max(error / target.abs().max(1.0e-3));
+            assert!(
+                actual.is_finite(),
+                "{label}: response lane {} is not finite",
+                offset + channel
+            );
+            assert!(
+                error < ROUGH_RESPONSE_TOLERANCE,
+                "{label}: response lane {} GPU {actual} CPU {target} abs error {error}",
+                offset + channel
+            );
+        }
+    }
+    let radiance = expected.radiance();
+    for channel in 0..3 {
+        let actual = gpu.hdr[channel];
+        let target = radiance[channel];
+        let error = (actual - target).abs();
+        *max_abs = max_abs.max(error);
+        *max_rel = max_rel.max(error / target.abs().max(1.0e-3));
+        assert!(
+            actual.is_finite(),
+            "{label}: HDR channel {channel} is not finite"
+        );
+        // HDR radiance is attached as rgba16float, so the stored value carries
+        // half-precision rounding (~1e-3 relative) on top of shader arithmetic
+        // differences. The physical reflection lobe raises the peak radiance,
+        // so the absolute floor scales with the target magnitude.
+        let tolerance = ROUGH_HDR_TOLERANCE.max(target.abs() * 1.0e-3);
+        assert!(
+            error < tolerance,
+            "{label}: HDR channel {channel} GPU {actual} CPU {target} abs error {error}"
+        );
+    }
+    assert_eq!(
+        gpu.response[15], 1.0,
+        "{label}: opaque stack must publish alpha 1"
+    );
+    assert!(
+        (gpu.hdr[3] - expected.alpha).abs() < 0.001,
+        "{label}: HDR alpha {} CPU {}",
+        gpu.hdr[3],
+        expected.alpha
+    );
+}
+
+#[test]
+fn physical_gpu_rough_linear_stack_matches_cpu_across_roughness_and_ior() {
+    struct Case {
+        label: &'static str,
+        roughness: &'static [f32],
+        eta: &'static [(f32, f32)],
+        tilted: Option<[f32; 3]>,
+    }
+    let cases = [
+        Case {
+            label: "2l_r0_eta1.2",
+            roughness: &[0.0, 0.0],
+            eta: &[(1.0, 1.2), (1.5, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "2l_r0_eta1.0",
+            roughness: &[0.0, 0.0],
+            eta: &[(1.5, 1.2), (1.0, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "2l_r0.1_0.3",
+            roughness: &[0.1, 0.3],
+            eta: &[(1.0, 1.2), (1.5, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "2l_r0.4_0.2",
+            roughness: &[0.4, 0.2],
+            eta: &[(1.0, 1.5), (1.5, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "2l_r0.8_0.8",
+            roughness: &[0.8, 0.8],
+            eta: &[(1.0, 1.5), (1.5, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "2l_low_eta",
+            roughness: &[0.4, 0.6],
+            eta: &[(1.0, 1.05), (1.5, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "2l_high_eta",
+            roughness: &[0.4, 0.6],
+            eta: &[(1.0, 2.4), (1.5, 1.2)],
+            tilted: None,
+        },
+        Case {
+            label: "2l_tilted_transmit",
+            roughness: &[0.4, 0.6],
+            eta: &[(1.5, 1.0), (1.5, 1.2)],
+            tilted: Some([0.5, 0.8660254, 0.0]),
+        },
+        Case {
+            label: "2l_tilted_tir",
+            roughness: &[0.4, 0.6],
+            eta: &[(1.5, 1.0), (1.5, 1.2)],
+            tilted: Some([0.9, 0.4358899, 0.0]),
+        },
+        Case {
+            label: "2l_grazing_facing",
+            roughness: &[0.4, 0.6],
+            eta: &[(1.5, 1.0), (1.5, 1.2)],
+            tilted: Some([0.999999, 0.0014, 0.0]),
+        },
+        Case {
+            label: "3l_r0.2_0.5_0.8",
+            roughness: &[0.2, 0.5, 0.8],
+            eta: &[(1.0, 1.2), (1.5, 1.2), (1.0, 1.4)],
+            tilted: None,
+        },
+    ];
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let mut tested = 0usize;
+    for case in &cases {
+        let layers = case.roughness.len();
+        let (top_surface, bottom_surface) = rough_surface_pair(false);
+        let mut surfaces = vec![top_surface, bottom_surface];
+        for _ in 0..layers.saturating_sub(1) {
+            surfaces.push(GpuSurfaceParameters {
+                base_color: [0.05, 0.15, 0.25, 1.0],
+                specular_roughness: 0.29,
+                base_weight: 0.12,
+                ..Default::default()
+            });
+        }
+        let mut beams = vec![[0.85, 0.75, 0.6]; layers + 1];
+        beams[0] = [0.7; 3];
+        beams[1] = [0.0; 3];
+        let absorption = vec![[0.1, 0.3, 0.7]; layers];
+        let thickness = vec![0.5; layers];
+        let stack = build_rough_stack(
+            case.roughness,
+            case.eta,
+            false,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            case.tilted,
+        );
+        let Some((f, _)) = rough_gpu_fixture(&stack.program, false, &stack.terminals) else {
+            return;
+        };
+        let gpu = rough_gpu_run(&f, None, &stack.program, &stack.terminals, &[], None);
+        let expected = rough_cpu_response(&stack.program, &stack.terminals);
+        compare_rough_output(case.label, &gpu, &expected, &mut max_abs, &mut max_rel);
+        if case.roughness.iter().all(|roughness| *roughness == 0.0) {
+            // r=0 on the rough-capable path must match an equivalent smooth stack.
+            let smooth = build_rough_stack(
+                case.roughness,
+                case.eta,
+                true,
+                &surfaces,
+                &beams,
+                &absorption,
+                &thickness,
+                case.tilted,
+            );
+            let smooth_expected = rough_cpu_response(&smooth.program, &smooth.terminals);
+            compare_rough_output(
+                &format!("{}_vs_smooth", case.label),
+                &gpu,
+                &smooth_expected,
+                &mut max_abs,
+                &mut max_rel,
+            );
+        }
+        tested += 1;
+        eprintln!("[rough-static] {} ok", case.label);
+    }
+    eprintln!("[rough-static] tested={tested} max_abs={max_abs:.6} max_rel={max_rel:.6}");
+}
+
+#[test]
+fn physical_gpu_rough_roughness_updates_at_runtime_without_rebuilding_the_pipeline() {
+    let eta = [(1.0, 1.5), (1.5, 1.2)];
+    let (top_surface, bottom_surface) = rough_surface_pair(false);
+    let mid_surface = GpuSurfaceParameters {
+        base_color: [0.05, 0.15, 0.25, 1.0],
+        specular_roughness: 0.29,
+        base_weight: 0.12,
+        ..Default::default()
+    };
+    let surfaces = vec![top_surface, bottom_surface, mid_surface];
+    let beams = [[0.7; 3], [0.0; 3], [0.85, 0.75, 0.6]];
+    let absorption = [[0.1, 0.3, 0.7], [0.05, 0.1, 0.2]];
+    let thickness = [0.5, 0.25];
+    let initial = build_rough_stack(
+        &[0.4, 0.3],
+        &eta,
+        false,
+        &surfaces,
+        &beams,
+        &absorption,
+        &thickness,
+        None,
+    );
+    let Some((f, layout)) = rough_gpu_fixture(&initial.program, true, &initial.terminals) else {
+        return;
+    };
+    let layout = layout.unwrap();
+    for interface in &initial.interfaces {
+        let slot = layout
+            .inputs()
+            .iter()
+            .find(|slot| slot.node == *interface)
+            .unwrap();
+        assert!(slot.rough_capable, "rough interface must expose roughness");
+    }
+    // One compiled pipeline consumes a sequence of runtime lane-2 roughness
+    // overrides; only the parameter heap is rewritten between runs.
+    let sequence = [
+        (0.05f32, 0.3f32),
+        (0.5, 0.3),
+        (0.9, 0.3),
+        (0.5, 0.05),
+        (0.5, 0.9),
+        (0.0, 0.0),
+    ];
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let mut previous: Option<[f32; 16]> = None;
+    for (roughness_top, roughness_bottom) in sequence {
+        let overrides = [
+            (
+                initial.interfaces[0],
+                RoughInput::Interface {
+                    eta_a: eta[0].0,
+                    eta_b: eta[0].1,
+                    roughness: roughness_top,
+                },
+            ),
+            (
+                initial.interfaces[1],
+                RoughInput::Interface {
+                    eta_a: eta[1].0,
+                    eta_b: eta[1].1,
+                    roughness: roughness_bottom,
+                },
+            ),
+        ];
+        let gpu = rough_gpu_run(
+            &f,
+            Some(&layout),
+            &initial.program,
+            &initial.terminals,
+            &overrides,
+            None,
+        );
+        // The CPU oracle bakes the same runtime values into static defaults of
+        // an identically shaped graph; node identities must be unchanged.
+        let reference = build_rough_stack(
+            &[roughness_top, roughness_bottom],
+            &eta,
+            false,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            None,
+        );
+        assert_eq!(reference.program.nodes(), initial.program.nodes());
+        assert_eq!(reference.program.root(), initial.program.root());
+        let expected = rough_cpu_response(&reference.program, &reference.terminals);
+        let label = format!("runtime r=({roughness_top},{roughness_bottom})");
+        compare_rough_output(&label, &gpu, &expected, &mut max_abs, &mut max_rel);
+        if let Some(previous) = previous {
+            assert!(
+                (0..15).any(|c| (gpu.response[c] - previous[c]).abs() > 1.0e-3),
+                "{label}: changing runtime roughness must change the GPU response"
+            );
+        }
+        previous = Some(gpu.response);
+        eprintln!("[rough-runtime] {label} ok");
+    }
+    // Static defaults are untouched by runtime overrides.
+    assert_eq!(initial.program.interface_roughness(initial.interfaces[0]), 0.4);
+    assert_eq!(initial.program.interface_roughness(initial.interfaces[1]), 0.3);
+    // Out-of-range runtime roughness must be rejected by the GPU validator.
+    let invalid = rough_gpu_run(
+        &f,
+        Some(&layout),
+        &initial.program,
+        &initial.terminals,
+        &[],
+        Some((initial.interfaces[0], 2, 1.5f32.to_bits())),
+    );
+    assert!(
+        invalid.response.iter().all(|value| *value == 0.0),
+        "roughness > 1 must clear the response"
+    );
+    assert_eq!(invalid.hdr, [0.0; 4], "roughness > 1 must clear the HDR");
+    // Smooth interfaces still reject lane 2: the layout exposes no roughness
+    // and the GPU validator clears a nonzero lane-2 word.
+    let smooth = build_rough_stack(
+        &[0.0, 0.0],
+        &eta,
+        true,
+        &surfaces,
+        &beams,
+        &absorption,
+        &thickness,
+        None,
+    );
+    let Some((smooth_f, smooth_layout)) = rough_gpu_fixture(&smooth.program, true, &smooth.terminals)
+    else {
+        return;
+    };
+    let smooth_layout = smooth_layout.unwrap();
+    for interface in &smooth.interfaces {
+        let slot = smooth_layout
+            .inputs()
+            .iter()
+            .find(|slot| slot.node == *interface)
+            .unwrap();
+        assert!(!slot.rough_capable, "smooth interface must not expose roughness");
+    }
+    let mut smooth_block = DirectionalParameterBlock::new(
+        smooth_layout.clone(),
+        rough_slot_terminals(&smooth_layout, &smooth.program, &smooth.terminals),
+    )
+    .unwrap();
+    assert!(
+        smooth_block
+            .set_input(
+                smooth.interfaces[0],
+                RoughInput::Interface {
+                    eta_a: eta[0].0,
+                    eta_b: eta[0].1,
+                    roughness: 0.5,
+                },
+            )
+            .is_err(),
+        "smooth interface must reject runtime roughness"
+    );
+    let rejected = rough_gpu_run(
+        &smooth_f,
+        Some(&smooth_layout),
+        &smooth.program,
+        &smooth.terminals,
+        &[],
+        Some((smooth.interfaces[0], 2, 0.5f32.to_bits())),
+    );
+    assert!(
+        rejected.response.iter().all(|value| *value == 0.0),
+        "smooth interface must reject lane-2 roughness bits on GPU"
+    );
+    assert_eq!(rejected.hdr, [0.0; 4], "smooth lane-2 rejection must clear HDR");
+    eprintln!(
+        "[rough-runtime] tested={} max_abs={max_abs:.6} max_rel={max_rel:.6}",
+        sequence.len()
+    );
+}
+
+#[test]
+fn physical_gpu_rough_linear_stack_energy_and_weight_semantics() {
+    let pi = core::f32::consts::PI;
+    let expected_lambert = [
+        ROUGH_LIGHT[0] / pi,
+        ROUGH_LIGHT[1] / pi,
+        ROUGH_LIGHT[2] / pi,
+    ];
+    // `specular_roughness = 0` removes the residual Kulla-Conty multiscatter
+    // floor that `f_avg(f0)` leaves even at `specular_weight = 0` (its
+    // hemispherical average floors at 1/21): at roughness 0 the baked GGX
+    // albedo saturates at 1, so the floor drops from ~2e-4 to ~2e-7. That
+    // isolates the diffuse/interface energy this test is about.
+    let black = GpuSurfaceParameters {
+        base_color: [0.0, 0.0, 0.0, 1.0],
+        base_weight: 1.0,
+        specular_weight: 0.0,
+        specular_roughness: 0.0,
+        ..Default::default()
+    };
+    let white = GpuSurfaceParameters {
+        base_color: [1.0; 4],
+        base_weight: 1.0,
+        specular_weight: 0.0,
+        specular_roughness: 0.0,
+        ..Default::default()
+    };
+    // Same materials at the default specular roughness, used to show what the
+    // residual closed-interface direct actually is.
+    let black_floor = GpuSurfaceParameters {
+        specular_roughness: 0.5,
+        ..black
+    };
+    let white_floor = GpuSurfaceParameters {
+        specular_roughness: 0.5,
+        ..white
+    };
+    let beams = [[1.0f32; 3], [0.0; 3], [1.0; 3]];
+    let absorption = [[0.0f32; 3]; 2];
+    let thickness = [0.0f32; 2];
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    // (a) Black top, white Lambertian substrate, lossless eta=1: the eight
+    // equal lobe weights must sum to one on the round trip and the light entry
+    // must not be weighted, so the stack returns exactly L/pi.
+    {
+        let surfaces = [black, white, black];
+        let stack = build_rough_stack(
+            &[0.4, 0.6],
+            &[(1.0, 1.0), (1.0, 1.0)],
+            false,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            None,
+        );
+        let Some((f, _)) = rough_gpu_fixture(&stack.program, false, &stack.terminals) else {
+            return;
+        };
+        let gpu = rough_gpu_run(&f, None, &stack.program, &stack.terminals, &[], None);
+        let expected = rough_cpu_response(&stack.program, &stack.terminals);
+        compare_rough_output("energy_lossless", &gpu, &expected, &mut max_abs, &mut max_rel);
+        for channel in 0..3 {
+            let tolerance = expected_lambert[channel] * 1.0e-3;
+            assert!(
+                (gpu.response[channel] - expected_lambert[channel]).abs() < tolerance,
+                "lossless white substrate channel {channel}: GPU {} expected {} (tolerance {tolerance})",
+                gpu.response[channel],
+                expected_lambert[channel]
+            );
+            assert!(
+                gpu.response[9 + channel].abs() < 1.0e-5,
+                "opaque stack must not transmit"
+            );
+            assert!(
+                gpu.response[12 + channel].abs() < 1.0e-5,
+                "emission-free stack must not emit"
+            );
+        }
+        eprintln!(
+            "[rough-energy] lossless direct={:?} expected={expected_lambert:?}",
+            &gpu.response[..3]
+        );
+    }
+    // (b) White Lambertian top, black substrate, rough interfaces, eta=1.5:
+    // the top terminal's own lobe is unweighted by the lobe count and must
+    // keep returning L/pi. The rough interfaces now additionally contribute
+    // their bounded continuous Fresnel reflection lobe (F0 = 4% at 1.5) once
+    // per interface, so the total direct is L/pi plus that reflection; GPU
+    // and CPU must agree on both parts.
+    {
+        let surfaces = [white, black, black];
+        let stack = build_rough_stack(
+            &[0.8, 0.8],
+            &[(1.0, 1.5), (1.5, 1.2)],
+            false,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            None,
+        );
+        let Some((f, _)) = rough_gpu_fixture(&stack.program, false, &stack.terminals) else {
+            return;
+        };
+        let gpu = rough_gpu_run(&f, None, &stack.program, &stack.terminals, &[], None);
+        let expected = rough_cpu_response(&stack.program, &stack.terminals);
+        compare_rough_output("energy_top_only", &gpu, &expected, &mut max_abs, &mut max_rel);
+        for channel in 0..3 {
+            let tolerance = expected_lambert[channel] * 1.0e-3;
+            // The top Lambertian lobe itself must not be scaled by the branch
+            // weight: the response can only be larger by the interface
+            // reflection lobe (at most a few percent at eta = 1.5, r = 0.8).
+            assert!(
+                gpu.response[channel] >= expected_lambert[channel] - tolerance,
+                "top Lambertian channel {channel}: GPU {} lost the top lobe (expected at least {})",
+                gpu.response[channel],
+                expected_lambert[channel]
+            );
+            assert!(
+                gpu.response[channel] <= expected_lambert[channel] * 1.05 + tolerance,
+                "top Lambertian channel {channel}: GPU {} exceeded the top lobe plus bounded interface reflection ({})",
+                gpu.response[channel],
+                expected_lambert[channel]
+            );
+            assert!(
+                gpu.response[9 + channel].abs() < 1.0e-5,
+                "black substrate must not transmit"
+            );
+            assert!(
+                gpu.response[12 + channel].abs() < 1.0e-5,
+                "emission-free stack must not emit"
+            );
+        }
+        eprintln!("[rough-energy] top_only direct={:?}", &gpu.response[..3]);
+    }
+    // (c) Black top, white substrate, eta 1.5 -> 1.0 with a macro normal above
+    // the critical angle: TIR closes the interface and no direct light reaches
+    // the substrate. The residual direct at the default specular roughness is
+    // the top terminal's own Kulla-Conty multiscatter floor (`f_avg(f0)` floors
+    // at 1/21 even at `f0 = 0`), not rough-lobe leakage: a one-layer top-only
+    // stack and the smooth interface (which never perturbs the normal) must
+    // return exactly the same direct, and transmission/emission stay zero.
+    {
+        let surfaces = [black_floor, white_floor, black_floor];
+        let tilted = Some([0.9, 0.4358899, 0.0]);
+        let stack = build_rough_stack(
+            &[0.0, 0.0],
+            &[(1.5, 1.0), (1.5, 1.2)],
+            false,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            tilted,
+        );
+        let Some((f, _)) = rough_gpu_fixture(&stack.program, false, &stack.terminals) else {
+            return;
+        };
+        let gpu = rough_gpu_run(&f, None, &stack.program, &stack.terminals, &[], None);
+        let expected = rough_cpu_response(&stack.program, &stack.terminals);
+        compare_rough_output("energy_tir", &gpu, &expected, &mut max_abs, &mut max_rel);
+        let top_only = build_rough_stack(
+            &[0.0],
+            &[(1.5, 1.0)],
+            false,
+            &[black_floor, black_floor],
+            &beams[..2],
+            &absorption[..1],
+            &thickness[..1],
+            tilted,
+        );
+        let top_only_expected = rough_cpu_response(&top_only.program, &top_only.terminals);
+        let smooth = build_rough_stack(
+            &[0.0, 0.0],
+            &[(1.5, 1.0), (1.5, 1.2)],
+            true,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            tilted,
+        );
+        let smooth_expected = rough_cpu_response(&smooth.program, &smooth.terminals);
+        for channel in 0..3 {
+            assert!(
+                (gpu.response[channel] - expected.direct[channel]).abs() < 1.0e-5,
+                "TIR GPU/CPU must agree within f32 error: GPU {:?} CPU {:?}",
+                &gpu.response[..3],
+                expected.direct
+            );
+            assert!(
+                (expected.direct[channel] - top_only_expected.direct[channel]).abs() < 1.0e-5,
+                "closed interface must only return the top terminal's own direct: stack {:?} top-only {:?}",
+                expected.direct,
+                top_only_expected.direct
+            );
+            assert!(
+                (expected.direct[channel] - smooth_expected.direct[channel]).abs() < 1.0e-5,
+                "rough r=0 and smooth TIR must agree (no rough-lobe leakage): rough {:?} smooth {:?}",
+                expected.direct,
+                smooth_expected.direct
+            );
+            assert!(
+                gpu.response[channel].abs() < 1.0e-3,
+                "TIR direct must stay at the top terminal's multiscatter floor: {:?}",
+                &gpu.response[..3]
+            );
+            assert!(
+                gpu.response[9 + channel].abs() < 1.0e-5,
+                "TIR must not transmit"
+            );
+            assert!(
+                gpu.response[12 + channel].abs() < 1.0e-5,
+                "TIR must not emit"
+            );
+        }
+        eprintln!(
+            "[rough-energy] tir gpu_direct={:?} cpu_direct={:?} top_only={:?} smooth={:?} cpu_tr={:?} cpu_em={:?}",
+            &gpu.response[..3],
+            expected.direct,
+            top_only_expected.direct,
+            smooth_expected.direct,
+            expected.transmission,
+            expected.emission
+        );
+    }
+    // (c2) Same TIR geometry with the specular multiscatter floor removed
+    // (`specular_roughness = 0`): the closed interface then returns ~2e-7, so
+    // the strict closure bound applies to both GPU and CPU.
+    {
+        let surfaces = [black, white, black];
+        let tilted = Some([0.9, 0.4358899, 0.0]);
+        let stack = build_rough_stack(
+            &[0.0, 0.0],
+            &[(1.5, 1.0), (1.5, 1.2)],
+            false,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+            tilted,
+        );
+        let Some((f, _)) = rough_gpu_fixture(&stack.program, false, &stack.terminals) else {
+            return;
+        };
+        let gpu = rough_gpu_run(&f, None, &stack.program, &stack.terminals, &[], None);
+        let expected = rough_cpu_response(&stack.program, &stack.terminals);
+        compare_rough_output("energy_tir_closed", &gpu, &expected, &mut max_abs, &mut max_rel);
+        assert!(
+            gpu.response[..3].iter().all(|value| value.abs() < 1.0e-5),
+            "TIR must close the interface once the specular floor is removed: GPU {:?} CPU {:?}",
+            &gpu.response[..3],
+            expected.direct
+        );
+        assert!(
+            expected.direct.iter().all(|value| value.abs() < 1.0e-5),
+            "CPU TIR must also close: {:?}",
+            expected.direct
+        );
+        eprintln!("[rough-energy] tir_closed direct={:?}", &gpu.response[..3]);
+    }
+    eprintln!("[rough-energy] max_abs={max_abs:.6} max_rel={max_rel:.6}");
 }

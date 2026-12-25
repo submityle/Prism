@@ -46,6 +46,14 @@ fn layered_store() -> MaterialInstanceStore {
 }
 
 fn controlled_descriptor() -> MaterialDefinitionDescriptor {
+    controlled_descriptor_with_roughness(None)
+}
+
+fn rough_controlled_descriptor() -> MaterialDefinitionDescriptor {
+    controlled_descriptor_with_roughness(Some(0.3))
+}
+
+fn controlled_descriptor_with_roughness(roughness: Option<f32>) -> MaterialDefinitionDescriptor {
     let mut d = layered_descriptor();
     let mut b = crate::OpticalGraphBuilder::new();
     let a = b
@@ -54,7 +62,10 @@ fn controlled_descriptor() -> MaterialDefinitionDescriptor {
     let z = b
         .surface_with_content_hash(ClosureSchemaId::new(7), 2)
         .unwrap();
-    let interface = b.interface(1.0, 1.5).unwrap();
+    let interface = match roughness {
+        Some(roughness) => b.rough_interface(1.0, 1.5, roughness).unwrap(),
+        None => b.interface(1.0, 1.5).unwrap(),
+    };
     let medium = b.medium([0.1; 3], 0.5).unwrap();
     let layer = b.layer(a, z, interface, medium).unwrap();
     let weight = b.scalar(0.25).unwrap();
@@ -63,7 +74,7 @@ fn controlled_descriptor() -> MaterialDefinitionDescriptor {
     let root = b.coverage(mix, mask).unwrap();
     let program = b.finish(root, Default::default()).unwrap();
     d.graph.optical_graph =
-        Some(OpticalGraph::new(program.nodes().to_vec(), program.root()).unwrap());
+        Some(OpticalGraph::from_program(&program).unwrap());
     d.template.optical_program = d.graph.normalize().unwrap().optical_program;
     let layout = Arc::new(
         DirectionalParameterLayout::compile(d.template.optical_program.as_ref().unwrap()).unwrap(),
@@ -136,7 +147,8 @@ fn optical_source_overrides_publish_together_without_changing_the_program() {
     let values = after.record().optical_parameters.as_ref().unwrap().inputs();
     assert!(values.contains(&Input::Interface {
         eta_a: f32::MIN_POSITIVE,
-        eta_b: f32::MIN_POSITIVE
+        eta_b: f32::MIN_POSITIVE,
+        roughness: 0.0
     }));
     assert!(values.contains(&Input::Medium {
         absorption: [0.3, 0.4, 0.5],
@@ -470,4 +482,143 @@ fn invalid_layer_frames_are_isolated_and_reset_uses_definition_default() {
             .specular_roughness,
         0.3
     );
+}
+
+#[test]
+fn rough_capable_interface_publishes_writable_roughness_and_smooth_rejects_it() {
+    use crate::directional_parameters::DirectionalInputValue as Input;
+    let descriptor = rough_controlled_descriptor();
+    let inputs = descriptor
+        .template
+        .optical_parameters
+        .as_ref()
+        .unwrap()
+        .layout()
+        .inputs()
+        .to_vec();
+    let (index, slot) = inputs
+        .iter()
+        .enumerate()
+        .find(|(_, slot)| matches!(slot.default, Input::Interface { .. }))
+        .unwrap();
+    assert!(slot.rough_capable);
+    assert_eq!(
+        slot.default,
+        Input::Interface {
+            eta_a: 1.0,
+            eta_b: 1.5,
+            roughness: 0.3,
+        }
+    );
+    let prefix = alloc::format!("optical:{}:", slot.node.get());
+    let field = descriptor
+        .override_schema
+        .field(&(prefix.clone() + "roughness"))
+        .expect("roughness override field");
+    assert_eq!(field.target, OverrideTarget::OpticalInput(index, 2));
+    assert_eq!(field.metadata.value_type, InstanceValueType::Scalar);
+    assert_eq!(field.metadata.unit, InstanceUnit::Unitless);
+    assert_eq!(
+        field.metadata.range,
+        Some(InstanceValueRange {
+            min: 0.0,
+            max: 1.0
+        })
+    );
+    assert!(field.metadata.dynamic);
+    assert!(!field.metadata.affects_permutation);
+    assert_eq!(
+        field.metadata.invalidation,
+        InstanceInvalidation::PARAMETERS
+            .union(InstanceInvalidation::SHADING_CACHE)
+            .union(InstanceInvalidation::TEMPORAL_HISTORY)
+    );
+    assert_eq!(field.default, InstanceOverrideValue::Scalar(0.3));
+
+    let mut store = MaterialInstanceStore::new(context()).unwrap();
+    store
+        .publish_definition(MaterialDefinition::new(descriptor).unwrap())
+        .unwrap();
+    let batch = store
+        .prepare(
+            &[request(1, 1, vec![scalar(&(prefix.clone() + "roughness"), 0.8)])],
+            &Resolver::default(),
+        )
+        .unwrap();
+    assert!(batch.rejected().is_empty(), "{:?}", batch.rejected());
+    let published = store.commit(batch).unwrap().published[0].clone();
+    assert!(published
+        .record()
+        .optical_parameters
+        .as_ref()
+        .unwrap()
+        .inputs()
+        .contains(&Input::Interface {
+            eta_a: 1.0,
+            eta_b: 1.5,
+            roughness: 0.8,
+        }));
+
+    // Out-of-range roughness rejects the whole instance edit atomically.
+    let rejected = store
+        .prepare(
+            &[request(1, 2, vec![scalar(&(prefix.clone() + "roughness"), 1.5)])],
+            &Resolver::default(),
+        )
+        .unwrap();
+    assert_eq!(rejected.accepted().len(), 0);
+    assert_eq!(rejected.rejected().len(), 1);
+
+    // A smooth interface does not publish a roughness override at all.
+    let smooth = controlled_descriptor();
+    let smooth_inputs = smooth
+        .template
+        .optical_parameters
+        .as_ref()
+        .unwrap()
+        .layout()
+        .inputs()
+        .to_vec();
+    let smooth_interface = smooth_inputs
+        .iter()
+        .find(|slot| matches!(slot.default, Input::Interface { .. }))
+        .unwrap();
+    assert!(!smooth_interface.rough_capable);
+    let smooth_prefix = alloc::format!("optical:{}:", smooth_interface.node.get());
+    assert!(smooth
+        .override_schema
+        .field(&(smooth_prefix.clone() + "eta_a"))
+        .is_some());
+    assert!(smooth
+        .override_schema
+        .field(&(smooth_prefix.clone() + "roughness"))
+        .is_none());
+    let mut smooth_store = MaterialInstanceStore::new(context()).unwrap();
+    smooth_store
+        .publish_definition(MaterialDefinition::new(smooth).unwrap())
+        .unwrap();
+    let rejected = smooth_store
+        .prepare(
+            &[request(1, 1, vec![scalar(&(smooth_prefix + "roughness"), 0.4)])],
+            &Resolver::default(),
+        )
+        .unwrap();
+    assert_eq!(rejected.accepted().len(), 0);
+    assert_eq!(rejected.rejected().len(), 1);
+
+    // A rough-capable interface also accepts lane 0/1 eta edits as before.
+    let batch = store
+        .prepare(
+            &[request(
+                1,
+                3,
+                vec![
+                    scalar(&(prefix.clone() + "eta_a"), 1.2),
+                    scalar(&(prefix + "eta_b"), 1.8),
+                ],
+            )],
+            &Resolver::default(),
+        )
+        .unwrap();
+    assert!(batch.rejected().is_empty(), "{:?}", batch.rejected());
 }

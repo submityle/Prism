@@ -82,6 +82,16 @@ fn layer(absorption: [f32; 3], thickness: f32, ior: f32) -> CompiledLayeredRespo
     let root = b.layer(top, bottom, interface, medium).unwrap();
     CompiledLayeredResponse::compile(b.finish(root, Default::default()).unwrap()).unwrap()
 }
+fn rough_layer(roughness: f32) -> CompiledLayeredResponse {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let top = b.surface_with_content_hash(schema, 1).unwrap();
+    let bottom = b.surface_with_content_hash(schema, 2).unwrap();
+    let interface = b.rough_interface(1.0, 1.4, roughness).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let root = b.layer(top, bottom, interface, medium).unwrap();
+    CompiledLayeredResponse::compile(b.finish(root, Default::default()).unwrap()).unwrap()
+}
 fn provider(top: LayeredTerminal, bottom: LayeredTerminal) -> Provider {
     Provider {
         terminals: vec![(1, top), (2, bottom)],
@@ -182,6 +192,7 @@ fn set_inputs(
         DirectionalInputValue::Interface {
             eta_a: values.eta_a,
             eta_b: values.eta_b,
+            roughness: 0.0,
         },
         DirectionalInputValue::Medium {
             absorption: values.absorption,
@@ -625,6 +636,61 @@ fn neutral_top_keeps_the_full_openpbr_bottom_and_its_own_frame() {
 }
 
 #[test]
+fn rough_interface_lobe_branches_evaluate_finitely_and_differ_from_smooth() {
+    let surface = SurfaceSample {
+        base_color: [0.8; 3],
+        base_weight: 1.0,
+        ..Default::default()
+    };
+    let bottom = terminal(surface, [1.0; 3]);
+    let program = rough_layer(0.45);
+    let actual = eval(&program, &provider(clear(), bottom), &context(), light());
+    for channel in 0..3 {
+        assert!(actual.direct[channel].is_finite());
+        assert!(actual.transmission[channel].is_finite());
+        assert!(actual.direct[channel] >= 0.0);
+        assert!(actual.transmission[channel] >= 0.0);
+    }
+    assert!(actual.alpha.is_finite());
+    let smooth = rough_layer(0.0);
+    let smooth_actual = eval(&smooth, &provider(clear(), bottom), &context(), light());
+    assert!(
+        (actual.direct[0] - smooth_actual.direct[0]).abs() > 1.0e-4,
+        "rough Fresnel branches should change layered response: {:?} vs {:?}",
+        actual,
+        smooth_actual
+    );
+}
+
+#[test]
+fn rough_capable_interface_with_zero_roughness_matches_smooth_program() {
+    let surface = SurfaceSample {
+        base_color: [0.8, 0.3, 0.2],
+        base_weight: 1.0,
+        ..Default::default()
+    };
+    let bottom = terminal(surface, [1.0; 3]);
+    let smooth = layer([0.0; 3], 0.0, 1.4);
+    let rough_zero = rough_layer(0.0);
+    for direction in [[0.0, 0.0, 1.0], [0.5, 0.2, 0.841_252_6]] {
+        let mut ctx = context();
+        ctx.frame.view = direction;
+        let mut light = light();
+        light.direction = direction;
+        let smooth_output = eval(&smooth, &provider(clear(), bottom), &ctx, light.clone());
+        let rough_output = eval(&rough_zero, &provider(clear(), bottom), &ctx, light.clone());
+        near_response(&rough_output, &smooth_output);
+        // Positive roughness must move away from the macro-normal response.
+        let rough = rough_layer(0.6);
+        let rough_output = eval(&rough, &provider(clear(), bottom), &ctx, light);
+        assert!(
+            (rough_output.direct[0] - smooth_output.direct[0]).abs() > 1.0e-4,
+            "positive roughness must differ from smooth semantics: {rough_output:?} vs {smooth_output:?}"
+        );
+    }
+}
+
+#[test]
 fn absorption_uses_separate_incident_and_exit_paths() {
     let program = layer([0.1, 0.4, 0.9], 0.7, 1.0);
     let p = provider(clear(), terminal(SurfaceSample::default(), [0.0; 3]));
@@ -1034,4 +1100,342 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
         adapter.evaluate(invalid).unwrap_err(),
         crate::CpuResponseError::EvaluationFailed
     );
+}
+
+fn rough_stack(
+    interfaces: &[(f32, f32, f32)],
+) -> CompiledLayeredResponse {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let top = b.surface_with_content_hash(schema, 1).unwrap();
+    let leaf = b.surface_with_content_hash(schema, 2).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let mut node = leaf;
+    for &(eta_a, eta_b, roughness) in interfaces {
+        let interface = b.rough_interface(eta_a, eta_b, roughness).unwrap();
+        node = b.layer(top, node, interface, medium).unwrap();
+    }
+    CompiledLayeredResponse::compile(b.finish(node, Default::default()).unwrap()).unwrap()
+}
+
+fn white_substrate() -> LayeredTerminal {
+    // Pure Lambert albedo 1 (the principled specular lobe would add a second
+    // reflection path that is not part of the white-furnace comparison).
+    terminal(
+        SurfaceSample {
+            base_color: [1.0; 3],
+            base_weight: 1.0,
+            specular_weight: 0.0,
+            ..Default::default()
+        },
+        [0.0; 3],
+    )
+}
+
+fn furnace_integral(program: &CompiledLayeredResponse, p: &Provider) -> [f64; 3] {
+    let mut w = program.workspace();
+    program.prepare(&mut w, p, &context()).unwrap();
+    let mut integral = [0.0f64; 3];
+    for i in 0..256 {
+        let ci = (i as f64 + 0.5) / 256.0;
+        let direction = [(1.0 - ci * ci).sqrt() as f32, 0.0, ci as f32];
+        let output = program
+            .evaluate_direct(
+                &mut w,
+                DirectLightSample {
+                    direction,
+                    ..light()
+                },
+                &ShadingQuality::High.budget(),
+            )
+            .unwrap();
+        for c in 0..3 {
+            integral[c] += f64::from(output.direct[c]) * 2.0 * core::f64::consts::PI / 256.0;
+        }
+    }
+    integral
+}
+
+#[test]
+fn nested_rough_interfaces_apply_branch_weight_once_and_stay_bounded() {
+    // eta = 1 has zero Fresnel reflection and identity refraction. A rough
+    // interface still carries Smith masking/shadowing in both transmission and
+    // reflection, so its single-scatter furnace is bounded by (but not equal
+    // to) the smooth answer. The branch weight 1/count must be applied exactly
+    // once: if a nested stack applied it twice the nested furnace would be a
+    // factor of `count` (8) smaller.
+    let smooth = rough_stack(&[(1.0, 1.0, 0.0)]);
+    let single = rough_stack(&[(1.0, 1.0, 0.55)]);
+    let nested = rough_stack(&[(1.0, 1.0, 0.35), (1.0, 1.0, 0.55)]);
+    let p = provider(clear(), white_substrate());
+    let bottom = evaluate_principled_direct_channels(
+        white_substrate().surface,
+        context().frame,
+        light(),
+    )
+    .direct;
+    let actual_single = eval(&single, &p, &context(), light());
+    let actual_nested = eval(&nested, &p, &context(), light());
+    near(actual_nested.direct, bottom);
+    let smooth_integral = furnace_integral(&smooth, &p);
+    let single_integral = furnace_integral(&single, &p);
+    let nested_integral = furnace_integral(&nested, &p);
+    for (name, program) in [("smooth", &smooth), ("single", &single), ("nested", &nested)] {
+        let integral = furnace_integral(program, &p);
+        for c in 0..3 {
+            assert!(
+                integral[c] <= 1.0 + 2.0e-2 && integral[c] >= 0.0,
+                "{name} rough furnace {integral:?} escaped [0, 1] (smooth {smooth_integral:?})"
+            );
+        }
+    }
+    for c in 0..3 {
+        assert!(
+            (smooth_integral[c] - 1.0).abs() <= 2.0e-2,
+            "smooth furnace {smooth_integral:?} should be within 2% of 1"
+        );
+        assert!(
+            nested_integral[c] <= single_integral[c] + 1.0e-3,
+            "an extra lossy rough interface cannot raise the furnace: nested {nested_integral:?} single {single_integral:?}"
+        );
+        assert!(
+            nested_integral[c] >= 0.5 * single_integral[c],
+            "nested rough furnace {nested_integral:?} is too small vs single {single_integral:?}: the branch weight was applied more than once"
+        );
+        assert!(
+            single_integral[c] >= 0.5,
+            "single rough lossless furnace {single_integral:?} too small: the branch weight was applied more than once"
+        );
+    }
+}
+
+#[test]
+fn rough_interfaces_stay_below_unit_energy_for_every_roughness_and_eta() {
+    let p = provider(clear(), white_substrate());
+    for (eta_a, eta_b, roughness) in [
+        (1.0, 1.0, 0.0),
+        (1.0, 1.0, 0.25),
+        (1.0, 1.0, 0.7),
+        (1.0, 1.0, 1.0),
+        (1.0, 1.5, 0.35),
+        (1.0, 1.5, 1.0),
+        (1.0, 4.0, 0.5),
+        (1.5, 1.0, 0.5),
+    ] {
+        let program = rough_stack(&[(eta_a, eta_b, roughness)]);
+        let integral = furnace_integral(&program, &p);
+        for c in 0..3 {
+            assert!(
+                integral[c] <= 1.0 + 1.0e-4 && integral[c] >= 0.0,
+                "roughness={roughness} eta={eta_a}/{eta_b} integral {integral:?} escaped [0,1]"
+            );
+        }
+    }
+    // Nested rough layers must not multiply energy by the lobe count.
+    let nested = rough_stack(&[(1.0, 1.5, 0.4), (1.0, 2.4, 0.6)]);
+    let integral = furnace_integral(&nested, &p);
+    for c in 0..3 {
+        assert!(
+            integral[c] <= 1.0 + 1.0e-4,
+            "nested rough integral {integral:?} exceeded unit energy"
+        );
+    }
+}
+
+fn ray(theta_degrees: f32, phi_degrees: f32) -> [f32; 3] {
+    let theta = theta_degrees.to_radians();
+    let phi = phi_degrees.to_radians();
+    [theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos()]
+}
+
+fn lit(direction: [f32; 3]) -> DirectLightSample {
+    DirectLightSample {
+        direction,
+        illuminance: [1.0; 3],
+        visibility: 1.0,
+    }
+}
+
+#[test]
+fn rough_reflection_lobe_is_bounded_reciprocal_and_grazing_stable() {
+    let normal = [0.0, 0.0, 1.0];
+    for (eta, roughness) in [(1.5, 0.2), (1.5, 0.5), (1.5, 1.0), (1.0 / 1.5, 0.5), (4.0, 0.6)] {
+        // Reciprocal in (view, light): the same Fresnel/GGX factors are
+        // symmetric, so swapping both directions must reproduce the lobe.
+        for (view_theta, view_phi, light_theta, light_phi) in
+            [(10.0, 0.0, 40.0, 0.0), (35.0, 30.0, 70.0, 210.0), (75.0, 90.0, 20.0, 270.0)]
+        {
+            let view = ray(view_theta, view_phi);
+            let light = ray(light_theta, light_phi);
+            // The helper returns BRDF*cos_light; compare the BRDF itself so
+            // the symmetry is not contaminated by the light cosine.
+            let forward = interface_reflection_response(normal, view, light, eta, roughness)
+                / dot(light, normal);
+            let reverse = interface_reflection_response(normal, light, view, eta, roughness)
+                / dot(view, normal);
+            assert!(forward.is_finite() && forward >= 0.0);
+            assert!(reverse.is_finite() && reverse >= 0.0);
+            let scale = forward.max(reverse).max(1.0e-6);
+            assert!(
+                (forward - reverse).abs() <= 1.0e-4 * scale,
+                "reflection lobe not reciprocal: eta={eta} r={roughness} {forward} vs {reverse}"
+            );
+        }
+        // Hemispherical reflectance of the continuous dielectric lobe at a
+        // fixed view, for the smooth (r=0) and rough (r>0) limits: it can
+        // never exceed the interface energy, and grazing stays finite.
+        for view_theta in [0.0f32, 30.0, 60.0, 85.0, 89.5] {
+            let view = ray(view_theta, 0.0);
+            let mut reflectance = 0.0f64;
+            let steps_theta = 64usize;
+            let steps_phi = 8usize;
+            for t in 0..steps_theta {
+                // Cosine-weighted theta sampling of the upper hemisphere.
+                let u = (t as f64 + 0.5) / steps_theta as f64;
+                let ci = (1.0 - u * u).sqrt();
+                let si = u;
+                let dtheta = 1.0 / steps_theta as f64;
+                for p in 0..steps_phi {
+                    let phi = (p as f64 + 0.5) / steps_phi as f64 * 2.0 * core::f64::consts::PI;
+                    let light = [(si * phi.cos()) as f32, (si * phi.sin()) as f32, ci as f32];
+                    let response = interface_reflection_response(normal, view, light, eta, roughness);
+                    assert!(response.is_finite() && response >= 0.0);
+                    reflectance += f64::from(response) * ci as f64 * si * dtheta
+                        * (2.0 * core::f64::consts::PI / steps_phi as f64);
+                }
+            }
+            assert!(
+                reflectance.is_finite() && reflectance >= 0.0 && reflectance <= 1.0 + 1.0e-3,
+                "rough reflection energy {reflectance} for eta={eta} r={roughness} view={view_theta}"
+            );
+        }
+    }
+    // Rough-interface Fresnel split: reflection R and transmission T=1-R at
+    // the same incidence angle must add up to unit energy.
+    for eta in [1.0 / 1.5, 1.5, 4.0, 0.25] {
+        for cosine in [0.05f32, 0.2, 0.5, 0.9, 1.0] {
+            let transmission = interface_beam(cosine, eta, [0.0; 3], 0.0)[0];
+            let fresnel = fresnel_dielectric(cosine, 1.0, eta);
+            let total = transmission + fresnel;
+            assert!(
+                total.is_finite() && (total - 1.0).abs() <= 1.0e-4,
+                "Fresnel split eta={eta} cosine={cosine} R+T={total}"
+            );
+        }
+    }
+}
+
+#[test]
+fn smooth_slab_matches_the_analytic_multiple_scattering_series() {
+    // Independent quadrature of E = int_0^1 R_in(c) exp(-2 sigma d / c) 2c dc.
+    fn internal_return(eta: f32, sigma: [f64; 3], thickness: f64) -> [f64; 3] {
+        let mut integral = [0.0f64; 3];
+        let steps = 8192usize;
+        for i in 0..steps {
+            let c = (i as f64 + 0.5) / steps as f64;
+            let reflectance = 1.0 - f64::from(interface_beam(c as f32, 1.0 / eta, [0.0; 3], 0.0)[0]);
+            for channel in 0..3 {
+                let attenuation = (-2.0 * sigma[channel] * thickness / c).exp();
+                integral[channel] += reflectance * attenuation * 2.0 * c / steps as f64;
+            }
+        }
+        integral
+    }
+    let rho = [0.6f32; 3];
+    let rho_f64 = [0.6f64; 3];
+    let cases = [
+        (1.5f32, [0.0f32; 3], 0.05f32),
+        (1.5, [0.8, 0.4, 0.15], 0.5),
+        (4.0, [0.0; 3], 0.1),
+        (1.0, [0.0; 3], 0.05),
+    ];
+    for (eta, sigma, thickness) in cases {
+        let program = layer(sigma, thickness, eta);
+        let p = provider(
+            clear(),
+            terminal(
+                SurfaceSample {
+                    base_color: rho,
+                    base_weight: 1.0,
+                    specular_weight: 0.0,
+                    ..Default::default()
+                },
+                [0.0; 3],
+            ),
+        );
+        let transmission = interface_beam(1.0, eta, sigma, thickness);
+        let e = internal_return(eta, [f64::from(sigma[0]), f64::from(sigma[1]), f64::from(sigma[2])], f64::from(thickness));
+        // Normal incidence: view and light aligned with the slab normal.
+        let output = eval(&program, &p, &context(), light());
+        for channel in 0..3 {
+            let rho_c = rho_f64[channel];
+            let t = f64::from(transmission[channel]);
+            let expected = (t * t * rho_c / (f64::from(eta) * f64::from(eta))
+                / core::f64::consts::PI)
+                / (1.0 - rho_c * e[channel]);
+            let actual = f64::from(output.direct[channel]);
+            let rel = (actual - expected).abs() / expected.max(1.0e-8);
+            assert!(
+                rel <= 5.0e-3,
+                "smooth slab series eta={eta} sigma={sigma:?} thickness={thickness} channel={channel}: actual {actual} expected {expected} (rel {rel})"
+            );
+        }
+    }
+}
+
+#[test]
+fn rough_stack_response_is_reciprocal_across_view_and_light() {
+    let stacks = [
+        rough_stack(&[(1.0, 1.5, 0.4)]),
+        rough_stack(&[(1.0, 1.5, 0.2), (1.0, 1.4, 0.6)]),
+        rough_stack(&[(1.0, 1.0, 0.55)]),
+    ];
+    let p = provider(
+        clear(),
+        terminal(
+            SurfaceSample {
+                base_color: [0.5, 0.6, 0.7],
+                base_weight: 1.0,
+                specular_weight: 0.0,
+                ..Default::default()
+            },
+            [0.0; 3],
+        ),
+    );
+    for program in &stacks {
+        for (viewport, lightport) in [
+            (ray(15.0, 0.0), ray(50.0, 0.0)),
+            (ray(40.0, 45.0), ray(70.0, 200.0)),
+            (ray(80.0, 10.0), ray(25.0, 310.0)),
+            (ray(60.0, 0.0), ray(60.0, 180.0)),
+        ] {
+            let near_grazing = viewport[2] < 0.05 || lightport[2] < 0.05;
+            let mut ctx_view = context();
+            ctx_view.frame.view = viewport;
+            let mut ctx_light = context();
+            ctx_light.frame.view = lightport;
+            let forward = eval(program, &p, &ctx_view, lit(lightport));
+            let reverse = eval(program, &p, &ctx_light, lit(viewport));
+            for channel in 0..3 {
+                let a = f64::from(forward.direct[channel]) / f64::from(lightport[2]);
+                let b = f64::from(reverse.direct[channel]) / f64::from(viewport[2]);
+                assert!(a.is_finite() && b.is_finite(), "non-finite reciprocal response");
+                assert!(a >= -1.0e-6 && b >= -1.0e-6, "negative reciprocal response");
+                let rel = (a - b).abs() / a.abs().max(b.abs()).max(1.0e-5);
+                let tolerance = if near_grazing { 1.0e-2 } else { 2.0e-3 };
+                assert!(
+                    rel <= tolerance,
+                    "rough stack not reciprocal at view {viewport:?} light {lightport:?} channel {channel}: {a} vs {b}"
+                );
+            }
+        }
+    }
+    // Grazing stability: finite, non-negative output at extreme incidence.
+    let program = &stacks[0];
+    let p_grazing = context();
+    let grazing = eval(program, &p, &p_grazing, lit(ray(89.9, 0.0)));
+    for channel in 0..3 {
+        assert!(grazing.direct[channel].is_finite() && grazing.direct[channel] >= 0.0);
+        assert!(grazing.transmission[channel].is_finite() && grazing.transmission[channel] >= 0.0);
+    }
 }

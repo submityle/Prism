@@ -26,7 +26,7 @@ fn optical_store() -> (MaterialInstanceStore, [u32; 4]) {
     let mask = b.coverage_mask(0.8).unwrap();
     let root = b.coverage(mixed, mask).unwrap();
     let p = b.finish(root, Default::default()).unwrap();
-    d.graph.optical_graph = Some(OpticalGraph::new(p.nodes().to_vec(), p.root()).unwrap());
+    d.graph.optical_graph = Some(OpticalGraph::from_program(&p).unwrap());
     d.template.optical_program = d.graph.normalize().unwrap().optical_program;
     let layout = Arc::new(
         DirectionalParameterLayout::compile(d.template.optical_program.as_ref().unwrap()).unwrap(),
@@ -101,7 +101,8 @@ fn optical_instance_updates_are_atomic_and_preserve_executable_identity() {
     let inputs = new.record().optical_parameters.as_ref().unwrap().inputs();
     assert!(inputs.contains(&Input::Interface {
         eta_a: 1e30,
-        eta_b: 1e30
+        eta_b: 1e30,
+        roughness: 0.0
     }));
     assert!(inputs.contains(&Input::Scalar(0.75)));
     assert!(inputs.contains(&Input::Coverage(0.4)));

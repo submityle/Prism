@@ -334,7 +334,7 @@ impl InstanceOverrideSchema {
                         0.0,
                         1.0,
                     )),
-                    Input::Interface { eta_a, eta_b } => {
+                    Input::Interface { eta_a, eta_b, .. } => {
                         for (name, v) in [("eta_a", eta_a), ("eta_b", eta_b)] {
                             declarations.push((
                                 name,
@@ -343,6 +343,21 @@ impl InstanceOverrideSchema {
                                 InstanceUnit::Unitless,
                                 f32::MIN_POSITIVE,
                                 f32::MAX,
+                            ));
+                        }
+                        // Only rough-capable interfaces expose a writable
+                        // roughness lane; smooth interfaces keep word 2 zero.
+                        if slot.rough_capable {
+                            let Input::Interface { roughness, .. } = *value else {
+                                unreachable!()
+                            };
+                            declarations.push((
+                                "roughness",
+                                InstanceOverrideValue::Scalar(roughness),
+                                InstanceValueType::Scalar,
+                                InstanceUnit::Unitless,
+                                0.0,
+                                1.0,
                             ));
                         }
                     }

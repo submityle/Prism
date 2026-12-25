@@ -280,6 +280,7 @@ fn set_inputs(
         DirectionalInputValue::Interface {
             eta_a: values.eta_a,
             eta_b: values.eta_b,
+            roughness: 0.0,
         },
         DirectionalInputValue::Medium {
             absorption: values.absorption,

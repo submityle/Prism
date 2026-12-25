@@ -275,6 +275,7 @@ fn hardware_bound_coverage_blends_live_fields_and_textures_before_geometry_compo
                     DirectionalInputValue::Interface {
                         eta_a: 1.5,
                         eta_b: 1.0,
+                                            roughness: 0.0,
                     },
                 )
                 .unwrap();

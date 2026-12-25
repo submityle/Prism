@@ -45,6 +45,7 @@ fn runtime_inputs_pack_typed_values_and_keep_executable_identity() {
             DirectionalInputValue::Interface { .. } => DirectionalInputValue::Interface {
                 eta_a: 1.3,
                 eta_b: 1.6,
+                roughness: 0.0,
             },
             DirectionalInputValue::Medium { .. } => DirectionalInputValue::Medium {
                 absorption: [0.3, 0.4, 0.5],
@@ -177,15 +178,33 @@ fn invalid_or_mistyped_input_updates_are_atomic() {
             DirectionalInputValue::Interface { .. } => alloc::vec![
                 DirectionalInputValue::Interface {
                     eta_a: 0.0,
-                    eta_b: 1.0
+                    eta_b: 1.0,
+                    roughness: 0.0,
                 },
                 DirectionalInputValue::Interface {
                     eta_a: f32::MAX,
-                    eta_b: f32::MIN_POSITIVE
+                    eta_b: f32::MIN_POSITIVE,
+                    roughness: 0.0,
                 },
                 DirectionalInputValue::Interface {
                     eta_a: f32::MIN_POSITIVE,
-                    eta_b: f32::MAX
+                    eta_b: f32::MAX,
+                    roughness: 0.0,
+                },
+                DirectionalInputValue::Interface {
+                    eta_a: 1.3,
+                    eta_b: 1.6,
+                    roughness: f32::NAN,
+                },
+                DirectionalInputValue::Interface {
+                    eta_a: 1.3,
+                    eta_b: 1.6,
+                    roughness: -0.01,
+                },
+                DirectionalInputValue::Interface {
+                    eta_a: 1.3,
+                    eta_b: 1.6,
+                    roughness: 1.01,
                 },
             ],
             DirectionalInputValue::Medium { .. } => alloc::vec![

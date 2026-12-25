@@ -348,12 +348,31 @@ impl OpticalGraphHash {
 pub struct OpticalGraph {
     nodes: Vec<OpticalNode>,
     root: OpticalNodeId,
+    interface_roughness: BTreeMap<OpticalNodeId, f32>,
 }
 
 impl OpticalGraph {
     /// Creates a graph from raw nodes. Type, cycle, and budget checks happen in
     /// [`Self::admit`] so callers can distinguish structure from admission.
     pub fn new(nodes: Vec<OpticalNode>, root: OpticalNodeId) -> Result<Self, OpticalError> {
+        Self::new_with_interface_roughness(nodes, root, BTreeMap::new())
+    }
+
+    /// Creates a graph that preserves the rough-capable interface metadata of
+    /// an admitted optical program.
+    pub fn from_program(program: &OpticalProgram) -> Result<Self, OpticalError> {
+        Self::new_with_interface_roughness(
+            program.nodes.clone(),
+            program.root,
+            program.interface_roughness.clone(),
+        )
+    }
+
+    fn new_with_interface_roughness(
+        nodes: Vec<OpticalNode>,
+        root: OpticalNodeId,
+        interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    ) -> Result<Self, OpticalError> {
         if nodes.is_empty() {
             return Err(OpticalError::EmptyGraph);
         }
@@ -367,7 +386,11 @@ impl OpticalGraph {
         if !ids.contains_key(&root) {
             return Err(OpticalError::MissingRoot(root));
         }
-        Ok(Self { nodes, root })
+        Ok(Self {
+            nodes,
+            root,
+            interface_roughness,
+        })
     }
 
     /// Returns the root node identity.
@@ -455,7 +478,13 @@ impl OpticalGraph {
                 .expect("root is always visited before admission"),
         )?;
         enforce_budget(&cost, budget)?;
-        let hash = hash_program(&topo, &index, &canonical_index, &self.nodes)?;
+        let hash = hash_program(
+            &topo,
+            &index,
+            &canonical_index,
+            &self.nodes,
+            &self.interface_roughness,
+        )?;
         let nodes = topo
             .iter()
             .map(|id| self.nodes[*index.get(id).expect("topology id was indexed")].clone())
@@ -466,6 +495,7 @@ impl OpticalGraph {
             root: self.root,
             hash,
             cost,
+            interface_roughness: self.interface_roughness.clone(),
         })
     }
 
@@ -485,6 +515,7 @@ pub struct OpticalProgram {
     root: OpticalNodeId,
     hash: OpticalGraphHash,
     cost: OpticalCost,
+    interface_roughness: BTreeMap<OpticalNodeId, f32>,
 }
 
 impl OpticalProgram {
@@ -512,6 +543,23 @@ impl OpticalProgram {
     pub fn topological_order(&self) -> impl Iterator<Item = OpticalNodeId> + '_ {
         self.nodes.iter().map(|node| node.id)
     }
+
+    /// Returns the GGX roughness attached to an interface node, or `0` for a
+    /// smooth interface and for interface nodes created by legacy callers.
+    pub fn interface_roughness(&self, interface: OpticalNodeId) -> f32 {
+        self.interface_roughness
+            .get(&interface)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Returns whether the interface node was declared by
+    /// [`OpticalGraphBuilder::rough_interface`]. Presence in the roughness map
+    /// is the topology marker for a rough-capable interface; its value is the
+    /// default roughness that runtime inputs may override in `[0, 1]`.
+    pub fn is_rough_capable(&self, interface: OpticalNodeId) -> bool {
+        self.interface_roughness.contains_key(&interface)
+    }
 }
 
 /// Convenience builder whose methods expose typed ports rather than raw ids.
@@ -519,6 +567,7 @@ impl OpticalProgram {
 pub struct OpticalGraphBuilder {
     nodes: Vec<OpticalNode>,
     next_id: u32,
+    interface_roughness: BTreeMap<OpticalNodeId, f32>,
 }
 
 impl OpticalGraphBuilder {
@@ -527,6 +576,7 @@ impl OpticalGraphBuilder {
         Self {
             nodes: Vec::new(),
             next_id: 0,
+            interface_roughness: BTreeMap::new(),
         }
     }
 
@@ -601,6 +651,28 @@ impl OpticalGraphBuilder {
         validate_positive(id, "eta_b", eta_b)?;
         self.nodes
             .push(OpticalNode::new(id, OpticalOp::Interface { eta_a, eta_b }));
+        Ok(InterfacePort { node: id })
+    }
+
+    /// Adds a two-sided rough interface with GGX roughness in `[0, 1]`.
+    ///
+    /// Roughness is kept as side metadata rather than a new node operation so
+    /// existing smooth optical programs keep their original topology hash, but
+    /// the map entry itself is the rough-capable topology marker. A default of
+    /// `0` still enables runtime roughness edits.
+    pub fn rough_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+    ) -> Result<InterfacePort, OpticalError> {
+        let id = self.reserve_id()?;
+        validate_positive(id, "eta_a", eta_a)?;
+        validate_positive(id, "eta_b", eta_b)?;
+        validate_unit(id, "roughness", roughness)?;
+        self.nodes
+            .push(OpticalNode::new(id, OpticalOp::Interface { eta_a, eta_b }));
+        self.interface_roughness.insert(id, roughness);
         Ok(InterfacePort { node: id })
     }
 
@@ -730,7 +802,12 @@ impl OpticalGraphBuilder {
         root: SurfaceClosurePort,
         budget: OpticalBudget,
     ) -> Result<OpticalProgram, OpticalError> {
-        OpticalGraph::new(self.nodes, root.node)?.admit(budget)
+        OpticalGraph::new_with_interface_roughness(
+            self.nodes,
+            root.node,
+            self.interface_roughness,
+        )?
+        .admit(budget)
     }
 
     fn reserve_id(&mut self) -> Result<OpticalNodeId, OpticalError> {
@@ -1118,6 +1195,7 @@ fn hash_program(
     index: &BTreeMap<OpticalNodeId, usize>,
     canonical_index: &BTreeMap<OpticalNodeId, u32>,
     nodes: &[OpticalNode],
+    interface_roughness: &BTreeMap<OpticalNodeId, f32>,
 ) -> Result<OpticalGraphHash, OpticalError> {
     let mut hash = Fnv64::new();
     hash.write_u16(OPTICAL_IR_VERSION);
@@ -1158,6 +1236,10 @@ fn hash_program(
                 hash.write_u8(5);
                 hash.write_f32(*eta_a);
                 hash.write_f32(*eta_b);
+                if let Some(roughness) = interface_roughness.get(&id) {
+                    hash.write_u8(1);
+                    hash.write_f32(*roughness);
+                }
             }
             OpticalOp::Medium {
                 absorption,

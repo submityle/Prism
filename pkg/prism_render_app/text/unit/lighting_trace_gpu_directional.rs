@@ -264,6 +264,7 @@ pub(super) fn run_layered_probe_with_scene(
                             Input::Interface {
                                 eta_a: 1.0,
                                 eta_b: 1.65,
+                                                            roughness: 0.0,
                             },
                         )
                         .unwrap(),
@@ -273,6 +274,7 @@ pub(super) fn run_layered_probe_with_scene(
                             Input::Interface {
                                 eta_a: 1.15,
                                 eta_b: 1.2,
+                                                            roughness: 0.0,
                             },
                         )
                         .unwrap(),
@@ -313,6 +315,7 @@ pub(super) fn run_layered_probe_with_scene(
                             Input::Interface {
                                 eta_a: 1.1,
                                 eta_b: 1.6,
+                                                            roughness: 0.0,
                             },
                         )
                         .unwrap();
@@ -337,7 +340,7 @@ pub(super) fn run_layered_probe_with_scene(
                         Input::Coverage(value) => {
                             prism_render_material::OpticalOp::CoverageConstant { value }
                         }
-                        Input::Interface { eta_a, eta_b } => {
+                        Input::Interface { eta_a, eta_b, .. } => {
                             prism_render_material::OpticalOp::Interface { eta_a, eta_b }
                         }
                         Input::Medium {

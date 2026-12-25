@@ -552,6 +552,18 @@ impl MaterialInstanceStore {
                         (Input::Interface { eta_b, .. }, 1, InstanceOverrideValue::Scalar(x)) => {
                             *eta_b = *x
                         }
+                        // Lane 2 is only accepted for a rough-capable interface
+                        // slot; smooth interfaces reject it. set_inputs validates
+                        // the value range [0, 1] below.
+                        (Input::Interface { roughness, .. }, 2, InstanceOverrideValue::Scalar(x))
+                            if record
+                                .optical_parameters
+                                .as_ref()
+                                .and_then(|block| block.layout().inputs().get(index))
+                                .is_some_and(|slot| slot.rough_capable) =>
+                        {
+                            *roughness = *x
+                        }
                         (Input::Medium { absorption, .. }, 0, InstanceOverrideValue::Vector(v))
                             if v[3] == 0.0 =>
                         {

@@ -6,6 +6,411 @@ fn terminal() -> DirectionalOpticalTerminal {
     DirectionalOpticalTerminal::new(GpuSurfaceParameters::default(), [0.7; 3]).unwrap()
 }
 
+#[test]
+fn rough_interface_codegen_perturbs_the_layer_normal() {
+    let mut b = OpticalGraphBuilder::new();
+    let top = b
+        .surface_with_content_hash(crate::ClosureSchemaId::new(1), 11)
+        .unwrap();
+    let bottom = b
+        .surface_with_content_hash(crate::ClosureSchemaId::new(1), 22)
+        .unwrap();
+    let interface = b.rough_interface(1.0, 1.5, 0.5).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let root = b.layer(top, bottom, interface, medium).unwrap();
+    let program = b.finish(root, Default::default()).unwrap();
+    let layout = crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+    let source = compile_bound_directional_response_body(&program, &layout).unwrap();
+    assert!(source.contains("layer_hn1="));
+    assert!(source.contains("layer_hln1="));
+    assert!(source.contains("layer_ce"));
+    assert!(source.contains("layer_cd"));
+    assert_eq!(
+        source.matches('{').count(),
+        source.matches('}').count(),
+        "generated rough transport WGSL should keep balanced braces"
+    );
+
+    let mut smooth = OpticalGraphBuilder::new();
+    let top = smooth
+        .surface_with_content_hash(crate::ClosureSchemaId::new(1), 11)
+        .unwrap();
+    let bottom = smooth
+        .surface_with_content_hash(crate::ClosureSchemaId::new(1), 22)
+        .unwrap();
+    let interface = smooth.interface(1.0, 1.5).unwrap();
+    let medium = smooth.medium([0.0; 3], 0.0).unwrap();
+    let root = smooth.layer(top, bottom, interface, medium).unwrap();
+    let smooth_program = smooth.finish(root, Default::default()).unwrap();
+    let smooth_layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(&smooth_program).unwrap();
+    let smooth_source =
+        compile_bound_directional_response_body(&smooth_program, &smooth_layout).unwrap();
+    assert!(!smooth_source.contains("layer_hn1="));
+}
+
+
+const LAYER_TEST_PREAMBLE: &str = r#"
+struct NativeLayerPrepared {
+    sample: RegisteredSurface,
+    frame: RegisteredFrame,
+}
+
+struct NativeLayerInterfaceMapping {
+    direction: vec3<f32>,
+    beam: vec3<f32>,
+    inverse_eta_sq: f32,
+    angular_ratio: f32,
+    open: bool,
+    valid: bool,
+}
+
+fn prism_layer_block_matches(custom: RegisteredCustomData, low: u32, high: u32, words: u32) -> bool {
+    return words > 0u;
+}
+
+fn prism_layer_parameter_word(custom: RegisteredCustomData, index: u32) -> u32 {
+    return 0u;
+}
+
+fn prism_layer_decode_surface(words: array<u32, SURFACE_WORDS>, layout_bits: u32) -> RegisteredParameters {
+    return RegisteredParameters();
+}
+
+fn prism_layer_frame_valid(n: vec3<f32>, t: vec3<f32>, beam: vec3<f32>) -> bool {
+    let n2 = dot(n, n);
+    let t2 = dot(t, t);
+    let d = dot(n, t);
+    return prism_optical_finite(n2) && prism_optical_finite(t2) && prism_optical_finite(d)
+        && n2 > 1e-12 && t2 - d * d / n2 > 1e-12
+        && all(beam >= vec3<f32>(0.0)) && all(beam <= vec3<f32>(1.0));
+}
+
+fn prism_layer_sample(parameters: RegisteredParameters, frame: RegisteredFrame, geometry: RegisteredGeometry, custom: RegisteredCustomData, start: u32, count: u32) -> RegisteredLayerSample {
+    return RegisteredLayerSample(RegisteredSurface(), RegisteredFrame(), 1.0, true, parameters);
+}
+
+fn prism_layer_prepare(s: RegisteredSurface, f: RegisteredFrame) -> NativeLayerPrepared {
+    return NativeLayerPrepared(s, f);
+}
+
+fn prism_layer_direct(p: NativeLayerPrepared, light: RegisteredLight, geometry_normal: vec3<f32>) -> RegisteredResponse {
+    return RegisteredResponse(light.illuminance * p.frame.normal, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);
+}
+
+fn prism_layer_interface_beam(cosine: f32, eta: f32, absorption: vec3<f32>, thickness: f32) -> vec3<f32> {
+    if cosine <= 0.0 { return vec3<f32>(0.0); }
+    let cos_i = min(cosine, 1.0);
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if sin2_t >= 1.0 { return vec3<f32>(0.0); }
+    let cos_t = sqrt(max(1.0 - sin2_t, 0.0));
+    let rs = (cos_i - eta * cos_t) / max(cos_i + eta * cos_t, 1.0e-6);
+    let rp = (eta * cos_i - cos_t) / max(eta * cos_i + cos_t, 1.0e-6);
+    let transmission = 1.0 - 0.5 * (rs * rs + rp * rp);
+    return transmission * exp(-absorption * thickness / max(cos_t, 1.0e-6));
+}
+
+fn prism_layer_map_interface(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, thickness: f32) -> NativeLayerInterfaceMapping {
+    var result = NativeLayerInterfaceMapping(normal, vec3<f32>(0.0), 1.0, 0.0, false, true);
+    let cosine = min(dot(direction, normal), 1.0);
+    if cosine <= 0.0 { return result; }
+    let inverse_eta = 1.0 / eta;
+    let inverse_eta_sq = inverse_eta * inverse_eta;
+    if !prism_optical_finite(inverse_eta_sq) || inverse_eta_sq == 0.0 { result.valid = false; return result; }
+    let sin2_t = (1.0 - cosine * cosine) * inverse_eta_sq;
+    if sin2_t >= 1.0 { return result; }
+    let cos_t = sqrt(1.0 - sin2_t);
+    let angular_ratio = cosine / cos_t;
+    let refracted = (direction - normal * cosine) * inverse_eta + normal * cos_t;
+    let length_sq = dot(refracted, refracted);
+    if !prism_optical_finite(angular_ratio) || !prism_optical_finite(length_sq) || length_sq < 1e-12 { result.valid = false; return result; }
+    result.direction = normalize(refracted);
+    result.beam = prism_layer_interface_beam(cosine, eta, absorption, thickness);
+    result.inverse_eta_sq = inverse_eta_sq;
+    result.angular_ratio = angular_ratio;
+    result.open = true;
+    return result;
+}
+
+fn registered_light(lighting: RegisteredLightingContext, index: u32) -> RegisteredLight {
+    return RegisteredLight(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0), 1.0, 1.0);
+}
+"#;
+
+fn rough_bound_program(eta_a: f32, eta_b: f32, roughness: f32) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let top = b
+        .surface_with_content_hash(crate::ClosureSchemaId::new(1), 11)
+        .unwrap();
+    let bottom = b
+        .surface_with_content_hash(crate::ClosureSchemaId::new(1), 22)
+        .unwrap();
+    let interface = b.rough_interface(eta_a, eta_b, roughness).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let root = b.layer(top, bottom, interface, medium).unwrap();
+    b.finish(root, Default::default()).unwrap()
+}
+
+fn validate_bound_rough_source(program: &OpticalProgram) -> String {
+    let layout = crate::directional_parameters::DirectionalParameterLayout::compile(program).unwrap();
+    let body = compile_bound_directional_response_body(program, &layout).unwrap();
+    let source = format!(
+        "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn validate_rough(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{}\n}}\n",
+        crate::response_source::RESPONSE_FUNCTION_ABI,
+        crate::OPTICAL_RESPONSE_ABI,
+        crate::SURFACE_MAX_WORDS,
+        LAYER_TEST_PREAMBLE,
+        body,
+    );
+    let module = naga::front::wgsl::parse_str(&source)
+        .unwrap_or_else(|e| panic!("rough bound WGSL parse failed: {}", e.emit_to_string(&source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("rough bound WGSL validation failed: {e:?}"));
+    body
+}
+
+#[test]
+fn rough_bound_interface_wgsl_parses_and_validates_for_high_and_low_eta() {
+    for (eta_a, eta_b) in [(1.0f32, 4.0f32), (4.0f32, 1.0f32), (1.0, 1.5)] {
+        let program = rough_bound_program(eta_a, eta_b, 0.65);
+        let body = validate_bound_rough_source(&program);
+        assert!(body.contains("layer_bw1="), "rough branch must carry its weight in WGSL");
+        assert!(body.contains("layer_hln1="), "light-side lobe normal must be emitted");
+        assert_eq!(body.matches('{').count(), body.matches('}').count());
+    }
+}
+
+#[test]
+fn rough_capable_default_roughness_extremes_validate_in_bound_and_static_wgsl() {
+    // Rough-capable topology must validate and emit the same dynamic WGSL for
+    // default roughness 0, below the GGX smooth threshold, and near 1.
+    for roughness in [0.0f32, 1.0e-8, 0.9, 1.0] {
+        for (eta_a, eta_b) in [(1.0f32, 4.0f32), (4.0f32, 1.0f32)] {
+            let program = rough_bound_program(eta_a, eta_b, roughness);
+            assert!(program.is_rough_capable(program.nodes().iter().find_map(|node| {
+                matches!(node.op, OpticalOp::Interface { .. }).then_some(node.id)
+            }).unwrap()));
+            let interface_index = program
+                .nodes()
+                .iter()
+                .position(|node| matches!(node.op, OpticalOp::Interface { .. }))
+                .unwrap();
+            let body = validate_bound_rough_source(&program);
+            assert!(
+                body.contains(&format!(
+                    "let layer_rough{interface_index}=bitcast<f32>(layer_input{interface_index}_2);"
+                )),
+                "bound rough interface reads its dynamic roughness lane"
+            );
+            assert!(
+                body.contains(&format!("layer_input{interface_index}_3!=0u")),
+                "word 3 must stay zero"
+            );
+            assert!(
+                body.contains(&format!("layer_rough{interface_index}>0.0")),
+                "runtime branch guards macro-normal zero"
+            );
+            assert!(
+                body.contains(&format!("layer_rough{interface_index}>1.0e-6")),
+                "runtime branch guards smooth threshold"
+            );
+            assert!(body.contains("layer_bw1="));
+
+            let static_source =
+                compile_directional_optical_response_body(&program, &|_, _| Some(terminal()))
+                    .unwrap();
+            assert!(
+                static_source.contains(&format!(
+                    "let layer_rough{interface_index} = {roughness:?};"
+                )),
+                "static rough-capable interface emits its default roughness"
+            );
+        }
+    }
+}
+
+fn nested_rough_bound_program(roughnesses: &[f32]) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for (index, roughness) in roughnesses.iter().enumerate() {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let interface = if index == 0 {
+            b.rough_interface(1.0, 1.5, *roughness).unwrap()
+        } else {
+            b.rough_interface(1.5, 1.0, *roughness).unwrap()
+        };
+        let medium = b.medium([0.0; 3], 0.0).unwrap();
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+#[test]
+fn nested_rough_layers_compile_valid_bounded_wgsl() {
+    let mut sizes = Vec::new();
+    for (roughnesses, expected_lobes) in [
+        (&[0.0f32, 0.4][..], vec![8usize, 8]),
+        (&[0.6f32, 0.8][..], vec![8, 8]),
+        (&[0.2f32, 0.5, 0.9][..], vec![8, 8, 8]),
+        (&[0.1f32, 0.3, 0.5, 0.7][..], vec![8, 8, 8, 8]),
+    ] {
+        let program = nested_rough_bound_program(roughnesses);
+        let plan =
+            crate::directional_transport::DirectionalTransportPlan::compile(&program, 64 * 1024)
+                .unwrap();
+        assert_eq!(
+            plan.interface_lobes.values().copied().collect::<Vec<_>>(),
+            expected_lobes,
+            "deterministic branch allocation for roughnesses {roughnesses:?}"
+        );
+        let body = validate_bound_rough_source(&program);
+        assert!(
+            body.len() < 56 * 1024,
+            "nested rough bound body ({} bytes) must stay well below the 64 KiB budget",
+            body.len()
+        );
+        sizes.push((roughnesses.len(), body.len()));
+        assert_eq!(body.matches('{').count(), body.matches('}').count());
+        assert!(body.contains("=bitcast<f32>(layer_input"));
+        // The runtime loops emit one source-level terminal evaluation per
+        // layer rather than one per expanded micro-facet path.
+        assert_eq!(
+            body.matches("=prism_layer_prepare(").count(),
+            roughnesses.len() + 1,
+            "one prepare per layer plus the substrate for {roughnesses:?}"
+        );
+        assert_eq!(
+            body.matches("=prism_layer_direct(").count(),
+            roughnesses.len() + 1,
+            "one direct evaluation per layer plus the substrate for {roughnesses:?}"
+        );
+        assert!(body.contains("let layer_lobe_u1=array<f32,8>("));
+        assert!(body.contains("for(var layer_b1=0u; layer_b1<8u; layer_b1+=1u)"));
+        assert!(body.contains("layer_bw1=0.125"));
+        if expected_lobes.len() >= 2 {
+            assert!(body.contains("layer_hn1="));
+            assert!(body.contains("layer_hn2="));
+            assert!(body.contains("layer_bw2=0.125"));
+        }
+    }
+    // Source size grows linearly with one loop body per layer plus the unique
+    // bound terminal/interface payloads, never with 8^depth expansion.
+    let two = sizes.iter().find(|(depth, _)| *depth == 2).unwrap().1;
+    let four = sizes.iter().find(|(depth, _)| *depth == 4).unwrap().1;
+    assert!(
+        four < two + 24 * 1024 && four < two * 2,
+        "4-layer source ({four} bytes) must stay linear over 2 layers ({two} bytes), not 8^depth"
+    );
+}
+
+#[test]
+fn linear_rough_stack_bakes_cpu_lobe_samples_and_applies_weight_once() {
+    let program = nested_rough_bound_program(&[0.4, 0.7]);
+    let body = validate_bound_rough_source(&program);
+    let samples: Vec<_> = (0..crate::rough_transport::ROUGH_LOBE_COUNT)
+        .map(|index| crate::rough_transport::ggx_lobe_sampling(index, crate::rough_transport::ROUGH_LOBE_COUNT))
+        .collect();
+    let join = |select: fn(&crate::rough_transport::GgxLobeSampling) -> f32| {
+        samples
+            .iter()
+            .map(|sample| format!("{:?}", select(sample)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    // The runtime branch index reads baked CPU sampling coordinates, so
+    // Hammersley u1, bit-reversed azimuth, and its sin/cos match the CPU.
+    assert!(body.contains(&format!(
+        "let layer_lobe_u1=array<f32,8>({});",
+        join(|sample| sample.u1)
+    )));
+    assert!(body.contains(&format!(
+        "let layer_lobe_cos=array<f32,8>({});",
+        join(|sample| sample.cos_phi)
+    )));
+    assert!(body.contains(&format!(
+        "let layer_lobe_sin=array<f32,8>({});",
+        join(|sample| sample.sin_phi)
+    )));
+    // The 1/count weight enters the outgoing view beam once; the light entry
+    // beam stays unweighted and gains the weight only in the round-trip terms.
+    assert!(body.contains("let layer_so1=layer_bw1*(layer_vm1.beam*layer_vm1.inverse_eta_sq);"));
+    assert!(body.contains("let layer_l_so1=layer_bw1*(layer_l_vm1.beam*layer_l_vm1.inverse_eta_sq);"));
+    assert!(body.contains("let layer_l_si1=layer_l_lm1.beam*(min(dot(layer_lsl0.direction,layer_n0),1.0)/max(dot(layer_l_lm1.direction,layer_n0),1.0e-4));"));
+    assert!(!body.contains("layer_bw1*layer_l_si1"));
+}
+
+#[test]
+fn smooth_bound_interface_wgsl_keeps_single_branch_text_and_validates() {
+    let mut b = OpticalGraphBuilder::new();
+    let top = b
+        .surface_with_content_hash(crate::ClosureSchemaId::new(1), 11)
+        .unwrap();
+    let bottom = b
+        .surface_with_content_hash(crate::ClosureSchemaId::new(1), 22)
+        .unwrap();
+    let interface = b.interface(1.0, 1.5).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let root = b.layer(top, bottom, interface, medium).unwrap();
+    let program = b.finish(root, Default::default()).unwrap();
+    let body = validate_bound_rough_source(&program);
+    assert!(!body.contains("layer_bw"), "smooth branch must not gain rough weight terms");
+    assert!(!body.contains("layer_hn"), "smooth branch must not gain lobe normalization");
+    assert!(body.contains("let layer_so1=layer_vm1.beam*layer_vm1.inverse_eta_sq;"), "smooth view beam remains unweighted");
+    assert!(body.contains("let layer_cb"), "light beam accumulation remains present");
+}
+
+#[test]
+fn rough_nonlinear_static_fallback_wgsl_parses_and_validates() {
+    // A `Mix` of two rough layers is outside the linear-stack loop emitter and
+    // takes the bounded static expansion fallback. Its albedo/series gain,
+    // Smith geometry and reflection lobe must still validate.
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let top = b.surface_with_content_hash(schema, 11).unwrap();
+    let bottom = b.surface_with_content_hash(schema, 22).unwrap();
+    let interface_a = b.rough_interface(1.0, 1.5, 0.45).unwrap();
+    let interface_b = b.rough_interface(1.5, 1.0, 0.65).unwrap();
+    let medium = b.medium([0.1, 0.2, 0.3], 0.25).unwrap();
+    let layer_a = b.layer(top, bottom, interface_a, medium).unwrap();
+    let layer_b = b.layer(top, bottom, interface_b, medium).unwrap();
+    let weight = b.scalar(0.35).unwrap();
+    let root = b.mix(layer_a, layer_b, weight).unwrap();
+    let program = b.finish(root, Default::default()).unwrap();
+    assert!(
+        crate::directional_transport::linear_layer_stack(&program).is_none(),
+        "the mix must exercise the static fallback path"
+    );
+    let plan = crate::directional_transport::DirectionalTransportPlan::compile(&program, 64 * 1024).unwrap();
+    let body =
+        compile_directional_optical_response_body(&program, &|_, _| Some(terminal())).unwrap();
+    assert_eq!(body.matches('{').count(), body.matches('}').count());
+    assert!(body.contains("layer_rr"), "static rough fallback must emit its reflection lobe");
+    assert!(body.contains("layer_gain"), "static fallback must apply the series gain");
+    let source = format!(
+        "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn validate_static_rough(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{}\n}}\n",
+        crate::response_source::RESPONSE_FUNCTION_ABI,
+        crate::OPTICAL_RESPONSE_ABI,
+        crate::SURFACE_MAX_WORDS,
+        LAYER_TEST_PREAMBLE,
+        body,
+    );
+    let module = naga::front::wgsl::parse_str(&source)
+        .unwrap_or_else(|e| panic!("static rough WGSL parse failed: {}", e.emit_to_string(&source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("static rough WGSL validation failed: {e:?}"));
+}
+
 #[path = "../../text/unit/directional_terminal_alpha.rs"]
 mod terminal_alpha_tests;
 

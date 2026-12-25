@@ -109,12 +109,15 @@ impl DirectionalParameterLayout {
         // Sources follow terminal data; resource partitions and terminal offsets
         // remain independent of how many optical controls the graph consumes.
         for node in program.nodes() {
-            if let Some(default) = DirectionalInputValue::from_op(&node.op) {
+            if let Some(default) =
+                DirectionalInputValue::from_op(&node.op, program.interface_roughness(node.id))
+            {
                 default.validate()?;
                 inputs.push(DirectionalInputSlot {
                     node: node.id,
                     offset_words: words,
                     default,
+                    rough_capable: program.is_rough_capable(node.id),
                 });
                 words = words
                     .checked_add(4)
@@ -188,7 +191,12 @@ fn bound_topology_words(program: &OpticalProgram) -> Result<Vec<u32>, OpticalCod
         let (tag, refs): (u32, &[OpticalNodeId]) = match &node.op {
             OpticalOp::ScalarConstant { .. } => (0, &[]),
             OpticalOp::CoverageConstant { .. } => (1, &[]),
-            OpticalOp::Interface { .. } => (2, &[]),
+            // Smooth and rough-capable interfaces share an opcode but must not
+            // share executable layout identity: rough-capable interfaces accept
+            // runtime roughness in word 2 and compile eight GGX branches.
+            OpticalOp::Interface { .. } => {
+                (if program.is_rough_capable(node.id) { 11 } else { 2 }, &[])
+            }
             OpticalOp::Medium { .. } => (3, &[]),
             OpticalOp::SurfaceClosure { schema, .. } => {
                 words.extend([4, schema.get() as u32, (schema.get() >> 32) as u32]);
@@ -291,6 +299,11 @@ impl DirectionalParameterBlock {
             if slot.default.tag() != value.tag() {
                 return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
+            if let DirectionalInputValue::Interface { roughness, .. } = value {
+                if !slot.rough_capable && *roughness != 0.0 {
+                    return Err(OpticalCodegenError::InvalidTerminalPayload);
+                }
+            }
             value.validate()?;
         }
         self.inputs.copy_from_slice(values);
@@ -311,6 +324,11 @@ impl DirectionalParameterBlock {
             .ok_or(OpticalCodegenError::InvalidTerminalPayload)?;
         if self.layout.inputs[index].default.tag() != value.tag() {
             return Err(OpticalCodegenError::InvalidTerminalPayload);
+        }
+        if let DirectionalInputValue::Interface { roughness, .. } = value {
+            if !self.layout.inputs[index].rough_capable && roughness != 0.0 {
+                return Err(OpticalCodegenError::InvalidTerminalPayload);
+            }
         }
         value.validate()?;
         self.inputs[index] = value;

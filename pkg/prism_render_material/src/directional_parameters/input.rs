@@ -15,6 +15,9 @@ pub enum DirectionalInputValue {
         eta_a: f32,
         /// Transmitted-side index of refraction.
         eta_b: f32,
+        /// Runtime GGX roughness in `[0, 1]`; only meaningful (and only
+        /// overridable) for rough-capable interfaces.
+        roughness: f32,
     },
     /// Homogeneous absorption in inverse scene units, with scene-unit thickness.
     Medium {
@@ -26,11 +29,15 @@ pub enum DirectionalInputValue {
 }
 
 impl DirectionalInputValue {
-    pub(super) fn from_op(op: &OpticalOp) -> Option<Self> {
+    pub(super) fn from_op(op: &OpticalOp, roughness: f32) -> Option<Self> {
         Some(match *op {
             OpticalOp::ScalarConstant { value } => Self::Scalar(value),
             OpticalOp::CoverageConstant { value } => Self::Coverage(value),
-            OpticalOp::Interface { eta_a, eta_b } => Self::Interface { eta_a, eta_b },
+            OpticalOp::Interface { eta_a, eta_b } => Self::Interface {
+                eta_a,
+                eta_b,
+                roughness,
+            },
             OpticalOp::Medium {
                 absorption,
                 thickness,
@@ -56,7 +63,11 @@ impl DirectionalInputValue {
     pub fn words(self) -> [u32; 4] {
         match self {
             Self::Scalar(v) | Self::Coverage(v) => [v.to_bits(), 0, 0, 0],
-            Self::Interface { eta_a, eta_b } => [eta_a.to_bits(), eta_b.to_bits(), 0, 0],
+            Self::Interface {
+                eta_a,
+                eta_b,
+                roughness,
+            } => [eta_a.to_bits(), eta_b.to_bits(), roughness.to_bits(), 0],
             Self::Medium {
                 absorption: [r, g, b],
                 thickness,
@@ -67,7 +78,11 @@ impl DirectionalInputValue {
     pub(super) fn validate(self) -> Result<(), OpticalCodegenError> {
         let valid = match self {
             Self::Scalar(v) | Self::Coverage(v) => v.is_finite() && (0.0..=1.0).contains(&v),
-            Self::Interface { eta_a, eta_b } => {
+            Self::Interface {
+                eta_a,
+                eta_b,
+                roughness,
+            } => {
                 let ratio = eta_b / eta_a;
                 eta_a.is_finite()
                     && eta_b.is_finite()
@@ -77,6 +92,8 @@ impl DirectionalInputValue {
                     && ratio >= f32::MIN_POSITIVE
                     && (ratio * ratio).is_finite()
                     && ratio * ratio >= f32::MIN_POSITIVE
+                    && roughness.is_finite()
+                    && (0.0..=1.0).contains(&roughness)
             }
             Self::Medium {
                 absorption,
@@ -106,4 +123,7 @@ pub struct DirectionalInputSlot {
     pub offset_words: u32,
     /// Definition default and the immutable type of this source slot.
     pub default: DirectionalInputValue,
+    /// Whether this source is an interface declared rough-capable at authoring
+    /// time. Smooth interfaces keep word 2 zero and never expose roughness.
+    pub rough_capable: bool,
 }

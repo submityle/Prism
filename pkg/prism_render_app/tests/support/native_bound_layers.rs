@@ -321,6 +321,7 @@ fn edit_response(
                 Some(DirectionalInputValue::Interface {
                     eta_a: 1.0,
                     eta_b: 1.0,
+                                    roughness: 0.0,
                 })
             }
             (1, DirectionalInputValue::Medium { thickness: 0.4, .. }) => {
@@ -339,6 +340,7 @@ fn edit_response(
                 Some(DirectionalInputValue::Interface {
                     eta_a: 1.4,
                     eta_b: 1.1,
+                                    roughness: 0.0,
                 })
             }
             (5, DirectionalInputValue::Scalar(_)) => Some(DirectionalInputValue::Scalar(0.65)),

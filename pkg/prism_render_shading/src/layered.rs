@@ -1,17 +1,44 @@
 //! Directional evaluation of the admitted optical DAG.
 //!
 //! Terminals keep independent OpenPBR samples and frames. Composition happens
-//! per incident direction, before integration over lights. The single-pass
-//! layer approximation maps both directions at smooth boundaries, accounts for
-//! projected measure/radiance conversion and refracted absorption path lengths.
-//! It is not a rough-interface convolution or multiple-scattering integrator.
-//! The independent path-traced oracle must remain independent of this module.
+//! per incident direction, before integration over lights. The layer
+//! approximation maps both directions through the interface microfacet
+//! branches (one lobe for smooth boundaries, a fixed GGX NDF quadrature for
+//! rough boundaries), accounts for projected measure/radiance conversion and
+//! refracted absorption path lengths.
+//!
+//! Every rough branch is weighted by a physical single-scatter NDF-quadrature
+//! weight: the sampled half vector `h` (an NDF quantile) gives the refracted
+//! direction `t`, and each side contributes
+//! `(1 - F(x·h)) * G2(cos_x, cos_t) * (x·h) / (cos_x * (n·h)) * attenuation`
+//! where `x` is the incident direction, `n` the macro normal, `F` the
+//! two-polarization dielectric Fresnel term and `G2` the height-correlated
+//! Smith masking function. The view factor carries `1/eta^2`; the light factor
+//! carries `cos_light / cos_t`. The product is symmetric in (view, light), the
+//! branch weight (`1 / branch_count`) is applied once, and the `G1` factor
+//! cancels between NDF quadrature and the VNDF sampling weight. Smooth
+//! interfaces (`roughness <= 0`) reproduce the analytic Fresnel/absorption
+//! beam exactly. An index-matched interface (`eta = 1`) is a lossless
+//! refraction identity (only absorption along the path).
+//!
+//! Interface reflection is a continuous GGX/Fresnel lobe on the macro normal
+//! (smooth interfaces keep their delta semantics and evaluate transmission
+//! only). Interlayer multiple scattering is bounded by a one-term analytic
+//! internal-return series per layer. Rough interfaces use the rough internal
+//! return factor `E_rough = 2 * integral R_internal_rough(c) * exp(-2 sigma d /
+//! c) * c dc`, evaluated with the same 16 cosine samples as the smooth
+//! scheme and an 8-point NDF quadrature for the rough internal reflectance; no
+//! path tracer or unbounded loop is involved.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::cell::RefCell;
 use prism_render_material::{
     directional_parameters::{DirectionalInputValue, DirectionalParameterBlock},
     directional_transport::{DirectionalTransportPlan, TransportOp},
+    rough_transport::{
+        fresnel_dielectric, ggx_lobe_normal, ggx_ndf, perturb_normal as perturb_interface_normal,
+        smith_g2,
+    },
     ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram,
 };
 
@@ -153,6 +180,7 @@ enum Op {
     Layer {
         top: usize,
         eta: f32,
+        roughness: f32,
         absorption: [f32; 3],
         thickness: f32,
         interface_slot: usize,
@@ -193,6 +221,9 @@ struct Value {
     emission: [f32; 3],
     beam_in: [f32; 3],
     beam_out: [f32; 3],
+    /// Effective diffuse-ish albedo of the subtree, used only to bound the
+    /// interlayer internal-return series.
+    albedo: [f32; 3],
     coverage: f32,
 }
 
@@ -202,6 +233,7 @@ struct ScopeState {
     light: [f32; 3],
     exit: [f32; 3],
     entry: [f32; 3],
+    lobe_weight: f32,
     view_open: bool,
     light_open: bool,
 }
@@ -218,6 +250,10 @@ pub struct LayeredWorkspace {
     normals: Vec<[f32; 3]>,
     contexts: Vec<Option<PreparedTerminal>>,
     scopes: Vec<ScopeState>,
+    /// Per-layer bounded internal-return factor. Computed once during
+    /// preparation (it depends only on layer parameters and the macro normal)
+    /// instead of once per branch node.
+    return_factors: Vec<[f32; 3]>,
     view: [f32; 3],
     geometry_normal: [f32; 3],
     prepared: bool,
@@ -337,6 +373,7 @@ impl CompiledLayeredResponse {
                     Op::Layer {
                         top: index(top)?,
                         eta,
+                        roughness: program.interface_roughness(interface),
                         absorption: *absorption,
                         thickness: *thickness,
                         interface_slot: input_slot(interface)?,
@@ -396,6 +433,7 @@ impl CompiledLayeredResponse {
             normals: vec![[0.0; 3]; self.ops.len()],
             contexts: vec![None; self.transport.nodes.len()],
             scopes: vec![ScopeState::default(); self.transport.scopes.len()],
+            return_factors: vec![[0.0; 3]; self.ops.len()],
             view: [0.0; 3],
             geometry_normal: [0.0; 3],
             prepared: false,
@@ -496,14 +534,18 @@ impl CompiledLayeredResponse {
                     }
                     Op::Layer {
                         eta,
+                        roughness,
                         absorption,
                         thickness,
                         interface_slot,
                         medium_slot,
                         ..
                     } => {
-                        let DirectionalInputValue::Interface { eta_a, eta_b } =
-                            inputs[*interface_slot]
+                        let DirectionalInputValue::Interface {
+                            eta_a,
+                            eta_b,
+                            roughness: roughness_value,
+                        } = inputs[*interface_slot]
                         else {
                             return Err(LayeredEvaluationError::InputLayoutMismatch);
                         };
@@ -515,6 +557,7 @@ impl CompiledLayeredResponse {
                             return Err(LayeredEvaluationError::InputLayoutMismatch);
                         };
                         *eta = eta_b / eta_a;
+                        *roughness = roughness_value;
                         *absorption = value;
                         *thickness = depth;
                     }
@@ -575,6 +618,25 @@ impl CompiledLayeredResponse {
                 Op::Layer { top, .. } => workspace.normals[top],
             };
         }
+        for index in 0..workspace.ops.len() {
+            if let Op::Layer {
+                top,
+                eta,
+                roughness,
+                absorption,
+                thickness,
+                ..
+            } = workspace.ops[index]
+            {
+                workspace.return_factors[index] = internal_return_factor(
+                    workspace.normals[top],
+                    eta,
+                    roughness,
+                    absorption,
+                    thickness,
+                );
+            }
+        }
         workspace.scopes[0] = ScopeState {
             view: workspace.view,
             view_open: true,
@@ -586,6 +648,7 @@ impl CompiledLayeredResponse {
             let Op::Layer {
                 top,
                 eta,
+                roughness,
                 absorption,
                 thickness,
                 ..
@@ -593,17 +656,45 @@ impl CompiledLayeredResponse {
             else {
                 unreachable!()
             };
+            let macro_normal = workspace.normals[top];
+            // The same perturbed interface normal is used for both
+            // directions. A per-direction "facing" tilt would make the view
+            // and light paths sample different normals and break reciprocity.
+            let interface_normal = if scope.branch_count > 1 {
+                if roughness > 0.0 {
+                    perturb_interface_normal(
+                        macro_normal,
+                        ggx_lobe_normal(roughness, scope.branch, scope.branch_count),
+                    )
+                } else {
+                    macro_normal
+                }
+            } else {
+                perturb_interface_normal(macro_normal, [0.0, 0.0, 1.0])
+            };
             let mapped = map_interface(
                 parent.view,
-                workspace.normals[top],
+                interface_normal,
                 eta,
                 absorption,
                 thickness,
             )?;
+            let weights = interface_branch_weight(
+                parent.view,
+                macro_normal,
+                interface_normal,
+                &mapped,
+                eta,
+                roughness,
+                absorption,
+                thickness,
+                true,
+            );
             workspace.scopes[scope_index] = ScopeState {
                 view: mapped.direction,
-                exit: mul_scalar(mapped.beam, mapped.inverse_eta_sq),
-                view_open: parent.view_open && mapped.open,
+                exit: weights.unwrap_or([0.0; 3]),
+                lobe_weight: scope.lobe_weight,
+                view_open: parent.view_open && weights.is_some(),
                 ..Default::default()
             };
         }
@@ -725,6 +816,7 @@ impl CompiledLayeredResponse {
                 let Op::Layer {
                     top,
                     eta,
+                    roughness,
                     absorption,
                     thickness,
                     ..
@@ -732,16 +824,40 @@ impl CompiledLayeredResponse {
                 else {
                     unreachable!()
                 };
+                let macro_normal = workspace.normals[top];
+                let interface_normal = if scope.branch_count > 1 {
+                    if roughness > 0.0 {
+                        perturb_interface_normal(
+                            macro_normal,
+                            ggx_lobe_normal(roughness, scope.branch, scope.branch_count),
+                        )
+                    } else {
+                        macro_normal
+                    }
+                } else {
+                    perturb_interface_normal(macro_normal, [0.0, 0.0, 1.0])
+                };
                 let mapped = map_interface(
                     parent.light,
-                    workspace.normals[top],
+                    interface_normal,
                     eta,
                     absorption,
                     thickness,
                 )?;
+                let weights = interface_branch_weight(
+                    parent.light,
+                    macro_normal,
+                    interface_normal,
+                    &mapped,
+                    eta,
+                    roughness,
+                    absorption,
+                    thickness,
+                    false,
+                );
                 workspace.scopes[index].light = mapped.direction;
-                workspace.scopes[index].light_open = parent.light_open && mapped.open;
-                workspace.scopes[index].entry = mul_scalar(mapped.beam, mapped.angular_ratio);
+                workspace.scopes[index].light_open = parent.light_open && weights.is_some();
+                workspace.scopes[index].entry = weights.unwrap_or([0.0; 3]);
             }
         }
         for (index, node) in self.transport.nodes.iter().enumerate() {
@@ -755,6 +871,10 @@ impl CompiledLayeredResponse {
                     let mut value = Value {
                         beam_in: terminal.beam_transmittance,
                         beam_out: terminal.beam_transmittance,
+                        albedo: clamp_unit3(mul_scalar(
+                            terminal.surface.base_color,
+                            terminal.surface.base_weight.clamp(0.0, 1.0),
+                        )),
                         coverage: terminal.surface.geometry_opacity,
                         emission: if scope.view_open {
                             terminal.surface.emissive
@@ -799,6 +919,7 @@ impl CompiledLayeredResponse {
                         emission: mix3(a.emission, b.emission, weight),
                         beam_in: mix3(a.beam_in, b.beam_in, weight),
                         beam_out: mix3(a.beam_out, b.beam_out, weight),
+                        albedo: mix3(a.albedo, b.albedo, weight),
                         coverage: a.coverage * (1.0 - weight) + b.coverage * weight,
                     }
                 }
@@ -812,24 +933,130 @@ impl CompiledLayeredResponse {
                     }
                 }
                 TransportOp::Layer {
-                    top,
+                    top: top_index,
                     bottom,
                     bottom_scope,
+                    previous,
                 } => {
-                    let top = workspace.values[top];
+                    let Op::Layer {
+                        eta,
+                        roughness,
+                        absorption,
+                        thickness,
+                        ..
+                    } = workspace.ops[source]
+                    else {
+                        unreachable!()
+                    };
+                    let top = workspace.values[top_index];
                     let bottom = workspace.values[bottom];
-                    let outgoing = workspace.scopes[bottom_scope].exit;
-                    let incoming = light.map_or([1.0; 3], |_| workspace.scopes[bottom_scope].entry);
+                    let branch_scope = workspace.scopes[bottom_scope];
+                    let weight = branch_scope.lobe_weight;
+                    let outgoing = branch_scope.exit;
+                    let incoming = light.map_or([1.0; 3], |_| branch_scope.entry);
                     let entry = mul(top.beam_in, incoming);
                     let exit = mul(top.beam_out, outgoing);
-                    let round_trip = mul(entry, exit);
+                    // Bounded interlayer multiple scattering: every internal
+                    // return factor is the directional Fresnel reflectance
+                    // integrated against the two-way medium attenuation. The
+                    // one-term series 1/(1 - albedo * E) accounts for repeated
+                    // return/re-reflect trips of the diffuse-ish bottom
+                    // subtree. It only rescales the round-trip transmission
+                    // into the bottom subtree, so emission, beams and coverage
+                    // keep their single-pass semantics.
+                    let return_factor = workspace.return_factors[source];
+                    let mut gain = [1.0f32; 3];
+                    for channel in 0..3 {
+                        gain[channel] = multiple_scattering_gain(
+                            bottom.albedo[channel],
+                            return_factor[channel],
+                        );
+                    }
+                    let round_trip = mul(mul_scalar(mul(entry, exit), weight), gain);
+                    let previous_value = previous.map(|index| workspace.values[index]);
+                    let base_direct = previous_value.map_or(top.direct, |v| v.direct);
+                    let base_transmission =
+                        previous_value.map_or(top.transmission, |v| v.transmission);
+                    let base_emission = previous_value.map_or(top.emission, |v| v.emission);
+                    let base_beam_in = previous_value.map_or([0.0; 3], |v| v.beam_in);
+                    let base_beam_out = previous_value.map_or([0.0; 3], |v| v.beam_out);
+                    let base_coverage =
+                        previous_value.map_or(top.coverage * bottom.coverage, |v| v.coverage);
+                    let mut direct = add(base_direct, mul(round_trip, bottom.direct));
+                    // Continuous rough-interface reflection: a single GGX /
+                    // Smith / dielectric-Fresnel lobe evaluated at (view,
+                    // light) on the macro normal. It is a distinct lobe, not a
+                    // branch, so it is added once (first branch) and never
+                    // multiplied by the branch weight. Smooth interfaces keep
+                    // their delta reflectance and remain transmission-only in
+                    // continuous evaluation.
+                    if previous.is_none() && self.transport.scopes[bottom_scope].branch == 0 {
+                        if let Some(light_sample) =
+                            light.filter(|_| scope.view_open && scope.light_open)
+                        {
+                            let normal = workspace.normals[self.transport_ops[top_index]];
+                            if roughness > 0.0
+                                && dot(scope.light, workspace.geometry_normal) > 0.0
+                                && dot(scope.view, workspace.geometry_normal) > 0.0
+                            {
+                                let response = interface_reflection_response(
+                                    normal,
+                                    scope.view,
+                                    scope.light,
+                                    eta,
+                                    roughness,
+                                );
+                                if response > 0.0 {
+                                    let beam = mul(top.beam_in, top.beam_out);
+                                    let scale = response * light_sample.visibility;
+                                    let reflected = [
+                                        beam[0] * light_sample.illuminance[0] * scale,
+                                        beam[1] * light_sample.illuminance[1] * scale,
+                                        beam[2] * light_sample.illuminance[2] * scale,
+                                    ];
+                                    direct = add(direct, reflected);
+                                }
+                            }
+                        }
+                    }
+                    let tangent_factor = interface_beam(1.0, eta, [0.0; 3], 0.0)[0];
+                    let normal_reflectance = (1.0 - tangent_factor).clamp(0.0, 1.0);
+                    let transmitted = interface_beam(1.0, eta, absorption, thickness);
+                    let mut albedo = [0.0f32; 3];
+                    for channel in 0..3 {
+                        albedo[channel] = clamp01(
+                            normal_reflectance
+                                + transmitted[channel] * bottom.albedo[channel] * gain[channel],
+                        );
+                    }
                     Value {
-                        direct: add(top.direct, mul(round_trip, bottom.direct)),
-                        transmission: add(top.transmission, mul(round_trip, bottom.transmission)),
-                        emission: add(top.emission, mul(exit, bottom.emission)),
-                        beam_in: mul(entry, bottom.beam_in),
-                        beam_out: mul(exit, bottom.beam_out),
-                        coverage: top.coverage * bottom.coverage,
+                        direct,
+                        transmission: add(
+                            base_transmission,
+                            mul(round_trip, bottom.transmission),
+                        ),
+                        emission: add(
+                            base_emission,
+                            mul_scalar(mul(exit, bottom.emission), weight),
+                        ),
+                        // The lobe weight belongs to the branch selection: it
+                        // multiplies every branch-level contribution exactly
+                        // once. direct/transmission/emission/beam_out already
+                        // carry it through `round_trip`/`weighted_exit`; beam_in
+                        // must carry the same weight so a nested rough layer
+                        // averages its light-side beam instead of summing all
+                        // lobes (which would scale nested energy by the lobe
+                        // count).
+                        beam_in: add(
+                            base_beam_in,
+                            mul(mul_scalar(entry, weight), bottom.beam_in),
+                        ),
+                        beam_out: add(
+                            base_beam_out,
+                            mul(mul_scalar(exit, weight), bottom.beam_out),
+                        ),
+                        albedo,
+                        coverage: base_coverage,
                     }
                 }
             };
@@ -1028,6 +1255,259 @@ fn interface_beam(cosine: f32, eta: f32, absorption: [f32; 3], thickness: f32) -
     core::array::from_fn(|c| {
         transmission * prism_math::ops::exp(-absorption[c] * thickness / cos_t.max(1.0e-6))
     })
+}
+
+/// Rough internal reflectance averaged over an 8-point NDF quadrature.
+///
+/// With `h` an NDF quantile and `x_c` the internal incident direction of
+/// cosine `c`, this is `E_NDF[F(c_h, 1/eta) * G2(c, c_l) * (x·h)/(c * (n·h))]`
+/// restricted to reflected directions with `c_l = 2(c·h)(h·n) - c > 0`. The
+/// `G1` factor of the VNDF weight cancels against the NDF density. It is
+/// symmetric with the transmission branch weight used by the scope states.
+fn rough_internal_reflectance(
+    macro_normal: [f32; 3],
+    cosine: f32,
+    roughness: f32,
+    eta: f32,
+) -> f32 {
+    const SAMPLES: usize = 8;
+    if !(cosine > 1.0e-6) || !(eta > 0.0) || !eta.is_finite() {
+        return 0.0;
+    }
+    let helper = if macro_normal[2].abs() >= 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let tangent = normalize_or(cross(helper, macro_normal), [1.0, 0.0, 0.0]);
+    let sin_theta = (1.0 - cosine * cosine).max(0.0).sqrt();
+    let incident = add(
+        mul_scalar(tangent, sin_theta),
+        mul_scalar(macro_normal, cosine),
+    );
+    let inverse_eta = 1.0 / eta;
+    let mut sum = 0.0f32;
+    for sample in 0..SAMPLES {
+        let half = perturb_interface_normal(
+            macro_normal,
+            ggx_lobe_normal(roughness, sample, SAMPLES),
+        );
+        let cos_h = dot(incident, half);
+        let cos_nh = dot(macro_normal, half);
+        if !(cos_h > 1.0e-6) || !(cos_nh > 1.0e-6) {
+            continue;
+        }
+        let cos_l = 2.0 * cos_h * cos_nh - cosine;
+        if !(cos_l > 1.0e-6) {
+            continue;
+        }
+        let fresnel =
+            (1.0 - interface_beam(cos_h.min(1.0), inverse_eta, [0.0; 3], 0.0)[0]).clamp(0.0, 1.0);
+        let geometry = smith_g2(cosine, cos_l.min(1.0), roughness);
+        let term = fresnel * geometry * (cos_h / (cosine * cos_nh));
+        if term.is_finite() && term > 0.0 {
+            sum += term;
+        }
+    }
+    (sum / SAMPLES as f32).clamp(0.0, 1.0)
+}
+
+/// Bounded internal-return factor of one interface / medium pair.
+///
+/// `E = integral_0^1 R_in(c) exp(-2 sigma d / c) 2c dc` with `R_in` the
+/// unpolarized dielectric reflectance for a ray travelling inside the layer
+/// and `c` its internal cosine. The interval is split at the critical angle
+/// `c_crit = sqrt(1 - 1/eta^2)` (when `eta > 1`); each part is integrated
+/// with an 8-point midpoint rule after removing the critical-angle
+/// square-root singularity. Smooth interfaces use the analytic Fresnel
+/// reflectance directly; rough interfaces replace it with
+/// [`rough_internal_reflectance`] at the same 16 cosine samples. The same
+/// scheme is emitted verbatim in WGSL, keeping CPU and GPU numerically
+/// identical while every loop bound stays a compile-time constant (8 + 8).
+fn internal_return_factor(
+    macro_normal: [f32; 3],
+    eta: f32,
+    roughness: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+) -> [f32; 3] {
+    const STEPS: usize = 8;
+    let mut result = [0.0f32; 3];
+    if !(eta > 0.0) || !eta.is_finite() {
+        return result;
+    }
+    let rough = roughness > 1.0e-6;
+    let attenuation = |channel: usize, cosine: f32| -> f32 {
+        let depth = absorption[channel] * thickness;
+        if depth <= 0.0 {
+            1.0
+        } else {
+            (-2.0 * depth / cosine.max(1.0e-6)).exp()
+        }
+    };
+    let reflectance = |cosine: f32| -> f32 {
+        if rough {
+            rough_internal_reflectance(macro_normal, cosine, roughness, eta)
+        } else {
+            (1.0 - interface_beam(cosine.max(1.0e-6), 1.0 / eta, [0.0; 3], 0.0)[0]).clamp(0.0, 1.0)
+        }
+    };
+    if eta > 1.0 {
+        let critical = (1.0 - 1.0 / (eta * eta)).max(0.0).sqrt();
+        let part_weight = critical * critical / STEPS as f32;
+        for step in 0..STEPS {
+            let v = (step as f32 + 0.5) / STEPS as f32;
+            let cosine = critical * v.sqrt();
+            let reflection = reflectance(cosine);
+            for channel in 0..3 {
+                result[channel] += part_weight * reflection * attenuation(channel, cosine);
+            }
+        }
+    }
+    // u = cos^2(exterior): c(u) = sqrt(1 - (1-u)/eta^2), 2c dc = du/eta^2.
+    let lower = (1.0 - eta * eta).max(0.0);
+    for step in 0..STEPS {
+        let u = lower + (1.0 - lower) * ((step as f32 + 0.5) / STEPS as f32);
+        let cosine = (1.0 - (1.0 - u) / (eta * eta)).max(0.0).sqrt();
+        let reflection = reflectance(cosine);
+        let weight = (1.0 - lower) / (STEPS as f32 * eta * eta);
+        for channel in 0..3 {
+            result[channel] += reflection * weight * attenuation(channel, cosine);
+        }
+    }
+    for value in &mut result {
+        *value = value.clamp(0.0, 0.999);
+    }
+    result
+}
+
+/// Physical single-scatter branch weight for one side of a rough interface.
+///
+/// Given the incident direction `x` (view or light, in the parent scope), the
+/// macro normal `n`, the sampled interface half vector `h` and the refracted
+/// direction `t` from [`map_interface`], the per-side amplitude is
+/// `(1 - F(x·h)) * G2(cos_x, cos_t) * (x·h) / (cos_x * (n·h)) * attenuation`.
+/// The view side additionally carries `1/eta^2` (radiance conversion) and the
+/// light side carries `cos_light / cos_t` (irradiance measure change), so the
+/// product of the two sides is symmetric in (view, light) and equals the
+/// reference VNDF-sampled GGX single-scatter transmission integrand with the
+/// shared NDF quadrature weight applied once. Smooth interfaces (`h = n`)
+/// reduce exactly to the analytic Fresnel/absorption beam. An index-matched
+/// interface (`eta == 1`) is a lossless refraction identity (absorption
+/// only). Returns `None` when the branch is closed or grazing-degenerate.
+fn interface_branch_weight(
+    direction: [f32; 3],
+    macro_normal: [f32; 3],
+    interface_normal: [f32; 3],
+    mapped: &InterfaceMapping,
+    eta: f32,
+    roughness: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+    view: bool,
+) -> Option<[f32; 3]> {
+    if !mapped.open || !(eta > 0.0) || !eta.is_finite() {
+        return None;
+    }
+    let cos_x = dot(direction, macro_normal);
+    let cos_t = dot(mapped.direction, macro_normal);
+    let cos_nh = dot(macro_normal, interface_normal);
+    let cos_xh = dot(direction, interface_normal);
+    if !(cos_x > 1.0e-6) || !(cos_t > 1.0e-6) || !(cos_nh > 1.0e-6) || !(cos_xh > 0.0) {
+        return None;
+    }
+    let attenuation = |channel: usize| -> f32 {
+        let depth = absorption[channel] * thickness;
+        if depth <= 0.0 {
+            1.0
+        } else {
+            prism_math::ops::exp(-depth / cos_t.max(1.0e-6))
+        }
+    };
+    if eta == 1.0 {
+        let weights = core::array::from_fn(|channel| attenuation(channel).clamp(0.0, 1.0));
+        return Some(weights);
+    }
+    let transmission = interface_beam(cos_xh.min(1.0), eta, [0.0; 3], 0.0)[0].clamp(0.0, 1.0);
+    let geometry = smith_g2(cos_x.min(1.0), cos_t.min(1.0), roughness);
+    let ratio = if view {
+        cos_xh / (cos_x * cos_nh)
+    } else {
+        cos_xh / (cos_nh * cos_t.max(1.0e-6))
+    };
+    let weight = transmission
+        * geometry
+        * ratio
+        * if view { mapped.inverse_eta_sq } else { 1.0 };
+    if !weight.is_finite() || weight < 0.0 {
+        return None;
+    }
+    let mut result = [0.0f32; 3];
+    for channel in 0..3 {
+        result[channel] = weight * attenuation(channel);
+    }
+    if !finite3(result) || !nonnegative3(result) {
+        return None;
+    }
+    Some(result)
+}
+
+/// Gain of the geometric series of internal returns (one bounded term).
+fn multiple_scattering_gain(albedo: f32, return_factor: f32) -> f32 {
+    let product = albedo.clamp(0.0, 1.0) * return_factor.clamp(0.0, 0.999);
+    (1.0 - product).max(1.0e-3).recip()
+}
+
+/// Continuous dielectric reflection lobe response `f * cos(light, n)`.
+///
+/// GGX NDF, height-correlated Smith G2 and two-polarization Fresnel evaluated
+/// at the half vector. It is symmetric in (view, light). Smooth interfaces
+/// (`roughness <= 0`) have no continuous lobe: their reflection is a delta
+/// and handled outside continuous evaluation.
+fn interface_reflection_response(
+    normal: [f32; 3],
+    view: [f32; 3],
+    light: [f32; 3],
+    eta: f32,
+    roughness: f32,
+) -> f32 {
+    if !(roughness > 0.0) || !(eta > 0.0) {
+        return 0.0;
+    }
+    let cos_light = dot(light, normal);
+    let cos_view = dot(view, normal);
+    if cos_light <= 0.0 || cos_view <= 0.0 {
+        return 0.0;
+    }
+    let half = normalize_or(add(view, light), normal);
+    let n_dot_h = dot(normal, half);
+    let v_dot_h = dot(view, half);
+    if n_dot_h <= 0.0 || v_dot_h <= 0.0 {
+        return 0.0;
+    }
+    let distribution = ggx_ndf(n_dot_h, roughness);
+    let ci = cos_light.min(1.0).max(1.0e-6);
+    let co = cos_view.min(1.0).max(1.0e-6);
+    let geometry = smith_g2(ci, co, roughness);
+    let fresnel = fresnel_dielectric(v_dot_h, 1.0, eta);
+    let response = distribution * geometry * fresnel * cos_light / (4.0 * ci * co);
+    if response.is_finite() && response > 0.0 {
+        response
+    } else {
+        0.0
+    }
+}
+
+fn clamp01(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn clamp_unit3(color: [f32; 3]) -> [f32; 3] {
+    [clamp01(color[0]), clamp01(color[1]), clamp01(color[2])]
 }
 
 fn finite3(value: [f32; 3]) -> bool {
