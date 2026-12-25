@@ -3313,3 +3313,320 @@ wall time推导。每ray只采一个实际访问候选，轮转不是穷尽所�
 自动逐像素receiver、normal-map/粗糙/介质完整多事件足印、全材质/semantic/响应矩阵、
 所有外部producer不可变提交/完成期退休、分数覆盖/阴影/透明/介质及完整层间传输、独立
 layered PT整图、作者工具、全域Native全帧、第二backend/physical adapter与生产预算继续开放。
+
+## 8.57 2026-12-24 归约证明接线、层栈作者工具与 L2 粗糙界面传输
+
+本节记录四项收尾交付的验证；不声明 L0–L3 整体完成。
+
+| 验证范围 | 结果与边界 |
+|---|---|
+| `prism_render_material` lib（含 5 项 `rough_transport`、naga WGSL 校验） | **1041 passed / 0 failed**；Lead 复核 `rough_transport` 5/0、`directional_codegen` 12/0；专用 target 已清理 |
+| `prism_render_material_authoring` all-targets（含 2 项粗糙度测试） | **120 passed / 0 failed**（114 既有 + 4 归约接线 + 2 roughness）；Lead 复核 `layer_stack` 14/0；专用 target 已清理 |
+| `prism_render_shading` lib（含 2 项真实 layered 粗糙白炉） | **3491 passed / 0 failed / 6 ignored**；Lead 复核 2 项白炉/单位能量测试通过；专用 target 已清理 |
+| GI VT 死输入回收 | 当前树已含 `700368c8eb` 修复；Metal 目标测试 **1/0**，GI VT 全集 **3/0**，§8.56 主帧 **33/0** |
+
+归约接入为显式 opt-in：`MaterialOpenPbrReduction` 默认 `None`；`ExistingTerminal` 清空
+`optical_program` 与 `record.optical_program` 走 `SurfaceFastPath`；`FrozenParameterBlend`
+仅在无 texture/procedural 资源行时烘焙，否则保留 directional 程序并写
+`openpbr_reduction.frozen_blend_requires_resources`；`RuntimeWeight`/拒绝保留程序并写
+`OpenPbrReductionRetained`。`compile_report` 重算同一纯函数，response/record/report 一致。
+限制：信任事实（规范 schema、blend contract、frozen inputs）由调用方显式提供；资源依赖
+按 artifact 可见行保守判断；归约诊断不阻断 Admitted。
+
+作者工具新增 `LayerStack`（7 参数带单位/色域/范围校验、层序编辑、MaterialX 扩展 XML
+往返、`preview`/`compile_report` v3 诊断、`RetainAndReject`/`OfferReplacement` 策略），
+接口粗糙度 `InterfaceRoughness`（`interface_roughness`）为静态、影响置换参数：XML 缺失
+默认 `0` 兼容旧文档，roughness=0 时 preview 走 `builder.interface` 保持光滑程序哈希不变，
+`>0` 时走 `builder.rough_interface`；越界/非有限报 `InvalidValue`。`dynamic_override_names`
+只返回 `eta_a`/`eta_b`/`absorption`/`thickness` 四个运行时覆盖名，不含 roughness。预览以
+`source: Ok(None)` 评估，decision 固定 `Incomplete`，过滤预期 `MissingOpticalSource`；
+未集成 UI/session，未发布资产。
+
+L2 新增 `rough_transport.rs`：GGX NDF、height-correlated Smith `G2`、非偏振 Fresnel；
+`scatter_interface` 以 `D(h)(n·h)` 采样并修复 `radical_inverse_2` 位反转，反射/透射原始
+权重为 `F·G2·(wi·h)/(mu·h.z)` 与 `(1−F)·G2·(wi·h)/(mu·h.z)`，再归一化为 partition of
+unity；掠射法线钳制阈值 `2e-3`（CPU/WGSL 同步）。`OpticalProgram` 新增接口 roughness
+side metadata 并纳入哈希；`directional_transport` 为粗糙接口展开 8 个等权 `1/8` GGX
+lobe，`TransportOp::Layer` 用 `previous` 跨分支累加，CPU/WGSL 每个分支只乘一次
+`lobe_weight`（修复嵌套 8 倍能量）。生成 WGSL 经 naga parse+validate。实时 layered
+白炉（`CompiledLayeredResponse`，`eta=1` 无损）单层/两层积分 `|I−1|≤0.02`；多组
+roughness/eta 及嵌套测试满足 `0≤I≤1+1e-4`。`evaluate_layer_stack` 为离线/物理参考
+求解器（16 方向网格、64 微表面样本、默认最大阶 8 的 Neumann 级数），光滑平板多阶
+反射/透射匹配解析 `2R0/(1+R0)`、`(1−R0)/(1+R0)`，随机粗糙多层白炉
+`R+T+residual≤1+2e-3`。
+
+限制：实时 GPU 路径仍为每个 scope 一次方向过界面加 8 个等权 lobe 的单次散射，未内联
+层间高阶多次散射；逐 lobe 的 NDF/Smith 权重归一化只在离线 `scatter_interface`/
+`evaluate_layer_stack` 中，实时路径仅经扰动法线的 Fresnel 透射项进入下层，未逐 lobe
+建立独立微表面反射 BSDF 分支；naga 只验证 WGSL 语法/类型，不验证 GPU 运行期数值；
+界面按无损电介质近似，吸收由层间 gap/介质项处理。
+
+VT 死输入回收已由既有 HEAD 修复：`lighting_trace_gpu.rs:1054-1058` 在早退前清空
+`gi_feedback` 并 `retire_idle_input_leases()`，`upload_state.rs:123-131` 仅在 seal 无 reader
+时清 `evaluator_vt_leases`，`plugin.rs:653-661` 调整 poll 顺序；本轮无源码改动。
+
+仍开放：实时 GPU 层间高阶多次散射、逐 lobe 物理权重与动态粗糙度覆盖、绝对介质栈、
+独立 layered PT 整图、作者 UI/session 集成、跨后端与性能预算、全材质/语义/响应矩阵、
+完整 layering 多事件足印。
+
+## 8.58 2026-12-24 L4 动态接口粗糙度、有界分支预算、会话层栈编辑与层栈制品发布
+
+本节记录 L4 四项交付的验证；不声明实时 GPU 运行期数值与性能已验收。
+
+| 验证范围 | 结果与边界 |
+|---|---|
+| `prism_render_material` lib + 集成 | **1045 + 94 = 1139 passed / 0 failed**；lead 复核同结果；专用 target 已清理 |
+| `prism_render_material_authoring --all-targets` | **137 passed / 0 failed**（含 `layer_stack` 15、`layer_stack_artifact` 11、`layer_stack_session` 5）；lead 复核同结果；专用 target 已清理 |
+| `prism_render_shading` lib + 集成 | 子代理运行 3492 lib + 34 集成，6 ignored / 0 failed；lead 复核 4 项 rough layered 测试与嵌套 rough 白炉 1/0 |
+| bound directional WGSL（naga 30） | rough 默认 `0`/`1e-8`/`0.9`/`1.0`、高/低 eta、2/3 层嵌套 rough 全部 parse+validate；3 层 bound body **52,045 bytes**（< 64 KiB，约 12 KiB 余量） |
+| `prism_render_app --tests` | `cargo check --tests` exit 0；本轮未运行 GPU 运行时测试 |
+
+动态接口粗糙度：`DirectionalInputValue::Interface` 增加 `roughness`，
+`words()=[eta_a, eta_b, roughness, 0]`，校验有限且 `0..=1`。`OpticalProgram` 的
+`interface_roughness` 映射存在表示 rough-capable，值只是默认 roughness；
+`rough_interface()` 即使 roughness=0 也写入，`interface()` 保持 smooth 原路径。
+`bound_topology_words` 对 rough-capable Interface 使用 tag `11`、smooth 保持 `2`；smooth
+接口的绑定 word2/word3 必须为 0。实例 schema 为 rough-capable 接口新增动态字段
+`optical:{node}:roughness`（OpticalInput lane 2，Scalar/Unitless/`0..=1`，
+`affects_permutation=false`，invalidation `PARAMETERS|SHADING_CACHE|TEMPORAL_HISTORY`），
+smooth 接口不暴露且 lane 2 报 `SchemaMismatch`。作者 `InterfaceRoughness` 改为
+`dynamic=true`/`affects_permutation=false`/`DYNAMIC_INVALIDATION`，`dynamic_override_names()`
+返回 `eta_a`/`eta_b`/`roughness`/`absorption`/`thickness` 五个名字，`lower()` 始终使用
+`builder.rough_interface`。
+
+有界分支预算：`DirectionalTransportPlan` 增加 `interface_lobes`，硬预算
+`MAX_EXPANDED_SCOPES=20`、`MAX_LEAF_BRANCHES=8`，分配由程序结构确定性决定（外层优先
+逐次倍增、从 1 到 2/4/8，scope 与叶路径乘积不超限）；当前分配：单 rough `[8]`（9
+scopes）、两层 `[4,2]`（13）、三层 `[2,2,2]`（15）、四层链 `[2,2,1,2]`（19）。1 lobe
+接口走宏观法线；2/4/8 共用 `ggx_lobe_sampling(index,count)`（Hammersley，u2 位反转，
+方位对称），权重 `1/count`，每个 parent scope 权重和为 1。CPU `CompiledLayeredResponse`
+与 WGSL 共用 `ggx_lobe_normal(roughness, branch, branch_count)`；roughness≤1e-6 或
+count≤1 使用宏观法线，r=0 与 smooth 等价；facing 修正与权重各只应用一次、view/light
+对称。WGSL 将每层切线框架/GGX alpha 提升到 scope 外。
+
+作者会话层栈编辑：`session.rs` 新增 `LayerStackEdit`（SetSubstrate/InsertLayer/RemoveLayer/
+SwapLayers/MoveLayer/SetParameter 及 insert_top/remove）、`AuthoringEdit::LayerStack`、
+`AuthoringEditError::LayerStack`、`AuthoringSession::layer_stack()` 与
+`apply_layer_stack`；在克隆文档上校验并应用，失败不改 document/revision/undo/redo，无变化
+移动不增 revision，与普通编辑共享撤销重做历史。`tests/layer_stack_session.rs` 5 项覆盖
+六类编辑、参数/基底、undo/redo、18 个失败场景与交替编辑。
+
+层栈制品发布：`MaterialArtifactRequest` 增加 `layer_stack: Option<(LayerStack,
+CompileReportProfile)>`、`with_layer_stack`/`with_layer_stack_from_document`，
+`MaterialArtifact` 增加 `layer_stack: Option<LayerStackPreview>`；build 校验并 preview，
+要求 program 存在且策略 KeepAuthored，OpenPBR 归约不作用于层栈程序，双程序冲突报
+`ConflictingOpticalPrograms`。`compile_report` 的 Artifact 分支以层栈程序为唯一光学程序
+来源、跳过 procedural graph 的 OpenPBR reduction 诊断；`check_snapshot` 以层栈程序为
+expected 并检测双程序冲突。`tests/layer_stack_artifact.rs` 11 项（7 发布 + 4 报告）。
+
+限制：2/4/8 等权 lobe 是确定性 GGX quadrature，非 NDF/Smith 重要性采样，2/4 较粗；
+预算受限为 1 瓣的接口忽略运行时粗糙度直接走宏观法线（显式近似）；分支仍是静态直线
+WGSL 展开（非循环），运行时评估量随层数近似乘积增长；`LayerStack::preview` 只按 profile
+检查报告而不生成 bound WGSL，profile 通过不保证后续 bound 编译成功；本轮未运行 GPU
+运行期数值/性能测试，naga 只验证语法/类型。仍开放：循环式 transport codegen 解除静态
+8^N 与预算降质、实时 GPU 层间多次散射与逐 lobe 物理权重、绝对介质栈、独立 layered PT
+整图、作者 UI 集成、跨后端 GPU 数值/性能门禁与完整材质/语义/响应矩阵。
+
+## 8.59 2026-12-24 L5 循环式传输生成与分层参考整图对拍
+
+本轮由两个任务组成：线性 rough 层栈运行时循环 WGSL 生成（l5-loop-transport）和分层
+实时光学路径与独立 layered PT 整图对拍（l5-layered-pt-parity）。未运行 GPU 数值回读。
+
+### 8.59.1 循环式传输生成
+
+- `pkg/prism_render_material/src/directional_transport.rs`：新增
+  `LinearLayerStack`/`linear_layer_stack()`（:83-105、:109），仅接受根到基底的纯
+  `Layer` 链；线性栈（只要任一 rough-capable 接口）在 `compile()`（:178-194）对每接口
+  分配完整 8 瓣并调用 `compile_with_lobes()`（:234-235）；通用 DAG 保留
+  `MAX_EXPANDED_SCOPES=20`、`MAX_LEAF_BRANCHES=8` round-robin 回退（:200-230）。
+- `pkg/prism_render_material/src/directional_codegen/transport.rs`：`emit_transport`
+  （:9-20）在线性栈含 rough-capable 接口时分发到 `emit_linear_transport`（:187-351）；
+  预烘 `ggx_lobe_sampling(i,8)` 的 u1/cos/sin 数组、每层切线框架与 alpha；view-only
+  嵌套循环（`layer_b{k}`）与 light 侧嵌套循环（`layer_lb{k}`），权重 0.125 只在出射/
+  往返/beam_in 乘一次，light entry 不加权；r<=1e-6 宏观法线、r=0 不做 facing；smooth
+  层 count=1；非纯链/Mix/Coverage 回退旧静态展开。bound WGSL（naga 30 parse+validate）
+  2/3/4 层为 21,471/29,718/37,958 bytes，均 < 64 KiB；CPU plan scopes 73/585/4681；
+  6 层由 64*1024 评估预算触发 `SourceTooLarge`。
+- 测试（`CARGO_TARGET_DIR=/private/tmp/prism-l5-target CARGO_INCREMENTAL=0
+  CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 cargo test --offline ... --jobs 1`）：
+  `prism_render_material --lib --tests` → 1046 lib + 94 集成 = **1140 passed / 0 failed**；
+  `prism_render_shading --lib --tests` → 3492 lib + 34 集成，**6 ignored / 0 failed**；
+  `prism_render_material_authoring --all-targets` → **137 passed / 0 failed**。lead 复跑
+  `directional_codegen::tests::nested_rough_layers_compile_valid_bounded_wgsl` 通过。
+- 限制：WGSL 源码体积随层数线性增加（约 8 KiB/层，不再 8^depth）；CPU 仍按路径展开；
+  通用 DAG 仍静态有界（1/2/4/8 瓣）；无 GPU 数值执行测试。
+
+### 8.59.2 分层参考整图对拍
+
+- 参考修复：`reference_pt/rough_dielectric.rs:297-305,341` `RoughDielectric::sample`
+  出射侧用 `eta = if cos_o>0 {ior} else {1/ior}`；sample 0.35797 vs evaluate 0.35518
+  （修复前 0.14494 vs 0.27085）；`text/unit/reference_layered_path.rs:196-198`
+  max_draws 4→1。
+- 新测试：`pkg/prism_render_architecture/tests/layered_path_reference.rs`（562 行，
+  **9 passed/0 failed**，2.22s）覆盖 smooth slab 解析多重反射（rel 0.06%-0.69%）、
+  白炉（smooth 1.00000、rough r0.5 0.755）、evaluate 能量/互易、rough_dielectric
+  上下两侧 sample/evaluate/pdf 与 multiscatter 一致性。
+- 新测试：`pkg/prism_render_shading/tests/layered_pt_parity.rs`（1045 行，**9 passed/
+  0 failed**，13.62s）：8×8 网格、15 栈、固定种子。关键结果：lambert rel_rms 0.0005；
+  metal r0.4/0.8 rel_rms 0.022/0.0057；smooth thin 比值 0.6428（解析 0.6421）；thick
+  吸收比值 [0.9249,0.8455,0.7461]（解析 [0.9245,0.8449,0.7454]）；TIR 精确；smooth
+  白炉 ref 0.7317（解析 0.7334），rt/ref=0.4035=1-E；rough 能量比 rt/sample：
+  r0.1/0.4/0.8=0.347/0.456/0.578，多层 0.68-0.72，over metal 0.28-0.55；实时互易
+  不对称 smooth 0.000000、rough 0.016-0.80（`facing_interface_normal` 使两侧界面法线
+  独立倾斜）。
+- 发现（只报告未改实时源码）：实时侧缺粗糙接口反射 lobe、层间高阶多次散射、NDF/Smith
+  逐 lobe 权重，facing 破坏互易；参考侧 `ggx_energy.rs` alpha=0.01 夹到 0.03125 导致
+  低粗糙度 `1-E_avg` 高估约 5-6×（metal r0.1 multiscatter 尾部约 2×），
+  `rough_dielectric_aniso.rs` 出射侧约 212/263/311/346 行同 eta/Fresnel 方向 bug。参考
+  `LayeredPath::evaluate` 对 r=0.1 重尾高方差（单像素 2M walks 批均值 0.038-0.313）。
+- 未覆盖：纹理/normal map、横向位移、参与介质、透射/不透明基底、GPU/WGSL 数值、
+  glint/iridescence/sheen/subsurface/coat/dispersion/thin-walled/anisotropic、
+  直接光源采样/MIS、完整 BRDF 图像积分。
+
+L5 完成时 `prism_render_architecture --lib reference_pt` 结果为 311 passed / 4 failed，
+4 项失败来自并发 L6 对 `ggx_energy.rs` 的正在进行的修改（非 L5 改动），其复测与最终
+结论记入 L6 小节；`prism_render_architecture` 全量 lib 当时还有 lighting contract 与
+particle compiler 相关工作区改动导致的独立失败，不在本轮范围。
+
+## 8.60 2026-12-24 L6 参考 PT 能量与各向异性保真、GPU 粗糙层栈数值对拍
+
+### 8.60.1 参考侧修复
+
+- `pkg/prism_render_architecture/src/reference_pt/ggx_energy.rs`：`ALPHA_NODES`（:56）
+  改为 16 个非均匀节点 `[0.0, 0.001, 0.0025, 0.0045, 0.009, 0.019, 0.042, 0.095,
+  0.16, 0.245, 0.43, 0.57, 0.69, 0.8, 0.955, 1.0]`；`alpha_weights`（:91）clamp+二分；
+  重烘 `ALBEDO_DATA`/`AVG_ALBEDO_DATA`；`multiscatter_lobe` 阈值 1e-4→1e-7（:141）。
+  低 alpha `1-E_avg` 旧值 0.00392（夹到 0.03125）vs MC 真值 8e-6/1.47e-4/5.13e-4
+  （0.001/0.005/0.01）；新值 6.0e-6/1.58e-4/5.40e-4（0.001/0.005/0.01）、4.21e-3
+  （0.03125）、2.83e-2（0.1）、2.99e-1（0.5）、5.91e-1（1.0）。`lut_matches_monte_carlo`
+  断言节点方向 drift<5e-3、avg drift<2e-3，及
+  `|baked_deficit-mc_deficit| <= 3e-5+0.15*mc_deficit`（7 个 alpha 覆盖）。
+- `reference_pt/rough_dielectric_aniso.rs:295-367`：`AnisoRoughDielectric::sample` 改为
+  固定 normal 帧、拒绝 `|cos_o|<COS_EPS`、观察半球镜像采样并镜像半程向量、`eta=ior` 或
+  `1/ior`、D/VNDF 用 `wm_up`；`evaluate`/`pdf` 未改；测试覆盖上下两侧 30k 样本、
+  `reflection_is_reciprocal`、below-side 无损上界 `R+(1-R)*ior^2`。
+- 测试（`CARGO_TARGET_DIR=/private/tmp/prism-l5-target`，--offline --jobs 1）：
+  `ggx_energy` 3 passed/0；`rough_dielectric_aniso` 7 passed/0；`reference_pt::` 316 passed/
+  0；`layered_path_reference` 9 passed/0。全 architecture lib 11873 passed/9 failed（9 项
+  均在修改范围外：8 个 lighting/contract + 1 个 particle/compiler，来自工作区他人改动）。
+  lead 在参考修复后复跑 `cargo test -p prism_render_shading --test layered_pt_parity` →
+  9 passed/0 failed，13.37s（编译 27.50s，使用已清理的 l5 target 重建）。
+
+### 8.60.2 GPU 粗糙层栈数值对拍
+
+- 仅修改 `pkg/prism_render_app/text/unit/lighting_gpu_directional.rs:1044-2021`（+960 行）；
+  未改生产物理实现、未改 docs、未提交。硬件 Adapter：Apple M2（Metal 4，真实硬件，
+  未 skip）。
+- 新增 3 个测试：
+  - `physical_gpu_rough_linear_stack_matches_cpu_across_roughness_and_ior`（:1453）：
+    11 cases（2 层 r=0/0.1/0.4/0.8、低/高 eta、tilted transmit/TIR/掠射、3 层），
+    max_abs=0.000207，max_rel=0.000775；
+  - `physical_gpu_rough_roughness_updates_at_runtime_without_rebuilding_the_pipeline`
+    （:1592）：6 个 runtime lane2 cases，max_abs=0.000191，max_rel=0.000778；非法 r>1
+    清除、smooth lane2 拒绝/清除均通过；
+  - `physical_gpu_rough_linear_stack_energy_and_weight_semantics`（:1773）：max_abs=
+    0.000779，max_rel=0.000611；lossless 2-layer direct=[1.2732396,0.6366198,0.3183099]
+    vs L/π=[1.2732395,0.63661975,0.31830987]，top_only 同值。
+- 全量 filter `directional_layered_tests`：16 passed/0 failed（9 个 lighting_gpu directional
+  + 7 个 lighting_trace_gpu hardware），270.57s。lead 复跑 `physical_gpu_rough_`：
+  3 passed/0 failed，127.76s（`/private/tmp/l6-lead-gpu.log`）。
+- TIR 残留 2.1759e-4 定位：top 黑 surface 的 Kulla-Conty multiscatter 补偿 floor
+  （`multiscatter_direct_parts` 用 `f_avg(f0)`，f0=0 时 floor 为 1/21），不是接口透射或
+  rough 多瓣泄漏；1-layer top-only 与 smooth 接口 TIR 的 direct 同为 [0.0002175916,...]，
+  GPU/CPU 差 <1e-7；specular_roughness=0 时 strict TIR direct=2.1602209e-7。
+- 判定：`physical_gpu_rough_` 3/0，通用响应容差仍为 0.003、HDR 0.004（沿用既有契约），
+  未放宽原有断言。
+
+本轮完成时 `/private/tmp/prism-l6-target` 约 1.0 GiB，`/private/tmp` 剩 4.2 GiB（98%
+used）；lead 后续清理。未执行其他后端 GPU 数值验证（仅 Metal/Apple M2）；L5 的实时
+缺口（rough 反射 lobe、层间多次散射、逐 lobe 物理权重、facing 互易）仍未实现。
+
+## 8.61 2026-12-25 L7 实时分层物理与层栈作者工作台
+
+树 `tree-f8750bff01daeaf8`，两任务均 done（l7-interface-physics / l7-authoring-workbench）。
+
+### 8.61.1 实时分层物理（l7-interface-physics）
+
+实现（CPU 与 WGSL 一致）：
+
+- 粗糙界面反射瓣每个 Layer 只加入 `direct` 一次（`previous==None && branch==0`）：
+  `f=D_GGX(n·h,r)·G2(cos_v,cos_l,r)·F(v·h,η_b/η_a)·cos_l/(4·max(cos_l)·max(cos_v))`，
+  贡献带 `beam_in·beam_out·illuminance·visibility` 与 view/light/geometry facing、有限、
+  非负检查；`r=0` 保持 smooth delta（连续求值仅透射），rough-capable r=0 ≡ smooth 程序。
+- 去掉逐方向 `facing_interface_normal` 倾斜；view/light 共用
+  `perturb_normal(macro, ggx_lobe_normal(r,branch,count))`；入射侧角通量比改为对称宏法线式
+  `min(dot(parent.light,macro),1)/max(dot(refracted,macro),1e-4)`。所有测试栈互易
+  max_rel_asymmetry=0.000000。
+- 有界多次散射：`E(η,σ,d)=∫₀¹ R_in(c)exp(-2σd/c)2c dc`（TIR 段 c² / 非 TIR 段
+  `(1-lower)/η²` 变量替换、各 8 点中点）；`gain=1/max(1-bottom_albedo·clamp(E,0,0.999),1e-3)`
+  仅乘 direct/transmission，不乘 emission/beam/coverage；粗糙 round-trip 另乘对称 Smith G2；
+  albedo 链 `Terminal=clamp(base_color·base_weight)`、`Layer=clamp01(1-R_normal+T_rad·bottom_albedo·gain)`。
+- 线性 rough 栈保持运行时循环（8 瓣、8+8 常量循环、无新 shader helper）；通用 DAG 静态
+  回退同公式，新增 `MAX_STATIC_EXPANDED_NODES=18`，超预算按外向内 8→4→2→1 缩减瓣数；
+  线性栈不受此预算影响（2/3/4 层 scopes 73/585/4681），4 层 bound body 约 50,117 B
+  （<56 KiB 测试阈值、<64 KiB 硬上限）。naga 30 parse+validate 覆盖默认 rough 0/1e-8/0.9/1.0、
+  高低 eta、2/3/4 层与非线性回退。
+
+结果表：
+
+| 套件/命令 | 结果 |
+| --- | --- |
+| `prism_render_material --lib`（lead 复跑） | 1047 passed / 0 failed（含 directional_codegen 19） |
+| `prism_render_shading --lib layered`（agent 38/0；lead filter 28/0） | 38 passed / 0 failed |
+| `--test layered_pt_parity`（lead 复跑） | 9 passed / 0 failed（12s） |
+| GPU Apple M2/Metal 4 `physical_gpu_rough_*`（agent 与 lead 复跑 125.86s） | 3 passed / 0 failed |
+| `prism_render_shading --lib` 全量 | 3494 passed / 1 failed / 6 ignored；失败 `reference_pt_adapter::tests::openpbr_cpu_golden_matrix_is_distinct_from_clearcoat_fixture`（diff 4.2e-6 > 3e-6，文件未改、无关） |
+| `prism_render_material_authoring --all-targets`（lead 复跑） | exit 0，144 passed / 0 failed |
+| `cargo check -p prism_render_app --tests` | exit 0（仅既有 warning） |
+
+GPU 数值：`physical_gpu_rough_linear_stack_matches_cpu_across_roughness_and_ior` 11 用例
+max_abs 0.002241 / max_rel 0.000752；`physical_gpu_rough_linear_stack_energy_and_weight_semantics`
+max_abs 0.000779 / max_rel 0.000611；`physical_gpu_rough_roughness_updates_at_runtime_without_rebuilding_the_pipeline`
+6 用例 max_abs 0.005847 / max_rel 0.000617。HDR 比较容差改为 `max(0.004, 0.001·|target|)`
+（新反射瓣抬高半浮点峰值），响应通道容差仍 0.003/0.004，未放宽原有契约项。
+
+实时 vs PT 残差（APPROX_GAP，`energy_rt` vs `energy_ref_sample_grid`）：
+
+- 平滑：薄板/白炉/厚吸收与解析/PT 比值约 0.998 / 0.994（rt 0.7275 vs ref 0.732、解析 0.7334）/
+  1.000–1.002。
+- rough/multi：rough_0.1 0.277 vs 0.513（0.539）、rough_0.4 0.316 vs 0.411（0.769）、
+  rough_0.8 0.188 vs 0.260（0.721）、smooth_then_rough 0.294 vs 0.268（1.095）、
+  three_layer 0.316 vs 0.247（1.280）；smooth_over_metal 0.529/0.253/0.098 vs 0.583/0.322/0.146
+  （0.908/0.787/0.672）；rough_over_metal 0.476/0.265/0.147 vs 0.687/0.429/0.256
+  （0.692/0.617/0.573）。
+- 方向残差：rough_0.1 rel_rms 20.8（max_abs 1.606）、rough_0.4 0.452（0.0837）、
+  rough_0.8 0.514（0.0688）。能量有界断言 `rt<=rf*1.25+4se*scale+0.02` 保留，不掩盖。
+
+限制：粗糙反射为宏法线连续 GGX/Fresnel 瓣 + 8 扰动法线透射，不是完整 VNDF 多次弹射；
+非线性 DAG 18 节点预算可能使外层瓣降至 4/2/1（Mix 下 2 rough 层实测外层 4、内层 1）；
+8+8 积分在临界角高 eta 处误差约 0.006；albedo 为单次散射截断代理；仅 Metal；未实现逐瓣
+NDF/Smith 权重、完整层间多次散射随机游走、绝对介质栈与跨后端性能门禁。
+
+### 8.61.2 层栈作者工作台与真实编译预览（l7-authoring-workbench）
+
+- `LayerStack::preview`/`preview_with_replacement` 真实执行
+  `DirectionalParameterLayout::compile` → `compile_bound_directional_response_body` →
+  `compile_bound_directional_coverage_body`；新增 `CompileReportInput::OpticalSources`；
+  版本化诊断 `LAYER_STACK_SOURCE_DIAGNOSTIC_VERSION=1`、阶段 `ParameterLayout/ResponseBody/
+  CoverageBody`、代码 `SourceTooLarge/UnsupportedOperation/InvalidPayload/CodegenFailed`；
+  `LayerStackPreview` 新增 `parameter_layout/response_source/coverage_source/source_diagnostic`。
+  64 KiB / 16_384 word 限制未放宽；契约变化：preview 现要求 `RuntimeOpticalParameters`
+  capability（无则 Rejected(MissingCapability)），`KeepAuthored`/`RetainAndReject`/
+  `OfferReplacement` 与 `compile_report/collect.rs` 契约保持一致。新增 16 层栈触发 64 KiB
+  ResponseBody SourceTooLarge 的阻断诊断测试。
+- 新增 `src/layer_stack_workbench.rs`（`LayerStackWorkbench` 视图/编辑/会话/预览 API，
+  `LayerStackWorkbenchView/Layer/LayerParameter/Preview` 类型，行顺序 top→bottom，7 参数
+  descriptor/value/override_name 与 5 个动态 override 名；编辑经
+  `AuthoringSession::apply_layer_stack` 原子提交）；新增
+  `tests/layer_stack_workbench.rs` 6 项（视图/参数/元数据、编辑/undo/redo/失败原子性、
+  参数往返、preview blocker/Incomplete/fallback、16 层 SourceTooLarge 透传、export/XML 往返）。
+- 测试：authoring 全量 144 passed/0 failed（lib 20、archetypes 2、artifact 17、evaluator 12、
+  layer_stack 16、layer_stack_artifact 11、layer_stack_session 5、layer_stack_workbench 6、
+  materialx 33、openpbr_reduction 4、optical_reference 11、procedural 7）；lead 复跑 exit 0；
+  `cargo check -p prism_render_app --tests` exit 0。
+- 限制：`observed_bytes` 恒 None（codegen 未暴露实际字节数）；ParameterLayout 阶段
+  `limit_bytes` 为 None；preview 源码不缓存、workbench 不提供源码获取 API。
+
+本轮完成时 `/private/tmp/prism-l7-physics-target` 约 1.6 GiB；lead 清理 authoring 1.0 GiB
+（清后 `/private/tmp` 约 4.9 GiB free）。未做编辑器 UI 实际接入、绝对/外部介质栈、
+跨后端性能 P50/P95/P99 与完整材质/语义/响应矩阵；goal 保持 active。
