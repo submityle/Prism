@@ -3293,6 +3293,47 @@ L9 在 L7/L8 的实时分层物理与作者工作台基础上补齐两条工程�
   阻断，`cargo test -p prism_editor_app --tests` 被既有 `controller_validation.rs`
   CloneCounter 问题阻断；`prism_render_shading` 1 项既有无关 golden 漂移失败。
 
+#### 17.7.45 L10：分层表面字段矩阵与整图 PT 对拍（2026-12-25）
+
+**17.7.45.1 终端表面字段与界面/拓扑 CPU↔GPU 矩阵**
+
+- 新增 `pkg/prism_render_app/text/unit/lighting_gpu_layered_matrix.rs`（1376 行，5 个测试，
+  经 `lighting_gpu_directional.rs` 接入），全部复用生产 compile/prepare/direct 路径。
+- 覆盖：bound 2 层字段矩阵 16 case/14 active（thin film dielectric/metal、coat、
+  coat+anisotropy、sheen、transmission、thin-walled transmission、anisotropy、subsurface、
+  roughness、emission、coverage alpha=0.45、glint 惰性形状、coat+sheen+thin film 与
+  aniso+coat+thin film 组合；active delta>1e-4）；界面静态 11 case（smooth/rough/TIR、
+  吸收零/薄/厚、倾斜透射）；DAG 静态回退 5 case（Mix/Coverage/LayerOverMix）；惰性/
+  fail-closed 与确定性预算 2 个 CPU-only 测试。
+- 数值：字段矩阵 max_abs 0.011688 / max_rel 0.000929（HDR half 误差主导，每 lane 容差
+  0.003）；界面 max_abs 0.003312 / max_rel 0.000815；DAG max_abs 0.002438 /
+  max_rel 0.000760。预算：bound-2l 31819B、bound-3l 43096B、static-mix 42459/46890B、
+  static-coverage 44949/49185B、static-layer-over-mix 37617/40309B，均 <64KiB 硬上限
+  且 ≤56KiB 上限；源码确定性、brace、prepare/direct 次数、lobe 分配与 plan caps 均有断言。
+- 已知 inert/unsupported：`glint_weight`/`measured_weight` 被
+  `DirectionalOpticalTerminal::validate()` 拒绝（仅形状字段接纳且惰性）；
+  `normal_variance` 仅接纳+惰性（分层传输暂无 variance-aware lobe）。矩阵未发现真实
+  CPU/WGSL 不一致，未改生产代码。
+
+**17.7.45.2 实时分层响应与独立参考 PT 整图对拍**
+
+- 新增 `pkg/prism_render_shading/tests/layered_pt_image_parity.rs`（1484 行，2 测试，未改
+  src）。24×24 height-field 图像（每像素独立 position/UV/法线/tangent/view/light，
+  min cos_view 0.717、min cos_light 0.681），13 栈能量图 + 5 栈方向图；固定种子、显式
+  per-stack 样本预算；输出 RMSE/PSNR/rel_rms/参考噪声/能量比/p50-p95-p99/max/最差像素/
+  通道比。能量图 rel_rms：lambert 0.0000、metal 0.0079、smooth_thin 0.0208（参考噪声
+  0.0214）、smooth_thick 0.0323（0.0312）、tir 0.0096（0.0091）与噪声底一致；rough 单层
+  rel 0.0579–0.1110、ratio 0.9785/1.0040/0.9175；smooth_then_rough 0.0947/1.0721；
+  three_layer 0.1845/1.1515；smooth_over_metal 0.1375/1.1296；rough_over_metal
+  0.0890/1.0621；rough_0.4_white 0.0601/1.0083。方向图（可分辨 5 栈）rel：lambert 0.0000、
+  metal 0.0011、smooth_thin 0.0123、smooth_thick 0.0090、tir 0.0096。每栈按窄带断言，
+  未用统一放宽阈值掩盖已知近似差。
+- 观察：实时 rough 传输路径枚举 `path_branches * branch_count`（`LOBE_SAMPLES=64`），
+  K 个 rough 接口展开 64^K 条路径，three_layer 单次 evaluate_direct 约 170µs；这是既有
+  求值器设计而非 bug，是测试预算与环境限制的来源。
+- 参考仍只支持平面平行层栈与不透明 Lambert/GGX 导体基底；rough 点值方向图参考噪声大，
+  仅对 5 个可分辨栈做方向图断言；three_layer 参考 16 spp/batch（噪声约 9.9%）。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

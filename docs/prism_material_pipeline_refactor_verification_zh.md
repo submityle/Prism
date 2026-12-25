@@ -3771,3 +3771,66 @@ parse+validate。
 `native_bound_layers.rs:573,679` E0283 阻断；CPU 耗时门禁使用宽松上限；goal 保持
 active，剩余路线（绝对/外部介质栈、跨后端性能 P50/P95/P99、完整材质/语义/响应矩阵、
 Native 主帧 readback 等）未完成。
+
+## 8.64 2026-12-25 L10 分层表面字段矩阵与整图 PT 对拍
+
+### 8.64.1 终端表面字段与界面/拓扑 CPU↔GPU 矩阵
+
+新增 `pkg/prism_render_app/text/unit/lighting_gpu_layered_matrix.rs`（1376 行，5 tests，
+经 `lighting_gpu_directional.rs` 接入）。
+
+| 测试 | 用例 | 结果 |
+|---|---|---|
+| `physical_gpu_layered_surface_field_matrix_matches_cpu_bound` | 16 cases/14 active（bound 2 层） | max_abs 0.011688 / max_rel 0.000929（HDR half 误差）；active delta>1e-4 |
+| `physical_gpu_layered_interface_matrix_static_matches_cpu` | 11 cases（smooth/rough/TIR/吸收厚度） | max_abs 0.003312 / max_rel 0.000815 |
+| `physical_gpu_layered_dag_static_fallback_with_fields_matches_cpu` | 5 cases（Mix/Coverage/LayerOverMix） | max_abs 0.002438 / max_rel 0.000760 |
+| `layered_terminal_matrix_fail_closed_and_inert_fields` | CPU-only | pass |
+| `layered_matrix_source_budgets_and_cost_metrics_are_deterministic` | CPU-only | pass |
+
+GPU 5/5（264.16s，Apple M2 Metal 4，serial）。预算：bound-2l 31819B、bound-3l 43096B、
+static-mix 42459/46890B、static-coverage 44949/49185B、static-layer-over-mix
+37617/40309B，均 <64KiB 且 ≤56KiB。未发现 CPU/WGSL 真实不一致，未改生产代码。
+
+限制：`glint_weight`/`measured_weight` 被 `DirectionalOpticalTerminal::validate()` 拒绝，
+仅覆盖惰性形状字段（glint_roughness/density/bin_half_width/footprint）；
+`normal_variance` 仅接纳+惰性（分层传输暂无 variance-aware lobe）；app 无直接 naga
+依赖（naga 由 material 既有 2/3/4 层与静态回退测试覆盖）；
+`cargo check -p prism_render_app --tests` 仍被既有 `native_bound_layers.rs` E0283 阻断。
+
+### 8.64.2 实时分层响应与独立参考 PT 整图对拍
+
+新增 `pkg/prism_render_shading/tests/layered_pt_image_parity.rs`（1484 行，2 tests）。
+24×24 height-field 图像（576 像素，每像素独立 position/UV/法线/tangent/view/light），
+13 栈能量图 + 5 栈方向图；固定种子与显式预算；未改 src。
+
+| 栈 | 能量图 rel_rms | 参考噪声 | 能量比 | 方向图 rel_rms |
+|---|---|---|---|---|
+| lambert | 0.0000 | 0.0000 | 1.0000 | 0.0000 |
+| metal_r0.4 | 0.0079 | 0.0072 | 1.0030 | 0.0011 |
+| smooth_thin_1.5 | 0.0208 | 0.0214 | 0.9966 | 0.0123 |
+| smooth_thick_absorbing | 0.0323 | 0.0312 | 0.9986 | 0.0090 |
+| rough_0.1 | 0.0601 | 0.0523 | 0.9785 | — |
+| rough_0.4 | 0.0579 | 0.0578 | 1.0040 | — |
+| rough_0.8 | 0.1110 | 0.0681 | 0.9175 | — |
+| smooth_then_rough | 0.0947 | 0.0598 | 1.0721 | — |
+| three_layer | 0.1845 | 0.0992 | 1.1515 | — |
+| smooth_over_metal | 0.1375 | 0.0154 | 1.1296 | — |
+| rough_over_metal | 0.0890 | 0.0419 | 1.0621 | — |
+| tir_smooth | 0.0096 | 0.0091 | 1.0010 | 0.0096 |
+| rough_0.4_white | 0.0601 | 0.0281 | 1.0083 | — |
+
+通道比：smooth_over_metal [1.1446,1.1254,1.0642]；rough_over_metal [1.0819,1.0556,1.0076]。
+按栈窄带断言（lambert rel≤0.005、smooth rel≤0.05、metal rel≤0.03、rough_0.8 rel≤0.14、
+three_layer rel≤0.22/ratio 1.10..1.20 等），未放宽统一阈值。残差来源：rough 为实时宏法线+
+固定 8×8 NDF 求积近似；多层/涂层为已知内部多次散射近似；smooth/metal/TIR 与参考噪声底
+一致。未发现参考 evaluate/sample 或实时方向处理真实 bug。
+
+回归（agent）：`layered_pt_parity` 10/0（32.99s）、shading layered lib 39/0、
+`layered_allocation` 3/0、`layered_path_reference` 9/0（2.15s）、reference_pt lib 316/0；
+lead 复跑 `layered_pt_image_parity` 2/0（26.71s）。
+
+限制：参考仅平面平行层栈（无几何/纹理/横向位移）与不透明基底；图像只改变每像素 world
+法线/view/light/UV；rough 点值方向图参考噪声大，方向图仅断言 5 个可分辨栈；three_layer
+参考 16 spp/batch（噪声 9.9%）。实时 objective：`LOBES=64` 路径展开导致 three_layer 单次
+evaluate_direct ≈170µs（K 个 rough 接口 64^K 路径），是既有求值器设计不是 bug。目标保持
+active，剩余路线见 §17.8。
