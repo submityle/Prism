@@ -3243,6 +3243,56 @@ goal 继续保留。
   近似）；粗糙透射仍是 8 分位半向量近似，不是完整 VNDF 随机游走多次弹射；仅 Metal
   实测；`evaluate_layer_stack` 仍为离线参考。
 
+#### 17.7.44 L9：作者闭环与非线性静态回退门禁（2026-12-25）
+
+L9 在 L7/L8 的实时分层物理与作者工作台基础上补齐两条工程闭环。
+
+**17.7.44.1 作者闭环**
+
+- `layer_stack_validation.rs`：`LayerStackValidationOptions` 新增 `time_budget: Option<Duration>`，
+  以及 `bounded()`（4×4 方向网格、4 batches、64 energy samples、1024 events/roulette、128
+  evaluation walks、1_000_000 draws）与 `bounded_within(Duration)`。时间预算只在方向性
+  检查和参考检查两个阶段边界检查，超时追加 `time_budget_exhausted` issue 并把剩余检查标为
+  skipped；不设时间预算时结果逐位确定。
+- `layer_stack_workbench.rs`：新增 `LayerStackWorkbenchValidationError`、
+  `apply_edits`（先在克隆上回放全部编辑，全部成功才提交，原子）、`save`/`save_xml`（导出后
+  标记 clean revision）、`validate`/`validate_bounded`/`validate_bounded_within`（不修改
+  stack/document/revision/history/selection）。
+- 编辑器 `material_panel.rs`：每层 7 个参数与 substrate 均可经 Commit 编辑（非法值只置
+  state error、不改文档/历史）；工具栏新增 `material:save`、`material:save-xml`、
+  `material:validate`；验证结果显式缓存，编辑后标 stale，下一次显式 Validate 才刷新；
+  `build()` 只渲染缓存状态，不做重计算、不 panic。默认 options 为 `bounded_within(5s)`，
+  provider 缺省为 None（验证结果为 Incomplete）。
+
+**17.7.44.2 非线性 DAG 静态回退修复与预算门禁**
+
+- 修复 `directional_codegen/transport.rs` 静态回退中 rough-capable 接口被分配
+  `branch_count == 1`（宏法线单瓣）时的两个问题：branch weight 之前传入字面 `0.0` 粗糙度
+  （CPU 用实际 roughness 计算 Smith G2），且漏掉了连续 GGX 反射瓣。现按
+  `program.is_rough_capable(interface)` 使用运行时 `layer_rough{j}` 与反射瓣，
+  `layer_bw` 的 beam 权重仍只在 `branch_count > 1` 时应用。
+- `directional_transport.rs`：公开 `MAX_STATIC_EXPANDED_NODES`（18）。
+- `prism_render_shading::layered`：新增 `LayeredTransportCost { operations, transport_nodes,
+  transport_scopes, terminal_evaluations, leaf_branches }` 与
+  `CompiledLayeredResponse::transport_cost()`，计数由降级工作确定性得出，不依赖时钟。
+- 门禁测试（3 拓扑）：mix-two-rough-layers 13 nodes / 6 scopes / 4 leaf_branches /
+  40423B static / 44894B bound；coverage-two-layer 14 / 7 / 4 / 44916B / 49184B；
+  rough-layer-over-mix 17 / 5 / 4 / 37576B / 40310B。静态与 bound body 均 naga 30
+  parse+validate，<56 KiB 测试上限与 64 KiB 硬上限；plan caps（nodes ≤18、scopes ≤20、
+  leaf branches ≤8、lobe 权重和=1）由测试断言。
+- GPU 新增：`physical_gpu_nonlinear_rough_dag_static_fallback_matches_cpu`（12 用例，
+  max_abs 0.000946 / max_rel 0.000959）与
+  `physical_gpu_nonlinear_rough_dag_runtime_roughness_updates_match_cpu`（6 用例，
+  max_abs 0.001823 / max_rel 0.000845）；既有 `physical_gpu_rough_*` 3/3 通过。
+
+**17.7.44.3 验证与限制**
+
+- 测试计数见 `docs/prism_material_pipeline_refactor_verification_zh.md` §8.63。
+- 限制：时间预算仅在阶段边界截断，短预算下结果可能随机器时序变化；GPU 仅 Metal 实测；
+  `cargo test -p prism_render_app` 非 lib 目标被既有无关 `native_bound_layers.rs` E0283
+  阻断，`cargo test -p prism_editor_app --tests` 被既有 `controller_validation.rs`
+  CloneCounter 问题阻断；`prism_render_shading` 1 项既有无关 golden 漂移失败。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

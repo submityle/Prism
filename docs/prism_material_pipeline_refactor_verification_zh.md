@@ -3712,3 +3712,62 @@ max_rel_asymmetry 0.000000–0.000001。
   基底为近似）；`evaluate_layer_stack` 仍为离线参考。
 - 仅 Metal 实测；未做绝对/外部介质栈、跨后端性能 P50/P95/P99、完整材质/语义/响应
   矩阵与编辑器完整闭环；goal 保持 active。
+
+## 8.63 2026-12-25 L9 作者闭环与非线性静态回退门禁
+
+### 8.63.1 作者闭环（authoring + editor）
+
+- `LayerStackValidationOptions::time_budget`、`bounded()`、`bounded_within()` 已加入：
+  bounded 预设为 4×4 方向网格、4 batches、64 energy samples、1024 events/roulette、
+  128 evaluation walks、1_000_000 draws；时间预算在方向/参考阶段边界检查，超时记
+  `time_budget_exhausted` 并跳过剩余检查；不设时间预算时结果确定。
+- `LayerStackWorkbench`：`apply_edits` 原子批编辑、`save`/`save_xml` 导出并 mark clean、
+  `validate`/`validate_bounded`/`validate_bounded_within` 不修改文档/修订/历史/选择、
+  明确的 `LayerStackWorkbenchValidationError`。
+- 编辑器 `material_panel.rs`：7 个层参数与 substrate 的 Commit 编辑、`material:save`、
+  `material:save-xml`、`material:validate` 工具栏动作、显式缓存验证状态与编辑后 stale
+  标记；`build()` 只渲染缓存状态。
+
+| 检查 | 结果 |
+|---|---|
+| `prism_render_material_authoring --all-targets`（agent） | 160 passed / 0 failed |
+| lead 复跑 `--test layer_stack_workbench --test layer_stack_validation` | 11 passed + 10 passed |
+| `prism_editor_app --lib`（agent） | 97 passed / 0 failed |
+| lead 复跑 `material_panel_tests` | 11 passed / 0 failed |
+| `cargo test -p prism_editor_app --tests` | 被既有无关 `controller_validation.rs` CloneCounter 问题阻断 |
+
+限制：时间预算只在阶段边界截断，短预算下结果可能随机器时序变化（文档已注明）；缺
+provider 的验证为 Incomplete。
+
+### 8.63.2 非线性 DAG 静态回退修复与预算门禁
+
+- 修复静态回退中 rough-capable 接口 `branch_count == 1` 时 branch weight 使用字面 0.0
+  粗糙度（缺 Smith G2）并漏连续 GGX 反射瓣的问题（mix_head_on 曾 abs 0.0989，运行时
+  r=(0.05,0.3) 曾 abs 7.96）。
+- 新增 `LayeredTransportCost` 与 `transport_cost()`；公开
+  `MAX_STATIC_EXPANDED_NODES = 18`。
+
+| 拓扑 | nodes/18 | scopes/20 | leaf_branches | lobes | staticB | boundB |
+|---|---|---|---|---|---|---|
+| mix-two-rough-layers | 13 | 6 | 4 | [1,4] | 40423 | 44894 |
+| coverage-two-layer | 14 | 7 | 4 | [2,2] | 44916 | 49184 |
+| rough-layer-over-mix | 17 | 5 | 4 | [4] | 37576 | 40310 |
+
+cap：`MAX_RESPONSE_BODY_BYTES=64KiB`、`STATIC_FALLBACK_SOURCE_BUDGET=56KiB`、
+`MAX_EXPANDED_SCOPES=20`、`MAX_LEAF_BRANCHES=8`；静态与 bound body 均通过 naga 30
+parse+validate。
+
+| 检查 | 结果 |
+|---|---|
+| GPU `physical_gpu_nonlinear_rough_dag_static_fallback_matches_cpu` | 12 用例 passed，max_abs 0.000946 / max_rel 0.000959 |
+| GPU `physical_gpu_nonlinear_rough_dag_runtime_roughness_updates_match_cpu` | 6 用例 passed，max_abs 0.001823 / max_rel 0.000845 |
+| GPU 既有 `physical_gpu_rough_*`（agent） | 3/3 passed（147.35s） |
+| `prism_render_material --lib`（agent） | 1048 passed / 0 failed |
+| `prism_render_material_authoring --lib`（agent） | 21 passed / 0 failed |
+| `prism_render_shading --lib`（agent） | 3495 passed / 1 failed / 6 ignored（既有无关 golden 漂移） |
+| lead 复跑三处定向测试 | material 1/0、authoring 2/0、shading 1/0 |
+
+限制：GPU 仅 Metal 实测；`prism_render_app` 非 lib 集成测试被既有
+`native_bound_layers.rs:573,679` E0283 阻断；CPU 耗时门禁使用宽松上限；goal 保持
+active，剩余路线（绝对/外部介质栈、跨后端性能 P50/P95/P99、完整材质/语义/响应矩阵、
+Native 主帧 readback 等）未完成。
