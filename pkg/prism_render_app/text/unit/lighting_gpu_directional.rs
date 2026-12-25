@@ -2507,3 +2507,7 @@ fn physical_gpu_nonlinear_rough_dag_runtime_roughness_updates_match_cpu() {
         sequence.len()
     );
 }
+
+mod layered_surface_matrix {
+    include!("lighting_gpu_layered_matrix.rs");
+}
