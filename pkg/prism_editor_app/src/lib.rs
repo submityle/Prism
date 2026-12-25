@@ -85,7 +85,7 @@ pub use desktop_ui::{
     DesktopPanelUpdate, DesktopPanelView, DesktopPrefabPanel, DesktopProfilerPanel,
     DesktopSequencePanel, DesktopSequenceStorageLimits, DesktopTimelineFrame, DesktopTimelinePanel,
     DesktopUiError, DesktopWorldPanel, DesktopWorldProjectBinding, DesktopWorldProjectError,
-    EditorDesktopUi,
+    EditorDesktopUi, MaterialLayerStackPanel,
 };
 #[cfg(feature = "runtime-preview")]
 pub use desktop_ui::{DesktopFrameGraphImage, DesktopRuntimePreviewSource};

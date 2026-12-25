@@ -33,6 +33,7 @@ mod authoring_panels;
 mod collections;
 mod content;
 mod git;
+mod material_panel;
 mod panel_pointer;
 mod panel_storage;
 mod panels;
@@ -46,6 +47,7 @@ pub use authoring_panels::{DesktopFrameGraphPanel, DesktopGraphPanel, DesktopPre
 use content::NativeContent;
 pub use content::{ContentThumbnailSource, DesktopContentImage};
 pub use git::{ContentGitPhase, ContentGitStatus};
+pub use material_panel::MaterialLayerStackPanel;
 pub use panel_storage::{DesktopPanelCancelOutcome, DesktopSequenceStorageLimits};
 pub use panels::{
     DesktopPanel, DesktopPanelUpdate, DesktopPanelView, DesktopProfilerPanel, DesktopTimelineFrame,
@@ -56,6 +58,8 @@ pub use sequence_panel::DesktopSequencePanel;
 mod authoring_panel_tests;
 #[cfg(test)]
 mod content_tests;
+#[cfg(test)]
+mod material_panel_tests;
 #[cfg(test)]
 mod panel_tests;
 #[cfg(all(test, feature = "runtime-preview"))]
@@ -872,7 +876,7 @@ impl EditorDesktopUi {
                     } else {
                         "redo"
                     };
-                    let target = ["timeline", "graph", "prefab", "sequence"]
+                    let target = ["timeline", "graph", "prefab", "sequence", "material"]
                         .into_iter()
                         .map(|prefix| format!("{prefix}:{operation}"))
                         .find(|target| self.panels.is_target(target));
