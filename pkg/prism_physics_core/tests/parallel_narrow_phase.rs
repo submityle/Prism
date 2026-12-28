@@ -23,6 +23,17 @@
 //!
 //! This is an original test authored for Prism. It contains **no Unreal
 //! Engine source or derived code**.
+//!
+//! # What these tests prove on a default-feature build
+//!
+//! `pkg/prism_physics_core/Cargo.toml` enables only `std` by default, so a
+//! default-feature build has no rayon pool and the parallel passes do not
+//! exist (`pair_planes_parallel` and `build_parallel` are `#[cfg(feature =
+//! "parallel")]`). Both solvers then run the serial code, so every comparison
+//! here compares the serial path against itself: the tests still run and still
+//! assert (they are not skipped), and they still pin that the two config flags
+//! cannot accidentally *add* work, but the bit-identity of the parallel paths
+//! is only exercised with `--features parallel`.
 
 use glam::Vec3;
 use prism_physics_core::pipeline::{detect_contacts_into, DetectionScratch};
