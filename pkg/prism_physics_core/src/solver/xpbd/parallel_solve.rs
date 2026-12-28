@@ -323,11 +323,6 @@ impl IslandScratch {
         }
     }
 
-    /// Maps a global slot to its local index within this scratch.
-    fn local_of(&self, global: usize) -> usize {
-        local_of_in(&self.slots, global)
-    }
-
     /// Runs the full per-island XPBD solve on the owned scratch.
     ///
     /// This mirrors the serial per-island pass exactly: for each position

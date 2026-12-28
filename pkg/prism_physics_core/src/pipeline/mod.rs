@@ -39,11 +39,12 @@ use glam::Vec3;
 use prism_physics_geometry::{generate_pairs, Aabb, DynamicBvh, ProxyId};
 use std::sync::{Mutex, PoisonError};
 
-/// A live body ready for collision: its slot, handle, shape, and world pose.
+/// A live body ready for collision: its handle, shape, and world pose.
+///
+/// The record is stored at its own storage slot in the detection body table, so
+/// the slot index doubles as the broad-phase payload and needs no field.
 #[derive(Clone, Copy)]
 struct PosedBody<'a> {
-    /// Storage slot the body occupies; this is the broad-phase payload.
-    slot: u32,
     /// Stable handle used to stamp the resulting manifolds.
     handle: BodyHandle,
     /// The body's collision shape.
@@ -254,7 +255,6 @@ fn collect_bodies<'a>(world: &'a PhysicsWorld, out: &mut Vec<Option<PosedBody<'a
         let orientation = world.bodies.orientation(handle).unwrap_or_default();
         let kind = world.bodies.kind(handle).unwrap_or(BodyKind::Static);
         out[slot] = Some(PosedBody {
-            slot: slot as u32,
             handle,
             shape,
             pose: Isometry::new(position, orientation),
