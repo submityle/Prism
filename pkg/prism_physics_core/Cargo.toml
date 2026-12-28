@@ -19,6 +19,9 @@ rayon = { version = "1.12.0", optional = true }
 [dev-dependencies]
 prism_physics_core = { path = ".", features = ["serialize"] }
 prism_physics_geometry = { path = "../prism_physics_geometry" }
+# Already in Cargo.lock (workspace-wide via other crates), so no network needed;
+# used by the snapshot wire-format hardening tests to corrupt/truncate payloads.
+serde_json = "1"
 
 [features]
 default = ["std"]
