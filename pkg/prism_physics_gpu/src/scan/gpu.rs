@@ -88,6 +88,20 @@ impl ScanLevels {
     pub(crate) fn result(&self) -> &Buffer {
         &self.buffers[0]
     }
+
+    /// The buffer holding the grand total of the scan — the number of elements
+    /// the exclusive scan reached — as a length-one `u32`.
+    ///
+    /// Exposed so sibling primitives can fold a scanned count into a
+    /// device-resident counter without a host round-trip: the topology rebuild
+    /// copies this word into the counter block it publishes instead of reading
+    /// the survivor count back.
+    #[must_use]
+    pub(crate) fn total(&self) -> &Buffer {
+        self.buffers
+            .last()
+            .expect("scan has a grand-total level")
+    }
 }
 
 /// A compiled, reusable `GPU` scan and compaction pipeline set.
@@ -203,6 +217,13 @@ impl GpuScan {
     /// Matches [`cpu_exclusive_scan`](super::cpu::cpu_exclusive_scan)
     /// bit-for-bit. An empty input yields an empty vector and a zero total
     /// without touching the device.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `values` holds more than `u32::MAX` elements. The element
+    /// count travels to the shader in a single `u32` word, so a longer slice
+    /// would otherwise be scanned at a truncated length — a wrong answer
+    /// rather than a refusal.
     #[must_use]
     pub fn exclusive_scan(&self, ctx: &GpuContext, values: &[u32]) -> (Vec<u32>, u32) {
         let n = values.len();
@@ -245,12 +266,21 @@ impl GpuScan {
     ///
     /// # Panics
     ///
-    /// Panics if `data` and `flags` do not have the same length.
+    /// Panics if `data` and `flags` do not have the same length, or if `data`
+    /// holds more than `u32::MAX` elements: the element count travels to the
+    /// shader in a single `u32` word, so a longer input would be compacted at a
+    /// truncated length instead of being refused.
     #[must_use]
     pub fn compact(&self, ctx: &GpuContext, data: &[u32], flags: &[u32]) -> Vec<u32> {
         assert!(
             data.len() == flags.len(),
             "data and flags must have equal length"
+        );
+        assert!(
+            data.len() <= u32::MAX as usize,
+            "a compaction of more than u32::MAX elements cannot be dispatched: the \
+             element count travels to the shader in a single u32 word, so a longer \
+             input would be compacted at a truncated length instead of refused"
         );
         let n = data.len();
         if n == 0 {
@@ -283,7 +313,7 @@ impl GpuScan {
             device,
             "prism_scan_compact_params",
             &Params {
-                n: u32::try_from(n).unwrap_or(u32::MAX),
+                n: u32::try_from(n).expect("asserted: a compaction fits in one u32 word"),
                 pad0: 0,
                 pad1: 0,
                 pad2: 0,
@@ -307,7 +337,8 @@ impl GpuScan {
             });
             pass.set_pipeline(&self.scatter);
             pass.set_bind_group(0, &scatter_bind, &[]);
-            let groups = u32::try_from(n.div_ceil(WORKGROUP as usize)).unwrap_or(u32::MAX);
+            let groups = u32::try_from(n.div_ceil(WORKGROUP as usize))
+                .expect("asserted: a compaction fits in one u32 word");
             pass.dispatch_workgroups(groups, 1, 1);
         }
 
@@ -420,11 +451,17 @@ impl GpuScan {
         params: &mut Vec<Buffer>,
         binds: &mut Vec<BindGroup>,
     ) {
+        assert!(
+            len <= u32::MAX as usize,
+            "a scan level of more than u32::MAX elements cannot be dispatched: the \
+             element count travels to the shader in a single u32 word, so a longer \
+             level would be scanned at a truncated length instead of refused"
+        );
         let param_buf = buffer::uniform(
             device,
             "prism_scan_level_params",
             &Params {
-                n: u32::try_from(len).unwrap_or(u32::MAX),
+                n: u32::try_from(len).expect("asserted: a scan level fits in one u32 word"),
                 pad0: 0,
                 pad1: 0,
                 pad2: 0,
@@ -442,7 +479,8 @@ impl GpuScan {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
-            let groups = u32::try_from(len.div_ceil(BLOCK as usize)).unwrap_or(u32::MAX);
+            let groups = u32::try_from(len.div_ceil(BLOCK as usize))
+                .expect("asserted: a scan level fits in one u32 word");
             pass.dispatch_workgroups(groups, 1, 1);
         }
         params.push(param_buf);
