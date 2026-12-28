@@ -16,14 +16,16 @@
 //! * atomic refusal: a sampler error, an empty registration set, a refused
 //!   scene install and resource removal all leave the world unchanged and
 //!   deterministic, with a typed reason and no scalar fallback.
+//! * a stale aero composition epoch refuses the tick before the step takes
+//!   ownership of anything, so the sampler and every bit of the world survive.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use prism_app::{App, TimeUpdateStrategy};
-use prism_ecs::prelude::Entity;
+use prism_app::{App, FixedUpdate, TimeUpdateStrategy};
+use prism_ecs::prelude::{Entity, IntoSystemConfigs, ResMut, Resource};
 use prism_physics_ecs::core::aero::{
     AeroBodyConfig, AeroFlowBatch, AeroPassAuthority, AeroScene, AeroSceneError, AeroSurface,
     CpuFlowBatch, FlowJet, Gust, SampledFlow, SceneBody, Thruster, Turbulence, WakeEmitter,
@@ -728,6 +730,105 @@ fn invalid_configuration_skips_the_batch_with_a_typed_tick() {
         world_hash(&app),
         world_hash(&twin),
         "the refused tick changed the trajectory"
+    );
+}
+
+#[test]
+fn a_stale_composition_epoch_refuses_the_tick_and_keeps_the_sampler() {
+    #[derive(Resource, Default)]
+    struct Desync(bool);
+
+    /// Publishes composition for one tick and lets `Step` run on another, which
+    /// is exactly the schedule the runtime epoch check exists for.
+    fn republish_tick(desync: ResMut<Desync>, mut diagnostics: ResMut<PhysicsDiagnostics>) {
+        if desync.0 {
+            diagnostics.tick = diagnostics.tick.wrapping_add(1);
+        }
+    }
+
+    let (mut app, entities) = build_app(Some(AeroBatchResource::new(CpuFlowBatch::new())), 4);
+    app.init_resource::<Desync>();
+    app.add_systems(
+        FixedUpdate,
+        republish_tick
+            .in_set(PhysicsSystems::Sync)
+            .after(SyncStage::Composition),
+    );
+    run(&mut app, 2);
+    assert_eq!(aero(&app).error, None, "the healthy schedule samples");
+    assert_eq!(aero(&app).batches, SUBSTEPS);
+
+    let settled = world_hash(&app);
+    let settled_aero_time = aero_time(&app);
+    let settled_authority = app
+        .world()
+        .resource::<PhysicsWorldResource>()
+        .aero_pass_authority();
+    let settled_pose: Vec<_> = entities.iter().map(|&entity| pose(&app, entity)).collect();
+
+    app.world_mut().resource_mut::<Desync>().0 = true;
+    app.update();
+
+    assert_eq!(
+        world_hash(&app),
+        settled,
+        "a tick refused for a stale composition must leave the world bit-identical"
+    );
+    assert_eq!(
+        aero_time(&app),
+        settled_aero_time,
+        "the aero clock must not advance on a refused tick"
+    );
+    assert_eq!(
+        app.world()
+            .resource::<PhysicsWorldResource>()
+            .aero_pass_authority(),
+        settled_authority,
+        "a refused tick must not switch the authority"
+    );
+    for (&entity, expected) in entities.iter().zip(&settled_pose) {
+        let actual = pose(&app, entity);
+        assert_eq!(bits(actual.0), bits(expected.0), "position moved");
+        assert_eq!(bits(actual.1), bits(expected.1), "linear velocity moved");
+        assert_eq!(bits(actual.2), bits(expected.2), "angular velocity moved");
+    }
+    assert!(
+        app.world().contains_resource::<AeroBatchResource>(),
+        "the sampler and its wakes must survive the refusal"
+    );
+    assert!(
+        issues(&app).contains(&PhysicsIssue::AeroCompositionMismatch),
+        "the refusal must be reported as a typed issue"
+    );
+    let diagnostics = aero(&app);
+    assert!(diagnostics.active);
+    assert_eq!(diagnostics.sampler, Some("CpuFlowBatch"));
+    assert_eq!(diagnostics.batches, 0, "no batch ran on a refused tick");
+    assert_eq!(diagnostics.completed_substeps, 0);
+    assert_eq!(diagnostics.host_syncs, 0, "a refused tick never syncs");
+    assert!(!diagnostics.batched_authority);
+    match diagnostics.error {
+        Some(AeroBatchFailure {
+            completed_substeps: 0,
+            issue:
+                AeroBatchIssue::StaleComposition {
+                    published: Some(published),
+                    tick,
+                },
+        }) => assert_ne!(published, tick, "the diagnostic names both ticks"),
+        other => panic!("expected a typed stale-composition refusal, got {other:?}"),
+    }
+
+    // A refused tick is inert, not fatal: once the schedule stops publishing
+    // composition for another tick, the same sampler runs again.
+    app.world_mut().resource_mut::<Desync>().0 = false;
+    app.update();
+    let recovered = aero(&app);
+    assert_eq!(recovered.error, None);
+    assert_eq!(recovered.batches, SUBSTEPS);
+    assert!(
+        !issues(&app).contains(&PhysicsIssue::AeroCompositionMismatch),
+        "the refusal must not repeat once the epoch matches"
     );
 }
 

@@ -361,6 +361,10 @@ pub enum PhysicsIssue {
     /// earlier substeps remain committed and the tick does not fall back to
     /// scalar sampling. See [`AeroBatchDiagnostics`] for the reason.
     AeroSamplingFailed,
+    /// The aero composition the batched pass would sample was published for a
+    /// different fixed tick, so the tick was refused before any state moved.
+    /// See [`AeroBatchDiagnostics`] for the published and expected ticks.
+    AeroCompositionMismatch,
     /// Native hierarchy propagation rejected the graph; globals were not written.
     TransformPropagation,
 }

@@ -29,10 +29,22 @@
 //! 1. `PhysicsSystems::SYNC_PRECEDES_STEP`, a compile-time rank assertion
 //!    (mirroring [`crate::SyncStage::COMPOSITION_PRECEDES_MERGE`]).
 //! 2. `crate::sync::step` verifies the composition epoch published by
-//!    `field::reconcile` equals the tick it is about to simulate, and panics
-//!    otherwise. Reordering the schedule therefore fails on the first tick.
+//!    `field::reconcile` equals the tick it is about to simulate, and refuses
+//!    that tick when it does not. Reordering the schedule therefore fails the
+//!    first tick it runs instead of sampling models from another tick.
 //! 3. The integration tests in `tests/aero_batch.rs` step through the real
 //!    fixed-step schedule.
+//!
+//! The runtime check runs **before** `sync::step` takes ownership of any
+//! resource, and it never panics. A violated epoch therefore cannot lose
+//! [`AeroBatchResource`] or its wakes: the tick is refused with
+//! [`AeroBatchIssue::StaleComposition`] and
+//! [`crate::PhysicsIssue::AeroCompositionMismatch`],
+//! [`crate::PhysicsWorldResource`] keeps every bit it had, and the next tick
+//! runs again. The compile-time
+//! assertion is the tripwire for a statically wrong schedule; this check is the
+//! backstop for one that is only wrong at run time, such as a system that
+//! re-publishes diagnostics after composition.
 //!
 //! # No silent fallback
 //!
@@ -305,6 +317,15 @@ pub enum AeroBatchIssue {
         /// `Debug` rendering of its error.
         detail: String,
     },
+    /// The aero composition the batch would sample was published for a
+    /// different fixed tick, so the tick never reached the substep loop.
+    StaleComposition {
+        /// Epoch published by `field::reconcile`, `None` when composition never
+        /// ran this tick.
+        published: Option<u64>,
+        /// Tick the step was about to simulate.
+        tick: u64,
+    },
 }
 
 impl AeroBatchIssue {
@@ -375,19 +396,20 @@ pub struct AeroBatchDiagnostics {
     pub error: Option<AeroBatchFailure>,
 }
 
-/// Panics unless aero composition for `tick` has already been published.
+/// Typed refusal when the composition the batch would sample does not belong to
+/// `tick`, or `None` when it does.
 ///
-/// Called by [`crate::sync::step`] before the first batched sample. Its only
-/// job is to make a reordered schedule fail loudly on the first tick instead
-/// of silently sampling stale aero models.
-pub(crate) fn assert_composition_published(epoch: u64, tick: u64) {
-    assert!(
-        epoch == tick,
-        "aero composition must be published before the batched aero pass samples: run \
-         `field::reconcile` in `SyncStage::Composition`, and `sync::step` in \
-         `PhysicsSystems::Step` after `PhysicsSystems::Sync` (composition epoch {epoch}, \
-         tick {tick})"
-    );
+/// Called by [`crate::sync::step`] *before* it takes [`AeroBatchResource`] out
+/// of the world, so a reordered schedule refuses the tick with the sampler and
+/// its wakes still installed. Refusing is deliberate instead of panicking: a
+/// diagnostic that damages state is not acceptable, and the panic-free form
+/// keeps [`crate::PhysicsSystems::SYNC_PRECEDES_STEP`] as the single tripwire
+/// for a statically wrong schedule.
+pub(crate) fn stale_composition(published: Option<u64>, tick: u64) -> Option<AeroBatchIssue> {
+    match published {
+        Some(published) if published == tick => None,
+        published => Some(AeroBatchIssue::StaleComposition { published, tick }),
+    }
 }
 
 #[cfg(test)]
@@ -395,14 +417,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn composed_epoch_guard_accepts_the_same_tick() {
-        assert_composition_published(7, 7);
+    fn composition_epoch_guard_accepts_the_same_tick() {
+        assert_eq!(stale_composition(Some(7), 7), None);
     }
 
     #[test]
-    #[should_panic(expected = "aero composition must be published before the batched aero pass")]
-    fn composed_epoch_guard_rejects_a_stale_tick() {
-        assert_composition_published(6, 7);
+    fn composition_epoch_guard_refuses_an_older_epoch() {
+        assert_eq!(
+            stale_composition(Some(6), 7),
+            Some(AeroBatchIssue::StaleComposition {
+                published: Some(6),
+                tick: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn composition_epoch_guard_refuses_an_unpublished_composition() {
+        assert_eq!(
+            stale_composition(None, 7),
+            Some(AeroBatchIssue::StaleComposition {
+                published: None,
+                tick: 7,
+            })
+        );
     }
 
     #[test]

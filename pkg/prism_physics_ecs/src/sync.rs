@@ -666,7 +666,49 @@ fn contacts(
     events
 }
 
+/// Refuses a tick whose aero composition belongs to a different fixed tick.
+///
+/// Called before [`step`] takes ownership of any resource, so the refusal is
+/// limited to diagnostics: the world keeps every bit it had, [`AeroBatchResource`]
+/// keeps its sampler and wakes, and the next tick runs normally.
+fn refuse_stale_composition(world: &mut World, tick: u64, stale: AeroBatchIssue) {
+    {
+        let mut diagnostics = world.resource_mut::<PhysicsDiagnostics>();
+        diagnostics.simulated_dt = 0.0;
+        issue(&mut diagnostics, None, PhysicsIssue::AeroCompositionMismatch);
+    }
+    let sampler = world.resource::<AeroBatchResource>().label();
+    let aero = world.resource_mut::<AeroBatchDiagnostics>();
+    *aero = AeroBatchDiagnostics {
+        tick,
+        active: true,
+        sampler: Some(sampler),
+        error: Some(AeroBatchFailure {
+            completed_substeps: 0,
+            issue: stale,
+        }),
+        ..Default::default()
+    };
+}
+
 pub(crate) fn step(world: &mut World) {
+    // The batch samples models that `field::reconcile` published in
+    // `SyncStage::Composition` for this tick. Validate before taking ownership
+    // of anything: a reordered schedule must refuse the whole tick with the
+    // sampler and its wakes still installed, never lose them, and never sample
+    // models that belong to another tick.
+    if world.contains_resource::<AeroBatchResource>() {
+        let published = world
+            .get_resource::<field::AeroComposeEpoch>()
+            .map(|epoch| epoch.0);
+        let tick = world
+            .get_resource::<PhysicsDiagnostics>()
+            .map_or(0, |diagnostics| diagnostics.tick);
+        if let Some(stale) = aero_batch::stale_composition(published, tick) {
+            refuse_stale_composition(world, tick, stale);
+            return;
+        }
+    }
     let dt = world.resource::<EngineClocks>().fixed().delta_secs();
     let mut physics = world.remove_resource::<PhysicsWorldResource>().unwrap();
     let mut solver = world.remove_resource::<PhysicsSolver>().unwrap();
@@ -690,15 +732,7 @@ pub(crate) fn step(world: &mut World) {
         requested_substeps: n,
         ..Default::default()
     };
-    if aero_batch.is_some() {
-        // The batch samples models that `field::reconcile` published in
-        // `SyncStage::Composition`. A reordered schedule must fail on this
-        // tick instead of silently sampling the previous tick's models.
-        aero_batch::assert_composition_published(
-            world.resource::<field::AeroComposeEpoch>().0,
-            diagnostics.tick,
-        );
-    } else {
+    if aero_batch.is_none() {
         // Removing the resource hands the aero pass back to the core scalar
         // path. Re-stating the default is idempotent and keeps a world that
         // once ran batched from silently suppressing the scalar pass.
