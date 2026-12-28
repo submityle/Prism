@@ -92,6 +92,59 @@ struct IslandScratch {
     ragdolls: Vec<RagdollConstraint>,
 }
 
+/// An immutable re-borrow of every column [`IslandScratch::gather_into`] copies.
+///
+/// The full [`BodySolverView`] carries `&mut` columns and is therefore not
+/// `Sync`, which would force the gather to run on the calling thread before the
+/// parallel solve can start. Bundling just the read side into an all-`&[T]`
+/// struct keeps the copy pure and makes it legal to gather inside the parallel
+/// region, where the copy overlaps with the other batches' solves instead of
+/// serialising in front of them.
+struct GatherSource<'a> {
+    positions: &'a [Vec3],
+    orientations: &'a [Quat],
+    prev_positions: &'a [Vec3],
+    prev_orientations: &'a [Quat],
+    linear_velocities: &'a [Vec3],
+    angular_velocities: &'a [Vec3],
+    gravity_overrides: &'a [Option<Vec3>],
+    mass_props: &'a [SolverMassProperties],
+    kinds: &'a [BodyKind],
+    colliders: &'a [Option<ColliderHandle>],
+    materials: &'a [PhysicsMaterial],
+    is_sensor: &'a [bool],
+    linear_damping: &'a [f32],
+    angular_damping: &'a [f32],
+    sleeping: &'a [bool],
+    sleep_timers: &'a [f32],
+    active: &'a [bool],
+}
+
+impl<'a> GatherSource<'a> {
+    /// Re-borrows the read-only columns of `view`.
+    fn new(view: &'a BodySolverView<'_>) -> Self {
+        Self {
+            positions: view.positions,
+            orientations: view.orientations,
+            prev_positions: view.prev_positions,
+            prev_orientations: view.prev_orientations,
+            linear_velocities: view.linear_velocities,
+            angular_velocities: view.angular_velocities,
+            gravity_overrides: view.gravity_overrides,
+            mass_props: view.mass_props,
+            kinds: view.kinds,
+            colliders: view.colliders,
+            materials: view.materials,
+            is_sensor: view.is_sensor,
+            linear_damping: view.linear_damping,
+            angular_damping: view.angular_damping,
+            sleeping: view.sleeping,
+            sleep_timers: view.sleep_timers,
+            active: view.active,
+        }
+    }
+}
+
 impl IslandScratch {
     /// Drops the gathered contents but keeps every buffer's capacity, so a
     /// reused scratch never has to allocate again.
@@ -129,7 +182,7 @@ impl IslandScratch {
     /// copied only once. No dynamic body belongs to more than one island.
     fn gather_into(
         &mut self,
-        view: &BodySolverView<'_>,
+        source: &GatherSource<'_>,
         islands: &SolveIslands,
         batch: &[usize],
         constraints: &[ContactConstraint],
@@ -215,23 +268,23 @@ impl IslandScratch {
         scratch_ragdolls.reserve(ragdoll_count);
 
         for &g in slots.iter() {
-            positions.push(view.positions[g]);
-            orientations.push(view.orientations[g]);
-            prev_positions.push(view.prev_positions[g]);
-            prev_orientations.push(view.prev_orientations[g]);
-            linear_velocities.push(view.linear_velocities[g]);
-            angular_velocities.push(view.angular_velocities[g]);
-            gravity_overrides.push(view.gravity_overrides[g]);
-            mass_props.push(view.mass_props[g]);
-            kinds.push(view.kinds[g]);
-            colliders.push(view.colliders[g]);
-            materials.push(view.materials[g]);
-            is_sensor.push(view.is_sensor[g]);
-            linear_damping.push(view.linear_damping[g]);
-            angular_damping.push(view.angular_damping[g]);
-            sleeping.push(view.sleeping[g]);
-            sleep_timers.push(view.sleep_timers[g]);
-            active.push(view.active[g]);
+            positions.push(source.positions[g]);
+            orientations.push(source.orientations[g]);
+            prev_positions.push(source.prev_positions[g]);
+            prev_orientations.push(source.prev_orientations[g]);
+            linear_velocities.push(source.linear_velocities[g]);
+            angular_velocities.push(source.angular_velocities[g]);
+            gravity_overrides.push(source.gravity_overrides[g]);
+            mass_props.push(source.mass_props[g]);
+            kinds.push(source.kinds[g]);
+            colliders.push(source.colliders[g]);
+            materials.push(source.materials[g]);
+            is_sensor.push(source.is_sensor[g]);
+            linear_damping.push(source.linear_damping[g]);
+            angular_damping.push(source.angular_damping[g]);
+            sleeping.push(source.sleeping[g]);
+            sleep_timers.push(source.sleep_timers[g]);
+            active.push(source.active[g]);
         }
 
         for &island in batch {
@@ -543,34 +596,60 @@ pub fn solve_islands_parallel(
         loads,
         in_island,
     } = pool;
-    for (index, range) in batches.iter().enumerate() {
-        scratches[index].gather_into(
-            view,
-            islands,
-            &active[range.clone()],
-            constraints,
-            &*joints,
-            ragdolls,
-        );
-    }
-    let scratches = &mut scratches[..batch_count];
 
     // `scratches` is built in stable active-island order. Collect the local
     // reports in that same order, rather than reducing inside rayon workers,
     // so load reporting has the same deterministic reduction as the serial
     // path regardless of worker completion order.
     loads.resize_with(batch_count, JointLoadAccumulator::new);
-    let loads = &mut loads[..batch_count];
-    if use_threads {
-        scratches
-            .par_iter_mut()
-            .zip(loads.par_iter_mut())
-            .for_each(|(scratch, load)| *load = scratch.solve(config, h));
-    } else {
-        for (scratch, load) in scratches.iter_mut().zip(loads.iter_mut()) {
-            *load = scratch.solve(config, h);
+    {
+        let scratches = &mut scratches[..batch_count];
+        let loads = &mut loads[..batch_count];
+        let source = GatherSource::new(view);
+        // Shared re-borrow of the joint table: the gather only reads joints, and
+        // the joint columns are written back later by `scatter`.
+        let joints_shared: &[(JointHandle, &mut Joint)] = &*joints;
+        if use_threads {
+            // Gather and solve in the same task so each batch's column copy
+            // overlaps with the other batches' solves instead of running
+            // serially ahead of the whole parallel region.
+            scratches
+                .par_iter_mut()
+                .zip(loads.par_iter_mut())
+                .zip(batches.par_iter())
+                .for_each(|((scratch, load), range)| {
+                    scratch.gather_into(
+                        &source,
+                        islands,
+                        &active[range.clone()],
+                        constraints,
+                        joints_shared,
+                        ragdolls,
+                    );
+                    *load = scratch.solve(config, h);
+                });
+        } else {
+            for ((scratch, load), range) in scratches
+                .iter_mut()
+                .zip(loads.iter_mut())
+                .zip(batches.iter())
+            {
+                scratch.gather_into(
+                    &source,
+                    islands,
+                    &active[range.clone()],
+                    constraints,
+                    joints_shared,
+                    ragdolls,
+                );
+                *load = scratch.solve(config, h);
+            }
         }
     }
+    // The pool may hold more scratches than this sub-step needs; only the
+    // batches filled above hold current state.
+    let scratches = &scratches[..batch_count];
+    let loads = &loads[..batch_count];
 
     // Mark every dynamic member of an active island so the free-body recovery
     // below skips the bodies the scratches already handled.
@@ -609,7 +688,14 @@ fn gather_scratch(
     ragdolls: &[RagdollConstraint],
 ) -> IslandScratch {
     let mut scratch = IslandScratch::default();
-    scratch.gather_into(view, islands, batch, constraints, joints, ragdolls);
+    scratch.gather_into(
+        &GatherSource::new(view),
+        islands,
+        batch,
+        constraints,
+        joints,
+        ragdolls,
+    );
     scratch
 }
 
