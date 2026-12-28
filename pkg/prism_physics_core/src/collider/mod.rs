@@ -16,7 +16,9 @@ pub mod material;
 pub use material::PhysicsMaterial;
 pub mod convex_mesh;
 
-pub use convex_mesh::{ConvexMeshData, ConvexMeshHandle, ConvexProjection, ConvexRayHit};
+pub use convex_mesh::{
+    ConvexMeshData, ConvexMeshError, ConvexMeshHandle, ConvexProjection, ConvexRayHit,
+};
 pub mod tri_mesh;
 
 pub use tri_mesh::{TriMeshAssetError, TriMeshData, TriMeshHandle};

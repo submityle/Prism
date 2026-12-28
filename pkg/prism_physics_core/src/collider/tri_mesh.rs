@@ -224,10 +224,16 @@ fn compute_local_aabb(mesh: &TriangleMesh) -> (Vec3, Vec3) {
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     let mut seen = false;
     for i in 0..mesh.triangle_count() {
-        if let Some([a, b, c]) = mesh.triangle(i) {
-            min = min.min(a).min(b).min(c);
-            max = max.max(a).max(b).max(c);
-            seen = true;
+        if let Some(corners) = mesh.triangle(i) {
+            // `triangle()` reports the authored indices, including triangles the
+            // BVH skipped because a corner is non-finite. Folding a `NaN`
+            // corner into `min`/`max` would make the whole box non-finite, so
+            // only usable corners contribute.
+            for corner in corners.into_iter().filter(|c| c.is_finite()) {
+                min = min.min(corner);
+                max = max.max(corner);
+                seen = true;
+            }
         }
     }
     if seen {
@@ -258,6 +264,9 @@ fn compute_unit_density_mass(mesh: &TriangleMesh) -> (f32, Vec3) {
         let Some([a, b, c]) = mesh.triangle(i) else {
             continue;
         };
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+            continue;
+        }
         let a_mat = Mat3::from_cols(a, b, c);
         let det = a_mat.determinant();
         signed_volume += det / 6.0;
@@ -273,8 +282,15 @@ fn compute_unit_density_mass(mesh: &TriangleMesh) -> (f32, Vec3) {
     }
 
     // Below this the solid assumption is meaningless (empty / open / planar).
+    // The comparison is negated so a `NaN` volume (which a huge but finite
+    // mesh can still produce through an overflowing determinant) takes this
+    // degenerate branch instead of poisoning the body's mass with `NaN`.
     const VOLUME_EPSILON: f32 = 1e-9;
-    if signed_volume <= VOLUME_EPSILON {
+    // Overflowing coordinates can also drive the volume to `±inf`; an infinite
+    // mass is not a usable closed solid (and would make the gyroscopic terms in
+    // the solver `NaN`), so it takes the same immovable branch as a degenerate
+    // mesh.
+    if !(signed_volume > VOLUME_EPSILON) || !signed_volume.is_finite() {
         return (0.0, Vec3::ZERO);
     }
 
@@ -283,6 +299,9 @@ fn compute_unit_density_mass(mesh: &TriangleMesh) -> (f32, Vec3) {
     let c_yy = covariance.y_axis.y;
     let c_zz = covariance.z_axis.z;
     let inertia = Vec3::new(c_yy + c_zz, c_xx + c_zz, c_xx + c_yy);
+    if !inertia.is_finite() {
+        return (0.0, Vec3::ZERO);
+    }
 
     (signed_volume, inertia)
 }

@@ -45,6 +45,28 @@ struct FacePlane {
     offset: f32,
 }
 
+/// Failure while building a [`ConvexMeshData`] from authored surface data.
+///
+/// Surface data reaching this layer is content-pipeline output, so it is
+/// untrusted: a triangle may index past the vertex buffer and a vertex may hold
+/// a non-finite coordinate. Both are rejected here rather than being allowed to
+/// reach the support mapping, mass integration, or query paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConvexMeshError {
+    /// A surface triangle referenced a vertex index outside the vertex buffer.
+    IndexOutOfRange {
+        /// Index of the offending triangle in the input slice.
+        triangle: usize,
+        /// The out-of-range vertex index.
+        index: u32,
+    },
+    /// A vertex held a NaN or infinite coordinate.
+    NonFiniteVertex {
+        /// Index of the offending vertex in the input slice.
+        vertex: usize,
+    },
+}
+
 /// The result of casting a ray against a convex mesh.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ConvexRayHit {
@@ -100,8 +122,49 @@ impl ConvexMeshData {
     /// set. Mass is computed under a closed-manifold solid assumption; a
     /// degenerate (near-zero volume) hull yields zero mass with a `None`-style
     /// zero inertia, matching the immovable-shape precedent.
+    ///
+    /// This constructor is total: it never panics on malformed surface data.
+    /// A triangle whose indices fall outside the vertex buffer, or whose
+    /// corners are not finite, is dropped from the stored triangle set (and
+    /// therefore from the face and mass integration), and non-finite vertices
+    /// do not contribute to the cached AABB, centroid, or bounding radius. Use
+    /// [`try_from_surface`](Self::try_from_surface) when the caller wants a
+    /// typed rejection instead of silent repair.
     #[must_use]
     pub fn from_surface(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> ConvexMeshData {
+        let triangles = triangles
+            .into_iter()
+            .filter(|tri| triangle_is_usable(&vertices, tri))
+            .collect();
+        Self::assemble(vertices, triangles)
+    }
+
+    /// Validates authored surface data and builds a convex mesh from it.
+    ///
+    /// Unlike [`from_surface`](Self::from_surface), which drops malformed
+    /// triangles, this constructor reports the first defect as a typed error:
+    /// an out-of-range triangle index, or a non-finite vertex coordinate.
+    pub fn try_from_surface(
+        vertices: Vec<Vec3>,
+        triangles: Vec<[u32; 3]>,
+    ) -> Result<ConvexMeshData, ConvexMeshError> {
+        for (vertex, position) in vertices.iter().enumerate() {
+            if !position.is_finite() {
+                return Err(ConvexMeshError::NonFiniteVertex { vertex });
+            }
+        }
+        for (triangle, tri) in triangles.iter().enumerate() {
+            for &index in tri {
+                if index as usize >= vertices.len() {
+                    return Err(ConvexMeshError::IndexOutOfRange { triangle, index });
+                }
+            }
+        }
+        Ok(Self::assemble(vertices, triangles))
+    }
+
+    /// Builds the cached geometry for an already-usable triangle set.
+    fn assemble(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> ConvexMeshData {
         let (aabb_min, aabb_max) = aabb_of(&vertices);
         let centroid = centroid_of(&vertices);
         let bounding_radius = vertices.iter().map(|v| v.length()).fold(0.0_f32, f32::max);
@@ -424,36 +487,62 @@ impl SupportMap for PointSupport {
     }
 }
 
-/// Returns the axis-aligned bounds of a vertex cloud as `(min, max)`.
-fn aabb_of(vertices: &[Vec3]) -> (Vec3, Vec3) {
-    if vertices.is_empty() {
-        return (Vec3::ZERO, Vec3::ZERO);
-    }
-    let mut min = vertices[0];
-    let mut max = vertices[0];
-    for &v in &vertices[1..] {
-        min = min.min(v);
-        max = max.max(v);
-    }
-    (min, max)
+/// Returns `true` when `tri` indexes three finite vertices of `vertices`.
+fn triangle_is_usable(vertices: &[Vec3], tri: &[u32; 3]) -> bool {
+    tri.iter().all(|&index| {
+        vertices
+            .get(index as usize)
+            .is_some_and(|position| position.is_finite())
+    })
 }
 
-/// Returns the arithmetic mean of a vertex cloud.
+/// Returns the axis-aligned bounds of the finite vertices in a vertex cloud as
+/// `(min, max)`.
+///
+/// Non-finite vertices are ignored so a single corrupted coordinate cannot turn
+/// the cached broad-phase box (and every downstream overlap test) into NaN. A
+/// cloud with no finite vertex reports a degenerate box at the origin.
+fn aabb_of(vertices: &[Vec3]) -> (Vec3, Vec3) {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut seen = false;
+    for &v in vertices.iter().filter(|v| v.is_finite()) {
+        min = min.min(v);
+        max = max.max(v);
+        seen = true;
+    }
+    if seen {
+        (min, max)
+    } else {
+        (Vec3::ZERO, Vec3::ZERO)
+    }
+}
+
+/// Returns the arithmetic mean of the finite vertices in a vertex cloud.
 fn centroid_of(vertices: &[Vec3]) -> Vec3 {
-    if vertices.is_empty() {
+    let mut sum = Vec3::ZERO;
+    let mut count = 0_u32;
+    for &v in vertices.iter().filter(|v| v.is_finite()) {
+        sum += v;
+        count += 1;
+    }
+    if count == 0 {
         return Vec3::ZERO;
     }
-    let sum: Vec3 = vertices.iter().copied().fold(Vec3::ZERO, |a, b| a + b);
-    sum / vertices.len() as f32
+    sum / count as f32
 }
 
 /// Derives the deduplicated outward face half-spaces from the surface triangles.
 fn derive_faces(vertices: &[Vec3], triangles: &[[u32; 3]], centroid: Vec3) -> Vec<FacePlane> {
     let mut faces: Vec<FacePlane> = Vec::new();
     for tri in triangles {
-        let a = vertices[tri[0] as usize];
-        let b = vertices[tri[1] as usize];
-        let c = vertices[tri[2] as usize];
+        let (Some(&a), Some(&b), Some(&c)) = (
+            vertices.get(tri[0] as usize),
+            vertices.get(tri[1] as usize),
+            vertices.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
         let mut normal = (b - a).cross(c - a);
         let len = normal.length();
         if len <= 1e-12 {
@@ -486,9 +575,13 @@ fn integrate_mass(vertices: &[Vec3], triangles: &[[u32; 3]]) -> (f32, Vec3) {
     let mut izz = 0.0_f32;
 
     for tri in triangles {
-        let a = vertices[tri[0] as usize];
-        let b = vertices[tri[1] as usize];
-        let c = vertices[tri[2] as usize];
+        let (Some(&a), Some(&b), Some(&c)) = (
+            vertices.get(tri[0] as usize),
+            vertices.get(tri[1] as usize),
+            vertices.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
         // Signed volume of the tetrahedron (origin, a, b, c).
         let det = a.dot(b.cross(c));
         let vol = det / 6.0;
@@ -507,12 +600,21 @@ fn integrate_mass(vertices: &[Vec3], triangles: &[[u32; 3]]) -> (f32, Vec3) {
         }
     }
 
-    if volume <= 1e-9 {
-        return (0.0_f32.max(volume), Vec3::ZERO);
+    // `volume` is a sum of `det / 6` over potentially huge (but finite)
+    // coordinates, so it can be `NaN` when a cross product overflows to
+    // `±inf` and the determinant subtracts two infinities. Compare with the
+    // negated form: `NaN > eps` is false, so a `NaN` volume takes the
+    // degenerate branch (zero volume, zero inertia) instead of poisoning the
+    // body's mass with `NaN`.
+    if !(volume > 1e-9) || !volume.is_finite() {
+        return (0.0, Vec3::ZERO);
     }
 
     // Inertia about principal axes for unit density: I_xx = integral(y^2+z^2).
     let inertia = Vec3::new(iyy + izz, ixx + izz, ixx + iyy);
+    if !inertia.is_finite() {
+        return (0.0, Vec3::ZERO);
+    }
     (volume, inertia)
 }
 

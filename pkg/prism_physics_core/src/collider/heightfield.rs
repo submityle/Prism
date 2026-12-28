@@ -40,6 +40,15 @@ use glam::Vec3;
 /// Minimum number of samples along each axis (one cell needs a 2x2 block).
 const MIN_SAMPLES: usize = 2;
 
+/// Maximum number of samples a height field may hold.
+///
+/// The sample buffer is supplied by the caller, so this cap exists to keep the
+/// row-major index arithmetic (`row * cols + col`) provably inside `usize` and
+/// to reject absurd authored dimensions before any per-sample work happens.
+/// At 16 Mi samples a field is ~64 MiB of `f32` heights; larger grids are
+/// always a data-authoring error rather than a legitimate terrain.
+pub const MAX_SAMPLES: usize = 1 << 24;
+
 /// Immutable regular-grid height-field collider.
 ///
 /// Build one with [`HeightField::new`]. The grid is `rows x cols` samples; the
@@ -81,14 +90,18 @@ impl HeightField {
     /// spacing (`scale.x`, `scale.z`) and the height multiplier (`scale.y`).
     ///
     /// Returns [`None`] when the grid is smaller than `2x2`, when the height
-    /// buffer length does not match `rows * cols`, when any sample is
-    /// non-finite, or when a lateral scale component is non-positive.
+    /// buffer length does not match `rows * cols`, when `rows * cols` overflows
+    /// [`usize`] or exceeds [`MAX_SAMPLES`], when any sample is non-finite, or
+    /// when a lateral scale component is non-positive.
     #[must_use]
     pub fn new(rows: usize, cols: usize, scale: Vec3, heights: Vec<f32>) -> Option<HeightField> {
         if rows < MIN_SAMPLES || cols < MIN_SAMPLES {
             return None;
         }
-        if heights.len() != rows * cols {
+        // Authored dimensions are untrusted: `rows * cols` must not overflow and
+        // must stay under the storage cap before it is compared or used to index.
+        let sample_count = rows.checked_mul(cols)?;
+        if sample_count > MAX_SAMPLES || heights.len() != sample_count {
             return None;
         }
         if scale.x <= 0.0 || scale.z <= 0.0 || !scale.is_finite() {
@@ -223,6 +236,11 @@ impl HeightField {
     /// Returns [`None`] when `(x, z)` lies outside the field footprint.
     #[must_use]
     pub fn sample_height(&self, x: f32, z: f32) -> Option<f32> {
+        // A non-finite query would slip past the range comparisons below (all
+        // NaN comparisons are false) and poison the interpolation result.
+        if !x.is_finite() || !z.is_finite() {
+            return None;
+        }
         let max_x = (self.cols - 1) as f32 * self.scale.x;
         let max_z = (self.rows - 1) as f32 * self.scale.z;
         if x < 0.0 || z < 0.0 || x > max_x || z > max_z {
