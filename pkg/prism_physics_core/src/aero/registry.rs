@@ -7,11 +7,13 @@
 
 use glam::Vec3;
 
-use super::apply::{density, fluid_fraction, sanitized_state, surface_force};
+use super::apply::{
+    density, fluid_fraction, sanitized_state, surface_force_sampled, surface_point, SampledFlow,
+};
 use super::sanitize::{add, finite, non_negative, vec3};
 use super::{
-    compute_aero_wrench, AeroBodyState, AeroModel, AeroSurface, AeroWrench, BuoyancyVolume,
-    FlowField, Real, Thruster,
+    compute_aero_wrench, compute_aero_wrench_sampled, AeroBodyState, AeroModel, AeroSurface,
+    AeroWrench, BuoyancyVolume, FlowField, Real, Thruster,
 };
 
 /// All M12 aerodynamic elements attached to one rigid body.
@@ -155,6 +157,62 @@ impl AeroBodyConfig {
         external: AeroWrench,
         gravity: Vec3,
     ) -> AeroWrench {
+        self.compute_substep_wrench_with(
+            state,
+            dt,
+            inverse_mass,
+            inverse_inertia,
+            external,
+            gravity,
+            |_, point| SampledFlow::from_field(field, point, time),
+        )
+    }
+
+    /// Fixed-step adapter that replays a pre-sampled block instead of sampling
+    /// the field itself.
+    ///
+    /// `flows` must hold one record per surface in order, followed by one
+    /// record at the body centre. A batched sampler produces exactly that block
+    /// for every body in one pass, so the solver consumes one readback per
+    /// fixed step instead of stalling per body.
+    #[must_use]
+    pub fn compute_substep_wrench_sampled(
+        &self,
+        state: &AeroBodyState,
+        flows: &[SampledFlow],
+        dt: Real,
+        inverse_mass: Real,
+        inverse_inertia: Vec3,
+        external: AeroWrench,
+        gravity: Vec3,
+    ) -> AeroWrench {
+        self.compute_substep_wrench_with(
+            state,
+            dt,
+            inverse_mass,
+            inverse_inertia,
+            external,
+            gravity,
+            |index, _| flows.get(index).copied().unwrap_or_default(),
+        )
+    }
+
+    /// The single implicit-resistance implementation used by the scalar field
+    /// path and by every batched sampler.
+    ///
+    /// `sample(index, point)` addresses panels in `0..surfaces.len()` and the
+    /// body centre at `surfaces.len()`.
+    #[must_use]
+    pub fn compute_substep_wrench_with<S: Fn(usize, Vec3) -> SampledFlow>(
+        &self,
+        state: &AeroBodyState,
+        dt: Real,
+        inverse_mass: Real,
+        inverse_inertia: Vec3,
+        external: AeroWrench,
+        gravity: Vec3,
+        sample: S,
+    ) -> AeroWrench {
         if !dt.is_finite() || dt <= 0.0 {
             return AeroWrench::ZERO;
         }
@@ -165,22 +223,25 @@ impl AeroBodyConfig {
         let inverse_inertia = vec3(inverse_inertia).max(Vec3::ZERO);
         let mut model = self.model.clone();
         model.added_mass = None;
-        let mut wrench = compute_aero_wrench(
+        let center = sample(self.surfaces.len(), state.position);
+        // Propulsion, buoyancy and Magnus at the body centre; the panel loop
+        // below adds its implicitly scaled panel forces on top.
+        let mut wrench = compute_aero_wrench_sampled(
             &state,
             &[],
             &self.thrusters,
             &self.buoyancy,
-            field,
+            core::slice::from_ref(&center),
             &model,
-            time,
         );
         let orientation = state.orientation;
         let inverse = orientation.conjugate();
         let count = self.surfaces.len().max(1) as f64;
-        for surface in &self.surfaces {
-            let (drag, lift, point) = surface_force(&state, surface, field, &model, time);
+        for (index, surface) in self.surfaces.iter().enumerate() {
+            let sampled = sample(index, surface_point(&state, surface));
+            let (drag, lift, point) = surface_force_sampled(&state, surface, &model, &sampled);
             let offset = point - state.position;
-            let relative = vec3(field.sample(point, time).velocity)
+            let relative = vec3(sampled.wind.velocity)
                 - (state.linear_velocity + state.angular_velocity.cross(offset));
             let speed = length64(relative);
             let force = add(drag, lift);
@@ -210,7 +271,7 @@ impl AeroBodyConfig {
         let force = inverse * add(wrench.force, external.force);
         let torque = inverse * add(wrench.torque, external.torque);
         let gravity = inverse * vec3(gravity);
-        let fluid_acceleration = inverse * vec3(field.sample(state.position, time).acceleration);
+        let fluid_acceleration = inverse * vec3(center.wind.acceleration);
         let correction = |load: Real, acceleration: Real, fluid: Real, inv: Real, added: Real| {
             // a = (inv*F + g + inv*M_added*a_fluid) / (1 + inv*M_added)
             // Return only the force correction, leaving queued loads unchanged.

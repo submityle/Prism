@@ -1,6 +1,6 @@
 use glam::{Quat, Vec3};
 
-use super::field::{FlowField, Real};
+use super::field::{FlowField, GroundEffectScale, Real, WindSample};
 use super::fluid::{AddedMass, BuoyancyVolume, FluidPlane, MagnusParams};
 use super::sanitize::{
     add, clamp_magnitude, cross, finite, non_negative, normalize, rotation, sub, vec3,
@@ -95,6 +95,37 @@ pub trait AeroForceSink {
     fn apply_aero_wrench(&mut self, force: Vec3, torque: Vec3);
 }
 
+/// One probe's environment, captured before any force arithmetic runs.
+///
+/// A batched field sampler (GPU or CPU) fills these records for every panel of
+/// every body in one pass, so [`compute_aero_wrench_sampled`] never touches the
+/// flow field itself. The record is exactly the pair of values the panel force
+/// path consumes: the fluid sample at the panel and the ground-effect scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SampledFlow {
+    /// Fluid velocity and material acceleration at the probe.
+    pub wind: WindSample,
+    /// Ground-effect multipliers at the probe.
+    pub ground_effect: GroundEffectScale,
+}
+
+impl SampledFlow {
+    /// Samples `field` once at `point`.
+    #[must_use]
+    pub fn from_field<F: FlowField + ?Sized>(field: &F, point: Vec3, time: Real) -> Self {
+        Self {
+            wind: field.sample(point, time),
+            ground_effect: field.ground_effect(point),
+        }
+    }
+
+    /// Fluid velocity at the probe.
+    #[must_use]
+    pub fn velocity(self) -> Vec3 {
+        self.wind.velocity
+    }
+}
+
 /// Evaluates every M12 contribution into one world-space wrench.
 #[must_use]
 pub fn compute_aero_wrench<F: FlowField + ?Sized>(
@@ -106,15 +137,83 @@ pub fn compute_aero_wrench<F: FlowField + ?Sized>(
     model: &AeroModel,
     time: Real,
 ) -> AeroWrench {
+    compute_aero_wrench_with(
+        state,
+        surfaces,
+        thrusters,
+        buoyancy,
+        |_, point| SampledFlow::from_field(field, point, time),
+        model,
+    )
+}
+
+/// Evaluates every M12 contribution, pulling pre-computed samples by index.
+///
+/// `flows` must hold one record per surface in `surfaces`, in the same order,
+/// followed by exactly one record at the body centre (consumed by the optional
+/// added-mass and Magnus models). This is the entry point for a batched
+/// sampler that already produced one contiguous sample block for all bodies.
+#[must_use]
+pub fn compute_aero_wrench_sampled(
+    state: &AeroBodyState,
+    surfaces: &[AeroSurface],
+    thrusters: &[Thruster],
+    buoyancy: &[BuoyancyVolume],
+    flows: &[SampledFlow],
+    model: &AeroModel,
+) -> AeroWrench {
+    compute_aero_wrench_with(
+        state,
+        surfaces,
+        thrusters,
+        buoyancy,
+        |index, _| flows.get(index).copied().unwrap_or_default(),
+        model,
+    )
+}
+
+/// The single force evaluator shared by the scalar field path and every batched
+/// sampler.
+///
+/// `sample(index, point)` must return the environment at `point`: index
+/// `0..surfaces.len()` addresses panels in order, and index `surfaces.len()`
+/// addresses the body centre. Both the scalar path (which samples the live
+/// [`FlowField`]) and the batched path (which replays a pre-sampled block)
+/// execute this exact arithmetic, so identical samples yield identical wrenches
+/// bit for bit.
+#[must_use]
+pub fn compute_aero_wrench_with<S: Fn(usize, Vec3) -> SampledFlow>(
+    state: &AeroBodyState,
+    surfaces: &[AeroSurface],
+    thrusters: &[Thruster],
+    buoyancy: &[BuoyancyVolume],
+    sample: S,
+    model: &AeroModel,
+) -> AeroWrench {
     let state = sanitized_state(*state);
-    let orientation = state.orientation;
     let mut wrench = AeroWrench::ZERO;
 
-    for surface in surfaces {
-        let (drag, lift, point) = surface_force(&state, surface, field, model, time);
+    for (index, surface) in surfaces.iter().enumerate() {
+        let sampled = sample(index, surface_point(&state, surface));
+        let (drag, lift, point) = surface_force_sampled(&state, surface, model, &sampled);
         wrench.add_force_at_point(add(drag, lift), point, state.position);
     }
 
+    add_propulsion(&mut wrench, &state, thrusters);
+
+    for volume in buoyancy {
+        apply_buoyancy(&mut wrench, &state, volume, model);
+    }
+    let center = sample(surfaces.len(), state.position);
+    apply_added_mass_and_magnus_sampled(&mut wrench, &state, &center, model);
+    AeroWrench {
+        force: vec3(wrench.force),
+        torque: vec3(wrench.torque),
+    }
+}
+
+fn add_propulsion(wrench: &mut AeroWrench, state: &AeroBodyState, thrusters: &[Thruster]) {
+    let orientation = state.orientation;
     for thruster in thrusters {
         let direction = normalize(orientation * thruster.local_direction, Vec3::ZERO);
         if direction == Vec3::ZERO {
@@ -129,15 +228,6 @@ pub fn compute_aero_wrench<F: FlowField + ?Sized>(
         let reaction =
             -direction * thrust * non_negative(thruster.reaction_torque_coefficient) * spin;
         wrench.add_torque(reaction);
-    }
-
-    for volume in buoyancy {
-        apply_buoyancy(&mut wrench, &state, volume, model);
-    }
-    apply_added_mass_and_magnus(&mut wrench, &state, field, model, time);
-    AeroWrench {
-        force: vec3(wrench.force),
-        torque: vec3(wrench.torque),
     }
 }
 
@@ -194,23 +284,33 @@ pub(super) fn fluid_fraction(
     }
 }
 
-pub(super) fn surface_force<F: FlowField + ?Sized>(
+/// World-space centre of one panel, the exact probe a batch sampler must feed
+/// back for that panel.
+#[must_use]
+pub fn surface_point(state: &AeroBodyState, surface: &AeroSurface) -> Vec3 {
+    state.position + state.orientation * vec3(surface.local_position)
+}
+
+/// Panel force from one pre-sampled flow record.
+///
+/// Returns `(drag, lift, point)` in world space. `immersion` and the density
+/// selection still come from `model`, because they are body-level fluid facts,
+/// not field samples.
+pub(super) fn surface_force_sampled(
     state: &AeroBodyState,
     surface: &AeroSurface,
-    field: &F,
     model: &AeroModel,
-    time: Real,
+    sampled: &SampledFlow,
 ) -> (Vec3, Vec3, Vec3) {
     let orientation = state.orientation;
-    let point = state.position + orientation * vec3(surface.local_position);
+    let point = surface_point(state, surface);
     let (local_normal, local_chord, local_span) = surface.basis();
     let normal = normalize(orientation * local_normal, Vec3::Y);
     let chord = normalize(orientation * local_chord, Vec3::X);
     let span = normalize(orientation * local_span, normal.cross(chord));
     let point_velocity =
         state.linear_velocity + state.angular_velocity.cross(point - state.position);
-    let wind = field.sample(point, time);
-    let flow = vec3(wind.velocity - point_velocity);
+    let flow = vec3(sampled.wind.velocity - point_velocity);
     let speed = flow.length();
     let area = non_negative(surface.area);
     if !speed.is_finite() || speed <= 1.0e-6 || area <= 0.0 {
@@ -231,7 +331,7 @@ pub(super) fn surface_force<F: FlowField + ?Sized>(
     let n_component = flow.dot(normal) / speed;
     let c_component = flow.dot(chord) / speed;
     let s_component = flow.dot(span) / speed;
-    let ground = field.ground_effect(point);
+    let ground = sampled.ground_effect;
     let drag = (normal * (n_component * non_negative(surface.drag_normal))
         + chord * (c_component * non_negative(surface.drag_chord))
         + span * (s_component * non_negative(surface.drag_span)))
@@ -322,14 +422,13 @@ fn apply_buoyancy(
     }
 }
 
-fn apply_added_mass_and_magnus<F: FlowField + ?Sized>(
+pub(super) fn apply_added_mass_and_magnus_sampled(
     wrench: &mut AeroWrench,
     state: &AeroBodyState,
-    field: &F,
+    center: &SampledFlow,
     model: &AeroModel,
-    time: Real,
 ) {
-    let center_flow = field.sample(state.position, time);
+    let center_flow = center.wind;
     if let Some(added) = model.added_mass {
         let fraction = fluid_fraction(state.position, added.fluid, added.reference_radius, model);
         let rho = density(model, added.fluid);

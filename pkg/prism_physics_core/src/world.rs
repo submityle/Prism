@@ -204,6 +204,21 @@ pub struct AeroStepReport {
     pub wrench: AeroWrench,
 }
 
+/// Which code path owns the per-fixed-step aerodynamic injection.
+///
+/// The world supports two mutually exclusive owners so a caller can compose
+/// batched multi-body aero (one GPU/CPU sample pass per step) on top of the
+/// scalar per-body pass without ever double-injecting a wrench.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AeroPassAuthority {
+    /// [`PhysicsWorld::step_aero_substep`] evaluates and queues the pass.
+    #[default]
+    Scalar,
+    /// An external batched stepper owns the pass; the scalar path no-ops so
+    /// the queued loads are injected exactly once.
+    Batched,
+}
+
 /// A physics world: all body state, shared shapes, and configuration.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicsWorld {
@@ -245,6 +260,8 @@ pub struct PhysicsWorld {
     pub aero_time: Real,
     /// Shared deterministic wind/flow field sampled by registered M12 bodies.
     pub aero_field: WindField,
+    /// Owner of the per-fixed-step aerodynamic injection.
+    pub aero_pass_authority: AeroPassAuthority,
     /// World-owned reduced-coordinate articulations. They are advanced by
     /// [`Self::step_articulations_substep`] at a fixed-step boundary.
     pub articulations: ArticulationStorage,
@@ -280,6 +297,7 @@ impl PhysicsWorld {
             aero_bodies: Vec::new(),
             aero_time: 0.0,
             aero_field: WindField::default(),
+            aero_pass_authority: AeroPassAuthority::default(),
             articulations: ArticulationStorage::new(),
             articulation_colliders: ArticulationColliderSet::default(),
             articulation_degradations: Vec::new(),
@@ -1381,6 +1399,23 @@ impl PhysicsWorld {
         &mut self.aero_field
     }
 
+    /// Transfers ownership of the fixed-step aero injection between the scalar
+    /// world pass and an external batched stepper.
+    ///
+    /// A batched stepper sets [`AeroPassAuthority::Batched`] after queueing its
+    /// wrenches, which makes [`Self::step_aero_substep`] a no-op so the pass is
+    /// injected exactly once. Switching back to [`AeroPassAuthority::Scalar`]
+    /// returns control to the world.
+    pub fn set_aero_pass_authority(&mut self, authority: AeroPassAuthority) {
+        self.aero_pass_authority = authority;
+    }
+
+    /// Current owner of the fixed-step aerodynamic injection.
+    #[must_use]
+    pub fn aero_pass_authority(&self) -> AeroPassAuthority {
+        self.aero_pass_authority
+    }
+
     /// Registers or replaces all aerodynamic elements attached to `body`.
     /// Replacement preserves the original registration position and therefore
     /// the deterministic reduction order.
@@ -1459,6 +1494,13 @@ impl PhysicsWorld {
     /// clock advances after the pass. Already queued non-aerodynamic loads are
     /// included in the implicit added-mass solve, but are not queued again.
     pub fn step_aero_substep(&mut self, dt: Real) -> AeroStepReport {
+        if self.aero_pass_authority == AeroPassAuthority::Batched {
+            // A batched stepper already queued this step's wrenches.
+            return AeroStepReport {
+                registered: self.aero_bodies.len(),
+                ..AeroStepReport::default()
+            };
+        }
         if !dt.is_finite() || dt <= 0.0 {
             return AeroStepReport {
                 registered: self.aero_bodies.len(),

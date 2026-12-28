@@ -13,6 +13,51 @@ pub struct WindSample {
     pub acceleration: Vec3,
 }
 
+/// Steady linear wind shear: an additive velocity that grows with the height of
+/// the sample above `reference_height`.
+///
+/// The shear layer is time-invariant, so it contributes velocity but no
+/// material acceleration; a steady wind does not accelerate an air parcel in
+/// the Eulerian sense. Authoring bounds live in
+/// [`AeroScene`](crate::aero::AeroScene) validation; this type only evaluates
+/// the authored gradient.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindShear {
+    /// Height at which the shear contribution is exactly zero.
+    pub reference_height: Real,
+    /// Velocity gradient in 1/s, applied to `height - reference_height`.
+    pub gradient: Vec3,
+}
+
+impl WindShear {
+    /// No shear; every sample returns a zero contribution.
+    pub const NONE: Self = Self {
+        reference_height: 0.0,
+        gradient: Vec3::ZERO,
+    };
+
+    #[must_use]
+    pub fn new(reference_height: Real, gradient: Vec3) -> Self {
+        Self {
+            reference_height,
+            gradient,
+        }
+    }
+
+    /// Returns the shear velocity contribution at `position`.
+    #[must_use]
+    pub fn velocity_at(&self, position: Vec3) -> Vec3 {
+        let height = finite(vec3(position).y - finite(self.reference_height));
+        vec3(vec3(self.gradient) * height)
+    }
+
+    /// True when this layer can never contribute velocity.
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        vec3(self.gradient) == Vec3::ZERO
+    }
+}
+
 /// A compact, deterministic gust source with a smooth spatial and temporal envelope.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gust {
@@ -311,6 +356,7 @@ pub trait FlowField {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindField {
     pub base_velocity: Vec3,
+    pub shear: WindShear,
     pub gusts: Vec<Gust>,
     pub turbulence: Turbulence,
     pub slipstreams: Vec<Slipstream>,
@@ -323,12 +369,20 @@ impl WindField {
     pub fn new(base_velocity: Vec3) -> Self {
         Self {
             base_velocity,
+            shear: WindShear::NONE,
             gusts: Vec::new(),
             turbulence: Turbulence::default(),
             slipstreams: Vec::new(),
             downwash: Vec::new(),
             ground_effect: GroundEffect::default(),
         }
+    }
+
+    /// Replaces the steady shear layer.
+    #[must_use]
+    pub fn with_shear(mut self, shear: WindShear) -> Self {
+        self.shear = shear;
+        self
     }
 
     #[must_use]
@@ -374,6 +428,7 @@ impl FlowField for WindField {
             velocity: vec3(self.base_velocity),
             acceleration: Vec3::ZERO,
         };
+        result.velocity = add(result.velocity, self.shear.velocity_at(position));
         for gust in &self.gusts {
             let sample = gust.sample(position, time);
             result.velocity = add(result.velocity, sample.velocity);
