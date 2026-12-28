@@ -552,6 +552,82 @@ impl super::bounded_pd::Recyclable for IslandSolvePool {
 /// for load balance.
 const SCRATCH_BATCH_TARGET_WORK: usize = 512;
 
+/// A deterministic description of how the island pass divides its work.
+///
+/// Every field is an exact integer count, so the report is identical on any
+/// machine and under any load — unlike a frame time, it can grade a change that
+/// only moves a fraction of a millisecond. It answers the scheduling question
+/// directly: how many islands there are, how large the largest is, and how the
+/// batches that become rayon tasks are sized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IslandWorkReport {
+    /// Islands in the partition, including those with no awake body.
+    pub islands: usize,
+    /// Islands that still have an awake body and are actually solved.
+    pub active_islands: usize,
+    /// Islands that are entirely asleep and are skipped.
+    pub asleep_islands: usize,
+    /// Members of the largest island (1 means every island is a single body).
+    pub largest_island: usize,
+    /// Active islands whose body count is one.
+    pub single_body_islands: usize,
+    /// Rayon tasks the active islands are cut into.
+    pub batches: usize,
+    /// Contact constraints over all active islands.
+    pub contacts: usize,
+    /// Body slots the batches gather in total (before per-batch dedup).
+    pub gathered_slots: usize,
+    /// Smallest and largest per-batch work weight (`members + contacts + joints + ragdolls`).
+    pub smallest_batch_work: usize,
+    /// Largest per-batch work weight.
+    pub largest_batch_work: usize,
+}
+
+/// Describes the work the island pass would hand to the thread pool.
+///
+/// `active` is the same list [`solve_islands_parallel`] takes, so calling this
+/// on the partition the solver just built reports exactly what it scheduled.
+pub fn island_work_report(islands: &SolveIslands, active: &[usize]) -> IslandWorkReport {
+    let mut report = IslandWorkReport {
+        islands: islands.island_count(),
+        active_islands: active.len(),
+        asleep_islands: islands.island_count().saturating_sub(active.len()),
+        ..IslandWorkReport::default()
+    };
+    for island in 0..islands.island_count() {
+        report.largest_island = report.largest_island.max(islands.members(island).len());
+    }
+    for &island in active {
+        let members = islands.members(island).len();
+        if members == 1 {
+            report.single_body_islands += 1;
+        }
+        report.contacts += islands.contacts(island).len();
+        report.gathered_slots += members;
+    }
+    let batches = scratch_batches(islands, active);
+    report.batches = batches.len();
+    for batch in batches {
+        let work: usize = active[batch].iter().map(|&island| batch_weight(islands, island)).sum();
+        report.smallest_batch_work = if report.batches == 1 || report.smallest_batch_work == 0 {
+            work
+        } else {
+            report.smallest_batch_work.min(work)
+        };
+        report.largest_batch_work = report.largest_batch_work.max(work);
+    }
+    report
+}
+
+/// The scheduling weight of one island: the columns it makes a batch copy plus
+/// the constraints it solves.
+fn batch_weight(islands: &SolveIslands, island: usize) -> usize {
+    islands.members(island).len()
+        + islands.contacts(island).len()
+        + islands.joints(island).len()
+        + islands.ragdolls(island).len()
+}
+
 /// Bound the cost of small scratch allocations without splitting a connected
 /// component or changing any body's constraint order. Large islands retain a
 /// dedicated scratch and their existing intra-island colouring policy.
@@ -560,10 +636,7 @@ fn scratch_batches(islands: &SolveIslands, active: &[usize]) -> Vec<std::ops::Ra
     let mut start = 0;
     let mut work = 0_usize;
     for (index, &island) in active.iter().enumerate() {
-        let weight = islands.members(island).len()
-            + islands.contacts(island).len()
-            + islands.joints(island).len()
-            + islands.ragdolls(island).len();
+        let weight = batch_weight(islands, island);
         if index > start && work.saturating_add(weight) > SCRATCH_BATCH_TARGET_WORK {
             batches.push(start..index);
             start = index;
@@ -796,6 +869,34 @@ mod tests {
             0.1,
         ));
         vec![a, b]
+    }
+
+    /// The work report must describe the schedule the solver actually runs:
+    /// every active island counted once, single-body islands recognised, and
+    /// the batch weights bounded by the target that `scratch_batches` uses.
+    #[test]
+    fn island_work_report_describes_the_schedule() {
+        let mut s = scenario();
+        let ms = manifolds(&s);
+        let view = s.solver_view_mut();
+        let constraints = ContactConstraint::build(&view, &ms);
+        let islands = SolveIslands::build(&view, &constraints, &[]);
+        let active: Vec<usize> = (0..islands.island_count()).collect();
+        let report = island_work_report(&islands, &active);
+        assert_eq!(report.islands, islands.island_count());
+        assert_eq!(report.active_islands, active.len());
+        assert_eq!(report.asleep_islands, 0);
+        assert_eq!(report.largest_island, 2, "both islands join two bodies");
+        assert_eq!(report.single_body_islands, 0);
+        assert_eq!(report.contacts, constraints.len());
+        assert_eq!(report.gathered_slots, 4, "the free body is in no island");
+        assert_eq!(
+            report.batches,
+            scratch_batches(&islands, &active).len(),
+            "the report must not invent its own batching"
+        );
+        assert!(report.largest_batch_work <= SCRATCH_BATCH_TARGET_WORK || report.batches <= 1);
+        assert!(report.smallest_batch_work <= report.largest_batch_work);
     }
 
     #[test]

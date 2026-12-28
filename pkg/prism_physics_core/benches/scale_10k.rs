@@ -110,6 +110,26 @@ fn validate(world: &PhysicsWorld) -> usize {
     awake
 }
 
+/// Prints the deterministic island/work split of the warmed world, so the
+/// scheduling question ("one huge island, a long tail, or per-island fixed
+/// cost?") is answered by counts rather than by a load-dependent frame time.
+#[cfg(feature = "parallel")]
+fn print_island_report(world: &mut PhysicsWorld) {
+    use prism_physics_core::pipeline::{DetectionScratch, detect_contacts_into};
+    use prism_physics_core::solver::xpbd::parallel_solve::island_work_report;
+    use prism_physics_core::solver::xpbd::{ContactConstraint, SolveIslands};
+
+    let mut scratch = DetectionScratch::new();
+    detect_contacts_into(world, &mut scratch);
+    let manifolds = scratch.manifolds().to_vec();
+    let mut view = world.bodies.solver_view_mut();
+    let constraints = ContactConstraint::build(&view, &manifolds);
+    let islands = SolveIslands::build_with_ragdolls(&view, &constraints, &[], &[]);
+    let active: Vec<usize> = (0..islands.island_count()).collect();
+    let report = island_work_report(&islands, &active);
+    println!("island_report {report:?}");
+}
+
 fn run(stacks: bool, sleep: bool, warmup: usize, samples: usize, parallel: bool) {
     let mut world = build_world(stacks, sleep);
     let mut solver = XpbdSolver::new();
@@ -120,6 +140,10 @@ fn run(stacks: bool, sleep: bool, warmup: usize, samples: usize, parallel: bool)
         selection("PRISM_BENCH_PARALLEL_BUILD", "true", &["true", "false"]) == "true";
     for _ in 0..warmup {
         solver.step(&mut world, DT, SUBSTEPS);
+    }
+    if selection("PRISM_BENCH_ISLAND_REPORT", "false", &["true", "false"]) == "true" {
+        #[cfg(feature = "parallel")]
+        print_island_report(&mut world);
     }
     let awake_start = validate(&world);
     let mut timings = Vec::with_capacity(samples);
