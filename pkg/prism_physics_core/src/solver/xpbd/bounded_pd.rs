@@ -7,7 +7,10 @@
 use super::rigid::{inv_inertia_world, inv_mass_world};
 use crate::dynamics::assembly::JointLoadAccumulator;
 use crate::joint::revolute::unit_axis;
-use crate::joint::{BoundedPdFailure, Joint, JointHandle, JointKind, JointStorage};
+use crate::joint::limits::rotation_vector;
+use crate::joint::{
+    BoundedPdChart, BoundedPdFailure, BoundedPdLaw, Joint, JointHandle, JointKind, JointStorage,
+};
 use crate::state::storage::BodyStorage;
 use crate::state::view::BodySolverView;
 use glam::{DVec3, Quat, Vec3};
@@ -46,6 +49,24 @@ struct Prepared {
     load_linear: Vec3,
     load_angular: Vec3,
     active: bool,
+}
+
+/// Anchor-relative chart geometry of a joint driven through a vector law.
+///
+/// Chart vectors and sampled efforts live in the first anchor frame, which is
+/// the frame the reduced-coordinate articulation uses for spherical and fixed
+/// joints. Both charts are built from one pose sample, so a pose drive cannot
+/// observe the translation chart before and the rotation chart after its own
+/// impulse.
+struct VectorChart {
+    /// World orientation of the first anchor frame.
+    frame: Quat,
+    /// Lever arms from each body centre to its own anchor point.
+    lever: [Vec3; 2],
+    /// Rotation-vector chart position and velocity, first anchor frame.
+    rotation: (Vec3, Vec3),
+    /// Anchor-displacement chart position and velocity, first anchor frame.
+    translation: (Vec3, Vec3),
 }
 
 /// Disposable solver-owned work buffers. No body/joint references survive a
@@ -260,6 +281,21 @@ fn prepare(
     policy: crate::joint::BoundedPd,
     h: f32,
 ) -> Result<Prepared, BoundedPdFailure> {
+    match policy.chart() {
+        BoundedPdChart::Scalar => prepare_scalar(view, handle, joint, policy, h),
+        BoundedPdChart::Angular | BoundedPdChart::Pose => {
+            prepare_vector(view, handle, joint, policy, h)
+        }
+    }
+}
+
+fn prepare_scalar(
+    view: &BodySolverView<'_>,
+    handle: JointHandle,
+    joint: &mut Joint,
+    policy: crate::joint::BoundedPd,
+    h: f32,
+) -> Result<Prepared, BoundedPdFailure> {
     let slots = [
         joint.anchor_a.body.index() as usize,
         joint.anchor_b.body.index() as usize,
@@ -310,6 +346,174 @@ fn prepare(
         load_linear,
         load_angular,
         active: impulse != 0.0 && slots.into_iter().any(|slot| view.is_dynamic(slot)),
+    })
+}
+
+/// Samples a three-axis law and distributes its wrench to both endpoints.
+///
+/// The chart is sampled once, before any actuator write, exactly like the
+/// scalar law: one impulse per accepted substep, never per position iteration.
+fn prepare_vector(
+    view: &BodySolverView<'_>,
+    handle: JointHandle,
+    joint: &mut Joint,
+    policy: crate::joint::BoundedPd,
+    h: f32,
+) -> Result<Prepared, BoundedPdFailure> {
+    let slots = [
+        joint.anchor_a.body.index() as usize,
+        joint.anchor_b.body.index() as usize,
+    ];
+    let chart = vector_chart(view, joint)?;
+    // A vector law is only meaningful on the family whose chart it samples.
+    let (force, torque) = match (policy.law(), &joint.kind) {
+        (BoundedPdLaw::Angular(law), JointKind::Spherical(_)) => {
+            let target = law
+                .retargeted(joint.limits.clamp_spherical_rotation(law.target_position()))
+                .map_err(BoundedPdFailure::Sample)?;
+            let effort = target
+                .effort(chart.rotation.0, chart.rotation.1)
+                .map_err(BoundedPdFailure::Sample)?;
+            (Vec3::ZERO, effort)
+        }
+        (
+            BoundedPdLaw::Pose {
+                translation,
+                rotation,
+            },
+            JointKind::Fixed(_),
+        ) => {
+            let translation_target = translation
+                .retargeted(
+                    joint
+                        .limits
+                        .clamp_fixed_translation(translation.target_position()),
+                )
+                .map_err(BoundedPdFailure::Sample)?;
+            let rotation_target = rotation
+                .retargeted(joint.limits.clamp_fixed_rotation(rotation.target_position()))
+                .map_err(BoundedPdFailure::Sample)?;
+            let force = translation_target
+                .effort(chart.translation.0, chart.translation.1)
+                .map_err(BoundedPdFailure::Sample)?;
+            let torque = rotation_target
+                .effort(chart.rotation.0, chart.rotation.1)
+                .map_err(BoundedPdFailure::Sample)?;
+            (force, torque)
+        }
+        _ => return Err(BoundedPdFailure::UnsupportedFamily),
+    };
+    if !h.is_finite() || h <= 0.0 {
+        return Err(BoundedPdFailure::NonFiniteImpulse);
+    }
+    // Generalized force/torque act on B relative to A. The pair is a wrench at
+    // the anchor, so side B receives the wrench and side A its negation; the
+    // lever arm turns the force into torque about each centre of mass.
+    let force_world = chart.frame * force;
+    let torque_world = chart.frame * torque;
+    let impulse_force = force_world * h;
+    let impulse_torque = torque_world * h;
+    let mut linear = [Vec3::ZERO; 2];
+    let mut angular = [Vec3::ZERO; 2];
+    for (side, &slot) in slots.iter().enumerate() {
+        if !view.is_dynamic(slot) {
+            continue;
+        }
+        let sign = if side == 0 { -1.0 } else { 1.0 };
+        let side_linear = impulse_force * sign;
+        let side_angular = impulse_torque * sign + chart.lever[side].cross(side_linear);
+        let mass = view.mass_props[slot];
+        let orientation = view.orientations[slot];
+        linear[side] =
+            (inv_mass_world(mass.inv_mass, orientation).as_dmat3() * side_linear.as_dvec3())
+                .as_vec3();
+        angular[side] =
+            (inv_inertia_world(mass.inv_inertia, orientation).as_dmat3() * side_angular.as_dvec3())
+                .as_vec3();
+    }
+    // Reported loads are the impulses on side A; the lever torque already lives
+    // in the linear channel, matching `record_impulse`'s convention.
+    let load_linear = -impulse_force;
+    let load_angular = -impulse_torque;
+    if !linear
+        .into_iter()
+        .chain(angular)
+        .chain([load_linear, load_angular])
+        .all(Vec3::is_finite)
+    {
+        return Err(BoundedPdFailure::NonFiniteImpulse);
+    }
+    let active = (force != Vec3::ZERO || torque != Vec3::ZERO)
+        && slots.into_iter().any(|slot| view.is_dynamic(slot));
+    Ok(Prepared {
+        handle,
+        slots,
+        linear,
+        angular,
+        load_linear,
+        load_angular,
+        active,
+    })
+}
+
+/// Builds the two vector charts of a spherical or fixed joint from one pose
+/// sample. Both charts are expressed in the first anchor frame.
+fn vector_chart(
+    view: &BodySolverView<'_>,
+    joint: &Joint,
+) -> Result<VectorChart, BoundedPdFailure> {
+    let a = joint.anchor_a;
+    let b = joint.anchor_b;
+    let slots = [a.body.index() as usize, b.body.index() as usize];
+    let orientations = [view.orientations[slots[0]], view.orientations[slots[1]]];
+    if !orientations
+        .into_iter()
+        .chain([a.local_frame, b.local_frame])
+        .all(unit_frame)
+        || ![
+            a.local_point,
+            b.local_point,
+            view.positions[slots[0]],
+            view.positions[slots[1]],
+            view.linear_velocities[slots[0]],
+            view.linear_velocities[slots[1]],
+            view.angular_velocities[slots[0]],
+            view.angular_velocities[slots[1]],
+        ]
+        .into_iter()
+        .all(Vec3::is_finite)
+    {
+        return Err(BoundedPdFailure::InvalidGeometry);
+    }
+    let frame_a = (orientations[0] * a.local_frame).normalize();
+    let frame_b = (orientations[1] * b.local_frame).normalize();
+    let inverse_a = frame_a.inverse();
+    let lever = [
+        orientations[0] * a.local_point,
+        orientations[1] * b.local_point,
+    ];
+    let displacement = (view.positions[slots[1]] + lever[1])
+        - (view.positions[slots[0]] + lever[0]);
+    let rotation = inverse_a * rotation_vector(frame_b * inverse_a);
+    let translation_velocity = inverse_a
+        * ((view.linear_velocities[slots[1]]
+            + view.angular_velocities[slots[1]].cross(lever[1]))
+            - (view.linear_velocities[slots[0]]
+                + view.angular_velocities[slots[0]].cross(lever[0])));
+    let rotation_velocity = inverse_a
+        * (view.angular_velocities[slots[1]] - view.angular_velocities[slots[0]]);
+    if !rotation.is_finite()
+        || !displacement.is_finite()
+        || !translation_velocity.is_finite()
+        || !rotation_velocity.is_finite()
+    {
+        return Err(BoundedPdFailure::InvalidGeometry);
+    }
+    Ok(VectorChart {
+        frame: frame_a,
+        lever,
+        rotation: (rotation, rotation_velocity),
+        translation: (inverse_a * displacement, translation_velocity),
     })
 }
 

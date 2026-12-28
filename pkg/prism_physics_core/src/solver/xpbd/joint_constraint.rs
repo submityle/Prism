@@ -25,16 +25,17 @@
 //! **no Unreal Engine source or derived code**.
 
 use super::rigid::{
-    apply_angular_delta, apply_position_impulse, generalized_inverse_mass, inv_inertia_world,
-    inv_mass_world,
+    apply_angular_delta, apply_position_impulse, apply_velocity_impulse,
+    generalized_inverse_mass, inv_inertia_world, inv_mass_world,
 };
 use crate::dynamics::assembly::JointLoadAccumulator;
 use crate::joint::kind::{DistanceJoint, JointKind, PrismaticJoint, RevoluteJoint};
+use crate::joint::limits::{rotation_vector, AxisBox};
 use crate::joint::motor::{Motor, MotorTarget};
 use crate::joint::ragdoll::RagdollConstraint;
 use crate::joint::swing_twist::AngularJointInput;
 use crate::joint::JointHandle;
-use crate::joint::{Joint, JointStorage};
+use crate::joint::{Joint, JointLimit, JointStorage, SphericalLimit};
 use crate::state::view::BodySolverView;
 use glam::{Mat3, Quat, Vec3};
 
@@ -305,13 +306,24 @@ fn solve_one(
     let alpha = alpha_tilde(joint.kind.compliance(), h);
     match joint.kind {
         JointKind::Fixed(_) => {
-            solve_point(view, joint, slot_a, slot_b, alpha, projection);
-            solve_frame_align(view, joint, slot_a, slot_b, alpha, projection);
+            // A limited fixed joint is a per-axis pose constraint, not a weld:
+            // its boxes define the admissible set, and a zero-width box
+            // reproduces the weld. Solving the weld as well would pin every
+            // authored box shut.
+            if matches!(joint.limits, JointLimit::Fixed(_)) {
+                solve_fixed_limits(view, joint, slot_a, slot_b, h, projection);
+            } else {
+                solve_point(view, joint, slot_a, slot_b, alpha, projection);
+                solve_frame_align(view, joint, slot_a, slot_b, alpha, projection);
+            }
         }
         JointKind::Distance(params) => {
             solve_distance(view, joint, slot_a, slot_b, params, alpha, projection)
         }
-        JointKind::Spherical(_) => solve_point(view, joint, slot_a, slot_b, alpha, projection),
+        JointKind::Spherical(_) => {
+            solve_point(view, joint, slot_a, slot_b, alpha, projection);
+            solve_spherical_limits(view, joint, slot_a, slot_b, h, projection);
+        }
         JointKind::Revolute(params) => {
             solve_revolute(view, joint, slot_a, slot_b, &params, alpha, h, projection);
         }
@@ -730,6 +742,414 @@ fn solve_prismatic(
     }
 }
 
+/// Applies the enabled fixed-joint limits as position-level constraints.
+///
+/// The chart is the anchor-relative pose expressed in the first anchor frame:
+/// the translational displacement of the second anchor point and the rotation
+/// vector taking the first anchor frame to the second. Exactly one component of
+/// that chart is projected per pass, and only when it leaves its box, so a joint
+/// that rests inside its limits generates no correction, no restitution, and no
+/// drift. The correction re-reads the pose before every component because the
+/// previous component may have moved or rotated both bodies.
+fn solve_fixed_limits(
+    view: &mut BodySolverView<'_>,
+    joint: &Joint,
+    slot_a: usize,
+    slot_b: usize,
+    h: f32,
+    projection: &mut ProjectionAccum,
+) {
+    let JointLimit::Fixed(limits) = joint.limits else {
+        return;
+    };
+    for axis in 0..3 {
+        let (r_a, world_a) = world_anchor(view, slot_a, joint.anchor_a.local_point);
+        let (r_b, world_b) = world_anchor(view, slot_b, joint.anchor_b.local_point);
+        let frame_a = (view.orientations[slot_a] * joint.anchor_a.local_frame).normalize();
+        let normal = frame_a * axis_vector(axis);
+        let displacement = (world_b - world_a).dot(normal);
+        let excess = limits.translation().excess(axis, displacement);
+        if excess.abs() <= SOLVE_EPS {
+            continue;
+        }
+        // The chart is `(x_b - x_a) dot n`, so its gradient with respect to the
+        // first anchor is `-n`; passing that gradient drives the excess to zero.
+        apply_positional(
+            view,
+            slot_a,
+            slot_b,
+            r_a,
+            r_b,
+            -normal,
+            excess,
+            alpha_tilde(limits.translation().compliance(), h),
+            f32::INFINITY,
+            projection,
+        );
+    }
+    for axis in 0..3 {
+        let frame_a = (view.orientations[slot_a] * joint.anchor_a.local_frame).normalize();
+        let frame_b = (view.orientations[slot_b] * joint.anchor_b.local_frame).normalize();
+        let rotation = rotation_vector(frame_a.inverse() * frame_b);
+        let excess = limits.rotation().excess(axis, component(rotation, axis));
+        if excess.abs() <= SOLVE_EPS {
+            continue;
+        }
+        apply_angular(
+            view,
+            slot_a,
+            slot_b,
+            frame_a * (axis_vector(axis) * excess),
+            alpha_tilde(limits.rotation().compliance(), h),
+            f32::INFINITY,
+            projection,
+        );
+    }
+}
+
+/// Applies the enabled spherical limits as position-level constraints.
+///
+/// A cone/twist limit uses the same swing-twist decomposition and the same
+/// one-sided violation projection as the ragdoll link; a component limit uses
+/// the reduced-coordinate rotation-vector chart. Both are restitution-free:
+/// they remove an existing violation and leave a pose inside the limit
+/// untouched, so a joint at rest cannot drift.
+fn solve_spherical_limits(
+    view: &mut BodySolverView<'_>,
+    joint: &Joint,
+    slot_a: usize,
+    slot_b: usize,
+    h: f32,
+    projection: &mut ProjectionAccum,
+) {
+    match joint.limits {
+        JointLimit::Spherical(SphericalLimit::ConeTwist(limits)) => {
+            let Some(constraint) = limits.swing_twist() else {
+                return;
+            };
+            let measure = |view: &BodySolverView<'_>| {
+                constraint.measure(
+                    (view.orientations[slot_a] * joint.anchor_a.local_frame).normalize(),
+                    (view.orientations[slot_b] * joint.anchor_b.local_frame).normalize(),
+                )
+            };
+            let alpha = alpha_tilde(limits.compliance(), h);
+            let measurement = measure(view);
+            if measurement.swing_violation > SOLVE_EPS {
+                apply_angular(
+                    view,
+                    slot_a,
+                    slot_b,
+                    measurement.swing_correction_axis_world * measurement.swing_violation,
+                    alpha,
+                    f32::INFINITY,
+                    projection,
+                );
+            }
+            // The swing correction moves the twist axis, so the twist has to be
+            // measured again before it is projected.
+            let measurement = measure(view);
+            if measurement.twist_violation.abs() > SOLVE_EPS {
+                apply_angular(
+                    view,
+                    slot_a,
+                    slot_b,
+                    measurement.twist_axis_world * measurement.twist_violation,
+                    alpha,
+                    f32::INFINITY,
+                    projection,
+                );
+            }
+        }
+        JointLimit::Spherical(SphericalLimit::Components(bounds)) => {
+            for axis in 0..3 {
+                let frame_a = (view.orientations[slot_a] * joint.anchor_a.local_frame).normalize();
+                let frame_b = (view.orientations[slot_b] * joint.anchor_b.local_frame).normalize();
+                let rotation = rotation_vector(frame_a.inverse() * frame_b);
+                let excess = bounds.excess(axis, component(rotation, axis));
+                if excess.abs() <= SOLVE_EPS {
+                    continue;
+                }
+                apply_angular(
+                    view,
+                    slot_a,
+                    slot_b,
+                    frame_a * (axis_vector(axis) * excess),
+                    alpha_tilde(bounds.compliance(), h),
+                    f32::INFINITY,
+                    projection,
+                );
+            }
+        }
+        JointLimit::None | JointLimit::Fixed(_) => {}
+    }
+}
+
+/// Unit vector of chart axis `axis` (0 = x, 1 = y, 2 = z).
+fn axis_vector(axis: usize) -> Vec3 {
+    match axis {
+        0 => Vec3::X,
+        1 => Vec3::Y,
+        _ => Vec3::Z,
+    }
+}
+
+/// Component `axis` of a three-axis chart vector.
+fn component(value: Vec3, axis: usize) -> f32 {
+    match axis {
+        0 => value.x,
+        1 => value.y,
+        _ => value.z,
+    }
+}
+
+/// Removes the outward part of a limited joint's relative velocity.
+///
+/// Hard limits are pose projections, and velocity recovery derives velocity
+/// from the net pose change. Without this pass the correction is reported back
+/// as motion and a body clamped onto a limit is launched across the allowed set
+/// at `correction / h`. The clamp is one-sided and restitution-free: it only
+/// removes velocity that pushes further out from a limit the pose already
+/// touches, and it removes all of it, so the joint stops on the boundary
+/// instead of bouncing. Velocity toward the allowed interior, tangential
+/// motion, and every free direction are left bit-for-bit untouched, so a
+/// satisfied limit makes this pass a no-op.
+///
+/// Cone and twist clamp the same chart `SwingTwistJoint::measure` reports,
+/// built from the same anchor frames the position projection uses, so the
+/// position and velocity passes always agree on which direction is outward.
+///
+/// Sleeping and static endpoints are infinite mass: the correction is carried
+/// entirely by the awake dynamic side, and no body that is not awake is
+/// written. The substep calls this once, after velocity recovery and before the
+/// velocity-level island solve.
+pub fn project_limit_velocities(view: &mut BodySolverView<'_>, joints: &mut JointStorage, h: f32) {
+    if !h.is_finite() || h <= 0.0 {
+        return;
+    }
+    for joint in joints.live_joints_mut() {
+        if !joint.enabled || !joint.limits.is_enabled() {
+            continue;
+        }
+        let slot_a = joint.anchor_a.body.index() as usize;
+        let slot_b = joint.anchor_b.body.index() as usize;
+        if !valid_pair(view, slot_a, slot_b) {
+            continue;
+        }
+        match joint.limits {
+            JointLimit::Fixed(limits) => {
+                let (r_a, world_a) = world_anchor(view, slot_a, joint.anchor_a.local_point);
+                let (r_b, world_b) = world_anchor(view, slot_b, joint.anchor_b.local_point);
+                let frame_a = world_frame(view, slot_a, joint.anchor_a.local_frame);
+                for axis in 0..3 {
+                    let normal = frame_a * axis_vector(axis);
+                    let chart = (world_b - world_a).dot(normal);
+                    if let Some(outward) = boundary_sign(limits.translation(), axis, chart) {
+                        remove_linear_chart_velocity(
+                            view, slot_a, slot_b, r_a, r_b, normal, outward,
+                        );
+                    }
+                }
+                let frame_b = world_frame(view, slot_b, joint.anchor_b.local_frame);
+                let rotation = rotation_vector(frame_a.inverse() * frame_b);
+                for axis in 0..3 {
+                    let chart = component(rotation, axis);
+                    if let Some(outward) = boundary_sign(limits.rotation(), axis, chart) {
+                        remove_angular_chart_velocity(
+                            view,
+                            slot_a,
+                            slot_b,
+                            frame_a * axis_vector(axis),
+                            outward,
+                        );
+                    }
+                }
+            }
+            JointLimit::Spherical(SphericalLimit::ConeTwist(limits)) => {
+                let Some(constraint) = limits.swing_twist() else {
+                    return;
+                };
+                let frame_a = world_frame(view, slot_a, joint.anchor_a.local_frame);
+                let frame_b = world_frame(view, slot_b, joint.anchor_b.local_frame);
+                let measurement = constraint.measure(frame_a, frame_b);
+                if measurement.swing_violation <= SOLVE_EPS {
+                    // The swing angle grows along the correction axis.
+                    remove_angular_chart_velocity(
+                        view,
+                        slot_a,
+                        slot_b,
+                        measurement.swing_correction_axis_world,
+                        1.0,
+                    );
+                }
+                let outward = if measurement.twist_angle >= limits.twist_max() - SOLVE_EPS {
+                    1.0
+                } else if measurement.twist_angle <= limits.twist_min() + SOLVE_EPS {
+                    -1.0
+                } else {
+                    0.0
+                };
+                if outward != 0.0 {
+                    remove_angular_chart_velocity(
+                        view,
+                        slot_a,
+                        slot_b,
+                        measurement.twist_axis_world,
+                        outward,
+                    );
+                }
+            }
+            JointLimit::Spherical(SphericalLimit::Components(bounds)) => {
+                let frame_a = world_frame(view, slot_a, joint.anchor_a.local_frame);
+                let frame_b = world_frame(view, slot_b, joint.anchor_b.local_frame);
+                let rotation = rotation_vector(frame_a.inverse() * frame_b);
+                for axis in 0..3 {
+                    let chart = component(rotation, axis);
+                    if let Some(outward) = boundary_sign(bounds, axis, chart) {
+                        remove_angular_chart_velocity(
+                            view,
+                            slot_a,
+                            slot_b,
+                            frame_a * axis_vector(axis),
+                            outward,
+                        );
+                    }
+                }
+            }
+            JointLimit::None => {}
+        }
+    }
+}
+
+/// Reports which side of an axis box the chart value touches, if any.
+///
+/// `Some(1.0)` is the upper bound, `Some(-1.0)` the lower bound, and `None`
+/// means the value is strictly inside so the limit has nothing to stop.
+fn boundary_sign(bounds: AxisBox, axis: usize, value: f32) -> Option<f32> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value >= component(bounds.upper(), axis) - SOLVE_EPS {
+        Some(1.0)
+    } else if value <= component(bounds.lower(), axis) + SOLVE_EPS {
+        Some(-1.0)
+    } else {
+        None
+    }
+}
+
+/// Effective inverse mass of a limit endpoint; zero unless it is awake.
+fn limit_inv_mass(view: &BodySolverView<'_>, slot: usize) -> Mat3 {
+    if view.is_awake_dynamic(slot) {
+        inv_mass_world_for(view, slot)
+    } else {
+        Mat3::ZERO
+    }
+}
+
+/// Effective world inverse inertia of a limit endpoint; zero unless it is awake.
+fn limit_inertia(view: &BodySolverView<'_>, slot: usize) -> Mat3 {
+    if view.is_awake_dynamic(slot) {
+        inertia_world(view, slot)
+    } else {
+        Mat3::ZERO
+    }
+}
+
+/// Velocity of an endpoint at world lever arm `r`; zero unless it is awake.
+fn limit_velocity(view: &BodySolverView<'_>, slot: usize, r: Vec3) -> Vec3 {
+    if view.is_awake_dynamic(slot) {
+        view.linear_velocities[slot] + view.angular_velocities[slot].cross(r)
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Removes the velocity component along `normal` when it separates the anchors.
+fn remove_linear_chart_velocity(
+    view: &mut BodySolverView<'_>,
+    slot_a: usize,
+    slot_b: usize,
+    r_a: Vec3,
+    r_b: Vec3,
+    normal: Vec3,
+    outward: f32,
+) {
+    let velocity = (limit_velocity(view, slot_b, r_b) - limit_velocity(view, slot_a, r_a))
+        .dot(normal);
+    if !velocity.is_finite() || velocity * outward <= 0.0 {
+        return;
+    }
+    let inv_mass_a = limit_inv_mass(view, slot_a);
+    let inv_mass_b = limit_inv_mass(view, slot_b);
+    let inertia_a = limit_inertia(view, slot_a);
+    let inertia_b = limit_inertia(view, slot_b);
+    let weight = generalized_inverse_mass(inv_mass_a, inertia_a, r_a, normal)
+        + generalized_inverse_mass(inv_mass_b, inertia_b, r_b, normal);
+    if weight <= SOLVE_EPS {
+        return;
+    }
+    let impulse = normal * (velocity / weight);
+    if view.is_awake_dynamic(slot_a) {
+        let mut linear = view.linear_velocities[slot_a];
+        let mut angular = view.angular_velocities[slot_a];
+        apply_velocity_impulse(&mut linear, &mut angular, inv_mass_a, inertia_a, r_a, impulse);
+        view.linear_velocities[slot_a] = linear;
+        view.angular_velocities[slot_a] = angular;
+    }
+    if view.is_awake_dynamic(slot_b) {
+        let mut linear = view.linear_velocities[slot_b];
+        let mut angular = view.angular_velocities[slot_b];
+        apply_velocity_impulse(
+            &mut linear,
+            &mut angular,
+            inv_mass_b,
+            inertia_b,
+            r_b,
+            -impulse,
+        );
+        view.linear_velocities[slot_b] = linear;
+        view.angular_velocities[slot_b] = angular;
+    }
+}
+
+/// Removes the relative angular velocity about `axis` when it opens the limit.
+fn remove_angular_chart_velocity(
+    view: &mut BodySolverView<'_>,
+    slot_a: usize,
+    slot_b: usize,
+    axis: Vec3,
+    outward: f32,
+) {
+    let angular_a = if view.is_awake_dynamic(slot_a) {
+        view.angular_velocities[slot_a]
+    } else {
+        Vec3::ZERO
+    };
+    let angular_b = if view.is_awake_dynamic(slot_b) {
+        view.angular_velocities[slot_b]
+    } else {
+        Vec3::ZERO
+    };
+    let velocity = (angular_b - angular_a).dot(axis);
+    if !velocity.is_finite() || velocity * outward <= 0.0 {
+        return;
+    }
+    let inertia_a = limit_inertia(view, slot_a);
+    let inertia_b = limit_inertia(view, slot_b);
+    let weight = axis.dot(inertia_a * axis) + axis.dot(inertia_b * axis);
+    if weight <= SOLVE_EPS {
+        return;
+    }
+    let impulse = axis * (velocity / weight);
+    if view.is_awake_dynamic(slot_a) {
+        view.angular_velocities[slot_a] += inertia_a * impulse;
+    }
+    if view.is_awake_dynamic(slot_b) {
+        view.angular_velocities[slot_b] -= inertia_b * impulse;
+    }
+}
+
 /// Applies one compliant positional correction for scalar error `c`.
 ///
 /// `dir` is the unit gradient of `c` with respect to body `a`'s anchor
@@ -909,6 +1329,7 @@ mod tests {
         AngularFriction, JointFriction, PoseDrive, SwingTwistConfig, SwingTwistJoint,
     };
     use crate::state::body::BodyDesc;
+    use crate::state::handle::BodyHandle;
     use crate::state::storage::BodyStorage;
 
     fn dynamic(pos: Vec3) -> BodyDesc {
@@ -926,6 +1347,84 @@ mod tests {
             local_point_a: Vec3::ZERO,
             local_point_b: Vec3::ZERO,
             joint,
+        }
+    }
+
+    fn limited_fixed_pair(
+        position: Vec3,
+        velocity: Vec3,
+    ) -> (BodyStorage, JointStorage, BodyHandle, BodyHandle) {
+        let mut bodies = BodyStorage::new();
+        let a = bodies.insert(BodyDesc::static_at(Vec3::ZERO));
+        let b = bodies.insert(BodyDesc::dynamic_at(position).with_linear_velocity(velocity));
+        let bounds = AxisBox::new(Vec3::splat(-0.2), Vec3::splat(0.2)).unwrap();
+        let mut joints = JointStorage::new();
+        joints.insert(
+            JointDesc::fixed(JointAnchor::at_center(a), JointAnchor::at_center(b))
+                .with_limits(JointLimit::Fixed(crate::joint::limits::FixedLimits::new(
+                    bounds,
+                    AxisBox::locked(),
+                )))
+                .unwrap(),
+        );
+        (bodies, joints, a, b)
+    }
+
+    #[test]
+    fn limit_velocity_clamp_removes_only_outward_motion() {
+        let h = 1.0 / 240.0;
+
+        // Touching the upper bound and moving further out: the clamp removes
+        // exactly that component.
+        let (mut bodies, mut joints, _, b) =
+            limited_fixed_pair(Vec3::new(0.0, 0.2, 0.0), Vec3::new(0.0, 3.0, 0.0));
+        {
+            let mut view = bodies.solver_view_mut();
+            project_limit_velocities(&mut view, &mut joints, h);
+        }
+        let speed = bodies.linear_velocity(b).unwrap();
+        assert!(speed.length() < 1.0e-6, "outward motion survived: {speed:?}");
+
+        // Touching the same bound but moving inward: untouched.
+        let (mut bodies, mut joints, _, b) =
+            limited_fixed_pair(Vec3::new(0.0, 0.2, 0.0), Vec3::new(0.0, -3.0, 0.0));
+        {
+            let mut view = bodies.solver_view_mut();
+            project_limit_velocities(&mut view, &mut joints, h);
+        }
+        assert_eq!(bodies.linear_velocity(b).unwrap(), Vec3::new(0.0, -3.0, 0.0));
+
+        // Strictly inside the box: a bit-exact no-op, tangential motion included.
+        let (mut bodies, mut joints, _, b) =
+            limited_fixed_pair(Vec3::new(0.05, 0.1, 0.0), Vec3::new(2.0, 3.0, -1.0));
+        {
+            let mut view = bodies.solver_view_mut();
+            project_limit_velocities(&mut view, &mut joints, h);
+        }
+        assert_eq!(bodies.linear_velocity(b).unwrap(), Vec3::new(2.0, 3.0, -1.0));
+    }
+
+    #[test]
+    fn limit_velocity_clamp_never_writes_a_sleeping_endpoint() {
+        let h = 1.0 / 240.0;
+        let (mut bodies, mut joints, a, b) =
+            limited_fixed_pair(Vec3::new(0.0, 0.2, 0.0), Vec3::new(0.0, 4.0, 0.0));
+        // Both endpoints are dynamic; put the other side to sleep so it is an
+        // infinite-mass neighbour for the clamp.
+        {
+            let mut view = bodies.solver_view_mut();
+            view.sleeping[a.index() as usize] = true;
+            view.linear_velocities[a.index() as usize] = Vec3::new(0.0, -1.0, 0.0);
+            project_limit_velocities(&mut view, &mut joints, h);
+            // The sleeping side is never written, and the awake side absorbs
+            // the whole correction.
+            assert_eq!(
+                view.linear_velocities[a.index() as usize],
+                Vec3::new(0.0, -1.0, 0.0)
+            );
+            assert_eq!(view.angular_velocities[a.index() as usize], Vec3::ZERO);
+            let speed = view.linear_velocities[b.index() as usize];
+            assert!(speed.length() < 1.0e-6, "awake side kept {speed:?}");
         }
     }
 

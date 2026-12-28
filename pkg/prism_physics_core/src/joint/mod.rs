@@ -22,13 +22,16 @@ pub mod desc;
 pub mod drive;
 pub mod gear;
 pub mod kind;
+pub mod limits;
 pub mod motor;
 pub mod ragdoll;
 pub mod revolute;
 pub mod swing_twist;
 
 pub use anchor::JointAnchor;
-pub use bounded_pd::{BoundedPd, BoundedPdError, BoundedPdFailure};
+pub use bounded_pd::{
+    AxisPd, BoundedPd, BoundedPdChart, BoundedPdError, BoundedPdFailure, BoundedPdLaw, ScalarPd,
+};
 pub use damping::{JointDamping, JointDampingError, JointDampingFailure};
 pub use desc::JointDesc;
 pub use drive::{ActuationBlend, AngularFriction, PoseDrive, SoftLimit};
@@ -37,6 +40,7 @@ pub use kind::{
     DistanceJoint, FixedJoint, GearJoint, GearJointError, JointKind, PrismaticJoint, RevoluteJoint,
     SphericalJoint,
 };
+pub use limits::{AxisBox, ConeTwistLimits, FixedLimits, JointLimit, JointLimitError, SphericalLimit};
 pub use motor::{AngleLimit, LinearLimit, Motor, MotorTarget};
 pub use ragdoll::{
     HumanoidPart, HumanoidPreset, MassRatioPolicy, MassRatioWarning, RagdollBuildError,
@@ -103,6 +107,17 @@ pub struct Joint {
     pub kind: JointKind,
     /// Whether the joint is solved this step.
     pub enabled: bool,
+    /// Authored hard limits in the joint family's own chart. [`JointLimit::None`]
+    /// leaves the family's zero-coordinate constraint untouched.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub limits: JointLimit,
+    /// Why the authored limits are not enforced. A chart that does not belong
+    /// to the joint's family is never silently ignored: the joint reports this
+    /// failure once at construction and keeps the authored data out of the
+    /// solver. Every other limit is validated by its own constructor, so this
+    /// is `None` for all authored data.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub limits_failure: Option<JointLimitError>,
     /// Explicit scalar force/torque servo, supported on revolute/prismatic
     /// joints only. Do not combine with the family's XPBD `Motor`.
     #[cfg_attr(feature = "serialize", serde(default))]
@@ -132,11 +147,18 @@ impl Joint {
     /// Builds a joint from a description.
     #[must_use]
     fn from_desc(desc: JointDesc) -> Joint {
+        let limits_ok = desc.limits.matches_kind(desc.kind);
         Joint {
             anchor_a: desc.anchor_a,
             anchor_b: desc.anchor_b,
             kind: desc.kind,
             enabled: desc.enabled,
+            limits: if limits_ok { desc.limits } else { JointLimit::None },
+            limits_failure: if limits_ok {
+                None
+            } else {
+                Some(JointLimitError::FamilyMismatch)
+            },
             bounded_pd: desc.bounded_pd,
             bounded_pd_failure: None,
             joint_damping: desc.joint_damping,

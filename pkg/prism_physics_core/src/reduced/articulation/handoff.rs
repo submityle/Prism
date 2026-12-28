@@ -6,8 +6,9 @@ use crate::collider::{
 };
 use crate::collision_filter::CollisionExclusionError;
 use crate::joint::{
-    AngleLimit, BoundedPd, JointAnchor, JointDesc, JointHandle, JointKind, LinearLimit,
-    PrismaticJoint, RevoluteJoint, RevoluteJointState, SphericalJoint,
+    AngleLimit, AxisBox, AxisPd, BoundedPd, FixedLimits, JointAnchor, JointDesc, JointHandle,
+    JointKind, JointLimit, LinearLimit, PrismaticJoint, RevoluteJoint, RevoluteJointState,
+    SphericalJoint, SphericalLimit,
 };
 use crate::math::transform::Isometry;
 use crate::reduced::articulation::ArticulationBodyState;
@@ -64,22 +65,25 @@ pub struct ArticulationHandoffReport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedJointPolicy {
-    /// Motor family has no equivalent scalar generalized coordinate contract.
-    Motor {
+    /// Reduced non-zero `damping`. It divides the accelerated joint velocity
+    /// by `1 + dt * damping`, an implicit mass-independent decay of the
+    /// generalized coordinate; the maximal joint has no equivalent law and a
+    /// viscous bounded-PD effort is not the same actuator.
+    ViscousDamping {
         link: usize,
     },
-    /// Independent generalized-velocity decay, armature, or non-equivalent
-    /// fixed/spherical limits. Reduced damping divides the accelerated joint
-    /// velocity by `1 + dt * damping`; a viscous bounded-PD effort is not an
-    /// equivalent replacement.
-    InertOrExtraParameters {
+    /// Reduced non-zero `armature`. It adds a reflected rotor inertia to the
+    /// joint's own generalized inertia, which the maximal body's inertia does
+    /// not model.
+    Armature {
         link: usize,
     },
-    /// Scalar motor parameters failed bounded-PD validation.
+    /// Motor parameters failed bounded-PD validation.
     InvalidMotor {
         link: usize,
     },
-    Family {
+    /// Limit parameters are not a finite, ordered box.
+    InvalidLimit {
         link: usize,
     },
 }
@@ -106,10 +110,13 @@ impl PhysicsWorld {
     /// Atomically converts a degraded articulation to maximum-coordinate
     /// bodies, surviving joints, and ordinary body colliders.
     ///
-    /// Scalar motor feedback damping is preserved as effort. Independent
-    /// reduced velocity decay on a surviving joint has no equivalent policy
-    /// here and is rejected without mutating the world. Policies on the removed
-    /// broken joint do not need conversion.
+    /// Actuators and limits are converted into the chart of the surviving joint:
+    /// a hinge or slider keeps its scalar law and bounds, a spherical joint gets
+    /// a three-axis drive and either its per-component or cone/twist limit, and
+    /// a fixed joint gets a rotational pose drive plus per-axis pose boxes.
+    /// Independent reduced velocity decay (`damping`) and `armature` have no
+    /// equivalent maximal law and are rejected without mutating the world.
+    /// Policies on the removed broken joint do not need conversion.
     pub fn handoff_articulation(
         &mut self,
         handle: ArticulationHandle,
@@ -141,14 +148,25 @@ impl PhysicsWorld {
         validate_attachments(&self.shapes, &attachments, links.len())?;
         validate_joint_policies(&links, broken_link)?;
         // Stage validated force laws before any allocation or topology change.
-        let motors = links
+        let policies = links
             .iter()
             .enumerate()
             .map(|(link, model)| {
                 if link == broken_link {
                     Ok(None)
                 } else {
-                    scalar_motor(link, model)
+                    motor_policy(link, model)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let limits = links
+            .iter()
+            .enumerate()
+            .map(|(link, model)| {
+                if link == broken_link {
+                    Ok(JointLimit::None)
+                } else {
+                    joint_limit(link, model)
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -356,8 +374,9 @@ impl PhysicsWorld {
                 .map_or(body_handles[0], |parent| body_handles[parent + 1]);
             let child_body = body_handles[link + 1];
             let (a, b) = joint_frames[link].expect("validated surviving joint frames");
-            let mut desc = joint_desc(model, parent_body, child_body, a, b);
-            desc.bounded_pd = motors[link];
+            let mut desc =
+                joint_desc(link, model, parent_body, child_body, a, b, limits[link])?;
+            desc.bounded_pd = policies[link];
             let joint = self.spawn_joint(desc);
             if let Some(mut state) = revolute_states[link] {
                 state.remap_bodies(parent_body, child_body);
@@ -698,66 +717,134 @@ fn validate_joint_policies(
             continue;
         }
         let joint = &model.joint;
-        if joint.motor.is_some()
-            && !matches!(
-                joint.kind,
-                ArticulationJointKind::Revolute { .. } | ArticulationJointKind::Prismatic { .. }
-            )
-        {
-            return Err(ArticulationHandoffError::UnsupportedJointPolicy(
-                UnsupportedJointPolicy::Motor { link },
-            ));
-        }
         // Reduced independent damping is an implicit, mass-independent decay
         // of generalized velocity, not the physical effort -damping * qdot.
         // Reject it before allocating anything rather than change its law.
-        if joint.damping != 0.0
-            || joint.armature != 0.0
-            || (matches!(
-                joint.kind,
-                ArticulationJointKind::Fixed | ArticulationJointKind::Spherical
-            ) && joint.limits.enabled)
-        {
+        if joint.damping != 0.0 {
             return Err(ArticulationHandoffError::UnsupportedJointPolicy(
-                UnsupportedJointPolicy::InertOrExtraParameters { link },
+                UnsupportedJointPolicy::ViscousDamping { link },
+            ));
+        }
+        // Armature is reflected rotor inertia in the reduced generalized
+        // inertia. A maximal body would need the same inertia added to its own
+        // diagonal, which is a different physical model.
+        if joint.armature != 0.0 {
+            return Err(ArticulationHandoffError::UnsupportedJointPolicy(
+                UnsupportedJointPolicy::Armature { link },
             ));
         }
     }
     Ok(())
 }
 
-fn scalar_motor(
+/// Converts a reduced joint motor into the bounded-PD chart of its family.
+///
+/// The reduced model applies `clamp(k * (target - q) + c * (target_velocity -
+/// qdot))` per active coordinate. Hinge and slider joints have one coordinate,
+/// spherical joints have three body-frame coordinates, and fixed joints have
+/// none. A fixed-joint motor is therefore inert in reduced coordinates; the
+/// maximal joint honours the authored intent as a rotational pose drive and
+/// leaves the translational channels explicitly inert (zero effort cap) rather
+/// than silently dropping the parameters.
+fn motor_policy(
     link: usize,
     model: &ArticulationLink,
 ) -> Result<Option<BoundedPd>, ArticulationHandoffError> {
     let Some(motor) = model.joint.motor else {
         return Ok(None);
     };
-    // Only the active scalar x component participates, exactly as in the
-    // reduced effort law. Motor feedback damping is a physical effort gain;
-    // independent reduced velocity decay has already been rejected above.
-    BoundedPd::new(
-        f64::from(motor.target_position.x),
-        f64::from(motor.target_velocity.x),
-        f64::from(motor.stiffness),
-        f64::from(motor.damping),
-        f64::from(motor.max_force.x),
-    )
-    .map(Some)
-    .map_err(|_| {
-        ArticulationHandoffError::UnsupportedJointPolicy(UnsupportedJointPolicy::InvalidMotor {
-            link,
-        })
+    let law = match model.joint.kind {
+        ArticulationJointKind::Revolute { .. } | ArticulationJointKind::Prismatic { .. } => {
+            // Only the active scalar x component participates, exactly as in
+            // the reduced effort law.
+            BoundedPd::new(
+                f64::from(motor.target_position.x),
+                f64::from(motor.target_velocity.x),
+                f64::from(motor.stiffness),
+                f64::from(motor.damping),
+                f64::from(motor.max_force.x),
+            )
+            .map_err(|_| invalid_motor(link))
+        }
+        ArticulationJointKind::Spherical => BoundedPd::angular(
+            motor.target_position,
+            motor.target_velocity,
+            motor.stiffness,
+            motor.damping,
+            motor.max_force,
+        )
+        .map_err(|_| invalid_motor(link)),
+        ArticulationJointKind::Fixed => {
+            // The reduced fixed joint has no coordinate, so the authored
+            // translation channels cannot be actuated. Zero caps keep them
+            // provably inert while the rotational law is honoured.
+            let translation = AxisPd::new(
+                Vec3::ZERO,
+                Vec3::ZERO,
+                motor.stiffness,
+                motor.damping,
+                Vec3::ZERO,
+            )
+            .map_err(|_| invalid_motor(link))?;
+            let rotation = AxisPd::new(
+                motor.target_position,
+                motor.target_velocity,
+                motor.stiffness,
+                motor.damping,
+                motor.max_force,
+            )
+            .map_err(|_| invalid_motor(link))?;
+            Ok(BoundedPd::pose(translation, rotation))
+        }
+    };
+    law.map(Some)
+}
+
+/// Converts a reduced enabled limit into the chart of its surviving joint.
+///
+/// Hinge and slider bounds stay on the joint's own scalar limit. A spherical
+/// limit keeps the reduced rotation-vector components, which is exactly the
+/// chart the reduced limit clamps, so the admissible set is preserved. A fixed
+/// joint has no reduced coordinate at all; the authored box is honoured as the
+/// anchor pose box, where zero-width bounds reproduce a rigid weld.
+fn joint_limit(
+    link: usize,
+    model: &ArticulationLink,
+) -> Result<JointLimit, ArticulationHandoffError> {
+    let limits = model.joint.limits;
+    if !limits.enabled {
+        return Ok(JointLimit::None);
+    }
+    let bounds = AxisBox::new(limits.lower, limits.upper).map_err(|_| invalid_limit(link))?;
+    Ok(match model.joint.kind {
+        ArticulationJointKind::Fixed => JointLimit::Fixed(FixedLimits::new(bounds, bounds)),
+        ArticulationJointKind::Spherical => {
+            JointLimit::Spherical(SphericalLimit::Components(bounds))
+        }
+        // Scalar families keep their limit on the joint parameters above.
+        ArticulationJointKind::Revolute { .. } | ArticulationJointKind::Prismatic { .. } => {
+            JointLimit::None
+        }
     })
 }
 
+fn invalid_motor(link: usize) -> ArticulationHandoffError {
+    ArticulationHandoffError::UnsupportedJointPolicy(UnsupportedJointPolicy::InvalidMotor { link })
+}
+
+fn invalid_limit(link: usize) -> ArticulationHandoffError {
+    ArticulationHandoffError::UnsupportedJointPolicy(UnsupportedJointPolicy::InvalidLimit { link })
+}
+
 fn joint_desc(
-    link: &ArticulationLink,
+    link: usize,
+    model: &ArticulationLink,
     parent_body: BodyHandle,
     child_body: BodyHandle,
     parent_anchor: Isometry,
     child_anchor: Isometry,
-) -> JointDesc {
+    limits: JointLimit,
+) -> Result<JointDesc, ArticulationHandoffError> {
     // `x_tree` maps the parent frame into the zero-coordinate child frame.
     // Keeping that frame on A and the live child frame on B preserves the
     // reduced coordinate itself: slider separation and hinge twist remain q.
@@ -768,16 +855,16 @@ fn joint_desc(
     );
     let anchor_b = JointAnchor::new(child_body, child_anchor.translation, child_anchor.rotation);
     let compliance = 0.0;
-    let kind = match link.joint.kind {
+    let kind = match model.joint.kind {
         ArticulationJointKind::Fixed => JointKind::Fixed(crate::joint::FixedJoint { compliance }),
         ArticulationJointKind::Spherical => JointKind::Spherical(SphericalJoint { compliance }),
         ArticulationJointKind::Revolute { axis } => {
             let mut joint =
                 RevoluteJoint::new(axis.normalize_or_zero()).with_compliance(compliance);
-            if link.joint.limits.enabled {
+            if model.joint.limits.enabled {
                 joint.limit = Some(AngleLimit::new(
-                    link.joint.limits.lower.x,
-                    link.joint.limits.upper.x,
+                    model.joint.limits.lower.x,
+                    model.joint.limits.upper.x,
                 ));
             }
             JointKind::Revolute(joint)
@@ -785,14 +872,17 @@ fn joint_desc(
         ArticulationJointKind::Prismatic { axis } => {
             let mut joint =
                 PrismaticJoint::new(axis.normalize_or_zero()).with_compliance(compliance);
-            if link.joint.limits.enabled {
+            if model.joint.limits.enabled {
                 joint.limit = Some(LinearLimit::new(
-                    link.joint.limits.lower.x,
-                    link.joint.limits.upper.x,
+                    model.joint.limits.lower.x,
+                    model.joint.limits.upper.x,
                 ));
             }
             JointKind::Prismatic(joint)
         }
     };
-    JointDesc::new(anchor_a, anchor_b, kind)
+    let desc = JointDesc::new(anchor_a, anchor_b, kind);
+    // `with_limits` re-checks the family. A mismatch can only come from a
+    // bookkeeping bug, and it is reported rather than silently dropped.
+    desc.with_limits(limits).map_err(|_| invalid_limit(link))
 }

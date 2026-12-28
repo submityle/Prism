@@ -15,6 +15,7 @@ use crate::joint::damping::JointDamping;
 use crate::joint::kind::{
     DistanceJoint, FixedJoint, GearJoint, JointKind, PrismaticJoint, RevoluteJoint, SphericalJoint,
 };
+use crate::joint::limits::{JointLimit, JointLimitError};
 use crate::state::handle::BodyHandle;
 use glam::Vec3;
 
@@ -31,6 +32,12 @@ pub struct JointDesc {
     pub kind: JointKind,
     /// Whether the joint is solved. Disabled joints are skipped entirely.
     pub enabled: bool,
+    /// Hard limits in the joint family's own chart. Authored data is validated
+    /// by [`JointDesc::with_limits`]; a value that arrives from a
+    /// deserialized description with the wrong chart is refused there instead
+    /// of being silently reinterpreted.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub limits: JointLimit,
     /// Scalar bounded-PD force law, distinct from an XPBD position motor.
     /// Supported on revolute/prismatic joints without a legacy `Motor`.
     #[cfg_attr(feature = "serialize", serde(default))]
@@ -49,6 +56,7 @@ impl JointDesc {
             anchor_b,
             kind,
             enabled: true,
+            limits: JointLimit::None,
             bounded_pd: None,
             joint_damping: None,
         }
@@ -59,6 +67,18 @@ impl JointDesc {
     pub const fn with_enabled(mut self, enabled: bool) -> JointDesc {
         self.enabled = enabled;
         self
+    }
+
+    /// Attaches hard limits that belong to this joint's family.
+    ///
+    /// Rejects a chart that cannot be expressed by the joint kind, so a
+    /// `FixedLimits` on a spherical joint can never reach the solver.
+    pub fn with_limits(mut self, limits: JointLimit) -> Result<JointDesc, JointLimitError> {
+        if !limits.matches_kind(self.kind) {
+            return Err(JointLimitError::FamilyMismatch);
+        }
+        self.limits = limits;
+        Ok(self)
     }
 
     /// Attaches a force law. Unsupported families or simultaneous legacy

@@ -1,6 +1,9 @@
 use glam::{Mat3, Quat, Vec3};
 use prism_physics_core::collider::ColliderShape;
-use prism_physics_core::joint::{JointAnchor, JointDesc, JointKind};
+use prism_physics_core::joint::{
+    BoundedPdChart, BoundedPdLaw, JointAnchor, JointDesc, JointKind, JointLimit,
+    SphericalLimit,
+};
 use prism_physics_core::math::transform::Isometry;
 use prism_physics_core::reduced::articulation::handoff::{
     ArticulationHandoffError, UnsupportedJointPolicy,
@@ -196,11 +199,17 @@ fn handoff_groups_members_without_colliders_and_does_not_group_separate_trees() 
     assert_eq!(world.collision_exclusions().len(), 3);
 }
 
-fn unsupported_joint_policies() -> [(&'static str, ArticulationJoint); 7] {
+/// Reduced policies with no equivalent in maximal coordinates.
+///
+/// Motors and enabled limits on every family now convert into the chart of the
+/// surviving joint, so only the two mass-shaping parameters remain: reduced
+/// `damping` is an implicit decay of generalized velocity rather than a
+/// physical viscous effort, and `armature` is reflected rotor inertia in the
+/// reduced generalized inertia rather than a body's own inertia.
+fn unsupported_joint_policies() -> [(&'static str, ArticulationJoint); 4] {
     let motor = JointMotor::new(Vec3::ZERO, Vec3::ZERO, 2.0, 0.5, Vec3::splat(10.0));
     let limits = JointLimits::vector(Vec3::splat(-0.5), Vec3::splat(0.5));
     [
-        ("motor", ArticulationJoint::spherical().with_motor(motor)),
         (
             "implicit angular velocity decay (not viscous torque)",
             ArticulationJoint::revolute(Vec3::Y).with_damping(0.25),
@@ -210,15 +219,7 @@ fn unsupported_joint_policies() -> [(&'static str, ArticulationJoint); 7] {
             ArticulationJoint::revolute(Vec3::Y).with_armature(0.5),
         ),
         (
-            "spherical limits",
-            ArticulationJoint::spherical().with_limits(limits),
-        ),
-        (
-            "fixed limits",
-            ArticulationJoint::fixed().with_limits(limits),
-        ),
-        (
-            "combined",
+            "combined with every convertible parameter",
             ArticulationJoint::spherical()
                 .with_motor(motor)
                 .with_damping(0.25)
@@ -230,6 +231,15 @@ fn unsupported_joint_policies() -> [(&'static str, ArticulationJoint); 7] {
             ArticulationJoint::prismatic(Vec3::X).with_damping(0.25),
         ),
     ]
+}
+
+fn unsupported_policy_variant(policy: &ArticulationJoint, link: usize) -> UnsupportedJointPolicy {
+    // `damping` is validated before `armature`, so it wins when both are set.
+    if policy.damping != 0.0 {
+        UnsupportedJointPolicy::ViscousDamping { link }
+    } else {
+        UnsupportedJointPolicy::Armature { link }
+    }
 }
 
 fn world_with_broken_chain(
@@ -317,7 +327,7 @@ fn handoff_ignores_unsupported_policies_only_on_the_broken_joint() {
 fn handoff_rejects_unsupported_policies_on_every_surviving_joint() {
     use prism_physics_core::snapshot::world_hash::hash_world;
 
-    let broken_policy = unsupported_joint_policies()[5].1;
+    let broken_policy = unsupported_joint_policies()[0].1;
     for (name, policy) in unsupported_joint_policies() {
         for broken_link in 0..3 {
             // Descendant joints remain alive even in the detached subtree.
@@ -332,15 +342,7 @@ fn handoff_rejects_unsupported_policies_on_every_surviving_joint() {
                     .get(articulation)
                     .unwrap()
                     .maximal_body_states();
-                let expected = if policy.motor.is_some() {
-                    UnsupportedJointPolicy::Motor {
-                        link: surviving_link,
-                    }
-                } else {
-                    UnsupportedJointPolicy::InertOrExtraParameters {
-                        link: surviving_link,
-                    }
-                };
+                let expected = unsupported_policy_variant(&policy, surviving_link);
 
                 assert_eq!(
                     world.handoff_articulation(articulation),
@@ -359,6 +361,81 @@ fn handoff_rejects_unsupported_policies_on_every_surviving_joint() {
             }
         }
     }
+}
+
+/// Every convertible parameter lands in the chart of its own family.
+///
+/// A spherical joint keeps the authored three-axis drive and component bounds;
+/// a fixed joint keeps the same drive as a rotational pose law and the same box
+/// as an anchor pose box. The fixed translation channels are explicitly inert
+/// because the reduced chart has no coordinate for them.
+#[test]
+fn handoff_converts_motors_and_limits_into_the_chart_of_each_family() {
+    let motor = JointMotor::new(
+        Vec3::new(0.3, -0.2, 0.1),
+        Vec3::new(0.0, 0.5, 0.0),
+        4.0,
+        1.5,
+        Vec3::new(2.0, 3.0, 4.0),
+    );
+    let limits = JointLimits::vector(Vec3::splat(-0.5), Vec3::splat(0.25));
+    let joints = [
+        ArticulationJoint::spherical()
+            .with_motor(motor)
+            .with_limits(limits),
+        ArticulationJoint::fixed()
+            .with_motor(motor)
+            .with_limits(limits),
+        ArticulationJoint::fixed(),
+    ];
+    let (mut world, articulation) = world_with_broken_chain(joints, 2);
+    let report = world.handoff_articulation(articulation).unwrap();
+    assert_eq!(report.joints.len(), 2);
+
+    let spherical = world.joints.get(report.joints[0].joint).unwrap();
+    assert!(matches!(spherical.kind, JointKind::Spherical(_)));
+    let policy = spherical.bounded_pd.expect("spherical motor converts");
+    assert_eq!(policy.chart(), BoundedPdChart::Angular);
+    let BoundedPdLaw::Angular(law) = policy.law() else {
+        panic!("spherical motor must use the angular chart: {policy:?}");
+    };
+    assert_eq!(law.target_position(), motor.target_position);
+    assert_eq!(law.target_velocity(), motor.target_velocity);
+    assert_eq!(law.stiffness(), motor.stiffness);
+    assert_eq!(law.damping(), motor.damping);
+    assert_eq!(law.max_effort(), motor.max_force);
+    let JointLimit::Spherical(SphericalLimit::Components(bounds)) = spherical.limits else {
+        panic!("spherical limits keep their reduced components: {:?}", spherical.limits);
+    };
+    assert_eq!(bounds.lower(), limits.lower);
+    assert_eq!(bounds.upper(), limits.upper);
+
+    let fixed = world.joints.get(report.joints[1].joint).unwrap();
+    assert!(matches!(fixed.kind, JointKind::Fixed(_)));
+    let policy = fixed.bounded_pd.expect("fixed motor converts");
+    assert_eq!(policy.chart(), BoundedPdChart::Pose);
+    let BoundedPdLaw::Pose {
+        translation,
+        rotation,
+    } = policy.law()
+    else {
+        panic!("fixed motor must use the pose chart: {policy:?}");
+    };
+    assert_eq!(translation.max_effort(), Vec3::ZERO);
+    assert_eq!(translation.target_position(), Vec3::ZERO);
+    assert_eq!(translation.target_velocity(), Vec3::ZERO);
+    assert_eq!(rotation.target_position(), motor.target_position);
+    assert_eq!(rotation.target_velocity(), motor.target_velocity);
+    assert_eq!(rotation.stiffness(), motor.stiffness);
+    assert_eq!(rotation.damping(), motor.damping);
+    assert_eq!(rotation.max_effort(), motor.max_force);
+    let JointLimit::Fixed(boxes) = fixed.limits else {
+        panic!("fixed limits become anchor pose boxes: {:?}", fixed.limits);
+    };
+    assert_eq!(boxes.translation().lower(), limits.lower);
+    assert_eq!(boxes.translation().upper(), limits.upper);
+    assert_eq!(boxes.rotation().lower(), limits.lower);
+    assert_eq!(boxes.rotation().upper(), limits.upper);
 }
 
 #[test]

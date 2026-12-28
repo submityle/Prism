@@ -457,7 +457,7 @@ fn independent_reduced_decay_rejects_atomically_with_or_without_a_motor() {
                     let before = hash_world(&world).unwrap();
                     let mut replay = FullStateSnapshot::capture(0, &world).fork_world();
                     let expected = Err(ArticulationHandoffError::UnsupportedJointPolicy(
-                        UnsupportedJointPolicy::InertOrExtraParameters { link: surviving },
+                        UnsupportedJointPolicy::ViscousDamping { link: surviving },
                     ));
                     for _ in 0..2 {
                         assert_eq!(world.handoff_articulation(source), expected);
@@ -534,16 +534,18 @@ fn reduced_viscous_damping_uses_physical_mass_and_reports_implicit_acceleration(
     }
 }
 
+/// Reflected rotor inertia has no body-level equivalent, so it still rejects
+/// atomically even when the same joint carries a convertible drive.
 #[test]
-fn armature_and_non_equivalent_chart_policies_still_reject_atomically() {
+fn armature_still_rejects_atomically_even_with_a_convertible_drive() {
     let motor = JointMotor::new(Vec3::ONE, Vec3::ONE, 2.0, 1.0, Vec3::splat(10.0));
     for policy in [
         ArticulationJoint::prismatic(Vec3::X)
             .with_motor(motor)
             .with_armature(0.1),
-        ArticulationJoint::spherical().with_motor(motor),
-        ArticulationJoint::fixed().with_limits(JointLimits::scalar(-1.0, 1.0)),
-        ArticulationJoint::spherical().with_limits(JointLimits::scalar(-1.0, 1.0)),
+        ArticulationJoint::spherical()
+            .with_motor(motor)
+            .with_armature(0.1),
     ] {
         let inertia = SpatialInertia::diagonal(1.0, Vec3::ZERO, Vec3::ONE);
         let mut builder =
@@ -564,14 +566,83 @@ fn armature_and_non_equivalent_chart_policies_still_reject_atomically() {
         let mut world = PhysicsWorld::with_gravity(Vec3::ZERO);
         let source = world.spawn_articulation(tree);
         let before = hash_world(&world).unwrap();
-        assert!(matches!(
+        assert_eq!(
             world.handoff_articulation(source),
             Err(ArticulationHandoffError::UnsupportedJointPolicy(
-                UnsupportedJointPolicy::Motor { link: 0 }
-                    | UnsupportedJointPolicy::InertOrExtraParameters { link: 0 }
+                UnsupportedJointPolicy::Armature { link: 0 }
             ))
-        ));
+        );
         assert_eq!(before, hash_world(&world).unwrap());
+        assert!(world.articulations.contains(source));
+    }
+}
+
+/// Drive and limits on spherical and fixed joints convert losslessly, so the
+/// same chains now hand off with every authored parameter preserved.
+#[test]
+fn spherical_and_fixed_drives_and_limits_convert_into_matching_charts() {
+    use prism_physics_core::joint::{
+        BoundedPdChart, BoundedPdLaw, JointLimit, SphericalLimit,
+    };
+
+    let motor = JointMotor::new(Vec3::new(0.4, -0.3, 0.2), Vec3::new(0.0, 0.5, 0.0), 3.0, 1.0, Vec3::splat(6.0));
+    let limits = JointLimits::vector(Vec3::splat(-0.4), Vec3::splat(0.4));
+    for (name, policy, angular) in [
+        (
+            "spherical",
+            ArticulationJoint::spherical()
+                .with_motor(motor)
+                .with_limits(limits),
+            true,
+        ),
+        (
+            "fixed",
+            ArticulationJoint::fixed()
+                .with_motor(motor)
+                .with_limits(limits),
+            false,
+        ),
+    ] {
+        let inertia = SpatialInertia::diagonal(1.0, Vec3::ZERO, Vec3::ONE);
+        let mut builder =
+            ArticulationBuilder::new(ArticulationBase::Fixed, inertia).with_gravity(Vec3::ZERO);
+        builder
+            .add_link(None, SpatialTransform::IDENTITY, inertia, policy)
+            .unwrap();
+        builder
+            .add_link(
+                Some(0),
+                SpatialTransform::IDENTITY,
+                inertia,
+                ArticulationJoint::fixed(),
+            )
+            .unwrap();
+        let mut tree = builder.build().unwrap();
+        tree.break_joint(1);
+        let mut world = PhysicsWorld::with_gravity(Vec3::ZERO);
+        let source = world.spawn_articulation(tree);
+        let report = world.handoff_articulation(source).unwrap();
+        let joint = world.joints.get(report.joints[0].joint).unwrap();
+        let drive = joint.bounded_pd.expect("a converted drive");
+        if angular {
+            assert_eq!(drive.chart(), BoundedPdChart::Angular, "{name}");
+            let BoundedPdLaw::Angular(law) = drive.law() else {
+                panic!("{name}: {drive:?}");
+            };
+            assert_eq!(law.target_position(), motor.target_position);
+            assert_eq!(law.max_effort(), motor.max_force);
+            assert!(matches!(
+                joint.limits,
+                JointLimit::Spherical(SphericalLimit::Components(_))
+            ));
+        } else {
+            assert_eq!(drive.chart(), BoundedPdChart::Pose, "{name}");
+            let BoundedPdLaw::Pose { rotation, .. } = drive.law() else {
+                panic!("{name}: {drive:?}");
+            };
+            assert_eq!(rotation.target_position(), motor.target_position);
+            assert!(matches!(joint.limits, JointLimit::Fixed(_)));
+        }
     }
 }
 
