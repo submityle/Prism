@@ -81,16 +81,28 @@ pub fn copy(encoder: &mut CommandEncoder, source: &Buffer, staging: &Buffer, len
 ///
 /// # Panics
 ///
-/// Panics if the mapped range is unavailable after the device poll, which would
-/// indicate the submitted copy never completed.
+/// Panics if the mapped range is unavailable after the device poll. The two
+/// causes are a lost device (adapter reset, `TDR`, `eGPU` removal) and a copy
+/// that never completed; both leave no bytes to return, and the signature stays
+/// infallible because every kernel in this crate reads back here. The failure
+/// is latched, so [`crate::context::GpuContext::is_device_lost`] reports the
+/// loss to a caller that observes it from another clone.
 #[must_use]
 pub fn read_back<T: Pod>(ctx: &GpuContext, staging: &Buffer) -> Vec<T> {
-    staging.slice(..).map_async(MapMode::Read, |_| {});
+    let fault = ctx.fault_latch();
+    staging.slice(..).map_async(MapMode::Read, move |result| {
+        if result.is_err() {
+            fault.latch();
+        }
+    });
     ctx.wait();
-    let view = staging
-        .slice(..)
-        .get_mapped_range()
-        .expect("mapped readback range should be available after poll");
+    let view = match staging.slice(..).get_mapped_range() {
+        Ok(view) => view,
+        Err(error) if ctx.is_device_lost() => {
+            panic!("device lost while mapping a readback buffer: {error}")
+        }
+        Err(error) => panic!("mapped readback range should be available after poll: {error}"),
+    };
     let values = bytemuck::cast_slice::<u8, T>(&view).to_vec();
     drop(view);
     staging.unmap();

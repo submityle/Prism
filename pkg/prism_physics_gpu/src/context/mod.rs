@@ -11,6 +11,7 @@
 //! derived code.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::{
     Adapter, BackendOptions, Backends, Device, DeviceDescriptor, Instance, InstanceDescriptor,
     InstanceFlags, PollType, Queue, RequestAdapterOptions,
@@ -25,11 +26,37 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     futures_lite::future::block_on(future)
 }
 
+/// A latched record that the device stopped completing asynchronous work.
+///
+/// `wgpu` reports device loss (adapter reset, `TDR`, `eGPU` removal) through the
+/// asynchronous completion of a submission, not through [`Device::poll`]: in
+/// this `wgpu` version [`wgpu::PollError`] only distinguishes a timeout from a
+/// wrong submission index. The latch therefore lives beside the device, is
+/// shared by every clone of a [`GpuContext`], and lets a consumer ask whether
+/// the context is still healthy instead of inferring it from the panic that
+/// eventually follows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FaultLatch(Arc<AtomicBool>);
+
+impl FaultLatch {
+    /// Records that an asynchronous operation did not complete successfully.
+    pub(crate) fn latch(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether any asynchronous failure has been recorded.
+    pub(crate) fn is_latched(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// The long-lived `wgpu` handles shared by every compute kernel in this crate.
 #[derive(Clone)]
 pub struct GpuContext {
     /// Host ownership identity, independent of backend instance-local IDs.
     identity: Arc<()>,
+    /// Latched asynchronous failure state, shared by every clone.
+    fault: FaultLatch,
     /// The `wgpu` instance the adapter was requested from.
     instance: Instance,
     /// The physical adapter backing [`GpuContext::device`].
@@ -51,6 +78,7 @@ impl GpuContext {
     pub fn from_wgpu(instance: Instance, adapter: Adapter, device: Device, queue: Queue) -> Self {
         Self {
             identity: Arc::new(()),
+            fault: FaultLatch::default(),
             instance,
             adapter,
             device,
@@ -85,6 +113,7 @@ impl GpuContext {
         .ok()?;
         Some(GpuContext {
             identity: Arc::new(()),
+            fault: FaultLatch::default(),
             instance,
             adapter,
             device,
@@ -102,6 +131,23 @@ impl GpuContext {
     /// Retaining the token prevents address reuse while a consumer holds it.
     pub(crate) fn device_identity(&self) -> &Arc<()> {
         &self.identity
+    }
+
+    /// Whether this context has observed a device failure.
+    ///
+    /// The flag is latched by the first failed device poll or failed buffer map
+    /// and is shared by every clone, so a caller that survives a panic (for
+    /// example through `catch_unwind`) can tell a lost device apart from a
+    /// rejection it caused itself.
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        self.fault.is_latched()
+    }
+
+    /// Cloneable handle to the failure latch, for capture into a `wgpu`
+    /// completion callback.
+    pub(crate) fn fault_latch(&self) -> FaultLatch {
+        self.fault.clone()
     }
 
     /// Returns the submission queue.
@@ -126,11 +172,37 @@ impl GpuContext {
     ///
     /// # Panics
     ///
-    /// Panics if the device is lost while waiting, which indicates a broken
-    /// adapter and cannot be recovered from within a single dispatch.
+    /// Panics if the device poll fails. In this `wgpu` version that is a wait
+    /// timeout or a submission index the device never returned, both of which
+    /// mean the context can no longer be trusted; the failure is latched so
+    /// [`GpuContext::is_device_lost`] reports it afterwards. The signature
+    /// stays infallible because every kernel calls this on its readback path
+    /// and a lost device leaves no valid result to return.
     pub fn wait(&self) {
-        self.device
-            .poll(PollType::wait_indefinitely())
-            .expect("device poll should complete the submitted work");
+        if let Err(error) = self.device.poll(PollType::wait_indefinitely()) {
+            self.fault.latch();
+            panic!("device poll did not complete the submitted work: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FaultLatch;
+
+    #[test]
+    fn a_fault_latch_is_shared_by_every_clone_and_only_latches_forwards() {
+        let latch = FaultLatch::default();
+        let clone = latch.clone();
+        assert!(!latch.is_latched(), "a fresh latch must not report a fault");
+        assert!(!clone.is_latched(), "clones observe the same fresh state");
+
+        clone.latch();
+
+        assert!(
+            latch.is_latched(),
+            "latching a clone must be visible through the original, because every \
+             clone of a context watches one device"
+        );
     }
 }
