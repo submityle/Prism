@@ -11,6 +11,7 @@
 
 use crate::joint::anchor::JointAnchor;
 use crate::joint::bounded_pd::BoundedPd;
+use crate::joint::damping::JointDamping;
 use crate::joint::kind::{
     DistanceJoint, FixedJoint, GearJoint, JointKind, PrismaticJoint, RevoluteJoint, SphericalJoint,
 };
@@ -34,6 +35,9 @@ pub struct JointDesc {
     /// Supported on revolute/prismatic joints without a legacy `Motor`.
     #[cfg_attr(feature = "serialize", serde(default))]
     pub bounded_pd: Option<BoundedPd>,
+    /// Physical scalar viscous damping, independent of motor policy.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub joint_damping: Option<JointDamping>,
 }
 
 impl JointDesc {
@@ -46,6 +50,7 @@ impl JointDesc {
             kind,
             enabled: true,
             bounded_pd: None,
+            joint_damping: None,
         }
     }
 
@@ -61,6 +66,14 @@ impl JointDesc {
     #[must_use]
     pub const fn with_bounded_pd(mut self, policy: BoundedPd) -> JointDesc {
         self.bounded_pd = Some(policy);
+        self
+    }
+
+    /// Attaches passive physical damping. Unsupported joint families report a
+    /// runtime diagnostic and reject the whole damping batch atomically.
+    #[must_use]
+    pub const fn with_joint_damping(mut self, policy: JointDamping) -> JointDesc {
+        self.joint_damping = Some(policy);
         self
     }
 

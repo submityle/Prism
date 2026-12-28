@@ -1,10 +1,10 @@
 //! Scalar generalized-force actuation, separate from an XPBD position motor.
 //!
-//! Both targets participate in the same motor effort law. The cap bounds motor
-//! effort; optional independent viscous effort is uncapped. Neither is a
-//! position correction or an iteration-local multiplier. A solver
-//! samples this law once before prediction and applies `effort * h` once per
-//! accepted substep, independently of its position-iteration count.
+//! Both targets participate in the same motor effort law. This is distinct
+//! from [`JointDamping`](crate::joint::JointDamping), which is integrated by a
+//! coupled backward-Euler pass. A solver samples this law once before
+//! prediction and applies `effort * h` once per accepted substep, independently
+//! of its position-iteration count.
 
 /// A validated scalar proportional-derivative actuator for a hinge or slider.
 ///
@@ -27,7 +27,6 @@ pub struct BoundedPd {
     target_velocity: f64,
     stiffness: f64,
     damping: f64,
-    joint_damping: f64,
     max_effort: f64,
 }
 
@@ -41,8 +40,6 @@ pub enum BoundedPdError {
     InvalidGain,
     /// The effort limit must not be NaN; its absolute value is used.
     InvalidEffortLimit,
-    /// Independent joint damping must be finite and nonnegative.
-    InvalidJointDamping,
     /// The sampled coordinate and generalized velocity must be finite.
     NonFiniteState,
     /// Arithmetic did not produce a finite effort, even after capping.
@@ -75,9 +72,6 @@ impl core::fmt::Display for BoundedPdError {
             Self::NonFiniteTarget => "bounded-PD targets must be finite",
             Self::InvalidGain => "bounded-PD gains must be finite and nonnegative",
             Self::InvalidEffortLimit => "bounded-PD effort limit must not be NaN",
-            Self::InvalidJointDamping => {
-                "bounded-PD independent joint damping must be finite and nonnegative"
-            }
             Self::NonFiniteState => "bounded-PD coordinate and speed must be finite",
             Self::NonFiniteEffort => "bounded-PD effort is not finite after capping",
         })
@@ -89,8 +83,7 @@ impl core::error::Error for BoundedPdError {}
 impl BoundedPd {
     /// Constructs a policy. Negative caps are canonicalized to their absolute
     /// value, matching reduced-coordinate motor semantics. Zero disables motor
-    /// effort, not independent viscous damping added with `with_joint_damping`;
-    /// infinite caps are allowed deliberately.
+    /// effort; infinite caps are allowed deliberately.
     pub fn new(
         target_position: f64,
         target_velocity: f64,
@@ -112,25 +105,8 @@ impl BoundedPd {
             target_velocity,
             stiffness,
             damping,
-            joint_damping: 0.0,
             max_effort: max_effort.abs(),
         })
-    }
-
-    /// Adds viscous damping owned by the generalized joint coordinate.
-    ///
-    /// This term is applied after the bounded motor effort and is therefore
-    /// not limited by `max_effort`. The coefficient multiplies speed to produce
-    /// physical effort (torque for a hinge, force for a slider), so the resulting
-    /// acceleration depends on inverse inertia/mass. This is not equivalent to
-    /// reduced articulation's mass-independent implicit generalized-velocity
-    /// decay `qd_next = (qd + dt * qdd) / (1 + dt * damping)`.
-    pub fn with_joint_damping(mut self, joint_damping: f64) -> Result<Self, BoundedPdError> {
-        if !joint_damping.is_finite() || joint_damping < 0.0 {
-            return Err(BoundedPdError::InvalidJointDamping);
-        }
-        self.joint_damping = joint_damping;
-        Ok(self)
     }
 
     #[must_use]
@@ -154,17 +130,11 @@ impl BoundedPd {
     }
 
     #[must_use]
-    pub const fn joint_damping(self) -> f64 {
-        self.joint_damping
-    }
-
-    #[must_use]
     pub const fn max_effort(self) -> f64 {
         self.max_effort
     }
 
-    /// `clamp(k * (q_target - q) + c * (v_target - v), -cap, cap)`
-    /// `- joint_damping * v`.
+    /// `clamp(k * (q_target - q) + c * (v_target - v), -cap, cap)`.
     ///
     /// Computing in f64 preserves the continuous hinge branch and avoids
     /// overflow in ordinary f32-authored gains before applying a finite cap.
@@ -190,14 +160,8 @@ impl BoundedPd {
             };
             (position + velocity).clamp(-self.max_effort, self.max_effort)
         };
-        let joint_damping_effort = if self.joint_damping == 0.0 {
-            0.0
-        } else {
-            self.joint_damping * speed
-        };
-        let effort = motor_effort - joint_damping_effort;
-        if effort.is_finite() {
-            Ok(effort)
+        if motor_effort.is_finite() {
+            Ok(motor_effort)
         } else {
             Err(BoundedPdError::NonFiniteEffort)
         }
@@ -213,8 +177,6 @@ struct BoundedPdParameters {
     target_velocity: f64,
     stiffness: f64,
     damping: f64,
-    #[serde(default)]
-    joint_damping: f64,
     max_effort: f64,
 }
 
@@ -230,7 +192,6 @@ impl TryFrom<BoundedPdParameters> for BoundedPd {
             value.damping,
             value.max_effort,
         )
-        .and_then(|policy| policy.with_joint_damping(value.joint_damping))
     }
 }
 
@@ -242,7 +203,6 @@ impl From<BoundedPd> for BoundedPdParameters {
             target_velocity: value.target_velocity,
             stiffness: value.stiffness,
             damping: value.damping,
-            joint_damping: value.joint_damping,
             max_effort: value.max_effort,
         }
     }
@@ -265,21 +225,6 @@ mod tests {
         assert_eq!(policy.effort(0.0, 0.0), Ok(1.0));
         assert_eq!(policy.effort(-10.0, 0.0), Ok(2.0));
         assert_eq!(policy.effort(20.0, 0.0), Ok(-2.0));
-    }
-
-    #[test]
-    fn independent_joint_damping_is_not_limited_by_motor_cap() {
-        let policy = BoundedPd::new(0.0, 0.0, 0.0, 0.0, 1.0)
-            .unwrap()
-            .with_joint_damping(3.0)
-            .unwrap();
-        assert_eq!(policy.effort(0.0, 2.0), Ok(-6.0));
-
-        let pure_damping = BoundedPd::new(0.0, 0.0, 0.0, 0.0, 0.0)
-            .unwrap()
-            .with_joint_damping(3.0)
-            .unwrap();
-        assert_eq!(pure_damping.effort(0.0, 2.0), Ok(-6.0));
     }
 
     #[test]
@@ -340,14 +285,6 @@ mod tests {
                 Err(BoundedPdError::InvalidGain)
             );
         }
-        for damping in [-1.0, f64::INFINITY, f64::NAN] {
-            assert_eq!(
-                BoundedPd::new(0.0, 0.0, 1.0, 1.0, 1.0)
-                    .unwrap()
-                    .with_joint_damping(damping),
-                Err(BoundedPdError::InvalidJointDamping)
-            );
-        }
         assert_eq!(
             BoundedPd::new(0.0, 0.0, 1.0, 1.0, f64::NAN),
             Err(BoundedPdError::InvalidEffortLimit)
@@ -375,17 +312,13 @@ mod tests {
                 ("target_velocity", 2.0),
                 ("stiffness", gain),
                 ("damping", 3.0),
-                ("joint_damping", 6.0),
                 ("max_effort", -4.0),
             ];
             BoundedPd::deserialize(MapDeserializer::<_, Error>::new(fields.into_iter()))
         };
         assert_eq!(
             deserialize(5.0).unwrap(),
-            BoundedPd::new(1.0, 2.0, 5.0, 3.0, 4.0)
-                .unwrap()
-                .with_joint_damping(6.0)
-                .unwrap()
+            BoundedPd::new(1.0, 2.0, 5.0, 3.0, 4.0).unwrap()
         );
         assert!(deserialize(-1.0).is_err());
         assert!(deserialize(f64::NAN).is_err());

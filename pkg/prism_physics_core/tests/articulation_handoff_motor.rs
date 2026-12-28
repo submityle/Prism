@@ -535,67 +535,6 @@ fn reduced_viscous_damping_uses_physical_mass_and_reports_implicit_acceleration(
 }
 
 #[test]
-fn physical_joint_damping_is_not_reduced_implicit_decay() {
-    let h = 0.04f32;
-    let damping = 1.25;
-    let reduced_speed = 1.0 / (1.0 + f64::from(h) * damping);
-    for hinge in [false, true] {
-        let mut observed = Vec::new();
-        for effective_mass in [2.0f32, 7.0] {
-            let mut world = PhysicsWorld::with_gravity(Vec3::ZERO);
-            world.config.sleep.enabled = false;
-            let a = world.spawn(BodyDesc::static_at(Vec3::ZERO));
-            let b = world.spawn(
-                BodyDesc::dynamic_at(Vec3::ZERO)
-                    .with_damping(0.0, 0.0)
-                    .with_mass_properties(MassProperties {
-                        inv_mass: effective_mass.recip(),
-                        inv_inertia: Vec3::splat(effective_mass.recip()),
-                    }),
-            );
-            let kind = if hinge {
-                world.bodies.set_angular_velocity(b, Vec3::Z);
-                JointKind::Revolute(RevoluteJoint::new(Vec3::Z))
-            } else {
-                world.bodies.set_linear_velocity(b, Vec3::X);
-                JointKind::Prismatic(PrismaticJoint::new(Vec3::X))
-            };
-            let policy = BoundedPd::new(0.0, 0.0, 0.0, 0.0, 0.0)
-                .unwrap()
-                .with_joint_damping(damping)
-                .unwrap();
-            let joint = world.spawn_joint(
-                JointDesc::new(JointAnchor::at_center(a), JointAnchor::at_center(b), kind)
-                    .with_bounded_pd(policy),
-            );
-            let mut replay = FullStateSnapshot::capture(0, &world).fork_world();
-            solver(4, false, false).step(&mut world, h, 1);
-            solver(4, false, false).step(&mut replay, h, 1);
-            assert_eq!(hash_world(&world).unwrap(), hash_world(&replay).unwrap());
-            assert_eq!(world.joints.get(joint).unwrap().bounded_pd_failure, None);
-            let speed = if hinge {
-                world.bodies.angular_velocity(b).unwrap().z
-            } else {
-                world.bodies.linear_velocity(b).unwrap().x
-            };
-            // Explicit physical effort changes velocity through inverse mass.
-            let predicted = 1.0 - f64::from(h) * damping / f64::from(effective_mass);
-            // XPBD's normalized first-order quaternion prediction/recovery is
-            // a separate, known discretization effect, not joint damping.
-            let expected = if hinge {
-                predicted / (1.0 + (0.5 * f64::from(h) * predicted).powi(2)).sqrt()
-            } else {
-                predicted
-            };
-            near(f64::from(speed), expected, 2.0e-6);
-            assert!((f64::from(speed) - reduced_speed).abs() > 0.01);
-            observed.push(speed);
-        }
-        assert!(observed[1] > observed[0] + 0.01);
-    }
-}
-
-#[test]
 fn armature_and_non_equivalent_chart_policies_still_reject_atomically() {
     let motor = JointMotor::new(Vec3::ONE, Vec3::ONE, 2.0, 1.0, Vec3::splat(10.0));
     for policy in [

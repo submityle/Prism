@@ -17,6 +17,7 @@
 
 pub mod anchor;
 pub mod bounded_pd;
+pub mod damping;
 pub mod desc;
 pub mod drive;
 pub mod gear;
@@ -28,6 +29,7 @@ pub mod swing_twist;
 
 pub use anchor::JointAnchor;
 pub use bounded_pd::{BoundedPd, BoundedPdError, BoundedPdFailure};
+pub use damping::{JointDamping, JointDampingError, JointDampingFailure};
 pub use desc::JointDesc;
 pub use drive::{ActuationBlend, AngularFriction, PoseDrive, SoftLimit};
 pub use gear::GearJointState;
@@ -109,6 +111,14 @@ pub struct Joint {
     /// sample, including a zero effort. A failed sample applies no impulse.
     #[cfg_attr(feature = "serialize", serde(default))]
     pub bounded_pd_failure: Option<BoundedPdFailure>,
+    /// Physical scalar viscous damping, integrated implicitly once per fixed
+    /// substep and independently of motor effort limits.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub joint_damping: Option<JointDamping>,
+    /// Last enabled damping-batch failure. A rejected batch changes no body
+    /// velocity.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub joint_damping_failure: Option<JointDampingFailure>,
     /// World-owned continuous angular history and substep XPBD multiplier.
     /// Cloned by full snapshots; never shared with another joint or solver.
     #[cfg_attr(feature = "serialize", serde(default))]
@@ -129,6 +139,8 @@ impl Joint {
             enabled: desc.enabled,
             bounded_pd: desc.bounded_pd,
             bounded_pd_failure: None,
+            joint_damping: desc.joint_damping,
+            joint_damping_failure: None,
             gear_state: GearJointState::default(),
             revolute_state: RevoluteJointState::default(),
         }
