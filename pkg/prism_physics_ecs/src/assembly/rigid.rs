@@ -431,7 +431,20 @@ pub(super) fn merge(
         let Some(collider) = physics.bodies.collider(member.original) else {
             continue;
         };
-        let material = physics.bodies.material(member.original).unwrap();
+        // Invariant: a collider implies a material on the same body, because
+        // `BodyDesc` and `set_collider`/`set_material` are always written
+        // together and the arena slot is occupied by the check above. A broken
+        // invariant must not unwind through the public API, so it is reported as
+        // the same unsupported-collider rejection as a missing compound. Nothing
+        // has been mutated at this point, so the merge transaction stays atomic.
+        let Some(material) = physics.bodies.material(member.original) else {
+            issue(
+                diagnostics,
+                None,
+                AssemblyIssue::MergeRejected(AssemblyWorldError::UnsupportedCollider),
+            );
+            return;
+        };
         if let Some(ColliderShape::Compound { compound, .. }) = physics.shapes.get(collider) {
             let Some(data) = physics.shapes.compound(*compound) else {
                 issue(
