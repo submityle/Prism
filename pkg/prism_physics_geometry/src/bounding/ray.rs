@@ -53,6 +53,28 @@ impl Ray {
     pub fn at(&self, t: f32) -> Vec3 {
         self.origin + self.dir * t
     }
+
+    /// Returns `true` when the ray can produce a meaningful intersection.
+    ///
+    /// A zero-length or non-finite direction, a non-finite origin, or a `NaN`
+    /// maximum distance makes every slab test undefined: NaN comparisons are all
+    /// false, so a slab test can neither reject the ray nor report a sane `t`,
+    /// and callers end up comparing `NaN` time-of-impact values (where the first
+    /// candidate always wins). Casts that consult this predicate fail closed
+    /// instead of returning a hit with a `NaN` parameter.
+    ///
+    /// A zero direction is rejected because normalization makes it non-finite;
+    /// an infinite `tmax` is accepted, since that is the documented default for
+    /// [`Ray::new`].
+    #[inline]
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.origin.is_finite()
+            && self.dir.is_finite()
+            && self.dir.length_squared() > 0.0
+            && !self.tmax.is_nan()
+            && self.tmax >= 0.0
+    }
 }
 
 #[cfg(test)]

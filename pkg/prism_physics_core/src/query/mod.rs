@@ -202,12 +202,24 @@ impl PhysicsWorld {
     }
 
     /// Casts `ray` against every accepted body and returns the nearest hit.
+    ///
+    /// Returns [`None`] when the ray itself is degenerate (see
+    /// [`Ray::is_valid`]): a non-finite or zero-length direction, a non-finite
+    /// origin, or a `NaN` maximum distance. Such a ray cannot describe a
+    /// direction, and the alternative — comparing `NaN` time-of-impact values —
+    /// would report an arbitrary body with a `NaN` hit point.
     #[must_use]
     pub fn raycast(&self, ray: &Ray, filter: &QueryFilter) -> Option<RayHit> {
+        if !ray.is_valid() {
+            return None;
+        }
         let mut best: Option<RayHit> = None;
         for body in self.query_bodies(filter) {
             if let Some(hit) = dispatch::raycast_shape_in(body.shape, &body.pose, ray, &self.shapes)
             {
+                if !hit.time_of_impact.is_finite() {
+                    continue;
+                }
                 let candidate = RayHit {
                     body: body.handle,
                     collider: body.collider,
@@ -224,13 +236,22 @@ impl PhysicsWorld {
     }
 
     /// Sweeps a sphere of `radius` along `ray` and returns the nearest contact.
+    ///
+    /// Returns [`None`] for a degenerate ray (see [`raycast`](Self::raycast)) or
+    /// a negative or non-finite `radius`.
     #[must_use]
     pub fn spherecast(&self, ray: &Ray, radius: f32, filter: &QueryFilter) -> Option<SweepHit> {
+        if !ray.is_valid() || !radius.is_finite() || radius < 0.0 {
+            return None;
+        }
         let mut best: Option<SweepHit> = None;
         for body in self.query_bodies(filter) {
             if let Some(hit) =
                 dispatch::spherecast_shape_in(body.shape, &body.pose, ray, radius, &self.shapes)
             {
+                if !hit.time_of_impact.is_finite() {
+                    continue;
+                }
                 let candidate = SweepHit {
                     body: body.handle,
                     collider: body.collider,
@@ -266,6 +287,14 @@ impl PhysicsWorld {
         motion: Vec3,
         filter: &QueryFilter,
     ) -> Option<SweepHit> {
+        // A non-finite pose or motion makes the Minkowski sweep undefined; fail
+        // closed rather than returning a hit with a NaN parameter.
+        if !pose.translation.is_finite()
+            || !pose.rotation.is_finite()
+            || !motion.is_finite()
+        {
+            return None;
+        }
         let mut best: Option<SweepHit> = None;
         for body in self.query_bodies(filter) {
             if let Some(hit) = dispatch::shapecast_shape_in(
@@ -276,6 +305,9 @@ impl PhysicsWorld {
                 motion,
                 &self.shapes,
             ) {
+                if !hit.time_of_impact.is_finite() {
+                    continue;
+                }
                 let candidate = SweepHit {
                     body: body.handle,
                     collider: body.collider,
@@ -292,12 +324,21 @@ impl PhysicsWorld {
     }
 
     /// Projects `point` onto the nearest accepted body surface.
+    ///
+    /// Returns [`None`] when `point` is not finite: every candidate distance
+    /// would be `NaN`, and the first body would win an undefined comparison.
     #[must_use]
     pub fn project_point(&self, point: Vec3, filter: &QueryFilter) -> Option<PointProjection> {
+        if !point.is_finite() {
+            return None;
+        }
         let mut best: Option<PointProjection> = None;
         for body in self.query_bodies(filter) {
             let proj =
                 dispatch::project_point_shape_in(body.shape, &body.pose, point, &self.shapes);
+            if !proj.distance.is_finite() {
+                continue;
+            }
             let candidate = PointProjection {
                 body: body.handle,
                 collider: body.collider,
