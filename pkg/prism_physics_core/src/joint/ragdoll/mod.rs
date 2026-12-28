@@ -19,6 +19,11 @@ use super::SwingTwistJoint;
 
 const EPS: f32 = 1.0e-6;
 
+pub mod humanoid;
+pub mod posture;
+pub mod scene;
+pub mod skeleton;
+
 /// Stable application-defined identifier for a ragdoll part.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
@@ -532,180 +537,41 @@ impl HumanoidPart {
 pub struct HumanoidPreset;
 
 impl HumanoidPreset {
-    /// Returns a generic builder seeded with 16 named-by-ID humanoid parts and
-    /// 15 tree links. Callers may replace body descriptions before building.
+    /// Returns a generic builder seeded with the 16 humanoid bones of
+    /// [`humanoid::asset`] and its 15 tree links.
+    ///
+    /// This is the general bone path with a curated table, not a second rig
+    /// implementation: the same validation derives the bodies, masses, and
+    /// joints. Callers may replace body descriptions before building.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the built-in table stops validating, which the `skeleton`
+    /// tests rule out. Use [`Self::try_builder`] where a panic is unacceptable.
     #[must_use]
     pub fn builder() -> RagdollBuilder {
-        let mut builder = RagdollBuilder::new();
-        for part in HumanoidPart::ALL {
-            let id = part.id();
-            let body = BodyDesc::dynamic_at(Vec3::ZERO);
-            let inserted = builder.add_part(RagdollPart {
-                id,
-                body,
-                local_pose: Isometry::IDENTITY,
-            });
-            debug_assert!(inserted.is_ok());
-        }
+        Self::try_builder()
+            .expect("the built-in humanoid asset validates; see the skeleton tests")
+    }
 
-        // Limits are authored in radians in joint-local frames. Rigs with
-        // different local bases should replace the link frames and limits.
-        let links: [(HumanoidPart, HumanoidPart, f32, f32, f32, f32); 15] = [
-            (
-                HumanoidPart::Pelvis,
-                HumanoidPart::Spine,
-                0.35,
-                0.28,
-                -0.35,
-                0.35,
-            ),
-            (
-                HumanoidPart::Spine,
-                HumanoidPart::Chest,
-                0.32,
-                0.25,
-                -0.3,
-                0.3,
-            ),
-            (
-                HumanoidPart::Chest,
-                HumanoidPart::Head,
-                0.42,
-                0.32,
-                -0.65,
-                0.65,
-            ),
-            (
-                HumanoidPart::Chest,
-                HumanoidPart::UpperArmLeft,
-                1.05,
-                0.82,
-                -0.9,
-                0.9,
-            ),
-            (
-                HumanoidPart::UpperArmLeft,
-                HumanoidPart::LowerArmLeft,
-                0.12,
-                0.12,
-                -0.12,
-                2.35,
-            ),
-            (
-                HumanoidPart::LowerArmLeft,
-                HumanoidPart::HandLeft,
-                0.38,
-                0.3,
-                -0.45,
-                0.45,
-            ),
-            (
-                HumanoidPart::Chest,
-                HumanoidPart::UpperArmRight,
-                1.05,
-                0.82,
-                -0.9,
-                0.9,
-            ),
-            (
-                HumanoidPart::UpperArmRight,
-                HumanoidPart::LowerArmRight,
-                0.12,
-                0.12,
-                -0.12,
-                2.35,
-            ),
-            (
-                HumanoidPart::LowerArmRight,
-                HumanoidPart::HandRight,
-                0.38,
-                0.3,
-                -0.45,
-                0.45,
-            ),
-            (
-                HumanoidPart::Pelvis,
-                HumanoidPart::UpperLegLeft,
-                0.78,
-                0.58,
-                -0.52,
-                0.52,
-            ),
-            (
-                HumanoidPart::UpperLegLeft,
-                HumanoidPart::LowerLegLeft,
-                0.1,
-                0.1,
-                -0.08,
-                2.45,
-            ),
-            (
-                HumanoidPart::LowerLegLeft,
-                HumanoidPart::FootLeft,
-                0.34,
-                0.26,
-                -0.42,
-                0.42,
-            ),
-            (
-                HumanoidPart::Pelvis,
-                HumanoidPart::UpperLegRight,
-                0.78,
-                0.58,
-                -0.52,
-                0.52,
-            ),
-            (
-                HumanoidPart::UpperLegRight,
-                HumanoidPart::LowerLegRight,
-                0.1,
-                0.1,
-                -0.08,
-                2.45,
-            ),
-            (
-                HumanoidPart::LowerLegRight,
-                HumanoidPart::FootRight,
-                0.34,
-                0.26,
-                -0.42,
-                0.42,
-            ),
-        ];
-        for (parent, child, swing_1, swing_2, twist_min, twist_max) in links {
-            let mut config = super::SwingTwistConfig::symmetric(
-                Vec3::X,
-                Vec3::X,
-                Vec3::Y,
-                Vec3::Y,
-                swing_1,
-                twist_max.abs().max(twist_min.abs()),
-            )
-            .with_swing_limits(swing_1, swing_2)
-            .with_twist_limits(twist_min, twist_max);
-            config.friction = super::JointFriction {
-                swing: super::AngularFriction {
-                    viscous: 0.08,
-                    coulomb: 0.025,
-                    static_speed: 0.08,
-                },
-                twist: super::AngularFriction {
-                    viscous: 0.06,
-                    coulomb: 0.02,
-                    static_speed: 0.08,
-                },
-            };
-            let joint = SwingTwistJoint::try_new(config).unwrap_or_else(|_| unreachable!());
-            let inserted = builder.add_link(RagdollLink {
-                parent: parent.id(),
-                child: child.id(),
-                anchor_parent: Vec3::ZERO,
-                anchor_child: Vec3::ZERO,
-                joint,
-            });
-            debug_assert!(inserted.is_ok());
-        }
-        builder
+    /// Fallible form of [`Self::builder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the asset validation error, which the built-in table never
+    /// produces.
+    pub fn try_builder() -> Result<RagdollBuilder, skeleton::RagdollAssetError> {
+        Self::try_skeleton().map(skeleton::RagdollSkeleton::into_builder)
+    }
+
+    /// The preset rig as a validated skeleton.
+    ///
+    /// # Errors
+    ///
+    /// Returns the asset validation error, which the built-in table never
+    /// produces.
+    pub fn try_skeleton() -> Result<skeleton::RagdollSkeleton, skeleton::RagdollAssetError> {
+        humanoid::asset().validate()
     }
 }
 
