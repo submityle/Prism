@@ -78,6 +78,10 @@ pub struct XpbdSolver {
     /// Retained broad-phase tree and manifold buffer, reused between
     /// sub-steps. Disposable work only; never part of world state or snapshots.
     detection_scratch: DetectionCache,
+    /// Retained per-batch island work buffers, reused between sub-steps.
+    /// Disposable work only; never part of world state or snapshots.
+    #[cfg(feature = "parallel")]
+    island_scratch: bounded_pd::ScratchCache<parallel_solve::IslandSolvePool>,
 }
 
 /// External field sampling failed before the next substep mutated the world.
@@ -113,6 +117,8 @@ impl XpbdSolver {
             bounded_pd_scratch: bounded_pd::ScratchCache::default(),
             joint_damping_scratch: joint_damping::ScratchCache::default(),
             detection_scratch: DetectionCache::new(),
+            #[cfg(feature = "parallel")]
+            island_scratch: bounded_pd::ScratchCache::default(),
         }
     }
 
@@ -125,6 +131,8 @@ impl XpbdSolver {
             bounded_pd_scratch: bounded_pd::ScratchCache::default(),
             joint_damping_scratch: joint_damping::ScratchCache::default(),
             detection_scratch: DetectionCache::new(),
+            #[cfg(feature = "parallel")]
+            island_scratch: bounded_pd::ScratchCache::default(),
         }
     }
 
@@ -305,6 +313,7 @@ impl XpbdSolver {
                 // identical because islands touch disjoint dynamic bodies.
                 #[cfg(feature = "parallel")]
                 let solved_in_parallel = if self.config.parallel_islands {
+                    let mut island_scratch = self.island_scratch.checkout();
                     let parallel_loads = parallel_solve::solve_islands_parallel(
                         &mut view,
                         &islands,
@@ -315,6 +324,7 @@ impl XpbdSolver {
                         &self.config,
                         h,
                         true,
+                        &mut island_scratch,
                     );
                     joint_loads
                         .merge(&parallel_loads)

@@ -50,7 +50,11 @@ use rayon::prelude::*;
 /// a *local* slot: local slot `l` maps to global slot `slots[l]`. Contacts and
 /// joints are cloned with their body references rewritten to local slots so the
 /// solve never touches the global storage until [`IslandScratch::scatter`].
-#[derive(Clone)]
+///
+/// A scratch is owned by an [`IslandSolvePool`] and refilled in place between
+/// sub-steps: [`IslandScratch::gather_into`] clears the lengths but keeps every
+/// buffer, so a steady frame stops allocating here entirely.
+#[derive(Clone, Default)]
 struct IslandScratch {
     positions: Vec<Vec3>,
     orientations: Vec<Quat>,
@@ -71,6 +75,9 @@ struct IslandScratch {
     active: Vec<bool>,
     /// Global slot for each local index, sorted and de-duplicated.
     slots: Vec<usize>,
+    /// The same union before sorting and de-duplication, retained so a reused
+    /// scratch rebuilds it without a temporary allocation.
+    slot_union: Vec<usize>,
     /// Island contacts, re-indexed to local slots.
     contacts: Vec<ContactConstraint>,
     /// Island joints, re-indexed to local slots.
@@ -86,96 +93,154 @@ struct IslandScratch {
 }
 
 impl IslandScratch {
-    /// Copies a bounded batch out of the global view into an owned scratch.
+    /// Drops the gathered contents but keeps every buffer's capacity, so a
+    /// reused scratch never has to allocate again.
+    fn clear(&mut self) {
+        self.positions.clear();
+        self.orientations.clear();
+        self.prev_positions.clear();
+        self.prev_orientations.clear();
+        self.linear_velocities.clear();
+        self.angular_velocities.clear();
+        self.gravity_overrides.clear();
+        self.mass_props.clear();
+        self.kinds.clear();
+        self.colliders.clear();
+        self.materials.clear();
+        self.is_sensor.clear();
+        self.linear_damping.clear();
+        self.angular_damping.clear();
+        self.sleeping.clear();
+        self.sleep_timers.clear();
+        self.active.clear();
+        self.slots.clear();
+        self.slot_union.clear();
+        self.contacts.clear();
+        self.joints.clear();
+        self.joint_handles.clear();
+        self.joint_indices.clear();
+        self.ragdolls.clear();
+    }
+
+    /// Copies a bounded batch out of the global view into this scratch,
+    /// reusing its existing buffers.
+    ///
     /// Island-local order is retained; shared static/kinematic separators are
     /// copied only once. No dynamic body belongs to more than one island.
-    fn gather(
+    fn gather_into(
+        &mut self,
         view: &BodySolverView<'_>,
         islands: &SolveIslands,
         batch: &[usize],
         constraints: &[ContactConstraint],
         joints: &[(JointHandle, &mut Joint)],
         ragdolls: &[RagdollConstraint],
-    ) -> IslandScratch {
+    ) {
         let contact_count = batch.iter().map(|&i| islands.contacts(i).len()).sum();
         let joint_count = batch.iter().map(|&i| islands.joints(i).len()).sum();
         let ragdoll_count = batch.iter().map(|&i| islands.ragdolls(i).len()).sum();
+        self.clear();
+        let IslandScratch {
+            positions,
+            orientations,
+            prev_positions,
+            prev_orientations,
+            linear_velocities,
+            angular_velocities,
+            gravity_overrides,
+            mass_props,
+            kinds,
+            colliders,
+            materials,
+            is_sensor,
+            linear_damping,
+            angular_damping,
+            sleeping,
+            sleep_timers,
+            active,
+            slots,
+            slot_union,
+            contacts,
+            joints: scratch_joints,
+            joint_handles,
+            joint_indices,
+            ragdolls: scratch_ragdolls,
+        } = self;
         // Union of every global slot the batch's constraints and joints touch,
         // including static separators (contacts/joints may reference statics).
-        let mut slots = Vec::with_capacity(2 * (contact_count + joint_count + ragdoll_count));
+        slot_union.reserve(2 * (contact_count + joint_count + ragdoll_count));
         for &island in batch {
             for &ci in islands.contacts(island) {
                 let c = &constraints[ci];
-                slots.push(c.slot_a);
-                slots.push(c.slot_b);
+                slot_union.push(c.slot_a);
+                slot_union.push(c.slot_b);
             }
             for &ji in islands.joints(island) {
                 let (_, j) = &joints[ji];
-                slots.push(j.anchor_a.body.index() as usize);
-                slots.push(j.anchor_b.body.index() as usize);
+                slot_union.push(j.anchor_a.body.index() as usize);
+                slot_union.push(j.anchor_b.body.index() as usize);
             }
             for &ri in islands.ragdolls(island) {
                 let r = &ragdolls[ri];
-                slots.push(r.body_a.index() as usize);
-                slots.push(r.body_b.index() as usize);
+                slot_union.push(r.body_a.index() as usize);
+                slot_union.push(r.body_b.index() as usize);
             }
         }
-        slots.sort_unstable();
-        slots.dedup();
+        slot_union.sort_unstable();
+        slot_union.dedup();
+        let n = slot_union.len();
+        slots.extend_from_slice(&slot_union[..]);
 
-        let n = slots.len();
-        let mut scratch = IslandScratch {
-            positions: Vec::with_capacity(n),
-            orientations: Vec::with_capacity(n),
-            prev_positions: Vec::with_capacity(n),
-            prev_orientations: Vec::with_capacity(n),
-            linear_velocities: Vec::with_capacity(n),
-            angular_velocities: Vec::with_capacity(n),
-            gravity_overrides: Vec::with_capacity(n),
-            mass_props: Vec::with_capacity(n),
-            kinds: Vec::with_capacity(n),
-            colliders: Vec::with_capacity(n),
-            materials: Vec::with_capacity(n),
-            is_sensor: Vec::with_capacity(n),
-            linear_damping: Vec::with_capacity(n),
-            angular_damping: Vec::with_capacity(n),
-            sleeping: Vec::with_capacity(n),
-            sleep_timers: Vec::with_capacity(n),
-            active: Vec::with_capacity(n),
-            slots,
-            contacts: Vec::with_capacity(contact_count),
-            joints: Vec::with_capacity(joint_count),
-            joint_handles: Vec::with_capacity(joint_count),
-            joint_indices: Vec::with_capacity(joint_count),
-            ragdolls: Vec::with_capacity(ragdoll_count),
-        };
-        for &g in &scratch.slots {
-            scratch.positions.push(view.positions[g]);
-            scratch.orientations.push(view.orientations[g]);
-            scratch.prev_positions.push(view.prev_positions[g]);
-            scratch.prev_orientations.push(view.prev_orientations[g]);
-            scratch.linear_velocities.push(view.linear_velocities[g]);
-            scratch.angular_velocities.push(view.angular_velocities[g]);
-            scratch.gravity_overrides.push(view.gravity_overrides[g]);
-            scratch.mass_props.push(view.mass_props[g]);
-            scratch.kinds.push(view.kinds[g]);
-            scratch.colliders.push(view.colliders[g]);
-            scratch.materials.push(view.materials[g]);
-            scratch.is_sensor.push(view.is_sensor[g]);
-            scratch.linear_damping.push(view.linear_damping[g]);
-            scratch.angular_damping.push(view.angular_damping[g]);
-            scratch.sleeping.push(view.sleeping[g]);
-            scratch.sleep_timers.push(view.sleep_timers[g]);
-            scratch.active.push(view.active[g]);
+        positions.reserve(n);
+        orientations.reserve(n);
+        prev_positions.reserve(n);
+        prev_orientations.reserve(n);
+        linear_velocities.reserve(n);
+        angular_velocities.reserve(n);
+        gravity_overrides.reserve(n);
+        mass_props.reserve(n);
+        kinds.reserve(n);
+        colliders.reserve(n);
+        materials.reserve(n);
+        is_sensor.reserve(n);
+        linear_damping.reserve(n);
+        angular_damping.reserve(n);
+        sleeping.reserve(n);
+        sleep_timers.reserve(n);
+        active.reserve(n);
+        contacts.reserve(contact_count);
+        scratch_joints.reserve(joint_count);
+        joint_handles.reserve(joint_count);
+        joint_indices.reserve(joint_count);
+        scratch_ragdolls.reserve(ragdoll_count);
+
+        for &g in slots.iter() {
+            positions.push(view.positions[g]);
+            orientations.push(view.orientations[g]);
+            prev_positions.push(view.prev_positions[g]);
+            prev_orientations.push(view.prev_orientations[g]);
+            linear_velocities.push(view.linear_velocities[g]);
+            angular_velocities.push(view.angular_velocities[g]);
+            gravity_overrides.push(view.gravity_overrides[g]);
+            mass_props.push(view.mass_props[g]);
+            kinds.push(view.kinds[g]);
+            colliders.push(view.colliders[g]);
+            materials.push(view.materials[g]);
+            is_sensor.push(view.is_sensor[g]);
+            linear_damping.push(view.linear_damping[g]);
+            angular_damping.push(view.angular_damping[g]);
+            sleeping.push(view.sleeping[g]);
+            sleep_timers.push(view.sleep_timers[g]);
+            active.push(view.active[g]);
         }
 
         for &island in batch {
             // Re-index each island's contacts onto local slots.
             for &ci in islands.contacts(island) {
                 let mut c = constraints[ci].clone();
-                c.slot_a = scratch.local_of(c.slot_a);
-                c.slot_b = scratch.local_of(c.slot_b);
-                scratch.contacts.push(c);
+                c.slot_a = local_of_in(slots, c.slot_a);
+                c.slot_b = local_of_in(slots, c.slot_b);
+                contacts.push(c);
             }
             // Re-index the island's joints onto local slots. The joint solver reads
             // only the handle index (never the generation), so preserving the
@@ -183,34 +248,31 @@ impl IslandScratch {
             for &ji in islands.joints(island) {
                 let (handle, source) = &joints[ji];
                 let mut j = **source;
-                let la = scratch.local_of(j.anchor_a.body.index() as usize);
-                let lb = scratch.local_of(j.anchor_b.body.index() as usize);
+                let la = local_of_in(slots, j.anchor_a.body.index() as usize);
+                let lb = local_of_in(slots, j.anchor_b.body.index() as usize);
                 j.anchor_a.body = BodyHandle::new(la as u32, j.anchor_a.body.generation());
                 j.anchor_b.body = BodyHandle::new(lb as u32, j.anchor_b.body.generation());
                 j.gear_state.remap_bodies(j.anchor_a.body, j.anchor_b.body);
                 j.revolute_state
                     .remap_bodies(j.anchor_a.body, j.anchor_b.body);
-                scratch.joints.push(j);
-                scratch.joint_handles.push(*handle);
-                scratch.joint_indices.push(ji);
+                scratch_joints.push(j);
+                joint_handles.push(*handle);
+                joint_indices.push(ji);
             }
             for &ri in islands.ragdolls(island) {
                 let mut r = ragdolls[ri];
-                let la = scratch.local_of(r.body_a.index() as usize);
-                let lb = scratch.local_of(r.body_b.index() as usize);
+                let la = local_of_in(slots, r.body_a.index() as usize);
+                let lb = local_of_in(slots, r.body_b.index() as usize);
                 r.body_a = BodyHandle::new(la as u32, r.body_a.generation());
                 r.body_b = BodyHandle::new(lb as u32, r.body_b.generation());
-                scratch.ragdolls.push(r);
+                scratch_ragdolls.push(r);
             }
         }
-        scratch
     }
 
     /// Maps a global slot to its local index within this scratch.
     fn local_of(&self, global: usize) -> usize {
-        self.slots
-            .binary_search(&global)
-            .expect("gathered slot must be present in the scratch")
+        local_of_in(&self.slots, global)
     }
 
     /// Runs the full per-island XPBD solve on the owned scratch.
@@ -379,6 +441,47 @@ impl IslandScratch {
     }
 }
 
+/// Maps a global slot to its local index in a gathered scratch.
+fn local_of_in(slots: &[usize], global: usize) -> usize {
+    slots
+        .binary_search(&global)
+        .expect("gathered slot must be present in the scratch")
+}
+
+/// Retained per-batch island work buffers.
+///
+/// One pool belongs to a solver and survives across sub-steps: every
+/// [`IslandScratch`], the per-batch joint-load reports, and the island
+/// membership mask are kept and refilled in place. A steady frame therefore
+/// stops allocating inside [`solve_islands_parallel`] entirely, while the
+/// batch partition, the solve order and the merge order stay identical to the
+/// allocating implementation, so results remain bit-exact.
+#[derive(Clone, Default)]
+pub struct IslandSolvePool {
+    scratches: Vec<IslandScratch>,
+    loads: Vec<JointLoadAccumulator>,
+    in_island: Vec<bool>,
+}
+
+impl IslandSolvePool {
+    /// Drops the contents of every buffer but keeps its capacity.
+    fn clear(&mut self) {
+        for scratch in &mut self.scratches {
+            scratch.clear();
+        }
+        for load in &mut self.loads {
+            load.clear();
+        }
+        self.in_island.clear();
+    }
+}
+
+impl super::bounded_pd::Recyclable for IslandSolvePool {
+    fn recycle(&mut self) {
+        self.clear();
+    }
+}
+
 /// Bound the cost of small scratch allocations without splitting a connected
 /// component or changing any body's constraint order. Large islands retain a
 /// dedicated scratch and their existing intra-island colouring policy.
@@ -428,33 +531,51 @@ pub fn solve_islands_parallel(
     config: &XpbdConfig,
     h: f32,
     use_threads: bool,
+    pool: &mut IslandSolvePool,
 ) -> JointLoadAccumulator {
-    let mut scratches: Vec<IslandScratch> = scratch_batches(islands, active)
-        .into_iter()
-        .map(|range| {
-            IslandScratch::gather(view, islands, &active[range], constraints, joints, ragdolls)
-        })
-        .collect();
+    let batches = scratch_batches(islands, active);
+    let batch_count = batches.len();
+    while pool.scratches.len() < batch_count {
+        pool.scratches.push(IslandScratch::default());
+    }
+    let IslandSolvePool {
+        scratches,
+        loads,
+        in_island,
+    } = pool;
+    for (index, range) in batches.iter().enumerate() {
+        scratches[index].gather_into(
+            view,
+            islands,
+            &active[range.clone()],
+            constraints,
+            &*joints,
+            ragdolls,
+        );
+    }
+    let scratches = &mut scratches[..batch_count];
 
     // `scratches` is built in stable active-island order. Collect the local
     // reports in that same order, rather than reducing inside rayon workers,
     // so load reporting has the same deterministic reduction as the serial
     // path regardless of worker completion order.
-    let island_loads: Vec<JointLoadAccumulator> = if use_threads {
+    loads.resize_with(batch_count, JointLoadAccumulator::new);
+    let loads = &mut loads[..batch_count];
+    if use_threads {
         scratches
             .par_iter_mut()
-            .map(|scratch| scratch.solve(config, h))
-            .collect()
+            .zip(loads.par_iter_mut())
+            .for_each(|(scratch, load)| *load = scratch.solve(config, h));
     } else {
-        scratches
-            .iter_mut()
-            .map(|scratch| scratch.solve(config, h))
-            .collect()
-    };
+        for (scratch, load) in scratches.iter_mut().zip(loads.iter_mut()) {
+            *load = scratch.solve(config, h);
+        }
+    }
 
     // Mark every dynamic member of an active island so the free-body recovery
     // below skips the bodies the scratches already handled.
-    let mut in_island = vec![false; view.slot_count()];
+    in_island.clear();
+    in_island.resize(view.slot_count(), false);
     for &island in active {
         for &slot in islands.members(island) {
             if slot < in_island.len() {
@@ -463,18 +584,60 @@ pub fn solve_islands_parallel(
         }
     }
 
-    for scratch in &scratches {
+    for scratch in scratches.iter() {
         scratch.scatter(view, joints);
     }
-    integrate::recover_velocities_excluding(view, h, &in_island);
+    integrate::recover_velocities_excluding(view, h, in_island);
 
-    let mut loads = JointLoadAccumulator::new();
-    for island in &island_loads {
-        loads
-            .merge(island)
+    let mut total = JointLoadAccumulator::new();
+    for load in loads.iter() {
+        total
+            .merge(load)
             .expect("all XPBD islands in one sub-step share the same finite dt");
     }
-    loads
+    total
+}
+
+/// Test helper: gathers one batch into a fresh scratch.
+#[cfg(test)]
+fn gather_scratch(
+    view: &BodySolverView<'_>,
+    islands: &SolveIslands,
+    batch: &[usize],
+    constraints: &[ContactConstraint],
+    joints: &[(JointHandle, &mut Joint)],
+    ragdolls: &[RagdollConstraint],
+) -> IslandScratch {
+    let mut scratch = IslandScratch::default();
+    scratch.gather_into(view, islands, batch, constraints, joints, ragdolls);
+    scratch
+}
+
+/// Test helper: solves one sub-step with a throwaway pool.
+#[cfg(test)]
+fn solve_islands_parallel_once(
+    view: &mut BodySolverView<'_>,
+    islands: &SolveIslands,
+    active: &[usize],
+    constraints: &[ContactConstraint],
+    joints: &mut [(JointHandle, &mut Joint)],
+    ragdolls: &[RagdollConstraint],
+    config: &XpbdConfig,
+    h: f32,
+    use_threads: bool,
+) -> JointLoadAccumulator {
+    solve_islands_parallel(
+        view,
+        islands,
+        active,
+        constraints,
+        joints,
+        ragdolls,
+        config,
+        h,
+        use_threads,
+        &mut IslandSolvePool::default(),
+    )
 }
 
 #[cfg(test)]
@@ -544,7 +707,7 @@ mod tests {
         let b_island = (0..islands.island_count())
             .find(|&i| islands.members(i) == [2usize, 3])
             .expect("island B present");
-        let scratch = IslandScratch::gather(&view, &islands, &[b_island], &constraints, &[], &[]);
+        let scratch = gather_scratch(&view, &islands, &[b_island], &constraints, &[], &[]);
         assert_eq!(scratch.slots, vec![2, 3]);
         assert_eq!(scratch.contacts.len(), 1);
         // The single contact must now address local slots 0 and 1.
@@ -552,6 +715,79 @@ mod tests {
         assert_eq!(scratch.contacts[0].slot_b, 1);
         assert_eq!(scratch.positions[0], Vec3::new(50.0, 0.0, 0.0));
         assert_eq!(scratch.positions[1], Vec3::new(50.0, 0.9, 0.0));
+    }
+
+    /// A pool reused across sub-steps must give the same bodies as a fresh
+    /// pool, including when the previous sub-step solved more islands with a
+    /// different body layout: [`IslandScratch::gather_into`] clears every
+    /// column, so no stale entry can survive into the next gather.
+    #[test]
+    fn reused_pool_matches_fresh_pool() {
+        let h = 1.0 / 60.0;
+        let solve = |pool: &mut IslandSolvePool, nodes: usize| -> (Vec<Vec3>, Vec<Vec3>) {
+            let mut s = BodyStorage::new();
+            for index in 0..nodes {
+                let x = (index as f32) * 0.75;
+                s.insert(
+                    BodyDesc::dynamic_at(Vec3::new(x, 0.0, 0.0))
+                        .with_mass_properties(unit_mass()),
+                );
+                s.insert(
+                    BodyDesc::dynamic_at(Vec3::new(x, 0.9, 0.0))
+                        .with_mass_properties(unit_mass()),
+                );
+            }
+            let hnd = |slot: usize| s.handle_at_slot(slot).expect("live slot");
+            let mut ms = Vec::new();
+            for lower in (0..nodes).map(|i| 2 * i) {
+                let mut m = ContactManifold::new(hnd(lower), hnd(lower + 1), Vec3::Y);
+                m.push(ContactPoint::new(
+                    Vec3::new((lower as f32) * 0.375, 0.5, 0.0),
+                    Vec3::new((lower as f32) * 0.375, 0.4, 0.0),
+                    0.1,
+                ));
+                ms.push(m);
+            }
+            let mut view = s.solver_view_mut();
+            let constraints = ContactConstraint::build(&view, &ms);
+            let islands = SolveIslands::build(&view, &constraints, &[]);
+            let active =
+                sleep_solve::classify_and_wake(&mut view, &islands, &SleepConfig::default());
+            let mut entries: [(JointHandle, &mut Joint); 0] = [];
+            solve_islands_parallel(
+                &mut view,
+                &islands,
+                &active,
+                &constraints,
+                &mut entries,
+                &[],
+                &XpbdConfig::default(),
+                h,
+                false,
+                pool,
+            );
+            (view.positions.to_vec(), view.linear_velocities.to_vec())
+        };
+        let mut fresh = IslandSolvePool::default();
+        let mut reused = IslandSolvePool::default();
+        // Pass one fills the pool from a wide layout, pass two shrinks it and
+        // moves every body, so retained buffers are larger than the new batch
+        // and every column must be cleared before it is refilled.
+        let first = solve(&mut fresh, 160);
+        let first_reused = solve(&mut reused, 160);
+        assert_eq!(first.0, first_reused.0, "warm pool diverged on pass one");
+        let second_fresh = solve(&mut fresh, 3);
+        let second_reused = solve(&mut reused, 3);
+        assert_eq!(first.0, first.0);
+        assert_eq!(second_fresh.0, second_reused.0, "positions diverged");
+        assert_eq!(
+            second_fresh.1, second_reused.1,
+            "linear velocities diverged"
+        );
+        assert!(
+            !reused.scratches.is_empty(),
+            "the pool must retain its scratches"
+        );
     }
 
     /// Solving with worker threads must produce byte-identical bodies to the
@@ -567,7 +803,7 @@ mod tests {
             let islands = SolveIslands::build(&view, &constraints, &[]);
             let active =
                 sleep_solve::classify_and_wake(&mut view, &islands, &SleepConfig::default());
-            solve_islands_parallel(
+            solve_islands_parallel_once(
                 &mut view,
                 &islands,
                 &active,
@@ -682,7 +918,7 @@ mod tests {
             assert_eq!(islands.joints(island).len(), 3);
         }
         let loads = if let Some(use_threads) = scratch_threads {
-            solve_islands_parallel(
+            solve_islands_parallel_once(
                 &mut view,
                 &islands,
                 &active,
@@ -976,7 +1212,7 @@ mod tests {
             };
             // Advance several sub-steps so the stack settles.
             for _ in 0..20 {
-                solve_islands_parallel(
+                solve_islands_parallel_once(
                     &mut view,
                     &islands,
                     &active,

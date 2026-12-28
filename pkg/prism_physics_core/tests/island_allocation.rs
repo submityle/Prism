@@ -151,7 +151,9 @@ fn independent_components_use_packed_allocations() {
 #[cfg(feature = "parallel")]
 #[test]
 fn tiny_island_scratch_allocations_scale_with_batches() {
-    use prism_physics_core::solver::xpbd::parallel_solve::solve_islands_parallel;
+    use prism_physics_core::solver::xpbd::parallel_solve::{
+        solve_islands_parallel, IslandSolvePool,
+    };
     use prism_physics_core::solver::XpbdConfig;
 
     let count = 4096;
@@ -160,7 +162,10 @@ fn tiny_island_scratch_allocations_scale_with_batches() {
     let constraints = ContactConstraint::build(&view, &manifolds);
     let islands = SolveIslands::build(&view, &constraints, &[]);
     let active: Vec<_> = (0..islands.island_count()).collect();
-    let (loads, allocations) = probe::measure(|| {
+    // The pool is solver-owned state, so the first sub-step legitimately grows
+    // it; a steady frame must then reuse every buffer it retained.
+    let mut pool = IslandSolvePool::default();
+    let mut solve = || {
         // Serial scratch execution isolates allocations from worker TLS and
         // Rayon initialization. It follows the production batching schedule.
         solve_islands_parallel(
@@ -173,12 +178,16 @@ fn tiny_island_scratch_allocations_scale_with_batches() {
             &XpbdConfig::default(),
             1.0 / 60.0,
             false,
+            &mut pool,
         )
-    });
+    };
+    let (warm_loads, _) = probe::measure(&mut solve);
+    assert!(warm_loads.loads().unwrap().is_empty());
+    let (loads, allocations) = probe::measure(&mut solve);
     assert!(loads.loads().unwrap().is_empty());
     assert!(
-        allocations < count / 2,
-        "{count} tiny islands: {allocations} allocations"
+        allocations <= 8,
+        "{count} tiny islands, warm pool: {allocations} allocations"
     );
     for slot in 1..=count {
         assert!(view.positions[slot].is_finite());

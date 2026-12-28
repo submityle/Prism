@@ -136,7 +136,7 @@ fn batch_boundaries_cover_active_once_and_isolate_large_islands() {
     );
     assert!(batches.iter().any(|r| active[r.clone()] == [large]));
     assert!(scratch_batches(&islands, &[]).is_empty());
-    let all = IslandScratch::gather(
+    let all = gather_scratch(
         &view,
         &islands,
         &active[..8],
@@ -176,7 +176,7 @@ fn run(
     };
     let h = 1.0 / 60.0;
     let loads = if batched {
-        solve_islands_parallel(
+        solve_islands_parallel_once(
             &mut view,
             &islands,
             &active,
@@ -193,7 +193,7 @@ fn run(
         let mut loads = JointLoadAccumulator::new();
         let mut in_island = vec![false; view.slot_count()];
         for &island in &active {
-            let mut scratch = IslandScratch::gather(
+            let mut scratch = gather_scratch(
                 &view,
                 &islands,
                 &[island],
