@@ -628,6 +628,9 @@ fn attachment_policy(attachment: &ArticulationColliderDesc) -> CompoundLeafPolic
     CompoundLeafPolicy {
         material: Some(attachment.material),
         self_collision: Some(attachment.self_collision),
+        // Articulation attachments inherit the body's sensor flag; there is no
+        // per-attachment trigger concept in the reduced path.
+        sensor: None,
     }
 }
 

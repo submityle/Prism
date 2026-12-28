@@ -4,8 +4,13 @@
 //! the world configuration. It is deliberately backend-agnostic: solvers and
 //! backends operate on it but are not owned by it.
 
-use crate::aero::{AeroBodyConfig, AeroBodyState, AeroWrench, WindField};
-use crate::collider::compound::{CompoundLeafPolicy, PreparedCompound, MAX_COMPOUND_CHILDREN};
+use crate::aero::{
+    aggregate_assembly_aero, AeroAggregationError, AeroAssemblyMember, AeroBodyConfig,
+    AeroBodyState, AeroWrench, WindField,
+};
+use crate::collider::compound::{
+    sensor_overrides_agree, CompoundLeafPolicy, PreparedCompound, MAX_COMPOUND_CHILDREN,
+};
 use crate::collider::{CompoundChild, ShapeRegistry};
 use crate::collision_filter::{
     CollisionExclusionError, CollisionExclusionGroupId, CollisionExclusions,
@@ -60,6 +65,9 @@ struct AssemblyMergeState {
     component: Vec<BodySnapshot>,
     compound: CompoundBody,
     connections: Vec<AssemblyJointSnapshot>,
+    /// Per-member aero configurations, in sorted member order. The proxy owns
+    /// the welded reduction; these are restored verbatim by a split.
+    aero: Vec<(BodyHandle, AeroBodyConfig)>,
 }
 
 // These plans never escape the public operation's exclusive world borrow.
@@ -72,6 +80,8 @@ struct PreparedAssemblyMerge {
     graph: AssemblyGraph,
     forces: PreparedForceRemap,
     joints: Vec<(JointHandle, Joint)>,
+    /// Reduced aero model to register on the proxy, if any member had one.
+    aero: Option<AeroBodyConfig>,
     recovery: AssemblyMergeState,
 }
 
@@ -89,6 +99,10 @@ struct PreparedAssemblySplitPart {
     gravity: Option<Vec3>,
     forces: PreparedForceRemap,
     joints: Vec<(JointHandle, Joint)>,
+    /// Member aero configurations to re-register after the split.
+    /// Ordered like the recovery component; split handles come from the
+    /// replacement allocator, so they cannot be stored here.
+    aero: Vec<AeroBodyConfig>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +129,27 @@ pub enum AssemblyWorldError {
     Force(ForceError),
     /// Consume or explicitly cancel member-resolved loads before a manual split.
     PendingMemberWrenches,
+    /// A member's aero configuration is invalid, or the members disagree on a
+    /// world-medium parameter and cannot share one welded model.
+    Aero(AeroAggregationError),
+    /// A component mixes sensor (trigger) members with solid members. A welded
+    /// body has one sensor flag, so no single proxy can represent the request;
+    /// `sensor` and `rigid` are the first offending members in sorted order and
+    /// `sensor_members` counts every sensor member in the component.
+    MixedSensorMembers {
+        /// First sensor member in sorted member order.
+        sensor: BodyHandle,
+        /// First non-sensor member in sorted member order.
+        rigid: BodyHandle,
+        /// Total sensor members in the rejected component.
+        sensor_members: u32,
+    },
+    /// One member's compound collider carries disagreeing sensor overrides, so
+    /// no single flag can be inherited from it.
+    ConflictingSensorLeaves {
+        /// Member whose leaves disagree.
+        member: BodyHandle,
+    },
 }
 
 /// Error returned when aerodynamic data cannot be registered for a body.
@@ -736,8 +771,34 @@ impl PhysicsWorld {
                 joint,
             });
         }
+        // Sensor resolution runs before collider preparation so a member whose
+        // own leaves disagree reports the dedicated typed error instead of a
+        // generic unsupported-collider diagnosis. Every reduction below is pure
+        // and runs before anything is committed, so a rejected member leaves
+        // every input and the world untouched.
+        let is_sensor = self.prepare_assembly_sensor(&snapshots, policies)?;
         let collider = self.prepare_assembly_collider(&snapshots, &compound, policies)?;
         let (proxy_orientation, inverse_inertia) = compound.principal_mass_properties();
+        let mut member_aero: Vec<(BodyHandle, AeroBodyConfig)> = Vec::new();
+        let mut aero_members: Vec<AeroAssemblyMember<'_>> = Vec::new();
+        for snapshot in &snapshots {
+            let Some(config) = self.aero_body(snapshot.handle) else {
+                continue;
+            };
+            aero_members.push(AeroAssemblyMember {
+                handle: snapshot.handle,
+                position: snapshot.desc.position,
+                orientation: snapshot.desc.orientation,
+                config,
+            });
+            member_aero.push((snapshot.handle, config.clone()));
+        }
+        let aero = aggregate_assembly_aero(
+            compound.properties.center_of_mass,
+            proxy_orientation,
+            &aero_members,
+        )
+        .map_err(AssemblyWorldError::Aero)?;
         let first = snapshots[0].desc;
         let total_mass = compound.properties.mass;
         if snapshots.iter().any(|snapshot| {
@@ -777,15 +838,23 @@ impl PhysicsWorld {
             orientation: proxy_orientation,
             linear_velocity: compound.linear_velocity,
             angular_velocity: compound.angular_velocity,
-            mass_properties: crate::state::body::MassProperties {
-                inv_mass: 1.0 / total_mass,
-                inv_inertia: inverse_inertia,
+            // A sensor proxy is a pure trigger volume: it keeps no inverse
+            // mass or inertia, so it never enters the solver or an island even
+            // if some later path forgets the contact gate. The solver's sensor
+            // gate and the event tracker classify it from this flag.
+            mass_properties: if is_sensor {
+                crate::state::body::MassProperties::zero()
+            } else {
+                crate::state::body::MassProperties {
+                    inv_mass: 1.0 / total_mass,
+                    inv_inertia: inverse_inertia,
+                }
             },
             linear_damping: linear_damping as f32,
             angular_damping: angular_damping as f32,
             collider: None,
             material: first.material,
-            is_sensor: false,
+            is_sensor,
             ccd: snapshots.iter().any(|snapshot| snapshot.desc.ccd),
         };
         let source_centers: Vec<(BodyHandle, Vec3)> = snapshots
@@ -824,11 +893,13 @@ impl PhysicsWorld {
             graph,
             forces,
             joints,
+            aero,
             recovery: AssemblyMergeState {
                 proxy,
                 component: snapshots,
                 compound,
                 connections: joint_snapshots,
+                aero: member_aero,
             },
         })
     }
@@ -842,6 +913,18 @@ impl PhysicsWorld {
             .commit_replacement(prepared.allocation, &[prepared.descriptor]);
         let proxy = handles[0];
         assert!(self.bodies.set_gravity_override(proxy, prepared.gravity));
+        // Aero ownership follows the welded body: the proxy carries the reduced
+        // model and the member registrations are dropped because the members no
+        // longer exist. A split restores them from the recovery state.
+        for (member, _) in &prepared.recovery.aero {
+            self.unregister_aero_body(*member);
+        }
+        if let Some(config) = prepared.aero {
+            // `proxy` was just inserted by `commit_replacement`, so registration
+            // cannot fail; a failure here is an internal invariant break.
+            self.register_aero_body(proxy, config)
+                .expect("proxy is live after replacement");
+        }
         self.assemblies = prepared.graph;
         self.external_forces.commit_remap(prepared.forces);
         for (handle, joint) in prepared.joints {
@@ -1034,6 +1117,11 @@ impl PhysicsWorld {
             gravity: gravity_override,
             forces,
             joints,
+            aero: state
+                .aero
+                .iter()
+                .map(|(_member, config)| config.clone())
+                .collect(),
         })
     }
 
@@ -1058,6 +1146,13 @@ impl PhysicsWorld {
             self.external_forces.commit_remap(part.forces);
             for (handle, joint) in part.joints {
                 *self.joints.get_mut(handle).expect("prepared live joint") = joint;
+            }
+            // The welded model dies with the proxy; members get their authored
+            // models back in recovery order (their restored handles are fresh).
+            self.unregister_aero_body(part.proxy);
+            for (&member, config) in handles[part.range.clone()].iter().zip(part.aero) {
+                self.register_aero_body(member, config)
+                    .expect("split members are live after commit");
             }
             self.assembly_merges.remove(&body_sort_key(&part.proxy));
         }
@@ -1094,6 +1189,101 @@ impl PhysicsWorld {
             view.prev_orientations[index] = orientation;
             view.sleeping[index] = snapshot.sleeping;
             view.sleep_timers[index] = snapshot.sleep_timer;
+        }
+    }
+
+    /// Flattened collider-leaf count per member, parallel to `snapshots`.
+    ///
+    /// The counts match the leaf order `prepare_assembly_collider` consumes from
+    /// the caller's policy slice. A member without a collider contributes no
+    /// leaf and keeps its body-level flag; an unresolvable collider handle
+    /// contributes one leaf and is rejected by that path's typed error.
+    fn member_leaf_counts(&self, snapshots: &[BodySnapshot]) -> Vec<usize> {
+        snapshots
+            .iter()
+            .map(|snapshot| {
+                let Some(collider) = snapshot.desc.collider else {
+                    return 0;
+                };
+                match self.shapes.get(collider) {
+                    Some(crate::collider::ColliderShape::Compound { compound, .. }) => self
+                        .shapes
+                        .compound(*compound)
+                        .map_or(1, |data| data.children().len().max(1)),
+                    _ => 1,
+                }
+            })
+            .collect()
+    }
+
+    /// Resolves the single sensor flag a welded proxy must carry.
+    ///
+    /// Sensor-ness is a body-level property, so every member must resolve to
+    /// the same answer. Per-leaf overrides may set it, but a member whose own
+    /// leaves disagree has no representable answer, and a component that mixes
+    /// sensors with solids has no coherent single body because the proxy would
+    /// either respond to contacts for a trigger or lose the trigger events.
+    /// Both cases are typed rejections raised before any allocation, so the
+    /// caller can retry with a corrected request.
+    fn prepare_assembly_sensor(
+        &self,
+        snapshots: &[BodySnapshot],
+        policies: Option<&[CompoundLeafPolicy]>,
+    ) -> Result<bool, AssemblyWorldError> {
+        let counts = self.member_leaf_counts(snapshots);
+        let mut offset = 0usize;
+        let mut first_sensor: Option<BodyHandle> = None;
+        let mut first_rigid: Option<BodyHandle> = None;
+        let mut sensor_members = 0u32;
+        for (snapshot, count) in snapshots.iter().zip(&counts) {
+            // Caller policies describe the welded request; without them the
+            // registered compound's own leaf overrides are authoritative, which
+            // is exactly what `prepare_assembly_collider` flattens.
+            let leaves: &[CompoundLeafPolicy] = match policies {
+                Some(policies) => policies
+                    .get(offset..offset + count)
+                    .ok_or(AssemblyWorldError::UnsupportedCollider)?,
+                None => match snapshot.desc.collider {
+                    Some(collider) => match self.shapes.get(collider) {
+                        Some(crate::collider::ColliderShape::Compound { compound, .. }) => self
+                            .shapes
+                            .compound(*compound)
+                            .map_or(&[][..], |data| data.policies()),
+                        _ => &[],
+                    },
+                    None => &[],
+                },
+            };
+            let resolved = if leaves.is_empty() {
+                // No leaf carries an override: the body flag decides.
+                snapshot.desc.is_sensor
+            } else {
+                if !sensor_overrides_agree(leaves) {
+                    return Err(AssemblyWorldError::ConflictingSensorLeaves {
+                        member: snapshot.handle,
+                    });
+                }
+                leaves
+                    .iter()
+                    .find_map(|policy| policy.sensor)
+                    .unwrap_or(snapshot.desc.is_sensor)
+            };
+            offset += count;
+            if resolved {
+                sensor_members = sensor_members.saturating_add(1);
+                first_sensor.get_or_insert(snapshot.handle);
+            } else {
+                first_rigid.get_or_insert(snapshot.handle);
+            }
+        }
+        match (first_sensor, first_rigid) {
+            (None, _) => Ok(false),
+            (Some(_), None) => Ok(true),
+            (Some(sensor), Some(rigid)) => Err(AssemblyWorldError::MixedSensorMembers {
+                sensor,
+                rigid,
+                sensor_members,
+            }),
         }
     }
 

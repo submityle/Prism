@@ -134,6 +134,7 @@ fn nonzero_com_principal_axes_rotations_and_repeated_nested_sources_keep_world_g
                 &[CompoundLeafPolicy {
                     material: Some(PhysicsMaterial::new(9.0, 1.0)),
                     self_collision: Some(true),
+                    sensor: None,
                 }; 2],
             )
             .unwrap();
@@ -305,6 +306,7 @@ fn explicit_leaf_opt_in_is_not_lost_to_coarse_body_opt_out() {
             &[CompoundLeafPolicy {
                 material: None,
                 self_collision: Some(true),
+                sensor: None,
             }],
         )
         .unwrap();
@@ -330,6 +332,7 @@ fn nested_overrides_flatten_and_contact_side_metadata_survives_reversal() {
     let inner_policy = CompoundLeafPolicy {
         material: Some(PhysicsMaterial::new(0.2, 0.3)),
         self_collision: Some(false),
+        sensor: None,
     };
     let inner = shapes
         .insert_compound_with_policies(&[child], &[inner_policy])
@@ -337,6 +340,7 @@ fn nested_overrides_flatten_and_contact_side_metadata_survives_reversal() {
     let outer_policy = CompoundLeafPolicy {
         material: Some(PhysicsMaterial::new(0.8, 0.9)),
         self_collision: None,
+        sensor: None,
     };
     let outer = shapes
         .insert_compound_with_policies(
@@ -350,6 +354,7 @@ fn nested_overrides_flatten_and_contact_side_metadata_survives_reversal() {
     let expected = CompoundLeafPolicy {
         material: outer_policy.material,
         self_collision: inner_policy.self_collision,
+        sensor: None,
     };
     let ColliderShape::Compound { compound, .. } = *shapes.get(outer).unwrap() else {
         panic!()
@@ -513,6 +518,7 @@ fn single_nested_policy_is_rebound_to_authoritative_attachment_policy() {
             &[CompoundLeafPolicy {
                 material: Some(PhysicsMaterial::new(9.0, 1.0)),
                 self_collision: Some(true),
+                sensor: None,
             }],
         )
         .unwrap();
@@ -672,6 +678,7 @@ fn compound_metadata_validation_and_expanded_leaf_budget_are_atomic() {
                 restitution: 0.0,
             }),
             self_collision: None,
+            sensor: None,
         }],
         vec![CompoundLeafPolicy {
             material: Some(PhysicsMaterial {
@@ -679,6 +686,7 @@ fn compound_metadata_validation_and_expanded_leaf_budget_are_atomic() {
                 restitution: 2.0,
             }),
             self_collision: None,
+            sensor: None,
         }],
     ] {
         let before = format!("{shapes:?}");
@@ -732,6 +740,7 @@ fn ccd_applies_both_leaf_policies_even_when_coarse_body_policy_says_no() {
                         &[CompoundLeafPolicy {
                             material: None,
                             self_collision: Some(mover_flag),
+                            sensor: None,
                         }],
                     )
                     .unwrap();
@@ -742,6 +751,7 @@ fn ccd_applies_both_leaf_policies_even_when_coarse_body_policy_says_no() {
                         &[CompoundLeafPolicy {
                             material: None,
                             self_collision: Some(target_flag),
+                            sensor: None,
                         }],
                     )
                     .unwrap();

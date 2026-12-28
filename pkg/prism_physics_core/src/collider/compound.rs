@@ -28,6 +28,12 @@ pub struct CompoundChild {
 /// body's policy. Parallel policy storage separates reusable geometry from
 /// collision response metadata. Nesting preserves overrides; an explicit
 /// outer override takes precedence over the nested value.
+///
+/// Sensor-ness is a body-level property in this engine: a sensor body produces
+/// trigger events and never receives a contact response or a solver mass. A
+/// compound collider authored with disagreeing sensor leaves therefore cannot
+/// be bound to one body, and a welded assembly rejects such a member with a
+/// typed error instead of coercing it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
 pub struct CompoundLeafPolicy {
@@ -35,6 +41,25 @@ pub struct CompoundLeafPolicy {
     pub material: Option<PhysicsMaterial>,
     /// Same-exclusion-group collision opt-in; `None` uses body membership.
     pub self_collision: Option<bool>,
+    /// Sensor (trigger-volume) override; `None` inherits the owning body flag.
+    ///
+    /// Overrides compose through nesting like the others, so every leaf of one
+    /// body must resolve to a single flag. Registration rejects a compound
+    /// whose leaves disagree with [`CompoundColliderError::InvalidPolicy`], and
+    /// a welded assembly rejects such a member with a typed error.
+    pub sensor: Option<bool>,
+}
+
+/// Whether every concrete sensor override in `policies` agrees.
+///
+/// Sensor-ness is a body-level property, so a compound whose leaves disagree
+/// cannot be bound to one body. Inherit (`None`) is compatible with any
+/// concrete value because resolution then follows the owning body.
+pub(crate) fn sensor_overrides_agree(policies: &[CompoundLeafPolicy]) -> bool {
+    let mut overrides = policies.iter().filter_map(|policy| policy.sensor);
+    overrides
+        .next()
+        .is_none_or(|first| overrides.all(|flag| flag == first))
 }
 
 /// Validated, flattened collision leaves. Private storage prevents cycles and
@@ -178,6 +203,7 @@ impl ShapeRegistry {
                     leaf_policies.push(CompoundLeafPolicy {
                         material: policy.material.or(inherited.material),
                         self_collision: policy.self_collision.or(inherited.self_collision),
+                        sensor: policy.sensor.or(inherited.sensor),
                     });
                 }
             } else {
@@ -187,6 +213,10 @@ impl ShapeRegistry {
                 leaves.push(*child);
                 leaf_policies.push(*policy);
             }
+        }
+
+        if !sensor_overrides_agree(&leaf_policies) {
+            return Err(Error::InvalidPolicy);
         }
 
         let mut min = Vec3::splat(f32::INFINITY);

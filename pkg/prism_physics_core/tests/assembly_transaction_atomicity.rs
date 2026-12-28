@@ -236,7 +236,8 @@ fn invalid_geometry_and_leaf_policy_never_append_shapes_or_retire_bodies() {
                     friction: -1.0,
                     restitution: 0.0
                 }),
-                self_collision: None
+                self_collision: None,
+                sensor: None,
             };
             2
         ],
@@ -504,10 +505,12 @@ fn policy_merge_keeps_rotated_nonzero_com_leaf_frames_and_single_shape_append() 
                 CompoundLeafPolicy {
                     material: Some(override_material),
                     self_collision: Some(false),
+                    sensor: None,
                 },
                 CompoundLeafPolicy {
                     material: None,
                     self_collision: Some(true),
+                    sensor: None,
                 },
             ],
         )
@@ -524,14 +527,17 @@ fn policy_merge_keeps_rotated_nonzero_com_leaf_frames_and_single_shape_append() 
         CompoundLeafPolicy {
             material: Some(override_material),
             self_collision: Some(false),
+            sensor: None,
         },
         CompoundLeafPolicy {
             material: Some(member_materials[0]),
             self_collision: Some(true),
+            sensor: None,
         },
         CompoundLeafPolicy {
             material: Some(member_materials[1]),
             self_collision: None,
+            sensor: None,
         },
     ];
     let shape_count = world.shapes.len();
