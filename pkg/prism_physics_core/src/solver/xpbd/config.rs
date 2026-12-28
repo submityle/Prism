@@ -64,6 +64,20 @@ pub struct XpbdConfig {
     /// `false`, which keeps the existing bit-identical island behaviour and all
     /// position goldens intact. Only takes effect with the `parallel` feature.
     pub parallel_within_island: bool,
+    /// Skip the whole contact pipeline for a sub-step in which every dynamic
+    /// body is asleep.
+    ///
+    /// Prediction already skips sleeping bodies, so such a sub-step cannot
+    /// change any pose: every island is frozen and neither the position nor the
+    /// velocity pass would produce an impulse. The shortcut therefore only
+    /// removes work, not behaviour, which is what makes a fully settled scene
+    /// cost almost nothing. It is refused whenever a coupled subsystem could
+    /// still move a rigid body outside prediction (joints, articulation trees,
+    /// soft bodies) or when the caller supplies its own contact generator.
+    ///
+    /// The flag exists so a test can force the full path and prove the two
+    /// produce identical state; it defaults to `true`.
+    pub resting_fast_path: bool,
 }
 
 impl XpbdConfig {
@@ -83,6 +97,7 @@ impl Default for XpbdConfig {
             restitution_threshold: Self::DEFAULT_RESTITUTION_THRESHOLD,
             parallel_islands: true,
             parallel_within_island: false,
+            resting_fast_path: true,
         }
     }
 }

@@ -254,7 +254,8 @@ impl XpbdSolver {
         // rigid bodies outside prediction (joints with drives, articulation
         // trees, soft bodies) and caller-owned contact generators keep the
         // regular path, so the shortcut never hides their work.
-        let resting = generate_external_contacts.is_none()
+        let resting = self.config.resting_fast_path
+            && generate_external_contacts.is_none()
             && world.joints.is_empty()
             && world.soft_bodies.is_empty()
             && world.articulations.is_empty()
