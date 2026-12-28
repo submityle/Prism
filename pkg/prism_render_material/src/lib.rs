@@ -8,6 +8,7 @@ mod authoring;
 pub mod bake;
 pub mod capability;
 pub mod directional_codegen;
+pub use directional_codegen::exterior_facing_interfaces;
 pub mod directional_parameters;
 pub mod directional_transport;
 pub mod execution;
@@ -127,10 +128,11 @@ pub use openpbr::{
     openpbr_conformance, project_to_openpbr, DroppedLobe, OpenPbrConformance, OpenPbrProjection,
 };
 pub use optical::{
-    BudgetResource, ClosureSchemaId, ColorPort, CoveragePort, InterfacePort, InvalidValueReason,
-    MediumPort, NormalPort, OpticalBudget, OpticalCost, OpticalError, OpticalGraph,
-    OpticalGraphBuilder, OpticalGraphHash, OpticalNode, OpticalNodeId, OpticalOp, OpticalPortType,
-    OpticalProgram, ScalarPort, SurfaceClosurePort, OPTICAL_IR_VERSION,
+    BudgetResource, ClosureSchemaId, ColorPort, CoveragePort, ExteriorMedium, InterfacePort,
+    InvalidValueReason, MediumPort, NormalPort, OpticalBudget, OpticalCost, OpticalError,
+    OpticalGraph, OpticalGraphBuilder, OpticalGraphHash, OpticalNode, OpticalNodeId, OpticalOp,
+    OpticalPortType, OpticalProgram, ScalarPort, SurfaceClosurePort, EXTERIOR_IOR_TOLERANCE,
+    OPTICAL_IR_VERSION,
 };
 pub use optical_codegen::{
     compile_optical_coverage_body, compile_optical_response_body, optical_response_function,

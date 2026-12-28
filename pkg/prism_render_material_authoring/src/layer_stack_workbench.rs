@@ -45,10 +45,13 @@ use crate::layer_stack_validation::{
     LayerStackValidationReport,
 };
 use crate::session::{AuthoringEditError, AuthoringSession, LayerStackEdit};
+use crate::ExteriorMedium;
 use crate::Document;
 
 /// Version of the headless workbench diagnostic view contract.
-pub const LAYER_STACK_WORKBENCH_VIEW_VERSION: u16 = 1;
+///
+/// Version 2 adds `exterior`, the declared exterior medium of the stack.
+pub const LAYER_STACK_WORKBENCH_VIEW_VERSION: u16 = 2;
 
 /// Why on-demand validation of the current workbench stack was rejected.
 #[derive(Clone, Debug, PartialEq)]
@@ -319,6 +322,17 @@ impl LayerStackWorkbench {
         self.apply_edit(LayerStackEdit::SetSubstrate { substrate })
     }
 
+    /// Declares, replaces or clears the exterior medium of the stack.
+    ///
+    /// `None` restores the legacy implicit vacuum. The edit participates in
+    /// undo/redo and dirty tracking like every other stack edit.
+    pub fn set_external_medium(
+        &mut self,
+        exterior: Option<ExteriorMedium>,
+    ) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::SetExteriorMedium { exterior })
+    }
+
     /// Undoes the last successful edit.
     pub fn undo(&mut self) -> Result<bool, AuthoringEditError> {
         let changed = self.session.undo()?;
@@ -437,6 +451,7 @@ impl LayerStackWorkbench {
             dirty: self.is_dirty(),
             selected_layer: self.selected_layer.clone(),
             substrate: stack.substrate(),
+            exterior: stack.exterior_medium(),
             layer_count: layers.len(),
             layers,
             preview: preview_view,
@@ -566,6 +581,8 @@ pub struct LayerStackWorkbenchView {
     pub selected_layer: Option<String>,
     /// Static substrate surface below the bottom layer.
     pub substrate: SurfaceIdentity,
+    /// Declared exterior medium, or `None` for the legacy implicit vacuum.
+    pub exterior: Option<ExteriorMedium>,
     /// Number of layers; equals `layers.len()`.
     pub layer_count: usize,
     /// Layer rows in top-to-bottom order (index `0` is topmost).

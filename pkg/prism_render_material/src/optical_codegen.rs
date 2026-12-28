@@ -132,7 +132,7 @@ where
 }
 
 /// Failure while lowering an optical program into static response source.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum OpticalCodegenError {
     /// A terminal was not present in the immutable resolver snapshot.
     MissingTerminal {
@@ -166,7 +166,26 @@ pub enum OpticalCodegenError {
     },
     /// The generated source would exceed the finite package source budget.
     SourceTooLarge,
+    /// The outermost interface does not sit in the declared exterior medium.
+    ///
+    /// The real-time evaluators derive the top interface ratio from the
+    /// exterior IOR, so a mismatched authored `eta_a` is a hard error rather
+    /// than a silently different ratio.
+    ExteriorMediumMismatch {
+        /// Interface node whose outside medium disagrees with the exterior.
+        interface: OpticalNodeId,
+        /// Authored index of refraction outside the interface.
+        eta_a: f32,
+        /// Declared exterior medium index of refraction.
+        exterior_ior: f32,
+    },
 }
+
+// `ExteriorMediumMismatch` carries floats, so `Eq` cannot be derived. Both
+// payloads are validated finite positive values (interface construction and
+// `ExteriorMedium::validate` reject NaN and infinity), so float equality is a
+// genuine equivalence relation on the reachable subset and `Eq` is sound.
+impl Eq for OpticalCodegenError {}
 
 impl core::fmt::Display for OpticalCodegenError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -205,6 +224,17 @@ impl core::fmt::Display for OpticalCodegenError {
             Self::SourceTooLarge => {
                 formatter.write_str("generated optical response source is too large")
             }
+            Self::ExteriorMediumMismatch {
+                interface,
+                eta_a,
+                exterior_ior,
+            } => write!(
+                formatter,
+                "interface {} eta_a {} does not match the declared exterior IOR {}",
+                interface.get(),
+                eta_a,
+                exterior_ior
+            ),
         }
     }
 }

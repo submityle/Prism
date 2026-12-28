@@ -3334,6 +3334,67 @@ L9 在 L7/L8 的实时分层物理与作者工作台基础上补齐两条工程�
 - 参考仍只支持平面平行层栈与不透明 Lambert/GGX 导体基底；rough 点值方向图参考噪声大，
   仅对 5 个可分辨栈做方向图断言；three_layer 参考 16 spp/batch（噪声约 9.9%）。
 
+#### 17.7.46 L11：外部介质语义与分层传输性能门禁（2026-12-28）
+
+**17.7.46.1 外部介质：绝对 IOR 与外部吸收**
+
+- 外部介质是**程序元数据**而不是新的 `OpticalOp` 变体：
+  `ExteriorMedium { ior, absorption: [f32; 3], thickness }` 挂在
+  `OpticalGraph`/`OpticalProgram` 的 `exterior: Option<ExteriorMedium>` 上。
+  `None`（未声明）时拓扑 hash 与生成的 WGSL 源码**逐字节不变**；只有 `Some` 才在
+  程序 hash 末尾追加 `0xE1` 标记与 ior/吸收/厚度，即“每种外部介质一条管线”。
+  `ExteriorMedium::VACUUM` 是显式声明，语义上等价于未声明但会进入 hash。
+- 语义：最外层界面的相对折射率由 `eta_b / exterior.ior` 给出；作者给的 `eta_a`
+  与外部 ior 不一致时**显式失败**而不是静默按比值处理，容差
+  `EXTERIOR_IOR_TOLERANCE = 1e-4`（相对），CPU 编译/运行期
+  `LayeredEvaluationError::ExteriorMediumMismatch`、codegen
+  `OpticalCodegenError::ExteriorMediumMismatch`、作者栈诊断
+  `LayerStackSourceDiagnosticCode::ExteriorMediumMismatch`、校验报告 `ior_chain`
+  四处口径一致。
+- 外部吸收：厚度就是出射光程，由作者显式给出，`thickness = 0` 时精确无损；
+  `beer_transmittance() = exp(-σ·d)`。CPU 在 `evaluate_values` 末尾对
+  direct/transmission/emission 各乘一次，WGSL 在 `RegisteredResponse(...)` 的三个
+  出射通道各乘一次（`prism_layer_exterior_beam`，`native_layered_primitives.wgsl`）。
+  无吸收或未声明时 `exterior_beam == [1.0; 3]` 且跳过乘法，与今天逐位一致。
+- 作者侧：`<prism_layer_stack>` 新增 `exterior_ior`（声明外部介质时必需）、
+  `exterior_absorption`（缺省 0）、`exterior_thickness`（缺省 0）；缺失即真空、旧
+  XML 兼容；只有吸收/厚度没有 ior 报 `MalformedDocument`；非法值报
+  `InvalidExteriorMedium`。`LayerStackEdit::SetExteriorMedium { Option<..> }` 走同一
+  原子提交路径，`LayerStackWorkbench::set_external_medium` 与 view v2 的 `exterior`
+  字段暴露给编辑器。`LayerStackValidationOptions::exterior_ior` 降级为“栈未声明时的
+  兜底”，已声明时以栈为准；新增 `exterior_medium` 检查，吸收外部介质时
+  `white_furnace` 自动 Skipped（参考路径无法建模外部吸收）。
+
+**17.7.46.2 分层传输性能门禁与证据契约**
+
+- 新增 `pkg/prism_render_shading/tests/layered_performance_gates.rs`（1636 行，3 个
+  集成测试，生产代码 0 改动），把“性能”拆成可判定的三层：
+  1. **证据契约**：artifact 只序列化原始 `sample_ns,<n>` 与结构成本；百分位一律由
+     消费侧按 nearest-rank（`rank = ceil(n·q/100)`，`index = rank − 1`）从原始样本
+     重算。parse 显式拒绝 summary-only（p50/p95/p99/mean/median/summary/throughput）、
+     未知键、重复键、缺字段、schema/producer/capture_scope/workload/mode 不符、
+     非数值、样本数 < 32；伪造百分位报 `PercentileMismatch`；`source_bytes` 超
+     `MAX_RESPONSE_BODY_BYTES` 报 `SourceTooLarge`。
+  2. **确定性结构回归（无时钟）**：`operations` 与 `program.nodes()` 独立统计相等；
+     `transport_nodes/scopes/terminal_evaluations` 与独立
+     `DirectionalTransportPlan::compile` 相等；`leaf_branches` 由
+     `path[i] = path[parent]·branch_count` 独立重算取 max 相等；线性栈精确成立
+     `scopes = 1 + smooth + rough·8`、`terminal_evals = terminals − 1 +
+     substrate_branches`；同程序两次编译成本完全相等且 `hash()` 不变；预算 0 报
+     `TransportBudgetExceeded`；生成源码两次字节相同且 ≤ 64 KiB。
+  3. **相对性能预算**：5 个 workload（smooth 单层 / rough 单层 / 2 层 / 3 层 / 静态
+     回退 DAG）× 2 个入口（`evaluate_direct`、`integrate_direct_samples`），各 64 轮 +
+     64 warmup。阈值全部相对且可由 env 覆盖：`PRISM_LAYERED_P50_RATIO_MAX`（默认 8.0，
+     每 terminal 评估 ns 相对 smooth 单层）、`PRISM_LAYERED_P99_P50_RATIO_MAX`
+     （默认 200.0，用于抓病态分布而非绝对性能）、
+     `PRISM_LAYERED_INTEGRATE_OVERHEAD_MAX`（默认 4.0）。绝对 ns 上限只在显式设置
+     `_P50_MAX_NS/_P99_MAX_NS` 时生效。env 经 `from_lookup` 注入，测试不改进程环境，
+     并行安全；非数值/负数/∞ 报 `Malformed`。
+- 实测（Apple M2 / Metal 4，两轮重复；绝对值随机器负载浮动约 2×，倍率稳定）：
+  基线 smooth 单层 evaluate 每 terminal 3937.5 ns（1.00×），rough 单层 0.80×、
+  2 层 0.38×、3 层 0.36×、静态回退 DAG 0.35×；`integrate` 入口开销 0.81–1.10×，
+  p99/p50 最坏 15.2×（并发构建期尖峰，默认 200× 有余量）。所有倍率远低于默认阈值。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

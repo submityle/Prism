@@ -3834,3 +3834,67 @@ lead 复跑 `layered_pt_image_parity` 2/0（26.71s）。
 参考 16 spp/batch（噪声 9.9%）。实时 objective：`LOBES=64` 路径展开导致 three_layer 单次
 evaluate_direct ≈170µs（K 个 rough 接口 64^K 路径），是既有求值器设计不是 bug。目标保持
 active，剩余路线见 §17.8。
+
+## 8.65 2026-12-28 L11 外部介质语义与分层传输性能门禁
+
+### 8.65.1 外部介质：绝对 IOR 与外部吸收
+
+外部介质实现为程序元数据 `ExteriorMedium { ior, absorption: [f32; 3], thickness }`
+（`OpticalGraph`/`OpticalProgram.exterior: Option<_>`），不是新 `OpticalOp`。未声明时
+拓扑 hash 与生成源码逐字节不变（`vacuum_exterior_is_bit_identical_to_an_undeclared_one`
+锁死）；声明后才进 hash（末尾 `0xE1` 标记）。最外层界面比值取 `eta_b / exterior.ior`，
+`eta_a` 与外部 ior 偏差超过 `1e-4` 相对容差时四处一致报错（CPU 编译/运行期
+`LayeredEvaluationError::ExteriorMediumMismatch`、codegen
+`OpticalCodegenError::ExteriorMediumMismatch`、作者栈
+`LayerStackSourceDiagnosticCode::ExteriorMediumMismatch`、校验报告 `ior_chain`）。
+
+外部吸收 `beer_transmittance() = exp(-σ·d)`，厚度由作者显式给出，`thickness = 0`
+精确无损；CPU 在 `evaluate_values` 末尾、WGSL 在 `RegisteredResponse` 出口三个通道各乘
+一次（`prism_layer_exterior_beam`）。未声明/无吸收时不发乘法指令，逐位一致。
+
+| 目标 | 结果 |
+|---|---|
+| `prism_render_material --lib` | 1056 passed / 0 failed（含 8 条 exterior：hash 恒等、校验、Beer、`naga` 30 对 static/bound 2/3 层 parse+validate、legacy 源码不含 `layer_ext_`） |
+| `prism_render_shading --lib` | 3502 passed / 1 failed（失败项为他人 `reference_pt/*` 未提交改动造成的 OpenPBR golden drift，相对 1.4e-4，与本任务无关） |
+| authoring 各目标 | lib 21、archetypes 2、artifact 17、evaluator 12、layer_stack 16、layer_stack_artifact 11、**layer_stack_exterior 9**、layer_stack_session 5、layer_stack_validation 10、layer_stack_workbench 11，全绿 |
+
+作者侧：`<prism_layer_stack exterior_ior / exterior_absorption / exterior_thickness>`，
+缺失即真空、旧 XML 兼容，只有吸收/厚度缺 ior 报 `MalformedDocument`，非法值报
+`InvalidExteriorMedium`；`LayerStackEdit::SetExteriorMedium` 走原子提交，
+`LayerStackWorkbench::set_external_medium` 与 view v2 `exterior` 暴露给编辑器；
+校验报告新增 `exterior_medium` 检查（Pass/非必需），吸收外部介质时 white_furnace
+自动 Skipped。
+
+限制：`prism_editor_app/src/desktop_ui/material_panel.rs` 面板行未接（该 crate 本轮
+无法在磁盘/依赖条件下验证，任务标注面板可选）；外部吸收厚度是作者给定光程，不做
+几何长度推断。
+
+### 8.65.2 分层传输性能门禁与证据契约
+
+新增 `pkg/prism_render_shading/tests/layered_performance_gates.rs`（1636 行，3 tests，
+生产代码 0 改动）：证据契约只存原始 `sample_ns` 并按 nearest-rank 消费侧重算百分位；
+确定性结构回归把 `LayeredTransportCost` 与独立 `DirectionalTransportPlan::compile`
+逐字段对拍；相对性能预算 5 workload × 2 入口 × 64 轮。
+
+| workload | mode | p50 / p95 / p99 ns | terminal_evals | ns/terminal | stack_ratio |
+|---|---|---|---|---|---|
+| smooth-single-layer | evaluate | 7875 / 7937 / 7968 | 2 | 3937.5 | 1.00× |
+| smooth-single-layer | integrate | 7286 / 11296 / 14312 | 2 | 3643.0 | 0.93× |
+| rough-single-layer | evaluate | 28302 / 32734 / 75666 | 9 | 3144.7 | 0.80× |
+| rough-single-layer | integrate | 22963 / 27687 / 54432 | 9 | 2551.4 | 0.65× |
+| two-layer-stack | evaluate | 4453 / 5848 / 6203 | 3 | 1484.3 | 0.38× |
+| two-layer-stack | integrate | 4682 / 6145 / 7395 | 3 | 1560.7 | 0.40× |
+| three-layer-stack | evaluate | 5744 / 5781 / 7255 | 4 | 1436.0 | 0.36× |
+| three-layer-stack | integrate | 6000 / 7052 / 9406 | 4 | 1500.0 | 0.38× |
+| static-fallback-dag | evaluate | 9541 / 11140 / 12104 | 7 | 1363.0 | 0.35× |
+| static-fallback-dag | integrate | 10479 / 16833 / 46468 | 7 | 1497.0 | 0.38× |
+
+阈值：`PRISM_LAYERED_P50_RATIO_MAX = 8.0`、`PRISM_LAYERED_P99_P50_RATIO_MAX = 200.0`
+（抓病态分布，非绝对性能；实测最坏 15.2× 出现在并发构建尖峰）、
+`PRISM_LAYERED_INTEGRATE_OVERHEAD_MAX = 4.0`；绝对 ns 仅 env 显式给出才断言。
+lead 复跑 3/3 通过（`--test layered_performance_gates`，0.09s 执行）；`--lib` 复跑
+1056/0。
+
+限制：性能数字是 Apple M2 / Metal 4 单机、共享机器负载下测得，只作为回归门禁而非
+发布性能承诺；跨后端（D3D12/Vulkan）与 P50/P95/P99 的多适配器基线仍属 §17.8 未完成
+路线；结构成本尚未接入 authoring `compile_report`（仍 NotMeasured）。

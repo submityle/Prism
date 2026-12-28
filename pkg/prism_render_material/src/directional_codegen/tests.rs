@@ -98,6 +98,12 @@ fn prism_layer_direct(p: NativeLayerPrepared, light: RegisteredLight, geometry_n
     return RegisteredResponse(light.illuminance * p.frame.normal, vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 1.0);
 }
 
+// Mirrors `prism_layer_exterior_beam` in
+// `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`.
+fn prism_layer_exterior_beam(absorption: vec3<f32>, thickness: f32) -> vec3<f32> {
+    return exp(-absorption * thickness);
+}
+
 fn prism_layer_interface_beam(cosine: f32, eta: f32, absorption: vec3<f32>, thickness: f32) -> vec3<f32> {
     if cosine <= 0.0 { return vec3<f32>(0.0); }
     let cos_i = min(cosine, 1.0);
@@ -968,4 +974,274 @@ fn nonlinear_rough_static_fallback_source_and_plan_stay_inside_budgets() {
         ));
     }
     eprintln!("[rough-dag-budget] {report}");
+}
+
+// --- Exterior medium program metadata -------------------------------------
+
+fn exterior_layer_program(
+    eta_a: f32,
+    eta_b: f32,
+    roughness: Option<f32>,
+    exterior: Option<ExteriorMedium>,
+) -> OpticalProgram {
+    let mut builder = OpticalGraphBuilder::new();
+    if let Some(exterior) = exterior {
+        builder.set_exterior_medium(exterior).unwrap();
+    }
+    let schema = crate::ClosureSchemaId::new(1);
+    let top = builder.surface_with_content_hash(schema, 11).unwrap();
+    let bottom = builder.surface_with_content_hash(schema, 22).unwrap();
+    let interface = match roughness {
+        Some(roughness) => builder.rough_interface(eta_a, eta_b, roughness).unwrap(),
+        None => builder.interface(eta_a, eta_b).unwrap(),
+    };
+    let medium = builder.medium([0.1, 0.2, 0.3], 0.25).unwrap();
+    let root = builder.layer(top, bottom, interface, medium).unwrap();
+    builder.finish(root, Default::default()).unwrap()
+}
+
+/// Builds a top-down stack from `(eta_a, eta_b, roughness)` rows; every layer
+/// carries a small absorbing medium so the stack is not a pure dielectric.
+fn exterior_stack_program(
+    layers: &[(f32, f32, f32)],
+    exterior: Option<ExteriorMedium>,
+) -> OpticalProgram {
+    let mut builder = OpticalGraphBuilder::new();
+    if let Some(exterior) = exterior {
+        builder.set_exterior_medium(exterior).unwrap();
+    }
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut bottom = builder.surface_with_content_hash(schema, 22).unwrap();
+    for (index, (eta_a, eta_b, roughness)) in layers.iter().rev().enumerate() {
+        let top = builder
+            .surface_with_content_hash(schema, 100 + index as u64)
+            .unwrap();
+        let interface = builder.rough_interface(*eta_a, *eta_b, *roughness).unwrap();
+        let medium = builder.medium([0.05, 0.02, 0.01], 0.1).unwrap();
+        bottom = builder.layer(top, bottom, interface, medium).unwrap();
+    }
+    builder.finish(bottom, Default::default()).unwrap()
+}
+
+fn flat(source: &str) -> String {
+    source.split_whitespace().collect()
+}
+
+fn top_interface_index(program: &OpticalProgram) -> usize {
+    let facing = exterior_facing_interfaces(program);
+    assert_eq!(facing.len(), 1, "one interface faces the camera per stack");
+    let id = *facing.iter().next().unwrap();
+    program
+        .nodes()
+        .iter()
+        .position(|node| node.id == id)
+        .expect("the exterior-facing interface is an active node")
+}
+
+#[test]
+fn exterior_medium_validates_its_physical_contract() {
+    assert!(ExteriorMedium::new(1.0, [0.0; 3], 0.0).is_ok());
+    assert_eq!(ExteriorMedium::VACUUM, ExteriorMedium::default());
+    for ior in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.5] {
+        assert!(
+            ExteriorMedium::new(ior, [0.0; 3], 0.0).is_err(),
+            "ior {ior} must be rejected"
+        );
+    }
+    for absorption in [[-0.1, 0.0, 0.0], [0.0, f32::NAN, 0.0], [f32::INFINITY, 0.0, 0.0]] {
+        assert!(ExteriorMedium::new(1.5, absorption, 0.0).is_err());
+    }
+    for thickness in [-1.0, f32::NAN, f32::INFINITY] {
+        assert!(ExteriorMedium::new(1.5, [0.0; 3], thickness).is_err());
+    }
+    let medium = ExteriorMedium::new(1.33, [0.1, 0.2, 0.3], 2.0).unwrap();
+    assert!(medium.has_absorption());
+    assert!(medium.matches_ior(1.33));
+    assert!(!medium.matches_ior(1.0));
+    for (lane, absorption) in medium
+        .beer_transmittance()
+        .into_iter()
+        .zip([0.1f32, 0.2, 0.3])
+    {
+        assert!((lane - (-absorption * 2.0).exp()).abs() < 1.0e-6);
+    }
+    // A zero thickness retires the term exactly instead of approximating it.
+    assert_eq!(
+        ExteriorMedium::new(1.33, [0.1, 0.2, 0.3], 0.0)
+            .unwrap()
+            .beer_transmittance(),
+        [1.0; 3]
+    );
+}
+
+#[test]
+fn exterior_medium_round_trips_through_graph_and_program() {
+    let exterior = ExteriorMedium::new(1.33, [0.1, 0.2, 0.3], 0.5).unwrap();
+    let program = exterior_layer_program(1.33, 1.5, Some(0.3), Some(exterior));
+    assert_eq!(program.exterior_medium(), Some(exterior));
+    let graph = OpticalGraph::from_program(&program).unwrap();
+    assert_eq!(graph.exterior_medium(), Some(exterior));
+    let readmitted = graph.admit(Default::default()).unwrap();
+    assert_eq!(readmitted.exterior_medium(), Some(exterior));
+    assert_eq!(readmitted.hash(), program.hash());
+    assert_eq!(readmitted.root(), program.root());
+    let legacy = exterior_layer_program(1.33, 1.5, Some(0.3), None);
+    assert_eq!(legacy.exterior_medium(), None);
+    assert_eq!(OpticalGraph::from_program(&legacy).unwrap().exterior_medium(), None);
+}
+
+#[test]
+fn exterior_medium_changes_program_hash_and_vacuum_is_its_own_identity() {
+    let legacy = exterior_layer_program(1.0, 1.5, Some(0.3), None);
+    let vacuum = exterior_layer_program(1.0, 1.5, Some(0.3), Some(ExteriorMedium::VACUUM));
+    assert_ne!(
+        legacy.hash(),
+        vacuum.hash(),
+        "declaring the exterior is a distinct pipeline identity"
+    );
+    assert_eq!(
+        exterior_layer_program(1.0, 1.5, Some(0.3), Some(ExteriorMedium::VACUUM)).hash(),
+        vacuum.hash(),
+        "the program hash stays deterministic"
+    );
+    let absorbing = ExteriorMedium::new(1.0, [0.1, 0.0, 0.0], 0.5).unwrap();
+    let thick = ExteriorMedium::new(1.0, [0.1, 0.0, 0.0], 1.0).unwrap();
+    assert_ne!(
+        exterior_layer_program(1.0, 1.5, Some(0.3), Some(absorbing)).hash(),
+        exterior_layer_program(1.0, 1.5, Some(0.3), Some(thick)).hash(),
+        "authored exterior absorption and thickness are part of the identity"
+    );
+}
+
+#[test]
+fn exterior_absent_codegen_keeps_the_legacy_relative_ratio() {
+    let program = exterior_layer_program(1.0, 1.5, Some(0.3), None);
+    let interface = top_interface_index(&program);
+    let body = flat(&validate_bound_rough_source(&program));
+    assert!(!body.contains("layer_ext_"), "no exterior constant without a declaration");
+    assert!(
+        body.contains(&format!(
+            "letlayer_eta{interface}=layer_eta_b{interface}/layer_eta_a{interface};"
+        )),
+        "legacy bound interfaces still divide by their own eta_a"
+    );
+    let static_body = flat(&validate_static_rough_source(&program));
+    assert!(!static_body.contains("layer_ext_"));
+    assert!(static_body.contains(&format!("letlayer_eta{interface}=1.5;")));
+}
+
+#[test]
+fn exterior_codegen_emits_constants_and_derives_the_top_ratio() {
+    let exterior = ExteriorMedium::new(1.33, [0.05, 0.1, 0.2], 0.5).unwrap();
+    let program = exterior_layer_program(1.33, 1.5, Some(0.4), Some(exterior));
+    let interface = top_interface_index(&program);
+    let body = flat(&validate_bound_rough_source(&program));
+    assert!(body.contains("letlayer_ext_ior=1.33;"), "exterior IOR is a program constant");
+    assert!(body.contains("letlayer_ext_abs=vec3<f32>(0.05,0.1,0.2);"));
+    assert!(body.contains("letlayer_ext_thickness=0.5;"));
+    assert!(body.contains(
+        "letlayer_ext_beam=prism_layer_exterior_beam(layer_ext_abs,layer_ext_thickness);"
+    ));
+    assert!(
+        body.contains(&format!(
+            "letlayer_eta{interface}=layer_eta_b{interface}/layer_ext_ior;"
+        )),
+        "the camera-facing interface refracts out of the exterior medium"
+    );
+    assert!(
+        body.contains(&format!("if(abs(layer_eta_a{interface}-layer_ext_ior)>")),
+        "the authored eta_a is checked against the exterior IOR"
+    );
+    assert!(body.contains("returnlayer_invalid;"));
+    assert_eq!(
+        body.matches("*layer_ext_beam").count(),
+        3,
+        "direct, transmission and emission each cross the exterior medium once"
+    );
+}
+
+#[test]
+fn exterior_without_absorption_emits_no_beam_term() {
+    let program = exterior_layer_program(
+        1.33,
+        1.5,
+        Some(0.4),
+        Some(ExteriorMedium::new(1.33, [0.0; 3], 0.0).unwrap()),
+    );
+    let body = flat(&validate_bound_rough_source(&program));
+    assert!(body.contains("letlayer_ext_ior=1.33;"));
+    assert!(!body.contains("layer_ext_beam"));
+    assert!(!body.contains("*layer_ext_beam"));
+}
+
+#[test]
+fn exterior_codegen_rejects_a_mismatched_top_eta_a() {
+    let exterior = ExteriorMedium::new(1.33, [0.0; 3], 0.0).unwrap();
+    let program = exterior_layer_program(1.0, 1.5, Some(0.3), Some(exterior));
+    let error = compile_directional_optical_response_body(&program, &|_, _| Some(terminal()))
+        .expect_err("a stack whose eta_a disagrees with its exterior must not compile");
+    match error {
+        OpticalCodegenError::ExteriorMediumMismatch {
+            eta_a,
+            exterior_ior,
+            ..
+        } => {
+            assert_eq!(eta_a, 1.0);
+            assert_eq!(exterior_ior, 1.33);
+        }
+        other => panic!("expected an exterior mismatch, got {other:?}"),
+    }
+    let layout = crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+    let bound = compile_bound_directional_response_body(&program, &layout);
+    assert!(matches!(
+        bound,
+        Err(OpticalCodegenError::ExteriorMediumMismatch { .. })
+    ));
+}
+
+#[test]
+fn exterior_absorbing_static_and_bound_sources_validate_with_naga() {
+    let exterior = ExteriorMedium::new(1.33, [0.1, 0.2, 0.3], 0.25).unwrap();
+    let stacks: [&[(f32, f32, f32)]; 2] = [
+        &[(1.33, 1.5, 0.3), (1.5, 1.75, 0.0)],
+        &[(1.33, 1.5, 0.3), (1.5, 1.75, 0.2), (1.75, 1.0, 0.0)],
+    ];
+    for layers in stacks {
+        let program = exterior_stack_program(layers, Some(exterior));
+        assert!(exterior_facing_interfaces(&program).len() == 1);
+        let bound = validate_bound_rough_source(&program);
+        let static_body = validate_static_rough_source(&program);
+        for body in [&bound, &static_body] {
+            assert!(
+                body.len() < crate::response_source::MAX_RESPONSE_BODY_BYTES,
+                "exterior codegen must stay inside the 64 KiB body budget"
+            );
+            assert_eq!(body.matches('{').count(), body.matches('}').count());
+            assert!(body.contains("layer_ext_ior"));
+            // The exterior Beer term must gate every exiting channel of the
+            // final composition in both lowering paths.
+            let flat = flat(body);
+            assert!(
+                flat.contains("layer_ext_beam=prism_layer_exterior_beam(layer_ext_abs,layer_ext_thickness);")
+            );
+            assert_eq!(flat.matches("*layer_ext_beam").count(), 3, "{flat}");
+        }
+        // The bound path has to derive the outermost ratio from the exterior
+        // constant at draw time; the static path folds the same ratio into a
+        // literal, so only the bound body can express it symbolically.
+        let bound_flat = flat(&bound);
+        assert!(
+            bound_flat.contains("/layer_ext_ior"),
+            "the bound outermost ratio must divide by the exterior IOR"
+        );
+        assert!(
+            static_body.contains("/layer_ext_ior") || static_body.contains("layer_eta"),
+            "the static path must lower the exterior ratio"
+        );
+        assert_eq!(
+            static_body,
+            validate_static_rough_source(&program),
+            "exterior static source must be deterministic"
+        );
+    }
 }

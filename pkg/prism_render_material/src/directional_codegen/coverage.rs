@@ -53,7 +53,7 @@ fn compile_coverage(
                 return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
             if let Some(slot) = layout.inputs().iter().find(|slot| slot.node == node.id) {
-                emit_bound_input(&mut out, i, slot);
+                emit_bound_input(&mut out, i, slot, None);
                 continue;
             }
             if matches!(

@@ -329,6 +329,7 @@ pub(super) fn codegen_error(
         | OpticalCodegenError::ParameterBlendUnavailable { node }
         | OpticalCodegenError::UnsupportedOperation { node, .. } => vec![*node],
         OpticalCodegenError::MissingDependency { node, dependency } => vec![*node, *dependency],
+        OpticalCodegenError::ExteriorMediumMismatch { interface, .. } => vec![*interface],
         OpticalCodegenError::InvalidTerminalPayload | OpticalCodegenError::SourceTooLarge => {
             Vec::new()
         }

@@ -64,6 +64,14 @@ fn prism_layer_direct(p: NativeLayerPrepared, light: RegisteredLight, geometry_n
     return RegisteredResponse(direct, vec3<f32>(0.0), vec3<f32>(0.0), channels.transmission, vec3<f32>(0.0), 1.0);
 }
 
+// Exterior medium exit path. The exterior medium is per-program metadata
+// (never a parameter word); `thickness` is the authored distance the outgoing
+// radiance travels inside it, so no geometric distance is invented when none
+// is authored and `0.0` is exactly lossless.
+fn prism_layer_exterior_beam(absorption: vec3<f32>, thickness: f32) -> vec3<f32> {
+    return exp(-absorption * thickness);
+}
+
 fn prism_layer_interface_beam(cosine: f32, eta: f32, absorption: vec3<f32>, thickness: f32) -> vec3<f32> {
     if cosine <= 0.0 { return vec3<f32>(0.0); }
     let cos_i = min(cosine, 1.0);

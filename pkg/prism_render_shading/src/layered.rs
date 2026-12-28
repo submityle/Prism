@@ -39,7 +39,8 @@ use prism_render_material::{
         fresnel_dielectric, ggx_lobe_normal, ggx_ndf, perturb_normal as perturb_interface_normal,
         smith_g2,
     },
-    ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram,
+    exterior_facing_interfaces, ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram,
+    EXTERIOR_IOR_TOLERANCE,
 };
 
 use crate::{
@@ -136,7 +137,7 @@ pub trait LayeredSurfaceProvider {
     ) -> Option<LayeredTerminal>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LayeredEvaluationError {
     MissingDependency(OpticalNodeId),
     MissingTerminal(OpticalNodeId),
@@ -149,7 +150,24 @@ pub enum LayeredEvaluationError {
     WorkspaceMismatch,
     InputLayoutMismatch,
     NotPrepared,
+    /// The authored `eta_a` of an exterior-facing interface disagrees with the
+    /// declared exterior medium. The real-time ratio is derived from the
+    /// exterior IOR, so this is a hard error rather than a silent substitute.
+    ExteriorMediumMismatch {
+        /// Interface node whose outside medium disagrees with the exterior.
+        interface: OpticalNodeId,
+        /// Authored index of refraction outside the interface.
+        eta_a: f32,
+        /// Declared exterior medium index of refraction.
+        exterior_ior: f32,
+    },
 }
+
+// The mismatch payloads are validated finite positive floats (`OpticalProgram`
+// admits only positive interface IORs and `ExteriorMedium::validate` rejects
+// NaN and infinity), so float equality is a genuine equivalence relation on the
+// reachable subset and `Eq` is sound.
+impl Eq for LayeredEvaluationError {}
 
 impl core::fmt::Display for LayeredEvaluationError {
     fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -185,6 +203,10 @@ enum Op {
         thickness: f32,
         interface_slot: usize,
         medium_slot: usize,
+        /// Exterior IOR when this interface is the outermost one and the
+        /// program declares an exterior medium. In that case `eta` is
+        /// `eta_b / exterior_ior` and a runtime `eta_a` must agree with it.
+        exterior_ior: Option<f32>,
     },
 }
 
@@ -217,6 +239,10 @@ pub struct CompiledLayeredResponse {
     transport: Arc<DirectionalTransportPlan>,
     transport_ops: Arc<[usize]>,
     scope_ops: Arc<[Option<usize>]>,
+    /// Outgoing Beer transmittance of the declared exterior medium. Exactly
+    /// `[1.0; 3]` when the program declares no exterior medium or no
+    /// absorption, which keeps every legacy response bit-identical.
+    exterior_beam: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -357,6 +383,14 @@ impl CompiledLayeredResponse {
         let mut indices = BTreeMap::new();
         let mut ops = Vec::new();
         let nodes: BTreeMap<_, _> = program.nodes().iter().map(|n| (n.id, &n.op)).collect();
+        // The exterior medium is program metadata: it never occupies an input
+        // slot, and only the outermost interfaces refract out of it.
+        let exterior = program.exterior_medium();
+        let exterior_facing = exterior.map(|_| exterior_facing_interfaces(&program));
+        let exterior_ior = |interface: OpticalNodeId| match (exterior, exterior_facing.as_ref()) {
+            (Some(exterior), Some(facing)) if facing.contains(&interface) => Some(exterior.ior()),
+            _ => None,
+        };
         // A parameter blend resolves its own authored payload. Its source
         // leaves are not separate BSDFs unless another response edge uses them.
         let mut active = alloc::collections::BTreeSet::new();
@@ -449,7 +483,22 @@ impl CompiledLayeredResponse {
                     else {
                         return Err(LayeredEvaluationError::MissingDependency(medium));
                     };
-                    let eta = eta_b / eta_a;
+                    let interface_exterior = exterior_ior(interface);
+                    let eta = match interface_exterior {
+                        Some(exterior_ior) => {
+                            if (*eta_a - exterior_ior).abs()
+                                > EXTERIOR_IOR_TOLERANCE * exterior_ior.abs().max(1.0e-6)
+                            {
+                                return Err(LayeredEvaluationError::ExteriorMediumMismatch {
+                                    interface,
+                                    eta_a: *eta_a,
+                                    exterior_ior,
+                                });
+                            }
+                            *eta_b / exterior_ior
+                        }
+                        None => eta_b / eta_a,
+                    };
                     if !eta.is_finite() || eta <= 0.0 {
                         return Err(LayeredEvaluationError::InvalidContext);
                     }
@@ -462,6 +511,7 @@ impl CompiledLayeredResponse {
                         thickness: *thickness,
                         interface_slot: input_slot(interface)?,
                         medium_slot: input_slot(medium)?,
+                        exterior_ior: interface_exterior,
                     }
                 }
                 _ => continue,
@@ -501,6 +551,9 @@ impl CompiledLayeredResponse {
             transport: Arc::new(transport),
             transport_ops: transport_ops.into(),
             scope_ops: scope_ops.into(),
+            exterior_beam: exterior
+                .filter(|exterior| exterior.has_absorption())
+                .map_or([1.0; 3], |exterior| exterior.beer_transmittance()),
         })
     }
 
@@ -652,6 +705,7 @@ impl CompiledLayeredResponse {
                         thickness,
                         interface_slot,
                         medium_slot,
+                        exterior_ior,
                         ..
                     } => {
                         let DirectionalInputValue::Interface {
@@ -669,7 +723,23 @@ impl CompiledLayeredResponse {
                         else {
                             return Err(LayeredEvaluationError::InputLayoutMismatch);
                         };
-                        *eta = eta_b / eta_a;
+                        *eta = match *exterior_ior {
+                            Some(exterior_ior) => {
+                                if (eta_a - exterior_ior).abs()
+                                    > EXTERIOR_IOR_TOLERANCE * exterior_ior.abs().max(1.0e-6)
+                                {
+                                    return Err(
+                                        LayeredEvaluationError::ExteriorMediumMismatch {
+                                            interface: self.input_nodes[*interface_slot],
+                                            eta_a,
+                                            exterior_ior,
+                                        },
+                                    );
+                                }
+                                eta_b / exterior_ior
+                            }
+                            None => eta_b / eta_a,
+                        };
                         *roughness = roughness_value;
                         *absorption = value;
                         *thickness = depth;
@@ -1262,6 +1332,17 @@ impl CompiledLayeredResponse {
                 return Err(LayeredEvaluationError::InvalidResult);
             }
             workspace.values[index] = value;
+        }
+        // Radiance leaving the outermost interface crosses the declared
+        // exterior medium on its way to the view. The authored thickness is
+        // that exterior path length, so no geometric distance is invented; an
+        // absent medium or a non-absorbing one leaves every channel at exactly
+        // one and the response bit-identical.
+        if self.exterior_beam != [1.0; 3] {
+            let value = &mut workspace.values[self.root];
+            value.direct = mul(value.direct, self.exterior_beam);
+            value.transmission = mul(value.transmission, self.exterior_beam);
+            value.emission = mul(value.emission, self.exterior_beam);
         }
         Ok(())
     }

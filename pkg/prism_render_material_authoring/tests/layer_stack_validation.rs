@@ -539,10 +539,14 @@ fn validation_report_is_deterministic_and_serializable() {
     assert_eq!(first, second);
     assert_eq!(first.to_json(), second.to_json());
     assert_eq!(first.version, LAYER_STACK_VALIDATION_REPORT_VERSION);
-    assert_eq!(first.checks.len(), 11);
+    assert_eq!(
+        first.checks.len(),
+        12,
+        "the exterior medium report adds one check"
+    );
     let value: serde_json::Value =
         serde_json::from_str(&first.to_json()).expect("valid JSON report");
     assert_eq!(value["version"], 1);
-    assert_eq!(value["checks"].as_array().expect("checks array").len(), 11);
+    assert_eq!(value["checks"].as_array().expect("checks array").len(), 12);
     assert!(first.to_string().contains("layer stack validation v1"));
 }

@@ -50,6 +50,7 @@ pub use ir::{
     value_type_kind, Connection, Document, DocumentElement, Input, Node, NodeDef, NodeGraph,
     Output, TypedValue, ValueTypeKind,
 };
+pub use prism_render_material::ExteriorMedium;
 pub use layer_stack::{
     LAYER_CATEGORY, LAYER_STACK_CATEGORY, LAYER_STACK_SOURCE_DIAGNOSTIC_VERSION,
     LAYER_STACK_VERSION, LayerNodeMap, LayerOverrideNames, LayerParameter,

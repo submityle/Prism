@@ -60,6 +60,57 @@ pub(super) fn emit_transport(
     Ok(())
 }
 
+/// Interface nodes whose outer side faces the declared exterior medium.
+///
+/// The walk starts at the response root and deliberately does not descend into
+/// a layer's `bottom`: everything below a crossed interface is inside the
+/// stack. A `Mix` of layers therefore reports each branch's topmost interface,
+/// which is exactly the set whose outside medium must be the exterior one.
+pub fn exterior_facing_interfaces(program: &OpticalProgram) -> BTreeSet<OpticalNodeId> {
+    let nodes = program.nodes();
+    let mut facing = BTreeSet::new();
+    let mut pending = alloc::vec![program.root()];
+    while let Some(id) = pending.pop() {
+        let Some(node) = nodes.iter().find(|node| node.id == id) else {
+            continue;
+        };
+        match node.op {
+            OpticalOp::Layer {
+                top, interface, ..
+            } => {
+                facing.insert(interface);
+                pending.push(top);
+            }
+            OpticalOp::Mix { a, b, .. } | OpticalOp::ParameterBlend { a, b, .. } => {
+                pending.extend([a, b]);
+            }
+            OpticalOp::Coverage { surface, .. } => pending.push(surface),
+            _ => {}
+        }
+    }
+    facing
+}
+
+/// Emits the per-program exterior medium constants.
+///
+/// The values are compile-time constants of the generated entry point: the
+/// exterior medium is authored once per program, so it never needs a parameter
+/// word. The exit-path Beer term is emitted only when the exterior medium
+/// actually absorbs, which keeps a declared vacuum identical to no declaration.
+pub(super) fn emit_exterior_medium(out: &mut String, exterior: ExteriorMedium) {
+    out.push_str(&format!(
+        "let layer_ext_ior={:?}; let layer_ext_abs={}; let layer_ext_thickness={:?};\n",
+        exterior.ior(),
+        v3(exterior.absorption()),
+        exterior.thickness()
+    ));
+    if exterior.has_absorption() {
+        out.push_str(
+            "let layer_ext_beam=prism_layer_exterior_beam(layer_ext_abs,layer_ext_thickness);\n",
+        );
+    }
+}
+
 /// Bakes the exact `ggx_lobe_sampling` coordinates of the eight GGX samples.
 fn emit_lobe_sample_arrays(out: &mut String) {
     let lobe_count = crate::rough_transport::ROUGH_LOBE_COUNT;

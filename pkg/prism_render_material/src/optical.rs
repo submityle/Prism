@@ -342,6 +342,139 @@ impl OpticalGraphHash {
     }
 }
 
+/// An explicit medium outside the authored optical stack.
+///
+/// The exterior medium is the medium the camera sits in: the topmost interface
+/// refracts out of it and radiance leaving the stack is attenuated by its
+/// absorption over an explicit path length. It is program metadata rather than
+/// an [`OpticalOp`] variant so that programs which never declare one keep their
+/// original topology hash and byte-identical generated shader source.
+///
+/// When declared, the topmost interface must have `eta_a` equal to
+/// [`Self::ior`] (relative tolerance `EXTERIOR_IOR_TOLERANCE`); the reference
+/// renderer, the layered CPU evaluator and WGSL codegen all diagnose a
+/// mismatch instead of silently using the ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExteriorMedium {
+    ior: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+}
+
+/// Relative tolerance used when comparing an interface `eta_a` against the
+/// declared exterior IOR. The authoring validation and every consumer share it
+/// so the diagnostic boundaries agree.
+pub const EXTERIOR_IOR_TOLERANCE: f32 = 1.0e-4;
+
+impl ExteriorMedium {
+    /// Vacuum (`1.0`, no absorption, zero path length).
+    pub const VACUUM: Self = Self {
+        ior: 1.0,
+        absorption: [0.0; 3],
+        thickness: 0.0,
+    };
+
+    /// Validates and creates an exterior medium.
+    ///
+    /// `thickness` is the length the exiting radiance travels inside the
+    /// exterior medium. It is authored explicitly because the renderer has no
+    /// per-point geometric distance to the camera; `0` disables the Beer
+    /// attenuation exactly.
+    pub fn new(ior: f32, absorption: [f32; 3], thickness: f32) -> Result<Self, OpticalError> {
+        let medium = Self {
+            ior,
+            absorption,
+            thickness,
+        };
+        medium.validate()?;
+        Ok(medium)
+    }
+
+    /// Returns the relative index of refraction of the exterior medium.
+    pub const fn ior(self) -> f32 {
+        self.ior
+    }
+
+    /// Returns the per-channel exterior absorption (inverse length).
+    pub const fn absorption(self) -> [f32; 3] {
+        self.absorption
+    }
+
+    /// Returns the authored exit-path length inside the exterior medium.
+    pub const fn thickness(self) -> f32 {
+        self.thickness
+    }
+
+    /// Returns whether the exterior medium attenuates any channel.
+    pub fn has_absorption(self) -> bool {
+        self.thickness > 0.0 && self.absorption.iter().any(|channel| *channel > 0.0)
+    }
+
+    /// Returns `exp(-absorption * thickness)`, exactly `[1.0; 3]` at zero
+    /// thickness.
+    pub fn beer_transmittance(self) -> [f32; 3] {
+        let mut transmittance = [1.0; 3];
+        for (channel, transmittance) in transmittance.iter_mut().enumerate() {
+            *transmittance = (-self.absorption[channel] * self.thickness).exp();
+        }
+        transmittance
+    }
+
+    /// Validates a finite positive IOR with finite non-negative absorption and
+    /// path length.
+    pub fn validate(self) -> Result<(), OpticalError> {
+        if !self.ior.is_finite() {
+            return Err(exterior_invalid("ior", InvalidValueReason::NonFinite));
+        }
+        if self.ior <= 0.0 {
+            return Err(exterior_invalid("ior", InvalidValueReason::NonPositive));
+        }
+        for (index, value) in self.absorption.into_iter().enumerate() {
+            if !value.is_finite() {
+                return Err(exterior_invalid(
+                    COMPONENT_FIELDS[index],
+                    InvalidValueReason::NonFinite,
+                ));
+            }
+            if value < 0.0 {
+                return Err(exterior_invalid(
+                    COMPONENT_FIELDS[index],
+                    InvalidValueReason::Negative,
+                ));
+            }
+        }
+        if !self.thickness.is_finite() {
+            return Err(exterior_invalid("thickness", InvalidValueReason::NonFinite));
+        }
+        if self.thickness < 0.0 {
+            return Err(exterior_invalid("thickness", InvalidValueReason::Negative));
+        }
+        if !(self.absorption[0] * self.thickness).is_finite()
+            || !(self.absorption[1] * self.thickness).is_finite()
+            || !(self.absorption[2] * self.thickness).is_finite()
+        {
+            return Err(exterior_invalid("thickness", InvalidValueReason::NonFinite));
+        }
+        Ok(())
+    }
+
+    /// Returns whether an interface outside optical density `eta_a` matches this
+    /// exterior medium within [`EXTERIOR_IOR_TOLERANCE`].
+    pub fn matches_ior(self, eta_a: f32) -> bool {
+        if !eta_a.is_finite() {
+            return false;
+        }
+        let scale = self.ior.abs().max(1.0e-6);
+        (eta_a - self.ior).abs() <= EXTERIOR_IOR_TOLERANCE * scale
+    }
+}
+
+impl Default for ExteriorMedium {
+    fn default() -> Self {
+        Self::VACUUM
+    }
+}
+
 /// A graph that has passed structural identity checks and can be admitted with
 /// a finite budget.
 #[derive(Clone, Debug, PartialEq)]
@@ -349,29 +482,32 @@ pub struct OpticalGraph {
     nodes: Vec<OpticalNode>,
     root: OpticalNodeId,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    exterior: Option<ExteriorMedium>,
 }
 
 impl OpticalGraph {
     /// Creates a graph from raw nodes. Type, cycle, and budget checks happen in
     /// [`Self::admit`] so callers can distinguish structure from admission.
     pub fn new(nodes: Vec<OpticalNode>, root: OpticalNodeId) -> Result<Self, OpticalError> {
-        Self::new_with_interface_roughness(nodes, root, BTreeMap::new())
+        Self::new_with_metadata(nodes, root, BTreeMap::new(), None)
     }
 
     /// Creates a graph that preserves the rough-capable interface metadata of
     /// an admitted optical program.
     pub fn from_program(program: &OpticalProgram) -> Result<Self, OpticalError> {
-        Self::new_with_interface_roughness(
+        Self::new_with_metadata(
             program.nodes.clone(),
             program.root,
             program.interface_roughness.clone(),
+            program.exterior,
         )
     }
 
-    fn new_with_interface_roughness(
+    fn new_with_metadata(
         nodes: Vec<OpticalNode>,
         root: OpticalNodeId,
         interface_roughness: BTreeMap<OpticalNodeId, f32>,
+        exterior: Option<ExteriorMedium>,
     ) -> Result<Self, OpticalError> {
         if nodes.is_empty() {
             return Err(OpticalError::EmptyGraph);
@@ -390,7 +526,13 @@ impl OpticalGraph {
             nodes,
             root,
             interface_roughness,
+            exterior,
         })
+    }
+
+    /// Returns the declared exterior medium, if any.
+    pub const fn exterior_medium(&self) -> Option<ExteriorMedium> {
+        self.exterior
     }
 
     /// Returns the root node identity.
@@ -484,6 +626,7 @@ impl OpticalGraph {
             &canonical_index,
             &self.nodes,
             &self.interface_roughness,
+            self.exterior,
         )?;
         let nodes = topo
             .iter()
@@ -496,6 +639,7 @@ impl OpticalGraph {
             hash,
             cost,
             interface_roughness: self.interface_roughness.clone(),
+            exterior: self.exterior,
         })
     }
 
@@ -516,6 +660,7 @@ pub struct OpticalProgram {
     hash: OpticalGraphHash,
     cost: OpticalCost,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    exterior: Option<ExteriorMedium>,
 }
 
 impl OpticalProgram {
@@ -560,6 +705,16 @@ impl OpticalProgram {
     pub fn is_rough_capable(&self, interface: OpticalNodeId) -> bool {
         self.interface_roughness.contains_key(&interface)
     }
+
+    /// Returns the declared exterior medium, if any.
+    ///
+    /// `None` means the program was authored without an exterior medium and
+    /// every consumer must keep its legacy relative-IOR behaviour unchanged.
+    /// `Some(ExteriorMedium::VACUUM)` is an explicit vacuum declaration: the
+    /// topmost interface must then have `eta_a == 1.0`.
+    pub const fn exterior_medium(&self) -> Option<ExteriorMedium> {
+        self.exterior
+    }
 }
 
 /// Convenience builder whose methods expose typed ports rather than raw ids.
@@ -568,6 +723,7 @@ pub struct OpticalGraphBuilder {
     nodes: Vec<OpticalNode>,
     next_id: u32,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    exterior: Option<ExteriorMedium>,
 }
 
 impl OpticalGraphBuilder {
@@ -577,7 +733,24 @@ impl OpticalGraphBuilder {
             nodes: Vec::new(),
             next_id: 0,
             interface_roughness: BTreeMap::new(),
+            exterior: None,
         }
+    }
+
+    /// Declares the medium outside the authored stack.
+    ///
+    /// This is program metadata, not a node: declaring it changes the program
+    /// hash but not the node topology, so the parameter layout and the shader
+    /// entry signature stay unchanged.
+    pub fn set_exterior_medium(&mut self, exterior: ExteriorMedium) -> Result<(), OpticalError> {
+        exterior.validate()?;
+        self.exterior = Some(exterior);
+        Ok(())
+    }
+
+    /// Returns the declared exterior medium, if any.
+    pub const fn exterior_medium(&self) -> Option<ExteriorMedium> {
+        self.exterior
     }
 
     /// Adds a scalar source.
@@ -802,10 +975,11 @@ impl OpticalGraphBuilder {
         root: SurfaceClosurePort,
         budget: OpticalBudget,
     ) -> Result<OpticalProgram, OpticalError> {
-        OpticalGraph::new_with_interface_roughness(
+        OpticalGraph::new_with_metadata(
             self.nodes,
             root.node,
             self.interface_roughness,
+            self.exterior,
         )?
         .admit(budget)
     }
@@ -934,6 +1108,13 @@ pub enum OpticalError {
     CostOverflow { resource: BudgetResource },
     /// A builder exhausted the node id space.
     NodeIdExhausted,
+    /// The declared exterior medium failed validation.
+    InvalidExteriorMedium {
+        /// Field name.
+        field: &'static str,
+        /// Validation reason.
+        reason: InvalidValueReason,
+    },
     /// A finite resource limit was exceeded.
     BudgetExceeded {
         /// Resource that exceeded its limit.
@@ -1196,6 +1377,7 @@ fn hash_program(
     canonical_index: &BTreeMap<OpticalNodeId, u32>,
     nodes: &[OpticalNode],
     interface_roughness: &BTreeMap<OpticalNodeId, f32>,
+    exterior: Option<ExteriorMedium>,
 ) -> Result<OpticalGraphHash, OpticalError> {
     let mut hash = Fnv64::new();
     hash.write_u16(OPTICAL_IR_VERSION);
@@ -1278,6 +1460,16 @@ fn hash_program(
             }
         }
     }
+    // Trailing program metadata. It is written only when declared so that every
+    // program authored before exterior media existed keeps its original hash.
+    if let Some(exterior) = exterior {
+        hash.write_u8(0xE1);
+        hash.write_f32(exterior.ior);
+        for component in exterior.absorption {
+            hash.write_f32(component);
+        }
+        hash.write_f32(exterior.thickness);
+    }
     Ok(OpticalGraphHash(hash.finish()))
 }
 
@@ -1343,6 +1535,10 @@ fn invalid(node: OpticalNodeId, field: &'static str, reason: InvalidValueReason)
         field,
         reason,
     }
+}
+
+fn exterior_invalid(field: &'static str, reason: InvalidValueReason) -> OpticalError {
+    OpticalError::InvalidExteriorMedium { field, reason }
 }
 
 fn validate_schema(node: OpticalNodeId, schema: ClosureSchemaId) -> Result<(), OpticalError> {
@@ -1497,6 +1693,9 @@ impl fmt::Display for OpticalError {
                 write!(formatter, "optical {:?} cost overflow", resource)
             }
             Self::NodeIdExhausted => formatter.write_str("optical node id space exhausted"),
+            Self::InvalidExteriorMedium { field, reason } => {
+                write!(formatter, "invalid exterior medium {} ({:?})", field, reason)
+            }
             Self::BudgetExceeded {
                 resource,
                 limit,

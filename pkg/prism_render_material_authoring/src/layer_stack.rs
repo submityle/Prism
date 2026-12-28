@@ -57,6 +57,31 @@
 //! written before rough interfaces existed; a missing input defaults to `0`
 //! (a rough-capable interface with default roughness `0`).
 //!
+//! # Exterior medium
+//!
+//! A stack may declare the medium it sits in: the exterior IOR and, optionally,
+//! an absorption/thickness pair for a camera immersed in an absorbing medium.
+//! The declaration is optional (`None` by default), so stacks written before it
+//! existed keep byte-identical XML and an unchanged lowered program hash.
+//!
+//! ```xml
+//! <prism_layer_stack name="stack" version="1" graph="material">
+//!   <input name="exterior_ior" type="float" value="1.33" />
+//!   <input name="exterior_absorption" type="color3" value="0.1, 0.1, 0.1" />
+//!   <input name="exterior_thickness" type="float" value="0.5" />
+//!   ...
+//! </prism_layer_stack>
+//! ```
+//!
+//! `exterior_ior` declares the medium; `exterior_absorption` defaults to zero
+//! and `exterior_thickness` to zero (exactly lossless), and both are rejected
+//! when `exterior_ior` is absent. Lowering forwards the declaration through
+//! [`OpticalGraphBuilder::set_exterior_medium`], so the real-time evaluators
+//! derive the outermost interface ratio from the exterior IOR instead of
+//! assuming `eta_a`, and apply the exterior Beer transmittance to radiance
+//! leaving the stack. A layer whose `interface_eta_a` disagrees with the
+//! exterior IOR is an explicit error, not a silent ratio.
+//!
 //! # Rough interfaces
 //!
 //! Every layer interface lowered by a [`LayerStack`] is rough-capable:
@@ -114,8 +139,8 @@ use prism_render_material::directional_codegen::{
 use prism_render_material::directional_parameters::DirectionalParameterLayout;
 use prism_render_material::response_source::MAX_RESPONSE_BODY_BYTES;
 use prism_render_material::{
-    ClosureSchemaId, OpticalBudget, OpticalError, OpticalGraphBuilder, OpticalNodeId,
-    OpticalCodegenError, OpticalProgram,
+    ClosureSchemaId, ExteriorMedium, OpticalBudget, OpticalCodegenError, OpticalError,
+    OpticalGraphBuilder, OpticalNodeId, OpticalProgram,
 };
 
 use crate::compile_report::{
@@ -535,6 +560,8 @@ pub struct LayerStack {
     graph: String,
     substrate: SurfaceIdentity,
     layers: Vec<LayerSpec>,
+    /// Declared exterior medium; `None` means the legacy implicit vacuum.
+    exterior: Option<ExteriorMedium>,
 }
 
 impl LayerStack {
@@ -553,6 +580,7 @@ impl LayerStack {
             graph,
             substrate,
             layers: Vec::new(),
+            exterior: None,
         };
         stack.validate()?;
         Ok(stack)
@@ -584,6 +612,61 @@ impl LayerStack {
         )?;
         self.substrate = substrate;
         Ok(())
+    }
+
+    /// Declared exterior medium, if the stack sits in an explicit medium.
+    ///
+    /// `None` is the legacy implicit vacuum: no exterior constant is emitted,
+    /// no interface ratio changes and the lowered program hash is unchanged.
+    #[must_use]
+    pub const fn exterior_medium(&self) -> Option<ExteriorMedium> {
+        self.exterior
+    }
+
+    /// Exterior IOR, or `1.0` when the stack declares no exterior medium.
+    #[must_use]
+    pub fn exterior_ior(&self) -> f32 {
+        self.exterior.map_or(1.0, ExteriorMedium::ior)
+    }
+
+    /// Declares a validated exterior medium, replacing any previous one.
+    pub fn set_exterior_medium(
+        &mut self,
+        exterior: ExteriorMedium,
+    ) -> Result<(), LayerStackError> {
+        exterior
+            .validate()
+            .map_err(|error| LayerStackError::InvalidExteriorMedium {
+                reason: error.to_string(),
+            })?;
+        self.exterior = Some(exterior);
+        Ok(())
+    }
+
+    /// Declares the exterior medium from raw authored values.
+    ///
+    /// `absorption` is in linear-sRGB per scene unit and `thickness` is the
+    /// scene-length path the outgoing radiance travels inside the exterior
+    /// medium; `0` is exactly lossless. Every value is validated (finite,
+    /// IOR positive, absorption and thickness non-negative).
+    pub fn set_exterior(
+        &mut self,
+        ior: f32,
+        absorption: [f32; 3],
+        thickness: f32,
+    ) -> Result<(), LayerStackError> {
+        let exterior = ExteriorMedium::new(ior, absorption, thickness).map_err(|error| {
+            LayerStackError::InvalidExteriorMedium {
+                reason: error.to_string(),
+            }
+        })?;
+        self.exterior = Some(exterior);
+        Ok(())
+    }
+
+    /// Removes the exterior declaration, restoring the legacy implicit vacuum.
+    pub fn clear_exterior_medium(&mut self) {
+        self.exterior = None;
     }
 
     /// Layers in application order, topmost first.
@@ -725,7 +808,7 @@ impl LayerStack {
         let mut attributes = BTreeMap::new();
         attributes.insert("version".to_owned(), LAYER_STACK_VERSION.to_string());
         attributes.insert("graph".to_owned(), self.graph.clone());
-        let inputs = vec![
+        let mut inputs = vec![
             typed_input(
                 "substrate_schema",
                 "string",
@@ -737,6 +820,27 @@ impl LayerStack {
                 self.substrate.content_hash().to_string(),
             )?,
         ];
+        if let Some(exterior) = self.exterior {
+            let absorption = exterior.absorption();
+            inputs.push(typed_input(
+                "exterior_ior",
+                "float",
+                exterior.ior().to_string(),
+            )?);
+            inputs.push(typed_input(
+                "exterior_absorption",
+                "color3",
+                format!(
+                    "{}, {}, {}",
+                    absorption[0], absorption[1], absorption[2]
+                ),
+            )?);
+            inputs.push(typed_input(
+                "exterior_thickness",
+                "float",
+                exterior.thickness().to_string(),
+            )?);
+        }
         let mut children = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
             let (eta_a, eta_b) = layer.interface();
@@ -847,6 +951,44 @@ impl LayerStack {
             inputs.take("substrate_content_hash", "string")?,
             "substrate_content_hash",
         )?;
+        // The exterior medium is optional: stacks written before it existed
+        // have none, which is the legacy implicit vacuum. Declaring absorption
+        // or thickness without an IOR is ambiguous, so it is rejected instead
+        // of silently describing vacuum.
+        let exterior = match inputs.take_optional("exterior_ior", "float")? {
+            Some(raw) => {
+                let ior = read_scalar(raw, "exterior_ior")?;
+                let absorption = match inputs.take_optional("exterior_absorption", "color3")? {
+                    Some(raw) => read_color(raw, "exterior_absorption")?,
+                    None => [0.0; 3],
+                };
+                let thickness = match inputs.take_optional("exterior_thickness", "float")? {
+                    Some(raw) => read_scalar(raw, "exterior_thickness")?,
+                    None => 0.0,
+                };
+                Some(ExteriorMedium::new(ior, absorption, thickness).map_err(
+                    |error| LayerStackError::InvalidExteriorMedium {
+                        reason: error.to_string(),
+                    },
+                )?)
+            }
+            None => {
+                if inputs
+                    .take_optional("exterior_absorption", "color3")?
+                    .is_some()
+                    || inputs
+                        .take_optional("exterior_thickness", "float")?
+                        .is_some()
+                {
+                    return Err(LayerStackError::MalformedDocument {
+                        reason: "inputs 'exterior_absorption' and 'exterior_thickness' require \
+                                 'exterior_ior'"
+                            .to_owned(),
+                    });
+                }
+                None
+            }
+        };
         inputs.finish()?;
         let substrate =
             SurfaceIdentity::new(ClosureSchemaId::new(substrate_schema), substrate_hash).map_err(
@@ -944,6 +1086,7 @@ impl LayerStack {
             graph,
             substrate,
             layers,
+            exterior,
         };
         stack.validate()?;
         Ok(stack)
@@ -1007,6 +1150,9 @@ impl LayerStack {
     /// Lowers the stack into the existing optical IR builder.
     fn lower(&self, budget: OpticalBudget) -> Result<LoweredStack, OpticalError> {
         let mut builder = OpticalGraphBuilder::new();
+        if let Some(exterior) = self.exterior {
+            builder.set_exterior_medium(exterior)?;
+        }
         let mut sources = BTreeMap::new();
         let source = |node: String| CompileReportSource {
             document: self.name.clone(),
@@ -1284,6 +1430,9 @@ pub enum LayerStackSourceDiagnosticCode {
     InvalidPayload,
     /// A dependency was missing or another code-generation failure occurred.
     CodegenFailed,
+    /// The outermost layer's `interface_eta_a` disagrees with the declared
+    /// exterior medium, so the real-time ratio cannot be derived from it.
+    ExteriorMediumMismatch,
 }
 
 /// Versioned, structured diagnostic for a preview blocked while compiling the
@@ -1333,6 +1482,9 @@ impl LayerStackSourceDiagnostic {
             OpticalCodegenError::MissingDependency { .. }
             | OpticalCodegenError::ParameterBlendUnavailable { .. } => {
                 (LayerStackSourceDiagnosticCode::CodegenFailed, None)
+            }
+            OpticalCodegenError::ExteriorMediumMismatch { .. } => {
+                (LayerStackSourceDiagnosticCode::ExteriorMediumMismatch, None)
             }
         };
         Self {
@@ -1446,6 +1598,11 @@ pub enum LayerStackError {
         /// Number of stack elements found.
         count: usize,
     },
+    /// The declared exterior medium is outside its physical contract.
+    InvalidExteriorMedium {
+        /// Specific reason, including the rejected quantity.
+        reason: String,
+    },
     /// MaterialX parsing or validation failed.
     InvalidXml(AuthoringError),
 }
@@ -1487,6 +1644,9 @@ impl fmt::Display for LayerStackError {
                     formatter,
                     "document contains {count} layer stacks; expected one"
                 )
+            }
+            Self::InvalidExteriorMedium { reason } => {
+                write!(formatter, "invalid exterior medium: {reason}")
             }
             Self::InvalidXml(error) => write!(formatter, "invalid MaterialX document: {error}"),
         }

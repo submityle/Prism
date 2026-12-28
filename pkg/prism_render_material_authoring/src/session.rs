@@ -4,8 +4,8 @@ use std::fmt;
 
 use crate::{
     export_materialx, parse_materialx, validate_document, AuthoringError, Connection, Document,
-    Input, LayerParameter, LayerParameterValue, LayerSpec, LayerStack, LayerStackError,
-    SurfaceIdentity, TypedValue,
+    ExteriorMedium, Input, LayerParameter, LayerParameterValue, LayerSpec, LayerStack,
+    LayerStackError, SurfaceIdentity, TypedValue,
 };
 
 /// One validated layer-stack mutation an editor can apply to an authored document.
@@ -46,6 +46,14 @@ pub enum LayerStackEdit {
         from: usize,
         /// Destination top-to-bottom layer index.
         to: usize,
+    },
+    /// Declare, replace or clear the exterior medium of the whole stack.
+    ///
+    /// `None` restores the legacy implicit vacuum (no exterior constant, no
+    /// interface-ratio change, unchanged lowered program hash).
+    SetExteriorMedium {
+        /// Validated exterior medium, or `None` to clear the declaration.
+        exterior: Option<ExteriorMedium>,
     },
     /// Set one validated parameter on a layer.
     SetParameter {
@@ -445,6 +453,10 @@ fn apply_layer_stack_edit(
         }
         LayerStackEdit::SwapLayers { first, second } => stack.swap_layers(first, second)?,
         LayerStackEdit::MoveLayer { from, to } => stack.move_layer(from, to)?,
+        LayerStackEdit::SetExteriorMedium { exterior } => match exterior {
+            Some(exterior) => stack.set_exterior_medium(exterior)?,
+            None => stack.clear_exterior_medium(),
+        },
         LayerStackEdit::SetParameter {
             layer,
             parameter,

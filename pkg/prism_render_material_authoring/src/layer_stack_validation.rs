@@ -30,7 +30,8 @@ use crate::compile_report::{
     CompileBudgetStatus, CompileDecision, CompileReportDiagnostic, CompileReportProfile,
 };
 use crate::{
-    LayerParameter, LayerParameterValue, LayerStack, LayerStackPreview, LayerStackSourceDiagnostic,
+    ExteriorMedium, LayerParameter, LayerParameterValue, LayerStack, LayerStackPreview,
+    LayerStackSourceDiagnostic,
 };
 
 /// Version of the structured validation report.
@@ -189,6 +190,11 @@ impl TirValidationConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerStackValidationOptions {
     /// Index of refraction of the medium above the stack.
+    ///
+    /// This is the fallback for stacks that do not declare an exterior medium.
+    /// When [`LayerStack::exterior_medium`] is `Some`, the authored exterior
+    /// IOR replaces this value for the reference path, the IOR-chain check, the
+    /// delta-reflection probe and the reported `exterior_ior`.
     pub exterior_ior: f32,
     /// Reflective substrate used by the independent reference path.
     pub reference_substrate: Bsdf,
@@ -687,6 +693,15 @@ pub fn validate_layer_stack(
     provider: Option<&dyn LayeredSurfaceProvider>,
     options: &LayerStackValidationOptions,
 ) -> Result<LayerStackValidationReport, LayerStackValidationError> {
+    // The authored exterior medium is data, not an option: a stack that
+    // declares one is validated against it. `LayerStackValidationOptions::
+    // exterior_ior` stays the fallback for stacks written before exterior
+    // media existed (and for stacks that never declare one).
+    let mut effective_options = options.clone();
+    if let Some(exterior) = stack.exterior_medium() {
+        effective_options.exterior_ior = exterior.ior();
+    }
+    let options = &effective_options;
     validate_options(options)?;
     let deadline = options
         .time_budget
@@ -926,6 +941,8 @@ pub fn validate_layer_stack(
 
     let ior_check = check_ior_chain(stack, options);
     checks.push(ior_check);
+
+    checks.push(check_exterior_medium(stack, options));
 
     let directional_required = decision != CompileDecision::Rejected;
     let provider_available = provider.is_some();
@@ -1552,6 +1569,89 @@ fn check_ior_chain(
         "count",
     ));
     check.details = details;
+    check
+}
+
+/// Reports the declared exterior medium and what the reference path can model.
+///
+/// The reference layered path models an exterior index of refraction but not
+/// exterior absorption, so directional comparisons keep describing the
+/// authored stack interior. The check records the authored path length and the
+/// resulting Beer transmittance anyway: those are exactly what the realtime
+/// side additionally applies, and a reader of the report has to see them.
+fn check_exterior_medium(
+    stack: &LayerStack,
+    options: &LayerStackValidationOptions,
+) -> LayerStackValidationCheck {
+    let exterior = stack.exterior_medium();
+    let declared_ior = exterior.map_or(options.exterior_ior, ExteriorMedium::ior);
+    let summary = match exterior {
+        None => "the stack declares no exterior medium; the legacy implicit vacuum \
+                 contract applies"
+            .to_owned(),
+        Some(exterior) if exterior.has_absorption() => format!(
+            "camera-side exterior medium ior {:.6} absorbs over the authored path \
+             length {}; the reference path models the IOR only",
+            exterior.ior(),
+            exterior.thickness()
+        ),
+        Some(exterior) => format!(
+            "camera-side exterior medium ior {:.6} without absorption",
+            exterior.ior()
+        ),
+    };
+    let mut check = make_check(
+        "exterior_medium",
+        LayerStackCheckStatus::Pass,
+        false,
+        summary,
+    );
+    check.measurements.push(measurement(
+        "exterior_ior",
+        declared_ior as f64,
+        None,
+        "dimensionless",
+    ));
+    let absorption = exterior.map_or([0.0; 3], ExteriorMedium::absorption);
+    for (channel, name) in [
+        "exterior_absorption_r",
+        "exterior_absorption_g",
+        "exterior_absorption_b",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check.measurements.push(measurement(
+            name,
+            absorption[channel] as f64,
+            None,
+            "1/length",
+        ));
+    }
+    check.measurements.push(measurement(
+        "exterior_thickness",
+        exterior.map_or(0.0, ExteriorMedium::thickness) as f64,
+        None,
+        "length",
+    ));
+    let transmittance = exterior.map_or([1.0; 3], ExteriorMedium::beer_transmittance);
+    let minimum = transmittance
+        .into_iter()
+        .fold(1.0f32, |minimum, channel| minimum.min(channel));
+    check.measurements.push(measurement(
+        "exterior_transmittance_min",
+        minimum as f64,
+        Some(1.0),
+        "ratio",
+    ));
+    if matches!(exterior, Some(exterior) if exterior.has_absorption()) {
+        check.details.push(
+            "the reference layered path cannot model exterior absorption: directional and \
+             energy measurements compare the authored stack interior, while the realtime \
+             evaluator and the generated shader additionally apply the exterior Beer term"
+                .to_owned(),
+        );
+    }
     check
 }
 
@@ -2673,7 +2773,12 @@ fn white_furnace_applicable(stack: &LayerStack, options: &LayerStackValidationOp
         let (absorption, thickness) = layer.medium();
         thickness <= 1e-6 || absorption.iter().all(|channel| *channel <= 1e-6)
     });
-    white_lambert && lossless
+    // An absorbing exterior medium intentionally removes energy outside the
+    // stack, so the scenario stops being a lossless white furnace.
+    let exterior_lossless = stack
+        .exterior_medium()
+        .is_none_or(|exterior| !exterior.has_absorption());
+    white_lambert && lossless && exterior_lossless
 }
 
 fn beer_applicable(stack: &LayerStack) -> bool {
