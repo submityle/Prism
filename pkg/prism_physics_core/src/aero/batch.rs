@@ -255,10 +255,17 @@ pub fn step_aero_batch<S: AeroFlowBatch + ?Sized>(
             continue;
         };
         let first = probes.len();
+        // Probe geometry comes from the same sanitized snapshot the shared
+        // evaluator re-derives it from (`compute_substep_wrench_with` calls
+        // `sanitized_state` and then `surface_point`): `sanitize::rotation`
+        // re-normalizes the orientation quaternion, so probing the raw state
+        // would displace panel points by a few ULP and change the sampled wind
+        // wherever the flow is discontinuous (value-noise lattice, jet edges).
+        let probe_state = super::apply::sanitized_state(state);
         for surface in &world.aero_bodies[index].config.surfaces {
-            probes.push(surface_point(&state, surface));
+            probes.push(surface_point(&probe_state, surface));
         }
-        probes.push(state.position);
+        probes.push(probe_state.position);
         let gravity = world
             .bodies
             .gravity_override(body)
