@@ -2,8 +2,8 @@
 //!
 //! This module advances free rigid bodies — three translational and three
 //! rotational degrees of freedom each — under per-body external forces and
-//! torques. It is the dynamics base layer the later contact and joint solvers
-//! build on; on its own it integrates motion and nothing else.
+//! torques. It also exposes separate contact and joint solvers; the free-body
+//! integrator itself integrates motion and does not implicitly run them.
 //!
 //! # Layout
 //!
@@ -27,8 +27,10 @@
 //! gyroscopic treatment (robust for gameplay spin rates). The optional
 //! implicit-gyroscopic variant in [`gyroscopic`], selected through
 //! [`cpu_integrate_gyro`], stays stable in the intermediate-axis
-//! (Dzhanibekov) regime where the explicit form can gain energy; the
-//! contact/joint solvers that consume this integrator are later slices.
+//! (Dzhanibekov) regime where the explicit form can gain energy. Contact
+//! response is available through [`cpu_solve_contacts`] and
+//! [`cpu_solve_contacts_tgs`], while the [`joint`] module provides the joint
+//! steppers; callers choose and order these stages explicitly.
 //!
 //! Provenance: Euler's rigid-body equations with explicit gyroscopic coupling
 //! and the quaternion kinematic equation (Baraff & Witkin). No Unreal Engine

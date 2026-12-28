@@ -60,12 +60,10 @@
 //!
 //! When the capsule axis pierces the triangle the true overlap of the swept
 //! volume can exceed `rc`, but this slice reports a single-point manifold with
-//! `depth = rc` along the face normal. This is a deliberate, documented
-//! simplification (a conservative one-point push-out), not a stub: a solver
-//! applying it still separates the bodies, and the deep-penetration manifold a
-//! trimesh collider ultimately needs is produced by the aggregating manifold
-//! stage, not this per-triangle primitive. The arithmetic that *is* reported is
-//! exact and identical on both paths.
+//! `depth = rc` along the face normal. This conservative one-point push-out
+//! still separates the bodies; the aggregating manifold stage combines the
+//! per-triangle results needed by a trimesh collider. The reported arithmetic
+//! is exact and identical on both paths.
 //!
 //! # Normal convention
 //!

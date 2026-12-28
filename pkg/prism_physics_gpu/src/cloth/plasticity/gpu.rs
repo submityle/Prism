@@ -161,7 +161,8 @@ impl GpuClothPlasticity {
 
         // Positions upload as padded `vec4`; an empty position array is legal
         // (every edge then reads out of range and keeps its rest length), but a
-        // zero-length storage buffer is invalid, so feed a one-element dummy.
+        // zero-length storage buffer is invalid, so bind one zeroed padding
+        // element that the bounds checks never read as a valid particle.
         let packed: Vec<[f32; 4]> = positions.iter().map(|p| [p.x, p.y, p.z, 0.0]).collect();
         let packed = if packed.is_empty() {
             Vec::from([[0.0f32; 4]])

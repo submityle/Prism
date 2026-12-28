@@ -7,7 +7,7 @@
 //! host colours the joint graph, reorders both the joints and their matching
 //! drive sets into the same colour order, packs each joint and its six drives
 //! into one device element, uploads the bodies and that combined joint array,
-//! then runs the shared [`JointGpuCore`] dispatch skeleton — `snapshot` /
+//! then runs the shared [`JointGpuCore`] dispatch sequence — `snapshot` /
 //! `predict` / `reset_lambda` / (`position_iterations` × colour-ordered
 //! `solve`) / `recover` per substep — and reads the updated transforms and
 //! velocities back into the caller's state.

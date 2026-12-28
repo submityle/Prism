@@ -69,8 +69,8 @@
 //! Emitting a slot per candidate (rather than compacting on the fly) keeps the
 //! contact index aligned with the input index, which the parity tests rely on
 //! and which lets a downstream [`crate::scan`] compaction stream the survivors
-//! without a second pass. It is a deliberate design choice, not a stub: the
-//! `None` / invalid slots carry a real "no penetration" decision.
+//! without a second pass. The `None` / invalid slots carry the definitive
+//! "no penetration" result for their aligned candidate.
 //!
 //! Provenance: textbook collision-manifold construction; no Unreal Engine source
 //! or derived code.

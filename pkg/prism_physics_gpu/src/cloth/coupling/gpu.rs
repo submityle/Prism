@@ -198,12 +198,12 @@ impl GpuClothCoupling {
 
             // The convex-hull arm reads its face planes from a storage pool;
             // this dispatch handles exactly one body, so the planes live at
-            // offset 0 (an empty 1-element dummy keeps the binding legal for
-            // the analytic primitives, which never index it).
+            // offset 0. Analytic primitives never index the pool, but still
+            // require one padding element to keep the storage binding legal.
             let convex_planes = pack_convex_planes(&[collider]);
-            let convex_dummy = [GpuConvexPlane::zeroed()];
+            let convex_binding_padding = [GpuConvexPlane::zeroed()];
             let convex_slice: &[GpuConvexPlane] = if convex_planes.is_empty() {
-                &convex_dummy
+                &convex_binding_padding
             } else {
                 &convex_planes
             };

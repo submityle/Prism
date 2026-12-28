@@ -1,12 +1,12 @@
 //! Shared real-device `wgpu` compute core for the `XPBD` joint steppers.
 //!
 //! Every joint `GPU` twin (`GpuSphericalJointSolver`, `GpuRevoluteJointSolver`,
-//! ...) runs the identical dispatch skeleton — `snapshot` / `predict` /
+//! ...) runs the identical dispatch sequence — `snapshot` / `predict` /
 //! `reset_lambda` / (`position_iterations` × colour-ordered `solve`) /
 //! `recover` per substep — over the identical eleven-binding group-0 layout and
 //! the one-binding per-batch group-1 layout. Only the shader source, the packed
 //! joint element, and the Lagrange-multiplier count differ between joint types.
-//! [`JointGpuCore`] owns that shared skeleton so each joint solver is a thin
+//! [`JointGpuCore`] owns that shared sequence so each joint solver is a thin
 //! wrapper that compiles its own shader, packs its own joints, and calls
 //! [`JointGpuCore::run`].
 //!

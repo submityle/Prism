@@ -103,8 +103,8 @@ use super::math::{
     world_inv_inertia_apply, EPSILON,
 };
 use super::stepper::{predict, recover_velocities, snapshot};
-use prism_math::ops;
 use glam::{Quat, Vec3};
+use prism_math::ops;
 
 /// Advances `state` by `dt` under the configurable `D6` joints in `joints`, each
 /// actuated by the matching drive set in `drives`.

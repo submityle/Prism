@@ -388,8 +388,8 @@ fn solve_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_math::ops;
     use glam::{Quat, Vec3};
+    use prism_math::ops;
 
     /// A static rod at the origin (body `0`) along `+Y` and a dynamic sleeve
     /// (body `1`) coincident with it, free to slide and spin along `+Y`. Body

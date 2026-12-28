@@ -282,8 +282,8 @@ fn solve_point_on_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_math::ops;
     use glam::{Quat, Vec3};
+    use prism_math::ops;
 
     /// Perpendicular distance from a joint's two world-space anchors to their
     /// shared axis line — zero when the point-on-line weld is satisfied.

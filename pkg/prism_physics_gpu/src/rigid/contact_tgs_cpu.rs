@@ -63,8 +63,10 @@
 //! or torques, and it omits the explicit gyroscopic coupling that
 //! [`cpu_integrate`](super::cpu_integrate) carries, because within a contact
 //! substep the free-flight gyroscopic term is negligible next to the contact
-//! response (this matches `Box2D`'s and Chaos's contact substep). Joints,
-//! continuous collision, and an external-force path are later slices.
+//! response (this matches `Box2D`'s and Chaos's contact substep). This API's
+//! inputs intentionally cover gravity and contacts only. Callers schedule the
+//! crate's joint solvers, continuous-collision queries, and any external-force
+//! integration as separate stages when those effects are required.
 //!
 //! Provenance: the soft-constraint contact of Catto ("Soft Constraints", GDC
 //! 2011) and the substepping solver loop it feeds (`Box2D` TGS Soft), over the

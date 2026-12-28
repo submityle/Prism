@@ -49,10 +49,10 @@
 //!
 //! # Scope
 //!
-//! The joint frees the slide and the spin but imposes no travel limit on either;
-//! a one-sided along-axis stop (as the [`PrismaticLimitJoint`](super::PrismaticLimitJoint)
-//! adds to the slider) and a spin limit or drive are genuine extensions rather
-//! than reparametrisations and are left as future work.
+//! This base type deliberately leaves slide and spin free. Use
+//! [`CylindricalLimitJoint`](super::CylindricalLimitJoint) to bound translation
+//! along the axis and [`CylindricalDriveJoint`](super::CylindricalDriveJoint) to
+//! drive it. Spin limits and spin drives are outside this type's constraint set.
 //!
 //! Provenance: the axis-alignment (orthogonality) angular constraint shared with
 //! the revolute hinge and the perpendicular point-on-line positional constraint

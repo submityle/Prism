@@ -173,11 +173,12 @@ impl GpuClothBodyCollision {
 
         let scene = pack_body_scene(colliders);
         let colliders_packed = scene.records;
-        // A zero-length storage buffer is invalid; feed a one-element dummy
-        // when no convex hull contributed any face planes.
-        let convex_dummy = [GpuConvexPlane::zeroed()];
+        // A zero-length storage buffer is invalid; bind one padding element
+        // when no convex hull contributed face planes. Analytic collider
+        // records never index the convex-plane pool.
+        let convex_binding_padding = [GpuConvexPlane::zeroed()];
         let convex_planes: &[GpuConvexPlane] = if scene.planes.is_empty() {
-            &convex_dummy
+            &convex_binding_padding
         } else {
             &scene.planes
         };
@@ -193,9 +194,9 @@ impl GpuClothBodyCollision {
             mu: mu_clamped,
         };
 
-        // `backstops` is unused by `body_pass` but the binding must be live; a
-        // zero-length storage buffer is invalid, so feed a one-element dummy.
-        let backstops_dummy = [GpuBackstop::zeroed()];
+        // `backstops` is unused by `body_pass`, but the binding must be non-empty.
+        // `backstop_count == 0` guarantees this padding element is not read.
+        let backstop_binding_padding = [GpuBackstop::zeroed()];
         self.dispatch(
             ctx,
             &self.body_pass,
@@ -203,7 +204,7 @@ impl GpuClothBodyCollision {
             inverse_masses,
             &prev_packed,
             &colliders_packed,
-            &backstops_dummy,
+            &backstop_binding_padding,
             convex_planes,
             &params,
         )
@@ -237,20 +238,20 @@ impl GpuClothBodyCollision {
             mu: 0.0,
         };
 
-        // `prev` and `colliders` are unused by `backstop_pass`; bind one-element
-        // dummies so neither storage buffer is zero-length.
-        let prev_dummy = [[0.0f32; 4]];
-        let colliders_dummy = [GpuBodyCollider::zeroed()];
-        let convex_dummy = [GpuConvexPlane::zeroed()];
+        // `prev`, `colliders`, and convex planes are unused by `backstop_pass`;
+        // bind one padding element for each so no storage buffer is zero-length.
+        let prev_binding_padding = [[0.0f32; 4]];
+        let collider_binding_padding = [GpuBodyCollider::zeroed()];
+        let convex_binding_padding = [GpuConvexPlane::zeroed()];
         self.dispatch(
             ctx,
             &self.backstop_pass,
             positions,
             inverse_masses,
-            &prev_dummy,
-            &colliders_dummy,
+            &prev_binding_padding,
+            &collider_binding_padding,
             &backstops_packed,
-            &convex_dummy,
+            &convex_binding_padding,
             &params,
         )
     }

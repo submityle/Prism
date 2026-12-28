@@ -82,8 +82,8 @@ use super::config::JointSolverConfig;
 use super::math::{apply_rotation_delta, rotate, world_inv_inertia_apply, EPSILON};
 use super::stepper::{predict, recover_velocities, snapshot};
 use super::swing_twist::SwingTwistJoint;
-use prism_math::ops;
 use glam::{Quat, Vec3};
+use prism_math::ops;
 
 /// Advances `state` by `dt` under the swing-twist joints in `joints`.
 ///

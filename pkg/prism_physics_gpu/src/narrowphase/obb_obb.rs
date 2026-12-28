@@ -59,13 +59,11 @@
 //!
 //! This slice reports one representative contact per `(box, box)` couple: the
 //! mid-overlap point between box `a`'s support vertex along `+normal` and box
-//! `b`'s support vertex along `-normal`. That is a deliberate, honest design
-//! choice, not a stub — the point lies on the mid-overlap plane the solver
-//! pushes against, and for a vertex-face or edge-edge contact it lands on the
-//! penetrating feature. A full multi-point manifold (a resting face flush
-//! against another face produces up to four clipped contact points) is a
-//! separate follow-up slice; nothing here fakes or truncates a multi-point
-//! result.
+//! `b`'s support vertex along `-normal`. The point lies on the mid-overlap plane
+//! the solver pushes against, and for a vertex-face or edge-edge contact it
+//! lands on the penetrating feature. This per-pair API intentionally returns
+//! one representative point; the OBB-OBB manifold API performs clipped
+//! multi-point construction for face contacts.
 //!
 //! # Per-operation agreement
 //!

@@ -268,7 +268,7 @@ impl GpuContactWarmSolver {
         let vel_pre = vec![[0.0f32; 4]; state.len()];
         let gpu_contacts: Vec<GpuContactConstraint> = ordered.iter().map(|c| c.to_gpu()).collect();
         // A zero-length storage binding is invalid, so a contact-free frame
-        // uploads one dummy element the shader's bounds guard never dispatches.
+        // uploads one padding element. The zero dispatch count prevents reads.
         let contact_upload = if gpu_contacts.is_empty() {
             vec![GpuContactConstraint::zeroed()]
         } else {

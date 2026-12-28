@@ -27,7 +27,7 @@
 //! * [`stepper`] — the shared per-substep body phases (`snapshot`, `predict`,
 //!   `recover_velocities`) every joint `CPU` golden runs around its projection.
 //! * [`gpu_core`] — the shared [`JointGpuCore`](gpu_core::JointGpuCore) `wgpu`
-//!   dispatch skeleton every joint `GPU` twin runs its shader through.
+//!   dispatch pipeline every joint `GPU` twin runs its shader through.
 //! * [`spherical_cpu`] — the authoritative [`cpu_solve_joints_spherical`] golden
 //!   stepper.
 //! * [`spherical_gpu`] — the device-side [`GpuSphericalJointSolver`] that

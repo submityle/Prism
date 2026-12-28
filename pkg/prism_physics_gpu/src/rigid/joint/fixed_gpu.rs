@@ -5,7 +5,7 @@
 //! [`cpu_solve_joints_fixed`](super::cpu_solve_joints_fixed). Like its `CPU`
 //! golden it is a *full stepper*: it owns the frame's integration. The host
 //! colours the joint graph, uploads the bodies and the colour-reordered joints,
-//! then runs the shared [`JointGpuCore`] dispatch skeleton — `snapshot` /
+//! then runs the shared [`JointGpuCore`] dispatch sequence — `snapshot` /
 //! `predict` / `reset_lambda` / (`position_iterations` × colour-ordered `solve`)
 //! / `recover` per substep — and reads the updated transforms and velocities
 //! back into the caller's state.

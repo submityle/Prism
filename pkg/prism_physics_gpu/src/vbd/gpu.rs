@@ -208,8 +208,8 @@ impl GpuVbd {
         let targets_buf = buffer::storage_rw_zeroed(device, "prism_vbd_targets", out_bytes);
 
         let inv_mass_buf = buffer::storage_read(device, "prism_vbd_invmass", &prep.inverse_masses);
-        // Empty read-only storage slices are illegal; pad to one dummy element
-        // the kernel's CSR offsets guarantee it never reads.
+        // Empty read-only storage slices are illegal; pad to one binding element.
+        // The kernel's CSR offsets guarantee the padding is never read.
         let springs_pod = pad_springs(&prep.springs);
         let springs_buf = buffer::storage_read(device, "prism_vbd_springs", &springs_pod);
         let voff_buf = buffer::storage_read(device, "prism_vbd_vert_off", &prep.vert_offsets);
@@ -328,9 +328,9 @@ impl GpuVbd {
     }
 }
 
-/// Returns `springs` as-is, or a single zeroed dummy when empty, so the
-/// read-only storage buffer is never zero-length (which `wgpu` rejects). The
-/// kernel's CSR offsets guarantee a dummy is never indexed.
+/// Returns `springs` as-is, or a single zeroed binding-padding element when
+/// empty, so the read-only storage buffer is never zero-length (which `wgpu`
+/// rejects). The kernel's CSR offsets guarantee the padding is never indexed.
 fn pad_springs(springs: &[prep::GpuSpring]) -> Vec<prep::GpuSpring> {
     if springs.is_empty() {
         alloc::vec![prep::GpuSpring {

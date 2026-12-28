@@ -59,9 +59,9 @@
 //! reason real drive-trains use a double Cardan or a constant-velocity joint).
 //! That velocity ratio is an emergent property of the kinematics the two bodies
 //! settle into, not a separate constraint, so nothing here fakes a
-//! constant-velocity coupling. A gear-ratio coupling between the two shafts'
-//! spins is a genuine extension rather than a reparametrisation and is left as
-//! future work.
+//! constant-velocity coupling. When a fixed angular ratio is required, model it
+//! explicitly with a [`GearJoint`](super::GearJoint) rather than changing the
+//! universal joint's perpendicularity constraint.
 //!
 //! Provenance: the point-to-point (ball-socket) constraint and the
 //! perpendicularity (orthogonality) constraint over two body-fixed axes with

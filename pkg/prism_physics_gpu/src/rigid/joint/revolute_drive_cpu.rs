@@ -93,8 +93,8 @@ use super::math::{
 };
 use super::revolute_drive::RevoluteDriveJoint;
 use super::stepper::{predict, recover_velocities, snapshot};
-use prism_math::ops;
 use glam::{Quat, Vec3};
+use prism_math::ops;
 
 /// Advances `state` by `dt` under the revolute drive joints in `joints`.
 ///

@@ -38,12 +38,10 @@
 //!
 //! This slice reports one contact — the single deepest vertex — per
 //! `(box, plane)` couple, matching the one-`Contact`-per-pair architecture the
-//! sphere-halfspace slice already establishes. That is a deliberate, honest
-//! design choice, not a stub: the deepest penetrating vertex is the exact
-//! worst-case point a position solver needs to resolve first. A full multi-point
-//! manifold (a resting face flush against the plane produces up to four contact
-//! points) is a separate follow-up slice; nothing here fakes or truncates a
-//! multi-point result.
+//! sphere-halfspace slice already establishes. The deepest penetrating vertex
+//! is the exact worst-case point a position solver needs to resolve first. The
+//! separate OBB-halfspace manifold API reports the up-to-four points needed for
+//! a resting face flush against the plane.
 //!
 //! # Per-operation agreement
 //!

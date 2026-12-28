@@ -39,9 +39,9 @@
 //
 // Single-point manifold: this slice reports the mid-overlap point between the
 // box's support vertex driven deepest into the triangle (along -normal) and the
-// closest point on the solid triangle to that corner. It is a deliberate, honest
-// simplification, not a stub; a full multi-point clipped manifold is a separate
-// follow-up slice.
+// closest point on the solid triangle to that corner. This per-pair kernel
+// intentionally reports one representative point; the manifold path handles
+// multi-point aggregation.
 //
 // The arithmetic is bit-for-bit with the twin: the same thirteen axes in the
 // same order, the same CROSS_EPS2 normalise guard, the same projection sums, the

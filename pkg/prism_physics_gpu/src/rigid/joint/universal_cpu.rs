@@ -67,8 +67,8 @@ use super::config::JointSolverConfig;
 use super::math::{apply_rotation_delta, rotate, world_inv_inertia_apply, EPSILON};
 use super::stepper::{predict, recover_velocities, snapshot};
 use super::universal::UniversalJoint;
-use prism_math::ops;
 use glam::Vec3;
+use prism_math::ops;
 use std::f32::consts::FRAC_PI_2;
 
 /// Advances `state` by `dt` under the universal joints in `joints`.

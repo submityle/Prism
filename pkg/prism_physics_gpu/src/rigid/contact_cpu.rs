@@ -57,10 +57,14 @@
 //! temporal-Gauss-Seidel (`TGS`) solver on. It is not itself `TGS`: it does not
 //! re-linearise the contact as the bodies move within the frame (the bodies are
 //! not integrated here), and it leaves a small Baumgarte-driven energy leak that
-//! `TGS` and split-impulse schemes remove. Those, plus joints and continuous
-//! collision, are later slices. What is complete here is a genuine 6-DOF contact
-//! response: linear and angular, friction and restitution, warm-started and
-//! parallel-coloured, with a device twin verified on real hardware.
+//! `TGS` and split-impulse schemes remove. Callers that need a full TGS step use
+//! [`cpu_solve_contacts_tgs`](super::cpu_solve_contacts_tgs); joint constraints
+//! are solved separately by the [`joint`](super::joint) module. Continuous
+//! collision queries likewise remain a separate collision-detection stage, not
+//! an implicit part of this velocity-only API. This solver provides genuine
+//! 6-DOF contact response: linear and angular, friction and restitution,
+//! warm-started and parallel-coloured, with a device twin verified on real
+//! hardware.
 //!
 //! Provenance: the sequential-impulse rigid contact of Catto ("Iterative
 //! Dynamics with Temporal Coherence", 2005; `Box2D`), the Baumgarte position bias,

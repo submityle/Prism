@@ -195,11 +195,12 @@ impl GpuClothCcd {
         let packed_vel: Vec<[f32; 4]> = velocities.iter().map(|v| [v.x, v.y, v.z, 0.0]).collect();
         let scene = pack_body_scene(colliders);
         let packed_colliders = scene.records;
-        // A zero-length storage buffer is invalid; feed a one-element dummy
-        // when no convex hull contributed any face planes.
-        let convex_dummy = [GpuConvexPlane::zeroed()];
+        // A zero-length storage buffer is invalid; bind one padding element
+        // when no convex hull contributed face planes. Analytic collider
+        // records never index the convex-plane pool.
+        let convex_binding_padding = [GpuConvexPlane::zeroed()];
         let convex_slice: &[GpuConvexPlane] = if scene.planes.is_empty() {
-            &convex_dummy
+            &convex_binding_padding
         } else {
             &scene.planes
         };

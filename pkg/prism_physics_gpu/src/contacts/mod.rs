@@ -22,8 +22,9 @@
 //! solver in [`crate::xpbd`]: it reuses the proven [`Colouring`](crate::xpbd::Colouring)
 //! partitioner (through the shared [`ColouredEdge`](crate::xpbd::ColouredEdge)
 //! trait) and mirrors its substep structure, but keeps its own kernel so the
-//! already-verified distance solver stays untouched. Co-solving both constraint
-//! families in a single interleaved sweep is deliberately left to a later stage.
+//! already-verified distance solver stays untouched. The two solver families
+//! therefore run as independent sweeps; callers that need both compose them
+//! explicitly in their frame schedule.
 //!
 //! # Correctness model
 //!

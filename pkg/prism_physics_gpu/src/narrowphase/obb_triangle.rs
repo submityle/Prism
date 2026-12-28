@@ -90,12 +90,11 @@
 //! This slice reports one representative contact per `(box, triangle)` couple:
 //! the mid-overlap point between the box's support vertex along `-normal` (the
 //! box corner driven deepest into the triangle) and the closest point on the
-//! solid triangle to that corner. That is a deliberate, honest design choice,
-//! not a stub — the point lies on the mid-overlap region the solver pushes
-//! against, and for a vertex, edge, or face contact it lands on the penetrating
-//! feature. A full multi-point clipped manifold (a box face resting flush on the
-//! triangle produces several clipped contact points) is a separate follow-up
-//! slice; nothing here fakes or truncates a multi-point result.
+//! solid triangle to that corner. The point lies on the mid-overlap region the
+//! solver pushes against, and for a vertex, edge, or face contact it lands on
+//! the penetrating feature. This per-pair API intentionally returns one
+//! representative point; multi-point aggregation is handled by the dedicated
+//! manifold path.
 //!
 //! # Per-operation agreement
 //!

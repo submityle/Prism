@@ -65,12 +65,10 @@
 //! # Scope
 //!
 //! The swing cone here is *circular* (a single [`swing_limit`](
-//! SwingTwistJoint::swing_limit) half-angle). An *elliptical* cone — distinct
-//! swing limits about the two axes perpendicular to the twist axis, as some
-//! shoulder and hip models use — is a genuine extension of the constraint rather
-//! than a reparametrisation of it, and is intentionally left as future work
-//! rather than faked here. The twist limit is already a general asymmetric range
-//! `[twist_min, twist_max]`.
+//! SwingTwistJoint::swing_limit) half-angle). Use
+//! [`EllipticalConeTwistJoint`](super::EllipticalConeTwistJoint) when the two
+//! axes perpendicular to the twist axis need distinct swing limits. The twist
+//! limit here is already a general asymmetric range `[twist_min, twist_max]`.
 //!
 //! Provenance: the point-to-point (ball-socket) constraint, the signed angular
 //! limit shared with the hinge limit, and the cone-swing limit with their

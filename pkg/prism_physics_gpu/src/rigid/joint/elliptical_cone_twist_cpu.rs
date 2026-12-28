@@ -100,8 +100,8 @@ use super::config::JointSolverConfig;
 use super::elliptical_cone_twist::EllipticalConeTwistJoint;
 use super::math::{apply_rotation_delta, rotate, world_inv_inertia_apply, EPSILON};
 use super::stepper::{predict, recover_velocities, snapshot};
-use prism_math::ops;
 use glam::{Quat, Vec3};
+use prism_math::ops;
 
 /// Advances `state` by `dt` under the elliptical cone-twist joints in `joints`.
 ///

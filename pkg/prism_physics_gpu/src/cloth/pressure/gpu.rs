@@ -224,12 +224,12 @@ impl GpuClothPressure {
         // gradient scatter into a race-free per-vertex gather.
         let adjacency = build_vertex_triangle_adjacency(triangles, positions.len());
 
-        // A zero-length storage buffer is invalid; feed a one-element dummy when
+        // A zero-length storage buffer is invalid; bind one padding element when
         // every corner was dropped (e.g. all triangles out of range) or the
         // inverse-mass array is empty (every vertex pinned via `weight_of`).
-        let dummy = [0u32; 1];
+        let corner_binding_padding = [0u32; 1];
         let corners_src: &[u32] = if adjacency.corners.is_empty() {
-            &dummy
+            &corner_binding_padding
         } else {
             &adjacency.corners
         };

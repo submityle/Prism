@@ -65,10 +65,10 @@
 //!
 //! # Scope
 //!
-//! The joint bounds the slide but leaves the spin about the axis completely free;
-//! a spin limit or spin drive is a genuine extension rather than a
-//! reparametrisation and is left as future work, as is a soft spring-back inside
-//! the travel range.
+//! This type bounds slide and leaves spin completely free. It is a one-sided
+//! stop outside the travel range, not a spring that pulls toward an interior
+//! target; spin limits, spin drives, and interior spring-back are outside this
+//! type's constraint set.
 //!
 //! Provenance: the axis-alignment (orthogonality) angular constraint shared with
 //! the revolute hinge, the perpendicular point-on-line positional constraint

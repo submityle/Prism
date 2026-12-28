@@ -259,7 +259,7 @@ impl GpuXpbdWarmSolver {
         let prev = vec![[0.0f32; 4]; state.len()];
         let gpu_constraints: Vec<GpuConstraint> = ordered.iter().map(|c| c.to_gpu()).collect();
         // A zero-length storage binding is invalid, so a constraint-free frame
-        // uploads one dummy element the shader's bounds guard never dispatches.
+        // uploads one padding element. The zero dispatch count prevents reads.
         let constraint_upload = if gpu_constraints.is_empty() {
             vec![GpuConstraint::zeroed()]
         } else {

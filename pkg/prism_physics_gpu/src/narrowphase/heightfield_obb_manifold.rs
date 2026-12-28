@@ -35,10 +35,9 @@
 //!    the shared [`reduce_to_four`](super::manifold) routine and packed into one
 //!    [`ContactManifold`].
 //!
-//! This is the correct upgrade of the single-point sphere path and the capsule
-//! path beside it, not a stub: on a flat span it yields a stable four-corner
-//! manifold, and on a ridge where the triangle normals diverge it collapses
-//! honestly to the deepest reference plane. The device kernel
+//! On a flat span this path yields a stable four-corner manifold; on a ridge
+//! where the triangle normals diverge it collapses to the deepest reference
+//! plane. The device kernel
 //! (`shaders/narrowphase_obb_heightfield_manifold.wgsl`) runs the identical
 //! arithmetic in the identical order, so the real-device parity test matches it
 //! slot for slot.

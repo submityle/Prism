@@ -129,10 +129,9 @@ impl GpuBodyCollider {
                 GpuBodyCollider {
                     kind: COLLIDER_CONVEX,
                     radius: proxy.bounding_radius(),
-                    // `plane_offset` is a placeholder here: a standalone record
-                    // assumes its planes start at the head of a dedicated buffer.
-                    // `pack_body_scene` overwrites it with the real slice offset
-                    // when several colliders share one plane buffer.
+                    // A standalone record addresses the head of its dedicated
+                    // plane buffer. `pack_body_scene` replaces this base index
+                    // with the shared-buffer slice offset.
                     plane_offset: 0,
                     plane_count: u32::try_from(proxy.planes().len()).unwrap_or(u32::MAX),
                     p0: [center.x, center.y, center.z, 0.0],

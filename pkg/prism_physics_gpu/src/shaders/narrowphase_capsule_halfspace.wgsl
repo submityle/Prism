@@ -20,8 +20,8 @@
 //
 // Two-point manifold: a capsule lying flat on a plane rests on a segment, so
 // both penetrating ends are reported (count = 2); a capsule on end or a
-// degenerate zero-length capsule reports one. This is the manifold a solver
-// needs to hold a horizontal capsule still, not a stub.
+// degenerate zero-length capsule reports one. These are the contacts a solver
+// needs to hold a horizontal capsule still.
 //
 // Degenerate segment: when `dot(ab, ab) <= SEG_EPS2` the capsule is a sphere, so
 // only the p0 endpoint is tested and the two coincident ends never emit a

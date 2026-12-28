@@ -63,10 +63,9 @@
 //! position drive is a servo onto an *angle*, this motor is a servo onto an
 //! *angular velocity*. A hinge that is both bounded and powered (a limit plus a
 //! motor) is a composition of this family with
-//! [`HingeLimitJoint`](super::HingeLimitJoint) rather than a single joint, and a
-//! motor with a torque *ceiling* (a saturating motor) would need a clamped
-//! Lagrange multiplier the shared bilateral stepper does not expose, and is left
-//! as future work rather than faked here.
+//! [`HingeLimitJoint`](super::HingeLimitJoint) rather than a single joint. This
+//! bilateral motor API does not expose a clamped Lagrange multiplier, so it does
+//! not model a saturating motor with a torque ceiling.
 //!
 //! Provenance: the point-to-point and hinge axis-alignment constraints (Müller
 //! et al., "Detailed Rigid Body Simulation with XPBD"), with the velocity-level

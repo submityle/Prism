@@ -32,8 +32,10 @@
 //! integrated **explicitly**, which is exact in the parity sense (the device
 //! does the identical arithmetic) and correct for the moderate spin rates of
 //! typical gameplay, but an explicit treatment can gain energy for a body spun
-//! fast about its intermediate axis; an implicit-gyroscopic variant and the
-//! contact / joint solvers that consume this integrator are later slices.
+//! fast about its intermediate axis. [`cpu_integrate_gyro`] provides the
+//! implicit-gyroscopic variant; the contact and joint modules provide separate
+//! solvers that callers compose with this integrator as their frame schedule
+//! requires.
 //!
 //! # Quaternion arithmetic
 //!

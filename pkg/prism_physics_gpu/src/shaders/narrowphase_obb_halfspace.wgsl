@@ -30,9 +30,8 @@
 //
 // Single-point manifold: this slice reports the single deepest vertex per
 // couple, matching the one-contact-per-pair architecture the sibling slices
-// establish. That is a deliberate, honest simplification (the deepest vertex is
-// the worst-case point a solver resolves first), not a stub; a full multi-point
-// resting manifold is a separate follow-up slice.
+// establish. The deepest vertex is the worst-case point a solver resolves
+// first; the manifold kernel reports the up-to-four points for a resting face.
 //
 // Provenance: textbook OBB-versus-halfspace (support-function) collision
 // manifold. No Unreal Engine source or derived code.

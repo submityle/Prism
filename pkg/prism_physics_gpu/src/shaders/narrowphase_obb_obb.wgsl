@@ -29,9 +29,9 @@
 //
 // Single-point manifold: this slice reports the mid-overlap point between box
 // a's support vertex along +normal and box b's support vertex along -normal. It
-// is a deliberate, honest simplification (the point lies on the mid-overlap
-// plane the solver pushes against), not a stub; a full multi-point clipped
-// manifold is a separate follow-up slice.
+// is the representative point defined by this per-pair kernel and lies on the
+// mid-overlap plane the solver pushes against. The manifold kernel performs
+// clipped multi-point construction for face contacts.
 //
 // The arithmetic is bit-for-bit with the twin: the same fifteen axes in the
 // same order, the same CROSS_EPS2 normalise guard, the same projection sums,

@@ -72,7 +72,8 @@ mod tests {
     use glam::Vec3;
 
     /// Builds a contact carrying just the fields the reduction inspects: the
-    /// triangle index `b` and the `depth`. The rest are placeholders.
+    /// triangle index `b` and the `depth`. The remaining fields carry the
+    /// neutral values required by the contact record.
     fn contact(b: u32, depth: f32) -> Contact {
         Contact {
             a: 0,
