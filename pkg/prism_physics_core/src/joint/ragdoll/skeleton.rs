@@ -585,7 +585,13 @@ fn joint_inputs_are_valid(bone: &RagdollBone) -> bool {
         && bone.twist_min <= bone.twist_max
         && bone.effort.is_finite()
         && bone.effort >= 0.0
-        && bone.friction == bone.friction
+        // `JointFriction`'s fields are public, so a bone can be built with a
+        // struct literal that bypasses `AngularFriction::new`. A NaN coefficient
+        // would make the friction law silently inert rather than visibly wrong.
+        // Out-of-contract coefficients (negative, zero `static_speed`) are left
+        // to the joint constructor below, which reports which one was wrong.
+        && bone.friction.swing.coefficients_are_finite()
+        && bone.friction.twist.coefficients_are_finite()
 }
 
 /// Rescales a unit-density shape to a declared bone mass.

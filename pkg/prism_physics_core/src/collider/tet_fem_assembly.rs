@@ -381,15 +381,15 @@ mod tests {
         // must be absent from the pattern (exactly zero, not merely small).
         for ci in 0..3 {
             for cj in 0..3 {
-                assert_eq!(global.get(3 * 0 + ci, 3 * 4 + cj), 0.0);
-                assert_eq!(global.get(3 * 4 + ci, 3 * 0 + cj), 0.0);
+                assert_eq!(global.get(ci, 3 * 4 + cj), 0.0);
+                assert_eq!(global.get(3 * 4 + ci, cj), 0.0);
             }
         }
         // Vertices 1 and 2 share both tets, so their coupling block is present.
         let mut any = false;
         for ci in 0..3 {
             for cj in 0..3 {
-                if global.get(3 * 1 + ci, 3 * 2 + cj).abs() > 0.0 {
+                if global.get(3 + ci, 2 * 3 + cj).abs() > 0.0 {
                     any = true;
                 }
             }

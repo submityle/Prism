@@ -94,8 +94,27 @@ fn scene(count: usize) -> (BodyStorage, Vec<ContactManifold>) {
 fn contact_working_set_allocates_only_its_outer_buffer() {
     let (mut bodies, manifolds) = scene(4096);
     let view = bodies.solver_view_mut();
+    // The serial build is the reference for "one buffer, points inline".
+    let (serial, serial_allocations) =
+        probe::measure(|| ContactConstraint::build_serial(&view, &manifolds));
+    assert_eq!(serial.len(), manifolds.len());
+    assert_eq!(
+        serial_allocations, 1,
+        "the serial build must allocate only its output vector"
+    );
     let (constraints, allocations) = probe::measure(|| ContactConstraint::build(&view, &manifolds));
     assert_eq!(constraints.len(), manifolds.len());
+    // Under `parallel` the manifold list is cut into chunks that own their
+    // buffers before being appended in order (`BUILD_CHUNK` = 1024), so a cold
+    // build allocates one buffer per chunk plus the output. Contact points stay
+    // inline either way — that is what the serial bound above pins.
+    let permitted = 1 + manifolds.len().div_ceil(1024) + 1;
+    assert!(
+        allocations <= permitted,
+        "{allocations} allocations for {} manifolds, expected at most {permitted}",
+        manifolds.len()
+    );
+    #[cfg(not(feature = "parallel"))]
     assert_eq!(allocations, 1, "contact points must remain inline");
     let (_, clone_allocations) = probe::measure(|| {
         for constraint in &constraints {

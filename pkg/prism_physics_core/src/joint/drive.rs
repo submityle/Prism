@@ -150,21 +150,36 @@ impl AngularFriction {
     /// Creates a validated friction law.
     #[must_use]
     pub fn new(viscous: f32, coulomb: f32, static_speed: f32) -> Option<Self> {
-        if viscous.is_finite()
-            && viscous >= 0.0
-            && coulomb.is_finite()
-            && coulomb >= 0.0
-            && static_speed.is_finite()
-            && static_speed > 0.0
-        {
-            Some(Self {
-                viscous,
-                coulomb,
-                static_speed,
-            })
-        } else {
-            None
-        }
+        let candidate = Self {
+            viscous,
+            coulomb,
+            static_speed,
+        };
+        (candidate.coefficients_are_finite()
+            && candidate.viscous >= 0.0
+            && candidate.coulomb >= 0.0
+            && candidate.static_speed > 0.0)
+            .then_some(candidate)
+    }
+
+    /// Returns whether every coefficient is finite.
+    ///
+    /// The fields are public, so a struct literal can bypass `new`; callers that
+    /// accept a caller-built friction law must not assume the constructor ran. A
+    /// non-finite coefficient does not merely look wrong: it makes every
+    /// comparison in [`Self::torque`] false and the friction law silently stops
+    /// acting, which is why it is rejected rather than clamped.
+    ///
+    /// This is deliberately narrower than `new`'s contract: a negative
+    /// coefficient or a zero `static_speed` still has to be refused by the joint
+    /// constructor, which reports which coefficient was wrong. Duplicating the
+    /// full contract here would replace that precise rejection with a generic
+    /// one.
+    #[must_use]
+    pub fn coefficients_are_finite(&self) -> bool {
+        self.viscous.is_finite()
+            && self.coulomb.is_finite()
+            && self.static_speed.is_finite()
     }
 
     /// Returns the torque opposing the supplied relative angular speed.
