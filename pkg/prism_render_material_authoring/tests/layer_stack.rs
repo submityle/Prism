@@ -1069,7 +1069,7 @@ fn preview_reports_admitted_layer_stack_fields_for_supported_target() {
 
     let report = &preview.report;
     assert_eq!(report.version, COMPILE_REPORT_VERSION);
-    assert_eq!(COMPILE_REPORT_VERSION, 3);
+    assert_eq!(COMPILE_REPORT_VERSION, 4);
     assert_eq!(report.path, CompilePath::StaticOpticalProgram);
     assert_eq!(report.fallback, None);
     // The preview runs the production bound directional code generator and
@@ -2314,7 +2314,7 @@ fn preview_blocks_when_bound_directional_source_exceeds_fixed_budget() {
     );
     assert_eq!(diagnostic.limit_bytes, Some(64 * 1024));
     assert_eq!(diagnostic.observed_bytes, None);
-    // The exact code generator failure is also a version 3 report rejection.
+    // The exact code generator failure is also a version 4 report rejection.
     assert!(preview.report.diagnostics.iter().any(|item| {
         item.code == CompileReportDiagnosticCode::CodegenRejected
             && item.decision == CompileDecision::Rejected

@@ -5,7 +5,7 @@
 //! authoring record that lowers into the existing
 //! [`prism_render_material`] optical IR (`OpticalOp::SurfaceClosure`,
 //! `Interface`, `Medium`, `Layer`) and is diagnosed with the existing
-//! version 3 compile report.
+//! version 4 compile report.
 //!
 //! Layers are ordered top-to-bottom: index `0` is the layer closest to the
 //! incident medium and is applied last (on top) during lowering. The substrate
@@ -100,6 +100,20 @@
 //! built directly with `OpticalGraphBuilder::interface` remain unchanged and
 //! do not expose a roughness override.
 //!
+//! # Untrusted input limits
+//!
+//! [`LayerStack::from_xml`] treats its argument as untrusted. The document's
+//! UTF-8 byte length is bounded by [`MAX_LAYER_STACK_XML_BYTES`] before
+//! parsing, its layer count by [`MAX_LAYER_STACK_LAYERS`], and element nesting
+//! by [`MAX_LAYER_STACK_XML_DEPTH`] (measured on the raw source, so an
+//! over-deep payload never reaches the recursive tree parser). Every limit
+//! reports a stable name — `max_xml_bytes`, `max_layers` or `max_xml_depth` —
+//! through [`LayerStackError::LimitExceeded`] together with the observed value
+//! and the maximum, so a rejection is decidable without inspecting the payload.
+//! Exceeding a limit is an ordinary `Err`: parse and edit paths never panic,
+//! never allocate proportional to the rejected input, and never leave a
+//! partially built stack behind.
+//!
 //! # Target preview and fallback
 //!
 //! [`LayerStack::preview`] lowers the stack and evaluates the existing
@@ -110,7 +124,7 @@
 //! `DirectionalParameterLayout::compile`,
 //! `compile_bound_directional_response_body`, and
 //! `compile_bound_directional_coverage_body`. The generated sources and
-//! layout are exposed on [`LayerStackPreview`] and charged to the version 3
+//! layout are exposed on [`LayerStackPreview`] and charged to the version 4
 //! report, so an admitted stack reports `Admitted` with exact source and
 //! runtime-parameter costs. Code generation is never unbounded: the fixed
 //! 64 KiB body budget and the runtime parameter word budget still reject
@@ -142,11 +156,12 @@ use prism_render_material::{
     ClosureSchemaId, ExteriorMedium, OpticalBudget, OpticalCodegenError, OpticalError,
     OpticalGraphBuilder, OpticalNodeId, OpticalProgram,
 };
+use prism_render_shading::layered::LayeredTransportCost;
 
 use crate::compile_report::{
-    compile_report, CompileDecision, CompileFallback, CompileReport, CompileReportDiagnostic,
-    CompileReportDiagnosticCode, CompileReportInput, CompileReportProfile, CompileReportRequest,
-    CompileReportSource,
+    compile_report, layered_transport_cost, CompileDecision, CompileFallback, CompileReport,
+    CompileReportDiagnostic, CompileReportDiagnosticCode, CompileReportInput, CompileReportProfile,
+    CompileReportRequest, CompileReportSource,
 };
 use crate::{
     export_materialx, parse_materialx, AuthoringError, Document, DocumentElement, Input, TypedValue,
@@ -162,6 +177,38 @@ pub const LAYER_STACK_VERSION: u32 = 1;
 pub const SUBSTRATE_SOURCE_NODE: &str = "substrate";
 /// Maximum UTF-8 byte length of stack, graph and layer identities.
 pub const MAX_IDENTITY_BYTES: usize = 96;
+/// Maximum UTF-8 byte length of a MaterialX document accepted by
+/// [`LayerStack::from_xml`].
+///
+/// The bound is applied to the borrowed input string before the XML parser
+/// allocates anything, so an untrusted multi-gigabyte payload is rejected in
+/// constant time instead of being duplicated into a document tree. Authored
+/// stacks are kilobytes; one mebibyte leaves ample room for hand-written
+/// formatting and comments. Stable limit name reported by
+/// [`LayerStackError::LimitExceeded`]: `max_xml_bytes`.
+pub const MAX_LAYER_STACK_XML_BYTES: usize = 1_048_576;
+/// Maximum number of layers in one [`LayerStack`].
+///
+/// The bound is enforced by [`LayerStack::from_document_element`] before any
+/// layer is decoded and by [`LayerStack::insert_layer`] for every edit, so a
+/// stack cannot grow past it through the parse or the authoring API. Optical
+/// lowering cost is linear in the layer count (about five IR nodes per layer),
+/// so `128` bounds parse memory, lowering work and preview diagnostics while
+/// staying far above any physically plausible authored stack. Stable limit
+/// name reported by [`LayerStackError::LimitExceeded`]: `max_layers`.
+pub const MAX_LAYER_STACK_LAYERS: usize = 128;
+/// Maximum element nesting depth of a MaterialX document accepted by
+/// [`LayerStack::from_xml`].
+///
+/// The bound is enforced on the raw source before the tree parser runs, by a
+/// single non-recursive pass over the bytes, so an over-deep payload is
+/// rejected without recursing and without materialising one tree level per
+/// element. Depth counts every element, including the `<materialx>` root
+/// (`1`) and the `<prism_layer_stack>` element (`2`); an authored stack needs
+/// four levels, so `32` leaves ample room for wrapper documents while
+/// bounding parser stack growth and memory. Stable limit name reported by
+/// [`LayerStackError::LimitExceeded`]: `max_xml_depth`.
+pub const MAX_LAYER_STACK_XML_DEPTH: usize = 32;
 
 const STATIC_INVALIDATION: InstanceInvalidation = InstanceInvalidation::PARAMETERS
     .union(InstanceInvalidation::RESOURCES)
@@ -702,6 +749,15 @@ impl LayerStack {
                 len: self.layers.len(),
             });
         }
+        // The parse path cannot exceed the bound, so the edit path enforces the
+        // same limit: a stack never grows past it through any public API.
+        if self.layers.len() >= MAX_LAYER_STACK_LAYERS {
+            return Err(limit_exceeded(
+                "max_layers",
+                self.layers.len() + 1,
+                MAX_LAYER_STACK_LAYERS,
+            ));
+        }
         layer.validate()?;
         if self.layer_index(&layer.id).is_some() {
             return Err(LayerStackError::DuplicateLayer(layer.id));
@@ -901,6 +957,16 @@ impl LayerStack {
                     element.category
                 ),
             });
+        }
+        // Bound the child count before allocating a per-child slot or decoding
+        // any layer, so an untrusted document cannot make parsing allocate
+        // proportional to its layer count.
+        if element.children.len() > MAX_LAYER_STACK_LAYERS {
+            return Err(limit_exceeded(
+                "max_layers",
+                element.children.len(),
+                MAX_LAYER_STACK_LAYERS,
+            ));
         }
         if element.value.is_some() || element.text.is_some() || !element.outputs.is_empty() {
             return Err(LayerStackError::MalformedDocument {
@@ -1141,7 +1207,15 @@ impl LayerStack {
     }
 
     /// Parses a MaterialX XML document and extracts its single layer stack.
+    ///
+    /// The argument is untrusted. Its UTF-8 byte length, element nesting depth
+    /// and layer count are bounded by [`MAX_LAYER_STACK_XML_BYTES`],
+    /// [`MAX_LAYER_STACK_XML_DEPTH`] and [`MAX_LAYER_STACK_LAYERS`]; a
+    /// violation is reported as [`LayerStackError::LimitExceeded`] before the
+    /// input is parsed or copied into a document tree.
     pub fn from_xml(xml: &str) -> Result<Self, LayerStackError> {
+        check_xml_bytes(xml)?;
+        scan_xml_depth(xml)?;
         reject_non_finite_roughness_literal(xml)?;
         let document = parse_materialx(xml).map_err(LayerStackError::InvalidXml)?;
         Self::from_document(&document)
@@ -1252,10 +1326,14 @@ impl LayerStack {
                     parameter_layout: None,
                     response_source: None,
                     coverage_source: None,
+                    transport_cost: None,
                     source_diagnostic: None,
                 };
             }
         };
+        // The layered structural cost is a property of the lowered program, so
+        // it is available even when a later source stage blocks publication.
+        let transport_cost = layered_transport_cost(&lowered.program);
         // Layer stacks never lower to `ParameterBlend`, so the resolver-free
         // layout is identical to the production
         // `compile_with_blend_schemas` result for this program.
@@ -1266,6 +1344,7 @@ impl LayerStack {
                     lowered,
                     profile,
                     replacement,
+                    transport_cost,
                     None,
                     None,
                     LayerStackSourceStage::ParameterLayout,
@@ -1280,6 +1359,7 @@ impl LayerStack {
                     lowered,
                     profile,
                     replacement,
+                    transport_cost,
                     Some(layout),
                     None,
                     LayerStackSourceStage::ResponseBody,
@@ -1294,6 +1374,7 @@ impl LayerStack {
                     lowered,
                     profile,
                     replacement,
+                    transport_cost,
                     Some(layout),
                     Some(&response),
                     LayerStackSourceStage::CoverageBody,
@@ -1330,6 +1411,7 @@ impl LayerStack {
             parameter_layout: Some(layout),
             response_source: Some(response),
             coverage_source: Some(coverage),
+            transport_cost,
             source_diagnostic: None,
         }
     }
@@ -1438,7 +1520,7 @@ pub enum LayerStackSourceDiagnosticCode {
 /// Versioned, structured diagnostic for a preview blocked while compiling the
 /// production bound directional sources.
 ///
-/// The same failure is also recorded in the version 3 compile report as a
+/// The same failure is also recorded in the version 4 compile report as a
 /// `CodegenRejected` (`Rejected`) diagnostic carrying the exact code generator
 /// error text. `observed_bytes` stays `None` for a `SourceTooLarge` rejection
 /// because the code generator does not return the oversized source; the fixed
@@ -1508,7 +1590,7 @@ pub struct LayerStackPreview {
     pub substrate_node: Option<OpticalNodeId>,
     /// Per-layer node mapping, topmost first.
     pub layer_nodes: Vec<LayerNodeMap>,
-    /// Existing version 3 compile report for the target profile.
+    /// Existing version 4 compile report for the target profile.
     pub report: CompileReport,
     /// Explicit authoring fallback policy derived from the report.
     pub strategy: LayerStackStrategy,
@@ -1522,6 +1604,16 @@ pub struct LayerStackPreview {
     /// Bound directional coverage body, present only when it compiled within
     /// the fixed response body budget.
     pub coverage_source: Option<String>,
+    /// Structural cost of the compiled layered response for [`Self::program`].
+    ///
+    /// This is the same accounting the runtime executes
+    /// ([`LayeredTransportCost`]), and it is charged field-for-field to the
+    /// `Layered*` resources of [`Self::report`]. It is a property of the
+    /// lowered program, so it is present whenever the program composes a
+    /// response, including when bound source generation later blocks
+    /// publication; it is `None` only when lowering failed or the layered
+    /// compiler rejects the program.
+    pub transport_cost: Option<LayeredTransportCost>,
     /// Structured blocker when bound directional source generation failed.
     pub source_diagnostic: Option<LayerStackSourceDiagnostic>,
 }
@@ -1603,6 +1695,20 @@ pub enum LayerStackError {
         /// Specific reason, including the rejected quantity.
         reason: String,
     },
+    /// An untrusted document or edit exceeded a documented resource limit.
+    ///
+    /// `limit` is a stable name — `max_xml_bytes` for the UTF-8 byte length,
+    /// `max_layers` for the layer count, or `max_xml_depth` for the element
+    /// nesting depth — and `observed`/`maximum` are expressed in that limit's
+    /// unit, so a rejection is decidable without inspecting the payload.
+    LimitExceeded {
+        /// Stable limit name that was exceeded.
+        limit: &'static str,
+        /// Observed value in the limit's unit.
+        observed: u64,
+        /// Maximum accepted value in the limit's unit.
+        maximum: u64,
+    },
     /// MaterialX parsing or validation failed.
     InvalidXml(AuthoringError),
 }
@@ -1648,6 +1754,14 @@ impl fmt::Display for LayerStackError {
             Self::InvalidExteriorMedium { reason } => {
                 write!(formatter, "invalid exterior medium: {reason}")
             }
+            Self::LimitExceeded {
+                limit,
+                observed,
+                maximum,
+            } => write!(
+                formatter,
+                "layer stack limit '{limit}' exceeded: observed {observed}, maximum {maximum}"
+            ),
             Self::InvalidXml(error) => write!(formatter, "invalid MaterialX document: {error}"),
         }
     }
@@ -1699,6 +1813,7 @@ fn blocked_source_preview(
     lowered: LoweredStack,
     profile: &CompileReportProfile,
     replacement: Option<CompileFallback>,
+    transport_cost: Option<LayeredTransportCost>,
     layout: Option<DirectionalParameterLayout>,
     response_source: Option<&str>,
     stage: LayerStackSourceStage,
@@ -1750,6 +1865,7 @@ fn blocked_source_preview(
         parameter_layout: layout,
         response_source: None,
         coverage_source: None,
+        transport_cost,
         source_diagnostic: Some(LayerStackSourceDiagnostic::new(stage, error)),
     }
 }
@@ -1940,6 +2056,128 @@ fn read_scalar(raw: &str, field: &str) -> Result<f32, LayerStackError> {
         });
     }
     Ok(value)
+}
+
+/// Builds a [`LayerStackError::LimitExceeded`] from `usize` observations.
+fn limit_exceeded(limit: &'static str, observed: usize, maximum: usize) -> LayerStackError {
+    LayerStackError::LimitExceeded {
+        limit,
+        observed: u64::try_from(observed).unwrap_or(u64::MAX),
+        maximum: u64::try_from(maximum).unwrap_or(u64::MAX),
+    }
+}
+
+/// Rejects a document whose UTF-8 byte length exceeds
+/// [`MAX_LAYER_STACK_XML_BYTES`].
+///
+/// The check reads only the borrowed length, so an untrusted payload of any
+/// size is rejected in constant time before the parser copies it.
+fn check_xml_bytes(xml: &str) -> Result<(), LayerStackError> {
+    if xml.len() > MAX_LAYER_STACK_XML_BYTES {
+        return Err(limit_exceeded(
+            "max_xml_bytes",
+            xml.len(),
+            MAX_LAYER_STACK_XML_BYTES,
+        ));
+    }
+    Ok(())
+}
+
+/// Measures the maximum element nesting depth of `xml` in one non-recursive
+/// pass and rejects it once [`MAX_LAYER_STACK_XML_DEPTH`] is exceeded.
+///
+/// Comments, CDATA sections, processing instructions and markup declarations
+/// are skipped as opaque spans, and a `>` inside a quoted attribute value
+/// cannot end a tag, so the measured depth matches the tree the parser would
+/// build for well-formed input. Malformed input may be mis-measured, which is
+/// harmless: the parser rejects it immediately afterwards. The scan is
+/// deliberately iterative and allocation-free — recursing here would let an
+/// untrusted payload exhaust the stack before the limit could be reported.
+fn scan_xml_depth(xml: &str) -> Result<usize, LayerStackError> {
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    while let Some(offset) = xml.get(index..).and_then(|rest| rest.find('<')) {
+        let start = index + offset;
+        let body = start + 1;
+        let rest = &xml[body..];
+        if rest.starts_with("!--") {
+            index = skip_past(xml, body + 3, "-->");
+            continue;
+        }
+        if rest.starts_with("![CDATA[") {
+            index = skip_past(xml, body + 8, "]]>");
+            continue;
+        }
+        if rest.starts_with('?') {
+            index = skip_past(xml, body + 1, "?>");
+            continue;
+        }
+        if rest.starts_with('!') {
+            index = tag_end(xml, body + 1).map_or(xml.len(), |end| end + 1);
+            continue;
+        }
+        if rest.starts_with('/') {
+            depth = depth.saturating_sub(1);
+            index = tag_end(xml, body + 1).map_or(xml.len(), |end| end + 1);
+            continue;
+        }
+        let Some(end) = tag_end(xml, body) else {
+            break;
+        };
+        index = end + 1;
+        if tag_is_empty(xml, body, end) {
+            continue;
+        }
+        depth = depth.saturating_add(1);
+        if depth > deepest {
+            deepest = depth;
+            if deepest > MAX_LAYER_STACK_XML_DEPTH {
+                return Err(limit_exceeded(
+                    "max_xml_depth",
+                    deepest,
+                    MAX_LAYER_STACK_XML_DEPTH,
+                ));
+            }
+        }
+    }
+    Ok(deepest)
+}
+
+/// Returns the byte index just past `needle`, or the input length when the
+/// span is unterminated.
+fn skip_past(xml: &str, from: usize, needle: &str) -> usize {
+    xml.get(from..)
+        .and_then(|rest| rest.find(needle))
+        .map_or(xml.len(), |offset| from + offset + needle.len())
+}
+
+/// Returns the byte index of the `>` closing the tag whose body starts at
+/// `from`, ignoring `>` inside quoted attribute values.
+fn tag_end(xml: &str, from: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut index = from;
+    let mut quote = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(index),
+            None => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Returns `true` when the tag body `from..end` ends in a self-closing `/`.
+fn tag_is_empty(xml: &str, from: usize, end: usize) -> bool {
+    xml.as_bytes()
+        .get(from..end)
+        .and_then(|body| body.iter().rev().find(|byte| !byte.is_ascii_whitespace()))
+        .is_some_and(|byte| *byte == b'/')
 }
 
 /// Rejects a non-finite `interface_roughness` literal with the same

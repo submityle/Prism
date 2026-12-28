@@ -21,8 +21,16 @@ mod diagnostics;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use collect::layered_transport_cost;
+
 /// Version of this report's data contract, independent of the optical IR.
-pub const COMPILE_REPORT_VERSION: u16 = 3;
+///
+/// Version 4 adds the layered response structure resources
+/// (`LayeredTransportOperations`, `LayeredTransportNodes`,
+/// `LayeredTransportScopes`, `LayeredTerminalEvaluations`,
+/// `LayeredLeafBranches`) taken from the compiled layered response. Inputs
+/// without a layered program charge those resources `Known(0)`.
+pub const COMPILE_REPORT_VERSION: u16 = 4;
 
 /// Evidence behind a value. Unknown values never behave like zero.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +116,17 @@ pub enum CompileResource {
     DirectionalEvaluations,
     /// Terminal BSDF evaluations in that plan; texture sampling stays shared.
     DirectionalTerminalEvaluations,
+    /// Evaluation operations of the compiled layered response (terminals,
+    /// parameter blends, mixes, coverage and ordered layer interfaces).
+    LayeredTransportOperations,
+    /// Directional transport nodes of the compiled layered response.
+    LayeredTransportNodes,
+    /// Interface-path contexts expanded by the compiled layered response.
+    LayeredTransportScopes,
+    /// Terminal evaluations executed by the compiled layered response.
+    LayeredTerminalEvaluations,
+    /// Maximum product of rough branch counts along one layered optical path.
+    LayeredLeafBranches,
     /// Distinct reachable terminal nodes; not BSDF lobes or active closures.
     TerminalNodes,
     /// Distinct ordered Layer operations in the reachable DAG.

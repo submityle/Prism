@@ -45,13 +45,15 @@ use crate::layer_stack_validation::{
     LayerStackValidationReport,
 };
 use crate::session::{AuthoringEditError, AuthoringSession, LayerStackEdit};
-use crate::ExteriorMedium;
 use crate::Document;
+use crate::ExteriorMedium;
 
 /// Version of the headless workbench diagnostic view contract.
 ///
 /// Version 2 adds `exterior`, the declared exterior medium of the stack.
-pub const LAYER_STACK_WORKBENCH_VIEW_VERSION: u16 = 2;
+/// Version 3 adds the layered response structure resources to `preview.costs`
+/// and `preview.budgets`.
+pub const LAYER_STACK_WORKBENCH_VIEW_VERSION: u16 = 3;
 
 /// Why on-demand validation of the current workbench stack was rejected.
 #[derive(Clone, Debug, PartialEq)]
@@ -674,6 +676,11 @@ pub struct LayerStackWorkbenchPreview {
     /// stage failed.
     pub source_blocker: Option<LayerStackSourceDiagnostic>,
     /// Exact/estimated/unknown resource observations from the compile report.
+    ///
+    /// Includes the layered response structure resources
+    /// (`CompileResource::LayeredTransportOperations`, `LayeredTransportNodes`,
+    /// `LayeredTransportScopes`, `LayeredTerminalEvaluations`,
+    /// `LayeredLeafBranches`) whenever the preview lowered a layered program.
     pub costs: BTreeMap<CompileResource, CompileObservation<u64>>,
     /// Per-resource budget decisions from the compile report.
     pub budgets: Vec<CompileBudgetDecision>,

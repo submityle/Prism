@@ -57,7 +57,8 @@ pub use layer_stack::{
     LayerParameterDescriptor, LayerParameterValue, LayerSpec, LayerStack, LayerStackError,
     LayerStackPreview, LayerStackSourceDiagnostic,
     LayerStackSourceDiagnosticCode, LayerStackSourceStage, LayerStackStrategy,
-    MAX_IDENTITY_BYTES, SUBSTRATE_SOURCE_NODE, SurfaceIdentity,
+    MAX_IDENTITY_BYTES, MAX_LAYER_STACK_LAYERS, MAX_LAYER_STACK_XML_BYTES,
+    MAX_LAYER_STACK_XML_DEPTH, SUBSTRATE_SOURCE_NODE, SurfaceIdentity,
 };
 pub use layer_stack_validation::{
     validate_layer_stack, LayerStackCheckStatus, LayerStackDirectionalMeasurement,

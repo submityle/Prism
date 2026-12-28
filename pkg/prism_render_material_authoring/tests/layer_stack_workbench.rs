@@ -86,7 +86,10 @@ fn view_exposes_ordered_layers_parameters_metadata_and_override_names() {
     let view = workbench.view(&target).expect("workbench view");
 
     assert_eq!(view.version, LAYER_STACK_WORKBENCH_VIEW_VERSION);
-    assert_eq!(view.version, 2, "version 2 adds the exterior medium");
+    assert_eq!(
+        view.version, 3,
+        "version 3 adds the layered response structure resources"
+    );
     assert_eq!(view.exterior, None, "an undeclared exterior stays implicit");
     assert_eq!(view.name, "stack");
     assert_eq!(view.graph, "material");

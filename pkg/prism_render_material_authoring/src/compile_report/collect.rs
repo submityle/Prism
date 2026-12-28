@@ -3,6 +3,7 @@
 use super::*;
 use core::mem::size_of;
 use prism_render_material::{GpuMaterialTexture, GpuSurfaceParameters, ShadingPlan};
+use prism_render_shading::layered::{CompiledLayeredResponse, LayeredTransportCost};
 
 pub(super) fn unknown_costs() -> BTreeMap<CompileResource, CompileObservation<u64>> {
     use CompileResource::*;
@@ -42,6 +43,11 @@ pub(super) fn unknown_costs() -> BTreeMap<CompileResource, CompileObservation<u6
         TextureQueries,
         VtQueries,
         TemporaryValues,
+        LayeredTransportOperations,
+        LayeredTransportNodes,
+        LayeredTransportScopes,
+        LayeredTerminalEvaluations,
+        LayeredLeafBranches,
     ] {
         costs.insert(
             resource,
@@ -541,10 +547,102 @@ fn collect_program(
             }
         }
     }
+    insert_layered_costs(report, program);
+}
+
+/// Structural cost of the compiled layered response for `program`.
+///
+/// The numbers come from [`CompiledLayeredResponse::transport_cost`], the same
+/// accounting the runtime executes for the bound response, instead of being
+/// re-derived from IR shape (where one sweep would have to mirror the
+/// compiler's private active-op resolution). `None` means no layered structural
+/// cost can be accounted for this input: the program never composes a response
+/// (no reachable `Mix`, `Layer` or `Coverage` operation, for example the legacy
+/// single-terminal fast path) or the layered compiler rejects it.
+pub(crate) fn layered_transport_cost(program: &OpticalProgram) -> Option<LayeredTransportCost> {
+    if !composes_layered_response(program) {
+        return None;
+    }
+    // `compile` consumes the program and the caller still owns it.
+    CompiledLayeredResponse::compile(program.clone())
+        .ok()
+        .map(|response| response.transport_cost())
+}
+
+/// Whether the root evaluates a composed response rather than one terminal.
+///
+/// `Mix`, `Layer` and `Coverage` are the only operations that bind response
+/// edges, so they are also the only roots whose evaluation set differs from a
+/// single terminal; a program rooted in one of them is a layered program.
+fn composes_layered_response(program: &OpticalProgram) -> bool {
+    let root = program
+        .nodes()
+        .iter()
+        .find(|node| node.id == program.root())
+        .map(|node| &node.op);
+    matches!(
+        root,
+        Some(OpticalOp::Mix { .. } | OpticalOp::Layer { .. } | OpticalOp::Coverage { .. })
+    )
+}
+
+/// Charges the layered structural resources from the compiled response.
+///
+/// A program that never composes a response performs no layered transport, so
+/// its layered structure cost is exactly zero even though the compiled layered
+/// response never ran. A program that does compose one but fails to compile
+/// keeps `Unknown(NotDerivable)`: its layered work is real, only unaccounted
+/// here, and the DAG alone does not prove the compiler's evaluation set.
+fn insert_layered_costs(report: &mut CompileReport, program: &OpticalProgram) {
+    let Some(cost) = layered_transport_cost(program) else {
+        if !composes_layered_response(program) {
+            insert_layered_zero(report);
+        }
+        return;
+    };
+    for (resource, value) in [
+        (
+            CompileResource::LayeredTransportOperations,
+            cost.operations as u64,
+        ),
+        (
+            CompileResource::LayeredTransportNodes,
+            cost.transport_nodes as u64,
+        ),
+        (
+            CompileResource::LayeredTransportScopes,
+            cost.transport_scopes as u64,
+        ),
+        (
+            CompileResource::LayeredTerminalEvaluations,
+            cost.terminal_evaluations as u64,
+        ),
+        (CompileResource::LayeredLeafBranches, cost.leaf_branches),
+    ] {
+        report
+            .costs
+            .insert(resource, CompileObservation::Known(value));
+    }
+}
+
+/// Charges zero layered transport for an input that carries no layered program.
+fn insert_layered_zero(report: &mut CompileReport) {
+    for resource in [
+        CompileResource::LayeredTransportOperations,
+        CompileResource::LayeredTransportNodes,
+        CompileResource::LayeredTransportScopes,
+        CompileResource::LayeredTerminalEvaluations,
+        CompileResource::LayeredLeafBranches,
+    ] {
+        report.costs.insert(resource, CompileObservation::Known(0));
+    }
 }
 
 fn absent_optical_costs(report: &mut CompileReport) {
     insert_ir_costs(report, OpticalCost::default());
+    // Without an optical program there is no layered program either: those
+    // structures cost exactly zero rather than being unverifiable.
+    insert_layered_zero(report);
     for resource in [
         CompileResource::TerminalNodes,
         CompileResource::LayerNodes,

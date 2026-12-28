@@ -21,7 +21,7 @@ fn directional_work_is_a_structural_count_and_can_be_budgeted() {
         },
         &target,
     ));
-    assert_eq!(report.version, 3);
+    assert_eq!(report.version, COMPILE_REPORT_VERSION);
     for (resource, count) in [
         (CompileResource::DirectionalContexts, 2),
         (CompileResource::DirectionalEvaluations, 3),
