@@ -781,8 +781,18 @@ fn incidence_count(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (count == 0u) {
         return;
     }
-    atomicAdd(&body_counts[manifolds[p].ab.x], count);
-    atomicAdd(&body_counts[manifolds[p].ab.y], count);
+    // Only movable bodies need an incidence slab: a frozen body's inverse mass
+    // is zero, so gathering into it would add nothing, and a halfspace is in
+    // contact with every body in the scene -- giving it a slab of `n` entries
+    // would make the per-body slab sort quadratic in the body count.
+    let a = manifolds[p].ab.x;
+    let b = manifolds[p].ab.y;
+    if (!frozen(bodies[a])) {
+        atomicAdd(&body_counts[a], count);
+    }
+    if (!frozen(bodies[b])) {
+        atomicAdd(&body_counts[b], count);
+    }
 }
 
 // Fills each body's incidence slab with packed `(pair, point, side)` entries.
@@ -799,18 +809,20 @@ fn incidence_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let a = manifold.ab.x;
     let b = manifold.ab.y;
+    let movable_a = !frozen(bodies[a]);
+    let movable_b = !frozen(bodies[b]);
     for (var j = 0u; j < count; j = j + 1u) {
-        let base_a = atomicLoad(&body_counts[a]);
-        let slot_a = atomicAdd(&body_tails[a], 1u);
-        let at_a = base_a + slot_a;
-        if (at_a < params.limits.x) {
-            incidence[at_a] = (p << 3u) | (j << 1u);
+        if (movable_a) {
+            let at_a = atomicLoad(&body_counts[a]) + atomicAdd(&body_tails[a], 1u);
+            if (at_a < params.limits.x) {
+                incidence[at_a] = (p << 3u) | (j << 1u);
+            }
         }
-        let base_b = atomicLoad(&body_counts[b]);
-        let slot_b = atomicAdd(&body_tails[b], 1u);
-        let at_b = base_b + slot_b;
-        if (at_b < params.limits.x) {
-            incidence[at_b] = (p << 3u) | (j << 1u) | 1u;
+        if (movable_b) {
+            let at_b = atomicLoad(&body_counts[b]) + atomicAdd(&body_tails[b], 1u);
+            if (at_b < params.limits.x) {
+                incidence[at_b] = (p << 3u) | (j << 1u) | 1u;
+            }
         }
     }
 }
