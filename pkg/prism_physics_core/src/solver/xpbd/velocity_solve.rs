@@ -90,27 +90,42 @@ fn solve_constraint(
     config: &XpbdConfig,
     inv_h: f32,
 ) {
+    // The velocity pass only writes velocities: positions and orientations are
+    // frozen from `recover_velocities` until the next sub-step. Both matrices
+    // therefore depend only on data this pass never mutates, so computing them
+    // once per constraint gives bit-identical results to recomputing them per
+    // point (the position pass cannot do this, because its impulses move the
+    // bodies between points).
+    let inv_mass_a = inv_mass(view, constraint.slot_a);
+    let inv_mass_b = inv_mass(view, constraint.slot_b);
+    let inertia_a = inertia_world(view, constraint.slot_a);
+    let inertia_b = inertia_world(view, constraint.slot_b);
     for index in 0..constraint.point_count() {
-        solve_point(view, constraint, index, config, inv_h);
+        solve_point(
+            view, constraint, index, config, inv_h, inv_mass_a, inv_mass_b, inertia_a, inertia_b,
+        );
     }
 }
 
 /// Solves the restitution and dynamic-friction impulse for a single point.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the per-constraint inverse masses come from `solve_constraint`"
+)]
 fn solve_point(
     view: &mut BodySolverView<'_>,
     constraint: &ContactConstraint,
     index: usize,
     config: &XpbdConfig,
     inv_h: f32,
+    inv_mass_a: Mat3,
+    inv_mass_b: Mat3,
+    inertia_a: Mat3,
+    inertia_b: Mat3,
 ) {
     let slot_a = constraint.slot_a;
     let slot_b = constraint.slot_b;
     let normal = constraint.normal;
-
-    let inv_mass_a = inv_mass(view, slot_a);
-    let inv_mass_b = inv_mass(view, slot_b);
-    let inertia_a = inertia_world(view, slot_a);
-    let inertia_b = inertia_world(view, slot_b);
 
     let (r_a, r_b) = constraint.anchors(view, index);
     let vel_a = point_velocity(view, slot_a, r_a);
