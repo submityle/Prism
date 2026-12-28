@@ -45,6 +45,7 @@ pub mod graph_color;
 pub mod integrate;
 pub mod island_solve;
 pub mod joint_constraint;
+mod joint_damping;
 #[cfg(feature = "parallel")]
 pub mod parallel_solve;
 pub mod rigid;
@@ -72,6 +73,8 @@ pub struct XpbdSolver {
     ragdolls: Vec<RagdollConstraint>,
     /// Retained disposable work only; never part of world state or snapshots.
     bounded_pd_scratch: bounded_pd::ScratchCache,
+    /// Retained disposable work for the passive damping batch.
+    joint_damping_scratch: joint_damping::ScratchCache,
 }
 
 /// External field sampling failed before the next substep mutated the world.
@@ -105,6 +108,7 @@ impl XpbdSolver {
             config,
             ragdolls: Vec::new(),
             bounded_pd_scratch: bounded_pd::ScratchCache::default(),
+            joint_damping_scratch: joint_damping::ScratchCache::default(),
         }
     }
 
@@ -115,6 +119,7 @@ impl XpbdSolver {
             config,
             ragdolls: binding.constraints().to_vec(),
             bounded_pd_scratch: bounded_pd::ScratchCache::default(),
+            joint_damping_scratch: joint_damping::ScratchCache::default(),
         }
     }
 
@@ -184,6 +189,28 @@ impl XpbdSolver {
             }
             &[]
         };
+        // Passive damping is integrated once per fixed substep, after any
+        // explicit drive has spent its impulse and before prediction. The
+        // whole batch is validated and factored before the first velocity
+        // write, so a rejected batch cannot leave a partial decay behind.
+        let mut damping_scratch = world
+            .joints
+            .active_entries()
+            .any(|(_, joint)| joint.joint_damping.is_some())
+            .then(|| self.joint_damping_scratch.checkout());
+        if let Some(scratch) = damping_scratch.as_mut() {
+            joint_damping::apply(
+                &mut world.bodies,
+                &mut world.joints,
+                h,
+                &mut joint_loads,
+                scratch,
+            );
+        } else {
+            for (_, joint) in world.joints.active_entries_mut() {
+                joint.joint_damping_failure = None;
+            }
+        }
         {
             let mut view = world.bodies.solver_view_mut();
             if drive_activity.iter().any(|&active| active) {
@@ -204,13 +231,35 @@ impl XpbdSolver {
         // the touch instead of letting them tunnel through thin geometry.
         crate::ccd::resolve_ccd(world, h);
 
+        // A world whose dynamic bodies are all asleep cannot change this
+        // sub-step: prediction skipped every body, so every island is frozen
+        // and neither the position nor the velocity pass would produce an
+        // impulse. Skipping detection, constraint building, island
+        // partitioning, and both solve passes is then exact, and turns a fully
+        // resting world into a near no-op. Coupled subsystems that can move
+        // rigid bodies outside prediction (joints with drives, articulation
+        // trees, soft bodies) and caller-owned contact generators keep the
+        // regular path, so the shortcut never hides their work.
+        let resting = generate_external_contacts.is_none()
+            && world.joints.is_empty()
+            && world.soft_bodies.is_empty()
+            && world.articulations.is_empty()
+            && {
+                let view = world.bodies.solver_view_mut();
+                sleep_solve::all_dynamic_asleep(&view)
+            };
+
         // Phase 2: detect contacts at the predicted poses. This needs an
         // immutable borrow of the whole world, so it must run outside the
         // mutable solver view scopes.
-        let mut manifolds = detect_contacts(world);
-        if let Some(generate) = generate_external_contacts.as_deref_mut() {
-            generate(world, &mut manifolds);
+        let mut detected = Vec::new();
+        if !resting {
+            detected = detect_contacts(world);
+            if let Some(generate) = generate_external_contacts.as_deref_mut() {
+                generate(world, &mut detected);
+            }
         }
+        let manifolds: &[crate::collide::ContactManifold] = &detected;
 
         // Phase 3: resolve positions, recover velocities, resolve velocities.
         {
@@ -220,112 +269,116 @@ impl XpbdSolver {
             // the solver view mutably borrows only the body columns.
             let PhysicsWorld { bodies, joints, .. } = world;
             let mut view = bodies.solver_view_mut();
-            let mut constraints = ContactConstraint::build(&view, &manifolds);
-            // Collect the active joints once so they can be indexed per island.
-            let mut active_entries: Vec<(JointHandle, &mut Joint)> =
-                joints.active_entries_mut().collect();
-            let active: Vec<&Joint> = active_entries.iter().map(|(_, joint)| &**joint).collect();
-            // Partition the constraints/joints into independent islands. Solving
-            // islands one after another is numerically identical to a single
-            // global Gauss-Seidel pass because islands touch disjoint dynamic
-            // bodies (statics are read-only separators).
-            let islands =
-                SolveIslands::build_with_ragdolls(&view, &constraints, &active, &self.ragdolls);
-            // Skip fully-asleep islands and wake the sleeping members of any
-            // island that still has an awake body. Only the returned active
-            // islands are solved below.
-            let active_islands = sleep_solve::classify_and_wake(&mut view, &islands, &sleep_config);
-            // Solve the active islands. With the `parallel` feature and the
-            // `parallel_islands` config flag both on, each island is solved in
-            // its own scratch across worker threads; otherwise the islands are
-            // solved in place one after another. Both paths are numerically
-            // identical because islands touch disjoint dynamic bodies.
-            #[cfg(feature = "parallel")]
-            let solved_in_parallel = if self.config.parallel_islands {
-                let parallel_loads = parallel_solve::solve_islands_parallel(
-                    &mut view,
-                    &islands,
-                    &active_islands,
-                    &constraints,
-                    &mut active_entries,
-                    &self.ragdolls,
-                    &self.config,
-                    h,
-                    true,
-                );
-                joint_loads
-                    .merge(&parallel_loads)
-                    .expect("all XPBD islands in one sub-step share the same finite dt");
-                true
-            } else {
-                false
-            };
-            #[cfg(not(feature = "parallel"))]
-            let solved_in_parallel = false;
+            if !resting {
+                let mut constraints = ContactConstraint::build(&view, manifolds);
+                // Collect the active joints once so they can be indexed per island.
+                let mut active_entries: Vec<(JointHandle, &mut Joint)> =
+                    joints.active_entries_mut().collect();
+                let active: Vec<&Joint> =
+                    active_entries.iter().map(|(_, joint)| &**joint).collect();
+                // Partition the constraints/joints into independent islands. Solving
+                // islands one after another is numerically identical to a single
+                // global Gauss-Seidel pass because islands touch disjoint dynamic
+                // bodies (statics are read-only separators).
+                let islands =
+                    SolveIslands::build_with_ragdolls(&view, &constraints, &active, &self.ragdolls);
+                // Skip fully-asleep islands and wake the sleeping members of any
+                // island that still has an awake body. Only the returned active
+                // islands are solved below.
+                let active_islands =
+                    sleep_solve::classify_and_wake(&mut view, &islands, &sleep_config);
+                // Solve the active islands. With the `parallel` feature and the
+                // `parallel_islands` config flag both on, each island is solved in
+                // its own scratch across worker threads; otherwise the islands are
+                // solved in place one after another. Both paths are numerically
+                // identical because islands touch disjoint dynamic bodies.
+                #[cfg(feature = "parallel")]
+                let solved_in_parallel = if self.config.parallel_islands {
+                    let parallel_loads = parallel_solve::solve_islands_parallel(
+                        &mut view,
+                        &islands,
+                        &active_islands,
+                        &constraints,
+                        &mut active_entries,
+                        &self.ragdolls,
+                        &self.config,
+                        h,
+                        true,
+                    );
+                    joint_loads
+                        .merge(&parallel_loads)
+                        .expect("all XPBD islands in one sub-step share the same finite dt");
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "parallel"))]
+                let solved_in_parallel = false;
 
-            if !solved_in_parallel {
-                let iterations = self.config.position_iterations.max(1);
-                for _ in 0..iterations {
-                    for &island in &active_islands {
-                        for &joint_index in islands.joints(island) {
-                            let (handle, joint) = &mut active_entries[joint_index];
-                            joint_constraint::solve_joint_with_load(
+                if !solved_in_parallel {
+                    let iterations = self.config.position_iterations.max(1);
+                    for _ in 0..iterations {
+                        for &island in &active_islands {
+                            for &joint_index in islands.joints(island) {
+                                let (handle, joint) = &mut active_entries[joint_index];
+                                joint_constraint::solve_joint_with_load(
+                                    &mut view,
+                                    *handle,
+                                    joint,
+                                    h,
+                                    &mut joint_loads,
+                                );
+                            }
+                            for &ragdoll_index in islands.ragdolls(island) {
+                                joint_constraint::solve_ragdoll(
+                                    &mut view,
+                                    &self.ragdolls[ragdoll_index],
+                                    h,
+                                );
+                            }
+                            contact_constraint::solve_positions_indexed(
                                 &mut view,
-                                *handle,
-                                joint,
+                                &mut constraints,
+                                islands.contacts(island),
+                                &self.config,
                                 h,
-                                &mut joint_loads,
                             );
                         }
+                    }
+                    // Velocity recovery from the net pose change is a per-body pass
+                    // and stays global (it already skips sleeping bodies); the
+                    // velocity-level solve is then applied per active island.
+                    integrate::recover_velocities(&mut view, h);
+                    for &island in &active_islands {
                         for &ragdoll_index in islands.ragdolls(island) {
-                            joint_constraint::solve_ragdoll(
+                            joint_constraint::solve_ragdoll_velocity(
                                 &mut view,
                                 &self.ragdolls[ragdoll_index],
                                 h,
                             );
                         }
-                        contact_constraint::solve_positions_indexed(
+                        velocity_solve::solve_indexed(
                             &mut view,
-                            &mut constraints,
+                            &constraints,
                             islands.contacts(island),
                             &self.config,
                             h,
                         );
                     }
                 }
-                // Velocity recovery from the net pose change is a per-body pass
-                // and stays global (it already skips sleeping bodies); the
-                // velocity-level solve is then applied per active island.
-                integrate::recover_velocities(&mut view, h);
-                for &island in &active_islands {
-                    for &ragdoll_index in islands.ragdolls(island) {
-                        joint_constraint::solve_ragdoll_velocity(
-                            &mut view,
-                            &self.ragdolls[ragdoll_index],
-                            h,
-                        );
-                    }
-                    velocity_solve::solve_indexed(
-                        &mut view,
-                        &constraints,
-                        islands.contacts(island),
-                        &self.config,
-                        h,
-                    );
-                }
-            }
 
-            // Advance idle timers for the solved islands and sleep the ones that
-            // have settled below the velocity thresholds long enough. This runs
-            // once for whichever solve path executed above.
-            sleep_solve::update_after_solve_with_activity(
-                &mut view,
-                &islands,
-                &active_islands,
-                &sleep_config,
-                h,
-                drive_activity,
-            );
+                // Advance idle timers for the solved islands and sleep the ones that
+                // have settled below the velocity thresholds long enough. This runs
+                // once for whichever solve path executed above.
+                sleep_solve::update_after_solve_with_activity(
+                    &mut view,
+                    &islands,
+                    &active_islands,
+                    &sleep_config,
+                    h,
+                    drive_activity,
+                );
+            }
         }
 
         // Recover rigid velocities before coupling reduced-coordinate trees:

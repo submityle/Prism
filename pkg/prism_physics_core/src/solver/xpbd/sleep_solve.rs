@@ -29,8 +29,27 @@ use crate::solver::xpbd::island_solve::SolveIslands;
 use crate::state::view::BodySolverView;
 use glam::Vec3;
 
+/// Returns `true` when no live dynamic body is awake.
+///
+/// This is the whole-world form of the frozen-island test: if no dynamic body
+/// is awake, prediction skipped every body, so no pose or velocity changed, and
+/// every island is frozen — the contact pass would build constraints and then
+/// solve none of them. A sub-step in that state is an exact no-op for rigid
+/// bodies, which lets the solver skip contact detection, constraint building,
+/// island partitioning, and both solve passes.
+///
+/// Static, kinematic, and freed slots do not count as awake.
+#[must_use]
+pub(super) fn all_dynamic_asleep(view: &BodySolverView<'_>) -> bool {
+    (0..view.slot_count()).all(|slot| !view.is_awake_dynamic(slot))
+}
+
 /// Classifies every island as *frozen* (all dynamic members sleeping) or
 /// *active*, and wakes the sleeping members of active islands.
+///
+/// [`all_dynamic_asleep`] is the cheaper whole-world version of this question:
+/// the solver queries it once per sub-step to skip the contact pipeline
+/// entirely for a world that cannot move.
 ///
 /// Returns the indices of the islands that must be solved this sub-step. An
 /// island is frozen only when sleeping is enabled and it has at least one
