@@ -14,6 +14,7 @@ mod cpu;
 mod gpu;
 mod packed;
 mod runtime;
+mod wind;
 mod workspace;
 
 pub use cpu::cpu_sample_fields;
@@ -23,6 +24,7 @@ pub use prism_physics_core::dynamics::field::{
     FieldTargetMask,
 };
 pub use runtime::GpuFieldRuntime;
+pub use wind::{GpuWindSampler, WindBufferStats};
 
 #[cfg(test)]
 mod tests;
