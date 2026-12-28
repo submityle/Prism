@@ -269,6 +269,7 @@ fn runtime_interface_override_that_disagrees_with_the_exterior_is_rejected() {
                 eta_a: 1.0,
                 eta_b: 1.6,
                 roughness: 0.3,
+                normal_variance: 0.0,
             },
         )
         .unwrap();
@@ -287,6 +288,7 @@ fn runtime_interface_override_that_disagrees_with_the_exterior_is_rejected() {
                 eta_a: 1.4,
                 eta_b: 1.6,
                 roughness: 0.3,
+                normal_variance: 0.0,
             },
         )
         .unwrap();

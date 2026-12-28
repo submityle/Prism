@@ -109,8 +109,11 @@ impl DirectionalParameterLayout {
         // Sources follow terminal data; resource partitions and terminal offsets
         // remain independent of how many optical controls the graph consumes.
         for node in program.nodes() {
-            if let Some(default) =
-                DirectionalInputValue::from_op(&node.op, program.interface_roughness(node.id))
+            if let Some(default) = DirectionalInputValue::from_op(
+                &node.op,
+                program.interface_roughness(node.id),
+                program.interface_normal_variance(node.id),
+            )
             {
                 default.validate()?;
                 inputs.push(DirectionalInputSlot {
@@ -299,8 +302,13 @@ impl DirectionalParameterBlock {
             if slot.default.tag() != value.tag() {
                 return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
-            if let DirectionalInputValue::Interface { roughness, .. } = value {
-                if !slot.rough_capable && *roughness != 0.0 {
+            if let DirectionalInputValue::Interface {
+                roughness,
+                normal_variance,
+                ..
+            } = value
+            {
+                if !slot.rough_capable && (*roughness != 0.0 || *normal_variance != 0.0) {
                     return Err(OpticalCodegenError::InvalidTerminalPayload);
                 }
             }
@@ -325,8 +333,15 @@ impl DirectionalParameterBlock {
         if self.layout.inputs[index].default.tag() != value.tag() {
             return Err(OpticalCodegenError::InvalidTerminalPayload);
         }
-        if let DirectionalInputValue::Interface { roughness, .. } = value {
-            if !self.layout.inputs[index].rough_capable && roughness != 0.0 {
+        if let DirectionalInputValue::Interface {
+            roughness,
+            normal_variance,
+            ..
+        } = value
+        {
+            if !self.layout.inputs[index].rough_capable
+                && (roughness != 0.0 || normal_variance != 0.0)
+            {
                 return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
         }

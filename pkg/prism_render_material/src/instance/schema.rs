@@ -348,12 +348,29 @@ impl InstanceOverrideSchema {
                         // Only rough-capable interfaces expose a writable
                         // roughness lane; smooth interfaces keep word 2 zero.
                         if slot.rough_capable {
-                            let Input::Interface { roughness, .. } = *value else {
+                            let Input::Interface {
+                                roughness,
+                                normal_variance,
+                                ..
+                            } = *value
+                            else {
                                 unreachable!()
                             };
                             declarations.push((
                                 "roughness",
                                 InstanceOverrideValue::Scalar(roughness),
+                                InstanceValueType::Scalar,
+                                InstanceUnit::Unitless,
+                                0.0,
+                                1.0,
+                            ));
+                            // Word 3 carries the authored geometric normal
+                            // variance. It is a lobe-widening hint, not a
+                            // topology change, so it never affects the
+                            // permutation key; smooth interfaces keep it 0.
+                            declarations.push((
+                                "normal_variance",
+                                InstanceOverrideValue::Scalar(normal_variance),
                                 InstanceValueType::Scalar,
                                 InstanceUnit::Unitless,
                                 0.0,

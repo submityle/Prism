@@ -212,7 +212,7 @@ fn parameter_descriptors_expose_units_color_space_ranges_and_dynamic_flags() {
     }
 
     // Descriptor metadata, kind predicates and names are self-consistent.
-    assert_eq!(LayerParameter::ALL.len(), 7);
+    assert_eq!(LayerParameter::ALL.len(), 8);
     let names: BTreeSet<_> = LayerParameter::ALL.iter().map(|p| p.name()).collect();
     assert_eq!(names.len(), LayerParameter::ALL.len());
     for parameter in LayerParameter::ALL {
@@ -1420,6 +1420,10 @@ fn dynamic_and_static_parameter_edits_keep_layer_identities_and_update_expected_
         format!("optical:{}:roughness", coat_interface.get())
     );
     assert_eq!(
+        names.normal_variance,
+        format!("optical:{}:normal_variance", coat_interface.get())
+    );
+    assert_eq!(
         names.absorption,
         format!("optical:{}:absorption", coat_medium.get())
     );
@@ -1435,6 +1439,7 @@ fn dynamic_and_static_parameter_edits_keep_layer_identities_and_update_expected_
         &names.eta_a,
         &names.eta_b,
         &names.roughness,
+        &names.normal_variance,
         &names.absorption,
         &names.thickness,
     ] {
@@ -1444,12 +1449,13 @@ fn dynamic_and_static_parameter_edits_keep_layer_identities_and_update_expected_
         &names.eta_a,
         &names.eta_b,
         &names.roughness,
+        &names.normal_variance,
         &names.absorption,
         &names.thickness,
     ]
     .into_iter()
     .collect();
-    assert_eq!(unique.len(), 5);
+    assert_eq!(unique.len(), 6);
 
     // A static content-hash edit changes only the surface closure, not node ids.
     stack
@@ -2051,6 +2057,197 @@ fn interface_roughness_roundtrips_and_rejects_out_of_range_or_non_finite_values(
 }
 
 #[test]
+fn normal_variance_roundtrips_defaults_to_zero_and_rejects_out_of_range_values() {
+    let mut stack = two_layer_stack();
+    // Default: layers carry zero authored normal variance.
+    assert_eq!(stack.layer("coat").unwrap().interface_normal_variance(), 0.0);
+    assert_eq!(
+        stack
+            .parameter("coat", LayerParameter::NormalVariance)
+            .unwrap(),
+        LayerParameterValue::Scalar(0.0)
+    );
+    let descriptor = LayerParameter::NormalVariance.descriptor();
+    assert_eq!(descriptor.parameter, LayerParameter::NormalVariance);
+    assert_eq!(descriptor.materialx_type, "float");
+    assert_eq!(descriptor.unit, InstanceUnit::Unitless);
+    assert_eq!(descriptor.color_space, InstanceColorSpace::NonColor);
+    assert_eq!(
+        descriptor.range,
+        Some(InstanceValueRange {
+            min: 0.0,
+            max: 1.0,
+        })
+    );
+    assert!(descriptor.dynamic);
+    assert!(!descriptor.affects_permutation);
+    assert!(LayerParameter::NormalVariance.is_dynamic());
+    assert!(!LayerParameter::NormalVariance.affects_permutation());
+    assert_eq!(
+        descriptor.invalidation,
+        InstanceInvalidation::PARAMETERS
+            .union(InstanceInvalidation::SHADING_CACHE)
+            .union(InstanceInvalidation::TEMPORAL_HISTORY)
+    );
+
+    // Edit and full XML round-trip preserve the variance value.
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::NormalVariance,
+            LayerParameterValue::Scalar(0.25),
+        )
+        .unwrap();
+    assert_eq!(
+        stack.layer("coat").unwrap().interface_normal_variance(),
+        0.25
+    );
+    let xml = stack.to_xml().unwrap();
+    assert!(xml.contains("name=\"normal_variance\""), "{xml}");
+    assert!(
+        xml.contains("name=\"normal_variance\" type=\"float\" value=\"0.25\""),
+        "{xml}"
+    );
+    let restored = LayerStack::from_xml(&xml).unwrap();
+    assert_eq!(restored, stack);
+    assert_eq!(
+        restored.layer("coat").unwrap().interface_normal_variance(),
+        0.25
+    );
+    assert_eq!(
+        restored.layer("base").unwrap().interface_normal_variance(),
+        0.0
+    );
+
+    // Boundary values are admitted.
+    for value in [0.0, 1.0] {
+        stack
+            .set_parameter(
+                "base",
+                LayerParameter::NormalVariance,
+                LayerParameterValue::Scalar(value),
+            )
+            .unwrap();
+        assert_eq!(
+            stack.layer("base").unwrap().interface_normal_variance(),
+            value
+        );
+    }
+    stack
+        .set_parameter(
+            "base",
+            LayerParameter::NormalVariance,
+            LayerParameterValue::Scalar(0.0),
+        )
+        .unwrap();
+
+    // Invalid numeric values fail with InvalidValue and leave the layer unchanged.
+    for invalid in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
+        let error = stack
+            .set_parameter(
+                "coat",
+                LayerParameter::NormalVariance,
+                LayerParameterValue::Scalar(invalid),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                LayerStackError::InvalidValue {
+                    parameter: LayerParameter::NormalVariance,
+                    ..
+                }
+            ),
+            "unexpected error for {invalid}: {error:?}"
+        );
+        assert_eq!(
+            stack.layer("coat").unwrap().interface_normal_variance(),
+            0.25
+        );
+    }
+
+    // Legacy XML without normal_variance defaults to zero variance.
+    let legacy = "<materialx version=\"1.39\"><prism_layer_stack name=\"s\" graph=\"g\" version=\"1\"><input name=\"substrate_schema\" type=\"string\" value=\"4\" /><input name=\"substrate_content_hash\" type=\"string\" value=\"10\" /><prism_layer name=\"coat\"><input name=\"surface_schema\" type=\"string\" value=\"4\" /><input name=\"surface_content_hash\" type=\"string\" value=\"11\" /><input name=\"interface_eta_a\" type=\"float\" value=\"1\" /><input name=\"interface_eta_b\" type=\"float\" value=\"1.5\" /><input name=\"medium_absorption\" type=\"color3\" value=\"0.1, 0.2, 0.3\" /><input name=\"medium_thickness\" type=\"float\" value=\"0.25\" /></prism_layer></prism_layer_stack></materialx>";
+    let legacy_stack = LayerStack::from_xml(legacy).unwrap();
+    assert_eq!(
+        legacy_stack.layer("coat").unwrap().interface_normal_variance(),
+        0.0
+    );
+    let legacy_export = legacy_stack.to_xml().unwrap();
+    assert!(
+        legacy_export.contains("name=\"normal_variance\""),
+        "{legacy_export}"
+    );
+    assert_eq!(
+        LayerStack::from_xml(&legacy_export).unwrap(),
+        legacy_stack
+    );
+
+    // Out-of-range and non-finite XML literals are rejected as InvalidValue.
+    for invalid in ["-0.1", "1.1", "NaN"] {
+        let bad = xml.replace(
+            "name=\"normal_variance\" type=\"float\" value=\"0.25\"",
+            &format!("name=\"normal_variance\" type=\"float\" value=\"{invalid}\"")
+        );
+        assert_ne!(bad, xml, "fixture must contain the variance input");
+        let error = LayerStack::from_xml(&bad).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                LayerStackError::InvalidValue {
+                    parameter: LayerParameter::NormalVariance,
+                    ..
+                }
+            ),
+            "unexpected error for {invalid}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn lowered_normal_variance_reaches_the_program_and_keeps_zero_hash_identical() {
+    let mut stack = two_layer_stack();
+    let profile = capable_profile(&[4]);
+    let zero = stack.preview(&profile);
+    let zero_program = zero.program.as_ref().unwrap();
+    let zero_hash = zero_program.hash();
+    let coat_interface = zero.layer_nodes[0].interface;
+    assert_eq!(zero_program.interface_normal_variance(coat_interface), 0.0);
+
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::NormalVariance,
+            LayerParameterValue::Scalar(0.4),
+        )
+        .unwrap();
+    let filtered = stack.preview(&profile);
+    let filtered_program = filtered.program.as_ref().unwrap();
+    assert_eq!(filtered_program.interface_normal_variance(coat_interface), 0.4);
+    // Roughness stays authored; the variance factors into the lobe width only.
+    assert_eq!(filtered_program.interface_roughness(coat_interface), 0.0);
+    assert_ne!(filtered_program.hash(), zero_hash);
+    assert_eq!(filtered_program.hash(), filtered.report.topology_hash.unwrap());
+    // The runtime override name is published for the new lane.
+    assert_eq!(
+        filtered.layer_nodes[0].dynamic_override_names().normal_variance,
+        format!("optical:{}:normal_variance", coat_interface.get())
+    );
+    let names = filtered.layer_nodes[0].dynamic_override_names();
+    let mut all = std::vec::Vec::from([
+        names.eta_a.clone(),
+        names.eta_b.clone(),
+        names.absorption.clone(),
+        names.thickness.clone(),
+        names.roughness.clone(),
+        names.normal_variance.clone(),
+    ]);
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 6, "every dynamic override name is distinct");
+}
+
+#[test]
 fn preview_lowers_rough_capable_interface_and_tracks_default_roughness_hash() {
     use prism_render_material::directional_parameters::DirectionalParameterLayout;
 
@@ -2074,6 +2271,7 @@ fn preview_lowers_rough_capable_interface_and_tracks_default_roughness_hash() {
             eta_a: format!("optical:{}:eta_a", coat_interface.get()),
             eta_b: format!("optical:{}:eta_b", coat_interface.get()),
             roughness: format!("optical:{}:roughness", coat_interface.get()),
+            normal_variance: format!("optical:{}:normal_variance", coat_interface.get()),
             absorption: format!("optical:{}:absorption", initial.layer_nodes[0].medium.get()),
             thickness: format!("optical:{}:thickness", initial.layer_nodes[0].medium.get()),
         }

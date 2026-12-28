@@ -564,6 +564,22 @@ impl MaterialInstanceStore {
                         {
                             *roughness = *x
                         }
+                        // Lane 3 is the authored geometric normal variance. It
+                        // is accepted under exactly the same rough-capable gate
+                        // as lane 2, because a smooth interface must keep both
+                        // words zero; the range check runs in `set_inputs`.
+                        (
+                            Input::Interface { normal_variance, .. },
+                            3,
+                            InstanceOverrideValue::Scalar(x),
+                        ) if record
+                            .optical_parameters
+                            .as_ref()
+                            .and_then(|block| block.layout().inputs().get(index))
+                            .is_some_and(|slot| slot.rough_capable) =>
+                        {
+                            *normal_variance = *x
+                        }
                         (Input::Medium { absorption, .. }, 0, InstanceOverrideValue::Vector(v))
                             if v[3] == 0.0 =>
                         {

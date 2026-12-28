@@ -308,7 +308,13 @@ fn compile_directional(
                     if !roughness.is_finite() || !(0.0..=1.0).contains(&roughness) {
                         return Err(OpticalCodegenError::InvalidTerminalPayload);
                     }
+                    let variance = program.interface_normal_variance(node.id);
+                    if !variance.is_finite() || !(0.0..=1.0).contains(&variance) {
+                        return Err(OpticalCodegenError::InvalidTerminalPayload);
+                    }
                     source.push_str(&format!("let layer_rough{i} = {roughness:?};\n"));
+                    source.push_str(&format!("let layer_var{i} = {variance:?};\n"));
+                    source.push_str(&filtered_roughness(i));
                 }
             }
             OpticalOp::Medium {
@@ -391,6 +397,24 @@ fn v3(v: [f32; 3]) -> String {
     format!("vec3<f32>({:?},{:?},{:?})", v[0], v[1], v[2])
 }
 
+/// Specular-anti-aliasing lobe widening of one rough-capable interface.
+///
+/// `layer_fa{i}` is the filtered GGX alpha in the same squared-perceptual
+/// roughness units the transport emitter uses everywhere else, and
+/// `layer_fr{i}` is the matching perceptual roughness handed to the shared
+/// primitive helpers (branch weight, geometry, reflection lobe), which all
+/// re-derive their alpha from it.
+///
+/// The `select` keeps a zero variance bit-exact: `sqrt(r * r)` is not always
+/// exactly `r` in `f32`, so the unfiltered roughness is passed through
+/// untouched instead of round-tripping through the filtered alpha.
+fn filtered_roughness(i: usize) -> String {
+    format!(
+        "let layer_fa{i} = prism_layer_filtered_alpha_sq(layer_rough{i}, layer_var{i});\n\
+         let layer_fr{i} = select(layer_rough{i}, sqrt(clamp(layer_fa{i}, 0.0, 1.0)), layer_var{i} > 0.0);\n"
+    )
+}
+
 fn emit_bound_validation(
     out: &mut String,
     layout: &crate::directional_parameters::DirectionalParameterLayout,
@@ -450,7 +474,7 @@ fn emit_bound_input(
             };
             let reads = format!("let layer_eta_a{i}=bitcast<f32>(layer_input{i}_0); let layer_eta_b{i}=bitcast<f32>(layer_input{i}_1); ");
             if slot.rough_capable {
-                out.push_str(&format!("{reads}{eta}let layer_rough{i}=bitcast<f32>(layer_input{i}_2); {guard}if(!prism_optical_finite(layer_eta_a{i}) || !prism_optical_finite(layer_eta_b{i}) || !prism_optical_finite(layer_eta{i}) || !prism_optical_finite(layer_eta2_{i}) || layer_eta_a{i}<1.17549435e-38 || layer_eta_b{i}<1.17549435e-38 || layer_eta2_{i}<1.17549435e-38 || !prism_optical_finite(layer_rough{i}) || layer_rough{i}<0.0 || layer_rough{i}>1.0 || layer_input{i}_3!=0u) {{return iv;}}\n"));
+                out.push_str(&format!("{reads}{eta}let layer_rough{i}=bitcast<f32>(layer_input{i}_2); let layer_var{i}=bitcast<f32>(layer_input{i}_3); {guard}if(!prism_optical_finite(layer_eta_a{i}) || !prism_optical_finite(layer_eta_b{i}) || !prism_optical_finite(layer_eta{i}) || !prism_optical_finite(layer_eta2_{i}) || layer_eta_a{i}<1.17549435e-38 || layer_eta_b{i}<1.17549435e-38 || layer_eta2_{i}<1.17549435e-38 || !prism_optical_finite(layer_rough{i}) || layer_rough{i}<0.0 || layer_rough{i}>1.0 || !prism_optical_finite(layer_var{i}) || layer_var{i}<0.0 || layer_var{i}>1.0) {{return iv;}}\n{filtered}", filtered = filtered_roughness(i)));
             } else {
                 out.push_str(&format!("{reads}{eta}{guard}if(!prism_optical_finite(layer_eta_a{i}) || !prism_optical_finite(layer_eta_b{i}) || !prism_optical_finite(layer_eta{i}) || !prism_optical_finite(layer_eta2_{i}) || layer_eta_a{i}<1.17549435e-38 || layer_eta_b{i}<1.17549435e-38 || layer_eta2_{i}<1.17549435e-38 || (layer_input{i}_2|layer_input{i}_3)!=0u) {{return iv;}}\n"));
             }

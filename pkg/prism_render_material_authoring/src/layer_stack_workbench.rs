@@ -904,6 +904,7 @@ impl LayerStackWorkbench {
             interface_eta_a,
             interface_eta_b,
             interface_roughness: layer.interface_roughness(),
+            interface_normal_variance: layer.interface_normal_variance(),
             medium_absorption,
             medium_thickness,
             parameters,
@@ -965,6 +966,7 @@ fn override_name(parameter: LayerParameter, names: &LayerOverrideNames) -> Optio
         LayerParameter::InterfaceEtaA => Some(names.eta_a.clone()),
         LayerParameter::InterfaceEtaB => Some(names.eta_b.clone()),
         LayerParameter::InterfaceRoughness => Some(names.roughness.clone()),
+        LayerParameter::NormalVariance => Some(names.normal_variance.clone()),
         LayerParameter::MediumAbsorption => Some(names.absorption.clone()),
         LayerParameter::MediumThickness => Some(names.thickness.clone()),
     }
@@ -1077,11 +1079,13 @@ pub struct LayerStackWorkbenchLayer {
     pub interface_eta_b: f32,
     /// GGX interface roughness in `[0, 1]`.
     pub interface_roughness: f32,
+    /// Geometric interface normal variance in `[0, 1]`.
+    pub interface_normal_variance: f32,
     /// Linear-sRGB absorption coefficient per scene unit.
     pub medium_absorption: [f32; 3],
     /// Homogeneous medium thickness in scene units.
     pub medium_thickness: f32,
-    /// All seven parameters in declaration order with their descriptors.
+    /// All eight parameters in declaration order with their descriptors.
     pub parameters: Vec<LayerStackWorkbenchParameter>,
     /// Runtime override names for dynamic parameters, or `None` when lowering
     /// failed before node identities were produced.

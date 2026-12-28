@@ -4080,3 +4080,37 @@ stale + blocking，undo 后仍 stale，门禁 `ValidationStale`）、
 6. **介质栈尚未被分层路径消费**：目前是独立 IR + 独立参考，与 `OpticalProgram` 的 gap 语义未合并。
 7. **状态图无 UI/GPU 消费**：`bake_channels` 尚未接到材质输入。
 8. 本轮所有构建都串行复用仓库 `target`（`--jobs 1`、`CARGO_INCREMENTAL=0`、`CARGO_PROFILE_TEST_DEBUG=0`）；期间磁盘一度只剩 303 MiB，删除 `target/debug/incremental` 与 `target/sg-verify` 后恢复到 1.3 GiB，**未做全量 `cargo clean`**。未运行 `prism_render_app` 的 GPU 运行时测试（仅 `cargo check -p prism_render_app` 通过），GPU 数值与性能证据仍属后续任务。
+
+## 8.69 2026-12-28 L14（二）几何高光抗锯齿（法线方差）接入分层传输
+
+| 套件 | 结果 |
+|---|---|
+| `prism_render_material --lib` | **1069 passed / 0 failed** |
+| `prism_render_material --tests`（11 个二进制） | **136 passed / 0 failed** |
+| `prism_render_shading --lib layered` | **58 passed / 0 failed**（改动前 54，+4 新用例） |
+| `prism_render_shading --tests`（6 个集成二进制） | **46 passed / 0 failed**（layered_allocation 3、layered_performance_gates 2、layered_pt_image_parity 10、layered_pt_parity 3、reference_pt_parity 1、response_composition_perf+response_output 27） |
+| `prism_render_material_authoring --lib --tests`（16 个二进制） | **196 passed / 0 failed** |
+| `prism_render_shading --lib`（全量） | 3514 passed / 1 failed / 6 ignored，唯一失败仍是既有无关的 `reference_pt_adapter::tests::openpbr_cpu_golden_matrix_is_distinct_from_clearcoat_fixture`（他人 `clearcoat.rs` 迁移 `prism_math::ops` 造成的浮点漂移） |
+| `prism_render_app --tests`（`cargo check`） | 除他人正在改的 `tests/ecs_columns_incremental.rs`（2×E0283 `bytemuck::cast_slice` 推断）外全部编译通过 |
+
+生成体（静态 / bound，字节）：2 层 28188/30416、3 层 37942/41414、4 层 47606/52324、5 层 57403/63386；
+较改动前 bound 基线 29992/40767/51454/62293 增加 424/647/870/1093 B（约 +217 B/接口），5 层余量 2150 B。
+
+证据要点：
+
+1. `directional_codegen::tests::authored_normal_variance_emits_filtered_width_and_validates_for_2_and_3_layers`
+   —— naga 30 `parse_str` + `Validator`，2/3 层 × 方差 {0.0, 0.1, 1.0}，断言 `layer_var/layer_fa/layer_fr`
+   三行存在且宽度确实进入分支权重，body < 64 KiB。
+2. `directional_codegen::tests::smooth_bound_interface_wgsl_keeps_single_branch_text_and_validates`
+   —— 平滑接口文本既无 `layer_var` 也无滤波函数调用（smooth 路径未被污染）。
+3. `directional_codegen::tests::layered_primitives_filter_helper_matches_the_codegen_stub`
+   —— 代码生成测试桩里的 `prism_layer_filtered_alpha_sq` 必须与 `native_layered_primitives.wgsl`
+   的出厂文本逐字一致，防止桩与仓库漂移。
+4. `layered::tests::zero_normal_variance_is_bit_identical_to_the_unfiltered_stack`
+   —— 方差 0 用 `to_bits()` 逐分量比较 4 个方向，确认恒等性来自构造而不是巧合。
+5. `optical::tests::interface_normal_variance_round_trips_and_zero_keeps_the_legacy_hash`
+   —— 方差 0 的 program hash 与改动前相同。
+
+限制同正文 17.7.50：方差为作者/实例给定，无屏幕空间导数与纹理自动估计；方差 > 0 时 CPU/WGSL 约 1 ulp；
+未做 GPU 数值；间接光不消费。本轮仍只用共享 `target`（`--jobs 1`、无 `cargo clean`），构建前后可用空间
+575–730 MiB。

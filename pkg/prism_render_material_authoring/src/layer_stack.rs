@@ -232,6 +232,10 @@ pub enum LayerParameter {
     /// Dynamic GGX roughness of the rough-capable interface in `[0, 1]`;
     /// `0` evaluates the macro normal (same result as a smooth interface).
     InterfaceRoughness,
+    /// Dynamic geometric normal variance of the rough-capable interface in
+    /// `[0, 1]`; widens the GGX width exactly like specular anti-aliasing, so
+    /// `0` is the unfiltered lobe (the exact identity).
+    NormalVariance,
     /// Dynamic linear-sRGB absorption coefficient per scene unit.
     MediumAbsorption,
     /// Dynamic homogeneous medium thickness in scene units.
@@ -240,12 +244,13 @@ pub enum LayerParameter {
 
 impl LayerParameter {
     /// All parameters, in declaration order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::SurfaceSchema,
         Self::SurfaceContentHash,
         Self::InterfaceEtaA,
         Self::InterfaceEtaB,
         Self::InterfaceRoughness,
+        Self::NormalVariance,
         Self::MediumAbsorption,
         Self::MediumThickness,
     ];
@@ -259,6 +264,7 @@ impl LayerParameter {
             Self::InterfaceEtaA => "interface_eta_a",
             Self::InterfaceEtaB => "interface_eta_b",
             Self::InterfaceRoughness => "interface_roughness",
+            Self::NormalVariance => "normal_variance",
             Self::MediumAbsorption => "medium_absorption",
             Self::MediumThickness => "medium_thickness",
         }
@@ -273,6 +279,7 @@ impl LayerParameter {
             Self::InterfaceEtaA
                 | Self::InterfaceEtaB
                 | Self::InterfaceRoughness
+                | Self::NormalVariance
                 | Self::MediumAbsorption
                 | Self::MediumThickness
         )
@@ -315,7 +322,7 @@ impl LayerParameter {
                 affects_permutation: false,
                 invalidation: DYNAMIC_INVALIDATION,
             },
-            Self::InterfaceRoughness => LayerParameterDescriptor {
+            Self::InterfaceRoughness | Self::NormalVariance => LayerParameterDescriptor {
                 parameter: self,
                 materialx_type: "float",
                 unit: InstanceUnit::Unitless,
@@ -364,6 +371,7 @@ impl LayerParameter {
             Self::InterfaceEtaA
             | Self::InterfaceEtaB
             | Self::InterfaceRoughness
+            | Self::NormalVariance
             | Self::MediumThickness => "scalar",
             Self::MediumAbsorption => "color",
         }
@@ -458,6 +466,7 @@ pub struct LayerSpec {
     interface_eta_a: f32,
     interface_eta_b: f32,
     interface_roughness: f32,
+    interface_normal_variance: f32,
     medium_absorption: [f32; 3],
     medium_thickness: f32,
 }
@@ -484,6 +493,7 @@ impl LayerSpec {
             interface_eta_a,
             interface_eta_b,
             interface_roughness: 0.0,
+            interface_normal_variance: 0.0,
             medium_absorption,
             medium_thickness,
         };
@@ -515,6 +525,12 @@ impl LayerSpec {
         self.interface_roughness
     }
 
+    /// Geometric normal variance in `[0, 1]`; `0` leaves the lobe unfiltered.
+    #[must_use]
+    pub const fn interface_normal_variance(&self) -> f32 {
+        self.interface_normal_variance
+    }
+
     /// Homogeneous medium `(absorption, thickness)` in linear-sRGB per scene
     /// unit and scene units.
     #[must_use]
@@ -536,6 +552,9 @@ impl LayerSpec {
             LayerParameter::InterfaceEtaB => LayerParameterValue::Scalar(self.interface_eta_b),
             LayerParameter::InterfaceRoughness => {
                 LayerParameterValue::Scalar(self.interface_roughness)
+            }
+            LayerParameter::NormalVariance => {
+                LayerParameterValue::Scalar(self.interface_normal_variance)
             }
             LayerParameter::MediumAbsorption => LayerParameterValue::Color(self.medium_absorption),
             LayerParameter::MediumThickness => LayerParameterValue::Scalar(self.medium_thickness),
@@ -568,6 +587,9 @@ impl LayerSpec {
             }
             (LayerParameter::InterfaceRoughness, LayerParameterValue::Scalar(value)) => {
                 self.interface_roughness = value;
+            }
+            (LayerParameter::NormalVariance, LayerParameterValue::Scalar(value)) => {
+                self.interface_normal_variance = value;
             }
             (LayerParameter::MediumAbsorption, LayerParameterValue::Color(value)) => {
                 self.medium_absorption = value;
@@ -925,6 +947,11 @@ impl LayerStack {
                         layer.interface_roughness().to_string(),
                     )?,
                     typed_input(
+                        "normal_variance",
+                        "float",
+                        layer.interface_normal_variance().to_string(),
+                    )?,
+                    typed_input(
                         "medium_absorption",
                         "color3",
                         format!("{}, {}, {}", absorption[0], absorption[1], absorption[2]),
@@ -1120,6 +1147,15 @@ impl LayerStack {
                     })?,
                     None => 0.0,
                 };
+            // Authored geometric normal variance; missing inputs in older
+            // stacks mean "no filtering" (`0`), and present literals are
+            // range-checked together with the layer's other parameters.
+            let normal_variance = match child_inputs.take_optional("normal_variance", "float")? {
+                Some(raw) => raw.parse::<f32>().map_err(|_| LayerStackError::MalformedDocument {
+                    reason: "input 'normal_variance' must be a float".to_owned(),
+                })?,
+                None => 0.0,
+            };
             let absorption = read_color(
                 child_inputs.take("medium_absorption", "color3")?,
                 "medium_absorption",
@@ -1138,6 +1174,10 @@ impl LayerStack {
             layer.set_parameter(
                 LayerParameter::InterfaceRoughness,
                 LayerParameterValue::Scalar(interface_roughness),
+            )?;
+            layer.set_parameter(
+                LayerParameter::NormalVariance,
+                LayerParameterValue::Scalar(normal_variance),
             )?;
             if layers
                 .iter()
@@ -1249,9 +1289,13 @@ impl LayerStack {
             )?;
             let (eta_a, eta_b) = layer.interface();
             let roughness = layer.interface_roughness();
+            let normal_variance = layer.interface_normal_variance();
             // Layer stacks always publish rough-capable interfaces so
-            // roughness stays a runtime parameter even at its default 0.
-            let interface = builder.rough_interface(eta_a, eta_b, roughness)?;
+            // roughness stays a runtime parameter even at its default 0. The
+            // authored normal variance rides along in the interface payload so
+            // it stays a runtime parameter too.
+            let interface =
+                builder.rough_interface_with_variance(eta_a, eta_b, roughness, normal_variance)?;
             let (absorption, thickness) = layer.medium();
             let medium = builder.medium(absorption, thickness)?;
             let layered = builder.layer(surface, bottom, interface, medium)?;
@@ -1448,6 +1492,7 @@ impl LayerNodeMap {
             eta_a: format!("optical:{}:eta_a", self.interface.get()),
             eta_b: format!("optical:{}:eta_b", self.interface.get()),
             roughness: format!("optical:{}:roughness", self.interface.get()),
+            normal_variance: format!("optical:{}:normal_variance", self.interface.get()),
             absorption: format!("optical:{}:absorption", self.medium.get()),
             thickness: format!("optical:{}:thickness", self.medium.get()),
         }
@@ -1463,6 +1508,8 @@ pub struct LayerOverrideNames {
     pub eta_b: String,
     /// Dynamic override of `interface.roughness`.
     pub roughness: String,
+    /// Dynamic override of the interface geometric normal variance.
+    pub normal_variance: String,
     /// Dynamic override of `medium.absorption`.
     pub absorption: String,
     /// Dynamic override of `medium.thickness`.
@@ -1955,6 +2002,7 @@ fn validate_parameter_value(
             LayerParameter::InterfaceEtaA
             | LayerParameter::InterfaceEtaB
             | LayerParameter::InterfaceRoughness
+            | LayerParameter::NormalVariance
             | LayerParameter::MediumThickness,
             LayerParameterValue::Scalar(scalar),
         ) => validate_numeric(parameter, scalar),
@@ -2002,6 +2050,10 @@ fn validate_numeric(parameter: LayerParameter, value: f32) -> Result<(), LayerSt
             ),
             LayerParameter::InterfaceRoughness => format!(
                 "must be within [{}, {}], got {value} (GGX roughness, unit {:?}, color space {:?})",
+                range.min, range.max, descriptor.unit, descriptor.color_space
+            ),
+            LayerParameter::NormalVariance => format!(
+                "must be within [{}, {}], got {value} (geometric normal variance, unit {:?}, color space {:?})",
                 range.min, range.max, descriptor.unit, descriptor.color_space
             ),
             LayerParameter::MediumAbsorption => format!(
@@ -2180,12 +2232,12 @@ fn tag_is_empty(xml: &str, from: usize, end: usize) -> bool {
         .is_some_and(|byte| *byte == b'/')
 }
 
-/// Rejects a non-finite `interface_roughness` literal with the same
-/// `InvalidValue` error as the parameter API.
+/// Rejects a non-finite `interface_roughness` or `normal_variance` literal with
+/// the same `InvalidValue` error as the parameter API.
 ///
 /// The MaterialX document parser rejects non-finite numeric literals while
-/// parsing, before the layer stack is extracted. Pre-scanning only this
-/// optional roughness input keeps its validation error consistent with every
+/// parsing, before the layer stack is extracted. Pre-scanning only these two
+/// optional scalar inputs keeps their validation error consistent with every
 /// other layer parameter while leaving malformed input errors to the parser.
 fn reject_non_finite_roughness_literal(xml: &str) -> Result<(), LayerStackError> {
     let mut rest = xml;
@@ -2199,16 +2251,18 @@ fn reject_non_finite_roughness_literal(xml: &str) -> Result<(), LayerStackError>
         if tag.starts_with("!--") || tag.starts_with('?') || tag.starts_with('/') {
             continue;
         }
-        if find_attribute(tag, "name").as_deref() != Some("interface_roughness") {
-            continue;
-        }
+        let parameter = match find_attribute(tag, "name").as_deref() {
+            Some("interface_roughness") => LayerParameter::InterfaceRoughness,
+            Some("normal_variance") => LayerParameter::NormalVariance,
+            _ => continue,
+        };
         let Some(raw) = find_attribute(tag, "value") else {
             continue;
         };
         if let Ok(value) = raw.parse::<f32>() {
             if !value.is_finite() {
                 return Err(LayerStackError::InvalidValue {
-                    parameter: LayerParameter::InterfaceRoughness,
+                    parameter,
                     reason: format!(
                         "must be finite, got {raw} (unit {:?}, color space {:?})",
                         InstanceUnit::Unitless,

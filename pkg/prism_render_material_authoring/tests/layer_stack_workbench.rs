@@ -202,6 +202,10 @@ fn view_exposes_ordered_layers_parameters_metadata_and_override_names() {
             coat_names.roughness.clone(),
         ),
         (
+            LayerParameter::NormalVariance,
+            coat_names.normal_variance.clone(),
+        ),
+        (
             LayerParameter::MediumAbsorption,
             coat_names.absorption.clone(),
         ),
@@ -235,6 +239,7 @@ fn view_exposes_ordered_layers_parameters_metadata_and_override_names() {
             eta_a: coat_names.eta_a.clone(),
             eta_b: coat_names.eta_b.clone(),
             roughness: coat_names.roughness.clone(),
+            normal_variance: coat_names.normal_variance.clone(),
             absorption: coat_names.absorption.clone(),
             thickness: coat_names.thickness.clone(),
         }

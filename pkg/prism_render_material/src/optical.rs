@@ -482,6 +482,7 @@ pub struct OpticalGraph {
     nodes: Vec<OpticalNode>,
     root: OpticalNodeId,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -490,7 +491,14 @@ impl OpticalGraph {
     /// Creates a graph from raw nodes. Type, cycle, and budget checks happen in
     /// [`Self::admit`] so callers can distinguish structure from admission.
     pub fn new(nodes: Vec<OpticalNode>, root: OpticalNodeId) -> Result<Self, OpticalError> {
-        Self::new_with_metadata(nodes, root, BTreeMap::new(), BTreeMap::new(), None)
+        Self::new_with_metadata(
+            nodes,
+            root,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            None,
+        )
     }
 
     /// Creates a graph that preserves the rough-capable interface metadata of
@@ -500,6 +508,7 @@ impl OpticalGraph {
             program.nodes.clone(),
             program.root,
             program.interface_roughness.clone(),
+            program.interface_normal_variance.clone(),
             program.interface_film.clone(),
             program.exterior,
         )
@@ -509,6 +518,7 @@ impl OpticalGraph {
         nodes: Vec<OpticalNode>,
         root: OpticalNodeId,
         interface_roughness: BTreeMap<OpticalNodeId, f32>,
+        interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
         interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
         exterior: Option<ExteriorMedium>,
     ) -> Result<Self, OpticalError> {
@@ -529,6 +539,7 @@ impl OpticalGraph {
             nodes,
             root,
             interface_roughness,
+            interface_normal_variance,
             interface_film,
             exterior,
         })
@@ -544,6 +555,16 @@ impl OpticalGraph {
     /// zero-thickness film.
     pub fn interface_film(&self, interface: OpticalNodeId) -> Option<ThinFilm> {
         self.interface_film.get(&interface).copied()
+    }
+
+    /// Returns the authored geometric normal variance of a rough-capable
+    /// interface, or `0` for a smooth interface and for interfaces authored
+    /// before normal variance existed.
+    pub fn interface_normal_variance(&self, interface: OpticalNodeId) -> f32 {
+        self.interface_normal_variance
+            .get(&interface)
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Returns the declared exterior medium, if any.
@@ -642,6 +663,7 @@ impl OpticalGraph {
             &canonical_index,
             &self.nodes,
             &self.interface_roughness,
+            &self.interface_normal_variance,
             &self.interface_film,
             self.exterior,
         )?;
@@ -656,6 +678,7 @@ impl OpticalGraph {
             hash,
             cost,
             interface_roughness: self.interface_roughness.clone(),
+            interface_normal_variance: self.interface_normal_variance.clone(),
             interface_film: self.interface_film.clone(),
             exterior: self.exterior,
         })
@@ -678,6 +701,7 @@ pub struct OpticalProgram {
     hash: OpticalGraphHash,
     cost: OpticalCost,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -725,6 +749,20 @@ impl OpticalProgram {
         self.interface_roughness.contains_key(&interface)
     }
 
+    /// Returns the authored geometric normal variance attached to a
+    /// rough-capable interface.
+    ///
+    /// Variance is specular-anti-aliasing metadata: it widens the GGX lobe of
+    /// the interface but never changes its topology, so it is stored beside
+    /// the roughness map and only participates in the program hash when it is
+    /// non-zero. Legacy programs therefore keep their exact hash.
+    pub fn interface_normal_variance(&self, interface: OpticalNodeId) -> f32 {
+        self.interface_normal_variance
+            .get(&interface)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
     /// Returns the film attached to an interface node, if any.
     ///
     /// The film is a compile-time constant of the program: it is authored by
@@ -752,6 +790,7 @@ pub struct OpticalGraphBuilder {
     nodes: Vec<OpticalNode>,
     next_id: u32,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -763,6 +802,7 @@ impl OpticalGraphBuilder {
             nodes: Vec::new(),
             next_id: 0,
             interface_roughness: BTreeMap::new(),
+            interface_normal_variance: BTreeMap::new(),
             interface_film: BTreeMap::new(),
             exterior: None,
         }
@@ -865,7 +905,25 @@ impl OpticalGraphBuilder {
         eta_b: f32,
         roughness: f32,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, Some(roughness), None)
+        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None)
+    }
+
+    /// Adds a two-sided rough interface that also carries an authored
+    /// geometric normal variance in `[0, 1]`.
+    ///
+    /// Variance is specular-anti-aliasing metadata: it widens the GGX lobe of
+    /// the interface without adding a node or a parameter word of its own. A
+    /// zero variance is not stored at all, so programs authored through
+    /// [`Self::rough_interface`] and programs authored here with `0.0` are
+    /// indistinguishable, down to the topology hash.
+    pub fn rough_interface_with_variance(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+        normal_variance: f32,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(eta_a, eta_b, Some((roughness, normal_variance)), None)
     }
 
     /// Adds a two-sided interface that carries a thin dielectric film on its
@@ -897,25 +955,29 @@ impl OpticalGraphBuilder {
         roughness: f32,
         film: ThinFilm,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, Some(roughness), Some(film))
+        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), Some(film))
     }
 
     fn push_interface(
         &mut self,
         eta_a: f32,
         eta_b: f32,
-        roughness: Option<f32>,
+        rough: Option<(f32, f32)>,
         film: Option<ThinFilm>,
     ) -> Result<InterfacePort, OpticalError> {
         let id = self.reserve_id()?;
         validate_positive(id, "eta_a", eta_a)?;
         validate_positive(id, "eta_b", eta_b)?;
-        if let Some(roughness) = roughness {
+        if let Some((roughness, normal_variance)) = rough {
             validate_unit(id, "roughness", roughness)?;
+            validate_unit(id, "normal_variance", normal_variance)?;
+            if normal_variance != 0.0 {
+                self.interface_normal_variance.insert(id, normal_variance);
+            }
         }
         self.nodes
             .push(OpticalNode::new(id, OpticalOp::Interface { eta_a, eta_b }));
-        if let Some(roughness) = roughness {
+        if let Some((roughness, _)) = rough {
             self.interface_roughness.insert(id, roughness);
         }
         if let Some(film) = film {
@@ -1054,6 +1116,7 @@ impl OpticalGraphBuilder {
             self.nodes,
             root.node,
             self.interface_roughness,
+            self.interface_normal_variance,
             self.interface_film,
             self.exterior,
         )?
@@ -1505,6 +1568,7 @@ fn hash_program(
     canonical_index: &BTreeMap<OpticalNodeId, u32>,
     nodes: &[OpticalNode],
     interface_roughness: &BTreeMap<OpticalNodeId, f32>,
+    interface_normal_variance: &BTreeMap<OpticalNodeId, f32>,
     interface_film: &BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 ) -> Result<OpticalGraphHash, OpticalError> {
@@ -1550,6 +1614,15 @@ fn hash_program(
                 if let Some(roughness) = interface_roughness.get(&id) {
                     hash.write_u8(1);
                     hash.write_f32(*roughness);
+                    // Normal variance is written only when it is non-zero,
+                    // and only on a rough-capable interface, so every program
+                    // authored without specular anti-aliasing keeps the exact
+                    // byte stream (and hash) it had before variance existed.
+                    if let Some(variance) = interface_normal_variance.get(&id) {
+                        debug_assert_ne!(*variance, 0.0);
+                        hash.write_u8(0xF3);
+                        hash.write_f32(*variance);
+                    }
                 }
                 // A film is written only when present, behind its own marker,
                 // so every program authored without a film keeps the exact
@@ -2386,5 +2459,52 @@ mod tests {
         let layered = builder.layer(top, bottom, interface, medium).unwrap();
         let filmed = builder.finish(layered, OpticalBudget::default()).unwrap();
         assert_ne!(legacy_hash(&filmed), filmed.hash().get());
+    }
+
+    #[test]
+    fn interface_normal_variance_round_trips_and_zero_keeps_the_legacy_hash() {
+        fn program(variance: Option<f32>) -> OpticalProgram {
+            let mut builder = OpticalGraphBuilder::new();
+            let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+            let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+            let interface = match variance {
+                Some(variance) => builder
+                    .rough_interface_with_variance(1.0, 1.5, 0.35, variance)
+                    .unwrap(),
+                None => builder.rough_interface(1.0, 1.5, 0.35).unwrap(),
+            };
+            let medium = builder.medium([0.0; 3], 0.0).unwrap();
+            let root = builder.layer(top, bottom, interface, medium).unwrap();
+            builder.finish(root, OpticalBudget::default()).unwrap()
+        }
+        fn interface_of(program: &OpticalProgram) -> OpticalNodeId {
+            program
+                .nodes()
+                .iter()
+                .find_map(|node| matches!(node.op, OpticalOp::Interface { .. }).then_some(node.id))
+                .unwrap()
+        }
+
+        // An explicit zero variance is the unfiltered lobe: it must not add a
+        // single byte to the hash, so every legacy program keeps its identity.
+        let implicit = program(None);
+        let explicit_zero = program(Some(0.0));
+        assert_eq!(implicit.hash().get(), explicit_zero.hash().get());
+        assert_eq!(
+            implicit.interface_normal_variance(interface_of(&implicit)),
+            0.0
+        );
+
+        // A non-zero variance is part of the cache key and survives the graph
+        // round trip that authoring lowers through.
+        let authored = program(Some(0.25));
+        assert_ne!(authored.hash().get(), implicit.hash().get());
+        let interface = interface_of(&authored);
+        assert_eq!(authored.interface_normal_variance(interface), 0.25);
+        let graph = OpticalGraph::from_program(&authored).unwrap();
+        assert_eq!(graph.interface_normal_variance(interface), 0.25);
+        let admitted = graph.admit(OpticalBudget::default()).unwrap();
+        assert_eq!(admitted.interface_normal_variance(interface), 0.25);
+        assert_eq!(admitted.hash().get(), authored.hash().get());
     }
 }

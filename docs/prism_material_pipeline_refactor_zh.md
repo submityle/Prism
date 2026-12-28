@@ -3611,6 +3611,64 @@ transport 循环边际约 +7.1–7.2 KiB/层（线性），静态 8^4 展开是 
 - **介质栈尚未被分层路径消费**：`MediumStack` 是独立 IR + 参考随机游走，实时分层求值器仍用相对 `eta` 与吸收厚度，没有绝对 IOR 链/体积散射。
 - **状态图没有几何/微位移联动、没有编辑器时间轴 UI、没有 GPU 通道消费**，烘焙输出目前只有 Rust 侧结构体。
 
+#### 17.7.50 L14（二）：几何高光抗锯齿（法线方差）接入分层传输（2026-12-28）
+
+高光闪振来自亚像素法线分布：受采样分辨率限制的紧凑高光会在帧间跳变。几何高光抗锯齿（specular AA）
+的唯一正确语义是**把波瓣变宽到覆盖亚像素法线分布，且只允许变粗不允许变锐**。本节把它接进分层
+光学传输，复用 `prism_render_shading::gi::specular_aa` 的既有参考实现，不新造数学。
+
+**参数通路（未新增 ABI 字段）**：`DirectionalInputValue::Interface` 的第 4 个字（历史上被要求恒 0）
+改为 `normal_variance`，`words() = [eta_a, eta_b, roughness, normal_variance]`，`validate()` 要求有限
+且 `0..=1`；smooth 接口仍要求 `roughness == 0 && normal_variance == 0`，rough-capable 接口才接受非零。
+因为旧数据第 4 字必为 0，解码即方差 0 = 精确恒等，`MATERIAL_ABI_VERSION` 刻意不升：旧读者会以
+`layer_input{i}_3 != 0u` 拒绝新载荷，而不是误读。
+
+**光学 IR**：`OpticalProgram` / `OpticalGraph` 新增 `interface_normal_variance(node) -> f32`（缺省 0），
+`OpticalGraphBuilder::rough_interface_with_variance(eta_a, eta_b, roughness, variance)`，
+`rough_interface` / `rough_film_interface` 委托为 0 且行为不变；`from_program` 保留；只有非零方差才在
+program hash 里写 `0xF3` 标记，既有程序 hash 逐字节不变。
+
+**滤波公式（CPU / WGSL 同一量）**：
+
+```
+base  = clamp(roughness, 0, 1)²  (下限 1e-4)
+kernel = min(2 * variance, 0.18)          // DEFAULT_KAPPA_MAX
+alpha_sq = base + kernel                   // 复用 filter_alpha_sq
+filtered_roughness = sqrt(alpha_sq) 如果 variance > 0，否则原 roughness
+```
+
+WGSL 侧新增单个函数 `prism_layer_filtered_alpha_sq(roughness, variance)`（`native_layered_primitives.wgsl`），
+代码生成按接口产出 `layer_var{i}` / `layer_fa{i}` / `layer_fr{i}` 三行，
+**只替换宽度**——`ggx_lobe_sampling`/`layer_lobe_u1|cos|sin` 采样坐标不受影响；平滑接口的生成文本不含
+`layer_var` 与滤波函数。方差 0 用 `select` 保持位精确（`sqrt(r*r) != r`）。CPU 侧在 `prepare_inner`
+统一滤波一次，瓣法线、分支权重、`internal_return_factor`、`lobe_table`/`lobe_return`、多次散射
+albedo 链与界面反射瓣全部继承同一宽度，不会重复滤波。
+
+**作者与实例**：`LayerParameter::NormalVariance`（`normal_variance`，MaterialX `float`，Unitless/NonColor，
+`0..=1`，动态且不影响置换），`LayerParameter::ALL` 8 项，`LayerOverrideNames` 6 个覆盖名
+`optical:{node}:normal_variance`；rough-capable 接口在实例 schema 暴露可写 `OpticalInput(index, 3)`。
+
+**体积**（静态 / bound，较改动前 bound 基线 +424/+647/+870/+1093 B，约 +217 B/接口）：
+
+| 层数 | 静态 | bound | 旧 bound |
+|---|---|---|---|
+| 2 | 28188 | 30416 | 29992 |
+| 3 | 37942 | 41414 | 40767 |
+| 4 | 47606 | 52324 | 51454 |
+| 5 | 57403 | 63386 | 62293 |
+
+5 层仍在未提高的 64 KiB 上限内（余量 2150 B）。
+
+**验证**：material `--lib` 1069 / `--tests` 136；shading `--lib layered` 58、`--tests` 46；authoring
+`--lib --tests` 196；naga 30 对 2/3 层 × 方差 {0, 0.1, 1.0} 的生成体做 parse + validate，并有一条测试
+强制代码生成测试桩里的滤波函数与出厂 WGSL 文本完全一致（防漂移）。
+
+**限制**：①方差是**作者/实例给定**的，没有屏幕空间导数路径（`delta_alpha_sq_from_derivatives` 在分层
+路径里未被使用），也没有从法线贴图/纹理自动估计；②方差 > 0 时 CPU 用 `max(sqrt(alpha_sq)², 1e-4)`、
+WGSL 提升的瓣框架直接用 `alpha_sq`，两侧只到约 1 ulp 一致（方差 0 位精确）；③CPU `ggx_ndf` 下限
+`1e-3` 与 WGSL 反射瓣下限 `1e-4` 的既有差异未动（roughness ≥ ~0.032 时一致）；④未做 GPU 数值验证，
+只有 naga 与文本一致性；⑤间接光/SSR 不消费该方差。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

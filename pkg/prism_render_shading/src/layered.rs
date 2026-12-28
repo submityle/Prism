@@ -64,6 +64,10 @@ use crate::{
     DirectLightSample, LobeSampleBudget, PrincipledPre, ShadingFrame, SurfaceSample,
 };
 
+use crate::gi::specular_aa::normal_variance::{
+    filter_alpha_sq, DEFAULT_KAPPA_MAX as SPECULAR_AA_KAPPA_MAX,
+};
+
 #[cfg(test)]
 #[path = "../text/unit/layered_interface.rs"]
 mod interface_tests;
@@ -216,6 +220,9 @@ enum Op {
         top: usize,
         eta: f32,
         roughness: f32,
+        /// Authored geometric normal variance in `[0, 1]`; widens the GGX
+        /// width of this interface exactly like specular anti-aliasing.
+        normal_variance: f32,
         absorption: [f32; 3],
         thickness: f32,
         interface_slot: usize,
@@ -532,6 +539,7 @@ impl CompiledLayeredResponse {
                         top: index(top)?,
                         eta,
                         roughness: program.interface_roughness(interface),
+                        normal_variance: program.interface_normal_variance(interface),
                         absorption: *absorption,
                         thickness: *thickness,
                         interface_slot: input_slot(interface)?,
@@ -728,6 +736,7 @@ impl CompiledLayeredResponse {
                     Op::Layer {
                         eta,
                         roughness,
+                        normal_variance,
                         absorption,
                         thickness,
                         interface_slot,
@@ -740,6 +749,7 @@ impl CompiledLayeredResponse {
                             eta_a,
                             eta_b,
                             roughness: roughness_value,
+                            normal_variance: variance_value,
                         } = inputs[*interface_slot]
                         else {
                             return Err(LayeredEvaluationError::InputLayoutMismatch);
@@ -773,11 +783,28 @@ impl CompiledLayeredResponse {
                         // the live interface value as well.
                         *incident_ior = eta_a;
                         *roughness = roughness_value;
+                        *normal_variance = variance_value;
                         *absorption = value;
                         *thickness = depth;
                     }
                     _ => {}
                 }
+            }
+        }
+        // Geometric specular anti-aliasing: the authored (and possibly
+        // overridden) normal variance widens the GGX width of its interface.
+        // Filtering here, once, means every consumer below — lobe normals,
+        // branch weights, internal return factors, the albedo chain and the
+        // continuous interface lobe — sees the same filtered width. A zero
+        // variance is the exact identity.
+        for op in &mut workspace.ops {
+            if let Op::Layer {
+                roughness,
+                normal_variance,
+                ..
+            } = op
+            {
+                *roughness = filtered_layer_roughness(*roughness, *normal_variance);
             }
         }
         workspace.view = normalize_or(context.frame.view, [0.0; 3]);
@@ -1768,6 +1795,35 @@ fn interpolate_profile(profile: &[[f32; 3]; PROFILE_NODES], cosine: f32) -> [f32
             profile[lower][channel] * (1.0 - fraction) + profile[upper][channel] * fraction;
     }
     result
+}
+
+/// Geometric specular anti-aliasing: widen one layer's GGX width by its
+/// authored normal variance.
+///
+/// This is the single entry point for that filtering: every consumer of a
+/// layer's roughness (lobe normals, branch weights, internal return factors,
+/// the albedo chain and the continuous interface lobe) is fed the filtered
+/// value, so they all agree on one GGX width.
+///
+/// The variance is an authored `σ²`-like quantity in `[0, 1]`; the capped
+/// kernel roughness `min(2σ², KAPPA_MAX)` is added to the squared GGX width by
+/// the shared specular-AA reference, so this function contributes no new math.
+/// A zero (or non-finite) variance is the exact identity: the raw perceptual
+/// roughness is returned unchanged, because `sqrt(r²) != r` in `f32` for some
+/// inputs and the unfiltered path must stay bit-exact.
+fn filtered_layer_roughness(roughness: f32, normal_variance: f32) -> f32 {
+    if !roughness.is_finite() {
+        return 0.0;
+    }
+    let base = roughness.clamp(0.0, 1.0);
+    if !normal_variance.is_finite() || normal_variance <= 0.0 {
+        return base;
+    }
+    // `alpha` is the squared perceptual roughness here, which is exactly the
+    // `alpha` the internal optics helpers reconstruct as `roughness * roughness`.
+    let alpha = (base * base).max(1.0e-4);
+    let filtered = filter_alpha_sq(alpha, normal_variance, SPECULAR_AA_KAPPA_MAX);
+    filtered.max(0.0).sqrt().clamp(0.0, 1.0)
 }
 
 /// Average of the internal return over an isotropic GGX lobe of the bottom

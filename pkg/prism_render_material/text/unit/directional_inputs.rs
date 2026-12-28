@@ -57,6 +57,7 @@ fn optical_sources_update_without_changing_executable_or_owner_proof() {
             eta_a: 1.33,
             eta_b: 1.7,
             roughness: 0.0,
+            normal_variance: 0.0,
         },
         DirectionalInputValue::Medium {
             absorption: [0.4, 0.2, 0.1],
@@ -115,6 +116,7 @@ fn invalid_optical_source_edits_preserve_previous_data() {
                 eta_a: 0.0,
                 eta_b: 1.5,
                 roughness: 0.0,
+                normal_variance: 0.0,
             },
         ),
         (
@@ -123,6 +125,7 @@ fn invalid_optical_source_edits_preserve_previous_data() {
                 eta_a: f32::MIN_POSITIVE,
                 eta_b: f32::MAX,
                 roughness: 0.0,
+                normal_variance: 0.0,
             },
         ),
         (
@@ -131,6 +134,7 @@ fn invalid_optical_source_edits_preserve_previous_data() {
                 eta_a: 1.0,
                 eta_b: f32::MIN_POSITIVE,
                 roughness: 0.0,
+                normal_variance: 0.0,
             },
         ),
         (
@@ -177,6 +181,7 @@ fn bulk_source_replacement_is_bounded_and_transactional() {
         eta_a: 1.1,
         eta_b: 1.7,
         roughness: 0.0,
+        normal_variance: 0.0,
     };
     *values.last_mut().unwrap() = DirectionalInputValue::Coverage(f32::NAN);
     assert!(data.set_inputs(&values).is_err());

@@ -151,7 +151,7 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
             .iter()
             .map(|l| {
                 if l.rough_capable {
-                    format!("layer_rough{}", l.interface)
+                    format!("layer_fr{}", l.interface)
                 } else {
                     "0.0".to_string()
                 }
@@ -354,7 +354,7 @@ fn emit_dag_transport(
     for layer in layers.iter().filter(|layer| layer.branches > 1) {
         let (n, j, node) = (layer.top, layer.interface, layer.node);
         out.push_str(&format!(
-            "let layer_mt{node}=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_n{n}.z)>=0.999),layer_n{n})); let layer_mb{node}=cross(layer_n{n},layer_mt{node}); let layer_ma{node}=max(clamp(layer_rough{j},0.0,1.0)*clamp(layer_rough{j},0.0,1.0),1.0e-4); let layer_md{node}=layer_ma{node}*layer_ma{node}-1.0;\n"
+            "let layer_mt{node}=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_n{n}.z)>=0.999),layer_n{n})); let layer_mb{node}=cross(layer_n{n},layer_mt{node}); let layer_ma{node}=max(prism_layer_filtered_alpha_sq(layer_rough{j},layer_var{j}),1.0e-4); let layer_md{node}=layer_ma{node}*layer_ma{node}-1.0;\n"
         ));
     }
     let root_source = indices[&program.root()];
@@ -568,7 +568,7 @@ impl<'a> DagEmitter<'a> {
         let parent_ray = self.view_ray(parent);
         let parent_open = self.view_open(parent);
         let roughness = if layer.rough_capable {
-            format!("layer_rough{j}")
+            format!("layer_fr{j}")
         } else {
             "0.0".to_string()
         };
@@ -577,9 +577,9 @@ impl<'a> DagEmitter<'a> {
             out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_n{n},layer_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_so{child}=layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n"));
         } else {
             let node = layer.node;
-            out.push_str(&format!("let layer_u1{child}=layer_lobe_u1[layer_b{child}]; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_rough{j}>1.0e-6) {{ let layer_theta{child}=sqrt((1.0-layer_u1{child})/(1.0+layer_md{node}*layer_u1{child})); let layer_stheta{child}=sqrt(max(0.0,1.0-layer_theta{child}*layer_theta{child})); let layer_loc{child}=vec3<f32>(layer_stheta{child}*layer_cphi{child},layer_stheta{child}*layer_sphi{child},layer_theta{child}); layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
+            out.push_str(&format!("let layer_u1{child}=layer_lobe_u1[layer_b{child}]; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_fr{j}>1.0e-6) {{ let layer_theta{child}=sqrt((1.0-layer_u1{child})/(1.0+layer_md{node}*layer_u1{child})); let layer_stheta{child}=sqrt(max(0.0,1.0-layer_theta{child}*layer_theta{child})); let layer_loc{child}=vec3<f32>(layer_stheta{child}*layer_cphi{child},layer_stheta{child}*layer_sphi{child},layer_theta{child}); layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
             out.push_str(&format!("let layer_vm{child}=prism_layer_map_interface({parent_ray},layer_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
-            out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},layer_rough{j},layer_abs{m},layer_thickness{m},true); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
+            out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},layer_fr{j},layer_abs{m},layer_thickness{m},true); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
     }
 
@@ -778,21 +778,21 @@ impl<'a> DagEmitter<'a> {
         let parent_ray = self.light_ray(parent);
         let parent_ray_open = self.light_ray_open(parent);
         let roughness = if layer.rough_capable {
-            format!("layer_rough{j}")
+            format!("layer_fr{j}")
         } else {
             "0.0".to_string()
         };
         let view_weight_roughness = if layer.branches <= 1 {
             roughness.clone()
         } else {
-            format!("layer_rough{j}")
+            format!("layer_fr{j}")
         };
         if layer.branches <= 1 {
             out.push_str(&format!("let layer_l_vm{child}=prism_layer_map_interface({parent_view},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}=prism_layer_map_interface({parent_ray}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
             out.push_str(&format!("let layer_l_wv{child}=prism_layer_branch_weight({parent_view},layer_n{n},layer_n{n},layer_l_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_l_wl{child}=prism_layer_branch_weight({parent_ray}.direction,layer_n{n},layer_n{n},layer_l_lm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false); let layer_l_so{child}=layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n"));
         } else {
             let node = layer.node;
-            out.push_str(&format!("let layer_l_u{child}=layer_lobe_u1[layer_lb{child}]; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_rough{j}>1.0e-6) {{ let layer_l_theta{child}=sqrt((1.0-layer_l_u{child})/(1.0+layer_md{node}*layer_l_u{child})); let layer_l_stheta{child}=sqrt(max(0.0,1.0-layer_l_theta{child}*layer_l_theta{child})); let layer_l_loc{child}=vec3<f32>(layer_l_stheta{child}*layer_l_c{child},layer_l_stheta{child}*layer_l_s{child},layer_l_theta{child}); let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
+            out.push_str(&format!("let layer_l_u{child}=layer_lobe_u1[layer_lb{child}]; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_fr{j}>1.0e-6) {{ let layer_l_theta{child}=sqrt((1.0-layer_l_u{child})/(1.0+layer_md{node}*layer_l_u{child})); let layer_l_stheta{child}=sqrt(max(0.0,1.0-layer_l_theta{child}*layer_l_theta{child})); let layer_l_loc{child}=vec3<f32>(layer_l_stheta{child}*layer_l_c{child},layer_l_stheta{child}*layer_l_s{child},layer_l_theta{child}); let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
             out.push_str(&format!("let layer_l_vm{child}=prism_layer_map_interface({parent_view},layer_l_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}=prism_layer_map_interface({parent_ray}.direction,layer_hln{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
             out.push_str(&format!("let layer_l_wv{child}=prism_layer_branch_weight({parent_view},layer_n{n},layer_l_hn{child},layer_l_vm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},true); let layer_l_wl{child}=prism_layer_branch_weight({parent_ray}.direction,layer_n{n},layer_hln{child},layer_l_lm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},false); let layer_l_so{child}={}*layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
@@ -891,7 +891,7 @@ fn emit_layer_geometry(
     light: &str,
 ) {
     out.push_str(&format!(
-        "let layer_ac{id}=clamp(layer_rough{interface},0.0,1.0);let layer_ac2_{id}=layer_ac{id}*layer_ac{id};let layer_vc{id}=clamp(dot({view},{normal}),0.0,1.0);let layer_lc{id}=clamp(dot({light},{normal}),0.0,1.0);let layer_lv{id}=select(0.5*(sqrt(1.0+layer_ac2_{id}*layer_ac2_{id}*max(0.0,1.0-layer_vc{id}*layer_vc{id})/max(layer_vc{id}*layer_vc{id},1.0e-12))-1.0),1.0e6,layer_vc{id}<=1.0e-6);let layer_ll{id}=select(0.5*(sqrt(1.0+layer_ac2_{id}*layer_ac2_{id}*max(0.0,1.0-layer_lc{id}*layer_lc{id})/max(layer_lc{id}*layer_lc{id},1.0e-12))-1.0),1.0e6,layer_lc{id}<=1.0e-6);"
+        "let layer_ac{id}=clamp(layer_fr{interface},0.0,1.0);let layer_ac2_{id}=layer_ac{id}*layer_ac{id};let layer_vc{id}=clamp(dot({view},{normal}),0.0,1.0);let layer_lc{id}=clamp(dot({light},{normal}),0.0,1.0);let layer_lv{id}=select(0.5*(sqrt(1.0+layer_ac2_{id}*layer_ac2_{id}*max(0.0,1.0-layer_vc{id}*layer_vc{id})/max(layer_vc{id}*layer_vc{id},1.0e-12))-1.0),1.0e6,layer_vc{id}<=1.0e-6);let layer_ll{id}=select(0.5*(sqrt(1.0+layer_ac2_{id}*layer_ac2_{id}*max(0.0,1.0-layer_lc{id}*layer_lc{id})/max(layer_lc{id}*layer_lc{id},1.0e-12))-1.0),1.0e6,layer_lc{id}<=1.0e-6);"
     ));
 }
 
@@ -909,6 +909,6 @@ fn emit_reflection_lobe(
     open: &str,
 ) {
     out.push_str(&format!(
-        "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});let layer_rga{id}=max(layer_rough{interface}*layer_rough{interface},1.0e-4);let layer_rg2_{id}=layer_rga{id}*layer_rga{id};let layer_rc{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rden{id}=layer_rc{id}*layer_rc{id}*(layer_rg2_{id}-1.0)+1.0;let layer_rd{id}=layer_rg2_{id}/max(3.14159274*layer_rden{id}*layer_rden{id},1.0e-8);let layer_rch{id}=clamp(layer_rvh{id},0.0,1.0);let layer_rst{id}=(1.0-layer_rch{id}*layer_rch{id})/(layer_eta{interface}*layer_eta{interface});let layer_rct{id}=sqrt(max(0.0,1.0-layer_rst{id}));let layer_rrs{id}=(layer_rch{id}-layer_eta{interface}*layer_rct{id})/max(layer_rch{id}+layer_eta{interface}*layer_rct{id},1.0e-6);let layer_rrp{id}=(layer_eta{interface}*layer_rch{id}-layer_rct{id})/max(layer_eta{interface}*layer_rch{id}+layer_rct{id},1.0e-6);let layer_rF{id}=select(1.0,0.5*(layer_rrs{id}*layer_rrs{id}+layer_rrp{id}*layer_rrp{id}),layer_rst{id}<1.0);let layer_rr{id}=select(0.0,layer_rd{id}*(1.0/(1.0+layer_lv{id}+layer_ll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),layer_rci{id}>0.0 && layer_rco{id}>0.0 && layer_rnh{id}>0.0 && layer_rvh{id}>0.0 && layer_rough{interface}>1.0e-6 && ({open}) && dot(layer_rl{id},layer_geometry_normal)>0.0 && dot(layer_rv{id},layer_geometry_normal)>0.0);"
+        "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});let layer_rga{id}=max(layer_fr{interface}*layer_fr{interface},1.0e-4);let layer_rg2_{id}=layer_rga{id}*layer_rga{id};let layer_rc{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rden{id}=layer_rc{id}*layer_rc{id}*(layer_rg2_{id}-1.0)+1.0;let layer_rd{id}=layer_rg2_{id}/max(3.14159274*layer_rden{id}*layer_rden{id},1.0e-8);let layer_rch{id}=clamp(layer_rvh{id},0.0,1.0);let layer_rst{id}=(1.0-layer_rch{id}*layer_rch{id})/(layer_eta{interface}*layer_eta{interface});let layer_rct{id}=sqrt(max(0.0,1.0-layer_rst{id}));let layer_rrs{id}=(layer_rch{id}-layer_eta{interface}*layer_rct{id})/max(layer_rch{id}+layer_eta{interface}*layer_rct{id},1.0e-6);let layer_rrp{id}=(layer_eta{interface}*layer_rch{id}-layer_rct{id})/max(layer_eta{interface}*layer_rch{id}+layer_rct{id},1.0e-6);let layer_rF{id}=select(1.0,0.5*(layer_rrs{id}*layer_rrs{id}+layer_rrp{id}*layer_rrp{id}),layer_rst{id}<1.0);let layer_rr{id}=select(0.0,layer_rd{id}*(1.0/(1.0+layer_lv{id}+layer_ll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),layer_rci{id}>0.0 && layer_rco{id}>0.0 && layer_rnh{id}>0.0 && layer_rvh{id}>0.0 && layer_fr{interface}>1.0e-6 && ({open}) && dot(layer_rl{id},layer_geometry_normal)>0.0 && dot(layer_rv{id},layer_geometry_normal)>0.0);"
     ));
 }

@@ -153,6 +153,22 @@ fn prism_layer_map_interface(direction: vec3<f32>, normal: vec3<f32>, eta: f32, 
 // cos_xh/(cos_nh*max(cos_t, 1e-6))) * (view ? inverse_eta_sq : 1); result =
 // weight * attenuation. Non-finite or negative weight/result is rejected.
 // Returns (rgb, 1) for a valid branch and (0, 0) when the branch is closed.
+// Mirrors `prism_layer_filtered_alpha_sq` in
+// `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`; keep the
+// stub identical so generated bodies validate against the production shader.
+// CPU `filter_alpha_sq` (pkg/prism_render_shading/src/gi/specular_aa/): the
+// filtered GGX width is the squared perceptual roughness floored at 1e-4 plus
+// the capped kernel `min(2 * variance, 0.18)`; variance 0 is the identity and
+// every input is sanitised to a finite value.
+fn prism_layer_filtered_alpha_sq(roughness: f32, variance: f32) -> f32 {
+    let r = clamp(select(roughness, 0.0, !prism_optical_finite(roughness)), 0.0, 1.0);
+    let base = max(r * r, 1.0e-4);
+    let v = select(variance, 0.0, !prism_optical_finite(variance));
+    let kernel = min(2.0 * max(v, 0.0), 0.18);
+    let eff = base + kernel;
+    return select(eff, base, !prism_optical_finite(eff));
+}
+
 fn prism_layer_branch_weight(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, thickness: f32, view: bool) -> vec4<f32> {
     if !mapped.open || !(eta > 0.0) || !prism_optical_finite(eta) { return vec4<f32>(0.0); }
     let cos_x = dot(direction, macro_normal);
@@ -256,6 +272,37 @@ fn registered_light(lighting: RegisteredLightingContext, index: u32) -> Register
 }
 "#;
 
+/// Real production shader, used only to keep the stub above in sync.
+const LAYERED_PRIMITIVES_SRC: &str =
+    include_str!("../../../prism_render_app/src/shaders/native_layered_primitives.wgsl");
+
+/// Extracts `fn <name>` up to its closing brace and collapses whitespace.
+fn normalized_wgsl_function(source: &str, name: &str) -> String {
+    let start = source
+        .find(&format!("fn {name}"))
+        .unwrap_or_else(|| panic!("{name} is missing from the source"));
+    let body = &source[start..];
+    let end = body.find("\n}").map(|index| index + 2).unwrap_or(body.len());
+    body[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn layered_primitives_filter_helper_matches_the_codegen_stub() {
+    let production = normalized_wgsl_function(
+        LAYERED_PRIMITIVES_SRC,
+        "prism_layer_filtered_alpha_sq",
+    );
+    let stub = normalized_wgsl_function(
+        LAYER_TEST_PREAMBLE,
+        "prism_layer_filtered_alpha_sq",
+    );
+    assert_eq!(
+        stub, production,
+        "the LAYER_TEST_PREAMBLE stub drifted from native_layered_primitives.wgsl"
+    );
+}
+
+
 fn rough_bound_program(eta_a: f32, eta_b: f32, roughness: f32) -> OpticalProgram {
     let mut b = OpticalGraphBuilder::new();
     let top = b
@@ -325,16 +372,34 @@ fn rough_capable_default_roughness_extremes_validate_in_bound_and_static_wgsl() 
                 )),
                 "bound rough interface reads its dynamic roughness lane"
             );
+            // Word 3 is the authored geometric normal variance: it is read
+            // and range-checked instead of being required to stay zero, and
+            // it feeds the filtered GGX width through the shared helper.
             assert!(
-                body.contains(&format!("layer_input{interface_index}_3!=0u")),
-                "word 3 must stay zero"
+                body.contains(&format!(
+                    "let layer_var{interface_index}=bitcast<f32>(layer_input{interface_index}_3);"
+                )),
+                "bound rough interface reads its dynamic variance lane"
+            );
+            assert!(
+                !body.contains(&format!("layer_input{interface_index}_3!=0u")),
+                "variance is no longer required to stay zero"
+            );
+            assert!(
+                body.contains(&format!(
+                    "prism_layer_filtered_alpha_sq(layer_rough{interface_index},layer_var{interface_index})"
+                )),
+                "the filtered width comes from the shared specular-AA helper"
             );
             // One guard covers both cases: `roughness > 1e-6` already implies
             // `roughness > 0`, so the previous nested pair of `if`s emitted the
             // same decision with one redundant branch.
+            // The gate and every downstream lobe width use the *filtered*
+            // roughness, so an authored variance widens the lobe even at
+            // authored roughness 0 while variance 0 keeps the old threshold.
             assert!(
-                body.contains(&format!("layer_rough{interface_index}>1.0e-6")),
-                "runtime branch guards the smooth threshold, which implies macro-normal zero"
+                body.contains(&format!("layer_fr{interface_index}>1.0e-6")),
+                "runtime branch guards the filtered smooth threshold"
             );
             assert!(body.contains("layer_bw1="));
 
@@ -346,6 +411,78 @@ fn rough_capable_default_roughness_extremes_validate_in_bound_and_static_wgsl() 
                     "let layer_rough{interface_index}={roughness:?};"
                 )),
                 "the interface emits its authored default roughness"
+            );
+        }
+    }
+}
+
+fn nested_rough_bound_program_with_variance(interfaces: &[(f32, f32)]) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for (index, (roughness, variance)) in interfaces.iter().enumerate() {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let interface = if index == 0 {
+            b.rough_interface_with_variance(1.0, 1.5, *roughness, *variance)
+                .unwrap()
+        } else {
+            b.rough_interface_with_variance(1.5, 1.0, *roughness, *variance)
+                .unwrap()
+        };
+        let medium = b.medium([0.0; 3], 0.0).unwrap();
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+#[test]
+fn authored_normal_variance_emits_filtered_width_and_validates_for_2_and_3_layers() {
+    // Two and three nested rough-capable layers, each interface carrying the
+    // authored variance in word 3. Every generated body must parse and pass
+    // naga validation, and the filtered width must be the single source of the
+    // GGX width used by the branch weight.
+    let layer_counts = [2usize, 3usize];
+    for layers in layer_counts {
+        for variance in [0.0f32, 0.1, 1.0] {
+            let interfaces: Vec<(f32, f32)> = (0..layers)
+                .map(|index| (0.15 + 0.2 * index as f32, variance))
+                .collect();
+            let program = nested_rough_bound_program_with_variance(&interfaces);
+            let body = validate_bound_rough_source(&program);
+            let interface_indices: Vec<usize> = program
+                .nodes()
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| matches!(node.op, OpticalOp::Interface { .. }))
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(interface_indices.len(), layers);
+            for index in interface_indices {
+                assert!(
+                    body.contains(&format!(
+                        "let layer_var{index}=bitcast<f32>(layer_input{index}_3);"
+                    )),
+                    "{layers}-layer variance {variance}: interface {index} reads its variance lane"
+                );
+                assert!(
+                    body.contains(&format!(
+                        "let layer_fa{index}=prism_layer_filtered_alpha_sq(layer_rough{index},layer_var{index});"
+                    )),
+                    "{layers}-layer variance {variance}: interface {index} filters its width"
+                );
+                assert!(
+                    body.contains(&format!(
+                        "prism_layer_branch_weight(layer_sv0,layer_n0,layer_hn{index}"
+                    )) || body.contains(&format!("layer_fr{index},")),
+                    "{layers}-layer variance {variance}: interface {index} feeds the filtered width on"
+                );
+            }
+            assert!(
+                body.len() < 64 * 1024,
+                "{layers}-layer variance {variance}: body {} bytes exceeds 64 KiB",
+                body.len()
             );
         }
     }
@@ -502,6 +639,12 @@ fn nested_rough_layers_compile_valid_bounded_wgsl() {
         // KiB per layer: parameter words, frame validation, texture guards),
         // which is byte-identical in shape to the previous emitter.
         let transport_bytes = transport_source_len(&program);
+        let static_bytes = validate_static_rough_source(&program).len();
+        eprintln!(
+            "[nested-rough-size] {}-layer: static={static_bytes}B bound={}B transport={transport_bytes}B",
+            roughnesses.len(),
+            body.len()
+        );
         sizes.push((roughnesses.len(), transport_bytes));
         if roughnesses.len() == 4 {
             assert!(
@@ -602,9 +745,9 @@ fn linear_rough_stack_bakes_cpu_lobe_samples_and_applies_weight_once() {
     // Both sides call the shared CPU-exact branch-weight helper with the same
     // arguments except the direction and the view flag; the light side passes
     // its own perturbed half-vector normal and mapped direction.
-    assert!(body.contains("=prism_layer_branch_weight(layer_sv0,layer_n0,layer_hn1,layer_vm1,layer_eta6,layer_rough6,layer_abs7,layer_thickness7,true);"));
-    assert!(body.contains("=prism_layer_branch_weight(layer_lsl0.direction,layer_n0,layer_hln1,layer_l_lm1,layer_eta6,layer_rough6,layer_abs7,layer_thickness7,false);"));
-    assert!(body.contains("=prism_layer_branch_weight(layer_sv0,layer_n0,layer_l_hn1,layer_l_vm1,layer_eta6,layer_rough6,layer_abs7,layer_thickness7,true);"));
+    assert!(body.contains("=prism_layer_branch_weight(layer_sv0,layer_n0,layer_hn1,layer_vm1,layer_eta6,layer_fr6,layer_abs7,layer_thickness7,true);"));
+    assert!(body.contains("=prism_layer_branch_weight(layer_lsl0.direction,layer_n0,layer_hln1,layer_l_lm1,layer_eta6,layer_fr6,layer_abs7,layer_thickness7,false);"));
+    assert!(body.contains("=prism_layer_branch_weight(layer_sv0,layer_n0,layer_l_hn1,layer_l_vm1,layer_eta6,layer_fr6,layer_abs7,layer_thickness7,true);"));
     assert!(body.contains("layer_wv1.w>0.5"));
     assert!(body.contains("layer_l_wl1.w>0.5"));
     assert!(!body.contains("layer_bw1*layer_l_si1"));
@@ -641,6 +784,16 @@ fn smooth_bound_interface_wgsl_keeps_single_branch_text_and_validates() {
     );
     assert!(body.contains("layer_wv1.w>0.5"), "smooth branch carries its VNDF weight validity");
     assert!(body.contains("let layer_cb"), "light beam accumulation remains present");
+    // Smooth interfaces have no roughness/variance payload, so specular AA must
+    // not appear in their text at all: word 3 stays rejected and zero.
+    assert!(
+        !body.contains("layer_var"),
+        "smooth branch must not decode a variance lane"
+    );
+    assert!(
+        !body.contains("prism_layer_filtered_alpha_sq"),
+        "smooth branch must not filter a width it does not own"
+    );
 }
 
 #[test]

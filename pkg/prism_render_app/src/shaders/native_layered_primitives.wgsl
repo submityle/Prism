@@ -138,6 +138,26 @@ fn prism_layer_map_interface(direction: vec3<f32>, normal: vec3<f32>, eta: f32, 
 // cos_xh/(cos_nh*max(cos_t, 1e-6))) * (view ? inverse_eta_sq : 1); result =
 // weight * attenuation. Non-finite or negative weight/result is rejected.
 // Returns (rgb, 1) for a valid branch and (0, 0) when the branch is closed.
+// Geometric specular anti-aliasing: filtered GGX width of one rough interface.
+//
+// `roughness` is the perceptual layer roughness and the result is the filtered
+// alpha in the same squared-perceptual-roughness units the transport emitter
+// uses everywhere else (its `layer_ma`), so callers floor or clamp it exactly
+// like `roughness * roughness`. The math mirrors the CPU reference
+// `prism_render_shading::gi::specular_aa::normal_variance::filter_alpha_sq`
+// with its default `DEFAULT_KAPPA_MAX = 0.18`; the cap bounds how much a
+// silhouette or a normal discontinuity may blur the lobe. Variance 0 returns
+// the base alpha unchanged, and every path is finite: a non-finite input
+// contributes nothing, and the result is monotone in both arguments.
+fn prism_layer_filtered_alpha_sq(roughness: f32, variance: f32) -> f32 {
+    let r = clamp(select(roughness, 0.0, !prism_optical_finite(roughness)), 0.0, 1.0);
+    let base = max(r * r, 1.0e-4);
+    let v = select(variance, 0.0, !prism_optical_finite(variance));
+    let kernel = min(2.0 * max(v, 0.0), 0.18);
+    let eff = base + kernel;
+    return select(eff, base, !prism_optical_finite(eff));
+}
+
 fn prism_layer_branch_weight(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, thickness: f32, view: bool) -> vec4<f32> {
     if !mapped.open || !(eta > 0.0) || !prism_optical_finite(eta) { return vec4<f32>(0.0); }
     let cos_x = dot(direction, macro_normal);

@@ -18,6 +18,11 @@ pub enum DirectionalInputValue {
         /// Runtime GGX roughness in `[0, 1]`; only meaningful (and only
         /// overridable) for rough-capable interfaces.
         roughness: f32,
+        /// Authored geometric normal variance in `[0, 1]`; widens the GGX
+        /// lobe the way specular anti-aliasing does. Like `roughness` it is
+        /// only meaningful (and only overridable) for rough-capable
+        /// interfaces, and stays exactly `0` for smooth ones.
+        normal_variance: f32,
     },
     /// Homogeneous absorption in inverse scene units, with scene-unit thickness.
     Medium {
@@ -29,7 +34,11 @@ pub enum DirectionalInputValue {
 }
 
 impl DirectionalInputValue {
-    pub(super) fn from_op(op: &OpticalOp, roughness: f32) -> Option<Self> {
+    pub(super) fn from_op(
+        op: &OpticalOp,
+        roughness: f32,
+        normal_variance: f32,
+    ) -> Option<Self> {
         Some(match *op {
             OpticalOp::ScalarConstant { value } => Self::Scalar(value),
             OpticalOp::CoverageConstant { value } => Self::Coverage(value),
@@ -37,6 +46,7 @@ impl DirectionalInputValue {
                 eta_a,
                 eta_b,
                 roughness,
+                normal_variance,
             },
             OpticalOp::Medium {
                 absorption,
@@ -67,7 +77,13 @@ impl DirectionalInputValue {
                 eta_a,
                 eta_b,
                 roughness,
-            } => [eta_a.to_bits(), eta_b.to_bits(), roughness.to_bits(), 0],
+                normal_variance,
+            } => [
+                eta_a.to_bits(),
+                eta_b.to_bits(),
+                roughness.to_bits(),
+                normal_variance.to_bits(),
+            ],
             Self::Medium {
                 absorption: [r, g, b],
                 thickness,
@@ -82,6 +98,7 @@ impl DirectionalInputValue {
                 eta_a,
                 eta_b,
                 roughness,
+                normal_variance,
             } => {
                 let ratio = eta_b / eta_a;
                 eta_a.is_finite()
@@ -94,6 +111,8 @@ impl DirectionalInputValue {
                     && ratio * ratio >= f32::MIN_POSITIVE
                     && roughness.is_finite()
                     && (0.0..=1.0).contains(&roughness)
+                    && normal_variance.is_finite()
+                    && (0.0..=1.0).contains(&normal_variance)
             }
             Self::Medium {
                 absorption,

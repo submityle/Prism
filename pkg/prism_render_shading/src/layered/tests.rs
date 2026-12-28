@@ -196,6 +196,7 @@ fn set_inputs(
             eta_a: values.eta_a,
             eta_b: values.eta_b,
             roughness: 0.0,
+            normal_variance: 0.0,
         },
         DirectionalInputValue::Medium {
             absorption: values.absorption,
@@ -1105,6 +1106,22 @@ fn cpu_resolve_adapter_preserves_geometry_inputs_and_rejects_unhandled_incident_
     );
 }
 
+fn rough_stack_with_variance(interfaces: &[(f32, f32, f32, f32)]) -> CompiledLayeredResponse {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let top = b.surface_with_content_hash(schema, 1).unwrap();
+    let leaf = b.surface_with_content_hash(schema, 2).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let mut node = leaf;
+    for &(eta_a, eta_b, roughness, normal_variance) in interfaces {
+        let interface = b
+            .rough_interface_with_variance(eta_a, eta_b, roughness, normal_variance)
+            .unwrap();
+        node = b.layer(top, node, interface, medium).unwrap();
+    }
+    CompiledLayeredResponse::compile(b.finish(node, Default::default()).unwrap()).unwrap()
+}
+
 fn rough_stack(
     interfaces: &[(f32, f32, f32)],
 ) -> CompiledLayeredResponse {
@@ -1674,5 +1691,174 @@ fn filmed_rough_interface_stays_bounded_and_reciprocal() {
     for channel in 0..3 {
         assert!(grazing.direct[channel].is_finite() && grazing.direct[channel] >= 0.0);
         assert!(grazing.transmission[channel].is_finite());
+    }
+}
+
+#[test]
+fn filtered_layer_roughness_is_an_identity_at_zero_variance_and_monotone() {
+    // Zero variance must be a bit-exact identity: the filtered width is the
+    // authored perceptual roughness untouched, for every representable value.
+    for roughness in [0.0f32, 1.0e-8, 1.0e-3, 0.15, 0.5, 0.9, 1.0] {
+        assert_eq!(
+            filtered_layer_roughness(roughness, 0.0).to_bits(),
+            roughness.to_bits(),
+            "zero variance changed roughness {roughness}"
+        );
+    }
+    // Specular AA may only coarsen a lobe, never sharpen it, and the width has
+    // to stay finite and inside the perceptual range.
+    let mut previous = 0.0f32;
+    for variance in [0.0f32, 0.01, 0.05, 0.09, 0.5, 1.0] {
+        let width = filtered_layer_roughness(0.2, variance);
+        assert!(width.is_finite() && (0.0..=1.0).contains(&width));
+        assert!(width >= 0.2 - 1.0e-7, "variance {variance} sharpened the lobe");
+        assert!(width >= previous, "variance {variance} narrowed the lobe");
+        previous = width;
+    }
+    // The kernel is capped at DEFAULT_KAPPA_MAX, so the width saturates instead
+    // of growing without bound.
+    assert_eq!(
+        filtered_layer_roughness(0.2, 1.0).to_bits(),
+        filtered_layer_roughness(0.2, 10.0).to_bits()
+    );
+    // Non-finite inputs are sanitised instead of poisoning the transport.
+    assert_eq!(filtered_layer_roughness(0.3, f32::NAN), 0.3);
+    assert_eq!(filtered_layer_roughness(0.3, -0.5), 0.3);
+    assert_eq!(filtered_layer_roughness(f32::NAN, 0.5), 0.0);
+}
+
+#[test]
+fn zero_normal_variance_is_bit_identical_to_the_unfiltered_stack() {
+    let unfiltered = rough_stack(&[(1.0, 1.5, 0.4)]);
+    let explicit_zero = rough_stack_with_variance(&[(1.0, 1.5, 0.4, 0.0)]);
+    let p = provider(clear(), white_substrate());
+    for (theta, phi) in [(0.0f32, 0.0f32), (25.0, 40.0), (60.0, 140.0), (85.0, 300.0)] {
+        let direction = ray(theta, phi);
+        let baseline = eval(&unfiltered, &p, &context(), lit(direction));
+        let zero = eval(&explicit_zero, &p, &context(), lit(direction));
+        for channel in 0..3 {
+            assert_eq!(
+                baseline.direct[channel].to_bits(),
+                zero.direct[channel].to_bits(),
+                "explicit zero variance changed the response at {theta}/{phi}"
+            );
+        }
+    }
+}
+
+#[test]
+fn authored_normal_variance_coarsens_the_lobe_and_stays_bounded() {
+    let p = provider(clear(), white_substrate());
+    let narrow = rough_stack(&[(1.0, 1.5, 0.1)]);
+    let widened = rough_stack_with_variance(&[(1.0, 1.5, 0.1, 0.5)]);
+    // The filtered width has to reach the specular transport: the GGX peak
+    // collapses while the far tail rises, which is the specular-aliasing hole
+    // being filled in at grazing / far directions.
+    let far = lit(ray(70.0, 0.0));
+    let on_axis = lit(ray(0.0, 0.0));
+    let narrow_far = eval(&narrow, &p, &context(), far);
+    let widened_far = eval(&widened, &p, &context(), far);
+    let narrow_peak = eval(&narrow, &p, &context(), on_axis);
+    let widened_peak = eval(&widened, &p, &context(), on_axis);
+    assert!(
+        widened_peak.direct[0] < narrow_peak.direct[0] * 0.5,
+        "filtered width did not reach the specular peak: {} vs {}",
+        widened_peak.direct[0],
+        narrow_peak.direct[0]
+    );
+    let narrow_spread = narrow_far.direct[0] / narrow_peak.direct[0];
+    let widened_spread = widened_far.direct[0] / widened_peak.direct[0];
+    assert!(
+        widened_spread > narrow_spread * 10.0,
+        "filtered lobe did not widen: spread {widened_spread} vs {narrow_spread}"
+    );
+    assert!(
+        widened_far.direct[0] > 1.0e-2,
+        "widened response vanished at 70 degrees: {}",
+        widened_far.direct[0]
+    );
+    // The filtered width is exactly the width the continuous interface
+    // reflection lobe sees, so the widened lobe must be brighter in the tail
+    // and reciprocal in (view, light).
+    let normal = [0.0, 0.0, 1.0];
+    let width = filtered_layer_roughness(0.1, 0.5);
+    assert!(width > 0.1);
+    let raw_width = filtered_layer_roughness(0.1, 0.0);
+    let view = ray(20.0, 0.0);
+    let oblique = ray(70.0, 180.0);
+    let raw_lobe = interface_reflection_response(normal, view, oblique, 1.5, raw_width);
+    let wide_lobe = interface_reflection_response(normal, view, oblique, 1.5, width);
+    assert!(
+        wide_lobe > raw_lobe,
+        "widened reflection lobe did not fill the far tail: {wide_lobe} vs {raw_lobe}"
+    );
+    let forward = wide_lobe / dot(oblique, normal);
+    let reverse = interface_reflection_response(normal, oblique, view, 1.5, width)
+        / dot(view, normal);
+    let scale = forward.max(reverse).max(1.0e-6);
+    assert!(
+        (forward - reverse).abs() <= 1.0e-4 * scale,
+        "widened reflection lobe is not reciprocal: {forward} vs {reverse}"
+    );
+    // Energy stays bounded for the widened lobe: pointwise and hemispherically.
+    for output in [&narrow_far, &widened_far] {
+        for channel in 0..3 {
+            assert!(output.direct[channel].is_finite() && output.direct[channel] >= 0.0);
+            assert!(output.direct[channel] <= 1.0 + 1.0e-4);
+        }
+    }
+    for program in [&narrow, &widened] {
+        let integral = furnace_integral(program, &p);
+        for channel in 0..3 {
+            assert!(
+                integral[channel] <= 1.0 + 1.0e-4 && integral[channel] >= 0.0,
+                "widened integral {integral:?} escaped [0, 1]"
+            );
+        }
+    }
+}
+
+#[test]
+fn runtime_normal_variance_lane_matches_the_authored_static_value() {
+    // The runtime lane 3 override has to produce exactly the response of the
+    // statically authored variance, which proves the bound path feeds the same
+    // filtered width as the compiler.
+    let runtime = rough_stack_with_variance(&[(1.0, 1.5, 0.4, 0.0)]);
+    let interface = runtime
+        .program()
+        .nodes()
+        .iter()
+        .find_map(|node| matches!(node.op, OpticalOp::Interface { .. }).then_some(node.id))
+        .unwrap();
+    let oracle = rough_stack_with_variance(&[(1.0, 1.5, 0.4, 0.3)]);
+    let p = provider(clear(), white_substrate());
+    let mut block = input_block(&runtime);
+    block
+        .set_input(
+            interface,
+            DirectionalInputValue::Interface {
+                eta_a: 1.0,
+                eta_b: 1.5,
+                roughness: 0.4,
+                normal_variance: 0.3,
+            },
+        )
+        .unwrap();
+    let mut workspace = runtime.workspace();
+    let mut reference = oracle.workspace();
+    for (theta, phi) in [(0.0f32, 0.0f32), (35.0, 20.0), (70.0, 250.0)] {
+        let direction = ray(theta, phi);
+        runtime
+            .prepare_with_inputs(&mut workspace, &p, &context(), &block)
+            .unwrap();
+        oracle.prepare(&mut reference, &p, &context()).unwrap();
+        near_response(
+            &runtime
+                .evaluate_direct(&mut workspace, lit(direction), &ShadingQuality::High.budget())
+                .unwrap(),
+            &oracle
+                .evaluate_direct(&mut reference, lit(direction), &ShadingQuality::High.budget())
+                .unwrap(),
+        );
     }
 }

@@ -148,7 +148,8 @@ fn optical_source_overrides_publish_together_without_changing_the_program() {
     assert!(values.contains(&Input::Interface {
         eta_a: f32::MIN_POSITIVE,
         eta_b: f32::MIN_POSITIVE,
-        roughness: 0.0
+        roughness: 0.0,
+        normal_variance: 0.0,
     }));
     assert!(values.contains(&Input::Medium {
         absorption: [0.3, 0.4, 0.5],
@@ -508,6 +509,7 @@ fn rough_capable_interface_publishes_writable_roughness_and_smooth_rejects_it() 
             eta_a: 1.0,
             eta_b: 1.5,
             roughness: 0.3,
+            normal_variance: 0.0,
         }
     );
     let prefix = alloc::format!("optical:{}:", slot.node.get());
@@ -557,6 +559,7 @@ fn rough_capable_interface_publishes_writable_roughness_and_smooth_rejects_it() 
             eta_a: 1.0,
             eta_b: 1.5,
             roughness: 0.8,
+            normal_variance: 0.0,
         }));
 
     // Out-of-range roughness rejects the whole instance edit atomically.

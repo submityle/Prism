@@ -102,7 +102,8 @@ fn optical_instance_updates_are_atomic_and_preserve_executable_identity() {
     assert!(inputs.contains(&Input::Interface {
         eta_a: 1e30,
         eta_b: 1e30,
-        roughness: 0.0
+        roughness: 0.0,
+        normal_variance: 0.0,
     }));
     assert!(inputs.contains(&Input::Scalar(0.75)));
     assert!(inputs.contains(&Input::Coverage(0.4)));
