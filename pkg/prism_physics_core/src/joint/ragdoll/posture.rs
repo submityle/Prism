@@ -7,7 +7,7 @@
 //! # Why the servo owns its torque
 //!
 //! The drive is applied here, as a velocity-level impulse, rather than through
-//! [`PoseDrive`] inside the joint, so the injected impulse is exactly
+//! `PoseDrive` inside the joint, so the injected impulse is exactly
 //! `torque * dt` for the `dt` the caller actually stepped with. The substep
 //! count then cannot scale the injected energy, which keeps the servo's
 //! stability independent of the solver's substep choice.
@@ -23,9 +23,11 @@
 //! max_torque = effort
 //! ```
 //!
-//! [`PoseDrive`] clamps the total active torque to `max_torque`, so one step can
-//! inject at most `effort * dt` of impulse-scaled energy no matter how large the
-//! pose error is. A drive therefore cannot run the ragdoll away.
+//! The torque vector is clamped to its own length before it becomes an impulse,
+//! and the impulse is scaled by `dt * weight`, so one call injects at most
+//! `effort * dt` of angular impulse no matter how large the pose error is. A
+//! drive therefore cannot run the ragdoll away, and halving `dt` halves the
+//! injected impulse instead of doubling the effective gain.
 //!
 //! # Invariants
 //!

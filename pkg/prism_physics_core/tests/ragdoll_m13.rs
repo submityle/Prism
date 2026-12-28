@@ -5,9 +5,8 @@
 //! collision scene, the posture servo, determinism and snapshot round trips,
 //! crowd scale, and the stability envelope (mass ratio, impulse range).
 
-use std::time::Instant;
 
-use glam::{Quat, Vec3};
+use glam::Vec3;
 
 use prism_physics_core::joint::ragdoll::posture::PostureServo;
 use prism_physics_core::joint::ragdoll::scene::{RagdollCrowd, RagdollScene};
@@ -326,5 +325,4 @@ fn extreme_impulses_stay_finite_and_are_rejected_above_range() {
         scene.max_linear_speed(&world),
         scene.ground_penetration(&world)
     );
-    let _ = Quat::IDENTITY;
 }

@@ -512,25 +512,6 @@ impl HumanoidPart {
             Self::FootRight => 15,
         })
     }
-
-    const ALL: [Self; 16] = [
-        Self::Pelvis,
-        Self::Spine,
-        Self::Chest,
-        Self::Head,
-        Self::UpperArmLeft,
-        Self::LowerArmLeft,
-        Self::HandLeft,
-        Self::UpperArmRight,
-        Self::LowerArmRight,
-        Self::HandRight,
-        Self::UpperLegLeft,
-        Self::LowerLegLeft,
-        Self::FootLeft,
-        Self::UpperLegRight,
-        Self::LowerLegRight,
-        Self::FootRight,
-    ];
 }
 
 /// Opt-in conventional humanoid topology.
