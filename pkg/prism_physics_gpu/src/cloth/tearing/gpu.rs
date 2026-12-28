@@ -28,17 +28,17 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use prism_physics_core::TearingParams;
 use wgpu::{
-    BindGroupDescriptor, BindGroupLayout, BindGroupLayoutDescriptor, BufferBindingType,
-    CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline, ComputePipelineDescriptor,
-    PipelineCompilationOptions, PipelineLayoutDescriptor, ShaderModule, ShaderModuleDescriptor,
-    ShaderSource,
+    BindGroup, BindGroupDescriptor, BindGroupLayout, BindGroupLayoutDescriptor, Buffer,
+    BufferBindingType, CommandEncoder, CommandEncoderDescriptor, ComputePassDescriptor,
+    ComputePipeline, ComputePipelineDescriptor, Device, PipelineCompilationOptions,
+    PipelineLayoutDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource,
 };
 
 use crate::buffer;
 use crate::cloth::layout::{buffer_entry, entry};
 use crate::context::GpuContext;
 
-use super::ClothTearEdge;
+use super::{ClothTearEdge, TopologyEdge};
 
 /// Lanes per workgroup; must match `@workgroup_size(64)` in the kernel.
 const WORKGROUP: usize = 64;
@@ -163,7 +163,13 @@ impl GpuClothTearing {
 
         let params_buf = buffer::uniform(device, "prism_cloth_tearing_params", &uniform);
         let positions_buf = buffer::storage_read(device, "prism_cloth_tearing_pos", &packed);
-        let edges_buf = buffer::storage_read(device, "prism_cloth_tearing_edges", edges);
+        // The kernel reads the resident 20-byte constraint record so the same
+        // shader can also consume a resident edge table with no repack.
+        let packed_edges: Vec<TopologyEdge> = edges
+            .iter()
+            .map(|edge| TopologyEdge::new(edge.a, edge.b, edge.rest_length, 0.0))
+            .collect();
+        let edges_buf = buffer::storage_read(device, "prism_cloth_tearing_edges", &packed_edges);
         let out_flags_buf =
             buffer::storage_rw_zeroed(device, "prism_cloth_tearing_flags", flags_bytes);
         let torn_buf = buffer::storage_rw_zeroed(device, "prism_cloth_tearing_torn", 4);
@@ -203,5 +209,109 @@ impl GpuClothTearing {
         let flags = buffer::read_back::<u32>(ctx, &flags_stage);
         let torn = buffer::read_back::<u32>(ctx, &torn_stage);
         (flags, torn.first().copied().unwrap_or(0))
+    }
+}
+
+/// The device buffers a recorded tear pass produced, kept alive until submit.
+///
+/// Holds the per-edge break flags the resident topology rebuild consumes
+/// ([`TearRecord::flags`]) and the torn tally, both still on the device. Drop it
+/// after the encoder carrying the pass has been submitted.
+pub struct TearRecord {
+    /// Per-edge break flags (`1` = the edge tears), one `u32` per edge.
+    pub flags: Buffer,
+    /// Device tally of torn edges (one `u32`).
+    pub torn: Buffer,
+    /// Kept alive so the recorded dispatch keeps a valid binding.
+    #[expect(
+        dead_code,
+        reason = "kept alive so the recorded dispatch keeps a valid binding"
+    )]
+    params: Buffer,
+    /// Kept alive so the recorded dispatch keeps a valid binding.
+    #[expect(
+        dead_code,
+        reason = "kept alive so the recorded dispatch keeps a valid binding"
+    )]
+    bind: BindGroup,
+}
+
+impl GpuClothTearing {
+    /// Records one tear pass over *device-resident* inputs into `encoder`,
+    /// leaving the break flags and the torn tally on the device.
+    ///
+    /// This is the resident twin of [`GpuClothTearing::solve`]: same kernel, but
+    /// it takes the position snapshot and the edge table as buffers and writes
+    /// the flags as a buffer, so nothing crosses the bus. The point is
+    /// composition — a caller records this pass and then
+    /// [`ClothTopologyResident::record`](super::resident::ClothTopologyResident::record)
+    /// into the *same* encoder and submits once, which is the steady-state
+    /// tearing step: flags published and consumed inside one submit, with no
+    /// readback between them.
+    ///
+    /// `positions` must hold one padded `vec4<f32>` per particle (the packing
+    /// [`GpuClothTearing::solve`] uses) and `edges` one resident
+    /// [`TopologyEdge`] record (20 bytes) per edge — pass
+    /// [`TopologyTables::edges`](super::resident::TopologyTables::edges)
+    /// directly. `particle_count` and `edge_count` bound the dispatch and the
+    /// in-kernel guards; the buffers may be larger (a capacity-sized table), as
+    /// long as they are at least that long.
+    ///
+    /// A buffer shorter than `particle_count` (or `edge_count`) is not checked
+    /// here: an undersized `edges` binding cannot be detected on the host
+    /// without the device's live count, so `wgpu`'s submit-time binding
+    /// validation is the backstop. Callers pass capacity-sized tables, which is
+    /// always long enough.
+    #[must_use]
+    pub fn record_flags(
+        &self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        positions: &Buffer,
+        edges: &Buffer,
+        particle_count: u32,
+        edge_count: u32,
+        params: TearingParams,
+    ) -> TearRecord {
+        let uniform = Params {
+            particle_count,
+            edge_count,
+            break_strain: params.sanitized().break_strain,
+            _pad0: 0.0,
+        };
+        let params = buffer::uniform(device, "prism_cloth_tearing_params", &uniform);
+        let flags = buffer::storage_rw_zeroed(
+            device,
+            "prism_cloth_tearing_flags",
+            u64::from(edge_count) * 4,
+        );
+        let torn = buffer::storage_rw_zeroed(device, "prism_cloth_tearing_torn", 4);
+        let bind = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("prism_cloth_tearing_bind"),
+            layout: &self.layout,
+            entries: &[
+                entry(0, &params),
+                entry(1, positions),
+                entry(2, edges),
+                entry(3, &flags),
+                entry(4, &torn),
+            ],
+        });
+        let groups = edge_count.div_ceil(u32::try_from(WORKGROUP).unwrap_or(u32::MAX));
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("prism_cloth_tearing_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(groups.max(1), 1, 1);
+        }
+        TearRecord {
+            flags,
+            torn,
+            params,
+            bind,
+        }
     }
 }

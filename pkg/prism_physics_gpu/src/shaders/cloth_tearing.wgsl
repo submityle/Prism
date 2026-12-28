@@ -7,9 +7,11 @@
 // counter tallies how many edges tear, matching the sequential golden's torn
 // count.
 //
-// Removing the torn edges (constraint-graph compaction) is a host-side step;
-// this kernel only computes the flags, so edges share no mutable state and the
-// pass needs neither colouring nor an inter-thread barrier.
+// This kernel only computes the flags, so edges share no mutable state and the
+// pass needs neither colouring nor an inter-thread barrier. Removing the torn
+// edges — the constraint-graph compaction — is the device-resident topology
+// rebuild in `cloth_topology.wgsl`, which consumes these flags in the same
+// encoder, so nothing crosses the bus between the two.
 //
 // Provenance: removing a constraint whose strain exceeds a threshold is a
 // standard, publicly documented position-based-dynamics technique. No Unreal
@@ -29,11 +31,18 @@ struct Params {
     _pad0: f32,
 };
 
-// One tearable edge; mirrors the host `ClothTearEdge` (12 bytes, stride 12).
+// One tearable edge, in the full resident constraint layout: mirrors the host
+// `TopologyEdge` (20 bytes, stride 20) so the kernel can read the resident edge
+// table directly, with no per-step repack. Only the endpoints and the rest
+// length are read here; the rest of the record travels untouched, and there is
+// no flag word because a broken constraint is *removed* from the table rather
+// than marked in place.
 struct Edge {
     a: u32,
     b: u32,
     rest_length: f32,
+    compliance: f32,
+    damage: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
