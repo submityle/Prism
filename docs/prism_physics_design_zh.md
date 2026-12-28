@@ -1456,7 +1456,9 @@ GPU compact/reorder、生产 CCD/BVH consumer 或 CPU/GPU parity 已完成。
 | `prism_physics_gpu` 全部 125 个 `--test` 目标 | 508 通过 / 0 失败 / 1 ignored | `resident_rigid_bench` 设计上 `#[ignore]`；Metal adapter 真跑 |
 | `cargo clippy --all-targets`（`prism_physics_core`、`prism_physics_gpu`） | 0 error | 本轮修掉 `bone.friction == bone.friction` 自比较与 `1.414_213_6` 近似常量两处曾阻塞全 crate 的 lint |
 
-未验证项（不得当作已通过）：release 模式基准、真机画面/渲染 fence、全求解器 GPU parity、Windows/Linux adapter 行为、设备丢失后的恢复路径（当前是 `FaultLatch` + panic，typed 化在进行中）。
+未验证项（不得当作已通过）：release 模式基准、真机画面/渲染 fence、全求解器 GPU parity、Windows/Linux adapter 行为、真实 adapter reset 下的端到端恢复（设备丢失本身已可复现，见下）。
+
+设备丢失已被 typed 化：`prism_physics_gpu::GpuFault{DeviceLost|OutOfMemory|Internal, stage}` 首次故障即锁存（`Arc<OnceLock<GpuFault>>`，先到者胜，故报出的是真正坏掉设备的那个 stage，而不是最晚发现它的调用），`GpuContext::{fault,latch_fault,try_wait,try_poll}`、`buffer::try_read_back`、`GpuScan::{try_exclusive_scan,try_compact}`、`GpuResidentRigidWorld::{step,read_bodies,try_poll_metrics}`、`MpmRuntime::{try_advance,snapshot}`、`field` 采样读回都返回 typed error；锁存后世界拒绝继续步进，恢复方式是丢掉并用 CPU 权威状态重建，不做原地重建。之所以只能用 `map_async` 回调判定、而不能用 `wgpu::PollError`，是因为 wgpu 30 的 `PollError` 只有 `Timeout`/`WrongSubmissionIndex`，故 poll 失败一律报 `Internal` 而**不**冒充 `DeviceLost`。契约由 `pkg/prism_physics_gpu/tests/device_loss.rs` 在真 Metal adapter 上用测试钩子锁存故障来证明（首次与后续调用都返回同一 fault、健康路径逐字节读回不受影响）。仍会 panic 的只剩「调用方本来也无从补救」的包装层（`read_back`、`exclusive_scan`/`compact`、`poll_metrics`、`MpmRuntime::advance`），其 panic 文本就是锁存 fault 的 `Display`；`mpm/gpu/solver.rs` 内部的最深等待仍未感知 fault（要改它的签名）。
 
 本轮提交前验证（`--offline -j 1`，debug 信息与 incremental 关闭）：
 
