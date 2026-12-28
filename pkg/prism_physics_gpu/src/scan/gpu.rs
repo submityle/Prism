@@ -36,7 +36,7 @@ use wgpu::{
 };
 
 use crate::buffer;
-use crate::context::GpuContext;
+use crate::context::{GpuContext, GpuFault};
 
 use super::config::{BLOCK, WORKGROUP};
 use super::layout::{buffer_entry, entry};
@@ -218,17 +218,25 @@ impl GpuScan {
     /// bit-for-bit. An empty input yields an empty vector and a zero total
     /// without touching the device.
     ///
+    /// # Errors
+    ///
+    /// Returns the [`GpuFault`] that stopped the readback, tagged with the scan
+    /// pass that observed it (`"scan.exclusive_scan.scan"` or
+    /// `"scan.exclusive_scan.total"`). An already-poisoned `ctx` fails without
+    /// touching the device, and the fault is terminal for every later call.
+    ///
     /// # Panics
     ///
-    /// Panics if `values` holds more than `u32::MAX` elements. The element
-    /// count travels to the shader in a single `u32` word, so a longer slice
-    /// would otherwise be scanned at a truncated length — a wrong answer
-    /// rather than a refusal.
-    #[must_use]
-    pub fn exclusive_scan(&self, ctx: &GpuContext, values: &[u32]) -> (Vec<u32>, u32) {
+    /// Panics if the device exceeds the element-count limit described on
+    /// [`GpuScan::exclusive_scan`].
+    pub fn try_exclusive_scan(
+        &self,
+        ctx: &GpuContext,
+        values: &[u32],
+    ) -> Result<(Vec<u32>, u32), GpuFault> {
         let n = values.len();
         if n == 0 {
-            return (Vec::new(), 0);
+            return Ok((Vec::new(), 0));
         }
 
         let device = ctx.device();
@@ -252,10 +260,38 @@ impl GpuScan {
         );
         ctx.queue().submit([encoder.finish()]);
 
-        let scan = buffer::read_back::<u32>(ctx, &scan_stage);
-        let total = buffer::read_back::<u32>(ctx, &total_stage)[0];
+        let scan = buffer::try_read_back::<u32>(ctx, &scan_stage, "scan.exclusive_scan.scan")?;
+        let total_stage_values =
+            buffer::try_read_back::<u32>(ctx, &total_stage, "scan.exclusive_scan.total")?;
+        let total = total_stage_values[0];
         drop(levels);
-        (scan, total)
+        Ok((scan, total))
+    }
+
+    /// Computes the exclusive prefix sum of `values` on the `GPU` and returns it
+    /// alongside the grand total.
+    ///
+    /// Matches [`cpu_exclusive_scan`](super::cpu::cpu_exclusive_scan)
+    /// bit-for-bit. An empty input yields an empty vector and a zero total
+    /// without touching the device.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the latched [`GpuFault`]'s [`Display`](core::fmt::Display)
+    /// if [`GpuScan::try_exclusive_scan`] fails, or if `values` holds more than
+    /// `u32::MAX` elements. The element count travels to the shader in a single
+    /// `u32` word, so a longer slice would otherwise be scanned at a truncated
+    /// length — a wrong answer rather than a refusal.
+    ///
+    /// The signature stays infallible because the in-crate scan users (the
+    /// `MPM` surface build, the radix sort, cloth tearing) cannot act on a lost
+    /// device mid-frame; a caller that can calls `try_exclusive_scan` instead.
+    #[must_use]
+    pub fn exclusive_scan(&self, ctx: &GpuContext, values: &[u32]) -> (Vec<u32>, u32) {
+        match self.try_exclusive_scan(ctx, values) {
+            Ok(result) => result,
+            Err(fault) => panic!("{fault}"),
+        }
     }
 
     /// Gathers the entries of `data` whose corresponding `flags` entry is
@@ -264,14 +300,24 @@ impl GpuScan {
     /// Internally scans the flags to destination offsets and scatters on the
     /// `GPU`. Matches [`cpu_compact`](super::cpu::cpu_compact) bit-for-bit.
     ///
+    /// # Errors
+    ///
+    /// Returns the [`GpuFault`] that stopped the readback, tagged with the
+    /// compact pass that observed it (`"scan.compact.total"` or
+    /// `"scan.compact.output"`).
+    ///
     /// # Panics
     ///
     /// Panics if `data` and `flags` do not have the same length, or if `data`
     /// holds more than `u32::MAX` elements: the element count travels to the
     /// shader in a single `u32` word, so a longer input would be compacted at a
     /// truncated length instead of being refused.
-    #[must_use]
-    pub fn compact(&self, ctx: &GpuContext, data: &[u32], flags: &[u32]) -> Vec<u32> {
+    pub fn try_compact(
+        &self,
+        ctx: &GpuContext,
+        data: &[u32],
+        flags: &[u32],
+    ) -> Result<Vec<u32>, GpuFault> {
         assert!(
             data.len() == flags.len(),
             "data and flags must have equal length"
@@ -284,7 +330,7 @@ impl GpuScan {
         );
         let n = data.len();
         if n == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let device = ctx.device();
@@ -357,11 +403,29 @@ impl GpuScan {
         );
         ctx.queue().submit([encoder.finish()]);
 
-        let total = buffer::read_back::<u32>(ctx, &total_stage)[0] as usize;
-        let mut out = buffer::read_back::<u32>(ctx, &out_stage);
+        let total = buffer::try_read_back::<u32>(ctx, &total_stage, "scan.compact.total")?[0] as usize;
+        let mut out = buffer::try_read_back::<u32>(ctx, &out_stage, "scan.compact.output")?;
         out.truncate(total);
         drop(levels);
-        out
+        Ok(out)
+    }
+
+    /// Gathers the entries of `data` whose corresponding `flags` entry is
+    /// non-zero into a dense vector, preserving input order.
+    ///
+    /// Matches [`cpu_compact`](super::cpu::cpu_compact) bit-for-bit.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the latched [`GpuFault`]'s [`Display`](core::fmt::Display)
+    /// if [`GpuScan::try_compact`] fails, or on the length refusals documented
+    /// there.
+    #[must_use]
+    pub fn compact(&self, ctx: &GpuContext, data: &[u32], flags: &[u32]) -> Vec<u32> {
+        match self.try_compact(ctx, data, flags) {
+            Ok(out) => out,
+            Err(fault) => panic!("{fault}"),
+        }
     }
 
     /// Records a full multi-level exclusive scan of `values_buf` (`n` elements)
