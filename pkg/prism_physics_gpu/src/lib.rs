@@ -39,6 +39,29 @@
 //!
 //! The crate forbids `unsafe`; it relies solely on the safe `wgpu` and
 //! `bytemuck` surfaces.
+//!
+//! # Device failure
+//!
+//! A device can stop completing work at any time — adapter reset, driver `TDR`,
+//! an external `eGPU` unplugged. That is reported, not panicked, at this crate's
+//! public boundaries: [`GpuFault`] names the pass that observed the failure and
+//! distinguishes a lost device, a refused allocation, and a wait the host could
+//! not complete. See [`GpuFault`] for which `wgpu` 30 surfaces are reliable
+//! (the `map_async` callback and error scopes) and which are not
+//! ([`wgpu::PollError`], which cannot prove loss).
+//!
+//! A latched fault is *sticky and terminal*. [`GpuContext::fault`] returns the
+//! first fault forever, [`GpuContext::is_device_lost`] stays true, and the
+//! fallible entry points — [`buffer::try_read_back`],
+//! [`scan::GpuScan::try_exclusive_scan`], the resident rigid world's
+//! `try_poll_metrics`/`step`/`read_bodies`, [`runtime::MpmRuntime::try_advance`]
+//! and `snapshot`, and the field samplers — return that fault without touching
+//! the device. Nothing is re-created and no partially-solved frame is
+//! continued: the caller drops the context and every world built on it and
+//! rebuilds from `CPU`-authoritative state. Retrying the step on the same device
+//! cannot succeed. The infallible forms (`read_back`, `exclusive_scan`,
+//! `advance`, the rigid `poll_metrics`) remain for callers with no response to
+//! offer and panic with the latched fault's `Display`.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -112,7 +135,7 @@ pub use contacts::{
     cpu_resolve_contacts_warm, ContactCache, ContactConstraint, ContactKey, GpuContactSolver,
     GpuContactWarmSolver,
 };
-pub use context::GpuContext;
+pub use context::{GpuContext, GpuFault};
 pub use fluid::{
     grid_to_particle, particle_to_grid, CellType, FluidConfig, FluidError, FluidParticles,
     GoldenGrid, GpuAdvect, GpuExtrapolate, GpuFluidApicStep, GpuFluidSolver, GpuFluidStep,
