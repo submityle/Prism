@@ -98,6 +98,7 @@ fn fixture(base: ArticulationBase, unsupported: bool) -> Fixture {
                 // must be authoritative for every descendant after conversion.
                 material: Some(PhysicsMaterial::new(9.0, 1.0)),
                 self_collision: Some(true),
+                sensor: None,
             }; 2],
         )
         .unwrap();

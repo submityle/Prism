@@ -450,12 +450,14 @@ pub(super) fn merge(
                 policies.push(CompoundLeafPolicy {
                     material: Some(policy.material.unwrap_or(material)),
                     self_collision: policy.self_collision,
+                    sensor: policy.sensor,
                 });
             }
         } else {
             policies.push(CompoundLeafPolicy {
                 material: Some(material),
                 self_collision: None,
+                sensor: None,
             });
         }
         if policies.len() > MAX_COMPOUND_CHILDREN {

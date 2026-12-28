@@ -246,10 +246,12 @@ fn nested_leaf_overrides_and_rotated_attachment_queries_survive_merge() {
                     CompoundLeafPolicy {
                         material: Some(explicit),
                         self_collision: Some(false),
+                        sensor: None,
                     },
                     CompoundLeafPolicy {
                         material: None,
                         self_collision: Some(true),
+                        sensor: None,
                     },
                 ],
             )
@@ -274,14 +276,16 @@ fn nested_leaf_overrides_and_rotated_attachment_queries_survive_merge() {
         data.policies()[1],
         CompoundLeafPolicy {
             material: Some(explicit),
-            self_collision: Some(false)
+            self_collision: Some(false),
+            sensor: None
         }
     );
     assert_eq!(
         data.policies()[2],
         CompoundLeafPolicy {
             material: Some(inherited),
-            self_collision: Some(true)
+            self_collision: Some(true),
+            sensor: None
         }
     );
     let proxy_pose = Isometry::new(
