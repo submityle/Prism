@@ -3395,6 +3395,78 @@ L9 在 L7/L8 的实时分层物理与作者工作台基础上补齐两条工程�
   2 层 0.38×、3 层 0.36×、静态回退 DAG 0.35×；`integrate` 入口开销 0.81–1.10×，
   p99/p50 最坏 15.2×（并发构建期尖峰，默认 200× 有余量）。所有倍率远低于默认阈值。
 
+#### 17.7.47 L12：分层结构成本接入编译报告与不可信输入硬化（2026-12-28）
+
+**17.7.47.1 分层结构成本进入编译报告（v4）**
+
+- `COMPILE_REPORT_VERSION` 3 → 4，新增 5 个 `CompileResource`：
+  `LayeredTransportOperations`、`LayeredTransportNodes`、
+  `LayeredTransportScopes`、`LayeredTerminalEvaluations`、
+  `LayeredLeafBranches`。旧 v3 报告的全部资源与预算语义不变，v4 只是**加字段**。
+- 数值来源是**运行时同一份记账**而不是从 IR 形状二次推导：
+  `compile_report::layered_transport_cost(&OpticalProgram)` 调用
+  `CompiledLayeredResponse::compile` 后读 `transport_cost()`。IR 侧重算需要复刻编译器
+  私有的一遍 active-op 决议，重复实现必然漂移，因此刻意共享。
+- 三态语义明确且可判定：
+  1. 程序**从不合成响应**（根不是 `Mix`/`Layer`/`Coverage`，例如 legacy 单 terminal
+     快路径）→ 5 个资源 `Known(0)`。没有分层传输就是零成本，不是“不可测”；
+     没有光学程序时 `absent_optical_costs` 同样记 `Known(0)`。
+  2. 合成响应且编译成功 → 5 个资源 `Known(<count>)`，字段一一对应：
+     `operations`（terminal/ParameterBlend/Mix/Coverage/有序界面总数）、
+     `transport_nodes`、`transport_scopes`（界面路径上下文）、
+     `terminal_evaluations`、`leaf_branches`（单条光路上粗糙分支数连乘的最大值）。
+  3. 合成响应但分层编译拒绝 → 保持 `Unknown(NotDerivable)`。分层工作是真实的、只是
+     此处未记账；DAG 本身并不证明编译器的求值集合，不能拿 IR 猜一个数。
+- 预算不需要改任何生产代码即生效：`diagnostics::evaluate_budgets` 遍历合并 limits，
+  `Known > limit` → `Exceeded` + `BudgetExceeded` 诊断 + `Rejected` 决策，
+  `Known == limit` → `WithinLimit`（恰好等于上限算通过），`Unknown` →
+  `Unverified` + `BudgetUnverified` + `Incomplete`。`compile_report_within_budget`
+  的 limit 表可直接写这 5 个新资源。
+- 暴露面：`LayerStackPreview.transport_cost: Option<LayeredTransportCost>`（降低后的
+  program 的属性，因此**即使后续 bound 源码阶段阻塞发布也存在**，只有 lowering 失败
+  或分层编译拒绝时才为 `None`）；`LAYER_STACK_WORKBENCH_VIEW_VERSION` 2 → 3，
+  workbench 的 `preview.costs`/`preview.budgets` 自动带上这 5 项（`BTreeMap`/
+  `Vec`，无结构变更）。
+- 新增 `tests/compile_report_layered_cost.rs`（645 行，7 tests）：
+  preview 成本与独立 `DirectionalTransportPlan::compile` 逐字段相等；预算恰等于上限
+  通过、超 1 拒绝；`GpuTime` 仍 `NotMeasured` 且 `Unknown` 预算不得变成测量值；
+  无分层输入与 legacy 制品记 `Known(0)`；层栈制品报告复用已存 preview 成本；
+  workbench view 暴露 5 项成本与对应预算决策。
+
+**17.7.47.2 不可信分层文档的边界硬化与 fuzz 证据**
+
+- `LayerStack::from_xml` 把入参当**不可信**：三个显式上限 +
+  新增 `LayerStackError::LimitExceeded { limit, observed, maximum }`。
+  `limit` 是稳定名（`max_xml_bytes` / `max_layers` / `max_xml_depth`），
+  `Display` 为 `layer stack limit '{limit}' exceeded: observed {observed}, maximum {maximum}`，
+  拒绝理由不读 payload 即可判定。
+  | 常量 | 值 | 语义 |
+  |---|---|---|
+  | `MAX_LAYER_STACK_XML_BYTES` | 1 MiB（1 048 576） | 借用的 UTF-8 字节长度，解析前常数时间拒绝，不复制、不建树 |
+  | `MAX_LAYER_STACK_LAYERS` | 128 | `from_document_element` 在 `Vec::with_capacity` 之前、`insert_layer` 在每次编辑时都检查 |
+  | `MAX_LAYER_STACK_XML_DEPTH` | 32 | 原始字节上的**单趟非递归**扫描，元素含 `<materialx>`(1)/`<prism_layer_stack>`(2)，真实栈只需 4 层 |
+- 深度扫描（`scan_xml_depth`）刻意迭代且零分配：注释、CDATA、处理指令、标记声明整体
+  跳过；`tag_end` 忽略引号内的 `>`；自闭合标签不计深度。递归在这里等于让 payload 先
+  耗尽栈再报错，因此不许递归。畸形输入可能被误测深度（把 `InvalidXml` 说成
+  `max_xml_depth`），只影响错误分类，不 panic、不按输入规模分配。
+- 顺序是刻意的：字节数 → 深度 → 非有限字面量预扫描 → 解析。所有路径失败都
+  **不修改** document/revision/undo/redo，也不留半成品栈。
+- 新增 `tests/layer_stack_untrusted.rs`（867 行，13 tests）：字节/层数/深度三个上限
+  各自“恰好通过 + 超 1 失败”；字节检查先于深度；注释/CDATA/PI/引号内 `>`/自闭合兄弟
+  节点不计深度；编辑路径在满栈时拒绝增长；每个 `LayerParameter` 的恶意值都被拒且
+  栈不变；`ContentHash` 溢出是 `MalformedDocument` 而不是 panic；稳定名与 `Display`
+  被锁死；以及固定种子（xorshift64 `0x5eed_c0de_1234_5678`）2500 例结构化变异
+  （截断/非法令牌含 `é 中 𝄞`/重复片段/删除片段/超长文本/加深嵌套/重复标签/良性空白
+  与注释/撑到超限），全程 `catch_unwind`，断言只返回 `Ok/Err` 永不 panic，且被接受的
+  文档 `to_xml → from_xml` 幂等且字节稳定。实测
+  `2500 cases, 276 accepted, 2224 rejected, 469 limit rejections`。
+- 未发现真实的既有 panic/越界，因此没有伪造“回归 bug”；本轮消除的是三条未设界的
+  资源放大路径（解析前字节、子节点分配前层数、编辑时层数）。
+- 行为变化（有意接受）：超过 1 MiB 的合法手写注释文档、嵌套 >32 的完整 MaterialX
+  包装文档现在被拒；层数/深度上限优先于语义校验（129 个垃圾子元素报 `max_layers`
+  而不是 `unexpected child element`）；`insert_layer` 先报 `InvalidIndex` 再报
+  `max_layers`（更可诊断）。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

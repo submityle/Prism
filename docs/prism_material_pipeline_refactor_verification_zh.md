@@ -3898,3 +3898,66 @@ lead 复跑 3/3 通过（`--test layered_performance_gates`，0.09s 执行）；
 限制：性能数字是 Apple M2 / Metal 4 单机、共享机器负载下测得，只作为回归门禁而非
 发布性能承诺；跨后端（D3D12/Vulkan）与 P50/P95/P99 的多适配器基线仍属 §17.8 未完成
 路线；结构成本尚未接入 authoring `compile_report`（仍 NotMeasured）。
+
+## 8.66 2026-12-28 L12 分层结构成本接入编译报告与不可信输入硬化
+
+### 8.66.1 分层结构成本（编译报告 v4）
+
+`COMPILE_REPORT_VERSION = 4`，新增 5 个资源 `LayeredTransportOperations /
+LayeredTransportNodes / LayeredTransportScopes / LayeredTerminalEvaluations /
+LayeredLeafBranches`。数值来自运行时同一份记账（`CompiledLayeredResponse::compile`
+→ `transport_cost()`），不从 IR 形状二次推导，避免复刻编译器私有的 active-op 决议。
+三态：根不合成响应（legacy 单 terminal 快路径、或无光学程序）→ `Known(0)`；合成且
+编译成功 → `Known(<count>)`；合成但分层编译拒绝 → 保持 `Unknown(NotDerivable)`
+（工作真实存在、只是未记账，DAG 不证明求值集合）。预算复用既有
+`diagnostics::evaluate_budgets`：`>` 上限 Rejected、`==` 上限 WithinLimit、
+`Unknown` Unverified+Incomplete，生产代码 0 改动。
+
+暴露面：`LayerStackPreview.transport_cost: Option<LayeredTransportCost>`（降低后
+program 的属性，bound 源码阶段阻塞时仍存在，仅 lowering 失败或分层编译拒绝为 `None`）；
+`LAYER_STACK_WORKBENCH_VIEW_VERSION = 3`，workbench `preview.costs`/`preview.budgets`
+自动带 5 项。
+
+| 目标 | 结果 |
+|---|---|
+| `prism_render_material_authoring --lib --all-targets` | **189 passed / 0 failed**（lead 复跑；lib 21、archetypes 2、artifact 17、compile_report_layered_cost **7**、evaluator 12、layer_stack 16、layer_stack_artifact 11、layer_stack_exterior 9、layer_stack_session 5、layer_stack_untrusted **13**、layer_stack_validation 10、layer_stack_workbench 11、materialx 33、openpbr_reduction 4、optical_reference 11、procedural 7） |
+| 新增测试 | `tests/compile_report_layered_cost.rs`（645 行 7 tests）、`tests/layer_stack_untrusted.rs`（867 行 13 tests） |
+
+`tests/compile_report_layered_cost.rs` 覆盖：preview 成本与独立
+`DirectionalTransportPlan::compile` 逐字段相等；预算恰等上限通过、超 1 拒绝；
+`GpuTime` 仍 `NotMeasured` 且 `Unknown` 预算不得变成测量值；无分层输入与 legacy 制品
+记 `Known(0)`；层栈制品报告复用已存 preview 成本；workbench view 暴露 5 项成本与
+预算决策。修订既有断言：`tests/layer_stack.rs` 版本 3→4、`tests/layer_stack_workbench.rs`
+view 2→3、`text/unit/directional_transport_report.rs` 改用 `COMPILE_REPORT_VERSION`
+常量（原先硬编码 3）。
+
+### 8.66.2 不可信分层文档的边界硬化与 fuzz 证据
+
+`LayerStack::from_xml` 视为不可信输入，三个上限 + 新增
+`LayerStackError::LimitExceeded { limit, observed, maximum }`，稳定名
+`max_xml_bytes` / `max_layers` / `max_xml_depth`，`Display` =
+`layer stack limit '{limit}' exceeded: observed {observed}, maximum {maximum}`。
+
+| 常量 | 值 | 执行点 |
+|---|---|---|
+| `MAX_LAYER_STACK_XML_BYTES` | 1 048 576 | `from_xml` 首行，借用长度检查，常数时间，不复制不建树 |
+| `MAX_LAYER_STACK_LAYERS` | 128 | `from_document_element` 在 `Vec::with_capacity` 之前；`insert_layer` 每次编辑 |
+| `MAX_LAYER_STACK_XML_DEPTH` | 32 | `from_xml` 第二行，原始字节上单趟**非递归**扫描，元素含 `<materialx>`(1)/`<prism_layer_stack>`(2) |
+
+顺序：字节 → 深度 → 非有限字面量预扫描 → 解析；任何失败都不改
+document/revision/undo/redo，不留半成品。深度扫描迭代零分配，注释/CDATA/PI/标记声明
+整体跳过，`tag_end` 忽略引号内 `>`，自闭合标签不计深度；畸形输入可能被误测（把
+`InvalidXml` 报成 `max_xml_depth`），只影响错误分类，不 panic、不按输入规模分配。
+
+`tests/layer_stack_untrusted.rs`（13 tests）覆盖：三上限“恰好通过 + 超 1 失败”、字节
+先于深度、注释/CDATA/PI/引号内 `>`/自闭合兄弟不计深度、编辑路径满栈拒绝增长、每个
+`LayerParameter` 恶意值被拒且栈不变、`ContentHash` 溢出是 `MalformedDocument`、
+稳定名与 `Display` 锁死、以及固定种子 xorshift64 `0x5eed_c0de_1234_5678` 的 2500 例
+结构化变异全程 `catch_unwind` 断言永不 panic（实测 `2500 cases, 276 accepted,
+2224 rejected, 469 limit rejections`），被接受文档 `to_xml → from_xml` 幂等且字节稳定。
+
+限制与有意行为变化：>1 MiB 合法手写注释文档、嵌套 >32 的完整 MaterialX 包装文档现在
+被拒；层数/深度上限优先于语义校验（129 个垃圾子元素报 `max_layers`）；`insert_layer`
+先报 `InvalidIndex` 再报 `max_layers`；`LayerStackError` 新增变体，外部穷尽 match 会破
+（工作区内已核查无此情况）。未发现既有可复现 panic/越界，本轮消除的是三条未设界的
+资源放大路径。
