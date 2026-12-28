@@ -871,6 +871,16 @@ mod tests {
         vec![a, b]
     }
 
+    /// The batch target is a scheduling constant, not a physics one: 128, 512
+    /// and 1024 work units per task measured neutral on the 10k field (see the
+    /// `solver::xpbd` module docs), so 512 is kept. It decides how many rayon
+    /// tasks the pass spawns, which is why it is pinned here instead of being
+    /// tuned silently — change it only with a fresh measurement.
+    #[test]
+    fn batch_target_is_the_measured_value() {
+        assert_eq!(SCRATCH_BATCH_TARGET_WORK, 512);
+    }
+
     /// The work report must describe the schedule the solver actually runs:
     /// every active island counted once, single-body islands recognised, and
     /// the batch weights bounded by the target that `scratch_batches` uses.

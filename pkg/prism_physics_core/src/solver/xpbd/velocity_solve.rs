@@ -310,9 +310,27 @@ fn point_velocity(view: &BodySolverView<'_>, slot: usize, r: Vec3) -> Vec3 {
     view.linear_velocities[slot] + view.angular_velocities[slot].cross(r)
 }
 
+/// Counts [`inv_mass`] calls in unit tests, so a future edit cannot quietly move
+/// the computation back into the per-point loop: the velocity pass computes at
+/// most one inverse mass per contact body, not one per point.
+#[cfg(test)]
+thread_local! {
+    static INV_MASS_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// The number of [`inv_mass`] calls made on this thread so far, for the test
+/// above; production builds have no counter at all.
+#[cfg(test)]
+#[must_use]
+fn inv_mass_calls() -> usize {
+    INV_MASS_CALLS.with(core::cell::Cell::get)
+}
+
 /// Returns the effective inverse mass of `slot`, or `0` for non-dynamic bodies.
 #[must_use]
 fn inv_mass(view: &BodySolverView<'_>, slot: usize) -> Mat3 {
+    #[cfg(test)]
+    INV_MASS_CALLS.with(|calls| calls.set(calls.get() + 1));
     if view.is_dynamic(slot) {
         inv_mass_world(view.mass_props[slot].inv_mass, view.orientations[slot])
     } else {
@@ -345,6 +363,42 @@ mod tests {
             inv_mass: 1.0,
             inv_inertia: Vec3::ONE,
         })
+    }
+
+    /// The velocity pass hoists `inv_mass`/`inertia_world` out of the point
+    /// loop because poses are frozen while velocities are solved. This pins the
+    /// *shape* of that code, not its speed: a four-point constraint between two
+    /// bodies must ask for two inverse masses, not eight. Recomputing them per
+    /// point is bit-identical (which is why a hash test cannot catch it), so
+    /// without this the optimisation could be silently undone.
+    #[test]
+    fn a_four_point_constraint_computes_one_inverse_mass_per_body() {
+        let mut s = BodyStorage::new();
+        let ha = s.insert(unit_dynamic(Vec3::ZERO).with_linear_velocity(Vec3::new(0.0, 1.0, 0.0)));
+        let hb = s.insert(
+            unit_dynamic(Vec3::new(0.0, 1.0, 0.0)).with_linear_velocity(Vec3::new(0.0, -1.0, 0.0)),
+        );
+        let mut manifold = ContactManifold::new(ha, hb, Vec3::Y);
+        for offset in [-0.25_f32, 0.25] {
+            for depth in [0.0_f32, 0.1] {
+                manifold.push(ContactPoint::new(
+                    Vec3::new(offset, 0.5, depth),
+                    Vec3::new(offset, 0.5, depth),
+                    0.0,
+                ));
+            }
+        }
+        let config = XpbdConfig::default();
+        let mut view = s.solver_view_mut();
+        let constraints = ContactConstraint::build(&view, &[manifold]);
+        assert_eq!(constraints[0].point_count(), 4);
+        let before = inv_mass_calls();
+        solve(&mut view, &constraints, &config, 0.016);
+        let calls = inv_mass_calls() - before;
+        assert_eq!(
+            calls, 2,
+            "one inverse mass per contact body per constraint, got {calls} for 4 points"
+        );
     }
 
     #[test]
