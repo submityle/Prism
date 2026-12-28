@@ -379,6 +379,15 @@ fn reconcile_aero(
         }
     }
     for (target, candidate) in pending {
+        // A welded member shares a proxy whose aero model core reduced from
+        // every member and registered inside the merge transaction. This pass
+        // only ever sees one member's sources, so registering them on the
+        // proxy handle would replace the aggregate with a partial model; keep
+        // the proxy's registration untouched and drop the stale ECS record.
+        if crate::assembly::rigid::contains(world, target) {
+            bindings.aero.remove(&target);
+            continue;
+        }
         if bindings
             .aero
             .get(&target)

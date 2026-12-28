@@ -728,7 +728,7 @@ fn invalid_compound_merge_is_atomic_for_handles_graph_shapes_and_queued_wrench()
 }
 
 #[test]
-fn sensor_and_breakable_ownership_are_explicitly_rejected_without_mutation() {
+fn mixed_sensor_and_breakable_ownership_are_rejected_without_mutation() {
     for policy in [0, 2] {
         let mut app = app();
         let entities = pair(&mut app);
@@ -770,14 +770,22 @@ fn sensor_and_breakable_ownership_are_explicitly_rejected_without_mutation() {
             .resource_mut::<AssemblyRequestQueue>()
             .merge(entities);
         app.update();
-        has_issue(
-            &app,
-            if policy != 0 {
-                AssemblyIssue::BreakableJointUnsupported
-            } else {
-                AssemblyIssue::SensorUnsupported
-            },
-        );
+        if policy == 0 {
+            // A sensor leaf is no longer refused before core is asked; core
+            // resolves the member leaves and names the mixed set instead.
+            let issues = app.world().resource::<AssemblyDiagnostics>().issues.clone();
+            assert!(
+                issues.iter().any(|diagnostic| diagnostic.issue
+                    == AssemblyIssue::MixedSensorMembers {
+                        sensor: handles[0],
+                        rigid: handles[1],
+                        sensor_members: 1,
+                    }),
+                "{issues:?}"
+            );
+        } else {
+            has_issue(&app, AssemblyIssue::BreakableJointUnsupported);
+        }
         assert_eq!(entities.map(|entity| body(&app, entity)), handles);
         assert_eq!(
             app.world().resource::<PhysicsWorldResource>().bodies.len(),
@@ -942,37 +950,239 @@ fn aliases_cannot_take_over_ordinary_body_handles_and_duplicate_requests_do_not_
     clean(&app);
 }
 
+fn surface_config(area: f32, drag_normal: f32) -> core::AeroBodyConfig {
+    let mut surface = core::AeroSurface::new(Vec3::ZERO, Vec3::Y, Vec3::X, area);
+    surface.drag_normal = drag_normal;
+    core::AeroBodyConfig {
+        surfaces: vec![surface],
+        ..core::AeroBodyConfig::default()
+    }
+}
+
+/// A member model is reduced into one proxy model by core, so the merge is
+/// admitted and the member registrations move onto the proxy. The reduction is
+/// area weighted rather than an average, a last-wins pick, or a single member's
+/// numbers, and the aggregate is exercised by the fixed step.
 #[test]
-fn registered_aero_targets_are_rejected_then_added_sources_release_before_sync() {
+fn body_level_aero_members_merge_into_one_area_weighted_proxy_model() {
     let mut app = app();
     let entities = pair(&mut app);
-    app.world_mut().insert(
-        entities[0],
-        (RigidBodyAero(core::AeroBodyConfig::default()),),
+    let originals = entities.map(|entity| body(&app, entity));
+    app.world_mut()
+        .insert(entities[0], (RigidBodyAero(surface_config(1.0, 0.2)),));
+    app.world_mut()
+        .insert(entities[1], (RigidBodyAero(surface_config(3.0, 0.6)),));
+    // Aero reconciliation runs after assembly processing, so the member models
+    // have to be registered before the merge request can reduce them.
+    app.update();
+    clean(&app);
+    {
+        let physics = app.world().resource::<PhysicsWorldResource>();
+        assert!(physics.aero_body(originals[0]).is_some());
+        assert!(physics.aero_body(originals[1]).is_some());
+    }
+    let proxy = merge(&mut app, entities);
+    clean(&app);
+    {
+        let physics = app.world().resource::<PhysicsWorldResource>();
+        let config = physics
+            .aero_body(proxy)
+            .expect("the proxy owns the reduced model");
+        assert_eq!(config.surfaces.len(), 1);
+        let surface = config.surfaces[0];
+        // Counterfactuals: an unweighted mean gives 0.4, last-wins gives 0.6,
+        // and the area is neither 1.0 nor 3.0. All are far outside 1e-4.
+        assert!(
+            (surface.area - 4.0).abs() < 1e-4,
+            "area must be summed: {surface:?}"
+        );
+        assert!(
+            (surface.drag_normal - 0.5).abs() < 1e-4,
+            "drag_normal must be (1*0.2 + 3*0.6)/4 = 0.5, not 0.4 or 0.6: {surface:?}"
+        );
+        assert!((surface.drag_normal - 0.4).abs() > 0.05);
+        assert!((surface.drag_normal - 0.6).abs() > 0.05);
+        assert!(
+            physics.aero_body(originals[0]).is_none() && physics.aero_body(originals[1]).is_none(),
+            "the member registrations must move onto the proxy"
+        );
+    }
+
+    // The aggregate is live: a moving proxy is damped every fixed step, which a
+    // model-less proxy is not. Gravity is zero, so the only force is aero.
+    let velocity = Vec3::Y * -2.0;
+    let steps = 8;
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .bodies
+        .set_linear_velocity(proxy, velocity);
+    for _ in 0..steps {
+        app.update();
+    }
+    let dragged = app
+        .world()
+        .resource::<PhysicsWorldResource>()
+        .bodies
+        .linear_velocity(proxy)
+        .unwrap();
+    let drag_loss = (velocity - dragged).length();
+    assert!(
+        drag_loss > 0.01,
+        "the reduced model must be exercised each step: {drag_loss}"
     );
+    {
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        assert!(
+            physics.unregister_aero_body(proxy),
+            "the proxy model is registered"
+        );
+        physics.bodies.set_linear_velocity(proxy, velocity);
+    }
+    for _ in 0..steps {
+        app.update();
+    }
+    let undragged = app
+        .world()
+        .resource::<PhysicsWorldResource>()
+        .bodies
+        .linear_velocity(proxy)
+        .unwrap();
+    let baseline = (velocity - undragged).length();
+    // The remaining motion is f32 integration noise, not physics: no gravity,
+    // no contact, and no aero model.
+    assert!(
+        baseline < 1e-3,
+        "without the model the same motion is unchanged: {baseline}"
+    );
+    assert!(
+        drag_loss > baseline * 100.0,
+        "the observed damping must dwarf the no-model baseline: {drag_loss} vs {baseline}"
+    );
+
+    // The split restores each member's own model on its fresh handle; the proxy
+    // is no longer registered. Re-registering on the retired handle here would
+    // leave the restored members weightless.
+    pause(&mut app);
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .split(entities[1]);
+    app.update();
+    clean(&app);
+    let restored = entities.map(|entity| body(&app, entity));
+    assert_ne!(restored[0], restored[1]);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert!(physics.aero_body(proxy).is_none());
+    let first = physics
+        .aero_body(restored[0])
+        .expect("the restored member owns its own model again");
+    let second = physics
+        .aero_body(restored[1])
+        .expect("the restored member owns its own model again");
+    assert!((first.surfaces[0].area - 1.0).abs() < 1e-4, "{first:?}");
+    assert!((first.surfaces[0].drag_normal - 0.2).abs() < 1e-4);
+    assert!((second.surfaces[0].area - 3.0).abs() < 1e-4, "{second:?}");
+    assert!((second.surfaces[0].drag_normal - 0.6).abs() < 1e-4);
+}
+
+/// Only a body-level model that core can itself reduce is admitted. A model
+/// authored but not yet registered would be dropped by an eager merge, and a
+/// source the ECS composes after the merge point cannot fit the single proxy
+/// model, so both are refused by name and the world stays untouched.
+#[test]
+fn aero_sources_outside_the_merge_point_are_refused_by_name() {
+    // (a) A per-target source composed by `field::reconcile` after the merge
+    // point is refused, and both bodies keep their own colliders.
+    let mut app = app();
+    let entities = pair(&mut app);
+    let originals = entities.map(|entity| body(&app, entity));
+    // Bind both bodies first: an assembly request for unbound bodies is a
+    // different diagnostic.
+    app.update();
+    app.world_mut()
+        .insert(entities[0], (AeroFunctionalComponents::default(),));
     app.world_mut()
         .resource_mut::<AssemblyRequestQueue>()
         .merge(entities);
     app.update();
     has_issue(&app, AssemblyIssue::AeroOwned);
-    app.world_mut().remove::<RigidBodyAero>(entities[0]);
-    // Assembly requests precede aero reconciliation; let the old registration
-    // retire before requesting ownership of the ordinary body again.
+    {
+        let physics = app.world().resource::<PhysicsWorldResource>();
+        assert_eq!(physics.bodies.len(), 2);
+        assert!(originals
+            .iter()
+            .all(|handle| physics.bodies.contains(*handle)));
+    }
+    assert_eq!(entities.map(|entity| body(&app, entity)), originals);
+    app.world_mut()
+        .remove::<AeroFunctionalComponents>(entities[0]);
+    app.update();
+    clean(&app);
+
+    // (b) A malformed member model is refused by name before mutation rather
+    // than clamped, silently dropped, or panicked on authored data.
+    app.world_mut()
+        .insert(entities[0], (RigidBodyAero(surface_config(-1.0, 0.2)),));
+    app.update();
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .merge(entities);
+    app.update();
+    {
+        let issues = app.world().resource::<AssemblyDiagnostics>().issues.clone();
+        assert!(
+            matches!(
+                issues.as_slice(),
+                [AssemblyDiagnostic {
+                    issue: AssemblyIssue::AeroAggregation(
+                        core::aero::AeroAggregationError::NegativeValue {
+                            member,
+                            field: core::aero::AeroField::Area,
+                        }
+                    ),
+                    ..
+                }] if *member == originals[0]
+            ),
+            "{issues:?}"
+        );
+    }
+    {
+        let physics = app.world().resource::<PhysicsWorldResource>();
+        assert_eq!(physics.bodies.len(), 2);
+        assert!(originals
+            .iter()
+            .all(|handle| physics.bodies.contains(*handle)));
+    }
+    assert_eq!(entities.map(|entity| body(&app, entity)), originals);
+
+    // A valid model registers, and the merge reduces it onto the proxy.
+    app.world_mut()
+        .insert(entities[0], (RigidBodyAero(surface_config(1.0, 0.2)),));
     app.update();
     let proxy = merge(&mut app, entities);
-    app.world_mut().insert(
-        entities[0],
-        (RigidBodyAero(core::AeroBodyConfig::default()),),
+    clean(&app);
+    assert!(
+        app.world()
+            .resource::<PhysicsWorldResource>()
+            .aero_body(proxy)
+            .is_some(),
+        "the registered member model must reach the proxy"
     );
+
+    // (c) Rewriting the model of a welded member is a policy violation, not a
+    // silent authoring edit: the release is reported, then the world settles
+    // with the member's own model on its new handle.
+    app.world_mut()
+        .insert(entities[0], (RigidBodyAero(surface_config(2.0, 0.2)),));
     app.update();
-    // Aero ownership added after the merge is a policy violation, not a silent
-    // authoring edit: the release is reported, then the world settles.
     has_issue(&app, AssemblyIssue::AeroOwned);
     app.update();
     clean(&app);
     let restored = body(&app, entities[0]);
     assert_ne!(restored, proxy);
     let physics = app.world().resource::<PhysicsWorldResource>();
-    assert!(physics.aero_body(restored).is_some());
+    let config = physics
+        .aero_body(restored)
+        .expect("the restored member owns its edited model");
+    assert!((config.surfaces[0].area - 2.0).abs() < 1e-4, "{config:?}");
     assert!(physics.aero_body(proxy).is_none());
 }

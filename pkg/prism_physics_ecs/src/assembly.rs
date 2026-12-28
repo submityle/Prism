@@ -39,18 +39,39 @@
 //!
 //! # Sensors
 //!
-//! Compound leaf policies carry material and self-collision only, so sensor
-//! response cannot be persisted per member yet. A sensor member is rejected
-//! with [`AssemblyIssue::SensorUnsupported`] before any mutation, and a
-//! collapsed proxy is never authored as a sensor. The ignored acceptance test
-//! `sensor_member_survives_merge` pins the end state for the day core persists
-//! that flag.
+//! Sensor response belongs to the collapsed body, not to an individual leaf, and
+//! core resolves it per member leaf before it mutates anything. A request whose
+//! members all resolve as sensors merges into a sensor proxy with zero mass and
+//! inverse inertia: the proxy reports trigger overlaps, never a solid contact
+//! response, and can never accelerate even if a later path forgets the contact
+//! gate. A request that mixes sensor and solid leaves cannot be one body, so it
+//! is refused with [`AssemblyIssue::MixedSensorMembers`], naming the first
+//! sensor member, the first solid member, and the sensor count. A member whose
+//! own registered leaves disagree is refused with
+//! [`AssemblyIssue::ConflictingSensorLeaves`]. Both are core decisions raised
+//! before the merge transaction, so a refusal leaves the world unchanged.
+//!
+//! # Aerodynamics
+//!
+//! A member carrying a body-level [`RigidBodyAero`](crate::RigidBodyAero)
+//! config survives merge, proxy simulation, and split. Core aggregates the
+//! member models into one proxy model before the merge commits — surface areas
+//! are summed and every coefficient is area-weighted, so a heavy surface cannot
+//! be diluted by a light one — and registers it on the proxy, where the solver
+//! samples it on every fixed step. The ECS reconcilers never register a
+//! per-member model on a shared proxy: a welded member's config is recorded in
+//! the assembly and restored on the member's *new* generational handle after a
+//! split. Ownership that the ECS composes after the merge point
+//! (`AeroFunctionalComponents` and the targets of surface, thruster, and
+//! buoyancy components) is still refused with [`AssemblyIssue::AeroOwned`],
+//! because a single aggregated proxy model would silently drop it.
 
 pub(crate) mod rigid;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use prism_ecs::prelude::*;
+use prism_physics_core::aero::AeroAggregationError;
 use prism_physics_core::world::AssemblyWorldError;
 use prism_physics_core::BodyHandle;
 
@@ -240,11 +261,17 @@ pub enum AssemblyIssue {
     InvalidMembers,
     /// An entity ambiguously carries both ordinary and core-alias ownership.
     RigidBodyOwned,
-    /// Ownership modes, aero/ragdoll/handoff ownership or untracked joints conflict.
+    /// The entity's body is already an alias of another assembly, or an
+    /// untracked joint leaves the ownership modes ambiguous.
     OwnershipConflict,
-    /// The entity owns aero surfaces sampled in body-local frames. A shared
-    /// proxy cannot report per-member surface frames, so the request is refused
-    /// instead of aliasing one aero body onto every member.
+    /// The entity owns aero state that the ECS composes *after* the merge
+    /// point: an [`AeroFunctionalComponents`](crate::AeroFunctionalComponents)
+    /// set, or being the target of a surface, thruster, or buoyancy component.
+    /// Core only aggregates body-level [`RigidBodyAero`](crate::RigidBodyAero)
+    /// models, so this ownership cannot survive inside one proxy model; the
+    /// request is refused instead of dropping it. The same issue is reported
+    /// when a welded member's aero model is edited while it is merged, because
+    /// the aggregate would no longer describe its members.
     AeroOwned,
     /// The entity is part of an articulation handoff, which keeps its own
     /// generational body records. Merging would let two owners write the same
@@ -261,8 +288,26 @@ pub enum AssemblyIssue {
     /// the assembly is released before its next solver boundary and the joint
     /// becomes effective again on the restored bodies.
     BreakableJointRegistered,
-    /// Per-leaf sensor response is not represented by core compound policies.
-    SensorUnsupported,
+    /// The member set mixes sensor and solid leaves, which one proxy body
+    /// cannot represent. Core resolves the leaves before mutating, so the world
+    /// is unchanged; split the request into an all-sensor and a solid assembly.
+    MixedSensorMembers {
+        /// First member whose resolved leaf is a sensor.
+        sensor: BodyHandle,
+        /// First member whose resolved leaf is solid.
+        rigid: BodyHandle,
+        /// How many requested members resolve as sensors.
+        sensor_members: u32,
+    },
+    /// A member's own registered compound leaves disagree about the sensor
+    /// flag, so core cannot resolve a single proxy response for it.
+    ConflictingSensorLeaves {
+        /// The member whose registered leaves disagree.
+        member: BodyHandle,
+    },
+    /// Core could not reduce the member aero models into one proxy model
+    /// (mixed fluids, conflicting models, or a non-finite/negative quantity).
+    AeroAggregation(AeroAggregationError),
     /// A managed proxy was changed externally without an ECS split report.
     OwnershipLost,
     /// A body is already part of another ECS-managed assembly.
@@ -275,6 +320,32 @@ pub enum AssemblyIssue {
     SplitRejected(AssemblyWorldError),
     /// A member lost its entity binding and the core rejected automatic release of the proxy.
     MemberLostSplitRejected(AssemblyWorldError),
+}
+
+/// Map a core merge rejection onto the ECS-facing issue vocabulary.
+///
+/// Core already decides every one of these cases before it mutates, so the
+/// caller only has to report the mapped issue: the world is unchanged and no
+/// clamping or panic is involved. Anything core can still reject outside this
+/// list stays visible as [`AssemblyIssue::MergeRejected`].
+#[must_use]
+pub(crate) fn merge_issue(error: AssemblyWorldError) -> AssemblyIssue {
+    match error {
+        AssemblyWorldError::MixedSensorMembers {
+            sensor,
+            rigid,
+            sensor_members,
+        } => AssemblyIssue::MixedSensorMembers {
+            sensor,
+            rigid,
+            sensor_members,
+        },
+        AssemblyWorldError::ConflictingSensorLeaves { member } => {
+            AssemblyIssue::ConflictingSensorLeaves { member }
+        }
+        AssemblyWorldError::Aero(error) => AssemblyIssue::AeroAggregation(error),
+        other => AssemblyIssue::MergeRejected(other),
+    }
 }
 
 /// One assembly diagnostic, optionally associated with an entity.

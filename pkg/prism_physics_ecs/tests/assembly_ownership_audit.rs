@@ -372,7 +372,10 @@ fn grab_never_resolves_a_recycled_generation() {
     assert_eq!(velocity.linear, Vec3::ZERO);
     assert!(velocity.angular.is_finite());
 
-    app.world_mut().get_mut::<EcsGrabDrive>(source).unwrap().target = recycled;
+    app.world_mut()
+        .get_mut::<EcsGrabDrive>(source)
+        .unwrap()
+        .target = recycled;
     app.update();
     assert!(app.world().resource::<GrabDiagnostics>().issues.is_empty());
     let velocity = app.world().get::<Velocity>(recycled).unwrap();
@@ -427,7 +430,10 @@ fn grab_drives_a_merged_member_and_survives_its_break() {
     let velocity = app.world().get::<Velocity>(entities[0]).unwrap();
     assert!(velocity.linear.is_finite() && velocity.angular.is_finite());
     app.update();
-    assert_eq!(app.world().get::<EcsGrabDrive>(source).unwrap().target, entities[0]);
+    assert_eq!(
+        app.world().get::<EcsGrabDrive>(source).unwrap().target,
+        entities[0]
+    );
 }
 
 #[test]
@@ -438,7 +444,11 @@ fn merged_member_cannot_be_a_ragdoll_part_in_either_order() {
     let handles = entities.map(|entity| body(&app, entity));
     let owner = ragdoll(&mut app, entities);
     app.update();
-    assert!(app.world().resource::<EcsRagdollDiagnostics>().issues.is_empty());
+    assert!(app
+        .world()
+        .resource::<EcsRagdollDiagnostics>()
+        .issues
+        .is_empty());
     assert_eq!(
         app.world()
             .resource::<EcsRagdollBindings>()
@@ -468,10 +478,13 @@ fn merged_member_cannot_be_a_ragdoll_part_in_either_order() {
     let (entities, _, proxy, _) = merged(&mut app);
     let owner = ragdoll(&mut app, entities);
     app.update();
-    assert!(app.world().resource::<EcsRagdollDiagnostics>().issues.iter().any(
-        |diagnostic| diagnostic.owner == owner
-            && diagnostic.issue == EcsRagdollIssue::AssemblyMember
-    ));
+    assert!(app
+        .world()
+        .resource::<EcsRagdollDiagnostics>()
+        .issues
+        .iter()
+        .any(|diagnostic| diagnostic.owner == owner
+            && diagnostic.issue == EcsRagdollIssue::AssemblyMember));
     assert!(app.world().resource::<EcsRagdollBindings>().is_empty());
     assert_eq!(entities.map(|entity| body(&app, entity)), [proxy; 2]);
     assert_eq!(
@@ -540,8 +553,12 @@ fn a_break_policy_attached_to_a_merged_proxy_is_reported_and_never_a_silent_no_o
     );
 }
 
+/// A set that mixes sensor and solid leaves cannot collapse into one body, and
+/// the ECS no longer guesses before asking core. Core resolves the member
+/// leaves inside its transaction, so the refusal is typed, names both
+/// offenders, and leaves every authored body untouched.
 #[test]
-fn sensor_membership_is_rejected_and_a_proxy_is_never_a_sensor() {
+fn mixed_sensor_members_are_rejected_without_mutation() {
     let mut app = app();
     let entities = pair(&mut app);
     let handles = entities.map(|entity| body(&app, entity));
@@ -564,21 +581,36 @@ fn sensor_membership_is_rejected_and_a_proxy_is_never_a_sensor() {
         .resource_mut::<AssemblyRequestQueue>()
         .merge(entities);
     app.update();
-    assert!(has_issue(&app, AssemblyIssue::SensorUnsupported));
     assert_eq!(
-        app.world().resource::<PhysicsWorldResource>().bodies.len(),
-        2
+        app.world().resource::<AssemblyDiagnostics>().issues.clone(),
+        vec![AssemblyDiagnostic {
+            entity: None,
+            issue: AssemblyIssue::MixedSensorMembers {
+                sensor: handles[0],
+                rigid: handles[1],
+                sensor_members: 1,
+            },
+        }],
+        "the refusal must name the sensor member, the solid member, and the count"
     );
+    // The rejected batch is atomic: both authored bodies are still live and
+    // still own their own bindings.
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert_eq!(physics.bodies.len(), 2);
     assert!(handles
         .iter()
-        .all(|handle| app.world().resource::<PhysicsWorldResource>().bodies.collider(*handle).is_some()));
+        .all(|handle| physics.bodies.contains(*handle)));
+    assert_eq!(physics.bodies.is_sensor(handles[0]), Some(true));
+    assert_eq!(physics.bodies.is_sensor(handles[1]), Some(false));
+    assert_eq!(body(&app, entities[0]), handles[0]);
+    assert_eq!(body(&app, entities[1]), handles[1]);
 
-    // Removing the sensor flag admits the merge, and the collapsed proxy is an
-    // ordinary (non-sensor) compound.
+    // Making every member a sensor admits the merge, and the collapsed proxy is
+    // the sensor rather than an ordinary compound.
     app.world_mut()
-        .get_mut::<Collider>(entities[0])
+        .get_mut::<Collider>(entities[1])
         .unwrap()
-        .sensor = false;
+        .sensor = true;
     app.update();
     app.world_mut()
         .resource_mut::<AssemblyRequestQueue>()
@@ -592,18 +624,96 @@ fn sensor_membership_is_rejected_and_a_proxy_is_never_a_sensor() {
             .resource::<PhysicsWorldResource>()
             .bodies
             .is_sensor(proxy),
-        Some(false)
+        Some(true)
     );
 }
 
-/// A compound leaf cannot express sensor response yet: `CompoundLeafPolicy`
-/// carries material and self-collision only, and the collapsed proxy is
-/// authored with `is_sensor: false`. This pins the end state the merge path
-/// must satisfy once core persists per-member sensor leaves; the rejection
-/// above stays the guaranteed behavior until then.
+/// The sensor flag survives the merge: core resolves it per member leaf, so an
+/// all-sensor request collapses into a sensor proxy that owns no inverse mass.
+/// The flag survives the split too, so the authored members come back as
+/// sensors on fresh generational handles.
 #[test]
-#[ignore = "waiting on core sensor persistence (core-member-sensor-aero)"]
 fn sensor_member_survives_merge() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let handles = entities.map(|entity| body(&app, entity));
+    let member_mass = handles.map(|handle| {
+        1.0 / app
+            .world()
+            .resource::<PhysicsWorldResource>()
+            .bodies
+            .mass_properties(handle)
+            .unwrap()
+            .inv_mass
+    });
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .connect_assembly(
+            handles[0],
+            handles[1],
+            None,
+            JointKind::Distance(DistanceJoint::rigid(2.0)),
+            None,
+        )
+        .unwrap();
+    for entity in entities {
+        app.world_mut().get_mut::<Collider>(entity).unwrap().sensor = true;
+    }
+    pause(&mut app);
+
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .merge(entities);
+    app.update();
+    clean(&app);
+    let proxy = body(&app, entities[0]);
+    assert_eq!(body(&app, entities[1]), proxy);
+    {
+        let physics = app.world().resource::<PhysicsWorldResource>();
+        assert_eq!(physics.bodies.is_sensor(proxy), Some(true));
+        let properties = physics.bodies.mass_properties(proxy).unwrap();
+        // Counterfactual: a solid proxy of the same members would answer a unit
+        // impulse with dv = 1/(m0+m1) > 0. The sensor proxy answers 0, so the
+        // two differ by the full solid inverse mass, far outside 1e-6.
+        let solid_inv_mass = 1.0 / (member_mass[0] + member_mass[1]);
+        assert!(
+            solid_inv_mass > 0.1,
+            "the pair must be heavy enough for the counterfactual to bite: {solid_inv_mass}"
+        );
+        assert_eq!(
+            properties.inv_mass, 0.0,
+            "a sensor proxy must keep no inverse mass; a solid proxy would report {solid_inv_mass}"
+        );
+    }
+
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .split(entities[1]);
+    app.update();
+    clean(&app);
+    let restored = entities.map(|entity| body(&app, entity));
+    assert_ne!(restored[0], restored[1]);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert_eq!(physics.bodies.is_sensor(restored[0]), Some(true));
+    assert_eq!(physics.bodies.is_sensor(restored[1]), Some(true));
+    assert!(
+        physics
+            .bodies
+            .mass_properties(restored[0])
+            .unwrap()
+            .inv_mass
+            > 0.0,
+        "a restored member keeps its authored mass"
+    );
+}
+
+/// The proxy is a trigger volume, not a solid: a body passing through it is
+/// reported as a trigger and never receives a contact response. A solid proxy
+/// of the same members would decelerate the penetrator by the full impulse, so
+/// an unchanged velocity is a discriminating observation rather than an
+/// absence of motion.
+#[test]
+fn sensor_proxy_reports_triggers_without_contact_response() {
     let mut app = app();
     let entities = pair(&mut app);
     let handles = entities.map(|entity| body(&app, entity));
@@ -617,27 +727,63 @@ fn sensor_member_survives_merge() {
             None,
         )
         .unwrap();
-    app.world_mut()
-        .get_mut::<Collider>(entities[0])
-        .unwrap()
-        .sensor = true;
-    pause(&mut app);
-
+    for entity in entities {
+        app.world_mut().get_mut::<Collider>(entity).unwrap().sensor = true;
+    }
     app.world_mut()
         .resource_mut::<AssemblyRequestQueue>()
         .merge(entities);
     app.update();
     clean(&app);
-    assert_eq!(body(&app, entities[1]), body(&app, entities[0]));
+    let proxy = body(&app, entities[0]);
 
-    app.world_mut()
-        .resource_mut::<AssemblyRequestQueue>()
-        .split(entities[1]);
+    // Overlaps the left member sphere (center -1.0, radius 0.2) and flies
+    // through the volume.
+    let penetrator = app.world_mut().spawn((
+        RigidBody::dynamic(),
+        Transform::from_xyz(-0.85, 0.0, 0.0),
+        Collider::sphere(0.3),
+        Velocity {
+            linear: Vec3::X * -2.0,
+            angular: Vec3::ZERO,
+        },
+    ));
     app.update();
-    clean(&app);
-    let restored = entities.map(|entity| body(&app, entity));
-    assert_ne!(restored[0], restored[1]);
+    let penetrator_body = body(&app, penetrator);
+    let expected = Vec3::X * -2.0;
+    let mut cursor = EventCursor::<PhysicsContactEvent>::default();
+    let mut events = Vec::new();
+    for _ in 0..6 {
+        app.update();
+        events.extend(
+            cursor
+                .read(app.world().resource::<Events<PhysicsContactEvent>>())
+                .copied(),
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == ContactEventKind::TriggerEntered
+                && event.first.body == proxy
+                && event.second.body == penetrator_body),
+        "the sensor proxy must report the overlap as a trigger: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event.kind,
+            ContactEventKind::CollisionStarted | ContactEventKind::CollisionEnded
+        ) && [event.first.body, event.second.body].contains(&proxy)),
+        "a sensor pair must never report a solid transition: {events:?}"
+    );
     let physics = app.world().resource::<PhysicsWorldResource>();
-    assert_eq!(physics.bodies.is_sensor(restored[0]), Some(true));
-    assert_eq!(physics.bodies.is_sensor(restored[1]), Some(false));
+    let velocity = physics.bodies.linear_velocity(penetrator_body).unwrap();
+    assert!(
+        (velocity - expected).length() < 1e-5,
+        "a sensor proxy must not push the penetrator: {velocity:?} != {expected:?}"
+    );
+    assert!(
+        physics.bodies.position(penetrator_body).unwrap().x < -0.9,
+        "the penetrator must have flown through, not been stopped"
+    );
 }

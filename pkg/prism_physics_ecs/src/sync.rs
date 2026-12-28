@@ -486,6 +486,17 @@ pub(crate) fn reconcile(world: &mut World) {
         .collect();
     authored_aero.sort_by_key(|(entity, _)| *entity);
     let desired: BTreeMap<_, _> = authored_aero.into_iter().collect();
+    // A welded member's proxy carries the aggregate model core registered in
+    // the merge transaction. Re-registering the member's own model on that
+    // handle would silently replace the aggregate, so both the stale sweep and
+    // the authoring sweep skip welded entities.
+    let welded: BTreeSet<Entity> = bindings
+        .aero
+        .keys()
+        .chain(desired.keys())
+        .copied()
+        .filter(|&entity| assembly::rigid::contains(world, entity))
+        .collect();
     let stale: Vec<_> = bindings
         .aero
         .iter()
@@ -494,10 +505,12 @@ pub(crate) fn reconcile(world: &mut World) {
                 .bodies
                 .get(&entity)
                 .filter(|binding| binding.active);
-            (!desired.contains_key(&entity)
-                || current_body.is_none_or(|binding| {
-                    binding.handle != *registered_body || !physics.bodies.contains(binding.handle)
-                }))
+            (!welded.contains(&entity)
+                && (!desired.contains_key(&entity)
+                    || current_body.is_none_or(|binding| {
+                        binding.handle != *registered_body
+                            || !physics.bodies.contains(binding.handle)
+                    })))
             .then_some(entity)
         })
         .collect();
@@ -507,6 +520,12 @@ pub(crate) fn reconcile(world: &mut World) {
         }
     }
     for (entity, config) in desired {
+        if welded.contains(&entity) {
+            // Drop the stale ECS record without unregistering: the member
+            // handle no longer exists and the proxy is core-owned here.
+            bindings.aero.remove(&entity);
+            continue;
+        }
         let Some(body) = bindings
             .bodies
             .get(&entity)

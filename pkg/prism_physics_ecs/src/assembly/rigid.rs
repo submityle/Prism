@@ -27,6 +27,10 @@ struct Member {
     original: BodyHandle,
     local: Isometry,
     collider: Option<Collider>,
+    // The member's aero model as core reduced it into the proxy. Kept so an
+    // edit can be distinguished from the merged state, and so a split can be
+    // verified against the model the proxy actually simulated.
+    aero: Option<AeroBodyConfig>,
     removed_rigid: bool,
     removed_velocity: bool,
 }
@@ -130,21 +134,16 @@ pub(crate) fn output(
 /// that caused it instead of collapsing every case into `OwnershipConflict`.
 #[derive(Default)]
 struct Conflicts {
-    aero: BTreeSet<Entity>,
+    /// Aero ownership the ECS composes *after* the merge point. A body-level
+    /// [`RigidBodyAero`] model is reduced into the proxy by core and is not
+    /// listed here; functional sets and per-target sources are.
+    aero_composed: BTreeSet<Entity>,
     articulation: BTreeSet<Entity>,
 }
 
 impl Conflicts {
-    fn entities(&self) -> BTreeSet<Entity> {
-        self.aero
-            .iter()
-            .chain(self.articulation.iter())
-            .copied()
-            .collect()
-    }
-
     fn reason(&self, entity: Entity) -> Option<AssemblyIssue> {
-        if self.aero.contains(&entity) {
+        if self.aero_composed.contains(&entity) {
             Some(AssemblyIssue::AeroOwned)
         } else if self.articulation.contains(&entity) {
             Some(AssemblyIssue::ArticulationOwned)
@@ -154,32 +153,27 @@ impl Conflicts {
     }
 }
 
-// Aero surfaces are sampled in body-local frames, and articulation handoffs
-// keep private generational body records. Releasing before their Sync lets
-// their unchanged consumers bind normally; merging them would alias the proxy.
+// Articulation handoffs keep private generational body records, and aero state
+// that the ECS composes after the merge point cannot fit in one proxy model.
+// Releasing before their Sync lets their unchanged consumers bind normally;
+// merging them would alias or silently drop the proxy's owner.
 fn conflicting_entities(world: &mut World) -> Conflicts {
     let mut conflicts = Conflicts::default();
-    let query = world.query::<(
-        Entity,
-        Option<&RigidBodyAero>,
-        Option<&AeroFunctionalComponents>,
-    )>();
-    for (entity, aero, functional) in query.iter(world) {
-        if aero.is_some() || functional.is_some() {
-            conflicts.aero.insert(entity);
-        }
+    let query = world.query::<(Entity, &AeroFunctionalComponents)>();
+    for (entity, _) in query.iter(world) {
+        conflicts.aero_composed.insert(entity);
     }
     let query = world.query::<&AeroSurfaceComponent>();
     conflicts
-        .aero
+        .aero_composed
         .extend(query.iter(world).map(|source| source.target));
     let query = world.query::<&AeroThrusterComponent>();
     conflicts
-        .aero
+        .aero_composed
         .extend(query.iter(world).map(|source| source.target));
     let query = world.query::<&AeroBuoyancyComponent>();
     conflicts
-        .aero
+        .aero_composed
         .extend(query.iter(world).map(|source| source.target));
     // Ragdoll parts are reported by `ragdoll_parts` with their own typed
     // rejection. Treating them as generic conflicts would release an unrelated
@@ -303,6 +297,18 @@ pub(crate) fn prepare(world: &mut World) {
                 must_release = true;
                 break;
             }
+            // The welded record holds the model core reduced into the proxy.
+            // Core only builds that aggregate at merge time, so an edited model
+            // would be simulated as its stale aggregate; release instead.
+            if world
+                .get::<RigidBodyAero>(member.entity)
+                .map(|aero| &aero.0)
+                != member.aero.as_ref()
+            {
+                member_reason = Some(AssemblyIssue::AeroOwned);
+                must_release = true;
+                break;
+            }
             if edited {
                 must_release = true;
                 break;
@@ -372,11 +378,6 @@ pub(super) fn merge(
             Some(AssemblyIssue::RagdollOwned)
         } else if let Some(reason) = conflicts.reason(entity) {
             Some(reason)
-        } else if world
-            .get::<Collider>(entity)
-            .is_some_and(|collider| collider.sensor)
-        {
-            Some(AssemblyIssue::SensorUnsupported)
         } else if world.get::<RigidBody>(entity).is_none()
             || bindings
                 .bodies
@@ -396,10 +397,15 @@ pub(super) fn merge(
             .assembly_bodies
             .values()
             .any(|alias| *alias == handle)
-            || physics.aero_body(handle).is_some()
-            || physics.bodies.is_sensor(handle) == Some(true)
         {
             issue(diagnostics, Some(entity), AssemblyIssue::OwnershipConflict);
+            return;
+        }
+        // Core reduces a body-level aero model into the proxy, but only if the
+        // model is actually registered. Merging a registered-less model would
+        // silently drop the member's surfaces, so refuse it by name.
+        if world.get::<RigidBodyAero>(entity).is_some() && physics.aero_body(handle).is_none() {
+            issue(diagnostics, Some(entity), AssemblyIssue::AeroOwned);
             return;
         }
         members.push(Member {
@@ -410,6 +416,7 @@ pub(super) fn merge(
                 physics.bodies.orientation(handle).unwrap(),
             ),
             collider: world.get::<Collider>(entity).copied(),
+            aero: physics.aero_body(handle).cloned(),
             removed_rigid: false,
             removed_velocity: false,
         });
@@ -472,7 +479,9 @@ pub(super) fn merge(
     let proxy = match physics.merge_assembly_with_leaf_policies(&handles, &policies) {
         Ok(proxy) => proxy,
         Err(error) => {
-            issue(diagnostics, None, AssemblyIssue::MergeRejected(error));
+            // Core decided before mutating, so the world is untouched; surface
+            // the sensor and aero verdicts as their own typed issues.
+            issue(diagnostics, None, merge_issue(error));
             return;
         }
     };
@@ -675,6 +684,7 @@ mod reverse_index_tests {
                     original: BodyHandle::INVALID,
                     local,
                     collider: None,
+                    aero: None,
                     removed_rigid: false,
                     removed_velocity: false,
                 })
