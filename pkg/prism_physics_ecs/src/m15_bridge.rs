@@ -338,13 +338,17 @@ impl Plugin for M15TopologyBridgePlugin {
 fn route_topology_updates(world: &mut World) {
     if world.get_resource::<PhysicsBindings>().is_none()
         || world.get_resource::<PhysicsWorldResource>().is_none()
+        || world.get_resource::<M15TopologyBridge>().is_none()
     {
         return;
     }
 
-    let mut bridge = world
-        .remove_resource::<M15TopologyBridge>()
-        .expect("M15TopologyBridgePlugin initializes its resource");
+    // Guarded above: the route is a no-op, not a panic, when a caller has
+    // removed any of the three resources it reads. Removing this resource is a
+    // supported way to detach the bridge from an app that keeps the plugin.
+    let Some(mut bridge) = world.remove_resource::<M15TopologyBridge>() else {
+        return;
+    };
     let mut updates = world
         .resource_mut::<PhysicsWorldResource>()
         .drain_topology_updates();
