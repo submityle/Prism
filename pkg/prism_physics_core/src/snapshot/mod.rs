@@ -41,6 +41,7 @@ use pose::BodyPose;
 /// [`BodyHandle`] be validated so a stale handle to a recycled slot is rejected.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serialize", serde(try_from = "RawSnapshotColumns"))]
 pub struct StateSnapshot {
     /// Whether each slot held a live body when the snapshot was captured.
     occupied: Vec<bool>,
@@ -54,6 +55,88 @@ pub struct StateSnapshot {
     angular_velocities: Vec<Vec3>,
 }
 
+/// Maximum number of slots a [`StateSnapshot`] may describe.
+///
+/// Slot counts come from a `PhysicsWorld` (bounded by body storage) or from
+/// untrusted serialized snapshots, so decoded snapshots are capped before any
+/// per-slot accessor can be trusted. 4 Mi slots is far beyond any body count the
+/// solver can step and keeps five parallel columns comfortably addressable.
+pub const MAX_SNAPSHOT_SLOTS: usize = 1 << 22;
+
+/// A snapshot whose columns violate the parallel-column invariants.
+///
+/// Every column of a [`StateSnapshot`] is indexed by the same slot number, so the
+/// five `Vec`s must always share one length. Serialized snapshots are untrusted
+/// input (replay files, network transport, rollback buffers), so the decoder
+/// re-establishes that invariant instead of trusting the encoded lengths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotInvariantError {
+    /// Two columns disagreed on the slot count.
+    ColumnLengthMismatch {
+        /// Name of the offending column.
+        column: &'static str,
+        /// Slot count established by the first column (`occupied`).
+        expected: usize,
+        /// Slot count actually encoded for `column`.
+        actual: usize,
+    },
+    /// The slot count exceeded [`MAX_SNAPSHOT_SLOTS`].
+    TooManySlots {
+        /// Encoded slot count.
+        slots: usize,
+        /// The configured cap.
+        max: usize,
+    },
+}
+
+impl core::fmt::Display for SnapshotInvariantError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SnapshotInvariantError::ColumnLengthMismatch {
+                column,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "snapshot column `{column}` holds {actual} slots, expected {expected}"
+            ),
+            SnapshotInvariantError::TooManySlots { slots, max } => {
+                write!(f, "snapshot spans {slots} slots, exceeding the cap of {max}")
+            }
+        }
+    }
+}
+
+/// Wire shape of a serialized [`StateSnapshot`].
+///
+/// Kept separate from [`StateSnapshot`] so decoding goes through
+/// [`StateSnapshot::from_columns`] and cannot produce a ragged snapshot.
+#[cfg(feature = "serialize")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSnapshotColumns {
+    occupied: Vec<bool>,
+    generations: Vec<u32>,
+    poses: Vec<BodyPose>,
+    linear_velocities: Vec<Vec3>,
+    angular_velocities: Vec<Vec3>,
+}
+
+#[cfg(feature = "serialize")]
+impl TryFrom<RawSnapshotColumns> for StateSnapshot {
+    type Error = SnapshotInvariantError;
+
+    fn try_from(raw: RawSnapshotColumns) -> Result<Self, Self::Error> {
+        StateSnapshot::from_columns(
+            raw.occupied,
+            raw.generations,
+            raw.poses,
+            raw.linear_velocities,
+            raw.angular_velocities,
+        )
+    }
+}
+
 pub use world::{FullStateSnapshot, SnapshotRing};
 
 impl StateSnapshot {
@@ -61,6 +144,52 @@ impl StateSnapshot {
     #[must_use]
     pub fn new() -> StateSnapshot {
         StateSnapshot::default()
+    }
+
+    /// Builds a snapshot from its five parallel slot columns, validating them.
+    ///
+    /// Use this when reconstructing a snapshot from an external source (decoded
+    /// replay data, a hand-written fixture, or a custom deserializer). Every
+    /// column must hold exactly one entry per slot, and the slot count must not
+    /// exceed [`MAX_SNAPSHOT_SLOTS`]; otherwise a typed
+    /// [`SnapshotInvariantError`] is returned and no snapshot is built. This is
+    /// the constructor the `serde` path funnels through, so a decoded snapshot
+    /// can never be ragged.
+    pub fn from_columns(
+        occupied: Vec<bool>,
+        generations: Vec<u32>,
+        poses: Vec<BodyPose>,
+        linear_velocities: Vec<Vec3>,
+        angular_velocities: Vec<Vec3>,
+    ) -> Result<StateSnapshot, SnapshotInvariantError> {
+        let slots = occupied.len();
+        if slots > MAX_SNAPSHOT_SLOTS {
+            return Err(SnapshotInvariantError::TooManySlots {
+                slots,
+                max: MAX_SNAPSHOT_SLOTS,
+            });
+        }
+        for (column, actual) in [
+            ("generations", generations.len()),
+            ("poses", poses.len()),
+            ("linear_velocities", linear_velocities.len()),
+            ("angular_velocities", angular_velocities.len()),
+        ] {
+            if actual != slots {
+                return Err(SnapshotInvariantError::ColumnLengthMismatch {
+                    column,
+                    expected: slots,
+                    actual,
+                });
+            }
+        }
+        Ok(StateSnapshot {
+            occupied,
+            generations,
+            poses,
+            linear_velocities,
+            angular_velocities,
+        })
     }
 
     /// Captures the current pose and velocity of every live body in `world`.
@@ -145,20 +274,23 @@ impl StateSnapshot {
     #[must_use]
     pub fn pose(&self, handle: BodyHandle) -> Option<BodyPose> {
         let slot = handle.index() as usize;
-        (slot < self.occupied.len()
-            && self.occupied[slot]
-            && self.generations[slot] == handle.generation())
-        .then(|| self.poses[slot])
+        // Column-addressed accessors stay total even for a snapshot that did not
+        // come through `from_columns`, so a ragged column degrades to `None`
+        // instead of panicking inside a render-path query.
+        if !self.slot_occupied(slot) || self.generations.get(slot).copied()? != handle.generation() {
+            return None;
+        }
+        self.poses.get(slot).copied()
     }
 
     /// Returns the captured linear velocity for `handle`, or `None`.
     #[must_use]
     pub fn linear_velocity(&self, handle: BodyHandle) -> Option<Vec3> {
         let slot = handle.index() as usize;
-        (slot < self.occupied.len()
-            && self.occupied[slot]
-            && self.generations[slot] == handle.generation())
-        .then(|| self.linear_velocities[slot])
+        if !self.slot_occupied(slot) || self.generations.get(slot).copied()? != handle.generation() {
+            return None;
+        }
+        self.linear_velocities.get(slot).copied()
     }
 
     /// Returns `true` if `slot` held a live body when captured.
@@ -240,17 +372,51 @@ impl StateSnapshot {
             0.0
         };
         for slot in 0..self.slot_count().min(target.slot_count()) {
-            if !self.occupied[slot]
-                || !target.occupied[slot]
-                || self.generations[slot] != target.generations[slot]
-            {
+            // `slot_count()` is the length of `occupied`, which is only guaranteed
+            // to match the other columns for snapshots built via `from_columns`;
+            // index every column with `get` so a ragged snapshot is skipped
+            // rather than panicking in the render path.
+            let (Some(&occupied), Some(&target_occupied)) =
+                (self.occupied.get(slot), target.occupied.get(slot))
+            else {
+                continue;
+            };
+            if !occupied || !target_occupied {
                 continue;
             }
-            output.poses[slot] = pose::lerp_pose(self.poses[slot], target.poses[slot], alpha);
-            output.linear_velocities[slot] =
-                self.linear_velocities[slot].lerp(target.linear_velocities[slot], alpha);
-            output.angular_velocities[slot] =
-                self.angular_velocities[slot].lerp(target.angular_velocities[slot], alpha);
+            let (Some(&generation), Some(&target_generation)) =
+                (self.generations.get(slot), target.generations.get(slot))
+            else {
+                continue;
+            };
+            if generation != target_generation {
+                continue;
+            }
+            let (Some(&a), Some(&b)) = (self.poses.get(slot), target.poses.get(slot)) else {
+                continue;
+            };
+            let (Some(&va), Some(&vb)) = (
+                self.linear_velocities.get(slot),
+                target.linear_velocities.get(slot),
+            ) else {
+                continue;
+            };
+            let (Some(&wa), Some(&wb)) = (
+                self.angular_velocities.get(slot),
+                target.angular_velocities.get(slot),
+            ) else {
+                continue;
+            };
+            let (Some(out_pose), Some(out_linear), Some(out_angular)) = (
+                output.poses.get_mut(slot),
+                output.linear_velocities.get_mut(slot),
+                output.angular_velocities.get_mut(slot),
+            ) else {
+                continue;
+            };
+            *out_pose = pose::lerp_pose(a, b, alpha);
+            *out_linear = va.lerp(vb, alpha);
+            *out_angular = wa.lerp(wb, alpha);
         }
     }
 }
