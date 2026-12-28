@@ -694,8 +694,8 @@ impl RagdollSkeleton {
     /// The lowest point of the rest pose, in metres.
     ///
     /// The humanoid rest pose is authored around the pelvis origin, so its feet
-    /// sit at about `-0.44`. A caller that wants a standing ragdoll offsets the
-    /// root by `-rest_floor()`; see
+    /// sit at about `-1.15` and its head top at `+1.23`. A caller that wants a
+    /// standing ragdoll offsets the root by `-rest_floor()`; see
     /// [`super::scene::RagdollScene::spawn_standing`].
     #[must_use]
     pub fn rest_floor(&self) -> f32 {

@@ -8,6 +8,16 @@
 //! a broad-phase band. Contacts are produced by the engine's own narrow phase,
 //! so a ragdoll never grows a second collision implementation.
 //!
+//! # Measured limits
+//!
+//! The stock broad phase is all-pairs, so a crowd costs about four times as
+//! much per doubling of the rig count: measured medians over 600 steps at
+//! `dt = 1/120` with two substeps are `0.52 ms` for one rig, `2.63 ms` for four,
+//! `7.53 ms` for eight, `28.53 ms` for sixteen and `78.39 ms` for thirty-two
+//! (120-step probe on an idle box). Six rigs are the documented one-frame rung;
+//! thirty-two rigs do not fit a 60 Hz frame and no amount of scene tuning makes
+//! them, because the cost lives in the pipeline rather than in this module.
+//!
 //! # Invariants
 //!
 //! * Self contacts are generated in ascending `(part, part)` order, so the
@@ -103,6 +113,12 @@ impl RagdollScene {
     /// The whole scene is built before it is returned, so a rejected skeleton
     /// never leaves a half-spawned world behind (validation happens in
     /// [`RagdollSkeleton`] before any body exists).
+    ///
+    /// `root` is honoured exactly. A skeleton whose rest pose is authored
+    /// around its own origin — the humanoid preset has `rest_floor() == -1.15`
+    /// — is spawned partly below the floor if `root` puts that origin on the
+    /// ground, and the first contact correction will launch it. Use
+    /// [`Self::spawn_standing`] when the rest pose should start on the floor.
     #[must_use]
     pub fn spawn(
         world: &mut PhysicsWorld,

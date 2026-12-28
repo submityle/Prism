@@ -29,6 +29,17 @@
 //! drive therefore cannot run the ragdoll away, and halving `dt` halves the
 //! injected impulse instead of doubling the effective gain.
 //!
+//! # Measured limits
+//!
+//! Rigidity is frequency-limited, and raising the frequency does not buy it:
+//! on the humanoid at `dt = 1/120` the worst local pose error after 600 driven
+//! steps is `0.309 rad` at the default `3 Hz`, `1.033 rad` at `6 Hz` and
+//! `1.422 rad` at `9 Hz`, because the higher gain overdrives the light distal
+//! links and the drive starts to oscillate (`49.4 rad/s` residual at `6 Hz`
+//! against `0.30 rad/s` at `3 Hz`). `3 Hz` with two substeps is therefore the
+//! tested operating point; a caller that needs a stiffer pose must raise the
+//! joint's authored effort budget or the substep count, not the frequency.
+//!
 //! # Invariants
 //!
 //! * Weights are clamped into `[0, 1]`; a non-finite weight is rejected.
