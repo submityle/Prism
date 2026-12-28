@@ -84,7 +84,13 @@ pub use strain_limit::{
     colour_strain_limit, cpu_cloth_strain_limit, ClothStrainLimitConstraint, GpuClothStrainLimit,
     StrainLimitColoring,
 };
-pub use tearing::{cpu_cloth_tearing, ClothTearEdge, GpuClothTearing};
+pub use tearing::{
+    cpu_cloth_tearing, cpu_rebuild_topology, split_endpoint, split_ordinal, ClothTearEdge,
+    ClothTopologyRebuild, ClothTopologyResident, CpuTopologyRebuild, GpuClothTearing, TearRecord,
+    RejectReason, TopologyAppend, TopologyCounts, TopologyEdge, TopologyError, TopologyInput,
+    TopologyPlan, TopologyRejection, TopologySnapshot, TopologySplit, TopologyTables,
+    TopologyVertex, EPS_REST, SPLIT_BASE, TOPOLOGY_COUNT_SLOTS, TOPOLOGY_WORKGROUP,
+};
 
 /// Which sample pairs one cloth self-collision pass resolves.
 ///
