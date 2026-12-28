@@ -28,7 +28,7 @@
 //! standard collision-detection engineering (see Ericson, *Real-Time Collision
 //! Detection*). This file contains no Unreal Engine source or derived code.
 
-use crate::collide::{generate_contacts_in, ContactManifold};
+use crate::collide::{generate_contacts_into, ContactManifold};
 use crate::collider::{ColliderShape, ShapeRegistry};
 use crate::collision_filter::CollisionExclusions;
 use crate::math::transform::Isometry;
@@ -77,7 +77,7 @@ pub fn detect_contacts(world: &PhysicsWorld) -> Vec<ContactManifold> {
         }
     }
 
-    let mut manifolds = Vec::new();
+    let mut manifolds = Vec::with_capacity(finite.len());
     broad_phase_finite(
         &bodies,
         &finite,
@@ -177,17 +177,25 @@ fn push_contact(
     if a.handle == b.handle {
         return;
     }
-    for manifold in generate_contacts_in(a.shape, &a.pose, b.shape, &b.pose, shapes) {
-        if !exclusions.allows_leaf_pair(
+    // Append the narrow-phase result straight into the caller's buffer, then
+    // drop the excluded and self-pairs and stamp the owning handles in place.
+    // This keeps the whole pass allocation-free per pair.
+    let start = manifolds.len();
+    generate_contacts_into(a.shape, &a.pose, b.shape, &b.pose, shapes, manifolds);
+    let mut write = start;
+    for read in start..manifolds.len() {
+        let manifold = manifolds[read];
+        if exclusions.allows_leaf_pair(
             a.handle,
             b.handle,
             manifold.leaf_self_collision[0],
             manifold.leaf_self_collision[1],
         ) {
-            continue;
+            manifolds[write] = manifold.with_bodies(a.handle, b.handle);
+            write += 1;
         }
-        manifolds.push(manifold.with_bodies(a.handle, b.handle));
     }
+    manifolds.truncate(write);
 }
 
 /// Computes the world-space AABB of a posed finite body from its local AABB.

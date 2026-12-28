@@ -206,6 +206,127 @@ fn fallback_normal() -> Vec3 {
 }
 
 // ---------------------------------------------------------------------------
+// Allocation-free accumulation of candidate contact points
+// ---------------------------------------------------------------------------
+
+/// Capacity of the per-pair point scratch.
+///
+/// A box contributes at most eight vertices, and clipping a convex polygon
+/// against one half-space adds at most one vertex, so eight clips (which no
+/// routine in this module exceeds) stay within this bound.
+const POINT_SCRATCH_CAPACITY: usize = 16;
+
+/// Fixed-capacity buffer of `(point_a, point_b, penetration)` triples.
+///
+/// The closed-form pair routines accumulate their candidate points here instead
+/// of in a per-pair `Vec`, so a narrow-phase pass over a whole world performs no
+/// heap allocation at all.
+#[derive(Clone, Copy)]
+struct PointScratch {
+    points: [(Vec3, Vec3, f32); POINT_SCRATCH_CAPACITY],
+    len: usize,
+}
+
+impl PointScratch {
+    /// Creates an empty scratch buffer.
+    #[inline]
+    fn new() -> PointScratch {
+        PointScratch {
+            points: [(Vec3::ZERO, Vec3::ZERO, 0.0); POINT_SCRATCH_CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// Appends one candidate point.
+    #[inline]
+    fn push(&mut self, point_a: Vec3, point_b: Vec3, penetration: f32) {
+        debug_assert!(self.len < POINT_SCRATCH_CAPACITY);
+        if self.len < POINT_SCRATCH_CAPACITY {
+            self.points[self.len] = (point_a, point_b, penetration);
+            self.len += 1;
+        }
+    }
+
+    /// Returns the valid entries.
+    #[inline]
+    fn as_slice(&self) -> &[(Vec3, Vec3, f32)] {
+        &self.points[..self.len]
+    }
+
+    /// Retains only the `cap` deepest points, in descending penetration order.
+    ///
+    /// Identical to a stable descending sort followed by a truncation: the
+    /// insertion sort used here is stable, so points of equal depth keep their
+    /// generation order.
+    fn retain_deepest(&mut self, cap: usize) {
+        if self.len <= cap {
+            return;
+        }
+        for i in 1..self.len {
+            let candidate = self.points[i];
+            let mut j = i;
+            while j > 0 && self.points[j - 1].2 < candidate.2 {
+                self.points[j] = self.points[j - 1];
+                j -= 1;
+            }
+            self.points[j] = candidate;
+        }
+        self.len = cap;
+    }
+}
+
+/// Fixed-capacity world-space polygon used by the box-box face clip.
+#[derive(Clone, Copy)]
+struct PolygonScratch {
+    points: [Vec3; POINT_SCRATCH_CAPACITY],
+    len: usize,
+}
+
+impl PolygonScratch {
+    /// Creates an empty polygon.
+    #[inline]
+    fn new() -> PolygonScratch {
+        PolygonScratch {
+            points: [Vec3::ZERO; POINT_SCRATCH_CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// Creates a polygon from a slice, which must fit the scratch capacity.
+    #[inline]
+    fn from_slice(source: &[Vec3]) -> PolygonScratch {
+        debug_assert!(source.len() <= POINT_SCRATCH_CAPACITY);
+        let mut out = PolygonScratch::new();
+        for &point in source.iter().take(POINT_SCRATCH_CAPACITY) {
+            out.push(point);
+        }
+        out
+    }
+
+    /// Appends one vertex.
+    #[inline]
+    fn push(&mut self, point: Vec3) {
+        debug_assert!(self.len < POINT_SCRATCH_CAPACITY);
+        if self.len < POINT_SCRATCH_CAPACITY {
+            self.points[self.len] = point;
+            self.len += 1;
+        }
+    }
+
+    /// Returns the valid vertices.
+    #[inline]
+    fn as_slice(&self) -> &[Vec3] {
+        &self.points[..self.len]
+    }
+
+    /// Returns `true` when no vertex remains.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Sphere pairs
 // ---------------------------------------------------------------------------
 
@@ -364,17 +485,17 @@ fn capsule_plane(
     let (normal_world, offset_world) = plane_world(plane_normal, plane_offset, pose_plane);
     let (seg0, seg1) = capsule_segment(half_height, pose_capsule);
     let normal = -normal_world;
-    let mut points: Vec<(Vec3, Vec3, f32)> = Vec::new();
+    let mut points = PointScratch::new();
     for endpoint in [seg0, seg1] {
         let signed = normal_world.dot(endpoint) - offset_world;
         let penetration = radius - signed;
         if penetration >= -CONTACT_TOLERANCE {
             let point_a = endpoint - normal_world * radius;
             let point_b = endpoint - normal_world * signed;
-            points.push((point_a, point_b, penetration));
+            points.push(point_a, point_b, penetration);
         }
     }
-    manifold_from_points(normal, &points)
+    manifold_from_points(normal, points.as_slice())
 }
 
 // ---------------------------------------------------------------------------
@@ -395,18 +516,18 @@ fn cuboid_plane(
     let (normal_world, offset_world) = plane_world(plane_normal, plane_offset, pose_plane);
     let obb = Obb::new(half_extents, pose_box);
     let normal = -normal_world;
-    let mut points: Vec<(Vec3, Vec3, f32)> = Vec::new();
+    let mut points = PointScratch::new();
     for vertex in obb.vertices() {
         let signed = normal_world.dot(vertex) - offset_world;
         let penetration = -signed;
         if penetration >= -CONTACT_TOLERANCE {
             let point_a = vertex;
             let point_b = vertex - normal_world * signed;
-            points.push((point_a, point_b, penetration));
+            points.push(point_a, point_b, penetration);
         }
     }
-    reduce_to_manifold_capacity(&mut points);
-    manifold_from_points(normal, &points)
+    points.retain_deepest(MAX_MANIFOLD_POINTS);
+    manifold_from_points(normal, points.as_slice())
 }
 
 /// Contact between two cuboids using the Separating-Axis Test.
@@ -569,26 +690,39 @@ fn cuboid_cuboid_face(
     let inc_center = incident.center + incident.axes[inc_axis] * (inc_sign * incident.he[inc_axis]);
     let iu1 = incident.axes[inc_t0] * incident.he[inc_t0];
     let iu2 = incident.axes[inc_t1] * incident.he[inc_t1];
-    let mut polygon = vec![
+    let incident_face = [
         inc_center + iu1 + iu2,
         inc_center + iu1 - iu2,
         inc_center - iu1 - iu2,
         inc_center - iu1 + iu2,
     ];
+    let original = PolygonScratch::from_slice(&incident_face);
 
     // Clip the incident face against the four side planes of the reference face.
     let ref_c1 = ref_center.dot(u1);
     let ref_c2 = ref_center.dot(u2);
-    let clipped = clip_polygon(&polygon, u1, ref_c1 + e1);
-    let clipped = clip_polygon(&clipped, -u1, -ref_c1 + e1);
-    let clipped = clip_polygon(&clipped, u2, ref_c2 + e2);
-    let clipped = clip_polygon(&clipped, -u2, -ref_c2 + e2);
-    if !clipped.is_empty() {
-        polygon = clipped;
+    let mut clipped = original;
+    for (axis, limit) in [
+        (u1, ref_c1 + e1),
+        (-u1, -ref_c1 + e1),
+        (u2, ref_c2 + e2),
+        (-u2, -ref_c2 + e2),
+    ] {
+        let mut next = PolygonScratch::new();
+        clip_polygon_into(clipped.as_slice(), axis, limit, &mut next);
+        clipped = next;
     }
+    // A fully clipped-away patch falls back to the unclipped incident face, as
+    // the pre-scratch implementation did.
+    let polygon = if clipped.is_empty() {
+        original
+    } else {
+        clipped
+    };
 
-    let mut points: Vec<(Vec3, Vec3, f32)> = Vec::new();
-    for v in polygon {
+    let mut points = PointScratch::new();
+    for v in polygon.as_slice() {
+        let v = *v;
         let penetration = -(v - ref_center).dot(ref_normal);
         if penetration >= -CONTACT_TOLERANCE {
             let projected = v + ref_normal * penetration;
@@ -597,11 +731,11 @@ fn cuboid_cuboid_face(
             } else {
                 (v, projected)
             };
-            points.push((point_a, point_b, penetration));
+            points.push(point_a, point_b, penetration);
         }
     }
-    reduce_to_manifold_capacity(&mut points);
-    manifold_from_points(manifold_normal, &points)
+    points.retain_deepest(MAX_MANIFOLD_POINTS);
+    manifold_from_points(manifold_normal, points.as_slice())
 }
 
 /// Builds the single closest-point contact for a box-box edge-edge axis.
@@ -893,11 +1027,12 @@ fn closest_segment_point_to_box(seg0: Vec3, seg1: Vec3, obb: &Obb) -> Vec3 {
 /// Clips a convex polygon against the half-space `dot(v, axis) <= limit`.
 ///
 /// This is one plane of a Sutherland-Hodgman clip; crossing edges are split at
-/// the plane boundary.
-fn clip_polygon(polygon: &[Vec3], axis: Vec3, limit: f32) -> Vec<Vec3> {
-    let mut output: Vec<Vec3> = Vec::new();
+/// the plane boundary. The result is written into `out`, which the caller
+/// reuses across the four reference-face planes, so the clip performs no heap
+/// allocation.
+fn clip_polygon_into(polygon: &[Vec3], axis: Vec3, limit: f32, out: &mut PolygonScratch) {
     if polygon.is_empty() {
-        return output;
+        return;
     }
     for i in 0..polygon.len() {
         let current = polygon[i];
@@ -905,24 +1040,15 @@ fn clip_polygon(polygon: &[Vec3], axis: Vec3, limit: f32) -> Vec<Vec3> {
         let dist_current = current.dot(axis) - limit;
         let dist_next = next.dot(axis) - limit;
         if dist_current <= 0.0 {
-            output.push(current);
+            out.push(current);
         }
         if (dist_current <= 0.0) != (dist_next <= 0.0) {
             let denom = dist_current - dist_next;
             if denom.abs() > GEOMETRIC_EPS {
                 let t = dist_current / denom;
-                output.push(current + (next - current) * t);
+                out.push(current + (next - current) * t);
             }
         }
-    }
-    output
-}
-
-/// Retains only the deepest [`MAX_MANIFOLD_POINTS`] contact points.
-fn reduce_to_manifold_capacity(points: &mut Vec<(Vec3, Vec3, f32)>) {
-    if points.len() > MAX_MANIFOLD_POINTS {
-        points.sort_by(|lhs, rhs| rhs.2.partial_cmp(&lhs.2).unwrap_or(Ordering::Equal));
-        points.truncate(MAX_MANIFOLD_POINTS);
     }
 }
 
@@ -1069,59 +1195,79 @@ pub fn generate_contacts_in(
     pose_b: &Isometry,
     shapes: &ShapeRegistry,
 ) -> Vec<ContactManifold> {
+    let mut contacts = Vec::new();
+    generate_contacts_into(shape_a, pose_a, shape_b, pose_b, shapes, &mut contacts);
+    contacts
+}
+
+/// Appends every leaf-pair contact manifold for a posed shape pair to `out`.
+///
+/// This is the allocation-free core of [`generate_contacts_in`]: the caller
+/// reuses one manifold buffer across every pair of a pass, so broadening the
+/// narrow phase over a whole world performs no heap allocation per pair. The
+/// appended manifolds follow exactly the same conventions as
+/// [`generate_contacts_in`] and are appended in the same order.
+pub fn generate_contacts_into(
+    shape_a: &ColliderShape,
+    pose_a: &Isometry,
+    shape_b: &ColliderShape,
+    pose_b: &Isometry,
+    shapes: &ShapeRegistry,
+    out: &mut Vec<ContactManifold>,
+) {
     if let ColliderShape::Compound { compound, .. } = *shape_a {
         let Some(data) = shapes.compound(compound) else {
-            return Vec::new();
+            return;
         };
-        let mut contacts = Vec::new();
         for (index, child) in data.children().iter().enumerate() {
             let Some(shape) = shapes.get(child.collider) else {
                 continue;
             };
-            let mut child_contacts = generate_contacts_in(
+            let start = out.len();
+            generate_contacts_into(
                 shape,
                 &pose_a.mul(&child.local_pose),
                 shape_b,
                 pose_b,
                 shapes,
+                out,
             );
-            for manifold in &mut child_contacts {
+            for manifold in &mut out[start..] {
                 manifold.child_indices[0] = Some(index as u32);
                 manifold.leaf_materials[0] = data.policies()[index].material;
                 manifold.leaf_self_collision[0] = data.policies()[index].self_collision;
             }
-            contacts.extend(child_contacts);
         }
-        return contacts;
+        return;
     }
     if let ColliderShape::Compound { compound, .. } = *shape_b {
         let Some(data) = shapes.compound(compound) else {
-            return Vec::new();
+            return;
         };
-        let mut contacts = Vec::new();
         for (index, child) in data.children().iter().enumerate() {
             let Some(shape) = shapes.get(child.collider) else {
                 continue;
             };
-            let mut child_contacts = generate_contacts_in(
+            let start = out.len();
+            generate_contacts_into(
                 shape_a,
                 pose_a,
                 shape,
                 &pose_b.mul(&child.local_pose),
                 shapes,
+                out,
             );
-            for manifold in &mut child_contacts {
+            for manifold in &mut out[start..] {
                 manifold.child_indices[1] = Some(index as u32);
                 manifold.leaf_materials[1] = data.policies()[index].material;
                 manifold.leaf_self_collision[1] = data.policies()[index].self_collision;
             }
-            contacts.extend(child_contacts);
         }
-        return contacts;
+        return;
     }
-    generate_contact_in(shape_a, pose_a, shape_b, pose_b, shapes)
-        .into_iter()
-        .collect()
+    if let Some(manifold) = generate_contact_in(shape_a, pose_a, shape_b, pose_b, shapes) {
+        out.push(manifold);
+    }
 }
 
 /// A world-space support map for an analytic primitive used in GJK/EPA.
