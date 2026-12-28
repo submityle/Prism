@@ -370,6 +370,23 @@ impl XpbdSolver {
                     // and stays global (it already skips sleeping bodies); the
                     // velocity-level solve is then applied per active island.
                     integrate::recover_velocities(&mut view, h);
+
+                    // Hard joint limits project poses. Velocity recovery from the
+                    // net pose change would otherwise report that projection as
+                    // motion and launch the body back across the allowed set, so
+                    // remove the outward component before the velocity solve.
+                    if world
+                        .joints
+                        .active_entries()
+                        .any(|(_, joint)| joint.limits.is_enabled())
+                    {
+                        joint_constraint::project_limit_velocities(
+                            &mut view,
+                            &mut world.joints,
+                            h,
+                        );
+                    }
+
                     for &island in &active_islands {
                         for &ragdoll_index in islands.ragdolls(island) {
                             joint_constraint::solve_ragdoll_velocity(
