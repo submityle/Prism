@@ -294,6 +294,114 @@ fn real_gpu_failure_restores_resources_and_caller_forces_without_duplicate_ecs_w
 }
 
 #[test]
+fn real_gpu_failed_grab_restores_sleep_and_retry_matches_a_single_cpu_tick() {
+    use prism_physics_ecs::core::dynamics::assembly::Pose;
+
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let (mut gpu, _, gpu_field) = overflow_scene(runtime);
+    let mut cpu = app(None, 0);
+    let cpu_overflow = body(&mut cpu);
+    cpu.world_mut()
+        .get_mut::<RigidBody>(cpu_overflow)
+        .unwrap()
+        .mass
+        .inv_mass = 1e-30;
+    cpu.world_mut()
+        .get_mut::<ExternalForce>(cpu_overflow)
+        .unwrap()
+        .force = Vec3::X * 2e38;
+    let cpu_field = force_field(&mut cpu, FieldEffect::ConstantForce(Vec3::X * 2e38));
+
+    let mut targets = Vec::new();
+    for app in [&mut gpu, &mut cpu] {
+        app.world_mut()
+            .resource_mut::<PhysicsWorldResource>()
+            .config
+            .default_substeps = 0;
+        let target = app.world_mut().spawn((
+            RigidBody::dynamic(),
+            Transform::from_xyz(0.0, 2.0, 0.0),
+            Velocity::default(),
+        ));
+        app.world_mut().spawn(EcsGrabDrive::soft(
+            target,
+            GrabGoal::Pose(Pose {
+                position: Vec3::new(0.1, 2.1, 0.0),
+                orientation: Quat::from_rotation_z(0.2),
+            }),
+        ));
+        app.update();
+        let handle = app
+            .world()
+            .resource::<PhysicsBindings>()
+            .body(target)
+            .unwrap();
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        assert!(physics.apply_force(handle, Vec3::Y * 5.0, Vec3::ZERO));
+        assert!(physics.apply_torque(handle, Vec3::Z * 7.0));
+        let view = physics.bodies.solver_view_mut();
+        view.sleeping[handle.index() as usize] = true;
+        view.sleep_timers[handle.index() as usize] = 0.875;
+        targets.push((target, handle));
+    }
+    let (gpu_target, gpu_handle) = targets[0];
+    let (cpu_target, cpu_handle) = targets[1];
+    let pending = gpu
+        .world()
+        .resource::<PhysicsWorldResource>()
+        .external_forces
+        .clone();
+    gpu.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .config
+        .default_substeps = 4;
+    for _ in 0..2 {
+        gpu.update();
+        assert_sampling_failure(&gpu, 0);
+        let physics = gpu.world().resource::<PhysicsWorldResource>();
+        assert_eq!(physics.external_forces, pending);
+        assert_eq!(physics.bodies.is_sleeping(gpu_handle), Some(true));
+        assert_eq!(physics.bodies.sleep_timer(gpu_handle), Some(0.875));
+        assert_eq!(physics.bodies.position(gpu_handle), Some(Vec3::Y * 2.0));
+        assert_eq!(physics.bodies.linear_velocity(gpu_handle), Some(Vec3::ZERO));
+        assert_eq!(
+            physics.bodies.angular_velocity(gpu_handle),
+            Some(Vec3::ZERO)
+        );
+        assert!(gpu.world().resource::<GrabDiagnostics>().issues.is_empty());
+    }
+
+    gpu.world_mut().remove::<ForceField>(gpu_field);
+    cpu.world_mut().remove::<ForceField>(cpu_field);
+    cpu.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .config
+        .default_substeps = 4;
+    gpu.update();
+    cpu.update();
+    status(&gpu, true, 4, DT);
+    assert_eq!(
+        gpu.world().get::<Transform>(gpu_target),
+        cpu.world().get::<Transform>(cpu_target)
+    );
+    assert_eq!(
+        gpu.world().get::<Velocity>(gpu_target),
+        cpu.world().get::<Velocity>(cpu_target)
+    );
+    let actual = gpu.world().resource::<PhysicsWorldResource>();
+    let expected = cpu.world().resource::<PhysicsWorldResource>();
+    assert_eq!(actual.bodies.is_sleeping(gpu_handle), Some(false));
+    assert_eq!(
+        actual.bodies.sleep_timer(gpu_handle),
+        expected.bodies.sleep_timer(cpu_handle)
+    );
+    assert!(actual.external_forces.is_empty());
+    assert!(gpu.world().resource::<GrabDiagnostics>().issues.is_empty());
+}
+
+#[test]
 fn real_gpu_first_failure_restores_sleep_flags_idle_timers_and_pending_wrenches() {
     let Some(runtime) = runtime() else {
         return;

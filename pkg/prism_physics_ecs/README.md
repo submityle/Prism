@@ -38,9 +38,11 @@ assert!(position.y < 3.0);
 The plugin installs native transform tracking and orders `FixedUpdate` as
 `PhysicsSystems::PreSync -> Sync -> Step -> Writeback -> PostWriteback`.
 The optional articulation plugin uses PreSync and PostWriteback. Sync chains
-ordinary body reconciliation, assembly requests, ragdoll reconciliation, field
-reconciliation, and MPM synchronization, in that order. Step and Writeback each
-run the shared-world path before the independent MPM path.
+ordinary-assembly release preparation, ordinary body reconciliation, assembly
+requests, ragdoll reconciliation, field reconciliation, and MPM synchronization,
+in that order. Releasing an edited assembly before body reconciliation prevents
+member authoring from overwriting a shared proxy. Step and Writeback each run
+the shared-world path before the independent MPM path.
 
 Ordinary authoring/force systems should run `.before(PhysicsSystems::Sync)`;
 articulation authoring must run before PreSync. Ordinary consumers can run after
@@ -75,9 +77,16 @@ rejection matters; several ticks can occur in one frame.
 - Collider shape/material/sensor edits update the existing body; removing the
   collider leaves a body without collision geometry. Inline analytic shapes
   are validated and deduplicated in the append-only registry. Compound, convex,
-  and triangle-mesh shapes must be inserted into the core's arenas/registry
-  first, then referenced with `Collider::registered`. Their internal validity
-  remains the caller's responsibility. No automatic mesh cooking is provided.
+  and caller-cooked triangle-mesh shapes must be inserted into the core's
+  arenas/registry first, then referenced with `Collider::registered`. For a
+  published Mesh-derived collision artifact, use
+  `install_published_collision_mesh`: it verifies the current committed
+  manifest, source-to-derived binding, CAS bytes, bounded payload, and revision,
+  then cooks and atomically installs a triangle mesh. A rejected candidate
+  leaves the collider and shape registry unchanged. This is an explicit install
+  operation; it does not watch asset publications or automatically recook a
+  collider when its source changes. Compound/convex validation remains the
+  caller's responsibility.
 - Invalid authoring removes the managed body and reports the rejection; repair
   recreates it. A nonfinite force alone is ignored and diagnosed for that tick.
 - Removing/readding `RigidBody` or `Transform` between ticks is a new lifecycle,
@@ -381,8 +390,12 @@ output is untrusted and publication is blocked pending cleanup.
 Broken trees attempt atomic maximal-coordinate handoff at PostWriteback.
 `Degraded`/`HandoffFailed` diagnostics distinguish the transition and rejection;
 failure retains the stopped reduced tree and attachments for retry. Conversion
-requires articulation gravity to match world gravity and can reject unsupported
-policies. Success adopts the exact core-generated bodies, colliders, and surviving
+preserves finite articulation gravity through per-body overrides; it need not
+match world gravity. Revolute/prismatic motors retain their scalar effort law as
+bounded PD drives, including target position/velocity, motor damping, force caps,
+and continuous hinge coordinates. Independent joint damping, armature, and
+fixed/spherical motors or enabled limits remain explicitly rejected. Success
+adopts the exact core-generated bodies, colliders, and surviving
 joints, removes reduced snapshots, and exposes
 `ArticulationBindings::handoff(owner)` with the report and body/entity mappings.
 The original articulation handle is lineage, not a live reduced tree.
@@ -398,7 +411,7 @@ RigidBody policy also retires the whole group. Assembly merge/split of these
 members is unsupported. Core-only snapshots do not cover ECS topology/ownership;
 rollback across handoff requires a paired ECS-plus-core checkpoint.
 
-## Core-owned assemblies
+## Assemblies
 
 The base plugin installs `AssemblyBody { handle }`, `AssemblyRequestQueue`, and
 `AssemblyDiagnostics`. AssemblyBody aliases an already world-owned core body;
@@ -406,9 +419,11 @@ it neither spawns a body nor participates in ordinary RigidBody ownership or
 Transform/Velocity writeback. The caller supplies core bodies and their state.
 
 Queue `merge(entities)` or `split(entity)` for processing in insertion order at
-Sync. Merge canonicalizes members and rejects duplicate/missing/stale members,
-ordinary RigidBody-owned bodies, already managed members, and core-invalid sets
-(for example, disconnected or nondynamic bodies). Success remaps every member
+Sync. A request must contain either all core-owned `AssemblyBody` aliases or all
+ordinary managed `RigidBody` entities; mixed ownership is rejected. Merge
+canonicalizes members and rejects duplicate/missing/stale members, already
+managed members, and core-invalid sets (for example, disconnected or nondynamic
+bodies). On the core-owned route, success remaps every member
 alias to the shared proxy; `PhysicsBindings::entity(proxy)` returns the minimum
 full Entity deterministically. Split uses the core remap report to restore
 distinct member handles.
@@ -419,6 +434,50 @@ and unmanaged, not deleted. A rejected automatic split reports
 `MemberLostSplitRejected` and forgets the managed mapping rather than claiming
 successful cleanup. Diagnostics contain the latest Sync's errors; requests are
 consumed, so retrying a rejected explicit request requires enqueueing it again.
+
+On the ordinary-body route, member entities keep their `RigidBody`, `Collider`,
+`Transform`, optional `Velocity`, and `ExternalForce` authoring. Their bindings
+share the proxy handle until split. Writeback reconstructs each full member
+frame, including rotation and `v_proxy + omega cross radius`; persistent member
+forces act at the live rotated member offset and retain the associated torque.
+The reverse member index uses full entity generations, rather than scanning all
+assemblies for each member or accidentally adopting a recycled entity slot.
+
+Member policy/pose/velocity/collider edits, relevant ownership changes, component
+removal/readdition, or despawn request release before ordinary reconciliation.
+A failed split retains ownership and removal signals for retry, and blocks
+member writeback until release succeeds. Successful split consumes the core
+generational remap; unchanged member output does not replay pre-merge motion.
+Sensors, breakable connections, untracked raw joints, aero owners, ragdoll parts,
+and articulation handoff members are explicitly unsupported on this route.
+No automatic stress-driven compound fracture or general standalone ECS joint
+authoring is implied.
+
+## Force-based grab and snap
+
+`EcsGrabDrive::soft(target, GrabGoal::Pose(pose))` drives an ordinary dynamic
+entity's authored frame toward a world pose. The source carrying the component
+need not have its own body. `GrabGoal::Snap` instead aligns explicitly authored
+local anchors and opposing normals to another ordinary body's live frame; it
+does not search for candidates or create a weld. Same-proxy snap is rejected.
+Input selection, previews, confirmation, and presentation remain caller-owned.
+
+Full entity generations resolve again each fixed tick; accepted sources run in
+deterministic full-entity order. Each physical substep resamples simulated poses
+and live snap receivers. Assembly member goals are converted through the full
+local frame into proxy COM goals, not treated as COM poses directly. Compliance,
+force/torque caps, and commanded-speed caps feed the core force drive. It neither
+teleports nor bypasses collision detection; collision quality still depends on
+the configured solver, timestep, geometry, and CCD policy. Zero output does not
+wake a sleeping body or append a force entry.
+
+`GrabDiagnostics` reports missing/stale/pending-release targets, nondynamic
+targets, invalid receivers, or malformed/nonrepresentable drive data. Rejected
+drives do not invent replacement targets. Removing the source component stops
+the persistent drive at the next fixed tick. If GPU field sampling rejects a
+substep, queued caller forces and bridge-induced sleep/wake changes are restored;
+previously completed substeps remain committed. Prepared drive capacity is
+reused, without claiming that the entire ECS fixed step is allocation-free.
 
 ## Ragdolls over ordinary rigid bodies
 
@@ -505,7 +564,7 @@ GPU construction either reports GPU authority or an explicit CPU fallback
 reason. `MpmRuntimeResource` exposes backend authority/fallback and snapshot info.
 
 `MpmBinding::with_surface_reconstruction(MpmSurfaceConfig)` enables bounded CPU
-scalar-field construction and marching-cubes reconstruction. Settings include
+scalar-field construction and marching-tetrahedra reconstruction. Settings include
 kernel radius, grid spacing, isovalue, padding, and node/cell/sample-visit/mesh
 budgets. `MpmSurfaceSnapshot` publishes an Arc-backed world-space mesh with the
 particle epoch, source version/tick, and a separate mesh revision. Surface-only
@@ -531,9 +590,10 @@ new world. Direct low-level changes must respect all core invariants.
 
 Ordinary RigidBody-managed handles and articulation handoff members must **not**
 participate in external assembly merge/split: these ownership paths do not
-remap their private records across that operation. Use the explicit AssemblyBody
-request route for eligible core-owned bodies instead; it consumes core remap
-reports without implying ordinary RigidBody integration.
+remap their private records across that operation. Use `AssemblyRequestQueue`
+for eligible core-owned aliases or ordinary managed bodies instead; the bridge
+consumes remap reports and updates its corresponding ownership records. Handoff
+members remain excluded from both ordinary assembly requests and external merge.
 When a live body's removal is refused by core, its binding is retained inactive
 with `RemovalRefused` and retried, rather than silently dropped.
 
@@ -567,9 +627,14 @@ despawn exits, queries, persistent force/torque and sleep, static/kinematic
 contract, shape reuse/invalid repair, disabled-joint cleanup, soft-body lifecycle,
 and configuration rejection/recovery.
 
-These are test-source coverage descriptions, not a claim that tests have passed.
-Verification execution/results belong to the main run; this README update does
-not run Cargo or tests.
+The descriptions below identify source coverage. Dated execution results are
+recorded in `docs/prism_physics_design_zh.md`; coverage alone is not a passing
+test result or full-system performance claim.
+
+`tests/mesh_published_collision.rs` exercises committed-manifest/CAS cooking and
+installation, malformed-payload atomic rejection, stale/current revision
+handling, and idempotent reinstall. Verified on 2026-10-22 with
+`CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/private/tmp/prism-physics-target cargo test -p prism_physics_ecs --test mesh_published_collision -- --nocapture` (4 passed, 0 failed).
 
 Workspace command: `cargo test -p prism_physics_ecs --test app_lifecycle`.
 Aero/field lifecycle coverage: `tests/field_lifecycle.rs` exercises stable
@@ -582,8 +647,14 @@ invalid configuration. Articulation lifecycle/public-view repair and exactly-onc
 stepping are covered in `tests/articulation_ecs_lifecycle.rs`; handoff ownership
 and frames are covered in `tests/articulation_handoff.rs` and
 `tests/articulation_handoff_frames.rs`. `tests/assembly_lifecycle.rs` covers
-merge/split remapping and lost-member cleanup; `tests/ragdoll_ecs.rs` covers
-constraint authoring, invalid mappings, and handle refresh.
+core-owned merge/split remapping and lost-member cleanup;
+`tests/assembly_rigid_body_authoring.rs` covers ordinary-body ownership, full
+member frames, rotated persistent force offsets, edits, release retry, and
+generation reuse. `tests/grab_lifecycle.rs` and `tests/grab_rejections.rs` cover
+substep drive equivalence, live receivers, compound frames, source ordering,
+invalid input, stale generations, pending release, and collision response.
+`tests/ragdoll_ecs.rs` covers constraint authoring, invalid mappings, and handle
+refresh.
 `tests/mpm_bridge.rs` covers runtime/snapshot lifecycle and bounded surfaces,
 including surface-only edits; `tests/m15_bridge.rs` covers atomic routing,
 ordered retry, retirement, and late baselines. Corresponding reference commands

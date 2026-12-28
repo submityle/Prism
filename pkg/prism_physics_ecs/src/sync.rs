@@ -3,6 +3,111 @@ use prism_physics_core::{PhysicsEvent, Solver};
 
 use crate::*;
 
+/// Retained staging for persistent wrenches and transactional GPU field steps.
+#[derive(Resource, Default)]
+pub(crate) struct StepScratch {
+    forces: Vec<(BodyHandle, ExternalForce, Vec3)>,
+    pending_forces: prism_physics_core::dynamics::force::ForceAccumulator,
+    sleep_states: Vec<(usize, bool, f32)>,
+}
+
+impl StepScratch {
+    fn checkpoint(
+        &mut self,
+        physics: &PhysicsWorldResource,
+        targets: impl Iterator<Item = BodyHandle>,
+    ) {
+        self.pending_forces.clone_from(&physics.external_forces);
+        self.sleep_states.clear();
+        self.sleep_states.extend(
+            self.forces
+                .iter()
+                .map(|(handle, _, _)| *handle)
+                .chain(targets)
+                .filter_map(|handle| {
+                    Some((
+                        handle.index() as usize,
+                        physics.bodies.is_sleeping(handle)?,
+                        physics.bodies.sleep_timer(handle)?,
+                    ))
+                }),
+        );
+    }
+
+    fn restore(&self, physics: &mut PhysicsWorldResource) {
+        physics.external_forces.clone_from(&self.pending_forces);
+        let view = physics.bodies.solver_view_mut();
+        for &(slot, sleeping, timer) in &self.sleep_states {
+            view.sleeping[slot] = sleeping;
+            view.sleep_timers[slot] = timer;
+        }
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn retained_checkpoint_restores_queued_wrench_and_sleep_without_reallocation() {
+        let mut physics = PhysicsWorldResource::default();
+        let bodies: Vec<_> = (0..32)
+            .map(|_| physics.spawn(prism_physics_core::BodyDesc::dynamic_at(Vec3::ZERO)))
+            .collect();
+        let mut scratch = StepScratch::default();
+        for &body in &bodies {
+            scratch
+                .forces
+                .push((body, ExternalForce::default(), Vec3::ZERO));
+            physics.apply_force(body, Vec3::X, Vec3::ZERO);
+        }
+        scratch.checkpoint(&physics, std::iter::empty());
+        let force_pointer = scratch.forces.as_ptr();
+        let sleep_pointer = scratch.sleep_states.as_ptr();
+        let force_capacity = scratch.forces.capacity();
+        let sleep_capacity = scratch.sleep_states.capacity();
+
+        for count in [8, 0, 16, 1] {
+            scratch.forces.clear();
+            physics.external_forces.clear();
+            for &body in bodies.iter().take(count) {
+                scratch
+                    .forces
+                    .push((body, ExternalForce::default(), Vec3::ZERO));
+                physics.apply_force(body, Vec3::Y, Vec3::ZERO);
+                let view = physics.bodies.solver_view_mut();
+                view.sleeping[body.index() as usize] = true;
+                view.sleep_timers[body.index() as usize] = 0.875;
+            }
+            let queued = physics.external_forces.clone();
+            // Include a grab-only target and a duplicate target: both must
+            // preserve the pre-attempt state without depending on source order.
+            let grab = bodies[31];
+            {
+                let view = physics.bodies.solver_view_mut();
+                view.sleeping[grab.index() as usize] = true;
+                view.sleep_timers[grab.index() as usize] = 0.625;
+            }
+            scratch.checkpoint(&physics, [grab, bodies[0]].into_iter());
+            for &body in bodies.iter().take(count).chain(std::iter::once(&grab)) {
+                physics.apply_force(body, Vec3::Z, Vec3::ZERO);
+            }
+            scratch.restore(&mut physics);
+            assert_eq!(physics.external_forces, queued);
+            assert_eq!(physics.bodies.is_sleeping(grab), Some(true));
+            assert_eq!(physics.bodies.sleep_timer(grab), Some(0.625));
+            for &body in bodies.iter().take(count) {
+                assert_eq!(physics.bodies.is_sleeping(body), Some(true));
+                assert_eq!(physics.bodies.sleep_timer(body), Some(0.875));
+            }
+            assert_eq!(scratch.forces.as_ptr(), force_pointer);
+            assert_eq!(scratch.sleep_states.as_ptr(), sleep_pointer);
+            assert_eq!(scratch.forces.capacity(), force_capacity);
+            assert_eq!(scratch.sleep_states.capacity(), sleep_capacity);
+        }
+    }
+}
+
 fn issue(diagnostics: &mut PhysicsDiagnostics, entity: Option<Entity>, issue: PhysicsIssue) {
     diagnostics.issues.push(PhysicsDiagnostic { entity, issue });
 }
@@ -34,7 +139,7 @@ fn valid_velocity(velocity: Velocity) -> bool {
     velocity.linear.is_finite() && velocity.angular.is_finite()
 }
 
-fn validated_pose(world: &World, entity: Entity) -> Result<Transform, PhysicsIssue> {
+pub(crate) fn validated_pose(world: &World, entity: Entity) -> Result<Transform, PhysicsIssue> {
     let pose = *world
         .get::<Transform>(entity)
         .ok_or(PhysicsIssue::MissingTransform)?;
@@ -70,6 +175,13 @@ fn resolve_collider(
     }
     let shape = match collider.shape {
         CollisionShape::Registered(handle) => {
+            return physics
+                .shapes
+                .get(handle)
+                .map(|_| Some(handle))
+                .ok_or(PhysicsIssue::MissingShape);
+        }
+        CollisionShape::PublishedMesh { handle, .. } => {
             return physics
                 .shapes
                 .get(handle)
@@ -174,6 +286,9 @@ pub(crate) fn reconcile(world: &mut World) {
     let old_entities: Vec<_> = bindings.bodies.keys().copied().collect();
     // Always retry a previously refused removal, even if authoring was repaired.
     for entity in old_entities {
+        if assembly::rigid::contains(world, entity) {
+            continue;
+        }
         if signals.rigid.contains(&entity)
             || world.get::<RigidBody>(entity).is_none()
             || !bindings.bodies[&entity].active
@@ -186,6 +301,9 @@ pub(crate) fn reconcile(world: &mut World) {
     let mut authored: Vec<_> = query.iter(world).map(|(e, b)| (e, *b)).collect();
     authored.sort_by_key(|(e, _)| *e);
     for (entity, body) in authored {
+        if assembly::rigid::contains(world, entity) {
+            continue;
+        }
         // Do not overwrite the retained entry after core refused removal.
         if bindings.bodies.get(&entity).is_some_and(|b| !b.active) {
             continue;
@@ -536,6 +654,11 @@ pub(crate) fn step(world: &mut World) {
     let mut diagnostics = world.remove_resource::<PhysicsDiagnostics>().unwrap();
     let mut bindings = world.remove_resource::<PhysicsBindings>().unwrap();
     let mut field_runtime = world.remove_resource::<FieldRuntimeResource>();
+    let mut scratch = world.remove_resource::<StepScratch>().unwrap();
+    let mut grabs = world.remove_resource::<grab::GrabRuntime>().unwrap();
+    let mut grab_diagnostics = world.remove_resource::<GrabDiagnostics>().unwrap();
+    grab_diagnostics.tick = diagnostics.tick;
+    grab_diagnostics.issues.clear();
     let n = physics.config.default_substeps;
     let h = dt / n.max(1) as f32;
     let mut field_diagnostics = FieldRuntimeDiagnostics {
@@ -557,46 +680,90 @@ pub(crate) fn step(world: &mut World) {
         && config.contact_compliance >= 0.0
         && config.restitution_threshold.is_finite()
         && config.restitution_threshold >= 0.0;
-    let mut forces = Vec::new();
-    for (&entity, binding) in &bindings.bodies {
-        if !binding.active {
-            continue;
-        }
-        if let Some(force) = world.get::<ExternalForce>(entity).copied() {
-            if force.force.is_finite() && force.torque.is_finite() {
-                forces.push((binding.handle, force));
-            } else {
-                issue(
-                    &mut diagnostics,
-                    Some(entity),
-                    PhysicsIssue::InvalidAuthoring,
-                );
-            }
-        }
-    }
+    scratch.forces.clear();
     let mut events = contacts(&mut physics, &mut bindings, diagnostics.tick);
     if valid {
         for _ in 0..n {
+            // A retained boundary precedes *all* effort and checkpoints. The
+            // core solver also retries, but doing so only there is too late:
+            // ECS would already have queued another wrench and woken bodies.
+            if let Err(source) = physics.retry_joint_boundary() {
+                field_diagnostics.error = Some(field_runtime::FieldStepError::JointBoundary {
+                    completed_substeps: field_diagnostics.completed_substeps,
+                    source,
+                });
+                issue(&mut diagnostics, None, PhysicsIssue::JointBoundaryFailed);
+                break;
+            }
+            // A successful retry, or the preceding accepted substep, can
+            // retire a proxy. Publish that ownership handoff before resolving
+            // persistent effort, grab frames, or rollback slots against it.
+            let retired_before = bindings.retired.len();
+            world.insert_resource(physics);
+            world.insert_resource(bindings);
+            assembly::consume_break_reports(world);
+            physics = world.remove_resource::<PhysicsWorldResource>().unwrap();
+            bindings = world.remove_resource::<PhysicsBindings>().unwrap();
+            if field_diagnostics.completed_substeps == 0 || bindings.retired.len() != retired_before
+            {
+                scratch.forces.clear();
+                for (&entity, binding) in &bindings.bodies {
+                    if !binding.active {
+                        continue;
+                    }
+                    if let Some(force) = world.get::<ExternalForce>(entity).copied() {
+                        if force.force.is_finite() && force.torque.is_finite() {
+                            scratch.forces.push((
+                                binding.handle,
+                                force,
+                                assembly::rigid::offset(world, entity).unwrap_or(Vec3::ZERO),
+                            ));
+                        } else if !diagnostics.issues.iter().any(|diagnostic| {
+                            diagnostic.entity == Some(entity)
+                                && diagnostic.issue == PhysicsIssue::InvalidAuthoring
+                        }) {
+                            issue(
+                                &mut diagnostics,
+                                Some(entity),
+                                PhysicsIssue::InvalidAuthoring,
+                            );
+                        }
+                    }
+                }
+                // Rebinding must not erase a drive rejection from an already
+                // integrated prefix. Initial resolution happens only after the
+                // retry, so a retired proxy cannot produce a false rejection.
+                let previous_issues = if field_diagnostics.completed_substeps == 0 {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut grab_diagnostics.issues)
+                };
+                grab::prepare(
+                    world,
+                    &physics,
+                    &bindings,
+                    &mut grabs,
+                    &mut grab_diagnostics,
+                    diagnostics.tick,
+                );
+                for diagnostic in previous_issues {
+                    if !grab_diagnostics.issues.contains(&diagnostic) {
+                        grab_diagnostics.issues.push(diagnostic);
+                    }
+                }
+            }
             // The GPU/core contract rejects a field batch before advancing
             // this substep. Preserve caller-queued forces but roll back this
             // attempt's persistent ECS wrench and its wake side effects. Take
             // the checkpoint per substep so an earlier committed prefix stays
-            // intact. The CPU path does not allocate this checkpoint.
-            let checkpoint = field_runtime.as_ref().map(|_| {
-                let sleep_states: Vec<_> = forces
-                    .iter()
-                    .filter_map(|(handle, _)| {
-                        Some((
-                            handle.index() as usize,
-                            physics.bodies.is_sleeping(*handle)?,
-                            physics.bodies.sleep_timer(*handle)?,
-                        ))
-                    })
-                    .collect();
-                (physics.external_forces.clone(), sleep_states)
-            });
-            for &(handle, force) in &forces {
+            // intact. The CPU path does not take a checkpoint; the GPU path
+            // retains capacities between substeps and fixed ticks.
+            if field_runtime.is_some() {
+                scratch.checkpoint(&physics, grabs.targets());
+            }
+            for &(handle, force, offset) in &scratch.forces {
                 if let Some(position) = physics.bodies.position(handle) {
+                    let position = position + physics.bodies.orientation(handle).unwrap() * offset;
                     if force.force != Vec3::ZERO {
                         physics.apply_force(handle, force.force, position);
                     }
@@ -605,35 +772,56 @@ pub(crate) fn step(world: &mut World) {
                     }
                 }
             }
+            grabs.apply(&mut physics, &mut grab_diagnostics, h);
             if let Some(runtime) = &mut field_runtime {
                 if let Err(error) =
                     solver
                         .0
                         .step_with_field_sampler(&mut physics, h, 1, &mut runtime.0)
                 {
-                    let (pending_forces, sleep_states) = checkpoint.unwrap();
-                    physics.external_forces = pending_forces;
-                    // Core rejects before changing body state or membership;
-                    // only the bridge's apply_force/apply_torque calls woke
-                    // these slots and reset their timers during this attempt.
-                    let view = physics.bodies.solver_view_mut();
-                    for (slot, sleeping, timer) in sleep_states {
-                        view.sleeping[slot] = sleeping;
-                        view.sleep_timers[slot] = timer;
-                    }
-                    let error = match error {
+                    // Sampling rejects before integration, but a joint
+                    // boundary can reject *after* this substep integrated.
+                    // Never restore consumed forces or wake state over that
+                    // committed motion. Core retains the rejected loads.
+                    let (error, completed, diagnostic) = match error {
                         field_runtime::FieldStepError::Sampling {
                             completed_substeps,
                             source,
-                        } => field_runtime::FieldStepError::Sampling {
-                            completed_substeps: field_diagnostics.completed_substeps
-                                + completed_substeps,
+                        } => (
+                            field_runtime::FieldStepError::Sampling {
+                                completed_substeps: field_diagnostics.completed_substeps
+                                    + completed_substeps,
+                                source,
+                            },
+                            completed_substeps,
+                            PhysicsIssue::FieldSamplingFailed,
+                        ),
+                        field_runtime::FieldStepError::JointBoundary {
+                            completed_substeps,
                             source,
-                        },
-                        error => error,
+                        } => (
+                            field_runtime::FieldStepError::JointBoundary {
+                                completed_substeps: field_diagnostics.completed_substeps
+                                    + completed_substeps,
+                                source,
+                            },
+                            completed_substeps,
+                            PhysicsIssue::JointBoundaryFailed,
+                        ),
+                        field_runtime::FieldStepError::InvalidTimeStep => (
+                            field_runtime::FieldStepError::InvalidTimeStep,
+                            0,
+                            PhysicsIssue::InvalidConfiguration,
+                        ),
                     };
+                    if completed == 0 {
+                        scratch.restore(&mut physics);
+                    } else {
+                        field_diagnostics.completed_substeps += completed;
+                        events.extend(contacts(&mut physics, &mut bindings, diagnostics.tick));
+                    }
                     field_diagnostics.error = Some(error);
-                    issue(&mut diagnostics, None, PhysicsIssue::FieldSamplingFailed);
+                    issue(&mut diagnostics, None, diagnostic);
                     break;
                 }
             } else {
@@ -641,6 +829,16 @@ pub(crate) fn step(world: &mut World) {
             }
             field_diagnostics.completed_substeps += 1;
             events.extend(contacts(&mut physics, &mut bindings, diagnostics.tick));
+            if let Some(failure) = physics.joint_boundary_failure() {
+                // CPU Solver::step has no Result. A new pending boundary here
+                // follows one integrated h, unlike a rejected preflight retry.
+                field_diagnostics.error = Some(field_runtime::FieldStepError::JointBoundary {
+                    completed_substeps: field_diagnostics.completed_substeps,
+                    source: failure.error,
+                });
+                issue(&mut diagnostics, None, PhysicsIssue::JointBoundaryFailed);
+                break;
+            }
         }
         diagnostics.simulated_dt = if field_diagnostics.completed_substeps == n {
             dt
@@ -648,12 +846,26 @@ pub(crate) fn step(world: &mut World) {
             h * field_diagnostics.completed_substeps as f32
         };
     } else {
+        // Preserve authoring diagnostics on deliberately paused/invalid ticks;
+        // no grab effort or checkpoint is evaluated on this path.
+        grab::prepare(
+            world,
+            &physics,
+            &bindings,
+            &mut grabs,
+            &mut grab_diagnostics,
+            diagnostics.tick,
+        );
         issue(&mut diagnostics, None, PhysicsIssue::InvalidConfiguration);
     }
     world.insert_resource(physics);
     world.insert_resource(solver);
     world.insert_resource(diagnostics);
     world.insert_resource(field_diagnostics);
+    grab::finish(&mut grab_diagnostics);
+    world.insert_resource(grab_diagnostics);
+    world.insert_resource(grabs);
+    world.insert_resource(scratch);
     if let Some(runtime) = field_runtime {
         world.insert_resource(runtime);
     }
@@ -665,6 +877,9 @@ pub(crate) fn step(world: &mut World) {
 }
 
 pub(crate) fn writeback(world: &mut World) {
+    // Include reports emitted by the last Step (or a system between Step and
+    // Writeback), even when there is no next substep to consume them.
+    assembly::consume_break_reports(world);
     // Snapshot output before ECS mutation: all public resources remain present
     // while user Transform observers run.
     let physics = world.resource::<PhysicsWorldResource>();
@@ -673,10 +888,16 @@ pub(crate) fn writeback(world: &mut World) {
         .bodies
         .iter()
         .filter_map(|(&entity, binding)| {
-            if !binding.active || validated_pose(world, entity).is_err() {
+            if !binding.active
+                || assembly::rigid::blocks_writeback(world, entity)
+                || validated_pose(world, entity).is_err()
+            {
                 return None;
             }
             let handle = binding.handle;
+            if let Some(output) = assembly::rigid::output(world, &physics, entity) {
+                return Some((entity, output.0, output.1));
+            }
             let q = physics.bodies.orientation(handle)?;
             Some((
                 entity,

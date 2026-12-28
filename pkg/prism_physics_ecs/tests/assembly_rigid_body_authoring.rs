@@ -1,0 +1,966 @@
+//! Ordinary-body ownership through the actual fixed Sync/Step/Writeback chain.
+use std::time::Duration;
+
+use prism_app::{App, TimeUpdateStrategy};
+use prism_ecs::prelude::*;
+use prism_physics_ecs::core::collider::compound::{CompoundChild, CompoundLeafPolicy};
+use prism_physics_ecs::core::dynamics::assembly::{
+    AssemblyError, BreakLimit, JointLoad, SolverJointLoad,
+};
+use prism_physics_ecs::core::math::transform::Isometry;
+use prism_physics_ecs::core::world::AssemblyWorldError;
+use prism_physics_ecs::core::{
+    BodyDesc, BodyHandle, ColliderShape, DistanceJoint, JointDesc, JointKind, PhysicsMaterial,
+    QueryFilter, Solver,
+};
+use prism_physics_ecs::*;
+use prism_transform::Transform;
+
+const DT: f32 = 0.01;
+
+fn app() -> App {
+    let mut app = App::new();
+    app.set_time_update_strategy(TimeUpdateStrategy::ManualDelta(Duration::from_millis(10)))
+        .set_fixed_timestep(Duration::from_millis(10))
+        .add_plugins(PrismPhysicsPlugin);
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .config
+        .gravity = Vec3::ZERO;
+    app
+}
+
+fn body(app: &App, entity: Entity) -> BodyHandle {
+    app.world()
+        .resource::<PhysicsBindings>()
+        .body(entity)
+        .unwrap()
+}
+
+fn pose(app: &App, entity: Entity) -> Isometry {
+    let pose = app.world().get::<Transform>(entity).unwrap();
+    Isometry::new(
+        Vec3::new(pose.translation.x, pose.translation.y, pose.translation.z),
+        Quat::from_array(pose.rotation.to_array()),
+    )
+}
+
+fn near(actual: Vec3, expected: Vec3) {
+    assert!(
+        (actual - expected).length() < 2e-4,
+        "{actual:?} != {expected:?}"
+    );
+}
+
+fn near_pose(actual: Isometry, expected: Isometry) {
+    near(actual.translation, expected.translation);
+    assert!(actual.rotation.dot(expected.rotation).abs() > 1.0 - 2e-5);
+}
+
+fn clean(app: &App) {
+    assert!(app
+        .world()
+        .resource::<AssemblyDiagnostics>()
+        .issues
+        .is_empty());
+}
+
+fn has_issue(app: &App, expected: AssemblyIssue) {
+    assert!(app
+        .world()
+        .resource::<AssemblyDiagnostics>()
+        .issues
+        .iter()
+        .any(|diagnostic| diagnostic.issue == expected));
+}
+
+fn pair(app: &mut App) -> [Entity; 2] {
+    let mut heavy = RigidBody::dynamic();
+    heavy.mass.inv_mass = 1.0 / 3.0;
+    let first = app.world_mut().spawn((
+        RigidBody::dynamic(),
+        Transform::from_xyz(3.0, -2.0, 1.0),
+        Collider::sphere(0.2),
+        Velocity::default(),
+    ));
+    let mut rotated = Transform::from_xyz(7.0, -2.0, 1.0);
+    rotated.rotation = prism_math::Quat::from_rotation_z(0.7);
+    let second =
+        app.world_mut()
+            .spawn((heavy, rotated, Collider::sphere(0.3), Velocity::default()));
+    app.update();
+    let a = body(app, first);
+    let b = body(app, second);
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .connect_assembly(
+            a,
+            b,
+            None,
+            JointKind::Distance(DistanceJoint::rigid(4.0)),
+            None,
+        )
+        .unwrap();
+    [first, second]
+}
+
+fn merge(app: &mut App, entities: [Entity; 2]) -> BodyHandle {
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .merge(entities);
+    app.update();
+    clean(app);
+    assert_eq!(body(app, entities[0]), body(app, entities[1]));
+    body(app, entities[0])
+}
+
+// A rejected step still executes Sync and Writeback. Use this to inspect exact
+// lifecycle boundaries without integrating the freshly reconstructed bodies.
+fn pause(app: &mut App) {
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .config
+        .default_substeps = 0;
+}
+
+#[test]
+fn ordinary_merge_split_preserves_nonzero_com_frames_materials_and_generations() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let old = entities.map(|entity| body(&app, entity));
+    let poses = entities.map(|entity| pose(&app, entity));
+    let authored = entities.map(|entity| *app.world().get::<RigidBody>(entity).unwrap());
+    let mut material = *app.world().get::<Collider>(entities[1]).unwrap();
+    material.material = PhysicsMaterial {
+        friction: 0.91,
+        restitution: 0.72,
+    };
+    app.world_mut().insert(entities[1], (material,));
+    let proxy = merge(&mut app, [entities[1], entities[0]]);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    near(
+        physics.bodies.position(proxy).unwrap(),
+        Vec3::new(6.0, -2.0, 1.0),
+    );
+    assert_eq!(physics.bodies.len(), 1);
+    assert!(old.iter().all(|handle| !physics.bodies.contains(*handle)));
+    assert_eq!(
+        app.world().resource::<PhysicsBindings>().entity(proxy),
+        Some(entities[0].min(entities[1]))
+    );
+    let shape = physics.bodies.collider(proxy).unwrap();
+    let ColliderShape::Compound { compound, .. } = *physics.shapes.get(shape).unwrap() else {
+        panic!("compound required")
+    };
+    let leaves = physics.shapes.compound(compound).unwrap();
+    assert_eq!(leaves.children().len(), 2);
+    assert_eq!(leaves.policies()[1].material, Some(material.material));
+    let proxy_pose = Isometry::new(
+        physics.bodies.position(proxy).unwrap(),
+        physics.bodies.orientation(proxy).unwrap(),
+    );
+    for (index, &entity) in entities.iter().enumerate() {
+        near_pose(pose(&app, entity), poses[index]);
+        near_pose(
+            proxy_pose.mul(&leaves.children()[index].local_pose),
+            poses[index],
+        );
+        assert_eq!(
+            *app.world().get::<RigidBody>(entity).unwrap(),
+            authored[index]
+        );
+        assert!(app.world().get::<AssemblyBody>(entity).is_none());
+        assert_eq!(
+            app.world().resource::<PhysicsBindings>().entity(old[index]),
+            None
+        );
+    }
+    for _ in 0..5 {
+        app.update();
+        clean(&app);
+        assert_eq!(body(&app, entities[0]), proxy);
+        assert_eq!(
+            app.world().resource::<PhysicsWorldResource>().bodies.len(),
+            1
+        );
+    }
+    pause(&mut app);
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .split(entities[1]);
+    app.update();
+    clean(&app);
+    let restored = entities.map(|entity| body(&app, entity));
+    assert_ne!(restored[0], restored[1]);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert_eq!(physics.bodies.len(), 2);
+    assert!(!physics.bodies.contains(proxy));
+    assert_eq!(
+        physics.bodies.material(restored[1]),
+        Some(material.material)
+    );
+    for (index, &entity) in entities.iter().enumerate() {
+        assert_ne!(restored[index], old[index]);
+        assert_eq!(
+            app.world()
+                .resource::<PhysicsBindings>()
+                .entity(restored[index]),
+            Some(entity)
+        );
+        near_pose(pose(&app, entity), poses[index]);
+    }
+}
+
+#[test]
+fn nested_leaf_overrides_and_rotated_attachment_queries_survive_merge() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let child_pose = Isometry::new(Vec3::new(0.4, -0.3, 0.2), Quat::from_rotation_y(0.8));
+    let explicit = PhysicsMaterial {
+        friction: 0.13,
+        restitution: 0.42,
+    };
+    let inherited = PhysicsMaterial {
+        friction: 0.83,
+        restitution: 0.24,
+    };
+    let shape = {
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        let primitive = physics.shapes.insert(ColliderShape::Cuboid {
+            half_extents: Vec3::splat(0.1),
+        });
+        physics
+            .shapes
+            .insert_compound_with_policies(
+                &[
+                    CompoundChild {
+                        collider: primitive,
+                        local_pose: child_pose,
+                    },
+                    CompoundChild {
+                        collider: primitive,
+                        local_pose: Isometry::from_translation(Vec3::NEG_Y),
+                    },
+                ],
+                &[
+                    CompoundLeafPolicy {
+                        material: Some(explicit),
+                        self_collision: Some(false),
+                    },
+                    CompoundLeafPolicy {
+                        material: None,
+                        self_collision: Some(true),
+                    },
+                ],
+            )
+            .unwrap()
+    };
+    let mut collider = Collider::registered(shape);
+    collider.material = inherited;
+    app.world_mut().insert(entities[1], (collider,));
+    let member_pose = pose(&app, entities[1]);
+    let proxy = merge(&mut app, entities);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    let ColliderShape::Compound { compound, .. } = *physics
+        .shapes
+        .get(physics.bodies.collider(proxy).unwrap())
+        .unwrap()
+    else {
+        panic!("compound required")
+    };
+    let data = physics.shapes.compound(compound).unwrap();
+    assert_eq!(data.children().len(), 3);
+    assert_eq!(
+        data.policies()[1],
+        CompoundLeafPolicy {
+            material: Some(explicit),
+            self_collision: Some(false)
+        }
+    );
+    assert_eq!(
+        data.policies()[2],
+        CompoundLeafPolicy {
+            material: Some(inherited),
+            self_collision: Some(true)
+        }
+    );
+    let proxy_pose = Isometry::new(
+        physics.bodies.position(proxy).unwrap(),
+        physics.bodies.orientation(proxy).unwrap(),
+    );
+    let expected = member_pose.mul(&child_pose);
+    near_pose(proxy_pose.mul(&data.children()[1].local_pose), expected);
+    let direction = expected.rotation * Vec3::Z;
+    let hit = physics
+        .raycast(
+            &geometry::Ray::new(expected.translation - direction, direction),
+            &QueryFilter::ALL,
+        )
+        .unwrap();
+    assert_eq!(hit.body, proxy);
+    assert_eq!(
+        app.world().resource::<PhysicsBindings>().entity(hit.body),
+        Some(entities[0].min(entities[1]))
+    );
+    pause(&mut app);
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .split(entities[0]);
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<PhysicsWorldResource>()
+            .bodies
+            .collider(body(&app, entities[1])),
+        Some(shape)
+    );
+}
+
+#[test]
+fn proxy_motion_writes_each_member_pose_and_point_velocity_without_respawn() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let before = entities.map(|entity| pose(&app, entity));
+    let proxy = merge(&mut app, entities);
+    let initial = {
+        let physics = app.world().resource::<PhysicsWorldResource>();
+        Isometry::new(
+            physics.bodies.position(proxy).unwrap(),
+            physics.bodies.orientation(proxy).unwrap(),
+        )
+    };
+    let target = Isometry::new(
+        Vec3::new(-3.0, 4.0, 2.0),
+        Quat::from_rotation_x(0.4) * Quat::from_rotation_z(1.1),
+    );
+    let linear = Vec3::new(2.0, -1.0, 3.0);
+    let angular = Vec3::new(0.2, -0.4, 1.3);
+    {
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        physics.bodies.set_position(proxy, target.translation);
+        physics.bodies.set_orientation(proxy, target.rotation);
+        physics.bodies.set_linear_velocity(proxy, linear);
+        physics.bodies.set_angular_velocity(proxy, angular);
+    }
+    pause(&mut app);
+    app.update();
+    for (index, &entity) in entities.iter().enumerate() {
+        let local = initial.inverse().mul(&before[index]);
+        near_pose(pose(&app, entity), target.mul(&local));
+        let velocity = *app.world().get::<Velocity>(entity).unwrap();
+        near(
+            velocity.linear,
+            linear + angular.cross(target.rotation * local.translation),
+        );
+        near(velocity.angular, angular);
+        assert_eq!(body(&app, entity), proxy);
+    }
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .split(entities[1]);
+    app.update();
+    clean(&app);
+    for &entity in &entities {
+        let physics = app.world().resource::<PhysicsWorldResource>();
+        let handle = body(&app, entity);
+        near(
+            physics.bodies.position(handle).unwrap(),
+            pose(&app, entity).translation,
+        );
+        near(
+            physics.bodies.linear_velocity(handle).unwrap(),
+            app.world().get::<Velocity>(entity).unwrap().linear,
+        );
+    }
+}
+
+#[test]
+fn persistent_member_force_rotates_com_arm_at_every_substep() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let proxy = merge(&mut app, entities);
+    let member_center = pose(&app, entities[0]).translation;
+    let force = ExternalForce {
+        force: Vec3::new(4.0, 11.0, -3.0),
+        torque: Vec3::new(1.0, 0.5, 2.0),
+    };
+    app.world_mut().insert(entities[0], (force,));
+    let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+    physics.bodies.set_angular_velocity(proxy, Vec3::Z * 80.0);
+    let center = physics.bodies.position(proxy).unwrap();
+    let radius = member_center - center;
+    let local = physics.bodies.orientation(proxy).unwrap().inverse() * radius;
+    let mut reference = physics.0.clone();
+    let mut frozen_arm = reference.clone();
+    let mut solver = app.world().resource::<PhysicsSolver>().0.clone();
+    let mut frozen_solver = solver.clone();
+    let substeps = reference.config.default_substeps;
+    for _ in 0..substeps {
+        let arm = reference.bodies.orientation(proxy).unwrap() * local;
+        let point = reference.bodies.position(proxy).unwrap() + arm;
+        reference.apply_force(proxy, force.force, point);
+        reference.apply_torque(proxy, force.torque);
+        solver.step(&mut reference, DT / substeps as f32, 1);
+        let point = frozen_arm.bodies.position(proxy).unwrap() + radius;
+        frozen_arm.apply_force(proxy, force.force, point);
+        frozen_arm.apply_torque(proxy, force.torque);
+        frozen_solver.step(&mut frozen_arm, DT / substeps as f32, 1);
+    }
+    app.update();
+    clean(&app);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    near(
+        physics.bodies.angular_velocity(proxy).unwrap(),
+        reference.bodies.angular_velocity(proxy).unwrap(),
+    );
+    near(
+        physics.bodies.linear_velocity(proxy).unwrap(),
+        reference.bodies.linear_velocity(proxy).unwrap(),
+    );
+    near(
+        physics.bodies.position(proxy).unwrap(),
+        reference.bodies.position(proxy).unwrap(),
+    );
+    assert!(
+        (reference.bodies.angular_velocity(proxy).unwrap()
+            - frozen_arm.bodies.angular_velocity(proxy).unwrap())
+        .length()
+            > 1e-3
+    );
+    assert_eq!(
+        *app.world().get::<ExternalForce>(entities[0]).unwrap(),
+        force
+    );
+}
+
+#[test]
+fn authoring_edits_release_before_sync_and_keep_unchanged_live_member_motion() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let proxy = merge(&mut app, entities);
+    pause(&mut app);
+    let target = Transform::from_xyz(20.0, 3.0, -2.0);
+    let velocity = Velocity {
+        linear: Vec3::Y * 4.0,
+        angular: Vec3::X,
+    };
+    let mut edited = *app.world().get::<RigidBody>(entities[0]).unwrap();
+    edited.mass.inv_mass = 0.5;
+    app.world_mut().insert(
+        entities[0],
+        (target, velocity, edited, Collider::sphere(0.7)),
+    );
+    let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+    let live_center = physics.bodies.position(proxy).unwrap() + Vec3::Z * 3.0;
+    physics.bodies.set_position(proxy, live_center);
+    physics.bodies.set_linear_velocity(proxy, Vec3::X * 2.0);
+    let expected_second = pose(&app, entities[1]).translation + Vec3::Z * 3.0;
+    app.update();
+    clean(&app);
+    assert_ne!(body(&app, entities[0]), body(&app, entities[1]));
+    assert_eq!(*app.world().get::<Transform>(entities[0]).unwrap(), target);
+    assert_eq!(*app.world().get::<Velocity>(entities[0]).unwrap(), velocity);
+    near(pose(&app, entities[1]).translation, expected_second);
+    near(
+        app.world().get::<Velocity>(entities[1]).unwrap().linear,
+        Vec3::X * 2.0,
+    );
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert_eq!(
+        physics
+            .bodies
+            .mass_properties(body(&app, entities[0]))
+            .unwrap(),
+        edited.mass
+    );
+    assert_eq!(
+        physics
+            .shapes
+            .get(physics.bodies.collider(body(&app, entities[0])).unwrap()),
+        Some(&ColliderShape::Sphere { radius: 0.7 })
+    );
+    let handles = entities.map(|entity| body(&app, entity));
+    app.update();
+    assert_eq!(entities.map(|entity| body(&app, entity)), handles);
+}
+
+#[test]
+fn failed_split_retry_keeps_pose_collider_and_mass_edits_until_graph_is_repaired() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let proxy = merge(&mut app, entities);
+    pause(&mut app);
+    assert!(app
+        .world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .assemblies
+        .remove_body(proxy));
+    let target = Transform::from_xyz(31.0, -4.0, 8.0);
+    let mut edited = *app.world().get::<RigidBody>(entities[0]).unwrap();
+    edited.linear_damping = 0.3;
+    app.world_mut()
+        .insert(entities[0], (target, edited, Collider::sphere(0.8)));
+    for _ in 0..2 {
+        app.update();
+        has_issue(
+            &app,
+            AssemblyIssue::MemberLostSplitRejected(AssemblyWorldError::Graph(
+                AssemblyError::ProxyConflict,
+            )),
+        );
+        assert_eq!(*app.world().get::<Transform>(entities[0]).unwrap(), target);
+        assert_eq!(body(&app, entities[0]), proxy);
+        assert_eq!(
+            app.world().resource::<PhysicsWorldResource>().bodies.len(),
+            1
+        );
+        assert!(app
+            .world()
+            .resource::<PhysicsWorldResource>()
+            .bodies
+            .contains(proxy));
+    }
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .assemblies
+        .add_body(proxy);
+    app.update();
+    clean(&app);
+    assert_ne!(body(&app, entities[0]), proxy);
+    assert_eq!(*app.world().get::<Transform>(entities[0]).unwrap(), target);
+    assert_eq!(*app.world().get::<RigidBody>(entities[0]).unwrap(), edited);
+    assert_eq!(
+        *app.world().get::<Collider>(entities[0]).unwrap(),
+        Collider::sphere(0.8)
+    );
+    assert_eq!(
+        app.world().resource::<PhysicsWorldResource>().bodies.len(),
+        2
+    );
+}
+
+#[test]
+fn failed_split_retry_remembers_remove_readd_even_when_authoring_is_equal() {
+    // RigidBody and Transform removals mean a fresh lifecycle; Velocity
+    // removal/readd means a fresh explicit input even if equal to last output.
+    for removed in 0..3 {
+        let mut app = app();
+        let entities = pair(&mut app);
+        let proxy = merge(&mut app, entities);
+        pause(&mut app);
+        let authored_body = *app.world().get::<RigidBody>(entities[0]).unwrap();
+        let authored_pose = *app.world().get::<Transform>(entities[0]).unwrap();
+        let authored_velocity = *app.world().get::<Velocity>(entities[0]).unwrap();
+        match removed {
+            0 => {
+                app.world_mut().remove::<RigidBody>(entities[0]);
+                app.world_mut().insert(entities[0], (authored_body,));
+            }
+            1 => {
+                app.world_mut().remove::<Transform>(entities[0]);
+                app.world_mut().insert(entities[0], (authored_pose,));
+            }
+            _ => {
+                app.world_mut().remove::<Velocity>(entities[0]);
+                app.world_mut().insert(entities[0], (authored_velocity,));
+            }
+        }
+        {
+            let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+            physics.assemblies.remove_body(proxy);
+            physics.bodies.set_linear_velocity(proxy, Vec3::X * 5.0);
+        }
+        app.update();
+        app.update();
+        assert_eq!(
+            *app.world().get::<Velocity>(entities[0]).unwrap(),
+            authored_velocity
+        );
+        let expected = {
+            let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+            physics.assemblies.add_body(proxy);
+            let mut reference = physics.0.clone();
+            reference.split_assembly(proxy).unwrap()
+        };
+        app.update();
+        clean(&app);
+        if removed < 2 {
+            assert_ne!(
+                body(&app, entities[0]),
+                expected[0],
+                "removal lifecycle must retire the split member"
+            );
+        } else {
+            assert_eq!(body(&app, entities[0]), expected[0]);
+        }
+        near(
+            app.world().get::<Velocity>(entities[0]).unwrap().linear,
+            Vec3::ZERO,
+        );
+        near(
+            app.world().get::<Velocity>(entities[1]).unwrap().linear,
+            Vec3::X * 5.0,
+        );
+        assert_eq!(
+            app.world().resource::<PhysicsWorldResource>().bodies.len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn failed_split_retry_keeps_member_despawn_pending_without_deleting_foreign_bodies() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let proxy = merge(&mut app, entities);
+    pause(&mut app);
+    let foreign = {
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        physics.assemblies.remove_body(proxy);
+        physics.spawn(BodyDesc::dynamic_at(Vec3::splat(100.0)))
+    };
+    app.world_mut().despawn(entities[0]);
+    app.update();
+    app.update();
+    assert_eq!(body(&app, entities[1]), proxy);
+    assert_eq!(
+        app.world().resource::<PhysicsWorldResource>().bodies.len(),
+        2
+    );
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .assemblies
+        .add_body(proxy);
+    app.update();
+    clean(&app);
+    assert!(app
+        .world()
+        .resource::<PhysicsBindings>()
+        .body(entities[0])
+        .is_none());
+    assert_ne!(body(&app, entities[1]), proxy);
+    assert!(app
+        .world()
+        .resource::<PhysicsWorldResource>()
+        .bodies
+        .contains(foreign));
+    assert_eq!(
+        app.world().resource::<PhysicsWorldResource>().bodies.len(),
+        2
+    );
+    let survivor = body(&app, entities[1]);
+    app.update();
+    assert_eq!(body(&app, entities[1]), survivor);
+}
+
+#[test]
+fn missing_velocity_and_collider_release_without_reinserting_components() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let proxy = merge(&mut app, entities);
+    pause(&mut app);
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .bodies
+        .set_linear_velocity(proxy, Vec3::X);
+    app.world_mut().remove::<Velocity>(entities[0]);
+    app.world_mut().remove::<Collider>(entities[0]);
+    app.update();
+    clean(&app);
+    assert!(app.world().get::<Velocity>(entities[0]).is_none());
+    assert!(app.world().get::<Collider>(entities[0]).is_none());
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert_eq!(physics.bodies.collider(body(&app, entities[0])), None);
+    near(
+        physics
+            .bodies
+            .linear_velocity(body(&app, entities[0]))
+            .unwrap(),
+        Vec3::ZERO,
+    );
+    near(
+        physics
+            .bodies
+            .linear_velocity(body(&app, entities[1]))
+            .unwrap(),
+        Vec3::X,
+    );
+}
+
+#[test]
+fn invalid_compound_merge_is_atomic_for_handles_graph_shapes_and_queued_wrench() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    // A valid ordinary plane is unbounded, hence invalid as a compound child.
+    app.world_mut().insert(
+        entities[0],
+        (Collider::analytic(ColliderShape::Plane {
+            normal: Vec3::Y,
+            offset: 0.0,
+        }),),
+    );
+    pause(&mut app);
+    app.update();
+    let handles = entities.map(|entity| body(&app, entity));
+    let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+    physics.apply_force(handles[0], Vec3::X, Vec3::ZERO);
+    let shapes = physics.shapes.len();
+    let graph = physics.assemblies.clone();
+    let forces = physics.external_forces.clone();
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .merge(entities);
+    app.update();
+    has_issue(
+        &app,
+        AssemblyIssue::MergeRejected(AssemblyWorldError::UnsupportedCollider),
+    );
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert_eq!(entities.map(|entity| body(&app, entity)), handles);
+    assert_eq!(physics.bodies.len(), 2);
+    assert_eq!(physics.shapes.len(), shapes);
+    assert_eq!(physics.assemblies, graph);
+    assert_eq!(physics.external_forces, forces);
+}
+
+#[test]
+fn sensor_and_breakable_ownership_are_explicitly_rejected_without_mutation() {
+    for policy in [0, 2] {
+        let mut app = app();
+        let entities = pair(&mut app);
+        if policy != 0 {
+            let a = body(&app, entities[0]);
+            let b = body(&app, entities[1]);
+            let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+            let joint = (policy == 1).then(|| {
+                physics.joints.insert(JointDesc::distance(
+                    a,
+                    Vec3::ZERO,
+                    b,
+                    Vec3::ZERO,
+                    DistanceJoint::rigid(4.0),
+                ))
+            });
+            let edge = physics.assemblies.connections().next().unwrap().id;
+            physics.assemblies.disconnect(edge);
+            physics
+                .connect_assembly(
+                    a,
+                    b,
+                    joint,
+                    JointKind::Distance(DistanceJoint::rigid(4.0)),
+                    Some(BreakLimit::new(10.0, 10.0)),
+                )
+                .unwrap();
+        } else {
+            app.world_mut()
+                .get_mut::<Collider>(entities[0])
+                .unwrap()
+                .sensor = true;
+        }
+        pause(&mut app);
+        app.update();
+        let handles = entities.map(|entity| body(&app, entity));
+        let shapes = app.world().resource::<PhysicsWorldResource>().shapes.len();
+        app.world_mut()
+            .resource_mut::<AssemblyRequestQueue>()
+            .merge(entities);
+        app.update();
+        has_issue(
+            &app,
+            if policy != 0 {
+                AssemblyIssue::BreakableJointUnsupported
+            } else {
+                AssemblyIssue::SensorUnsupported
+            },
+        );
+        assert_eq!(entities.map(|entity| body(&app, entity)), handles);
+        assert_eq!(
+            app.world().resource::<PhysicsWorldResource>().bodies.len(),
+            2
+        );
+        assert_eq!(
+            app.world().resource::<PhysicsWorldResource>().shapes.len(),
+            shapes
+        );
+    }
+}
+
+#[test]
+fn solver_break_remaps_ordinary_member_ownership_before_next_sync() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let a = body(&app, entities[0]);
+    let b = body(&app, entities[1]);
+    let joint = {
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        let edge = physics.assemblies.connections().next().unwrap().id;
+        physics.assemblies.disconnect(edge);
+        let joint = physics.joints.insert(JointDesc::distance(
+            a,
+            Vec3::ZERO,
+            b,
+            Vec3::ZERO,
+            DistanceJoint::rigid(4.0),
+        ));
+        physics
+            .connect_assembly(
+                a,
+                b,
+                Some(joint),
+                JointKind::Distance(DistanceJoint::rigid(4.0)),
+                Some(BreakLimit::new(10.0, 10.0)),
+            )
+            .unwrap();
+        joint
+    };
+    let proxy = merge(&mut app, entities);
+    let originals = entities.map(|entity| body(&app, entity));
+    assert_eq!(originals[0], proxy);
+    pause(&mut app);
+
+    let events = app
+        .world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .submit_joint_loads(
+            0.1,
+            &[SolverJointLoad {
+                joint,
+                load: JointLoad {
+                    linear_impulse: Vec3::ZERO,
+                    angular_impulse: Vec3::Y * 2.0,
+                    substep_dt: 0.1,
+                },
+            }],
+        )
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(!app
+        .world()
+        .resource::<PhysicsWorldResource>()
+        .bodies
+        .contains(proxy));
+
+    app.update();
+    clean(&app);
+    let restored = entities.map(|entity| body(&app, entity));
+    assert_ne!(restored[0], restored[1]);
+    assert!(restored.iter().all(|handle| *handle != proxy));
+    assert!(restored.iter().all(|handle| {
+        app.world()
+            .resource::<PhysicsWorldResource>()
+            .bodies
+            .contains(*handle)
+    }));
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    let restored_joint = physics.joints.get(joint).unwrap();
+    assert!(!restored_joint.enabled);
+    assert_eq!(restored_joint.anchor_a.body, restored[0]);
+    assert_eq!(restored_joint.anchor_b.body, restored[1]);
+    assert_eq!(physics.assemblies.connections().count(), 0);
+}
+
+#[test]
+fn breakable_registration_after_merge_releases_before_any_solver_boundary() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let a = body(&app, entities[0]);
+    let b = body(&app, entities[1]);
+    let joint = {
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        let edge = physics.assemblies.connections().next().unwrap().id;
+        physics.assemblies.disconnect(edge);
+        physics.spawn_joint(JointDesc::distance(
+            a,
+            Vec3::ZERO,
+            b,
+            Vec3::ZERO,
+            DistanceJoint::rigid(4.0),
+        ))
+    };
+    let proxy = merge(&mut app, entities);
+    assert!(
+        !app.world()
+            .resource::<PhysicsWorldResource>()
+            .joints
+            .get(joint)
+            .unwrap()
+            .enabled
+    );
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .breakable_joints
+        .register(joint, BreakLimit::new(10.0, 10.0))
+        .unwrap();
+    pause(&mut app);
+    app.update();
+    clean(&app);
+    assert_ne!(body(&app, entities[0]), proxy);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    let restored = physics.joints.get(joint).unwrap();
+    assert!(restored.enabled);
+    assert_eq!(restored.anchor_a.body, body(&app, entities[0]));
+    assert_eq!(restored.anchor_b.body, body(&app, entities[1]));
+    assert!(physics.breakable_joints.contains(joint));
+}
+
+#[test]
+fn aliases_cannot_take_over_ordinary_body_handles_and_duplicate_requests_do_not_respawn() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let handles = entities.map(|entity| body(&app, entity));
+    let aliases = handles.map(|handle| app.world_mut().spawn((AssemblyBody { handle },)));
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .merge(aliases);
+    app.update();
+    has_issue(&app, AssemblyIssue::OwnershipConflict);
+    assert_eq!(entities.map(|entity| body(&app, entity)), handles);
+    for alias in aliases {
+        app.world_mut().despawn(alias);
+    }
+    let proxy = merge(&mut app, entities);
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .merge(entities);
+    app.update();
+    has_issue(&app, AssemblyIssue::AlreadyManaged);
+    assert_eq!(body(&app, entities[0]), proxy);
+    assert_eq!(
+        app.world().resource::<PhysicsWorldResource>().bodies.len(),
+        1
+    );
+    app.update();
+    clean(&app);
+}
+
+#[test]
+fn registered_aero_targets_are_rejected_then_added_sources_release_before_sync() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    app.world_mut().insert(
+        entities[0],
+        (RigidBodyAero(core::AeroBodyConfig::default()),),
+    );
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .merge(entities);
+    app.update();
+    has_issue(&app, AssemblyIssue::OwnershipConflict);
+    app.world_mut().remove::<RigidBodyAero>(entities[0]);
+    // Assembly requests precede aero reconciliation; let the old registration
+    // retire before requesting ownership of the ordinary body again.
+    app.update();
+    let proxy = merge(&mut app, entities);
+    app.world_mut().insert(
+        entities[0],
+        (RigidBodyAero(core::AeroBodyConfig::default()),),
+    );
+    app.update();
+    clean(&app);
+    let restored = body(&app, entities[0]);
+    assert_ne!(restored, proxy);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert!(physics.aero_body(restored).is_some());
+    assert!(physics.aero_body(proxy).is_none());
+}

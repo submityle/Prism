@@ -1,4 +1,6 @@
-//! ECS lifecycle and generational remapping for core-owned rigid assemblies.
+//! ECS lifecycle and generational remapping for rigid assemblies.
+
+pub(crate) mod rigid;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,12 +8,121 @@ use prism_ecs::prelude::*;
 use prism_physics_core::world::AssemblyWorldError;
 use prism_physics_core::BodyHandle;
 
+use crate::assembly::rigid::RigidAssemblies;
 use crate::{PhysicsBindings, PhysicsWorldResource, RigidBody};
+
+// The core transaction has committed when a report is drained. ECS owns the
+// report until *all* of its bindings can migrate; never split its retired proxy
+// a second time or discard the only record of the new generational handles.
+#[derive(Resource, Default)]
+struct PendingAssemblySplits(BTreeMap<(u32, u32), prism_physics_core::AssemblySplitReport>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BreakReportOutcome {
+    Unowned,
+    Applied,
+    Retry,
+}
+
+fn pending_split(world: &World, proxy: BodyHandle) -> bool {
+    world
+        .get_resource::<PendingAssemblySplits>()
+        .is_some_and(|reports| reports.0.contains_key(&body_key(proxy)))
+}
+
+// Check both directions, including aliases: an apparently vacant reverse map
+// must not let a restored member steal a handle from another forward binding.
+fn remap_targets_available(
+    bindings: &PhysicsBindings,
+    report: &prism_physics_core::AssemblySplitReport,
+    entities: &[Entity],
+) -> bool {
+    entities.iter().zip(&report.members).all(|(entity, remap)| {
+        let key = body_key(remap.current);
+        !bindings
+            .entities
+            .get(&key)
+            .is_some_and(|owner| owner != entity)
+            && !bindings
+                .assembly_entities
+                .get(&key)
+                .is_some_and(|owner| owner != entity)
+            && !bindings
+                .bodies
+                .iter()
+                .any(|(owner, binding)| owner != entity && binding.handle == remap.current)
+            && !bindings
+                .assembly_bodies
+                .iter()
+                .any(|(owner, handle)| owner != entity && *handle == remap.current)
+    })
+}
+
+/// Consume core-generated split reports before ordinary reconciliation can
+/// observe a retired proxy. This is the ownership handoff boundary for
+/// automatic breakage; explicit ECS split requests remain synchronous.
+pub(crate) fn consume_break_reports(world: &mut World) {
+    world.init_resource::<RigidAssemblies>();
+    world.init_resource::<ManagedAssemblies>();
+    world.init_resource::<AssemblyDiagnostics>();
+    world.init_resource::<PendingAssemblySplits>();
+    let mut physics = world.remove_resource::<PhysicsWorldResource>().unwrap();
+    let mut bindings = world.remove_resource::<PhysicsBindings>().unwrap();
+    let mut rigid_assemblies = world.remove_resource::<RigidAssemblies>().unwrap();
+    let mut managed = world.remove_resource::<ManagedAssemblies>().unwrap();
+    let mut diagnostics = world.remove_resource::<AssemblyDiagnostics>().unwrap();
+    let mut pending = world.remove_resource::<PendingAssemblySplits>().unwrap();
+    for report in physics.drain_assembly_split_reports() {
+        let key = body_key(report.proxy);
+        if let Some(existing) = pending.0.get(&key) {
+            if existing != &report {
+                issue(&mut diagnostics, None, AssemblyIssue::OwnershipLost);
+            }
+        } else {
+            pending.0.insert(key, report);
+        }
+    }
+
+    for (key, report) in std::mem::take(&mut pending.0) {
+        let mut outcome = rigid::apply_break_report(
+            world,
+            &physics,
+            &mut bindings,
+            &mut rigid_assemblies,
+            &report,
+            &mut diagnostics,
+        );
+        if outcome == BreakReportOutcome::Unowned {
+            outcome = apply_managed_break_report(
+                world,
+                &physics,
+                &mut bindings,
+                &mut managed,
+                &report,
+                &mut diagnostics,
+            );
+        }
+        match outcome {
+            BreakReportOutcome::Retry => {
+                pending.0.insert(key, report);
+            }
+            // World-owned bodies need not have ECS aliases at all.
+            BreakReportOutcome::Unowned | BreakReportOutcome::Applied => {}
+        }
+    }
+
+    world.insert_resource(physics);
+    world.insert_resource(bindings);
+    world.insert_resource(rigid_assemblies);
+    world.insert_resource(managed);
+    world.insert_resource(diagnostics);
+    world.insert_resource(pending);
+}
 
 /// Entity-side reference to a body owned by [`PhysicsWorldResource`].
 ///
-/// Bodies described by [`RigidBody`] remain owned by the normal rigid-body
-/// synchronizer and are deliberately not eligible for assembly operations.
+/// Do not put this component on an ordinary [`RigidBody`]. Those entities can
+/// use the same request queue without an alias, retaining ECS body ownership.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AssemblyBody {
     /// Current generational core handle. During a merge, every member points
@@ -37,8 +148,8 @@ pub struct AssemblyRequestQueue {
 
 impl AssemblyRequestQueue {
     /// Queue a merge. At processing time all entities must be distinct,
-    /// carry [`AssemblyBody`], and not be owned by the ordinary `RigidBody`
-    /// synchronizer.
+    /// either all carry [`AssemblyBody`] or all be synchronized ordinary
+    /// [`RigidBody`] entities. Mixing ownership modes is not allowed.
     pub fn merge(&mut self, entities: impl IntoIterator<Item = Entity>) {
         self.requests
             .push(AssemblyRequestResult::Merge(entities.into_iter().collect()));
@@ -67,8 +178,16 @@ impl AssemblyRequestQueue {
 pub enum AssemblyIssue {
     /// Merge request has fewer than one entity, duplicate entities, or stale/missing bindings.
     InvalidMembers,
-    /// A member is owned by the standard ECS `RigidBody` synchronizer.
+    /// An entity ambiguously carries both ordinary and core-alias ownership.
     RigidBodyOwned,
+    /// Ownership modes, aero/ragdoll/handoff ownership or untracked joints conflict.
+    OwnershipConflict,
+    /// A graph-only break limit lacks a solver joint identity for boundary loads.
+    BreakableJointUnsupported,
+    /// Per-leaf sensor response is not represented by core compound policies.
+    SensorUnsupported,
+    /// A managed proxy was changed externally without an ECS split report.
+    OwnershipLost,
     /// A body is already part of another ECS-managed assembly.
     AlreadyManaged,
     /// Core rejected the merge (for example, the set is not a connected dynamic component).
@@ -127,7 +246,6 @@ pub(crate) fn process(world: &mut World) {
     let mut bindings = world.remove_resource::<PhysicsBindings>().unwrap();
     let mut assemblies = world.remove_resource::<ManagedAssemblies>().unwrap();
     let mut diagnostics = world.remove_resource::<AssemblyDiagnostics>().unwrap();
-    diagnostics.issues.clear();
 
     // A lost member releases the whole proxy back to its original core bodies.
     // This keeps a despawn/removal from stranding every surviving member on a
@@ -136,11 +254,12 @@ pub(crate) fn process(world: &mut World) {
         .0
         .values()
         .filter(|assembly| {
-            assembly.members.iter().any(|(entity, _)| {
-                world
-                    .get::<AssemblyBody>(*entity)
-                    .is_none_or(|binding| binding.handle != assembly.proxy)
-            })
+            !pending_split(world, assembly.proxy)
+                && assembly.members.iter().any(|(entity, _)| {
+                    world
+                        .get::<AssemblyBody>(*entity)
+                        .is_none_or(|binding| binding.handle != assembly.proxy)
+                })
         })
         .map(|assembly| body_key(assembly.proxy))
         .collect();
@@ -171,6 +290,19 @@ pub(crate) fn process(world: &mut World) {
                     issue(&mut diagnostics, None, AssemblyIssue::InvalidMembers);
                     continue;
                 }
+                if entities.iter().any(|entity| {
+                    world.get::<RigidBody>(*entity).is_some()
+                        || bindings.bodies.contains_key(entity)
+                }) {
+                    rigid::merge(
+                        world,
+                        &mut physics,
+                        &mut bindings,
+                        &mut diagnostics,
+                        &entities,
+                    );
+                    continue;
+                }
                 let requested_count = entities.len();
                 let mut members = Vec::with_capacity(entities.len());
                 let mut invalid = false;
@@ -195,6 +327,19 @@ pub(crate) fn process(world: &mut World) {
                         invalid = true;
                         continue;
                     };
+                    if bindings
+                        .bodies
+                        .values()
+                        .any(|body| body.handle == member.handle)
+                    {
+                        issue(
+                            &mut diagnostics,
+                            Some(entity),
+                            AssemblyIssue::OwnershipConflict,
+                        );
+                        invalid = true;
+                        continue;
+                    }
                     if assemblies.0.contains_key(&body_key(member.handle))
                         || assemblies
                             .0
@@ -221,6 +366,10 @@ pub(crate) fn process(world: &mut World) {
                     continue;
                 }
                 let handles: Vec<_> = members.iter().map(|(_, handle)| *handle).collect();
+                if let Some(failure) = rigid::joint_policy(&physics, &handles) {
+                    issue(&mut diagnostics, None, failure);
+                    continue;
+                }
                 match physics.merge_assembly(&handles) {
                     Ok(proxy) => {
                         let canonical_entity = members
@@ -252,6 +401,17 @@ pub(crate) fn process(world: &mut World) {
                 }
             }
             AssemblyRequestResult::Split(entity) => {
+                if bindings
+                    .body(entity)
+                    .is_some_and(|proxy| pending_split(world, proxy))
+                {
+                    issue(&mut diagnostics, Some(entity), AssemblyIssue::OwnershipLost);
+                    continue;
+                }
+                if rigid::contains(world, entity) {
+                    rigid::split(world, &mut physics, &mut bindings, &mut diagnostics, entity);
+                    continue;
+                }
                 let Some(proxy) = bindings.assembly_bodies.get(&entity).copied() else {
                     issue(&mut diagnostics, Some(entity), AssemblyIssue::NotMerged);
                     continue;
@@ -361,6 +521,77 @@ fn split_managed(
         }
     }
     Ok(())
+}
+
+fn apply_managed_break_report(
+    world: &mut World,
+    physics: &PhysicsWorldResource,
+    bindings: &mut PhysicsBindings,
+    assemblies: &mut ManagedAssemblies,
+    report: &prism_physics_core::AssemblySplitReport,
+    diagnostics: &mut AssemblyDiagnostics,
+) -> BreakReportOutcome {
+    let key = body_key(report.proxy);
+    let Some(assembly) = assemblies.0.get(&key).cloned() else {
+        return BreakReportOutcome::Unowned;
+    };
+    let valid = assembly.proxy == report.proxy
+        && !physics.bodies.contains(report.proxy)
+        && assembly.members.len() == report.members.len()
+        && assembly
+            .members
+            .iter()
+            .zip(&report.members)
+            .all(|((_, original), remap)| *original == remap.original)
+        && report
+            .members
+            .iter()
+            .all(|remap| physics.bodies.contains(remap.current))
+        && report
+            .members
+            .iter()
+            .map(|remap| body_key(remap.current))
+            .collect::<BTreeSet<_>>()
+            .len()
+            == report.members.len()
+        && remap_targets_available(
+            bindings,
+            report,
+            &assembly
+                .members
+                .iter()
+                .map(|(entity, _)| *entity)
+                .collect::<Vec<_>>(),
+        );
+    if !valid {
+        issue(diagnostics, None, AssemblyIssue::OwnershipLost);
+        return BreakReportOutcome::Retry;
+    }
+
+    let canonical = assembly.canonical_entity;
+    bindings.assembly_entities.remove(&key);
+    bindings.retired.insert(key, canonical);
+    assemblies.0.remove(&key);
+    for ((entity, _), remap) in assembly.members.iter().zip(&report.members) {
+        // A detach, despawn or explicit replacement between Step and report
+        // consumption is not permission to overwrite new authoring.
+        let still_owned = world
+            .get::<AssemblyBody>(*entity)
+            .is_some_and(|member| member.handle == report.proxy)
+            && world.get::<RigidBody>(*entity).is_none()
+            && !bindings.bodies.contains_key(entity);
+        if still_owned {
+            let mut member = world.get_mut::<AssemblyBody>(*entity).unwrap();
+            member.handle = remap.current;
+            bindings.assembly_bodies.insert(*entity, remap.current);
+            bindings
+                .assembly_entities
+                .insert(body_key(remap.current), *entity);
+        } else {
+            bindings.assembly_bodies.remove(entity);
+        }
+    }
+    BreakReportOutcome::Applied
 }
 
 fn forget_managed(

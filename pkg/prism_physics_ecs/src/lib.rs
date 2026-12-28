@@ -5,7 +5,9 @@ pub mod articulation;
 pub mod assembly;
 pub mod field;
 pub mod field_runtime;
+pub mod grab;
 mod m15_bridge;
+pub mod mesh_asset;
 mod mpm;
 pub mod ragdoll;
 mod sync;
@@ -30,20 +32,24 @@ pub use field::{
     AeroSource, AeroSurfaceComponent, AeroThrusterComponent, FieldBindings, ForceField,
 };
 pub use field_runtime::{FieldRuntimeDiagnostics, FieldRuntimeResource};
+pub use grab::{EcsGrabDrive, GrabDiagnostic, GrabDiagnostics, GrabGoal, GrabIssue};
 pub use m15_bridge::{
     M15TopologyAdapter, M15TopologyAdapterError, M15TopologyBridge, M15TopologyBridgeError,
     M15TopologyBridgePlugin, M15TopologyDiagnostics,
+};
+pub use mesh_asset::{
+    install_published_collision_mesh, CollisionMeshBindingError, CollisionMeshPayload,
+    COLLISION_MESH_KIND, COLLISION_MESH_SCHEMA,
 };
 pub use mpm::{
     MpmAuthority, MpmBinding, MpmDiagnostic, MpmDiagnostics, MpmGpuHost, MpmIssue,
     MpmParticleSnapshot, MpmResidentSurfaceConfig, MpmResidentSurfaceSnapshot, MpmRuntimeInfo,
     MpmRuntimeResource, MpmSurfaceConfig, MpmSurfaceSnapshot,
 };
-pub use ragdoll::{
-    EcsRagdoll, EcsRagdollBindings, EcsRagdollDiagnostic, EcsRagdollDiagnostics,
-    EcsRagdollIssue,
-};
 pub use prism_physics_gpu::{MpmBackendPolicy, MpmFallbackReason, MpmRuntimeError};
+pub use ragdoll::{
+    EcsRagdoll, EcsRagdollBindings, EcsRagdollDiagnostic, EcsRagdollDiagnostics, EcsRagdollIssue,
+};
 
 /// Physics numerical types (distinct from `prism_math` transform types).
 pub use glam::{Quat, Vec3};
@@ -121,6 +127,12 @@ pub enum CollisionShape {
     Analytic(ColliderShape),
     /// Immutable geometry in this resource's shape registry, including meshes/compounds.
     Registered(ColliderHandle),
+    /// Manifest-bound collision mesh installed from the current published revision.
+    PublishedMesh {
+        handle: ColliderHandle,
+        artifact_key: [u8; 32],
+        source_revision: u32,
+    },
 }
 
 /// Optional collision state for the rigid body on the same entity. Removing
@@ -319,6 +331,10 @@ pub enum PhysicsIssue {
     UnsupportedShape,
     /// Registered geometry no longer exists in the physics registry.
     MissingShape,
+    /// A published collision artifact failed manifest, CAS, protocol or geometry validation.
+    InvalidPublishedMesh,
+    /// A published collision update is not newer than the installed revision.
+    StalePublishedMesh,
     /// A direct world mutation removed a managed body; a fresh body was created.
     StaleBody,
     /// A direct world mutation removed a managed soft body; it was rebound.
@@ -330,6 +346,9 @@ pub enum PhysicsIssue {
     /// Explicit GPU field sampling failed; earlier substeps remain committed.
     /// See [`FieldRuntimeDiagnostics`] for the source and completed count.
     FieldSamplingFailed,
+    /// A breakable joint boundary rejected the current substep after applying
+    /// the already-completed substeps.
+    JointBoundaryFailed,
     /// Native hierarchy propagation rejected the graph; globals were not written.
     TransformPropagation,
 }
@@ -392,6 +411,9 @@ impl Plugin for PrismPhysicsPlugin {
             .init_resource::<AssemblyDiagnostics>()
             .init_resource::<FieldBindings>()
             .init_resource::<FieldRuntimeDiagnostics>()
+            .init_resource::<GrabDiagnostics>()
+            .init_resource::<grab::GrabRuntime>()
+            .init_resource::<sync::StepScratch>()
             .init_resource::<MpmRuntimeResource>()
             .init_resource::<MpmDiagnostics>()
             .init_resource::<RemovalSignals>()
@@ -427,6 +449,8 @@ impl Plugin for PrismPhysicsPlugin {
             FixedUpdate,
             (
                 (
+                    assembly::consume_break_reports,
+                    assembly::rigid::prepare,
                     sync::reconcile,
                     assembly::process,
                     ragdoll::reconcile,
