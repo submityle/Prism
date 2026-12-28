@@ -155,6 +155,16 @@ fn reduce_segment(simplex: &mut Vec<SupportVertex>) -> (Vec3, Vec3, Vec3) {
 fn triangle_bary(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>) {
     let ab = b - a;
     let ac = c - a;
+    // A zero-area simplex (coincident or collinear support points, which GJK
+    // produces whenever the support direction is parallel to an edge) makes the
+    // region tests below divide `0/0`. Reduce over the closest *edge* instead:
+    // unlike collapsing to a single vertex, an edge keeps the direction that
+    // GJK still needs to advance, so a flat contact manifold converges to the
+    // true separating axis rather than stalling on one corner.
+    let area2 = ab.cross(ac).length_squared();
+    if !(area2 > 0.0) || !area2.is_finite() {
+        return reduce_degenerate_simplex(a, b, c);
+    }
     let ap = -a;
     let d1 = ab.dot(ap);
     let d2 = ac.dot(ap);
@@ -188,10 +198,61 @@ fn triangle_bary(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>) {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
         return (alloc::vec![1, 2], alloc::vec![1.0 - w, w]);
     }
-    let denom = 1.0 / (va + vb + vc);
+    // The region weights are proportional to the squared triangle area; a
+    // degenerate simplex (collinear support points, which GJK produces for
+    // flat contact manifolds) makes the sum zero and the reciprocal `inf`,
+    // which would emit `NaN` barycentric weights. Reduce to the closest single
+    // vertex instead: a valid, terminating reduction for a zero-area simplex.
+    let sum = va + vb + vc;
+    if !(sum > 0.0) || !sum.is_finite() {
+        return reduce_degenerate_simplex(a, b, c);
+    }
+    let denom = 1.0 / sum;
     let v = vb * denom;
     let w = vc * denom;
+    if !v.is_finite() || !w.is_finite() {
+        return reduce_degenerate_simplex(a, b, c);
+    }
     (alloc::vec![0, 1, 2], alloc::vec![1.0 - v - w, v, w])
+}
+
+/// Reduces a zero-area simplex to its closest edge (or vertex).
+///
+/// For a collinear triangle the closest point to the origin lies on one of the
+/// three edges, so returning the best edge with its barycentric weights is an
+/// exact reduction, while collapsing to a single vertex would discard a
+/// direction and stall the enclosing GJK loop.
+fn reduce_degenerate_simplex(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>) {
+    let edges: [(usize, usize, Vec3, Vec3); 3] = [
+        (0, 1, a, b),
+        (0, 2, a, c),
+        (1, 2, b, c),
+    ];
+    let mut best: Option<(usize, usize, f32, f32)> = None;
+    for (i, j, p, q) in edges {
+        let d = q - p;
+        let denom = d.dot(d);
+        // `0/0` for a coincident pair: the point is the shared vertex.
+        let t = if denom > 0.0 {
+            (-p.dot(d) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dist2 = (p + d * t).length_squared();
+        if best.is_none_or(|(_, _, _, bd)| dist2 < bd) {
+            best = Some((i, j, t, dist2));
+        }
+    }
+    let Some((i, j, t, _)) = best else {
+        return (alloc::vec![0], alloc::vec![1.0]);
+    };
+    if t <= 0.0 {
+        (alloc::vec![i], alloc::vec![1.0])
+    } else if t >= 1.0 {
+        (alloc::vec![j], alloc::vec![1.0])
+    } else {
+        (alloc::vec![i, j], alloc::vec![1.0 - t, t])
+    }
 }
 
 fn reduce_triangle(simplex: &mut Vec<SupportVertex>) -> (Vec3, Vec3, Vec3) {

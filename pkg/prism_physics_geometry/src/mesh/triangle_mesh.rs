@@ -170,6 +170,13 @@ impl TriangleMesh {
                 vertices[ib as usize],
                 vertices[ic as usize],
             ];
+            // `Aabb::from_points` grows by component-wise `min`/`max`, which
+            // propagates NaN instead of rejecting it; a single non-finite corner
+            // would therefore insert an unusable BVH node whose culling tests are
+            // always false. Skip such triangles up front, as documented above.
+            if !corners.iter().all(|c| c.is_finite()) {
+                continue;
+            }
             if let Some(aabb) = Aabb::from_points(&corners) {
                 bvh.insert(aabb, tri_index as u64);
             }

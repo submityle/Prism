@@ -36,10 +36,32 @@ pub fn closest_point_on_aabb(p: Vec3, aabb: &Aabb) -> Vec3 {
 /// Returns the point on the triangle `(a, b, c)` closest to `p`.
 ///
 /// The result lies in one of the triangle's seven Voronoi regions: a vertex,
-/// an edge, or the interior face.
+/// an edge, or the interior face. A degenerate triangle (zero area, e.g. three
+/// collinear or coincident corners — common in authored and decimated meshes)
+/// has no interior region; its closest point is the best of the three edges.
 pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let ab = b - a;
     let ac = c - a;
+    // A zero-area triangle has no interior and no well-defined barycentric
+    // map: the Voronoi-region tests below divide by edge lengths (`0/0` for a
+    // coincident pair of corners) and by the region-weight sum. Handle it up
+    // front by taking the best of the three edges, which is exact.
+    let area2 = ab.cross(ac).length_squared();
+    if !(area2 > 0.0) || !area2.is_finite() {
+        let ab_point = closest_point_on_segment(p, a, b);
+        let ac_point = closest_point_on_segment(p, a, c);
+        let bc_point = closest_point_on_segment(p, b, c);
+        let dab = (ab_point - p).length_squared();
+        let dac = (ac_point - p).length_squared();
+        let dbc = (bc_point - p).length_squared();
+        return if dab <= dac && dab <= dbc {
+            ab_point
+        } else if dac <= dbc {
+            ac_point
+        } else {
+            bc_point
+        };
+    }
     let ap = p - a;
     let d1 = ab.dot(ap);
     let d2 = ac.dot(ap);
@@ -85,11 +107,37 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
         return b + (c - b) * w;
     }
 
-    // Interior face region: project via barycentric coordinates.
-    let denom = 1.0 / (va + vb + vc);
+    // Interior face region: project via barycentric coordinates. The three
+    // region weights are proportional to the squared triangle area, so a
+    // zero-area triangle makes them sum to zero and the reciprocal `inf` — the
+    // barycentric mix then produces `NaN`. Fall back to the edges instead.
+    let sum = va + vb + vc;
+    if !(sum > 0.0) || !sum.is_finite() {
+        let ab_point = closest_point_on_segment(p, a, b);
+        let ac_point = closest_point_on_segment(p, a, c);
+        let bc_point = closest_point_on_segment(p, b, c);
+        let dab = (ab_point - p).length_squared();
+        let dac = (ac_point - p).length_squared();
+        let dbc = (bc_point - p).length_squared();
+        return if dab <= dac && dab <= dbc {
+            ab_point
+        } else if dac <= dbc {
+            ac_point
+        } else {
+            bc_point
+        };
+    }
+    let denom = 1.0 / sum;
     let v = vb * denom;
     let w = vc * denom;
-    a + ab * v + ac * w
+    let result = a + ab * v + ac * w;
+    // Guard the (pathological) case where the weights are individually large
+    // enough that the reconstructed point overflows.
+    if result.is_finite() {
+        result
+    } else {
+        closest_point_on_segment(p, a, b)
+    }
 }
 
 /// The closest pair of points between two segments.
