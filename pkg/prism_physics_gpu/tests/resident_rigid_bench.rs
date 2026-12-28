@@ -101,12 +101,15 @@ fn measure(label: &str, ctx: &GpuContext, bodies: &[ResidentBody], config: Resid
 
     let mut samples = Vec::with_capacity(FRAMES);
     let mut last_metrics = None;
-    for _ in 0..FRAMES {
+    for frame in 0..FRAMES {
         let start = Instant::now();
         world.step().expect("no fault");
         ctx.wait();
         samples.push(start.elapsed().as_secs_f64() * 1.0e3);
         if let Some(metrics) = world.poll_metrics() {
+            if frame % 50 == 0 {
+                println!("{label}: frame {frame} {metrics:?}");
+            }
             last_metrics = Some(metrics);
         }
     }
@@ -141,7 +144,15 @@ fn ten_thousand_bodies_frame_time() {
     println!("adapter: {}", ctx.adapter().get_info().name);
 
     measure("resting", &ctx, &resting_bodies(), ResidentWorldConfig::default());
-    measure("awake", &ctx, &awake_bodies(), ResidentWorldConfig::default());
+    // The awake regime must keep every body awake for the whole window: with
+    // the default sleep timer a falling grid is asleep again long before the
+    // measured frames end, which would silently turn this into a second
+    // sleeping measurement.
+    let awake = ResidentWorldConfig {
+        sleep_time: f32::MAX,
+        ..ResidentWorldConfig::default()
+    };
+    measure("awake", &ctx, &awake_bodies(), awake);
 }
 
 /// The world's device, or `None` when this machine has no adapter.
