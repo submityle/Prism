@@ -450,7 +450,7 @@ ECS 已接入 `MpmGpuHost`、`MpmResidentSurfaceConfig` 与 `MpmResidentSurfaceS
 | M1 | XPBD 刚体 MVP + 球/盒/胶囊 + 接触摩擦 + 子步 | 能堆箱子稳定 | ✅ 完成 |
 | M2 | 关节族 + 空间查询 + 事件/Observer | 可做门/车/机关 | ✅ 完成 |
 | M2.5 | 异步流水线 + 状态哈希（联机地基） | 插值无抖动 | ✅ 完成 |
-| M3 | Island 并行 + 睡眠 + warm-start + rotational conservative-advancement CCD：shape-cast + 位姿回绕 | 万级刚体 60fps | 🟡 内核路径已有；packed 分岛、bounded scratch 批处理及 inline contact points 已降低分配和帧耗时。同配置独立 10,000 刚体基准全醒 P50/P95/P99 为 33.177/36.921/43.830 ms，睡眠为 22.235/23.049/25.118 ms，仍全部超过 16.667 ms 稳定帧预算；对照条件与边界见下文，尚无匹配硬件矩阵，不由算法存在推导与 UE/Chaos 整体对等 |
+| M3 | Island 并行 + 睡眠 + warm-start + rotational conservative-advancement CCD：shape-cast + 位姿回绕 | 万级刚体 60fps | 🟡 睡眠已达预算（mean 24.925→0.37 ms，P99 0.35–0.62 ms，0/600 帧超 16.667 ms）；全醒 median P50 由 40.727 降到 16.76 ms，但 P99 在 19.4–36.8 ms 之间随机器负载大幅漂移，**未**全部进入稳定帧预算。`sample` 证据显示窄相位串行段已从 49% 降到 24.6% busy，剩余瓶颈是岛求解关键路径与调度等待，见 §22.2；尚无匹配硬件矩阵，不由算法存在推导与 UE/Chaos 整体对等 |
 | M4 | 布料 / 软体 / 绳索（统一约束复用） | 交互式布料 | ✅ 完成 |
 | M4.5 | 离线烘焙 + Golden replay CI | 缓存回放 demo | 🟡 bounded Offline/Playback、完整内存快照、可变帧长刚体显示插值播放器和软体轨迹磁盘 CRC 已有；全世界磁盘资产、Bake/热重载/流式集成、实时单向交互及完整场景验收仍缺，见 §16 |
 | M5 | GPU 后端（流体/大布料/破碎） | 十万粒子 | 🟡 kernel 与独立 parity 测试已实现；MPM 已有统一 runtime、ECS 粒子 snapshot 与 CPU copy 原生渲染桥，其他求解器跨层回写、广泛真机覆盖和性能证据仍缺失 |
@@ -461,7 +461,7 @@ ECS 已接入 `MpmGpuHost`、`MpmResidentSurfaceConfig` 与 `MpmResidentSurfaceS
 | M10 | 动态装配：力累加器/施力 API + 通用可断关节 + 装配图/复合体合并·拆分 + 吸附几何原语 + GrabDrive | 实时搭建 200+ 零件载具 60fps、焊点可断、抓取不穿墙 | 🟡 core 装配/施力、ECS 显式 assembly 请求及普通 `RigidBody` authoring 的合并拆分、完整成员坐标系/速度/偏心力映射和力驱动 Grab/Snap 已有；装配成员 sensor（全 sensor 成员合为零质量代理、只发 `TriggerEntered/Exited`，混合成员原子拒绝且世界哈希不变）与成员气动（组合先于合并事务、按面积加权聚合、拆分按成员恢复）已接入；仍拒绝可断连接、布偶与降阶接管的所有权冲突，完整 Demo 和目标性能验收未完成 |
 | M11 | 力场子系统 + GPU 采样 + 风扇/推进器/浮力部件 + 断裂连锁 | 自建载具可驾驶/飞行、受击解体 | 🟡 core field/GPU sampler、XPBD 每子步 provider 与 ECS 显式 GPU runtime、ForceField、AeroSurface/Thruster/Buoyancy 生命周期桥已有；风场采样已改为每固定步一次 dispatch + 一次批量回读，host sync 数与刚体数无关（1/64/512/4096 探针均 5 步 5 同步），CPU XPBD 消费同一批样本；仍是批量回读而非常驻零拷贝；破坏连锁、跨层 Demo 和目标性能验收未完成 |
 | M12 | 刚体/多体气动：各向异性阻力面元 + 翼面升力/失速 + 推进反扭矩 + 浮力（空气/水）+ 空间风场/滑流/地面效应 + 附加质量 | 自建飞行器可滑翔/配平飞行、气球浮空、水上载具 | 🟡 升阻/失速、推进反扭矩、浮力、附加质量、Magnus 等 core 原语与 ECS 生命周期桥已有；`aero::AeroScene` 以单值拥有介质/风切变/阵风/湍流/地面效应/固定与拖尾 wake/逐体模型，`install` 事务式安装并以 13 类 typed 错误拒绝（拒绝后世界哈希不变），GPU 风场采样单 dispatch 单同步且与 CPU 采样 parity（速度 7.15e-6、wrench 2.53e-7 相对），三项数值 Demo（滑翔比 50.168/配平 7.175°、CG 后移 0.40 m 失稳 330.13°、气球吃水 0.3958 vs 0.4000、船吃水 0.3000/3.171 s 收敛）与 200/400/800 跨层阶梯已过；ECS 固定步的批式接线与完整场景验收未完成 |
-| M13 | 角色布偶：球关节 swing-twist 椭圆锥限/扭限 + 软限位 + 关节摩擦 + 位姿伺服 drive + RagdollBuilder | 人形布偶命中反应自然、不穿模不软面条、受击可配主动驱动 | 🟡 core 原语、按关节 humanoid preset，以及 `EcsRagdoll` 的稳定 part-ID authoring、generational body 映射、固定步约束接线与生命周期回归已有；骨骼/角色资产转换、完整碰撞场景、GPU 群体和性能验收未完成 |
+| M13 | 角色布偶：球关节 swing-twist 椭圆锥限/扭限 + 软限位 + 关节摩擦 + 位姿伺服 drive + RagdollBuilder | 人形布偶命中反应自然、不穿模不软面条、受击可配主动驱动 | 🟡 布偶本体已验收：资产转换 16 类类型化拒绝且拒绝时世界指纹不变、完整碰撞场景（地面 + 相邻排除带 0.02 m 的非相邻自碰撞）、落地收敛 0.0081 m/s / 穿透 1.93 mm、折臂峰值 5.0 m/s 收回 0.0056 m/s、200:1 质量比稳定、确定性哈希与快照续跑一致；位姿伺服受频率限制（3 Hz 最大局部误差 0.309 rad，抬高到 6 Hz 反而恶化到 1.033 rad + 49.4 rad/s 残余抖动）。**未**完成：100 具 60fps（实测 6 具 median 6.85–7.32 ms、8 具 12.03 ms、32 具 126–132 ms，全对近似 4×/倍）与 GPU 群体布偶 |
 | M14 | 降阶坐标铰接：Featherstone ABA O(n) 正向动力学 + 广义坐标限位/马达 + 与 XPBD 接触耦合 | 长机械臂/角色强铰接链极大质量比零漂移、少子步稳定 | 🟡 core、ECS 生命周期/输入/snapshot、XPBD 自动混合接触及断裂后的最大坐标/ECS 实体接管均已有实现；接管支持非零 COM/完整惯量、有限值重力覆盖及多 collider attachment 的逐叶策略和来源映射，Fixed/Spherical 马达与 enabled limits 已在最大坐标侧落地；存活关节仍原子拒绝的只剩 reduced 独有的 `damping`/`armature`；GPU 多链、完整场景和目标性能验收未完成 |
 | M15 | 布料拓扑撕裂：顶点分裂 + 裂纹前沿 + 穿刺 + 各向异性织物 + 渲染网格缝合 + GPU 拓扑变更 | 旗帜被弹片撕开真实裂口、刀划布、撕裂口参与自碰撞 | 🟡 版本化 topology payload、core 原子 consumer、ECS 生命周期/重试桥、render-app 原生 Mesh 转换及 Assets/SceneRegistry/draw queue 提交已有；GPU 拓扑重排以版本化表 + host twin + 单写者契约落地，CPU/GPU parity 逐字节无容差，重建后 host sync 计数恒 0；CCD/BVH 的生产 consumer 与完整场景验收未完成 |
 
@@ -506,6 +506,49 @@ contact 工作集只分配 1 个外层 buffer，逐 contact clone 为 0 次；40
 scratch 批路径为 1224 次，断言要求小于岛数的一半。该计数不含 Rayon worker TLS，
 不代表全帧零分配。位一致回归覆盖共享 static/运动 kinematic、交错槽位、重力覆盖、
 ragdoll、关节反力、睡眠及大岛边界，并比较单岛参考/批处理/4 worker 路径。
+
+### 22.2 M3 十点万刚体收敛（2026-12-28）
+
+这一轮把 M3 的"卡在 33 ms"推到"睡眠进预算、全醒 median 进预算、尾巴受限于机器"，
+并把结论写成可复查的测量而不只是更快的数字。判定口径：**同一二进制在同一机器上的
+配对差**才算证据；绝对毫秒数只作参考，因为本轮期间机器同时承载其他构建，p50 在同一
+二进制上摆动 18.9–30.3 ms、p99 摆动 39–215 ms。
+
+| 状态 | 指标 | 基线 | 现在 | 超 16.667 ms |
+|---|---|---|---|---|
+| 全睡（末帧 0 awake） | mean | 24.925 ms | 0.37 ms | 0/600 |
+| 全睡（末帧 0 awake） | P99 | 25.118 ms | 0.35–0.62 ms | 0/600 |
+| 全醒（10,000 awake） | median P50 | 40.727 ms | 16.76 ms | 仍有超帧 |
+| 全醒（10,000 awake） | P99 | 83.185 ms | 19.4–36.8 ms | 仍有超帧 |
+
+落地手段（每项都保持岛顺序、岛内约束顺序与动态体写回顺序不变，位一致回归覆盖）：
+分配自由的窄相位与 GJK 距离查询（`Simplex`/`Reduction` 原地归约，64 次查询 0 分配）、
+全静止早退（跳过整条接触流水线）、`GatherSource` 改为只读切片让 gather 进并行区、
+跨子步复用 `IslandSolvePool`、持久胖 AABB 宽相 + `PairDeltaCache`（**不是**增量重算，
+文档已如此标注）、扁平 `Vec<BroadPhasePair>` + `sort_unstable`/`dedup`、
+`SCRATCH_BATCH_TARGET_WORK=512`、以及把平面窄相位与约束构建按 `PLANE_CHUNK=1024` /
+manifold 切片并行（结果按 chunk 序拼接，故输出仍是串行 plane-major 升序）。
+
+并行切片自己的成绩单必须说清：配对中位数只快约 0.6 ms（p50 median 19.54→18.88，
+mean 21.17→20.07），落在噪声内但一致为正，且逐帧世界哈希与接触事件完全一致，因此保留；
+但真正的判定来自 `sample`：主线程 busy 从 49% 降到 24.6%（约 2.4 ms 工作迁出串行段），
+而帧时没跟着降 ⇒ 帧现在被**岛求解关键路径**加调度等待限制，而不是窄相位。
+`detect_contacts_into` 里主线程 137 个采样是等平面 pass、44 个才是计算，`generate_pairs`
+只占约 29。
+
+因此本 milestone 的未完成项被重述为：全醒 P95/P99 的改善属于岛求解关键路径与并行调度，
+不属于再加窄相位线程；`pkg/prism_physics_core/src/lib.rs:29` 是 `#![forbid(unsafe_code)]`，
+就地求解需要复制最热数学或做 chunked 重构。在 8 核、debug-profile、零 `unsafe` 条件下把
+10k 全醒压进 16.667 ms 的稳定帧，目前没有证据支持；已测到的最好 median 是 16.76 ms。
+
+```sh
+PRISM_BENCH_SCENE=field PRISM_BENCH_MODE=awake PRISM_BENCH_WARMUP=300 PRISM_BENCH_SAMPLES=600 \
+PRISM_BENCH_PARALLEL_PLANES=1 PRISM_BENCH_PARALLEL_BUILD=1 \
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo bench --offline -j 1 -p prism_physics_core --bench scale_10k --features parallel
+```
+
+`parallel_plane_detection` / `parallel_contact_build` 只在 `parallel` feature 下有效：
+没有该 feature 时构建里根本没有线程池，这两个开关是**惰性**的（设置了也不会被静默当成已生效）。
 
 ### 22.x 世界级软体所有权与固定 substep 接线
 
@@ -1087,6 +1130,37 @@ ECS `EcsRagdoll` 以稳定 part ID 映射到调用方已有的 `RigidBody` 实�
 - 阶段一：swing 椭圆锥限 + twist 限（硬墙）+ 关节摩擦。验收：人形布偶倒地姿态自然、关节不过度扭转/穿模。
 - 阶段二：SoftLimit（软墙）+ JointDrive（位姿伺服）。验收：命中反应吸冲击不弹飞、半布偶可维持站姿。
 - 阶段三：RagdollBuilder humanoid 预设 + Aggregate 自碰撞屏蔽 + 质量比告警 + GPU 孪生。验收：100 具布偶群 60fps、确定性哈希一致。
+
+#### 26.13.1 已测验收证据（2026-12-28）
+
+下表每个数字都是相应测试每次运行会打印的值（不是估算），门槛一律比实测更松，因此真实
+回归会变红、OS 噪声不会。
+
+| 项目 | 实测 | 门槛 | 钉住它的测试 |
+|---|---|---|---|
+| 人形落地收敛（dt 1/120、4 substeps、10 s） | 末速 0.0081 m/s，地面穿透 1.9342e-3 m | `< 0.05 m/s`、`< 3.0e-3 m` | `joint::ragdoll::scene::tests::a_dropped_humanoid_settles_on_the_ground` |
+| 折臂不弹飞（肘 12 rad/s + 腕 −3 m/s，900 步） | 峰值 5.0009046 m/s，末态 0.0056459876 m/s，穿透 0.0014375746 m，自接触 manifold 0 | 峰值 `< 8.0 m/s`、末态 `< 0.15 m/s` | `folding_a_limb_does_not_explode` |
+| 越界重叠恢复（合约外 teleport） | 峰值 52.62 m/s → 收回 0.0049441773 m/s 且全程有限 | 峰值 `< 100 m/s`、有限 | `a_forced_deep_overlap_is_absorbed_not_launched` |
+| 质量比 | 10/50/100 均有限且末速 0；最大稳定比 200 | 有限、可打印 | `tests/ragdoll_m13.rs::a_two_bone_chain_survives_a_two_hundred_to_one_mass_ratio` |
+| 极端冲量 | `1e4 N·s` 打到 `HandLeft` → 峰值 7512.4653 m/s、末速 24.36052 m/s、穿透 0；NaN/∞ 冲量被拒 | 每步 `is_finite`，900 步 | `extreme_impulses_stay_finite_and_are_rejected_above_range` |
+| 确定性 | 两次相同运行哈希 `4439864895600184758` | 相等 | `the_world_hash_is_deterministic_across_identical_runs` |
+| 快照往返 | 捕获 `5206854011055241548`，续跑 `4777685346964164492` == 恢复后 | 相等 | `a_populated_ragdoll_survives_a_snapshot_round_trip` |
+| 位姿伺服 | 保持偏差 0.309039 rad、静息 0.3002 rad/s、释放 0.348053 rad | 释放偏差 > 保持偏差 | `the_posture_servo_holds_a_pose_and_never_fights_the_ragdoll` |
+| 群体（dt 1/120、2 substeps） | 6 具 median 6.85–7.32 ms / p99 9.6–33.1 ms；8 具 12.03 / 18.17 ms；32 具 126–132 / 257–474 ms | 6 具 median 进 60fps | `tests/ragdoll_crowd.rs::the_crowd_rung_is_measured_and_32_rigs_are_bounded` |
+| 资产拒绝 | 16 类 `RagdollAssetError` 每次拒绝后世界哈希不变 | 哈希不变 | `tests/ragdoll_m13.rs::every_asset_refusal_is_typed_and_leaves_the_world_untouched` |
+
+两条**明确写入限制**而不是缺陷掩盖：
+
+1. **姿态刚性受频率限制**。`PostureServo` 每帧注入 ≤ `effort·dt`，实测 3 Hz 最差局部误差
+   0.309 rad（手部下垂最明显）；把频率抬到 6/9 Hz 反而更差（6 Hz 1.0335 rad + 49.4 rad/s
+   残余、9 Hz 1.4221 rad），因为高增益过驱轻质远端并自激。要更硬，应提高该关节 effort
+   预算或子步数，而不是提频率。该结论写在 `posture.rs` 模块文档里。
+2. **群体成本 ~4×/倍**。当前自碰撞是朴素全对管线，故成本随刚体对数增长；墙钟证据只到
+   6 具稳定 60fps。100 具 60fps 需要 GPU 群体布偶或宽相剪枝，两者都未验收。
+
+`RagdollScene::spawn` 会**严格**按调用方给的 `root` 反射/落位，不做地面抬升：把 root 给到
+`-1.15` 会让布偶生成在地面里，随后被穿透恢复以 1.269 m/s 弹起（这正是早期"永不收敛"的
+真因）。需要合法落地请用 `spawn_standing`。
 
 ---
 
