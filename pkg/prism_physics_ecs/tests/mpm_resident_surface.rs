@@ -673,10 +673,11 @@ fn edit_in_observer(world: &mut World, entity: Entity, edit: InPlaceEdit) {
         InPlaceEdit::CpuBackend => authored.backend = MpmBackendPolicy::Cpu,
         InPlaceEdit::InvalidStepBudget => authored.max_steps_per_advance = 0,
         InPlaceEdit::SurfaceConfig => authored.surface.as_mut().unwrap().iso = 0.2,
-        InPlaceEdit::NoChange => {
-            let budget = authored.max_steps_per_advance;
-            authored.max_steps_per_advance = budget;
-        }
+        // Mark the component changed without touching its value: the fixture
+        // needs a dirty-but-identical binding. Writing the field back to itself
+        // said this, but `clippy::almost_swapped` (denied) read it as a botched
+        // swap and refused the build.
+        InPlaceEdit::NoChange => authored.set_changed(),
     }
 }
 
