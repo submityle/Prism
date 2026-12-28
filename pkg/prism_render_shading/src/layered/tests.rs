@@ -7,6 +7,7 @@ use crate::{evaluate_principled_direct_channels, ShadingQuality};
 use prism_render_material::{
     directional_codegen::DirectionalOpticalTerminal,
     directional_parameters::DirectionalParameterLayout, OpticalGraph, OpticalGraphBuilder,
+    ThinFilm,
 };
 
 struct Provider {
@@ -1439,5 +1440,239 @@ fn rough_stack_response_is_reciprocal_across_view_and_light() {
     for channel in 0..3 {
         assert!(grazing.direct[channel].is_finite() && grazing.direct[channel] >= 0.0);
         assert!(grazing.transmission[channel].is_finite() && grazing.transmission[channel] >= 0.0);
+    }
+}
+
+fn film(ior: f32, thickness_nm: f32) -> ThinFilm {
+    ThinFilm::new(ior, thickness_nm).unwrap()
+}
+
+fn film_layer(
+    absorption: [f32; 3],
+    thickness: f32,
+    incident_ior: f32,
+    transmitted_ior: f32,
+    film: ThinFilm,
+) -> CompiledLayeredResponse {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let top = b.surface_with_content_hash(schema, 1).unwrap();
+    let bottom = b.surface_with_content_hash(schema, 2).unwrap();
+    let interface = b.film_interface(incident_ior, transmitted_ior, film).unwrap();
+    let medium = b.medium(absorption, thickness).unwrap();
+    let root = b.layer(top, bottom, interface, medium).unwrap();
+    CompiledLayeredResponse::compile(b.finish(root, Default::default()).unwrap()).unwrap()
+}
+
+fn filmed_rough_stack(interfaces: &[(f32, f32, f32, ThinFilm)]) -> CompiledLayeredResponse {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let top = b.surface_with_content_hash(schema, 1).unwrap();
+    let leaf = b.surface_with_content_hash(schema, 2).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let mut node = leaf;
+    for &(eta_a, eta_b, roughness, film) in interfaces {
+        let interface = b
+            .rough_film_interface(eta_a, eta_b, roughness, film)
+            .unwrap();
+        node = b.layer(top, node, interface, medium).unwrap();
+    }
+    CompiledLayeredResponse::compile(b.finish(node, Default::default()).unwrap()).unwrap()
+}
+
+#[test]
+fn smooth_film_replaces_the_entry_transmission_with_its_airy_transmittance() {
+    /// Independent f64 Airy transmittance of a lossless film, per channel.
+    fn airy_transmittance(
+        eta_a: f64,
+        eta_b: f64,
+        n_f: f64,
+        thickness_nm: f64,
+        cosine: f64,
+        lambda: f64,
+    ) -> f64 {
+        let c0 = cosine.min(1.0);
+        let sin0 = (1.0f64 - c0 * c0).max(0.0).sqrt();
+        let sin1 = eta_a * sin0 / n_f;
+        let sin2 = eta_a * sin0 / eta_b;
+        if sin1 >= 1.0 || sin2 >= 1.0 {
+            return 0.0;
+        }
+        let c1 = (1.0 - sin1 * sin1).max(0.0).sqrt();
+        let c2 = (1.0 - sin2 * sin2).max(0.0).sqrt();
+        let interference = (4.0 * core::f64::consts::PI * n_f * thickness_nm * c1 / lambda).cos();
+        let reflectance = |a: f64, f: f64, b: f64| -> f64 {
+            let r01 = (a - f) / (a + f);
+            let r12 = (f - b) / (f + b);
+            (r01 * r01 + r12 * r12 + 2.0 * r01 * r12 * interference)
+                / (1.0 + r01 * r01 * r12 * r12 + 2.0 * r01 * r12 * interference)
+        };
+        let r = 0.5 * (reflectance(eta_a * c0, n_f * c1, eta_b * c2)
+            + reflectance(c0 / eta_a, c1 / n_f, c2 / eta_b));
+        (1.0 - r.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    }
+    // The substrate-side multiple-scattering series keeps the bare Fresnel of
+    // the inner surface (documented approximation); the exterior entry
+    // transmission is the film transmittance.
+    fn internal_return(eta: f32) -> [f64; 3] {
+        let mut integral = [0.0f64; 3];
+        let steps = 4096usize;
+        for i in 0..steps {
+            let c = (i as f64 + 0.5) / steps as f64;
+            let reflectance =
+                1.0 - f64::from(interface_beam(c as f32, 1.0 / eta, [0.0; 3], 0.0)[0]);
+            for channel in 0..3 {
+                integral[channel] += reflectance * 2.0 * c / steps as f64;
+            }
+        }
+        integral
+    }
+    let rho = 0.6f32;
+    let eta = 1.5f32;
+    let film = film(1.35, 120.0);
+    let program = film_layer([0.0; 3], 0.0, 1.0, eta, film);
+    let bare = layer([0.0; 3], 0.0, eta);
+    let p = provider(
+        clear(),
+        terminal(
+            SurfaceSample {
+                base_color: [rho; 3],
+                base_weight: 1.0,
+                specular_weight: 0.0,
+                ..Default::default()
+            },
+            [0.0; 3],
+        ),
+    );
+    let e = internal_return(eta);
+    let output = eval(&program, &p, &context(), light());
+    let bare_output = eval(&bare, &p, &context(), light());
+    let mut differs = false;
+    for channel in 0..3 {
+        let t = airy_transmittance(
+            1.0,
+            f64::from(eta),
+            f64::from(film.ior()),
+            f64::from(film.thickness_nm()),
+            1.0,
+            [650.0, 550.0, 450.0][channel],
+        );
+        let expected = (t * t * f64::from(rho) / (f64::from(eta) * f64::from(eta))
+            / core::f64::consts::PI)
+            / (1.0 - f64::from(rho) * e[channel]);
+        let actual = f64::from(output.direct[channel]);
+        let rel = (actual - expected).abs() / expected.max(1.0e-8);
+        assert!(
+            rel <= 5.0e-3,
+            "filmed slab channel {channel}: actual {actual} expected {expected} (rel {rel})"
+        );
+        let bare_expected = {
+            let b = f64::from(interface_beam(1.0, eta, [0.0; 3], 0.0)[0]);
+            (b * b * f64::from(rho) / (f64::from(eta) * f64::from(eta))
+                / core::f64::consts::PI)
+                / (1.0 - f64::from(rho) * e[channel])
+        };
+        assert!(f64::from(bare_output.direct[channel]) > 0.0);
+        if (actual - bare_expected).abs() > 1.0e-3 * bare_expected {
+            differs = true;
+        }
+    }
+    assert!(
+        differs,
+        "the film must change the transported radiance, not just the topology"
+    );
+}
+
+#[test]
+fn zero_thickness_film_matches_the_bare_interface() {
+    let program = film_layer([0.0; 3], 0.0, 1.0, 1.5, film(1.35, 0.0));
+    let bare = layer([0.0; 3], 0.0, 1.5);
+    let p = provider(
+        clear(),
+        terminal(
+            SurfaceSample {
+                base_color: [0.5, 0.4, 0.3],
+                base_weight: 1.0,
+                specular_weight: 0.2,
+                perceptual_roughness: 0.4,
+                ..Default::default()
+            },
+            [0.0; 3],
+        ),
+    );
+    for theta in [0.0f32, 35.0, 65.0, 85.0] {
+        let direction = ray(theta, 0.0);
+        let mut ctx = context();
+        ctx.frame.view = direction;
+        for light_theta in [0.0f32, 40.0] {
+            let output = eval(&program, &p, &ctx, lit(ray(light_theta, 0.0)));
+            let bare_output = eval(&bare, &p, &ctx, lit(ray(light_theta, 0.0)));
+            near(output.direct, bare_output.direct);
+            near(output.transmission, bare_output.transmission);
+            near(output.reflection, bare_output.reflection);
+            near(output.indirect_diffuse, bare_output.indirect_diffuse);
+        }
+    }
+}
+
+#[test]
+fn filmed_rough_interface_stays_bounded_and_reciprocal() {
+    let stacks = [
+        filmed_rough_stack(&[(1.0, 1.5, 0.4, film(1.4, 200.0))]),
+        filmed_rough_stack(&[(1.0, 1.0, 0.5, film(1.33, 100.0))]),
+        filmed_rough_stack(&[
+            (1.0, 1.5, 0.3, film(1.4, 90.0)),
+            (1.0, 2.0, 0.6, film(1.7, 260.0)),
+        ]),
+    ];
+    let p = provider(
+        clear(),
+        terminal(
+            SurfaceSample {
+                base_color: [0.5, 0.6, 0.7],
+                base_weight: 1.0,
+                specular_weight: 0.0,
+                ..Default::default()
+            },
+            [0.0; 3],
+        ),
+    );
+    for program in &stacks {
+        let integral = furnace_integral(program, &p);
+        for channel in 0..3 {
+            assert!(
+                integral[channel].is_finite()
+                    && integral[channel] >= 0.0
+                    && integral[channel] <= 1.0 + 2.0e-2,
+                "filmed rough furnace {integral:?} escaped [0, 1]"
+            );
+        }
+        for (viewport, lightport) in [
+            (ray(15.0, 0.0), ray(50.0, 0.0)),
+            (ray(40.0, 45.0), ray(70.0, 200.0)),
+        ] {
+            let mut ctx_view = context();
+            ctx_view.frame.view = viewport;
+            let mut ctx_light = context();
+            ctx_light.frame.view = lightport;
+            let forward = eval(program, &p, &ctx_view, lit(lightport));
+            let reverse = eval(program, &p, &ctx_light, lit(viewport));
+            for channel in 0..3 {
+                let a = f64::from(forward.direct[channel]) / f64::from(lightport[2]);
+                let b = f64::from(reverse.direct[channel]) / f64::from(viewport[2]);
+                assert!(a.is_finite() && b.is_finite());
+                let rel = (a - b).abs() / a.abs().max(b.abs()).max(1.0e-5);
+                assert!(
+                    rel <= 5.0e-3,
+                    "filmed stack not reciprocal at view {viewport:?} light {lightport:?} channel {channel}: {a} vs {b}"
+                );
+            }
+        }
+    }
+    // Grazing stability for the filmed stack.
+    let grazing = eval(&stacks[0], &p, &context(), lit(ray(89.9, 0.0)));
+    for channel in 0..3 {
+        assert!(grazing.direct[channel].is_finite() && grazing.direct[channel] >= 0.0);
+        assert!(grazing.transmission[channel].is_finite());
     }
 }

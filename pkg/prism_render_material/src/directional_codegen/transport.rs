@@ -1,19 +1,24 @@
-//! Directional transport emission. Linear layer stacks with rough interfaces
-//! are emitted as runtime GGX loops; other graphs retain the bounded static
-//! expansion fallback. Sampling remains once per source terminal.
+//! Directional transport emission.
+//!
+//! Every `Layer` node is emitted as a runtime loop over the GGX lobe branches
+//! of its interface, so one WGSL body is emitted per layer occurrence instead
+//! of one body per expanded `(source, scope)` pair. Nesting mirrors the optical
+//! graph: a layer's bottom subtree is emitted inside that layer's branch loop
+//! and accumulated across branches, exactly like the CPU evaluator walks the
+//! expanded scopes of the transport plan. Generated size therefore grows with
+//! the number of nested layer occurrences and shared subtrees, never with the
+//! product of the rough branch counts. Runtime cost is the CPU's expanded scope
+//! count, which the plan still exposes (`scopes`, `nodes`, and
+//! `LayeredTransportCost`) for budgeting.
 use super::*;
 use std::collections::BTreeSet;
-use crate::directional_transport::{
-    linear_layer_stack, DirectionalTransportPlan, LinearLayerStack, TransportOp,
-};
+use crate::directional_transport::DirectionalTransportPlan;
 
 /// One optical layer resolved for the generated per-layer optics loop.
 struct OpticsLayer {
     top: usize,
     interface: usize,
     medium: usize,
-    /// Node whose lobe descriptor (specular/roughness) describes this layer.
-    bottom: usize,
     rough_capable: bool,
 }
 
@@ -24,15 +29,7 @@ pub(super) fn emit_transport(
     plan: &DirectionalTransportPlan,
 ) -> Result<(), OpticalCodegenError> {
     let start = out.len();
-    let result = if let Some(stack) = linear_layer_stack(program) {
-        if stack.layers.iter().any(|layer| program.is_rough_capable(layer.interface)) {
-            emit_linear_transport(out, program, indices, plan, &stack)
-        } else {
-            emit_static_transport(out, program, indices, plan)
-        }
-    } else {
-        emit_static_transport(out, program, indices, plan)
-    };
+    let result = emit_dag_transport(out, program, indices, plan);
     result?;
     // WGSL does not require whitespace around operators or punctuation; only
     // adjacent identifier/number tokens need a separator. Keep the space
@@ -40,8 +37,16 @@ pub(super) fn emit_transport(
     // kilobyte per rough layer from the bound source budget without changing
     // any emitted expression.
     let tail = out.split_off(start);
-    let mut compact = String::with_capacity(tail.len());
-    let bytes = tail.as_bytes();
+    out.push_str(&compact_wgsl(&tail));
+    Ok(())
+}
+
+/// Removes whitespace that WGSL does not require: only adjacent identifier or
+/// number tokens need a separator, so spaces around operators and punctuation
+/// are dropped while newlines are kept so diagnostics stay line accurate.
+pub(super) fn compact_wgsl(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut compact = String::with_capacity(source.len());
     for (index, &byte) in bytes.iter().enumerate() {
         if byte == b' ' {
             let prev = index.checked_sub(1).and_then(|i| bytes.get(i)).copied();
@@ -56,8 +61,7 @@ pub(super) fn emit_transport(
             compact.push(byte as char);
         }
     }
-    out.push_str(&compact);
-    Ok(())
+    compact
 }
 
 /// Interface nodes whose outer side faces the declared exterior medium.
@@ -228,14 +232,59 @@ fn lobe_return_wgsl(tag: &str, base: &str, cosine: &str, rough: &str) -> String 
     format!("let {tag}=prism_layer_lobe_return(&layer_lobe_tab,{base},{cosine},{rough});\n")
 }
 
-fn emit_static_transport(
+/// Resolved layer facts for the data-driven emitter.
+#[derive(Clone)]
+struct LayerInfo {
+    /// Program index of the `Layer` node. It owns the hoisted tangent frame.
+    node: usize,
+    top: usize,
+    interface: usize,
+    medium: usize,
+    /// Program index of the bottom subtree root; owns the lobe descriptor.
+    bottom: usize,
+    rough_capable: bool,
+    /// Runtime GGX lobe branches of the interface: the full CPU lobe count for
+    /// every rough-capable interface, one for a smooth interface.
+    branches: usize,
+}
+
+/// View-side value of one `(source, scope)` transport node: emission and the
+/// outgoing beam attenuated by every crossed interface of the path.
+#[derive(Clone)]
+struct ViewValue {
+    emission: String,
+    outgoing: String,
+}
+
+/// Light-side value of one `(source, scope)` transport node.
+#[derive(Clone)]
+struct LightValue {
+    direct: String,
+    transmission: String,
+    beam: String,
+}
+
+/// Emits the transport as a data-driven program.
+///
+/// A `Layer` node becomes one runtime loop over the `interface_lobes` branches
+/// of its interface, so all branches of a layer share one WGSL body. The
+/// bottom subtree is emitted inside that loop and accumulated afterwards,
+/// which is exactly the CPU evaluator's walk over the expanded scopes. Per
+/// `(source, scope)` values are memoized so a shared DAG child is emitted once
+/// per scope.
+///
+/// Cost model: generated size is linear in the number of layer occurrences
+/// times their nested subtrees; runtime work is the plan's expanded scope and
+/// node count (still reported through `DirectionalTransportPlan` and
+/// `LayeredTransportCost`).
+fn emit_dag_transport(
     out: &mut String,
     program: &OpticalProgram,
     indices: &BTreeMap<OpticalNodeId, usize>,
     plan: &DirectionalTransportPlan,
 ) -> Result<(), OpticalCodegenError> {
     let mut layers = Vec::new();
-    let mut layer_slots = BTreeMap::new();
+    let mut layer_of = BTreeMap::new();
     for node in program.nodes() {
         if let OpticalOp::Layer {
             top,
@@ -245,22 +294,52 @@ fn emit_static_transport(
         } = node.op
         {
             let i = indices[&node.id];
-            layer_slots.insert(i, layers.len());
-            layers.push(OpticsLayer {
+            let rough_capable = program.is_rough_capable(interface);
+            // Every rough-capable interface runs the full CPU lobe quadrature at
+            // runtime. The transport plan's `interface_lobes` stays the CPU
+            // branch budget (it still bounds the expanded `scopes`/`nodes` that
+            // the cost report charges), but codegen never reduces the GPU lobe
+            // count: one runtime loop body costs the same source for 1, 2, 4 or
+            // 8 lobes. A smooth interface is crossed once.
+            let branches = if rough_capable {
+                crate::rough_transport::ROUGH_LOBE_COUNT
+            } else {
+                1
+            };
+            layer_of.insert(i, layers.len());
+            layers.push(LayerInfo {
+                node: i,
                 top: indices[&top],
                 interface: indices[&interface],
                 medium: indices[&medium],
                 bottom: indices[&bottom],
-                rough_capable: program.is_rough_capable(interface),
+                rough_capable,
+                branches,
             });
         }
     }
     let any_rough = layers.iter().any(|layer| layer.rough_capable);
     if any_rough {
+        // The lobe sample coordinates depend only on the fixed count, so bake
+        // the exact `ggx_lobe_sampling` values and index them at runtime.
         emit_lobe_sample_arrays(out);
     }
+    let layer_slots: BTreeMap<usize, usize> = layers
+        .iter()
+        .enumerate()
+        .map(|(slot, layer)| (layer.node, slot))
+        .collect();
     if !layers.is_empty() {
-        emit_optics_block(out, &layers, any_rough);
+        let optics: Vec<OpticsLayer> = layers
+            .iter()
+            .map(|layer| OpticsLayer {
+                top: layer.top,
+                interface: layer.interface,
+                medium: layer.medium,
+                rough_capable: layer.rough_capable,
+            })
+            .collect();
+        emit_optics_block(out, &optics, any_rough);
         emit_static_descriptors(out, program, indices)?;
         let roughness: Vec<String> = layers
             .iter()
@@ -269,204 +348,455 @@ fn emit_static_transport(
         emit_lobe_table(out, layers.len(), &roughness);
     }
     emit_static_albedo(out, program, indices, &layer_slots)?;
-    out.push_str("let layer_sv0=layer_view; let layer_sopen0=true;\n");
-    // Hoist the per-layer tangent frame and GGX alpha out of every expanded
-    // branch scope. Every branch of one layer shares the same macro normal and
-    // runtime roughness read, so this shrinks WGSL and repeated arithmetic.
-    let mut prelude_layers = BTreeSet::new();
-    for scope in plan.scopes.iter().skip(1) {
-        if scope.branch_count > 1 {
-            prelude_layers.insert(scope.layer.unwrap());
-        }
-    }
-    for layer_index in prelude_layers {
-        let OpticalOp::Layer {
-            top,
-            interface,
-            ..
-        } = program.nodes()[layer_index].op
-        else {
-            unreachable!()
-        };
-        let (n, j) = (indices[&top], indices[&interface]);
+    // Every branch of one layer shares the macro normal and the runtime
+    // roughness read, so the tangent frame and GGX alpha are hoisted out of
+    // the branch loop.
+    for layer in layers.iter().filter(|layer| layer.branches > 1) {
+        let (n, j, node) = (layer.top, layer.interface, layer.node);
         out.push_str(&format!(
-            "let layer_mt{layer_index}=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_n{n}.z)>=0.999),layer_n{n})); let layer_mb{layer_index}=cross(layer_n{n},layer_mt{layer_index}); let layer_ma{layer_index}=max(clamp(layer_rough{j},0.0,1.0)*clamp(layer_rough{j},0.0,1.0),1.0e-4); let layer_md{layer_index}=layer_ma{layer_index}*layer_ma{layer_index}-1.0;\n"
+            "let layer_mt{node}=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_n{n}.z)>=0.999),layer_n{n})); let layer_mb{node}=cross(layer_n{n},layer_mt{node}); let layer_ma{node}=max(clamp(layer_rough{j},0.0,1.0)*clamp(layer_rough{j},0.0,1.0),1.0e-4); let layer_md{node}=layer_ma{node}*layer_ma{node}-1.0;\n"
         ));
     }
-    for (s, scope) in plan.scopes.iter().enumerate().skip(1) {
-        let p = scope.parent;
-        let OpticalOp::Layer {
-            top,
-            interface,
-            medium,
-            ..
-        } = program.nodes()[scope.layer.unwrap()].op
-        else {
-            unreachable!()
-        };
-        let (n, j, m) = (indices[&top], indices[&interface], indices[&medium]);
-        // A rough-capable interface can be allocated a single macro-normal
-        // lobe by the static DAG fallback. Its branch weight still uses the
-        // runtime roughness for Smith geometry, matching the CPU evaluator;
-        // smooth interfaces have no `layer_rough` input and use zero.
-        let roughness = if program.is_rough_capable(interface) {
-            format!("layer_rough{j}")
+    let root_source = indices[&program.root()];
+    out.push_str("let layer_sv0=layer_view; let layer_sopen0=true;\n");
+    let mut emitter = DagEmitter {
+        program,
+        indices,
+        layers,
+        layer_of,
+        next_node: 1,
+        next_scope: 1,
+        root: plan.root,
+        view_memo: BTreeMap::new(),
+        light_memo: BTreeMap::new(),
+    };
+    emitter.emit_view(out, 0, root_source, Some(plan.root));
+    out.push_str("var layer_direct=vec3<f32>(0.0); var layer_transmission=vec3<f32>(0.0);\nfor(var layer_li=0u; layer_li<min(lighting.directional_count+lighting.punctual_count,2048u); layer_li+=1u) {\nlet layer_light=registered_light(lighting,layer_li); if(layer_light.valid == 0.0) {continue;}\nlet layer_lsl0=layer_light; let layer_lslopen0=true;\n");
+    // The light pass repeats the graph with light-side registers; scope and
+    // node ids restart so both passes agree on their suffixes.
+    emitter.next_node = 1;
+    emitter.next_scope = 1;
+    emitter.emit_light(out, 0, root_source, Some(plan.root));
+    Ok(())
+}
+
+/// Recursive, memoizing emitter over the optical graph.
+///
+/// Scope ids name the crossed-interface scopes of the transport plan: scope 0
+/// is the exterior scope and every layer occurrence allocates one child scope
+/// for its bottom subtree, mirroring `DirectionalTransportPlan::compile`. Node
+/// ids name one emitted value of a `(source, scope)` pair; the root pair is
+/// forced to the plan's root node index so the entry point can read it back.
+struct DagEmitter<'a> {
+    program: &'a OpticalProgram,
+    indices: &'a BTreeMap<OpticalNodeId, usize>,
+    layers: Vec<LayerInfo>,
+    layer_of: BTreeMap<usize, usize>,
+    next_node: usize,
+    next_scope: usize,
+    root: usize,
+    view_memo: BTreeMap<(usize, usize), ViewValue>,
+    light_memo: BTreeMap<(usize, usize), LightValue>,
+}
+
+impl<'a> DagEmitter<'a> {
+    fn node_id(&mut self) -> usize {
+        while self.next_node == self.root {
+            self.next_node += 1;
+        }
+        let id = self.next_node;
+        self.next_node += 1;
+        id
+    }
+
+    fn scope_id(&mut self) -> usize {
+        let id = self.next_scope;
+        self.next_scope += 1;
+        id
+    }
+
+    /// View-side parent scope direction. Scope 0 is the exterior view ray.
+    fn view_ray(&self, scope: usize) -> String {
+        format!("layer_sv{scope}")
+    }
+
+    fn view_open(&self, scope: usize) -> String {
+        format!("layer_sopen{scope}")
+    }
+
+    /// Light-side parent scope direction. Scope 0 is the registered light.
+    fn light_view(&self, scope: usize) -> String {
+        if scope == 0 {
+            "layer_sv0".to_string()
         } else {
-            "0.0".to_string()
-        };
-        if scope.branch_count <= 1 {
-            out.push_str(&format!("let layer_vm{s}=prism_layer_map_interface(layer_sv{p},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{s}.valid) {{return layer_invalid;}} let layer_sv{s}=layer_vm{s}.direction;\n"));
-            out.push_str(&format!("let layer_wv{s}=prism_layer_branch_weight(layer_sv{p},layer_n{n},layer_n{n},layer_vm{s},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_so{s}=layer_wv{s}.xyz; let layer_sopen{s}=layer_sopen{p} && layer_wv{s}.w>0.5;\n"));
-        } else {
-            let lobe = crate::rough_transport::ggx_lobe_sampling(scope.branch, scope.branch_count);
-            let layer_index = scope.layer.unwrap();
-            out.push_str(&format!(
-                "var layer_hn{s}=layer_n{n}; if(layer_rough{j}>0.0) {{ if(layer_rough{j}>1.0e-6) {{ let layer_ct{s}=sqrt({:?}/(1.0+layer_md{layer_index}*{:?})); let layer_st{s}=sqrt(max(0.0,1.0-layer_ct{s}*layer_ct{s})); let layer_l{s}=vec3<f32>(layer_st{s}*{:?},layer_st{s}*{:?},layer_ct{s}); layer_hn{s}=normalize(layer_mt{layer_index}*layer_l{s}.x+layer_mb{layer_index}*layer_l{s}.y+layer_n{n}*layer_l{s}.z); }} }} let layer_vm{s}=prism_layer_map_interface(layer_sv{p},layer_hn{s},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{s}.valid) {{return layer_invalid;}} let layer_sv{s}=layer_vm{s}.direction; let layer_bw{s}={:?};\n",
-                1.0 - lobe.u1,
-                lobe.u1,
-                lobe.cos_phi,
-                lobe.sin_phi,
-                scope.lobe_weight
-            ));
-            out.push_str(&format!("let layer_wv{s}=prism_layer_branch_weight(layer_sv{p},layer_n{n},layer_hn{s},layer_vm{s},layer_eta{j},layer_rough{j},layer_abs{m},layer_thickness{m},true); let layer_so{s}=layer_bw{s}*layer_wv{s}.xyz; let layer_sopen{s}=layer_sopen{p} && layer_wv{s}.w>0.5;\n"));
+            format!("layer_l_sv{scope}")
         }
     }
-    for (i, node) in plan.nodes.iter().enumerate() {
-        let n = node.source;
-        let s = node.scope;
-        match node.op {
-            TransportOp::Terminal => out.push_str(&format!("var layer_cf{i}=layer_f{n}; layer_cf{i}.view=layer_sv{s}; let layer_cp{i}=prism_layer_prepare(layer_s{n},layer_cf{i}); let layer_ce{i}=select(vec3<f32>(0.0),layer_s{n}.emissive,layer_sopen{s}); let layer_co{i}=layer_beam{n};\n")),
-            TransportOp::Mix {a,b} => {
-                let OpticalOp::Mix {weight,..}=program.nodes()[n].op else {unreachable!()};let w=indices[&weight];
-                out.push_str(&format!("let layer_ce{i}=mix(layer_ce{a},layer_ce{b},layer_w{w}); let layer_co{i}=mix(layer_co{a},layer_co{b},layer_w{w});\n"));
-            },
-            TransportOp::Coverage {input:a} => out.push_str(&format!("let layer_ce{i}=layer_ce{a}; let layer_co{i}=layer_co{a};\n")),
-            TransportOp::Layer {top:a,bottom:b,bottom_scope:s,previous} => {
-                match previous {
-                    None => out.push_str(&format!("let layer_cx{i}=layer_co{a}*layer_so{s}; let layer_ce{i}=layer_ce{a}+layer_cx{i}*layer_ce{b}; let layer_co{i}=layer_cx{i}*layer_co{b};\n")),
-                    Some(prev) => out.push_str(&format!("let layer_cx{i}=layer_co{a}*layer_so{s}; let layer_ce{i}=layer_ce{prev}+layer_cx{i}*layer_ce{b}; let layer_co{i}=layer_co{prev}+layer_cx{i}*layer_co{b};\n")),
+
+    fn light_view_open(&self, scope: usize) -> String {
+        if scope == 0 {
+            "layer_sopen0".to_string()
+        } else {
+            format!("layer_l_sopen{scope}")
+        }
+    }
+
+    fn light_ray(&self, scope: usize) -> String {
+        if scope == 0 {
+            "layer_lsl0".to_string()
+        } else {
+            format!("layer_l_sl{scope}")
+        }
+    }
+
+    fn light_ray_open(&self, scope: usize) -> String {
+        if scope == 0 {
+            "layer_lslopen0".to_string()
+        } else {
+            format!("layer_l_slopen{scope}")
+        }
+    }
+
+    /// Weight of one branch: the plan's `lobe_weight`, once per crossed
+    /// interface. View rays carry it (`layer_so`), light rays do not (`layer_si`).
+    fn branch_weight_name(&self, child: usize) -> String {
+        format!("layer_bw{child}")
+    }
+
+    fn emit_view(
+        &mut self,
+        out: &mut String,
+        scope: usize,
+        source: usize,
+        forced: Option<usize>,
+    ) -> ViewValue {
+        if forced.is_none() {
+            if let Some(value) = self.view_memo.get(&(source, scope)) {
+                return value.clone();
+            }
+        }
+        let id = forced.unwrap_or_else(|| self.node_id());
+        let op = &self.program.nodes()[source].op;
+        let value = match op {
+            OpticalOp::SurfaceClosure { .. } | OpticalOp::ParameterBlend { .. } => {
+                // The view pass only needs emission and the outgoing beam: the
+                // prepared BSDF is a light-side input, so the single `prepare`
+                // per terminal lives in the light pass (HEAD emitted it once
+                // per terminal as well, never twice).
+                out.push_str(&format!("let layer_ce{id}=select(vec3<f32>(0.0),layer_s{source}.emissive,{}); let layer_co{id}=layer_beam{source};\n", self.view_open(scope)));
+                ViewValue {
+                    emission: format!("layer_ce{id}"),
+                    outgoing: format!("layer_co{id}"),
                 }
-            },
-        }
-    }
-    out.push_str("var layer_direct=vec3<f32>(0.0); var layer_transmission=vec3<f32>(0.0);\nfor(var layer_li=0u; layer_li<min(lighting.directional_count+lighting.punctual_count,2048u); layer_li+=1u) {\nlet layer_light=registered_light(lighting,layer_li); if(layer_light.valid == 0.0) {continue;}\nlet layer_sl0=layer_light; let layer_slopen0=true;\n");
-    for (s, scope) in plan.scopes.iter().enumerate().skip(1) {
-        let p = scope.parent;
-        let OpticalOp::Layer {
-            top,
-            interface,
-            medium,
-            ..
-        } = program.nodes()[scope.layer.unwrap()].op
-        else {
-            unreachable!()
+            }
+            OpticalOp::Mix { a, b, weight } => {
+                let (a, b, w) = (self.indices[&a], self.indices[&b], self.indices[&weight]);
+                let left = self.emit_view(out, scope, a, None);
+                let right = self.emit_view(out, scope, b, None);
+                out.push_str(&format!(
+                    "let layer_ce{id}=mix({}, {}, layer_w{w}); let layer_co{id}=mix({}, {}, layer_w{w});\n",
+                    left.emission, right.emission, left.outgoing, right.outgoing
+                ));
+                ViewValue {
+                    emission: format!("layer_ce{id}"),
+                    outgoing: format!("layer_co{id}"),
+                }
+            }
+            OpticalOp::Coverage { surface, .. } => {
+                let input = self.indices[&surface];
+                let inner = self.emit_view(out, scope, input, None);
+                if forced.is_some() {
+                    out.push_str(&format!(
+                        "let layer_ce{id}={}; let layer_co{id}={};\n",
+                        inner.emission, inner.outgoing
+                    ));
+                    ViewValue {
+                        emission: format!("layer_ce{id}"),
+                        outgoing: format!("layer_co{id}"),
+                    }
+                } else {
+                    self.view_memo.insert((source, scope), inner.clone());
+                    return inner;
+                }
+            }
+            OpticalOp::Layer { top, bottom, .. } => {
+                let (top_source, bottom_source) = (self.indices[&top], self.indices[&bottom]);
+                let top_value = self.emit_view(out, scope, top_source, None);
+                let layer = self.layers[self.layer_of[&source]].clone();
+                let child = self.scope_id();
+                let branched = layer.branches > 1;
+                if branched {
+                    out.push_str(&format!(
+                        "let layer_bw{child}={:?};\nvar layer_ce{id}={};\nvar layer_co{id}=vec3<f32>(0.0);\nfor(var layer_b{child}=0u; layer_b{child}<{}u; layer_b{child}+=1u) {{\n",
+                        1.0f32 / layer.branches as f32,
+                        top_value.emission,
+                        layer.branches
+                    ));
+                }
+                self.emit_view_scope(out, scope, child, &layer);
+                let bottom_value = self.emit_view(out, child, bottom_source, None);
+                if branched {
+                    out.push_str(&format!(
+                        "let layer_cx{id}={}*layer_so{child};\nlayer_ce{id}=layer_ce{id}+layer_cx{id}*{};\nlayer_co{id}=layer_co{id}+layer_cx{id}*{};\n}}\n",
+                        top_value.outgoing, bottom_value.emission, bottom_value.outgoing
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "let layer_cx{id}={}*layer_so{child};\nlet layer_ce{id}={}+layer_cx{id}*{};\nlet layer_co{id}=layer_cx{id}*{};\n",
+                        top_value.outgoing,
+                        top_value.emission,
+                        bottom_value.emission,
+                        bottom_value.outgoing
+                    ));
+                }
+                ViewValue {
+                    emission: format!("layer_ce{id}"),
+                    outgoing: format!("layer_co{id}"),
+                }
+            }
+            _ => unreachable!("transport node is a surface, mix, coverage or layer"),
         };
-        let (n, j, m) = (indices[&top], indices[&interface], indices[&medium]);
-        let roughness = if program.is_rough_capable(interface) {
+        self.view_memo.insert((source, scope), value.clone());
+        value
+    }
+
+    /// Crosses one interface for the view ray: builds the branch normal (macro
+    /// normal for smooth interfaces, GGX-perturbed per branch otherwise), maps
+    /// the parent direction and applies the branch weight exactly once.
+    fn emit_view_scope(&mut self, out: &mut String, parent: usize, child: usize, layer: &LayerInfo) {
+        let (n, j, m) = (layer.top, layer.interface, layer.medium);
+        let parent_ray = self.view_ray(parent);
+        let parent_open = self.view_open(parent);
+        let roughness = if layer.rough_capable {
             format!("layer_rough{j}")
         } else {
             "0.0".to_string()
         };
-        if scope.branch_count <= 1 {
-            out.push_str(&format!("let layer_lm{s}=prism_layer_map_interface(layer_sl{p}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_lm{s}.valid) {{return layer_invalid;}} var layer_sl{s}=layer_sl{p}; layer_sl{s}.direction=layer_lm{s}.direction;\n"));
-            out.push_str(&format!("let layer_wl{s}=prism_layer_branch_weight(layer_sl{p}.direction,layer_n{n},layer_n{n},layer_lm{s},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false); let layer_si{s}=layer_wl{s}.xyz; let layer_slopen{s}=layer_slopen{p} && layer_wl{s}.w>0.5;\n"));
+        if layer.branches <= 1 {
+            out.push_str(&format!("let layer_vm{child}=prism_layer_map_interface({parent_ray},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
+            out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_n{n},layer_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_so{child}=layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n"));
         } else {
-            let lobe = crate::rough_transport::ggx_lobe_sampling(scope.branch, scope.branch_count);
-            let layer_index = scope.layer.unwrap();
-            out.push_str(&format!(
-                "var layer_hln{s}=layer_n{n}; if(layer_rough{j}>0.0) {{ if(layer_rough{j}>1.0e-6) {{ let layer_lct{s}=sqrt({:?}/(1.0+layer_md{layer_index}*{:?})); let layer_lst{s}=sqrt(max(0.0,1.0-layer_lct{s}*layer_lct{s})); let layer_ll{s}=vec3<f32>(layer_lst{s}*{:?},layer_lst{s}*{:?},layer_lct{s}); layer_hln{s}=normalize(layer_mt{layer_index}*layer_ll{s}.x+layer_mb{layer_index}*layer_ll{s}.y+layer_n{n}*layer_ll{s}.z); }} }} let layer_lm{s}=prism_layer_map_interface(layer_sl{p}.direction,layer_hln{s},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_lm{s}.valid) {{return layer_invalid;}} var layer_sl{s}=layer_sl{p}; layer_sl{s}.direction=layer_lm{s}.direction;\n",
-                1.0 - lobe.u1,
-                lobe.u1,
-                lobe.cos_phi,
-                lobe.sin_phi
-            ));
-            out.push_str(&format!("let layer_wl{s}=prism_layer_branch_weight(layer_sl{p}.direction,layer_n{n},layer_hln{s},layer_lm{s},layer_eta{j},layer_rough{j},layer_abs{m},layer_thickness{m},false); let layer_si{s}=layer_wl{s}.xyz; let layer_slopen{s}=layer_slopen{p} && layer_wl{s}.w>0.5;\n"));
+            let node = layer.node;
+            out.push_str(&format!("let layer_u1{child}=layer_lobe_u1[layer_b{child}]; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_rough{j}>1.0e-6) {{ let layer_theta{child}=sqrt((1.0-layer_u1{child})/(1.0+layer_md{node}*layer_u1{child})); let layer_stheta{child}=sqrt(max(0.0,1.0-layer_theta{child}*layer_theta{child})); let layer_loc{child}=vec3<f32>(layer_stheta{child}*layer_cphi{child},layer_stheta{child}*layer_sphi{child},layer_theta{child}); layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
+            out.push_str(&format!("let layer_vm{child}=prism_layer_map_interface({parent_ray},layer_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
+            out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},layer_rough{j},layer_abs{m},layer_thickness{m},true); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
     }
-    for (i, node) in plan.nodes.iter().enumerate() {
-        let n = node.source;
-        let s = node.scope;
-        match node.op {
-            TransportOp::Terminal => out.push_str(&format!("let layer_cr{i}=prism_layer_direct(layer_cp{i},layer_sl{s},layer_geometry_normal); let layer_cd{i}=select(vec3<f32>(0.0),layer_cr{i}.direct,layer_sopen{s} && layer_slopen{s}); let layer_ct{i}=select(vec3<f32>(0.0),layer_cr{i}.transmission,layer_sopen{s} && layer_slopen{s}); let layer_cb{i}=layer_beam{n};\n")),
-            TransportOp::Mix {a,b} => {
-                let OpticalOp::Mix {weight,..}=program.nodes()[n].op else {unreachable!()};let w=indices[&weight];
-                out.push_str(&format!("let layer_cd{i}=mix(layer_cd{a},layer_cd{b},layer_w{w}); let layer_ct{i}=mix(layer_ct{a},layer_ct{b},layer_w{w}); let layer_cb{i}=mix(layer_cb{a},layer_cb{b},layer_w{w});\n"));
-            },
-            TransportOp::Coverage {input:a} => out.push_str(&format!("let layer_cd{i}=layer_cd{a}; let layer_ct{i}=layer_ct{a}; let layer_cb{i}=layer_cb{a};\n")),
-            TransportOp::Layer {top:a,bottom:b,bottom_scope:s,previous} => {
-                let branched = plan.scopes[s].branch_count > 1;
-                let OpticalOp::Layer { top, interface, bottom: layer_bottom, .. } = program.nodes()[n].op else { unreachable!() };
-                let rough = program.is_rough_capable(interface);
-                let (n_top, j, b_node) = (indices[&top], indices[&interface], indices[&layer_bottom]);
-                let pscope = node.scope;
-                let slot = layer_slots[&n];
-                if rough {
+
+    fn emit_light(
+        &mut self,
+        out: &mut String,
+        scope: usize,
+        source: usize,
+        forced: Option<usize>,
+    ) -> LightValue {
+        if forced.is_none() {
+            if let Some(value) = self.light_memo.get(&(source, scope)) {
+                return value.clone();
+            }
+        }
+        let id = forced.unwrap_or_else(|| self.node_id());
+        let op = &self.program.nodes()[source].op;
+        let value = match op {
+            OpticalOp::SurfaceClosure { .. } | OpticalOp::ParameterBlend { .. } => {
+                let (view, view_open) = (self.light_view(scope), self.light_view_open(scope));
+                let (ray, ray_open) = (self.light_ray(scope), self.light_ray_open(scope));
+                // The one `prepare` per terminal lives here: the view pass only
+                // needs emission and the beam, so a parameter-only graph still
+                // prepares exactly once instead of once per pass.
+                out.push_str(&format!("var layer_cf{id}=layer_f{source}; layer_cf{id}.view={view};\nlet layer_cp{id}=prism_layer_prepare(layer_s{source},layer_cf{id});\nlet layer_cr{id}=prism_layer_direct(layer_cp{id},{ray},layer_geometry_normal);\nlet layer_cd{id}=select(vec3<f32>(0.0),layer_cr{id}.direct,{view_open} && {ray_open});\nlet layer_ct{id}=select(vec3<f32>(0.0),layer_cr{id}.transmission,{view_open} && {ray_open});\nlet layer_cb{id}=layer_beam{source};\n"));
+                LightValue {
+                    direct: format!("layer_cd{id}"),
+                    transmission: format!("layer_ct{id}"),
+                    beam: format!("layer_cb{id}"),
+                }
+            }
+            OpticalOp::Mix { a, b, weight } => {
+                let (a, b, w) = (self.indices[&a], self.indices[&b], self.indices[&weight]);
+                let left = self.emit_light(out, scope, a, None);
+                let right = self.emit_light(out, scope, b, None);
+                out.push_str(&format!(
+                    "let layer_cd{id}=mix({}, {}, layer_w{w}); let layer_ct{id}=mix({}, {}, layer_w{w}); let layer_cb{id}=mix({}, {}, layer_w{w});\n",
+                    left.direct, right.direct, left.transmission, right.transmission, left.beam, right.beam
+                ));
+                LightValue {
+                    direct: format!("layer_cd{id}"),
+                    transmission: format!("layer_ct{id}"),
+                    beam: format!("layer_cb{id}"),
+                }
+            }
+            OpticalOp::Coverage { surface, .. } => {
+                let input = self.indices[&surface];
+                let inner = self.emit_light(out, scope, input, None);
+                if forced.is_some() {
+                    out.push_str(&format!(
+                        "let layer_cd{id}={}; let layer_ct{id}={}; let layer_cb{id}={};\n",
+                        inner.direct, inner.transmission, inner.beam
+                    ));
+                    LightValue {
+                        direct: format!("layer_cd{id}"),
+                        transmission: format!("layer_ct{id}"),
+                        beam: format!("layer_cb{id}"),
+                    }
+                } else {
+                    self.light_memo.insert((source, scope), inner.clone());
+                    return inner;
+                }
+            }
+            OpticalOp::Layer { top, bottom, .. } => {
+                let (top_source, bottom_source) = (self.indices[&top], self.indices[&bottom]);
+                let top_value = self.emit_light(out, scope, top_source, None);
+                let slot = self.layer_of[&source];
+                let layer = self.layers[slot].clone();
+                let child = self.scope_id();
+                let branched = layer.branches > 1;
+                // The continuous reflection lobe is evaluated once per layer at
+                // the parent scope's frames: it is not per branch, and only the
+                // first branch carries it (weighted once, like the CPU pass).
+                if layer.rough_capable {
+                    let normal = format!("layer_n{}", layer.top);
+                    let parent_view = self.light_view(scope);
+                    let parent_ray = self.light_ray(scope);
+                    let open = format!(
+                        "{} && {}",
+                        self.light_view_open(scope),
+                        self.light_ray_open(scope)
+                    );
                     emit_layer_geometry(
                         out,
-                        i,
-                        j,
-                        &format!("layer_n{n_top}"),
-                        &format!("layer_sv{pscope}"),
-                        &format!("layer_sl{pscope}.direction"),
+                        id,
+                        layer.interface,
+                        &normal,
+                        &parent_view,
+                        &format!("{parent_ray}.direction"),
                     );
                     emit_reflection_lobe(
                         out,
-                        i,
-                        &format!("layer_n{n_top}"),
-                        &format!("layer_sv{pscope}"),
-                        &format!("layer_sl{pscope}"),
-                        j,
-                        &format!("layer_sopen{pscope} && layer_slopen{pscope}"),
+                        id,
+                        &normal,
+                        &parent_view,
+                        &parent_ray,
+                        layer.interface,
+                        &open,
                     );
                 }
-                let spec = format!("clamp(layer_ds{b_node},0.0,1.0)");
+                let top_beam = top_value.beam.clone();
+                if branched {
+                    // The branch accumulator starts empty: the top response is
+                    // added once per branch through `layer_l_cin`/`layer_l_rt`,
+                    // never as a seed (HEAD weighted the top exactly once).
+                    out.push_str(&format!(
+                        "let layer_bw{child}={:?};\nvar layer_cd{id}={};\nvar layer_ct{id}={};\nvar layer_cb{id}=vec3<f32>(0.0);\nfor(var layer_lb{child}=0u; layer_lb{child}<{}u; layer_lb{child}+=1u) {{\n",
+                        1.0f32 / layer.branches as f32,
+                        top_value.direct,
+                        top_value.transmission,
+                        layer.branches
+                    ));
+                }
+                self.emit_light_scope(out, scope, child, &layer);
+                let bottom_value = self.emit_light(out, child, bottom_source, None);
+                let (b_direct, b_transmission, b_beam) = (
+                    bottom_value.direct.clone(),
+                    bottom_value.transmission.clone(),
+                    bottom_value.beam.clone(),
+                );
+                let spec = format!("clamp(layer_ds{},0.0,1.0)", layer.bottom);
+                // Lobe returns, the effective return and the series gain are one
+                // value per crossed interface, so they are keyed by the child
+                // scope (the interface index), not by the transport node.
                 out.push_str(&lobe_return_wgsl(
-                    &format!("layer_vlb{i}"),
+                    &format!("layer_l_vlb{child}"),
                     &format!("{}u", slot * 16),
-                    &format!("dot(layer_sv{s},layer_n{n_top})"),
-                    &format!("layer_dr{b_node}"),
+                    &format!("dot({},layer_n{})", self.light_view(child), layer.top),
+                    &format!("layer_dr{}", layer.bottom),
                 ));
                 out.push_str(&lobe_return_wgsl(
-                    &format!("layer_llb{i}"),
+                    &format!("layer_l_llb{child}"),
                     &format!("{}u", slot * 16),
-                    &format!("dot(layer_sl{s}.direction,layer_n{n_top})"),
-                    &format!("layer_dr{b_node}"),
+                    &format!(
+                        "dot({}.direction,layer_n{})",
+                        self.light_ray(child),
+                        layer.top
+                    ),
+                    &format!("layer_dr{}", layer.bottom),
                 ));
-                let eff = format!("layer_ol_rf[{slot}]*(1.0-{spec})+min(layer_vlb{i},layer_llb{i})*{spec}");
-                out.push_str(&format!("let layer_lg{i}=vec3<f32>(1.0)/max(vec3<f32>(1.0)-clamp(layer_alb{b_node},vec3<f32>(0.0),vec3<f32>(1.0))*clamp({eff},vec3<f32>(0.0),vec3<f32>(0.999)),vec3<f32>(1.0e-3));\n"));
-                let crt = format!("layer_cin{i}*layer_cx{i}*layer_lg{i}");
-                let beam_branch = |prev: Option<usize>| -> String {
-                    let base = match prev {
-                        Some(prev) => format!("layer_cb{prev}+"),
-                        None => String::new(),
-                    };
-                    if branched {
-                        format!("{base}layer_bw{s}*layer_cin{i}*layer_cb{b}")
-                    } else {
-                        format!("{base}layer_cin{i}*layer_cb{b}")
+                out.push_str(&format!(
+                    "let layer_l_eff{child}=layer_ol_rf[{slot}]*(1.0-{spec})+min(layer_l_vlb{child},layer_l_llb{child})*{spec};\nlet layer_l_gain{child}=vec3<f32>(1.0)/max(vec3<f32>(1.0)-clamp(layer_alb{},vec3<f32>(0.0),vec3<f32>(1.0))*clamp(layer_l_eff{child},vec3<f32>(0.0),vec3<f32>(0.999)),vec3<f32>(1.0e-3));\n",
+                    layer.bottom
+                ));
+                let reflection = if layer.rough_capable {
+                    Some(format!(
+                        "layer_beam{}*layer_beam{}*layer_light.illuminance*(layer_rr{id}*layer_light.visibility)",
+                        layer.top, layer.top
+                    ))
+                } else {
+                    None
+                };
+                let cd_reflection = |branch_gate: Option<&str>| -> String {
+                    match (&reflection, branch_gate) {
+                        (Some(reflection), Some(gate)) => format!(
+                            "+select(vec3<f32>(0.0),{reflection},{gate}==0u)"
+                        ),
+                        (Some(reflection), None) => format!("+{reflection}"),
+                        (None, _) => String::new(),
                     }
                 };
-                let cd = match previous {
-                    Some(prev) => format!("layer_cd{prev}+{crt}*layer_cd{b}"),
-                    // A rough interface owns one continuous reflection lobe,
-                    // not one per branch: add it once (branch zero) so the
-                    // branch weight is applied exactly once through the
-                    // selected normal context.
-                    None if rough && plan.scopes[s].branch == 0 => format!(
-                        "layer_cd{a}+{crt}*layer_cd{b}+layer_beam{n_top}*layer_beam{n_top}*layer_sl{pscope}.illuminance*(layer_rr{i}*layer_sl{pscope}.visibility)"
-                    ),
-                    None => format!("layer_cd{a}+{crt}*layer_cd{b}"),
-                };
-                let ct = match previous {
-                    Some(prev) => format!("layer_ct{prev}+{crt}*layer_ct{b}"),
-                    None => format!("layer_ct{a}+{crt}*layer_ct{b}"),
-                };
-                let cb = beam_branch(previous);
-                out.push_str(&format!("let layer_cin{i}=layer_cb{a}*layer_si{s}; let layer_cd{i}={cd}; let layer_ct{i}={ct}; let layer_cb{i}={cb};\n"));
-            },
+                if branched {
+                    let gate = format!("layer_lb{child}");
+                    out.push_str(&format!(
+                        "let layer_l_cin{id}={top_beam}*layer_l_si{child};\nlet layer_l_cx{id}={top_beam}*layer_l_so{child};\nlet layer_l_rt{id}=layer_l_cin{id}*layer_l_cx{id}*layer_l_gain{child};\nlayer_cd{id}=layer_cd{id}+layer_l_rt{id}*{b_direct}{};\nlayer_ct{id}=layer_ct{id}+layer_l_rt{id}*{b_transmission};\nlayer_cb{id}=layer_cb{id}+{}*layer_l_cin{id}*{b_beam};\n}}\n",
+                        cd_reflection(Some(&gate)),
+                        self.branch_weight_name(child)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "let layer_l_cin{id}={top_beam}*layer_l_si{child};\nlet layer_l_cx{id}={top_beam}*layer_l_so{child};\nlet layer_l_rt{id}=layer_l_cin{id}*layer_l_cx{id}*layer_l_gain{child};\nlet layer_cd{id}={}+layer_l_rt{id}*{b_direct}{};\nlet layer_ct{id}={}+layer_l_rt{id}*{b_transmission};\nlet layer_cb{id}=layer_l_cin{id}*{b_beam};\n",
+                        top_value.direct,
+                        cd_reflection(None),
+                        top_value.transmission,
+                    ));
+                }
+                LightValue {
+                    direct: format!("layer_cd{id}"),
+                    transmission: format!("layer_ct{id}"),
+                    beam: format!("layer_cb{id}"),
+                }
+            }
+            _ => unreachable!("transport node is a surface, mix, coverage or layer"),
+        };
+        self.light_memo.insert((source, scope), value.clone());
+        value
+    }
+
+    /// Crosses one interface for the light ray. The view mapping is recomputed
+    /// because the view-pass registers live in another loop body; the light
+    /// branch weight only scales the internal round trip, never the exit beam.
+    fn emit_light_scope(&mut self, out: &mut String, parent: usize, child: usize, layer: &LayerInfo) {
+        let (n, j, m) = (layer.top, layer.interface, layer.medium);
+        let parent_view = self.light_view(parent);
+        let parent_view_open = self.light_view_open(parent);
+        let parent_ray = self.light_ray(parent);
+        let parent_ray_open = self.light_ray_open(parent);
+        let roughness = if layer.rough_capable {
+            format!("layer_rough{j}")
+        } else {
+            "0.0".to_string()
+        };
+        let view_weight_roughness = if layer.branches <= 1 {
+            roughness.clone()
+        } else {
+            format!("layer_rough{j}")
+        };
+        if layer.branches <= 1 {
+            out.push_str(&format!("let layer_l_vm{child}=prism_layer_map_interface({parent_view},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}=prism_layer_map_interface({parent_ray}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
+            out.push_str(&format!("let layer_l_wv{child}=prism_layer_branch_weight({parent_view},layer_n{n},layer_n{n},layer_l_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_l_wl{child}=prism_layer_branch_weight({parent_ray}.direction,layer_n{n},layer_n{n},layer_l_lm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false); let layer_l_so{child}=layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n"));
+        } else {
+            let node = layer.node;
+            out.push_str(&format!("let layer_l_u{child}=layer_lobe_u1[layer_lb{child}]; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_rough{j}>1.0e-6) {{ let layer_l_theta{child}=sqrt((1.0-layer_l_u{child})/(1.0+layer_md{node}*layer_l_u{child})); let layer_l_stheta{child}=sqrt(max(0.0,1.0-layer_l_theta{child}*layer_l_theta{child})); let layer_l_loc{child}=vec3<f32>(layer_l_stheta{child}*layer_l_c{child},layer_l_stheta{child}*layer_l_s{child},layer_l_theta{child}); let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
+            out.push_str(&format!("let layer_l_vm{child}=prism_layer_map_interface({parent_view},layer_l_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}=prism_layer_map_interface({parent_ray}.direction,layer_hln{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
+            out.push_str(&format!("let layer_l_wv{child}=prism_layer_branch_weight({parent_view},layer_n{n},layer_l_hn{child},layer_l_vm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},true); let layer_l_wl{child}=prism_layer_branch_weight({parent_ray}.direction,layer_n{n},layer_hln{child},layer_l_lm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},false); let layer_l_so{child}={}*layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
     }
-    Ok(())
 }
 
 /// Descriptors of the layer subtree: terminal specular (metallic) and
@@ -503,276 +833,9 @@ fn emit_static_descriptors(
     Ok(())
 }
 
-/// One resolved linear-stack layer used by the loop emitter.
-struct LoopLayer {
-    top: usize,
-    interface: usize,
-    medium: usize,
-    rough: bool,
-}
-
-fn loop_layers(
-    program: &OpticalProgram,
-    indices: &BTreeMap<OpticalNodeId, usize>,
-    stack: &LinearLayerStack,
-) -> Vec<LoopLayer> {
-    stack
-        .layers
-        .iter()
-        .map(|layer| LoopLayer {
-            top: indices[&layer.top],
-            interface: indices[&layer.interface],
-            medium: indices[&layer.medium],
-            rough: program.is_rough_capable(layer.interface),
-        })
-        .collect()
-}
-
-/// Emit a linear layer stack with runtime loops instead of expanding one WGSL
-/// scope per GGX path. The loop nesting is bounded by the stack depth at
-/// compile time, while the eight lobe samples are selected at runtime from
-/// compile-time sampling constants (so sampling matches CPU bit-for-bit).
-fn emit_linear_transport(
-    out: &mut String,
-    program: &OpticalProgram,
-    indices: &BTreeMap<OpticalNodeId, usize>,
-    plan: &DirectionalTransportPlan,
-    stack: &LinearLayerStack,
-) -> Result<(), OpticalCodegenError> {
-    let layers = loop_layers(program, indices, stack);
-    let substrate = indices[&stack.substrate];
-    let depth = layers.len();
-    let weight = 1.0f32 / crate::rough_transport::ROUGH_LOBE_COUNT as f32;
-
-    out.push_str("let layer_sv0=layer_view; let layer_sopen0=true;\n");
-    // The lobe sample coordinates depend only on the fixed count, so bake the
-    // exact `ggx_lobe_sampling` values into arrays and index by branch.
-    emit_lobe_sample_arrays(out);
-    // Per-layer tangent frame and GGX alpha, shared by every runtime branch.
-    for (l, layer) in layers.iter().enumerate() {
-        let k = l + 1;
-        if layer.rough {
-            let (n, j) = (layer.top, layer.interface);
-            out.push_str(&format!(
-                "let layer_mt{k}=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_n{n}.z)>=0.999),layer_n{n})); let layer_mb{k}=cross(layer_n{n},layer_mt{k}); let layer_ma{k}=max(clamp(layer_rough{j},0.0,1.0)*clamp(layer_rough{j},0.0,1.0),1.0e-4); let layer_md{k}=layer_ma{k}*layer_ma{k}-1.0; let layer_bw{k}={weight:?};\n"
-            ));
-        }
-    }
-    let optics_layers: Vec<OpticsLayer> = layers
-        .iter()
-        .enumerate()
-        .map(|(l, layer)| OpticsLayer {
-            top: layer.top,
-            interface: layer.interface,
-            medium: layer.medium,
-            bottom: if l + 1 < depth { layers[l + 1].top } else { substrate },
-            rough_capable: layer.rough,
-        })
-        .collect();
-    emit_optics_block(out, &optics_layers, true);
-    // Bottom-subtree descriptors of each layer. A Layer descriptor is the
-    // descriptor of its bottom subtree, so every layer in a pure linear stack
-    // resolves to the substrate terminal descriptor.
-    for k in 1..=depth {
-        out.push_str(&format!(
-            "let layer_spec{k}=clamp(layer_s{substrate}.metallic,0.0,1.0); let layer_br{k}=clamp(layer_s{substrate}.perceptual_roughness,0.0,1.0);\n"
-        ));
-    }
-    let roughness: Vec<String> = (1..=depth).map(|k| format!("layer_br{k}")).collect();
-    emit_lobe_table(out, depth, &roughness);
-    // Albedo chain from the substrate upward: each layer's series gain and
-    // albedo depend only on its own optics and the bottom subtree albedo.
-    out.push_str(&format!(
-        "let layer_alb{} = clamp(layer_s{substrate}.base_color*clamp(layer_s{substrate}.base_weight,0.0,1.0),vec3<f32>(0.0),vec3<f32>(1.0));\n",
-        depth + 1
-    ));
-    for k in (1..=depth).rev() {
-        let layer = &layers[k - 1];
-        let j = layer.interface;
-        let slot = k - 1;
-        out.push_str(&format!(
-            "let layer_gain{k}=vec3<f32>(1.0)/max(vec3<f32>(1.0)-clamp(layer_alb{},vec3<f32>(0.0),vec3<f32>(1.0))*clamp(layer_ol_rf[{slot}],vec3<f32>(0.0),vec3<f32>(0.999)),vec3<f32>(1.0e-3));\nlet layer_alb{k}=clamp(vec3<f32>(layer_ol_df[{slot}])+vec3<f32>(layer_eta{j}*layer_eta{j})*layer_ol_esc[{slot}]*layer_ol_esc[{slot}]*layer_alb{}*layer_gain{k},vec3<f32>(0.0),vec3<f32>(1.0));\n",
-            k + 1,
-            k + 1
-        ));
-    }
-    // View-side-only pass: emission and beam_out/coverage accumulation. It
-    // mirrors the CPU `None`-light evaluation and is independent of lights.
-    for (l, layer) in layers.iter().enumerate() {
-        let k = l + 1;
-        let n = layer.top;
-        let j = layer.interface;
-        let m = layer.medium;
-        let count = if layer.rough {
-            crate::rough_transport::ROUGH_LOBE_COUNT
-        } else {
-            1
-        };
-        out.push_str(&format!(
-            "let layer_co_t{k}=layer_beam{n};\nlet layer_ce_t{k}=select(vec3<f32>(0.0),layer_s{n}.emissive,layer_sopen{l});\nvar layer_ce_l{k}=layer_ce_t{k};\nvar layer_co_l{k}=vec3<f32>(0.0);\nfor(var layer_b{k}=0u; layer_b{k}<{count}u; layer_b{k}+=1u) {{\n"
-        ));
-        if layer.rough {
-            out.push_str(&format!(
-                "let layer_u1{k}=layer_lobe_u1[layer_b{k}]; let layer_cphi{k}=layer_lobe_cos[layer_b{k}]; let layer_sphi{k}=layer_lobe_sin[layer_b{k}];\nvar layer_hn{k}=layer_n{n};\nif(layer_rough{j}>0.0) {{ if(layer_rough{j}>1.0e-6) {{ let layer_theta{k}=sqrt((1.0-layer_u1{k})/(1.0+layer_md{k}*layer_u1{k})); let layer_stheta{k}=sqrt(max(0.0,1.0-layer_theta{k}*layer_theta{k})); let layer_loc{k}=vec3<f32>(layer_stheta{k}*layer_cphi{k},layer_stheta{k}*layer_sphi{k},layer_theta{k}); layer_hn{k}=normalize(layer_mt{k}*layer_loc{k}.x+layer_mb{k}*layer_loc{k}.y+layer_n{n}*layer_loc{k}.z); }} }}\nlet layer_vm{k}=prism_layer_map_interface(layer_sv{l},layer_hn{k},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{k}.valid) {{return layer_invalid;}} let layer_sv{k}=layer_vm{k}.direction;\n"
-            ));
-            out.push_str(&format!("let layer_wv{k}=prism_layer_branch_weight(layer_sv{l},layer_n{n},layer_hn{k},layer_vm{k},layer_eta{j},layer_rough{j},layer_abs{m},layer_thickness{m},true); let layer_so{k}=layer_bw{k}*layer_wv{k}.xyz; let layer_sopen{k}=layer_sopen{l} && layer_wv{k}.w>0.5;\n"));
-        } else {
-            out.push_str(&format!(
-                "let layer_vm{k}=prism_layer_map_interface(layer_sv{l},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{k}.valid) {{return layer_invalid;}} let layer_sv{k}=layer_vm{k}.direction;\n"
-            ));
-            out.push_str(&format!("let layer_wv{k}=prism_layer_branch_weight(layer_sv{l},layer_n{n},layer_n{n},layer_vm{k},layer_eta{j},0.0,layer_abs{m},layer_thickness{m},true); let layer_so{k}=layer_wv{k}.xyz; let layer_sopen{k}=layer_sopen{l} && layer_wv{k}.w>0.5;\n"));
-        }
-        if l + 1 == depth {
-            out.push_str(&format!(
-                "let layer_ce_sub=select(vec3<f32>(0.0),layer_s{substrate}.emissive,layer_sopen{k});\nlet layer_co_sub=layer_beam{substrate};\nlet layer_cx{k}=layer_co_t{k}*layer_so{k};\nlayer_ce_l{k}=layer_ce_l{k}+layer_cx{k}*layer_ce_sub;\nlayer_co_l{k}=layer_co_l{k}+layer_cx{k}*layer_co_sub;\n"
-            ));
-        }
-    }
-    for k in (1..=depth).rev() {
-        out.push_str("}\n");
-        if k > 1 {
-            let parent = k - 1;
-            out.push_str(&format!(
-                "let layer_cx{parent}=layer_co_t{parent}*layer_so{parent};\nlayer_ce_l{parent}=layer_ce_l{parent}+layer_cx{parent}*layer_ce_l{k};\nlayer_co_l{parent}=layer_co_l{parent}+layer_cx{parent}*layer_co_l{k};\n"
-            ));
-        }
-    }
-    let root = plan.root;
-    out.push_str(&format!(
-        "let layer_ce{root}=layer_ce_l1; let layer_co{root}=layer_co_l1;\n"
-    ));
-
-    out.push_str("var layer_direct=vec3<f32>(0.0); var layer_transmission=vec3<f32>(0.0);\nfor(var layer_li=0u; layer_li<min(lighting.directional_count+lighting.punctual_count,2048u); layer_li+=1u) {\nlet layer_light=registered_light(lighting,layer_li); if(layer_light.valid == 0.0) {continue;}\nlet layer_lsl0=layer_light; let layer_lslopen0=true;\n");
-
-    // Combined view/light pass: one nested loop per layer. The same branch
-    // index selects the view ray and light ray at each level, matching the
-    // expanded scopes that CPU evaluation uses.
-    for (l, layer) in layers.iter().enumerate() {
-        let k = l + 1;
-        let n = layer.top;
-        let j = layer.interface;
-        let m = layer.medium;
-        let count = if layer.rough {
-            crate::rough_transport::ROUGH_LOBE_COUNT
-        } else {
-            1
-        };
-        let parent_view = if k == 1 {
-            "layer_sv0".to_string()
-        } else {
-            format!("layer_l_sv{}", k - 1)
-        };
-        let parent_view_open = if k == 1 {
-            "layer_sopen0".to_string()
-        } else {
-            format!("layer_l_sopen{}", k - 1)
-        };
-        let parent_light = if k == 1 {
-            "layer_lsl0".to_string()
-        } else {
-            format!("layer_l_sl{}", k - 1)
-        };
-        let parent_light_open = if k == 1 {
-            "layer_lslopen0".to_string()
-        } else {
-            format!("layer_l_slopen{}", k - 1)
-        };
-        out.push_str(&format!(
-            "var layer_l_cf{k}=layer_f{n}; layer_l_cf{k}.view={parent_view};\nlet layer_l_cp{k}=prism_layer_prepare(layer_s{n},layer_l_cf{k});\nlet layer_l_cr{k}=prism_layer_direct(layer_l_cp{k},{parent_light},layer_geometry_normal);\nlet layer_l_cd{k}=select(vec3<f32>(0.0),layer_l_cr{k}.direct,{parent_view_open} && {parent_light_open});\nlet layer_l_ct{k}=select(vec3<f32>(0.0),layer_l_cr{k}.transmission,{parent_view_open} && {parent_light_open});\nlet layer_l_cb{k}=layer_beam{n};\nvar layer_l_dir{k}=layer_l_cd{k};\nvar layer_l_tr{k}=layer_l_ct{k};\nvar layer_l_bi{k}=vec3<f32>(0.0);\n"
-        ));
-        if layer.rough {
-            emit_layer_geometry(
-                out,
-                k,
-                j,
-                &format!("layer_n{n}"),
-                &parent_view,
-                &format!("{parent_light}.direction"),
-            );
-            emit_reflection_lobe(
-                out,
-                k,
-                &format!("layer_n{n}"),
-                &parent_view,
-                &parent_light,
-                j,
-                &format!("{parent_view_open} && {parent_light_open}"),
-            );
-            out.push_str(&format!(
-                "layer_l_dir{k}=layer_l_dir{k}+layer_beam{n}*layer_beam{n}*layer_light.illuminance*(layer_rr{k}*layer_light.visibility);\n"
-            ));
-        }
-        out.push_str(&format!(
-            "for(var layer_lb{k}=0u; layer_lb{k}<{count}u; layer_lb{k}+=1u) {{\n"
-        ));
-        if layer.rough {
-            out.push_str(&format!(
-                "let layer_l_u{k}=layer_lobe_u1[layer_lb{k}]; let layer_l_c{k}=layer_lobe_cos[layer_lb{k}]; let layer_l_s{k}=layer_lobe_sin[layer_lb{k}];\nvar layer_l_hn{k}=layer_n{n};\nvar layer_hln{k}=layer_n{n};\nif(layer_rough{j}>0.0) {{ if(layer_rough{j}>1.0e-6) {{ let layer_l_theta{k}=sqrt((1.0-layer_l_u{k})/(1.0+layer_md{k}*layer_l_u{k})); let layer_l_stheta{k}=sqrt(max(0.0,1.0-layer_l_theta{k}*layer_l_theta{k})); let layer_l_loc{k}=vec3<f32>(layer_l_stheta{k}*layer_l_c{k},layer_l_stheta{k}*layer_l_s{k},layer_l_theta{k}); let layer_l_lnorm=normalize(layer_mt{k}*layer_l_loc{k}.x+layer_mb{k}*layer_l_loc{k}.y+layer_n{n}*layer_l_loc{k}.z); layer_l_hn{k}=layer_l_lnorm; layer_hln{k}=layer_l_lnorm; }} }}\nlet layer_l_vm{k}=prism_layer_map_interface({parent_view},layer_l_hn{k},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{k}.valid) {{return layer_invalid;}} let layer_l_sv{k}=layer_l_vm{k}.direction;\nlet layer_l_lm{k}=prism_layer_map_interface({parent_light}.direction,layer_hln{k},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{k}.valid) {{return layer_invalid;}} var layer_l_sl{k}={parent_light}; layer_l_sl{k}.direction=layer_l_lm{k}.direction;\n"
-            ));
-            out.push_str(&format!("let layer_l_wv{k}=prism_layer_branch_weight({parent_view},layer_n{n},layer_l_hn{k},layer_l_vm{k},layer_eta{j},layer_rough{j},layer_abs{m},layer_thickness{m},true); let layer_l_wl{k}=prism_layer_branch_weight({parent_light}.direction,layer_n{n},layer_hln{k},layer_l_lm{k},layer_eta{j},layer_rough{j},layer_abs{m},layer_thickness{m},false); let layer_l_so{k}=layer_bw{k}*layer_l_wv{k}.xyz; let layer_l_si{k}=layer_l_wl{k}.xyz; let layer_l_sopen{k}={parent_view_open} && layer_l_wv{k}.w>0.5; let layer_l_slopen{k}={parent_light_open} && layer_l_wl{k}.w>0.5;\n"));
-        } else {
-            out.push_str(&format!(
-                "let layer_l_vm{k}=prism_layer_map_interface({parent_view},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{k}.valid) {{return layer_invalid;}} let layer_l_sv{k}=layer_l_vm{k}.direction;\nlet layer_l_lm{k}=prism_layer_map_interface({parent_light}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{k}.valid) {{return layer_invalid;}} var layer_l_sl{k}={parent_light}; layer_l_sl{k}.direction=layer_l_lm{k}.direction;\n"
-            ));
-            out.push_str(&format!("let layer_l_wv{k}=prism_layer_branch_weight({parent_view},layer_n{n},layer_n{n},layer_l_vm{k},layer_eta{j},0.0,layer_abs{m},layer_thickness{m},true); let layer_l_wl{k}=prism_layer_branch_weight({parent_light}.direction,layer_n{n},layer_n{n},layer_l_lm{k},layer_eta{j},0.0,layer_abs{m},layer_thickness{m},false); let layer_l_so{k}=layer_l_wv{k}.xyz; let layer_l_si{k}=layer_l_wl{k}.xyz; let layer_l_sopen{k}={parent_view_open} && layer_l_wv{k}.w>0.5; let layer_l_slopen{k}={parent_light_open} && layer_l_wl{k}.w>0.5;\n"));
-        }
-        // Effective internal return of the layer for this branch: the view
-        // and light lobe returns are interpolated from the layer's lobe table
-        // and combined by the bottom subtree's specular descriptor. Albedo
-        // uses the plain return factor; the light-side round trip uses this
-        // effective value.
-        out.push_str(&lobe_return_wgsl(
-            &format!("layer_l_vlb{k}"),
-            &format!("{}u", (k - 1) * 16),
-            &format!("dot(layer_l_sv{k},layer_n{n})"),
-            &format!("layer_br{k}"),
-        ));
-        out.push_str(&lobe_return_wgsl(
-            &format!("layer_l_llb{k}"),
-            &format!("{}u", (k - 1) * 16),
-            &format!("dot(layer_l_sl{k}.direction,layer_n{n})"),
-            &format!("layer_br{k}"),
-        ));
-        out.push_str(&format!(
-            "let layer_l_eff{k}=layer_ol_rf[{}]*(1.0-layer_spec{k})+min(layer_l_vlb{k},layer_l_llb{k})*layer_spec{k};\nlet layer_l_gain{k}=vec3<f32>(1.0)/max(vec3<f32>(1.0)-clamp(layer_alb{},vec3<f32>(0.0),vec3<f32>(1.0))*clamp(layer_l_eff{k},vec3<f32>(0.0),vec3<f32>(0.999)),vec3<f32>(1.0e-3));\n",
-            k - 1,
-            k + 1
-        ));
-        if l + 1 == depth {
-            let beam_term = if layer.rough {
-                format!("layer_bw{k}*layer_l_cin{k}*layer_beam_sub")
-            } else {
-                format!("layer_l_cin{k}*layer_beam_sub")
-            };
-            let round_trip = format!("layer_l_cx{k}*layer_l_cin{k}*layer_l_gain{k}");
-            out.push_str(&format!(
-                "var layer_l_cf_sub=layer_f{substrate}; layer_l_cf_sub.view=layer_l_sv{k};\nlet layer_l_cp_sub=prism_layer_prepare(layer_s{substrate},layer_l_cf_sub);\nlet layer_l_cr_sub=prism_layer_direct(layer_l_cp_sub,layer_l_sl{k},layer_geometry_normal);\nlet layer_l_cd_sub=select(vec3<f32>(0.0),layer_l_cr_sub.direct,layer_l_sopen{k} && layer_l_slopen{k});\nlet layer_l_ct_sub=select(vec3<f32>(0.0),layer_l_cr_sub.transmission,layer_l_sopen{k} && layer_l_slopen{k});\nlet layer_beam_sub=layer_beam{substrate};\nlet layer_l_cx{k}=layer_l_cb{k}*layer_l_so{k};\nlet layer_l_cin{k}=layer_l_cb{k}*layer_l_si{k};\nlet layer_l_rt{k}={round_trip};\nlayer_l_dir{k}=layer_l_dir{k}+layer_l_rt{k}*layer_l_cd_sub;\nlayer_l_tr{k}=layer_l_tr{k}+layer_l_rt{k}*layer_l_ct_sub;\nlayer_l_bi{k}=layer_l_bi{k}+{beam_term};\n"
-            ));
-        }
-    }
-    for k in (1..=depth).rev() {
-        out.push_str("}\n");
-        if k > 1 {
-            let parent = k - 1;
-            let beam_term = if layers[parent - 1].rough {
-                format!("layer_bw{parent}*layer_l_cin{parent}*layer_l_bi{k}")
-            } else {
-                format!("layer_l_cin{parent}*layer_l_bi{k}")
-            };
-            let round_trip = format!("layer_l_cx{parent}*layer_l_cin{parent}*layer_l_gain{parent}");
-            out.push_str(&format!(
-                "let layer_l_cx{parent}=layer_l_cb{parent}*layer_l_so{parent};\nlet layer_l_cin{parent}=layer_l_cb{parent}*layer_l_si{parent};\nlet layer_l_rt{parent}={round_trip};\nlayer_l_dir{parent}=layer_l_dir{parent}+layer_l_rt{parent}*layer_l_dir{k};\nlayer_l_tr{parent}=layer_l_tr{parent}+layer_l_rt{parent}*layer_l_tr{k};\nlayer_l_bi{parent}=layer_l_bi{parent}+{beam_term};\n"
-            ));
-        }
-    }
-    out.push_str(&format!(
-        "let layer_cd{root}=layer_l_dir1; let layer_ct{root}=layer_l_tr1;\n"
-    ));
-    Ok(())
-}
 
 /// Emit the scope-independent layer albedo chain once per optical node for the
-/// static fallback. Expansion duplicates a source node across branch scopes,
+/// runtime transport. Nesting duplicates a source node across branch scopes,
 /// but the albedo and series gain depend only on the layer optics and the
 /// bottom subtree albedo, never on the view/light frames.
 fn emit_static_albedo(

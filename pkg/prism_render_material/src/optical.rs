@@ -482,6 +482,7 @@ pub struct OpticalGraph {
     nodes: Vec<OpticalNode>,
     root: OpticalNodeId,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
 
@@ -489,7 +490,7 @@ impl OpticalGraph {
     /// Creates a graph from raw nodes. Type, cycle, and budget checks happen in
     /// [`Self::admit`] so callers can distinguish structure from admission.
     pub fn new(nodes: Vec<OpticalNode>, root: OpticalNodeId) -> Result<Self, OpticalError> {
-        Self::new_with_metadata(nodes, root, BTreeMap::new(), None)
+        Self::new_with_metadata(nodes, root, BTreeMap::new(), BTreeMap::new(), None)
     }
 
     /// Creates a graph that preserves the rough-capable interface metadata of
@@ -499,6 +500,7 @@ impl OpticalGraph {
             program.nodes.clone(),
             program.root,
             program.interface_roughness.clone(),
+            program.interface_film.clone(),
             program.exterior,
         )
     }
@@ -507,6 +509,7 @@ impl OpticalGraph {
         nodes: Vec<OpticalNode>,
         root: OpticalNodeId,
         interface_roughness: BTreeMap<OpticalNodeId, f32>,
+        interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
         exterior: Option<ExteriorMedium>,
     ) -> Result<Self, OpticalError> {
         if nodes.is_empty() {
@@ -526,8 +529,21 @@ impl OpticalGraph {
             nodes,
             root,
             interface_roughness,
+            interface_film,
             exterior,
         })
+    }
+
+    /// Returns the film attached to an interface node, if any.
+    ///
+    /// The film is authored metadata: it is absent for every interface created
+    /// by [`OpticalGraphBuilder::interface`] and
+    /// [`OpticalGraphBuilder::rough_interface`], and present for
+    /// [`OpticalGraphBuilder::film_interface`] and
+    /// [`OpticalGraphBuilder::rough_film_interface`], including a degenerate
+    /// zero-thickness film.
+    pub fn interface_film(&self, interface: OpticalNodeId) -> Option<ThinFilm> {
+        self.interface_film.get(&interface).copied()
     }
 
     /// Returns the declared exterior medium, if any.
@@ -626,6 +642,7 @@ impl OpticalGraph {
             &canonical_index,
             &self.nodes,
             &self.interface_roughness,
+            &self.interface_film,
             self.exterior,
         )?;
         let nodes = topo
@@ -639,6 +656,7 @@ impl OpticalGraph {
             hash,
             cost,
             interface_roughness: self.interface_roughness.clone(),
+            interface_film: self.interface_film.clone(),
             exterior: self.exterior,
         })
     }
@@ -660,6 +678,7 @@ pub struct OpticalProgram {
     hash: OpticalGraphHash,
     cost: OpticalCost,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
 
@@ -706,6 +725,16 @@ impl OpticalProgram {
         self.interface_roughness.contains_key(&interface)
     }
 
+    /// Returns the film attached to an interface node, if any.
+    ///
+    /// The film is a compile-time constant of the program: it is authored by
+    /// [`OpticalGraphBuilder::film_interface`] or
+    /// [`OpticalGraphBuilder::rough_film_interface`] and is not overridable by
+    /// runtime optical inputs.
+    pub fn interface_film(&self, interface: OpticalNodeId) -> Option<ThinFilm> {
+        self.interface_film.get(&interface).copied()
+    }
+
     /// Returns the declared exterior medium, if any.
     ///
     /// `None` means the program was authored without an exterior medium and
@@ -723,6 +752,7 @@ pub struct OpticalGraphBuilder {
     nodes: Vec<OpticalNode>,
     next_id: u32,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
+    interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
 
@@ -733,6 +763,7 @@ impl OpticalGraphBuilder {
             nodes: Vec::new(),
             next_id: 0,
             interface_roughness: BTreeMap::new(),
+            interface_film: BTreeMap::new(),
             exterior: None,
         }
     }
@@ -819,12 +850,7 @@ impl OpticalGraphBuilder {
 
     /// Adds a two-sided interface.
     pub fn interface(&mut self, eta_a: f32, eta_b: f32) -> Result<InterfacePort, OpticalError> {
-        let id = self.reserve_id()?;
-        validate_positive(id, "eta_a", eta_a)?;
-        validate_positive(id, "eta_b", eta_b)?;
-        self.nodes
-            .push(OpticalNode::new(id, OpticalOp::Interface { eta_a, eta_b }));
-        Ok(InterfacePort { node: id })
+        self.push_interface(eta_a, eta_b, None, None)
     }
 
     /// Adds a two-sided rough interface with GGX roughness in `[0, 1]`.
@@ -839,13 +865,62 @@ impl OpticalGraphBuilder {
         eta_b: f32,
         roughness: f32,
     ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(eta_a, eta_b, Some(roughness), None)
+    }
+
+    /// Adds a two-sided interface that carries a thin dielectric film on its
+    /// incident (`eta_a`) side.
+    ///
+    /// The interface is otherwise identical to [`Self::interface`]: the film is
+    /// side metadata, so the node topology and every film-free program hash
+    /// stay unchanged. A zero-thickness film remains a film-capable topology
+    /// while its optical response equals direct Fresnel transport.
+    pub fn film_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        film: ThinFilm,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(eta_a, eta_b, None, Some(film))
+    }
+
+    /// Adds a two-sided rough interface that also carries a thin dielectric
+    /// film on its incident (`eta_a`) side.
+    ///
+    /// This is [`Self::rough_interface`] plus film metadata: the roughness map
+    /// entry keeps the rough-capable topology marker and the runtime roughness
+    /// override, while the film stays a compile-time constant.
+    pub fn rough_film_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+        film: ThinFilm,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(eta_a, eta_b, Some(roughness), Some(film))
+    }
+
+    fn push_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: Option<f32>,
+        film: Option<ThinFilm>,
+    ) -> Result<InterfacePort, OpticalError> {
         let id = self.reserve_id()?;
         validate_positive(id, "eta_a", eta_a)?;
         validate_positive(id, "eta_b", eta_b)?;
-        validate_unit(id, "roughness", roughness)?;
+        if let Some(roughness) = roughness {
+            validate_unit(id, "roughness", roughness)?;
+        }
         self.nodes
             .push(OpticalNode::new(id, OpticalOp::Interface { eta_a, eta_b }));
-        self.interface_roughness.insert(id, roughness);
+        if let Some(roughness) = roughness {
+            self.interface_roughness.insert(id, roughness);
+        }
+        if let Some(film) = film {
+            self.interface_film.insert(id, film);
+        }
         Ok(InterfacePort { node: id })
     }
 
@@ -979,6 +1054,7 @@ impl OpticalGraphBuilder {
             self.nodes,
             root.node,
             self.interface_roughness,
+            self.interface_film,
             self.exterior,
         )?
         .admit(budget)
@@ -1044,6 +1120,58 @@ pub enum InvalidValueReason {
     ZeroLength,
     /// The schema identity is reserved.
     ReservedSchema,
+}
+
+/// A homogeneous, lossless dielectric film on the incident side of an
+/// interface.
+///
+/// The film is program metadata rather than a node operation: a film-free
+/// program keeps its original topology hash and parameter layout, and the film
+/// only extends the hash of the interface node it is attached to. The film sits
+/// between `eta_a` and the interface normal (`eta_a -> film -> eta_b`), so the
+/// incident medium is always `eta_a` and the reference implementation is
+/// [`crate::thin_film::film_reflectance`].
+///
+/// `thickness_nm == 0` is a degenerate but valid film: it stays a
+/// film-capable topology (the hash records it) while its optical response
+/// collapses to direct Fresnel transport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThinFilm {
+    ior: f32,
+    thickness_nm: f32,
+}
+
+impl ThinFilm {
+    /// Creates a film with refractive index `ior` and physical thickness
+    /// `thickness_nm` in nanometres.
+    ///
+    /// `ior` must be finite and strictly positive. `thickness_nm` must be
+    /// finite and non-negative.
+    pub fn new(ior: f32, thickness_nm: f32) -> Result<Self, InvalidValueReason> {
+        if !ior.is_finite() {
+            return Err(InvalidValueReason::NonFinite);
+        }
+        if ior <= 0.0 {
+            return Err(InvalidValueReason::NonPositive);
+        }
+        if !thickness_nm.is_finite() {
+            return Err(InvalidValueReason::NonFinite);
+        }
+        if thickness_nm < 0.0 {
+            return Err(InvalidValueReason::Negative);
+        }
+        Ok(Self { ior, thickness_nm })
+    }
+
+    /// Returns the film refractive index.
+    pub const fn ior(self) -> f32 {
+        self.ior
+    }
+
+    /// Returns the film thickness in nanometres.
+    pub const fn thickness_nm(self) -> f32 {
+        self.thickness_nm
+    }
 }
 
 /// Explicit failure returned by graph construction or admission.
@@ -1377,6 +1505,7 @@ fn hash_program(
     canonical_index: &BTreeMap<OpticalNodeId, u32>,
     nodes: &[OpticalNode],
     interface_roughness: &BTreeMap<OpticalNodeId, f32>,
+    interface_film: &BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 ) -> Result<OpticalGraphHash, OpticalError> {
     let mut hash = Fnv64::new();
@@ -1421,6 +1550,14 @@ fn hash_program(
                 if let Some(roughness) = interface_roughness.get(&id) {
                     hash.write_u8(1);
                     hash.write_f32(*roughness);
+                }
+                // A film is written only when present, behind its own marker,
+                // so every program authored without a film keeps the exact
+                // byte stream (and hash) it had before thin films existed.
+                if let Some(film) = interface_film.get(&id) {
+                    hash.write_u8(0xF2);
+                    hash.write_f32(film.ior());
+                    hash.write_f32(film.thickness_nm());
                 }
             }
             OpticalOp::Medium {
@@ -1986,5 +2123,268 @@ mod tests {
         let _dead_color = builder.color([1.0, 0.0, 0.0]).unwrap();
         let with_dead = builder.finish(root, OpticalBudget::default()).unwrap();
         assert_eq!(baseline.hash(), with_dead.hash());
+    }
+
+    #[test]
+    fn film_metadata_stays_side_information_on_the_interface_node() {
+        fn program(rough: bool, film: Option<ThinFilm>) -> OpticalProgram {
+            let mut builder = OpticalGraphBuilder::new();
+            let top = builder.surface_with_content_hash(schema(1), 1).unwrap();
+            let bottom = builder.surface_with_content_hash(schema(1), 2).unwrap();
+            let interface = match (rough, film) {
+                (false, None) => builder.interface(1.0, 1.5).unwrap(),
+                (true, None) => builder.rough_interface(1.0, 1.5, 0.4).unwrap(),
+                (false, Some(film)) => builder.film_interface(1.0, 1.5, film).unwrap(),
+                (true, Some(film)) => builder
+                    .rough_film_interface(1.0, 1.5, 0.4, film)
+                    .unwrap(),
+            };
+            let medium = builder.medium([0.1, 0.2, 0.3], 0.5).unwrap();
+            let root = builder.layer(top, bottom, interface, medium).unwrap();
+            builder.finish(root, OpticalBudget::default()).unwrap()
+        }
+        let film = ThinFilm::new(1.35, 120.0).unwrap();
+        let plain = program(false, None);
+        let rough = program(true, None);
+        let filmed = program(false, Some(film));
+        let rough_filmed = program(true, Some(film));
+        // A film adds no nodes and does not touch the interface operation.
+        assert_eq!(plain.nodes().len(), filmed.nodes().len());
+        let plain_interface = plain
+            .nodes()
+            .iter()
+            .find(|node| matches!(node.op, OpticalOp::Interface { .. }))
+            .unwrap();
+        let filmed_interface = filmed
+            .nodes()
+            .iter()
+            .find(|node| matches!(node.op, OpticalOp::Interface { .. }))
+            .unwrap();
+        assert_eq!(plain_interface.op, filmed_interface.op);
+        fn interface_id(program: &OpticalProgram) -> OpticalNodeId {
+            program
+                .nodes()
+                .iter()
+                .find(|node| matches!(node.op, OpticalOp::Interface { .. }))
+                .map(|node| node.id)
+                .unwrap()
+        }
+        let plain_id = interface_id(&plain);
+        assert_eq!(plain.interface_film(plain_id), None);
+        assert_eq!(filmed.interface_film(interface_id(&filmed)), Some(film));
+        // Film-only interfaces must not gain a roughness override.
+        assert!(!filmed.is_rough_capable(interface_id(&filmed)));
+        assert_eq!(filmed.interface_roughness(interface_id(&filmed)), 0.0);
+        assert!(rough.is_rough_capable(interface_id(&rough)));
+        assert_eq!(rough.interface_roughness(interface_id(&rough)), 0.4);
+        assert_eq!(
+            rough_filmed.interface_film(interface_id(&rough_filmed)),
+            Some(film)
+        );
+        assert!(rough_filmed.is_rough_capable(interface_id(&rough_filmed)));
+        assert_eq!(
+            rough_filmed.interface_roughness(interface_id(&rough_filmed)),
+            0.4
+        );
+        // Every distinct authored combination hashes differently, so a cache
+        // can never serve a bare program for a filmed one.
+        let hashes = [
+            plain.hash().get(),
+            rough.hash().get(),
+            filmed.hash().get(),
+            rough_filmed.hash().get(),
+        ];
+        for (index, left) in hashes.iter().enumerate() {
+            for right in hashes.iter().skip(index + 1) {
+                assert_ne!(left, right);
+            }
+        }
+    }
+
+    #[test]
+    fn film_free_program_hash_matches_the_pre_film_byte_stream() {
+        // Independent replay of the hashing routine as it existed before thin
+        // films: the identical byte stream, minus the 0xF2 film marker. A
+        // program authored without a film has to land on exactly this value, so
+        // any accidental extra byte in the current hasher shows up here.
+        struct LegacyFnv64(u64);
+        impl LegacyFnv64 {
+            fn new() -> Self {
+                Self(0xcbf2_9ce4_8422_2325)
+            }
+            fn write_u8(&mut self, value: u8) {
+                self.0 ^= u64::from(value);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            fn write_u16(&mut self, value: u16) {
+                for byte in value.to_le_bytes() {
+                    self.write_u8(byte);
+                }
+            }
+            fn write_u32(&mut self, value: u32) {
+                for byte in value.to_le_bytes() {
+                    self.write_u8(byte);
+                }
+            }
+            fn write_u64(&mut self, value: u64) {
+                for byte in value.to_le_bytes() {
+                    self.write_u8(byte);
+                }
+            }
+            fn write_f32(&mut self, value: f32) {
+                self.write_u32(value.to_bits());
+            }
+        }
+        fn write_refs<const N: usize>(
+            hash: &mut LegacyFnv64,
+            canonical: &BTreeMap<OpticalNodeId, u32>,
+            ids: [OpticalNodeId; N],
+        ) {
+            for id in ids {
+                hash.write_u32(canonical[&id]);
+            }
+        }
+        fn legacy_hash(program: &OpticalProgram) -> u64 {
+            let nodes = program.nodes();
+            let canonical: BTreeMap<OpticalNodeId, u32> = nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (node.id, index as u32))
+                .collect();
+            let mut hash = LegacyFnv64::new();
+            hash.write_u16(OPTICAL_IR_VERSION);
+            hash.write_u32(nodes.len() as u32);
+            for node in nodes {
+                hash.write_u8(node.op.output_type() as u8);
+                match &node.op {
+                    OpticalOp::ScalarConstant { value } => {
+                        hash.write_u8(0);
+                        hash.write_f32(*value);
+                    }
+                    OpticalOp::ColorConstant { value } => {
+                        hash.write_u8(1);
+                        for component in value {
+                            hash.write_f32(*component);
+                        }
+                    }
+                    OpticalOp::NormalConstant { value } => {
+                        hash.write_u8(2);
+                        for component in value {
+                            hash.write_f32(*component);
+                        }
+                    }
+                    OpticalOp::CoverageConstant { value } => {
+                        hash.write_u8(3);
+                        hash.write_f32(*value);
+                    }
+                    OpticalOp::SurfaceClosure {
+                        schema,
+                        content_hash,
+                    } => {
+                        hash.write_u8(4);
+                        hash.write_u64(schema.get());
+                        hash.write_u64(*content_hash);
+                    }
+                    OpticalOp::Interface { eta_a, eta_b } => {
+                        hash.write_u8(5);
+                        hash.write_f32(*eta_a);
+                        hash.write_f32(*eta_b);
+                        if program.is_rough_capable(node.id) {
+                            hash.write_u8(1);
+                            hash.write_f32(program.interface_roughness(node.id));
+                        }
+                    }
+                    OpticalOp::Medium {
+                        absorption,
+                        thickness,
+                    } => {
+                        hash.write_u8(6);
+                        for component in absorption {
+                            hash.write_f32(*component);
+                        }
+                        hash.write_f32(*thickness);
+                    }
+                    OpticalOp::ParameterBlend { a, b, weight } => {
+                        hash.write_u8(7);
+                        write_refs(&mut hash, &canonical, [*a, *b, *weight]);
+                    }
+                    OpticalOp::Mix { a, b, weight } => {
+                        hash.write_u8(8);
+                        write_refs(&mut hash, &canonical, [*a, *b, *weight]);
+                    }
+                    OpticalOp::Layer {
+                        top,
+                        bottom,
+                        interface,
+                        medium,
+                    } => {
+                        hash.write_u8(9);
+                        write_refs(
+                            &mut hash,
+                            &canonical,
+                            [*top, *bottom, *interface, *medium],
+                        );
+                    }
+                    OpticalOp::Coverage { surface, mask } => {
+                        hash.write_u8(10);
+                        write_refs(&mut hash, &canonical, [*surface, *mask]);
+                    }
+                }
+            }
+            if let Some(exterior) = program.exterior_medium() {
+                hash.write_u8(0xE1);
+                hash.write_f32(exterior.ior());
+                for component in exterior.absorption() {
+                    hash.write_f32(component);
+                }
+                hash.write_f32(exterior.thickness());
+            }
+            hash.0
+        }
+        fn film_free_program(rough: Option<f32>, exterior: Option<ExteriorMedium>) -> OpticalProgram {
+            let mut builder = OpticalGraphBuilder::new();
+            let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+            let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+            let weight = builder.scalar(0.25).unwrap();
+            let blended = builder.parameter_blend(top, bottom, weight).unwrap();
+            let mix_weight = builder.scalar(0.5).unwrap();
+            let mixed = builder.mix(blended, bottom, mix_weight).unwrap();
+            let interface = match rough {
+                None => builder.interface(1.0, 1.5).unwrap(),
+                Some(roughness) => builder.rough_interface(1.0, 1.5, roughness).unwrap(),
+            };
+            let medium = builder.medium([0.1, 0.2, 0.3], 0.01).unwrap();
+            let layered = builder.layer(mixed, top, interface, medium).unwrap();
+            let mask = builder.coverage_mask(0.8).unwrap();
+            let root = builder.coverage(layered, mask).unwrap();
+            if let Some(exterior) = exterior {
+                builder.set_exterior_medium(exterior).unwrap();
+            }
+            builder.finish(root, OpticalBudget::default()).unwrap()
+        }
+        let exterior = ExteriorMedium::new(1.33, [0.01, 0.0, 0.02], 1.5).unwrap();
+        let programs = [
+            film_free_program(None, None),
+            film_free_program(Some(0.35), None),
+            film_free_program(None, Some(exterior)),
+        ];
+        for program in &programs {
+            assert_eq!(
+                legacy_hash(program),
+                program.hash().get(),
+                "a film-free program changed its hash bytes"
+            );
+        }
+        // A filmed program intentionally diverges: the marker is what makes the
+        // film part of the cache key.
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let film = ThinFilm::new(1.35, 120.0).unwrap();
+        let interface = builder.film_interface(1.0, 1.5, film).unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let layered = builder.layer(top, bottom, interface, medium).unwrap();
+        let filmed = builder.finish(layered, OpticalBudget::default()).unwrap();
+        assert_ne!(legacy_hash(&filmed), filmed.hash().get());
     }
 }

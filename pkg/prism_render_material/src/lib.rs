@@ -26,9 +26,11 @@ mod registry;
 pub mod render_state;
 mod resources;
 pub mod response_source;
+pub mod medium_stack;
 pub mod rough_transport;
 mod sampler;
 pub mod shading_plan;
+pub mod state_graph;
 mod surface;
 mod surface_layout;
 mod texture_addressing;
@@ -38,6 +40,7 @@ mod texture_codec;
 mod texture_color;
 mod texture_ewa;
 mod texture_filter;
+pub mod thin_film;
 mod texture_lod;
 mod texture_mipgen;
 mod texture_morphology;
@@ -131,8 +134,8 @@ pub use optical::{
     BudgetResource, ClosureSchemaId, ColorPort, CoveragePort, ExteriorMedium, InterfacePort,
     InvalidValueReason, MediumPort, NormalPort, OpticalBudget, OpticalCost, OpticalError,
     OpticalGraph, OpticalGraphBuilder, OpticalGraphHash, OpticalNode, OpticalNodeId, OpticalOp,
-    OpticalPortType, OpticalProgram, ScalarPort, SurfaceClosurePort, EXTERIOR_IOR_TOLERANCE,
-    OPTICAL_IR_VERSION,
+    OpticalPortType, OpticalProgram, ScalarPort, SurfaceClosurePort, ThinFilm,
+    EXTERIOR_IOR_TOLERANCE, OPTICAL_IR_VERSION,
 };
 pub use optical_codegen::{
     compile_optical_coverage_body, compile_optical_response_body, optical_response_function,
@@ -258,6 +261,7 @@ pub use texture_morphology::{close_plane, dilate_plane, erode_plane, open_plane}
 pub use texture_resize::{resize, ResizeFilter};
 pub use texture_sample::{resolve_cone, resolve_differential, SampleRequest, SampleResolved};
 pub use texture_upsample::{joint_bilateral_upsample_plane, joint_bilateral_upsample_rgba8};
+pub use thin_film::{film_reflectance, film_transmittance, FILM_CHANNEL_WAVELENGTHS_NM};
 pub use validation::{validate_graph, MaterialValidationError};
 
 #[cfg(test)]

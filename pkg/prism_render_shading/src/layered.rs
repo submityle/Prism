@@ -29,6 +29,19 @@
 //! c) * c dc`, evaluated with the same 16 cosine samples as the smooth
 //! scheme and an 8-point NDF quadrature for the rough internal reflectance; no
 //! path tracer or unbounded loop is involved.
+//!
+//! An interface may carry a lossless thin film on its incident (`eta_a`) side.
+//! The film does not bend rays, so every direction and the solid-angle
+//! Jacobian stay interface-only; it replaces the single-interface Fresnel
+//! terms by the coherent Airy response evaluated at three representative
+//! wavelengths (`prism_render_material::thin_film`). Consequently the one-way
+//! transmitted power, the branch weights of both directions and the continuous
+//! rough reflection lobe become per channel, while every film-free interface
+//! keeps the exact scalar arithmetic it had. The internal return factor and the
+//! hemisphere flux balance are evaluated on the substrate side and use the bare
+//! Fresnel reflectance of the inner surface: they ignore the film, which
+//! reshapes only the exterior transport and, being lossless, keeps every
+//! channel bounded.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::cell::RefCell;
@@ -39,8 +52,8 @@ use prism_render_material::{
         fresnel_dielectric, ggx_lobe_normal, ggx_ndf, perturb_normal as perturb_interface_normal,
         smith_g2,
     },
-    exterior_facing_interfaces, ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram,
-    EXTERIOR_IOR_TOLERANCE,
+    exterior_facing_interfaces, film_reflectance, film_transmittance, ClosureSchemaId,
+    OpticalNodeId, OpticalOp, OpticalProgram, ThinFilm, EXTERIOR_IOR_TOLERANCE,
 };
 
 use crate::{
@@ -62,6 +75,10 @@ mod parameter_blend_tests;
 #[cfg(test)]
 #[path = "../text/unit/layered_coverage.rs"]
 mod coverage_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/thin_film.rs"]
+mod thin_film_tests;
 
 /// A resolved terminal, after its own texture and normal-map sampling.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,6 +224,14 @@ enum Op {
         /// program declares an exterior medium. In that case `eta` is
         /// `eta_b / exterior_ior` and a runtime `eta_a` must agree with it.
         exterior_ior: Option<f32>,
+        /// Lossless dielectric film on the incident (`eta_a`) side of this
+        /// interface, copied from the admitted graph. It never changes a
+        /// direction, only the interface power terms.
+        film: Option<ThinFilm>,
+        /// Absolute refractive index of the incident medium, refreshed from
+        /// the runtime interface input. The film response depends on both
+        /// absolute indices, so `eta` alone is not enough.
+        incident_ior: f32,
     },
 }
 
@@ -512,6 +537,8 @@ impl CompiledLayeredResponse {
                         interface_slot: input_slot(interface)?,
                         medium_slot: input_slot(medium)?,
                         exterior_ior: interface_exterior,
+                        film: program.interface_film(interface),
+                        incident_ior: *eta_a,
                     }
                 }
                 _ => continue,
@@ -706,6 +733,7 @@ impl CompiledLayeredResponse {
                         interface_slot,
                         medium_slot,
                         exterior_ior,
+                        incident_ior,
                         ..
                     } => {
                         let DirectionalInputValue::Interface {
@@ -740,6 +768,10 @@ impl CompiledLayeredResponse {
                             }
                             None => eta_b / eta_a,
                         };
+                        // The film makes the interface power depend on the
+                        // absolute indices, so the incident one has to follow
+                        // the live interface value as well.
+                        *incident_ior = eta_a;
                         *roughness = roughness_value;
                         *absorption = value;
                         *thickness = depth;
@@ -834,6 +866,8 @@ impl CompiledLayeredResponse {
                 roughness,
                 absorption,
                 thickness,
+                film,
+                incident_ior,
                 ..
             } = workspace.ops[self.scope_ops[scope_index].unwrap()]
             else {
@@ -861,6 +895,8 @@ impl CompiledLayeredResponse {
                 eta,
                 absorption,
                 thickness,
+                incident_ior,
+                film,
             )?;
             let weights = interface_branch_weight(
                 parent.view,
@@ -872,6 +908,8 @@ impl CompiledLayeredResponse {
                 absorption,
                 thickness,
                 true,
+                incident_ior,
+                film,
             );
             workspace.scopes[scope_index] = ScopeState {
                 view: mapped.direction,
@@ -1058,6 +1096,8 @@ impl CompiledLayeredResponse {
                     roughness,
                     absorption,
                     thickness,
+                    film,
+                    incident_ior,
                     ..
                 } = workspace.ops[self.scope_ops[index].unwrap()]
                 else {
@@ -1082,6 +1122,8 @@ impl CompiledLayeredResponse {
                     eta,
                     absorption,
                     thickness,
+                    incident_ior,
+                    film,
                 )?;
                 let weights = interface_branch_weight(
                     parent.light,
@@ -1093,6 +1135,8 @@ impl CompiledLayeredResponse {
                     absorption,
                     thickness,
                     false,
+                    incident_ior,
+                    film,
                 );
                 workspace.scopes[index].light = mapped.direction;
                 workspace.scopes[index].light_open = parent.light_open && weights.is_some();
@@ -1180,6 +1224,8 @@ impl CompiledLayeredResponse {
                     let Op::Layer {
                         eta,
                         roughness,
+                        film,
+                        incident_ior,
                         ..
                     } = workspace.ops[source]
                     else {
@@ -1250,21 +1296,23 @@ impl CompiledLayeredResponse {
                                 && dot(scope.light, workspace.geometry_normal) > 0.0
                                 && dot(scope.view, workspace.geometry_normal) > 0.0
                             {
-                                let response = interface_reflection_response(
+                                let response = interface_reflection_beam(
                                     normal,
                                     scope.view,
                                     scope.light,
                                     eta,
                                     roughness,
+                                    incident_ior,
+                                    film,
                                 );
-                                if response > 0.0 {
+                                if response.into_iter().any(|value| value > 0.0) {
                                     let beam = mul(top.beam_in, top.beam_out);
-                                    let scale = response * light_sample.visibility;
-                                    let reflected = [
-                                        beam[0] * light_sample.illuminance[0] * scale,
-                                        beam[1] * light_sample.illuminance[1] * scale,
-                                        beam[2] * light_sample.illuminance[2] * scale,
-                                    ];
+                                    let reflected = core::array::from_fn(|channel: usize| {
+                                        let scale = response[channel] * light_sample.visibility;
+                                        beam[channel]
+                                            * light_sample.illuminance[channel]
+                                            * scale
+                                    });
                                     direct = add(direct, reflected);
                                 }
                             }
@@ -1470,6 +1518,8 @@ fn map_interface(
     eta: f32,
     absorption: [f32; 3],
     thickness: f32,
+    incident_ior: f32,
+    film: Option<ThinFilm>,
 ) -> Result<InterfaceMapping, LayeredEvaluationError> {
     let cosine = dot(direction, normal).min(1.0);
     let mut mapping = InterfaceMapping {
@@ -1501,11 +1551,35 @@ fn map_interface(
         return Err(LayeredEvaluationError::InvalidResult);
     }
     mapping.direction = normalize_or(refracted, normal);
-    mapping.beam = interface_beam(cosine, eta, absorption, thickness);
+    mapping.beam = match film {
+        Some(film) => film_beam(incident_ior, eta, film, cosine, absorption, thickness, cos_t),
+        None => interface_beam(cosine, eta, absorption, thickness),
+    };
     mapping.inverse_eta_sq = inverse_eta_sq;
     mapping.angular_ratio = angular_ratio;
     mapping.open = true;
     Ok(mapping)
+}
+
+/// One-way power transmission of a filmed interface: the coherent film
+/// transmittance at the incident angle times the medium absorption along the
+/// refracted path. The film is lossless, so `film_beam + film_reflectance`
+/// stays exactly one per channel and absorption only adds a bound.
+fn film_beam(
+    incident_ior: f32,
+    eta: f32,
+    film: ThinFilm,
+    cosine: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+    cos_t: f32,
+) -> [f32; 3] {
+    let transmittance =
+        film_transmittance(incident_ior, eta * incident_ior, film, cosine.min(1.0));
+    core::array::from_fn(|channel| {
+        transmittance[channel]
+            * prism_math::ops::exp(-absorption[channel] * thickness / cos_t.max(1.0e-6))
+    })
 }
 
 /// One-way power transmission. The explicit eta ratio belongs to this Layer
@@ -1792,6 +1866,8 @@ fn interface_branch_weight(
     absorption: [f32; 3],
     thickness: f32,
     view: bool,
+    incident_ior: f32,
+    film: Option<ThinFilm>,
 ) -> Option<[f32; 3]> {
     if !mapped.open || !(eta > 0.0) || !eta.is_finite() {
         return None;
@@ -1811,27 +1887,44 @@ fn interface_branch_weight(
             prism_math::ops::exp(-depth / cos_t.max(1.0e-6))
         }
     };
-    if eta == 1.0 {
+    if eta == 1.0 && film.is_none() {
         let weights = core::array::from_fn(|channel| attenuation(channel).clamp(0.0, 1.0));
         return Some(weights);
     }
-    let transmission = interface_beam(cos_xh.min(1.0), eta, [0.0; 3], 0.0)[0].clamp(0.0, 1.0);
     let geometry = smith_g2(cos_x.min(1.0), cos_t.min(1.0), roughness);
     let ratio = if view {
         cos_xh / (cos_x * cos_nh)
     } else {
         cos_xh / (cos_nh * cos_t.max(1.0e-6))
     };
-    let weight = transmission
-        * geometry
-        * ratio
-        * if view { mapped.inverse_eta_sq } else { 1.0 };
-    if !weight.is_finite() || weight < 0.0 {
-        return None;
-    }
     let mut result = [0.0f32; 3];
-    for channel in 0..3 {
-        result[channel] = weight * attenuation(channel);
+    match film {
+        Some(film) => {
+            // A lossless film is an index-matched refraction identity too, but
+            // it still reflects: its power response is per channel, so the
+            // scalar microfacet factor is applied channel-wise.
+            let transmittance =
+                film_transmittance(incident_ior, eta * incident_ior, film, cos_xh.min(1.0));
+            let scale = geometry * ratio * if view { mapped.inverse_eta_sq } else { 1.0 };
+            for channel in 0..3 {
+                result[channel] =
+                    transmittance[channel].clamp(0.0, 1.0) * scale * attenuation(channel);
+            }
+        }
+        None => {
+            let transmission =
+                interface_beam(cos_xh.min(1.0), eta, [0.0; 3], 0.0)[0].clamp(0.0, 1.0);
+            let weight = transmission
+                * geometry
+                * ratio
+                * if view { mapped.inverse_eta_sq } else { 1.0 };
+            if !weight.is_finite() || weight < 0.0 {
+                return None;
+            }
+            for channel in 0..3 {
+                result[channel] = weight * attenuation(channel);
+            }
+        }
     }
     if !finite3(result) || !nonnegative3(result) {
         return None;
@@ -1859,31 +1952,65 @@ fn interface_reflection_response(
     eta: f32,
     roughness: f32,
 ) -> f32 {
+    interface_reflection_beam(normal, view, light, eta, roughness, 1.0, None)[0]
+}
+
+/// Unpolarized continuous reflection lobe response, per channel because a film
+/// makes the Fresnel term chromatic.
+fn interface_reflection_beam(
+    normal: [f32; 3],
+    view: [f32; 3],
+    light: [f32; 3],
+    eta: f32,
+    roughness: f32,
+    incident_ior: f32,
+    film: Option<ThinFilm>,
+) -> [f32; 3] {
     if !(roughness > 0.0) || !(eta > 0.0) {
-        return 0.0;
+        return [0.0; 3];
     }
     let cos_light = dot(light, normal);
     let cos_view = dot(view, normal);
     if cos_light <= 0.0 || cos_view <= 0.0 {
-        return 0.0;
+        return [0.0; 3];
     }
     let half = normalize_or(add(view, light), normal);
     let n_dot_h = dot(normal, half);
     let v_dot_h = dot(view, half);
     if n_dot_h <= 0.0 || v_dot_h <= 0.0 {
-        return 0.0;
+        return [0.0; 3];
     }
     let distribution = ggx_ndf(n_dot_h, roughness);
     let ci = cos_light.min(1.0).max(1.0e-6);
     let co = cos_view.min(1.0).max(1.0e-6);
     let geometry = smith_g2(ci, co, roughness);
-    let fresnel = fresnel_dielectric(v_dot_h, 1.0, eta);
-    let response = distribution * geometry * fresnel * cos_light / (4.0 * ci * co);
-    if response.is_finite() && response > 0.0 {
-        response
-    } else {
-        0.0
+    let mut response = [0.0f32; 3];
+    match film {
+        Some(film) => {
+            // Interference replaces the single-interface Fresnel term by the
+            // coherent film reflectance, evaluated at the microfacet half
+            // vector like the bare Fresnel term it replaces.
+            let reflectance =
+                film_reflectance(incident_ior, eta * incident_ior, film, v_dot_h);
+            let scale = distribution * geometry * cos_light / (4.0 * ci * co);
+            for channel in 0..3 {
+                let value = scale * reflectance[channel];
+                response[channel] = if value.is_finite() && value > 0.0 {
+                    value
+                } else {
+                    0.0
+                };
+            }
+        }
+        None => {
+            let fresnel = fresnel_dielectric(v_dot_h, 1.0, eta);
+            let value = distribution * geometry * fresnel * cos_light / (4.0 * ci * co);
+            if value.is_finite() && value > 0.0 {
+                response = [value; 3];
+            }
+        }
     }
+    response
 }
 
 fn clamp01(value: f32) -> f32 {

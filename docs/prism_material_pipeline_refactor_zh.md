@@ -3546,6 +3546,71 @@ L9 在 L7/L8 的实时分层物理与作者工作台基础上补齐两条工程�
   之前，4 个既有点击测试因 `material:layer:coat` 被挤出 900px 面板可视区而失败——
   这是可复现证据，说明面板布局是有行为契约的，不是纯样式。
 
+#### 17.7.49 L14（一）：通用 DAG 循环式传输生成、薄膜干涉、绝对介质栈与可回放状态图（2026-12-28）
+
+本小节交付四项能力，全部是"IR + CPU/代码生成 + 独立参考"三件套，GPU 数值与性能门禁在后续小节。四条线都遵守同一约束：**旧数据不回归**（无膜程序 hash 逐字节不变、无层栈程序的成本报告仍为 `Known(0)`、既有 1066 项材质测试全绿）。
+
+##### 17.7.49.1 通用 DAG 的循环式分层传输生成
+
+此前 WGSL 对 rough 接口按 scope 静态展开：线性层栈走 `emit_linear_transport` 的 8 瓣运行时循环，**其他图（Mix/Coverage 下的多层）**退回有界静态展开，两/三层就能吃掉数十 KiB，5 层直接 `SourceTooLarge`。
+
+现在所有图统一走 `emit_dag_transport`：
+
+- **每个 `Layer` 节点只发一份 `for` 循环体**（view 侧 `layer_b{i}`、light 侧 `layer_lb{i}`，上界恒为 8），子树在该循环体内展开一次；因此生成文本量 ∝ `(节点, scope)` 对数 + 每层固定循环头，**与瓣数乘积无关**。
+- **记忆化键是 (canonical source index, scope id)**：同一 scope 下的共享子树只发一次，shared DAG 不再重复成文。
+- `prism_layer_prepare` **只由 light pass 发一次**，view pass 只发 `layer_ce/layer_co`。这既是旧静态路径的"一次准备复用"语义，也把每 terminal 的 prepare/direct 从 2 次降到 1 次（着色成本减半，测试 `runtime_parameter_blend.rs:47/:92`、`directional_codegen/tests.rs:403` 锁死 N 层 = N+1 次）。
+- 光侧恢复 `cd/ct/cb` 三条链：分支层 `var layer_cb{i}=vec3<f32>(0.0)`，平滑层 `let layer_cb{i}=layer_l_cin{i}*…`，累加 `layer_cb{i}+=layer_bw{child}*layer_l_cin{i}*…`；顺带修掉旧实现给 `layer_cb` 预置 top beam 的**重复计数**。
+- 分支权重只进 `layer_l_so`（view 侧能量）与 beam 累加，light 侧 `layer_l_si` 不带权重（`!body.contains("layer_bw1*layer_l_si1")` 断言通过）；`r<=1e-6` 用宏观法线的守卫合并成单层 `if(layer_rough{j}>1.0e-6)`。
+- 公式一致性靠**共享函数**而非复制：运行时调用 `prism_layer_branch_weight`（与 CPU/静态路径同一 helper、同一参数顺序）、`prism_layer_lobe_table`、`prism_layer_lobe_return`；瓣采样表 `layer_lobe_u1/cos1/sin1` 由 `rough_transport` 的 CPU 采样表烘焙，测试逐字断言 8 项与 16u 槽位。
+
+**体积实测**（压缩后整段 body / 其中 transport 循环 / HEAD 对照）：
+
+| 层数 | 整段 body | 仅 transport | HEAD 整段 | 备注 |
+|---|---|---|---|---|
+| 2 | 29 992 B | 19 861 B | 31 819 B | 64 KiB ✓ |
+| 3 | 40 767 B | 27 046 B | 43 095 B | 64 KiB ✓ |
+| 4 | 51 454 B | 34 146 B | 54 364 B | 64 KiB ✓ |
+| 5 | 62 293 B | 41 373 B | ≈65.4 KiB（`SourceTooLarge`） | **首次可编译** |
+
+transport 循环边际约 +7.1–7.2 KiB/层（线性），静态 8^4 展开是 4096 倍；64 KiB 硬上限**未提高**。naga 30 `parse_str` + `Validator` 覆盖 2/3/4/5 层 × roughness ∈ {0.0, 1e-8, 0.9, 1.0} × 两种 eta 顺序（1.0→1.5 与 1.5→1.0），全部通过。
+
+`LayeredTransportCost` 语义随之更新（字段名未改，注释写清）：`operations` = 每个不同 (node, scope) 一份语句组；`transport_nodes/scopes` = 计划展开数量（分支维已成运行期循环变量）；`terminal_evaluations` = `prism_layer_prepare(` 调用数 = terminal 数；`leaf_branches` = CPU 参考用的 `interface_lobes` 乘积，GPU 只付 8 次循环迭代。
+
+##### 17.7.49.2 薄膜干涉核心（IR + CPU 分层路径）
+
+- `pkg/prism_render_material/src/thin_film.rs`：`FILM_CHANNEL_WAVELENGTHS_NM = [650, 550, 450]`、`film_reflectance(eta_a, eta_b, film, cosine)`、`film_transmittance(...)`，单层各向同性无损介质的 Airy 求和，`s`/`p` 分别用 `n cosθ` 与 `cosθ / n` 导纳后平均，`T = 1 − R` 精确互补。
+- 退化约定（有测试锁死）：`cosine < 0`（传输已关闭/背面）→ `R=T=0`；`cosine == 0` 是**精确掠射极限** → `R=1,T=0`（与裸 Fresnel 极限一致）；两界面任一 TIR → `R=1,T=0`；Airy 分母退化 → 报全反射而不是相消比值；`thickness_nm == 0` 解析退化为直接 Fresnel（`|Δ| ≤ 1e-5`）。
+- `optical.rs`：`ThinFilm { ior, thickness_nm }`（`new` 校验有限/正/非负）、`OpticalGraphBuilder::{film_interface, rough_film_interface}`、`OpticalProgram::interface_film`、`OpticalGraph::interface_film`（`from_program` 保留）。**膜是 Interface 节点的边信息，不新增节点**；hash 只在有膜时追加 `0xF2 + ior + thickness` 标记，**无膜程序 hash 逐字节不变**（旧 hash 复算测试对比 legacy 流）。
+- CPU 分层路径 `pkg/prism_render_shading/src/layered.rs`：`map_interface`/`interface_beam`/`interface_branch_weight`/`interface_reflection_beam` 增加 `incident_ior: f32` 与 `film: Option<ThinFilm>`，逐通道用 Airy 量替换标量 Fresnel；内部 TIR 判定仍先于膜求值（膜不放宽临界角）。无膜调用传入 `None`，走原标量算式，行为不变。
+
+##### 17.7.49.3 绝对介质栈与体积传输参考
+
+- `pkg/prism_render_material/src/medium_stack.rs`：绝对 IOR 介质栈 `MediumStack { name, layers, substrate }`，`MediumLayer { ior, absorption, scattering, anisotropy, thickness, … }`；上限 `MAX_MEDIUM_STACK_LAYERS = 64`、`MAX_MEDIUM_STACK_BYTES = 64 KiB`、`MAX_MEDIUM_STACK_NAME_BYTES = 96`、`MEDIUM_LAYER_BYTES = 32`；`MediumStackError` 全为稳定枚举。派生量都带物理含义：`sigma_t = absorption + scattering`、`albedo = scattering / sigma_t`、`mean_free_path = 1 / sigma_t`、`attenuation(cosine)`（Beer–Lambert，含各向异性相位无关部分）；`interface_reflectance/exit_reflectance/validate_incident_ior` 用序列 IOR 链检查外部介质一致性（容差 `1e-4`）。版本化 `to_bytes/from_bytes`（首字节版本 + 长度前缀 + 上限先校验）、`content_hash()`。
+- `pkg/prism_render_architecture/src/reference_pt/medium_stack.rs`：独立有界随机游走 `SlabMedium`/`MediumWalkBudget { max_events, max_draws, evaluation_walks }`，HG 各向异性散射（`MAX_HG_ANISOTROPY = 0.9`）、`SlabInterfaces`（开放/反射界面）、`SlabExit`、`SlabAnalytic` 解析对照。19 项测试覆盖：`sigma_s = 0` 时严格 Beer–Lambert、无损白炉 R+T=1、单界面极限无内反射、内反射严格高于单次透过、斜入射（cos 0.6）系列一致、透射沿 10 个平均自由程单调下降、同种子可复现、事件/抽样预算超限返回结构化错误、敌意随机源被拒。
+
+##### 17.7.49.4 统一可回放材质状态图
+
+`pkg/prism_render_material/src/state_graph.rs`：
+
+- 类别固定 9 种（`Wetness, Snow, Ice, Oxidation, Contamination, Temperature, Scratches, Wear, Damage`，`MATERIAL_STATE_KIND_COUNT = 9`），**不用字符串键**；`MaterialStateValues` 是定长数组 + 稀疏转换，`Temperature` 用摄氏度并校验 `[-273.15, 10_000]`，其余在 `[0,1]`。
+- `MaterialStateGraph { name, base, keys }`：`sample_at(time_ms)` 在 base 与关键帧之间**确定性线性插值**（f32 基本运算，早于首帧取 base、晚于末帧取末帧）；`push_key` 要求时间严格递增，重复时间报错而不是静默覆盖；`MAX_STATE_KEYS = 4096`、`MAX_STATE_NAME_BYTES = 96`、`MAX_EDIT_LOG = 1024`。
+- 撤销/重做：`apply(MaterialStateEdit)` / `set_base` / `push_key` / `remove_key` / `undo` / `redo` 返回 revision，两个实例重放同一编辑序列得到相同 `content_hash()`（FNV-1a，NaN 一律拒收）。
+- 版本化 `to_bytes/from_bytes`（`STATE_GRAPH_FORMAT_VERSION = 1`）：先读长度、先校验上限，截断/畸形输入只返回 `Err`；往返逐字节稳定。
+- 网络同步：`diff_since(&other) -> MaterialStateDelta`（`STATE_DELTA_FORMAT_VERSION = 1`，新增/修改/删除关键帧列表）与 `apply_delta`，重复应用同一 delta 幂等。
+- 运行时烘焙：`bake_channels(&values) -> BakedMaterialState`，把状态映射成**有物理含义**的光学量（湿润 → 降低 diffuse、提高光滑度；积雪 → 覆盖度 + 次表面近似；氧化 → 金属度偏移 + 粗糙度；损伤 → 覆盖度下降等），每个常量在源码里有量纲与来源注释，输出全部 clamp 到合法范围。
+
+27 项集成测试（`tests/state_graph.rs`）覆盖：上限"恰好通过 + 超 1 失败"、时间倒退/重复时间/NaN/超长名字全部稳定报错且失败不改图、插值手算断言、确定性重放同 hash、往返逐字节稳定、固定种子畸形字节变异不 panic、delta 幂等与删除/新增正确、烘焙单调性与物理范围。
+
+##### 17.7.49.5 已知限制
+
+- **整段 body 不在 40/56 KiB 之内**（4 层 51 454 B、5 层 62 293 B）：瓶颈是每 terminal 的 bound 参数载荷（约 4.3 KiB/层，形状与 HEAD 相同），transport 循环本身已达标（34 146 / 41 373 B）。要压到 40 KiB 需新增 shader 侧参数打包原语，属于 `native_layered_primitives.wgsl` 的改动，本轮未做。
+- **CPU 计划仍按 8^N 展开**：2/3/4/5 层实测 73/585/4 681/37 449 scopes；`interface_lobes` 与 GPU 瓣数一致（都 8），但 `transport_scopes/nodes` 是参考展开成本，不等于 GPU 成本。惰化需要改 `prism_render_shading` 的 CPU 求值器。
+- **一般 DAG 的 CPU 分配仍会降瓣**（1/2/4/8，受 `MAX_EXPANDED_SCOPES=20`/`MAX_LEAF_BRANCHES=8`/`MAX_STATIC_EXPANDED_NODES=18` 约束）而 GPU 恒 8，成本报告会低估 GPU；线性栈两者一致。该不一致已在 `directional_transport.rs` 的字段/常量文档里明确标注。
+- 同一子树出现在**不同 scope** 时仍各发一份循环体（新增 `shared_subtree_dag_emits_one_loop_body_per_shared_node` 覆盖的是同 scope 共享）。
+- **薄膜只有核心与 CPU 路径**：WGSL 编码（把 Airy 量搬进生成代码）、作者层栈的膜参数与编辑器入口、`instance/schema` 的膜字段都未做；GPU 侧目前仍按标量 Fresnel。
+- **介质栈尚未被分层路径消费**：`MediumStack` 是独立 IR + 参考随机游走，实时分层求值器仍用相对 `eta` 与吸收厚度，没有绝对 IOR 链/体积散射。
+- **状态图没有几何/微位移联动、没有编辑器时间轴 UI、没有 GPU 通道消费**，烘焙输出目前只有 Rust 侧结构体。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

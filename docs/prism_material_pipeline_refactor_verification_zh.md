@@ -4018,3 +4018,65 @@ stale + blocking，undo 后仍 stale，门禁 `ValidationStale`）、
   `Commit` 文本框。
 - 本轮纯 CPU 验证，未改 GPU/app 主帧路径；跨后端 GPU 数值与性能 P50/P95/P99
   多适配器基线、Native 主帧全链 readback 与 CPU golden 仍属后续任务。
+
+## 8.68 2026-12-28 L14（一）通用 DAG 循环式传输生成、薄膜干涉、绝对介质栈与可回放状态图
+
+本轮把「L14 六项次时代能力」中的四项落到代码：分层传输的**循环式 DAG 生成**、**薄膜干涉**（光学 IR + CPU 分层路径）、**绝对介质栈**（IR + 独立体积参考）、**可回放状态图**。全部为 CPU 侧证据，未改 GPU/app 主帧路径，未提交前无回归。
+
+### 8.68.1 结果表
+
+| 套件 | 结果 |
+|---|---|
+| `prism_render_material --lib` | **1066 passed / 0 failed / 0 ignored** |
+| `prism_render_material --tests`（11 个二进制） | **136 passed / 0 failed**（codegen_freshness 19、material_header_abi 6、material_sampler_abi 5、material_vt_source_layout 8、medium_stack 15、pcm_parity 7、s5_abi_cache_invalidation 4、schema_parity 10、shading_plan 33、state_graph 27、surface_abi_mirror 2） |
+| `prism_render_material_authoring --lib --tests`（16 个二进制） | **196 passed / 0 failed** |
+| `prism_render_architecture --lib reference_pt::medium_stack` | **19 passed / 0 failed** |
+| `prism_render_shading --lib layered` | **54 passed / 0 failed** |
+| `prism_render_shading --lib`（全量） | **3510 passed / 1 failed / 6 ignored**，唯一失败是既有无关用例 `reference_pt_adapter::tests::openpbr_cpu_golden_matrix_is_distinct_from_clearcoat_fixture`（他人 `reference_pt/*` 未提交改动造成的浮点漂移 ~4.2e-6 > 3e-6 容差，不在本轮范围） |
+
+### 8.68.2 DAG 循环式生成（`directional_codegen/transport.rs`）
+
+- 生成器改为 `DagEmitter`：两遍 `emit_view(root, 0)` / `emit_light(root, 0)`，记忆化键 **(canonical source index, scope id)**；每个 `Layer` 节点只发**一份** `for (var layer_b{child} = 0u; layer_b{child} < 8u; ...)` 循环体，子树在循环体内展开一次。
+- 分支数改为结构常量：rough-capable 接口恒 8 瓣（`ROUGH_LOBE_COUNT`），smooth 为 1；**codegen 不再读 `plan.interface_lobes`**，CPU 预算（`MAX_EXPANDED_SCOPES = 20` / `MAX_LEAF_BRANCHES = 8` / `MAX_STATIC_EXPANDED_NODES = 18`）只约束 CPU 计划，不再降 GPU 瓣数。
+- 体积（`compact_wgsl` 后整段 body / 仅 transport 循环 / 改动前 HEAD 整段）：
+
+| 层数 | 整段 body | 仅 transport | HEAD 整段 |
+|---|---|---|---|
+| 2 | 29992 | 19861 | 31819 |
+| 3 | 40767 | 27046 | 43095 |
+| 4 | 51454 | 34146 | 54364 |
+| 5 | **62293** | **41373** | 不可达（≈65.4 KiB `SourceTooLarge`） |
+
+  transport 边际 ≈ +7.2 KiB/层（线性）；5 层在**未提高**的 64 KiB 上限内首次可编译。门禁：任意深度整段 `< 64 KiB`、4 层 transport `< 40 KiB`、5 层 transport `< 56 KiB`、`four < two + 24 KiB`、`five < two * 3`。
+- naga 30：新增 `dag_loop_matrix_validates_depths_roughness_and_eta`（层深 2/3/4/5 × roughness ∈ {0.0, 1e-8, 0.9, 1.0} × 两个 eta 顺序 1.0→1.5 / 1.5→1.0，共 32 组）全部 `parse_str` + `Validator` 通过。
+- 行为等价修正：`prism_layer_prepare` 只由 light 遍发一次（此前 view+light 各发一次，导致 2 层栈 prepare 6≠3）；光侧恢复 `cd/ct/cb` 三链并去掉「给 `layer_cb` 预置 top beam」的重复计数；`layer_bw` 只进 view 侧 `layer_so` 与 beam 累加，light 侧 `layer_si` 不带权重。
+- `LayeredTransportCost` 字段名不变、语义见 `directional_transport.rs` 文档：`transport_nodes/scopes` 变回 `plan.nodes/scopes` 长度（分支维变成运行期循环变量），`leaf_branches` 保留 CPU 参考乘积，`terminal_evaluations` = terminal 数（= `prism_layer_prepare` 调用数）。
+
+### 8.68.3 薄膜干涉（`optical.rs` + `thin_film.rs` + layered CPU）
+
+- 光学 IR：`ThinFilm { ior, thickness_nm }`，`ThinFilm::new` 校验有限性；`OpticalGraphBuilder::{film_interface, rough_film_interface}`；`OpticalProgram::{interface_film, interface_roughness, is_rough_capable}`；`OpticalGraph::interface_film` / `from_program` 保留膜信息；hash 以 `0xF2` 标记把膜纳入，**无膜程序 hash 逐字节不变**。
+- Airy 求值：`FILM_CHANNEL_WAVELENGTHS_NM = [650, 550, 450]`，`film_reflectance` / `film_transmittance` 走 s/p 平均的 Airy 公式；退化约定按物理极限：`cosine < 0`（关闭/背面）→ `R = T = 0`；`cosine == 0`（掠射/TIR）→ `R = 1, T = 0`，与裸 Fresnel 一致。
+- 分层 CPU：`Op::Layer` 携带 `film` 与 `incident_ior`，`map_interface` / `interface_beam` / 粗糙反射瓣逐通道使用 Airy；内部 TIR 判定不含膜。
+- 测试：`thin_film`（material）6 项（零厚度退化为裸 Fresnel、`R + T = 1`、相同介质腔体出现半波反反射 `R_red ≤ 1e-5` 与四分之一波共振 `R_red > 0.05`、掠射极限 `R = 1`）；`text/unit/thin_film.rs`（shading）用 f64 oracle 逐通道对拍并修好两处量纲错误（branch weight 是辐射度量 = 功率透射率 × `1/eta²`；互易要各自除以自身 cosine 后再比）。
+
+### 8.68.4 绝对介质栈（`medium_stack.rs` + `reference_pt/medium_stack.rs`）
+
+- `MediumStack`：绝对 IOR 层栈，上限 `MAX_MEDIUM_STACK_LAYERS = 64`、`MAX_MEDIUM_STACK_BYTES = 64 KiB`、`MAX_MEDIUM_STACK_NAME_BYTES = 96`、`MEDIUM_LAYER_BYTES = 32`、`MEDIUM_STACK_VERSION = 1`；提供 `attenuation(cosine)`、`attenuation_for_incident`、`interface_reflectance`、`exit_reflectance`、`validate_incident_ior`、`mean_free_path`、`albedo`、`is_lossless`、`content_hash()`、`to_bytes` / `from_bytes`（截断/越界/非有限值全部结构化报错）。
+- 独立参考（architecture）`reference_pt::medium_stack`：吸收 + 各向同性/HG（`MAX_HG_ANISOTROPY = 0.9`）散射的有界随机游走，带 `MediumWalkBudget`；19 项测试覆盖解析极限（`sigma_s = 0` 时 `T = exp(-sigma_a d / cos) + Fresnel`）、无损白炉 `R + T = 1`、预算耗尽报错。
+
+### 8.68.5 可回放状态图（`state_graph.rs`）
+
+- 9 类状态（`Wetness/Snow/Ice/Oxidation/Contamination/Temperature/Scratches/Wear/Damage`，`MATERIAL_STATE_KIND_COUNT = 9`），温度域 `[-273.15, 10_000] °C`；`MAX_STATE_KEYS = 4096`、`MAX_STATE_NAME_BYTES = 96`、`MAX_EDIT_LOG = 1024`、`STATE_GRAPH_FORMAT_VERSION = 1`、`STATE_DELTA_FORMAT_VERSION = 1`。
+- 确定性插值 `sample_at(time_ms)`、`apply(MaterialStateEdit)` 原子提交 + undo/redo、`diff_since` / `apply_delta`（幂等）、`content_hash()`、`to_bytes` / `from_bytes`、`bake_channels` 输出可解释物理量。
+- 27 项测试：往返/版本/上限/时间序/时间外插/温度域/undo-redo/delta 幂等/损坏字节/非有限值。
+
+### 8.68.6 已知限制（不粉饰）
+
+1. **整段 body 未达 40/56 KiB 门**：4 层 51454 > 40960、5 层 62293 > 57344；瓶颈是每 terminal 的 bound 参数载荷（≈4.3 KiB/层，形状与 HEAD 相同），transport 循环本身已达标。压到 40 KiB 需要新增 shader 侧原语（例如 `native_layered_primitives.wgsl` 里的 vec3-of-parameter-words helper），本轮未做。
+2. **CPU 计划仍按 8^N 展开**：2/3/4/5 层分别是 73/585/4681/**37449** scopes（5 层 74897 nodes）。GPU 侧不再付这个成本，但 `plan` 的 `transport_scopes/nodes` 仍是参考展开成本；要惰化需改 `prism_render_shading` 的 CPU 求值器。
+3. **一般 DAG 的 CPU 分配仍会降瓣**（1/2/4/8，受 20/8/18 预算约束）而 GPU 恒 8 → 成本报告会低估 GPU；线性栈两者一致。
+4. **不同 scope 的共享子树仍重复展开**：记忆化只复用 `(source, scope)` 相同的情形。
+5. **薄膜只有 CPU 路径**：无 WGSL 编码、无 authoring/编辑器参数入口。
+6. **介质栈尚未被分层路径消费**：目前是独立 IR + 独立参考，与 `OpticalProgram` 的 gap 语义未合并。
+7. **状态图无 UI/GPU 消费**：`bake_channels` 尚未接到材质输入。
+8. 本轮所有构建都串行复用仓库 `target`（`--jobs 1`、`CARGO_INCREMENTAL=0`、`CARGO_PROFILE_TEST_DEBUG=0`）；期间磁盘一度只剩 303 MiB，删除 `target/debug/incremental` 与 `target/sg-verify` 后恢复到 1.3 GiB，**未做全量 `cargo clean`**。未运行 `prism_render_app` 的 GPU 运行时测试（仅 `cargo check -p prism_render_app` 通过），GPU 数值与性能证据仍属后续任务。

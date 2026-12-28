@@ -62,27 +62,55 @@ pub struct TransportScope {
     /// Total number of GGX branches of the crossed interface.
     ///
     /// Rough-capable interfaces in a linear layer stack receive the full
-    /// `ROUGH_LOBE_COUNT` (eight) branches; general DAG fallbacks receive a
-    /// deterministic budgeted branch count (see
-    /// `DirectionalTransportPlan::interface_lobes`, one of `1`, `2`, `4`, `8`),
-    /// further reduced from the outside in when the expanded plan would exceed
-    /// the static WGSL node budget. Their lobe normals are evaluated at runtime
-    /// from the interface roughness input.
+    /// `ROUGH_LOBE_COUNT` (eight) branches; general DAGs receive a
+    /// deterministic budgeted branch count in the CPU plan (see
+    /// `DirectionalTransportPlan::interface_lobes`, one of `1`, `2`, `4`, `8`).
+    /// Codegen ignores that number and always emits an eight-iteration runtime
+    /// loop, so this value is a reference/cost figure rather than the GPU trip
+    /// count. Their lobe normals are evaluated at runtime from the interface
+    /// roughness input.
     pub branch_count: usize,
 }
 
-/// Hard bounds on a budgeted general-DAG transport plan. Linear layer stacks
-/// emit runtime loops and are only bounded by the caller's evaluation budget
-/// (plus the WGSL source budget enforced by codegen).
+// Budgets below bound the **CPU transport plan**, not the generated WGSL.
+//
+// Codegen emits one runtime branch loop per rough-capable interface, so the
+// generated text is linear in the number of (node, scope) pairs and never in the
+// product of branch counts. The plan is still expanded (one scope per branch)
+// because it doubles as the CPU reference and as the input of the compile-cost
+// report, so these limits keep that expansion bounded.
+//
+// Cost-report mapping (`prism_render_shading::layered::LayeredTransportCost` is
+// compiled by the CPU evaluator, which this crate cannot change):
+//
+// | CPU cost field         | CPU meaning                                   | DAG loop counterpart |
+// |------------------------|-----------------------------------------------|----------------------|
+// | `operations`           | active evaluation ops                         | one emitted statement group per distinct (node, scope) |
+// | `transport_nodes`      | expanded nodes, every rough branch enumerated | `plan.nodes.len()`: one node per (node, scope), the branch dimension is a runtime loop |
+// | `transport_scopes`     | expanded scopes, one per rough branch         | `plan.scopes.len()`: one scope per interface crossing |
+// | `terminal_evaluations` | terminal evaluations in the expansion         | number of `prism_layer_prepare(` calls, i.e. one per terminal |
+// | `leaf_branches`        | max product of branch counts along one path   | `interface_lobes` product for the CPU reference; the GPU pays 8 loop iterations, not 8 copies of text |
+//
+// One divergence remains and is deliberate: the CPU plan still enumerates one
+// scope per branch combination (measured on a rough two/three/four/five layer
+// stack: 73 / 585 / 4 681 / 37 449 scopes), so its cost report grows like
+// `8^N`. The generated WGSL grows linearly (about 7 KiB of transport text per
+// layer) because the branch index is a loop variable there. Making the plan
+// itself lazy would change the CPU evaluator in `prism_render_shading`, which is
+// outside this crate's contract; until then, read `transport_scopes` and
+// `transport_nodes` as reference-expansion cost, not as GPU cost.
+//
+/// Hard bound on the number of scopes in a budgeted general-DAG plan.
 pub const MAX_EXPANDED_SCOPES: usize = 20;
 /// Maximum product of rough interface branch counts along one optical path for
-/// budgeted general-DAG fallback allocation.
+/// the budgeted general-DAG CPU plan.
 pub const MAX_LEAF_BRANCHES: u64 = 8;
-/// Maximum number of expanded transport nodes for a general-DAG fallback.
+/// Maximum number of expanded transport nodes for a general-DAG CPU plan.
 ///
-/// General-DAG graphs are lowered to static WGSL (one branch per node), so the
-/// node count directly bounds the generated source. Linear layer stacks emit
-/// runtime loops and are not subject to this cap.
+/// This used to bound generated WGSL because a general DAG was lowered to one
+/// branch per node. The runtime loop emitter removed that coupling: a general
+/// DAG emits one loop body per (node, scope) pair, so the cap only keeps the
+/// reference expansion (and the cost report derived from it) finite.
 pub const MAX_STATIC_EXPANDED_NODES: usize = 18;
 
 /// One layer of a linear layer stack, outermost first.
@@ -173,6 +201,15 @@ pub struct DirectionalTransportPlan {
     pub scopes: Vec<TransportScope>,
     /// Deterministically allocated GGX branch count for each rough-capable
     /// interface node (one of `1`, `2`, `4`, `8`).
+    ///
+    /// This is the **CPU/reference** allocation: it decides how many scopes the
+    /// reference expansion walks and therefore how much the compile-cost report
+    /// charges. It is *not* what codegen loops over — the runtime emitter emits
+    /// one branch loop per rough-capable interface and always uses
+    /// `ROUGH_LOBE_COUNT` (`8`) iterations, because a loop costs one body of
+    /// text regardless of its trip count. For linear layer stacks the two agree
+    /// (both eight); for general DAGs the GPU evaluates eight lobes while the
+    /// CPU plan may evaluate fewer (see the constants below).
     pub interface_lobes: BTreeMap<OpticalNodeId, usize>,
     /// Index of the final evaluation.
     pub root: usize,
@@ -182,9 +219,11 @@ impl DirectionalTransportPlan {
     /// Expand response edges only. ParameterBlend leaves stay parameter inputs.
     /// `max_evaluations` bounds discoveries before stack/map growth and is not a
     /// layer-count limit; offline consumers can supply their own finite budget.
-    /// For general DAGs the returned plan also respects the static WGSL node
-    /// budget (`MAX_STATIC_EXPANDED_NODES`), because codegen lowers one
-    /// statement group per expanded node instead of a runtime loop.
+    /// The returned plan also respects the scope/node budgets
+    /// (`MAX_EXPANDED_SCOPES`, `MAX_STATIC_EXPANDED_NODES`) because it is the
+    /// reference expansion used by the CPU evaluator and the cost report.
+    /// Generated WGSL no longer grows with the plan: codegen emits one runtime
+    /// loop body per (node, scope) pair.
     pub fn compile(
         program: &OpticalProgram,
         max_evaluations: usize,
@@ -214,7 +253,7 @@ impl DirectionalTransportPlan {
             let mut changed = false;
             for id in &order {
                 let count = interface_lobes[id];
-                if count >= crate::rough_transport::ROUGH_LOBE_COUNT {
+                if count >= ROUGH_LOBE_COUNT {
                     continue;
                 }
                 let mut trial = interface_lobes.clone();
