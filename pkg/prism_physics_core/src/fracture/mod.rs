@@ -43,7 +43,7 @@ pub mod predicates;
 pub mod rng;
 pub mod voronoi;
 
-pub use config::FractureConfig;
+pub use config::{FractureConfig, FractureConfigError, MAX_FRACTURE_SEEDS};
 pub use fragment::Fragment;
 pub use mass::MassProperties;
 pub use pattern::{scatter_impact, scatter_uniform};

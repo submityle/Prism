@@ -18,11 +18,17 @@ use crate::fracture::rng::DeterministicRng;
 use crate::math::scalar::Real;
 
 /// Scatters `config.seed_count` sites uniformly inside the box `min..=max`.
+///
+/// The effective count is clamped to
+/// [`MAX_FRACTURE_SEEDS`](crate::fracture::config::MAX_FRACTURE_SEEDS) so an
+/// absurd authored `seed_count` cannot overflow the initial capacity or the
+/// quadratic decomposition downstream.
 #[must_use]
 pub fn scatter_uniform(min: Vec3, max: Vec3, config: &FractureConfig) -> Vec<Vec3> {
     let mut rng = DeterministicRng::new(config.rng_seed);
-    let mut sites = Vec::with_capacity(config.seed_count);
-    for _ in 0..config.seed_count {
+    let count = config.effective_seed_count();
+    let mut sites = Vec::with_capacity(count);
+    for _ in 0..count {
         sites.push(rng.next_in_box(min, max));
     }
     apply_jitter(&mut sites, config.seed_jitter);
@@ -37,8 +43,9 @@ pub fn scatter_uniform(min: Vec3, max: Vec3, config: &FractureConfig) -> Vec<Vec
 #[must_use]
 pub fn scatter_impact(min: Vec3, max: Vec3, impact: Vec3, config: &FractureConfig) -> Vec<Vec3> {
     let mut rng = DeterministicRng::new(config.rng_seed);
+    let count = config.effective_seed_count();
     let clustered = clustered_count(config);
-    let mut sites = Vec::with_capacity(config.seed_count);
+    let mut sites = Vec::with_capacity(count);
 
     for _ in 0..clustered {
         let offset = Vec3::new(
@@ -48,7 +55,7 @@ pub fn scatter_impact(min: Vec3, max: Vec3, impact: Vec3, config: &FractureConfi
         ) * config.impact_cluster_radius;
         sites.push((impact + offset).clamp(min, max));
     }
-    for _ in clustered..config.seed_count {
+    for _ in clustered..count {
         sites.push(rng.next_in_box(min, max));
     }
     apply_jitter(&mut sites, config.seed_jitter);
@@ -56,11 +63,21 @@ pub fn scatter_impact(min: Vec3, max: Vec3, impact: Vec3, config: &FractureConfi
 }
 
 /// Number of clustered seeds implied by the impact-cluster fraction.
+///
+/// Bounded by [`effective_seed_count`](FractureConfig::effective_seed_count), so
+/// it can never exceed the sites [`scatter_impact`] actually produces.
 #[must_use]
 pub fn clustered_count(config: &FractureConfig) -> usize {
-    let frac = config.impact_cluster_fraction.clamp(0.0, 1.0);
-    let n = (config.seed_count as Real) * frac;
-    (n as usize).min(config.seed_count)
+    let count = config.effective_seed_count();
+    let frac = if config.impact_cluster_fraction.is_finite() {
+        config.impact_cluster_fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let n = (count as Real) * frac;
+    // `as` from a float saturates in Rust, so a NaN/huge `frac` cannot trap;
+    // the explicit clamp keeps the value inside the produced site range.
+    (n as usize).min(count)
 }
 
 /// Adds a deterministic per-index symbolic perturbation to every site so that

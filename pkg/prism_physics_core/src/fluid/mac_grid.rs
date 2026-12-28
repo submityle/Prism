@@ -69,16 +69,120 @@ pub struct MacGrid {
     cell: Vec<CellType>,
 }
 
+/// Maximum number of cells (and of face samples per component) a [`MacGrid`]
+/// may allocate.
+///
+/// Fluid grid dimensions are authored values, so every buffer size is derived
+/// from them; the cap turns an absurd or overflowing request into a typed error
+/// before four face buffers and a cell table are allocated. 4 Mi cells is a
+/// ~160³ grid, well beyond what the CPU projection solver can step in a frame.
+pub const MAX_CELLS: usize = 1 << 22;
+
+/// A [`MacGrid`] request that cannot be allocated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MacGridError {
+    /// A dimension product overflowed [`usize`].
+    SizeOverflow,
+    /// A face or cell count exceeded [`MAX_CELLS`].
+    TooManyCells {
+        /// The offending count.
+        cells: usize,
+        /// The configured cap.
+        max: usize,
+    },
+    /// The cell spacing was zero, negative, or non-finite.
+    InvalidSpacing {
+        /// The rejected spacing.
+        dx: Real,
+    },
+    /// A grid dimension was zero.
+    ZeroDimension {
+        /// Name of the offending dimension.
+        axis: &'static str,
+    },
+}
+
+impl core::fmt::Display for MacGridError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            MacGridError::SizeOverflow => {
+                write!(f, "fluid grid dimensions overflow the platform word size")
+            }
+            MacGridError::TooManyCells { cells, max } => {
+                write!(f, "fluid grid needs {cells} samples, exceeding the cap of {max}")
+            }
+            MacGridError::InvalidSpacing { dx } => {
+                write!(f, "fluid grid spacing must be finite and positive, got {dx}")
+            }
+            MacGridError::ZeroDimension { axis } => {
+                write!(f, "fluid grid extent `{axis}` must be non-zero")
+            }
+        }
+    }
+}
+
+/// Returns `(nu, nv, nw, nc)` — the face sample counts of the three staggered
+/// components and the cell count — or [`None`] if any product overflows.
+fn face_counts(nx: usize, ny: usize, nz: usize) -> Option<(usize, usize, usize, usize)> {
+    let nc = nx.checked_mul(ny)?.checked_mul(nz)?;
+    let nu = nx.checked_add(1)?.checked_mul(ny)?.checked_mul(nz)?;
+    let nv = nx.checked_mul(ny.checked_add(1)?)?.checked_mul(nz)?;
+    let nw = nx.checked_mul(ny)?.checked_mul(nz.checked_add(1)?)?;
+    Some((nu, nv, nw, nc))
+}
+
 impl MacGrid {
     /// Creates a grid whose cells are all [`CellType::Air`] and whose
     /// velocities are zero.
+    ///
+    /// Dimensions and spacing are authored values, so this constructor is
+    /// **total**: when `nx * ny * nz` overflows [`usize`], when any face or cell
+    /// count exceeds [`MAX_CELLS`], when a dimension is zero, or when `dx` is
+    /// not a finite positive spacing, it returns a well-defined minimal `1×1×1`
+    /// grid instead of panicking in `vec![0.0; n]`. A zero-extent grid is not a
+    /// valid fallback: the trilinear stencils clamp against `nodes - 1`, which
+    /// would underflow. Use [`MacGrid::try_new`] when the caller needs to
+    /// distinguish these cases.
     #[must_use]
     pub fn new(nx: usize, ny: usize, nz: usize, dx: Real, origin: Vec3) -> MacGrid {
-        let nu = (nx + 1) * ny * nz;
-        let nv = nx * (ny + 1) * nz;
-        let nw = nx * ny * (nz + 1);
-        let nc = nx * ny * nz;
-        MacGrid {
+        match Self::try_new(nx, ny, nz, dx, origin) {
+            Ok(grid) => grid,
+            Err(_) => Self::minimal(dx, origin),
+        }
+    }
+
+    /// Builds a grid, reporting authored dimensions that cannot be allocated.
+    ///
+    /// Every face/cell count is computed with checked multiplication and capped
+    /// at [`MAX_CELLS`] before any buffer is allocated. `dx` must be finite and
+    /// positive: the pressure and transfer kernels divide by it, so a zero or
+    /// non-finite spacing would poison the whole velocity field with `NaN`.
+    pub fn try_new(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        dx: Real,
+        origin: Vec3,
+    ) -> Result<MacGrid, MacGridError> {
+        for (axis, extent) in [("x", nx), ("y", ny), ("z", nz)] {
+            if extent == 0 {
+                return Err(MacGridError::ZeroDimension { axis });
+            }
+        }
+        if !dx.is_finite() || dx <= 0.0 {
+            return Err(MacGridError::InvalidSpacing { dx });
+        }
+        let (nu, nv, nw, nc) =
+            face_counts(nx, ny, nz).ok_or(MacGridError::SizeOverflow)?;
+        for count in [nu, nv, nw, nc] {
+            if count > MAX_CELLS {
+                return Err(MacGridError::TooManyCells {
+                    cells: count,
+                    max: MAX_CELLS,
+                });
+            }
+        }
+        Ok(MacGrid {
             nx,
             ny,
             nz,
@@ -94,6 +198,35 @@ impl MacGrid {
             v_weight: vec![0.0; nv],
             w_weight: vec![0.0; nw],
             cell: vec![CellType::Air; nc],
+        })
+    }
+
+    /// The minimal grid returned by [`MacGrid::new`] when its arguments cannot
+    /// be allocated: one cell, zero velocity, and a sanitized positive spacing.
+    ///
+    /// Zero extents are deliberately *not* the fallback. The interpolation and
+    /// sampling kernels clamp against `extent - 1`, so a zero-extent grid would
+    /// make `i32::clamp` panic on every query.
+    fn minimal(dx: Real, origin: Vec3) -> MacGrid {
+        let dx = if dx.is_finite() && dx > 0.0 { dx } else { 1.0 };
+        MacGrid {
+            nx: 1,
+            ny: 1,
+            nz: 1,
+            dx,
+            origin,
+            // Face counts for 1×1×1: u = (nx+1)·ny·nz = 2, v = nx·(ny+1)·nz = 2,
+            // w = nx·ny·(nz+1) = 2, cells = 1.
+            u: vec![0.0; 2],
+            v: vec![0.0; 2],
+            w: vec![0.0; 2],
+            u_saved: vec![0.0; 2],
+            v_saved: vec![0.0; 2],
+            w_saved: vec![0.0; 2],
+            u_weight: vec![0.0; 2],
+            v_weight: vec![0.0; 2],
+            w_weight: vec![0.0; 2],
+            cell: vec![CellType::Air; 1],
         }
     }
 

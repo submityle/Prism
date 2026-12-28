@@ -36,14 +36,25 @@ use crate::fracture::polyhedron::ConvexPolyhedron;
 ///
 /// With zero or one site the whole `bounds` is returned as a single fragment
 /// (there is nothing to cut against).
+///
+/// Non-finite sites are ignored before any bisector is built: a `NaN` site would
+/// otherwise produce `NaN` bisector planes, and the resulting half-space
+/// intersection has no defensible geometric meaning. When every site is
+/// rejected the box is returned whole (using the bounds centroid, or an empty
+/// result if the bounds themselves are non-finite).
 #[must_use]
 pub fn fracture_convex(
     bounds: &ConvexPolyhedron,
     sites: &[Vec3],
     config: &FractureConfig,
 ) -> Vec<Fragment> {
+    let finite_sites: Vec<Vec3> = sites.iter().copied().filter(|s| s.is_finite()).collect();
+    let sites = finite_sites.as_slice();
     if sites.len() <= 1 {
         let site = sites.first().copied().unwrap_or_else(|| bounds.centroid());
+        if !site.is_finite() {
+            return Vec::new();
+        }
         return vec![Fragment::new(bounds.clone(), site)];
     }
 
