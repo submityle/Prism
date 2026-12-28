@@ -3961,3 +3961,60 @@ document/revision/undo/redo，不留半成品。深度扫描迭代零分配，�
 先报 `InvalidIndex` 再报 `max_layers`；`LayerStackError` 新增变体，外部穷尽 match 会破
 （工作区内已核查无此情况）。未发现既有可复现 panic/越界，本轮消除的是三条未设界的
 资源放大路径。
+
+## 8.67 2026-12-28 L13 发布前自动参考验证门禁与编辑器材质面板
+
+**8.67.1 验证结果**
+
+| 目标 | 命令 | 结果 |
+|---|---|---|
+| `prism_render_material_authoring` 全目标 | `cargo test --offline -p prism_render_material_authoring --jobs 1 --lib --all-targets` | **196 passed / 0 failed**（16 个测试二进制：lib 21、archetypes 2、artifact 17、compile_report_layered_cost 7、evaluator 12、layer_stack 16、layer_stack_artifact 11、layer_stack_exterior 9、layer_stack_session 5、layer_stack_untrusted 13、layer_stack_validation 10、layer_stack_workbench 18、materialx 33、openpbr_reduction 4、optical_reference 11、procedural 7） |
+| `prism_editor_app` lib | `cargo test --offline -p prism_editor_app --jobs 1 --lib` | **107 passed / 0 failed**（基线 97：96 通过 + 1 条既有失败断言；新增 10 个面板测试） |
+
+构建使用仓库共享 `target`，`CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
+CARGO_PROFILE_DEV_DEBUG=0 --jobs 1 --offline`；未 `cargo clean`。唯一无关 warning 来自
+他人改动 `pkg/prism_render_architecture/src/render_fabric/compile.rs:1204` 的未使用
+`referenced`。`cargo clippy -p prism_editor_app --lib` 在依赖 crate 既有 deny lint
+（`approximate value of f32::consts::FRAC_1_SQRT_2`）处失败，非本轮引入，改用
+`cargo check -p prism_editor_app --lib` 对 `material_panel.rs` 零警告替代。
+
+**8.67.2 新增门禁测试（authoring，7 项）**
+
+`publish_gate_refuses_unvalidated_workbench_as_incomplete`、
+`publish_gate_admits_passed_validation_and_the_view_summarizes_it`、
+`publish_gate_rejects_failed_validation_with_a_stable_diagnostic`（eta 1.1 vs
+exterior 1.0 → `Failed`，断言 `Rejected` + `ValidationNotAuthorized` 且
+`expect_err` 保证不返回 `Ok`）、
+`publish_gate_marks_a_recorded_validation_stale_after_an_edit`（改 roughness 后
+stale + blocking，undo 后仍 stale，门禁 `ValidationStale`）、
+`publish_gate_refuses_exhausted_budget_validation`（`bounded_within(Duration::ZERO)`
+→ `Incomplete` → `ValidationIncomplete`）、
+`publish_gate_refuses_a_blocked_preview_before_consulting_validation`、
+`publish_gate_allows_passed_with_warnings_and_keeps_the_report`。
+视图版本断言改为引用 `LAYER_STACK_WORKBENCH_VIEW_VERSION`；同一常量漂移也修正了
+`tests/compile_report_layered_cost.rs` 里硬编码的 `preview.version == 3`。
+
+**8.67.3 新增面板测试（editor，10 项）**
+
+`exterior_declare_shows_values_and_steps_apply`、
+`exterior_steps_clamp_at_physical_limits`、
+`exterior_clear_restores_undeclared`、
+`exterior_rejects_invalid_commits_without_editing`（NaN/负吸收/负厚度/`ior=0` 全拒，
+层栈与 undo 历史不变）、`exterior_edits_are_undoable`、
+`layered_costs_are_rendered_from_real_observations`、
+`layered_cost_exceeded_row_is_marked`、`layered_cost_rows_carry_budget_status`、
+`layered_costs_are_unavailable_when_the_preview_has_none`（`Unknown` → `unknown`、
+`Unverified`、完全不可用三态）、
+`validation_summary_reports_passed_failed_and_stale`。
+
+**8.67.4 限制与遗留**
+
+- 面板只呈现门禁所需证据，**没有**新增“发布”按钮：真正的发布/落盘仍由
+  `preview_for_publish` 的调用方决定（刻意不在 UI 层偷偷发布）。
+- 视图里的验证摘要有损（status/stale/blocking/issues/error/report_version），逐 check
+  明细要 `recorded_validation()`；若面板需要展示逐项 check，可加 v5 字段。
+- 门禁不记录状态，`from_layer_stack` 后必须先 `validate_and_record`，旧调用方多一步。
+- 外部介质的步进下界钉在 1.0（真空），模型本身只要求有限正数；需要 < 1 的介质请用
+  `Commit` 文本框。
+- 本轮纯 CPU 验证，未改 GPU/app 主帧路径；跨后端 GPU 数值与性能 P50/P95/P99
+  多适配器基线、Native 主帧全链 readback 与 CPU golden 仍属后续任务。

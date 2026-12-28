@@ -3467,6 +3467,85 @@ L9 在 L7/L8 的实时分层物理与作者工作台基础上补齐两条工程�
   而不是 `unexpected child element`）；`insert_layer` 先报 `InvalidIndex` 再报
   `max_layers`（更可诊断）。
 
+#### 17.7.48 L13：发布前自动参考验证门禁与编辑器材质面板（2026-12-28）
+
+**17.7.48.1 验证从“可调用 API”变成发布门禁（作者视图 v4）**
+
+- 问题不是缺少验证，而是缺少**强制**：L9 交付的 `validate_layer_stack` 只是编辑器
+  “按需可调用”的能力，作者可以保存、导出、交给下游一份从未验证或验证失败的作品，
+  链路里没有任何一处会说“不”。L13 把这份证据接成发布前门禁。
+- `LAYER_STACK_WORKBENCH_VIEW_VERSION` 3 → 4，
+  `LayerStackWorkbenchView.validation: Option<LayerStackWorkbenchValidation>`，
+  字段为 `validated_revision`、`stale`、`status`、`blocking`、`issues`、`error`、
+  `report_version`。**`None` 表示从未验证**，不是“验证通过”——没有证据就不许伪装成
+  通过。`stale` 由「记录 revision ≠ 当前 revision」与编辑置位两路共同判定，
+  `blocking = stale || status.blocks_publish()`。
+- 记录语义：`validate_and_record` / `validate_bounded_and_record` 写入“revision +
+  完整报告”；任何成功编辑（`apply_edit`/`apply_edits`/undo/redo）**只把记录标脏、
+  不清除**，因此人还能看到上一次测到的数字，而门禁会拒绝过期证据。验证失败不覆盖
+  旧记录（避免把“上次通过”洗掉）。
+- 门禁三态：`preview_for_publish(&self, profile, replacement) ->
+  Result<LayerStackPreview, LayerStackPublishError>`。
+  1. 栈读取失败 → `Stack(LayerStackError)`；
+  2. 目标不 admit（含 bound 源码超 64 KiB、能力缺失等）→
+     `Refused{PreviewBlocked}`，拒绝里带**原样报告**，因为既有诊断已经说明原因，
+     不再叠一个新码；
+  3. 否则查记录：无记录 → `ValidationMissing`，revision 不符或已标脏 →
+     `ValidationStale`，`Failed` → `ValidationFailed`，`Incomplete` →
+     `ValidationIncomplete`；只有 `Passed` / `PassedWithWarnings` 且新鲜才返回
+     `Ok(preview)`。
+  `LayerStackPublishRejection::is_rejected()` 为
+  `PreviewBlocked | ValidationFailed`（硬拒绝，诊断 decision = `Rejected`）；
+  `ValidationMissing/Stale/Incomplete` 是证据不足（`Incomplete`）。**没有任何一条
+  分支会退化成静默通过**，这是本轮最重要的语义。
+- 可判定性：验证驱动的拒绝在报告末尾追加稳定诊断
+  `CompileReportDiagnosticCode::ValidationNotAuthorized`（声明在枚举末尾以保持既有
+  确定序稳定），并重算 `report.decision`（`Rejected` > `Incomplete` > `Admitted`），
+  因此只读报告也能判定“为什么被拒”。`LayerStackPublishRefusal` 暴露
+  `reason`/`report`/`issues`/`diagnostics()`/`gate_diagnostic()`，`Display` 形如
+  `layer stack publish refused (validation_failed): <reason>`。
+- `LayerStackValidationStatus::blocks_publish()` 明确定义只有
+  `Incomplete | Failed` 阻塞；`PassedWithWarnings` 允许发布并把警告留在报告里由人
+  判断（例：`eta_a=1.0005` 对 `exterior_ior=1.0`，落在 1e-4 容差外、1e-3 失败阈内
+  的 `ior_chain` Warn）。`tests/layer_stack_workbench.rs` 新增 7 个门禁测试覆盖：
+  未验证 → `Incomplete`、`Passed` → `Ok`、`Failed` → `Rejected` +
+  `ValidationNotAuthorized`（用 `expect_err` 锁死“不得返回 Ok”）、编辑后 stale →
+  `ValidationStale`、`bounded_within(Duration::ZERO)` 预算耗尽 → `ValidationIncomplete`、
+  预览阻塞先于验证判断、`PassedWithWarnings` 允许并保留报告。
+- 已知代价：门禁读 `&self`、不写状态；`from_layer_stack` 之后必须先
+  `validate_and_record` 否则一律 `ValidationMissing`（刻意的 fail-closed，旧调用方
+  多一步）；视图里的验证摘要是**有损**投影（无逐 check 明细），完整报告需
+  `recorded_validation()`。
+
+**17.7.48.2 编辑器材质面板：外部介质、分层成本与验证摘要**
+
+- 外部介质行：状态行
+  `exterior medium: declared ior=… absorption=[…] thickness=…` 或
+  `exterior medium: undeclared (implicit vacuum; first edit starts from ior=…)`。
+  首次声明的基准取**最上层 interface 的 `eta_a`** 并 clamp 到 ≥ 1.0，让声明后 IOR
+  链保持连续；吸收与厚度从精确无损（`[0,0,0]`、`0`）起步。
+- 动作键 `material:exterior:declare|clear`、`material:exterior:ior`
+  （`±0.01`）、`material:exterior:absorption`（每通道 `±0.05`）、
+  `material:exterior:thickness`（`±0.01`）以及三个 `Commit` 文本框。所有编辑都经
+  `LayerStackWorkbench::set_external_medium` 走原子编辑管线：失败只写 `status`，
+  文档、revision、undo/redo 历史不变；成功后 `validation_is_stale()` 为真（复用
+  workbench 的字段化 stale，不另造一套）。步进用 1e4 定点取整后再构造
+  `ExteriorMedium`，避免 f32 累积误差把值推出合法域；非法输入（NaN/inf、`ior<=0`、
+  负吸收、负厚度、吸收×厚度溢出）由 `ExteriorMedium::new` 在落盘前拒绝。
+- 分层成本行：把编译报告里的 5 个 `LayeredTransport*` 资源渲染成
+  `layered cost nodes: 17 budget=WithinLimit limit=1024`；`Known` → 数字、
+  `Estimated` → `est n`、`Unknown` → `unknown`，`budget=` 取
+  `WithinLimit|Exceeded|Unverified`，无决策时 `not_reported`，`Exceeded` 前缀 `! `。
+  一项观测都没有时只给一行 `layered costs: unavailable (<reason>)`，原因按
+  source blocker → blocking reason → “阻塞但未记账”/“本预览没有分层传输”排序，
+  **绝不把 `Unknown` 渲染成 0**。
+- 验证摘要行：`not run` / `passed (rev N)` / `FAILED (rev N) - codes: …` /
+  `stale (last passed at rev N, current rev M)` / `error - …`。只读面板自身保存的
+  报告与 `validation_is_stale()`，渲染期不重跑验证（面板绘制不能变成采样任务）。
+- 布局约束：新增行整体放在既有 preview/layer 行**之后**。此前把新行插在 layer 行
+  之前，4 个既有点击测试因 `material:layer:coat` 被挤出 900px 面板可视区而失败——
+  这是可复现证据，说明面板布局是有行为契约的，不是纯样式。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
