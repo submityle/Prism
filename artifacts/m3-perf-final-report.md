@@ -88,6 +88,29 @@ failing with `-0.19998573 != 0.2`. It was fixed in `bebe1e8ccc` by computing
 joint has an enabled limit — the two paths are documented bit-identical, so the
 fallback trades speed only.
 
+## Commit attribution correction
+
+One 19-line change of mine landed inside another author's commit. The change to
+`pkg/prism_physics_core/tests/island_allocation.rs` that splits the allocation
+check into `ContactConstraint::build_serial` (exactly one allocation) plus a
+`manifolds.len().div_ceil(1024) + 2` bound for the parallel build — and adds
+`#[cfg(not(feature = "parallel"))] assert_eq!(allocations, 1, ...)` — is **mine**
+and is recorded in `4ddd002d09`, whose message describes only a ragdoll/clippy
+fix. It was staged explicitly but another session committed its own staged paths
+in the same window and picked up mine with them; history is not being rewritten
+because this branch is shared with concurrent sessions. The content in `HEAD` is
+correct and the invariant it pins is the one described under "Regression guards"
+below.
+
+Related caveat on what the equivalence tests actually prove: the
+serial-vs-parallel comparisons in `tests/parallel_narrow_phase.rs` are only
+meaningful under `--features parallel`. On a default-feature build (`default =
+["std"]` in `pkg/prism_physics_core/Cargo.toml`) there is no thread pool, so both
+sides of every comparison run the serial code — the tests still execute and still
+assert (they are not skipped), they simply compare the serial path against
+itself. Bit-identity of the parallel plane pass and the parallel constraint build
+is verified by the `--features parallel` run, not by the default-feature run.
+
 ## The `sample` decomposition (why the frame is where it is)
 
 After the parallel passes, field/awake, `sample scale_10k 10 5` (by **process
