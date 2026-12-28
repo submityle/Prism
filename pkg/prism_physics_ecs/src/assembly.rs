@@ -58,9 +58,23 @@ fn remap_targets_available(
     })
 }
 
+/// Starts one fixed tick at the ownership handoff boundary: retires the previous
+/// tick's diagnostics and then settles every pending core split report before
+/// ordinary reconciliation can observe a retired proxy. Explicit ECS split
+/// requests remain synchronous and are handled by [`process`].
+pub(crate) fn begin_tick(world: &mut World) {
+    world.init_resource::<AssemblyDiagnostics>();
+    world.resource_mut::<AssemblyDiagnostics>().issues.clear();
+    consume_break_reports(world);
+}
+
 /// Consume core-generated split reports before ordinary reconciliation can
 /// observe a retired proxy. This is the ownership handoff boundary for
 /// automatic breakage; explicit ECS split requests remain synchronous.
+///
+/// Reports and the diagnostics they produce are appended, never cleared here:
+/// this function is also called from Step and Writeback, and a report settled
+/// there must stay observable until the next [`begin_tick`].
 pub(crate) fn consume_break_reports(world: &mut World) {
     world.init_resource::<RigidAssemblies>();
     world.init_resource::<ManagedAssemblies>();
@@ -182,8 +196,25 @@ pub enum AssemblyIssue {
     RigidBodyOwned,
     /// Ownership modes, aero/ragdoll/handoff ownership or untracked joints conflict.
     OwnershipConflict,
+    /// The entity owns aero surfaces sampled in body-local frames. A shared
+    /// proxy cannot report per-member surface frames, so the request is refused
+    /// instead of aliasing one aero body onto every member.
+    AeroOwned,
+    /// The entity is part of an articulation handoff, which keeps its own
+    /// generational body records. Merging would let two owners write the same
+    /// handle, so the request is refused.
+    ArticulationOwned,
+    /// A requested entity is a part of an authored [`EcsRagdoll`]. Ragdoll
+    /// constraints operate on per-part bodies, which a shared proxy cannot
+    /// represent; split the part first or attach the ragdoll before merging.
+    RagdollOwned,
     /// A graph-only break limit lacks a solver joint identity for boundary loads.
     BreakableJointUnsupported,
+    /// A joint that core collapsed as an ordinary weld gained a break policy
+    /// after the merge. The proxy cannot measure loads for a disabled weld, so
+    /// the assembly is released before its next solver boundary and the joint
+    /// becomes effective again on the restored bodies.
+    BreakableJointRegistered,
     /// Per-leaf sensor response is not represented by core compound policies.
     SensorUnsupported,
     /// A managed proxy was changed externally without an ECS split report.
@@ -212,7 +243,9 @@ pub struct AssemblyDiagnostic {
 /// Latest fixed Sync assembly diagnostics. The vector is replaced each tick.
 #[derive(Resource, Default)]
 pub struct AssemblyDiagnostics {
-    /// Failures from the latest fixed Sync phase.
+    /// Failures observed since the last [`begin_tick`]. Reports settled during
+    /// Step or Writeback stay visible until the next fixed Sync, so a rejection
+    /// is never lost to the phase that produced it.
     pub issues: Vec<AssemblyDiagnostic>,
 }
 

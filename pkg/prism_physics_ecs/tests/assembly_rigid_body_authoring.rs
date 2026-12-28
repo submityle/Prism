@@ -894,7 +894,9 @@ fn breakable_registration_after_merge_releases_before_any_solver_boundary() {
         .unwrap();
     pause(&mut app);
     app.update();
-    clean(&app);
+    // The release is intentional, so it is reported instead of being silent:
+    // the proxy cannot measure loads for a weld core collapsed at merge time.
+    has_issue(&app, AssemblyIssue::BreakableJointRegistered);
     assert_ne!(body(&app, entities[0]), proxy);
     let physics = app.world().resource::<PhysicsWorldResource>();
     let restored = physics.joints.get(joint).unwrap();
@@ -902,6 +904,8 @@ fn breakable_registration_after_merge_releases_before_any_solver_boundary() {
     assert_eq!(restored.anchor_a.body, body(&app, entities[0]));
     assert_eq!(restored.anchor_b.body, body(&app, entities[1]));
     assert!(physics.breakable_joints.contains(joint));
+    app.update();
+    clean(&app);
 }
 
 #[test]
@@ -946,7 +950,7 @@ fn registered_aero_targets_are_rejected_then_added_sources_release_before_sync()
         .resource_mut::<AssemblyRequestQueue>()
         .merge(entities);
     app.update();
-    has_issue(&app, AssemblyIssue::OwnershipConflict);
+    has_issue(&app, AssemblyIssue::AeroOwned);
     app.world_mut().remove::<RigidBodyAero>(entities[0]);
     // Assembly requests precede aero reconciliation; let the old registration
     // retire before requesting ownership of the ordinary body again.
@@ -956,6 +960,10 @@ fn registered_aero_targets_are_rejected_then_added_sources_release_before_sync()
         entities[0],
         (RigidBodyAero(core::AeroBodyConfig::default()),),
     );
+    app.update();
+    // Aero ownership added after the merge is a policy violation, not a silent
+    // authoring edit: the release is reported, then the world settles.
+    has_issue(&app, AssemblyIssue::AeroOwned);
     app.update();
     clean(&app);
     let restored = body(&app, entities[0]);

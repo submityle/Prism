@@ -449,7 +449,7 @@ impl Plugin for PrismPhysicsPlugin {
             FixedUpdate,
             (
                 (
-                    assembly::consume_break_reports,
+                    assembly::begin_tick,
                     assembly::rigid::prepare,
                     sync::reconcile,
                     assembly::process,

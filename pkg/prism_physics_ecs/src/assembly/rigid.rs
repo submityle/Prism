@@ -1,4 +1,18 @@
 //! Ordinary bodies keep their authoring identity while sharing a core proxy.
+//!
+//! Invariants held by every committed state in this module:
+//!
+//! * Each member Entity owns exactly one proxy through `by_member`; full Entity
+//!   generations are kept so a recycled slot never inherits ownership.
+//! * A member binding's handle is the proxy while merged, and only a validated
+//!   split report or a successful `split_assembly_checked` may change it.
+//! * A release or automatic split is all-or-nothing: a rejected mutation leaves
+//!   every binding, index and removal signal untouched and retries next tick.
+//! * Diagnostics record why ownership ended. Releases caused by a policy that
+//!   became unsatisfiable (a graph-only break limit, a raw joint outside the
+//!   graph, a collapsed weld that gained a break policy) are reported with the
+//!   matching [`AssemblyIssue`]; authoring edits release silently because the
+//!   ordinary synchronizer re-establishes ownership on the next tick.
 use std::collections::{BTreeMap, BTreeSet};
 
 use prism_physics_core::collider::compound::{CompoundLeafPolicy, MAX_COMPOUND_CHILDREN};
@@ -111,10 +125,40 @@ pub(crate) fn output(
     ))
 }
 
-// These owners use body-local frames or keep private generational body records.
-// Releasing before their Sync allows their unchanged consumers to bind normally.
-fn conflicting_entities(world: &mut World) -> BTreeSet<Entity> {
-    let mut result = BTreeSet::new();
+/// Owners whose frames or private body records are incompatible with a shared
+/// proxy. Each family keeps its own set so the rejection can name the owner
+/// that caused it instead of collapsing every case into `OwnershipConflict`.
+#[derive(Default)]
+struct Conflicts {
+    aero: BTreeSet<Entity>,
+    articulation: BTreeSet<Entity>,
+}
+
+impl Conflicts {
+    fn entities(&self) -> BTreeSet<Entity> {
+        self.aero
+            .iter()
+            .chain(self.articulation.iter())
+            .copied()
+            .collect()
+    }
+
+    fn reason(&self, entity: Entity) -> Option<AssemblyIssue> {
+        if self.aero.contains(&entity) {
+            Some(AssemblyIssue::AeroOwned)
+        } else if self.articulation.contains(&entity) {
+            Some(AssemblyIssue::ArticulationOwned)
+        } else {
+            None
+        }
+    }
+}
+
+// Aero surfaces are sampled in body-local frames, and articulation handoffs
+// keep private generational body records. Releasing before their Sync lets
+// their unchanged consumers bind normally; merging them would alias the proxy.
+fn conflicting_entities(world: &mut World) -> Conflicts {
+    let mut conflicts = Conflicts::default();
     let query = world.query::<(
         Entity,
         Option<&RigidBodyAero>,
@@ -122,28 +166,45 @@ fn conflicting_entities(world: &mut World) -> BTreeSet<Entity> {
     )>();
     for (entity, aero, functional) in query.iter(world) {
         if aero.is_some() || functional.is_some() {
-            result.insert(entity);
+            conflicts.aero.insert(entity);
         }
     }
     let query = world.query::<&AeroSurfaceComponent>();
-    result.extend(query.iter(world).map(|source| source.target));
+    conflicts
+        .aero
+        .extend(query.iter(world).map(|source| source.target));
     let query = world.query::<&AeroThrusterComponent>();
-    result.extend(query.iter(world).map(|source| source.target));
+    conflicts
+        .aero
+        .extend(query.iter(world).map(|source| source.target));
     let query = world.query::<&AeroBuoyancyComponent>();
-    result.extend(query.iter(world).map(|source| source.target));
-    let query = world.query::<&EcsRagdoll>();
-    for ragdoll in query.iter(world) {
-        result.extend(ragdoll.parts.iter().map(|(_, entity)| *entity));
-    }
+    conflicts
+        .aero
+        .extend(query.iter(world).map(|source| source.target));
+    // Ragdoll parts are reported by `ragdoll_parts` with their own typed
+    // rejection. Treating them as generic conflicts would release an unrelated
+    // assembly silently instead of refusing the request that owns them.
     let query = world.query::<(Entity, &articulation::ArticulationBinding)>();
     if let Some(bindings) = world.get_resource::<articulation::ArticulationBindings>() {
         for (owner, _) in query.iter(world) {
             if let Some(handoff) = bindings.handoff(owner) {
-                result.extend(handoff.bodies.iter().map(|body| body.entity));
+                conflicts
+                    .articulation
+                    .extend(handoff.bodies.iter().map(|body| body.entity));
             }
         }
     }
-    result
+    conflicts
+}
+
+/// Entities owned by an authored ragdoll. Every ragdoll link needs per-part
+/// bodies, so these entities cannot share a merged proxy.
+fn ragdoll_parts(world: &mut World) -> BTreeSet<Entity> {
+    let query = world.query::<&EcsRagdoll>();
+    query
+        .iter(world)
+        .flat_map(|ragdoll| ragdoll.parts.iter().map(|(_, entity)| *entity))
+        .collect()
 }
 
 pub(super) fn joint_policy(
@@ -178,10 +239,8 @@ pub(super) fn joint_policy(
 /// Release authoring changes before the ordinary synchronizer can retire a proxy.
 pub(crate) fn prepare(world: &mut World) {
     world.init_resource::<RigidAssemblies>();
-    world.resource_mut::<AssemblyDiagnostics>().issues.clear();
-    // Retry after clearing this tick's diagnostics, before reconcile can see a
-    // retired proxy. Also used at Writeback for reports produced during Step.
-    consume_break_reports(world);
+    // `begin_tick` owns the diagnostic lifetime and has already retried the
+    // reports drained from Step. Everything below only appends.
     let conflicts = conflicting_entities(world);
     let mut physics = world.remove_resource::<PhysicsWorldResource>().unwrap();
     let mut bindings = world.remove_resource::<PhysicsBindings>().unwrap();
@@ -194,51 +253,84 @@ pub(crate) fn prepare(world: &mut World) {
             member.removed_velocity |= signals.velocity.contains(&member.entity);
         }
     }
-    let release: Vec<_> = assemblies
-        .by_proxy
-        .values()
-        .filter(|assembly| {
-            if pending_split(world, assembly.proxy) {
-                return false;
-            }
-            let handles = [assembly.proxy];
-            assembly.release_pending
-                || joint_policy(&physics, &handles).is_some()
-                || assembly
-                    .joints
-                    .iter()
-                    .any(|joint| physics.breakable_joints.contains(*joint))
-                || assembly.members.iter().any(|member| {
-                    let Some(binding) = bindings.bodies.get(&member.entity) else {
-                        return true;
-                    };
-                    signals.rigid.contains(&member.entity)
-                        || signals.velocity.contains(&member.entity)
-                        || !binding.active
-                        || conflicts.contains(&member.entity)
-                        || world.get::<AssemblyBody>(member.entity).is_some()
-                        || world.get::<RigidBody>(member.entity) != Some(&binding.authored)
-                        || sync::validated_pose(world, member.entity).ok() != Some(binding.pose)
-                        || world.get::<Velocity>(member.entity).copied() != binding.velocity
-                        || world.get::<Collider>(member.entity).copied() != member.collider
-                })
-        })
-        .map(|assembly| assembly.proxy)
-        .collect();
-    for proxy in release {
-        if let Err(error) =
-            release_assembly(world, &mut physics, &mut bindings, &mut assemblies, proxy)
+    // Classify why each owned proxy must be released. A release caused by a
+    // policy that can no longer hold is observable; ordinary authoring edits
+    // are not, because the synchronizer re-establishes ownership immediately.
+    let mut release: Vec<(BodyHandle, Option<AssemblyIssue>)> = Vec::new();
+    for assembly in assemblies.by_proxy.values() {
+        if pending_split(world, assembly.proxy) {
+            continue;
+        }
+        if assembly.release_pending {
+            // The rejected release already reported `MemberLostSplitRejected`.
+            release.push((assembly.proxy, None));
+            continue;
+        }
+        if let Some(reason) = joint_policy(&physics, &[assembly.proxy]) {
+            release.push((assembly.proxy, Some(reason)));
+            continue;
+        }
+        if assembly
+            .joints
+            .iter()
+            .any(|joint| physics.breakable_joints.contains(*joint))
         {
-            assemblies
-                .by_proxy
-                .get_mut(&body_key(proxy))
-                .unwrap()
-                .release_pending = true;
-            issue(
-                &mut diagnostics,
-                None,
-                AssemblyIssue::MemberLostSplitRejected(error),
-            );
+            release.push((
+                assembly.proxy,
+                Some(AssemblyIssue::BreakableJointRegistered),
+            ));
+            continue;
+        }
+        let mut member_reason = None;
+        let mut must_release = false;
+        for member in &assembly.members {
+            let Some(binding) = bindings.bodies.get(&member.entity) else {
+                must_release = true;
+                break;
+            };
+            let edited = signals.rigid.contains(&member.entity)
+                || signals.velocity.contains(&member.entity)
+                || !binding.active
+                || world.get::<AssemblyBody>(member.entity).is_some()
+                || world.get::<RigidBody>(member.entity) != Some(&binding.authored)
+                || sync::validated_pose(world, member.entity).ok() != Some(binding.pose)
+                || world.get::<Velocity>(member.entity).copied() != binding.velocity
+                || world.get::<Collider>(member.entity).copied() != member.collider;
+            if let Some(reason) = conflicts.reason(member.entity) {
+                // An owner that needs body-local frames or its own generational
+                // record was authored after the merge; name it and release.
+                member_reason = Some(reason);
+                must_release = true;
+                break;
+            }
+            if edited {
+                must_release = true;
+                break;
+            }
+        }
+        if must_release {
+            release.push((assembly.proxy, member_reason));
+        }
+    }
+    for (proxy, reason) in release {
+        match release_assembly(world, &mut physics, &mut bindings, &mut assemblies, proxy) {
+            Ok(()) => {
+                if let Some(reason) = reason {
+                    issue(&mut diagnostics, None, reason);
+                }
+            }
+            Err(error) => {
+                assemblies
+                    .by_proxy
+                    .get_mut(&body_key(proxy))
+                    .unwrap()
+                    .release_pending = true;
+                issue(
+                    &mut diagnostics,
+                    None,
+                    AssemblyIssue::MemberLostSplitRejected(error),
+                );
+            }
         }
     }
     for assembly in assemblies.by_proxy.values() {
@@ -269,14 +361,17 @@ pub(super) fn merge(
         return;
     }
     let conflicts = conflicting_entities(world);
+    let ragdolls = ragdoll_parts(world);
     let mut members = Vec::new();
     for &entity in entities {
         let failure = if world.get::<AssemblyBody>(entity).is_some() {
             Some(AssemblyIssue::RigidBodyOwned)
         } else if contains(world, entity) {
             Some(AssemblyIssue::AlreadyManaged)
-        } else if conflicts.contains(&entity) {
-            Some(AssemblyIssue::OwnershipConflict)
+        } else if ragdolls.contains(&entity) {
+            Some(AssemblyIssue::RagdollOwned)
+        } else if let Some(reason) = conflicts.reason(entity) {
+            Some(reason)
         } else if world
             .get::<Collider>(entity)
             .is_some_and(|collider| collider.sensor)
@@ -868,5 +963,43 @@ mod reverse_index_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tick_start_rejection_survives_the_diagnostic_reset_and_keeps_the_report() {
+        let (mut world, entities, report) = pending_report_fixture();
+        // Corrupt only the recorded original identity. The retained record is
+        // still the only place that knows the new handles, and the rejection it
+        // causes must stay observable for the rest of the tick.
+        world
+            .resource_mut::<PendingAssemblySplits>()
+            .0
+            .get_mut(&body_key(report.proxy))
+            .unwrap()
+            .members[1]
+            .original = BodyHandle::INVALID;
+        begin_tick(&mut world);
+        assert_ownership_lost(&world);
+        assert_eq!(world.resource::<PendingAssemblySplits>().0.len(), 1);
+
+        // Later Sync phases append diagnostics; they must not replace them.
+        prepare(&mut world);
+        assert_ownership_lost(&world);
+        assert_eq!(world.resource::<PendingAssemblySplits>().0.len(), 1);
+        assert_eq!(
+            world.resource::<PhysicsBindings>().bodies[&entities[0]].handle,
+            report.proxy
+        );
+    }
+
+    fn assert_ownership_lost(world: &World) {
+        assert!(
+            world
+                .resource::<AssemblyDiagnostics>()
+                .issues
+                .iter()
+                .any(|diagnostic| diagnostic.issue == AssemblyIssue::OwnershipLost),
+            "a rejected report must stay observable"
+        );
     }
 }

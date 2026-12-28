@@ -4,6 +4,13 @@
 //! id. The ordinary physics synchronizer owns those bodies; this module only
 //! reconciles generational handles and installs the definition's constraints
 //! into the fixed-step solver.
+//!
+//! Ownership is exclusive in both directions. A part that a merged rigid
+//! assembly owns cannot be bound here ([`EcsRagdollIssue::AssemblyMember`]), and
+//! a merge that would take ownership of a bound part is refused by
+//! [`crate::assembly::AssemblyIssue::RagdollOwned`]. The assembly is never
+//! released behind the ragdoll's back, so the failing request is the one that
+//! produces the diagnostic.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,6 +58,9 @@ pub enum EcsRagdollIssue {
     MissingBody,
     /// A previously bound generational handle was invalidated before refresh.
     StaleBody,
+    /// A mapped entity is a member of a merged rigid assembly. Ragdoll links
+    /// need per-part bodies, so split the assembly before attaching the ragdoll.
+    AssemblyMember,
     /// Core rejected the definition-to-handle mapping.
     BindingRejected(RagdollBindingError),
 }
@@ -169,6 +179,10 @@ pub(crate) fn reconcile(world: &mut World) {
         let mut handles = Vec::with_capacity(component.parts.len());
         let mut mapping_issue = None;
         for (_, entity) in &component.parts {
+            if crate::assembly::rigid::contains(world, *entity) {
+                mapping_issue = Some(EcsRagdollIssue::AssemblyMember);
+                break;
+            }
             if world.get::<RigidBody>(*entity).is_none() {
                 mapping_issue = Some(EcsRagdollIssue::MissingBody);
                 break;
