@@ -153,6 +153,9 @@ fn warmed_pd_scratch_has_no_extra_allocations_after_empty_and_no_drive_steps() {
         );
 
         let mut no_drive = solver(false, false);
+        // Both sides are measured warm: detection now keeps per-solver scratch, so a
+        // cold first step would pay its one-time allocations inside the measurement.
+        measured_step(&mut no_drive, &plain);
         let baseline = measured_step(&mut no_drive, &plain);
         assert_eq!(measured_step(&mut no_drive, &plain), baseline);
         assert_eq!(warm, baseline, "only retained scratch may differ");
