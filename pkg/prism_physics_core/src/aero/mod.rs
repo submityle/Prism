@@ -7,6 +7,7 @@
 //! used by CPU, GPU preparation, offline baking, and deterministic tests.
 
 mod apply;
+mod assembly;
 mod field;
 mod fluid;
 mod registry;
@@ -16,6 +17,7 @@ mod surface;
 pub use apply::{
     apply_aero_forces, compute_aero_wrench, AeroBodyState, AeroForceSink, AeroModel, AeroWrench,
 };
+pub use assembly::{aggregate_assembly_aero, AeroAggregationError, AeroAssemblyMember, AeroField};
 pub use field::{
     Downwash, FlowField, FlowJet, GroundEffect, GroundEffectScale, Gust, Real, Slipstream,
     Turbulence, WindField, WindSample,
