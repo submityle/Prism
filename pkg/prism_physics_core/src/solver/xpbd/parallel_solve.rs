@@ -530,11 +530,21 @@ impl super::bounded_pd::Recyclable for IslandSolvePool {
     }
 }
 
+/// Work target for one scratch batch, in members plus constraints.
+///
+/// A batch is sized by the work it carries rather than by a body count. The
+/// 10k-body field scene forms 10k single-body islands: at 128 the pass spawned
+/// ~150 rayon tasks whose per-task overhead (spawn, wake, fence) exceeded the
+/// work they carried, leaving the main thread waiting on the latch. 512 keeps
+/// roughly four tasks per worker and measured a lower median frame time than
+/// 128; 1024 measured the same as 512 within noise, so the smaller batch is kept
+/// for load balance.
+const SCRATCH_BATCH_TARGET_WORK: usize = 512;
+
 /// Bound the cost of small scratch allocations without splitting a connected
 /// component or changing any body's constraint order. Large islands retain a
 /// dedicated scratch and their existing intra-island colouring policy.
 fn scratch_batches(islands: &SolveIslands, active: &[usize]) -> Vec<std::ops::Range<usize>> {
-    const TARGET_WORK: usize = 128;
     let mut batches = Vec::new();
     let mut start = 0;
     let mut work = 0_usize;
@@ -543,7 +553,7 @@ fn scratch_batches(islands: &SolveIslands, active: &[usize]) -> Vec<std::ops::Ra
             + islands.contacts(island).len()
             + islands.joints(island).len()
             + islands.ragdolls(island).len();
-        if index > start && work.saturating_add(weight) > TARGET_WORK {
+        if index > start && work.saturating_add(weight) > SCRATCH_BATCH_TARGET_WORK {
             batches.push(start..index);
             start = index;
             work = 0;

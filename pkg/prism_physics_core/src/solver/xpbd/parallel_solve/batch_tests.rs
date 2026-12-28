@@ -110,7 +110,7 @@ fn scene() -> (
 }
 
 #[test]
-fn batch_boundaries_cover_active_once_and_isolate_large_islands() {
+fn batch_boundaries_cover_active_once_within_the_work_target() {
     let (mut bodies, mut joints, ragdolls, manifolds) = scene();
     let entries: Vec<_> = joints.active_entries_mut().collect();
     let refs: Vec<_> = entries.iter().map(|(_, j)| &**j).collect();
@@ -124,17 +124,38 @@ fn batch_boundaries_cover_active_once_and_isolate_large_islands() {
         137,
         "136 awake small islands and one large island"
     );
-    // Exercise an oversized island in the middle, not just the final flush.
-    let large = active.pop().unwrap();
-    assert_eq!(islands.members(large).len(), 130);
-    active.insert(31, large);
+    // Put the one dense island (130 members) in the middle of the run so the
+    // boundary logic sees it between small ones, not only at the final flush.
+    let dense = active.pop().unwrap();
+    assert_eq!(islands.members(dense).len(), 130);
+    active.insert(31, dense);
     let batches = scratch_batches(&islands, &active);
-    assert!(batches.len() > 3 && batches.len() < active.len() / 4);
+    assert!(
+        batches.len() >= 2 && batches.len() < active.len() / 4,
+        "the run must be batched, not one batch per island"
+    );
     assert_eq!(
         batches.iter().flat_map(|r| r.clone()).collect::<Vec<_>>(),
         (0..active.len()).collect::<Vec<_>>()
     );
-    assert!(batches.iter().any(|r| active[r.clone()] == [large]));
+    // Every batch stays inside the work target unless it holds a single island
+    // that is already larger than the target on its own -- that is the rule that
+    // keeps a dense island from being packed with its neighbours.
+    for range in &batches {
+        let weight: usize = active[range.clone()]
+            .iter()
+            .map(|&island| {
+                islands.members(island).len()
+                    + islands.contacts(island).len()
+                    + islands.joints(island).len()
+                    + islands.ragdolls(island).len()
+            })
+            .sum();
+        assert!(
+            weight <= super::SCRATCH_BATCH_TARGET_WORK || range.len() == 1,
+            "batch {range:?} carries {weight} work"
+        );
+    }
     assert!(scratch_batches(&islands, &[]).is_empty());
     let all = gather_scratch(
         &view,
