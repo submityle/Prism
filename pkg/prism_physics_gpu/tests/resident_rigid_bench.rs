@@ -16,6 +16,12 @@
 //! record time. That poll is a benchmark instrument: the measured loop is the
 //! only place in this crate that waits on the device inside a step.
 
+
+#![expect(
+    clippy::print_stdout,
+    reason = "this test is a measurement harness: it prints the numbers the operator audits"
+)]
+
 use std::time::Instant;
 
 use glam::Vec3;

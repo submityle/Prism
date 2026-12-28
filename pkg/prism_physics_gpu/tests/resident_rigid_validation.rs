@@ -4,9 +4,15 @@
 //! caller learns about an unsupported scene before paying for adapter setup and
 //! so the documented support matrix cannot silently widen or narrow.
 
+
+#![expect(
+    clippy::print_stdout,
+    reason = "this test is a measurement harness: it prints the numbers the operator audits"
+)]
+
 use glam::{Quat, Vec3};
 use prism_physics_gpu::rigid::resident::{
-    ResidentBody, ResidentRigidError, ResidentShape, ResidentWorldConfig, validate_scene,
+    ResidentBody, ResidentRigidError, ResidentWorldConfig, validate_scene,
 };
 
 /// A dynamic sphere at height `y`.

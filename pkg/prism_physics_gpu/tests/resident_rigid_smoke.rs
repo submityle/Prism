@@ -1,6 +1,12 @@
 //! The resident rigid world's smoke test: a sphere falls onto a halfspace and
 //! comes to rest on its surface, with no host synchronisation on the step path.
 
+
+#![expect(
+    clippy::print_stdout,
+    reason = "this test is a measurement harness: it prints the numbers the operator audits"
+)]
+
 use glam::Vec3;
 use prism_physics_gpu::context::GpuContext;
 use prism_physics_gpu::rigid::resident::{

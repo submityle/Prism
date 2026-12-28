@@ -14,6 +14,13 @@
 //! * sleeping is disabled (`sleep_time` far beyond the run), because sleeping is
 //!   a device-side optimisation with no CPU counterpart; it has its own test.
 
+
+#![expect(
+    clippy::print_stdout,
+    clippy::std_instead_of_alloc,
+    reason = "this test is a measurement harness: it prints the numbers the operator audits"
+)]
+
 use std::collections::BTreeMap;
 
 use glam::Vec3;
@@ -332,6 +339,10 @@ fn a_deeper_stack_of_spheres_matches_the_cpu_reference() {
     let read = world.read_bodies().expect("readback");
     let mut worst = (0, 0.0_f32);
     let mut errors = Vec::with_capacity(bodies.len());
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "the report walks the readback and the CPU state by body index"
+    )]
     for index in 0..bodies.len() {
         let error = (read[index].position - state.positions[index])
             .abs()
@@ -430,11 +441,15 @@ fn report_distribution(label: &str, errors: &[f32]) {
         .iter()
         .filter(|&&error| (1.0e-3..5.0e-3).contains(&error))
         .count();
-    let beyond = errors.iter().filter(|&&error| error >= 5.0e-3).count();
+    let under_ten_mm = errors
+        .iter()
+        .filter(|&&error| (5.0e-3..1.0e-2).contains(&error))
+        .count();
+    let beyond = errors.iter().filter(|&&error| error >= 1.0e-2).count();
     let worst = errors.iter().copied().fold(0.0_f32, f32::max);
     println!(
-        "{label}: {} bodies | <1 mm: {under_one_mm}, 1-5 mm: {under_five_mm}, >=5 mm: {beyond} | \
-         worst {worst:.6} m",
+        "{label}: {} bodies | <1 mm: {under_one_mm}, 1-5 mm: {under_five_mm}, 5-10 mm: \
+         {under_ten_mm}, >=10 mm: {beyond} | worst {worst:.6} m",
         errors.len()
     );
 }
