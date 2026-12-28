@@ -14,6 +14,7 @@ use prism_physics_ecs::core::joint::ragdoll::{
 };
 use prism_physics_ecs::core::joint::{SwingTwistConfig, SwingTwistJoint};
 use prism_physics_ecs::core::math::transform::Isometry;
+use prism_physics_ecs::core::snapshot::world_hash::hash_world;
 use prism_physics_ecs::core::{
     BodyDesc, BodyHandle, DistanceJoint, JointDesc, JointHandle, JointKind,
 };
@@ -577,6 +578,8 @@ fn mixed_sensor_members_are_rejected_without_mutation() {
         .unwrap()
         .sensor = true;
     pause(&mut app);
+    app.update();
+    let before = hash_world(app.world().resource::<PhysicsWorldResource>()).unwrap();
     app.world_mut()
         .resource_mut::<AssemblyRequestQueue>()
         .merge(entities);
@@ -593,8 +596,15 @@ fn mixed_sensor_members_are_rejected_without_mutation() {
         }],
         "the refusal must name the sensor member, the solid member, and the count"
     );
-    // The rejected batch is atomic: both authored bodies are still live and
-    // still own their own bindings.
+    // The rejected batch is atomic: not just the visible poses but every field
+    // of the world, including assembly recovery and allocation bookkeeping, is
+    // unchanged.
+    assert_eq!(
+        before,
+        hash_world(app.world().resource::<PhysicsWorldResource>()).unwrap(),
+        "a refused merge must leave the world untouched"
+    );
+    // Both authored bodies are still live and still own their own bindings.
     let physics = app.world().resource::<PhysicsWorldResource>();
     assert_eq!(physics.bodies.len(), 2);
     assert!(handles

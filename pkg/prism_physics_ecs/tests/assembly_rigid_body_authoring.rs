@@ -8,6 +8,7 @@ use prism_physics_ecs::core::dynamics::assembly::{
     AssemblyError, BreakLimit, JointLoad, SolverJointLoad,
 };
 use prism_physics_ecs::core::math::transform::Isometry;
+use prism_physics_ecs::core::snapshot::world_hash::hash_world;
 use prism_physics_ecs::core::world::AssemblyWorldError;
 use prism_physics_ecs::core::{
     BodyDesc, BodyHandle, ColliderShape, DistanceJoint, JointDesc, JointKind, PhysicsMaterial,
@@ -1098,13 +1099,23 @@ fn aero_sources_outside_the_merge_point_are_refused_by_name() {
     // Bind both bodies first: an assembly request for unbound bodies is a
     // different diagnostic.
     app.update();
+    pause(&mut app);
     app.world_mut()
         .insert(entities[0], (AeroFunctionalComponents::default(),));
+    // Let this entity's own aero composition settle, so the fingerprint below
+    // isolates the assembly transaction.
+    app.update();
+    let before = hash_world(app.world().resource::<PhysicsWorldResource>()).unwrap();
     app.world_mut()
         .resource_mut::<AssemblyRequestQueue>()
         .merge(entities);
     app.update();
     has_issue(&app, AssemblyIssue::AeroOwned);
+    assert_eq!(
+        before,
+        hash_world(app.world().resource::<PhysicsWorldResource>()).unwrap(),
+        "a refused merge must leave the world untouched"
+    );
     {
         let physics = app.world().resource::<PhysicsWorldResource>();
         assert_eq!(physics.bodies.len(), 2);
