@@ -380,6 +380,18 @@ impl LayerStackValidationStatus {
             Self::Failed => "failed",
         }
     }
+
+    /// Returns `true` when this status must block publication.
+    ///
+    /// Only a complete run without a failed required check authorizes
+    /// publication: `Incomplete` means required evidence is missing (skipped
+    /// check, exhausted work budget, absent provider) and `Failed` means a
+    /// required check failed. `PassedWithWarnings` does not block, so a caller
+    /// can decide to publish with the warnings recorded as issues.
+    #[must_use]
+    pub const fn blocks_publish(self) -> bool {
+        matches!(self, Self::Incomplete | Self::Failed)
+    }
 }
 
 /// A numeric measurement attached to a check.

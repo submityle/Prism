@@ -13,6 +13,27 @@
 //! - deterministic export retrieval (full MaterialX document or layer-stack
 //!   XML) together with simple saved/clean tracking.
 //!
+//! # Publish gate
+//!
+//! [`LayerStackWorkbench::validate_and_record`] runs the automatic reference
+//! validation and records the report together with the revision it measured.
+//! [`LayerStackWorkbench::preview_for_publish`] is the only publish entry
+//! point: it refuses to hand out a preview unless the target admits the stack
+//! *and* the recorded validation for the current revision did not fail or go
+//! incomplete. The gate is three-state, never a silent pass:
+//!
+//! - a blocked preview is refused as [`LayerStackPublishRejection::PreviewBlocked`];
+//! - a recorded `Failed` validation is refused as
+//!   [`LayerStackPublishRejection::ValidationFailed`];
+//! - a missing or stale validation, and an `Incomplete` validation, are
+//!   refused as `ValidationMissing`, `ValidationStale` and
+//!   `ValidationIncomplete`.
+//!
+//! Every validation-driven refusal appends
+//! [`CompileReportDiagnosticCode::ValidationNotAuthorized`] to the compile
+//! report carried by the error, so a caller can judge the refusal from the
+//! report alone.
+//!
 //! Nothing in this module touches a UI toolkit or publishes runtime state: it
 //! only reads and edits the validated authoring document and asks
 //! [`LayerStack::preview`] for target diagnostics against a caller-supplied
@@ -32,8 +53,8 @@ use std::time::Duration;
 use prism_render_shading::layered::LayeredSurfaceProvider;
 
 use crate::compile_report::{
-    CompileBudgetDecision, CompileDecision, CompileFallback, CompileObservation,
-    CompileReportDiagnostic, CompileReportProfile, CompileResource,
+    CompileBudgetDecision, CompileDecision, CompileFallback, CompileObservation, CompileReport,
+    CompileReportDiagnostic, CompileReportDiagnosticCode, CompileReportProfile, CompileResource,
 };
 use crate::layer_stack::{
     LayerNodeMap, LayerOverrideNames, LayerParameter, LayerParameterDescriptor,
@@ -41,8 +62,8 @@ use crate::layer_stack::{
     LayerStackSourceDiagnostic, LayerStackStrategy, SurfaceIdentity,
 };
 use crate::layer_stack_validation::{
-    validate_layer_stack, LayerStackValidationError, LayerStackValidationOptions,
-    LayerStackValidationReport,
+    validate_layer_stack, LayerStackValidationError, LayerStackValidationIssue,
+    LayerStackValidationOptions, LayerStackValidationReport, LayerStackValidationStatus,
 };
 use crate::session::{AuthoringEditError, AuthoringSession, LayerStackEdit};
 use crate::Document;
@@ -53,7 +74,12 @@ use crate::ExteriorMedium;
 /// Version 2 adds `exterior`, the declared exterior medium of the stack.
 /// Version 3 adds the layered response structure resources to `preview.costs`
 /// and `preview.budgets`.
-pub const LAYER_STACK_WORKBENCH_VIEW_VERSION: u16 = 3;
+/// Version 4 adds `validation`, the recorded automatic reference-validation
+/// summary, to [`LayerStackWorkbenchView`]. The field is `None` until
+/// [`LayerStackWorkbench::validate_and_record`] has run, so an unvalidated
+/// document is distinguishable from a validated one instead of looking like an
+/// empty pass.
+pub const LAYER_STACK_WORKBENCH_VIEW_VERSION: u16 = 4;
 
 /// Why on-demand validation of the current workbench stack was rejected.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +114,189 @@ impl From<LayerStackValidationError> for LayerStackWorkbenchValidationError {
     }
 }
 
+/// Recorded summary of the most recent automatic reference validation.
+///
+/// One record exists per validation run and carries the revision it measured,
+/// so an editor can tell a fresh report from a stale one without re-running
+/// the reference tracer. An edit never clears the record: the report stays
+/// visible and is only marked stale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerStackWorkbenchValidation {
+    /// Authoring revision the recorded report was measured against.
+    pub validated_revision: u64,
+    /// `true` when the document changed after the measurement, so the report
+    /// no longer describes the current revision.
+    pub stale: bool,
+    /// Overall status recorded by the report.
+    pub status: LayerStackValidationStatus,
+    /// `true` when this record must block publication.
+    ///
+    /// A stale record always blocks, even when its status passed, because the
+    /// measured revision is not the authored revision. A fresh record blocks
+    /// only when its status is [`LayerStackValidationStatus::Failed`] or
+    /// [`LayerStackValidationStatus::Incomplete`].
+    pub blocking: bool,
+    /// Every issue of the recorded report in deterministic order.
+    pub issues: Vec<LayerStackValidationIssue>,
+    /// First blocking issue of the recorded report rendered as
+    /// `[code] message`, when the report has one.
+    pub error: Option<String>,
+    /// Version of the validation report contract that produced this record.
+    pub report_version: u16,
+}
+
+impl LayerStackWorkbenchValidation {
+    /// Returns `true` when this record forbids publication.
+    #[must_use]
+    pub const fn blocks_publish(&self) -> bool {
+        self.blocking
+    }
+}
+
+/// Why the publish gate refused to hand out a preview.
+///
+/// The variants are the three gate states plus the validation states that make
+/// the "not verified" arm concrete. `PreviewBlocked` and `ValidationFailed` are
+/// hard rejections; the remaining variants are incomplete evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayerStackPublishRejection {
+    /// Target admission or bound directional source generation blocked the
+    /// authored stack. The refusal reuses the blocking compile diagnostics.
+    PreviewBlocked,
+    /// The recorded validation for the current revision is `Failed`.
+    ValidationFailed,
+    /// No validation was ever recorded for this workbench.
+    ValidationMissing,
+    /// The document changed after the recorded validation was measured.
+    ValidationStale,
+    /// The recorded validation for the current revision is `Incomplete`: a
+    /// required check was skipped, the work budget was exhausted, or no
+    /// provider was supplied.
+    ValidationIncomplete,
+}
+
+impl LayerStackPublishRejection {
+    /// Stable lowercase name used in text output and tests.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreviewBlocked => "preview_blocked",
+            Self::ValidationFailed => "validation_failed",
+            Self::ValidationMissing => "validation_missing",
+            Self::ValidationStale => "validation_stale",
+            Self::ValidationIncomplete => "validation_incomplete",
+        }
+    }
+
+    /// `true` when the refusal is a hard rejection rather than incomplete
+    /// evidence. Hard rejections stamp a `Rejected` compile decision;
+    /// incomplete evidence stamps `Incomplete`, so the compile report never
+    /// claims admission it does not have.
+    #[must_use]
+    pub const fn is_rejected(self) -> bool {
+        matches!(self, Self::PreviewBlocked | Self::ValidationFailed)
+    }
+}
+
+/// One refused publish attempt together with the report that explains it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerStackPublishRefusal {
+    /// Gate verdict.
+    pub rejection: LayerStackPublishRejection,
+    /// Deterministic explanation of the refusal.
+    pub reason: String,
+    /// Compile report of the refused preview.
+    ///
+    /// For validation-driven refusals this report ends with the stable
+    /// [`CompileReportDiagnosticCode::ValidationNotAuthorized`] diagnostic whose
+    /// decision distinguishes a rejection from incomplete evidence. For a
+    /// blocked preview it carries the existing blocking diagnostics unchanged.
+    pub report: CompileReport,
+    /// Validation issues that drove the refusal; empty when the refusal came
+    /// from preview admission before validation was consulted.
+    pub issues: Vec<LayerStackValidationIssue>,
+}
+
+impl LayerStackPublishRefusal {
+    /// Compile diagnostics of the refused preview, in deterministic order.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[CompileReportDiagnostic] {
+        &self.report.diagnostics
+    }
+
+    /// The publish-gate diagnostic, when the refusal was driven by validation.
+    #[must_use]
+    pub fn gate_diagnostic(&self) -> Option<&CompileReportDiagnostic> {
+        self.report.diagnostics.iter().find(|diagnostic| {
+            diagnostic.code == CompileReportDiagnosticCode::ValidationNotAuthorized
+        })
+    }
+}
+
+/// Why [`LayerStackWorkbench::preview_for_publish`] refused a preview.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayerStackPublishError {
+    /// The authored document could not be read as a layer stack, so no preview
+    /// and no compile report exist for the attempt.
+    Stack(LayerStackError),
+    /// A preview was built and the gate refused it.
+    Refused(LayerStackPublishRefusal),
+}
+
+impl LayerStackPublishError {
+    /// Refusal details, when a preview was built and then refused.
+    #[must_use]
+    pub fn refusal(&self) -> Option<&LayerStackPublishRefusal> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Stack(_) => None,
+        }
+    }
+
+    /// Gate verdict, when a preview was built and then refused.
+    #[must_use]
+    pub fn rejection(&self) -> Option<LayerStackPublishRejection> {
+        self.refusal().map(|refusal| refusal.rejection)
+    }
+
+    /// Compile report of the refused preview, when one exists.
+    #[must_use]
+    pub fn report(&self) -> Option<&CompileReport> {
+        self.refusal().map(|refusal| &refusal.report)
+    }
+}
+
+impl std::fmt::Display for LayerStackPublishError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stack(error) => write!(formatter, "layer stack publish failed: {error}"),
+            Self::Refused(refusal) => write!(
+                formatter,
+                "layer stack publish refused ({}): {}",
+                refusal.rejection.as_str(),
+                refusal.reason
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LayerStackPublishError {}
+
+impl From<LayerStackError> for LayerStackPublishError {
+    fn from(error: LayerStackError) -> Self {
+        Self::Stack(error)
+    }
+}
+
+/// Validation record owned by the workbench: the report plus the revision and
+/// staleness marker it was measured with.
+#[derive(Clone, Debug)]
+struct RecordedValidation {
+    revision: u64,
+    stale: bool,
+    report: LayerStackValidationReport,
+}
+
 /// Transactional, headless layer-stack authoring state and read model.
 ///
 /// Construct one from a [`LayerStack`], a parsed [`Document`], MaterialX XML or
@@ -99,6 +308,7 @@ pub struct LayerStackWorkbench {
     session: AuthoringSession,
     saved_revision: u64,
     selected_layer: Option<String>,
+    validation: Option<RecordedValidation>,
 }
 
 impl LayerStackWorkbench {
@@ -137,6 +347,7 @@ impl LayerStackWorkbench {
             session,
             saved_revision,
             selected_layer: None,
+            validation: None,
         })
     }
 
@@ -241,10 +452,13 @@ impl LayerStackWorkbench {
     /// Applies a raw [`LayerStackEdit`] atomically and returns the new revision.
     ///
     /// Failed edits leave the document, revision, history and selection
-    /// unchanged.
+    /// unchanged. A successful edit marks a recorded validation stale instead
+    /// of clearing it, so the previously measured report stays visible and the
+    /// publish gate keeps refusing it.
     pub fn apply_edit(&mut self, edit: LayerStackEdit) -> Result<u64, AuthoringEditError> {
         let revision = self.session.apply_layer_stack(edit)?;
         self.reconcile_selection();
+        self.mark_validation_stale();
         Ok(revision)
     }
 
@@ -335,17 +549,23 @@ impl LayerStackWorkbench {
         self.apply_edit(LayerStackEdit::SetExteriorMedium { exterior })
     }
 
-    /// Undoes the last successful edit.
+    /// Undoes the last successful edit and marks a recorded validation stale.
     pub fn undo(&mut self) -> Result<bool, AuthoringEditError> {
         let changed = self.session.undo()?;
         self.reconcile_selection();
+        if changed {
+            self.mark_validation_stale();
+        }
         Ok(changed)
     }
 
-    /// Redoes the last undone edit.
+    /// Redoes the last undone edit and marks a recorded validation stale.
     pub fn redo(&mut self) -> Result<bool, AuthoringEditError> {
         let changed = self.session.redo()?;
         self.reconcile_selection();
+        if changed {
+            self.mark_validation_stale();
+        }
         Ok(changed)
     }
 
@@ -393,6 +613,200 @@ impl LayerStackWorkbench {
             provider,
             &LayerStackValidationOptions::bounded_within(time_budget),
         )
+    }
+
+    /// Runs the automatic reference validation and records its result.
+    ///
+    /// This is the recording entry point behind the publish gate: it stores the
+    /// report together with the revision it measured and returns a borrow of
+    /// the stored report. A successful call always stores a fresh record
+    /// (`stale = false`); a failed call stores nothing, so a previously
+    /// recorded report and its staleness survive an invalid attempt. The
+    /// document, revision, history and selection are never modified, and a
+    /// missing provider is reported as a report with an `Incomplete` status
+    /// carrying the `missing_provider` issue rather than an error.
+    pub fn validate_and_record(
+        &mut self,
+        profile: &CompileReportProfile,
+        provider: Option<&dyn LayeredSurfaceProvider>,
+        options: &LayerStackValidationOptions,
+    ) -> Result<&LayerStackValidationReport, LayerStackWorkbenchValidationError> {
+        let report = self.validate(profile, provider, options)?;
+        let revision = self.session.revision();
+        self.validation = Some(RecordedValidation {
+            revision,
+            stale: false,
+            report,
+        });
+        Ok(&self
+            .validation
+            .as_ref()
+            .expect("record was just stored")
+            .report)
+    }
+
+    /// Convenience wrapper around [`Self::validate_and_record`] using
+    /// [`LayerStackValidationOptions::bounded`].
+    pub fn validate_bounded_and_record(
+        &mut self,
+        profile: &CompileReportProfile,
+        provider: Option<&dyn LayeredSurfaceProvider>,
+    ) -> Result<&LayerStackValidationReport, LayerStackWorkbenchValidationError> {
+        self.validate_and_record(profile, provider, &LayerStackValidationOptions::bounded())
+    }
+
+    /// Returns the recorded validation report, including a stale one.
+    #[must_use]
+    pub fn recorded_validation(&self) -> Option<&LayerStackValidationReport> {
+        self.validation.as_ref().map(|record| &record.report)
+    }
+
+    /// Returns the recorded validation summary, including a stale one.
+    ///
+    /// Unlike [`LayerStackWorkbenchView::validation`] this never hides a stale
+    /// record; it only reports `None` before the first validation.
+    #[must_use]
+    pub fn validation_summary(&self) -> Option<LayerStackWorkbenchValidation> {
+        self.validation_view()
+    }
+
+    fn validation_view(&self) -> Option<LayerStackWorkbenchValidation> {
+        self.validation.as_ref().map(|record| {
+            let stale = self.validation_is_stale(record);
+            LayerStackWorkbenchValidation {
+                stale,
+                blocking: stale || record.report.status.blocks_publish(),
+                ..LayerStackWorkbenchValidation::from(record)
+            }
+        })
+    }
+
+    fn mark_validation_stale(&mut self) {
+        if let Some(record) = self.validation.as_mut() {
+            record.stale = true;
+        }
+    }
+
+    fn validation_is_stale(&self, record: &RecordedValidation) -> bool {
+        record.stale || record.revision != self.session.revision()
+    }
+
+    /// Runs the publish gate and returns the preview only when publication is
+    /// authorized.
+    ///
+    /// The gate is three-state and never treats missing evidence as a pass:
+    ///
+    /// 1. The authored stack is compiled with `replacement` exactly like
+    ///    [`Self::preview_with_replacement`]. When the target does not admit the
+    ///    stack, the attempt is refused as
+    ///    [`LayerStackPublishRejection::PreviewBlocked`]; the refusal carries
+    ///    the unchanged preview report, whose existing diagnostics already
+    ///    explain the block.
+    /// 2. Otherwise the recorded validation is consulted. No record is
+    ///    [`LayerStackPublishRejection::ValidationMissing`]; a record measured
+    ///    against another revision, or marked stale by an edit, undo or redo, is
+    ///    [`LayerStackPublishRejection::ValidationStale`].
+    /// 3. A fresh record authorizes publication only for
+    ///    [`LayerStackValidationStatus::Passed`] and
+    ///    [`LayerStackValidationStatus::PassedWithWarnings`].
+    ///    `PassedWithWarnings` publishes and the recorded report stays visible
+    ///    in the view: a warning is advisory evidence a human can accept, while
+    ///    `Failed` ([`LayerStackPublishRejection::ValidationFailed`]) and
+    ///    `Incomplete` ([`LayerStackPublishRejection::ValidationIncomplete`])
+    ///    never publish.
+    ///
+    /// Every validation-driven refusal appends the stable
+    /// [`CompileReportDiagnosticCode::ValidationNotAuthorized`] diagnostic to
+    /// the report and re-derives the report decision, so the refusal is
+    /// determinable from the report alone: a `Rejected` decision for a failed
+    /// validation and `Incomplete` for missing, stale or incomplete evidence.
+    pub fn preview_for_publish(
+        &self,
+        profile: &CompileReportProfile,
+        replacement: Option<CompileFallback>,
+    ) -> Result<LayerStackPreview, LayerStackPublishError> {
+        let stack = self.session.layer_stack()?;
+        let preview = stack.preview_with_replacement(profile, replacement);
+        if !preview.target_admitted() {
+            let reason = summarize_blocking(&preview.report);
+            return Err(LayerStackPublishError::Refused(LayerStackPublishRefusal {
+                rejection: LayerStackPublishRejection::PreviewBlocked,
+                reason: format!("the target does not admit the authored stack: {reason}"),
+                report: preview.report.clone(),
+                issues: Vec::new(),
+            }));
+        }
+        let Some(record) = self.validation.as_ref() else {
+            return Err(self.refuse_validation(
+                &preview,
+                LayerStackPublishRejection::ValidationMissing,
+                "no automatic reference validation has been recorded for this workbench",
+            ));
+        };
+        let revision = self.session.revision();
+        if self.validation_is_stale(record) {
+            return Err(self.refuse_validation(
+                &preview,
+                LayerStackPublishRejection::ValidationStale,
+                &format!(
+                    "the recorded validation measured revision {} but the document is at \
+                     revision {revision}; re-run validation before publishing",
+                    record.revision
+                ),
+            ));
+        }
+        match record.report.status {
+            LayerStackValidationStatus::Passed | LayerStackValidationStatus::PassedWithWarnings => {
+                Ok(preview)
+            }
+            LayerStackValidationStatus::Failed => Err(self.refuse_validation(
+                &preview,
+                LayerStackPublishRejection::ValidationFailed,
+                &format!(
+                    "the recorded validation failed: {}",
+                    summarize_validation_error(&record.report)
+                ),
+            )),
+            LayerStackValidationStatus::Incomplete => Err(self.refuse_validation(
+                &preview,
+                LayerStackPublishRejection::ValidationIncomplete,
+                &format!(
+                    "the recorded validation is incomplete: {}",
+                    summarize_validation_error(&record.report)
+                ),
+            )),
+        }
+    }
+
+    fn refuse_validation(
+        &self,
+        preview: &LayerStackPreview,
+        rejection: LayerStackPublishRejection,
+        reason: &str,
+    ) -> LayerStackPublishError {
+        let mut report = preview.report.clone();
+        report.diagnostics.push(CompileReportDiagnostic {
+            code: CompileReportDiagnosticCode::ValidationNotAuthorized,
+            decision: if rejection.is_rejected() {
+                CompileDecision::Rejected
+            } else {
+                CompileDecision::Incomplete
+            },
+            reason: reason.to_owned(),
+            nodes: Vec::new(),
+        });
+        report.decision = derive_decision(&report.diagnostics);
+        let issues = self
+            .validation
+            .as_ref()
+            .map(|record| record.report.issues.clone())
+            .unwrap_or_default();
+        LayerStackPublishError::Refused(LayerStackPublishRefusal {
+            rejection,
+            reason: reason.to_owned(),
+            report,
+            issues,
+        })
     }
 
     /// Runs the production bounded-source preview for the current stack.
@@ -457,6 +871,7 @@ impl LayerStackWorkbench {
             layer_count: layers.len(),
             layers,
             preview: preview_view,
+            validation: self.validation_view(),
         })
     }
 
@@ -514,17 +929,7 @@ impl LayerStackWorkbench {
             .filter(|diagnostic| diagnostic.decision == CompileDecision::Admitted)
             .cloned()
             .collect();
-        let blocking_reason = if blocking.is_empty() {
-            None
-        } else {
-            Some(
-                blocking
-                    .iter()
-                    .map(|diagnostic| format!("{:?}: {}", diagnostic.code, diagnostic.reason))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            )
-        };
+        let blocking_reason = (!blocking.is_empty()).then(|| summarize_diagnostics(&blocking));
         LayerStackWorkbenchPreview {
             version: LAYER_STACK_WORKBENCH_VIEW_VERSION,
             decision: preview.report.decision,
@@ -565,6 +970,55 @@ fn override_name(parameter: LayerParameter, names: &LayerOverrideNames) -> Optio
     }
 }
 
+fn summarize_diagnostics(diagnostics: &[CompileReportDiagnostic]) -> String {
+    diagnostics
+        .iter()
+        .map(|diagnostic| format!("{:?}: {}", diagnostic.code, diagnostic.reason))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn summarize_blocking(report: &CompileReport) -> String {
+    let blocking = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.decision != CompileDecision::Admitted
+                && diagnostic.code != CompileReportDiagnosticCode::MissingOpticalSource
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    summarize_diagnostics(&blocking)
+}
+
+fn summarize_validation_error(report: &LayerStackValidationReport) -> String {
+    match report.error.as_ref() {
+        Some(issue) => format!("[{}] {}", issue.code, issue.message),
+        None => report
+            .issues
+            .iter()
+            .map(|issue| format!("[{}] {}", issue.code, issue.message))
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+
+fn derive_decision(diagnostics: &[CompileReportDiagnostic]) -> CompileDecision {
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.decision == CompileDecision::Rejected)
+    {
+        CompileDecision::Rejected
+    } else if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.decision == CompileDecision::Incomplete)
+    {
+        CompileDecision::Incomplete
+    } else {
+        CompileDecision::Admitted
+    }
+}
+
 /// Immutable, deterministic author view of one layer stack and its target
 /// preview.
 #[derive(Clone, Debug, PartialEq)]
@@ -591,6 +1045,13 @@ pub struct LayerStackWorkbenchView {
     pub layers: Vec<LayerStackWorkbenchLayer>,
     /// Target profile preview diagnostics and costs.
     pub preview: LayerStackWorkbenchPreview,
+    /// Recorded automatic reference-validation summary.
+    ///
+    /// `None` means no validation has ever been recorded for this workbench, so
+    /// the document has not been verified. A record whose `stale` flag is set
+    /// still describes a past revision and remains visible: an edit never turns
+    /// unverified work into a pass.
+    pub validation: Option<LayerStackWorkbenchValidation>,
 }
 
 impl LayerStackWorkbenchView {
@@ -691,5 +1152,23 @@ impl LayerStackWorkbenchPreview {
     #[must_use]
     pub fn is_blocked(&self) -> bool {
         !self.blocking.is_empty()
+    }
+}
+
+impl From<&RecordedValidation> for LayerStackWorkbenchValidation {
+    fn from(record: &RecordedValidation) -> Self {
+        Self {
+            validated_revision: record.revision,
+            stale: record.stale,
+            status: record.report.status,
+            blocking: record.stale || record.report.status.blocks_publish(),
+            issues: record.report.issues.clone(),
+            error: record
+                .report
+                .error
+                .as_ref()
+                .map(|issue| format!("[{}] {}", issue.code, issue.message)),
+            report_version: record.report.version,
+        }
     }
 }

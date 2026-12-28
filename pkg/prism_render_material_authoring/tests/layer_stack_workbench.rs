@@ -87,8 +87,8 @@ fn view_exposes_ordered_layers_parameters_metadata_and_override_names() {
 
     assert_eq!(view.version, LAYER_STACK_WORKBENCH_VIEW_VERSION);
     assert_eq!(
-        view.version, 3,
-        "version 3 adds the layered response structure resources"
+        view.version, 4,
+        "version 4 adds the recorded validation summary"
     );
     assert_eq!(view.exterior, None, "an undeclared exterior stays implicit");
     assert_eq!(view.name, "stack");
@@ -1363,4 +1363,289 @@ fn validate_returns_structured_errors_for_invalid_options_and_keeps_state() {
     assert!(!error.to_string().is_empty());
     assert_eq!(workbench.export(), before);
     assert_eq!(workbench.revision(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Publish gate: automatic validation is required evidence, never an assumption.
+// ---------------------------------------------------------------------------
+
+/// `eta_a` 1.1 does not match the exterior index 1.0, so `ior_chain` fails.
+fn failing_stack() -> LayerStack {
+    let mut stack = LayerStack::new("mismatch", "material", surface(4, 2)).expect("valid stack");
+    stack
+        .add_bottom_layer(layer("coat", 4, 1, 1.1, 1.5, [0.0; 3], 0.05))
+        .expect("add coat");
+    stack
+}
+
+/// A 5e-4 relative mismatch is above the 1e-4 tolerance and below the 1e-3
+/// fail threshold, so `ior_chain` only warns.
+fn warning_stack() -> LayerStack {
+    let mut stack = LayerStack::new("warn", "material", surface(4, 2)).expect("valid stack");
+    stack
+        .add_bottom_layer(layer("coat", 4, 1, 1.0005, 1.5, [0.0; 3], 0.05))
+        .expect("add coat");
+    stack
+}
+
+#[test]
+fn publish_gate_refuses_unvalidated_workbench_as_incomplete() {
+    let workbench = smooth_workbench();
+    let target = capable_profile(&[4]);
+    assert_eq!(workbench.validation_summary(), None);
+    assert_eq!(
+        workbench.view(&target).expect("view").validation,
+        None,
+        "an unvalidated document must not look like an empty pass"
+    );
+
+    let error = workbench
+        .preview_for_publish(&target, None)
+        .expect_err("an unvalidated workbench must not publish");
+    assert_eq!(
+        error.rejection(),
+        Some(LayerStackPublishRejection::ValidationMissing)
+    );
+    assert!(!error.to_string().is_empty());
+    let report = error.report().expect("refused attempts carry the report");
+    assert_eq!(report.decision, CompileDecision::Incomplete);
+    let gate = error
+        .refusal()
+        .expect("refusal")
+        .gate_diagnostic()
+        .expect("gate diagnostic");
+    assert_eq!(
+        gate.code,
+        CompileReportDiagnosticCode::ValidationNotAuthorized
+    );
+    assert_eq!(gate.decision, CompileDecision::Incomplete);
+}
+
+#[test]
+fn publish_gate_admits_passed_validation_and_the_view_summarizes_it() {
+    let mut workbench = smooth_workbench();
+    let target = capable_profile(&[4]);
+    let provider = WhiteProvider::white();
+    let revision = workbench.revision();
+
+    let report = workbench
+        .validate_and_record(&target, Some(&provider), &white_options())
+        .expect("validation succeeds");
+    assert_eq!(report.status, LayerStackValidationStatus::Passed);
+    let summary = workbench.validation_summary().expect("recorded summary");
+    assert_eq!(summary.validated_revision, revision);
+    assert!(!summary.stale);
+    assert!(!summary.blocking);
+
+    let preview = workbench
+        .preview_for_publish(&target, None)
+        .expect("a passed validation publishes");
+    assert!(preview.target_admitted());
+    assert!(!preview
+        .report
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == CompileReportDiagnosticCode::ValidationNotAuthorized));
+
+    let view = workbench.view(&target).expect("view");
+    assert_eq!(view.version, LAYER_STACK_WORKBENCH_VIEW_VERSION);
+    let validation = view
+        .validation
+        .expect("the validated view exposes the summary");
+    assert_eq!(validation.status, LayerStackValidationStatus::Passed);
+    assert!(!validation.stale);
+    assert!(!validation.blocking);
+    assert_eq!(validation.validated_revision, revision);
+    assert_eq!(
+        validation.report_version,
+        LAYER_STACK_VALIDATION_REPORT_VERSION
+    );
+}
+
+#[test]
+fn publish_gate_rejects_failed_validation_with_a_stable_diagnostic() {
+    let mut workbench =
+        LayerStackWorkbench::from_layer_stack(failing_stack()).expect("valid workbench");
+    let target = capable_profile(&[4]);
+    let provider = WhiteProvider::white();
+    let report = workbench
+        .validate_and_record(&target, Some(&provider), &white_options())
+        .expect("validation report");
+    assert_eq!(report.status, LayerStackValidationStatus::Failed);
+
+    let error = workbench
+        .preview_for_publish(&target, None)
+        .expect_err("a failed validation must not publish");
+    assert_eq!(
+        error.rejection(),
+        Some(LayerStackPublishRejection::ValidationFailed)
+    );
+    let refusal = error.refusal().expect("refusal");
+    assert!(refusal.reason.contains("failed"), "{}", refusal.reason);
+    assert!(!refusal.issues.is_empty());
+    assert_eq!(refusal.report.decision, CompileDecision::Rejected);
+    let gate = refusal.gate_diagnostic().expect("gate diagnostic");
+    assert_eq!(
+        gate.code,
+        CompileReportDiagnosticCode::ValidationNotAuthorized
+    );
+    assert_eq!(gate.decision, CompileDecision::Rejected);
+}
+
+#[test]
+fn publish_gate_marks_a_recorded_validation_stale_after_an_edit() {
+    let mut workbench = smooth_workbench();
+    let target = capable_profile(&[4]);
+    let provider = WhiteProvider::white();
+    workbench
+        .validate_and_record(&target, Some(&provider), &white_options())
+        .expect("validation succeeds");
+    workbench
+        .set_parameter(
+            "coat",
+            LayerParameter::InterfaceRoughness,
+            LayerParameterValue::Scalar(0.25),
+        )
+        .expect("edit");
+
+    let summary = workbench
+        .validation_summary()
+        .expect("a stale report stays visible");
+    assert!(summary.stale);
+    assert!(summary.blocking);
+    assert_eq!(
+        summary.status,
+        LayerStackValidationStatus::Passed,
+        "the measured report is kept, only its freshness changes"
+    );
+    assert!(workbench.recorded_validation().is_some());
+    let view_validation = workbench
+        .view(&target)
+        .expect("view")
+        .validation
+        .expect("stale summary is visible");
+    assert!(view_validation.stale && view_validation.blocking);
+
+    // Undo also invalidates the measurement instead of restoring it.
+    workbench.undo().expect("undo");
+    assert!(workbench.validation_summary().expect("summary").stale);
+
+    let error = workbench
+        .preview_for_publish(&target, None)
+        .expect_err("a stale validation must not publish");
+    assert_eq!(
+        error.rejection(),
+        Some(LayerStackPublishRejection::ValidationStale)
+    );
+    assert_eq!(
+        error.report().expect("report").decision,
+        CompileDecision::Incomplete
+    );
+    assert!(error
+        .refusal()
+        .expect("refusal")
+        .gate_diagnostic()
+        .is_some());
+}
+
+#[test]
+fn publish_gate_refuses_exhausted_budget_validation() {
+    let mut workbench = smooth_workbench();
+    let target = capable_profile(&[4]);
+    let provider = WhiteProvider::white();
+    let mut options = LayerStackValidationOptions::bounded_within(Duration::ZERO);
+    options.reference_substrate = Bsdf::Lambert { albedo: Vec3::ONE };
+    let report = workbench
+        .validate_and_record(&target, Some(&provider), &options)
+        .expect("exhausted budgets are state, not an error");
+    assert_eq!(report.status, LayerStackValidationStatus::Incomplete);
+
+    let error = workbench
+        .preview_for_publish(&target, None)
+        .expect_err("an incomplete validation must not publish");
+    assert_eq!(
+        error.rejection(),
+        Some(LayerStackPublishRejection::ValidationIncomplete)
+    );
+    assert_eq!(
+        error.report().expect("report").decision,
+        CompileDecision::Incomplete
+    );
+}
+
+#[test]
+fn publish_gate_refuses_a_blocked_preview_before_consulting_validation() {
+    let mut workbench = smooth_workbench();
+    // The target lacks the ordered-layer capability, so the stack is blocked
+    // no matter what validation says.
+    let blocked_target = profile(
+        &[CompileCapability::StaticOpticalProgram],
+        &[4],
+        OpticalBudget::default(),
+    );
+    let provider = WhiteProvider::white();
+    workbench
+        .validate_and_record(&blocked_target, Some(&provider), &white_options())
+        .expect("validation report");
+
+    let error = workbench
+        .preview_for_publish(&blocked_target, None)
+        .expect_err("a blocked preview must not publish");
+    assert_eq!(
+        error.rejection(),
+        Some(LayerStackPublishRejection::PreviewBlocked)
+    );
+    let refusal = error.refusal().expect("refusal");
+    assert_eq!(refusal.report.decision, CompileDecision::Rejected);
+    assert!(!refusal.diagnostics().is_empty());
+    assert!(
+        refusal.gate_diagnostic().is_none(),
+        "a blocked preview is explained by its existing diagnostics"
+    );
+}
+
+#[test]
+fn publish_gate_allows_passed_with_warnings_and_keeps_the_report() {
+    let mut workbench =
+        LayerStackWorkbench::from_layer_stack(warning_stack()).expect("valid workbench");
+    let target = capable_profile(&[4]);
+    let provider = WhiteProvider::white();
+    let report = workbench
+        .validate_and_record(&target, Some(&provider), &white_options())
+        .expect("validation report");
+    assert_eq!(
+        report.status,
+        LayerStackValidationStatus::PassedWithWarnings,
+        "warnings: {:?}",
+        report.issues
+    );
+
+    // Warnings live on the check measurements, not on the issue list: the
+    // recorded report stays visible and a human can read the weak check.
+    assert_eq!(
+        report.check("ior_chain").expect("ior check").status,
+        LayerStackCheckStatus::Warn
+    );
+    assert!(report.issues.is_empty(), "warnings are not failure issues");
+
+    let preview = workbench
+        .preview_for_publish(&target, None)
+        .expect("warnings publish with the report kept");
+    assert!(preview.target_admitted());
+    let recorded = workbench.recorded_validation().expect("recorded report");
+    assert_eq!(
+        recorded.check("ior_chain").expect("ior check").status,
+        LayerStackCheckStatus::Warn
+    );
+    let validation = workbench
+        .view(&target)
+        .expect("view")
+        .validation
+        .expect("summary");
+    assert_eq!(
+        validation.status,
+        LayerStackValidationStatus::PassedWithWarnings
+    );
+    assert!(!validation.stale);
+    assert!(!validation.blocking);
 }

@@ -70,8 +70,9 @@ pub use layer_stack_validation::{
     LAYER_STACK_VALIDATION_REPORT_VERSION,
 };
 pub use layer_stack_workbench::{
-    LAYER_STACK_WORKBENCH_VIEW_VERSION, LayerStackWorkbench, LayerStackWorkbenchLayer,
-    LayerStackWorkbenchParameter, LayerStackWorkbenchPreview,
+    LAYER_STACK_WORKBENCH_VIEW_VERSION, LayerStackPublishError, LayerStackPublishRefusal,
+    LayerStackPublishRejection, LayerStackWorkbench, LayerStackWorkbenchLayer,
+    LayerStackWorkbenchParameter, LayerStackWorkbenchPreview, LayerStackWorkbenchValidation,
     LayerStackWorkbenchValidationError, LayerStackWorkbenchView,
 };
 pub use optical_reference::{

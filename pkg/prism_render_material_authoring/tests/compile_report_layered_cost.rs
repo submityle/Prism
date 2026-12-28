@@ -23,7 +23,7 @@ use prism_render_material_authoring::compile_report::{
 use prism_render_material_authoring::{
     export_materialx, parse_materialx, Document, LayerParameter, LayerParameterValue, LayerSpec,
     LayerStack, LayerStackStrategy, LayerStackWorkbench, MaterialArtifact, MaterialArtifactRequest,
-    SurfaceIdentity,
+    SurfaceIdentity, LAYER_STACK_WORKBENCH_VIEW_VERSION,
 };
 use prism_render_shading::layered::{CompiledLayeredResponse, LayeredTransportCost};
 
@@ -577,7 +577,7 @@ fn workbench_view_exposes_layered_costs_and_their_budget_decisions() {
     let workbench = LayerStackWorkbench::from_layer_stack(stack).expect("valid workbench");
     let target = capable_profile(&[4]);
     let admitted = workbench.view(&target).expect("workbench view");
-    assert_eq!(admitted.preview.version, 3);
+    assert_eq!(admitted.preview.version, LAYER_STACK_WORKBENCH_VIEW_VERSION);
     let preview = workbench.preview(&target).expect("workbench preview");
     let expected = preview.transport_cost.expect("preview transport cost");
     assert_eq!(

@@ -6,13 +6,17 @@
 
 use super::*;
 use prism_render_material::ClosureSchemaId;
-use prism_render_material_authoring::compile_report::{CompileObservation, CompileReportProfile};
+use prism_render_material_authoring::compile_report::{
+    CompileBudgetDecision, CompileBudgetStatus, CompileObservation, CompileReportProfile,
+    CompileResource,
+};
 use prism_render_material_authoring::{
-    AuthoringSession, Document, LayerParameter, LayerParameterValue, LayerSpec, LayerStack,
-    LayerStackError, LayerStackPreview, LayerStackValidationOptions, LayerStackValidationReport,
-    LayerStackWorkbench, MAX_IDENTITY_BYTES, SurfaceIdentity,
+    AuthoringSession, Document, ExteriorMedium, LayerParameter, LayerParameterValue, LayerSpec,
+    LayerStack, LayerStackError, LayerStackPreview, LayerStackValidationOptions,
+    LayerStackValidationReport, LayerStackWorkbench, MAX_IDENTITY_BYTES, SurfaceIdentity,
 };
 use prism_render_shading::layered::LayeredSurfaceProvider;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 const PANEL_KEY: &str = "material:panel";
@@ -25,6 +29,36 @@ const SAVE_XML_KEY: &str = "material:save-xml";
 const VALIDATE_KEY: &str = "material:validate";
 const SUBSTRATE_SCHEMA_KEY: &str = "material:substrate:schema";
 const SUBSTRATE_HASH_KEY: &str = "material:substrate:hash";
+const EXTERIOR_DECLARE_KEY: &str = "material:exterior:declare";
+const EXTERIOR_CLEAR_KEY: &str = "material:exterior:clear";
+const EXTERIOR_IOR_KEY: &str = "material:exterior:ior";
+const EXTERIOR_ABSORPTION_KEY: &str = "material:exterior:absorption";
+const EXTERIOR_THICKNESS_KEY: &str = "material:exterior:thickness";
+const EXTERIOR_IOR_UP_KEY: &str = "material:exterior:ior-up";
+const EXTERIOR_IOR_DOWN_KEY: &str = "material:exterior:ior-down";
+const EXTERIOR_THICKNESS_UP_KEY: &str = "material:exterior:thickness-up";
+const EXTERIOR_THICKNESS_DOWN_KEY: &str = "material:exterior:thickness-down";
+const EXTERIOR_IOR_STEP: f32 = 0.01;
+const EXTERIOR_ABSORPTION_STEP: f32 = 0.05;
+const EXTERIOR_THICKNESS_STEP: f32 = 0.01;
+/// Lowest exterior IOR the panel's step controls can reach. The model itself
+/// only requires a finite positive IOR; the stepper stays at or above vacuum so
+/// a stray click cannot walk a declared medium into a non-physical value.
+const EXTERIOR_IOR_MIN: f32 = 1.0;
+/// Steps are rounded to this many subdivisions so repeated clicks stay exact.
+const EXTERIOR_STEP_SCALE: f32 = 10_000.0;
+const ABSORPTION_CHANNELS: [(&str, usize); 3] = [("r", 0), ("g", 1), ("b", 2)];
+/// Layered transport resources rendered as per-resource cost rows.
+const LAYERED_COST_RESOURCES: [(&str, CompileResource); 5] = [
+    ("operations", CompileResource::LayeredTransportOperations),
+    ("nodes", CompileResource::LayeredTransportNodes),
+    ("scopes", CompileResource::LayeredTransportScopes),
+    (
+        "terminal-evaluations",
+        CompileResource::LayeredTerminalEvaluations,
+    ),
+    ("leaf-branches", CompileResource::LayeredLeafBranches),
+];
 const ROUGHNESS_STEP: f32 = 0.1;
 const DEFAULT_VALIDATION_TIME_BUDGET: Duration = Duration::from_secs(5);
 
@@ -449,6 +483,204 @@ impl MaterialLayerStackPanel {
         Ok(())
     }
 
+    fn exterior_medium(&self) -> Result<Option<ExteriorMedium>, String> {
+        self.workbench
+            .layer_stack()
+            .map(|stack| stack.exterior_medium())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Declared exterior medium, or the values a first edit starts from.
+    ///
+    /// The implicit-vacuum basis takes its IOR from the topmost layer interface
+    /// so declaring the exterior keeps the IOR chain continuous; absorption and
+    /// thickness start lossless.
+    fn exterior_basis(&self) -> Result<ExteriorMedium, String> {
+        let stack = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?;
+        Ok(stack
+            .exterior_medium()
+            .unwrap_or_else(|| default_exterior(&stack)))
+    }
+
+    /// Stores one declared medium through the workbench edit pipeline.
+    ///
+    /// A failed store leaves the document, revision and history untouched; the
+    /// caller only records the message in [`Self::status`].
+    fn store_exterior(&mut self, exterior: ExteriorMedium, status: String) -> Result<(), String> {
+        self.workbench
+            .set_external_medium(Some(exterior))
+            .map_err(|error| error.to_string())?;
+        self.status = status;
+        Ok(())
+    }
+
+    fn declare_exterior(&mut self) -> Result<(), String> {
+        if self.exterior_medium()?.is_some() {
+            self.status = "exterior medium is already declared".into();
+            return Ok(());
+        }
+        let exterior = self.exterior_basis()?;
+        self.store_exterior(
+            exterior,
+            format!(
+                "declared exterior medium ior={:.4} absorption=[{:.4},{:.4},{:.4}] thickness={:.4}",
+                exterior.ior(),
+                exterior.absorption()[0],
+                exterior.absorption()[1],
+                exterior.absorption()[2],
+                exterior.thickness(),
+            ),
+        )
+    }
+
+    fn clear_exterior(&mut self) -> Result<(), String> {
+        if self.exterior_medium()?.is_none() {
+            self.status = "exterior medium is already undeclared".into();
+            return Ok(());
+        }
+        self.workbench
+            .set_external_medium(None)
+            .map_err(|error| error.to_string())?;
+        self.status = "cleared exterior medium (implicit vacuum)".into();
+        Ok(())
+    }
+
+    fn step_exterior_ior(&mut self, delta: f32) -> Result<(), String> {
+        let current = self.exterior_basis()?;
+        let ior = round_exterior_step(current.ior() + delta).max(EXTERIOR_IOR_MIN);
+        if ior == current.ior() {
+            self.status = format!("error: exterior ior is already {:.4}", current.ior());
+            return Ok(());
+        }
+        let next = ExteriorMedium::new(ior, current.absorption(), current.thickness())
+            .map_err(|error| error.to_string())?;
+        self.store_exterior(next, format!("updated exterior ior to {:.4}", next.ior()))
+    }
+
+    fn step_exterior_absorption(&mut self, channel: usize, delta: f32) -> Result<(), String> {
+        let current = self.exterior_basis()?;
+        let mut absorption = current.absorption();
+        let Some(slot) = absorption.get_mut(channel) else {
+            return Err(format!("unknown exterior absorption channel: {channel}"));
+        };
+        let updated = round_exterior_step(*slot + delta).max(0.0);
+        if updated == *slot {
+            self.status = format!(
+                "error: exterior absorption channel {channel} is already {:.4}",
+                *slot,
+            );
+            return Ok(());
+        }
+        *slot = updated;
+        let next = ExteriorMedium::new(current.ior(), absorption, current.thickness())
+            .map_err(|error| error.to_string())?;
+        self.store_exterior(
+            next,
+            format!(
+                "updated exterior absorption to [{:.4},{:.4},{:.4}]",
+                absorption[0], absorption[1], absorption[2],
+            ),
+        )
+    }
+
+    fn step_exterior_thickness(&mut self, delta: f32) -> Result<(), String> {
+        let current = self.exterior_basis()?;
+        let thickness = round_exterior_step(current.thickness() + delta).max(0.0);
+        if thickness == current.thickness() {
+            self.status = format!(
+                "error: exterior thickness is already {:.4}",
+                current.thickness(),
+            );
+            return Ok(());
+        }
+        let next = ExteriorMedium::new(current.ior(), current.absorption(), thickness)
+            .map_err(|error| error.to_string())?;
+        self.store_exterior(
+            next,
+            format!("updated exterior thickness to {:.4}", next.thickness()),
+        )
+    }
+
+    /// Commits one exterior editor field, validating through the model type so
+    /// NaN, infinite, negative IOR, negative absorption and negative thickness
+    /// are rejected before any edit reaches the document.
+    fn commit_exterior(&mut self, field: &str, value: &ActionValue) -> Result<(), String> {
+        let current = self.exterior_basis()?;
+        let next = match field {
+            "ior" => ExteriorMedium::new(
+                parse_f32(value)?,
+                current.absorption(),
+                current.thickness(),
+            ),
+            "absorption" => ExteriorMedium::new(
+                current.ior(),
+                parse_color(value)?,
+                current.thickness(),
+            ),
+            "thickness" => ExteriorMedium::new(
+                current.ior(),
+                current.absorption(),
+                parse_f32(value)?,
+            ),
+            _ => return Err(format!("unknown exterior field: {field}")),
+        }
+        .map_err(|error| error.to_string())?;
+        self.store_exterior(
+            next,
+            format!(
+                "updated exterior {field}: ior={:.4} absorption=[{:.4},{:.4},{:.4}] thickness={:.4}",
+                next.ior(),
+                next.absorption()[0],
+                next.absorption()[1],
+                next.absorption()[2],
+                next.thickness(),
+            ),
+        )
+    }
+
+    /// One readable line for the last validation state, including staleness.
+    ///
+    /// This only reads the panel's own stored report; it never re-runs
+    /// validation during rendering.
+    fn validation_summary(&self) -> String {
+        if let Some(error) = &self.validation_error {
+            return format!("validation summary: error - {error}");
+        }
+        let Some(report) = &self.validation else {
+            return "validation summary: not run".into();
+        };
+        let revision = self
+            .validated_revision
+            .map_or_else(|| "unknown".to_owned(), |revision| revision.to_string());
+        if self.validation_is_stale() {
+            return format!(
+                "validation summary: stale (last {} at rev {revision}, current rev {})",
+                report.status.as_str(),
+                self.workbench.revision(),
+            );
+        }
+        if report.status.as_str() == "failed" {
+            let codes = if report.issues.is_empty() {
+                "none".to_owned()
+            } else {
+                report
+                    .issues
+                    .iter()
+                    .map(|issue| issue.code)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return format!("validation summary: FAILED (rev {revision}) - codes: {codes}");
+        }
+        format!(
+            "validation summary: {} (rev {revision})",
+            report.status.as_str(),
+        )
+    }
+
     fn undo(&mut self) -> Result<(), String> {
         match self.workbench.undo().map_err(|error| error.to_string())? {
             true => self.status = "undid last edit".into(),
@@ -772,6 +1004,104 @@ impl DesktopPanel for MaterialLayerStackPanel {
             }
             None => root = root.child(Element::text("validation: none")),
         }
+        let (exterior_ior, exterior_absorption, exterior_thickness) = match view.exterior {
+            Some(exterior) => (
+                exterior.ior(),
+                exterior.absorption(),
+                exterior.thickness(),
+            ),
+            None => {
+                let ior = view
+                    .layers
+                    .first()
+                    .map(|layer| layer.interface_eta_a)
+                    .filter(|ior| ior.is_finite() && *ior > 0.0)
+                    .map_or(EXTERIOR_IOR_MIN, |ior| ior.max(EXTERIOR_IOR_MIN));
+                (ior, [0.0; 3], 0.0)
+            }
+        };
+        let exterior_line = match view.exterior {
+            Some(_) => format!(
+                "exterior medium: declared ior={exterior_ior:.4} absorption=[{:.4},{:.4},{:.4}] thickness={exterior_thickness:.4}",
+                exterior_absorption[0], exterior_absorption[1], exterior_absorption[2],
+            ),
+            None => format!(
+                "exterior medium: undeclared (implicit vacuum; first edit starts from ior={exterior_ior:.4} absorption=[{:.4},{:.4},{:.4}] thickness={exterior_thickness:.4})",
+                exterior_absorption[0], exterior_absorption[1], exterior_absorption[2],
+            ),
+        };
+        let mut exterior_row = Element::box_()
+            .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
+            .style(StyleProp::AlignItems, StyleValue::keyword(Keyword::Center))
+            .style(StyleProp::ColumnGap, StyleValue::px(6.0))
+            .child(Element::text(exterior_line));
+        for (key, label, width) in [
+            (EXTERIOR_DECLARE_KEY, "Declare exterior", 116.0),
+            (EXTERIOR_CLEAR_KEY, "Clear exterior", 104.0),
+            (EXTERIOR_IOR_DOWN_KEY, "IOR -", 64.0),
+            (EXTERIOR_IOR_UP_KEY, "IOR +", 64.0),
+            (EXTERIOR_THICKNESS_DOWN_KEY, "Thick -", 72.0),
+            (EXTERIOR_THICKNESS_UP_KEY, "Thick +", 72.0),
+        ] {
+            exterior_row = exterior_row.child(button(key, label, width));
+            bindings.push((key.to_owned(), UiTrigger::Activate));
+        }
+        root = root.child(exterior_row);
+        let mut exterior_editor = Element::box_()
+            .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
+            .style(StyleProp::AlignItems, StyleValue::keyword(Keyword::Center))
+            .style(StyleProp::ColumnGap, StyleValue::px(6.0));
+        for (channel, _) in ABSORPTION_CHANNELS {
+            for (direction, label) in [("down", " -"), ("up", " +")] {
+                let key = format!("material:exterior:absorption:{channel}:{direction}");
+                exterior_editor = exterior_editor.child(button(
+                    &key,
+                    &format!("{}{label}", channel.to_uppercase()),
+                    56.0,
+                ));
+                bindings.push((key, UiTrigger::Activate));
+            }
+        }
+        exterior_editor = exterior_editor
+            .child(edit_field(
+                EXTERIOR_IOR_KEY,
+                format!("ior={exterior_ior}"),
+            ))
+            .child(edit_field(
+                EXTERIOR_ABSORPTION_KEY,
+                format!(
+                    "absorption={},{},{}",
+                    exterior_absorption[0], exterior_absorption[1], exterior_absorption[2],
+                ),
+            ))
+            .child(edit_field(
+                EXTERIOR_THICKNESS_KEY,
+                format!("thickness={exterior_thickness}"),
+            ));
+        for key in [
+            EXTERIOR_IOR_KEY,
+            EXTERIOR_ABSORPTION_KEY,
+            EXTERIOR_THICKNESS_KEY,
+        ] {
+            bindings.push((key.to_owned(), UiTrigger::Commit));
+        }
+        root = root.child(exterior_editor);
+        // Per-resource layered transport costs. Rows are rendered only from
+        // observations the compile report actually produced; a missing
+        // observation is reported as unavailable instead of as a fake zero.
+        for line in layered_cost_lines(
+            &view.preview.costs,
+            &view.preview.budgets,
+            view.preview
+                .source_blocker
+                .as_ref()
+                .map(|blocker| format!("source blocker {:?}: {}", blocker.code, blocker.reason)),
+            view.preview.blocking_reason.clone(),
+            view.preview.is_blocked(),
+        ) {
+            root = root.child(Element::text(line));
+        }
+        root = root.child(Element::text(self.validation_summary()));
         if let Some(error) = &self.validation_error {
             root = root.child(Element::text(format!("validation error: {error}")));
         }
@@ -802,6 +1132,17 @@ impl DesktopPanel for MaterialLayerStackPanel {
             },
             SubstrateSchema,
             SubstrateHash,
+            ExteriorDeclare,
+            ExteriorClear,
+            ExteriorIorUp,
+            ExteriorIorDown,
+            ExteriorThicknessUp,
+            ExteriorThicknessDown,
+            ExteriorAbsorption {
+                channel: usize,
+                delta: f32,
+            },
+            ExteriorField(&'static str),
         }
         let action = match target {
             INSERT_TOP_KEY => Action::InsertTop,
@@ -814,7 +1155,47 @@ impl DesktopPanel for MaterialLayerStackPanel {
             SUBSTRATE_SCHEMA_KEY => Action::SubstrateSchema,
             SUBSTRATE_HASH_KEY => Action::SubstrateHash,
             _ => {
-                if let Some(rest) = target.strip_prefix("material:layer:") {
+                if let Some(rest) = target.strip_prefix("material:exterior:") {
+                    match rest {
+                        "declare" => Action::ExteriorDeclare,
+                        "clear" => Action::ExteriorClear,
+                        "ior" => Action::ExteriorField("ior"),
+                        "absorption" => Action::ExteriorField("absorption"),
+                        "thickness" => Action::ExteriorField("thickness"),
+                        "ior-up" => Action::ExteriorIorUp,
+                        "ior-down" => Action::ExteriorIorDown,
+                        "thickness-up" => Action::ExteriorThicknessUp,
+                        "thickness-down" => Action::ExteriorThicknessDown,
+                        _ => {
+                            let Some((channel, direction)) = rest
+                                .strip_prefix("absorption:")
+                                .and_then(|rest| rest.split_once(':'))
+                            else {
+                                return Err(format!("unknown material panel target: {target}"));
+                            };
+                            let channel = match channel {
+                                "r" => 0,
+                                "g" => 1,
+                                "b" => 2,
+                                _ => {
+                                    return Err(format!(
+                                        "unknown material panel target: {target}"
+                                    ))
+                                }
+                            };
+                            let delta = match direction {
+                                "up" => EXTERIOR_ABSORPTION_STEP,
+                                "down" => -EXTERIOR_ABSORPTION_STEP,
+                                _ => {
+                                    return Err(format!(
+                                        "unknown material panel target: {target}"
+                                    ))
+                                }
+                            };
+                            Action::ExteriorAbsorption { channel, delta }
+                        }
+                    }
+                } else if let Some(rest) = target.strip_prefix("material:layer:") {
                     if rest.is_empty() {
                         return Err(format!("unknown material panel target: {target}"));
                     }
@@ -889,6 +1270,16 @@ impl DesktopPanel for MaterialLayerStackPanel {
                 }
                 return Ok(());
             }
+            Action::ExteriorField(field) => {
+                let UiEvent::Commit { value } = event else {
+                    self.status = format!("ignored event for {target}: expected Commit");
+                    return Ok(());
+                };
+                if let Err(error) = self.commit_exterior(field, value) {
+                    self.fail(error);
+                }
+                return Ok(());
+            }
             _ => {}
         }
         if !matches!(event, UiEvent::Activate) {
@@ -915,7 +1306,19 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::RoughnessDown(id) => self.adjust_roughness(&id, -ROUGHNESS_STEP),
             Action::RoughnessUp(id) => self.adjust_roughness(&id, ROUGHNESS_STEP),
             Action::Remove(id) => self.remove(&id),
+            Action::ExteriorDeclare => self.declare_exterior(),
+            Action::ExteriorClear => self.clear_exterior(),
+            Action::ExteriorIorUp => self.step_exterior_ior(EXTERIOR_IOR_STEP),
+            Action::ExteriorIorDown => self.step_exterior_ior(-EXTERIOR_IOR_STEP),
+            Action::ExteriorThicknessUp => self.step_exterior_thickness(EXTERIOR_THICKNESS_STEP),
+            Action::ExteriorThicknessDown => {
+                self.step_exterior_thickness(-EXTERIOR_THICKNESS_STEP)
+            }
+            Action::ExteriorAbsorption { channel, delta } => {
+                self.step_exterior_absorption(channel, delta)
+            }
             Action::Parameter { .. } | Action::SubstrateSchema | Action::SubstrateHash => Ok(()),
+            Action::ExteriorField(_) => Ok(()),
         };
         if let Err(error) = result {
             self.fail(error);
@@ -1108,5 +1511,614 @@ fn format_observation<T: fmt::Debug>(observation: &CompileObservation<T>) -> Str
         CompileObservation::Known(value) => format!("Known({value:?})"),
         CompileObservation::Estimated(value) => format!("Estimated({value:?})"),
         CompileObservation::Unknown(unknown) => format!("Unknown({unknown:?})"),
+    }
+}
+
+/// Implicit-vacuum exterior a first declaration starts from.
+///
+/// The IOR follows the topmost layer interface so the declared medium keeps
+/// the IOR chain continuous; absorption and thickness start exactly lossless.
+fn default_exterior(stack: &LayerStack) -> ExteriorMedium {
+    let ior = stack
+        .layers()
+        .first()
+        .map(|layer| layer.interface().0)
+        .filter(|ior| ior.is_finite() && *ior > 0.0)
+        .map_or(EXTERIOR_IOR_MIN, |ior| ior.max(EXTERIOR_IOR_MIN));
+    ExteriorMedium::new(ior, [0.0; 3], 0.0).unwrap_or(ExteriorMedium::VACUUM)
+}
+
+/// Rounds a stepped exterior value so repeated clicks stay exact.
+fn round_exterior_step(value: f32) -> f32 {
+    (value * EXTERIOR_STEP_SCALE).round() / EXTERIOR_STEP_SCALE
+}
+
+fn layered_cost_budget(
+    budgets: &[CompileBudgetDecision],
+    resource: CompileResource,
+) -> Option<&CompileBudgetDecision> {
+    budgets
+        .iter()
+        .find(|decision| decision.resource == resource)
+}
+
+/// Renders the five layered transport cost rows from real report observations.
+///
+/// A resource the report never observed is skipped; when nothing was observed
+/// at all the panel states why the costs are unavailable instead of inventing
+/// numbers. Budget status is attached when the preview evaluated that resource
+/// and marked `!` when it exceeded its limit.
+fn layered_cost_lines(
+    costs: &BTreeMap<CompileResource, CompileObservation<u64>>,
+    budgets: &[CompileBudgetDecision],
+    source_blocker: Option<String>,
+    blocking_reason: Option<String>,
+    blocked: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (label, resource) in LAYERED_COST_RESOURCES {
+        let Some(observation) = costs.get(&resource) else {
+            continue;
+        };
+        let budget = layered_cost_budget(budgets, resource);
+        let exceeded = budget.is_some_and(|budget| budget.status == CompileBudgetStatus::Exceeded);
+        let budget_text = match budget {
+            Some(budget) => format!("budget={:?} limit={}", budget.status, budget.limit),
+            None => "budget=not_reported".to_owned(),
+        };
+        lines.push(format!(
+            "{}layered cost {label}: {} {budget_text}",
+            if exceeded { "! " } else { "" },
+            format_cost_value(observation),
+        ));
+    }
+    if lines.is_empty() {
+        let reason = source_blocker.or(blocking_reason).unwrap_or_else(|| {
+            if blocked {
+                "preview blocked before layered transport was measured".to_owned()
+            } else {
+                "no layered transport accounted for this preview".to_owned()
+            }
+        });
+        lines.push(format!("layered costs: unavailable ({reason})"));
+    }
+    lines
+}
+
+/// Compact layered cost value: numbers for known/estimated, `unknown` else.
+fn format_cost_value(observation: &CompileObservation<u64>) -> String {
+    match observation {
+        CompileObservation::Known(value) => value.to_string(),
+        CompileObservation::Estimated(value) => format!("est {value}"),
+        CompileObservation::Unknown(_) => "unknown".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod exterior_and_cost_tests {
+    use super::*;
+    use prism_render_architecture::reference_pt::{bsdf::Bsdf, Vec3};
+    use prism_render_material::{
+        directional_parameters::DirectionalParameterBlock, ClosureSchemaId, OpticalBudget,
+        OpticalNodeId, OpticalProgram,
+    };
+    use prism_render_material_authoring::compile_report::CompileCapability;
+    use prism_render_material_authoring::{LayerStack, SurfaceIdentity};
+    use prism_render_shading::{
+        layered::{LayeredShadingContext, LayeredSurfaceProvider, LayeredTerminal},
+        SurfaceSample,
+    };
+
+    fn surface(schema: u64, hash: u64) -> SurfaceIdentity {
+        SurfaceIdentity::new(ClosureSchemaId::new(schema), hash).expect("valid surface identity")
+    }
+
+    fn layer(
+        id: &str,
+        schema: u64,
+        hash: u64,
+        eta_a: f32,
+        eta_b: f32,
+        absorption: [f32; 3],
+        thickness: f32,
+    ) -> LayerSpec {
+        LayerSpec::new(
+            id,
+            surface(schema, hash),
+            eta_a,
+            eta_b,
+            absorption,
+            thickness,
+        )
+        .expect("valid layer spec")
+    }
+
+    /// Single lossless layer whose top interface IOR is 1.5.
+    fn single_layer_stack() -> LayerStack {
+        let mut stack = LayerStack::new("stack", "material", surface(4, 10)).expect("valid stack");
+        stack
+            .add_top_layer(layer("base", 4, 12, 1.5, 1.0, [0.0; 3], 0.0))
+            .expect("add base");
+        stack
+    }
+
+    /// Smooth single layer used by explicit validation runs.
+    fn smooth_stack() -> LayerStack {
+        let mut stack = LayerStack::new("smooth", "material", surface(4, 2)).expect("valid stack");
+        stack
+            .add_bottom_layer(layer("coat", 4, 1, 1.0, 1.5, [0.0; 3], 0.05))
+            .expect("add coat");
+        stack
+    }
+
+    fn template() -> LayerSpec {
+        layer("template", 4, 20, 1.5, 1.0, [0.0; 3], 0.0)
+    }
+
+    fn profile(capabilities: &[CompileCapability]) -> CompileReportProfile {
+        let mut profile = CompileReportProfile::new("target/test", OpticalBudget::default());
+        profile.capabilities = capabilities.iter().copied().collect();
+        profile.schemas = [ClosureSchemaId::new(4)].into_iter().collect();
+        profile
+    }
+
+    fn capable_profile() -> CompileReportProfile {
+        profile(&[
+            CompileCapability::StaticOpticalProgram,
+            CompileCapability::OrderedLayer,
+            CompileCapability::RuntimeOpticalParameters,
+        ])
+    }
+
+    fn panel_with_options(
+        stack: LayerStack,
+        profile: CompileReportProfile,
+    ) -> MaterialLayerStackPanel {
+        MaterialLayerStackPanel::new(
+            LayerStackWorkbench::from_layer_stack(stack).expect("workbench"),
+            profile,
+            template(),
+        )
+    }
+
+    fn panel() -> MaterialLayerStackPanel {
+        panel_with_options(single_layer_stack(), capable_profile())
+    }
+
+    fn activate(panel: &mut MaterialLayerStackPanel, key: &str) {
+        panel
+            .event(key, &UiEvent::Activate)
+            .unwrap_or_else(|error| panic!("activate {key}: {error}"));
+    }
+
+    fn commit(panel: &mut MaterialLayerStackPanel, key: &str, value: ActionValue) {
+        panel
+            .event(key, &UiEvent::Commit { value })
+            .unwrap_or_else(|error| panic!("commit {key}: {error}"));
+    }
+
+    fn collect_text(element: &Element, output: &mut String) {
+        if let Some(text) = element.text_content() {
+            output.push_str(text);
+            output.push('\n');
+        }
+        for child in element.child_elements() {
+            collect_text(child, output);
+        }
+    }
+
+    fn view_text(panel: &mut MaterialLayerStackPanel) -> String {
+        let view = panel.build().expect("panel builds");
+        let mut output = String::new();
+        collect_text(&view.element, &mut output);
+        output
+    }
+
+    fn exterior(panel: &MaterialLayerStackPanel) -> Option<ExteriorMedium> {
+        panel.layer_stack().expect("stack").exterior_medium()
+    }
+
+    fn exterior_ior(panel: &MaterialLayerStackPanel) -> Option<f32> {
+        exterior(panel).map(|exterior| exterior.ior())
+    }
+
+    fn transparent_terminal() -> LayeredTerminal {
+        LayeredTerminal {
+            surface: SurfaceSample {
+                base_weight: 0.0,
+                specular_weight: 0.0,
+                metallic: 0.0,
+                ..SurfaceSample::default()
+            },
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            beam_transmittance: [1.0; 3],
+        }
+    }
+
+    fn white_terminal() -> LayeredTerminal {
+        LayeredTerminal {
+            surface: SurfaceSample {
+                base_color: [1.0; 3],
+                base_weight: 1.0,
+                metallic: 0.0,
+                specular_weight: 0.0,
+                diffuse_roughness: 0.0,
+                ..SurfaceSample::default()
+            },
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            beam_transmittance: [1.0; 3],
+        }
+    }
+
+    struct WhiteProvider {
+        top: LayeredTerminal,
+        bottom: LayeredTerminal,
+    }
+
+    impl LayeredSurfaceProvider for WhiteProvider {
+        fn terminal(
+            &self,
+            _: ClosureSchemaId,
+            hash: u64,
+            _: &LayeredShadingContext,
+        ) -> Option<LayeredTerminal> {
+            match hash {
+                1 => Some(self.top),
+                2 => Some(self.bottom),
+                _ => None,
+            }
+        }
+
+        fn parameter_blend(
+            &self,
+            _: &OpticalProgram,
+            _: OpticalNodeId,
+            _: Option<&DirectionalParameterBlock>,
+            _: &LayeredShadingContext,
+        ) -> Option<LayeredTerminal> {
+            None
+        }
+    }
+
+    fn smooth_panel() -> MaterialLayerStackPanel {
+        let mut panel = panel_with_options(smooth_stack(), capable_profile());
+        panel.set_provider(Some(Box::new(WhiteProvider {
+            top: transparent_terminal(),
+            bottom: white_terminal(),
+        })));
+        let mut options = LayerStackValidationOptions::bounded();
+        options.reference_substrate = Bsdf::Lambert { albedo: Vec3::ONE };
+        panel.set_validation_options(options);
+        panel
+    }
+
+    #[test]
+    fn exterior_declare_shows_values_and_steps_apply() {
+        let mut panel = panel();
+        assert!(exterior(&panel).is_none());
+        let initial = view_text(&mut panel);
+        assert!(initial.contains("exterior medium: undeclared"), "{initial}");
+        assert!(
+            initial.contains("ior=1.5000"),
+            "implicit vacuum basis follows the top interface: {initial}"
+        );
+
+        activate(&mut panel, EXTERIOR_DECLARE_KEY);
+        let declared = exterior(&panel).expect("declared exterior");
+        assert!((declared.ior() - 1.5).abs() < 1e-6);
+        assert_eq!(declared.absorption(), [0.0; 3]);
+        assert_eq!(declared.thickness(), 0.0);
+        let rendered = view_text(&mut panel);
+        assert!(
+            rendered.contains(
+                "exterior medium: declared ior=1.5000 absorption=[0.0000,0.0000,0.0000] thickness=0.0000"
+            ),
+            "{rendered}"
+        );
+
+        activate(&mut panel, EXTERIOR_IOR_UP_KEY);
+        activate(&mut panel, EXTERIOR_IOR_UP_KEY);
+        assert!((exterior_ior(&panel).expect("declared") - 1.52).abs() < 1e-6);
+        activate(&mut panel, EXTERIOR_IOR_DOWN_KEY);
+        assert!((exterior_ior(&panel).expect("declared") - 1.51).abs() < 1e-6);
+
+        activate(&mut panel, "material:exterior:absorption:r:up");
+        activate(&mut panel, "material:exterior:absorption:r:up");
+        activate(&mut panel, "material:exterior:absorption:b:up");
+        let medium = exterior(&panel).expect("declared");
+        assert!((medium.absorption()[0] - 0.10).abs() < 1e-6);
+        assert!((medium.absorption()[2] - 0.05).abs() < 1e-6);
+        assert_eq!(medium.absorption()[1], 0.0);
+
+        activate(&mut panel, EXTERIOR_THICKNESS_UP_KEY);
+        activate(&mut panel, EXTERIOR_THICKNESS_UP_KEY);
+        assert!((exterior(&panel).expect("declared").thickness() - 0.02).abs() < 1e-6);
+
+        let rendered = view_text(&mut panel);
+        assert!(
+            rendered.contains(
+                "exterior medium: declared ior=1.5100 absorption=[0.1000,0.0000,0.0500] thickness=0.0200"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn exterior_steps_clamp_at_physical_limits() {
+        let mut panel = panel();
+        activate(&mut panel, EXTERIOR_DECLARE_KEY);
+        for _ in 0..200 {
+            activate(&mut panel, EXTERIOR_IOR_DOWN_KEY);
+        }
+        assert!((exterior_ior(&panel).expect("declared") - EXTERIOR_IOR_MIN).abs() < 1e-6);
+        assert!(
+            panel.status().contains("already"),
+            "status reports the clamp: {}",
+            panel.status()
+        );
+
+        for _ in 0..200 {
+            activate(&mut panel, "material:exterior:absorption:g:down");
+        }
+        assert_eq!(exterior(&panel).expect("declared").absorption()[1], 0.0);
+
+        for _ in 0..200 {
+            activate(&mut panel, EXTERIOR_THICKNESS_DOWN_KEY);
+        }
+        assert_eq!(exterior(&panel).expect("declared").thickness(), 0.0);
+    }
+
+    #[test]
+    fn exterior_clear_restores_undeclared() {
+        let mut panel = panel();
+        activate(&mut panel, EXTERIOR_DECLARE_KEY);
+        activate(&mut panel, EXTERIOR_THICKNESS_UP_KEY);
+        assert!(exterior(&panel).is_some());
+
+        activate(&mut panel, EXTERIOR_CLEAR_KEY);
+        assert!(exterior(&panel).is_none());
+        assert!(panel.layer_stack().expect("stack").exterior_medium().is_none());
+        assert_eq!(
+            panel.status(),
+            "cleared exterior medium (implicit vacuum)"
+        );
+        let rendered = view_text(&mut panel);
+        assert!(rendered.contains("exterior medium: undeclared"), "{rendered}");
+    }
+
+    #[test]
+    fn exterior_rejects_invalid_commits_without_editing() {
+        let mut panel = panel();
+        commit(&mut panel, EXTERIOR_IOR_KEY, ActionValue::float(f64::NAN));
+        assert!(panel.status().starts_with("error:"), "{}", panel.status());
+        assert!(exterior(&panel).is_none());
+        assert_eq!(panel.workbench().revision(), 0);
+
+        commit(
+            &mut panel,
+            EXTERIOR_ABSORPTION_KEY,
+            ActionValue::text("-0.5,0,0").expect("text"),
+        );
+        assert!(panel.status().starts_with("error:"), "{}", panel.status());
+        assert!(exterior(&panel).is_none());
+        assert_eq!(panel.workbench().revision(), 0);
+
+        commit(&mut panel, EXTERIOR_THICKNESS_KEY, ActionValue::float(-1.0));
+        assert!(panel.status().starts_with("error:"), "{}", panel.status());
+        assert!(exterior(&panel).is_none());
+        assert_eq!(panel.workbench().revision(), 0);
+
+        commit(&mut panel, EXTERIOR_IOR_KEY, ActionValue::float(0.0));
+        assert!(panel.status().starts_with("error:"), "{}", panel.status());
+        assert!(exterior(&panel).is_none());
+
+        commit(&mut panel, EXTERIOR_IOR_KEY, ActionValue::float(2.0));
+        assert_eq!(exterior_ior(&panel), Some(2.0));
+        assert_eq!(panel.workbench().revision(), 1);
+    }
+
+    #[test]
+    fn exterior_edits_are_undoable() {
+        let mut panel = panel();
+        activate(&mut panel, EXTERIOR_DECLARE_KEY);
+        activate(&mut panel, EXTERIOR_IOR_UP_KEY);
+        assert!((exterior_ior(&panel).expect("declared") - 1.51).abs() < 1e-6);
+        assert_eq!(panel.workbench().revision(), 2);
+
+        activate(&mut panel, UNDO_KEY);
+        assert!((exterior_ior(&panel).expect("declared") - 1.5).abs() < 1e-6);
+        assert!(exterior(&panel).is_some(), "undo keeps the declaration");
+        activate(&mut panel, UNDO_KEY);
+        assert!(exterior(&panel).is_none(), "undo removes the declaration");
+        let rendered = view_text(&mut panel);
+        assert!(rendered.contains("exterior medium: undeclared"), "{rendered}");
+    }
+
+    #[test]
+    fn layered_costs_are_rendered_from_real_observations() {
+        let mut panel = panel();
+        let rendered = view_text(&mut panel);
+        for (label, _) in LAYERED_COST_RESOURCES {
+            assert!(
+                rendered.contains(&format!("layered cost {label}: ")),
+                "missing {label} row: {rendered}"
+            );
+        }
+        assert!(!rendered.contains("layered costs: unavailable"), "{rendered}");
+    }
+
+    #[test]
+    fn layered_cost_exceeded_row_is_marked() {
+        let mut limited = capable_profile();
+        limited.limits.insert(CompileResource::LayeredTransportNodes, 0);
+        let mut panel = panel_with_options(single_layer_stack(), limited);
+        let rendered = view_text(&mut panel);
+        assert!(
+            rendered.contains("! layered cost nodes: 17 budget=Exceeded limit=0"),
+            "{rendered}"
+        );
+        // Within-limit rows stay unprefixed.
+        assert!(
+            rendered.contains("\nlayered cost operations: 3 "),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn validation_summary_reports_passed_failed_and_stale() {
+        let mut panel = smooth_panel();
+        panel.validate().expect("validation runs");
+        let rendered = view_text(&mut panel);
+        assert!(
+            rendered.contains("validation summary: passed (rev 0)"),
+            "{rendered}"
+        );
+
+        activate(&mut panel, EXTERIOR_DECLARE_KEY);
+        assert!(
+            panel.validation_is_stale(),
+            "an exterior edit stales the stored report"
+        );
+        let rendered = view_text(&mut panel);
+        assert!(
+            rendered.contains("validation summary: stale (last passed at rev 0, current rev 1)"),
+            "{rendered}"
+        );
+
+        let mut failed = smooth_panel();
+        let mut options = failed.validation_options().clone();
+        options.exterior_ior = 5.0;
+        failed.set_validation_options(options);
+        failed.validate().expect("validation runs");
+        let rendered = view_text(&mut failed);
+        assert!(
+            rendered.contains("validation summary: FAILED (rev 0) - codes: ior_mismatch"),
+            "{rendered}"
+        );
+
+        let mut fresh = smooth_panel();
+        let rendered = view_text(&mut fresh);
+        assert!(
+            rendered.contains("validation summary: not run"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn layered_cost_rows_carry_budget_status() {
+        let mut panel = panel();
+        let rendered = view_text(&mut panel);
+        assert!(
+            rendered.contains("layered cost operations: 3 budget=not_reported"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("layered cost nodes: 17 budget=not_reported"),
+            "{rendered}"
+        );
+
+        let mut limited = capable_profile();
+        for resource in [
+            CompileResource::LayeredTransportOperations,
+            CompileResource::LayeredTransportNodes,
+        ] {
+            limited.limits.insert(resource, 1_024);
+        }
+        let mut bounded = panel_with_options(single_layer_stack(), limited);
+        let rendered = view_text(&mut bounded);
+        assert!(
+            rendered.contains("layered cost operations: 3 budget=WithinLimit limit=1024"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("layered cost nodes: 17 budget=WithinLimit limit=1024"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn layered_costs_are_unavailable_when_the_preview_has_none() {
+        let mut wide = LayerStack::new("wide", "material", surface(4, 99)).expect("valid stack");
+        for index in 0..16 {
+            wide.add_bottom_layer(layer(
+                &format!("layer{index}"),
+                4,
+                100 + index as u64,
+                1.5,
+                1.0,
+                [0.0; 3],
+                0.0,
+            ))
+            .expect("add wide layer");
+        }
+        let mut panel = panel_with_options(wide, capable_profile());
+        let rendered = view_text(&mut panel);
+        assert!(rendered.contains("admitted=false"), "{rendered}");
+        assert!(
+            rendered.contains("source blocker: version=1 stage=ResponseBody code=SourceTooLarge"),
+            "{rendered}"
+        );
+        // Unobserved costs are labelled, never fabricated as numbers.
+        assert!(
+            rendered.contains("layered cost operations: unknown budget=not_reported"),
+            "{rendered}"
+        );
+
+        // A constrained but unmeasured resource reports Unverified, not a number.
+        let mut with_limits = capable_profile();
+        for (_, resource) in LAYERED_COST_RESOURCES {
+            with_limits.limits.insert(resource, 1_024);
+        }
+        let mut wide = LayerStack::new("wide", "material", surface(4, 99)).expect("valid stack");
+        for index in 0..16 {
+            wide.add_bottom_layer(layer(
+                &format!("layer{index}"),
+                4,
+                100 + index as u64,
+                1.5,
+                1.0,
+                [0.0; 3],
+                0.0,
+            ))
+            .expect("add wide layer");
+        }
+        let mut measured = panel_with_options(wide, with_limits);
+        let rendered = view_text(&mut measured);
+        assert!(
+            rendered.contains("layered cost nodes: unknown budget=Unverified limit=1024"),
+            "{rendered}"
+        );
+
+        let lines = layered_cost_lines(
+            &BTreeMap::new(),
+            &[],
+            Some("source blocker SourceTooLarge: wide".to_owned()),
+            None,
+            true,
+        );
+        assert_eq!(
+            lines,
+            vec!["layered costs: unavailable (source blocker SourceTooLarge: wide)"]
+        );
+        let lines = layered_cost_lines(
+            &BTreeMap::new(),
+            &[],
+            None,
+            Some("MissingCapability: target lacks OrderedLayer".to_owned()),
+            true,
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "layered costs: unavailable (MissingCapability: target lacks OrderedLayer)"
+            ]
+        );
+        let lines = layered_cost_lines(&BTreeMap::new(), &[], None, None, false);
+        assert_eq!(
+            lines,
+            vec!["layered costs: unavailable (no layered transport accounted for this preview)"]
+        );
     }
 }

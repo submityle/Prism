@@ -414,6 +414,11 @@ pub enum CompileReportDiagnosticCode {
     /// The artifact configures OpenPBR reduction but this program remains
     /// layered/directional; the reason carries the stable reduction rule code.
     OpenPbrReductionRetained,
+    /// Automatic reference validation did not authorize publication: the
+    /// recorded validation failed, is missing, or is stale for the current
+    /// revision. Declared last so the deterministic category order keeps
+    /// appending a publish-gate diagnostic after every existing code.
+    ValidationNotAuthorized,
 }
 
 /// Overall evidence-based decision. This never authorizes publication itself.

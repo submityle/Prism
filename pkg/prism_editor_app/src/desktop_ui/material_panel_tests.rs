@@ -163,9 +163,12 @@ fn material_panel_view_shows_order_parameters_overrides_and_preview() {
     ));
     assert!(text.contains("parameter surface_schema: schema=4 type="));
     assert!(text.contains("[static] override=none"));
-    assert!(text.contains(
-        "preview: version=1 decision=Admitted strategy=KeepAuthored admitted=true blocked=false"
-    ));
+    // The preview quotes the workbench view contract version; assert against
+    // the authoring crate constant so a version bump does not silently rot.
+    assert!(text.contains(&format!(
+        "preview: version={} decision=Admitted strategy=KeepAuthored admitted=true blocked=false",
+        prism_render_material_authoring::LAYER_STACK_WORKBENCH_VIEW_VERSION
+    )));
     assert!(text.contains("blocking: none"));
     assert!(text.contains("incomplete: none"));
     assert!(text.contains("source blocker: none"));
