@@ -22,6 +22,9 @@ use wgpu::{BindGroupLayout, Buffer, BufferBindingType, BufferUsages, ComputePipe
 use super::layout::{buffer_entry, entry};
 use crate::{buffer, context::GpuContext, scan::GpuScan};
 
+#[path = "surface_bins.rs"]
+mod bins;
+
 /// ABI version of the vertex, indirect and status layouts below.
 pub const RESIDENT_SURFACE_ABI: u32 = 1;
 
@@ -75,7 +78,9 @@ pub struct ResidentSurfaceConfig {
     pub max_field_nodes: u32,
     /// Upper bound on `(nodes[0] - 1) * (nodes[1] - 1) * (nodes[2] - 1)`.
     pub max_cells: u32,
-    /// All node/particle pairs are visited, including zero-weight pairs.
+    /// Conservative bound on all node/particle pairs, including zero weights.
+    /// Spatial bins skip distant particles at execution time, but admission
+    /// deliberately retains the original `nodes * particles` upper bound.
     pub max_sample_visits: u64,
     /// Triangle-list vertices, not unique vertices; must be a multiple of 3.
     pub max_vertices: u32,
@@ -108,6 +113,7 @@ struct Plan {
     nodes: u32,
     cells: u32,
     vertex_bytes: u64,
+    bins: bins::BinPlan,
 }
 
 impl ResidentSurfaceConfig {
@@ -180,6 +186,7 @@ impl ResidentSurfaceConfig {
             nodes,
             cells,
             vertex_bytes: u64::from(self.max_vertices) * 32,
+            bins: bins::BinPlan::new(self)?,
         })
     }
 
@@ -267,7 +274,7 @@ struct Params {
 
 pub(super) struct SurfaceProducer {
     layout: BindGroupLayout,
-    sample: ComputePipeline,
+    bins: bins::SurfaceBins,
     classify: ComputePipeline,
     finalize: ComputePipeline,
     emit: ComputePipeline,
@@ -311,7 +318,7 @@ impl SurfaceProducer {
             })
         };
         Self {
-            sample: pipeline("sample_field"),
+            bins: bins::SurfaceBins::new(ctx),
             classify: pipeline("classify"),
             finalize: pipeline("finalize"),
             emit: pipeline("emit"),
@@ -332,6 +339,17 @@ impl SurfaceProducer {
         let max = limits
             .max_buffer_size
             .min(u64::from(limits.max_storage_buffer_binding_size));
+        // Account for every radix histogram/scan level and both key/payload
+        // ping-pong pairs before creating buffers or recording any commands.
+        let bin_bytes = bins::preflight(&limits, particles)?;
+        let scan_bytes = bins::scan_preflight(&limits, u64::from(p.cells) + 1)?;
+        let total_bytes = bin_bytes
+            .checked_add(scan_bytes)
+            .and_then(|n| n.checked_add(p.vertex_bytes))
+            .and_then(|n| n.checked_add(u64::from(p.nodes) * 4))
+            // Surface uniform, indirect arguments, status, and bin uniform.
+            .and_then(|n| n.checked_add(64 + 16 + 4 + 32))
+            .ok_or(ResidentSurfaceError::DeviceLimit)?;
         let scan_padded = (u64::from(p.cells) + 1).div_ceil(crate::scan::BLOCK as u64)
             * crate::scan::BLOCK as u64
             * 4;
@@ -343,6 +361,9 @@ impl SurfaceProducer {
         ]
         .into_iter()
         .any(|size| size > max)
+            // A conservative aggregate buffer-allocation ceiling as well as
+            // the native per-buffer limits; this is not a VRAM availability query.
+            || total_bytes > limits.max_buffer_size
             || limits.max_storage_buffers_per_shader_stage < 6
             || limits.max_compute_invocations_per_workgroup < crate::scan::WORKGROUP
             || limits.max_compute_workgroup_size_x < crate::scan::WORKGROUP
@@ -449,11 +470,19 @@ impl SurfaceProducer {
             pass.dispatch_workgroups(groups, 1, 1);
         };
         let input_bind = bind(&counts);
-        dispatch(
+        let _bin_work = self.bins.record(
+            device,
             &mut encoder,
-            &self.sample,
-            &input_bind,
-            p.nodes.div_ceil(64),
+            bins::SampleInputs {
+                positions,
+                field: &field,
+                status: &buffers.status,
+                surface_params: &params,
+                origin: config.origin,
+                particles,
+                nodes: p.nodes,
+                plan: p.bins,
+            },
         );
         dispatch(
             &mut encoder,

@@ -63,29 +63,6 @@ fn mask_for(nodes: vec4<u32>) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn sample_field(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= params.sizes.x { return; }
-    let p = world(node_coord(id.x));
-    var density = 0.0;
-    for (var i = 0u; i < params.dims_particles.w; i++) {
-        let particle = particles[i].xyz;
-        if !finite(particle.x) || !finite(particle.y) || !finite(particle.z) {
-            atomicOr(&status, 1u);
-            continue;
-        }
-        let delta = p - particle;
-        // Reject far points before scaling/squaring, avoiding finite-input
-        // overflow. The support is spherical and contained in this box.
-        if any(abs(delta) >= vec3(params.kernel.x)) { continue; }
-        let q = delta / params.kernel.x;
-        let weight = max(0.0, 1.0 - dot(q,q));
-        density += weight * weight * weight;
-    }
-    if !finite(density) { atomicOr(&status, 1u); density = 0.0; }
-    field[id.x] = density;
-}
-
-@compute @workgroup_size(64)
 fn classify(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.sizes.y { return; }
     var count = 0u;
