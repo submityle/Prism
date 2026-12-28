@@ -22,6 +22,17 @@
 //!    with the same finite-difference formula through
 //!    [`recover_velocities_excluding`](super::integrate::recover_velocities_excluding).
 //!
+//! # When the solver falls back to the serial path
+//!
+//! Joints with hard limits need a velocity-level projection that must run after
+//! velocity recovery and before each island's velocity solve. The per-island
+//! scratch runs both inside one call, so a world where any active joint has an
+//! enabled limit is solved island-by-island on the calling thread, where the
+//! projection can be interleaved at exactly that point. Because the two paths
+//! are bit-identical (see above), the fallback trades speed only, never
+//! results: `tests/joint_limits_and_drives.rs` pins both paths against the same
+//! expected projection.
+//!
 //! # Provenance
 //!
 //! This module contains **no Unreal Engine source or derived code**. It is an

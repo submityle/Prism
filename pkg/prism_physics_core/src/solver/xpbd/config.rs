@@ -82,16 +82,23 @@ pub struct XpbdConfig {
     ///
     /// The chunks are concatenated in plane-major, ascending-slot order, so the
     /// manifold sequence — and therefore the simulation — is identical either
-    /// way. The flag exists so a test can force the serial pass and prove it;
-    /// it is only consulted when the `parallel` feature is enabled, and
-    /// defaults to `true`.
+    /// way. The flag exists so a test can force the serial pass and prove it.
+    ///
+    /// Only meaningful with the `parallel` feature enabled: a build without it
+    /// has no thread pool at all, so the plane pass is serial no matter what
+    /// this flag says, and setting it is inert rather than a silent behaviour
+    /// switch. Defaults to `true`.
     pub parallel_plane_detection: bool,
     /// Whether the contact constraint build may be split across the thread pool.
     ///
     /// Chunks are concatenated in manifold order, so the working set — and
     /// therefore the simulation — is identical either way. The flag exists so a
-    /// test can force the serial build and prove it; it is only consulted when
-    /// the `parallel` feature is enabled, and defaults to `true`.
+    /// test can force the serial build and prove it.
+    ///
+    /// Only meaningful with the `parallel` feature enabled: a build without it
+    /// has no thread pool at all, so the build is serial no matter what this
+    /// flag says, and setting it is inert rather than a silent behaviour
+    /// switch. Defaults to `true`.
     pub parallel_contact_build: bool,
 }
 
