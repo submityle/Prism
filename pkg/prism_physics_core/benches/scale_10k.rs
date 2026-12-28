@@ -5,7 +5,9 @@
 //! `PRISM_BENCH_WARMUP`, `PRISM_BENCH_SAMPLES`, and `PRISM_BENCH_PARALLEL`
 //! control the workload, and `PRISM_BENCH_PARALLEL_PLANES` /
 //! `PRISM_BENCH_PARALLEL_BUILD` toggle the two parallel narrow-phase passes so
-//! one binary can attribute the cost of each. Timing excludes setup, warmup,
+//! one binary can attribute the cost of each, and `PRISM_BENCH_HASH` prints a
+//! world fingerprint for comparing two builds bit-for-bit. `PRISM_BENCH_ISLAND_REPORT`
+//! prints the island pass work counts. Timing excludes setup, warmup,
 //! and validation.
 #![expect(clippy::print_stdout, reason = "benchmark reports measurements")]
 
@@ -13,6 +15,7 @@
 mod latency;
 
 use glam::Vec3;
+use prism_physics_core::snapshot::world_hash::hash_world;
 use prism_physics_core::{
     BodyDesc, BodyKind, ColliderShape, PhysicsMaterial, PhysicsWorld, Solver, XpbdSolver,
 };
@@ -69,6 +72,11 @@ fn env_count(name: &str, default: usize, minimum: usize) -> usize {
     }
 }
 
+/// Whether the run should print the world fingerprint.
+fn hash_world_requested() -> bool {
+    selection("PRISM_BENCH_HASH", "false", &["true", "false"]) == "true"
+}
+
 fn selection(name: &str, default: &str, choices: &[&str]) -> String {
     let value = std::env::var(name).unwrap_or_else(|_| default.to_owned());
     assert!(
@@ -110,6 +118,14 @@ fn validate(world: &PhysicsWorld) -> usize {
     awake
 }
 
+/// Fingerprints the whole world, so two builds can be compared bit-for-bit
+/// without trusting a wall-clock run to be deterministic.
+fn fingerprint(world: &PhysicsWorld) -> u64 {
+    hash_world(world)
+        .expect("a finite rigid-body world is hashable")
+        .0
+}
+
 /// Prints the deterministic island/work split of the warmed world, so the
 /// scheduling question ("one huge island, a long tail, or per-island fixed
 /// cost?") is answered by counts rather than by a load-dependent frame time.
@@ -145,6 +161,11 @@ fn run(stacks: bool, sleep: bool, warmup: usize, samples: usize, parallel: bool)
         #[cfg(feature = "parallel")]
         print_island_report(&mut world);
     }
+    let hash_after_warmup = if hash_world_requested() {
+        Some(fingerprint(&world))
+    } else {
+        None
+    };
     let awake_start = validate(&world);
     let mut timings = Vec::with_capacity(samples);
     for _ in 0..samples {
@@ -155,6 +176,9 @@ fn run(stacks: bool, sleep: bool, warmup: usize, samples: usize, parallel: bool)
     let awake_end = validate(&world);
     if !sleep {
         assert_eq!((awake_start, awake_end), (BODIES, BODIES));
+    }
+    if let Some(hash) = hash_after_warmup {
+        println!("world_hash warmup={hash} final={}", fingerprint(&world));
     }
     let stats = latency::summarize(&timings, BUDGET_MS);
     println!(
