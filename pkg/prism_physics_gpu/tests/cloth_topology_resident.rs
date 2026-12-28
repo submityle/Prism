@@ -49,7 +49,11 @@ const EDGE_COUNT: usize = 16;
 /// Rest length of one grid step.
 const REST: f32 = 1.0;
 /// Rest length of a grid diagonal.
-const DIAGONAL: f32 = 1.414_213_6;
+///
+/// Written as `sqrt(2)` rather than a rounded literal so the fixture and any
+/// reader agree on the value to within an ULP; clippy rejects a literal that is
+/// merely an approximation of a standard constant.
+const DIAGONAL: f32 = std::f32::consts::SQRT_2;
 
 /// A patch generation: the live particle table and the live constraint table.
 #[derive(Clone, Debug)]
