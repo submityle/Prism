@@ -4,4 +4,4 @@
 
 mod pairs;
 
-pub use pairs::{generate_pairs, BroadPhasePair, PairChanges, PersistentBroadPhase};
+pub use pairs::{generate_pairs, BroadPhasePair, PairChanges, PairDeltaCache};

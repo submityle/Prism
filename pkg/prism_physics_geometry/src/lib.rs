@@ -26,7 +26,7 @@ pub mod narrow;
 pub mod proxy;
 
 pub use bounding::{Aabb, BoundingSphere, Capsule, Frustum, Obb, Plane, Ray};
-pub use broadphase::{generate_pairs, BroadPhasePair, PairChanges, PersistentBroadPhase};
+pub use broadphase::{generate_pairs, BroadPhasePair, PairChanges, PairDeltaCache};
 pub use bvh::DynamicBvh;
 pub use mesh::{
     MeshCapsuleContact, MeshCapsuleSweepHit, MeshClosestPoint, MeshRayHit, MeshSphereContact,

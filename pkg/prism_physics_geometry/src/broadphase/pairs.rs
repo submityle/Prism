@@ -53,11 +53,18 @@ impl BroadPhasePair {
 /// number of actual overlaps rather than `O(n^2)` and avoids re-descending the
 /// whole tree per leaf.
 pub fn generate_pairs(bvh: &DynamicBvh) -> Vec<BroadPhasePair> {
-    let mut set: BTreeSet<BroadPhasePair> = BTreeSet::new();
+    // Collect first, then sort and de-duplicate once. The descent reports each
+    // overlap at most once, so almost nothing is duplicated and a flat sort over
+    // the dense, contiguous output is markedly cheaper than inserting every pair
+    // into a `BTreeSet`. `BroadPhasePair` has a total order, so the result is the
+    // same unique ascending sequence either way.
+    let mut pairs: Vec<BroadPhasePair> = Vec::new();
     bvh.query_self_pairs(&mut |a, b| {
-        set.insert(BroadPhasePair::new(a, b));
+        pairs.push(BroadPhasePair::new(a, b));
     });
-    set.into_iter().collect()
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 /// The set difference between two consecutive frames of overlapping pairs.
@@ -69,28 +76,36 @@ pub struct PairChanges {
     pub ended: Vec<BroadPhasePair>,
 }
 
-/// A persistent cache of active overlapping pairs across frames.
+/// A cache of the previous update's overlapping pairs, used to report deltas.
 ///
-/// Call [`PersistentBroadPhase::update`] once per frame with the current tree;
-/// it returns the pairs that started or ended relative to the previous frame
-/// and updates the cached active set.
+/// Despite what a "persistent broad phase" usually means, this type is **not**
+/// incremental: [`PairDeltaCache::update`] runs [`generate_pairs`] over the whole
+/// tree again (cost proportional to the number of overlaps, not to the number of
+/// proxies that moved) and only uses the cached set to compute the delta. It
+/// exists for callers that need started/ended pair events and already pay for a
+/// full pair sweep. A caller that must avoid the sweep has to track which proxies
+/// moved ([`DynamicBvh::update`] reports whether a fat box actually changed) and
+/// re-query only those.
 #[derive(Clone, Default, Debug)]
-pub struct PersistentBroadPhase {
+pub struct PairDeltaCache {
     /// The set of pairs overlapping as of the most recent update.
     active: BTreeSet<BroadPhasePair>,
 }
 
-impl PersistentBroadPhase {
-    /// Creates a persistent broad-phase with no active pairs.
+impl PairDeltaCache {
+    /// Creates a delta cache with no active pairs.
     #[inline]
-    pub fn new() -> PersistentBroadPhase {
-        PersistentBroadPhase {
+    pub fn new() -> PairDeltaCache {
+        PairDeltaCache {
             active: BTreeSet::new(),
         }
     }
 
     /// Recomputes overlapping pairs for `bvh` and returns the delta relative to
     /// the previously cached active set.
+    ///
+    /// This is a full sweep: the cost is proportional to the number of
+    /// overlapping pairs in `bvh`, not to the number of proxies that moved.
     pub fn update(&mut self, bvh: &DynamicBvh) -> PairChanges {
         let current: BTreeSet<BroadPhasePair> = generate_pairs(bvh).into_iter().collect();
         let started: Vec<BroadPhasePair> = current.difference(&self.active).copied().collect();
@@ -108,7 +123,7 @@ impl PersistentBroadPhase {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_pairs, BroadPhasePair, PersistentBroadPhase};
+    use super::{generate_pairs, BroadPhasePair, PairDeltaCache};
     use crate::bounding::Aabb;
     use crate::bvh::DynamicBvh;
     use alloc::collections::BTreeSet;
@@ -187,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_started_and_ended() {
+    fn delta_cache_starts_and_ends() {
         let mut tree = DynamicBvh::new();
         // Frame 1: proxies 1 and 2 overlap; 3 is far away.
         let p1 = tree.insert(
@@ -203,7 +218,7 @@ mod tests {
             3,
         );
 
-        let mut broad = PersistentBroadPhase::new();
+        let mut broad = PairDeltaCache::new();
         let f1 = broad.update(&tree);
         assert!(f1.started.contains(&BroadPhasePair::new(1, 2)));
         assert!(f1.ended.is_empty());
