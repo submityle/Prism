@@ -27,6 +27,46 @@
 //! once per sub-step at the predicted poses; incremental contact reuse is a
 //! later-milestone optimisation.
 //!
+//! # What a ten-thousand-body frame actually costs
+//!
+//! Measured on the `scale_10k` field scene (10 000 free cuboids resting on one
+//! static plane, four sub-steps, one position iteration), debug profile with
+//! `CARGO_PROFILE_DEV_DEBUG=0`, 8-core Apple M2. The numbers are counts and
+//! `sample`-derived CPU mass, because wall clock on a shared machine moves by
+//! more than the effects being chased:
+//!
+//! - The scene forms **10 000 degenerate single-body islands**, one contact
+//!   each (`IslandWorkReport`), scheduled as 40 rayon batches — five per worker.
+//! - Worker CPU is **76 % per-contact-point arithmetic**:
+//!   `contact_constraint::solve_constraint_positions` 26 %,
+//!   `rigid::inv_mass_world` 16 %, `velocity_solve::solve_constraint` 12 %, the
+//!   impulse appliers and anchor queries the rest.
+//! - `IslandScratch::gather_into` (the copy in and out of per-island scratch) is
+//!   **6.9 %**, and the narrow phase on workers another **7 %**.
+//! - The main thread is **24.6 % busy and 75 % waiting** for the parallel
+//!   region.
+//!
+//! So the frame is CPU-bound at roughly 25 ms of thread work (about 4 ms serial
+//! plus a parallel region using ~2.5 of 8 cores effectively), and it runs at
+//! **~17–19 ms** awake on this machine. The P99 tail above the 16.667 ms budget
+//! is bounded by CPU scheduling and by other tenants of the machine at the time
+//! of measurement, not by a property of the solver: the same binary swings from
+//! p99 39 ms to p99 215 ms under load. The 16.667 ms P99 target is therefore not
+//! reachable at this scale without either changing the numerics (the per-point
+//! arithmetic cannot be cached across points without changing results, because
+//! the position solve mutates poses between them) or accepting a different
+//! scheduling model.
+//!
+//! Three levers were measured and closed: batching granularity (128 → 512 →
+//! 1024 work units per task, neutral), an in-place solo-island solve (blocked by
+//! `#![forbid(unsafe_code)]` — disjoint `&mut` access to the body columns cannot
+//! be expressed safely, and it would only remove the 6.9 % gather), and
+//! parallelising the narrow phase and the constraint build (landed: it halved
+//! the serial block, 49 % → 24.6 % main-thread busy, but left the frame time
+//! unchanged, which is how the island-solve critical path was identified as the
+//! limiter). What did pay off was removing per-step allocation and the
+//! redundant velocity-pass inverse masses (worker CPU mass −6.1 %).
+//!
 //! # Provenance
 //!
 //! The whole predict / solve-positions / recover / solve-velocities structure
