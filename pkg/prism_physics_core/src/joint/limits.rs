@@ -26,6 +26,16 @@
 //! rests inside its limits never drifts, and the projection cannot inject
 //! energy because it only ever removes the excess.
 //!
+//! The position solver and the velocity pass must agree on what "outward"
+//! means, otherwise a joint clamped onto its boundary keeps absorbing the
+//! velocity of the projection itself. Both read the same chart: the per-axis
+//! boxes compare the same components the projection clamps, and the cone/twist
+//! pair uses the [`SwingTwistJoint::measure`] report that the projection
+//! corrects. The velocity pass subtracts the recorded projection kick first and
+//! only then removes a remaining outward component, so a satisfied limit is a
+//! bit-exact no-op and a snapped joint comes to rest instead of being carried
+//! back across the allowed set.
+//!
 //! # Provenance
 //!
 //! Original limit vocabulary. The swing-twist cone and twist interval reuse the
@@ -622,6 +632,26 @@ mod tests {
         let measurement = limits.swing_twist().unwrap().measure(Quat::IDENTITY, clamped);
         assert!(measurement.twist_violation.abs() <= 1.0e-5);
         assert!(measurement.swing_violation <= 1.0e-5);
+    }
+
+    #[test]
+    fn family_mismatch_is_reported_instead_of_silently_dropped() {
+        use super::super::kind::{FixedJoint, PrismaticJoint, SphericalJoint};
+        let box_ = AxisBox::new(Vec3::splat(-0.2), Vec3::splat(0.2)).unwrap();
+        let fixed = JointLimit::Fixed(FixedLimits::new(box_, box_));
+        let spherical = JointLimit::Spherical(SphericalLimit::Components(box_));
+        assert!(fixed.matches_kind(JointKind::Fixed(FixedJoint { compliance: 0.0 })));
+        assert!(!fixed.matches_kind(JointKind::Spherical(SphericalJoint { compliance: 0.0 })));
+        assert!(spherical.matches_kind(JointKind::Spherical(SphericalJoint { compliance: 0.0 })));
+        assert!(!spherical.matches_kind(JointKind::Fixed(FixedJoint { compliance: 0.0 })));
+        assert!(!spherical.matches_kind(JointKind::Prismatic(PrismaticJoint::new(
+            Vec3::X
+        ))));
+        assert!(JointLimit::None.matches_kind(JointKind::Spherical(SphericalJoint {
+            compliance: 0.0
+        })));
+        assert!(JointLimit::None.is_enabled() == false);
+        assert!(spherical.is_enabled());
     }
 
     #[test]

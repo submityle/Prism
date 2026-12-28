@@ -289,6 +289,17 @@ impl XpbdSolver {
             let PhysicsWorld { bodies, joints, .. } = world;
             let mut view = bodies.solver_view_mut();
             if !resting {
+                // Hard joint limits need a velocity-level pass that must run
+                // after velocity recovery and before the velocity solve of each
+                // island. The per-island parallel solve runs both steps inside
+                // one scratch, so a world with any limited joint takes the
+                // serial path, which can interleave the pass at exactly that
+                // point. The parallel and serial paths are bit-identical, so
+                // this only trades speed, never results, and it keeps one
+                // authoritative implementation of the limit ordering.
+                let limits_enabled = joints
+                    .active_entries()
+                    .any(|(_, joint)| joint.limits.is_enabled());
                 let mut constraints = ContactConstraint::build(&view, manifolds);
                 // Collect the active joints once so they can be indexed per island.
                 let mut active_entries: Vec<(JointHandle, &mut Joint)> =
@@ -312,7 +323,7 @@ impl XpbdSolver {
                 // solved in place one after another. Both paths are numerically
                 // identical because islands touch disjoint dynamic bodies.
                 #[cfg(feature = "parallel")]
-                let solved_in_parallel = if self.config.parallel_islands {
+                let solved_in_parallel = if self.config.parallel_islands && !limits_enabled {
                     let mut island_scratch = self.island_scratch.checkout();
                     let parallel_loads = parallel_solve::solve_islands_parallel(
                         &mut view,
@@ -375,16 +386,8 @@ impl XpbdSolver {
                     // net pose change would otherwise report that projection as
                     // motion and launch the body back across the allowed set, so
                     // remove the outward component before the velocity solve.
-                    if world
-                        .joints
-                        .active_entries()
-                        .any(|(_, joint)| joint.limits.is_enabled())
-                    {
-                        joint_constraint::project_limit_velocities(
-                            &mut view,
-                            &mut world.joints,
-                            h,
-                        );
+                    if limits_enabled {
+                        joint_constraint::project_limit_velocities(&mut view, joints, h);
                     }
 
                     for &island in &active_islands {

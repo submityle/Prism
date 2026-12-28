@@ -165,6 +165,7 @@ impl JointDesc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::joint::limits::{AxisBox, FixedLimits, SphericalLimit};
 
     #[test]
     fn defaults_to_enabled() {
@@ -173,6 +174,28 @@ mod tests {
             JointAnchor::at_center(BodyHandle::INVALID),
         );
         assert!(d.enabled);
+    }
+
+    #[test]
+    fn with_limits_rejects_a_chart_from_another_family() {
+        let box_ =
+            AxisBox::new(Vec3::splat(-0.2), Vec3::splat(0.2)).unwrap();
+        let anchor = JointAnchor::at_center(BodyHandle::INVALID);
+        let spherical = JointLimit::Spherical(SphericalLimit::Components(box_));
+        let desc = JointDesc::fixed(anchor, anchor);
+        assert_eq!(
+            desc.with_limits(spherical).unwrap_err(),
+            JointLimitError::FamilyMismatch
+        );
+        let desc = JointDesc::spherical(anchor, anchor);
+        let fixed = JointLimit::Fixed(FixedLimits::new(box_, box_));
+        assert_eq!(
+            desc.with_limits(fixed).unwrap_err(),
+            JointLimitError::FamilyMismatch
+        );
+        assert!(desc
+            .with_limits(JointLimit::Spherical(SphericalLimit::Components(box_)))
+            .is_ok());
     }
 
     #[test]

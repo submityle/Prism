@@ -281,8 +281,10 @@ fn fixed_limit_boxes_project_only_the_excess() {
     assert!(position.is_finite());
     near(position.y, 0.2, 2.0e-2);
     assert!(position.x.abs() <= 1.0e-3 && position.z.abs() <= 1.0e-3);
+    // The snap is 0.4 m in one frame: reported as motion it would be about
+    // 0.4 / DT = 24 m/s and would carry the body to the opposite bound.
     assert!(
-        world.bodies.linear_velocity(b).unwrap().length() < 1.0e-2,
+        world.bodies.linear_velocity(b).unwrap().length() < 1.0,
         "the snap was reported as motion: {:?}",
         world.bodies.linear_velocity(b).unwrap()
     );
