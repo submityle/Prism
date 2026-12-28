@@ -52,7 +52,7 @@ mod scratch_tests {
     fn retained_checkpoint_restores_queued_wrench_and_sleep_without_reallocation() {
         let mut physics = PhysicsWorldResource::default();
         let bodies: Vec<_> = (0..32)
-            .map(|_| physics.spawn(prism_physics_core::BodyDesc::dynamic_at(Vec3::ZERO)))
+            .map(|_| physics.spawn(BodyDesc::dynamic_at(Vec3::ZERO)))
             .collect();
         let mut scratch = StepScratch::default();
         for &body in &bodies {
@@ -673,6 +673,7 @@ pub(crate) fn step(world: &mut World) {
     let mut diagnostics = world.remove_resource::<PhysicsDiagnostics>().unwrap();
     let mut bindings = world.remove_resource::<PhysicsBindings>().unwrap();
     let mut field_runtime = world.remove_resource::<FieldRuntimeResource>();
+    let mut aero_batch = world.remove_resource::<AeroBatchResource>();
     let mut scratch = world.remove_resource::<StepScratch>().unwrap();
     let mut grabs = world.remove_resource::<grab::GrabRuntime>().unwrap();
     let mut grab_diagnostics = world.remove_resource::<GrabDiagnostics>().unwrap();
@@ -680,6 +681,29 @@ pub(crate) fn step(world: &mut World) {
     grab_diagnostics.issues.clear();
     let n = physics.config.default_substeps;
     let h = dt / n.max(1) as f32;
+    // Batched aero authority for this tick. Reset every tick so the counters
+    // never describe an authority that is no longer installed.
+    let mut aero_diagnostics = AeroBatchDiagnostics {
+        tick: diagnostics.tick,
+        active: aero_batch.is_some(),
+        sampler: aero_batch.as_ref().map(AeroBatchResource::label),
+        requested_substeps: n,
+        ..Default::default()
+    };
+    if aero_batch.is_some() {
+        // The batch samples models that `field::reconcile` published in
+        // `SyncStage::Composition`. A reordered schedule must fail on this
+        // tick instead of silently sampling the previous tick's models.
+        aero_batch::assert_composition_published(
+            world.resource::<field::AeroComposeEpoch>().0,
+            diagnostics.tick,
+        );
+    } else {
+        // Removing the resource hands the aero pass back to the core scalar
+        // path. Re-stating the default is idempotent and keeps a world that
+        // once ran batched from silently suppressing the scalar pass.
+        physics.set_aero_pass_authority(prism_physics_core::aero::AeroPassAuthority::Scalar);
+    }
     let mut field_diagnostics = FieldRuntimeDiagnostics {
         tick: diagnostics.tick,
         gpu_authority: field_runtime.is_some(),
@@ -777,7 +801,7 @@ pub(crate) fn step(world: &mut World) {
             // the checkpoint per substep so an earlier committed prefix stays
             // intact. The CPU path does not take a checkpoint; the GPU path
             // retains capacities between substeps and fixed ticks.
-            if field_runtime.is_some() {
+            if field_runtime.is_some() || aero_batch.is_some() {
                 scratch.checkpoint(&physics, grabs.targets());
             }
             for &(handle, force, offset) in &scratch.forces {
@@ -792,6 +816,45 @@ pub(crate) fn step(world: &mut World) {
                 }
             }
             grabs.apply(&mut physics, &mut grab_diagnostics, h);
+            // Batched aero authority: one sample pass over the whole world per
+            // substep, queued into the same force accumulator the scalar pass
+            // uses. The core stepper marks the authority `Batched`, so the
+            // solver's `prepare_external_substep` will sample no per-body aero
+            // and will consume these loads exactly once. Running here (after
+            // persistent ECS/grab effort, before the solver) keeps the pending
+            // added-mass term identical to the scalar path and makes a refusal
+            // fully atomic: the substep is rolled back before consume.
+            if let Some(batch) = &mut aero_batch {
+                let (wakes, sampler) = batch.parts_mut();
+                match prism_physics_core::aero::step_aero_batch(&mut physics, h, wakes, sampler) {
+                    Ok(report) => {
+                        // An empty registration set is never dispatched: the
+                        // core stepper still owns the authority and advances
+                        // `aero_time`, but no sampler pass happened.
+                        if report.bodies > 0 {
+                            aero_diagnostics.batches += 1;
+                        }
+                        aero_diagnostics.bodies += report.bodies as u64;
+                        aero_diagnostics.probes += report.probes as u64;
+                        aero_diagnostics.host_syncs += report.host_syncs;
+                        aero_diagnostics.dispatches += report.dispatches;
+                    }
+                    Err(error) => {
+                        // `step_aero_batch` validates before queuing anything,
+                        // so only this substep's persistent ECS wrench, grab
+                        // effort and wake side effects need rolling back. Never
+                        // retry this substep on the scalar path: the typed
+                        // refusal is the outcome of the tick.
+                        scratch.restore(&mut physics);
+                        aero_diagnostics.error = Some(AeroBatchFailure {
+                            completed_substeps: field_diagnostics.completed_substeps,
+                            issue: AeroBatchIssue::from_batch_error(error),
+                        });
+                        issue(&mut diagnostics, None, PhysicsIssue::AeroSamplingFailed);
+                        break;
+                    }
+                }
+            }
             if let Some(runtime) = &mut field_runtime {
                 if let Err(error) =
                     solver
@@ -877,10 +940,21 @@ pub(crate) fn step(world: &mut World) {
         );
         issue(&mut diagnostics, None, PhysicsIssue::InvalidConfiguration);
     }
+    aero_diagnostics.completed_substeps = field_diagnostics.completed_substeps;
+    aero_diagnostics.batched_authority =
+        physics.aero_pass_authority() == prism_physics_core::aero::AeroPassAuthority::Batched;
+    if let Some(batch) = &aero_batch {
+        aero_diagnostics.cumulative_host_syncs = batch.host_syncs();
+        aero_diagnostics.cumulative_dispatches = batch.dispatches();
+    }
     world.insert_resource(physics);
     world.insert_resource(solver);
     world.insert_resource(diagnostics);
     world.insert_resource(field_diagnostics);
+    world.insert_resource(aero_diagnostics);
+    if let Some(batch) = aero_batch {
+        world.insert_resource(batch);
+    }
     grab::finish(&mut grab_diagnostics);
     world.insert_resource(grab_diagnostics);
     world.insert_resource(grabs);

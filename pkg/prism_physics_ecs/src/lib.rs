@@ -1,6 +1,7 @@
 //! Native, renderer-independent fixed-step physics. See the crate README for
 //! ownership, coordinate-space, lifecycle and external-world mutation contracts.
 
+pub mod aero_batch;
 pub mod articulation;
 pub mod assembly;
 pub mod field;
@@ -23,6 +24,10 @@ use prism_physics_core::{
 };
 use prism_transform::Transform;
 
+pub use aero_batch::{
+    AeroBatchDiagnostics, AeroBatchFailure, AeroBatchIssue, AeroBatchResource, AeroBatchSampler,
+    AeroSamplerError,
+};
 pub use assembly::{
     AssemblyBody, AssemblyDiagnostic, AssemblyDiagnostics, AssemblyIssue, AssemblyRequestQueue,
     AssemblyRequestResult,
@@ -129,8 +134,11 @@ pub enum CollisionShape {
     Registered(ColliderHandle),
     /// Manifest-bound collision mesh installed from the current published revision.
     PublishedMesh {
+        /// Collider registered for the installed geometry.
         handle: ColliderHandle,
+        /// Content key of the published revision this shape was installed from.
         artifact_key: [u8; 32],
+        /// Revision counter of that published update.
         source_revision: u32,
     },
 }
@@ -349,6 +357,10 @@ pub enum PhysicsIssue {
     /// A breakable joint boundary rejected the current substep after applying
     /// the already-completed substeps.
     JointBoundaryFailed,
+    /// The caller-owned batched aero sampler refused the current substep;
+    /// earlier substeps remain committed and the tick does not fall back to
+    /// scalar sampling. See [`AeroBatchDiagnostics`] for the reason.
+    AeroSamplingFailed,
     /// Native hierarchy propagation rejected the graph; globals were not written.
     TransformPropagation,
 }
@@ -395,6 +407,28 @@ pub enum PhysicsSystems {
     Writeback,
     /// Publish compound ownership transitions after ordinary body writeback.
     PostWriteback,
+}
+
+impl PhysicsSystems {
+    const fn rank(self) -> usize {
+        match self {
+            PhysicsSystems::PreSync => 0,
+            PhysicsSystems::Sync => 1,
+            PhysicsSystems::Step => 2,
+            PhysicsSystems::Writeback => 3,
+            PhysicsSystems::PostWriteback => 4,
+        }
+    }
+
+    /// Aero composition and the aero registration it publishes must be
+    /// available before the substep loop samples. The batched pass runs inside
+    /// [`PhysicsSystems::Step`] and verifies the composition epoch at runtime;
+    /// reordering these two sets is a compile error, not a silent behavior
+    /// change.
+    pub const SYNC_PRECEDES_STEP: () = assert!(
+        PhysicsSystems::Sync.rank() < PhysicsSystems::Step.rank(),
+        "aero composition must be published before the batched aero pass samples"
+    );
 }
 
 /// Ordered stages inside [`PhysicsSystems::Sync`]. Declaration order is
@@ -466,6 +500,7 @@ impl Plugin for PrismPhysicsPlugin {
             .init_resource::<FieldBindings>()
             .init_resource::<field::AeroComposeEpoch>()
             .init_resource::<FieldRuntimeDiagnostics>()
+            .init_resource::<AeroBatchDiagnostics>()
             .init_resource::<GrabDiagnostics>()
             .init_resource::<grab::GrabRuntime>()
             .init_resource::<sync::StepScratch>()
@@ -504,6 +539,10 @@ impl Plugin for PrismPhysicsPlugin {
         // error. The wiring below states the order per system, and the runtime
         // counterpart is the composition epoch that `assembly::process` verifies.
         let () = SyncStage::COMPOSITION_PRECEDES_MERGE;
+        // The batched aero pass samples inside `Step`; composition is published
+        // by `Sync`. Renumbering either set is a build error, and
+        // `sync::step` additionally verifies the composition epoch at runtime.
+        let () = PhysicsSystems::SYNC_PRECEDES_STEP;
         app.add_systems(
             FixedUpdate,
             (

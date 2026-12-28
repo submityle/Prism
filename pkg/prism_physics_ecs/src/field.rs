@@ -105,6 +105,7 @@ pub struct AeroDiagnostic {
 /// direct writes to that registration are reconciled at the next fixed Sync.
 #[derive(Resource, Default)]
 pub struct AeroDiagnostics {
+    /// Diagnostics from the most recent fixed `Sync` reconciliation.
     pub issues: Vec<AeroDiagnostic>,
 }
 
