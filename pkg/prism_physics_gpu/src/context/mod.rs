@@ -139,6 +139,13 @@ impl GpuContext {
     /// and is shared by every clone, so a caller that survives a panic (for
     /// example through `catch_unwind`) can tell a lost device apart from a
     /// rejection it caused itself.
+    ///
+    /// This is a tripwire, not recovery: no device state, buffer or pipeline is
+    /// rebuilt, and a latched context is permanently unusable. The latch plus
+    /// the panic are the only ways loss surfaces, so a caller that wants to
+    /// survive it must check this before driving further work; the correct
+    /// response is to tear the device down and re-adopt, which this crate does
+    /// not implement.
     #[must_use]
     pub fn is_device_lost(&self) -> bool {
         self.fault.is_latched()
@@ -178,6 +185,11 @@ impl GpuContext {
     /// [`GpuContext::is_device_lost`] reports it afterwards. The signature
     /// stays infallible because every kernel calls this on its readback path
     /// and a lost device leaves no valid result to return.
+    ///
+    /// The latch and the panic are the only signals, so a caller that wants to
+    /// survive loss must consult [`GpuContext::is_device_lost`] before driving
+    /// further work. Nothing is recovered here: a latched context needs a new
+    /// device, which this crate does not attempt.
     pub fn wait(&self) {
         if let Err(error) = self.device.poll(PollType::wait_indefinitely()) {
             self.fault.latch();

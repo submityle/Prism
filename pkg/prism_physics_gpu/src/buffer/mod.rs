@@ -87,6 +87,12 @@ pub fn copy(encoder: &mut CommandEncoder, source: &Buffer, staging: &Buffer, len
 /// infallible because every kernel in this crate reads back here. The failure
 /// is latched, so [`crate::context::GpuContext::is_device_lost`] reports the
 /// loss to a caller that observes it from another clone.
+///
+/// The panic and that latch are the only signals of loss, so a caller that
+/// wants to survive it must check [`crate::context::GpuContext::is_device_lost`]
+/// before driving further work. This is a tripwire, not recovery: nothing is
+/// rebuilt, and the correct response is to drop the context and adopt a new
+/// device, which this crate does not attempt.
 #[must_use]
 pub fn read_back<T: Pod>(ctx: &GpuContext, staging: &Buffer) -> Vec<T> {
     let fault = ctx.fault_latch();
