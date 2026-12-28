@@ -69,6 +69,19 @@
 //! while one refused by the device still advances it — the attempt happened, it
 //! just changed nothing, and the counters say so.
 //!
+//! # Ownership
+//!
+//! There is exactly one writer of the resident state: the resident itself. It
+//! owns both table generations, both forward maps, the flag tables, and every
+//! counter slot but the epoch, which the host writes through `record` before the
+//! submit. A consumer never mutates what it is handed — it binds the buffers of
+//! the [`TopologyTables`] it received and reads them on the device — so the only
+//! way a table changes underneath a consumer is a later rebuild, which is
+//! exactly what [`TopologyTables::is_current`] reports: a handle carries the
+//! epoch it was published for, and comparing it with
+//! [`ClothTopologyResident::version`] is the generation check a consumer must
+//! run before it trusts a slot number from a previous generation.
+//!
 //! # Provenance
 //!
 //! Mark-scan-compact is the classical `GPU` stream-compaction primitive
