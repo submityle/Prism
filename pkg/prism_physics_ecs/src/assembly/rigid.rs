@@ -134,18 +134,13 @@ pub(crate) fn output(
 /// that caused it instead of collapsing every case into `OwnershipConflict`.
 #[derive(Default)]
 struct Conflicts {
-    /// Aero ownership the ECS composes *after* the merge point. A body-level
-    /// [`RigidBodyAero`] model is reduced into the proxy by core and is not
-    /// listed here; functional sets and per-target sources are.
-    aero_composed: BTreeSet<Entity>,
+    /// Bodies whose generational record an articulation handoff owns.
     articulation: BTreeSet<Entity>,
 }
 
 impl Conflicts {
     fn reason(&self, entity: Entity) -> Option<AssemblyIssue> {
-        if self.aero_composed.contains(&entity) {
-            Some(AssemblyIssue::AeroOwned)
-        } else if self.articulation.contains(&entity) {
+        if self.articulation.contains(&entity) {
             Some(AssemblyIssue::ArticulationOwned)
         } else {
             None
@@ -153,28 +148,11 @@ impl Conflicts {
     }
 }
 
-// Articulation handoffs keep private generational body records, and aero state
-// that the ECS composes after the merge point cannot fit in one proxy model.
-// Releasing before their Sync lets their unchanged consumers bind normally;
-// merging them would alias or silently drop the proxy's owner.
+// Articulation handoffs keep private generational body records. Releasing
+// before their Sync lets their unchanged consumers bind normally; merging them
+// would alias or silently drop the proxy's owner.
 fn conflicting_entities(world: &mut World) -> Conflicts {
     let mut conflicts = Conflicts::default();
-    let query = world.query::<(Entity, &AeroFunctionalComponents)>();
-    for (entity, _) in query.iter(world) {
-        conflicts.aero_composed.insert(entity);
-    }
-    let query = world.query::<&AeroSurfaceComponent>();
-    conflicts
-        .aero_composed
-        .extend(query.iter(world).map(|source| source.target));
-    let query = world.query::<&AeroThrusterComponent>();
-    conflicts
-        .aero_composed
-        .extend(query.iter(world).map(|source| source.target));
-    let query = world.query::<&AeroBuoyancyComponent>();
-    conflicts
-        .aero_composed
-        .extend(query.iter(world).map(|source| source.target));
     // Ragdoll parts are reported by `ragdoll_parts` with their own typed
     // rejection. Treating them as generic conflicts would release an unrelated
     // assembly silently instead of refusing the request that owns them.
@@ -236,6 +214,10 @@ pub(crate) fn prepare(world: &mut World) {
     // `begin_tick` owns the diagnostic lifetime and has already retried the
     // reports drained from Step. Everything below only appends.
     let conflicts = conflicting_entities(world);
+    // Only needed while something is welded, and only once per tick: a change
+    // in a member's composed model is what releases its weld.
+    let merged_any = !world.resource::<RigidAssemblies>().by_proxy.is_empty();
+    let composed = merged_any.then(|| crate::field::composed(world));
     let mut physics = world.remove_resource::<PhysicsWorldResource>().unwrap();
     let mut bindings = world.remove_resource::<PhysicsBindings>().unwrap();
     let mut assemblies = world.remove_resource::<RigidAssemblies>().unwrap();
@@ -299,10 +281,12 @@ pub(crate) fn prepare(world: &mut World) {
             }
             // The welded record holds the model core reduced into the proxy.
             // Core only builds that aggregate at merge time, so an edited model
+            // — body-level, functional, or from a part targeting the member —
             // would be simulated as its stale aggregate; release instead.
-            if world
-                .get::<RigidBodyAero>(member.entity)
-                .map(|aero| &aero.0)
+            if composed
+                .as_ref()
+                .expect("composition is computed while an assembly exists")
+                .get(&member.entity)
                 != member.aero.as_ref()
             {
                 member_reason = Some(AssemblyIssue::AeroOwned);
@@ -357,6 +341,7 @@ pub(super) fn merge(
     bindings: &mut PhysicsBindings,
     diagnostics: &mut AssemblyDiagnostics,
     entities: &[Entity],
+    composed: &BTreeMap<Entity, AeroBodyConfig>,
 ) {
     // Diagnose ambiguous ownership before walking a mixed-mode request. In
     // particular, never borrow a core alias to bypass ordinary ownership.
@@ -401,12 +386,15 @@ pub(super) fn merge(
             issue(diagnostics, Some(entity), AssemblyIssue::OwnershipConflict);
             return;
         }
-        // Core reduces a body-level aero model into the proxy, but only if the
-        // model is actually registered. Merging a registered-less model would
-        // silently drop the member's surfaces, so refuse it by name.
-        if world.get::<RigidBodyAero>(entity).is_some() && physics.aero_body(handle).is_none() {
-            issue(diagnostics, Some(entity), AssemblyIssue::AeroOwned);
-            return;
+        // The transaction reduces the models registered on the member bodies,
+        // so a composed model that is not the registered one would be dropped
+        // rather than aggregated. Authoring that composes nothing has no entry
+        // and is admitted: there is no model to lose.
+        if let Some(config) = composed.get(&entity) {
+            if physics.aero_body(handle) != Some(config) {
+                issue(diagnostics, Some(entity), AssemblyIssue::AeroOwned);
+                return;
+            }
         }
         members.push(Member {
             entity,

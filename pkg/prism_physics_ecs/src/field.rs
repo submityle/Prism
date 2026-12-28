@@ -108,6 +108,18 @@ pub struct AeroDiagnostics {
     pub issues: Vec<AeroDiagnostic>,
 }
 
+/// One authored aero source: its kind, the authoring entity, and the model that
+/// source contributes to its target.
+pub(crate) type AeroSourceEntry = (AeroSource, Entity, AeroBodyConfig);
+
+/// Fixed-tick number whose per-body aero composition is published to core.
+///
+/// [`crate::assembly::process`] verifies it before it reduces member models into
+/// a proxy, so a schedule that consumes assembly requests before composition
+/// fails loudly instead of merging stale registrations.
+#[derive(Resource, Default)]
+pub(crate) struct AeroComposeEpoch(pub(crate) u64);
+
 struct AeroBinding {
     body: BodyHandle,
     config: AeroBodyConfig,
@@ -194,6 +206,12 @@ pub(crate) fn reconcile(world: &mut World) {
     }
 
     reconcile_aero(world, &mut physics, &mut bindings);
+    // Publish the composition epoch `assembly::process` verifies before it lets
+    // core reduce member models into a proxy.
+    let tick = world
+        .get_resource::<crate::PhysicsDiagnostics>()
+        .map_or(0, |diagnostics| diagnostics.tick);
+    world.insert_resource(AeroComposeEpoch(tick));
 
     world.insert_resource(physics);
     world.insert_resource(bindings);
@@ -204,14 +222,16 @@ fn authored_with_id(mut field: Field, id: FieldId) -> Field {
     field
 }
 
-fn reconcile_aero(
-    world: &mut World,
-    physics: &mut PhysicsWorldResource,
-    bindings: &mut FieldBindings,
-) {
+/// Every authored aero source in the world, grouped by target entity and
+/// ordered by `(kind, entity)` so composition never depends on storage order.
+///
+/// This is the single place the ECS reads aero authoring. Composition
+/// ([`compose`]) and the assignment reconciler share it, which is what makes the
+/// model published to core identical to the model a merge transaction reduces.
+pub(crate) fn authored_sources(world: &mut World) -> BTreeMap<Entity, Vec<AeroSourceEntry>> {
     // Snapshot all authoring before touching core state. No source-to-body cache
     // can survive a retarget or an entity/body generation change.
-    let mut desired: BTreeMap<Entity, Vec<(AeroSource, Entity, AeroBodyConfig)>> = BTreeMap::new();
+    let mut desired: BTreeMap<Entity, Vec<AeroSourceEntry>> = BTreeMap::new();
     for (entity, base) in world.query::<(Entity, &RigidBodyAero)>().iter(world) {
         desired
             .entry(entity)
@@ -269,6 +289,58 @@ fn reconcile_aero(
             },
         ));
     }
+    for sources in desired.values_mut() {
+        sources.sort_by_key(|(kind, entity, _)| (*kind, *entity));
+    }
+    desired
+}
+
+/// Folds one target's canonically ordered sources into the model the ECS owns.
+///
+/// `None` means the authoring composes no aero effect at all: a bare
+/// [`AeroFunctionalComponents::default()`], or a set whose vectors are all
+/// empty. Such a target registers no body, because an empty model claims an
+/// effect that does not exist and would make the member look aero-owned to a
+/// merge.
+fn compose(sources: Vec<AeroSourceEntry>) -> Option<AeroBodyConfig> {
+    let mut combined = AeroBodyConfig::default();
+    let mut model = false;
+    for (source, _, config) in sources {
+        if source == AeroSource::BodyConfig {
+            combined.model = config.model;
+            model = true;
+        }
+        combined.surfaces.extend(config.surfaces);
+        combined.thrusters.extend(config.thrusters);
+        combined.buoyancy.extend(config.buoyancy);
+    }
+    (model
+        || !combined.surfaces.is_empty()
+        || !combined.thrusters.is_empty()
+        || !combined.buoyancy.is_empty())
+    .then_some(combined)
+}
+
+/// The model each target composes right now, before validation or binding.
+///
+/// Welded members are included on purpose: their authoring keeps composing
+/// while the proxy owns the registration, and a changed composition is exactly
+/// what releases the weld.
+pub(crate) fn composed(world: &mut World) -> BTreeMap<Entity, AeroBodyConfig> {
+    authored_sources(world)
+        .into_iter()
+        .filter_map(|(target, sources)| compose(sources).map(|config| (target, config)))
+        .collect()
+}
+
+fn reconcile_aero(
+    world: &mut World,
+    physics: &mut PhysicsWorldResource,
+    bindings: &mut FieldBindings,
+) {
+    // Snapshot all authoring before touching core state. No source-to-body cache
+    // can survive a retarget or an entity/body generation change.
+    let mut desired = authored_sources(world);
     let mut diagnostics = AeroDiagnostics::default();
     // Include pending removals: a failed retarget must not remove the old
     // registration first, even if its last authoring source just moved away.
@@ -291,8 +363,7 @@ fn reconcile_aero(
         }
     }
     let mut pending = BTreeMap::new();
-    for (target, mut sources) in desired {
-        sources.sort_by_key(|(kind, entity, _)| (*kind, *entity));
+    for (target, sources) in desired {
         let body = world
             .resource::<PhysicsBindings>()
             .bodies
@@ -313,37 +384,32 @@ fn reconcile_aero(
             .iter()
             .map(|(kind, entity, _)| (*kind, *entity))
             .collect();
-        let has_authoring = !sources.is_empty();
         let issue_start = diagnostics.issues.len();
-        let mut combined = AeroBodyConfig::default();
-        for (source, entity, config) in sources {
+        for (source, entity, config) in &sources {
             if let Some(issue) = target_issue {
                 diagnostics.issues.push(AeroDiagnostic {
-                    entity,
+                    entity: *entity,
                     target,
-                    source,
+                    source: *source,
                     issue,
                 });
-            } else if let Err(issue) = validate_config(&config, source == AeroSource::BodyConfig) {
+            } else if let Err(issue) = validate_config(config, *source == AeroSource::BodyConfig) {
                 diagnostics.issues.push(AeroDiagnostic {
-                    entity,
+                    entity: *entity,
                     target,
-                    source,
+                    source: *source,
                     issue,
                 });
             }
-            if source == AeroSource::BodyConfig {
-                combined.model = config.model;
-            }
-            combined.surfaces.extend(config.surfaces);
-            combined.thrusters.extend(config.thrusters);
-            combined.buoyancy.extend(config.buoyancy);
         }
         pending.insert(
             target,
             PendingAero {
                 body,
-                config: has_authoring.then_some(combined),
+                // Empty authoring composes no effect, so no body is registered:
+                // a bare `AeroFunctionalComponents::default()` must not claim an
+                // empty model.
+                config: compose(sources),
                 sources: source_keys,
                 invalid: diagnostics.issues.len() != issue_start,
             },

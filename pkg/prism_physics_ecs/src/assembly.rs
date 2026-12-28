@@ -53,18 +53,36 @@
 //!
 //! # Aerodynamics
 //!
-//! A member carrying a body-level [`RigidBodyAero`](crate::RigidBodyAero)
-//! config survives merge, proxy simulation, and split. Core aggregates the
-//! member models into one proxy model before the merge commits — surface areas
-//! are summed and every coefficient is area-weighted, so a heavy surface cannot
-//! be diluted by a light one — and registers it on the proxy, where the solver
-//! samples it on every fixed step. The ECS reconcilers never register a
-//! per-member model on a shared proxy: a welded member's config is recorded in
-//! the assembly and restored on the member's *new* generational handle after a
-//! split. Ownership that the ECS composes after the merge point
-//! (`AeroFunctionalComponents` and the targets of surface, thruster, and
-//! buoyancy components) is still refused with [`AssemblyIssue::AeroOwned`],
-//! because a single aggregated proxy model would silently drop it.
+//! A member's aero model is whatever its authoring composes: a body-level
+//! [`RigidBodyAero`](crate::RigidBodyAero) config, an
+//! [`AeroFunctionalComponents`](crate::AeroFunctionalComponents) set, and every
+//! surface, thruster, and buoyancy component targeting it, all folded in one
+//! canonical `(source kind, entity)` order by `field::reconcile`. That
+//! composition runs in [`crate::SyncStage::Composition`], strictly before this
+//! module consumes the request queue in [`crate::SyncStage::Merge`], so the
+//! model registered on each member body at merge time *is* the model the body
+//! simulates.
+//!
+//! Core aggregates those member models into one proxy model inside the merge
+//! transaction — surface areas are summed and every coefficient is
+//! area-weighted, so a heavy surface cannot be diluted by a light one — and
+//! registers it on the proxy, where the solver samples it on every fixed step.
+//! The ECS reconcilers never register a per-member model on a shared proxy: a
+//! welded member's composed model is recorded in the assembly and restored on
+//! the member's *new* generational handle after a split.
+//!
+//! [`AssemblyIssue::AeroOwned`] therefore covers only the two states the single
+//! aggregated proxy model genuinely cannot express:
+//!
+//! * a requested member whose composed model is not the model registered on its
+//!   body (rejected input, or a registration another owner replaced), because
+//!   the reduction would silently drop it; and
+//! * a welded member whose composition changed since the merge, because the
+//!   proxy would keep simulating the stale aggregate; the weld is released
+//!   instead, and the edited model is registered on the member's own handle.
+//!
+//! Authoring that composes nothing (a bare `AeroFunctionalComponents::default()`)
+//! registers no model at all, so it neither claims a body nor blocks a merge.
 
 pub(crate) mod rigid;
 
@@ -264,14 +282,14 @@ pub enum AssemblyIssue {
     /// The entity's body is already an alias of another assembly, or an
     /// untracked joint leaves the ownership modes ambiguous.
     OwnershipConflict,
-    /// The entity owns aero state that the ECS composes *after* the merge
-    /// point: an [`AeroFunctionalComponents`](crate::AeroFunctionalComponents)
-    /// set, or being the target of a surface, thruster, or buoyancy component.
-    /// Core only aggregates body-level [`RigidBodyAero`](crate::RigidBodyAero)
-    /// models, so this ownership cannot survive inside one proxy model; the
-    /// request is refused instead of dropping it. The same issue is reported
-    /// when a welded member's aero model is edited while it is merged, because
-    /// the aggregate would no longer describe its members.
+    /// The entity's authored aero model cannot be reduced into one proxy model.
+    /// Two states qualify, both describing a model that would be dropped rather
+    /// than aggregated: a requested member whose composed model is not the
+    /// model registered on its body (the merge transaction can only reduce
+    /// registered models), and a welded member whose composition changed since
+    /// the merge (the proxy would keep simulating the stale aggregate, so the
+    /// weld is released and the edit lands on the member's own handle). A
+    /// composed-empty authoring set is not aero ownership and never triggers it.
     AeroOwned,
     /// The entity is part of an articulation handoff, which keeps its own
     /// generational body records. Merging would let two owners write the same
@@ -386,11 +404,25 @@ fn issue(diagnostics: &mut AssemblyDiagnostics, entity: Option<Entity>, issue: A
         .push(AssemblyDiagnostic { entity, issue });
 }
 
-/// Fixed Sync system, ordered after ordinary rigid-body reconciliation.
+/// Fixed Sync system, ordered after ordinary rigid-body reconciliation and
+/// after [`crate::SyncStage::Composition`].
+///
+/// Every request below is one core transaction that reduces the models
+/// registered *now* into a proxy, so the composition epoch is verified first: a
+/// schedule that drains the queue before aero composition is a programming
+/// error, not a degraded mode.
 pub(crate) fn process(world: &mut World) {
     world.init_resource::<AssemblyRequestQueue>();
     world.init_resource::<AssemblyDiagnostics>();
     world.init_resource::<ManagedAssemblies>();
+    let tick = world.resource::<crate::PhysicsDiagnostics>().tick;
+    let composed_tick = world.resource::<crate::field::AeroComposeEpoch>().0;
+    assert_eq!(
+        composed_tick, tick,
+        "aero composition must be published before assembly requests are consumed: run \
+         `field::reconcile` in `SyncStage::Composition`, before `assembly::process` in \
+         `SyncStage::Merge`"
+    );
     let requests = std::mem::take(&mut world.resource_mut::<AssemblyRequestQueue>().requests);
     let mut physics = world.remove_resource::<PhysicsWorldResource>().unwrap();
     let mut bindings = world.remove_resource::<PhysicsBindings>().unwrap();
@@ -444,12 +476,17 @@ pub(crate) fn process(world: &mut World) {
                     world.get::<RigidBody>(*entity).is_some()
                         || bindings.bodies.contains_key(entity)
                 }) {
+                    // The models registered on the member bodies are the models
+                    // this transaction reduces, so compare against the same
+                    // composition instead of re-reading authoring.
+                    let composed = crate::field::composed(world);
                     rigid::merge(
                         world,
                         &mut physics,
                         &mut bindings,
                         &mut diagnostics,
                         &entities,
+                        &composed,
                     );
                     continue;
                 }

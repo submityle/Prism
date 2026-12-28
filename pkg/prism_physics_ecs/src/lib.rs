@@ -397,6 +397,60 @@ pub enum PhysicsSystems {
     PostWriteback,
 }
 
+/// Ordered stages inside [`PhysicsSystems::Sync`]. Declaration order is
+/// execution order; the plugin wires every stage with an explicit `.after` on
+/// its predecessor so the sequence is a stated property of this type rather
+/// than an accident of a tuple's order.
+///
+/// # Why the order is load-bearing
+///
+/// [`SyncStage::Composition`] publishes the aero model each body actually
+/// simulates. [`SyncStage::Merge`] runs one atomic core transaction per queued
+/// request, and that transaction reduces *the models registered at that moment*
+/// into a single proxy model
+/// (`prism_physics_core::aero::assembly::aggregate_assembly_aero`). Consuming
+/// the queue first therefore makes every model composed in the same tick
+/// invisible to the reduction: the proxy silently drops it, and nothing else in
+/// the pipeline notices. Aerodynamics of assembled bodies depends on
+/// composition happening first, so the ordering is pinned three ways — the
+/// compile-time assertion below, the composition epoch verified by
+/// [`assembly::process`], and the single-tick regression test
+/// `composed_aero_reaches_the_merge_transaction_in_one_tick`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+pub enum SyncStage {
+    /// Reset per-tick diagnostics, classify welded members, and reconcile
+    /// ordinary body ownership.
+    Bind,
+    /// Publish authored aero and force-field state to core. Runs before any
+    /// assembly request is consumed.
+    Composition,
+    /// Consume the assembly request queue; each request is one atomic core
+    /// merge/split transaction.
+    Merge,
+    /// Bind ragdoll constraints and publish fixed-step particle snapshots from
+    /// the ownership that the merge stage settled.
+    Settle,
+}
+
+impl SyncStage {
+    const fn rank(self) -> usize {
+        match self {
+            SyncStage::Bind => 0,
+            SyncStage::Composition => 1,
+            SyncStage::Merge => 2,
+            SyncStage::Settle => 3,
+        }
+    }
+
+    /// Aero composition must be published before the merge transaction reduces
+    /// it. Flipping these two stages back is a compile error, not a silent
+    /// behavior change.
+    pub const COMPOSITION_PRECEDES_MERGE: () = assert!(
+        SyncStage::Composition.rank() < SyncStage::Merge.rank(),
+        "aero composition must run before assembly requests are consumed"
+    );
+}
+
 /// Installs a native headless fixed-step bridge. Preinserted resources survive.
 #[derive(Default)]
 pub struct PrismPhysicsPlugin;
@@ -410,6 +464,7 @@ impl Plugin for PrismPhysicsPlugin {
             .init_resource::<AssemblyRequestQueue>()
             .init_resource::<AssemblyDiagnostics>()
             .init_resource::<FieldBindings>()
+            .init_resource::<field::AeroComposeEpoch>()
             .init_resource::<FieldRuntimeDiagnostics>()
             .init_resource::<GrabDiagnostics>()
             .init_resource::<grab::GrabRuntime>()
@@ -445,19 +500,35 @@ impl Plugin for PrismPhysicsPlugin {
                 .soft
                 .insert(ctx.entity);
         });
+        // Compile-time rank pin: the stages cannot be renumbered without a build
+        // error. The wiring below states the order per system, and the runtime
+        // counterpart is the composition epoch that `assembly::process` verifies.
+        let () = SyncStage::COMPOSITION_PRECEDES_MERGE;
         app.add_systems(
             FixedUpdate,
             (
                 (
-                    assembly::begin_tick,
-                    assembly::rigid::prepare,
-                    sync::reconcile,
-                    assembly::process,
-                    ragdoll::reconcile,
-                    field::reconcile,
-                    mpm::sync,
+                    (
+                        assembly::begin_tick,
+                        assembly::rigid::prepare,
+                        sync::reconcile,
+                    )
+                        .chain()
+                        .in_set(SyncStage::Bind),
+                    // Every authored aero model is published to core here, so
+                    // the merge transaction below reduces the models the bodies
+                    // actually simulate.
+                    field::reconcile
+                        .in_set(SyncStage::Composition)
+                        .after(SyncStage::Bind),
+                    assembly::process
+                        .in_set(SyncStage::Merge)
+                        .after(SyncStage::Composition),
+                    (ragdoll::reconcile, mpm::sync)
+                        .chain()
+                        .in_set(SyncStage::Settle)
+                        .after(SyncStage::Merge),
                 )
-                    .chain()
                     .in_set(PhysicsSystems::Sync)
                     .before(PhysicsSystems::Step)
                     .before(PhysicsSystems::Writeback),
