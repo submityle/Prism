@@ -595,3 +595,49 @@ fn sensor_membership_is_rejected_and_a_proxy_is_never_a_sensor() {
         Some(false)
     );
 }
+
+/// A compound leaf cannot express sensor response yet: `CompoundLeafPolicy`
+/// carries material and self-collision only, and the collapsed proxy is
+/// authored with `is_sensor: false`. This pins the end state the merge path
+/// must satisfy once core persists per-member sensor leaves; the rejection
+/// above stays the guaranteed behavior until then.
+#[test]
+#[ignore = "waiting on core sensor persistence (core-member-sensor-aero)"]
+fn sensor_member_survives_merge() {
+    let mut app = app();
+    let entities = pair(&mut app);
+    let handles = entities.map(|entity| body(&app, entity));
+    app.world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .connect_assembly(
+            handles[0],
+            handles[1],
+            None,
+            JointKind::Distance(DistanceJoint::rigid(2.0)),
+            None,
+        )
+        .unwrap();
+    app.world_mut()
+        .get_mut::<Collider>(entities[0])
+        .unwrap()
+        .sensor = true;
+    pause(&mut app);
+
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .merge(entities);
+    app.update();
+    clean(&app);
+    assert_eq!(body(&app, entities[1]), body(&app, entities[0]));
+
+    app.world_mut()
+        .resource_mut::<AssemblyRequestQueue>()
+        .split(entities[1]);
+    app.update();
+    clean(&app);
+    let restored = entities.map(|entity| body(&app, entity));
+    assert_ne!(restored[0], restored[1]);
+    let physics = app.world().resource::<PhysicsWorldResource>();
+    assert_eq!(physics.bodies.is_sensor(restored[0]), Some(true));
+    assert_eq!(physics.bodies.is_sensor(restored[1]), Some(false));
+}

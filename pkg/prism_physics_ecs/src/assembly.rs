@@ -1,4 +1,50 @@
 //! ECS lifecycle and generational remapping for rigid assemblies.
+//!
+//! # Ownership invariants
+//!
+//! Every participating entity resolves to exactly one body handle at a time
+//! through [`PhysicsBindings`]: either its own `BodyHandle` or the assembly
+//! proxy. Between the tick boundary and the next core split report the proxy is
+//! the only live simulation body; member entities are retired into it and are
+//! rebound, with fresh generations, by a validated core report or by an
+//! explicit split request the core accepted.
+//!
+//! * One proxy per member. A member handle never appears in two assemblies and
+//!   a proxy never belongs to another assembly (`RigidAssemblies::by_member`
+//!   and `by_proxy` are kept consistent by construction).
+//! * Handles change only through a validated report or an accepted split.
+//!   `binding.handle` is the proxy while merged and is rewritten from the
+//!   report's `current` handles afterwards; generation checks reject recycled,
+//!   foreign, or aliased handles before any mutation (`remap_targets_available`).
+//! * Release is all-or-nothing. When the core rejects a split the ECS keeps the
+//!   proxy, records `release_pending`, and retries after the graph is repaired;
+//!   the drained report is kept in `PendingAssemblySplits` and consumed exactly
+//!   once, never twice and never discarded.
+//! * Every ownership ending is a typed [`AssemblyIssue`]. Nothing panics,
+//!   silently clamps a limit, or drops an entity; diagnostics describe one tick
+//!   and are cleared by `begin_tick` before any report is applied.
+//!
+//! # Breakable connections
+//!
+//! A break limit lives on the authored core connection
+//! (`prism_physics_core::dynamics::assembly::Connection`), never on the ECS
+//! side. Merging retires the internal edge into the proxy: the connection count
+//! drops to zero, the member joint is retained but disabled, and its break
+//! policy stays registered. A solver boundary that exceeds the limit breaks the
+//! weld, and the resulting report restores exactly one connection with the
+//! authored id, kind, limit, and endpoints, re-enables the joint, and migrates
+//! member motion including the `w x r` offset. A connection authored without a
+//! joint has no solver identity to measure and is rejected with
+//! [`AssemblyIssue::BreakableJointUnsupported`].
+//!
+//! # Sensors
+//!
+//! Compound leaf policies carry material and self-collision only, so sensor
+//! response cannot be persisted per member yet. A sensor member is rejected
+//! with [`AssemblyIssue::SensorUnsupported`] before any mutation, and a
+//! collapsed proxy is never authored as a sensor. The ignored acceptance test
+//! `sensor_member_survives_merge` pins the end state for the day core persists
+//! that flag.
 
 pub(crate) mod rigid;
 
