@@ -162,7 +162,8 @@ impl XpbdSolver {
         let _ = world.step_articulations_substep(h);
         let gravity = world.config.gravity;
 
-        // Phase 1: predict poses forward under gravity and damping.
+        // Phase 1: sample explicit drives and passive damping, then predict
+        // poses forward under gravity.
         let mut joint_loads = JointLoadAccumulator::new();
         // External field preparation has already succeeded. Sample all
         // explicit drives from the same velocities, then spend effort*h once.

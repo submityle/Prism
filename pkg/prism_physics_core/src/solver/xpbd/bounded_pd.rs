@@ -14,12 +14,28 @@ use glam::{DVec3, Quat, Vec3};
 use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
-struct Coordinate {
-    q: f64,
-    linear: [DVec3; 2],
-    angular: [DVec3; 2],
+/// Scalar joint coordinate and its exact world-space velocity Jacobian.
+///
+/// Shared by every once-per-substep generalized-force pass: explicit
+/// [`BoundedPd`](crate::joint::BoundedPd) actuation and passive implicit
+/// damping. `linear`/`angular` map a generalized impulse to the endpoint
+/// velocity change; `pure_angular_a` is the side-A torque channel used for
+/// breakable-load reporting.
+pub(super) struct Coordinate {
+    pub(super) q: f64,
+    pub(super) linear: [DVec3; 2],
+    pub(super) angular: [DVec3; 2],
     // Side-A pure torque only. Lever torque belongs to the linear load channel.
-    pure_angular_a: DVec3,
+    pub(super) pure_angular_a: DVec3,
+}
+
+/// Why a scalar joint coordinate could not be built from the current poses.
+///
+/// Kept free of motor policy: damping composes with legacy family motors while
+/// the explicit drive pass rejects them as [`BoundedPdFailure::ConflictingMotor`].
+pub(super) enum KinematicsFailure {
+    UnsupportedFamily,
+    InvalidGeometry,
 }
 
 struct Prepared {
@@ -41,33 +57,49 @@ pub(super) struct Scratch {
     activity: Vec<bool>,
 }
 
+/// Truncates recycled buffers without returning their heap.
+///
+/// Implemented by every pass that keeps solver-owned scratch across substeps;
+/// a dropped loan must never leak stale work into another world or step.
+pub(super) trait Recyclable: Default {
+    fn recycle(&mut self);
+}
+
+impl Recyclable for Scratch {
+    fn recycle(&mut self) {
+        self.valid.clear();
+        self.prepared.clear();
+        self.activity.clear();
+    }
+}
+
 /// Exclusive scratch loans keep the existing shared-reference stepping APIs
 /// Send + Sync. The mutex is held only while taking/returning the buffers, never
 /// during simulation or caller-owned contact generation. A concurrent or
 /// reentrant step receives independent scratch rather than sharing feedback.
-pub(super) struct ScratchCache(Mutex<Option<Scratch>>);
+pub(super) struct ScratchCache<T = Scratch>(Mutex<Option<T>>);
 
-impl Default for ScratchCache {
+impl<T: Default> Default for ScratchCache<T> {
     fn default() -> Self {
-        Self(Mutex::new(Some(Scratch::default())))
+        Self(Mutex::new(Some(T::default())))
     }
 }
 
-impl Clone for ScratchCache {
+impl<T: Default> Clone for ScratchCache<T> {
     fn clone(&self) -> Self {
         // Cloning solver configuration must not copy stale work or its heap.
         Self::default()
     }
 }
 
-impl core::fmt::Debug for ScratchCache {
+impl<T> core::fmt::Debug for ScratchCache<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("ScratchCache")
     }
 }
 
-impl ScratchCache {
-    pub(super) fn checkout(&self) -> ScratchLoan<'_> {
+impl<T: Recyclable> ScratchCache<T> {
+    pub(super) fn checkout(&self) -> ScratchLoan<'_, T> {
         let scratch = self
             .0
             .lock()
@@ -81,31 +113,29 @@ impl ScratchCache {
     }
 }
 
-pub(super) struct ScratchLoan<'a> {
-    cache: &'a ScratchCache,
-    scratch: Scratch,
+pub(super) struct ScratchLoan<'a, T: Recyclable> {
+    cache: &'a ScratchCache<T>,
+    scratch: T,
 }
 
-impl Deref for ScratchLoan<'_> {
-    type Target = Scratch;
-    fn deref(&self) -> &Scratch {
+impl<T: Recyclable> Deref for ScratchLoan<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
         &self.scratch
     }
 }
 
-impl DerefMut for ScratchLoan<'_> {
-    fn deref_mut(&mut self) -> &mut Scratch {
+impl<T: Recyclable> DerefMut for ScratchLoan<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
         &mut self.scratch
     }
 }
 
-impl Drop for ScratchLoan<'_> {
+impl<T: Recyclable> Drop for ScratchLoan<'_, T> {
     fn drop(&mut self) {
         // Clear lengths, not capacity. Unwinding a callback cannot leak old
         // activity into another world or make the scratch cache unavailable.
-        self.scratch.valid.clear();
-        self.scratch.prepared.clear();
-        self.scratch.activity.clear();
+        self.scratch.recycle();
         let mut cached = self.cache.0.lock().unwrap_or_else(|e| e.into_inner());
         if cached.is_none() {
             *cached = Some(core::mem::take(&mut self.scratch));
@@ -287,6 +317,38 @@ fn coordinate(
     view: &BodySolverView<'_>,
     joint: &mut Joint,
 ) -> Result<Coordinate, BoundedPdFailure> {
+    // The XPBD family `Motor` is solved as a position/velocity constraint; an
+    // explicit generalized-force drive on the same coordinate would fight it.
+    // Passive damping has no such conflict and uses the shared kinematics.
+    let conflicting_motor = match joint.kind {
+        JointKind::Revolute(params) => params.motor.is_some(),
+        JointKind::Prismatic(params) => params.motor.is_some(),
+        _ => false,
+    };
+    if conflicting_motor {
+        return Err(BoundedPdFailure::ConflictingMotor);
+    }
+    coordinate_kinematics(view, joint).map_err(BoundedPdFailure::from)
+}
+
+impl From<KinematicsFailure> for BoundedPdFailure {
+    fn from(failure: KinematicsFailure) -> Self {
+        match failure {
+            KinematicsFailure::UnsupportedFamily => BoundedPdFailure::UnsupportedFamily,
+            KinematicsFailure::InvalidGeometry => BoundedPdFailure::InvalidGeometry,
+        }
+    }
+}
+
+/// Builds the scalar joint coordinate and its exact world-space velocity
+/// Jacobian for a revolute or prismatic joint.
+///
+/// The caller is responsible for family-specific policy checks; this function
+/// only rejects unsupported families and undefined geometry.
+pub(super) fn coordinate_kinematics(
+    view: &BodySolverView<'_>,
+    joint: &mut Joint,
+) -> Result<Coordinate, KinematicsFailure> {
     let a = joint.anchor_a;
     let b = joint.anchor_b;
     let slots = [a.body.index() as usize, b.body.index() as usize];
@@ -304,33 +366,27 @@ fn coordinate(
         .into_iter()
         .all(Vec3::is_finite)
     {
-        return Err(BoundedPdFailure::InvalidGeometry);
+        return Err(KinematicsFailure::InvalidGeometry);
     }
     match joint.kind {
         JointKind::Revolute(params) => {
-            if params.motor.is_some() {
-                return Err(BoundedPdFailure::ConflictingMotor);
-            }
             let gradient = joint
                 .revolute_state
                 .observe(params.axis, a, b, orientations)
-                .ok_or(BoundedPdFailure::InvalidGeometry)?
+                .ok_or(KinematicsFailure::InvalidGeometry)?
                 .as_dvec3();
             Ok(Coordinate {
                 q: joint
                     .revolute_state
                     .angle()
-                    .ok_or(BoundedPdFailure::InvalidGeometry)?,
+                    .ok_or(KinematicsFailure::InvalidGeometry)?,
                 linear: [DVec3::ZERO; 2],
                 angular: [-gradient, gradient],
                 pure_angular_a: -gradient,
             })
         }
         JointKind::Prismatic(params) => {
-            if params.motor.is_some() {
-                return Err(BoundedPdFailure::ConflictingMotor);
-            }
-            let axis = unit_axis(params.axis).ok_or(BoundedPdFailure::InvalidGeometry)?;
+            let axis = unit_axis(params.axis).ok_or(KinematicsFailure::InvalidGeometry)?;
             let n = ((orientations[0] * a.local_frame).normalize() * axis).as_dvec3();
             let ra = (orientations[0] * a.local_point).as_dvec3();
             let rb = (orientations[1] * b.local_point).as_dvec3();
@@ -345,7 +401,7 @@ fn coordinate(
                 pure_angular_a: transport,
             })
         }
-        _ => Err(BoundedPdFailure::UnsupportedFamily),
+        _ => Err(KinematicsFailure::UnsupportedFamily),
     }
 }
 
@@ -701,7 +757,7 @@ mod tests {
     fn scratch_loans_are_independent_return_on_unwind_and_clone_empty() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<super::super::XpbdSolver>();
-        let cache = ScratchCache::default();
+        let cache: ScratchCache = ScratchCache::default();
         let mut outer = cache.checkout();
         outer.activity.resize(32, true);
         let retained = outer.activity.as_ptr();
