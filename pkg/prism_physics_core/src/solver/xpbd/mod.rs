@@ -274,6 +274,7 @@ impl XpbdSolver {
             &[]
         } else {
             let scratch = detection.scratch_mut();
+            scratch.serial_planes = !self.config.parallel_plane_detection;
             detect_contacts_into(world, scratch);
             if let Some(generate) = generate_external_contacts.as_deref_mut() {
                 generate(world, &mut scratch.manifolds);
@@ -301,7 +302,11 @@ impl XpbdSolver {
                 let limits_enabled = joints
                     .active_entries()
                     .any(|(_, joint)| joint.limits.is_enabled());
-                let mut constraints = ContactConstraint::build(&view, manifolds);
+                let mut constraints = if self.config.parallel_contact_build {
+                    ContactConstraint::build(&view, manifolds)
+                } else {
+                    ContactConstraint::build_serial(&view, manifolds)
+                };
                 // Collect the active joints once so they can be indexed per island.
                 let mut active_entries: Vec<(JointHandle, &mut Joint)> =
                     joints.active_entries_mut().collect();

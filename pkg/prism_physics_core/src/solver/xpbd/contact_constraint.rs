@@ -27,8 +27,19 @@ use super::rigid::{
 use crate::collide::contact::MAX_MANIFOLD_POINTS;
 use crate::collide::ContactManifold;
 use crate::collider::PhysicsMaterial;
+use crate::state::body::BodyKind;
 use crate::state::view::BodySolverView;
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Quat, Vec3};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
+/// Manifolds per chunk in the parallel constraint build.
+#[cfg(feature = "parallel")]
+const BUILD_CHUNK: usize = 1024;
+
+/// Below this many manifolds the serial build wins.
+#[cfg(feature = "parallel")]
+const PARALLEL_BUILD_MIN: usize = 1024;
 
 /// Threshold below which an effective inverse mass or a length is treated as
 /// numerically zero.
@@ -67,6 +78,68 @@ pub struct ContactConstraint {
     point_count: usize,
 }
 
+/// Read-only columns the constraint build needs, reborrowed as shared slices.
+///
+/// The build never writes, but [`BodySolverView`] carries `&mut` columns, which
+/// are not `Sync` and would keep the build on one thread. This view is `Sync`,
+/// so the build can be split across the thread pool without copying anything.
+pub struct BuildSource<'a> {
+    /// Current world-space positions.
+    positions: &'a [Vec3],
+    /// Current world-space orientations.
+    orientations: &'a [Quat],
+    /// Current linear velocities.
+    linear_velocities: &'a [Vec3],
+    /// Current angular velocities (world-space axis-angle rate).
+    angular_velocities: &'a [Vec3],
+    /// Contact material per body.
+    materials: &'a [PhysicsMaterial],
+    /// Simulation category per body.
+    kinds: &'a [BodyKind],
+    /// Sensor (trigger-volume) flag per body.
+    is_sensor: &'a [bool],
+    /// Slot occupancy flags.
+    active: &'a [bool],
+}
+
+impl<'a> BuildSource<'a> {
+    /// Reborrows the read-only columns of `view`.
+    #[must_use]
+    pub fn new(view: &'a BodySolverView<'_>) -> BuildSource<'a> {
+        BuildSource {
+            positions: view.positions,
+            orientations: view.orientations,
+            linear_velocities: view.linear_velocities,
+            angular_velocities: view.angular_velocities,
+            materials: view.materials,
+            kinds: view.kinds,
+            is_sensor: view.is_sensor,
+            active: view.active,
+        }
+    }
+
+    /// Number of slots in the source.
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Returns `true` if slot `i` holds a live body.
+    fn is_active(&self, i: usize) -> bool {
+        self.active.get(i).copied().unwrap_or(false)
+    }
+
+    /// Returns `true` if slot `i` is a live, fully simulated dynamic body.
+    fn is_dynamic(&self, i: usize) -> bool {
+        self.is_active(i) && self.kinds[i] == BodyKind::Dynamic
+    }
+
+    /// Returns `true` if slot `i` is a sensor (trigger volume).
+    fn is_sensor(&self, i: usize) -> bool {
+        self.is_sensor.get(i).copied().unwrap_or(false)
+    }
+}
+
 impl ContactConstraint {
     /// Builds the sub-step contact working set from the narrow-phase manifolds.
     ///
@@ -74,70 +147,136 @@ impl ContactConstraint {
     /// the bodies as they rotate, and the pre-solve relative normal velocity is
     /// recorded for the restitution pass. Manifolds referencing an inactive
     /// slot or carrying no dynamic body are skipped.
+    ///
+    /// The build is a pure function of the predicted poses, so it is split
+    /// across the thread pool when there is enough work; the chunks are
+    /// concatenated in manifold order, which keeps the result identical to the
+    /// serial loop.
     #[must_use]
     pub fn build(
         view: &BodySolverView<'_>,
         manifolds: &[ContactManifold],
     ) -> Vec<ContactConstraint> {
-        let mut out = Vec::with_capacity(manifolds.len());
-        for manifold in manifolds {
-            let slot_a = manifold.body_a.index() as usize;
-            let slot_b = manifold.body_b.index() as usize;
-            if slot_a >= view.slot_count() || slot_b >= view.slot_count() {
-                continue;
+        let source = BuildSource::new(view);
+        #[cfg(feature = "parallel")]
+        {
+            if manifolds.len() >= PARALLEL_BUILD_MIN {
+                return build_parallel(&source, manifolds);
             }
-            if !view.is_active(slot_a) || !view.is_active(slot_b) {
-                continue;
-            }
-            if !view.is_dynamic(slot_a) && !view.is_dynamic(slot_b) {
-                continue;
-            }
-            // Sensors (trigger volumes) participate in overlap detection and
-            // event generation only; they never receive a physical response.
-            if view.is_sensor(slot_a) || view.is_sensor(slot_b) {
-                continue;
-            }
-
-            let material = PhysicsMaterial::combine(
-                manifold.leaf_materials[0].unwrap_or(view.materials[slot_a]),
-                manifold.leaf_materials[1].unwrap_or(view.materials[slot_b]),
-            );
-            let normal = manifold.normal;
-            let q_a = view.orientations[slot_a];
-            let q_b = view.orientations[slot_b];
-            let inv_q_a = q_a.inverse();
-            let inv_q_b = q_b.inverse();
-
-            let mut points = [PointState::default(); MAX_MANIFOLD_POINTS];
-            for (point, contact) in points.iter_mut().zip(manifold.points()) {
-                let r_a = contact.point_a - view.positions[slot_a];
-                let r_b = contact.point_b - view.positions[slot_b];
-                let vel_a = point_velocity(view, slot_a, r_a);
-                let vel_b = point_velocity(view, slot_b, r_b);
-                let normal_velocity_pre = (vel_a - vel_b).dot(normal);
-                *point = PointState {
-                    anchor_a_local: inv_q_a * r_a,
-                    anchor_b_local: inv_q_b * r_b,
-                    normal_velocity_pre,
-                    normal_lambda: 0.0,
-                };
-            }
-            if manifold.is_empty() {
-                continue;
-            }
-            out.push(ContactConstraint {
-                slot_a,
-                slot_b,
-                normal,
-                friction: material.friction,
-                restitution: material.restitution,
-                points,
-                point_count: manifold.len(),
-            });
         }
+        let mut out = Vec::with_capacity(manifolds.len());
+        build_into(&source, manifolds, &mut out);
         out
     }
 
+    /// Builds the working set on the calling thread only.
+    ///
+    /// Identical to [`ContactConstraint::build`] except that it never splits the
+    /// work, which is what makes the parallel path testable against it.
+    #[must_use]
+    pub fn build_serial(
+        view: &BodySolverView<'_>,
+        manifolds: &[ContactManifold],
+    ) -> Vec<ContactConstraint> {
+        let source = BuildSource::new(view);
+        let mut out = Vec::with_capacity(manifolds.len());
+        build_into(&source, manifolds, &mut out);
+        out
+    }
+}
+
+/// Builds the working set in parallel chunks, then concatenates in order.
+///
+/// Each chunk writes its own buffer, and the buffers are appended chunk by
+/// chunk, so the constraints come out in exactly the serial order. The build
+/// reads only the predicted poses and velocities, so no chunk can observe
+/// another chunk's work.
+#[cfg(feature = "parallel")]
+fn build_parallel(
+    source: &BuildSource<'_>,
+    manifolds: &[ContactManifold],
+) -> Vec<ContactConstraint> {
+    let chunks: Vec<&[ContactManifold]> = manifolds.chunks(BUILD_CHUNK).collect();
+    let mut buffers: Vec<Vec<ContactConstraint>> = chunks
+        .par_iter()
+        .map(|chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            build_into(source, chunk, &mut out);
+            out
+        })
+        .collect();
+    let mut out = Vec::with_capacity(manifolds.len());
+    for buffer in &mut buffers {
+        out.append(buffer);
+    }
+    out
+}
+
+/// Builds one slice of manifolds into `out`, in input order.
+fn build_into(
+    source: &BuildSource<'_>,
+    manifolds: &[ContactManifold],
+    out: &mut Vec<ContactConstraint>,
+) {
+    let view = source;
+    for manifold in manifolds {
+        let slot_a = manifold.body_a.index() as usize;
+        let slot_b = manifold.body_b.index() as usize;
+        if slot_a >= view.slot_count() || slot_b >= view.slot_count() {
+            continue;
+        }
+        if !view.is_active(slot_a) || !view.is_active(slot_b) {
+            continue;
+        }
+        if !view.is_dynamic(slot_a) && !view.is_dynamic(slot_b) {
+            continue;
+        }
+        // Sensors (trigger volumes) participate in overlap detection and
+        // event generation only; they never receive a physical response.
+        if view.is_sensor(slot_a) || view.is_sensor(slot_b) {
+            continue;
+        }
+
+        let material = PhysicsMaterial::combine(
+            manifold.leaf_materials[0].unwrap_or(view.materials[slot_a]),
+            manifold.leaf_materials[1].unwrap_or(view.materials[slot_b]),
+        );
+        let normal = manifold.normal;
+        let q_a = view.orientations[slot_a];
+        let q_b = view.orientations[slot_b];
+        let inv_q_a = q_a.inverse();
+        let inv_q_b = q_b.inverse();
+
+        let mut points = [PointState::default(); MAX_MANIFOLD_POINTS];
+        for (point, contact) in points.iter_mut().zip(manifold.points()) {
+            let r_a = contact.point_a - view.positions[slot_a];
+            let r_b = contact.point_b - view.positions[slot_b];
+            let vel_a = point_velocity(view, slot_a, r_a);
+            let vel_b = point_velocity(view, slot_b, r_b);
+            let normal_velocity_pre = (vel_a - vel_b).dot(normal);
+            *point = PointState {
+                anchor_a_local: inv_q_a * r_a,
+                anchor_b_local: inv_q_b * r_b,
+                normal_velocity_pre,
+                normal_lambda: 0.0,
+            };
+        }
+        if manifold.is_empty() {
+            continue;
+        }
+        out.push(ContactConstraint {
+            slot_a,
+            slot_b,
+            normal,
+            friction: material.friction,
+            restitution: material.restitution,
+            points,
+            point_count: manifold.len(),
+        });
+    }
+}
+
+impl ContactConstraint {
     /// Returns the accumulated normal impulse of point `index`, or `0` when the
     /// index is out of range.
     #[must_use]
@@ -416,8 +555,8 @@ fn apply_pair(
 
 /// Returns the world-space velocity of the point at lever arm `r` on `slot`.
 #[must_use]
-fn point_velocity(view: &BodySolverView<'_>, slot: usize, r: Vec3) -> Vec3 {
-    view.linear_velocities[slot] + view.angular_velocities[slot].cross(r)
+fn point_velocity(source: &BuildSource<'_>, slot: usize, r: Vec3) -> Vec3 {
+    source.linear_velocities[slot] + source.angular_velocities[slot].cross(r)
 }
 
 /// Returns the effective inverse mass of `slot`, or `0` for non-dynamic bodies.

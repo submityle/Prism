@@ -3,7 +3,10 @@
 //! Run with `cargo bench -p prism_physics_core --bench scale_10k --features parallel`.
 //! `PRISM_BENCH_SCENE=field|stacks|all`, `PRISM_BENCH_MODE=awake|sleep|all`,
 //! `PRISM_BENCH_WARMUP`, `PRISM_BENCH_SAMPLES`, and `PRISM_BENCH_PARALLEL`
-//! control the workload. Timing excludes setup, warmup, and validation.
+//! control the workload, and `PRISM_BENCH_PARALLEL_PLANES` /
+//! `PRISM_BENCH_PARALLEL_BUILD` toggle the two parallel narrow-phase passes so
+//! one binary can attribute the cost of each. Timing excludes setup, warmup,
+//! and validation.
 #![expect(clippy::print_stdout, reason = "benchmark reports measurements")]
 
 #[path = "support/latency.rs"]
@@ -111,6 +114,10 @@ fn run(stacks: bool, sleep: bool, warmup: usize, samples: usize, parallel: bool)
     let mut world = build_world(stacks, sleep);
     let mut solver = XpbdSolver::new();
     solver.config.parallel_islands = parallel;
+    solver.config.parallel_plane_detection =
+        selection("PRISM_BENCH_PARALLEL_PLANES", "true", &["true", "false"]) == "true";
+    solver.config.parallel_contact_build =
+        selection("PRISM_BENCH_PARALLEL_BUILD", "true", &["true", "false"]) == "true";
     for _ in 0..warmup {
         solver.step(&mut world, DT, SUBSTEPS);
     }

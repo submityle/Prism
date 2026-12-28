@@ -78,6 +78,21 @@ pub struct XpbdConfig {
     /// The flag exists so a test can force the full path and prove the two
     /// produce identical state; it defaults to `true`.
     pub resting_fast_path: bool,
+    /// Whether the plane narrow phase may be split across the thread pool.
+    ///
+    /// The chunks are concatenated in plane-major, ascending-slot order, so the
+    /// manifold sequence — and therefore the simulation — is identical either
+    /// way. The flag exists so a test can force the serial pass and prove it;
+    /// it is only consulted when the `parallel` feature is enabled, and
+    /// defaults to `true`.
+    pub parallel_plane_detection: bool,
+    /// Whether the contact constraint build may be split across the thread pool.
+    ///
+    /// Chunks are concatenated in manifold order, so the working set — and
+    /// therefore the simulation — is identical either way. The flag exists so a
+    /// test can force the serial build and prove it; it is only consulted when
+    /// the `parallel` feature is enabled, and defaults to `true`.
+    pub parallel_contact_build: bool,
 }
 
 impl XpbdConfig {
@@ -98,6 +113,8 @@ impl Default for XpbdConfig {
             parallel_islands: true,
             parallel_within_island: false,
             resting_fast_path: true,
+            parallel_plane_detection: true,
+            parallel_contact_build: true,
         }
     }
 }

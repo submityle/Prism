@@ -37,7 +37,21 @@ use crate::state::handle::BodyHandle;
 use crate::world::PhysicsWorld;
 use glam::Vec3;
 use prism_physics_geometry::{generate_pairs, Aabb, DynamicBvh, ProxyId};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use std::sync::{Mutex, PoisonError};
+
+/// Finite bodies per plane-pairing chunk in the parallel narrow phase.
+///
+/// Chunks are concatenated in chunk order, so the manifold sequence is the one
+/// the serial loop produces; the split only decides which thread runs which
+/// slice of it.
+#[cfg(feature = "parallel")]
+const PLANE_CHUNK: usize = 1024;
+
+/// Below this many plane/finite pairs, the serial loop wins.
+#[cfg(feature = "parallel")]
+const PARALLEL_PLANE_MIN: usize = 1024;
 
 /// A live body ready for collision: its handle, shape, and world pose.
 ///
@@ -92,6 +106,22 @@ pub struct DetectionScratch {
     finite: Vec<u32>,
     /// Slots of infinite planes for the current pass, ascending.
     planes: Vec<u32>,
+    /// Per-task manifold buffers for the parallel plane pass.
+    ///
+    /// Task index is `plane_index * chunks + chunk_index`, so concatenating the
+    /// buffers in index order reproduces the serial plane-major ordering.
+    #[cfg(feature = "parallel")]
+    plane_chunks: Vec<Vec<ContactManifold>>,
+    /// Forces the serial plane pass even when the parallel one would pay off.
+    ///
+    /// Only the `parallel` feature has two passes to choose between; the flag
+    /// exists so a test can pin their equivalence.
+    pub serial_planes: bool,
+    /// Plane tasks the most recent pass split into, `0` when it ran serially.
+    ///
+    /// Diagnostics for the equivalence test: without it, a silent fallback to
+    /// the serial pass would make that test pass without comparing anything.
+    plane_tasks: usize,
     /// Manifolds produced by the most recent pass.
     pub manifolds: Vec<ContactManifold>,
 }
@@ -107,6 +137,12 @@ impl DetectionScratch {
     #[must_use]
     pub fn manifolds(&self) -> &[ContactManifold] {
         &self.manifolds
+    }
+
+    /// Plane tasks the most recent pass split into, `0` when it ran serially.
+    #[must_use]
+    pub fn plane_task_count(&self) -> usize {
+        self.plane_tasks
     }
 }
 
@@ -230,8 +266,18 @@ pub fn detect_contacts_into(world: &PhysicsWorld, scratch: &mut DetectionScratch
         manifolds.reserve(finite.len());
     }
 
-    broad_phase_finite(&bodies, &world.shapes, world.collision_exclusions(), scratch);
-    pair_finite_with_planes(&bodies, &world.shapes, world.collision_exclusions(), scratch);
+    broad_phase_finite(
+        &bodies,
+        &world.shapes,
+        world.collision_exclusions(),
+        scratch,
+    );
+    pair_finite_with_planes(
+        &bodies,
+        &world.shapes,
+        world.collision_exclusions(),
+        scratch,
+    );
 }
 
 /// Gathers every live, collidable body in the world into [`PosedBody`] records.
@@ -354,25 +400,115 @@ fn pair_finite_with_planes(
     exclusions: &CollisionExclusions,
     scratch: &mut DetectionScratch,
 ) {
+    #[cfg(feature = "parallel")]
+    {
+        if planes_worth_parallelising(scratch) {
+            pair_planes_parallel(bodies, shapes, exclusions, scratch);
+            return;
+        }
+    }
+    pair_planes_serial(bodies, shapes, exclusions, scratch);
+}
+
+/// Serial plane pairing: plane-major, ascending finite slot.
+fn pair_planes_serial(
+    bodies: &[Option<PosedBody<'_>>],
+    shapes: &ShapeRegistry,
+    exclusions: &CollisionExclusions,
+    scratch: &mut DetectionScratch,
+) {
     let DetectionScratch {
         finite,
         planes,
         manifolds,
+        plane_tasks,
         ..
     } = scratch;
+    *plane_tasks = 0;
     for &p in planes.iter() {
         let Some(plane) = bodies[p as usize] else {
             continue;
         };
-        for &f in finite.iter() {
-            let Some(other) = bodies[f as usize] else {
-                continue;
-            };
-            if !plane.is_dynamic() && !other.is_dynamic() {
-                continue;
-            }
-            push_contact(&plane, &other, shapes, exclusions, manifolds);
+        push_plane_pairs(&plane, bodies, finite, shapes, exclusions, manifolds);
+    }
+}
+
+/// Appends one plane's manifolds against a slice of finite bodies, in order.
+fn push_plane_pairs(
+    plane: &PosedBody<'_>,
+    bodies: &[Option<PosedBody<'_>>],
+    finite: &[u32],
+    shapes: &ShapeRegistry,
+    exclusions: &CollisionExclusions,
+    manifolds: &mut Vec<ContactManifold>,
+) {
+    for &f in finite {
+        let Some(other) = bodies[f as usize] else {
+            continue;
+        };
+        if !plane.is_dynamic() && !other.is_dynamic() {
+            continue;
         }
+        push_contact(plane, &other, shapes, exclusions, manifolds);
+    }
+}
+
+/// Whether the plane pass has enough work to pay for a thread fan-out.
+#[cfg(feature = "parallel")]
+fn planes_worth_parallelising(scratch: &DetectionScratch) -> bool {
+    !scratch.serial_planes
+        && scratch.planes.len() * scratch.finite.len() >= PARALLEL_PLANE_MIN
+        && scratch.finite.len() > PLANE_CHUNK
+}
+
+/// Parallel plane pairing with the serial pass's exact ordering.
+///
+/// The finite list is cut into [`PLANE_CHUNK`]-sized slices; task
+/// `plane * chunks + chunk` writes its own buffer, and the buffers are
+/// concatenated in that order. Plane-major order is therefore preserved
+/// exactly, so the resulting manifold sequence is the serial one regardless of
+/// thread count or scheduling.
+#[cfg(feature = "parallel")]
+fn pair_planes_parallel(
+    bodies: &[Option<PosedBody<'_>>],
+    shapes: &ShapeRegistry,
+    exclusions: &CollisionExclusions,
+    scratch: &mut DetectionScratch,
+) {
+    let DetectionScratch {
+        finite,
+        planes,
+        manifolds,
+        plane_chunks,
+        plane_tasks,
+        ..
+    } = scratch;
+    let chunks = finite.len().div_ceil(PLANE_CHUNK);
+    let tasks = planes.len() * chunks;
+    *plane_tasks = tasks;
+    plane_chunks.truncate(tasks);
+    while plane_chunks.len() < tasks {
+        plane_chunks.push(Vec::new());
+    }
+    plane_chunks[..tasks]
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(task, out)| {
+            out.clear();
+            let Some(&p) = planes.get(task / chunks) else {
+                return;
+            };
+            let Some(plane) = bodies[p as usize] else {
+                return;
+            };
+            let start = (task % chunks) * PLANE_CHUNK;
+            let end = (start + PLANE_CHUNK).min(finite.len());
+            push_plane_pairs(&plane, bodies, &finite[start..end], shapes, exclusions, out);
+        });
+    let produced = plane_chunks[..tasks].iter().map(Vec::len).sum::<usize>();
+    manifolds.reserve(produced);
+    for out in &plane_chunks[..tasks] {
+        manifolds.extend_from_slice(out);
     }
 }
 
