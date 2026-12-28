@@ -15,12 +15,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use prism_ecs::prelude::*;
+use prism_physics_core::joint::ragdoll::skeleton::RagdollSkeleton;
 use prism_physics_core::joint::ragdoll::{
     RagdollBinding, RagdollBindingError, RagdollDefinition, RagdollPartId,
 };
+use prism_physics_core::math::transform::Isometry;
 use prism_physics_core::{BodyHandle, XpbdSolver};
 
-use crate::{PhysicsBindings, PhysicsSolver, PhysicsWorldResource, RigidBody};
+use prism_transform::Transform;
+
+use crate::{
+    Collider, PhysicsBindings, PhysicsSolver, PhysicsWorldResource, RigidBody, Velocity,
+};
 
 /// Authoring component that attaches a core ragdoll definition to existing ECS
 /// rigid bodies. Part entities are paired with stable IDs from `definition`;
@@ -254,4 +260,64 @@ pub(crate) fn reconcile(world: &mut World) {
     world.insert_resource(ragdolls);
     world.insert_resource(diagnostics);
     world.insert_resource(solver);
+}
+
+/// Spawns one rigid-body entity per bone of `skeleton` and attaches the
+/// authoring component to `parent`.
+///
+/// The parts carry the bone's own [`BodyDesc`](prism_physics_core::BodyDesc)
+/// (mass properties, authored damping) and its analytic [`Collider`], so the
+/// ordinary fixed-step synchronizer owns them exactly as it owns any other
+/// rigid body. The returned mapping is what [`EcsRagdoll::new`] expects.
+pub fn spawn_skeleton(
+    world: &mut World,
+    skeleton: &RagdollSkeleton,
+    root: Isometry,
+) -> (Entity, Vec<(RagdollPartId, Entity)>) {
+    let mut parts = Vec::with_capacity(skeleton.definition().parts.len());
+    for part in &skeleton.definition().parts {
+        let pose = Isometry::new(
+            root.rotation * part.local_pose.translation + root.translation,
+            root.rotation * part.local_pose.rotation,
+        );
+        let Some(shape) = skeleton.shape(part.id.get()) else {
+            break;
+        };
+        let entity = world.spawn((
+            RigidBody::from_desc(part.body),
+            Transform {
+                translation: prism_math::Vec3::new(
+                    pose.translation.x,
+                    pose.translation.y,
+                    pose.translation.z,
+                ),
+                rotation: prism_math::Quat::from_xyzw(
+                    pose.rotation.x,
+                    pose.rotation.y,
+                    pose.rotation.z,
+                    pose.rotation.w,
+                ),
+                scale: prism_math::Vec3::ONE,
+            },
+            Velocity::default(),
+            Collider::analytic(shape),
+        ));
+        parts.push((part.id, entity));
+    }
+    let owner = world.spawn(EcsRagdoll::new(skeleton.definition().clone(), parts.clone()));
+    (owner, parts)
+}
+
+/// Spawns `skeleton` standing on a floor at `ground_height`.
+///
+/// The rig is lifted by `-skeleton.rest_floor()`, because a rest pose authored
+/// around its own origin would otherwise start inside the floor.
+pub fn spawn_skeleton_standing(
+    world: &mut World,
+    skeleton: &RagdollSkeleton,
+    ground_height: f32,
+) -> (Entity, Vec<(RagdollPartId, Entity)>) {
+    let lift = ground_height - skeleton.rest_floor();
+    let root = Isometry::from_translation(glam::Vec3::new(0.0, lift, 0.0));
+    spawn_skeleton(world, skeleton, root)
 }
