@@ -7,7 +7,6 @@
 //! implementation of the publicly documented GJK distance sub-algorithm and
 //! contains no Unreal Engine source or derived code.
 
-use alloc::vec::Vec;
 use glam::Vec3;
 
 use crate::narrow::minkowski::{support, SupportVertex};
@@ -36,13 +35,66 @@ pub struct ClosestPoints {
     pub normal: Vec3,
 }
 
+/// GJK's working simplex: at most four Minkowski-difference vertices.
+///
+/// Fixed capacity keeps the query allocation-free: GJK never holds more than a
+/// tetrahedron, so a `Vec` would only add one heap allocation per query — at
+/// tens of thousands of candidate pairs per frame that is measurable.
+#[derive(Clone, Copy)]
+struct Simplex {
+    verts: [SupportVertex; 4],
+    len: usize,
+}
+
+impl Simplex {
+    const EMPTY_VERTEX: SupportVertex = SupportVertex {
+        v: Vec3::ZERO,
+        a: Vec3::ZERO,
+        b: Vec3::ZERO,
+    };
+
+    fn new() -> Self {
+        Self {
+            verts: [Self::EMPTY_VERTEX; 4],
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[SupportVertex] {
+        &self.verts[..self.len]
+    }
+
+    fn push(&mut self, vertex: SupportVertex) {
+        debug_assert!(self.len < self.verts.len(), "GJK simplex cannot exceed 4 vertices");
+        self.verts[self.len] = vertex;
+        self.len += 1;
+    }
+
+    fn truncate(&mut self, len: usize) {
+        debug_assert!(len <= self.len);
+        self.len = len;
+    }
+}
+
+impl core::ops::Index<usize> for Simplex {
+    type Output = SupportVertex;
+
+    fn index(&self, index: usize) -> &SupportVertex {
+        &self.verts[index]
+    }
+}
+
 /// Returns the closest points between convex shapes `a` and `b`.
 ///
 /// Returns `None` when the shapes overlap or touch (distance zero), in which
 /// case the penetration query [`crate::narrow::gjk_contact`] should be used
 /// instead.
 pub fn gjk_closest_points<A: SupportMap, B: SupportMap>(a: &A, b: &B) -> Option<ClosestPoints> {
-    let mut simplex: Vec<SupportVertex> = Vec::with_capacity(4);
+    let mut simplex = Simplex::new();
     let first = support(a, b, Vec3::X);
     simplex.push(first);
 
@@ -63,6 +115,7 @@ pub fn gjk_closest_points<A: SupportMap, B: SupportMap>(a: &A, b: &B) -> Option<
             break;
         }
         if simplex
+            .as_slice()
             .iter()
             .any(|q| (q.v - w.v).length_squared() < INTERSECT_EPSILON_SQ)
         {
@@ -94,11 +147,87 @@ pub fn gjk_closest_points<A: SupportMap, B: SupportMap>(a: &A, b: &B) -> Option<
     })
 }
 
+/// A barycentric reduction over at most three surviving simplex vertices.
+///
+/// GJK reduces its simplex on every iteration, so the reduction is a fixed-size
+/// value: a `Vec` here would heap-allocate on the hottest geometric path (one
+/// reduction per support iteration, per candidate pair).
+#[derive(Clone, Copy)]
+struct Reduction {
+    idx: [usize; 3],
+    weights: [f32; 3],
+    len: usize,
+}
+
+impl Reduction {
+    const fn single(index: usize) -> Self {
+        Self {
+            idx: [index, 0, 0],
+            weights: [1.0, 0.0, 0.0],
+            len: 1,
+        }
+    }
+
+    const fn pair(first: usize, second: usize, t: f32) -> Self {
+        Self {
+            idx: [first, second, 0],
+            weights: [1.0 - t, t, 0.0],
+            len: 2,
+        }
+    }
+
+    const fn triple(v: f32, w: f32) -> Self {
+        Self {
+            idx: [0, 1, 2],
+            weights: [1.0 - v - w, v, w],
+            len: 3,
+        }
+    }
+
+    /// Maps this reduction's local indices through `map`, which is how a face
+    /// reduction is lifted back into whole-simplex indices.
+    fn mapped(self, map: [usize; 3]) -> Self {
+        Self {
+            idx: [map[self.idx[0]], map[self.idx[1]], map[self.idx[2]]],
+            weights: self.weights,
+            len: self.len,
+        }
+    }
+}
+
+/// Interpolates a witness point pair from barycentric weights.
+fn witness(verts: &Simplex, reduction: Reduction) -> (Vec3, Vec3, Vec3) {
+    let mut v = Vec3::ZERO;
+    let mut a = Vec3::ZERO;
+    let mut b = Vec3::ZERO;
+    for k in 0..reduction.len {
+        let vert = verts[reduction.idx[k]];
+        let w = reduction.weights[k];
+        v += vert.v * w;
+        a += vert.a * w;
+        b += vert.b * w;
+    }
+    (v, a, b)
+}
+
+/// Applies `reduction` to `simplex` in place, keeping the surviving vertices in
+/// their original order.
+///
+/// The reduced indices are always non-decreasing and each `k` maps to an index
+/// `>= k`, so writing slot `k` never clobbers a vertex that is still needed.
+fn compact(simplex: &mut Simplex, reduction: Reduction) {
+    debug_assert!((1..reduction.len).all(|k| reduction.idx[k - 1] < reduction.idx[k]));
+    for k in 0..reduction.len {
+        simplex.verts[k] = simplex.verts[reduction.idx[k]];
+    }
+    simplex.truncate(reduction.len);
+}
+
 /// Reduces the simplex to the feature closest to the origin, returning the
 /// closest point and the interpolated witness points on each shape.
 ///
 /// Returns `None` when a tetrahedron encloses the origin (the shapes overlap).
-fn reduce_simplex(simplex: &mut Vec<SupportVertex>) -> Option<(Vec3, Vec3, Vec3)> {
+fn reduce_simplex(simplex: &mut Simplex) -> Option<(Vec3, Vec3, Vec3)> {
     match simplex.len() {
         1 => {
             let s = simplex[0];
@@ -111,48 +240,34 @@ fn reduce_simplex(simplex: &mut Vec<SupportVertex>) -> Option<(Vec3, Vec3, Vec3)
     }
 }
 
-/// Interpolates a witness point pair from barycentric weights.
-fn witness(verts: &[SupportVertex], weights: &[f32]) -> (Vec3, Vec3, Vec3) {
-    let mut v = Vec3::ZERO;
-    let mut a = Vec3::ZERO;
-    let mut b = Vec3::ZERO;
-    for (vert, &w) in verts.iter().zip(weights) {
-        v += vert.v * w;
-        a += vert.a * w;
-        b += vert.b * w;
-    }
-    (v, a, b)
-}
-
 /// Barycentric weights of the origin's closest point on segment `[0, 1]`.
-/// Returns the surviving vertex indices and matching weights.
-fn segment_bary(p0: Vec3, p1: Vec3) -> (Vec<usize>, Vec<f32>) {
+fn segment_bary(p0: Vec3, p1: Vec3) -> Reduction {
     let ab = p1 - p0;
     let denom = ab.dot(ab);
     if denom <= f32::EPSILON {
-        return (alloc::vec![0], alloc::vec![1.0]);
+        return Reduction::single(0);
     }
     let t = (-p0).dot(ab) / denom;
     if t <= 0.0 {
-        (alloc::vec![0], alloc::vec![1.0])
+        Reduction::single(0)
     } else if t >= 1.0 {
-        (alloc::vec![1], alloc::vec![1.0])
+        Reduction::single(1)
     } else {
-        (alloc::vec![0, 1], alloc::vec![1.0 - t, t])
+        Reduction::pair(0, 1, t)
     }
 }
 
-fn reduce_segment(simplex: &mut Vec<SupportVertex>) -> (Vec3, Vec3, Vec3) {
-    let (idx, weights) = segment_bary(simplex[0].v, simplex[1].v);
-    let kept: Vec<SupportVertex> = idx.iter().map(|&i| simplex[i]).collect();
-    *simplex = kept;
-    witness(simplex, &weights)
+fn reduce_segment(simplex: &mut Simplex) -> (Vec3, Vec3, Vec3) {
+    let reduction = segment_bary(simplex[0].v, simplex[1].v);
+    let points = witness(simplex, reduction);
+    compact(simplex, reduction);
+    points
 }
 
 /// Barycentric reduction of the origin's closest point on triangle `[0, 1, 2]`,
 /// following the Voronoi-region analysis in Ericson's *Real-Time Collision
-/// Detection*. Returns surviving local indices and weights.
-fn triangle_bary(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>) {
+/// Detection*.
+fn triangle_bary(a: Vec3, b: Vec3, c: Vec3) -> Reduction {
     let ab = b - a;
     let ac = c - a;
     // A zero-area simplex (coincident or collinear support points, which GJK
@@ -169,40 +284,40 @@ fn triangle_bary(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>) {
     let d1 = ab.dot(ap);
     let d2 = ac.dot(ap);
     if d1 <= 0.0 && d2 <= 0.0 {
-        return (alloc::vec![0], alloc::vec![1.0]);
+        return Reduction::single(0);
     }
     let bp = -b;
     let d3 = ab.dot(bp);
     let d4 = ac.dot(bp);
     if d3 >= 0.0 && d4 <= d3 {
-        return (alloc::vec![1], alloc::vec![1.0]);
+        return Reduction::single(1);
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = d1 / (d1 - d3);
-        return (alloc::vec![0, 1], alloc::vec![1.0 - v, v]);
+        return Reduction::pair(0, 1, v);
     }
     let cp = -c;
     let d5 = ab.dot(cp);
     let d6 = ac.dot(cp);
     if d6 >= 0.0 && d5 <= d6 {
-        return (alloc::vec![2], alloc::vec![1.0]);
+        return Reduction::single(2);
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let w = d2 / (d2 - d6);
-        return (alloc::vec![0, 2], alloc::vec![1.0 - w, w]);
+        return Reduction::pair(0, 2, w);
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return (alloc::vec![1, 2], alloc::vec![1.0 - w, w]);
+        return Reduction::pair(1, 2, w);
     }
     // The region weights are proportional to the squared triangle area; a
     // degenerate simplex (collinear support points, which GJK produces for
     // flat contact manifolds) makes the sum zero and the reciprocal `inf`,
-    // which would emit `NaN` barycentric weights. Reduce to the closest single
-    // vertex instead: a valid, terminating reduction for a zero-area simplex.
+    // which would emit `NaN` barycentric weights. Reduce to the closest edge
+    // instead: a valid, terminating reduction for a zero-area simplex.
     let sum = va + vb + vc;
     if !(sum > 0.0) || !sum.is_finite() {
         return reduce_degenerate_simplex(a, b, c);
@@ -213,7 +328,7 @@ fn triangle_bary(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>) {
     if !v.is_finite() || !w.is_finite() {
         return reduce_degenerate_simplex(a, b, c);
     }
-    (alloc::vec![0, 1, 2], alloc::vec![1.0 - v - w, v, w])
+    Reduction::triple(v, w)
 }
 
 /// Reduces a zero-area simplex to its closest edge (or vertex).
@@ -222,12 +337,8 @@ fn triangle_bary(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>) {
 /// three edges, so returning the best edge with its barycentric weights is an
 /// exact reduction, while collapsing to a single vertex would discard a
 /// direction and stall the enclosing GJK loop.
-fn reduce_degenerate_simplex(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>) {
-    let edges: [(usize, usize, Vec3, Vec3); 3] = [
-        (0, 1, a, b),
-        (0, 2, a, c),
-        (1, 2, b, c),
-    ];
+fn reduce_degenerate_simplex(a: Vec3, b: Vec3, c: Vec3) -> Reduction {
+    let edges: [(usize, usize, Vec3, Vec3); 3] = [(0, 1, a, b), (0, 2, a, c), (1, 2, b, c)];
     let mut best: Option<(usize, usize, f32, f32)> = None;
     for (i, j, p, q) in edges {
         let d = q - p;
@@ -244,22 +355,22 @@ fn reduce_degenerate_simplex(a: Vec3, b: Vec3, c: Vec3) -> (Vec<usize>, Vec<f32>
         }
     }
     let Some((i, j, t, _)) = best else {
-        return (alloc::vec![0], alloc::vec![1.0]);
+        return Reduction::single(0);
     };
     if t <= 0.0 {
-        (alloc::vec![i], alloc::vec![1.0])
+        Reduction::single(i)
     } else if t >= 1.0 {
-        (alloc::vec![j], alloc::vec![1.0])
+        Reduction::single(j)
     } else {
-        (alloc::vec![i, j], alloc::vec![1.0 - t, t])
+        Reduction::pair(i, j, t)
     }
 }
 
-fn reduce_triangle(simplex: &mut Vec<SupportVertex>) -> (Vec3, Vec3, Vec3) {
-    let (idx, weights) = triangle_bary(simplex[0].v, simplex[1].v, simplex[2].v);
-    let kept: Vec<SupportVertex> = idx.iter().map(|&i| simplex[i]).collect();
-    *simplex = kept;
-    witness(simplex, &weights)
+fn reduce_triangle(simplex: &mut Simplex) -> (Vec3, Vec3, Vec3) {
+    let reduction = triangle_bary(simplex[0].v, simplex[1].v, simplex[2].v);
+    let points = witness(simplex, reduction);
+    compact(simplex, reduction);
+    points
 }
 
 /// Signed six-times volume of the tetrahedron `(p, q, r, s)`.
@@ -268,7 +379,7 @@ fn signed_volume(p: Vec3, q: Vec3, r: Vec3, s: Vec3) -> f32 {
 }
 
 /// Reduces a tetrahedron, returning `None` when it encloses the origin.
-fn reduce_tetrahedron(simplex: &mut Vec<SupportVertex>) -> Option<(Vec3, Vec3, Vec3)> {
+fn reduce_tetrahedron(simplex: &mut Simplex) -> Option<(Vec3, Vec3, Vec3)> {
     let p = [simplex[0].v, simplex[1].v, simplex[2].v, simplex[3].v];
     let whole = signed_volume(p[0], p[1], p[2], p[3]);
     if whole.abs() <= f32::EPSILON {
@@ -289,28 +400,27 @@ fn reduce_tetrahedron(simplex: &mut Vec<SupportVertex>) -> Option<(Vec3, Vec3, V
 
 /// Picks the tetrahedron face whose closest point to the origin is nearest and
 /// reduces the simplex to that face's feature.
-fn reduce_best_face(simplex: &mut Vec<SupportVertex>) -> (Vec3, Vec3, Vec3) {
+fn reduce_best_face(simplex: &mut Simplex) -> (Vec3, Vec3, Vec3) {
     const FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
     let mut best_point = Vec3::ZERO;
     let mut best_a = Vec3::ZERO;
     let mut best_b = Vec3::ZERO;
-    let mut best_kept: Vec<SupportVertex> = Vec::new();
+    let mut best = Reduction::single(0);
     let mut best_dist = f32::INFINITY;
     for face in FACES {
         let [i, j, k] = face;
-        let (local, weights) = triangle_bary(simplex[i].v, simplex[j].v, simplex[k].v);
-        let kept: Vec<SupportVertex> = local.iter().map(|&l| simplex[face[l]]).collect();
-        let (point, wa, wb) = witness(&kept, &weights);
+        let local = triangle_bary(simplex[i].v, simplex[j].v, simplex[k].v).mapped(face);
+        let (point, a, b) = witness(simplex, local);
         let dist = point.length_squared();
         if dist < best_dist {
             best_dist = dist;
             best_point = point;
-            best_a = wa;
-            best_b = wb;
-            best_kept = kept;
+            best_a = a;
+            best_b = b;
+            best = local;
         }
     }
-    *simplex = best_kept;
+    compact(simplex, best);
     (best_point, best_a, best_b)
 }
 
