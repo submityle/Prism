@@ -458,12 +458,12 @@ ECS 已接入 `MpmGpuHost`、`MpmResidentSurfaceConfig` 与 `MpmResidentSurfaceS
 | M7 | VBD / 降阶软体 + 自适应 LOD | 巨型软体实时 | ✅ 完成 |
 | M8 | 约束 DSL + 参数热重载 | 编辑器实时调参 | ✅ 完成 |
 | M9 | GPU-Driven 持久化管线 + 实时 Voronoi 破碎 | 零拷贝 + 动态裂纹 | 🟡 CPU 破碎和部分 GPU stage 已有；动态拓扑、生产持久化调度与 GPU resident 零拷贝渲染回写未完成，已有 CPU copy MPM 渲染桥不等于本项验收 |
-| M10 | 动态装配：力累加器/施力 API + 通用可断关节 + 装配图/复合体合并·拆分 + 吸附几何原语 + GrabDrive | 实时搭建 200+ 零件载具 60fps、焊点可断、抓取不穿墙 | 🟡 core 装配/施力、ECS 显式 assembly 请求及普通 `RigidBody` authoring 的合并拆分、完整成员坐标系/速度/偏心力映射和力驱动 Grab/Snap 已有；普通刚体装配仍拒绝可断连接、sensor、气动/布偶/接管所有权冲突，完整 Demo 和目标性能验收未完成 |
-| M11 | 力场子系统 + GPU 采样 + 风扇/推进器/浮力部件 + 断裂连锁 | 自建载具可驾驶/飞行、受击解体 | 🟡 core field/GPU sampler、XPBD 每子步 provider 与 ECS 显式 GPU runtime、ForceField、AeroSurface/Thruster/Buoyancy 生命周期桥已有；GPU 采样同步回读后仍由 CPU XPBD 求解，不是零拷贝；破坏连锁、跨层场景和目标性能验收未完成 |
-| M12 | 刚体/多体气动：各向异性阻力面元 + 翼面升力/失速 + 推进反扭矩 + 浮力（空气/水）+ 空间风场/滑流/地面效应 + 附加质量 | 自建飞行器可滑翔/配平飞行、气球浮空、水上载具 | 🟡 升阻/失速、推进反扭矩、浮力、附加质量、Magnus 与风场/wake 等 core 原语、ECS `RigidBodyAero` 与独立气动部件生命周期桥及固定步推进器路径已有；完整场景模型、气动空间风场 GPU 采样、Demo 和跨层性能验收未完成 |
+| M10 | 动态装配：力累加器/施力 API + 通用可断关节 + 装配图/复合体合并·拆分 + 吸附几何原语 + GrabDrive | 实时搭建 200+ 零件载具 60fps、焊点可断、抓取不穿墙 | 🟡 core 装配/施力、ECS 显式 assembly 请求及普通 `RigidBody` authoring 的合并拆分、完整成员坐标系/速度/偏心力映射和力驱动 Grab/Snap 已有；装配成员 sensor（全 sensor 成员合为零质量代理、只发 `TriggerEntered/Exited`，混合成员原子拒绝且世界哈希不变）与成员气动（组合先于合并事务、按面积加权聚合、拆分按成员恢复）已接入；仍拒绝可断连接、布偶与降阶接管的所有权冲突，完整 Demo 和目标性能验收未完成 |
+| M11 | 力场子系统 + GPU 采样 + 风扇/推进器/浮力部件 + 断裂连锁 | 自建载具可驾驶/飞行、受击解体 | 🟡 core field/GPU sampler、XPBD 每子步 provider 与 ECS 显式 GPU runtime、ForceField、AeroSurface/Thruster/Buoyancy 生命周期桥已有；风场采样已改为每固定步一次 dispatch + 一次批量回读，host sync 数与刚体数无关（1/64/512/4096 探针均 5 步 5 同步），CPU XPBD 消费同一批样本；仍是批量回读而非常驻零拷贝；破坏连锁、跨层 Demo 和目标性能验收未完成 |
+| M12 | 刚体/多体气动：各向异性阻力面元 + 翼面升力/失速 + 推进反扭矩 + 浮力（空气/水）+ 空间风场/滑流/地面效应 + 附加质量 | 自建飞行器可滑翔/配平飞行、气球浮空、水上载具 | 🟡 升阻/失速、推进反扭矩、浮力、附加质量、Magnus 等 core 原语与 ECS 生命周期桥已有；`aero::AeroScene` 以单值拥有介质/风切变/阵风/湍流/地面效应/固定与拖尾 wake/逐体模型，`install` 事务式安装并以 13 类 typed 错误拒绝（拒绝后世界哈希不变），GPU 风场采样单 dispatch 单同步且与 CPU 采样 parity（速度 7.15e-6、wrench 2.53e-7 相对），三项数值 Demo（滑翔比 50.168/配平 7.175°、CG 后移 0.40 m 失稳 330.13°、气球吃水 0.3958 vs 0.4000、船吃水 0.3000/3.171 s 收敛）与 200/400/800 跨层阶梯已过；ECS 固定步的批式接线与完整场景验收未完成 |
 | M13 | 角色布偶：球关节 swing-twist 椭圆锥限/扭限 + 软限位 + 关节摩擦 + 位姿伺服 drive + RagdollBuilder | 人形布偶命中反应自然、不穿模不软面条、受击可配主动驱动 | 🟡 core 原语、按关节 humanoid preset，以及 `EcsRagdoll` 的稳定 part-ID authoring、generational body 映射、固定步约束接线与生命周期回归已有；骨骼/角色资产转换、完整碰撞场景、GPU 群体和性能验收未完成 |
-| M14 | 降阶坐标铰接：Featherstone ABA O(n) 正向动力学 + 广义坐标限位/马达 + 与 XPBD 接触耦合 | 长机械臂/角色强铰接链极大质量比零漂移、少子步稳定 | 🟡 core、ECS 生命周期/输入/snapshot、XPBD 自动混合接触及断裂后的最大坐标/ECS 实体接管均已有实现；接管支持非零 COM/完整惯量、有限值重力覆盖及多 collider attachment 的逐叶策略和来源映射，部分存活关节参数仍拒绝；GPU 多链、完整场景和目标性能验收未完成 |
-| M15 | 布料拓扑撕裂：顶点分裂 + 裂纹前沿 + 穿刺 + 各向异性织物 + 渲染网格缝合 + GPU 拓扑变更 | 旗帜被弹片撕开真实裂口、刀划布、撕裂口参与自碰撞 | 🟡 版本化 topology payload、core 原子 consumer、ECS 生命周期/重试桥、render-app 原生 Mesh 转换及 Assets/SceneRegistry/draw queue 提交已有；GPU 重排、CCD/BVH 生产 consumer、CPU/GPU parity 和完整场景验收未完成 |
+| M14 | 降阶坐标铰接：Featherstone ABA O(n) 正向动力学 + 广义坐标限位/马达 + 与 XPBD 接触耦合 | 长机械臂/角色强铰接链极大质量比零漂移、少子步稳定 | 🟡 core、ECS 生命周期/输入/snapshot、XPBD 自动混合接触及断裂后的最大坐标/ECS 实体接管均已有实现；接管支持非零 COM/完整惯量、有限值重力覆盖及多 collider attachment 的逐叶策略和来源映射，Fixed/Spherical 马达与 enabled limits 已在最大坐标侧落地；存活关节仍原子拒绝的只剩 reduced 独有的 `damping`/`armature`；GPU 多链、完整场景和目标性能验收未完成 |
+| M15 | 布料拓扑撕裂：顶点分裂 + 裂纹前沿 + 穿刺 + 各向异性织物 + 渲染网格缝合 + GPU 拓扑变更 | 旗帜被弹片撕开真实裂口、刀划布、撕裂口参与自碰撞 | 🟡 版本化 topology payload、core 原子 consumer、ECS 生命周期/重试桥、render-app 原生 Mesh 转换及 Assets/SceneRegistry/draw queue 提交已有；GPU 拓扑重排以版本化表 + host twin + 单写者契约落地，CPU/GPU parity 逐字节无容差，重建后 host sync 计数恒 0；CCD/BVH 的生产 consumer 与完整场景验收未完成 |
 
 关键预留原则：Tier S/A 的功能现在只在 trait Solver、DriveMode、序列化、后端抽象四个扩展点"留好插槽"，M0/M1 不实现，避免过度设计拖慢主线。
 
@@ -1119,7 +1119,8 @@ ECS `EcsRagdoll` 以稳定 part ID 映射到调用方已有的 `RigidBody` 实�
 - 已有：有限值重力通过持久的 per-body override 接管，不随后续 world gravity 修改而丢失；非有限值重力仍被拒绝。
 - 已有：同一 link/base 的多个 collider attachment 会预验证并合并为真实 compound leaves；逐叶保留 material/self-collision，`body_child_range` 将扁平叶索引映射回原始 attachment。普通/混合接触、软体耦合、CCD 和 leaf-aware queries 消费该策略，而不是用聚合凸包填平几何间隙；超预算或非法几何在提交前拒绝。
 - 已有：存活 Revolute/Prismatic 的 scalar motor 以等价的 bounded-PD effort law 接管，在每子步采样一次速度并施加 effort·h，不转写为不同语义的 XPBD 位置马达。scratch 容量跨步复用，solver clone 不共享 scratch；这不表示整个 XPBD solve 无分配。
-- 未完成：独立 damping/armature、Fixed/Spherical motor 和这两类关节的 enabled limits 仍采用原子拒绝；不以无声丢弃参数冒充无损接管。GPU 多链、完整场景及匹配硬件目标性能验收仍未完成。
+- 已有：Fixed/Spherical 的 motor 与 enabled limits 在最大坐标侧落地——motor 变为该族自身 chart 上的逐轴 bounded-PD effort（spherical 用角速度矢量 chart，fixed 用位姿 chart），limits 变为 fixed 的逐轴偏差盒或 spherical 的逐分量/锥-扭区间；限位投影产生的位姿修正不会经速度恢复变成动能（`project_limit_velocities` 单侧夹取），drive 目标先夹入限位集合，故驱动器不会与自己的硬限位对抗。
+- 未完成：独立 reduced `damping`/`armature` 仍采用原子拒绝（无法在最大坐标侧等价表达，不以无声丢弃参数冒充无损接管）。GPU 多链、完整场景及匹配硬件目标性能验收仍未完成。
 - 适用面：长链 + 极大质量比 + 需精确可控（机械臂末端、角色操纵）时降阶坐标显著优于最大坐标。
 
 ### 27.3 模型：铰接拓扑
@@ -1166,7 +1167,7 @@ state: q（广义位置）、q̇（广义速度）
 
 ### 27.7 关节空间阻尼与稳定
 
-- **隐式关节阻尼**：对广义速度做隐式衰减 `q̇ ← q̇ / (1 + c·h)`（c 为每关节阻尼系数、h 步长），无条件稳定、不随步长发散；比最大坐标的显式阻尼更不易爆。
+- **隐式关节阻尼**：对广义速度做隐式衰减 `q̇ ← q̇ / (1 + h·c·W)`（c 为每关节被动阻尼系数、h 步长、`W = J M⁻¹ Jᵀ` 为广义逆质量投影），无条件稳定、不随步长发散；比最大坐标的显式阻尼更不易爆。多体铰链共享刚体时各约束行耦合，`W` 不是对角阵，必须按共享刚体把行合并成一个对称正定块联立求解（Cholesky），逐行独立衰减会低估共享刚体受到的减速。被动阻尼只经 `JointDesc::joint_damping` 一条 API 表达，不受马达 `max_effort` 截断，也不写休眠/静态端点速度。
 - **反射惯性 / armature**（对标 MuJoCo `armature`）：在关节空间惯性对角加一项 `SᵀIᴬS + d`，等效电机转子 / 减速箱反射惯性，显著改善大质量比与高增益马达下的数值刚性（抑制高频抖振），是真实机械臂稳定的关键细节。
 - **零约束漂移**：铰接约束由广义坐标结构内蕴，无需 Baumgarte / 软化稳定项，省掉最大坐标常见的位置漂移修正及其带来的能量注入。
 - **闭环处理**：树形拓扑成环（双臂合抱、四连杆机构）时，用**少量最大坐标闭合约束**（loop-closing constraint）把环打断为树 + 残余约束——环约束走 XPBD 投影，主体仍享 O(n) ABA。
