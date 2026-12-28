@@ -19,14 +19,20 @@ fn handoff_angular_impulse_response_is_covariant_across_diagonal_fast_path() {
             // In particular a line mass has moments (0, I, I), not (0, I, 2I).
             let moments = Vec3::new(smallest, 1.0, 1.0);
             let tensor = axes * Mat3::from_diagonal(moments) * axes.transpose();
-            let inertia = SpatialInertia::new(1.0, Vec3::ZERO, tensor.transpose().to_cols_array_2d());
+            let inertia =
+                SpatialInertia::new(1.0, Vec3::ZERO, tensor.transpose().to_cols_array_2d());
             let authored = Quat::from_rotation_y(0.35) * Quat::from_rotation_x(-0.2);
             let mut builder =
                 ArticulationBuilder::new(ArticulationBase::Fixed, SpatialInertia::default())
                     .with_gravity(Vec3::ZERO)
                     .with_base_pose(Isometry::new(Vec3::new(2.0, 3.0, -1.0), authored));
             builder
-                .add_link(None, SpatialTransform::IDENTITY, inertia, ArticulationJoint::fixed())
+                .add_link(
+                    None,
+                    SpatialTransform::IDENTITY,
+                    inertia,
+                    ArticulationJoint::fixed(),
+                )
                 .unwrap();
             let mut tree = builder.build().unwrap();
             tree.break_joint(0).unwrap();
