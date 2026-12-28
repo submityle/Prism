@@ -36,3 +36,6 @@ pub use scene::{
     MAX_GUST_AMPLITUDE, MAX_SCENE_BODIES, MAX_SHEAR_GRADIENT, MAX_WAKES, MAX_WAKE_SPEED,
 };
 pub use surface::{AeroSurface, ControlSurface, FluidKind, LiftCurve, Thruster};
+
+/// The mutually exclusive owners of per-fixed-step aero injection.
+pub use crate::world::AeroPassAuthority;

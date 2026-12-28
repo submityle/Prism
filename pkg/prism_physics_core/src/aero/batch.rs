@@ -205,7 +205,7 @@ fn body_state(world: &PhysicsWorld, body: BodyHandle) -> Option<AeroBodyState> {
 /// number of records, a non-finite sample, or a sampler error. Every refusal
 /// happens before any wrench is queued, so a failed step leaves the world
 /// unchanged.
-pub fn step_aero_batch<S: AeroFlowBatch>(
+pub fn step_aero_batch<S: AeroFlowBatch + ?Sized>(
     world: &mut PhysicsWorld,
     dt: Real,
     wakes: &[WakeSource],
@@ -278,6 +278,17 @@ pub fn step_aero_batch<S: AeroFlowBatch>(
             },
             first,
             count: probes.len() - first,
+        });
+    }
+
+    if prepared.is_empty() {
+        // No registered body means nothing to evaluate: a batched sampler is
+        // never dispatched, so an empty world costs no host synchronization.
+        world.aero_time += dt;
+        world.set_aero_pass_authority(AeroPassAuthority::Batched);
+        return Ok(AeroBatchReport {
+            time,
+            ..AeroBatchReport::default()
         });
     }
 

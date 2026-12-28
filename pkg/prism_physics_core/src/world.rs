@@ -1795,6 +1795,30 @@ impl PhysicsWorld {
         }
     }
 
+    /// Runs one fixed sub-step whose aero injection comes from a batched
+    /// sampler: one batched field sample, one drain of the queued wrenches, and
+    /// the refreshed implicit solver mass properties.
+    ///
+    /// This is the caller-composed counterpart of [`Self::prepare_external_substep`]
+    /// and switches the world to [`AeroPassAuthority::Batched`], so a later
+    /// scalar [`Self::step_aero_substep`] cannot double-inject the same step.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`AeroBatchError`](crate::aero::AeroBatchError) from the
+    /// batched pass; a refused pass leaves the world untouched.
+    pub fn prepare_aero_batch_substep<S: crate::aero::AeroFlowBatch + ?Sized>(
+        &mut self,
+        dt: Real,
+        wakes: &[crate::aero::WakeSource],
+        sampler: &mut S,
+    ) -> Result<crate::aero::AeroBatchReport, crate::aero::AeroBatchError<S::Error>> {
+        let report = crate::aero::step_aero_batch(self, dt, wakes, sampler)?;
+        self.consume_external_forces(dt);
+        self.refresh_solver_mass_properties();
+        Ok(report)
+    }
+
     /// Converts a grab drive into an accumulated force/torque pair.
     pub fn apply_grab_drive(&mut self, drive: &GrabDrive, dt: Real) -> bool {
         let Some(state) = self.body_state(drive.target) else {

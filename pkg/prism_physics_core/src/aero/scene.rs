@@ -173,6 +173,18 @@ impl SpatialWind {
         self.turbulence = turbulence;
         self
     }
+
+    /// Compiles the authored steady wind into the composed flow field.
+    #[must_use]
+    pub fn flow(&self) -> WindField {
+        let mut field = WindField::new(self.base_velocity)
+            .with_shear(self.shear)
+            .with_turbulence(self.turbulence);
+        for gust in &self.gusts {
+            field = field.with_gust(*gust);
+        }
+        field
+    }
 }
 
 /// A wake emitter driven by a body's live velocity every fixed step.
@@ -650,13 +662,7 @@ impl AeroScene {
     /// fixed step by [`Self::step`](AeroScene::step).
     #[must_use]
     pub fn flow(&self) -> WindField {
-        let mut field = WindField::new(self.wind.base_velocity)
-            .with_shear(self.wind.shear)
-            .with_turbulence(self.wind.turbulence)
-            .with_ground_effect(self.ground_effect);
-        for gust in &self.wind.gusts {
-            field = field.with_gust(*gust);
-        }
+        let mut field = self.wind.flow().with_ground_effect(self.ground_effect);
         for wake in &self.wakes {
             if let WakeSource::Fixed(jet) = wake {
                 field = field.with_slipstream(Slipstream(*jet));
@@ -796,7 +802,7 @@ fn validate_fluid(slot: MediumSlot, fluid: FluidProperties) -> Result<(), AeroSc
             property: MediumProperty::Density,
         });
     }
-    if !fluid.kinematic_viscosity.is_finite() || fluid.kinematic_viscosity < 0.0 {
+    if !fluid.kinematic_viscosity.is_finite() || fluid.kinematic_viscosity <= 0.0 {
         return Err(AeroSceneError::MissingMediumProperty {
             medium: slot,
             property: MediumProperty::Viscosity,
