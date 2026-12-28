@@ -36,10 +36,14 @@ use crate::state::body::BodyKind;
 use crate::state::handle::BodyHandle;
 use crate::world::PhysicsWorld;
 use glam::Vec3;
-use prism_physics_geometry::{generate_pairs, Aabb, DynamicBvh};
+use prism_physics_geometry::{generate_pairs, Aabb, DynamicBvh, ProxyId};
+use std::sync::{Mutex, PoisonError};
 
 /// A live body ready for collision: its slot, handle, shape, and world pose.
+#[derive(Clone, Copy)]
 struct PosedBody<'a> {
+    /// Storage slot the body occupies; this is the broad-phase payload.
+    slot: u32,
     /// Stable handle used to stamp the resulting manifolds.
     handle: BodyHandle,
     /// The body's collision shape.
@@ -57,6 +61,128 @@ impl PosedBody<'_> {
     }
 }
 
+/// Reusable broad-phase and narrow-phase scratch for repeated detection passes.
+///
+/// A freshly rebuilt [`DynamicBvh`] pays a full sorted insertion — descent plus
+/// rebalancing — for every body on every sub-step. Bodies normally move a small
+/// fraction of the tree's fat margin (`0.1` world units) between sub-steps, so
+/// refitting through [`DynamicBvh::update`] reduces that to a containment test
+/// that usually changes nothing.
+///
+/// The tree keeps the fat boxes it was built with, which only ever makes it
+/// report a superset of the pairs a rebuilt tree would report; the narrow phase
+/// rejects the extra candidates, so the manifolds and their order are the same
+/// as with a fresh tree.
+#[derive(Default)]
+pub struct DetectionScratch {
+    /// Persistent broad-phase tree; payloads are body slots.
+    bvh: DynamicBvh,
+    /// Live proxy per body slot, `None` when the slot holds no finite body.
+    proxies: Vec<Option<ProxyId>>,
+    /// Pass stamp per slot, for sweeping proxies that left the tree.
+    stamp: Vec<u32>,
+    /// Stamp of the current pass.
+    generation: u32,
+    /// Slots that owned a proxy after the previous pass.
+    tracked: Vec<u32>,
+    /// Slots that own a proxy after the current pass.
+    seen: Vec<u32>,
+    /// Slots of finite bodies for the current pass, ascending.
+    finite: Vec<u32>,
+    /// Slots of infinite planes for the current pass, ascending.
+    planes: Vec<u32>,
+    /// Manifolds produced by the most recent pass.
+    pub manifolds: Vec<ContactManifold>,
+}
+
+impl DetectionScratch {
+    /// Creates an empty scratch, equivalent to a fresh tree per pass.
+    #[must_use]
+    pub fn new() -> DetectionScratch {
+        DetectionScratch::default()
+    }
+
+    /// Returns the manifolds produced by the most recent pass.
+    #[must_use]
+    pub fn manifolds(&self) -> &[ContactManifold] {
+        &self.manifolds
+    }
+}
+
+/// Solver-owned [`DetectionScratch`] with interior mutability.
+///
+/// Sub-steps run through `&self`, but the tree, the proxy table, and the
+/// manifold buffer must survive between sub-steps. The scratch is rented for
+/// the duration of one pass and returned with its capacity intact, so a
+/// concurrent or re-entrant pass can never observe a half-refitted tree.
+///
+/// Retained disposable work only; never part of world state or snapshots.
+#[derive(Default)]
+pub struct DetectionCache {
+    /// The stored scratch, present whenever no pass is in flight.
+    slot: Mutex<Option<DetectionScratch>>,
+}
+
+impl DetectionCache {
+    /// Creates a cache with no stored scratch.
+    #[must_use]
+    pub fn new() -> DetectionCache {
+        DetectionCache::default()
+    }
+
+    /// Rents the scratch for one pass; the tree is rebuilt if it was lost.
+    pub fn checkout(&self) -> DetectionLoan<'_> {
+        let scratch = self
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        DetectionLoan {
+            cache: self,
+            scratch,
+        }
+    }
+}
+
+impl Clone for DetectionCache {
+    /// A clone starts cold: retained scratch is disposable per-solver work and
+    /// is never duplicated.
+    fn clone(&self) -> DetectionCache {
+        DetectionCache::new()
+    }
+}
+
+impl core::fmt::Debug for DetectionCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DetectionCache").finish_non_exhaustive()
+    }
+}
+
+/// One rented [`DetectionScratch`]; returned to its cache when dropped.
+pub struct DetectionLoan<'a> {
+    /// Cache the scratch belongs to.
+    cache: &'a DetectionCache,
+    /// The rented scratch; `None` only when a pass never ran.
+    scratch: Option<DetectionScratch>,
+}
+
+impl DetectionLoan<'_> {
+    /// Returns the rented scratch, creating it if the pass starts cold.
+    pub fn scratch_mut(&mut self) -> &mut DetectionScratch {
+        self.scratch.get_or_insert_with(DetectionScratch::new)
+    }
+}
+
+impl Drop for DetectionLoan<'_> {
+    fn drop(&mut self) {
+        *self
+            .cache
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = self.scratch.take();
+    }
+}
+
 /// Detects all contact manifolds in `world` for the current body poses.
 ///
 /// The returned manifolds have their body handles stamped and follow the frozen
@@ -64,41 +190,56 @@ impl PosedBody<'_> {
 /// pairs of two non-dynamic bodies are skipped.
 #[must_use]
 pub fn detect_contacts(world: &PhysicsWorld) -> Vec<ContactManifold> {
-    let bodies = collect_bodies(world);
+    let mut scratch = DetectionScratch::new();
+    detect_contacts_into(world, &mut scratch);
+    core::mem::take(&mut scratch.manifolds)
+}
+
+/// Detects all contact manifolds in `world` into `scratch`.
+///
+/// Reuses the scratch's broad-phase tree and buffers, which makes repeated
+/// sub-steps on the same world cheap. The resulting manifolds are in
+/// `scratch.manifolds`, and they carry the same handles, ordering, and
+/// conventions as [`detect_contacts`].
+pub fn detect_contacts_into(world: &PhysicsWorld, scratch: &mut DetectionScratch) {
+    let mut bodies = Vec::new();
+    collect_bodies(world, &mut bodies);
 
     // Partition into finite bodies (BVH) and infinite planes (paired directly).
-    let mut finite: Vec<usize> = Vec::with_capacity(bodies.len());
-    let mut planes: Vec<usize> = Vec::new();
-    for (i, body) in bodies.iter().enumerate() {
-        if matches!(body.shape, ColliderShape::Plane { .. }) {
-            planes.push(i);
-        } else {
-            finite.push(i);
+    {
+        let DetectionScratch {
+            finite,
+            planes,
+            manifolds,
+            ..
+        } = &mut *scratch;
+        finite.clear();
+        planes.clear();
+        manifolds.clear();
+        for (slot, body) in bodies.iter().enumerate() {
+            let Some(body) = *body else {
+                continue;
+            };
+            if matches!(body.shape, ColliderShape::Plane { .. }) {
+                planes.push(slot as u32);
+            } else {
+                finite.push(slot as u32);
+            }
         }
+        manifolds.reserve(finite.len());
     }
 
-    let mut manifolds = Vec::with_capacity(finite.len());
-    broad_phase_finite(
-        &bodies,
-        &finite,
-        &world.shapes,
-        world.collision_exclusions(),
-        &mut manifolds,
-    );
-    pair_finite_with_planes(
-        &bodies,
-        &finite,
-        &planes,
-        &world.shapes,
-        world.collision_exclusions(),
-        &mut manifolds,
-    );
-    manifolds
+    broad_phase_finite(&bodies, &world.shapes, world.collision_exclusions(), scratch);
+    pair_finite_with_planes(&bodies, &world.shapes, world.collision_exclusions(), scratch);
 }
 
 /// Gathers every live, collidable body in the world into [`PosedBody`] records.
-fn collect_bodies(world: &PhysicsWorld) -> Vec<PosedBody<'_>> {
-    let mut out = Vec::new();
+///
+/// The output is indexed by storage slot so a broad-phase payload stays valid
+/// across passes.
+fn collect_bodies<'a>(world: &'a PhysicsWorld, out: &mut Vec<Option<PosedBody<'a>>>) {
+    out.clear();
+    out.resize(world.bodies.slot_count(), None);
     for slot in 0..world.bodies.slot_count() {
         let Some(handle) = world.bodies.handle_at_slot(slot) else {
             continue;
@@ -112,56 +253,125 @@ fn collect_bodies(world: &PhysicsWorld) -> Vec<PosedBody<'_>> {
         let position = world.bodies.position(handle).unwrap_or(Vec3::ZERO);
         let orientation = world.bodies.orientation(handle).unwrap_or_default();
         let kind = world.bodies.kind(handle).unwrap_or(BodyKind::Static);
-        out.push(PosedBody {
+        out[slot] = Some(PosedBody {
+            slot: slot as u32,
             handle,
             shape,
             pose: Isometry::new(position, orientation),
             kind,
         });
     }
-    out
 }
 
-/// Runs the BVH broad phase over the finite bodies and appends their manifolds.
+/// Refits the broad-phase tree over the finite bodies and appends their
+/// manifolds.
+///
+/// Bodies that moved less than the tree's fat margin only cost a containment
+/// test; new bodies are inserted, and bodies that died or became planes are
+/// removed before the tree is queried.
 fn broad_phase_finite(
-    bodies: &[PosedBody<'_>],
-    finite: &[usize],
+    bodies: &[Option<PosedBody<'_>>],
     shapes: &ShapeRegistry,
     exclusions: &CollisionExclusions,
-    manifolds: &mut Vec<ContactManifold>,
+    scratch: &mut DetectionScratch,
 ) {
+    let DetectionScratch {
+        bvh,
+        proxies,
+        stamp,
+        generation,
+        tracked,
+        seen,
+        finite,
+        manifolds,
+        ..
+    } = scratch;
+    let slot_count = bodies.len();
+    if proxies.len() < slot_count {
+        proxies.resize(slot_count, None);
+    }
+    if stamp.len() < slot_count {
+        stamp.resize(slot_count, 0);
+    }
+    // Advance the pass stamp, wrapping without aliasing a live proxy.
+    *generation = generation.wrapping_add(1);
+    if *generation == 0 {
+        stamp.fill(0);
+        *generation = 1;
+    }
+    let pass = *generation;
+    seen.clear();
+    for &slot in finite.iter() {
+        let slot_index = slot as usize;
+        let Some(body) = bodies[slot_index] else {
+            continue;
+        };
+        let aabb = world_aabb(&body);
+        stamp[slot_index] = pass;
+        match proxies[slot_index] {
+            Some(proxy) => {
+                bvh.update(proxy, aabb);
+            }
+            None => {
+                proxies[slot_index] = Some(bvh.insert(aabb, u64::from(slot)));
+            }
+        }
+        seen.push(slot);
+    }
+    // Sweep proxies whose body died, left the world, or turned into a plane.
+    for &slot in tracked.iter() {
+        let slot_index = slot as usize;
+        if stamp[slot_index] == pass {
+            continue;
+        }
+        if let Some(proxy) = proxies[slot_index].take() {
+            bvh.remove(proxy);
+        }
+    }
+    core::mem::swap(tracked, seen);
+    seen.clear();
     if finite.len() < 2 {
         return;
     }
-    let mut bvh = DynamicBvh::with_capacity(finite.len());
-    for &i in finite {
-        bvh.insert(world_aabb(&bodies[i]), i as u64);
-    }
-    for pair in generate_pairs(&bvh) {
-        let a = pair.a as usize;
-        let b = pair.b as usize;
-        if !bodies[a].is_dynamic() && !bodies[b].is_dynamic() {
+    for pair in generate_pairs(bvh) {
+        let Some(a) = bodies[pair.a as usize] else {
+            continue;
+        };
+        let Some(b) = bodies[pair.b as usize] else {
+            continue;
+        };
+        if !a.is_dynamic() && !b.is_dynamic() {
             continue;
         }
-        push_contact(&bodies[a], &bodies[b], shapes, exclusions, manifolds);
+        push_contact(&a, &b, shapes, exclusions, manifolds);
     }
 }
 
 /// Pairs every finite body against every plane and appends their manifolds.
 fn pair_finite_with_planes(
-    bodies: &[PosedBody<'_>],
-    finite: &[usize],
-    planes: &[usize],
+    bodies: &[Option<PosedBody<'_>>],
     shapes: &ShapeRegistry,
     exclusions: &CollisionExclusions,
-    manifolds: &mut Vec<ContactManifold>,
+    scratch: &mut DetectionScratch,
 ) {
-    for &p in planes {
-        for &f in finite {
-            if !bodies[p].is_dynamic() && !bodies[f].is_dynamic() {
+    let DetectionScratch {
+        finite,
+        planes,
+        manifolds,
+        ..
+    } = scratch;
+    for &p in planes.iter() {
+        let Some(plane) = bodies[p as usize] else {
+            continue;
+        };
+        for &f in finite.iter() {
+            let Some(other) = bodies[f as usize] else {
+                continue;
+            };
+            if !plane.is_dynamic() && !other.is_dynamic() {
                 continue;
             }
-            push_contact(&bodies[p], &bodies[f], shapes, exclusions, manifolds);
+            push_contact(&plane, &other, shapes, exclusions, manifolds);
         }
     }
 }

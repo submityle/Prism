@@ -60,7 +60,7 @@ use crate::dynamics::assembly::JointLoadAccumulator;
 use crate::dynamics::field::{FieldBatchError, FieldBatchSampler};
 use crate::joint::ragdoll::{RagdollBinding, RagdollConstraint};
 use crate::joint::{Joint, JointHandle};
-use crate::pipeline::detect_contacts;
+use crate::pipeline::{detect_contacts_into, DetectionCache};
 use crate::solver::Solver;
 use crate::world::PhysicsWorld;
 
@@ -75,6 +75,9 @@ pub struct XpbdSolver {
     bounded_pd_scratch: bounded_pd::ScratchCache,
     /// Retained disposable work for the passive damping batch.
     joint_damping_scratch: joint_damping::ScratchCache,
+    /// Retained broad-phase tree and manifold buffer, reused between
+    /// sub-steps. Disposable work only; never part of world state or snapshots.
+    detection_scratch: DetectionCache,
 }
 
 /// External field sampling failed before the next substep mutated the world.
@@ -109,6 +112,7 @@ impl XpbdSolver {
             ragdolls: Vec::new(),
             bounded_pd_scratch: bounded_pd::ScratchCache::default(),
             joint_damping_scratch: joint_damping::ScratchCache::default(),
+            detection_scratch: DetectionCache::new(),
         }
     }
 
@@ -120,6 +124,7 @@ impl XpbdSolver {
             ragdolls: binding.constraints().to_vec(),
             bounded_pd_scratch: bounded_pd::ScratchCache::default(),
             joint_damping_scratch: joint_damping::ScratchCache::default(),
+            detection_scratch: DetectionCache::new(),
         }
     }
 
@@ -253,14 +258,19 @@ impl XpbdSolver {
         // Phase 2: detect contacts at the predicted poses. This needs an
         // immutable borrow of the whole world, so it must run outside the
         // mutable solver view scopes.
-        let mut detected = Vec::new();
-        if !resting {
-            detected = detect_contacts(world);
+        // The broad-phase tree is retained across sub-steps, so a pass only
+        // refits boxes that moved past their fat margin.
+        let mut detection = self.detection_scratch.checkout();
+        let manifolds: &[crate::collide::ContactManifold] = if resting {
+            &[]
+        } else {
+            let scratch = detection.scratch_mut();
+            detect_contacts_into(world, scratch);
             if let Some(generate) = generate_external_contacts.as_deref_mut() {
-                generate(world, &mut detected);
+                generate(world, &mut scratch.manifolds);
             }
-        }
-        let manifolds: &[crate::collide::ContactManifold] = &detected;
+            &scratch.manifolds
+        };
 
         // Phase 3: resolve positions, recover velocities, resolve velocities.
         {
