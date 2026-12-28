@@ -1441,6 +1441,23 @@ GPU compact/reorder、生产 CCD/BVH consumer 或 CPU/GPU parity 已完成。
 
 本规格 v0.7 不含 AI/ML 内容。已实现的内核与跨层桥以各节“现状”及 §22 路线图为准；不能把设计 API、测试文件存在或历史测试数当作当前完整系统的验收证据。
 
+### 2026-12-28 复核（本轮收尾后的实际计数）
+
+`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`、`--offline`、`CARGO_BUILD_JOBS=2`，8 核机器、`target/` 与其他会话共享（因此这些是**争用机器上的计数**，不是基准机器的绝对性能证据）：
+
+| 包 / 测试选择 | 结果 | 说明 |
+|---|---|---|
+| `prism_physics_core --lib`（默认 features） | 2797 通过 | 含本轮新增的限位投影、被动关节阻尼、气动 `AeroScene`、装配成员 sensor/气动聚合与 hardening 对抗用例 |
+| `prism_physics_core --tests`（默认 features） | 3216 通过 / 56 目标 | |
+| `prism_physics_core --tests --features parallel` | 3283 通过 / 64 目标 | 并行位一致只在打开 `parallel` 时被验证：默认 features 下 `parallel_narrow_phase` 比较的是 serial 对 serial，`nm` 中 0 个并行符号 |
+| `prism_physics_geometry --tests` | 229 通过 | 含 GJK 距离查询零分配回归 3 项 |
+| `prism_physics_ecs --tests` | 247 通过 / 24 目标 | 含装配可断连接、抓取、气动批式与调度顺序钉 |
+| `prism_physics_gpu --lib` | 1064 通过 | |
+| `prism_physics_gpu` 全部 125 个 `--test` 目标 | 508 通过 / 0 失败 / 1 ignored | `resident_rigid_bench` 设计上 `#[ignore]`；Metal adapter 真跑 |
+| `cargo clippy --all-targets`（`prism_physics_core`、`prism_physics_gpu`） | 0 error | 本轮修掉 `bone.friction == bone.friction` 自比较与 `1.414_213_6` 近似常量两处曾阻塞全 crate 的 lint |
+
+未验证项（不得当作已通过）：release 模式基准、真机画面/渲染 fence、全求解器 GPU parity、Windows/Linux adapter 行为、设备丢失后的恢复路径（当前是 `FaultLatch` + panic，typed 化在进行中）。
+
 本轮提交前验证（`--offline -j 1`，debug 信息与 incremental 关闭）：
 
 | 包 / 测试选择 | 结果 | 验证范围 |
