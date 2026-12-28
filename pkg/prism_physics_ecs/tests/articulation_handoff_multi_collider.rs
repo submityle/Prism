@@ -462,7 +462,7 @@ fn failed_multi_attachment_handoff_retains_all_sources_and_retries_without_parti
                 && issue.issue
                     == ArticulationIssue::HandoffFailed(
                         ArticulationHandoffError::UnsupportedJointPolicy(
-                            UnsupportedJointPolicy::InertOrExtraParameters { link: 0 }
+                            UnsupportedJointPolicy::ViscousDamping { link: 0 }
                         )
                     )));
         f.app.update();

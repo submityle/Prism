@@ -521,7 +521,7 @@ fn unsupported_surviving_policy_fails_without_allocating_and_retries() {
             && d.issue
                 == ArticulationIssue::HandoffFailed(
                     ArticulationHandoffError::UnsupportedJointPolicy(
-                        UnsupportedJointPolicy::InertOrExtraParameters { link: 0 }
+                        UnsupportedJointPolicy::ViscousDamping { link: 0 }
                     )
                 )));
     // Another complete fixed step must neither prune the attachment nor allocate
