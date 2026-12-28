@@ -36,6 +36,16 @@
 //! poisoned state ([`ResidentRigidError::WorldPoisoned`]) and every later step and
 //! readback refuses to run. Recovery means rebuilding with a larger capacity or a
 //! supported scene: the poisoned world's body state is not a valid simulation.
+//!
+//! Device-level failures are separate from those scene faults and are reported
+//! as [`ResidentRigidError::DeviceFault`]: a lost adapter, a refused allocation,
+//! or a wait the host could not complete. Both host-observed sites — the drained
+//! metrics ring and the body readback — return the typed
+//! [`GpuFault`](crate::context::GpuFault) the context latched, tagged with the
+//! pass that observed it, and the world refuses every later step because the
+//! per-frame submission state is unknowable. No buffer is re-created and no
+//! partially-solved frame is continued; recovery means rebuilding from
+//! `CPU`-authoritative state on a fresh context.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -47,13 +57,13 @@ use wgpu::{
     BindGroupLayoutEntry, BindingType, Buffer, BufferDescriptor, BufferBindingType, BufferUsages,
     CommandEncoder, CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
     ComputePipelineDescriptor, Device, MapMode, PipelineCompilationOptions, PipelineLayoutDescriptor,
-    PipelineLayout, PollType, Queue, ShaderModule, ShaderModuleDescriptor, ShaderSource,
+    PipelineLayout, Queue, ShaderModule, ShaderModuleDescriptor, ShaderSource,
     ShaderStages,
 };
 
 use crate::buffer;
 use crate::bvh::{Aabb, GpuLbvh, GpuResidentLbvh};
-use crate::context::GpuContext;
+use crate::context::{GpuContext, GpuFault};
 use crate::xpbd::SoftParams;
 
 use super::error::{LatchedFailure, ResidentRigidError};
@@ -1316,9 +1326,27 @@ impl GpuResidentRigidWorld {
     /// Slots whose counter copy is still in flight are skipped; this never
     /// waits for the device. A fault reported by the drained counters latches the
     /// world immediately, so the next [`Self::step`] fails.
-    pub fn poll_metrics(&mut self) -> Option<ResidentMetrics> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentRigidError::DeviceFault`] if the context has latched a
+    /// device fault — including one raised asynchronously by a previous frame's
+    /// metrics `map_async` callback — or if the non-blocking poll fails. A
+    /// mapped slot that cannot be read while the device claims to be healthy
+    /// also poisons the context, because the ring's mapping state is then
+    /// unknowable.
+    ///
+    /// A drained slot whose counters report a scene fault still latches
+    /// [`LatchedFailure`] rather than returning an error here: that condition is
+    /// a property of the scene, observed on the next [`Self::step`] as
+    /// [`ResidentRigidError::WorldPoisoned`].
+    pub fn try_poll_metrics(
+        &mut self,
+    ) -> Result<Option<ResidentMetrics>, ResidentRigidError> {
         // `Poll` checks for completed work without waiting for new work.
-        let _ = self.ctx.device().poll(PollType::Poll);
+        self.ctx
+            .try_poll("resident-rigid.poll_metrics")
+            .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
 
         let mut seen: [Option<ResidentMetrics>; METRICS_SLOTS] = [None; METRICS_SLOTS];
         for (index, slot) in self.metrics.slots.iter_mut().enumerate() {
@@ -1326,7 +1354,11 @@ impl GpuResidentRigidWorld {
                 continue;
             }
             let Ok(view) = slot.staging.slice(..).get_mapped_range() else {
-                continue;
+                let fault = GpuFault::Internal {
+                    stage: "resident-rigid.poll_metrics.map",
+                };
+                self.ctx.latch_fault(fault);
+                return Err(ResidentRigidError::DeviceFault { fault });
             };
             let mut lanes = [0u32; COUNTER_ARRAY_LEN];
             for (lane, bytes) in lanes.iter_mut().zip(view.chunks_exact(4)) {
@@ -1351,7 +1383,27 @@ impl GpuResidentRigidWorld {
             self.latest = Some(metrics);
             newest = Some(metrics);
         }
-        newest
+        Ok(newest)
+    }
+
+    /// Drains the metrics ring without blocking and returns the newest snapshot
+    /// it observed, if any.
+    ///
+    /// Slots whose counter copy is still in flight are skipped; this never
+    /// waits for the device.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the latched [`crate::context::GpuFault`]'s
+    /// [`Display`](core::fmt::Display) if [`Self::try_poll_metrics`] fails. This
+    /// infallible form remains because the benchmarks and smoke tests poll the
+    /// ring for reporting and have no useful response to a lost device; a
+    /// caller that does calls `try_poll_metrics`.
+    pub fn poll_metrics(&mut self) -> Option<ResidentMetrics> {
+        match self.try_poll_metrics() {
+            Ok(metrics) => metrics,
+            Err(fault) => panic!("{fault}"),
+        }
     }
 
     /// Advances the world one frame.
@@ -1365,10 +1417,14 @@ impl GpuResidentRigidWorld {
     ///
     /// Returns [`ResidentRigidError::WorldPoisoned`] if an earlier frame
     /// overflowed a capacity or hit an unsupported pair, or if this frame's
-    /// asynchronously drained counters report one.
+    /// asynchronously drained counters report one, and
+    /// [`ResidentRigidError::DeviceFault`] if the device that owns this world
+    /// failed. A device fault can surface here from the drained metrics ring or
+    /// from the frame's own metrics `map_async`; the frame was already
+    /// submitted, so its result is unknown and the world must be rebuilt.
     pub fn step(&mut self) -> Result<(), ResidentRigidError> {
         self.refuse_if_poisoned()?;
-        self.poll_metrics();
+        self.try_poll_metrics()?;
         self.refuse_if_poisoned()?;
 
         let mut encoder = self
@@ -1616,12 +1672,25 @@ impl GpuResidentRigidWorld {
             slot.state = SlotState::Mapping;
             slot.ready.store(false, Ordering::Release);
             let ready = Arc::clone(&slot.ready);
+            let latch = self.ctx.fault_latch();
             slot.staging
                 .slice(..)
-                .map_async(MapMode::Read, move |_| {
+                .map_async(MapMode::Read, move |result| {
+                    // The callback is the one reliable loss signal: the copy
+                    // into the ring never completed, so record which pass
+                    // observed it before marking the slot readable.
+                    if result.is_err() {
+                        latch.trip(GpuFault::DeviceLost {
+                            stage: "resident-rigid.step.metrics_map",
+                        });
+                    }
                     ready.store(true, Ordering::Release);
                 });
-            let _ = self.device.poll(PollType::Poll);
+            // Observe a fault raised by this frame's own map before reporting
+            // success: a frame submitted to a dead device is not a step.
+            self.ctx
+                .try_poll("resident-rigid.step.metrics_map")
+                .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
         }
 
         Ok(())
@@ -1637,7 +1706,8 @@ impl GpuResidentRigidWorld {
     ///
     /// Returns [`ResidentRigidError::WorldPoisoned`] for a world that has latched
     /// a run-time fault, because a poisoned frame's body state is not a valid
-    /// simulation.
+    /// simulation, and [`ResidentRigidError::DeviceFault`] if the device failed —
+    /// the copied bytes are unknown, so no snapshot is invented.
     pub fn read_bodies(&mut self) -> Result<Vec<ResidentBodySnapshot>, ResidentRigidError> {
         self.refuse_if_poisoned()?;
 
@@ -1655,7 +1725,12 @@ impl GpuResidentRigidWorld {
         self.queue.submit([encoder.finish()]);
 
         self.host_syncs += 1;
-        let packed = buffer::read_back::<GpuBody>(&self.ctx, &self.body_staging);
+        let packed = buffer::try_read_back::<GpuBody>(
+            &self.ctx,
+            &self.body_staging,
+            "resident-rigid.read_bodies",
+        )
+        .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
         Ok(packed
             .iter()
             .take(self.body_count as usize)
@@ -1671,6 +1746,12 @@ impl GpuResidentRigidWorld {
 
     /// Refuses to touch the device once a fault has been latched.
     fn refuse_if_poisoned(&self) -> Result<(), ResidentRigidError> {
+        // A device fault poisons the world exactly as a scene fault does, but it
+        // is reported with its own typed payload so the caller can tell "rebuild
+        // with a bigger capacity" from "the adapter is gone".
+        if let Some(fault) = self.ctx.fault() {
+            return Err(ResidentRigidError::DeviceFault { fault });
+        }
         match self.poisoned {
             Some(first) => Err(ResidentRigidError::WorldPoisoned { first }),
             None => Ok(()),

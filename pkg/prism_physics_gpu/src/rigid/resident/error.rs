@@ -11,9 +11,18 @@
 //! [`ResidentRigidError::WorldPoisoned`] until the caller rebuilds. That keeps
 //! the step path free of host synchronisation points without ever continuing
 //! from a frame whose contacts were truncated.
+//!
+//! Device-level failures — a lost adapter, a refused allocation, an
+//! unobservable wait — are a third kind: they are not a property of the scene,
+//! so they are reported as [`ResidentRigidError::DeviceFault`] carrying the
+//! [`GpuFault`] the context latched. Like the other two they are terminal for
+//! this world: no partially-solved frame is continued, and recovery means
+//! rebuilding from `CPU`-authoritative state on a new context.
 
 use std::error::Error;
 use core::fmt;
+
+use crate::context::GpuFault;
 
 /// A failure of the device-resident rigid pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +92,17 @@ pub enum ResidentRigidError {
     /// a body's shape kind changed underneath the world, which the resident
     /// path does not permit.
     UnsupportedPairAtRuntime,
+    /// The device that owns this world failed.
+    ///
+    /// The payload is the typed, first-wins [`GpuFault`] the context latched, so
+    /// the message names the pass that observed the failure (a readback map, the
+    /// metrics poll) and distinguishes a lost device from an allocation refusal.
+    /// The world cannot continue on that device: the correct response is to drop
+    /// it and rebuild on a fresh context, not to retry the step.
+    DeviceFault {
+        /// The fault the context latched.
+        fault: GpuFault,
+    },
     /// A previous frame latched a failure, and the world refuses to advance.
     ///
     /// The payload names the first latched condition. The caller must rebuild a
@@ -146,6 +166,9 @@ impl fmt::Display for ResidentRigidError {
             }
             ResidentRigidError::UnsupportedPairAtRuntime => {
                 f.write_str("narrow phase met an unsupported contact shape pair")
+            }
+            ResidentRigidError::DeviceFault { fault } => {
+                write!(f, "resident rigid world cannot continue: {fault}")
             }
             ResidentRigidError::WorldPoisoned { first } => write!(
                 f,
