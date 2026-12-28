@@ -40,7 +40,7 @@ use wgpu::{
 };
 
 use crate::buffer;
-use crate::context::GpuContext;
+use crate::context::{GpuContext, GpuFault};
 
 use super::gpu::{FieldGpuError, WORKGROUP};
 use super::workspace::scoped_gpu;
@@ -186,6 +186,16 @@ impl GpuWindSampler {
         })
     }
 
+    /// Latches `fault` on this sampler's context and returns it as a typed error.
+    ///
+    /// A failed wait or map poisons the context: the submission state is then
+    /// unknowable, so [`Self::sample_probes`] refuses on entry instead of
+    /// dispatching onto a device that may already be gone.
+    fn latch_device_fault(&self, fault: GpuFault) -> FieldGpuError {
+        self.context.latch_fault(fault);
+        FieldGpuError::DeviceFault { fault }
+    }
+
     /// Retained capacity without synchronizing the device.
     ///
     /// # Errors
@@ -229,6 +239,11 @@ impl GpuWindSampler {
     ) -> Result<Vec<SampledFlow>, FieldGpuError> {
         if probes.is_empty() {
             return Ok(Vec::new());
+        }
+        // A poisoned context never receives more work; the mapped bytes would be
+        // unknowable, so report the typed fault instead of dispatching.
+        if let Some(fault) = self.context.fault() {
+            return Err(FieldGpuError::DeviceFault { fault });
         }
         let device = self.context.device();
         let limits = device.limits();
@@ -285,17 +300,33 @@ impl GpuWindSampler {
                 let _ = sender.send(outcome);
             });
             let result = (|| {
+                // A failed wait is not proof of loss (wgpu 30's `PollError` has
+                // only a timeout and a wrong submission index), so it is tagged
+                // `Internal`; the `map_async` callback is the reliable signal.
                 device
                     .poll(wgpu::PollType::Wait {
                         submission_index: Some(submission),
                         timeout: Some(Duration::from_secs(30)),
                     })
-                    .map_err(|error| FieldGpuError::Poll(error.to_string()))?;
+                    .map_err(|_error| {
+                        self.latch_device_fault(GpuFault::Internal {
+                            stage: "field.wind.readback.poll",
+                        })
+                    })?;
                 receiver
                     .try_recv()
-                    .map_err(|error| error.to_string())
-                    .and_then(|outcome| outcome.map_err(|error| error.to_string()))
-                    .map_err(FieldGpuError::Mapping)?;
+                    .map_err(|_error| {
+                        self.latch_device_fault(GpuFault::Internal {
+                            stage: "field.wind.readback.callback",
+                        })
+                    })
+                    .and_then(|outcome| {
+                        outcome.map_err(|_error| {
+                            self.latch_device_fault(GpuFault::DeviceLost {
+                                stage: "field.wind.readback.map",
+                            })
+                        })
+                    })?;
                 match slice.get_mapped_range() {
                     Ok(view) => Ok(bytemuck::cast_slice::<u8, PackedFlow>(&view)
                         .iter()
@@ -318,7 +349,9 @@ impl GpuWindSampler {
                             },
                         })
                         .collect()),
-                    Err(error) => Err(FieldGpuError::Mapping(error.to_string())),
+                    Err(_error) => Err(self.latch_device_fault(GpuFault::Internal {
+                        stage: "field.wind.readback.range",
+                    })),
                 }
             })();
             buffers.staging.unmap();

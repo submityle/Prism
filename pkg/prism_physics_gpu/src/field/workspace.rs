@@ -15,7 +15,10 @@ use wgpu::{Buffer, BufferDescriptor, BufferUsages, Device};
 use super::gpu::{Params, WORKGROUP};
 use super::packed::{PackedBody, PackedField, PackedSample};
 use super::{FieldBody, FieldBufferStats, FieldGpuError, FieldRegistry, FieldSample};
-use crate::{buffer, context::GpuContext};
+use crate::{
+    buffer,
+    context::{GpuContext, GpuFault},
+};
 
 #[derive(Default)]
 pub(super) struct Workspace {
@@ -66,6 +69,16 @@ fn scoped_error(operation: &'static str, error: wgpu::Error) -> FieldGpuError {
             message: description,
         },
     }
+}
+
+/// Latches `fault` on `ctx` and returns it as a field error.
+///
+/// A failed poll or map poisons the context: the submission state is unknowable
+/// from here, so the next sample refuses on entry instead of dispatching onto a
+/// device that may already be gone.
+fn device_fault(ctx: &GpuContext, fault: GpuFault) -> FieldGpuError {
+    ctx.latch_fault(fault);
+    FieldGpuError::DeviceFault { fault }
 }
 
 /// Capture native GPU errors on this thread without an unbounded scope wait.
@@ -329,17 +342,43 @@ impl Workspace {
                 let _ = sender.send(result);
             });
             let result = (|| {
+                // A failed wait is not proof of loss (wgpu 30's `PollError` has
+                // only a timeout and a wrong submission index), so it is tagged
+                // `Internal`; the `map_async` callback below is the reliable
+                // loss signal.
                 ctx.device()
                     .poll(wgpu::PollType::Wait {
                         submission_index: Some(submission),
                         timeout: Some(Duration::from_secs(30)),
                     })
-                    .map_err(|error| FieldGpuError::Poll(error.to_string()))?;
+                    .map_err(|_error| {
+                        device_fault(
+                            ctx,
+                            GpuFault::Internal {
+                                stage: "field.workspace.readback.poll",
+                            },
+                        )
+                    })?;
                 receiver
                     .try_recv()
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string()))
-                    .map_err(FieldGpuError::Mapping)?;
+                    .map_err(|_error| {
+                        device_fault(
+                            ctx,
+                            GpuFault::Internal {
+                                stage: "field.workspace.readback.callback",
+                            },
+                        )
+                    })
+                    .and_then(|result| {
+                        result.map_err(|_error| {
+                            device_fault(
+                                ctx,
+                                GpuFault::DeviceLost {
+                                    stage: "field.workspace.readback.map",
+                                },
+                            )
+                        })
+                    })?;
                 match slice.get_mapped_range() {
                     Ok(view) => Ok(bytemuck::cast_slice::<u8, PackedSample>(&view)
                         .iter()
@@ -348,7 +387,12 @@ impl Workspace {
                             torque: Vec3::new(sample.torque[0], sample.torque[1], sample.torque[2]),
                         })
                         .collect()),
-                    Err(error) => Err(FieldGpuError::Mapping(error.to_string())),
+                    Err(_error) => Err(device_fault(
+                        ctx,
+                        GpuFault::Internal {
+                            stage: "field.workspace.readback.range",
+                        },
+                    )),
                 }
             })();
             // Also cancel a pending map after timeout/error. Unmap while the

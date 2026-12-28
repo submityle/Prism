@@ -15,7 +15,7 @@ use wgpu::{
     PipelineLayoutDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages,
 };
 
-use crate::context::GpuContext;
+use crate::context::{GpuContext, GpuFault};
 
 use super::workspace::{scoped_gpu, Workspace};
 use super::{FieldBody, FieldRegistry, FieldSample};
@@ -79,6 +79,18 @@ pub enum FieldGpuError {
     Poll(String),
     /// Mapping failed, including unavailable mapped bytes or callback.
     Mapping(String),
+    /// The device that owns this sampler failed.
+    ///
+    /// The payload is the typed, first-wins [`GpuFault`] the context latched, so
+    /// a caller can tell a lost adapter from an allocation refusal, and the
+    /// message names the pass that observed it. Returned on entry once the
+    /// context is poisoned: no dispatch is recorded against a dead device and no
+    /// partial sample set is produced. Recovery means dropping the sampler and
+    /// context and rebuilding, not retrying the sample.
+    DeviceFault {
+        /// The fault the context latched.
+        fault: GpuFault,
+    },
 }
 
 /// Retained GPU capacity and allocation diagnostics.
@@ -197,6 +209,11 @@ impl GpuFieldSampler {
         // Compare retained host ownership, not the backend resource handles.
         if !Arc::ptr_eq(ctx.device_identity(), &self.device_identity) {
             return Err(FieldGpuError::DeviceMismatch);
+        }
+        // A poisoned context never receives more work: the samples it would
+        // return are unknowable, so report the typed fault instead.
+        if let Some(fault) = ctx.fault() {
+            return Err(FieldGpuError::DeviceFault { fault });
         }
         self.workspace
             .lock()

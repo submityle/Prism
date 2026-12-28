@@ -5,10 +5,24 @@
 //! GPU mode keeps particle and grid buffers resident through
 //! GpuMpmResident; CPU mode uses prism_physics_core as the numerical
 //! reference.
+//!
+//! # Device failure
+//!
+//! A GPU runtime owns its device through [`GpuContext`], so a lost adapter, a
+//! refused allocation, or an unobservable wait is a typed
+//! [`MpmRuntimeError::DeviceFault`] carrying the
+//! [`GpuFault`](crate::context::GpuFault) the context latched — reported from
+//! [`MpmRuntime::try_advance`] and [`MpmRuntime::snapshot`] before any further
+//! work is driven, rather than as a panic from inside whichever buffer happened
+//! to be mapped. The runtime is then terminal: the resident state cannot be
+//! recovered in place, so the caller rebuilds from the `CPU`-authoritative
+//! columns, which this module keeps synchronized at every snapshot boundary.
+
+use core::fmt;
 
 use prism_physics_core::mpm::{BoundaryCondition, MaterialPoints, MpmSolver};
 
-use crate::context::GpuContext;
+use crate::context::{GpuContext, GpuFault};
 use crate::mpm::gpu::surface::{ResidentSurface, ResidentSurfaceConfig, ResidentSurfaceError};
 use crate::mpm::{BoundaryMode, GpuMpmResident, StepConfig, StepInputs, StepParticles};
 
@@ -56,6 +70,40 @@ pub enum MpmRuntimeError {
     InvalidStepBudget,
     /// A backend snapshot did not match the core particle columns.
     StateLengthMismatch,
+    /// The device that executes the GPU backend failed.
+    ///
+    /// The payload is the typed, first-wins [`GpuFault`] the context latched. No
+    /// step or snapshot can be completed on that device: rebuild the runtime from
+    /// the `CPU`-authoritative columns instead of retrying.
+    DeviceFault {
+        /// The fault the context latched.
+        fault: GpuFault,
+    },
+}
+
+impl fmt::Display for MpmRuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MpmRuntimeError::DeviceLimits => {
+                f.write_str("the adopted GPU device cannot hold the authored resident state")
+            }
+            MpmRuntimeError::GpuUnavailable => {
+                f.write_str("the required GPU backend could not be acquired")
+            }
+            MpmRuntimeError::EmptyGpuState => {
+                f.write_str("a GPU backend cannot be initialized for an empty state")
+            }
+            MpmRuntimeError::InvalidStepBudget => {
+                f.write_str("the fixed-step catch-up budget must be non-zero")
+            }
+            MpmRuntimeError::StateLengthMismatch => {
+                f.write_str("the backend snapshot does not match the core particle columns")
+            }
+            MpmRuntimeError::DeviceFault { fault } => {
+                write!(f, "the MPM GPU runtime cannot continue: {fault}")
+            }
+        }
+    }
 }
 
 /// Runtime options.
@@ -218,9 +266,22 @@ impl MpmRuntime {
     }
 
     /// Advances at most the configured number of fixed steps.
-    pub fn advance(&mut self, requested_steps: usize) -> MpmAdvanceReport {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpmRuntimeError::DeviceFault`] if the GPU context has latched a
+    /// fault, before any work is submitted, or if the device failed while the
+    /// steps were being submitted. A request for zero steps succeeds without
+    /// consulting the device.
+    pub fn try_advance(
+        &mut self,
+        requested_steps: usize,
+    ) -> Result<MpmAdvanceReport, MpmRuntimeError> {
         let steps = requested_steps.min(self.max_steps_per_advance);
         if steps > 0 {
+            if let Some(fault) = self.context.as_ref().and_then(GpuContext::fault) {
+                return Err(MpmRuntimeError::DeviceFault { fault });
+            }
             match self.backend {
                 MpmBackend::Cpu => self.cpu.advance(steps),
                 MpmBackend::Gpu => {
@@ -230,16 +291,50 @@ impl MpmRuntime {
                 }
             }
             self.fixed_tick = self.fixed_tick.saturating_add(steps as u64);
+            // The resident step records only device work, so a fault it raises
+            // surfaces on the next poll. Check it here anyway: reporting success
+            // for a frame submitted to a dead device would hide the loss.
+            if let Some(fault) = self.context.as_ref().and_then(GpuContext::fault) {
+                return Err(MpmRuntimeError::DeviceFault { fault });
+            }
         }
-        MpmAdvanceReport {
+        Ok(MpmAdvanceReport {
             steps,
             backend: self.backend,
             capped: requested_steps > steps,
+        })
+    }
+
+    /// Advances at most the configured number of fixed steps.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the latched [`GpuFault`]'s [`Display`](core::fmt::Display) if
+    /// [`MpmRuntime::try_advance`] fails. The signature stays infallible because
+    /// the step loop cannot act on a dead device mid-catch-up; a caller that can
+    /// calls `try_advance` instead.
+    pub fn advance(&mut self, requested_steps: usize) -> MpmAdvanceReport {
+        match self.try_advance(requested_steps) {
+            Ok(report) => report,
+            Err(fault) => panic!("{fault}"),
         }
     }
 
     /// Synchronizes the current backend state into a portable particle state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MpmRuntimeError::DeviceFault`] if the GPU context has latched a
+    /// fault: the mapped bytes are unknown, so no snapshot is invented.
+    ///
+    /// Note that a device that fails *while* the resident snapshot is mapping is
+    /// reported by the MPM kernel's own readback, which is outside this module;
+    /// this check covers an already-latched fault, which is what a caller polling
+    /// the runtime observes.
     pub fn snapshot(&mut self) -> Result<StepParticles, MpmRuntimeError> {
+        if let Some(fault) = self.context.as_ref().and_then(GpuContext::fault) {
+            return Err(MpmRuntimeError::DeviceFault { fault });
+        }
         let snapshot = match self.backend {
             MpmBackend::Cpu => cpu_snapshot(&self.cpu.particles),
             MpmBackend::Gpu => {
