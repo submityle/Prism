@@ -271,16 +271,21 @@ fn fixed_limit_boxes_project_only_the_excess() {
     }
     near_vec(world.bodies.position(b).unwrap(), before, 1.0e-4);
 
-    // Teleported outside: the snap may move the body, but the settled state is
-    // always inside the box and finite.
+    // Teleported outside: the snap lands on the boundary instead of being
+    // reported as motion, so the body does not cross to the opposite bound.
     let (mut world, _, b) = limited(Vec3::new(0.0, 0.6, 0.0), Vec3::ZERO);
     for _ in 0..240 {
         solver.step(&mut world, DT, SUBSTEPS);
     }
     let position = world.bodies.position(b).unwrap();
     assert!(position.is_finite());
-    assert!(position.y.abs() <= 0.2 + 1.0e-2, "settled outside: {position:?}");
+    near(position.y, 0.2, 2.0e-2);
     assert!(position.x.abs() <= 1.0e-3 && position.z.abs() <= 1.0e-3);
+    assert!(
+        world.bodies.linear_velocity(b).unwrap().length() < 1.0e-2,
+        "the snap was reported as motion: {:?}",
+        world.bodies.linear_velocity(b).unwrap()
+    );
 }
 
 fn capped_angular_drive(target: Vec3, stiffness: f32, damping: f32, cap: Vec3) -> BoundedPd {
@@ -490,3 +495,4 @@ fn a_scalar_law_on_a_spherical_joint_reports_an_unsupported_family() {
         JointKind::Spherical(_)
     ));
 }
+

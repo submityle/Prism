@@ -76,6 +76,7 @@ pub fn begin_revolute_substep(view: &BodySolverView<'_>, joints: &mut JointStora
     for joint in joints.live_joints_mut() {
         observe_revolute(view, joint);
         joint.revolute_state.clear_substep();
+        joint.limit_kick.clear();
         if let JointKind::Revolute(params) = joint.kind {
             if let Some(Motor {
                 target: MotorTarget::Velocity(rate),
@@ -753,7 +754,7 @@ fn solve_prismatic(
 /// previous component may have moved or rotated both bodies.
 fn solve_fixed_limits(
     view: &mut BodySolverView<'_>,
-    joint: &Joint,
+    joint: &mut Joint,
     slot_a: usize,
     slot_b: usize,
     h: f32,
@@ -762,6 +763,7 @@ fn solve_fixed_limits(
     let JointLimit::Fixed(limits) = joint.limits else {
         return;
     };
+    let before = [pose_snapshot(view, slot_a), pose_snapshot(view, slot_b)];
     for axis in 0..3 {
         let (r_a, world_a) = world_anchor(view, slot_a, joint.anchor_a.local_point);
         let (r_b, world_b) = world_anchor(view, slot_b, joint.anchor_b.local_point);
@@ -805,6 +807,7 @@ fn solve_fixed_limits(
             projection,
         );
     }
+    record_limit_kick(view, joint, [slot_a, slot_b], before, h);
 }
 
 /// Applies the enabled spherical limits as position-level constraints.
@@ -816,12 +819,13 @@ fn solve_fixed_limits(
 /// untouched, so a joint at rest cannot drift.
 fn solve_spherical_limits(
     view: &mut BodySolverView<'_>,
-    joint: &Joint,
+    joint: &mut Joint,
     slot_a: usize,
     slot_b: usize,
     h: f32,
     projection: &mut ProjectionAccum,
 ) {
+    let before = [pose_snapshot(view, slot_a), pose_snapshot(view, slot_b)];
     match joint.limits {
         JointLimit::Spherical(SphericalLimit::ConeTwist(limits)) => {
             let Some(constraint) = limits.swing_twist() else {
@@ -883,6 +887,41 @@ fn solve_spherical_limits(
         }
         JointLimit::None | JointLimit::Fixed(_) => {}
     }
+    record_limit_kick(view, joint, [slot_a, slot_b], before, h);
+}
+
+/// Position and orientation of one endpoint, for kick accounting.
+type EndpointPose = (Vec3, Quat);
+
+fn pose_snapshot(view: &BodySolverView<'_>, slot: usize) -> EndpointPose {
+    (view.positions[slot], view.orientations[slot])
+}
+
+/// Records the velocity the limit projection just injected into both endpoints.
+///
+/// The limit solvers run inside the iteration loop, so a substep may project the
+/// same joint several times; the contributions accumulate into one total that
+/// matches the net pose change recovery will read.
+fn record_limit_kick(
+    view: &BodySolverView<'_>,
+    joint: &mut Joint,
+    slots: [usize; 2],
+    before: [EndpointPose; 2],
+    h: f32,
+) {
+    if !h.is_finite() || h <= 0.0 {
+        return;
+    }
+    for side in 0..2 {
+        let slot = slots[side];
+        let linear = (view.positions[slot] - before[side].0) / h;
+        let angular = rotation_vector(view.orientations[slot] * before[side].1.inverse()) / h;
+        if !linear.is_finite() || !angular.is_finite() {
+            continue;
+        }
+        joint.limit_kick.linear[side] += linear;
+        joint.limit_kick.angular[side] += angular;
+    }
 }
 
 /// Unit vector of chart axis `axis` (0 = x, 1 = y, 2 = z).
@@ -908,12 +947,21 @@ fn component(value: Vec3, axis: usize) -> f32 {
 /// Hard limits are pose projections, and velocity recovery derives velocity
 /// from the net pose change. Without this pass the correction is reported back
 /// as motion and a body clamped onto a limit is launched across the allowed set
-/// at `correction / h`. The clamp is one-sided and restitution-free: it only
-/// removes velocity that pushes further out from a limit the pose already
-/// touches, and it removes all of it, so the joint stops on the boundary
-/// instead of bouncing. Velocity toward the allowed interior, tangential
-/// motion, and every free direction are left bit-for-bit untouched, so a
-/// satisfied limit makes this pass a no-op.
+/// at `correction / h`. The pass therefore does two exact things:
+///
+/// 1. It subtracts the velocity the projection itself injected, which the limit
+///    solvers record in [`Joint::limit_kick`] as the pose change they caused.
+///    Removing exactly that keeps a joint that was snapped onto its limit at
+///    rest instead of letting the snap carry it back inside the allowed set.
+/// 2. It then removes any remaining outward component at a boundary the pose
+///    holds. That clamp is one-sided and restitution-free: it only removes
+///    velocity that pushes further out from a limit the pose already touches,
+///    and it removes all of it, so the joint stops on the boundary instead of
+///    bouncing.
+///
+/// Velocity toward the allowed interior, tangential motion, and every free
+/// direction are left bit-for-bit untouched, so a satisfied limit with no
+/// correction makes this pass a bit-exact no-op.
 ///
 /// Cone and twist clamp the same chart `SwingTwistJoint::measure` reports,
 /// built from the same anchor frames the position projection uses, so the
@@ -936,6 +984,23 @@ pub fn project_limit_velocities(view: &mut BodySolverView<'_>, joints: &mut Join
         if !valid_pair(view, slot_a, slot_b) {
             continue;
         }
+        // First undo the velocity the projection itself created: the same pose
+        // change that stops the joint on its limit must not be reported as
+        // motion. This is exact, additive-free removal and a no-op for any
+        // substep that projected nothing.
+        let kick = joint.limit_kick;
+        if !kick.is_zero() {
+            for (side, slot) in [slot_a, slot_b].into_iter().enumerate() {
+                if !view.is_awake_dynamic(slot) {
+                    continue;
+                }
+                let linear = view.linear_velocities[slot] - kick.linear[side];
+                let angular = view.angular_velocities[slot] - kick.angular[side];
+                view.linear_velocities[slot] = linear;
+                view.angular_velocities[slot] = angular;
+            }
+        }
+        joint.limit_kick.clear();
         match joint.limits {
             JointLimit::Fixed(limits) => {
                 let (r_a, world_a) = world_anchor(view, slot_a, joint.anchor_a.local_point);
@@ -972,8 +1037,11 @@ pub fn project_limit_velocities(view: &mut BodySolverView<'_>, joints: &mut Join
                 let frame_a = world_frame(view, slot_a, joint.anchor_a.local_frame);
                 let frame_b = world_frame(view, slot_b, joint.anchor_b.local_frame);
                 let measurement = constraint.measure(frame_a, frame_b);
-                if measurement.swing_violation <= SOLVE_EPS {
-                    // The swing angle grows along the correction axis.
+                // The swing angle grows along the correction axis, so an
+                // outward velocity there increases the violation. Only a swing
+                // that already touches the cone boundary is clamped: inside the
+                // cone, motion toward the boundary is allowed.
+                if measurement.swing_angle >= measurement.swing_limit - BOUNDARY_EPS {
                     remove_angular_chart_velocity(
                         view,
                         slot_a,
@@ -982,9 +1050,9 @@ pub fn project_limit_velocities(view: &mut BodySolverView<'_>, joints: &mut Join
                         1.0,
                     );
                 }
-                let outward = if measurement.twist_angle >= limits.twist_max() - SOLVE_EPS {
+                let outward = if measurement.twist_angle >= limits.twist_max() - BOUNDARY_EPS {
                     1.0
-                } else if measurement.twist_angle <= limits.twist_min() + SOLVE_EPS {
+                } else if measurement.twist_angle <= limits.twist_min() + BOUNDARY_EPS {
                     -1.0
                 } else {
                     0.0
@@ -1020,6 +1088,12 @@ pub fn project_limit_velocities(view: &mut BodySolverView<'_>, joints: &mut Join
         }
     }
 }
+
+/// Distance from a limit boundary that still counts as touching it, in radians
+/// or metres. A constraint that resolves a violation usually lands a hair
+/// inside its own boundary, so an exact comparison would miss the contact and
+/// let the next substep add more outward velocity.
+const BOUNDARY_EPS: f32 = 1.0e-4;
 
 /// Reports which side of an axis box the chart value touches, if any.
 ///

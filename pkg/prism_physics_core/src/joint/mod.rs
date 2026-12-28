@@ -95,6 +95,42 @@ impl Default for JointHandle {
     }
 }
 
+/// Velocity a hard-limit pose projection injected into each endpoint of a joint
+/// during the current substep.
+///
+/// Velocity recovery derives velocity from the net pose change, so a pose
+/// correction is indistinguishable from motion after the fact. The limit
+/// solvers record the pose change they caused here, and the velocity pass
+/// subtracts exactly that from the recovered velocity: a joint stops on its
+/// limit instead of being launched across the allowed set, and a joint that
+/// rests inside its limits records nothing, so the pass is a bit-exact no-op.
+///
+/// This is solver scratch. It is cleared at every substep boundary and after
+/// the velocity pass consumes it, so it is never authored and never persisted
+/// in a snapshot; a restored joint starts with an empty record.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct LimitKick {
+    /// Linear velocity injected into each endpoint, in world space.
+    pub(crate) linear: [glam::Vec3; 2],
+    /// Angular velocity injected into each endpoint, in world space.
+    pub(crate) angular: [glam::Vec3; 2],
+}
+
+impl LimitKick {
+    /// Whether the previous substep projected no limit at all.
+    #[must_use]
+    pub(crate) fn is_zero(self) -> bool {
+        self.linear.iter().chain(self.angular.iter()).all(|v| v.length_squared() == 0.0)
+    }
+
+    /// Forgets the record of the previous substep.
+    pub(crate) fn clear(&mut self) {
+        self.linear = [glam::Vec3::ZERO; 2];
+        self.angular = [glam::Vec3::ZERO; 2];
+    }
+}
+
 /// A live joint: two anchors, a constraint kind, and an enabled flag.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "serialize", derive(serde::Serialize, serde::Deserialize))]
@@ -141,6 +177,9 @@ pub struct Joint {
     /// Continuous hinge history, including while disabled or unrestricted.
     #[cfg_attr(feature = "serialize", serde(default))]
     pub(crate) revolute_state: RevoluteJointState,
+    /// Velocity the hard-limit projection injected during this substep.
+    #[cfg_attr(feature = "serialize", serde(skip))]
+    pub(crate) limit_kick: LimitKick,
 }
 
 impl Joint {
@@ -165,6 +204,7 @@ impl Joint {
             joint_damping_failure: None,
             gear_state: GearJointState::default(),
             revolute_state: RevoluteJointState::default(),
+            limit_kick: LimitKick::default(),
         }
     }
 
