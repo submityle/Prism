@@ -1,0 +1,159 @@
+//! Typed failures of the device-resident rigid stepper.
+//!
+//! Every failure mode of [`GpuResidentRigidWorld`](super::GpuResidentRigidWorld)
+//! is a variant here: nothing is signalled by a log line, a silently clamped
+//! count, or a `NaN` that propagates into the world. Construction failures are
+//! reported synchronously, and the two runtime failures — a capacity overflow
+//! and a contact pair the narrow phase cannot represent — are deliberately
+//! *latched*: the device records the condition while the frame is being
+//! recorded, the host observes it on a later non-blocking poll, and every later
+//! [`step`](super::GpuResidentRigidWorld::step) returns
+//! [`ResidentRigidError::WorldPoisoned`] until the caller rebuilds. That keeps
+//! the step path free of host synchronisation points without ever continuing
+//! from a frame whose contacts were truncated.
+
+use std::error::Error;
+use core::fmt;
+
+/// A failure of the device-resident rigid pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentRigidError {
+    /// The world was built with fewer than two bodies.
+    ///
+    /// The resident hierarchy needs at least two leaves; a one-body world has
+    /// no traversal and would never produce a contact.
+    TooFewBodies {
+        /// The body count supplied.
+        bodies: usize,
+    },
+    /// The world was built with more bodies than the `u32` index space allows.
+    TooManyBodies {
+        /// The body count supplied.
+        bodies: usize,
+    },
+    /// A configuration or body field was outside its supported domain.
+    InvalidInput {
+        /// Which input was rejected, as a short static description.
+        what: &'static str,
+        /// Why it was rejected.
+        reason: &'static str,
+    },
+    /// A body carried a shape the narrow phase has no exact manifold for.
+    ///
+    /// Supported shapes are spheres, boxes, and halfspaces; anything else
+    /// (capsules, convex hulls, triangle meshes) belongs to the host-side
+    /// narrow phase, which produces manifolds the resident path does not consume.
+    UnsupportedShape {
+        /// Human-readable name of the rejected shape.
+        shape: &'static str,
+    },
+    /// The scene contains a shape *pair* the resident narrow phase cannot solve.
+    ///
+    /// Currently every non-halfspace pair is rejected: the resident kernel
+    /// solves sphere/sphere, sphere/halfspace, and box/halfspace exactly, and a
+    /// box/sphere or box/box pair would need a feature-clipped manifold.
+    /// Rejecting the scene is the fail-closed alternative to inventing contacts.
+    UnsupportedPair {
+        /// Shape of the first body, as a short static name.
+        a: &'static str,
+        /// Shape of the second body, as a short static name.
+        b: &'static str,
+    },
+    /// The per-frame pair capacity was exceeded.
+    ///
+    /// The frame that overflowed is not continued: the device clamps its work
+    /// to capacity so the recorded passes stay in bounds, and the host latches
+    /// this error once it observes the counter.
+    PairCapacityExceeded {
+        /// The configured pair capacity.
+        capacity: u32,
+    },
+    /// The per-frame contact-point incidence capacity was exceeded.
+    ///
+    /// This indicates more contact points among the bodies than the buffer can
+    /// address; it is a modelling error (too many simultaneous contacts for the
+    /// configured capacity), not a numerical one.
+    IncidenceCapacityExceeded {
+        /// The configured incidence capacity.
+        capacity: u32,
+    },
+    /// The narrow phase met a pair it could not represent at runtime.
+    ///
+    /// Construction rejects unsupported *shape pairs*, so this can only fire if
+    /// a body's shape kind changed underneath the world, which the resident
+    /// path does not permit.
+    UnsupportedPairAtRuntime,
+    /// A previous frame latched a failure, and the world refuses to advance.
+    ///
+    /// The payload names the first latched condition. The caller must rebuild a
+    /// world (for example with a larger capacity) to continue.
+    WorldPoisoned {
+        /// The first failure the world latched.
+        first: LatchedFailure,
+    },
+}
+
+/// The condition that poisoned a resident world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatchedFailure {
+    /// The frame's candidate pair count exceeded the pair capacity.
+    PairCapacity,
+    /// The frame's contact point count exceeded the incidence capacity.
+    IncidenceCapacity,
+    /// The narrow phase met an unsupported shape pair.
+    UnsupportedPair,
+}
+
+impl LatchedFailure {
+    /// A short static description, used in error messages and assertions.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LatchedFailure::PairCapacity => "candidate pair capacity exceeded",
+            LatchedFailure::IncidenceCapacity => "contact incidence capacity exceeded",
+            LatchedFailure::UnsupportedPair => "unsupported contact shape pair",
+        }
+    }
+}
+
+impl fmt::Display for ResidentRigidError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResidentRigidError::TooFewBodies { bodies } => write!(
+                f,
+                "resident rigid world needs at least two bodies, got {bodies}"
+            ),
+            ResidentRigidError::TooManyBodies { bodies } => write!(
+                f,
+                "resident rigid world body count {bodies} exceeds the u32 index space"
+            ),
+            ResidentRigidError::InvalidInput { what, reason } => {
+                write!(f, "invalid {what}: {reason}")
+            }
+            ResidentRigidError::UnsupportedShape { shape } => {
+                write!(f, "unsupported body shape: {shape}")
+            }
+            ResidentRigidError::UnsupportedPair { a, b } => write!(
+                f,
+                "unsupported contact pair: {a} against {b} has no resident manifold kernel"
+            ),
+            ResidentRigidError::PairCapacityExceeded { capacity } => write!(
+                f,
+                "candidate pairs exceeded the resident capacity of {capacity}"
+            ),
+            ResidentRigidError::IncidenceCapacityExceeded { capacity } => {
+                write!(f, "contact incidence exceeded the resident capacity of {capacity}")
+            }
+            ResidentRigidError::UnsupportedPairAtRuntime => {
+                f.write_str("narrow phase met an unsupported contact shape pair")
+            }
+            ResidentRigidError::WorldPoisoned { first } => write!(
+                f,
+                "resident rigid world is poisoned after {} and refuses to step",
+                first.as_str()
+            ),
+        }
+    }
+}
+
+impl Error for ResidentRigidError {}

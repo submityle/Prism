@@ -1,0 +1,1936 @@
+//! The resident, device-stepped rigid world.
+//!
+//! Everything on the step path is scheduled by this module but *executed* — and,
+//! where it matters, *sized* — on the device: the broad-phase histogram scan
+//! decides where each owner leaf's pairs land, the pair count decides how many
+//! narrow-phase workgroups run, and the incidence histograms decide the order in
+//! which each body sums its contact impulses. The host writes no simulation state
+//! after construction and reads none during a step.
+//!
+//! # Buffer ownership
+//!
+//! | buffer | owner | notes |
+//! | --- | --- | --- |
+//! | bodies, wake flags, counters | this module | one upload at construction |
+//! | manifolds (parity pair), impulses | this module | warm start across frames |
+//! | aabb min/max, children, parents, node bounds, sorted indices | [`GpuResidentLbvh`] | built once, refit in place |
+//! | leaf/body histograms, incidence slab | this module | rewritten per frame |
+//! | dispatch arguments | this module | written by the device, read by indirect dispatches |
+//! | metrics staging (3 slots) | this module | asynchronous ring |
+//!
+//! The hierarchy is built once, host-side, from the initial boxes and then
+//! refined incrementally: `update_aabb` rewrites the primitive boxes in original
+//! order from the integrated poses, `clear_bounds` retires the interior nodes,
+//! and `build_bounds` climbs back to fill them. That is the refit path of
+//! [`GpuBvhRefit`](crate::bvh::GpuBvhRefit), re-recorded against this world's own
+//! bind groups so the boxes never leave the device.
+//!
+//! # Failure model
+//!
+//! Two things can go wrong at run time, and neither may produce a silently
+//! truncated solve. If the broad phase emits more pairs than the buffer holds, or
+//! the incidence slab overflows, or a pair has no exact analytic manifold, the
+//! kernel sets a bit in the counter block instead of writing out of bounds.
+//! [`GpuResidentRigidWorld::step`] drains that counter block asynchronously at the
+//! top of every frame; the first frame reporting a fault latches the world into a
+//! poisoned state ([`ResidentRigidError::WorldPoisoned`]) and every later step and
+//! readback refuses to run. Recovery means rebuilding with a larger capacity or a
+//! supported scene: the poisoned world's body state is not a valid simulation.
+
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat3, Quat, Vec3};
+use wgpu::{
+    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
+    BindGroupLayoutEntry, BindingType, Buffer, BufferDescriptor, BufferBindingType, BufferUsages,
+    CommandEncoder, CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
+    ComputePipelineDescriptor, Device, MapMode, PipelineCompilationOptions, PipelineLayoutDescriptor,
+    PipelineLayout, PollType, Queue, ShaderModule, ShaderModuleDescriptor, ShaderSource,
+    ShaderStages,
+};
+
+use crate::buffer;
+use crate::bvh::{Aabb, GpuLbvh, GpuResidentLbvh};
+use crate::context::GpuContext;
+use crate::xpbd::SoftParams;
+
+use super::error::{LatchedFailure, ResidentRigidError};
+use super::layout::{COUNTER_ARRAY_LEN, GpuBody, GpuParams};
+use super::scene::{ResidentBody, ResidentShape, ResidentWorldConfig};
+use super::validate_scene;
+
+/// Workgroup size of every resident kernel, matching `@workgroup_size(64)`.
+const WORKGROUP: u32 = 64;
+
+/// Largest workgroup count this device class accepts along one dimension; must
+/// match `MAX_GROUPS` in `resident_rigid_args.wgsl`.
+const MAX_GROUPS_PER_DIM: u32 = 65_535;
+
+/// Elements one scan workgroup covers, matching `BLOCK` in `scan.wgsl`.
+const SCAN_BLOCK: usize = 512;
+
+/// Bytes per resident body.
+const BODY_BYTES: u64 = size_of::<GpuBody>() as u64;
+
+/// Bytes per applied-impulse slot.
+const IMPULSE_BYTES: u64 = 48;
+
+/// Bytes per contact manifold.
+const MANIFOLD_BYTES: u64 = 304;
+
+/// Bytes of the device-written counter block.
+const COUNTER_BYTES: u64 = (COUNTER_ARRAY_LEN * 4) as u64;
+
+/// Bytes of one indirect dispatch-argument block.
+const ARGS_BYTES: u64 = 4 * 4;
+
+/// Number of metrics staging slots in the readback ring.
+///
+/// Three, so a readback can be in flight for two frames while the third is being
+/// filled; a slot that is still mapped is skipped rather than awaited, which
+/// keeps the ring from ever blocking the step path.
+const METRICS_SLOTS: usize = 3;
+
+/// Counter lane holding the number of candidate pairs emitted this frame.
+const COUNTER_PAIRS: usize = 0;
+
+/// Counter lane holding the overflow bit set.
+const COUNTER_OVERFLOW: usize = 1;
+
+/// Counter lane holding the unsupported-pair count.
+const COUNTER_UNSUPPORTED: usize = 2;
+
+/// Counter lane holding the number of contact points resolved this frame.
+const COUNTER_POINTS: usize = 3;
+
+/// Counter lane holding the number of warm-started contact points.
+const COUNTER_WARM_ADOPTED: usize = 4;
+
+/// Uniform parameters of one scan dispatch, mirroring `Params` in `scan.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct ScanParams {
+    /// Number of elements in the level this dispatch scans.
+    n: u32,
+    /// Padding to a 16-byte boundary.
+    pad0: u32,
+    /// Padding to a 16-byte boundary.
+    pad1: u32,
+    /// Padding to a 16-byte boundary.
+    pad2: u32,
+}
+
+/// Uniform parameters of the indirect-argument builder, mirroring `ArgsParams`
+/// in `resident_rigid_args.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct ArgsParams {
+    /// Workgroup size of the pass that consumes these arguments.
+    workgroup_size: u32,
+    /// Largest work-item count that pass's buffers can hold.
+    capacity: u32,
+    /// Lane of the counter block holding the requested work-item count.
+    count_offset: u32,
+    /// Padding to a 16-byte boundary.
+    pad: u32,
+}
+
+/// Uniform parameters of the bounds-clearing pass, mirroring the struct in
+/// `bvh_refit_clear.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct ClearParams {
+    /// Number of interior nodes to retire.
+    num_internal: u32,
+    /// Padding to a 16-byte boundary.
+    pad0: u32,
+    /// Padding to a 16-byte boundary.
+    pad1: u32,
+    /// Padding to a 16-byte boundary.
+    pad2: u32,
+}
+
+/// Uniform parameters of the bounds-building pass, mirroring `Params` in
+/// `bvh_bbox.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct BboxParams {
+    /// Number of leaf primitives taking part in the refit.
+    n: u32,
+    /// Number of interior nodes, i.e. the encoded leaf id offset.
+    num_internal: u32,
+    /// Padding to a 16-byte boundary.
+    pad0: u32,
+    /// Padding to a 16-byte boundary.
+    pad1: u32,
+}
+
+/// A host-side view of one body, as read back by
+/// [`GpuResidentRigidWorld::read_bodies`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentBodySnapshot {
+    /// World-space centre of mass.
+    pub position: Vec3,
+    /// World-space orientation.
+    pub orientation: Quat,
+    /// Linear velocity.
+    pub linear_velocity: Vec3,
+    /// Angular velocity, in world space.
+    pub angular_velocity: Vec3,
+    /// Whether the device considers the body asleep at this point.
+    pub asleep: bool,
+}
+
+/// One frame's device-measured work counters.
+///
+/// Produced by the asynchronous metrics ring, so the values describe an earlier
+/// frame; [`frame_index`](Self::frame_index) says which. Reading metrics never
+/// stalls the pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResidentMetrics {
+    /// Candidate pairs the broad phase emitted.
+    pub pairs: u32,
+    /// Contact points the narrow phase resolved.
+    pub points: u32,
+    /// Contact points that adopted last frame's accumulated impulse.
+    pub warm_started: u32,
+    /// Overflow bits observed this frame (bit 0 pairs, bit 1 incidence).
+    pub overflow: u32,
+    /// Pairs that had no supported analytic manifold.
+    pub unsupported: u32,
+    /// Index of the frame these counters describe.
+    pub frame_index: u64,
+}
+
+/// State of one metrics staging slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    /// Ready to receive another counter copy.
+    Idle,
+    /// A copy and its map request are in flight.
+    Mapping,
+}
+
+/// One slot of the asynchronous metrics ring.
+struct MetricsSlot {
+    /// Map-read staging buffer the counter block is copied into.
+    staging: Buffer,
+    /// Set by the map callback once the copy is visible to the host.
+    ready: Arc<AtomicBool>,
+    /// Whether this slot is free to be filled again.
+    state: SlotState,
+    /// Index of the frame whose counters this slot holds.
+    frame: u64,
+}
+
+/// The asynchronous metrics ring.
+struct MetricsRing {
+    /// The ring's slots, filled round-robin.
+    slots: [MetricsSlot; METRICS_SLOTS],
+    /// Index of the next slot to try.
+    next: usize,
+}
+
+/// A pre-built multi-level exclusive scan over one persistent buffer.
+///
+/// Built once at world construction: every level's values buffer, its uniform
+/// parameter block, and its bind group are allocated up front, so recording a
+/// scan is nothing but `set_bind_group` plus a dispatch, twice per level.
+struct ScanChain {
+    /// Element count per level, coarsest last.
+    lens: Vec<usize>,
+    /// The scanned values per level; `values[0]` is the caller's buffer.
+    values: Vec<Buffer>,
+    /// The per-level uniform parameter blocks, kept alive for submission.
+    params: Vec<Buffer>,
+    /// The per-level bind groups, one fewer than the number of levels.
+    binds: Vec<BindGroup>,
+}
+
+/// The scan module's level pyramid for `n` elements.
+///
+/// Mirrors [`crate::scan::gpu`]'s level layout: the input level, one level per
+/// `BLOCK`-fold until a level fits in a single block, and one extra level holding
+/// the grand total.
+fn scan_level_lens(n: usize) -> Vec<usize> {
+    let mut lens = vec![n.max(1)];
+    while let Some(&last) = lens.last() {
+        if last <= SCAN_BLOCK {
+            break;
+        }
+        lens.push(last.div_ceil(SCAN_BLOCK));
+    }
+    let last = lens.last().copied().unwrap_or(1);
+    lens.push(last.div_ceil(SCAN_BLOCK));
+    lens
+}
+
+impl ScanChain {
+    /// Builds the chain over `values0`, which must hold `n` elements.
+    fn new(device: &Device, label: &str, values0: Buffer, n: usize) -> ScanChain {
+        let lens = scan_level_lens(n);
+        let bind_layout = scan_layout(device, &format!("{label}-layout"));
+
+        let mut values = Vec::with_capacity(lens.len());
+        values.push(values0);
+        for (level, &len) in lens.iter().enumerate().skip(1) {
+            values.push(buffer::storage_rw_zeroed(
+                device,
+                &format!("{label}-level-{level}"),
+                (len * size_of::<u32>()) as u64,
+            ));
+        }
+
+        let mut params = Vec::with_capacity(lens.len());
+        for (level, &len) in lens.iter().enumerate() {
+            let n = u32::try_from(len).unwrap_or(u32::MAX);
+            params.push(buffer::uniform(
+                device,
+                &format!("{label}-params-{level}"),
+                &ScanParams {
+                    n,
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                },
+            ));
+        }
+
+        let mut binds = Vec::with_capacity(lens.len().saturating_sub(1));
+        for level in 0..lens.len().saturating_sub(1) {
+            binds.push(device.create_bind_group(&BindGroupDescriptor {
+                label: Some(&format!("{label}-bind-{level}")),
+                layout: &bind_layout,
+                entries: &[
+                    entry(0, &params[level]),
+                    entry(1, &values[level]),
+                    entry(2, &values[level + 1]),
+                ],
+            }));
+        }
+
+        ScanChain {
+            lens,
+            values,
+            params,
+            binds,
+        }
+    }
+}
+
+/// The bind-group layout shared by both scan entry points.
+fn scan_layout(device: &Device, label: &str) -> BindGroupLayout {
+    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            buffer_entry(0, BufferBindingType::Uniform),
+            buffer_entry(1, BufferBindingType::Storage { read_only: false }),
+            buffer_entry(2, BufferBindingType::Storage { read_only: false }),
+        ],
+    })
+}
+
+/// Builds a compute-visible buffer binding layout entry for `binding`.
+fn buffer_entry(binding: u32, ty: BufferBindingType) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+/// Builds a bind-group entry binding all of `buffer` to `binding`.
+fn entry(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
+    BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+/// Compiles one entry point of `module` against `layout`.
+fn compile(
+    device: &Device,
+    module: &ShaderModule,
+    layout: &PipelineLayout,
+    label: &str,
+    entry_point: &str,
+) -> ComputePipeline {
+    device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module,
+        entry_point: Some(entry_point),
+        compilation_options: PipelineCompilationOptions::default(),
+        cache: None,
+    })
+}
+
+/// The world's compiled pipelines.
+struct Pipelines {
+    /// Kept alive so the resident pipelines it produced stay valid.
+    #[expect(dead_code, reason = "kept alive so its pipelines stay valid")]
+    resident_module: ShaderModule,
+    /// Kept alive so the refit pipeline it produced stays valid.
+    #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
+    clear_module: ShaderModule,
+    /// Kept alive so the bounds pipeline it produced stays valid.
+    #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
+    bbox_module: ShaderModule,
+    /// Kept alive so the scan pipelines it produced stay valid.
+    #[expect(dead_code, reason = "kept alive so its pipelines stay valid")]
+    scan_module: ShaderModule,
+    /// Kept alive so the argument pipeline it produced stays valid.
+    #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
+    args_module: ShaderModule,
+
+    reset_scratch: ComputePipeline,
+    capture_frame_pose: ComputePipeline,
+    integrate_velocities: ComputePipeline,
+    integrate_positions: ComputePipeline,
+    update_aabb: ComputePipeline,
+    sleep_update: ComputePipeline,
+    broadphase_count: ComputePipeline,
+    broadphase_fill: ComputePipeline,
+    narrow_phase: ComputePipeline,
+    incidence_count: ComputePipeline,
+    incidence_fill: ComputePipeline,
+    incidence_sort: ComputePipeline,
+    wake_apply: ComputePipeline,
+    warm_transfer: ComputePipeline,
+    warm_start_impulse: ComputePipeline,
+    relinearise: ComputePipeline,
+    solve_impulse: ComputePipeline,
+    relax_impulse: ComputePipeline,
+    restitution_impulse: ComputePipeline,
+    gather_apply: ComputePipeline,
+
+    clear_bounds: ComputePipeline,
+    build_bounds: ComputePipeline,
+    scan_block: ComputePipeline,
+    add_offsets: ComputePipeline,
+    build_args: ComputePipeline,
+}
+
+/// A device-resident rigid-body world.
+///
+/// Construct with [`new`](Self::new), advance with [`step`](Self::step), inspect
+/// with [`read_bodies`](Self::read_bodies), and observe frame sizes with
+/// [`poll_metrics`](Self::poll_metrics). Nothing else is needed, and nothing else
+/// is allowed: the world owns its state and refuses host-side mutation.
+pub struct GpuResidentRigidWorld {
+    /// The context this world's buffers belong to; also the readback handle.
+    ctx: GpuContext,
+    /// The logical device, cloned for buffer creation.
+    device: Device,
+    /// The queue every frame is submitted to.
+    queue: Queue,
+    /// The configuration the world was built with.
+    config: ResidentWorldConfig,
+    /// Substeps per frame.
+    substeps: u32,
+    /// Velocity iterations per substep.
+    velocity_iterations: u32,
+    /// Relaxation iterations per substep.
+    relax_iterations: u32,
+
+    /// Number of simulated bodies.
+    body_count: u32,
+    /// Capacity of the per-body scratch arrays (body count plus one sentinel).
+    body_capacity: u32,
+    /// Capacity of the candidate-pair buffers.
+    pair_capacity: u32,
+    /// Capacity of the incidence slab.
+    incidence_capacity: u32,
+    /// Number of leaves in the hierarchy (equal to the body count).
+    leaf_count: u32,
+    /// Number of interior hierarchy nodes.
+    num_internal: u32,
+
+    /// The resident parameter block, written once.
+    params: Buffer,
+    /// The resident body array.
+    bodies: Buffer,
+    /// One wake-request flag per body.
+    wake_flags: Buffer,
+    /// The device-written counter block.
+    counters: Buffer,
+    /// Body index of each candidate pair's `a` side.
+    pairs_a: Buffer,
+    /// Body index of each candidate pair's `b` side.
+    pairs_b: Buffer,
+    /// This frame's manifolds.
+    manifold_a: Buffer,
+    /// The other half of the manifold parity pair.
+    manifold_b: Buffer,
+    /// Per-contact applied impulses, indexed `pair * 4 + point`.
+    impulses: Buffer,
+    /// Per-leaf candidate-pair histogram, scanned into slab offsets.
+    leaf_counts: Buffer,
+    /// Per-body incidence histogram, scanned into slab offsets.
+    body_counts: Buffer,
+    /// Per-body incidence write tails.
+    body_tails: Buffer,
+    /// The packed `(pair, point, side)` incidence slab.
+    incidence: Buffer,
+    /// The indirect dispatch-argument block.
+    args: Buffer,
+    /// Staging buffer for [`Self::read_bodies`].
+    body_staging: Buffer,
+
+    /// The hierarchy the refit maintains.
+    tree: GpuResidentLbvh,
+
+    /// The compiled pipelines.
+    pipelines: Pipelines,
+
+    /// Bind groups over the simulation state, one per manifold parity.
+    bg_sim: [BindGroup; 2],
+    /// Bind group over the hierarchy buffers.
+    bg_bvh: BindGroup,
+    /// Bind group over the histograms and incidence slab.
+    bg_scratch: BindGroup,
+    /// Bind group over the counter block and the argument block.
+    bg_args: BindGroup,
+    /// Bind group over the refit clear pass's parameters and node bounds.
+    bg_clear: BindGroup,
+    /// Bind group over the bounds pass's parameters and inputs.
+    bg_bbox: BindGroup,
+
+    /// The per-leaf pair histogram scan.
+    leaf_scan: ScanChain,
+    /// The per-body incidence histogram scan.
+    body_scan: ScanChain,
+
+    /// The asynchronous metrics ring.
+    metrics: MetricsRing,
+    /// The most recent metrics snapshot, if any has landed.
+    latest: Option<ResidentMetrics>,
+    /// Which manifold parity the next frame writes.
+    parity: usize,
+    /// Number of host synchronisation points performed so far.
+    host_syncs: u64,
+    /// Number of frames submitted so far.
+    steps: u64,
+    /// The first latched run-time fault, if any.
+    poisoned: Option<LatchedFailure>,
+}
+
+impl GpuResidentRigidWorld {
+    /// Builds a resident world over `bodies` on `ctx`'s device.
+    ///
+    /// This is the only call that touches the host/device boundary on behalf of
+    /// the simulation: it validates the scene, uploads each body once, and builds
+    /// the hierarchy. Every later frame is device-resident.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`ResidentRigidError`] for a rejected scene (too few
+    /// bodies, an unsupported shape pair, a configuration value outside its
+    /// domain) or an impossible capacity. Nothing is stepped or silently
+    /// approximated on the error path.
+    pub fn new(
+        ctx: &GpuContext,
+        bodies: &[ResidentBody],
+        config: ResidentWorldConfig,
+    ) -> Result<GpuResidentRigidWorld, ResidentRigidError> {
+        validate_scene(bodies, config)?;
+        let view = shapes_and_boxes(bodies)?;
+        let count = view.bodies.len();
+
+        let device = ctx.device().clone();
+        let queue = ctx.queue().clone();
+        let body_count = u32::try_from(count).map_err(|_| ResidentRigidError::TooManyBodies {
+            bodies: count,
+        })?;
+
+        // The per-body scratch arrays carry one extra lane. The incidence scan
+        // needs a zero sentinel past the last body to turn a histogram into slab
+        // offsets, and the only pass that clears those arrays is bounded by
+        // `counts.y`, so the sentinel has to live inside that bound.
+        let body_capacity = body_count + 1;
+
+        let pair_capacity = config.pair_capacity.unwrap_or_else(|| {
+            body_count
+                .saturating_mul(16)
+                .saturating_add(256)
+                .clamp(1024, 4_194_304)
+        });
+        if pair_capacity == 0 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "pair capacity",
+                reason: "must be at least one",
+            });
+        }
+        if pair_capacity > super::MAX_PAIR_CAPACITY {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "pair capacity",
+                reason: "exceeds the indirect dispatch limit of 65535 workgroups",
+            });
+        }
+        // Worst case an active pair contributes its four points to both bodies.
+        let Some(incidence_capacity) = pair_capacity.checked_mul(8) else {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "incidence capacity",
+                reason: "pair capacity is too large to size the incidence slab",
+            });
+        };
+
+        // Build the hierarchy once. It sorts the leaves internally, so all later
+        // per-body arrays stay in original (body) order.
+        let builder = GpuLbvh::new(ctx);
+        let tree = builder.build_resident(ctx, &view.boxes);
+        let inner = tree.buffers().ok_or(ResidentRigidError::TooFewBodies { bodies: count })?;
+        let leaf_count =
+            u32::try_from(tree.num_leaves()).map_err(|_| ResidentRigidError::TooManyBodies {
+                bodies: count,
+            })?;
+        let num_internal =
+            u32::try_from(tree.num_internal()).map_err(|_| ResidentRigidError::TooManyBodies {
+                bodies: count,
+            })?;
+        if leaf_count != body_count {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "hierarchy",
+                reason: "the resident build did not produce one leaf per body",
+            });
+        }
+
+        // ---- parameters ----------------------------------------------------
+        let substep = config.substep();
+        let soft = if config.contact_hertz > 0.0 {
+            SoftParams::from_hertz(config.contact_hertz, config.contact_damping_ratio, substep)
+        } else {
+            SoftParams::rigid(substep)
+        };
+        let params_value = GpuParams {
+            gravity: [
+                config.gravity.x,
+                config.gravity.y,
+                config.gravity.z,
+                config.time_step,
+            ],
+            damping: [
+                (1.0 - config.linear_damping * substep).max(0.0),
+                (1.0 - config.angular_damping * substep).max(0.0),
+                substep,
+                1.0 / substep,
+            ],
+            soft: [
+                soft.bias_rate,
+                soft.mass_scale,
+                soft.impulse_scale,
+                config.slop,
+            ],
+            counts: [body_count, body_capacity, pair_capacity, leaf_count],
+            tree: [
+                num_internal,
+                inner.root,
+                config.substeps,
+                config.relax_iterations,
+            ],
+            misc: [
+                config.restitution_threshold,
+                config.sleep_linear_velocity * config.sleep_linear_velocity,
+                config.sleep_angular_velocity * config.sleep_angular_velocity,
+                config.sleep_time,
+            ],
+            limits: [incidence_capacity, 0, 0, 0],
+        };
+
+        // ---- buffers -------------------------------------------------------
+        let params = buffer::uniform(&device, "resident-rigid-params", &params_value);
+        let bodies_buf = buffer::storage_rw_init(&device, "resident-rigid-bodies", &view.bodies);
+        let wake_flags = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-wake",
+            u64::from(body_capacity) * 4,
+        );
+        let counters = buffer::storage_rw_zeroed(&device, "resident-rigid-counters", COUNTER_BYTES);
+        let pairs_a = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-pairs-a",
+            u64::from(pair_capacity) * 4,
+        );
+        let pairs_b = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-pairs-b",
+            u64::from(pair_capacity) * 4,
+        );
+        let manifold_bytes = u64::from(pair_capacity) * MANIFOLD_BYTES;
+        let manifold_a =
+            buffer::storage_rw_zeroed(&device, "resident-rigid-manifolds-a", manifold_bytes);
+        let manifold_b =
+            buffer::storage_rw_zeroed(&device, "resident-rigid-manifolds-b", manifold_bytes);
+        let impulses = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-impulses",
+            u64::from(pair_capacity) * 4 * IMPULSE_BYTES,
+        );
+        let leaf_counts = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-leaf-counts",
+            u64::from(leaf_count) * 4,
+        );
+        let body_counts = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-body-counts",
+            u64::from(body_capacity) * 4,
+        );
+        let body_tails = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-body-tails",
+            u64::from(body_capacity) * 4,
+        );
+        let incidence = buffer::storage_rw_zeroed(
+            &device,
+            "resident-rigid-incidence",
+            u64::from(incidence_capacity) * 4,
+        );
+        let args = device.create_buffer(&BufferDescriptor {
+            label: Some("resident-rigid-args"),
+            size: ARGS_BYTES,
+            usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let body_staging = buffer::staging(
+            &device,
+            "resident-rigid-body-staging",
+            u64::from(body_count) * BODY_BYTES,
+        );
+
+        // ---- layouts -------------------------------------------------------
+        let sim_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("resident-rigid-sim-layout"),
+            entries: &[
+                buffer_entry(0, BufferBindingType::Uniform),
+                buffer_entry(1, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(2, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(3, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(4, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(5, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(6, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(7, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(8, BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let bvh_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("resident-rigid-bvh-layout"),
+            entries: &[
+                buffer_entry(0, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(1, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(2, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(3, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(4, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(5, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(6, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(7, BufferBindingType::Storage { read_only: true }),
+            ],
+        });
+        let scratch_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("resident-rigid-scratch-layout"),
+            entries: &[
+                buffer_entry(0, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(1, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(2, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(3, BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let args_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("resident-rigid-args-layout"),
+            entries: &[
+                buffer_entry(0, BufferBindingType::Uniform),
+                buffer_entry(1, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(2, BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let clear_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("resident-rigid-clear-layout"),
+            entries: &[
+                buffer_entry(0, BufferBindingType::Uniform),
+                buffer_entry(1, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(2, BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let bbox_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("resident-rigid-bbox-layout"),
+            entries: &[
+                buffer_entry(0, BufferBindingType::Uniform),
+                buffer_entry(1, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(2, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(3, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(4, BufferBindingType::Storage { read_only: true }),
+                buffer_entry(5, BufferBindingType::Storage { read_only: false }),
+                buffer_entry(6, BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let scan_bind_layout = scan_layout(&device, "resident-rigid-scan-layout");
+
+        // ---- pipeline layouts ---------------------------------------------
+        let sim_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("resident-rigid-sim-pipeline-layout"),
+            bind_group_layouts: &[Some(&sim_layout), Some(&bvh_layout), Some(&scratch_layout)],
+            immediate_size: 0,
+        });
+        let clear_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("resident-rigid-clear-pipeline-layout"),
+            bind_group_layouts: &[Some(&clear_layout)],
+            immediate_size: 0,
+        });
+        let bbox_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("resident-rigid-bbox-pipeline-layout"),
+            bind_group_layouts: &[Some(&bbox_layout)],
+            immediate_size: 0,
+        });
+        let scan_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("resident-rigid-scan-pipeline-layout"),
+            bind_group_layouts: &[Some(&scan_bind_layout)],
+            immediate_size: 0,
+        });
+        let args_pl_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("resident-rigid-args-pipeline-layout"),
+            bind_group_layouts: &[Some(&args_layout)],
+            immediate_size: 0,
+        });
+
+        // ---- shader modules ------------------------------------------------
+        let resident_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid"),
+            source: ShaderSource::Wgsl(include_str!("../../shaders/resident_rigid_step.wgsl").into()),
+        });
+        let clear_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid_clear"),
+            source: ShaderSource::Wgsl(include_str!("../../shaders/bvh_refit_clear.wgsl").into()),
+        });
+        let bbox_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid_bbox"),
+            source: ShaderSource::Wgsl(include_str!("../../shaders/bvh_bbox.wgsl").into()),
+        });
+        let scan_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid_scan"),
+            source: ShaderSource::Wgsl(include_str!("../../shaders/scan.wgsl").into()),
+        });
+        let args_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("prism_resident_rigid_args"),
+            source: ShaderSource::Wgsl(
+                include_str!("../../shaders/resident_rigid_args.wgsl").into(),
+            ),
+        });
+
+        // ---- pipelines -----------------------------------------------------
+        let pipelines = Pipelines {
+            reset_scratch: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-reset-scratch",
+                "reset_scratch",
+            ),
+            capture_frame_pose: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-capture-pose",
+                "capture_frame_pose",
+            ),
+            integrate_velocities: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-integrate-velocities",
+                "integrate_velocities",
+            ),
+            integrate_positions: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-integrate-positions",
+                "integrate_positions",
+            ),
+            update_aabb: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-update-aabb",
+                "update_aabb",
+            ),
+            sleep_update: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-sleep-update",
+                "sleep_update",
+            ),
+            broadphase_count: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-broadphase-count",
+                "broadphase_count",
+            ),
+            broadphase_fill: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-broadphase-fill",
+                "broadphase_fill",
+            ),
+            narrow_phase: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-narrow-phase",
+                "narrow_phase",
+            ),
+            incidence_count: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-incidence-count",
+                "incidence_count",
+            ),
+            incidence_fill: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-incidence-fill",
+                "incidence_fill",
+            ),
+            incidence_sort: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-incidence-sort",
+                "incidence_sort",
+            ),
+            wake_apply: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-wake-apply",
+                "wake_apply",
+            ),
+            warm_transfer: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-warm-transfer",
+                "warm_transfer",
+            ),
+            warm_start_impulse: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-warm-start",
+                "warm_start_impulse",
+            ),
+            relinearise: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-relinearise",
+                "relinearise",
+            ),
+            solve_impulse: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-solve-impulse",
+                "solve_impulse",
+            ),
+            relax_impulse: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-relax-impulse",
+                "relax_impulse",
+            ),
+            restitution_impulse: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-restitution-impulse",
+                "restitution_impulse",
+            ),
+            gather_apply: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-gather-apply",
+                "gather_apply",
+            ),
+            clear_bounds: compile(
+                &device,
+                &clear_module,
+                &clear_pl_layout,
+                "resident-clear-bounds",
+                "clear_bounds",
+            ),
+            build_bounds: compile(
+                &device,
+                &bbox_module,
+                &bbox_pl_layout,
+                "resident-build-bounds",
+                "build_bounds",
+            ),
+            scan_block: compile(
+                &device,
+                &scan_module,
+                &scan_pl_layout,
+                "resident-scan-block",
+                "scan_block",
+            ),
+            add_offsets: compile(
+                &device,
+                &scan_module,
+                &scan_pl_layout,
+                "resident-scan-add-offsets",
+                "add_offsets",
+            ),
+            build_args: compile(
+                &device,
+                &args_module,
+                &args_pl_layout,
+                "resident-build-args",
+                "build_args",
+            ),
+            resident_module,
+            clear_module,
+            bbox_module,
+            scan_module,
+            args_module,
+        };
+
+        // ---- bind groups ---------------------------------------------------
+        let bg_sim = [
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("resident-rigid-sim-bind-0"),
+                layout: &sim_layout,
+                entries: &[
+                    entry(0, &params),
+                    entry(1, &bodies_buf),
+                    entry(2, &wake_flags),
+                    entry(3, &counters),
+                    entry(4, &pairs_a),
+                    entry(5, &pairs_b),
+                    entry(6, &manifold_a),
+                    entry(7, &manifold_b),
+                    entry(8, &impulses),
+                ],
+            }),
+            device.create_bind_group(&BindGroupDescriptor {
+                label: Some("resident-rigid-sim-bind-1"),
+                layout: &sim_layout,
+                entries: &[
+                    entry(0, &params),
+                    entry(1, &bodies_buf),
+                    entry(2, &wake_flags),
+                    entry(3, &counters),
+                    entry(4, &pairs_a),
+                    entry(5, &pairs_b),
+                    entry(6, &manifold_b),
+                    entry(7, &manifold_a),
+                    entry(8, &impulses),
+                ],
+            }),
+        ];
+        let bg_bvh = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-bvh-bind"),
+            layout: &bvh_layout,
+            entries: &[
+                entry(0, &inner.aabb_min),
+                entry(1, &inner.aabb_max),
+                entry(2, &inner.left),
+                entry(3, &inner.right),
+                entry(4, &inner.parent),
+                entry(5, &inner.node_min),
+                entry(6, &inner.node_max),
+                entry(7, inner.sorted.values()),
+            ],
+        });
+        let bg_scratch = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-scratch-bind"),
+            layout: &scratch_layout,
+            entries: &[
+                entry(0, &leaf_counts),
+                entry(1, &body_counts),
+                entry(2, &body_tails),
+                entry(3, &incidence),
+            ],
+        });
+
+        let clear_params = buffer::uniform(
+            &device,
+            "resident-rigid-clear-params",
+            &ClearParams {
+                num_internal,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            },
+        );
+        let bbox_params = buffer::uniform(
+            &device,
+            "resident-rigid-bbox-params",
+            &BboxParams {
+                n: leaf_count,
+                num_internal,
+                pad0: 0,
+                pad1: 0,
+            },
+        );
+        let args_params = buffer::uniform(
+            &device,
+            "resident-rigid-args-params",
+            &ArgsParams {
+                workgroup_size: WORKGROUP,
+                capacity: pair_capacity,
+                count_offset: COUNTER_PAIRS as u32,
+                pad: 0,
+            },
+        );
+
+        let bg_clear = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-clear-bind"),
+            layout: &clear_layout,
+            entries: &[
+                entry(0, &clear_params),
+                entry(1, &inner.node_min),
+                entry(2, &inner.node_max),
+            ],
+        });
+        let bg_bbox = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-bbox-bind"),
+            layout: &bbox_layout,
+            entries: &[
+                entry(0, &bbox_params),
+                entry(1, &inner.parent),
+                entry(2, inner.sorted.values()),
+                entry(3, &inner.aabb_min),
+                entry(4, &inner.aabb_max),
+                entry(5, &inner.node_min),
+                entry(6, &inner.node_max),
+            ],
+        });
+        let bg_args = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-args-bind"),
+            layout: &args_layout,
+            entries: &[entry(0, &args_params), entry(1, &counters), entry(2, &args)],
+        });
+
+        // ---- scans ---------------------------------------------------------
+        let leaf_scan = ScanChain::new(
+            &device,
+            "resident-rigid-leaf-scan",
+            leaf_counts.clone(),
+            leaf_count as usize,
+        );
+        let body_scan = ScanChain::new(
+            &device,
+            "resident-rigid-body-scan",
+            body_counts.clone(),
+            body_capacity as usize,
+        );
+
+        // ---- metrics ring --------------------------------------------------
+        let slots = std::array::from_fn(|index| MetricsSlot {
+            staging: buffer::staging(
+                &device,
+                &format!("resident-rigid-metrics-{index}"),
+                COUNTER_BYTES,
+            ),
+            ready: Arc::new(AtomicBool::new(false)),
+            state: SlotState::Idle,
+            frame: 0,
+        });
+
+        Ok(GpuResidentRigidWorld {
+            ctx: ctx.clone(),
+            device,
+            queue,
+            config,
+            substeps: config.substeps,
+            velocity_iterations: config.velocity_iterations,
+            relax_iterations: config.relax_iterations,
+            body_count,
+            body_capacity,
+            pair_capacity,
+            incidence_capacity,
+            leaf_count,
+            num_internal,
+            params,
+            bodies: bodies_buf,
+            wake_flags,
+            counters,
+            pairs_a,
+            pairs_b,
+            manifold_a,
+            manifold_b,
+            impulses,
+            leaf_counts,
+            body_counts,
+            body_tails,
+            incidence,
+            args,
+            body_staging,
+            tree,
+            pipelines,
+            bg_sim,
+            bg_bvh,
+            bg_scratch,
+            bg_args,
+            bg_clear,
+            bg_bbox,
+            leaf_scan,
+            body_scan,
+            metrics: MetricsRing { slots, next: 0 },
+            latest: None,
+            parity: 0,
+            host_syncs: 0,
+            steps: 0,
+            poisoned: None,
+        })
+    }
+
+    /// The configuration this world was built with.
+    #[must_use]
+    pub fn config(&self) -> ResidentWorldConfig {
+        self.config
+    }
+
+    /// The number of bodies in the world.
+    #[must_use]
+    pub fn body_count(&self) -> u32 {
+        self.body_count
+    }
+
+    /// The number of candidate-pair slots this world allocated.
+    #[must_use]
+    pub fn pair_capacity(&self) -> u32 {
+        self.pair_capacity
+    }
+
+    /// The number of incidence slots this world allocated.
+    #[must_use]
+    pub fn incidence_capacity(&self) -> u32 {
+        self.incidence_capacity
+    }
+
+    /// The number of frames submitted so far.
+    #[must_use]
+    pub fn step_count(&self) -> u64 {
+        self.steps
+    }
+
+    /// How many host synchronisation points this world has performed.
+    ///
+    /// The step path never increments this: only [`Self::read_bodies`] and the
+    /// metrics drain do, and the latter only maps a buffer that is already
+    /// available. A test asserting this counter is unchanged across a long run is
+    /// asserting that a frame never waited on the device.
+    #[must_use]
+    pub fn host_sync_count(&self) -> u64 {
+        self.host_syncs
+    }
+
+    /// Total device storage this world has allocated, in bytes.
+    ///
+    /// Every buffer the world owns is included — the resident state, the
+    /// histograms, the hierarchy the refit maintains, the scan pyramids, and the
+    /// metrics ring — so an allocation regression is visible without a profiler.
+    /// The value is constant for the world's lifetime: no pass on the step path
+    /// allocates.
+    #[must_use]
+    pub fn device_bytes(&self) -> u64 {
+        let world = [
+            &self.params,
+            &self.bodies,
+            &self.wake_flags,
+            &self.counters,
+            &self.pairs_a,
+            &self.pairs_b,
+            &self.manifold_a,
+            &self.manifold_b,
+            &self.impulses,
+            &self.leaf_counts,
+            &self.body_counts,
+            &self.body_tails,
+            &self.incidence,
+            &self.args,
+            &self.body_staging,
+        ]
+        .into_iter()
+        .map(Buffer::size)
+        .sum::<u64>();
+
+        let scans = [&self.leaf_scan, &self.body_scan]
+            .into_iter()
+            .map(|chain| {
+                chain.values.iter().map(Buffer::size).sum::<u64>()
+                    + chain.params.iter().map(Buffer::size).sum::<u64>()
+            })
+            .sum::<u64>();
+
+        let tree = self.tree.buffers().map_or(0, |inner| {
+            [
+                &inner.aabb_min,
+                &inner.aabb_max,
+                inner.sorted.keys(),
+                inner.sorted.values(),
+                &inner.left,
+                &inner.right,
+                &inner.parent,
+                &inner.node_min,
+                &inner.node_max,
+            ]
+            .into_iter()
+            .map(Buffer::size)
+            .sum::<u64>()
+        });
+
+        let metrics = self
+            .metrics
+            .slots
+            .iter()
+            .map(|slot| slot.staging.size())
+            .sum::<u64>();
+
+        world + scans + tree + metrics
+    }
+
+    /// The most recent metrics snapshot that has landed, if any.
+    #[must_use]
+    pub fn latest_metrics(&self) -> Option<ResidentMetrics> {
+        self.latest
+    }
+
+    /// Drains the metrics ring without blocking and returns the newest snapshot
+    /// it observed, if any.
+    ///
+    /// Slots whose counter copy is still in flight are skipped; this never
+    /// waits for the device. A fault reported by the drained counters latches the
+    /// world immediately, so the next [`Self::step`] fails.
+    pub fn poll_metrics(&mut self) -> Option<ResidentMetrics> {
+        // `Poll` checks for completed work without waiting for new work.
+        let _ = self.ctx.device().poll(PollType::Poll);
+
+        let mut seen: [Option<ResidentMetrics>; METRICS_SLOTS] = [None; METRICS_SLOTS];
+        for (index, slot) in self.metrics.slots.iter_mut().enumerate() {
+            if slot.state != SlotState::Mapping || !slot.ready.load(Ordering::Acquire) {
+                continue;
+            }
+            let Ok(view) = slot.staging.slice(..).get_mapped_range() else {
+                continue;
+            };
+            let mut lanes = [0u32; COUNTER_ARRAY_LEN];
+            for (lane, bytes) in lanes.iter_mut().zip(view.chunks_exact(4)) {
+                *lane = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+            drop(view);
+            slot.staging.unmap();
+            slot.state = SlotState::Idle;
+            seen[index] = Some(ResidentMetrics {
+                pairs: lanes[COUNTER_PAIRS],
+                points: lanes[COUNTER_POINTS],
+                warm_started: lanes[COUNTER_WARM_ADOPTED],
+                overflow: lanes[COUNTER_OVERFLOW],
+                unsupported: lanes[COUNTER_UNSUPPORTED],
+                frame_index: slot.frame,
+            });
+        }
+
+        let mut newest = None;
+        for metrics in seen.into_iter().flatten() {
+            self.latch(metrics);
+            self.latest = Some(metrics);
+            newest = Some(metrics);
+        }
+        newest
+    }
+
+    /// Advances the world one frame.
+    ///
+    /// Records the whole frame — broad phase, narrow phase, incidence,
+    /// substepped solve, integration, and the hierarchy refit — into a single
+    /// command buffer, submits it, and returns. No host-visible value is read, so
+    /// this function cannot block on the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentRigidError::WorldPoisoned`] if an earlier frame
+    /// overflowed a capacity or hit an unsupported pair, or if this frame's
+    /// asynchronously drained counters report one.
+    pub fn step(&mut self) -> Result<(), ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+        self.poll_metrics();
+        self.refuse_if_poisoned()?;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("resident-rigid-frame"),
+            });
+
+        let parity = self.parity;
+        let body_count = self.body_count;
+        let leaf_count = self.leaf_count;
+
+        // Frame prologue: clear the histograms and counters, snapshot the
+        // frame-start pose the substep linearisation measures against.
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.reset_scratch,
+            "reset-scratch",
+            self.body_capacity.max(leaf_count),
+            parity,
+        );
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.capture_frame_pose,
+            "capture-frame-pose",
+            body_count,
+            parity,
+        );
+
+        // Broad phase: per-owner-leaf counts, their exclusive scan, then the
+        // emission into the scanned slabs.
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.broadphase_count,
+            "broadphase-count",
+            leaf_count,
+            parity,
+        );
+        self.record_scan(&mut encoder, &self.leaf_scan);
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.broadphase_fill,
+            "broadphase-fill",
+            leaf_count,
+            parity,
+        );
+
+        // The pair count is now on the device; turn it into an indirect block so
+        // every later pair-shaped dispatch sizes itself.
+        self.dispatch_single(
+            &mut encoder,
+            &self.pipelines.build_args,
+            "build-args",
+            &self.bg_args,
+            1,
+        );
+
+        // Narrow phase and warm start.
+        self.dispatch_indirect(
+            &mut encoder,
+            &self.pipelines.narrow_phase,
+            "narrow-phase",
+            parity,
+        );
+        self.dispatch_indirect(
+            &mut encoder,
+            &self.pipelines.warm_transfer,
+            "warm-transfer",
+            parity,
+        );
+
+        // Incidence: how many contact points touch each body, their exclusive
+        // scan, the packed fill, then the per-body sort that makes the gather
+        // order deterministic.
+        self.dispatch_indirect(
+            &mut encoder,
+            &self.pipelines.incidence_count,
+            "incidence-count",
+            parity,
+        );
+        self.record_scan(&mut encoder, &self.body_scan);
+        self.dispatch_indirect(
+            &mut encoder,
+            &self.pipelines.incidence_fill,
+            "incidence-fill",
+            parity,
+        );
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.incidence_sort,
+            "incidence-sort",
+            body_count,
+            parity,
+        );
+
+        // A contact with an awake body wakes its sleeping partner now, before
+        // the solver asks whether that partner is movable: waking inside the
+        // solve would leave a one-frame window in which a sleeping body is
+        // penetrated and does not respond.
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.wake_apply,
+            "wake-apply",
+            body_count,
+            parity,
+        );
+
+        // Substepped solve. Each substep integrates velocities, re-applies the
+        // warm start, re-linearises the contacts against the current pose, runs
+        // the bias-bearing velocity iterations, integrates positions, then runs
+        // the bias-free relaxation iterations.
+        for _ in 0..self.substeps {
+            self.dispatch(
+                &mut encoder,
+                &self.pipelines.integrate_velocities,
+                "integrate-velocities",
+                body_count,
+                parity,
+            );
+            self.dispatch_indirect(
+                &mut encoder,
+                &self.pipelines.warm_start_impulse,
+                "warm-start-impulse",
+                parity,
+            );
+            self.dispatch(
+                &mut encoder,
+                &self.pipelines.gather_apply,
+                "gather-warm-start",
+                body_count,
+                parity,
+            );
+            self.dispatch_indirect(
+                &mut encoder,
+                &self.pipelines.relinearise,
+                "relinearise",
+                parity,
+            );
+            for _ in 0..self.velocity_iterations {
+                self.dispatch_indirect(
+                    &mut encoder,
+                    &self.pipelines.solve_impulse,
+                    "solve-impulse",
+                    parity,
+                );
+                self.dispatch(
+                    &mut encoder,
+                    &self.pipelines.gather_apply,
+                    "gather-solve",
+                    body_count,
+                    parity,
+                );
+            }
+            self.dispatch(
+                &mut encoder,
+                &self.pipelines.integrate_positions,
+                "integrate-positions",
+                body_count,
+                parity,
+            );
+            for _ in 0..self.relax_iterations {
+                self.dispatch_indirect(
+                    &mut encoder,
+                    &self.pipelines.relax_impulse,
+                    "relax-impulse",
+                    parity,
+                );
+                self.dispatch(
+                    &mut encoder,
+                    &self.pipelines.gather_apply,
+                    "gather-relax",
+                    body_count,
+                    parity,
+                );
+            }
+        }
+
+        // Restitution is a per-frame decision against the pre-solve approach
+        // speed, so it runs once after every substep rather than inside them.
+        self.dispatch_indirect(
+            &mut encoder,
+            &self.pipelines.restitution_impulse,
+            "restitution-impulse",
+            parity,
+        );
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.gather_apply,
+            "gather-restitution",
+            body_count,
+            parity,
+        );
+
+        // Frame epilogue: primitive boxes, quiet timers, then the incremental
+        // hierarchy refit the next frame's broad phase traverses.
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.update_aabb,
+            "update-aabb",
+            body_count,
+            parity,
+        );
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.sleep_update,
+            "sleep-update",
+            body_count,
+            parity,
+        );
+        self.dispatch_single(
+            &mut encoder,
+            &self.pipelines.clear_bounds,
+            "clear-bounds",
+            &self.bg_clear,
+            self.num_internal.div_ceil(WORKGROUP),
+        );
+        self.dispatch_single(
+            &mut encoder,
+            &self.pipelines.build_bounds,
+            "build-bounds",
+            &self.bg_bbox,
+            leaf_count.div_ceil(WORKGROUP),
+        );
+
+        // Metrics: copy the counter block into a free staging slot. The map is
+        // requested after submission, never awaited.
+        let slot = self.free_metrics_slot();
+        if let Some(slot) = slot {
+            buffer::copy(
+                &mut encoder,
+                &self.counters,
+                &self.metrics.slots[slot].staging,
+                COUNTER_BYTES,
+            );
+        }
+
+        let frame = self.steps;
+        self.queue.submit([encoder.finish()]);
+        self.parity ^= 1;
+        self.steps += 1;
+
+        if let Some(slot) = slot {
+            let slot = &mut self.metrics.slots[slot];
+            slot.frame = frame;
+            slot.state = SlotState::Mapping;
+            slot.ready.store(false, Ordering::Release);
+            let ready = Arc::clone(&slot.ready);
+            slot.staging
+                .slice(..)
+                .map_async(MapMode::Read, move |_| {
+                    ready.store(true, Ordering::Release);
+                });
+            let _ = self.device.poll(PollType::Poll);
+        }
+
+        Ok(())
+    }
+
+    /// Reads every body's current state back to the host.
+    ///
+    /// This is an explicit, counted host synchronisation point: it copies the
+    /// body array into a staging buffer, waits for the device, and maps it.
+    /// Nothing in [`Self::step`] does this.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentRigidError::WorldPoisoned`] for a world that has latched
+    /// a run-time fault, because a poisoned frame's body state is not a valid
+    /// simulation.
+    pub fn read_bodies(&mut self) -> Result<Vec<ResidentBodySnapshot>, ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("resident-rigid-read-bodies"),
+            });
+        buffer::copy(
+            &mut encoder,
+            &self.bodies,
+            &self.body_staging,
+            u64::from(self.body_count) * BODY_BYTES,
+        );
+        self.queue.submit([encoder.finish()]);
+
+        self.host_syncs += 1;
+        let packed = buffer::read_back::<GpuBody>(&self.ctx, &self.body_staging);
+        Ok(packed
+            .iter()
+            .take(self.body_count as usize)
+            .map(|body| ResidentBodySnapshot {
+                position: body.position(),
+                orientation: body.orientation(),
+                linear_velocity: body.linear_velocity(),
+                angular_velocity: body.angular_velocity(),
+                asleep: body.is_asleep(),
+            })
+            .collect())
+    }
+
+    /// Refuses to touch the device once a fault has been latched.
+    fn refuse_if_poisoned(&self) -> Result<(), ResidentRigidError> {
+        match self.poisoned {
+            Some(first) => Err(ResidentRigidError::WorldPoisoned { first }),
+            None => Ok(()),
+        }
+    }
+
+    /// Latches the first run-time fault a metrics snapshot reports.
+    fn latch(&mut self, metrics: ResidentMetrics) {
+        if self.poisoned.is_some() {
+            return;
+        }
+        if metrics.unsupported != 0 {
+            self.poisoned = Some(LatchedFailure::UnsupportedPair);
+        } else if metrics.overflow & 1 != 0 {
+            self.poisoned = Some(LatchedFailure::PairCapacity);
+        } else if metrics.overflow & 2 != 0 {
+            self.poisoned = Some(LatchedFailure::IncidenceCapacity);
+        }
+    }
+
+    /// The index of a staging slot free to receive a counter copy.
+    ///
+    /// Round-robin with a bounded search: if every slot is still in flight this
+    /// frame's metrics are dropped rather than awaited, which is the whole point
+    /// of the asynchronous ring.
+    fn free_metrics_slot(&mut self) -> Option<usize> {
+        let ring = &mut self.metrics;
+        for _ in 0..METRICS_SLOTS {
+            let index = ring.next;
+            ring.next = (ring.next + 1) % METRICS_SLOTS;
+            if ring.slots[index].state == SlotState::Idle {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Records one directly-sized dispatch of a resident pipeline.
+    fn dispatch(
+        &self,
+        encoder: &mut CommandEncoder,
+        pipeline: &ComputePipeline,
+        label: &str,
+        count: u32,
+        parity: usize,
+    ) {
+        let groups = count.div_ceil(WORKGROUP);
+        if groups == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.bg_sim[parity], &[]);
+        pass.set_bind_group(1, &self.bg_bvh, &[]);
+        pass.set_bind_group(2, &self.bg_scratch, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+
+    /// Records one indirectly-sized dispatch of a resident pipeline.
+    fn dispatch_indirect(
+        &self,
+        encoder: &mut CommandEncoder,
+        pipeline: &ComputePipeline,
+        label: &str,
+        parity: usize,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.bg_sim[parity], &[]);
+        pass.set_bind_group(1, &self.bg_bvh, &[]);
+        pass.set_bind_group(2, &self.bg_scratch, &[]);
+        pass.dispatch_workgroups_indirect(&self.args, 0);
+    }
+
+    /// Records one single-bind-group dispatch (scan, refit, argument builder).
+    fn dispatch_single(
+        &self,
+        encoder: &mut CommandEncoder,
+        pipeline: &ComputePipeline,
+        label: &str,
+        bind: &BindGroup,
+        groups: u32,
+    ) {
+        if groups == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+
+    /// Records the full multi-level scan of one chain.
+    fn record_scan(&self, encoder: &mut CommandEncoder, chain: &ScanChain) {
+        // Down the pyramid: each level in place, emitting the next level of
+        // per-block totals.
+        for level in 0..chain.binds.len() {
+            let groups = scan_groups(chain.lens[level]);
+            self.dispatch_single(
+                encoder,
+                &self.pipelines.scan_block,
+                "scan-block",
+                &chain.binds[level],
+                groups,
+            );
+        }
+        // Up the pyramid: fold each coarser level's globally scanned offsets back
+        // into the level below.
+        for level in (0..chain.binds.len().saturating_sub(1)).rev() {
+            let groups = scan_groups(chain.lens[level]);
+            self.dispatch_single(
+                encoder,
+                &self.pipelines.add_offsets,
+                "scan-add-offsets",
+                &chain.binds[level],
+                groups,
+            );
+        }
+    }
+}
+
+/// The workgroup count that scans `len` elements, matching `scan.wgsl`'s `BLOCK`.
+fn scan_groups(len: usize) -> u32 {
+    u32::try_from(len.div_ceil(SCAN_BLOCK))
+        .unwrap_or(u32::MAX)
+        .min(MAX_GROUPS_PER_DIM)
+}
+
+/// The validated packed bodies and their initial primitive boxes.
+struct SceneView {
+    /// The bodies in device form, in original order.
+    bodies: Vec<GpuBody>,
+    /// The initial primitive box of each body, in the same order.
+    boxes: Vec<Aabb>,
+}
+
+/// Validates each body, then packs it and derives its primitive box.
+fn shapes_and_boxes(bodies: &[ResidentBody]) -> Result<SceneView, ResidentRigidError> {
+    let mut packed = Vec::with_capacity(bodies.len());
+    let mut boxes = Vec::with_capacity(bodies.len());
+    for body in bodies {
+        // The packed halfspace normal must be the normalised one the kernels
+        // assume, so pack the validated body rather than the caller's copy.
+        let body = body.validated()?;
+        packed.push(pack_body(&body));
+        boxes.push(body_aabb(&body));
+    }
+    Ok(SceneView {
+        bodies: packed,
+        boxes,
+    })
+}
+
+/// Packs a validated body into its device form.
+fn pack_body(body: &ResidentBody) -> GpuBody {
+    GpuBody::new(
+        body.position,
+        body.orientation,
+        body.linear_velocity,
+        body.angular_velocity,
+        body.inverse_mass,
+        body.inverse_inertia,
+        body.shape.packed(),
+        body.shape.kind(),
+        body.friction,
+        body.restitution,
+    )
+}
+
+/// The primitive box of a body, matching `update_aabb` in the resident shader.
+///
+/// A halfspace keeps a degenerate box: it is never a tree candidate, because it
+/// owns its own pairs instead of being found by overlap with other leaves.
+fn body_aabb(body: &ResidentBody) -> Aabb {
+    let position = body.position;
+    match body.shape {
+        ResidentShape::Sphere { radius } => {
+            Aabb::new(position - Vec3::splat(radius), position + Vec3::splat(radius))
+        }
+        ResidentShape::Box { half_extents } => {
+            let rotation = Mat3::from_quat(body.orientation);
+            let extent = Vec3::new(
+                rotation.x_axis.x.abs() * half_extents.x
+                    + rotation.y_axis.x.abs() * half_extents.y
+                    + rotation.z_axis.x.abs() * half_extents.z,
+                rotation.x_axis.y.abs() * half_extents.x
+                    + rotation.y_axis.y.abs() * half_extents.y
+                    + rotation.z_axis.y.abs() * half_extents.z,
+                rotation.x_axis.z.abs() * half_extents.x
+                    + rotation.y_axis.z.abs() * half_extents.y
+                    + rotation.z_axis.z.abs() * half_extents.z,
+            );
+            Aabb::new(position - extent, position + extent)
+        }
+        ResidentShape::Halfspace { .. } => Aabb::new(position, position),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_pyramid_terminates_and_covers_the_input() {
+        assert_eq!(scan_level_lens(1), vec![1, 1]);
+        assert_eq!(scan_level_lens(100), vec![100, 1]);
+        assert_eq!(scan_level_lens(512), vec![512, 1]);
+        assert_eq!(scan_level_lens(513), vec![513, 2, 1]);
+        assert_eq!(scan_level_lens(10_001), vec![10_001, 20, 1]);
+    }
+
+    #[test]
+    fn scan_groups_follow_the_block_width() {
+        assert_eq!(scan_groups(1), 1);
+        assert_eq!(scan_groups(512), 1);
+        assert_eq!(scan_groups(513), 2);
+        assert_eq!(scan_groups(1024), 2);
+    }
+
+    #[test]
+    fn sphere_and_box_boxes_enclose_the_shape() {
+        let sphere = ResidentBody::solid_sphere(Vec3::new(1.0, 2.0, 3.0), 0.5, 1000.0);
+        let box3 = body_aabb(&sphere);
+        assert!((box3.min - Vec3::new(0.5, 1.5, 2.5)).length() < 1e-6);
+        assert!((box3.max - Vec3::new(1.5, 2.5, 3.5)).length() < 1e-6);
+
+        let rotated = ResidentBody::solid_box(
+            Vec3::ZERO,
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
+            Vec3::new(1.0, 0.5, 0.25),
+            1000.0,
+        );
+        // A 45 degree box has a square footprint of side (1 + 0.5) * sqrt(2).
+        let boxed = body_aabb(&rotated);
+        let expected = (1.0 + 0.5) * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((boxed.max.x - expected).abs() < 1e-5, "{}", boxed.max.x);
+        assert!((boxed.min.x + expected).abs() < 1e-5, "{}", boxed.min.x);
+        assert!((boxed.max.z - 0.25).abs() < 1e-5, "{}", boxed.max.z);
+    }
+
+    #[test]
+    fn a_halfspace_has_a_degenerate_box() {
+        let ground = ResidentBody::halfspace(Vec3::Y, 0.0);
+        let box3 = body_aabb(&ground);
+        assert_eq!(box3.min, Vec3::ZERO);
+        assert_eq!(box3.max, Vec3::ZERO);
+    }
+
+    #[test]
+    fn body_flags_drive_the_sleep_bit() {
+        assert_eq!(super::super::FLAG_ASLEEP, 2);
+        assert_eq!(super::super::FLAG_WAKE, 4);
+    }
+}

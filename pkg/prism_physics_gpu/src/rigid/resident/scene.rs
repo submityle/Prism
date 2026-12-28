@@ -1,0 +1,630 @@
+//! Host-side description of a resident rigid world: body shapes, body state,
+//! and the stepper configuration.
+//!
+//! These types are the *only* host-side description of the simulation. Once
+//! [`GpuResidentRigidWorld::new`](super::GpuResidentRigidWorld::new) has packed
+//! them, the device owns the state and the host cannot edit a body: advancing
+//! the world is [`step`](super::GpuResidentRigidWorld::step), and inspecting it
+//! requires the explicit, counted
+//! [`read_bodies`](super::GpuResidentRigidWorld::read_bodies) round-trip. That
+//! separation is deliberate — a per-frame host write of simulation state would
+//! reintroduce the upload the resident path exists to avoid.
+//!
+//! # Supported shapes
+//!
+//! Spheres, boxes, and halfspaces, because those are the pairs the resident
+//! narrow-phase kernels model exactly (sphere/sphere, sphere/halfspace,
+//! box/halfspace). Boxes against spheres, and boxes against boxes, need a
+//! feature-clipped manifold that the resident path does not implement, so a
+//! scene mixing them is rejected rather than solved with invented contacts.
+//! Halfspaces are immovable and carry an infinite extent; the hierarchy keeps
+//! them as leaves with a degenerate box and they own their candidate pairs.
+
+use glam::{Quat, Vec3};
+
+use super::error::ResidentRigidError;
+
+/// A collision shape the resident narrow phase models exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ResidentShape {
+    /// A sphere of the given radius.
+    Sphere {
+        /// Sphere radius, strictly positive and finite.
+        radius: f32,
+    },
+    /// An oriented box with the given half extents.
+    Box {
+        /// Half extents along the box's local axes, each strictly positive.
+        half_extents: Vec3,
+    },
+    /// A halfspace: the solid is `dot(x, normal) <= offset`.
+    ///
+    /// The normal points *out* of the solid, i.e. toward the free space, so a
+    /// body above a ground plane at `y = 0` is described by
+    /// `normal = +Y, offset = 0`.
+    Halfspace {
+        /// Outward unit normal of the boundary plane.
+        normal: Vec3,
+        /// Plane offset along `normal`.
+        offset: f32,
+    },
+}
+
+impl ResidentShape {
+    /// The shape kind this maps to in the shader's `flags.y` lane.
+    #[must_use]
+    pub(crate) fn kind(self) -> u32 {
+        match self {
+            ResidentShape::Sphere { .. } => super::SHAPE_SPHERE,
+            ResidentShape::Box { .. } => super::SHAPE_BOX,
+            ResidentShape::Halfspace { .. } => super::SHAPE_HALFSPACE,
+        }
+    }
+
+    /// A short static name, for diagnostics.
+    #[must_use]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            ResidentShape::Sphere { .. } => "sphere",
+            ResidentShape::Box { .. } => "box",
+            ResidentShape::Halfspace { .. } => "halfspace",
+        }
+    }
+
+    /// Whether the shape is immovable by construction.
+    #[must_use]
+    pub(crate) fn is_immovable(self) -> bool {
+        matches!(self, ResidentShape::Halfspace { .. })
+    }
+
+    /// Packs the shape into the shader's `shape` lane.
+    ///
+    /// The encoding is documented in `layout.rs`: a sphere stores its radius in
+    /// `x`, a box its half extents in `xyz`, and a halfspace its unit normal in
+    /// `xyz` and the plane offset in `w`.
+    #[must_use]
+    pub(crate) fn packed(self) -> [f32; 4] {
+        match self {
+            ResidentShape::Sphere { radius } => [radius, 0.0, 0.0, 0.0],
+            ResidentShape::Box { half_extents } => {
+                [half_extents.x, half_extents.y, half_extents.z, 0.0]
+            }
+            ResidentShape::Halfspace { normal, offset } => {
+                [normal.x, normal.y, normal.z, offset]
+            }
+        }
+    }
+
+    /// Validates the shape's own domain (finite, strictly positive sizes, unit
+    /// normal).
+    fn validate(self) -> Result<ResidentShape, ResidentRigidError> {
+        match self {
+            ResidentShape::Sphere { radius } => {
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(ResidentRigidError::InvalidInput {
+                        what: "sphere radius",
+                        reason: "must be finite and strictly positive",
+                    });
+                }
+                Ok(self)
+            }
+            ResidentShape::Box { half_extents } => {
+                let valid = half_extents.is_finite()
+                    && half_extents.x > 0.0
+                    && half_extents.y > 0.0
+                    && half_extents.z > 0.0;
+                if !valid {
+                    return Err(ResidentRigidError::InvalidInput {
+                        what: "box half extents",
+                        reason: "must be finite and strictly positive on every axis",
+                    });
+                }
+                Ok(self)
+            }
+            ResidentShape::Halfspace { normal, offset } => {
+                let len = normal.length();
+                if !len.is_finite() || len <= 1e-6 {
+                    return Err(ResidentRigidError::InvalidInput {
+                        what: "halfspace normal",
+                        reason: "must be finite and non-degenerate",
+                    });
+                }
+                if !offset.is_finite() {
+                    return Err(ResidentRigidError::InvalidInput {
+                        what: "halfspace offset",
+                        reason: "must be finite",
+                    });
+                }
+                // The kernels assume a unit normal: `depth = dot(x, n) - d`.
+                Ok(ResidentShape::Halfspace {
+                    normal: normal / len,
+                    offset,
+                })
+            }
+        }
+    }
+}
+
+/// One body of a resident world.
+///
+/// The inverse mass and inverse inertia are given directly (zero means
+/// immovable), which is the same convention the device stores: the stepper never
+/// needs a mass matrix, only its inverse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentBody {
+    /// World-space centre of mass at the first step.
+    pub position: Vec3,
+    /// World-space orientation at the first step.
+    pub orientation: Quat,
+    /// Initial linear velocity.
+    pub linear_velocity: Vec3,
+    /// Initial angular velocity, in world space.
+    pub angular_velocity: Vec3,
+    /// Inverse mass; `0.0` makes the body immovable.
+    pub inverse_mass: f32,
+    /// Body-frame diagonal inverse inertia; all-zero makes rotation immovable.
+    pub inverse_inertia: Vec3,
+    /// Collision shape.
+    pub shape: ResidentShape,
+    /// Coulomb friction coefficient, combined as the pair mean.
+    pub friction: f32,
+    /// Restitution coefficient, combined as the pair maximum.
+    pub restitution: f32,
+}
+
+impl ResidentBody {
+    /// A dynamic sphere with the given inverse mass and isotropic inverse
+    /// inertia.
+    #[must_use]
+    pub fn sphere(
+        position: Vec3,
+        radius: f32,
+        inverse_mass: f32,
+        inverse_inertia: f32,
+    ) -> ResidentBody {
+        ResidentBody {
+            position,
+            orientation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            inverse_mass,
+            inverse_inertia: Vec3::splat(inverse_inertia),
+            shape: ResidentShape::Sphere { radius },
+            friction: DEFAULT_FRICTION,
+            restitution: 0.0,
+        }
+    }
+
+    /// A dynamic box with the given inverse mass and body-frame inverse inertia.
+    #[must_use]
+    pub fn boxed(
+        position: Vec3,
+        orientation: Quat,
+        half_extents: Vec3,
+        inverse_mass: f32,
+        inverse_inertia: Vec3,
+    ) -> ResidentBody {
+        ResidentBody {
+            position,
+            orientation,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            inverse_mass,
+            inverse_inertia,
+            shape: ResidentShape::Box { half_extents },
+            friction: DEFAULT_FRICTION,
+            restitution: 0.0,
+        }
+    }
+
+    /// A sphere whose mass and inertia follow a uniform solid density.
+    ///
+    /// `inverse_mass = 1 / (4/3 pi r^3 rho)` and `inverse_inertia = 1 / (2/5 m r^2)`.
+    #[must_use]
+    pub fn solid_sphere(position: Vec3, radius: f32, density: f32) -> ResidentBody {
+        let volume = 4.0 / 3.0 * std::f64::consts::PI * f64::from(radius).powi(3);
+        let mass = volume * f64::from(density);
+        let inertia = 0.4 * mass * f64::from(radius).powi(2);
+        let inv_mass = (1.0 / mass) as f32;
+        let inv_inertia = (1.0 / inertia) as f32;
+        ResidentBody::sphere(position, radius, inv_mass, inv_inertia)
+    }
+
+    /// A box whose mass and inertia follow a uniform solid density.
+    ///
+    /// The half extents are `h`, so the full extents are `2h`; the inertia
+    /// diagonal is `m/3 * (h_i^2 + h_j^2)` for the two axes perpendicular to `i`.
+    #[must_use]
+    pub fn solid_box(
+        position: Vec3,
+        orientation: Quat,
+        half_extents: Vec3,
+        density: f32,
+    ) -> ResidentBody {
+        let h = half_extents.as_dvec3();
+        let volume = 8.0 * h.x * h.y * h.z;
+        let mass = volume * f64::from(density);
+        let inv_mass = (1.0 / mass) as f32;
+        let i_x = mass / 3.0 * (h.y * h.y + h.z * h.z);
+        let i_y = mass / 3.0 * (h.z * h.z + h.x * h.x);
+        let i_z = mass / 3.0 * (h.x * h.x + h.y * h.y);
+        let inverse_inertia = Vec3::new((1.0 / i_x) as f32, (1.0 / i_y) as f32, (1.0 / i_z) as f32);
+        ResidentBody::boxed(
+            position,
+            orientation,
+            half_extents,
+            inv_mass,
+            inverse_inertia,
+        )
+    }
+
+    /// An immovable sphere (a static collider).
+    #[must_use]
+    pub fn static_sphere(position: Vec3, radius: f32) -> ResidentBody {
+        ResidentBody::sphere(position, radius, 0.0, 0.0)
+    }
+
+    /// An immovable box (a static collider).
+    #[must_use]
+    pub fn static_box(position: Vec3, orientation: Quat, half_extents: Vec3) -> ResidentBody {
+        ResidentBody::boxed(
+            position,
+            orientation,
+            half_extents,
+            0.0,
+            Vec3::ZERO,
+        )
+    }
+
+    /// An immovable halfspace, the usual ground plane.
+    ///
+    /// `normal` points out of the solid, so `+Y` with offset `0` is a ground
+    /// plane whose solid is everything below it.
+    #[must_use]
+    pub fn halfspace(normal: Vec3, offset: f32) -> ResidentBody {
+        ResidentBody {
+            position: normal.normalize_or_zero() * offset,
+            orientation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            inverse_mass: 0.0,
+            inverse_inertia: Vec3::ZERO,
+            shape: ResidentShape::Halfspace { normal, offset },
+            friction: DEFAULT_FRICTION,
+            restitution: 0.0,
+        }
+    }
+
+    /// Sets the initial linear and angular velocity.
+    #[must_use]
+    pub fn with_velocities(mut self, linear: Vec3, angular: Vec3) -> ResidentBody {
+        self.linear_velocity = linear;
+        self.angular_velocity = angular;
+        self
+    }
+
+    /// Sets the friction coefficient.
+    #[must_use]
+    pub fn with_friction(mut self, friction: f32) -> ResidentBody {
+        self.friction = friction;
+        self
+    }
+
+    /// Sets the restitution coefficient.
+    #[must_use]
+    pub fn with_restitution(mut self, restitution: f32) -> ResidentBody {
+        self.restitution = restitution;
+        self
+    }
+
+    /// Validates and normalises this body.
+    pub(crate) fn validated(self) -> Result<ResidentBody, ResidentRigidError> {
+        let shape = self.shape.validate()?;
+        for (what, value) in [
+            ("body position", self.position),
+            ("body linear velocity", self.linear_velocity),
+            ("body angular velocity", self.angular_velocity),
+            ("body inverse inertia", self.inverse_inertia),
+        ] {
+            if !value.is_finite() {
+                return Err(ResidentRigidError::InvalidInput {
+                    what,
+                    reason: "must be finite",
+                });
+            }
+        }
+        if !self.orientation.is_finite() || self.orientation.length_squared() <= 1e-12 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "body orientation",
+                reason: "must be a finite, non-degenerate quaternion",
+            });
+        }
+        if !self.inverse_mass.is_finite() || self.inverse_mass < 0.0 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "body inverse mass",
+                reason: "must be finite and non-negative",
+            });
+        }
+        if self.inverse_inertia.min_element() < 0.0 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "body inverse inertia",
+                reason: "every body-frame component must be non-negative",
+            });
+        }
+        if !self.friction.is_finite() || self.friction < 0.0 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "body friction",
+                reason: "must be finite and non-negative",
+            });
+        }
+        if !self.restitution.is_finite() || !(0.0..=1.0).contains(&self.restitution) {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "body restitution",
+                reason: "must be finite and within [0, 1]",
+            });
+        }
+        if shape.is_immovable() && (self.inverse_mass > 0.0 || self.inverse_inertia != Vec3::ZERO)
+        {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "halfspace body",
+                reason: "a halfspace is immovable, so its inverse mass and inertia must be zero",
+            });
+        }
+        Ok(ResidentBody {
+            orientation: self.orientation.normalize(),
+            shape,
+            ..self
+        })
+    }
+}
+
+/// The stepper's tunables.
+///
+/// Every field is fixed at construction. The device-side parameter block is
+/// written once, so a per-step change would be a host upload; callers that need
+/// to retune rebuild the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentWorldConfig {
+    /// Frame time step in seconds, the interval one [`step`] advances.
+    pub time_step: f32,
+    /// Number of equal substeps within the frame step.
+    pub substeps: u32,
+    /// Velocity iterations per substep of the substepped contact solve.
+    pub velocity_iterations: u32,
+    /// Relaxation iterations per substep (bias-free projection).
+    pub relax_iterations: u32,
+    /// Uniform gravitational acceleration.
+    pub gravity: Vec3,
+    /// Linear velocity damping per second.
+    pub linear_damping: f32,
+    /// Angular velocity damping per second.
+    pub angular_damping: f32,
+    /// Contact stiffness, as a natural frequency in hertz.
+    pub contact_hertz: f32,
+    /// Contact damping ratio.
+    pub contact_damping_ratio: f32,
+    /// Penetration slop the bias term ignores, in metres.
+    pub slop: f32,
+    /// Approach speed above which restitution applies, in metres per second.
+    pub restitution_threshold: f32,
+    /// Linear speed below which a body counts as quiet, in metres per second.
+    pub sleep_linear_velocity: f32,
+    /// Angular speed below which a body counts as quiet, in radians per second.
+    pub sleep_angular_velocity: f32,
+    /// How long a body must stay quiet before it sleeps, in seconds.
+    pub sleep_time: f32,
+    /// Candidate pair slots allocated per frame, or `None` for the default
+    /// sizing heuristic.
+    pub pair_capacity: Option<u32>,
+}
+
+/// The default per-body Coulomb friction coefficient.
+pub const DEFAULT_FRICTION: f32 = 0.6;
+
+impl Default for ResidentWorldConfig {
+    fn default() -> ResidentWorldConfig {
+        ResidentWorldConfig {
+            time_step: 1.0 / 60.0,
+            substeps: 4,
+            velocity_iterations: 4,
+            relax_iterations: 1,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            contact_hertz: 30.0,
+            contact_damping_ratio: 10.0,
+            slop: 0.005,
+            restitution_threshold: 0.5,
+            sleep_linear_velocity: 0.05,
+            sleep_angular_velocity: 0.05,
+            sleep_time: 0.5,
+            pair_capacity: None,
+        }
+    }
+}
+
+impl ResidentWorldConfig {
+    /// Validates the tunables against their supported domains.
+    pub(crate) fn validated(self) -> Result<ResidentWorldConfig, ResidentRigidError> {
+        if !self.time_step.is_finite() || self.time_step <= 0.0 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "time step",
+                reason: "must be finite and strictly positive",
+            });
+        }
+        if self.substeps == 0 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "substeps",
+                reason: "must be at least one",
+            });
+        }
+        if self.velocity_iterations == 0 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "velocity iterations",
+                reason: "must be at least one",
+            });
+        }
+        if !self.gravity.is_finite() {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "gravity",
+                reason: "must be finite",
+            });
+        }
+        for (what, value) in [
+            ("linear damping", self.linear_damping),
+            ("angular damping", self.angular_damping),
+            ("contact hertz", self.contact_hertz),
+            ("contact damping ratio", self.contact_damping_ratio),
+            ("slop", self.slop),
+            ("restitution threshold", self.restitution_threshold),
+            ("sleep linear velocity", self.sleep_linear_velocity),
+            ("sleep angular velocity", self.sleep_angular_velocity),
+            ("sleep time", self.sleep_time),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ResidentRigidError::InvalidInput {
+                    what,
+                    reason: "must be finite and non-negative",
+                });
+            }
+        }
+        if self.sleep_linear_velocity == 0.0 && self.sleep_angular_velocity == 0.0 {
+            // A zero threshold would never sleep anything: the comparison is
+            // `<=`, so this is legal, just useless. Warn by rejecting, because
+            // a caller asking for zero quiet speed almost certainly meant "do
+            // not sleep", which this slice has no switch for.
+            return Err(ResidentRigidError::InvalidInput {
+                what: "sleep thresholds",
+                reason: "both thresholds are zero, which would never sleep a body",
+            });
+        }
+        if let Some(capacity) = self.pair_capacity {
+            if capacity == 0 {
+                return Err(ResidentRigidError::InvalidInput {
+                    what: "pair capacity",
+                    reason: "must be at least one pair",
+                });
+            }
+            if capacity > super::MAX_PAIR_CAPACITY {
+                return Err(ResidentRigidError::InvalidInput {
+                    what: "pair capacity",
+                    reason: "exceeds the largest indirect dispatch the device can express",
+                });
+            }
+        }
+        let h = self.substep();
+        if self.contact_hertz > 0.0 && self.contact_hertz * h > 0.5 {
+            return Err(ResidentRigidError::InvalidInput {
+                what: "contact hertz",
+                reason: "must satisfy hertz * substep <= 0.5 for a stable soft constraint",
+            });
+        }
+        Ok(self)
+    }
+
+    /// The substep interval, the unit the contact softness is defined in.
+    #[must_use]
+    pub(crate) fn substep(self) -> f32 {
+        self.time_step / self.substeps as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shapes_pack_into_their_shader_lane() {
+        assert_eq!(
+            ResidentShape::Sphere { radius: 0.5 }.packed(),
+            [0.5, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            ResidentShape::Box {
+                half_extents: Vec3::new(1.0, 2.0, 3.0)
+            }
+            .packed(),
+            [1.0, 2.0, 3.0, 0.0]
+        );
+        assert_eq!(
+            ResidentShape::Halfspace {
+                normal: Vec3::Y,
+                offset: 0.25
+            }
+            .packed(),
+            [0.0, 1.0, 0.0, 0.25]
+        );
+    }
+
+    #[test]
+    fn halfspace_normal_is_normalised_on_validation() {
+        let body = ResidentBody::halfspace(Vec3::new(0.0, 2.0, 0.0), 0.0)
+            .validated()
+            .expect("valid halfspace");
+        assert_eq!(
+            body.shape,
+            ResidentShape::Halfspace {
+                normal: Vec3::Y,
+                offset: 0.0
+            }
+        );
+    }
+
+    #[test]
+    fn solid_sphere_inverse_mass_matches_the_closed_form() {
+        let radius = 0.5;
+        let density = 1000.0;
+        let body = ResidentBody::solid_sphere(Vec3::ZERO, radius, density);
+        let volume = 4.0 / 3.0 * std::f32::consts::PI * radius * radius * radius;
+        let mass = volume * density;
+        assert!((body.inverse_mass - 1.0 / mass).abs() < 1e-6);
+        assert!((body.inverse_inertia.x - 1.0 / (0.4 * mass * radius * radius)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn solid_box_inverse_inertia_matches_the_closed_form() {
+        let half = Vec3::new(0.5, 1.0, 2.0);
+        let density = 500.0;
+        let body = ResidentBody::solid_box(Vec3::ZERO, Quat::IDENTITY, half, density);
+        let mass = 8.0 * half.x * half.y * half.z * density;
+        assert!((body.inverse_mass - 1.0 / mass).abs() < 1e-6);
+        let i_x = mass / 3.0 * (half.y * half.y + half.z * half.z);
+        assert!((body.inverse_inertia.x - 1.0 / i_x).abs() < 1e-3);
+    }
+
+    #[test]
+    fn movable_halfspace_is_rejected() {
+        let mut body = ResidentBody::halfspace(Vec3::Y, 0.0);
+        body.inverse_mass = 1.0;
+        assert!(matches!(
+            body.validated(),
+            Err(ResidentRigidError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn zero_time_step_is_rejected() {
+        let config = ResidentWorldConfig {
+            time_step: 0.0,
+            ..ResidentWorldConfig::default()
+        };
+        assert!(matches!(
+            config.validated(),
+            Err(ResidentRigidError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn contact_hertz_above_the_substep_limit_is_rejected() {
+        let config = ResidentWorldConfig {
+            time_step: 1.0 / 60.0,
+            substeps: 1,
+            contact_hertz: 40.0,
+            ..ResidentWorldConfig::default()
+        };
+        assert!(matches!(
+            config.validated(),
+            Err(ResidentRigidError::InvalidInput { .. })
+        ));
+    }
+}

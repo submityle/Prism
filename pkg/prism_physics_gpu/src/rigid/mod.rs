@@ -49,6 +49,7 @@ mod cpu;
 mod gpu;
 mod gyroscopic;
 mod joint;
+pub mod resident;
 
 pub use body::RigidBodyState;
 pub use config::{ContactSolverConfig, IntegratorConfig, RigidError};
