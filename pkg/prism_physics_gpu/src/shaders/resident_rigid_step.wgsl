@@ -18,6 +18,14 @@
 // thread scheduling. Pair slots are assigned by owner-leaf order and traversal
 // order, never by atomic arrival.
 //
+// A projection of that shape is over-relaxed by the number of contact points a
+// body carries: each point computes the impulse that would stop the body on its
+// own, and the body then receives all of them. The solve therefore under-relaxes
+// the delta it applies by that count (`jacobi_relaxation`), which leaves the
+// fixed point exactly where the sequential sweep puts it and turns the iteration
+// into a contraction; without it a resting yawed box rings instead of settling,
+// creeps laterally and spins up.
+//
 // # Sleeping
 //
 // A sleeping body is solved as immovable: its inverse mass and inverse inertia
@@ -1194,6 +1202,14 @@ fn narrow_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
             q_rot(a.rot, vec3<f32>(0.0, 0.0, 1.0)),
         );
         let half = vec3<f32>(a.shape.x, a.shape.y, a.shape.z);
+        // Depth difference below which two corners count as tied. A level box
+        // gives its four bottom corners bitwise-identical depths, but once the
+        // box has tilted by a hair the depths differ by a few ULP and a strict
+        // compare reorders the points from frame to frame. The warm start keys
+        // its carried impulse by point index, so that churn would hand last
+        // frame's impulse to a different corner; keeping ties in corner
+        // enumeration order pins the identity instead.
+        let tie = 1.0e-5 * max(1.0, max(half.x, max(half.y, half.z)));
         // Keep the four deepest penetrating corners, ordered by depth.
         for (var corner = 0u; corner < 8u; corner = corner + 1u) {
             let sx = select(-1.0, 1.0, (corner & 1u) != 0u);
@@ -1218,7 +1234,7 @@ fn narrow_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
                 depths[count] = depth;
                 count = count + 1u;
                 var k = count - 1u;
-                while (k > 0u && depths[k - 1u] < depths[k]) {
+                while (k > 0u && depths[k - 1u] + tie < depths[k]) {
                     let sw = points[k - 1u];
                     points[k - 1u] = points[k];
                     points[k] = sw;
@@ -1227,11 +1243,11 @@ fn narrow_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
                     depths[k] = sd;
                     k = k - 1u;
                 }
-            } else if (depth > depths[MAX_POINTS - 1u]) {
+            } else if (depth > depths[MAX_POINTS - 1u] + tie) {
                 points[MAX_POINTS - 1u] = world;
                 depths[MAX_POINTS - 1u] = depth;
                 var k = MAX_POINTS - 1u;
-                while (k > 0u && depths[k - 1u] < depths[k]) {
+                while (k > 0u && depths[k - 1u] + tie < depths[k]) {
                     let sw = points[k - 1u];
                     points[k - 1u] = points[k];
                     points[k] = sw;
@@ -1454,6 +1470,50 @@ fn effective_inverse_mass(a: Body, b: Body, ra: vec3<f32>, rb: vec3<f32>, dir: v
     return inv_mass_of(a) + inv_mass_of(b) + dot(dir, ia) + dot(dir, ib);
 }
 
+// Number of contact points the incidence build gave body `i` this frame.
+fn incident_points(i: u32) -> u32 {
+    var start = atomicLoad(&body_counts[i]);
+    var end = atomicLoad(&body_counts[i + 1u]);
+    if (end > params.limits.x) {
+        end = params.limits.x;
+    }
+    if (start > end) {
+        start = end;
+    }
+    return end - start;
+}
+
+// Under-relaxation factor of the parallel (Jacobi) velocity update.
+//
+// This solver evaluates every contact against one shared velocity snapshot and
+// then sums the resulting impulses into the bodies (`gather_apply`). A body that
+// carries `n` points therefore responds to an iteration with `n` times the
+// impulse it takes to stop it: the plain update `dLambda = -m_eff (vn + bias)` has
+// a gain of `n * mass_scale`, so for any manifold with two or more points it is
+// not a contraction. It does not converge -- it rings. The accumulator swings
+// between zero and `n` times the equilibrium impulse, the box hovers on a
+// fraction of the contact slop instead of settling into it, nothing damps the
+// angular velocity, and any ULP-level asymmetry between the corners of a yawed
+// box is amplified by the same gain into spin and lateral creep every frame.
+//
+// Scaling the applied delta by `1/n` puts the gain back at `mass_scale` -- the
+// value the sequential CPU reference has, where a sweep sees the velocity its
+// own previous contact just produced. The fixed point is untouched (an
+// under-relaxed step is zero exactly where the unrelaxed step is zero), the
+// accumulator still means "the impulse actually applied", so warm starting and
+// the friction clamp keep their meaning, and a symmetric `n`-point manifold
+// converges in a single iteration because the `n` relaxed steps sum to the one
+// full step. Scaling only the delta, and not the effective mass, is what keeps
+// the soft constraint's damping term (`impulse_scale * impulse`) consistent:
+// scaling the mass instead raises the gain by `n^2` and destabilises the bias.
+fn jacobi_relaxation(i: u32, j: u32) -> f32 {
+    let contacts = max(incident_points(i), incident_points(j));
+    if (contacts <= 1u) {
+        return 1.0;
+    }
+    return 1.0 / f32(contacts);
+}
+
 fn relative_velocity(a: Body, b: Body, ra: vec3<f32>, rb: vec3<f32>) -> vec3<f32> {
     return arm_velocity(a, ra) - arm_velocity(b, rb);
 }
@@ -1535,6 +1595,7 @@ fn solve_pair(p: u32, use_bias: bool) {
     }
     let a = bodies[manifold.ab.x];
     let b = bodies[manifold.ab.y];
+    let relax = select(1.0, jacobi_relaxation(manifold.ab.x, manifold.ab.y), use_bias);
     let normal = manifold.normal.xyz;
     let tangents = contact_tangents(normal);
     let inv_h = params.damping.w;
@@ -1567,7 +1628,8 @@ fn solve_pair(p: u32, use_bias: bool) {
         }
         let relative = relative_velocity(a, b, ra, rb);
         let vn = dot(relative, normal);
-        let raw = -normal_mass * mass_scale * (vn + bias) - impulse_scale * point.impulse.x;
+        let raw = (-normal_mass * mass_scale * (vn + bias)
+            - impulse_scale * point.impulse.x) * relax;
         let accumulated = max(point.impulse.x + raw, 0.0);
         let applied_normal = accumulated - point.impulse.x;
         point.impulse.x = accumulated;
@@ -1576,8 +1638,8 @@ fn solve_pair(p: u32, use_bias: bool) {
         let k_t1 = effective_inverse_mass(a, b, ra, rb, tangents.t0);
         let k_t2 = effective_inverse_mass(a, b, ra, rb, tangents.t1);
         if (k_t1 > EPSILON && k_t2 > EPSILON) {
-            let delta1 = -dot(relative, tangents.t0) / k_t1;
-            let delta2 = -dot(relative, tangents.t1) / k_t2;
+            let delta1 = -dot(relative, tangents.t0) / k_t1 * relax;
+            let delta2 = -dot(relative, tangents.t1) / k_t2 * relax;
             var next1 = point.impulse.y + delta1;
             var next2 = point.impulse.z + delta2;
             let max_friction = friction * point.impulse.x;
