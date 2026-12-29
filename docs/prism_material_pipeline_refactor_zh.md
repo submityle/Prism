@@ -4473,6 +4473,88 @@ revision、会把预览标脏，而不是只改一个 UI 标志。
 以 `InvalidXml` 拒绝，未知取值才走 `MalformedDocument`；⑤ 面板显示用连字符 `three-channel`，文档与
 `as_str()` 用下划线，二者有意不同（一个面向人、一个面向磁盘格式）。
 
+#### 17.7.61 L22：状态绑定改按稳定层身份定位（2026-12-29）
+
+§17.7.58 记下的限制①是“绑定按层索引定位，重排/删除层会让绑定指向错误的层”。这不是显示问题，
+而是**物理错误**：删掉一层后，绑在它的雨痕驱动会静默作用到相邻层上，画面看起来仍然“有反应”，
+只是反应出现在错的表面上。本轮给每层一个永不复用的身份，让绑定、编辑与文档都按身份寻址。
+
+##### 17.7.61.1 层身份
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 类型 | `layer_stack.rs:601` | `LayerIdentity(u64)`，`Display` → `L3`，`FromStr` 严格解析；`UNASSIGNED`(:605) 表示尚未插入栈的 `LayerSpec` |
+| 分配 | `LayerStack.next_identity` | `insert_layer` 总发新身份、**永不复用**；溢出报 `LimitExceeded { limit: "layer_identities" }` |
+| 访问 | `:1142`/`:1149`/`:1284` | `layer_index_of_identity`、`layer_by_identity`、`set_parameter_by_identity`，失败一律 `UnknownLayerIdentity { identity }`（Display `unknown layer identity L3`），**绝不**回退到位置 |
+| 校验 | `validate()` | 未分配身份、重复身份都是 `MalformedDocument` |
+| 位置变换 | `swap_layers`/`move_layer` | 只换位置、不改身份 |
+
+`LayerStack` 的手写 `PartialEq` **不比较**身份分配器：它是记账高水位，不是作者态，否则一份内容
+完全相同的文档会因为历史插入次数不同而比较不等。
+
+##### 17.7.61.2 XML：只在身份与解析序不一致时写出
+
+`<prism_layer>` 新增可选 `id="<u64>"`。旧文档没有该属性，读入时按解析顺序合成 `1..=n`；**写回时
+只对“身份 ≠ 解析序 `index + 1`”的层写出 `id`**。于是：
+
+- 从未重排过的文档（L14–L21 的所有 XML pin 与既有资产）往返**逐字节不变**；
+- 一旦发生过交换/删除/重插，那些层就带上显式 `id`，语义差异在磁盘上可见，也不需要升版本号；
+- `id="0"`、非数字、空串、`-1`、`1.5`、重复 `id`、未知属性全部 `MalformedDocument`。
+
+身份高水位不落盘，解析后取 `max(身份) + 1` 继续分配。
+
+##### 17.7.61.3 绑定：用版本号切分语义，而不是猜
+
+旧文档里 `layer="1"` 究竟是“索引 1”还是“身份 L1”，**字面上无法区分**。任何“缺省当索引”的
+猜测都会造成本任务要消灭的那类静默误绑，所以这里改成显式版本切分：
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 版本 | `state_binding.rs:131` | `STATE_BINDINGS_VERSION = 2`（身份寻址） |
+| 旧版 | `:137` | `STATE_BINDINGS_LEGACY_INDEX_VERSION = 1`（索引寻址），仅迁移入口接受 |
+| 严格入口 | `:830` | `from_xml`/`from_document*` 遇 version 1 报 `malformed_document` 并指路迁移入口 |
+| 迁移入口 | `:684` | `StateBindingSet::from_xml_with_legacy_indices(&LayerStack, …)`（含 `_document_` 变体）：version 1 按索引查栈换身份，越界 → `LegacyIndexOutsideStack { index, count }`（`code()` = `legacy_index_outside_stack`）；导出统一写 `version="2"` |
+| 哈希 | `:156` | `HASH_SCHEMA_VERSION` **2 → 3**，编码 `hasher.u64(identity.get())`，排序键 `(identity, parameter)` |
+
+**哈希值全部失效是预期后果**：身份从变长 usize 变成定宽 u64，语义也从“位置”变成“对象”，
+旧摘要继续保留只会让“同一份文档”在两个版本里给出相同哈希、掩盖差异。重排后同一身份集合的
+`content_hash` 不变，改一个身份则必然变化——这两条都有测试钉住。
+
+##### 17.7.61.4 编辑器
+
+面板绑定行改为 `state binding {kind} -> layer L2 (index 0) {parameter} [{min}, {max}]`，
+层被删除后显示 `layer L2 (removed)`；`material:state:add` 绑定**选中层的身份**，`material:undo`/
+`material:redo` 与选择仍按层 id 字符串传递，但绑定应用时按身份校验——因此“撤销掉一次插入”之后，
+指向被撤销层的绑定会明确报错而不是落到相邻层。
+
+##### 17.7.61.5 测试与验证
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p prism_render_material_authoring --lib --tests` | **263 passed / 0 failed**（18 个二进制，基线 254，+9） |
+| `cargo test -p prism_editor_app --lib` | **123 passed / 0 failed**（基线 122） |
+| `cargo test -p prism_render_material --lib` | **1124 passed / 0 failed**（未涉及该 crate，作回归） |
+
+主回归（`tests/state_binding.rs`）：`reorder_keeps_bindings_on_their_layers`——交换两层后，coat 的
+`film_thickness` 仍被驱动到 150.0、base 保持 0.0，移回原位后整栈相等；
+`removed_layer_identity_is_rejected_instead_of_rebound`——删掉被绑层后 `apply` 报
+`MissingLayer { layer, count }`，新插入的层拿到新身份且绑定继续失败，失败不改输入栈；
+`insertion_does_not_move_existing_bindings`、`content_hash_follows_identity_not_position`、
+`xml_round_trips_layer_identities`、`legacy_index_documents_migrate_through_the_stack`、
+`binding_layer_attribute_is_strict`。层身份本身由 `tests/layer_stack.rs` 的
+`layer_identities_are_monotonic_and_never_reused`、
+`xml_writes_only_identities_that_differ_from_the_parse_order`、
+`xml_layer_identity_attribute_is_strict` 三条覆盖，其中第一条明确断言“交换+移动不改身份、
+删除后身份不复用、按已删除身份查询返回 `UnknownLayerIdentity`”。
+
+##### 17.7.61.6 已知限制
+
+① **undo/redo 会重置身份高水位**：编辑历史存的是文档，回退后按 `max(身份) + 1` 继续，因此
+“只存在于被撤销编辑里的身份”可能被再次分配（插层 → 绑定 → undo → 再插，绑定会挂到新层上）。
+要彻底消除需在 session 或 XML 里持久化高水位；② `LayerStackWorkbench` 仍以层 id 字符串做选择，
+没有新增按身份的参数 API；③ 文档里没有“身份 → 名字”的历史表，改名不迁移绑定（绑定的是身份而非名字，
+所以改名不影响绑定，但改名本身仍有既有的重名规则）。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

@@ -4435,3 +4435,41 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
 7. 限制：非 directional 的 optical resolver 路径不含分层薄膜语义；报告不追踪调用方注入的
    `optical_response_source` 来源；纯 procedural 资产恒为三通道；重复属性在 XML 解析阶段以 `InvalidXml`
    拒绝，未知取值才走 `MalformedDocument`。
+
+## 8.80 2026-12-29 L22 状态绑定改按稳定层身份定位
+
+| 项 | 结果 |
+| --- | --- |
+| 代码落点 | `layer_stack.rs`（`LayerIdentity` :601、`UNASSIGNED` :605、`layer_index_of_identity` :1142、`layer_by_identity` :1149、`set_parameter_by_identity` :1284、`UnknownLayerIdentity` :2397）；`state_binding.rs`（`STATE_BINDINGS_VERSION=2` :131、`STATE_BINDINGS_LEGACY_INDEX_VERSION=1` :137、`HASH_SCHEMA_VERSION=3` :156、`from_xml_with_legacy_indices` :684、版本分派 :830、`LegacyIndexOutsideStack` :1206/:1258）；`material_panel.rs`（绑定行 :1020） |
+| authoring 测试 | `-p prism_render_material_authoring --lib --tests` **263 passed / 0 failed**（18 个二进制，基线 254） |
+| editor 测试 | `-p prism_editor_app --lib` **123 passed / 0 failed**（基线 122） |
+| material 回归 | `-p prism_render_material --lib` **1124 passed / 0 failed** |
+| 提交 | `529ecc58a6 feat(material): address state bindings by stable layer identity`（8 文件 +1317/−233） |
+
+1. 身份分配：`insert_layer` 总发新身份、永不复用，溢出报 `LimitExceeded{"layer_identities"}`；
+   `swap_layers`/`move_layer` 只换位置。`layer_identities_are_monotonic_and_never_reused` 断言
+   base=L1/coat=L2、交换+移动后身份不变、删除 coat 后新插层身份 > L2 且按已删除身份查询返回
+   `UnknownLayerIdentity`。
+2. XML 形态：`<prism_layer>` 的可选 `id` 只在“身份 ≠ 解析序 `index + 1`”时写出，因此从未重排过的
+   文档往返逐字节不变。`xml_writes_only_identities_that_differ_from_the_parse_order` 断言旧文档导出
+   不含 ` id="`、二次往返字节相同、交换后写出 `name="coat" id="1"` 与 `name="base" id="2"`、
+   重解析顺序 `[2, 1]`、插入 glaze 写出 `id="3"`。
+3. `id` 严格性：`xml_layer_identity_attribute_is_strict` 覆盖 `0`/`abc`/空串/`-1`/`1.5`/重复 `id="7"`/
+   未知属性 `hue`，全部 `MalformedDocument`。
+4. 绑定寻址：`reorder_keeps_bindings_on_their_layers`（交换后 coat 的 `film_thickness` 仍 150.0、
+   base 保持 0.0，移回原位整栈相等）与 `removed_layer_identity_is_rejected_instead_of_rebound`
+   （删层后 `apply` 报 `MissingLayer{layer,count}`、新插层身份不同且绑定继续失败、失败不改输入栈）
+   构成对 §17.7.58 限制①的主回归；另有 `insertion_does_not_move_existing_bindings`、
+   `content_hash_follows_identity_not_position`、`xml_round_trips_layer_identities`、
+   `legacy_index_documents_migrate_through_the_stack`、`binding_layer_attribute_is_strict`。
+5. 版本切分：`STATE_BINDINGS_VERSION = 2`（身份寻址）与 `STATE_BINDINGS_LEGACY_INDEX_VERSION = 1`
+   （索引寻址）显式区分，严格入口遇 version 1 报 `malformed_document` 并指路
+   `from_xml_with_legacy_indices`；迁移时越界索引报 `legacy_index_outside_stack`；导出统一写
+   `version="2"`。
+6. 哈希迁移：`HASH_SCHEMA_VERSION` 2 → 3，层引用编码从 `usize` 改成定宽 `u64`，旧摘要全部失效
+   （会在回归中体现为重算后的新值）；同身份集合重排后哈希不变、身份变化必然变哈希。
+7. 编辑器：`material_panel_state_binding_survives_removing_another_layer`（删 coat 后 time-up 仍成功，
+   行显示 `layer L1 (index 0)`）与 `material_panel_reports_a_removed_bound_layer`（删 base 后 status
+   以 `error:` 开头且含 `L1`，行显示 `layer L1 (removed)`，不含 `layer L2`，clear 可恢复）。
+8. 限制：undo/redo 会重置身份高水位（被撤销编辑里的身份可能再次分配）；workbench 仍以层 id 字符串
+   选择，无按身份的参数 API；文档不持久化高水位。
