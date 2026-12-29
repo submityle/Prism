@@ -2790,7 +2790,7 @@ mod composite_contract_tests {
                 .iter()
                 .map(|entry| entry.binding)
                 .collect::<Vec<_>>(),
-            vec![0, 1, 4, 5, 6]
+            (0..=9).collect::<Vec<_>>()
         );
         assert!(static_layout
             .entries
