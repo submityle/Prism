@@ -1205,35 +1205,24 @@ fn build_glint_stack(
 // convex combination `(1-d)*D_base*G_base + d*D_glint*G_glint` at the sampled
 // half-vector, so glint may only move the response by that bounded blend.
 //
-// IGNORED, measured failure. The glint-free limit of the same fixture agrees
-// exactly (`density = 0` reproduces the single-lobe response on both sides, so
-// the layered machinery itself is fine), but any non-zero density departs on the
-// direct lane of the first interface:
-// `glint_d0.5_s0.5_boundfalse: lane 0 GPU 1.2732395 CPU 1.3583211, abs 0.0851`.
+// A previous revision dropped the glinted specular lobe on the GPU direct lane
+// (GPU pinned to `1.2732395 = ROUGH_LIGHT[0] / pi` for every density/scale while
+// the oracle swept 1.308..28.245). Instrumenting the emitted body showed the
+// guards were all true (8/8 bits) and the gate opened, but the Smith visibility
+// lambdas `layer_rplv`/`layer_rqlv` came back as `1e6` even at normal incidence
+// where `cos <= 1e-6` is false. `emit_glint_reflection_lobe` (and the
+// anisotropic lobe) wrote `select(1.0e6, <lambda>, cos <= 1e-6)`, but WGSL
+// `select(f, t, cond)` returns `t` when `cond` holds, so the arms were inverted:
+// the 1e6 backstop applied in the ordinary case and collapsed the lobe to zero.
+// They now use `select(<lambda>, 1.0e6, cos <= 1e-6)` like `layer_lv/layer_ll`.
 //
-// A grid probe narrows this to one term. The GPU lands on
-// `1.2732395 = ROUGH_LIGHT[0] / pi` for every density (0.25/0.5/0.75), scale
-// (0.1/0.5/0.9), interface roughness (0.4/0.8) and layer count (1/2), while the
-// oracle moves from 1.308 to 28.245; that constant is exactly the Lambert term
-// for albedo one, so the glinted interface contributes no specular reflection at
-// all. `transmission` meanwhile matches the oracle bit-for-bit (relative error
-// 0.00000) in every glint case, so `eta`/`abs`/`thickness` and the layer
-// transport around them are intact. Zeroing the top surface's `base_color`
-// leaves the GPU at `1e-7` where the oracle keeps `0.0777`. Only the glinted
-// specular lobe is lost.
-//
-// The emitted body was dumped and read rather than guessed at:
-// `emit_glint_reflection_lobe` does emit `layer_rgr{id} = layer_fr{interface} *
-// sqrt(scale)`, the per-sub-lobe NDF/Smith lambdas and the `layer_rr{id}` select,
-// with the authored roughness still present as the static literal
-// `layer_rough{interface}`. So the loss happens at runtime in the shared helpers
-// the lobe feeds, not in the mixture expression: the remaining candidates are the
-// `layer_fr{interface} > 1e-6`-style guard on the interface alpha and the
-// `layer_sopen`/beams accumulation gate, which the isotropic path exercises with
-// different values. Settling it needs an instrumented response that writes
-// `layer_rr{id}` and the guard bits out, not another value-only comparison, which
-// is why the test stays present and skipped rather than loosened to hide the gap.
-#[ignore = "the glinted specular lobe is dropped on the GPU direct lane; see the comment"]
+// Tolerance: both sides evaluate the same two-scale GGX expression over the
+// same 8-lobe half-vector quadrature (the branch split is shared, not a source
+// of disagreement); what differs is the GPU's f32 evaluation order through the
+// NDF/Smith/Fresnel terms. Measured on this fixture: max_abs = 1.330e-3,
+// max_rel = 6.62e-4 on responses up to 28.2, so the shared
+// `ROUGH_RESPONSE_TOLERANCE` (3.0e-3) leaves a 2.3x margin over the observed
+// worst lane and stays the same contract bound as the other layered tests.
 #[test]
 fn physical_gpu_glinted_layers_match_cpu_across_density_and_scale() {
     use prism_render_material::InterfaceGlint;
@@ -1291,10 +1280,21 @@ fn physical_gpu_glinted_layers_match_cpu_across_density_and_scale() {
             &absorption,
             &thickness,
         );
-        let Some((f, _)) = rough_gpu_fixture(&stack.program, bound, &stack.terminals) else {
+        let Some((f, layout)) = rough_gpu_fixture(&stack.program, bound, &stack.terminals) else {
             return;
         };
-        let gpu = rough_gpu_run(&f, None, &stack.program, &stack.terminals, &[], None);
+        // A bound fixture reads its interface parameters from the parameter
+        // heap, so it has to be run with the compiled layout; passing `None`
+        // leaves the block unwritten and the shader's validation returns the
+        // invalid zero response.
+        let gpu = rough_gpu_run(
+            &f,
+            layout.as_ref(),
+            &stack.program,
+            &stack.terminals,
+            &[],
+            None,
+        );
         let expected = rough_cpu_response(&stack.program, &stack.terminals);
         let label = format!("glint_d{density}_s{scale}_bound{bound}");
         compare_rough_output(&label, &gpu, &expected, &mut max_abs, &mut max_rel);
@@ -1309,6 +1309,10 @@ fn physical_gpu_glinted_layers_match_cpu_across_density_and_scale() {
             "{label}: the mixture did not change the CPU response ({moved})"
         );
     }
+    assert!(
+        max_abs < ROUGH_RESPONSE_TOLERANCE,
+        "glint GPU vs CPU: max_abs={max_abs:e} max_rel={max_rel:e} tolerance={ROUGH_RESPONSE_TOLERANCE:e}"
+    );
     eprintln!("[glint-gpu] max_abs={max_abs:e} max_rel={max_rel:e}");
 }
 

@@ -1466,7 +1466,7 @@ fn emit_anisotropic_reflection_lobe(
         "let layer_ran{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rad{id}=layer_rat{id}*layer_rab{id}*(({hx}/layer_rat{id})*({hx}/layer_rat{id})+({hy}/layer_rab{id})*({hy}/layer_rab{id})+layer_ran{id}*layer_ran{id});let layer_rd{id}=layer_rat{id}*layer_rab{id}/max(3.14159274*layer_rad{id}*layer_rad{id},1.0e-8);"
     ));
     out.push_str(&format!(
-        "let layer_rlv{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rco{id}*layer_rco{id},1.0e-12),0.0))-1.0),layer_rco{id}<=1.0e-6);let layer_rll{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rci{id}*layer_rci{id},1.0e-12),0.0))-1.0),layer_rci{id}<=1.0e-6);",
+        "let layer_rlv{id}=select(0.5*(sqrt(max(1.0+{}/max(layer_rco{id}*layer_rco{id},1.0e-12),0.0))-1.0),1.0e6,layer_rco{id}<=1.0e-6);let layer_rll{id}=select(0.5*(sqrt(max(1.0+{}/max(layer_rci{id}*layer_rci{id},1.0e-12),0.0))-1.0),1.0e6,layer_rci{id}<=1.0e-6);",
         slope(&vx, &vy),
         slope(&lx, &ly),
     ));
@@ -1561,7 +1561,7 @@ fn emit_glint_reflection_lobe(
             format!("(({at}*{along})*({at}*{along})+({ab}*{across})*({ab}*{across}))")
         };
         format!(
-            "let layer_r{tag}q{id}=max(({roughness})*({roughness}),1.0e-4);let {at}=max(layer_r{tag}q{id}/{aspect:?},1.0e-3);let {ab}=max(layer_r{tag}q{id}*{aspect:?},1.0e-3);let layer_r{tag}an{id}=clamp(layer_rnh{id},0.0,1.0);let layer_r{tag}ad{id}={at}*{ab}*(({hx}/{at})*({hx}/{at})+({hy}/{ab})*({hy}/{ab})+layer_r{tag}an{id}*layer_r{tag}an{id});let layer_r{tag}nd{id}={at}*{ab}/max(3.14159274*layer_r{tag}ad{id}*layer_r{tag}ad{id},1.0e-8);let layer_r{tag}lv{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rco{id}*layer_rco{id},1.0e-12),0.0))-1.0),layer_rco{id}<=1.0e-6);let layer_r{tag}ll{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rci{id}*layer_rci{id},1.0e-12),0.0))-1.0),layer_rci{id}<=1.0e-6);",
+            "let layer_r{tag}q{id}=max(({roughness})*({roughness}),1.0e-4);let {at}=max(layer_r{tag}q{id}/{aspect:?},1.0e-3);let {ab}=max(layer_r{tag}q{id}*{aspect:?},1.0e-3);let layer_r{tag}an{id}=clamp(layer_rnh{id},0.0,1.0);let layer_r{tag}ad{id}={at}*{ab}*(({hx}/{at})*({hx}/{at})+({hy}/{ab})*({hy}/{ab})+layer_r{tag}an{id}*layer_r{tag}an{id});let layer_r{tag}nd{id}={at}*{ab}/max(3.14159274*layer_r{tag}ad{id}*layer_r{tag}ad{id},1.0e-8);let layer_r{tag}lv{id}=select(0.5*(sqrt(max(1.0+{}/max(layer_rco{id}*layer_rco{id},1.0e-12),0.0))-1.0),1.0e6,layer_rco{id}<=1.0e-6);let layer_r{tag}ll{id}=select(0.5*(sqrt(max(1.0+{}/max(layer_rci{id}*layer_rci{id},1.0e-12),0.0))-1.0),1.0e6,layer_rci{id}<=1.0e-6);",
             slope(&vx, &vy),
             slope(&lx, &ly),
         )
