@@ -30,6 +30,40 @@ pub struct LightingReceiverView {
     pub device_generation: u64,
 }
 
+impl LightingReceiverView {
+    /// Whether this view can shade a receiver at `position`.
+    ///
+    /// The host publishes one receiver list for the whole frame, so each view
+    /// has to keep only the receivers its own pixels can reach: tracing another
+    /// view's receivers would lend this view indirect light from geometry it
+    /// cannot see. The test is deliberately conservative — a receiver is
+    /// rejected only when it is clearly behind or outside the clip volume, and
+    /// a non-finite receiver is kept so an unknown producer input keeps the
+    /// existing conservative ray footprint instead of disappearing.
+    #[must_use]
+    pub fn selects_receiver(&self, position: [f32; 3]) -> bool {
+        if !position.iter().all(|value| value.is_finite()) {
+            return true;
+        }
+        // NDC margin: receivers bleeding across the frustum edge still shade
+        // frontier pixels through halfspace/blur, so keep them.
+        const MARGIN: f32 = 0.5;
+        let [x, y, z] = position;
+        let m = &self.clip_from_world;
+        let clip_w = m[0][3] * x + m[1][3] * y + m[2][3] * z + m[3][3];
+        if !(clip_w > f32::EPSILON) {
+            return false;
+        }
+        let clip_x = (m[0][0] * x + m[1][0] * y + m[2][0] * z + m[3][0]) / clip_w;
+        let clip_y = (m[0][1] * x + m[1][1] * y + m[2][1] * z + m[3][1]) / clip_w;
+        let depth = (m[0][2] * x + m[1][2] * y + m[2][2] * z + m[3][2]) / clip_w;
+        clip_x.abs() <= 1.0 + MARGIN
+            && clip_y.abs() <= 1.0 + MARGIN
+            && depth >= -MARGIN
+            && depth <= 1.0 + MARGIN
+    }
+}
+
 /// Why the native frame cannot authenticate an automatic receiver view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReceiverViewRejection {

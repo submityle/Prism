@@ -347,3 +347,92 @@ fn a_device_generation_change_retires_every_view_slot() {
         "recovery must not reuse the previous device's hit output"
     );
 }
+
+/// A view's own clip volume decides which published receivers it may shade.
+#[test]
+fn a_view_selects_only_the_receivers_its_clip_volume_can_reach() {
+    let view = |translation: f32| LightingReceiverView {
+        camera: camera(1),
+        clip_from_world: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [translation, 0.0, 0.0, 1.0],
+        ],
+        extent: [64, 64],
+        frame_index: 1,
+        device_generation: 7,
+    };
+    let left = view(0.0);
+    let right = view(-10.0);
+    assert!(left.selects_receiver([0.0, 0.0, 0.5]));
+    assert!(!left.selects_receiver([10.0, 0.0, 0.5]));
+    assert!(right.selects_receiver([10.0, 0.0, 0.5]));
+    assert!(!right.selects_receiver([0.0, 0.0, 0.5]));
+    // Receivers just outside the frustum edge stay: they can still shade
+    // frontier pixels through halfspace/blur.
+    assert!(left.selects_receiver([1.1, 0.0, 0.5]));
+    // A receiver behind the camera makes clip w non-positive and is rejected.
+    let behind = LightingReceiverView {
+        clip_from_world: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -1.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ],
+        ..left
+    };
+    assert!(!behind.selects_receiver([0.0, 0.0, 0.5]));
+    // An unknown (non-finite) receiver is kept rather than silently dropped.
+    assert!(left.selects_receiver([f32::NAN, 0.0, 0.5]));
+}
+
+/// Two views with different receiver sets must trace different work: separate
+/// ray streams, separate hit streams and separate ray counts.
+#[test]
+fn two_views_with_different_receivers_trace_different_work() {
+    let (device, queue) = null_pair();
+    let erased: Arc<dyn RenderDevice + Send + Sync> = device.clone();
+    let mut state = LightingTraceState::default();
+    let first_input = scene(vec![101, 102], 4);
+    let second_input = scene(vec![201, 202], 2);
+    let first_surfaces = surfaces();
+    let second_surfaces = surfaces();
+    let views = vec![
+        request(GiViewKey::new(camera(1), 1), &first_input, &first_surfaces),
+        request(GiViewKey::new(camera(2), 1), &second_input, &second_surfaces),
+    ];
+    let trace = state.prepare_views(GiFrameInput {
+        views: &views,
+        frame_index: 1,
+        device_generation: 7,
+        device: Arc::clone(&erased),
+        queue: &queue,
+        material_evaluator: None,
+        budget: GiViewBudget::default(),
+    });
+
+    assert_eq!(trace.diagnostics.views_traced, 2);
+    assert_eq!(
+        trace.diagnostics.traced_rays, 12,
+        "2 surfaces * 4 rays + 2 surfaces * 2 rays"
+    );
+    assert_eq!(
+        trace.views[0].outcome,
+        GiViewOutcome::Traced {
+            rays: 8,
+            slot_reused: false
+        }
+    );
+    assert_eq!(
+        trace.views[1].outcome,
+        GiViewOutcome::Traced {
+            rays: 4,
+            slot_reused: false
+        }
+    );
+    let first = trace.views[0].recorder.as_ref().expect("first view traced");
+    let second = trace.views[1].recorder.as_ref().expect("second view traced");
+    assert_ne!(first.rays.id, second.rays.id, "views must not share ray input");
+    assert_ne!(first.hits.id, second.hits.id, "views must not share hit output");
+}
