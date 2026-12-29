@@ -2293,6 +2293,53 @@ fn append_target_graph(
         );
     }
 
+    // Accumulate this frame's GI into the view's own history before anything
+    // reads the output.
+    //
+    // Gated on the same `run_gi` the dispatch uses, and on the lane existing:
+    // a frame that did not trace has left `gi_output` zeroed (`prepare` writes
+    // `ZERO_OUTPUT` every frame), so blending it would fade the image toward
+    // black instead of reusing radiance.
+    if lighting.run_gi
+        && let Some(temporal) = lighting.gi_temporal
+    {
+        let history = buffers.import(
+            graph,
+            "prism-lighting-gi-history",
+            BufferDesc::new(
+                crate::lighting_gpu::GI_HISTORY_BYTES,
+                BufferUsages::STORAGE,
+            ),
+            temporal.history,
+        );
+        let temporal_params = buffers.import(
+            graph,
+            "prism-lighting-gi-temporal-params",
+            BufferDesc::new(
+                crate::lighting_gpu::GI_TEMPORAL_PARAM_BYTES,
+                BufferUsages::UNIFORM,
+            ),
+            temporal.params,
+        );
+        graph.add_compute_pass(
+            "prism-lighting-gi-temporal-blend",
+            PassFlags::SIDE_EFFECT,
+            |builder| {
+                let _previous = builder.read_storage_buffer(gi_output);
+                let _history = builder.write_storage_buffer(history);
+                let _params = builder.read_uniform(temporal_params);
+                let _surfaces = builder.read_storage_buffer(surfaces);
+                gi_output = builder.write_storage_buffer(gi_output);
+                move |context| {
+                    context
+                        .set_compute_pipeline(temporal.pipeline)
+                        .set_compute_bind_group(0, temporal.bind_group, Vec::new())
+                        .dispatch(temporal.workgroups(), 1, 1);
+                }
+            },
+        );
+    }
+
     buffers.publish(lighting.gi_output, gi_output);
 
     // Shadow casters, recorded immediately before the composite that samples

@@ -6414,6 +6414,12 @@ pub(crate) struct LightingGpuPass {
     pub reflection: crate::reflection::resources::ReflectionBindings,
     /// Why the reflection lane reads zero for this view, if it does.
     pub reflection_fallback: Option<crate::reflection::resources::ReflectionFallback>,
+    /// This view's temporal blend dispatch, when the view owns a history lane.
+    ///
+    /// `None` also covers "nothing to blend this frame": a camera whose GI pass
+    /// did not run has no fresh radiance to accumulate, and blending the zeroed
+    /// output into history would fade the image instead of reusing it.
+    pub gi_temporal: Option<GiTemporalPass>,
     /// Target-specific group-1 binding. It is populated only by the
     /// canonical material-aware target pass.
     pub composite_target_bind_group: Option<BindGroupId>,
@@ -7820,6 +7826,7 @@ where
             composite_material_resources: bundle.composite_material_resources,
             reflection: bundle.reflection.bindings,
             reflection_fallback: None,
+            gi_temporal: None,
             composite_target_bind_group: None,
             response_output: BufferId::from_parts(0, 0),
             response_output_size_bytes: 0,
@@ -8415,7 +8422,7 @@ where
             }
             let output = device_dyn.create_buffer(&BufferDescriptor::new(
                 OUTPUT_BYTES,
-                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             ));
             runtime.queue().write_buffer(output, 0, &ZERO_OUTPUT);
             let bind_group = device_dyn.create_bind_group(&BindGroupDescriptor {
@@ -8480,6 +8487,15 @@ where
         let lane = cache.lanes.get(&view)?;
         pass.gi_output = lane.output;
         pass.gi_bind_group = lane.bind_group;
+        // Resolved under the same lock as the lane itself: a second acquisition
+        // would deadlock, and the two must agree on the lane anyway.
+        pass.gi_temporal = (pass.candidate_surface_count != 0).then(|| GiTemporalPass {
+            pipeline: self.bundle.current().gi_temporal_pipeline,
+            bind_group: lane.blend_bind_group,
+            history: lane.history,
+            params: self.bundle.current().gi_temporal_params,
+            surfaces: pass.candidate_surface_count,
+        });
         Some(pass)
     }
 
@@ -8505,6 +8521,8 @@ where
         Some(GiTemporalPass {
             pipeline: bundle.gi_temporal_pipeline,
             bind_group: lane.blend_bind_group,
+            history: lane.history,
+            params: bundle.gi_temporal_params,
             surfaces,
         })
     }
@@ -8535,11 +8553,16 @@ where
 }
 
 /// One view's GI temporal blend dispatch.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct GiTemporalPass {
     /// Pipeline shared by every lane.
     pub pipeline: prism_render_driver::ComputePipelineId,
     /// Group bound to this view's history and output.
     pub bind_group: prism_render_driver::BindGroupId,
+    /// This view's history buffer, so the frame graph can order the write.
+    pub history: prism_render_driver::BufferId,
+    /// Frame-global blend parameters (surface count, cap, reset).
+    pub params: prism_render_driver::BufferId,
     /// Number of surfaces to blend.
     pub surfaces: u32,
 }
@@ -10720,4 +10743,9 @@ mod reflection_layout_tests {
 #[cfg(test)]
 mod gi_view_lane_tests {
     include!("../text/unit/lighting_gpu_view_lanes.rs");
+}
+
+#[cfg(test)]
+mod gi_temporal_lane_tests {
+    include!("../text/unit/lighting_gpu_gi_temporal.rs");
 }
