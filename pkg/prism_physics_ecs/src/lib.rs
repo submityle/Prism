@@ -1,6 +1,8 @@
 //! Native, renderer-independent fixed-step physics. See the crate README for
 //! ownership, coordinate-space, lifecycle and external-world mutation contracts.
 
+#![forbid(unsafe_code)]
+
 pub mod aero_batch;
 pub mod articulation;
 pub mod assembly;
