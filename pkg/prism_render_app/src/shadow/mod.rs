@@ -49,3 +49,11 @@ pub use composite::{
 pub use caster::{ShadowCasterBatch, batch_shadow_casters, record_shadow_caster_batch};
 pub use frame::{ShadowGpuResources, ShadowPrepared};
 pub use map::{SHADOW_GROUP, ShadowMapPool, ShadowMapPoolError};
+
+// The full-frame GPU shadow acceptance renders a real app frame (directional
+// light, caster pass, composite readback), so its body lives in `text/unit`
+// per the repository's test layout rule.
+#[cfg(test)]
+mod shadow_gpu {
+    include!("../../text/unit/shadow_gpu.rs");
+}
