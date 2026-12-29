@@ -135,7 +135,10 @@ mod world;
 
 pub use error::{LatchedFailure, ResidentRigidError};
 pub use scene::{DEFAULT_FRICTION, ResidentBody, ResidentShape, ResidentWorldConfig};
-pub use world::{GpuResidentRigidWorld, ResidentBodySnapshot, ResidentMetrics};
+pub use world::{
+    GpuResidentRigidWorld, ResidentBodySnapshot, ResidentContactManifoldSnapshot,
+    ResidentContactPointSnapshot, ResidentMetrics,
+};
 
 /// Body flag: the body moves under forces (it has a positive inverse mass).
 pub(crate) const FLAG_DYNAMIC: u32 = 1;
@@ -238,12 +241,19 @@ pub fn validate_scene(
 /// documented support matrix cannot drift apart.
 #[must_use]
 pub(crate) fn pair_is_supported(a: ResidentShape, b: ResidentShape) -> bool {
-    matches!(
-        (a, b),
+    match (a, b) {
+        // Two infinite planes have no bounded contact patch, and the broad phase
+        // never emits a halfspace/halfspace pair (`owner_pairs` skips halfspace
+        // partners). Accepting the scene would silently produce no contact at
+        // all, so the pair stays a construction error.
+        (ResidentShape::Halfspace { .. }, ResidentShape::Halfspace { .. }) => false,
         (ResidentShape::Halfspace { .. }, _)
-            | (_, ResidentShape::Halfspace { .. })
-            | (ResidentShape::Sphere { .. }, ResidentShape::Sphere { .. })
-    )
+        | (_, ResidentShape::Halfspace { .. })
+        | (ResidentShape::Sphere { .. }, ResidentShape::Sphere { .. })
+        | (ResidentShape::Sphere { .. }, ResidentShape::Box { .. })
+        | (ResidentShape::Box { .. }, ResidentShape::Sphere { .. })
+        | (ResidentShape::Box { .. }, ResidentShape::Box { .. }) => true,
+    }
 }
 
 #[cfg(test)]
@@ -276,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn a_box_mixed_with_a_sphere_is_rejected() {
+    fn a_box_mixed_with_a_sphere_is_accepted() {
         let bodies = [
             ResidentBody::halfspace(Vec3::Y, 0.0),
             ResidentBody::solid_box(
@@ -287,14 +297,11 @@ mod tests {
             ),
             sphere(2.0),
         ];
-        assert!(matches!(
-            validate_scene(&bodies, ResidentWorldConfig::default()),
-            Err(ResidentRigidError::UnsupportedPair { .. })
-        ));
+        assert!(validate_scene(&bodies, ResidentWorldConfig::default()).is_ok());
     }
 
     #[test]
-    fn two_boxes_are_rejected() {
+    fn two_boxes_are_accepted() {
         let bodies = [
             ResidentBody::halfspace(Vec3::Y, 0.0),
             ResidentBody::static_box(Vec3::new(0.0, 1.0, 0.0), glam::Quat::IDENTITY, Vec3::splat(0.5)),
@@ -305,6 +312,12 @@ mod tests {
                 1000.0,
             ),
         ];
+        assert!(validate_scene(&bodies, ResidentWorldConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn two_halfspaces_are_rejected() {
+        let bodies = [ResidentBody::halfspace(Vec3::Y, 0.0), ResidentBody::halfspace(Vec3::NEG_Y, 0.0)];
         assert!(matches!(
             validate_scene(&bodies, ResidentWorldConfig::default()),
             Err(ResidentRigidError::UnsupportedPair { .. })

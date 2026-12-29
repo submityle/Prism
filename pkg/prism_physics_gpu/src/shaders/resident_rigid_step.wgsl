@@ -664,11 +664,471 @@ fn broadphase_fill(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Narrow phase
 // ---------------------------------------------------------------------------
 
+struct BoxSphereContact {
+    // Unit normal pointing from the box surface toward the sphere centre.
+    normal: vec3<f32>,
+    // World-space contact point, always on the box surface.
+    point: vec3<f32>,
+    // Positive penetration depth along `normal`.
+    depth: f32,
+    hit: bool,
+};
+
+// Closest-point sphere/box test evaluated in the box's local frame. Exact for
+// the face, edge, and vertex features: the clamped local centre is the closest
+// box point, and the residual is the surface normal there. When the centre lies
+// inside the box the residual vanishes, so that branch exits through the
+// nearest face instead of normalising a zero vector.
+fn box_sphere_contact(
+    center: vec3<f32>,
+    radius: f32,
+    box_pos: vec3<f32>,
+    box_rot: vec4<f32>,
+    half: vec3<f32>,
+) -> BoxSphereContact {
+    var contact = BoxSphereContact(vec3<f32>(0.0, 1.0, 0.0), center, 0.0, false);
+    let local = q_rot(q_conj(box_rot), center - box_pos);
+    let clamped = clamp(local, -half, half);
+    let delta = local - clamped;
+    let dist = length(delta);
+    if (dist > EPSILON) {
+        if (dist > radius) {
+            return contact;
+        }
+        contact.normal = q_rot(box_rot, delta / dist);
+        contact.point = box_pos + q_rot(box_rot, clamped);
+        contact.depth = radius - dist;
+        contact.hit = true;
+        return contact;
+    }
+    // Centre inside the box: push out through the face with the least to travel.
+    var gap = half.x - abs(local.x);
+    var axis = 0u;
+    if (half.y - abs(local.y) < gap) {
+        gap = half.y - abs(local.y);
+        axis = 1u;
+    }
+    if (half.z - abs(local.z) < gap) {
+        gap = half.z - abs(local.z);
+        axis = 2u;
+    }
+    var face_normal = vec3<f32>(0.0, 1.0, 0.0);
+    var face_point = local;
+    if (axis == 0u) {
+        let side = select(-1.0, 1.0, local.x >= 0.0);
+        face_normal = vec3<f32>(side, 0.0, 0.0);
+        face_point.x = side * half.x;
+    } else if (axis == 1u) {
+        let side = select(-1.0, 1.0, local.y >= 0.0);
+        face_normal = vec3<f32>(0.0, side, 0.0);
+        face_point.y = side * half.y;
+    } else {
+        let side = select(-1.0, 1.0, local.z >= 0.0);
+        face_normal = vec3<f32>(0.0, 0.0, side);
+        face_point.z = side * half.z;
+    }
+    contact.normal = q_rot(box_rot, face_normal);
+    contact.point = box_pos + q_rot(box_rot, face_point);
+    contact.depth = radius + gap;
+    contact.hit = true;
+    return contact;
+}
+
+// Box/box manifold: separating-axis test over the six face axes and nine
+// edge-cross axes, then either reference-face clipping (up to four points) or a
+// single edge/edge point. Face axes win near-ties because the cross-axis test is
+// only an approximation (its separation is inflated by the sine of the angle
+// between the axes), and choosing an edge there would report phantom depth.
+//
+// All iteration orders are fixed and every tie is broken by first-encounter, so
+// the same pair always yields the same points in the same order: the warm-start
+// cache in this file indexes points by slot and relies on that.
+struct ClipFace {
+    v: array<vec3<f32>, 8>,
+    n: u32,
+};
+
+struct BoxBoxManifold {
+    // Unit normal pointing from body b toward body a.
+    normal: vec3<f32>,
+    points: array<vec3<f32>, MAX_POINTS>,
+    depths: array<f32, MAX_POINTS>,
+    count: u32,
+};
+
+fn axis_component(v: vec3<f32>, i: u32) -> f32 {
+    if (i == 1u) {
+        return v.y;
+    }
+    if (i == 2u) {
+        return v.z;
+    }
+    return v.x;
+}
+
+fn box_axes(rot: vec4<f32>) -> array<vec3<f32>, 3> {
+    return array<vec3<f32>, 3>(
+        q_rot(rot, vec3<f32>(1.0, 0.0, 0.0)),
+        q_rot(rot, vec3<f32>(0.0, 1.0, 0.0)),
+        q_rot(rot, vec3<f32>(0.0, 0.0, 1.0)),
+    );
+}
+
+// Area of the box face whose outward normal is axis `axis`; used only to break
+// reference-face ties toward the larger face.
+fn face_area(half: vec3<f32>, axis: u32) -> f32 {
+    if (axis == 1u) {
+        return half.x * half.z;
+    }
+    if (axis == 2u) {
+        return half.x * half.y;
+    }
+    return half.y * half.z;
+}
+
+// Sutherland-Hodgman clip of one convex face against the half-space
+// `dot(p, n) <= d`. Output order follows the input order and the crossing points
+// keep the edge order they were generated in, so the result is reproducible.
+fn clip_face(input: ClipFace, n: vec3<f32>, d: f32) -> ClipFace {
+    var face = input;
+    var out = ClipFace();
+    if (face.n == 0u) {
+        return out;
+    }
+    for (var i = 0u; i < face.n; i = i + 1u) {
+        let current = face.v[i];
+        let next = face.v[(i + 1u) % face.n];
+        let dc = dot(current, n) - d;
+        let dn = dot(next, n) - d;
+        if (dc <= 0.0) {
+            if (out.n < 8u) {
+                out.v[out.n] = current;
+                out.n = out.n + 1u;
+            }
+        }
+        if ((dc <= 0.0) != (dn <= 0.0)) {
+            if (out.n < 8u) {
+                let t = dc / (dc - dn);
+                out.v[out.n] = current + (next - current) * t;
+                out.n = out.n + 1u;
+            }
+        }
+    }
+    return out;
+}
+
+fn box_box_manifold(
+    a_pos: vec3<f32>,
+    a_axes: array<vec3<f32>, 3>,
+    a_half: vec3<f32>,
+    b_pos: vec3<f32>,
+    b_axes: array<vec3<f32>, 3>,
+    b_half: vec3<f32>,
+) -> BoxBoxManifold {
+    var result = BoxBoxManifold();
+    let delta = a_pos - b_pos;
+
+    // Face axes first: the minimum penetration among them is the reference
+    // candidate, and an edge only wins when it is clearly shallower.
+    var face_best = 1.0e30;
+    var face_reference = 0u;  // 1 = a, 2 = b
+    var face_axis = 0u;
+    var overlap_a = 1.0e30;
+    var axis_a = 0u;
+    var overlap_b = 1.0e30;
+    var axis_b = 0u;
+    var edge_best = 1.0e30;
+    var edge_axis = 0u;
+    var edge_valid = false;
+
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        let axis = a_axes[i];
+        var radius_b = 0.0;
+        for (var j = 0u; j < 3u; j = j + 1u) {
+            radius_b = radius_b + abs(dot(b_axes[j], axis)) * axis_component(b_half, j);
+        }
+        let overlap = (axis_component(a_half, i) + radius_b) - abs(dot(delta, axis));
+        if (overlap < 0.0) {
+            return result;
+        }
+        if (overlap < overlap_a) {
+            overlap_a = overlap;
+            axis_a = i;
+        }
+    }
+    for (var j = 0u; j < 3u; j = j + 1u) {
+        let axis = b_axes[j];
+        var radius_a = 0.0;
+        for (var i = 0u; i < 3u; i = i + 1u) {
+            radius_a = radius_a + abs(dot(a_axes[i], axis)) * axis_component(a_half, i);
+        }
+        let overlap = (axis_component(b_half, j) + radius_a) - abs(dot(delta, axis));
+        if (overlap < 0.0) {
+            return result;
+        }
+        if (overlap < overlap_b) {
+            overlap_b = overlap;
+            axis_b = j;
+        }
+    }
+    // Both candidates describe the same contact plane whenever the two
+    // overlaps agree, and then the larger reference face is the better choice:
+    // the incident face fits inside it, so the clipped patch is exactly the
+    // incident rectangle's four corners. Choosing the smaller face instead
+    // clips the larger rectangle twice and truncates an octagon to four
+    // arbitrary vertices, which puts the impulse centroid off the contact
+    // centroid and makes a resting box creep and yaw.
+    face_best = overlap_a;
+    face_reference = 1u;
+    face_axis = axis_a;
+    if (overlap_b < overlap_a) {
+        face_best = overlap_b;
+        face_reference = 2u;
+        face_axis = axis_b;
+    }
+    let tie_tolerance = 1.0e-3 + 0.02 * max(overlap_a, overlap_b);
+    if (abs(overlap_a - overlap_b) <= tie_tolerance) {
+        if (face_area(b_half, axis_b) > face_area(a_half, axis_a)) {
+            face_best = overlap_b;
+            face_reference = 2u;
+            face_axis = axis_b;
+        } else {
+            face_best = overlap_a;
+            face_reference = 1u;
+            face_axis = axis_a;
+        }
+    }
+    for (var i = 0u; i < 3u; i = i + 1u) {
+        for (var j = 0u; j < 3u; j = j + 1u) {
+            let raw = cross(a_axes[i], b_axes[j]);
+            let length_raw = length(raw);
+            if (length_raw < 1.0e-5) {
+                continue;
+            }
+            let axis = raw / length_raw;
+            var radius_a = 0.0;
+            for (var k = 0u; k < 3u; k = k + 1u) {
+                radius_a = radius_a + abs(dot(a_axes[k], axis)) * axis_component(a_half, k);
+            }
+            var radius_b = 0.0;
+            for (var k = 0u; k < 3u; k = k + 1u) {
+                radius_b = radius_b + abs(dot(b_axes[k], axis)) * axis_component(b_half, k);
+            }
+            let overlap = (radius_a + radius_b) - abs(dot(delta, axis));
+            if (overlap < 0.0) {
+                return result;
+            }
+            if (overlap < edge_best) {
+                edge_best = overlap;
+                edge_axis = i * 3u + j;
+                edge_valid = true;
+            }
+        }
+    }
+
+    if (edge_valid && edge_best < 0.98 * face_best - 0.001) {
+        // Edge/edge: the deepest feature is a pair of crossing edges, so the
+        // manifold is the single point where they come closest.
+        let i = edge_axis / 3u;
+        let j = edge_axis % 3u;
+        let dir_a = a_axes[i];
+        let dir_b = b_axes[j];
+        let half_a = axis_component(a_half, i);
+        let half_b = axis_component(b_half, j);
+        var normal = cross(dir_a, dir_b);
+        normal = normal / length(normal);
+        if (dot(normal, delta) < 0.0) {
+            normal = -normal;
+        }
+        // Supporting edges: the corners furthest along the contact normal on
+        // each side.
+        var origin_a = a_pos;
+        for (var k = 0u; k < 3u; k = k + 1u) {
+            if (k == i) {
+                continue;
+            }
+            let side = select(-1.0, 1.0, dot(normal, a_axes[k]) >= 0.0);
+            origin_a = origin_a + a_axes[k] * (axis_component(a_half, k) * side);
+        }
+        var origin_b = b_pos;
+        for (var k = 0u; k < 3u; k = k + 1u) {
+            if (k == j) {
+                continue;
+            }
+            let side = select(-1.0, 1.0, dot(-normal, b_axes[k]) >= 0.0);
+            origin_b = origin_b + b_axes[k] * (axis_component(b_half, k) * side);
+        }
+        let offset = origin_a - origin_b;
+        let dirs = dot(dir_a, dir_b);
+        let along_a = dot(dir_a, offset);
+        let along_b = dot(dir_b, offset);
+        let denominator = 1.0 - dirs * dirs;
+        var s = 0.0;
+        if (denominator > 1.0e-6) {
+            s = (dirs * along_b - along_a) / denominator;
+        }
+        s = clamp(s, -half_a, half_a);
+        var t = clamp(dirs * s + along_b, -half_b, half_b);
+        s = clamp(dirs * t - along_a, -half_a, half_a);
+        result.points[0] = (origin_a + dir_a * s + origin_b + dir_b * t) * 0.5;
+        result.depths[0] = edge_best;
+        result.count = 1u;
+        result.normal = normal;
+        return result;
+    }
+
+    // Face case: `normal` points from b toward a, so the reference box's face
+    // has outward normal `-normal` when a is the reference and `+normal` when b
+    // is. `reference_outward` always points away from the reference solid, into
+    // the incident box.
+    var normal = a_axes[face_axis];
+    if (face_reference == 2u) {
+        normal = b_axes[face_axis];
+    }
+    if (dot(normal, delta) < 0.0) {
+        normal = -normal;
+    }
+    var reference_pos = a_pos;
+    var reference_half = a_half;
+    var reference_axes = a_axes;
+    var incident_pos = b_pos;
+    var incident_half = b_half;
+    var incident_axes = b_axes;
+    var reference_outward = -normal;
+    if (face_reference == 2u) {
+        reference_pos = b_pos;
+        reference_half = b_half;
+        reference_axes = b_axes;
+        incident_pos = a_pos;
+        incident_half = a_half;
+        incident_axes = a_axes;
+        reference_outward = normal;
+    }
+    // Incident face: the one whose outward normal most opposes the reference
+    // face normal.
+    var incident_axis = 0u;
+    var incident_alignment = -1.0;
+    for (var k = 0u; k < 3u; k = k + 1u) {
+        let alignment = abs(dot(reference_outward, incident_axes[k]));
+        if (alignment > incident_alignment) {
+            incident_alignment = alignment;
+            incident_axis = k;
+        }
+    }
+    let facing = dot(reference_outward, incident_axes[incident_axis]);
+    let incident_outward = incident_axes[incident_axis] * select(1.0, -1.0, facing >= 0.0);
+    let side_u = (incident_axis + 1u) % 3u;
+    let side_v = (incident_axis + 2u) % 3u;
+    let centre = incident_pos
+        + incident_outward * axis_component(incident_half, incident_axis);
+    let extent_u = axis_component(incident_half, side_u);
+    let extent_v = axis_component(incident_half, side_v);
+    let axis_u = incident_axes[side_u];
+    let axis_v = incident_axes[side_v];
+    var face = ClipFace();
+    face.n = 4u;
+    face.v[0] = centre + axis_u * extent_u + axis_v * extent_v;
+    face.v[1] = centre - axis_u * extent_u + axis_v * extent_v;
+    face.v[2] = centre - axis_u * extent_u - axis_v * extent_v;
+    face.v[3] = centre + axis_u * extent_u - axis_v * extent_v;
+    // Clip to the reference face's side planes so only the overlapping patch
+    // survives.
+    for (var r = 0u; r < 3u; r = r + 1u) {
+        if (r == face_axis) {
+            continue;
+        }
+        let axis = reference_axes[r];
+        let extent = axis_component(reference_half, r);
+        let centre_projection = dot(reference_pos, axis);
+        face = clip_face(face, axis, centre_projection + extent);
+        face = clip_face(face, -axis, -centre_projection + extent);
+        if (face.n == 0u) {
+            return result;
+        }
+    }
+    let plane_offset =
+        dot(reference_outward, reference_pos) + axis_component(reference_half, face_axis);
+    // Gather every clipped vertex inside the reference face, then take one
+    // extreme vertex per quadrant of the patch plane. `MAX_POINTS` is a
+    // platform cap, not a geometric bound: two cubes rotated relative to each
+    // other clip to an octagon whenever they overlap partially, and every one of
+    // those vertices sits at the same depth. Spending the four slots on the
+    // polygon's leading vertices then concentrates the whole normal impulse on a
+    // single corner arc -- the patch centroid lands a corner's width away from
+    // the contact centre, so the pair is torqued until the stack launches. One
+    // point per quadrant spreads the impulse over the patch instead, and the
+    // four extreme vertices of a convex patch are exactly what a stable
+    // manifold needs.
+    var poly: array<vec3<f32>, 8>;
+    var poly_depth: array<f32, 8>;
+    var poly_count = 0u;
+    for (var i = 0u; i < face.n; i = i + 1u) {
+        let point = face.v[i];
+        let depth = plane_offset - dot(reference_outward, point);
+        if (depth <= 0.0) {
+            continue;
+        }
+        poly[poly_count] = point;
+        poly_depth[poly_count] = depth;
+        poly_count = poly_count + 1u;
+    }
+    result.normal = normal;
+    if (poly_count == 0u) {
+        return result;
+    }
+    // Quadrants are read off the reference box's own side axes, so the split is
+    // a property of the reference face and does not rotate with the incident
+    // body.
+    let lateral = reference_axes[(face_axis + 1u) % 3u];
+    let vertical = reference_axes[(face_axis + 2u) % 3u];
+    var centroid = vec3<f32>(0.0);
+    for (var i = 0u; i < poly_count; i = i + 1u) {
+        centroid = centroid + poly[i];
+    }
+    centroid = centroid / f32(poly_count);
+    var quadrant_best = array<u32, MAX_POINTS>(0u, 0u, 0u, 0u);
+    var quadrant_far = array<f32, MAX_POINTS>(-1.0, -1.0, -1.0, -1.0);
+    for (var i = 0u; i < poly_count; i = i + 1u) {
+        let offset = poly[i] - centroid;
+        let quadrant = select(0u, 1u, dot(offset, lateral) < 0.0)
+            + select(0u, 2u, dot(offset, vertical) < 0.0);
+        let distance = length(offset);
+        if (distance > quadrant_far[quadrant]) {
+            quadrant_far[quadrant] = distance;
+            quadrant_best[quadrant] = i;
+        }
+    }
+    // Points are emitted quadrant-ascending and then sorted deepest-first, so
+    // the index a warm start keys its carried impulse by stays put while the
+    // pose barely moves.
+    for (var quadrant = 0u; quadrant < MAX_POINTS; quadrant = quadrant + 1u) {
+        if (quadrant_far[quadrant] < 0.0) {
+            continue;
+        }
+        let slot = result.count;
+        result.points[slot] = poly[quadrant_best[quadrant]];
+        result.depths[slot] = poly_depth[quadrant_best[quadrant]];
+        result.count = result.count + 1u;
+        var k = result.count - 1u;
+        while (k > 0u && result.depths[k - 1u] < result.depths[k]) {
+            let swap_point = result.points[k - 1u];
+            result.points[k - 1u] = result.points[k];
+            result.points[k] = swap_point;
+            let swap_depth = result.depths[k - 1u];
+            result.depths[k - 1u] = result.depths[k];
+            result.depths[k] = swap_depth;
+            k = k - 1u;
+        }
+    }
+    return result;
+}
+
 // Resolves one candidate pair into a contact manifold in place.
 //
-// Supported pairs are sphere/sphere, sphere/halfspace, and box/halfspace -- the
-// shapes whose analytic manifold is exact. Anything else raises the unsupported
-// flag instead of falling back to a silently wrong contact.
+// Supported pairs are sphere/sphere, sphere/halfspace, sphere/box,
+// box/halfspace and box/box -- the shapes whose analytic manifold is exact.
+// Anything else raises the unsupported flag instead of falling back to a
+// silently wrong contact.
 @compute @workgroup_size(64)
 fn narrow_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
@@ -743,7 +1203,13 @@ fn narrow_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
                 + axes[0] * (half.x * sx)
                 + axes[1] * (half.y * sy)
                 + axes[2] * (half.z * sz);
-            let depth = dot(world, pn) - b.shape.w;
+            // Penetration of this corner, not its height above the plane. The
+            // halfspace's solid is `dot(x, n) <= offset`, so a corner inside it
+            // satisfies `offset - dot(world, n) > 0`. Taking the height instead
+            // (the sign this kernel shipped with, unexercised) keeps the four
+            // corners *above* the plane and reports a full box-height of
+            // penetration, which launches a resting box upward.
+            let depth = b.shape.w - dot(world, pn);
             if (depth <= 0.0) {
                 continue;
             }
@@ -780,6 +1246,44 @@ fn narrow_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
             return;
         }
         normal = pn;
+    } else if (ka == SHAPE_SPHERE && kb == SHAPE_BOX) {
+        let contact = box_sphere_contact(
+            a.pos.xyz, a.shape.x, b.pos.xyz, b.rot, b.shape.xyz,
+        );
+        if (!contact.hit) {
+            return;
+        }
+        normal = contact.normal;
+        count = 1u;
+        points[0] = contact.point;
+        depths[0] = contact.depth;
+    } else if (ka == SHAPE_BOX && kb == SHAPE_SPHERE) {
+        let contact = box_sphere_contact(
+            b.pos.xyz, b.shape.x, a.pos.xyz, a.rot, a.shape.xyz,
+        );
+        if (!contact.hit) {
+            return;
+        }
+        normal = -contact.normal;
+        count = 1u;
+        points[0] = contact.point;
+        depths[0] = contact.depth;
+    } else if (ka == SHAPE_BOX && kb == SHAPE_BOX) {
+        let box_patch = box_box_manifold(
+            a.pos.xyz, box_axes(a.rot), a.shape.xyz,
+            b.pos.xyz, box_axes(b.rot), b.shape.xyz,
+        );
+        if (box_patch.count == 0u) {
+            return;
+        }
+        normal = box_patch.normal;
+        count = box_patch.count;
+        for (var j = 0u; j < MAX_POINTS; j = j + 1u) {
+            if (j < count) {
+                points[j] = box_patch.points[j];
+                depths[j] = box_patch.depths[j];
+            }
+        }
     } else {
         atomicOr(&counters[COUNTER_UNSUPPORTED], 1u);
         return;

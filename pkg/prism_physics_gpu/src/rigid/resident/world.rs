@@ -67,7 +67,7 @@ use crate::context::{GpuContext, GpuFault};
 use crate::xpbd::SoftParams;
 
 use super::error::{LatchedFailure, ResidentRigidError};
-use super::layout::{COUNTER_ARRAY_LEN, GpuBody, GpuParams};
+use super::layout::{COUNTER_ARRAY_LEN, GpuBody, GpuImpulse, GpuManifold, GpuParams, MAX_POINTS};
 use super::scene::{ResidentBody, ResidentShape, ResidentWorldConfig};
 use super::validate_scene;
 
@@ -213,6 +213,42 @@ pub struct ResidentBodySnapshot {
     pub angular_velocity: Vec3,
     /// Whether the device considers the body asleep at this point.
     pub asleep: bool,
+}
+
+/// One contact point a frame built, as read back for diagnosis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentContactPointSnapshot {
+    /// Contact anchor in body a's frame.
+    pub local_a: Vec3,
+    /// Contact anchor in body b's frame.
+    pub local_b: Vec3,
+    /// Separation at frame start (`-penetration`, negative while overlapping).
+    pub base_separation: f32,
+    /// Separation re-linearised against the pose the solver last saw.
+    pub live_separation: f32,
+    /// Penetration depth the narrow phase measured.
+    pub penetration: f32,
+    /// Accumulated normal and tangent impulse.
+    pub impulse: Vec3,
+    /// Impulse the last solve pass applied, in world space.
+    pub applied: Vec3,
+}
+
+/// One contact manifold a frame built, as read back for diagnosis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentContactManifoldSnapshot {
+    /// Body index on the a side.
+    pub body_a: u32,
+    /// Body index on the b side.
+    pub body_b: u32,
+    /// Point count actually in use.
+    pub count: u32,
+    /// Contact normal, pointing from body b toward body a.
+    pub normal: Vec3,
+    /// Friction, restitution and the frame-start approach speed.
+    pub material: Vec3,
+    /// The points in use.
+    pub points: [ResidentContactPointSnapshot; MAX_POINTS],
 }
 
 /// One frame's device-measured work counters.
@@ -1850,6 +1886,115 @@ impl GpuResidentRigidWorld {
                 linear_velocity: body.linear_velocity(),
                 angular_velocity: body.angular_velocity(),
                 asleep: body.is_asleep(),
+            })
+            .collect())
+    }
+
+    /// Copies the pair slots, the manifolds the last frame built and the impulses
+    /// it applied back to the host.
+    ///
+    /// Diagnosis only: this is the frame-level ground truth a scene comparison
+    /// needs when a manifold misbehaves, and it counts as a host sync like any
+    /// other readback.
+    pub fn read_contacts(
+        &mut self,
+    ) -> Result<Vec<ResidentContactManifoldSnapshot>, ResidentRigidError> {
+        self.refuse_if_poisoned()?;
+
+        let pairs = self
+            .latest_metrics()
+            .map_or(self.pair_capacity, |metrics| metrics.pairs);
+
+        let manifold_bytes = u64::from(self.pair_capacity) * MANIFOLD_BYTES;
+        let impulse_bytes =
+            u64::from(self.pair_capacity) * MAX_POINTS as u64 * IMPULSE_BYTES;
+        let manifold_staging = buffer::staging(
+            &self.device,
+            "resident-rigid-contact-staging",
+            manifold_bytes,
+        );
+        let impulse_staging = buffer::staging(
+            &self.device,
+            "resident-rigid-impulse-staging",
+            impulse_bytes,
+        );
+        // `step` flips the parity after submitting, so the buffer it just wrote is
+        // the one the flipped index no longer names.
+        let last = if self.parity == 0 {
+            &self.manifold_b
+        } else {
+            &self.manifold_a
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("resident-rigid-read-contacts"),
+            });
+        buffer::copy(&mut encoder, last, &manifold_staging, manifold_bytes);
+        buffer::copy(&mut encoder, &self.impulses, &impulse_staging, impulse_bytes);
+        self.queue.submit([encoder.finish()]);
+        self.host_syncs += 1;
+
+        let packed = buffer::try_read_back::<GpuManifold>(
+            &self.ctx,
+            &manifold_staging,
+            "resident-rigid.read_contacts",
+        )
+        .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
+        let applied = buffer::try_read_back::<GpuImpulse>(
+            &self.ctx,
+            &impulse_staging,
+            "resident-rigid.read_contacts",
+        )
+        .map_err(|fault| ResidentRigidError::DeviceFault { fault })?;
+
+        Ok((0..pairs as usize)
+            .map(|slot| {
+                let manifold = packed[slot];
+                ResidentContactManifoldSnapshot {
+                    body_a: manifold.ab[0],
+                    body_b: manifold.ab[1],
+                    count: manifold.ab[2],
+                    normal: Vec3::new(
+                        manifold.normal[0],
+                        manifold.normal[1],
+                        manifold.normal[2],
+                    ),
+                    material: Vec3::new(
+                        manifold.material[0],
+                        manifold.material[1],
+                        manifold.material[2],
+                    ),
+                    points: std::array::from_fn(|index| {
+                        let point = manifold.points[index];
+                        let applied = applied[slot * MAX_POINTS + index];
+                        ResidentContactPointSnapshot {
+                            local_a: Vec3::new(
+                                point.local_a[0],
+                                point.local_a[1],
+                                point.local_a[2],
+                            ),
+                            local_b: Vec3::new(
+                                point.local_b[0],
+                                point.local_b[1],
+                                point.local_b[2],
+                            ),
+                            base_separation: point.sep[0],
+                            live_separation: point.sep[1],
+                            penetration: point.sep[2],
+                            impulse: Vec3::new(
+                                point.impulse[0],
+                                point.impulse[1],
+                                point.impulse[2],
+                            ),
+                            applied: Vec3::new(
+                                applied.p[0],
+                                applied.p[1],
+                                applied.p[2],
+                            ),
+                        }
+                    }),
+                }
             })
             .collect())
     }

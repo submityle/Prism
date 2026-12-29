@@ -67,23 +67,33 @@ fn a_single_box_over_a_halfspace_is_supported() {
 }
 
 #[test]
-fn a_box_mixed_with_a_sphere_is_rejected() {
-    let error = validate_scene(&[sphere(2.0), boxed(2.0), ground()], ResidentWorldConfig::default())
-        .expect_err("sphere/box needs a clipped manifold the resident phase does not have");
-    match error {
-        ResidentRigidError::UnsupportedPair { a, b } => {
-            println!("rejected pair {a}/{b}");
-            assert!(a != b, "a mixed-kind rejection must name both kinds");
-        }
-        other => panic!("unexpected error {other}"),
-    }
+fn a_box_mixed_with_a_sphere_is_supported() {
+    validate_scene(&[sphere(2.0), boxed(2.0), ground()], ResidentWorldConfig::default())
+        .expect("sphere/box resolves through the closest-point kernel");
 }
 
 #[test]
-fn two_boxes_are_rejected() {
-    let error = validate_scene(&[boxed(2.0), boxed(4.0), ground()], ResidentWorldConfig::default())
-        .expect_err("box/box needs a clipped manifold");
-    assert!(matches!(error, ResidentRigidError::UnsupportedPair { .. }));
+fn two_boxes_are_supported() {
+    validate_scene(&[boxed(2.0), boxed(4.0), ground()], ResidentWorldConfig::default())
+        .expect("box/box resolves through the clipped-face kernel");
+}
+
+#[test]
+fn two_halfspaces_are_rejected() {
+    // The last unsupported pair: the broad phase never emits it and there is no
+    // bounded contact patch between two infinite planes.
+    let error = validate_scene(
+        &[ResidentBody::halfspace(Vec3::Y, 0.0), ResidentBody::halfspace(Vec3::NEG_Y, 0.0)],
+        ResidentWorldConfig::default(),
+    )
+    .expect_err("halfspace/halfspace has no resident kernel");
+    match error {
+        ResidentRigidError::UnsupportedPair { a, b } => {
+            println!("rejected pair {a}/{b}");
+            assert_eq!(a, b, "the rejection names the same kind twice");
+        }
+        other => panic!("unexpected error {other}"),
+    }
 }
 
 #[test]
@@ -198,12 +208,12 @@ fn a_zero_pair_capacity_is_rejected() {
 #[test]
 fn the_support_matrix_matches_the_documented_one() {
     // Every unordered pair of dynamic kinds, over a ground, against the matrix
-    // the module docs promise: sphere/sphere and either kind against a
-    // halfspace, nothing else.
+    // the module docs promise: every combination of sphere, box and halfspace
+    // except halfspace/halfspace.
     let cases = [
         (sphere(2.0), sphere(4.0), true, "sphere/sphere"),
-        (boxed(2.0), boxed(4.0), false, "box/box"),
-        (sphere(2.0), boxed(2.0), false, "sphere/box"),
+        (boxed(2.0), boxed(4.0), true, "box/box"),
+        (sphere(2.0), boxed(2.0), true, "sphere/box"),
         (sphere(2.0), ground(), true, "sphere/halfspace"),
         (boxed(2.0), ground(), true, "box/halfspace"),
     ];
