@@ -48,6 +48,7 @@ const MAX_POINTS: u32 = 4u;
 const SHAPE_SPHERE: u32 = 0u;
 const SHAPE_BOX: u32 = 1u;
 const SHAPE_HALFSPACE: u32 = 2u;
+const SHAPE_CAPSULE: u32 = 3u;
 
 const FLAG_DYNAMIC: u32 = 1u;
 const FLAG_ASLEEP: u32 = 2u;
@@ -70,6 +71,18 @@ const OVERFLOW_INCIDENCE_CAPACITY: u32 = 2u;
 
 const EPSILON: f32 = 1.1920929e-7;
 const MAX_RECOVERY_SPEED: f32 = 3.0;
+
+// Capsule narrow-phase tolerances. Each one mirrors the constant the matching
+// `CPU` twin in `crate::narrowphase` uses, so both paths make the same
+// degenerate decisions instead of agreeing only to within an epsilon.
+const CAPSULE_SEGMENT_EPS2: f32 = 1.0e-12;
+const CAPSULE_COINCIDENT_EPS2: f32 = 1.0e-12;
+const CAPSULE_PARALLEL_SIN2: f32 = 1.2e-3;
+const CAPSULE_OVERLAP_EPS: f32 = 1.0e-6;
+const CAPSULE_SEP_EPS2: f32 = 1.0e-12;
+const CAPSULE_AXIS_EPS2: f32 = 1.0e-12;
+const CAPSULE_INSIDE_EPS2: f32 = 1.0e-12;
+const CAPSULE_CLIP_T_EPS: f32 = 1.0e-9;
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -106,7 +119,10 @@ struct Body {
     inv_inertia: vec4<f32>,
     // Sphere: (radius, 0, 0, 0). Box: half extents xyz. Halfspace: unit world
     // plane normal xyz and plane offset in w (solid is `dot(x, n) <= w`).
+    // Capsule: endpoint a xyz in body-local space and the radius in w.
     shape: vec4<f32>,
+    // Capsule: endpoint b xyz in body-local space. Zero for every other shape.
+    shape_ext: vec4<f32>,
     // Frame-start position (substep linearisation reference).
     pos0: vec4<f32>,
     // Frame-start orientation.
@@ -471,6 +487,12 @@ fn update_aabb(@builtin(global_invocation_id) gid: vec3<u32>) {
         let extent = abs(c0) * body.shape.x + abs(c1) * body.shape.y + abs(c2) * body.shape.z;
         lo = lo - extent;
         hi = hi + extent;
+    } else if (kind == SHAPE_CAPSULE) {
+        // The exact box of a swept sphere: the box of the two segment ends,
+        // grown by the radius on every side.
+        let segment = capsule_shape(body);
+        lo = min(segment.start, segment.end) - vec3<f32>(segment.radius);
+        hi = max(segment.start, segment.end) + vec3<f32>(segment.radius);
     }
     // Halfspaces keep a degenerate box: they are never tree candidates.
     aabb_min[i] = vec4<f32>(lo, 0.0);
@@ -881,7 +903,7 @@ fn box_box_manifold(
     }
     // Both candidates describe the same contact plane whenever the two
     // overlaps agree, and then the larger reference face is the better choice:
-    // the incident face fits inside it, so the clipped patch is exactly the
+    // the incident face fits inside it, so the clipped result is exactly the
     // incident rectangle's four corners. Choosing the smaller face instead
     // clips the larger rectangle twice and truncates an octagon to four
     // arbitrary vertices, which puts the impulse centroid off the contact
@@ -1039,7 +1061,7 @@ fn box_box_manifold(
     face.v[1] = centre - axis_u * extent_u + axis_v * extent_v;
     face.v[2] = centre - axis_u * extent_u - axis_v * extent_v;
     face.v[3] = centre + axis_u * extent_u - axis_v * extent_v;
-    // Clip to the reference face's side planes so only the overlapping patch
+    // Clip to the reference face's side planes so only the overlapping result
     // survives.
     for (var r = 0u; r < 3u; r = r + 1u) {
         if (r == face_axis) {
@@ -1057,15 +1079,15 @@ fn box_box_manifold(
     let plane_offset =
         dot(reference_outward, reference_pos) + axis_component(reference_half, face_axis);
     // Gather every clipped vertex inside the reference face, then take one
-    // extreme vertex per quadrant of the patch plane. `MAX_POINTS` is a
+    // extreme vertex per quadrant of the result plane. `MAX_POINTS` is a
     // platform cap, not a geometric bound: two cubes rotated relative to each
     // other clip to an octagon whenever they overlap partially, and every one of
     // those vertices sits at the same depth. Spending the four slots on the
     // polygon's leading vertices then concentrates the whole normal impulse on a
-    // single corner arc -- the patch centroid lands a corner's width away from
+    // single corner arc -- the result centroid lands a corner's width away from
     // the contact centre, so the pair is torqued until the stack launches. One
-    // point per quadrant spreads the impulse over the patch instead, and the
-    // four extreme vertices of a convex patch are exactly what a stable
+    // point per quadrant spreads the impulse over the result instead, and the
+    // four extreme vertices of a convex result are exactly what a stable
     // manifold needs.
     var poly: array<vec3<f32>, 8>;
     var poly_depth: array<f32, 8>;
@@ -1131,11 +1153,653 @@ fn box_box_manifold(
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// Capsule narrow phase
+// ---------------------------------------------------------------------------
+//
+// A capsule is a segment swept by a radius. The segment is stored in
+// body-local space -- endpoint a in `shape.xyz`, endpoint b in
+// `shape_ext.xyz` -- with the radius in `shape.w`, so both ends follow the body
+// orientation. The resident body position is the centre of mass, so the segment
+// is required to be centred on it (the host check rejects anything else), which
+// is what keeps the inertia diagonal and the contact kinematics consistent.
+//
+// Every routine below mirrors the `CPU` twin in `crate::narrowphase` operation
+// for operation. Each helper documents which way its own normal points; the
+// resident convention (b toward a) is applied at the `narrow_phase` branch, not
+// inside the helper, so a helper can be compared against its twin directly.
+
+struct CapsuleShape {
+    // World-space segment endpoints and radius.
+    start: vec3<f32>,
+    end: vec3<f32>,
+    radius: f32,
+};
+
+// Unit normal, world-space contact point and positive depth from one helper.
+// `normal` points from the *other* shape toward the capsule for the
+// box and sphere helpers, and from capsule a toward capsule b for the
+// capsule/capsule helper; see each function's comment.
+struct CapsuleContact {
+    normal: vec3<f32>,
+    point: vec3<f32>,
+    depth: f32,
+    hit: bool,
+};
+
+// Up to `MAX_POINTS` contact points sharing one normal.
+struct CapsulePatch {
+    normal: vec3<f32>,
+    points: array<vec3<f32>, MAX_POINTS>,
+    depths: array<f32, MAX_POINTS>,
+    count: u32,
+};
+
+fn capsule_shape(body: Body) -> CapsuleShape {
+    return CapsuleShape(
+        body.pos.xyz + q_rot(body.rot, body.shape.xyz),
+        body.pos.xyz + q_rot(body.rot, body.shape_ext.xyz),
+        body.shape.w,
+    );
+}
+
+fn empty_capsule_patch() -> CapsulePatch {
+    var result: CapsulePatch;
+    result.normal = vec3<f32>(0.0, 1.0, 0.0);
+    result.points = array<vec3<f32>, MAX_POINTS>(
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+    );
+    result.depths = array<f32, MAX_POINTS>(0.0, 0.0, 0.0, 0.0);
+    result.count = 0u;
+    return result;
+}
+
+fn single_capsule_patch(contact: CapsuleContact) -> CapsulePatch {
+    var result = empty_capsule_patch();
+    result.normal = contact.normal;
+    result.points[0] = contact.point;
+    result.depths[0] = contact.depth;
+    result.count = 1u;
+    return result;
+}
+
+// Closest point to `point` on the segment `start`..`end`, clamped to the span.
+fn closest_on_segment(point: vec3<f32>, start: vec3<f32>, end: vec3<f32>) -> vec3<f32> {
+    let span = end - start;
+    let length2 = dot(span, span);
+    if (length2 <= CAPSULE_SEGMENT_EPS2) {
+        return start;
+    }
+    return start + span * clamp(dot(point - start, span) / length2, 0.0, 1.0);
+}
+
+struct SegmentClosest {
+    // Closest point on the first segment.
+    first: vec3<f32>,
+    // Closest point on the second segment.
+    second: vec3<f32>,
+};
+
+// Closest point pair between two segments, the clamped Ericson routine its twin
+// uses: every division is guarded, so parallel and degenerate segments take a
+// stable fallback instead of dividing by zero.
+fn closest_pt_segment_segment(
+    p1: vec3<f32>, q1: vec3<f32>, p2: vec3<f32>, q2: vec3<f32>,
+) -> SegmentClosest {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = dot(d1, d1);
+    let e = dot(d2, d2);
+    let f = dot(d2, r);
+    var s = 0.0;
+    var t = 0.0;
+    if (a <= CAPSULE_SEGMENT_EPS2 && e <= CAPSULE_SEGMENT_EPS2) {
+        // Both segments degenerate to points.
+        s = 0.0;
+        t = 0.0;
+    } else if (a <= CAPSULE_SEGMENT_EPS2) {
+        // First segment degenerate: project its point onto the second.
+        s = 0.0;
+        t = clamp(f / e, 0.0, 1.0);
+    } else {
+        let c = dot(d1, r);
+        if (e <= CAPSULE_SEGMENT_EPS2) {
+            // Second segment degenerate: project its point onto the first.
+            t = 0.0;
+            s = clamp(-c / a, 0.0, 1.0);
+        } else {
+            let b = dot(d1, d2);
+            let denom = a * e - b * b;
+            var s0 = 0.0;
+            if (denom > CAPSULE_SEGMENT_EPS2) {
+                s0 = clamp((b * f - c * e) / denom, 0.0, 1.0);
+            }
+            let t0 = (b * s0 + f) / e;
+            if (t0 < 0.0) {
+                t = 0.0;
+                s = clamp(-c / a, 0.0, 1.0);
+            } else if (t0 > 1.0) {
+                t = 1.0;
+                s = clamp((b - c) / a, 0.0, 1.0);
+            } else {
+                t = t0;
+                s = s0;
+            }
+        }
+    }
+    return SegmentClosest(p1 + d1 * s, p2 + d2 * t);
+}
+
+// Capsule against a sphere. The normal points from the capsule axis toward the
+// sphere centre, matching `sphere_capsule_contact` in `crate::narrowphase`.
+fn capsule_sphere_contact(
+    capsule: CapsuleShape,
+    center: vec3<f32>,
+    sphere_radius: f32,
+) -> CapsuleContact {
+    var contact = CapsuleContact(vec3<f32>(1.0, 0.0, 0.0), center, 0.0, false);
+    let closest = closest_on_segment(center, capsule.start, capsule.end);
+    let delta = center - closest;
+    let distance2 = dot(delta, delta);
+    let sum_radius = sphere_radius + capsule.radius;
+    // Strict overlap: an exactly touching pair carries no penetration.
+    if (distance2 >= sum_radius * sum_radius) {
+        return contact;
+    }
+    var normal = vec3<f32>(1.0, 0.0, 0.0);
+    var distance = 0.0;
+    if (distance2 > CAPSULE_COINCIDENT_EPS2) {
+        distance = sqrt(distance2);
+        normal = delta / distance;
+    }
+    let depth = sum_radius - distance;
+    contact.normal = normal;
+    contact.depth = depth;
+    // Midway through the overlap, measured from the sphere centre.
+    contact.point = center - normal * (sphere_radius - depth * 0.5);
+    contact.hit = true;
+    return contact;
+}
+
+// Capsule against capsule. The normal points from capsule `a` toward capsule
+// `b`, matching `capsule_capsule_contact` in `crate::narrowphase`.
+fn capsule_capsule_contact(a: CapsuleShape, b: CapsuleShape) -> CapsuleContact {
+    var contact = CapsuleContact(vec3<f32>(1.0, 0.0, 0.0), a.start, 0.0, false);
+    let closest = closest_pt_segment_segment(a.start, a.end, b.start, b.end);
+    let delta = closest.second - closest.first;
+    let distance2 = dot(delta, delta);
+    let sum_radius = a.radius + b.radius;
+    if (distance2 >= sum_radius * sum_radius) {
+        return contact;
+    }
+    var normal = vec3<f32>(1.0, 0.0, 0.0);
+    var distance = 0.0;
+    if (distance2 > CAPSULE_COINCIDENT_EPS2) {
+        distance = sqrt(distance2);
+        normal = delta / distance;
+    }
+    let depth = sum_radius - distance;
+    contact.normal = normal;
+    contact.depth = depth;
+    contact.point = closest.first + normal * (a.radius - depth * 0.5);
+    contact.hit = true;
+    return contact;
+}
+
+// Squared distance from `a + d * t` to the box with half extents `half`.
+fn segment_box_distance2(
+    a: vec3<f32>,
+    d: vec3<f32>,
+    t: f32,
+    half: vec3<f32>,
+) -> f32 {
+    let point = a + d * t;
+    let excess = point - clamp(point, -half, half);
+    return dot(excess, excess);
+}
+
+// Parameters at which the segment `a + d * t` crosses the two slab planes of one
+// axis, clamped to the segment. A segment parallel to the slab contributes the
+// degenerate pair `[0, 0]`, which then cannot split an interval.
+fn segment_box_crossings(origin: f32, direction: f32, extent: f32) -> vec2<f32> {
+    if (direction * direction <= CAPSULE_AXIS_EPS2) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let inverse = 1.0 / direction;
+    return vec2<f32>(
+        clamp((extent - origin) * inverse, 0.0, 1.0),
+        clamp((-extent - origin) * inverse, 0.0, 1.0),
+    );
+}
+
+// Selection sort of the eight break parameters, ties in generation order.
+fn segment_box_sort(values: array<f32, 8>) -> array<f32, 8> {
+    var sorted = values;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        var smallest = i;
+        for (var j = i + 1u; j < 8u; j = j + 1u) {
+            if (sorted[j] < sorted[smallest]) {
+                smallest = j;
+            }
+        }
+        let swapped = sorted[i];
+        sorted[i] = sorted[smallest];
+        sorted[smallest] = swapped;
+    }
+    return sorted;
+}
+
+// Stationary point of the squared distance inside one piece of the segment,
+// i.e. between two consecutive break parameters. Outside the box the squared
+// distance is piecewise quadratic in `t`; on a piece where the active face set
+// is fixed it is `alpha * t^2 + 2 * half_beta * t + const`, so the minimiser is
+// `-half_beta / alpha`, clamped to the piece.
+fn segment_box_piece_vertex(
+    a: vec3<f32>,
+    d: vec3<f32>,
+    half: vec3<f32>,
+    t_lo: f32,
+    t_hi: f32,
+    t_mid: f32,
+) -> f32 {
+    let point = a + d * t_mid;
+    var alpha = 0.0;
+    var half_beta = 0.0;
+    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+        let coordinate = axis_component(point, axis);
+        let extent = axis_component(half, axis);
+        var offset = 0.0;
+        if (coordinate > extent) {
+            offset = axis_component(a, axis) - extent;
+        } else if (coordinate < -extent) {
+            offset = axis_component(a, axis) + extent;
+        } else {
+            // Inert axis: the point is inside this slab, so it contributes
+            // nothing to the squared distance.
+            continue;
+        }
+        let direction = axis_component(d, axis);
+        alpha = alpha + direction * direction;
+        half_beta = half_beta + direction * offset;
+    }
+    if (alpha <= CAPSULE_AXIS_EPS2) {
+        return t_lo;
+    }
+    return clamp(-half_beta / alpha, t_lo, t_hi);
+}
+
+// Parameter of the point on the segment `a`..`b` (in the box frame) closest to
+// the box: every slab crossing is a break parameter, and each piece between two
+// consecutive breaks contributes its clamped vertex. Candidates update the best
+// only on a strict improvement, so ties keep the earlier parameter and both
+// paths break ties identically.
+fn segment_box_closest_t(a: vec3<f32>, b: vec3<f32>, half: vec3<f32>) -> f32 {
+    let d = b - a;
+    let cx = segment_box_crossings(a.x, d.x, half.x);
+    let cy = segment_box_crossings(a.y, d.y, half.y);
+    let cz = segment_box_crossings(a.z, d.z, half.z);
+    let breaks = segment_box_sort(
+        array<f32, 8>(0.0, 1.0, cx.x, cx.y, cy.x, cy.y, cz.x, cz.y),
+    );
+    var best_t = breaks[0];
+    var best_distance2 = segment_box_distance2(a, d, best_t, half);
+    for (var i = 1u; i < 8u; i = i + 1u) {
+        let t_lo = breaks[i - 1u];
+        let t_hi = breaks[i];
+        let distance2_hi = segment_box_distance2(a, d, t_hi, half);
+        if (distance2_hi < best_distance2) {
+            best_distance2 = distance2_hi;
+            best_t = t_hi;
+        }
+        if (t_hi > t_lo) {
+            let t_vertex = segment_box_piece_vertex(
+                a, d, half, t_lo, t_hi, 0.5 * (t_lo + t_hi),
+            );
+            let distance2_vertex = segment_box_distance2(a, d, t_vertex, half);
+            if (distance2_vertex < best_distance2) {
+                best_distance2 = distance2_vertex;
+                best_t = t_vertex;
+            }
+        }
+    }
+    return best_t;
+}
+
+// Project both capsule endpoints into the box frame, returning them as `start`
+// and `end` of a capsule whose radius is unchanged. The normal of the
+// resulting contact is therefore expressed in the box frame.
+fn capsule_in_box_frame(
+    capsule: CapsuleShape,
+    center: vec3<f32>,
+    axes: array<vec3<f32>, 3>,
+) -> CapsuleShape {
+    let d0 = capsule.start - center;
+    let d1 = capsule.end - center;
+    return CapsuleShape(
+        vec3<f32>(dot(d0, axes[0]), dot(d0, axes[1]), dot(d0, axes[2])),
+        vec3<f32>(dot(d1, axes[0]), dot(d1, axes[1]), dot(d1, axes[2])),
+        capsule.radius,
+    );
+}
+
+// Capsule against box. The normal points from the box toward the capsule (it
+// pushes the capsule out), matching `capsule_obb_contact` in
+// `crate::narrowphase`.
+fn capsule_box_contact(
+    capsule: CapsuleShape,
+    center: vec3<f32>,
+    axes: array<vec3<f32>, 3>,
+    half: vec3<f32>,
+) -> CapsuleContact {
+    var contact = CapsuleContact(vec3<f32>(0.0, 1.0, 0.0), center, 0.0, false);
+    let local = capsule_in_box_frame(capsule, center, axes);
+    let t = segment_box_closest_t(local.start, local.end, half);
+    let axis_point = local.start + (local.end - local.start) * t;
+    let nearest = clamp(axis_point, -half, half);
+    let diff = axis_point - nearest;
+    let distance2 = dot(diff, diff);
+    let radius = capsule.radius;
+    var normal = vec3<f32>(0.0, 1.0, 0.0);
+    var point = nearest;
+    var depth = 0.0;
+    if (distance2 > CAPSULE_INSIDE_EPS2) {
+        // The closest axis point is outside the box: the nearest feature is the
+        // clamped point itself.
+        let distance = sqrt(distance2);
+        if (distance >= radius) {
+            return contact;
+        }
+        normal = diff / distance;
+        depth = radius - distance;
+    } else {
+        // The closest axis point is inside the box: exit through the least
+        // penetrated face, exactly as the sphere/box inside branch does.
+        let excess = half - abs(axis_point);
+        var axis = 0u;
+        var least = excess.x;
+        if (excess.y < least) {
+            least = excess.y;
+            axis = 1u;
+        }
+        if (excess.z < least) {
+            least = excess.z;
+            axis = 2u;
+        }
+        let sign = select(-1.0, 1.0, axis_component(axis_point, axis) >= 0.0);
+        normal = vec3<f32>(
+            select(0.0, sign, axis == 0u),
+            select(0.0, sign, axis == 1u),
+            select(0.0, sign, axis == 2u),
+        );
+        let face = sign * axis_component(half, axis);
+        point = axis_point;
+        if (axis == 0u) {
+            point.x = face;
+        } else if (axis == 1u) {
+            point.y = face;
+        } else {
+            point.z = face;
+        }
+        depth = radius + least;
+    }
+    contact.normal = axes[0] * normal.x + axes[1] * normal.y + axes[2] * normal.z;
+    contact.depth = depth;
+    contact.point = center + axes[0] * point.x + axes[1] * point.y + axes[2] * point.z;
+    contact.hit = true;
+    return contact;
+}
+
+// Clip the segment `(p0u, p0v)`..`(p1u, p1v)` against the rectangle
+// `|u| <= half_u`, `|v| <= half_v`. Returns `(t_enter, t_leave, hit)`: the
+// parameters of the retained span, with `hit` zero when the segment misses.
+fn capsule_clip_rect(
+    p0u: f32,
+    p0v: f32,
+    p1u: f32,
+    p1v: f32,
+    half_u: f32,
+    half_v: f32,
+) -> vec3<f32> {
+    let du = p1u - p0u;
+    let dv = p1v - p0v;
+    var t_enter = 0.0;
+    var t_leave = 1.0;
+    for (var edge = 0u; edge < 4u; edge = edge + 1u) {
+        var p = 0.0;
+        var q = 0.0;
+        if (edge == 0u) {
+            p = -du;
+            q = p0u + half_u;
+        } else if (edge == 1u) {
+            p = du;
+            q = half_u - p0u;
+        } else if (edge == 2u) {
+            p = -dv;
+            q = p0v + half_v;
+        } else {
+            p = dv;
+            q = half_v - p0v;
+        }
+        if (p == 0.0) {
+            // Parallel to this edge: either fully inside or fully outside.
+            if (q < 0.0) {
+                return vec3<f32>(0.0, 0.0, 0.0);
+            }
+        } else if (p < 0.0) {
+            let t = q / p;
+            if (t > t_leave) {
+                return vec3<f32>(0.0, 0.0, 0.0);
+            }
+            if (t > t_enter) {
+                t_enter = t;
+            }
+        } else {
+            let t = q / p;
+            if (t < t_enter) {
+                return vec3<f32>(0.0, 0.0, 0.0);
+            }
+            if (t < t_leave) {
+                t_leave = t;
+            }
+        }
+    }
+    return vec3<f32>(t_enter, t_leave, 1.0);
+}
+
+// Two-point capsule/box manifold, in the resident convention (normal from the
+// box toward the capsule). The reference face is the box face whose outward
+// normal is most closely aligned with the contact normal; the segment is
+// clipped to that face's rectangle and each retained end is lifted onto the
+// face. Degenerate cases fall back to the single closest-feature contact, never
+// to a fabricated second point.
+fn capsule_box_patch(
+    capsule: CapsuleShape,
+    center: vec3<f32>,
+    axes: array<vec3<f32>, 3>,
+    half: vec3<f32>,
+) -> CapsulePatch {
+    let contact = capsule_box_contact(capsule, center, axes, half);
+    if (!contact.hit) {
+        return empty_capsule_patch();
+    }
+    let local = capsule_in_box_frame(capsule, center, axes);
+    // Express the contact normal in the box frame and pick its dominant axis
+    // with ties toward the lower index.
+    let box_normal = vec3<f32>(
+        dot(contact.normal, axes[0]),
+        dot(contact.normal, axes[1]),
+        dot(contact.normal, axes[2]),
+    );
+    var axis = 0u;
+    var best = abs(box_normal.x);
+    if (abs(box_normal.y) > best) {
+        best = abs(box_normal.y);
+        axis = 1u;
+    }
+    if (abs(box_normal.z) > best) {
+        axis = 2u;
+    }
+    let u = (axis + 1u) % 3u;
+    let v = (axis + 2u) % 3u;
+    let sign = select(-1.0, 1.0, axis_component(box_normal, axis) >= 0.0);
+    let clip = capsule_clip_rect(
+        axis_component(local.start, u),
+        axis_component(local.start, v),
+        axis_component(local.end, u),
+        axis_component(local.end, v),
+        axis_component(half, u),
+        axis_component(half, v),
+    );
+    var result = empty_capsule_patch();
+    if (clip.z == 0.0 || clip.y - clip.x <= CAPSULE_CLIP_T_EPS) {
+        return single_capsule_patch(contact);
+    }
+    var face_axis = axes[0];
+    if (axis == 1u) {
+        face_axis = axes[1];
+    } else if (axis == 2u) {
+        face_axis = axes[2];
+    }
+    result.normal = face_axis * sign;
+    let face = sign * axis_component(half, axis);
+    let span = local.end - local.start;
+    var count = 0u;
+    for (var end = 0u; end < 2u; end = end + 1u) {
+        let t = select(clip.x, clip.y, end == 1u);
+        let axis_point = local.start + span * t;
+        let above = sign * axis_component(axis_point, axis) - axis_component(half, axis);
+        let depth = capsule.radius - above;
+        if (depth <= 0.0) {
+            continue;
+        }
+        var point = axis_point;
+        if (axis == 0u) {
+            point.x = face;
+        } else if (axis == 1u) {
+            point.y = face;
+        } else {
+            point.z = face;
+        }
+        result.points[count] =
+            center + axes[0] * point.x + axes[1] * point.y + axes[2] * point.z;
+        result.depths[count] = depth;
+        count = count + 1u;
+    }
+    if (count < 2u) {
+        // Fewer than two live ends: the single closest-feature contact is the
+        // honest answer, exactly as its twin reports it.
+        return single_capsule_patch(contact);
+    }
+    let separation = result.points[1] - result.points[0];
+    if (dot(separation, separation) <= CAPSULE_SEP_EPS2) {
+        return single_capsule_patch(contact);
+    }
+    result.count = 2u;
+    // Deepest first. The tie tolerance keeps a nearly flat pair in clip order,
+    // so the warm start keeps attaching its carried impulse to the same end.
+    let tie = 1.0e-5 * max(
+        1.0,
+        capsule.radius + max(half.x, max(half.y, half.z)),
+    );
+    if (result.depths[1] > result.depths[0] + tie) {
+        let swapped_point = result.points[0];
+        result.points[0] = result.points[1];
+        result.points[1] = swapped_point;
+        let swapped_depth = result.depths[0];
+        result.depths[0] = result.depths[1];
+        result.depths[1] = swapped_depth;
+    }
+    return result;
+}
+
+// Two-point capsule/capsule manifold for the near-parallel case, normal from
+// capsule `a` toward capsule `b`. Two capsules can only share more than one
+// contact point when their axes are parallel: the endpoints of `b` are projected
+// onto `a`'s axis, that interval is intersected with `a`'s own span, and each
+// end of the overlap becomes a corner. Everything else is the single
+// closest-feature contact.
+fn capsule_capsule_patch(a: CapsuleShape, b: CapsuleShape) -> CapsulePatch {
+    let contact = capsule_capsule_contact(a, b);
+    if (!contact.hit) {
+        return empty_capsule_patch();
+    }
+    let da = a.end - a.start;
+    let db = b.end - b.start;
+    let length_a2 = dot(da, da);
+    let length_b2 = dot(db, db);
+    // A zero-length capsule is a sphere: one contact point only.
+    if (length_a2 <= CAPSULE_SEGMENT_EPS2 || length_b2 <= CAPSULE_SEGMENT_EPS2) {
+        return single_capsule_patch(contact);
+    }
+    // Parallel test without normalisation: |cross|^2 against sin^2 * |da|^2 |db|^2.
+    let perpendicular = cross(da, db);
+    if (dot(perpendicular, perpendicular) > CAPSULE_PARALLEL_SIN2 * length_a2 * length_b2) {
+        return single_capsule_patch(contact);
+    }
+    let length_a = sqrt(length_a2);
+    let length_b = sqrt(length_b2);
+    let unit_a = da / length_a;
+    let unit_b = db / length_b;
+    // Project b's endpoints onto a's axis line and intersect with a's span.
+    let sb0 = dot(b.start - a.start, unit_a);
+    let sb1 = dot(b.end - a.start, unit_a);
+    let overlap_lo = max(min(sb0, sb1), 0.0);
+    let overlap_hi = min(max(sb0, sb1), length_a);
+    if (overlap_hi - overlap_lo <= CAPSULE_OVERLAP_EPS) {
+        return single_capsule_patch(contact);
+    }
+    let ends = array<f32, 2>(overlap_lo, overlap_hi);
+    let sum_radius = a.radius + b.radius;
+    var result = empty_capsule_patch();
+    result.normal = contact.normal;
+    var count = 0u;
+    for (var end = 0u; end < 2u; end = end + 1u) {
+        let on_a = a.start + unit_a * ends[end];
+        // `unit_b` is unit length, so the projection is a length clamped to b.
+        let on_b = b.start + unit_b * clamp(dot(on_a - b.start, unit_b), 0.0, length_b);
+        let delta = on_b - on_a;
+        let distance2 = dot(delta, delta);
+        var distance = 0.0;
+        if (distance2 > CAPSULE_COINCIDENT_EPS2) {
+            distance = sqrt(distance2);
+        }
+        let depth = sum_radius - distance;
+        if (depth <= 0.0) {
+            continue;
+        }
+        result.points[count] = on_a + contact.normal * (a.radius - depth * 0.5);
+        result.depths[count] = depth;
+        count = count + 1u;
+    }
+    if (count < 2u) {
+        return single_capsule_patch(contact);
+    }
+    let separation = result.points[1] - result.points[0];
+    if (dot(separation, separation) <= CAPSULE_SEP_EPS2) {
+        // The two ends collapsed onto one point: report it once.
+        return single_capsule_patch(contact);
+    }
+    result.count = 2u;
+    let tie = 1.0e-5 * max(1.0, sum_radius + length_a);
+    if (result.depths[1] > result.depths[0] + tie) {
+        let swapped_point = result.points[0];
+        result.points[0] = result.points[1];
+        result.points[1] = swapped_point;
+        let swapped_depth = result.depths[0];
+        result.depths[0] = result.depths[1];
+        result.depths[1] = swapped_depth;
+    }
+    return result;
+}
+
 // Resolves one candidate pair into a contact manifold in place.
 //
-// Supported pairs are sphere/sphere, sphere/halfspace, sphere/box,
-// box/halfspace and box/box -- the shapes whose analytic manifold is exact.
-// Anything else raises the unsupported flag instead of falling back to a
+// Supported pairs are every combination of sphere, box and capsule, plus
+// halfspace against any of the three -- the shapes whose analytic manifold is
+// exact. Two halfspaces have no manifold at all (and are rejected before the
+// scene is uploaded), so the only way to reach the final branch is a device-side
+// regression; it raises the unsupported flag instead of falling back to a
 // silently wrong contact.
 @compute @workgroup_size(64)
 fn narrow_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1298,6 +1962,113 @@ fn narrow_phase(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (j < count) {
                 points[j] = box_patch.points[j];
                 depths[j] = box_patch.depths[j];
+            }
+        }
+    } else if (ka == SHAPE_SPHERE && kb == SHAPE_CAPSULE) {
+        let contact = capsule_sphere_contact(capsule_shape(b), a.pos.xyz, a.shape.x);
+        if (!contact.hit) {
+            return;
+        }
+        // The helper points from the capsule toward the sphere, which is b
+        // toward a here: already the resident convention.
+        normal = contact.normal;
+        count = 1u;
+        points[0] = contact.point;
+        depths[0] = contact.depth;
+    } else if (ka == SHAPE_CAPSULE && kb == SHAPE_SPHERE) {
+        let contact = capsule_sphere_contact(capsule_shape(a), b.pos.xyz, b.shape.x);
+        if (!contact.hit) {
+            return;
+        }
+        // Capsule toward sphere is a toward b, so the resident normal reverses.
+        normal = -contact.normal;
+        count = 1u;
+        points[0] = contact.point;
+        depths[0] = contact.depth;
+    } else if (ka == SHAPE_CAPSULE && kb == SHAPE_HALFSPACE) {
+        let segment = capsule_shape(a);
+        let pn = b.shape.xyz;
+        let radius = segment.radius;
+        let span = segment.end - segment.start;
+        let degenerate = dot(span, span) <= CAPSULE_SEGMENT_EPS2;
+        // Same stable tie-break as the box/halfspace arm: a capsule lying flat in
+        // the plane gives both ends bitwise-identical depths, and the warm start
+        // keys its carried impulse by point index, so near-ties must keep the
+        // axis order instead of churning between the two ends.
+        let tie = 1.0e-5 * max(1.0, radius + length(span));
+        for (var end = 0u; end < 2u; end = end + 1u) {
+            if (end == 1u && degenerate) {
+                break;
+            }
+            let endpoint = select(segment.start, segment.end, end == 1u);
+            let above = dot(endpoint, pn) - b.shape.w;
+            let depth = radius - above;
+            if (depth <= 0.0) {
+                continue;
+            }
+            points[count] = endpoint - pn * above;
+            depths[count] = depth;
+            count = count + 1u;
+            var k = count - 1u;
+            while (k > 0u && depths[k - 1u] + tie < depths[k]) {
+                let sw = points[k - 1u];
+                points[k - 1u] = points[k];
+                points[k] = sw;
+                let sd = depths[k - 1u];
+                depths[k - 1u] = depths[k];
+                depths[k] = sd;
+                k = k - 1u;
+            }
+        }
+        if (count == 0u) {
+            return;
+        }
+        normal = pn;
+    } else if (ka == SHAPE_CAPSULE && kb == SHAPE_BOX) {
+        let capsule_patch = capsule_box_patch(
+            capsule_shape(a), b.pos.xyz, box_axes(b.rot), b.shape.xyz,
+        );
+        if (capsule_patch.count == 0u) {
+            return;
+        }
+        // The helper points from the box toward the capsule, i.e. b toward a.
+        normal = capsule_patch.normal;
+        count = capsule_patch.count;
+        for (var j = 0u; j < MAX_POINTS; j = j + 1u) {
+            if (j < count) {
+                points[j] = capsule_patch.points[j];
+                depths[j] = capsule_patch.depths[j];
+            }
+        }
+    } else if (ka == SHAPE_BOX && kb == SHAPE_CAPSULE) {
+        let capsule_patch = capsule_box_patch(
+            capsule_shape(b), a.pos.xyz, box_axes(a.rot), a.shape.xyz,
+        );
+        if (capsule_patch.count == 0u) {
+            return;
+        }
+        // Box toward capsule is a toward b here, so the resident normal reverses.
+        normal = -capsule_patch.normal;
+        count = capsule_patch.count;
+        for (var j = 0u; j < MAX_POINTS; j = j + 1u) {
+            if (j < count) {
+                points[j] = capsule_patch.points[j];
+                depths[j] = capsule_patch.depths[j];
+            }
+        }
+    } else if (ka == SHAPE_CAPSULE && kb == SHAPE_CAPSULE) {
+        let capsule_patch = capsule_capsule_patch(capsule_shape(a), capsule_shape(b));
+        if (capsule_patch.count == 0u) {
+            return;
+        }
+        // The helper points from its first capsule toward its second, i.e. a
+        // toward b here, so the resident normal reverses.
+        normal = -capsule_patch.normal;
+        count = capsule_patch.count;
+        for (var j = 0u; j < MAX_POINTS; j = j + 1u) {
+            if (j < count) {
+                points[j] = capsule_patch.points[j];
+                depths[j] = capsule_patch.depths[j];
             }
         }
     } else {

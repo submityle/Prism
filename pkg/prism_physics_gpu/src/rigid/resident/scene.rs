@@ -12,19 +12,23 @@
 //!
 //! # Supported shapes
 //!
-//! Spheres, boxes, and halfspaces, because those are the pairs the resident
-//! narrow-phase kernels model analytically: sphere/sphere, sphere/halfspace,
-//! box/halfspace, sphere/box, and box/box. A box pair builds a feature-clipped
-//! manifold (SAT face/edge selection followed by Sutherland-Hodgman clipping of
-//! the incident face against the reference face, capped at four corners),
-//! deepest-first, while a sphere pair builds one point. Every supported pair
-//! keeps a stable, ascending point order inside its slot so the warm-start
-//! identity `(pair, point, side)` survives from frame to frame.
+//! Spheres, boxes, capsules, and halfspaces, because those are the pairs the
+//! resident narrow-phase kernels model analytically: sphere/sphere,
+//! sphere/halfspace, box/halfspace, sphere/box, box/box, capsule/sphere,
+//! capsule/halfspace, capsule/box, and capsule/capsule. A box pair builds a
+//! feature-clipped manifold (SAT face/edge selection followed by
+//! Sutherland-Hodgman clipping of the incident face against the reference face,
+//! capped at four corners); a capsule pair promotes the closest-feature contact
+//! to an up-to-two-point manifold when the two segments are near-parallel, and a
+//! capsule/plane pair reports one point per penetrating segment end. Every
+//! supported pair keeps a stable, deepest-first point order inside its slot so
+//! the warm-start identity `(pair, point, side)` survives from frame to frame.
 //!
-//! Capsules are not a resident shape at all: they are rejected at construction
-//! with [`ResidentRigidError::UnsupportedPair`], and that rejection stays
-//! explicit rather than being approximated by a sphere or a box. Halfspaces are
-//! immovable and carry an infinite extent; the hierarchy keeps them as leaves
+//! A capsule carries its segment as two body-frame endpoints plus a radius, and
+//! [`ResidentShape::Capsule`] documents the one restriction that shape imposes:
+//! the segment is centred on the body origin, because the resident body position
+//! *is* the centre of mass and every contact arm is measured from it. Halfspaces
+//! are immovable and carry an infinite extent; the hierarchy keeps them as leaves
 //! with a degenerate box and they own their candidate pairs.
 
 use glam::{Quat, Vec3};
@@ -43,6 +47,22 @@ pub enum ResidentShape {
     Box {
         /// Half extents along the box's local axes, each strictly positive.
         half_extents: Vec3,
+    },
+    /// A capsule: every point within `radius` of the segment `a`-`b`.
+    ///
+    /// Both endpoints are in the body's local frame. The segment must be centred
+    /// on the body origin (`a == -b`, enforced by
+    /// [`ResidentBody::validated`]), because the resident body position is the
+    /// centre of mass and the solver measures every contact arm from it. The
+    /// segment may be degenerate (`a == b`): that is a sphere of radius `radius`,
+    /// which the kernels treat as a single-point feature.
+    Capsule {
+        /// First body-frame segment endpoint.
+        a: Vec3,
+        /// Second body-frame segment endpoint.
+        b: Vec3,
+        /// Capsule radius, strictly positive and finite.
+        radius: f32,
     },
     /// A halfspace: the solid is `dot(x, normal) <= offset`.
     ///
@@ -64,6 +84,7 @@ impl ResidentShape {
         match self {
             ResidentShape::Sphere { .. } => super::SHAPE_SPHERE,
             ResidentShape::Box { .. } => super::SHAPE_BOX,
+            ResidentShape::Capsule { .. } => super::SHAPE_CAPSULE,
             ResidentShape::Halfspace { .. } => super::SHAPE_HALFSPACE,
         }
     }
@@ -74,6 +95,7 @@ impl ResidentShape {
         match self {
             ResidentShape::Sphere { .. } => "sphere",
             ResidentShape::Box { .. } => "box",
+            ResidentShape::Capsule { .. } => "capsule",
             ResidentShape::Halfspace { .. } => "halfspace",
         }
     }
@@ -84,20 +106,28 @@ impl ResidentShape {
         matches!(self, ResidentShape::Halfspace { .. })
     }
 
-    /// Packs the shape into the shader's `shape` lane.
+    /// Packs the shape into the shader's `(shape, shape_ext)` lanes.
     ///
     /// The encoding is documented in `layout.rs`: a sphere stores its radius in
-    /// `x`, a box its half extents in `xyz`, and a halfspace its unit normal in
-    /// `xyz` and the plane offset in `w`.
+    /// `shape.x`, a box its half extents in `shape.xyz`, a halfspace its unit
+    /// normal in `shape.xyz` and the plane offset in `shape.w`. A capsule needs
+    /// seven numbers, so it spans both lanes: the first endpoint and the radius
+    /// in `shape`, the second endpoint in `shape_ext.xyz`. Every other shape
+    /// leaves `shape_ext` zeroed.
     #[must_use]
-    pub(crate) fn packed(self) -> [f32; 4] {
+    pub(crate) fn packed(self) -> ([f32; 4], [f32; 4]) {
         match self {
-            ResidentShape::Sphere { radius } => [radius, 0.0, 0.0, 0.0],
-            ResidentShape::Box { half_extents } => {
-                [half_extents.x, half_extents.y, half_extents.z, 0.0]
-            }
+            ResidentShape::Sphere { radius } => ([radius, 0.0, 0.0, 0.0], [0.0; 4]),
+            ResidentShape::Box { half_extents } => (
+                [half_extents.x, half_extents.y, half_extents.z, 0.0],
+                [0.0; 4],
+            ),
+            ResidentShape::Capsule { a, b, radius } => (
+                [a.x, a.y, a.z, radius],
+                [b.x, b.y, b.z, 0.0],
+            ),
             ResidentShape::Halfspace { normal, offset } => {
-                [normal.x, normal.y, normal.z, offset]
+                ([normal.x, normal.y, normal.z, offset], [0.0; 4])
             }
         }
     }
@@ -124,6 +154,32 @@ impl ResidentShape {
                     return Err(ResidentRigidError::InvalidInput {
                         what: "box half extents",
                         reason: "must be finite and strictly positive on every axis",
+                    });
+                }
+                Ok(self)
+            }
+            ResidentShape::Capsule { a, b, radius } => {
+                if !a.is_finite() || !b.is_finite() {
+                    return Err(ResidentRigidError::InvalidInput {
+                        what: "capsule segment",
+                        reason: "both endpoints must be finite",
+                    });
+                }
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(ResidentRigidError::InvalidInput {
+                        what: "capsule radius",
+                        reason: "must be finite and strictly positive",
+                    });
+                }
+                // The body position is the centre of mass, so an off-centre
+                // segment would simulate mass located somewhere the stepper never
+                // integrates. The tolerance is relative to the shape's own size.
+                let scale = 1.0 + (b - a).length() + radius;
+                if (a + b).length() > CAPSULE_CENTRE_TOLERANCE * scale {
+                    return Err(ResidentRigidError::InvalidInput {
+                        what: "capsule segment",
+                        reason: "must be centred on the body origin, because the body position is \
+                                 the centre of mass",
                     });
                 }
                 Ok(self)
@@ -283,6 +339,83 @@ impl ResidentBody {
         )
     }
 
+    /// A capsule with the given inverse mass and body-frame inverse inertia.
+    ///
+    /// The segment runs from the body-frame `a` to `b`, so a capsule standing
+    /// along the local `Y` axis is `a = (0, -h, 0)`, `b = (0, +h, 0)`. The
+    /// segment must be centred on the body origin, which validation enforces;
+    /// [`capsule_mass_properties`] derives the diagonal inertia of a uniform
+    /// solid.
+    #[must_use]
+    pub fn capsule(
+        position: Vec3,
+        orientation: Quat,
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+        inverse_mass: f32,
+        inverse_inertia: Vec3,
+    ) -> ResidentBody {
+        ResidentBody {
+            position,
+            orientation,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            inverse_mass,
+            inverse_inertia,
+            shape: ResidentShape::Capsule { a, b, radius },
+            friction: DEFAULT_FRICTION,
+            restitution: 0.0,
+        }
+    }
+
+    /// A capsule whose mass and inertia follow a uniform solid density.
+    ///
+    /// The segment lies along the local `Y` axis from `-half_height` to
+    /// `+half_height`, so the body's orientation is what tilts it. Mass and
+    /// diagonal inertia are [`capsule_mass_properties`] evaluated at `axis =
+    /// +Y`, which gives `(I_perp, I_axis, I_perp)`.
+    #[must_use]
+    pub fn solid_capsule(
+        position: Vec3,
+        orientation: Quat,
+        half_height: f32,
+        radius: f32,
+        density: f32,
+    ) -> ResidentBody {
+        let half_height = half_height.abs();
+        let (mass, inertia) = capsule_mass_properties(Vec3::Y, half_height, radius, density);
+        ResidentBody::capsule(
+            position,
+            orientation,
+            Vec3::new(0.0, -half_height, 0.0),
+            Vec3::new(0.0, half_height, 0.0),
+            radius,
+            1.0 / mass,
+            Vec3::new(1.0 / inertia.x, 1.0 / inertia.y, 1.0 / inertia.z),
+        )
+    }
+
+    /// An immovable capsule (a static collider).
+    #[must_use]
+    pub fn static_capsule(
+        position: Vec3,
+        orientation: Quat,
+        half_height: f32,
+        radius: f32,
+    ) -> ResidentBody {
+        let half_height = half_height.abs();
+        ResidentBody::capsule(
+            position,
+            orientation,
+            Vec3::new(0.0, -half_height, 0.0),
+            Vec3::new(0.0, half_height, 0.0),
+            radius,
+            0.0,
+            Vec3::ZERO,
+        )
+    }
+
     /// An immovable halfspace, the usual ground plane.
     ///
     /// `normal` points out of the solid, so `+Y` with offset `0` is a ground
@@ -300,6 +433,17 @@ impl ResidentBody {
             friction: DEFAULT_FRICTION,
             restitution: 0.0,
         }
+    }
+
+    /// Moves the body to `position` with `orientation`.
+    ///
+    /// The constructors already take both, so this exists for the tests that
+    /// place a body per frame before handing it to the CPU twin.
+    #[must_use]
+    pub fn with_pose(mut self, position: Vec3, orientation: Quat) -> ResidentBody {
+        self.position = position;
+        self.orientation = orientation;
+        self
     }
 
     /// Sets the initial linear and angular velocity.
@@ -428,6 +572,63 @@ pub struct ResidentWorldConfig {
 /// The default per-body Coulomb friction coefficient.
 pub const DEFAULT_FRICTION: f32 = 0.6;
 
+/// Relative tolerance on how far a capsule's segment midpoint may sit from the
+/// body origin.
+///
+/// The segment must be centred because the resident body position is the centre
+/// of mass, and the shape cannot describe a centre-of-mass offset.
+const CAPSULE_CENTRE_TOLERANCE: f32 = 1.0e-4;
+
+/// The mass and body-frame diagonal inertia of a uniform solid capsule.
+///
+/// A capsule is a cylinder of half height `half_height` and radius `radius`
+/// capped by two hemispheres. With `rho` the density, `h = half_height`,
+/// `k = 2h` the cylinder length, `m_c = pi r^2 k rho` and `m_s = 4/3 pi r^3 rho`:
+///
+/// * `mass = m_c + m_s`
+/// * `I_axis = m_c r^2 / 2 + 2 m_s r^2 / 5` about the segment,
+/// * `I_perp = m_c (k^2 / 12 + r^2 / 4) + 2 m_s r^2 / 5 + m_s h^2` about any axis
+///   through the centre of mass perpendicular to the segment.
+///
+/// Those two numbers are the `ColliderShape::Capsule` mass properties of the CPU
+/// core (`prism_physics_core::collider`), reproduced here rather than
+/// re-derived. `axis` is the body-frame segment direction and the returned
+/// diagonal is the exact diagonal of the axisymmetric tensor,
+/// `I_i = I_perp + (I_axis - I_perp) axis_i^2`; its off-diagonal products are
+/// omitted, the same documented approximation the core makes for capsules. An
+/// axis of `+Y` therefore yields exactly `(I_perp, I_axis, I_perp)`.
+///
+/// `axis` need not be normalised and may be zero, which returns the isotropic
+/// sphere-like diagonal of a degenerate (zero length) capsule.
+#[must_use]
+pub fn capsule_mass_properties(
+    axis: Vec3,
+    half_height: f32,
+    radius: f32,
+    density: f32,
+) -> (f32, Vec3) {
+    let h = f64::from(half_height.abs());
+    let r = f64::from(radius);
+    let cylinder_height = 2.0 * h;
+    let cylinder_mass = std::f64::consts::PI * r * r * cylinder_height * f64::from(density);
+    let cap_mass = 4.0 / 3.0 * std::f64::consts::PI * r * r * r * f64::from(density);
+    let mass = cylinder_mass + cap_mass;
+    let axial = 0.5 * cylinder_mass * r * r + 0.4 * cap_mass * r * r;
+    let perpendicular = cylinder_mass * (cylinder_height * cylinder_height / 12.0 + r * r / 4.0)
+        + 0.4 * cap_mass * r * r
+        + cap_mass * h * h;
+    let direction = axis.normalize_or_zero().as_dvec3();
+    let moment = |component: f64| perpendicular + (axial - perpendicular) * component * component;
+    (
+        mass as f32,
+        Vec3::new(
+            moment(direction.x) as f32,
+            moment(direction.y) as f32,
+            moment(direction.z) as f32,
+        ),
+    )
+}
+
 impl Default for ResidentWorldConfig {
     fn default() -> ResidentWorldConfig {
         ResidentWorldConfig {
@@ -544,14 +745,14 @@ mod tests {
     fn shapes_pack_into_their_shader_lane() {
         assert_eq!(
             ResidentShape::Sphere { radius: 0.5 }.packed(),
-            [0.5, 0.0, 0.0, 0.0]
+            ([0.5, 0.0, 0.0, 0.0], [0.0; 4])
         );
         assert_eq!(
             ResidentShape::Box {
                 half_extents: Vec3::new(1.0, 2.0, 3.0)
             }
             .packed(),
-            [1.0, 2.0, 3.0, 0.0]
+            ([1.0, 2.0, 3.0, 0.0], [0.0; 4])
         );
         assert_eq!(
             ResidentShape::Halfspace {
@@ -559,7 +760,16 @@ mod tests {
                 offset: 0.25
             }
             .packed(),
-            [0.0, 1.0, 0.0, 0.25]
+            ([0.0, 1.0, 0.0, 0.25], [0.0; 4])
+        );
+        assert_eq!(
+            ResidentShape::Capsule {
+                a: Vec3::new(0.0, -0.5, 0.0),
+                b: Vec3::new(0.0, 0.5, 0.0),
+                radius: 0.25,
+            }
+            .packed(),
+            ([0.0, -0.5, 0.0, 0.25], [0.0, 0.5, 0.0, 0.0])
         );
     }
 
@@ -597,6 +807,101 @@ mod tests {
         assert!((body.inverse_mass - 1.0 / mass).abs() < 1e-6);
         let i_x = mass / 3.0 * (half.y * half.y + half.z * half.z);
         assert!((body.inverse_inertia.x - 1.0 / i_x).abs() < 1e-3);
+    }
+
+    #[test]
+    fn solid_capsule_matches_the_core_closed_form() {
+        // The same closed form `ColliderShape::Capsule::mass_properties` uses
+        // (`pkg/prism_physics_core/src/collider/mod.rs`): a cylinder of height
+        // `2 * half_height` plus one full sphere of the same radius, the sphere's
+        // own moment parallel-axis shifted out by `half_height`.
+        let half_height = 0.75_f32;
+        let radius = 0.25_f32;
+        let density = 1000.0_f32;
+        let body = ResidentBody::solid_capsule(Vec3::ZERO, Quat::IDENTITY, half_height, radius, density);
+
+        let cylinder_height = 2.0 * half_height;
+        let cylinder_mass =
+            density * std::f32::consts::PI * radius * radius * cylinder_height;
+        let sphere_mass = density * (4.0 / 3.0) * std::f32::consts::PI * radius * radius * radius;
+        let mass = cylinder_mass + sphere_mass;
+        let axial = 0.5 * cylinder_mass * radius * radius + 0.4 * sphere_mass * radius * radius;
+        let perpendicular = cylinder_mass * (cylinder_height * cylinder_height / 12.0
+            + radius * radius / 4.0)
+            + 0.4 * sphere_mass * radius * radius
+            + sphere_mass * half_height * half_height;
+
+        assert!((body.inverse_mass - 1.0 / mass).abs() < 1e-6);
+        // The segment lies along local `Y`, so `Y` carries the axial moment and
+        // the two radial lanes carry the perpendicular one.
+        assert!((body.inverse_inertia.y - 1.0 / axial).abs() < 1e-4);
+        assert!((body.inverse_inertia.x - 1.0 / perpendicular).abs() < 1e-4);
+        assert!((body.inverse_inertia.z - 1.0 / perpendicular).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_capsule_diagonal_follows_the_segment_direction() {
+        // The resident body stores a diagonal tensor, so an off-axis segment
+        // gets the exact diagonal of the axisymmetric tensor with the
+        // product-of-inertia terms dropped -- the same approximation the core
+        // documents in `pkg/prism_physics_core/src/collider/inertia.rs`.
+        let half_height = 0.75_f32;
+        let radius = 0.25_f32;
+        let density = 1000.0_f32;
+        let (_, along_y) = capsule_mass_properties(Vec3::Y, half_height, radius, density);
+        let (_, along_x) = capsule_mass_properties(Vec3::X, half_height, radius, density);
+        // A quarter turn about `Z` moves the axial lane from `Y` to `X`.
+        assert!((along_x.x - along_y.y).abs() < 1e-4);
+        assert!((along_x.y - along_y.x).abs() < 1e-4);
+        assert!((along_x.z - along_y.z).abs() < 1e-4);
+
+        // A 45-degree segment sits halfway between the two extreme moments.
+        let diagonal = Vec3::new(1.0, 1.0, 0.0).normalize();
+        let (_, tilted) = capsule_mass_properties(diagonal, half_height, radius, density);
+        let half = 0.5 * (along_y.y + along_y.x);
+        assert!((tilted.x - half).abs() < 1e-4);
+        assert!((tilted.y - half).abs() < 1e-4);
+        assert!((tilted.z - along_y.z).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_capsule_segment_off_the_body_origin_is_rejected() {
+        let body = ResidentBody::capsule(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::new(0.0, 0.5, 0.0),
+            Vec3::new(0.0, 1.5, 0.0),
+            0.25,
+            1.0,
+            Vec3::splat(1.0),
+        );
+        assert!(matches!(
+            body.validated(),
+            Err(ResidentRigidError::InvalidInput {
+                what: "capsule segment",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_capsule_without_a_positive_radius_is_rejected() {
+        let body = ResidentBody::capsule(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::NEG_Y,
+            Vec3::Y,
+            0.0,
+            1.0,
+            Vec3::splat(1.0),
+        );
+        assert!(matches!(
+            body.validated(),
+            Err(ResidentRigidError::InvalidInput {
+                what: "capsule radius",
+                ..
+            })
+        ));
     }
 
     #[test]

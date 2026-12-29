@@ -86,8 +86,6 @@
 //!   the same bodies; the only supported interactions are `step`, `read_bodies`,
 //!   and the metrics drain, each with explicit and documented cost.
 //!
-//! # Parity with the CPU reference
-//!
 //! # Measured cost
 //!
 //! Ten-thousand-body scenes on an Apple M2 adapter, complete frames (each frame
@@ -99,6 +97,8 @@
 //! refresh, quiet timers, hierarchy refit) plus one dispatch per pass. The CPU
 //! core still beats it on a sleeping scene because it skips sleeping bodies
 //! wholesale rather than paying per-frame dispatch overhead for a whole array.
+//!
+//! # Parity with the CPU reference
 //!
 //! `tests/resident_rigid_parity.rs` steps the same scene through this world and
 //! through the crate's CPU twin [`crate::rigid::cpu_solve_contacts_tgs`] for 600
@@ -113,10 +113,16 @@
 //! * Soft bodies, cloth, `MPM` particles, fluids, and fracture: those live in
 //!   their own resident modules and do not interoperate with this stepper yet.
 //! * Articulations, joints, and motors: this stepper has no joint stage.
-//! * Box/box and box/sphere contacts: the residence path only carries the
-//!   analytically exact pairs (sphere/sphere, sphere/halfspace, box/halfspace).
-//!   A scene mixing boxes with spheres, or two boxes, is rejected at
-//!   construction with [`ResidentRigidError::UnsupportedPair`].
+//! * Two halfspaces in one scene: plane against plane has no bounded contact
+//!   patch, so that is the one shape pair the construction check still rejects
+//!   with [`ResidentRigidError::UnsupportedPair`]. Every other pair carries an
+//!   exact kernel: sphere/sphere, sphere/box, box/box, sphere/halfspace,
+//!   box/halfspace, capsule/sphere, capsule/halfspace, capsule/box, and
+//!   capsule/capsule.
+//! * A capsule whose segment is not centred on its body origin: the resident
+//!   body position *is* the centre of mass, so there is nowhere to store a
+//!   centre-of-mass offset and the scene is rejected as an invalid input rather
+//!   than simulated as a body whose mass sits away from its shape.
 //! * Per-frame host edits of body state, mid-simulation body insertion or
 //!   removal, and retuning the configuration without rebuilding.
 //! * Continuous collision detection: momentum is resolved at discrete substeps,
@@ -157,6 +163,8 @@ pub(crate) const SHAPE_SPHERE: u32 = 0;
 pub(crate) const SHAPE_BOX: u32 = 1;
 /// Shape kind: halfspace.
 pub(crate) const SHAPE_HALFSPACE: u32 = 2;
+/// Shape kind: capsule (segment `a`-`b` plus radius).
+pub(crate) const SHAPE_CAPSULE: u32 = 3;
 
 /// Largest pair count the resident indirect argument block can express.
 ///
@@ -196,12 +204,10 @@ pub fn validate_scene(
         body.validated()?;
     }
 
-    // Shape-pair support. Trees and halfspaces apart, the resident kernel
-    // solves sphere/sphere, sphere/halfspace, and box/halfspace. Any two bodies
-    // that are both non-halfspace and not both spheres would need a
-    // feature-clipped manifold, so the scene is rejected instead. One
-    // representative of each distinct shape kind is enough: support is a
-    // function of the two kinds only.
+    // Shape-pair support. Every pair of the four kinds has a kernel except two
+    // halfspaces, which have no bounded contact patch. One representative of
+    // each distinct shape kind is enough: support is a function of the two kinds
+    // only.
     let mut kinds: Vec<(ResidentShape, usize)> = Vec::new();
     for body in bodies {
         match kinds
@@ -252,7 +258,12 @@ pub(crate) fn pair_is_supported(a: ResidentShape, b: ResidentShape) -> bool {
         | (ResidentShape::Sphere { .. }, ResidentShape::Sphere { .. })
         | (ResidentShape::Sphere { .. }, ResidentShape::Box { .. })
         | (ResidentShape::Box { .. }, ResidentShape::Sphere { .. })
-        | (ResidentShape::Box { .. }, ResidentShape::Box { .. }) => true,
+        | (ResidentShape::Box { .. }, ResidentShape::Box { .. })
+        | (ResidentShape::Sphere { .. }, ResidentShape::Capsule { .. })
+        | (ResidentShape::Capsule { .. }, ResidentShape::Sphere { .. })
+        | (ResidentShape::Capsule { .. }, ResidentShape::Box { .. })
+        | (ResidentShape::Box { .. }, ResidentShape::Capsule { .. })
+        | (ResidentShape::Capsule { .. }, ResidentShape::Capsule { .. }) => true,
     }
 }
 
@@ -318,10 +329,90 @@ mod tests {
     #[test]
     fn two_halfspaces_are_rejected() {
         let bodies = [ResidentBody::halfspace(Vec3::Y, 0.0), ResidentBody::halfspace(Vec3::NEG_Y, 0.0)];
-        assert!(matches!(
-            validate_scene(&bodies, ResidentWorldConfig::default()),
-            Err(ResidentRigidError::UnsupportedPair { .. })
-        ));
+        match validate_scene(&bodies, ResidentWorldConfig::default()) {
+            Err(ResidentRigidError::UnsupportedPair { a, b }) => {
+                assert_eq!((a, b), ("halfspace", "halfspace"));
+            }
+            other => panic!("expected a typed rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn halfspace_against_halfspace_is_the_only_unsupported_pair() {
+        let kinds = [
+            ResidentShape::Sphere { radius: 0.5 },
+            ResidentShape::Box {
+                half_extents: Vec3::splat(0.5),
+            },
+            ResidentShape::Halfspace {
+                normal: Vec3::Y,
+                offset: 0.0,
+            },
+            ResidentShape::Capsule {
+                a: Vec3::NEG_Y * 0.5,
+                b: Vec3::Y * 0.5,
+                radius: 0.25,
+            },
+        ];
+        for a in kinds {
+            for b in kinds {
+                let unsupported = matches!(
+                    (a, b),
+                    (ResidentShape::Halfspace { .. }, ResidentShape::Halfspace { .. })
+                );
+                assert_eq!(
+                    pair_is_supported(a, b),
+                    !unsupported,
+                    "{} against {}",
+                    a.name(),
+                    b.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_capsule_scene_is_accepted() {
+        let bodies = [
+            ResidentBody::halfspace(Vec3::Y, 0.0),
+            sphere(2.0),
+            ResidentBody::solid_box(
+                Vec3::new(4.0, 1.0, 0.0),
+                glam::Quat::IDENTITY,
+                Vec3::splat(0.5),
+                1000.0,
+            ),
+            ResidentBody::solid_capsule(
+                Vec3::new(0.0, 1.0, 0.0),
+                glam::Quat::IDENTITY,
+                0.5,
+                0.25,
+                1000.0,
+            ),
+            ResidentBody::solid_capsule(
+                Vec3::new(0.0, 2.0, 0.0),
+                glam::Quat::IDENTITY,
+                0.5,
+                0.25,
+                1000.0,
+            ),
+        ];
+        assert!(validate_scene(&bodies, ResidentWorldConfig::default()).is_ok());
+    }
+
+    #[test]
+    fn two_capsules_are_accepted() {
+        let bodies = [
+            ResidentBody::static_capsule(Vec3::ZERO, glam::Quat::IDENTITY, 0.5, 0.25),
+            ResidentBody::solid_capsule(
+                Vec3::new(0.0, 1.0, 0.0),
+                glam::Quat::IDENTITY,
+                0.5,
+                0.25,
+                1000.0,
+            ),
+        ];
+        assert!(validate_scene(&bodies, ResidentWorldConfig::default()).is_ok());
     }
 
     #[test]

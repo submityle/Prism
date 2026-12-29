@@ -2192,6 +2192,7 @@ fn shapes_and_boxes(bodies: &[ResidentBody]) -> Result<SceneView, ResidentRigidE
 
 /// Packs a validated body into its device form.
 fn pack_body(body: &ResidentBody) -> GpuBody {
+    let (shape, shape_ext) = body.shape.packed();
     GpuBody::new(
         body.position,
         body.orientation,
@@ -2199,7 +2200,8 @@ fn pack_body(body: &ResidentBody) -> GpuBody {
         body.angular_velocity,
         body.inverse_mass,
         body.inverse_inertia,
-        body.shape.packed(),
+        shape,
+        shape_ext,
         body.shape.kind(),
         body.friction,
         body.restitution,
@@ -2230,6 +2232,15 @@ fn body_aabb(body: &ResidentBody) -> Aabb {
                     + rotation.z_axis.z.abs() * half_extents.z,
             );
             Aabb::new(position - extent, position + extent)
+        }
+        ResidentShape::Capsule { a, b, radius } => {
+            // The box of a swept sphere is the box of its segment grown by the
+            // radius on every axis, which is exact rather than conservative.
+            let rotation = Mat3::from_quat(body.orientation);
+            let first = position + rotation * a;
+            let second = position + rotation * b;
+            let margin = Vec3::splat(radius);
+            Aabb::new(first.min(second) - margin, first.max(second) + margin)
         }
         ResidentShape::Halfspace { .. } => Aabb::new(position, position),
     }
@@ -2275,6 +2286,33 @@ mod tests {
         assert!((boxed.max.x - expected).abs() < 1e-5, "{}", boxed.max.x);
         assert!((boxed.min.x + expected).abs() < 1e-5, "{}", boxed.min.x);
         assert!((boxed.max.z - 0.25).abs() < 1e-5, "{}", boxed.max.z);
+    }
+
+    #[test]
+    fn a_capsule_boxes_enclose_its_swept_segment() {
+        // A capsule is a swept sphere, so its exact box is the segment box grown
+        // by the radius in every direction.
+        let upright = ResidentBody::solid_capsule(
+            Vec3::new(1.0, 2.0, 3.0),
+            Quat::IDENTITY,
+            0.75,
+            0.25,
+            1000.0,
+        );
+        let box3 = body_aabb(&upright);
+        assert!((box3.min - Vec3::new(0.75, 1.0, 2.75)).length() < 1e-6, "{box3:?}");
+        assert!((box3.max - Vec3::new(1.25, 3.0, 3.25)).length() < 1e-6, "{box3:?}");
+
+        let sideways = ResidentBody::solid_capsule(
+            Vec3::ZERO,
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            0.75,
+            0.25,
+            1000.0,
+        );
+        let boxed = body_aabb(&sideways);
+        assert!((boxed.min - Vec3::new(-1.0, -0.25, -0.25)).length() < 1e-6, "{boxed:?}");
+        assert!((boxed.max - Vec3::new(1.0, 0.25, 0.25)).length() < 1e-6, "{boxed:?}");
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub(crate) struct GpuParams {
     pub limits: [u32; 4],
 }
 
-/// One resident body (160 bytes), mirroring `Body` in the shader.
+/// One resident body (176 bytes), mirroring `Body` in the shader.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub(crate) struct GpuBody {
@@ -52,9 +52,13 @@ pub(crate) struct GpuBody {
     pub ang: [f32; 4],
     /// Body-frame diagonal inverse inertia, `xyz`.
     pub inv_inertia: [f32; 4],
-    /// Sphere: `(radius, 0, 0, 0)`. Box: half extents `xyz`. Halfspace: unit
+    /// Sphere: `(radius, 0, 0, 0)`. Box: half extents `xyz`. Capsule: first
+    /// body-frame segment endpoint `xyz` and radius in `w`. Halfspace: unit
     /// world plane normal `xyz` and plane offset in `w`.
     pub shape: [f32; 4],
+    /// Capsule only: second body-frame segment endpoint `xyz`. Zero for every
+    /// other shape.
+    pub shape_ext: [f32; 4],
     /// Frame-start position.
     pub pos0: [f32; 4],
     /// Frame-start orientation.
@@ -135,6 +139,7 @@ impl GpuBody {
         inverse_mass: f32,
         inverse_inertia: Vec3,
         shape: [f32; 4],
+        shape_ext: [f32; 4],
         shape_kind: u32,
         friction: f32,
         restitution: f32,
@@ -163,6 +168,7 @@ impl GpuBody {
                 0.0,
             ],
             shape,
+            shape_ext,
             pos0: [position.x, position.y, position.z, 0.0],
             rot0: [orientation.x, orientation.y, orientation.z, orientation.w],
             material: [inverse_mass, friction, restitution, 0.0],
@@ -203,7 +209,7 @@ mod tests {
     #[test]
     fn layouts_match_the_shader() {
         assert_eq!(size_of::<GpuParams>(), 112);
-        assert_eq!(size_of::<GpuBody>(), 160);
+        assert_eq!(size_of::<GpuBody>(), 176);
         assert_eq!(size_of::<GpuManifoldPoint>(), 64);
         assert_eq!(size_of::<GpuManifold>(), 304);
         assert_eq!(size_of::<GpuImpulse>(), 48);
@@ -221,6 +227,7 @@ mod tests {
             0.25,
             Vec3::new(1.0, 1.0, 2.0),
             [0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
             0,
             0.6,
             0.1,
