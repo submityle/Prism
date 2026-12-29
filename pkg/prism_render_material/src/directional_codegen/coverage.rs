@@ -41,21 +41,26 @@ fn compile_coverage(
                 dependency: node,
             })
     };
-    let mut out = String::from("var layer_invalid: RegisteredOpticalCoverage;\nlet layer_view=normalize(surface.frame.view);\n");
+    // Coverage returns a registered *coverage* value on a rejected binding, so
+    // its early returns and its preamble both come from the shared program-kind
+    // table instead of repeating a response-only variable name.
+    let kind = BoundProgramKind::Coverage;
+    let mut out = kind.preamble();
+    out.push_str("let layer_view=normalize(surface.frame.view);\n");
     if let Some(layout) = layout {
-        emit_bound_validation(&mut out, layout);
+        emit_bound_validation(&mut out, layout, kind);
     }
     for (i, node) in program.nodes().iter().enumerate() {
         if let Some(layout) = layout {
             if let Some(slot) = layout.slots().iter().find(|slot| slot.node == node.id) {
-                emit_bound_terminal(&mut out, i, slot);
+                emit_bound_terminal(&mut out, i, slot, kind);
             } else if matches!(node.op, OpticalOp::SurfaceClosure { .. }) {
                 return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
             if let Some(slot) = layout.inputs().iter().find(|slot| slot.node == node.id) {
                 // Coverage never transports a beam, so the film registers are
                 // not read here and the coverage body stays byte-identical.
-                emit_bound_input(&mut out, i, slot, None, None);
+                emit_bound_input(&mut out, i, slot, None, None, kind);
                 continue;
             }
             if matches!(
@@ -97,7 +102,7 @@ fn compile_coverage(
                 out.push_str(&format!("let layer_w{i}={value:?};\n"));
             }
             OpticalOp::ParameterBlend { a, b, weight } if layout.is_some() => {
-                emit_bound_parameter_blend(&mut out, i, index(a)?, index(b)?, index(weight)?);
+                emit_bound_parameter_blend(&mut out, i, index(a)?, index(b)?, index(weight)?, kind);
             }
             OpticalOp::Mix { a, b, weight } => {
                 let (a, b, w) = (index(a)?, index(b)?, index(weight)?);

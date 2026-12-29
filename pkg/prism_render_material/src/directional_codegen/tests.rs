@@ -1207,6 +1207,180 @@ fn bound_coverage_uses_the_same_layout_and_rejects_different_authored_owners() {
     );
 }
 
+/// Identifiers named by the executable's early returns. Call expressions such as
+/// `return RegisteredOpticalCoverage(..)` are not identifiers and are skipped.
+fn early_return_identifiers(source: &str) -> Vec<&str> {
+    let mut identifiers = Vec::new();
+    for (start, needle) in source.match_indices("return ") {
+        let word = source[start + needle.len()..]
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            identifiers.push(word);
+        }
+    }
+    identifiers
+}
+
+/// The coverage executable declares `var layer_invalid: RegisteredOpticalCoverage;`
+/// and shares its parameter guards with the response executable, which declares
+/// `var iv: RegisteredOpticalResponse;`. A guard that names the response
+/// accumulator therefore produces a coverage body that does not parse, even
+/// though its own bytes look plausible.
+#[test]
+fn bound_coverage_early_returns_name_the_coverage_accumulator() {
+    let program = rough_bound_program(1.0, 1.5, 0.4);
+    let layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+    let body = compile_bound_directional_coverage_body(&program, &layout).unwrap();
+    let returns = early_return_identifiers(&body);
+    assert!(
+        !returns.is_empty(),
+        "a bound body guards the parameter block before authoring coverage"
+    );
+    for name in &returns {
+        assert_eq!(
+            *name, "layer_invalid",
+            "coverage early returns must name the coverage accumulator, found {returns:?}"
+        );
+    }
+    let source = format!(
+        "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn coverage(surface: RegisteredSurfaceData, custom: RegisteredCustomData) -> RegisteredOpticalCoverage {{\n{}\n}}\n",
+        crate::response_source::RESPONSE_FUNCTION_ABI,
+        crate::OPTICAL_RESPONSE_ABI,
+        crate::SURFACE_MAX_WORDS,
+        LAYER_TEST_PREAMBLE,
+        body,
+    );
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+        panic!(
+            "bound coverage WGSL parse failed: {}",
+            e.emit_to_string(&source)
+        )
+    });
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("bound coverage WGSL validation failed: {e:?}"));
+}
+
+/// Assembled, naga-validated bound coverage body.
+///
+/// A string check cannot see WGSL scoping, which is exactly how an undeclared
+/// `iv` reached bound coverage shaders. Every bound coverage shape therefore
+/// goes through a real parse plus validation, not just substring matching.
+fn validate_bound_coverage_source(program: &OpticalProgram) -> String {
+    let layout = crate::directional_parameters::DirectionalParameterLayout::compile(program)
+        .expect("a bound coverage program has a parameter layout");
+    let body = compile_bound_directional_coverage_body(program, &layout).unwrap();
+    let source = format!(
+        "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn coverage(surface: RegisteredSurfaceData, custom: RegisteredCustomData) -> RegisteredOpticalCoverage {{\n{}\n}}\n",
+        crate::response_source::RESPONSE_FUNCTION_ABI,
+        crate::OPTICAL_RESPONSE_ABI,
+        crate::SURFACE_MAX_WORDS,
+        LAYER_TEST_PREAMBLE,
+        body,
+    );
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+        panic!(
+            "bound coverage WGSL parse failed (undeclared invalid-return variable?): {}",
+            e.emit_to_string(&source)
+        )
+    });
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("bound coverage WGSL validation failed: {e:?}"));
+    body
+}
+
+#[test]
+fn bound_coverage_returns_its_own_invalid_value_and_typechecks_with_naga() {
+    // Surface + rough interface + medium exercises the bound terminal, the
+    // bound interface input and the layout validation in one body, i.e. every
+    // shared helper that can reject a binding.
+    for (eta_a, eta_b) in [(1.0f32, 1.5f32), (1.5, 1.0)] {
+        let program = rough_bound_program(eta_a, eta_b, 0.65);
+        let body = validate_bound_coverage_source(&program);
+        assert!(
+            body.starts_with("var layer_invalid: RegisteredOpticalCoverage;\n"),
+            "the coverage preamble must declare the variable its early returns use"
+        );
+        assert!(
+            body.contains("return layer_invalid;"),
+            "a rejected coverage binding must return the coverage invalid value"
+        );
+        assert!(
+            !body.contains("return iv;"),
+            "coverage must never return the response-only binding, which it does not declare"
+        );
+    }
+}
+
+#[test]
+fn bound_parameter_blend_early_return_names_the_program_kind_accumulator() {
+    // Runtime parameter blends are not admitted into a bound layout yet
+    // (`DirectionalParameterLayout::compile` reports
+    // `UnsupportedOperation { operation: "runtime ParameterBlend" }`), so this
+    // shared helper is not reachable from a compiled body today. It still takes
+    // the program kind, which is what keeps it correct once layouts learn to
+    // admit blends.
+    let mut response = String::new();
+    emit_bound_parameter_blend(&mut response, 1, 0, 0, 0, BoundProgramKind::Response);
+    assert!(response.contains("return iv;"));
+    let mut coverage = String::new();
+    emit_bound_parameter_blend(&mut coverage, 1, 0, 0, 0, BoundProgramKind::Coverage);
+    assert!(coverage.contains("return layer_invalid;"));
+    assert!(
+        !coverage.contains("return iv;"),
+        "the coverage blend must not return the response-only binding"
+    );
+}
+
+#[test]
+fn bound_response_keeps_the_response_invalid_binding() {
+    let program = rough_bound_program(1.0, 1.5, 0.65);
+    // Parses and validates with naga inside the helper.
+    let body = flat(&validate_bound_rough_source(&program));
+    assert!(body.contains("variv:RegisteredOpticalResponse;"));
+    assert!(body.contains("returniv;"));
+    assert!(
+        !body.contains("layer_invalid"),
+        "the response body must not borrow the coverage invalid value"
+    );
+}
+
+#[test]
+fn rejected_binding_reports_the_same_invalid_coverage_as_an_invalid_terminal() {
+    // Both invalid paths return a zero-initialised RegisteredOpticalCoverage:
+    // `layer_invalid` in a coverage body and `out` in
+    // prism_layer_terminal_coverage. The module contract says resource
+    // validation precedes a zero-coverage result, so the zero value must mean
+    // "coverage 0.0, valid false". The field order below is what makes that
+    // true, and reordering it would silently change what a rejected binding
+    // reports.
+    let abi = crate::OPTICAL_RESPONSE_ABI;
+    let start = abi.find("struct RegisteredOpticalCoverage {").unwrap();
+    let end = start + abi[start..].find('}').unwrap();
+    let fields = &abi[start..end];
+    let coverage = fields.find("coverage: f32").expect("coverage field");
+    let valid = fields.find("valid: bool").expect("valid field");
+    assert!(
+        coverage < valid,
+        "zero-initialising RegisteredOpticalCoverage must yield coverage 0.0 and valid false"
+    );
+    assert!(
+        abi.contains("var out: RegisteredOpticalCoverage;"),
+        "an invalid terminal returns the same zero-initialised value as an invalid binding"
+    );
+}
+
 fn graph(id_offset: u32) -> OpticalProgram {
     let id = |i| OpticalNodeId::new(i + id_offset);
     OpticalGraph::new(
