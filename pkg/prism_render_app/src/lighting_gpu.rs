@@ -10121,3 +10121,8 @@ mod reflection_acceptance_tests {
 mod reflection_layout_tests {
     include!("../text/unit/lighting_reflection_layout.rs");
 }
+
+#[cfg(test)]
+mod gi_view_lane_tests {
+    include!("../text/unit/lighting_gpu_view_lanes.rs");
+}
