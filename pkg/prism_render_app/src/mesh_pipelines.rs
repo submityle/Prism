@@ -532,33 +532,36 @@ mod tests {
         let descriptor = pipelines.descriptor(&surface_encode_variant());
         assert!(descriptor.layout.is_some());
         assert_eq!(descriptor.vertex.entry_point, "vs");
+        let fragment = descriptor
+            .fragment
+            .as_ref()
+            .expect("surface-encode fragment");
+        assert_eq!(fragment.entry_point, "fs_geometry");
         assert_eq!(
-            descriptor
-                .fragment
-                .as_ref()
-                .expect("surface-encode fragment")
-                .targets,
-            vec![
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_X_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_Y_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_Z_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(crate::target::GBUFFER_FORMAT)),
-                Some(ColorTargetState::opaque(
-                    crate::target::ALBEDO_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::SURFACE_ID_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::SURFACE_DATA_GBUFFER_FORMAT
-                )),
-            ]
+            fragment.targets,
+            crate::forward_lit::SURFACE_GEOMETRY_TARGET_FORMATS
+                .into_iter()
+                .map(|format| Some(ColorTargetState::opaque(format)))
+                .collect::<Vec<_>>()
+        );
+        // The paired material recipe owns identity, surface data and the three
+        // sampled material planes. Splitting the two recipes is what keeps each
+        // one inside the WebGPU 32-byte color-attachment budget, so the
+        // production recipe is exactly these two descriptors.
+        let secondary = pipelines
+            .secondary_descriptor(&surface_encode_variant())
+            .expect("surface-encode material recipe");
+        let secondary_fragment = secondary
+            .fragment
+            .as_ref()
+            .expect("surface-encode material fragment");
+        assert_eq!(secondary_fragment.entry_point, "fs_material");
+        assert_eq!(
+            secondary_fragment.targets,
+            crate::forward_lit::SURFACE_MATERIAL_TARGET_FORMATS
+                .into_iter()
+                .map(|format| Some(ColorTargetState::opaque(format)))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -566,7 +569,9 @@ mod tests {
     fn surface_encode_recovery_recreates_shader_and_layouts_on_the_replacement_device() {
         let old_device = device();
         let mut pipelines = MeshPipelines::surface_encode(&old_device);
-        assert_eq!(old_device.live_resource_count(), 4);
+        // Group 0 and group 1 layouts, the masked-feedback layout, both
+        // pipeline layouts and the shader module.
+        assert_eq!(old_device.live_resource_count(), 6);
         let old_layout = pipelines
             .surface_bind_group_layout()
             .expect("initial layout");
@@ -585,7 +590,8 @@ mod tests {
 
         let recovered = pipelines.descriptor(&surface_encode_variant());
         assert_eq!(pipelines.recovery_kind(), "surface-encode");
-        assert_eq!(replacement.live_resource_count(), 5);
+        // The sentinel layout plus the six resources the recipe rebuilt.
+        assert_eq!(replacement.live_resource_count(), 7);
         let layout = pipelines
             .surface_bind_group_layout()
             .expect("replacement layout");
@@ -651,33 +657,34 @@ mod tests {
         replacement.destroy_buffer(parameters);
         replacement.destroy_bind_group_layout(sentinel);
         assert_eq!(recovered.vertex.entry_point, "vs");
+        // Recovery must rebuild the same split recipe the production path
+        // records: the geometry descriptor writes the five position/GBuffer/
+        // albedo planes, while identity, surface data, and the three sampled
+        // material planes belong to the paired `fs_material` descriptor.
         assert_eq!(
             recovered
                 .fragment
                 .as_ref()
                 .expect("recovered surface-encode fragment")
                 .targets,
-            vec![
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_X_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_Y_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_Z_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(crate::target::GBUFFER_FORMAT)),
-                Some(ColorTargetState::opaque(
-                    crate::target::ALBEDO_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::SURFACE_ID_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::SURFACE_DATA_GBUFFER_FORMAT
-                )),
-            ]
+            crate::forward_lit::SURFACE_GEOMETRY_TARGET_FORMATS
+                .into_iter()
+                .map(|format| Some(ColorTargetState::opaque(format)))
+                .collect::<Vec<_>>()
+        );
+        let recovered_secondary = pipelines
+            .secondary_descriptor(&surface_encode_variant())
+            .expect("recovered surface-encode material recipe");
+        assert_eq!(
+            recovered_secondary
+                .fragment
+                .as_ref()
+                .expect("recovered surface-encode material fragment")
+                .targets,
+            crate::forward_lit::SURFACE_MATERIAL_TARGET_FORMATS
+                .into_iter()
+                .map(|format| Some(ColorTargetState::opaque(format)))
+                .collect::<Vec<_>>()
         );
     }
 
