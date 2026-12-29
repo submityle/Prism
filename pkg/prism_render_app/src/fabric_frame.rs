@@ -478,9 +478,23 @@ impl ExtractedRenderFabricFrame {
                 alignment: resource.alignment,
             })
             .collect();
+        // This entry point lowers exactly one Surface identity pass, so only
+        // Surface items belong to this slice. Other domains' items (a particle
+        // emitter's stream and alive payloads, for instance) are lowered by
+        // their own host phases and this graph can never reference them, so
+        // handing them to the slice compiler would reject a healthy frame for
+        // merely carrying another domain's items.
+        let items: Vec<FrameRenderItem> = self
+            .frame
+            .items()
+            .iter()
+            .copied()
+            .filter(|item| item.domain == RenderDomain::Surface)
+            .collect();
         let compiled = self.compile_native_fabric_with_overrides(
             expected,
             &fabric.device,
+            &items,
             &bindings,
             &overrides,
             &[SURFACE_IDENTITY_PASS],
@@ -553,6 +567,7 @@ impl ExtractedRenderFabricFrame {
         &self,
         expected: u64,
         device: &DeviceFabric,
+        items: &[FrameRenderItem],
         bindings: &[FrameResourceBinding],
         overrides: &[ResourceTemplate],
         active_passes: &[PassKey],
@@ -569,7 +584,7 @@ impl ExtractedRenderFabricFrame {
                 overrides,
                 expected,
                 bindings,
-                self.frame.items(),
+                items,
                 active_passes,
                 fulfilled_dependencies,
                 limits,
