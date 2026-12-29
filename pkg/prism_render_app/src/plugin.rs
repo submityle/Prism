@@ -451,6 +451,18 @@ where
         render
             .world
             .insert_resource(RenderRuntimeResource::new(runtime));
+        // Seed the fabric device for the initial generation. `drive_render_schedule`
+        // re-runs `ensure_native_render_fabric` every frame and replaces this on a
+        // generation change, so seeding here only guarantees that a Render schedule
+        // run without that driver (fixtures, replay) sees a valid device.
+        render.world.insert_resource({
+            let generation = render
+                .world
+                .resource::<RenderRuntimeResource<I>>()
+                .runtime()
+                .device_generation();
+            crate::fabric_frame::NativeRenderFabricDevice::new(generation)
+        });
         render.world.insert_resource(config);
         render.world.insert_resource(target);
         render
@@ -522,6 +534,14 @@ where
             full_snapshot: true,
             ..Default::default()
         });
+        // `extract_native_scene` writes this every frame, but the Render
+        // schedule must also survive a frame that ran without an Extract pass
+        // (headless recovery replay, integration fixtures): seed the empty
+        // snapshot exactly like the two extracted inputs above, so the material
+        // reconcile system never aborts on a missing resource.
+        render
+            .world
+            .insert_resource(crate::ExtractedNativeMaterials::default());
         render
             .world
             .insert_resource(crate::NativeGeometryGpuState::new());
