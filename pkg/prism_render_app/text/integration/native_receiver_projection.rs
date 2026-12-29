@@ -517,6 +517,7 @@ fn native_default_app_registered_texture_traces_gi_and_publishes_actual_hdr_rece
         .resource_mut::<LightingSceneInputs>()
         .gi_candidates = vec![Vec::new()];
     gate.take_pipelines();
+    gate.take_compute_passes();
     let before = projection_counters(&app);
     app.update();
     projection_wait(&app);
@@ -605,13 +606,36 @@ fn native_default_app_registered_texture_traces_gi_and_publishes_actual_hdr_rece
             _ => None,
         })
         .collect();
-    // Four compute dispatches, not three: the registered graph now traces the
-    // receiver's candidates *and* runs its GI recipe. Before per-view traces the
-    // registered path forced `run_gi = false` on every camera view, so the GI
-    // dispatch never appeared once a projection replaced the screen-space
-    // candidates; the trace therefore covers the same view it lights.
-    assert_eq!(software_compute.len(), 4,
-        "the registered graph must submit covered trace, material evaluation, candidate construction and the GI recipe");
+    let dispatches: Vec<Option<String>> = gate
+        .take_compute_passes()
+        .into_iter()
+        .filter(|(pipeline, _)| software_compute.contains(pipeline))
+        .map(|(_, label)| label)
+        .collect();
+    // Five compute dispatches per view, not four: the registered graph still
+    // traces the receiver's candidates, evaluates materials and runs the GI
+    // recipe, and it now also blends that recipe's result into the view's GI
+    // history (`prism-lighting-gi-temporal-blend`, one dispatch per view). The
+    // dispatch order is the frame graph order, so it is asserted verbatim: a
+    // dropped or reordered dispatch fails here with the actual list.
+    assert_eq!(
+        dispatches.len(),
+        5,
+        "the registered graph must submit covered trace, material evaluation, \
+         candidate construction, the GI recipe and the per-view GI temporal blend, \
+         got {dispatches:?}"
+    );
+    assert_eq!(
+        dispatches,
+        vec![
+            Some("prism-lighting-trace-dispatch".to_string()),
+            Some("prism-lighting-native-material-evaluator".to_string()),
+            Some("prism-lighting-gi-candidate-build".to_string()),
+            Some("prism-lighting-gi-dispatch".to_string()),
+            Some("prism-lighting-gi-temporal-blend".to_string()),
+        ],
+        "the registered graph's per-view compute dispatches, in frame-graph order"
+    );
 
     let render = app.get_sub_app(RenderApp).expect("native render sub-app");
     let runtime = render

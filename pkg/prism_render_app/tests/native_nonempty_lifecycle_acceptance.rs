@@ -74,6 +74,13 @@ struct CompletionGate {
     released: AtomicBool,
     callbacks: Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
     pipelines: Mutex<Vec<SubmittedPipeline>>,
+    /// Every submitted compute dispatch with the frame-graph pass it ran in.
+    ///
+    /// `SetPipeline` only carries the pipeline id, and the test-side device
+    /// never sees the pipeline's creation label, so the pass label is the only
+    /// runtime identity a dispatch exposes. Tests that assert *which* dispatches
+    /// ran read it from here instead of guessing from ids.
+    compute_passes: Mutex<Vec<(rhi::ComputePipelineId, Option<String>)>>,
     texture_writes: Mutex<Vec<(rhi::TextureWrite, usize)>>,
 }
 
@@ -86,13 +93,18 @@ enum SubmittedPipeline {
 impl CompletionGate {
     fn record_pipelines(&self, buffers: &[rhi::CommandBuffer]) {
         let mut pipelines = self.pipelines.lock().expect("submitted pipeline lock");
+        let mut compute_passes = self
+            .compute_passes
+            .lock()
+            .expect("submitted compute pass lock");
         for buffer in buffers {
             for pass in &buffer.passes {
                 match pass {
-                    rhi::Pass::Compute { commands, .. } => {
+                    rhi::Pass::Compute { label, commands } => {
                         for command in commands {
                             if let rhi::ComputeCommand::SetPipeline(pipeline) = command {
                                 pipelines.push(SubmittedPipeline::Compute(*pipeline));
+                                compute_passes.push((*pipeline, label.clone()));
                             }
                         }
                     }
@@ -111,6 +123,15 @@ impl CompletionGate {
 
     fn take_pipelines(&self) -> Vec<SubmittedPipeline> {
         core::mem::take(&mut *self.pipelines.lock().expect("submitted pipeline lock"))
+    }
+
+    fn take_compute_passes(&self) -> Vec<(rhi::ComputePipelineId, Option<String>)> {
+        core::mem::take(
+            &mut *self
+                .compute_passes
+                .lock()
+                .expect("submitted compute pass lock"),
+        )
     }
 
     fn take_texture_writes(&self) -> Vec<(rhi::TextureWrite, usize)> {
