@@ -994,6 +994,21 @@ impl RecipeId {
     /// here is convenient for callers, but it must not grow an independent
     /// recipe list: a recipe is executable only when its provider/backend
     /// registration exposes a real execution path and its deterministic twin.
+    ///
+    /// A CPU *reference* provider counts as an execution backend. The
+    /// registration table is the execution boundary, not a GPU-pass inventory:
+    /// `docs/prism_lighting_gi_architecture_zh.md` (2026-10-23) records
+    /// `WorldRestir` as a registered *architecture executable provider* whose
+    /// candidate inputs now pass `LightingPlan` admission, and
+    /// `docs/prism_lighting_gi_design_v21_aaa_zh.md` §8.1/§12.1 makes the
+    /// software probe/reflection trace a first-class provider with declared
+    /// coverage limits (§15.1 then separates evidence grade D1 = CPU oracle from
+    /// D2 = real GPU readback). What must *not* happen — and is what the v10
+    /// execution note forbids — is an **unregistered** CPU reference, candidate
+    /// source or null graph masquerading as an execution path; that stays
+    /// `Unavailable`. Whether a GPU pass is wired for a registered recipe is
+    /// tracked in the render app (`docs/prism_native_lighting_m1_implementation_status_zh.md`
+    /// §8.3), so it must not be encoded by deleting a registration here.
     #[must_use]
     pub const fn has_execution_backend(self) -> bool {
         super::recipe_backend::is_registered(self)
@@ -2103,39 +2118,115 @@ mod tests {
             .any(|rejection| matches!(rejection, Rejection::Determinism(RecipeId::WorldRestir))));
     }
 
+    /// The registry answers three *different* questions. Keeping them apart is
+    /// what makes the split-sum / world-restir additions safe, so each set is
+    /// pinned exactly instead of collapsing them into one boolean:
+    ///
+    /// * **registered provider set** — the `(recipe, provider)` table owned by
+    ///   `recipe_backend`; today five rows;
+    /// * **executable backend set** — recipes whose `has_execution_backend()` is
+    ///   true. By contract this equals the registered set: the table is the
+    ///   execution boundary (`docs/prism_lighting_gi_design_v21_aaa_zh.md` §12.1
+    ///   provider manifest), and `recipe_backend::every_registration_dispatches_typed_work_through_execute`
+    ///   proves each row really dispatches typed work;
+    /// * **CPU reference set** — a provider *kind*
+    ///   (`RecipeProvider::is_cpu_reference`). It is a subset of the executable
+    ///   set, never a negation of it: §8.1 lists the software probe/reflection
+    ///   trace as a first-class provider with declared coverage limits, and §15.1
+    ///   separates evidence grade D1 (CPU oracle) from D2 (real GPU readback).
+    ///
+    /// "Registered but not executable" is therefore an empty class. It is spelled
+    /// out below as a `panic!` arm — a registry entry without an execution arm is
+    /// a contract violation, not a planning preference — and the same invariant is
+    /// what `LightingPlan::validate_execution_contract` enforces on hand-built
+    /// plans.
     #[test]
-    fn every_recipe_has_one_consistent_backend_registration_answer() {
-        for recipe in RecipeId::ALL {
-            assert_eq!(
-                recipe.has_execution_backend(),
-                recipe_backend::registration(recipe).is_some()
-            );
-            if let Some(registration) = recipe_backend::registration(recipe) {
-                assert_eq!(registration.recipe, recipe);
-                assert_eq!(registration.cost, recipe.cost());
-                assert!(matches!(
-                    (recipe, registration.provider),
-                    (
-                        RecipeId::DirectStochasticRt
-                            | RecipeId::DirectStochasticVsm
-                            | RecipeId::SpecializedDeterministic,
-                        recipe_backend::RecipeProvider::DirectRis
-                    ) | (
-                        RecipeId::WorldRestir,
-                        recipe_backend::RecipeProvider::WorldRestirCpuReference
-                    ) | (
-                        RecipeId::ProbeSplitSum,
-                        recipe_backend::RecipeProvider::ProbeSplitSumCpuReference
-                    )
-                ));
-            }
+    fn provider_registry_pins_registration_execution_and_reference_sets() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum BackendClass {
+            RegisteredGpu,
+            RegisteredReference,
+            Unregistered,
+        }
+
+        let expected = [
+            (RecipeId::DirectStochasticRt, BackendClass::RegisteredGpu),
+            (RecipeId::DirectStochasticVsm, BackendClass::RegisteredGpu),
+            (RecipeId::DirectDeterministicCsm, BackendClass::Unregistered),
+            (
+                RecipeId::SpecializedDeterministic,
+                BackendClass::RegisteredGpu,
+            ),
+            (RecipeId::DdgiProbes, BackendClass::Unregistered),
+            (RecipeId::ScreenProbeGi, BackendClass::Unregistered),
+            (RecipeId::SurfaceCacheSurfel, BackendClass::Unregistered),
+            (RecipeId::WorldRestir, BackendClass::RegisteredReference),
+            (RecipeId::SsgiScreenSpace, BackendClass::Unregistered),
+            (RecipeId::SpecularRestir, BackendClass::Unregistered),
+            (RecipeId::SparseSdfGi, BackendClass::Unregistered),
+            (RecipeId::RadianceCascades, BackendClass::Unregistered),
+            (RecipeId::PathTracedOffline, BackendClass::Unregistered),
+            (RecipeId::SpecularScreenSpace, BackendClass::Unregistered),
+            (RecipeId::ProbeSplitSum, BackendClass::RegisteredReference),
+            (RecipeId::PlanarReflection, BackendClass::Unregistered),
+        ];
+        assert_eq!(expected.len(), RecipeId::ALL.len());
+
+        let mut registered_pairs = Vec::new();
+        let mut executable = Vec::new();
+        let mut reference = Vec::new();
+        for (index, recipe) in RecipeId::ALL.iter().copied().enumerate() {
+            assert_eq!(expected[index].0, recipe, "recipe order drifted");
+            let registration = recipe_backend::registration(recipe);
+            let class = match (registration, recipe.has_execution_backend()) {
+                (None, false) => BackendClass::Unregistered,
+                (Some(registration), true) => {
+                    assert_eq!(registration.recipe, recipe);
+                    assert_eq!(registration.cost, recipe.cost());
+                    registered_pairs.push((recipe, registration.provider));
+                    executable.push(recipe);
+                    if registration.provider.is_cpu_reference() {
+                        reference.push(recipe);
+                        BackendClass::RegisteredReference
+                    } else {
+                        BackendClass::RegisteredGpu
+                    }
+                }
+                (Some(_), false) | (None, true) => panic!(
+                    "registration and execution answers disagree for {recipe:?}: \
+                     the backend table is the single execution boundary"
+                ),
+            };
+            assert_eq!(class, expected[index].1, "{recipe:?}");
         }
 
         assert_eq!(
-            recipe_backend::registrations()
-                .iter()
-                .map(|registration| registration.recipe)
-                .collect::<Vec<_>>(),
+            registered_pairs,
+            vec![
+                (
+                    RecipeId::DirectStochasticRt,
+                    recipe_backend::RecipeProvider::DirectRis
+                ),
+                (
+                    RecipeId::DirectStochasticVsm,
+                    recipe_backend::RecipeProvider::DirectRis
+                ),
+                (
+                    RecipeId::SpecializedDeterministic,
+                    recipe_backend::RecipeProvider::DirectRis
+                ),
+                (
+                    RecipeId::WorldRestir,
+                    recipe_backend::RecipeProvider::WorldRestirCpuReference
+                ),
+                (
+                    RecipeId::ProbeSplitSum,
+                    recipe_backend::RecipeProvider::ProbeSplitSumCpuReference
+                ),
+            ]
+        );
+        assert_eq!(
+            executable,
             vec![
                 RecipeId::DirectStochasticRt,
                 RecipeId::DirectStochasticVsm,
@@ -2144,11 +2235,43 @@ mod tests {
                 RecipeId::ProbeSplitSum,
             ]
         );
+        assert_eq!(
+            reference,
+            vec![RecipeId::WorldRestir, RecipeId::ProbeSplitSum]
+        );
+        assert!(reference.iter().all(|recipe| executable.contains(recipe)));
+        assert_eq!(
+            recipe_backend::registrations()
+                .iter()
+                .map(|registration| registration.recipe)
+                .collect::<Vec<_>>(),
+            executable
+        );
     }
 
+    /// Registration is the hard execution boundary, so the pitch is inverted
+    /// here: every recipe that is *not* in the backend table must be rejected as
+    /// `Unavailable`, and the set of such rejections must be exactly that list —
+    /// no more (an admitted recipe cannot be reported unavailable) and no fewer
+    /// (a stale entry cannot hide a newly registered provider).
+    ///
+    /// Capabilities and the variant gate are widened on purpose so that the only
+    /// possible rejection reason is the missing registration:
+    /// * every capability-gated recipe is enabled (`ray_tracing`, `virtual_shadow`,
+    ///   `offline` + `Tier::Offline`, `prefiltered_environment`), otherwise
+    ///   `Unavailable` would conflate "no capability" with "no backend" — the same
+    ///   code/detail pair is emitted for both;
+    /// * `VariantGate` is widened because the five registered recipes reserve
+    ///   4 + 2 + 1 + 2 + 1 = 10 variants, which exceeds the default `max_total`
+    ///   of 8 and would otherwise reject `ProbeSplitSum` for a variant reason.
+    ///
+    /// `ProbeSplitSum`'s capability gate keeps its own coverage in
+    /// `planner_admits_probe_split_sum_only_with_a_prefiltered_environment`; what
+    /// is pinned here is that once admitted it is a *registered executable*
+    /// backend just like `WorldRestir`, not a reference-only exception.
     #[test]
     fn unregistered_shadow_reflection_and_gi_recipes_are_structured_unavailable() {
-        let plan = BudgetCompiler::compile(
+        let plan = BudgetCompiler::compile_with_variant_gate(
             SceneStats::default(),
             FrameResourceBudget {
                 gpu_ms: 1_000.0,
@@ -2162,30 +2285,53 @@ mod tests {
                 virtual_shadow: true,
                 offline: true,
                 deterministic_npr: false,
-                prefiltered_environment: false,
+                prefiltered_environment: true,
             },
             Tier::Offline,
             GiCandidateAvailability::HostProvided,
+            VariantGate {
+                max_per_recipe: 16,
+                max_total: 64,
+            },
         );
 
-        for recipe in [
+        let expected_unavailable = vec![
             RecipeId::DirectDeterministicCsm,
             RecipeId::DdgiProbes,
             RecipeId::ScreenProbeGi,
             RecipeId::SurfaceCacheSurfel,
-            RecipeId::WorldRestir,
             RecipeId::SsgiScreenSpace,
             RecipeId::SpecularRestir,
             RecipeId::SparseSdfGi,
             RecipeId::RadianceCascades,
             RecipeId::PathTracedOffline,
-        ] {
-            assert!(!plan.recipes.contains(&recipe));
-            assert!(
-                plan.rejected.contains(&Rejection::Unavailable(recipe)),
-                "{recipe:?}"
-            );
+            RecipeId::SpecularScreenSpace,
+            RecipeId::PlanarReflection,
+        ];
+        let unavailable = plan
+            .rejected
+            .iter()
+            .filter_map(|rejection| match rejection {
+                Rejection::Unavailable(recipe) => Some(*recipe),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(unavailable, expected_unavailable);
+        for recipe in &expected_unavailable {
+            assert!(!plan.recipes.contains(recipe));
+            assert!(!recipe.has_execution_backend());
         }
+        assert!(!plan.explain().contains("unavailable:WorldRestir"));
+        assert!(!plan.explain().contains("unavailable:ProbeSplitSum"));
+
+        // The two reference providers are registered executables, so they are
+        // admitted and their admission is visible in the plan itself.
+        for recipe in [RecipeId::WorldRestir, RecipeId::ProbeSplitSum] {
+            assert!(plan.recipes.contains(&recipe));
+            assert!(recipe.has_execution_backend());
+            assert_eq!(plan.validate_execution_contract(), Ok(()));
+        }
+        assert_eq!(plan.candidate_source, GiCandidateSource::HostProvided);
     }
 
     #[test]
@@ -2223,9 +2369,13 @@ mod tests {
 
     #[test]
     fn manually_assembled_plan_reports_unavailable_instead_of_fabricating_execution() {
+        // `DdgiProbes` has no backend registration, so a hand-built plan that
+        // lists it has no execution path to fall back on. `WorldRestir` used to
+        // stand in for this case, which stopped being true once it was registered
+        // as an architecture executable provider.
         let plan = LightingPlan {
             tier: Tier::Balanced,
-            recipes: vec![RecipeId::WorldRestir],
+            recipes: vec![RecipeId::DdgiProbes],
             candidate_source: GiCandidateSource::Disabled,
             partition: BudgetPartition::default(),
             budget: FrameResourceBudget::default(),
@@ -2234,12 +2384,49 @@ mod tests {
 
         assert_eq!(
             plan.validate_execution_contract(),
-            Err(Rejection::Unavailable(RecipeId::WorldRestir))
+            Err(Rejection::Unavailable(RecipeId::DdgiProbes))
         );
         assert_eq!(
             plan.rejection_explanations(),
             Vec::<RejectionExplanation>::new()
         );
+    }
+
+    /// The mirror image of the test above: a hand-built plan that lists a
+    /// *registered reference* provider must validate. Accepting it is not
+    /// "fabricating execution" — `recipe_backend::execute` has a real arm for
+    /// `WorldRestirCpuReference` (pinned by
+    /// `recipe_backend::every_registration_dispatches_typed_work_through_execute`),
+    /// which is exactly the distinction the v10 execution note draws: an
+    /// **unregistered** CPU reference may not impersonate an execution path, a
+    /// registered one is the execution path until a GPU pass lands.
+    #[test]
+    fn manually_assembled_plan_accepts_a_registered_reference_provider() {
+        let plan = LightingPlan {
+            tier: Tier::Balanced,
+            recipes: vec![RecipeId::WorldRestir, RecipeId::ProbeSplitSum],
+            candidate_source: GiCandidateSource::HostProvided,
+            partition: BudgetPartition::default(),
+            budget: FrameResourceBudget::default(),
+            rejected: Vec::new(),
+        };
+
+        assert_eq!(plan.validate_execution_contract(), Ok(()));
+        let executions = plan.executions();
+        assert_eq!(executions.len(), plan.recipes.len());
+        assert_eq!(
+            executions
+                .iter()
+                .map(|execution| execution.recipe)
+                .collect::<Vec<_>>(),
+            vec![RecipeId::WorldRestir, RecipeId::ProbeSplitSum]
+        );
+        for execution in executions {
+            let registration = recipe_backend::registration(execution.recipe)
+                .expect("a validated plan execution must have a registered backend");
+            assert!(registration.provider.is_cpu_reference());
+            assert_eq!(execution.recipe.cost(), registration.cost);
+        }
     }
 
     fn candidate_test_budget() -> FrameResourceBudget {
@@ -2308,18 +2495,38 @@ mod tests {
                         plan.rejected.iter().copied().find(|rejection| {
                             rejection.explanation().recipe == RecipeId::WorldRestir
                         });
-                    assert!(!plan.recipes.contains(&RecipeId::WorldRestir));
-                    assert_eq!(plan.candidate_source, GiCandidateSource::Disabled);
-                    assert_eq!(
-                        rejection,
-                        Some(Rejection::Unavailable(RecipeId::WorldRestir))
-                    );
-                    let explanation = rejection.unwrap().explanation();
-                    assert_eq!(explanation.code, RejectionCode::Unavailable);
-                    assert_eq!(explanation.detail, "backend");
-                    assert_eq!(explanation.variant_gate, None);
-                    assert!(!plan.explain().contains("candidate_source:WorldRestir"));
-                    let _ = expected;
+                    match expected {
+                        // `WorldRestir` is registered, so a usable candidate source
+                        // is admitted on every tier and with or without hardware
+                        // ray tracing: the candidate source chooses *which* trace
+                        // feeds the reservoir, not whether the provider exists.
+                        Ok(source) => {
+                            assert_eq!(plan.candidate_source, source);
+                            assert!(plan.recipes.contains(&RecipeId::WorldRestir));
+                            assert_eq!(rejection, None);
+                        }
+                        Err(reason) => {
+                            assert!(!plan.recipes.contains(&RecipeId::WorldRestir));
+                            assert_eq!(plan.candidate_source, GiCandidateSource::Disabled);
+                            let rejection =
+                                rejection.expect("a rejected candidate source must be explained");
+                            assert_eq!(
+                                rejection,
+                                Rejection::CandidateSource {
+                                    recipe: RecipeId::WorldRestir,
+                                    reason,
+                                }
+                            );
+                            let explanation = rejection.explanation();
+                            assert_eq!(explanation.code, RejectionCode::CandidateSource);
+                            assert_eq!(explanation.detail, reason.detail());
+                            assert_eq!(explanation.variant_gate, None);
+                            assert!(plan.explain().contains(&format!(
+                                "candidate_source:WorldRestir:{}",
+                                reason.detail()
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -2345,10 +2552,29 @@ mod tests {
         );
         assert!(plan.recipes.is_empty());
         assert_eq!(plan.candidate_source, GiCandidateSource::Disabled);
+        // The variant gate is deliberately impossible (0/0) so every admitted
+        // recipe would also fail it; `WorldRestir` must still report the earlier
+        // candidate-source rejection, which proves the ordering
+        // candidate-availability -> variant gate -> budget.
+        assert_eq!(
+            plan.rejected
+                .iter()
+                .copied()
+                .filter(|rejection| { rejection.explanation().recipe == RecipeId::WorldRestir })
+                .collect::<Vec<_>>(),
+            vec![Rejection::CandidateSource {
+                recipe: RecipeId::WorldRestir,
+                reason: GiCandidateRejection::MissingInputs,
+            }]
+        );
         assert!(plan
             .rejected
-            .contains(&Rejection::Unavailable(RecipeId::WorldRestir)));
+            .iter()
+            .any(|rejection| matches!(rejection, Rejection::VariantGate { .. })));
         assert!(plan.explain().contains("candidate_source=Disabled"));
+        assert!(plan
+            .explain()
+            .contains("candidate_source:WorldRestir:missing_inputs"));
     }
 
     #[test]
@@ -2374,38 +2600,88 @@ mod tests {
                     .copied()
                     .filter(|rejection| { rejection.explanation().recipe == RecipeId::WorldRestir })
                     .collect::<Vec<_>>(),
-                vec![Rejection::Unavailable(RecipeId::WorldRestir)]
+                vec![Rejection::Determinism(RecipeId::WorldRestir)]
+            );
+            assert_eq!(
+                plan.rejected
+                    .iter()
+                    .copied()
+                    .find(|rejection| rejection.explanation().recipe == RecipeId::WorldRestir)
+                    .unwrap()
+                    .explanation()
+                    .code,
+                RejectionCode::Determinism
             );
         }
     }
 
+    /// A tight frame budget is a *budget* answer, not a backend answer. Each
+    /// dimension is pinned with its exact expectation instead of a shared
+    /// "must be rejected" tail, and the last case is a positive control: once
+    /// `WorldRestir` is registered, admission has to produce a live candidate
+    /// source rather than the `Disabled` the old assertions assumed everywhere.
+    ///
+    /// Numbers used below (`RecipeId::WorldRestir::cost()` = 1.7 ms / 48 MiB
+    /// bandwidth / 64 MiB resident / 128 io) are added on top of the 1.0 ms /
+    /// 8 MiB / 8 MiB / 0 io already reserved by the earlier-admitted
+    /// `SpecializedDeterministic`.
     #[test]
-    fn resource_budgets_disable_both_candidate_sources() {
+    fn resource_budgets_gate_candidate_source_admission() {
         let full = candidate_test_budget();
-        let budgets = [
-            FrameResourceBudget {
-                gpu_ms: 2.0,
-                ..full
-            },
-            FrameResourceBudget {
-                bandwidth: 48 * 1024 * 1024,
-                ..full
-            },
-            FrameResourceBudget {
-                resident_bytes: 64 * 1024 * 1024,
-                ..full
-            },
-            FrameResourceBudget {
-                io_ops: 127,
-                ..full
-            },
-            FrameResourceBudget::default(),
+        let cases = [
+            (
+                FrameResourceBudget {
+                    gpu_ms: 2.0,
+                    ..full
+                },
+                // 1.0 ms (SpecializedDeterministic) + 1.7 ms = 2.7 ms > 2.0 ms.
+                Some(Rejection::Budget(RecipeId::WorldRestir)),
+            ),
+            (
+                FrameResourceBudget {
+                    bandwidth: 48 * 1024 * 1024,
+                    ..full
+                },
+                // 8 MiB + 64 MiB = 72 MiB > 48 MiB.
+                Some(Rejection::Budget(RecipeId::WorldRestir)),
+            ),
+            (
+                FrameResourceBudget {
+                    resident_bytes: 64 * 1024 * 1024,
+                    ..full
+                },
+                // 8 MiB + 64 MiB = 72 MiB > 64 MiB.
+                Some(Rejection::Budget(RecipeId::WorldRestir)),
+            ),
+            (
+                FrameResourceBudget {
+                    io_ops: 127,
+                    ..full
+                },
+                // 0 + 128 > 127.
+                Some(Rejection::Budget(RecipeId::WorldRestir)),
+            ),
+            (
+                FrameResourceBudget::default(),
+                // A zeroed budget cannot pay for the 1.0 ms of the recipe the
+                // planner admits even earlier.
+                Some(Rejection::Budget(RecipeId::WorldRestir)),
+            ),
+            (
+                FrameResourceBudget {
+                    // 8 MiB + 64 MiB = 72 MiB <= 96 MiB: the one budget that fits,
+                    // kept as the positive control for candidate-source reporting.
+                    resident_bytes: 96 * 1024 * 1024,
+                    ..full
+                },
+                None,
+            ),
         ];
         for availability in [
             GiCandidateAvailability::HostProvided,
             GiCandidateAvailability::SoftwareBvhGpu,
         ] {
-            for budget in budgets {
+            for (budget, expected) in cases {
                 let plan = BudgetCompiler::compile(
                     SceneStats::default(),
                     budget,
@@ -2413,11 +2689,33 @@ mod tests {
                     Tier::Balanced,
                     availability,
                 );
-                assert!(!plan.recipes.contains(&RecipeId::WorldRestir));
-                assert_eq!(plan.candidate_source, GiCandidateSource::Disabled);
-                assert!(plan
+                let rejection = plan
                     .rejected
-                    .contains(&Rejection::Unavailable(RecipeId::WorldRestir)));
+                    .iter()
+                    .copied()
+                    .find(|rejection| rejection.explanation().recipe == RecipeId::WorldRestir);
+                match expected {
+                    Some(expected) => {
+                        assert_eq!(rejection, Some(expected));
+                        assert_eq!(rejection.unwrap().explanation().detail, "resource_budget");
+                        assert!(!plan.recipes.contains(&RecipeId::WorldRestir));
+                        assert_eq!(plan.candidate_source, GiCandidateSource::Disabled);
+                    }
+                    None => {
+                        assert_eq!(rejection, None);
+                        assert!(plan.recipes.contains(&RecipeId::WorldRestir));
+                        let source = match availability {
+                            GiCandidateAvailability::HostProvided => {
+                                GiCandidateSource::HostProvided
+                            }
+                            GiCandidateAvailability::SoftwareBvhGpu => {
+                                GiCandidateSource::SoftwareBvhGpu
+                            }
+                            _ => unreachable!("only admitted availabilities are exercised"),
+                        };
+                        assert_eq!(plan.candidate_source, source);
+                    }
+                }
             }
         }
     }
@@ -2450,11 +2748,49 @@ mod tests {
                     availability,
                     gate,
                 );
+                // `selected_variants` is the budget already reserved by the
+                // recipes the planner admitted before this one, so it is derived
+                // from the plan instead of hard-coded per gate: the planner walks
+                // `RecipeId::ALL` in ordinal order and sums `variant_count`.
+                let selected_before = plan
+                    .recipes
+                    .iter()
+                    .filter(|recipe| recipe.ordinal() < RecipeId::WorldRestir.ordinal())
+                    .map(|recipe| recipe.variant_count())
+                    .sum::<u32>();
                 assert!(!plan.recipes.contains(&RecipeId::WorldRestir));
                 assert_eq!(plan.candidate_source, GiCandidateSource::Disabled);
-                assert!(plan
+                assert_eq!(
+                    plan.rejected
+                        .iter()
+                        .copied()
+                        .filter(|rejection| {
+                            rejection.explanation().recipe == RecipeId::WorldRestir
+                        })
+                        .collect::<Vec<_>>(),
+                    vec![Rejection::VariantGate {
+                        recipe: RecipeId::WorldRestir,
+                        selected_variants: selected_before,
+                        max_per_recipe: gate.max_per_recipe,
+                        max_total: gate.max_total,
+                    }]
+                );
+                let explanation = plan
                     .rejected
-                    .contains(&Rejection::Unavailable(RecipeId::WorldRestir)));
+                    .iter()
+                    .find(|rejection| rejection.explanation().recipe == RecipeId::WorldRestir)
+                    .unwrap()
+                    .explanation();
+                assert_eq!(explanation.code, RejectionCode::VariantGate);
+                assert_eq!(
+                    explanation.variant_gate,
+                    Some(VariantGateEvidence {
+                        selected_variants: selected_before,
+                        max_per_recipe: gate.max_per_recipe,
+                        max_total: gate.max_total,
+                    })
+                );
+                assert!(plan.explain().contains("variant_gate:WorldRestir"));
             }
         }
     }

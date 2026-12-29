@@ -188,11 +188,38 @@ pub struct ProbeSplitSumOutput {
 }
 
 /// Concrete typed implementation family used by a registered recipe.
+///
+/// A provider is *how* a registered recipe executes inside this layer, not
+/// *whether* it executes. `*CpuReference` providers are registered execution
+/// backends in their own right: they own typed work, run through [`execute`],
+/// and return real output. Whether the render application additionally wires a
+/// GPU pass for the same recipe is an app-side / evidence-grade question
+/// (`docs/prism_lighting_gi_design_v21_aaa_zh.md` §8.1, §15.1) and must not be
+/// answered by deleting the registration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecipeProvider {
     DirectRis,
     WorldRestirCpuReference,
     ProbeSplitSumCpuReference,
+}
+
+impl RecipeProvider {
+    /// Whether this provider is a CPU reference implementation rather than a
+    /// GPU-bound one.
+    ///
+    /// This is a provider *kind*, never an execution-capability answer:
+    /// `is_cpu_reference() == true` does **not** mean "not executable". Every
+    /// reference provider is registered and dispatchable through [`execute`];
+    /// the reference/GPU split is tracked so diagnostics can report the evidence
+    /// grade (`docs/prism_lighting_gi_design_v21_aaa_zh.md` §15.1: D1 = CPU
+    /// oracle, D2 = real GPU readback) instead of silently conflating the two.
+    #[must_use]
+    pub const fn is_cpu_reference(self) -> bool {
+        matches!(
+            self,
+            Self::WorldRestirCpuReference | Self::ProbeSplitSumCpuReference
+        )
+    }
 }
 
 /// Typed work accepted by the recipe execution dispatcher.
@@ -267,9 +294,21 @@ const REGISTRATIONS: [RecipeBackendRegistration; 5] = [
 /// Returns every registered recipe/provider pair.
 ///
 /// The planner and diagnostics must consume this table instead of keeping a
-/// second list of executable recipes. Every provider listed here is a
-/// deterministic CPU/reference implementation; GPU implementations, when
-/// present, must be validated against this reference path.
+/// second list of executable recipes. Registration here **is** the execution
+/// answer (`RecipeId::has_execution_backend`): every provider listed is
+/// dispatchable through [`execute`] with its own typed work payload, and a
+/// recipe absent from this table is rejected as `UnsupportedRecipe` before any
+/// work is inspected.
+///
+/// Every provider listed today happens to be a deterministic CPU/reference
+/// implementation (`RecipeProvider::is_cpu_reference`), and that is deliberate
+/// rather than disqualifying: `docs/prism_lighting_gi_architecture_zh.md` §
+/// 2026-10-23 lists `WorldRestir` as an *architecture executable provider*
+/// whose candidate inputs now pass `LightingPlan` admission, and
+/// `docs/prism_lighting_gi_design_v21_aaa_zh.md` §8.1/§12.1 makes the software
+/// probe/reflection trace a first-class provider with declared coverage limits.
+/// A GPU implementation for the same recipe must be validated against this
+/// reference path, never replace the registration.
 #[must_use]
 pub const fn registrations() -> &'static [RecipeBackendRegistration] {
     &REGISTRATIONS
@@ -644,23 +683,77 @@ mod tests {
         ]
     }
 
+    /// The registry is a contract, so it is pinned as an exact table instead of
+    /// a length check: adding a sixth provider (or re-pointing an existing
+    /// recipe at another provider kind) must fail here and force the author to
+    /// state whether the new backend is a GPU path or a CPU reference path.
+    ///
+    /// `is_cpu_reference` is reported per row on purpose. It classifies the
+    /// provider *kind*; it is not an execution verdict. Every row below is
+    /// dispatchable (`every_registration_dispatches_typed_work_through_execute`),
+    /// including the two reference rows, per
+    /// `docs/prism_lighting_gi_architecture_zh.md` (2026-10-23: `WorldRestir`
+    /// is a registered *architecture executable provider*) and
+    /// `docs/prism_lighting_gi_design_v21_aaa_zh.md` §8.1/§12.1 (software
+    /// probe/reflection trace is a first-class provider with declared limits).
     #[test]
-    fn registrations_cover_executable_direct_recipe_backends() {
-        assert_eq!(registrations().len(), 5);
-        assert!(is_registered(RecipeId::DirectStochasticRt));
-        assert!(is_registered(RecipeId::DirectStochasticVsm));
-        assert!(!is_registered(RecipeId::DirectDeterministicCsm));
-        assert!(is_registered(RecipeId::SpecializedDeterministic));
-        assert!(is_registered(RecipeId::WorldRestir));
-        assert!(is_registered(RecipeId::ProbeSplitSum));
-        assert_eq!(
-            registration(RecipeId::DirectStochasticRt).unwrap().provider,
-            RecipeProvider::DirectRis
-        );
+    fn registry_pins_every_registered_provider_pair() {
+        let expected = [
+            (
+                RecipeId::DirectStochasticRt,
+                RecipeProvider::DirectRis,
+                false,
+            ),
+            (
+                RecipeId::DirectStochasticVsm,
+                RecipeProvider::DirectRis,
+                false,
+            ),
+            (
+                RecipeId::SpecializedDeterministic,
+                RecipeProvider::DirectRis,
+                false,
+            ),
+            (
+                RecipeId::WorldRestir,
+                RecipeProvider::WorldRestirCpuReference,
+                true,
+            ),
+            (
+                RecipeId::ProbeSplitSum,
+                RecipeProvider::ProbeSplitSumCpuReference,
+                true,
+            ),
+        ];
+        let actual = registrations()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.recipe,
+                    entry.provider,
+                    entry.provider.is_cpu_reference(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(registrations().len(), expected.len());
         for registration in registrations() {
             assert_eq!(registration.cost, registration.recipe.cost());
             assert!(RecipeId::ALL.contains(&registration.recipe));
+            assert!(registration.recipe.has_execution_backend());
         }
+
+        // The reference subset is a *subset* of the executable set, which is the
+        // whole point of separating the two axes.
+        let reference_recipes = registrations()
+            .iter()
+            .filter(|entry| entry.provider.is_cpu_reference())
+            .map(|entry| entry.recipe)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reference_recipes,
+            vec![RecipeId::WorldRestir, RecipeId::ProbeSplitSum]
+        );
     }
 
     #[test]
@@ -990,15 +1083,117 @@ mod tests {
         assert_eq!(error, RecipeBackendError::ShadowSlotCountMismatch);
     }
 
+    /// Registration is only honest if the dispatcher has a real arm for the
+    /// provider, so `registered == executable` is proven by dispatch rather than
+    /// asserted as a boolean: every registry entry runs typed work through
+    /// [`execute`] and emits the output variant owned by its own provider, and
+    /// every unregistered recipe is rejected as `UnsupportedRecipe` before the
+    /// payload shape is inspected. That makes "registered but not executable" an
+    /// empty, guarded set: a future registration without an execution arm fails
+    /// here instead of silently advertising a backend
+    /// (`docs/prism_lighting_gi_design_v21_aaa_zh.md` §12.1 provider manifest).
     #[test]
-    fn unregistered_recipe_cannot_enter_the_execution_function() {
+    fn every_registration_dispatches_typed_work_through_execute() {
+        let lights = lights();
+        let contributions = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let visibility = [0.75; 2];
+        let candidates = [GiCandidate {
+            sample: super::super::restir_gi::GiSample {
+                sample_point: [0.0, 0.0, 1.0],
+                sample_normal: [0.0, 0.0, -1.0],
+                radiance: [1.0, 0.5, 0.25],
+            },
+            target_pdf: 1.0,
+            source_pdf: 1.0,
+        }];
+        let cube = PrefilteredEnvironmentCube::new(vec![(1, constant_cube(1, [1.0; 3]))]).unwrap();
+
+        let mut dispatched = Vec::new();
+        for registration in registrations() {
+            let work = match registration.provider {
+                RecipeProvider::DirectRis => RecipeWork::DirectRis(work(
+                    &lights,
+                    &contributions,
+                    (registration.recipe == RecipeId::DirectStochasticVsm)
+                        .then_some(ShadowSlotTable::new(&visibility)),
+                    1,
+                )),
+                RecipeProvider::WorldRestirCpuReference => RecipeWork::WorldRestir {
+                    candidates: &candidates,
+                    budget: ReservoirBudget {
+                        initial_candidates: 1,
+                        ..ReservoirBudget::default()
+                    },
+                    seed: 23,
+                },
+                RecipeProvider::ProbeSplitSumCpuReference => {
+                    RecipeWork::ProbeSplitSum(probe_work(&cube))
+                }
+            };
+            let output = execute(registration.recipe, work).unwrap_or_else(|error| {
+                panic!(
+                    "registered provider {:?} for {:?} must dispatch, got {error:?}",
+                    registration.provider, registration.recipe
+                )
+            });
+            let emitted = match output {
+                RecipeOutput::DirectRis(_) => RecipeProvider::DirectRis,
+                RecipeOutput::WorldRestir(_) => RecipeProvider::WorldRestirCpuReference,
+                RecipeOutput::ProbeSplitSum(_) => RecipeProvider::ProbeSplitSumCpuReference,
+            };
+            assert_eq!(
+                emitted, registration.provider,
+                "{:?} must dispatch to its registered provider",
+                registration.recipe
+            );
+            dispatched.push(registration.recipe);
+        }
+        assert_eq!(
+            dispatched,
+            vec![
+                RecipeId::DirectStochasticRt,
+                RecipeId::DirectStochasticVsm,
+                RecipeId::SpecializedDeterministic,
+                RecipeId::WorldRestir,
+                RecipeId::ProbeSplitSum,
+            ]
+        );
+
+        // A DirectRis-shaped payload is deliberately well-formed for *other*
+        // registrations; the unregistered recipes must still be rejected on the
+        // registry lookup, which proves registration is the execution boundary
+        // rather than a dispatch detail.
+        let unregistered = RecipeId::ALL
+            .iter()
+            .copied()
+            .filter(|recipe| !is_registered(*recipe))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            unregistered.len(),
+            RecipeId::ALL.len() - registrations().len()
+        );
+        for recipe in unregistered {
+            let error = execute(
+                recipe,
+                RecipeWork::DirectRis(work(&lights, &contributions, None, 1)),
+            )
+            .expect_err("an unregistered recipe must not have a pseudo execution path");
+            assert_eq!(error, RecipeBackendError::UnsupportedRecipe, "{recipe:?}");
+        }
+    }
+
+    /// The registry says *which provider* owns a recipe; the typed payload still
+    /// has to match it. `WorldRestir` is registered, so the interesting failure
+    /// is a payload built for a different provider, not "unavailable".
+    #[test]
+    fn registered_recipe_rejects_work_from_a_different_provider() {
         let lights = lights();
         let contributions = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
         let error = execute(
             RecipeId::WorldRestir,
             RecipeWork::DirectRis(work(&lights, &contributions, None, 1)),
         )
-        .expect_err("an unregistered recipe must not have a pseudo execution path");
+        .expect_err("work built for another provider must not execute");
         assert_eq!(
             error,
             RecipeBackendError::WorkProviderMismatch {
