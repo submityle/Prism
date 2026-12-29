@@ -807,6 +807,17 @@ pub(crate) fn execute_frame<I>(
     if lighting_plan_pass.is_some_and(|pass| pass.run_gi) {
         let lanes: Vec<_> = view_keys.iter().map(|(_, key)| *key).collect();
         lighting_gpu.prepare_view_lanes(&lanes, runtime);
+        // GI history survives camera motion (radiance is a surface property)
+        // but not a new scene lineage, a committed scene mutation, or a changed
+        // radiance table: reuse across any of those would keep shading a surface
+        // with irradiance that no longer describes it.
+        let gi_epochs = prism_render_architecture::history::HistoryEpochs {
+            scene: inputs.light_scene_identity,
+            lighting: inputs.light_scene_epoch,
+            material: gi_revision,
+            origin: 0,
+        };
+        lighting_gpu.reconcile_gi_history_epochs(&lanes, gi_epochs, runtime);
     }
     let mut view_recorders: std::collections::BTreeMap<
         crate::lighting_trace_gpu::GiViewKey,
@@ -867,11 +878,12 @@ pub(crate) fn execute_frame<I>(
                     extent: output_target.viewport().extent(),
                     format: output_target.format(),
                 });
-                stats.surface_view_error =
-                    Some(crate::stats::SurfaceViewExecutionError::MultiCameraTextureOutput {
+                stats.surface_view_error = Some(
+                    crate::stats::SurfaceViewExecutionError::MultiCameraTextureOutput {
                         cameras,
                         texture: handle.route_id(),
-                    });
+                    },
+                );
                 stats.frames_failed = stats.frames_failed.saturating_add(1);
                 native_frame
                     .failed_with(texture_output_admission_message(cameras, handle.route_id()));
@@ -970,8 +982,8 @@ pub(crate) fn execute_frame<I>(
             // diagnostics instead of silently reading another view's output.
             let mut lighting = lighting;
             if let Some(pass) = lighting.as_mut() {
-                let needs_host_trace = pass.run_gi
-                    && plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu;
+                let needs_host_trace =
+                    pass.run_gi && plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu;
                 if already_claimed || (needs_host_trace && recorder.is_none()) {
                     pass.run_gi = false;
                 }
@@ -1411,22 +1423,24 @@ pub(crate) fn execute_frame<I>(
                 lighting: composite_material_bindings
                     .as_ref()
                     .copied()
-                    .and_then(|bindings| match crate::aov::AovCapture::composite_pass(
-                        &*lighting_gpu,
-                        &plan.plan,
-                        target,
-                        runtime,
-                        camera.surface.view_position,
-                        bindings,
-                        registered_response_wgsl.as_deref(),
-                        aov_capture.as_deref_mut(),
-                    ) {
-                        Some(pass) => Some(pass),
-                        None if lighting_pass_required => {
-                            lighting_pass_error.set(true);
-                            None
+                    .and_then(|bindings| {
+                        match crate::aov::AovCapture::composite_pass(
+                            &*lighting_gpu,
+                            &plan.plan,
+                            target,
+                            runtime,
+                            camera.surface.view_position,
+                            bindings,
+                            registered_response_wgsl.as_deref(),
+                            aov_capture.as_deref_mut(),
+                        ) {
+                            Some(pass) => Some(pass),
+                            None if lighting_pass_required => {
+                                lighting_pass_error.set(true);
+                                None
+                            }
+                            None => None,
                         }
-                        None => None,
                     }),
                 upscale_pipeline,
                 upscale_bindings,
@@ -1618,7 +1632,11 @@ fn texture_output_view_position(
     for _ in positions {
         extra += 1;
     }
-    if extra == 0 { Ok(first) } else { Err(extra + 1) }
+    if extra == 0 {
+        Ok(first)
+    } else {
+        Err(extra + 1)
+    }
 }
 
 /// Operator-facing reason a registered texture output rejected its frame.
