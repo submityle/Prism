@@ -8099,9 +8099,12 @@ where
     /// `aov`'s plane stack and the composite runs the AOV-writing pipeline, so
     /// one dispatch produces the combined HDR frame *and* the channel stack from
     /// the same shading work. Returns `None` when the state was built without
-    /// [`Self::new_with_aov`] (there is no AOV pipeline to run) or when a
-    /// registered response program supplies the shading, because that pipeline
-    /// replaces the composite and does not write channels.
+    /// [`Self::new_with_aov`], because such a state has no AOV pipeline to run.
+    ///
+    /// `registered_response_wgsl` is threaded through unchanged: an AOV pipeline
+    /// is cached per (response link, variant)
+    /// ([`ensure_registered_composite_pipeline`]), so a frame whose response
+    /// comes from a registered program still writes the planes.
     pub(crate) fn target_pass_with_aov(
         &self,
         plan: &LightingPlan,
@@ -8109,6 +8112,7 @@ where
         runtime: &RenderRuntime<I>,
         camera_view_position: [f32; 3],
         buffers: LightingCompositeMaterialBuffers,
+        registered_response_wgsl: Option<&str>,
         aov: &crate::aov::AovTarget,
     ) -> Option<LightingGpuPass>
     where
@@ -8121,7 +8125,7 @@ where
             runtime,
             camera_view_position,
             buffers,
-            None,
+            registered_response_wgsl,
             None,
             Some(aov),
         )
@@ -8129,6 +8133,12 @@ where
 
     /// Returns the target-aware pass of one GI view, compositing that view's own
     /// reservoir output lane instead of the frame-global one.
+    ///
+    /// `aov` requests the AOV variant of the same pass. Every lighting pass of
+    /// one output graph must composite with the same variant (the surface-view
+    /// graph rejects a frame with `InconsistentLighting` otherwise), so a caller
+    /// that captures passes `Some` here exactly when the graph's canonical pass
+    /// carries the same stack.
     pub(crate) fn target_pass_for_view(
         &self,
         plan: &LightingPlan,
@@ -8138,6 +8148,7 @@ where
         camera_view_position: [f32; 3],
         buffers: LightingCompositeMaterialBuffers,
         registered_response_wgsl: Option<&str>,
+        aov: Option<&crate::aov::AovTarget>,
     ) -> Option<LightingGpuPass>
     where
         I::Device: Send + Sync + 'static,
@@ -8151,7 +8162,7 @@ where
             buffers,
             registered_response_wgsl,
             Some(view),
-            None,
+            aov,
         )
     }
 

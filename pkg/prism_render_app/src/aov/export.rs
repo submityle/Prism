@@ -15,11 +15,14 @@
 //!    the composite that is being captured, and recreated when that extent or
 //!    the device generation changes. Nothing is allocated while the switch is
 //!    off, and a stale stack is never bound to a new device.
-//! 3. **One capture per frame.** [`AovCapture::composite_pass`] is the single
-//!    decision point every production `target_pass` call site goes through. The
-//!    first admitted composite of a frame carries the planes; later composites
-//!    in the same frame (extra views) run the plain pipeline, because a second
-//!    write into the same stack would overwrite the capture.
+//! 3. **One capture per frame, one variant per graph.** A frame is a set of
+//!    output graphs, and the surface-view graph requires every lighting pass of
+//!    one graph to composite with the same pipeline. [`AovCapture::begin_output`]
+//!    therefore decides the variant once per graph from its [`OutputShape`], and
+//!    every pass of that graph — canonical and per-view — takes that one
+//!    decision. The first graph of a frame that can serve the planes owns them;
+//!    the rest of the frame renders plain, so a second write never overwrites a
+//!    capture.
 //! 4. **Non-blocking export.** The copy is submitted after the frame's own work
 //!    and read back through [`RenderQueue::request_buffer_readback`], which is
 //!    polled once per frame. A capture therefore completes on a later frame; the
@@ -108,8 +111,15 @@ pub struct AovCapture {
     pending: Option<PendingCapture>,
     /// Whether the composite admitted during this frame carried the planes.
     planes_live: bool,
-    /// Whether this frame already gave its one capture to a composite.
-    claimed: bool,
+    /// Which output graph of this frame the next decision belongs to.
+    graph: u32,
+    /// Whether an output graph of this frame already decided its variant.
+    ///
+    /// A frame exports one file, so only the first graph that can capture owns
+    /// the stack; every later graph of the same frame renders plain.
+    decided: bool,
+    /// The variant the current output graph renders with.
+    decision: Option<FrameDecision>,
     frame: u64,
     captures: u64,
     write_failures: u64,
@@ -150,6 +160,37 @@ struct PendingCapture {
     frame: u64,
 }
 
+/// What one output graph looks like from the capture's point of view.
+///
+/// The surface-view graph requires every lighting pass of one output to
+/// composite with the same pipeline variant, so the variant cannot be decided
+/// per pass: it is decided once, from this shape, and every pass of the graph
+/// then reads that one decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OutputShape {
+    /// Width of the composite surface the graph writes.
+    pub(crate) width: u32,
+    /// Height of the composite surface the graph writes.
+    pub(crate) height: u32,
+    /// Camera views that composite into this output.
+    pub(crate) lit_views: usize,
+    /// Whether every view writes a target of exactly this output's extent.
+    ///
+    /// A view target of another extent would store its planes at a different
+    /// stride than the canonical pass reads them, so the stack only serves a
+    /// graph whose passes all cover the output.
+    pub(crate) views_cover_output: bool,
+}
+
+/// The variant one output graph renders with.
+#[derive(Clone, Copy, Debug)]
+struct FrameDecision {
+    /// Graph the decision belongs to.
+    graph: u32,
+    /// The stack the graph's passes write, or `None` when it renders plain.
+    target: Option<AovTarget>,
+}
+
 impl AovCapture {
     /// Creates capture state that exports to `output`.
     ///
@@ -172,7 +213,9 @@ impl AovCapture {
             staged: None,
             pending: None,
             planes_live: false,
-            claimed: false,
+            graph: 0,
+            decided: false,
+            decision: None,
             frame: 0,
             captures: 0,
             write_failures: 0,
@@ -212,10 +255,10 @@ impl AovCapture {
 
     /// Why the most recent frame did not capture, when it decided not to.
     ///
-    /// A skip is not a failure: a frame with a registered response shader, an
-    /// extra camera view, or a capture already in flight keeps rendering and
-    /// simply does not claim the planes. `None` means the last frame either
-    /// captured or never reached a composite.
+    /// A skip is not a failure: a frame with several camera views, an output the
+    /// stack does not cover, a second output graph, or a capture already in
+    /// flight keeps rendering and simply does not claim the planes. `None` means
+    /// the last frame either captured or never reached a composite.
     #[must_use]
     pub fn last_skip(&self) -> Option<&str> {
         self.last_skip.as_deref()
@@ -224,7 +267,9 @@ impl AovCapture {
     /// Starts a frame: clears the per-frame capture claim.
     pub(crate) fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
-        self.claimed = false;
+        self.graph = 0;
+        self.decided = false;
+        self.decision = None;
         self.planes_live = false;
     }
 
@@ -275,7 +320,126 @@ impl AovCapture {
         }
     }
 
-    /// Produces the composite pass for one call site — the single capture decision.
+    /// Decides the variant of the next output graph, returning its plane stack.
+    ///
+    /// Call this once per output graph, before building that graph's lighting
+    /// passes, and pass the returned stack to *every* composite of the graph —
+    /// the canonical pass and each per-view pass alike. Returning the stack
+    /// rather than a flag is what keeps a graph's passes uniform: they all bind
+    /// the same texture, and `None` means every one of them runs plain.
+    ///
+    /// The variant is refused — graph renders plain, reason in
+    /// [`Self::last_skip`], non-transient causes in [`Self::status`] — when more
+    /// than one camera view composites into the output, when a view target does
+    /// not cover the output extent, when an earlier graph of the frame already
+    /// owns the planes, or while a previous capture is still in flight.
+    pub(crate) fn begin_output<D>(
+        &mut self,
+        device: &D,
+        generation: u64,
+        shape: OutputShape,
+    ) -> Option<AovTarget>
+    where
+        D: RenderDevice,
+    {
+        self.observe_generation(generation);
+        self.graph = self.graph.wrapping_add(1);
+        let target = self.decide(device, shape);
+        self.decision = Some(FrameDecision {
+            graph: self.graph,
+            target,
+        });
+        self.decided = true;
+        target
+    }
+
+    /// Decides whether an output graph may carry the planes.
+    fn decide<D>(&mut self, device: &D, shape: OutputShape) -> Option<AovTarget>
+    where
+        D: RenderDevice,
+    {
+        if self.decided {
+            self.last_skip = Some(
+                "an earlier output graph in this frame owns the plane stack, and one frame \
+                 exports one file"
+                    .to_owned(),
+            );
+            return None;
+        }
+        if shape.width == 0 || shape.height == 0 {
+            self.last_skip = Some("the composite target has no extent".to_owned());
+            return None;
+        }
+        if shape.lit_views == 0 {
+            self.last_skip = Some("no camera view composites into this output".to_owned());
+            return None;
+        }
+        if shape.lit_views > 1 {
+            let reason = format!(
+                "{} camera views composite this output, and each view owns its own render \
+                 target, so one AOV plane stack can serve only one of them; render a single \
+                 view, or turn the AOV output off",
+                shape.lit_views,
+            );
+            self.status = AovStatus::Unavailable {
+                reason: reason.clone(),
+            };
+            self.last_skip = Some(reason);
+            return None;
+        }
+        if !shape.views_cover_output {
+            let reason = format!(
+                "a view target does not cover the {}x{} output, so its planes would not \
+                 share the canonical pass's stride",
+                shape.width, shape.height,
+            );
+            self.status = AovStatus::Unavailable {
+                reason: reason.clone(),
+            };
+            self.last_skip = Some(reason);
+            return None;
+        }
+        if self.pending.is_some() {
+            self.last_skip =
+                Some("the previous capture is still waiting for its readback".to_owned());
+            return None;
+        }
+        self.last_skip = None;
+        self.stack(device, shape.width, shape.height)
+    }
+
+    /// The variant the current output graph renders with, deciding it if needed.
+    ///
+    /// A caller that went through [`Self::begin_output`] gets the graph's one
+    /// decision back. A caller that did not — a harness driving
+    /// [`Self::composite_pass`] directly — gets the implicit shape of a frame
+    /// that composites a single view covering its output, which is what every
+    /// capture-only call site is.
+    fn graph_variant<D>(&mut self, device: &D, width: u32, height: u32) -> Option<AovTarget>
+    where
+        D: RenderDevice,
+    {
+        if let Some(decision) = self.decision.filter(|d| d.graph == self.graph) {
+            return decision.target;
+        }
+        let target = self.decide(
+            device,
+            OutputShape {
+                width,
+                height,
+                lit_views: 1,
+                views_cover_output: true,
+            },
+        );
+        self.decision = Some(FrameDecision {
+            graph: self.graph,
+            target,
+        });
+        self.decided = true;
+        target
+    }
+
+    /// Produces the composite pass for one call site.
     ///
     /// Every production `target_pass` call site funnels through here so the
     /// switch, the lifetime, and the one-capture-per-frame rule live in exactly
@@ -283,9 +447,9 @@ impl AovCapture {
     /// [`LightingGpuState::target_pass`], which is why an AOV-free frame is
     /// unchanged rather than merely equivalent.
     ///
-    /// `registered_response_wgsl` names a runtime-registered composite program;
-    /// the AOV pipeline is built from the built-in composite, so a registered
-    /// frame is skipped with [`Self::last_skip`] set.
+    /// `registered_response_wgsl` names a runtime-registered composite program.
+    /// Such a program still writes the planes: its AOV pipeline is cached per
+    /// (response link, variant), so this is not a reason to skip.
     pub(crate) fn composite_pass<I>(
         lighting: &LightingGpuState<I>,
         plan: &LightingPlan,
@@ -314,22 +478,8 @@ impl AovCapture {
         capture.observe_generation(runtime.device_generation());
 
         let viewport = target.viewport();
-        let admissible = match capture.admit(viewport.width, viewport.height, registered_response_wgsl) {
-            Ok(extent) => extent,
-            Err(skip) => {
-                capture.last_skip = Some(skip);
-                return lighting.target_pass(
-                    plan,
-                    target,
-                    runtime,
-                    camera_view_position,
-                    buffers,
-                    registered_response_wgsl,
-                );
-            }
-        };
-
-        let Some(stack) = capture.stack(runtime.device(), admissible.0, admissible.1) else {
+        let Some(stack) = capture.graph_variant(runtime.device(), viewport.width, viewport.height)
+        else {
             return lighting.target_pass(
                 plan,
                 target,
@@ -340,12 +490,19 @@ impl AovCapture {
             );
         };
         let Some(pass) =
-            lighting.target_pass_with_aov(plan, target, runtime, camera_view_position, buffers, &stack)
+            lighting.target_pass_with_aov(plan, target, runtime, camera_view_position, buffers, registered_response_wgsl, &stack)
         else {
             capture.status = AovStatus::Unavailable {
                 reason: "the lighting state was built without an AOV composite pipeline"
                     .to_owned(),
             };
+            // The graph cannot run the variant it chose, so it must not keep
+            // choosing it for the passes that follow: one graph, one variant.
+            if let Some(decision) = capture.decision.as_mut() {
+                if decision.graph == capture.graph {
+                    decision.target = None;
+                }
+            }
             return lighting.target_pass(
                 plan,
                 target,
@@ -358,44 +515,6 @@ impl AovCapture {
         capture.planes_live = true;
         capture.last_skip = None;
         Some(pass)
-    }
-
-    /// Decides whether this composite may carry the planes.
-    ///
-    /// Returns the extent to capture, or the reason this composite runs plain.
-    fn admit(
-        &mut self,
-        width: u32,
-        height: u32,
-        registered_response_wgsl: Option<&str>,
-    ) -> Result<(u32, u32), String> {
-        if width == 0 || height == 0 {
-            return Err("the composite target has no extent".to_owned());
-        }
-        // The production frame path always passes a source string: an empty one
-        // is how it says "the built-in composite evaluates the response". A
-        // non-empty source replaces the composite program with one keyed by the
-        // link *and* the AOV variant
-        // (`lighting_gpu::ensure_registered_composite_pipeline(.., aov)`), so the
-        // program shape is no longer what blocks a capture. Frame shape is: the
-        // surface-view graph requires every pass of a frame to composite with the
-        // same pipeline, and per-view passes are built without an AOV target, so
-        // a frame that renders views would mix the AOV and plain variants.
-        if registered_response_wgsl.is_some_and(|source| !source.trim().is_empty()) {
-            return Err(
-                "a registered composite response program owns this frame, and AOV planes are \
-                 only produced by the built-in composite"
-                    .to_owned(),
-            );
-        }
-        if self.claimed {
-            return Err("an earlier composite in this frame already claimed the capture".to_owned());
-        }
-        if self.pending.is_some() {
-            return Err("the previous capture is still waiting for its readback".to_owned());
-        }
-        self.claimed = true;
-        Ok((width, height))
     }
 
     /// Copies the captured planes out and starts their readback.
@@ -617,3 +736,7 @@ fn unstack_rows(
 #[cfg(test)]
 #[path = "../../text/unit/aov_capture.rs"]
 mod aov_capture_tests;
+
+#[cfg(test)]
+#[path = "../../text/unit/aov_frame_shape.rs"]
+mod aov_frame_shape_tests;

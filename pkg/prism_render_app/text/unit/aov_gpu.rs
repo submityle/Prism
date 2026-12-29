@@ -465,7 +465,7 @@ pub(crate) fn aov_fixture(
         .expect("the plain composite pass must prepare");
     plain.run_gi = false;
     let mut pass = lighting
-        .target_pass_with_aov(&plan, &target, &runtime, CAMERA, buffers, &aov)
+        .target_pass_with_aov(&plan, &target, &runtime, CAMERA, buffers, None, &aov)
         .expect("the AOV composite pass must prepare");
     pass.run_gi = false;
 
@@ -760,7 +760,7 @@ fn aov_pass_is_unavailable_without_the_aov_pipeline() {
     let buffers = LightingCompositeMaterialBuffers::default();
     assert!(
         lighting
-            .target_pass_with_aov(&plan, &target, &runtime, CAMERA, buffers, &aov)
+            .target_pass_with_aov(&plan, &target, &runtime, CAMERA, buffers, None, &aov)
             .is_none(),
         "a state built without the AOV pipeline must not hand out an AOV pass"
     );

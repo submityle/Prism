@@ -54,6 +54,7 @@ pub mod gpu;
 
 pub use exr::{AovError, ExrPixelFormat};
 pub use export::{AovCapture, AovStatus};
+pub(crate) use export::OutputShape;
 pub use gpu::{AovTarget, AOV_TARGET_FORMAT};
 
 /// One render channel the composite publishes out of band.
