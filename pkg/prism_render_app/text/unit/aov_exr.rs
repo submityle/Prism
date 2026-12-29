@@ -38,7 +38,8 @@ fn sample_set(width: u32, height: u32, seed: u64) -> AovSet {
             if channel.is_scalar() {
                 // A scalar plane is replicated by construction, so the round-trip
                 // can be bit-exact for it too.
-                *texel = [random.next(); 4];
+                let value = random.next();
+                *texel = [value, value, value, 1.0];
                 continue;
             }
             for component in texel.iter_mut() {
@@ -300,7 +301,7 @@ fn writes_a_sample_for_external_inspection() {
         for (pixel, texel) in set.layer_mut(channel).iter_mut().enumerate() {
             let value = (pixel as f32 + 1.0) * (index as f32 + 1.0) * 0.125;
             *texel = if channel.is_scalar() {
-                [value; 4]
+                [value, value, value, 1.0]
             } else {
                 [value, value * 2.0, value * 4.0, 1.0]
             };

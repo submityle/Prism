@@ -10,7 +10,7 @@ use prism_render_architecture::lighting::{
 use prism_render_driver::{
     BindGroupDescriptor, BindGroupEntry, BindGroupId, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindGroupLayoutId, BindingResource, BindingType, BufferBindingType,
-    BufferDescriptor, BufferId, BufferUsages, ComputePipelineDescriptor, FrameSync,
+    BufferDescriptor, BufferId, BufferUsages, ComputePipelineDescriptor, Extent3d, FrameSync,
     PipelineLayoutDescriptor, RenderDevice, RenderQueue, SamplerBindingType, SamplerDescriptor,
     SamplerId, ShaderModuleDescriptor, ShaderModuleId, ShaderSource, ShaderStages,
     StorageTextureAccess, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
@@ -194,9 +194,9 @@ impl GpuLobeSampleBudget {
 const PARAM_BYTES: u64 = core::mem::size_of::<GpuLightingParams>() as u64;
 const MATERIAL_HEADER_BYTES: u64 =
     core::mem::size_of::<prism_render_material::GpuMaterialHeader>() as u64;
-const MATERIAL_PLAN_ROW_BYTES: u64 =
+pub(crate) const MATERIAL_PLAN_ROW_BYTES: u64 =
     (prism_render_material::EXECUTION_PLAN_ROW_WORDS * core::mem::size_of::<u32>()) as u64;
-const MATERIAL_PROGRAM_ROW_BYTES: u64 = (5 * core::mem::size_of::<u32>()) as u64;
+pub(crate) const MATERIAL_PROGRAM_ROW_BYTES: u64 = (5 * core::mem::size_of::<u32>()) as u64;
 const MATERIAL_PARAMETER_WORD_BYTES: u64 = core::mem::size_of::<u32>() as u64;
 const ZERO_OUTPUT: [u8; OUTPUT_BYTES as usize] = [0; OUTPUT_BYTES as usize];
 
@@ -556,6 +556,137 @@ var surface_id_gbuffer: texture_2d<u32>;
 var<storage, read_write> surface_identity_response: array<u32>;
 @group(1) @binding(7)
 var hdr_target: texture_storage_2d<rgba16float, write>;
+
+// --- Arbitrary output variables (AOV) -------------------------------------
+//
+// The named AOV channels share one storage texture stacked as row bands:
+// channel `layer` owns rows `layer * height .. layer * height + height`, so a
+// single `copy_texture_to_buffer` of the whole texture reads every plane back
+// (array textures are opaque to the frame capture hook). The composite writes
+// them only from the AOV-enabled shader variant (`AOV_ENABLED`), so the shipped
+// single-plane frame stays byte-identical to the pre-AOV composite: the plain
+// variant folds every store below away at compile time and binds a 1x1
+// placeholder instead of a plane stack.
+@group(1) @binding(8)
+var aov_target: texture_storage_2d<rgba16float, write>;
+
+/// Height of one AOV plane in the stacked texture.
+fn aov_plane_height() -> i32 {
+    return i32(textureDimensions(aov_target).y) / i32(AOV_LAYERS);
+}
+
+/// Stores one channel of one pixel into its stacked plane.
+fn aov_store_plane(pixel: vec2<i32>, layer: u32, value: vec4<f32>) {
+    if (!AOV_ENABLED) {
+        return;
+    }
+    let origin_y = i32(layer) * aov_plane_height();
+    textureStore(aov_target, vec2<i32>(pixel.x, pixel.y + origin_y), value);
+}
+
+/// Clears every plane of one pixel.
+///
+/// Called once before the surface is reconstructed: the composite has a dozen
+/// early exits that publish no radiance, and zeroing here makes each of them
+/// publish zero AOV values without repeating the clear at every `return`.
+fn aov_clear_planes(pixel: vec2<i32>) {
+    for (var layer = 0u; layer < AOV_LAYERS; layer += 1u) {
+        aov_store_plane(pixel, layer, vec4<f32>(0.0));
+    }
+}
+
+/// Illuminance-weighted directional shadow visibility of the current pixel.
+///
+/// `var<private>` is per-invocation state, so the directional loop accumulates
+/// here and the final store reads one resolved scalar. A pixel that receives no
+/// directional light reports `1.0` (fully lit) rather than `0.0`, because an
+/// absent light is not an occluded one.
+var<private> aov_shadow_visibility_sum: f32 = 0.0;
+var<private> aov_shadow_weight_sum: f32 = 0.0;
+
+fn aov_reset_shadow_visibility() {
+    aov_shadow_visibility_sum = 0.0;
+    aov_shadow_weight_sum = 0.0;
+}
+
+fn aov_accumulate_shadow_visibility(visibility: f32, illuminance: vec3<f32>) {
+    if (!AOV_ENABLED) {
+        return;
+    }
+    let weight = max(dot(illuminance, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+    aov_shadow_visibility_sum = aov_shadow_visibility_sum + visibility * weight;
+    aov_shadow_weight_sum = aov_shadow_weight_sum + weight;
+}
+
+fn aov_resolved_shadow_visibility() -> f32 {
+    if (aov_shadow_weight_sum > 0.0) {
+        return clamp(aov_shadow_visibility_sum / aov_shadow_weight_sum, 0.0, 1.0);
+    }
+    return 1.0;
+}
+
+/// Share of the direct lane that belongs to the diffuse slab.
+///
+/// The composite folds every direct light into one radiance lane, so the split
+/// uses the BRDF's own `OpenPBR` slab weight
+/// (`(1 - e_dielectric) * (1 - metallic)`, `native/brdf.wesl:1299`) instead of
+/// re-running each lobe. `direct_specular` is the exact `f32` remainder, so the
+/// two lanes add back to `direct` exactly; this is an energy split, not a
+/// per-lobe reconstruction.
+fn aov_direct_diffuse_weight(
+    surface: SurfaceSample,
+    frame: ShadingFrame,
+    program_kind: u32,
+) -> f32 {
+    // Fully mode AOV is the whole reason this is called, so the disabled variant
+    // must fold the slab evaluation away instead of paying for it per pixel.
+    if (!AOV_ENABLED) {
+        return 1.0;
+    }
+    if (program_kind != 0u) {
+        // NPR, unlit, and registered programs have no principled slab weight;
+        // their whole direct lane is reported as diffuse.
+        return 1.0;
+    }
+    let pre = composite_principled_pre(surface, frame);
+    let metallic = clamp(surface.metallic, 0.0, 1.0);
+    return clamp((1.0 - clamp(pre.e_dielectric.x, 0.0, 1.0)) * (1.0 - metallic), 0.0, 1.0);
+}
+
+/// Walks every named output channel to its own plane.
+///
+/// Layer order is the discriminant order of `crate::aov::AovChannel`, which the
+/// CPU side reads back unchanged.
+fn aov_store_response(
+    pixel: vec2<i32>,
+    response: CompositeResponseOutput,
+    direct_diffuse_weight: f32,
+    shadow_visibility: f32,
+) {
+    if (!AOV_ENABLED) {
+        return;
+    }
+    let direct = vec3<f32>(response.words[0], response.words[1], response.words[2]);
+    let indirect = vec3<f32>(response.words[3], response.words[4], response.words[5]);
+    let reflection = vec3<f32>(response.words[6], response.words[7], response.words[8]);
+    let transmission = vec3<f32>(response.words[9], response.words[10], response.words[11]);
+    let emission = vec3<f32>(response.words[12], response.words[13], response.words[14]);
+    let diffuse = direct * direct_diffuse_weight;
+    aov_store_plane(pixel, 0u, vec4<f32>(diffuse, 1.0));
+    aov_store_plane(pixel, 1u, vec4<f32>(direct - diffuse, 1.0));
+    aov_store_plane(pixel, 2u, vec4<f32>(indirect, 1.0));
+    aov_store_plane(pixel, 3u, vec4<f32>(reflection, 1.0));
+    aov_store_plane(pixel, 4u, vec4<f32>(transmission, 1.0));
+    aov_store_plane(pixel, 5u, vec4<f32>(emission, 1.0));
+    // Scalar plane convention (mirrored by `AovSet::set_sample`): the value is
+    // replicated to green and blue so a reader that samples any RGB component
+    // sees the visibility, and alpha stays at coverage.
+    aov_store_plane(
+        pixel,
+        6u,
+        vec4<f32>(shadow_visibility, shadow_visibility, shadow_visibility, 1.0),
+    );
+}
 @group(1) @binding(9)
 var surface_data_gbuffer: texture_2d<f32>;
 @group(1) @binding(10)
@@ -988,11 +1119,15 @@ fn composite_evaluate_program(
         for (var index = 0u; index < directional_count; index += 1u) {
             let light = lights.directionals[index];
             let to_light = normalize_or(light.direction_to_light, normal);
+            // Bound before the light is built so the AOV shadow channel reads
+            // exactly the visibility the direct lane was scaled by.
+            let directional_visibility = clamp(light.visibility, 0.0, 1.0)
+                * shadow_visibility(index, world_position, normal, to_light, camera_view.position.xyz);
+            aov_accumulate_shadow_visibility(directional_visibility, light.illuminance);
             let sample = composite_make_direct_light(
                 to_light,
                 light.illuminance,
-                clamp(light.visibility, 0.0, 1.0)
-                    * shadow_visibility(index, world_position, normal, to_light, camera_view.position.xyz),
+                directional_visibility,
             );
             let channels = composite_evaluate_builtin_direct(surface, frame, sample, pre);
             if (!channels.valid) { return result; }
@@ -1131,6 +1266,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let pixel = vec2<i32>(id.xy);
+    aov_reset_shadow_visibility();
+    aov_clear_planes(pixel);
     let position = vec3<f32>(
         textureLoad(position_x_gbuffer, pixel, 0).x,
         textureLoad(position_y_gbuffer, pixel, 0).x,
@@ -1401,6 +1538,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     composite_store_response(identity_index, response);
+    aov_store_response(
+        pixel,
+        response,
+        aov_direct_diffuse_weight(surface, frame, identity.left_program_kind),
+        aov_resolved_shadow_visibility(),
+    );
     textureStore(hdr_target, pixel, vec4<f32>(value, response.words[15]));
 }
 "#;
@@ -1409,14 +1552,35 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// The registered link is finite and already validated by the material crate;
 /// it is inserted into the same fixed resource ABI as builtin responses.
 fn build_composite_shader_source(response_link: Option<&str>, bindless: bool) -> String {
+    build_composite_shader_source_with_aov(response_link, bindless, false)
+}
+
+/// Builds the composite module, optionally enabling the AOV plane stack.
+///
+/// `aov` is a compile-time constant rather than a runtime flag because the
+/// driver's pipeline descriptor has no pipeline-overridable-constant channel
+/// (`prism_render_driver::ComputePipelineDescriptor`); the flag is injected as
+/// `AOV_ENABLED` and folds every AOV store away when off. One pipeline is built
+/// per variant at bundle construction, so the per-frame cost of the plain path
+/// is unchanged.
+fn build_composite_shader_source_with_aov(
+    response_link: Option<&str>,
+    bindless: bool,
+    aov: bool,
+) -> String {
     let generated_material = if bindless {
         include_str!(concat!(env!("OUT_DIR"), "/composite_material_bindless.wgsl"))
     } else {
         include_str!(concat!(env!("OUT_DIR"), "/composite_material.wgsl"))
     };
+    let aov_constants = if aov {
+        "\nconst AOV_ENABLED: bool = true;\nconst AOV_LAYERS: u32 = 7u;\n"
+    } else {
+        "\nconst AOV_ENABLED: bool = false;\nconst AOV_LAYERS: u32 = 7u;\n"
+    };
     let source = match response_link {
         Some(response_link) if !response_link.trim().is_empty() => format!(
-            "{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{response_link}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+            "{aov_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{response_link}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
             NATIVE_REGISTERED_HELPERS_WGSL,
             NATIVE_REGISTERED_ADAPTER_WGSL,
             NATIVE_OPTICAL_ADAPTER_WGSL,
@@ -1425,7 +1589,7 @@ fn build_composite_shader_source(response_link: Option<&str>, bindless: bool) ->
             let optical_link =
                 prism_render_material::response_source::linked_optical_response_wgsl(&[]);
             format!(
-            "{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{}\n{}\n{}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+            "{aov_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{}\n{}\n{}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
             prism_render_material::response_source::RESPONSE_FUNCTION_ABI,
             NATIVE_REGISTERED_HELPERS_WGSL,
             NATIVE_REGISTERED_ADAPTER_WGSL,
@@ -2116,6 +2280,14 @@ fn composite_target_layout_descriptor() -> BindGroupLayoutDescriptor {
             texture_layout(5, COMPOSITE_SURFACE_ID_FORMAT.sample_type()),
             storage_layout(6, crate::target::SURFACE_IDENTITY_BYTES_PER_PIXEL, false),
             storage_texture_layout(7, COMPOSITE_HDR_FORMAT),
+            // 8 carries the optional AOV plane stack. It is a storage texture,
+            // so the pinned storage-*buffer* budget
+            // (`composite_storage_buffer_count`) is unchanged; a storage
+            // texture is a separate per-stage limit and the composite spends
+            // exactly one more of those. The group is always bound, with a 1x1
+            // placeholder when AOV is off, because a bind group must satisfy
+            // every layout entry whether or not the shader variant uses it.
+            storage_texture_layout(8, COMPOSITE_HDR_FORMAT),
             texture_layout(9, COMPOSITE_SURFACE_DATA_FORMAT.sample_type()),
             texture_layout(
                 10,
@@ -2155,14 +2327,14 @@ fn surface_identity_layout_descriptor() -> BindGroupLayoutDescriptor {
 /// Group 2 is required by the material resolver and separate from lighting and targets.
 pub(crate) const COMPOSITE_MATERIAL_GROUP: u32 = 2;
 pub(crate) const COMPOSITE_RESPONSE_BYTES_PER_PIXEL: u64 = 16 * 4;
-const MATERIAL_TEXTURE_ROW_BYTES: u64 =
+pub(crate) const MATERIAL_TEXTURE_ROW_BYTES: u64 =
     core::mem::size_of::<prism_render_material::GpuMaterialTexture>() as u64;
-const MATERIAL_OPTICAL_PROGRAM_ROW_BYTES: u64 =
+pub(crate) const MATERIAL_OPTICAL_PROGRAM_ROW_BYTES: u64 =
     (prism_render_material::OPTICAL_PROGRAM_ROW_WORDS * core::mem::size_of::<u32>()) as u64;
-const MATERIAL_OPTICAL_NODE_ROW_BYTES: u64 =
+pub(crate) const MATERIAL_OPTICAL_NODE_ROW_BYTES: u64 =
     (prism_render_material::OPTICAL_NODE_ROW_WORDS * core::mem::size_of::<u32>()) as u64;
-const MATERIAL_VT_PAGE_TABLE_BYTES: u64 = 16;
-const MATERIAL_VT_CONFIG_BYTES: u64 = 32;
+pub(crate) const MATERIAL_VT_PAGE_TABLE_BYTES: u64 = 16;
+pub(crate) const MATERIAL_VT_CONFIG_BYTES: u64 = 32;
 
 /// Required members of one canonical material snapshot. The default composite
 /// consumes the same headers, parameter heap, execution tables, and texture
@@ -2798,13 +2970,16 @@ mod composite_contract_tests {
             .all(|entry| entry.validate().is_ok()));
 
         let target_layout = composite_target_layout_descriptor();
+        // Binding 8 is the AOV plane stack. It is a real binding with a real
+        // resource (a 1x1 placeholder when no capture is requested), not a
+        // placeholder slot: the plain shader variant simply never stores to it.
         assert_eq!(
             target_layout
                 .entries
                 .iter()
                 .map(|entry| entry.binding)
                 .collect::<Vec<_>>(),
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         assert!(target_layout
             .entries
@@ -6039,6 +6214,23 @@ pub struct LightingGpuBundle {
     pub gi_layout: BindGroupLayoutId,
     /// Composite pipeline and bind group.
     pub composite_pipeline: prism_render_driver::ComputePipelineId,
+    /// Composite variant that also writes the AOV plane stack.
+    ///
+    /// `None` unless the state was created through
+    /// [`LightingGpuState::new_with_aov`]. The plain variant above is then the
+    /// only pipeline a bundle ever compiles, so an AOV-free build pays nothing
+    /// for the extra store block.
+    pub composite_pipeline_aov: Option<prism_render_driver::ComputePipelineId>,
+    /// 1x1 AOV placeholder bound at group 1 binding 8 when the target carries no
+    /// plane stack (see [`Self::composite_aov_placeholder_view`]).
+    ///
+    /// The id itself is never read: the texture exists only so that the view
+    /// below has a live resource, and device resources are released with the
+    /// runtime rather than by this bundle.
+    #[allow(dead_code)]
+    pub composite_aov_placeholder: prism_render_driver::TextureId,
+    /// Reserved 1x1 view of [`Self::composite_aov_placeholder`].
+    pub composite_aov_placeholder_view: prism_render_driver::TextureViewId,
     /// Shared pipeline layout for both the builtin and linked registered
     /// composite variants. Keeping the layout in the replay bundle lets a
     /// registered response pipeline swap only its shader module and pipeline.
@@ -6091,6 +6283,10 @@ pub(crate) struct LightingGpuPass {
     pub gi_pipeline: prism_render_driver::ComputePipelineId,
     pub gi_bind_group: prism_render_driver::BindGroupId,
     pub composite_pipeline: prism_render_driver::ComputePipelineId,
+    /// AOV-writing composite variant, when the state was built with one.
+    pub composite_pipeline_aov: Option<prism_render_driver::ComputePipelineId>,
+    /// Placeholder bound at group 1 binding 8 when no AOV target is attached.
+    pub composite_aov_placeholder_view: prism_render_driver::TextureViewId,
     pub composite_pipeline_layout: prism_render_driver::PipelineLayoutId,
     pub surface_identity_pipeline: prism_render_driver::ComputePipelineId,
     pub composite_static_layout: BindGroupLayoutId,
@@ -6344,6 +6540,7 @@ impl LightingGpuPass {
         self,
         device: &D,
         target: LightingCompositeTarget,
+        aov_view: TextureViewId,
     ) -> Result<BindGroupId, LightingCompositeTargetError> {
         validate_composite_target(target)?;
         Ok(device.create_bind_group(&BindGroupDescriptor {
@@ -6401,6 +6598,10 @@ impl LightingGpuPass {
                 BindGroupEntry {
                     binding: 7,
                     resource: BindingResource::TextureView(target.hdr_target_view),
+                },
+                BindGroupEntry {
+                    binding: 8,
+                    resource: BindingResource::TextureView(aov_view),
                 },
             ],
         }))
@@ -6540,8 +6741,21 @@ struct CompositeTargetKey {
     sampled_material_c_view: TextureViewId,
     surface_identity_buffer: BufferId,
     hdr_target_view: TextureViewId,
+    /// AOV plane stack bound at binding 8. Part of the identity so a target
+    /// rendered once with and once without AOV never shares a bind group.
+    aov_view: Option<TextureViewId>,
     width: u32,
     height: u32,
+}
+
+impl CompositeTargetKey {
+    /// Returns this key with the AOV plane stack attached.
+    ///
+    /// The plain [`From<&RenderTarget>`] conversion cannot see an AOV target
+    /// (it is not part of [`RenderTarget`]), so the target pass stamps it.
+    fn with_aov_view(self, aov_view: Option<TextureViewId>) -> Self {
+        Self { aov_view, ..self }
+    }
 }
 
 impl From<&RenderTarget> for CompositeTargetKey {
@@ -6559,6 +6773,7 @@ impl From<&RenderTarget> for CompositeTargetKey {
             sampled_material_c_view: target.surface_material_c_view(),
             surface_identity_buffer: target.surface_identity_buffer(),
             hdr_target_view: target.view(),
+            aov_view: None,
             width: target.viewport().extent().width,
             height: target.viewport().extent().height,
         }
@@ -6649,8 +6864,19 @@ impl CompositeTargetCache {
         {
             return;
         }
-        if let Some(group) = self.groups.remove(&key) {
-            device.destroy_bind_group(group);
+        // A target may have been composited both with and without an AOV plane
+        // stack, so drop every group keyed by this target, not only the plain
+        // one the caller passes in.
+        let group_keys = self
+            .groups
+            .keys()
+            .copied()
+            .filter(|target_key| target_key.with_aov_view(None) == key)
+            .collect::<Vec<_>>();
+        for group_key in group_keys {
+            if let Some(group) = self.groups.remove(&group_key) {
+                device.destroy_bind_group(group);
+            }
         }
         let camera_keys = self
             .camera_groups
@@ -7126,8 +7352,31 @@ where
         runtime: &mut RenderRuntime<I>,
         shading_quality: ShadingQuality,
     ) -> Result<Self, prism_render_runtime::ReplayFailure> {
+        Self::new_with_options(runtime, shading_quality, false)
+    }
+
+    /// Creates the lighting bundle for frames that export AOV channels.
+    ///
+    /// Builds both composite variants: the shipped one, and the variant whose
+    /// shader also writes [`crate::aov::AovChannel`] planes to the stack bound
+    /// at group 1 binding 8. Everything else — the layouts, the bind groups, and
+    /// the production pipeline — is identical to [`Self::new`], so a caller
+    /// that never attaches an AOV target renders exactly what it renders today.
+    /// The flag lives in the replay recipe, so a device replacement rebuilds the
+    /// same pair of pipelines.
+    pub fn new_with_aov(
+        runtime: &mut RenderRuntime<I>,
+    ) -> Result<Self, prism_render_runtime::ReplayFailure> {
+        Self::new_with_options(runtime, ShadingQuality::High, true)
+    }
+
+    fn new_with_options(
+        runtime: &mut RenderRuntime<I>,
+        shading_quality: ShadingQuality,
+        aov: bool,
+    ) -> Result<Self, prism_render_runtime::ReplayFailure> {
         let bundle = runtime.register_replay("lighting-kernels", move |device, queue| {
-            Ok(build_bundle(device, queue, shading_quality))
+            Ok(build_bundle(device, queue, shading_quality, aov))
         })?;
         Ok(Self {
             bundle,
@@ -7425,6 +7674,8 @@ where
             gi_pipeline: bundle.gi_pipeline,
             gi_bind_group: bundle.gi_bind_group,
             composite_pipeline: bundle.composite_pipeline,
+            composite_pipeline_aov: bundle.composite_pipeline_aov,
+            composite_aov_placeholder_view: bundle.composite_aov_placeholder_view,
             composite_pipeline_layout: bundle.composite_pipeline_layout,
             surface_identity_pipeline: bundle.surface_identity_pipeline,
             composite_static_layout: bundle.composite_static_layout,
@@ -7477,6 +7728,7 @@ where
         runtime: &RenderRuntime<I>,
         camera_view_position: [f32; 3],
         view: Option<GiViewKey>,
+        aov: Option<&crate::aov::AovTarget>,
     ) -> Option<LightingGpuPass>
     where
         I::Device: Send + Sync + 'static,
@@ -7484,7 +7736,10 @@ where
         if !camera_view_position.iter().all(|value| value.is_finite()) {
             return None;
         }
-        let key = CompositeTargetKey::from(target);
+        let plain_key = CompositeTargetKey::from(target);
+        // Only the group-1 bind group and the pipeline depend on the AOV target,
+        // so the AOV view enters this one key and nothing else.
+        let key = plain_key.with_aov_view(aov.map(crate::aov::AovTarget::view));
         let response_output_size_bytes = target.surface_identity_size_bytes();
         validate_composite_target(LightingCompositeTarget {
             position_x_view: key.position_x_view,
@@ -7522,7 +7777,9 @@ where
         let (reflection, reflection_fallback) = self.reflection.sync(runtime.queue(), &bundle.reflection);
         pass.reflection = reflection;
         pass.reflection_fallback = reflection_fallback;
-        let camera_key = (key, camera_view_position.map(f32::to_bits), view);
+        // Group 0 carries no AOV view, so the camera group is shared by the
+        // plain and AOV passes of one target instead of being built twice.
+        let camera_key = (plain_key, camera_view_position.map(f32::to_bits), view);
         let mut cache = self
             .composite_targets
             .lock()
@@ -7619,6 +7876,7 @@ where
                         width: key.width,
                         height: key.height,
                     },
+                    key.aov_view.unwrap_or(pass.composite_aov_placeholder_view),
                 )
                 .ok()?;
             cache.groups.insert(key, group);
@@ -7627,6 +7885,12 @@ where
         pass.composite_target_bind_group = Some(group);
         pass.response_output = response_output;
         pass.response_output_size_bytes = response_output_size_bytes;
+        // AOV output needs the AOV-writing pipeline. A state built without AOV
+        // support has no such variant, so the request fails instead of silently
+        // rendering a frame whose channel stack stays zero.
+        if key.aov_view.is_some() {
+            pass.composite_pipeline = pass.composite_pipeline_aov?;
+        }
         Some(pass)
     }
 
@@ -7654,6 +7918,41 @@ where
             buffers,
             registered_response_wgsl,
             None,
+            None,
+        )
+    }
+
+    /// Returns the production pass plus the [`crate::aov::AovChannel`] planes.
+    ///
+    /// Identical to [`Self::target_pass`] except that group 1 binding 8 carries
+    /// `aov`'s plane stack and the composite runs the AOV-writing pipeline, so
+    /// one dispatch produces the combined HDR frame *and* the channel stack from
+    /// the same shading work. Returns `None` when the state was built without
+    /// [`Self::new_with_aov`] (there is no AOV pipeline to run) or when a
+    /// registered response program supplies the shading, because that pipeline
+    /// replaces the composite and does not write channels.
+    pub(crate) fn target_pass_with_aov(
+        &self,
+        plan: &LightingPlan,
+        target: &RenderTarget,
+        runtime: &RenderRuntime<I>,
+        camera_view_position: [f32; 3],
+        buffers: LightingCompositeMaterialBuffers,
+        aov: &crate::aov::AovTarget,
+    ) -> Option<LightingGpuPass>
+    where
+        I::Device: Send + Sync + 'static,
+        I::Queue: FrameSync,
+    {
+        self.target_pass_impl(
+            plan,
+            target,
+            runtime,
+            camera_view_position,
+            buffers,
+            None,
+            None,
+            Some(aov),
         )
     }
 
@@ -7681,6 +7980,7 @@ where
             buffers,
             registered_response_wgsl,
             Some(view),
+            None,
         )
     }
 
@@ -7694,6 +7994,7 @@ where
         buffers: LightingCompositeMaterialBuffers,
         registered_response_wgsl: Option<&str>,
         view: Option<GiViewKey>,
+        aov: Option<&crate::aov::AovTarget>,
     ) -> Option<LightingGpuPass>
     where
         I::Device: Send + Sync + 'static,
@@ -7711,11 +8012,13 @@ where
         validate_composite_material_generation(buffers, composite_material_resources).ok()?;
         validate_material_buffers(buffers).ok()?;
         let mut pass =
-            self.target_pass_core(plan, target, runtime, camera_view_position, view)?;
+            self.target_pass_core(plan, target, runtime, camera_view_position, view, aov)?;
         let device = runtime.device_handle();
         pass.composite_material_resources = Some(composite_material_resources);
         let device_owner: Arc<dyn RenderDevice + Send + Sync> = device.clone();
         let generation = runtime.device_generation();
+        // The identity bind group does not touch binding 8, so it is keyed by the
+        // plain target and is shared with the AOV pass of the same frame.
         let key = CompositeTargetKey::from(target);
         let mut cache = self
             .composite_targets
@@ -9763,6 +10066,7 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
     device: &D,
     queue: &Q,
     shading_quality: ShadingQuality,
+    aov: bool,
 ) -> LightingGpuBundle {
     let gi_output = device.create_buffer(&BufferDescriptor {
         label: Some("lighting-gi-output".into()),
@@ -9872,6 +10176,30 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         label: Some("lighting-composite-shader".into()),
         source: ShaderSource::Wgsl(Cow::Owned(composite_shader_source)),
     });
+    // AOV plane stack bound at group 1 binding 8. The plain variant never reads
+    // it, but the group still has to satisfy the layout entry, so it always
+    // binds this 1x1 placeholder instead of an incomplete group.
+    let composite_aov_placeholder = device.create_texture(&TextureDescriptor {
+        label: Some("lighting-composite-aov-placeholder".into()),
+        size: Extent3d::new_2d(1, 1),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: COMPOSITE_HDR_FORMAT,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
+    });
+    let composite_aov_placeholder_view =
+        device.create_texture_view(composite_aov_placeholder, &TextureViewDescriptor::default());
+    let composite_shader_aov = aov.then(|| {
+        device.create_shader_module(&ShaderModuleDescriptor {
+            label: Some("lighting-composite-shader-aov".into()),
+            source: ShaderSource::Wgsl(Cow::Owned(build_composite_shader_source_with_aov(
+                None,
+                composite_material_bindless,
+                true,
+            ))),
+        })
+    });
     // Checked before any layout object exists: a violation must be a readable
     // panic naming the count, not a wgpu validation error from
     // `create_pipeline_layout` that kills every frame.
@@ -9966,6 +10294,17 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         module: composite_shader,
         entry_point: "main".into(),
     });
+    // Same layout, same entry point: only the injected `AOV_ENABLED` constant
+    // differs, so the AOV variant cannot drift from the shipped composite.
+    let composite_pipeline_aov =
+        composite_shader_aov.map(|module| {
+            device.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some("lighting-composite-compute-aov".into()),
+                layout: Some(composite_pipeline_layout),
+                module,
+                entry_point: "main".into(),
+            })
+        });
     let surface_identity_shader = device.create_shader_module(&ShaderModuleDescriptor {
         label: Some("lighting-surface-identity-shader".into()),
         source: ShaderSource::Wgsl(Cow::Borrowed(include_str!(concat!(
@@ -10012,6 +10351,9 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         gi_bind_group,
         gi_layout,
         composite_pipeline,
+        composite_pipeline_aov,
+        composite_aov_placeholder,
+        composite_aov_placeholder_view,
         composite_pipeline_layout,
         surface_identity_pipeline,
         composite_static_layout,

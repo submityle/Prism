@@ -82,7 +82,10 @@ pub enum AovError {
     /// The version field is not a single-part scanline image.
     UnsupportedVersion(u32),
     /// The header ended before all required attributes were found.
-    Truncated { at: usize },
+    Truncated {
+        /// Byte offset at which the reader ran out of input.
+        at: usize,
+    },
     /// The file uses a feature this minimal reader does not implement.
     Unsupported(&'static str),
     /// A required header attribute is missing.
@@ -92,7 +95,10 @@ pub enum AovError {
     /// The data window is empty or not anchored at the origin.
     InvalidDataWindow,
     /// A scanline block disagrees with the header.
-    InvalidScanlineBlock { row: u32 },
+    InvalidScanlineBlock {
+        /// Scanline whose block disagrees with the header.
+        row: u32,
+    },
 }
 
 impl fmt::Display for AovError {
@@ -522,7 +528,9 @@ pub(super) fn decode(bytes: &[u8]) -> Result<AovSet, AovError> {
                 };
                 let start = plane.layer_index() as usize * stride;
                 if plane.is_scalar() {
-                    set.layers[start + index] = [value; 4];
+                    // Mirrors `AovSet::set_sample`: the value lives in red and is
+                    // replicated to green and blue, with alpha at coverage.
+                    set.layers[start + index] = [value, value, value, 1.0];
                 } else {
                     set.layers[start + index][*component] = value;
                 }

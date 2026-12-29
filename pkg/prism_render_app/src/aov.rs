@@ -17,10 +17,15 @@
 //!
 //! ## Storage and file formats
 //!
-//! On the GPU the channels live in one `Rgba16Float` texture array (one layer per
-//! channel, layer index = [`AovChannel::layer_index`]); half precision is
-//! sufficient for inspection and matches the format the composite target already
-//! uses. Everything the CPU side owns — [`AovSet`] — is `f32`.
+//! On the GPU the channels live in one `Rgba16Float` storage texture of
+//! `(width, 7 * height)` texels, stacked as row bands: channel
+//! [`AovChannel::layer_index`] owns rows `layer * height .. layer * height +
+//! height`. Row bands rather than an array texture keep capture a single
+//! `copy_texture_to_buffer` of a plain 2D texture, which is what the frame
+//! readback hook supports; [`AovSet::from_stacked_planes`] is the CPU mirror of
+//! that layout. Half precision is sufficient for inspection and matches the
+//! format the composite target already uses. Everything the CPU side owns —
+//! [`AovSet`] — is `f32`.
 //!
 //! Export writes a **linear, scene-referred** OpenEXR file: no sRGB encoding and
 //! no tone mapping are applied, because an AOV is meant to be recombined and
@@ -44,8 +49,10 @@
 use std::path::Path;
 
 mod exr;
+pub mod gpu;
 
 pub use exr::{AovError, ExrPixelFormat};
+pub use gpu::{AovTarget, AOV_TARGET_FORMAT};
 
 /// One render channel the composite publishes out of band.
 ///
@@ -216,14 +223,15 @@ impl AovSet {
 
     /// Writes one pixel of one channel; out-of-range coordinates are ignored.
     ///
-    /// A scalar channel is replicated across all four samples, which is the
-    /// invariant [`AovSet::layer`] readers may rely on.
+    /// A scalar channel is replicated to green and blue with alpha held at 1,
+    /// which is the invariant [`AovSet::layer`] readers may rely on (and the one
+    /// the composite writes).
     pub fn set_sample(&mut self, channel: AovChannel, x: u32, y: u32, value: [f32; 4]) -> bool {
         if x >= self.width || y >= self.height {
             return false;
         }
         let value = if channel.is_scalar() {
-            [value[0]; 4]
+            [value[0], value[0], value[0], 1.0]
         } else {
             value
         };
@@ -249,6 +257,52 @@ impl AovSet {
             }
         }
         combined
+    }
+
+    /// Total number of texels in the GPU plane stack.
+    ///
+    /// The stack is `width` × (`height` × channel count): one row band per
+    /// channel, in [`AovChannel::layer_index`] order.
+    #[must_use]
+    pub fn stacked_texel_count(&self) -> usize {
+        self.pixel_count() * AovChannel::COUNT
+    }
+
+    /// Flattens the channels into the row-band stack the composite writes.
+    ///
+    /// Channel `layer` occupies rows `layer * height .. layer * height + height`.
+    /// This is the layout [`AovSet::from_stacked_planes`] inverts, and the one
+    /// the composite shader reads back to locate each plane.
+    #[must_use]
+    pub fn to_stacked_planes(&self) -> Vec<[f32; 4]> {
+        let mut stacked = vec![[0.0_f32; 4]; self.stacked_texel_count()];
+        let plane = self.pixel_count();
+        for channel in AovChannel::ALL {
+            let offset = channel.layer_index() as usize * plane;
+            stacked[offset..offset + plane].copy_from_slice(self.layer(channel));
+        }
+        stacked
+    }
+
+    /// Rebuilds a set from the row-band stack a GPU capture returns.
+    ///
+    /// Returns `None` when `stacked` is not exactly `width * height * 7` texels,
+    /// so a trimmed or padded readback cannot be mistaken for a valid frame.
+    /// Samples are copied verbatim: the caller decides whether half precision
+    /// needs quantizing first.
+    #[must_use]
+    pub fn from_stacked_planes(width: u32, height: u32, stacked: &[[f32; 4]]) -> Option<Self> {
+        let mut set = Self::new(width, height);
+        if stacked.len() != set.stacked_texel_count() {
+            return None;
+        }
+        let plane = set.pixel_count();
+        for channel in AovChannel::ALL {
+            let offset = channel.layer_index() as usize * plane;
+            set.layer_mut(channel)
+                .copy_from_slice(&stacked[offset..offset + plane]);
+        }
+        Some(set)
     }
 
     /// Writes this set as a linear OpenEXR file with 32-bit float samples.
@@ -279,6 +333,12 @@ impl AovSet {
     }
 
     /// Decodes an OpenEXR byte image written by [`AovSet::encode_exr`].
+    ///
+    /// A radiance channel round-trips all four samples. A scalar channel is
+    /// stored as a single `.V` sample, so it comes back with the value in red,
+    /// green, and blue and alpha at coverage `1.0` — the same convention
+    /// [`AovSet::set_sample`] writes, and the only thing a single-sample channel
+    /// can express.
     pub fn decode_exr(bytes: &[u8]) -> Result<Self, AovError> {
         exr::decode(bytes)
     }
