@@ -637,9 +637,11 @@ mod tests {
     use prism_render_driver_null::{NullDevice, NullInstance};
 
     // One target owns: color (texture + view), three position planes (six),
-    // normal/albedo/surface-id planes (six), the identity buffer (one), two
-    // TAA producer planes (four), and depth (two).
-    const RESOURCES_PER_TARGET: usize = 23;
+    // normal/albedo/surface-id planes (six), the material-data plane plus the
+    // three sampled material channel planes (eight), the identity buffer (one),
+    // two TAA producer planes (four), and depth (two). `RenderTarget::create`
+    // is the source of truth: every plane owns a texture AND a view.
+    const RESOURCES_PER_TARGET: usize = 29;
 
     #[test]
     fn surface_view_extent_uses_stable_ceil_and_safe_scale_fallback() {
