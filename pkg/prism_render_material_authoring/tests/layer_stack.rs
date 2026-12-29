@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use prism_render_material::instance::{
     InstanceColorSpace, InstanceInvalidation, InstanceUnit, InstanceValueRange,
 };
+use prism_render_material::spectral::FilmSpectrum;
 use prism_render_material::{ClosureSchemaId, OpticalBudget, OpticalNodeId, OpticalOp};
 use prism_render_material_authoring::compile_report::{
     CompileBudgetStatus, CompileCapability, CompileDecision, CompileFallback, CompileObservation,
@@ -3161,4 +3162,146 @@ fn film_parameters_lower_into_the_interface_and_default_to_no_film() {
         .map(|parameter| parameter.name())
         .collect::<BTreeSet<_>>();
     assert!(descriptors.contains("film_ior") && descriptors.contains("film_thickness"));
+}
+
+#[test]
+fn film_spectrum_is_an_optional_stack_attribute_with_a_strict_parser() {
+    let mut stack = two_layer_stack();
+    let default_xml = stack.to_xml().expect("serialized default stack");
+    assert!(
+        !default_xml.contains("film_spectrum"),
+        "the historical mode must stay out of the bytes:\n{default_xml}"
+    );
+    assert_eq!(stack.film_spectrum(), FilmSpectrum::ThreeChannel);
+
+    // Selecting the spectral path writes exactly one optional attribute.
+    stack.set_film_spectrum(FilmSpectrum::Spectral);
+    assert_eq!(stack.film_spectrum(), FilmSpectrum::Spectral);
+    let spectral_xml = stack.to_xml().expect("serialized spectral stack");
+    assert_eq!(
+        spectral_xml.matches("film_spectrum=\"spectral\"").count(),
+        1,
+        "{spectral_xml}"
+    );
+    let parsed = LayerStack::from_xml(&spectral_xml).expect("spectral stack parses");
+    assert_eq!(parsed, stack);
+    // Round-tripping the parsed document is byte stable: the attribute is not
+    // duplicated and attribute order is unchanged.
+    assert_eq!(
+        parsed.to_xml().expect("re-serialized spectral stack"),
+        spectral_xml
+    );
+
+    // An explicit historical spelling is accepted and normalises away, so it
+    // reproduces the legacy bytes exactly.
+    let explicit_default = spectral_xml.replace(
+        "film_spectrum=\"spectral\"",
+        "film_spectrum=\"three_channel\"",
+    );
+    let normalised = LayerStack::from_xml(&explicit_default).expect("explicit default parses");
+    assert_eq!(normalised.film_spectrum(), FilmSpectrum::ThreeChannel);
+    assert_eq!(
+        normalised.to_xml().expect("normalised stack"),
+        default_xml,
+        "an explicit three_channel mode must not change the serialized bytes"
+    );
+
+    // Unknown spellings are malformed documents, never silently ignored.
+    let unknown = default_xml.replacen(
+        "<prism_layer_stack",
+        "<prism_layer_stack film_spectrum=\"rainbow\"",
+        1,
+    );
+    let error = LayerStack::from_xml(&unknown).expect_err("unknown mode must be rejected");
+    assert!(
+        matches!(error, LayerStackError::MalformedDocument { .. }),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("unknown film_spectrum 'rainbow'"),
+        "{error}"
+    );
+
+    // Duplicate attributes stay rejected at the XML layer.
+    let duplicate = default_xml.replacen(
+        "<prism_layer_stack",
+        "<prism_layer_stack film_spectrum=\"spectral\" film_spectrum=\"three_channel\"",
+        1,
+    );
+    let error = LayerStack::from_xml(&duplicate).expect_err("duplicate attribute must be rejected");
+    assert!(
+        error.to_string().contains("is already defined"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn film_spectrum_selection_changes_the_bound_source_but_not_the_program() {
+    let mut stack = two_layer_stack();
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::FilmIor,
+            LayerParameterValue::Scalar(2.35),
+        )
+        .expect("author a strongly dispersive film index");
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::FilmThickness,
+            LayerParameterValue::Scalar(700.0),
+        )
+        .expect("author a film thickness");
+    let profile = capable_profile(&[4]);
+
+    let three = stack.preview(&profile);
+    assert_eq!(three.film_spectrum, FilmSpectrum::ThreeChannel);
+    let three_source = three.response_source.as_deref().expect("three channel body");
+    assert!(
+        !three_source.contains("layer_film_wl"),
+        "the historical path must not bake spectral registers"
+    );
+    let three_hash = three.report.topology_hash.expect("admitted program");
+
+    // The mode is a code-generation choice: the lowered optical program and
+    // its transport cost are identical, so the report cannot change.
+    stack.set_film_spectrum(FilmSpectrum::Spectral);
+    let spectral = stack.preview(&profile);
+    assert_eq!(spectral.film_spectrum, FilmSpectrum::Spectral);
+    assert_eq!(
+        spectral.report.topology_hash.expect("admitted program"),
+        three_hash,
+        "selecting a spectrum mode must not change the optical IR"
+    );
+    assert_eq!(spectral.transport_cost, three.transport_cost);
+    let spectral_source = spectral
+        .response_source
+        .as_deref()
+        .expect("spectral body");
+    assert!(
+        spectral_source.contains("let layer_film_wl=vec4<f32>"),
+        "the spectral body must bake the wavelength register"
+    );
+    let three_bytes = three_source.len();
+    let spectral_bytes = spectral_source.len();
+    let delta = spectral_bytes as i64 - three_bytes as i64;
+    eprintln!(
+        "[authoring-spectral] three_bytes={three_bytes} spectral_bytes={spectral_bytes} delta={delta:+}B"
+    );
+    assert!(
+        delta >= 700,
+        "the baked sampler plus one spectrally evaluated interface must cost bytes: {delta:+}B"
+    );
+    assert!(
+        spectral_source != three_source,
+        "the two modes must not emit identical bodies"
+    );
+
+    // Deselecting the spectral path restores the exact historical bytes.
+    stack.set_film_spectrum(FilmSpectrum::ThreeChannel);
+    let restored = stack.preview(&profile);
+    assert_eq!(restored.film_spectrum, FilmSpectrum::ThreeChannel);
+    assert_eq!(restored.response_source.as_deref(), Some(three_source));
 }

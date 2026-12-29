@@ -842,3 +842,58 @@ fn film_spectrum_defaults_to_the_three_channel_path() {
         }
     }
 }
+
+/// Tags are the on-disk spelling, so they must round-trip exactly and a typo
+/// must be rejected instead of silently downgrading to the default path.
+#[test]
+fn film_spectrum_tags_round_trip_and_reject_typos() {
+    assert_eq!(FilmSpectrum::ThreeChannel.as_str(), "three_channel");
+    assert_eq!(FilmSpectrum::Spectral.as_str(), "spectral");
+    for spectrum in [FilmSpectrum::ThreeChannel, FilmSpectrum::Spectral] {
+        assert_eq!(FilmSpectrum::from_tag(spectrum.as_str()), Some(spectrum));
+    }
+    for typo in [
+        "",
+        "Spectral",
+        "SPECTRAL",
+        "spectrum",
+        "three-channel",
+        "three channel",
+        "threechannel",
+        "spectral ",
+    ] {
+        assert_eq!(
+            FilmSpectrum::from_tag(typo),
+            None,
+            "tag {typo:?} must be rejected"
+        );
+    }
+}
+
+/// The mode selector is not cosmetic: on the aliased film the two modes must
+/// disagree per channel for both reflectance and transmittance. The measured
+/// worst deltas are asserted so the number cannot quietly drift to zero.
+#[test]
+fn film_spectrum_selector_changes_the_number() {
+    let (ior, thickness_nm) = STRONG_DISPERSION_FILM;
+    let film = film(ior, thickness_nm);
+    for cosine in [1.0f32, 0.6, 0.3] {
+        let three = FilmSpectrum::ThreeChannel.reflectance(1.0, 1.5, film, cosine);
+        let spectral = FilmSpectrum::Spectral.reflectance(1.0, 1.5, film, cosine);
+        let worst = max_channel_difference(three, spectral);
+        assert!(
+            worst > 0.10,
+            "cos={cosine}: reflectance three={three:?} spectral={spectral:?} worst={worst}"
+        );
+
+        let three_t = FilmSpectrum::ThreeChannel.transmittance(1.0, 1.5, film, cosine);
+        let spectral_t = FilmSpectrum::Spectral.transmittance(1.0, 1.5, film, cosine);
+        let worst_t = max_channel_difference(three_t, spectral_t);
+        assert!(
+            worst_t > 0.05,
+            "cos={cosine}: transmittance three={three_t:?} spectral={spectral_t:?} \
+             worst={worst_t}"
+        );
+        println!("cos={cosine} reflectance delta={worst} transmittance delta={worst_t}");
+    }
+}

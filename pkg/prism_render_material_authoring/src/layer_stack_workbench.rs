@@ -50,6 +50,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use prism_render_material::spectral::FilmSpectrum;
 use prism_render_shading::layered::LayeredSurfaceProvider;
 
 use crate::compile_report::{
@@ -549,6 +550,17 @@ impl LayerStackWorkbench {
         self.apply_edit(LayerStackEdit::SetExteriorMedium { exterior })
     }
 
+    /// Selects the film evaluation mode of the stack.
+    ///
+    /// The edit is a normal stack edit: it bumps the revision, clears redo,
+    /// enters the undo history and marks a recorded validation stale.
+    pub fn set_film_spectrum(
+        &mut self,
+        spectrum: FilmSpectrum,
+    ) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::SetFilmSpectrum { spectrum })
+    }
+
     /// Undoes the last successful edit and marks a recorded validation stale.
     pub fn undo(&mut self) -> Result<bool, AuthoringEditError> {
         let changed = self.session.undo()?;
@@ -868,6 +880,7 @@ impl LayerStackWorkbench {
             selected_layer: self.selected_layer.clone(),
             substrate: stack.substrate(),
             exterior: stack.exterior_medium(),
+            film_spectrum: stack.film_spectrum(),
             layer_count: layers.len(),
             layers,
             preview: preview_view,
@@ -1050,6 +1063,8 @@ pub struct LayerStackWorkbenchView {
     pub substrate: SurfaceIdentity,
     /// Declared exterior medium, or `None` for the legacy implicit vacuum.
     pub exterior: Option<ExteriorMedium>,
+    /// Film evaluation mode selected for this stack.
+    pub film_spectrum: FilmSpectrum,
     /// Number of layers; equals `layers.len()`.
     pub layer_count: usize,
     /// Layer rows in top-to-bottom order (index `0` is topmost).

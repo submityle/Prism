@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use prism_render_material::spectral::FilmSpectrum;
+
 use crate::{
     export_materialx, parse_materialx, validate_document, AuthoringError, Connection, Document,
     ExteriorMedium, Input, LayerParameter, LayerParameterValue, LayerSpec, LayerStack,
@@ -54,6 +56,15 @@ pub enum LayerStackEdit {
     SetExteriorMedium {
         /// Validated exterior medium, or `None` to clear the declaration.
         exterior: Option<ExteriorMedium>,
+    },
+    /// Select the film evaluation mode of the whole stack.
+    ///
+    /// This is an authoring/code-generation choice, not an IR change: it
+    /// participates in undo/redo and dirty tracking but leaves the lowered
+    /// optical program and its hash unchanged.
+    SetFilmSpectrum {
+        /// Film evaluation mode to apply.
+        spectrum: FilmSpectrum,
     },
     /// Set one validated parameter on a layer.
     SetParameter {
@@ -457,6 +468,7 @@ fn apply_layer_stack_edit(
             Some(exterior) => stack.set_exterior_medium(exterior)?,
             None => stack.clear_exterior_medium(),
         },
+        LayerStackEdit::SetFilmSpectrum { spectrum } => stack.set_film_spectrum(spectrum),
         LayerStackEdit::SetParameter {
             layer,
             parameter,

@@ -122,8 +122,9 @@
 //! exact costs and per-resource `BudgetExceeded` diagnostics. It then runs the
 //! same bound directional compilation as artifact publication:
 //! `DirectionalParameterLayout::compile`,
-//! `compile_bound_directional_response_body`, and
-//! `compile_bound_directional_coverage_body`. The generated sources and
+//! `compile_bound_directional_response_body_with` (honouring the stack's
+//! [`FilmSpectrum`]), and `compile_bound_directional_coverage_body`. The
+//! generated sources and
 //! layout are exposed on [`LayerStackPreview`] and charged to the version 4
 //! report, so an admitted stack reports `Admitted` with exact source and
 //! runtime-parameter costs. Code generation is never unbounded: the fixed
@@ -148,10 +149,12 @@ use prism_render_material::instance::{
     InstanceColorSpace, InstanceInvalidation, InstanceUnit, InstanceValueRange,
 };
 use prism_render_material::directional_codegen::{
-    compile_bound_directional_coverage_body, compile_bound_directional_response_body,
+    compile_bound_directional_coverage_body, compile_bound_directional_response_body_with,
+    DirectionalCodegenOptions,
 };
 use prism_render_material::directional_parameters::DirectionalParameterLayout;
 use prism_render_material::response_source::MAX_RESPONSE_BODY_BYTES;
+use prism_render_material::spectral::FilmSpectrum;
 use prism_render_material::{
     ClosureSchemaId, ExteriorMedium, OpticalBudget, OpticalCodegenError, OpticalError,
     OpticalGraphBuilder, OpticalNodeId, OpticalProgram, InterfaceAnisotropy, InterfaceGlint,
@@ -859,6 +862,9 @@ pub struct LayerStack {
     layers: Vec<LayerSpec>,
     /// Declared exterior medium; `None` means the legacy implicit vacuum.
     exterior: Option<ExteriorMedium>,
+    /// Film evaluation mode for filmed interfaces, authored here and applied by
+    /// code generation; it never changes the lowered optical program.
+    film_spectrum: FilmSpectrum,
 }
 
 impl LayerStack {
@@ -878,6 +884,7 @@ impl LayerStack {
             substrate,
             layers: Vec::new(),
             exterior: None,
+            film_spectrum: FilmSpectrum::default(),
         };
         stack.validate()?;
         Ok(stack)
@@ -924,6 +931,22 @@ impl LayerStack {
     #[must_use]
     pub fn exterior_ior(&self) -> f32 {
         self.exterior.map_or(1.0, ExteriorMedium::ior)
+    }
+
+    /// Film evaluation mode used for this stack's filmed interfaces.
+    ///
+    /// The mode is an authoring and code-generation choice, not part of the
+    /// optical IR: it never changes the lowered program, its hash or
+    /// [`Self::preview`]'s structural transport cost, only the generated
+    /// response body.
+    #[must_use]
+    pub const fn film_spectrum(&self) -> FilmSpectrum {
+        self.film_spectrum
+    }
+
+    /// Selects the film evaluation mode, replacing any previous one.
+    pub fn set_film_spectrum(&mut self, spectrum: FilmSpectrum) {
+        self.film_spectrum = spectrum;
     }
 
     /// Declares a validated exterior medium, replacing any previous one.
@@ -1114,6 +1137,15 @@ impl LayerStack {
         let mut attributes = BTreeMap::new();
         attributes.insert("version".to_owned(), LAYER_STACK_VERSION.to_string());
         attributes.insert("graph".to_owned(), self.graph.clone());
+        // The default is the historic three channel path, so it is never
+        // written: documents created before this attribute existed round-trip
+        // byte for byte.
+        if self.film_spectrum.is_spectral() {
+            attributes.insert(
+                "film_spectrum".to_owned(),
+                self.film_spectrum.as_str().to_owned(),
+            );
+        }
         let mut inputs = vec![
             typed_input(
                 "substrate_schema",
@@ -1264,7 +1296,7 @@ impl LayerStack {
                 reason: "layer stack element requires a name attribute".to_owned(),
             })?;
         for key in element.attributes.keys() {
-            if key != "version" && key != "graph" {
+            if key != "version" && key != "graph" && key != "film_spectrum" {
                 return Err(LayerStackError::MalformedDocument {
                     reason: format!("unknown layer stack attribute '{key}'"),
                 });
@@ -1292,6 +1324,21 @@ impl LayerStack {
                 reason: "layer stack requires a graph attribute".to_owned(),
             }
         })?;
+        // Optional and defaulted to the historic path, so a document without
+        // the attribute keeps the exact bytes it was written with. An unknown
+        // spelling is rejected instead of silently downgraded.
+        let film_spectrum = match element.attributes.get("film_spectrum") {
+            Some(tag) => FilmSpectrum::from_tag(tag).ok_or_else(|| {
+                LayerStackError::MalformedDocument {
+                    reason: format!(
+                        "unknown film_spectrum '{tag}'; expected \"{}\" or \"{}\"",
+                        FilmSpectrum::ThreeChannel.as_str(),
+                        FilmSpectrum::Spectral.as_str()
+                    ),
+                }
+            })?,
+            None => FilmSpectrum::default(),
+        };
         let mut inputs = InputReader::new(&element.inputs, "layer stack")?;
         let substrate_schema = read_identity(
             inputs.take("substrate_schema", "string")?,
@@ -1528,6 +1575,7 @@ impl LayerStack {
             substrate,
             layers,
             exterior,
+            film_spectrum,
         };
         stack.validate()?;
         Ok(stack)
@@ -1734,6 +1782,7 @@ impl LayerStack {
                     coverage_source: None,
                     transport_cost: None,
                     source_diagnostic: None,
+                    film_spectrum: self.film_spectrum,
                 };
             }
         };
@@ -1751,6 +1800,7 @@ impl LayerStack {
                     profile,
                     replacement,
                     transport_cost,
+                    self.film_spectrum,
                     None,
                     None,
                     LayerStackSourceStage::ParameterLayout,
@@ -1758,7 +1808,11 @@ impl LayerStack {
                 );
             }
         };
-        let response = match compile_bound_directional_response_body(&lowered.program, &layout) {
+        let options = DirectionalCodegenOptions {
+            film_spectrum: self.film_spectrum,
+        };
+        let response =
+            match compile_bound_directional_response_body_with(&lowered.program, &layout, options) {
             Ok(source) => source,
             Err(error) => {
                 return blocked_source_preview(
@@ -1766,6 +1820,7 @@ impl LayerStack {
                     profile,
                     replacement,
                     transport_cost,
+                    self.film_spectrum,
                     Some(layout),
                     None,
                     LayerStackSourceStage::ResponseBody,
@@ -1781,6 +1836,7 @@ impl LayerStack {
                     profile,
                     replacement,
                     transport_cost,
+                    self.film_spectrum,
                     Some(layout),
                     Some(&response),
                     LayerStackSourceStage::CoverageBody,
@@ -1819,6 +1875,7 @@ impl LayerStack {
             coverage_source: Some(coverage),
             transport_cost,
             source_diagnostic: None,
+            film_spectrum: self.film_spectrum,
         }
     }
 }
@@ -2025,6 +2082,11 @@ pub struct LayerStackPreview {
     pub transport_cost: Option<LayeredTransportCost>,
     /// Structured blocker when bound directional source generation failed.
     pub source_diagnostic: Option<LayerStackSourceDiagnostic>,
+    /// Film evaluation mode the bound response body was generated with.
+    ///
+    /// Carried explicitly so a compiled artifact can prove the record, the
+    /// response and the report all describe the same mode.
+    pub film_spectrum: FilmSpectrum,
 }
 
 impl LayerStackPreview {
@@ -2223,6 +2285,7 @@ fn blocked_source_preview(
     profile: &CompileReportProfile,
     replacement: Option<CompileFallback>,
     transport_cost: Option<LayeredTransportCost>,
+    film_spectrum: FilmSpectrum,
     layout: Option<DirectionalParameterLayout>,
     response_source: Option<&str>,
     stage: LayerStackSourceStage,
@@ -2276,6 +2339,7 @@ fn blocked_source_preview(
         coverage_source: None,
         transport_cost,
         source_diagnostic: Some(LayerStackSourceDiagnostic::new(stage, error)),
+        film_spectrum,
     }
 }
 

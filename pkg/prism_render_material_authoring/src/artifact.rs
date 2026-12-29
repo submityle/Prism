@@ -14,7 +14,9 @@ use std::fmt;
 mod runtime_parameter_blend_tests;
 
 use prism_render_architecture::abi::GenerationalHandle;
+use prism_render_material::directional_codegen::DirectionalCodegenOptions;
 use prism_render_material::execution::MaterialExecutionError;
+use prism_render_material::spectral::FilmSpectrum;
 use prism_render_material::{
     compile_optical_response_body, fallback_material_record, ClosureKind, GpuMaterialTexture,
     MaterialExecutionTables, MaterialFeatureFlags, MaterialGraph, MaterialRecord,
@@ -308,6 +310,13 @@ pub struct MaterialArtifact {
     /// Optional OpenPBR equivalence reduction policy. `None` preserves the
     /// historical layered/directional program behavior for every artifact.
     pub openpbr_reduction: Option<crate::MaterialOpenPbrReduction>,
+    /// Film evaluation mode for filmed interfaces.
+    ///
+    /// Mirrors the authored layer stack ([`LayerStack::film_spectrum`]) and
+    /// defaults to the historic three channel path, also when no layer stack
+    /// was authored. Directional code generation reads this field, so the
+    /// published response, the record and the compile report cannot disagree.
+    pub film_spectrum: FilmSpectrum,
     /// Admitted layer stack preview: lowered optical program, layer node
     /// mapping, target report and strategy. `None` when no layer stack was
     /// authored.
@@ -543,6 +552,10 @@ impl MaterialArtifact {
             (Some(_), None, None) | (None, None, None) => None,
         };
 
+        let film_spectrum = request
+            .layer_stack
+            .as_ref()
+            .map_or_else(FilmSpectrum::default, |(stack, _)| stack.film_spectrum());
         let layer_stack = match request.layer_stack.as_ref() {
             Some((stack, profile)) => {
                 stack.validate()?;
@@ -603,6 +616,7 @@ impl MaterialArtifact {
             render_class: request.render_class,
             render_domain: request.render_domain,
             openpbr_reduction: None,
+            film_spectrum,
             layer_stack,
         })
     }
@@ -753,8 +767,12 @@ impl MaterialArtifact {
         let mut response = self.compile_runtime_response(handle, revision)?;
         if let Some(program) = response.optical_program.as_ref() {
             response.optical_response_source = Some(
-                prism_render_material::directional_codegen::compile_directional_optical_response_body(
-                    program, resolver,
+                prism_render_material::directional_codegen::compile_directional_optical_response_body_with(
+                    program,
+                    resolver,
+                    DirectionalCodegenOptions {
+                        film_spectrum: self.film_spectrum,
+                    },
                 )
                 .map_err(MaterialArtifactError::OpticalCodegen)?,
             );
@@ -819,7 +837,7 @@ impl MaterialArtifact {
                 };
                 terminals.push(terminal);
             }
-            response.optical_response_source=Some(prism_render_material::directional_codegen::compile_bound_directional_response_body(program,&layout)?);
+            response.optical_response_source=Some(prism_render_material::directional_codegen::compile_bound_directional_response_body_with(program,&layout,DirectionalCodegenOptions{film_spectrum:self.film_spectrum})?);
             response.optical_coverage_source=Some(prism_render_material::directional_codegen::compile_bound_directional_coverage_body(program,&layout)?);
             let counts = vec![0; terminals.len()];
             let mut block = DirectionalParameterBlock::new(layout, terminals)?;

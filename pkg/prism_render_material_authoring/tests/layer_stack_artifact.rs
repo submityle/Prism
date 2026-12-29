@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use prism_render_architecture::abi::GenerationalHandle;
 use prism_render_material::directional_codegen::DirectionalOpticalTerminal;
 use prism_render_material::execution::MaterialExecutionError;
+use prism_render_material::spectral::FilmSpectrum;
 use prism_render_material::{
     ClosureKind, ClosureSchemaId, GpuSurfaceParameters, MaterialExecutionTables, MaterialGraph,
     MaterialNode, MaterialNodeId, MaterialValue, OpticalBudget, OpticalGraph, OpticalNode,
@@ -809,4 +810,145 @@ fn layer_stack_artifact_report_rejects_missing_ordered_layer_capability() {
     assert!(report.diagnostics.iter().all(|diagnostic| {
         diagnostic.code != CompileReportDiagnosticCode::InconsistentArtifact
     }));
+}
+
+/// A strongly dispersive film on the top layer, far outside the flat
+/// three-channel approximation at the sampled wavelengths.
+fn filmed_stack(spectrum: FilmSpectrum) -> LayerStack {
+    let mut stack = two_layer_stack(0.4);
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::FilmIor,
+            LayerParameterValue::Scalar(2.35),
+        )
+        .expect("author film index");
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::FilmThickness,
+            LayerParameterValue::Scalar(700.0),
+        )
+        .expect("author film thickness");
+    stack.set_film_spectrum(spectrum);
+    stack
+}
+
+#[test]
+fn layer_stack_artifact_carries_the_authored_film_spectrum_into_its_source_and_report() {
+    let profile = capable_profile(&[4]);
+    let handle = GenerationalHandle::new(9, 11);
+    let resolver = terminal_resolver(4, &[10, 11, 12]);
+
+    let three_stack = filmed_stack(FilmSpectrum::ThreeChannel);
+    let three_document = document_with_stack(&three_stack);
+    let three_artifact = MaterialArtifact::build(
+        &three_document,
+        MaterialArtifactRequest::surface("surface", "surface")
+            .with_layer_stack_from_document(&three_document, profile.clone())
+            .expect("document provides one valid layer stack"),
+        [],
+    )
+    .expect("three channel artifact builds");
+    assert_eq!(three_artifact.film_spectrum, FilmSpectrum::ThreeChannel);
+    assert_eq!(
+        three_artifact
+            .layer_stack
+            .as_ref()
+            .expect("retained preview")
+            .film_spectrum,
+        FilmSpectrum::ThreeChannel
+    );
+    let three = three_artifact
+        .compile_runtime_response_with_bound_directional_resolver(handle, 2, &resolver)
+        .expect("three channel bound response compiles");
+    let three_source = three
+        .optical_response_source
+        .as_deref()
+        .expect("three channel source");
+    assert!(
+        !three_source.contains("layer_film_wl"),
+        "the historical artifact must keep the recorded three channel bytes"
+    );
+
+    // The authored attribute reaches the artifact, the retained preview and
+    // the published bound source.
+    let spectral_stack = filmed_stack(FilmSpectrum::Spectral);
+    let spectral_document = document_with_stack(&spectral_stack);
+    let spectral_artifact = MaterialArtifact::build(
+        &spectral_document,
+        MaterialArtifactRequest::surface("surface", "surface")
+            .with_layer_stack_from_document(&spectral_document, profile.clone())
+            .expect("document provides one valid layer stack"),
+        [],
+    )
+    .expect("spectral artifact builds");
+    assert_eq!(spectral_artifact.film_spectrum, FilmSpectrum::Spectral);
+    assert_eq!(
+        spectral_artifact
+            .layer_stack
+            .as_ref()
+            .expect("retained preview")
+            .film_spectrum,
+        FilmSpectrum::Spectral
+    );
+    let spectral = spectral_artifact
+        .compile_runtime_response_with_bound_directional_resolver(handle, 2, &resolver)
+        .expect("spectral bound response compiles");
+    let spectral_source = spectral
+        .optical_response_source
+        .as_deref()
+        .expect("spectral source");
+    assert!(
+        spectral_source.contains("let layer_film_wl=vec4<f32>"),
+        "the spectral body must bake the wavelength register"
+    );
+    let delta = spectral_source.len() as i64 - three_source.len() as i64;
+    eprintln!(
+        "[artifact-spectral] three_bytes={} spectral_bytes={} delta={delta:+}B",
+        three_source.len(),
+        spectral_source.len()
+    );
+    assert!(delta > 0, "the baked sampler must cost bytes: {delta:+}B");
+
+    // The report describes exactly the mode that was compiled.
+    let report = compile_report(CompileReportRequest::new(
+        CompileReportInput::Artifact {
+            artifact: &spectral_artifact,
+            response: Ok(&spectral),
+        },
+        &report_profile(),
+    ));
+    assert_eq!(report.decision, CompileDecision::Admitted);
+    assert!(
+        report.diagnostics.iter().all(|diagnostic| {
+            diagnostic.code != CompileReportDiagnosticCode::InconsistentArtifact
+        }),
+        "{:?}",
+        report.diagnostics
+    );
+
+    // A drifted artifact cannot claim a mode its preview did not compile:
+    // the report detects the mismatch instead of publishing a self
+    // contradictory response.
+    let mut drifted = spectral_artifact;
+    drifted.film_spectrum = FilmSpectrum::ThreeChannel;
+    let drifted_report = compile_report(CompileReportRequest::new(
+        CompileReportInput::Artifact {
+            artifact: &drifted,
+            response: Ok(&spectral),
+        },
+        &report_profile(),
+    ));
+    let diagnostic = drifted_report
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == CompileReportDiagnosticCode::InconsistentArtifact)
+        .expect("mode drift is an inconsistent artifact");
+    assert!(
+        diagnostic.reason.contains("film spectrum"),
+        "{}",
+        diagnostic.reason
+    );
+    assert_ne!(drifted_report.decision, CompileDecision::Admitted);
 }

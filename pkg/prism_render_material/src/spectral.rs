@@ -840,6 +840,31 @@ pub enum FilmSpectrum {
 }
 
 impl FilmSpectrum {
+    /// Stable lowercase tag written into authoring documents.
+    ///
+    /// These strings are part of the on-disk format: renaming one silently
+    /// changes every document that already carries it, so they are pinned by
+    /// round-trip tests.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ThreeChannel => "three_channel",
+            Self::Spectral => "spectral",
+        }
+    }
+
+    /// Parse an [`FilmSpectrum::as_str`] tag.
+    ///
+    /// Unknown spellings return `None` instead of falling back to the default,
+    /// so a typo in a document is reported rather than silently downgraded to
+    /// the historic three channel path.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "three_channel" => Some(Self::ThreeChannel),
+            "spectral" => Some(Self::Spectral),
+            _ => None,
+        }
+    }
+
     /// True for [`FilmSpectrum::Spectral`].
     pub const fn is_spectral(self) -> bool {
         matches!(self, Self::Spectral)

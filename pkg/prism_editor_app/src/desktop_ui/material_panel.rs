@@ -9,6 +9,7 @@ use prism_render_material::state_graph::{
     MaterialStateGraph, MaterialStateKey, MaterialStateKind, MaterialStateValue,
     MaterialStateValues,
 };
+use prism_render_material::spectral::FilmSpectrum;
 use prism_render_material::ClosureSchemaId;
 use prism_render_material_authoring::compile_report::{
     CompileBudgetDecision, CompileBudgetStatus, CompileDecision, CompileObservation, CompileReport,
@@ -56,6 +57,12 @@ const EXTERIOR_IOR_UP_KEY: &str = "material:exterior:ior-up";
 const EXTERIOR_IOR_DOWN_KEY: &str = "material:exterior:ior-down";
 const EXTERIOR_THICKNESS_UP_KEY: &str = "material:exterior:thickness-up";
 const EXTERIOR_THICKNESS_DOWN_KEY: &str = "material:exterior:thickness-down";
+/// Toggles the stack's film evaluation mode through the real edit pipeline.
+const SPECTRAL_TOGGLE_KEY: &str = "material:spectral:toggle";
+/// Explicitly selects the historic three channel film path.
+const SPECTRAL_THREE_CHANNEL_KEY: &str = "material:spectral:three-channel";
+/// Explicitly selects the baked spectral film path.
+const SPECTRAL_SPECTRAL_KEY: &str = "material:spectral:spectral";
 const EXTERIOR_IOR_STEP: f32 = 0.01;
 const EXTERIOR_ABSORPTION_STEP: f32 = 0.05;
 const EXTERIOR_THICKNESS_STEP: f32 = 0.01;
@@ -746,6 +753,36 @@ impl MaterialLayerStackPanel {
             .map_err(|error| error.to_string())?;
         self.status = status;
         Ok(())
+    }
+
+    /// Selects the stack's film evaluation mode through the workbench.
+    ///
+    /// This is a real stack edit: it bumps the revision, enters the undo
+    /// history and clears redo, exactly like a parameter change.
+    fn set_film_spectrum(&mut self, spectrum: FilmSpectrum) -> Result<(), String> {
+        let revision = self
+            .workbench
+            .set_film_spectrum(spectrum)
+            .map_err(|error| error.to_string())?;
+        self.status = format!(
+            "spectral film: {} (revision {revision})",
+            film_spectrum_label(spectrum)
+        );
+        Ok(())
+    }
+
+    fn toggle_film_spectrum(&mut self) -> Result<(), String> {
+        let current = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?
+            .film_spectrum();
+        let next = if current.is_spectral() {
+            FilmSpectrum::ThreeChannel
+        } else {
+            FilmSpectrum::Spectral
+        };
+        self.set_film_spectrum(next)
     }
 
     fn declare_exterior(&mut self) -> Result<(), String> {
@@ -1522,6 +1559,25 @@ impl DesktopPanel for MaterialLayerStackPanel {
             bindings.push((key.to_owned(), UiTrigger::Commit));
         }
         root = root.child(exterior_editor);
+        // Film evaluation mode: an authoring choice that is carried into
+        // directional code generation without changing the optical IR.
+        let mut spectral_row = Element::box_()
+            .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
+            .style(StyleProp::AlignItems, StyleValue::keyword(Keyword::Center))
+            .style(StyleProp::ColumnGap, StyleValue::px(6.0))
+            .child(Element::text(format!(
+                "spectral film: {}",
+                film_spectrum_label(view.film_spectrum),
+            )));
+        for (key, label, width) in [
+            (SPECTRAL_TOGGLE_KEY, "Toggle film", 104.0),
+            (SPECTRAL_THREE_CHANNEL_KEY, "Three-channel", 116.0),
+            (SPECTRAL_SPECTRAL_KEY, "Spectral", 88.0),
+        ] {
+            spectral_row = spectral_row.child(button(key, label, width));
+            bindings.push((key.to_owned(), UiTrigger::Activate));
+        }
+        root = root.child(spectral_row);
         // Per-resource layered transport costs. Rows are rendered only from
         // observations the compile report actually produced; a missing
         // observation is reported as unavailable instead of as a fake zero.
@@ -1580,6 +1636,8 @@ impl DesktopPanel for MaterialLayerStackPanel {
                 delta: f32,
             },
             ExteriorField(&'static str),
+            SpectralToggle,
+            Spectral(FilmSpectrum),
             StateTimeUp,
             StateTimeDown,
             StateTime,
@@ -1597,6 +1655,9 @@ impl DesktopPanel for MaterialLayerStackPanel {
             PUBLISH_KEY => Action::Publish(None),
             SUBSTRATE_SCHEMA_KEY => Action::SubstrateSchema,
             SUBSTRATE_HASH_KEY => Action::SubstrateHash,
+            SPECTRAL_TOGGLE_KEY => Action::SpectralToggle,
+            SPECTRAL_THREE_CHANNEL_KEY => Action::Spectral(FilmSpectrum::ThreeChannel),
+            SPECTRAL_SPECTRAL_KEY => Action::Spectral(FilmSpectrum::Spectral),
             STATE_TIME_UP_KEY => Action::StateTimeUp,
             STATE_TIME_DOWN_KEY => Action::StateTimeDown,
             STATE_TIME_KEY => Action::StateTime,
@@ -1788,6 +1849,8 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::ExteriorAbsorption { channel, delta } => {
                 self.step_exterior_absorption(channel, delta)
             }
+            Action::SpectralToggle => self.toggle_film_spectrum(),
+            Action::Spectral(spectrum) => self.set_film_spectrum(spectrum),
             Action::StateTimeUp => self.step_state_time(STATE_TIME_STEP_MS as i64),
             Action::StateTimeDown => self.step_state_time(-(STATE_TIME_STEP_MS as i64)),
             Action::StateAdd => self.add_state_binding(),
@@ -1862,6 +1925,17 @@ fn unique_layer_id(stack: &LayerStack, base: &str) -> String {
         }
     }
     base.to_owned()
+}
+
+/// Author-facing spelling of a film evaluation mode.
+///
+/// The document tag uses an underscore; the panel row uses the hyphenated
+/// spelling the author sees in the design language.
+fn film_spectrum_label(spectrum: FilmSpectrum) -> &'static str {
+    match spectrum {
+        FilmSpectrum::ThreeChannel => "three-channel",
+        FilmSpectrum::Spectral => "spectral",
+    }
 }
 
 fn format_value(value: LayerParameterValue) -> String {
@@ -2844,6 +2918,74 @@ mod exterior_and_cost_tests {
         assert_eq!(
             lines,
             vec!["layered costs: unavailable (no layered transport accounted for this preview)"]
+        );
+    }
+
+    #[test]
+    fn spectral_action_keys_switch_the_film_mode_through_undo_and_redo() {
+        let mut panel = panel();
+        assert_eq!(
+            panel.layer_stack().expect("stack").film_spectrum(),
+            FilmSpectrum::ThreeChannel
+        );
+        let before = view_text(&mut panel);
+        assert!(
+            before.contains("spectral film: three-channel"),
+            "the panel must expose the current mode:\n{before}"
+        );
+
+        // The toggle is a real stack edit: it bumps the revision and shows up
+        // in the status line and the rendered row.
+        let revision = panel.draft_revision();
+        activate(&mut panel, "material:spectral:toggle");
+        assert_eq!(
+            panel.layer_stack().expect("stack").film_spectrum(),
+            FilmSpectrum::Spectral
+        );
+        assert!(panel.draft_revision() > revision);
+        assert!(
+            panel.status().contains("spectral film: spectral"),
+            "{}",
+            panel.status()
+        );
+        let toggled = view_text(&mut panel);
+        assert!(toggled.contains("spectral film: spectral"), "{toggled}");
+        assert_ne!(before, toggled);
+
+        // The explicit keys select a mode directly and stay idempotent.
+        activate(&mut panel, "material:spectral:three-channel");
+        assert_eq!(
+            panel.layer_stack().expect("stack").film_spectrum(),
+            FilmSpectrum::ThreeChannel
+        );
+        assert!(view_text(&mut panel).contains("spectral film: three-channel"));
+        activate(&mut panel, "material:spectral:spectral");
+        assert_eq!(
+            panel.layer_stack().expect("stack").film_spectrum(),
+            FilmSpectrum::Spectral
+        );
+
+        // Both edits live in the workbench history.
+        activate(&mut panel, "material:undo");
+        assert_eq!(
+            panel.layer_stack().expect("stack").film_spectrum(),
+            FilmSpectrum::ThreeChannel
+        );
+        activate(&mut panel, "material:undo");
+        assert_eq!(
+            panel.layer_stack().expect("stack").film_spectrum(),
+            FilmSpectrum::Spectral
+        );
+        assert!(view_text(&mut panel).contains("spectral film: spectral"));
+        activate(&mut panel, "material:redo");
+        assert_eq!(
+            panel.layer_stack().expect("stack").film_spectrum(),
+            FilmSpectrum::ThreeChannel
+        );
+        activate(&mut panel, "material:redo");
+        assert_eq!(
+            panel.layer_stack().expect("stack").film_spectrum(),
+            FilmSpectrum::Spectral
         );
     }
 }

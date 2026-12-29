@@ -286,6 +286,17 @@ fn check_snapshot(
             "artifact, normalized response and record disagree on the optical program",
         );
     }
+    if artifact
+        .layer_stack
+        .as_ref()
+        .is_some_and(|preview| preview.film_spectrum != artifact.film_spectrum)
+    {
+        inconsistent(
+            report,
+            request,
+            "artifact and layer stack preview disagree on the film spectrum mode",
+        );
+    }
     if artifact.procedural_graph.is_some() != response.procedural.is_some()
         || artifact.texture_rows() != response.record.textures
         || artifact.plan != response.record.response_plan
