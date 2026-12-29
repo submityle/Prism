@@ -4240,6 +4240,76 @@ L14 交付了可回放的状态图（湿/雪/冰/氧化/污染/温度/划痕/磨
 ③ 状态值是外部给定或按时间插值，没有物理模拟（雨/雪/氧化进程仍是作者或游戏逻辑的事）；
 ④ 一个参数只能有一个绑定，没有多状态混合（如“湿 + 冻”分别作用不同参数是支持的，作用同一参数不行）。
 
+#### 17.7.58 L19：状态绑定作用于动态参数与编辑器时间轴（2026-12-29）
+
+L18 的状态绑定是 fail-closed 的：动态参数一律拒绝，理由是“发布后会被 runtime override 静默遮蔽”。
+但汽车漆的雨痕恰恰要作用在接口粗糙度上，而它是动态参数。本轮把这条硬拒绝换成**显式优先级**，
+并把状态时间轴搬进编辑器材质面板，让“环境状态改变外观”这件事在编辑器里可见、可调、可撤销。
+
+##### 17.7.58.1 优先级取代硬拒绝
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 枚举 | `state_binding.rs:143` | `StateBindingPrecedence { BakeOnly, RuntimeOverrideWins }`，`ALL`(:155)、`as_str`(:159)、`tag`(:167)、`from_xml_value`(:180) |
+| 构造 | `:251` | `new_with_precedence(kind, layer, parameter, range, precedence)`；`new`(:226) 仍是 `BakeOnly` |
+| 判定 | `:330` | `is_shadowable()` = `RuntimeOverrideWins` **且** 参数是动态的 |
+| 报告 | `:490` | `runtime_override_targets() -> Vec<(usize, LayerParameter)>`，按 `(layer, parameter)` 规范序排序 |
+| 哈希 | `:129` | `HASH_SCHEMA_VERSION = 2`，每绑定编码变为 `(kind tag, layer, 参数名, precedence tag, min bits, max bits)` |
+
+语义分工很明确：**优先级只决定“烘焙值会不会被运行时覆盖”，不决定“参数能否承载标量”**。因此
+非标量检查、区间有限性、descriptor 范围检查在两个优先级下完全一致；`BakeOnly` 命中动态参数报
+`DynamicParameter`，`RuntimeOverrideWins` 接受它并把关系暴露给调用方，而不是让作者在
+“值为什么没生效”里猜。对静态参数声明 `RuntimeOverrideWins` 是空操作而非可遮蔽（静态参数没有
+override 槽），`is_shadowable()` 因此同时要求两个条件，避免面板显示假的“可能被覆盖”警告。
+
+XML 只在非默认时写出属性（`precedence="runtime_override_wins"`），缺省解码为 `BakeOnly`，
+所以 L18 的既有文档与既有 XML pin 测试逐字节不变；属性存在但为空串或未知拼写是畸形文档，
+不是“未声明优先级”。
+
+##### 17.7.58.2 编辑器时间轴与绑定行
+
+`pkg/prism_editor_app/src/desktop_ui/material_panel.rs`：
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 动作键 | `:82-86` | `material:state:time` / `:time-up` / `:time-down` / `:add` / `:clear` |
+| 步长 | `:88` | `STATE_TIME_STEP_MS = 100`；游标上限 `STATE_TIME_MAX_MS = 3_600_000`(:91) |
+| 演示区间 | `:94` | `STATE_BINDING_ROUGHNESS_RANGE = (0.0, 1.0)`（干燥 → 积水） |
+| 面板字段 | `:115-117` | `state_graph: Option<MaterialStateGraph>`、`state_bindings: StateBindingSet`、`state_time_ms: u64` |
+| 访问器 | `:258-278` | `state_time_ms`、`state_bindings`、`set_state_graph`、`state_graph_mut` |
+| 摘要行 | `:940` | `state: t=<ms>ms wetness=… snow=… (bindings: N)`，未配置图时 `state: unconfigured (bindings: N)` |
+| 绑定行 | `:961` | `state binding {kind} -> layer {id} {parameter} [{min}, {max}]`，可遮蔽时追加 ` (runtime override may win)`；层索引失效显示 `<missing #k>` 而不是静默丢弃 |
+| 时间驱动 | `:991`/`:1009` | `step_state_time` / `set_state_time`：`sample_and_apply` 后**只把真正变化**的参数写回 workbench |
+
+关键设计：时间推进不是“覆盖一份副本”，而是经 workbench 的 `set_parameter` 写入真实编辑流——
+因此它是可撤销的、会把栈标脏、会推进 revision，预览与手改走同一条路径；采样值与当前值相同的
+参数被跳过，避免一次无变化的步进凭空造出一个 revision。`material:state:add` 把当前选中层的
+接口粗糙度绑到 wetness 并显式声明 `RuntimeOverrideWins`（因为是动态参数），面板在同一行里
+写清“发布后的 override 仍可能赢”；面板未配置状态图、未选中层、选中层已被删除三种情况都以
+状态行拒绝而不 panic。清空绑定只停止后续驱动，已写入的采样值留在栈里（回退历史由 undo 负责）。
+
+##### 17.7.58.3 测试与验证
+
+authoring `tests/state_binding.rs` 新增 6 项（`:1212` `runtime_override_wins_accepts_dynamic_roughness`、
+`:1244` `bake_only_still_rejects_dynamic_roughness`、`:1290` `runtime_override_targets_reports_only_shadowable_sorted`、
+`:1361` `precedence_round_trips_through_xml`、`:1413` `content_hash_is_sensitive_to_precedence`、
+`:1450` `unknown_precedence_value_is_a_malformed_document`），该文件共 31 项；
+`-p prism_render_material_authoring --lib --tests` **249 passed / 0 failed**（18 个二进制）。
+
+编辑器 `material_panel_tests.rs` 新增 5 项（`:1717` 摘要与绑定行文本及五个动作键、`:1759` 时间步进真的
+驱动被绑参数、`:1844` 绑定增删往返、`:1896` 缺图与缺选择时拒绝、`:1937` 层被删除后拒绝）；
+`-p prism_editor_app --lib` **121 passed / 0 failed**（面板过滤 35 项）。
+
+落地方式：这两部分代码随本轮工作树被同仓另一次大规模 foundational port 提交
+（`8b513900e6` 含 authoring 侧、`10691b605c` 含编辑器侧）一并入库，因此没有单独的 L19 commit；
+本轮只补文档与验证记录，代码以当前 HEAD 为准并已复跑上述两条测试命令确认全绿。
+
+限制：① 绑定仍以**层索引**定位，重排/删除层会让绑定指向错误的层（面板会显示 `<missing #k>`，
+但不会自动重映射），需要后续改成按层身份绑定；② 面板只有一个演示绑定（wetness → roughness），
+没有通用绑定编辑器，也没有状态关键帧编辑；③ 时间轴每一步都走一次 `set_parameter`，
+长刻度拖动会造出大量编辑历史，缺少“拖动预览、松手提交”的两段式交互；
+④ `RuntimeOverrideWins` 只在文档与面板里表达优先级，运行时覆盖路径本身尚未读取这个声明。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

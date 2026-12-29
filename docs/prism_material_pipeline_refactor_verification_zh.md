@@ -4342,3 +4342,29 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
    对每个 `Ok` 再断言 ≤64 条、往返一致、hash 稳定、`values_for` 目标唯一。
 7. 限制：动态参数不能绑定（“烘焙值 + 运行时 override”优先级语义未定）；绑定未进运行时资产与编辑器
    面板、无时间轴驱动；状态值由外部给定或按时间插值，不含物理模拟；同一参数不支持多状态混合。
+
+## 8.77 2026-12-29 L19 状态绑定作用于动态参数与编辑器时间轴
+
+| 项 | 结果 |
+| --- | --- |
+| 代码落点 | `state_binding.rs`（`StateBindingPrecedence` :143、`new_with_precedence` :251、`is_shadowable` :330、`runtime_override_targets` :490、`HASH_SCHEMA_VERSION=2` :129）；`material_panel.rs`（动作键 :82-86、步长 :88、上限 :91、演示区间 :94、字段 :115-117、摘要行 :940、绑定行 :961、`step_state_time` :991、`set_state_time` :1009） |
+| authoring 测试 | `-p prism_render_material_authoring --lib --tests` **249 passed / 0 failed**（18 个二进制；`tests/state_binding.rs` 25 → 31） |
+| editor 测试 | `-p prism_editor_app --lib` **121 passed / 0 failed**；`--lib material_panel` 过滤 **35 passed / 0 failed**（`material_panel_tests.rs` +5） |
+| 入库路径 | 代码随同仓另一次 foundational port 提交入库（`8b513900e6` authoring、`10691b605c` editor），本轮只有文档提交 |
+
+1. 优先级语义：`BakeOnly` 命中动态参数报 `DynamicParameter`；`RuntimeOverrideWins` 接受它并让
+   `runtime_override_targets()` 报告 `(layer, parameter)` 排序列表。非标量/区间有限/descriptor 范围
+   检查对两个优先级完全一致——优先级只决定“是否可能被运行时覆盖”，不决定“能否承载标量”。
+2. `is_shadowable()` 同时要求 `RuntimeOverrideWins` 与动态参数，因此对静态参数声明覆盖优先只是空操作，
+   面板不会显示假的“可能被覆盖”警告。
+3. XML 仅在非默认时写 `precedence="runtime_override_wins"`，缺省解码为 `BakeOnly`（L18 文档与 XML pin
+   逐字节不变）；属性存在但空串或未知拼写 → `MalformedDocument`。
+4. `content_hash` 版本升到 2，编码加入 precedence tag；测试断言两次不同钳制的绑定哈希不同、同构
+   push 顺序不同哈希相同。
+5. 编辑器时间推进经 workbench `set_parameter` 写入真实编辑流（可撤销、标脏、推进 revision），
+   采样值未变化的参数被跳过以免造出空 revision；`material:state:add` 绑定 wetness → 选中层
+   `interface_roughness`（`[0, 1]`，`RuntimeOverrideWins`），行内标注 `(runtime override may win)`。
+6. 面板三态拒绝：未配置状态图、未选中层、选中层已被删除，均以状态行报错不 panic；层索引失效的绑定
+   在行里显示 `<missing #k>`。
+7. 限制：绑定按层索引定位（重排会错位，无自动重映射）；无通用绑定编辑器与关键帧编辑；拖动会造出
+   大量编辑历史（无“拖动预览、松手提交”两段式）；运行时覆盖路径尚未读取 `RuntimeOverrideWins` 声明。
