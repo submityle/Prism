@@ -101,6 +101,7 @@ mod queue;
 mod queue_stage;
 mod record;
 mod recovery;
+mod reflection;
 mod render_asset;
 #[cfg(feature = "resident-page-streaming")]
 mod resident_instance;
