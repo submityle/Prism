@@ -801,7 +801,7 @@ fn growth_initializes_all_live_chunks_and_tail_recreation_preserves_clean_front(
     assert_eq!(&bytes[5 * 512..6 * 512], bytemuck::bytes_of(&sentinel));
     assert_eq!(
         &bytes[32 * 512..64 * 512],
-        bytemuck::cast_slice(world.column_chunk::<Row>(id, 1).unwrap())
+        bytemuck::cast_slice::<Row, u8>(world.column_chunk::<Row>(id, 1).unwrap())
     );
     drop(buffers);
     clean(&mut cache, &queue, &world);

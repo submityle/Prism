@@ -571,8 +571,8 @@ fn run_bound_directional_asset(parameter_blend: bool) {
                         );
                     let offset = header.optical_parameter_offset as usize * 4;
                     assert_eq!(
-                        &actual[offset..offset + expected.len() * 4],
-                        bytemuck::cast_slice(&expected)
+                        actual[offset..offset + expected.len() * 4],
+                        bytemuck::cast_slice::<u32, u8>(&expected)[..]
                     );
                     gate.release(&queue.inner);
                     assert!(runtime.wait_idle());
@@ -677,8 +677,8 @@ fn run_bound_directional_asset(parameter_blend: bool) {
                 );
             let offset = header.optical_parameter_offset as usize * 4;
             assert_eq!(
-                &words[offset..offset + expected_words.len() * 4],
-                bytemuck::cast_slice(&expected_words)
+                words[offset..offset + expected_words.len() * 4],
+                bytemuck::cast_slice::<u32, u8>(&expected_words)[..]
             );
             if step > 0 {
                 assert_ne!(
