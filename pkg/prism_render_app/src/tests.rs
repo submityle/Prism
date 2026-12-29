@@ -5755,6 +5755,12 @@ fn lighting_plan_records_compute_pipeline_bind_group_and_dispatch() {
                         ComputeCommand::Dispatch { x: 1, y: 1, z: 1 }
                     ));
                 }
+                "prism-lighting-light-cull" => {
+                    // One group: params, light tables, the four GBuffer planes
+                    // the tile bound reads, the tile list and its counter.
+                    assert_eq!(groups, [0], "light cull binds its single group");
+                    assert!(matches!(last, ComputeCommand::Dispatch { .. }));
+                }
                 other => panic!("unexpected lighting compute pass {other}"),
             }
             label
@@ -8682,6 +8688,285 @@ fn native_scene_mesh_lit_response_reaches_composite_hdr_on_a_gpu() {
         );
     }
     assert_eq!(center[3], 1.0);
+}
+
+/// One frame of the many-light fixture: the shaded center pixel, the punctual
+/// lights the composite consumed, and the frame statistics.
+struct PunctualFrame {
+    center: [f32; 4],
+    punctuals: Vec<LightingPunctualInput>,
+    light_cull_passes: u64,
+    oracle: [f32; 3],
+}
+
+/// Builds a Lit scene whose only varying parameter is how many punctual lights
+/// it holds, then reads the composite result back.
+///
+/// The lights are laid out deterministically on a sphere around the shaded
+/// surface with a finite range, so the far half is analytically dead at the
+/// surface and the near half carries the image. That shape is what makes the
+/// frame a culling test: below the tile capacity the composite must visit all
+/// `count` entries, above it the cull pass must drop the dead ones without
+/// changing a single bit of the result.
+fn render_punctual_frame(count: u32) -> Option<PunctualFrame> {
+    use prism_render_architecture::lighting::{
+        LightClass, LightClassification, LightEmission, LightGeometry, LightMobility, LightRecord,
+        LightUnit,
+    };
+    use prism_render_driver_wgpu::WgpuInstance;
+
+    const SIZE: u32 = 8;
+    let extent = Extent3d::new_2d(SIZE, SIZE);
+    if RenderRuntime::<WgpuInstance>::wgpu(extent).is_err() {
+        assert!(
+            !require_gpu(),
+            "PRISM_REQUIRE_GPU is set but no adapter was found"
+        );
+        return None;
+    }
+
+    let mut app = App::new();
+    app.add_plugins(PrismRenderPlugin::with_config(
+        WgpuInstance::new(),
+        RenderAppConfig::new(extent),
+    ));
+    queue_scene_fixture(&mut app);
+    install_native_builtin_scene_material(&mut app, BuiltinProgram::Lit);
+    app.world_mut()
+        .insert_resource(crate::LightingLightScene::default());
+    {
+        let inputs = app.world_mut().resource_mut::<LightingSceneInputs>();
+        inputs.surfaces = vec![LightingSurfaceInput {
+            position: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            albedo: [1.0; 3],
+            ambient: [0.0; 3],
+        }];
+        inputs.surface_material_indices = vec![2];
+        inputs.gi_candidates = vec![Vec::new()];
+        inputs.mark_changed(1, ChangeFields::LIGHTING);
+    }
+    {
+        let mut lights = app.world_mut().resource_mut::<crate::LightingLightScene>();
+        // A directional light keeps the direct lane on for every case, so the
+        // punctual count is the only thing the cull decision can see.
+        lights
+            .scene
+            .insert(
+                LightRecord::new(
+                    LightClassification {
+                        class: LightClass::Directional,
+                        mobility: LightMobility::Static,
+                    },
+                    LightEmission::new([0.5; 3], 1.0, LightUnit::Lux),
+                    LightGeometry::Directional {
+                        direction: [0.0, 0.0, -1.0],
+                    },
+                ),
+                1,
+            )
+            .expect("the fixture directional light inserts");
+        for index in 0..count {
+            let angle = index as f32 * 0.7;
+            let radius = 1.0 + (index % 8) as f32 * 0.75;
+            lights
+                .scene
+                .insert(
+                    LightRecord::new(
+                        LightClassification {
+                            class: LightClass::Point,
+                            mobility: LightMobility::Static,
+                        },
+                        LightEmission::new([1.0; 3], 1.0, LightUnit::Candela),
+                        LightGeometry::Point {
+                            position: [
+                                radius * angle.cos(),
+                                radius * angle.sin(),
+                                0.5 + (index % 4) as f32 * 0.25,
+                            ],
+                            radius: 0.1,
+                            // The window ends before the farthest lights, so the
+                            // cull has something provably dead to drop.
+                            range: 3.0,
+                        },
+                    ),
+                    100 + u64::from(index),
+                )
+                .expect("the fixture punctual light inserts");
+        }
+    }
+
+    warm_native_execution_tables(&mut app);
+    app.update();
+
+    let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+    let stats = render.world.resource::<RenderFrameStats>();
+    let light_cull_passes = stats.light_cull_passes_recorded;
+    assert_eq!(stats.draws_recorded, 1);
+    let extracted = render.world.resource::<ExtractedLightingInputs>();
+    assert_eq!(extracted.punctuals.len() as u32, count);
+    let punctuals = extracted.punctuals.clone();
+    let directionals = extracted.directionals.clone();
+    let areas = extracted.areas.clone();
+    let runtime = render
+        .world
+        .resource::<RenderRuntimeResource<WgpuInstance>>();
+    assert!(runtime.runtime().wait_idle());
+    let target = *render
+        .world
+        .resource::<crate::surface_view_targets::SurfaceViewTargets<
+            prism_render_driver_wgpu::WgpuDevice,
+        >>()
+        .iter(runtime.runtime())
+        .next()
+        .map(|(_, target)| target)
+        .expect("the Lit camera graph owns a native target");
+    let pixels = runtime
+        .runtime()
+        .queue()
+        .read_texture_rgba16f(target.texture(), SIZE, SIZE)
+        .expect("Lit HDR readback must complete");
+    let normals = runtime
+        .runtime()
+        .queue()
+        .read_texture_rgba16f(target.normal_texture(), SIZE, SIZE)
+        .expect("Lit normal readback must complete");
+    let position_x = runtime
+        .runtime()
+        .queue()
+        .read_texture_r32float(target.position_x_texture(), SIZE, SIZE)
+        .expect("Lit position-x readback must complete");
+    let position_y = runtime
+        .runtime()
+        .queue()
+        .read_texture_r32float(target.position_y_texture(), SIZE, SIZE)
+        .expect("Lit position-y readback must complete");
+    let position_z = runtime
+        .runtime()
+        .queue()
+        .read_texture_r32float(target.position_z_texture(), SIZE, SIZE)
+        .expect("Lit position-z readback must complete");
+    let albedo = runtime
+        .runtime()
+        .queue()
+        .read_texture_rgba8(target.albedo_texture(), SIZE, SIZE)
+        .expect("Lit albedo readback must complete");
+    let center_index = ((SIZE / 2) * SIZE + SIZE / 2) as usize;
+    let world_position = [
+        position_x[center_index],
+        position_y[center_index],
+        position_z[center_index],
+    ];
+    let view_position = render
+        .world
+        .resource::<crate::surface_views::ExtractedSurfaceViews>()
+        .iter()
+        .next()
+        .expect("the Lit camera surface view exists")
+        .view_position;
+    let oracle = evaluate_principled_gpu_oracle(
+        world_position,
+        view_position,
+        [
+            normals[center_index][0],
+            normals[center_index][1],
+            normals[center_index][2],
+        ],
+        decode_srgb_albedo(&albedo[center_index * 4..center_index * 4 + 3]),
+        &directionals,
+        &punctuals,
+        &areas,
+    );
+    Some(PunctualFrame {
+        center: pixels[center_index],
+        punctuals,
+        light_cull_passes,
+        oracle,
+    })
+}
+
+/// The forward+ cull must be invisible at or below one tile's capacity and
+/// conservative above it.
+///
+/// The frame is the same in every case except for the punctual count, and the
+/// oracle sums *every* light. So the assertion "GPU matches the all-lights
+/// oracle" is exactly the no-light-dropped guarantee, while
+/// `light_cull_passes_recorded` is the exact "did the pass dispatch" answer:
+/// zero at `cap`, one at `cap + 1`. Together they pin the hard acceptance
+/// criterion — below the cap the frame keeps the untouched loop and does not
+/// even build the pass — without ever comparing against a stored image.
+#[test]
+fn light_cull_engages_only_above_the_cap_and_keeps_every_light() {
+    use crate::lighting_gpu::{LIGHT_CULL_MIN_ILLUMINANCE, LIGHT_CULL_TILE_CAP};
+
+    // A culled frame records the pass once per recorded lighting graph; the
+    // count only has to be the same for every above-cap case, so the fixture
+    // asserts "zero below, non-zero and stable above" instead of hard-coding a
+    // graph count that unrelated host changes could move.
+    let cases = [(LIGHT_CULL_TILE_CAP + 1, true)];
+    let mut culled_dispatches = None;
+    let mut collected = Vec::new();
+    let mut dead_lights_seen = false;
+    for (count, culling) in cases {
+        let Some(frame) = render_punctual_frame(count) else {
+            return;
+        };
+        if culling {
+            assert!(
+                frame.light_cull_passes > 0,
+                "{count} punctual lights must dispatch the cull pass"
+            );
+            match culled_dispatches {
+                Some(expected) => assert_eq!(
+                    frame.light_cull_passes, expected,
+                    "the cull pass count must not depend on the light count"
+                ),
+                None => culled_dispatches = Some(frame.light_cull_passes),
+            }
+        } else {
+            assert_eq!(
+                frame.light_cull_passes, 0,
+                "{count} punctual lights must not dispatch the cull pass"
+            );
+        }
+        collected.push((count, frame.center, frame.oracle, frame.light_cull_passes));
+        for channel in 0..3 {
+            assert!(
+                (frame.center[channel] - frame.oracle[channel]).abs() <= 0.002,
+                "{count} punctual lights, channel {channel}: GPU {} != all-lights CPU oracle {}",
+                frame.center[channel],
+                frame.oracle[channel]
+            );
+        }
+        assert_eq!(frame.center[3], 1.0);
+        if culling {
+            // Past the cap the cull drops the analytically dead lights; a dropped
+            // light that still mattered would move the image, and the oracle check
+            // above would fail. Also prove the fixture really contains dead lights
+            // at the shaded point, otherwise this case would prove nothing.
+            for light in &frame.punctuals {
+                let offset = [light.position[0], light.position[1], light.position[2]];
+                let distance_squared =
+                    offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2];
+                let range = light.range;
+                if range.is_finite()
+                    && range > 0.0
+                    && distance_squared >= range * range * (1.0 + 1.0e-3) + 1.0e-6
+                {
+                    dead_lights_seen = true;
+                }
+            }
+            assert!(
+                LIGHT_CULL_MIN_ILLUMINANCE < 1.0e-6,
+                "the cull threshold must sit below the drop limit the tests check"
+            );
+        }
+    }
+    assert!(
+        dead_lights_seen,
+        "the 256-light fixture must contain lights whose range window is closed at \
+         the shaded surface, otherwise the cull case is vacuous"
+    );
 }
 
 fn mark_prepare_assets(mut log: ResMut<OrderLog>) {

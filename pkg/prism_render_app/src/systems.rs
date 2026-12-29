@@ -1637,6 +1637,7 @@ pub(crate) fn execute_frame<I>(
             stats.draws_recorded += draws;
             stats.lighting_gpu_passes_recorded += u64::from(stages.lighting_dispatches);
             stats.trace_gpu_dispatches_recorded += u64::from(stages.trace_dispatches);
+            stats.light_cull_passes_recorded += u64::from(stages.light_cull_passes);
             stats.ember_compute_passes_recorded += u64::from(stages.ember_compute_passes);
         }
         Err(_) => {
@@ -1822,6 +1823,10 @@ mod lighting_receiver_view_tests;
 #[cfg(test)]
 #[path = "../text/unit/systems_texture_output_views.rs"]
 mod texture_output_views_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/light_cull.rs"]
+mod light_cull_tests;
 
 #[cfg(test)]
 mod tests {
