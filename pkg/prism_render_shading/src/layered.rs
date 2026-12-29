@@ -42,6 +42,17 @@
 //! Fresnel reflectance of the inner surface: they ignore the film, which
 //! reshapes only the exterior transport and, being lossless, keeps every
 //! channel bounded.
+//!
+//! A rough interface may additionally carry a compile-time GGX anisotropy
+//! (`InterfaceAnisotropy`) that elongates the sampled interface normals and the
+//! continuous reflection lobe along a rotated tangent axis. **Deliberate
+//! approximation:** only those two terms are anisotropic. The per-branch energy
+//! split (`interface_branch_weight`), the lobe table, the internal return factor
+//! and the multiple-scattering gain stay isotropic and are evaluated with the
+//! equivalent isotropic roughness `(alpha_t * alpha_b)^(1/4)`, so anisotropy
+//! redistributes the highlight shape without changing the per-branch energy
+//! split. Making those integrals anisotropic would need new shader primitives
+//! and would exceed the 64 KiB generated-source budget.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::cell::RefCell;
@@ -50,10 +61,10 @@ use prism_render_material::{
     directional_transport::{DirectionalTransportPlan, TransportOp},
     rough_transport::{
         fresnel_dielectric, ggx_lobe_normal, ggx_ndf, perturb_normal as perturb_interface_normal,
-        smith_g2,
+        smith_g2, tangent_frame, InterfaceAnisotropyGgx,
     },
-    exterior_facing_interfaces, film_reflectance, film_transmittance, ClosureSchemaId,
-    OpticalNodeId, OpticalOp, OpticalProgram, ThinFilm, EXTERIOR_IOR_TOLERANCE,
+    exterior_facing_interfaces, film_reflectance, film_transmittance, InterfaceAnisotropy,
+    ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram, ThinFilm, EXTERIOR_IOR_TOLERANCE,
 };
 
 use crate::{
@@ -223,6 +234,12 @@ enum Op {
         /// Authored geometric normal variance in `[0, 1]`; widens the GGX
         /// width of this interface exactly like specular anti-aliasing.
         normal_variance: f32,
+        /// Compile-time GGX anisotropy of this interface. The isotropic
+        /// default leaves every lobe bit-identical to the pre-anisotropy
+        /// evaluator; a non-zero anisotropy elongates the sampled interface
+        /// normals and the continuous reflection lobe along the rotated
+        /// tangent axis.
+        anisotropy: InterfaceAnisotropy,
         absorption: [f32; 3],
         thickness: f32,
         interface_slot: usize,
@@ -540,6 +557,7 @@ impl CompiledLayeredResponse {
                         eta,
                         roughness: program.interface_roughness(interface),
                         normal_variance: program.interface_normal_variance(interface),
+                        anisotropy: program.interface_anisotropy_or_isotropic(interface),
                         absorption: *absorption,
                         thickness: *thickness,
                         interface_slot: input_slot(interface)?,
@@ -891,6 +909,7 @@ impl CompiledLayeredResponse {
                 top,
                 eta,
                 roughness,
+                anisotropy,
                 absorption,
                 thickness,
                 film,
@@ -908,7 +927,12 @@ impl CompiledLayeredResponse {
                 if roughness > 0.0 {
                     perturb_interface_normal(
                         macro_normal,
-                        ggx_lobe_normal(roughness, scope.branch, scope.branch_count),
+                        interface_lobe_normal(
+                            roughness,
+                            anisotropy,
+                            scope.branch,
+                            scope.branch_count,
+                        ),
                     )
                 } else {
                     macro_normal
@@ -931,7 +955,7 @@ impl CompiledLayeredResponse {
                 interface_normal,
                 &mapped,
                 eta,
-                roughness,
+                branch_weight_roughness(roughness, anisotropy),
                 absorption,
                 thickness,
                 true,
@@ -1121,6 +1145,7 @@ impl CompiledLayeredResponse {
                     top,
                     eta,
                     roughness,
+                    anisotropy,
                     absorption,
                     thickness,
                     film,
@@ -1135,7 +1160,12 @@ impl CompiledLayeredResponse {
                     if roughness > 0.0 {
                         perturb_interface_normal(
                             macro_normal,
-                            ggx_lobe_normal(roughness, scope.branch, scope.branch_count),
+                            interface_lobe_normal(
+                                roughness,
+                                anisotropy,
+                                scope.branch,
+                                scope.branch_count,
+                            ),
                         )
                     } else {
                         macro_normal
@@ -1158,7 +1188,7 @@ impl CompiledLayeredResponse {
                     interface_normal,
                     &mapped,
                     eta,
-                    roughness,
+                    branch_weight_roughness(roughness, anisotropy),
                     absorption,
                     thickness,
                     false,
@@ -1251,6 +1281,7 @@ impl CompiledLayeredResponse {
                     let Op::Layer {
                         eta,
                         roughness,
+                        anisotropy,
                         film,
                         incident_ior,
                         ..
@@ -1323,12 +1354,13 @@ impl CompiledLayeredResponse {
                                 && dot(scope.light, workspace.geometry_normal) > 0.0
                                 && dot(scope.view, workspace.geometry_normal) > 0.0
                             {
-                                let response = interface_reflection_beam(
+                                let response = interface_reflection_beam_anisotropic(
                                     normal,
                                     scope.view,
                                     scope.light,
                                     eta,
                                     roughness,
+                                    anisotropy,
                                     incident_ior,
                                     film,
                                 );
@@ -2011,6 +2043,41 @@ fn interface_reflection_response(
     interface_reflection_beam(normal, view, light, eta, roughness, 1.0, None)[0]
 }
 
+/// Tangent-space interface lobe normal for a branch index.
+///
+/// The isotropic case delegates to [`ggx_lobe_normal`], which keeps every
+/// pre-anisotropy interface bit-identical; an anisotropic interface samples the
+/// same deterministic lobe coordinates through the elongated GGX slope
+/// distribution and rotates them by the authored tangent-frame rotation.
+fn interface_lobe_normal(
+    roughness: f32,
+    anisotropy: InterfaceAnisotropy,
+    index: usize,
+    count: usize,
+) -> [f32; 3] {
+    if anisotropy.is_isotropic() {
+        return ggx_lobe_normal(roughness, index, count);
+    }
+    InterfaceAnisotropyGgx::new(roughness, anisotropy.anisotropy, anisotropy.rotation)
+        .lobe_normal(index, count)
+}
+
+/// Roughness handed to the shared, deliberately isotropic energy integrals.
+///
+/// The per-branch split, the internal return factor and the
+/// multiple-scattering gain stay isotropic: an anisotropic interface is
+/// evaluated with its equivalent isotropic roughness (the geometric-mean GGX
+/// alpha), so anisotropy redistributes the highlight shape without changing the
+/// per-branch energy split. Making those integrals anisotropic would need new
+/// shader primitives and would exceed the 64 KiB generated-source budget.
+fn branch_weight_roughness(roughness: f32, anisotropy: InterfaceAnisotropy) -> f32 {
+    if anisotropy.is_isotropic() {
+        return roughness;
+    }
+    InterfaceAnisotropyGgx::new(roughness, anisotropy.anisotropy, anisotropy.rotation)
+        .equivalent_isotropic_roughness()
+}
+
 /// Unpolarized continuous reflection lobe response, per channel because a film
 /// makes the Fresnel term chromatic.
 fn interface_reflection_beam(
@@ -2019,6 +2086,33 @@ fn interface_reflection_beam(
     light: [f32; 3],
     eta: f32,
     roughness: f32,
+    incident_ior: f32,
+    film: Option<ThinFilm>,
+) -> [f32; 3] {
+    interface_reflection_beam_anisotropic(
+        normal,
+        view,
+        light,
+        eta,
+        roughness,
+        InterfaceAnisotropy::ISOTROPIC,
+        incident_ior,
+        film,
+    )
+}
+
+/// Continuous reflection lobe response of an interface with anisotropy.
+///
+/// The isotropic case is delegated to the exact scalar GGX/Smith terms; an
+/// anisotropic interface evaluates the anisotropic NDF and the
+/// height-correlated anisotropic Smith term in the same tangent frame.
+fn interface_reflection_beam_anisotropic(
+    normal: [f32; 3],
+    view: [f32; 3],
+    light: [f32; 3],
+    eta: f32,
+    roughness: f32,
+    anisotropy: InterfaceAnisotropy,
     incident_ior: f32,
     film: Option<ThinFilm>,
 ) -> [f32; 3] {
@@ -2036,10 +2130,31 @@ fn interface_reflection_beam(
     if n_dot_h <= 0.0 || v_dot_h <= 0.0 {
         return [0.0; 3];
     }
-    let distribution = ggx_ndf(n_dot_h, roughness);
     let ci = cos_light.min(1.0).max(1.0e-6);
     let co = cos_view.min(1.0).max(1.0e-6);
-    let geometry = smith_g2(ci, co, roughness);
+    // Isotropic interfaces keep the exact scalar terms they had; an
+    // anisotropic interface replaces them with the anisotropic NDF and the
+    // height-correlated Smith term of the same tangent frame, so the lobe is
+    // elongated along the rotated anisotropy axis while staying reciprocal in
+    // the macro normal.
+    let (distribution, geometry) = if anisotropy.is_isotropic() {
+        (ggx_ndf(n_dot_h, roughness), smith_g2(ci, co, roughness))
+    } else {
+        let ggx = InterfaceAnisotropyGgx::new(
+            roughness,
+            anisotropy.anisotropy,
+            anisotropy.rotation,
+        );
+        let (tangent, bitangent, unit_normal) = tangent_frame(normal);
+        let local = |direction: [f32; 3]| {
+            [
+                dot(direction, tangent),
+                dot(direction, bitangent),
+                dot(direction, unit_normal),
+            ]
+        };
+        (ggx.ndf(local(half)), ggx.smith_g2(local(view), local(light)))
+    };
     let mut response = [0.0f32; 3];
     match film {
         Some(film) => {

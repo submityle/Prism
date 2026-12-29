@@ -15,6 +15,28 @@
 //! deliberately not invoked per pixel on the GPU path. Its `single_*` fields
 //! expose the one-crossing baseline while `reflectance`/`transmittance` sum the
 //! capped higher-order interlayer bounces.
+//!
+//! # Anisotropic interfaces
+//!
+//! An interface may carry an [`InterfaceAnisotropyGgx`]: the GGX lobe is
+//! elongated by splitting the isotropic alpha into
+//! `(alpha_t, alpha_b) = anisotropy_to_alpha(roughness, anisotropy)` (the
+//! OpenPBR remap, duplicated here because the material crate cannot depend on
+//! the shading crate) and by rotating the tangent frame by `rotation` radians
+//! around the interface normal. The lobe-normal sampler, the NDF and the Smith
+//! masking term all use that anisotropic pair, so the highlight is redistributed
+//! along the anisotropy axis.
+//!
+//! **Deliberate approximation:** only the interface reflection lobe is
+//! anisotropic. The shared per-branch energy split — the branch weights
+//! ([`crate`-local `interface_branch_weight`] in `prism_render_shading`), the
+//! lobe table, `internal_return_factor` and the multiple-scattering
+//! gain/albedo chain — stays isotropic and is evaluated with the equivalent
+//! isotropic roughness ([`InterfaceAnisotropyGgx::equivalent_isotropic_roughness`]).
+//! Making those integrals anisotropic would need new shader primitives and
+//! would exceed the 64 KiB generated-source budget. Anisotropy therefore
+//! redistributes the highlight shape without changing the per-branch energy
+//! split.
 
 use alloc::{vec, vec::Vec};
 
@@ -258,6 +280,203 @@ pub fn ggx_lobe_normal(roughness: f32, index: usize, count: usize) -> [f32; 3] {
         sin_theta * sampling.sin_phi,
         cos_theta,
     ]
+}
+
+/// Minimum GGX alpha used by the OpenPBR anisotropy remap.
+///
+/// Identical to `prism_render_shading::gi::anisotropy::ndf::MIN_ALPHA`; the
+/// material crate cannot depend on the shading crate, so the value is
+/// duplicated and the two formulas are pinned against the same input table by
+/// a test in the shading crate.
+pub const ANISOTROPY_MIN_ALPHA: f32 = 1.0e-3;
+
+/// Minimum `alpha_b / alpha_t` aspect ratio of the anisotropy remap.
+pub const ANISOTROPY_MIN_ASPECT: f32 = 1.0e-4;
+
+/// Isotropic GGX alpha for a perceptual roughness, matching the OpenPBR remap.
+pub fn roughness_to_alpha(roughness: f32) -> f32 {
+    let r = roughness.clamp(0.0, 1.0);
+    (r * r).max(ANISOTROPY_MIN_ALPHA)
+}
+
+/// `alpha_b / alpha_t` aspect ratio for an anisotropy in `0..=1`.
+pub fn anisotropy_aspect(anisotropy: f32) -> f32 {
+    let a = anisotropy.clamp(0.0, 1.0);
+    (1.0 - 0.9 * a).max(ANISOTROPY_MIN_ASPECT).sqrt()
+}
+
+/// Split one GGX alpha into the tangent (along) and bitangent (across) alphas.
+///
+/// This is the OpenPBR `anisotropy -> (alpha_t, alpha_b)` remap from
+/// `prism_render_shading::gi::anisotropy::remap::anisotropy_to_alpha`,
+/// re-implemented here with the identical formula.
+pub fn anisotropy_to_alpha(roughness: f32, anisotropy: f32) -> (f32, f32) {
+    let alpha = roughness_to_alpha(roughness);
+    let aspect = anisotropy_aspect(anisotropy);
+    (
+        (alpha / aspect).max(ANISOTROPY_MIN_ALPHA),
+        (alpha * aspect).max(ANISOTROPY_MIN_ALPHA),
+    )
+}
+
+/// Anisotropic GGX parameters of one interface lobe.
+///
+/// `alpha_t` runs along the anisotropy axis (the tangent frame rotated by
+/// `rotation` radians around the interface normal) and `alpha_b` across it.
+/// An `anisotropy` of zero keeps `alpha_t == alpha_b` and every method
+/// transparently delegates to the isotropic [`ggx_ndf`]/[`smith_g2`]/
+/// [`ggx_lobe_normal`] routines so isotropic interfaces stay bit-identical.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterfaceAnisotropyGgx {
+    /// Perceptual GGX roughness, clamped into `0..=1`.
+    pub roughness: f32,
+    /// Anisotropy in `0..=1`, clamped.
+    pub anisotropy: f32,
+    /// Rotation of the anisotropy axis around the interface normal, radians.
+    pub rotation: f32,
+    /// GGX alpha along the anisotropy axis.
+    pub alpha_t: f32,
+    /// GGX alpha across the anisotropy axis.
+    pub alpha_b: f32,
+}
+
+impl InterfaceAnisotropyGgx {
+    /// Build the lobe parameters, clamping anisotropy/roughness into `0..=1`.
+    pub fn new(roughness: f32, anisotropy: f32, rotation: f32) -> Self {
+        let roughness = if roughness.is_finite() {
+            roughness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let anisotropy = if anisotropy.is_finite() {
+            anisotropy.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rotation = if rotation.is_finite() { rotation } else { 0.0 };
+        let (alpha_t, alpha_b) = anisotropy_to_alpha(roughness, anisotropy);
+        Self {
+            roughness,
+            anisotropy,
+            rotation,
+            alpha_t,
+            alpha_b,
+        }
+    }
+
+    /// `true` when the lobe is indistinguishable from isotropic GGX.
+    pub fn is_isotropic(&self) -> bool {
+        self.anisotropy == 0.0
+    }
+
+    /// Equivalent isotropic roughness for the shared, non-anisotropic
+    /// integrals (branch weights, lobe table, multiple scattering).
+    ///
+    /// `sqrt(alpha_t * alpha_b)` is the geometric-mean alpha, so this is the
+    /// perceptual roughness whose isotropic lobe carries the same mean slope.
+    pub fn equivalent_isotropic_roughness(&self) -> f32 {
+        (self.alpha_t * self.alpha_b).sqrt().sqrt()
+    }
+
+    /// Rotate a tangent-space direction into the anisotropy axes
+    /// `(along, across, normal)`.
+    fn to_axes(&self, local: [f32; 3]) -> [f32; 3] {
+        if self.rotation == 0.0 {
+            return local;
+        }
+        let (sin_r, cos_r) = self.rotation.sin_cos();
+        [
+            local[0] * cos_r + local[1] * sin_r,
+            -local[0] * sin_r + local[1] * cos_r,
+            local[2],
+        ]
+    }
+
+    /// Anisotropic GGX normal distribution for a tangent-space half vector.
+    pub fn ndf(&self, local_h: [f32; 3]) -> f32 {
+        if self.is_isotropic() {
+            return ggx_ndf(local_h[2], self.roughness);
+        }
+        if !(local_h[2].is_finite() && local_h[0].is_finite() && local_h[1].is_finite())
+            || local_h[2] <= 0.0
+        {
+            return 0.0;
+        }
+        let h = self.to_axes(local_h);
+        let n = local_h[2].min(1.0);
+        let at = self.alpha_t.max(1.0e-4);
+        let ab = self.alpha_b.max(1.0e-4);
+        let along = h[0] / at;
+        let across = h[1] / ab;
+        let denominator = along * along + across * across + n * n;
+        let scale = PI * at * ab * denominator * denominator;
+        if scale <= 1.0e-8 || !scale.is_finite() {
+            return 0.0;
+        }
+        (1.0 / scale).max(0.0)
+    }
+
+    /// Height-correlated Smith `G2` for tangent-space view/light directions.
+    pub fn smith_g2(&self, local_v: [f32; 3], local_l: [f32; 3]) -> f32 {
+        if self.is_isotropic() {
+            return smith_g2(local_v[2], local_l[2], self.roughness);
+        }
+        if local_v[2] <= 0.0 || local_l[2] <= 0.0 {
+            return 0.0;
+        }
+        let v = self.to_axes(local_v);
+        let l = self.to_axes(local_l);
+        // Sum the Smith lambdas before the reciprocal so the height-correlated
+        // `G2` is bit-exactly symmetric in its two directions.
+        let lambdas = self.lambda(v) + self.lambda(l);
+        1.0 / (1.0 + lambdas)
+    }
+
+    /// Smith lambda of one direction in the anisotropy axes.
+    fn lambda(&self, axis: [f32; 3]) -> f32 {
+        let n = axis[2];
+        if n <= 1.0e-6 || !n.is_finite() {
+            return 1.0e6;
+        }
+        let at = self.alpha_t.max(1.0e-4);
+        let ab = self.alpha_b.max(1.0e-4);
+        let along = at * axis[0];
+        let across = ab * axis[1];
+        let tangent = (along * along + across * across) / (n * n);
+        0.5 * ((1.0 + tangent).max(0.0).sqrt() - 1.0)
+    }
+
+    /// Tangent-space anisotropic lobe normal for a branch index.
+    ///
+    /// Uses the same deterministic lobe coordinates as [`ggx_lobe_normal`]
+    /// (`u1` for the polar angle, the bit-reversed azimuth for `u2`) mapped
+    /// through the anisotropic GGX slope distribution, then rotated by
+    /// `rotation`. With `anisotropy == 0` this delegates to
+    /// [`ggx_lobe_normal`], which is bit-exact for every index.
+    pub fn lobe_normal(&self, index: usize, count: usize) -> [f32; 3] {
+        if self.is_isotropic() || self.alpha_t == self.alpha_b {
+            return ggx_lobe_normal(self.roughness, index, count);
+        }
+        if count <= 1 || self.roughness <= ROUGHNESS_EPSILON {
+            return [0.0, 0.0, 1.0];
+        }
+        let sampling = ggx_lobe_sampling(index, count);
+        let tan_theta = (sampling.u1 / (1.0 - sampling.u1)).max(0.0).sqrt();
+        let along = self.alpha_t.max(1.0e-4) * tan_theta * sampling.cos_phi;
+        let across = self.alpha_b.max(1.0e-4) * tan_theta * sampling.sin_phi;
+        let inverse = 1.0 / (1.0 + along * along + across * across).sqrt();
+        if !inverse.is_finite() || inverse <= 0.0 {
+            return [0.0, 0.0, 1.0];
+        }
+        let x = along * inverse;
+        let y = across * inverse;
+        let z = inverse;
+        if self.rotation == 0.0 {
+            return [x, y, z];
+        }
+        let (sin_r, cos_r) = self.rotation.sin_cos();
+        [x * cos_r - y * sin_r, x * sin_r + y * cos_r, z]
+    }
 }
 
 /// Branch selected by an interface scattering sample.
@@ -1132,5 +1351,151 @@ mod tests {
         assert!(result.scattering_orders >= 2);
         let energy = result.reflectance[0] + result.transmittance[0] + result.residual[0];
         assert!(energy <= 1.0 + 2.0e-3, "energy={energy}");
+    }
+
+    #[test]
+    fn anisotropy_remap_matches_openpbr_table() {
+        // Pinned against `prism_render_shading::gi::anisotropy::remap`; the
+        // shading crate re-checks both formulas against this same table.
+        let cases = [
+            (0.0_f32, 0.0_f32),
+            (0.0, 1.0),
+            (0.05, 0.0),
+            (0.05, 0.9),
+            (0.1, 0.3),
+            (0.5, 0.0),
+            (0.5, 0.5),
+            (1.0, 1.0),
+        ];
+        for (roughness, anisotropy) in cases {
+            let alpha = (roughness.clamp(0.0, 1.0).powi(2)).max(1.0e-3);
+            let aspect = (1.0 - 0.9 * anisotropy.clamp(0.0, 1.0))
+                .max(1.0e-4)
+                .sqrt();
+            let expected = ((alpha / aspect).max(1.0e-3), (alpha * aspect).max(1.0e-3));
+            let actual = anisotropy_to_alpha(roughness, anisotropy);
+            assert_eq!(
+                (actual.0.to_bits(), actual.1.to_bits()),
+                (expected.0.to_bits(), expected.1.to_bits()),
+                "roughness={roughness} anisotropy={anisotropy}"
+            );
+            assert!(actual.0 >= actual.1, "alpha_t must be the long axis");
+        }
+        assert_eq!(roughness_to_alpha(0.0), 1.0e-3);
+        assert_eq!(anisotropy_aspect(0.0), 1.0);
+    }
+
+    #[test]
+    fn isotropic_anisotropic_lobe_normals_are_bit_identical() {
+        for roughness in [0.0_f32, 1.0e-8, 0.05, 0.1, 0.35, 0.6, 0.9, 1.0] {
+            let ggx = InterfaceAnisotropyGgx::new(roughness, 0.0, 0.0);
+            assert!(ggx.is_isotropic());
+            for count in [1_usize, 2, 4, 8] {
+                for index in 0..count {
+                    let expected = ggx_lobe_normal(roughness, index, count);
+                    let actual = ggx.lobe_normal(index, count);
+                    assert_eq!(
+                        (actual[0].to_bits(), actual[1].to_bits(), actual[2].to_bits()),
+                        (expected[0].to_bits(), expected[1].to_bits(), expected[2].to_bits()),
+                        "roughness={roughness} count={count} index={index}"
+                    );
+                }
+            }
+            // The isotropic NDF/Smith twins are delegated too.
+            let half = [0.0, 0.0, 1.0];
+            assert_eq!(
+                ggx.ndf(half).to_bits(),
+                ggx_ndf(1.0, roughness).to_bits()
+            );
+            assert_eq!(
+                ggx.smith_g2(half, half).to_bits(),
+                smith_g2(1.0, 1.0, roughness).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn anisotropic_lobes_elongate_along_the_anisotropy_axis() {
+        let ggx = InterfaceAnisotropyGgx::new(0.4, 0.9, 0.0);
+        let mut along = 0.0_f32;
+        let mut across = 0.0_f32;
+        for index in 0..ROUGH_LOBE_COUNT {
+            let normal = ggx.lobe_normal(index, ROUGH_LOBE_COUNT);
+            assert!((normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2] - 1.0).abs() < 1.0e-5);
+            assert!(normal[2] > 0.0);
+            along += normal[0] * normal[0];
+            across += normal[1] * normal[1];
+        }
+        assert!(
+            along > across * 1.2,
+            "expected elongation along x: along={along} across={across}"
+        );
+        // Rotating the frame by half a turn swaps the axes.
+        let rotated = InterfaceAnisotropyGgx::new(0.4, 0.9, core::f32::consts::FRAC_PI_2);
+        let mut r_along = 0.0_f32;
+        let mut r_across = 0.0_f32;
+        for index in 0..ROUGH_LOBE_COUNT {
+            let normal = rotated.lobe_normal(index, ROUGH_LOBE_COUNT);
+            r_along += normal[0] * normal[0];
+            r_across += normal[1] * normal[1];
+        }
+        assert!(
+            r_across > r_along * 1.2,
+            "expected swapped elongation: along={r_along} across={r_across}"
+        );
+    }
+
+    #[test]
+    fn anisotropic_ndf_and_smith_are_bounded_and_reciprocal() {
+        let ggx = InterfaceAnisotropyGgx::new(0.35, 0.7, 0.4);
+        let cos_i = core::f32::consts::FRAC_1_SQRT_2;
+        let sin_i = core::f32::consts::FRAC_1_SQRT_2;
+        let view = [sin_i, 0.0, cos_i];
+        let light = [0.0, sin_i, cos_i];
+        let half = {
+            let raw = [
+                view[0] + light[0],
+                view[1] + light[1],
+                view[2] + light[2],
+            ];
+            let length = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+            [raw[0] / length, raw[1] / length, raw[2] / length]
+        };
+        let ndf = ggx.ndf(half);
+        assert!(ndf.is_finite() && ndf > 0.0);
+        let g2 = ggx.smith_g2(view, light);
+        assert!(g2.is_finite() && g2 > 0.0 && g2 <= 1.0, "G2={g2}");
+        assert_eq!(
+            g2.to_bits(),
+            ggx.smith_g2(light, view).to_bits(),
+            "height-correlated G2 must be symmetric"
+        );
+        // Energy of the single-scattering lobe stays bounded.
+        let value = ndf * g2 / (4.0 * view[2] * light[2]);
+        assert!(value.is_finite() && value >= 0.0);
+        // Degenerate directions clamp instead of producing NaN/infinity.
+        assert_eq!(ggx.ndf([0.0, 0.0, -1.0]), 0.0);
+        assert_eq!(ggx.smith_g2([0.0, 0.0, -1.0], view), 0.0);
+        assert_eq!(
+            InterfaceAnisotropyGgx::new(f32::NAN, f32::NAN, f32::NAN),
+            InterfaceAnisotropyGgx::new(0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn equivalent_isotropic_roughness_matches_geometric_mean_alpha() {
+        for roughness in [0.1_f32, 0.35, 0.6, 1.0] {
+            for anisotropy in [0.0_f32, 0.3, 0.9, 1.0] {
+                let ggx = InterfaceAnisotropyGgx::new(roughness, anisotropy, 0.0);
+                let equivalent = ggx.equivalent_isotropic_roughness();
+                if anisotropy == 0.0 {
+                    assert!((equivalent - roughness).abs() < 1.0e-6);
+                } else {
+                    assert!(equivalent >= roughness);
+                    let alpha2 = ggx.alpha_t * ggx.alpha_b;
+                    assert!((equivalent * equivalent - alpha2.sqrt()).abs() < 1.0e-6);
+                }
+            }
+        }
     }
 }

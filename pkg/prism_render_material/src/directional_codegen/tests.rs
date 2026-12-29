@@ -511,14 +511,20 @@ fn nested_rough_bound_program(roughnesses: &[f32]) -> OpticalProgram {
 /// terminal/interface payloads. This is the quantity the DAG rewrite must keep
 /// linear in the number of interface crossings.
 fn transport_source_len(program: &OpticalProgram) -> usize {
+    transport_source_len_with_budget(program, 64 * 1024)
+}
+
+/// Same as [`transport_source_len`] but with an explicit transport budget, so a
+/// program that the shipping 64 KiB budget rejects can still be measured.
+fn transport_source_len_with_budget(program: &OpticalProgram, budget: usize) -> usize {
     let indices: std::collections::BTreeMap<_, _> = program
         .nodes()
         .iter()
         .enumerate()
         .map(|(i, node)| (node.id, i))
         .collect();
-    let plan =
-        crate::directional_transport::DirectionalTransportPlan::compile(program, 64 * 1024).unwrap();
+    let plan = crate::directional_transport::DirectionalTransportPlan::compile(program, budget)
+        .unwrap();
     let mut out = String::new();
     super::transport::emit_transport(&mut out, program, &indices, &plan).unwrap();
     out.len()
@@ -1532,4 +1538,157 @@ fn exterior_absorbing_static_and_bound_sources_validate_with_naga() {
             "exterior static source must be deterministic"
         );
     }
+}
+
+/// Same shape as [`nested_rough_bound_program`], with one GGX anisotropy per
+/// interface. An anisotropy of zero must lower to exactly the isotropic body.
+fn nested_anisotropic_program(
+    roughnesses: &[f32],
+    anisotropies: &[crate::optical::InterfaceAnisotropy],
+) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for (index, roughness) in roughnesses.iter().enumerate() {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let interface = if index == 0 {
+            b.anisotropic_rough_interface(1.0, 1.5, *roughness, anisotropies[index])
+                .unwrap()
+        } else {
+            b.anisotropic_rough_interface(1.5, 1.0, *roughness, anisotropies[index])
+                .unwrap()
+        };
+        let medium = b.medium([0.0; 3], 0.0).unwrap();
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+#[test]
+fn isotropic_layer_bodies_keep_their_exact_byte_sizes() {
+    // Pinned so any accidental size change of the isotropic emission (for
+    // example an anisotropy branch that also fires for isotropic stacks) fails
+    // here instead of silently growing every shipped program.
+    for (roughnesses, expected) in [
+        (&[0.0f32, 0.4][..], 30_416usize),
+        (&[0.2f32, 0.5, 0.9][..], 41_414),
+        (&[0.1f32, 0.3, 0.5, 0.7][..], 52_324),
+        (&[0.1f32, 0.3, 0.5, 0.7, 0.9][..], 63_386),
+    ] {
+        let program = nested_rough_bound_program(roughnesses);
+        let body = validate_bound_rough_source(&program);
+        assert_eq!(
+            body.len(),
+            expected,
+            "{}-layer isotropic bound body changed size for {roughnesses:?}",
+            roughnesses.len()
+        );
+        assert!(
+            !body.contains("layer_oax") && !body.contains("layer_rat"),
+            "{}-layer isotropic body must not carry anisotropy code",
+            roughnesses.len()
+        );
+    }
+}
+
+#[test]
+fn anisotropic_interfaces_compile_valid_bounded_wgsl() {
+    use crate::optical::InterfaceAnisotropy;
+    for layers in [2usize, 3] {
+        for anisotropy in [0.0f32, 0.3, 0.9] {
+            for roughness in [0.1f32, 0.6] {
+                for rotation in [0.0f32, -0.7, 2.0] {
+                    let roughnesses = vec![roughness; layers];
+                    let interface = InterfaceAnisotropy::new(anisotropy, rotation).unwrap();
+                    let program = nested_anisotropic_program(&roughnesses, &[interface; 3][..layers]);
+                    let body = validate_bound_rough_source(&program);
+                    // The anisotropic lobe and NDF/Smith tail are emitted once
+                    // per anisotropic interface, never for an isotropic one.
+                    // One hoisted alpha split per anisotropic interface, in the
+                    // frame block that the branch loops share.
+                    let expected = if anisotropy == 0.0 { 0 } else { layers };
+                    assert_eq!(
+                        body.matches("let layer_oax").count(),
+                        expected,
+                        "{layers}-layer anisotropy {anisotropy} rotation {rotation} roughness {roughness}: split alphas"
+                    );
+                    assert_eq!(
+                        body.matches("let layer_rat").count(),
+                        if anisotropy == 0.0 { 0 } else { layers },
+                        "{layers}-layer anisotropy {anisotropy} rotation {rotation} roughness {roughness}: anisotropic NDF"
+                    );
+                    if anisotropy != 0.0 && rotation != 0.0 {
+                        assert!(
+                            body.contains("layer_ocr"),
+                            "{layers}-layer rotation {rotation}: frame rotation is baked as a literal"
+                        );
+                    }
+                    assert!(
+                        body.len() < 64 * 1024,
+                        "{layers}-layer anisotropy {anisotropy} rotation {rotation} roughness {roughness}: body {} bytes exceeds 64 KiB",
+                        body.len()
+                    );
+                    assert_eq!(body.matches('{').count(), body.matches('}').count());
+                    // The isotropic integral set (branch weights, lobe table,
+                    // internal return profile) stays isotropic by design.
+                    assert!(body.contains("prism_layer_branch_weight("));
+                    assert!(body.contains("prism_layer_lobe_table("));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn anisotropic_bodies_grow_linearly_and_stay_inside_the_budget() {
+    use crate::optical::InterfaceAnisotropy;
+    let interface = InterfaceAnisotropy::new(0.85, 0.4).unwrap();
+    let mut sizes = Vec::new();
+    for layers in [2usize, 3, 4] {
+        let roughnesses = vec![0.35f32; layers];
+        let program = nested_anisotropic_program(&roughnesses, &[interface; 5][..layers]);
+        let body = validate_bound_rough_source(&program);
+        let transport_bytes = transport_source_len(&program);
+        eprintln!(
+            "[anisotropic-size] {layers}-layer all-anisotropic: bound={}B transport={transport_bytes}B",
+            body.len()
+        );
+        sizes.push((layers, body.len(), transport_bytes));
+        assert!(
+            body.len() < 64 * 1024,
+            "{layers}-layer all-anisotropic body ({} bytes) must stay inside the 64 KiB budget",
+            body.len()
+        );
+    }
+    // Linear in the number of interfaces, like the isotropic emission.
+    let two = sizes[0];
+    for (layers, bound, transport) in &sizes {
+        if *layers == 2 {
+            continue;
+        }
+        let per_layer = (bound - two.1) / (layers - 2);
+        assert!(
+            per_layer < 16 * 1024,
+            "{layers}-layer all-anisotropic body adds {per_layer} bytes per interface"
+        );
+        let _ = transport;
+    }
+    // The isotropic 5-layer stack already fills 63386 of the 65536 executable
+    // bytes, so five ANISOTROPIC interfaces do not fit: each one adds ~1.5 KiB.
+    // The 64 KiB cap is not raised and the emission is not reduced; the program
+    // is rejected by the transport budget instead of being truncated.
+    let roughnesses = vec![0.35f32; 5];
+    let program = nested_anisotropic_program(&roughnesses, &[interface; 5]);
+    let transport_bytes = transport_source_len_with_budget(&program, usize::MAX / 2);
+    eprintln!("[anisotropic-size] 5-layer all-anisotropic: transport={transport_bytes}B (over budget)");
+    let layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+    let over = compile_bound_directional_response_body(&program, &layout);
+    assert!(
+        matches!(over, Err(crate::OpticalCodegenError::SourceTooLarge)),
+        "a 5-layer all-anisotropic stack exceeds the 64 KiB executable budget and must be \
+         rejected with SourceTooLarge instead of being truncated, got {over:?}"
+    );
 }

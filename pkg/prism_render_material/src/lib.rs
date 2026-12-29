@@ -131,8 +131,9 @@ pub use openpbr::{
     openpbr_conformance, project_to_openpbr, DroppedLobe, OpenPbrConformance, OpenPbrProjection,
 };
 pub use optical::{
-    BudgetResource, ClosureSchemaId, ColorPort, CoveragePort, ExteriorMedium, InterfacePort,
-    InvalidValueReason, MediumPort, NormalPort, OpticalBudget, OpticalCost, OpticalError,
+    BudgetResource, ClosureSchemaId, ColorPort, CoveragePort, ExteriorMedium, InterfaceAnisotropy,
+    InterfacePort, InvalidValueReason, MediumPort, NormalPort, OpticalBudget, OpticalCost,
+    OpticalError,
     OpticalGraph, OpticalGraphBuilder, OpticalGraphHash, OpticalNode, OpticalNodeId, OpticalOp,
     OpticalPortType, OpticalProgram, ScalarPort, SurfaceClosurePort, ThinFilm,
     EXTERIOR_IOR_TOLERANCE, OPTICAL_IR_VERSION,

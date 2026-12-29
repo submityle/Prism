@@ -962,7 +962,12 @@ impl LayerStackWorkbench {
 
 fn override_name(parameter: LayerParameter, names: &LayerOverrideNames) -> Option<String> {
     match parameter {
-        LayerParameter::SurfaceSchema | LayerParameter::SurfaceContentHash => None,
+        // Static parameters (identity and interface anisotropy) change the
+        // permutation, so they have no runtime override name.
+        LayerParameter::SurfaceSchema
+        | LayerParameter::SurfaceContentHash
+        | LayerParameter::InterfaceAnisotropy
+        | LayerParameter::InterfaceRotation => None,
         LayerParameter::InterfaceEtaA => Some(names.eta_a.clone()),
         LayerParameter::InterfaceEtaB => Some(names.eta_b.clone()),
         LayerParameter::InterfaceRoughness => Some(names.roughness.clone()),

@@ -154,7 +154,7 @@ use prism_render_material::directional_parameters::DirectionalParameterLayout;
 use prism_render_material::response_source::MAX_RESPONSE_BODY_BYTES;
 use prism_render_material::{
     ClosureSchemaId, ExteriorMedium, OpticalBudget, OpticalCodegenError, OpticalError,
-    OpticalGraphBuilder, OpticalNodeId, OpticalProgram,
+    OpticalGraphBuilder, OpticalNodeId, OpticalProgram, InterfaceAnisotropy,
 };
 use prism_render_shading::layered::LayeredTransportCost;
 
@@ -240,11 +240,18 @@ pub enum LayerParameter {
     MediumAbsorption,
     /// Dynamic homogeneous medium thickness in scene units.
     MediumThickness,
+    /// Static GGX anisotropy of the rough-capable interface in `[0, 1]`; `0`
+    /// keeps the isotropic lobe (and therefore the exact previous program hash
+    /// and generated WGSL).
+    InterfaceAnisotropy,
+    /// Static GGX anisotropy frame rotation of the interface in radians within
+    /// `[-pi, pi]`; only meaningful together with a non-zero anisotropy.
+    InterfaceRotation,
 }
 
 impl LayerParameter {
     /// All parameters, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::SurfaceSchema,
         Self::SurfaceContentHash,
         Self::InterfaceEtaA,
@@ -253,6 +260,8 @@ impl LayerParameter {
         Self::NormalVariance,
         Self::MediumAbsorption,
         Self::MediumThickness,
+        Self::InterfaceAnisotropy,
+        Self::InterfaceRotation,
     ];
 
     /// Stable parameter name matching the MaterialX extension input name.
@@ -267,6 +276,8 @@ impl LayerParameter {
             Self::NormalVariance => "normal_variance",
             Self::MediumAbsorption => "medium_absorption",
             Self::MediumThickness => "medium_thickness",
+            Self::InterfaceAnisotropy => "interface_anisotropy",
+            Self::InterfaceRotation => "interface_rotation",
         }
     }
 
@@ -361,6 +372,35 @@ impl LayerParameter {
                 affects_permutation: false,
                 invalidation: DYNAMIC_INVALIDATION,
             },
+            // Anisotropy is static: it changes the emitted lobe (and therefore
+            // the pipeline permutation), unlike the dynamic roughness which
+            // feeds a uniform. Changing either rebuilds the static resources.
+            Self::InterfaceAnisotropy => LayerParameterDescriptor {
+                parameter: self,
+                materialx_type: "float",
+                unit: InstanceUnit::Unitless,
+                color_space: InstanceColorSpace::NonColor,
+                range: Some(InstanceValueRange {
+                    min: 0.0,
+                    max: 1.0,
+                }),
+                dynamic: false,
+                affects_permutation: true,
+                invalidation: STATIC_INVALIDATION,
+            },
+            Self::InterfaceRotation => LayerParameterDescriptor {
+                parameter: self,
+                materialx_type: "float",
+                unit: InstanceUnit::Unitless,
+                color_space: InstanceColorSpace::NonColor,
+                range: Some(InstanceValueRange {
+                    min: -3.141_592_7,
+                    max: 3.141_592_7,
+                }),
+                dynamic: false,
+                affects_permutation: true,
+                invalidation: STATIC_INVALIDATION,
+            },
         }
     }
 
@@ -372,7 +412,9 @@ impl LayerParameter {
             | Self::InterfaceEtaB
             | Self::InterfaceRoughness
             | Self::NormalVariance
-            | Self::MediumThickness => "scalar",
+            | Self::MediumThickness
+            | Self::InterfaceAnisotropy
+            | Self::InterfaceRotation => "scalar",
             Self::MediumAbsorption => "color",
         }
     }
@@ -467,6 +509,8 @@ pub struct LayerSpec {
     interface_eta_b: f32,
     interface_roughness: f32,
     interface_normal_variance: f32,
+    interface_anisotropy: f32,
+    interface_rotation: f32,
     medium_absorption: [f32; 3],
     medium_thickness: f32,
 }
@@ -494,6 +538,8 @@ impl LayerSpec {
             interface_eta_b,
             interface_roughness: 0.0,
             interface_normal_variance: 0.0,
+            interface_anisotropy: 0.0,
+            interface_rotation: 0.0,
             medium_absorption,
             medium_thickness,
         };
@@ -531,6 +577,18 @@ impl LayerSpec {
         self.interface_normal_variance
     }
 
+    /// GGX anisotropy in `[0, 1]`; `0` keeps the isotropic lobe.
+    #[must_use]
+    pub const fn interface_anisotropy(&self) -> f32 {
+        self.interface_anisotropy
+    }
+
+    /// GGX anisotropy frame rotation in radians within `[-pi, pi]`.
+    #[must_use]
+    pub const fn interface_rotation(&self) -> f32 {
+        self.interface_rotation
+    }
+
     /// Homogeneous medium `(absorption, thickness)` in linear-sRGB per scene
     /// unit and scene units.
     #[must_use]
@@ -558,6 +616,10 @@ impl LayerSpec {
             }
             LayerParameter::MediumAbsorption => LayerParameterValue::Color(self.medium_absorption),
             LayerParameter::MediumThickness => LayerParameterValue::Scalar(self.medium_thickness),
+            LayerParameter::InterfaceAnisotropy => {
+                LayerParameterValue::Scalar(self.interface_anisotropy)
+            }
+            LayerParameter::InterfaceRotation => LayerParameterValue::Scalar(self.interface_rotation),
         })
     }
 
@@ -596,6 +658,12 @@ impl LayerSpec {
             }
             (LayerParameter::MediumThickness, LayerParameterValue::Scalar(value)) => {
                 self.medium_thickness = value;
+            }
+            (LayerParameter::InterfaceAnisotropy, LayerParameterValue::Scalar(value)) => {
+                self.interface_anisotropy = value;
+            }
+            (LayerParameter::InterfaceRotation, LayerParameterValue::Scalar(value)) => {
+                self.interface_rotation = value;
             }
             _ => {}
         }
@@ -951,6 +1019,18 @@ impl LayerStack {
                         "float",
                         layer.interface_normal_variance().to_string(),
                     )?,
+                    // Static interface anisotropy. Always written so a
+                    // round-trip is lossless even at the isotropic default.
+                    typed_input(
+                        "interface_anisotropy",
+                        "float",
+                        layer.interface_anisotropy().to_string(),
+                    )?,
+                    typed_input(
+                        "interface_rotation",
+                        "float",
+                        layer.interface_rotation().to_string(),
+                    )?,
                     typed_input(
                         "medium_absorption",
                         "color3",
@@ -1156,6 +1236,28 @@ impl LayerStack {
                 })?,
                 None => 0.0,
             };
+            // Static GGX anisotropy; older stacks have neither input, which is
+            // the isotropic default and keeps their lowered program hash.
+            let interface_anisotropy =
+                match child_inputs.take_optional("interface_anisotropy", "float")? {
+                    Some(raw) => {
+                        raw.parse::<f32>()
+                            .map_err(|_| LayerStackError::MalformedDocument {
+                                reason: "input 'interface_anisotropy' must be a float".to_owned(),
+                            })?
+                    }
+                    None => 0.0,
+                };
+            let interface_rotation =
+                match child_inputs.take_optional("interface_rotation", "float")? {
+                    Some(raw) => {
+                        raw.parse::<f32>()
+                            .map_err(|_| LayerStackError::MalformedDocument {
+                                reason: "input 'interface_rotation' must be a float".to_owned(),
+                            })?
+                    }
+                    None => 0.0,
+                };
             let absorption = read_color(
                 child_inputs.take("medium_absorption", "color3")?,
                 "medium_absorption",
@@ -1178,6 +1280,14 @@ impl LayerStack {
             layer.set_parameter(
                 LayerParameter::NormalVariance,
                 LayerParameterValue::Scalar(normal_variance),
+            )?;
+            layer.set_parameter(
+                LayerParameter::InterfaceAnisotropy,
+                LayerParameterValue::Scalar(interface_anisotropy),
+            )?;
+            layer.set_parameter(
+                LayerParameter::InterfaceRotation,
+                LayerParameterValue::Scalar(interface_rotation),
             )?;
             if layers
                 .iter()
@@ -1294,8 +1404,36 @@ impl LayerStack {
             // roughness stays a runtime parameter even at its default 0. The
             // authored normal variance rides along in the interface payload so
             // it stays a runtime parameter too.
-            let interface =
-                builder.rough_interface_with_variance(eta_a, eta_b, roughness, normal_variance)?;
+            // Anisotropy is static: at its isotropic default the legacy
+            // constructor is used verbatim, so existing stacks keep their exact
+            // program hash and generated WGSL bytes.
+            let interface = if layer.interface_anisotropy() == 0.0 {
+                builder.rough_interface_with_variance(eta_a, eta_b, roughness, normal_variance)?
+            } else {
+                match InterfaceAnisotropy::new(
+                    layer.interface_anisotropy(),
+                    layer.interface_rotation(),
+                ) {
+                    Ok(anisotropy) => builder.anisotropic_rough_interface_with_variance(
+                        eta_a,
+                        eta_b,
+                        roughness,
+                        normal_variance,
+                        anisotropy,
+                    )?,
+                    // Unreachable: `LayerSpec::validate` range-checks both
+                    // values on every mutation. The builder re-validates, so the
+                    // failure keeps its real node attribution instead of a
+                    // fabricated node id here.
+                    Err(_) => builder.anisotropic_rough_interface_with_rotation(
+                        eta_a,
+                        eta_b,
+                        roughness,
+                        layer.interface_anisotropy(),
+                        layer.interface_rotation(),
+                    )?,
+                }
+            };
             let (absorption, thickness) = layer.medium();
             let medium = builder.medium(absorption, thickness)?;
             let layered = builder.layer(surface, bottom, interface, medium)?;
@@ -2003,7 +2141,9 @@ fn validate_parameter_value(
             | LayerParameter::InterfaceEtaB
             | LayerParameter::InterfaceRoughness
             | LayerParameter::NormalVariance
-            | LayerParameter::MediumThickness,
+            | LayerParameter::MediumThickness
+            | LayerParameter::InterfaceAnisotropy
+            | LayerParameter::InterfaceRotation,
             LayerParameterValue::Scalar(scalar),
         ) => validate_numeric(parameter, scalar),
         (LayerParameter::MediumAbsorption, LayerParameterValue::Color(color)) => {
@@ -2062,6 +2202,14 @@ fn validate_numeric(parameter: LayerParameter, value: f32) -> Result<(), LayerSt
             ),
             LayerParameter::MediumThickness => format!(
                 "must be within [{}, {}], got {value} (scene length, unit {:?}, color space {:?})",
+                range.min, range.max, descriptor.unit, descriptor.color_space
+            ),
+            LayerParameter::InterfaceAnisotropy => format!(
+                "must be within [{}, {}], got {value} (GGX anisotropy, unit {:?}, color space {:?})",
+                range.min, range.max, descriptor.unit, descriptor.color_space
+            ),
+            LayerParameter::InterfaceRotation => format!(
+                "must be within [{}, {}], got {value} (GGX anisotropy frame rotation in radians, unit {:?}, color space {:?})",
                 range.min, range.max, descriptor.unit, descriptor.color_space
             ),
             _ => format!(
@@ -2232,8 +2380,9 @@ fn tag_is_empty(xml: &str, from: usize, end: usize) -> bool {
         .is_some_and(|byte| *byte == b'/')
 }
 
-/// Rejects a non-finite `interface_roughness` or `normal_variance` literal with
-/// the same `InvalidValue` error as the parameter API.
+/// Rejects a non-finite `interface_roughness`, `normal_variance`,
+/// `interface_anisotropy` or `interface_rotation` literal with the same
+/// `InvalidValue` error as the parameter API.
 ///
 /// The MaterialX document parser rejects non-finite numeric literals while
 /// parsing, before the layer stack is extracted. Pre-scanning only these two
@@ -2254,6 +2403,8 @@ fn reject_non_finite_roughness_literal(xml: &str) -> Result<(), LayerStackError>
         let parameter = match find_attribute(tag, "name").as_deref() {
             Some("interface_roughness") => LayerParameter::InterfaceRoughness,
             Some("normal_variance") => LayerParameter::NormalVariance,
+            Some("interface_anisotropy") => LayerParameter::InterfaceAnisotropy,
+            Some("interface_rotation") => LayerParameter::InterfaceRotation,
             _ => continue,
         };
         let Some(raw) = find_attribute(tag, "value") else {

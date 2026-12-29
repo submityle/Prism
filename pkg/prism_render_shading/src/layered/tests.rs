@@ -6,8 +6,8 @@ mod exterior;
 use crate::{evaluate_principled_direct_channels, ShadingQuality};
 use prism_render_material::{
     directional_codegen::DirectionalOpticalTerminal,
-    directional_parameters::DirectionalParameterLayout, OpticalGraph, OpticalGraphBuilder,
-    ThinFilm,
+    directional_parameters::DirectionalParameterLayout, InterfaceAnisotropy, OpticalGraph,
+    OpticalGraphBuilder, ThinFilm,
 };
 
 struct Provider {
@@ -1122,6 +1122,24 @@ fn rough_stack_with_variance(interfaces: &[(f32, f32, f32, f32)]) -> CompiledLay
     CompiledLayeredResponse::compile(b.finish(node, Default::default()).unwrap()).unwrap()
 }
 
+fn anisotropic_stack(
+    interfaces: &[(f32, f32, f32, InterfaceAnisotropy)],
+) -> CompiledLayeredResponse {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(1);
+    let top = b.surface_with_content_hash(schema, 1).unwrap();
+    let leaf = b.surface_with_content_hash(schema, 2).unwrap();
+    let medium = b.medium([0.0; 3], 0.0).unwrap();
+    let mut node = leaf;
+    for &(eta_a, eta_b, roughness, anisotropy) in interfaces {
+        let interface = b
+            .anisotropic_rough_interface(eta_a, eta_b, roughness, anisotropy)
+            .unwrap();
+        node = b.layer(top, node, interface, medium).unwrap();
+    }
+    CompiledLayeredResponse::compile(b.finish(node, Default::default()).unwrap()).unwrap()
+}
+
 fn rough_stack(
     interfaces: &[(f32, f32, f32)],
 ) -> CompiledLayeredResponse {
@@ -1860,5 +1878,274 @@ fn runtime_normal_variance_lane_matches_the_authored_static_value() {
                 .evaluate_direct(&mut reference, lit(direction), &ShadingQuality::High.budget())
                 .unwrap(),
         );
+    }
+}
+
+#[test]
+fn anisotropic_interface_lobe_is_bounded_reciprocal_and_rotates_with_the_frame() {
+    let normal = [0.0, 0.0, 1.0];
+    for anisotropy in [0.3_f32, 0.9] {
+        for rotation in [0.0_f32, 0.7, -1.9] {
+            let authored = InterfaceAnisotropy::new(anisotropy, rotation).unwrap();
+            for (viewport, lightport) in [
+                (ray(20.0, 0.0), ray(45.0, 10.0)),
+                (ray(60.0, 30.0), ray(20.0, 300.0)),
+            ] {
+                let forward = interface_reflection_beam_anisotropic(
+                    normal, viewport, lightport, 1.5, 0.4, authored, 1.0, None,
+                );
+                let reverse = interface_reflection_beam_anisotropic(
+                    normal, lightport, viewport, 1.5, 0.4, authored, 1.0, None,
+                );
+                // The helper returns `BRDF * cos_light`, so compare the BRDF
+                // itself: the light-cosine factor rides in the beam.
+                let forward_cosine = f64::from(dot(lightport, normal));
+                let reverse_cosine = f64::from(dot(viewport, normal));
+                for channel in 0..3 {
+                    let a = f64::from(forward[channel]) / forward_cosine;
+                    let b = f64::from(reverse[channel]) / reverse_cosine;
+                    assert!(a.is_finite() && a >= 0.0 && b.is_finite() && b >= 0.0);
+                    let scale = a.max(b).max(1.0e-9);
+                    assert!(
+                        (a - b).abs() <= 1.0e-4 * scale,
+                        "anisotropic lobe not reciprocal: a={a} b={b} \
+                         anisotropy={anisotropy} rotation={rotation}"
+                    );
+                }
+            }
+        }
+    }
+    // An isotropic interface is bit-identical to the pre-anisotropy lobe.
+    for roughness in [0.05_f32, 0.3, 0.9] {
+        for (view_theta, view_phi) in [(20.0_f32, 0.0_f32), (55.0, 120.0)] {
+            let view = ray(view_theta, view_phi);
+            let light = ray(35.0, 10.0);
+            let plain =
+                interface_reflection_beam(normal, view, light, 1.5, roughness, 1.0, None);
+            let delegated = interface_reflection_beam_anisotropic(
+                normal,
+                view,
+                light,
+                1.5,
+                roughness,
+                InterfaceAnisotropy::ISOTROPIC,
+                1.0,
+                None,
+            );
+            assert_eq!(plain.map(f32::to_bits), delegated.map(f32::to_bits));
+        }
+    }
+    // The distortion is tied to the tangent frame: stretching along `x` at
+    // rotation 0 must equal stretching along `y` with the frame rotated by a
+    // quarter turn, and differ from the unrotated in-plane pair.
+    let along_x = [
+        interface_reflection_beam_anisotropic(
+            normal,
+            [0.3, 0.0, 0.953_939_3],
+            [0.5, 0.0, 0.866_025_4],
+            1.5,
+            0.4,
+            InterfaceAnisotropy::new(0.9, 0.0).unwrap(),
+            1.0,
+            None,
+        )[0],
+    ];
+    let along_y = [
+        interface_reflection_beam_anisotropic(
+            normal,
+            [0.0, 0.3, 0.953_939_3],
+            [0.0, 0.5, 0.866_025_4],
+            1.5,
+            0.4,
+            InterfaceAnisotropy::new(0.9, 0.0).unwrap(),
+            1.0,
+            None,
+        )[0],
+    ];
+    let rotated_x = [
+        interface_reflection_beam_anisotropic(
+            normal,
+            [0.3, 0.0, 0.953_939_3],
+            [0.5, 0.0, 0.866_025_4],
+            1.5,
+            0.4,
+            InterfaceAnisotropy::new(0.9, core::f32::consts::FRAC_PI_2).unwrap(),
+            1.0,
+            None,
+        )[0],
+    ];
+    let rotated_y = [
+        interface_reflection_beam_anisotropic(
+            normal,
+            [0.0, 0.3, 0.953_939_3],
+            [0.0, 0.5, 0.866_025_4],
+            1.5,
+            0.4,
+            InterfaceAnisotropy::new(0.9, core::f32::consts::FRAC_PI_2).unwrap(),
+            1.0,
+            None,
+        )[0],
+    ];
+    assert!(
+        (along_x[0] - along_y[0]).abs() > 1.0e-4,
+        "anisotropy must not be frame-symmetric: {} vs {}",
+        along_x[0],
+        along_y[0]
+    );
+    let swapped = (along_x[0] - rotated_y[0]).abs() / along_x[0].max(1.0e-6);
+    assert!(
+        swapped <= 1.0e-4,
+        "quarter-turn swap mismatch: {} vs {}",
+        along_x[0],
+        rotated_y[0]
+    );
+    assert!((along_x[0] - rotated_x[0]).abs() > 1.0e-4);
+}
+
+#[test]
+fn anisotropic_interface_hemispherical_reflectance_stays_bounded() {
+    let normal = [0.0, 0.0, 1.0];
+    // Cosine-weighted quadrature of the continuous lobe, identical to the
+    // isotropic energy test above so the two are directly comparable.
+    fn hemispherical(
+        normal: [f32; 3],
+        view: [f32; 3],
+        eta: f32,
+        roughness: f32,
+        anisotropy: InterfaceAnisotropy,
+    ) -> f64 {
+        let mut reflectance = 0.0f64;
+        let steps_theta = 64usize;
+        let steps_phi = 8usize;
+        for t in 0..steps_theta {
+            let u = (t as f64 + 0.5) / steps_theta as f64;
+            let ci = (1.0 - u * u).sqrt();
+            let si = u;
+            let dtheta = 1.0 / steps_theta as f64;
+            for p in 0..steps_phi {
+                let phi = (p as f64 + 0.5) / steps_phi as f64 * 2.0 * core::f64::consts::PI;
+                let light = [(si * phi.cos()) as f32, (si * phi.sin()) as f32, ci as f32];
+                let response = interface_reflection_beam_anisotropic(
+                    normal, view, light, eta, roughness, anisotropy, 1.0, None,
+                )[0];
+                assert!(response.is_finite() && response >= 0.0);
+                reflectance += f64::from(response)
+                    * ci as f64
+                    * si
+                    * dtheta
+                    * (2.0 * core::f64::consts::PI / steps_phi as f64);
+            }
+        }
+        reflectance
+    }
+
+    // Anisotropy redistributes the lobe, so it may never *add* energy: the
+    // anisotropic integral has to stay at or below the isotropic one (within
+    // quadrature noise), and the isotropic bound holds where the isotropic
+    // test above already pins it.
+    for anisotropy in [0.3_f32, 0.9] {
+        for rotation in [0.0_f32, 0.4] {
+            let authored = InterfaceAnisotropy::new(anisotropy, rotation).unwrap();
+            for eta in [1.5_f32, 1.0 / 1.5] {
+                for roughness in [0.5_f32, 0.6, 1.0] {
+                    for view_theta in [0.0f32, 45.0, 80.0] {
+                        let view = ray(view_theta, 25.0);
+                        let plain = hemispherical(
+                            normal,
+                            view,
+                            eta,
+                            roughness,
+                            InterfaceAnisotropy::ISOTROPIC,
+                        );
+                        let stretched = hemispherical(normal, view, eta, roughness, authored);
+                        assert!(
+                            stretched.is_finite() && stretched >= 0.0,
+                            "non-finite anisotropic energy {stretched}"
+                        );
+                        assert!(
+                            stretched <= 1.0 + 2.0e-3,
+                            "anisotropic reflection energy {stretched} for anisotropy={anisotropy} \
+                             rotation={rotation} eta={eta} r={roughness} view={view_theta}"
+                        );
+                        assert!(
+                            stretched <= plain + 2.0e-2,
+                            "anisotropy added energy: {stretched} > isotropic {plain} \
+                             (anisotropy={anisotropy} eta={eta} r={roughness} view={view_theta})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn anisotropic_stack_is_reciprocal_and_bounded() {
+    let isotropic = InterfaceAnisotropy::new(0.6, 0.0).unwrap();
+    let rotated = InterfaceAnisotropy::new(0.6, 0.9).unwrap();
+    let stacks = [
+        anisotropic_stack(&[(1.0, 1.5, 0.4, isotropic)]),
+        anisotropic_stack(&[(1.0, 1.5, 0.2, rotated), (1.0, 1.4, 0.6, isotropic)]),
+        anisotropic_stack(&[(1.0, 1.5, 0.4, InterfaceAnisotropy::ISOTROPIC)]),
+    ];
+    let p = provider(
+        clear(),
+        terminal(
+            SurfaceSample {
+                base_color: [0.5, 0.6, 0.7],
+                base_weight: 1.0,
+                specular_weight: 0.0,
+                ..Default::default()
+            },
+            [0.0; 3],
+        ),
+    );
+    for program in &stacks {
+        for (viewport, lightport) in [
+            (ray(15.0, 0.0), ray(50.0, 0.0)),
+            (ray(40.0, 45.0), ray(70.0, 200.0)),
+            (ray(80.0, 10.0), ray(25.0, 310.0)),
+        ] {
+            let near_grazing = viewport[2] < 0.05 || lightport[2] < 0.05;
+            let mut ctx_view = context();
+            ctx_view.frame.view = viewport;
+            let mut ctx_light = context();
+            ctx_light.frame.view = lightport;
+            let forward = eval(program, &p, &ctx_view, lit(lightport));
+            let reverse = eval(program, &p, &ctx_light, lit(viewport));
+            for channel in 0..3 {
+                let a = f64::from(forward.direct[channel]) / f64::from(lightport[2]);
+                let b = f64::from(reverse.direct[channel]) / f64::from(viewport[2]);
+                assert!(a.is_finite() && b.is_finite(), "non-finite anisotropic response");
+                assert!(a >= -1.0e-6 && b >= -1.0e-6, "negative anisotropic response");
+                let rel = (a - b).abs() / a.abs().max(b.abs()).max(1.0e-5);
+                let tolerance = if near_grazing { 1.0e-2 } else { 2.0e-3 };
+                assert!(
+                    rel <= tolerance,
+                    "anisotropic stack not reciprocal at view {viewport:?} \
+                     light {lightport:?} channel {channel}: {a} vs {b}"
+                );
+                assert!(
+                    a <= 64.0 && b <= 64.0,
+                    "anisotropic stack response is unbounded: {a} vs {b}"
+                );
+            }
+        }
+    }
+    // An anisotropic stack is a different program response than the isotropic
+    // one, but not a different energy budget.
+    let ctx = context();
+    let light = lit(ray(45.0, 0.0));
+    let anisotropic = eval(&stacks[0], &p, &ctx, light);
+    let isotropic = eval(&stacks[2], &p, &ctx, light);
+    let differs = (0..3).any(|channel| {
+        (f64::from(anisotropic.direct[channel]) - f64::from(isotropic.direct[channel])).abs()
+            > 1.0e-5
+    });
+    assert!(differs, "anisotropy must change the evaluated response");
+    for channel in 0..3 {
+        let total = f64::from(anisotropic.direct[channel])
+            + f64::from(anisotropic.transmission[channel]);
+        assert!(total.is_finite() && total <= 64.0);
     }
 }

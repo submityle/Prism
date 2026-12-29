@@ -4114,3 +4114,39 @@ stale + blocking，undo 后仍 stale，门禁 `ValidationStale`）、
 限制同正文 17.7.50：方差为作者/实例给定，无屏幕空间导数与纹理自动估计；方差 > 0 时 CPU/WGSL 约 1 ulp；
 未做 GPU 数值；间接光不消费。本轮仍只用共享 `target`（`--jobs 1`、无 `cargo clean`），构建前后可用空间
 575–730 MiB。
+
+## 8.70 2026-12-29 L14（三）分层接口的各向异性 GGX 波瓣
+
+| 套件 | 结果 |
+|---|---|
+| `prism_render_material --lib` | **1079 passed / 0 failed** |
+| `prism_render_material --tests` | **136 passed / 0 failed**（11 个二进制） |
+| `prism_render_material_authoring --lib --tests` | **200 passed / 0 failed**（layer_stack 20） |
+| `prism_render_shading --lib layered` | **61 passed / 0 failed** |
+| `prism_render_shading` 分层集成二进制 | **47 passed / 0 failed**（layered_allocation 3、layered_pt_parity 10、layered_performance_gates 3、reference_pt_parity 3、response_output 27、response_composition_perf 1） |
+| `prism_render_shading --lib`（全量） | 3517 passed / 1 failed —— 仍是既有的、与本轮无关的 `reference_pt_adapter::tests::openpbr_cpu_golden_matrix_is_distinct_from_clearcoat_fixture` |
+| `prism_editor_app --lib` | **107 passed / 0 failed**（面板新增参数后重编译） |
+
+证据要点：
+
+1. `rough_transport::tests::isotropic_lobes_are_bit_identical_for_every_index_and_count`
+   —— `to_bits` 逐分量比较 8 种 roughness × 4 种 count × 全部 index，确认各向异性短路回旧公式。
+2. `rough_transport::tests` 的各向异性 remap 与 `gi/anisotropy/remap::anisotropy_to_alpha` 在同一张输入表上
+   逐项相等（两处公式不允许漂移）。
+3. `optical::tests::interface_anisotropy_round_trips_and_rotation_normalises`
+   —— 2π → 0、4.0 → 4.0 − 2π；非有限/越界/非 rough-capable 全部按预期拒绝。
+4. `directional_codegen::tests` 的 naga 30 parse + `Validator` 矩阵覆盖 2/3 层、anisotropy {0, 0.3, 0.9}、
+   roughness {0.1, 0.6}、rotation {0, −0.7, 2.0}；另有断言：各向异性专用文本只在作者了非零值时才出现，
+   各向同性 2/3/4/5 层的字节数必须与上一轮完全一致。
+5. `layered/tests.rs` 覆盖各向异性瓣的伸长方向（沿各向异性轴方差 > 垂直轴）、半球反射率边界
+   （anisotropy {0.3, 0.9} × rotation {0, 0.4} × eta {1.5, 1/1.5} × roughness {0.5, 0.6, 1.0} × 视角 {0°, 45°, 80°}）
+   与各向异性栈的互易性（在 `beam / cosθ_light` 上比较）。
+6. `tests/layer_stack.rs`：`ALL == 10`、两个新参数 `float`/静态/影响置换、动态覆盖名仍 6 个、
+   XML 往返/默认/越界、`lower()` 非零各向异性改变 program hash 而零值保持不变。
+
+字节尺寸（各向同性 bound 不变，测试钉住）：2/3/4/5 层 30416/41414/52324/63386；
+全各向异性（0.85/0.4/r=0.35）2/3/4 层 33411/45923/58319（transport 22794/31462/40017）；
+5 层全各向异性按设计以 `SourceTooLarge` 拒绝（外推 ≈70.7 KiB，64 KiB 上限未提高）。
+
+本轮磁盘一度只剩 256 MiB：删除了 `target/debug/deps` 里**其他 crate 的、超过 30–60 分钟未变的**
+测试可执行文件（两批共约 2.8–3.8 GB）后才继续跑测试；没有 `cargo clean`，未删除任何源码或 rlib。

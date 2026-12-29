@@ -475,6 +475,85 @@ impl Default for ExteriorMedium {
     }
 }
 
+/// Authored GGX anisotropy of a rough interface's microfacet distribution.
+///
+/// Anisotropy stretches the evaluated interface lobe along the tangent axis and
+/// is rotationally symmetric otherwise: `anisotropy == 0` is the isotropic lobe
+/// and reproduces it bit-exactly, so every interface authored without
+/// anisotropy keeps its previous optical response *and* its previous program
+/// hash. `rotation` is a turn of the interface tangent frame around the
+/// interface normal, in radians.
+///
+/// Values are validated by [`Self::new`]: both fields must be finite and
+/// `anisotropy` must lie in `[0, 1]`. `rotation` is *normalised* into
+/// `(-PI, PI]` rather than rejected, because a turn of `2*PI` names the same
+/// tangent frame and normalising keeps the program hash stable for equivalent
+/// authoring.
+///
+/// Anisotropy is compile-time program metadata, not a runtime override: every
+/// interface parameter word is already in use. It only participates in the
+/// program hash when non-zero (marker `0xF4`, see [`hash_program`]), so
+/// isotropic programs stay byte-identical.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterfaceAnisotropy {
+    /// GGX anisotropy strength in `[0, 1]`; `0` is the isotropic lobe.
+    pub anisotropy: f32,
+    /// Tangent-frame rotation around the interface normal, in radians,
+    /// normalised into `(-PI, PI]`.
+    pub rotation: f32,
+}
+
+impl InterfaceAnisotropy {
+    /// The isotropic default: no stretch and no rotation.
+    pub const ISOTROPIC: Self = Self {
+        anisotropy: 0.0,
+        rotation: 0.0,
+    };
+
+    /// Creates validated interface anisotropy.
+    ///
+    /// Both fields must be finite; `anisotropy` must lie in `[0, 1]`. The
+    /// rotation is normalised into `(-PI, PI]`.
+    pub fn new(anisotropy: f32, rotation: f32) -> Result<Self, InvalidValueReason> {
+        if !anisotropy.is_finite() || !rotation.is_finite() {
+            return Err(InvalidValueReason::NonFinite);
+        }
+        if !(0.0..=1.0).contains(&anisotropy) {
+            return Err(InvalidValueReason::OutsideUnitInterval);
+        }
+        Ok(Self {
+            anisotropy,
+            rotation: normalize_anisotropy_rotation(rotation),
+        })
+    }
+
+    /// Returns whether this anisotropy names the isotropic lobe.
+    pub fn is_isotropic(self) -> bool {
+        self.anisotropy == 0.0
+    }
+}
+
+impl Default for InterfaceAnisotropy {
+    fn default() -> Self {
+        Self::ISOTROPIC
+    }
+}
+
+/// Wraps a finite rotation into `(-PI, PI]`.
+///
+/// A zero-anisotropy interface never stores a rotation, so wrapping can never
+/// change the optical meaning of a program: it only canonicalises authoring
+/// that differs by whole turns.
+fn normalize_anisotropy_rotation(rotation: f32) -> f32 {
+    let period = 2.0 * core::f32::consts::PI;
+    let wrapped = rotation.rem_euclid(period);
+    if wrapped > core::f32::consts::PI {
+        wrapped - period
+    } else {
+        wrapped
+    }
+}
+
 /// A graph that has passed structural identity checks and can be admitted with
 /// a finite budget.
 #[derive(Clone, Debug, PartialEq)]
@@ -483,6 +562,7 @@ pub struct OpticalGraph {
     root: OpticalNodeId,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
+    interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -494,6 +574,7 @@ impl OpticalGraph {
         Self::new_with_metadata(
             nodes,
             root,
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -509,6 +590,7 @@ impl OpticalGraph {
             program.root,
             program.interface_roughness.clone(),
             program.interface_normal_variance.clone(),
+            program.interface_anisotropy.clone(),
             program.interface_film.clone(),
             program.exterior,
         )
@@ -519,6 +601,7 @@ impl OpticalGraph {
         root: OpticalNodeId,
         interface_roughness: BTreeMap<OpticalNodeId, f32>,
         interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
+        interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
         interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
         exterior: Option<ExteriorMedium>,
     ) -> Result<Self, OpticalError> {
@@ -535,11 +618,29 @@ impl OpticalGraph {
         if !ids.contains_key(&root) {
             return Err(OpticalError::MissingRoot(root));
         }
+        // Anisotropy is metadata of a *rough-capable* interface only: it has no
+        // meaning without the GGX lobe it stretches. Re-admitting a program
+        // that carries it anywhere else is a contract violation.
+        for (id, anisotropy) in &interface_anisotropy {
+            if !ids.contains_key(id) {
+                return Err(OpticalError::MissingRoot(*id));
+            }
+            if !interface_roughness.contains_key(id) {
+                return Err(invalid(
+                    *id,
+                    "anisotropy",
+                    InvalidValueReason::AnisotropyRequiresRoughness,
+                ));
+            }
+            InterfaceAnisotropy::new(anisotropy.anisotropy, anisotropy.rotation)
+                .map_err(|reason| invalid(*id, "anisotropy", reason))?;
+        }
         Ok(Self {
             nodes,
             root,
             interface_roughness,
             interface_normal_variance,
+            interface_anisotropy,
             interface_film,
             exterior,
         })
@@ -565,6 +666,26 @@ impl OpticalGraph {
             .get(&interface)
             .copied()
             .unwrap_or(0.0)
+    }
+
+    /// Returns the authored GGX anisotropy of a rough-capable interface.
+    ///
+    /// `None` means the interface is isotropic: either it is not rough-capable
+    /// at all, or its anisotropy is zero. A zero anisotropy is never stored, so
+    /// programs authored before anisotropy existed are indistinguishable from
+    /// programs authored here with `anisotropy == 0`.
+    pub fn interface_anisotropy(&self, interface: OpticalNodeId) -> Option<InterfaceAnisotropy> {
+        self.interface_anisotropy.get(&interface).copied()
+    }
+
+    /// Returns the authored anisotropy of an interface, or the isotropic
+    /// default for a smooth or zero-anisotropy interface.
+    pub fn interface_anisotropy_or_isotropic(
+        &self,
+        interface: OpticalNodeId,
+    ) -> InterfaceAnisotropy {
+        self.interface_anisotropy(interface)
+            .unwrap_or(InterfaceAnisotropy::ISOTROPIC)
     }
 
     /// Returns the declared exterior medium, if any.
@@ -664,6 +785,7 @@ impl OpticalGraph {
             &self.nodes,
             &self.interface_roughness,
             &self.interface_normal_variance,
+            &self.interface_anisotropy,
             &self.interface_film,
             self.exterior,
         )?;
@@ -679,6 +801,7 @@ impl OpticalGraph {
             cost,
             interface_roughness: self.interface_roughness.clone(),
             interface_normal_variance: self.interface_normal_variance.clone(),
+            interface_anisotropy: self.interface_anisotropy.clone(),
             interface_film: self.interface_film.clone(),
             exterior: self.exterior,
         })
@@ -702,6 +825,7 @@ pub struct OpticalProgram {
     cost: OpticalCost,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
+    interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -763,6 +887,28 @@ impl OpticalProgram {
             .unwrap_or(0.0)
     }
 
+    /// Returns the authored GGX anisotropy of a rough-capable interface, or
+    /// `None` when the interface is isotropic.
+    ///
+    /// Anisotropy is a compile-time constant of the program: it is authored by
+    /// [`OpticalGraphBuilder::anisotropic_rough_interface`] and friends and is
+    /// not overridable by runtime optical inputs. Consumers that need a total
+    /// value should use [`Self::interface_anisotropy_or_isotropic`].
+    pub fn interface_anisotropy(&self, interface: OpticalNodeId) -> Option<InterfaceAnisotropy> {
+        self.interface_anisotropy.get(&interface).copied()
+    }
+
+    /// Returns the authored anisotropy of an interface, or
+    /// [`InterfaceAnisotropy::ISOTROPIC`] for a smooth or zero-anisotropy
+    /// interface.
+    pub fn interface_anisotropy_or_isotropic(
+        &self,
+        interface: OpticalNodeId,
+    ) -> InterfaceAnisotropy {
+        self.interface_anisotropy(interface)
+            .unwrap_or(InterfaceAnisotropy::ISOTROPIC)
+    }
+
     /// Returns the film attached to an interface node, if any.
     ///
     /// The film is a compile-time constant of the program: it is authored by
@@ -791,6 +937,7 @@ pub struct OpticalGraphBuilder {
     next_id: u32,
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
+    interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -803,6 +950,7 @@ impl OpticalGraphBuilder {
             next_id: 0,
             interface_roughness: BTreeMap::new(),
             interface_normal_variance: BTreeMap::new(),
+            interface_anisotropy: BTreeMap::new(),
             interface_film: BTreeMap::new(),
             exterior: None,
         }
@@ -890,7 +1038,7 @@ impl OpticalGraphBuilder {
 
     /// Adds a two-sided interface.
     pub fn interface(&mut self, eta_a: f32, eta_b: f32) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, None, None)
+        self.push_interface(eta_a, eta_b, None, None, None)
     }
 
     /// Adds a two-sided rough interface with GGX roughness in `[0, 1]`.
@@ -905,7 +1053,7 @@ impl OpticalGraphBuilder {
         eta_b: f32,
         roughness: f32,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None)
+        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None, None)
     }
 
     /// Adds a two-sided rough interface that also carries an authored
@@ -923,7 +1071,93 @@ impl OpticalGraphBuilder {
         roughness: f32,
         normal_variance: f32,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, Some((roughness, normal_variance)), None)
+        self.push_interface(
+            eta_a,
+            eta_b,
+            Some((roughness, normal_variance)),
+            None,
+            None,
+        )
+    }
+
+    /// Adds a two-sided rough interface whose GGX lobe is anisotropic.
+    ///
+    /// Anisotropy is compile-time metadata of the rough-capable interface: it
+    /// stretches the evaluated lobe along the rotated tangent axis without
+    /// adding a node, a parameter word, or a runtime override. A zero
+    /// anisotropy stores nothing, so this constructor with
+    /// [`InterfaceAnisotropy::ISOTROPIC`] is indistinguishable from
+    /// [`Self::rough_interface`], down to the topology hash.
+    pub fn anisotropic_rough_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+        anisotropy: InterfaceAnisotropy,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(
+            eta_a,
+            eta_b,
+            Some((roughness, 0.0)),
+            Some(anisotropy),
+            None,
+        )
+    }
+
+    /// Adds an anisotropic rough interface from raw values, rotating the
+    /// interface tangent frame by `rotation` radians.
+    ///
+    /// This is [`Self::anisotropic_rough_interface`] plus an unvalidated
+    /// rotation argument; both values are validated here and the rotation is
+    /// normalised into `(-PI, PI]`.
+    pub fn anisotropic_rough_interface_with_rotation(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+        anisotropy: f32,
+        rotation: f32,
+    ) -> Result<InterfacePort, OpticalError> {
+        // Diagnose against the identity this interface will receive.
+        let node = OpticalNodeId::new(self.next_id);
+        if !anisotropy.is_finite() {
+            return Err(invalid(node, "anisotropy", InvalidValueReason::NonFinite));
+        }
+        if !rotation.is_finite() {
+            return Err(invalid(node, "rotation", InvalidValueReason::NonFinite));
+        }
+        let anisotropy = InterfaceAnisotropy::new(anisotropy, rotation)
+            .map_err(|reason| invalid(node, "anisotropy", reason))?;
+        self.push_interface(
+            eta_a,
+            eta_b,
+            Some((roughness, 0.0)),
+            Some(anisotropy),
+            None,
+        )
+    }
+
+    /// Adds an anisotropic rough interface that also carries an authored
+    /// geometric normal variance.
+    ///
+    /// This is [`Self::rough_interface_with_variance`] plus anisotropy
+    /// metadata: the variance widens the lobe for specular anti-aliasing while
+    /// the anisotropy redistributes it, and neither adds a parameter word.
+    pub fn anisotropic_rough_interface_with_variance(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+        normal_variance: f32,
+        anisotropy: InterfaceAnisotropy,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(
+            eta_a,
+            eta_b,
+            Some((roughness, normal_variance)),
+            Some(anisotropy),
+            None,
+        )
     }
 
     /// Adds a two-sided interface that carries a thin dielectric film on its
@@ -939,7 +1173,7 @@ impl OpticalGraphBuilder {
         eta_b: f32,
         film: ThinFilm,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, None, Some(film))
+        self.push_interface(eta_a, eta_b, None, None, Some(film))
     }
 
     /// Adds a two-sided rough interface that also carries a thin dielectric
@@ -955,7 +1189,7 @@ impl OpticalGraphBuilder {
         roughness: f32,
         film: ThinFilm,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), Some(film))
+        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None, Some(film))
     }
 
     fn push_interface(
@@ -963,6 +1197,7 @@ impl OpticalGraphBuilder {
         eta_a: f32,
         eta_b: f32,
         rough: Option<(f32, f32)>,
+        anisotropy: Option<InterfaceAnisotropy>,
         film: Option<ThinFilm>,
     ) -> Result<InterfacePort, OpticalError> {
         let id = self.reserve_id()?;
@@ -973,6 +1208,24 @@ impl OpticalGraphBuilder {
             validate_unit(id, "normal_variance", normal_variance)?;
             if normal_variance != 0.0 {
                 self.interface_normal_variance.insert(id, normal_variance);
+            }
+        }
+        if let Some(anisotropy) = anisotropy {
+            // Anisotropy stretches a GGX lobe, so it is meaningless (and a
+            // contract violation) on a smooth interface.
+            if rough.is_none() {
+                return Err(invalid(
+                    id,
+                    "anisotropy",
+                    InvalidValueReason::AnisotropyRequiresRoughness,
+                ));
+            }
+            InterfaceAnisotropy::new(anisotropy.anisotropy, anisotropy.rotation)
+                .map_err(|reason| invalid(id, "anisotropy", reason))?;
+            // A zero anisotropy is not stored at all: it names the isotropic
+            // lobe, and storing it would change nothing but the hash.
+            if anisotropy.anisotropy != 0.0 {
+                self.interface_anisotropy.insert(id, anisotropy);
             }
         }
         self.nodes
@@ -1117,6 +1370,7 @@ impl OpticalGraphBuilder {
             root.node,
             self.interface_roughness,
             self.interface_normal_variance,
+            self.interface_anisotropy,
             self.interface_film,
             self.exterior,
         )?
@@ -1183,6 +1437,8 @@ pub enum InvalidValueReason {
     ZeroLength,
     /// The schema identity is reserved.
     ReservedSchema,
+    /// GGX anisotropy was authored on an interface that is not rough-capable.
+    AnisotropyRequiresRoughness,
 }
 
 /// A homogeneous, lossless dielectric film on the incident side of an
@@ -1569,6 +1825,7 @@ fn hash_program(
     nodes: &[OpticalNode],
     interface_roughness: &BTreeMap<OpticalNodeId, f32>,
     interface_normal_variance: &BTreeMap<OpticalNodeId, f32>,
+    interface_anisotropy: &BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
     interface_film: &BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 ) -> Result<OpticalGraphHash, OpticalError> {
@@ -1622,6 +1879,17 @@ fn hash_program(
                         debug_assert_ne!(*variance, 0.0);
                         hash.write_u8(0xF3);
                         hash.write_f32(*variance);
+                    }
+                    // Anisotropy is written only when non-zero and only on a
+                    // rough-capable interface, behind its own marker, so every
+                    // isotropic program keeps the exact byte stream it had
+                    // before anisotropy existed. The rotation is part of the
+                    // metadata because it rotates the lobe itself.
+                    if let Some(anisotropy) = interface_anisotropy.get(&id) {
+                        debug_assert_ne!(anisotropy.anisotropy, 0.0);
+                        hash.write_u8(0xF4);
+                        hash.write_f32(anisotropy.anisotropy);
+                        hash.write_f32(anisotropy.rotation);
                     }
                 }
                 // A film is written only when present, behind its own marker,
@@ -2506,5 +2774,168 @@ mod tests {
         let admitted = graph.admit(OpticalBudget::default()).unwrap();
         assert_eq!(admitted.interface_normal_variance(interface), 0.25);
         assert_eq!(admitted.hash().get(), authored.hash().get());
+    }
+
+    #[test]
+    fn interface_anisotropy_round_trips_and_zero_keeps_the_legacy_hash() {
+        fn program(anisotropy: Option<InterfaceAnisotropy>) -> OpticalProgram {
+            let mut builder = OpticalGraphBuilder::new();
+            let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+            let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+            let interface = match anisotropy {
+                Some(anisotropy) => builder
+                    .anisotropic_rough_interface(1.0, 1.5, 0.35, anisotropy)
+                    .unwrap(),
+                None => builder.rough_interface(1.0, 1.5, 0.35).unwrap(),
+            };
+            let medium = builder.medium([0.0; 3], 0.0).unwrap();
+            let root = builder.layer(top, bottom, interface, medium).unwrap();
+            builder.finish(root, OpticalBudget::default()).unwrap()
+        }
+        fn interface_of(program: &OpticalProgram) -> OpticalNodeId {
+            program
+                .nodes()
+                .iter()
+                .find_map(|node| matches!(node.op, OpticalOp::Interface { .. }).then_some(node.id))
+                .unwrap()
+        }
+
+        // An explicit zero anisotropy is the isotropic lobe: it must not add a
+        // single byte to the hash, so every legacy program keeps its identity.
+        let implicit = program(None);
+        let explicit_zero = program(Some(InterfaceAnisotropy::ISOTROPIC));
+        assert_eq!(implicit.hash().get(), explicit_zero.hash().get());
+        assert_eq!(
+            implicit.interface_anisotropy(interface_of(&implicit)),
+            None
+        );
+        assert_eq!(
+            implicit.interface_anisotropy_or_isotropic(interface_of(&implicit)),
+            InterfaceAnisotropy::ISOTROPIC
+        );
+
+        // Non-zero anisotropy participates in the cache key, including the
+        // rotation of the tangent frame.
+        let authored = program(Some(InterfaceAnisotropy::new(0.6, 0.0).unwrap()));
+        assert_ne!(authored.hash().get(), implicit.hash().get());
+        let interface = interface_of(&authored);
+        assert_eq!(
+            authored.interface_anisotropy(interface),
+            Some(InterfaceAnisotropy::new(0.6, 0.0).unwrap())
+        );
+        let rotated = program(Some(InterfaceAnisotropy::new(0.6, 0.9).unwrap()));
+        assert_ne!(rotated.hash().get(), authored.hash().get());
+        assert_ne!(
+            rotated.interface_anisotropy_or_isotropic(interface).rotation,
+            0.0
+        );
+
+        // Metadata survives the graph round trip that authoring lowers through.
+        let graph = OpticalGraph::from_program(&rotated).unwrap();
+        assert_eq!(
+            graph.interface_anisotropy(interface),
+            Some(InterfaceAnisotropy::new(0.6, 0.9).unwrap())
+        );
+        let admitted = graph.admit(OpticalBudget::default()).unwrap();
+        assert_eq!(admitted.hash().get(), rotated.hash().get());
+        assert_eq!(
+            admitted.interface_anisotropy_or_isotropic(interface),
+            InterfaceAnisotropy::new(0.6, 0.9).unwrap()
+        );
+    }
+
+    #[test]
+    fn interface_anisotropy_normalises_rotation_and_rejects_invalid_values() {
+        // A full turn names the same frame: normalising keeps one hash for one
+        // physical interface instead of bisecting the cache on 2*PI multiples.
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder
+            .anisotropic_rough_interface_with_rotation(1.0, 1.5, 0.35, 0.5, 2.0 * core::f32::consts::PI)
+            .unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        let program = builder.finish(root, OpticalBudget::default()).unwrap();
+        let interface = interface_of_program(&program);
+        let authored = program.interface_anisotropy_or_isotropic(interface);
+        assert_eq!(authored.anisotropy, 0.5);
+        assert_eq!(authored.rotation, 0.0);
+
+        // Four radians wraps into (-PI, PI].
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder
+            .anisotropic_rough_interface_with_rotation(1.0, 1.5, 0.35, 0.5, 4.0)
+            .unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        let program = builder.finish(root, OpticalBudget::default()).unwrap();
+        let authored = program.interface_anisotropy_or_isotropic(interface_of_program(&program));
+        assert!((authored.rotation - (4.0 - 2.0 * core::f32::consts::PI)).abs() < 1.0e-6);
+
+        assert!(matches!(
+            InterfaceAnisotropy::new(1.5, 0.0),
+            Err(InvalidValueReason::OutsideUnitInterval)
+        ));
+        assert!(matches!(
+            InterfaceAnisotropy::new(f32::NAN, 0.0),
+            Err(InvalidValueReason::NonFinite)
+        ));
+        assert!(matches!(
+            InterfaceAnisotropy::new(0.5, f32::INFINITY),
+            Err(InvalidValueReason::NonFinite)
+        ));
+
+        let mut builder = OpticalGraphBuilder::new();
+        assert!(matches!(
+            builder.anisotropic_rough_interface_with_rotation(1.0, 1.5, 0.35, 1.5, 0.0),
+            Err(OpticalError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            builder.anisotropic_rough_interface_with_rotation(1.0, 1.5, 0.35, 0.5, f32::NAN),
+            Err(OpticalError::InvalidValue { .. })
+        ));
+
+        // Anisotropy without the rough lobe it stretches is a contract
+        // violation, not silently ignored metadata.
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder.interface(1.0, 1.5).unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        let program = builder.finish(root, OpticalBudget::default()).unwrap();
+        let mut anisotropy = BTreeMap::new();
+        anisotropy.insert(
+            interface_of_program(&program),
+            InterfaceAnisotropy::new(0.5, 0.0).unwrap(),
+        );
+        let error = OpticalGraph::new_with_metadata(
+            program.nodes().to_vec(),
+            program.root(),
+            program.interface_roughness.clone(),
+            program.interface_normal_variance.clone(),
+            anisotropy,
+            program.interface_film.clone(),
+            program.exterior_medium(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            OpticalError::InvalidValue {
+                reason: InvalidValueReason::AnisotropyRequiresRoughness,
+                ..
+            }
+        ));
+    }
+
+    fn interface_of_program(program: &OpticalProgram) -> OpticalNodeId {
+        program
+            .nodes()
+            .iter()
+            .find_map(|node| matches!(node.op, OpticalOp::Interface { .. }).then_some(node.id))
+            .unwrap()
     }
 }

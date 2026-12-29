@@ -1490,6 +1490,9 @@ fn parse_parameter_value(
         LayerParameter::InterfaceEtaA
         | LayerParameter::InterfaceEtaB
         | LayerParameter::InterfaceRoughness
+        | LayerParameter::InterfaceAnisotropy
+        | LayerParameter::InterfaceRotation
+        | LayerParameter::NormalVariance
         | LayerParameter::MediumThickness => {
             LayerParameterValue::Scalar(parse_f32(value)?)
         }

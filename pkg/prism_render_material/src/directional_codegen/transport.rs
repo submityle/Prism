@@ -13,6 +13,7 @@
 use super::*;
 use std::collections::BTreeSet;
 use crate::directional_transport::DirectionalTransportPlan;
+use crate::optical::InterfaceAnisotropy;
 
 /// One optical layer resolved for the generated per-layer optics loop.
 struct OpticsLayer {
@@ -246,6 +247,9 @@ struct LayerInfo {
     /// Runtime GGX lobe branches of the interface: the full CPU lobe count for
     /// every rough-capable interface, one for a smooth interface.
     branches: usize,
+    /// Compile-time GGX anisotropy of the interface. An isotropic interface
+    /// emits exactly the isotropic body, so existing programs keep their bytes.
+    anisotropy: InterfaceAnisotropy,
 }
 
 /// View-side value of one `(source, scope)` transport node: emission and the
@@ -306,6 +310,13 @@ fn emit_dag_transport(
             } else {
                 1
             };
+            // Only rough-capable interfaces can carry anisotropy (the optical
+            // IR rejects it otherwise), so a smooth interface is isotropic.
+            let anisotropy = if rough_capable {
+                program.interface_anisotropy_or_isotropic(interface)
+            } else {
+                InterfaceAnisotropy::ISOTROPIC
+            };
             layer_of.insert(i, layers.len());
             layers.push(LayerInfo {
                 node: i,
@@ -315,6 +326,7 @@ fn emit_dag_transport(
                 bottom: indices[&bottom],
                 rough_capable,
                 branches,
+                anisotropy,
             });
         }
     }
@@ -356,6 +368,24 @@ fn emit_dag_transport(
         out.push_str(&format!(
             "let layer_mt{node}=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_n{n}.z)>=0.999),layer_n{n})); let layer_mb{node}=cross(layer_n{n},layer_mt{node}); let layer_ma{node}=max(prism_layer_filtered_alpha_sq(layer_rough{j},layer_var{j}),1.0e-4); let layer_md{node}=layer_ma{node}*layer_ma{node}-1.0;\n"
         ));
+        // The two GGX alphas of an anisotropic interface are the filtered alpha
+        // split by the anisotropy aspect ratio, so the variance filter keeps
+        // widening the lobe exactly like it does for the isotropic body. The
+        // aspect ratio and the frame rotation are compile-time constants and are
+        // baked as literals: no runtime trig, no extra uniform.
+        if !layer.anisotropy.is_isotropic() {
+            let aspect = crate::rough_transport::anisotropy_aspect(layer.anisotropy.anisotropy);
+            out.push_str(&format!(
+                "let layer_oas{node}={aspect:?};let layer_oax{node}=max(layer_ma{node}/layer_oas{node},1.0e-3);let layer_oay{node}=max(layer_ma{node}*layer_oas{node},1.0e-3);\n"
+            ));
+            if layer.anisotropy.rotation != 0.0 {
+                out.push_str(&format!(
+                    "let layer_ocr{node}={:?};let layer_osr{node}={:?};\n",
+                    layer.anisotropy.rotation.cos(),
+                    layer.anisotropy.rotation.sin()
+                ));
+            }
+        }
     }
     let root_source = indices[&program.root()];
     out.push_str("let layer_sv0=layer_view; let layer_sopen0=true;\n");
@@ -563,6 +593,33 @@ impl<'a> DagEmitter<'a> {
     /// Crosses one interface for the view ray: builds the branch normal (macro
     /// normal for smooth interfaces, GGX-perturbed per branch otherwise), maps
     /// the parent direction and applies the branch weight exactly once.
+    /// Local half-vector of one anisotropic GGX lobe branch, expressed in the
+    /// interface tangent frame. The lobe coordinate is stretched by the two
+    /// alphas before it is normalised, which is the anisotropic sampler of
+    /// `rough_transport::InterfaceAnisotropyGgx::lobe_normal`; `u1 == 1/2` stays
+    /// the pole and an isotropic interface never reaches this code at all.
+    fn aniso_lobe_local(
+        &self,
+        layer: &LayerInfo,
+        local: &str,
+        u1: &str,
+        cos_phi: &str,
+        sin_phi: &str,
+    ) -> String {
+        let node = layer.node;
+        let (x, y) = if layer.anisotropy.rotation == 0.0 {
+            (format!("{local}_lx*{local}_li"), format!("{local}_ly*{local}_li"))
+        } else {
+            (
+                format!("({local}_lx*layer_ocr{node}-{local}_ly*layer_osr{node})*{local}_li"),
+                format!("({local}_lx*layer_osr{node}+{local}_ly*layer_ocr{node})*{local}_li"),
+            )
+        };
+        format!(
+            "let {local}_st=sqrt({u1}/(1.0-{u1}));let {local}_lx=layer_oax{node}*{local}_st*{cos_phi};let {local}_ly=layer_oay{node}*{local}_st*{sin_phi};let {local}_li=1.0/sqrt(1.0+{local}_lx*{local}_lx+{local}_ly*{local}_ly);let {local}=vec3<f32>({x},{y},{local}_li);"
+        )
+    }
+
     fn emit_view_scope(&mut self, out: &mut String, parent: usize, child: usize, layer: &LayerInfo) {
         let (n, j, m) = (layer.top, layer.interface, layer.medium);
         let parent_ray = self.view_ray(parent);
@@ -577,7 +634,19 @@ impl<'a> DagEmitter<'a> {
             out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_n{n},layer_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_so{child}=layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n"));
         } else {
             let node = layer.node;
-            out.push_str(&format!("let layer_u1{child}=layer_lobe_u1[layer_b{child}]; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_fr{j}>1.0e-6) {{ let layer_theta{child}=sqrt((1.0-layer_u1{child})/(1.0+layer_md{node}*layer_u1{child})); let layer_stheta{child}=sqrt(max(0.0,1.0-layer_theta{child}*layer_theta{child})); let layer_loc{child}=vec3<f32>(layer_stheta{child}*layer_cphi{child},layer_stheta{child}*layer_sphi{child},layer_theta{child}); layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
+            let local = format!("layer_loc{child}");
+            let lobe = if layer.anisotropy.is_isotropic() {
+                format!("let layer_theta{child}=sqrt((1.0-layer_u1{child})/(1.0+layer_md{node}*layer_u1{child})); let layer_stheta{child}=sqrt(max(0.0,1.0-layer_theta{child}*layer_theta{child})); let {local}=vec3<f32>(layer_stheta{child}*layer_cphi{child},layer_stheta{child}*layer_sphi{child},layer_theta{child});")
+            } else {
+                self.aniso_lobe_local(
+                    layer,
+                    &local,
+                    &format!("layer_u1{child}"),
+                    &format!("layer_cphi{child}"),
+                    &format!("layer_sphi{child}"),
+                )
+            };
+            out.push_str(&format!("let layer_u1{child}=layer_lobe_u1[layer_b{child}]; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_fr{j}>1.0e-6) {{ {lobe} layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
             out.push_str(&format!("let layer_vm{child}=prism_layer_map_interface({parent_ray},layer_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
             out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},layer_fr{j},layer_abs{m},layer_thickness{m},true); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
@@ -662,23 +731,39 @@ impl<'a> DagEmitter<'a> {
                         self.light_view_open(scope),
                         self.light_ray_open(scope)
                     );
-                    emit_layer_geometry(
-                        out,
-                        id,
-                        layer.interface,
-                        &normal,
-                        &parent_view,
-                        &format!("{parent_ray}.direction"),
-                    );
-                    emit_reflection_lobe(
-                        out,
-                        id,
-                        &normal,
-                        &parent_view,
-                        &parent_ray,
-                        layer.interface,
-                        &open,
-                    );
+                    if layer.anisotropy.is_isotropic() {
+                        emit_layer_geometry(
+                            out,
+                            id,
+                            layer.interface,
+                            &normal,
+                            &parent_view,
+                            &format!("{parent_ray}.direction"),
+                        );
+                        emit_reflection_lobe(
+                            out,
+                            id,
+                            &normal,
+                            &parent_view,
+                            &parent_ray,
+                            layer.interface,
+                            &open,
+                        );
+                    } else {
+                        // The anisotropic tail evaluates both Smith lambdas on
+                        // the anisotropy axes, so the isotropic geometry block
+                        // (`layer_lv`/`layer_ll`) is neither needed nor emitted.
+                        emit_anisotropic_reflection_lobe(
+                            out,
+                            id,
+                            &normal,
+                            &parent_view,
+                            &parent_ray,
+                            layer.interface,
+                            &open,
+                            layer.anisotropy,
+                        );
+                    }
                 }
                 let top_beam = top_value.beam.clone();
                 if branched {
@@ -792,7 +877,19 @@ impl<'a> DagEmitter<'a> {
             out.push_str(&format!("let layer_l_wv{child}=prism_layer_branch_weight({parent_view},layer_n{n},layer_n{n},layer_l_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_l_wl{child}=prism_layer_branch_weight({parent_ray}.direction,layer_n{n},layer_n{n},layer_l_lm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false); let layer_l_so{child}=layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n"));
         } else {
             let node = layer.node;
-            out.push_str(&format!("let layer_l_u{child}=layer_lobe_u1[layer_lb{child}]; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_fr{j}>1.0e-6) {{ let layer_l_theta{child}=sqrt((1.0-layer_l_u{child})/(1.0+layer_md{node}*layer_l_u{child})); let layer_l_stheta{child}=sqrt(max(0.0,1.0-layer_l_theta{child}*layer_l_theta{child})); let layer_l_loc{child}=vec3<f32>(layer_l_stheta{child}*layer_l_c{child},layer_l_stheta{child}*layer_l_s{child},layer_l_theta{child}); let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
+            let local = format!("layer_l_loc{child}");
+            let lobe = if layer.anisotropy.is_isotropic() {
+                format!("let layer_l_theta{child}=sqrt((1.0-layer_l_u{child})/(1.0+layer_md{node}*layer_l_u{child})); let layer_l_stheta{child}=sqrt(max(0.0,1.0-layer_l_theta{child}*layer_l_theta{child})); let {local}=vec3<f32>(layer_l_stheta{child}*layer_l_c{child},layer_l_stheta{child}*layer_l_s{child},layer_l_theta{child});")
+            } else {
+                self.aniso_lobe_local(
+                    layer,
+                    &local,
+                    &format!("layer_l_u{child}"),
+                    &format!("layer_l_c{child}"),
+                    &format!("layer_l_s{child}"),
+                )
+            };
+            out.push_str(&format!("let layer_l_u{child}=layer_lobe_u1[layer_lb{child}]; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_fr{j}>1.0e-6) {{ {lobe} let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
             out.push_str(&format!("let layer_l_vm{child}=prism_layer_map_interface({parent_view},layer_l_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}=prism_layer_map_interface({parent_ray}.direction,layer_hln{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
             out.push_str(&format!("let layer_l_wv{child}=prism_layer_branch_weight({parent_view},layer_n{n},layer_l_hn{child},layer_l_vm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},true); let layer_l_wl{child}=prism_layer_branch_weight({parent_ray}.direction,layer_n{n},layer_hln{child},layer_l_lm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},false); let layer_l_so{child}={}*layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
@@ -892,6 +989,73 @@ fn emit_layer_geometry(
 ) {
     out.push_str(&format!(
         "let layer_ac{id}=clamp(layer_fr{interface},0.0,1.0);let layer_ac2_{id}=layer_ac{id}*layer_ac{id};let layer_vc{id}=clamp(dot({view},{normal}),0.0,1.0);let layer_lc{id}=clamp(dot({light},{normal}),0.0,1.0);let layer_lv{id}=select(0.5*(sqrt(1.0+layer_ac2_{id}*layer_ac2_{id}*max(0.0,1.0-layer_vc{id}*layer_vc{id})/max(layer_vc{id}*layer_vc{id},1.0e-12))-1.0),1.0e6,layer_vc{id}<=1.0e-6);let layer_ll{id}=select(0.5*(sqrt(1.0+layer_ac2_{id}*layer_ac2_{id}*max(0.0,1.0-layer_lc{id}*layer_lc{id})/max(layer_lc{id}*layer_lc{id},1.0e-12))-1.0),1.0e6,layer_lc{id}<=1.0e-6);"
+    ));
+}
+
+/// Anisotropic twin of `emit_reflection_lobe`. The two alphas are the same
+/// filtered interface roughness split by the anisotropy aspect ratio, the half
+/// vector and both directions are projected on the interface tangent frame and
+/// rotated onto the anisotropy axes, and the anisotropic NDF plus the
+/// height-correlated Smith term are evaluated there. Both reduce to the
+/// isotropic expressions when `alpha_t == alpha_b`, so the two emitted forms
+/// agree; an isotropic interface never reaches this function and keeps the
+/// isotropic bytes.
+fn emit_anisotropic_reflection_lobe(
+    out: &mut String,
+    id: usize,
+    normal: &str,
+    view: &str,
+    light: &str,
+    interface: usize,
+    open: &str,
+    anisotropy: InterfaceAnisotropy,
+) {
+    out.push_str(&format!(
+        "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});let layer_rch{id}=clamp(layer_rvh{id},0.0,1.0);let layer_rst{id}=(1.0-layer_rch{id}*layer_rch{id})/(layer_eta{interface}*layer_eta{interface});let layer_rct{id}=sqrt(max(0.0,1.0-layer_rst{id}));let layer_rrs{id}=(layer_rch{id}-layer_eta{interface}*layer_rct{id})/max(layer_rch{id}+layer_eta{interface}*layer_rct{id},1.0e-6);let layer_rrp{id}=(layer_eta{interface}*layer_rch{id}-layer_rct{id})/max(layer_eta{interface}*layer_rch{id}+layer_rct{id},1.0e-6);let layer_rF{id}=select(1.0,0.5*(layer_rrs{id}*layer_rrs{id}+layer_rrp{id}*layer_rrp{id}),layer_rst{id}<1.0);"
+    ));
+    // Filtered alpha split by the aspect ratio, floored exactly like the CPU
+    // `rough_transport::anisotropy_to_alpha`.
+    let aspect = crate::rough_transport::anisotropy_aspect(anisotropy.anisotropy);
+    out.push_str(&format!(
+        "let layer_rq{id}=max(layer_fr{interface}*layer_fr{interface},1.0e-4);let layer_rat{id}=max(layer_rq{id}/{aspect:?},1.0e-3);let layer_rab{id}=max(layer_rq{id}*{aspect:?},1.0e-3);"
+    ));
+    out.push_str(&format!(
+        "let layer_rt{id}=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_rn{id}.z)>=0.999),layer_rn{id}));let layer_rb{id}=cross(layer_rn{id},layer_rt{id});"
+    ));
+    out.push_str(&format!(
+        "let layer_rhx{id}=dot(layer_rh{id},layer_rt{id});let layer_rhy{id}=dot(layer_rh{id},layer_rb{id});let layer_rvx{id}=dot(layer_rv{id},layer_rt{id});let layer_rvy{id}=dot(layer_rv{id},layer_rb{id});let layer_rlx{id}=dot(layer_rl{id},layer_rt{id});let layer_rly{id}=dot(layer_rl{id},layer_rb{id});"
+    ));
+    // Projected local coordinates rotated by `-rotation` onto the anisotropy
+    // axes: the identity when the frame is not rotated.
+    let (cos, sin) = (anisotropy.rotation.cos(), anisotropy.rotation.sin());
+    let axes = |vector: &str| -> (String, String) {
+        if anisotropy.rotation == 0.0 {
+            (format!("{vector}x{id}"), format!("{vector}y{id}"))
+        } else {
+            (
+                format!("({vector}x{id}*{cos:?}+{vector}y{id}*{sin:?})"),
+                format!("({vector}y{id}*{cos:?}-{vector}x{id}*{sin:?})"),
+            )
+        }
+    };
+    let (hx, hy) = axes("layer_rh");
+    let (vx, vy) = axes("layer_rv");
+    let (lx, ly) = axes("layer_rl");
+    let slope = |along: &str, across: &str| {
+        format!(
+            "((layer_rat{id}*{along})*(layer_rat{id}*{along})+(layer_rab{id}*{across})*(layer_rab{id}*{across}))"
+        )
+    };
+    out.push_str(&format!(
+        "let layer_ran{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rad{id}=layer_rat{id}*layer_rab{id}*(({hx}/layer_rat{id})*({hx}/layer_rat{id})+({hy}/layer_rab{id})*({hy}/layer_rab{id})+layer_ran{id}*layer_ran{id});let layer_rd{id}=1.0/max(3.14159274*layer_rad{id}*layer_rad{id},1.0e-8);"
+    ));
+    out.push_str(&format!(
+        "let layer_rlv{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rco{id}*layer_rco{id},1.0e-12),0.0))-1.0),layer_rco{id}<=1.0e-6);let layer_rll{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rci{id}*layer_rci{id},1.0e-12),0.0))-1.0),layer_rci{id}<=1.0e-6);",
+        slope(&vx, &vy),
+        slope(&lx, &ly),
+    ));
+    out.push_str(&format!(
+        "let layer_rr{id}=select(0.0,layer_rd{id}*(1.0/(1.0+layer_rlv{id}+layer_rll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),layer_rci{id}>0.0 && layer_rco{id}>0.0 && layer_rnh{id}>0.0 && layer_rvh{id}>0.0 && layer_fr{interface}>1.0e-6 && ({open}) && dot(layer_rl{id},layer_geometry_normal)>0.0 && dot(layer_rv{id},layer_geometry_normal)>0.0);"
     ));
 }
 

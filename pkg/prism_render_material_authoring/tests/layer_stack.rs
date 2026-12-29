@@ -212,7 +212,7 @@ fn parameter_descriptors_expose_units_color_space_ranges_and_dynamic_flags() {
     }
 
     // Descriptor metadata, kind predicates and names are self-consistent.
-    assert_eq!(LayerParameter::ALL.len(), 8);
+    assert_eq!(LayerParameter::ALL.len(), 10);
     let names: BTreeSet<_> = LayerParameter::ALL.iter().map(|p| p.name()).collect();
     assert_eq!(names.len(), LayerParameter::ALL.len());
     for parameter in LayerParameter::ALL {
@@ -251,6 +251,33 @@ fn parameter_descriptors_expose_units_color_space_ranges_and_dynamic_flags() {
     );
     assert_eq!(LayerParameter::MediumAbsorption.name(), "medium_absorption");
     assert_eq!(LayerParameter::MediumThickness.name(), "medium_thickness");
+    assert_eq!(
+        LayerParameter::InterfaceAnisotropy.name(),
+        "interface_anisotropy"
+    );
+    assert_eq!(
+        LayerParameter::InterfaceRotation.name(),
+        "interface_rotation"
+    );
+    // Both anisotropy parameters are static: they change the emitted lobe, so
+    // they belong to the permutation-invalidating set, not to the runtime
+    // override catalogue.
+    for parameter in [
+        LayerParameter::InterfaceAnisotropy,
+        LayerParameter::InterfaceRotation,
+    ] {
+        let descriptor = parameter.descriptor();
+        assert_eq!(descriptor.materialx_type, "float");
+        assert!(!descriptor.dynamic);
+        assert!(descriptor.affects_permutation);
+    }
+    assert_eq!(
+        LayerParameter::ALL
+            .iter()
+            .filter(|parameter| parameter.is_dynamic())
+            .count(),
+        6
+    );
 }
 
 #[test]
@@ -2540,5 +2567,208 @@ fn preview_blocks_when_bound_directional_source_exceeds_fixed_budget() {
     assert_eq!(
         offered.report.costs.get(&CompileResource::OpticalSourceBytes),
         preview.report.costs.get(&CompileResource::OpticalSourceBytes)
+    );
+}
+
+#[test]
+fn interface_anisotropy_parameters_round_trip_and_reject_out_of_range_values() {
+    let mut stack = two_layer_stack();
+    // Defaults are the isotropic identity on both parameters.
+    assert_eq!(stack.layers()[0].interface_anisotropy(), 0.0);
+    assert_eq!(stack.layers()[0].interface_rotation(), 0.0);
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::InterfaceAnisotropy,
+            LayerParameterValue::Scalar(0.4),
+        )
+        .expect("valid anisotropy");
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::InterfaceRotation,
+            LayerParameterValue::Scalar(-0.75),
+        )
+        .expect("valid rotation");
+    let coat = &stack.layers()[0];
+    assert_eq!(coat.interface_anisotropy(), 0.4);
+    assert_eq!(coat.interface_rotation(), -0.75);
+    assert_eq!(
+        coat.parameter(LayerParameter::InterfaceAnisotropy).unwrap(),
+        LayerParameterValue::Scalar(0.4)
+    );
+    assert_eq!(
+        coat.parameter(LayerParameter::InterfaceRotation).unwrap(),
+        LayerParameterValue::Scalar(-0.75)
+    );
+
+    // Untrusted range rejection goes through the same descriptor ranges the
+    // runtime override API uses.
+    for (parameter, value) in [
+        (LayerParameter::InterfaceAnisotropy, 1.5f32),
+        (LayerParameter::InterfaceAnisotropy, -0.1),
+        (LayerParameter::InterfaceAnisotropy, f32::NAN),
+        (LayerParameter::InterfaceRotation, 3.5),
+        (LayerParameter::InterfaceRotation, -3.5),
+        (LayerParameter::InterfaceRotation, f32::INFINITY),
+    ] {
+        let mut candidate = stack.clone();
+        let error = candidate
+            .set_parameter("coat", parameter, LayerParameterValue::Scalar(value))
+            .expect_err("out-of-range value must be rejected");
+        match error {
+            LayerStackError::InvalidValue {
+                parameter: reported,
+                ..
+            } => assert_eq!(reported, parameter),
+            other => panic!("unexpected error for {parameter:?}: {other:?}"),
+        }
+        // A rejected edit leaves the stack unchanged.
+        assert_eq!(candidate.layers()[0].interface_anisotropy(), 0.4);
+        assert_eq!(candidate.layers()[0].interface_rotation(), -0.75);
+    }
+    // Range boundaries are accepted.
+    let mut edge = stack.clone();
+    for (parameter, value) in [
+        (LayerParameter::InterfaceAnisotropy, 0.0f32),
+        (LayerParameter::InterfaceAnisotropy, 1.0),
+        (LayerParameter::InterfaceRotation, -3.141_592_7),
+        (LayerParameter::InterfaceRotation, 3.141_592_7),
+    ] {
+        edge.set_parameter("coat", parameter, LayerParameterValue::Scalar(value))
+            .expect("boundary value is inside the closed range");
+    }
+
+    // The XML extension always writes both inputs and reads them back.
+    let xml = stack.to_xml().expect("serialised stack");
+    assert!(
+        xml.contains("name=\"interface_anisotropy\""),
+        "anisotropy must be written: {xml}"
+    );
+    assert!(
+        xml.contains("name=\"interface_rotation\""),
+        "rotation must be written: {xml}"
+    );
+    let parsed = LayerStack::from_xml(&xml).expect("round-trip");
+    assert_eq!(parsed, stack);
+    assert_eq!(parsed.layers()[0].interface_anisotropy(), 0.4);
+    assert_eq!(parsed.layers()[0].interface_rotation(), -0.75);
+
+    // A document written before anisotropy existed has neither input and keeps
+    // the isotropic default.
+    let legacy = xml
+        .replace(
+            &format!("<input name=\"interface_anisotropy\" type=\"float\" value=\"0.4\" />"),
+            "",
+        )
+        .replace(
+            &format!("<input name=\"interface_rotation\" type=\"float\" value=\"-0.75\" />"),
+            "",
+        );
+    if legacy != xml {
+        let parsed = LayerStack::from_xml(&legacy).expect("legacy document still parses");
+        assert_eq!(parsed.layers()[0].interface_anisotropy(), 0.0);
+        assert_eq!(parsed.layers()[0].interface_rotation(), 0.0);
+    }
+    // A non-finite literal is rejected with the parameter-specific error
+    // instead of a generic parse failure.
+    let non_finite = xml.replace(
+        "name=\"interface_anisotropy\" type=\"float\" value=\"0.4\"",
+        "name=\"interface_anisotropy\" type=\"float\" value=\"NaN\"",
+    );
+    if non_finite != xml {
+        let error = LayerStack::from_xml(&non_finite).expect_err("NaN anisotropy is rejected");
+        match error {
+            LayerStackError::InvalidValue { parameter, .. } => {
+                assert_eq!(parameter, LayerParameter::InterfaceAnisotropy);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn lowered_interface_anisotropy_changes_the_program_only_when_non_zero() {
+    let base = two_layer_stack();
+    let profile = capable_profile(&[4]);
+    let isotropic = base.preview(&profile);
+    let isotropic_hash = isotropic
+        .report
+        .topology_hash
+        .expect("admitted topology hash");
+
+    // Explicitly authored zero anisotropy is the isotropic identity: the
+    // program hash and the generated body must not change at all.
+    let mut zero = base.clone();
+    zero.set_parameter(
+        "coat",
+        LayerParameter::InterfaceAnisotropy,
+        LayerParameterValue::Scalar(0.0),
+    )
+    .unwrap();
+    zero.set_parameter(
+        "coat",
+        LayerParameter::InterfaceRotation,
+        LayerParameterValue::Scalar(0.0),
+    )
+    .unwrap();
+    let zero_preview = zero.preview(&profile);
+    assert_eq!(
+        zero_preview.report.topology_hash,
+        Some(isotropic_hash),
+        "an authored zero anisotropy must keep the previous program hash"
+    );
+    assert_eq!(
+        zero_preview.response_source, isotropic.response_source,
+        "an authored zero anisotropy must keep the exact generated body"
+    );
+
+    // Non-zero anisotropy is a permutation change: different hash, and the
+    // generated body carries the anisotropic lobe.
+    let mut stretched = base.clone();
+    stretched
+        .set_parameter(
+            "coat",
+            LayerParameter::InterfaceAnisotropy,
+            LayerParameterValue::Scalar(0.6),
+        )
+        .unwrap();
+    let stretched_preview = stretched.preview(&profile);
+    let stretched_hash = stretched_preview
+        .report
+        .topology_hash
+        .expect("admitted anisotropic topology");
+    assert_ne!(
+        stretched_hash, isotropic_hash,
+        "non-zero anisotropy must change the program hash"
+    );
+    let isotropic_body = isotropic.response_source.as_deref().unwrap_or_default();
+    let stretched_body = stretched_preview.response_source.as_deref().unwrap_or_default();
+    assert!(
+        !isotropic_body.contains("layer_oax"),
+        "the isotropic stack must not carry anisotropy code"
+    );
+    assert!(
+        stretched_body.contains("layer_oax") && stretched_body.contains("layer_rat"),
+        "the anisotropic stack must lower into the anisotropic lobe"
+    );
+
+    // Rotation alone is a distinct permutation of the same anisotropy.
+    let mut rotated = stretched.clone();
+    rotated
+        .set_parameter(
+            "coat",
+            LayerParameter::InterfaceRotation,
+            LayerParameterValue::Scalar(0.5),
+        )
+        .unwrap();
+    let rotated_hash = rotated
+        .preview(&profile)
+        .report
+        .topology_hash
+        .expect("admitted rotated topology");
+    assert_ne!(
+        rotated_hash, stretched_hash,
+        "the frame rotation must change the program hash"
     );
 }

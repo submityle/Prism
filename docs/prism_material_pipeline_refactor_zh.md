@@ -3669,6 +3669,80 @@ WGSL 提升的瓣框架直接用 `alpha_sq`，两侧只到约 1 ulp 一致（方
 `1e-3` 与 WGSL 反射瓣下限 `1e-4` 的既有差异未动（roughness ≥ ~0.032 时一致）；④未做 GPU 数值验证，
 只有 naga 与文本一致性；⑤间接光/SSR 不消费该方差。
 
+#### 17.7.51 L14（三）：分层接口的各向异性 GGX 波瓣（2026-12-29）
+
+分层栈里除终端表面之外，真正决定高光形状的第二个自由度是**接口**的微表面分布。此前接口只有各向同
+性粗糙度（`interface_roughness` + 前者引入的法线方差）；本节把 OpenPBR 的各向异性映射接进接口，
+形成"方向性高光 + 各向同性能量积分"的分层模型。
+
+**光学 IR（静态、影响置换，不做运行时覆盖）**：
+
+- `InterfaceAnisotropy { anisotropy, rotation }`，`ISOTROPIC` 常量与 `new(anisotropy, rotation)`；非有限值
+  与 `anisotropy ∉ [0,1]` 拒绝；**旋转做归一化**（`(-π, π]`）而不是拒绝——转一整圈是同一朝向，归一化让
+  program hash 稳定。
+- `OpticalGraph`/`OpticalProgram` 各带 `interface_anisotropy(node)` / `interface_anisotropy_or_isotropic`、
+  `from_program` 保留；只有 rough-capable 接口携带，否则 `InvalidValueReason::AnisotropyRequiresRoughness`。
+- 构造器：`anisotropic_rough_interface`（旋转 0）、`anisotropic_rough_interface_with_rotation`、
+  `anisotropic_rough_interface_with_variance`（与法线方差组合）；五个既有构造器都不写映射，所以既有
+  program hash 与文本逐字节不变。非零各向异性在 hash 里写新标记 `0xF4`。
+
+**公式（CPU 与生成 WGSL 同一表达式，复用 OpenPBR remap）**：
+
+```
+alpha   = max(roughness², 1e-3)
+aspect  = sqrt(max(1 - 0.9·anisotropy, 1e-4))
+alpha_t = max(alpha / aspect, 1e-3),  alpha_b = max(alpha · aspect, 1e-3)
+D_aniso : rad = alpha_t·alpha_b·((h_x/alpha_t)² + (h_y/alpha_b)² + h_z²),  D = 1/max(π·rad², 1e-8)
+Lambda(w) = 0.5·(sqrt(1 + ((alpha_t w_x)² + (alpha_b w_y)²)/w_z²) - 1),  G2 = 1/(1 + Λv + Λl)
+lobe    : tanθ = sqrt(u1/(1-u1)); x = alpha_t·tanθ·cosφ, y = alpha_b·tanθ·sinφ, 归一化后转 +rotation
+```
+
+- 采样坐标仍是**同一张确定性表**（`ggx_lobe_sampling(index, 8)` 取 u1 极角、u2 方位），因此各向异性只改变
+  分布形状不改变坐标序列；`alpha_t = alpha_b = alpha` 时代数恒等于旧的各向同性公式，代码对 isotropic
+  接口**短路回 `ggx_lobe_normal`**，所以 `anisotropy == 0` 对每个 index/count/roughness 都位精确
+  （用 `to_bits` 钉住 roughness {0, 1e-8, 0.05, 0.1, 0.35, 0.6, 0.9, 1.0} × count {1,2,4,8}）。
+- 高度相关 Smith 必须**先求和再取倒数**（朴素写法有 2 ULP 的非对称误差，已实测）。
+- CPU 侧集中在 `rough_transport::InterfaceAnisotropyGgx`（`ndf`/`smith_g2`/`lobe_normal`/
+  `equivalent_isotropic_roughness`）；`layered.rs` 用它算接口瓣法线与连续接口反射瓣。
+- WGSL 侧在 `directional_codegen/transport.rs`：每接口提升的正交框架 + 烘焙旋转字面量、
+  `aniso_lobe_local`、`emit_anisotropic_reflection_lobe`；选择是**编译期按接口**决定，不是运行时分支，
+  这正是各向同性体积保持不变的原因。
+
+**刻意近似（已在模块文档与代码注释里写明）**：共享能量积分——`prism_layer_branch_weight` /
+`interface_branch_weight`、`lobe_table`/`prism_layer_lobe_table`、`internal_return_factor`、
+多次散射增益与 albedo 链——**保持各向同性**，用等价各向同性粗糙度 `(alpha_t·alpha_b)^0.25` 求值。
+因此各向异性只重新分布高光形状，不改变每条分支的能量分配。把它们各向同性地表化需要新 shader 原语，
+并会突破 64 KiB 预算。
+
+**作者**：新增两个参数 `InterfaceAnisotropy`（`0..=1`）与 `InterfaceRotation`（`-π..π`），
+`LayerParameter::ALL` 为 10；两者都是**静态**（`dynamic: false`、`affects_permutation: true`），
+不进 `is_dynamic`、不给运行时覆盖名（仍 6 个）。XML 总是写出、缺失默认 0、越界/非有限报
+`InvalidValue`；`lower()` 仅在各向异性非零时才走各向异性构造器——**零各向异性栈保持原 program hash**。
+
+**体积**（各向同性 bound **不变**，已由测试钉住；全部各向异性 anisotropy 0.85 / rotation 0.4 / r 0.35）：
+
+| 层数 | 各向同性 bound | 全各向异性 bound | transport 部分 |
+|---|---|---|---|
+| 2 | 30416 | 33411 | 22794 |
+| 3 | 41414 | 45923 | 31462 |
+| 4 | 52324 | 58319 | 40017 |
+
+约 +1500 B/各向异性接口。**5 层全各向异性会超 64 KiB 硬上限**（`compile_bound_directional_response_body`
+报 `OpticalCodegenError::SourceTooLarge`，外推 ≈70.7 KiB）；按设计本轮**不悄悄降质**，测试断言这条拒绝。
+混合栈在约 ≤4 个各向异性接口内仍在上限内，5 层带一个各向异性接口没问题。
+
+**编辑器**：`prism_editor_app/src/desktop_ui/material_panel.rs` 的 `parse_parameter_value` 补上
+`InterfaceAnisotropy`/`InterfaceRotation`，并顺带补上前一轮漏掉的 `NormalVariance`
+（同一个 `Scalar` 分支），否则面板在新增参数时会因 E0004 无法编译。
+
+**验证**：material `--lib` 1079、authoring `--lib --tests` 200、layered `--lib layered` 61、
+`prism_editor_app --lib` 107、shading 六个分层集成二进制 47 全绿；naga 30 对 2/3 层各向异性
+（anisotropy {0, 0.3, 0.9} × roughness {0.1, 0.6} × rotation {0, −0.7, 2.0}）parse+validate。
+
+**限制**：①各向异性是**静态**的（要运行时覆盖需新增动态槽、ABI 与运行时分支）；②能量积分仍各向同性；
+③各向异性属于**接口**而非表面（表面各向异性 GGX 已存在于 `gi/anisotropy`）；④**光谱渲染不在本轮范围**——
+各向异性按 RGB 传输求值，没有任何波长依赖。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
