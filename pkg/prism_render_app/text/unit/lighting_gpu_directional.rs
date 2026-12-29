@@ -1207,18 +1207,33 @@ fn build_glint_stack(
 //
 // IGNORED, measured failure. The glint-free limit of the same fixture agrees
 // exactly (`density = 0` reproduces the single-lobe response on both sides, so
-// the layered machinery itself is fine), but any non-zero density departs by
-// about six percent on the direct lane of the first interface:
+// the layered machinery itself is fine), but any non-zero density departs on the
+// direct lane of the first interface:
 // `glint_d0.5_s0.5_boundfalse: lane 0 GPU 1.2732395 CPU 1.3583211, abs 0.0851`.
-// A constant probe (`layer_gr := 0.123456`) left the GPU value bit-identical,
-// so the branch-weight register is not what this lane reads; the remaining
-// suspects are the shared Smith/NDF integrals that still consume the authored
-// roughness (`emit_layer_geometry`'s `layer_ac`) instead of the mixture's
-// equivalent roughness, and the Fresnel the mixture shares. Until that is
-// resolved the emission is bounded (see the white-furnace test in
-// `layered::tests`) but not bit-comparable with the reference evaluator, so the
-// test stays present and skipped rather than silently deleted.
-#[ignore = "glinted GPU/CPU response is 6% apart on the direct lane; see the comment"]
+//
+// A grid probe narrows this to one term. The GPU lands on
+// `1.2732395 = ROUGH_LIGHT[0] / pi` for every density (0.25/0.5/0.75), scale
+// (0.1/0.5/0.9), interface roughness (0.4/0.8) and layer count (1/2), while the
+// oracle moves from 1.308 to 28.245; that constant is exactly the Lambert term
+// for albedo one, so the glinted interface contributes no specular reflection at
+// all. `transmission` meanwhile matches the oracle bit-for-bit (relative error
+// 0.00000) in every glint case, so `eta`/`abs`/`thickness` and the layer
+// transport around them are intact. Zeroing the top surface's `base_color`
+// leaves the GPU at `1e-7` where the oracle keeps `0.0777`. Only the glinted
+// specular lobe is lost.
+//
+// The emitted body was dumped and read rather than guessed at:
+// `emit_glint_reflection_lobe` does emit `layer_rgr{id} = layer_fr{interface} *
+// sqrt(scale)`, the per-sub-lobe NDF/Smith lambdas and the `layer_rr{id}` select,
+// with the authored roughness still present as the static literal
+// `layer_rough{interface}`. So the loss happens at runtime in the shared helpers
+// the lobe feeds, not in the mixture expression: the remaining candidates are the
+// `layer_fr{interface} > 1e-6`-style guard on the interface alpha and the
+// `layer_sopen`/beams accumulation gate, which the isotropic path exercises with
+// different values. Settling it needs an instrumented response that writes
+// `layer_rr{id}` and the guard bits out, not another value-only comparison, which
+// is why the test stays present and skipped rather than loosened to hide the gap.
+#[ignore = "the glinted specular lobe is dropped on the GPU direct lane; see the comment"]
 #[test]
 fn physical_gpu_glinted_layers_match_cpu_across_density_and_scale() {
     use prism_render_material::InterfaceGlint;
