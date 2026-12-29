@@ -1044,3 +1044,656 @@ fn material_panel_edit_fields_commit_through_focus_and_enter() {
         assert!(panel.status().contains("error:"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Publish action: gate refusals, both-file export and I/O failures.
+//
+// The crate has no JSON dependency, so the manifest is proven to parse by the
+// minimal strict reader below; it rejects trailing content, duplicate keys and
+// malformed escapes instead of matching substrings.
+// ---------------------------------------------------------------------------
+
+use super::material_panel::MaterialPublishOutcome;
+use prism_render_material_authoring::compile_report::{CompileObservation, CompileResource};
+use prism_render_material_authoring::LayerStackPublishRejection;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Auto-removed unique temporary directory.
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "prism-material-publish-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).expect("create publish directory");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn directory_entries(dir: &Path) -> Vec<String> {
+    let mut entries = fs::read_dir(dir)
+        .expect("read publish directory")
+        .map(|entry| {
+            entry
+                .expect("directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries
+}
+
+fn read_file(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+/// Parsed JSON value of the minimal reader.
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Array(Vec<Json>),
+    Object(BTreeMap<String, Json>),
+}
+
+impl Json {
+    fn parse(text: &str) -> Self {
+        let mut reader = JsonReader {
+            bytes: text.as_bytes(),
+            index: 0,
+        };
+        let value = reader.value();
+        reader.whitespace();
+        assert_eq!(
+            reader.index,
+            reader.bytes.len(),
+            "trailing content after JSON value"
+        );
+        value
+    }
+
+    fn get(&self, key: &str) -> &Self {
+        self.object()
+            .get(key)
+            .unwrap_or_else(|| panic!("missing JSON key {key}"))
+    }
+
+    fn has(&self, key: &str) -> bool {
+        matches!(self, Json::Object(entries) if entries.contains_key(key))
+    }
+
+    fn object(&self) -> &BTreeMap<String, Json> {
+        match self {
+            Json::Object(entries) => entries,
+            other => panic!("expected JSON object, found {other:?}"),
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Json::Text(text) => text,
+            other => panic!("expected JSON string, found {other:?}"),
+        }
+    }
+
+    fn unsigned(&self) -> u64 {
+        match self {
+            Json::Number(number) => {
+                assert!(number.is_finite() && *number >= 0.0);
+                *number as u64
+            }
+            other => panic!("expected JSON number, found {other:?}"),
+        }
+    }
+}
+
+struct JsonReader<'a> {
+    bytes: &'a [u8],
+    index: usize,
+}
+
+impl JsonReader<'_> {
+    fn whitespace(&mut self) {
+        while matches!(
+            self.bytes.get(self.index),
+            Some(b' ' | b'\t' | b'\n' | b'\r')
+        ) {
+            self.index += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) {
+        assert_eq!(
+            self.bytes.get(self.index),
+            Some(&byte),
+            "expected JSON byte {}",
+            byte as char
+        );
+        self.index += 1;
+    }
+
+    fn literal(&mut self, word: &str) {
+        assert!(
+            self.bytes[self.index..].starts_with(word.as_bytes()),
+            "expected JSON literal {word}"
+        );
+        self.index += word.len();
+    }
+
+    fn value(&mut self) -> Json {
+        self.whitespace();
+        match self.bytes.get(self.index) {
+            Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
+            Some(b'"') => Json::Text(self.string()),
+            Some(b't') => {
+                self.literal("true");
+                Json::Bool(true)
+            }
+            Some(b'f') => {
+                self.literal("false");
+                Json::Bool(false)
+            }
+            Some(b'n') => {
+                self.literal("null");
+                Json::Null
+            }
+            Some(_) => self.number(),
+            None => panic!("unexpected end of JSON input"),
+        }
+    }
+
+    fn object(&mut self) -> Json {
+        self.expect(b'{');
+        let mut entries = BTreeMap::new();
+        self.whitespace();
+        if self.bytes.get(self.index) == Some(&b'}') {
+            self.index += 1;
+            return Json::Object(entries);
+        }
+        loop {
+            self.whitespace();
+            let key = self.string();
+            self.whitespace();
+            self.expect(b':');
+            let value = self.value();
+            assert!(
+                entries.insert(key.clone(), value).is_none(),
+                "duplicate JSON key {key}"
+            );
+            self.whitespace();
+            match self.bytes.get(self.index) {
+                Some(b',') => self.index += 1,
+                Some(b'}') => {
+                    self.index += 1;
+                    return Json::Object(entries);
+                }
+                other => panic!("expected , or }} in JSON object, found {other:?}"),
+            }
+        }
+    }
+
+    fn array(&mut self) -> Json {
+        self.expect(b'[');
+        let mut values = Vec::new();
+        self.whitespace();
+        if self.bytes.get(self.index) == Some(&b']') {
+            self.index += 1;
+            return Json::Array(values);
+        }
+        loop {
+            values.push(self.value());
+            self.whitespace();
+            match self.bytes.get(self.index) {
+                Some(b',') => self.index += 1,
+                Some(b']') => {
+                    self.index += 1;
+                    return Json::Array(values);
+                }
+                other => panic!("expected , or ] in JSON array, found {other:?}"),
+            }
+        }
+    }
+
+    fn string(&mut self) -> String {
+        self.expect(b'"');
+        let mut value = String::new();
+        loop {
+            let Some(&byte) = self.bytes.get(self.index) else {
+                panic!("unterminated JSON string");
+            };
+            self.index += 1;
+            match byte {
+                b'"' => return value,
+                b'\\' => {
+                    let Some(&escape) = self.bytes.get(self.index) else {
+                        panic!("unterminated JSON escape");
+                    };
+                    self.index += 1;
+                    match escape {
+                        b'"' => value.push('"'),
+                        b'\\' => value.push('\\'),
+                        b'/' => value.push('/'),
+                        b'b' => value.push('\u{8}'),
+                        b'f' => value.push('\u{c}'),
+                        b'n' => value.push('\n'),
+                        b'r' => value.push('\r'),
+                        b't' => value.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(&self.bytes[self.index..self.index + 4])
+                                .expect("utf-8 JSON escape");
+                            let code = u32::from_str_radix(hex, 16).expect("hex JSON escape");
+                            self.index += 4;
+                            value.push(char::from_u32(code).expect("JSON code point"));
+                        }
+                        other => panic!("invalid JSON escape \\{}", other as char),
+                    }
+                }
+                other if other.is_ascii() => value.push(other as char),
+                _ => panic!("non-ASCII byte in JSON string"),
+            }
+        }
+    }
+
+    fn number(&mut self) -> Json {
+        let start = self.index;
+        while matches!(
+            self.bytes.get(self.index),
+            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        ) {
+            self.index += 1;
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.index]).expect("utf-8 JSON number");
+        Json::Number(
+            text.parse()
+                .unwrap_or_else(|error| panic!("invalid JSON number {text}: {error}")),
+        )
+    }
+}
+
+fn published(
+    panel: &MaterialLayerStackPanel,
+    outcome: MaterialPublishOutcome,
+) -> MaterialPublishOutcome {
+    assert!(
+        matches!(outcome, MaterialPublishOutcome::Published { .. }),
+        "expected a published outcome, status: {}",
+        panel.status()
+    );
+    outcome
+}
+
+#[test]
+fn material_panel_publish_without_validation_writes_nothing() {
+    let dir = Directory::new("missing");
+    let mut panel = panel();
+    assert_eq!(panel.publish_dir(), None);
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    assert_eq!(panel.publish_dir(), Some(dir.path()));
+    assert_eq!(
+        panel.status(),
+        format!("publish directory: {}", dir.path().display())
+    );
+
+    assert_eq!(
+        panel.publish(),
+        MaterialPublishOutcome::Blocked {
+            rejection: LayerStackPublishRejection::ValidationMissing,
+        }
+    );
+    assert_eq!(
+        panel.status(),
+        "publish blocked: validation missing (run validate first)"
+    );
+    // The action reports the same refusal.
+    panel.event("material:publish", &UiEvent::Activate).unwrap();
+    assert_eq!(
+        panel.status(),
+        "publish blocked: validation missing (run validate first)"
+    );
+    assert!(directory_entries(dir.path()).is_empty());
+    assert_eq!(panel.workbench().revision(), 0);
+
+    panel.set_publish_dir(None);
+    assert_eq!(panel.publish_dir(), None);
+    assert_eq!(panel.status(), "publish directory: none");
+}
+
+#[test]
+fn material_panel_publish_writes_xml_and_manifest_from_the_gate() {
+    let dir = Directory::new("ok");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    assert_eq!(panel.status(), "validated revision 0: passed");
+    let expected_xml = panel.export_xml().unwrap();
+    let preview = panel.preview().unwrap();
+    let expected_hash = preview
+        .program
+        .as_ref()
+        .expect("admitted preview carries a program")
+        .hash()
+        .get();
+
+    let outcome = panel.publish();
+    let MaterialPublishOutcome::Published {
+        name,
+        revision,
+        dir: published_dir,
+        xml_bytes,
+        manifest_bytes,
+    } = outcome
+    else {
+        panic!("publish failed: {}", panel.status());
+    };
+    assert_eq!(name, "smooth");
+    assert_eq!(revision, 0);
+    assert_eq!(published_dir, dir.path());
+    assert_eq!(
+        panel.status(),
+        format!("published smooth rev 0 -> {}", dir.path().display())
+    );
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["smooth.publish.json", "smooth.xml"]
+    );
+
+    // The XML is byte-identical to the panel's own save-xml export.
+    let xml = read_file(&dir.path().join("smooth.xml"));
+    assert_eq!(xml, expected_xml);
+    assert_eq!(xml.len(), xml_bytes);
+
+    let manifest = read_file(&dir.path().join("smooth.publish.json"));
+    assert_eq!(manifest.len(), manifest_bytes);
+    let manifest = Json::parse(&manifest);
+    assert_eq!(manifest.get("version").unsigned(), 1);
+    assert_eq!(manifest.get("material").text(), "smooth");
+    assert_eq!(manifest.get("revision").unsigned(), 0);
+    assert_eq!(manifest.get("validation_status").text(), "passed");
+    assert_eq!(manifest.get("publish_verdict").text(), "published");
+    assert_eq!(manifest.get("decision").text(), "admitted");
+    assert_eq!(
+        manifest.get("program_hash").text(),
+        expected_hash.to_string()
+    );
+    assert_eq!(manifest.get("xml_file").text(), "smooth.xml");
+    assert_eq!(manifest.get("xml_bytes").unsigned(), xml.len() as u64);
+    assert_eq!(manifest.get("manifest_file").text(), "smooth.publish.json");
+
+    // Every layered transport resource is reported with its budget decision.
+    let costs = manifest.get("layered_costs");
+    for label in [
+        "operations",
+        "nodes",
+        "scopes",
+        "terminal-evaluations",
+        "leaf-branches",
+    ] {
+        assert!(costs.has(label), "missing layered cost {label}");
+        let entry = costs.get(label);
+        assert!(entry.has("observation"));
+        assert!(entry.has("budget"));
+    }
+    let operations = costs.get("operations");
+    let expected_operations = match preview
+        .report
+        .costs
+        .get(&CompileResource::LayeredTransportOperations)
+    {
+        Some(CompileObservation::Known(value)) => *value,
+        other => panic!("unexpected operations cost: {other:?}"),
+    };
+    assert_eq!(operations.get("observation").text(), "known");
+    assert_eq!(operations.get("value").unsigned(), expected_operations);
+
+    // Publishing is not a save: the revision and dirty fence are untouched.
+    assert_eq!(panel.workbench().revision(), 0);
+    assert!(!panel.fenced());
+}
+
+#[test]
+fn material_panel_publish_is_stale_after_edits_and_overwrite_is_idempotent() {
+    let dir = Directory::new("stale");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    let MaterialPublishOutcome::Published { .. } = panel.publish() else {
+        panic!("first publish failed: {}", panel.status());
+    };
+    let first_xml = read_file(&dir.path().join("smooth.xml"));
+
+    // An edit invalidates the recorded report until validation runs again. The
+    // interface roughness only redistributes lossless energy, so the re-run
+    // validates the new revision again.
+    commit(
+        &mut panel,
+        "material:layer:coat:param:interface_roughness",
+        ActionValue::float(0.2),
+    );
+    assert!(panel.validation_is_stale());
+    assert_eq!(
+        panel.publish(),
+        MaterialPublishOutcome::Blocked {
+            rejection: LayerStackPublishRejection::ValidationStale,
+        }
+    );
+    assert_eq!(
+        panel.status(),
+        "publish blocked: validation stale (re-validate)"
+    );
+    assert_eq!(read_file(&dir.path().join("smooth.xml")), first_xml);
+    assert_eq!(directory_entries(dir.path()).len(), 2);
+
+    // Re-validating the new revision publishes again, overwriting both files.
+    panel.validate().unwrap();
+    assert!(
+        panel.status().starts_with("validated revision 1:"),
+        "status: {}",
+        panel.status()
+    );
+    let outcome = panel.publish();
+    let _ = published(&panel, outcome);
+    assert_eq!(
+        panel.status(),
+        format!("published smooth rev 1 -> {}", dir.path().display())
+    );
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["smooth.publish.json", "smooth.xml"]
+    );
+    let second_xml = read_file(&dir.path().join("smooth.xml"));
+    assert_eq!(second_xml, panel.export_xml().unwrap());
+    let manifest = Json::parse(&read_file(&dir.path().join("smooth.publish.json")));
+    assert_eq!(manifest.get("revision").unsigned(), 1);
+}
+
+#[test]
+fn material_panel_publish_reports_failed_validation_without_writing() {
+    let dir = Directory::new("failed");
+    let mut panel = MaterialLayerStackPanel::new(
+        LayerStackWorkbench::from_layer_stack(two_layer_stack()).expect("workbench"),
+        capable_profile(),
+        template(),
+    );
+    panel.set_provider(Some(Box::new(WhiteProvider::white())));
+    panel.set_validation_options(white_bounded_options());
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    let status = panel.validation().expect("report").status.as_str();
+    assert_eq!(status, "failed", "expected a failing white furnace");
+    let codes = panel
+        .validation()
+        .expect("report")
+        .issues
+        .iter()
+        .map(|issue| issue.code)
+        .collect::<Vec<_>>();
+
+    let outcome = panel.publish();
+    assert_eq!(
+        outcome,
+        MaterialPublishOutcome::Blocked {
+            rejection: LayerStackPublishRejection::ValidationFailed,
+        }
+    );
+    let status = panel.status();
+    assert!(status.starts_with("publish blocked: validation FAILED rev 0"));
+    assert!(status.contains("rejection=validation_failed"));
+    for code in &codes {
+        assert!(status.contains(code), "status {status} lacks code {code}");
+    }
+    assert!(directory_entries(dir.path()).is_empty());
+}
+
+#[test]
+fn material_panel_publish_reports_io_errors_without_partial_files() {
+    let parent = Directory::new("io");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.validate().unwrap();
+
+    // Missing directory: the temporaries cannot be created.
+    let missing = parent.path().join("missing");
+    panel.set_publish_dir(Some(missing.clone()));
+    let MaterialPublishOutcome::Failed { message } = panel.publish() else {
+        panic!("expected an I/O failure, status: {}", panel.status());
+    };
+    assert!(!message.is_empty());
+    assert_eq!(panel.status(), format!("publish failed: {message}"));
+    assert!(!missing.exists());
+    assert!(directory_entries(parent.path()).is_empty());
+
+    // A regular file where the directory should be is refused as well and the
+    // file itself stays untouched.
+    let file_path = parent.path().join("not-a-dir");
+    fs::write(&file_path, b"keep").expect("write blocking file");
+    panel.set_publish_dir(Some(file_path.clone()));
+    let MaterialPublishOutcome::Failed { .. } = panel.publish() else {
+        panic!("expected an I/O failure, status: {}", panel.status());
+    };
+    assert!(panel.status().starts_with("publish failed: "));
+    assert_eq!(read_file(&file_path), "keep");
+    assert_eq!(directory_entries(parent.path()), ["not-a-dir"]);
+}
+
+#[test]
+fn material_panel_publish_action_accepts_an_explicit_directory() {
+    let dir = Directory::new("action");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.validate().unwrap();
+    let target = format!("material:publish:{}", dir.path().display());
+    panel.event(&target, &UiEvent::Activate).unwrap();
+    assert_eq!(panel.publish_dir(), Some(dir.path()));
+    assert_eq!(
+        panel.status(),
+        format!("published smooth rev 0 -> {}", dir.path().display())
+    );
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["smooth.publish.json", "smooth.xml"]
+    );
+}
+
+#[test]
+fn material_panel_publish_button_is_bound_and_publishes() {
+    let dir = Directory::new("ui");
+    let mut panel = smooth_panel_with_white_provider();
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    let view = panel.build().unwrap();
+    assert!(view
+        .bindings
+        .iter()
+        .any(|(key, trigger)| key == "material:publish" && *trigger == UiTrigger::Activate));
+
+    let mut ui = ui();
+    ui.mount_native_panel("material", "Material", Box::new(panel))
+        .unwrap();
+    click(&mut ui, "material:publish");
+    let panel = ui
+        .native_panel::<MaterialLayerStackPanel>("material")
+        .unwrap();
+    assert_eq!(
+        panel.status(),
+        format!("published smooth rev 0 -> {}", dir.path().display())
+    );
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["smooth.publish.json", "smooth.xml"]
+    );
+}
+
+#[test]
+fn material_panel_publish_reports_incomplete_validation_without_writing() {
+    let dir = Directory::new("incomplete");
+    let mut panel = MaterialLayerStackPanel::new(
+        LayerStackWorkbench::from_layer_stack(smooth_stack()).expect("workbench"),
+        capable_profile(),
+        template(),
+    );
+    panel.set_validation_options(white_bounded_options());
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    assert_eq!(
+        panel.validation().expect("report").status,
+        LayerStackValidationStatus::Incomplete
+    );
+
+    assert_eq!(
+        panel.publish(),
+        MaterialPublishOutcome::Blocked {
+            rejection: LayerStackPublishRejection::ValidationIncomplete,
+        }
+    );
+    let status = panel.status();
+    assert!(status.starts_with("publish blocked: validation INCOMPLETE rev 0"));
+    assert!(status.contains("rejection=validation_incomplete"));
+    assert!(status.contains("missing_provider"), "status: {status}");
+    assert!(directory_entries(dir.path()).is_empty());
+}
+
+#[test]
+fn material_panel_publish_manifest_records_budget_decisions() {
+    let dir = Directory::new("budget");
+    let mut limited = capable_profile();
+    limited
+        .limits
+        .insert(CompileResource::LayeredTransportNodes, 4096);
+    let mut panel = MaterialLayerStackPanel::new(
+        LayerStackWorkbench::from_layer_stack(smooth_stack()).expect("workbench"),
+        limited,
+        template(),
+    );
+    panel.set_provider(Some(Box::new(WhiteProvider::white())));
+    panel.set_validation_options(white_bounded_options());
+    panel.set_publish_dir(Some(dir.path().to_path_buf()));
+    panel.validate().unwrap();
+    let outcome = panel.publish();
+    let _ = published(&panel, outcome);
+
+    let manifest = Json::parse(&read_file(&dir.path().join("smooth.publish.json")));
+    let nodes = manifest.get("layered_costs").get("nodes");
+    assert_eq!(nodes.get("observation").text(), "known");
+    assert_eq!(nodes.get("budget").text(), "within_limit");
+    assert_eq!(nodes.get("limit").unsigned(), 4096);
+    assert_eq!(nodes.get("value").unsigned(), 17);
+}

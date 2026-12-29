@@ -7,16 +7,20 @@
 use super::*;
 use prism_render_material::ClosureSchemaId;
 use prism_render_material_authoring::compile_report::{
-    CompileBudgetDecision, CompileBudgetStatus, CompileObservation, CompileReportProfile,
-    CompileResource,
+    CompileBudgetDecision, CompileBudgetStatus, CompileDecision, CompileObservation, CompileReport,
+    CompileReportProfile, CompileResource,
 };
 use prism_render_material_authoring::{
     AuthoringSession, Document, ExteriorMedium, LayerParameter, LayerParameterValue, LayerSpec,
-    LayerStack, LayerStackError, LayerStackPreview, LayerStackValidationOptions,
-    LayerStackValidationReport, LayerStackWorkbench, MAX_IDENTITY_BYTES, SurfaceIdentity,
+    LayerStack, LayerStackError, LayerStackPreview, LayerStackPublishError,
+    LayerStackPublishRejection, LayerStackValidationIssue, LayerStackValidationOptions,
+    LayerStackValidationReport, LayerStackValidationStatus, LayerStackWorkbench, SurfaceIdentity,
+    MAX_IDENTITY_BYTES,
 };
 use prism_render_shading::layered::LayeredSurfaceProvider;
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const PANEL_KEY: &str = "material:panel";
@@ -27,6 +31,15 @@ const REDO_KEY: &str = "material:redo";
 const SAVE_KEY: &str = "material:save";
 const SAVE_XML_KEY: &str = "material:save-xml";
 const VALIDATE_KEY: &str = "material:validate";
+const PUBLISH_KEY: &str = "material:publish";
+/// Prefix of the publish action that also selects a directory for the run.
+const PUBLISH_DIR_PREFIX: &str = "material:publish:";
+/// Manifest format version written next to every published XML export.
+const PUBLISH_MANIFEST_VERSION: u32 = 1;
+/// Panel status for a publish run without any recorded validation.
+const PUBLISH_MISSING_STATUS: &str = "publish blocked: validation missing (run validate first)";
+/// Panel status for a publish run whose recorded validation is stale.
+const PUBLISH_STALE_STATUS: &str = "publish blocked: validation stale (re-validate)";
 const SUBSTRATE_SCHEMA_KEY: &str = "material:substrate:schema";
 const SUBSTRATE_HASH_KEY: &str = "material:substrate:hash";
 const EXTERIOR_DECLARE_KEY: &str = "material:exterior:declare";
@@ -77,6 +90,39 @@ pub struct MaterialLayerStackPanel {
     validation: Option<LayerStackValidationReport>,
     validation_error: Option<String>,
     validated_revision: Option<u64>,
+    publish_dir: Option<PathBuf>,
+}
+
+/// Outcome of one [`MaterialLayerStackPanel::publish`] run.
+///
+/// `Blocked` is a gate verdict: nothing was written and the panel status names
+/// the rejection. `Failed` is an environment or stack failure (no publish
+/// directory configured, I/O error, unreadable stack); it also writes nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaterialPublishOutcome {
+    /// The gate approved the current revision and both files were written.
+    Published {
+        /// Stack (material) name the files are named after.
+        name: String,
+        /// Document revision that was published.
+        revision: u64,
+        /// Directory the files were written into.
+        dir: PathBuf,
+        /// Size of the written XML export in bytes.
+        xml_bytes: usize,
+        /// Size of the written publish manifest in bytes.
+        manifest_bytes: usize,
+    },
+    /// The publish gate refused the current revision; nothing was written.
+    Blocked {
+        /// Gate rejection that produced the refusal.
+        rejection: LayerStackPublishRejection,
+    },
+    /// The run could not produce output; nothing was written.
+    Failed {
+        /// Environment or stack failure message, also stored as panel status.
+        message: String,
+    },
 }
 
 impl MaterialLayerStackPanel {
@@ -100,6 +146,7 @@ impl MaterialLayerStackPanel {
             validation: None,
             validation_error: None,
             validated_revision: None,
+            publish_dir: None,
         }
     }
 
@@ -249,13 +296,21 @@ impl MaterialLayerStackPanel {
     /// never calls validation. A successful run records the validated
     /// revision; later edits make the stored report stale until the next run.
     /// Any validation error is returned and stored in `validation_error`.
+    ///
+    /// The report is recorded in the workbench as well, so the publish gate
+    /// ([`LayerStackWorkbench::preview_for_publish`]) sees the same evidence the
+    /// panel renders instead of answering `validation_missing`.
     pub fn validate(&mut self) -> Result<(), String> {
         let revision = self.workbench.revision();
-        match self.workbench.validate(
+        let result = match self.workbench.validate_and_record(
             &self.profile,
             self.provider.as_deref(),
             &self.validation_options,
         ) {
+            Ok(report) => Ok(report.clone()),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(report) => {
                 self.status = format!(
                     "validated revision {revision}: {}",
@@ -318,6 +373,132 @@ impl MaterialLayerStackPanel {
 
     fn fail(&mut self, error: impl fmt::Display) {
         self.status = format!("error: {error}");
+    }
+
+    /// Directory the publish action writes into, when one is configured.
+    #[must_use]
+    pub fn publish_dir(&self) -> Option<&Path> {
+        self.publish_dir.as_deref()
+    }
+
+    /// Selects (or clears) the directory the publish action writes into.
+    ///
+    /// This is pure configuration: it neither validates nor publishes, and it
+    /// does not touch the document revision, the dirty fence or a stored
+    /// validation report. Publishing without a directory fails without writing
+    /// anything.
+    pub fn set_publish_dir(&mut self, dir: Option<PathBuf>) {
+        self.status = match &dir {
+            Some(dir) => format!("publish directory: {}", dir.display()),
+            None => "publish directory: none".into(),
+        };
+        self.publish_dir = dir;
+    }
+
+    /// Publishes the current revision through the authoring publish gate.
+    ///
+    /// The panel checks its own recorded validation first so a refusal carries
+    /// the documented status text, then asks
+    /// [`LayerStackWorkbench::preview_for_publish`] for the authoritative
+    /// verdict. Only an admitted preview writes files, and publishing never
+    /// changes the revision, the dirty fence or the stored validation.
+    ///
+    /// A successful run writes exactly two files into the publish directory:
+    /// `<material>.xml`, byte-identical to the `material:save-xml` export, and
+    /// `<material>.publish.json`. Both are written under temporary names and
+    /// renamed into place, so a refused or failed run leaves no new file.
+    pub fn publish(&mut self) -> MaterialPublishOutcome {
+        let revision = self.workbench.revision();
+        let stale = self.validation_is_stale();
+        let Some(report) = self.validation.clone() else {
+            self.status = PUBLISH_MISSING_STATUS.into();
+            return MaterialPublishOutcome::Blocked {
+                rejection: LayerStackPublishRejection::ValidationMissing,
+            };
+        };
+        if stale {
+            self.status = PUBLISH_STALE_STATUS.into();
+            return MaterialPublishOutcome::Blocked {
+                rejection: LayerStackPublishRejection::ValidationStale,
+            };
+        }
+        if report.status.blocks_publish() {
+            let rejection = if matches!(report.status, LayerStackValidationStatus::Failed) {
+                LayerStackPublishRejection::ValidationFailed
+            } else {
+                LayerStackPublishRejection::ValidationIncomplete
+            };
+            self.status = refusal_status(rejection, revision, &issue_codes(&report.issues));
+            return MaterialPublishOutcome::Blocked { rejection };
+        }
+        let preview = match self.workbench.preview_for_publish(&self.profile, None) {
+            Ok(preview) => preview,
+            Err(error) => {
+                self.status = publish_error_status(revision, &error);
+                return match error.rejection() {
+                    Some(rejection) => MaterialPublishOutcome::Blocked { rejection },
+                    None => MaterialPublishOutcome::Failed {
+                        message: error.to_string(),
+                    },
+                };
+            }
+        };
+        let name = match self.workbench.layer_stack() {
+            Ok(stack) => stack.name().to_owned(),
+            Err(error) => {
+                let message = error.to_string();
+                self.status = format!("publish failed: {message}");
+                return MaterialPublishOutcome::Failed { message };
+            }
+        };
+        let Some(dir) = self.publish_dir.clone() else {
+            let message = "no publish directory configured (see set_publish_dir)".to_owned();
+            self.status = format!("publish failed: {message}");
+            return MaterialPublishOutcome::Failed { message };
+        };
+        let xml = match self.export_xml() {
+            Ok(xml) => xml,
+            Err(error) => {
+                let message = error.to_string();
+                self.status = format!("publish failed: {message}");
+                return MaterialPublishOutcome::Failed { message };
+            }
+        };
+        let stem = publish_file_stem(&name);
+        let xml_name = format!("{stem}.xml");
+        let manifest_name = format!("{stem}.publish.json");
+        let manifest = publish_manifest(
+            &name,
+            revision,
+            &report,
+            &preview,
+            &xml_name,
+            xml.len(),
+            &manifest_name,
+        );
+        match write_publish_files(
+            &dir,
+            &xml_name,
+            xml.as_bytes(),
+            &manifest_name,
+            manifest.as_bytes(),
+        ) {
+            Ok(()) => {
+                self.status = format!("published {name} rev {revision} -> {}", dir.display());
+                MaterialPublishOutcome::Published {
+                    name,
+                    revision,
+                    dir,
+                    xml_bytes: xml.len(),
+                    manifest_bytes: manifest.len(),
+                }
+            }
+            Err(error) => {
+                let message = format!("{}: {error}", dir.display());
+                self.status = format!("publish failed: {message}");
+                MaterialPublishOutcome::Failed { message }
+            }
+        }
     }
 
     fn select(&mut self, id: &str) -> Result<(), String> {
@@ -731,6 +912,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             (SAVE_KEY, "Save", 72.0),
             (SAVE_XML_KEY, "Save XML", 88.0),
             (VALIDATE_KEY, "Validate", 88.0),
+            (PUBLISH_KEY, "Publish", 80.0),
         ] {
             toolbar = toolbar.child(button(key, label, width));
             bindings.push((key.to_owned(), UiTrigger::Activate));
@@ -1120,6 +1302,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Save,
             SaveXml,
             Validate,
+            Publish(Option<PathBuf>),
             Select(String),
             MoveUp(String),
             MoveDown(String),
@@ -1152,10 +1335,16 @@ impl DesktopPanel for MaterialLayerStackPanel {
             SAVE_KEY => Action::Save,
             SAVE_XML_KEY => Action::SaveXml,
             VALIDATE_KEY => Action::Validate,
+            PUBLISH_KEY => Action::Publish(None),
             SUBSTRATE_SCHEMA_KEY => Action::SubstrateSchema,
             SUBSTRATE_HASH_KEY => Action::SubstrateHash,
             _ => {
-                if let Some(rest) = target.strip_prefix("material:exterior:") {
+                if let Some(rest) = target.strip_prefix(PUBLISH_DIR_PREFIX) {
+                    if rest.is_empty() {
+                        return Err(format!("unknown material panel target: {target}"));
+                    }
+                    Action::Publish(Some(PathBuf::from(rest)))
+                } else if let Some(rest) = target.strip_prefix("material:exterior:") {
                     match rest {
                         "declare" => Action::ExteriorDeclare,
                         "clear" => Action::ExteriorClear,
@@ -1298,6 +1487,13 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::SaveXml => self.save_xml().map(|_| ()),
             Action::Validate => {
                 let _ = self.validate();
+                Ok(())
+            }
+            Action::Publish(dir) => {
+                if dir.is_some() {
+                    self.set_publish_dir(dir);
+                }
+                let _ = self.publish();
                 Ok(())
             }
             Action::Select(id) => self.select(&id),
@@ -1599,6 +1795,206 @@ fn format_cost_value(observation: &CompileObservation<u64>) -> String {
         CompileObservation::Estimated(value) => format!("est {value}"),
         CompileObservation::Unknown(_) => "unknown".to_owned(),
     }
+}
+
+/// Comma-joined rejection codes of a validation report, `none` when empty.
+fn issue_codes(issues: &[LayerStackValidationIssue]) -> String {
+    if issues.is_empty() {
+        "none".to_owned()
+    } else {
+        issues
+            .iter()
+            .map(|issue| issue.code)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Status text for a gate rejection, carrying the revision and its codes.
+fn refusal_status(rejection: LayerStackPublishRejection, revision: u64, codes: &str) -> String {
+    match rejection {
+        LayerStackPublishRejection::ValidationMissing => PUBLISH_MISSING_STATUS.to_owned(),
+        LayerStackPublishRejection::ValidationStale => PUBLISH_STALE_STATUS.to_owned(),
+        LayerStackPublishRejection::ValidationFailed => format!(
+            "publish blocked: validation FAILED rev {revision} - rejection={} - codes: {codes}",
+            rejection.as_str()
+        ),
+        LayerStackPublishRejection::ValidationIncomplete => format!(
+            "publish blocked: validation INCOMPLETE rev {revision} - rejection={} - codes: {codes}",
+            rejection.as_str()
+        ),
+        LayerStackPublishRejection::PreviewBlocked => format!(
+            "publish blocked: preview blocked rev {revision} - rejection={} - codes: {codes}",
+            rejection.as_str()
+        ),
+    }
+}
+
+/// Status text for a publish-gate error.
+fn publish_error_status(revision: u64, error: &LayerStackPublishError) -> String {
+    match error {
+        LayerStackPublishError::Refused(refusal) => {
+            refusal_status(refusal.rejection, revision, &issue_codes(&refusal.issues))
+        }
+        LayerStackPublishError::Stack(_) => format!("publish failed: {error}"),
+    }
+}
+
+/// Single-segment file stem derived from the material name.
+///
+/// Characters that cannot appear in a portable file name are replaced, so a
+/// stack name never escapes the publish directory or breaks the manifest path.
+fn publish_file_stem(name: &str) -> String {
+    let mut stem = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            stem.push(character);
+        } else {
+            stem.push('-');
+        }
+    }
+    if stem.is_empty() || stem.starts_with('.') {
+        stem.insert_str(0, "material");
+    }
+    stem
+}
+
+/// Escapes one JSON string literal.
+fn json_string(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len() + 2);
+    encoded.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => encoded.push_str("\\\""),
+            '\\' => encoded.push_str("\\\\"),
+            '\n' => encoded.push_str("\\n"),
+            '\r' => encoded.push_str("\\r"),
+            '\t' => encoded.push_str("\\t"),
+            control if control < ' ' => {
+                encoded.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => encoded.push(other),
+        }
+    }
+    encoded.push('"');
+    encoded
+}
+
+/// Stable manifest spelling of a compile decision.
+fn decision_name(decision: CompileDecision) -> &'static str {
+    match decision {
+        CompileDecision::Admitted => "admitted",
+        CompileDecision::Incomplete => "incomplete",
+        CompileDecision::Rejected => "rejected",
+    }
+}
+
+/// Stable manifest spelling of a budget status.
+fn budget_status_name(status: CompileBudgetStatus) -> &'static str {
+    match status {
+        CompileBudgetStatus::WithinLimit => "within_limit",
+        CompileBudgetStatus::Exceeded => "exceeded",
+        CompileBudgetStatus::Unverified => "unverified",
+    }
+}
+
+/// One layered transport cost as a JSON object with its budget decision.
+fn layered_cost_json(report: &CompileReport, resource: CompileResource) -> String {
+    let (kind, value) = match report.costs.get(&resource) {
+        Some(CompileObservation::Known(value)) => ("known", Some(*value)),
+        Some(CompileObservation::Estimated(value)) => ("estimated", Some(*value)),
+        Some(CompileObservation::Unknown(_)) | None => ("unknown", None),
+    };
+    let value = match value {
+        Some(value) => value.to_string(),
+        None => "null".to_owned(),
+    };
+    let budget = match layered_cost_budget(&report.budgets, resource) {
+        Some(budget) => format!(
+            "\"{}\", \"limit\": {}",
+            budget_status_name(budget.status),
+            budget.limit
+        ),
+        None => "\"not_reported\", \"limit\": null".to_owned(),
+    };
+    format!("{{\"observation\": \"{kind}\", \"value\": {value}, \"budget\": {budget}}}")
+}
+
+/// Publish manifest: the evidence a published XML export belongs to.
+fn publish_manifest(
+    name: &str,
+    revision: u64,
+    report: &LayerStackValidationReport,
+    preview: &LayerStackPreview,
+    xml_name: &str,
+    xml_bytes: usize,
+    manifest_name: &str,
+) -> String {
+    let mut manifest = String::new();
+    manifest.push_str("{\n");
+    manifest.push_str(&format!("  \"version\": {PUBLISH_MANIFEST_VERSION},\n"));
+    manifest.push_str(&format!("  \"material\": {},\n", json_string(name)));
+    manifest.push_str(&format!("  \"revision\": {revision},\n"));
+    manifest.push_str(&format!(
+        "  \"validation_status\": {},\n",
+        json_string(report.status.as_str())
+    ));
+    manifest.push_str("  \"publish_verdict\": \"published\",\n");
+    manifest.push_str(&format!(
+        "  \"decision\": {},\n",
+        json_string(decision_name(preview.report.decision))
+    ));
+    manifest.push_str("  \"program_hash\": ");
+    match preview.program.as_ref() {
+        Some(program) => manifest.push_str(&json_string(&program.hash().get().to_string())),
+        None => manifest.push_str("null"),
+    }
+    manifest.push_str(",\n");
+    manifest.push_str("  \"layered_costs\": {\n");
+    let count = LAYERED_COST_RESOURCES.len();
+    for (index, (label, resource)) in LAYERED_COST_RESOURCES.iter().enumerate() {
+        manifest.push_str(&format!(
+            "    {}: {}",
+            json_string(label),
+            layered_cost_json(&preview.report, *resource)
+        ));
+        manifest.push_str(if index + 1 == count { "\n" } else { ",\n" });
+    }
+    manifest.push_str("  },\n");
+    manifest.push_str(&format!("  \"xml_file\": {},\n", json_string(xml_name)));
+    manifest.push_str(&format!("  \"xml_bytes\": {xml_bytes},\n"));
+    manifest.push_str(&format!(
+        "  \"manifest_file\": {}\n",
+        json_string(manifest_name)
+    ));
+    manifest.push_str("}\n");
+    manifest
+}
+
+/// Writes both publish files through temporary names and renames them in.
+///
+/// A missing or unwritable directory fails while writing the temporaries, so
+/// no partial target file is created; temporary names are removed on failure.
+fn write_publish_files(
+    dir: &Path,
+    xml_name: &str,
+    xml: &[u8],
+    manifest_name: &str,
+    manifest: &[u8],
+) -> std::io::Result<()> {
+    let xml_path = dir.join(xml_name);
+    let manifest_path = dir.join(manifest_name);
+    let xml_temp = dir.join(format!(".{xml_name}.tmp"));
+    let manifest_temp = dir.join(format!(".{manifest_name}.tmp"));
+    let result = fs::write(&xml_temp, xml)
+        .and_then(|()| fs::write(&manifest_temp, manifest))
+        .and_then(|()| fs::rename(&xml_temp, &xml_path))
+        .and_then(|()| fs::rename(&manifest_temp, &manifest_path));
+    if result.is_err() {
+        let _ = fs::remove_file(&xml_temp);
+        let _ = fs::remove_file(&manifest_temp);
+    }
+    result
 }
 
 #[cfg(test)]
