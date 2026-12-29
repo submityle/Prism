@@ -8621,11 +8621,14 @@ fn native_scene_mesh_lit_response_reaches_composite_hdr_on_a_gpu() {
         .queue()
         .read_texture_r32float(target.position_z_texture(), SIZE, SIZE)
         .expect("Lit position-z readback must complete");
-    let material_a = runtime
+    // The composite consumes base color from the albedo plane; the material-A
+    // plane carries the UV Jacobian, not albedo, so an oracle fed with
+    // material-A values compares two different surfaces.
+    let albedo = runtime
         .runtime()
         .queue()
-        .read_texture_rgba16f(target.surface_material_a_texture(), SIZE, SIZE)
-        .expect("Lit material-A readback must complete");
+        .read_texture_rgba8(target.albedo_texture(), SIZE, SIZE)
+        .expect("Lit albedo readback must complete");
     let center_index = ((SIZE / 2) * SIZE + SIZE / 2) as usize;
     let center = pixels[center_index];
     let world_position = [
@@ -8648,11 +8651,7 @@ fn native_scene_mesh_lit_response_reaches_composite_hdr_on_a_gpu() {
             normals[center_index][1],
             normals[center_index][2],
         ],
-        [
-            material_a[center_index][0],
-            material_a[center_index][1],
-            material_a[center_index][2],
-        ],
+        decode_srgb_albedo(&albedo[center_index * 4..center_index * 4 + 3]),
         &extracted.directionals,
         &extracted.punctuals,
         &extracted.areas,
