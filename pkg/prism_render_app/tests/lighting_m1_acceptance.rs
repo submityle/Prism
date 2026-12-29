@@ -6,13 +6,21 @@ use std::sync::{Arc, Mutex};
 
 use prism_app::App;
 use prism_ecs::world::World;
+use prism_math::{Frustum, Mat4, Plane, Vec3};
+use prism_render_app::visibility::{
+    sync_scene, PrismCamera, PrismFrustum, PrismRenderScene, PrismVisibilityPlugin,
+};
 use prism_render_app::{
     DeviceRecoveryStatus, PrismRenderPlugin, RenderApp, RenderAppConfig, RenderFrameStats,
-    RenderIntent, RenderRuntimeResource, RenderTarget, RenderViewport,
+    RenderIntent, RenderMaterials, RenderRuntimeResource, RenderTarget, RenderViewport,
 };
 use prism_render_driver as rhi;
 use prism_render_driver::{FrameSync, Instance, RenderDevice, RenderQueue};
 use prism_render_driver_null::{NullAdapter, NullDevice, NullInstance, NullQueue, NullSurface};
+use prism_render_material::{
+    fallback_material_record, BuiltinProgram, DynamicChannels, MaterialExecutionTables, ShadingPlan,
+};
+use prism_transform::GlobalTransform;
 
 const INITIAL: rhi::Extent3d = rhi::Extent3d::new_2d(24, 16);
 const RESIZED: rhi::Extent3d = rhi::Extent3d::new_2d(31, 19);
@@ -249,6 +257,15 @@ impl Instance for Backend {
 struct TargetSnapshot {
     textures: [rhi::TextureId; 8],
     views: [rhi::TextureViewId; 8],
+    /// The compact surface-descriptor plane sampled by the composite.
+    surface_data_view: rhi::TextureViewId,
+    /// The three sampled material planes, bound after the descriptor plane.
+    surface_material_a_view: rhi::TextureViewId,
+    surface_material_b_view: rhi::TextureViewId,
+    surface_material_c_view: rhi::TextureViewId,
+    /// Per-pixel surface identity storage read by the composite.
+    surface_identity_buffer: rhi::BufferId,
+    surface_identity_size_bytes: u64,
     viewport: RenderViewport,
 }
 
@@ -275,20 +292,14 @@ impl TargetSnapshot {
                 target.surface_id_view(),
                 target.depth_view(),
             ],
+            surface_data_view: target.surface_data_view(),
+            surface_material_a_view: target.surface_material_a_view(),
+            surface_material_b_view: target.surface_material_b_view(),
+            surface_material_c_view: target.surface_material_c_view(),
+            surface_identity_buffer: target.surface_identity_buffer(),
+            surface_identity_size_bytes: target.surface_identity_size_bytes(),
             viewport: target.viewport(),
         }
-    }
-
-    fn composite_views(self) -> [rhi::TextureViewId; 7] {
-        [
-            self.views[1],
-            self.views[2],
-            self.views[3],
-            self.views[4],
-            self.views[5],
-            self.views[6],
-            self.views[0],
-        ]
     }
 }
 
@@ -304,7 +315,107 @@ fn app() -> (App, Arc<Controls>) {
         Backend(controls.clone()),
         config,
     ));
+    // The composite only admits a view when exactly one camera is routed to the
+    // primary output: it needs that camera's finite view position for the
+    // camera uniform. A camera-less fixture therefore stops before the target
+    // pass, so the canonical offscreen view comes from the real visibility
+    // pipeline instead of being faked here.
+    app.add_plugins(PrismVisibilityPlugin);
+    // The composite target bind group only exists once the frame admits a
+    // material snapshot. A fixture with no published material fails the frame
+    // with `MaterialSnapshotUnavailable` before any lighting pass is recorded,
+    // which would leave `target_groups()` empty and make every binding
+    // assertion below vacuous. Publish one canonical `Lit` material through the
+    // production main-world scene, then warm the publication the same way the
+    // hardware frame tests do.
+    app.init_resource::<PrismRenderScene>();
+    publish_canonical_lit_material(&mut app);
+    spawn_offscreen_camera(&mut app);
+    warm_material_publication(&mut app);
     (app, controls)
+}
+
+/// Spawns the single camera that routes the canonical offscreen output.
+fn spawn_offscreen_camera(app: &mut App) {
+    let extent = INITIAL;
+    app.world_mut().spawn((
+        PrismCamera::new(
+            Mat4::IDENTITY,
+            [0, 0, extent.width, extent.height],
+        ),
+        PrismFrustum(Frustum::from_planes([
+            Plane::new(Vec3::X, 10.0),
+            Plane::new(-Vec3::X, 10.0),
+            Plane::new(Vec3::Y, 10.0),
+            Plane::new(-Vec3::Y, 10.0),
+            Plane::new(Vec3::Z, 10.0),
+            Plane::new(-Vec3::Z, 10.0),
+        ])),
+        GlobalTransform::IDENTITY,
+    ));
+    sync_scene(app.world_mut());
+}
+
+/// Publishes one canonical `BuiltinProgram::Lit` material bundle.
+///
+/// The handle comes from the canonical registry so the ABI row index and the
+/// material handle agree, exactly like production content.
+fn publish_canonical_lit_material(app: &mut App) {
+    let material = app
+        .sub_app_mut(RenderApp)
+        .expect("render sub-app")
+        .world
+        .resource_mut::<RenderMaterials>()
+        .registry_mut()
+        .allocate()
+        .expect("the material registry allocates a stable row");
+    let mut record = fallback_material_record(material, 2);
+    record.response_plan = ShadingPlan::single_builtin(BuiltinProgram::Lit);
+    record.surface.base_color = [1.0; 4];
+    app.world_mut()
+        .resource_mut::<PrismRenderScene>()
+        .publish_material_bundle(
+            record,
+            DynamicChannels::NONE,
+            MaterialExecutionTables::builtin(),
+        )
+        .expect("the canonical Lit material bundle publishes");
+}
+
+/// Runs frames until the published material reaches the composite, then resets
+/// the per-frame counters so each test measures only its own frames.
+///
+/// Publication is completion-gated: the first frame can only submit the
+/// material/execution-table upload, and the composite is admitted on a later
+/// one. Waiting for a recorded pass here keeps every test's first assertion
+/// about the target binding group meaningful instead of racing the upload.
+fn warm_material_publication(app: &mut App) {
+    let mut recorded = 0;
+    for _ in 0..8 {
+        app.update();
+        recorded = render(app)
+            .resource::<RenderFrameStats>()
+            .lighting_gpu_passes_recorded;
+        if recorded > 0 {
+            break;
+        }
+    }
+    assert!(
+        recorded > 0,
+        "a published canonical material must admit the composite pass; \
+         a missing pass means the fixture never left MaterialSnapshotUnavailable"
+    );
+    assert!(
+        render(app)
+            .resource::<RenderRuntimeResource<Backend>>()
+            .runtime()
+            .wait_idle(),
+        "the material publication completes before the measured frames"
+    );
+    app.sub_app_mut(RenderApp)
+        .expect("render sub-app")
+        .world
+        .insert_resource(RenderFrameStats::default());
 }
 
 fn render(app: &App) -> &World {
@@ -320,6 +431,95 @@ fn generation(app: &App) -> u64 {
         .resource::<RenderRuntimeResource<Backend>>()
         .runtime()
         .device_generation()
+}
+
+/// Every offscreen target the composite target pass can bind: the canonical
+/// `RenderTarget` loaded by the frame, plus one target per routed camera view.
+///
+/// The lighting composite is no longer a single canonical-only binding: a view
+/// that owns a surface view target composites into that target and therefore
+/// creates its own target group. The expectation has to name both targets so a
+/// missing per-view group cannot hide behind a count.
+fn rendered_targets(app: &App) -> Vec<TargetSnapshot> {
+    use prism_render_app::surface_view_targets::SurfaceViewTargets;
+
+    let world = render(app);
+    let runtime = world
+        .resource::<RenderRuntimeResource<Backend>>()
+        .runtime();
+    let mut targets = vec![TargetSnapshot::read(world.resource::<RenderTarget>())];
+    targets.extend(
+        world
+            .resource::<SurfaceViewTargets<Device>>()
+            .iter(runtime)
+            .map(|(_, target)| TargetSnapshot::read(target)),
+    );
+    targets
+}
+
+/// The composite target groups that still own live GPU resources.
+fn live_target_groups(probe: &Probe) -> Vec<(rhi::BindGroupId, rhi::BindGroupDescriptor)> {
+    let destroyed = probe.destroyed_bind_groups.lock().unwrap();
+    probe
+        .target_groups()
+        .into_iter()
+        .filter(|(id, _)| !destroyed.contains(id))
+        .collect()
+}
+
+/// Whether this group writes `target`'s HDR plane and reads its surface
+/// identity buffer, which is what makes it *that* target's group.
+fn group_binds_target(descriptor: &rhi::BindGroupDescriptor, target: TargetSnapshot) -> bool {
+    let bound = |binding: u32| {
+        descriptor
+            .entries
+            .iter()
+            .find(|entry| entry.binding == binding)
+            .map(|entry| entry.resource.clone())
+    };
+    bound(7) == Some(rhi::BindingResource::TextureView(target.views[0]))
+        && bound(6)
+            == Some(rhi::BindingResource::Buffer {
+                buffer: target.surface_identity_buffer,
+                offset: 0,
+                size: Some(target.surface_identity_size_bytes),
+            })
+}
+
+fn target_group(probe: &Probe, target: TargetSnapshot) -> rhi::BindGroupId {
+    let mut matches = live_target_groups(probe)
+        .into_iter()
+        .filter(|(_, descriptor)| group_binds_target(descriptor, target));
+    let group = matches
+        .next()
+        .expect("every composited offscreen target owns one live composite target group")
+        .0;
+    assert!(
+        matches.next().is_none(),
+        "one offscreen target must not own two live composite target groups"
+    );
+    group
+}
+
+/// Asserts that the live composite target groups are exactly one per target in
+/// `targets`, each with the full layout, and that every one of them is bound to
+/// the target it was declared for.
+fn assert_target_groups(probe: &Probe, targets: &[TargetSnapshot]) {
+    let live = live_target_groups(probe);
+    assert_eq!(
+        live.len(),
+        targets.len(),
+        "the composite must own one live target group per composited offscreen target \
+         (the canonical target plus every routed camera view)"
+    );
+    for target in targets {
+        let (id, descriptor) = live
+            .iter()
+            .find(|(_, descriptor)| group_binds_target(descriptor, *target))
+            .expect("each composited offscreen target owns a live target group");
+        let _ = id;
+        assert_target_group(probe, descriptor, *target);
+    }
 }
 
 fn assert_target_descriptors(
@@ -349,15 +549,19 @@ fn assert_target_descriptors(
             "target plane {index} extent"
         );
         assert_eq!(descriptor.format, format, "target plane {index} format");
+        // The composite samples every plane it owns and writes the HDR plane
+        // through a storage texture, so both need TEXTURE_BINDING (and the HDR
+        // plane STORAGE_BINDING). The GBuffer planes also carry the copy
+        // usages because the target is cleared and pre-filled through copies.
+        // The depth plane is never copied: it is rendered and then sampled by
+        // the trace, which is exactly RENDER_ATTACHMENT | TEXTURE_BINDING.
+        let usage = match index {
+            0 => color_usage | rhi::TextureUsages::STORAGE_BINDING,
+            7 => rhi::TextureUsages::RENDER_ATTACHMENT | rhi::TextureUsages::TEXTURE_BINDING,
+            _ => color_usage,
+        };
         assert_eq!(
-            descriptor.usage,
-            if index == 5 {
-                rhi::TextureUsages::RENDER_ATTACHMENT
-            } else if index == 0 {
-                color_usage | rhi::TextureUsages::STORAGE_BINDING
-            } else {
-                color_usage
-            },
+            descriptor.usage, usage,
             "target plane {index} usage"
         );
     }
@@ -373,26 +577,86 @@ fn assert_target_descriptors(
     }
 }
 
-fn assert_target_group(descriptor: &rhi::BindGroupDescriptor, target: TargetSnapshot) {
+fn assert_target_group(probe: &Probe, descriptor: &rhi::BindGroupDescriptor, target: TargetSnapshot) {
+    // Group 1 is the composite target layout. It has thirteen entries in this
+    // declaration order: the six compact GBuffer planes (position x/y/z,
+    // normal, albedo, surface id), the descriptor and three sampled material
+    // planes at bindings 9..=12, the surface-identity storage buffer at 6, the
+    // HDR output view at 7 and the AOV plane stack at 8. The order below is the
+    // group's own declaration order, not sorted, so a reordering shows up here.
     let bound = descriptor
         .entries
         .iter()
-        .map(|entry| match entry.resource {
-            rhi::BindingResource::TextureView(view) => (entry.binding, view),
-            ref other => panic!(
-                "target binding {} is not a texture view: {other:?}",
-                entry.binding
-            ),
-        })
+        .map(|entry| (entry.binding, entry.resource.clone()))
         .collect::<Vec<_>>();
+    let expected = vec![
+        (0, rhi::BindingResource::TextureView(target.views[1])),
+        (1, rhi::BindingResource::TextureView(target.views[2])),
+        (2, rhi::BindingResource::TextureView(target.views[3])),
+        (3, rhi::BindingResource::TextureView(target.views[4])),
+        (4, rhi::BindingResource::TextureView(target.views[5])),
+        (5, rhi::BindingResource::TextureView(target.views[6])),
+        (9, rhi::BindingResource::TextureView(target.surface_data_view)),
+        (
+            10,
+            rhi::BindingResource::TextureView(target.surface_material_a_view),
+        ),
+        (
+            11,
+            rhi::BindingResource::TextureView(target.surface_material_b_view),
+        ),
+        (
+            12,
+            rhi::BindingResource::TextureView(target.surface_material_c_view),
+        ),
+        (
+            6,
+            rhi::BindingResource::Buffer {
+                buffer: target.surface_identity_buffer,
+                offset: 0,
+                size: Some(target.surface_identity_size_bytes),
+            },
+        ),
+        // The composite writes the HDR plane, which is the target's own view.
+        (7, rhi::BindingResource::TextureView(target.views[0])),
+    ];
     assert_eq!(
-        bound,
-        target
-            .composite_views()
-            .into_iter()
-            .enumerate()
-            .map(|(binding, view)| (binding as u32, view))
-            .collect::<Vec<_>>()
+        bound.len(),
+        13,
+        "the composite target group must bind every declared plane: {descriptor:?}"
+    );
+    assert_eq!(&bound[..expected.len()], expected.as_slice());
+
+    // Binding 8 is the AOV plane stack. This fixture captures no AOV output, so
+    // the group binds the reserved 1x1 placeholder instead of an incomplete
+    // group; it must never alias a real target plane.
+    let (binding, resource) = &bound[expected.len()];
+    assert_eq!(*binding, 8, "the last composite target binding is the AOV stack");
+    let aov = match resource {
+        rhi::BindingResource::TextureView(view) => *view,
+        other => panic!("AOV binding 8 is not a texture view: {other:?}"),
+    };
+    assert!(
+        !target.views.contains(&aov),
+        "a target without AOV capture must not bind one of its own planes as the AOV stack"
+    );
+    let views = probe.views.lock().unwrap();
+    let (aov_texture, _) = views
+        .get(&aov)
+        .expect("the AOV placeholder view is recorded by the probe");
+    let textures = probe.textures.lock().unwrap();
+    let aov_texture = textures
+        .get(aov_texture)
+        .expect("the AOV placeholder texture is recorded by the probe");
+    assert_eq!(
+        aov_texture.label.as_deref(),
+        Some("lighting-composite-aov-placeholder"),
+        "binding 8 must be the reserved AOV placeholder"
+    );
+    assert_eq!(
+        aov_texture.size,
+        rhi::Extent3d::new_2d(1, 1),
+        "the AOV placeholder is a 1x1 texture"
     );
 }
 
@@ -401,6 +665,10 @@ fn creates_hdr_depth_and_compact_gbuffer_planes() {
     let (mut app, controls) = app();
     let initial = snapshot(&app);
     assert_eq!(initial.viewport, RenderViewport::from_extent(INITIAL));
+    // Eight distinct planes: the HDR output, three independent position planes
+    // (the compact GBuffer no longer packs position into one RGBA texture, so
+    // x/y/z are three separate R32Float textures), normal, albedo, surface id
+    // and depth. Every plane owns its own view as well.
     assert_eq!(
         initial
             .textures
@@ -408,7 +676,7 @@ fn creates_hdr_depth_and_compact_gbuffer_planes() {
             .copied()
             .collect::<std::collections::HashSet<_>>()
             .len(),
-        6
+        8
     );
     assert_eq!(
         initial
@@ -417,16 +685,23 @@ fn creates_hdr_depth_and_compact_gbuffer_planes() {
             .copied()
             .collect::<std::collections::HashSet<_>>()
             .len(),
-        6
+        8
     );
     assert_target_descriptors(&controls.current(), initial, INITIAL);
 
     app.update();
     let stats = render(&app).resource::<RenderFrameStats>();
     assert!(stats.lighting_gpu_passes_recorded > 0);
-    let groups = controls.current().target_groups();
-    assert_eq!(groups.len(), 1);
-    assert_target_group(&groups[0].1, initial);
+    let probe = controls.current();
+    let targets = rendered_targets(&app);
+    assert_eq!(
+        targets.len(),
+        2,
+        "the fixture routes exactly one camera view, so the canonical offscreen \
+         target and one surface view target are composited"
+    );
+    assert_eq!(targets[0], initial);
+    assert_target_groups(&probe, &targets);
 }
 
 #[test]
@@ -435,20 +710,22 @@ fn resize_replaces_target_and_retires_target_specific_binding() {
     app.update();
     let probe = controls.current();
     let initial = snapshot(&app);
-    let initial_groups = probe.target_groups();
-    assert_eq!(initial_groups.len(), 1);
-    let initial_group = initial_groups[0].0;
+    let initial_targets = rendered_targets(&app);
+    assert_target_groups(&probe, &initial_targets);
+    let initial_group = target_group(&probe, initial);
+    let initial_view_group = target_group(&probe, initial_targets[1]);
 
+    let stable = live_target_groups(&probe);
     app.update();
     assert_eq!(
-        probe.target_groups().len(),
-        1,
-        "stable frame reuses binding"
+        live_target_groups(&probe),
+        stable,
+        "a stable frame reuses both target bindings"
     );
     *app.world_mut().resource_mut::<RenderIntent>() = RenderIntent::from_extent(INITIAL);
     app.update();
     assert_eq!(snapshot(&app), initial, "same-size intent is a no-op");
-    assert_eq!(probe.target_groups().len(), 1);
+    assert_eq!(live_target_groups(&probe), stable);
 
     *app.world_mut().resource_mut::<RenderIntent>() = RenderIntent::from_extent(RESIZED);
     app.update();
@@ -465,23 +742,29 @@ fn resize_replaces_target_and_retires_target_specific_binding() {
         .zip(resized.views)
         .all(|(old, new)| *old != new));
     assert_target_descriptors(&probe, resized, RESIZED);
-    let groups = probe.target_groups();
-    assert_eq!(groups.len(), 2, "resize creates one replacement binding");
-    assert_target_group(
-        &groups
-            .iter()
-            .find(|(id, _)| *id != initial_group)
-            .unwrap()
-            .1,
-        resized,
+    // The resize only replaces the canonical offscreen output: the camera still
+    // routes a 24x16 view, so its view target and its target group survive and
+    // only the canonical group is rebuilt for the new planes.
+    let resized_targets = rendered_targets(&app);
+    assert_eq!(
+        resized_targets[1], initial_targets[1],
+        "the routed camera view keeps its extent across an output resize"
+    );
+    assert_target_groups(&probe, &resized_targets);
+    let resized_group = target_group(&probe, resized);
+    assert_ne!(
+        resized_group, initial_group,
+        "resize creates one replacement composite binding for the new planes"
+    );
+    assert_eq!(
+        target_group(&probe, initial_targets[1]),
+        initial_view_group,
+        "the surviving view target reuses its composite binding"
     );
 
     app.update();
-    assert_eq!(
-        probe.target_groups().len(),
-        2,
-        "replacement binding is reused"
-    );
+    assert_target_groups(&probe, &resized_targets);
+    assert_eq!(target_group(&probe, resized), resized_group);
     for id in initial.textures {
         assert!(probe.destroyed_textures.lock().unwrap().contains(&id));
     }
@@ -504,7 +787,9 @@ fn shutdown_releases_target_then_app_drop_releases_composite_binding() {
     app.update();
     let probe = controls.current();
     let target = snapshot(&app);
-    let group = probe.target_groups().into_iter().next().unwrap().0;
+    let targets = rendered_targets(&app);
+    assert_target_groups(&probe, &targets);
+    let group = target_group(&probe, target);
 
     app.run_shutdown();
     for id in target.textures {
@@ -523,7 +808,7 @@ fn recovery_rebuilds_target_and_binding_in_a_new_device_generation() {
     app.update();
     let old_probe = controls.current();
     let old_target = snapshot(&app);
-    let old_group = old_probe.target_groups().into_iter().next().unwrap().0;
+    let old_group = target_group(&old_probe, old_target);
     let passes_before = render(&app)
         .resource::<RenderFrameStats>()
         .lighting_gpu_passes_recorded;
@@ -556,11 +841,18 @@ fn recovery_rebuilds_target_and_binding_in_a_new_device_generation() {
 
     let recovered = snapshot(&app);
     assert_target_descriptors(&replacement, recovered, INITIAL);
-    let groups = replacement.target_groups();
-    assert_eq!(groups.len(), 1);
-    assert_target_group(&groups[0].1, recovered);
+    let targets = rendered_targets(&app);
+    assert_eq!(targets[0], recovered);
+    assert_eq!(
+        targets.len(),
+        2,
+        "the replacement device rebuilds the canonical target and the routed view target"
+    );
+    assert_target_groups(&replacement, &targets);
+    let recovered_group = target_group(&replacement, recovered);
     app.update();
-    assert_eq!(replacement.target_groups().len(), 1);
+    assert_target_groups(&replacement, &targets);
+    assert_eq!(target_group(&replacement, recovered), recovered_group);
 
     assert!(
         old_target.textures.iter().all(|id| !old_probe
