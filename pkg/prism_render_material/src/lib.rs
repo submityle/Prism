@@ -30,6 +30,7 @@ pub mod medium_stack;
 pub mod rough_transport;
 mod sampler;
 pub mod shading_plan;
+pub mod spectral;
 pub mod state_graph;
 mod surface;
 mod surface_layout;
@@ -171,6 +172,15 @@ pub use shading_plan::{
     PlanValidationContext, ProgramId, ProgramRef, Reason, RegisteredResponse, RegistryError,
     ResponseChannel, ResponseManifest, ResponseRegistry, ResponseRegistryConfig, ShadingPlan,
     SurfaceContract, SurfaceFieldCatalog, TemporalRequirement, ValidatedPlan, STYLIZED_LOBE_NAME,
+};
+pub use spectral::{
+    cie_xyz_at, film_reflectance_linear_srgb, film_transmittance_linear_srgb,
+    hero_estimate_linear_srgb, hero_estimate_xyz, hero_wavelength, hero_weight,
+    linear_srgb_to_xyz, spectrum_to_linear_srgb, spectrum_to_xyz,
+    three_channel_reflectance_linear_srgb, xyz_to_linear_srgb, CieSample, CIE_1931_2DEG_CMF,
+    CIE_MAX_WAVELENGTH_NM, CIE_MIN_WAVELENGTH_NM, CIE_SAMPLE_COUNT, CIE_WAVELENGTH_STEP_NM,
+    HERO_WAVELENGTH_SAMPLES, LINEAR_SRGB_TO_XYZ, PERFECT_DIFFUSE_WHITE_LINEAR_SRGB,
+    PERFECT_DIFFUSE_WHITE_XYZ, TRISTIMULUS_INTEGRALS, XYZ_TO_LINEAR_SRGB,
 };
 pub use surface::{
     GpuAnisotropyLobe, GpuClearCoatLobe, GpuEmissionLobe, GpuGlintLobe, GpuMeasuredBrdfLobe,

@@ -36,6 +36,17 @@
 //! - `thickness_nm == 0` collapses analytically to the direct Fresnel
 //!   reflectance between `eta_a` and `eta_b`, per polarization and per
 //!   channel.
+//!
+//! # Wavelength entry points
+//!
+//! [`film_reflectance`] and [`film_transmittance`] are the realtime path: they
+//! evaluate exactly the three [`FILM_CHANNEL_WAVELENGTHS_NM`] channels. The
+//! Airy model itself is a function of wavelength, so [`film_response_at`]
+//! evaluates the *same* arithmetic at one arbitrary wavelength;
+//! [`crate::spectral`] integrates that entry point over the CIE 1931 2 degree
+//! colour matching functions. Both paths share one wavelength-independent
+//! interface setup, so the three-channel numbers cannot drift when the
+//! general-wavelength path changes.
 
 use crate::optical::ThinFilm;
 use prism_math::ops::{cos, sqrt};
@@ -68,11 +79,67 @@ pub fn film_reflectance(eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -> 
 /// Returns the per-channel transmittance of a thin film at the given cosine of
 /// the incident angle.
 ///
-/// The film is lossless, so this is exactly `1 - film_reflectance(...)` per
-/// channel: the two functions are complementary by construction and their sum
-/// is exactly one in `f32` arithmetic.
+/// The film is lossless, so on every open path this is exactly
+/// `1 - film_reflectance(...)` per channel: the two functions are complementary
+/// by construction and their sum is exactly one in `f32` arithmetic. A closed
+/// path (a back-facing hit, or a non-physical input) carries no energy in
+/// either direction and reports zero for both functions rather than
+/// `1 - 0`.
 pub fn film_transmittance(eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -> [f32; 3] {
     airy(eta_a, eta_b, film, cosine).1
+}
+
+/// Returns the `(reflectance, transmittance)` pair of the film at one arbitrary
+/// wavelength, in nanometres.
+///
+/// This is the general-wavelength entry point of the model documented in the
+/// module header: the same interface amplitudes, the same Airy sum, and the
+/// same degenerate-case conventions as [`film_reflectance`], evaluated at
+/// `wavelength_nm` instead of the three fixed channel wavelengths. The film is
+/// lossless, so the two components sum to exactly one in `f32` arithmetic.
+///
+/// A non-finite or non-positive `wavelength_nm` names no light this model can
+/// transport and reports the closed-path answer `(0.0, 0.0)`; every other
+/// degenerate case reports the same total-reflection or closed-path pair the
+/// three-channel path reports.
+pub fn film_response_at(
+    eta_a: f32,
+    eta_b: f32,
+    film: ThinFilm,
+    cosine: f32,
+    wavelength_nm: f32,
+) -> (f32, f32) {
+    if !wavelength_nm.is_finite() || wavelength_nm <= 0.0 {
+        return (0.0, 0.0);
+    }
+    response_at(airy_setup(eta_a, eta_b, film, cosine), wavelength_nm)
+}
+
+/// Returns the reflectance of the film at one arbitrary wavelength.
+///
+/// The reflectance half of [`film_response_at`]; a caller that needs both
+/// components should use that function so the Airy sum is evaluated once.
+pub fn film_reflectance_at(
+    eta_a: f32,
+    eta_b: f32,
+    film: ThinFilm,
+    cosine: f32,
+    wavelength_nm: f32,
+) -> f32 {
+    film_response_at(eta_a, eta_b, film, cosine, wavelength_nm).0
+}
+
+/// Returns the transmittance of the film at one arbitrary wavelength.
+///
+/// The transmittance half of [`film_response_at`].
+pub fn film_transmittance_at(
+    eta_a: f32,
+    eta_b: f32,
+    film: ThinFilm,
+    cosine: f32,
+    wavelength_nm: f32,
+) -> f32 {
+    film_response_at(eta_a, eta_b, film, cosine, wavelength_nm).1
 }
 
 /// Returns `(reflectance, transmittance)` in one pass.
@@ -81,6 +148,49 @@ pub fn film_transmittance(eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -
 /// caller that needs both (the layered interface reflection lobe and its
 /// transmission beam) does not evaluate the Airy sum twice.
 fn airy(eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -> ([f32; 3], [f32; 3]) {
+    let setup = airy_setup(eta_a, eta_b, film, cosine);
+    let mut reflectance = [0.0f32; 3];
+    let mut transmittance = [0.0f32; 3];
+    for (channel, slot) in reflectance.iter_mut().enumerate() {
+        let (r, t) = response_at(setup, FILM_CHANNEL_WAVELENGTHS_NM[channel]);
+        *slot = r;
+        transmittance[channel] = t;
+    }
+    (reflectance, transmittance)
+}
+
+/// Wavelength-independent part of one Airy evaluation.
+///
+/// The interface admittances, the two interface amplitudes `r01` / `r12`, and
+/// the phase scale `4 pi n_f d cos(theta_f)` do not depend on wavelength; only
+/// the final `phase = phase_scale / lambda` does. Hoisting them here keeps the
+/// three-channel hot path at exactly one setup evaluation per call, and lets
+/// the general-wavelength path reuse the same amplitudes instead of
+/// duplicating the model.
+#[derive(Clone, Copy)]
+enum AirySetup {
+    /// A closed or invalid path: no reflected and no transmitted energy.
+    Closed,
+    /// An analytic degenerate limit whose answer is total reflection.
+    TotalReflection,
+    /// Resolvable interface amplitudes plus the per-wavelength phase scale.
+    Resolvable {
+        /// Incident -> film amplitude, `s` polarization.
+        r01_s: f32,
+        /// Film -> transmitted amplitude, `s` polarization.
+        r12_s: f32,
+        /// Incident -> film amplitude, `p` polarization.
+        r01_p: f32,
+        /// Film -> transmitted amplitude, `p` polarization.
+        r12_p: f32,
+        /// `4 pi n_f d cos(theta_f)`, divided by the wavelength.
+        phase_scale: f32,
+    },
+}
+
+/// Evaluates every wavelength-independent term of the Airy model, including
+/// the degenerate cases the module header documents.
+fn airy_setup(eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -> AirySetup {
     let closed = (!(eta_a > 0.0) && eta_a.is_finite())
         || (!(eta_b > 0.0) && eta_b.is_finite())
         || !eta_a.is_finite()
@@ -88,28 +198,28 @@ fn airy(eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -> ([f32; 3], [f32;
         || !cosine.is_finite()
         || cosine < 0.0;
     if closed || !film.ior().is_finite() || film.ior() <= 0.0 {
-        return ([0.0; 3], [0.0; 3]);
+        return AirySetup::Closed;
     }
     let n_f = film.ior();
     let thickness_nm = film.thickness_nm();
     if !thickness_nm.is_finite() || thickness_nm < 0.0 {
         // An invalid film never turns into a bright response: report total
         // reflection so both channels stay bounded and energy is conserved.
-        return ([1.0; 3], [0.0; 3]);
+        return AirySetup::TotalReflection;
     }
 
     let c0 = cosine.min(1.0);
     if c0 <= 0.0 {
         // Exact grazing: the Airy limit and the bare Fresnel limit agree on
         // total reflection, so report it instead of a closed path.
-        return ([1.0; 3], [0.0; 3]);
+        return AirySetup::TotalReflection;
     }
     let sin0 = sqrt((1.0 - c0 * c0).max(0.0));
     // Snell at the incident -> film and film -> transmitted interfaces.
     let sin1 = eta_a * sin0 / n_f;
     let sin2 = eta_a * sin0 / eta_b;
     if sin1 >= 1.0 || sin2 >= 1.0 {
-        return ([1.0; 3], [0.0; 3]);
+        return AirySetup::TotalReflection;
     }
     let c1 = sqrt((1.0 - sin1 * sin1).max(0.0));
     let c2 = sqrt((1.0 - sin2 * sin2).max(0.0));
@@ -124,23 +234,40 @@ fn airy(eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -> ([f32; 3], [f32;
 
     // `2 delta = 4 pi n_f d cos(theta_f) / lambda`; the phase is per channel.
     let phase_scale = 4.0 * core::f32::consts::PI * n_f * thickness_nm * c1;
-    let mut result = [0.0f32; 3];
-    for (channel, slot) in result.iter_mut().enumerate() {
-        let phase = phase_scale / FILM_CHANNEL_WAVELENGTHS_NM[channel];
-        let interference = cos(phase);
-        let reflectance_s = airy_reflectance(r01_s, r12_s, interference);
-        let reflectance_p = airy_reflectance(r01_p, r12_p, interference);
-        let r = 0.5 * (reflectance_s + reflectance_p);
-        *slot = if r.is_finite() {
-            r.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+    AirySetup::Resolvable {
+        r01_s,
+        r12_s,
+        r01_p,
+        r12_p,
+        phase_scale,
     }
-    (
-        result,
-        core::array::from_fn(|channel| 1.0 - result[channel]),
-    )
+}
+
+/// One wavelength of the Airy response, as `(reflectance, transmittance)`.
+fn response_at(setup: AirySetup, wavelength_nm: f32) -> (f32, f32) {
+    match setup {
+        AirySetup::Closed => (0.0, 0.0),
+        AirySetup::TotalReflection => (1.0, 0.0),
+        AirySetup::Resolvable {
+            r01_s,
+            r12_s,
+            r01_p,
+            r12_p,
+            phase_scale,
+        } => {
+            let phase = phase_scale / wavelength_nm;
+            let interference = cos(phase);
+            let reflectance_s = airy_reflectance(r01_s, r12_s, interference);
+            let reflectance_p = airy_reflectance(r01_p, r12_p, interference);
+            let r = 0.5 * (reflectance_s + reflectance_p);
+            let reflectance = if r.is_finite() {
+                r.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (reflectance, 1.0 - reflectance)
+        }
+    }
 }
 
 /// Evaluates one polarization of the Airy reflectance.
