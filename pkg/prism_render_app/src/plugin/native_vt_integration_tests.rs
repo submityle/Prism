@@ -281,6 +281,15 @@ fn native_vt_plugin_delayed_completion_preserves_dirty_until_same_owner_publishe
     };
     let writes_before = completion.writes_to(&material_buffers);
     let texture_writes_before = completion.texture_writes.load(Ordering::SeqCst);
+    // `Plugin::build` installs the zeroed disabled slice at cold start because
+    // surface encoding always binds one fixed VT bind group. That placeholder is
+    // the active binding before any authored source is resident, so the wait
+    // guard is "no certified residency and no new publication generation" rather
+    // than "no binding at all".
+    let cold_generation = world
+        .resource::<NativeMaterialVt<NullDevice>>()
+        .publication_generation();
+    assert!(cold_generation >= 1);
     let mut staged_texture_writes = None;
     for _ in 0..3 {
         // Exercise the installed production chain, not a test-built substitute.
@@ -288,14 +297,26 @@ fn native_vt_plugin_delayed_completion_preserves_dirty_until_same_owner_publishe
         world.run_schedule(Render);
         let owner = world.resource::<NativeMaterialVt<NullDevice>>();
         assert!(owner.has_pending_upload());
-        assert!(owner
+        let active = owner
             .active_binding(
                 world
                     .resource::<RenderRuntimeResource<DeferredInstance>>()
                     .runtime()
             )
-            .unwrap()
-            .is_none());
+            .unwrap();
+        assert!(
+            active.is_some(),
+            "cold start always publishes the zeroed binding surface encoding binds"
+        );
+        assert!(
+            owner.active_residency().is_none(),
+            "an empty binding certifies no resident source"
+        );
+        assert_eq!(
+            owner.publication_generation(),
+            cold_generation,
+            "a pending upload must not advance the publication generation"
+        );
         assert!(!world.resource::<NativeVtScheduler>().is_ready());
         let stats = world.resource::<MaterialUploadStats>();
         assert!(!stats.native_vt_ready);
@@ -358,6 +379,14 @@ fn native_vt_plugin_delayed_completion_preserves_dirty_until_same_owner_publishe
         )
         .unwrap()
         .is_some());
+    assert!(
+        owner.publication_generation() > cold_generation,
+        "the completed upload must publish a new generation"
+    );
+    assert!(
+        owner.active_residency().is_some(),
+        "the published binding must certify the staged residency"
+    );
     let scheduler = world.resource::<NativeVtScheduler>();
     assert!(scheduler.is_ready());
     let plan = scheduler.plan().unwrap();
