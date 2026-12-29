@@ -198,8 +198,8 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
         // refuses for every frame.
         render
             .world
-            .insert_resource(crate::MaterialParameterBuffers::new(
-                device.as_ref(),
+            .insert_resource(crate::MaterialParameterBuffers::new_owned(
+                device.clone(),
                 header_capacity,
                 parameter_words,
                 texture_rows,
@@ -336,7 +336,7 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
 
     let mut saw_recovering = false;
     let mut rebuilt = false;
-    for _ in 0..12 {
+    for _ in 0..24 {
         app.update();
         if app.world().resource::<DeviceRecoveryStatus>().recovering {
             saw_recovering = true;
@@ -353,6 +353,11 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
             .next()
             .is_some();
         let transforms = render.world.resource::<RenderTransforms>();
+        // Recovery frames intentionally skip the whole Render schedule
+        // (`systems.rs` `drive_render_schedule` returns before
+        // `run_schedule(Render)` while `recover_before_render` reports work),
+        // so the mesh preparation this assertion inspects can only become
+        // observable once the replacement generation has finished recovering.
         if render
             .world
             .resource::<RenderRuntimeResource<WgpuInstance>>()
@@ -361,7 +366,8 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
             == 1
             && ready
             && transforms.stats().uploaded_bytes == 48
-            && app.world().resource::<DeviceRecoveryStatus>().recovering
+            && !app.world().resource::<DeviceRecoveryStatus>().recovering
+            && *app.world().resource::<AppLifecycle>() == AppLifecycle::Running
         {
             rebuilt = true;
             break;
