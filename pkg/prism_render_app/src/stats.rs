@@ -75,6 +75,20 @@ pub struct RenderFrameStats {
     pub lighting_upload_error: Option<crate::lighting_gpu::LightingGpuPrepareError>,
     /// Trace compute dispatches recorded into host frame graphs.
     pub trace_gpu_dispatches_recorded: u64,
+    /// Forward+ light-cull dispatches recorded into host frame graphs.
+    ///
+    /// Zero for every frame whose punctual light count is at or below one tile's
+    /// list capacity: those frames run the untouched composite loop and dispatch
+    /// nothing extra, so a rising value is exactly "the cull path engaged".
+    pub light_cull_passes_recorded: u64,
+    /// Tiles that fell back to the full punctual loop in the latest culled frame.
+    ///
+    /// `None` means the reading was not taken. The counter lives on the GPU
+    /// (`LightingGpuPass::light_cull_overflow_counter`) and the engine never
+    /// waits for it, so this field is filled only by a host that reads the
+    /// buffer after the submission completes. The fallback itself is always
+    /// correct: an overflowing tile keeps every punctual light.
+    pub light_cull_overflow_tiles: Option<u32>,
     /// Ember graph inputs successfully uploaded during preparation.
     pub ember_graphs_updated: u64,
     /// Ember updates that kept an older valid graph resident.
@@ -210,6 +224,8 @@ impl Default for RenderFrameStats {
             lighting_input_error: None,
             lighting_upload_error: None,
             trace_gpu_dispatches_recorded: 0,
+            light_cull_passes_recorded: 0,
+            light_cull_overflow_tiles: None,
             ember_graphs_updated: 0,
             ember_graphs_preserved: 0,
             ember_initial_failures: 0,

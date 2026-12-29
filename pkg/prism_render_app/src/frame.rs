@@ -64,6 +64,9 @@ pub(crate) struct FrameGraphStages {
     pub ember_compute_passes: u32,
     /// Surface/material identity reconstruction before lighting composite.
     pub surface_identity_passes: u32,
+    /// Forward+ tile cull dispatches: `1` when the frame has more punctual
+    /// lights than one tile can list, `0` otherwise.
+    pub light_cull_passes: u32,
     pub lighting_dispatches: u32,
     /// Graph texture consumed by the final present pass (OCIO output for windows).
     pub present_source: prism_render_graph::TextureHandle,
@@ -100,11 +103,16 @@ impl FrameGraphStages {
         let direct_recipes = lighting.is_some_and(|pass| pass.run_direct) as u32;
         let gi_recipes = lighting.is_some_and(|pass| pass.run_gi) as u32;
         let surface_identity_passes = u32::from(lighting.is_some());
+        // Only frames that actually cull pay for the tile pass; the
+        // at-or-below-cap frame inserts no pass and dispatches nothing extra.
+        let light_cull_passes = u32::from(lighting.is_some_and(|pass| pass.light_cull.is_some()));
         // Direct lighting is evaluated per pixel by composite. Surface
         // identity is a separate compute pass, followed by optional GI and
         // the composite dispatch.
-        let lighting_dispatches =
-            surface_identity_passes + gi_recipes + u32::from(lighting.is_some());
+        let lighting_dispatches = surface_identity_passes
+            + gi_recipes
+            + u32::from(lighting.is_some())
+            + light_cull_passes;
         Self {
             scene_passes,
             trace_dispatches,
@@ -123,6 +131,7 @@ impl FrameGraphStages {
                 }),
             ember_compute_passes: ember.map_or(0, |registry| registry.compute_pass_count() as u32),
             surface_identity_passes,
+            light_cull_passes,
             lighting_dispatches,
             present_source,
         }
@@ -158,6 +167,10 @@ impl FrameGraphStages {
             "surface identity requires an admitted lighting composite"
         );
         assert!(
+            self.light_cull_passes <= self.composite_passes,
+            "the tile cull pass only exists to feed a lighting composite"
+        );
+        assert!(
             self.present_passes <= 1,
             "a frame has at most one presentation"
         );
@@ -173,7 +186,10 @@ impl FrameGraphStages {
         );
         assert_eq!(
             self.lighting_dispatches,
-            self.surface_identity_passes + self.gi_recipes + self.composite_passes,
+            self.surface_identity_passes
+                + self.gi_recipes
+                + self.composite_passes
+                + self.light_cull_passes,
             "lighting dispatch accounting must match recorded passes"
         );
     }
@@ -806,9 +822,9 @@ fn append_target_graph(
     // submission) keeps the neutral fallback that `target_pass` selected.
     let lighting = lighting.map(|mut pass| {
         if shadow_caster_passes > 0 {
-            if let Some(live) = shadow.and_then(|shadow| {
-                shadow.resources.live_bind_group(&pass.shadow_plan)
-            }) {
+            if let Some(live) =
+                shadow.and_then(|shadow| shadow.resources.live_bind_group(&pass.shadow_plan))
+            {
                 pass.composite_shadow_bind_group = live;
             }
         }
@@ -2306,10 +2322,7 @@ fn append_target_graph(
         let history = buffers.import(
             graph,
             "prism-lighting-gi-history",
-            BufferDesc::new(
-                crate::lighting_gpu::GI_HISTORY_BYTES,
-                BufferUsages::STORAGE,
-            ),
+            BufferDesc::new(crate::lighting_gpu::GI_HISTORY_BYTES, BufferUsages::STORAGE),
             temporal.history,
         );
         let temporal_params = buffers.import(
@@ -2407,14 +2420,78 @@ fn append_target_graph(
                     // graph's implicit first-write clear uses. Clear the layer
                     // to the far value so a cascade with no caster in it reads
                     // as unoccluded instead of fully shadowed.
-                    let _depth =
-                        builder.depth_attachment_load(handle, prism_render_driver::DepthLoadOp::Clear(1.0));
+                    let _depth = builder.depth_attachment_load(
+                        handle,
+                        prism_render_driver::DepthLoadOp::Clear(1.0),
+                    );
                     move |ctx| {
                         crate::shadow::record_shadow_caster_batch(ctx, &batch);
                     }
                 },
             );
         }
+    }
+
+    // Forward+ light cull. It is registered only when the frame actually culls
+    // (more punctual lights than one tile can list), so the graph of a frame at
+    // or below the cap is byte-for-byte the graph it was before this pass
+    // existed — same passes, same dispatch counts.
+    let light_cull_tiles = lighting.light_cull.map(|cull| {
+        let tiles = *external_texture_handles
+            .entry(cull.tiles_view)
+            .or_insert_with(|| {
+                graph.import_texture(
+                    "prism-lighting-light-cull-tiles",
+                    TextureDesc::color(crate::lighting_gpu::LIGHT_CULL_TILE_FORMAT)
+                        .with_size(prism_render_graph::SizeClass::absolute_2d(
+                            cull.texture_width,
+                            cull.texture_height,
+                        ))
+                        .with_usage(TextureUsages::STORAGE_BINDING),
+                    ImportedTexture {
+                        texture: cull.tiles,
+                        default_view: cull.tiles_view,
+                        entry_state: TextureState::initial(),
+                        // The composite reads it as a storage image; declaring
+                        // that on both passes is what orders the two dispatches.
+                        exit_state: TextureState::storage_write(
+                            prism_render_driver::PipelineStages::COMPUTE_SHADER,
+                        ),
+                        mip_levels: 1,
+                        array_layers: 1,
+                    },
+                )
+            });
+        (cull, tiles)
+    });
+    // The cull pass mints a new SSA version of the tile texture; the composite
+    // must read *that* version or the graph has no edge between the two
+    // dispatches and is free to schedule the composite first.
+    let mut light_cull_tiles_written: Option<TextureHandle> = None;
+    if let Some((cull, tiles)) = light_cull_tiles {
+        let pipeline = cull.pipeline;
+        let bind_group = cull.bind_group;
+        let workgroups_x = cull.workgroups_x();
+        let workgroups_y = cull.workgroups_y();
+        graph.add_compute_pass(
+            "prism-lighting-light-cull",
+            PassFlags::SIDE_EFFECT,
+            |builder| {
+                position_x = builder.sample(position_x);
+                position_y = builder.sample(position_y);
+                position_z = builder.sample(position_z);
+                normal = builder.sample(normal);
+                let _params = builder.read_uniform(params);
+                let _lights = builder.read_storage_buffer(lights);
+                light_cull_tiles_written = Some(builder.write_storage_texture(tiles));
+                move |context| {
+                    context
+                        .set_compute_pipeline(pipeline)
+                        .set_compute_bind_group(0, bind_group, Vec::new())
+                        .dispatch(workgroups_x, workgroups_y, 1);
+                }
+            },
+        );
     }
 
     let target_bind_group = lighting
@@ -2466,6 +2543,11 @@ fn append_target_graph(
             let _parameters = builder.read_storage_buffer(material_parameters);
             let _texture_rows = builder.read_storage_buffer(material_texture_rows);
             let _execution_plans = builder.read_storage_buffer(material_execution_plans);
+            if let Some(tiles) = light_cull_tiles_written {
+                // Reads the version the cull pass wrote. When the frame does not
+                // cull the shader binds a 1x1 placeholder and never loads it.
+                let _tiles = builder.read_storage_texture(tiles);
+            }
             if let Some(page_table) = material_vt_page_table {
                 let _page_table = builder.read_storage_buffer(page_table);
             }
