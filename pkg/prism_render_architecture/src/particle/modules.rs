@@ -2448,7 +2448,20 @@ fn data_interface_function_source(interface: BuiltinDataInterface, name: &str) -
         }
         _ => unreachable!("builtin data-interface function is missing from its metadata"),
     };
-    format!("fn {name}(id: u32) -> vec4<f32> {{\n{body}\n}}")
+    // The return type follows the interface's declared value type instead of a
+    // blanket `vec4<f32>` contract. `SampleDepth` is the single exception today:
+    // `B_DEPTH` declares `scene_depth` via `ResourceDecl::depth_texture2d`, which
+    // the compiler emits as `texture_depth_2d`, and `textureLoad` on a depth
+    // texture yields a scalar `f32` depth. Emitting `-> vec4<f32>` for it makes
+    // the generated WGSL fail naga validation with `InvalidReturnType`, so the
+    // signature has to match the declaration rather than the majority of query
+    // interfaces. `SampleRayTraceScene` above already returns bool/f32/vec3/u32
+    // per entry point, so heterogeneous signatures are the established contract.
+    let return_type = match interface {
+        BuiltinDataInterface::SampleDepth => "f32",
+        _ => "vec4<f32>",
+    };
+    format!("fn {name}(id: u32) -> {return_type} {{\n{body}\n}}")
 }
 
 #[cfg(test)]
