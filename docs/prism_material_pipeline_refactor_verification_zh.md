@@ -4229,3 +4229,56 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
 限制（同正文 §17.7.53.5）：下行界面恒光滑（`MediumStack` 无粗糙度/各向异性/薄膜）；散射按契约拒绝；
 基板闭包身份复用使其自身 BSDF 直接响应被计一次；`Opaque{ior}` 索引匹配时与 `Transmissive` 不可区分；
 本轮只做 CPU 桥接，未做 GPU 证据与性能门禁。
+
+## 8.73 2026-12-29 L16（一）光谱模式：CIE 1931 积分、hero wavelength 与薄膜光谱响应
+
+| 项 | 结果 |
+| --- | --- |
+| 新增模块 | `pkg/prism_render_material/src/spectral.rs`（677 行；`lib.rs` 仅加 `pub mod spectral;` + 一组重导出） |
+| 薄膜波长入口 | `thin_film.rs` 抽出 `AirySetup`，新增 `film_response_at` / `film_reflectance_at` / `film_transmittance_at`（纯增量，三通道函数未改） |
+| 新增测试 | `text/unit/spectral.rs` 17 项 |
+| 全 crate 测试 | **1101 passed / 0 failed**（1084 原有 + 17） |
+| 磁盘 | `/System/Volumes/Data` 5252 → 2892 MiB（共享 `target`、`--jobs 1`、无 `cargo clean`） |
+
+1. 约定：nm、CIE 1931 2°、5 nm 网格 360–830（95 项）、复合梯形（端点半权）、等能光源 E 归一到 Y = 1、
+   sRGB D65 矩阵（E 白经矩阵为 `[1.2050667, 0.94821674, 0.90897304]`，对角校准非色适应）、
+   `cie_xyz_at` 表外 `[0,0,0]`、`xyz_to_linear_srgb` 不钳位（超色域出现负通道，已固化）。
+2. 三通道 vs 光谱最大通道偏差（`eta_a=1.0, eta_b=1.5, cosine=1.0`）：`(1.33,60)` 7.4e-4、
+   `(1.38,100)` 5.1e-4、`(1.45,140)` 5.2e-4、`(1.52,180)` 3.9e-4、`(1.38,0)` 7.5e-9、
+   `(2.0,200)` 0.0207；强色散 `(2.35,700)` 三通道 `[0.054958, 0.041340, 0.258520]` vs 光谱
+   `[0.247656, 0.177166, 0.204493]`，最大偏差 **0.1927**（红通道差近 5 倍），由
+   `strong_dispersion_film_deviates_from_the_three_channel_path` 断言 > 0.10。
+3. 650/550/450 的三通道数值被新测试钉住，光谱重构不得移动实时路径；闭合路径仍为 `(0, 0)`
+   （重构中一度写成 `1 - R` 被既有 `closed_paths_and_total_internal_reflection` 抓出并改正）。
+4. hero wavelength（`HERO_WAVELENGTH_SAMPLES = 4`，`ȳ` 逆 CDF 分层，权重 `= cmf / pdf`）：
+   常数 1 光谱 N = 1024/4096/16384 最差 2.93e-2 / 5.0e-3 / 1.22e-3（Z 通道）；
+   光滑窄带（σ = 6 nm @ 550）Y 相对误差 1e-5（5 nm 梯形本身 9e-4）；
+   2 nm 方波梯形高报 2.22 倍（网格混叠，已文档化），hero 估计误差压到梯形误差 1/10 以内。
+5. 未接：GPU/`prism_render_shading` 光谱路径、材质 schema 的光谱参数；CIE 表离线取自标准 5 nm
+   制表，用 `∫x̄ = ∫ȳ = ∫z̄`、380/550/700 nm 检查点与 D65 矩阵交叉验证，**未经在线源比对**。
+
+## 8.74 2026-12-29 L16（二）编辑器发布动作：门禁、导出与报告
+
+| 项 | 结果 |
+| --- | --- |
+| 改动 | `material_panel.rs`（+402/−6）、`material_panel_tests.rs`（+653） |
+| 前置修正 | `validate()` 改走 `validate_and_record`，否则 `preview_for_publish` 永远回 `validation_missing` |
+| API/动作 | `set_publish_dir` / `publish_dir` / `publish() -> MaterialPublishOutcome`；`material:publish` 与 `material:publish:<dir>` |
+| 测试 | `prism_editor_app --lib` **116 passed / 0 failed**（基线 107 + 9） |
+| 磁盘 | 开始 5174 MiB → 结束 2892 MiB |
+
+1. 拒绝路径零写入，状态串固定为 `publish blocked: validation missing (run validate first)` /
+   `... stale (re-validate)` / `... FAILED rev <n> - rejection=validation_failed - codes: ...` /
+   `... INCOMPLETE ...` / `... preview blocked ...`。
+2. 成功路径写 `<stem>.xml`（与 `material:save-xml` 逐字节相同）与 `<stem>.publish.json`
+   （`version/material/revision/validation_status/publish_verdict/decision/program_hash(u64 十进制字符串)/layered_costs` 五项
+   各带 `observation/value/budget/limit`、`xml_file`、`xml_bytes`、`manifest_file`）；
+   写入走 `.<name>.tmp` → `rename`，失败即删临时文件。
+3. 测试覆盖：未校验拒绝、成功两文件与 manifest 逐键对照 `preview.report`、编辑后 stale 且文件不变、
+   重新校验 rev 1 后覆盖写、校验 failed 状态含全部 issue code、目录缺失与"目标是普通文件"两种 I/O 失败、
+   动作一次设目录并发布、按钮真实命中矩形、缺 provider 的 incomplete 拒绝、自定义预算
+   `LayeredTransportNodes = 4096` 下 `budget = within_limit`；manifest 由严格手写 JSON 读取器校验
+   （拒尾随内容/重复键/非法转义），未引入 serde_json 依赖。
+4. 限制：`MaterialPublishOutcome` 仍 crate 内可见（`desktop_ui.rs` 有他人改动，本轮不动）、
+   两文件非目录级原子、校验运行出错时按 `validation missing` 拒绝、无异步 I/O 与发布撤销、
+   clippy 仍被 `prism_render_shading` 既有 lint 阻塞。

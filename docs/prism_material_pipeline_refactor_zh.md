@@ -3928,6 +3928,144 @@ openpbr_reduction 4、optical_reference 11、procedural 7）。改动文件 rust
 4. `Opaque{ior}` 与外部折射率匹配时与 `Transmissive` 不可区分（信息论限制）。
 5. 未做 GPU 侧证据与性能门禁（本轮限定 CPU 桥接）。
 
+#### 17.7.54 L16（一）：光谱模式——CIE 1931 积分、hero wavelength 与薄膜光谱响应（2026-12-29）
+
+此前所有颜色运算都停在三个固定通道（`FILM_CHANNEL_WAVELENGTHS_NM = [650, 550, 450]`）。三通道是
+编码，不是物理：薄膜的 Airy 条纹对波长是连续函数，通道取样在强色散膜上会把红通道低估近 5 倍
+（下文实测）。本轮在 CPU 材质层加一条真正的光谱路径，并把"三通道是它的近似"写成可测的断言，
+而不是并排放两套代码。
+
+新模块 `pkg/prism_render_material/src/spectral.rs`（677 行，`pub mod spectral;` + 一组重导出，
+`lib.rs` 只加这两处）。
+
+##### 17.7.54.1 约定（全部写进模块文档）
+
+* 波长单位 nm，CIE 1931 2° 观察者，5 nm 网格覆盖 360–830（`CIE_SAMPLE_COUNT = 95` 项，
+  `CIE_1931_2DEG_CMF`）；`cie_xyz_at` 线性插值，**表外返回 `[0, 0, 0]`**（不钳位、不外插）。
+* 积分用复合梯形：两端点半权（2.5 nm），其余 5 nm；`CIE_TRISTIMULUS_INTEGRALS_F64` 同时给出
+  f64 参考值，`TRISTIMULUS_INTEGRALS` 是 f32 版本。
+* 参考白是等能光源 E，按 `∫ȳ = 106.857025` 归一到 `Y = 1`（`PERFECT_DIFFUSE_WHITE_XYZ`），
+  再逐通道除以 `PERFECT_DIFFUSE_WHITE_LINEAR_SRGB`，于是常数 1 光谱精确得到 `[1, 1, 1]`。
+* 矩阵是 sRGB **D65**（`XYZ_TO_LINEAR_SRGB` / `LINEAR_SRGB_TO_XYZ`），所以 E 白经矩阵后是
+  `[1.2050667, 0.94821674, 0.90897304]`；这是对角校准，不是色适应，文档明确标注。
+* `xyz_to_linear_srgb` **不钳位**，超出色域的光谱会出现负通道（文档行为，测试固化）。
+
+##### 17.7.54.2 薄膜的波长入口（不新增第二条公式）
+
+`pkg/prism_render_material/src/thin_film.rs` 把波长无关的部分抽成 `AirySetup`
+（`Closed` / `TotalReflection` / `Resolvable { r01_s, r12_s, r01_p, r12_p, phase_scale }`），
+波长只进 `phase = phase_scale / λ`：
+
+* `film_response_at(eta_a, eta_b, film, cosine, wavelength_nm) -> (f32, f32)`、
+  `film_reflectance_at` / `film_transmittance_at`；
+* 原 `film_reflectance` / `film_transmittance` 变成三通道包装，热路径仍只做**一次** setup 评估；
+  `FILM_CHANNEL_WAVELENGTHS_NM` 与 `AIRY_DENOMINATOR_EPS` 未改，650/550/450 的数值被新测试钉住
+  （光谱工作无法悄悄移动实时路径）；
+* 退化约定与三通道路径完全一致：`closed`（背面/非法入射）→ `(0, 0)`；非法厚度、掠射、
+  两侧 TIR → `(1, 0)`；非有限或非正波长 → `(0, 0)`。
+
+##### 17.7.54.3 光谱与三通道的实测偏差
+
+`eta_a = 1.0, eta_b = 1.5, cosine = 1.0`，最大通道绝对偏差：
+
+| 膜 | 偏差 |
+| --- | --- |
+| `(1.33, 60 nm)` 粗条纹 | 7.4e-4 |
+| `(1.38, 100 nm)` | 5.1e-4 |
+| `(1.45, 140 nm)` | 5.2e-4 |
+| `(1.52, 180 nm)` | 3.9e-4 |
+| `(1.38, 0 nm)`（退化为裸 Fresnel 0.04） | 7.5e-9 |
+| `(2.0, 200 nm)` | 0.0207 |
+| **`(2.35, 700 nm)` 强色散** | **0.1927** |
+
+强色散那一行是这一轮的存在理由：三通道 `[0.054958, 0.041340, 0.258520]` vs 光谱
+`[0.247656, 0.177166, 0.204493]`，红通道差近 5 倍。测试 `strong_dispersion_film_deviates_from_the_three_channel_path`
+断言该差 > 0.10，粗条纹一致性测试断言 < 10%。
+
+##### 17.7.54.4 hero wavelength
+
+`HERO_WAVELENGTH_SAMPLES = 4`、`CUMULATIVE_Y_BAR`（对 `ȳ` 做逆 CDF 分层抽样）、
+`hero_wavelength(sample_index, sample_count, seed)`、`hero_weight(λ) = cie_xyz_at(λ) / pdf(λ)`
+（按 `∫ȳ` 归一，故常数光谱下无偏）、`hero_estimate_xyz` / `hero_estimate_linear_srgb`。
+
+实测：常数 1 光谱，N = 1024 最差 2.93e-2（Z 通道，因深蓝 `z̄/ȳ ≈ 60`），N = 4096 最差 5.0e-3，
+N = 16384 最差 1.22e-3；光滑窄带（σ = 6 nm @ 550）对 0.25 nm 参考的 Y 相对误差 1e-5，而 5 nm
+确定性梯形本身有 9e-4 误差。**已知混叠**：窄于一个网格步长的特征（2 nm 方波）梯形会高报 2.22 倍，
+已单独固化为文档行为；hero 估计把误差压到梯形误差的 1/10 以内。
+
+##### 17.7.54.5 验证与限制
+
+`cargo test --offline -p prism_render_material --lib --jobs 1` → **1101 passed / 0 failed**
+（1084 原有 + `text/unit/spectral.rs` 17 项）。过程中重构 `airy()` 时一度把透射率写成 `1 - R`，
+使闭合路径从 `[0,0,0]` 变成 `[1,1,1]`，被原有 `closed_paths_and_total_internal_reflection`
+抓出后改正——这条既有测试正是为此存在。
+
+限制：① 只有 CPU 路径，`prism_render_shading`/GPU lobe 未接光谱；② 材质 schema 无光谱创作参数
+（只能由 `ThinFilm` + 折射率反推）；③ CIE 表在离线环境取自标准 5 nm 制表，用 `∫x̄ = ∫ȳ = ∫z̄`
+自洽性、380/550/700 nm 检查点与 D65 矩阵交叉验证，**未经在线源比对**；④ 确定性积分受 5 nm 网格
+限制，窄带特征须用 hero 估计。
+
+#### 17.7.55 L16（二）：编辑器发布动作——门禁、导出与报告（2026-12-29）
+
+L13 已经有发布门禁（`preview_for_publish` + 记录式校验），但编辑器里没有任何东西**触发**它，
+门禁等于不可达。本轮把门禁接到面板动作上，并把"一次发布"定义成两份可审计的产物。
+
+##### 17.7.55.1 一个前置修正是门禁可用的前提
+
+面板原有的 `validate()` 调的是 `workbench.validate(...)`，它只返回报告、不在 workbench 里记录证据，
+于是 `preview_for_publish` 永远回答 `ValidationMissing`——门禁写了但走不通。现在 `validate()`
+改走 `validate_and_record(...)`（成功把报告克隆进面板状态；失败仍清空报告并存
+`validation_error`，行为兼容既有 107 项测试）。这说明一个道理：**门禁与执行必须读同一份证据**，
+否则"有门禁"只是错觉。
+
+##### 17.7.55.2 动作、状态与产物
+
+`MaterialLayerStackPanel` 新增 `set_publish_dir` / `publish_dir` / `publish()`，返回
+`MaterialPublishOutcome::{Published { name, revision, dir, xml_bytes, manifest_bytes }, Blocked { rejection }, Failed { message }}`；
+动作键 `material:publish`（工具栏 `Publish` 按钮，与 `Validate` 同行，不新增文本行以免破坏既有
+点击命中测试）与 `material:publish:<dir>`（一次设定目录并发布）。
+
+拒绝路径**一个字节都不写**，状态串逐字固定：
+
+| 情形 | 状态 |
+| --- | --- |
+| 从未校验 | `publish blocked: validation missing (run validate first)` |
+| 校验过期 | `publish blocked: validation stale (re-validate)` |
+| 校验失败 | `publish blocked: validation FAILED rev <n> - rejection=validation_failed - codes: <...>` |
+| 校验不完整 | `publish blocked: validation INCOMPLETE rev <n> - rejection=validation_incomplete - codes: ...` |
+| preview 未准入 | `publish blocked: preview blocked rev <n> - rejection=preview_blocked - codes: ...` |
+| 未配目录 | `publish failed: no publish directory configured (see set_publish_dir)` |
+| I/O 失败 | `publish failed: <dir>: <io error>` |
+| 成功 | `published <name> rev <n> -> <dir>` |
+
+成功后写两份文件（文件名 stem 经净化，只保留 ASCII 字母数字与 `-_.`，无法逃出发布目录）：
+`<stem>.xml`（来自 `export_xml()`，与 `material:save-xml` **逐字节相同**）与
+`<stem>.publish.json`（`version`、`material`、`revision`、`validation_status`、`publish_verdict`、
+`decision`、`program_hash`（u64 十进制**字符串**）、`layered_costs` 五项各带
+`observation/value/budget/limit`、`xml_file`、`xml_bytes`、`manifest_file`）。写入走
+`.<name>.tmp` → `rename`，任一失败即删两个临时文件，所以拒绝/失败不会留下半份产物（已文档化：
+两次 rename 之间不是整体原子）。
+
+发布**不改** revision、不清 dirty fence、不清已存校验（与 `save_xml` 刻意不同）：发布是读动作。
+
+##### 17.7.55.3 测试与限制
+
+`material_panel_tests.rs` 新增 9 项（编辑 116 passed / 0 failed，基线 107 保持绿）：未校验/动作路径
+都拒绝且目录为空、revision 不变；成功路径两文件、XML 与自身导出逐字节相同、manifest 各键与
+`preview.report` 对照一致、`program_hash` 与 `program.hash().get()` 一致；编辑后拒绝 stale 且文件
+内容不变、重新校验 rev 1 后覆盖写；校验 failed 状态含 `FAILED`/rev/`rejection=validation_failed`
+与全部 issue code；目录不存在与"目标是普通文件"两种 I/O 失败都报错、不建目录、不留临时文件；
+`material:publish:<dir>` 一次完成；按钮在 binding 里且有真实命中矩形；缺 provider 的 incomplete
+拒绝含 `missing_provider`；自定义预算（`LayeredTransportNodes = 4096`）下 manifest 写
+`budget = within_limit`、`limit = 4096`。manifest 用一个严格手写 JSON 读取器验证（拒尾随内容、
+重复键、非法转义），而不是字符串包含——crate 没有 serde_json，也不为此加依赖。
+
+限制：① `MaterialPublishOutcome` 仍是 crate 内可见（对外需要 `desktop_ui.rs` 加一行 `pub use`，
+该文件当前有他人未提交改动，本轮不动）；② 两份文件各自 temp+rename，不是目录级原子；
+③ 面板自证优先：校验**运行出错**时面板清空报告，publish 会报 `validation missing`（方向安全）；
+④ 无异步 I/O、无发布撤销、未做 GPU 侧发布（材质仍是纯 CPU 导出）；
+⑤ clippy 门禁仍被依赖 crate `prism_render_shading` 的既有 lint 阻塞（与本轮无关）。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
