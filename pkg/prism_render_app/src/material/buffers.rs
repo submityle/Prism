@@ -51,10 +51,17 @@ struct ExecutionTableBufferOwner {
     programs: BufferId,
     optical_programs: BufferId,
     optical_nodes: BufferId,
+    /// Set for every owner created on a device generation that has since been
+    /// lost. A lost device keeps ownership of its ids, so this owner must not
+    /// hand them back to `destroy_*`; the device teardown retires them instead.
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Drop for ExecutionTableBufferOwner {
     fn drop(&mut self) {
+        if self.abandoned.load(Ordering::Acquire) {
+            return;
+        }
         self.device.destroy_buffer(self.plans);
         self.device.destroy_buffer(self.programs);
         self.device.destroy_buffer(self.optical_programs);
@@ -167,6 +174,11 @@ pub struct NativeExecutionTableBuffers {
     registered_response_wgsl: String,
     requested_version: u32,
     completion_generation: Arc<AtomicU32>,
+    /// Abandonment flag for every snapshot this mirror allocated on the
+    /// current device generation. Recovery flips it and installs a fresh one,
+    /// so snapshots retired before the loss (including ones still leased by a
+    /// graph) never destroy ids on the dead device.
+    generation_abandoned: Arc<AtomicBool>,
 }
 
 /// Why an execution-table mirror refused a sync.
@@ -202,6 +214,7 @@ impl NativeExecutionTableBuffers {
             requested_version: 0,
             completion_generation: Arc::new(AtomicU32::new(0)),
             registered_response_wgsl: String::new(),
+            generation_abandoned: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -421,6 +434,7 @@ impl NativeExecutionTableBuffers {
                 programs: programs_id,
                 optical_programs: optical_programs_id,
                 optical_nodes: optical_nodes_id,
+                abandoned: Arc::clone(&self.generation_abandoned),
             },
             ready: AtomicBool::new(false),
         });
@@ -445,6 +459,11 @@ impl NativeExecutionTableBuffers {
         device: Arc<D>,
         queue: &Q,
     ) -> Result<(), ExecutionTableSyncError> {
+        // The lost device owns every id allocated so far. Abandon this
+        // generation before the snapshots drop, then mark replacements with a
+        // fresh flag so ordinary retirement still frees live-device buffers.
+        self.generation_abandoned.store(true, Ordering::Release);
+        self.generation_abandoned = Arc::new(AtomicBool::new(false));
         self.active = None;
         self.pending = None;
         let version = self.requested_version;
@@ -510,6 +529,7 @@ impl NativeExecutionTableBuffers {
                 programs: programs_id,
                 optical_programs: optical_programs_id,
                 optical_nodes: optical_nodes_id,
+                abandoned: Arc::clone(&self.generation_abandoned),
             },
             ready: AtomicBool::new(false),
         });
@@ -1771,6 +1791,7 @@ mod ownership_tests {
                 programs,
                 optical_programs,
                 optical_nodes,
+                abandoned: Arc::new(AtomicBool::new(false)),
             },
             ready: AtomicBool::new(true),
         }));
@@ -1831,6 +1852,7 @@ mod ownership_tests {
                 programs,
                 optical_programs,
                 optical_nodes,
+                abandoned: Arc::new(AtomicBool::new(false)),
             },
             ready: AtomicBool::new(true),
         }));
