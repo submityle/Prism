@@ -35,6 +35,7 @@ mod reduction;
 mod reference;
 mod session;
 mod shade_time;
+pub mod state_binding;
 
 pub use archetype::MaterialArchetype;
 pub use artifact::{
@@ -97,6 +98,11 @@ pub use reference::{
 };
 pub use session::{AuthoringEdit, AuthoringEditError, AuthoringSession, LayerStackEdit};
 pub use shade_time::{ShadeTimeProvider, StaticShadeTimeContext};
+pub use state_binding::{
+    sample_and_apply, StateBinding, StateBindingError, StateBindingSet, MAX_STATE_BINDINGS,
+    MAX_STATE_BINDINGS_XML_BYTES, STATE_BINDING_CATEGORY, STATE_BINDINGS_CATEGORY,
+    STATE_BINDINGS_VERSION,
+};
 /// Validate a parsed document before publishing or editing it.
 pub fn validate_document(document: &Document) -> Result<(), AuthoringError> {
     author_node::validate_document(document)?;

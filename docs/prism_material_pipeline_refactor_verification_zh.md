@@ -4315,3 +4315,30 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
    前成立）；光谱模式每界面 4 次标量 Airy、源码 +6–7%，**未做运行期性能测量**；
    `FilmSpectrum` 未进资产/作者/编辑器层；4 层 bound 光谱距 64 KiB 上限仅 10755 B；
    `film_tir` 栈未单独跑光谱 GPU 用例（TIR 分支与三通道共用 `(1,0)` 路径）。
+
+## 8.76 2026-12-29 L18 状态图驱动分层参数
+
+| 项 | 结果 |
+| --- | --- |
+| 改动 | 新增 `state_binding.rs`（972 行）、`tests/state_binding.rs`（1429 行）；`lib.rs` +6 行（`pub mod state_binding;` 于 :38、`pub use` 于 :101-105） |
+| 常量 | `MAX_STATE_BINDINGS = 64`（:91）、`MAX_STATE_BINDINGS_XML_BYTES = 1_048_576`（:109）、`prism_state_bindings`/`prism_state_binding`（:94/:97）、版本 1（:100） |
+| 公共 API | `StateBinding::new/resolve`（:151/:225）、`StateBindingSet::{push,remove,iter,len,is_empty,content_hash,values_for,apply,to_xml,from_xml,from_document,from_document_element,to_document_element}`（:248-620）、`sample_and_apply`（:626）、`StateBindingError` + `code()`（:775/:866） |
+| 可绑定集合 | 恰好 4 个静态标量：anisotropy / rotation / film_ior / film_thickness；非标量与动态参数（含 `InterfaceRoughness`）一律拒绝 |
+| 测试 | `-p prism_render_material_authoring --lib --tests` **243 passed / 0 failed**（18 个二进制；基线 218 保持绿，新增二进制 25 passed） |
+| 磁盘 | 开始 2382 MiB → 结束 2747 MiB |
+
+1. 映射语义：`resolve` = 按 `MaterialStateKind::range()` 夹紧 → 归一化 → 映射到绑定区间；
+   非有限输入落到 kind 下界（不把 NaN 写进参数）；`min == max` 允许且为常量。
+2. XML 文档形态为 `<prism_state_bindings version="1"><prism_state_binding kind=… layer=… parameter=…
+   min=… max=… /></prism_state_bindings>`，属性按 `BTreeMap` 字典序；`to_document_element()` 与
+   `to_xml()` 字节等价，可直接并入既有 `Document`。
+3. 不可信输入：先按 `len()` 做 1 MiB 常数时间上限，再解析；拒绝未知属性、缺/错版本、缺/多 set 元素、
+   未知 kind 与参数名、重复目标、非数字 layer/区间、越界区间；子元素数在解码前封顶。
+4. 身份：`content_hash` 为 FNV-1a，按 `(layer, parameter)` 规范序编码 `(kind tag, layer, 参数名,
+   min/max 的 f32 位模式)`，与 push 顺序无关；`PartialEq` 同为集合语义。
+5. `apply` 纯函数：克隆后逐项 `set_parameter`，层索引过期报 `MissingLayer`、参数拒绝映射为
+   `RejectedValue`；测试断言输入栈 XML 逐字节不变、输出仅被绑参数不同且可往返。
+6. fuzz：1200 例固定种子变异（结构变异/属性噪声/片段重复/65 子元素），`catch_unwind` 全程不 panic，
+   对每个 `Ok` 再断言 ≤64 条、往返一致、hash 稳定、`values_for` 目标唯一。
+7. 限制：动态参数不能绑定（“烘焙值 + 运行时 override”优先级语义未定）；绑定未进运行时资产与编辑器
+   面板、无时间轴驱动；状态值由外部给定或按时间插值，不含物理模拟；同一参数不支持多状态混合。

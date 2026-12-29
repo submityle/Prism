@@ -4175,6 +4175,71 @@ L15 把薄膜干涉送进了实时分层路径，但每个膜界面只在 650/55
 ⑤ 全反射（TIR）分支在 `WGSL` 里直接返回 `(1,0)`，与三通道共用代码路径，未单独为 `film_tir`
 栈跑光谱 GPU 用例。
 
+#### 17.7.57 L18：状态图驱动分层参数（2026-12-29）
+
+L14 交付了可回放的状态图（湿/雪/冰/氧化/污染/温度/划痕/磨损/损伤），但它当时只是一个可序列化、
+可插值、可 diff 的数据结构：没有任何东西消费它。本段把它接到作者侧的分层材质上，形成
+“环境状态 → 层参数”的显式绑定，使汽车漆的雨痕、雪覆盖的粗糙度变化、金属的氧化进展这类
+状态驱动的外观不再靠手工改参数。
+
+##### 17.7.57.1 绑定模型与拒绝语义
+
+新模块 `pkg/prism_render_material_authoring/src/state_binding.rs`：
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 上限 | `:91` | `MAX_STATE_BINDINGS = 64` |
+| XML 上限 | `:109` | `MAX_STATE_BINDINGS_XML_BYTES = 1_048_576` |
+| 元素 | `:94`/`:97` | `<prism_state_bindings version="1">` / `<prism_state_binding …>` |
+| 绑定 | `:122` | `StateBinding { kind, layer, parameter, range }`，`new` 于 `:151` |
+| 解析 | `:225` | `resolve(value)`：按 kind 的 `range()` 夹紧 → 归一化比例 → 映射到绑定区间 |
+| 集合 | `:248` | `StateBindingSet`：`push`/`remove`/`iter`/`content_hash`/`values_for`/`apply` |
+| 采样 | `:626` | `sample_and_apply(stack, graph, bindings, time_ms)` |
+| 错误 | `:775` | `StateBindingError`，稳定 `code()` 于 `:866` |
+
+绑定只接受**静态标量**参数，这是刻意的 fail-closed：动态参数（如 `InterfaceRoughness`）在发布后会被
+运行时 override 覆盖，烘焙期绑定会被静默遮蔽，因此 `new()` 依次拒绝非标量（`NonScalarParameter`）
+与动态参数（`DynamicParameter`），而不是“接受但忽略”。可绑定集合因此恰好是
+ anisotropy / rotation / film_ior / film_thickness 四个静态标量；区间必须落在 descriptor 范围内、
+有限且非反序，允许 `min == max`（在状态契约下钉死一个常量）。
+
+`apply` 是纯函数：克隆输入栈、逐项 `set_parameter`，层索引过期报 `MissingLayer`（不跳过），
+`set_parameter` 的拒绝映射为 `RejectedValue`（不吞错）；失败时克隆被丢弃，输入栈逐字节不变。
+`content_hash` 是 FNV-1a，编码按 `(layer, parameter)` 规范序，因此与 push 顺序无关、与浮点“看起来
+相等”无关（1.0 与 1.0+ε 不同），`PartialEq` 也按集合语义实现，与哈希身份一致。
+
+##### 17.7.57.2 文档形态与不可信输入
+
+```xml
+<materialx>
+  <prism_state_bindings version="1">
+    <prism_state_binding kind="wetness" layer="0" max="200" min="0" parameter="film_thickness" />
+  </prism_state_bindings>
+</materialx>
+```
+
+属性按 `BTreeMap` 字典序写出（`max` 在 `min` 之前），`to_document_element()` 的元素可直接并入既有
+`Document`（测试断言与 `to_xml()` 字节等价）。`from_xml` 把入参当不可信输入：先按 `len()` 做 1 MiB
+上限（常数时间）再解析，随后拒绝未知属性、缺版本或版本不符、缺/多 set 元素、未知 kind 与参数名、
+重复目标、非数字 layer/区间、越界区间；子元素数量在解码前先封顶。
+
+##### 17.7.57.3 测试与限制
+
+`tests/state_binding.rs` 25 项：映射（湿→各向异性/薄膜厚度、端点饱和、温度用自身区间、
+相等上下界）、XML（9 种 kind 全覆盖、文档形态、嵌入既有材质文档、未知名与畸形结构、区间往返、
+缺/多/重复元素、字节与条数上限）、集合（哈希顺序无关且对每个字段敏感、重复目标、动态参数、
+非标量、非有限与反序、超出 descriptor）、应用（纯函数且只改被绑参数、过期层索引、
+`sample_and_apply` 跟随图采样、增删与访问器、`values_for` 每绑定一条）、以及 1200 例固定种子
+变异 fuzz（`catch_unwind`，对每个 `Ok` 再断言 ≤64 条、往返一致、hash 稳定、目标唯一）。
+
+验证：`-p prism_render_material_authoring --lib --tests` **243 passed / 0 failed**（18 个二进制，
+基线 218 保持绿）。磁盘 2382 → 2747 MiB。
+
+限制：① 动态参数不能绑定（需要先决定“烘焙值 + 运行时 override 谁优先”的产品语义，属下一轮）；
+② 绑定只写作者文档，尚未进入运行时资产与编辑器面板，也没有时间轴驱动；
+③ 状态值是外部给定或按时间插值，没有物理模拟（雨/雪/氧化进程仍是作者或游戏逻辑的事）；
+④ 一个参数只能有一个绑定，没有多状态混合（如“湿 + 冻”分别作用不同参数是支持的，作用同一参数不行）。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
