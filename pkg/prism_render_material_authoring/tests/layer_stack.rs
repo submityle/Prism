@@ -212,7 +212,7 @@ fn parameter_descriptors_expose_units_color_space_ranges_and_dynamic_flags() {
     }
 
     // Descriptor metadata, kind predicates and names are self-consistent.
-    assert_eq!(LayerParameter::ALL.len(), 12);
+    assert_eq!(LayerParameter::ALL.len(), 14);
     let names: BTreeSet<_> = LayerParameter::ALL.iter().map(|p| p.name()).collect();
     assert_eq!(names.len(), LayerParameter::ALL.len());
     for parameter in LayerParameter::ALL {
@@ -2567,6 +2567,257 @@ fn preview_blocks_when_bound_directional_source_exceeds_fixed_budget() {
     assert_eq!(
         offered.report.costs.get(&CompileResource::OpticalSourceBytes),
         preview.report.costs.get(&CompileResource::OpticalSourceBytes)
+    );
+}
+
+#[test]
+fn glint_parameters_round_trip_and_reject_out_of_range_values() {
+    let mut stack = two_layer_stack();
+    // Defaults: the glint-free interface, i.e. density zero at full scale.
+    assert_eq!(stack.layers()[0].glint_density(), 0.0);
+    assert_eq!(stack.layers()[0].glint_scale(), 1.0);
+    assert_eq!(stack.layers()[0].glint(), None);
+    assert_eq!(
+        stack.layers()[0].parameter(LayerParameter::GlintDensity).unwrap(),
+        LayerParameterValue::Scalar(0.0)
+    );
+    assert_eq!(
+        stack.layers()[0].parameter(LayerParameter::GlintScale).unwrap(),
+        LayerParameterValue::Scalar(1.0)
+    );
+
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::GlintDensity,
+            LayerParameterValue::Scalar(0.35),
+        )
+        .expect("valid density");
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::GlintScale,
+            LayerParameterValue::Scalar(0.25),
+        )
+        .expect("valid scale");
+    let coat = &stack.layers()[0];
+    assert_eq!(coat.glint_density(), 0.35);
+    assert_eq!(coat.glint_scale(), 0.25);
+    assert_eq!(
+        coat.glint(),
+        Some(prism_render_material::InterfaceGlint::new(0.25, 0.35).unwrap())
+    );
+    assert_eq!(
+        coat.parameter(LayerParameter::GlintDensity).unwrap(),
+        LayerParameterValue::Scalar(0.35)
+    );
+    assert_eq!(
+        coat.parameter(LayerParameter::GlintScale).unwrap(),
+        LayerParameterValue::Scalar(0.25)
+    );
+
+    // Untrusted range rejection goes through the same descriptor ranges the
+    // runtime override API uses.
+    for (parameter, value) in [
+        (LayerParameter::GlintDensity, 1.5f32),
+        (LayerParameter::GlintDensity, -0.1),
+        (LayerParameter::GlintDensity, f32::NAN),
+        (LayerParameter::GlintScale, 0.0),
+        (LayerParameter::GlintScale, 1.05),
+        (LayerParameter::GlintScale, f32::INFINITY),
+    ] {
+        let mut candidate = stack.clone();
+        let error = candidate
+            .set_parameter("coat", parameter, LayerParameterValue::Scalar(value))
+            .expect_err("out-of-range glint value must be rejected");
+        match error {
+            LayerStackError::InvalidValue {
+                parameter: reported,
+                ..
+            } => assert_eq!(reported, parameter),
+            other => panic!("unexpected error for {parameter:?}: {other:?}"),
+        }
+        assert_eq!(candidate.layers()[0].glint_density(), 0.35);
+        assert_eq!(candidate.layers()[0].glint_scale(), 0.25);
+    }
+    // Range boundaries are accepted.
+    let mut edge = stack.clone();
+    for (parameter, value) in [
+        (LayerParameter::GlintDensity, 0.0f32),
+        (LayerParameter::GlintDensity, 1.0),
+        (LayerParameter::GlintScale, 0.01),
+        (LayerParameter::GlintScale, 1.0),
+    ] {
+        edge.set_parameter("coat", parameter, LayerParameterValue::Scalar(value))
+            .expect("boundary value is inside the closed range");
+    }
+    // A scale of one is the identity mixture: the parameters survive but the
+    // lowered interface is glint-free.
+    let mut identity = stack.clone();
+    identity
+        .set_parameter(
+            "coat",
+            LayerParameter::GlintScale,
+            LayerParameterValue::Scalar(1.0),
+        )
+        .unwrap();
+    assert_eq!(identity.layers()[0].glint(), None);
+    let mut zero_density = stack.clone();
+    zero_density
+        .set_parameter(
+            "coat",
+            LayerParameter::GlintDensity,
+            LayerParameterValue::Scalar(0.0),
+        )
+        .unwrap();
+    assert_eq!(zero_density.layers()[0].glint(), None);
+
+    // The XML extension always writes both inputs and reads them back.
+    let xml = stack.to_xml().expect("serialised stack");
+    assert!(
+        xml.contains("name=\"glint_density\""),
+        "glint density must be written: {xml}"
+    );
+    assert!(
+        xml.contains("name=\"glint_scale\""),
+        "glint scale must be written: {xml}"
+    );
+    let parsed = LayerStack::from_xml(&xml).expect("round-trip");
+    assert_eq!(parsed, stack);
+    assert_eq!(parsed.layers()[0].glint_density(), 0.35);
+    assert_eq!(parsed.layers()[0].glint_scale(), 0.25);
+
+    // A document written before glint existed has neither input and keeps the
+    // glint-free default.
+    let legacy = xml
+        .lines()
+        .filter(|line| {
+            !line.contains("name=\"glint_density\"") && !line.contains("name=\"glint_scale\"")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let legacy_stack = LayerStack::from_xml(&legacy).expect("legacy document still parses");
+    assert_eq!(legacy_stack.layers()[0].glint_density(), 0.0);
+    assert_eq!(legacy_stack.layers()[0].glint_scale(), 1.0);
+
+    // A non-finite literal is rejected with the parameter-specific error
+    // instead of a generic parse failure.
+    let non_finite = xml
+        .lines()
+        .map(|line| {
+            if line.contains("name=\"glint_density\"") {
+                line.replace("value=\"0.35\"", "value=\"NaN\"")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let error = LayerStack::from_xml(&non_finite).expect_err("NaN glint density is rejected");
+    match error {
+        LayerStackError::InvalidValue { parameter, .. } => {
+            assert_eq!(parameter, LayerParameter::GlintDensity);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn lowered_glint_parameters_reach_the_interface_and_identity_keeps_the_program() {
+    let base = two_layer_stack();
+    let profile = capable_profile(&[4]);
+    let glint_free = base.preview(&profile);
+    let glint_free_hash = glint_free.report.topology_hash.expect("admitted stack");
+    let glint_free_program = glint_free.program.expect("lowered stack");
+    assert!(
+        glint_free_program
+            .nodes()
+            .iter()
+            .all(|node| glint_free_program.interface_glint(node.id).is_none()),
+        "a stack without an authored glint must not carry glint metadata"
+    );
+
+    // Authoring the scale alone keeps the identity: density is the on/off
+    // switch, so the previous program hash is preserved.
+    let mut stack = base.clone();
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::GlintScale,
+            LayerParameterValue::Scalar(0.2),
+        )
+        .unwrap();
+    let scale_only = stack.preview(&profile);
+    assert_eq!(
+        scale_only.report.topology_hash.expect("admitted stack"),
+        glint_free_hash,
+        "the glint scale alone must not change the program"
+    );
+
+    // A positive density lowers a genuine two-scale mixture into the interface.
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::GlintDensity,
+            LayerParameterValue::Scalar(0.3),
+        )
+        .unwrap();
+    let glinted = stack.preview(&profile);
+    let glinted_hash = glinted.report.topology_hash.expect("admitted glinted stack");
+    assert_ne!(
+        glinted_hash, glint_free_hash,
+        "an authored glint must change the program hash"
+    );
+    let program = glinted.program.expect("lowered glinted stack");
+    let with_glint = program
+        .nodes()
+        .iter()
+        .filter_map(|node| {
+            program
+                .interface_glint(node.id)
+                .map(|glint| (node.id, glint))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(with_glint.len(), 1, "exactly the coat interface carries a glint");
+    assert_eq!(
+        with_glint[0].1,
+        prism_render_material::InterfaceGlint::new(0.2, 0.3).unwrap()
+    );
+
+    // The lowered body carries the narrowed sub-lobe and the stratified gate.
+    let glinted_body = glinted.response_source.as_deref().unwrap_or_default();
+    let glint_free_body = glint_free.response_source.as_deref().unwrap_or_default();
+    assert!(
+        glinted_body.contains("layer_gd") && glinted_body.contains("layer_gt"),
+        "the glinted stack must lower into the two-scale mixture"
+    );
+    assert!(
+        glinted_body.contains("layer_rpnd") && glinted_body.contains("layer_rqnd"),
+        "both sub-lobes must be emitted"
+    );
+    assert!(
+        !glint_free_body.contains("layer_gd") && !glint_free_body.contains("layer_rpnd"),
+        "the glint-free stack must not carry mixture code"
+    );
+
+    // Dropping the density removes the mixture again, restoring the exact
+    // glint-free program.
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::GlintDensity,
+            LayerParameterValue::Scalar(0.0),
+        )
+        .unwrap();
+    let restored = stack.preview(&profile);
+    assert_eq!(
+        restored.report.topology_hash.expect("admitted stack"),
+        glint_free_hash,
+        "dropping the density must restore the glint-free program"
+    );
+    assert_eq!(
+        restored.response_source, glint_free.response_source,
+        "dropping the density must restore the exact generated body"
     );
 }
 

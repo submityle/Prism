@@ -867,6 +867,8 @@ fn dynamic_parameters_are_rejected() {
             LayerParameter::InterfaceRotation,
             LayerParameter::FilmIor,
             LayerParameter::FilmThickness,
+            LayerParameter::GlintDensity,
+            LayerParameter::GlintScale,
         ]
     );
 }

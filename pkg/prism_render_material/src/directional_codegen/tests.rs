@@ -1885,6 +1885,282 @@ fn nested_anisotropic_program(
     b.finish(root, Default::default()).unwrap()
 }
 
+/// Nested rough stack where every interface may additionally carry a glint
+/// mixture, an anisotropy and a film. A `None` glint on every interface has to
+/// reproduce the plain rough stack byte for byte; the stack-building helpers
+/// above stay untouched so their pinned sizes remain the reference.
+fn nested_glinted_program(
+    roughnesses: &[f32],
+    anisotropies: &[crate::optical::InterfaceAnisotropy],
+    glints: &[Option<crate::optical::InterfaceGlint>],
+    film: Option<crate::optical::ThinFilm>,
+) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for (index, roughness) in roughnesses.iter().enumerate() {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let (eta_a, eta_b) = if index == 0 { (1.0, 1.5) } else { (1.5, 1.0) };
+        let interface = b
+            .layered_rough_interface(
+                eta_a,
+                eta_b,
+                *roughness,
+                0.0,
+                (!anisotropies[index].is_isotropic()).then_some(anisotropies[index]),
+                film,
+                glints[index],
+            )
+            .unwrap();
+        let medium = b.medium([0.0; 3], 0.0).unwrap();
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+#[test]
+fn glint_free_and_identity_glint_stacks_keep_their_hashes_and_bytes() {
+    use crate::optical::InterfaceGlint;
+    // A glint mixture that is the identity must lower to nothing: the program
+    // hash, the bound body and the static body are exactly those of a stack
+    // built without ever mentioning glint. The 2/3/4-layer byte pins in
+    // `isotropic_layer_bodies_keep_their_exact_byte_sizes` stay the reference
+    // for the glint-free direction.
+    for roughnesses in [
+        &[0.2f32, 0.5][..],
+        &[0.2f32, 0.5, 0.9][..],
+        &[0.1f32, 0.3, 0.5, 0.7][..],
+    ] {
+        let count = roughnesses.len();
+        let anisotropies = vec![crate::optical::InterfaceAnisotropy::ISOTROPIC; count];
+        let plain = nested_glinted_program(roughnesses, &anisotropies, &vec![None; count], None);
+        let reference = nested_rough_bound_program(roughnesses);
+        assert_eq!(plain.hash().get(), reference.hash().get());
+        let tagged = nested_glinted_program(
+            roughnesses,
+            &anisotropies,
+            &vec![Some(InterfaceGlint::IDENTITY); count],
+            None,
+        );
+        assert_eq!(
+            tagged.hash().get(),
+            reference.hash().get(),
+            "{count}-layer identity glint changed the program hash"
+        );
+        let bound = validate_bound_rough_source(&tagged);
+        assert_eq!(
+            bound,
+            validate_bound_rough_source(&reference),
+            "{count}-layer identity glint changed the bound body"
+        );
+        assert_eq!(
+            validate_static_rough_source(&tagged),
+            validate_static_rough_source(&reference),
+            "{count}-layer identity glint changed the static body"
+        );
+        for forbidden in ["layer_gd", "layer_gt", "layer_rgr", "layer_sfr"] {
+            assert!(
+                !bound.contains(forbidden),
+                "{count}-layer identity glint emitted {forbidden}"
+            );
+        }
+    }
+}
+
+#[test]
+fn glinted_interfaces_compile_valid_bounded_wgsl() {
+    use crate::optical::{InterfaceGlint, InterfaceAnisotropy, ThinFilm};
+    let anisotropy = InterfaceAnisotropy::new(0.6, 0.4).unwrap();
+    let film = ThinFilm::new(1.4, 320.0).unwrap();
+    // Every naga case the feature requires: 2 layers with a smooth-ish glint
+    // interface, 3 layers of rough glint, glint together with anisotropy, glint
+    // together with a film, and the density/scale corners.
+    for layers in [2usize, 3] {
+        for (density, scale) in [
+            (0.0f32, 0.1f32),
+            (0.25, 0.1),
+            (0.25, 1.0),
+            (0.5, 0.5),
+            (1.0, 0.1),
+            (1.0, 1.0),
+        ] {
+            let glint = InterfaceGlint::new(scale, density).unwrap();
+            for (label, anisotropy, film) in [
+                ("plain", InterfaceAnisotropy::ISOTROPIC, None),
+                ("anisotropic", anisotropy, None),
+                ("filmed", InterfaceAnisotropy::ISOTROPIC, Some(film)),
+            ] {
+                let roughnesses: Vec<f32> = (0..layers)
+                    .map(|index| 0.15 + 0.2 * index as f32)
+                    .collect();
+                let program = nested_glinted_program(
+                    &roughnesses,
+                    &vec![anisotropy; layers],
+                    &vec![Some(glint); layers],
+                    film,
+                );
+                let bound = validate_bound_rough_source(&program);
+                let static_body = validate_static_rough_source(&program);
+                let identity = glint.is_identity();
+                // One narrowed alpha set, one stratified gate, one per-branch
+                // `select` and one two-sub-lobe reflection body per glinted
+                // interface; an identity mixture emits none of them.
+                assert_eq!(
+                    bound.matches("let layer_gd").count(),
+                    if identity { 0 } else { layers },
+                    "{layers}-layer {label} d={density} s={scale}: narrowed alpha"
+                );
+                assert_eq!(
+                    bound.matches("let layer_gt").count(),
+                    if identity { 0 } else { layers },
+                    "{layers}-layer {label} d={density} s={scale}: view sub-lobe gate"
+                );
+                assert_eq!(
+                    bound.matches("let layer_l_gt").count(),
+                    if identity { 0 } else { layers },
+                    "{layers}-layer {label} d={density} s={scale}: light sub-lobe gate"
+                );
+                assert_eq!(
+                    bound.matches("let layer_rpnd").count(),
+                    if identity { 0 } else { layers },
+                    "{layers}-layer {label} d={density} s={scale}: base sub-lobe"
+                );
+                assert_eq!(
+                    bound.matches("let layer_rqnd").count(),
+                    if identity { 0 } else { layers },
+                    "{layers}-layer {label} d={density} s={scale}: narrowed sub-lobe"
+                );
+                if !identity {
+                    // The mixture combines the two sub-lobes with the
+                    // compile-time weights instead of summing them.
+                    assert!(
+                        bound.contains(&format!("({:?})*(layer_rpnd", 1.0 - density)),
+                        "{layers}-layer {label} d={density}: base weight"
+                    );
+                    assert!(
+                        bound.contains(&format!("({density:?})*(layer_rqnd")),
+                        "{layers}-layer {label} d={density}: narrowed weight"
+                    );
+                    assert_eq!(
+                        bound.matches("select(layer_md").count(),
+                        2 * layers,
+                        "{layers}-layer {label} d={density}: per-branch lobe parameter is selected"
+                    );
+                    assert!(
+                        bound.contains(",layer_gd"),
+                        "{layers}-layer {label} d={density}: narrowed lobe parameter exists"
+                    );
+                }
+                assert!(
+                    bound.len() < 64 * 1024,
+                    "{layers}-layer {label} d={density} s={scale}: bound body {} bytes",
+                    bound.len()
+                );
+                assert!(
+                    static_body.len() < 64 * 1024,
+                    "{layers}-layer {label} d={density} s={scale}: static body {} bytes",
+                    static_body.len()
+                );
+                assert_eq!(bound.matches('{').count(), bound.matches('}').count());
+            }
+        }
+    }
+}
+
+#[test]
+fn glint_and_anisotropic_lobes_keep_the_standard_ggx_normalisation() {
+    use crate::optical::{InterfaceAnisotropy, InterfaceGlint};
+    use crate::rough_transport::InterfaceAnisotropyGgx;
+
+    // Text pins: both anisotropic bodies keep the `alpha_t * alpha_b`
+    // prefactor *outside* the squared bracket, the form
+    // `rough_transport::InterfaceAnisotropyGgx::ndf` evaluates and the one the
+    // isotropic `layer_rd` already had. With the prefactor inside the bracket a
+    // lobe is `alpha_t * alpha_b` too dark, and the `density -> 0` limit of a
+    // glint mixture is discontinuous with the plain lobe it replaces.
+    let glint = InterfaceGlint::new(0.5, 0.5).unwrap();
+    let body = validate_bound_rough_source(&nested_glinted_program(
+        &[0.35],
+        &[InterfaceAnisotropy::ISOTROPIC],
+        &[Some(glint)],
+        None,
+    ));
+    for tag in ["p", "q"] {
+        let head = format!("let layer_r{tag}nd");
+        let start = body
+            .find(&head)
+            .unwrap_or_else(|| panic!("sub-lobe {tag}: NDF missing"));
+        let rest = &body[start + head.len()..];
+        let id = &rest[..rest.find('=').expect("NDF expression")];
+        let expected = format!(
+            "let layer_r{tag}nd{id}=layer_r{tag}at{id}*layer_r{tag}ab{id}/max(3.14159274*layer_r{tag}ad{id}*layer_r{tag}ad{id},1.0e-8);"
+        );
+        assert!(
+            body.contains(&expected),
+            "sub-lobe {tag}: expected the standard GGX prefactor, got no {expected}"
+        );
+    }
+    let anisotropic = InterfaceAnisotropy::new(0.6, 0.0).unwrap();
+    let body = validate_bound_rough_source(&nested_anisotropic_program(&[0.35], &[anisotropic]));
+    let head = "let layer_rd";
+    let start = body.find(head).expect("anisotropic NDF missing");
+    let rest = &body[start + head.len()..];
+    let id = &rest[..rest.find('=').expect("NDF expression")];
+    assert!(body.contains(&format!(
+        "let layer_rd{id}=layer_rat{id}*layer_rab{id}/max(3.14159274*layer_rad{id}*layer_rad{id},1.0e-8);"
+    )));
+
+    // Numeric cross-check of the algebra those pins freeze. `split` is the
+    // body both anisotropic emitters write (`at * ab / max(pi * ad^2, 1e-8)`
+    // with `ad = at * ab * bracket`), `plain` is the isotropic `layer_rd`
+    // (`rga^2 / (pi * rden^2)`), and `InterfaceAnisotropyGgx::ndf` is the CPU
+    // reference the emitted body has to reproduce.
+    fn split(alpha_t: f32, alpha_b: f32, half: [f32; 3]) -> f32 {
+        let at = alpha_t.max(1.0e-3);
+        let ab = alpha_b.max(1.0e-3);
+        let an = half[2].clamp(0.0, 1.0);
+        let along = half[0] / at;
+        let across = half[1] / ab;
+        let ad = at * ab * (along * along + across * across + an * an);
+        at * ab / (3.14159274 * ad * ad).max(1.0e-8)
+    }
+    fn plain(alpha: f32, cosine: f32) -> f32 {
+        let rga = alpha.max(1.0e-4);
+        let rg2 = rga * rga;
+        let c = cosine.clamp(0.0, 1.0);
+        let rden = c * c * (rg2 - 1.0) + 1.0;
+        rg2 / (3.14159274 * rden * rden).max(1.0e-8)
+    }
+    let close = |left: f32, right: f32| (left - right).abs() <= 2.0e-5 * right.max(1.0);
+    for roughness in [0.1f32, 0.35, 0.6, 0.9] {
+        // `layer_fr` is the filtered perceptual roughness and every reflection
+        // body squares it into alpha, so the alpha of the mixture is `r^2`.
+        let alpha = (roughness * roughness).max(1.0e-4);
+        for cosine in [0.4f32, 0.7, 0.95] {
+            let half = [(1.0 - cosine * cosine).sqrt(), 0.0, cosine];
+            // An equal alpha split is exactly the plain isotropic NDF: this is
+            // the `density -> 0` limit of the glint base sub-lobe and the
+            // anisotropy -> 0 limit of the anisotropic body.
+            let isotropic = split(alpha, alpha, half);
+            let reference = plain(alpha, cosine);
+            assert!(
+                close(isotropic, reference),
+                "alpha {alpha} cos {cosine}: equal split {isotropic} != plain {reference}"
+            );
+            // A tilted split is the CPU anisotropic NDF.
+            let ggx = InterfaceAnisotropyGgx::new(roughness, 0.6, 0.0);
+            let emitted = split(ggx.alpha_t, ggx.alpha_b, half);
+            let cpu = ggx.ndf(half);
+            assert!(
+                close(emitted, cpu),
+                "alpha {alpha} cos {cosine}: emitted {emitted} != CPU {cpu}"
+            );
+        }
+    }
+}
+
 #[test]
 fn isotropic_layer_bodies_keep_their_exact_byte_sizes() {
     // Pinned so any accidental size change of the isotropic emission (for
@@ -2037,7 +2313,7 @@ fn filmed_stack_program(
         let film = crate::optical::ThinFilm::new(film_ior, film_thickness_nm).unwrap();
         let interface = match roughness {
             Some(roughness) => {
-                b.layered_rough_interface(*eta_a, *eta_b, *roughness, 0.0, None, Some(film))
+                b.layered_rough_interface(*eta_a, *eta_b, *roughness, 0.0, None, Some(film), None)
             }
             None => b.film_interface(*eta_a, *eta_b, film),
         }
@@ -2059,7 +2335,7 @@ fn unfilmed_stack_program(interfaces: &[(f32, f32, Option<f32>)]) -> OpticalProg
             .unwrap();
         let interface = match roughness {
             Some(roughness) => {
-                b.layered_rough_interface(*eta_a, *eta_b, *roughness, 0.0, None, None)
+                b.layered_rough_interface(*eta_a, *eta_b, *roughness, 0.0, None, None, None)
             }
             None => b.interface(*eta_a, *eta_b),
         }

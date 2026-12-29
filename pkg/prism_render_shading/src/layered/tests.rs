@@ -2182,6 +2182,233 @@ fn anisotropic_interface_hemispherical_reflectance_stays_bounded() {
     }
 }
 
+/// Cosine-weighted quadrature of the two-scale glint lobe, identical to the
+/// quadrature of the isotropic and anisotropic energy tests above so the three
+/// are directly comparable. The mixture is evaluated at the same sampled half
+/// vector as the single-lobe form, which is what makes the two integrands
+/// comparable term by term.
+fn glint_hemispherical(
+    normal: [f32; 3],
+    view: [f32; 3],
+    eta: f32,
+    roughness: f32,
+    anisotropy: InterfaceAnisotropy,
+    glint: Option<InterfaceGlint>,
+) -> f64 {
+    let mut reflectance = 0.0f64;
+    let steps_theta = 64usize;
+    let steps_phi = 8usize;
+    for t in 0..steps_theta {
+        let u = (t as f64 + 0.5) / steps_theta as f64;
+        let ci = (1.0 - u * u).sqrt();
+        let si = u;
+        let dtheta = 1.0 / steps_theta as f64;
+        for p in 0..steps_phi {
+            let phi = (p as f64 + 0.5) / steps_phi as f64 * 2.0 * core::f64::consts::PI;
+            let light = [(si * phi.cos()) as f32, (si * phi.sin()) as f32, ci as f32];
+            let response = interface_reflection_beam_anisotropic_spectrum(
+                normal,
+                view,
+                light,
+                eta,
+                roughness,
+                anisotropy,
+                glint,
+                1.0,
+                None,
+                FilmSpectrum::ThreeChannel,
+            )[0];
+            assert!(response.is_finite() && response >= 0.0);
+            reflectance += f64::from(response)
+                * ci as f64
+                * si
+                * dtheta
+                * (2.0 * core::f64::consts::PI / steps_phi as f64);
+        }
+    }
+    reflectance
+}
+
+#[test]
+fn glint_mixture_stays_energy_bounded_at_every_density_and_scale() {
+    let normal = [0.0, 0.0, 1.0];
+    let view = [0.0f32, 0.0, 1.0];
+    // The mixture is a convex combination of two unit-normalised lobes, so the
+    // white-furnace integral may never exceed the single-lobe integral of the
+    // authored roughness; `1.0 + 2e-3` is the same quadrature tolerance the
+    // isotropic and anisotropic energy tests already use.
+    for scale in [0.1f32, 0.5] {
+        for density in [0.0f32, 0.25, 0.5, 1.0] {
+            let glint = InterfaceGlint::new(scale, density).unwrap();
+            for eta in [1.5f32, 1.0 / 1.5] {
+                for roughness in [0.3f32, 0.6, 1.0] {
+                    let integral = glint_hemispherical(
+                        normal,
+                        view,
+                        eta,
+                        roughness,
+                        InterfaceAnisotropy::ISOTROPIC,
+                        Some(glint),
+                    );
+                    assert!(
+                        integral.is_finite() && integral >= 0.0,
+                        "non-finite glint energy {integral} for scale={scale} density={density} \
+                         eta={eta} r={roughness}"
+                    );
+                    assert!(
+                        integral <= 1.0 + 2.0e-3,
+                        "glint reflection energy {integral} for scale={scale} density={density} \
+                         eta={eta} r={roughness} escaped the white-furnace bound"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_density_glint_is_bit_identical_to_the_single_lobe_interface() {
+    // Density zero is the exact identity: the CPU path filters the identity
+    // mixture out before it touches the lobe, so every sampled response must be
+    // the very same float as the pre-glint single-lobe interface.
+    let normal = [0.0, 0.0, 1.0];
+    let view = [0.0f32, 0.0, 1.0];
+    for scale in [0.1f32, 0.5, 1.0] {
+        let glint = InterfaceGlint::new(scale, 0.0).unwrap();
+        assert!(glint.is_identity());
+        for eta in [1.5f32, 1.0 / 1.5] {
+            for roughness in [0.2f32, 0.5, 0.9] {
+                for (index, light) in [
+                    [0.0f32, 0.0, 1.0],
+                    [0.5, 0.0, 0.866_025_4],
+                    [0.0, 0.8, 0.6],
+                    [-0.3, 0.4, 0.866_025_4],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let plain = interface_reflection_beam_anisotropic_spectrum(
+                        normal,
+                        view,
+                        light,
+                        eta,
+                        roughness,
+                        InterfaceAnisotropy::ISOTROPIC,
+                        None,
+                        1.0,
+                        None,
+                        FilmSpectrum::ThreeChannel,
+                    );
+                    let identity = interface_reflection_beam_anisotropic_spectrum(
+                        normal,
+                        view,
+                        light,
+                        eta,
+                        roughness,
+                        InterfaceAnisotropy::ISOTROPIC,
+                        Some(glint),
+                        1.0,
+                        None,
+                        FilmSpectrum::ThreeChannel,
+                    );
+                    assert_eq!(
+                        plain.map(f32::to_bits),
+                        identity.map(f32::to_bits),
+                        "density-0 glint changed the response at scale={scale} eta={eta} \
+                         r={roughness} light={index}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn glint_mixture_matches_the_reference_lobe_product() {
+    // The emitted and integrated mixture is `(1 - d) D_b G_b + d D_g G_g` at one
+    // half vector. Recompute it from the public `InterfaceGlintGgx` helper and
+    // pin the sampled sub-lobe split, so the reference and the evaluator cannot
+    // drift apart unnoticed.
+    let view = [0.0f32, 0.0, 1.0];
+    let normal = [0.0, 0.0, 1.0];
+    for scale in [0.1f32, 0.5, 1.0] {
+        for density in [0.0f32, 0.25, 0.5, 1.0] {
+            let glint = InterfaceGlint::new(scale, density).unwrap();
+            let mixture = InterfaceGlintGgx::from_roughness(0.6, glint);
+            assert!((mixture.base_alpha - 0.36).abs() <= 1.0e-6);
+            assert!((mixture.glint_alpha - 0.36 * scale).abs() <= 1.0e-6);
+            assert!((mixture.base_roughness() - 0.6).abs() <= 1.0e-6);
+            let expected_equivalent = ((1.0 - density) * 0.36 + density * 0.36 * scale).sqrt();
+            assert!(
+                (mixture.equivalent_isotropic_roughness() - expected_equivalent).abs() <= 1.0e-6
+            );
+            // Stratified split: exactly floor(density * count) ascending
+            // branches sample the narrowed lobe, so the fixed quadrature keeps
+            // its stratum coverage and the decision is deterministic.
+            let count = 8usize;
+            let sampled = (0..count)
+                .filter(|index| mixture.samples_glint(*index, count))
+                .count();
+            // `scale == 1` is the identity mixture, so no branch narrows.
+            let expected_sampled = if glint.is_identity() {
+                0
+            } else {
+                (density * count as f32).floor() as usize
+            };
+            assert_eq!(
+                sampled, expected_sampled,
+                "sub-lobe split at scale={scale} density={density}"
+            );
+            for index in 0..count {
+                let roughness = mixture.sampled_roughness(index, count);
+                let expected = if mixture.samples_glint(index, count) {
+                    mixture.glint_roughness()
+                } else {
+                    mixture.base_roughness()
+                };
+                assert!((roughness - expected).abs() <= 1.0e-6);
+            }
+            // Pointwise: the reference mixture is between the two lobes.
+            let n_dot_h = 0.9f32;
+            let ci = 0.8f32;
+            let co = 0.7f32;
+            let product = mixture.lobe_product(n_dot_h, ci, co);
+            let base = ggx_ndf(n_dot_h, mixture.base_roughness())
+                * smith_g2(ci, co, mixture.base_roughness());
+            let glint_lobe = ggx_ndf(n_dot_h, mixture.glint_roughness())
+                * smith_g2(ci, co, mixture.glint_roughness());
+            assert!(
+                (product - ((1.0 - density) * base + density * glint_lobe)).abs() <= 1.0e-6,
+                "reference lobe product drifted from the convex mixture at scale={scale} \
+                 density={density}"
+            );
+            // And the evaluator agrees with that reference at the same half
+            // vector: the emitted response is the mixture times the shared beam.
+            let light = [0.0f32, 0.0, 1.0];
+            let response = interface_reflection_beam_anisotropic_spectrum(
+                normal,
+                view,
+                light,
+                1.5,
+                0.6,
+                InterfaceAnisotropy::ISOTROPIC,
+                Some(glint),
+                1.0,
+                None,
+                FilmSpectrum::ThreeChannel,
+            );
+            let reference = mixture.lobe_product(1.0, 1.0, 1.0)
+                * fresnel_dielectric(1.0, 1.0, 1.5)
+                / 4.0;
+            assert!(
+                (response[0] - reference).abs() <= 1.0e-6,
+                "evaluator {response:?} disagrees with the reference mixture {reference} at \
+                 scale={scale} density={density}"
+            );
+        }
+    }
+}
+
 #[test]
 fn anisotropic_stack_is_reciprocal_and_bounded() {
     let isotropic = InterfaceAnisotropy::new(0.6, 0.0).unwrap();

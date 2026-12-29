@@ -539,6 +539,78 @@ impl Default for InterfaceAnisotropy {
     }
 }
 
+/// Two-scale ("glint") interface: a density-weighted mixture of the authored
+/// GGX lobe and a narrowed "glitter" lobe.
+///
+/// A fraction `density` of the micro-surface reflects through facets whose
+/// alpha is narrowed to `authored_alpha * scale` (`authored_alpha` is the
+/// roughness remap of the interface, `roughness^2`), while the remaining
+/// `1 - density` keeps the authored lobe. The mixture never adds energy: it is
+/// a convex combination of two normalised lobes, evaluated at the *same*
+/// sampled half vector, so the interface stays a single energy-bounded
+/// reflection lobe.
+///
+/// Values are validated by [`Self::new`]: both fields must be finite, `scale`
+/// must lie in `[0.01, 1.0]` and `density` in `[0, 1]`. `scale == 1.0` narrows
+/// nothing, so it is *stored as no glint at all* (see [`Self::is_identity`]):
+/// the two sub-lobes are then bit-identical and the interface keeps exactly
+/// the single-lobe hash.
+///
+/// Glint is compile-time program metadata, not a runtime override: every
+/// interface parameter word is already in use. It only participates in the
+/// program hash when it is not the identity (marker `0xF5`, see
+/// [`hash_program`]), so glint-free programs stay byte-identical.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterfaceGlint {
+    /// Narrowing of the glitter sub-lobe alpha in `[0.01, 1.0]`; `1.0` keeps
+    /// both sub-lobes identical.
+    pub scale: f32,
+    /// Fraction of the micro-surface that reflects through the narrowed
+    /// glitter lobe, in `[0, 1]`; `0` is the glint-free interface.
+    pub density: f32,
+}
+
+impl InterfaceGlint {
+    /// The glint-free default: no glitter facets, no lobe narrowing.
+    pub const IDENTITY: Self = Self {
+        scale: 1.0,
+        density: 0.0,
+    };
+
+    /// Creates validated interface glint.
+    ///
+    /// Both fields must be finite; `scale` must lie in `[0.01, 1.0]` and
+    /// `density` in `[0, 1]`.
+    pub fn new(scale: f32, density: f32) -> Result<Self, InvalidValueReason> {
+        if !scale.is_finite() || !density.is_finite() {
+            return Err(InvalidValueReason::NonFinite);
+        }
+        if !(0.01..=1.0).contains(&scale) {
+            return Err(InvalidValueReason::OutsideUnitInterval);
+        }
+        if !(0.0..=1.0).contains(&density) {
+            return Err(InvalidValueReason::OutsideUnitInterval);
+        }
+        Ok(Self { scale, density })
+    }
+
+    /// Returns whether this glint names the single-lobe interface exactly.
+    ///
+    /// `density == 0` selects the base lobe everywhere, and `scale == 1.0`
+    /// narrows nothing, so both are the identity and are never stored: the
+    /// program hash and the generated source stay byte-identical to a
+    /// glint-free program.
+    pub fn is_identity(self) -> bool {
+        self.density == 0.0 || self.scale == 1.0
+    }
+}
+
+impl Default for InterfaceGlint {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 /// Wraps a finite rotation into `(-PI, PI]`.
 ///
 /// A zero-anisotropy interface never stores a rotation, so wrapping can never
@@ -563,6 +635,7 @@ pub struct OpticalGraph {
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
+    interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -574,6 +647,7 @@ impl OpticalGraph {
         Self::new_with_metadata(
             nodes,
             root,
+            BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
@@ -591,6 +665,7 @@ impl OpticalGraph {
             program.interface_roughness.clone(),
             program.interface_normal_variance.clone(),
             program.interface_anisotropy.clone(),
+            program.interface_glint.clone(),
             program.interface_film.clone(),
             program.exterior,
         )
@@ -602,6 +677,7 @@ impl OpticalGraph {
         interface_roughness: BTreeMap<OpticalNodeId, f32>,
         interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
         interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
+        interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
         interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
         exterior: Option<ExteriorMedium>,
     ) -> Result<Self, OpticalError> {
@@ -635,12 +711,43 @@ impl OpticalGraph {
             InterfaceAnisotropy::new(anisotropy.anisotropy, anisotropy.rotation)
                 .map_err(|reason| invalid(*id, "anisotropy", reason))?;
         }
+        // Glint is metadata of a *rough-capable* interface for the same reason:
+        // it narrows the GGX lobe it shares the interface with.
+        for (id, glint) in &interface_glint {
+            if !ids.contains_key(id) {
+                return Err(OpticalError::MissingRoot(*id));
+            }
+            if !interface_roughness.contains_key(id) {
+                return Err(invalid(
+                    *id,
+                    "glint",
+                    InvalidValueReason::GlintRequiresRoughness,
+                ));
+            }
+            InterfaceGlint::new(glint.scale, glint.density)
+                .map_err(|reason| invalid(*id, "glint", reason))?;
+        }
+        // Both attributes name their identity default by *absence*: the builder
+        // never stores a zero anisotropy or an identity mixture, and the
+        // topology hash writes each of them behind its own marker only when the
+        // map holds an entry. A caller that passes the identity explicitly
+        // therefore has to end up on the same hash as one that omits it,
+        // otherwise two semantically identical programs get two cache entries.
+        let interface_anisotropy = interface_anisotropy
+            .into_iter()
+            .filter(|(_, anisotropy)| anisotropy.anisotropy != 0.0)
+            .collect();
+        let interface_glint = interface_glint
+            .into_iter()
+            .filter(|(_, glint)| !glint.is_identity())
+            .collect();
         Ok(Self {
             nodes,
             root,
             interface_roughness,
             interface_normal_variance,
             interface_anisotropy,
+            interface_glint,
             interface_film,
             exterior,
         })
@@ -686,6 +793,17 @@ impl OpticalGraph {
     ) -> InterfaceAnisotropy {
         self.interface_anisotropy(interface)
             .unwrap_or(InterfaceAnisotropy::ISOTROPIC)
+    }
+
+    /// Returns the authored glint of a rough-capable interface.
+    ///
+    /// `None` means the interface is glint-free: either it is not rough-capable
+    /// at all, or its glint is the identity (`density == 0` or `scale == 1`).
+    /// An identity glint is never stored, so programs authored before glint
+    /// existed are indistinguishable from programs authored here with the
+    /// identity.
+    pub fn interface_glint(&self, interface: OpticalNodeId) -> Option<InterfaceGlint> {
+        self.interface_glint.get(&interface).copied()
     }
 
     /// Returns the declared exterior medium, if any.
@@ -786,6 +904,7 @@ impl OpticalGraph {
             &self.interface_roughness,
             &self.interface_normal_variance,
             &self.interface_anisotropy,
+            &self.interface_glint,
             &self.interface_film,
             self.exterior,
         )?;
@@ -802,6 +921,7 @@ impl OpticalGraph {
             interface_roughness: self.interface_roughness.clone(),
             interface_normal_variance: self.interface_normal_variance.clone(),
             interface_anisotropy: self.interface_anisotropy.clone(),
+            interface_glint: self.interface_glint.clone(),
             interface_film: self.interface_film.clone(),
             exterior: self.exterior,
         })
@@ -826,6 +946,7 @@ pub struct OpticalProgram {
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
+    interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -909,6 +1030,16 @@ impl OpticalProgram {
             .unwrap_or(InterfaceAnisotropy::ISOTROPIC)
     }
 
+    /// Returns the authored glint of a rough-capable interface, or `None` when
+    /// the interface keeps the single authored lobe.
+    ///
+    /// Glint is a compile-time constant of the program: it is authored by
+    /// [`OpticalGraphBuilder::glint_interface`] and friends and is not
+    /// overridable by runtime optical inputs.
+    pub fn interface_glint(&self, interface: OpticalNodeId) -> Option<InterfaceGlint> {
+        self.interface_glint.get(&interface).copied()
+    }
+
     /// Returns the film attached to an interface node, if any.
     ///
     /// The film is a compile-time constant of the program: it is authored by
@@ -938,6 +1069,7 @@ pub struct OpticalGraphBuilder {
     interface_roughness: BTreeMap<OpticalNodeId, f32>,
     interface_normal_variance: BTreeMap<OpticalNodeId, f32>,
     interface_anisotropy: BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
+    interface_glint: BTreeMap<OpticalNodeId, InterfaceGlint>,
     interface_film: BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 }
@@ -951,6 +1083,7 @@ impl OpticalGraphBuilder {
             interface_roughness: BTreeMap::new(),
             interface_normal_variance: BTreeMap::new(),
             interface_anisotropy: BTreeMap::new(),
+            interface_glint: BTreeMap::new(),
             interface_film: BTreeMap::new(),
             exterior: None,
         }
@@ -1038,7 +1171,7 @@ impl OpticalGraphBuilder {
 
     /// Adds a two-sided interface.
     pub fn interface(&mut self, eta_a: f32, eta_b: f32) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, None, None, None)
+        self.push_interface(eta_a, eta_b, None, None, None, None)
     }
 
     /// Adds a two-sided rough interface with GGX roughness in `[0, 1]`.
@@ -1053,7 +1186,7 @@ impl OpticalGraphBuilder {
         eta_b: f32,
         roughness: f32,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None, None)
+        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None, None, None)
     }
 
     /// Adds a two-sided rough interface that also carries an authored
@@ -1075,6 +1208,7 @@ impl OpticalGraphBuilder {
             eta_a,
             eta_b,
             Some((roughness, normal_variance)),
+            None,
             None,
             None,
         )
@@ -1100,6 +1234,7 @@ impl OpticalGraphBuilder {
             eta_b,
             Some((roughness, 0.0)),
             Some(anisotropy),
+            None,
             None,
         )
     }
@@ -1134,6 +1269,7 @@ impl OpticalGraphBuilder {
             Some((roughness, 0.0)),
             Some(anisotropy),
             None,
+            None,
         )
     }
 
@@ -1157,6 +1293,50 @@ impl OpticalGraphBuilder {
             Some((roughness, normal_variance)),
             Some(anisotropy),
             None,
+            None,
+        )
+    }
+
+    /// Adds a two-sided rough interface that carries a two-scale glint mixture.
+    ///
+    /// This is the runtime-editable glint constructor: the interface stays
+    /// rough-capable at the authored roughness `0` (the macro-normal default,
+    /// exactly like a layer stack's default layer), so a runtime roughness
+    /// override drives *both* sub-lobes through the stored narrowing.
+    ///
+    /// An identity glint stores nothing, so this constructor with
+    /// [`InterfaceGlint::IDENTITY`] is indistinguishable from
+    /// [`Self::rough_interface`] at roughness `0`, down to the topology hash.
+    pub fn glint_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        glint: InterfaceGlint,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(eta_a, eta_b, Some((0.0, 0.0)), None, None, Some(glint))
+    }
+
+    /// Adds a two-sided rough interface with an authored roughness *and* a
+    /// two-scale glint mixture.
+    ///
+    /// This is [`Self::rough_interface`] plus glint metadata: a fraction
+    /// `glint.density` of the micro-surface reflects through the alpha narrowed
+    /// by `glint.scale`, the rest keeps the authored lobe, and the mixture is
+    /// evaluated as one energy-bounded reflection lobe.
+    pub fn glint_rough_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+        glint: InterfaceGlint,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(
+            eta_a,
+            eta_b,
+            Some((roughness, 0.0)),
+            None,
+            None,
+            Some(glint),
         )
     }
 
@@ -1173,7 +1353,7 @@ impl OpticalGraphBuilder {
         eta_b: f32,
         film: ThinFilm,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, None, None, Some(film))
+        self.push_interface(eta_a, eta_b, None, None, Some(film), None)
     }
 
     /// Adds a two-sided rough interface that also carries a thin dielectric
@@ -1189,19 +1369,21 @@ impl OpticalGraphBuilder {
         roughness: f32,
         film: ThinFilm,
     ) -> Result<InterfacePort, OpticalError> {
-        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None, Some(film))
+        self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None, Some(film), None)
     }
 
     /// Adds a rough interface carrying every optional side-metadata attribute
     /// that a layered layer stack can author: the geometric normal variance,
-    /// the static GGX anisotropy frame, and a thin dielectric film.
+    /// the static GGX anisotropy frame, a thin dielectric film, and the static
+    /// two-scale glint mixture.
     ///
     /// Each attribute is stored only when it differs from its identity
     /// default (`normal_variance == 0`, `anisotropy == None`,
-    /// `film == None`), so a stack with none of them keeps the exact program
-    /// hash of [`Self::rough_interface_with_variance`]. The roughness map entry
-    /// always keeps the interface rough-capable, even at roughness `0`, so the
-    /// runtime roughness override stays available.
+    /// `film == None`, `glint == None` or an identity glint), so a stack with
+    /// none of them keeps the exact program hash of
+    /// [`Self::rough_interface_with_variance`]. The roughness map entry always
+    /// keeps the interface rough-capable, even at roughness `0`, so the runtime
+    /// roughness override stays available.
     pub fn layered_rough_interface(
         &mut self,
         eta_a: f32,
@@ -1210,6 +1392,7 @@ impl OpticalGraphBuilder {
         normal_variance: f32,
         anisotropy: Option<InterfaceAnisotropy>,
         film: Option<ThinFilm>,
+        glint: Option<InterfaceGlint>,
     ) -> Result<InterfacePort, OpticalError> {
         self.push_interface(
             eta_a,
@@ -1217,6 +1400,7 @@ impl OpticalGraphBuilder {
             Some((roughness, normal_variance)),
             anisotropy,
             film,
+            glint,
         )
     }
 
@@ -1227,6 +1411,7 @@ impl OpticalGraphBuilder {
         rough: Option<(f32, f32)>,
         anisotropy: Option<InterfaceAnisotropy>,
         film: Option<ThinFilm>,
+        glint: Option<InterfaceGlint>,
     ) -> Result<InterfacePort, OpticalError> {
         let id = self.reserve_id()?;
         validate_positive(id, "eta_a", eta_a)?;
@@ -1254,6 +1439,24 @@ impl OpticalGraphBuilder {
             // lobe, and storing it would change nothing but the hash.
             if anisotropy.anisotropy != 0.0 {
                 self.interface_anisotropy.insert(id, anisotropy);
+            }
+        }
+        if let Some(glint) = glint {
+            // Glint narrows the same GGX lobe the roughness map declares, so it
+            // is meaningless (and a contract violation) on a smooth interface.
+            if rough.is_none() {
+                return Err(invalid(
+                    id,
+                    "glint",
+                    InvalidValueReason::GlintRequiresRoughness,
+                ));
+            }
+            InterfaceGlint::new(glint.scale, glint.density)
+                .map_err(|reason| invalid(id, "glint", reason))?;
+            // The identity is not stored at all: it names the single-lobe
+            // interface, and storing it would change nothing but the hash.
+            if !glint.is_identity() {
+                self.interface_glint.insert(id, glint);
             }
         }
         self.nodes
@@ -1399,6 +1602,7 @@ impl OpticalGraphBuilder {
             self.interface_roughness,
             self.interface_normal_variance,
             self.interface_anisotropy,
+            self.interface_glint,
             self.interface_film,
             self.exterior,
         )?
@@ -1467,6 +1671,8 @@ pub enum InvalidValueReason {
     ReservedSchema,
     /// GGX anisotropy was authored on an interface that is not rough-capable.
     AnisotropyRequiresRoughness,
+    /// Interface glint was authored on an interface that is not rough-capable.
+    GlintRequiresRoughness,
 }
 
 /// A homogeneous, lossless dielectric film on the incident side of an
@@ -1854,6 +2060,7 @@ fn hash_program(
     interface_roughness: &BTreeMap<OpticalNodeId, f32>,
     interface_normal_variance: &BTreeMap<OpticalNodeId, f32>,
     interface_anisotropy: &BTreeMap<OpticalNodeId, InterfaceAnisotropy>,
+    interface_glint: &BTreeMap<OpticalNodeId, InterfaceGlint>,
     interface_film: &BTreeMap<OpticalNodeId, ThinFilm>,
     exterior: Option<ExteriorMedium>,
 ) -> Result<OpticalGraphHash, OpticalError> {
@@ -1918,6 +2125,18 @@ fn hash_program(
                         hash.write_u8(0xF4);
                         hash.write_f32(anisotropy.anisotropy);
                         hash.write_f32(anisotropy.rotation);
+                    }
+                    // Glint is written only when it is not the identity, and
+                    // only on a rough-capable interface, behind its own marker,
+                    // so every glint-free program keeps the exact byte stream
+                    // (and hash) it had before glint existed. Both fields are
+                    // part of the metadata: the density weighs the two
+                    // sub-lobes and the scale narrows the glitter alpha.
+                    if let Some(glint) = interface_glint.get(&id) {
+                        debug_assert!(!glint.is_identity());
+                        hash.write_u8(0xF5);
+                        hash.write_f32(glint.scale);
+                        hash.write_f32(glint.density);
                     }
                 }
                 // A film is written only when present, behind its own marker,
@@ -2946,6 +3165,7 @@ mod tests {
             program.interface_roughness.clone(),
             program.interface_normal_variance.clone(),
             anisotropy,
+            BTreeMap::new(),
             program.interface_film.clone(),
             program.exterior_medium(),
         )
@@ -2957,6 +3177,303 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn interface_glint_round_trips_and_identity_keeps_the_legacy_hash() {
+        fn program(glint: Option<InterfaceGlint>) -> OpticalProgram {
+            let mut builder = OpticalGraphBuilder::new();
+            let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+            let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+            let interface = match glint {
+                Some(glint) => builder.glint_rough_interface(1.0, 1.5, 0.35, glint).unwrap(),
+                None => builder.rough_interface(1.0, 1.5, 0.35).unwrap(),
+            };
+            let medium = builder.medium([0.0; 3], 0.0).unwrap();
+            let root = builder.layer(top, bottom, interface, medium).unwrap();
+            builder.finish(root, OpticalBudget::default()).unwrap()
+        }
+
+        // The identity mixture is the single-lobe interface: it must not add a
+        // single byte to the hash, so every legacy program keeps its identity.
+        // `scale == 1.0` keeps both sub-lobes identical and is an identity too.
+        let implicit = program(None);
+        let interface = interface_of_program(&implicit);
+        for identity in [
+            InterfaceGlint::IDENTITY,
+            InterfaceGlint::new(1.0, 0.5).unwrap(),
+            InterfaceGlint::new(0.4, 0.0).unwrap(),
+        ] {
+            let explicit = program(Some(identity));
+            assert_eq!(
+                explicit.hash().get(),
+                implicit.hash().get(),
+                "identity glint {identity:?} changed the program hash"
+            );
+            assert_eq!(explicit.interface_glint(interface), None);
+        }
+        assert_eq!(implicit.interface_glint(interface), None);
+
+        // A narrowed mixture is part of the cache key and survives the graph
+        // round trip that the authoring crate lowers through.
+        let authored = program(Some(InterfaceGlint::new(0.5, 0.25).unwrap()));
+        assert_ne!(authored.hash().get(), implicit.hash().get());
+        assert_eq!(
+            authored.interface_glint(interface),
+            Some(InterfaceGlint::new(0.5, 0.25).unwrap())
+        );
+        let graph = OpticalGraph::from_program(&authored).unwrap();
+        assert_eq!(
+            graph.interface_glint(interface),
+            Some(InterfaceGlint::new(0.5, 0.25).unwrap())
+        );
+        let admitted = graph.admit(OpticalBudget::default()).unwrap();
+        assert_eq!(admitted.hash().get(), authored.hash().get());
+        assert_eq!(
+            admitted.interface_glint(interface),
+            Some(InterfaceGlint::new(0.5, 0.25).unwrap())
+        );
+
+        // Both fields are hashed: narrowing the scale and raising the density
+        // each move the cache key away from the authored one.
+        let narrower = program(Some(InterfaceGlint::new(0.1, 0.25).unwrap()));
+        let denser = program(Some(InterfaceGlint::new(0.5, 0.75).unwrap()));
+        assert_ne!(narrower.hash().get(), authored.hash().get());
+        assert_ne!(denser.hash().get(), authored.hash().get());
+        assert_ne!(narrower.hash().get(), denser.hash().get());
+        // Glint is independent of the other interface metadata: it composes
+        // with anisotropy and a film instead of overriding them.
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder
+            .layered_rough_interface(
+                1.0,
+                1.5,
+                0.35,
+                0.0,
+                Some(InterfaceAnisotropy::new(0.6, 0.4).unwrap()),
+                Some(ThinFilm::new(1.4, 320.0).unwrap()),
+                Some(InterfaceGlint::new(0.5, 0.25).unwrap()),
+            )
+            .unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        let composed = builder.finish(root, OpticalBudget::default()).unwrap();
+        let interface = interface_of_program(&composed);
+        assert_eq!(
+            composed.interface_glint(interface),
+            Some(InterfaceGlint::new(0.5, 0.25).unwrap())
+        );
+        assert_eq!(
+            composed.interface_anisotropy(interface),
+            Some(InterfaceAnisotropy::new(0.6, 0.4).unwrap())
+        );
+        assert!(composed.interface_film(interface).is_some());
+        let registered = composed
+            .nodes()
+            .iter()
+            .find_map(|node| matches!(node.op, OpticalOp::Interface { .. }).then_some(node.id))
+            .unwrap();
+        assert_eq!(registered, interface);
+        assert!(composed.cost().nodes > 0);
+    }
+
+    #[test]
+    fn interface_glint_rejects_invalid_values_and_smooth_interfaces() {
+        // Value type bounds: scale in [0.01, 1.0], density in [0, 1], both
+        // finite. NaN never reaches a clamp and is reported separately.
+        assert_eq!(
+            InterfaceGlint::new(f32::NAN, 0.5),
+            Err(InvalidValueReason::NonFinite)
+        );
+        assert_eq!(
+            InterfaceGlint::new(0.5, f32::INFINITY),
+            Err(InvalidValueReason::NonFinite)
+        );
+        for scale in [0.0f32, 0.009, 1.01] {
+            assert_eq!(
+                InterfaceGlint::new(scale, 0.5),
+                Err(InvalidValueReason::OutsideUnitInterval),
+                "scale {scale}"
+            );
+        }
+        for density in [-0.01f32, 1.01] {
+            assert_eq!(
+                InterfaceGlint::new(0.5, density),
+                Err(InvalidValueReason::OutsideUnitInterval),
+                "density {density}"
+            );
+        }
+        assert_eq!(
+            InterfaceGlint::new(0.01, 0.0).unwrap(),
+            InterfaceGlint {
+                scale: 0.01,
+                density: 0.0
+            }
+        );
+        assert_eq!(
+            InterfaceGlint::new(1.0, 1.0).unwrap(),
+            InterfaceGlint {
+                scale: 1.0,
+                density: 1.0
+            }
+        );
+        assert!(InterfaceGlint::new(0.5, 0.0).unwrap().is_identity());
+        assert!(InterfaceGlint::new(1.0, 0.5).unwrap().is_identity());
+        assert!(!InterfaceGlint::new(0.5, 0.5).unwrap().is_identity());
+        assert_eq!(InterfaceGlint::default(), InterfaceGlint::IDENTITY);
+
+        // A glint band needs rough-capable micro-facets, exactly like
+        // anisotropy: the builder at roughness zero is the rough-capable entry,
+        // and metadata placed on a smooth interface is rejected by validation.
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder.interface(1.0, 1.5).unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        let program = builder.finish(root, OpticalBudget::default()).unwrap();
+        let mut glint = BTreeMap::new();
+        glint.insert(
+            interface_of_program(&program),
+            InterfaceGlint::new(0.5, 0.5).unwrap(),
+        );
+        let error = OpticalGraph::new_with_metadata(
+            program.nodes().to_vec(),
+            program.root(),
+            program.interface_roughness.clone(),
+            program.interface_normal_variance.clone(),
+            BTreeMap::new(),
+            glint,
+            program.interface_film.clone(),
+            program.exterior_medium(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            OpticalError::InvalidValue {
+                reason: InvalidValueReason::GlintRequiresRoughness,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn identity_metadata_passed_to_the_graph_is_normalised_away() {
+        // Both attributes name their identity default by *absence*: the builder
+        // never stores a zero anisotropy or an identity mixture, and the
+        // topology hash writes each of them behind its own marker only when the
+        // map holds an entry. A caller that hands the identity to
+        // `new_with_metadata` explicitly must therefore land on the same hash
+        // as one that omits it instead of splitting the cache.
+        fn program() -> OpticalProgram {
+            let mut builder = OpticalGraphBuilder::new();
+            let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+            let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+            let interface = builder.layered_rough_interface(
+                1.0,
+                1.5,
+                0.35,
+                0.0,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let medium = builder.medium([0.0; 3], 0.0).unwrap();
+            let root = builder.layer(top, bottom, interface, medium).unwrap();
+            builder.finish(root, OpticalBudget::default()).unwrap()
+        }
+        let plain = program();
+        let interface = interface_of_program(&plain);
+        // A zero anisotropy is isotropic whatever its rotation: dropping it is
+        // what keeps `debug_assert_ne!(anisotropy.anisotropy, 0.0)` in the hash
+        // writer honest, and an identity mixture is the single-lobe interface.
+        let mut anisotropy = BTreeMap::new();
+        anisotropy.insert(interface, InterfaceAnisotropy::new(0.0, 0.4).unwrap());
+        let mut glint = BTreeMap::new();
+        glint.insert(interface, InterfaceGlint::IDENTITY);
+        let explicit = OpticalGraph::new_with_metadata(
+            plain.nodes().to_vec(),
+            plain.root(),
+            plain.interface_roughness.clone(),
+            plain.interface_normal_variance.clone(),
+            anisotropy,
+            glint,
+            plain.interface_film.clone(),
+            plain.exterior_medium(),
+        )
+        .unwrap();
+        assert_eq!(explicit.interface_anisotropy(interface), None);
+        assert_eq!(explicit.interface_glint(interface), None);
+        let admitted = explicit.admit(OpticalBudget::default()).unwrap();
+        assert_eq!(
+            admitted.hash().get(),
+            plain.hash().get(),
+            "identity metadata changed the program hash"
+        );
+
+        // The same entry point keeps a mixture that is *not* the identity, so
+        // the normalisation cannot silently drop authored metadata.
+        let narrowed = InterfaceGlint::new(0.5, 0.5).unwrap();
+        let mut glint = BTreeMap::new();
+        glint.insert(interface, narrowed);
+        let mut anisotropy = BTreeMap::new();
+        anisotropy.insert(interface, InterfaceAnisotropy::new(0.6, 0.0).unwrap());
+        let authored = OpticalGraph::new_with_metadata(
+            plain.nodes().to_vec(),
+            plain.root(),
+            plain.interface_roughness.clone(),
+            plain.interface_normal_variance.clone(),
+            anisotropy,
+            glint,
+            plain.interface_film.clone(),
+            plain.exterior_medium(),
+        )
+        .unwrap();
+        assert_eq!(authored.interface_glint(interface), Some(narrowed));
+        assert_eq!(
+            authored.interface_anisotropy(interface),
+            Some(InterfaceAnisotropy::new(0.6, 0.0).unwrap())
+        );
+        let admitted = authored.admit(OpticalBudget::default()).unwrap();
+        assert_ne!(admitted.hash().get(), plain.hash().get());
+    }
+
+    #[test]
+    fn glint_interface_builders_register_a_rough_capable_interface() {
+        // `glint_interface` is the roughness-free entry point: it registers the
+        // interface as rough-capable at authored roughness zero so the runtime
+        // roughness override drives both sub-lobes.
+        fn program() -> OpticalProgram {
+            let mut builder = OpticalGraphBuilder::new();
+            let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+            let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+            let interface = builder
+                .glint_interface(1.0, 1.5, InterfaceGlint::new(0.5, 0.5).unwrap())
+                .unwrap();
+            let medium = builder.medium([0.0; 3], 0.0).unwrap();
+            let root = builder.layer(top, bottom, interface, medium).unwrap();
+            builder.finish(root, OpticalBudget::default()).unwrap()
+        }
+        let program = program();
+        let interface = interface_of_program(&program);
+        assert_eq!(program.interface_roughness(interface), 0.0);
+        assert_eq!(
+            program.interface_glint(interface),
+            Some(InterfaceGlint::new(0.5, 0.5).unwrap())
+        );
+        // The glint build is not the legacy build: the mixture is a distinct
+        // cache entry from the plain rough interface.
+        let mut builder = OpticalGraphBuilder::new();
+        let top = builder.surface_with_content_hash(schema(1), 11).unwrap();
+        let bottom = builder.surface_with_content_hash(schema(1), 22).unwrap();
+        let interface = builder.rough_interface(1.0, 1.5, 0.0).unwrap();
+        let medium = builder.medium([0.0; 3], 0.0).unwrap();
+        let root = builder.layer(top, bottom, interface, medium).unwrap();
+        let plain = builder.finish(root, OpticalBudget::default()).unwrap();
+        assert_ne!(program.hash().get(), plain.hash().get());
     }
 
     fn interface_of_program(program: &OpticalProgram) -> OpticalNodeId {

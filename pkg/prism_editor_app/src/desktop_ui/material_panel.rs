@@ -1892,6 +1892,8 @@ fn short_parameter_name(name: &str) -> &str {
         "medium_thickness" => "thickness",
         "film_ior" => "film_n",
         "film_thickness" => "film_d",
+        "glint_density" => "glint_d",
+        "glint_scale" => "glint_s",
         other => other,
     }
 }
@@ -2011,7 +2013,9 @@ fn parse_parameter_value(
         | LayerParameter::NormalVariance
         | LayerParameter::MediumThickness
         | LayerParameter::FilmIor
-        | LayerParameter::FilmThickness => {
+        | LayerParameter::FilmThickness
+        | LayerParameter::GlintDensity
+        | LayerParameter::GlintScale => {
             LayerParameterValue::Scalar(parse_f32(value)?)
         }
         LayerParameter::MediumAbsorption => LayerParameterValue::Color(parse_color(value)?),

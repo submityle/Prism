@@ -12,7 +12,7 @@
 //! `LayeredTransportCost`) for budgeting.
 use super::*;
 use crate::directional_transport::DirectionalTransportPlan;
-use crate::optical::InterfaceAnisotropy;
+use crate::optical::{InterfaceAnisotropy, InterfaceGlint};
 use std::collections::BTreeSet;
 
 /// One optical layer resolved for the generated per-layer optics loop.
@@ -268,6 +268,11 @@ struct LayerInfo {
     /// its Fresnel beam, branch weights and reflection lobe for the per-channel
     /// Airy helpers; every film-free interface keeps the legacy bytes.
     film: bool,
+    /// Compile-time two-scale glint mixture of the interface. `None` for a
+    /// glint-free interface, which is the exact identity and therefore keeps the
+    /// legacy bytes: a glinted interface is the only one that pays for the
+    /// narrowed second sub-lobe.
+    glint: Option<InterfaceGlint>,
 }
 
 /// View-side value of one `(source, scope)` transport node: emission and the
@@ -339,6 +344,16 @@ fn emit_dag_transport(
             // A film is immutable program metadata, so one boolean decides the
             // emitted helper family for every occurrence of this interface.
             let film = program.interface_film(interface).is_some();
+            // Glint is the same kind of immutable metadata, and only a
+            // rough-capable interface can carry it. The identity mixture is
+            // filtered out so its emitted body stays byte-identical.
+            let glint = if rough_capable {
+                program
+                    .interface_glint(interface)
+                    .filter(|glint| !glint.is_identity())
+            } else {
+                None
+            };
             layer_of.insert(i, layers.len());
             layers.push(LayerInfo {
                 node: i,
@@ -350,6 +365,7 @@ fn emit_dag_transport(
                 branches,
                 anisotropy,
                 film,
+                glint,
             });
         }
     }
@@ -406,6 +422,24 @@ fn emit_dag_transport(
                     "let layer_ocr{node}={:?};let layer_osr{node}={:?};\n",
                     layer.anisotropy.rotation.cos(),
                     layer.anisotropy.rotation.sin()
+                ));
+            }
+        }
+        // A glinted interface narrows a fraction of its micro-surface to
+        // `alpha * scale`. The narrowed alpha, its `alpha^2 - 1` lobe parameter
+        // and its perceptual root are compile-time scalings of the filtered
+        // alpha, so they are hoisted here and only `select`ed per branch; the
+        // isolated glint sub-lobe carries no variance filter of its own, which
+        // is the one deliberate approximation of the emitted form.
+        if let Some(glint) = layer.glint {
+            let scale = glint.scale;
+            out.push_str(&format!(
+                "let layer_ga{node}=max(layer_ma{node}*{scale:?},1.0e-4);let layer_gd{node}=layer_ga{node}*layer_ga{node}-1.0;let layer_gf{node}=sqrt(layer_ga{node});\n"
+            ));
+            if !layer.anisotropy.is_isotropic() {
+                let aspect = crate::rough_transport::anisotropy_aspect(layer.anisotropy.anisotropy);
+                out.push_str(&format!(
+                    "let layer_gax{node}=max(layer_ma{node}*{scale:?}/{aspect:?},1.0e-3);let layer_gay{node}=max(layer_ma{node}*{scale:?}*{aspect:?},1.0e-3);\n"
                 ));
             }
         }
@@ -670,6 +704,10 @@ impl<'a> DagEmitter<'a> {
     /// alphas before it is normalised, which is the anisotropic sampler of
     /// `rough_transport::InterfaceAnisotropyGgx::lobe_normal`; `u1 == 1/2` stays
     /// the pole and an isotropic interface never reaches this code at all.
+    ///
+    /// `ax`/`ay` name the two alphas to stretch by: the authored ones for a
+    /// plain interface, a per-branch `select` of the authored and the narrowed
+    /// ones for a glinted interface.
     fn aniso_lobe_local(
         &self,
         layer: &LayerInfo,
@@ -677,6 +715,8 @@ impl<'a> DagEmitter<'a> {
         u1: &str,
         cos_phi: &str,
         sin_phi: &str,
+        ax: &str,
+        ay: &str,
     ) -> String {
         let node = layer.node;
         let (x, y) = if layer.anisotropy.rotation == 0.0 {
@@ -691,7 +731,7 @@ impl<'a> DagEmitter<'a> {
             )
         };
         format!(
-            "let {local}_st=sqrt({u1}/(1.0-{u1}));let {local}_lx=layer_oax{node}*{local}_st*{cos_phi};let {local}_ly=layer_oay{node}*{local}_st*{sin_phi};let {local}_li=1.0/sqrt(1.0+{local}_lx*{local}_lx+{local}_ly*{local}_ly);let {local}=vec3<f32>({x},{y},{local}_li);"
+            "let {local}_st=sqrt({u1}/(1.0-{u1}));let {local}_lx={ax}*{local}_st*{cos_phi};let {local}_ly={ay}*{local}_st*{sin_phi};let {local}_li=1.0/sqrt(1.0+{local}_lx*{local}_lx+{local}_ly*{local}_ly);let {local}=vec3<f32>({x},{y},{local}_li);"
         )
     }
 
@@ -724,20 +764,64 @@ impl<'a> DagEmitter<'a> {
         } else {
             let node = layer.node;
             let local = format!("layer_loc{child}");
+            // A glinted interface splits its quadrature branches between the
+            // authored lobe and the narrowed glint lobe. The split is a
+            // stratified decision on the branch index, the same rule as the CPU
+            // `InterfaceGlintGgx::samples_glint`: a branch takes the glint lobe
+            // when `(index + 0.5) / count` falls below the density, so exactly
+            // `floor(density * count)` ascending branches do, no RNG and no
+            // per-dispatch state is involved, and every branch still uses its own
+            // baked quadrature coordinate. That keeps the sampler deterministic
+            // while preserving the stratum coverage of the fixed lobe table; the
+            // energy half of the unbiasedness argument is the convex combination
+            // inside the continuous reflection lobe.
+            if let Some(glint) = layer.glint {
+                let inv_branches = 1.0 / layer.branches as f64;
+                out.push_str(&format!(
+                    "let layer_gt{child}=((f32(layer_b{child})+0.5)*{inv_branches:?})<{density:?};let layer_sm{child}=select(layer_md{node},layer_gd{node},layer_gt{child});let layer_sfr{child}=select(layer_fr{j},layer_gf{node},layer_gt{child});",
+                    density = glint.density
+                ));
+                if !layer.anisotropy.is_isotropic() {
+                    out.push_str(&format!(
+                        "let layer_sax{child}=select(layer_oax{node},layer_gax{node},layer_gt{child});let layer_say{child}=select(layer_oay{node},layer_gay{node},layer_gt{child});"
+                    ));
+                }
+                out.push('\n');
+            }
             let lobe = if layer.anisotropy.is_isotropic() {
-                format!("let layer_theta{child}=sqrt((1.0-layer_u1{child})/(1.0+layer_md{node}*layer_u1{child})); let layer_stheta{child}=sqrt(max(0.0,1.0-layer_theta{child}*layer_theta{child})); let {local}=vec3<f32>(layer_stheta{child}*layer_cphi{child},layer_stheta{child}*layer_sphi{child},layer_theta{child});")
+                let md = if layer.glint.is_some() {
+                    format!("layer_sm{child}")
+                } else {
+                    format!("layer_md{node}")
+                };
+                format!("let layer_theta{child}=sqrt((1.0-layer_u1{child})/(1.0+{md}*layer_u1{child})); let layer_stheta{child}=sqrt(max(0.0,1.0-layer_theta{child}*layer_theta{child})); let {local}=vec3<f32>(layer_stheta{child}*layer_cphi{child},layer_stheta{child}*layer_sphi{child},layer_theta{child});")
             } else {
+                let (ax, ay) = if layer.glint.is_some() {
+                    (format!("layer_sax{child}"), format!("layer_say{child}"))
+                } else {
+                    (format!("layer_oax{node}"), format!("layer_oay{node}"))
+                };
                 self.aniso_lobe_local(
                     layer,
                     &local,
                     &format!("layer_u1{child}"),
                     &format!("layer_cphi{child}"),
                     &format!("layer_sphi{child}"),
+                    &ax,
+                    &ay,
                 )
+            };
+            // The branch weight integrates the same lobe the branch sampled, so
+            // a glint branch passes the narrowed perceptual roughness instead of
+            // the authored one.
+            let weight_roughness = if layer.glint.is_some() {
+                format!("layer_sfr{child}")
+            } else {
+                format!("layer_fr{j}")
             };
             out.push_str(&format!("let layer_u1{child}=layer_lobe_u1[layer_b{child}]; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_fr{j}>1.0e-6) {{ {lobe} layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
             out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
-            out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},layer_fr{j},layer_abs{m},layer_thickness{m},true{extra}); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
+            out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},{weight_roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
     }
 
@@ -820,7 +904,24 @@ impl<'a> DagEmitter<'a> {
                         self.light_view_open(scope),
                         self.light_ray_open(scope)
                     );
-                    if layer.anisotropy.is_isotropic() {
+                    if let Some(glint) = layer.glint {
+                        // A glinted interface replaces its single GGX lobe by the
+                        // two-scale mixture: both sub-lobes share the sampled half
+                        // vector and the Fresnel beam, only their alphas differ.
+                        emit_glint_reflection_lobe(
+                            out,
+                            id,
+                            &normal,
+                            &parent_view,
+                            &parent_ray,
+                            layer.interface,
+                            &open,
+                            layer.anisotropy,
+                            layer.film,
+                            glint,
+                            self.spectrum,
+                        );
+                    } else if layer.anisotropy.is_isotropic() {
                         emit_layer_geometry(
                             out,
                             id,
@@ -968,6 +1069,9 @@ impl<'a> DagEmitter<'a> {
         };
         let view_weight_roughness = if layer.branches <= 1 {
             roughness.clone()
+        } else if layer.glint.is_some() {
+            // A glint branch integrates the narrowed sub-lobe it sampled.
+            format!("layer_l_sfr{child}")
         } else {
             format!("layer_fr{j}")
         };
@@ -983,15 +1087,42 @@ impl<'a> DagEmitter<'a> {
         } else {
             let node = layer.node;
             let local = format!("layer_l_loc{child}");
+            // Same stratified sub-lobe split as the view pass, keyed off the
+            // light branch index so view and light agree per branch.
+            if let Some(glint) = layer.glint {
+                let inv_branches = 1.0 / layer.branches as f64;
+                out.push_str(&format!(
+                    "let layer_l_gt{child}=((f32(layer_lb{child})+0.5)*{inv_branches:?})<{density:?};let layer_l_sm{child}=select(layer_md{node},layer_gd{node},layer_l_gt{child});let layer_l_sfr{child}=select(layer_fr{j},layer_gf{node},layer_l_gt{child});",
+                    density = glint.density
+                ));
+                if !layer.anisotropy.is_isotropic() {
+                    out.push_str(&format!(
+                        "let layer_l_sax{child}=select(layer_oax{node},layer_gax{node},layer_l_gt{child});let layer_l_say{child}=select(layer_oay{node},layer_gay{node},layer_l_gt{child});"
+                    ));
+                }
+                out.push('\n');
+            }
             let lobe = if layer.anisotropy.is_isotropic() {
-                format!("let layer_l_theta{child}=sqrt((1.0-layer_l_u{child})/(1.0+layer_md{node}*layer_l_u{child})); let layer_l_stheta{child}=sqrt(max(0.0,1.0-layer_l_theta{child}*layer_l_theta{child})); let {local}=vec3<f32>(layer_l_stheta{child}*layer_l_c{child},layer_l_stheta{child}*layer_l_s{child},layer_l_theta{child});")
+                let md = if layer.glint.is_some() {
+                    format!("layer_l_sm{child}")
+                } else {
+                    format!("layer_md{node}")
+                };
+                format!("let layer_l_theta{child}=sqrt((1.0-layer_l_u{child})/(1.0+{md}*layer_l_u{child})); let layer_l_stheta{child}=sqrt(max(0.0,1.0-layer_l_theta{child}*layer_l_theta{child})); let {local}=vec3<f32>(layer_l_stheta{child}*layer_l_c{child},layer_l_stheta{child}*layer_l_s{child},layer_l_theta{child});")
             } else {
+                let (ax, ay) = if layer.glint.is_some() {
+                    (format!("layer_l_sax{child}"), format!("layer_l_say{child}"))
+                } else {
+                    (format!("layer_oax{node}"), format!("layer_oay{node}"))
+                };
                 self.aniso_lobe_local(
                     layer,
                     &local,
                     &format!("layer_l_u{child}"),
                     &format!("layer_l_c{child}"),
                     &format!("layer_l_s{child}"),
+                    &ax,
+                    &ay,
                 )
             };
             out.push_str(&format!("let layer_l_u{child}=layer_lobe_u1[layer_lb{child}]; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_fr{j}>1.0e-6) {{ {lobe} let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
@@ -1165,6 +1296,18 @@ fn reflection_guard(id: usize, interface: usize, open: &str) -> String {
 /// agree; an isotropic interface never reaches this function and keeps the
 /// isotropic bytes. A filmed interface swaps the scalar Fresnel for the
 /// per-channel Airy reflectance exactly like the isotropic body.
+///
+/// The NDF is the standard Trowbridge-Reitz form of
+/// `rough_transport::InterfaceAnisotropyGgx::ndf`,
+///
+/// ```text
+/// D = 1 / (pi * alpha_t * alpha_b * ((h.t/alpha_t)^2 + (h.b/alpha_b)^2 + h.n^2)^2)
+/// ```
+///
+/// so the emitted `layer_rad` is the bracketed term only and the `alpha_t *
+/// alpha_b` prefactor stays outside it: with `alpha_t == alpha_b == alpha` the
+/// body collapses to `alpha^2 / (pi * rden^2)`, the `layer_rd` of
+/// [`emit_reflection_lobe`], not to a lobe that is `1 / alpha^2` too dark.
 fn emit_anisotropic_reflection_lobe(
     out: &mut String,
     id: usize,
@@ -1219,7 +1362,7 @@ fn emit_anisotropic_reflection_lobe(
         )
     };
     out.push_str(&format!(
-        "let layer_ran{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rad{id}=layer_rat{id}*layer_rab{id}*(({hx}/layer_rat{id})*({hx}/layer_rat{id})+({hy}/layer_rab{id})*({hy}/layer_rab{id})+layer_ran{id}*layer_ran{id});let layer_rd{id}=1.0/max(3.14159274*layer_rad{id}*layer_rad{id},1.0e-8);"
+        "let layer_ran{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rad{id}=layer_rat{id}*layer_rab{id}*(({hx}/layer_rat{id})*({hx}/layer_rat{id})+({hy}/layer_rab{id})*({hy}/layer_rab{id})+layer_ran{id}*layer_ran{id});let layer_rd{id}=layer_rat{id}*layer_rab{id}/max(3.14159274*layer_rad{id}*layer_rad{id},1.0e-8);"
     ));
     out.push_str(&format!(
         "let layer_rlv{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rco{id}*layer_rco{id},1.0e-12),0.0))-1.0),layer_rco{id}<=1.0e-6);let layer_rll{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rci{id}*layer_rci{id},1.0e-12),0.0))-1.0),layer_rci{id}<=1.0e-6);",
@@ -1230,6 +1373,106 @@ fn emit_anisotropic_reflection_lobe(
     let reflectance = if film { "vec3<f32>(0.0)" } else { "0.0" };
     out.push_str(&format!(
         "let layer_rr{id}=select({reflectance},layer_rd{id}*(1.0/(1.0+layer_rlv{id}+layer_rll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),{guard});"
+    ));
+}
+
+/// Two-scale glint reflection lobe: a `density` fraction of the micro-surface
+/// reflects with the narrowed alpha `alpha * scale`, the rest with the authored
+/// filtered alpha. Both sub-lobes are evaluated at the *same* sampled half
+/// vector and their `D * G` products are combined with the compile-time
+/// `(1 - density)` / `density` weights, mirroring
+/// `layered::InterfaceGlintGgx::lobe_product`. That is a convex combination of
+/// two unit-normalised lobes, so the hemisphere integral of the emitted response
+/// stays bounded by the Fresnel reflectance of the interface (the bound proven
+/// by the white-furnace test in `layered::tests`); summing two independently
+/// normalised lobes instead would double the energy, which this body avoids.
+///
+/// The anisotropic tangent frame and axis split are always emitted. For an
+/// isotropic interface both alphas are equal, so the anisotropic NDF and Smith
+/// terms degenerate exactly to the isotropic expressions of
+/// `emit_reflection_lobe`; a glinted interface is the only one that pays for
+/// this body, so the glint-free bytes never change.
+///
+/// Each sub-lobe keeps the standard Trowbridge-Reitz prefactor
+/// (`alpha_t * alpha_b / ...`, the one [`emit_anisotropic_reflection_lobe`]
+/// emits), so the `density -> 0` limit of the mixture is the *unchanged* single
+/// lobe of the same interface: `(1 - d) * D_base * G_base + d * D_glint *
+/// G_glint` starts at the authored `D * G` and only ever mixes toward a
+/// narrower lobe of the same normalisation.
+fn emit_glint_reflection_lobe(
+    out: &mut String,
+    id: usize,
+    normal: &str,
+    view: &str,
+    light: &str,
+    interface: usize,
+    open: &str,
+    anisotropy: InterfaceAnisotropy,
+    film: bool,
+    glint: InterfaceGlint,
+    spectrum: crate::spectral::FilmSpectrum,
+) {
+    out.push_str(&format!(
+        "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});"
+    ));
+    // The Fresnel beam is shared: both sub-lobes see the same half vector, so
+    // the mixture only rescales the distribution/geometry term.
+    if film {
+        emit_film_fresnel(out, id, interface, spectrum);
+    } else {
+        emit_scalar_fresnel(out, id, interface);
+    }
+    out.push_str(&format!(
+        "let layer_rt{id}=normalize(cross(select(vec3<f32>(0.0,0.0,1.0),vec3<f32>(1.0,0.0,0.0),abs(layer_rn{id}.z)>=0.999),layer_rn{id}));let layer_rb{id}=cross(layer_rn{id},layer_rt{id});"
+    ));
+    out.push_str(&format!(
+        "let layer_rhx{id}=dot(layer_rh{id},layer_rt{id});let layer_rhy{id}=dot(layer_rh{id},layer_rb{id});let layer_rvx{id}=dot(layer_rv{id},layer_rt{id});let layer_rvy{id}=dot(layer_rv{id},layer_rb{id});let layer_rlx{id}=dot(layer_rl{id},layer_rt{id});let layer_rly{id}=dot(layer_rl{id},layer_rb{id});"
+    ));
+    let aspect = crate::rough_transport::anisotropy_aspect(anisotropy.anisotropy);
+    let (cos, sin) = (anisotropy.rotation.cos(), anisotropy.rotation.sin());
+    let axes = |vector: &str| -> (String, String) {
+        if anisotropy.rotation == 0.0 {
+            (format!("{vector}x{id}"), format!("{vector}y{id}"))
+        } else {
+            (
+                format!("({vector}x{id}*{cos:?}+{vector}y{id}*{sin:?})"),
+                format!("({vector}y{id}*{cos:?}-{vector}x{id}*{sin:?})"),
+            )
+        }
+    };
+    let (hx, hy) = axes("layer_rh");
+    let (vx, vy) = axes("layer_rv");
+    let (lx, ly) = axes("layer_rl");
+    // Narrowed perceptual roughness of the glint fraction: `alpha * scale` in
+    // alpha space is `r * sqrt(scale)` in perceptual space, the same relation
+    // `InterfaceGlintGgx::from_roughness` uses on the CPU.
+    out.push_str(&format!(
+        "let layer_rgr{id}=layer_fr{interface}*{:?};",
+        glint.scale.sqrt()
+    ));
+    // One sub-lobe per tag: `p` is the authored lobe, `q` the narrowed glint
+    // lobe. Each emits only its own alpha split, NDF and Smith lambdas; the
+    // half vector, the Fresnel beam and the guards are shared.
+    let sub = |tag: &str, roughness: &str| -> String {
+        let at = format!("layer_r{tag}at{id}");
+        let ab = format!("layer_r{tag}ab{id}");
+        let slope = |along: &str, across: &str| {
+            format!("(({at}*{along})*({at}*{along})+({ab}*{across})*({ab}*{across}))")
+        };
+        format!(
+            "let layer_r{tag}q{id}=max(({roughness})*({roughness}),1.0e-4);let {at}=max(layer_r{tag}q{id}/{aspect:?},1.0e-3);let {ab}=max(layer_r{tag}q{id}*{aspect:?},1.0e-3);let layer_r{tag}an{id}=clamp(layer_rnh{id},0.0,1.0);let layer_r{tag}ad{id}={at}*{ab}*(({hx}/{at})*({hx}/{at})+({hy}/{ab})*({hy}/{ab})+layer_r{tag}an{id}*layer_r{tag}an{id});let layer_r{tag}nd{id}={at}*{ab}/max(3.14159274*layer_r{tag}ad{id}*layer_r{tag}ad{id},1.0e-8);let layer_r{tag}lv{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rco{id}*layer_rco{id},1.0e-12),0.0))-1.0),layer_rco{id}<=1.0e-6);let layer_r{tag}ll{id}=select(1.0e6,0.5*(sqrt(max(1.0+{}/max(layer_rci{id}*layer_rci{id},1.0e-12),0.0))-1.0),layer_rci{id}<=1.0e-6);",
+            slope(&vx, &vy),
+            slope(&lx, &ly),
+        )
+    };
+    out.push_str(&sub("p", &format!("layer_fr{interface}")));
+    out.push_str(&sub("q", &format!("layer_rgr{id}")));
+    let guard = reflection_guard(id, interface, open);
+    let reflectance = if film { "vec3<f32>(0.0)" } else { "0.0" };
+    let base_weight = 1.0 - glint.density;
+    let glint_weight = glint.density;
+    out.push_str(&format!(
+        "let layer_rr{id}=select({reflectance},(({base_weight:?})*(layer_rpnd{id}*(1.0/(1.0+layer_rplv{id}+layer_rpll{id})))+({glint_weight:?})*(layer_rqnd{id}*(1.0/(1.0+layer_rqlv{id}+layer_rqll{id}))))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),{guard});"
     ));
 }
 
