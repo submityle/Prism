@@ -49,3 +49,13 @@ assets/textures/GroundSand005/**
 # macOS Finder metadata
 .DS_Store
 **/.DS_Store
+
+# Local working notes, stale-worktree snapshots and per-round build logs.
+/.codex-forks/
+/.prism-compare-notes/
+/artifacts/stale-worktrees/
+/artifacts/round-logs/
+/.mnemon/documents/active/
+
+# Symlink farm left in a legacy crate directory by the path-rewrite tooling.
+/crates/bevy_a11y/bevy_*
