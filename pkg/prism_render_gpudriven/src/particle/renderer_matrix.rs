@@ -3556,6 +3556,12 @@ impl ParticleRendererGpu {
 
     /// Destroys every persistent resource owned by the stage.
     pub fn destroy<D: RenderDevice + ?Sized>(&self, device: &D) {
+        if let Some(record_plan) = &self.record_plan_strip {
+            record_plan.destroy(device);
+        }
+        if self.owns_record_plan_surface_bind_group {
+            device.destroy_bind_group(self.record_plan_surface_bind_group);
+        }
         device.destroy_bind_group(self.surface_bind_group);
         if let Some(strip) = &self.strip {
             strip.destroy(device);
