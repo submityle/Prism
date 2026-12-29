@@ -424,6 +424,36 @@ fn lighting_test_material_registry() -> MaterialRegistry {
     registry
 }
 
+/// One canonical Lit row built the way the production publisher builds it:
+/// the execution tuple comes from the real `MaterialExecutionTables::builtin()`
+/// catalog, so the post-raster identity pass accepts it
+/// (`surface_identity.wesl` `execution_tuple_is_supported`). A hand-assembled
+/// package manifest produces a tuple the shipped verifier rejects, which shows
+/// up as an invalid identity and therefore a transparent-black composite.
+fn lighting_builtin_material_registry(program_kind: BuiltinProgram) -> MaterialRegistry {
+    let tables = MaterialExecutionTables::builtin();
+    let mut registry = MaterialRegistry::new(2);
+    let handle = registry
+        .allocate()
+        .expect("lighting fixture allocates material slot");
+    assert_eq!(handle.index, 1, "slot zero remains the fallback row");
+    let mut record = fallback_material_record(handle, 1);
+    record.response_plan = ShadingPlan::single_builtin(program_kind);
+    let binding = tables
+        .binding_for_plan_and_optical_program(&record.response_plan, None)
+        .expect("the builtin plan is part of the builtin execution catalog");
+    registry
+        .publish(record)
+        .expect("lighting fixture material publishes");
+    registry
+        .install_execution_tables(&tables)
+        .expect("the builtin execution tables install");
+    registry
+        .set_execution_binding(handle, binding)
+        .expect("lighting fixture execution binding installs");
+    registry
+}
+
 #[test]
 fn pso_persistence_is_wired_through_startup_explicit_save_and_shutdown() {
     let path = std::env::temp_dir().join(format!("prism-plugin-pso-{}", std::process::id()));
@@ -2552,7 +2582,7 @@ pub(super) fn dispatch_lighting_test_composite<I>(
     // snapshots even when this focused test only exercises direct/GI math.
     // Build and retain real snapshots for the entire submission instead of
     // dispatching an incomplete test-only pipeline binding set.
-    let mut registry = lighting_test_material_registry();
+    let mut registry = lighting_builtin_material_registry(BuiltinProgram::Lit);
     let device = runtime.device_handle();
     let mut material_buffers =
         MaterialParameterBuffers::new_owned(device.clone(), 2, 1, 1, BufferUsages::NONE);
@@ -6072,8 +6102,13 @@ fn physical_gpu_offscreen_host_graph_traces_builds_gi_and_composites() {
     let lighting_pass = lighting
         .target_pass(&plan, &target, &runtime, [0.0; 3], material_bindings, None)
         .expect("GI surface admits its target-aware recipe");
+    // The host output buffer holds one hit record per ray, plus the GI feedback
+    // tail when the evaluator publishes feedback (`HIT_WORDS + 12` words per
+    // ray). A 32-word placeholder cannot hold even a single ray's record, so
+    // size it the way the production slot does.
+    let hit_output_bytes = crate::lighting_trace_gpu::HOST_TRACE_OUTPUT_BYTES;
     let hit_output = runtime.device().create_buffer(&BufferDescriptor::new(
-        (core::mem::size_of::<u32>() * 32) as u64,
+        hit_output_bytes,
         BufferUsages::STORAGE | BufferUsages::COPY_SRC,
     ));
     let mut trace = LightingTraceGpu::new(runtime.device_handle());
@@ -6083,7 +6118,7 @@ fn physical_gpu_offscreen_host_graph_traces_builds_gi_and_composites() {
             &BorrowedPackedTraceScene::from(&packed_scene),
             &rays,
             hit_output,
-            (core::mem::size_of::<u32>() * 32) as u64,
+            hit_output_bytes,
             Some(lighting_pass.gi_candidate_target()),
         )
         .expect("valid scene, rays, radiance table, and GI targets prepare");
@@ -8708,12 +8743,25 @@ fn depth_resolves_occlusion_on_a_gpu() {
 
     let near_geometry = GenerationalHandle::new(1, 1);
     let far_geometry = GenerationalHandle::new(2, 1);
-    let near_material = GenerationalHandle::new(3, 1);
-    let far_material = GenerationalHandle::new(4, 1);
+    // Material handles must come from the render world's allocator: native
+    // material extraction fails closed on a handle the registry never issued.
+    let (near_material, far_material) = {
+        let render = app.sub_app_mut(RenderApp).expect("the render sub-app");
+        let mut materials = render.world.resource_mut::<RenderMaterials>();
+        let registry = materials.registry_mut();
+        (
+            registry.allocate().expect("near material slot"),
+            registry.allocate().expect("far material slot"),
+        )
+    };
     // Two permutations, so the two draws specialize to different pipelines.
-    let near_record = prism_render_material::fallback_material_record(near_material, 1);
+    let mut near_record = prism_render_material::fallback_material_record(near_material, 1);
+    near_record.response_plan =
+        prism_render_material::ShadingPlan::single_builtin(BuiltinProgram::Lit);
     let mut far_record = prism_render_material::fallback_material_record(far_material, 1);
     far_record.render_class = MaterialRenderClass::Opaque;
+    far_record.response_plan =
+        prism_render_material::ShadingPlan::single_builtin(BuiltinProgram::Lit);
     {
         let scene = app
             .world_mut()
@@ -8731,7 +8779,13 @@ fn depth_resolves_occlusion_on_a_gpu() {
                     fallback: true,
                 }],
             });
-            scene.insert_material(material);
+            scene
+                .publish_material_bundle(
+                    material,
+                    prism_render_material::DynamicChannels::NONE,
+                    prism_render_material::MaterialExecutionTables::builtin(),
+                )
+                .expect("the depth fixture publishes a canonical material row");
         }
     }
     app.world_mut().spawn((
@@ -8865,6 +8919,7 @@ fn depth_resolves_occlusion_on_a_gpu() {
                 .unwrap();
         }
     }
+    warm_native_execution_tables(&mut app);
     app.update();
 
     let render = app.get_sub_app(RenderApp).expect("the render sub-app");
