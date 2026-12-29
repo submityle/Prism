@@ -31,7 +31,7 @@
 //! * The LTC distribution `D` is invariant to an overall scale of `M`, so the
 //!   forward matrix is normalised to a unit mean-direction column before being
 //!   inverted; a degenerate (near-singular) fit falls back to the identity.
-//! * Transcendental math goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental math goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent `f32::sqrt`.  Everything is `f32` to mirror the GPU twin.
 //! * Every function is a deterministic pure function (no RNG / IO / GPU /
 //!   `unsafe`) and defends against degeneracy — denominators are floored,
@@ -43,8 +43,8 @@
 //! * Hill, Heitz 2016, *LTC Fitting* reference implementation (BRDF-LTC fit).
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Mat3, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Mat3, Vec3};
 
 use crate::gi::spec_gi::ggx_lobe::{ggx_brdf_scalar, roughness_to_alpha};
 
@@ -288,7 +288,7 @@ fn lerp_coeffs(a: LtcCoeffs, b: LtcCoeffs, t: f32) -> LtcCoeffs {
     }
 }
 
-/// Floor of a non-negative `f32` to `u32` via [`bevy_math::ops::floor`].
+/// Floor of a non-negative `f32` to `u32` via [`prism_math::ops::floor`].
 #[inline]
 fn floor_u32(x: f32) -> u32 {
     let f = ops::floor(x.max(0.0));
@@ -468,11 +468,14 @@ mod tests {
         let d = Vec3::new(0.2, -0.3, 0.9);
         assert!((id.apply(d) - d).length() < 1e-6);
         let m = id.to_mat3();
-        assert!((m - Mat3::IDENTITY)
-            .abs()
-            .to_cols_array()
-            .iter()
-            .all(|x| *x < 1e-6));
+        let identity = Mat3::IDENTITY;
+        assert!([
+            (m.x_axis - identity.x_axis).abs(),
+            (m.y_axis - identity.y_axis).abs(),
+            (m.z_axis - identity.z_axis).abs(),
+        ]
+        .into_iter()
+        .all(|column| column.max_element() < 1e-6));
     }
 
     #[test]

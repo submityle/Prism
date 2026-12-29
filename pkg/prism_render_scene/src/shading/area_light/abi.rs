@@ -19,34 +19,13 @@ use bytemuck::{Pod, Zeroable};
 /// Workgroup size (x) of the standalone `area_light_ltc_main` compute entry.
 ///
 /// Must match `@workgroup_size(N, 1, 1)` in `area_light_ltc.wesl`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "standalone `area_light_ltc_main` compute entry is baked but not yet dispatched by the scene plugin; the kernel-parity test pins it against the WESL `@workgroup_size`"
-    )
-)]
 pub(crate) const AREA_LIGHT_LTC_WORKGROUP_SIZE: u32 = 64;
 
 /// Shape tag: a planar rectangle (quad) area light.
 pub(crate) const AREA_LIGHT_SHAPE_RECT: u32 = 0;
 /// Shape tag: a planar disk area light.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "disk/tube shapes are reserved shape tags; only the rectangle path is integrated so far"
-    )
-)]
 pub(crate) const AREA_LIGHT_SHAPE_DISK: u32 = 1;
 /// Shape tag: a capsule / tube (line) area light.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "disk/tube shapes are reserved shape tags; only the rectangle path is integrated so far"
-    )
-)]
 pub(crate) const AREA_LIGHT_SHAPE_TUBE: u32 = 2;
 
 /// One area-light storage-buffer record: the std430 twin of the `WESL`
@@ -146,6 +125,76 @@ impl GpuAreaLight {
             shape: AREA_LIGHT_SHAPE_RECT,
             two_sided: 0,
             radius: 0.0,
+            _pad0: 0,
+        }
+    }
+
+    /// Builds a disk emitter from its centre, orthonormal in-plane axes,
+    /// radius and linear radiance.
+    pub(crate) fn disk(
+        pos: [f32; 3],
+        axis_u: [f32; 3],
+        axis_v: [f32; 3],
+        radius: f32,
+        color: [f32; 3],
+        intensity: f32,
+    ) -> Self {
+        Self {
+            pos_x: pos[0],
+            pos_y: pos[1],
+            pos_z: pos[2],
+            range: 0.0,
+            color_x: color[0],
+            color_y: color[1],
+            color_z: color[2],
+            intensity,
+            axis_u_x: axis_u[0],
+            axis_u_y: axis_u[1],
+            axis_u_z: axis_u[2],
+            half_width: 0.0,
+            axis_v_x: axis_v[0],
+            axis_v_y: axis_v[1],
+            axis_v_z: axis_v[2],
+            half_height: 0.0,
+            shape: AREA_LIGHT_SHAPE_DISK,
+            two_sided: 0,
+            radius,
+            _pad0: 0,
+        }
+    }
+
+    /// Builds a capsule/tube emitter. `axis_u` is the segment direction and
+    /// `half_width` is the half segment length; `axis_v` is a perpendicular
+    /// basis used by the deterministic surface estimator.
+    pub(crate) fn tube(
+        pos: [f32; 3],
+        axis_u: [f32; 3],
+        axis_v: [f32; 3],
+        half_width: f32,
+        radius: f32,
+        color: [f32; 3],
+        intensity: f32,
+    ) -> Self {
+        Self {
+            pos_x: pos[0],
+            pos_y: pos[1],
+            pos_z: pos[2],
+            range: 0.0,
+            color_x: color[0],
+            color_y: color[1],
+            color_z: color[2],
+            intensity,
+            axis_u_x: axis_u[0],
+            axis_u_y: axis_u[1],
+            axis_u_z: axis_u[2],
+            half_width,
+            axis_v_x: axis_v[0],
+            axis_v_y: axis_v[1],
+            axis_v_z: axis_v[2],
+            half_height: 0.0,
+            shape: AREA_LIGHT_SHAPE_TUBE,
+            two_sided: 1,
+            radius,
             _pad0: 0,
         }
     }

@@ -232,6 +232,60 @@ impl Mat4 {
             w_axis,
         }
     }
+    /// Creates a matrix from 16 column-major elements.
+    #[inline]
+    pub const fn from_cols_array(values: &[f32; 16]) -> Self {
+        Self::from_cols(
+            Vec4::from_array([values[0], values[1], values[2], values[3]]),
+            Vec4::from_array([values[4], values[5], values[6], values[7]]),
+            Vec4::from_array([values[8], values[9], values[10], values[11]]),
+            Vec4::from_array([values[12], values[13], values[14], values[15]]),
+        )
+    }
+    /// Returns the matrix elements in column-major order.
+    #[inline]
+    pub const fn to_cols_array(self) -> [f32; 16] {
+        [
+            self.x_axis.x,
+            self.x_axis.y,
+            self.x_axis.z,
+            self.x_axis.w,
+            self.y_axis.x,
+            self.y_axis.y,
+            self.y_axis.z,
+            self.y_axis.w,
+            self.z_axis.x,
+            self.z_axis.y,
+            self.z_axis.z,
+            self.z_axis.w,
+            self.w_axis.x,
+            self.w_axis.y,
+            self.w_axis.z,
+            self.w_axis.w,
+        ]
+    }
+    /// Returns column `index` (`0..4`).
+    #[inline]
+    pub const fn col(self, index: u32) -> Vec4 {
+        match index {
+            0 => self.x_axis,
+            1 => self.y_axis,
+            2 => self.z_axis,
+            3 => self.w_axis,
+            _ => panic!("Mat4 column index out of bounds"),
+        }
+    }
+    /// Returns row `index` (`0..4`).
+    #[inline]
+    pub const fn row(self, index: u32) -> Vec4 {
+        match index {
+            0 => Vec4::new(self.x_axis.x, self.y_axis.x, self.z_axis.x, self.w_axis.x),
+            1 => Vec4::new(self.x_axis.y, self.y_axis.y, self.z_axis.y, self.w_axis.y),
+            2 => Vec4::new(self.x_axis.z, self.y_axis.z, self.z_axis.z, self.w_axis.z),
+            3 => Vec4::new(self.x_axis.w, self.y_axis.w, self.z_axis.w, self.w_axis.w),
+            _ => panic!("Mat4 row index out of bounds"),
+        }
+    }
     /// Translation matrix.
     #[inline]
     pub const fn from_translation(t: Vec3) -> Self {

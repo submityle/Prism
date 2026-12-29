@@ -3,7 +3,7 @@
 //! The other modules in [`texture_streaming`](super) are deliberately
 //! stateless: each resolves exactly one stage of a single frame
 //! (`decode_feedback` -> [`TextureResidencyTable`] -> [`schedule`] ->
-//! [`PhysicalPagePool`] -> [`GpuPageTable`] -> `plan_atlas_copies`). This module
+//! [`PhysicalPagePool`] -> [`GpuPageTable`] -> `try_plan_atlas_copies`). This module
 //! owns the missing piece: a long-lived driver that chains those stages every
 //! frame and carries the cross-frame state the per-frame primitives cannot — the
 //! physical pool, the serialized page table, and the per-page history that
@@ -58,7 +58,7 @@ use super::residency::TextureResidencyTable;
 use super::scheduler::schedule;
 use super::streamer_config::StreamerConfig;
 use super::streamer_frame::StreamerFrame;
-use super::{atlas::plan_atlas_copies, mip_tail::mip_tail_covers, TexturePageKey};
+use super::{atlas::try_plan_atlas_copies, mip_tail::mip_tail_covers, TexturePageKey};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
@@ -393,7 +393,7 @@ impl VirtualTextureStreamer {
             .config
             .atlas
             .as_ref()
-            .map(|geometry| plan_atlas_copies(geometry, &uploads));
+            .and_then(|geometry| try_plan_atlas_copies(geometry, &uploads));
 
         // (7) Drop fully cold pages so the history stays bounded: keep anything
         // resident, still carrying retained priority, or requested this frame.

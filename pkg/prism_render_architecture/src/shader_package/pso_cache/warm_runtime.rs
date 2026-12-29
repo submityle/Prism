@@ -23,10 +23,9 @@
 //! [`WarmRuntime::request_draw`] never blocks the main thread on compilation:
 //!
 //! - `Ready` → [`DrawDecision::Draw`].
-//! - still compiling / queued → [`DrawDecision::Placeholder`] when the caller
-//!   permits a placeholder PSO, else [`DrawDecision::Skip`].
+//! - still compiling / queued → [`DrawDecision::Skip`].
 //! - `Absent` / `Failed` → the key is recorded as a runtime miss and re-queued,
-//!   then the same placeholder/skip choice applies.
+//!   then the draw is skipped. No stand-in PSO is permitted by this gate.
 //!
 //! Observed misses are drained via [`WarmRuntime::drain_misses`] and fed back
 //! into [`WarmSetPlanner::observe_miss`](super::WarmSetPlanner::observe_miss),
@@ -77,15 +76,13 @@ impl PipelineReadiness {
 /// The per-draw gate decision for a requested pipeline.
 ///
 /// The main thread never stalls on compilation; it either draws the ready
-/// pipeline, substitutes a placeholder while compilation proceeds, or skips the
-/// draw entirely when no placeholder is acceptable.
+/// pipeline or skips the draw. A backend may separately select a real compiled
+/// fallback pipeline, but must gate that pipeline's own key before drawing it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DrawDecision {
     /// Pipeline is `Ready`; issue the draw with the real PSO.
     Draw,
-    /// Pipeline is not ready; draw with a stand-in PSO this frame.
-    Placeholder,
-    /// Pipeline is not ready and no placeholder is permitted; skip the draw.
+    /// Pipeline is not ready; skip the draw rather than substitute a stand-in.
     Skip,
 }
 
@@ -231,9 +228,9 @@ impl WarmRuntime {
     /// - `Ready` → [`DrawDecision::Draw`].
     /// - otherwise the draw is a runtime miss: it is counted, and `Absent`/
     ///   `Failed` keys are re-queued and recorded for planner feedback. The
-    ///   decision is [`DrawDecision::Placeholder`] when `allow_placeholder`,
-    ///   else [`DrawDecision::Skip`].
-    pub fn request_draw(&mut self, key: &PsoCacheKey, allow_placeholder: bool) -> DrawDecision {
+    ///   decision is always [`DrawDecision::Skip`]. This API deliberately has
+    ///   no placeholder opt-in, including for queued or failed pipelines.
+    pub fn request_draw(&mut self, key: &PsoCacheKey) -> DrawDecision {
         let state = self.readiness(key);
         if state.is_ready() {
             return DrawDecision::Draw;
@@ -251,11 +248,7 @@ impl WarmRuntime {
             self.pending_misses.insert(key.clone(), ());
         }
 
-        if allow_placeholder {
-            DrawDecision::Placeholder
-        } else {
-            DrawDecision::Skip
-        }
+        DrawDecision::Skip
     }
 
     /// Drains and returns observed runtime misses in deterministic key order.
@@ -398,7 +391,7 @@ mod tests {
         rt.enqueue(k.clone());
         rt.begin_compile(&k);
         rt.finish_compile(&k);
-        assert_eq!(rt.request_draw(&k, true), DrawDecision::Draw);
+        assert_eq!(rt.request_draw(&k), DrawDecision::Draw);
         assert_eq!(rt.counters().runtime_misses, 0);
         assert!(rt.drain_misses().is_empty());
     }
@@ -407,7 +400,7 @@ mod tests {
     fn request_draw_absent_misses_and_requeues() {
         let mut rt = WarmRuntime::new();
         let k = key("a", 0);
-        assert_eq!(rt.request_draw(&k, true), DrawDecision::Placeholder);
+        assert_eq!(rt.request_draw(&k), DrawDecision::Skip);
         assert_eq!(rt.readiness(&k), PipelineReadiness::Queued);
         let c = rt.counters();
         assert_eq!(c.runtime_misses, 1);
@@ -416,20 +409,40 @@ mod tests {
     }
 
     #[test]
-    fn request_draw_without_placeholder_skips() {
+    fn request_draw_non_ready_states_only_skip_without_starting_compilation() {
         let mut rt = WarmRuntime::new();
         let k = key("a", 0);
-        assert_eq!(rt.request_draw(&k, false), DrawDecision::Skip);
-        assert_eq!(rt.counters().runtime_misses, 1);
+        assert_eq!(rt.request_draw(&k), DrawDecision::Skip); // Absent
+        assert_eq!(rt.request_draw(&k), DrawDecision::Skip); // Queued
+        assert_eq!(rt.counters().compiles_started, 0);
+        assert_eq!(rt.drain_misses(), alloc::vec![k.clone()]);
+        assert!(rt.begin_compile(&k));
+        assert_eq!(rt.request_draw(&k), DrawDecision::Skip); // Compiling
+        assert_eq!(rt.readiness(&k), PipelineReadiness::Compiling);
+        assert!(rt.drain_misses().is_empty());
+        assert!(rt.fail_compile(&k));
+        assert_eq!(rt.request_draw(&k), DrawDecision::Skip); // Failed → Queued
+        assert_eq!(rt.readiness(&k), PipelineReadiness::Queued);
+        assert_eq!(rt.counters().compiles_started, 1);
+        assert_eq!(rt.counters().compiles_failed, 1);
+        assert_eq!(rt.counters().runtime_misses, 4);
+        assert_eq!(rt.counters().distinct_missed, 1);
+        assert_eq!(rt.drain_misses(), alloc::vec![k.clone()]);
+        assert!(rt.begin_compile(&k));
+        assert!(rt.finish_compile(&k));
+        let warmed = rt.counters();
+        assert_eq!(rt.request_draw(&k), DrawDecision::Draw);
+        assert_eq!(rt.counters(), warmed);
+        assert!(rt.drain_misses().is_empty());
     }
 
     #[test]
     fn repeated_misses_count_once_distinct() {
         let mut rt = WarmRuntime::new();
         let k = key("a", 0);
-        rt.request_draw(&k, true); // Absent → Queued, miss #1
-        rt.request_draw(&k, true); // Queued → still miss #2, no requeue
-        rt.request_draw(&k, true); // miss #3
+        rt.request_draw(&k); // Absent → Queued, miss #1
+        rt.request_draw(&k); // Queued → still miss #2, no requeue
+        rt.request_draw(&k); // miss #3
         let c = rt.counters();
         assert_eq!(c.runtime_misses, 3);
         assert_eq!(c.distinct_missed, 1);
@@ -443,7 +456,7 @@ mod tests {
         let k = key("a", 0);
         rt.enqueue(k.clone());
         rt.begin_compile(&k);
-        assert_eq!(rt.request_draw(&k, true), DrawDecision::Placeholder);
+        assert_eq!(rt.request_draw(&k), DrawDecision::Skip);
         // Still Compiling (not reset to Queued), but miss recorded.
         assert_eq!(rt.readiness(&k), PipelineReadiness::Compiling);
         assert_eq!(rt.counters().runtime_misses, 1);
@@ -454,9 +467,9 @@ mod tests {
     #[test]
     fn drain_misses_is_deterministic_and_clears() {
         let mut rt = WarmRuntime::new();
-        rt.request_draw(&key("b", 0), true);
-        rt.request_draw(&key("a", 0), true);
-        rt.request_draw(&key("a", 1), true);
+        rt.request_draw(&key("b", 0));
+        rt.request_draw(&key("a", 0));
+        rt.request_draw(&key("a", 1));
         let drained = rt.drain_misses();
         assert_eq!(drained, alloc::vec![key("a", 0), key("a", 1), key("b", 0)]);
         // Draining clears the pending set.
@@ -466,7 +479,7 @@ mod tests {
     #[test]
     fn feed_misses_into_promotes_in_planner() {
         let mut rt = WarmRuntime::new();
-        rt.request_draw(&key("a", 0), true);
+        rt.request_draw(&key("a", 0));
         let mut planner = WarmSetPlanner::new();
         assert_eq!(rt.feed_misses_into(&mut planner), 1);
         let plan = planner.plan();
@@ -518,7 +531,7 @@ mod tests {
         let compiles_after_warm = rt.counters().compiles_started;
         // Steady-state frame: draw every pipeline.
         for i in 0..8 {
-            assert_eq!(rt.request_draw(&key("mat", i), true), DrawDecision::Draw);
+            assert_eq!(rt.request_draw(&key("mat", i)), DrawDecision::Draw);
         }
         let c = rt.counters();
         assert_eq!(c.compiles_started, compiles_after_warm, "no new compiles");

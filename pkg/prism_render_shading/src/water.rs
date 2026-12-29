@@ -27,7 +27,7 @@
 
 use core::f32::consts::PI;
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::lighting::{
     dielectric_f0, distribution_ggx, fresnel_schlick, visibility_smith_ggx_correlated,

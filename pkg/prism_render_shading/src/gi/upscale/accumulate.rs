@@ -28,12 +28,12 @@
 //! * `sample_count` is a float so the `1/n` blend decays smoothly; it is clamped
 //!   to `[1, max_samples]`.
 //! * Blend weights (`α`) are the weight of the *incoming* sample, in `[0, 1]`.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the value
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the value
 //!   method.  Every function is a deterministic pure function — no RNG, I/O,
 //!   GPU, or `unsafe` — and never produces `NaN`.
 
 use alloc::vec::Vec;
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Smallest accumulated weight treated as a filled high-res texel.
 const WEIGHT_EPSILON: f32 = 1.0e-6;

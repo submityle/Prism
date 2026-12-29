@@ -29,13 +29,13 @@
 //! # Conventions
 //! * Deterministic pure functions: no RNG, IO, GPU, global state, or `unsafe`.
 //! * Integer hashing uses only wrapping bit arithmetic (Wang/PCG style).
-//! * Transcendental-free; only `floor` (via [`bevy_math::ops`]) is used for the
+//! * Transcendental-free; only `floor` (via [`prism_math::ops`]) is used for the
 //!   value-noise lattice.
 //! * `strength` is clamped to `[0, 1]`; `strength = 0` is a strict zero grain.
 //! * All float inputs are sanitized to be finite; outputs are finite and the
 //!   signed grain stays within `[-strength, strength]`.
 
-use bevy_math::{ops, UVec2, Vec3};
+use prism_math::{ops, UVec2, Vec3};
 
 /// Rec.709 luma weight for the red channel.
 const LUMA_R: f32 = 0.2126;

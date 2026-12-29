@@ -223,6 +223,7 @@ impl NaiveStage {
                 slot: 0,
                 buffer: self.vertex_buffer,
                 offset: u64::from(object) * block_bytes,
+                size: core::num::NonZeroU64::new(block_bytes),
             });
             commands.push(RenderCommand::DrawIndexed {
                 indices: 0..QUAD_VERTICES,

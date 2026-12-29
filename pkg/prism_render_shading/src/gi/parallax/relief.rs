@@ -22,7 +22,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; `sqrt` uses the inherent
+//! * Transcendental functions via [`prism_math::ops`]; `sqrt` uses the inherent
 //!   method.  No `f32::exp()`-style free functions.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit alignment).
 //! * Height is `[0, 1]` with `1` at the polygon plane; depth is `1 - height`.
@@ -32,7 +32,7 @@
 //!   back-facing view direction, and empty depth ranges all fall back to "no
 //!   displacement" so no `NaN`/`inf` ever escapes.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Smallest `view_ts.z` treated as a usable, front-facing view direction.
 const MIN_VIEW_Z: f32 = 1.0e-4;
@@ -242,7 +242,7 @@ fn finite_or_zero(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::ops;
+    use prism_math::ops;
 
     /// A ramp whose height falls off along `+x`: `height = clamp(1 - slope*x)`.
     fn ramp(slope: f32) -> impl Fn(Vec2) -> f32 {

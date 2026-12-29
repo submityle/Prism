@@ -24,7 +24,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; `sqrt` uses the inherent
+//! * Transcendental functions via [`prism_math::ops`]; `sqrt` uses the inherent
 //!   method.  No `f32::exp()`-style free functions.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit alignment).
 //! * Height is `[0, 1]` with `1` at the polygon plane / ridge.
@@ -35,7 +35,7 @@
 //!   surface horizon, and a point already on the ceiling all resolve to a
 //!   finite factor so no `NaN`/`inf` ever escapes.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Smallest `light_ts.z` treated as a light above the surface horizon.
 ///
@@ -208,7 +208,7 @@ fn finite_or_zero(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::ops;
+    use prism_math::ops;
 
     fn flat(h: f32) -> impl Fn(Vec2) -> f32 {
         move |_uv: Vec2| h

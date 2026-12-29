@@ -29,7 +29,7 @@
 //!   degenerate (zero) extent is floored to a single pixel.
 
 use alloc::vec::Vec;
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 /// Smallest grid extent (per axis) the dilation helpers will address.
 const MIN_EXTENT: usize = 1;

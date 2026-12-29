@@ -29,6 +29,7 @@ use bevy_render::{
 
 use prism_render_shading::ReceiverProjection;
 
+use crate::shading::lobe_budget::LobeSampleBudgetGpu;
 use crate::shading::texel_cache::ShadeDispatchProductionGpu;
 use crate::{GpuSceneBuffers, RenderShadingGeometryBuffers};
 
@@ -48,20 +49,6 @@ use super::pipeline::ShadingResolvePipeline;
 
 /// Resolve-owned mirror of the virtual-shadow-map page table for one view.
 ///
-/// The page table itself lives on the private `virtual_shadow::ViewVsmPageTable`
-/// component, which is not re-exported outside its module, so the parent plugin
-/// bridges it into this resolve-visible component after the page-table readback
-/// attaches it:
-///
-/// ```ignore
-/// for (entity, page_table) in &page_tables {
-///     commands.entity(entity).insert(ViewResolveVsmPageTable {
-///         buffer: page_table.buffer.clone(),
-///         slot_count: page_table.slot_count,
-///     });
-/// }
-/// ```
-///
 /// When absent (feature off, or the bridge/readback has not run yet) the resolve
 /// binds the pipeline's fallback page table and clears the uniform's `enable`
 /// bit, so the shader never samples a stale or missing table.
@@ -70,13 +57,6 @@ pub(crate) struct ViewResolveVsmPageTable {
     /// Flat virtual->physical page-table storage buffer
     /// (`STORAGE | COPY_DST`), one `u32` physical index per resident-window slot.
     pub(crate) buffer: Buffer,
-    /// Number of `u32` slots the table covers (`levels * edge * edge`); carried
-    /// for the parent's diagnostics, the shader guards the index itself.
-    #[expect(
-        dead_code,
-        reason = "read by the parent plugin's page-table bridge/diagnostics wired in a later slice"
-    )]
-    pub(crate) slot_count: u32,
 }
 
 /// The pass-owned bind groups (groups 0, 2, 6 and 7) for one view.
@@ -93,9 +73,10 @@ pub(crate) struct ViewResolveBindGroups {
     /// [`GpuVsmResolveParams`] uniform. Always built with real or fallback
     /// resources so the pipeline's group 6 is bound every dispatch.
     pub(crate) vsm: BindGroup,
-    /// group 7: area lights (`LTC`) at bindings 0..2 and the independent P3
-    /// shade-cache consumer at 3..8. Always built with real or disabled fallback
-    /// resources; physical packing does not couple the two enable states.
+    /// group 7: area lights (`LTC`) at bindings 0..2, the independent P3
+    /// shade-cache consumer at 3..8, and the lobe-budget uniform at 9. Always
+    /// built with real or disabled fallback resources; physical packing does
+    /// not couple the subsystem enable states.
     pub(crate) area: BindGroup,
 }
 
@@ -117,6 +98,7 @@ pub(crate) fn prepare_shading_resolve_bind_groups(
     area_lut: Option<Res<AreaLightLtcLut>>,
     area_buffer: Option<Res<AreaLightGpuBuffer>>,
     shade_cache: Res<ShadeDispatchProductionGpu>,
+    lobe_budget: Res<LobeSampleBudgetGpu>,
     views: Query<(
         Entity,
         &ViewVisibilityBuffer,
@@ -273,11 +255,13 @@ pub(crate) fn prepare_shading_resolve_bind_groups(
         // like the receiver-generation golden. Falls back to the deterministic
         // straight-down frame when there is no directional light.
         let direction = light_direction.unwrap_or(Vec3::NEG_Y);
-        let projection = ReceiverProjection::from_light_direction(direction, Vec3::ZERO, 0.0);
+        let direction_math = prism_math::Vec3::from_array(direction.to_array());
+        let projection =
+            ReceiverProjection::from_light_direction(direction_math, prism_math::Vec3::ZERO, 0.0);
         let light_forward = {
-            let normalized = direction.normalize_or_zero();
-            if normalized == Vec3::ZERO {
-                Vec3::NEG_Y
+            let normalized = direction_math.normalize_or_zero();
+            if normalized == prism_math::Vec3::ZERO {
+                prism_math::Vec3::NEG_Y
             } else {
                 normalized
             }
@@ -289,9 +273,9 @@ pub(crate) fn prepare_shading_resolve_bind_groups(
             physical_pages_per_edge,
             pcf_radius,
             enable,
-            projection.light_right,
-            projection.light_up,
-            light_forward,
+            Vec3::from_array(projection.light_right.to_array()),
+            Vec3::from_array(projection.light_up.to_array()),
+            Vec3::from_array(light_forward.to_array()),
         );
         let vsm_params_buffer = device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("prism resolve vsm params"),
@@ -388,6 +372,7 @@ pub(crate) fn prepare_shading_resolve_bind_groups(
                 cache_charts,
                 cache_atlas,
                 cache_params_buffer.as_entire_binding(),
+                lobe_budget.buffer().as_entire_binding(),
             )),
         );
 

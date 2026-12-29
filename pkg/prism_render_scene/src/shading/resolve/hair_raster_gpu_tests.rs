@@ -1,19 +1,31 @@
-//! Bounded real-hardware acceptance for the three-pass hair raster WESL.
+//! Bounded real-hardware acceptance for the six-stage hair raster WESL.
 //!
 //! This is a direct wgpu replay of the production shader ABI: ShaderCache
-//! compiles the embedded WESL, one group-0 layout binds the segment/depth/id/
-//! coverage storage buffers, each pass receives the 20-byte immediate block,
-//! and all three vis buffers are copied to mapped staging buffers. It verifies
-//! nearest-depth occlusion, deterministic equal-depth ID selection, coverage
-//! publication for the winning ID, and untouched clear sentinels.
+//! compiles the embedded WESL, one group-0 layout binds the generated geometry,
+//! visibility, deep-opacity, and shading storage buffers, each pass receives
+//! the 20-byte immediate block, and the visibility buffers are copied to mapped
+//! staging buffers. It verifies nearest-depth occlusion, deterministic
+//! equal-depth ID selection, coverage publication for the winning ID, and the
+//! downstream Hair consumers.
 
 use std::sync::{mpsc, Arc};
 
 use bevy_asset::{uuid::Uuid, AssetId};
 use bevy_platform::future::block_on;
+use bevy_render::renderer::{RenderAdapter, RenderDevice, RenderQueue};
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
 use bytemuck::{Pod, Zeroable};
-use prism_render_architecture::hair::raster::{HairRasterDispatchParams, HairSoftRasterAbi};
+use prism_render_architecture::{
+    deformation::DeformationHandle,
+    hair::{
+        dynamics::Vec3,
+        groom_import::{ResampledGroom, StrandAttributes},
+        raster::{HairRasterDispatchParams, HairSoftRasterAbi},
+        HairGroup, HairGroupHandle, HairLodTier,
+    },
+    motion::MotionSource,
+    render_fabric::DomainObjectHandle,
+};
 use prism_render_driver_wgpu::{require_hardware_gpu, WgpuInstance};
 use wgpu::{
     util::{BufferInitDescriptor, DeviceExt},
@@ -22,6 +34,12 @@ use wgpu::{
     ComputePipelineDescriptor, DeviceDescriptor, Features, MapMode, PipelineCompilationOptions,
     PipelineLayoutDescriptor, PollType, PowerPreference, ShaderModuleDescriptor, ShaderSource,
     ShaderStages,
+};
+
+use crate::{
+    fabric_domains::{owners::HairRenderWorldOwner, DomainFrameIdentity},
+    gpu::rhi::SceneRhi,
+    hair_raster::{HairRasterGpuState, HairRasterPipelineSet, HairRasterViewFrame},
 };
 
 const WIDTH: u32 = 16;
@@ -47,6 +65,7 @@ struct GpuSegment {
 struct GpuHost {
     // Keep the instance alive for the adapter/device lifetime.
     _instance: Arc<WgpuInstance>,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
@@ -135,9 +154,66 @@ fn hardware_host_or_skip() -> Option<GpuHost> {
     };
     Some(GpuHost {
         _instance: instance,
+        adapter,
         device,
         queue,
     })
+}
+
+fn scene_rhi(host: &GpuHost) -> SceneRhi {
+    let adapter = RenderAdapter::new(host.adapter.clone());
+    let device = RenderDevice::from(host.device.clone());
+    let queue = RenderQueue::new(host.queue.clone());
+    SceneRhi::from_bevy(&adapter, &device, &queue)
+}
+
+fn production_owner() -> HairRenderWorldOwner {
+    let object = DomainObjectHandle::new(13, 2);
+    let mut owner = HairRenderWorldOwner::default();
+    owner
+        .register(
+            DomainFrameIdentity {
+                object,
+                history_key: object.index(),
+                motion_source: MotionSource::VertexAnimation,
+            },
+            HairGroup {
+                handle: HairGroupHandle(17),
+                guide_strand_count: 1,
+                max_render_strands: 1,
+                segments_per_strand: 1,
+                deformation: DeformationHandle(0),
+                native_form: HairLodTier::Strands,
+            },
+            ResampledGroom {
+                points_per_strand: 2,
+                positions: vec![Vec3::new(-0.6, 0.0, 0.2), Vec3::new(0.6, 0.0, 0.2)],
+                attributes: vec![StrandAttributes::new(0.1, 0.05, [0.0; 2], 17)],
+            },
+        )
+        .expect("production hair fixture is valid");
+    owner
+}
+
+fn decode_frame_segments(frame: &HairRasterViewFrame) -> Vec<GpuSegment> {
+    frame
+        .upload_bytes
+        .chunks_exact(32)
+        .map(|record| GpuSegment {
+            p0: [
+                f32::from_le_bytes(record[0..4].try_into().expect("p0.x")),
+                f32::from_le_bytes(record[4..8].try_into().expect("p0.y")),
+            ],
+            p1: [
+                f32::from_le_bytes(record[8..12].try_into().expect("p1.x")),
+                f32::from_le_bytes(record[12..16].try_into().expect("p1.y")),
+            ],
+            depth0: f32::from_le_bytes(record[16..20].try_into().expect("depth0")),
+            depth1: f32::from_le_bytes(record[20..24].try_into().expect("depth1")),
+            width_px: f32::from_le_bytes(record[24..28].try_into().expect("width")),
+            seg_id: u32::from_le_bytes(record[28..32].try_into().expect("segment id")),
+        })
+        .collect()
 }
 
 fn staging_buffer(host: &GpuHost, label: &str) -> wgpu::Buffer {
@@ -194,6 +270,12 @@ fn replay(host: &GpuHost, wgsl: &str, segments: &[GpuSegment]) -> (Vec<u32>, Vec
         contents: segment_upload,
         usage: BufferUsages::STORAGE,
     });
+    let geometry_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hair_raster_geometry"),
+        size: (segments.len().max(1) * 40) as u64,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
     // Per-frame clear contract: depth and ID use all-ones sentinels; zero
     // coverage means no fragment. These are initialized before every replay.
     let depth_init = vec![DEPTH_EMPTY; PIXELS];
@@ -214,10 +296,23 @@ fn replay(host: &GpuHost, wgsl: &str, segments: &[GpuSegment]) -> (Vec<u32>, Vec
         contents: bytemuck::cast_slice(&coverage_init),
         usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
     });
+    let deep_opacity = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hair_raster_deep_opacity"),
+        size: (PIXELS * 16) as u64,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let shading = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hair_raster_shading"),
+        size: (PIXELS * 16) as u64,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
 
     // Exact group-0 ABI from hair_raster.wesl:
-    // 0 = read-only segments; 1 = atomic<u32> depth; 2 = atomic<u32> ID;
-    // 3 = atomic<u32> coverage. All three vis arrays are read_write storage.
+    // 0 = read-only segments; 1 = generated geometry; 2..4 = visibility;
+    // 5 = deep-opacity; 6 = shading. The production module keeps one dense
+    // group-0 ABI so the ordered passes share the same resource set.
     let storage = |binding, read_only| BindGroupLayoutEntry {
         binding,
         visibility: ShaderStages::COMPUTE,
@@ -235,6 +330,9 @@ fn replay(host: &GpuHost, wgsl: &str, segments: &[GpuSegment]) -> (Vec<u32>, Vec
             storage(1, false),
             storage(2, false),
             storage(3, false),
+            storage(4, false),
+            storage(5, false),
+            storage(6, false),
         ],
     });
     let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -257,11 +355,17 @@ fn replay(host: &GpuHost, wgsl: &str, segments: &[GpuSegment]) -> (Vec<u32>, Vec
         })
     };
     let depth_entry = entry_name(wgsl, "hair_raster_depth");
+    let geometry_entry = entry_name(wgsl, "hair_raster_geometry");
     let resolve_entry = entry_name(wgsl, "hair_raster_resolve");
     let publish_entry = entry_name(wgsl, "hair_raster_publish");
+    let deep_opacity_entry = entry_name(wgsl, "hair_raster_deep_opacity");
+    let shading_entry = entry_name(wgsl, "hair_raster_shading");
+    let geometry_pipeline = pipeline(&geometry_entry);
     let depth_pipeline = pipeline(&depth_entry);
     let resolve_pipeline = pipeline(&resolve_entry);
     let publish_pipeline = pipeline(&publish_entry);
+    let deep_opacity_pipeline = pipeline(&deep_opacity_entry);
+    let shading_pipeline = pipeline(&shading_entry);
     let bind_group = device.create_bind_group(&BindGroupDescriptor {
         label: Some("hair_raster_group0"),
         layout: &group_layout,
@@ -272,15 +376,27 @@ fn replay(host: &GpuHost, wgsl: &str, segments: &[GpuSegment]) -> (Vec<u32>, Vec
             },
             BindGroupEntry {
                 binding: 1,
-                resource: depth.as_entire_binding(),
+                resource: geometry_buffer.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 2,
-                resource: id.as_entire_binding(),
+                resource: depth.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 3,
+                resource: id.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 4,
                 resource: coverage.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: deep_opacity.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: shading.as_entire_binding(),
             },
         ],
     });
@@ -294,14 +410,16 @@ fn replay(host: &GpuHost, wgsl: &str, segments: &[GpuSegment]) -> (Vec<u32>, Vec
         .dispatch_workgroups(device.limits().max_compute_workgroups_per_dimension)
         .expect("test dispatch fits the device workgroup limit");
     let immediate_bytes = params.encode_le();
+    let pixel_workgroups = (PIXELS as u32).div_ceil(64);
 
     let depth_staging = staging_buffer(host, "hair_raster_depth_readback");
     let id_staging = staging_buffer(host, "hair_raster_id_readback");
     let coverage_staging = staging_buffer(host, "hair_raster_coverage_readback");
     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-        label: Some("hair_raster_three_ordered_passes"),
+        label: Some("hair_raster_production_chain"),
     });
     for (label, pipeline) in [
+        ("hair_raster_geometry", &geometry_pipeline),
         ("hair_raster_depth", &depth_pipeline),
         ("hair_raster_resolve", &resolve_pipeline),
         ("hair_raster_publish", &publish_pipeline),
@@ -316,6 +434,19 @@ fn replay(host: &GpuHost, wgsl: &str, segments: &[GpuSegment]) -> (Vec<u32>, Vec
             pass.set_immediates(0, &immediate_bytes);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
+    }
+    for (label, pipeline) in [
+        ("hair_raster_deep_opacity", &deep_opacity_pipeline),
+        ("hair_raster_shading", &shading_pipeline),
+    ] {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_immediates(0, &immediate_bytes);
+        pass.dispatch_workgroups(pixel_workgroups, 1, 1);
     }
     let byte_len = (PIXELS * size_of::<u32>()) as u64;
     for (source, destination) in [
@@ -534,7 +665,7 @@ fn make_segment(y: f32, depth: f32, id: u32) -> GpuSegment {
     clippy::print_stderr,
     reason = "physical-adapter skip must be visible in ordinary test logs"
 )]
-fn hair_raster_three_pass_physical_gpu_acceptance() {
+fn hair_raster_visibility_physical_gpu_acceptance() {
     let Some(host) = hardware_host_or_skip() else {
         return;
     };
@@ -625,4 +756,85 @@ fn hair_raster_three_pass_physical_gpu_acceptance() {
     assert!(empty.0.iter().all(|&value| value == DEPTH_EMPTY));
     assert!(empty.1.iter().all(|&value| value == ID_EMPTY));
     assert!(empty.2.iter().all(|&value| value == COVERAGE_EMPTY));
+}
+
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "physical-adapter skip must be visible in ordinary test logs"
+)]
+fn hair_raster_scene_rhi_upload_dispatch_readback_and_retirement() {
+    let Some(host) = hardware_host_or_skip() else {
+        return;
+    };
+    let scene = scene_rhi(&host);
+    let wgsl = compile_hair_raster_wgsl();
+    let pipelines = HairRasterPipelineSet::from_wgsl(&scene, &wgsl)
+        .expect("compiled production hair shader lowers to native pipelines");
+    let owner = production_owner();
+    let view = HairRasterViewFrame::from_owner(
+        &owner,
+        &glam::Mat4::IDENTITY.to_cols_array_2d(),
+        [WIDTH, HEIGHT],
+        HairSoftRasterAbi::default(),
+        host.device.limits().max_compute_workgroups_per_dimension,
+    )
+    .expect("owner geometry admits into the production Hair raster ABI");
+    let expected = cpu_oracle(&decode_frame_segments(&view));
+    let mut state = HairRasterGpuState::with_max_generations(1);
+
+    let prepared = state
+        .prepare_resources(&scene, 41, view.clone())
+        .expect("first frame is admitted");
+    let first_version = prepared.version();
+    let first_buffer = prepared.segment_buffer_id();
+    let submission = state
+        .submit(&scene, prepared, &pipelines)
+        .expect("real SceneRhi upload and ordered production-chain submit");
+    assert_eq!(state.in_flight(), 1);
+    assert!(matches!(
+        state.prepare_resources(&scene, 42, view.clone()),
+        Err(crate::hair_raster::HairRasterPrepareError::GenerationBudgetExhausted)
+    ));
+
+    let first_readback = state
+        .complete(&scene, submission)
+        .expect("tracked completion gates the real readback");
+    assert_eq!(first_readback.depth, expected.0);
+    assert_eq!(first_readback.ids, expected.1);
+    assert_eq!(first_readback.coverage, expected.2);
+    assert_eq!(first_readback.geometry.len(), 10);
+    assert_eq!(first_readback.geometry[7], 1.0_f32.to_bits());
+    assert_eq!(
+        first_readback.geometry[8], 0,
+        "geometry producer preserves segment id"
+    );
+    assert_eq!(first_readback.deep_opacity.len(), PIXELS);
+    assert_eq!(first_readback.shading.len(), PIXELS);
+    let visible_pixel = first_readback
+        .shading
+        .iter()
+        .position(|value| value[3] > 0.0)
+        .expect("shading consumer publishes the visible groom");
+    assert!(first_readback.deep_opacity[visible_pixel][2] > 0.0);
+    assert!(first_readback.deep_opacity[visible_pixel][3] < 1.0);
+    assert_eq!(state.in_flight(), 0);
+
+    let prepared = state
+        .prepare_resources(&scene, 42, view)
+        .expect("retired generation is reusable");
+    assert_eq!(prepared.segment_buffer_id(), first_buffer);
+    assert!(prepared.version() > first_version);
+    let second = state
+        .submit(&scene, prepared, &pipelines)
+        .expect("reused SceneRhi generation records again");
+    let second_readback = state
+        .complete(&scene, second)
+        .expect("reused generation completes and reads back");
+    assert_eq!(second_readback.depth, expected.0);
+    assert_eq!(second_readback.ids, expected.1);
+    assert_eq!(second_readback.coverage, expected.2);
+    assert_eq!(second_readback.geometry, first_readback.geometry);
+    assert_eq!(second_readback.deep_opacity, first_readback.deep_opacity);
+    assert_eq!(second_readback.shading, first_readback.shading);
 }

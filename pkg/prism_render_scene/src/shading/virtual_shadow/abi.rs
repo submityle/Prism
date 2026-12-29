@@ -259,8 +259,8 @@ pub(crate) fn window_slot_count(clipmap: &ClipmapConfig) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::{Vec2, Vec3};
     use core::mem::offset_of;
+    use prism_math::{Vec2, Vec3};
 
     fn clipmap() -> ClipmapConfig {
         ClipmapConfig {

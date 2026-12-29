@@ -28,13 +28,13 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * The `cos^4` reference in tests uses [`bevy_math::ops`] (`atan`/`cos`); the
+//! * The `cos^4` reference in tests uses [`prism_math::ops`] (`atan`/`cos`); the
 //!   shipping path uses the exact closed form and needs no transcendental.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit `Vec2`).
 //! * Defensive clamping everywhere: focal length, radii and distortion inputs
 //!   are sanitized so no path emits `NaN`/`inf`.
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 /// Smallest focal length / denominator used, to avoid divide-by-zero.
 pub const EPSILON: f32 = 1.0e-6;
@@ -291,7 +291,7 @@ pub fn undistort(r_d: f32, k1: f32, k2: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::ops;
+    use prism_math::ops;
 
     const EPS: f32 = 1.0e-5;
 

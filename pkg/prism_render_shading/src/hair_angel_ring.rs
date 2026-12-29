@@ -35,7 +35,7 @@
 //! [`crate::stylized_hair`]) can accumulate rings across many lights without
 //! double-counting the base shade.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::vecmath::{add, dot, mix3, mul_scalar, normalize_or};
 use crate::{DirectLightSample, ShadingFrame, SurfaceSample};

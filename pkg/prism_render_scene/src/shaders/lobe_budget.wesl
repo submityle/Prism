@@ -1,5 +1,4 @@
-//! Shared expensive-lobe sample-budget layout and validators; no bindings or
-//! entry points.
+//! Shared expensive-lobe sample-budget layout, validators, and uniform import.
 //!
 //! GPU twin of `prism_render_shading`'s `quality::LobeSampleBudget`. The host
 //! turns a single `ShadingQuality` tier into these five sample counts and
@@ -43,6 +42,56 @@ struct LobeSampleBudget {
     multiscatter_dir_samples: u32,
     /// Sky multiple-scattering per-direction ray-march steps.
     multiscatter_march_samples: u32,
+}
+
+/// 32-byte host block written by `shading::lobe_budget::gpu`.
+struct GpuLobeSampleBudget {
+    sss_separable_taps: u32,
+    sss_preintegration_steps: u32,
+    translucency_profile_samples: u32,
+    multiscatter_dir_samples: u32,
+    multiscatter_march_samples: u32,
+    total_samples: u32,
+    revision: u32,
+    max_full_lobes: u32,
+}
+
+@group(7) @binding(9)
+var<uniform> gpu_lobe_sample_budget: GpuLobeSampleBudget;
+
+/// Reads the currently uploaded runtime budget and applies the same floors as
+/// the CPU producer. Consumers use this function instead of copying the
+/// uniform fields into ad-hoc pass parameters.
+fn lb_uploaded() -> LobeSampleBudget {
+    var budget: LobeSampleBudget;
+    budget.sss_separable_taps = gpu_lobe_sample_budget.sss_separable_taps;
+    budget.sss_preintegration_steps = gpu_lobe_sample_budget.sss_preintegration_steps;
+    budget.translucency_profile_samples = gpu_lobe_sample_budget.translucency_profile_samples;
+    budget.multiscatter_dir_samples = gpu_lobe_sample_budget.multiscatter_dir_samples;
+    budget.multiscatter_march_samples = gpu_lobe_sample_budget.multiscatter_march_samples;
+    return lb_clamped(budget);
+}
+
+/// Returns the host revision, allowing a pass to reject a stale side-car
+/// result when it retains budget-dependent history.
+fn lb_uploaded_revision() -> u32 {
+    return gpu_lobe_sample_budget.revision;
+}
+
+/// Returns the host-computed aggregate cost proxy carried in the ABI. Tests
+/// compare it with `lb_total_samples(lb_uploaded())` to catch field-order or
+/// upload mismatches rather than merely recompiling the same arithmetic.
+fn lb_uploaded_total_samples() -> u32 {
+    return gpu_lobe_sample_budget.total_samples;
+}
+
+/// Maximum number of live expensive lobes that the current effective budget
+/// permits the resolve to evaluate deterministically. The host derives this
+/// from both the quality tier and the scaled sample counts, so reducing a High
+/// or Ultra budget can switch the production resolve to one-lobe sampling
+/// without recompiling the pipeline.
+fn lb_expensive_lobe_limit() -> u32 {
+    return gpu_lobe_sample_budget.max_full_lobes;
 }
 
 /// `max(value, floor)`, the GPU mirror of the CPU `clamp_min`.

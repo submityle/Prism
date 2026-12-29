@@ -1,9 +1,9 @@
 //! Typed resource metadata. Allocation and aliasing remain graph-owned.
 use super::*;
-use crate::frame_graph::ResourceLifetime;
 pub use prism_render_driver::{
     BufferId, BufferUsages, TextureDimension, TextureFormat, TextureId, TextureUsages,
 };
+use prism_render_graph::frame_graph::ResourceLifetime;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceLayout {

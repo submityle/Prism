@@ -38,7 +38,6 @@ mod atlas;
 mod bind_groups;
 mod bridge;
 mod dispatch;
-mod extract;
 mod page_mark;
 mod page_table;
 mod pipeline;
@@ -59,7 +58,6 @@ pub(crate) use abi::{
 
 pub(crate) use bind_groups::prepare_vsm_receiver_gen_bind_groups;
 pub(crate) use dispatch::vsm_receiver_gen_pass;
-pub(crate) use extract::{extract_vsm_primary_light, VsmPrimaryLight};
 pub(crate) use pipeline::init_vsm_receiver_gen_pipeline;
 pub(crate) use resources::{prepare_vsm_receiver_resources, VsmReceiverBufferCache};
 pub(crate) use settings::PrismVirtualShadowSettings;
@@ -90,7 +88,22 @@ pub(crate) use page_mark::{
 
 pub(crate) use page_table::{
     collect_vsm_page_readback, map_submitted_vsm_page_readback, request_vsm_page_readback,
-    ViewVsmPageTable, VirtualShadowMapDriver, VsmPageRequestReadback, VsmPageTableBufferCache,
+    ViewVsmPageTable, VirtualShadowMapDriver, VsmFallbackReason, VsmPageRequestReadback,
+    VsmPageTableBufferCache, VsmResidencyDiagnostics,
 };
 
 pub(crate) use bridge::{bridge_vsm_view_resources, VsmBridgeCache};
+
+use crate::shading::shadow::ShadowAllocationId;
+
+/// Renderer-owned input for VSM light projection. This resource is populated
+/// from the active renderer light scene; this crate does not extract Bevy light
+/// components or select a primary light itself.
+#[derive(bevy_ecs::prelude::Resource, Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VsmPrimaryLight {
+    /// Light-ray direction, or `None` when the renderer has no directional source.
+    pub direction: Option<bevy_math::Vec3>,
+    /// The same identity used by the classic shadow atlas and GPU shadow
+    /// record for this directional source.
+    pub allocation_id: Option<ShadowAllocationId>,
+}

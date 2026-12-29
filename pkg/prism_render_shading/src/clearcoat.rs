@@ -66,7 +66,7 @@ fn coat_hemispherical_fresnel_ge1(eta: f32) -> f32 {
     if num <= 0.0 || den <= 0.0 {
         return 0.0;
     }
-    bevy_math::ops::ln(num / den).clamp(0.0, 1.0)
+    prism_math::ops::ln(num / den).clamp(0.0, 1.0)
 }
 
 /// `OpenPBR` equation `internal_diffuse_reflection_coefficient_for_rough_base`:
@@ -187,9 +187,9 @@ pub(crate) fn coat_absorption_rgb(
     }
     let exponent = 0.5 * (1.0 / ti + 1.0 / to);
     [
-        bevy_math::ops::powf(coat_color[0].clamp(0.0, 1.0), exponent),
-        bevy_math::ops::powf(coat_color[1].clamp(0.0, 1.0), exponent),
-        bevy_math::ops::powf(coat_color[2].clamp(0.0, 1.0), exponent),
+        prism_math::ops::powf(coat_color[0].clamp(0.0, 1.0), exponent),
+        prism_math::ops::powf(coat_color[1].clamp(0.0, 1.0), exponent),
+        prism_math::ops::powf(coat_color[2].clamp(0.0, 1.0), exponent),
     ]
 }
 
@@ -337,7 +337,7 @@ pub fn evaluate_clearcoat_direct(
     // `1 - 0.28*rough^2` scalar, which drifted out of sync when the principled
     // base adopted the analytic multiscatter model in P0-a.
     let compensation = crate::gi::env_brdf::multiscatter::multiscatter_direct(
-        bevy_math::Vec3::from_array(f0),
+        prism_math::Vec3::from_array(f0),
         n_dot_v,
         n_dot_l,
         roughness,

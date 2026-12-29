@@ -56,7 +56,7 @@ pub use soft_depth::{
     camera_fade, depth_opacity, linearize_depth01, linearize_depth_ndc, soft_fade, soft_fade_linear,
 };
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Parameters controlling [`shade_particle`], with sensible AAA defaults.
 #[derive(Clone, Copy, Debug, PartialEq)]

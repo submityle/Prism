@@ -1,9 +1,11 @@
 //! Frame-constant tunables for Prism's volumetric-cloud subsystem.
 //!
-//! [`PrismVolumetricCloudsSettings`] is the single render-world resource the
+//! [`PrismVolumetricCloudsSettings`] is the main-world publication resource,
+//! extracted into the single render-world settings resource the
 //! eight cloud compute passes read to size their resident resources and to
-//! parameterise the medium. Every field is a plain tunable mirrored into the
-//! golden [`prism_render_architecture::volumetric`] reduction: the domain
+//! parameterise the medium. The weather snapshot is real caller-owned content;
+//! the remaining fields are tunables mirrored into the golden
+//! [`prism_render_architecture::volumetric`] reduction: the domain
 //! resolutions size the resident textures ([`super::resources`]), and the
 //! per-dispatch immediate blocks the passes upload are built here through the
 //! `*_params` constructors so the sizing the layout binds and the sizing the
@@ -14,10 +16,14 @@
 //! mirroring the sibling froxel [`super::super::volumetrics`] fog — the
 //! subsystem owns its enable flag here rather than in the shared shading front,
 //! keeping the clouds opt-in without coupling to `runtime.rs`. A game can
-//! overwrite the resource to retune globally without touching any pass code.
+//! update the main-world resource to publish real weather or retune globally
+//! without touching any pass code. Extraction preserves the weather `Arc`;
+//! removing the source resource revokes the render world's publication.
 
 use bevy_ecs::prelude::Resource;
 use bevy_math::{UVec2, UVec3};
+use prism_render_architecture::volumetric::weather::WeatherField;
+use std::sync::Arc;
 
 use super::abi::{
     GpuModelingParams, GpuMsLutParams, GpuNoiseBakeParams, GpuRaymarchParams,
@@ -29,11 +35,40 @@ use super::abi::{
 /// The immediate blocks the passes upload are built from these through the
 /// `*_params` constructors, which fold in the per-frame runtime values (screen
 /// extent, sun/view cosine, frame parity) the resource itself cannot know.
-#[derive(Resource, Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PrismVolumetricCloudsSettings {
+///
+/// A caller can publish its own field through the public crate facade. Publishing
+/// does not implicitly enable rendering or manufacture weather content.
+///
+/// ```
+/// use std::sync::Arc;
+/// use prism_render_scene::PrismVolumetricCloudsSettings;
+/// use prism_render_architecture::volumetric::{weather::WeatherField, WeatherMapHandle, WeatherSample};
+///
+/// let authored = Arc::new(WeatherField::filled(
+///     WeatherMapHandle(17), 3, 2, WeatherSample::from_rgba(0.3, 0.6, 0.2, 0.1),
+/// ));
+/// let mut settings = PrismVolumetricCloudsSettings::default();
+/// settings.publish_weather(Arc::clone(&authored));
+/// assert!(Arc::ptr_eq(settings.weather.as_ref().unwrap(), &authored));
+/// assert_eq!((settings.weather_dim.x, settings.weather_dim.y), (3, 2));
+/// assert!(!settings.enabled);
+/// settings.enabled = true;
+/// ```
+#[derive(Resource, Clone, Debug, PartialEq)]
+pub struct PrismVolumetricCloudsSettings {
     /// Master enable. Clouds are opt-in: `false` skips every prepare/dispatch
     /// step and drops the cached resident textures so nothing lingers resident.
     pub enabled: bool,
+
+    /// Authored/simulated weather snapshot supplied by the main-world owner.
+    /// Its row-major cells, not synthetic coverage defaults, seed both resident
+    /// weather maps. Dimensions must equal `weather_dim`; no implicit resample
+    /// is performed. Missing/invalid input prevents cloud dispatch.
+    ///
+    /// Keep the same `Arc` while content is unchanged, and replace it (or use
+    /// `Arc::make_mut`) when publishing edits. The renderer retains a snapshot
+    /// so in-place edits cannot silently mutate its upload freshness record.
+    pub weather: Option<Arc<WeatherField>>,
 
     /// Density-cache voxel grid `[x, y, z]`: the world-space cloud domain the
     /// noise bake and modelling compose and the ray-march / shadow march
@@ -136,6 +171,7 @@ impl Default for PrismVolumetricCloudsSettings {
         Self {
             // Opt-in, matching every other shading front's enable default.
             enabled: false,
+            weather: None,
             density_dim: UVec3::new(128, 32, 128),
             weather_dim: UVec2::new(512, 512),
             mslut_dim: UVec3::new(32, 32, 32),
@@ -192,6 +228,24 @@ impl Default for PrismVolumetricCloudsSettings {
 }
 
 impl PrismVolumetricCloudsSettings {
+    /// Publish an authored/simulated field without copying its cells. The exact
+    /// source extent is published atomically with the snapshot; no resampling,
+    /// replacement content, or automatic enable is performed. Device limits and
+    /// channel validity are checked before the renderer creates/uploads a map.
+    ///
+    /// Call this on the main-world resource. Keep the same `Arc` while unchanged
+    /// and use `Arc::make_mut` before editing so an extracted frame stays frozen.
+    pub fn publish_weather(&mut self, weather: Arc<WeatherField>) {
+        self.weather_dim = UVec2::new(weather.width(), weather.height());
+        self.weather = Some(weather);
+    }
+
+    /// Shared presence/enable gate used by production preparation. Validation
+    /// of the field's extent and lanes remains in the real upload encoder.
+    pub(super) fn weather_source(&self) -> Option<&Arc<WeatherField>> {
+        self.weather.as_ref().filter(|_| self.enabled)
+    }
+
     /// The low-resolution ray-march / scatter target extent derived from the
     /// full framebuffer extent and [`Self::lowres_scale`]. Clamped to at least
     /// one texel on each axis so a degenerate viewport still allocates.
@@ -332,6 +386,23 @@ impl PrismVolumetricCloudsSettings {
 mod tests {
     use super::PrismVolumetricCloudsSettings;
     use bevy_math::UVec2;
+
+    #[test]
+    fn public_cloud_settings_facade_is_the_publication_resource() {
+        fn accepts_resource<T: bevy_ecs::resource::Resource>() {}
+        accepts_resource::<crate::PrismVolumetricCloudsSettings>();
+        let settings: crate::PrismVolumetricCloudsSettings =
+            PrismVolumetricCloudsSettings::default();
+        assert!(!settings.enabled);
+        assert!(settings.weather.is_none());
+    }
+
+    #[test]
+    fn default_settings_do_not_invent_weather_content() {
+        let settings = PrismVolumetricCloudsSettings::default();
+        assert!(!settings.enabled);
+        assert!(settings.weather.is_none());
+    }
 
     /// The low-res target divides the framebuffer by `lowres_scale` and never
     /// collapses below one texel per axis.

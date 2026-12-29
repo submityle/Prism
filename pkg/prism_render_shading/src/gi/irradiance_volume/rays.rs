@@ -25,9 +25,9 @@
 //!   statistics reduction except that they still count toward the ray budget
 //!   for the back-face fraction denominator's hit total.
 //! * Every function is deterministic: no RNG, no I/O, no GPU, no `unsafe`, no
-//!   heap allocation; transcendental use goes through [`bevy_math::ops`].
+//!   heap allocation; transcendental use goes through [`prism_math::ops`].
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use super::relocation::ProbeRayStats;
 

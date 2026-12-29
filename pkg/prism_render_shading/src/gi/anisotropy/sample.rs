@@ -32,15 +32,15 @@
 //! * Degenerate inputs (below-horizon `wo`, collapsed half vectors) fall back to
 //!   the geometric normal / return `0` so the reference never emits `NaN`/`inf`.
 //! * `f32` arithmetic mirrors the WESL/GPU twin bit-for-bit; transcendental
-//!   functions go through [`bevy_math::ops`] and `sqrt` uses inherent `f32`.
+//!   functions go through [`prism_math::ops`] and `sqrt` uses inherent `f32`.
 //!
 //! # References
 //! * Heitz 2018, *Sampling the GGX Distribution of Visible Normals* (JCGT) — the
 //!   VNDF routine and its pdf.
 //! * Walter et al. 2007 — the GGX `D` and the reflection Jacobian `1/(4 wo·h)`.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::TAU;
+use prism_math::{ops, Vec3};
 
 use crate::gi::anisotropy::ndf::{
     ndf_anisotropic_local, smith_lambda_local, to_tangent_space, MIN_ALPHA,

@@ -33,7 +33,7 @@
 //!   global state, and no `unsafe`.  State is `f32`-packed to match the GPU
 //!   reservoir-buffer twin.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::screen_probe::restir::{balance_heuristic, target_function, GiSample, Reservoir};
 

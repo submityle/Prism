@@ -33,6 +33,8 @@ use super::abi::{
     MAX_SHADOW_POINTS, MAX_SHADOW_SPOTS,
 };
 use super::pipeline::SHADOW_DEPTH_FORMAT;
+use super::provider::ShadowProviderDiagnostics;
+use super::ShadowAllocationId;
 
 /// Texel format of every atlas layer.  A single-channel 32-bit float holds the
 /// full-precision NDC depth or normalized linear distance the shadow test
@@ -51,7 +53,7 @@ pub(crate) const DEFAULT_SHADOW_ATLAS_RESOLUTION: u32 = 1024;
 
 /// Static allocation budget for the shadow atlas array texture.
 ///
-/// Layers are handed out by the extraction pass (a directional light claims one
+/// Layers are handed out by the renderer-side shadow planner (a directional light claims one
 /// per cascade, a point light six) up to `max_layers`; `resolution` is the
 /// shared square edge length of every layer.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,9 +244,9 @@ impl ShadowAtlas {
     }
 }
 
-/// Per-frame CPU staging of the shadow records before they are packed into the
-/// GPU buffers.  The extraction pass fills these from the reference cascade /
-/// atlas planners; [`ShadowGpuBuffers::rebuild`] copies them onto the GPU.
+/// Per-frame CPU staging of renderer-provided shadow records before they are
+/// packed into GPU buffers. This crate does not derive these records from Bevy
+/// light components; [`ShadowGpuBuffers::rebuild`] only uploads its inputs.
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedShadows {
     /// One record per shadow-casting directional light this frame.
@@ -258,8 +260,33 @@ pub(crate) struct ExtractedShadows {
     /// One entry per atlas layer that must be filled this frame: which layer to
     /// render into and the per-view matrix the depth pass binds.  Produced by
     /// [`plan_shadow_depth_draws`](prism_render_shading::plan_shadow_depth_draws)
-    /// during extraction, consumed by the depth pass.
-    pub depth_draws: Vec<prism_render_shading::ShadowDepthDraw>,
+    /// during renderer-side planning, consumed by the depth pass.
+    pub depth_draws: Vec<ShadowDepthDraw>,
+    /// Per-frame admission and rejection evidence emitted by the native
+    /// provider.  Consumers must treat rejected lights as explicitly
+    /// unshadowed, never as silently missing work.
+    pub diagnostics: ShadowProviderDiagnostics,
+}
+
+/// Renderer-owned depth draw wrapper carrying the identity used by atlas
+/// allocation and GPU shadow records.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShadowDepthDraw {
+    pub allocation_id: ShadowAllocationId,
+    pub draw: prism_render_shading::ShadowDepthDraw,
+}
+
+impl ShadowDepthDraw {
+    pub(crate) fn new(
+        allocation_id: ShadowAllocationId,
+        draw: prism_render_shading::ShadowDepthDraw,
+    ) -> Self {
+        debug_assert_eq!(allocation_id.raw(), draw.light_id);
+        Self {
+            allocation_id,
+            draw,
+        }
+    }
 }
 
 /// The three storage buffers mirroring [`ExtractedShadows`] onto the GPU.
@@ -293,7 +320,7 @@ impl FromWorld for ShadowGpuBuffers {
 }
 
 impl ShadowGpuBuffers {
-    /// Repacks the extracted shadows into the parallel storage arrays.  The
+    /// Repacks the supplied shadow records into the parallel storage arrays. The
     /// globals record always holds exactly one element so the slot counts stay
     /// authoritative even when both shadow arrays are empty.
     pub(crate) fn rebuild(&mut self, shadows: &ExtractedShadows) {
@@ -312,7 +339,7 @@ impl ShadowGpuBuffers {
         self.spots.extend(shadows.spots[..spot_len].iter().copied());
 
         // Keep the header counts authoritative against the clamped arrays so the
-        // shader never reads past a populated slot even if extraction overfills.
+        // shader never reads past a populated slot even if the producer overfills.
         let mut globals = shadows.globals;
         globals.directional_count = globals.directional_count.min(directional_len as u32);
         globals.point_count = globals.point_count.min(point_len as u32);

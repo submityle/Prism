@@ -16,7 +16,7 @@ pub use allocator::{
 pub use mirror::{
     CpuRenderScene, DirtySceneSlot, SceneApplyError, SceneApplyReport, SceneFieldMask,
 };
-pub use sparse_buffer::SparseBufferVec;
+pub use sparse_buffer::{SparseBufferPlanError, SparseBufferUploadReport, SparseBufferVec};
 pub use transaction::{
     merge_transactions, MergeIssue, MergeIssueKind, MergeReport, SceneOperation, SceneTransaction,
     SceneTransactionBuilder,

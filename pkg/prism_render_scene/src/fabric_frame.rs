@@ -5,19 +5,25 @@
 //! this module only emits the per-frame identity, temporal classification and
 //! the real value payload needed by the first surface slice.
 
-use bevy_ecs::prelude::{Query, Res, ResMut, Resource};
+use bevy_ecs::{
+    prelude::{Query, Res, ResMut, Resource},
+    schedule::SystemSet,
+};
+use prism_particle_render::ParticleFabricFrame;
 use prism_render_architecture::{
     gpu_scene::{SceneHandle, SceneMaterialHandle},
     motion::MotionSource,
     render_fabric::{
-        DomainPayload, FrameRenderItem, PayloadRole, PayloadValue, RenderDomain, RenderObjectId,
-        ValuePayload,
+        DomainPayload, FrameRenderItem, PayloadRole, PayloadValue, RenderDomain,
+        RenderFabricFrame as SharedRenderFabricFrame,
+        RenderFabricFrameError as SharedRenderFabricFrameError, RenderObjectId, ValuePayload,
     },
 };
 use thiserror::Error;
 
 use crate::{
-    extract::ExtractedSceneInstance, geometry::RenderGeometryRegistry, scene::RenderGpuScene,
+    extract::ExtractedSceneInstance, fabric_domains::FabricDomainFrame,
+    geometry::RenderGeometryRegistry, scene::RenderGpuScene,
 };
 
 /// The first real payload role emitted by the scene adapter.
@@ -27,11 +33,151 @@ use crate::{
 /// persistent GPU Scene tables.
 pub const SURFACE_BOUNDS_PAYLOAD_ROLE: PayloadRole = PayloadRole(0);
 
-/// A frame-local, non-empty set of Render Fabric items.
+/// Bevy resource owning the shared, validated Render Fabric frame.
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct RenderFabricFrame {
+    shared: SharedRenderFabricFrame,
+}
+
+/// Stable render-schedule anchors for domain producers and shared-frame
+/// publication.
+#[derive(SystemSet, Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum RenderFabricSystems {
+    /// Hair, Volume, and Decal owners publish current-frame contributions here.
+    CollectDomainContributions,
+    /// Surface extraction drains the contributions and publishes one frame.
+    BuildFrame,
+}
+
+/// One-shot Hair, Volume, and Decal contributions waiting for the shared frame.
+///
+/// Producers publish a validated [`FabricDomainFrame`] every frame in which
+/// they are active. The build system drains this resource exactly once, so a
+/// removed producer cannot leave stale items in a later frame.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct FabricDomainContributions {
+    pending: Option<SharedRenderFabricFrame>,
+    rejection: Option<FabricDomainAggregationError>,
+}
+
+impl FabricDomainContributions {
+    /// Adds one producer's current-frame output. Multiple producers may publish
+    /// the same frame; cross-producer identity/role collisions reject and clear
+    /// the whole domain batch.
+    pub fn publish(
+        &mut self,
+        contribution: FabricDomainFrame,
+    ) -> Result<(), FabricDomainAggregationError> {
+        if let Some(error) = self.rejection {
+            return Err(error);
+        }
+
+        let incoming_frame = contribution.frame();
+        let Some(existing) = self.pending.take() else {
+            return match SharedRenderFabricFrame::from_items(
+                incoming_frame,
+                contribution.into_items(),
+            ) {
+                Ok(frame) => {
+                    self.pending = Some(frame);
+                    Ok(())
+                }
+                Err(error) => {
+                    Err(self.reject(FabricDomainAggregationError::InvalidContribution(error)))
+                }
+            };
+        };
+
+        if existing.frame() != incoming_frame {
+            return Err(
+                self.reject(FabricDomainAggregationError::MixedSourceFrames {
+                    retained: existing.frame(),
+                    incoming: incoming_frame,
+                }),
+            );
+        }
+
+        let mut items = existing.into_items();
+        items.extend(contribution.into_items());
+        match SharedRenderFabricFrame::from_items(incoming_frame, items) {
+            Ok(frame) => {
+                self.pending = Some(frame);
+                Ok(())
+            }
+            Err(error) => {
+                Err(self.reject(FabricDomainAggregationError::InvalidContribution(error)))
+            }
+        }
+    }
+
+    fn reject(&mut self, error: FabricDomainAggregationError) -> FabricDomainAggregationError {
+        self.pending = None;
+        self.rejection = Some(error);
+        error
+    }
+
+    fn drain_for_frame(
+        &mut self,
+        requested: u64,
+    ) -> Result<Vec<FrameRenderItem>, FabricDomainAggregationError> {
+        if let Some(error) = self.rejection.take() {
+            self.pending = None;
+            return Err(error);
+        }
+        let Some(frame) = self.pending.take() else {
+            return Ok(Vec::new());
+        };
+        if frame.frame() != requested {
+            return Err(FabricDomainAggregationError::PendingFrameMismatch {
+                requested,
+                actual: frame.frame(),
+            });
+        }
+        Ok(frame.into_items())
+    }
+}
+
+/// Observable result of the most recent production-frame aggregation.
+#[derive(Resource, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FabricDomainAggregationStatus {
     frame: u64,
-    items: Vec<FrameRenderItem>,
+    accepted_items: usize,
+    rejection: Option<FabricDomainAggregationError>,
+}
+
+impl FabricDomainAggregationStatus {
+    #[must_use]
+    pub const fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    #[must_use]
+    pub const fn accepted_items(&self) -> usize {
+        self.accepted_items
+    }
+
+    #[must_use]
+    pub const fn rejection(&self) -> Option<FabricDomainAggregationError> {
+        self.rejection
+    }
+
+    /// Frame number domain producers must publish during the next collection
+    /// set. `None` means the render-world clock has exhausted `u64`.
+    #[must_use]
+    pub const fn next_frame(&self) -> Option<u64> {
+        self.frame.checked_add(1)
+    }
+
+    fn publish(
+        &mut self,
+        frame: u64,
+        accepted_items: usize,
+        rejection: Option<FabricDomainAggregationError>,
+    ) {
+        self.frame = frame;
+        self.accepted_items = accepted_items;
+        self.rejection = rejection;
+    }
 }
 
 /// Monotonic render-world frame identity used by the Fabric extraction seam.
@@ -45,15 +191,43 @@ pub(crate) fn build_render_fabric_frame_system(
     scene: Res<RenderGpuScene>,
     geometry: Res<RenderGeometryRegistry>,
     mut clock: ResMut<RenderFabricFrameClock>,
+    mut contributions: ResMut<FabricDomainContributions>,
+    mut aggregation: ResMut<FabricDomainAggregationStatus>,
     mut frame: ResMut<RenderFabricFrame>,
 ) {
-    clock.0 = clock
-        .0
-        .checked_add(1)
-        .expect("render Fabric frame overflow");
-    frame.frame = clock.0;
-    rebuild_render_fabric_items(instances.iter(), &scene, &geometry, &mut frame.items)
-        .expect("committed render-world instances must lower to valid Fabric items");
+    let Some(next_frame) = clock.0.checked_add(1) else {
+        // Never reuse the last successful frame as a fresh publication. Drop
+        // pending contributions too, including a producer's latched rejection.
+        *contributions = FabricDomainContributions::default();
+        frame.shared.clear(clock.0);
+        aggregation.publish(
+            clock.0,
+            0,
+            Some(FabricDomainAggregationError::FrameClockExhausted),
+        );
+        return;
+    };
+    clock.0 = next_frame;
+    let (additional, mut rejection) = match contributions.drain_for_frame(clock.0) {
+        Ok(items) => (items, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let accepted_items = additional.len();
+    if let Err(error) = frame.rebuild(clock.0, instances.iter(), &scene, &geometry, &additional) {
+        // Rebuild has already discarded both old and partial items. Surface
+        // extraction can fail independently of domains; do not retry the same
+        // invalid scene or publish only a successful prefix of this frame.
+        rejection = Some(FabricDomainAggregationError::SharedFrame(error));
+    }
+    aggregation.publish(
+        clock.0,
+        if rejection.is_none() {
+            accepted_items
+        } else {
+            0
+        },
+        rejection,
+    );
 }
 
 impl RenderFabricFrame {
@@ -67,77 +241,80 @@ impl RenderFabricFrame {
     where
         I: IntoIterator<Item = &'a ExtractedSceneInstance>,
     {
-        let mut items = Vec::new();
-        rebuild_render_fabric_items(instances, scene, geometry, &mut items)?;
+        let mut result = Self::default();
+        result.rebuild(frame, instances, scene, geometry, &[])?;
+        Ok(result)
+    }
 
-        Ok(Self { frame, items })
+    /// Builds the shared frame from real Surface extraction and an immutable
+    /// Hair, Volume, and Decal source frame. Both sources must describe the
+    /// same render frame.
+    pub fn from_instances_with_domain_frame<'a, I>(
+        frame: u64,
+        instances: I,
+        scene: &RenderGpuScene,
+        geometry: &RenderGeometryRegistry,
+        domains: &FabricDomainFrame,
+    ) -> Result<Self, RenderFabricFrameError>
+    where
+        I: IntoIterator<Item = &'a ExtractedSceneInstance>,
+    {
+        ensure_source_frame(frame, domains.frame(), "Hair/Volume/Decal")?;
+        let mut result = Self::default();
+        result.rebuild(frame, instances, scene, geometry, domains.items())?;
+        Ok(result)
     }
 
     /// Frame number used to produce this transient item list.
     pub const fn frame(&self) -> u64 {
-        self.frame
+        self.shared.frame()
     }
 
-    /// The actual Render Fabric items. Every entry has a real scene handle and
-    /// a non-empty value payload.
+    /// Validated items retaining their Surface or domain-owned identities.
     pub fn items(&self) -> &[FrameRenderItem] {
-        &self.items
+        self.shared.items()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.shared.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.shared.len()
     }
-}
 
-fn rebuild_render_fabric_items<'a, I>(
-    instances: I,
-    scene: &RenderGpuScene,
-    geometry: &RenderGeometryRegistry,
-    items: &mut Vec<FrameRenderItem>,
-) -> Result<(), RenderFabricFrameError>
-where
-    I: IntoIterator<Item = &'a ExtractedSceneInstance>,
-{
-    items.clear();
-    for instance in instances {
-        items.push(frame_render_item(instance, scene, geometry)?);
-    }
-    items.sort_unstable_by_key(|item| {
-        (
-            item.object_id,
-            item.domain as u32,
-            item.history_key,
-            item.payload_role(),
-        )
-    });
-
-    for pair in items.windows(2) {
-        let first = pair[0];
-        let second = pair[1];
-        if (
-            first.object_id,
-            first.domain as u32,
-            first.history_key,
-            first.payload_role(),
-        ) == (
-            second.object_id,
-            second.domain as u32,
-            second.history_key,
-            second.payload_role(),
-        ) {
-            return Err(RenderFabricFrameError::DuplicateItem {
-                object: first.object_id,
-                domain: first.domain,
-                history_key: first.history_key,
-                role: first.payload_role(),
+    /// Stream lowering directly into the retained shared allocation. A failed
+    /// scene lookup must discard the valid prefix just like shared validation.
+    fn rebuild<'a, I>(
+        &mut self,
+        frame: u64,
+        instances: I,
+        scene: &RenderGpuScene,
+        geometry: &RenderGeometryRegistry,
+        additional: &[FrameRenderItem],
+    ) -> Result<(), RenderFabricFrameError>
+    where
+        I: IntoIterator<Item = &'a ExtractedSceneInstance>,
+    {
+        let mut extraction_error = None;
+        let items = instances
+            .into_iter()
+            .map(|instance| lower_scene_instance(instance, scene, geometry))
+            .chain(additional.iter().copied().map(Ok))
+            .map_while(|result| match result {
+                Ok(item) => Some(item),
+                Err(error) => {
+                    extraction_error = Some(error);
+                    None
+                }
             });
+        let result = self.shared.replace(frame, items);
+        if let Some(error) = extraction_error {
+            self.shared.clear(frame);
+            return Err(error);
         }
+        result.map_err(Into::into)
     }
-    Ok(())
 }
 
 /// Build the frame item list without requiring a temporary wrapper at the
@@ -154,8 +331,53 @@ where
     RenderFabricFrame::from_instances(frame, instances, scene, geometry)
 }
 
+/// Builds the shared frame from Surface scene instances and a real particle
+/// producer output. Visibility may select only the Surface identities it
+/// understands, while Fabric recorders can consume both domains.
+pub fn build_render_fabric_frame_with_particles<'a, I>(
+    frame: u64,
+    instances: I,
+    scene: &RenderGpuScene,
+    geometry: &RenderGeometryRegistry,
+    particles: &ParticleFabricFrame,
+) -> Result<RenderFabricFrame, RenderFabricFrameError>
+where
+    I: IntoIterator<Item = &'a ExtractedSceneInstance>,
+{
+    ensure_source_frame(frame, particles.frame(), "Particle")?;
+    let mut result = RenderFabricFrame::default();
+    result.rebuild(frame, instances, scene, geometry, particles.items())?;
+    Ok(result)
+}
+
+fn ensure_source_frame(
+    requested: u64,
+    source: u64,
+    source_name: &'static str,
+) -> Result<(), RenderFabricFrameError> {
+    if requested != source {
+        return Err(RenderFabricFrameError::SourceFrameMismatch {
+            source_name,
+            requested,
+            actual: source,
+        });
+    }
+    Ok(())
+}
+
 /// Convert one committed render-world instance into a real Fabric item.
 pub fn frame_render_item(
+    instance: &ExtractedSceneInstance,
+    scene: &RenderGpuScene,
+    geometry: &RenderGeometryRegistry,
+) -> Result<FrameRenderItem, RenderFabricFrameError> {
+    // The standalone constructor uses the same shared validation as a frame.
+    // Production rebuilds stream the lowering below without a per-item frame.
+    let frame = RenderFabricFrame::from_instances(0, [instance], scene, geometry)?;
+    Ok(frame.items()[0])
+}
+
+fn lower_scene_instance(
     instance: &ExtractedSceneInstance,
     scene: &RenderGpuScene,
     geometry: &RenderGeometryRegistry,
@@ -208,10 +430,6 @@ pub fn frame_render_item(
         bounds.center[1] + bounds.half_extents[1],
         bounds.center[2] + bounds.half_extents[2],
     ];
-    if min.iter().chain(max.iter()).any(|value| !value.is_finite()) {
-        return Err(RenderFabricFrameError::NonFiniteBounds { handle });
-    }
-
     Ok(FrameRenderItem {
         object_id: RenderObjectId::Surface(handle),
         domain: RenderDomain::Surface,
@@ -232,6 +450,14 @@ pub fn frame_render_item(
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 pub enum RenderFabricFrameError {
+    #[error(
+        "{source_name} extraction frame {actual} does not match requested shared frame {requested}"
+    )]
+    SourceFrameMismatch {
+        source_name: &'static str,
+        requested: u64,
+        actual: u64,
+    },
     #[error("render-world instance has no committed GPU Scene handle")]
     UncommittedInstance,
     #[error("GPU Scene handle {handle:?} is stale or absent from the mirror")]
@@ -273,27 +499,94 @@ pub enum RenderFabricFrameError {
         history_key: u32,
         role: PayloadRole,
     },
+    #[error(transparent)]
+    InvalidFrame(SharedRenderFabricFrameError),
+}
+
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum FabricDomainAggregationError {
+    #[error("render Fabric frame clock exhausted u64; no new frame can be published")]
+    FrameClockExhausted,
+    #[error("domain contributors published mixed source frames {retained} and {incoming}")]
+    MixedSourceFrames { retained: u64, incoming: u64 },
+    #[error("pending domain frame {actual} does not match requested shared frame {requested}")]
+    PendingFrameMismatch { requested: u64, actual: u64 },
+    #[error("domain contribution failed shared validation: {0}")]
+    InvalidContribution(SharedRenderFabricFrameError),
+    #[error("domain contribution conflicted with the shared Surface frame: {0}")]
+    SharedFrame(RenderFabricFrameError),
+}
+
+impl From<SharedRenderFabricFrameError> for RenderFabricFrameError {
+    fn from(error: SharedRenderFabricFrameError) -> Self {
+        match error {
+            SharedRenderFabricFrameError::DuplicateItem {
+                object,
+                domain,
+                history_key,
+                role,
+            } => Self::DuplicateItem {
+                object,
+                domain,
+                history_key,
+                role,
+            },
+            SharedRenderFabricFrameError::NonFiniteValue {
+                object: RenderObjectId::Surface(handle),
+                role: SURFACE_BOUNDS_PAYLOAD_ROLE,
+            } => Self::NonFiniteBounds { handle },
+            error => Self::InvalidFrame(error),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use bevy_asset::{Assets, RenderAssetUsages};
-    use bevy_ecs::{entity::Entity, world::FromWorld, world::World};
+    use bevy_ecs::{entity::Entity, system::RunSystemOnce, world::FromWorld, world::World};
     use bevy_mesh::{Mesh, Mesh3d, PrimitiveTopology};
     use bevy_render::sync_world::MainEntity;
     use bevy_transform::components::GlobalTransform;
+    use prism_math::Mat4;
     use prism_render_architecture::{
+        deformation::DeformationHandle,
         geometry::{GeometryLodRecord, GeometryRecord},
         gpu_scene::{
-            GeometryHandle, InstanceRecord, SceneMaterialHandle, SceneOperation,
+            GeometryHandle, InstanceRecord, SceneBounds, SceneMaterialHandle, SceneOperation,
             SceneTransactionBuilder, SceneTransform,
         },
+        hair::{HairGroup, HairGroupHandle, HairLodTier},
+        render_fabric::DomainObjectHandle,
+        volumetric::{
+            budget::{VolumetricJobKind, VolumetricJobRequest, VolumetricPlan},
+            CloudLayerHandle,
+        },
     };
+    use prism_render_shading::gi::decal::DecalProjector;
 
     use super::*;
     use crate::buffers::GpuSceneBuffers;
+    use crate::fabric_domains::{
+        DecalDomainInput, DomainFrameIdentity, FabricDomainFrame, HairDomainInput,
+        VolumeDomainInput,
+    };
 
     fn committed_scene() -> (
+        RenderGpuScene,
+        RenderGeometryRegistry,
+        ExtractedSceneInstance,
+    ) {
+        committed_scene_with_bounds(SceneBounds {
+            center: [2.0, 3.0, 4.0],
+            radius: 5.0,
+            half_extents: [1.0, 2.0, 3.0],
+            _padding: 0.0,
+        })
+    }
+
+    fn committed_scene_with_bounds(
+        bounds: SceneBounds,
+    ) -> (
         RenderGpuScene,
         RenderGeometryRegistry,
         ExtractedSceneInstance,
@@ -326,12 +619,7 @@ mod tests {
         let record = InstanceRecord {
             current_transform: SceneTransform::IDENTITY,
             previous_transform: SceneTransform::IDENTITY,
-            bounds: prism_render_architecture::gpu_scene::SceneBounds {
-                center: [2.0, 3.0, 4.0],
-                radius: 5.0,
-                half_extents: [1.0, 2.0, 3.0],
-                _padding: 0.0,
-            },
+            bounds,
             geometry: geometry_handle,
             material: material_handle,
             render_layers: 1,
@@ -362,6 +650,112 @@ mod tests {
             render_layers: 1,
         };
         (scene, geometry, extracted)
+    }
+
+    fn all_domain_frame(frame: u64) -> FabricDomainFrame {
+        let groom = HairGroup {
+            handle: HairGroupHandle(4),
+            guide_strand_count: 2,
+            max_render_strands: 8,
+            segments_per_strand: 4,
+            deformation: DeformationHandle(6),
+            native_form: HairLodTier::Strands,
+        };
+        let layer = CloudLayerHandle(5);
+        let plan = VolumetricPlan {
+            scheduled: vec![VolumetricJobRequest {
+                handle: layer,
+                kind: VolumetricJobKind::Raymarch,
+                cost: 10,
+                priority: 3,
+            }],
+            ..Default::default()
+        };
+        let identity = |index, history_key| DomainFrameIdentity {
+            object: DomainObjectHandle::new(index, 1),
+            history_key,
+            motion_source: MotionSource::Rigid,
+        };
+        let projector = DecalProjector::new(Mat4::IDENTITY, 0.8, 0.2, 0.1);
+        FabricDomainFrame::from_inputs(
+            frame,
+            &[HairDomainInput {
+                identity: identity(1, 1),
+                groom: &groom,
+            }],
+            &[VolumeDomainInput {
+                identity: identity(2, 2),
+                layer,
+                plan: &plan,
+            }],
+            &[DecalDomainInput {
+                identity: identity(3, 3),
+                projector: &projector,
+                material: &prism_render_architecture::render_fabric::DecalMaterial::default(),
+                receiver: &prism_render_architecture::render_fabric::DecalReceiver::default(),
+            }],
+        )
+        .unwrap()
+    }
+
+    fn hair_domain_frame(frame: u64) -> FabricDomainFrame {
+        let groom = HairGroup {
+            handle: HairGroupHandle(4),
+            guide_strand_count: 2,
+            max_render_strands: 8,
+            segments_per_strand: 4,
+            deformation: DeformationHandle(6),
+            native_form: HairLodTier::Strands,
+        };
+        FabricDomainFrame::from_inputs(
+            frame,
+            &[HairDomainInput {
+                identity: DomainFrameIdentity {
+                    object: DomainObjectHandle::new(1, 1),
+                    history_key: 1,
+                    motion_source: MotionSource::Rigid,
+                },
+                groom: &groom,
+            }],
+            &[],
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn volume_decal_domain_frame(frame: u64) -> FabricDomainFrame {
+        let layer = CloudLayerHandle(5);
+        let plan = VolumetricPlan {
+            scheduled: vec![VolumetricJobRequest {
+                handle: layer,
+                kind: VolumetricJobKind::Raymarch,
+                cost: 10,
+                priority: 3,
+            }],
+            ..Default::default()
+        };
+        let projector = DecalProjector::new(Mat4::IDENTITY, 0.8, 0.2, 0.1);
+        let identity = |index, history_key| DomainFrameIdentity {
+            object: DomainObjectHandle::new(index, 1),
+            history_key,
+            motion_source: MotionSource::Rigid,
+        };
+        FabricDomainFrame::from_inputs(
+            frame,
+            &[],
+            &[VolumeDomainInput {
+                identity: identity(2, 2),
+                layer,
+                plan: &plan,
+            }],
+            &[DecalDomainInput {
+                identity: identity(3, 3),
+                projector: &projector,
+                material: &prism_render_architecture::render_fabric::DecalMaterial::default(),
+                receiver: &prism_render_architecture::render_fabric::DecalReceiver::default(),
+            }],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -396,15 +790,174 @@ mod tests {
     }
 
     #[test]
-    fn rebuilding_items_reuses_the_frame_allocation() {
+    fn production_rebuilds_reuse_the_shared_allocation_across_empty_frames() {
         let (scene, geometry, extracted) = committed_scene();
-        let mut items = Vec::with_capacity(4);
-        let capacity = items.capacity();
+        let mut world = World::new();
+        world.insert_resource(scene);
+        world.insert_resource(geometry);
+        world.init_resource::<RenderFabricFrameClock>();
+        world.init_resource::<RenderFabricFrame>();
+        world.init_resource::<FabricDomainContributions>();
+        world.init_resource::<FabricDomainAggregationStatus>();
+        let entity = world.spawn(extracted.clone()).id();
 
-        rebuild_render_fabric_items([&extracted], &scene, &geometry, &mut items).unwrap();
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 1);
+        let allocation = frame.items().as_ptr();
+        let expected = frame.items()[0];
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 2);
+        assert_eq!(frame.items(), &[expected]);
+        assert_eq!(frame.items().as_ptr(), allocation);
 
-        assert_eq!(items.len(), 1);
-        assert_eq!(items.capacity(), capacity);
+        world.entity_mut(entity).remove::<ExtractedSceneInstance>();
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 3);
+        assert!(frame.is_empty());
+        assert_eq!(frame.items().as_ptr(), allocation);
+
+        world.entity_mut(entity).insert(extracted);
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 4);
+        assert_eq!(frame.items(), &[expected]);
+        assert_eq!(frame.items().as_ptr(), allocation);
+    }
+
+    #[test]
+    fn failed_rebuilds_discard_old_and_partial_items_without_losing_capacity() {
+        let (scene, geometry, extracted) = committed_scene();
+        let mut frame =
+            RenderFabricFrame::from_instances(1, [&extracted], &scene, &geometry).unwrap();
+        let expected = frame.items()[0];
+        let other_history = FrameRenderItem {
+            history_key: expected.history_key.wrapping_add(1),
+            ..expected
+        };
+        frame
+            .rebuild(1, [&extracted], &scene, &geometry, &[other_history])
+            .unwrap();
+        let allocation = frame.items().as_ptr();
+        let mut uncommitted = extracted.clone();
+        uncommitted.handle = None;
+        assert_eq!(
+            frame.rebuild(2, [&extracted, &uncommitted], &scene, &geometry, &[]),
+            Err(RenderFabricFrameError::UncommittedInstance)
+        );
+        assert_eq!(frame.frame(), 2);
+        assert!(frame.is_empty());
+        assert_eq!(frame.items().as_ptr(), allocation);
+        assert_eq!(
+            frame.rebuild(3, [&extracted, &extracted], &scene, &geometry, &[]),
+            Err(RenderFabricFrameError::DuplicateItem {
+                object: expected.object_id,
+                domain: expected.domain,
+                history_key: expected.history_key,
+                role: expected.payload_role(),
+            })
+        );
+        assert_eq!(frame.frame(), 3);
+        assert!(frame.is_empty());
+        assert_eq!(frame.items().as_ptr(), allocation);
+
+        frame
+            .rebuild(4, [&extracted], &scene, &geometry, &[])
+            .unwrap();
+        assert_eq!(frame.items(), &[expected]);
+        assert_eq!(frame.items().as_ptr(), allocation);
+    }
+
+    #[test]
+    fn shared_validation_preserves_nonfinite_bounds_errors_for_both_constructors() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            let (scene, geometry, extracted) = committed_scene_with_bounds(SceneBounds {
+                center: [value, 0.0, 0.0],
+                half_extents: [f32::MAX, 1.0, 1.0],
+                radius: 1.0,
+                _padding: 0.0,
+            });
+            let expected = RenderFabricFrameError::NonFiniteBounds {
+                handle: extracted.handle.unwrap(),
+            };
+            assert_eq!(
+                frame_render_item(&extracted, &scene, &geometry),
+                Err(expected)
+            );
+            assert_eq!(
+                RenderFabricFrame::from_instances(1, [&extracted], &scene, &geometry),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_validation_rejects_inverted_surface_bounds() {
+        let (scene, geometry, extracted) = committed_scene_with_bounds(SceneBounds {
+            center: [0.0; 3],
+            half_extents: [-1.0, 1.0, 1.0],
+            radius: 1.0,
+            _padding: 0.0,
+        });
+        assert_eq!(
+            frame_render_item(&extracted, &scene, &geometry),
+            Err(RenderFabricFrameError::InvalidFrame(
+                SharedRenderFabricFrameError::InvertedBounds {
+                    object: RenderObjectId::Surface(extracted.handle.unwrap()),
+                    role: SURFACE_BOUNDS_PAYLOAD_ROLE,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn scene_geometry_and_material_generations_are_not_erased_by_shared_storage() {
+        let (scene, geometry, extracted) = committed_scene();
+        let handle = extracted.handle.unwrap();
+        let mut stale = extracted.clone();
+        let stale_handle = SceneHandle::new(handle.index, handle.generation + 1);
+        stale.handle = Some(stale_handle);
+        assert_eq!(
+            frame_render_item(&stale, &scene, &geometry),
+            Err(RenderFabricFrameError::StaleSceneHandle {
+                handle: stale_handle
+            })
+        );
+
+        let mut stale = extracted.clone();
+        let resident = extracted.geometry.unwrap();
+        let stale_geometry = GeometryHandle::new(resident.index, resident.generation + 1);
+        stale.geometry = Some(stale_geometry);
+        assert_eq!(
+            frame_render_item(&stale, &scene, &geometry),
+            Err(RenderFabricFrameError::GeometryHandleMismatch {
+                handle,
+                extracted: stale_geometry,
+                scene: resident,
+            })
+        );
+
+        let mut stale = extracted.clone();
+        let resident = extracted.material;
+        stale.material = SceneMaterialHandle::new(resident.index, resident.generation + 1);
+        assert_eq!(
+            frame_render_item(&stale, &scene, &geometry),
+            Err(RenderFabricFrameError::MaterialHandleMismatch {
+                handle,
+                extracted: stale.material,
+                scene: resident,
+            })
+        );
     }
 
     #[test]
@@ -465,5 +1018,393 @@ mod tests {
             error,
             RenderFabricFrameError::DuplicateItem { .. }
         ));
+    }
+
+    #[test]
+    fn shared_frame_merges_real_particle_items_without_scene_identity_fabrication() {
+        let (scene, geometry, extracted) = committed_scene();
+        let particles = ParticleFabricFrame::from_batch(&crate::particle::ParticleExtractBatch {
+            frame: 12,
+            instances: vec![crate::particle::ParticleInstanceSnapshot {
+                instance: (2_u64 << 32) | 7,
+                system_asset: 9,
+                fixed_tick: 10,
+                elapsed_seconds: 0.5,
+                playback_rate: 1.0,
+                seed: 11,
+                translation: [1.0, 2.0, 3.0],
+            }],
+        })
+        .unwrap();
+
+        let frame = build_render_fabric_frame_with_particles(
+            12,
+            [&extracted],
+            &scene,
+            &geometry,
+            &particles,
+        )
+        .unwrap();
+        assert_eq!(frame.len(), 2);
+        assert_eq!(frame.frame(), 12);
+        assert!(frame
+            .items()
+            .iter()
+            .any(|item| matches!(item.object_id, RenderObjectId::Surface(_))));
+        assert!(frame
+            .items()
+            .iter()
+            .any(|item| matches!(item.object_id, RenderObjectId::Particle(_))));
+        assert!(frame
+            .items()
+            .iter()
+            .filter(|item| item.domain == RenderDomain::Particle)
+            .all(|item| item.object_id.scene_handle().is_none()));
+    }
+
+    #[test]
+    fn shared_frame_merges_surface_with_real_non_surface_domain_extraction() {
+        let (scene, geometry, extracted) = committed_scene();
+        let domains = all_domain_frame(21);
+
+        let frame = RenderFabricFrame::from_instances_with_domain_frame(
+            21,
+            [&extracted],
+            &scene,
+            &geometry,
+            &domains,
+        )
+        .unwrap();
+
+        assert_eq!(frame.len(), 20);
+        assert!(frame
+            .items()
+            .iter()
+            .any(|item| item.domain == RenderDomain::Surface));
+        for domain in [
+            RenderDomain::Hair,
+            RenderDomain::Volume,
+            RenderDomain::Decal,
+        ] {
+            assert!(frame.items().iter().any(|item| item.domain == domain));
+        }
+    }
+
+    #[test]
+    fn domain_contributions_merge_same_frame_and_are_consumed_once() {
+        let complete = all_domain_frame(7);
+        let mut contributions = FabricDomainContributions::default();
+        contributions.publish(hair_domain_frame(7)).unwrap();
+        contributions.publish(volume_decal_domain_frame(7)).unwrap();
+
+        let items = contributions.drain_for_frame(7).unwrap();
+        assert_eq!(items, complete.items());
+        assert!(contributions.drain_for_frame(8).unwrap().is_empty());
+    }
+
+    #[test]
+    fn domain_contributions_reject_mixed_frames_and_recover_after_drain() {
+        let mut contributions = FabricDomainContributions::default();
+        contributions.publish(FabricDomainFrame::empty(10)).unwrap();
+        let expected = FabricDomainAggregationError::MixedSourceFrames {
+            retained: 10,
+            incoming: 11,
+        };
+        assert_eq!(
+            contributions.publish(FabricDomainFrame::empty(11)),
+            Err(expected)
+        );
+        assert_eq!(contributions.drain_for_frame(11), Err(expected));
+
+        contributions.publish(FabricDomainFrame::empty(12)).unwrap();
+        assert!(contributions.drain_for_frame(12).unwrap().is_empty());
+    }
+
+    #[test]
+    fn domain_contributions_reject_duplicate_cross_producer_items() {
+        let mut contributions = FabricDomainContributions::default();
+        contributions.publish(hair_domain_frame(7)).unwrap();
+        let expected = FabricDomainAggregationError::InvalidContribution(
+            SharedRenderFabricFrameError::DuplicateItem {
+                object: hair_domain_frame(7).items()[0].object_id,
+                domain: RenderDomain::Hair,
+                history_key: hair_domain_frame(7).items()[0].history_key,
+                role: hair_domain_frame(7).items()[0].payload_role(),
+            },
+        );
+        assert_eq!(contributions.publish(hair_domain_frame(7)), Err(expected));
+        assert_eq!(contributions.drain_for_frame(7), Err(expected));
+
+        contributions.publish(hair_domain_frame(8)).unwrap();
+        assert!(!contributions.drain_for_frame(8).unwrap().is_empty());
+    }
+
+    #[test]
+    fn production_aggregation_consumes_domains_and_never_replays_removed_producers() {
+        let (scene, geometry, extracted) = committed_scene();
+        let mut world = World::new();
+        world.insert_resource(scene);
+        world.insert_resource(geometry);
+        world.init_resource::<RenderFabricFrameClock>();
+        world.init_resource::<RenderFabricFrame>();
+        world.init_resource::<FabricDomainContributions>();
+        world.init_resource::<FabricDomainAggregationStatus>();
+        world.spawn(extracted);
+        world
+            .resource_mut::<FabricDomainContributions>()
+            .publish(all_domain_frame(1))
+            .unwrap();
+
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 1);
+        assert_eq!(frame.len(), 20);
+        let status = world.resource::<FabricDomainAggregationStatus>();
+        assert_eq!(status.frame(), 1);
+        assert_eq!(status.next_frame(), Some(2));
+        assert_eq!(status.accepted_items(), 19);
+        assert_eq!(status.rejection(), None);
+
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 2);
+        assert_eq!(frame.len(), 1);
+        assert_eq!(frame.items()[0].domain, RenderDomain::Surface);
+        let status = world.resource::<FabricDomainAggregationStatus>();
+        assert_eq!(status.accepted_items(), 0);
+        assert_eq!(status.rejection(), None);
+
+        world
+            .resource_mut::<FabricDomainContributions>()
+            .publish(all_domain_frame(2))
+            .unwrap();
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 3);
+        assert_eq!(frame.len(), 1);
+        assert_eq!(frame.items()[0].domain, RenderDomain::Surface);
+        assert_eq!(
+            world
+                .resource::<FabricDomainAggregationStatus>()
+                .rejection(),
+            Some(FabricDomainAggregationError::PendingFrameMismatch {
+                requested: 3,
+                actual: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn production_aggregation_clock_exhaustion_clears_publication_and_pending_state() {
+        let (scene, geometry, extracted) = committed_scene();
+        let initial =
+            RenderFabricFrame::from_instances(u64::MAX - 1, [&extracted], &scene, &geometry)
+                .unwrap();
+        let mut world = World::new();
+        world.insert_resource(scene);
+        world.insert_resource(geometry);
+        world.insert_resource(RenderFabricFrameClock(u64::MAX - 1));
+        world.insert_resource(initial);
+        world.init_resource::<FabricDomainContributions>();
+        world.init_resource::<FabricDomainAggregationStatus>();
+        world.spawn(extracted);
+        world
+            .resource_mut::<FabricDomainContributions>()
+            .publish(all_domain_frame(u64::MAX))
+            .unwrap();
+
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        assert_eq!(world.resource::<RenderFabricFrame>().len(), 20);
+        let allocation = world.resource::<RenderFabricFrame>().items().as_ptr();
+
+        for conflicting_frames in [false, true] {
+            let mut contributions = world.resource_mut::<FabricDomainContributions>();
+            contributions.publish(all_domain_frame(u64::MAX)).unwrap();
+            if conflicting_frames {
+                assert!(contributions.publish(hair_domain_frame(0)).is_err());
+            }
+            world
+                .run_system_once(build_render_fabric_frame_system)
+                .unwrap();
+            let frame = world.resource::<RenderFabricFrame>();
+            assert_eq!(frame.frame(), u64::MAX);
+            assert!(frame.is_empty());
+            assert_eq!(frame.items().as_ptr(), allocation);
+            assert_eq!(world.resource::<RenderFabricFrameClock>().0, u64::MAX);
+            let status = world.resource::<FabricDomainAggregationStatus>();
+            assert_eq!(status.frame(), u64::MAX);
+            assert_eq!(status.next_frame(), None);
+            assert_eq!(status.accepted_items(), 0);
+            assert_eq!(
+                status.rejection(),
+                Some(FabricDomainAggregationError::FrameClockExhausted)
+            );
+            assert_eq!(
+                *world.resource::<FabricDomainContributions>(),
+                FabricDomainContributions::default()
+            );
+        }
+    }
+
+    #[test]
+    fn production_aggregation_invalid_surface_clears_domains_and_recovers_without_replay() {
+        let (scene, geometry, extracted) = committed_scene();
+        let initial =
+            RenderFabricFrame::from_instances(0, [&extracted], &scene, &geometry).unwrap();
+        let mut world = World::new();
+        world.insert_resource(scene);
+        world.insert_resource(geometry);
+        world.insert_resource(initial);
+        world.init_resource::<RenderFabricFrameClock>();
+        world.init_resource::<FabricDomainContributions>();
+        world.init_resource::<FabricDomainAggregationStatus>();
+        world.spawn(extracted.clone());
+        let mut invalid = extracted.clone();
+        invalid.handle = None;
+        let invalid_entity = world.spawn(invalid).id();
+        world
+            .resource_mut::<FabricDomainContributions>()
+            .publish(all_domain_frame(1))
+            .unwrap();
+
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 1);
+        assert!(frame.is_empty());
+        let status = world.resource::<FabricDomainAggregationStatus>();
+        assert_eq!(status.accepted_items(), 0);
+        assert_eq!(status.next_frame(), Some(2));
+        assert_eq!(
+            status.rejection(),
+            Some(FabricDomainAggregationError::SharedFrame(
+                RenderFabricFrameError::UncommittedInstance
+            ))
+        );
+        assert_eq!(
+            *world.resource::<FabricDomainContributions>(),
+            FabricDomainContributions::default()
+        );
+
+        world.despawn(invalid_entity);
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 2);
+        assert_eq!(frame.len(), 1);
+        assert_eq!(frame.items()[0].domain, RenderDomain::Surface);
+        assert_eq!(
+            world
+                .resource::<FabricDomainAggregationStatus>()
+                .rejection(),
+            None
+        );
+    }
+
+    #[test]
+    fn production_aggregation_shared_validation_failure_clears_the_entire_frame() {
+        let (scene, geometry, extracted) = committed_scene();
+        let initial =
+            RenderFabricFrame::from_instances(0, [&extracted], &scene, &geometry).unwrap();
+        let expected = initial.items()[0];
+        let mut world = World::new();
+        world.insert_resource(scene);
+        world.insert_resource(geometry);
+        world.insert_resource(initial);
+        world.init_resource::<RenderFabricFrameClock>();
+        world.init_resource::<FabricDomainContributions>();
+        world.init_resource::<FabricDomainAggregationStatus>();
+        world.spawn(extracted.clone());
+        let duplicate = world.spawn(extracted).id();
+        world
+            .resource_mut::<FabricDomainContributions>()
+            .publish(all_domain_frame(1))
+            .unwrap();
+
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 1);
+        assert!(frame.is_empty());
+        let status = world.resource::<FabricDomainAggregationStatus>();
+        assert_eq!(status.accepted_items(), 0);
+        assert_eq!(
+            status.rejection(),
+            Some(FabricDomainAggregationError::SharedFrame(
+                RenderFabricFrameError::DuplicateItem {
+                    object: expected.object_id,
+                    domain: expected.domain,
+                    history_key: expected.history_key,
+                    role: expected.payload_role(),
+                }
+            ))
+        );
+
+        world.despawn(duplicate);
+        world
+            .run_system_once(build_render_fabric_frame_system)
+            .unwrap();
+        let frame = world.resource::<RenderFabricFrame>();
+        assert_eq!(frame.frame(), 2);
+        assert_eq!(frame.items(), &[expected]);
+        assert_eq!(
+            world
+                .resource::<FabricDomainAggregationStatus>()
+                .rejection(),
+            None
+        );
+    }
+
+    #[test]
+    fn shared_frame_rejects_domain_source_frame_mismatch() {
+        let (scene, geometry, mut extracted) = committed_scene();
+        // Clock mismatch must win even if scene extraction would fail.
+        extracted.handle = None;
+        let domains = FabricDomainFrame::empty(20);
+        assert!(matches!(
+            RenderFabricFrame::from_instances_with_domain_frame(
+                21,
+                [&extracted],
+                &scene,
+                &geometry,
+                &domains,
+            ),
+            Err(RenderFabricFrameError::SourceFrameMismatch {
+                source_name: "Hair/Volume/Decal",
+                requested: 21,
+                actual: 20,
+            })
+        ));
+    }
+
+    #[test]
+    fn shared_frame_rejects_particle_source_frame_mismatch_before_scene_lowering() {
+        let (scene, geometry, mut extracted) = committed_scene();
+        extracted.handle = None;
+        assert_eq!(
+            build_render_fabric_frame_with_particles(
+                21,
+                [&extracted],
+                &scene,
+                &geometry,
+                &ParticleFabricFrame::empty(20),
+            ),
+            Err(RenderFabricFrameError::SourceFrameMismatch {
+                source_name: "Particle",
+                requested: 21,
+                actual: 20,
+            })
+        );
     }
 }

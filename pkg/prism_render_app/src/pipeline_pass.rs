@@ -1,7 +1,10 @@
 //! Driver-local pass sets shared by direct work and draw-bin resolution.
 
 use crate::{DrawFunctionId, MeshPipelineKey, RenderPhase};
-use prism_render_architecture::shader_package::{ExecutionFamily, ModuleId, PermutationIndex};
+use prism_render_architecture::render_fabric::{FeatureId, VariantId};
+use prism_render_architecture::shader_package::{
+    ArtifactDigest, ExecutionFamily, ModuleId, PermutationIndex, ShaderPackageId,
+};
 use prism_render_driver::{PrimitiveTopology, TextureFormat};
 
 /// Sorting category, deliberately unrelated to a u32 pass-set table index.
@@ -47,6 +50,19 @@ pub enum PassRole {
     Composition,
 }
 
+/// Immutable package identity originating from a frozen Render Fabric shader
+/// selection. It is intentionally compact and `Copy` so it can travel with a
+/// pass descriptor without changing queue ownership or allocation behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShaderPackageIdentity {
+    pub feature_id: FeatureId,
+    pub variant_id: VariantId,
+    pub package_id: ShaderPackageId,
+    pub binding_digest: ArtifactDigest,
+    pub selection_digest: ArtifactDigest,
+    pub checked_permutation_index: PermutationIndex,
+}
+
 /// A single pass/module query. Providers own the descriptor's actual GPU
 /// state; the specializer derives and validates full PipelineState from it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +78,8 @@ pub struct PassDescriptor {
     /// target. It cannot accidentally become another ordinary surface draw.
     pub draw: Option<DrawFunctionId>,
     pub sort_class: PassDescriptorClass,
+    /// Immutable package provenance, present for frozen-selection mappings.
+    pub shader_package: Option<ShaderPackageIdentity>,
 }
 
 impl PassDescriptor {
@@ -171,6 +189,7 @@ mod tests {
             render_phase: RenderPhase::Opaque,
             draw,
             sort_class: PassDescriptorClass::SURFACE,
+            shader_package: None,
         }
     }
 

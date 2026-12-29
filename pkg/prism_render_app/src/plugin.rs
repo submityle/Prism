@@ -18,7 +18,9 @@ use crate::material::virtual_texture::{
     NativeMaterialVt, NativeVtScheduler, NativeVtSources, NativeVtUploadDriver,
 };
 use crate::material::{
-    sync_material_buffers, MaterialParameterBuffers, MaterialUploadStats, RenderMaterials,
+    prepare_native_texture_bindings, reconcile_native_materials, sync_material_buffers,
+    MaterialParameterBuffers,
+    MaterialUploadStats, NativeMaterialTextureBindings, RenderMaterials,
 };
 use crate::mesh_pipeline::MeshPipelineSpecializer;
 use crate::mesh_pipelines::MeshPipelines;
@@ -407,10 +409,11 @@ where
         .unwrap_or_else(|error| {
             panic!("PrismRenderPlugin: render backend bring-up failed: {error}")
         });
-        let lighting_gpu =
-            crate::lighting_gpu::LightingGpuState::new(&mut runtime).unwrap_or_else(|error| {
-                panic!("PrismRenderPlugin: lighting GPU setup failed: {error}")
-            });
+        let lighting_gpu = crate::lighting_gpu::LightingGpuState::new_with_quality(
+            &mut runtime,
+            config.shading_quality,
+        )
+        .unwrap_or_else(|error| panic!("PrismRenderPlugin: lighting GPU setup failed: {error}"));
 
         // Device-loss bridge (design §12/§24.3): one queue, cloned into both the
         // render world (which owns the GPU runtime) and the main world (which
@@ -432,10 +435,14 @@ where
             config.material_texture_rows,
             prism_render_driver::BufferUsages::NONE,
         );
-        let native_vt = NativeMaterialVt::new(&runtime, config.material_virtual_texture)
+        let mut native_vt = NativeMaterialVt::new(&runtime, config.material_virtual_texture)
             .unwrap_or_else(|error| {
                 panic!("PrismRenderPlugin: native material VT setup failed: {error}")
             });
+        // Surface encoding always has a fixed VT bind group. Publish the
+        // zeroed disabled slice at cold start so untextured materials can be
+        // queued before the first authored residency upload completes.
+        native_vt.activate_empty();
         // Cold material permutations compile on a worker that owns a shareable
         // device handle; the specializer's cache serves the full-lobe fallback
         // until the exact PSO arrives.
@@ -446,6 +453,9 @@ where
             .insert_resource(RenderRuntimeResource::new(runtime));
         render.world.insert_resource(config);
         render.world.insert_resource(target);
+        render
+            .world
+            .init_resource::<crate::target::TextureTargetRegistry<I::Device>>();
         // Both output paths consume the configuration copied from RenderAppConfig.
         render.world.insert_resource(
             crate::display_transform_gpu::OffscreenDisplayTransform::new(config.display_transform),
@@ -454,7 +464,12 @@ where
             .world
             .insert_resource(crate::display_transform_gpu::OffscreenFrameOutput::default());
         render.world.insert_resource(RenderRecord::default());
-        render.world.init_resource::<crate::taa_history::TaaHistoryCache>();
+        render
+            .world
+            .insert_resource(crate::NativeFrameExecution::default());
+        render
+            .world
+            .init_resource::<crate::taa_history::TaaHistoryCache>();
         render.world.insert_resource(RenderFrameStats::default());
         render
             .world
@@ -503,20 +518,27 @@ where
         render
             .world
             .insert_resource(crate::NativeSceneGpuState::new());
-        render
-            .world
-            .insert_resource(crate::ExtractedNativeScene::default());
+        render.world.insert_resource(crate::ExtractedNativeScene {
+            full_snapshot: true,
+            ..Default::default()
+        });
         render
             .world
             .insert_resource(crate::NativeGeometryGpuState::new());
         render
             .world
-            .insert_resource(crate::ExtractedNativeGeometry::default());
+            .insert_resource(crate::ExtractedNativeGeometry {
+                full_snapshot: true,
+                ..Default::default()
+            });
         // The material ABI: the render world's registry plus the header/parameter
         // buffers built from it (sized for the scene's material budget).
+        render.world.insert_resource(RenderMaterials::new_with_builtin_execution(
+            config.material_capacity,
+        ));
         render
             .world
-            .insert_resource(RenderMaterials::new(config.material_capacity));
+            .insert_resource(NativeMaterialTextureBindings::default());
         render.world.insert_resource(material_buffers);
         render
             .world
@@ -631,6 +653,7 @@ where
                 (
                     crate::material::virtual_texture::feedback::poll_feedback::<I>,
                     prepare_native_vt::<I>,
+                    reconcile_native_materials::<I>,
                     sync_material_buffers::<I>,
                 )
                     .chain()
@@ -638,6 +661,9 @@ where
             );
             schedule.add_systems(
                 crate::prepare_native_scene_gpu::<I>.in_set(RenderSystems::PrepareResources),
+            );
+            schedule.add_systems(
+                prepare_native_texture_bindings::<I>.in_set(RenderSystems::PrepareResources),
             );
             schedule.add_systems(
                 crate::prepare_native_geometry_gpu::<I>.in_set(RenderSystems::PrepareResources),
@@ -806,6 +832,26 @@ where
         if !idle || recovering || device_lost {
             if let Some(owner) = render.world.get_resource::<NativeMaterialVt<I::Device>>() {
                 owner.abandon_device();
+            }
+        }
+        if idle && !recovering && !device_lost {
+            let current_device =
+                render
+                    .world
+                    .get_resource::<RenderRuntimeResource<I>>()
+                    .map(|runtime| {
+                        (
+                            runtime.runtime().device_handle(),
+                            runtime.runtime().device_generation(),
+                        )
+                    });
+            if let Some(mut registry) = render
+                .world
+                .remove_resource::<crate::target::TextureTargetRegistry<I::Device>>()
+            {
+                if let Some((device, generation)) = current_device {
+                    registry.shutdown_after_idle(device, generation);
+                }
             }
         }
         // Healthy shutdown must drain uploads before dropping their owner.
@@ -1061,12 +1107,21 @@ mod tests {
                 Some(ColorTargetState::opaque(
                     crate::target::POSITION_X_GBUFFER_FORMAT
                 )),
+                Some(ColorTargetState::opaque(
+                    crate::target::POSITION_Y_GBUFFER_FORMAT
+                )),
+                Some(ColorTargetState::opaque(
+                    crate::target::POSITION_Z_GBUFFER_FORMAT
+                )),
                 Some(ColorTargetState::opaque(crate::target::GBUFFER_FORMAT)),
                 Some(ColorTargetState::opaque(
                     crate::target::ALBEDO_GBUFFER_FORMAT
                 )),
                 Some(ColorTargetState::opaque(
                     crate::target::SURFACE_ID_GBUFFER_FORMAT
+                )),
+                Some(ColorTargetState::opaque(
+                    crate::target::SURFACE_DATA_GBUFFER_FORMAT
                 )),
             ]
         );

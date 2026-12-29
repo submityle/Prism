@@ -41,7 +41,7 @@
 //!   `log2(k)`, so the mip chain is walked continuously with distance instead of
 //!   snapping (the §7.3 "档位过渡" requirement).
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// A screen-space triangle (or parallelogram) at or below this area is treated
 /// as degenerate, in pixels².

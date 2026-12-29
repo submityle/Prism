@@ -37,7 +37,7 @@
 //! # Conventions
 //! * `no_std`: this file allocates nothing and imports no containers; every
 //!   routine works on scalars.  Transcendental functions are not needed, so
-//!   [`bevy_math::ops`] is not imported; only the inherent `f32::sqrt`,
+//!   [`prism_math::ops`] is not imported; only the inherent `f32::sqrt`,
 //!   `max`/`min`/`clamp` appear.
 //! * Perceptual `roughness ∈ [0, 1]` maps to the GGX width `alpha = roughness²`
 //!   via [`roughness_to_alpha`]; this module never re-implements that mapping.

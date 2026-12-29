@@ -25,7 +25,7 @@
 //! # Conventions
 //! * Angles inside the profile are in **degrees** to match LM-63; only the
 //!   coordinate mapping and flux integral touch radians, via
-//!   [`bevy_math::ops`].
+//!   [`prism_math::ops`].
 //! * The luminaire frame is right-handed with `forward` as the polar axis
 //!   (`theta = 0`) and `up` seeding the azimuth origin (see
 //!   [`normalize::luminaire_basis`]).
@@ -43,7 +43,7 @@ pub mod grid;
 pub mod normalize;
 pub mod symmetry;
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 pub use grid::PhotometricGrid;
 pub use normalize::{
@@ -257,7 +257,7 @@ pub fn intensity_for_direction_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     fn approx(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() <= eps

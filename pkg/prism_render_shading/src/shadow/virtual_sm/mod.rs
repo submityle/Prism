@@ -40,7 +40,7 @@ pub mod slot;
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 pub use allocator::{Allocation, AllocatorStats, PhysicalPageAllocator};
 pub use clipmap::{ClipmapConfig, ClipmapLevel};
@@ -547,7 +547,7 @@ mod tests {
             assert!(window.local_page(cam_page).is_some());
             // Origin snaps to a whole page boundary (no sub-page shimmer).
             let ratio = window.snapped_origin.x / window.page_world_size;
-            assert!((ratio - bevy_math::ops::round(ratio)).abs() < 1.0e-4);
+            assert!((ratio - prism_math::ops::round(ratio)).abs() < 1.0e-4);
         }
     }
 

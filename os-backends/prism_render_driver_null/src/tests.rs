@@ -11,9 +11,10 @@ use alloc::sync::Arc;
 use prism_render_driver as rhi;
 use rhi::{
     Adapter, Backend, BufferDescriptor, BufferUsages, DeviceDescriptor, DeviceType, Extent3d,
-    ImageDataLayout, Instance, PresentMode, RenderDevice, RenderQueue, RequestAdapterOptions,
+    ImageDataLayout, Instance, PipelineBinaryCacheBlob, PipelineBinaryCacheError,
+    PipelineBinaryCacheIdentity, PresentMode, RenderDevice, RenderQueue, RequestAdapterOptions,
     Surface, SurfaceConfig, SurfaceError, TextureDescriptor, TextureFormat, TextureUsages,
-    TextureWrite, PipelineBinaryCacheBlob, PipelineBinaryCacheError, PipelineBinaryCacheIdentity,
+    TextureWrite,
 };
 
 use crate::{NullDevice, NullInstance, NullQueue};

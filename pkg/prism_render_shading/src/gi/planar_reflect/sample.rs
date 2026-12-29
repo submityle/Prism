@@ -18,7 +18,7 @@
 //!   [`ReflectionSample`] (UV, LOD, weight) for a reflected point.
 //!
 //! # Conventions
-//! * `no_std`: math via `bevy_math`; transcendental-free (uses `sqrt`, `clamp`,
+//! * `no_std`: math via `prism_math`; transcendental-free (uses `sqrt`, `clamp`,
 //!   and polynomial `smoothstep` only).  No `alloc` is required.
 //! * UV lives in `[0, 1]^2` with the origin at the **top-left** of the frame:
 //!   `u = ndc.x * 0.5 + 0.5` and `v = 0.5 - ndc.y * 0.5` (NDC `+Y` is up, UV `+V`
@@ -32,7 +32,7 @@
 //! * Every function is deterministic and pure, clamps its inputs, and never
 //!   returns `NaN`/`inf`.
 
-use bevy_math::{Mat4, Vec2, Vec3};
+use prism_math::{Mat4, Vec2, Vec3};
 
 /// Smallest clip-space `w` whose reciprocal is trusted; a point with `w` at or
 /// below this is treated as behind the eye (off-screen).
@@ -253,10 +253,10 @@ mod tests {
         let f = 1.0 / (fov_y * 0.5).tan();
         let r = far / (near - far);
         Mat4::from_cols(
-            bevy_math::Vec4::new(f / aspect, 0.0, 0.0, 0.0),
-            bevy_math::Vec4::new(0.0, f, 0.0, 0.0),
-            bevy_math::Vec4::new(0.0, 0.0, r, -1.0),
-            bevy_math::Vec4::new(0.0, 0.0, near * far / (near - far), 0.0),
+            prism_math::Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+            prism_math::Vec4::new(0.0, f, 0.0, 0.0),
+            prism_math::Vec4::new(0.0, 0.0, r, -1.0),
+            prism_math::Vec4::new(0.0, 0.0, near * far / (near - far), 0.0),
         )
     }
 

@@ -18,7 +18,7 @@
 //!
 //! Mirrored bit-for-bit by the `shading_resolve.wesl` motion export.
 
-use bevy_math::{Mat4, Vec2, Vec3, Vec4};
+use prism_math::{Mat4, Vec2, Vec3, Vec4};
 
 /// A world point projected to framebuffer UV space (top-left origin, reverse-Z).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,7 +87,7 @@ mod tests {
     fn clip_from_world(eye_z: f32) -> Mat4 {
         let near = 0.1_f32;
         let far = 100.0_f32;
-        let f = 1.0 / bevy_math::ops::tan(0.5_f32);
+        let f = 1.0 / prism_math::ops::tan(0.5_f32);
         let proj = Mat4::from_cols(
             Vec4::new(f, 0.0, 0.0, 0.0),
             Vec4::new(0.0, f, 0.0, 0.0),

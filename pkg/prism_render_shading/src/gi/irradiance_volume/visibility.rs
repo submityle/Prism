@@ -37,7 +37,7 @@
 //!   only allocation is the moment buffer owned by [`DdgiDepthOct`].
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 use crate::gi::world_space::octahedral::{dir_to_oct, oct_to_dir};
 use crate::gi::world_space::visibility::chebyshev_weight;
@@ -310,7 +310,7 @@ fn clamp_padded(value: f32, last: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     #[test]
     fn sharpened_kernel_focuses_on_axis() {

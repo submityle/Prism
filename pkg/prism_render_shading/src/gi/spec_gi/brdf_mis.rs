@@ -33,7 +33,7 @@
 //!   Carlo Rendering* — the balance and power heuristics.
 
 use crate::gi::screen_probe::restir::luminance;
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use super::ggx_lobe::vndf_pdf_reflect;
 use super::glossy_reservoir::{glossy_lobe_throughput_dir, GlossyShadingPoint};

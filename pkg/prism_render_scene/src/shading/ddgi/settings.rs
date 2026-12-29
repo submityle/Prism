@@ -150,7 +150,11 @@ impl PrismDdgiSettings {
         spacing: Vec3,
         counts: IVec3,
     ) -> (ProbeGrid, GpuDdgiVolume) {
-        let grid = ProbeGrid::new(origin, spacing, counts);
+        let grid = ProbeGrid::new(
+            prism_math::Vec3::from_array(origin.to_array()),
+            prism_math::Vec3::from_array(spacing.to_array()),
+            prism_math::IVec3::from_array(counts.to_array()),
+        );
         let gpu = GpuDdgiVolume::new(
             grid.origin.to_array(),
             grid.spacing.to_array(),
@@ -240,7 +244,7 @@ mod tests {
         let settings = PrismDdgiSettings::default();
         let (grid, gpu) = settings.configured_volume();
         // The default 16 x 8 x 16 room-scale lattice at the world origin.
-        assert_eq!(grid.counts, IVec3::new(16, 8, 16));
+        assert_eq!(grid.counts, prism_math::IVec3::new(16, 8, 16));
         assert_eq!(gpu.counts, [16, 8, 16]);
         assert_eq!(gpu.origin, [0.0, 0.0, 0.0]);
         assert_eq!(gpu.spacing, [1.0, 1.0, 1.0]);

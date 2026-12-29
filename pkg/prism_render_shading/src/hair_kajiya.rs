@@ -22,7 +22,7 @@
 //! The result is deterministic, array-in / array-out and is the numerical twin
 //! of `hair_kajiya.wesl` (`hair_kajiya_direct`). Emissive is folded in once.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::vecmath::{add, dot, mix3, mul, mul_scalar, normalize_or};
 use crate::{DirectLightSample, ShadingFrame, SurfaceSample};

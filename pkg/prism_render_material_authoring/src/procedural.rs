@@ -127,6 +127,7 @@ pub fn lower_procedural_graph(
         nodes: context.nodes,
         output: Some(output),
         plan: None,
+        ..Default::default()
     })
 }
 

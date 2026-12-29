@@ -34,7 +34,7 @@
 //! * **Determinism / safety.** Pure functions, no RNG / I/O / GPU / `unsafe`;
 //!   every divisor is guarded and no output can be `NaN`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use super::cone::{trace_cone, ConeConfig};
 use super::voxel::VoxelGrid;
@@ -230,7 +230,7 @@ pub fn gather_specular(
 mod tests {
     use super::*;
     use crate::gi::vxgi::voxel::VoxelGrid;
-    use bevy_math::UVec3;
+    use prism_math::UVec3;
 
     /// A grid with a single bright, opaque voxel at `coord`.
     fn emitter_grid(res: u32, coord: UVec3, radiance: Vec3) -> VoxelGrid {

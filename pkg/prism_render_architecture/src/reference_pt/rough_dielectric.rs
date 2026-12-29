@@ -294,7 +294,15 @@ impl RoughDielectric {
         // Sample a microfacet normal faced into the hemisphere of `wo`.
         let nf = normal.faced_toward(wo);
         let wm = self.ggx.sample_half_vector(wo, nf, rng)?;
-        let f = fr_dielectric(wo.dot(wm), self.ior);
+        // A view below the macro normal sees the interface from the dense
+        // side, so the relative index and the Fresnel split are inverted (this
+        // is what makes total internal reflection reachable on the exit side).
+        let eta = if cos_o > 0.0 {
+            self.ior
+        } else {
+            1.0 / self.ior
+        };
+        let f = fr_dielectric(wo.dot(wm), eta);
         let pr = f;
         let pt = 1.0 - f;
         if pr + pt <= 0.0 {
@@ -330,7 +338,7 @@ impl RoughDielectric {
             })
         } else {
             // Transmitted lobe: refract `wo` through the microfacet normal.
-            let (wi, etap) = refract_through(wo, wm, self.ior)?;
+            let (wi, etap) = refract_through(wo, wm, eta)?;
             let cos_i = normal.dot(wi);
             // The transmitted direction must cross to the far side of the surface.
             if cos_i * cos_o >= 0.0 {

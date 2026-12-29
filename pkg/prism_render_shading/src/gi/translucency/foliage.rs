@@ -35,10 +35,10 @@
 //!   non-negative per channel (never `NaN`).
 //! * Spectral quantities are linear-RGB [`Vec3`]s matching the GPU twin.
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
-//!   and no `unsafe`.  Transcendental maths goes through [`bevy_math::ops`].
+//!   and no `unsafe`.  Transcendental maths goes through [`prism_math::ops`].
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// Reciprocal of `4π`, the isotropic phase-function value.
 const INV_4PI: f32 = 1.0 / (4.0 * PI);
@@ -334,7 +334,7 @@ mod tests {
         // Viewing from the same side as the light: V = +Z, dot(V,-L) = -1.
         let anti =
             foliage_transmission(Vec3::Z, light, normal, 0.1, 1.0, 1.0, sigma, lc, leaf, 0.5);
-        assert!(aligned.x > anti.x, "aligned={aligned} anti={anti}");
+        assert!(aligned.x > anti.x, "aligned={aligned:?} anti={anti:?}");
     }
 
     #[test]
@@ -351,7 +351,7 @@ mod tests {
             Vec3::ONE,
             0.5,
         );
-        assert!(out.max_element() < 1e-6, "out={out}");
+        assert!(out.max_element() < 1e-6, "out={out:?}");
     }
 
     #[test]
@@ -380,7 +380,7 @@ mod tests {
             Vec3::ONE,
             0.5,
         );
-        assert!(thin.x > thick.x, "thin={thin} thick={thick}");
+        assert!(thin.x > thick.x, "thin={thin:?} thick={thick:?}");
     }
 
     #[test]

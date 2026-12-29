@@ -16,7 +16,7 @@
 //!   tile size.  A probe's centre is the centre of its (clamped) rectangle, so
 //!   edge probes bias toward the covered pixels rather than off-screen area.
 
-use bevy_math::{UVec2, Vec2};
+use prism_math::{UVec2, Vec2};
 
 /// Integer pixel rectangle owned by a single probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

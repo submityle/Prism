@@ -158,6 +158,8 @@ mod tests {
             render_domain: prism_render_material::RenderDomain::Surface,
             render_class: MaterialRenderClass::Opaque,
             response_plan: prism_render_material::ShadingPlan::default(),
+            optical_program: None,
+            optical_parameters: None,
             features: Default::default(),
             closure_mask: 1,
             surface: Default::default(),

@@ -3,6 +3,8 @@
 use crate::gpu_scene::GeometryHandle;
 
 pub mod consumer;
+pub mod dynamic_surface;
+pub mod gpu;
 pub mod residency;
 pub mod table;
 
@@ -10,11 +12,22 @@ pub use consumer::{
     MeshConsumer, MeshConsumerBinding, MeshConsumerBindingError, MeshConsumerSelection,
     MeshDerivedArtifact, MeshRepresentation, MeshTemporal, MESH_CONSUMER_CONTRACT_VERSION,
 };
+pub use dynamic_surface::{
+    DynamicSurfaceMeshConsumer, DynamicSurfaceMeshError, DynamicSurfaceMeshView,
+    DYNAMIC_SURFACE_MESH_CONTRACT_VERSION,
+};
+pub use gpu::{
+    encode_geometry_record, geometry_lod_capacity, EncodedGeometryRecord, GeometryGpuEncodingError,
+    GeometryGpuUploadPlan, GeometryUploadPlanner, GpuGeometryHeader, GpuGeometryLod,
+};
 pub use residency::{LodResidencyPolicy, ResidencyPlan};
 pub use table::{check_abi, CullBatchEntry, GeometryAbiError, GeometryLookupError, GeometryTable};
 
 /// Version of the initial geometry table `ABI`.
 pub const GEOMETRY_ABI_VERSION: u32 = 1;
+
+/// Fixed number of GPU rows reserved for every geometry's LOD chain.
+pub const MAX_GEOMETRY_LODS: u32 = 16;
 
 /// Logical primitive encoding. Physical buffers remain backend-owned.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]

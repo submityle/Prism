@@ -32,7 +32,7 @@
 //!   there is no RNG/IO/GPU/unsafe.
 
 use alloc::vec::Vec;
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 /// Default motion-blur tile edge, in pixels.
 pub const DEFAULT_TILE_SIZE: u32 = 16;

@@ -34,8 +34,8 @@
 
 use crate::gi::capsule_shadow::capsule::{capsule_ambient_occlusion, capsule_soft_shadow, Capsule};
 use crate::gi::capsule_shadow::sphere::DiskLight;
-use bevy_math::{ops, Vec3};
 use core::f32::consts::FRAC_PI_2;
+use prism_math::{ops, Vec3};
 
 /// Distance below which a length is treated as zero (world units).
 const EPS: f32 = 1.0e-6;

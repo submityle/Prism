@@ -30,8 +30,8 @@
 //!   surface normal), clamped to `[0, 1]`.  `n_i`, `n_t` are the incident and
 //!   transmitted indices of refraction, clamped to the dielectric range
 //!   `[1, inf)`.
-//! * `no_std`: math via `bevy_math`; the exponential via `bevy_math::ops::exp`
-//!   and the logarithm via `bevy_math::ops::ln` (never `f32::exp`); square
+//! * `no_std`: math via `prism_math`; the exponential via `prism_math::ops::exp`
+//!   and the logarithm via `prism_math::ops::ln` (never `f32::exp`); square
 //!   roots via the `f32::sqrt` method.  Nothing is allocated.
 //! * Every transmittance is in `[0, 1]` per channel and decreases monotonically
 //!   with distance; every reflect/transmit pair is non-negative and sums to at
@@ -39,7 +39,7 @@
 //! * Every function is a deterministic, allocation-free pure function.
 
 use crate::gi::spec_gi::ggx_lobe::fresnel_schlick_scalar;
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Smallest index of refraction accepted; physical dielectrics have `n >= 1`.
 const MIN_IOR: f32 = 1.0;

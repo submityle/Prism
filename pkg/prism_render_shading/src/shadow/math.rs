@@ -7,7 +7,7 @@
 //! `mat4x4<f32>` memory layout and `glam::Mat4::to_cols_array`, so a matrix
 //! uploaded to the GPU and the one fed to this reference are byte-identical.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Column-major 4x4 matrix: element `(row, col)` lives at index `col * 4 + row`.
 pub type Mat4 = [f32; 16];

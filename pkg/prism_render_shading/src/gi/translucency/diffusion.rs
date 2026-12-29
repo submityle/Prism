@@ -37,10 +37,10 @@
 //!   value is always finite.
 //! * Spectral quantities are linear-RGB [`Vec3`]s matching the GPU twin.
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
-//!   and no `unsafe`.  Transcendental maths goes through [`bevy_math::ops`].
+//!   and no `unsafe`.  Transcendental maths goes through [`prism_math::ops`].
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// `1 / (8π)`, the leading constant of the normalized diffusion profile.
 const INV_8PI: f32 = 1.0 / (8.0 * PI);

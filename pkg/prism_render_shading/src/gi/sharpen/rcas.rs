@@ -37,7 +37,7 @@
 //! * The output is additionally clamped into the per-channel `[min, max]` of
 //!   the cross `{b, d, e, f, h}` as a hard overshoot guard.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Maximum magnitude of the (negative) sharpening lobe.
 ///

@@ -18,9 +18,9 @@
 //!
 //! with `lambda` blending between the purely logarithmic (`1.0`) and purely
 //! uniform (`0.0`) distributions.  The transcendental `powf` routes through
-//! `bevy_math::ops` so the CPU reference stays bit-identical to the GPU twin.
+//! `prism_math::ops` so the CPU reference stays bit-identical to the GPU twin.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Maximum number of directional cascades the fixed-size split table can hold.
 /// Matches the four-cascade layout used by the GPU shadow atlas uniform.

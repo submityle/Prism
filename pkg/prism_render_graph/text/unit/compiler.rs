@@ -39,6 +39,193 @@ fn access(resource: ResourceId, kind: AccessKind) -> ResourceAccess {
     ResourceAccess { resource, kind }
 }
 
+/// New read classes use the same SSA authority and original-ID barriers as
+/// storage reads, including when a producer is declared after its consumers.
+#[test]
+fn typed_readers_preserve_versions_ordinals_and_read_only_depth() {
+    let mut graph = GpuFrameGraphBuilder::default();
+    let uniform = graph.add_resource(resource(256, 256));
+    let index = graph.add_resource(resource(64, 4));
+    let depth = graph.add_resource(resource(64, 4));
+    for name in ["reader-a", "reader-b"] {
+        graph.add_pass(pass(
+            name,
+            QueueClass::Graphics,
+            vec![
+                access(index, AccessKind::IndexRead),
+                access(depth, AccessKind::DepthAttachmentRead),
+                access(uniform, AccessKind::UniformRead),
+            ],
+            vec![PassId(2)],
+        ));
+    }
+    graph.add_pass(pass(
+        "upload",
+        QueueClass::Transfer,
+        vec![
+            access(uniform, AccessKind::TransferWrite),
+            access(depth, AccessKind::TransferWrite),
+            access(index, AccessKind::TransferWrite),
+        ],
+        vec![],
+    ));
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.order, [2, 0, 1]);
+    assert_eq!(plan.logical_barriers.len(), 6);
+    for reader in [0, 1] {
+        for (resource, before, after) in [
+            (LogicalResource::Texture(ResourceIndex(0)), 0, 0),
+            (LogicalResource::Buffer(ResourceIndex(0)), 1, 2),
+            (LogicalResource::Buffer(ResourceIndex(1)), 2, 1),
+        ] {
+            assert_eq!(
+                plan.accesses[reader][after],
+                CompiledAccess {
+                    resource,
+                    input_version: 1,
+                    output_version: None
+                }
+            );
+            assert!(plan.logical_barriers.contains(&LogicalBarrier {
+                resource,
+                source: 2,
+                destination: reader,
+                before,
+                after,
+                queue_transfer: true,
+            }));
+        }
+        let attachment = plan.attachments[plan.position(reader).unwrap()]
+            .as_ref()
+            .unwrap()
+            .depth
+            .unwrap();
+        assert_eq!(attachment.resource, ResourceIndex(0));
+        assert_eq!(attachment.output_version, 1);
+        assert!(!attachment.writes);
+        assert_eq!(
+            attachment.depth_load,
+            prism_render_driver::DepthLoadOp::Load
+        );
+    }
+    // Symbolic sources use original access ordinals, not texture-first rows.
+    let source = |access| AccessInput::ProducedBy {
+        pass: PassId(2),
+        access,
+    };
+    assert_eq!(
+        graph
+            .compile_with_sources(&[
+                vec![source(2), source(1), source(0)],
+                vec![source(2), source(1), source(0)],
+                vec![0.into(), 0.into(), 0.into()],
+            ])
+            .unwrap(),
+        plan
+    );
+}
+
+#[test]
+fn typed_readers_retain_explicit_old_versions_without_minting_writes() {
+    for kind in [
+        AccessKind::UniformRead,
+        AccessKind::IndexRead,
+        AccessKind::DepthAttachmentRead,
+    ] {
+        let mut graph = GpuFrameGraphBuilder::default();
+        let r = graph.add_resource(resource(256, 256));
+        for (name, queue, access_kind) in [
+            ("upload", QueueClass::Transfer, AccessKind::TransferWrite),
+            ("overwrite", QueueClass::Transfer, AccessKind::TransferWrite),
+            ("old-reader", QueueClass::Graphics, kind),
+            ("latest-reader", QueueClass::Graphics, kind),
+        ] {
+            graph.add_pass(pass(name, queue, vec![access(r, access_kind)], vec![]));
+        }
+        let plan = graph
+            .compile_with_inputs(&[vec![0], vec![1], vec![1], vec![2]])
+            .unwrap();
+        assert_eq!(plan.order, [0, 2, 1, 3]);
+        for (reader, version) in [(2, 1), (3, 2)] {
+            assert_eq!(plan.accesses[reader][0].input_version, version);
+            assert_eq!(plan.accesses[reader][0].output_version, None);
+        }
+        assert!(plan
+            .logical_barriers
+            .iter()
+            .any(|edge| edge.source == 2 && edge.destination == 1));
+    }
+}
+
+#[test]
+fn typed_readers_reject_mixed_resource_classes_in_original_order() {
+    for buffer_kind in [
+        AccessKind::UniformRead,
+        AccessKind::IndexRead,
+        AccessKind::IndirectRead,
+    ] {
+        for texture_kind in [AccessKind::SampledRead, AccessKind::DepthAttachmentRead] {
+            let mut graph = GpuFrameGraphBuilder::default();
+            let r = graph.add_resource(resource(256, 256));
+            graph.add_pass(pass(
+                "invalid-reader",
+                QueueClass::Graphics,
+                vec![access(r, buffer_kind)],
+                vec![PassId(1)],
+            ));
+            graph.add_pass(pass(
+                "texture-reader",
+                QueueClass::Graphics,
+                vec![access(r, texture_kind)],
+                vec![],
+            ));
+            assert_eq!(
+                graph.compile(),
+                Err(CompileError::InvalidAccess {
+                    pass: PassId(0),
+                    resource: r,
+                    kind: buffer_kind,
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn typed_reader_mappings_match_driver_usage_and_read_only_contract() {
+    use crate::TextureUse;
+    use prism_render_driver::{Accesses, PipelineStages, TextureLayout, TextureUsages};
+    for (kind, usage, bits) in [
+        (
+            AccessKind::UniformRead,
+            BufferUse::Uniform,
+            BufferUsages::UNIFORM,
+        ),
+        (AccessKind::IndexRead, BufferUse::Index, BufferUsages::INDEX),
+    ] {
+        assert_eq!(kind.buffer_use(), Some(usage));
+        assert_eq!(kind.texture_use(), None);
+        assert_eq!(usage.required_usage(), bits);
+        assert!(!kind.writes());
+        assert!(!kind.requires_texture());
+    }
+    let kind = AccessKind::DepthAttachmentRead;
+    assert_eq!(kind.texture_use(), Some(TextureUse::DepthAttachmentRead));
+    assert_eq!(kind.buffer_use(), None);
+    assert!(kind.requires_texture() && kind.is_attachment());
+    assert!(!kind.writes());
+    let usage = kind.texture_use().unwrap();
+    assert_eq!(usage.required_usage(), TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(
+        usage.state(PipelineStages::FRAGMENT_SHADER).layout,
+        TextureLayout::DepthStencilReadOnly
+    );
+    assert_eq!(
+        usage.state(PipelineStages::FRAGMENT_SHADER).accesses,
+        Accesses::DEPTH_STENCIL_READ
+    );
+}
+
 /// Exercise natural handle bounds without allocating enormous resource tables.
 #[test]
 fn limits_reject_before_id_narrowing_or_setup() {

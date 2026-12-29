@@ -29,7 +29,7 @@
 //!   full transmittance). Every result is finite (never `NaN`).
 //! * Pure deterministic functions: no RNG, I/O, GPU, or `unsafe`.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use super::scattering::{
     beer_lambert, beer_powder, dual_lobe_hg, multiple_scattering_transmittance,

@@ -3,14 +3,14 @@
 use bevy_ecs::prelude::*;
 use bevy_render::renderer::{RenderDevice, RenderQueue};
 
-use super::{bindings::LightBindGroup, buffers::LightGpuBuffers, extract::ExtractedLights};
+use super::{bindings::LightBindGroup, buffers::LightGpuBuffers, SceneLightInputs};
 
-/// Repacks the per-frame [`ExtractedLights`] into the GPU staging arrays.
+/// Repacks the private [`SceneLightInputs`] table into GPU staging arrays.
 ///
 /// Runs in `PrepareResources` so the packed data is ready before the flush
 /// stage writes it to the device.
 pub(crate) fn rebuild_light_buffers(
-    lights: Res<ExtractedLights>,
+    lights: Res<SceneLightInputs>,
     mut buffers: ResMut<LightGpuBuffers>,
 ) {
     buffers.rebuild(&lights);

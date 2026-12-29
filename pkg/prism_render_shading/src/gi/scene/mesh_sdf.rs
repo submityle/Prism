@@ -40,7 +40,7 @@
 //!   allocation is the distance buffer owned by [`MeshSdf`].
 
 use alloc::vec::Vec;
-use bevy_math::{IVec3, UVec3, Vec3};
+use prism_math::{IVec3, UVec3, Vec3};
 
 /// Exact signed distance from `point` to the surface of a sphere.
 ///

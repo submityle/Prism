@@ -25,7 +25,7 @@
 //!   grid; the origin cell is `(0, 0, 0)` covering `[0, cell_size)` on each
 //!   axis.
 
-use bevy_math::{IVec3, Vec3};
+use prism_math::{IVec3, Vec3};
 
 /// `0.5 * sqrt(1/pi)` — the L0 SH basis constant (mirrors `environment::K0`).
 const K0: f32 = 0.282_094_8;
@@ -245,7 +245,7 @@ impl RadianceCell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::ops;
+    use prism_math::ops;
 
     #[test]
     fn world_to_cell_floors_toward_negative_infinity() {

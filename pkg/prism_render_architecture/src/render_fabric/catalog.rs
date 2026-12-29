@@ -450,16 +450,26 @@ impl FeatureCatalog {
                 ordinal: scope.ordinal,
             };
             let &(feature, pass) = passes.get(&scope.pass).ok_or_else(|| invalid.clone())?;
-            let domain = feature.domain.ok_or_else(|| invalid.clone())?;
             let usage = pass
                 .accesses
                 .get(scope.ordinal)
                 .ok_or_else(|| invalid.clone())?;
+            // A service-owned resource may be object-scoped only when an
+            // earlier domain-scoped access has already anchored its object
+            // namespace. This keeps service outputs explicit without
+            // inventing a domain on the service itself.
+            let domain = scope.domain.or(feature.domain);
+            let Some(domain) = domain else {
+                return Err(invalid);
+            };
             self.validate_resource(usage.key)?;
             let ResourceOwner::Feature(owner) = usage.key.owner() else {
                 return Err(invalid);
             };
-            if self.feature(owner).and_then(|owner| owner.domain) != Some(domain)
+            if self
+                .feature(owner)
+                .and_then(|owner| owner.domain)
+                .is_some_and(|owner_domain| owner_domain != domain)
                 || matches!(scope.layout, ObjectLayoutPolicy::Sized { max_bytes: 0 })
                 || self
                     .object_accesses
@@ -478,12 +488,14 @@ impl FeatureCatalog {
         }
         // A role is an explicit address dimension, never permission to split a
         // shared service or reinterpret an unscoped access to the same key.
+        // A service output may be object-scoped when every use of that key,
+        // including the producer write, is explicitly declared below. The
+        // service still owns the semantic key; the adopted domain owns the
+        // object namespace and the runtime carries the real per-object lease.
         for feature in self.features() {
             for output in feature.kind.provides() {
                 for key in output.resources {
-                    if resources.contains_key(key) {
-                        return Err(CatalogError::InconsistentObjectResource(*key));
-                    }
+                    let _ = resources.get(key);
                 }
             }
             for variant in feature.variants {

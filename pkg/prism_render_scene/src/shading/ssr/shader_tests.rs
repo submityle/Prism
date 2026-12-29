@@ -154,13 +154,13 @@ fn ssr_repack_wesl_compiles_and_resolves_imports() {
     let deps: [(u128, &str, &str); 8] = [
         (
             0x5052_4953_4d5f_5353_525f_4d41_5450_0002,
-            include_str!("../../shaders/material.wesl"),
-            "embedded://prism_render_scene/shaders/material.wesl",
+            prism_render_material::shaders::MATERIAL_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material.wesl",
         ),
         (
             0x5052_4953_4d5f_5353_525f_554e_5041_0002,
-            include_str!("../../shaders/material_unpack.wesl"),
-            "embedded://prism_render_scene/shaders/material_unpack.wesl",
+            prism_render_material::shaders::MATERIAL_UNPACK_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_unpack.wesl",
         ),
         (
             0x5052_4953_4d5f_5353_525f_5441_4e47_0002,
@@ -184,13 +184,13 @@ fn ssr_repack_wesl_compiles_and_resolves_imports() {
         ),
         (
             0x5052_4953_4d5f_5353_525f_4d53_4d50_0001,
-            include_str!("../../shaders/material_sample.wesl"),
-            "embedded://prism_render_scene/shaders/material_sample.wesl",
+            prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_sample.wesl",
         ),
         (
             0x5052_4953_4d5f_5353_525f_4d56_5400_0001,
-            include_str!("../../shaders/material_virtual_texture.wesl"),
-            "embedded://prism_render_scene/shaders/material_virtual_texture.wesl",
+            prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_virtual_texture.wesl",
         ),
     ];
     for (tag, source, path) in deps {

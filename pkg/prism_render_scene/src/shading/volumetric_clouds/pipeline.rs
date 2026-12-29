@@ -228,8 +228,10 @@ pub(crate) fn init_volumetric_cloud_pipelines(
     let upsample_layout =
         device.create_bind_group_layout("prism volumetric-cloud upsample", &upsample_entries);
 
-    let shader: Handle<Shader> =
-        load_embedded_asset!(asset_server.as_ref(), "../shaders/volumetric_clouds.wesl");
+    let shader: Handle<Shader> = load_embedded_asset!(
+        asset_server.as_ref(),
+        "../../shaders/volumetric_clouds.wesl"
+    );
 
     let weather_advect = cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("prism volumetric-cloud weather-advect".into()),

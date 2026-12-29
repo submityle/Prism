@@ -32,6 +32,7 @@
 
 use bevy_camera::Camera3d;
 use bevy_ecs::prelude::*;
+use bevy_math::Vec2;
 use bevy_render::{camera::TemporalJitter, view::ExtractedView};
 use prism_render_shading::{taa_jitter, DEFAULT_TAA_JITTER_LEN};
 
@@ -59,7 +60,7 @@ pub(crate) fn prepare_taa_jitter(
     // One-based inside `taa_jitter`, so frame 0 already skips the zero offset;
     // the counter wraps with the Halton length so it never overflows in
     // practice and the sequence stays phase-stable across a wrap.
-    let offset = taa_jitter(*frame, DEFAULT_TAA_JITTER_LEN);
+    let offset = Vec2::from_array(taa_jitter(*frame, DEFAULT_TAA_JITTER_LEN).to_array());
     *frame = frame.wrapping_add(1);
 
     for entity in &views {
@@ -124,13 +125,13 @@ mod tests {
         run(&mut world, &mut schedule);
         assert_eq!(
             world.get::<TemporalJitter>(view).unwrap().offset,
-            taa_jitter(0, DEFAULT_TAA_JITTER_LEN),
+            Vec2::from_array(taa_jitter(0, DEFAULT_TAA_JITTER_LEN).to_array()),
         );
 
         run(&mut world, &mut schedule);
         assert_eq!(
             world.get::<TemporalJitter>(view).unwrap().offset,
-            taa_jitter(1, DEFAULT_TAA_JITTER_LEN),
+            Vec2::from_array(taa_jitter(1, DEFAULT_TAA_JITTER_LEN).to_array()),
         );
     }
 
@@ -151,7 +152,10 @@ mod tests {
         let offset_a = world.get::<TemporalJitter>(a).unwrap().offset;
         let offset_b = world.get::<TemporalJitter>(b).unwrap().offset;
         assert_eq!(offset_a, offset_b);
-        assert_eq!(offset_a, taa_jitter(0, DEFAULT_TAA_JITTER_LEN));
+        assert_eq!(
+            offset_a,
+            Vec2::from_array(taa_jitter(0, DEFAULT_TAA_JITTER_LEN).to_array())
+        );
     }
 
     #[test]

@@ -28,9 +28,9 @@
 //!   leaves (which must sum to one).
 //!
 //! # Conventions
-//! * `no_std`: containers via `alloc`; vector math via `bevy_math`; every
+//! * `no_std`: containers via `alloc`; vector math via `prism_math`; every
 //!   transcendental (`acos`, `cos`, `sin`) is routed through
-//!   [`bevy_math::ops`] for cross-platform bit-stability — never `f32::cos`.
+//!   [`prism_math::ops`] for cross-platform bit-stability — never `f32::cos`.
 //! * All cluster data is stored as `f32` / `u32` to mirror the GPU light-tree
 //!   buffer twin: a node packs an AABB (`6 f32`), a cone (`4 f32` plus one more
 //!   for `theta_e`), a `power` scalar, and two `u32` child/leaf links.
@@ -48,7 +48,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::f32::consts::{FRAC_PI_2, PI};
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Sentinel stored in [`LightTreeNode::right`] to mark a leaf node.
 ///

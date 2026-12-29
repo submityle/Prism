@@ -22,7 +22,7 @@
 //!   overlapping) into the per-tap contribution the gather accumulates.
 //!
 //! Depths are linear view distances (larger = farther). All maths is plain
-//! `f32` (no transcendentals), so the module needs no `bevy_math::ops` import
+//! `f32` (no transcendentals), so the module needs no `prism_math::ops` import
 //! and stays bit-reproducible against the shader twin.
 
 /// Euclidean length (in pixels) of a 2D screen-space velocity vector.

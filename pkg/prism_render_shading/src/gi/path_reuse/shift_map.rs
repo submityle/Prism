@@ -32,7 +32,7 @@
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
 //!   no global state, and no `unsafe`.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use super::vertex::{PathSuffix, PathVertex};
 

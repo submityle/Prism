@@ -3,12 +3,13 @@
 use super::multipass_gpu::{hardware_context, read_word_at};
 use super::*;
 use bevy_render::{
-    render_resource::{BindGroup, Buffer, ComputePipeline},
+    render_resource::{BindGroup, ComputePipeline},
     renderer::RenderQueue,
 };
 use prism_particle_render::{
-    particle_resource_payload, ParticleFabricGpuBuffer, ParticleFabricGpuDraw,
-    ParticleFabricScenePublication, PARTICLE_ALIVE_RESOURCE_PAYLOAD_ROLE,
+    particle_resource_payload, ParticleFabricDeviceGeneration, ParticleFabricGpuBuffer,
+    ParticleFabricGpuDraw, ParticleFabricLeaseIssuer, ParticleFabricScenePublication,
+    ParticleFabricSceneTransport, PARTICLE_ALIVE_RESOURCE_PAYLOAD_ROLE,
     PARTICLE_STREAM_RESOURCE_PAYLOAD_ROLE,
 };
 use prism_render_architecture::{
@@ -71,8 +72,8 @@ fn gpu_buffer_metadata(id: prism_render_driver::BufferId, size: u64) -> Particle
 }
 
 fn publication(
-    stream: &prism_render_scene::SceneRhiBuffer,
-    alive: &prism_render_scene::SceneRhiBuffer,
+    stream: &crate::SceneRhiBuffer,
+    alive: &crate::SceneRhiBuffer,
 ) -> ParticleFabricScenePublication {
     let object = RenderObjectId::Particle(DomainObjectHandle::new(7, 1));
     let stream_semantic = particle_resource_payload(
@@ -117,15 +118,33 @@ fn publication(
     )
 }
 
+fn transport(
+    publication: ParticleFabricScenePublication,
+    stream: &crate::SceneRhiBuffer,
+    alive: &crate::SceneRhiBuffer,
+) -> ParticleFabricSceneTransport {
+    let generation = ParticleFabricDeviceGeneration::new(1);
+    let mut issuer = ParticleFabricLeaseIssuer::new(generation);
+    ParticleFabricSceneTransport::try_new(
+        publication,
+        generation,
+        Some(issuer.issue(stream.id(), FRAME).expect("stream lease")),
+        Some(issuer.issue(alive.id(), FRAME).expect("alive lease")),
+    )
+    .expect("Particle transport")
+}
+
 #[test]
 fn particle_publication_error_clears_previous_frame_slot() {
     let mut slot = crate::particle::ParticleSceneFabricSlot::default();
-    slot.publish(Ok(ParticleFabricScenePublication::new(
-        FRAME,
-        Vec::new(),
-        Vec::new(),
-    )))
+    let empty = ParticleFabricSceneTransport::try_new(
+        ParticleFabricScenePublication::new(FRAME, Vec::new(), Vec::new()),
+        ParticleFabricDeviceGeneration::new(1),
+        None,
+        None,
+    )
     .unwrap();
+    slot.publish(Ok(empty)).unwrap();
     assert!(!slot.is_empty());
     let error = crate::particle::ParticleSceneFabricError::FrameMismatch {
         expected: FRAME,
@@ -138,12 +157,14 @@ fn particle_publication_error_clears_previous_frame_slot() {
 #[test]
 fn particle_publication_wrong_frame_read_clears_previous_frame_slot() {
     let mut slot = crate::particle::ParticleSceneFabricSlot::default();
-    slot.publish(Ok(ParticleFabricScenePublication::new(
-        FRAME,
-        Vec::new(),
-        Vec::new(),
-    )))
+    let empty = ParticleFabricSceneTransport::try_new(
+        ParticleFabricScenePublication::new(FRAME, Vec::new(), Vec::new()),
+        ParticleFabricDeviceGeneration::new(1),
+        None,
+        None,
+    )
     .unwrap();
+    slot.publish(Ok(empty)).unwrap();
     assert!(slot.take_for_frame(FRAME + 1).is_none());
     assert!(slot.is_empty());
 }
@@ -161,7 +182,7 @@ fn particle_scene_fabric_real_gpu_bridge_render_and_retirement() {
     ));
     let alive = rhi.create_buffer(&BufferDescriptor::new(
         256,
-        BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
     ));
     queue.write_buffer(stream.buffer(), 0, &[0; 256]);
     queue.write_buffer(alive.buffer(), 0, &[0; 256]);
@@ -173,7 +194,7 @@ fn particle_scene_fabric_real_gpu_bridge_render_and_retirement() {
                 @group(0) @binding(0) var<storage, read_write> stream: array<u32>;
                 @group(0) @binding(1) var<storage, read_write> alive: array<u32>;
                 @compute @workgroup_size(1) fn bridge() {
-                    stream[0] = 0x517e_a11eu;
+                    stream[0] = 0x517ea11e;
                 }
                 @compute @workgroup_size(1) fn render() {
                     alive[0] = stream[0];
@@ -202,16 +223,10 @@ fn particle_scene_fabric_real_gpu_bridge_render_and_retirement() {
     let bridge_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("particle-scene-fabric-bridge-group"),
         layout: &layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: stream.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: alive.buffer().as_entire_binding(),
-            },
-        ],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: stream.buffer().as_entire_binding(),
+        }],
     });
     let render_layout = render_pipeline.get_bind_group_layout(0);
     let render_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -233,6 +248,7 @@ fn particle_scene_fabric_real_gpu_bridge_render_and_retirement() {
     let bridge_group = BindGroup::from(bridge_group);
     let render_group = BindGroup::from(render_group);
     let publication = publication(&stream, &alive);
+    let transport = transport(publication, &stream, &alive);
 
     let wrong_frame = crate::particle::prepare_particle_fabric(
         &scene,
@@ -240,7 +256,7 @@ fn particle_scene_fabric_real_gpu_bridge_render_and_retirement() {
         crate::particle::ParticleSceneFabricInput {
             frame: FRAME + 1,
             extent: Extent3d::new_2d(1, 1),
-            publication: &publication,
+            transport: &transport,
             stream: Some(crate::particle::ParticleSceneFabricBuffer {
                 id: stream.id(),
                 buffer: stream.buffer(),
@@ -254,12 +270,16 @@ fn particle_scene_fabric_real_gpu_bridge_render_and_retirement() {
                 bind_group: &bridge_group,
                 bind_group_index: 0,
                 workgroups: [1, 1, 1],
+                stream: stream.id(),
+                alive: alive.id(),
             },
             renderer: crate::particle::ParticleSceneFabricDispatch {
                 pipeline: &render_pipeline,
                 bind_group: &render_group,
                 bind_group_index: 0,
                 workgroups: [1, 1, 1],
+                stream: stream.id(),
+                alive: alive.id(),
             },
         },
     );
@@ -274,7 +294,7 @@ fn particle_scene_fabric_real_gpu_bridge_render_and_retirement() {
         crate::particle::ParticleSceneFabricInput {
             frame: FRAME,
             extent: Extent3d::new_2d(1, 1),
-            publication: &publication,
+            transport: &transport,
             stream: Some(crate::particle::ParticleSceneFabricBuffer {
                 id: stream.id(),
                 buffer: stream.buffer(),
@@ -288,12 +308,16 @@ fn particle_scene_fabric_real_gpu_bridge_render_and_retirement() {
                 bind_group: &bridge_group,
                 bind_group_index: 0,
                 workgroups: [1, 1, 1],
+                stream: stream.id(),
+                alive: alive.id(),
             },
             renderer: crate::particle::ParticleSceneFabricDispatch {
                 pipeline: &render_pipeline,
                 bind_group: &render_group,
                 bind_group_index: 0,
                 workgroups: [1, 1, 1],
+                stream: stream.id(),
+                alive: alive.id(),
             },
         },
     )

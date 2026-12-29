@@ -14,6 +14,7 @@ pub(crate) struct SurfaceViewGraphInput<'a> {
     pub viewport: [u32; 4],
     pub exposure_stops: f32,
     pub target: &'a RenderTarget,
+    pub surface: crate::SurfaceView,
     pub queues: &'a RenderQueues,
     pub lighting: Option<LightingGpuPass>,
     pub upscale_pipeline: prism_render_driver::RenderPipelineId,
@@ -21,7 +22,7 @@ pub(crate) struct SurfaceViewGraphInput<'a> {
 }
 
 /// Rejected before any camera is appended; no accepted draws are discarded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SurfaceViewGraphError {
     DuplicateCamera(Entity),
     InvalidViewport(Entity),
@@ -29,6 +30,7 @@ pub(crate) enum SurfaceViewGraphError {
     MissingExternalTextureImport(TextureViewId),
     MissingCompositeBinding(Option<Entity>),
     InconsistentLighting(Option<Entity>),
+    FabricIdentity(crate::fabric_frame::NativeFabricFrameAdmissionError),
 }
 
 /// Aggregate accounting is deliberately separate from the single-target receipt.
@@ -46,6 +48,7 @@ pub(crate) struct SurfaceViewGraphStages {
     pub present_passes: u32,
     pub particle_passes: u32,
     pub ember_compute_passes: u32,
+    pub surface_identity_passes: u32,
     pub lighting_dispatches: u32,
     pub copy_passes: u32,
     pub upscale_passes: u32,
@@ -66,6 +69,7 @@ impl SurfaceViewGraphStages {
             present_passes: 0,
             particle_passes: 0,
             ember_compute_passes: 0,
+            surface_identity_passes: manual.surface_identity_passes,
             lighting_dispatches: manual.lighting_dispatches,
             copy_passes: 0,
             upscale_passes: 0,
@@ -80,6 +84,7 @@ impl SurfaceViewGraphStages {
         self.direct_recipes += stages.direct_recipes;
         self.gi_recipes += stages.gi_recipes;
         self.composite_passes += stages.composite_passes;
+        self.surface_identity_passes += stages.surface_identity_passes;
         self.lighting_dispatches += stages.lighting_dispatches;
         self.upscale_passes += 1;
         self.cameras.push((camera, stages));
@@ -109,7 +114,7 @@ impl SurfaceViewGraphStages {
         assert_eq!(self.upscale_passes as usize, self.cameras.len());
         assert_eq!(
             self.lighting_dispatches,
-            self.gi_recipes + self.composite_passes
+            self.surface_identity_passes + self.gi_recipes + self.composite_passes
         );
         assert!(self.present_passes <= 1);
     }
@@ -126,10 +131,13 @@ pub(crate) struct PreparedSurfaceViewGraph {
     textures: BTreeMap<TextureViewId, TextureHandle>,
     stages: SurfaceViewGraphStages,
     camera_outputs: Vec<PreparedCameraOutput>,
+    taa_keys: Vec<crate::TaaHistoryKey>,
+    taa_output: crate::TaaOutput,
 }
 
 struct PreparedCameraOutput {
     camera: Entity,
+    surface: crate::SurfaceView,
     viewport: [u32; 4],
     exposure_stops: f32,
     source_extent: crate::RenderViewport,
@@ -139,11 +147,22 @@ struct PreparedCameraOutput {
     depth: TextureHandle,
     color_view: TextureViewId,
     depth_view: TextureViewId,
+    position_x_view: TextureViewId,
+    position_y_view: TextureViewId,
+    position_z_view: TextureViewId,
+    normal_view: TextureViewId,
+    motion_view: TextureViewId,
+    reactive_view: TextureViewId,
+    history_key: crate::TaaHistoryKey,
 }
 
 impl PreparedSurfaceViewGraph {
     pub(crate) fn stages(&self) -> &SurfaceViewGraphStages {
         &self.stages
+    }
+
+    pub(crate) fn taa_keys(&self) -> &[crate::TaaHistoryKey] {
+        &self.taa_keys
     }
 
     pub(crate) fn retain_external_owner(
@@ -167,6 +186,33 @@ pub(crate) fn prepare_surface_view_graph(
     trace: Option<TraceGraphRecorder>,
     views: &[SurfaceViewGraphInput<'_>],
     external_views: &FrameGraphTextureImports,
+    taa_output: crate::TaaOutput,
+) -> Result<PreparedSurfaceViewGraph, SurfaceViewGraphError> {
+    prepare_surface_view_graph_with_fabric(
+        output,
+        manual,
+        functions,
+        lighting,
+        trace,
+        views,
+        external_views,
+        None,
+        None,
+        taa_output,
+    )
+}
+
+pub(crate) fn prepare_surface_view_graph_with_fabric(
+    output: &RenderTarget,
+    manual: &RenderQueues,
+    functions: &DrawFunctions,
+    lighting: Option<LightingGpuPass>,
+    trace: Option<TraceGraphRecorder>,
+    views: &[SurfaceViewGraphInput<'_>],
+    external_views: &FrameGraphTextureImports,
+    fabric_frame: Option<&crate::fabric_frame::ExtractedRenderFabricFrame>,
+    fabric_device: Option<&mut crate::fabric_frame::NativeRenderFabricDevice>,
+    taa_output: crate::TaaOutput,
 ) -> Result<PreparedSurfaceViewGraph, SurfaceViewGraphError> {
     let mut ordered: Vec<_> = views.iter().collect();
     ordered.sort_by_key(|view| (view.order, view.camera.index(), view.camera.generation()));
@@ -214,6 +260,7 @@ pub(crate) fn prepare_surface_view_graph(
         buffers.reserve_target(view.queues, functions, view.lighting, None);
     }
     let mut textures = BTreeMap::new();
+    let mut fabric_device = fabric_device;
     let mut used_lighting = lighting.is_some();
     // A camera-only lighting plan must see its trace on that first camera,
     // rather than consuming the trace in an unrelated unlit manual target.
@@ -234,7 +281,10 @@ pub(crate) fn prepare_surface_view_graph(
         None,
         ClearMode::ColorAndDepth,
         external_views,
-    );
+        fabric_frame,
+        fabric_device.as_deref_mut(),
+    )
+    .map_err(SurfaceViewGraphError::FabricIdentity)?;
     let color = appended.color;
     let depth = appended.depth;
     let mut stages = SurfaceViewGraphStages::new(appended.stages);
@@ -264,11 +314,15 @@ pub(crate) fn prepare_surface_view_graph(
             None,
             clear,
             external_views,
-        );
+            fabric_frame,
+            fabric_device.as_deref_mut(),
+        )
+        .map_err(SurfaceViewGraphError::FabricIdentity)?;
         // Delay composition until the camera's own particles have sampled its
         // own scene depth. Output placement is not the local raster viewport.
         camera_outputs.push(PreparedCameraOutput {
             camera: view.camera,
+            surface: view.surface,
             viewport: view.viewport,
             exposure_stops: if view.exposure_stops.is_finite() {
                 view.exposure_stops.clamp(-24.0, 24.0)
@@ -282,6 +336,19 @@ pub(crate) fn prepare_surface_view_graph(
             depth: appended.depth,
             color_view: view.target.view(),
             depth_view: view.target.depth_view(),
+            position_x_view: view.target.position_x_view(),
+            position_y_view: view.target.position_y_view(),
+            position_z_view: view.target.position_z_view(),
+            normal_view: view.target.normal_view(),
+            motion_view: view.target.taa_motion_view(),
+            reactive_view: view.target.taa_reactive_view(),
+            history_key: crate::TaaHistoryKey::new(
+                view.camera,
+                taa_output,
+                view.target.viewport().width,
+                view.target.viewport().height,
+                crate::RENDER_TARGET_FORMAT,
+            ),
         });
         stages.push(view.camera, appended.stages);
     }
@@ -300,18 +367,41 @@ pub(crate) fn prepare_surface_view_graph(
         textures,
         stages,
         camera_outputs,
+        taa_keys: views
+            .iter()
+            .filter(|view| view.surface.history_frames > 0)
+            .map(|view| {
+                crate::TaaHistoryKey::new(
+                    view.camera,
+                    taa_output,
+                    view.target.viewport().width,
+                    view.target.viewport().height,
+                    crate::RENDER_TARGET_FORMAT,
+                )
+            })
+            .collect(),
+        taa_output,
     })
 }
 
 /// Append particles to each camera's local HDR/depth, then compose camera rects
 /// and append frame-wide Ember work once. Hosts present this same HDR graph.
-pub(crate) fn finalize_surface_view_graph(
+pub(crate) fn finalize_surface_view_graph<P: prism_render_driver::Instance>(
     prepared: PreparedSurfaceViewGraph,
     particle: Option<&ParticleGpuState>,
     ember: Option<&EmberGpuAssetRegistry>,
     external_imports: &BTreeMap<CompiledGraphGpuResourceSlot, CompiledGraphGpuGraphImport>,
     frame_index: u64,
-) -> Result<(RenderGraph, TextureHandle), DisplayTransformGpuError> {
+    runtime: Option<&prism_render_runtime::RenderRuntime<P>>,
+    fabric_frame: Option<&crate::fabric_frame::ExtractedRenderFabricFrame>,
+    fabric_device: Option<&mut crate::fabric_frame::NativeRenderFabricDevice>,
+    output_namespace: crate::TaaOutput,
+    taa: &mut crate::TaaHistoryCache,
+) -> Result<(RenderGraph, TextureHandle), DisplayTransformGpuError>
+where
+    P::Device: Send + Sync + 'static,
+    P::Queue: prism_render_driver::FrameSync,
+{
     let PreparedSurfaceViewGraph {
         mut graph,
         mut color,
@@ -321,6 +411,8 @@ pub(crate) fn finalize_surface_view_graph(
         mut textures,
         mut stages,
         camera_outputs,
+        taa_keys,
+        taa_output: _,
     } = prepared;
     if let Some(particle) = particle {
         (color, depth) = particle
@@ -332,35 +424,108 @@ pub(crate) fn finalize_surface_view_graph(
         stages.particle_passes = stages.manual.particle_passes;
         stages.manual.present_source = color;
     }
-    for (output, (camera, camera_stages)) in camera_outputs.into_iter().zip(&mut stages.cameras) {
-        debug_assert_eq!(output.camera, *camera);
-        let mut local_color = output.color;
-        let mut local_depth = output.depth;
+    for (camera_output, (camera, camera_stages)) in
+        camera_outputs.into_iter().zip(&mut stages.cameras)
+    {
+        debug_assert_eq!(camera_output.camera, *camera);
+        let mut local_color = camera_output.color;
+        let mut local_depth = camera_output.depth;
         if let Some(particle) = particle {
             (local_color, local_depth) = particle
-                .append_view_gpu_to_graph(output.camera, &mut graph, local_color, local_depth)
+                .append_view_gpu_to_graph(
+                    camera_output.camera,
+                    &mut graph,
+                    local_color,
+                    local_depth,
+                )
                 .map_err(|_| DisplayTransformGpuError::ParticleGraph)?;
             camera_stages.particle_passes = particle
                 .fabric_gpu_views()
-                .find(|(entity, _)| *entity == output.camera)
+                .find(|(entity, _)| *entity == camera_output.camera)
                 .map_or(0, |(_, fabric)| {
                     u32::try_from(fabric.draws().len()).expect("particle passes fit graph capacity")
                 });
             stages.particle_passes += camera_stages.particle_passes;
         }
+        let target_extent = camera_output.source_extent;
+        let position_x = *textures
+            .get(&camera_output.position_x_view)
+            .expect("camera position-x import was declared");
+        let position_y = *textures
+            .get(&camera_output.position_y_view)
+            .expect("camera position-y import was declared");
+        let position_z = *textures
+            .get(&camera_output.position_z_view)
+            .expect("camera position-z import was declared");
+        let normal = *textures
+            .get(&camera_output.normal_view)
+            .expect("camera normal import was declared");
+        let motion = *textures
+            .get(&camera_output.motion_view)
+            .expect("camera motion import was declared");
+        let reactive = *textures
+            .get(&camera_output.reactive_view)
+            .expect("camera reactive import was declared");
+        let current_color = local_color;
+        let key = camera_output.history_key.with_output(output_namespace);
+        let history = if camera_output.surface.history_frames > 0 {
+            let runtime = runtime.ok_or(DisplayTransformGpuError::ParticleGraph)?;
+            taa.append_temporal_inputs(
+                &mut graph,
+                runtime,
+                target_extent.width,
+                target_extent.height,
+                position_x,
+                position_y,
+                position_z,
+                normal,
+                motion,
+                reactive,
+                camera_output.surface.clip_from_world,
+                camera_output.surface.previous_clip_from_world,
+            );
+            match taa.append_resolve(
+                &mut graph,
+                runtime,
+                key,
+                camera_output.surface.history_epoch,
+                !camera_output.surface.history_valid,
+                frame_index,
+                camera_output.surface.history_frames,
+                current_color,
+                camera_output.color_view,
+                motion,
+                camera_output.motion_view,
+                reactive,
+                camera_output.reactive_view,
+            ) {
+                Ok(resolve) if resolve.admitted => Some(resolve.texture),
+                Ok(_) => None,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(history) = history {
+            local_color = history;
+        }
         camera_stages.present_source = local_color;
-        textures.insert(output.color_view, local_color);
-        textures.insert(output.depth_view, local_depth);
-        let [x, y, width, height] = output.viewport;
+        textures.insert(camera_output.color_view, local_color);
+        textures.insert(camera_output.depth_view, local_depth);
+        let [x, y, width, height] = camera_output.viewport;
         let binding = graph.create_texture_bind_group(
-            output.upscale_bindings,
+            camera_output.upscale_bindings,
             vec![(0, local_color)],
             Some("camera HDR upscale source".into()),
         );
-        let pipeline = output.upscale_pipeline;
-        // Apply per-camera exposure while the image is still linear HDR, before
-        // composition into the frame-wide target and its single display transform.
-        let exposure = [output.exposure_stops, 0.0_f32, 0.0, 0.0];
+        let pipeline = camera_output.upscale_pipeline;
+        // Exposure acts on linear HDR before camera composition and the single
+        // frame-wide display transform. It commutes with this bilinear filter.
+        let exposure = [camera_output.exposure_stops, 0.0_f32, 0.0, 0.0];
+        debug_assert_eq!(
+            core::mem::size_of_val(&exposure) as u32,
+            crate::surface_view_targets::SURFACE_VIEW_UPSCALE_PUSH_CONSTANT_BYTES
+        );
         graph.add_raster_pass(
             "prism-surface-view-upscale",
             PassFlags::SIDE_EFFECT,
@@ -412,6 +577,65 @@ pub(crate) fn finalize_surface_view_graph(
     Ok((graph, color))
 }
 
+fn append_legacy_surface_identity(
+    graph: &mut RenderGraph,
+    input: &crate::fabric_frame::NativeSurfaceIdentityInput,
+) {
+    let handle = |key| {
+        input
+            .resources
+            .iter()
+            .find(|resource| resource.key == key)
+            .map(|resource| resource.handle)
+            .expect("Surface identity host resource is declared")
+    };
+    let texture = |key| match handle(key) {
+        crate::fabric_frame::NativeSurfaceIdentityHandle::Texture(handle) => handle,
+        crate::fabric_frame::NativeSurfaceIdentityHandle::Buffer(_) => {
+            panic!("Surface identity texture resource was mapped as a buffer")
+        }
+    };
+    let buffer = |key| match handle(key) {
+        crate::fabric_frame::NativeSurfaceIdentityHandle::Buffer(handle) => handle,
+        crate::fabric_frame::NativeSurfaceIdentityHandle::Texture(_) => {
+            panic!("Surface identity buffer resource was mapped as a texture")
+        }
+    };
+    let normal = texture(prism_render_architecture::render_fabric::SURFACE_NORMAL_RESOURCE);
+    let surface_id = texture(prism_render_architecture::render_fabric::SURFACE_ID_RESOURCE);
+    let headers =
+        buffer(prism_render_architecture::render_fabric::SURFACE_MATERIAL_HEADERS_RESOURCE);
+    let plans = buffer(prism_render_architecture::render_fabric::SURFACE_EXECUTION_PLANS_RESOURCE);
+    let programs =
+        buffer(prism_render_architecture::render_fabric::SURFACE_EXECUTION_PROGRAMS_RESOURCE);
+    let mapping = buffer(prism_render_architecture::render_fabric::SURFACE_LIGHTING_MAP_RESOURCE);
+    let params = buffer(prism_render_architecture::render_fabric::SURFACE_PARAMS_RESOURCE);
+    let mut identity = buffer(prism_render_architecture::render_fabric::SURFACE_IDENTITY_RESOURCE);
+    let pipeline = input.pipeline;
+    let bind_group = input.bind_group;
+    let workgroups = input.workgroups;
+    graph.add_compute_pass(
+        "prism-surface-identity-fallback",
+        prism_render_graph::PassFlags::SIDE_EFFECT,
+        |builder| {
+            let _ = builder.read_texture(normal);
+            let _ = builder.read_texture(surface_id);
+            let _ = builder.read_storage_buffer(headers);
+            let _ = builder.read_storage_buffer(plans);
+            let _ = builder.read_storage_buffer(programs);
+            let _ = builder.read_storage_buffer(mapping);
+            let _ = builder.read_uniform(params);
+            identity = builder.write_storage_buffer(identity);
+            move |context| {
+                context
+                    .set_compute_pipeline(pipeline)
+                    .set_compute_bind_group(0, bind_group, Vec::new())
+                    .dispatch(workgroups[0], workgroups[1], workgroups[2]);
+            }
+        },
+    );
+}
+
 fn reserve_target(
     target: &RenderTarget,
     textures: &mut BTreeSet<TextureId>,
@@ -424,6 +648,9 @@ fn reserve_target(
         target.normal_texture(),
         target.albedo_texture(),
         target.surface_id_texture(),
+        target.surface_data_texture(),
+        target.taa_motion_texture(),
+        target.taa_reactive_texture(),
         target.depth_texture(),
     ] {
         if !textures.insert(texture) {
@@ -448,18 +675,14 @@ fn validate_lighting(
         if [
             pass.gi_output,
             pass.params,
-            pass.directionals,
-            pass.punctuals,
-            pass.areas,
+            pass.lights,
             pass.candidates,
             pass.surfaces,
             pass.radiance,
         ] != [
             shared.gi_output,
             shared.params,
-            shared.directionals,
-            shared.punctuals,
-            shared.areas,
+            shared.lights,
             shared.candidates,
             shared.surfaces,
             shared.radiance,
@@ -471,7 +694,6 @@ fn validate_lighting(
             || pass.composite_pipeline != shared.composite_pipeline
             || pass.composite_static_layout != shared.composite_static_layout
             || pass.composite_target_layout != shared.composite_target_layout
-            || pass.composite_bind_group != shared.composite_bind_group
             || pass.candidate_surface_count != shared.candidate_surface_count
             || pass.candidate_rays_per_surface != shared.candidate_rays_per_surface
             || pass.workgroups != shared.workgroups

@@ -36,7 +36,7 @@
 //!   offset that tap should use.
 //!
 //! Every function is pure polynomial arithmetic plus `f32::sqrt`, so no
-//! `bevy_math::ops` transcendental is needed. The whole module is mirrored
+//! `prism_math::ops` transcendental is needed. The whole module is mirrored
 //! arm-for-arm by `shaders/chromatic_aberration.wesl` (same operation order,
 //! same constants) so the CPU golden and the GPU twin agree.
 

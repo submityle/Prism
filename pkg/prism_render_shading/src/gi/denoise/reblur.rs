@@ -36,12 +36,12 @@
 //! * Weights are always finite and non-negative; degenerate inputs
 //!   (zero-length normals, non-finite depths, empty neighbourhoods) fall back
 //!   to a safe identity (keep the centre sample) rather than emitting `NaN`.
-//! * Transcendentals go through [`bevy_math::ops`] (never `f32::exp`), matching
+//! * Transcendentals go through [`prism_math::ops`] (never `f32::exp`), matching
 //!   the crate-wide no-`std` numerical contract.
 //! * Every function is pure and side-effect free (no RNG / IO / GPU / global
 //!   state); randomness, if any, is supplied by the caller.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use super::firefly::luminance;
 use super::variance::TemporalMoments;

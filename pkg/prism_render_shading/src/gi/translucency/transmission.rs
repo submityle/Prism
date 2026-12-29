@@ -33,9 +33,9 @@
 //! * Transmittance lies in `[0, 1]`; every result is finite (never `NaN`).
 //! * Spectral quantities are linear-RGB [`Vec3`]s matching the GPU twin.
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
-//!   and no `unsafe`.  Transcendental maths goes through [`bevy_math::ops`].
+//!   and no `unsafe`.  Transcendental maths goes through [`prism_math::ops`].
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Largest optical depth evaluated before the exponential is treated as zero.
 const MAX_OPTICAL_DEPTH: f32 = 80.0;
@@ -319,7 +319,7 @@ mod tests {
         let t = beer_lambert_rgb(sigma, reference);
         assert!(
             (t - color).abs().max_element() < 1e-4,
-            "t={t} color={color}"
+            "t={t:?} color={color:?}"
         );
     }
 
@@ -330,12 +330,12 @@ mod tests {
         let at_ref = transmittance_from_color(color, reference, reference);
         assert!(
             (at_ref - color).abs().max_element() < 1e-4,
-            "at_ref={at_ref}"
+            "at_ref={at_ref:?}"
         );
         let at_zero = transmittance_from_color(color, 0.0, reference);
         assert!(
             (at_zero - Vec3::ONE).abs().max_element() < 1e-6,
-            "at_zero={at_zero}"
+            "at_zero={at_zero:?}"
         );
         // Doubling the thickness squares the transmission colour.
         let at_double = transmittance_from_color(color, 2.0 * reference, reference);
@@ -369,7 +369,7 @@ mod tests {
         // Light from behind: N·L negative.
         let thin = back_transmission(-0.3, 0.5, sigma, light, ss, 0.5);
         let thick = back_transmission(-0.3, 4.0, sigma, light, ss, 0.5);
-        assert!(thin.x > thick.x, "thin={thin} thick={thick}");
+        assert!(thin.x > thick.x, "thin={thin:?} thick={thick:?}");
         assert!(thin.is_finite() && thick.is_finite());
     }
 
@@ -377,7 +377,7 @@ mod tests {
     fn back_transmission_vanishes_without_back_light() {
         // Fully front-lit (N·L = 1) gives no back-side wrap contribution.
         let out = back_transmission(1.0, 1.0, Vec3::splat(0.5), Vec3::ONE, Vec3::ONE, 0.0);
-        assert!(out.max_element() < 1e-6, "out={out}");
+        assert!(out.max_element() < 1e-6, "out={out:?}");
     }
 
     #[test]
@@ -390,7 +390,7 @@ mod tests {
         let expected = ss * ss;
         assert!(
             (out - expected).abs().max_element() < 2e-3,
-            "out={out} exp={expected}"
+            "out={out:?} exp={expected:?}"
         );
     }
 

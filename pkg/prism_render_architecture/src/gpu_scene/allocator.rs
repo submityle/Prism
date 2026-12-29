@@ -105,12 +105,9 @@ pub struct SceneHandleAllocator {
 
 impl SceneHandleAllocator {
     /// Creates an allocator. Slot zero is permanently reserved as the null or
-    /// placeholder object, so `max_slots` must contain at least two entries.
+    /// placeholder object, so `max_slots` must contain at least that one entry.
     pub fn new(max_slots: u32) -> Self {
-        assert!(
-            max_slots >= 2,
-            "GPU scene requires a reserved slot and one live slot"
-        );
+        assert!(max_slots >= 1, "GPU scene requires its reserved slot");
         Self {
             slots: vec![Slot {
                 generation: 0,
@@ -148,6 +145,56 @@ impl SceneHandleAllocator {
             index,
             generation: slot.generation,
         })
+    }
+
+    /// Adopts a stable handle allocated by an authoritative external scene.
+    ///
+    /// Native render projections have to preserve the handle identity chosen by
+    /// the main-world scene; allocating a second local handle would make queue,
+    /// material and GI indices disagree. Newly materialized slots are seeded at
+    /// the supplied generation, while an already-live identical handle is
+    /// idempotent. Retiring or stale handles are rejected rather than silently
+    /// remapped.
+    pub fn adopt(&mut self, handle: SceneHandle) -> Result<(), SceneHandleError> {
+        if !handle.is_valid() || handle.index == 0 {
+            return Err(SceneHandleError::Invalid);
+        }
+        if handle.index >= self.max_slots {
+            return Err(SceneHandleError::OutOfRange(handle));
+        }
+        while self.slots.len() <= handle.index as usize {
+            let index = self.slots.len() as u32;
+            self.slots.push(Slot {
+                generation: 1,
+                state: SlotState::Free,
+            });
+            self.free.push(index);
+        }
+
+        let slot = &mut self.slots[handle.index as usize];
+        match slot.state {
+            SlotState::Live if slot.generation == handle.generation => Ok(()),
+            SlotState::Live => Err(SceneHandleError::Stale {
+                handle,
+                current_generation: slot.generation,
+            }),
+            SlotState::Free if slot.generation == handle.generation => {
+                slot.state = SlotState::Live;
+                self.free.retain(|index| *index != handle.index);
+                self.live_count += 1;
+                Ok(())
+            }
+            SlotState::Free => {
+                slot.generation = handle.generation;
+                slot.state = SlotState::Live;
+                self.free.retain(|index| *index != handle.index);
+                self.live_count += 1;
+                Ok(())
+            }
+            SlotState::Reserved | SlotState::Retiring(_) | SlotState::Exhausted => {
+                Err(SceneHandleError::NotLive(handle))
+            }
+        }
     }
 
     pub fn allocate_batch(&mut self, count: usize) -> Result<Vec<SceneHandle>, SceneCapacityError> {

@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-naga = { version = "30", features = ["spv-in"] }
+naga = { version = "30", features = ["spv-in", "wgsl-in"] }
 blake3 = { version = "1.8", default-features = false }
 prism_render_graph = { path = "../prism_render_graph" }
 prism_material_pcm = { path = "../prism_material_pcm" }
@@ -30,6 +30,7 @@ prism_render_driver = { path = "../prism_render_driver", features = ["std"] }
 flate2 = "1.0"
 # The wgpu backend, used only by the sparse-buffer upload test's real-device path.
 prism_render_driver_wgpu = { path = "../../os-backends/prism_render_driver_wgpu" }
+prism_render_driver_null = { path = "../../os-backends/prism_render_driver_null" }
 
 [lints]
 workspace = true

@@ -36,7 +36,7 @@
 //! closed forms.
 //!
 //! # Conventions
-//! * `no_std`: math via `bevy_math`; transcendentals via `bevy_math::ops`
+//! * `no_std`: math via `prism_math`; transcendentals via `prism_math::ops`
 //!   (never `f32::exp`); square roots via the `f32::sqrt` method.
 //! * All indices of refraction are clamped to be `>= 1` and all cosines to
 //!   `[1e-4, 1]`, so grazing angles and degenerate media never divide by zero
@@ -48,8 +48,8 @@
 //! * Every function is a deterministic, allocation-free pure function: no RNG,
 //!   no I/O, no GPU, no global state.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// Representative sampling wavelengths in nanometres for the R, G, and B
 /// channels respectively (`630`, `532`, `465` nm).  These are the classic

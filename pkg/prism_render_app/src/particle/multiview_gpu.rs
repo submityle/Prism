@@ -8,6 +8,7 @@ use crate::frame::{
     SurfaceViewGraphInput, SurfaceViewGraphStages,
 };
 use crate::queue::RenderQueues;
+use crate::surface_view_targets::SurfaceViewUpscaler;
 use crate::surface_views::{extract_surface_views, ExtractedSurfaceViews, SurfaceView};
 use crate::target::RenderTarget;
 use crate::visibility::{PrismCamera, PrismFrustum};
@@ -191,6 +192,7 @@ const PROJECTION_X: [f32; 2] = [-0.4, 0.4];
 struct Output {
     target: RenderTarget,
     cameras: [RenderTarget; 2],
+    upscaler: SurfaceViewUpscaler<WgpuDevice>,
 }
 
 impl Output {
@@ -200,6 +202,7 @@ impl Output {
             cameras: RECTS.map(|[_, _, width, height]| {
                 RenderTarget::new(device, Extent3d::new_2d(width, height))
             }),
+            upscaler: SurfaceViewUpscaler::new(Arc::new(device.clone())),
         }
     }
 
@@ -224,8 +227,8 @@ impl Output {
                 surface: *view,
                 queues: &queues,
                 lighting: None,
-                upscale_pipeline: prism_render_driver::RenderPipelineId::from_parts(30, 1),
-                upscale_bindings: prism_render_driver::BindGroupLayoutId::from_parts(31, 1),
+                upscale_pipeline: self.upscaler.pipeline(),
+                upscale_bindings: self.upscaler.bindings(),
             })
             .collect();
         let prepared = prepare_surface_view_graph(
@@ -246,6 +249,8 @@ impl Output {
             &BTreeMap::new(),
             frame,
             None,
+            None,
+            None,
             crate::TaaOutput::PrimaryWindow,
             &mut crate::TaaHistoryCache::default(),
         )?;
@@ -261,11 +266,14 @@ impl Output {
             .iter()
             .all(|(_, camera)| camera.particle_passes == 2));
         assert_eq!(stages.particle_passes, 4);
-        assert_eq!(stages.copy_passes, 2);
+        // Camera placement is a raster upscale into each output rectangle;
+        // the production surface graph intentionally has no transfer copies.
+        assert_eq!(stages.copy_passes, 0);
         Ok(graph)
     }
 
     fn destroy(self, device: &WgpuDevice) {
+        self.upscaler.destroy();
         for target in self.cameras {
             target.destroy(device);
         }
@@ -510,14 +518,19 @@ fn assert_image(pixels: &[[f32; 4]], width: u32, height: u32, expected_x: f32) -
     center_x
 }
 
-fn read_output(queue: &WgpuQueue, output: &Output, world_x: f32) -> [Vec<[f32; 4]>; 2] {
+fn read_output(
+    queue: &WgpuQueue,
+    target: &RenderTarget,
+    cameras: &[RenderTarget; 2],
+    world_x: f32,
+) -> [Vec<[f32; 4]>; 2] {
     let image = queue
-        .read_texture_rgba16f(output.target.texture(), OUTPUT_EXTENT[0], OUTPUT_EXTENT[1])
+        .read_texture_rgba16f(target.texture(), OUTPUT_EXTENT[0], OUTPUT_EXTENT[1])
         .expect("particle multiview composite readback must complete");
     let local: [_; 2] = core::array::from_fn(|camera| {
         let [_, _, width, height] = RECTS[camera];
         let pixels = queue
-            .read_texture_rgba16f(output.cameras[camera].texture(), width, height)
+            .read_texture_rgba16f(cameras[camera].texture(), width, height)
             .expect("particle multiview camera readback must complete");
         assert_image(&pixels, width, height, world_x + PROJECTION_X[camera]);
         pixels
@@ -529,10 +542,13 @@ fn read_output(queue: &WgpuQueue, output: &Output, world_x: f32) -> [Vec<[f32; 4
                 x >= *left && x < left + width && y >= *top && y < top + height
             }) {
                 let [left, top, width, _] = RECTS[camera];
-                assert_eq!(
-                    pixel,
-                    local[camera][((y - top) * width + x - left) as usize],
-                    "output camera copy misplaced/omitted at ({x}, {y})"
+                let expected = local[camera][((y - top) * width + x - left) as usize];
+                assert!(
+                    pixel
+                        .iter()
+                        .zip(expected)
+                        .all(|(actual, expected)| (actual - expected).abs() <= 0.003),
+                    "output camera copy misplaced/omitted at ({x}, {y}): actual={pixel:?}, expected={expected:?}"
                 );
             } else {
                 assert!(
@@ -678,8 +694,18 @@ fn physical_gpu_multioutput_cameras_execute_simulation_and_bridge_once() {
         // The first synchronization/readback occurs only AFTER both submissions.
         // Producer allocations and imported resource owners remain pinned here.
         let world_x = assert_gpu_buffers(&state, &queue.inner, tick);
-        let first = read_output(&queue.inner, &outputs[0], world_x);
-        let second = read_output(&queue.inner, &outputs[1], world_x);
+        let first = read_output(
+            &queue.inner,
+            &outputs[0].target,
+            &outputs[0].cameras,
+            world_x,
+        );
+        let second = read_output(
+            &queue.inner,
+            &outputs[1].target,
+            &outputs[1].cameras,
+            world_x,
+        );
         assert_eq!(
             first, second,
             "every output must receive both real camera images"

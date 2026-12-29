@@ -30,8 +30,9 @@
 //!   [`bevy_render::view::RetainedViewEntity`]) and the per-frame immediate
 //!   blocks, resolved into [`resources::ViewVolumetrics`].
 //! * [`bind_groups`] — the per-view scatter + integrate bind groups.
-//! * [`dispatch`] — the `Core3d` scheduling-system pass recording the scatter ->
-//!   integrate -> apply dispatches and the copy-back over `scene_color`.
+//! * [`dispatch`] — the packet producer and coordinator append boundary for the
+//!   four real passes: scatter, integrate, apply, and copy-back over
+//!   `scene_color`.
 
 mod abi;
 mod bind_groups;
@@ -44,7 +45,13 @@ mod settings;
 mod shader_tests;
 
 pub(crate) use bind_groups::prepare_volumetrics_bind_groups;
-pub(crate) use dispatch::volumetrics_pass;
+pub(crate) use bind_groups::ViewVolumetricsBindGroups;
+pub(crate) use dispatch::{
+    append_volumetrics_batch, volumetrics_pass, VolumetricsBatchAppendError,
+    VolumetricsBatchAppendResult, VolumetricsSceneFabricPacket, VolumetricsSceneFabricPackets,
+};
 pub(crate) use pipeline::init_volumetrics_pipeline;
+pub(crate) use pipeline::VolumetricsPipeline;
+pub(crate) use resources::ViewVolumetrics;
 pub(crate) use resources::{prepare_volumetrics_resources, VolumetricsTextureCache};
 pub(crate) use settings::PrismVolumetricsSettings;

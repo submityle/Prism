@@ -20,7 +20,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use bevy_math::{IVec2, UVec2, Vec2};
+use prism_math::{IVec2, UVec2, Vec2};
 
 /// A reverse-Z "nearest depth" pyramid: each mip cell holds the maximum device
 /// depth (nearest surface) of the finer texels it covers.
@@ -184,11 +184,11 @@ fn next_cell_boundary(start: Vec2, delta: Vec2, size: UVec2, t: f32) -> f32 {
 }
 
 fn libm_floorf(x: f32) -> f32 {
-    bevy_math::ops::floor(x)
+    prism_math::ops::floor(x)
 }
 
 fn libm_ceilf(x: f32) -> f32 {
-    -bevy_math::ops::floor(-x)
+    -prism_math::ops::floor(-x)
 }
 
 /// Marches the screen-space `start -> end` ray across the depth `pyramid`,

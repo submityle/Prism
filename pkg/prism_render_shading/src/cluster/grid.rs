@@ -17,9 +17,9 @@
 //!
 //! so `d(0) == near`, `d(dimensions.z) == far`, and `k` and `d` are exact
 //! inverses at the slice boundaries.  All transcendental calls go through
-//! [`bevy_math::ops`] so the CPU golden stays bit-reproducible across targets.
+//! [`prism_math::ops`] so the CPU golden stays bit-reproducible across targets.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// The froxel grid covering one camera's frustum.
 ///

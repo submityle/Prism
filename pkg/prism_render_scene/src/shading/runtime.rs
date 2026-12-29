@@ -81,6 +81,10 @@ pub struct PrismShadingSettings {
     /// view-space normal the SSR trace consumes (there is no G-buffer). Off by
     /// default.
     pub enable_ssr: bool,
+    /// Enables the production per-view RT dispatch. The dispatch is bounded to
+    /// one center-camera probe until a shading consumer requests a larger ray
+    /// batch, so enabling it never creates an implicit full-resolution budget.
+    pub enable_ray_tracing: bool,
     /// Enables the glossy-specular ReSTIR *reuse* pass. Requires `enable_ssr`
     /// and the visibility buffer: it reconstructs each pixel's view-space glossy
     /// point from the SSR prepass reverse-Z depth and packed `normal_roughness`,
@@ -284,6 +288,7 @@ impl Default for PrismShadingSettings {
             ibl_dfg_sample_count: 1024,
             ibl_prefilter_sample_count: 256,
             enable_ssr: false,
+            enable_ray_tracing: false,
             enable_spec_gi: false,
             spec_gi_temporal_m_cap: 32.0,
             spec_gi_roughness_cap_base: 32.0,

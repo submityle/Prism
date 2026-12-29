@@ -35,6 +35,8 @@ pub struct SurfaceView {
     pub order: i32,
     /// The camera's supplied matrix, without applying its pose a second time.
     pub clip_from_world: [[f32; 4]; 4],
+    /// Camera origin in the same render-local world space as the G-buffer.
+    pub view_position: [f32; 3],
     /// Last extraction's matrix when history is valid; otherwise current.
     pub previous_clip_from_world: [[f32; 4]; 4],
     /// Pixel rectangle `[x, y, width, height]`.
@@ -199,6 +201,11 @@ pub fn extract_surface_views(main: &mut World, render: &mut World) {
                 continue;
             }
         };
+        let view_position = main
+            .get::<GlobalTransform>(entity)
+            .expect("validate_camera admitted the global transform")
+            .translation()
+            .to_array();
         let incarnation = main
             .resource_mut::<SurfaceViewIncarnations>()
             .0
@@ -223,12 +230,13 @@ pub fn extract_surface_views(main: &mut World, render: &mut World) {
                 clear: ClearMode::ColorAndDepth,
                 order: 0,
                 clip_from_world,
+                view_position,
                 previous_clip_from_world: old.map_or(clip_from_world, |old| old.clip_from_world),
                 viewport: camera.viewport,
                 history_epoch: camera.history_epoch,
                 history_valid: old.is_some(),
                 resolution_scale: 1.0,
-                history_frames: 0,
+                history_frames: camera.history_frames,
                 exposure_stops: 0.0,
             },
         );
@@ -264,12 +272,18 @@ fn extract_published_surface_views(main: &World, render: &mut World, published: 
         .map(|params| (params.entity, params.clone()))
         .collect();
     for published_view in published.iter() {
-        let view = published_view.data;
+        let mut view = published_view.data;
         // Native scene transforms are absolute-world values. Match the
         // visibility bridge by converting the camera's origin-relative matrix
         // to that same coordinate space before validation and publication.
         let origin = view.world_origin.as_vec3();
         let matrix = columns(view.clip_from_world * Mat4::from_translation(-origin));
+        // Convert the pose in this extraction-local copy too: composite and
+        // directional material responses subtract it from absolute GBuffer P.
+        // Add in f64 before narrowing once; rounding the origin separately can
+        // lose a representable camera displacement near an f32 rounding tie.
+        view.world_from_view.translation =
+            (view.world_origin + view.world_from_view.translation.as_dvec3()).as_vec3();
         let error = match validate_matrix(matrix) {
             Err(true) => Some(SurfaceViewExtractError::SingularClipFromWorld),
             Err(false) => Some(SurfaceViewExtractError::NonFiniteClipFromWorld),
@@ -327,6 +341,7 @@ fn extract_published_surface_views(main: &World, render: &mut World, published: 
                 clear: view.clear,
                 order: view.order,
                 clip_from_world: matrix,
+                view_position: view.world_from_view.translation.to_array(),
                 previous_clip_from_world: prior.map_or(matrix, |old| old.clip_from_world),
                 viewport: [
                     view.viewport_px.origin[0],
@@ -355,6 +370,10 @@ fn extract_published_surface_views(main: &World, render: &mut World, published: 
     }
     render.insert_resource(extracted);
 }
+
+#[cfg(test)]
+#[path = "../text/unit/surface_view_world_origin.rs"]
+mod world_origin_tests;
 
 fn columns(matrix: Mat4) -> [[f32; 4]; 4] {
     [

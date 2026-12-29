@@ -24,14 +24,14 @@
 //!   NeighborMax stage from [`crate::gi::motion`] produces for motion blur).
 //! * Every function is a deterministic pure function: no RNG, IO, GPU, or
 //!   `unsafe`, and no allocation.
-//! * Transcendental functions, when needed, go through [`bevy_math::ops`]; the
+//! * Transcendental functions, when needed, go through [`prism_math::ops`]; the
 //!   polynomial `smoothstep` here needs none.
 //! * Defensive clamping is pervasive: radii/extents are forced non-negative,
 //!   divide-by-zero is guarded with explicit degenerate fallbacks, and every
 //!   return value is finite and (where it represents a weight) in `[0, 1]`.
 //!   No `NaN`/`inf` can escape even for `NaN`/`inf` inputs.
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 /// Lower bound used to detect a "degenerate" (effectively zero) radius or
 /// extent before dividing by it.

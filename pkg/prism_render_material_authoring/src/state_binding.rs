@@ -39,31 +39,43 @@
 //! pins a parameter to a fixed value that still participates in the state
 //! contract (and therefore in the content hash).
 //!
-//! # Rejected parameters
+//! # Rejected parameters and precedence
 //!
-//! Two parameter classes are refused at construction instead of being accepted
-//! and then quietly ignored:
+//! Non-scalar parameters ([`LayerParameter::SurfaceSchema`],
+//! [`LayerParameter::SurfaceContentHash`], [`LayerParameter::MediumAbsorption`])
+//! are refused at construction: they have no single `f32` to drive.
 //!
-//! * **non-scalar** parameters ([`LayerParameter::SurfaceSchema`],
-//!   [`LayerParameter::SurfaceContentHash`], [`LayerParameter::MediumAbsorption`])
-//!   have no single `f32` to drive;
-//! * **dynamic** parameters ([`LayerParameter::is_dynamic`], for example
-//!   [`LayerParameter::InterfaceRoughness`]) are runtime-overridden after
-//!   publication, so a baked binding would be silently shadowed. A binding set
-//!   that cannot be honoured is an authoring error, not a no-op.
+//! **Dynamic** parameters ([`LayerParameter::is_dynamic`], for example
+//! [`LayerParameter::InterfaceRoughness`]) are the interesting case, because
+//! they are runtime-overridden after publication and a baked value would be
+//! shadowed without the author noticing. [`StateBindingPrecedence`] makes that
+//! an explicit choice instead of a silent rejection:
 //!
-//! That leaves the static scalars — anisotropy, rotation, film IOR and film
-//! thickness — which is exactly the set whose change rebuilds the emitted
-//! program, i.e. the set a state graph can drive without contradicting the
-//! runtime override catalogue.
+//! * [`StateBindingPrecedence::BakeOnly`] (the default, and everything
+//!   [`StateBinding::new`] produces) refuses a dynamic parameter with
+//!   [`StateBindingError::DynamicParameter`];
+//! * [`StateBindingPrecedence::RuntimeOverrideWins`] accepts it: the binding
+//!   still writes the authored value into the stack, but a runtime override
+//!   published for that slot wins at draw time.
+//!
+//! With [`StateBindingPrecedence::BakeOnly`] that leaves the static scalars —
+//! anisotropy, rotation, film IOR and film thickness — which is exactly the set
+//! whose change rebuilds the emitted program.
 //!
 //! # XML shape
 //!
 //! ```xml
 //! <prism_state_bindings version="1">
 //!   <prism_state_binding kind="wetness" layer="0" parameter="film_thickness" min="0" max="200" />
+//!   <prism_state_binding kind="wetness" layer="1" parameter="interface_roughness" min="0" max="1" precedence="runtime_override_wins" />
 //! </prism_state_bindings>
 //! ```
+//!
+//! The optional `precedence` attribute is written only for
+//! [`StateBindingPrecedence::RuntimeOverrideWins`], so a
+//! [`StateBindingPrecedence::BakeOnly`] binding keeps the original byte
+//! spelling. A missing attribute decodes as `BakeOnly`; a present but unknown
+//! value is a malformed document rather than a silent fallback.
 //!
 //! [`StateBindingSet::from_xml`] treats the document as untrusted: the UTF-8
 //! byte length is bounded by [`MAX_STATE_BINDINGS_XML_BYTES`] before anything is
@@ -109,7 +121,68 @@ pub const STATE_BINDINGS_VERSION: u32 = 1;
 pub const MAX_STATE_BINDINGS_XML_BYTES: usize = 1_048_576;
 
 /// Version byte mixed into [`StateBindingSet::content_hash`].
-const HASH_SCHEMA_VERSION: u8 = 1;
+///
+/// Bumped from `1` when bindings gained a precedence: the per-binding encoding
+/// is now `(kind tag, layer, parameter name, precedence tag, range start bits,
+/// range end bits)`, so a digest produced by the previous layout would otherwise
+/// be indistinguishable from one produced by this one.
+const HASH_SCHEMA_VERSION: u8 = 2;
+
+/// Who wins when a binding targets a parameter a runtime override can publish.
+///
+/// [`LayerParameter::is_dynamic`] splits the catalogue in two: a dynamic
+/// parameter is delivered through a runtime override slot, so a published
+/// override shadows the value the binding baked in. [`Self::BakeOnly`] therefore
+/// rejects such a target instead of letting it be shadowed by surprise, while
+/// [`Self::RuntimeOverrideWins`] is the explicit choice to accept it: the
+/// binding still writes the authored value into the stack, but the override
+/// takes precedence at draw time and
+/// [`StateBindingSet::runtime_override_targets`] reports the relationship so a
+/// caller can surface it.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum StateBindingPrecedence {
+    /// The authored value is the only value: binding a dynamic parameter is
+    /// rejected with [`StateBindingError::DynamicParameter`].
+    #[default]
+    BakeOnly,
+    /// The binding writes the authored value, but a runtime override published
+    /// for that slot takes precedence at draw time.
+    RuntimeOverrideWins,
+}
+
+impl StateBindingPrecedence {
+    /// Every precedence, in declaration order.
+    pub const ALL: [Self; 2] = [Self::BakeOnly, Self::RuntimeOverrideWins];
+
+    /// Stable lowercase spelling used by the MaterialX extension.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BakeOnly => "bake_only",
+            Self::RuntimeOverrideWins => "runtime_override_wins",
+        }
+    }
+
+    /// Stable byte mixed into [`StateBindingSet::content_hash`].
+    const fn tag(self) -> u8 {
+        match self {
+            Self::BakeOnly => 0,
+            Self::RuntimeOverrideWins => 1,
+        }
+    }
+
+    /// Decodes the stable spelling; `None` for anything else.
+    ///
+    /// An absent attribute means [`Self::BakeOnly`], but the empty string is not
+    /// a spelling: a present-but-empty attribute is a malformed document rather
+    /// than an unstated precedence.
+    #[must_use]
+    pub fn from_xml_value(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|precedence| precedence.as_str() == text)
+    }
+}
 
 /// One binding: drive `parameter` of layer `layer` over `range` from `kind`.
 ///
@@ -124,10 +197,12 @@ pub struct StateBinding {
     layer: usize,
     parameter: LayerParameter,
     range: (f32, f32),
+    precedence: StateBindingPrecedence,
 }
 
 impl StateBinding {
-    /// Creates a binding, rejecting targets a baked binding cannot honour.
+    /// Creates a [`StateBindingPrecedence::BakeOnly`] binding, rejecting targets
+    /// a baked binding cannot honour.
     ///
     /// # Errors
     ///
@@ -154,11 +229,37 @@ impl StateBinding {
         parameter: LayerParameter,
         range: (f32, f32),
     ) -> Result<Self, StateBindingError> {
+        Self::new_with_precedence(
+            kind,
+            layer,
+            parameter,
+            range,
+            StateBindingPrecedence::BakeOnly,
+        )
+    }
+
+    /// Creates a binding with an explicit precedence.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::new`], except that
+    /// [`StateBindingPrecedence::RuntimeOverrideWins`] accepts a dynamic
+    /// parameter instead of rejecting it. The non-scalar, range and descriptor
+    /// checks are identical for both precisions: precedence only decides whether
+    /// a runtime override may shadow the baked value, never whether the
+    /// parameter can carry a scalar at all.
+    pub fn new_with_precedence(
+        kind: MaterialStateKind,
+        layer: usize,
+        parameter: LayerParameter,
+        range: (f32, f32),
+        precedence: StateBindingPrecedence,
+    ) -> Result<Self, StateBindingError> {
         let descriptor = parameter.descriptor();
         if descriptor.materialx_type != "float" {
             return Err(StateBindingError::NonScalarParameter { parameter });
         }
-        if descriptor.dynamic {
+        if descriptor.dynamic && precedence == StateBindingPrecedence::BakeOnly {
             return Err(StateBindingError::DynamicParameter { parameter });
         }
         if !range.0.is_finite() || !range.1.is_finite() || range.0 > range.1 {
@@ -184,6 +285,7 @@ impl StateBinding {
             layer,
             parameter,
             range,
+            precedence,
         })
     }
 
@@ -209,6 +311,27 @@ impl StateBinding {
     #[must_use]
     pub const fn range(&self) -> (f32, f32) {
         self.range
+    }
+
+    /// Precedence this binding declares against a runtime override.
+    #[must_use]
+    pub const fn precedence(&self) -> StateBindingPrecedence {
+        self.precedence
+    }
+
+    /// Returns `true` when a published runtime override for this slot takes
+    /// precedence over the baked value at draw time.
+    ///
+    /// This needs both [`StateBindingPrecedence::RuntimeOverrideWins`] and a
+    /// dynamic parameter: a static parameter has no runtime override slot, so
+    /// declaring the override as the winner for it is vacuous rather than
+    /// shadowable.
+    #[must_use]
+    pub const fn is_shadowable(&self) -> bool {
+        matches!(
+            self.precedence,
+            StateBindingPrecedence::RuntimeOverrideWins
+        ) && self.parameter.is_dynamic()
     }
 
     /// Resolves one raw state value into the bound parameter's value.
@@ -327,13 +450,14 @@ impl StateBindingSet {
     ///
     /// The encoding hashes the schema version byte, the binding count, and then
     /// every binding in `(layer, parameter)` order as `(kind tag, layer,
-    /// parameter name, range start bits, range end bits)`. Consequences:
+    /// parameter name, precedence tag, range start bits, range end bits)`.
+    /// Consequences:
     ///
     /// * two sets with the same bindings hash equally regardless of `push`
     ///   order;
-    /// * changing a kind, a target layer, a target parameter or either range
-    ///   bound changes the hash (floats are hashed by bit pattern, so `1.0` and
-    ///   `1.0 + 1e-7` differ);
+    /// * changing a kind, a target layer, a target parameter, the precedence or
+    ///   either range bound changes the hash (floats are hashed by bit pattern,
+    ///   so `1.0` and `1.0 + 1e-7` differ);
     /// * the hash is fixed forever: no randomized seed, no native endianness.
     #[must_use]
     pub fn content_hash(&self) -> u64 {
@@ -346,10 +470,32 @@ impl StateBindingSet {
             hasher.byte(binding.kind.tag());
             hasher.usize(binding.layer);
             hasher.text(binding.parameter.name());
+            hasher.byte(binding.precedence.tag());
             hasher.f32(binding.range.0);
             hasher.f32(binding.range.1);
         }
         hasher.finish()
+    }
+
+    /// `(layer, parameter)` pairs whose baked value a runtime override can
+    /// shadow at draw time, sorted by target.
+    ///
+    /// A pair is reported only when its binding declared
+    /// [`StateBindingPrecedence::RuntimeOverrideWins`] *and* the parameter is
+    /// dynamic: a static parameter has no runtime override slot, so the
+    /// declaration is vacuous there rather than shadowable. The order is the
+    /// canonical `(layer, parameter)` order used by [`Self::values_for`], so a
+    /// caller can render a stable list instead of one that follows `push` order.
+    #[must_use]
+    pub fn runtime_override_targets(&self) -> Vec<(usize, LayerParameter)> {
+        let mut targets: Vec<(usize, LayerParameter)> = self
+            .bindings
+            .iter()
+            .filter(|binding| binding.is_shadowable())
+            .map(|binding| (binding.layer, binding.parameter))
+            .collect();
+        targets.sort_unstable();
+        targets
     }
 
     /// Resolves every binding against `values`.
@@ -420,7 +566,12 @@ impl StateBindingSet {
     /// The output is deterministic: `export_materialx` writes attributes in
     /// `BTreeMap` order, so a binding renders as `<prism_state_binding
     /// kind="…" layer="…" max="…" min="…" parameter="…" />` and round-trips
-    /// through [`Self::from_xml`].
+    /// through [`Self::from_xml`]. A
+    /// [`StateBindingPrecedence::RuntimeOverrideWins`] binding adds exactly one
+    /// attribute, `precedence="runtime_override_wins"`, which sorts after
+    /// `parameter`; [`StateBindingPrecedence::BakeOnly`] stays byte-identical to
+    /// the pre-precedence form, so existing documents and their pin tests are
+    /// untouched.
     ///
     /// # Errors
     ///
@@ -445,14 +596,16 @@ impl StateBindingSet {
     ///
     /// * [`StateBindingError::ByteLimit`] for an oversized document;
     /// * [`StateBindingError::MalformedDocument`] for unparsable XML, an
-    ///   unexpected element shape or an unknown attribute;
+    ///   unexpected element shape, an unknown attribute or an unknown
+    ///   `precedence` value;
     /// * [`StateBindingError::MissingBindings`] /
     ///   [`StateBindingError::MultipleBindings`] for the wrong element count;
     /// * [`StateBindingError::UnknownKind`] / [`StateBindingError::UnknownParameter`]
     ///   for a name outside the catalogues;
     /// * [`StateBindingError::DuplicateBinding`] /
     ///   [`StateBindingError::TooManyBindings`] for the set invariants;
-    /// * the [`StateBinding::new`] range and parameter-class errors.
+    /// * the [`StateBinding::new_with_precedence`] range and parameter-class
+    ///   errors.
     pub fn from_xml(xml: &str) -> Result<Self, StateBindingError> {
         if xml.len() > MAX_STATE_BINDINGS_XML_BYTES {
             return Err(StateBindingError::ByteLimit {
@@ -594,6 +747,15 @@ impl StateBindingSet {
             );
             attributes.insert("min".to_owned(), binding.range.0.to_string());
             attributes.insert("max".to_owned(), binding.range.1.to_string());
+            // Written only for the non-default precedence: a document authored
+            // before precedence existed decodes as `BakeOnly`, so spelling that
+            // default out would churn every existing payload for no gain.
+            if binding.precedence != StateBindingPrecedence::BakeOnly {
+                attributes.insert(
+                    "precedence".to_owned(),
+                    binding.precedence.as_str().to_owned(),
+                );
+            }
             children.push(DocumentElement {
                 category: STATE_BINDING_CATEGORY.to_owned(),
                 name: None,
@@ -656,7 +818,10 @@ fn decode_binding(element: &DocumentElement) -> Result<StateBinding, StateBindin
         });
     }
     for key in element.attributes.keys() {
-        if !matches!(key.as_str(), "kind" | "layer" | "parameter" | "min" | "max") {
+        if !matches!(
+            key.as_str(),
+            "kind" | "layer" | "parameter" | "min" | "max" | "precedence"
+        ) {
             return Err(StateBindingError::MalformedDocument {
                 reason: format!("unknown binding attribute '{key}'"),
             });
@@ -678,7 +843,24 @@ fn decode_binding(element: &DocumentElement) -> Result<StateBinding, StateBindin
         })?;
     let min = read_bound(&element.attributes, "min")?;
     let max = read_bound(&element.attributes, "max")?;
-    StateBinding::new(kind, layer, parameter, (min, max))
+    // Absent means `BakeOnly`, which is also what every document authored
+    // before precedence existed says implicitly.
+    let precedence = match element.attributes.get("precedence") {
+        None => StateBindingPrecedence::BakeOnly,
+        Some(text) => StateBindingPrecedence::from_xml_value(text).ok_or_else(|| {
+            // Deliberately strict: silently decoding a typo as `BakeOnly` would
+            // reintroduce the surprise this field exists to remove.
+            StateBindingError::MalformedDocument {
+                reason: format!(
+                    "binding attribute 'precedence' must be one of {}, got '{text}'",
+                    StateBindingPrecedence::ALL
+                        .map(StateBindingPrecedence::as_str)
+                        .join(" or "),
+                ),
+            }
+        })?,
+    };
+    StateBinding::new_with_precedence(kind, layer, parameter, (min, max), precedence)
 }
 
 /// Reads a required attribute or reports the expected shape.

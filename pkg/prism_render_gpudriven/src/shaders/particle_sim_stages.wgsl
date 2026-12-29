@@ -21,6 +21,10 @@ struct Particle {
     alive: u32,
     particle_id: u32,
     emitter_id: u32,
+    ribbon_id: u32,
+    birth_lo: u32,
+    birth_hi: u32,
+    topology_flags: u32,
 };
 struct ForceEntry {
     kind: u32,
@@ -57,6 +61,10 @@ struct Contact { normal: vec3<f32>, penetration: f32, point: vec3<f32>, hit: boo
 @group(0) @binding(7) var<storage, read_write> event_cursors: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> channel_offsets: array<u32>;
 @group(0) @binding(9) var<storage, read_write> active_indices: array<u32>;
+// C flag vectors, C exclusive rank vectors, one total vector, block-sum levels.
+// Reset/mark_active overwrite flags before every scan. No checkpoint ownership.
+@group(0) @binding(10) var<storage, read_write> scratch: array<vec4<u32>>;
+var<workgroup> scan_values: array<vec4<u32>, 64>;
 
 const EPS: f32 = 1.0e-6;
 const FORCE_GRAVITY: u32 = 0u;
@@ -235,14 +243,11 @@ fn acceleration(pos: vec3<f32>, vel: vec3<f32>) -> vec3<f32> {
     }
     return finite3(sum);
 }
-fn emit_event(kind: u32, index: u32, pos: vec3<f32>, age: f32) {
-    let slot = atomicAdd(&control[0], 1u);
-    atomicAdd(&control[3u + kind], 1u);
-    if (slot < params.event_capacity) {
-        source_events[slot] = EventRecord(vec4<f32>(pos, age), kind, index, 0u, 0u);
-    } else {
-        atomicAdd(&control[7], 1u);
-    }
+fn emit_event(kind: u32, index: u32) {
+    // Each invocation owns one slot; each kind can occur at most once per tick.
+    // Spawn uses params.spawn_position, all other payloads use final particle
+    // position/age during scatter (collision and condition share that state).
+    scratch[index][kind] = 1u;
 }
 fn collision_radius(radius: f32) -> f32 {
     if (!finite1(radius)) { return 0.0; }
@@ -359,27 +364,66 @@ fn resolve(pos_in: vec3<f32>, vel_in: vec3<f32>, radius: f32, index: u32, age: f
         var tangent_after = vec3<f32>(0.0);
         if (dot(tangent, tangent) > EPS * EPS) { tangent_after = (tangent * (1.0 / tangent_speed)) * new_tangent_speed; }
         vel=n*vn_after+tangent_after;
-        emit_event(2u,index,pos,age);
+        emit_event(2u,index);
     }
     return CollisionResult(pos,vel,select(0u,1u,best.hit));
 }
 
 @compute @workgroup_size(64)
 fn reset(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x != 0u) { return; }
-    for (var i=0u;i<12u;i+=1u) { atomicStore(&control[i],0u); }
+    let i = gid.x;
+    if (i < params.capacity) {
+        scratch[i] = vec4<u32>(select(0u, 1u, particles[i].alive == 0u), 0u, 0u, 0u);
+        active_indices[i] = 0u;
+    }
+    if (i < params.event_capacity) {
+        let empty = EventRecord(vec4<f32>(0.0), 0u, 0u, 0u, 0u);
+        source_events[i] = empty;
+        for (var kind = 0u; kind < 4u; kind += 1u) {
+            compact_events[channel_offsets[kind] + i] = empty;
+        }
+    }
+    if (i != 0u) { return; }
+    // Advance by successful deterministic births from the preceding tick.
+    let previous_claims = atomicLoad(&control[1]);
+    let old_lo = atomicLoad(&control[9]);
+    let old_hi = atomicLoad(&control[10]);
+    let next_lo = old_lo + previous_claims;
+    let carry = select(0u, 1u, next_lo < old_lo);
+    if (carry != 0u && old_hi == 0xffffffffu) {
+        atomicStore(&control[11], 1u);
+    }
+    atomicStore(&control[9], next_lo);
+    atomicStore(&control[10], old_hi + carry);
+    for (var i=0u;i<9u;i+=1u) { atomicStore(&control[i],0u); }
     for (var i=0u;i<4u;i+=1u) { atomicStore(&event_cursors[i],0u); }
 }
 @compute @workgroup_size(64)
 fn spawn(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i=gid.x; if (i>=params.capacity) { return; }
-    if (particles[i].alive != 0u || atomicLoad(&control[1]) >= params.spawn_count) { return; }
-    let claim=atomicAdd(&control[1],1u);
-    if (claim>=params.spawn_count) { return; }
+    let base_lo = atomicLoad(&control[9]);
+    let base_hi = atomicLoad(&control[10]);
+    var count = min(params.spawn_count, scratch[params.capacity * 2u].x);
+    if (atomicLoad(&control[11]) != 0u) { count = 0u; }
+    if (base_hi == 0xffffffffu && count > 0u) {
+        let last_offset = 0xffffffffu - base_lo;
+        if (count - 1u > last_offset) { count = last_offset + 1u; }
+    }
+    if (i == 0u) { atomicStore(&control[1], count); }
+    let claim = scratch[params.capacity + i].x;
+    // Replace free flags with event flags before simulate. No invocation reads
+    // another slot's flags in this pass; ranks live in the separate C-entry run.
+    scratch[i] = vec4<u32>(0u);
+    if (particles[i].alive != 0u || claim >= count) { return; }
+    let birth_lo = base_lo + claim;
+    let carry = select(0u, 1u, birth_lo < base_lo);
+    particles[i].birth_lo = birth_lo;
+    particles[i].birth_hi = base_hi + carry;
+    particles[i].topology_flags = 1u;
     particles[i].position_age=vec4<f32>(params.spawn_position.xyz,0.0);
     particles[i].velocity_lifetime=vec4<f32>(params.spawn_velocity.xyz,params.spawn_lifetime);
     particles[i].radius=max(particles[i].radius,0.0); particles[i].alive=1u;
-    emit_event(0u,i,params.spawn_position.xyz,0.0);
+    emit_event(0u,i);
 }
 @compute @workgroup_size(64)
 fn simulate(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -395,26 +439,126 @@ fn simulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let new_age=age+dt;
     if (life>0.0 && new_age>=life) {
         particles[i].position_age=vec4<f32>(p,new_age); particles[i].velocity_lifetime=vec4<f32>(v,life); particles[i].alive=0u;
-        emit_event(1u,i,p,new_age); return;
+        emit_event(1u,i); return;
     }
     let collision=resolve(p,v,particles[i].radius,i,new_age); p=collision.position; v=collision.velocity;
-    if (params.condition_enabled!=0u && p.x>=params.condition_x) { emit_event(3u,i,p,new_age); }
+    if (params.condition_enabled!=0u && p.x>=params.condition_x) { emit_event(3u,i); }
     particles[i].position_age=vec4<f32>(p,new_age); particles[i].velocity_lifetime=vec4<f32>(v,life);
 }
 @compute @workgroup_size(64)
 fn compact(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i=gid.x; if (i>=params.capacity || particles[i].alive==0u) { return; }
-    let slot=atomicAdd(&control[2],1u); active_indices[slot]=i;
+    let i=gid.x;
+    if (i == 0u) { atomicStore(&control[2], scratch[params.capacity * 2u].x); }
+    if (i>=params.capacity || particles[i].alive==0u) { return; }
+    active_indices[scratch[params.capacity + i].x] = i;
 }
 @compute @workgroup_size(64)
 fn event_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i=gid.x; let count=min(atomicLoad(&control[0]),params.event_capacity); if (i>=count) { return; }
-    let e=source_events[i]; if (e.kind>=4u) { return; }
-    let local=atomicAdd(&event_cursors[e.kind],1u);
-    let max_per_channel=arrayLength(&compact_events)/4u;
-    if (local<max_per_channel) {
-        let out_index=channel_offsets[e.kind]+local;
-        compact_events[out_index]=e;
-        atomicAdd(&control[8],1u);
-    } else { atomicAdd(&control[7],1u); }
+    let i=gid.x;
+    if (i == 0u) {
+        let totals = scratch[params.capacity * 2u];
+        let count = totals.x + totals.y + totals.z + totals.w;
+        atomicStore(&control[0], count);
+        for (var kind = 0u; kind < 4u; kind += 1u) {
+            atomicStore(&control[3u + kind], totals[kind]);
+        }
+        let retained = min(count, params.event_capacity);
+        atomicStore(&control[7], count - retained);
+        atomicStore(&control[8], retained);
+    }
+    if (i >= params.capacity) { return; }
+    let flags = scratch[i];
+    let ranks = scratch[params.capacity + i];
+    var rank = ranks.x + ranks.y + ranks.z + ranks.w;
+    for (var kind = 0u; kind < 4u; kind += 1u) {
+        if (flags[kind] == 0u) { continue; }
+        if (rank < params.event_capacity) {
+            var payload = particles[i].position_age;
+            if (kind == 0u) { payload = vec4<f32>(params.spawn_position.xyz, 0.0); }
+            let event = EventRecord(payload, kind, i, 0u, 0u);
+            source_events[rank] = event;
+            compact_events[channel_offsets[kind] + ranks[kind]] = event;
+            // A commutative maximum reports the deterministic selected prefix;
+            // it never allocates a slot or affects ordering/overflow selection.
+            atomicMax(&event_cursors[kind], ranks[kind] + 1u);
+        }
+        rank += 1u;
+    }
+}
+
+fn inclusive_scan(value: vec4<u32>, lane: u32) -> vec4<u32> {
+    scan_values[lane] = value;
+    workgroupBarrier();
+    for (var offset = 1u; offset < 64u; offset *= 2u) {
+        var preceding = vec4<u32>(0u);
+        if (lane >= offset) { preceding = scan_values[lane - offset]; }
+        workgroupBarrier();
+        scan_values[lane] += preceding;
+        workgroupBarrier();
+    }
+    return scan_values[lane];
+}
+
+fn ceil_groups(count: u32) -> u32 {
+    return count / 64u + select(0u, 1u, count % 64u != 0u);
+}
+
+fn scan_count(level: u32) -> u32 {
+    var count = params.capacity;
+    for (var current = 0u; current <= level; current += 1u) { count = ceil_groups(count); }
+    return count;
+}
+
+fn scan_offset(level: u32) -> u32 {
+    var offset = params.capacity * 2u + 1u;
+    for (var current = 0u; current < level; current += 1u) { offset += scan_count(current); }
+    return offset;
+}
+
+@compute @workgroup_size(64)
+fn prefix(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let i = group.x * 64u + lane;
+    var value = vec4<u32>(0u);
+    if (i < params.capacity) { value = scratch[i]; }
+    let sum = inclusive_scan(value, lane);
+    if (i < params.capacity) { scratch[params.capacity + i] = sum - value; }
+    if (lane == 63u) {
+        if (params.capacity > 64u) { scratch[scan_offset(0u) + group.x] = sum; }
+        else { scratch[params.capacity * 2u] = sum; }
+    }
+}
+
+fn scan_sums(level: u32, group: u32, lane: u32) {
+    let i = group * 64u + lane;
+    let count = scan_count(level);
+    let base = scan_offset(level);
+    var value = vec4<u32>(0u);
+    if (i < count) { value = scratch[base + i]; }
+    let sum = inclusive_scan(value, lane);
+    if (i < count) { scratch[base + i] = sum - value; }
+    if (lane == 63u) {
+        if (count > 64u) { scratch[scan_offset(level + 1u) + group] = sum; }
+        else { scratch[params.capacity * 2u] = sum; }
+    }
+}
+
+fn add_offsets(level: u32, i: u32) {
+    if (i >= scan_count(level)) { return; }
+    scratch[scan_offset(level) + i] += scratch[scan_offset(level + 1u) + i / 64u];
+}
+
+@compute @workgroup_size(64)
+fn finalize_prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < params.capacity && params.capacity > 64u) {
+        scratch[params.capacity + i] += scratch[scan_offset(0u) + i / 64u];
+    }
+}
+
+@compute @workgroup_size(64)
+fn mark_active(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < params.capacity) {
+        scratch[i] = vec4<u32>(select(0u, 1u, particles[i].alive != 0u), 0u, 0u, 0u);
+    }
 }

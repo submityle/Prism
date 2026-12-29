@@ -31,7 +31,7 @@
 //! * All helpers are deterministic, allocation-free (no RNG/IO/GPU/unsafe),
 //!   defend against zero-extent boxes and non-finite inputs, and never emit NaN.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Rec.709 luma primaries, shared with the `denoise` sibling modules.
 const LUMA_R: f32 = 0.2126;
@@ -447,8 +447,8 @@ mod tests {
         let raw = s.minmax_aabb();
         let var = s.variance_aabb(1.0);
         // componentwise containment
-        assert!(var.min.cmpge(raw.min).all());
-        assert!(var.max.cmple(raw.max).all());
+        assert!(var.min.x >= raw.min.x && var.min.y >= raw.min.y && var.min.z >= raw.min.z);
+        assert!(var.max.x <= raw.max.x && var.max.y <= raw.max.y && var.max.z <= raw.max.z);
     }
 
     #[test]

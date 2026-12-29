@@ -152,6 +152,7 @@ pub(crate) fn apply_extracted_scene_changes(
     let mut allocated_handles = Vec::new();
     let mut allocation_failures = 0_u32;
     let mut geometry_binding_failures = 0_u32;
+    let mut material_binding_failures = 0_u32;
     buffers.set_upload_budget(upload_settings.budget);
 
     for (entity, mut extracted) in &mut changed {
@@ -188,11 +189,23 @@ pub(crate) fn apply_extracted_scene_changes(
         }
         let material = if extracted.material != SceneMaterialHandle::default() {
             extracted.material
+        } else if let Some(asset) = extracted.material_asset {
+            let Some(material) = materials.material_handle(asset) else {
+                // An authored asset handle is a hard dependency. Keep an
+                // existing scene record untouched until the material
+                // extractor publishes the asset; never hide this state behind
+                // the default material row.
+                material_binding_failures += 1;
+                if newly_allocated {
+                    let _ = scene.cancel_allocation(handle);
+                }
+                continue;
+            };
+            material
         } else {
-            extracted
-                .material_asset
-                .and_then(|asset| materials.material_handle(asset))
-                .unwrap_or(prism_render_material::FALLBACK_MATERIAL_HANDLE)
+            // No authored material component means the documented default
+            // material path, which is distinct from a missing authored asset.
+            prism_render_material::FALLBACK_MATERIAL_HANDLE
         };
         let record = instance_record(&extracted, geometry, material);
         if scene.mirror().get(handle).is_some() {
@@ -248,6 +261,7 @@ pub(crate) fn apply_extracted_scene_changes(
     let transaction = transaction.finish();
     diagnostics.allocation_failures = allocation_failures;
     diagnostics.geometry_binding_failures = geometry_binding_failures;
+    diagnostics.material_binding_failures = material_binding_failures;
     if !transaction.operations.is_empty() {
         let report = scene.apply_entity_transaction(&mut buffers, &transaction);
         let upload = buffers.last_upload_plan();

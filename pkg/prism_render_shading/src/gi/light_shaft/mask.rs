@@ -35,12 +35,12 @@
 //!   results are finite and non-negative.
 //! * `sigma_z` is clamped to a small positive floor so the Gaussian never
 //!   divides by zero; a non-finite depth tap is dropped from the blend.
-//! * Transcendental maths goes through [`bevy_math::ops`] ([`ops::exp`]); every
+//! * Transcendental maths goes through [`prism_math::ops`] ([`ops::exp`]); every
 //!   function is deterministic: no RNG, I/O, GPU, or `unsafe`.
 
 use alloc::vec::Vec;
 
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 /// Smallest depth sigma used by the bilateral weight; guards divide-by-zero and
 /// keeps the Gaussian well-conditioned.

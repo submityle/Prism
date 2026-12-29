@@ -26,7 +26,7 @@
 //! Everything is pure `f32` maths mirrored arm-for-arm by
 //! `shaders/tonemap.wesl`, so the CPU golden and the GPU twin agree.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Rec. 709 luminance weights (linear sRGB primaries), reused for the `AgX` look
 /// saturation grade.

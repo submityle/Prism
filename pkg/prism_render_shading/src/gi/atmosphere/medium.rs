@@ -24,10 +24,10 @@
 //!   (`σ_s`) per channel, because extinction folds in absorption.
 //! * Every coefficient is finite and non-negative (never `NaN`); non-finite or
 //!   non-positive scale heights fall back to a surface density of `0`.
-//! * Transcendental maths goes through [`bevy_math::ops`]. Every method is a
+//! * Transcendental maths goes through [`prism_math::ops`]. Every method is a
 //!   deterministic pure function with no RNG, I/O, GPU, or `unsafe`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Physically based layered atmosphere parameters (kilometre / per-kilometre).
 ///

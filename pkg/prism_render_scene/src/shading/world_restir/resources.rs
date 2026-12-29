@@ -66,8 +66,7 @@ pub(crate) struct ViewWorldRestir {
     /// (not ping-ponged -- the inject pass clears it to the empty sentinel each
     /// frame, then open-address claims a slot per visible point). Sized in
     /// lockstep with each reservoir buffer so slot `i` of the table is guarded
-    /// by entry `i` here. Bound at the inject group's `@binding(2)` once the
-    /// inject bind group lands (a follow-up slice).
+    /// by entry `i` here. Bound at the production inject group's `@binding(2)`.
     slot_state: Buffer,
     /// Resident slot count this pair was allocated for (clamped to at least
     /// `1`); the dispatch extent and the only reallocation trigger.
@@ -155,7 +154,7 @@ pub(crate) fn prepare_world_restir_reservoirs(
         // Inject claim-guard array: one `atomic<u32>` per slot, same slot count
         // as each reservoir buffer. STORAGE so the inject pass binds it atomic
         // read-write; COPY_DST so the per-frame empty-sentinel clear can be
-        // scheduled before the inject dispatch (a follow-up slice).
+        // scheduled before the inject dispatch.
         let slot_state = device.create_buffer(&BufferDescriptor {
             label: Some("prism world-space ReSTIR slot state"),
             size: settings.slot_state_buffer_size(),

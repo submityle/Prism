@@ -28,15 +28,15 @@
 //! * `dispersion` is a unitless strength in `[0, 1]`; `0` disables chromatic
 //!   splitting (all channels share the base index) and `1` is the strongest
 //!   fringing the model allows.
-//! * `no_std`: math via `bevy_math`; the power function via
-//!   `bevy_math::ops::powf` and base-2 log via `bevy_math::ops::log2` (never
+//! * `no_std`: math via `prism_math`; the power function via
+//!   `prism_math::ops::powf` and base-2 log via `prism_math::ops::log2` (never
 //!   `f32::powf`).  Nothing is allocated.
 //! * All inputs are defensively clamped; every result is finite, non-negative,
 //!   and the LOD / kernel mappings are monotonically non-decreasing in
 //!   roughness.  No `NaN`, no infinity.
 //! * Every function is a deterministic, allocation-free pure function.
 
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 /// Smallest index of refraction accepted; physical dielectrics have `n >= 1`.
 const MIN_IOR: f32 = 1.0;

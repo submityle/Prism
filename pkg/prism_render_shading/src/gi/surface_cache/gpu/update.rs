@@ -26,7 +26,7 @@
 //! Provenance: standard confidence-weighted temporal accumulation with
 //! disocclusion reset; no Unreal Engine source or derived code.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::surface_cache::gpu::abi::{
     GpuSurfelUpdateInput, GpuSurfelUpdateParams, GpuSurfelUpdateResult,

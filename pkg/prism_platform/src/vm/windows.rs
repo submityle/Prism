@@ -328,6 +328,7 @@ pub(super) fn protect(ptr: *mut u8, len: usize, prot: Protection) -> Result<()> 
 }
 
 pub(super) fn release(region: Region, _huge: bool) {
+    debug_assert!(region.base_len >= region.len);
     // SAFETY: `region.base` is the original `VirtualAlloc` base; `MEM_RELEASE`
     // with a zero size releases the entire reservation exactly once, from
     // `Drop`.

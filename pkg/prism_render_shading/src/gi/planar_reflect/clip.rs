@@ -24,11 +24,11 @@
 //!   normal/offset, orienting it so the kept half-space faces the camera.
 //!
 //! # Conventions
-//! * `no_std`: math via `bevy_math`; no `alloc`.  Only `abs`/`signum`-style
+//! * `no_std`: math via `prism_math`; no `alloc`.  Only `abs`/`signum`-style
 //!   scalar ops are used; no transcendentals.
 //! * Clip-space depth is `[0, 1]` with `z_ndc = 0` at the near plane and `1` at
 //!   the far plane (reverse-Z is *not* assumed; a standard forward mapping is).
-//! * The projection matrix is column-major (`bevy_math` convention) and maps a
+//! * The projection matrix is column-major (`prism_math` convention) and maps a
 //!   view-space point `v` to clip space via `proj.mul_vec4(v.extend(1.0))`, so
 //!   clip component `i` equals `proj.row(i) · v`.
 //! * The view-space plane `C` must be oriented so the half-space the camera
@@ -39,7 +39,7 @@
 //!   near-zero scaling denominator makes [`oblique_near_clip`] return the
 //!   *unmodified* projection (a safe no-op) rather than emitting `NaN`.
 
-use bevy_math::{Mat4, Vec3, Vec4};
+use prism_math::{Mat4, Vec3, Vec4};
 
 /// Smallest absolute value of the Lengyel scaling denominator `C·Q` that is
 /// treated as usable; below this the rewrite is skipped (degenerate geometry).

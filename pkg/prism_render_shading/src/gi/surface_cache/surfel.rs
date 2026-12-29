@@ -19,12 +19,12 @@
 //!   safe value (zero coverage, identity orientation) rather than emitting
 //!   `NaN`.  A point exactly at the disc centre with a matching normal has
 //!   coverage `1`; a point beyond the radius has radial weight `0`.
-//! * Transcendentals go through [`bevy_math::ops`] (never `f32::exp`), matching
+//! * Transcendentals go through [`prism_math::ops`] (never `f32::exp`), matching
 //!   the crate-wide no-`std` numerical contract.  `sqrt` uses the inherent
 //!   `f32::sqrt`.
 //! * All helpers are deterministic pure functions (no RNG / IO / GPU / unsafe).
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Smallest surfel radius; keeps every radial / axial division finite.
 const MIN_RADIUS: f32 = 1.0e-6;

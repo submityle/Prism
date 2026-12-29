@@ -37,7 +37,7 @@
 //! * Pure, deterministic, `no_std`-friendly: no RNG, IO, GPU, or `unsafe`, no
 //!   allocation (the Sobel pass streams over the borrowed slice).
 //! * Only `x.sqrt()` is needed (for the gradient magnitude); no
-//!   [`bevy_math::ops`] transcendental is required.
+//!   [`prism_math::ops`] transcendental is required.
 //! * Defensive clamping is pervasive.  A tile that is too small to run a 3×3
 //!   Sobel (`width < 3 || height < 3`), is mis-sized (`len != width * height`),
 //!   or contains any non-finite sample falls back to the finest rate

@@ -117,7 +117,6 @@ impl SyncError {
             raw_os_error: error.raw_os_error(),
         }
     }
-
 }
 
 impl fmt::Display for SyncError {

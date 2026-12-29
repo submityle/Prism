@@ -82,6 +82,33 @@ impl RetainedScene {
         self.nodes.is_empty()
     }
 
+    /// Visits the actual retained layout in paint order, using absolute logical
+    /// coordinates. Input adapters can associate these boxes with semantic
+    /// element keys without independently estimating text or panel geometry.
+    /// The order includes every node, exactly as [`Self::to_draw_list`] traverses
+    /// it, including nodes that do not emit paint commands.
+    pub fn visit_layout(&self, mut visitor: impl FnMut(BackendId, Rect)) {
+        if let Some(root) = self.root {
+            self.visit_node_layout(root, Point::ZERO, &mut visitor);
+        }
+    }
+
+    fn visit_node_layout(
+        &self,
+        id: BackendId,
+        origin: Point<f32>,
+        visitor: &mut impl FnMut(BackendId, Rect),
+    ) {
+        let Some(node) = self.nodes.get(&id.0) else {
+            return;
+        };
+        let absolute = Point::new(origin.x + node.location.x, origin.y + node.location.y);
+        visitor(id, Rect::new(absolute, node.size));
+        for &child in &node.children {
+            self.visit_node_layout(child, absolute, visitor);
+        }
+    }
+
     /// Lowers the current tree into an absolute, paint-ordered [`DrawList`].
     ///
     /// Traversal is pre-order (parent painted before children) following each

@@ -72,6 +72,30 @@ impl DeviceFabric {
         )
     }
 
+    /// Compiles an active slice with frame-local layouts for resources whose
+    /// extent or byte range is owned by the host graph.
+    pub fn compile_active_with_template_overrides(
+        &self,
+        templates: &[ResourceTemplate],
+        overrides: &[ResourceTemplate],
+        frame: u64,
+        bindings: &[FrameResourceBinding],
+        items: &[FrameRenderItem],
+        active_passes: &[PassKey],
+        fulfilled_dependencies: &[PassKey],
+        limits: GraphLimits,
+    ) -> Result<CompiledFeatureGraph, FabricCompileError> {
+        ResourceTemplates::new_with_overrides(&self.catalog, templates, overrides)?.compile_active(
+            &self.selection,
+            frame,
+            bindings,
+            items,
+            active_passes,
+            fulfilled_dependencies,
+            limits,
+        )
+    }
+
     /// Expands explicitly object-scoped accesses under this device's frozen
     /// catalog/selection. Pass admission and shared services remain unchanged.
     pub fn compile_active_instanced(
@@ -103,7 +127,7 @@ impl DeviceFabric {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame_graph::ResourceLifetime;
+    use prism_render_graph::frame_graph::ResourceLifetime;
 
     const FRAME_FEATURE: FeatureId = FeatureId(800);
     const FRAME_VARIANT: VariantId = VariantId(800);

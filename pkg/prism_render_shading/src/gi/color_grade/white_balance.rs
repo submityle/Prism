@@ -32,14 +32,14 @@
 //! # Conventions
 //! * Pure deterministic `f32` maths — no RNG, IO, GPU, `unsafe` or allocation.
 //! * No transcendental functions are needed: every stage is polynomial or
-//!   rational, so no [`bevy_math::ops`] import is required here.
-//! * Matrices are [`bevy_math::Mat3`] built row-major via [`mat3_from_rows`] so
-//!   `Mat3::mul_vec3` evaluates `row · v`; colours are [`bevy_math::Vec3`].
+//!   rational, so no [`prism_math::ops`] import is required here.
+//! * Matrices are [`prism_math::Mat3`] built row-major via [`mat3_from_rows`] so
+//!   `Mat3::mul_vec3` evaluates `row · v`; colours are [`prism_math::Vec3`].
 //! * Defensive clamping throughout: temperatures are clamped to the Krystek
 //!   validity range, denominators are guarded against zero, and outputs are
 //!   clamped to `>= 0`, so no input can produce `NaN`.
 
-use bevy_math::{Mat3, Vec3};
+use prism_math::{Mat3, Vec3};
 
 /// Lowest correlated colour temperature (Kelvin) the Krystek fit is valid for.
 pub const MIN_CCT_K: f32 = 1000.0;

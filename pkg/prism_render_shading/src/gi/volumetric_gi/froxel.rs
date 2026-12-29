@@ -32,9 +32,9 @@
 //!   clamps its result into range, so the helpers never divide by zero, never
 //!   index out of bounds, and never return `NaN`.
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
-//!   and no `unsafe`.  Transcendental maths goes through [`bevy_math::ops`].
+//!   and no `unsafe`.  Transcendental maths goes through [`prism_math::ops`].
 
-use bevy_math::{ops, Mat4, UVec3, Vec3};
+use prism_math::{ops, Mat4, UVec3, Vec3};
 
 /// Smallest positive scalar used to keep frustum maths well-conditioned.
 const EPS: f32 = 1.0e-6;
@@ -336,7 +336,10 @@ mod tests {
         let f = Vec3::new(5.5, 2.5, 7.5);
         let p = g.froxel_to_view(f);
         let back = g.view_to_froxel(p);
-        assert!((back - f).abs().max_element() < 1e-2, "f={f} back={back}");
+        assert!(
+            (back - f).abs().max_element() < 1e-2,
+            "f={f:?} back={back:?}"
+        );
         // Depth component matches the slice centre's depth.
         assert!((p.z - g.slice_depth(7.5)).abs() < 1e-3);
     }
@@ -368,7 +371,10 @@ mod tests {
         let f = Vec3::new(6.5, 4.5, 12.5);
         let world = g.froxel_to_world(&eye, f);
         let back = g.world_to_froxel(&eye, world);
-        assert!((back - f).abs().max_element() < 1e-2, "f={f} back={back}");
+        assert!(
+            (back - f).abs().max_element() < 1e-2,
+            "f={f:?} back={back:?}"
+        );
     }
 
     #[test]
@@ -381,7 +387,10 @@ mod tests {
         let f = Vec3::new(8.5, 1.5, 20.5);
         let world = g.froxel_to_world(&world_from_view, f);
         let back = g.world_to_froxel(&view_from_world, world);
-        assert!((back - f).abs().max_element() < 1e-2, "f={f} back={back}");
+        assert!(
+            (back - f).abs().max_element() < 1e-2,
+            "f={f:?} back={back:?}"
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@
 //!
 //! # Conventions
 //! * Deterministic pure functions, no RNG / IO / GPU / unsafe / global state.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent method.
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent method.
 //! * Inputs are floored where a curve expects non-negative light; luminance
 //!   outputs are clamped to `[0, 1]`. No path can emit `NaN` or `inf`.
 //!
@@ -32,7 +32,7 @@
 //! * Mertens, Kautz & Van Reeth, "Exposure Fusion", Pacific Graphics 2007 —
 //!   contrast / saturation / well-exposedness quality weights.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use super::bilateral::BaseDetail;
 use super::luminance::{exp_luminance, log_luminance};

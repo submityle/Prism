@@ -33,7 +33,7 @@
 //!   is the user's sampling callback — and defends against zero steps,
 //!   non-finite depths and degenerate windows, never returning `NaN`.
 
-use bevy_math::{ops, Vec2};
+use prism_math::{ops, Vec2};
 
 /// Clamps a self-shadow depth bias into a safe sub-thickness range.
 ///

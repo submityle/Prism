@@ -50,9 +50,9 @@ mod tests {
 
     #[test]
     fn default_is_the_identity_matrix() {
-        // A defaulted record is only ever used as the never-referenced
-        // placeholder slice on a page-less frame (so the dynamic uniform buffer
-        // is non-empty and its bind group stays valid). `#[derive(Default)]`
+        // The default value supplies a valid neutral slice on a page-less frame;
+        // the dynamic uniform buffer remains non-empty and its bind group stays
+        // valid. `#[derive(Default)]`
         // yields `Mat4`'s default, the identity, which is a well-formed matrix
         // that is trivially valid to upload and bind even though no draw ever
         // selects it.

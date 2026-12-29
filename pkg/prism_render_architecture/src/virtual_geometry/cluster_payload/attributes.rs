@@ -1,11 +1,11 @@
-//! CLST v3 lossless attribute footer; geometry offsets remain identical to v2.
+//! CLST v3 lossless attribute footer appended to the quantized geometry section.
 
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use prism_render_driver::VertexFormat;
 
-use super::{encode_cluster_payload, ClusterPayloadError, STATIC_CLUSTER_PAYLOAD_VERSION};
+use super::{encode_quantized_geometry, ClusterPayloadError};
 use crate::gpu_scene::SceneBounds;
 
 /// Maximum total vertex attributes, including the quantized position.
@@ -29,7 +29,7 @@ pub struct ClusterVertexAttribute {
 
 /// Encodes CLST v3 with quantized positions and lossless vertex attributes.
 ///
-/// After the v2 geometry bytes, zero padding aligns the footer to four bytes.
+/// After the quantized geometry bytes, zero padding aligns the footer to four bytes.
 /// The footer is `position_location:u32, count:u16, reserved:u16`, followed by
 /// entries sorted by shader location. Each entry is
 /// `name_len:u16, format_tag:u16, location:u32, data_len:u32`, UTF-8 name,
@@ -44,8 +44,7 @@ pub fn encode_cluster_payload_with_attributes(
     attributes: &[ClusterVertexAttribute],
 ) -> Result<Vec<u8>, ClusterPayloadError> {
     validate_attributes(positions.len(), position_shader_location, attributes)?;
-    let mut bytes = encode_cluster_payload(bounds, positions, indices)?;
-    bytes[4..6].copy_from_slice(&STATIC_CLUSTER_PAYLOAD_VERSION.to_le_bytes());
+    let mut bytes = encode_quantized_geometry(bounds, positions, indices)?;
     pad_to_word(&mut bytes);
     bytes.extend_from_slice(&position_shader_location.to_le_bytes());
     bytes.extend_from_slice(&(attributes.len() as u16).to_le_bytes());

@@ -17,5 +17,8 @@ default = []
 # deterministic order. Off by default so the crate stays `no_std + alloc`.
 parallel = []
 
+[dev-dependencies]
+prism_render_driver_null = { path = "../../os-backends/prism_render_driver_null" }
+
 [lints]
 workspace = true

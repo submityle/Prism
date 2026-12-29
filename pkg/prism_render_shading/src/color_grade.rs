@@ -34,7 +34,7 @@
 //! arm-for-arm by `shaders/color_grade.wesl` (same operation order, same
 //! constants) so the CPU golden and the GPU twin agree.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Rec. 709 luma weights (linear `sRGB` primaries), used by the saturation mix.
 pub const COLOR_GRADE_LUMA_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];

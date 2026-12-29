@@ -232,7 +232,7 @@ pub fn compute_cascade_matrices(
 mod tests {
     use super::*;
     use crate::shadow::cascade::compute_cascade_splits;
-    use bevy_math::ops;
+    use prism_math::ops;
 
     /// Builds a right-handed perspective inverse-view-projection for a camera at
     /// the origin looking down `-z`, matching wgpu clip (`z` in `[0, 1]`).

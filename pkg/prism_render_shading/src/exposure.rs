@@ -33,7 +33,7 @@
 //! Everything is pure `f32` maths mirrored arm-for-arm by
 //! `shaders/exposure.wesl`, so the CPU golden and the GPU twin agree.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Reflected-light meter calibration constant `K` (Canon/Nikon 12.5). Relates a
 /// measured average luminance to EV100 via `EV100 = log2(L * 100 / K)`.

@@ -100,7 +100,8 @@ impl StaticShadeTimeContext {
         node: impl Into<String>,
         value: TypedValue,
     ) {
-        self.image_samples.insert((graph.into(), node.into()), value);
+        self.image_samples
+            .insert((graph.into(), node.into()), value);
     }
 
     /// Insert a named surface attribute for a custom provider-backed node.

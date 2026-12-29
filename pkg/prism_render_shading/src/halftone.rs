@@ -19,13 +19,13 @@
 //! * [`dot_coverage`] — anti-aliased inside/outside test for the dot disc.
 //! * [`apply_halftone`] — the full pass, disabled -> identity.
 //!
-//! Only `sin`/`cos` are transcendental; they go through [`bevy_math::ops`] for
+//! Only `sin`/`cos` are transcendental; they go through [`prism_math::ops`] for
 //! libm determinism (the `clippy.toml` disallows the `f32` intrinsics). The
 //! smoothstep is written out as `t*t*(3 - 2t)` and squares as `x*x` so the CPU
 //! golden and GPU twin stay bit-identical; `sqrt`/`floor`/`fract`/`clamp` are
 //! permitted and used directly.
 
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 /// Rec. 709 luma weights, shared with the GPU twin.
 pub const HALFTONE_LUMA_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];
@@ -67,7 +67,7 @@ pub fn luminance(c: Vec3) -> f32 {
 
 /// Rotate `p` by `angle` radians (counter-clockwise) into the dot-screen frame.
 ///
-/// Uses [`bevy_math::ops::sin`] / [`bevy_math::ops::cos`] for libm determinism.
+/// Uses [`prism_math::ops::sin`] / [`prism_math::ops::cos`] for libm determinism.
 /// It is a rigid rotation, so it preserves length.
 #[must_use]
 pub fn rotate2d(p: Vec2, angle: f32) -> Vec2 {

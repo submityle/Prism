@@ -22,7 +22,7 @@
 //! * Froxels use an exponential depth slicing; scattering uses Henyey-Greenstein
 //!   phase + Beer-Lambert transmittance.
 //! * All helpers are deterministic CPU golden pure functions (no RNG/IO/GPU/unsafe).
-//! * Transcendental maths goes through [`bevy_math::ops`]; every result is
+//! * Transcendental maths goes through [`prism_math::ops`]; every result is
 //!   finite, clamped, and never `NaN`.
 
 pub mod froxel;

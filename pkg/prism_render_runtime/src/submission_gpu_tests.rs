@@ -308,6 +308,46 @@ fn execute_owned_gpu_clone_preserves_buffers_through_completion_and_readback() {
 }
 
 #[test]
+fn execute_tracked_gpu_reports_verifiable_graph_telemetry() {
+    let Some(runtime) = hardware_runtime_or_skip() else {
+        return;
+    };
+    let CopyFrame {
+        graph,
+        upload,
+        readback,
+    } = transfer_frame(&runtime);
+
+    let value = runtime.execute_tracked(graph).expect("real GPU submission");
+    assert_eq!(value, 1);
+    let telemetry = runtime.telemetry();
+    assert_eq!(telemetry.submitted_graphs, 1);
+    assert!(telemetry
+        .gpu_passes_submitted
+        .is_some_and(|passes| passes >= 3));
+    assert_eq!(telemetry.logical_queue_waits, 0);
+    assert!(telemetry.peak_graph_resource_bytes > 0);
+    assert!(telemetry
+        .latest_record_cpu_ms
+        .is_some_and(|value| value.is_finite()));
+    assert!(telemetry
+        .latest_submit_cpu_ms
+        .is_some_and(|value| value.is_finite()));
+    assert!(telemetry
+        .latest_pass_throughput_per_sec
+        .is_some_and(|throughput| throughput.is_finite() && throughput > 0.0));
+    assert_eq!(telemetry.latest_gpu_time_ms, None);
+    assert_eq!(telemetry.gpu_resident_bytes, None);
+
+    assert!(
+        runtime.wait_idle(),
+        "real queue completion must be confirmed"
+    );
+    runtime.device().destroy_buffer(upload);
+    runtime.device().destroy_buffer(readback);
+}
+
+#[test]
 fn execute_owned_gpu_early_drop_completes_copies_and_retires_callback_resources() {
     let Some(runtime) = hardware_runtime_or_skip() else {
         return;

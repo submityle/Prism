@@ -28,7 +28,7 @@
 //!   normal is its `z` component. `wo`/`wi` point away from the surface.
 //! * `roughness ∈ [0, 1]`, floored at [`MIN_ROUGHNESS`]; it is used directly
 //!   (perceptually linear), not squared.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent method. Every routine is a deterministic pure function (no RNG,
 //!   I/O, GPU, globals, or `unsafe`) and clamps defensively so it never returns
 //!   `NaN` or infinity.
@@ -38,8 +38,8 @@
 //! * Neubelt & Pettineo 2013, *Crafting a Next-Gen Material Pipeline for
 //!   The Order: 1886*.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::FRAC_1_PI;
+use prism_math::{ops, Vec3};
 
 use super::charlie::v_neubelt;
 

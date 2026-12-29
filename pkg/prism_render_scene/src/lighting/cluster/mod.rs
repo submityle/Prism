@@ -3,7 +3,7 @@
 //! This submodule mirrors the CPU golden
 //! [`assign_lights_to_clusters`](prism_render_shading::assign_lights_to_clusters)
 //! onto the GPU.  [`extract`] captures the active camera's froxel-grid view;
-//! [`build`] turns the extracted punctual lights and that view into the three
+//! [`build`] turns renderer-supplied punctual lights and that view into the three
 //! flat tables described by [`abi`]; [`buffers`] streams them into storage
 //! buffers; [`bindings`] exposes the read-only bind group; and [`systems`]
 //! drives the per-frame build/upload/bind lifecycle.  The resolve pass consumes

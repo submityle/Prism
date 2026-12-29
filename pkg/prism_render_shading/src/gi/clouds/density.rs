@@ -28,7 +28,7 @@
 //! * Density grows monotonically with coverage and with the base-shape noise,
 //!   and the erosion step can only *reduce* density — never increase it.
 //! * Pure deterministic functions, no RNG / I/O / GPU / `unsafe`, and no
-//!   transcendental maths (so no [`bevy_math::ops`] dependency is needed here).
+//!   transcendental maths (so no [`prism_math::ops`] dependency is needed here).
 
 /// Affine remap of `v` from `[in_lo, in_hi]` onto `[out_lo, out_hi]`.
 ///

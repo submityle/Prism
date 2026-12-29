@@ -29,7 +29,7 @@
 //! * All helpers are deterministic and allocation-free (no RNG/IO/GPU/unsafe),
 //!   floor sizes to one texel, sanitize non-finite inputs, and never emit NaN.
 
-use bevy_math::{ops, IVec2, Vec2, Vec3};
+use prism_math::{ops, IVec2, Vec2, Vec3};
 
 /// Smallest texture extent (per axis) the samplers will address.
 const MIN_TEXTURE_SIZE: f32 = 1.0;

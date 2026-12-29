@@ -1,7 +1,6 @@
 //! Declaration lowering only. Scheduling, SSA, barriers and aliasing delegate
 //! to `GpuFrameGraphBuilder`, including the producer-first declaration ordering.
 use super::*;
-use crate::frame_graph::*;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
@@ -10,6 +9,7 @@ use alloc::{
 };
 use core::fmt;
 pub use prism_render_graph::capacity::GraphLimits;
+use prism_render_graph::frame_graph::*;
 use prism_render_graph::{ExecutionPlan, LogicalResource};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -207,7 +207,29 @@ impl<'a> ResourceTemplates<'a> {
         catalog: &'a FeatureCatalog,
         templates: &[ResourceTemplate],
     ) -> Result<Self, FabricCompileError> {
-        Self::new_with_object_accesses(catalog, templates, &[])
+        // The catalog owns the object-scope contract. The default constructor
+        // must carry that contract into validation; dropping it here makes a
+        // built-in catalog fail before any frame can be compiled.
+        let object_accesses: Vec<_> = catalog.object_accesses().values().copied().collect();
+        Self::new_with_object_accesses(catalog, templates, &object_accesses)
+    }
+
+    /// Build a frame template table while replacing device-default layouts
+    /// with the exact dimensions and byte ranges owned by the current host.
+    /// Static catalog templates remain useful for validation and fixtures, but
+    /// external resources must be compiled against their real frame layout.
+    pub fn new_with_overrides(
+        catalog: &'a FeatureCatalog,
+        templates: &[ResourceTemplate],
+        overrides: &[ResourceTemplate],
+    ) -> Result<Self, FabricCompileError> {
+        let object_accesses: Vec<_> = catalog.object_accesses().values().copied().collect();
+        Self::new_with_object_accesses_and_overrides(
+            catalog,
+            templates,
+            &object_accesses,
+            overrides,
+        )
     }
 
     /// Accesses absent from this explicit table retain shared semantics. A key
@@ -216,6 +238,15 @@ impl<'a> ResourceTemplates<'a> {
         catalog: &'a FeatureCatalog,
         templates: &[ResourceTemplate],
         object_accesses: &[ObjectResourceAccess],
+    ) -> Result<Self, FabricCompileError> {
+        Self::new_with_object_accesses_and_overrides(catalog, templates, object_accesses, &[])
+    }
+
+    pub fn new_with_object_accesses_and_overrides(
+        catalog: &'a FeatureCatalog,
+        templates: &[ResourceTemplate],
+        object_accesses: &[ObjectResourceAccess],
+        overrides: &[ResourceTemplate],
     ) -> Result<Self, FabricCompileError> {
         let mut result = Self {
             catalog,
@@ -234,6 +265,19 @@ impl<'a> ResourceTemplates<'a> {
             if result.templates.insert(template.key, template).is_some() {
                 return Err(FabricCompileError::DuplicateTemplate(template.key));
             }
+        }
+        let mut overridden = BTreeSet::new();
+        for &template in overrides {
+            if !declared.contains(&template.key) {
+                return Err(FabricCompileError::UndeclaredTemplate(template.key));
+            }
+            if template.layout.size().is_none() || !template.alignment.is_power_of_two() {
+                return Err(FabricCompileError::InvalidLayout(template.key));
+            }
+            if !overridden.insert(template.key) {
+                return Err(FabricCompileError::DuplicateTemplate(template.key));
+            }
+            result.templates.insert(template.key, template);
         }
         for key in declared {
             if !result.templates.contains_key(&key) {
@@ -316,16 +360,33 @@ impl<'a> ResourceTemplates<'a> {
             let &(feature, pass) = passes
                 .get(&declaration.pass)
                 .ok_or_else(|| invalid.clone())?;
-            let domain = feature.domain.ok_or_else(|| invalid.clone())?;
             let usage = pass
                 .accesses
                 .get(declaration.ordinal)
                 .ok_or_else(|| invalid.clone())?;
+            let domain = declaration.domain.or(feature.domain);
+            let Some(domain) = domain else {
+                return Err(invalid);
+            };
             // Object storage belongs to a subsystem, never a shared service output.
             let ResourceOwner::Feature(owner) = usage.key.owner() else {
                 return Err(invalid);
             };
-            if self.catalog.feature(owner).and_then(|owner| owner.domain) != Some(domain)
+            if self
+                .catalog
+                .feature(owner)
+                .is_some_and(|feature| feature.kind.is_service())
+            {
+                // Service outputs are shared provider products, never
+                // per-object storage. Instantiating one would alias a
+                // provider-owned resource under an object identity.
+                return Err(invalid);
+            }
+            if self
+                .catalog
+                .feature(owner)
+                .and_then(|owner| owner.domain)
+                .is_some_and(|owner_domain| owner_domain != domain)
                 || !declaration.layout.accepts(
                     self.templates[&usage.key].layout,
                     self.templates[&usage.key].layout,
@@ -1134,23 +1195,35 @@ impl<'a> ResourceTemplates<'a> {
         item: &FrameRenderItem,
     ) -> Result<(), FabricCompileError> {
         if let DomainPayload::Resource(payload) = item.payload {
-            // A current-frame domain payload must actually occur in a pass, not
-            // merely be present in the resource declaration table/history map.
             let identity = self
                 .object_resources
                 .contains_key(&payload.resource)
                 .then(|| {
                     ObjectResourceIdentity::new(item.object_id, item.history_key, payload.role)
                 });
-            let address = ResourceAddress {
-                key: payload.resource,
-                frame: graph.frame,
-                identity,
+            let (template, referenced) = if let Some(identity) = identity {
+                // Object payloads describe the semantic stream, while a
+                // lagged access is physically bound to the previous frame.
+                // Validate against the exact compiled access instead of
+                // manufacturing a current-frame address for history reads.
+                let access = graph
+                    .passes
+                    .iter()
+                    .filter(|pass| pass.domain().is_none_or(|domain| domain == item.domain))
+                    .flat_map(|pass| pass.accesses())
+                    .find(|access| {
+                        access.identity == Some(identity)
+                            && access.declaration.key == payload.resource
+                    })
+                    .ok_or(FabricCompileError::PayloadNotReferenced(payload.resource))?;
+                (graph.resources[access.resource.0 as usize].template, true)
+            } else {
+                let address = ResourceAddress::shared(payload.resource, graph.frame);
+                let id = graph
+                    .resource_id_at(address)
+                    .ok_or(FabricCompileError::PayloadNotReferenced(payload.resource))?;
+                (graph.resources[id.0 as usize].template, true)
             };
-            let id = graph
-                .resource_id_at(address)
-                .ok_or(FabricCompileError::PayloadNotReferenced(payload.resource))?;
-            let template = graph.resources[id.0 as usize].template;
             if payload.lifetime != template.lifetime
                 || payload.layout != template.layout
                 || payload.size != template.layout.size().expect("validated layout")
@@ -1164,7 +1237,12 @@ impl<'a> ResourceTemplates<'a> {
             {
                 return Err(FabricCompileError::PayloadDomainMismatch(payload.resource));
             }
-            if !accesses.contains(&(address, item.domain as u32)) {
+            if identity.is_none()
+                && !accesses.contains(&(
+                    ResourceAddress::shared(payload.resource, graph.frame),
+                    item.domain as u32,
+                ))
+            {
                 return Err(FabricCompileError::PayloadNotReferenced(payload.resource));
             }
         }

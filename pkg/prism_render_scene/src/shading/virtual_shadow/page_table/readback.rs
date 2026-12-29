@@ -20,7 +20,7 @@ use std::sync::{
 };
 
 use bevy_ecs::prelude::*;
-use bevy_math::Vec2;
+use bevy_math::Vec2 as BevyVec2;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     render_resource::{
@@ -39,6 +39,7 @@ use super::pages::VsmRenderPage;
 use super::resources::{
     ViewVsmPageTable, ViewVsmRenderPages, VirtualShadowMapDriver, VsmPageTableBufferCache,
 };
+use prism_math::Vec2;
 
 /// Render-world resource holding each view's in-flight page-request readback.
 #[derive(Resource, Default)]
@@ -189,14 +190,14 @@ pub(crate) fn collect_vsm_page_readback(
             continue;
         };
         let ReadbackState::Mapping(in_flight) = state else {
-            // Copy queued but not yet mapped: keep it for map_submitted.
+            // Copy queued and awaiting mapping: keep it for map_submitted.
             states.insert(retained, state);
             continue;
         };
         match in_flight.receiver.try_recv() {
             Ok(Ok(())) => {}
             Err(mpsc::TryRecvError::Empty) => {
-                // Mapping not ready yet: re-insert and try again next frame.
+                // Mapping is still pending: re-insert and try again next frame.
                 states.insert(retained, ReadbackState::Mapping(in_flight));
                 continue;
             }
@@ -217,13 +218,16 @@ pub(crate) fn collect_vsm_page_readback(
         let clipmap = vsm_settings.clipmap();
         let camera_light_space = Vec2::new(pending.camera_x, pending.camera_y);
         let keys = request_keys(&clipmap, camera_light_space, pending.light, &bitmap);
-        let drive = driver.drive(
+        let marked_slots = bitmap.iter().filter(|&&mark| mark != 0).count() as u32;
+        let mut drive = driver.drive(
             retained,
             *vsm_settings,
             pending.light,
             camera_light_space,
             &keys,
         );
+        driver.record_marked_slots(retained, marked_slots);
+        drive.diagnostics.marked_slots = marked_slots;
         let slot_count = drive.page_table.len() as u32;
         let buffer = table_cache.upload(&device, &queue, retained, &drive.page_table);
         let render_pages = drive.render_pages;
@@ -237,12 +241,12 @@ pub(crate) fn collect_vsm_page_readback(
             .map(|page: &VsmRenderPage| BridgePage {
                 physical_page: page.physical_page,
                 atlas_tile_origin: page.atlas_tile_origin,
-                world_origin: page.world_origin,
+                world_origin: BevyVec2::new(page.world_origin.x, page.world_origin.y),
                 world_size: page.world_size,
                 level: page.level,
             })
             .collect();
-        bridge.store(retained, buffer.clone(), slot_count, bridge_pages);
+        bridge.store(retained, buffer.clone(), bridge_pages);
         if let Some(&entity) = entity_by_retained.get(&retained) {
             commands.entity(entity).insert((
                 ViewVsmPageTable { buffer, slot_count },

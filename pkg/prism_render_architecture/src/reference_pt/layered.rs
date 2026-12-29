@@ -62,6 +62,43 @@ impl LayerSpec {
     }
 }
 
+/// A two-sided dielectric interface used by an explicit composed layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterfaceSpec {
+    /// Refractive index on the incident-side medium.
+    pub eta_a: f32,
+    /// Refractive index on the transmitted-side medium.
+    pub eta_b: f32,
+}
+
+impl InterfaceSpec {
+    /// Creates a dielectric interface.
+    #[must_use]
+    pub const fn new(eta_a: f32, eta_b: f32) -> Self {
+        Self { eta_a, eta_b }
+    }
+}
+
+/// A homogeneous absorbing medium between the two sides of a composed layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediumSpec {
+    /// Per-channel Beer-Lambert absorption coefficient.
+    pub absorption: Vec3,
+    /// One-way physical thickness in scene units.
+    pub thickness: f32,
+}
+
+impl MediumSpec {
+    /// Creates a homogeneous medium.
+    #[must_use]
+    pub const fn new(absorption: Vec3, thickness: f32) -> Self {
+        Self {
+            absorption,
+            thickness,
+        }
+    }
+}
+
 /// An opaque or already-resolved terminal transport response.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerminalResponse {
@@ -103,6 +140,25 @@ pub enum LayerNode {
         /// The response behind the slab.
         bottom: Box<LayerNode>,
     },
+    /// An ordered composition retaining both responses, the interface, and
+    /// the intervening absorbing medium.
+    ComposedLayer {
+        /// Response nearest the incident side.
+        top: Box<LayerNode>,
+        /// Response on the far side of the interface and medium.
+        bottom: Box<LayerNode>,
+        /// Interface separating the two responses.
+        interface: InterfaceSpec,
+        /// Medium traversed between the two responses.
+        medium: MediumSpec,
+    },
+    /// A geometric coverage wrapper that leaves transport coefficients alone.
+    Coverage {
+        /// Transport response whose coverage is being masked.
+        surface: Box<LayerNode>,
+        /// Geometric coverage in `[0, 1]`.
+        coverage: f32,
+    },
     /// An area-weighted mixture of two responses.
     Mix {
         /// First response in the mixture.
@@ -127,6 +183,31 @@ impl LayerNode {
         Self::Layer {
             top,
             bottom: Box::new(bottom),
+        }
+    }
+
+    /// Composes two responses while retaining the interface and medium inputs.
+    #[must_use]
+    pub fn composed_layer(
+        top: Self,
+        bottom: Self,
+        interface: InterfaceSpec,
+        medium: MediumSpec,
+    ) -> Self {
+        Self::ComposedLayer {
+            top: Box::new(top),
+            bottom: Box::new(bottom),
+            interface,
+            medium,
+        }
+    }
+
+    /// Applies geometric coverage without scaling the transport response.
+    #[must_use]
+    pub fn coverage(surface: Self, coverage: f32) -> Self {
+        Self::Coverage {
+            surface: Box::new(surface),
+            coverage,
         }
     }
 
@@ -188,6 +269,8 @@ pub enum LayerError {
     InvalidCoverage,
     /// A layer IOR was not finite or positive.
     InvalidIor,
+    /// A composed-layer interface IOR was not finite or positive.
+    InvalidInterface,
     /// A layer thickness was not finite or non-negative.
     InvalidThickness,
     /// A layer absorption coefficient was not finite or non-negative.
@@ -210,6 +293,7 @@ impl core::fmt::Display for LayerError {
             Self::InvalidCosine => "incidence cosine must be finite and in (0, 1]",
             Self::InvalidCoverage => "coverage must be finite and in [0, 1]",
             Self::InvalidIor => "layer IOR must be finite and positive",
+            Self::InvalidInterface => "composed-layer interface IORs must be finite and positive",
             Self::InvalidThickness => "layer thickness must be finite and non-negative",
             Self::InvalidAbsorption => "layer absorption must be finite and non-negative",
             Self::InvalidMixWeight => "mix weight must be finite and in [0, 1]",
@@ -261,7 +345,7 @@ impl LayeredReference {
             reflectance: response.reflectance,
             transmittance: response.transmittance,
             absorbed: response.absorbed,
-            coverage: self.coverage,
+            coverage: (self.coverage * response.coverage).clamp(0.0, 1.0),
         })
     }
 
@@ -349,6 +433,21 @@ fn validate_node(node: &LayerNode, depth: usize, count: &mut usize) -> Result<()
             validate_layer(*top)?;
             validate_node(bottom, depth + 1, count)
         }
+        LayerNode::ComposedLayer {
+            top,
+            bottom,
+            interface,
+            medium,
+        } => {
+            validate_interface(*interface)?;
+            validate_medium(*medium)?;
+            validate_node(top, depth + 1, count)?;
+            validate_node(bottom, depth + 1, count)
+        }
+        LayerNode::Coverage { surface, coverage } => {
+            validate_coverage(*coverage)?;
+            validate_node(surface, depth + 1, count)
+        }
         LayerNode::Mix {
             left,
             right,
@@ -374,6 +473,32 @@ fn validate_layer(layer: LayerSpec) -> Result<(), LayerError> {
         || layer.absorption.x < 0.0
         || layer.absorption.y < 0.0
         || layer.absorption.z < 0.0
+    {
+        return Err(LayerError::InvalidAbsorption);
+    }
+    Ok(())
+}
+
+fn validate_interface(interface: InterfaceSpec) -> Result<(), LayerError> {
+    if !interface.eta_a.is_finite()
+        || !interface.eta_b.is_finite()
+        || interface.eta_a <= 0.0
+        || interface.eta_b <= 0.0
+    {
+        Err(LayerError::InvalidInterface)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_medium(medium: MediumSpec) -> Result<(), LayerError> {
+    if !medium.thickness.is_finite() || medium.thickness < 0.0 {
+        return Err(LayerError::InvalidThickness);
+    }
+    if !medium.absorption.is_finite()
+        || medium.absorption.x < 0.0
+        || medium.absorption.y < 0.0
+        || medium.absorption.z < 0.0
     {
         return Err(LayerError::InvalidAbsorption);
     }
@@ -409,6 +534,22 @@ fn evaluate_node(node: &LayerNode, cos_i: f32) -> Result<LayerResponse, LayerErr
             let front = slab_response(*top, cos_i)?;
             let back = evaluate_node(bottom, cos_i)?;
             Ok(add_layers(front, back))
+        }
+        LayerNode::ComposedLayer {
+            top,
+            bottom,
+            interface,
+            medium,
+        } => {
+            let front = evaluate_node(top, cos_i)?;
+            let interface = composed_interface_response(*interface, *medium, cos_i)?;
+            let back = evaluate_node(bottom, cos_i)?;
+            Ok(add_layers(front, add_layers(interface, back)))
+        }
+        LayerNode::Coverage { surface, coverage } => {
+            let mut response = evaluate_node(surface, cos_i)?;
+            response.coverage = (response.coverage * *coverage).clamp(0.0, 1.0);
+            Ok(response)
         }
         LayerNode::Mix {
             left,
@@ -476,6 +617,62 @@ fn slab_response(layer: LayerSpec, cos_i: f32) -> Result<LayerResponse, LayerErr
         coverage: 1.0,
     };
     Ok(with_absorbed(response))
+}
+
+/// Evaluates the explicit interface plus its absorbing medium as a bounded
+/// two-boundary slab. The interface and medium remain separate in the public
+/// node so an optical IR consumer cannot accidentally discard either input.
+fn composed_interface_response(
+    interface: InterfaceSpec,
+    medium: MediumSpec,
+    cos_i: f32,
+) -> Result<LayerResponse, LayerError> {
+    validate_interface(interface)?;
+    validate_medium(medium)?;
+
+    let sin2_t = (1.0 - cos_i * cos_i) * interface.eta_a * interface.eta_a
+        / (interface.eta_b * interface.eta_b);
+    if sin2_t >= 1.0 {
+        return Ok(LayerResponse {
+            reflectance: Vec3::ONE,
+            transmittance: Vec3::ZERO,
+            absorbed: Vec3::ZERO,
+            coverage: 1.0,
+        });
+    }
+    let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+    let distance = medium.thickness / cos_t.max(COS_EPS);
+    if !distance.is_finite() {
+        return Err(LayerError::InvalidOpticalDepth);
+    }
+    let attenuation = absorption_transmittance(medium.absorption, distance);
+    let front_fresnel = fresnel_dielectric(cos_i, interface.eta_a, interface.eta_b);
+    let back_fresnel = fresnel_dielectric(cos_t, interface.eta_b, interface.eta_a);
+    let round_trip = front_fresnel * back_fresnel;
+    let x = interface_channel(attenuation.x, front_fresnel, back_fresnel, round_trip);
+    let y = interface_channel(attenuation.y, front_fresnel, back_fresnel, round_trip);
+    let z = interface_channel(attenuation.z, front_fresnel, back_fresnel, round_trip);
+    Ok(with_absorbed(LayerResponse {
+        reflectance: Vec3::new(x.0, y.0, z.0),
+        transmittance: Vec3::new(x.1, y.1, z.1),
+        absorbed: Vec3::ZERO,
+        coverage: 1.0,
+    }))
+}
+
+fn interface_channel(
+    attenuation: f32,
+    front_fresnel: f32,
+    back_fresnel: f32,
+    round_trip: f32,
+) -> (f32, f32) {
+    let round_trip_attenuation = round_trip * attenuation * attenuation;
+    let denominator = (1.0 - round_trip_attenuation).max(COS_EPS);
+    let reflectance = front_fresnel
+        + (1.0 - front_fresnel) * (1.0 - front_fresnel) * back_fresnel * attenuation * attenuation
+            / denominator;
+    let transmittance = (1.0 - front_fresnel) * (1.0 - back_fresnel) * attenuation / denominator;
+    (reflectance, transmittance.clamp(0.0, 1.0))
 }
 
 fn channelwise_slab_reflectance(absorption: Vec3, distance: f32, fresnel: f32) -> Vec3 {
@@ -568,7 +765,7 @@ fn mix_response(left: LayerResponse, right: LayerResponse, weight: f32) -> Layer
         reflectance,
         transmittance,
         absorbed: Vec3::ZERO,
-        coverage: 1.0,
+        coverage: left.coverage * left_weight + right.coverage * weight,
     })
 }
 

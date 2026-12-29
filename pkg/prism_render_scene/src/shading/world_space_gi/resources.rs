@@ -130,8 +130,10 @@ pub(crate) fn prepare_world_space_gi_textures(
 
         // Probe grid + count follow the golden `probe_grid_dims` / `probe_count`
         // so the CPU reference and the device allocation agree exactly.
-        let probe_grid = probe_grid_dims(size, settings.tile);
-        let count = probe_count(size, settings.tile).max(1);
+        let probe_extent = prism_math::UVec2::new(size.x, size.y);
+        let native_probe_grid = probe_grid_dims(probe_extent, settings.tile);
+        let probe_grid = UVec2::new(native_probe_grid.x, native_probe_grid.y);
+        let count = probe_count(probe_extent, settings.tile).max(1);
 
         let probe_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("prism world-space GI probes"),

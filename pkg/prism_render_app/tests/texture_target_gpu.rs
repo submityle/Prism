@@ -97,7 +97,8 @@ fn external_camera_target_is_a_real_graph_attachment_and_readback_source() {
     assert!(runtime.wait_idle());
     let pixels = runtime
         .queue()
-        .read_texture_rgba16f(texture, extent.width, extent.height);
+        .read_texture_rgba16f(texture, extent.width, extent.height)
+        .expect("external camera target GPU readback must complete");
     assert_eq!(pixels.len(), (extent.width * extent.height) as usize);
     assert!(pixels.iter().all(|pixel| {
         (pixel[0] - 2.0).abs() < 0.002

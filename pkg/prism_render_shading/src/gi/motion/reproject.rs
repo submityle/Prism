@@ -26,7 +26,7 @@
 //! # Conventions
 //! * `clip_from_world` is the full view-projection `Mat4`; a world point `p` maps
 //!   to clip space as `clip = clip_from_world * vec4(p, 1)` (column-vector,
-//!   `glam` / `bevy_math` convention).
+//!   `glam` / `prism_math` convention).
 //! * Clip → NDC divides by `clip.w`; when `|w|` is at or below `w_epsilon`
 //!   (point on/behind the camera plane) the projection is *degenerate* and the
 //!   endpoint is reported invalid rather than dividing by (near-)zero.
@@ -43,7 +43,7 @@
 //!   sanitized, `|w| <= w_epsilon` falls back to an invalid/zero result, and no
 //!   path can emit a `NaN`.
 
-use bevy_math::{Mat4, Vec2, Vec3, Vec4};
+use prism_math::{Mat4, Vec2, Vec3, Vec4};
 
 /// Default clip-space `w` magnitude below which a projection is treated as
 /// degenerate (point on or behind the camera plane).

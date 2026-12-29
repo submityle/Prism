@@ -3,6 +3,9 @@
 use std::time::Duration;
 
 use prism_ecs::prelude::{Entity, Resource};
+use prism_render_architecture::diagnostics::counters::{
+    NativeLatencySample, NativeLatencyStats, NativeLatencyWindow,
+};
 use prism_render_architecture::diagnostics::{FrameCounters, FrameStats, FrameWindow};
 
 use crate::intent::RenderViewport;
@@ -89,6 +92,34 @@ pub struct RenderFrameStats {
     pub frame_window: FrameWindow,
     /// Most recent CPU render-frame duration in milliseconds.
     pub latest_cpu_frame_ms: Option<f32>,
+    /// Bounded CPU-observed native submission/completion latency samples.
+    ///
+    /// This contains no GPU timestamp data: GPU execution time remains
+    /// unavailable until the RHI supplies timestamp-query results.
+    pub native_latency_window: NativeLatencyWindow,
+    /// Cumulative command-buffer passes submitted to a real GPU backend.
+    /// `None` is explicit: the active backend cannot execute GPU work.
+    pub gpu_passes_submitted: Option<u64>,
+    /// Cumulative logical dependency waits admitted by submitted graphs.
+    pub logical_queue_waits: u64,
+    /// Largest transient graph heap planned by a submitted graph.
+    /// This is not a driver-reported residency measurement.
+    pub peak_graph_resource_bytes: u64,
+    /// CPU record time for the latest graph submission.
+    pub latest_record_cpu_ms: Option<f32>,
+    /// CPU queue submission time for the latest graph submission.
+    pub latest_submit_cpu_ms: Option<f32>,
+    /// CPU time spent waiting for the frame pacer before the latest submission.
+    pub latest_queue_wait_cpu_ms: Option<f32>,
+    /// Latest submitted-pass throughput measured over CPU record plus submit.
+    pub latest_pass_throughput_per_sec: Option<f32>,
+    /// Latest planned-resource throughput measured over CPU record plus submit.
+    pub latest_resource_throughput_bytes_per_sec: Option<f32>,
+    /// GPU timestamp duration, unavailable until the RHI supplies timestamps.
+    pub latest_gpu_time_ms: Option<f32>,
+    /// GPU residency, unavailable until the backend supplies residency data.
+    pub gpu_resident_bytes: Option<u64>,
+    runtime_submitted_graphs: u64,
     /// The viewport of the most recently recorded frame, empty or not.
     pub last_viewport: RenderViewport,
     /// The receipt for the most recently attempted frame graph execution.
@@ -177,6 +208,18 @@ impl Default for RenderFrameStats {
             ember_compute_passes_recorded: 0,
             frame_window: FrameWindow::new(240),
             latest_cpu_frame_ms: None,
+            native_latency_window: NativeLatencyWindow::default(),
+            gpu_passes_submitted: None,
+            logical_queue_waits: 0,
+            peak_graph_resource_bytes: 0,
+            latest_record_cpu_ms: None,
+            latest_submit_cpu_ms: None,
+            latest_queue_wait_cpu_ms: None,
+            latest_pass_throughput_per_sec: None,
+            latest_resource_throughput_bytes_per_sec: None,
+            latest_gpu_time_ms: None,
+            gpu_resident_bytes: None,
+            runtime_submitted_graphs: 0,
             last_viewport: RenderViewport::default(),
             execution_trace: crate::systems::FrameExecutionTrace::default(),
         }
@@ -185,12 +228,24 @@ impl Default for RenderFrameStats {
 
 impl RenderFrameStats {
     /// Records the render schedule's measured CPU duration.
+    ///
+    /// `drive_render_schedule` calls this after the production native render
+    /// schedule returns. Keep the same measurement in the native latency
+    /// window so its P50/P95/P99 values are derived from real frame records,
+    /// not a caller-supplied synthetic series.
     pub fn record_cpu_frame(&mut self, frame_index: u64, elapsed: Duration) {
         let milliseconds = (elapsed.as_secs_f64() * 1_000.0) as f32;
         if milliseconds.is_finite() {
             self.latest_cpu_frame_ms = Some(milliseconds);
             self.frame_window
                 .push(FrameCounters::new(frame_index, milliseconds, None, None));
+            self.native_latency_window.push(NativeLatencySample::new(
+                frame_index,
+                Some(elapsed),
+                None,
+                None,
+                None,
+            ));
         }
     }
 
@@ -200,11 +255,80 @@ impl RenderFrameStats {
         self.frame_window.stats()
     }
 
+    /// Records CPU-observed latency for one native render attempt.
+    ///
+    /// The wall, record, and submit intervals are independent optional
+    /// measurements so unavailable values remain absent. `cpu_completion` is
+    /// the CPU-observed submission-to-completion interval, never a claim about
+    /// GPU execution time.
+    pub fn record_native_latency(
+        &mut self,
+        frame_index: u64,
+        cpu_wall: Option<Duration>,
+        cpu_record: Option<Duration>,
+        cpu_submit: Option<Duration>,
+        cpu_completion: Option<Duration>,
+    ) {
+        self.native_latency_window.push(NativeLatencySample::new(
+            frame_index,
+            cpu_wall,
+            cpu_record,
+            cpu_submit,
+            cpu_completion,
+        ));
+    }
+
+    /// Adds a completion measurement to the newest retained sample for a
+    /// frame. Returns `false` if the submission sample has already rolled out
+    /// of the bounded window.
+    pub fn record_native_completion(&mut self, frame_index: u64, cpu_completion: Duration) -> bool {
+        self.native_latency_window
+            .record_completion(frame_index, cpu_completion)
+    }
+
+    /// Returns nearest-rank P50/P95/P99 CPU latency evidence for native work.
+    #[must_use]
+    pub fn native_latency_stats(&self) -> NativeLatencyStats {
+        self.native_latency_window.stats()
+    }
+
+    /// Copies runtime submission telemetry into the app-owned frame stats.
+    pub(crate) fn record_runtime_telemetry(
+        &mut self,
+        telemetry: prism_render_runtime::ExecutionTelemetry,
+    ) {
+        let submitted_graph = telemetry.submitted_graphs > self.runtime_submitted_graphs;
+        self.runtime_submitted_graphs = telemetry.submitted_graphs;
+        self.gpu_passes_submitted = telemetry.gpu_passes_submitted;
+        self.logical_queue_waits = telemetry.logical_queue_waits;
+        self.peak_graph_resource_bytes = telemetry.peak_graph_resource_bytes;
+        self.latest_record_cpu_ms = telemetry.latest_record_cpu_ms;
+        self.latest_submit_cpu_ms = telemetry.latest_submit_cpu_ms;
+        self.latest_queue_wait_cpu_ms = telemetry.latest_queue_wait_cpu_ms;
+        self.latest_pass_throughput_per_sec = telemetry.latest_pass_throughput_per_sec;
+        self.latest_resource_throughput_bytes_per_sec =
+            telemetry.latest_resource_throughput_bytes_per_sec;
+        self.latest_gpu_time_ms = telemetry.latest_gpu_time_ms;
+        self.gpu_resident_bytes = telemetry.gpu_resident_bytes;
+        if submitted_graph {
+            self.native_latency_window.record_latest_cpu_phases(
+                duration_from_millis(telemetry.latest_record_cpu_ms),
+                duration_from_millis(telemetry.latest_submit_cpu_ms),
+            );
+        }
+    }
+
     /// Total frames the render schedule has run (submitted + failed + skipped).
     #[must_use]
     pub const fn frames_recorded(&self) -> u64 {
         self.frames_submitted + self.frames_failed + self.frames_skipped
     }
+}
+
+fn duration_from_millis(milliseconds: Option<f32>) -> Option<Duration> {
+    milliseconds
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| Duration::from_secs_f64(f64::from(value) / 1_000.0))
 }
 
 #[cfg(test)]
@@ -229,6 +353,114 @@ mod tests {
                 .next()
                 .map(|sample| sample.frame_index),
             Some(7)
+        );
+        assert_eq!(stats.gpu_passes_submitted, None);
+        assert_eq!(stats.latest_gpu_time_ms, None);
+        assert_eq!(stats.gpu_resident_bytes, None);
+    }
+
+    #[test]
+    fn runtime_telemetry_preserves_unavailable_gpu_fields() {
+        let mut stats = RenderFrameStats::default();
+        stats.record_runtime_telemetry(prism_render_runtime::ExecutionTelemetry {
+            submitted_graphs: 1,
+            gpu_passes_submitted: None,
+            logical_queue_waits: 3,
+            peak_graph_resource_bytes: 8192,
+            latest_record_cpu_ms: Some(1.0),
+            latest_submit_cpu_ms: Some(0.5),
+            latest_queue_wait_cpu_ms: None,
+            latest_pass_throughput_per_sec: Some(200.0),
+            latest_resource_throughput_bytes_per_sec: Some(1_638_400.0),
+            latest_gpu_time_ms: None,
+            gpu_resident_bytes: None,
+        });
+
+        assert_eq!(stats.logical_queue_waits, 3);
+        assert_eq!(stats.peak_graph_resource_bytes, 8192);
+        assert_eq!(stats.gpu_passes_submitted, None);
+        assert_eq!(stats.latest_gpu_time_ms, None);
+        assert_eq!(stats.gpu_resident_bytes, None);
+    }
+
+    #[test]
+    fn runtime_cpu_phases_are_not_reused_for_a_frame_without_new_submission() {
+        let mut stats = RenderFrameStats::default();
+        stats.record_cpu_frame(1, Duration::from_millis(4));
+        stats.record_runtime_telemetry(prism_render_runtime::ExecutionTelemetry {
+            submitted_graphs: 1,
+            gpu_passes_submitted: None,
+            logical_queue_waits: 0,
+            peak_graph_resource_bytes: 0,
+            latest_record_cpu_ms: Some(2.0),
+            latest_submit_cpu_ms: Some(1.0),
+            latest_queue_wait_cpu_ms: None,
+            latest_pass_throughput_per_sec: None,
+            latest_resource_throughput_bytes_per_sec: None,
+            latest_gpu_time_ms: None,
+            gpu_resident_bytes: None,
+        });
+        stats.record_cpu_frame(2, Duration::from_millis(5));
+        stats.record_runtime_telemetry(prism_render_runtime::ExecutionTelemetry {
+            submitted_graphs: 1,
+            gpu_passes_submitted: None,
+            logical_queue_waits: 0,
+            peak_graph_resource_bytes: 0,
+            latest_record_cpu_ms: Some(99.0),
+            latest_submit_cpu_ms: Some(99.0),
+            latest_queue_wait_cpu_ms: None,
+            latest_pass_throughput_per_sec: None,
+            latest_resource_throughput_bytes_per_sec: None,
+            latest_gpu_time_ms: None,
+            gpu_resident_bytes: None,
+        });
+
+        let latency = stats.native_latency_stats();
+        assert_eq!(latency.cpu_record.sample_count, 1);
+        assert_eq!(latency.cpu_record.p50, Duration::from_millis(2));
+        assert_eq!(latency.cpu_submit.sample_count, 1);
+        assert_eq!(latency.cpu_submit.p50, Duration::from_millis(1));
+    }
+
+    #[test]
+    fn native_latency_records_cpu_percentiles_without_claiming_gpu_time() {
+        let mut stats = RenderFrameStats::default();
+        for milliseconds in 1..=100u64 {
+            let latency = Duration::from_millis(milliseconds);
+            stats.record_native_latency(
+                milliseconds,
+                Some(latency),
+                Some(latency),
+                Some(latency),
+                Some(latency),
+            );
+        }
+
+        let latency = stats.native_latency_stats();
+        assert_eq!(latency.cpu_wall.p50, Duration::from_millis(50));
+        assert_eq!(latency.cpu_wall.p95, Duration::from_millis(95));
+        assert_eq!(latency.cpu_wall.p99, Duration::from_millis(99));
+        assert_eq!(latency.cpu_completion.sample_count, 100);
+        assert_eq!(stats.latest_gpu_time_ms, None);
+        assert_eq!(stats.gpu_resident_bytes, None);
+    }
+
+    #[test]
+    fn native_completion_updates_only_the_matching_retained_submission() {
+        let mut stats = RenderFrameStats::default();
+        stats.record_native_latency(
+            23,
+            Some(Duration::from_millis(4)),
+            Some(Duration::from_millis(1)),
+            Some(Duration::from_millis(1)),
+            None,
+        );
+
+        assert!(stats.record_native_completion(23, Duration::from_millis(6)));
+        assert!(!stats.record_native_completion(24, Duration::from_millis(6)));
+        assert_eq!(
+            stats.native_latency_stats().cpu_completion.p95,
+            Duration::from_millis(6)
         );
     }
 }

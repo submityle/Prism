@@ -23,12 +23,12 @@
 //! * `iso` is clamped to be `>= `[`ISO_BASE`] and finite; `read_noise` to be
 //!   finite and `>= 0`.
 //! * Variance / std are always finite and non-negative.
-//! * Transcendentals go through [`bevy_math::ops`]; `sqrt` uses the inherent
+//! * Transcendentals go through [`prism_math::ops`]; `sqrt` uses the inherent
 //!   `f32` method. The Gaussian uses Box-Muller with a CLT cross-check.
 //! * Integer hashing is shared with [`super::grain`] for a single reproducible
 //!   PRNG across the whole film-grain subsystem.
 
-use bevy_math::{ops, UVec2};
+use prism_math::{ops, UVec2};
 
 use super::grain::{hash_pixel, uniform01};
 

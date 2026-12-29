@@ -5,7 +5,7 @@
 //! [`allocate_slot`] is cross-checked bit-for-bit against the
 //! [`SurfelAtlas`] golden over a direction/id sweep.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::surface_cache::atlas::SurfelAtlas;
 use crate::gi::surface_cache::gpu::abi::{

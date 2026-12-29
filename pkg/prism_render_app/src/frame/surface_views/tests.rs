@@ -42,6 +42,7 @@ fn test_surface(camera: Entity, viewport: [u32; 4]) -> crate::SurfaceView {
         clear: ClearMode::ColorAndDepth,
         order: 0,
         clip_from_world: [[1.0, 0.0, 0.0, 0.0]; 4],
+        view_position: [0.0; 3],
         previous_clip_from_world: [[1.0, 0.0, 0.0, 0.0]; 4],
         viewport,
         history_epoch: 0,
@@ -69,6 +70,8 @@ fn finalize_test_graph(
         &BTreeMap::new(),
         frame_index,
         Some(&runtime),
+        None,
+        None,
         crate::TaaOutput::PrimaryWindow,
         &mut crate::TaaHistoryCache::default(),
     )
@@ -129,6 +132,7 @@ fn surface_view_input<'a>(
             clear: ClearMode::ColorAndDepth,
             order: 0,
             clip_from_world: [[1.0, 0.0, 0.0, 0.0]; 4],
+            view_position: [0.0; 3],
             previous_clip_from_world: [[1.0, 0.0, 0.0, 0.0]; 4],
             viewport: [0, 0, 8, 8],
             history_epoch: 0,
@@ -498,6 +502,105 @@ fn surface_graph_rejects_duplicate_camera_before_declaring_any_target_graph() {
     second.destroy(&device);
     first.destroy(&device);
     output.destroy(&device);
+}
+
+#[test]
+fn surface_graph_rejects_aliasing_all_composition_target_planes() {
+    let device = device();
+    let extent = Extent3d::new_2d(16, 8);
+    let descriptor =
+        |format| TextureDescriptor::new_2d(extent, format, crate::target::RENDER_TARGET_USAGES);
+
+    let cases: [(
+        &str,
+        TextureFormat,
+        fn(&RenderTarget) -> (TextureId, TextureViewId),
+    ); 3] = [
+        (
+            "surface-data",
+            crate::target::SURFACE_DATA_GBUFFER_FORMAT,
+            |target: &RenderTarget| (target.surface_data_texture(), target.surface_data_view()),
+        ),
+        (
+            "taa-motion",
+            crate::target::TAA_MOTION_FORMAT,
+            |target: &RenderTarget| (target.taa_motion_texture(), target.taa_motion_view()),
+        ),
+        (
+            "taa-reactive",
+            crate::target::TAA_REACTIVE_FORMAT,
+            |target: &RenderTarget| (target.taa_reactive_texture(), target.taa_reactive_view()),
+        ),
+    ];
+    for (name, format, alias) in cases {
+        let (output, owned_output_color) = if format == crate::target::TAA_REACTIVE_FORMAT {
+            let output_color = device.create_texture(&descriptor(format));
+            let output_view =
+                device.create_texture_view(output_color, &TextureViewDescriptor::default());
+            // The reactive plane is R32Float, so give the output a real
+            // external R32Float color target to keep both target formats
+            // compatible while exercising the same production validation.
+            let output = RenderTarget::with_external_color(
+                &device,
+                output_color,
+                output_view,
+                &descriptor(format),
+                TextureState::initial(),
+                TextureState::initial(),
+            );
+            (output, Some((output_color, output_view)))
+        } else {
+            (RenderTarget::new(&device, extent), None)
+        };
+
+        let (alias_texture, alias_view) = alias(&output);
+        let local = RenderTarget::with_external_color(
+            &device,
+            alias_texture,
+            alias_view,
+            &descriptor(format),
+            TextureState::initial(),
+            TextureState::initial(),
+        );
+        let queues = RenderQueues::new();
+        let functions = DrawFunctions::default();
+        let camera = camera(80);
+        let views = [SurfaceViewGraphInput {
+            camera,
+            order: 0,
+            clear: ClearMode::ColorAndDepth,
+            viewport: [0, 0, extent.width, extent.height],
+            target: &local,
+            surface: test_surface(camera, [0, 0, extent.width, extent.height]),
+            queues: &queues,
+            lighting: None,
+            exposure_stops: 0.0,
+            upscale_pipeline: RenderPipelineId::from_parts(30, 1),
+            upscale_bindings: prism_render_driver::BindGroupLayoutId::from_parts(31, 1),
+        }];
+
+        let result = prepare_surface_view_graph(
+            &output,
+            &queues,
+            &functions,
+            None,
+            None,
+            &views,
+            &FrameGraphTextureImports::default(),
+            crate::TaaOutput::PrimaryWindow,
+        );
+        assert!(
+            matches!(result, Err(SurfaceViewGraphError::AliasedTarget(texture)) if texture == alias_texture),
+            "{name} plane alias must be rejected before graph construction"
+        );
+
+        local.destroy(&device);
+        output.destroy(&device);
+        if let Some((texture, view)) = owned_output_color {
+            device.destroy_texture_view(view);
+            device.destroy_texture(texture);
+        }
+    }
 }
 
 #[test]

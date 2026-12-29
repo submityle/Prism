@@ -14,7 +14,7 @@
 //!
 //! It is the CPU golden the `ssgi_denoise.wesl` compute twin reproduces
 //! bit-for-bit within tolerance, so both agree on machines with and without a
-//! GPU. Every transcendental routes through [`bevy_math::ops`] for determinism,
+//! GPU. Every transcendental routes through [`prism_math::ops`] for determinism,
 //! matching the rest of [`crate::screen_space`].
 //!
 //! Keeping the spatial filter standalone means it can run on its own on the
@@ -22,7 +22,7 @@
 //! available — exactly the reflection subsystem's motion-vector-free stance,
 //! where blur (not reprojection) is the noise-suppression path.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::vecmath::dot;
 

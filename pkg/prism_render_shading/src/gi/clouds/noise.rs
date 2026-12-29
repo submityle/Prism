@@ -25,13 +25,13 @@
 //! * Scalar noise fields are clamped to their documented range and are always
 //!   finite (never `NaN`); non-finite inputs fall back to the neutral value
 //!   `0.5` (or `0.0` for the signed field) so the marcher never diverges.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent method. `f32` arithmetic mirrors the GPU twin bit-for-bit.
 //! * Octave counts are clamped to `[1, 8]`; `gain` to `[0, 1]` and
 //!   `lacunarity` to `[1, 8]` so the FBM amplitude series stays convergent and
 //!   bounded.
 
-use bevy_math::{ops, IVec3, Vec3};
+use prism_math::{ops, IVec3, Vec3};
 
 /// Maximum octave count honoured by the fractal summations.
 const MAX_OCTAVES: u32 = 8;

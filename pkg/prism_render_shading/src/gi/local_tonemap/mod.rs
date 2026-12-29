@@ -27,7 +27,7 @@
 //!
 //! # Conventions
 //! * Deterministic pure functions, no RNG / IO / GPU / unsafe / global state.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent method.
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent method.
 //! * Defensive clamping everywhere; every output channel is finite and
 //!   non-negative. No path can emit `NaN` or `inf`.
 //!
@@ -48,7 +48,7 @@ pub use luminance::{
 };
 pub use operator::{compress_base_detail, fusion_weight, reinhard_local};
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use luminance::{
     apply_luminance_ratio as apply_ratio, log_luminance, luminance, LUMINANCE_EPSILON,

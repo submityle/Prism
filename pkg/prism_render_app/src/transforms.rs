@@ -28,9 +28,11 @@ use crate::ecs_columns::{has_resident_transform, ResidentTransformRows};
 use crate::runtime_resource::RenderRuntimeResource;
 use crate::{DrawFunctionId, DrawFunctions, DrawRequest, MeshPipelineProvider, MeshPipelines};
 
-/// Current affine + previous affine + validity/padding.
-const STRIDE: usize = 112;
-const RESIDENT_STRIDE: usize = 48;
+/// One row-major affine consumed by the resident transform-column ABI.
+pub(crate) const RESIDENT_STRIDE: usize = 3 * core::mem::size_of::<[f32; 4]>();
+/// Current affine + previous affine + one validity/padding vec4.
+pub(crate) const STRIDE: usize = 2 * RESIDENT_STRIDE + core::mem::size_of::<[f32; 4]>();
+const MOTION_VALID_OFFSET: usize = 2 * RESIDENT_STRIDE;
 
 /// Associates an entity's world pose with one render scene instance.
 /// Handles include the generation; reused scene slots never inherit old poses.
@@ -319,10 +321,13 @@ impl RenderTransforms {
         self.stats = TransformUploadStats::default();
         self.error = None;
         self.prepared = false;
+        // A publication gets a fresh Arc even when the ABI payload is
+        // unchanged. Compare the consumed bytes, not publication identity,
+        // so clean frames do not re-upload the legacy motion stream.
         let unchanged = self
             .last_upload
             .as_ref()
-            .is_some_and(|bytes| Arc::ptr_eq(bytes, &source.motion_bytes));
+            .is_some_and(|uploaded| uploaded.as_ref() == source.motion_bytes.as_ref());
         self.source = source;
         if let Some(error) = &self.source.error {
             return Err(error.clone());
@@ -470,7 +475,26 @@ impl RenderTransforms {
         };
         match self.draw {
             Some(id) => functions.replace(id, draw),
-            None => self.draw = Some(functions.register(draw)),
+            None => {
+                // Transform decoration changes the recorder, not the mesh's
+                // material contract. Keep the native surface binding visible
+                // to frame splitting so the transformed draw still produces
+                // the G-buffer.
+                self.draw = Some(functions.register_with_bind_groups_and_dynamic_contract(
+                    draw,
+                    Vec::new(),
+                    vec![
+                        crate::draw::RenderBindGroupBindingContract {
+                            identity: crate::draw::canonical::SURFACE_MATERIAL,
+                            index: crate::draw::canonical::SURFACE_GROUP,
+                        },
+                        crate::draw::RenderBindGroupBindingContract {
+                            identity: crate::draw::BindGroupBindingId(1),
+                            index: 1,
+                        },
+                    ],
+                ));
+            }
         }
     }
 
@@ -538,9 +562,9 @@ impl RenderTransforms {
         };
         let mut layout =
             VertexBufferLayout::packed(VertexStepMode::Instance, 13, &[VertexFormat::Float32x4; 3]);
-        // The previous affine and validity word are part of the 112B motion
-        // record but are not extra vertex attributes. The current affine is the
-        // only part consumed by today's locations 13..15 shader contract.
+        // The previous affine and validity word are part of the motion record
+        // but are not extra vertex attributes. The current affine is the only
+        // part consumed by today's locations 13..15 shader contract.
         layout.array_stride = stride as u64;
         request.layout.push(layout);
         request.vertices.push(buffer);
@@ -559,7 +583,7 @@ fn append_motion_record(
     append_affine(output, &current);
     append_affine(output, &previous);
     output.extend_from_slice(&u32::from(valid).to_le_bytes());
-    output.extend_from_slice(&[0; 12]);
+    output.extend_from_slice(&[0; core::mem::size_of::<[f32; 3]>()]);
 }
 
 fn append_affine(output: &mut Vec<u8>, transform: &GlobalTransform) {
@@ -574,9 +598,13 @@ fn motion_history_is_settled(bytes: &[u8], globals: &[GlobalTransform]) -> bool 
             .chunks_exact(STRIDE)
             .zip(globals)
             .all(|(record, current)| {
-                u32::from_le_bytes(record[96..100].try_into().unwrap()) != 0
-                    && record[..48] == record[48..96]
-                    && record[..48] == affine_bytes(*current)
+                u32::from_le_bytes(
+                    record[MOTION_VALID_OFFSET..MOTION_VALID_OFFSET + core::mem::size_of::<u32>()]
+                        .try_into()
+                        .unwrap(),
+                ) != 0
+                    && record[..RESIDENT_STRIDE] == record[RESIDENT_STRIDE..MOTION_VALID_OFFSET]
+                    && record[..RESIDENT_STRIDE] == affine_bytes(*current)
             })
 }
 

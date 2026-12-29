@@ -900,6 +900,9 @@ pub enum RecipeId {
     SparseSdfGi,
     RadianceCascades,
     PathTracedOffline,
+    SpecularScreenSpace,
+    ProbeSplitSum,
+    PlanarReflection,
 }
 
 /// The resource domain a recipe contributes to in the frame graph.
@@ -922,7 +925,7 @@ pub struct RecipeExecution {
 }
 
 impl RecipeId {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::DirectStochasticRt,
         Self::DirectStochasticVsm,
         Self::DirectDeterministicCsm,
@@ -936,6 +939,9 @@ impl RecipeId {
         Self::SparseSdfGi,
         Self::RadianceCascades,
         Self::PathTracedOffline,
+        Self::SpecularScreenSpace,
+        Self::ProbeSplitSum,
+        Self::PlanarReflection,
     ];
 
     #[must_use]
@@ -949,7 +955,11 @@ impl RecipeId {
             | Self::WorldRestir
             | Self::SparseSdfGi
             | Self::RadianceCascades => RecipeDomain::Indirect,
-            Self::SsgiScreenSpace | Self::SpecularRestir => RecipeDomain::Reflection,
+            Self::SsgiScreenSpace
+            | Self::SpecularRestir
+            | Self::SpecularScreenSpace
+            | Self::ProbeSplitSum
+            | Self::PlanarReflection => RecipeDomain::Reflection,
             Self::PathTracedOffline => RecipeDomain::Offline,
         }
     }
@@ -971,6 +981,9 @@ impl RecipeId {
             Self::SparseSdfGi => 10,
             Self::RadianceCascades => 11,
             Self::PathTracedOffline => 12,
+            Self::SpecularScreenSpace => 13,
+            Self::ProbeSplitSum => 14,
+            Self::PlanarReflection => 15,
         }
     }
 
@@ -1035,6 +1048,9 @@ impl RecipeId {
             Self::SparseSdfGi => "SparseSdfGi",
             Self::RadianceCascades => "RadianceCascades",
             Self::PathTracedOffline => "PathTracedOffline",
+            Self::SpecularScreenSpace => "SpecularScreenSpace",
+            Self::ProbeSplitSum => "ProbeSplitSum",
+            Self::PlanarReflection => "PlanarReflection",
         }
     }
 
@@ -1066,6 +1082,11 @@ impl RecipeId {
             Self::PathTracedOffline => {
                 RecipeCost::new(20.0, 128 * 1024 * 1024, 512 * 1024 * 1024, 0)
             }
+            Self::SpecularScreenSpace => {
+                RecipeCost::new(1.0, 24 * 1024 * 1024, 24 * 1024 * 1024, 0)
+            }
+            Self::ProbeSplitSum => RecipeCost::new(0.2, 8 * 1024 * 1024, 8 * 1024 * 1024, 0),
+            Self::PlanarReflection => RecipeCost::new(4.0, 64 * 1024 * 1024, 128 * 1024 * 1024, 0),
         }
     }
 }
@@ -1131,6 +1152,7 @@ pub struct PlanCaps {
     pub virtual_shadow: bool,
     pub offline: bool,
     pub deterministic_npr: bool,
+    pub prefiltered_environment: bool,
 }
 
 /// Candidate producer selected for an admitted WorldRestir recipe.
@@ -1344,6 +1366,10 @@ impl BudgetCompiler {
             };
             if unsupported {
                 rejected.push(Rejection::Unsupported(recipe));
+                continue;
+            }
+            if recipe == RecipeId::ProbeSplitSum && !caps.prefiltered_environment {
+                rejected.push(Rejection::Unavailable(recipe));
                 continue;
             }
             // Backend registration is a hard execution boundary. Do this
@@ -1940,6 +1966,7 @@ mod tests {
                 virtual_shadow: false,
                 offline: false,
                 deterministic_npr: true,
+                prefiltered_environment: false,
             },
             Tier::Balanced,
             GiCandidateAvailability::HostProvided,
@@ -1969,6 +1996,7 @@ mod tests {
                 virtual_shadow: false,
                 offline: false,
                 deterministic_npr: false,
+                prefiltered_environment: false,
             },
             Tier::Balanced,
             GiCandidateAvailability::HostProvided,
@@ -1996,6 +2024,7 @@ mod tests {
                 virtual_shadow: false,
                 offline: false,
                 deterministic_npr: false,
+                prefiltered_environment: false,
             },
             Tier::Balanced,
             GiCandidateAvailability::HostProvided,
@@ -2009,6 +2038,50 @@ mod tests {
     }
 
     #[test]
+    fn planner_admits_probe_split_sum_only_with_a_prefiltered_environment() {
+        let mut caps = candidate_test_caps(false, false);
+        caps.prefiltered_environment = true;
+        let plan = BudgetCompiler::compile(
+            SceneStats::default(),
+            FrameResourceBudget {
+                gpu_ms: 16.666,
+                bandwidth: 512 * 1024 * 1024,
+                resident_bytes: 512 * 1024 * 1024,
+                io_ops: 4096,
+                shading_rate_budget: 1.0,
+            },
+            caps,
+            Tier::Balanced,
+            GiCandidateAvailability::Missing,
+        );
+        assert!(plan.recipes.contains(&RecipeId::ProbeSplitSum));
+        assert!(!plan
+            .rejected
+            .iter()
+            .any(|r| matches!(r, Rejection::Unavailable(RecipeId::ProbeSplitSum))));
+
+        caps.prefiltered_environment = false;
+        let unavailable = BudgetCompiler::compile(
+            SceneStats::default(),
+            FrameResourceBudget {
+                gpu_ms: 16.666,
+                bandwidth: 512 * 1024 * 1024,
+                resident_bytes: 512 * 1024 * 1024,
+                io_ops: 4096,
+                shading_rate_budget: 1.0,
+            },
+            caps,
+            Tier::Balanced,
+            GiCandidateAvailability::Missing,
+        );
+        assert!(!unavailable.recipes.contains(&RecipeId::ProbeSplitSum));
+        assert!(unavailable
+            .rejected
+            .iter()
+            .any(|r| matches!(r, Rejection::Unavailable(RecipeId::ProbeSplitSum))));
+    }
+
+    #[test]
     fn planner_rejects_world_restir_for_deterministic_npr() {
         let plan = BudgetCompiler::compile(
             SceneStats::default(),
@@ -2018,6 +2091,7 @@ mod tests {
                 virtual_shadow: false,
                 offline: false,
                 deterministic_npr: true,
+                prefiltered_environment: false,
             },
             Tier::Balanced,
             GiCandidateAvailability::HostProvided,
@@ -2039,7 +2113,21 @@ mod tests {
             if let Some(registration) = recipe_backend::registration(recipe) {
                 assert_eq!(registration.recipe, recipe);
                 assert_eq!(registration.cost, recipe.cost());
-                assert!(registration.deterministic_twin);
+                assert!(matches!(
+                    (recipe, registration.provider),
+                    (
+                        RecipeId::DirectStochasticRt
+                            | RecipeId::DirectStochasticVsm
+                            | RecipeId::SpecializedDeterministic,
+                        recipe_backend::RecipeProvider::DirectRis
+                    ) | (
+                        RecipeId::WorldRestir,
+                        recipe_backend::RecipeProvider::WorldRestirCpuReference
+                    ) | (
+                        RecipeId::ProbeSplitSum,
+                        recipe_backend::RecipeProvider::ProbeSplitSumCpuReference
+                    )
+                ));
             }
         }
 
@@ -2072,6 +2160,7 @@ mod tests {
                 virtual_shadow: true,
                 offline: true,
                 deterministic_npr: false,
+                prefiltered_environment: false,
             },
             Tier::Offline,
             GiCandidateAvailability::HostProvided,
@@ -2113,6 +2202,7 @@ mod tests {
                 virtual_shadow: true,
                 offline: false,
                 deterministic_npr: false,
+                prefiltered_environment: false,
             },
             Tier::Quality,
             GiCandidateAvailability::Missing,
@@ -2166,6 +2256,7 @@ mod tests {
             virtual_shadow: false,
             offline: false,
             deterministic_npr,
+            prefiltered_environment: false,
         }
     }
 
@@ -2382,6 +2473,7 @@ mod tests {
                 virtual_shadow: false,
                 offline: false,
                 deterministic_npr: false,
+                prefiltered_environment: false,
             },
             Tier::Balanced,
             GiCandidateAvailability::HostProvided,
@@ -2426,6 +2518,7 @@ mod tests {
                 virtual_shadow: false,
                 offline: false,
                 deterministic_npr: false,
+                prefiltered_environment: false,
             },
             Tier::Balanced,
             GiCandidateAvailability::HostProvided,

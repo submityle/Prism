@@ -26,7 +26,7 @@
 //!   medium.  Reflected and refracted vectors are returned as unit vectors.
 //! * `eta` passed to [`refract`] is the relative index `n_i / n_t` of the
 //!   incident over the transmitted medium.
-//! * `no_std`: math via `bevy_math`; transcendentals via `bevy_math::ops`;
+//! * `no_std`: math via `prism_math`; transcendentals via `prism_math::ops`;
 //!   square roots via the `f32::sqrt` method (never `f32::exp`).
 //! * All inputs are defensively clamped (indices to `>= 1`, cosines to
 //!   `[0, 1]`, `wetness` to `[0, 1]`); every result is finite — no `NaN`, no
@@ -34,7 +34,7 @@
 //! * Every function is a deterministic, allocation-free pure function: no RNG,
 //!   no I/O, no GPU, no global state.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Index of refraction of liquid water at visible wavelengths.
 pub const WATER_IOR: f32 = 1.33;

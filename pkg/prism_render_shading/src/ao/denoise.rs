@@ -11,7 +11,7 @@
 //!
 //! It is the CPU golden the `gtao_denoise.wesl` compute twin reproduces
 //! bit-for-bit within tolerance, so both agree on machines with and without a
-//! GPU.  Every transcendental routes through [`bevy_math::ops`] for
+//! GPU.  Every transcendental routes through [`prism_math::ops`] for
 //! determinism, matching the rest of [`crate::ao`].
 //!
 //! The temporal half (motion-reprojected history accumulation) layers on top of
@@ -19,7 +19,7 @@
 //! can run on its own on the very first frame (no history yet) and stays the
 //! sole denoiser when temporal reprojection is disabled.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use super::GtaoBuffers;
 use crate::vecmath::dot;

@@ -20,10 +20,10 @@
 //!   page steps instead of shimmering the texel grid — the same snapping idea
 //!   `csm.rs` applies to cascaded shadow maps.
 //!
-//! Everything here is pure `bevy_math` vector arithmetic with a CPU golden test
+//! Everything here is pure `prism_math` vector arithmetic with a CPU golden test
 //! so it stays a byte-for-byte twin of the GPU clipmap addressing.
 
-use bevy_math::{ops, IVec2, UVec2, Vec2};
+use prism_math::{ops, IVec2, UVec2, Vec2};
 use prism_render_architecture::virtual_shadow::{ShadowPageKey, VirtualShadowSettings};
 
 /// Static description of a directional clipmap: how many levels it has, how big
@@ -141,7 +141,8 @@ impl ClipmapConfig {
     /// (`floor(world / page_world_size)`), independent of the camera.
     pub fn world_page_coords(&self, level: u16, world_xy: Vec2) -> IVec2 {
         let pws = self.page_world_size(level);
-        (world_xy / pws).floor().as_ivec2()
+        let page = (world_xy / pws).floor();
+        IVec2::new(page.x as i32, page.y as i32)
     }
 
     /// Resolves the resident window for `level`, snapping its centre to whole
@@ -150,7 +151,8 @@ impl ClipmapConfig {
         let level = level.min(self.level_count() - 1);
         let pws = self.page_world_size(level);
         let edge = i32::from(self.pages_per_level_edge.max(1));
-        let center_page = (camera_xy / pws).floor().as_ivec2();
+        let center = (camera_xy / pws).floor();
+        let center_page = IVec2::new(center.x as i32, center.y as i32);
         let origin_page = center_page - IVec2::splat(edge / 2);
         let snapped_origin = origin_page.as_vec2() * pws;
         ClipmapLevel {

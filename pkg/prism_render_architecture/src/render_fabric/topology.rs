@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::frame_graph::{CompileError, GpuFrameGraphBuilder, PassDescriptor, PassId};
+use prism_render_graph::frame_graph::{CompileError, GpuFrameGraphBuilder, PassDescriptor, PassId};
 
 use super::{CatalogError, FeatureCatalog, FeatureId, QueueClass};
 

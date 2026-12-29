@@ -29,6 +29,41 @@ const COMPUTE_ENTRIES: [&str; 8] = [
     "fn volumetric_upsample",
 ];
 
+const WORKGROUPS: [(&str, [u32; 3]); 8] = [
+    ("volumetric_weather_advect", [8, 8, 1]),
+    ("volumetric_noise_bake", [4, 4, 4]),
+    ("volumetric_modeling", [4, 4, 4]),
+    ("volumetric_multiscatter_lut_bake", [4, 4, 4]),
+    ("volumetric_raymarch", [8, 8, 1]),
+    ("volumetric_scatter_resolve", [8, 8, 1]),
+    ("volumetric_shadow_march", [8, 8, 1]),
+    ("volumetric_upsample", [8, 8, 1]),
+];
+
+fn declared_workgroup(source: &str, entry: &str) -> [u32; 3] {
+    let mut pending = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(size) = trimmed.strip_prefix("@compute @workgroup_size(") {
+            let values = size
+                .trim_end_matches(')')
+                .split(',')
+                .map(|value| value.trim().parse::<u32>().expect("numeric workgroup axis"))
+                .collect::<Vec<_>>();
+            assert!(values.len() == 2 || values.len() == 3);
+            pending = Some([values[0], values[1], values.get(2).copied().unwrap_or(1)]);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("fn ") {
+            if rest.starts_with(entry) {
+                return pending.expect("compute entry must have a workgroup declaration");
+            }
+            pending = None;
+        }
+    }
+    panic!("compute entry point missing from shader: {entry}");
+}
+
 fn load_source(
     _: &(),
     source: ShaderCacheSource,
@@ -79,4 +114,51 @@ fn volumetric_clouds_wesl_declares_all_compute_entries() {
             "compute entry point missing from volumetric_clouds.wesl: {entry}",
         );
     }
+}
+
+#[test]
+fn volumetric_clouds_workgroups_match_the_architecture_abi() {
+    for (entry, expected) in WORKGROUPS {
+        assert_eq!(
+            declared_workgroup(VOLUMETRIC_CLOUDS_WESL, entry),
+            expected,
+            "{entry}"
+        );
+        let kernel = prism_render_architecture::volumetric::gpu::kernels::VolumetricKernel::ALL
+            .into_iter()
+            .find(|kernel| kernel.wesl_entry_point() == entry)
+            .unwrap_or_else(|| panic!("architecture kernel missing: {entry}"));
+        let workgroup = kernel.descriptor().workgroup;
+        assert_eq!([workgroup.x, workgroup.y, workgroup.z], expected, "{entry}");
+    }
+}
+
+#[test]
+fn cloud_first_frame_history_load_is_only_in_the_nonfresh_branch() {
+    let kernel = VOLUMETRIC_CLOUDS_WESL
+        .split("fn volumetric_upsample(")
+        .nth(1)
+        .unwrap();
+    let branch = kernel.find("if (!fresh)").unwrap();
+    let history = kernel.find("textureLoad(vc_us_history_in").unwrap();
+    assert!(history > branch);
+}
+
+#[test]
+fn cloud_composite_uses_radiance_transmittance_and_preserves_scene_alpha() {
+    let source = include_str!("composite.wgsl");
+    assert!(source.contains("cloud.rgb + cloud.a * scene.rgb, scene.a"));
+    assert!(source.contains("texture_storage_2d<rgba16float, write>"));
+    let mut cache = ShaderCache::new((), load_source);
+    let id = shader_id(0x5052_4953_4d5f_564f_4c55_4d45_5452_0004);
+    cache.set_shader(
+        id,
+        Shader::from_wgsl(
+            source,
+            "embedded://prism_render_scene/shading/volumetric_clouds/composite.wgsl",
+        ),
+    );
+    cache
+        .get(0, id, &[])
+        .expect("cloud scene-color fold shader should compose");
 }

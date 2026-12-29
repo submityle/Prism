@@ -34,7 +34,7 @@
 //! # Conventions
 //! * The plane normal points toward the receiver's side by convention, but the
 //!   residual is symmetric, so either orientation converges.
-//! * `no_std`: math via `bevy_math`; transcendentals via `bevy_math::ops`;
+//! * `no_std`: math via `prism_math`; transcendentals via `prism_math::ops`;
 //!   square roots via the `f32::sqrt` method (never `f32::exp`).
 //! * The Newton step guards against a singular Jacobian (determinant clamped
 //!   away from zero), clamps the step length, caps the iteration count and
@@ -43,7 +43,7 @@
 //! * Every function is a deterministic, allocation-free pure function: no RNG,
 //!   no I/O, no GPU, no global state.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Smallest index of refraction accepted; physical dielectrics have `n >= 1`.
 const MIN_IOR: f32 = 1.0;
@@ -335,7 +335,7 @@ pub fn solve_manifold(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     /// Analytic reflection point on the y=0 plane for two points above it.
     fn analytic_reflection(x: Vec3, l: Vec3) -> Vec3 {

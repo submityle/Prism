@@ -87,8 +87,8 @@ use super::raster::{
 use super::resources::{physical_pages_per_edge, ViewVsmPhysicalAtlas};
 
 use super::super::super::runtime::PrismShadingSettings;
-use super::super::extract::VsmPrimaryLight;
 use super::super::settings::PrismVirtualShadowSettings;
+use super::super::VsmPrimaryLight;
 
 /// Specializes the caster depth pipeline for every GPU-scene instance and
 /// records the flat draw list replayed into each resident page.
@@ -219,7 +219,7 @@ pub(crate) fn prepare_vsm_caster_depth_views(
 
     if uniform.buffer.is_empty() {
         // Keep the buffer non-empty so `binding()` yields a resource even on a
-        // page-less / disabled frame; the placeholder slice is never referenced.
+        // page-less / disabled frame; this neutral slice is never referenced.
         uniform.buffer.push(&GpuVsmCasterDepthView::default());
     }
     uniform.buffer.write_buffer(&device, &queue);

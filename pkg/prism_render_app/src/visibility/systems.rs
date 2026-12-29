@@ -202,6 +202,7 @@ pub fn cull_views(world: &mut World) {
                     layer_mask: view.layer_mask,
                     flags,
                     history_epoch: view.history_epoch,
+                    history_frames: 0,
                 };
                 let frustum = PrismFrustum(Frustum::from_planes(planes));
                 let mut world_from_view = view.world_from_view;

@@ -37,12 +37,12 @@
 //!   ([`crate::gi::world_space::octahedral::dir_to_oct`]) into a
 //!   `resolution x resolution` grid of bins, so the normal binning round-trips
 //!   to the same bin the GPU twin addresses.
-//! * Transcendental math goes through [`bevy_math::ops`]; every helper is a
+//! * Transcendental math goes through [`prism_math::ops`]; every helper is a
 //!   deterministic pure function (no RNG, no I/O, no GPU, no `unsafe`) and is
 //!   defended against zero / negative / non-finite inputs so it can never emit
 //!   a `NaN` or panic.
 
-use bevy_math::{ops, IVec3, Vec3};
+use prism_math::{ops, IVec3, Vec3};
 
 use crate::gi::world_space::octahedral::dir_to_oct;
 

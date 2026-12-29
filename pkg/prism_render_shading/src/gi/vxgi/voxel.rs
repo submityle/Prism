@@ -47,7 +47,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use bevy_math::{ops, UVec3, Vec3};
+use prism_math::{ops, UVec3, Vec3};
 
 /// Smallest world extent (per axis) tolerated before the `world <-> voxel`
 /// maps would divide by (near-)zero.  Keeps every mapping finite.

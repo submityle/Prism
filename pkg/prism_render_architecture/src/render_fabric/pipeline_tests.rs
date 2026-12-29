@@ -1,7 +1,7 @@
 use super::{
-    pipeline_state_for_material, MaterialFeatureFlags, MaterialRenderClass, PipelineBinClass,
-    PipelineBlend, PipelineCullMode, PipelineDepthTest, PipelineFeatureSet, PipelinePhase,
-    PipelineState, PipelineStateError, PipelineTarget, RenderDomain,
+    pipeline_state_for_material, MaterialRenderClass, PipelineBinClass, PipelineBlend,
+    PipelineCullMode, PipelineDepthTest, PipelineFeatureSet, PipelinePhase, PipelineState,
+    PipelineStateError, PipelineTarget, RenderDomain,
 };
 
 #[test]
@@ -185,13 +185,13 @@ fn surface_class_mapping_is_explicit_and_double_sided_is_monotonic() {
         let baseline = pipeline_state_for_material(
             RenderDomain::Surface,
             render_class,
-            MaterialFeatureFlags::NONE,
+            PipelineFeatureSet::NONE,
         )
         .unwrap();
         let double_sided = pipeline_state_for_material(
             RenderDomain::Surface,
             render_class,
-            MaterialFeatureFlags::DOUBLE_SIDED,
+            PipelineFeatureSet::DOUBLE_SIDED,
         )
         .unwrap();
         assert_eq!(double_sided.phase, baseline.phase);
@@ -200,7 +200,7 @@ fn surface_class_mapping_is_explicit_and_double_sided_is_monotonic() {
         assert_eq!(double_sided.depth_test, baseline.depth_test);
         assert_eq!(double_sided.depth_write, baseline.depth_write);
         assert_eq!(double_sided.cull_mode, PipelineCullMode::None);
-        assert_eq!(double_sided.features, MaterialFeatureFlags::DOUBLE_SIDED);
+        assert_eq!(double_sided.features, PipelineFeatureSet::DOUBLE_SIDED);
     }
 }
 
@@ -210,7 +210,7 @@ fn water_is_a_surface_feature_and_uses_the_declared_transparent_contract() {
         let state = PipelineState::resolve(
             RenderDomain::Surface,
             render_class,
-            MaterialFeatureFlags::WATER,
+            PipelineFeatureSet::WATER,
         )
         .unwrap();
         assert_eq!(state.phase, PipelinePhase::Transparent);
@@ -226,7 +226,7 @@ fn water_is_a_surface_feature_and_uses_the_declared_transparent_contract() {
         PipelineState::resolve(
             RenderDomain::Volume,
             MaterialRenderClass::Opaque,
-            MaterialFeatureFlags::WATER,
+            PipelineFeatureSet::WATER,
         ),
         Err(PipelineStateError::WaterRequiresSurface {
             domain: RenderDomain::Volume,

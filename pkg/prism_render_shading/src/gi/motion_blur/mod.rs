@@ -2,7 +2,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; never `f32::exp()` style.
+//! * Transcendental functions via [`prism_math::ops`]; never `f32::exp()` style.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit alignment).
 //! * Defensive clamping everywhere: guard divide-by-zero, enforce
 //!   non-negativity and finiteness, and fall back gracefully on degenerate

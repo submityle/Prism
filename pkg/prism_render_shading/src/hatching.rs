@@ -13,13 +13,13 @@
 //! and [`line_coverage`] samples the fractional period, using a hand-written
 //! `smoothstep` (`t * t * (3 - 2t)`) for anti-aliased edges. The only
 //! transcendental is the rotation's sine/cosine, routed through
-//! [`bevy_math::ops`] for libm determinism; squares are written `x * x` and the
+//! [`prism_math::ops`] for libm determinism; squares are written `x * x` and the
 //! rest is `floor` / `fract` / `clamp` / `min` arithmetic. [`apply_hatching`]
 //! composites the ink over paper with `bg.lerp(fg, coverage)`, and is the
 //! identity (returns the scene) while disabled. The whole module is mirrored
 //! arm-for-arm — same constants, same tier order — by `shaders/hatching.wesl`.
 
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 /// Rec. 709 luma weights (linear `sRGB` primaries) that map tone to line density.
 pub const HATCHING_LUMA_WEIGHTS: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
@@ -46,7 +46,7 @@ pub fn luminance(c: Vec3) -> f32 {
 }
 
 /// Rotate a screen-space coordinate by `angle` radians (counter-clockwise) into
-/// a stroke set's local frame. The sine/cosine go through [`bevy_math::ops`] for
+/// a stroke set's local frame. The sine/cosine go through [`prism_math::ops`] for
 /// libm determinism; rotation preserves length, so stroke spacing is uniform in
 /// every direction.
 #[must_use]

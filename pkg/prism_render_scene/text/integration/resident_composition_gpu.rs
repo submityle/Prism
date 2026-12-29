@@ -4,11 +4,15 @@
 
 use bevy_math::UVec2;
 use bevy_platform::future::block_on;
-use bevy_render::{render_resource::Texture, renderer::RenderDevice};
+use bevy_render::{
+    render_resource::Texture,
+    renderer::{RenderAdapter, RenderDevice, RenderQueue},
+};
 use prism_render_scene::{
     composition::{
-        CompositionPlane, CompositionResourceError, ResidentCompositionPipelines,
-        ResponseCompositionTarget, ViewResponseComposition,
+        record_composition_fabric_for_gpu_acceptance, CompositionFabric, CompositionPlane,
+        CompositionResourceError, ResidentCompositionPipelines, ResponseCompositionTarget,
+        ViewResponseComposition,
     },
     response_gpu::{GpuAuxiliaryMerge, GpuResponseOutput},
 };
@@ -52,7 +56,13 @@ fn produce(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-fn gpu() -> Option<(wgpu::Device, wgpu::Queue, RenderDevice)> {
+fn gpu() -> Option<(
+    wgpu::Device,
+    wgpu::Queue,
+    RenderDevice,
+    RenderAdapter,
+    RenderQueue,
+)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::METAL | wgpu::Backends::VULKAN | wgpu::Backends::DX12,
         flags: wgpu::InstanceFlags::default(),
@@ -99,7 +109,9 @@ fn gpu() -> Option<(wgpu::Device, wgpu::Queue, RenderDevice)> {
         }
     };
     let render_device = RenderDevice::from(device.clone());
-    Some((device, queue, render_device))
+    let render_adapter = RenderAdapter::new(adapter);
+    let render_queue = RenderQueue::new(queue.clone());
+    Some((device, queue, render_device, render_adapter, render_queue))
 }
 
 fn capability_error(
@@ -208,11 +220,12 @@ fn normal_half(value: u16) -> f32 {
 /// in-place composition is never repeated without fresh, fully rewritten arms.
 #[test]
 fn gpu_producers_flow_through_resident_composition_into_hdr() {
-    let Some((device, queue, render_device)) = gpu() else {
+    let Some((device, queue, render_device, render_adapter, render_queue)) = gpu() else {
         return;
     };
     let size = UVec2::new(17, 9);
     let pipelines = ResidentCompositionPipelines::new(&render_device);
+    let fabric = CompositionFabric::new();
     let mut responses =
         ViewResponseComposition::new(&render_device, &pipelines, size, 65).expect("admission");
     let hdr = texture(&render_device, size, wgpu::TextureFormat::Rgba16Float);
@@ -277,9 +290,6 @@ fn gpu_producers_flow_through_resident_composition_into_hdr() {
     let hdr_read = readback(&device, u64::from(size.y) * 256);
     for frame in [u32::MAX, 0] {
         let mut encoder = device.create_command_encoder(&Default::default());
-        assert!(!responses
-            .record(&pipelines, &mut encoder, &target, frame)
-            .unwrap());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&producer);
@@ -287,27 +297,47 @@ fn gpu_producers_flow_through_resident_composition_into_hdr() {
             pass.dispatch_workgroups(responses.layout().pixel_count().div_ceil(64), 1, 1);
         }
         responses.publish(frame);
-        assert!(responses
-            .record(&pipelines, &mut encoder, &target, frame)
-            .unwrap());
-        assert!(!responses
-            .record(&pipelines, &mut encoder, &target, frame)
-            .unwrap());
-        encoder.copy_buffer_to_buffer(
+        let composition = record_composition_fabric_for_gpu_acceptance(
+            &mut responses,
+            &pipelines,
+            &target,
+            &fabric,
+            &render_adapter,
+            &render_device,
+            &render_queue,
+            frame,
+        )
+        .expect("production Fabric compile/prepare/record")
+        .expect("published frame records a command buffer");
+        assert!(record_composition_fabric_for_gpu_acceptance(
+            &mut responses,
+            &pipelines,
+            &target,
+            &fabric,
+            &render_adapter,
+            &render_device,
+            &render_queue,
+            frame,
+        )
+        .expect("duplicate production recording check")
+        .is_none());
+        let producer = encoder.finish();
+        let mut readback_encoder = device.create_command_encoder(&Default::default());
+        readback_encoder.copy_buffer_to_buffer(
             responses.plane(CompositionPlane::Left).unwrap(),
             0,
             &left_read,
             0,
             responses.layout().bytes(CompositionPlane::Left),
         );
-        encoder.copy_buffer_to_buffer(
+        readback_encoder.copy_buffer_to_buffer(
             responses.plane(CompositionPlane::Auxiliary).unwrap(),
             0,
             &aux_read,
             0,
             responses.layout().bytes(CompositionPlane::Auxiliary),
         );
-        encoder.copy_texture_to_buffer(
+        readback_encoder.copy_texture_to_buffer(
             hdr.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &hdr_read,
@@ -319,7 +349,7 @@ fn gpu_producers_flow_through_resident_composition_into_hdr() {
             },
             hdr.size(),
         );
-        queue.submit([encoder.finish()]);
+        queue.submit([producer, composition, readback_encoder.finish()]);
         let actual_left: Vec<GpuResponseOutput> = read(&device, &left_read);
         let actual_aux: Vec<GpuAuxiliaryMerge> = read(&device, &aux_read);
         let actual_hdr: Vec<u16> = read(&device, &hdr_read);
@@ -345,17 +375,36 @@ fn gpu_producers_flow_through_resident_composition_into_hdr() {
 }
 
 /// Bad targets/pipelines are rejected before wgpu validation, without consuming
-/// a publication. Zero auxiliary jobs never create an empty storage binding.
+/// a publication. Zero auxiliary jobs still own a real one-element storage
+/// binding, but do not dispatch the auxiliary kernel.
 #[test]
 fn resident_targets_and_pipeline_identity_are_checked() {
-    let Some((device, queue, render_device)) = gpu() else {
+    let Some((device, queue, render_device, render_adapter, render_queue)) = gpu() else {
         return;
     };
     let size = UVec2::ONE;
     let pipelines = ResidentCompositionPipelines::new(&render_device);
     let other_pipelines = ResidentCompositionPipelines::new(&render_device);
+    let fabric = CompositionFabric::new();
     let mut responses = ViewResponseComposition::new(&render_device, &pipelines, size, 0).unwrap();
-    assert!(responses.plane(CompositionPlane::Auxiliary).is_none());
+    assert!(responses.plane(CompositionPlane::Auxiliary).is_some());
+    assert_eq!(responses.layout().bytes(CompositionPlane::Auxiliary), 64);
+    let bindings = responses.resource_bindings();
+    let templates = responses.resource_templates();
+    for ((plane, binding), template) in CompositionPlane::ALL
+        .into_iter()
+        .zip(bindings)
+        .zip(templates)
+    {
+        assert_eq!(binding.plane, plane);
+        assert_eq!(binding.key, plane.resource_key());
+        assert_eq!(binding.template, template);
+        assert_eq!(binding.buffer, responses.plane(plane).unwrap().id());
+        assert_eq!(
+            template.layout.size(),
+            Some(responses.layout().bytes(plane))
+        );
+    }
     let hdr = texture(&render_device, size, wgpu::TextureFormat::Rgba16Float);
     let ids = texture(&render_device, size, wgpu::TextureFormat::Rgba32Uint);
     let wrong = texture(
@@ -388,9 +437,22 @@ fn resident_targets_and_pipeline_identity_are_checked() {
         ),
         Err(CompositionResourceError::PipelineMismatch)
     ));
-    let target =
+    // IDs and metadata are distinct semantic resources in production. Keep a
+    // deliberately aliased target to verify rejection preserves publication,
+    // then record the same token using separate physical textures.
+    let aliased_target =
         ResponseCompositionTarget::new(&render_device, &pipelines, &responses, &hdr, &ids, &ids)
             .unwrap();
+    let metadata = texture(&render_device, size, wgpu::TextureFormat::Rgba32Uint);
+    let target = ResponseCompositionTarget::new(
+        &render_device,
+        &pipelines,
+        &responses,
+        &hdr,
+        &ids,
+        &metadata,
+    )
+    .unwrap();
     let other_responses =
         ViewResponseComposition::new(&render_device, &pipelines, size, 0).unwrap();
     let other_target = ResponseCompositionTarget::new(
@@ -399,30 +461,89 @@ fn resident_targets_and_pipeline_identity_are_checked() {
         &other_responses,
         &hdr,
         &ids,
-        &ids,
+        &metadata,
     )
     .unwrap();
-    let mut encoder = device.create_command_encoder(&Default::default());
     responses.publish(1);
     assert_eq!(
-        responses.record(&other_pipelines, &mut encoder, &target, 1),
-        Err(CompositionResourceError::PipelineMismatch)
+        record_composition_fabric_for_gpu_acceptance(
+            &mut responses,
+            &other_pipelines,
+            &target,
+            &fabric,
+            &render_adapter,
+            &render_device,
+            &render_queue,
+            1,
+        )
+        .unwrap_err()
+        .to_string(),
+        CompositionResourceError::PipelineMismatch.to_string()
     );
     assert_eq!(
-        responses.record(&pipelines, &mut encoder, &other_target, 1),
-        Err(CompositionResourceError::TargetMismatch)
+        record_composition_fabric_for_gpu_acceptance(
+            &mut responses,
+            &pipelines,
+            &other_target,
+            &fabric,
+            &render_adapter,
+            &render_device,
+            &render_queue,
+            1,
+        )
+        .unwrap_err()
+        .to_string(),
+        CompositionResourceError::TargetMismatch.to_string()
     );
-    assert!(responses
-        .record(&pipelines, &mut encoder, &target, 1)
-        .unwrap());
-    responses.publish(1);
-    assert!(!responses
-        .record(&pipelines, &mut encoder, &target, 2)
-        .unwrap());
-    assert!(!responses
-        .record(&pipelines, &mut encoder, &target, 1)
-        .unwrap());
-    queue.submit([encoder.finish()]);
+    assert!(record_composition_fabric_for_gpu_acceptance(
+        &mut responses,
+        &pipelines,
+        &target,
+        &fabric,
+        &render_adapter,
+        &render_device,
+        &render_queue,
+        2,
+    )
+    .unwrap()
+    .is_none());
+    let alias_error = record_composition_fabric_for_gpu_acceptance(
+        &mut responses,
+        &pipelines,
+        &aliased_target,
+        &fabric,
+        &render_adapter,
+        &render_device,
+        &render_queue,
+        1,
+    )
+    .expect_err("distinct semantic inputs cannot alias one physical texture");
+    assert!(alias_error.to_string().contains("OverlappingBindings"));
+    let command = record_composition_fabric_for_gpu_acceptance(
+        &mut responses,
+        &pipelines,
+        &target,
+        &fabric,
+        &render_adapter,
+        &render_device,
+        &render_queue,
+        1,
+    )
+    .unwrap()
+    .expect("valid publication recorded");
+    assert!(record_composition_fabric_for_gpu_acceptance(
+        &mut responses,
+        &pipelines,
+        &target,
+        &fabric,
+        &render_adapter,
+        &render_device,
+        &render_queue,
+        1,
+    )
+    .unwrap()
+    .is_none());
+    queue.submit([command]);
     device
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("zero auxiliary submission");

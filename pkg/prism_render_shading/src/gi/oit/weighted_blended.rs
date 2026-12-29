@@ -41,7 +41,7 @@
 //! * Bavoil & Myers 2008, *Order Independent Transparency with Dual Depth
 //!   Peeling* (the compositing identity this approximates).
 
-use bevy_math::{Vec3, Vec4};
+use prism_math::{Vec3, Vec4};
 
 /// Lower clamp applied to every depth weight (paper's `1e-2`).
 pub const MIN_WEIGHT: f32 = 1.0e-2;

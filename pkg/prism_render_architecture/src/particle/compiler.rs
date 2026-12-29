@@ -1355,9 +1355,13 @@ fn emit_binding(source: &mut String, binding: ResourceDecl) -> Result<(), Compil
                 wgsl_type(binding.format)
             ));
         }
-        ResourceKind::Texture2d | ResourceKind::Texture3d
+        ResourceKind::Texture2d | ResourceKind::DepthTexture2d | ResourceKind::Texture3d
             if binding.access == ResourceAccess::ReadOnly =>
         {
+            if binding.kind == ResourceKind::DepthTexture2d {
+                source.push_str(&format!("var {}: texture_depth_2d;\n", binding.name));
+                return Ok(());
+            }
             let dimension = match binding.kind {
                 ResourceKind::Texture2d => "2d",
                 ResourceKind::Texture3d => "3d",

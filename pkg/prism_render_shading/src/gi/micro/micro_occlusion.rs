@@ -55,8 +55,8 @@
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
 //!   no `unsafe`, no allocation, and no global state.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// Smallest mean-resultant length treated as non-degenerate.
 ///

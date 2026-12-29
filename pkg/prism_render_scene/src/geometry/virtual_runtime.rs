@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use bevy_ecs::prelude::Resource;
 use prism_render_architecture::virtual_geometry::{
-    GeometryPageKey, VirtualGeometryAsset, VirtualGeometryAssetError, VirtualGeometryClusterRecord,
-    VirtualGeometryPageRecord, VirtualGeometryPageStream,
+    ClusterHierarchy, GeometryPageKey, VirtualGeometryAsset, VirtualGeometryAssetError,
+    VirtualGeometryClusterRecord, VirtualGeometryPageRecord, VirtualGeometryPageStream,
 };
 use thiserror::Error;
 
@@ -178,6 +178,7 @@ struct PublishedAsset {
     generation: VirtualGeometryGeneration,
     content_revision: VirtualGeometryContentRevision,
     asset: Arc<VirtualGeometryAsset>,
+    hierarchy: ClusterHierarchy,
     page_indices: BTreeMap<GeometryPageKey, usize>,
 }
 
@@ -191,6 +192,74 @@ pub struct VirtualGeometryRuntimeRegistry {
     identity: Arc<RegistryIdentity>,
     next_generation: u64,
     assets: BTreeMap<VirtualGeometryAssetId, PublishedAsset>,
+    scene_bindings:
+        BTreeMap<prism_render_architecture::gpu_scene::GeometryHandle, VirtualGeometrySceneBinding>,
+}
+
+/// Exact scene-geometry binding used by RenderScene visibility to select CLST.
+/// The binding is generation-bound at both the geometry and virtual-asset
+/// sides; no asset-id-only association is accepted by the producer.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct VirtualGeometrySceneBinding {
+    pub geometry: prism_render_architecture::gpu_scene::GeometryHandle,
+    pub geometry_revision: u32,
+    pub asset_id: VirtualGeometryAssetId,
+    pub generation: VirtualGeometryGeneration,
+    pub content_revision: VirtualGeometryContentRevision,
+}
+
+/// Selects a deterministic view cut and coalesces its page requests for an
+/// exact live geometry/CLST binding. A stale generation or content revision
+/// returns `None` without emitting partial selections or requests.
+pub fn select_virtual_geometry_cut(
+    registry: &VirtualGeometryRuntimeRegistry,
+    binding: VirtualGeometrySceneBinding,
+    view_origin: [f32; 3],
+    frustum: &prism_render_architecture::virtual_geometry::Frustum,
+    projection: prism_render_architecture::virtual_geometry::LodProjection,
+    target_error_pixels: f32,
+) -> Option<(
+    Vec<prism_render_architecture::virtual_geometry::CutCluster>,
+    Vec<(GeometryPageKey, f32)>,
+)> {
+    let handle = registry.current_handle(binding.asset_id)?;
+    if handle.generation() != binding.generation
+        || handle.content_revision() != binding.content_revision
+    {
+        return None;
+    }
+    let hierarchy = registry.hierarchy(&handle).ok()?;
+    let cut = hierarchy.select_cut(view_origin, frustum, projection, target_error_pixels);
+    let mut requests = prism_render_architecture::virtual_geometry::PageRequestBatch::new();
+    for cluster in &cut {
+        let node = hierarchy.nodes().get(cluster.node as usize)?;
+        let priority = prism_render_architecture::virtual_geometry::hierarchy::coverage_priority(
+            &node.bounds,
+            view_origin,
+            projection,
+        );
+        requests.record(cluster.page, priority);
+    }
+    let pages = cut
+        .iter()
+        .map(|cluster| cluster.page)
+        .collect::<alloc::collections::BTreeSet<_>>();
+    let requests = pages
+        .into_iter()
+        .filter_map(|page| requests.priority(page).map(|priority| (page, priority)))
+        .collect();
+    Some((cut, requests))
+}
+
+impl VirtualGeometrySceneBinding {
+    #[must_use]
+    pub const fn identity(self) -> super::representation::VirtualGeometryRepresentationIdentity {
+        super::representation::VirtualGeometryRepresentationIdentity {
+            asset_id: self.asset_id.get(),
+            generation: self.generation.get(),
+            content_revision: self.content_revision.digest(),
+        }
+    }
 }
 
 impl Default for VirtualGeometryRuntimeRegistry {
@@ -207,6 +276,7 @@ impl VirtualGeometryRuntimeRegistry {
             identity: Arc::new(RegistryIdentity),
             next_generation: 1,
             assets: BTreeMap::new(),
+            scene_bindings: BTreeMap::new(),
         }
     }
 
@@ -300,6 +370,52 @@ impl VirtualGeometryRuntimeRegistry {
         })
     }
 
+    /// Binds one exact RenderScene geometry revision to a live CLST
+    /// publication. A mismatched, foreign, or stale publication is rejected.
+    pub fn bind_scene_geometry(
+        &mut self,
+        geometry: prism_render_architecture::gpu_scene::GeometryHandle,
+        geometry_revision: u32,
+        asset: &VirtualGeometryAssetHandle,
+    ) -> Result<VirtualGeometrySceneBinding, VirtualGeometryRegistryError> {
+        self.validate_asset_handle(asset)?;
+        let binding = VirtualGeometrySceneBinding {
+            geometry,
+            geometry_revision,
+            asset_id: asset.asset_id,
+            generation: asset.generation,
+            content_revision: asset.content_revision,
+        };
+        self.scene_bindings.insert(geometry, binding);
+        Ok(binding)
+    }
+
+    /// Removes the binding for an exact geometry handle.
+    pub fn unbind_scene_geometry(
+        &mut self,
+        geometry: prism_render_architecture::gpu_scene::GeometryHandle,
+    ) -> Option<VirtualGeometrySceneBinding> {
+        self.scene_bindings.remove(&geometry)
+    }
+
+    /// Resolves a binding only if geometry revision and CLST publication
+    /// generation/content identity are still current.
+    #[must_use]
+    pub fn scene_binding(
+        &self,
+        geometry: prism_render_architecture::gpu_scene::GeometryHandle,
+        geometry_revision: u32,
+    ) -> Option<VirtualGeometrySceneBinding> {
+        let binding = self.scene_bindings.get(&geometry).copied()?;
+        if binding.geometry_revision != geometry_revision {
+            return None;
+        }
+        let publication = self.assets.get(&binding.asset_id)?;
+        (publication.generation == binding.generation
+            && publication.content_revision == binding.content_revision)
+            .then_some(binding)
+    }
+
     /// Returns the exact immutable asset allocation held by a live handle.
     /// Existing streams may retain this `Arc` across a later replacement; all
     /// publication of their results must still validate the handle generation.
@@ -309,6 +425,17 @@ impl VirtualGeometryRuntimeRegistry {
     ) -> Result<Arc<VirtualGeometryAsset>, VirtualGeometryRegistryError> {
         self.validate_asset_handle(handle)
             .map(|published| Arc::clone(&published.asset))
+    }
+
+    /// Returns the validated immutable hierarchy for one exact live asset
+    /// publication. The hierarchy index is constructed once at registration,
+    /// not rebuilt per view or frame.
+    pub fn hierarchy(
+        &self,
+        handle: &VirtualGeometryAssetHandle,
+    ) -> Result<&ClusterHierarchy, VirtualGeometryRegistryError> {
+        self.validate_asset_handle(handle)
+            .map(|published| &published.hierarchy)
     }
 
     /// Resolves a page key to a handle tied to the supplied live generation.
@@ -476,6 +603,7 @@ fn prepare_publication(
     content_revision: VirtualGeometryContentRevision,
     generation: VirtualGeometryGeneration,
 ) -> PublishedAsset {
+    let hierarchy = ClusterHierarchy::new(candidate.nodes.clone(), candidate.roots.clone());
     let page_indices = candidate
         .pages
         .iter()
@@ -486,6 +614,7 @@ fn prepare_publication(
         generation,
         content_revision,
         asset: candidate,
+        hierarchy,
         page_indices,
     }
 }

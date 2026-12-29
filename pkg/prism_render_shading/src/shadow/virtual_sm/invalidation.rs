@@ -19,7 +19,7 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use bevy_math::{IVec2, Vec2};
+use prism_math::{IVec2, Vec2};
 
 use crate::shadow::virtual_sm::clipmap::ClipmapConfig;
 use crate::shadow::virtual_sm::page_table::{key_from_order, page_order};

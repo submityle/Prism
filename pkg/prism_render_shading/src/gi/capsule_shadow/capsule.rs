@@ -34,7 +34,7 @@
 use crate::gi::capsule_shadow::sphere::{
     sphere_ambient_occlusion, sphere_soft_shadow, DiskLight, Sphere,
 };
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Squared length below which a segment or direction is treated as degenerate.
 const EPS2: f32 = 1.0e-12;

@@ -32,7 +32,7 @@
 //! `evaluate_toon_direct` (and its WESL twin `toon_direct`) remains an exact
 //! wrapper.  A dedicated test pins that equivalence.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::vecmath::{add, dot, mul, mul_scalar, normalize_or};
 use crate::{DirectLightSample, ShadingFrame, SurfaceSample};

@@ -28,7 +28,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; `sqrt` uses the inherent
+//! * Transcendental functions via [`prism_math::ops`]; `sqrt` uses the inherent
 //!   method.  No `f32::powf()`-style free functions.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit ordering).
 //! * Weights are non-negative and sum to exactly one (within rounding).
@@ -36,7 +36,7 @@
 //!   falls back to the up axis, `sharpness` is clamped to a sane finite range,
 //!   and no `NaN`/`inf` ever escapes.
 
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 /// Smallest normal length treated as a usable direction.  Below this the input
 /// carries no orientation and the reference falls back to the world up axis.

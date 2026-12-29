@@ -44,6 +44,10 @@ import prism_render_scene::shaders::glint::{
     glint_seed,
     GLINT_MIN_ALPHA,
 };
+import prism_render_scene::shaders::lobe_budget::{
+    LobeSampleBudget,
+    lb_uploaded,
+};
 
 // Clamp floors mirroring `lighting.rs` (`MIN_ROUGHNESS`, `MIN_N_DOT`).
 const MIN_ROUGHNESS: f32 = 0.045;
@@ -929,6 +933,132 @@ struct PrincipledSubsurfaceTerms {
     transmission: vec3<f32>,
 }
 
+// Local copy of the energy-conserving diffuse wrap used by
+// `subsurface.wesl`. Importing that module here would create a cycle because
+// its standalone lobe already imports the BRDF surface and GGX helpers.
+fn brdf_sss_fd_wrap(x: f32, w: f32) -> f32 {
+    return clamp((x + w) / ((1.0 + w) * (1.0 + w)), 0.0, 1.0);
+}
+
+fn brdf_sss_gaussian_2d(variance: f32, radius: f32) -> f32 {
+    let v = max(variance, 1.0e-8);
+    let r = max(radius, 0.0);
+    return (1.0 / (2.0 * PI * v)) * exp(-(r * r) / (2.0 * v));
+}
+
+fn brdf_sss_skin_profile(radius: f32, channel: u32) -> f32 {
+    let narrow = brdf_sss_gaussian_2d(0.0516, radius);
+    let medium = brdf_sss_gaussian_2d(0.2719, radius);
+    let wide = brdf_sss_gaussian_2d(2.0062, radius);
+    if channel == 0u {
+        return 0.299 * narrow + 0.429 * medium + 0.272 * wide;
+    }
+    if channel == 1u {
+        return 0.391 * narrow + 0.457 * medium + 0.152 * wide;
+    }
+    return 0.474 * narrow + 0.439 * medium + 0.087 * wide;
+}
+
+fn brdf_sss_preintegrated_channel(ndotl: f32, curvature: f32, steps: u32, channel: u32) -> f32 {
+    let cos_theta = clamp(ndotl, -1.0, 1.0);
+    let theta = acos(cos_theta);
+    let radius = 1.0 / max(curvature, 1.0e-4);
+    let count = max(steps, 1u);
+    let da = PI / f32(count);
+    var total_light = 0.0;
+    var total_weight = 0.0;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let a = -PI * 0.5 + (f32(i) + 0.5) * da;
+        let diffuse = max(cos(theta + a), 0.0);
+        let chord = abs(2.0 * radius * sin(a * 0.5));
+        let weight = brdf_sss_skin_profile(chord, channel);
+        total_light = total_light + weight * diffuse;
+        total_weight = total_weight + weight;
+    }
+    if total_weight > 1.0e-20 {
+        return clamp(total_light / total_weight, 0.0, 1.0);
+    }
+    return max(cos_theta, 0.0);
+}
+
+fn brdf_sss_separable_response(theta: f32, wrap: f32, taps: u32) -> f32 {
+    let count = max(taps, 3u);
+    let half = i32(count / 2u);
+    let sigma = max(0.75 + 2.0 * wrap, 1.0e-4);
+    let angular_step = PI * 0.5 / f32(max(half, 1));
+    var tap_weight = 0.0;
+    var tap_response = 0.0;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let offset = i32(i) - half;
+        let x = f32(offset);
+        let weight = exp(-(x * x) / (2.0 * sigma * sigma));
+        tap_weight = tap_weight + weight;
+        tap_response = tap_response + weight * max(cos(theta + x * angular_step), 0.0);
+    }
+    if tap_weight > 1.0e-20 {
+        return tap_response / tap_weight;
+    }
+    return 0.0;
+}
+
+fn brdf_sss_profile_energy(d: f32, albedo: f32, samples: u32) -> f32 {
+    let scaling = max(abs(d), 1.0e-6);
+    let a = clamp(albedo, 0.0, 1.0);
+    let count = max(samples, 1u);
+    let step = 48.0 * scaling / f32(count);
+    var acc = 0.0;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let r = (f32(i) + 0.5) * step;
+        let pdf = (exp(-r / scaling) + exp(-r / scaling / 3.0)) / (4.0 * scaling);
+        acc = acc + pdf * step;
+    }
+    return max(a * acc, 0.0);
+}
+
+fn brdf_sss_translucency_factor(surface: SurfaceSample, budget: LobeSampleBudget, channel: u32) -> f32 {
+    let albedo = clamp(surface.base_color[channel] * surface.subsurface_color[channel], 0.0, 1.0);
+    if albedo <= 1.0e-6 {
+        return 1.0;
+    }
+    let d = abs(surface.subsurface_radius * surface.subsurface_radius_scale[channel]);
+    return max(brdf_sss_profile_energy(d, albedo, budget.translucency_profile_samples) / albedo, 0.0);
+}
+
+fn brdf_sss_budget_quality(
+    raw_n_dot_l: f32,
+    wrap: f32,
+    curvature: f32,
+    budget: LobeSampleBudget,
+) -> f32 {
+    let theta = acos(clamp(raw_n_dot_l, -1.0, 1.0));
+    let count = max(budget.sss_separable_taps, 3u);
+    let half = i32(count / 2u);
+    let sigma = max(0.75 + 2.0 * wrap, 1.0e-4);
+    let angular_step = PI * 0.5 / f32(max(half, 1));
+    var tap_weight = 0.0;
+    var tap_response = 0.0;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let offset = i32(i) - half;
+        let x = f32(offset);
+        let weight = exp(-(x * x) / (2.0 * sigma * sigma));
+        tap_weight = tap_weight + weight;
+        tap_response = tap_response + weight * max(cos(theta + x * angular_step), 0.0);
+    }
+    let separable = select(0.0, tap_response / tap_weight, tap_weight > 1.0e-20);
+    var preintegrated_mean = 0.0;
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        preintegrated_mean = preintegrated_mean + brdf_sss_preintegrated_channel(
+            raw_n_dot_l,
+            curvature,
+            budget.sss_preintegration_steps,
+            c,
+        );
+    }
+    preintegrated_mean = preintegrated_mean / 3.0;
+    let sampled = clamp(0.5 * (separable + preintegrated_mean), 0.0, 1.0);
+    return 0.85 + 0.15 * sampled;
+}
+
 fn principled_subsurface_terms(
     surface: SurfaceSample,
     n: vec3<f32>,
@@ -936,9 +1066,23 @@ fn principled_subsurface_terms(
     l: vec3<f32>,
     raw_n_dot_l: f32,
     diffuse_weight: vec3<f32>,
+    budget: LobeSampleBudget,
 ) -> PrincipledSubsurfaceTerms {
     let subsurface = clamp(surface.subsurface, 0.0, 1.0);
     let thickness = clamp(surface.thickness, 0.0, 1.0);
+    var shared_wrap = 0.0;
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        shared_wrap = max(
+            shared_wrap,
+            clamp(
+                subsurface * surface.subsurface_radius * surface.subsurface_radius_scale[c],
+                0.0,
+                1.0,
+            ),
+        );
+    }
+    let shared_curvature = 1.0 / max(abs(surface.subsurface_radius), 1.0e-4);
+    let quality = brdf_sss_budget_quality(raw_n_dot_l, shared_wrap, shared_curvature, budget);
     var diffuse = vec3<f32>(0.0);
     for (var c = 0u; c < 3u; c = c + 1u) {
         let wrap = clamp(
@@ -948,11 +1092,7 @@ fn principled_subsurface_terms(
         );
         let one_plus_w = 1.0 + wrap;
         let e_wrap = max((1.0 + 2.0 * wrap) / (one_plus_w * one_plus_w), 1.0e-3);
-        let diffuse_cos = clamp(
-            (raw_n_dot_l + wrap) / ((1.0 + wrap) * (1.0 + wrap)),
-            0.0,
-            1.0,
-        ) / e_wrap;
+        let diffuse_cos = brdf_sss_fd_wrap(raw_n_dot_l, wrap) / e_wrap * quality;
         diffuse[c] = surface.base_color[c]
             * surface.subsurface_color[c]
             * INV_PI
@@ -965,8 +1105,11 @@ fn principled_subsurface_terms(
         MIN_N_DOT,
     );
     let back = pow(clamp(dot(v, -h_transmission), 0.0, 1.0), sharpness);
-    let transmitted = (surface.base_color * surface.subsurface_color)
+    var transmitted = (surface.base_color * surface.subsurface_color)
         * (subsurface * back * (1.0 - thickness));
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        transmitted[c] = transmitted[c] * brdf_sss_translucency_factor(surface, budget, c);
+    }
     return PrincipledSubsurfaceTerms(diffuse, transmitted);
 }
 
@@ -1018,6 +1161,7 @@ fn principled_direct_channels_with(
     light: DirectLightSample,
     pre: PrincipledPre,
 ) -> PrincipledDirectChannels {
+    let budget = lb_uploaded();
     let n = brdf_normalize_or(frame.normal, vec3<f32>(0.0, 1.0, 0.0));
     let v = brdf_normalize_or(frame.view, n);
     let l = brdf_normalize_or(light.direction, n);
@@ -1173,7 +1317,15 @@ fn principled_direct_channels_with(
     var base = (diffuse + specular) * (n_dot_l * clamp(surface.base_weight, 0.0, 1.0));
     let subsurface = clamp(surface.subsurface, 0.0, 1.0);
     if subsurface > 0.0 {
-        let scattered = principled_subsurface_terms(surface, n, v, l, raw_n_dot_l, diffuse_weight);
+        let scattered = principled_subsurface_terms(
+            surface,
+            n,
+            v,
+            l,
+            raw_n_dot_l,
+            diffuse_weight,
+            budget,
+        );
         let diffuse_mix = diffuse * (n_dot_l * (1.0 - subsurface))
             + scattered.diffuse * subsurface;
         // Replace the diffuse share only; GGX and the enclosing coat/fuzz

@@ -28,6 +28,7 @@ use prism_render_graph::BufferHandle;
 use prism_render_visibility::{DrawBinRange, ViewDrawBins};
 
 use crate::draw::DrawFunctionId;
+use crate::forward_lit::surface_uv1_layout;
 use crate::frame::RENDER_TARGET_FORMAT;
 use crate::mesh_pipeline::{MeshPipelineProvider, MeshPipelineSpecializer};
 use crate::queue::{IndirectArgs, PhaseItem, RenderQueues};
@@ -114,10 +115,31 @@ impl RenderQueues {
     ) -> BinQueueOutcome {
         let mut outcome = BinQueueOutcome::default();
         for range in &bins.bins {
+            let Some(instance) = instances.get(range.representative_scene) else {
+                outcome.unresolved += 1;
+                continue;
+            };
+            let frozen_material = registry.material_is_frozen(instance.material);
+            if frozen_material
+                && registry.material_pass_index(instance.material) != Some(range.key.pipeline_class)
+            {
+                panic!(
+                    "frozen bin material lost its pass-table identity: material {:?}, expected {:?}, got {:?}",
+                    instance.material,
+                    registry.material_pass_index(instance.material),
+                    range.key.pipeline_class
+                );
+            }
             let fallback_pass;
             let passes = match registry.pass_descriptors(range.key.pipeline_class) {
                 Some(passes) => passes,
                 None => {
+                    if frozen_material {
+                        panic!(
+                            "frozen bin material lost its shader pass table: material {:?}, table {:?}",
+                            instance.material, range.key.pipeline_class
+                        );
+                    }
                     // The packed stream cannot recover a missing material pass
                     // set. Keep the draw alive with a complete, known query and
                     // make the loss observable to diagnostics.
@@ -140,19 +162,45 @@ impl RenderQueues {
                 continue;
             };
             let Some(instance) = instances.get(range.representative_scene) else {
-                outcome.unresolved += 1;
-                continue;
+                unreachable!("representative instance was validated above");
             };
             for pass in passes {
+                if frozen_material && pass.shader_package.is_none() {
+                    panic!(
+                        "frozen bin pass lost shader package provenance: material {:?}, table {:?}, phase {:?}",
+                        instance.material, range.key.pipeline_class, pass.render_phase
+                    );
+                }
+                let mut layout = mesh_class.layout.clone();
+                if provider.uses_surface_uv1_fallback() {
+                    layout = match surface_uv1_layout(&layout) {
+                        Ok(layout) => layout,
+                        Err(_) => {
+                            outcome.unresolved += 1;
+                            continue;
+                        }
+                    };
+                }
                 let variant = pass.mesh_variant(
                     mesh_class.topology,
                     Some(RENDER_TARGET_FORMAT),
                     depth_format,
                     sample_count,
                 );
-                let pipeline = specializer
-                    .specialize_with_provider(device, variant, &mesh_class.layout, provider)
-                    .id();
+                let pipeline = if pass.shader_package.is_some() {
+                    specializer
+                        .specialize_frozen_pass(device, pass, variant, &layout, |variant| {
+                            provider.descriptor(variant)
+                        })
+                        .unwrap_or_else(|error| {
+                            panic!("frozen bin pipeline identity rejected: {error:?}")
+                        })
+                        .id()
+                } else {
+                    specializer
+                        .specialize_with_provider(device, variant, &layout, provider)
+                        .id()
+                };
                 self.push(
                     pass.render_phase,
                     PhaseItem {
@@ -160,7 +208,9 @@ impl RenderQueues {
                         draw: pass.draw.unwrap_or(draw),
                         geometry: range.key.geometry,
                         vertices: buffers.vertices.clone(),
+                        vertex_sizes: buffers.vertex_sizes.clone(),
                         indices: buffers.indices,
+                        index_size: buffers.index_size,
                         first: 0,
                         count: 0,
                         base_vertex: 0,

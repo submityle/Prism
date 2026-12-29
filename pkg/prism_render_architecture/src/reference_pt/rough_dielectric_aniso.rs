@@ -298,17 +298,36 @@ impl AnisoRoughDielectric {
         normal: Vec3,
         rng: &mut impl SampleSource,
     ) -> Option<RoughDielectricSample> {
-        // Orient the frame into the view hemisphere so a back-facing hit still
-        // scatters; the microfacet-relative Fresnel and refraction remain
-        // correct because they key off the sign of `wo·wm`.
-        let frame = LocalFrame::new(normal.faced_toward(wo));
+        // Keep the shading frame fixed to `normal` so the anisotropic axes stay
+        // bound to the geometric tangent basis; a view below the macro normal
+        // is handled by sampling in the mirrored hemisphere and inverting the
+        // relative index below.
+        let frame = LocalFrame::new(normal);
         let wo_local = frame.to_local(wo);
         let cos_o = wo_local.z;
-        if cos_o < COS_EPS {
+        if cos_o.abs() < COS_EPS {
             return None;
         }
-        let wm = self.dist.sample_half_vector(wo_local, rng)?;
-        let f = fr_dielectric(wo_local.dot(wm), self.ior);
+        // Sample a microfacet normal in the hemisphere of `wo`. The
+        // elliptical `D` is invariant under `z -> -z`, so a back-facing view
+        // is mirrored into the upper hemisphere for sampling and the sampled
+        // half vector is mirrored back afterwards.
+        let sign = if cos_o > 0.0 { 1.0 } else { -1.0 };
+        let wo_faced = Vec3::new(wo_local.x, wo_local.y, sign * wo_local.z);
+        let wm_sampled = self.dist.sample_half_vector(wo_faced, rng)?;
+        let wm = Vec3::new(wm_sampled.x, wm_sampled.y, sign * wm_sampled.z);
+        // The `D`/`VNDF` helpers require the half vector faced into `+z`; both
+        // are even in the normal sign, so the facing does not change the value.
+        let wm_up = wm.faced_toward(Vec3::new(0.0, 0.0, 1.0));
+        // A view below the macro normal sees the interface from the dense
+        // side, so the relative index and the Fresnel split are inverted (this
+        // is what makes total internal reflection reachable on the exit side).
+        let eta = if cos_o > 0.0 {
+            self.ior
+        } else {
+            1.0 / self.ior
+        };
+        let f = fr_dielectric(wo_local.dot(wm), eta);
         let pr = f;
         let pt = 1.0 - f;
         if pr + pt <= 0.0 {
@@ -325,12 +344,12 @@ impl AnisoRoughDielectric {
             if woh < COS_EPS {
                 return None;
             }
-            let vndf = self.visible_normal_pdf(wo_local, wm);
+            let vndf = self.visible_normal_pdf(wo_local, wm_up);
             let pdf = vndf / (4.0 * woh) * pr / (pr + pt);
             if pdf <= 0.0 {
                 return None;
             }
-            let d = self.dist.distribution(wm);
+            let d = self.dist.distribution(wm_up);
             let g2 = self.dist.g2(wo_local, wi_local);
             let denom = 4.0 * (cos_i * cos_o).abs();
             if denom <= 0.0 {
@@ -343,7 +362,7 @@ impl AnisoRoughDielectric {
             })
         } else {
             // Transmitted lobe: refract `wo` through the microfacet normal.
-            let (wi_local, etap) = refract_through(wo_local, wm, self.ior)?;
+            let (wi_local, etap) = refract_through(wo_local, wm, eta)?;
             let cos_i = wi_local.z;
             if cos_i * cos_o >= 0.0 {
                 return None;
@@ -353,12 +372,12 @@ impl AnisoRoughDielectric {
                 return None;
             }
             let dwm_dwi = wi_local.dot(wm).abs() / denom_j;
-            let vndf = self.visible_normal_pdf(wo_local, wm);
+            let vndf = self.visible_normal_pdf(wo_local, wm_up);
             let pdf = vndf * dwm_dwi * pt / (pr + pt);
             if pdf <= 0.0 {
                 return None;
             }
-            let d = self.dist.distribution(wm);
+            let d = self.dist.distribution(wm_up);
             let g2 = self.dist.g2(wo_local, wi_local);
             let denom = denom_j * cos_i * cos_o;
             if denom.abs() < COS_EPS {
@@ -425,37 +444,75 @@ mod tests {
 
     /// A sampled direction reports the same value and density that
     /// [`AnisoRoughDielectric::evaluate`]/[`AnisoRoughDielectric::pdf`]
-    /// recompute for the same pair, over both lobes.
+    /// recompute for the same pair, over both lobes and from both sides of
+    /// the interface.
     #[test]
     fn sample_is_consistent_with_evaluate_and_pdf() {
         let rd = clear_glass(0.35, 0.1);
-        let wo = unit(0.2, 0.9, 0.0);
-        let mut rng = Rng::seed(42);
-        let mut checked = 0u32;
-        for _ in 0..40_000 {
-            let Some(s) = rd.sample(wo, N, &mut rng) else {
-                continue;
-            };
-            let p = rd.pdf(wo, s.direction, N);
-            // The sharp lobe amplifies tiny half-vector round-off, so compare
-            // the recomputed density relative to its peak.
-            assert!(
-                (p - s.pdf).abs() <= 1e-3 * s.pdf.max(1.0) + 1e-5,
-                "pdf mismatch: sample {} vs pdf {p}",
-                s.pdf
-            );
-            let v = rd.evaluate(wo, s.direction, N);
-            let diff = v.sub(s.value).length();
-            let scale = s.value.length().max(1.0);
-            assert!(
-                diff <= 1e-3 * scale + 1e-5,
-                "value mismatch: sample {:?} vs evaluate {:?}",
-                s.value.to_array(),
-                v.to_array()
-            );
-            checked += 1;
+        for wo in [unit(0.2, 0.9, 0.0), unit(0.2, -0.9, 0.0)] {
+            let mut rng = Rng::seed(42);
+            let mut checked = 0u32;
+            for _ in 0..30_000 {
+                let Some(s) = rd.sample(wo, N, &mut rng) else {
+                    continue;
+                };
+                let p = rd.pdf(wo, s.direction, N);
+                // The sharp lobe amplifies tiny half-vector round-off, so
+                // compare the recomputed density relative to its peak.
+                assert!(
+                    (p - s.pdf).abs() <= 1e-3 * s.pdf.max(1.0) + 1e-5,
+                    "pdf mismatch: sample {} vs pdf {p}",
+                    s.pdf
+                );
+                let v = rd.evaluate(wo, s.direction, N);
+                let diff = v.sub(s.value).length();
+                let scale = s.value.length().max(1.0);
+                assert!(
+                    diff <= 1e-3 * scale + 1e-5,
+                    "value mismatch: sample {:?} vs evaluate {:?}",
+                    s.value.to_array(),
+                    v.to_array()
+                );
+                // The estimator weight `value * |cos_i| / pdf` must agree as
+                // well, so the integrator's throughput is unbiased.
+                let cos_i = N.dot(s.direction).abs();
+                let sample_weight = s.value.scale(cos_i / s.pdf);
+                let evaluate_weight = v.scale(cos_i / p);
+                let weight_diff = sample_weight.sub(evaluate_weight).length();
+                let weight_scale = evaluate_weight.length().max(1.0);
+                assert!(
+                    weight_diff <= 2e-3 * weight_scale + 1e-5,
+                    "weight mismatch: sample {:?} vs evaluate {:?}",
+                    sample_weight.to_array(),
+                    evaluate_weight.to_array()
+                );
+                checked += 1;
+            }
+            assert!(checked > 1000, "expected many valid samples, got {checked}");
         }
-        assert!(checked > 1000, "expected many valid samples, got {checked}");
+    }
+
+    /// Reflection must satisfy reciprocity: swapping the view and light
+    /// directions leaves the `BRDF` value unchanged, on either side of the
+    /// interface.
+    #[test]
+    fn reflection_is_reciprocal() {
+        let rd = clear_glass(0.35, 0.1);
+        for (wo, wi) in [
+            (unit(0.2, 0.9, 0.0), unit(-0.3, 0.85, 0.2)),
+            (unit(0.2, -0.9, 0.0), unit(-0.3, -0.85, 0.2)),
+        ] {
+            let a = rd.evaluate(wo, wi, N);
+            let b = rd.evaluate(wi, wo, N);
+            let diff = a.sub(b).length();
+            let scale = a.length().max(1.0);
+            assert!(
+                diff <= 1e-3 * scale + 1e-6,
+                "reciprocity mismatch: {:?} vs {:?}",
+                a.to_array(),
+                b.to_array()
+            );
+        }
     }
 
     /// A clear anisotropic glass must both reflect and transmit over many
@@ -511,6 +568,33 @@ mod tests {
             assert!(
                 albedo <= ceiling + 2e-2,
                 "widths ({ax},{ay}): albedo {albedo} exceeds lossless ceiling {ceiling}"
+            );
+        }
+
+        // Viewing from the dense side inverts the relative index and the
+        // radiance-mode compression, so the lossless ceiling becomes
+        // `R + (1 - R) * ior^2`; masking must still only remove energy.
+        let wo_below = unit(0.1, -0.99, 0.0);
+        let cos_below = N.dot(wo_below);
+        let r_below = f64::from(fr_dielectric(cos_below, ior));
+        let eta_below = 1.0 / f64::from(ior);
+        let ceiling_below = r_below + (1.0 - r_below) / (eta_below * eta_below);
+        for &(ax, ay) in &[(0.5_f32, 0.1_f32), (0.2_f32, 0.5_f32), (0.3_f32, 0.3_f32)] {
+            let rd = AnisoRoughDielectric::new(ior, Vec3::ONE, Vec3::ONE, ax, ay);
+            let mut rng = Rng::seed(0x5EED ^ u64::from(ax.to_bits()) ^ u64::from(ay.to_bits()));
+            let count = 80_000u32;
+            let mut sum = 0.0f64;
+            for _ in 0..count {
+                if let Some(s) = rd.sample(wo_below, N, &mut rng) {
+                    let cos_i = N.dot(s.direction).abs();
+                    let w = s.value.scale(cos_i / s.pdf);
+                    sum += f64::from((w.x + w.y + w.z) / 3.0);
+                }
+            }
+            let albedo = sum / f64::from(count);
+            assert!(
+                albedo <= ceiling_below + 2e-2,
+                "below widths ({ax},{ay}): albedo {albedo} exceeds lossless ceiling {ceiling_below}"
             );
         }
     }

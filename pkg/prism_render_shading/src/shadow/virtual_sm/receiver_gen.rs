@@ -26,7 +26,7 @@
 //! a static surface keeps the same [`super::ShadowPageKey`] no matter where the
 //! camera is, so the residency cache never churns on camera motion.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 use crate::shadow::math::{transform_point, Mat4};
 use crate::shadow::virtual_sm::request::Receiver;

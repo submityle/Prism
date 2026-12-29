@@ -23,21 +23,69 @@
 mod abi;
 mod bindings;
 mod depth_pass;
-mod extract;
 mod pipeline;
+mod provider;
 mod resources;
 mod settings;
 mod systems;
+
+/// Stable identity shared by atlas requests, GPU shadow records, depth draws,
+/// and virtual-shadow page keys.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ShadowAllocationId(u32);
+
+impl ShadowAllocationId {
+    pub(crate) const POINT_BASE: u32 = 1 << 16;
+    pub(crate) const SPOT_BASE: u32 = 1 << 17;
+
+    pub(crate) const fn directional(light_index: u32) -> Self {
+        Self(light_index)
+    }
+
+    pub(crate) const fn point(light_index: u32) -> Self {
+        Self(Self::POINT_BASE.saturating_add(light_index))
+    }
+
+    pub(crate) const fn spot(light_index: u32) -> Self {
+        Self(Self::SPOT_BASE.saturating_add(light_index))
+    }
+
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub(crate) const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Encodes identity in the existing non-zero `enabled` ABI field. The
+    /// shader only tests this field for zero, so no shader or stride change is
+    /// required while every active GPU record remains identity-bearing.
+    pub(crate) const fn gpu_token(self) -> u32 {
+        self.0.saturating_add(1)
+    }
+
+    pub(crate) const fn from_gpu_token(token: u32) -> Option<Self> {
+        if token == 0 {
+            None
+        } else {
+            Some(Self(token - 1))
+        }
+    }
+}
 
 pub(crate) use bindings::ShadowBindGroup;
 pub(crate) use depth_pass::{
     prepare_shadow_depth_uniform, queue_shadow_depth, shadow_depth_pass, ShadowDepthDrawList,
     ShadowDepthViewOffsets,
 };
-pub(crate) use extract::extract_shadows;
 pub(crate) use pipeline::{
     init_shadow_depth_pipeline, register_shadow_depth_shader, ShadowDepthPipeline,
     ShadowDepthViewUniform,
+};
+pub(crate) use provider::{
+    produce_shadow_frame, ShadowProviderDiagnostics, ShadowProviderLightKind,
+    ShadowProviderRejection,
 };
 pub(crate) use resources::{
     ExtractedShadows, ShadowAtlas, ShadowAtlasConfig, ShadowGpuBuffers,

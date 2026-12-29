@@ -1048,6 +1048,7 @@ mod tests {
             ]),
             output: Some(output),
             plan: None,
+            ..Default::default()
         };
         let mut registry = MaterialVtSourceRegistry::default();
         let identity = registry

@@ -38,7 +38,7 @@
 //!   reported as `None` from [`refract`].
 //! * UV coordinates live in `[0, 1]^2`; every UV produced here is clamped into
 //!   that range so a caller can sample the background buffer unconditionally.
-//! * `no_std`: math via `bevy_math`; square roots via the `f32::sqrt` method.
+//! * `no_std`: math via `prism_math`; square roots via the `f32::sqrt` method.
 //!   This module needs no transcendental functions and allocates nothing.
 //! * All inputs are defensively sanitised — indices of refraction are clamped
 //!   to the physical dielectric range `[1, inf)`, thickness and projection
@@ -47,7 +47,7 @@
 //! * Every function is a deterministic, allocation-free pure function: no RNG,
 //!   no I/O, no GPU, no global state.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Index of refraction of air / vacuum, the usual incident medium.
 pub const AIR_IOR: f32 = 1.0;

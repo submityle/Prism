@@ -22,7 +22,7 @@
 //!   [`crate::gi::world_space::octahedral`] mapping) plus that mip.
 //!
 //! # Conventions
-//! * `no_std`: math via `bevy_math`; transcendentals via [`bevy_math::ops`].
+//! * `no_std`: math via `prism_math`; transcendentals via [`prism_math::ops`].
 //! * Positions, directions and proxy bounds are world-space [`Vec3`]s in a
 //!   right-handed frame.  Corrected directions are returned as unit vectors.
 //! * Blend weights always satisfy `w_traced + w_probe == 1` and lie in `[0, 1]`.
@@ -31,7 +31,7 @@
 //! * Every function is deterministic and defensive: degenerate (zero) inputs
 //!   fall back to a finite result and never produce `NaN`.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 use crate::gi::world_space::octahedral::dir_to_oct;
 

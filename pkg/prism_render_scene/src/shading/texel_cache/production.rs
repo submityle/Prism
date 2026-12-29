@@ -11,7 +11,7 @@ use bevy_ecs::prelude::*;
 
 use crate::{
     geometry::{RenderShadingGeometryRegistry, RenderShadingVertex},
-    lighting::ExtractedLights,
+    scene_lighting::{GpuDirectionalLight, SceneLightInputs},
 };
 
 use super::{
@@ -33,7 +33,7 @@ pub struct ShadeDispatchJobInput {
     pub chart: FaceChart,
     /// Page-table identity that receives this job's output.
     pub page_key: ShadePageKey,
-    /// Index into [`ExtractedLights::directionals`].
+    /// Index into the private [`SceneLightInputs::directionals`] table.
     pub directional_light: u32,
 }
 
@@ -126,7 +126,7 @@ impl From<ShadePageTableError> for ShadeDispatchBuildError {
 pub(crate) fn build_shade_dispatch_batch(
     inputs: &ShadeDispatchInputs,
     geometry: &RenderShadingGeometryRegistry,
-    lights: &ExtractedLights,
+    lights: &SceneLightInputs,
 ) -> Result<ShadeDispatchBatch, ShadeDispatchBuildError> {
     build_shade_dispatch_batch_inner(inputs, geometry, lights, false)
 }
@@ -137,7 +137,7 @@ pub(crate) fn build_shade_dispatch_batch(
 pub(crate) fn build_shade_dispatch_batch_mixed_epochs(
     inputs: &ShadeDispatchInputs,
     geometry: &RenderShadingGeometryRegistry,
-    lights: &ExtractedLights,
+    lights: &SceneLightInputs,
 ) -> Result<ShadeDispatchBatch, ShadeDispatchBuildError> {
     build_shade_dispatch_batch_inner(inputs, geometry, lights, true)
 }
@@ -145,7 +145,7 @@ pub(crate) fn build_shade_dispatch_batch_mixed_epochs(
 fn build_shade_dispatch_batch_inner(
     inputs: &ShadeDispatchInputs,
     geometry: &RenderShadingGeometryRegistry,
-    lights: &ExtractedLights,
+    lights: &SceneLightInputs,
     allow_mixed_epochs: bool,
 ) -> Result<ShadeDispatchBatch, ShadeDispatchBuildError> {
     if inputs.jobs.is_empty() || inputs.pages.is_empty() {
@@ -333,9 +333,7 @@ pub fn build_shade_dispatch_chart(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        GpuDirectionalLight, RenderShadingGeometry, RenderShadingPrimitive, RenderShadingVertex,
-    };
+    use crate::{RenderShadingGeometry, RenderShadingPrimitive, RenderShadingVertex};
     use prism_render_architecture::abi::GenerationalHandle;
 
     fn geometry() -> RenderShadingGeometry {
@@ -411,7 +409,7 @@ mod tests {
             1,
             geometry(),
         );
-        let mut lights = ExtractedLights::default();
+        let mut lights = SceneLightInputs::default();
         lights.directionals.push(GpuDirectionalLight {
             direction_to_light: [0.0, 0.0, 1.0],
             visibility: 0.5,
@@ -446,7 +444,7 @@ mod tests {
         });
 
         let registry = RenderShadingGeometryRegistry::default();
-        let lights = ExtractedLights::default();
+        let lights = SceneLightInputs::default();
         assert!(matches!(
             build_shade_dispatch_batch(&input, &registry, &lights),
             Err(ShadeDispatchBuildError::MissingChartProvenance)
@@ -466,7 +464,7 @@ mod tests {
         });
 
         let registry = RenderShadingGeometryRegistry::default();
-        let lights = ExtractedLights::default();
+        let lights = SceneLightInputs::default();
         assert!(matches!(
             build_shade_dispatch_batch(&input, &registry, &lights),
             Err(ShadeDispatchBuildError::ConflictingChartProvenance)
@@ -485,7 +483,7 @@ mod tests {
             geometry(),
         );
         assert!(matches!(
-            build_shade_dispatch_batch(&inputs(), &registry, &ExtractedLights::default()),
+            build_shade_dispatch_batch(&inputs(), &registry, &SceneLightInputs::default()),
             Err(ShadeDispatchBuildError::MissingDirectionalLight)
         ));
     }

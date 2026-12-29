@@ -62,6 +62,7 @@ pub(crate) fn quad_prefix(
             buffer: index_buffer,
             format: IndexFormat::Uint16,
             offset: 0,
+            size: None,
         }),
     ]
 }

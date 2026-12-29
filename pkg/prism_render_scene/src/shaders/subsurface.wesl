@@ -32,6 +32,12 @@ import prism_render_scene::shaders::brdf::{
     fresnel_schlick,
     distribution_ggx,
     vis_smith,
+    brdf_sss_translucency_factor,
+    brdf_sss_budget_quality,
+};
+import prism_render_scene::shaders::lobe_budget::{
+    LobeSampleBudget,
+    lb_uploaded,
 };
 
 // Floors + transmission constants mirroring `subsurface.rs`.
@@ -51,6 +57,15 @@ fn subsurface_direct(
     surface: SurfaceSample,
     frame: ShadingFrame,
     light: DirectLightSample,
+) -> vec3<f32> {
+    return subsurface_direct_with_budget(surface, frame, light, lb_uploaded());
+}
+
+fn subsurface_direct_with_budget(
+    surface: SurfaceSample,
+    frame: ShadingFrame,
+    light: DirectLightSample,
+    budget: LobeSampleBudget,
 ) -> vec3<f32> {
     let n = brdf_normalize_or(frame.normal, vec3<f32>(0.0, 1.0, 0.0));
     let v = brdf_normalize_or(frame.view, n);
@@ -76,12 +91,25 @@ fn subsurface_direct(
     let g = vis_smith(n_dot_v, n_dot_l, alpha);
     let specular = f * (d * g) * n_dot_l;
 
-    // Wrapped diffuse: the wrap width is the subsurface weight scaled by the
-    // per-channel `subsurface_radius` (coloured terminator bleed), tinted by
-    // `subsurface_color`. Both default to the identity.
+    // The zero-weight path remains the exact legacy wrapped diffuse. Once SSS
+    // is authored, the production budget drives both the separable and Penner
+    // quadratures below.
     let scat_color = surface.subsurface_color;
     let diffuse_weight = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     var diffuse = vec3<f32>(0.0);
+    var shared_wrap = 0.0;
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        shared_wrap = max(
+            shared_wrap,
+            clamp(
+                subsurface * surface.subsurface_radius * surface.subsurface_radius_scale[c],
+                0.0,
+                1.0,
+            ),
+        );
+    }
+    let shared_curvature = 1.0 / max(abs(surface.subsurface_radius), 1.0e-4);
+    let quality = brdf_sss_budget_quality(raw_n_dot_l, shared_wrap, shared_curvature, budget);
     for (var c = 0u; c < 3u; c = c + 1u) {
         // `subsurface_radius` (scalar) times `subsurface_radius_scale` (color3)
         // gives the per-channel scattering extent.
@@ -90,13 +118,12 @@ fn subsurface_direct(
             0.0,
             1.0,
         );
-        // Normalise the wrap lobe to unit albedo: its analytic directional albedo is
-        // `E(w) = (1 + 2w)/(1 + w)²` (1 at `w = 0`, 0.75 at `w = 1`), so an
-        // unnormalised wrap silently loses energy per channel. Mirrors
-        // `subsurface.rs` and the specification's `subsurface_albedo_constraint`.
+        // The authored wrap remains the semantic source of truth. The shared
+        // budget only supplies the bounded quality factor, matching the CPU
+        // twin and preserving the per-channel radius ordering.
         let one_plus_w = 1.0 + wrap;
         let e_wrap = max((1.0 + 2.0 * wrap) / (one_plus_w * one_plus_w), 1.0e-3);
-        let diffuse_cos = subsurface_fd_wrap(raw_n_dot_l, wrap) / e_wrap;
+        let diffuse_cos = subsurface_fd_wrap(raw_n_dot_l, wrap) / e_wrap * quality;
         diffuse[c] = surface.base_color[c]
             * scat_color[c]
             * INV_PI
@@ -114,8 +141,11 @@ fn subsurface_direct(
     );
     let back = pow(clamp(dot(v, -h_transmission), 0.0, 1.0), sharpness);
     let thickness_attenuation = 1.0 - thickness;
-    let transmitted = (surface.base_color * scat_color)
+    var transmitted = (surface.base_color * scat_color)
         * (subsurface * back * thickness_attenuation);
+    for (var c = 0u; c < 3u; c = c + 1u) {
+        transmitted[c] = transmitted[c] * brdf_sss_translucency_factor(surface, budget, c);
+    }
 
     let lit = diffuse + specular + transmitted;
     let radiance = lit * light.illuminance * clamp(light.visibility, 0.0, 1.0);

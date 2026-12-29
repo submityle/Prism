@@ -48,7 +48,7 @@
 //!   (premultiplied-alpha `over`).
 
 use crate::gi::volumetric_gi::scattering::beer_lambert;
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Clamp a scalar to `[0, 1]`, mapping non-finite input to `0`.
 #[inline]

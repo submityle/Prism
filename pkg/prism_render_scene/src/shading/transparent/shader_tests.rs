@@ -47,7 +47,7 @@ fn transparent_wesl_compiles_for_every_specialization() {
     let lobe_sampling = &lobe_sampling[lobe_sampling
         .find("const LS_SEED_SALT")
         .expect("lobe_sampling.wesl must define LS_SEED_SALT")..];
-    let unpack = include_str!("../../shaders/material_unpack.wesl");
+    let unpack = prism_render_material::shaders::MATERIAL_UNPACK_SHADER_SOURCE;
     let unpack = &unpack[unpack
         .find("const PRISM_LOBE_EMISSION")
         .expect("material_unpack.wesl must define PRISM_LOBE_EMISSION")..];

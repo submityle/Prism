@@ -4,8 +4,8 @@
 //! Fabric recorder and the Decal WESL kernel.  They describe an actual
 //! deferred-decal operation: projector instances select materials, clustered
 //! receiver candidates are read from the G-buffer stream, and resolved
-//! receiver material is written back.  They are intentionally not generic
-//! placeholder buffers.
+//! receiver material is written back. They are concrete ABI records, not
+//! generic buffers.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -17,6 +17,49 @@ pub const DECAL_CLUSTER_RANGE_STRIDE: u64 = core::mem::size_of::<DecalClusterRan
 pub const DECAL_CLUSTER_INDEX_STRIDE: u64 = core::mem::size_of::<u32>() as u64;
 pub const DECAL_RESOLVED_RECEIVER_STRIDE: u64 =
     core::mem::size_of::<DecalResolvedReceiver>() as u64;
+
+/// The physical storage records consumed by one Decal resolve dispatch.
+///
+/// This is the ABI order shared by the resource contract, bind-group builder,
+/// and WESL bindings. Keeping the order here makes the six-buffer contract
+/// inspectable without relying on a recorder-local array position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecalAbiBuffer {
+    Instance,
+    Material,
+    Receiver,
+    ClusterRange,
+    ClusterIndex,
+    ResolvedReceiver,
+}
+
+impl DecalAbiBuffer {
+    /// Byte stride required by one element of this binding.
+    #[must_use]
+    pub const fn stride(self) -> u64 {
+        match self {
+            Self::Instance => DECAL_INSTANCE_STRIDE,
+            Self::Material => DECAL_MATERIAL_STRIDE,
+            Self::Receiver => DECAL_RECEIVER_STRIDE,
+            Self::ClusterRange => DECAL_CLUSTER_RANGE_STRIDE,
+            Self::ClusterIndex => DECAL_CLUSTER_INDEX_STRIDE,
+            Self::ResolvedReceiver => DECAL_RESOLVED_RECEIVER_STRIDE,
+        }
+    }
+}
+
+/// Canonical group-0 order for the Decal resolve ABI.
+pub const DECAL_ABI_BUFFERS: [DecalAbiBuffer; 6] = [
+    DecalAbiBuffer::Instance,
+    DecalAbiBuffer::Material,
+    DecalAbiBuffer::Receiver,
+    DecalAbiBuffer::ClusterRange,
+    DecalAbiBuffer::ClusterIndex,
+    DecalAbiBuffer::ResolvedReceiver,
+];
+
+/// Number of physical bindings required by one Decal object.
+pub const DECAL_ABI_BUFFER_COUNT: usize = DECAL_ABI_BUFFERS.len();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -363,7 +406,13 @@ mod tests {
         assert_eq!(DECAL_MATERIAL_STRIDE, 48);
         assert_eq!(DECAL_RECEIVER_STRIDE, 64);
         assert_eq!(DECAL_CLUSTER_RANGE_STRIDE, 16);
+        assert_eq!(DECAL_CLUSTER_INDEX_STRIDE, 4);
         assert_eq!(DECAL_RESOLVED_RECEIVER_STRIDE, 48);
+        assert_eq!(DECAL_ABI_BUFFER_COUNT, 6);
+        assert_eq!(
+            DECAL_ABI_BUFFERS.map(DecalAbiBuffer::stride),
+            [96, 48, 64, 16, 4, 48]
+        );
     }
 
     #[test]

@@ -10,11 +10,11 @@
 //! by a fixed low-discrepancy [`hammersley`] sequence (not a per-frame RNG) so
 //! the CPU golden and the `ssr.wesl` twin pick byte-identical directions for a
 //! given `(sample_index, sample_count, roughness, normal)`.  Every
-//! transcendental routes through [`bevy_math::ops`] for cross-platform
+//! transcendental routes through [`prism_math::ops`] for cross-platform
 //! determinism.
 
-use bevy_math::{ops, Vec2, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec2, Vec3};
 
 /// Van der Corput radical inverse in base 2.
 ///

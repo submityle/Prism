@@ -20,9 +20,9 @@ use bevy_render::{
     texture::GpuImage,
 };
 
-use super::extract::ExtractedIblSource;
 use super::pipeline::{BrdfLutPipeline, EnvPrefilterPipeline};
 use super::resources::{DfgLutTexture, PrefilteredEnvironmentMap};
+use super::source::IblSceneInput;
 
 /// The single group-0 bind group binding the DFG storage texture as the compute
 /// pass's write target.  Present once both the pipeline and texture exist.
@@ -76,13 +76,13 @@ pub(crate) struct EnvPrefilterBindGroups {
 /// uploaded so the cube view actually exists.
 pub(crate) fn prepare_env_prefilter_bind_groups(
     mut bind_groups: ResMut<EnvPrefilterBindGroups>,
-    extracted: Res<ExtractedIblSource>,
+    source: Res<IblSceneInput>,
     pipeline: Option<Res<EnvPrefilterPipeline>>,
     target: Option<Res<PrefilteredEnvironmentMap>>,
     images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
 ) {
-    let Some(source_id) = extracted.specular_map else {
+    let Some(source_id) = source.specular_map else {
         // No active probe: drop any stale groups so the pass idles.
         if bind_groups.source.is_some() {
             bind_groups.mips.clear();

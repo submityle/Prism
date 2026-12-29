@@ -14,7 +14,7 @@
 //!
 //! Conversions from the reference [`DirectionalShadowConfig`] /
 //! [`CascadeSplits`] / [`CascadeMatrix`] / [`PointShadowConfig`] types are
-//! provided (and round-trip tested) so extraction reuses the reference's
+//! provided (and round-trip tested) so renderer-side producers reuse the reference's
 //! well-tested encoding rather than re-deriving it here.
 
 use bytemuck::{Pod, Zeroable};
@@ -22,6 +22,8 @@ use prism_render_shading::{
     CascadeMatrix, CascadeSplits, DirectionalShadowConfig, PcssConfig, PointShadowConfig,
     ShadowFilter, SpotShadowConfig, MAX_CASCADE_COUNT,
 };
+
+use super::ShadowAllocationId;
 
 /// Maximum number of shadow-casting directional lights the resolve pass tracks
 /// in a single frame.  Directional lights are few (typically one sun), so a
@@ -145,6 +147,15 @@ impl Default for GpuDirectionalShadow {
 }
 
 impl GpuDirectionalShadow {
+    pub(crate) fn with_allocation_id(mut self, allocation_id: ShadowAllocationId) -> Self {
+        self.enabled = allocation_id.gpu_token();
+        self
+    }
+
+    pub(crate) fn allocation_id(&self) -> Option<ShadowAllocationId> {
+        ShadowAllocationId::from_gpu_token(self.enabled)
+    }
+
     /// Packs the reference cascade matrices, split table and config into the GPU
     /// record for the light at `light_index`, whose cascade block starts at
     /// `base_layer`.  `texel_uv_size` is `1 / resolution` of the atlas layers.
@@ -259,6 +270,15 @@ impl Default for GpuPointShadow {
 }
 
 impl GpuPointShadow {
+    pub(crate) fn with_allocation_id(mut self, allocation_id: ShadowAllocationId) -> Self {
+        self.enabled = allocation_id.gpu_token();
+        self
+    }
+
+    pub(crate) fn allocation_id(&self) -> Option<ShadowAllocationId> {
+        ShadowAllocationId::from_gpu_token(self.enabled)
+    }
+
     /// Packs the reference point-shadow config into the GPU record for the light
     /// at `light_index`, whose six cube faces start at `base_layer`.
     pub(crate) fn from_reference(
@@ -353,6 +373,15 @@ impl Default for GpuSpotShadow {
 }
 
 impl GpuSpotShadow {
+    pub(crate) fn with_allocation_id(mut self, allocation_id: ShadowAllocationId) -> Self {
+        self.enabled = allocation_id.gpu_token();
+        self
+    }
+
+    pub(crate) fn allocation_id(&self) -> Option<ShadowAllocationId> {
+        ShadowAllocationId::from_gpu_token(self.enabled)
+    }
+
     /// Packs the reference spot-shadow config and its `world -> light-clip`
     /// matrix into the GPU record for the light at `light_index`, whose map
     /// occupies atlas layer `base_layer`.  `texel_world_size` scales the normal

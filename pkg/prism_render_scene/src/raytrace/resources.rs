@@ -291,7 +291,6 @@ pub(crate) struct BvhTraversalResources {
 impl BvhTraversalResources {
     /// Uploads the packed `BVH`, the ray batch and the traversal parameters for
     /// a `mode` dispatch over `ray_count` rays.
-    #[cfg(test)]
     pub(crate) fn new(
         device: &RenderDevice,
         buffers: &GpuBvhBuffers,

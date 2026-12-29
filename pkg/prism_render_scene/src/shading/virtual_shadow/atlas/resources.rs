@@ -33,9 +33,9 @@ use bevy_render::{
 };
 
 use super::super::super::runtime::PrismShadingSettings;
-use super::super::extract::VsmPrimaryLight;
 use super::super::resources::ViewVsmReceivers;
 use super::super::settings::PrismVirtualShadowSettings;
+use super::super::VsmPrimaryLight;
 
 /// Depth format of the physical page atlas: one 32-bit float channel holding
 /// each resident page's stored NDC depth, matching the `.r` read in

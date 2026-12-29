@@ -1089,13 +1089,15 @@ fn volumetric_upsample(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lx = min(gid.x * lw / max(sw, 1u), lw - 1u);
     let ly = min(gid.y * lh / max(sh, 1u), lh - 1u);
     let current = textureLoad(vc_us_lowres_in, vec2<i32>(i32(lx), i32(ly)), 0);
-    let history = textureLoad(vc_us_history_in, out_coord, 0);
 
     // Freshly-marched pixels this frame take the current sample directly; the
     // rest reconstruct from the variance-clipped reprojected history.
     let fresh = vc_active_pixel(vc_upsample_params.frame_index, gid.x, gid.y, vc_upsample_params.mode);
     var out_color = current;
     if (!fresh) {
+        // No prior successful solve: mode=FullRes makes every pixel fresh.
+        // In that case do not read an uninitialized history allocation at all.
+        let history = textureLoad(vc_us_history_in, out_coord, 0);
         // Anti-ghosting: clip each channel of the history toward the current
         // sample's neighbourhood mean (approximated by the current value) with
         // a small variance window, then blend.

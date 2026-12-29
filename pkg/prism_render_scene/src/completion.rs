@@ -34,7 +34,7 @@ impl GpuCompletionTracker {
         GpuCompletionValue(self.completed.load(Ordering::Acquire))
     }
 
-    fn track_with(
+    pub(crate) fn track_with(
         &self,
         register: impl FnOnce(Box<dyn FnOnce() + Send + 'static>),
     ) -> GpuCompletionValue {
@@ -69,11 +69,15 @@ impl GpuCompletionTracker {
 pub(crate) fn track_submission(
     tracker: Res<GpuCompletionTracker>,
     queue: Option<Res<RenderQueue>>,
+    volumetrics: Option<ResMut<crate::shading::VolumetricsTextureCache>>,
 ) {
     // This system is in RenderGraphSystems::Finish, after Bevy's Submit set.
     // Track the host queue, never the optional standalone PrismGpu queue.
     if let Some(queue) = queue {
-        tracker.track_host(&queue);
+        let submission = tracker.track_host(&queue);
+        if let Some(mut volumetrics) = volumetrics {
+            volumetrics.mark_host_submitted(submission.0);
+        }
     }
 }
 

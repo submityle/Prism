@@ -6,7 +6,7 @@
 //! * The diffusion profile is the Christensen-Burley normalized approximation;
 //!   transmission uses Beer-Lambert attenuation over a signed thickness estimate.
 //! * All helpers are deterministic CPU golden pure functions (no RNG/IO/GPU/unsafe)
-//!   and route transcendental maths through [`bevy_math::ops`] for GPU-twin parity.
+//!   and route transcendental maths through [`prism_math::ops`] for GPU-twin parity.
 //!
 //! * [`diffusion`] — Christensen-Burley normalized diffusion profile: albedo →
 //!   shaping fit, dmfp → scaling length, radial profile / pdf / CDF, and exact

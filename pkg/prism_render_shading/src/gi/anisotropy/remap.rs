@@ -33,7 +33,7 @@
 //! * Duff et al. 2017, *Building an Orthonormal Basis, Revisited* (JCGT) — the
 //!   branchless normal-only frame used as the degenerate fallback.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Minimum GGX `alpha`, shared with [`crate::gi::anisotropy::ndf::MIN_ALPHA`].
 pub use crate::gi::anisotropy::ndf::MIN_ALPHA;

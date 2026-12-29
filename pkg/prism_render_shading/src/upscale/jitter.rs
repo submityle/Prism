@@ -20,7 +20,7 @@
 //! G-buffer (the temporal contract shared with [`crate::taa`]), so history
 //! reprojection tracks true surface motion rather than the artificial wobble.
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 use crate::halton;
 

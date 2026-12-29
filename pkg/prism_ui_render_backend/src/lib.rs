@@ -74,6 +74,8 @@ pub mod element_renderer;
 pub mod ellipse;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
+pub mod gpu_present;
 pub mod gradient;
 pub mod hull;
 pub mod inside;
@@ -115,6 +117,8 @@ pub use element_renderer::ElementRenderer;
 pub use ellipse::flatten_ellipse;
 #[cfg(feature = "gpu")]
 pub use gpu::GpuRasterizer;
+#[cfg(feature = "gpu")]
+pub use gpu_present::{GpuPresentError, GpuPresenter};
 pub use gradient::{ConicGradient, LinearGradient, RadialGradient, Stop};
 pub use hull::convex_hull;
 pub use inside::{point_in_polygon, point_in_polygon_nonzero, winding_number};

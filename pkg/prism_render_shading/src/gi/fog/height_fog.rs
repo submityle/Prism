@@ -36,13 +36,13 @@
 //! * The up component `u` may be any sign: `u > 0` climbs into thinner fog,
 //!   `u < 0` descends into denser fog, `u ≈ 0` is the constant-density limit.
 //! * Optical depth is clamped to `[0, MAX_OPTICAL_DEPTH]` and every exponent is
-//!   bounded before [`bevy_math::ops::exp`], so transmittance stays in `(0, 1]`
+//!   bounded before [`prism_math::ops::exp`], so transmittance stays in `(0, 1]`
 //!   and no `NaN`/`inf` escapes.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` (when needed)
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` (when needed)
 //!   uses the value method.  Every function is a deterministic pure function:
 //!   no RNG, no I/O, no GPU, no `unsafe`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Largest optical depth the integrator will report.
 ///

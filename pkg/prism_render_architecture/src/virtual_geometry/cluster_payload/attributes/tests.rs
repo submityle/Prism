@@ -1,7 +1,5 @@
 use super::*;
-use crate::virtual_geometry::cluster_payload::{
-    decode_cluster_payload, POSITION_ONLY_CLUSTER_PAYLOAD_VERSION,
-};
+use crate::virtual_geometry::cluster_payload::decode_cluster_payload;
 
 fn bounds() -> SceneBounds {
     SceneBounds {
@@ -79,19 +77,20 @@ fn all_formats_preserve_wire_tag_semantic_location_and_exact_bytes() {
 }
 
 #[test]
-fn legacy_bytes_and_current_position_only_payload_are_both_readable() {
-    let legacy = encode_cluster_payload(bounds(), &[[0.0; 3]], &[0, 0, 0]).unwrap();
+fn v3_position_only_payload_is_readable_and_v2_is_rejected() {
+    let current =
+        encode_cluster_payload_with_attributes(bounds(), &[[0.0; 3]], &[0, 0, 0], 0, &[]).unwrap();
+    assert_eq!(&current[4..6], &3u16.to_le_bytes());
+    let decoded = decode_cluster_payload(bounds(), &current).unwrap();
+    assert_eq!(decoded.position_shader_location, 0);
+    assert!(decoded.attributes.is_empty());
+
+    let mut v2 = current;
+    v2[4..6].copy_from_slice(&2u16.to_le_bytes());
     assert_eq!(
-        &legacy[4..6],
-        &POSITION_ONLY_CLUSTER_PAYLOAD_VERSION.to_le_bytes()
+        decode_cluster_payload(bounds(), &v2),
+        Err(ClusterPayloadError::InvalidHeader)
     );
-    let old = decode_cluster_payload(bounds(), &legacy).unwrap();
-    assert_eq!(old.position_shader_location, 0);
-    assert!(old.attributes.is_empty());
-    let current = decode_cluster_payload(bounds(), &encode(&[]).unwrap()).unwrap();
-    assert_eq!(current.position_shader_location, 19);
-    assert_eq!(current.positions, old.positions);
-    assert_eq!(current.indices, old.indices);
 }
 
 #[test]
@@ -109,10 +108,11 @@ fn every_truncation_and_trailing_byte_is_rejected() {
         decode_cluster_payload(bounds(), &extra),
         Err(ClusterPayloadError::InvalidFraming)
     );
-    let mut legacy = encode_cluster_payload(bounds(), &[[0.0; 3]], &[0, 0, 0]).unwrap();
-    legacy.push(0);
+    let mut position_only =
+        encode_cluster_payload_with_attributes(bounds(), &[[0.0; 3]], &[0, 0, 0], 0, &[]).unwrap();
+    position_only.push(0);
     assert_eq!(
-        decode_cluster_payload(bounds(), &legacy),
+        decode_cluster_payload(bounds(), &position_only),
         Err(ClusterPayloadError::InvalidFraming)
     );
 }

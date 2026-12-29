@@ -23,6 +23,8 @@ use bevy_render::{
 use super::super::resources::ViewVisibilityBuffer;
 use super::pipeline::TaaResolvePipeline;
 use super::resources::ViewTaa;
+use crate::gpu::fabric_history::FabricHistoryBinding;
+use prism_render_driver::TextureViewId;
 
 /// The TAA resolve's group-0 bind group for a single view. Present only when
 /// both the visibility buffer (`scene_color` + motion) and the ping-pong
@@ -30,12 +32,32 @@ use super::resources::ViewTaa;
 #[derive(Component)]
 pub(crate) struct ViewTaaBindGroup {
     group: BindGroup,
+    producer: FabricHistoryBinding,
+    history_valid: bool,
+    input_views: [TextureViewId; 3],
+}
+
+fn input_views(visibility: &ViewVisibilityBuffer) -> [TextureViewId; 3] {
+    [
+        visibility.scene_color_rhi_view().id(),
+        visibility.motion_vectors_rhi().1.id(),
+        visibility.reactive_mask_rhi().1.id(),
+    ]
 }
 
 impl ViewTaaBindGroup {
     /// The prepared group-0 bind group bound by the resolve dispatch.
     pub(crate) fn group(&self) -> &BindGroup {
         &self.group
+    }
+
+    /// Reject a preparation epoch whose native bindings no longer match the
+    /// exact resources declared to Fabric. This also covers same-frame input
+    /// replacement and fallback/history changes without a new allocation.
+    pub(crate) fn matches(&self, visibility: &ViewVisibilityBuffer, taa: &ViewTaa) -> bool {
+        self.producer == taa.producer()
+            && self.history_valid == taa.valid()
+            && self.input_views == input_views(visibility)
     }
 }
 
@@ -46,7 +68,17 @@ pub(crate) fn prepare_taa_bind_groups(
     pipeline: Res<TaaResolvePipeline>,
     device: Res<RenderDevice>,
     views: Query<(Entity, &ViewVisibilityBuffer, &ViewTaa)>,
+    stale: Query<
+        Entity,
+        (
+            With<ViewTaaBindGroup>,
+            Or<(Without<ViewVisibilityBuffer>, Without<ViewTaa>)>,
+        ),
+    >,
 ) {
+    for entity in &stale {
+        commands.entity(entity).remove::<ViewTaaBindGroup>();
+    }
     for (entity, visibility, taa) in &views {
         let group = device.create_bind_group(
             "prism TAA resolve",
@@ -55,13 +87,25 @@ pub(crate) fn prepare_taa_bind_groups(
             // sampler(2), taa_out(3), motion(4), reactive(5).
             &BindGroupEntries::sequential((
                 visibility.scene_color_view(),
-                taa.read_view(),
+                if taa.valid() {
+                    taa.read_view()
+                } else {
+                    // The fallback has no imported temporal dependency. Bind
+                    // its already-declared current input, not an unpublished
+                    // history allocation hidden from the Fabric graph.
+                    visibility.scene_color_view()
+                },
                 pipeline.sampler(),
                 taa.write_view(),
                 visibility.motion_vectors_view(),
                 visibility.reactive_mask_view(),
             )),
         );
-        commands.entity(entity).insert(ViewTaaBindGroup { group });
+        commands.entity(entity).insert(ViewTaaBindGroup {
+            group,
+            producer: taa.producer(),
+            history_valid: taa.valid(),
+            input_views: input_views(visibility),
+        });
     }
 }

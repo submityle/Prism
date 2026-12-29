@@ -30,8 +30,8 @@
 //! ```
 //!
 //! # Conventions
-//! * `no_std`: RGB stored as [`bevy_math::Vec3`]; all transcendentals via
-//!   [`bevy_math::ops`] (never `f32::exp`), square roots via `f32::sqrt`.
+//! * `no_std`: RGB stored as [`prism_math::Vec3`]; all transcendentals via
+//!   [`prism_math::ops`] (never `f32::exp`), square roots via `f32::sqrt`.
 //! * The index of refraction is clamped to `[1, 3]`, offsets to `[-1, 1]`,
 //!   cosines to `[epsilon, 1]`, and every attenuation to `[0, 1]`, so grazing
 //!   angles, total internal reflection, and `beta_n -> 0` can never divide by
@@ -39,8 +39,8 @@
 //! * Every function is a deterministic, allocation-free pure function (no RNG,
 //!   I/O, GPU, or global state); the `h` integral uses a fixed sample count.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// Number of azimuthal lobes modelled: R (`p = 0`), TT (`p = 1`), TRT
 /// (`p = 2`).  This matches the longitudinal [`LOBE_COUNT`].

@@ -106,6 +106,8 @@ pub struct CutCluster {
 pub struct ClusterHierarchy {
     nodes: Vec<ClusterNode>,
     roots: Vec<u32>,
+    /// Reverse edges cached once for resident-cut resolution across frames.
+    pub(super) parents: Vec<Vec<u32>>,
     well_formed: bool,
 }
 
@@ -114,9 +116,24 @@ impl ClusterHierarchy {
     #[must_use]
     pub fn new(nodes: Vec<ClusterNode>, roots: Vec<u32>) -> Self {
         let well_formed = Self::validate_parts(&nodes, &roots);
+        let mut parents = alloc::vec![Vec::<u32>::new(); nodes.len()];
+        if well_formed {
+            for (parent_index, node) in nodes.iter().enumerate() {
+                let first = node.first_child as usize;
+                let end = first + node.child_count as usize;
+                for child in first..end {
+                    parents[child].push(parent_index as u32);
+                }
+            }
+            for parent_list in &mut parents {
+                parent_list.sort_unstable();
+                parent_list.dedup();
+            }
+        }
         Self {
             nodes,
             roots,
+            parents,
             well_formed,
         }
     }

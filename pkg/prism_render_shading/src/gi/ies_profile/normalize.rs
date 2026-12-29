@@ -31,7 +31,7 @@
 //!   of `up`, increasing right-handed about `forward`.
 //! * Both returned angles are in **degrees** to match the grid axes; `theta` is
 //!   in `[0, 180]`, `phi` in `[0, 360)`.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt`/`abs` via inherent
+//! * Transcendental math via [`prism_math::ops`]; `sqrt`/`abs` via inherent
 //!   methods.  Direction inputs are renormalised defensively and degenerate
 //!   bases fall back to a stable world frame; results are finite, never `NaN`.
 //!
@@ -40,8 +40,8 @@
 //! * Pharr, Jakob & Humphreys, *Physically Based Rendering*, spherical
 //!   integration with the `sin(theta)` measure.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::{PI, TAU};
+use prism_math::{ops, Vec3};
 
 use super::grid::PhotometricGrid;
 
@@ -407,7 +407,7 @@ mod tests {
         assert!(approx(r.dot(f), 0.0, 1e-5));
         assert!(approx(u.dot(f), 0.0, 1e-5));
         // right x up == forward.
-        assert!(r.cross(u).abs_diff_eq(f, 1e-4));
+        assert!((r.cross(u) - f).length() <= 1e-4);
     }
 
     #[test]

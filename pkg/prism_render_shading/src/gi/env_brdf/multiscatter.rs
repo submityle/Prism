@@ -28,7 +28,7 @@
 //!   Schlick Fresnel.
 //! * Every total reflectance (single + multi) stays `≤ 1` per channel for
 //!   `F0 ≤ 1` (the white-furnace / energy-conservation property).
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent method. All routines are deterministic pure functions (no RNG,
 //!   I/O, GPU, globals or `unsafe`) and never emit `NaN`.
 //!
@@ -37,8 +37,8 @@
 //! * Fernández-Agüera 2019, *A Multiple-Scattering Microfacet Model for
 //!   Real-Time Image-Based Lighting*.
 
-use bevy_math::Vec3;
 use core::f32::consts::{FRAC_1_PI, PI};
+use prism_math::Vec3;
 
 use crate::gi::env_brdf::dfg_lut::integrate_dfg;
 

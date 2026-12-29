@@ -9,7 +9,8 @@
 //! is pure and CPU-testable, sharing the same [`atlas_tile_origin`] tiling geometry
 //! the sampler (`vsm_sample.wesl`) reads a resident page's depth back with.
 
-use bevy_math::{IVec2, UVec2, Vec2};
+use bevy_math::UVec2;
+use prism_math::{IVec2, Vec2};
 use prism_render_shading::{ClipmapConfig, Residency, ShadowPageKey, VirtualPageTable};
 
 use super::super::atlas::atlas_tile_origin;
@@ -60,7 +61,10 @@ pub(crate) fn build_render_pages(
                     physical_pages_per_edge,
                     page_size,
                 ),
-                world_origin: page.as_vec2() * world_size,
+                world_origin: {
+                    let origin = page.as_vec2() * world_size;
+                    Vec2::new(origin.x, origin.y)
+                },
                 world_size,
                 level: key.level,
             })

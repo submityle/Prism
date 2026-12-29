@@ -16,12 +16,18 @@
 //! pass over the same segment scatter (the standard Nanite-style vis-buffer
 //! without 64-bit atomics):
 //!
-//! 1. `hair_raster_depth`  — atomicMin the quantized segment depth into
+//! 1. `hair_raster_geometry` — materialize the projected strand geometry into
+//!    the renderer-owned geometry stream.
+//! 2. `hair_raster_depth`  — atomicMin the quantized segment depth into
 //!    `vis_depth` for every covered pixel, keeping the nearest fragment.
-//! 2. `hair_raster_resolve` — among segments at the winning depth, atomically
+//! 3. `hair_raster_resolve` — among segments at the winning depth, atomically
 //!    choose the smallest stable segment id.
-//! 3. `hair_raster_publish` — only the unique `(depth, segment id)` winner
+//! 4. `hair_raster_publish` — only the unique `(depth, segment id)` winner
 //!    publishes coverage, so id and coverage always refer to the same segment.
+//! 5. `hair_raster_deep_opacity` — consume the resolved visibility and all
+//!    generated geometry to publish two deterministic transmittance layers.
+//! 6. `hair_raster_shading` — consume geometry, visibility, and deep opacity to
+//!    publish the per-pixel Hair shading result.
 //!
 //! One invocation owns one segment and scatters over the pixels in its
 //! radius-expanded screen AABB; tiled binning (`tile_size_px`,
@@ -50,6 +56,21 @@ struct HairRasterSegment {
     seg_id: u32,
 }
 
+/// Geometry stream produced once per projected segment and consumed by every
+/// downstream Hair stage. The opacity lane is the strand coverage material
+/// lane for this vertical slice; later material systems may replace it without
+/// changing the visibility/deep-opacity/shading contracts.
+struct HairRasterGeometry {
+    p0: vec2<f32>,
+    p1: vec2<f32>,
+    depth0: f32,
+    depth1: f32,
+    width_px: f32,
+    opacity: f32,
+    seg_id: u32,
+    reserved: u32,
+}
+
 /// Global rasterizer parameters. Mirrors the fields of the CPU
 /// `HairSoftRasterAbi` plus the viewport and dispatch bound.
 struct HairRasterParamsGpu {
@@ -68,14 +89,23 @@ struct HairRasterParamsGpu {
 }
 
 @group(0) @binding(0) var<storage, read> segments: array<HairRasterSegment>;
+// Generated geometry stream; binding 0 is the extracted producer input and
+// binding 1 is the production geometry output consumed by later passes.
+@group(0) @binding(1) var<storage, read_write> geometry: array<HairRasterGeometry>;
 // Per-pixel nearest quantized depth; pass 1 target, passes 2 and 3 read.
-@group(0) @binding(1) var<storage, read_write> vis_depth: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read_write> vis_depth: array<atomic<u32>>;
 // Per-pixel tie-break winner; clear to 0xFFFFFFFF before pass 2.
-@group(0) @binding(2) var<storage, read_write> vis_id: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> vis_id: array<atomic<u32>>;
 // Per-pixel coverage (fixed-point 0..=HAIR_COVERAGE_QUANT), published in pass 3.
 // Atomic max also makes duplicate IDs deterministic: the strongest matching
 // coverage wins, while the resolved identity remains the same.
-@group(0) @binding(3) var<storage, read_write> vis_coverage: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> vis_coverage: array<atomic<u32>>;
+// Two-layer per-pixel transmittance: x = near layer, y = far layer, z = the
+// resolved visible alpha, w = product of both layers.
+@group(0) @binding(5) var<storage, read_write> deep_opacity: array<vec4<f32>>;
+// Final per-pixel shading: RGB is deterministic strand color multiplied by
+// visibility and deep transmittance; alpha is resolved coverage.
+@group(0) @binding(6) var<storage, read_write> shading: array<vec4<f32>>;
 
 var<immediate> params: HairRasterParamsGpu;
 
@@ -139,7 +169,7 @@ fn hair_quantize_depth(depth: f32) -> u32 {
 
 /// Shared preamble: validate the invocation's segment, returning whether it is
 /// live plus its radius-expanded integer screen AABB in `vec4(x0,y0,x1,y1)`.
-fn hair_segment_bounds(seg: HairRasterSegment) -> vec4<i32> {
+fn hair_segment_bounds(seg: HairRasterGeometry) -> vec4<i32> {
     let radius = max(seg.width_px, 0.0) * 0.5;
     let lo = min(seg.p0, seg.p1) - vec2<f32>(radius + 1.0);
     let hi = max(seg.p0, seg.p1) + vec2<f32>(radius + 1.0);
@@ -151,12 +181,31 @@ fn hair_segment_bounds(seg: HairRasterSegment) -> vec4<i32> {
 }
 
 @compute @workgroup_size(64)
+fn hair_raster_geometry(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let s = gid.x;
+    if s >= params.segment_count {
+        return;
+    }
+    let segment = segments[s];
+    geometry[s] = HairRasterGeometry(
+        segment.p0,
+        segment.p1,
+        segment.depth0,
+        segment.depth1,
+        segment.width_px,
+        1.0,
+        segment.seg_id,
+        0u,
+    );
+}
+
+@compute @workgroup_size(64)
 fn hair_raster_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s = gid.x;
     if s >= params.segment_count {
         return;
     }
-    let seg = segments[s];
+    let seg = geometry[s];
     let radius = max(seg.width_px, 0.0) * 0.5;
     if radius <= 0.0 || params.viewport_width == 0u || params.viewport_height == 0u {
         return;
@@ -183,7 +232,7 @@ fn hair_raster_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if s >= params.segment_count {
         return;
     }
-    let seg = segments[s];
+    let seg = geometry[s];
     let radius = max(seg.width_px, 0.0) * 0.5;
     if radius <= 0.0 || params.viewport_width == 0u || params.viewport_height == 0u {
         return;
@@ -214,7 +263,7 @@ fn hair_raster_publish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if s >= params.segment_count {
         return;
     }
-    let seg = segments[s];
+    let seg = geometry[s];
     let radius = max(seg.width_px, 0.0) * 0.5;
     if radius <= 0.0 || params.viewport_width == 0u || params.viewport_height == 0u {
         return;
@@ -238,4 +287,104 @@ fn hair_raster_publish(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
+}
+
+@compute @workgroup_size(64)
+fn hair_raster_deep_opacity(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let pixel_count = params.viewport_width * params.viewport_height;
+    if idx >= pixel_count {
+        return;
+    }
+
+    let resolved_depth = atomicLoad(&vis_depth[idx]);
+    let resolved_id = atomicLoad(&vis_id[idx]);
+    let resolved_alpha = f32(atomicLoad(&vis_coverage[idx])) / HAIR_COVERAGE_QUANT;
+    var near_transmittance = 1.0;
+    var far_transmittance = 1.0;
+
+    // Consume the published visibility exactly once. The remaining geometry
+    // contributes to the two-layer self-shadow curve.
+    if resolved_depth != HAIR_DEPTH_EMPTY && resolved_alpha > 0.0 {
+        if resolved_depth <= hair_quantize_depth(0.5) {
+            near_transmittance = 1.0 - clamp(resolved_alpha, 0.0, 1.0);
+        } else {
+            far_transmittance = 1.0 - clamp(resolved_alpha, 0.0, 1.0);
+        }
+    }
+
+    let px = idx % params.viewport_width;
+    let py = idx / params.viewport_width;
+    let center = vec2<f32>(f32(px) + 0.5, f32(py) + 0.5);
+    for (var s = 0u; s < params.segment_count; s = s + 1u) {
+        let seg = geometry[s];
+        let radius = max(seg.width_px, 0.0) * 0.5;
+        if radius <= 0.0 {
+            continue;
+        }
+        let cov = hair_capsule_coverage(center, seg.p0, seg.p1, radius, params.subpixel_samples);
+        if cov.x < params.coverage_epsilon {
+            continue;
+        }
+        let quant = hair_quantize_depth(mix(seg.depth0, seg.depth1, cov.y));
+        if quant == resolved_depth && seg.seg_id == resolved_id {
+            continue;
+        }
+        let alpha = clamp(cov.x * seg.opacity, 0.0, 1.0);
+        if quant <= hair_quantize_depth(0.5) {
+            near_transmittance = near_transmittance * (1.0 - alpha);
+        } else {
+            far_transmittance = far_transmittance * (1.0 - alpha);
+        }
+    }
+    deep_opacity[idx] = vec4<f32>(
+        near_transmittance,
+        far_transmittance,
+        clamp(resolved_alpha, 0.0, 1.0),
+        near_transmittance * far_transmittance,
+    );
+}
+
+@compute @workgroup_size(64)
+fn hair_raster_shading(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let pixel_count = params.viewport_width * params.viewport_height;
+    if idx >= pixel_count {
+        return;
+    }
+    let alpha = f32(atomicLoad(&vis_coverage[idx])) / HAIR_COVERAGE_QUANT;
+    let resolved_id = atomicLoad(&vis_id[idx]);
+    let deep = deep_opacity[idx];
+    if resolved_id == HAIR_DEPTH_EMPTY || alpha <= 0.0 {
+        shading[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    var strand = HairRasterGeometry(
+        vec2<f32>(0.0),
+        vec2<f32>(0.0),
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        resolved_id,
+        0u,
+    );
+    var found = false;
+    for (var s = 0u; s < params.segment_count; s = s + 1u) {
+        if geometry[s].seg_id == resolved_id {
+            strand = geometry[s];
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        shading[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let id = f32(strand.seg_id & 255u) / 255.0;
+    let attenuation = clamp(deep.w, 0.0, 1.0);
+    let color = vec3<f32>(0.25 + 0.5 * id, 0.35 + 0.4 * (1.0 - id), 0.8);
+    shading[idx] = vec4<f32>(color * attenuation * alpha, alpha);
 }

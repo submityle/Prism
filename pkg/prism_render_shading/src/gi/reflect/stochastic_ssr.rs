@@ -25,8 +25,8 @@
 //!   half-vector sample and returns the solid-angle pdf.
 //!
 //! # Conventions
-//! * `no_std`: containers via `alloc`; math via `bevy_math`; transcendentals via
-//!   [`bevy_math::ops`] (never `f32::exp`).  `sqrt` uses the inherent method.
+//! * `no_std`: containers via `alloc`; math via `prism_math`; transcendentals via
+//!   [`prism_math::ops`] (never `f32::exp`).  `sqrt` uses the inherent method.
 //! * Depth is a scalar in `[0, 1]` with **larger meaning farther** from the
 //!   camera (a standard forward depth buffer).  A reflected ray that travels
 //!   into the scene therefore has an increasing depth component.
@@ -41,7 +41,7 @@
 //!   Degenerate inputs are clamped so results are always finite (never `NaN`).
 
 use alloc::vec::Vec;
-use bevy_math::{ops, UVec2, Vec2, Vec3};
+use prism_math::{ops, UVec2, Vec2, Vec3};
 
 use crate::gi::sample::world_from_local;
 

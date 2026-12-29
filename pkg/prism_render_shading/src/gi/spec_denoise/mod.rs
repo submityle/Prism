@@ -7,7 +7,7 @@
 //!   this module owns the specular lobe (view-dependent, roughness-scaled) and
 //!   never re-derives the diffuse kernels.
 //! * All helpers are deterministic CPU golden pure functions (no RNG/IO/GPU/unsafe);
-//!   transcendentals go through [`bevy_math::ops`] and every result is finite.
+//!   transcendentals go through [`prism_math::ops`] and every result is finite.
 //! * The three stages compose: [`reproject`] produces a virtual sample position
 //!   plus a confidence weight, [`history_clamp`] guards temporal accumulation
 //!   with that confidence, and [`spatial`] cleans the residual noise with a

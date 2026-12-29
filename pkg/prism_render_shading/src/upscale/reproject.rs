@@ -24,7 +24,7 @@
 //! Everything is plain arithmetic (only `abs`/`max`), mirrored bit-for-bit by
 //! the GPU reproject twin.
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 /// Convert a **display**-grid pixel coordinate to the **render** grid by
 /// scaling with `render_scale` (render / display). A display pixel at `(x, y)`

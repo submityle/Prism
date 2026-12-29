@@ -26,15 +26,15 @@
 //! from blonde through red to black.
 //!
 //! # Conventions
-//! * `no_std`: RGB stored as [`bevy_math::Vec3`]; all transcendentals via
-//!   [`bevy_math::ops`] (never `f32::exp`), square roots via `f32::sqrt`.
+//! * `no_std`: RGB stored as [`prism_math::Vec3`]; all transcendentals via
+//!   [`prism_math::ops`] (never `f32::exp`), square roots via `f32::sqrt`.
 //! * Reflectances are clamped into `(epsilon, 1]` before the logarithm, and
 //!   every returned `sigma_a` is forced finite and non-negative, so pure black
 //!   (`c = 0`) maps to a large-but-finite absorption rather than `+inf`.
 //! * Every function is a deterministic, allocation-free pure function with no
 //!   RNG, I/O, GPU, or global state.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Smallest reflectance accepted before taking its logarithm, so pure black
 /// maps to a large but finite `sigma_a` instead of `+inf`.

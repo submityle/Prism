@@ -30,12 +30,12 @@
 //!   [`crate::gi::atmosphere::transmittance::transmittance_to_boundary`].
 //! * Every result is finite (never `NaN`); degenerate atmospheres and texels
 //!   fall back to full transmittance / zero-size tables return `Vec3::ONE`.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the value
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the value
 //!   method. Every function is a deterministic pure function with no RNG, I/O,
 //!   GPU, or `unsafe`.
 
 use alloc::vec::Vec;
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::atmosphere::medium::Atmosphere;
 use crate::gi::atmosphere::transmittance::transmittance_to_boundary;

@@ -26,7 +26,7 @@
 //!   space has `+z` toward the camera with the screen in the `xy` plane.
 //! * UVs are clamped into `[0, 1]^2`; indices of refraction into `[1, inf)`;
 //!   roughness, dispersion, and cosines into their natural ranges.
-//! * `no_std`: math via `bevy_math`; transcendentals via `bevy_math::ops`.
+//! * `no_std`: math via `prism_math`; transcendentals via `prism_math::ops`.
 //!   Nothing is allocated and every result is finite.
 //! * Every item is a deterministic, allocation-free pure function (or a method
 //!   on a plain-data struct) with `#[cfg(test)]` coverage.
@@ -35,7 +35,7 @@ pub mod absorption;
 pub mod bend;
 pub mod rough;
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Inputs describing a transmissive fragment and its surrounding media.
 #[derive(Clone, Copy, Debug, PartialEq)]

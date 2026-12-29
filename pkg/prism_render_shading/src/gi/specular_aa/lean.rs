@@ -28,9 +28,9 @@
 //! to the nearest positive-semi-definite matrix before use.
 //!
 //! # Conventions
-//! * `no_std`: allocation-free; uses [`bevy_math::Vec2`] / [`bevy_math::Vec3`]
+//! * `no_std`: allocation-free; uses [`prism_math::Vec2`] / [`prism_math::Vec3`]
 //!   only as plain data carriers.  No transcendental functions are needed, so
-//!   [`bevy_math::ops`] is *not* imported; the inherent `f32::sqrt` suffices.
+//!   [`prism_math::ops`] is *not* imported; the inherent `f32::sqrt` suffices.
 //! * The second moment `M` is packed into a `Vec3` as `(Mxx, Myy, Mxy)` and a
 //!   covariance likewise as `(Σxx, Σyy, Σxy)`.
 //! * A near-vertical micro-normal (`|nz| → 0`) would make the slope diverge;
@@ -48,7 +48,7 @@
 //!   Reflectance Mapping* (LEADR) — the displacement-aware extension.
 
 use crate::gi::spec_gi::ggx_lobe::{roughness_to_alpha, MIN_ALPHA};
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 /// Smallest `|nz|` used when forming a slope `n.xy / n.z`.  Floors the divisor
 /// so a grazing micro-normal produces a large-but-finite slope.

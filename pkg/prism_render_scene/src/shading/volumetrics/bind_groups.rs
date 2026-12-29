@@ -79,16 +79,30 @@ impl ViewVolumetricsBindGroups {
 /// (depth) and [`ViewVisibilityBuffer`] (scene colour).
 pub(crate) fn prepare_volumetrics_bind_groups(
     mut commands: Commands,
-    pipeline: Res<VolumetricsPipeline>,
+    pipeline: Option<Res<VolumetricsPipeline>>,
     device: Res<RenderDevice>,
     views: Query<(
         Entity,
-        &ViewVolumetrics,
+        Option<&ViewVolumetrics>,
         Option<&ViewSsrTextures>,
         Option<&ViewVisibilityBuffer>,
     )>,
 ) {
+    let Some(pipeline) = pipeline else {
+        for (entity, _, _, _) in &views {
+            commands
+                .entity(entity)
+                .remove::<ViewVolumetricsBindGroups>();
+        }
+        return;
+    };
     for (entity, volumetrics, ssr, visibility) in &views {
+        let Some(volumetrics) = volumetrics else {
+            commands
+                .entity(entity)
+                .remove::<ViewVolumetricsBindGroups>();
+            continue;
+        };
         // Order mirrors the scatter layout / `volumetrics_scatter`:
         // froxel_scattering(0), froxel_extinction(1).
         let scatter = device.create_bind_group(

@@ -137,7 +137,9 @@ fn physical_gpu_offscreen_transform_matches_cpu_for_non_black_pixels() {
     let _recorded_graph = graph
         .execute(&*device, &queue)
         .expect("offscreen display transform executes on the physical GPU");
-    let actual = queue.read_texture_rgba8(transform.output_texture(), extent.width, extent.height);
+    let actual = queue
+        .read_texture_rgba8(transform.output_texture(), extent.width, extent.height)
+        .expect("offscreen display-transform GPU readback must complete");
     for (index, (pixel, encoded)) in pixels.iter().zip(actual.chunks_exact(4)).enumerate() {
         let linear = [
             f32::from(pixel[0]) / 255.0,

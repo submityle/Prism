@@ -18,7 +18,7 @@
 //!   `E = π · L · F`; [`diffuse_polygon_irradiance`] returns `E / L = π · F`.
 //! * The LTC specular response is `amplitude · F(M⁻¹ · polygon)`; see
 //!   [`ltc_evaluate`].
-//! * Transcendental math goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental math goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent `f32::sqrt`.  Every routine is a deterministic pure function and
 //!   clamps against degeneracy so no result is ever `NaN`.
 //!
@@ -29,8 +29,8 @@
 //!   Use of Analytically Determined Form-Factors* — the edge form factor.
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 use super::ltc_lut::LtcCoeffs;
 

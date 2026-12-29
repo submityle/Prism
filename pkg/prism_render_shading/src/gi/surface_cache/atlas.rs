@@ -25,7 +25,7 @@
 //!   coordinate, never out of bounds.
 //! * All helpers are deterministic pure functions (no RNG / IO / GPU / unsafe).
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 use crate::gi::world_space::octahedral::{dir_to_oct, oct_to_dir};
 

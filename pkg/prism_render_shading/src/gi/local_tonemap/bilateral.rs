@@ -20,7 +20,7 @@
 //!
 //! # Conventions
 //! * Deterministic pure functions, no RNG / IO / GPU / unsafe / global state.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent method.
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent method.
 //! * Windows are row-major `&[f32]` of length `width * height`; the centre is an
 //!   explicit `(cx, cy)` cell. Degenerate geometry falls back to the centre
 //!   sample (identity), never to a divide-by-zero.
@@ -33,7 +33,7 @@
 //! * Tomasi & Manduchi, "Bilateral Filtering for Gray and Color Images",
 //!   ICCV 1998 — spatial × range Gaussian weighting.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Smallest sigma permitted for either Gaussian; keeps weights finite.
 pub const MIN_SIGMA: f32 = 1.0e-4;

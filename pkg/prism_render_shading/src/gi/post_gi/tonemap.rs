@@ -23,12 +23,12 @@
 //!
 //! # Conventions
 //! * Deterministic pure functions, no RNG / IO / GPU / unsafe / global state.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent method.
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent method.
 //! * Inputs are floored to zero where a tone curve expects non-negative light;
 //!   outputs are clamped to `[0, 1]`. No path can emit `NaN` or `inf`.
 //! * `f32` storage mirrors the layout the WESL/GPU twin consumes.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Rec. 709 luminance weights (linear sRGB primaries), reused for the `AgX`
 /// look saturation grade.

@@ -1,10 +1,12 @@
 //! WESL compilation coverage for the shading-resolve shader graph.
 //!
-//! The sandbox has no GPU, so these tests do **not** exercise the pass at
-//! runtime.  They compile the WESL sources through the same `ShaderCache` /
-//! `wesl` pipeline the render world uses, which validates:
+//! These tests compile WESL through the same `ShaderCache` / `wesl` pipeline
+//! the render world uses. Bevy-free tests in `prism_render_material_gpu` inspect
+//! the production entry's Naga control/data flow and dispatch the dynamic kernel
+//! on an optional physical GPU; neither is native resolve recorder acceptance.
+//! Compilation and import checks cover:
 //!
-//! * every source parses and type-checks as WESL, and
+//! * every source parses and links as WESL, and
 //! * the intra-crate `import prism_render_scene::shaders::...` statements
 //!   resolve against the module paths produced by the crate's embedded-asset
 //!   registration convention (`embedded://<crate>/shaders/<name>.wesl`).
@@ -29,6 +31,12 @@ use prism_render_material::{
     response_source::RESPONSE_FUNCTION_ABI, CompiledEntry, GpuMaterialTexture,
 };
 use std::mem::{offset_of, size_of};
+
+#[path = "opacity_shader_tests.rs"]
+mod opacity_shader_tests;
+
+#[path = "hair_raster_gpu_tests.rs"]
+mod hair_raster_gpu_tests;
 
 const MATERIAL_TEXTURE_FIELDS: [(&str, &str); 12] = [
     ("index", "u32"),
@@ -229,14 +237,29 @@ fn production_principled_brdf_consumes_clearcoat_normal_and_tangent() {
 
 #[test]
 fn production_principled_brdf_consumes_coat_darkening_once_on_the_base() {
+    let cpu = include_str!("../../../../prism_render_shading/src/lighting.rs");
     let brdf = include_str!("../../shaders/brdf.wesl");
     let principled = brdf
         .split_once("fn principled_direct_channels_with(")
         .map(|(_, body)| body)
         .expect("production principled function must exist");
     for marker in [
-        "surface.coat_darkening",
+        "coat_internal_reflection_coefficient(",
+        "coat_darkening_delta(",
+        "coat_modulated_darkening(",
+        "let coat_base_attenuation = coat_attenuation * coat_darkening;",
+        "let transmission_term = mul_scalar(transmission_term, coat_darkening);",
+    ] {
+        assert!(
+            cpu.contains(marker),
+            "CPU principled path does not contain the coat-darkening contract marker {marker}"
+        );
+    }
+    for marker in [
+        "brdf_coat_internal_reflection_coefficient(",
+        "brdf_coat_darkening_delta(",
         "brdf_coat_modulated_darkening(",
+        "surface.coat_darkening",
         "let coat_base_attenuation = coat_attenuation * coat_darkening;",
         "base * (coat_base_attenuation * (1.0 - transmission))",
         "transmission_term = transmission_term * coat_darkening;",
@@ -255,6 +278,13 @@ fn production_principled_brdf_consumes_coat_darkening_once_on_the_base() {
         principled.matches("brdf_coat_modulated_darkening(").count(),
         1,
         "the production path must apply coat darkening at exactly one coupling site"
+    );
+    assert_eq!(
+        principled
+            .matches("transmission_term = transmission_term * coat_darkening;")
+            .count(),
+        1,
+        "the production path must apply coat darkening to transmission exactly once"
     );
 }
 
@@ -524,13 +554,12 @@ fn clearcoat_wesl_compiles_and_resolves_imports() {
 /// `bevy_render::maths` import while compiling `shading_resolve.wesl` off-GPU.
 const MATHS_STUB: &str = "fn affine3_to_square(affine: mat3x4<f32>) -> mat4x4<f32> {\n    return transpose(mat4x4<f32>(\n        affine[0],\n        affine[1],\n        affine[2],\n        vec4<f32>(0.0, 0.0, 0.0, 1.0),\n    ));\n}\n";
 
-#[test]
-fn shading_resolve_wesl_compiles_and_resolves_all_imports() {
+fn production_shader_cache() -> ShaderCache<String, ()> {
     let mut cache = ShaderCache::new((), load_source);
 
     // Register each dependency under the byte-identical embedded module path
     // that `load_shader_library!` produces at runtime.
-    let deps: [(u128, &str, &str); 24] = [
+    let deps: [(u128, &str, &str); 25] = [
         (
             0x5052_4953_4d5f_5441_4e47_454e_5400_0002,
             include_str!("../../shaders/tangent.wesl"),
@@ -538,13 +567,13 @@ fn shading_resolve_wesl_compiles_and_resolves_all_imports() {
         ),
         (
             0x5052_4953_4d5f_4d54_5341_4d50_4c45_0002,
-            include_str!("../../shaders/material_sample.wesl"),
-            "embedded://prism_render_scene/shaders/material_sample.wesl",
+            prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_sample.wesl",
         ),
         (
             0x5052_4953_4d5f_4d41_5456_5400_0002,
-            include_str!("../../shaders/material_virtual_texture.wesl"),
-            "embedded://prism_render_scene/shaders/material_virtual_texture.wesl",
+            prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_virtual_texture.wesl",
         ),
         (
             0x5052_4953_4d5f_5355_5246_4143_4500_0002,
@@ -563,13 +592,13 @@ fn shading_resolve_wesl_compiles_and_resolves_all_imports() {
         ),
         (
             0x5052_4953_4d5f_4d41_5445_5249_414c_0002,
-            include_str!("../../shaders/material.wesl"),
-            "embedded://prism_render_scene/shaders/material.wesl",
+            prism_render_material::shaders::MATERIAL_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material.wesl",
         ),
         (
             0x5052_4953_4d5f_5245_534f_554e_5041_0002,
-            include_str!("../../shaders/material_unpack.wesl"),
-            "embedded://prism_render_scene/shaders/material_unpack.wesl",
+            prism_render_material::shaders::MATERIAL_UNPACK_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_unpack.wesl",
         ),
         (
             0x5052_4953_4d5f_5343_454e_4500_0000_0002,
@@ -644,6 +673,13 @@ fn shading_resolve_wesl_compiles_and_resolves_all_imports() {
             include_str!("../../shaders/lobe_sampling.wesl"),
             "embedded://prism_render_scene/shaders/lobe_sampling.wesl",
         ),
+        // The production expensive-lobe selector consumes the runtime sample
+        // budget from group 7/binding 9 rather than merely uploading it.
+        (
+            0x5052_4953_4d5f_4c42_5544_4745_0004,
+            include_str!("../../shaders/lobe_budget.wesl"),
+            "embedded://prism_render_scene/shaders/lobe_budget.wesl",
+        ),
         // The dynamic-channel twin delegates its dissolve coverage to
         // `dynamic_mask.wesl` (§17.1).
         (
@@ -683,6 +719,13 @@ fn shading_resolve_wesl_compiles_and_resolves_all_imports() {
     for (tag, source, path) in deps {
         cache.set_shader(shader_id(tag), Shader::from_wesl(source, path));
     }
+
+    cache
+}
+
+#[test]
+fn shading_resolve_wesl_compiles_and_resolves_all_imports() {
+    let mut cache = production_shader_cache();
 
     let resolve = shader_id(0x5052_4953_4d5f_5245_534f_4c56_4500_0001);
     cache.set_shader(
@@ -799,6 +842,48 @@ fn shading_resolve_dispatches_program_kinds_without_lobe_classes() {
     assert!(!source.contains("switch material_header.closure_mask"));
 }
 
+/// The production resolver must consume the complete generated material ABI;
+/// an implementation-specific word cap silently drops authored high-lobe data.
+#[test]
+fn shading_resolve_gathers_the_full_generated_surface_parameter_width() {
+    let source = include_str!("../../shaders/shading_resolve.wesl");
+    let unpack = prism_render_material::shaders::MATERIAL_UNPACK_SHADER_SOURCE;
+    assert!(unpack.contains("const PRISM_SURFACE_MAX_WORDS: u32 = 104u;"));
+    assert!(source.contains("PRISM_LOBE_SUBSURFACE, PRISM_SURFACE_MAX_WORDS"));
+    assert!(source.contains("let n = prism_packed_word_count(lobe_mask);"));
+    assert!(source.contains("var words: array<u32, PRISM_SURFACE_MAX_WORDS>;"));
+    assert!(source
+        .contains("let parameter_words = prism_packed_word_count(material_header.lobe_mask);"));
+    assert!(source.contains("material_header.parameter_size != parameter_words * 4u"));
+    assert!(!source.contains("min(prism_packed_word_count(lobe_mask), 40u)"));
+    assert!(!source.contains("array<u32, 40>"));
+    assert!(!source.contains("min(prism_packed_word_count(material_header.lobe_mask), 40u)"));
+}
+
+#[test]
+fn production_resolve_consumes_uploaded_budget_in_expensive_lobe_selection() {
+    let source = include_str!("../../shaders/shading_resolve.wesl");
+    let selection = source
+        .split_once("let max_full_lobes = min(")
+        .map(|(_, source)| source)
+        .expect("production resolve must combine dispatch and uploaded budget limits");
+    assert!(selection.starts_with("params.max_full_lobes, lb_expensive_lobe_limit());"));
+    let call = selection
+        .split_once("let lobe_factors = ls_select_expensive_lobe_factors(")
+        .map(|(_, source)| source)
+        .expect("production resolve must call the expensive-lobe selector");
+    assert!(
+        call.contains(
+            "vec2<f32>(parameters.glint_weight, parameters.measured_weight),\n        max_full_lobes,"
+        ),
+        "the uploaded budget limit must be the selector's production argument"
+    );
+
+    let dispatch = include_str!("dispatch.rs");
+    assert!(dispatch.contains("LobeSamplingPolicy::for_quality(settings.shading_quality)"));
+    assert!(!dispatch.contains("LobeSamplingPolicy::for_budget("));
+}
+
 #[test]
 fn response_channels_are_produced_at_the_integrator_source() {
     let source = include_str!("../../shaders/shading_resolve.wesl");
@@ -807,7 +892,10 @@ fn response_channels_are_produced_at_the_integrator_source() {
     assert!(source.contains("evaluated.transmission.x"));
     assert!(source.contains("response_indirect_diffuse = vec3<f32>(0.0)"));
     assert!(source.contains("response_reflection = vec3<f32>(0.0)"));
-    assert!(source.contains("clamp(surface.geometry_opacity, 0.0, 1.0)"));
+    // `surface` is the GPU BSDF SurfaceSample, not the parameter block.
+    // The scoped opacity regressions also pin the actual output lane and the
+    // separate dissolve coverage consumers, rather than a global substring.
+    assert!(source.contains("clamp(parameters.geometry_opacity, 0.0, 1.0)"));
     assert!(!source.contains("color - indirect - emissive"));
     assert!(!source.contains("custom_variant_gain"));
     assert!(!source.contains("custom_variant_tint"));
@@ -843,7 +931,7 @@ fn shading_resolve_declares_the_independent_shade_cache_consumer_contract() {
 }
 /// Registers `material.wesl` under its canonical module path and compiles
 /// `material_sample.wesl`, forcing the importer to resolve the
-/// `prism_render_scene::shaders::material::{PrismMaterialHeader,
+/// `prism_render_material::shaders::material::{PrismMaterialHeader,
 /// PrismMaterialTexture, PrismSurfaceParameters}` import the bindless sampler
 /// depends on.  A green result proves the `enable wgpu_binding_array;`
 /// directive, the `binding_array<texture_2d<f32>>` / `binding_array<sampler>`
@@ -858,8 +946,8 @@ fn material_sample_wesl_compiles_and_resolves_material_import() {
     cache.set_shader(
         material,
         Shader::from_wesl(
-            include_str!("../../shaders/material.wesl"),
-            "embedded://prism_render_scene/shaders/material.wesl",
+            prism_render_material::shaders::MATERIAL_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material.wesl",
         ),
     );
 
@@ -867,8 +955,8 @@ fn material_sample_wesl_compiles_and_resolves_material_import() {
     cache.set_shader(
         material_virtual_texture,
         Shader::from_wesl(
-            include_str!("../../shaders/material_virtual_texture.wesl"),
-            "embedded://prism_render_scene/shaders/material_virtual_texture.wesl",
+            prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_virtual_texture.wesl",
         ),
     );
 
@@ -876,8 +964,8 @@ fn material_sample_wesl_compiles_and_resolves_material_import() {
     cache.set_shader(
         material_sample,
         Shader::from_wesl(
-            include_str!("../../shaders/material_sample.wesl"),
-            "embedded://prism_render_scene/shaders/material_sample.wesl",
+            prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_sample.wesl",
         ),
     );
 
@@ -908,8 +996,8 @@ fn material_sample_wesl_compiles_and_resolves_material_import() {
 /// fail close to the contract that the parent bind-group integration consumes.
 #[test]
 fn material_vt_production_layout_contract_is_linked_into_resolve() {
-    let sample = include_str!("../../shaders/material_sample.wesl");
-    let vt = include_str!("../../shaders/material_virtual_texture.wesl");
+    let sample = prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE;
+    let vt = prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE;
     let resolve = include_str!("../../shaders/shading_resolve.wesl");
 
     let expected_config =
@@ -988,51 +1076,6 @@ fn material_vt_production_layout_contract_is_linked_into_resolve() {
     );
 }
 
-#[test]
-fn production_resolve_derives_specular_aa_before_response_evaluation() {
-    let resolve = include_str!("../../shaders/shading_resolve.wesl");
-    let reset = resolve
-        .find("surface.normal_variance = 0.0;")
-        .expect("production resolve must initialise shade-time normal variance");
-    let normal_record = resolve
-        .find("if record.semantic == SEMANTIC_NORMAL")
-        .expect("production resolve must identify the authored normal record");
-    let center_sample = resolve
-        .find("let texel = sample_texture_slot(record, geometry.uv, lod);")
-        .expect("normal footprint must reuse the current record's centre sample");
-    let forward_x = resolve
-        .find("sample_texture_slot(record, geometry.uv + uv_gradients[0], lod)")
-        .expect("normal footprint must use the current record and its selected mip");
-    let forward_y = resolve
-        .find("sample_texture_slot(record, geometry.uv + uv_gradients[1], lod)")
-        .expect("normal footprint must use both UV footprint directions");
-    let center_decode = resolve
-        .find("normal_center_tangent = decode_tangent_normal(")
-        .expect("normal footprint must decode the centre sample");
-    let variance = resolve
-        .find("surface.normal_variance = spec_aa_screen_space_variance(")
-        .expect("production resolve must publish geometric specular-AA variance");
-    let response = resolve
-        .find("let left_arm = evaluate_response_arm(")
-        .expect("production resolve must evaluate a response arm");
-
-    assert!(reset < center_sample && center_sample < normal_record);
-    assert!(normal_record < forward_x && forward_x < forward_y);
-    assert!(forward_y < center_decode && center_decode < variance);
-    assert!(variance < response);
-
-    let shading_slice = &resolve[reset..response];
-    assert!(
-        shading_slice.contains("decode_tangent_normal(\n                    forward_x_texel.xyz")
-    );
-    assert!(
-        shading_slice.contains("decode_tangent_normal(\n                    forward_y_texel.xyz")
-    );
-    assert!(shading_slice.contains("apply_tangent_space_normal("));
-    let post_variance = &resolve[variance..response];
-    assert!(!post_variance.contains("surface.normal_variance = 0.0;"));
-}
-
 /// Compiles the material VT resolver through the production WESL frontend.
 /// This is intentionally separate from VSM page-table coverage: the helper
 /// owns no bindings yet, but every invocation must still type-check against
@@ -1044,8 +1087,8 @@ fn material_virtual_texture_wesl_compiles_standalone() {
     cache.set_shader(
         material_virtual_texture,
         Shader::from_wesl(
-            include_str!("../../shaders/material_virtual_texture.wesl"),
-            "embedded://prism_render_scene/shaders/material_virtual_texture.wesl",
+            prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+            "embedded://prism_render_material/shaders/material_virtual_texture.wesl",
         ),
     );
 

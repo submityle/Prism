@@ -15,8 +15,8 @@
 //! matching the shader exactly.
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::Vec3;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_math::Vec3;
 use prism_render_shading::gi::spec_gi::brdf_mis as golden;
 use prism_render_shading::gi::spec_gi::brdf_mis::DirectionSample;
 use prism_render_shading::gi::spec_gi::ggx_lobe as golden_lobe;

@@ -36,7 +36,7 @@
 //! * Jimenez et al., *Next Generation Character Rendering* (GDC 2013) — the
 //!   refraction-offset iris parallax and pupil-scaling scheme adopted here.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Smallest magnitude allowed for a cosine/denominator before flooring.
 const MIN_DENOM: f32 = 1.0e-5;

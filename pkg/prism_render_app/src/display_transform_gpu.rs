@@ -27,6 +27,8 @@ pub enum DisplayTransformGpuError {
     EmberGraph,
     /// Particle camera/owner admission rejected the host frame graph.
     ParticleGraph,
+    /// Native Render Fabric could not append a verified Surface identity pass.
+    SurfaceIdentityFabric,
 }
 
 /// A device-local WGSL implementation of [`OcioConfig::reference_transform`].

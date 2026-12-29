@@ -21,11 +21,11 @@
 //!   hold onto its sub-pixel detail instead of letting the reconstruction wash
 //!   it out; the lock melts on disocclusion.
 //!
-//! `sin` routes through [`bevy_math::ops`] so this golden and its GPU twin agree
+//! `sin` routes through [`prism_math::ops`] so this golden and its GPU twin agree
 //! bit-for-bit.
 
-use bevy_math::{ops, Vec2, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec2, Vec3};
 
 use crate::{clip_history_to_aabb_ex, rgb_to_ycocg, variance_clip_box, ycocg_to_rgb};
 

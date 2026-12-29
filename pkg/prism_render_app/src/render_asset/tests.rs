@@ -18,8 +18,7 @@ use prism_render_driver_null::{NullDevice, NullInstance};
 use super::{
     extract_assets, prepare_extracted_assets, prepare_extracted_assets_with_context,
     AssetSyncReport, ExtractedAssets, GpuPrepareBudget, PrepareAssetError, PrepareCancellation,
-    PrepareContextError,
-    RenderAsset, RenderAssets,
+    PrepareContextError, RenderAsset, RenderAssets,
 };
 
 /// A source asset: raw bytes with no GPU meaning of its own.
@@ -83,16 +82,15 @@ impl RenderAsset for RetryOnceGpuBlob {
             return Err(PrepareAssetError::RetryNextUpdate(id));
         }
         let bytes = source.bytes as u64;
-        let buffer = context.create_buffer(&BufferDescriptor {
+        let buffer = context
+            .create_buffer(&BufferDescriptor {
                 label: Some("retry-once-gpu-blob".into()),
                 size: bytes,
                 usage: BufferUsages::STORAGE,
                 mapped_at_creation: false,
-            }).map_err(|_| PrepareAssetError::RetryNextUpdate(id))?;
-        Ok(Self {
-            buffer,
-            bytes,
-        })
+            })
+            .map_err(|_| PrepareAssetError::RetryNextUpdate(id))?;
+        Ok(Self { buffer, bytes })
     }
 
     fn unload(prepared: &Self, device: &dyn RenderDevice) {

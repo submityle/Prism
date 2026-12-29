@@ -9,9 +9,8 @@
 //! (`base_positions`, `surface_uvs`, `displacement`, `normal_foam`) indexed by
 //! `@builtin(vertex_index)`. Something has to sample the textures at each
 //! vertex's `uv` and scatter the result into those arrays — that is the
-//! `water_surface_mesh` kernel (wired to a `WaterKernel` variant in a later
-//! slice), and this module owns its `CPU`-testable sizing and dispatch
-//! contract.
+//! `water_surface_mesh` kernel, and this module owns its `CPU`-testable sizing
+//! and dispatch contract.
 //!
 //! Like the rest of [`super`], this is pure integer bookkeeping: no `GPU`
 //! handles, no floats, no wall clock. The output strides mirror
@@ -32,9 +31,8 @@ use crate::water::kernels::linear_group_count;
 use super::surface_bindings::SurfaceGrid;
 
 /// Linear lane width of the per-vertex meshing sweep. Matches the 64-lane
-/// `workgroup.x` the future `water_surface_mesh` compute kernel will declare;
-/// the kernel descriptor and this constant are unified when the pass is wired
-/// into `WaterKernel` in a later slice.
+/// `workgroup.x` declared by the production `water_surface_mesh` compute
+/// kernel and its `WaterKernel` descriptor.
 pub const SURFACE_MESH_LANES: u32 = 64;
 
 /// The assembled ocean textures the meshing pass samples, in binding order.
@@ -178,9 +176,8 @@ mod tests {
     #[test]
     fn meshing_contract_shape_is_stable() {
         // The meshing pass contract: four per-vertex output arrays, two sampled
-        // source textures, and a 64-lane linear vertex sweep. These are the
-        // shapes the future `water_surface_mesh` kernel descriptor must match
-        // when the pass is wired into `WaterKernel`.
+        // source textures, and a 64-lane linear vertex sweep. These match the
+        // production `water_surface_mesh` kernel descriptor.
         assert_eq!(SURFACE_MESH_LANES, 64);
         assert_eq!(SurfaceMeshOutput::ALL.len(), 4);
         assert_eq!(SurfaceMeshSource::ALL.len(), 2);

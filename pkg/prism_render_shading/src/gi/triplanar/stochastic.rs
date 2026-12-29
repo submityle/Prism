@@ -28,14 +28,14 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; only `floor` is needed.
+//! * Transcendental functions via [`prism_math::ops`]; only `floor` is needed.
 //! * Hashing is pure integer bit-mixing (a murmur-style finaliser); no float
 //!   hashing, so results are bit-stable across platforms.
 //! * Barycentric weights are non-negative and sum to one (within rounding).
 //! * Defensive clamping everywhere: non-finite UVs fall back to the origin,
 //!   `scale` is clamped to a positive range, and no `NaN`/`inf` ever escapes.
 
-use bevy_math::{ops, IVec2, Vec2};
+use prism_math::{ops, IVec2, Vec2};
 
 /// Smallest usable lattice scale.  A non-positive scale would collapse the
 /// triangular grid; we keep a small positive floor so a cell always has area.

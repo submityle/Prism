@@ -25,11 +25,11 @@
 //!   `colour * alpha` and whose `w` is `alpha`; this makes `over` a plain
 //!   `top + bottom * (1 - top.a)`.
 //! * No transcendental functions are required; the smootherstep edge is
-//!   polynomial, so there is no [`bevy_math::ops`] dependency.
+//!   polynomial, so there is no [`prism_math::ops`] dependency.
 //! * Defensive clamping everywhere: alphas are clamped to `[0, 1]`, colours to
 //!   the finite non-negative octant, and no path emits `NaN`/`inf`.
 
-use bevy_math::{Vec3, Vec4};
+use prism_math::{Vec3, Vec4};
 
 /// Tunable thresholds for the near-layer foreground alpha ramp.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -25,7 +25,7 @@ pub mod grain;
 pub mod response;
 pub mod sensor;
 
-use bevy_math::{UVec2, Vec3};
+use prism_math::{UVec2, Vec3};
 
 pub use grain::{film_grain, luminance};
 pub use response::{apply_grain, iso_to_strength};

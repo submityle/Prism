@@ -36,9 +36,9 @@
 //!   surface; it is clamped to `[0, 1]`.
 //! * Spectral quantities are linear-RGB [`Vec3`]s matching the GPU twin.
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
-//!   and no `unsafe`.  Transcendental maths goes through [`bevy_math::ops`].
+//!   and no `unsafe`.  Transcendental maths goes through [`prism_math::ops`].
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Largest squared-thickness-over-falloff exponent before the lobe is zero.
 const MAX_EXPONENT: f32 = 80.0;

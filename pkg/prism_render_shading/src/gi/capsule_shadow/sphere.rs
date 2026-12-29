@@ -33,8 +33,8 @@
 //!   receiver inside the sphere, a zero normal, a non-positive radius) are
 //!   clamped to defined, finite results and never produce `NaN` or infinities.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// Distance below which a length is treated as zero (world units).
 const EPS: f32 = 1.0e-6;

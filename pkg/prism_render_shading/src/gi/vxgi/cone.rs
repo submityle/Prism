@@ -46,7 +46,7 @@
 //! * **Determinism / safety.** Pure functions, no RNG / I/O / GPU / `unsafe`;
 //!   every divisor is guarded and no output can be `NaN`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use super::voxel::VoxelGrid;
 
@@ -206,7 +206,7 @@ pub fn trace_cone(
 mod tests {
     use super::*;
     use crate::gi::vxgi::voxel::VoxelGrid;
-    use bevy_math::UVec3;
+    use prism_math::UVec3;
 
     fn filled_grid(res: u32, opacity: f32, radiance: Vec3) -> VoxelGrid {
         let mut grid = VoxelGrid::new(UVec3::splat(res), Vec3::ZERO, Vec3::splat(res as f32));

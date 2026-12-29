@@ -31,13 +31,13 @@
 //! * `u`/`v` are clamped to `[0, 1]` (clamp-to-edge); the horizon maps to
 //!   `v = 0.5`.
 //! * Radiance is spectral linear-RGB, non-negative and finite (never `NaN`).
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the value
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the value
 //!   method. Every function is a deterministic pure function with no RNG, I/O,
 //!   GPU, or `unsafe`.
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 use super::multiscatter_lut::{sample_multiscatter_lut, MultiscatterLut};
 use crate::gi::atmosphere::medium::Atmosphere;

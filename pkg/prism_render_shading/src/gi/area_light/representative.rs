@@ -35,7 +35,7 @@
 //! * Defensive clamping everywhere; returns [`None`] for a non-contributing
 //!   light and never produces `NaN`.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::area_light::polygon::{quad_form_factor, rectangle_points};
 use crate::gi::area_light::resolve::AreaLightRect;

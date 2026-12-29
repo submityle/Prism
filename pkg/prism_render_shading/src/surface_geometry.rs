@@ -29,9 +29,7 @@ pub enum ShadingGeometryBuildError {
 }
 
 /// Builds a stable surface table from a native Prism mesh.
-pub fn build_shading_geometry(
-    mesh: &Mesh,
-) -> Result<ShadingGeometry, ShadingGeometryBuildError> {
+pub fn build_shading_geometry(mesh: &Mesh) -> Result<ShadingGeometry, ShadingGeometryBuildError> {
     let positions = match attribute_values(mesh, POSITION_ATTRIBUTE) {
         Some(VertexAttributeValues::Float32x3(values)) => values,
         Some(_) => return Err(ShadingGeometryBuildError::UnsupportedPositions),
@@ -140,7 +138,10 @@ fn triangle_indices(
             let mut primitives = Vec::with_capacity(index_count / 3);
             for base in (0..index_count).step_by(3) {
                 primitives.push(read_primitive(
-                    indices, [base, base + 1, base + 2], vertex_count, flags,
+                    indices,
+                    [base, base + 1, base + 2],
+                    vertex_count,
+                    flags,
                 )?);
             }
             Ok(primitives)
@@ -183,12 +184,9 @@ fn read_primitive(
     }
     Ok(GpuShadingPrimitive {
         indices: [
-            u32::try_from(primitive[0])
-                .map_err(|_| ShadingGeometryBuildError::InvalidIndex)?,
-            u32::try_from(primitive[1])
-                .map_err(|_| ShadingGeometryBuildError::InvalidIndex)?,
-            u32::try_from(primitive[2])
-                .map_err(|_| ShadingGeometryBuildError::InvalidIndex)?,
+            u32::try_from(primitive[0]).map_err(|_| ShadingGeometryBuildError::InvalidIndex)?,
+            u32::try_from(primitive[1]).map_err(|_| ShadingGeometryBuildError::InvalidIndex)?,
+            u32::try_from(primitive[2]).map_err(|_| ShadingGeometryBuildError::InvalidIndex)?,
         ],
         flags,
     })
@@ -266,7 +264,11 @@ mod tests {
             .unwrap();
         let table = build_shading_geometry(&mesh).unwrap();
         assert_eq!(
-            table.primitives.iter().map(|primitive| primitive.indices).collect::<Vec<_>>(),
+            table
+                .primitives
+                .iter()
+                .map(|primitive| primitive.indices)
+                .collect::<Vec<_>>(),
             vec![[0, 1, 2], [2, 1, 3]]
         );
     }
@@ -296,10 +298,7 @@ mod tests {
         let mesh = Mesh::new(PrimitiveTopology::LineList)
             .with_attribute(
                 MeshVertexAttribute::new(POSITION_ATTRIBUTE, VertexFormat::Float32x3, 0),
-                VertexAttributeValues::Float32x3(vec![
-                    [0.0, 0.0, 0.0],
-                    [1.0, 0.0, 0.0],
-                ]),
+                VertexAttributeValues::Float32x3(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
             )
             .unwrap();
         assert_eq!(

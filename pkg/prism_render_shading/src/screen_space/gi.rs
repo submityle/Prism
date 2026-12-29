@@ -19,7 +19,7 @@
 //!
 //! Determinism mirrors the reflection sampler: directions come from the fixed
 //! low-discrepancy [`super::hammersley`] set (not a per-frame RNG) and every
-//! transcendental routes through [`bevy_math::ops`], so this golden and the
+//! transcendental routes through [`prism_math::ops`], so this golden and the
 //! future WESL twin pick byte-identical directions for a given
 //! `(sample_index, sample_count, normal)`.
 //!
@@ -29,8 +29,8 @@
 //! * trace — [`trace_indirect_ray`] (reuses the reflection march)
 //! * gather / estimator — [`gather_indirect_diffuse`]
 
-use bevy_math::{ops, Vec2, Vec3};
 use core::f32::consts::TAU;
+use prism_math::{ops, Vec2, Vec3};
 
 use super::march::{march_hierarchical, DepthPyramid, SsrMarchConfig, SsrMarchResult};
 use super::ray::{project_view_to_screen, ScreenRay, SsrCamera};
@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     use crate::screen_space::hammersley;
     use crate::screen_space::reverse_z_perspective;
-    use bevy_math::UVec2;
+    use prism_math::UVec2;
 
     fn test_camera() -> SsrCamera {
         SsrCamera {

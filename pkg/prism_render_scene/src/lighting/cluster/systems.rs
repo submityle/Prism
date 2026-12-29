@@ -1,14 +1,14 @@
 //! Render-schedule systems that build, upload, and bind the clustered tables.
 //!
 //! The build step is where the render world meets the CPU golden: it feeds the
-//! extracted punctual lights and the active camera fit into
+//! renderer-supplied punctual lights and the active camera fit into
 //! [`build_cluster_data`], then stages the result into the GPU buffers.  The
 //! upload and bind systems mirror the sibling light buffers' lifecycle exactly.
 
 use bevy_ecs::prelude::*;
 use bevy_render::renderer::{RenderDevice, RenderQueue};
 
-use crate::lighting::extract::ExtractedLights;
+use crate::scene_lighting::SceneLightInputs;
 
 use super::bindings::ClusterBindGroup;
 use super::buffers::ClusterGpuBuffers;
@@ -21,7 +21,7 @@ use super::extract::ExtractedClusterView;
 /// (or the light assignment cannot be built), the buffers fall back to a
 /// neutral single-cluster grid so the bindings stay valid.
 pub(crate) fn rebuild_cluster_buffers(
-    lights: Res<ExtractedLights>,
+    lights: Res<SceneLightInputs>,
     view: Res<ExtractedClusterView>,
     config: Res<ClusterConfig>,
     mut buffers: ResMut<ClusterGpuBuffers>,
@@ -65,8 +65,8 @@ pub(crate) fn prepare_cluster_bind_group(
 mod tests {
     use super::super::build::ClusterCpuData;
     use super::*;
-    use crate::lighting::abi::GpuPunctualLight;
-    use crate::lighting::cluster::extract::ClusterViewFit;
+    use crate::scene_lighting::cluster::extract::ClusterViewFit;
+    use crate::scene_lighting::GpuPunctualLight;
     use prism_render_shading::PunctualLight;
 
     fn identity() -> [f32; 16] {
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn missing_view_falls_back_to_a_single_cluster() {
         // Directly exercise the build fallback the system relies on.
-        let lights = ExtractedLights::default();
+        let lights = SceneLightInputs::default();
         let view = ExtractedClusterView::default();
         let config = ClusterConfig::default();
         let data = view
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn present_view_builds_a_full_grid_from_the_lights() {
-        let mut lights = ExtractedLights::default();
+        let mut lights = SceneLightInputs::default();
         lights
             .punctuals
             .push(GpuPunctualLight::from(PunctualLight::point(

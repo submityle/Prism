@@ -17,12 +17,11 @@
 //! pure integer/enum bookkeeping, so the wiring table is a deterministic,
 //! `CPU`-testable function of a kernel tag.
 //!
-//! **Device-verified twin.** The `WESL` twin
-//! (`shaders/volumetric_clouds.wesl`, device-verified by
-//! `prism_render_scene::shading::volumetric_clouds`) declares the kernels these
-//! bindings describe; the render-graph backend there resolves them to real
-//! bind-group resources and the eight kernels pass on-device Metal parity, so
-//! this access table is the contract the wired dispatch pass already fulfils.
+//! **Shader twin.** The `WESL` twin (`shaders/volumetric_clouds.wesl`) declares
+//! the kernels these bindings describe; the render-graph backend there resolves
+//! them to real bind-group resources, and dedicated on-device parity tests are
+//! available for hardware runs. This access table is the contract the wired
+//! dispatch pass fulfils.
 
 use crate::render_fabric::{ServiceId, ServiceSet};
 

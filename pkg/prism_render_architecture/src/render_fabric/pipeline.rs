@@ -141,12 +141,6 @@ impl PipelineFeatureSet {
     }
 }
 
-/// Compatibility spelling for callers that describe these bits as material
-/// feature flags. The render-fabric contract remains independent of the
-/// material crate and therefore does not depend on its record types.
-pub type MaterialFeatureFlags = PipelineFeatureSet;
-pub type MaterialFeatureSet = PipelineFeatureSet;
-
 impl BitOr for PipelineFeatureSet {
     type Output = Self;
 

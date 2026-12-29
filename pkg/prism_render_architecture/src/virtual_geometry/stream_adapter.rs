@@ -315,7 +315,7 @@ mod tests {
 
     use super::*;
     use crate::gpu_scene::SceneBounds;
-    use crate::virtual_geometry::cluster_payload::encode_cluster_payload;
+    use crate::virtual_geometry::cluster_payload::encode_cluster_payload_with_attributes;
     use crate::virtual_geometry::{
         ClusterNode, VirtualGeometryAssetHeader, VirtualGeometryClusterRecord, VirtualGeometryPage,
         VirtualGeometryPageRecord, VIRTUAL_GEOMETRY_ASSET_SCHEMA,
@@ -329,10 +329,12 @@ mod tests {
             half_extents: [1.0; 3],
             _padding: 0.0,
         };
-        let payload = encode_cluster_payload(
+        let payload = encode_cluster_payload_with_attributes(
             bounds,
             &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             &[0, 1, 2],
+            0,
+            &[],
         )
         .expect("valid fixture payload");
         let payload_size = payload.len() as u32;

@@ -1,4 +1,4 @@
-//! CPU build step turning extracted punctual lights into the clustered GPU
+//! CPU build step turning supplied punctual lights into the clustered GPU
 //! tables.
 //!
 //! This is the render-world adapter around the CPU golden
@@ -22,7 +22,7 @@ use prism_render_shading::{
 };
 
 use super::abi::GpuClusterGrid;
-use crate::lighting::abi::GpuPunctualLight;
+use crate::scene_lighting::GpuPunctualLight;
 
 /// Tunables for the per-view froxel grid and its light assignment.
 #[derive(Resource, Clone, Copy, Debug)]
@@ -65,7 +65,7 @@ impl ClusterConfig {
 /// `[offset, count]` table indexed by
 /// [`ClusterGrid::linear_index`](prism_render_shading::ClusterGrid::linear_index);
 /// `light_indices` is the flat index list the table slices into.  The index
-/// values address the punctual-light buffer in extraction order (points first,
+/// values address the punctual-light buffer in producer order (points first,
 /// then spots), so the resolve shader can reuse the existing punctual binding
 /// unchanged.
 #[derive(Clone, Debug, PartialEq)]
@@ -104,7 +104,7 @@ impl ClusterCpuData {
 
 /// Builds the clustered tables for one view.
 ///
-/// `punctuals` are the extracted point/spot lights in world space (extraction
+/// `punctuals` are renderer-supplied point/spot lights in world space (producer
 /// order); `view_from_world` maps world into the camera's view space (looking
 /// down `-z`); `projection` is the camera's clip-from-view matrix; `screen_size`
 /// is the render-target resolution in pixels; `near`/`far` bound the froxel

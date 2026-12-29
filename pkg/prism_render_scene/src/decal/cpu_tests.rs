@@ -158,3 +158,76 @@ fn decal_owner_removal_releases_identity_and_re_registration_starts_new_history_
         "removal/re-registration must not retain the retired history stream"
     );
 }
+
+#[test]
+fn decal_owner_fanout_resolves_each_object_from_its_own_receiver_cluster_and_material() {
+    let mut owner = DecalRenderWorldOwner::default();
+    let first = DomainFrameIdentity {
+        object: DomainObjectHandle::new(3, 1),
+        history_key: 30,
+        motion_source: MotionSource::Rigid,
+    };
+    let second = DomainFrameIdentity {
+        object: DomainObjectHandle::new(8, 2),
+        history_key: 80,
+        motion_source: MotionSource::Rigid,
+    };
+    owner
+        .register_with_data(
+            first,
+            DecalProjector::new(Mat4::IDENTITY, 0.2, 0.0, 0.5),
+            DecalMaterial {
+                albedo: [1.0, 0.0, 0.0, 1.0],
+                ..DecalMaterial::default()
+            },
+            DecalReceiver {
+                world_normal: [0.0, 0.0, -1.0, 0.0],
+                albedo: [0.1, 0.1, 0.1, 1.0],
+                ..DecalReceiver::default()
+            },
+        )
+        .unwrap();
+    owner
+        .register_with_data(
+            second,
+            DecalProjector::new(Mat4::from_translation(prism_math::Vec3::X), 0.2, 0.0, 0.5),
+            DecalMaterial {
+                albedo: [0.0, 1.0, 0.0, 1.0],
+                ..DecalMaterial::default()
+            },
+            DecalReceiver {
+                world_position: [1.0, 0.0, 0.0, 1.0],
+                world_normal: [0.0, 0.0, -1.0, 0.0],
+                albedo: [0.2, 0.2, 0.2, 1.0],
+                ..DecalReceiver::default()
+            },
+        )
+        .unwrap();
+
+    let resolved: Vec<_> = owner
+        .iter()
+        .map(|entry| {
+            let instance = DecalInstance::from_projector(
+                entry.projector().world_to_decal.to_cols_array(),
+                entry.projector().projection_dir.to_array(),
+                entry.projector().angle_fade_start,
+                entry.projector().angle_fade_end,
+                entry.projector().edge_fade,
+                0,
+            );
+            resolve_decal(&entry.receiver(), &instance, &entry.material())
+        })
+        .collect();
+
+    assert_eq!(
+        owner
+            .iter()
+            .map(|entry| entry.identity())
+            .collect::<Vec<_>>(),
+        [first, second]
+    );
+    assert_eq!(resolved.len(), 2);
+    assert!(resolved[0].albedo[0] > resolved[0].albedo[1]);
+    assert_eq!(resolved[1].scalar_coverage[2], 0.0);
+    assert_ne!(resolved[0], resolved[1]);
+}

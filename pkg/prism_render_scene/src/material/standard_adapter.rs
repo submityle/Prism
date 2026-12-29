@@ -23,27 +23,57 @@ use prism_render_material::{
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextureSemantic {
-    BaseColor,
-    Emissive,
-    MetallicRoughness,
-    Normal,
-    Occlusion,
-    ClearCoat,
-    ClearCoatRoughness,
-    ClearCoatNormal,
+    BaseColor = 0,
+    Emissive = 1,
+    MetallicRoughness = 2,
+    Normal = 3,
+    Occlusion = 4,
+    ClearCoat = 5,
+    ClearCoatRoughness = 6,
+    ClearCoatNormal = 7,
     /// Baked signed-distance-field face-shadow map (stylized NPR). Sampled by
     /// `shading_resolve.wesl::shade_toon` with a light-azimuth-driven U mirror
     /// (`SEMANTIC_FACE_SDF` in `material_sample.wesl`). Its `as u32`
     /// discriminant is the shared [`prism_render_material::FACE_SHADOW_SDF_SEMANTIC`].
-    FaceShadowSdf,
+    FaceShadowSdf = 8,
     /// Measured (tabulated) BRDF/BTF table (§17.6). Its discriminant is the
     /// shared [`prism_render_material::MEASURED_BRDF_SEMANTIC`]; the table's atlas layout is
     /// documented on that constant.
-    MeasuredBrdf,
+    MeasuredBrdf = 9,
     /// Region-illumination mask. Its discriminant is the shared
     /// [`prism_render_material::ILLUMINATION_MASK_SEMANTIC`]; the visibility raster consumes it
     /// to select Lit/Stylized per region without changing the material ABI.
-    IlluminationMask,
+    IlluminationMask = 10,
+    TransmissionWeight = 12,
+    TransmissionColor = 13,
+    TransmissionScatter = 14,
+    TransmissionScatterAnisotropy = 15,
+    TransmissionDispersionScale = 16,
+    TransmissionDispersionAbbeNumber = 17,
+    FuzzWeight = 18,
+    FuzzRoughness = 19,
+    FuzzColor = 20,
+    SubsurfaceWeight = 21,
+    SubsurfaceColor = 22,
+    SubsurfaceRadius = 23,
+    SubsurfaceRadiusScale = 24,
+    SubsurfaceScatterAnisotropy = 25,
+    ThinFilmWeight = 26,
+    ThinFilmThickness = 27,
+    ThinFilmIor = 28,
+    Thickness = 29,
+    BaseWeight = 30,
+    BaseDiffuseRoughness = 31,
+    SpecularWeight = 32,
+    SpecularColor = 33,
+    SpecularIor = 34,
+    Anisotropy = 35,
+    AnisotropyRotation = 36,
+    CoatIor = 37,
+    CoatColor = 38,
+    CoatRoughnessAnisotropy = 39,
+    CoatDarkening = 40,
+    EmissionLuminance = 41,
 }
 
 impl TextureSemantic {
@@ -60,6 +90,36 @@ impl TextureSemantic {
                 | Self::ClearCoat
                 | Self::ClearCoatRoughness
                 | Self::ClearCoatNormal
+                | Self::TransmissionWeight
+                | Self::TransmissionColor
+                | Self::TransmissionScatter
+                | Self::TransmissionScatterAnisotropy
+                | Self::TransmissionDispersionScale
+                | Self::TransmissionDispersionAbbeNumber
+                | Self::FuzzWeight
+                | Self::FuzzRoughness
+                | Self::FuzzColor
+                | Self::SubsurfaceWeight
+                | Self::SubsurfaceColor
+                | Self::SubsurfaceRadius
+                | Self::SubsurfaceRadiusScale
+                | Self::SubsurfaceScatterAnisotropy
+                | Self::ThinFilmWeight
+                | Self::ThinFilmThickness
+                | Self::ThinFilmIor
+                | Self::Thickness
+                | Self::BaseWeight
+                | Self::BaseDiffuseRoughness
+                | Self::SpecularWeight
+                | Self::SpecularColor
+                | Self::SpecularIor
+                | Self::Anisotropy
+                | Self::AnisotropyRotation
+                | Self::CoatIor
+                | Self::CoatColor
+                | Self::CoatRoughnessAnisotropy
+                | Self::CoatDarkening
+                | Self::EmissionLuminance
         )
     }
 
@@ -395,7 +455,37 @@ fn standard_material_texture(
         | TextureSemantic::ClearCoatNormal
         | TextureSemantic::FaceShadowSdf
         | TextureSemantic::MeasuredBrdf
-        | TextureSemantic::IlluminationMask => None,
+        | TextureSemantic::IlluminationMask
+        | TextureSemantic::TransmissionWeight
+        | TextureSemantic::TransmissionColor
+        | TextureSemantic::TransmissionScatter
+        | TextureSemantic::TransmissionScatterAnisotropy
+        | TextureSemantic::TransmissionDispersionScale
+        | TextureSemantic::TransmissionDispersionAbbeNumber
+        | TextureSemantic::FuzzWeight
+        | TextureSemantic::FuzzRoughness
+        | TextureSemantic::FuzzColor
+        | TextureSemantic::SubsurfaceWeight
+        | TextureSemantic::SubsurfaceColor
+        | TextureSemantic::SubsurfaceRadius
+        | TextureSemantic::SubsurfaceRadiusScale
+        | TextureSemantic::SubsurfaceScatterAnisotropy
+        | TextureSemantic::ThinFilmWeight
+        | TextureSemantic::ThinFilmThickness
+        | TextureSemantic::ThinFilmIor
+        | TextureSemantic::Thickness
+        | TextureSemantic::BaseWeight
+        | TextureSemantic::BaseDiffuseRoughness
+        | TextureSemantic::SpecularWeight
+        | TextureSemantic::SpecularColor
+        | TextureSemantic::SpecularIor
+        | TextureSemantic::Anisotropy
+        | TextureSemantic::AnisotropyRotation
+        | TextureSemantic::CoatIor
+        | TextureSemantic::CoatColor
+        | TextureSemantic::CoatRoughnessAnisotropy
+        | TextureSemantic::CoatDarkening
+        | TextureSemantic::EmissionLuminance => None,
     }
 }
 

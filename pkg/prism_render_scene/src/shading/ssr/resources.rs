@@ -153,6 +153,10 @@ impl ViewSsrTextures {
         &self.scene_depth.texture
     }
 
+    pub(crate) fn scene_depth_size(&self) -> bevy_math::UVec2 {
+        self.size
+    }
+
     /// Multi-mip sampling view spanning the whole Hi-Z pyramid, bound by the
     /// trace so `textureLoad(hzb, cell, level)` climbs every level.
     pub(crate) fn hzb_view(&self) -> &TextureView {

@@ -35,8 +35,8 @@
 //! exactly that.
 //!
 //! # Conventions
-//! * `no_std`: math via `bevy_math`; no `alloc` is needed here.  Transcendental
-//!   functions would go through [`bevy_math::ops`]; this module only needs
+//! * `no_std`: math via `prism_math`; no `alloc` is needed here.  Transcendental
+//!   functions would go through [`prism_math::ops`]; this module only needs
 //!   `sqrt`, taken via the inherent method.
 //! * A plane is stored as a unit normal `n` and a scalar offset `d` with the
 //!   implicit equation `n·p + d = 0`.  The **positive** half-space is `n·p + d >
@@ -44,12 +44,12 @@
 //! * [`Plane::new`] renormalises the normal (scaling `d` to match) so the stored
 //!   plane is always well-formed; a (near-)zero normal falls back to the plane
 //!   `y = 0` (`n = +Y`, `d = 0`) so results stay finite and never `NaN`.
-//! * `bevy_math` matrices are column-major; [`Plane::reflection_matrix`] returns
+//! * `prism_math` matrices are column-major; [`Plane::reflection_matrix`] returns
 //!   a [`Mat4`] whose `mul_vec4(vec4(p, 1))` equals [`Plane::reflect_point`].
 //! * Every function is deterministic and pure: no RNG, no I/O, no GPU, no global
 //!   state, and no `unsafe`.
 
-use bevy_math::{Mat4, Vec3, Vec4};
+use prism_math::{Mat4, Vec3, Vec4};
 
 /// Smallest squared normal length treated as a usable plane normal; anything at
 /// or below this collapses to the default `y = 0` fallback plane.

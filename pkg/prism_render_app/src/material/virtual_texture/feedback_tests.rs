@@ -669,7 +669,7 @@ fn generated_shader_constants_follow_canonical_material_schema() {
     assert_eq!(size_of::<GpuMaterialHeader>() % 4, 0);
     assert_eq!(size_of::<GpuMaterialTexture>(), 12 * size_of::<u32>());
     assert_eq!(PARAM_BYTES, 12 * size_of::<u32>() as u64);
-    assert_eq!(source.matches("var<storage,").count(), 4);
+    assert_eq!(source.matches("var<storage,").count(), 5);
     assert_eq!(
         shader_word_constant("OPTICAL_TEXTURE_COUNT_WORD"),
         DIRECTIONAL_PARAMETER_TEXTURE_COUNT_WORD

@@ -14,8 +14,8 @@
 //! absorbs the last-ULP difference versus glam's `normalize_or_zero`.
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::Vec3;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_math::Vec3;
 use prism_render_shading::gi::spec_gi::ggx_lobe as golden;
 
 fn load_source(

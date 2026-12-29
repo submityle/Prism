@@ -89,13 +89,13 @@ impl GpuWorldRestirReservoir {
     /// `wgpu` zero-initialises a freshly created storage buffer, so the resident
     /// tables already start as all-`EMPTY` slots without the host ever writing
     /// one; this named constant documents that frozen zero-slot ABI and anchors
-    /// the layout tests. The seed pass (a follow-up slice) is the first host
-    /// path to construct it explicitly, so off-test it is intentionally unused.
+    /// the layout tests. Production buffers are zero-initialized by the device;
+    /// the explicit value is retained for CPU-side ABI fixtures.
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "frozen GPU zero-slot ABI; wgpu zero-init yields it on the device and the                       seed pass constructs it in a follow-up slice, so no host path reads it yet"
+            reason = "frozen GPU zero-slot ABI fixture; production device buffers use zero initialization"
         )
     )]
     pub(crate) const EMPTY: Self = Self {
@@ -200,7 +200,7 @@ pub(crate) const WORLD_RESTIR_SEED_WORKGROUP_SIZE: u32 = 64;
     not(test),
     expect(
         dead_code,
-        reason = "seed light-buffer stride; consumed once the seed bind group binds the light                   list in a follow-up slice, so no host path reads it yet"
+        reason = "seed light-buffer stride asserted by production layout and shader contract tests"
     )
 )]
 pub(crate) const WORLD_RESTIR_LIGHT_STRIDE: u64 = 32;

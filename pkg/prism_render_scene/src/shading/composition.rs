@@ -18,7 +18,7 @@ use bevy_math::UVec2;
 use bevy_render::{
     render_resource::{
         BindGroup, BindGroupEntries, BindGroupLayout, Buffer, BufferDescriptor, BufferId,
-        BufferInitDescriptor, BufferUsages, CommandEncoder, ComputePassDescriptor, ComputePipeline,
+        BufferInitDescriptor, BufferUsages, CommandBuffer, CommandEncoder, ComputePipeline,
         ComputePipelineId, PipelineCompilationOptions, RawComputePipelineDescriptor,
         ShaderModuleDescriptor, ShaderSource, Texture, TextureDimension, TextureFormat, TextureId,
         TextureUsages,
@@ -26,8 +26,32 @@ use bevy_render::{
     renderer::{RenderContext, RenderDevice, ViewQuery},
 };
 use bytemuck::cast_slice;
+use prism_render_architecture::{
+    backend::capability::CapabilitySet,
+    render_fabric::{
+        AccessKind, DeviceFabric, FeatureCatalog, FeatureDefinition, FeatureId, FeatureVariant,
+        FrozenRoots, PassTemplate, QueueClass, RenderQualityTier, ResourceInput, ResourceKey,
+        ResourceLayout, ResourceScope, ResourceTemplate, ResourceUse,
+    },
+    water::fabric::{
+        response_composition_templates, ResponseCompositionPlane, RESPONSE_AUXILIARY_RESOURCE,
+        RESPONSE_CONTROLS_RESOURCE, RESPONSE_LEFT_RESOURCE, RESPONSE_RIGHT_RESOURCE,
+        WATER_COMPOSITION_PASS, WATER_COVERAGE_RESOURCE,
+    },
+};
+use prism_render_driver::{Extent3d, TextureState};
+use prism_render_graph::frame_graph::ResourceLifetime;
 use thiserror::Error;
 use wgpu_types::Limits;
+
+use crate::{
+    fabric_frame::RenderFabricFrame,
+    fabric_runtime::{
+        self, SceneFabricCoordinatorInput, SceneFabricDispatch, SceneFabricPass,
+        SceneFabricRequest, SceneFabricResource,
+    },
+    gpu::{fabric::SceneFabric, rhi::SceneRhi},
+};
 
 use super::{
     resources::{ViewVisibilityBuffer, SCENE_COLOR_FORMAT, VISIBILITY_ID_FORMAT},
@@ -41,6 +65,172 @@ use super::{
 pub(crate) const COMPOSITION_PASS_NAME: &str = "response_composition";
 const HDR_WORKGROUP_SIZE: u32 = 8;
 const HDR_BRIDGE_SHADER: &str = include_str!("../shaders/response_to_hdr.wgsl");
+
+pub(crate) const COMPOSITION_FEATURE_ID: FeatureId = FeatureId(0x1103);
+const COMPOSITION_VARIANT_ID: prism_render_architecture::render_fabric::VariantId =
+    prism_render_architecture::render_fabric::VariantId(0x5008);
+pub(crate) const COMPOSITION_HDR_RESOURCE: ResourceKey = ResourceKey::engine(0x7205);
+const COMPOSITION_IDS_RESOURCE: ResourceKey = ResourceKey::engine(0x7206);
+const COMPOSITION_METADATA_RESOURCE: ResourceKey = ResourceKey::engine(0x7207);
+
+const COMPOSITION_RESOURCES: &[ResourceKey] = &[
+    RESPONSE_LEFT_RESOURCE,
+    RESPONSE_RIGHT_RESOURCE,
+    RESPONSE_CONTROLS_RESOURCE,
+    RESPONSE_AUXILIARY_RESOURCE,
+    WATER_COVERAGE_RESOURCE,
+    COMPOSITION_HDR_RESOURCE,
+    COMPOSITION_IDS_RESOURCE,
+    COMPOSITION_METADATA_RESOURCE,
+];
+
+const COMPOSITION_ACCESSES: &[ResourceUse] = &[
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: RESPONSE_LEFT_RESOURCE,
+        access: AccessKind::StorageWrite,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: RESPONSE_RIGHT_RESOURCE,
+        access: AccessKind::StorageRead,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: RESPONSE_CONTROLS_RESOURCE,
+        access: AccessKind::StorageRead,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: RESPONSE_AUXILIARY_RESOURCE,
+        access: AccessKind::StorageWrite,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: WATER_COVERAGE_RESOURCE,
+        access: AccessKind::StorageRead,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: COMPOSITION_HDR_RESOURCE,
+        access: AccessKind::StorageWrite,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: COMPOSITION_IDS_RESOURCE,
+        access: AccessKind::SampledRead,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+    ResourceUse {
+        input: ResourceInput::Initial,
+        key: COMPOSITION_METADATA_RESOURCE,
+        access: AccessKind::SampledRead,
+        scope: ResourceScope::Whole,
+        frame_lag: None,
+    },
+];
+
+const COMPOSITION_PASSES: &[PassTemplate] = &[PassTemplate {
+    depends_on: &[],
+    id: WATER_COMPOSITION_PASS,
+    accesses: COMPOSITION_ACCESSES,
+    queue: QueueClass::Compute,
+}];
+
+const COMPOSITION_VARIANTS: &[FeatureVariant] = &[FeatureVariant {
+    id: COMPOSITION_VARIANT_ID,
+    rank: 0,
+    min_quality: RenderQualityTier::Low,
+    required_caps: CapabilitySet::EMPTY,
+    requires_services_extra: prism_render_architecture::render_fabric::ServiceSet::EMPTY,
+    passes: COMPOSITION_PASSES,
+    shader_permutation: None,
+}];
+
+// Composition is Surface infrastructure, not a material response arm admitted
+// by the Lit/NPR/Custom resolve executor.
+const COMPOSITION_FEATURES: &[FeatureDefinition] = &[FeatureDefinition::subsystem(
+    COMPOSITION_FEATURE_ID,
+    prism_render_architecture::render_fabric::RenderDomain::Surface,
+    prism_render_architecture::render_fabric::ServiceSet::EMPTY,
+    COMPOSITION_VARIANTS,
+)];
+
+/// Hardware acceptance owner of the same full scene selection as production.
+/// This is not installed as an ECS resource; production uses `SceneFabric`.
+pub struct CompositionFabric {
+    device: SceneFabric,
+}
+
+impl CompositionFabric {
+    /// Creates the full scene selection for the standalone acceptance harness.
+    pub fn new() -> Self {
+        Self {
+            device: scene_fabric(CapabilitySet::WEBGPU_BASELINE),
+        }
+    }
+}
+
+/// Extend declarations once at device startup, before any consumer observes
+/// the frozen selection. Neither visibility nor view allocation changes roots.
+pub(crate) fn scene_fabric(caps: CapabilitySet) -> SceneFabric {
+    use prism_render_architecture::render_fabric::{builtin_catalog, builtin_roots};
+    use std::sync::OnceLock;
+    type Declarations = (
+        Vec<FeatureDefinition>,
+        Vec<ResourceKey>,
+        Vec<FeatureId>,
+        Vec<FeatureId>,
+    );
+    static DECLARATIONS: OnceLock<Declarations> = OnceLock::new();
+    let builtin = builtin_catalog().expect("scene declarations");
+    let roots = builtin_roots(&builtin).expect("scene roots");
+    let (features, resources, subsystems, responses) = DECLARATIONS.get_or_init(|| {
+        let mut features: Vec<_> = builtin.features().copied().collect();
+        features.extend_from_slice(COMPOSITION_FEATURES);
+        features.extend_from_slice(super::taa::fabric::TAA_FEATURES);
+        let mut resources: Vec<_> = builtin.resources().collect();
+        resources.extend_from_slice(COMPOSITION_RESOURCES);
+        resources.extend_from_slice(super::taa::fabric::TAA_RESOURCES);
+        resources.sort_unstable();
+        resources.dedup();
+        let mut subsystems = roots.subsystems().to_vec();
+        subsystems.push(COMPOSITION_FEATURE_ID);
+        subsystems.push(super::taa::fabric::TAA_FEATURE_ID);
+        (features, resources, subsystems, roots.responses().to_vec())
+    });
+    let catalog = FeatureCatalog::new_with_object_accesses(
+        features,
+        resources,
+        crate::decal::fabric::DECAL_OBJECT_ACCESSES,
+    )
+    .expect("shared scene catalog");
+    let roots = FrozenRoots::from_build_profile(&catalog, subsystems, responses)
+        .expect("shared scene roots");
+    SceneFabric(
+        DeviceFabric::new(catalog, roots, caps, RenderQualityTier::High)
+            .expect("device cannot satisfy scene features"),
+    )
+}
+
+pub(crate) fn default_composition_templates() -> [ResourceTemplate; 8] {
+    let layout = ResponseCompositionLayout::new(UVec2::ONE, 0, &Limits::default())
+        .expect("minimum composition layout");
+    composition_templates(layout, layout.size)
+}
 
 /// Typed mappings shared by the graph declaration and GPU allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,12 +260,21 @@ impl CompositionPlane {
 
     /// Stable resource name in the authoritative graph.
     pub const fn graph_name(self) -> &'static str {
+        self.fabric_plane().graph_name()
+    }
+
+    /// Stable Render Fabric key owned by this concrete plane.
+    pub const fn resource_key(self) -> ResourceKey {
+        self.fabric_plane().key()
+    }
+
+    const fn fabric_plane(self) -> ResponseCompositionPlane {
         match self {
-            Self::Left => "response_left",
-            Self::Right => "response_right",
-            Self::Controls => "response_controls",
-            Self::Auxiliary => "response_auxiliary",
-            Self::WaterCoverage => "water_coverage",
+            Self::Left => ResponseCompositionPlane::Left,
+            Self::Right => ResponseCompositionPlane::Right,
+            Self::Controls => ResponseCompositionPlane::Controls,
+            Self::Auxiliary => ResponseCompositionPlane::Auxiliary,
+            Self::WaterCoverage => ResponseCompositionPlane::WaterCoverage,
         }
     }
 
@@ -88,6 +287,28 @@ impl CompositionPlane {
             Self::WaterCoverage => size_of::<GpuWaterCoverage>() as u64,
         }
     }
+
+    /// Builds the exact imported template for this view-owned buffer.
+    pub const fn template(self, bytes: u64) -> ResourceTemplate {
+        self.fabric_plane().template(bytes)
+    }
+}
+
+/// A semantic plane key paired with the exact Bevy buffer allocated for it.
+///
+/// This is the ownership seam consumed by a Fabric importer. It deliberately
+/// carries Bevy's real `BufferId`; no synthetic driver ID or observation-only
+/// placeholder can satisfy the binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResponseCompositionBufferBinding {
+    /// Typed response plane.
+    pub plane: CompositionPlane,
+    /// Stable Render Fabric identity.
+    pub key: ResourceKey,
+    /// Exact Bevy buffer identity owned by the view allocation.
+    pub buffer: BufferId,
+    /// Exact imported template for this allocation.
+    pub template: ResourceTemplate,
 }
 
 /// Admission or target validation failure, always detected before recording work.
@@ -146,7 +367,7 @@ pub enum CompositionResourceError {
     PipelineMismatch,
 }
 
-/// Checked capacity mapping for the three pixel planes and optional auxiliary jobs.
+/// Checked capacity mapping for five real storage planes and auxiliary work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponseCompositionLayout {
     size: UVec2,
@@ -235,7 +456,8 @@ impl ResponseCompositionLayout {
         self.pixels
     }
 
-    /// Number of independently typed auxiliary jobs; zero means no auxiliary allocation.
+    /// Number of independently typed auxiliary jobs; zero means no dispatch,
+    /// while the plane still owns a one-element real buffer.
     pub const fn auxiliary_jobs(self) -> u32 {
         self.auxiliary_jobs
     }
@@ -243,7 +465,13 @@ impl ResponseCompositionLayout {
     /// Exact allocation/binding length for a typed plane, computed without narrowing.
     pub const fn bytes(self, plane: CompositionPlane) -> u64 {
         let count = match plane {
-            CompositionPlane::Auxiliary => self.auxiliary_jobs,
+            CompositionPlane::Auxiliary => {
+                if self.auxiliary_jobs == 0 {
+                    1
+                } else {
+                    self.auxiliary_jobs
+                }
+            }
             _ => self.pixels,
         };
         count as u64 * plane.stride()
@@ -294,9 +522,36 @@ impl ResidentCompositionPipelines {
 struct Publication(Option<u32>);
 
 impl Publication {
+    fn is_current(&self, frame: u32) -> bool {
+        self.0 == Some(frame)
+    }
+
     fn take(&mut self, frame: u32) -> bool {
         self.0.take() == Some(frame)
     }
+}
+
+#[derive(Debug, Error)]
+/// Errors produced while compiling or recording the response composition graph.
+pub enum CompositionFabricError {
+    /// A resident resource failed composition validation.
+    #[error(transparent)]
+    Resource(#[from] CompositionResourceError),
+    /// Fabric rejected the frame graph or its imported bindings.
+    #[error("composition Fabric compile failed: {0}")]
+    Compile(#[from] prism_render_architecture::render_fabric::FabricCompileError),
+    /// Fabric could not prepare the graph against the live imports.
+    #[error("composition Fabric runtime preparation failed: {0}")]
+    Runtime(#[from] prism_render_architecture::render_fabric::FabricRuntimeError),
+    /// Shared scene recorder rejected the live resources or dispatches.
+    #[error(transparent)]
+    Scene(#[from] fabric_runtime::SceneFabricRuntimeError),
+    /// The aggregate rejected a frame, pass, resource, or extent collision.
+    #[error(transparent)]
+    Input(#[from] fabric_runtime::SceneFabricCoordinatorInputError),
+    /// The aggregate already contains an incompatible producer template.
+    #[error("composition producer template {0:?} conflicts with the aggregate")]
+    TemplateConflict(ResourceKey),
 }
 
 /// Resident GPU resources attached to a render-view entity by a real split producer.
@@ -311,10 +566,10 @@ pub struct ViewResponseComposition {
     left: Buffer,
     right: Buffer,
     controls: Buffer,
-    auxiliary: Option<Buffer>,
+    auxiliary: Buffer,
     water_coverage: Buffer,
     radiance_group: BindGroup,
-    auxiliary_group: Option<BindGroup>,
+    auxiliary_group: BindGroup,
     publication: Publication,
     last_error: Option<CompositionResourceError>,
 }
@@ -352,7 +607,7 @@ impl ViewResponseComposition {
             contents: cast_slice(&vec![neutral_control; layout.pixel_count() as usize]),
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
         });
-        let auxiliary = (auxiliary_jobs != 0).then(|| allocate(CompositionPlane::Auxiliary));
+        let auxiliary = allocate(CompositionPlane::Auxiliary);
         let water_coverage = device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some(CompositionPlane::WaterCoverage.graph_name()),
             contents: cast_slice(&vec![
@@ -373,13 +628,11 @@ impl ViewResponseComposition {
         );
         // Auto layouts are entry-point specific. Auxiliary uses binding 4 in
         // its own entry point; it is not part of the radiance bind group.
-        let auxiliary_group = auxiliary.as_ref().map(|buffer| {
-            device.create_bind_group(
-                "prism response composition auxiliary",
-                &BindGroupLayout::from(pipelines.kernels.auxiliary.get_bind_group_layout(0)),
-                &BindGroupEntries::with_indices(((4, buffer.as_entire_binding()),)),
-            )
-        });
+        let auxiliary_group = device.create_bind_group(
+            "prism response composition auxiliary",
+            &BindGroupLayout::from(pipelines.kernels.auxiliary.get_bind_group_layout(0)),
+            &BindGroupEntries::with_indices(((4, auxiliary.as_entire_binding()),)),
+        );
         Ok(Self {
             layout,
             pipelines: pipelines.identities(),
@@ -435,15 +688,43 @@ impl ViewResponseComposition {
         encoder.clear_buffer(&self.water_coverage, 0, None);
     }
 
-    /// Typed storage buffers filled by GPU producers. Auxiliary is absent when empty.
+    /// Typed storage buffers filled by GPU producers. Every plane has a real
+    /// Bevy allocation, including the one-element auxiliary buffer for zero
+    /// jobs.
     pub fn plane(&self, plane: CompositionPlane) -> Option<&Buffer> {
         match plane {
             CompositionPlane::Left => Some(&self.left),
             CompositionPlane::Right => Some(&self.right),
             CompositionPlane::Controls => Some(&self.controls),
-            CompositionPlane::Auxiliary => self.auxiliary.as_ref(),
+            CompositionPlane::Auxiliary => Some(&self.auxiliary),
             CompositionPlane::WaterCoverage => Some(&self.water_coverage),
         }
+    }
+
+    /// Returns all five semantic planes paired with their concrete Bevy
+    /// buffers and allocation-sized imported templates.
+    pub fn resource_bindings(&self) -> [ResponseCompositionBufferBinding; 5] {
+        CompositionPlane::ALL.map(|plane| ResponseCompositionBufferBinding {
+            plane,
+            key: plane.resource_key(),
+            buffer: self
+                .plane(plane)
+                .expect("every resident composition plane has a buffer")
+                .id(),
+            template: plane.template(self.layout.bytes(plane)),
+        })
+    }
+
+    /// Returns the five imported templates in the same order as
+    /// [`CompositionPlane::ALL`].
+    pub fn resource_templates(&self) -> [ResourceTemplate; 5] {
+        response_composition_templates(
+            self.layout.bytes(CompositionPlane::Left),
+            self.layout.bytes(CompositionPlane::Right),
+            self.layout.bytes(CompositionPlane::Controls),
+            self.layout.bytes(CompositionPlane::Auxiliary),
+            self.layout.bytes(CompositionPlane::WaterCoverage),
+        )
     }
 
     /// Publishes GPU work recorded before the composition system for this frame.
@@ -458,82 +739,15 @@ impl ViewResponseComposition {
         self.last_error = None;
     }
 
+    /// Consumes a publication after the shared coordinator has recorded the
+    /// real composition pass into its aggregate command buffer.
+    pub(crate) fn consume_publication(&mut self, frame_index: u32) -> bool {
+        self.publication.take(frame_index)
+    }
+
     /// Most recent resident target/recording validation error, exposed to producers.
     pub fn last_error(&self) -> Option<&CompositionResourceError> {
         self.last_error.as_ref()
-    }
-
-    /// Records the authoritative radiance and auxiliary kernels, then exports HDR.
-    ///
-    /// Returns `false` without recording when no fresh current-frame input exists.
-    /// No allocation, bind-group creation, submission, mapping or CPU shading is
-    /// performed here. Targets must have been prepared for this exact allocation.
-    pub fn record(
-        &mut self,
-        pipelines: &ResidentCompositionPipelines,
-        encoder: &mut CommandEncoder,
-        target: &ResponseCompositionTarget,
-        frame_index: u32,
-    ) -> Result<bool, CompositionResourceError> {
-        if self.pipelines != pipelines.identities() {
-            return Err(CompositionResourceError::PipelineMismatch);
-        }
-        if target.left != self.left.id()
-            || target.water_coverage != self.water_coverage.id()
-            || target.size != self.layout.size
-        {
-            return Err(CompositionResourceError::TargetMismatch);
-        }
-        if !self.publication.take(frame_index) {
-            return Ok(false);
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("prism response composition radiance"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipelines.kernels.radiance);
-            pass.set_bind_group(0, &self.radiance_group, &[]);
-            pass.dispatch_workgroups(
-                self.layout
-                    .pixels
-                    .div_ceil(RESPONSE_COMPOSITION_WORKGROUP_SIZE),
-                1,
-                1,
-            );
-        }
-        if let Some(group) = &self.auxiliary_group {
-            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("prism response composition auxiliary"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipelines.kernels.auxiliary);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(
-                self.layout
-                    .auxiliary_jobs
-                    .div_ceil(RESPONSE_COMPOSITION_WORKGROUP_SIZE),
-                1,
-                1,
-            );
-        }
-        {
-            // Separate compute passes make the in-place response writes visible
-            // to the HDR bridge, without another response/lerp implementation.
-            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("prism response HDR export"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipelines.to_hdr);
-            pass.set_bind_group(0, &target.group, &[]);
-            pass.dispatch_workgroups(
-                self.layout.size.x.div_ceil(HDR_WORKGROUP_SIZE),
-                self.layout.size.y.div_ceil(HDR_WORKGROUP_SIZE),
-                1,
-            );
-        }
-        self.last_error = None;
-        Ok(true)
     }
 }
 
@@ -541,6 +755,12 @@ impl ViewResponseComposition {
 #[derive(Component)]
 pub struct ResponseCompositionTarget {
     group: BindGroup,
+    hdr_texture: Texture,
+    hdr_view: bevy_render::render_resource::TextureView,
+    ids_texture: Texture,
+    ids_view: bevy_render::render_resource::TextureView,
+    metadata_texture: Texture,
+    metadata_view: bevy_render::render_resource::TextureView,
     left: BufferId,
     water_coverage: BufferId,
     hdr: TextureId,
@@ -600,6 +820,12 @@ impl ResponseCompositionTarget {
         );
         Ok(Self {
             group,
+            hdr_texture: hdr.clone(),
+            hdr_view,
+            ids_texture: ids.clone(),
+            ids_view,
+            metadata_texture: metadata.clone(),
+            metadata_view,
             left: responses.left.id(),
             water_coverage: responses.water_coverage.id(),
             hdr: hdr.id(),
@@ -623,6 +849,345 @@ impl ResponseCompositionTarget {
             && self.size == size
             && self.size == responses.layout.size
     }
+}
+
+/// Appends the real response-composition producer and HDR export to the
+/// shared coordinator input. The publication token is only consumed by the
+/// caller after the coordinator has successfully recorded the aggregate.
+pub(crate) fn append_composition_fabric_parts<'a, 'lease>(
+    responses: &'a ViewResponseComposition,
+    pipelines: &'a ResidentCompositionPipelines,
+    target: &'a ResponseCompositionTarget,
+    fabric_frame: &'a RenderFabricFrame,
+    input: &mut SceneFabricCoordinatorInput<'a, 'lease>,
+    producer_templates: &mut Vec<ResourceTemplate>,
+    frame_index: u32,
+) -> Result<bool, CompositionFabricError> {
+    if responses.pipelines != pipelines.identities() {
+        return Err(CompositionResourceError::PipelineMismatch.into());
+    }
+    if target.left != responses.left.id()
+        || target.water_coverage != responses.water_coverage.id()
+        || target.size != responses.layout.size
+    {
+        return Err(CompositionResourceError::TargetMismatch.into());
+    }
+    if !responses.publication.is_current(frame_index) {
+        return Ok(false);
+    }
+
+    let templates = composition_templates(responses.layout, target.size);
+    let mut resources = Vec::with_capacity(COMPOSITION_RESOURCES.len());
+    for plane in CompositionPlane::ALL {
+        resources.push(SceneFabricResource::Buffer {
+            key: plane.resource_key(),
+            frame: fabric_frame.frame(),
+            version: 0,
+            buffer: responses.plane(plane).expect("resident composition plane"),
+            offset: 0,
+        });
+    }
+    for (key, texture, view) in [
+        (COMPOSITION_HDR_RESOURCE, &target.hdr_texture, &target.hdr_view),
+        (COMPOSITION_IDS_RESOURCE, &target.ids_texture, &target.ids_view),
+        (
+            COMPOSITION_METADATA_RESOURCE,
+            &target.metadata_texture,
+            &target.metadata_view,
+        ),
+    ] {
+        resources.push(SceneFabricResource::Texture {
+            key,
+            frame: fabric_frame.frame(),
+            version: 0,
+            texture,
+            default_view: view,
+            entry_state: TextureState::initial(),
+            exit_state: TextureState::initial(),
+            mip_levels: 1,
+            array_layers: 1,
+        });
+    }
+    let mut dispatches = vec![SceneFabricDispatch {
+        push_constants: None,
+        pipeline: &pipelines.kernels.radiance,
+        bind_group: &responses.radiance_group,
+        bind_group_index: 0,
+        workgroups: [
+            responses.layout.pixels.div_ceil(RESPONSE_COMPOSITION_WORKGROUP_SIZE),
+            1,
+            1,
+        ],
+    }];
+    let auxiliary_groups = responses
+        .layout
+        .auxiliary_jobs
+        .div_ceil(RESPONSE_COMPOSITION_WORKGROUP_SIZE);
+    if auxiliary_groups != 0 {
+        dispatches.push(SceneFabricDispatch {
+            push_constants: None,
+            pipeline: &pipelines.kernels.auxiliary,
+            bind_group: &responses.auxiliary_group,
+            bind_group_index: 0,
+            workgroups: [auxiliary_groups, 1, 1],
+        });
+    }
+    dispatches.push(SceneFabricDispatch {
+        push_constants: None,
+        pipeline: &pipelines.to_hdr,
+        bind_group: &target.group,
+        bind_group_index: 0,
+        workgroups: [
+            target.size.x.div_ceil(HDR_WORKGROUP_SIZE),
+            target.size.y.div_ceil(HDR_WORKGROUP_SIZE),
+            1,
+        ],
+    });
+    for template in templates {
+        if let Some(existing) = producer_templates.iter().find(|item| item.key == template.key) {
+            if *existing != template {
+                return Err(CompositionFabricError::TemplateConflict(template.key));
+            }
+        } else {
+            producer_templates.push(template);
+        }
+    }
+    input.append_parts(
+        fabric_frame.frame(),
+        Extent3d::new_2d(target.size.x, target.size.y),
+        fabric_frame.items(),
+        &[WATER_COMPOSITION_PASS],
+        &[],
+        resources,
+        vec![SceneFabricPass::Compute {
+            pass: WATER_COMPOSITION_PASS,
+            dispatches,
+        }],
+    )?;
+    Ok(true)
+}
+
+fn composition_templates(layout: ResponseCompositionLayout, size: UVec2) -> [ResourceTemplate; 8] {
+    let buffer = |key, bytes| ResourceTemplate {
+        key,
+        lifetime: ResourceLifetime::Imported,
+        layout: ResourceLayout::Buffer {
+            bytes,
+            usage: prism_render_architecture::render_fabric::BufferUsages::STORAGE,
+        },
+        alignment: 16,
+    };
+    let texture = |key, format, usage| ResourceTemplate {
+        key,
+        lifetime: ResourceLifetime::Imported,
+        layout: ResourceLayout::Texture {
+            extent: [size.x, size.y, 1],
+            dimension: prism_render_architecture::render_fabric::TextureDimension::D2,
+            format,
+            mip_levels: 1,
+            samples: 1,
+            usage,
+        },
+        alignment: 16,
+    };
+    [
+        buffer(RESPONSE_LEFT_RESOURCE, layout.bytes(CompositionPlane::Left)),
+        buffer(
+            RESPONSE_RIGHT_RESOURCE,
+            layout.bytes(CompositionPlane::Right),
+        ),
+        buffer(
+            RESPONSE_CONTROLS_RESOURCE,
+            layout.bytes(CompositionPlane::Controls),
+        ),
+        buffer(
+            RESPONSE_AUXILIARY_RESOURCE,
+            layout.bytes(CompositionPlane::Auxiliary),
+        ),
+        buffer(
+            WATER_COVERAGE_RESOURCE,
+            layout.bytes(CompositionPlane::WaterCoverage),
+        ),
+        texture(
+            COMPOSITION_HDR_RESOURCE,
+            prism_render_architecture::render_fabric::TextureFormat::Rgba16Float,
+            prism_render_architecture::render_fabric::TextureUsages::STORAGE_BINDING
+                | prism_render_architecture::render_fabric::TextureUsages::TEXTURE_BINDING,
+        ),
+        texture(
+            COMPOSITION_IDS_RESOURCE,
+            prism_render_architecture::render_fabric::TextureFormat::Rgba32Uint,
+            prism_render_architecture::render_fabric::TextureUsages::TEXTURE_BINDING,
+        ),
+        texture(
+            COMPOSITION_METADATA_RESOURCE,
+            prism_render_architecture::render_fabric::TextureFormat::Rgba32Uint,
+            prism_render_architecture::render_fabric::TextureUsages::TEXTURE_BINDING,
+        ),
+    ]
+}
+
+fn record_composition_fabric_commands(
+    responses: &mut ViewResponseComposition,
+    pipelines: &ResidentCompositionPipelines,
+    target: &ResponseCompositionTarget,
+    fabric: &SceneFabric,
+    frame: &RenderFabricFrame,
+    rhi: &SceneRhi,
+    frame_index: u32,
+) -> Result<Option<CommandBuffer>, CompositionFabricError> {
+    if responses.pipelines != pipelines.identities() {
+        return Err(CompositionResourceError::PipelineMismatch.into());
+    }
+    if target.left != responses.left.id()
+        || target.water_coverage != responses.water_coverage.id()
+        || target.size != responses.layout.size
+    {
+        return Err(CompositionResourceError::TargetMismatch.into());
+    }
+    if !responses.publication.is_current(frame_index) {
+        return Ok(None);
+    }
+
+    // Publication belongs to the shading producer's clock. Physical bindings
+    // and items belong to the shared Fabric frame, whose clock is independent.
+    let templates = composition_templates(responses.layout, target.size);
+    let mut resources = Vec::with_capacity(COMPOSITION_RESOURCES.len());
+    for plane in CompositionPlane::ALL {
+        resources.push(SceneFabricResource::Buffer {
+            key: plane.resource_key(),
+            frame: frame.frame(),
+            version: 0,
+            buffer: responses.plane(plane).expect("resident composition plane"),
+            offset: 0,
+        });
+    }
+    let hdr_view = target.hdr_texture.create_view(&Default::default());
+    let ids_view = target.ids_texture.create_view(&Default::default());
+    let metadata_view = target.metadata_texture.create_view(&Default::default());
+    for (key, texture, view) in [
+        (COMPOSITION_HDR_RESOURCE, &target.hdr_texture, &hdr_view),
+        (COMPOSITION_IDS_RESOURCE, &target.ids_texture, &ids_view),
+        (
+            COMPOSITION_METADATA_RESOURCE,
+            &target.metadata_texture,
+            &metadata_view,
+        ),
+    ] {
+        resources.push(SceneFabricResource::Texture {
+            key,
+            frame: frame.frame(),
+            version: 0,
+            texture,
+            default_view: view,
+            entry_state: TextureState::initial(),
+            exit_state: TextureState::initial(),
+            mip_levels: 1,
+            array_layers: 1,
+        });
+    }
+    let mut dispatches = vec![SceneFabricDispatch {
+        push_constants: None,
+        pipeline: &pipelines.kernels.radiance,
+        bind_group: &responses.radiance_group,
+        bind_group_index: 0,
+        workgroups: [
+            responses
+                .layout
+                .pixels
+                .div_ceil(RESPONSE_COMPOSITION_WORKGROUP_SIZE),
+            1,
+            1,
+        ],
+    }];
+    let auxiliary_groups = responses
+        .layout
+        .auxiliary_jobs
+        .div_ceil(RESPONSE_COMPOSITION_WORKGROUP_SIZE);
+    if auxiliary_groups != 0 {
+        dispatches.push(SceneFabricDispatch {
+            push_constants: None,
+            pipeline: &pipelines.kernels.auxiliary,
+            bind_group: &responses.auxiliary_group,
+            bind_group_index: 0,
+            workgroups: [auxiliary_groups, 1, 1],
+        });
+    }
+    dispatches.push(SceneFabricDispatch {
+        push_constants: None,
+        pipeline: &pipelines.to_hdr,
+        bind_group: &target.group,
+        bind_group_index: 0,
+        workgroups: [
+            target.size.x.div_ceil(HDR_WORKGROUP_SIZE),
+            target.size.y.div_ceil(HDR_WORKGROUP_SIZE),
+            1,
+        ],
+    });
+    let runtime = fabric_runtime::prepare_with_templates(
+        fabric,
+        rhi,
+        SceneFabricRequest {
+            frame: frame.frame(),
+            extent: Extent3d::new_2d(target.size.x, target.size.y),
+            items: frame.items(),
+            active_passes: &[WATER_COMPOSITION_PASS],
+            fulfilled_dependencies: &[],
+            resources,
+            recorders: vec![SceneFabricPass::Compute {
+                pass: WATER_COMPOSITION_PASS,
+                dispatches,
+            }],
+        },
+        &templates,
+    )?;
+    let (native, recorded) = runtime.encode(rhi);
+    // This slice imports every allocation. No graph-created history/transient
+    // allocation can be abandoned when the host takes the native command buffer.
+    assert!(
+        recorded.allocations().is_empty(),
+        "composition must remain imported-only"
+    );
+    let _ = responses.publication.take(frame_index);
+    responses.last_error = None;
+    Ok(Some(native))
+}
+
+/// Records one published response through the production Fabric compile,
+/// runtime preparation, SceneRhi imports, and command encoding path.
+///
+/// This is exposed for the hardware acceptance harness so it can submit the
+/// exact native command buffer and read back the imported HDR target. Runtime
+/// composition continues to call the same recorder and hands the buffer to
+/// Bevy's `RenderContext` for host submission.
+#[doc(hidden)]
+pub fn record_composition_fabric_for_gpu_acceptance(
+    responses: &mut ViewResponseComposition,
+    pipelines: &ResidentCompositionPipelines,
+    target: &ResponseCompositionTarget,
+    fabric: &CompositionFabric,
+    adapter: &bevy_render::renderer::RenderAdapter,
+    device: &RenderDevice,
+    queue: &bevy_render::renderer::RenderQueue,
+    frame_index: u32,
+) -> Result<Option<CommandBuffer>, CompositionFabricError> {
+    let rhi = SceneRhi::from_bevy(adapter, device, queue);
+    let frame = RenderFabricFrame::from_instances(
+        u64::from(frame_index),
+        [],
+        &crate::scene::RenderGpuScene::new(1),
+        &crate::geometry::RenderGeometryRegistry::default(),
+    )
+    .expect("standalone acceptance frame");
+    record_composition_fabric_commands(
+        responses,
+        pipelines,
+        target,
+        &fabric.device,
+        &frame,
+        &rhi,
+        frame_index,
+    )
 }
 
 fn validate_target(
@@ -742,6 +1307,9 @@ pub(crate) fn response_composition_pass(
         &ViewVisibilityBuffer,
     )>,
     pipelines: Res<ResidentCompositionPipelines>,
+    fabric: Res<SceneFabric>,
+    frame: Res<RenderFabricFrame>,
+    scene_rhi: Option<Res<SceneRhi>>,
     mut context: RenderContext,
 ) {
     if !settings.enable_visibility_buffer {
@@ -759,13 +1327,25 @@ pub(crate) fn response_composition_pass(
         responses.publication.0 = None;
         return;
     }
-    if let Err(error) = responses.record(
+    let Some(scene_rhi) = scene_rhi else {
+        error!("response composition requires the SceneRhi bridge");
+        return;
+    };
+    match record_composition_fabric_commands(
+        &mut responses,
         &pipelines,
-        context.command_encoder(),
         target,
+        &fabric,
+        &frame,
+        &scene_rhi,
         settings.frame_index,
     ) {
-        responses.last_error = Some(error);
+        Ok(Some(command_buffer)) => context.add_command_buffer(command_buffer),
+        Ok(None) => {}
+        Err(error) => match error {
+            CompositionFabricError::Resource(error) => responses.last_error = Some(error),
+            error => error!("response composition Fabric recording failed: {error}"),
+        },
     }
 }
 

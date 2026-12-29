@@ -24,7 +24,7 @@
 //! * Deterministic pure functions: no RNG, IO, GPU, global state, or `unsafe`.
 //! * `bits` is clamped to `[MIN_BITS, MAX_BITS]`; values are sanitized to
 //!   finite and clamped to `[0, 1]` (display-referred, normalized signals).
-//! * Round-to-nearest uses [`bevy_math::ops::round`] (round half away from
+//! * Round-to-nearest uses [`prism_math::ops::round`] (round half away from
 //!   zero); all outputs are finite and in `[0, 1]`.
 //!
 //! # References
@@ -33,7 +33,7 @@
 //! * J. Vanderkooy & S. P. Lipshitz, "Dither in Digital Audio", JAES 1987
 //!   (why dither linearizes quantization; TPDF decorrelation).
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Minimum supported bit depth (a single interval, two levels).
 pub const MIN_BITS: u32 = 1;

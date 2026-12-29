@@ -1,7 +1,7 @@
 //! Preparing and releasing a mesh's GPU buffers.
 
-use prism_asset::AssetId;
 use core::sync::atomic::AtomicBool;
+use prism_asset::AssetId;
 use prism_mesh::Mesh;
 use prism_render_driver::{
     BufferDescriptor, BufferId, BufferUsages, IndexFormat, RenderDevice, RenderQueue,
@@ -171,15 +171,22 @@ impl RenderAsset for RenderMesh {
                     .unwrap_or(0);
                 (capacity < bytes.len() as u64).then_some(bytes.len().max(4) as u64)
             })
-            .chain(index_bytes.as_ref().into_iter().filter_map(|(bytes, format)| {
-                let reusable = previous.and_then(|mesh| mesh.buffers.indices).is_some_and(
-                    |(_, previous_format)| {
-                        previous_format == *format
-                            && previous.is_some_and(|mesh| mesh.index_capacity >= bytes.len() as u64)
-                    },
-                );
-                (!reusable).then_some(bytes.len().max(4) as u64)
-            }))
+            .chain(
+                index_bytes
+                    .as_ref()
+                    .into_iter()
+                    .filter_map(|(bytes, format)| {
+                        let reusable = previous.and_then(|mesh| mesh.buffers.indices).is_some_and(
+                            |(_, previous_format)| {
+                                previous_format == *format
+                                    && previous.is_some_and(|mesh| {
+                                        mesh.index_capacity >= bytes.len() as u64
+                                    })
+                            },
+                        );
+                        (!reusable).then_some(bytes.len().max(4) as u64)
+                    }),
+            )
             .sum();
         context
             .reserve(required_bytes)
@@ -240,12 +247,8 @@ impl RenderMesh {
     ) -> Result<Self, PrepareAssetError<Mesh>> {
         let mut budget = crate::render_asset::GpuPrepareBudget::unlimited();
         let cancellation = AtomicBool::new(false);
-        let mut context = crate::render_asset::PrepareContext::new(
-            device,
-            queue,
-            &mut budget,
-            &cancellation,
-        );
+        let mut context =
+            crate::render_asset::PrepareContext::new(device, queue, &mut budget, &cancellation);
         <Self as RenderAsset>::prepare_with_context(source, id, &mut context, previous)
     }
 }

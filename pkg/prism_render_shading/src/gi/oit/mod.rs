@@ -42,7 +42,7 @@ pub mod blend;
 pub mod moment_based;
 pub mod weighted_blended;
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 pub use blend::{
     composite_average, composite_over_opaque, composite_sorted, is_order_independent,

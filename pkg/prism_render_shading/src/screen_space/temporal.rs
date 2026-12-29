@@ -25,9 +25,9 @@
 //! This module is the CPU golden; the `ssr_temporal.wesl` twin shares the same
 //! motion reprojection, neighbourhood-clip and accumulation math bit for bit.
 //! Every transcendental (there are none here) would route through
-//! [`bevy_math::ops`] for cross-platform determinism.
+//! [`prism_math::ops`] for cross-platform determinism.
 
-use bevy_math::{Mat4, Vec2, Vec3, Vec4};
+use prism_math::{Mat4, Vec2, Vec3, Vec4};
 
 /// Exponential-accumulation tunables shared by the golden and the
 /// `ssr_temporal.wesl` twin.
@@ -295,7 +295,7 @@ pub fn expand_bounds(min: Vec3, max: Vec3, sample: Vec3) -> (Vec3, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec4;
+    use prism_math::Vec4;
 
     fn approx(a: Vec2, b: Vec2) -> bool {
         (a - b).length() < 1.0e-4

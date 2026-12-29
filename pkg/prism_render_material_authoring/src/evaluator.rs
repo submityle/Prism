@@ -117,14 +117,7 @@ pub(crate) fn evaluate_input_indexed(
     input: &crate::Input,
 ) -> Result<Option<TypedValue>, AuthoringError> {
     let mut stack = BTreeSet::new();
-    evaluate_input_inner(
-        index,
-        document,
-        graph,
-        input,
-        &mut stack,
-        &EvalMode::pure(),
-    )
+    evaluate_input_inner(index, document, graph, input, &mut stack, &EvalMode::pure())
 }
 
 fn eval_node(
@@ -183,7 +176,9 @@ fn eval_node_inner(
         );
     }
     if let Some((definition, _)) = crate::author_node::resolve(document, node)? {
-        return eval_author_node(index, document, graph, node, definition, output, stack, mode);
+        return eval_author_node(
+            index, document, graph, node, definition, output, stack, mode,
+        );
     }
     if let Some(value) = &node.value {
         if output.is_some_and(|name| name != "out") {
@@ -328,16 +323,17 @@ fn eval_graph_instance(
             .iter()
             .find(|input| input.name == interface.name)
         {
-            let mut value = evaluate_input_inner(index, document, caller, override_input, stack, mode)?
-                .ok_or_else(|| {
-                error(
-                    DiagnosticCode::InvalidStructure,
-                    format!(
-                        "node '{}' override '{}' has no value",
-                        instance.name, interface.name
-                    ),
-                )
-            })?;
+            let mut value =
+                evaluate_input_inner(index, document, caller, override_input, stack, mode)?
+                    .ok_or_else(|| {
+                        error(
+                            DiagnosticCode::InvalidStructure,
+                            format!(
+                                "node '{}' override '{}' has no value",
+                                instance.name, interface.name
+                            ),
+                        )
+                    })?;
             if let Some(expected) = interface.type_name.as_deref() {
                 value = coerce_value(
                     value,
@@ -462,15 +458,17 @@ fn eval_author_node(
                     .is_some_and(|value| value.type_name == "string")
         });
         let mut value = if let Some(instance) = instance {
-            evaluate_input_inner(index, document, graph, instance, stack, mode)?.ok_or_else(|| {
-                error(
-                    DiagnosticCode::InvalidStructure,
-                    format!(
-                        "node '{}' input '{}' has no value or connection",
-                        node.name, instance.name
-                    ),
-                )
-            })?
+            evaluate_input_inner(index, document, graph, instance, stack, mode)?.ok_or_else(
+                || {
+                    error(
+                        DiagnosticCode::InvalidStructure,
+                        format!(
+                            "node '{}' input '{}' has no value or connection",
+                            node.name, instance.name
+                        ),
+                    )
+                },
+            )?
         } else {
             declared.explicit_default().ok_or_else(|| {
                 error(
@@ -659,7 +657,10 @@ fn evaluate_shade_source(
             if index < 0.0 || index.fract() != 0.0 {
                 return Err(error(
                     DiagnosticCode::InvalidValue,
-                    format!("node '{}' texcoord index must be a non-negative integer", node.name),
+                    format!(
+                        "node '{}' texcoord index must be a non-negative integer",
+                        node.name
+                    ),
                 ));
             }
             Some(provider.texcoord(index as u32)?)
@@ -681,7 +682,10 @@ fn evaluate_shade_source(
             let Some(name) = name.filter(|name| !name.is_empty()) else {
                 return Err(error(
                     DiagnosticCode::InvalidStructure,
-                    format!("node '{}' geompropvalue requires a property name", node.name),
+                    format!(
+                        "node '{}' geompropvalue requires a property name",
+                        node.name
+                    ),
                 ));
             };
             Some(provider.geomprop(&name)?)
@@ -696,8 +700,8 @@ fn evaluate_shade_source(
                 .unwrap_or([0.0, 0.0]);
             Some(provider.image_sample(&graph.name, node, uv)?)
         }
-        "noise" | "noise2d" | "noise3d" | "fractal3d" | "cellnoise2d"
-        | "cellnoise3d" | "voronoi" => {
+        "noise" | "noise2d" | "noise3d" | "fractal3d" | "cellnoise2d" | "cellnoise3d"
+        | "voronoi" => {
             let coordinates = values
                 .first()
                 .map(numbers)
@@ -725,7 +729,10 @@ fn evaluate_shade_source(
                     format!("node '{}' noise parameters are non-finite", node.name),
                 ));
             }
-            Some(typed("float", vec![deterministic_noise(&coordinates, scale, seed)])?)
+            Some(typed(
+                "float",
+                vec![deterministic_noise(&coordinates, scale, seed)],
+            )?)
         }
         "curve" | "ramp" => {
             let input = values.first().ok_or_else(|| {
@@ -747,7 +754,9 @@ fn evaluate_shade_source(
         "normalmap" => values.first().cloned(),
         _ => None,
     };
-    value.map(|value| validate_runtime_value(value, &node.name)).transpose()
+    value
+        .map(|value| validate_runtime_value(value, &node.name))
+        .transpose()
 }
 
 fn scalar_number(value: &TypedValue) -> Result<f32, AuthoringError> {
@@ -765,7 +774,9 @@ fn validate_runtime_value(value: TypedValue, node: &str) -> Result<TypedValue, A
     if matches!(
         value.kind(),
         crate::ValueTypeKind::Float { .. } | crate::ValueTypeKind::Integer { .. }
-    ) && numbers(&value)?.iter().any(|component| !component.is_finite())
+    ) && numbers(&value)?
+        .iter()
+        .any(|component| !component.is_finite())
     {
         return Err(error(
             DiagnosticCode::InvalidValue,
@@ -850,7 +861,15 @@ fn evaluate_connection_inner(
         })
     })?;
     if let Some(name) = c.node.as_deref() {
-        return eval_node(index, document, target, name, c.output.as_deref(), stack, mode);
+        return eval_node(
+            index,
+            document,
+            target,
+            name,
+            c.output.as_deref(),
+            stack,
+            mode,
+        );
     }
     let output = c
         .output
@@ -880,7 +899,8 @@ fn evaluate_input_inner(
         return Ok(Some(value));
     }
     if let Some(connection) = &input.connection {
-        return evaluate_connection_inner(index, document, graph, connection, stack, mode).map(Some);
+        return evaluate_connection_inner(index, document, graph, connection, stack, mode)
+            .map(Some);
     }
     if let Some(interface) = input.attributes.get("interfacename") {
         return evaluate_interface(index, document, graph, interface, stack, mode).map(Some);

@@ -18,7 +18,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; never `f32::powf()` style.
+//! * Transcendental functions via [`prism_math::ops`]; never `f32::powf()` style.
 //! * Weights are non-negative partitions of unity; a constant texture is
 //!   reproduced exactly by the sampler (energy preserving).
 //! * Defensive clamping everywhere: degenerate normals, non-finite UVs, and
@@ -36,7 +36,7 @@ pub use project::{
 };
 pub use stochastic::{stochastic_tiling, StochasticConfig, StochasticTiling};
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Configuration for the combined triplanar + stochastic reference sampler.
 #[derive(Clone, Copy, Debug, PartialEq)]

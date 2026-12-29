@@ -178,7 +178,14 @@ fn park_timeout_reports_timeout_without_token() {
 fn affinity_set_is_ok_or_documented_unsupported() {
     match affinity::set_current_thread_affinity(0) {
         // Supported platforms (Linux/Windows) pin to core 0.
-        Ok(()) => assert!(affinity::affinity_supported()),
+        Ok(()) => {
+            assert!(affinity::affinity_supported());
+            let mask = affinity::current_thread_affinity().expect("affinity readback");
+            assert!(
+                mask.contains(&0),
+                "readback did not contain core 0: {mask:?}"
+            );
+        }
         // Honest unsupported result (e.g. macOS) must not crash.
         Err(AffinityError::Unsupported) => assert!(!affinity::affinity_supported()),
         Err(other) => panic!("unexpected affinity error on this host: {other}"),

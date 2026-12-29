@@ -1,5 +1,6 @@
 use super::*;
-use crate::{backend::capability::CapabilitySet, frame_graph::ResourceLifetime};
+use crate::backend::capability::CapabilitySet;
+use prism_render_graph::frame_graph::ResourceLifetime;
 
 const FEATURE: FeatureId = FeatureId(900);
 const RESOURCE: ResourceKey = ResourceKey::of(FEATURE, 0);

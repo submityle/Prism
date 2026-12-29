@@ -28,7 +28,7 @@
 //!   reflectances clamped componentwise to `[0, 1]` so the diffuse albedo can
 //!   never exceed unity (energy clamp).
 //! * `wrap ∈ [0, 1]` widens the diffuse terminator; `sheen_roughness ∈ [0, 1]`.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent method. Every routine is a deterministic pure function (no RNG,
 //!   I/O, GPU, globals, or `unsafe`) and clamps defensively so it never returns
 //!   `NaN` or infinity.
@@ -38,8 +38,8 @@
 //! * Khronos `KHR_materials_sheen`.
 //! * Gotanda / Burley wrapped-diffuse and subsurface-tint approximations.
 
-use bevy_math::Vec3;
 use core::f32::consts::FRAC_1_PI;
+use prism_math::Vec3;
 
 use super::{charlie, velvet};
 
@@ -243,7 +243,7 @@ fn sanitize(v: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::ops;
+    use prism_math::ops;
 
     fn basic_params() -> ClothParams {
         ClothParams {

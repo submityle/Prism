@@ -32,7 +32,7 @@
 //! * The LUT is a square grid stored row-major with `roughness` on the outer
 //!   (row) axis and `µ` on the inner (column) axis. Texel centres map to
 //!   `(i + 0.5) / size`; sampling is clamp-to-edge bilinear.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent method. Every routine is a deterministic pure function (no RNG,
 //!   I/O, GPU, globals or `unsafe`) and defends against degeneracy so a result
 //!   is always finite and never `NaN`.
@@ -43,7 +43,7 @@
 //!   weight `G2 / G1`.
 
 use alloc::vec::Vec;
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 use crate::gi::spec_gi::ggx_lobe::{roughness_to_alpha, sample_ggx_vndf, smith_g1, smith_g2};
 
@@ -286,7 +286,7 @@ fn pow5(x: f32) -> f32 {
 /// Integer floor of a non-negative `f32` as `u32` (saturating).
 #[inline]
 fn ops_floor_u32(x: f32) -> u32 {
-    let f = bevy_math::ops::floor(x.max(0.0));
+    let f = prism_math::ops::floor(x.max(0.0));
     if f.is_finite() {
         f as u32
     } else {

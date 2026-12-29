@@ -6,10 +6,10 @@
 //! completion.
 
 use super::*;
-use crate::frame_graph::ResourceLifetime;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
+use prism_render_graph::frame_graph::ResourceLifetime;
 
 /// Completion value supplied by the external queue/fence owner after the
 /// submission that produced a history binding has completed.
@@ -197,7 +197,7 @@ impl LagOneHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame_graph::ResourceLifetime;
+    use prism_render_graph::frame_graph::ResourceLifetime;
 
     const FEATURE: FeatureId = FeatureId(1);
     const RESOURCE: ResourceKey = ResourceKey::of(FEATURE, 0);

@@ -100,21 +100,16 @@ pub(crate) fn write_area_light_buffers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_color::Color;
-
-    use crate::shading::area_light::component::AreaLight;
-
     fn one_light() -> ExtractedAreaLights {
         let mut extracted = ExtractedAreaLights::default();
-        let light = AreaLight::rect(1.0, 1.0, Color::WHITE, 2.0);
         let gpu = GpuAreaLight::rect(
             [0.0; 3],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
-            light.half_width,
-            light.half_height,
+            1.0,
+            1.0,
             [1.0, 1.0, 1.0],
-            light.intensity,
+            2.0,
         );
         extracted.lights.push(gpu);
         extracted

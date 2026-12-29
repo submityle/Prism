@@ -3,8 +3,8 @@
 //! Clustered light culling is view dependent: the froxel bounds are
 //! reconstructed from the camera's projection, and the light positions are
 //! tested in that camera's view space.  This system runs in [`ExtractSchedule`]
-//! alongside `extract_lights`/`extract_shadows`, selects the same primary
-//! active perspective camera the shadow pass fits its cascades to, and records
+//! in the render extraction schedule, selects the primary active perspective
+//! camera used to fit the lighting froxel grid, and records
 //! the finite view/projection plus render-target size the CPU golden needs.
 //!
 //! Only perspective cameras drive the froxel grid; orthographic and custom

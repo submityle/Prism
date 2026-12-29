@@ -72,8 +72,6 @@ struct BridgeEntry {
     /// The flat virtual->physical page-table storage buffer (a cheap handle into
     /// the persistent [`VsmPageTableBufferCache`](super::page_table::VsmPageTableBufferCache)).
     page_table: Buffer,
-    /// Number of `u32` slots the page table covers (`levels * edge * edge`).
-    slot_count: u32,
     /// Resident clipmap pages the atlas raster fill repaints this frame.
     pages: Vec<BridgePage>,
 }
@@ -92,17 +90,10 @@ impl VsmBridgeCache {
         &mut self,
         retained: RetainedViewEntity,
         page_table: Buffer,
-        slot_count: u32,
         pages: Vec<BridgePage>,
     ) {
-        self.entries.insert(
-            retained,
-            BridgeEntry {
-                page_table,
-                slot_count,
-                pages,
-            },
-        );
+        self.entries
+            .insert(retained, BridgeEntry { page_table, pages });
     }
 
     /// Drops cached entries for views not seen this frame, mirroring the page
@@ -123,8 +114,8 @@ impl VsmBridgeCache {
 /// them the same frame.
 ///
 /// Gated on [`PrismShadingSettings::enable_virtual_shadow`]; a view without a
-/// cached entry (feature just enabled, or the readback has not produced a frame
-/// yet) is skipped, and the resolve pass falls back to CSM while the atlas raster
+/// cached entry (feature just enabled, or no readback has completed) is skipped,
+/// and the resolve pass falls back to CSM while the atlas raster
 /// fill skips it.
 pub(crate) fn bridge_vsm_view_resources(
     settings: Res<PrismShadingSettings>,
@@ -153,7 +144,6 @@ pub(crate) fn bridge_vsm_view_resources(
         commands.entity(entity).insert((
             ViewResolveVsmPageTable {
                 buffer: entry.page_table.clone(),
-                slot_count: entry.slot_count,
             },
             ViewVsmCasterPages { pages },
         ));

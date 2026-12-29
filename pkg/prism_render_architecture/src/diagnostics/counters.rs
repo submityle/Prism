@@ -13,6 +13,7 @@
 //! (or empty) window yields a zeroed aggregate.
 
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use super::FrameCounters;
 
@@ -68,6 +69,305 @@ impl MemoryAggregate {
     };
 }
 
+/// One CPU-observed latency sample from a native render submission.
+///
+/// All latency values are measured by the CPU. `cpu_completion` is the
+/// elapsed CPU-observed interval from queue submission until the backend's
+/// completion notification; it is not GPU execution time. `None` means that
+/// the corresponding measurement was not supplied and is excluded from its
+/// percentile aggregate rather than treated as zero.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NativeLatencySample {
+    /// Monotonic frame or submission identifier supplied by the caller.
+    pub frame_index: u64,
+    /// CPU wall-clock interval for the native render attempt.
+    pub cpu_wall: Option<Duration>,
+    /// CPU time spent recording the native graph or command buffers.
+    pub cpu_record: Option<Duration>,
+    /// CPU time spent in the native queue submission call.
+    pub cpu_submit: Option<Duration>,
+    /// CPU-observed interval from submission until completion notification.
+    pub cpu_completion: Option<Duration>,
+}
+
+impl NativeLatencySample {
+    /// Creates a sample while preserving unavailable measurements as `None`.
+    #[must_use]
+    pub const fn new(
+        frame_index: u64,
+        cpu_wall: Option<Duration>,
+        cpu_record: Option<Duration>,
+        cpu_submit: Option<Duration>,
+        cpu_completion: Option<Duration>,
+    ) -> Self {
+        Self {
+            frame_index,
+            cpu_wall,
+            cpu_record,
+            cpu_submit,
+            cpu_completion,
+        }
+    }
+}
+
+/// Exact nearest-rank P50/P95/P99 values for one latency stream.
+///
+/// Values retain [`Duration`] precision so percentile selection does not
+/// depend on floating-point conversion or platform formatting. An empty
+/// aggregate has a zero sample count and zero durations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LatencyAggregate {
+    /// Number of supplied measurements in this stream.
+    pub sample_count: usize,
+    /// Nearest-rank 50th-percentile latency.
+    pub p50: Duration,
+    /// Nearest-rank 95th-percentile latency.
+    pub p95: Duration,
+    /// Nearest-rank 99th-percentile latency.
+    pub p99: Duration,
+}
+
+impl LatencyAggregate {
+    /// The zeroed aggregate returned when a stream has no measurements.
+    pub const ZERO: Self = Self {
+        sample_count: 0,
+        p50: Duration::ZERO,
+        p95: Duration::ZERO,
+        p99: Duration::ZERO,
+    };
+
+    /// Returns the P50 value in milliseconds for diagnostics presentation.
+    #[must_use]
+    pub fn p50_ms(self) -> f64 {
+        self.p50.as_secs_f64() * 1_000.0
+    }
+
+    /// Returns the P95 value in milliseconds for diagnostics presentation.
+    #[must_use]
+    pub fn p95_ms(self) -> f64 {
+        self.p95.as_secs_f64() * 1_000.0
+    }
+
+    /// Returns the P99 value in milliseconds for diagnostics presentation.
+    #[must_use]
+    pub fn p99_ms(self) -> f64 {
+        self.p99.as_secs_f64() * 1_000.0
+    }
+}
+
+impl Default for LatencyAggregate {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+/// CPU latency percentiles for the native render submission path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NativeLatencyStats {
+    /// End-to-end CPU wall interval supplied for the native render attempt.
+    pub cpu_wall: LatencyAggregate,
+    /// CPU command recording latency.
+    pub cpu_record: LatencyAggregate,
+    /// CPU queue submission latency.
+    pub cpu_submit: LatencyAggregate,
+    /// CPU-observed submission-to-completion latency.
+    pub cpu_completion: LatencyAggregate,
+}
+
+impl NativeLatencyStats {
+    /// The empty native latency result.
+    pub const EMPTY: Self = Self {
+        cpu_wall: LatencyAggregate::ZERO,
+        cpu_record: LatencyAggregate::ZERO,
+        cpu_submit: LatencyAggregate::ZERO,
+        cpu_completion: LatencyAggregate::ZERO,
+    };
+}
+
+const fn nearest_rank_index(n: usize, percentile: u8) -> usize {
+    // Nearest-rank uses rank=ceil(percentile*n/100), converted to zero-based.
+    if n == 0 {
+        return 0;
+    }
+    let mut rank = ((n as u128 * percentile as u128) + 99) / 100;
+    if rank == 0 {
+        rank = 1;
+    }
+    (rank - 1) as usize
+}
+
+fn aggregate_latency(mut values: Vec<Duration>) -> LatencyAggregate {
+    let n = values.len();
+    if n == 0 {
+        return LatencyAggregate::ZERO;
+    }
+
+    let p50_index = nearest_rank_index(n, 50);
+    let (_, p50, _) = values.select_nth_unstable(p50_index);
+    let p50 = *p50;
+    let p95_index = nearest_rank_index(n, 95);
+    let (_, p95, _) = values.select_nth_unstable(p95_index);
+    let p95 = *p95;
+    let p99_index = nearest_rank_index(n, 99);
+    let (_, p99, _) = values.select_nth_unstable(p99_index);
+
+    LatencyAggregate {
+        sample_count: n,
+        p50,
+        p95,
+        p99: *p99,
+    }
+}
+
+/// Fixed-capacity sliding window for native CPU submission/completion samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeLatencyWindow {
+    capacity: usize,
+    samples: Vec<NativeLatencySample>,
+    head: usize,
+    recorded: u64,
+}
+
+impl Default for NativeLatencyWindow {
+    fn default() -> Self {
+        Self::new(240)
+    }
+}
+
+impl NativeLatencyWindow {
+    /// Creates an empty window retaining up to `capacity` samples.
+    ///
+    /// A zero capacity is clamped to one so a caller cannot accidentally
+    /// disable evidence collection by passing an uninitialized setting.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            samples: Vec::with_capacity(capacity),
+            head: 0,
+            recorded: 0,
+        }
+    }
+
+    /// Maximum number of samples retained.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Number of samples currently retained.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Returns `true` when the window has no samples.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Lifetime number of pushed samples, including samples evicted by overflow.
+    #[must_use]
+    pub const fn total_recorded(&self) -> u64 {
+        self.recorded
+    }
+
+    /// Pushes a sample, evicting the oldest sample when the window is full.
+    pub fn push(&mut self, sample: NativeLatencySample) {
+        if self.samples.len() < self.capacity {
+            self.samples.push(sample);
+        } else {
+            self.samples[self.head] = sample;
+            self.head = (self.head + 1) % self.capacity;
+        }
+        self.recorded = self.recorded.saturating_add(1);
+    }
+
+    /// Iterates retained samples oldest-first.
+    pub fn iter(&self) -> impl Iterator<Item = &NativeLatencySample> + '_ {
+        let len = self.samples.len();
+        let head = self.head;
+        let capacity = self.capacity;
+        (0..len).map(move |i| &self.samples[(head + i) % capacity])
+    }
+
+    /// Attaches a completion latency to the newest retained sample with the
+    /// supplied frame index. Returns `false` when that sample is no longer in
+    /// the window or was never submitted.
+    pub fn record_completion(&mut self, frame_index: u64, latency: Duration) -> bool {
+        let len = self.samples.len();
+        for offset in (0..len).rev() {
+            let index = (self.head + offset) % self.capacity;
+            if self.samples[index].frame_index == frame_index {
+                self.samples[index].cpu_completion = Some(latency);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Attaches CPU record and submit timings to the newest retained sample.
+    ///
+    /// The render app publishes these timings after the native schedule
+    /// returns, so they belong to the same sample as the measured CPU wall
+    /// interval. Missing values remain unavailable.
+    pub fn record_latest_cpu_phases(
+        &mut self,
+        cpu_record: Option<Duration>,
+        cpu_submit: Option<Duration>,
+    ) -> bool {
+        let len = self.samples.len();
+        let Some(offset) = len.checked_sub(1) else {
+            return false;
+        };
+        let index = (self.head + offset) % self.capacity;
+        if cpu_record.is_some() {
+            self.samples[index].cpu_record = cpu_record;
+        }
+        if cpu_submit.is_some() {
+            self.samples[index].cpu_submit = cpu_submit;
+        }
+        true
+    }
+
+    /// Folds retained samples into exact nearest-rank latency percentiles.
+    #[must_use]
+    pub fn stats(&self) -> NativeLatencyStats {
+        let mut cpu_wall = Vec::new();
+        let mut cpu_record = Vec::new();
+        let mut cpu_submit = Vec::new();
+        let mut cpu_completion = Vec::new();
+        for sample in self.iter() {
+            if let Some(value) = sample.cpu_wall {
+                cpu_wall.push(value);
+            }
+            if let Some(value) = sample.cpu_record {
+                cpu_record.push(value);
+            }
+            if let Some(value) = sample.cpu_submit {
+                cpu_submit.push(value);
+            }
+            if let Some(value) = sample.cpu_completion {
+                cpu_completion.push(value);
+            }
+        }
+        NativeLatencyStats {
+            cpu_wall: aggregate_latency(cpu_wall),
+            cpu_record: aggregate_latency(cpu_record),
+            cpu_submit: aggregate_latency(cpu_submit),
+            cpu_completion: aggregate_latency(cpu_completion),
+        }
+    }
+
+    /// Removes retained samples while preserving the lifetime counter.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.head = 0;
+    }
+}
+
 /// The folded statistics of a [`FrameWindow`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameStats {
@@ -99,11 +399,11 @@ impl Default for FrameStats {
 
 /// Nearest-rank index for the 95th percentile of `n` sorted samples.
 ///
-/// Uses integer rounding of `(n - 1) * 0.95` to stay exact and dependency-free:
-/// `((n - 1) * 95 + 50) / 100`. For `n == 1` this is `0`.
+/// Uses the exact nearest-rank definition `ceil(0.95 * n) - 1` after converting
+/// the one-based rank to a zero-based index. For `n == 1` this is `0`.
 #[must_use]
 const fn p95_index(n: usize) -> usize {
-    ((n - 1) * 95 + 50) / 100
+    nearest_rank_index(n, 95)
 }
 
 /// Folds a set of finite `f32` samples into an [`Aggregate`].
@@ -292,6 +592,9 @@ mod tests {
         assert_eq!(p95_index(2), 1);
         assert_eq!(p95_index(20), 18);
         assert_eq!(p95_index(100), 94);
+        assert_eq!(nearest_rank_index(1, 50), 0);
+        assert_eq!(nearest_rank_index(100, 50), 49);
+        assert_eq!(nearest_rank_index(100, 99), 98);
     }
 
     #[test]
@@ -462,5 +765,61 @@ mod tests {
         w.push(sample(1, 7.0, 7.0, 7));
         assert_eq!(w.len(), 1);
         assert!(approx(w.stats().cpu_frame_ms.average, 7.0));
+    }
+
+    #[test]
+    fn native_latency_uses_exact_nearest_rank_for_each_percentile() {
+        let mut window = NativeLatencyWindow::new(100);
+        for milliseconds in 1..=100u64 {
+            let latency = Duration::from_millis(milliseconds);
+            window.push(NativeLatencySample::new(
+                milliseconds,
+                Some(latency),
+                Some(latency),
+                Some(latency),
+                Some(latency),
+            ));
+        }
+
+        let stats = window.stats();
+        for aggregate in [
+            stats.cpu_wall,
+            stats.cpu_record,
+            stats.cpu_submit,
+            stats.cpu_completion,
+        ] {
+            assert_eq!(aggregate.sample_count, 100);
+            assert_eq!(aggregate.p50, Duration::from_millis(50));
+            assert_eq!(aggregate.p95, Duration::from_millis(95));
+            assert_eq!(aggregate.p99, Duration::from_millis(99));
+        }
+    }
+
+    #[test]
+    fn native_latency_keeps_missing_measurements_absent_and_attaches_completion() {
+        let mut window = NativeLatencyWindow::new(2);
+        window.push(NativeLatencySample::new(
+            41,
+            Some(Duration::from_millis(4)),
+            Some(Duration::from_millis(1)),
+            Some(Duration::from_millis(1)),
+            None,
+        ));
+        window.push(NativeLatencySample::new(
+            42,
+            Some(Duration::from_millis(8)),
+            None,
+            Some(Duration::from_millis(2)),
+            None,
+        ));
+
+        assert!(window.record_completion(41, Duration::from_millis(7)));
+        assert!(!window.record_completion(99, Duration::from_millis(7)));
+        let stats = window.stats();
+        assert_eq!(stats.cpu_wall.sample_count, 2);
+        assert_eq!(stats.cpu_record.sample_count, 1);
+        assert_eq!(stats.cpu_submit.sample_count, 2);
+        assert_eq!(stats.cpu_completion.sample_count, 1);
+        assert_eq!(stats.cpu_completion.p50, Duration::from_millis(7));
     }
 }

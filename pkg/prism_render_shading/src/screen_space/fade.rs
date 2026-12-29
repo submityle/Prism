@@ -12,9 +12,9 @@
 //!
 //! Every weight is a pure function of scalars/vectors so the CPU golden and the
 //! WESL twin (`ssr.wesl`) share one reference.  Transcendentals route through
-//! [`bevy_math::ops`] for cross-platform determinism.
+//! [`prism_math::ops`] for cross-platform determinism.
 
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 /// Clamps `value` to the unit range.
 fn saturate(value: f32) -> f32 {

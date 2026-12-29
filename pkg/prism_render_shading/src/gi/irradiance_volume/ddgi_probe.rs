@@ -37,7 +37,7 @@
 //! [`copy_border`]: IrradianceOct::copy_border
 
 use alloc::vec::Vec;
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 use crate::gi::world_space::octahedral::{dir_to_oct, oct_to_dir};
 
@@ -307,7 +307,7 @@ fn clamp_padded(value: f32, last: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     #[test]
     fn constant_field_reconstructs_constant_irradiance() {

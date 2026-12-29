@@ -17,14 +17,12 @@
 //! * [`GpuRayTraversal::footprint_mips`] - the ray-cone `ray_footprint`
 //!   texture-`LOD` twin of `RayFootprint`.
 //!
-//! Unlike the render-graph compute nodes elsewhere in this crate, the service
-//! is deliberately a plain `RenderDevice` / `RenderQueue` object: there is no
-//! single render-graph consumer yet (screen-space / world-space reflections and
-//! ray-traced shadows each want a different schedule), so promoting the proven
-//! parity harness into a reusable service is the honest production shape. A
-//! consumer that later needs a persistent graph node can wrap this service
-//! without re-porting the kernels.
+//! The service is a plain `RenderDevice` / `RenderQueue` object so the Core3d
+//! probe and later graph passes can share compiled pipelines while choosing
+//! their own scheduling. TLAS production recording is exposed through the
+//! view-scoped entry point; raw acceleration recording remains test-only.
 
+use bevy_ecs::prelude::Resource;
 use bevy_render::render_resource::{
     Buffer, CommandEncoder, CommandEncoderDescriptor, ComputePassDescriptor, ComputePipeline,
     MapMode, PollType,
@@ -54,6 +52,7 @@ use prism_render_architecture::abi::GenerationalHandle;
 /// Build it once with [`GpuRayTraversal::new`] and call the walk methods with
 /// the render world's [`RenderDevice`] / [`RenderQueue`]; the compiled pipelines
 /// are shared across every dispatch.
+#[derive(Resource)]
 pub(crate) struct GpuRayTraversal {
     /// The three compiled kernels (`ray_traverse`, `tlas_traverse`,
     /// `ray_footprint`).

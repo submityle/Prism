@@ -19,7 +19,7 @@
 //!   for a pixel and returns the TPDF sample in `[-1, 1]`.
 //!
 //! All functions are deterministic and transcendental-free (only `fract` via
-//! [`bevy_math::ops`] and integer bit-mixing), so the WESL / GPU twin can
+//! [`prism_math::ops`] and integer bit-mixing), so the WESL / GPU twin can
 //! reproduce every sample exactly.
 //!
 //! # Conventions

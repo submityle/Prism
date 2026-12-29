@@ -340,6 +340,8 @@ pub enum ResourceKind {
     Curve,
     /// A two-dimensional texture (depth buffer, scene normals, 2D fields).
     Texture2d,
+    /// A two-dimensional depth texture sampled as a scalar depth value.
+    DepthTexture2d,
     /// A three-dimensional texture (vector fields, density, `SDF` volumes).
     Texture3d,
     /// A shader storage buffer (meshes, point caches, acceleration structures).
@@ -429,6 +431,19 @@ impl ResourceDecl {
             ResourceKind::Texture2d,
             ResourceAccess::ReadOnly,
             AttributeFormat::Vec4,
+            group,
+            binding,
+        )
+    }
+
+    /// A read-only two-dimensional depth texture sampled as a scalar value.
+    #[must_use]
+    pub const fn depth_texture2d(name: &'static str, group: u32, binding: u32) -> Self {
+        Self::new(
+            name,
+            ResourceKind::DepthTexture2d,
+            ResourceAccess::ReadOnly,
+            AttributeFormat::F32,
             group,
             binding,
         )
@@ -837,7 +852,7 @@ const R_VECTOR_FIELD: &[ResourceDecl] = &[
 ];
 const R_COLLISION_PLANE: &[ResourceDecl] = &[ResourceDecl::uniform("collision_plane", 2, 0)];
 const R_DEPTH: &[ResourceDecl] = &[
-    ResourceDecl::texture2d("depth_buffer", 2, 0),
+    ResourceDecl::depth_texture2d("depth_buffer", 2, 0),
     ResourceDecl::uniform("depth_params", 2, 1),
 ];
 const R_COLLISION_SDF: &[ResourceDecl] = &[
@@ -1865,7 +1880,7 @@ fn builtin_kernel_source(module: BuiltinModule) -> String {
             "    let normal = normalize(collision_plane.xyz);\n    let distance = dot(ember_attr_position[index], normal) - collision_plane.w;\n    if (distance < 0.0) {\n        ember_attr_position[index] -= normal * distance;\n        ember_attr_velocity[index] = reflect(ember_attr_velocity[index], normal);\n    }"
         }
         BuiltinModule::CollisionDepth => {
-            "    let dims = textureDimensions(depth_buffer, 0u);\n    if (dims.x > 0u && dims.y > 0u) {\n        let uv = clamp(ember_attr_position[index].xy * depth_params.value.zw + depth_params.value.xy, vec2<f32>(0.0), vec2<f32>(1.0));\n        let coord = vec2<i32>(i32(uv.x * f32(dims.x - 1u)), i32(uv.y * f32(dims.y - 1u)));\n        let scene = textureLoad(depth_buffer, coord, 0).x;\n        if (ember_attr_position[index].z > scene) { ember_attr_position[index].z = scene; }\n    }"
+            "    let dims = textureDimensions(depth_buffer, 0u);\n    if (dims.x > 0u && dims.y > 0u) {\n        let uv = clamp(ember_attr_position[index].xy * depth_params.value.zw + depth_params.value.xy, vec2<f32>(0.0), vec2<f32>(1.0));\n        let coord = vec2<i32>(i32(uv.x * f32(dims.x - 1u)), i32(uv.y * f32(dims.y - 1u)));\n        let scene = textureLoad(depth_buffer, coord, 0);\n        if (ember_attr_position[index].z > scene) { ember_attr_position[index].z = scene; }\n    }"
         }
         BuiltinModule::CollisionSdf => {
             "    let dims = textureDimensions(collision_sdf, 0u);\n    if (dims.x > 0u && dims.y > 0u && dims.z > 0u) {\n        let extent = max(collision_sdf_extent.value.xyz, vec3<f32>(0.00001));\n        let uvw = clamp((ember_attr_position[index] - collision_sdf_origin.value.xyz) / extent, vec3<f32>(0.0), vec3<f32>(1.0));\n        let coord = vec3<i32>(i32(uvw.x * f32(dims.x - 1u)), i32(uvw.y * f32(dims.y - 1u)), i32(uvw.z * f32(dims.z - 1u)));\n        let distance = textureLoad(collision_sdf, coord, 0).x;\n        if (distance < 0.0) {\n            let px = min(coord.x + 1, i32(dims.x - 1u));\n            let py = min(coord.y + 1, i32(dims.y - 1u));\n            let pz = min(coord.z + 1, i32(dims.z - 1u));\n            let gradient = vec3<f32>(textureLoad(collision_sdf, vec3<i32>(px, coord.y, coord.z), 0).x - distance, textureLoad(collision_sdf, vec3<i32>(coord.x, py, coord.z), 0).x - distance, textureLoad(collision_sdf, vec3<i32>(coord.x, coord.y, pz), 0).x - distance);\n            let normal = normalize(gradient + vec3<f32>(0.00001));\n            ember_attr_position[index] -= normal * distance;\n            ember_attr_velocity[index] = reflect(ember_attr_velocity[index], normal);\n        }\n    }"
@@ -2025,7 +2040,7 @@ const B_POINT_CACHE: &[ResourceDecl] = &[ResourceDecl::new(
     0,
 )];
 const B_CAMERA: &[ResourceDecl] = &[ResourceDecl::uniform("camera", 3, 0)];
-const B_DEPTH: &[ResourceDecl] = &[ResourceDecl::texture2d("scene_depth", 3, 0)];
+const B_DEPTH: &[ResourceDecl] = &[ResourceDecl::depth_texture2d("scene_depth", 3, 0)];
 const B_NORMAL: &[ResourceDecl] = &[ResourceDecl::texture2d("scene_normal", 3, 0)];
 const B_LIGHT: &[ResourceDecl] = &[ResourceDecl::buffer("clustered_lights", 3, 0)];
 const B_RAYTRACE: &[ResourceDecl] = &[

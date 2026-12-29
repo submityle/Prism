@@ -45,12 +45,16 @@ fn translation(bytes: &[u8], row: usize) -> [f32; 3] {
 }
 
 fn motion_valid(bytes: &[u8]) -> bool {
-    u32::from_le_bytes(bytes[96..100].try_into().unwrap()) != 0
+    u32::from_le_bytes(
+        bytes[MOTION_VALID_OFFSET..MOTION_VALID_OFFSET + core::mem::size_of::<u32>()]
+            .try_into()
+            .unwrap(),
+    ) != 0
 }
 
 fn motion_translation(bytes: &[u8], affine: usize) -> [f32; 3] {
     core::array::from_fn(|axis| {
-        let offset = affine * 48 + axis * 16 + 12;
+        let offset = affine * RESIDENT_STRIDE + axis * 16 + 12;
         f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
     })
 }
@@ -64,6 +68,17 @@ fn spawn(world: &mut World, handle: SceneHandle, x: f32) -> Entity {
         Transform::from_xyz(x, 0.0, 0.0),
         RenderTransformBinding(handle),
     ))
+}
+
+#[test]
+fn transform_stream_abis_keep_motion_and_resident_layouts_distinct() {
+    assert_eq!(RESIDENT_STRIDE, 48);
+    assert_eq!(MOTION_VALID_OFFSET, 96);
+    assert_eq!(STRIDE, 112);
+    assert_eq!(
+        STRIDE,
+        MOTION_VALID_OFFSET + core::mem::size_of::<[f32; 4]>()
+    );
 }
 
 #[test]
@@ -176,8 +191,18 @@ fn skipped_extracts_upload_all_changes_since_last_consumption_and_static_frames_
     )
     .unwrap();
     assert_eq!(gpu.stats.upload_calls, 1);
-    assert_eq!(gpu.stats.uploaded_bytes, 112);
-    assert_eq!(writes.0.lock().unwrap()[0].1, 112);
+    assert_eq!(gpu.stats.uploaded_bytes, STRIDE as u64);
+    assert_eq!(writes.0.lock().unwrap()[0].1, STRIDE as u64);
+    publish_transforms(&mut main);
+    gpu.sync(
+        main.resource::<PublishedTransforms>().snapshot.clone(),
+        device.clone(),
+        &writes,
+    )
+    .unwrap();
+    assert_eq!(gpu.stats.upload_calls, 1);
+    assert_eq!(gpu.stats.uploaded_bytes, STRIDE as u64);
+    assert_eq!(writes.0.lock().unwrap()[0].1, STRIDE as u64);
     publish_transforms(&mut main);
     gpu.sync(
         main.resource::<PublishedTransforms>().snapshot.clone(),
@@ -221,8 +246,8 @@ fn dirty_upload_uses_row_offsets_and_device_replacement_replays_clean_bytes() {
         &writes,
     )
     .unwrap();
-    assert_eq!(gpu.stats.uploaded_bytes, 112);
-    assert_eq!(writes.0.lock().unwrap()[0].1, 112);
+    assert_eq!(gpu.stats.uploaded_bytes, STRIDE as u64);
+    assert_eq!(writes.0.lock().unwrap()[0].1, STRIDE as u64);
 
     gpu.sync(
         main.resource::<PublishedTransforms>().snapshot.clone(),
@@ -317,7 +342,7 @@ fn plugin_publishes_extracts_uploads_and_records_transform_bound_meshes() {
             .resource::<RenderTransforms>()
             .stats()
             .uploaded_bytes,
-        112
+        STRIDE as u64
     );
     assert_eq!(
         render.world.resource::<RenderFrameStats>().draws_recorded,
@@ -339,7 +364,17 @@ fn plugin_publishes_extracts_uploads_and_records_transform_bound_meshes() {
             .resource::<RenderTransforms>()
             .stats()
             .uploaded_bytes,
-        112
+        STRIDE as u64
+    );
+    app.update();
+    assert_eq!(
+        app.get_sub_app(RenderApp)
+            .unwrap()
+            .world
+            .resource::<RenderTransforms>()
+            .stats()
+            .uploaded_bytes,
+        STRIDE as u64
     );
     app.update();
     assert_eq!(
@@ -466,7 +501,7 @@ fn draw_consumes_the_bound_scene_row_and_reports_unsupported_providers() {
             (item.vertices.len() - 1) as u32,
             transforms.buffer().unwrap(),
             (expected_row * STRIDE) as u64,
-            std::num::NonZeroU64::new(112),
+            std::num::NonZeroU64::new(STRIDE as u64),
         )
     );
     assert_eq!(commands.draws, vec![(0..6, 0..1)]);

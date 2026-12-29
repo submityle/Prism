@@ -35,7 +35,7 @@ pub use gather::{
 };
 pub use voxel::{VoxelGrid, VoxelLevel, VoxelSample};
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Inputs to [`trace_indirect`]: how to gather plus the view/roughness needed
 /// for the specular lobe.
@@ -112,7 +112,7 @@ pub fn trace_indirect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::UVec3;
+    use prism_math::UVec3;
 
     /// Small scene: one bright, opaque voxel floating above a floor point.
     fn scene_with_emitter() -> (VoxelGrid, Vec3) {

@@ -44,7 +44,7 @@
 //!   The `#[cfg(test)]` suite cross-checks each closed form against a fixed,
 //!   RNG-free Fibonacci-sphere quadrature.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Smallest sharpness a lobe may hold; keeps the closed forms well-conditioned.
 const MIN_SHARPNESS: f32 = 1.0e-4;
@@ -217,7 +217,7 @@ fn normalize_or_z(v: Vec3) -> Vec3 {
     }
 }
 
-/// `exp` routed through [`bevy_math::ops`] for cross-platform determinism,
+/// `exp` routed through [`prism_math::ops`] for cross-platform determinism,
 /// matching the convention of the sibling shading modules in this crate.
 #[inline]
 fn libm_exp(x: f32) -> f32 {

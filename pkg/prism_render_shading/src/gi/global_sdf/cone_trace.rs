@@ -41,7 +41,7 @@
 //! * **Determinism / safety.** Pure functions, no RNG/IO/GPU/global state, no
 //!   `unsafe`; every divisor is guarded and no output can be `NaN`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use super::brick_grid::BrickGrid;
 
@@ -351,7 +351,7 @@ mod tests {
     use super::super::brick_grid::DEFAULT_BRICK_DIM;
     use super::super::merge::{bake_merged, SdfObject, SdfPrimitive};
     use super::*;
-    use bevy_math::IVec3;
+    use prism_math::IVec3;
 
     /// A single unit sphere at the origin baked into a dense brick grid.
     fn sphere_grid() -> BrickGrid {

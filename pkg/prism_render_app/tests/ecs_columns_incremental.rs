@@ -207,10 +207,32 @@ fn discovery_work_scales_with_delta_not_archetypes_chunks_or_typed_slices() {
             cache.sync(&queue, &world).unwrap(),
             EcsColumnUploadStats::default()
         );
-        assert_eq!(work(&cache), (1, 0, 0, 0, 0));
+        assert_eq!(work(&cache), (0, 0, 0, 0, 0));
         clean(&mut cache, &queue, &world);
         eprintln!("scale: {archetypes} archetypes x {chunks_per_table} chunks; clean=(0,0,0,0,0), single=(1,2,1,1,0)");
     }
+}
+
+#[test]
+fn unrelated_journal_overflow_does_not_rebuild_or_upload_a_resident_column() {
+    let (device, queue) = null();
+    let mut world = World::new();
+    let entity = world.spawn((row(7), Extra([0; 128])));
+    let id = arch(&world, entity);
+    let mut cache = EcsResidentColumns::<Row>::new(device, &mut world).unwrap();
+    cache.sync(&queue, &world).unwrap();
+    let generation = cache.column(id).unwrap().generation();
+    for write in 0..COLUMN_CHANGE_LOG_CAPACITY * 2 {
+        world.get_mut::<Extra>(entity).unwrap().0[0] = write as u32;
+    }
+    clean(&mut cache, &queue, &world);
+    assert_eq!(cache.column(id).unwrap().generation(), generation);
+    verify(&cache, &queue, &world, id);
+    // The same cursor must still see the next selected write.
+    *world.get_mut::<Row>(entity).unwrap() = row(99);
+    assert_eq!(cache.sync(&queue, &world).unwrap().upload_calls, 1);
+    assert_eq!(work(&cache), (1, 2, 1, 1, 0));
+    verify(&cache, &queue, &world, id);
 }
 
 #[test]
@@ -426,6 +448,207 @@ fn swap_remove_migration_and_empty_tables_update_only_membership_candidates() {
         original.buffer_id()
     );
     clean(&mut cache, &queue, &world);
+}
+
+#[test]
+fn shared_eviction_releases_cached_buffers_during_churn_and_preserves_old_views() {
+    let (device, queue) = null();
+    let mut world = World::new();
+    let anchor = world.spawn(row(50_000));
+    let first = world.spawn((row(0), BatchKey(0)));
+    let anchor_id = arch(&world, anchor);
+    let mut previous_id = arch(&world, first);
+    let generation = world.archetype_generation();
+    let mut cache = EcsResidentColumns::<Row>::new(device.clone(), &mut world).unwrap();
+    cache.sync(&queue, &world).unwrap();
+    let anchor_buffer = cache.column(anchor_id).unwrap().buffer_id();
+    let retained = cache.column(previous_id).unwrap();
+    let retained_clone = retained.clone();
+    let retained_buffer = retained.buffer_id().unwrap();
+    let retained_bytes = queue.buffers.lock().unwrap()[&retained_buffer].clone();
+    assert_eq!(device.live_resource_count(), 2);
+
+    assert!(world.despawn(first));
+    assert!(world.archetypes().get(previous_id).is_none());
+    assert_eq!(
+        cache.sync(&queue, &world).unwrap(),
+        EcsColumnUploadStats::default()
+    );
+    assert!(cache.column(previous_id).is_none());
+    assert!(work(&cache).0 > 0);
+    assert_eq!(work(&cache).4, 0);
+    assert_eq!(device.live_resource_count(), 2);
+    drop(retained);
+    assert_eq!(device.live_resource_count(), 2);
+
+    // Recycled shared-value slots must not accumulate cache-owned allocations
+    // or make an old archetype ID resolve to a new column.
+    for seed in 1..=128 {
+        let entity = world.spawn((row(seed), BatchKey(seed)));
+        let id = arch(&world, entity);
+        assert!(id > previous_id);
+        assert!(cache.column(previous_id).is_none());
+        assert_eq!(
+            cache.sync(&queue, &world).unwrap(),
+            EcsColumnUploadStats {
+                allocations: 1,
+                upload_calls: 1,
+                uploaded_bytes: 512,
+            }
+        );
+        assert_eq!(work(&cache).4, 0);
+        verify(&cache, &queue, &world, id);
+        assert_eq!(device.live_resource_count(), 3);
+        assert!(world.despawn(entity));
+        assert!(world.archetypes().get(id).is_none());
+        assert_eq!(
+            cache.sync(&queue, &world).unwrap(),
+            EcsColumnUploadStats::default()
+        );
+        assert!(cache.column(id).is_none());
+        assert_eq!(work(&cache).4, 0);
+        assert_eq!(device.live_resource_count(), 2);
+        clean(&mut cache, &queue, &world);
+        previous_id = id;
+    }
+    assert_eq!(world.archetype_generation(), generation);
+    assert_eq!(cache.column(anchor_id).unwrap().buffer_id(), anchor_buffer);
+    verify(&cache, &queue, &world, anchor_id);
+    drop(cache);
+    assert_eq!(device.live_resource_count(), 1);
+    assert_eq!(retained_clone.buffer_id(), Some(retained_buffer));
+    assert_eq!(retained_clone.rows, 1);
+    assert_eq!(retained_clone.live_bytes(), 512);
+    assert_eq!(
+        queue.buffers.lock().unwrap()[&retained_buffer],
+        retained_bytes
+    );
+    drop(retained_clone);
+    assert_eq!(device.live_resource_count(), 0);
+}
+
+#[test]
+fn shared_eviction_prunes_previously_empty_columns_when_another_table_loses_the_last_holder() {
+    let (device, queue) = null();
+    let mut world = World::new();
+    let entity = world.spawn((row(1), BatchKey(7)));
+    // The last holder deliberately has no Row column. Its structural event
+    // must also invalidate the already-synchronized empty Row table.
+    let holder = world.spawn(BatchKey(7));
+    let id = arch(&world, entity);
+    let mut cache = EcsResidentColumns::<Row>::new(device.clone(), &mut world).unwrap();
+    cache.sync(&queue, &world).unwrap();
+    let buffer = cache.column(id).unwrap().buffer_id();
+    assert_eq!(device.live_resource_count(), 1);
+    assert!(world.despawn(entity));
+    assert!(world.archetypes().get(id).is_some());
+    assert_eq!(
+        cache.sync(&queue, &world).unwrap(),
+        EcsColumnUploadStats::default()
+    );
+    assert_eq!(cache.column(id).unwrap().rows, 0);
+    assert_eq!(cache.column(id).unwrap().buffer_id(), buffer);
+    clean(&mut cache, &queue, &world);
+
+    assert!(world.despawn(holder));
+    assert!(world.archetypes().get(id).is_none());
+    assert_eq!(
+        cache.sync(&queue, &world).unwrap(),
+        EcsColumnUploadStats::default()
+    );
+    assert!(cache.column(id).is_none());
+    assert_eq!(work(&cache).4, 0);
+    assert_eq!(device.live_resource_count(), 0);
+    clean(&mut cache, &queue, &world);
+}
+
+#[test]
+fn shared_eviction_gap_reconciles_live_columns_and_preserves_exported_views() {
+    for keep_live in [false, true] {
+        let (device, queue) = null();
+        let mut world = World::new();
+        let unrelated = world.spawn(Extra([0; 128]));
+        let live = keep_live.then(|| world.spawn(row(90_000)));
+        let entity = world.spawn((row(1), BatchKey(1)));
+        let empty = world.spawn((row(10), BatchKey(10)));
+        let empty_holder = world.spawn(BatchKey(10));
+        let id = arch(&world, entity);
+        let empty_id = arch(&world, empty);
+        let live_id = live.map(|entity| arch(&world, entity));
+        let mut cache = EcsResidentColumns::<Row>::new(device.clone(), &mut world).unwrap();
+        cache.sync(&queue, &world).unwrap();
+        let empty_buffer = cache.column(empty_id).unwrap().buffer_id();
+        let empty_capacity = cache.column(empty_id).unwrap().capacity_bytes();
+        assert!(world.despawn(empty));
+        cache.sync(&queue, &world).unwrap();
+        assert_eq!(cache.column(empty_id).unwrap().rows, 0);
+        let retained = cache.column(id).unwrap();
+        let retained_buffer = retained.buffer_id().unwrap();
+        let retained_bytes = queue.buffers.lock().unwrap()[&retained_buffer].clone();
+        let live_buffer = live_id.and_then(|id| cache.column(id).unwrap().buffer_id());
+        let live_count = usize::from(keep_live);
+        let writes = queue.writes.lock().unwrap().len();
+        assert!(world.despawn(entity));
+        assert!(world.archetypes().get(id).is_none());
+        // Push every event identifying the evicted table out of the journal.
+        for seed in 0..COLUMN_CHANGE_LOG_CAPACITY {
+            world.get_mut::<Extra>(unrelated).unwrap().0[0] = seed as u32;
+        }
+        assert_eq!(
+            cache.sync(&queue, &world).unwrap(),
+            EcsColumnUploadStats {
+                allocations: 0,
+                upload_calls: live_count,
+                uploaded_bytes: live_count as u64 * 512,
+            }
+        );
+        assert_eq!((work(&cache).0, work(&cache).4), (0, 1));
+        assert!(cache.column(id).is_none());
+        assert_eq!(queue.writes.lock().unwrap().len(), writes + live_count);
+        if let Some(live_id) = live_id {
+            assert_eq!(cache.column(live_id).unwrap().buffer_id(), live_buffer);
+            verify(&cache, &queue, &world, live_id);
+        }
+        let empty_view = cache.column(empty_id).unwrap();
+        assert_eq!(empty_view.rows, 0);
+        assert_eq!(empty_view.buffer_id(), empty_buffer);
+        assert_eq!(empty_view.capacity_bytes(), empty_capacity);
+        drop(empty_view);
+        assert_eq!(device.live_resource_count(), live_count + 2);
+        assert_eq!(retained.rows, 1);
+        assert_eq!(retained.live_bytes(), 512);
+        assert_eq!(
+            queue.buffers.lock().unwrap()[&retained_buffer],
+            retained_bytes
+        );
+        drop(retained);
+        assert_eq!(device.live_resource_count(), live_count + 1);
+        clean(&mut cache, &queue, &world);
+
+        // Rebuilding a journal baseline must preserve the live empty table's
+        // eviction tracking, so its final non-Row holder can remove it later.
+        assert!(world.despawn(empty_holder));
+        assert!(world.archetypes().get(empty_id).is_none());
+        assert_eq!(
+            cache.sync(&queue, &world).unwrap(),
+            EcsColumnUploadStats::default()
+        );
+        assert!(cache.column(empty_id).is_none());
+        assert_eq!(work(&cache).4, 0);
+        assert_eq!(device.live_resource_count(), live_count);
+        clean(&mut cache, &queue, &world);
+
+        let next = world.spawn((row(2), BatchKey(2)));
+        let next_id = arch(&world, next);
+        assert!(next_id > id);
+        assert_eq!(cache.sync(&queue, &world).unwrap().allocations, 1);
+        assert_eq!(work(&cache).4, 0);
+        assert!(cache.column(id).is_none());
+        verify(&cache, &queue, &world, next_id);
+        clean(&mut cache, &queue, &world);
+        drop(cache);
+        assert_eq!(device.live_resource_count(), 0);
+    }
 }
 
 #[test]
@@ -783,6 +1006,113 @@ mod capacity_failure {
             destroy_pipeline_layout(rhi::PipelineLayoutId);
             destroy_render_pipeline(rhi::RenderPipelineId);
             destroy_compute_pipeline(rhi::ComputePipelineId);
+        }
+    }
+
+    #[test]
+    fn shared_eviction_cleanup_waits_for_successful_preflight_and_retries_after_a_gap() {
+        for (delayed, gap_stage) in [false, true]
+            .into_iter()
+            .flat_map(|delayed| (0..3).map(move |gap_stage| (delayed, gap_stage)))
+        {
+            let (inner, queue) = null();
+            let mut caps = *inner.capabilities();
+            caps.limits.max_storage_buffer_binding_size = 32 * 512;
+            let device = Arc::new(LimitedDevice {
+                inner: inner.clone(),
+                caps,
+            });
+            let mut world = World::new();
+            let doomed = world.spawn((row(0), BatchKey(0)));
+            let holder = delayed.then(|| world.spawn(BatchKey(0)));
+            let small = world.spawn((row(1), Extra([0; 128])));
+            let large = world.spawn(row(2));
+            for seed in 3..34 {
+                world.spawn(row(seed));
+            }
+            let doomed_id = arch(&world, doomed);
+            let small_id = arch(&world, small);
+            let large_id = arch(&world, large);
+            assert!(doomed_id < small_id && small_id < large_id);
+            let mut cache = EcsResidentColumns::<Row>::new(device, &mut world).unwrap();
+            cache.sync(&queue, &world).unwrap();
+            if delayed {
+                assert!(world.despawn(doomed));
+                cache.sync(&queue, &world).unwrap();
+                assert_eq!(cache.column(doomed_id).unwrap().rows, 0);
+            }
+            // Store metadata without exporting views that would mask premature
+            // release of the cache's own buffer references on an error.
+            let previous_columns: Vec<_> = [doomed_id, small_id, large_id]
+                .into_iter()
+                .map(|id| {
+                    let view = cache.column(id).unwrap();
+                    (
+                        id,
+                        view.buffer_id(),
+                        view.rows,
+                        view.capacity_bytes(),
+                        view.generation(),
+                    )
+                })
+                .collect();
+            let previous_work = work(&cache);
+            let writes = queue.writes.lock().unwrap().len();
+            let buffers = queue.buffers.lock().unwrap().clone();
+            assert!(world.despawn(holder.unwrap_or(doomed)));
+            assert!(world.archetypes().get(doomed_id).is_none());
+            *world.get_mut::<Row>(small).unwrap() = row(987_654);
+            let overflow = world.spawn(row(100));
+            if gap_stage == 1 {
+                for seed in 0..COLUMN_CHANGE_LOG_CAPACITY {
+                    *world.get_mut::<Row>(small).unwrap() = row(seed as u32);
+                }
+            }
+            for attempt in 0..2 {
+                assert_eq!(
+                    cache.sync(&queue, &world),
+                    Err(EcsColumnUploadError::CapacityExceeded)
+                );
+                assert_eq!(queue.writes.lock().unwrap().len(), writes);
+                assert_eq!(*queue.buffers.lock().unwrap(), buffers);
+                assert_eq!(inner.live_resource_count(), 3);
+                assert_eq!(work(&cache), previous_work);
+                for &(id, buffer, rows, capacity, generation) in &previous_columns {
+                    let view = cache.column(id).unwrap();
+                    assert_eq!(
+                        (
+                            view.buffer_id(),
+                            view.rows,
+                            view.capacity_bytes(),
+                            view.generation(),
+                        ),
+                        (buffer, rows, capacity, generation)
+                    );
+                }
+                if gap_stage == 2 && attempt == 0 {
+                    // A failed preflight must retain its cursor even if the
+                    // original eviction falls out of history before retry.
+                    for seed in 0..COLUMN_CHANGE_LOG_CAPACITY {
+                        *world.get_mut::<Row>(small).unwrap() = row(seed as u32);
+                    }
+                }
+            }
+            assert!(world.despawn(overflow));
+            let gap = gap_stage != 0;
+            assert_eq!(
+                cache.sync(&queue, &world).unwrap(),
+                EcsColumnUploadStats {
+                    allocations: 0,
+                    upload_calls: if gap { 2 } else { 1 },
+                    uploaded_bytes: if gap { 33 * 512 } else { 512 },
+                }
+            );
+            assert_eq!(work(&cache).4, usize::from(gap));
+            assert!(cache.column(doomed_id).is_none());
+            assert_eq!(inner.live_resource_count(), 2);
+            verify(&cache, &queue, &world, small_id);
+            verify(&cache, &queue, &world, large_id);
+            clean(&mut cache, &queue, &world);
         }
     }
 

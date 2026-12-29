@@ -68,6 +68,8 @@ pub enum SurfaceViewQueueError {
         /// Dense slot that failed preparation.
         slot: u32,
     },
+    /// A published queue was invalidated by a later native frame failure.
+    ExecutionFailed,
 }
 
 /// Per-frame native surface queues, distinct from explicit global/window queues.
@@ -142,6 +144,17 @@ impl SurfaceViewQueues {
         self.rejections.clear();
         self.ready = false;
         self.error = None;
+    }
+
+    /// Invalidate queues after admission succeeded but frame execution failed.
+    ///
+    /// Mark a published queue as unusable after a later graph/presentation
+    /// failure while keeping the frame index available for diagnostics.
+    pub(crate) fn invalidate_after_execution_failure(&mut self) {
+        self.views.clear();
+        self.rejections.clear();
+        self.ready = false;
+        self.error = Some(SurfaceViewQueueError::ExecutionFailed);
     }
 
     pub(crate) fn pending(frame_index: u64, device_generation: u64) -> Self {

@@ -19,7 +19,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; `sqrt` uses the inherent
+//! * Transcendental functions via [`prism_math::ops`]; `sqrt` uses the inherent
 //!   method.  No `f32::exp()`-style free functions.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit alignment).
 //! * `alpha` is the decal coverage weight; it is clamped to `[0, 1]` on entry so
@@ -30,7 +30,7 @@
 //!   then to `+Z`, when every candidate degenerates).
 //! * Defensive clamping everywhere so no `NaN`/`inf` ever escapes.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Smallest squared length treated as a usable (non-degenerate) vector.
 const MIN_LEN_SQ: f32 = 1.0e-12;

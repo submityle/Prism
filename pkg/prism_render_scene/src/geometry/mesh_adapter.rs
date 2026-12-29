@@ -16,6 +16,7 @@ use super::shading::ShadingGeometryBuildError;
 
 const NORMAL_ATTRIBUTE: &str = "Vertex_Normal";
 const UV_ATTRIBUTE: &str = "Vertex_Uv0";
+const UV1_ATTRIBUTE: &str = "Vertex_Uv1";
 const TANGENT_ATTRIBUTE: &str = "Vertex_Tangent";
 
 /// Converts the shading-relevant portion of a Bevy mesh into the Prism mesh
@@ -61,6 +62,13 @@ pub(super) fn to_prism_mesh(mesh: &BevyMesh) -> Result<Mesh, ShadingGeometryBuil
         BevyMesh::ATTRIBUTE_UV_0,
         UV_ATTRIBUTE,
         2,
+        &mut converted,
+    )?;
+    insert_optional_float2(
+        mesh,
+        BevyMesh::ATTRIBUTE_UV_1,
+        UV1_ATTRIBUTE,
+        4,
         &mut converted,
     )?;
     insert_optional_float4(
@@ -190,5 +198,37 @@ mod tests {
         assert!(converted
             .attributes()
             .any(|(attribute, _)| attribute.name == UV_ATTRIBUTE));
+    }
+
+    #[test]
+    fn converts_authored_uv1_to_the_surface_uv1_location() {
+        let source = BevyMesh::new(
+            BevyPrimitiveTopology::TriangleList,
+            RenderAssetUsages::MAIN_WORLD,
+        )
+        .with_inserted_attribute(
+            BevyMesh::ATTRIBUTE_POSITION,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        )
+        .with_inserted_attribute(
+            BevyMesh::ATTRIBUTE_UV_0,
+            vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        )
+        .with_inserted_attribute(
+            BevyMesh::ATTRIBUTE_UV_1,
+            vec![[0.25, 0.5], [0.75, 0.5], [0.25, 0.9]],
+        );
+
+        let converted = to_prism_mesh(&source).expect("the source mesh converts");
+        let (attribute, values) = converted
+            .attribute(4)
+            .expect("authored UV1 is present at location 4");
+        assert_eq!(attribute.name, UV1_ATTRIBUTE);
+        assert_eq!(attribute.format, VertexFormat::Float32x2);
+        assert_eq!(values, &PrismVertexAttributeValues::Float32x2(vec![
+            [0.25, 0.5],
+            [0.75, 0.5],
+            [0.25, 0.9],
+        ]));
     }
 }

@@ -72,8 +72,8 @@ pub use page_streaming_stage::{
     register_fixed_page_streaming, FixedPageStreamingConfig, FixedPageStreamingGpu,
     FixedPageStreamingStats,
 };
-pub use prepare::{prepare_extracted_assets_with_context, AssetSyncReport, PrepareAssetError};
 pub(crate) use prepare::prepare_extracted_assets;
+pub use prepare::{prepare_extracted_assets_with_context, AssetSyncReport, PrepareAssetError};
 pub(crate) use stage::{
     invalidate_registered_render_assets, recovered_assets_pending, PrepareRecoveredAssets,
 };

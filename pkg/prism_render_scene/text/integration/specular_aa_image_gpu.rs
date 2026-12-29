@@ -621,7 +621,13 @@ fn specular_aa_tagged_variance_contract_covers_fallback_and_realtime_override() 
     // the complete visibility resolve. Keep the source gate explicit so the
     // test proves the resolve owns the fallback/override seam without claiming
     // bindless/VT sampling or geometry reconstruction was dispatched here.
+    let sampler = prism_render_material::shaders::MATERIAL_SAMPLE_SHADER_SOURCE;
+    assert!(sampler.contains("import prism_render_material::shaders::material::{"));
+    assert!(sampler.contains("import prism_render_material::shaders::material_virtual_texture::{"));
+    assert!(sampler.contains("fn material_is_normal_semantic("));
+    assert!(sampler.contains("offline_normal_variance: f32"));
     let resolve = include_str!("../../src/shaders/shading_resolve.wesl");
+    assert!(resolve.contains("import prism_render_material::shaders::material_sample::{"));
     assert!(resolve.contains("material_is_normal_semantic(record.semantic)"));
     assert!(resolve.contains("shading_resolve_normal_variance("));
     assert!(resolve.contains("let fallback = sampled.offline_normal_variance;"));

@@ -1,4 +1,4 @@
-//! Bind-group contract exposing the extracted light buffers to the resolve
+//! Bind-group contract exposing renderer-supplied light buffers to the resolve
 //! compute shader (and any future clustered/forward light consumers).
 //!
 //! All three buffers are bound as read-only storage.  The environment is a
@@ -24,7 +24,7 @@ use super::{
     buffers::LightGpuBuffers,
 };
 
-/// Shared binding contract for consumers of the extracted light tables.
+/// Shared binding contract for consumers of the renderer-supplied light tables.
 #[derive(Resource)]
 pub struct LightBindGroup {
     /// The GPU layout the resolve pipeline is created against.

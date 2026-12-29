@@ -481,7 +481,7 @@ fn only_graph_extension_kinds_bridge_and_material_lobes_remain_pcm_owned() {
 
 #[test]
 fn manifest_sidecar_catalog_selection_pass_spec_execution_is_one_chain() {
-    use crate::frame_graph::{Barrier, ResourceLifetime};
+    use prism_render_graph::frame_graph::{Barrier, ResourceLifetime};
     struct Sink {
         passes: Vec<(FeatureId, VariantId, PassKey)>,
         barriers: Vec<Barrier>,

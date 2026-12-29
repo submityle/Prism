@@ -26,8 +26,8 @@
 //! nearest/clamp sampler but removes the sampler-state ambiguity.
 //!
 //! [`WATER_SURFACE_MESH_WESL`] is the shader (entry point `water_surface_mesh`);
-//! [`dispatch_surface_mesh`] is its bit-exact `CPU` twin. Because the sandbox has
-//! no `GPU`, the twin is the correctness proof: it consumes the identical buffer
+//! [`dispatch_surface_mesh`] is its bit-exact `CPU` twin and reference: it
+//! consumes the identical buffer
 //! `ABI` ([`WaterKernel::SurfaceMesh`](super::super::kernels::WaterKernel) — four
 //! storage buffers of per-vertex `vec4` records, one uniform param block, two
 //! sampled textures, no storage textures, a 64-lane linear tile, `Vertices`

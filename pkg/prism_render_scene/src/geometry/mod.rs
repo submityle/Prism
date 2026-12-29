@@ -16,7 +16,9 @@ mod virtual_runtime;
 
 pub use bindings::GeometryBindGroup;
 pub use draw_records::{
-    build_geometry_draw_phase, GeometryDrawPhase, GeometryDrawPhaseError, GeometryDrawRecord,
+    build_geometry_draw_phase, GeometryDrawBatchBuildError, GeometryDrawPhase,
+    GeometryDrawPhaseError, GeometryDrawPhases, GeometryDrawRecord,
+    VirtualGeometryDrawPublications,
 };
 pub use runtime::RenderGeometryRegistry;
 
@@ -40,13 +42,15 @@ pub use representation::{
 pub use shading_buffers::RenderShadingGeometryBuffers;
 pub use shading_registry::{RenderShadingGeometryEntry, RenderShadingGeometryRegistry};
 pub use virtual_runtime::{
-    VirtualGeometryAssetHandle, VirtualGeometryAssetId, VirtualGeometryClusterHandle,
-    VirtualGeometryContentRevision, VirtualGeometryGeneration, VirtualGeometryPageHandle,
-    VirtualGeometryRegistryError, VirtualGeometryRuntimeRegistry,
+    select_virtual_geometry_cut, VirtualGeometryAssetHandle, VirtualGeometryAssetId,
+    VirtualGeometryClusterHandle, VirtualGeometryContentRevision, VirtualGeometryGeneration,
+    VirtualGeometryPageHandle, VirtualGeometryRegistryError, VirtualGeometryRuntimeRegistry,
+    VirtualGeometrySceneBinding,
 };
 
 pub(crate) use bindings::prepare_geometry_bind_group;
 pub(crate) use buffers::RenderGeometryBuffers;
+pub(crate) use draw_records::build_geometry_draw_phases;
 pub(crate) use representation::visibility_lod_selection;
 pub(crate) use shading_systems::{
     extract_shading_geometry, sync_shading_geometry_registry, upload_shading_geometry_buffers,

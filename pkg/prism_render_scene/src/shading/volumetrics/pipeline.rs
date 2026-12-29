@@ -29,6 +29,7 @@
 
 use bevy_asset::{load_embedded_asset, Handle};
 use bevy_ecs::prelude::*;
+use bevy_log::warn;
 use bevy_material::{
     bind_group_layout_entries::{
         binding_types::{sampler, texture_2d, texture_3d, texture_storage_2d, texture_storage_3d},
@@ -41,6 +42,7 @@ use bevy_render::{
         AddressMode, BindGroupLayout, CachedComputePipelineId, ComputePipelineDescriptor,
         FilterMode, MipmapFilterMode, PipelineCache, Sampler, SamplerBindingType,
         SamplerDescriptor, ShaderStages, StorageTextureAccess, TextureFormat, TextureSampleType,
+        WgpuFeatures, WgpuLimits,
     },
     renderer::RenderDevice,
 };
@@ -54,6 +56,18 @@ use super::abi::{
 /// The `rgba16float` storage format shared by every froxel volume (source +
 /// thickness, extinction, integrated in-scattering, integrated transmittance).
 pub(crate) const VOLUMETRICS_FROXEL_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
+/// Largest immediate block consumed by the production fog pipelines.
+pub(crate) const VOLUMETRICS_REQUIRED_IMMEDIATE_SIZE: u32 =
+    size_of::<GpuVolumetricsScatterParams>() as u32;
+
+/// Whether the actual render device enabled the feature and limit this
+/// subsystem's pipelines require. Adapter support alone is insufficient: the
+/// device may have been created with a smaller requested limit.
+pub(crate) fn device_supports_volumetrics(features: WgpuFeatures, limits: &WgpuLimits) -> bool {
+    features.contains(WgpuFeatures::IMMEDIATES)
+        && limits.max_immediate_size >= VOLUMETRICS_REQUIRED_IMMEDIATE_SIZE
+}
 
 /// The three froxel-fog compute pipelines, their owned group-0 layouts and the
 /// shared linear-clamp sampler the apply pass fetches the froxel volumes with.
@@ -175,6 +189,29 @@ pub(crate) fn init_volumetrics_pipeline(
     cache: Res<PipelineCache>,
     asset_server: Res<bevy_asset::AssetServer>,
 ) {
+    if !device_supports_volumetrics(device.features(), &device.limits()) {
+        warn!(
+            "Volumetrics disabled: render device must enable IMMEDIATES and provide at least {} immediate bytes",
+            VOLUMETRICS_REQUIRED_IMMEDIATE_SIZE
+        );
+        return;
+    }
+    let shader: Handle<Shader> =
+        load_embedded_asset!(asset_server.as_ref(), "../shaders/volumetrics.wesl");
+    commands.insert_resource(create_volumetrics_pipeline(&device, &cache, shader));
+}
+
+/// Shared production pipeline/layout construction. GPU validation supplies the
+/// same embedded shader directly while exercising the exact production ABI.
+pub(crate) fn create_volumetrics_pipeline(
+    device: &RenderDevice,
+    cache: &PipelineCache,
+    shader: Handle<Shader>,
+) -> VolumetricsPipeline {
+    assert!(device_supports_volumetrics(
+        device.features(),
+        &device.limits()
+    ));
     let scatter_entries = scatter_layout_entries();
     let scatter_descriptor =
         BindGroupLayoutDescriptor::new("prism volumetrics scatter", &scatter_entries);
@@ -206,9 +243,6 @@ pub(crate) fn init_volumetrics_pipeline(
         ..Default::default()
     });
 
-    let shader: Handle<Shader> =
-        load_embedded_asset!(asset_server.as_ref(), "../shaders/volumetrics.wesl");
-
     let scatter = cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("prism volumetrics scatter".into()),
         layout: vec![scatter_descriptor],
@@ -236,7 +270,7 @@ pub(crate) fn init_volumetrics_pipeline(
         ..Default::default()
     });
 
-    commands.insert_resource(VolumetricsPipeline {
+    VolumetricsPipeline {
         scatter,
         integrate,
         apply,
@@ -244,5 +278,31 @@ pub(crate) fn init_volumetrics_pipeline(
         integrate_layout,
         apply_layout,
         linear_sampler,
-    });
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn volumetrics_requires_enabled_immediates_and_full_96_byte_limit() {
+        let enabled = WgpuFeatures::IMMEDIATES;
+        let adequate = WgpuLimits {
+            max_immediate_size: 96,
+            ..Default::default()
+        };
+        assert!(device_supports_volumetrics(enabled, &adequate));
+        assert!(!device_supports_volumetrics(
+            WgpuFeatures::empty(),
+            &adequate
+        ));
+        assert!(!device_supports_volumetrics(
+            enabled,
+            &WgpuLimits {
+                max_immediate_size: 95,
+                ..Default::default()
+            }
+        ));
+    }
 }

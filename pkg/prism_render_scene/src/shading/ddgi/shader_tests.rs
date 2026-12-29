@@ -15,8 +15,8 @@
 //! that the shader compiles.
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::{Vec2, Vec3};
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_math::{Vec2, Vec3};
 use prism_render_shading::gi::irradiance_volume::{
     classify_probe, cosine_weighted_irradiance, fibonacci_sphere_dir, normal_backface_weight,
     relocate_offset, sharpened_depth_moments, trilinear_weights, DdgiDepthOct, IrradianceOct,

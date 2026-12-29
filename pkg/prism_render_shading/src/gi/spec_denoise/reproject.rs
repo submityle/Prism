@@ -29,14 +29,14 @@
 //!   normalised defensively on entry.
 //! * `roughness ∈ [0, 1]` is perceptual (Disney); callers may map it to GGX
 //!   `alpha` via [`crate::gi::spec_gi::ggx_lobe::roughness_to_alpha`].
-//! * Transcendentals go through [`bevy_math::ops`] (never `f32::exp`), per the
+//! * Transcendentals go through [`prism_math::ops`] (never `f32::exp`), per the
 //!   crate-wide no-`std` numerical contract; `sqrt` uses inherent `f32::sqrt`.
 //! * Every helper is a deterministic pure function (no RNG / IO / GPU / globals
 //!   / `unsafe`).  Degenerate input (zero-length vectors, non-finite depths,
 //!   negative distances) falls back to a safe identity rather than emitting
 //!   `NaN`; every result is finite.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Tunables for the specular reprojection trust model.
 #[derive(Clone, Copy, Debug, PartialEq)]

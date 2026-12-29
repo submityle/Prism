@@ -16,7 +16,7 @@
 //!   unit direction (round-trip error < 1e-5), which the tests assert across
 //!   the sphere including the poles and the diagonal fold seams.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Branchless sign that maps zero to `+1`, matching the GLSL `signNotZero`
 /// helper used in the reference octahedral papers.  Using `+1` for zero keeps
@@ -82,7 +82,7 @@ pub fn oct_to_dir(uv: Vec2) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::{ops, Vec3};
+    use prism_math::{ops, Vec3};
 
     fn assert_round_trip(dir: Vec3) {
         let n = dir.normalize();

@@ -18,11 +18,11 @@
 //!   `a = 2.0404*albedo - 0.3324`, `b = 4.7951*albedo - 0.6417`,
 //!   `c = 2.7552*albedo + 0.6903`, and the result is `max(x, poly)` so the
 //!   lightening never darkens below the input AO.
-//! * Transcendental math via [`bevy_math::ops`].  Every helper clamps
+//! * Transcendental math via [`prism_math::ops`].  Every helper clamps
 //!   defensively and never emits `NaN`.
 //! * Deterministic pure functions: no RNG, no I/O, no GPU, no allocation.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Combined GTAO output ready for the lighting pass.
 ///
@@ -143,7 +143,7 @@ pub fn combine(ao: f32, bent_normal: Vec3) -> GtaoResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     fn approx(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() <= eps

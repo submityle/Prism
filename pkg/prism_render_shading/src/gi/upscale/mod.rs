@@ -18,8 +18,8 @@
 //! * Reconstruction is a weighted temporal accumulation of jittered low-res
 //!   samples into a high-res grid; no neural networks or learned priors are used.
 //! * All helpers are deterministic CPU golden pure functions (no RNG/IO/GPU/unsafe).
-//! * Colours are linear-RGB [`bevy_math::Vec3`], kept finite and non-negative;
-//!   transcendental maths goes through [`bevy_math::ops`].
+//! * Colours are linear-RGB [`prism_math::Vec3`], kept finite and non-negative;
+//!   transcendental maths goes through [`prism_math::ops`].
 
 pub mod accumulate;
 pub mod jitter;

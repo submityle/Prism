@@ -111,14 +111,15 @@ impl PrismWorldRestirSettings {
     /// zero-jitter grid; the caller folds the live jitter into the immediate
     /// block via [`super::abi::GpuWorldRestirFillParams::from_settings`].
     ///
-    /// The fill pass reads the grid tunables straight off the immediate block,
-    /// so this host-side reconstruction has no non-test consumer until the seed
-    /// pass (a follow-up slice) hashes CPU-side visible points against it.
+    /// The fill pass reads grid tunables from its immediate block. This helper
+    /// remains the CPU-side projection of the same settings for golden and
+    /// contract tests; visible-point cell injection is performed by the GPU
+    /// inject pass.
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "host-side golden grid reconstruction consumed by the seed pass in a                       follow-up slice; the fill pass reads the tunables via the immediate block"
+            reason = "CPU reference projection retained for golden and contract tests; production visible-point injection is GPU-resident"
         )
     )]
     pub(crate) fn grid_params(&self) -> HashGridParams {

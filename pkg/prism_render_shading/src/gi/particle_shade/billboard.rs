@@ -44,7 +44,7 @@
 //! * E. Lengyel, *Mathematics for 3D Game Programming and Computer Graphics*,
 //!   3rd ed., §4 (orthonormal frames / Gram-Schmidt).
 
-use bevy_math::{Mat3, Mat4, Vec2, Vec3};
+use prism_math::{Mat3, Mat4, Vec2, Vec3};
 
 /// Fragments whose squared disc radius exceeds this are outside the sprite.
 const UNIT_R2: f32 = 1.0;

@@ -37,7 +37,7 @@
 //! * Every returned channel is finite; non-finite taps are sanitized so no
 //!   `NaN`/`inf` can escape.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 use super::sampling::along_velocity_offsets_thresholded;
 use super::weights::{cone, cylinder, soft_depth_compare, velocity_magnitude};

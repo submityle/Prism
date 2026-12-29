@@ -25,10 +25,10 @@
 //!   when every neighbour carries the same radiance the output equals it
 //!   exactly, and a fully incompatible neighbourhood (all weights zero) falls
 //!   back to the centre radiance rather than emitting `NaN`.
-//! * Transcendentals go through [`bevy_math::ops`]; every function is a
+//! * Transcendentals go through [`prism_math::ops`]; every function is a
 //!   deterministic pure function (no RNG / IO / GPU / unsafe).
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use super::surfel::{CoverageParams, Surfel};
 

@@ -32,7 +32,7 @@
 //!   square-root arguments are clamped non-negative, and every result is finite
 //!   and non-negative so the reference can never inject `NaN`/`inf` energy.
 //! * `f32` arithmetic throughout mirrors the WESL/GPU twin bit-for-bit.
-//!   Transcendental functions go through [`bevy_math::ops`]; `sqrt` uses the
+//!   Transcendental functions go through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent `f32::sqrt`.
 //!
 //! # References
@@ -43,8 +43,8 @@
 //! * Burley 2012, *Physically-Based Shading at Disney* — the anisotropic
 //!   parameterisation used by [`crate::gi::anisotropy::remap`].
 
-use bevy_math::Vec3;
 use core::f32::consts::PI;
+use prism_math::Vec3;
 
 /// Minimum GGX `alpha`.  A perfectly smooth mirror would make `alpha = 0`, which
 /// turns `D` into a Dirac delta and divides by zero in the normalisation;
@@ -219,8 +219,8 @@ pub fn smith_g2_local(wo: Vec3, wi: Vec3, alpha_t: f32, alpha_b: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::ops;
     use core::f32::consts::TAU;
+    use prism_math::ops;
 
     /// Canonical identity tangent frame: tangent `+X`, bitangent `+Y`, normal
     /// `+Z`.  Lets the tests feed tangent-space vectors directly to the

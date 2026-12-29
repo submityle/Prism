@@ -7,13 +7,14 @@
 
 use super::contract::{
     BackendCaps, BackendError, BackendRuntime, BackendRuntimeError, CancelAck, ExecModel,
-    LatencyClass, PollState, RayBackend, RayHit, SubmissionToken, TraceKind, TraceQuery,
-    TraceSubmission,
+    HitCoordinateEncoding, HitGeometryIdentity, HitInstanceIdentity, HitMaterialIdentity,
+    HitSceneEpoch, HitTableIdentity, LatencyClass, PollState, RayBackend, RayHit, RayHitIdentity,
+    StablePrimitiveIdentity, SubmissionToken, TraceKind, TraceQuery, TraceSubmission,
+    TriangleBarycentrics, INVALID_HIT_INDEX,
 };
 use alloc::vec;
 use alloc::vec::Vec;
 
-const NO_MATERIAL: u32 = u32::MAX;
 const EPSILON: f32 = 1.0e-6;
 
 /// An axis-aligned primitive accepted by [`SwBvhBackend`].
@@ -428,7 +429,7 @@ impl SwBvhBackend {
     }
 
     fn trace(&self, query: TraceQuery) -> RayHit {
-        let mut nearest: Option<(f32, usize, u32, [f32; 3])> = None;
+        let mut nearest: Option<(f32, usize, u32, [f32; 3], TriangleBarycentrics)> = None;
         let Some(root) = self.root else {
             return miss(query);
         };
@@ -450,13 +451,20 @@ impl SwBvhBackend {
                     query.t_max,
                 ) {
                     let (material, radiance) = primitive_material(self.primitives[primitive_index]);
+                    let barycentrics = primitive_coordinates(
+                        self.primitives[primitive_index],
+                        query.origin,
+                        query.direction,
+                        query.t_max,
+                    );
                     let should_replace = nearest.is_none_or(|current| {
                         distance < current.0 - EPSILON
                             || ((distance - current.0).abs() <= EPSILON
                                 && primitive_index < current.1)
                     });
                     if should_replace {
-                        nearest = Some((distance, primitive_index, material, radiance));
+                        nearest =
+                            Some((distance, primitive_index, material, radiance, barycentrics));
                     }
                 }
             } else {
@@ -469,14 +477,19 @@ impl SwBvhBackend {
             }
         }
         match nearest {
-            Some((depth, _, material, radiance)) => RayHit {
+            Some((depth, primitive_index, material, radiance, barycentrics)) => RayHit {
                 radiance: match query.kind {
                     TraceKind::Shadow | TraceKind::Occlusion => [0.0; 3],
                     TraceKind::Diffuse | TraceKind::Specular => radiance,
                     TraceKind::Volumetric => [0.0; 3],
                 },
                 depth,
-                material,
+                identity: primitive_hit_identity(
+                    self.primitives[primitive_index],
+                    primitive_index,
+                    material,
+                    barycentrics,
+                ),
                 bias_bound: 0.0,
                 variance: 0.0,
             },
@@ -922,12 +935,39 @@ fn intersect_primitive(
     }
 }
 
+fn primitive_coordinates(
+    primitive: Primitive,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    t_max: f32,
+) -> TriangleBarycentrics {
+    match primitive {
+        Primitive::Aabb(_) => TriangleBarycentrics::new(0.0, 0.0),
+        Primitive::Triangle(value) => {
+            intersect_triangle_coordinates(value, origin, direction, t_max)
+                .map_or(TriangleBarycentrics::new(0.0, 0.0), |(_, u, v)| {
+                    TriangleBarycentrics::new(u, v)
+                })
+        }
+    }
+}
+
 fn intersect_triangle(
     triangle: TrianglePrimitive,
     origin: [f32; 3],
     direction: [f32; 3],
     t_max: f32,
 ) -> Option<f32> {
+    intersect_triangle_coordinates(triangle, origin, direction, t_max)
+        .map(|(distance, _, _)| distance)
+}
+
+fn intersect_triangle_coordinates(
+    triangle: TrianglePrimitive,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    t_max: f32,
+) -> Option<(f32, f32, f32)> {
     let edge1 = sub(triangle.b, triangle.a);
     let edge2 = sub(triangle.c, triangle.a);
     let p = cross(direction, edge2);
@@ -947,7 +987,45 @@ fn intersect_triangle(
         return None;
     }
     let distance = dot(edge2, q) * inverse;
-    (distance > EPSILON && distance <= t_max).then_some(distance)
+    (distance > EPSILON && distance <= t_max).then_some((distance, u, v))
+}
+
+fn primitive_hit_identity(
+    primitive: Primitive,
+    primitive_index: usize,
+    material: u32,
+    barycentrics: TriangleBarycentrics,
+) -> RayHitIdentity {
+    let primitive_index = primitive_index as u32;
+    let (triangle_index, coordinate_encoding) = match primitive {
+        Primitive::Aabb(_) => (INVALID_HIT_INDEX, HitCoordinateEncoding::PRIMITIVE_LOCAL_UV),
+        Primitive::Triangle(_) => (
+            primitive_index,
+            HitCoordinateEncoding::TRIANGLE_BARYCENTRIC_UV,
+        ),
+    };
+    RayHitIdentity {
+        primitive: StablePrimitiveIdentity::new(u64::from(primitive_index)),
+        instance: HitInstanceIdentity {
+            handle: HitTableIdentity::new(0, 1),
+            transform_revision: 1,
+        },
+        geometry: HitGeometryIdentity {
+            handle: HitTableIdentity::new(primitive_index, 1),
+            geometry_revision: 1,
+            attribute_revision: 1,
+            primitive_row: primitive_index,
+            attribute_row: primitive_index,
+        },
+        material: HitMaterialIdentity {
+            handle: HitTableIdentity::new(material, 1),
+            revision: 1,
+        },
+        triangle_index,
+        coordinate_encoding,
+        barycentrics,
+        scene_epoch: HitSceneEpoch::new(1),
+    }
 }
 
 fn miss(query: TraceQuery) -> RayHit {
@@ -957,7 +1035,7 @@ fn miss(query: TraceQuery) -> RayHit {
             TraceKind::Diffuse | TraceKind::Specular | TraceKind::Volumetric => [0.0; 3],
         },
         depth: query.t_max,
-        material: NO_MATERIAL,
+        identity: RayHitIdentity::INVALID,
         bias_bound: 0.0,
         variance: 0.0,
     }
@@ -1043,8 +1121,23 @@ mod tests {
             backend.poll(submission.token, 2, 4, &mut out),
             PollState::Ready
         );
-        assert_eq!(out[0].expect("hit").material, 7);
-        assert_eq!(out[1].expect("miss result").material, NO_MATERIAL);
+        assert_eq!(
+            out[0].expect("hit").identity.material.handle,
+            HitTableIdentity::new(7, 1)
+        );
+        assert_eq!(
+            out[0].expect("hit").identity.coordinate_encoding,
+            HitCoordinateEncoding::PRIMITIVE_LOCAL_UV
+        );
+        assert_eq!(
+            out[0].expect("hit").identity.triangle_index,
+            INVALID_HIT_INDEX
+        );
+        assert_eq!(out[0].expect("hit").identity.validate(), Ok(()));
+        assert_eq!(
+            out[1].expect("miss result").identity,
+            RayHitIdentity::INVALID
+        );
         assert_eq!(out[0].expect("hit").radiance, [0.2, 0.4, 0.8]);
     }
 
@@ -1073,22 +1166,47 @@ mod tests {
         assert_eq!(first.state, PollState::Partial);
         assert!(first.results[0].is_none());
         assert!(first.results[1].is_none());
-        assert_eq!(first.results[2].expect("third query completed").material, 7);
+        assert_eq!(
+            first.results[2]
+                .expect("third query completed")
+                .identity
+                .material
+                .handle,
+            HitTableIdentity::new(7, 1)
+        );
         let second = scheduler.poll_batch(submission.token, 11, 10);
         assert_eq!(second.state, PollState::Partial);
         assert_eq!(
-            second.results[0].expect("first query completed").material,
-            7
+            second.results[0]
+                .expect("first query completed")
+                .identity
+                .material
+                .handle,
+            HitTableIdentity::new(7, 1)
         );
         assert!(second.results[1].is_none());
         let third = scheduler.poll_batch(submission.token, 11, 10);
         assert_eq!(third.state, PollState::Ready);
-        assert_eq!(third.results[0].expect("first result retained").material, 7);
         assert_eq!(
-            third.results[1].expect("second result retained").material,
-            NO_MATERIAL
+            third.results[0]
+                .expect("first result retained")
+                .identity
+                .material
+                .handle,
+            HitTableIdentity::new(7, 1)
         );
-        assert_eq!(third.results[2].expect("third result retained").material, 7);
+        assert_eq!(
+            third.results[1].expect("second result retained").identity,
+            RayHitIdentity::INVALID
+        );
+        assert_eq!(
+            third.results[2]
+                .expect("third result retained")
+                .identity
+                .material
+                .handle,
+            HitTableIdentity::new(7, 1)
+        );
         assert_eq!(third.slot_base, 100);
     }
 

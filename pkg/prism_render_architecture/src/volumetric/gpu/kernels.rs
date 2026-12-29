@@ -18,19 +18,19 @@
 //! allocation, so the descriptor table is a pure deterministic function of a
 //! [`VolumetricKernel`] tag.
 //!
-//! **Device-verified twin, perf still to calibrate.** The `WESL` kernels these
+//! **Shader-twin, capability-gated tile policy.** The `WESL` kernels these
 //! descriptors anticipate are authored in `shaders/volumetric_clouds.wesl` and
 //! compile + type-check through the render-world `ShaderCache` / `wesl`
 //! pipeline (see `prism_render_scene::shading::volumetric_clouds`), and each
 //! [`VolumetricKernel::wesl_entry_point`] name is pinned against a live
-//! `@compute fn` in that twin — so a rename or a lost kernel is caught before
-//! it reaches the device. Those kernels are dispatched by that render node and
-//! pass on-device Metal parity, so the entry points and tiles are exercised on
-//! real hardware. The workgroup tiles below (a 4x4x4 voxel brick for the 3D
-//! density/`LUT` bakes, an 8x8 tile for the 2D screen/shadow passes) are the
-//! tiles the twin declares; they are correct but **not yet perf-tuned**, and
-//! must still be re-profiled against real captures to settle the final tile
-//! sizes.
+//! `@compute fn` in that twin. Those kernels are dispatched by that render node
+//! and have dedicated on-device parity tests for hardware runs. The workgroup
+//! tiles below are the shader ABI: a 4x4x4
+//! voxel brick for the 3D density/`LUT` bakes and an 8x8 tile for the 2D
+//! screen/shadow passes. [`ComputeWorkgroupLimits`] makes the portability rule
+//! explicit: the exact shader tile is selected only when the adapter admits
+//! every axis and the total invocation count. This is a capability policy, not
+//! an unverified claim that one tile is fastest on every architecture.
 
 /// The bind-group resource counts a kernel declares, grouped by binding class.
 ///
@@ -107,6 +107,100 @@ impl WorkgroupSize {
     pub fn is_brick(self) -> bool {
         self.x > 1 && self.y > 1 && self.z > 1
     }
+
+    /// Returns `true` when this shader-declared tile fits the adapter's
+    /// per-axis and total-invocation limits.
+    #[must_use]
+    pub fn fits(self, limits: ComputeWorkgroupLimits) -> bool {
+        self.is_nonzero()
+            && self.x <= limits.max_workgroup_size_x
+            && self.y <= limits.max_workgroup_size_y
+            && self.z <= limits.max_workgroup_size_z
+            && u128::from(self.x)
+                .saturating_mul(u128::from(self.y))
+                .saturating_mul(u128::from(self.z))
+                <= u128::from(limits.max_invocations_per_workgroup)
+    }
+}
+
+/// Compute limits relevant to the fixed workgroup ABI used by the volumetric
+/// cloud shaders. This mirrors the corresponding WebGPU limits without making
+/// the architecture crate depend on `wgpu`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ComputeWorkgroupLimits {
+    /// Maximum invocations in one compute workgroup.
+    pub max_invocations_per_workgroup: u32,
+    /// Maximum X dimension of one workgroup.
+    pub max_workgroup_size_x: u32,
+    /// Maximum Y dimension of one workgroup.
+    pub max_workgroup_size_y: u32,
+    /// Maximum Z dimension of one workgroup.
+    pub max_workgroup_size_z: u32,
+    /// Maximum workgroups in one dispatch dimension.
+    pub max_workgroups_per_dimension: u32,
+}
+
+impl ComputeWorkgroupLimits {
+    /// Creates a limit record from a live backend's compute limits.
+    #[must_use]
+    pub const fn new(
+        max_invocations_per_workgroup: u32,
+        max_workgroup_size_x: u32,
+        max_workgroup_size_y: u32,
+        max_workgroup_size_z: u32,
+        max_workgroups_per_dimension: u32,
+    ) -> Self {
+        Self {
+            max_invocations_per_workgroup,
+            max_workgroup_size_x,
+            max_workgroup_size_y,
+            max_workgroup_size_z,
+            max_workgroups_per_dimension,
+        }
+    }
+
+    /// The WebGPU baseline used for backend-neutral planning tests.
+    #[must_use]
+    pub const fn webgpu_baseline() -> Self {
+        Self::new(256, 256, 256, 64, 65_535)
+    }
+
+    /// Returns `true` when a dispatch's group counts fit the adapter's
+    /// per-dimension dispatch limit.
+    #[must_use]
+    pub const fn dispatch_fits(self, groups: (u32, u32, u32)) -> bool {
+        groups.0 <= self.max_workgroups_per_dimension
+            && groups.1 <= self.max_workgroups_per_dimension
+            && groups.2 <= self.max_workgroups_per_dimension
+    }
+}
+
+/// Why a shader-declared volumetric workgroup cannot run on an adapter.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WorkgroupSupportFailure {
+    /// One of the declared axes is zero.
+    ZeroAxis,
+    /// The X axis exceeds the adapter limit.
+    XAxis,
+    /// The Y axis exceeds the adapter limit.
+    YAxis,
+    /// The Z axis exceeds the adapter limit.
+    ZAxis,
+    /// The product of the axes exceeds the adapter invocation limit.
+    Invocations,
+}
+
+/// A kernel whose exact shader tile is not admitted by the live adapter.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct WorkgroupSupportError {
+    /// Kernel that could not be scheduled.
+    pub kernel: VolumetricKernel,
+    /// Exact tile declared by that kernel's shader.
+    pub workgroup: WorkgroupSize,
+    /// Adapter limits used for the decision.
+    pub limits: ComputeWorkgroupLimits,
+    /// First failed capability check.
+    pub failure: WorkgroupSupportFailure,
 }
 
 /// The shape of the index space a kernel is dispatched over.
@@ -235,6 +329,52 @@ impl VolumetricKernel {
         }
     }
 
+    /// Selects this kernel's exact shader tile after checking live adapter
+    /// limits. There is no silent smaller/larger fallback: changing a
+    /// `@workgroup_size` requires a different compiled shader variant.
+    pub fn select_workgroup(
+        self,
+        limits: ComputeWorkgroupLimits,
+    ) -> Result<WorkgroupSize, WorkgroupSupportError> {
+        let workgroup = self.descriptor().workgroup;
+        let failure = if !workgroup.is_nonzero() {
+            Some(WorkgroupSupportFailure::ZeroAxis)
+        } else if workgroup.x > limits.max_workgroup_size_x {
+            Some(WorkgroupSupportFailure::XAxis)
+        } else if workgroup.y > limits.max_workgroup_size_y {
+            Some(WorkgroupSupportFailure::YAxis)
+        } else if workgroup.z > limits.max_workgroup_size_z {
+            Some(WorkgroupSupportFailure::ZAxis)
+        } else if u128::from(workgroup.x)
+            .saturating_mul(u128::from(workgroup.y))
+            .saturating_mul(u128::from(workgroup.z))
+            > u128::from(limits.max_invocations_per_workgroup)
+        {
+            Some(WorkgroupSupportFailure::Invocations)
+        } else {
+            None
+        };
+        match failure {
+            Some(failure) => Err(WorkgroupSupportError {
+                kernel: self,
+                workgroup,
+                limits,
+                failure,
+            }),
+            None => Ok(workgroup),
+        }
+    }
+
+    /// Validates every shader tile in stable frame order.
+    pub fn validate_workgroups(
+        limits: ComputeWorkgroupLimits,
+    ) -> Result<(), WorkgroupSupportError> {
+        for kernel in Self::ALL {
+            kernel.select_workgroup(limits)?;
+        }
+        Ok(())
+    }
+
     /// Returns `true` when the pass writes a resource a later pass in the same
     /// frame reads (the bake/advection/march producers), so the frame plan must
     /// insert a barrier before its consumer. The two terminal resolves
@@ -256,10 +396,11 @@ impl VolumetricKernel {
 
     /// The full dispatch contract for this kernel.
     ///
-    /// The workgroup tiles are design targets (module doc): the 3D density and
-    /// `LUT` bakes use a 4x4x4 voxel brick, and the 2D screen / shadow passes
-    /// use an 8x8 tile. Every descriptor binds at least one resource and has a
-    /// non-zero tile, which the `CPU` tests enforce.
+    /// The workgroup tiles are the exact shader ABI: the 3D density and `LUT`
+    /// bakes use a 4x4x4 voxel brick, and the 2D screen / shadow passes use an
+    /// 8x8 tile. Every descriptor binds at least one resource and has a
+    /// non-zero tile, which the `CPU` tests enforce; live adapters are checked
+    /// with [`Self::select_workgroup`].
     #[must_use]
     pub fn descriptor(self) -> KernelDescriptor {
         let brick = WorkgroupSize { x: 4, y: 4, z: 4 };
@@ -382,7 +523,8 @@ pub fn linear_group_count(invocations: u32, group: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        linear_group_count, BindGroupLayout, DispatchDomain, VolumetricKernel, WorkgroupSize,
+        linear_group_count, BindGroupLayout, ComputeWorkgroupLimits, DispatchDomain,
+        VolumetricKernel, WorkgroupSize, WorkgroupSupportFailure,
     };
     use alloc::collections::BTreeSet;
 
@@ -499,6 +641,44 @@ mod tests {
         assert_eq!(linear_group_count(65, 64), 2);
         assert_eq!(linear_group_count(128, 64), 2);
         assert_eq!(linear_group_count(u32::MAX, 1), u32::MAX);
+    }
+
+    #[test]
+    fn exact_shader_tiles_fit_the_webgpu_baseline() {
+        let limits = ComputeWorkgroupLimits::webgpu_baseline();
+        assert_eq!(VolumetricKernel::validate_workgroups(limits), Ok(()));
+        for kernel in VolumetricKernel::ALL {
+            let tile = kernel.select_workgroup(limits).unwrap();
+            assert!(tile.fits(limits));
+            assert_eq!(tile.invocations_per_group(), 64);
+        }
+    }
+
+    #[test]
+    fn policy_rejects_an_adapter_that_cannot_host_the_3d_tile() {
+        let limits = ComputeWorkgroupLimits::new(32, 256, 256, 64, 65_535);
+        let error = VolumetricKernel::NoiseBake
+            .select_workgroup(limits)
+            .unwrap_err();
+        assert_eq!(error.failure, WorkgroupSupportFailure::Invocations);
+        assert_eq!(error.workgroup, WorkgroupSize { x: 4, y: 4, z: 4 });
+    }
+
+    #[test]
+    fn policy_checks_each_axis_before_invocation_count() {
+        let limits = ComputeWorkgroupLimits::new(256, 8, 8, 2, 65_535);
+        let error = VolumetricKernel::NoiseBake
+            .select_workgroup(limits)
+            .unwrap_err();
+        assert_eq!(error.failure, WorkgroupSupportFailure::ZAxis);
+    }
+
+    #[test]
+    fn dispatch_limit_is_explicit_and_independent_of_tile_support() {
+        let limits = ComputeWorkgroupLimits::new(64, 8, 8, 4, 7);
+        assert!(VolumetricKernel::validate_workgroups(limits).is_ok());
+        assert!(limits.dispatch_fits((7, 7, 7)));
+        assert!(!limits.dispatch_fits((8, 7, 7)));
     }
 
     #[test]

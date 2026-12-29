@@ -15,7 +15,7 @@ pub mod clip;
 pub mod mirror;
 pub mod sample;
 
-use bevy_math::{Mat4, Vec3};
+use prism_math::{Mat4, Vec3};
 
 use clip::oblique_near_clip;
 use mirror::Plane;
@@ -45,7 +45,7 @@ pub fn mirrored_view_projection(clip_from_world: &Mat4, plane: &Plane) -> Mat4 {
 /// oblique clip is applied to the mirrored projection; pass the mirrored
 /// projection matrix (not the full world VP) as `mirror_proj`.
 #[inline]
-pub fn mirrored_projection_with_clip(mirror_proj: &Mat4, plane_view: bevy_math::Vec4) -> Mat4 {
+pub fn mirrored_projection_with_clip(mirror_proj: &Mat4, plane_view: prism_math::Vec4) -> Mat4 {
     oblique_near_clip(*mirror_proj, plane_view)
 }
 
@@ -109,10 +109,10 @@ mod tests {
         let f = 1.0 / (fov_y * 0.5).tan();
         let r = far / (near - far);
         Mat4::from_cols(
-            bevy_math::Vec4::new(f / aspect, 0.0, 0.0, 0.0),
-            bevy_math::Vec4::new(0.0, f, 0.0, 0.0),
-            bevy_math::Vec4::new(0.0, 0.0, r, -1.0),
-            bevy_math::Vec4::new(0.0, 0.0, near * far / (near - far), 0.0),
+            prism_math::Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+            prism_math::Vec4::new(0.0, f, 0.0, 0.0),
+            prism_math::Vec4::new(0.0, 0.0, r, -1.0),
+            prism_math::Vec4::new(0.0, 0.0, near * far / (near - far), 0.0),
         )
     }
 
@@ -123,10 +123,10 @@ mod tests {
         let right = fwd.cross(up).normalize();
         let u = right.cross(fwd);
         Mat4::from_cols(
-            bevy_math::Vec4::new(right.x, u.x, -fwd.x, 0.0),
-            bevy_math::Vec4::new(right.y, u.y, -fwd.y, 0.0),
-            bevy_math::Vec4::new(right.z, u.z, -fwd.z, 0.0),
-            bevy_math::Vec4::new(-right.dot(eye), -u.dot(eye), fwd.dot(eye), 1.0),
+            prism_math::Vec4::new(right.x, u.x, -fwd.x, 0.0),
+            prism_math::Vec4::new(right.y, u.y, -fwd.y, 0.0),
+            prism_math::Vec4::new(right.z, u.z, -fwd.z, 0.0),
+            prism_math::Vec4::new(-right.dot(eye), -u.dot(eye), fwd.dot(eye), 1.0),
         )
     }
 
@@ -215,7 +215,7 @@ mod tests {
             assert!(clipped.col(c).is_finite());
         }
         // Non-finite plane -> unchanged projection.
-        let bad = bevy_math::Vec4::new(f32::NAN, 0.0, 1.0, 1.0);
+        let bad = prism_math::Vec4::new(f32::NAN, 0.0, 1.0, 1.0);
         let same = mirrored_projection_with_clip(&proj, bad);
         for c in 0..4 {
             assert!((same.col(c) - proj.col(c)).length() < 1e-6);

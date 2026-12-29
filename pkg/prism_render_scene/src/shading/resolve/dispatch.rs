@@ -18,7 +18,10 @@ use bevy_render::{
     view::ExtractedView,
 };
 
-use crate::{ClusterBindGroup, LightBindGroup, MaterialBindGroup};
+use crate::{
+    scene_lighting::{ClusterBindGroup, LightBindGroup},
+    MaterialBindGroup,
+};
 
 use super::super::shadow::ShadowBindGroup;
 
@@ -90,9 +93,10 @@ pub(crate) fn dispatch_shading_resolve(
     if prefilter_bind_groups.source.is_some() {
         flags |= RESOLVE_FLAG_IBL_SPECULAR;
     }
-    // §17.4 single-lobe sampling: the policy is derived once per pass from the
-    // host's tier (P1-e budget) and reaches the shader as one word, so the CPU
-    // and GPU cannot disagree about which tier is active.
+    // §17.4 single-lobe sampling: this parameter is the immutable quality-tier
+    // ceiling. The group 7 / binding 9 budget uniform can lower it at runtime;
+    // keeping the two inputs distinct proves the production shader consumes the
+    // uploaded effective budget rather than receiving the same result twice.
     let lobe_policy =
         prism_render_shading::LobeSamplingPolicy::for_quality(settings.shading_quality);
     let mut params = GpuShadingResolveParams {
@@ -126,8 +130,9 @@ pub(crate) fn dispatch_shading_resolve(
     // this view, else the pass-owned fallbacks with the uniform's `enable`
     // bit clear so the shader stays on the cascaded-shadow path.
     pass.set_bind_group(6, &groups.vsm, &[]);
-    // group 7: area lights (0..2) + independent shade-cache consumer (3..8).
-    // Each subsystem independently supplies real or disabled fallback resources.
+    // group 7: area lights (0..2) + independent shade-cache consumer (3..8) +
+    // the effective lobe-budget uniform (9). Each subsystem independently
+    // supplies real or disabled fallback resources.
     pass.set_bind_group(7, &groups.area, &[]);
 
     let stride = size_of::<GpuShadingDispatchArgs>() as u64;

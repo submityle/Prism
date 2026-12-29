@@ -1,6 +1,6 @@
 use prism_render_graph::frame_graph::{
     AccessKind, GpuFrameGraphBuilder, PassDescriptor, QueueClass, ResourceAccess,
-    ResourceDescriptor, ResourceLifetime,
+    ResourceDescriptor, ResourceId, ResourceLifetime,
 };
 
 use super::composition::{CompositionPlane, COMPOSITION_PASS_NAME};
@@ -244,7 +244,7 @@ fn resource(
     graph: &mut GpuFrameGraphBuilder,
     name: &'static str,
     lifetime: ResourceLifetime,
-) -> prism_render_graph::frame_graph::ResourceId {
+) -> ResourceId {
     graph.add_resource(ResourceDescriptor {
         name: name.into(),
         lifetime,
@@ -284,10 +284,7 @@ fn logical_resource_index(graph: &GpuFrameGraphBuilder, resource_index: usize) -
     (texture, local_index)
 }
 
-fn access(
-    resource: prism_render_graph::frame_graph::ResourceId,
-    kind: AccessKind,
-) -> ResourceAccess {
+fn access(resource: ResourceId, kind: AccessKind) -> ResourceAccess {
     ResourceAccess { resource, kind }
 }
 

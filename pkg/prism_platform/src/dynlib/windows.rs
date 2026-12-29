@@ -18,7 +18,7 @@ use std::path::Path;
 use super::{DynlibError, Result};
 
 type Hmodule = *mut c_void;
-type Farproc = *mut c_void;
+type Farproc = *const c_void;
 
 #[expect(
     unsafe_code,
@@ -82,7 +82,7 @@ pub(super) fn symbol(handle: &Handle, name: &str) -> Result<NonNull<c_void>> {
     // SAFETY: `handle.module` is a live module handle; `c_name` is a valid
     // NUL-terminated ANSI symbol name. The result is validated against null.
     let proc = unsafe { GetProcAddress(handle.module.as_ptr(), c_name.as_ptr().cast::<u8>()) };
-    match NonNull::new(proc) {
+    match NonNull::new(proc.cast_mut()) {
         Some(ptr) => Ok(ptr),
         None => Err(DynlibError::SymbolNotFound(name.to_string())),
     }

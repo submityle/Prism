@@ -29,7 +29,7 @@
 //!   escapes and no out-of-range cell index is produced.
 
 use alloc::vec::Vec;
-use bevy_math::{UVec3, Vec3};
+use prism_math::{UVec3, Vec3};
 
 /// A world-space axis-aligned bounding box.
 ///

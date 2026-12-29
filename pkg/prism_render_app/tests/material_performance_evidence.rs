@@ -630,21 +630,10 @@ fn validate(evidence: &Evidence) -> Result<(), String> {
     }
 
     let resolution = field("resolution")?;
-    let (width, height) = resolution
-        .split_once('x')
-        .ok_or_else(|| "resolution must be WIDTHxHEIGHT".to_owned())?;
-    if width
-        .parse::<u32>()
-        .ok()
-        .filter(|value| *value > 0)
-        .is_none()
-        || height
-            .parse::<u32>()
-            .ok()
-            .filter(|value| *value > 0)
-            .is_none()
-    {
-        return Err("resolution must contain positive dimensions".into());
+    if resolution != format!("{FRAME_WIDTH}x{FRAME_HEIGHT}") {
+        return Err(format!(
+            "resolution must match the fixed {CONTENT} workload ({FRAME_WIDTH}x{FRAME_HEIGHT}), got {resolution:?}"
+        ));
     }
 
     let warmup = field("warmup")?
@@ -677,6 +666,36 @@ fn validate(evidence: &Evidence) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+// The budget owner supplies the target independently of the evidence file.
+// This checks metadata compatibility; it does not attest the capture hardware.
+fn validate_budget_target(
+    evidence: &Evidence,
+    expected_commit: &str,
+    expected_backend: &str,
+    expected_adapter: &str,
+) -> Result<(), String> {
+    for (name, expected) in [
+        ("commit", expected_commit),
+        ("backend", expected_backend),
+        ("adapter", expected_adapter),
+    ] {
+        let actual = &evidence.fields[name];
+        // The sampler emits Debug names (e.g. Metal); the artifact docs also
+        // show lowercase API names. Adapter names and commits remain exact.
+        let matches = if name == "backend" {
+            actual.eq_ignore_ascii_case(expected)
+        } else {
+            actual == expected
+        };
+        if !matches {
+            return Err(format!(
+                "{name} does not match the budget target: expected {expected:?}, got {actual:?}"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -720,30 +739,51 @@ fn metric_percentiles(evidence: &Evidence, metric: &str) -> Percentiles {
 }
 
 fn assert_budgets(evidence: &Evidence) {
-    for (metric_name, env_name, percentile_name) in [
-        ("frame_cpu_wall_ns", "PRISM_MATERIAL_CPU_P50_MAX_NS", "p50"),
-        ("frame_cpu_wall_ns", "PRISM_MATERIAL_CPU_P95_MAX_NS", "p95"),
-        ("frame_cpu_wall_ns", "PRISM_MATERIAL_CPU_P99_MAX_NS", "p99"),
+    for (metric_name, env_name, percentile_name, unit) in [
+        ("frame_cpu_wall_ns", "PRISM_MATERIAL_CPU_P50_MAX_NS", "p50", "ns"),
+        ("frame_cpu_wall_ns", "PRISM_MATERIAL_CPU_P95_MAX_NS", "p95", "ns"),
+        ("frame_cpu_wall_ns", "PRISM_MATERIAL_CPU_P99_MAX_NS", "p99", "ns"),
         (
             "frame_gpu_timestamp_ns",
             "PRISM_MATERIAL_GPU_P50_MAX_NS",
             "p50",
+            "ns",
         ),
         (
             "frame_gpu_timestamp_ns",
             "PRISM_MATERIAL_GPU_P95_MAX_NS",
             "p95",
+            "ns",
         ),
         (
             "frame_gpu_timestamp_ns",
             "PRISM_MATERIAL_GPU_P99_MAX_NS",
             "p99",
+            "ns",
+        ),
+        (
+            "material_upload_bytes",
+            "PRISM_MATERIAL_UPLOAD_P50_MAX_BYTES",
+            "p50",
+            "bytes",
+        ),
+        (
+            "material_upload_bytes",
+            "PRISM_MATERIAL_UPLOAD_P95_MAX_BYTES",
+            "p95",
+            "bytes",
+        ),
+        (
+            "material_upload_bytes",
+            "PRISM_MATERIAL_UPLOAD_P99_MAX_BYTES",
+            "p99",
+            "bytes",
         ),
     ] {
         let budget = std::env::var(env_name)
-            .unwrap_or_else(|_| panic!("set {env_name} to an agreed nanosecond budget"))
+            .unwrap_or_else(|_| panic!("set {env_name} to an agreed {unit} budget"))
             .parse::<u64>()
-            .unwrap_or_else(|_| panic!("{env_name} must be an unsigned nanosecond budget"));
+            .unwrap_or_else(|_| panic!("{env_name} must be an unsigned {unit} budget"));
         let percentiles = metric_percentiles(evidence, metric_name);
         let actual = match percentile_name {
             "p50" => percentiles.p50,
@@ -766,9 +806,9 @@ fn complete_artifact() -> String {
          content,native_unlit_quad_v1\n\
          capture_scope,production_native_material_frame\n\
          producer,prism_native_material_frame_capture_v1\n\
-         backend,metal\n\
+         backend,Metal\n\
          adapter,physical-gpu\n\
-         resolution,1280x720\n\
+         resolution,64x64\n\
          warmup,30\n\
          samples,60\n\
          timestamp_source,gpu_timestamp_query\n\
@@ -792,6 +832,39 @@ fn raw_material_artifact_recomputes_real_percentiles() {
         metric_percentiles(&evidence, "frame_gpu_timestamp_ns").p95,
         108_000
     );
+}
+
+#[test]
+fn material_artifact_must_match_the_approved_budget_target() {
+    let artifact = complete_artifact();
+    let expected_commit = "0123456789abcdef0123456789abcdef01234567";
+    let check_target = |evidence: &Evidence| {
+        validate_budget_target(evidence, expected_commit, "metal", "physical-gpu")
+    };
+    check_target(&parse(&artifact).expect("complete artifact"))
+        .expect("the approved target matches the producer's metadata");
+
+    for (field, original, replacement) in [
+        ("commit", expected_commit, "fedcba9876543210"),
+        ("backend", "Metal", "Vulkan"),
+        ("adapter", "physical-gpu", "different-gpu"),
+    ] {
+        let other = artifact.replace(
+            &format!("{field},{original}\n"),
+            &format!("{field},{replacement}\n"),
+        );
+        let evidence = parse(&other).expect("a different target is still structurally valid");
+        let error =
+            check_target(&evidence).expect_err("different target must not use these budgets");
+        assert!(error.starts_with(field), "unexpected error: {error}");
+    }
+}
+
+#[test]
+fn material_artifact_must_use_the_fixed_workload_resolution() {
+    let artifact = complete_artifact().replace("resolution,64x64", "resolution,1280x720");
+    let error = parse(&artifact).expect_err("another resolution is not the fixed workload");
+    assert!(error.contains("resolution"), "unexpected error: {error}");
 }
 
 #[test]
@@ -1215,13 +1288,21 @@ fn write_real_production_native_material_artifact() {
 
 /// Run with a real production-native-material artifact, for example:
 ///
-/// `PRISM_REQUIRE_GPU=1 PRISM_MATERIAL_EXPECTED_COMMIT=$(git rev-parse HEAD)
-/// PRISM_MATERIAL_PERF_EVIDENCE=/abs/path/evidence.csv
-/// PRISM_MATERIAL_CPU_P50_MAX_NS=... PRISM_MATERIAL_CPU_P95_MAX_NS=...
-/// PRISM_MATERIAL_CPU_P99_MAX_NS=... PRISM_MATERIAL_GPU_P50_MAX_NS=...
-/// PRISM_MATERIAL_GPU_P95_MAX_NS=... PRISM_MATERIAL_GPU_P99_MAX_NS=...
-/// cargo test -p prism_render_app --test material_performance_evidence
-/// material_gpu_performance_evidence_gate -- --ignored --nocapture`
+/// ```sh
+/// PRISM_REQUIRE_GPU=1 PRISM_MATERIAL_EXPECTED_COMMIT=$(git rev-parse HEAD) \
+/// PRISM_MATERIAL_EXPECTED_BACKEND=metal PRISM_MATERIAL_EXPECTED_ADAPTER='Apple M2' \
+/// PRISM_MATERIAL_PERF_EVIDENCE=/abs/path/evidence.csv \
+/// PRISM_MATERIAL_CPU_P50_MAX_NS=... PRISM_MATERIAL_CPU_P95_MAX_NS=... \
+/// PRISM_MATERIAL_CPU_P99_MAX_NS=... PRISM_MATERIAL_GPU_P50_MAX_NS=... \
+/// PRISM_MATERIAL_GPU_P95_MAX_NS=... PRISM_MATERIAL_GPU_P99_MAX_NS=... \
+/// PRISM_MATERIAL_UPLOAD_P50_MAX_BYTES=... PRISM_MATERIAL_UPLOAD_P95_MAX_BYTES=... \
+/// PRISM_MATERIAL_UPLOAD_P99_MAX_BYTES=... \
+/// cargo test -p prism_render_app --test material_performance_evidence \
+///   material_gpu_performance_evidence_gate -- --ignored --nocapture
+/// ```
+///
+/// Use the independently approved backend and exact adapter CSV spelling for
+/// the budgets, not values copied from the artifact being checked.
 #[test]
 #[ignore = "requires a timestamped production native-material artifact"]
 fn material_gpu_performance_evidence_gate() {
@@ -1232,6 +1313,10 @@ fn material_gpu_performance_evidence_gate() {
     );
     let expected_commit = std::env::var("PRISM_MATERIAL_EXPECTED_COMMIT")
         .expect("set PRISM_MATERIAL_EXPECTED_COMMIT to the tested HEAD revision");
+    let expected_backend = std::env::var("PRISM_MATERIAL_EXPECTED_BACKEND")
+        .expect("set PRISM_MATERIAL_EXPECTED_BACKEND to the backend approved for the budgets");
+    let expected_adapter = std::env::var("PRISM_MATERIAL_EXPECTED_ADAPTER")
+        .expect("set PRISM_MATERIAL_EXPECTED_ADAPTER to the adapter approved for the budgets");
     let path = std::env::var_os("PRISM_MATERIAL_PERF_EVIDENCE")
         .expect("set PRISM_MATERIAL_PERF_EVIDENCE to a collected artifact path");
     let path = Path::new(&path);
@@ -1239,10 +1324,13 @@ fn material_gpu_performance_evidence_gate() {
         fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let evidence = parse(&input)
         .unwrap_or_else(|error| panic!("invalid material performance evidence: {error}"));
-    assert_eq!(
-        evidence.fields["commit"], expected_commit,
-        "the artifact must be captured from the requested HEAD"
-    );
+    validate_budget_target(
+        &evidence,
+        &expected_commit,
+        &expected_backend,
+        &expected_adapter,
+    )
+    .unwrap_or_else(|error| panic!("incompatible material performance evidence: {error}"));
     assert_budgets(&evidence);
     eprintln!(
         "accepted material performance evidence: adapter={}, backend={}, samples={}, frame_gpu_p95_ns={}",

@@ -5,6 +5,7 @@
 //! shading dispatches, and keeps each SceneRhi lease alive until a tracked
 //! completion is confirmed.
 
+use bevy_asset::{uuid::Uuid, AssetId};
 use bevy_render::render_resource::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry,
     BindingResource, BindingType, BufferBinding, BufferBindingType, BufferSize,
@@ -33,6 +34,7 @@ use prism_render_driver::{
 use prism_render_driver_wgpu::WgpuQueue;
 use std::{fmt, sync::Arc};
 use thiserror::Error;
+use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
 
 use crate::fabric_domains::owners::HairRenderWorldOwner;
 use crate::fabric_runtime::{
@@ -315,6 +317,92 @@ pub(crate) struct HairRasterPipelineSet {
     shading: ComputePipeline,
 }
 
+/// Render-startup state for the unified coordinator's Hair producer.
+///
+/// A failed shader/pipeline admission remains an explicit error state. The
+/// coordinator never receives a fabricated Hair pass when this state is not
+/// ready.
+#[derive(Default)]
+pub(crate) struct HairRasterPipelineState {
+    pub(crate) pipelines: Option<HairRasterPipelineSet>,
+    pub(crate) error: Option<String>,
+}
+
+/// Per-frame Hair state owned by the single SceneFabric host.
+#[derive(Default)]
+pub(crate) struct HairRasterCoordinatorState {
+    pub(crate) gpu: HairRasterGpuState,
+    pub(crate) packet: Option<HairRasterDomainPacket>,
+    pub(crate) pending_adapter: Option<HairRasterBatchAdapter>,
+    pub(crate) in_flight: Vec<HairRasterBatchSubmission>,
+    pub(crate) last_error: Option<String>,
+}
+
+fn keep_wgsl(
+    _: &(),
+    source: ShaderCacheSource,
+    _: &ValidateShader,
+) -> Result<String, ShaderCacheError> {
+    match source {
+        ShaderCacheSource::Wgsl(source) => Ok(source),
+        ShaderCacheSource::SpirV(_) => unreachable!("hair raster source is WESL"),
+    }
+}
+
+fn compile_hair_raster_wgsl() -> Result<String, String> {
+    let mut cache = ShaderCache::new((), keep_wgsl);
+    let id = AssetId::Uuid {
+        uuid: Uuid::from_u128(0x5052_4953_4d5f_4841_4952_5f52_5354_0003),
+    };
+    cache.set_shader(
+        id,
+        Shader::from_wesl(
+            include_str!("shaders/hair_raster.wesl"),
+            "embedded://prism_render_scene/shaders/hair_raster.wesl",
+        ),
+    );
+    cache
+        .get(0, id, &[])
+        .map(|module| (*module).clone())
+        .map_err(|error| error.to_string())
+}
+
+/// Compiles the production Hair WESL and builds its six native pipelines once
+/// at RenderStartup. This is the same ShaderCache lowering used by the Hair
+/// GPU acceptance path; no WESL source is passed directly to `from_wgsl`.
+pub(crate) fn init_hair_raster_pipeline(world: &mut bevy_ecs::world::World) {
+    let wgsl = match compile_hair_raster_wgsl() {
+        Ok(wgsl) => wgsl,
+        Err(error) => {
+            world
+                .get_non_send_mut::<HairRasterPipelineState>()
+                .expect("HairRasterPipelineState must be initialized")
+                .error = Some(format!("Hair raster shader compilation failed: {error}"));
+            return;
+        }
+    };
+    let result = {
+        let Some(rhi) = world.get_resource::<SceneRhi>() else {
+            world
+                .get_non_send_mut::<HairRasterPipelineState>()
+                .expect("HairRasterPipelineState must be initialized")
+                .error = Some("SceneRhi is unavailable at Hair pipeline startup".into());
+            return;
+        };
+        HairRasterPipelineSet::from_wgsl(rhi, &wgsl)
+    };
+    let mut state = world
+        .get_non_send_mut::<HairRasterPipelineState>()
+        .expect("HairRasterPipelineState must be initialized");
+    match result {
+        Ok(pipelines) => {
+            state.pipelines = Some(pipelines);
+            state.error = None;
+        }
+        Err(error) => state.error = Some(format!("Hair raster pipeline creation failed: {error}")),
+    }
+}
+
 /// Failure while lowering compiled Hair raster WGSL into native pipelines.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum HairRasterPipelineError {
@@ -582,6 +670,12 @@ impl HairRasterDomainPacket {
     #[must_use]
     pub(crate) const fn frame(&self) -> u64 {
         self.adapter.frame()
+    }
+
+    /// Physical viewport extent carried by this admitted packet.
+    #[must_use]
+    pub(crate) const fn extent(&self) -> Extent3d {
+        self.adapter.extent
     }
 
     /// Content version carried by all resources in this packet.

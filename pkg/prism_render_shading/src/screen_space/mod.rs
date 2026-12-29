@@ -66,7 +66,7 @@ pub use temporal::{
     variance_clip_box, ClipResult, SsrTemporalParams,
 };
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// A fully evaluated screen-space reflection trace: the raw march plus the
 /// confidence weight that blends it over the IBL specular fallback.
@@ -99,7 +99,7 @@ pub fn trace_screen_space_reflection(
         return ScreenSpaceReflection {
             march: SsrMarchResult {
                 hit: false,
-                uv: bevy_math::Vec2::new(-1.0, -1.0),
+                uv: prism_math::Vec2::new(-1.0, -1.0),
                 depth: 0.0,
                 travel: 0.0,
                 iterations: 0,
@@ -138,7 +138,7 @@ pub fn trace_screen_space_reflection(
 mod tests {
     use super::*;
     use alloc::vec;
-    use bevy_math::{UVec2, Vec2};
+    use prism_math::{UVec2, Vec2};
 
     #[test]
     fn end_to_end_smooth_floor_reflects_and_trusts_the_hit() {

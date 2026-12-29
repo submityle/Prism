@@ -28,13 +28,13 @@
 //! # Conventions
 //! * Deterministic pure functions: no RNG, IO, GPU, global state, or `unsafe`.
 //! * Transcendental-free; the only non-trivial op is `floor` via
-//!   [`bevy_math::ops`] inside [`ign`]'s fractional part.
+//!   [`prism_math::ops`] inside [`ign`]'s fractional part.
 //! * Colours are linear-RGB [`Vec3`], sanitized to be finite and non-negative.
 //! * `strength` is clamped to `[0, 1]`; `strength = 0` is a strict identity.
 //! * `levels` is floored to `1`; the per-channel dither magnitude is bounded by
 //!   `strength / levels <= 1 / levels`.
 
-use bevy_math::{ops, IVec2, Vec3};
+use prism_math::{ops, IVec2, Vec3};
 
 /// Side length of the Bayer tile.
 pub const BAYER_SIZE: i32 = 8;

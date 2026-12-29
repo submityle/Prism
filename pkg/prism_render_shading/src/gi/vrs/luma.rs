@@ -30,7 +30,7 @@
 //!   allocation occurs.
 //! * Pure, deterministic, `no_std`-friendly: no RNG, IO, GPU, or `unsafe`.
 //! * Only `x.sqrt()` is needed for the standard deviation; no
-//!   [`bevy_math::ops`] transcendental is required.
+//!   [`prism_math::ops`] transcendental is required.
 //! * Defensive clamping is pervasive.  An empty tile, any non-finite sample, or
 //!   a non-positive mean (which would make the Weber ratio ill-defined) all
 //!   fall back to the finest rate [`ShadingRate::X1x1`] — shading more is never

@@ -4,10 +4,10 @@
 //! The seed kernel's streaming `RIS` draws point-emitter candidates towards
 //! each occupied cell's visible point (see `shaders/world_restir_seed.wesl`),
 //! so this module repacks the render world's resident extracted punctual lights
-//! (owned by the prism [`crate::lighting`] subsystem) into the frozen
+//! (owned by the renderer's native light-scene contract) into the frozen
 //! [`GpuWorldRestirLight`] layout and keeps them in a resident storage buffer
 //! the seed bind group binds. It mirrors the structure of
-//! [`crate::lighting::LightGpuBuffers`] — a `RawBufferVec` rebuilt and uploaded
+//! private light GPU buffers — a `RawBufferVec` rebuilt and uploaded
 //! every frame, padded with one neutral element so the storage binding is never
 //! zero-sized in an unlit scene — scaled to the single array the seed pass
 //! needs.
@@ -28,7 +28,7 @@ use bevy_render::{
     renderer::{RenderDevice, RenderQueue},
 };
 
-use crate::lighting::{ExtractedLights, GpuPunctualLight};
+use crate::scene_lighting::{GpuDirectionalLight, GpuPunctualLight, SceneLightInputs};
 
 use super::abi::GpuWorldRestirLight;
 use super::settings::PrismWorldRestirSettings;
@@ -92,7 +92,7 @@ impl WorldRestirLights {
     /// Repacks the extracted punctual lights into the candidate array and
     /// records the active count. Directional lights are intentionally skipped
     /// (see the module docs). The allocation is retained across frames.
-    fn rebuild(&mut self, extracted: &ExtractedLights) {
+    fn rebuild(&mut self, extracted: &SceneLightInputs) {
         self.lights.clear();
         self.lights
             .extend(extracted.punctuals.iter().map(pack_punctual_light));
@@ -119,7 +119,7 @@ impl WorldRestirLights {
     }
 
     /// The resident candidate storage buffer, once it has been uploaded at least
-    /// once. Bound at the seed group's `@binding(2)` by a follow-up slice.
+    /// once. The production seed bind group binds it at `@binding(2)`.
     pub(crate) fn buffer(&self) -> Option<&Buffer> {
         self.lights.buffer()
     }
@@ -142,7 +142,7 @@ impl WorldRestirLights {
 /// `@binding(2)`.
 pub(crate) fn prepare_world_restir_lights(
     settings: Res<PrismWorldRestirSettings>,
-    extracted: Res<ExtractedLights>,
+    extracted: Res<SceneLightInputs>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut lights: ResMut<WorldRestirLights>,
@@ -209,15 +209,13 @@ mod tests {
     fn rebuild_packs_every_punctual_and_skips_directionals() {
         let mut world = World::new();
         let mut lights = WorldRestirLights::from_world(&mut world);
-        let mut extracted = ExtractedLights::default();
+        let mut extracted = SceneLightInputs::default();
         extracted.punctuals.push(sample_punctual());
         let mut second = sample_punctual();
         second.position = [9.0, 9.0, 9.0];
         extracted.punctuals.push(second);
         // A directional light must not inflate the point-emitter candidate list.
-        extracted
-            .directionals
-            .push(crate::lighting::GpuDirectionalLight::default());
+        extracted.directionals.push(GpuDirectionalLight::default());
 
         lights.rebuild(&extracted);
 
@@ -231,7 +229,7 @@ mod tests {
     fn rebuild_of_an_unlit_scene_is_empty_with_zero_count() {
         let mut world = World::new();
         let mut lights = WorldRestirLights::from_world(&mut world);
-        lights.rebuild(&ExtractedLights::default());
+        lights.rebuild(&SceneLightInputs::default());
         assert_eq!(lights.count(), 0);
         assert_eq!(lights.lights.values().len(), 0);
     }
@@ -250,7 +248,7 @@ mod tests {
     fn clear_drops_candidates_and_zeroes_the_count() {
         let mut world = World::new();
         let mut lights = WorldRestirLights::from_world(&mut world);
-        let mut extracted = ExtractedLights::default();
+        let mut extracted = SceneLightInputs::default();
         extracted.punctuals.push(sample_punctual());
         lights.rebuild(&extracted);
         assert_eq!(lights.count(), 1);

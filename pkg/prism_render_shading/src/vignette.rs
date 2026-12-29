@@ -24,7 +24,7 @@
 //!   out as `3t^2 - 2t^3` so it is bit-identical with the shader twin.
 //!
 //! The whole module is polynomial plus `sqrt` (no transcendental, so no
-//! `bevy_math::ops` import is needed) and is mirrored arm-for-arm by
+//! `prism_math::ops` import is needed) and is mirrored arm-for-arm by
 //! `shaders/vignette.wesl` (same function split, same constants, same operation
 //! order) so the CPU golden and the GPU twin agree.
 

@@ -13,10 +13,12 @@ use std::{
     sync::Arc,
 };
 
+use bevy_ecs::resource::Resource;
 use bevy_render::{
     render_resource::{BindGroup, Buffer, ComputePipeline, Texture, TextureView},
     renderer::RenderContext,
 };
+use prism_render_architecture::gpu_scene::GpuCompletionValue;
 use prism_render_architecture::render_fabric::{
     builtin_resource_templates, DomainPayload, FabricCompileError, FrameRenderItem,
     FrameResourceBinding, ObjectResourceAccess, ObjectResourceBinding, ObjectResourceIdentity,
@@ -38,8 +40,8 @@ use wgpu_types::{
 };
 
 use crate::fabric_domains::gpu::{
-    DomainBufferOwnerRef, DomainGpuResourceError, DomainRecordReadyResource, DomainRecordReadyView,
-    DomainRuntimeResource,
+    DomainBufferOwner, DomainBufferOwnerRef, DomainGpuResourceError,
+    DomainOwnedRecordReadyResource, DomainRecordReadyView, DomainRuntimeResource,
 };
 use crate::gpu::{
     fabric::SceneFabric,
@@ -80,6 +82,16 @@ pub enum SceneFabricResource<'a, 'lease> {
         offset: u64,
         entry_state: BufferState,
     },
+    /// Owns an Arc-backed domain buffer lease so an object resource can be
+    /// moved out of its producer view and retained through queue completion.
+    OwnedBuffer {
+        key: ResourceKey,
+        frame: u64,
+        version: u32,
+        owner: DomainBufferOwner,
+        offset: u64,
+        entry_state: BufferState,
+    },
     Texture {
         key: ResourceKey,
         frame: u64,
@@ -104,6 +116,18 @@ pub enum SceneFabricResource<'a, 'lease> {
         version: u32,
         texture: &'lease SceneRhiTexture,
         default_view: &'lease SceneRhiTextureView,
+        entry_state: TextureState,
+        exit_state: TextureState,
+        mip_levels: u32,
+        array_layers: u32,
+    },
+    /// Owns Arc-backed domain texture/view leases through queue completion.
+    OwnedTexture {
+        key: ResourceKey,
+        frame: u64,
+        version: u32,
+        texture: Arc<SceneRhiTexture>,
+        default_view: Arc<SceneRhiTextureView>,
         entry_state: TextureState,
         exit_state: TextureState,
         mip_levels: u32,
@@ -136,13 +160,13 @@ impl<'a, 'lease> SceneFabricObjectResource<'a, 'lease> {
         let identity =
             ObjectResourceIdentity::new(item.object_id, item.history_key, item.payload_role());
         let binding = resource.frame_binding();
-        let resource = match resource.record_ready()? {
-            DomainRecordReadyResource::Buffer {
+        let resource = match resource.record_ready_owned()? {
+            DomainOwnedRecordReadyResource::Buffer {
                 owner,
                 offset,
                 entry_state,
                 ..
-            } => SceneFabricResource::ExistingBuffer {
+            } => SceneFabricResource::OwnedBuffer {
                 key: binding.key,
                 frame: binding.frame,
                 version: binding.version,
@@ -150,7 +174,7 @@ impl<'a, 'lease> SceneFabricObjectResource<'a, 'lease> {
                 offset,
                 entry_state,
             },
-            DomainRecordReadyResource::Texture {
+            DomainOwnedRecordReadyResource::Texture {
                 texture,
                 default_view,
                 entry_state,
@@ -158,7 +182,7 @@ impl<'a, 'lease> SceneFabricObjectResource<'a, 'lease> {
                 mip_levels,
                 array_layers,
                 ..
-            } => SceneFabricResource::ExistingTexture {
+            } => SceneFabricResource::OwnedTexture {
                 key: binding.key,
                 frame: binding.frame,
                 version: binding.version,
@@ -184,8 +208,10 @@ impl SceneFabricResource<'_, '_> {
             Self::Buffer { key, .. }
             | Self::ImportedBuffer { key, .. }
             | Self::ExistingBuffer { key, .. }
+            | Self::OwnedBuffer { key, .. }
             | Self::Texture { key, .. }
-            | Self::ExistingTexture { key, .. } => *key,
+            | Self::ExistingTexture { key, .. }
+            | Self::OwnedTexture { key, .. } => *key,
         }
     }
 
@@ -194,8 +220,10 @@ impl SceneFabricResource<'_, '_> {
             Self::Buffer { frame, .. }
             | Self::ImportedBuffer { frame, .. }
             | Self::ExistingBuffer { frame, .. }
+            | Self::OwnedBuffer { frame, .. }
             | Self::Texture { frame, .. }
-            | Self::ExistingTexture { frame, .. } => *frame,
+            | Self::ExistingTexture { frame, .. }
+            | Self::OwnedTexture { frame, .. } => *frame,
         }
     }
 
@@ -205,7 +233,10 @@ impl SceneFabricResource<'_, '_> {
                 Some((buffer, *offset))
             }
             Self::ExistingBuffer { owner, offset, .. } => Some((owner.buffer(), *offset)),
-            Self::Texture { .. } | Self::ExistingTexture { .. } => None,
+            Self::OwnedBuffer { owner, offset, .. } => Some((owner.buffer(), *offset)),
+            Self::Texture { .. }
+            | Self::ExistingTexture { .. }
+            | Self::OwnedTexture { .. } => None,
         }
     }
 
@@ -230,7 +261,22 @@ impl SceneFabricResource<'_, '_> {
                 *mip_levels,
                 *array_layers,
             )),
-            Self::Buffer { .. } | Self::ImportedBuffer { .. } | Self::ExistingBuffer { .. } => None,
+            Self::OwnedTexture {
+                texture,
+                default_view,
+                mip_levels,
+                array_layers,
+                ..
+            } => Some((
+                texture.texture(),
+                default_view.view(),
+                *mip_levels,
+                *array_layers,
+            )),
+            Self::Buffer { .. }
+            | Self::ImportedBuffer { .. }
+            | Self::ExistingBuffer { .. }
+            | Self::OwnedBuffer { .. } => None,
         }
     }
 }
@@ -245,7 +291,25 @@ fn validate_resource_origins(
                 return Err(SceneFabricRuntimeError::BufferOrigin { key: *key });
             }
         }
+        if let SceneFabricResource::OwnedBuffer { key, owner, .. } = resource {
+            if !owner.belongs_to(rhi) {
+                return Err(SceneFabricRuntimeError::BufferOrigin { key: *key });
+            }
+        }
         if let SceneFabricResource::ExistingTexture {
+            key,
+            texture,
+            default_view,
+            ..
+        } = resource
+        {
+            if !Arc::ptr_eq(texture.device(), rhi.device())
+                || !Arc::ptr_eq(default_view.device(), rhi.device())
+            {
+                return Err(SceneFabricRuntimeError::TextureOrigin { key: *key });
+            }
+        }
+        if let SceneFabricResource::OwnedTexture {
             key,
             texture,
             default_view,
@@ -333,6 +397,784 @@ pub struct SceneFabricRequest<'a, 'lease> {
     pub fulfilled_dependencies: &'a [PassKey],
     pub resources: Vec<SceneFabricResource<'a, 'lease>>,
     pub recorders: Vec<SceneFabricPass<'a>>,
+}
+
+/// Owned aggregation input for one production SceneFabric coordinator call.
+///
+/// Individual domain producers may contribute typed requests independently,
+/// but the coordinator compiles them as one active-pass slice. Frame items are
+/// copied into this boundary because the prepared runtime owns the compiled
+/// semantic declaration; live GPU handles remain borrowed with their original
+/// producer lifetime and are never replaced by synthetic IDs.
+pub struct SceneFabricCoordinatorInput<'a, 'lease> {
+    frame: u64,
+    extent: Extent3d,
+    items: Vec<FrameRenderItem>,
+    active_passes: Vec<PassKey>,
+    fulfilled_dependencies: Vec<PassKey>,
+    resources: Vec<SceneFabricResource<'a, 'lease>>,
+    object_accesses: Vec<ObjectResourceAccess>,
+    object_resources: Vec<SceneFabricObjectResource<'a, 'lease>>,
+    recorders: Vec<SceneFabricPass<'a>>,
+}
+
+impl<'a, 'lease> SceneFabricCoordinatorInput<'a, 'lease> {
+    /// Starts an empty typed batch for one frame and extent.
+    #[must_use]
+    pub fn new(frame: u64, extent: Extent3d) -> Self {
+        Self {
+            frame,
+            extent,
+            items: Vec::new(),
+            active_passes: Vec::new(),
+            fulfilled_dependencies: Vec::new(),
+            resources: Vec::new(),
+            object_accesses: Vec::new(),
+            object_resources: Vec::new(),
+            recorders: Vec::new(),
+        }
+    }
+
+    /// Adds one producer request to the same coordinator batch.
+    ///
+    /// A pass may have only one typed recorder in a batch. Resource and item
+    /// collisions are left to the authoritative Fabric compiler, which owns
+    /// the complete semantic identity validation.
+    pub fn push_request(
+        &mut self,
+        request: SceneFabricRequest<'a, 'lease>,
+    ) -> Result<(), SceneFabricCoordinatorInputError> {
+        if request.frame != self.frame {
+            return Err(SceneFabricCoordinatorInputError::FrameMismatch {
+                expected: self.frame,
+                actual: request.frame,
+            });
+        }
+        if request.extent != self.extent {
+            return Err(SceneFabricCoordinatorInputError::ExtentMismatch {
+                expected: self.extent,
+                actual: request.extent,
+            });
+        }
+        let mut incoming_passes = BTreeSet::new();
+        for &pass in request.active_passes {
+            if !incoming_passes.insert(pass) || self.active_passes.contains(&pass) {
+                return Err(SceneFabricCoordinatorInputError::DuplicatePass(pass));
+            }
+        }
+        self.active_passes.extend(incoming_passes);
+        self.fulfilled_dependencies
+            .extend_from_slice(request.fulfilled_dependencies);
+        self.items.extend_from_slice(request.items);
+        self.resources.extend(request.resources);
+        self.recorders.extend(request.recorders);
+        Ok(())
+    }
+
+    /// Appends the owned vectors produced by one real domain adapter.
+    ///
+    /// Domain adapters build their resource and recorder vectors while they
+    /// still borrow the producer-owned buffers, textures, pipelines and bind
+    /// groups. Moving those vectors into this input keeps the references alive
+    /// until the single coordinator `prepare` call without introducing a
+    /// second runtime or a temporary command buffer. No pass is admitted
+    /// unless it has a corresponding typed recorder.
+    pub(crate) fn append_parts(
+        &mut self,
+        frame: u64,
+        extent: Extent3d,
+        items: &'a [FrameRenderItem],
+        active_passes: &'a [PassKey],
+        fulfilled_dependencies: &'a [PassKey],
+        resources: Vec<SceneFabricResource<'a, 'lease>>,
+        recorders: Vec<SceneFabricPass<'a>>,
+    ) -> Result<(), SceneFabricCoordinatorInputError> {
+        self.push_request(SceneFabricRequest {
+            frame,
+            extent,
+            items,
+            active_passes,
+            fulfilled_dependencies,
+            resources,
+            recorders,
+        })
+    }
+
+    /// Appends object-scoped resources to the same coordinator packet. The
+    /// resources retain their producer-owned buffers and semantic identities;
+    /// this method never clones a buffer or creates a shared substitute.
+    pub(crate) fn append_object_parts(
+        &mut self,
+        accesses: &[ObjectResourceAccess],
+        resources: Vec<SceneFabricObjectResource<'a, 'lease>>,
+    ) -> Result<(), SceneFabricCoordinatorInputError> {
+        let mut seen = BTreeSet::new();
+        for resource in &self.object_resources {
+            seen.insert(ResourceAddress::object(
+                resource.resource.key(),
+                resource.resource.frame(),
+                resource.identity,
+            ));
+        }
+        for resource in &resources {
+            let address = ResourceAddress::object(
+                resource.resource.key(),
+                resource.resource.frame(),
+                resource.identity,
+            );
+            if !seen.insert(address) {
+                return Err(SceneFabricCoordinatorInputError::DuplicateObjectIdentity(
+                    resource.identity,
+                ));
+            }
+        }
+        self.object_accesses.extend_from_slice(accesses);
+        self.object_resources.extend(resources);
+        Ok(())
+    }
+
+    /// Atomically appends one producer packet whose items and object resources
+    /// are assembled locally. This is the admission boundary used by adapters
+    /// that must reject a malformed multi-body packet without partially
+    /// mutating the coordinator input.
+    pub(crate) fn append_owned_parts(
+        &mut self,
+        frame: u64,
+        extent: Extent3d,
+        items: Vec<FrameRenderItem>,
+        active_passes: &'a [PassKey],
+        fulfilled_dependencies: &'a [PassKey],
+        resources: Vec<SceneFabricResource<'a, 'lease>>,
+        object_accesses: &[ObjectResourceAccess],
+        object_resources: Vec<SceneFabricObjectResource<'a, 'lease>>,
+        recorders: Vec<SceneFabricPass<'a>>,
+    ) -> Result<(), SceneFabricCoordinatorInputError> {
+        let mut seen = BTreeSet::new();
+        for resource in &self.object_resources {
+            seen.insert(ResourceAddress::object(
+                resource.resource.key(),
+                resource.resource.frame(),
+                resource.identity,
+            ));
+        }
+        for resource in &object_resources {
+            let address = ResourceAddress::object(
+                resource.resource.key(),
+                resource.resource.frame(),
+                resource.identity,
+            );
+            if !seen.insert(address) {
+                return Err(SceneFabricCoordinatorInputError::DuplicateObjectIdentity(
+                    resource.identity,
+                ));
+            }
+        }
+        let mut incoming_passes = BTreeSet::new();
+        for &pass in active_passes {
+            if !incoming_passes.insert(pass) || self.active_passes.contains(&pass) {
+                return Err(SceneFabricCoordinatorInputError::DuplicatePass(pass));
+            }
+        }
+        if frame != self.frame {
+            return Err(SceneFabricCoordinatorInputError::FrameMismatch {
+                expected: self.frame,
+                actual: frame,
+            });
+        }
+        if extent != self.extent {
+            return Err(SceneFabricCoordinatorInputError::ExtentMismatch {
+                expected: self.extent,
+                actual: extent,
+            });
+        }
+        self.active_passes.extend(incoming_passes);
+        self.fulfilled_dependencies
+            .extend_from_slice(fulfilled_dependencies);
+        self.items.extend(items);
+        self.resources.extend(resources);
+        self.object_accesses.extend_from_slice(object_accesses);
+        self.object_resources.extend(object_resources);
+        self.recorders.extend(recorders);
+        Ok(())
+    }
+
+    /// Number of typed pass recorders admitted to this batch.
+    #[must_use]
+    pub fn pass_count(&self) -> usize {
+        self.active_passes.len()
+    }
+
+    /// Number of semantic payload items admitted to this batch.
+    #[must_use]
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Number of live resource imports admitted to this batch.
+    #[must_use]
+    pub fn resource_count(&self) -> usize {
+        self.resources.len()
+    }
+}
+
+/// Errors raised while joining independently produced typed requests.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum SceneFabricCoordinatorInputError {
+    #[error("SceneFabric coordinator expected frame {expected}, received {actual}")]
+    FrameMismatch { expected: u64, actual: u64 },
+    #[error("SceneFabric coordinator expected extent {expected:?}, received {actual:?}")]
+    ExtentMismatch {
+        expected: Extent3d,
+        actual: Extent3d,
+    },
+    #[error("SceneFabric coordinator received duplicate active pass {0:?}")]
+    DuplicatePass(PassKey),
+    #[error("SceneFabric coordinator received duplicate object resource identity {0:?}")]
+    DuplicateObjectIdentity(ObjectResourceIdentity),
+}
+
+/// Lifecycle phase of the unified production coordinator.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SceneFabricCoordinatorPhase {
+    #[default]
+    Idle,
+    Compiled,
+    Prepared,
+    Recorded,
+    Submitted,
+    Completed,
+    Failed,
+}
+
+/// Errors from the coordinator boundary itself.
+#[derive(Debug, Error)]
+pub enum SceneFabricCoordinatorError {
+    #[error("SceneFabric coordinator has no begun frame")]
+    NoFrame,
+    #[error("SceneFabric coordinator frame {expected} does not match request frame {actual}")]
+    FrameMismatch { expected: u64, actual: u64 },
+    #[error("SceneFabric coordinator cannot advance from phase {0:?}")]
+    InvalidPhase(SceneFabricCoordinatorPhase),
+    #[error("SceneFabric coordinator has no recorded host graph to retire")]
+    MissingRecordedGraph,
+    #[error("SceneFabric coordinator has no direct submission to wait for")]
+    MissingSubmission,
+    #[error("SceneFabric coordinator direct submission has not completed")]
+    SubmissionNotComplete,
+    #[error("SceneFabric coordinator received an invalid zero completion token")]
+    InvalidCompletionToken,
+    #[error(
+        "SceneFabric coordinator full frame {frame} is missing typed recorders for {missing:?}"
+    )]
+    MissingPasses { frame: u64, missing: Vec<PassKey> },
+    #[error(transparent)]
+    Input(#[from] SceneFabricCoordinatorInputError),
+    #[error(transparent)]
+    Runtime(#[from] SceneFabricRuntimeError),
+}
+
+/// The single compile/prepare/record/submit/completion state machine for a
+/// SceneFabric frame.
+///
+/// This type does not manufacture domain work. Producers must provide real
+/// typed recorders and live resources through [`SceneFabricCoordinatorInput`].
+/// If a selected pass has no producer packet, [`Self::require_full_frame`]
+/// returns a strict error instead of treating a ledger or an empty command list
+/// as execution evidence.
+#[derive(Resource, Default)]
+pub struct SceneFabricCoordinator {
+    frame: Option<u64>,
+    required_passes: Vec<PassKey>,
+    prepared_passes: Vec<PassKey>,
+    phase: SceneFabricCoordinatorPhase,
+    completion: Option<GpuCompletionValue>,
+    recorded: Option<SceneFabricRecordedGraph>,
+    submission: Option<SceneFabricSubmission>,
+    in_flight: Vec<SceneFabricInFlight>,
+    last_error: Option<String>,
+}
+
+/// Keeps graph-owned allocations alive after a host `RenderContext` accepts a
+/// command buffer. `RecordedGraph` is deliberately not self-retiring: only the
+/// actual host completion token can release its allocations.
+struct SceneFabricRecordedGraph {
+    recorded: Vec<RecordedGraph>,
+    device: Arc<prism_render_driver_wgpu::WgpuDevice>,
+}
+
+impl SceneFabricRecordedGraph {
+    fn release(self) {
+        for recorded in self.recorded {
+            recorded.release(self.device.as_ref());
+        }
+    }
+}
+
+/// Retains one host-recorded graph while a later render-world frame is being
+/// prepared. The completion token is the only authority allowed to release
+/// the graph allocations.
+struct SceneFabricInFlight {
+    completion: GpuCompletionValue,
+    recorded: SceneFabricRecordedGraph,
+}
+
+impl SceneFabricCoordinator {
+    /// Begins the coordinator boundary from the device-frozen pass selection.
+    pub fn begin_frame(
+        &mut self,
+        frame: u64,
+        scene_fabric: &SceneFabric,
+    ) -> Result<(), SceneFabricCoordinatorError> {
+        match self.phase {
+            SceneFabricCoordinatorPhase::Compiled
+            | SceneFabricCoordinatorPhase::Prepared
+            | SceneFabricCoordinatorPhase::Recorded => {
+                return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)))
+            }
+            SceneFabricCoordinatorPhase::Submitted => {
+                let Some(completion) = self.completion.take() else {
+                    return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+                };
+                let Some(recorded) = self.recorded.take() else {
+                    self.completion = Some(completion);
+                    return Err(self.reject(SceneFabricCoordinatorError::MissingRecordedGraph));
+                };
+                self.in_flight.push(SceneFabricInFlight {
+                    completion,
+                    recorded,
+                });
+                self.submission = None;
+                self.phase = SceneFabricCoordinatorPhase::Completed;
+            }
+            SceneFabricCoordinatorPhase::Idle
+            | SceneFabricCoordinatorPhase::Completed
+            | SceneFabricCoordinatorPhase::Failed => {}
+        }
+        self.frame = Some(frame);
+        self.required_passes.clear();
+        for (_, pass) in scene_fabric.0.selection().passes() {
+            if !self.required_passes.contains(&pass.id) {
+                self.required_passes.push(pass.id);
+            }
+        }
+        self.prepared_passes.clear();
+        self.completion = None;
+        self.recorded = None;
+        self.submission = None;
+        self.last_error = None;
+        self.phase = SceneFabricCoordinatorPhase::Compiled;
+        Ok(())
+    }
+
+    /// Compiles and prepares one aggregated typed batch.
+    pub fn prepare<'a, 'lease>(
+        &mut self,
+        scene_fabric: &SceneFabric,
+        rhi: &SceneRhi,
+        input: SceneFabricCoordinatorInput<'a, 'lease>,
+        producer_templates: &[ResourceTemplate],
+    ) -> Result<SceneFabricRuntime<'lease>, SceneFabricCoordinatorError> {
+        let SceneFabricCoordinatorInput {
+            frame,
+            extent,
+            items,
+            active_passes,
+            fulfilled_dependencies,
+            resources,
+            object_accesses,
+            object_resources,
+            recorders,
+        } = input;
+        let request = SceneFabricRequest {
+            frame,
+            extent,
+            items: &items,
+            active_passes: &active_passes,
+            fulfilled_dependencies: &fulfilled_dependencies,
+            resources,
+            recorders,
+        };
+        if object_accesses.is_empty() && object_resources.is_empty() {
+            self.prepare_request(scene_fabric, rhi, request, producer_templates)
+        } else {
+            self.prepare_object_request(
+                scene_fabric,
+                rhi,
+                request,
+                producer_templates,
+                &object_accesses,
+                object_resources,
+            )
+        }
+    }
+
+    fn prepare_object_request<'a, 'lease>(
+        &mut self,
+        scene_fabric: &SceneFabric,
+        rhi: &SceneRhi,
+        request: SceneFabricRequest<'a, 'lease>,
+        producer_templates: &[ResourceTemplate],
+        object_accesses: &[ObjectResourceAccess],
+        object_resources: Vec<SceneFabricObjectResource<'a, 'lease>>,
+    ) -> Result<SceneFabricRuntime<'lease>, SceneFabricCoordinatorError> {
+        let expected = self
+            .frame
+            .ok_or_else(|| self.reject(SceneFabricCoordinatorError::NoFrame))?;
+        if expected != request.frame {
+            return Err(self.reject(SceneFabricCoordinatorError::FrameMismatch {
+                expected,
+                actual: request.frame,
+            }));
+        }
+        if !matches!(
+            self.phase,
+            SceneFabricCoordinatorPhase::Compiled | SceneFabricCoordinatorPhase::Recorded
+        ) {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        let active_passes = request.active_passes.to_vec();
+        let result = prepare_with_objects(
+            scene_fabric,
+            rhi,
+            request,
+            producer_templates,
+            object_accesses,
+            object_resources,
+        );
+        match result {
+            Ok(runtime) => {
+                self.prepared_passes.extend(active_passes);
+                if self.phase == SceneFabricCoordinatorPhase::Compiled {
+                    self.phase = SceneFabricCoordinatorPhase::Prepared;
+                }
+                Ok(runtime)
+            }
+            Err(error) => Err(self.fail(SceneFabricCoordinatorError::Runtime(error))),
+        }
+    }
+
+    /// Compiles and prepares one already-typed request. This is the adapter
+    /// used by production domain bridges whose physical publication is already
+    /// authenticated outside the coordinator. The authoritative runtime still
+    /// performs import validation and exact typed-recorder coverage here.
+    pub(crate) fn prepare_request<'a, 'lease>(
+        &mut self,
+        scene_fabric: &SceneFabric,
+        rhi: &SceneRhi,
+        request: SceneFabricRequest<'a, 'lease>,
+        producer_templates: &[ResourceTemplate],
+    ) -> Result<SceneFabricRuntime<'lease>, SceneFabricCoordinatorError> {
+        let expected = self
+            .frame
+            .ok_or_else(|| self.reject(SceneFabricCoordinatorError::NoFrame))?;
+        if expected != request.frame {
+            return Err(self.reject(SceneFabricCoordinatorError::FrameMismatch {
+                expected,
+                actual: request.frame,
+            }));
+        }
+        if !matches!(
+            self.phase,
+            SceneFabricCoordinatorPhase::Compiled | SceneFabricCoordinatorPhase::Recorded
+        ) {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        let active_passes = request.active_passes.to_vec();
+        let result = if producer_templates.is_empty() {
+            // Keep the original no-provider path live through the coordinator;
+            // it still executes the same authoritative compiler/runtime.
+            prepare(scene_fabric, rhi, request)
+        } else {
+            prepare_with_templates(scene_fabric, rhi, request, producer_templates)
+        };
+        match result {
+            Ok(runtime) => {
+                self.prepared_passes.extend(active_passes);
+                if self.phase == SceneFabricCoordinatorPhase::Compiled {
+                    self.phase = SceneFabricCoordinatorPhase::Prepared;
+                }
+                Ok(runtime)
+            }
+            Err(error) => Err(self.fail(SceneFabricCoordinatorError::Runtime(error))),
+        }
+    }
+
+    /// Compiles, prepares and records one typed domain slice into the same
+    /// host context as every other slice in this frame.
+    ///
+    /// This is the multi-producer boundary: each domain still supplies its
+    /// authenticated resources and real typed recorder, but the coordinator
+    /// owns the frame coverage set, command-buffer handoff and completion
+    /// retirement. The final [`Self::finish_recording`] call is mandatory and
+    /// performs the strict full-selection coverage check.
+    pub fn prepare_and_record<'a, 'lease>(
+        &mut self,
+        scene_fabric: &SceneFabric,
+        rhi: &SceneRhi,
+        request: SceneFabricRequest<'a, 'lease>,
+        producer_templates: &[ResourceTemplate],
+        context: &mut RenderContext,
+    ) -> Result<(), SceneFabricCoordinatorError> {
+        let mut input = SceneFabricCoordinatorInput::new(request.frame, request.extent);
+        input.push_request(request)?;
+        self.prepare_and_record_input(scene_fabric, rhi, input, producer_templates, context)
+    }
+
+    /// Compiles and records one fully aggregated frame in one runtime encode.
+    ///
+    /// Domain adapters may still construct their packets independently, but
+    /// the host must move all of them into this input before calling the
+    /// method. This is the only coordinator path that can establish a single
+    /// compile/import/record boundary for a multi-domain frame; repeatedly
+    /// calling [`Self::prepare_and_record`] would create independent runtime
+    /// compilations and cannot prove whole-frame coverage.
+    pub fn prepare_and_record_input<'a, 'lease>(
+        &mut self,
+        scene_fabric: &SceneFabric,
+        rhi: &SceneRhi,
+        input: SceneFabricCoordinatorInput<'a, 'lease>,
+        producer_templates: &[ResourceTemplate],
+        context: &mut RenderContext,
+    ) -> Result<(), SceneFabricCoordinatorError> {
+        if self.phase != SceneFabricCoordinatorPhase::Compiled {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        if self.recorded.is_some() {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(
+                SceneFabricCoordinatorPhase::Recorded,
+            )));
+        }
+        let runtime = self.prepare(scene_fabric, rhi, input, producer_templates)?;
+        let device = Arc::clone(&runtime.device);
+        let (native, recorded) = runtime.encode(rhi);
+        context.add_command_buffer(native);
+        self.recorded = Some(SceneFabricRecordedGraph {
+            recorded: Vec::new(),
+            device: Arc::clone(&device),
+        });
+        self.recorded
+            .as_mut()
+            .expect("recorded graph was just installed")
+            .recorded
+            .push(recorded);
+        self.phase = SceneFabricCoordinatorPhase::Recorded;
+        Ok(())
+    }
+
+    /// Closes the recording phase after all real producer slices have been
+    /// appended. Missing passes are a hard error and release every graph
+    /// allocation recorded so far; no partial frame can reach submission.
+    pub fn finish_recording(&mut self) -> Result<(), SceneFabricCoordinatorError> {
+        if self.phase != SceneFabricCoordinatorPhase::Recorded {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        self.require_full_frame_for_execution()
+    }
+
+    /// Closes a frame that reached the coordinator boundary without any
+    /// complete typed runtime. This is a strict failure, but it is recoverable:
+    /// the next render frame may start after the failed admission is observed.
+    pub(crate) fn fail_unprepared_frame(&mut self) -> Result<(), SceneFabricCoordinatorError> {
+        if self.phase != SceneFabricCoordinatorPhase::Compiled {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        match self.require_full_frame() {
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                self.phase = SceneFabricCoordinatorPhase::Failed;
+                Err(error)
+            }
+            Ok(()) => {
+                let error = SceneFabricCoordinatorError::InvalidPhase(self.phase);
+                Err(self.fail(error))
+            }
+        }
+    }
+
+    /// Closes a prepared frame that never reached the host RenderContext.
+    ///
+    /// A prepared runtime owns imported leases until it is consumed by
+    /// `record_into`; because the runtime is held by the caller, the
+    /// coordinator can only invalidate the lifecycle phase here. The caller
+    /// remains responsible for dropping that unrecorded runtime.
+    pub(crate) fn fail_unrecorded_frame(&mut self) -> Result<(), SceneFabricCoordinatorError> {
+        if self.phase != SceneFabricCoordinatorPhase::Prepared {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        let error = SceneFabricCoordinatorError::InvalidPhase(self.phase);
+        Err(self.fail(error))
+    }
+
+    /// Returns the number of host-recorded frames retained until completion.
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Records an already prepared batch into the host RenderContext.
+    pub fn record_into(
+        &mut self,
+        runtime: SceneFabricRuntime<'_>,
+        rhi: &SceneRhi,
+        context: &mut RenderContext,
+    ) -> Result<(), SceneFabricCoordinatorError> {
+        if self.phase != SceneFabricCoordinatorPhase::Prepared {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        self.require_full_frame_for_execution()?;
+        let device = Arc::clone(&runtime.device);
+        let (native, recorded) = runtime.encode(rhi);
+        context.add_command_buffer(native);
+        self.recorded = Some(SceneFabricRecordedGraph {
+            recorded: vec![recorded],
+            device,
+        });
+        self.phase = SceneFabricCoordinatorPhase::Recorded;
+        Ok(())
+    }
+
+    /// Directly submits an already prepared batch through the same SceneRhi
+    /// queue, retaining the returned owner until completion is proven.
+    pub fn submit_tracked(
+        &mut self,
+        runtime: SceneFabricRuntime<'_>,
+        rhi: &SceneRhi,
+    ) -> Result<(), SceneFabricCoordinatorError> {
+        if self.phase != SceneFabricCoordinatorPhase::Prepared {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        self.require_full_frame_for_execution()?;
+        let submission = runtime.submit_tracked(rhi);
+        self.submission = Some(submission);
+        self.phase = SceneFabricCoordinatorPhase::Submitted;
+        Ok(())
+    }
+
+    /// Associates a host RenderQueue completion token with a recorded batch.
+    pub fn mark_host_submitted(
+        &mut self,
+        completion: GpuCompletionValue,
+    ) -> Result<(), SceneFabricCoordinatorError> {
+        if completion.0 == 0 {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidCompletionToken));
+        }
+        if self.phase != SceneFabricCoordinatorPhase::Recorded {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        if self.recorded.as_ref().is_none_or(|recorded| recorded.recorded.is_empty()) {
+            return Err(self.reject(SceneFabricCoordinatorError::MissingRecordedGraph));
+        }
+        self.completion = Some(completion);
+        self.phase = SceneFabricCoordinatorPhase::Submitted;
+        Ok(())
+    }
+
+    /// Advances the host-handoff path only after the shared completion tracker
+    /// has observed the actual queue callback.
+    pub fn poll_completion(&mut self, completed: GpuCompletionValue) -> bool {
+        let mut changed = false;
+        let mut pending = Vec::with_capacity(self.in_flight.len());
+        for in_flight in self.in_flight.drain(..) {
+            if in_flight.completion <= completed {
+                in_flight.recorded.release();
+                changed = true;
+            } else {
+                pending.push(in_flight);
+            }
+        }
+        self.in_flight = pending;
+        if self.phase == SceneFabricCoordinatorPhase::Submitted
+            && self.completion.is_some_and(|token| token <= completed)
+        {
+            if let Some(recorded) = self.recorded.take() {
+                recorded.release();
+            }
+            self.phase = SceneFabricCoordinatorPhase::Completed;
+            self.completion = None;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Waits for a direct RHI submission and preserves the pending owner on
+    /// failure.
+    pub fn wait_for_completion(
+        &mut self,
+        rhi: &SceneRhi,
+    ) -> Result<(), SceneFabricCoordinatorError> {
+        if self.phase != SceneFabricCoordinatorPhase::Submitted {
+            return Err(self.reject(SceneFabricCoordinatorError::InvalidPhase(self.phase)));
+        }
+        let submission = self
+            .submission
+            .take()
+            .ok_or_else(|| self.reject(SceneFabricCoordinatorError::MissingSubmission))?;
+        match submission.wait_for_completion(rhi) {
+            Ok(()) => {
+                self.phase = SceneFabricCoordinatorPhase::Completed;
+                Ok(())
+            }
+            Err(submission) => {
+                self.submission = Some(submission);
+                Err(SceneFabricCoordinatorError::SubmissionNotComplete)
+            }
+        }
+    }
+
+    /// Requires every pass in the frozen selection to have been admitted to
+    /// this coordinator. This is intentionally a hard diagnostic gate.
+    pub fn require_full_frame(&self) -> Result<(), SceneFabricCoordinatorError> {
+        let missing = self
+            .required_passes
+            .iter()
+            .copied()
+            .filter(|pass| !self.prepared_passes.contains(pass))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(SceneFabricCoordinatorError::MissingPasses {
+                frame: self.frame.ok_or(SceneFabricCoordinatorError::NoFrame)?,
+                missing,
+            })
+        }
+    }
+
+    fn require_full_frame_for_execution(&mut self) -> Result<(), SceneFabricCoordinatorError> {
+        if let Err(error) = self.require_full_frame() {
+            return Err(self.fail(error));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn frame(&self) -> Option<u64> {
+        self.frame
+    }
+
+    #[must_use]
+    pub const fn phase(&self) -> SceneFabricCoordinatorPhase {
+        self.phase
+    }
+
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn reject(&mut self, error: SceneFabricCoordinatorError) -> SceneFabricCoordinatorError {
+        self.last_error = Some(error.to_string());
+        error
+    }
+
+    fn fail(&mut self, error: SceneFabricCoordinatorError) -> SceneFabricCoordinatorError {
+        self.last_error = Some(error.to_string());
+        if let Some(recorded) = self.recorded.take() {
+            recorded.release();
+        }
+        self.phase = SceneFabricCoordinatorPhase::Failed;
+        error
+    }
 }
 
 // Metadata-only compute cases exercise the production typed coverage gate
@@ -483,7 +1325,8 @@ fn validate_resource_instances(
         match resource {
             SceneFabricResource::Buffer { .. }
             | SceneFabricResource::ImportedBuffer { .. }
-            | SceneFabricResource::ExistingBuffer { .. } => {
+            | SceneFabricResource::ExistingBuffer { .. }
+            | SceneFabricResource::OwnedBuffer { .. } => {
                 let (buffer, offset) = resource.buffer_metadata().expect("buffer resource");
                 let ResourceLayout::Buffer { bytes, usage } = template.layout else {
                     return Err(SceneFabricRuntimeError::ResourceKind { key });
@@ -513,7 +1356,9 @@ fn validate_resource_instances(
                 // Native handles, not Bevy wrapper IDs, identify allocations.
                 buffer_ranges.push((buffer.deref(), offset, end, resource));
             }
-            SceneFabricResource::Texture { .. } | SceneFabricResource::ExistingTexture { .. } => {
+            SceneFabricResource::Texture { .. }
+            | SceneFabricResource::ExistingTexture { .. }
+            | SceneFabricResource::OwnedTexture { .. } => {
                 let (texture, default_view, mip_levels, array_layers) =
                     resource.texture_metadata().expect("texture resource");
                 let ResourceLayout::Texture {
@@ -785,6 +1630,8 @@ pub struct SceneFabricRuntime<'a> {
     _buffer_leases: Vec<crate::gpu::rhi::SceneRhiImportedBuffer>,
     _texture_leases: Vec<crate::gpu::rhi::SceneRhiTexture>,
     _view_leases: Vec<crate::gpu::rhi::SceneRhiTextureView>,
+    _owned_domain_buffer_leases: Vec<DomainBufferOwner>,
+    _owned_domain_texture_leases: Vec<(Arc<SceneRhiTexture>, Arc<SceneRhiTextureView>)>,
     _borrowed_buffer_leases: Vec<DomainBufferOwnerRef<'a>>,
     _borrowed_texture_leases: Vec<(&'a SceneRhiTexture, &'a SceneRhiTextureView)>,
     _pipeline_leases: Vec<crate::gpu::rhi::SceneRhiImportedComputePipeline>,
@@ -961,6 +1808,8 @@ impl<'a> SceneFabricRuntime<'a> {
                 self._buffer_leases,
                 self._texture_leases,
                 self._view_leases,
+                self._owned_domain_buffer_leases,
+                self._owned_domain_texture_leases,
                 self._pipeline_leases,
                 self._render_pipeline_leases,
                 self._bind_group_leases,
@@ -1008,6 +1857,8 @@ impl<'a> SceneFabricRuntime<'a> {
             _buffer_leases,
             _texture_leases,
             _view_leases,
+            _owned_domain_buffer_leases,
+            _owned_domain_texture_leases,
             _borrowed_buffer_leases,
             _borrowed_texture_leases,
             _pipeline_leases,
@@ -1031,6 +1882,8 @@ impl<'a> SceneFabricRuntime<'a> {
                 _buffer_leases,
                 _texture_leases,
                 _view_leases,
+                _owned_domain_buffer_leases,
+                _owned_domain_texture_leases,
                 _pipeline_leases,
                 _render_pipeline_leases,
                 _bind_group_leases,
@@ -1089,6 +1942,8 @@ struct SceneFabricSubmissionResources {
     _buffer_leases: Vec<crate::gpu::rhi::SceneRhiImportedBuffer>,
     _texture_leases: Vec<crate::gpu::rhi::SceneRhiTexture>,
     _view_leases: Vec<crate::gpu::rhi::SceneRhiTextureView>,
+    _owned_domain_buffer_leases: Vec<DomainBufferOwner>,
+    _owned_domain_texture_leases: Vec<(Arc<SceneRhiTexture>, Arc<SceneRhiTextureView>)>,
     _pipeline_leases: Vec<crate::gpu::rhi::SceneRhiImportedComputePipeline>,
     _render_pipeline_leases: Vec<crate::gpu::rhi::SceneRhiImportedRenderPipeline>,
     _bind_group_leases: Vec<crate::gpu::rhi::SceneRhiImportedBindGroup>,
@@ -1424,6 +2279,8 @@ pub(crate) fn prepare_with_objects<'a>(
     let mut view_leases = Vec::new();
     let mut borrowed_buffer_leases = Vec::new();
     let mut borrowed_texture_leases = Vec::new();
+    let mut owned_domain_buffer_leases = Vec::new();
+    let mut owned_domain_texture_leases = Vec::new();
 
     for (resource, template, identity) in instances {
         let key = resource.key();
@@ -1502,6 +2359,36 @@ pub(crate) fn prepare_with_objects<'a>(
                 ));
                 borrowed_buffer_leases.push(*owner);
             }
+            SceneFabricResource::OwnedBuffer {
+                frame,
+                version,
+                owner,
+                offset,
+                entry_state,
+                ..
+            } => {
+                bindings.push(FrameResourceBinding {
+                    key,
+                    frame: *frame,
+                    version: *version,
+                    physical: PhysicalResource::Buffer {
+                        id: owner.id(),
+                        offset: *offset,
+                    },
+                    layout: template.layout,
+                    alignment: template.alignment,
+                });
+                pending_imports.push((
+                    key,
+                    *frame,
+                    PendingImport::Buffer {
+                        buffer: owner.id(),
+                        entry_state: *entry_state,
+                    },
+                    None,
+                ));
+                owned_domain_buffer_leases.push(owner.clone());
+            }
             SceneFabricResource::Texture {
                 frame,
                 version,
@@ -1572,6 +2459,41 @@ pub(crate) fn prepare_with_objects<'a>(
                     None,
                 ));
                 borrowed_texture_leases.push((*texture, *default_view));
+            }
+            SceneFabricResource::OwnedTexture {
+                frame,
+                version,
+                texture,
+                default_view,
+                entry_state,
+                exit_state,
+                mip_levels,
+                array_layers,
+                ..
+            } => {
+                bindings.push(FrameResourceBinding {
+                    key,
+                    frame: *frame,
+                    version: *version,
+                    physical: PhysicalResource::Texture(texture.id()),
+                    layout: template.layout,
+                    alignment: template.alignment,
+                });
+                pending_imports.push((
+                    key,
+                    *frame,
+                    PendingImport::Texture(ImportedTexture {
+                        texture: texture.id(),
+                        default_view: default_view.id(),
+                        entry_state: *entry_state,
+                        exit_state: *exit_state,
+                        mip_levels: *mip_levels,
+                        array_layers: *array_layers,
+                    }),
+                    None,
+                ));
+                owned_domain_texture_leases
+                    .push((Arc::clone(texture), Arc::clone(default_view)));
             }
         }
         let binding = bindings[binding_start];
@@ -1761,6 +2683,8 @@ pub(crate) fn prepare_with_objects<'a>(
         _buffer_leases: buffer_leases,
         _texture_leases: texture_leases,
         _view_leases: view_leases,
+        _owned_domain_buffer_leases: owned_domain_buffer_leases,
+        _owned_domain_texture_leases: owned_domain_texture_leases,
         _borrowed_buffer_leases: borrowed_buffer_leases,
         _borrowed_texture_leases: borrowed_texture_leases,
         _pipeline_leases: pipeline_leases,
@@ -2072,6 +2996,175 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_input_rejects_duplicate_passes_without_partial_merge() {
+        let extent = Extent3d::new_2d(16, 8);
+        let mut input = SceneFabricCoordinatorInput::new(7, extent);
+        input
+            .push_request(SceneFabricRequest {
+                frame: 7,
+                extent,
+                items: &[],
+                active_passes: &[PassKey(1)],
+                fulfilled_dependencies: &[],
+                resources: Vec::new(),
+                recorders: Vec::new(),
+            })
+            .unwrap();
+
+        let result = input.push_request(SceneFabricRequest {
+            frame: 7,
+            extent,
+            items: &[],
+            active_passes: &[PassKey(1), PassKey(2)],
+            fulfilled_dependencies: &[],
+            resources: Vec::new(),
+            recorders: Vec::new(),
+        });
+        assert_eq!(
+            result,
+            Err(SceneFabricCoordinatorInputError::DuplicatePass(PassKey(1)))
+        );
+        assert_eq!(input.pass_count(), 1);
+        assert_eq!(input.item_count(), 0);
+        assert_eq!(input.resource_count(), 0);
+    }
+
+    #[test]
+    fn coordinator_input_rejects_frame_and_extent_mismatch_before_mutation() {
+        let extent = Extent3d::new_2d(16, 8);
+        let mut input = SceneFabricCoordinatorInput::new(7, extent);
+        let result = input.push_request(SceneFabricRequest {
+            frame: 8,
+            extent,
+            items: &[],
+            active_passes: &[PassKey(1)],
+            fulfilled_dependencies: &[],
+            resources: Vec::new(),
+            recorders: Vec::new(),
+        });
+        assert_eq!(
+            result,
+            Err(SceneFabricCoordinatorInputError::FrameMismatch {
+                expected: 7,
+                actual: 8,
+            })
+        );
+        assert_eq!(input.pass_count(), 0);
+
+        let result = input.push_request(SceneFabricRequest {
+            frame: 7,
+            extent: Extent3d::new_2d(8, 8),
+            items: &[],
+            active_passes: &[PassKey(1)],
+            fulfilled_dependencies: &[],
+            resources: Vec::new(),
+            recorders: Vec::new(),
+        });
+        assert_eq!(
+            result,
+            Err(SceneFabricCoordinatorInputError::ExtentMismatch {
+                expected: extent,
+                actual: Extent3d::new_2d(8, 8),
+            })
+        );
+        assert_eq!(input.pass_count(), 0);
+    }
+
+    #[test]
+    fn coordinator_full_frame_gate_reports_real_missing_selection() {
+        let fabric = crate::shading::composition::scene_fabric(CapabilitySet::WEBGPU_BASELINE);
+        let mut coordinator = SceneFabricCoordinator::default();
+        coordinator.begin_frame(11, &fabric).unwrap();
+
+        let error = coordinator
+            .require_full_frame()
+            .expect_err("a compiled frame without typed admissions must fail strictly");
+        assert!(matches!(
+            error,
+            SceneFabricCoordinatorError::MissingPasses { frame: 11, .. }
+        ));
+    }
+
+    #[test]
+    fn coordinator_strict_unprepared_failure_recovers_for_the_next_frame() {
+        let fabric = crate::shading::composition::scene_fabric(CapabilitySet::WEBGPU_BASELINE);
+        let mut coordinator = SceneFabricCoordinator::default();
+        coordinator.begin_frame(12, &fabric).unwrap();
+
+        let error = coordinator
+            .fail_unprepared_frame()
+            .expect_err("compiled frame without typed admissions must fail");
+        assert!(matches!(
+            error,
+            SceneFabricCoordinatorError::MissingPasses { frame: 12, .. }
+        ));
+        assert_eq!(
+            coordinator.phase(),
+            SceneFabricCoordinatorPhase::Failed,
+            "strict failure must close the frame instead of poisoning the next one"
+        );
+
+        coordinator
+            .begin_frame(13, &fabric)
+            .expect("a failed frame must be recoverable on the next frame");
+        assert_eq!(coordinator.phase(), SceneFabricCoordinatorPhase::Compiled);
+        assert_eq!(coordinator.frame(), Some(13));
+    }
+
+    #[test]
+    fn coordinator_strict_prepared_failure_recovers_without_claiming_recording() {
+        let mut coordinator = SceneFabricCoordinator {
+            frame: Some(14),
+            phase: SceneFabricCoordinatorPhase::Prepared,
+            ..Default::default()
+        };
+
+        let error = coordinator
+            .fail_unrecorded_frame()
+            .expect_err("prepared frame without host recording must fail");
+        assert!(matches!(
+            error,
+            SceneFabricCoordinatorError::InvalidPhase(SceneFabricCoordinatorPhase::Prepared)
+        ));
+        assert_eq!(coordinator.phase(), SceneFabricCoordinatorPhase::Failed);
+    }
+
+    #[test]
+    fn coordinator_rejects_overlapping_frame_without_destroying_lifecycle_state() {
+        let fabric = crate::shading::composition::scene_fabric(CapabilitySet::WEBGPU_BASELINE);
+        let mut coordinator = SceneFabricCoordinator::default();
+        coordinator.begin_frame(12, &fabric).unwrap();
+
+        let result = coordinator.begin_frame(13, &fabric);
+        assert!(matches!(
+            result,
+            Err(SceneFabricCoordinatorError::InvalidPhase(
+                SceneFabricCoordinatorPhase::Compiled
+            ))
+        ));
+        assert_eq!(
+            coordinator.phase(),
+            SceneFabricCoordinatorPhase::Compiled,
+            "rejecting a new frame must not discard the current frame"
+        );
+        assert_eq!(coordinator.frame(), Some(12));
+    }
+
+    #[test]
+    fn coordinator_completion_requires_the_actual_completion_token() {
+        let mut coordinator = SceneFabricCoordinator {
+            phase: SceneFabricCoordinatorPhase::Submitted,
+            completion: Some(GpuCompletionValue(4)),
+            ..Default::default()
+        };
+        assert!(!coordinator.poll_completion(GpuCompletionValue(3)));
+        assert_eq!(coordinator.phase(), SceneFabricCoordinatorPhase::Submitted);
+        assert!(coordinator.poll_completion(GpuCompletionValue(4)));
+        assert_eq!(coordinator.phase(), SceneFabricCoordinatorPhase::Completed);
+        assert_eq!(coordinator.completion, None);
+    }
+
+    #[test]
     fn compute_coverage_rejects_empty_duplicate_missing_and_unexpected_passes() {
         use prism_render_architecture::render_fabric::FabricRuntimeError as E;
         let a = PassKey(2);
@@ -2327,7 +3420,7 @@ mod tests {
     }
 
     #[test]
-    fn frozen_water_compile_rejects_missing_real_bindings() {
+    fn frozen_water_compile_rejects_missing_object_access_declaration() {
         let catalog = builtin_catalog().expect("builtin catalog");
         let roots = builtin_roots(&catalog).expect("builtin roots");
         let fabric = DeviceFabric::new(
@@ -2348,7 +3441,10 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(FabricCompileError::MissingBinding { .. })
+            Err(FabricCompileError::InvalidObjectAccess {
+                pass: PassKey(0x5000),
+                ordinal: 0,
+            })
         ));
     }
 
@@ -2674,6 +3770,7 @@ mod tests {
             let accesses = [SEED, UPDATE].map(|pass| ObjectResourceAccess {
                 pass,
                 ordinal: 0,
+                domain: None,
                 role,
                 layout: ObjectLayoutPolicy::Sized { max_bytes: 32 },
             });

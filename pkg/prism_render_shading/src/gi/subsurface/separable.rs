@@ -30,11 +30,11 @@
 //! * Convolution uses clamp-to-edge addressing; separability is exact per lobe,
 //!   so the 2-D kernel reconstructed from a 1-D kernel is its outer product.
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
-//!   and no `unsafe`.  Transcendental maths goes through [`bevy_math::ops`].
+//!   and no `unsafe`.  Transcendental maths goes through [`prism_math::ops`].
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// Smallest standard deviation, keeping the Gaussian finite and invertible.
 const MIN_SIGMA: f32 = 1.0e-4;
@@ -287,7 +287,7 @@ fn normalize_weights(weights: &mut [Vec3]) {
     }
     let inv = Vec3::new(safe_inv(sum.x), safe_inv(sum.y), safe_inv(sum.z));
     for w in weights.iter_mut() {
-        *w *= inv;
+        *w = *w * inv;
     }
 }
 

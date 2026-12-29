@@ -9,6 +9,7 @@
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use prism_render_driver::BufferId;
 use thiserror::Error;
@@ -205,6 +206,56 @@ pub struct ParticleFabricSceneTransport {
     device_generation: ParticleFabricDeviceGeneration,
     stream: Option<ParticleFabricBufferLease>,
     alive: Option<ParticleFabricBufferLease>,
+}
+
+/// One-shot completion handoff for a native Particle publication.
+///
+/// The producer may capture its resource owner in this token. The SceneFabric
+/// host completes the token only from the command-buffer completion callback;
+/// dropping an unaccepted token never claims GPU completion.
+#[derive(Clone)]
+pub struct ParticleFabricCompletion {
+    callback: Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>,
+}
+
+impl fmt::Debug for ParticleFabricCompletion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ParticleFabricCompletion")
+            .field("pending", &self.is_pending())
+            .finish()
+    }
+}
+
+impl ParticleFabricCompletion {
+    /// Creates a one-shot completion handoff owned by the producer.
+    #[must_use]
+    pub fn new(callback: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            callback: Arc::new(Mutex::new(Some(Box::new(callback)))),
+        }
+    }
+
+    /// Returns whether the completion callback has not run yet.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.callback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Runs the callback once. Repeated calls through cloned tokens are no-op.
+    pub fn complete(&self) {
+        let callback = self
+            .callback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
 }
 
 impl ParticleFabricSceneTransport {

@@ -50,14 +50,14 @@
 //!   zero; a bounded iteration cap and a minimum step guarantee termination.
 //!   Every returned factor is finite and clamped to `[0, 1]`.
 //! * **Transcendental math.** None is required here — only the inherent
-//!   `f32::sqrt` method and `Vec3` algebra from `bevy_math`.
+//!   `f32::sqrt` method and `Vec3` algebra from `prism_math`.
 //! * **No qualified `Vec`/`alloc`.** Nothing is stored in a heap collection.
 //!
 //! # References
 //! * Inigo Quilez, "soft shadows in raymarched SDFs" (2010),
 //!   <https://iquilezles.org/articles/rmshadows/>.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Hard cap on marching iterations, a backstop against a pathological scene
 /// closure that never advances past the minimum step.

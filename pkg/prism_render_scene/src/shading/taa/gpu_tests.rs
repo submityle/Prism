@@ -21,6 +21,9 @@ use prism_render_driver_wgpu::{require_hardware_gpu, WgpuInstance};
 use prism_render_shading::{resolve_taa, TaaParams};
 use std::sync::{Arc, Mutex};
 
+#[path = "gpu_lifecycle_tests.rs"]
+mod lifecycle_tests;
+
 use crate::{
     completion::GpuCompletionTracker,
     gpu::fabric_history::{mark_scene_fabric_history_submissions, poll_scene_fabric_history},
@@ -36,7 +39,7 @@ use crate::{
 };
 
 struct Host {
-    _instance: WgpuInstance,
+    _instance: Arc<WgpuInstance>,
     adapter: RenderAdapter,
     device: RenderDevice,
     queue: RenderQueue,
@@ -117,7 +120,7 @@ fn host_or_skip() -> Option<Host> {
     }))
     .expect("physical TAA device");
     Some(Host {
-        _instance: instance,
+        _instance: Arc::new(instance),
         adapter: RenderAdapter::new(adapter),
         device: RenderDevice::new(device),
         queue: RenderQueue::new(queue),
@@ -135,6 +138,7 @@ fn render_world(host: &Host) -> World {
         ..Default::default()
     });
     world.init_resource::<TaaHistoryCache>();
+    world.init_resource::<crate::fabric_frame::RenderFabricFrame>();
     world.init_resource::<SceneFabricHistory>();
     world.init_resource::<GpuCompletionTracker>();
     world.init_resource::<PendingCommandBuffers>();
@@ -159,6 +163,7 @@ fn install_host(world: &mut World, host: &Host) {
     world.insert_resource(host.device.clone());
     world.insert_resource(host.queue.clone());
     world.insert_resource(host.bridge());
+    crate::gpu::fabric::init_scene_fabric(world);
     let mut cache = PipelineCache::new(host.device.clone(), true);
     let shader = Handle::<Shader>::default();
     cache.set_shader(
@@ -215,6 +220,11 @@ fn spawn_view(world: &mut World, size: UVec2) -> Entity {
 }
 
 fn prepare(world: &mut World) {
+    advance_fabric_frame(world);
+    prepare_current_frame(world);
+}
+
+fn prepare_current_frame(world: &mut World) {
     let mut schedule = Schedule::default();
     schedule.add_systems(
         (
@@ -225,6 +235,28 @@ fn prepare(world: &mut World) {
             .chain(),
     );
     schedule.run(world);
+}
+
+fn advance_fabric_frame(world: &mut World) {
+    use crate::{
+        fabric_frame::RenderFabricFrame, geometry::RenderGeometryRegistry, scene::RenderGpuScene,
+    };
+    let next = world.resource::<RenderFabricFrame>().frame() + 1;
+    // This focused harness has no scene instances. Use the production frame
+    // constructor instead of letting TAA manufacture a private frame clock.
+    let frame = RenderFabricFrame::from_instances(
+        next,
+        std::iter::empty(),
+        &RenderGpuScene::new(1),
+        &RenderGeometryRegistry::default(),
+    )
+    .unwrap();
+    world.insert_resource(frame);
+}
+
+fn prepare_history(world: &mut World) {
+    advance_fabric_frame(world);
+    world.run_system_once(prepare_taa_textures).unwrap();
 }
 
 // All palette channels are exactly representable in rgba16float. Keep both
@@ -491,7 +523,41 @@ fn record(world: &mut World, entity: Entity) -> FabricHistoryBinding {
         .unwrap()
         .retained_view_entity;
     let cache = world.resource::<TaaHistoryCache>();
-    let slot = &cache.views[&retained].slots[(binding.binding.frame as usize) & 1];
+    let entry = &cache.views[&retained];
+    let write_slot = (binding.binding.frame as usize) & 1;
+    let slot = &entry.slots[write_slot];
+    let read_slot = &entry.slots[1 - write_slot];
+    let taa = world.get::<ViewTaa>(entity).unwrap();
+    assert_eq!(binding.binding.frame, cache.frame);
+    assert_eq!(binding, entry.binding(binding.binding.frame, write_slot));
+    assert_ne!(slot.texture.id(), read_slot.texture.id());
+    assert_ne!(taa.read_view().id(), taa.write_view().id());
+    assert_eq!(taa.read_view().id(), read_slot.view.view().id());
+    assert_eq!(
+        read_slot
+            .view
+            .device()
+            .wgpu_texture_view(read_slot.view.id()),
+        **taa.read_view(),
+        "production read view must belong to the exact history allocation"
+    );
+    if taa.valid() {
+        let previous = entry.binding(binding.binding.frame - 1, 1 - write_slot);
+        let lifecycle = &world.resource::<SceneFabricHistory>().lifecycle;
+        lifecycle
+            .validate_import(previous.owner, previous.binding)
+            .expect("a valid native history read must have an exact completed import");
+        let mut wrong_slot = previous.binding;
+        wrong_slot.physical = binding.binding.physical;
+        assert!(lifecycle
+            .validate_import(previous.owner, wrong_slot)
+            .is_err());
+        let mut wrong_version = previous.binding;
+        wrong_version.version += 1;
+        assert!(lifecycle
+            .validate_import(previous.owner, wrong_version)
+            .is_err());
+    }
     assert_eq!(
         binding.binding.physical,
         PhysicalResource::Texture(slot.texture.id())
@@ -521,6 +587,41 @@ fn record(world: &mut World, entity: Entity) -> FabricHistoryBinding {
     );
     assert_unpublished(world, binding); // recording is not completion
     binding
+}
+
+fn assert_dispatch_rejected(world: &mut World, entity: Entity) {
+    let producer = world.get::<ViewTaa>(entity).unwrap().producer();
+    assert!(!world
+        .resource::<TaaHistoryCache>()
+        .is_encoded(producer.owner));
+    assert!(world.resource::<PendingCommandBuffers>().is_empty());
+    let lifecycle = &world.resource::<SceneFabricHistory>().lifecycle;
+    let bindings = lifecycle.pending_binding_count();
+    let submissions = lifecycle.pending_submission_count();
+    let retirements = lifecycle.pending_retirement_count();
+    let completion = world
+        .resource::<GpuCompletionTracker>()
+        .next_submission_value();
+
+    world.insert_resource(CurrentView(entity));
+    world.run_system_once(taa_resolve_pass).unwrap();
+
+    assert!(world.resource::<PendingCommandBuffers>().is_empty());
+    assert!(!world
+        .resource::<TaaHistoryCache>()
+        .is_encoded(producer.owner));
+    let history = world.resource::<SceneFabricHistory>();
+    assert!(history.last_error.is_none());
+    assert_eq!(history.lifecycle.pending_binding_count(), bindings);
+    assert_eq!(history.lifecycle.pending_submission_count(), submissions);
+    assert_eq!(history.lifecycle.pending_retirement_count(), retirements);
+    assert_eq!(
+        world
+            .resource::<GpuCompletionTracker>()
+            .next_submission_value(),
+        completion
+    );
+    assert_unpublished(world, producer);
 }
 
 fn submit(world: &mut World, host: &Host) {
@@ -630,6 +731,73 @@ fn bilinear(pixels: &[[f32; 4]], size: UVec2, uv: [f32; 2]) -> Vec3 {
 // bilinear/arithmetic differences. This is an absolute HDR-linear RGB bound,
 // not a relative/image-average threshold; fallback and alpha stay exact.
 const GOLDEN_RGB_TOLERANCE: f32 = 2.0 / 1024.0;
+
+fn assert_resolved_history(
+    host: &Host,
+    world: &World,
+    entity: Entity,
+    previous: &[[f32; 4]],
+    current: &[[f32; 4]],
+) -> Vec<[f32; 4]> {
+    let size = world.get::<ViewVisibilityBuffer>(entity).unwrap().size;
+    let actual = read_texture(
+        host,
+        world.get::<ViewTaa>(entity).unwrap().write_view(),
+        size,
+    );
+    assert_eq!(previous.len(), actual.len());
+    assert_eq!(current.len(), actual.len());
+    let mut accumulated = 0;
+    for y in 0..size.y {
+        for x in 0..size.x {
+            let i = (y * size.x + x) as usize;
+            let m = motion(x);
+            let uv = [
+                (x as f32 + 0.5) / size.x as f32 - m[0],
+                (y as f32 + 0.5) / size.y as f32 - m[1],
+            ];
+            let valid = uv.iter().all(|v| (0.0..=1.0).contains(v));
+            let neighbours: [Vec3; 9] = core::array::from_fn(|tap| {
+                let nx = (x as i32 + tap as i32 % 3 - 1).clamp(0, size.x as i32 - 1) as u32;
+                let ny = (y as i32 + tap as i32 / 3 - 1).clamp(0, size.y as i32 - 1) as u32;
+                rgb(current[(ny * size.x + nx) as usize])
+            });
+            let history = if valid {
+                bilinear(previous, size, uv)
+            } else {
+                Vec3::ZERO
+            };
+            let expected = resolve_taa(
+                rgb(current[i]),
+                history,
+                &neighbours,
+                &TaaParams::default(),
+                valid,
+                reactive(x),
+            );
+            let error = (rgb(actual[i]) - expected).abs().max_element();
+            assert!(
+                actual[i].iter().all(|channel| channel.is_finite())
+                    && expected.is_finite()
+                    && error <= GOLDEN_RGB_TOLERANCE,
+                "view {entity:?} ({x},{y}): GPU {:?}, golden {expected:?}, error {error}",
+                actual[i]
+            );
+            assert_eq!(actual[i][3], current[i][3]);
+            if !valid || reactive(x) == 1.0 {
+                assert_eq!(actual[i], current[i]);
+            }
+            accumulated += usize::from(
+                (expected - rgb(current[i])).abs().max_element() > 8.0 * GOLDEN_RGB_TOLERANCE,
+            );
+        }
+    }
+    assert!(
+        accumulated > 0,
+        "view {entity:?} must exercise history, not just fallback"
+    );
+    actual
+}
 
 #[test]
 fn production_taa_two_frame_gpu_publication_import_and_cpu_golden() {
@@ -804,7 +972,216 @@ fn assert_retirement_pending(world: &World, owner: FabricHistoryOwner) {
             slot.texture.device().wgpu_texture(slot.texture.id()),
             **slot.texture.texture()
         );
+        assert!(Arc::ptr_eq(slot.texture.device(), slot.view.device()));
+        assert_eq!(
+            slot.view.device().wgpu_texture_view(slot.view.id()),
+            **slot.view.view(),
+            "retirement must retain the view registration as well as its texture"
+        );
     }
+}
+
+#[test]
+fn production_taa_gpu_pipeline_not_ready_retries_in_same_shared_frame() {
+    let Some(host) = host_or_skip() else { return };
+    let mut world = render_world(&host);
+    // Queue the real production descriptor but leave it unprocessed. Readiness
+    // is controlled by the actual cache, not by a fake pipeline or a sleep.
+    let mut cache = PipelineCache::new(host.device.clone(), true);
+    let shader = Handle::<Shader>::default();
+    cache.set_shader(
+        shader.id(),
+        Shader::from_wesl(
+            include_str!("../../shaders/taa_resolve.wesl"),
+            "embedded://prism_render_scene/shaders/taa_resolve.wesl",
+        ),
+    );
+    let pipeline = create_taa_resolve_pipeline(&host.device, &cache, shader);
+    let resolve = pipeline.resolve();
+    assert!(cache.get_compute_pipeline(resolve).is_none());
+    world.insert_resource(cache);
+    world.insert_resource(pipeline);
+    let entity = spawn_view(&mut world, UVec2::new(13, 9));
+    prepare(&mut world);
+    let producer = world.get::<ViewTaa>(entity).unwrap().producer();
+    assert_dispatch_rejected(&mut world, entity);
+
+    world.resource_mut::<PipelineCache>().process_queue();
+    assert!(world
+        .resource::<PipelineCache>()
+        .get_compute_pipeline(resolve)
+        .is_some());
+    assert_eq!(world.get::<ViewTaa>(entity).unwrap().producer(), producer);
+    assert_eq!(
+        world
+            .resource::<crate::fabric_frame::RenderFabricFrame>()
+            .frame(),
+        producer.binding.frame
+    );
+    assert_eq!(resolve_fallback(&mut world, &host, entity, 0), producer);
+    assert!(world
+        .resource::<TaaHistoryCache>()
+        .is_encoded(producer.owner));
+}
+
+#[test]
+fn production_taa_gpu_stale_shared_frame_rejects_then_prepares_current_frame() {
+    let Some(host) = host_or_skip() else { return };
+    let mut world = render_world(&host);
+    let entity = spawn_view(&mut world, UVec2::new(13, 9));
+    prepare(&mut world);
+    let stale = world.get::<ViewTaa>(entity).unwrap().producer();
+    // Move only the shared clock: the node still sees the previous frame's
+    // real allocation/bind group and must reject before recording anything.
+    advance_fabric_frame(&mut world);
+    assert_eq!(
+        world
+            .resource::<crate::fabric_frame::RenderFabricFrame>()
+            .frame(),
+        stale.binding.frame + 1
+    );
+    assert_dispatch_rejected(&mut world, entity);
+
+    prepare_current_frame(&mut world);
+    let current = world.get::<ViewTaa>(entity).unwrap().producer();
+    assert_eq!(current.owner, stale.owner);
+    assert_eq!(current.binding.frame, stale.binding.frame + 1);
+    assert!(!world
+        .resource::<TaaHistoryCache>()
+        .is_encoded(current.owner));
+    assert_eq!(resolve_fallback(&mut world, &host, entity, 0), current);
+    assert_unpublished(&world, stale);
+}
+
+#[test]
+fn production_taa_gpu_stale_bind_group_rejects_then_rebinds_current_resources() {
+    let Some(host) = host_or_skip() else { return };
+    let mut world = render_world(&host);
+    let entity = spawn_view(&mut world, UVec2::new(13, 9));
+    prepare(&mut world);
+
+    // Refresh the exact producer while retaining the previous native binding.
+    // A frame check alone cannot detect this mixed preparation epoch.
+    prepare_history(&mut world);
+    let producer = world.get::<ViewTaa>(entity).unwrap().producer();
+    assert_eq!(
+        producer.binding.frame,
+        world
+            .resource::<crate::fabric_frame::RenderFabricFrame>()
+            .frame()
+    );
+    assert_dispatch_rejected(&mut world, entity);
+    world.run_system_once(prepare_taa_bind_groups).unwrap();
+
+    // Replace only this frame's visibility inputs. The producer is unchanged,
+    // so this independently exercises the input-view identity certificate.
+    let old_color = world
+        .get::<ViewVisibilityBuffer>(entity)
+        .unwrap()
+        .scene_color_rhi_view()
+        .id();
+    world.entity_mut(entity).remove::<ViewVisibilityBuffer>();
+    world.run_system_once(prepare_visibility_buffers).unwrap();
+    assert_ne!(
+        old_color,
+        world
+            .get::<ViewVisibilityBuffer>(entity)
+            .unwrap()
+            .scene_color_rhi_view()
+            .id()
+    );
+    assert_eq!(world.get::<ViewTaa>(entity).unwrap().producer(), producer);
+    assert_dispatch_rejected(&mut world, entity);
+    world.run_system_once(prepare_taa_bind_groups).unwrap();
+    assert_eq!(resolve_fallback(&mut world, &host, entity, 0), producer);
+}
+
+#[test]
+fn production_taa_gpu_same_frame_prepare_and_dispatch_publish_only_once() {
+    let Some(host) = host_or_skip() else { return };
+    let mut world = render_world(&host);
+    let entity = spawn_view(&mut world, UVec2::new(13, 9));
+    prepare(&mut world);
+    let expected = write_inputs(&host, &world, entity, 0);
+    let producer = record(&mut world, entity);
+    let read = world.get::<ViewTaa>(entity).unwrap().read_view().id();
+    let write = world.get::<ViewTaa>(entity).unwrap().write_view().id();
+    assert_eq!(world.resource::<PendingCommandBuffers>().len(), 1);
+
+    // Repeat both the node alone and the production preparation chain without
+    // advancing the shared frame, while the first producer is unsubmitted.
+    for repeat_prepare in [false, true] {
+        if repeat_prepare {
+            prepare_current_frame(&mut world);
+        }
+        let taa = world.get::<ViewTaa>(entity).unwrap();
+        assert_eq!(taa.producer(), producer);
+        assert_eq!(taa.read_view().id(), read);
+        assert_eq!(taa.write_view().id(), write);
+        assert!(world
+            .resource::<TaaHistoryCache>()
+            .is_encoded(producer.owner));
+        world.run_system_once(taa_resolve_pass).unwrap();
+        assert_eq!(world.resource::<PendingCommandBuffers>().len(), 1);
+        let lifecycle = &world.resource::<SceneFabricHistory>().lifecycle;
+        assert_eq!(lifecycle.pending_binding_count(), 1);
+        assert_eq!(lifecycle.pending_submission_count(), 1);
+        assert_unpublished(&world, producer);
+    }
+
+    submit(&mut world, &host);
+    assert_eq!(
+        read_texture(
+            &host,
+            world.get::<ViewTaa>(entity).unwrap().write_view(),
+            UVec2::new(13, 9),
+        ),
+        expected
+    );
+    publish(&mut world, &host);
+    // Completion/publication must not reopen the same frame's encoded guard.
+    prepare_current_frame(&mut world);
+    assert_eq!(world.get::<ViewTaa>(entity).unwrap().producer(), producer);
+    assert!(world
+        .resource::<TaaHistoryCache>()
+        .is_encoded(producer.owner));
+    let completion = world
+        .resource::<GpuCompletionTracker>()
+        .next_submission_value();
+    world.run_system_once(taa_resolve_pass).unwrap();
+    assert!(world.resource::<PendingCommandBuffers>().is_empty());
+    let lifecycle = &world.resource::<SceneFabricHistory>().lifecycle;
+    assert_eq!(lifecycle.pending_binding_count(), 0);
+    assert_eq!(lifecycle.pending_submission_count(), 0);
+    lifecycle
+        .validate_import(producer.owner, producer.binding)
+        .unwrap();
+    assert_eq!(
+        world
+            .resource::<GpuCompletionTracker>()
+            .next_submission_value(),
+        completion
+    );
+
+    // The guard must reopen on the next shared frame, with the exact completed
+    // output available for real history accumulation rather than fallback.
+    prepare(&mut world);
+    let next = world.get::<ViewTaa>(entity).unwrap();
+    assert!(next.valid());
+    assert_eq!(next.producer().binding.frame, producer.binding.frame + 1);
+    assert!(!world
+        .resource::<TaaHistoryCache>()
+        .is_encoded(producer.owner));
+    let current = write_inputs(&host, &world, entity, 1);
+    let next = record(&mut world, entity);
+    submit(&mut world, &host);
+    assert_resolved_history(&host, &world, entity, &expected, &current);
+    publish(&mut world, &host);
+    world
+        .resource::<SceneFabricHistory>()
+        .lifecycle
+        .validate_import(next.owner, next.binding)
+        .unwrap();
 }
 
 #[test]
@@ -845,12 +1222,12 @@ fn production_taa_gpu_unpublished_and_missing_previous_frame_use_fallback() {
             .pending_binding_count(),
         0
     );
-    world.run_system_once(prepare_taa_textures).unwrap();
+    prepare_history(&mut world);
     assert!(world.get::<ViewTaa>(entity).is_none());
     assert!(world.get::<ViewTaaBindGroup>(entity).is_none());
     submit(&mut world, &host);
     publish(&mut world, &host);
-    world.run_system_once(prepare_taa_textures).unwrap();
+    prepare_history(&mut world);
     assert!(world.resource::<TaaHistoryCache>().retired.is_empty());
 }
 
@@ -888,7 +1265,7 @@ fn production_taa_gpu_history_resize_removal_and_rhi_table_replacement() {
     // Remove only the visibility attachment, leaving the entity and view live.
     // This caught stale ViewTaa/native bind groups surviving cache retirement.
     world.entity_mut(entity).remove::<ViewVisibilityBuffer>();
-    world.run_system_once(prepare_taa_textures).unwrap();
+    prepare_history(&mut world);
     world.run_system_once(prepare_taa_bind_groups).unwrap();
     assert!(world.get::<ViewTaa>(entity).is_none());
     assert!(world.get::<ViewTaaBindGroup>(entity).is_none());
@@ -900,7 +1277,7 @@ fn production_taa_gpu_history_resize_removal_and_rhi_table_replacement() {
     submit(&mut world, &host);
     assert_retirement_pending(&world, resized.owner);
     publish(&mut world, &host);
-    world.run_system_once(prepare_taa_textures).unwrap();
+    prepare_history(&mut world);
     assert!(world.resource::<TaaHistoryCache>().retired.is_empty());
 
     prepare(&mut world); // resident visibility is recreated for the live camera
@@ -944,12 +1321,12 @@ fn production_taa_gpu_history_resize_removal_and_rhi_table_replacement() {
 
     // Despawning the complete view exercises the other stale-cache path.
     world.despawn(entity);
-    world.run_system_once(prepare_taa_textures).unwrap();
+    prepare_history(&mut world);
     assert!(world.resource::<TaaHistoryCache>().views.is_empty());
     assert_retirement_pending(&world, replaced.owner);
     submit(&mut world, &host);
     publish(&mut world, &host);
-    world.run_system_once(prepare_taa_textures).unwrap();
+    prepare_history(&mut world);
     assert!(world.resource::<TaaHistoryCache>().retired.is_empty());
 }
 
@@ -1001,7 +1378,7 @@ fn pending_publication_retirement(transition: PendingHistoryTransition) {
             // Leave the visibility allocation and entity alive: losing only
             // ExtractedView must remove TAA state and its native bind group.
             world.entity_mut(entity).remove::<ExtractedView>();
-            world.run_system_once(prepare_taa_textures).unwrap();
+            prepare_history(&mut world);
             world.run_system_once(prepare_taa_bind_groups).unwrap();
             assert!(world.get::<ViewVisibilityBuffer>(entity).is_some());
             assert!(world.get::<ViewTaa>(entity).is_none());
@@ -1097,7 +1474,7 @@ fn pending_publication_retirement(transition: PendingHistoryTransition) {
         assert!(taa.valid());
         assert_eq!(taa.read_view().id(), new_write);
     } else {
-        world.run_system_once(prepare_taa_textures).unwrap();
+        prepare_history(&mut world);
     }
     assert!(world.resource::<TaaHistoryCache>().retired.is_empty());
 }
@@ -1118,12 +1495,128 @@ fn production_taa_gpu_pending_publication_survives_rhi_table_retirement() {
 }
 
 #[test]
+fn production_taa_gpu_view_retirement_preserves_other_views_history() {
+    let Some(host) = host_or_skip() else { return };
+    let mut world = render_world(&host);
+    let first_view = spawn_view(&mut world, UVec2::new(13, 9));
+    let second_view = spawn_view(&mut world, UVec2::new(7, 11));
+    prepare(&mut world);
+    let first_pixels = write_inputs(&host, &world, first_view, 0);
+    let second_pixels = write_inputs(&host, &world, second_view, 1);
+    let first = record(&mut world, first_view);
+    let second = record(&mut world, second_view);
+    assert_ne!(first.owner, second.owner);
+    assert_ne!(first.binding.physical, second.binding.physical);
+    assert_eq!(first.binding.frame, second.binding.frame);
+    submit(&mut world, &host);
+    for (entity, expected) in [(first_view, &first_pixels), (second_view, &second_pixels)] {
+        let size = world.get::<ViewVisibilityBuffer>(entity).unwrap().size;
+        let taa = world.get::<ViewTaa>(entity).unwrap();
+        assert!(!taa.valid());
+        assert_eq!(&read_texture(&host, taa.write_view(), size), expected);
+    }
+    assert_unpublished(&world, first);
+    assert_unpublished(&world, second);
+    publish(&mut world, &host);
+
+    prepare(&mut world);
+    for entity in [first_view, second_view] {
+        assert!(world.get::<ViewTaa>(entity).unwrap().valid());
+    }
+    let first_current = write_inputs(&host, &world, first_view, 2);
+    let second_current = write_inputs(&host, &world, second_view, 3);
+    let first = record(&mut world, first_view);
+    let second = record(&mut world, second_view);
+    // Polling recorded, unsubmitted work must not turn it into importable
+    // history, even when both views share the same semantic resource key.
+    world.run_system_once(poll_scene_fabric_history).unwrap();
+    assert!(world.resource::<SceneFabricHistory>().last_error.is_none());
+    assert_unpublished(&world, first);
+    assert_unpublished(&world, second);
+    submit(&mut world, &host);
+    assert_resolved_history(&host, &world, first_view, &first_pixels, &first_current);
+    let second_pixels =
+        assert_resolved_history(&host, &world, second_view, &second_pixels, &second_current);
+    assert_unpublished(&world, first);
+    assert_unpublished(&world, second);
+    publish(&mut world, &host);
+    let lifecycle = &world.resource::<SceneFabricHistory>().lifecycle;
+    assert!(lifecycle
+        .validate_import(first.owner, second.binding)
+        .is_err());
+    assert!(lifecycle
+        .validate_import(second.owner, first.binding)
+        .is_err());
+    let second_write = world.get::<ViewTaa>(second_view).unwrap().write_view().id();
+
+    // Losing one view retires only its owner namespace, not the shared
+    // TAA_HISTORY_RESOURCE key or another view's completed native history.
+    world.entity_mut(first_view).remove::<ExtractedView>();
+    prepare_history(&mut world);
+    world.run_system_once(prepare_taa_bind_groups).unwrap();
+    assert!(world.get::<ViewTaa>(first_view).is_none());
+    assert!(world.get::<ViewTaaBindGroup>(first_view).is_none());
+    assert_retirement_pending(&world, first.owner);
+    let taa = world.get::<ViewTaa>(second_view).unwrap();
+    assert!(taa.valid());
+    assert_eq!(taa.producer().owner, second.owner);
+    assert_eq!(taa.read_view().id(), second_write);
+    world
+        .resource::<SceneFabricHistory>()
+        .lifecycle
+        .validate_import(second.owner, second.binding)
+        .unwrap();
+    let second_current = write_inputs(&host, &world, second_view, 4);
+    let current = record(&mut world, second_view);
+    submit(&mut world, &host);
+    assert_retirement_pending(&world, first.owner);
+    assert_unpublished(&world, current);
+    assert_resolved_history(&host, &world, second_view, &second_pixels, &second_current);
+    // A readback has waited for real GPU completion, but only the production
+    // poller can publish the surviving producer and retire the removed owner.
+    assert_retirement_pending(&world, first.owner);
+    assert_unpublished(&world, current);
+    publish(&mut world, &host);
+    assert_unpublished(&world, first);
+    assert_eq!(
+        world
+            .resource::<SceneFabricHistory>()
+            .lifecycle
+            .retired_before(first.owner, TAA_HISTORY_RESOURCE),
+        Some(current.binding.frame)
+    );
+    world
+        .resource::<SceneFabricHistory>()
+        .lifecycle
+        .validate_import(current.owner, current.binding)
+        .unwrap();
+    prepare_history(&mut world);
+    assert!(world.resource::<TaaHistoryCache>().retired.is_empty());
+    assert_eq!(world.resource::<TaaHistoryCache>().views.len(), 1);
+    assert!(world.get::<ViewTaa>(second_view).unwrap().valid());
+}
+
+#[test]
 fn production_taa_gpu_drained_native_device_replacement_invalidates_history() {
     let Some(old_host) = host_or_skip() else {
         return;
     };
-    let Some(new_host) = host_or_skip() else {
-        return;
+    // Request a second logical device from the same adapter/Instance. Native
+    // wgpu IDs are Global-local, so separate Instances can compare equal even
+    // for distinct devices/queues. A new SceneRhi table alone is not a device
+    // replacement either: from_bevy adopts clones of the supplied host tuple.
+    let (device, queue) = block_on(old_host.adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("TAA production replacement test host"),
+        required_features: old_host.device.features(),
+        required_limits: old_host.device.limits(),
+        ..Default::default()
+    }))
+    .expect("physical TAA replacement device");
+    let new_host = Host {
+        _instance: Arc::clone(&old_host._instance),
+        adapter: old_host.adapter.clone(),
+        device: RenderDevice::new(device),
+        queue: RenderQueue::new(queue),
     };
     assert_ne!(old_host.device.wgpu_device(), new_host.device.wgpu_device());
     assert_ne!(&*old_host.queue, &*new_host.queue);
@@ -1152,6 +1645,15 @@ fn production_taa_gpu_drained_native_device_replacement_invalidates_history() {
     let old_write = world.get::<ViewTaa>(entity).unwrap().write_view().id();
     let completed_before_replacement = world.resource::<GpuCompletionTracker>().completed_value();
     install_host(&mut world, &new_host);
+    assert_eq!(
+        world.resource::<SceneRhi>().device().wgpu_device(),
+        new_host.device.wgpu_device(),
+        "SceneRhi must adopt the replacement native device, not just a new table"
+    );
+    assert_ne!(
+        old_table.wgpu_device(),
+        world.resource::<SceneRhi>().device().wgpu_device()
+    );
     assert_eq!(
         world.resource::<GpuCompletionTracker>().completed_value(),
         completed_before_replacement,

@@ -39,7 +39,7 @@
 //!   GPU, or `unsafe`.  Every divisor is guarded and no path yields `NaN`.
 
 use alloc::vec::Vec;
-use bevy_math::{Quat, Vec3};
+use prism_math::{Quat, Vec3};
 
 use super::brick_grid::{BrickGrid, FAR_DISTANCE};
 
@@ -231,8 +231,8 @@ pub fn bake_merged(
     origin: Vec3,
     voxel_size: f32,
     brick_dim: u32,
-    brick_min: bevy_math::IVec3,
-    brick_max: bevy_math::IVec3,
+    brick_min: prism_math::IVec3,
+    brick_max: prism_math::IVec3,
     cull_band: f32,
 ) -> BrickGrid {
     // Copy into an owned buffer so the baker closure can be `move`-free of the
@@ -252,8 +252,8 @@ pub fn bake_merged(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::IVec3;
     use core::f32::consts::FRAC_PI_2;
+    use prism_math::IVec3;
 
     #[test]
     fn identity_object_matches_analytic_sphere() {

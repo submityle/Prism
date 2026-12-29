@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    abi::GenerationalHandle, frame_graph::ResourceLifetime, gpu_scene::SceneHandle,
-    motion::MotionSource,
-};
+use crate::{abi::GenerationalHandle, gpu_scene::SceneHandle, motion::MotionSource};
+use prism_render_graph::frame_graph::ResourceLifetime;
 
 /// Generational identity for an object owned by a non-surface render domain.
 /// This is deliberately distinct from `SceneHandle`: domain objects are not
@@ -33,6 +31,9 @@ impl DomainObjectHandle {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum RenderObjectId {
     Surface(SceneHandle),
+    /// A water simulation body identified by its own generational domain handle.
+    /// Water is rendered in the Surface domain but is not a GPU Scene surface.
+    Water(DomainObjectHandle),
     Particle(DomainObjectHandle),
     Volume(DomainObjectHandle),
     Hair(DomainObjectHandle),
@@ -44,6 +45,7 @@ impl RenderObjectId {
     pub const fn domain(self) -> RenderDomain {
         match self {
             Self::Surface(_) => RenderDomain::Surface,
+            Self::Water(_) => RenderDomain::Surface,
             Self::Particle(_) => RenderDomain::Particle,
             Self::Volume(_) => RenderDomain::Volume,
             Self::Hair(_) => RenderDomain::Hair,
@@ -56,7 +58,11 @@ impl RenderObjectId {
     pub const fn scene_handle(self) -> Option<SceneHandle> {
         match self {
             Self::Surface(handle) => Some(handle),
-            Self::Particle(_) | Self::Volume(_) | Self::Hair(_) | Self::Decal(_) => None,
+            Self::Water(_)
+            | Self::Particle(_)
+            | Self::Volume(_)
+            | Self::Hair(_)
+            | Self::Decal(_) => None,
         }
     }
 }

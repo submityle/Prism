@@ -15,8 +15,8 @@
 //! `bevy_math::ops`), so parity holds to a small floating-point tolerance.
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::Vec3;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_math::Vec3;
 use prism_render_shading::gi::spec_denoise::reproject as golden;
 use prism_render_shading::gi::spec_denoise::reproject::ReprojectParams;
 

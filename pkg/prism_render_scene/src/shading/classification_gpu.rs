@@ -4,7 +4,7 @@
 //! generation checks, counters and compact worklists isolated when more than
 //! one camera is rendered in the same frame.
 
-use bevy_asset::{load_embedded_asset, Handle};
+use bevy_asset::Handle;
 use bevy_ecs::prelude::*;
 use bevy_material::{
     bind_group_layout_entries::{
@@ -133,10 +133,8 @@ pub(crate) fn init_material_classification_pipeline(
         device.create_bind_group_layout("prism classification visibility", &visibility_entries);
     let output_layout =
         device.create_bind_group_layout("prism classification output", &output_entries);
-    let shader: Handle<Shader> = load_embedded_asset!(
-        asset_server.as_ref(),
-        "../shaders/material_classification.wesl"
-    );
+    let shader: Handle<Shader> =
+        asset_server.load("embedded://prism_render_material/shaders/material_classification.wesl");
     let pipeline = |label: &'static str, entry: &'static str| {
         cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(label.into()),
@@ -336,15 +334,15 @@ mod tests {
         cache.set_shader(
             shader_id,
             Shader::from_wesl(
-                include_str!("../shaders/material_classification.wesl"),
-                "shaders/prism_material_classification.wesl",
+                prism_render_material::shaders::MATERIAL_CLASSIFICATION_SHADER_SOURCE,
+                "embedded://prism_render_material/shaders/material_classification.wesl",
             ),
         );
         cache
             .get(0, shader_id, &[])
             .unwrap_or_else(|error| panic!("material classification shader failed: {error}"));
 
-        let source = include_str!("../shaders/material_classification.wesl");
+        let source = prism_render_material::shaders::MATERIAL_CLASSIFICATION_SHADER_SOURCE;
         assert!(source.contains("FEATURE_REGION_ILLUMINATION"));
         assert!(source.contains("region_selector = INVALID"));
     }

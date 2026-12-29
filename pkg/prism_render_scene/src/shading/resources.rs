@@ -163,6 +163,28 @@ impl ViewVisibilityBuffer {
         &self.scene_color.texture
     }
 
+    pub(crate) fn scene_color_rhi_view(&self) -> &SceneRhiTextureView {
+        &self.scene_color.default_view
+    }
+
+    pub(crate) fn scene_color_size(&self) -> bevy_math::UVec2 {
+        self.size
+    }
+
+    pub(crate) fn motion_vectors_rhi(&self) -> (&SceneRhiTexture, &SceneRhiTextureView) {
+        (
+            &self.motion_vectors.texture,
+            &self.motion_vectors.default_view,
+        )
+    }
+
+    pub(crate) fn reactive_mask_rhi(&self) -> (&SceneRhiTexture, &SceneRhiTextureView) {
+        (
+            &self.reactive_mask.texture,
+            &self.reactive_mask.default_view,
+        )
+    }
+
     /// Storage/sampling view of the SSR IBL-specular export.
     pub(crate) fn ssr_env_specular_view(&self) -> &bevy_render::render_resource::TextureView {
         self.ssr_env_specular.default_view.view()
@@ -371,7 +393,7 @@ pub(crate) fn prepare_visibility_buffers(
             scene_color: allocate(
                 "prism scene color (HDR)",
                 rhi::TextureFormat::Rgba16Float,
-                storage | rhi::TextureUsages::COPY_DST,
+                storage | rhi::TextureUsages::TEXTURE_BINDING | rhi::TextureUsages::COPY_DST,
             ),
             // Resolve always writes these exports, even when their optional
             // downstream consumers are disabled.
@@ -526,7 +548,10 @@ mod tests {
                 VISIBILITY_ID_FORMAT,
                 storage | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             ),
-            (SCENE_COLOR_FORMAT, storage | wgpu::TextureUsages::COPY_DST),
+            (
+                SCENE_COLOR_FORMAT,
+                storage | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
             (
                 MOTION_VECTOR_FORMAT,
                 storage | wgpu::TextureUsages::RENDER_ATTACHMENT,

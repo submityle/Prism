@@ -74,13 +74,17 @@
 
 mod abi;
 mod bind_groups;
+mod consumer;
 mod dispatch;
 mod extract;
 mod pipeline;
 mod resources;
 mod scene;
 
+pub(crate) use consumer::{raytrace_begin_frame, raytrace_probe_pass, RayTraceFrameResources};
+pub(crate) use dispatch::GpuRayTraversal;
 pub(crate) use extract::{build_render_world_acceleration, RenderWorldAcceleration};
+pub(crate) use resources::TlasDispatchResources;
 
 #[cfg(test)]
 mod footprint_gpu_tests;

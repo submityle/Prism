@@ -10,12 +10,12 @@
 //!
 //! The integration mirrors what the GPU `brdf_lut.wesl` compute pass produces,
 //! so the CPU golden and the shader share one reference.  All transcendentals
-//! route through `bevy_math::ops` for cross-platform determinism.
+//! route through `prism_math::ops` for cross-platform determinism.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use super::sampling::{hammersley, importance_sample_ggx};
 

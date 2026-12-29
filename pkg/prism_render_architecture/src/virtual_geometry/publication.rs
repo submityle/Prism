@@ -276,7 +276,7 @@ mod tests {
     use crate::{
         gpu_scene::{SceneBounds, SceneMaterialHandle},
         virtual_geometry::{
-            cluster_payload::encode_cluster_payload, ClusterNode, GeometryPageKey,
+            cluster_payload::encode_cluster_payload_with_attributes, ClusterNode, GeometryPageKey,
             VirtualGeometryAssetHeader, VirtualGeometryClusterRecord, VirtualGeometryCompression,
             VirtualGeometryPage, VirtualGeometryPageRecord, VIRTUAL_GEOMETRY_ASSET_SCHEMA,
         },
@@ -295,10 +295,12 @@ mod tests {
 
     fn asset() -> Arc<VirtualGeometryAsset> {
         let bounds = bounds();
-        let payload = encode_cluster_payload(
+        let payload = encode_cluster_payload_with_attributes(
             bounds,
             &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             &[0, 1, 2],
+            0,
+            &[],
         )
         .expect("valid fixture payload");
         let payload_size = payload.len() as u32;

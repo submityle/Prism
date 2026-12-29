@@ -2,11 +2,8 @@
 //! filtering sampler the resolve reads the reprojected history through.
 //!
 //! Mirrors [`super::super::ssr::temporal`]'s pipeline plumbing: a single
-//! `resolve_taa` compute entry specialized against a group-0 layout of five
-//! bindings and the 20-byte [`GpuTaaResolveParams`] immediate block. The TAA
-//! layout drops SSR temporal's separate device-depth gate (a resolve of the
-//! composited `scene_color` needs no real-surface mask), so it carries five
-//! bindings against SSR temporal's six.
+//! `resolve_taa` compute entry specialized against a group-0 layout of six
+//! bindings and the 20-byte [`GpuTaaResolveParams`] immediate block.
 
 use bevy_asset::{load_embedded_asset, Handle};
 use bevy_ecs::prelude::*;
@@ -90,6 +87,18 @@ pub(crate) fn init_taa_resolve_pipeline(
     cache: Res<PipelineCache>,
     asset_server: Res<bevy_asset::AssetServer>,
 ) {
+    let shader: Handle<Shader> =
+        load_embedded_asset!(asset_server.as_ref(), "../shaders/taa_resolve.wesl");
+    commands.insert_resource(create_taa_resolve_pipeline(&device, &cache, shader));
+}
+
+/// Shared production descriptor/layout construction. GPU tests supply the
+/// embedded shader directly, without replacing the pipeline or binding ABI.
+pub(super) fn create_taa_resolve_pipeline(
+    device: &RenderDevice,
+    cache: &PipelineCache,
+    shader: Handle<Shader>,
+) -> TaaResolvePipeline {
     let entries = layout_entries();
     let descriptor = BindGroupLayoutDescriptor::new("prism TAA resolve", &entries);
     let layout = device.create_bind_group_layout("prism TAA resolve", &entries);
@@ -107,9 +116,6 @@ pub(crate) fn init_taa_resolve_pipeline(
         ..Default::default()
     });
 
-    let shader: Handle<Shader> =
-        load_embedded_asset!(asset_server.as_ref(), "../shaders/taa_resolve.wesl");
-
     let resolve = cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("prism TAA resolve".into()),
         layout: vec![descriptor],
@@ -119,9 +125,9 @@ pub(crate) fn init_taa_resolve_pipeline(
         ..Default::default()
     });
 
-    commands.insert_resource(TaaResolvePipeline {
+    TaaResolvePipeline {
         resolve,
         layout,
         sampler,
-    });
+    }
 }

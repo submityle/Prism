@@ -28,7 +28,7 @@
 //!   an irradiance estimate.
 //! * A kernel is strictly zero at and beyond its footprint radius (compact
 //!   support), so a photon never contributes outside its footprint.
-//! * `no_std`: math via `bevy_math`; transcendentals via `bevy_math::ops`;
+//! * `no_std`: math via `prism_math`; transcendentals via `prism_math::ops`;
 //!   square roots via the `f32::sqrt` method (never `f32::exp`).
 //! * Radii are clamped to a positive, finite range; negative/degenerate inputs
 //!   fall back safely and every result is finite — no `NaN`, no division by
@@ -36,8 +36,8 @@
 //! * Every function is a deterministic, allocation-free pure function: no RNG,
 //!   no I/O, no GPU, no global state.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 use super::photon::Photon;
 
@@ -201,7 +201,7 @@ pub fn estimate_irradiance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     /// Numerically integrates `kernel_density` over the footprint disk using a
     /// fine polar grid; should recover `1` for a normalised kernel.

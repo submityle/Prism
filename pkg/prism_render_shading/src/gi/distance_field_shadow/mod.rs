@@ -52,7 +52,7 @@ pub use primitives::{
 };
 pub use trace::{hard_shadow, nearest_hit, soft_shadow_k};
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// A placed scene primitive: one of the analytic [`primitives`] shapes carrying
 /// its own placement parameters, evaluated in world space.

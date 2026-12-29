@@ -389,7 +389,11 @@ impl ListInfo {
         item_type_name: &'static str,
         item_type_info: fn() -> &'static TypeInfo,
     ) -> Self {
-        Self { type_name, item_type_name, item_type_info: Some(item_type_info) }
+        Self {
+            type_name,
+            item_type_name,
+            item_type_info: Some(item_type_info),
+        }
     }
 
     /// The fully-qualified list type name.
@@ -449,7 +453,12 @@ impl ArrayInfo {
         capacity: usize,
         item_type_info: fn() -> &'static TypeInfo,
     ) -> Self {
-        Self { type_name, item_type_name, capacity, item_type_info: Some(item_type_info) }
+        Self {
+            type_name,
+            item_type_name,
+            capacity,
+            item_type_info: Some(item_type_info),
+        }
     }
 
     /// The fully-qualified array type name.
@@ -522,7 +531,13 @@ impl MapInfo {
         key_type_info: fn() -> &'static TypeInfo,
         value_type_info: fn() -> &'static TypeInfo,
     ) -> Self {
-        Self { type_name, key_type_name, value_type_name, key_type_info: Some(key_type_info), value_type_info: Some(value_type_info) }
+        Self {
+            type_name,
+            key_type_name,
+            value_type_name,
+            key_type_info: Some(key_type_info),
+            value_type_info: Some(value_type_info),
+        }
     }
 
     /// The fully-qualified map type name.
@@ -575,7 +590,11 @@ impl SetInfo {
     /// Build a set descriptor from the set and value type names.
     #[must_use]
     pub fn new(type_name: &'static str, value_type_name: &'static str) -> Self {
-        Self { type_name, value_type_name, value_type_info: None }
+        Self {
+            type_name,
+            value_type_name,
+            value_type_info: None,
+        }
     }
 
     /// Build a set descriptor with a lazy value type accessor.
@@ -585,7 +604,11 @@ impl SetInfo {
         value_type_name: &'static str,
         value_type_info: fn() -> &'static TypeInfo,
     ) -> Self {
-        Self { type_name, value_type_name, value_type_info: Some(value_type_info) }
+        Self {
+            type_name,
+            value_type_name,
+            value_type_info: Some(value_type_info),
+        }
     }
 
     /// The fully-qualified set type name.

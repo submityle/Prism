@@ -222,6 +222,16 @@ impl Vec2 {
     pub fn max(self, rhs: Self) -> Self {
         Self::new(self.x.max(rhs.x), self.y.max(rhs.y))
     }
+    /// Rounds each component down to the nearest integer using `prism_math::ops`.
+    #[inline]
+    pub fn floor(self) -> Self {
+        Self::new(crate::ops::floor(self.x), crate::ops::floor(self.y))
+    }
+    /// Converts components to signed integers by truncating toward zero.
+    #[inline]
+    pub fn as_ivec2(self) -> crate::IVec2 {
+        crate::IVec2::new(self.x as i32, self.y as i32)
+    }
     /// Component-wise clamp.
     #[inline]
     pub fn clamp(self, lo: Self, hi: Self) -> Self {
@@ -241,6 +251,11 @@ impl Vec2 {
     #[inline]
     pub fn element_sum(self) -> f32 {
         self.x + self.y
+    }
+    /// Largest component.
+    #[inline]
+    pub fn max_element(self) -> f32 {
+        self.x.max(self.y)
     }
     /// 2D perpendicular dot (`self.x*rhs.y - self.y*rhs.x`).
     #[inline]
@@ -377,6 +392,15 @@ impl Vec3 {
     pub fn max(self, rhs: Self) -> Self {
         Self::new(self.x.max(rhs.x), self.y.max(rhs.y), self.z.max(rhs.z))
     }
+    /// Rounds each component down to the nearest integer using `prism_math::ops`.
+    #[inline]
+    pub fn floor(self) -> Self {
+        Self::new(
+            crate::ops::floor(self.x),
+            crate::ops::floor(self.y),
+            crate::ops::floor(self.z),
+        )
+    }
     /// Component-wise clamp.
     #[inline]
     pub fn clamp(self, lo: Self, hi: Self) -> Self {
@@ -401,6 +425,13 @@ impl Vec3 {
     #[inline]
     pub fn max_element(self) -> f32 {
         self.x.max(self.y).max(self.z)
+    }
+    /// True when every component differs from `rhs` by at most `max_abs_diff`.
+    #[inline]
+    pub fn abs_diff_eq(self, rhs: Self, max_abs_diff: f32) -> bool {
+        mf::abs(self.x - rhs.x) <= max_abs_diff
+            && mf::abs(self.y - rhs.y) <= max_abs_diff
+            && mf::abs(self.z - rhs.z) <= max_abs_diff
     }
     /// Smallest component.
     #[inline]
@@ -443,6 +474,13 @@ impl Vec3 {
     #[inline]
     pub const fn from_array(a: [f32; 3]) -> Self {
         Self::new(a[0], a[1], a[2])
+    }
+}
+
+impl From<[f32; 3]> for Vec3 {
+    #[inline]
+    fn from(value: [f32; 3]) -> Self {
+        Self::from_array(value)
     }
 }
 

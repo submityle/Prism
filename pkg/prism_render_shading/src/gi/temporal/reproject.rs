@@ -31,7 +31,7 @@
 //!   back to the identity reprojection, sizes are floored to at least one
 //!   texel, and no path can emit a NaN.
 
-use bevy_math::{ops, IVec2, Vec2, Vec3};
+use prism_math::{ops, IVec2, Vec2, Vec3};
 
 /// Smallest texture extent (per axis) the sampler will address; guards against
 /// divide-by-zero when a caller passes a zero or negative size.

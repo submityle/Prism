@@ -36,12 +36,12 @@
 //!   view direction, one per side.  `PI/2` is the fully unoccluded horizon
 //!   (grazing); `0` is a fully occluding sample sitting on the view ray.  The
 //!   visibility integral assigns the signs (negative side vs. positive side).
-//! * Transcendental math goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental math goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent method.  Every path clamps defensively and never emits `NaN`.
 //! * Deterministic pure functions: no RNG, no I/O, no GPU, no allocation.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::FRAC_PI_2;
+use prism_math::{ops, Vec3};
 
 /// Smallest squared length treated as a non-degenerate separation.
 ///
@@ -202,7 +202,7 @@ pub fn search_horizons(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     fn approx(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() <= eps

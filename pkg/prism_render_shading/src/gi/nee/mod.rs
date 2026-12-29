@@ -7,7 +7,7 @@
 //!
 //! # Conventions
 //! * Deterministic pure functions, no RNG / IO / GPU / unsafe.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent method.
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent method.
 //! * Defensive clamping everywhere; never emit `NaN`.
 
 pub mod light_sampling;

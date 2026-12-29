@@ -17,6 +17,7 @@
 //! multiple of four words (16 bytes) so each record is 16-byte aligned.
 
 use super::bvh::{Aabb, Bvh, Triangle};
+use super::hit_attributes::RayHitAttributeRecord;
 use super::tlas::{Affine3, Tlas};
 use super::traversal::{intersect_triangle, intersect_triangle_watertight, Hit, Ray};
 
@@ -52,13 +53,17 @@ pub const BLAS_OFFSET_WORDS: usize = 4;
 /// `nodes` and `triangles` are packed with [`NODE_WORDS`]/[`TRIANGLE_WORDS`]
 /// strides; a kernel binds them as read-only storage and walks them exactly as
 /// [`GpuBvhBuffers::closest_hit`] does here.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct GpuBvhBuffers {
     /// Packed node records, [`NODE_WORDS`] words each, in depth-first order.
     pub nodes: Vec<u32>,
     /// Packed triangle records, [`TRIANGLE_WORDS`] words each, in reordered
     /// (leaf-contiguous) order matching the node primitive ranges.
     pub triangles: Vec<u32>,
+    /// Optional per-packed-triangle hit attributes for secondary shading.
+    /// Ordinary visibility BVHs leave this absent; lighting trace consumers
+    /// must reject such a scene before shading a committed hit.
+    pub hit_attributes: Option<Vec<RayHitAttributeRecord>>,
 }
 
 /// Writes an `[f32; 3]` as three `to_bits` words at `out[base..base + 3]`.
@@ -103,7 +108,34 @@ impl GpuBvhBuffers {
             write_vec3(&mut triangles, b + 6, tri.v2);
             triangles[b + 9] = tri.primitive;
         }
-        Self { nodes, triangles }
+        Self {
+            nodes,
+            triangles,
+            hit_attributes: None,
+        }
+    }
+
+    /// Attaches one validated hit-attribute record to every packed triangle.
+    pub fn with_hit_attributes(
+        mut self,
+        hit_attributes: Vec<RayHitAttributeRecord>,
+    ) -> Result<Self, &'static str> {
+        if hit_attributes.len() != self.triangle_count() {
+            return Err("hit attribute count must match packed triangle count");
+        }
+        for record in &hit_attributes {
+            record
+                .validate()
+                .map_err(|_| "invalid hit attribute record")?;
+        }
+        self.hit_attributes = Some(hit_attributes);
+        Ok(self)
+    }
+
+    /// Returns the optional per-triangle secondary-shading payload.
+    #[must_use]
+    pub fn hit_attributes(&self) -> Option<&[RayHitAttributeRecord]> {
+        self.hit_attributes.as_deref()
     }
 
     /// Number of packed nodes.
@@ -474,7 +506,11 @@ impl GpuBlasPool {
         let triangles = self.triangles
             [tri_base * TRIANGLE_WORDS..(tri_base + tri_count) * TRIANGLE_WORDS]
             .to_vec();
-        GpuBvhBuffers { nodes, triangles }
+        GpuBvhBuffers {
+            nodes,
+            triangles,
+            hit_attributes: None,
+        }
     }
 
     /// Nearest intersection of `ray` against `BLAS` `blas`, walking the shared

@@ -26,7 +26,7 @@ pub use resolve::{resolve_taa, rgb_to_ycocg, tonemap_weight, ycocg_to_rgb, TaaPa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec2;
+    use prism_math::Vec2;
 
     #[test]
     fn halton_matches_known_radical_inverses() {

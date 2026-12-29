@@ -31,7 +31,7 @@
 //!   square-root arguments are clamped non-negative, and every result is finite
 //!   and non-negative so the reference can never inject `NaN` energy.
 //! * `f32` arithmetic throughout mirrors the WESL/GPU twin bit-for-bit.
-//!   Transcendental functions go through [`bevy_math::ops`]; `sqrt` uses the
+//!   Transcendental functions go through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent `f32::sqrt`.
 //!
 //! # References
@@ -42,8 +42,8 @@
 //! * Heitz 2018, *Sampling the GGX Distribution of Visible Normals* (JCGT) —
 //!   the VNDF sampling routine and its pdf.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::{FRAC_1_PI, PI, TAU};
+use prism_math::{ops, Vec3};
 
 /// Minimum GGX `alpha`.  A perfectly smooth mirror would make `alpha = 0`, which
 /// turns `D` into a Dirac delta and divides by zero in the pdf; clamping keeps

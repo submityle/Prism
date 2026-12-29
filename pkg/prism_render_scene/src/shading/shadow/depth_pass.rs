@@ -131,7 +131,7 @@ pub(crate) fn queue_shadow_depth(
 /// Uploads one per-view uniform slice per planned depth draw and rebuilds the
 /// `@group(0)` bind group.
 ///
-/// Runs after `write_shadow_buffers` so the freshly extracted
+/// Runs after `write_shadow_buffers` so the freshly supplied
 /// [`ExtractedShadows::depth_draws`] plan is visible.  The buffer is kept
 /// non-empty even with no draws so [`DynamicUniformBuffer::binding`] always
 /// yields a valid resource and the bind group can be built unconditionally.
@@ -147,12 +147,12 @@ pub(crate) fn prepare_shadow_depth_uniform(
     for draw in &extracted.depth_draws {
         let offset = uniform
             .buffer
-            .push(&GpuShadowDepthView::from_view(&draw.view));
+            .push(&GpuShadowDepthView::from_view(&draw.draw.view));
         offsets.0.push(offset);
     }
     if extracted.depth_draws.is_empty() {
         // Keep the buffer non-empty so `binding()` yields a resource even on a
-        // shadowless frame; the placeholder slice is never referenced.
+        // shadowless frame; this neutral slice is intentionally unreferenced.
         uniform.buffer.push(&GpuShadowDepthView::default());
     }
     uniform.buffer.write_buffer(&device, &queue);
@@ -205,7 +205,7 @@ pub(crate) fn shadow_depth_pass(world: &World, mut ctx: RenderContext) {
     let geometry = world.resource::<RenderGeometryRegistry>();
 
     for (draw_index, draw) in extracted.depth_draws.iter().enumerate() {
-        let Some(layer_view) = atlas.layer_view(draw.layer) else {
+        let Some(layer_view) = atlas.layer_view(draw.draw.layer) else {
             continue;
         };
         let Some(&offset) = offsets.0.get(draw_index) else {

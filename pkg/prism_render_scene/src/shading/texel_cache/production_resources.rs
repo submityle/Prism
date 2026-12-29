@@ -19,7 +19,7 @@ use prism_render_architecture::gpu_scene::GpuCompletionValue;
 
 use crate::{
     completion::GpuCompletionTracker, geometry::RenderShadingGeometryRegistry,
-    lighting::ExtractedLights,
+    scene_lighting::SceneLightInputs,
 };
 
 use super::{
@@ -197,7 +197,7 @@ impl ShadeDispatchProductionGpu {
         queue: &RenderQueue,
         inputs: &ShadeDispatchInputs,
         geometry: &RenderShadingGeometryRegistry,
-        lights: &ExtractedLights,
+        lights: &SceneLightInputs,
         auto_publication: Option<AutoShadePublication>,
         mixed_epochs: bool,
     ) {
@@ -438,7 +438,7 @@ pub(crate) fn prepare_shade_dispatch(
     inputs: Res<ShadeDispatchInputs>,
     demands: Res<ShadeDemandRegistry>,
     geometry: Res<RenderShadingGeometryRegistry>,
-    lights: Res<ExtractedLights>,
+    lights: Res<SceneLightInputs>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     tracker: Res<GpuCompletionTracker>,

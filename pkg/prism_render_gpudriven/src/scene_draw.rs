@@ -474,7 +474,7 @@ impl SceneDrawStage {
             move |ctx| {
                 ctx.set_render_pipeline(pipeline)
                     .set_render_bind_group(0, bind_group, Vec::new())
-                    .set_index_buffer(index_buffer_id, IndexFormat::Uint16, 0);
+                    .set_index_buffer(index_buffer_id, IndexFormat::Uint16, 0, None);
                 match mode {
                     IndirectMode::Single => {
                         ctx.draw_indexed_indirect(outputs.args, 0);

@@ -10,7 +10,7 @@
 //! extent never processes a slot past the table.
 //!
 //! The fill pass is pure spatial reuse over the resident table: it streams no
-//! fresh light candidates (that is the seed pass's job in a follow-up slice),
+//! fresh light candidates (the ordered seed pass runs immediately before it),
 //! so `light_count` is `0` and the grid-phase `jitter` is zero here; both are
 //! still forwarded through the immediate block so the shader's cell
 //! quantisation and `RNG` seed stay well-defined.
@@ -65,8 +65,8 @@ pub(crate) fn world_restir_fill_pass(
     // Camera world position anchors the hash-grid level selection (cells grow
     // with distance from the viewer, golden `HashGridParams::level_scale`).
     let camera_position = extracted.world_from_view.translation();
-    // Pure spatial reuse: no fresh light stream and no grid-phase jitter this
-    // pass (both are the seed pass's responsibility in a later slice).
+    // Pure spatial reuse: candidate streaming already ran in the ordered seed
+    // pass, and grid-phase jitter is reserved for seed-cell construction.
     let params = GpuWorldRestirFillParams::from_settings(
         camera_position,
         Vec3::ZERO,

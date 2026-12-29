@@ -18,8 +18,8 @@ use prism_render_app::prelude::{
 };
 use prism_render_app::visibility::{PrismCamera, PrismFrustum, PrismVisibilityPlugin};
 use prism_render_app::{
-    ExtractedSurfaceViews, ExtractedVisibilityViews, RenderRuntimeResource, TaaHistoryCache,
-    TextureTargetError,
+    ExtractedSurfaceViews, ExtractedVisibilityViews, NativeFrameExecution, NativeFramePhase,
+    RenderRuntimeResource, TaaHistoryCache, TextureTargetError,
 };
 use prism_render_driver as rhi;
 use prism_render_driver::{FrameSync, Instance, RenderQueue};
@@ -165,14 +165,13 @@ fn acceptance_app() -> (App, Arc<DeferredCompletion>) {
     let mut app = App::new();
     app.add_plugins(PrismRenderPlugin::with_config(
         DeferredInstance(completion.clone()),
-        RenderAppConfig::new(EXTENT),
+        RenderAppConfig::new(EXTENT).with_max_frames_in_flight(1),
     ));
     app.add_plugins(PrismVisibilityPlugin);
-    app.world_mut().spawn((
-        PrismCamera::new(Mat4::IDENTITY, [0, 0, EXTENT.width, EXTENT.height]),
-        broad_frustum(),
-        GlobalTransform::IDENTITY,
-    ));
+    let mut camera = PrismCamera::new(Mat4::IDENTITY, [0, 0, EXTENT.width, EXTENT.height]);
+    camera.history_frames = 2;
+    app.world_mut()
+        .spawn((camera, broad_frustum(), GlobalTransform::IDENTITY));
     (app, completion)
 }
 
@@ -203,6 +202,14 @@ fn native_app_update_drives_full_frame_and_fail_closed_recovery() {
     assert!(stats.passes_declared > 0, "the graph declared no passes");
     assert_eq!(stats.draws_queued, 0, "empty camera fixture has no draws");
     assert_eq!(stats.draws_recorded, 0);
+    let lifecycle = world.resource::<NativeFrameExecution>();
+    assert_eq!(lifecycle.phase(), NativeFramePhase::Submitted);
+    assert_eq!(lifecycle.graph_count(), 1);
+    assert!(lifecycle.compiled_passes() > 0);
+    assert!(lifecycle.prepared_passes() > 0);
+    assert!(lifecycle.recorded_passes() > 0);
+    assert_eq!(lifecycle.submissions(), 1);
+    assert_eq!(lifecycle.completed_value(), 0);
     assert_eq!(world.resource::<ExtractedSurfaceViews>().len(), 1);
     assert_eq!(world.resource::<ExtractedVisibilityViews>().len(), 1);
     assert!(stats.lighting_plan_compiles > 0);
@@ -220,7 +227,15 @@ fn native_app_update_drives_full_frame_and_fail_closed_recovery() {
     assert_eq!(runtime.frames_in_flight(), 1);
 
     let queues = world.resource::<SurfaceViewQueues>();
-    assert!(queues.is_ready(), "native camera queues were not published");
+    let material_upload = world.resource::<prism_render_app::MaterialUploadStats>();
+    assert!(
+        queues.is_ready(),
+        "native camera queues were not published: queue_error={:?}, vt_ready={}, vt_missing_resources={}, vt_errors={:?}",
+        queues.error(),
+        material_upload.native_vt_ready,
+        material_upload.native_vt_missing_resources,
+        material_upload.native_vt_errors,
+    );
     assert_eq!(queues.frame_index, 1);
     assert_eq!(queues.len(), 1);
     assert!(world.resource::<TaaHistoryCache>().len() >= 1);
@@ -246,6 +261,22 @@ fn native_app_update_drives_full_frame_and_fail_closed_recovery() {
     assert!(queues.is_empty());
     assert_eq!(queues.frame_index, 2);
     assert!(queues.error().is_some());
+    let lifecycle = world.resource::<NativeFrameExecution>();
+    match lifecycle.phase() {
+        NativeFramePhase::AdmissionFailed => {
+            assert_eq!(lifecycle.graph_count(), 0);
+            assert_eq!(lifecycle.submissions(), 0);
+        }
+        NativeFramePhase::Failed => {
+            assert!(lifecycle.graph_count() > 0);
+            assert!(lifecycle.compiled_passes() > 0);
+            assert!(lifecycle.prepared_passes() > 0);
+            assert_eq!(lifecycle.recorded_passes(), 0);
+            assert_eq!(lifecycle.submissions(), 0);
+        }
+        phase => panic!("unexpected fail-closed lifecycle phase: {phase:?}"),
+    }
+    assert!(lifecycle.failure().is_some());
     assert_eq!(
         world
             .resource::<OffscreenFrameOutput>()
@@ -272,6 +303,10 @@ fn native_app_update_drives_full_frame_and_fail_closed_recovery() {
     assert_eq!(stats.frames_submitted, 2);
     assert_eq!(stats.frames_failed, 1);
     assert!(world.resource::<SurfaceViewQueues>().is_ready());
+    assert!(matches!(
+        world.resource::<NativeFrameExecution>().phase(),
+        NativeFramePhase::Submitted | NativeFramePhase::Completed
+    ));
     assert_eq!(world.resource::<SurfaceViewQueues>().frame_index, 3);
     let output = world
         .resource::<OffscreenFrameOutput>()

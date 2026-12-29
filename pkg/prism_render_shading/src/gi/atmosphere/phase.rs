@@ -19,12 +19,12 @@
 //!   clamped just inside the open interval so the denominator stays positive.
 //! * Every result is finite and non-negative (never `NaN`); non-finite inputs
 //!   fall back to the isotropic-safe branch.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   value method. Every function is a deterministic pure function with no
 //!   RNG, I/O, GPU, or `unsafe`.
 
-use bevy_math::ops;
 use core::f32::consts::PI;
+use prism_math::ops;
 
 /// `3 / (16π)`, the Rayleigh phase normalisation constant.
 const THREE_OVER_16PI: f32 = 3.0 / (16.0 * PI);

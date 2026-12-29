@@ -26,7 +26,7 @@
 //! filter is the scalar analogue of the RGB SSR temporal in
 //! [`crate::screen_space::temporal`].
 
-use bevy_math::{ops, Mat4, Vec2, Vec3};
+use prism_math::{ops, Mat4, Vec2, Vec3};
 
 use super::GtaoCamera;
 
@@ -222,7 +222,7 @@ pub fn accumulate_moment(sum: f32, sum_sq: f32, count: f32, sample: f32) -> (f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec4;
+    use prism_math::Vec4;
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1.0e-4

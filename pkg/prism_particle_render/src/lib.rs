@@ -20,7 +20,7 @@ pub use fabric_gpu::{
     ParticleFabricGpuBuffer, ParticleFabricGpuDraw, ParticleFabricScenePublication,
 };
 pub use transport::{
-    ParticleFabricBufferLease, ParticleFabricDeviceGeneration, ParticleFabricLeaseError,
-    ParticleFabricLeaseId, ParticleFabricLeaseIssuer, ParticleFabricLeaseProvenance,
-    ParticleFabricSceneTransport, ParticleFabricTransportError,
+    ParticleFabricBufferLease, ParticleFabricCompletion, ParticleFabricDeviceGeneration,
+    ParticleFabricLeaseError, ParticleFabricLeaseId, ParticleFabricLeaseIssuer,
+    ParticleFabricLeaseProvenance, ParticleFabricSceneTransport, ParticleFabricTransportError,
 };

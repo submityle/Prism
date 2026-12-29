@@ -103,3 +103,33 @@ fn reorder_swaps_paint_order_without_recreating() {
     // Now child 2 (red) paints last and wins.
     assert!(after.pixel(10, 10)[0] > 0.9);
 }
+
+#[test]
+fn input_layout_uses_absolute_geometry_and_retained_paint_order() {
+    let mut scene = build_scene();
+    scene.apply(BackendOp::SetLayout {
+        id: BackendId(1),
+        location: Point::new(7.0, 11.0),
+        size: Size::new(40.0, 20.0),
+    });
+    let mut boxes = Vec::new();
+    scene.visit_layout(|id, rect| boxes.push((id, rect)));
+    assert_eq!(boxes.len(), 3);
+    assert_eq!(boxes[0].0, BackendId(1));
+    assert_eq!(boxes[1].1.location, Point::new(7.0, 11.0));
+    assert_eq!(boxes[2].1.location, Point::new(27.0, 11.0));
+
+    scene.apply(BackendOp::Reorder {
+        parent: BackendId(1),
+        order: vec![BackendId(3), BackendId(2)],
+    });
+    boxes.clear();
+    scene.visit_layout(|id, rect| boxes.push((id, rect)));
+    assert_eq!(boxes[1].0, BackendId(3));
+    assert_eq!(boxes[2].0, BackendId(2));
+    scene.apply(BackendOp::Remove { id: BackendId(3) });
+    boxes.clear();
+    scene.visit_layout(|id, rect| boxes.push((id, rect)));
+    assert_eq!(boxes.len(), 2);
+    assert_eq!(boxes[1].0, BackendId(2));
+}

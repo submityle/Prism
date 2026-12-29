@@ -44,7 +44,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use bevy_math::{IVec3, Vec3};
+use prism_math::{IVec3, Vec3};
 
 /// Default voxels-per-axis of a brick, matching Lumen's `8^3` bricks.
 pub const DEFAULT_BRICK_DIM: u32 = 8;

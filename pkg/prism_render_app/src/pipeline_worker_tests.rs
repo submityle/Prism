@@ -1007,9 +1007,7 @@ fn cancel_clear_and_re_request_admits_only_the_current_generation() {
 
 #[test]
 fn physical_wgpu_driver_specializes_frozen_surface_and_retires_it_on_clear() {
-    use prism_render_architecture::shader_package::{
-        ExecutionFamily, ModuleId, PermutationIndex,
-    };
+    use prism_render_architecture::shader_package::{ExecutionFamily, ModuleId, PermutationIndex};
     use prism_render_driver::{
         PrimitiveTopology, TextureFormat, VertexAttribute, VertexBufferLayout, VertexFormat,
         VertexStepMode,
@@ -1085,7 +1083,10 @@ fn physical_wgpu_driver_specializes_frozen_surface_and_retires_it_on_clear() {
             pipelines.descriptor(variant)
         })
         .expect("frozen native surface specialization");
-    assert!(resolution.is_ready(), "a synchronous native driver must be ready");
+    assert!(
+        resolution.is_ready(),
+        "a synchronous native driver must be ready"
+    );
     assert_eq!(specializer.pipeline_count(), 1);
     specializer.clear(&device);
     assert_eq!(specializer.pipeline_count(), 0);

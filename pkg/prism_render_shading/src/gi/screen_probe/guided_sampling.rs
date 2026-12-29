@@ -45,8 +45,8 @@
 //!   owned by [`GuidingDistribution`].
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec3};
 use core::f32::consts::TAU;
+use prism_math::{ops, Vec3};
 
 use super::super::sample::mapping::{cosine_hemisphere, cosine_hemisphere_pdf};
 use super::restir::luminance;

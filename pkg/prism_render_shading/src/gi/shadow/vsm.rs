@@ -42,7 +42,7 @@
 //!   `NaN` or out-of-range indices.
 
 use alloc::vec::Vec;
-use bevy_math::{ops, IVec2, Vec2};
+use prism_math::{ops, IVec2, Vec2};
 
 /// Sentinel physical-page id meaning "no physical page is mapped".
 pub const VSM_PAGE_UNMAPPED: u32 = u32::MAX;

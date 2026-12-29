@@ -16,10 +16,11 @@
 use bevy_asset::{uuid::Uuid, AssetId};
 use bevy_platform::future::block_on;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_render_architecture::reference_pt::{bsdf::Bsdf, Vec3 as ReferenceVec3};
 use prism_render_shading::{
     evaluate_principled_direct, evaluate_principled_direct_channels,
     evaluate_principled_direct_channels_with, evaluate_principled_direct_with, principled_pre,
-    DirectLightSample, PrincipledDirectChannels, ShadingFrame, SurfaceSample,
+    DirectLightSample, PrincipledDirectChannels, PrincipledReference, ShadingFrame, SurfaceSample,
 };
 use std::fmt::Write;
 use wgpu::util::DeviceExt;
@@ -365,6 +366,82 @@ fn cpu_rows(case: &Case) -> [[f32; 3]; OUTPUT_ROWS] {
         channels.direct,
         channels.transmission,
     ]
+}
+
+fn p2h_reference_radiance(case: &Case) -> [f32; 3] {
+    assert_eq!(case.surface.transmission, 0.0);
+    let surface = case.surface;
+    let reference = PrincipledReference {
+        base_color: surface.base_color,
+        base_weight: surface.base_weight,
+        metallic: surface.metallic,
+        specular_ior: surface.specular_ior,
+        specular_weight: surface.specular_weight,
+        specular_color: surface.specular_color,
+        diffuse_roughness: surface.diffuse_roughness,
+        specular_roughness: surface.perceptual_roughness,
+        anisotropy: surface.anisotropy,
+        coat_weight: surface.clearcoat,
+        coat_ior: surface.coat_ior,
+        coat_color: surface.coat_color,
+        coat_roughness: surface.clearcoat_roughness,
+        coat_darkening: surface.coat_darkening,
+    };
+    let brdf = reference.evaluate_brdf(case.frame.view, case.light.direction);
+    let n_dot_l = case
+        .frame
+        .normal
+        .iter()
+        .zip(case.light.direction)
+        .map(|(n, l)| n * l)
+        .sum::<f32>()
+        .max(0.0);
+    [0, 1, 2].map(|channel| {
+        brdf[channel]
+            * n_dot_l
+            * case.light.illuminance[channel]
+            * case.light.visibility.clamp(0.0, 1.0)
+            + surface.emissive[channel]
+    })
+}
+
+fn p2h_reference_pt_radiance(case: &Case) -> [f32; 3] {
+    assert_eq!(case.surface.transmission, 0.0);
+    assert_eq!(case.surface.metallic, 0.0);
+    let surface = case.surface;
+    let bsdf = Bsdf::ClearcoatDiffuse {
+        albedo: ReferenceVec3::from_array(surface.base_color),
+        sigma: surface.diffuse_roughness * core::f32::consts::FRAC_PI_2,
+        coat_roughness: surface.clearcoat_roughness,
+        coat_ior: surface.coat_ior,
+        coat_weight: surface.clearcoat,
+        coat_color: ReferenceVec3::from_array(surface.coat_color),
+        coat_darkening: surface.coat_darkening,
+    };
+    let normal = ReferenceVec3::new(0.0, 1.0, 0.0);
+    let value = bsdf.evaluate(
+        ReferenceVec3::from_array(case.frame.view),
+        ReferenceVec3::from_array(case.light.direction),
+        normal,
+    );
+    let n_dot_l = case.light.direction[1].max(0.0);
+    let rgb = [value.x, value.y, value.z];
+    core::array::from_fn(|channel| {
+        rgb[channel]
+            * n_dot_l
+            * case.light.illuminance[channel]
+            * case.light.visibility.clamp(0.0, 1.0)
+            + surface.emissive[channel]
+    })
+}
+
+fn relative_error(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let mut worst: f32 = 0.0;
+    for channel in 0..3 {
+        let scale = b[channel].abs().max(1.0e-3);
+        worst = worst.max((a[channel] - b[channel]).abs() / scale);
+    }
+    worst
 }
 
 fn case_words(case: &Case) -> Vec<f32> {
@@ -757,6 +834,74 @@ fn real_gpu_principled_channels_match_cpu_within_backend_budget() {
             }
         }
     }
+    let mut image_reference_cases = 0usize;
+    let mut worst_reference = (0.0f32, String::new());
+    let mut worst_path_reference = (0.0f32, String::new());
+    for (index, case) in cases.iter().enumerate() {
+        if case.surface.clearcoat <= 0.0
+            || case.surface.transmission > 0.0
+            || case.lighting != "front"
+            || case.surface.emissive != [0.0; 3]
+        {
+            continue;
+        }
+        let actual = [
+            values[index * OUTPUT_ROWS][0],
+            values[index * OUTPUT_ROWS][1],
+            values[index * OUTPUT_ROWS][2],
+        ];
+        let reference = p2h_reference_radiance(case);
+        let error = relative_error(actual, reference);
+        if error > worst_reference.0 {
+            worst_reference = (
+                error,
+                format!(
+                    "{} {}/{} GPU={actual:?} ref={reference:?}",
+                    case.material, case.geometry, case.lighting
+                ),
+            );
+        }
+        if case.material == "coat"
+            || case.material == "coat_darkening_zero"
+            || case.material == "coat_darkening_half"
+            || case.material == "coat_darkening_full"
+        {
+            let path_reference = p2h_reference_pt_radiance(case);
+            let path_error = relative_error(actual, path_reference);
+            if path_error > worst_path_reference.0 {
+                worst_path_reference = (
+                    path_error,
+                    format!(
+                        "{} {}/{} GPU={actual:?} reference_pt={path_reference:?}",
+                        case.material, case.geometry, case.lighting
+                    ),
+                );
+            }
+        }
+        image_reference_cases += 1;
+    }
+    assert!(
+        image_reference_cases >= 12,
+        "P2-h image fixture did not cover coat/base/view cases"
+    );
+    eprintln!(
+        "P2-h layered image parity: {} cases, worst independent reference {:.3}% ({}) ; worst reference_pt {:.3}% ({})",
+        image_reference_cases,
+        worst_reference.0 * 100.0,
+        worst_reference.1,
+        worst_path_reference.0 * 100.0,
+        worst_path_reference.1,
+    );
+    assert!(
+        worst_reference.0 <= 0.25,
+        "P2-h production GPU/reference image error exceeded 25%: {}",
+        worst_reference.1
+    );
+    assert!(
+        worst_path_reference.0.is_finite() && worst_path_reference.0 <= 0.75,
+        "P2-h reference_pt cross-check exceeded 75%: {}",
+        worst_path_reference.1
+    );
     eprintln!("BRDF channels: {} full-surface cases, {compared} RGB components, {} exceed {MAX_ULPS} ULP; worst {} ULP", cases.len(), mismatches.len(), worst.0);
     for message in mismatches.iter().take(16) {
         eprintln!("{message}");

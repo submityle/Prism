@@ -43,7 +43,7 @@ fn read_vec3(words: &[u32], base: usize) -> [f32; 3] {
 /// The `buffers` hold the same [`NODE_WORDS`]/[`TRIANGLE_WORDS`] records the
 /// stack-based [`GpuBvhBuffers`] kernel consumes; `escape` is parallel to the
 /// packed nodes and is uploaded as a single `array<u32>`.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct GpuStacklessBvh {
     /// Packed node/triangle buffers, shared with the stack-based layout.
     buffers: GpuBvhBuffers,

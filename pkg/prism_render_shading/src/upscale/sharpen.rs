@@ -31,7 +31,7 @@
 //! fixed point at every sharpness. Everything is plain arithmetic, mirrored
 //! bit-for-bit by the GPU twin.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// The FSR RCAS lobe clamp `0.25 - 1/16`. Capping the sharpening lobe here is
 /// what keeps RCAS "robust": it bounds the overshoot so a high-contrast edge

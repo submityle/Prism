@@ -39,7 +39,7 @@
 //!   physical basis for layered Fresnel attenuation.
 //! * Burley 2015, *Extending the Disney BRDF to a BSDF* — clearcoat layering.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::spec_gi::ggx_lobe::fresnel_schlick_scalar;
 

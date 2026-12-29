@@ -60,7 +60,7 @@ impl PrismHalftoneSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::{Vec2, Vec3};
+    use prism_math::{Vec2, Vec3};
 
     #[test]
     fn defaults_mirror_the_golden_halftone_params() {

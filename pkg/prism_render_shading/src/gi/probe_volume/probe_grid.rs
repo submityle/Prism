@@ -30,7 +30,7 @@
 //! * Every item is a deterministic pure function: no RNG, no I/O, no GPU, no
 //!   `unsafe`, and no allocation.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::world_space::visibility::chebyshev_weight;
 

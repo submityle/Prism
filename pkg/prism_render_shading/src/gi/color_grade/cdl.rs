@@ -15,21 +15,21 @@
 //!   identity.
 //!
 //! Both transfers are per-channel: the same scalar maths is applied to R, G and
-//! B independently, so the [`bevy_math::Vec3`] variants are thin wrappers over
+//! B independently, so the [`prism_math::Vec3`] variants are thin wrappers over
 //! the scalar [`asc_cdl_channel`] / [`lift_gamma_gain_channel`] kernels.
 //!
 //! # Conventions
 //! * Pure deterministic `f32` maths — no RNG, IO, GPU, `unsafe` or allocation.
 //! * The only transcendental is the power curve, taken via
-//!   [`bevy_math::ops::powf`]; negative bases are clamped to `0` first because
+//!   [`prism_math::ops::powf`]; negative bases are clamped to `0` first because
 //!   `powf` of a negative base with a fractional exponent is `NaN`.
 //! * Every exponent (`power`, `1 / gamma`) is forced non-negative and finite,
 //!   and `gamma` is floored away from zero, so no input can produce `NaN` or an
 //!   infinity.
 //! * Mirrored arm-for-arm by the GPU twin; all maths stays in `f32`.
 
-use bevy_math::ops;
-use bevy_math::Vec3;
+use prism_math::ops;
+use prism_math::Vec3;
 
 /// Smallest magnitude a `gamma` divisor is allowed to take before the midtone
 /// power `1 / gamma` is formed, so a zero or near-zero gamma cannot explode the

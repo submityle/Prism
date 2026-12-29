@@ -23,9 +23,38 @@ use prism_render_architecture::render_fabric::{
 
 use crate::completion::GpuCompletionTracker;
 
-/// A binding paired with the semantic template that validates it.
+/// Stable identity of one scene-side history owner.
+///
+/// Shared resources use [`FabricHistoryOwner::Global`]. Instance-owned
+/// resources use an application-stable id (for example, a water-body id),
+/// never an entity generation or a transient allocation address.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct FabricHistoryInstanceId(u64);
+
+impl FabricHistoryInstanceId {
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Namespace for scene-side history. Global shared resources are deliberately
+/// distinct from every per-instance namespace.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum FabricHistoryOwner {
+    Global,
+    Instance(FabricHistoryInstanceId),
+}
+
+/// A binding paired with the semantic template and stable owner that validate it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FabricHistoryBinding {
+    pub owner: FabricHistoryOwner,
     pub template: ResourceTemplate,
     pub binding: FrameResourceBinding,
 }
@@ -92,10 +121,12 @@ pub enum FabricHistoryError {
     UnknownSubmission(FabricHistorySerial),
     SubmissionAlreadyMarked(FabricHistorySerial),
     BindingAlreadyPending {
+        owner: FabricHistoryOwner,
         resource: ResourceKey,
         frame: u64,
     },
     BindingAlreadyRetired {
+        owner: FabricHistoryOwner,
         resource: ResourceKey,
         frame: u64,
         first_live_frame: u64,
@@ -125,9 +156,10 @@ struct PendingSubmission {
 
 #[derive(Clone, Copy, Debug)]
 struct PendingRetirement {
+    owner: FabricHistoryOwner,
     resource: ResourceKey,
     first_live_frame: u64,
-    completion: GpuCompletionValue,
+    completion: Option<GpuCompletionValue>,
     order: u64,
 }
 
@@ -175,8 +207,8 @@ pub struct FabricHistoryLifecycle {
     last_observed_completion: GpuCompletionValue,
     pending: BTreeMap<FabricHistorySerial, PendingSubmission>,
     retirements: Vec<PendingRetirement>,
-    retired_before: BTreeMap<ResourceKey, u64>,
-    history: ResourceHistory,
+    retired_before: BTreeMap<(FabricHistoryOwner, ResourceKey), u64>,
+    histories: BTreeMap<FabricHistoryOwner, ResourceHistory>,
 }
 
 impl FabricHistoryLifecycle {
@@ -190,7 +222,7 @@ impl FabricHistoryLifecycle {
             pending: BTreeMap::new(),
             retirements: Vec::new(),
             retired_before: BTreeMap::new(),
-            history: ResourceHistory::default(),
+            histories: BTreeMap::new(),
         }
     }
 
@@ -205,10 +237,13 @@ impl FabricHistoryLifecycle {
     ) -> Result<FabricHistorySerial, FabricHistoryError> {
         let bindings: Vec<_> = bindings.into_iter().collect();
         for (index, current) in bindings.iter().enumerate() {
-            if let Some(&first_live_frame) = self.retired_before.get(&current.binding.key)
+            if let Some(&first_live_frame) = self
+                .retired_before
+                .get(&(current.owner, current.binding.key))
                 && current.binding.frame < first_live_frame
             {
                 return Err(FabricHistoryError::BindingAlreadyRetired {
+                    owner: current.owner,
                     resource: current.binding.key,
                     frame: current.binding.frame,
                     first_live_frame,
@@ -216,14 +251,17 @@ impl FabricHistoryLifecycle {
             }
             if bindings[..index].iter().any(|previous| {
                 previous.binding.key == current.binding.key
+                    && previous.owner == current.owner
                     && previous.binding.frame == current.binding.frame
             }) || self.pending.values().any(|submission| {
                 submission.bindings.iter().any(|previous| {
                     previous.binding.key == current.binding.key
+                        && previous.owner == current.owner
                         && previous.binding.frame == current.binding.frame
                 })
             }) {
                 return Err(FabricHistoryError::BindingAlreadyPending {
+                    owner: current.owner,
                     resource: current.binding.key,
                     frame: current.binding.frame,
                 });
@@ -279,14 +317,14 @@ impl FabricHistoryLifecycle {
     }
 
     /// Attaches one real host-queue completion token to every staged binding
-    /// that has not already been attached to a submission.
+    /// and queued retirement that has not already been attached to a submission.
     ///
     /// `RenderGraphSystems::Finish` runs after Bevy's
     /// `submit_pending_command_buffers` system. The callback is therefore
     /// registered only after the render-world command buffers have entered the
-    /// host queue. One callback is shared by all batches from that graph
-    /// submission; registering one callback per batch would add avoidable
-    /// queue bookkeeping without providing stronger lifetime proof.
+    /// host queue. One callback is shared by all batches and retirement
+    /// requests from that graph submission; registering one callback per item
+    /// would add avoidable queue bookkeeping without stronger lifetime proof.
     pub(crate) fn mark_pending_host_submissions(
         &mut self,
         tracker: &GpuCompletionTracker,
@@ -302,6 +340,7 @@ impl FabricHistoryLifecycle {
     /// prefix remains in flight.
     pub fn retire_before_after(
         &mut self,
+        owner: FabricHistoryOwner,
         resource: ResourceKey,
         first_live_frame: u64,
         completion: GpuCompletionValue,
@@ -311,7 +350,7 @@ impl FabricHistoryLifecycle {
         }
         if self
             .retired_before
-            .get(&resource)
+            .get(&(owner, resource))
             .is_some_and(|&current| first_live_frame <= current)
         {
             return Ok(());
@@ -321,9 +360,43 @@ impl FabricHistoryLifecycle {
             .checked_add(1)
             .ok_or(FabricHistoryError::InvalidCompletion)?;
         self.retirements.push(PendingRetirement {
+            owner,
             resource,
             first_live_frame,
-            completion,
+            completion: Some(completion),
+            order: self.next_retirement_order,
+        });
+        Ok(())
+    }
+
+    /// Queues a resource-history retirement for the next real host submission.
+    ///
+    /// This is used when a producer replaces or removes a persistent backing
+    /// allocation during PrepareResources. The existing Finish hook attaches
+    /// the same RenderQueue completion proof used for staged publications;
+    /// neither the request nor command recording itself retires the old range.
+    pub fn enqueue_retirement(
+        &mut self,
+        owner: FabricHistoryOwner,
+        resource: ResourceKey,
+        first_live_frame: u64,
+    ) -> Result<(), FabricHistoryError> {
+        if self
+            .retired_before
+            .get(&(owner, resource))
+            .is_some_and(|&current| first_live_frame <= current)
+        {
+            return Ok(());
+        }
+        self.next_retirement_order = self
+            .next_retirement_order
+            .checked_add(1)
+            .ok_or(FabricHistoryError::InvalidCompletion)?;
+        self.retirements.push(PendingRetirement {
+            owner,
+            resource,
+            first_live_frame,
+            completion: None,
             order: self.next_retirement_order,
         });
         Ok(())
@@ -359,16 +432,19 @@ impl FabricHistoryLifecycle {
             }
         }
         for retirement in &self.retirements {
-            if retirement.completion <= completed {
+            if retirement
+                .completion
+                .is_some_and(|value| value <= completed)
+            {
                 events.push(CompletionEvent::Retirement {
-                    completion: retirement.completion,
+                    completion: retirement.completion.expect("checked completion"),
                     order: retirement.order,
                 });
             }
         }
         events.sort_by_key(|event| event.key());
 
-        let mut projected_history = self.history.clone();
+        let mut projected_histories = self.histories.clone();
         let mut projected_retired_before = self.retired_before.clone();
         let mut progress = FabricHistoryProgress::default();
 
@@ -381,20 +457,24 @@ impl FabricHistoryLifecycle {
                         .expect("completion event references pending submission");
                     for staged in &submission.bindings {
                         if let Some(&first_live_frame) =
-                            projected_retired_before.get(&staged.binding.key)
+                            projected_retired_before.get(&(staged.owner, staged.binding.key))
                             && staged.binding.frame < first_live_frame
                         {
                             return Err(FabricHistoryError::BindingAlreadyRetired {
+                                owner: staged.owner,
                                 resource: staged.binding.key,
                                 frame: staged.binding.frame,
                                 first_live_frame,
                             });
                         }
-                        projected_history.publish(
-                            staged.template,
-                            staged.binding,
-                            HistoryCompletion(completion.0),
-                        )?;
+                        projected_histories
+                            .entry(staged.owner)
+                            .or_default()
+                            .publish(
+                                staged.template,
+                                staged.binding,
+                                HistoryCompletion(completion.0),
+                            )?;
                         progress.published_bindings += 1;
                     }
                 }
@@ -405,12 +485,16 @@ impl FabricHistoryLifecycle {
                         .find(|retirement| retirement.order == order)
                         .expect("completion event references pending retirement");
                     let should_advance = projected_retired_before
-                        .get(&retirement.resource)
+                        .get(&(retirement.owner, retirement.resource))
                         .is_none_or(|&current| retirement.first_live_frame > current);
                     if should_advance {
-                        projected_retired_before
-                            .insert(retirement.resource, retirement.first_live_frame);
-                        projected_history
+                        projected_retired_before.insert(
+                            (retirement.owner, retirement.resource),
+                            retirement.first_live_frame,
+                        );
+                        projected_histories
+                            .entry(retirement.owner)
+                            .or_default()
                             .retire_before(retirement.resource, retirement.first_live_frame);
                         progress.retired_ranges += 1;
                     }
@@ -418,7 +502,7 @@ impl FabricHistoryLifecycle {
             }
         }
 
-        self.history = projected_history;
+        self.histories = projected_histories;
         self.retired_before = projected_retired_before;
         self.last_observed_completion = completed;
         self.pending.retain(|_, submission| {
@@ -427,7 +511,7 @@ impl FabricHistoryLifecycle {
                 .is_none_or(|completion| completion > completed)
         });
         self.retirements
-            .retain(|retirement| retirement.completion > completed);
+            .retain(|retirement| retirement.completion.is_none_or(|value| value > completed));
         Ok(progress)
     }
 
@@ -435,14 +519,21 @@ impl FabricHistoryLifecycle {
     /// against a completion-published binding.
     pub fn validate_import(
         &self,
+        owner: FabricHistoryOwner,
         binding: FrameResourceBinding,
     ) -> Result<HistoryPublication, HistoryError> {
-        self.history.validate_import(binding)
+        self.histories
+            .get(&owner)
+            .ok_or(HistoryError::MissingPublication {
+                resource: binding.key,
+                frame: binding.frame,
+            })?
+            .validate_import(binding)
     }
 
     #[must_use]
-    pub fn history(&self) -> &ResourceHistory {
-        &self.history
+    pub fn history(&self, owner: FabricHistoryOwner) -> Option<&ResourceHistory> {
+        self.histories.get(&owner)
     }
 
     #[must_use]
@@ -464,8 +555,8 @@ impl FabricHistoryLifecycle {
     }
 
     #[must_use]
-    pub fn retired_before(&self, resource: ResourceKey) -> Option<u64> {
-        self.retired_before.get(&resource).copied()
+    pub fn retired_before(&self, owner: FabricHistoryOwner, resource: ResourceKey) -> Option<u64> {
+        self.retired_before.get(&(owner, resource)).copied()
     }
 
     fn validate_mark_submitted(
@@ -520,12 +611,24 @@ impl FabricHistoryLifecycle {
             .iter()
             .filter_map(|(&serial, submission)| submission.completion.is_none().then_some(serial))
             .collect();
-        if serials.is_empty() {
+        let retirement_orders: Vec<_> = self
+            .retirements
+            .iter()
+            .filter_map(|retirement| retirement.completion.is_none().then_some(retirement.order))
+            .collect();
+        if serials.is_empty() && retirement_orders.is_empty() {
             return Ok(0);
         }
         let completion = register_completion();
         self.mark_submitted_batch(&serials, completion)?;
-        Ok(serials.len())
+        for order in &retirement_orders {
+            self.retirements
+                .iter_mut()
+                .find(|retirement| retirement.order == *order)
+                .expect("pending retirement order remains present")
+                .completion = Some(completion);
+        }
+        Ok(serials.len() + retirement_orders.len())
     }
 }
 
@@ -585,13 +688,14 @@ pub(crate) fn mark_scene_fabric_history_submissions(
 mod tests {
     use super::*;
     use bevy_ecs::{prelude::World, schedule::Schedule};
-    use prism_render_architecture::frame_graph::ResourceLifetime;
     use prism_render_architecture::render_fabric::{
         BufferId, BufferUsages, FeatureId, PhysicalResource, ResourceLayout,
     };
+    use prism_render_graph::frame_graph::ResourceLifetime;
 
     const FEATURE: FeatureId = FeatureId(9000);
     const RESOURCE: ResourceKey = ResourceKey::of(FEATURE, 0);
+    const GLOBAL: FabricHistoryOwner = FabricHistoryOwner::Global;
 
     fn template() -> ResourceTemplate {
         ResourceTemplate {
@@ -620,7 +724,17 @@ mod tests {
     }
 
     fn staged(frame: u64, version: u32, id: u32) -> FabricHistoryBinding {
+        staged_for(GLOBAL, frame, version, id)
+    }
+
+    fn staged_for(
+        owner: FabricHistoryOwner,
+        frame: u64,
+        version: u32,
+        id: u32,
+    ) -> FabricHistoryBinding {
         FabricHistoryBinding {
+            owner,
             template: template(),
             binding: binding(frame, version, id),
         }
@@ -632,6 +746,7 @@ mod tests {
         let frame = binding(40, 7, 1);
         let serial = lifecycle
             .enqueue([FabricHistoryBinding {
+                owner: GLOBAL,
                 template: template(),
                 binding: frame,
             }])
@@ -642,12 +757,12 @@ mod tests {
 
         assert_eq!(submission.completion(), GpuCompletionValue(3));
         assert_eq!(lifecycle.pending_binding_count(), 1);
-        assert!(lifecycle.validate_import(frame).is_err());
+        assert!(lifecycle.validate_import(GLOBAL, frame).is_err());
         assert_eq!(
             lifecycle.publish_completed(GpuCompletionValue(2)),
             Ok(FabricHistoryProgress::default())
         );
-        assert!(lifecycle.validate_import(frame).is_err());
+        assert!(lifecycle.validate_import(GLOBAL, frame).is_err());
     }
 
     #[test]
@@ -661,16 +776,90 @@ mod tests {
 
         let progress = lifecycle.publish_completed(GpuCompletionValue(11)).unwrap();
         assert_eq!(progress.published_bindings, 1);
-        let publication = lifecycle.validate_import(frame).unwrap();
+        let publication = lifecycle.validate_import(GLOBAL, frame).unwrap();
         assert_eq!(publication.binding(), frame);
         assert_eq!(publication.completion(), HistoryCompletion(11));
 
         let mut stale = frame;
         stale.version += 1;
         assert!(matches!(
-            lifecycle.validate_import(stale),
+            lifecycle.validate_import(GLOBAL, stale),
             Err(HistoryError::BindingMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn instances_isolate_same_resource_frame_publication_and_retirement() {
+        let owner_a = FabricHistoryOwner::Instance(FabricHistoryInstanceId::new(101));
+        let owner_b = FabricHistoryOwner::Instance(FabricHistoryInstanceId::new(202));
+        let binding_a = binding(50, 9, 101);
+        let binding_b = binding(50, 9, 202);
+        assert_ne!(binding_a.physical, binding_b.physical);
+
+        let mut lifecycle = FabricHistoryLifecycle::new();
+        lifecycle
+            .enqueue([staged_for(owner_a, 50, 9, 101)])
+            .unwrap();
+        lifecycle
+            .enqueue([staged_for(owner_b, 50, 9, 202)])
+            .unwrap();
+        let mut registrations = 0;
+        assert_eq!(
+            lifecycle
+                .mark_pending_host_submissions_with(|| {
+                    registrations += 1;
+                    GpuCompletionValue(40)
+                })
+                .unwrap(),
+            2
+        );
+        assert_eq!(registrations, 1);
+        assert_eq!(
+            lifecycle.publish_completed(GpuCompletionValue(40)),
+            Ok(FabricHistoryProgress {
+                published_bindings: 2,
+                retired_ranges: 0,
+            })
+        );
+
+        assert_eq!(
+            lifecycle
+                .validate_import(owner_a, binding_a)
+                .unwrap()
+                .binding(),
+            binding_a
+        );
+        assert_eq!(
+            lifecycle
+                .validate_import(owner_b, binding_b)
+                .unwrap()
+                .binding(),
+            binding_b
+        );
+        assert!(lifecycle.validate_import(owner_a, binding_b).is_err());
+        assert!(lifecycle.validate_import(owner_b, binding_a).is_err());
+        assert!(lifecycle.validate_import(GLOBAL, binding_a).is_err());
+
+        lifecycle
+            .retire_before_after(owner_a, RESOURCE, 51, GpuCompletionValue(41))
+            .unwrap();
+        assert_eq!(
+            lifecycle.publish_completed(GpuCompletionValue(41)),
+            Ok(FabricHistoryProgress {
+                published_bindings: 0,
+                retired_ranges: 1,
+            })
+        );
+        assert!(lifecycle.validate_import(owner_a, binding_a).is_err());
+        assert_eq!(
+            lifecycle
+                .validate_import(owner_b, binding_b)
+                .unwrap()
+                .binding(),
+            binding_b
+        );
+        assert_eq!(lifecycle.retired_before(owner_a, RESOURCE), Some(51));
+        assert_eq!(lifecycle.retired_before(owner_b, RESOURCE), None);
     }
 
     #[test]
@@ -684,19 +873,19 @@ mod tests {
         lifecycle.publish_completed(GpuCompletionValue(20)).unwrap();
 
         lifecycle
-            .retire_before_after(RESOURCE, 6, GpuCompletionValue(25))
+            .retire_before_after(GLOBAL, RESOURCE, 6, GpuCompletionValue(25))
             .unwrap();
         assert_eq!(lifecycle.pending_retirement_count(), 1);
-        assert!(lifecycle.validate_import(old).is_ok());
+        assert!(lifecycle.validate_import(GLOBAL, old).is_ok());
 
         let progress = lifecycle.publish_completed(GpuCompletionValue(24)).unwrap();
         assert!(progress.is_empty());
-        assert!(lifecycle.validate_import(old).is_ok());
+        assert!(lifecycle.validate_import(GLOBAL, old).is_ok());
 
         let progress = lifecycle.publish_completed(GpuCompletionValue(25)).unwrap();
         assert_eq!(progress.retired_ranges, 1);
-        assert!(lifecycle.validate_import(old).is_err());
-        assert_eq!(lifecycle.retired_before(RESOURCE), Some(6));
+        assert!(lifecycle.validate_import(GLOBAL, old).is_err());
+        assert_eq!(lifecycle.retired_before(GLOBAL, RESOURCE), Some(6));
     }
 
     #[test]
@@ -704,18 +893,60 @@ mod tests {
         let mut lifecycle = FabricHistoryLifecycle::new();
         let old = staged(2, 1, 4);
         lifecycle
-            .retire_before_after(RESOURCE, 3, GpuCompletionValue(8))
+            .retire_before_after(GLOBAL, RESOURCE, 3, GpuCompletionValue(8))
             .unwrap();
         lifecycle.publish_completed(GpuCompletionValue(8)).unwrap();
         let error = lifecycle.enqueue([old]).unwrap_err();
         assert_eq!(
             error,
             FabricHistoryError::BindingAlreadyRetired {
+                owner: GLOBAL,
                 resource: RESOURCE,
                 frame: 2,
                 first_live_frame: 3,
             }
         );
+    }
+
+    #[test]
+    fn queued_retirement_waits_for_a_real_host_completion_token() {
+        let mut lifecycle = FabricHistoryLifecycle::new();
+        let old = binding(10, 1, 17);
+        let serial = lifecycle.enqueue([staged(10, 1, 17)]).unwrap();
+        lifecycle
+            .mark_submitted(serial, GpuCompletionValue(4))
+            .unwrap();
+        lifecycle.publish_completed(GpuCompletionValue(4)).unwrap();
+
+        lifecycle.enqueue_retirement(GLOBAL, RESOURCE, 11).unwrap();
+        assert_eq!(lifecycle.pending_retirement_count(), 1);
+        assert!(lifecycle.validate_import(GLOBAL, old).is_ok());
+
+        let mut registrations = 0;
+        assert_eq!(
+            lifecycle
+                .mark_pending_host_submissions_with(|| {
+                    registrations += 1;
+                    GpuCompletionValue(5)
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(registrations, 1);
+        assert!(lifecycle
+            .publish_completed(GpuCompletionValue(4))
+            .unwrap()
+            .is_empty());
+        assert!(lifecycle.validate_import(GLOBAL, old).is_ok());
+        assert_eq!(
+            lifecycle.publish_completed(GpuCompletionValue(5)).unwrap(),
+            FabricHistoryProgress {
+                published_bindings: 0,
+                retired_ranges: 1,
+            }
+        );
+        assert!(lifecycle.validate_import(GLOBAL, old).is_err());
+        assert_eq!(lifecycle.retired_before(GLOBAL, RESOURCE), Some(11));
     }
 
     #[test]
@@ -761,8 +992,12 @@ mod tests {
             lifecycle.publish_completed(GpuCompletionValue(30)),
             Ok(FabricHistoryProgress::default())
         );
-        assert!(lifecycle.validate_import(binding(10, 1, 7)).is_err());
-        assert!(lifecycle.validate_import(binding(11, 2, 8)).is_err());
+        assert!(lifecycle
+            .validate_import(GLOBAL, binding(10, 1, 7))
+            .is_err());
+        assert!(lifecycle
+            .validate_import(GLOBAL, binding(11, 2, 8))
+            .is_err());
 
         let progress = lifecycle.publish_completed(GpuCompletionValue(31)).unwrap();
         assert_eq!(progress.published_bindings, 2);

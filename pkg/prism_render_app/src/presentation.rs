@@ -289,6 +289,8 @@ pub(crate) struct SurfaceViewDriveContext<'a, I: Instance + 'static> {
     pub(crate) registered_response_wgsl: Option<Arc<str>>,
     pub(crate) ember: Option<&'a crate::particle::EmberGpuAssetRegistry>,
     pub(crate) ember_external: &'a crate::particle::ExtractedEmberExternalGpuResources,
+    pub(crate) fabric_frame: Option<&'a crate::ExtractedRenderFabricFrame>,
+    pub(crate) fabric_device: &'a mut crate::fabric_frame::NativeRenderFabricDevice,
 }
 
 /// Record the completion fence for camera targets after a graph has submitted.
@@ -1066,16 +1068,34 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
         } else {
             None
         };
-        if let Some(context) = context.as_deref_mut() {
-            if !context.cameras.is_ready()
-                || context.cameras.frame_index != context.frame_index
-                || context.cameras.device_generation != runtime.device_generation()
+        let (
+            view_cameras,
+            view_targets,
+            view_frame_index,
+            registered_response_wgsl,
+            fabric_frame,
+            fabric_device,
+        ) = match context.as_mut() {
+                Some(view_context) => (
+                    Some(&view_context.cameras),
+                    Some(&view_context.targets),
+                    Some(view_context.frame_index),
+                    view_context.registered_response_wgsl.clone(),
+                    view_context.fabric_frame,
+                    Some(&mut *view_context.fabric_device),
+                ),
+                None => (None, None, None, None, None, None),
+            };
+        if let Some(view_cameras) = view_cameras {
+            if !view_cameras.is_ready()
+                || Some(view_cameras.frame_index) != view_frame_index
+                || view_cameras.device_generation != runtime.device_generation()
             {
                 stats.surface_view_error =
                     Some(crate::stats::SurfaceViewExecutionError::StaleQueues);
                 return Err(WindowRenderError::Graph("stale surface view queues".into()).into());
             }
-            for camera in context.cameras.iter() {
+            for camera in view_cameras.iter() {
                 let routed = match camera.surface.target {
                     prism_camera::RenderTarget::PrimaryWindow => is_primary,
                     prism_camera::RenderTarget::Window(window) => window == id.0,
@@ -1096,7 +1116,11 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                     SurfaceViewOutput::Window(id),
                     extent,
                 );
-                let target = context.targets.get(runtime, key).ok_or_else(|| {
+                let target = view_targets
+                    .as_ref()
+                    .expect("camera targets accompany camera queues")
+                    .get(runtime, key)
+                    .ok_or_else(|| {
                     WindowRenderError::Graph(format!(
                         "missing reconciled surface view target: {key:?}"
                     ))
@@ -1107,16 +1131,28 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                             .into(),
                     )
                 })?;
-                let mut lighting = lighting_context.and_then(|(state, plan)| {
-                    state.target_pass(
-                        plan,
-                        target,
-                        runtime,
-                        camera.surface.view_position,
-                        material_buffers.expect("validated canonical material snapshots"),
-                        context.registered_response_wgsl.as_deref(),
+                let mut lighting = if let Some((state, plan)) = lighting_context {
+                    Some(
+                        state
+                            .target_pass(
+                                plan,
+                                target,
+                                runtime,
+                                camera.surface.view_position,
+                                material_buffers
+                                    .expect("validated canonical material snapshots"),
+                                registered_response_wgsl.as_deref(),
+                            )
+                            .ok_or_else(|| {
+                                WindowRenderError::Graph(
+                                    "lighting plan has no target-aware surface-view composite binding"
+                                        .into(),
+                                )
+                            })?,
                     )
-                });
+                } else {
+                    None
+                };
                 if !frame_work {
                     if let Some(pass) = lighting.as_mut() {
                         pass.run_gi = false;
@@ -1137,16 +1173,31 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                 });
             }
         }
-        let prepared = crate::frame::prepare_surface_view_graph(
-            &gpu.target,
-            queues,
-            functions,
-            lighting,
-            if frame_work { trace } else { None },
-            &inputs,
-            &imports,
-            crate::TaaOutput::Window(id.0),
-        )
+        let prepared = if let Some(fabric_device) = fabric_device {
+            crate::frame::prepare_surface_view_graph_with_fabric(
+                &gpu.target,
+                queues,
+                functions,
+                lighting,
+                if frame_work { trace } else { None },
+                &inputs,
+                &imports,
+                fabric_frame,
+                Some(fabric_device),
+                crate::TaaOutput::Window(id.0),
+            )
+        } else {
+            crate::frame::prepare_surface_view_graph(
+                &gpu.target,
+                queues,
+                functions,
+                lighting,
+                if frame_work { trace } else { None },
+                &inputs,
+                &imports,
+                crate::TaaOutput::Window(id.0),
+            )
+        }
         .map_err(|error| {
             stats.surface_view_error =
                 Some(crate::stats::SurfaceViewExecutionError::GraphAdmission);
@@ -1166,28 +1217,34 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
         let mut fallback_taa_history = crate::TaaHistoryCache::default();
         let taa_output = crate::TaaOutput::Window(id.0);
         let taa_frame = context.as_ref().map_or(0, |context| context.frame_index);
-        let (mut graph, color) = match crate::frame::finalize_surface_view_graph(
-            prepared,
-            // Every output draws its cameras. Particle bridge reuse is guarded
-            // by actual submission, independently of frame-wide Ember/trace.
-            particle,
-            if frame_work {
-                context.as_deref().and_then(|context| context.ember)
-            } else {
-                None
-            },
-            context.as_deref().map_or(&empty_external, |context| {
-                context.ember_external.graph_imports()
-            }),
-            context.as_deref().map_or(0, |context| context.frame_index),
-            Some(runtime),
-            taa_output,
-            context
-                .as_deref_mut()
-                .map_or(&mut fallback_taa_history, |context| {
-                    &mut *context.taa_history
-                }),
-        ) {
+        let finalized = if let Some(context) = context.as_deref_mut() {
+            crate::frame::finalize_surface_view_graph(
+                prepared,
+                particle,
+                if frame_work { context.ember } else { None },
+                context.ember_external.graph_imports(),
+                context.frame_index,
+                Some(runtime),
+                context.fabric_frame,
+                Some(&mut *context.fabric_device),
+                taa_output,
+                &mut *context.taa_history,
+            )
+        } else {
+            crate::frame::finalize_surface_view_graph(
+                prepared,
+                particle,
+                None,
+                &empty_external,
+                0,
+                Some(runtime),
+                None,
+                None,
+                taa_output,
+                &mut fallback_taa_history,
+            )
+        };
+        let (mut graph, color) = match finalized {
             Ok(result) => result,
             Err(error) => {
                 if let Some(context) = context.as_deref_mut() {

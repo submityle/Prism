@@ -34,7 +34,7 @@
 //!   and the only allocation is the moment buffer owned by [`DepthMomentOct`].
 
 use alloc::vec::Vec;
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 use super::octahedral::dir_to_oct;
 
@@ -260,7 +260,7 @@ fn clamp_index(value: f32, last: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     #[test]
     fn fully_visible_point_has_unit_weight() {

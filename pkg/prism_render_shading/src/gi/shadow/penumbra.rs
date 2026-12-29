@@ -31,7 +31,7 @@
 //!   is the caller's depth-sampling callback; all guard against zero blockers,
 //!   zero/negative depths and non-finite inputs, never returning `NaN`.
 
-use bevy_math::{ops, Vec2};
+use prism_math::{ops, Vec2};
 
 use crate::gi::sample::sample_2d;
 use crate::gi::sample::sobol::to_unit_f32;

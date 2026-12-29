@@ -10,7 +10,7 @@
 //! golden and any future GPU baker share one reference and lets the projection
 //! be unit-tested without a device.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use super::SphericalHarmonicsL2;
 

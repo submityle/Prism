@@ -5,9 +5,9 @@
 //! single slice in closed form once the two horizon angles are known.  This
 //! module encodes that closed form plus the horizon combination rule, and is
 //! the golden reference the `gtao.wesl` compute twin must reproduce bit-for-bit
-//! (every transcendental routes through `bevy_math::ops` for determinism).
+//! (every transcendental routes through `prism_math::ops` for determinism).
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// `pi / 2`; the widest a horizon can open on one side of the normal.
 pub(crate) const HALF_PI: f32 = core::f32::consts::FRAC_PI_2;

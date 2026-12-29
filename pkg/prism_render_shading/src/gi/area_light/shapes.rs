@@ -15,7 +15,7 @@
 //!   factor scaled by the lobe amplitude.
 //! * Every result is bundled in a [`ShapeContribution`]; both channels are
 //!   non-negative and finite by construction.
-//! * Transcendental math goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental math goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent `f32::sqrt`.  All routines are deterministic pure functions and
 //!   clamp against degeneracy so no result is ever `NaN`.
 //!
@@ -26,8 +26,8 @@
 //!   and tube light representative-point approximations.
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 use super::ltc_lut::LtcCoeffs;
 use super::polygon::{diffuse_polygon_irradiance, ltc_evaluate};

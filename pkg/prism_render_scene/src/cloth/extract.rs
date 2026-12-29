@@ -3,7 +3,7 @@
 //! This system runs in [`bevy_render::ExtractSchedule`] and mirrors every
 //! main-world [`ClothGarment`] into the render-world [`ExtractedCloth`]
 //! resource. It follows the same clear-then-refill pattern the lighting extract
-//! uses ([`crate::lighting`]): the resource is emptied first and then
+//! uses the renderer's native light-scene inputs: the resource is emptied first and then
 //! repopulated from the current main-world entities, so a garment that despawns
 //! simply stops contributing and the prepare stage always sees the exact set of
 //! live garments for the frame.

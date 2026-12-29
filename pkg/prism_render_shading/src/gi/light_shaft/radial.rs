@@ -37,10 +37,10 @@
 //! * Non-finite sampler returns are treated as `0`; the accumulator is clamped
 //!   non-negative so no `NaN`/`inf` ever escapes.
 //! * Transcendental maths (none needed here) would go through
-//!   [`bevy_math::ops`]; every function is a deterministic pure function with no
+//!   [`prism_math::ops`]; every function is a deterministic pure function with no
 //!   RNG, I/O, GPU, or `unsafe`.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Upper bound on the number of march steps.
 ///

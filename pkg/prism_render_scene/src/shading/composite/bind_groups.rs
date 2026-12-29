@@ -1,4 +1,4 @@
-//! Per-view preparation of the composite bind group.
+//! Per-view preparation of the composite bind group alternatives.
 //!
 //! The composite pass owns a single bind group (**group 0**), holding the
 //! three resolve outputs that live on the view's [`ViewVisibilityBuffer`]:
@@ -30,16 +30,64 @@ use bevy_render::{
     view::ExtractedView,
 };
 
+use crate::gpu::fabric_history::FabricHistoryBinding;
+
 use super::super::exposure::ViewExposureBuffers;
 use super::super::resources::ViewVisibilityBuffer;
 use super::pipeline::ShadingCompositePipeline;
 
-/// The composite pass' group-0 bind group for one view.
+/// The composite pass' group-0 bind group alternatives for one view.
 ///
 /// Present only when the view's resolve outputs are resident; its absence is
 /// the composite node's signal to skip the view this frame.
 #[derive(Component)]
-pub(crate) struct ViewCompositeBindGroup(pub(crate) BindGroup);
+pub(crate) struct ViewCompositeBindGroup(pub(super) CompositeBindGroups<BindGroup>);
+
+/// Keep the raw input available until the render node can observe successful
+/// encoding. Generic handles let the routing policy be tested without a GPU.
+pub(super) struct CompositeBindGroups<T> {
+    fallback: T,
+    taa: Option<(FabricHistoryBinding, T)>,
+}
+
+impl<T> CompositeBindGroups<T> {
+    fn prepare<S>(
+        raw: &S,
+        taa: Option<(&S, FabricHistoryBinding)>,
+        upscale: Option<&S>,
+        mut create: impl FnMut(&S) -> T,
+    ) -> Self {
+        // Preserve the existing upscale route and priority. Do not allocate
+        // unused raw/TAA groups or let a TAA fallback override upscale output.
+        if let Some(upscale) = upscale {
+            return Self {
+                fallback: create(upscale),
+                taa: None,
+            };
+        }
+        Self {
+            fallback: create(raw),
+            taa: taa.map(|(view, producer)| (producer, create(view))),
+        }
+    }
+
+    pub(super) fn select(
+        &self,
+        frame: u64,
+        current_producer: Option<FabricHistoryBinding>,
+        is_encoded: impl FnOnce(FabricHistoryBinding) -> bool,
+    ) -> &T {
+        if let Some((producer, group)) = &self.taa {
+            if producer.binding.frame == frame
+                && Some(*producer) == current_producer
+                && is_encoded(*producer)
+            {
+                return group;
+            }
+        }
+        &self.fallback
+    }
+}
 
 /// `PrepareBindGroups` system building [`ViewCompositeBindGroup`] for every
 /// view whose [`ViewVisibilityBuffer`] (and thus the resolve outputs it holds)
@@ -76,36 +124,33 @@ pub(crate) fn prepare_shading_composite_bind_groups(
             continue;
         };
         let (ids, metadata) = visibility.attachments();
-        // Scene-colour source priority: temporal-upscale output > TAA resolve >
-        // raw resolve. When the native-resolution upscale ran this frame it
-        // wrote the reconstructed + RCAS-sharpened display image into
-        // `upscale_out`; on the native path its extent equals the display
-        // extent, so `ids`/`metadata` (also display-resolution) still index it
-        // 1:1 and the composite shader is unchanged. Otherwise, when TAA
-        // resolved it wrote the anti-aliased result into its ping-pong write
-        // slot. Falling back to the raw `scene_color` the resolve pass wrote.
-        // (Upscale and TAA are mutually redundant temporal resolves; if both
-        // are wired the upscale output wins and TAA's work is merely wasted,
-        // never incorrect.)
-        let scene_color = match (upscale, taa) {
-            (Some(upscale), _) => upscale.upscale_out_view(),
-            (None, Some(taa)) => taa.write_view(),
-            (None, None) => visibility.scene_color_view(),
-        };
-        let bind_group = device.create_bind_group(
-            "prism composite",
-            &layout,
-            // Order mirrors `composite.wesl`: scene_color(0), ids(1),
-            // metadata(2), exposure_state(3).
-            &BindGroupEntries::sequential((
-                scene_color,
-                ids,
-                metadata,
-                exposure.state_buffer().as_entire_binding(),
-            )),
+        // Presence of ViewTaa only proves preparation, not that its pipeline
+        // was ready or its exact producer was encoded. Select TAA at draw time.
+        let bind_groups = CompositeBindGroups::prepare(
+            visibility.scene_color_view(),
+            taa.map(|taa| (taa.write_view(), taa.producer())),
+            upscale.map(|upscale| upscale.upscale_out_view()),
+            |scene_color| {
+                device.create_bind_group(
+                    "prism composite",
+                    &layout,
+                    // Order mirrors `composite.wesl`: scene_color(0), ids(1),
+                    // metadata(2), exposure_state(3).
+                    &BindGroupEntries::sequential((
+                        scene_color,
+                        ids,
+                        metadata,
+                        exposure.state_buffer().as_entire_binding(),
+                    )),
+                )
+            },
         );
         commands
             .entity(entity)
-            .insert(ViewCompositeBindGroup(bind_group));
+            .insert(ViewCompositeBindGroup(bind_groups));
     }
 }
+
+#[cfg(test)]
+#[path = "selection_tests.rs"]
+mod tests;

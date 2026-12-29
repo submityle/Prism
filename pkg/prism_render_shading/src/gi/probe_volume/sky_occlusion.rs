@@ -38,7 +38,7 @@
 //!   [`SkyOcclusion`].
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use crate::gi::world_space::octahedral::dir_to_oct;
 use crate::gi::world_space::visibility::chebyshev_weight;

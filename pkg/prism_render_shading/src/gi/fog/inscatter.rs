@@ -39,11 +39,11 @@
 //! * The directional term is clamped non-negative, `fog_tint` is clamped to
 //!   `[0, max_radiance]`, and the final colour is sanitised to be finite and
 //!   non-negative so energy never blows up.
-//! * Transcendental maths goes through [`bevy_math::ops`]. Every function is a
+//! * Transcendental maths goes through [`prism_math::ops`]. Every function is a
 //!   deterministic pure function: no RNG, no I/O, no GPU, no `unsafe`.
 
-use bevy_math::Vec3;
 use core::f32::consts::PI;
+use prism_math::Vec3;
 
 use crate::gi::fog::exponential::DistanceFog;
 use crate::gi::fog::height_fog::HeightFog;
@@ -200,7 +200,7 @@ impl AtmosphericFog {
 #[inline]
 fn bounded_exp_neg(x: f32) -> f32 {
     let x = if x.is_finite() { x.max(0.0) } else { 80.0 };
-    bevy_math::ops::exp(-x.min(80.0)).clamp(0.0, 1.0)
+    prism_math::ops::exp(-x.min(80.0)).clamp(0.0, 1.0)
 }
 
 /// Normalises `v`, returning `fallback` for a degenerate / non-finite vector.

@@ -56,15 +56,30 @@ pub(crate) const SURFACE_DATA_GBUFFER_FORMAT: TextureFormat = TextureFormat::Rgb
 pub(crate) const SURFACE_MATERIAL_A_GBUFFER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Sampled non-base material channels: roughness, occlusion, coat, and normal variance.
 pub(crate) const SURFACE_MATERIAL_B_GBUFFER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
-/// Sampled clearcoat normal/roughness/validity, packed as four UNORM8 lanes
-/// in one `R32Uint` word. `Rgba8Unorm` has an 8-byte WebGPU render-target
-/// pixel cost despite its 4-byte texel size, so the integer word is required
-/// to keep the material raster pass within the baseline 32-byte budget.
+/// Sampled clearcoat normal/roughness and response-validity flags, packed as
+/// four byte lanes in one `R32Uint` word. Lane 0/1 are octahedral clearcoat
+/// normal, lane 2 is clearcoat roughness, and lane 3 is the bit field declared
+/// by [`SURFACE_MATERIAL_C_FLAG_SURFACE_VALID`]. `Rgba8Unorm` has an 8-byte
+/// WebGPU render-target pixel cost despite its 4-byte texel size, so the
+/// integer word is required to keep the material raster pass within the
+/// baseline 32-byte budget.
 pub(crate) const SURFACE_MATERIAL_C_GBUFFER_FORMAT: TextureFormat = TextureFormat::R32Uint;
 
+/// Material-C flag: the per-pixel surface-data/tangent payload is valid.
+pub(crate) const SURFACE_MATERIAL_C_FLAG_SURFACE_VALID: u32 = 1;
+/// Material-C flag: every sampled texture semantic was accepted by the
+/// current material sampling contract.
+pub(crate) const SURFACE_MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID: u32 = 1 << 1;
+/// Material-C flag: the sampled base normal map replaced the flat tangent
+/// normal. The world-space result itself is carried by the normal plane.
+pub(crate) const SURFACE_MATERIAL_C_FLAG_HAS_NORMAL_MAP: u32 = 1 << 2;
 /// Material-A contains a valid UV Jacobian rather than a previous GBuffer ABI.
 pub(crate) const SURFACE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID: u32 = 1 << 4;
-/// Current Material-C bits; reserved flags and the unpublished old ABI are rejected.
+/// Material-C flag: the sampled clearcoat normal map replaced the flat
+/// tangent normal encoded in the first two Material-C lanes.
+pub(crate) const SURFACE_MATERIAL_C_FLAG_HAS_CLEARCOAT_NORMAL: u32 = 1 << 3;
+/// Bits assigned by the current Material-C ABI. Reserved bits are rejected;
+/// the unpublished ABI has no older-plane compatibility decoder.
 pub(crate) const SURFACE_MATERIAL_C_KNOWN_FLAGS: u32 = 0x1f;
 
 /// Bytes per pixel in the post-raster surface identity tuple. The tuple keeps
@@ -1561,6 +1576,23 @@ mod tests {
         assert_eq!(target.normal_format(), GBUFFER_FORMAT);
         assert_eq!(target.albedo_format(), ALBEDO_GBUFFER_FORMAT);
         assert_eq!(target.surface_id_format(), SURFACE_ID_GBUFFER_FORMAT);
+        assert_eq!(target.surface_data_format(), SURFACE_DATA_GBUFFER_FORMAT);
+        assert_eq!(
+            target.surface_material_a_format(),
+            SURFACE_MATERIAL_A_GBUFFER_FORMAT
+        );
+        assert_eq!(
+            target.surface_material_b_format(),
+            SURFACE_MATERIAL_B_GBUFFER_FORMAT
+        );
+        assert_eq!(
+            target.surface_material_c_format(),
+            SURFACE_MATERIAL_C_GBUFFER_FORMAT
+        );
+        assert_eq!(SURFACE_MATERIAL_C_FLAG_SURFACE_VALID, 1);
+        assert_eq!(SURFACE_MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID, 2);
+        assert_eq!(SURFACE_MATERIAL_C_FLAG_HAS_NORMAL_MAP, 4);
+        assert_eq!(SURFACE_MATERIAL_C_FLAG_HAS_CLEARCOAT_NORMAL, 8);
         assert_eq!(SURFACE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID, 16);
         assert_eq!(SURFACE_MATERIAL_C_KNOWN_FLAGS, 0x1f);
 

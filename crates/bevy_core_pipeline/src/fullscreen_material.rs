@@ -139,7 +139,13 @@ fn init_pipeline<T: FullscreenMaterial>(
     render_device: Res<RenderDevice>,
     asset_server: Res<AssetServer>,
     fullscreen_shader: Res<FullscreenShader>,
-) {
+) -> Result<(), BevyError> {
+    let shader = match T::fragment_shader() {
+        ShaderRef::Default => return Err(default_shader_error::<T>()),
+        ShaderRef::Handle(handle) => handle,
+        ShaderRef::Path(path) => asset_server.load(path),
+    };
+
     let layout = BindGroupLayoutDescriptor::new(
         "fullscreen_material_bind_group_layout",
         &BindGroupLayoutEntries::sequential(
@@ -152,15 +158,6 @@ fn init_pipeline<T: FullscreenMaterial>(
         ),
     );
     let sampler = render_device.create_sampler(&SamplerDescriptor::default());
-    let shader = match T::fragment_shader() {
-        ShaderRef::Default => {
-            unimplemented!(
-                "FullscreenMaterial::fragment_shader() must not return ShaderRef::Default"
-            )
-        }
-        ShaderRef::Handle(handle) => handle,
-        ShaderRef::Path(path) => asset_server.load(path),
-    };
 
     let vertex_state = fullscreen_shader.to_vertex_state();
     let desc = RenderPipelineDescriptor {
@@ -185,6 +182,25 @@ fn init_pipeline<T: FullscreenMaterial>(
         variants: Variants::new(FullscreenMaterialPipelineSpecializer, desc),
         _marker: PhantomData,
     });
+    Ok(())
+}
+
+fn default_shader_error<T: 'static>() -> BevyError {
+    BevyError::error(format!(
+        "FullscreenMaterial<{}>::fragment_shader() must return a handle or asset path, not ShaderRef::Default",
+        type_name::<T>()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_shader_is_a_recoverable_configuration_error() {
+        let error = default_shader_error::<u8>();
+        assert!(error.to_string().contains("FullscreenMaterial<u8>"));
+    }
 }
 
 #[derive(Component)]

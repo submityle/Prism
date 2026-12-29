@@ -100,7 +100,7 @@ fn quantize_cell(coord: f32) -> u32 {
     // `floor` then a saturating cast: a non-finite or absurd coordinate lands on
     // a defined cell instead of an undefined one.
     let floored =
-        bevy_math::ops::floor(scaled).clamp(-DISSOLVE_QUANTIZE_LIMIT, DISSOLVE_QUANTIZE_LIMIT);
+        prism_math::ops::floor(scaled).clamp(-DISSOLVE_QUANTIZE_LIMIT, DISSOLVE_QUANTIZE_LIMIT);
     (floored as i32) as u32
 }
 

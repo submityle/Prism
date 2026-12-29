@@ -38,7 +38,6 @@
 //! `GPU`).
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::Vec3;
 use bevy_platform::future::block_on;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
 use bytemuck::Zeroable;
@@ -52,6 +51,7 @@ use wgpu::{
     ShaderSource, ShaderStages,
 };
 
+use prism_math::Vec3;
 use prism_render_shading::gi::world_restir::spatial_hash::{self, HashGridParams};
 use prism_render_shading::gi::world_restir::world_reservoir::PROBE_LIMIT;
 
@@ -921,7 +921,7 @@ const FILL_CAPACITY: u32 = 256;
 mod fill_mirror {
     use super::super::shader_tests::seed_mirror::{fmix32, rng01};
     use super::{GpuWorldRestirReservoir, PROBE_LIMIT};
-    use bevy_math::{IVec3, Vec3};
+    use prism_math::{IVec3, Vec3};
     use prism_render_shading::gi::screen_probe::restir::GiSample;
     use prism_render_shading::gi::world_restir::spatial_hash::{self, HashGridKey, HashGridParams};
 

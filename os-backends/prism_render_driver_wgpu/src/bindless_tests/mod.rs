@@ -82,7 +82,9 @@ fn output_buffer(device: &WgpuDevice, label: &str, u32_count: usize) -> BufferId
 
 /// Reads `count` little-endian `u32`s back from `buffer`.
 fn read_u32s(queue: &WgpuQueue, buffer: BufferId, count: usize) -> Vec<u32> {
-    let bytes = queue.read_buffer(buffer, (count as u64) * 4);
+    let bytes = queue
+        .read_buffer(buffer, (count as u64) * 4)
+        .expect("GPU readback must complete");
     assert_eq!(
         bytes.len(),
         count * 4,

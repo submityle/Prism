@@ -30,13 +30,13 @@
 //!   or `unsafe`).  Results are clamped non-negative and finite; a total
 //!   internal reflection configuration yields `0`, never `NaN`.
 //! * `f32` arithmetic mirrors the WESL/GPU twin.  The radial falloff uses
-//!   [`bevy_math::ops::exp`]; `sqrt` is inherent.
+//!   [`prism_math::ops::exp`]; `sqrt` is inherent.
 //!
 //! # References
 //! * Preetham/Pharr & Humphreys, *Physically Based Rendering* — the `n²`
 //!   radiance scaling across a refractive interface.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Smallest magnitude allowed for a denominator before flooring.
 const MIN_DENOM: f32 = 1.0e-5;

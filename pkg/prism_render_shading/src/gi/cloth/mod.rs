@@ -12,7 +12,7 @@
 //!
 //! # Conventions
 //! * Every item is a deterministic pure function (no RNG / I/O / GPU / globals /
-//!   `unsafe`); transcendental maths goes through [`bevy_math::ops`].
+//!   `unsafe`); transcendental maths goes through [`prism_math::ops`].
 //! * Lobe helpers take cosines against the shading normal and are therefore
 //!   frame-independent; the vector-domain helpers assume a local `+Z` normal.
 //! * Defensive clamping everywhere: back-facing and degenerate inputs return
@@ -33,7 +33,7 @@ pub use velvet::{grazing_rim, velvet_brdf, velvet_lobe, velvet_ndf, velvet_visib
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     /// The combined cloth BRDF reduces to the exported sheen lobes: with the
     /// diffuse disabled, `cloth_brdf` equals `sheen_color · D·V` for the chosen
@@ -118,7 +118,7 @@ mod tests {
                     };
                     for i in 0..16 {
                         let a = i as f32 / 16.0 * core::f32::consts::PI;
-                        let (s, c) = bevy_math::ops::sin_cos(a);
+                        let (s, c) = prism_math::ops::sin_cos(a);
                         let wi = Vec3::new(s, 0.0, c);
                         let out = cloth_shade(wi, wo, n, &p);
                         assert!(

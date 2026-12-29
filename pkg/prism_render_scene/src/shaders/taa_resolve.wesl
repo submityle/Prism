@@ -124,6 +124,29 @@ fn resolve_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
     let current_texel = textureLoad(scene_color, coord, 0);
     let current_rgb = current_texel.rgb;
 
+    // Rejected history must preserve the anchor exactly, without a YCoCg
+    // round trip or any neighbourhood/history reads (including stale NaNs).
+    if (params.valid_history == 0u || params.history_blend == 0.0) {
+        textureStore(taa_out, coord, current_texel);
+        return;
+    }
+    let reactive = clamp(textureLoad(reactive_mask, coord, 0).x, 0.0, 1.0);
+    let effective_blend = params.history_blend * (1.0 - reactive);
+    if (effective_blend == 0.0) {
+        textureStore(taa_out, coord, current_texel);
+        return;
+    }
+    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5))
+        / vec2<f32>(f32(params.width), f32(params.height));
+    // Motion is current UV minus previous UV.
+    let motion = textureLoad(motion_vectors, coord, 0).xy;
+    let prev_uv = uv - motion;
+    if (!(prev_uv.x >= 0.0 && prev_uv.x <= 1.0
+        && prev_uv.y >= 0.0 && prev_uv.y <= 1.0)) {
+        textureStore(taa_out, coord, current_texel);
+        return;
+    }
+
     // Gather the first two YCoCg colour moments over the 3x3 neighbourhood for
     // the variance clip box, clamping taps to the edge so the count is always 9.
     var sum = vec3<f32>(0.0);
@@ -141,37 +164,19 @@ fn resolve_taa(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var out_rgb = current_rgb;
 
-    if (params.valid_history != 0u) {
-        let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5))
-            / vec2<f32>(f32(params.width), f32(params.height));
-        // Motion vector already folds in camera + object motion; add it back to
-        // find where this surface sat last frame.
-        let motion = textureLoad(motion_vectors, coord, 0).xy;
-        let prev_uv = uv - motion;
-        if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0
-            && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
-            let hist_rgb = textureSampleLevel(history, history_sampler, prev_uv, 0.0).rgb;
+    let hist_rgb = textureSampleLevel(history, history_sampler, prev_uv, 0.0).rgb;
+    let current_ycocg = rgb_to_ycocg(current_rgb);
+    let history_ycocg = rgb_to_ycocg(hist_rgb);
+    let half = variance_box_half(mean, mean_sq, params.variance_gamma);
+    let clipped = clip_history_to_aabb(history_ycocg, mean - half, mean + half);
 
-            let current_ycocg = rgb_to_ycocg(current_rgb);
-            let history_ycocg = rgb_to_ycocg(hist_rgb);
-
-            let half = variance_box_half(mean, mean_sq, params.variance_gamma);
-            let clipped = clip_history_to_aabb(history_ycocg, mean - half, mean + half);
-
-            // Luminance (YCoCg `.x`) feedback weighting: down-weight the brighter
-            // contributor so a firefly cannot flicker the accumulation.
-            let reactive = clamp(textureLoad(reactive_mask, coord, 0).x, 0.0, 1.0);
-            let effective_blend = params.history_blend * (1.0 - reactive);
-            let weight_current = (1.0 - effective_blend) * tonemap_weight(current_ycocg.x);
-            let weight_history = effective_blend * tonemap_weight(clipped.x);
-            let total = weight_current + weight_history;
-            if (total > 0.0) {
-                let blended = (current_ycocg * weight_current + clipped * weight_history) / total;
-                out_rgb = ycocg_to_rgb(blended);
-            } else {
-                out_rgb = current_rgb;
-            }
-        }
+    // Down-weight the brighter contributor so a firefly cannot flicker.
+    let weight_current = (1.0 - effective_blend) * tonemap_weight(current_ycocg.x);
+    let weight_history = effective_blend * tonemap_weight(clipped.x);
+    let total = weight_current + weight_history;
+    if (total > 0.0) {
+        let blended = (current_ycocg * weight_current + clipped * weight_history) / total;
+        out_rgb = ycocg_to_rgb(blended);
     }
 
     textureStore(taa_out, coord, vec4<f32>(out_rgb, current_texel.a));

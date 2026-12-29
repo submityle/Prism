@@ -14,9 +14,9 @@
 //!   prefiltered mip / DFG LUT the GPU path samples.
 //!
 //! Everything is polynomial except the single `exp2` in the BRDF fit, which
-//! routes through `bevy_math::ops` for cross-platform determinism.
+//! routes through `prism_math::ops` for cross-platform determinism.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::lighting::dielectric_f0;
 use crate::{ShadingFrame, SurfaceSample};

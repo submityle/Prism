@@ -22,7 +22,7 @@
 //! `textureLoad`s (never filtered samples) keep the trilinear interpolation the
 //! kernel's own — the hardware must not pre-filter a BRDF table for us.
 
-import prism_render_scene::shaders::material_sample::{
+import prism_render_material::shaders::material_sample::{
     material_texture_dimensions,
     material_texture_load,
 };

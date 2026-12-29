@@ -18,7 +18,7 @@
 //! Mirrored bit-for-bit by the GPU jitter upload; the sequence is pure integer
 //! math so CPU and GPU agree exactly.
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 /// The default Halton sequence length. Eight sub-pixel positions is the AAA
 /// sweet spot: long enough to resolve edges smoothly, short enough that the

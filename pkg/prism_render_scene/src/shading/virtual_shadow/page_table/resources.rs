@@ -14,19 +14,19 @@
 //! and the device buffer lifetime.
 
 use bevy_ecs::prelude::*;
-use bevy_math::Vec2;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     render_resource::{Buffer, BufferDescriptor, BufferUsages},
     renderer::{RenderDevice, RenderQueue},
     view::RetainedViewEntity,
 };
-use prism_render_shading::{ShadowPageKey, VirtualShadowMap};
+use prism_render_shading::{CasterMovement, ShadowPageKey, VirtualShadowMap};
 
 use super::super::abi::window_slot_count;
 use super::super::settings::PrismVirtualShadowSettings;
-use super::decode::build_page_table;
+use super::decode::{build_page_table, requested_unmapped_count};
 use super::pages::{build_render_pages, VsmRenderPage};
+use prism_math::Vec2;
 
 /// Per-view component carrying the resident virtual->physical page table for
 /// this frame: the flat `window_slot_count`-entry `u32` buffer the
@@ -70,6 +70,42 @@ pub(crate) struct FrameDrive {
     pub page_table: Vec<u32>,
     /// Resident clipmap pages the raster fill pass repaints this frame.
     pub render_pages: Vec<VsmRenderPage>,
+    /// Explicit per-view residency and fallback state for this drive.
+    pub diagnostics: VsmResidencyDiagnostics,
+}
+
+/// Structured fallback/rejection emitted by the VSM driver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VsmFallbackReason {
+    /// No caster epoch was supplied, so dynamic-caster invalidation cannot be
+    /// claimed complete for this frame.
+    MissingDynamicCasterEpoch,
+    /// A requested virtual page has no physical backing and the resolve path
+    /// must use its configured unmapped-page fallback.
+    UnmappedPages { count: u32 },
+    /// The physical page budget could not serve one or more requests.
+    UnservedRequests { count: u32 },
+}
+
+/// Per-view VSM residency, cache, and fallback diagnostics for the last drive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VsmResidencyDiagnostics {
+    pub frame_index: u64,
+    pub marked_slots: u32,
+    pub decoded_requests: u32,
+    pub requested: u32,
+    pub cache_hits: u32,
+    pub cache_misses: u32,
+    pub allocations: u32,
+    pub evictions: u32,
+    pub physical_capacity: u32,
+    pub physical_live: u32,
+    pub resident_pages: u32,
+    pub rendered_pages: u32,
+    pub unmapped_slots: u32,
+    pub caster_epoch: Option<u64>,
+    pub invalidated_pages: u32,
+    pub fallbacks: Vec<VsmFallbackReason>,
 }
 
 /// One view's persistent golden driver state, rebuilt when its settings change
@@ -101,12 +137,15 @@ impl DriverState {
 /// replays the decoded requests through the golden allocator to produce the
 /// resident page table and render-page list. It addresses pages in world space
 /// (`camera_moved = false`), so a static world plus a moving camera resolves
-/// correctly. Per-caster invalidation of dynamic occluders (`caster_movements`)
-/// is not driven yet -- an honest gap the raster fill / invalidation slice
-/// closes; static casters are already correct.
+/// correctly. Dynamic occluder invalidation is accepted through
+/// [`VirtualShadowMapDriver::drive_with_invalidation`]. The current render-scene
+/// caller has no caster-history producer and therefore emits the structured
+/// [`VsmFallbackReason::MissingDynamicCasterEpoch`] rejection instead of
+/// claiming dynamic-caster correctness.
 #[derive(Resource, Default)]
 pub(crate) struct VirtualShadowMapDriver {
     views: HashMap<RetainedViewEntity, DriverState>,
+    diagnostics: HashMap<RetainedViewEntity, VsmResidencyDiagnostics>,
 }
 
 impl VirtualShadowMapDriver {
@@ -124,6 +163,35 @@ impl VirtualShadowMapDriver {
         camera_light_space: Vec2,
         keys: &[ShadowPageKey],
     ) -> FrameDrive {
+        self.drive_with_invalidation(
+            retained,
+            settings,
+            light,
+            camera_light_space,
+            keys,
+            None,
+            &[],
+        )
+    }
+
+    /// Drives one view with an explicit caster epoch and swept caster bounds.
+    ///
+    /// The current render-scene integration has no producer for dynamic caster
+    /// epochs, so its caller deliberately passes `None` and receives the
+    /// structured [`VsmFallbackReason::MissingDynamicCasterEpoch`] rejection.
+    /// A scene integration that owns caster history can call this entry point
+    /// with `Some(epoch)` and [`CasterMovement`] values without changing page
+    /// allocation or shader contracts.
+    pub(crate) fn drive_with_invalidation(
+        &mut self,
+        retained: RetainedViewEntity,
+        settings: PrismVirtualShadowSettings,
+        light: u32,
+        camera_light_space: Vec2,
+        keys: &[ShadowPageKey],
+        caster_epoch: Option<u64>,
+        caster_movements: &[CasterMovement],
+    ) -> FrameDrive {
         let state = self
             .views
             .entry(retained)
@@ -132,10 +200,13 @@ impl VirtualShadowMapDriver {
             *state = DriverState::new(&settings);
         }
 
-        let result =
-            state
-                .vsm
-                .drive_frame_with_requests(light, camera_light_space, false, keys, &[]);
+        let result = state.vsm.drive_frame_with_requests(
+            light,
+            camera_light_space,
+            false,
+            keys,
+            caster_movements,
+        );
         let clipmap = *state.vsm.clipmap();
         let page_table = build_page_table(
             &clipmap,
@@ -151,20 +222,75 @@ impl VirtualShadowMapDriver {
             settings.physical_pages_per_edge(),
             u32::from(settings.page_size),
         );
+        let unmapped_slots =
+            requested_unmapped_count(&clipmap, camera_light_space, keys, &page_table);
+        let mut fallbacks = Vec::new();
+        if caster_epoch.is_none() {
+            fallbacks.push(VsmFallbackReason::MissingDynamicCasterEpoch);
+        }
+        if unmapped_slots != 0 {
+            fallbacks.push(VsmFallbackReason::UnmappedPages {
+                count: unmapped_slots,
+            });
+        }
+        if result.budget.unserved != 0 {
+            fallbacks.push(VsmFallbackReason::UnservedRequests {
+                count: result.budget.unserved as u32,
+            });
+        }
+        let diagnostics = VsmResidencyDiagnostics {
+            frame_index: state.vsm.frame_index(),
+            marked_slots: 0,
+            decoded_requests: keys.len() as u32,
+            requested: result.budget.requested as u32,
+            cache_hits: result.budget.hits as u32,
+            cache_misses: result.budget.misses as u32,
+            allocations: result.budget.allocations as u32,
+            evictions: result.budget.evictions as u32,
+            physical_capacity: result.budget.physical_capacity,
+            physical_live: result.budget.physical_live,
+            resident_pages: result.resident.len() as u32,
+            rendered_pages: render_pages.len() as u32,
+            unmapped_slots,
+            caster_epoch,
+            invalidated_pages: result.invalidation.pages.len() as u32,
+            fallbacks,
+        };
+        self.diagnostics.insert(retained, diagnostics.clone());
         FrameDrive {
             page_table,
             render_pages,
+            diagnostics,
+        }
+    }
+
+    /// Returns the last structured diagnostics for a retained view.
+    pub(crate) fn diagnostics(
+        &self,
+        retained: RetainedViewEntity,
+    ) -> Option<&VsmResidencyDiagnostics> {
+        self.diagnostics.get(&retained)
+    }
+
+    /// Completes the readback-side accounting for the number of marked GPU
+    /// request slots captured for this view.
+    pub(crate) fn record_marked_slots(&mut self, retained: RetainedViewEntity, marked_slots: u32) {
+        if let Some(diagnostics) = self.diagnostics.get_mut(&retained) {
+            diagnostics.marked_slots = marked_slots;
         }
     }
 
     /// Drops driver state for views absent this frame.
     pub(crate) fn retain_seen(&mut self, live: &HashSet<RetainedViewEntity>) {
         self.views.retain(|retained, _| live.contains(retained));
+        self.diagnostics
+            .retain(|retained, _| live.contains(retained));
     }
 
     /// Drops all driver state (VSM disabled).
     pub(crate) fn clear(&mut self) {
         self.views.clear();
+        self.diagnostics.clear();
     }
 }
 
@@ -235,5 +361,56 @@ impl VsmPageTableBufferCache {
     /// Drops all cached buffers (VSM disabled).
     pub(crate) fn clear(&mut self) {
         self.tables.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::entity::Entity;
+    use bevy_render::sync_world::MainEntity;
+
+    fn retained() -> RetainedViewEntity {
+        RetainedViewEntity::new(MainEntity::from(Entity::from_raw_u32(1).unwrap()), None, 0)
+    }
+
+    #[test]
+    fn missing_dynamic_caster_epoch_is_a_structured_fallback() {
+        let retained = retained();
+        let mut driver = VirtualShadowMapDriver::default();
+        let frame = driver.drive(
+            retained,
+            PrismVirtualShadowSettings::default(),
+            0,
+            Vec2::ZERO,
+            &[],
+        );
+
+        assert!(frame
+            .diagnostics
+            .fallbacks
+            .contains(&VsmFallbackReason::MissingDynamicCasterEpoch));
+        assert_eq!(driver.diagnostics(retained), Some(&frame.diagnostics));
+    }
+
+    #[test]
+    fn supplied_caster_epoch_removes_the_dynamic_invalidation_rejection() {
+        let retained = retained();
+        let mut driver = VirtualShadowMapDriver::default();
+        let frame = driver.drive_with_invalidation(
+            retained,
+            PrismVirtualShadowSettings::default(),
+            0,
+            Vec2::ZERO,
+            &[],
+            Some(7),
+            &[],
+        );
+
+        assert!(!frame
+            .diagnostics
+            .fallbacks
+            .contains(&VsmFallbackReason::MissingDynamicCasterEpoch));
+        assert_eq!(frame.diagnostics.caster_epoch, Some(7));
     }
 }

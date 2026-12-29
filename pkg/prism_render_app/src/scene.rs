@@ -12,12 +12,14 @@
 //! `prism_render_architecture` / `prism_render_material` ones, no ECS or graphics
 //! API types leak into the resolution.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use prism_ecs::prelude::Resource;
 use prism_render_architecture::geometry::{GeometryPrimitiveKind, GeometryRecord};
 use prism_render_architecture::gpu_scene::{GeometryHandle, SceneMaterialHandle};
-use prism_render_architecture::render_fabric::{FeatureId, FeatureSelection};
+use prism_render_architecture::render_fabric::{
+    FeatureId, FeatureSelection, FrozenShaderSelection,
+};
 use prism_render_driver::{
     BufferId, IndexFormat, PrimitiveTopology, RenderDevice, TextureFormat, VertexBufferLayout,
 };
@@ -126,8 +128,12 @@ impl MeshClass {
 pub struct MeshBuffers {
     /// The vertex buffers bound at slots `0..vertex_streams.len()`.
     pub vertices: Vec<BufferId>,
+    /// Exact uploaded bytes per stream, excluding reusable allocation slack.
+    pub vertex_sizes: Vec<u64>,
     /// The index buffer and its format, or `None` for a non-indexed class.
     pub indices: Option<(BufferId, IndexFormat)>,
+    /// Exact uploaded bytes for the index stream.
+    pub index_size: Option<u64>,
 }
 
 /// The render side's geometry / material / mesh-class tables.
@@ -136,8 +142,12 @@ pub struct SceneRegistry {
     // `pub(crate)` on the tables the sibling `mesh_source` module drives (the
     // asset-facing half of the registry); the accessors stay the public API.
     pub(crate) geometries: BTreeMap<GeometryHandle, GeometryRecord>,
+    geometry_epoch: u64,
+    geometry_capacity: u32,
+    geometry_dirty: BTreeSet<u32>,
     materials: BTreeMap<SceneMaterialHandle, MaterialRecord>,
     material_passes: BTreeMap<SceneMaterialHandle, u32>,
+    frozen_materials: BTreeSet<SceneMaterialHandle>,
     pass_descriptors: PassDescriptorTable,
     feature_mapping_cache: FeatureMappingCache,
     last_feature_mapping_error: Option<FeatureMappingError>,
@@ -156,7 +166,106 @@ impl SceneRegistry {
 
     /// Inserts or replaces a geometry record.
     pub fn insert_geometry(&mut self, record: GeometryRecord) {
-        self.geometries.insert(record.handle, record);
+        assert!(
+            record.handle.is_valid(),
+            "geometry registry cannot publish an invalid handle"
+        );
+        let handle = record.handle;
+        let changed = self.geometries.get(&handle) != Some(&record)
+            || self
+                .geometries
+                .range(
+                    GeometryHandle::new(handle.index, 0)
+                        ..=GeometryHandle::new(handle.index, u32::MAX),
+                )
+                .any(|(existing, _)| *existing != handle);
+        if changed {
+            let stale: Vec<_> = self
+                .geometries
+                .range(
+                    GeometryHandle::new(handle.index, 0)
+                        ..=GeometryHandle::new(handle.index, u32::MAX),
+                )
+                .map(|(existing, _)| *existing)
+                .filter(|existing| *existing != handle)
+                .collect();
+            for stale_handle in stale {
+                self.geometries.remove(&stale_handle);
+                self.mesh_bindings.remove(&stale_handle);
+            }
+        }
+        self.geometries.insert(handle, record);
+        if changed {
+            self.geometry_capacity = self.geometry_capacity.max(
+                handle
+                    .index
+                    .checked_add(1)
+                    .expect("geometry index exhausted"),
+            );
+            self.geometry_dirty.insert(handle.index);
+            self.bump_geometry_epoch();
+        }
+    }
+
+    /// Removes a geometry while retaining its stable GPU slot as a tombstone.
+    pub fn remove_geometry(&mut self, handle: GeometryHandle) -> Option<GeometryRecord> {
+        let removed = self.geometries.remove(&handle);
+        if removed.is_some() {
+            self.geometry_dirty.insert(handle.index);
+            self.bump_geometry_epoch();
+        }
+        removed
+    }
+
+    /// Monotonically changing geometry registry epoch; zero is reserved for the
+    /// initial empty registry.
+    #[must_use]
+    pub fn geometry_epoch(&self) -> u64 {
+        self.geometry_epoch
+    }
+
+    /// Stable high-water mark for the geometry header table.
+    #[must_use]
+    pub fn geometry_capacity(&self) -> u32 {
+        self.geometry_capacity
+    }
+
+    /// Iterates the complete geometry records owned by this registry.
+    pub fn geometry_records(&self) -> impl Iterator<Item = &GeometryRecord> {
+        self.geometries.values()
+    }
+
+    /// Returns the stable indices changed since the last extraction.
+    pub(crate) fn geometry_dirty_indices(&self) -> &BTreeSet<u32> {
+        &self.geometry_dirty
+    }
+
+    /// Returns the live record for a stable slot, regardless of generation.
+    pub(crate) fn geometry_at_index(&self, index: u32) -> Option<&GeometryRecord> {
+        self.geometries
+            .range(GeometryHandle::new(index, 0)..=GeometryHandle::new(index, u32::MAX))
+            .next_back()
+            .map(|(_, record)| record)
+    }
+
+    /// Retires the current dirty set after a successful GPU prepare. Device
+    /// recovery still requests a complete snapshot.
+    pub(crate) fn clear_geometry_dirty(&mut self) {
+        self.geometry_dirty.clear();
+    }
+
+    /// Retires dirty geometry only when the extracted epoch is still current.
+    ///
+    /// Extraction and prepare are separate render stages. A producer may
+    /// publish another geometry change between them; clearing unconditionally
+    /// in that case would drop the newer change and make the GPU permanently
+    /// stale.
+    pub(crate) fn clear_geometry_dirty_if_epoch(&mut self, extracted_epoch: u64) -> bool {
+        if self.geometry_epoch != extracted_epoch {
+            return false;
+        }
+        self.geometry_dirty.clear();
+        true
     }
 
     /// Inserts or replaces a material record.
@@ -173,13 +282,23 @@ impl SceneRegistry {
             render_phase: phase_for_material(&record),
             draw: None,
             sort_class: PassDescriptorClass::SURFACE,
+            shader_package: None,
         };
         let index = self
             .pass_descriptors
             .intern(vec![pass])
             .expect("valid spine pass");
-        self.material_passes.insert(record.handle, index);
-        self.materials.insert(record.handle, record);
+        let handle = record.handle;
+        self.material_passes.insert(handle, index);
+        self.materials.insert(handle, record);
+        self.frozen_materials.remove(&handle);
+    }
+
+    /// Removes a material and its default pass descriptor association.
+    pub fn remove_material(&mut self, handle: SceneMaterialHandle) -> Option<MaterialRecord> {
+        self.material_passes.remove(&handle);
+        self.frozen_materials.remove(&handle);
+        self.materials.remove(&handle)
     }
 
     /// Publishes a material and its pass set as one registry mutation.
@@ -194,6 +313,7 @@ impl SceneRegistry {
     ) -> Result<u32, PassSetError> {
         let index = self.pass_descriptors.intern(passes)?;
         self.material_passes.insert(material.handle, index);
+        self.frozen_materials.remove(&material.handle);
         self.materials.insert(material.handle, material);
         Ok(index)
     }
@@ -227,6 +347,39 @@ impl SceneRegistry {
         if let Err(error) = &result {
             self.last_feature_mapping_error = Some(error.clone());
         } else {
+            self.frozen_materials.remove(&material.handle);
+            self.last_feature_mapping_error = None;
+        }
+        result
+    }
+
+    /// Resolves a material pass set from one frozen feature/package selection.
+    /// The resulting descriptors carry checked package provenance used later
+    /// by both direct and bin PSO requests. Mapping and pass-set validation
+    /// failures do not publish a partially mapped material.
+    pub fn insert_material_with_frozen_selection<D: RenderDevice + ?Sized>(
+        &mut self,
+        device: &D,
+        modules: &mut ResponseModuleCache,
+        material: MaterialRecord,
+        frozen: &FrozenShaderSelection,
+        feature_id: FeatureId,
+        bindings: &[FeaturePassBinding],
+    ) -> Result<u32, FeatureMappingError> {
+        let mut mapper =
+            FeatureSelectionMapper::with_cache(device, modules, &mut self.feature_mapping_cache);
+        let pass_set = match mapper.map_frozen_feature(frozen, feature_id, bindings) {
+            Ok(pass_set) => pass_set,
+            Err(error) => {
+                self.last_feature_mapping_error = Some(error.clone());
+                return Err(error);
+            }
+        };
+        let result = pass_set.install(self, &material);
+        if let Err(error) = &result {
+            self.last_feature_mapping_error = Some(error.clone());
+        } else {
+            self.frozen_materials.insert(material.handle);
             self.last_feature_mapping_error = None;
         }
         result
@@ -272,14 +425,86 @@ impl SceneRegistry {
         }
         let index = self.pass_descriptors.intern(passes)?;
         self.material_passes.insert(handle, index);
+        self.frozen_materials.remove(&handle);
+        Ok(index)
+    }
+
+    /// Resolves a material pass set from one immutable shader selection. The
+    /// installed descriptors retain frozen package provenance and are shared
+    /// by direct and indirect/bin queue resolution.
+    pub fn install_frozen_feature_pass_set<D: RenderDevice + ?Sized>(
+        &mut self,
+        mapper: &mut FeatureSelectionMapper<'_, D>,
+        frozen: &FrozenShaderSelection,
+        feature_id: FeatureId,
+        bindings: &[FeaturePassBinding],
+        material: &prism_render_material::MaterialRecord,
+    ) -> Result<u32, FeatureMappingError> {
+        let pass_set = mapper.map_frozen_feature(frozen, feature_id, bindings)?;
+        let index = pass_set.install(self, material)?;
+        self.frozen_materials.insert(material.handle);
         Ok(index)
     }
 
     pub fn material_pass_index(&self, handle: SceneMaterialHandle) -> Option<u32> {
         self.material_passes.get(&handle).copied()
     }
+
+    pub(crate) fn material_is_frozen(&self, handle: SceneMaterialHandle) -> bool {
+        self.frozen_materials.contains(&handle)
+    }
+
+    pub(crate) fn set_material_frozen(&mut self, handle: SceneMaterialHandle, frozen: bool) {
+        if frozen {
+            self.frozen_materials.insert(handle);
+        } else {
+            self.frozen_materials.remove(&handle);
+        }
+    }
+
     pub fn pass_descriptors(&self, index: u32) -> Option<&[PassDescriptor]> {
         self.pass_descriptors.get(index)
+    }
+
+    /// Finds the immutable pass descriptor that produced a resolved direct
+    /// draw. Exact shader variant and phase are used so multi-pass materials
+    /// cannot accidentally bind another pass's package provenance.
+    pub(crate) fn pass_for_draw(
+        &self,
+        material: SceneMaterialHandle,
+        variant: MeshPipelineKey,
+        phase: RenderPhase,
+    ) -> Result<Option<PassDescriptor>, ()> {
+        let Some(index) = self.material_pass_index(material) else {
+            return if self.frozen_materials.contains(&material) {
+                Err(())
+            } else {
+                Ok(None)
+            };
+        };
+        let Some(passes) = self.pass_descriptors(index) else {
+            return Err(());
+        };
+        let mut matching = passes.iter().copied().filter(|pass| {
+            pass.execution_family == variant.execution_family
+                && pass.response_module_id == variant.response_module_id
+                && pass.permutation_index == variant.permutation_index
+                && pass.render_phase == phase
+        });
+        let Some(pass) = matching.next() else {
+            return if self.frozen_materials.contains(&material) {
+                Err(())
+            } else {
+                Ok(None)
+            };
+        };
+        if matching.next().is_some() {
+            return Err(());
+        }
+        if self.frozen_materials.contains(&material) && pass.shader_package.is_none() {
+            return Err(());
+        }
+        Ok(Some(pass))
     }
 
     /// Whether at least one split material has registered the resident
@@ -304,6 +529,7 @@ impl SceneRegistry {
             render_phase: RenderPhase::Opaque,
             draw: None,
             sort_class: PassDescriptorClass::SURFACE,
+            shader_package: None,
         }
     }
 
@@ -324,6 +550,11 @@ impl SceneRegistry {
         self.materials.get(&handle)
     }
 
+    /// Iterates the complete material records owned by this registry.
+    pub fn material_records(&self) -> impl Iterator<Item = &MaterialRecord> {
+        self.materials.values()
+    }
+
     /// The pipeline inputs registered for a vertex-buffer class.
     #[must_use]
     pub fn mesh_class(&self, class: u32) -> Option<&MeshClass> {
@@ -340,6 +571,13 @@ impl SceneRegistry {
     #[must_use]
     pub fn material_count(&self) -> usize {
         self.materials.len()
+    }
+
+    fn bump_geometry_epoch(&mut self) {
+        self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
+        if self.geometry_epoch == 0 {
+            self.geometry_epoch = 1;
+        }
     }
 
     /// Resolves a visibility work item into a queueable draw.
@@ -410,7 +648,9 @@ impl SceneRegistry {
                     order: coarse_sort_key(item.sort_key, pass.sort_class).0,
                     draw: pass.draw.unwrap_or(draw),
                     vertices: prepared.buffers.vertices.clone(),
+                    vertex_sizes: prepared.buffers.vertex_sizes.clone(),
                     indices: prepared.buffers.indices,
+                    index_size: prepared.buffers.index_size,
                     first: lod.first_element,
                     count: lod.element_count,
                     base_vertex: lod.base_vertex,
@@ -452,19 +692,6 @@ impl SceneRegistry {
                 })
                 .collect(),
         )
-    }
-
-    /// Single-pass compatibility wrapper. Multi-pass bins return `None` so a
-    /// caller cannot accidentally truncate a split response to one arm.
-    #[must_use]
-    pub fn bin_variant(
-        &self,
-        key: &DrawBinKey,
-        depth_format: Option<TextureFormat>,
-        sample_count: u32,
-    ) -> Option<MeshPipelineKey> {
-        let variants = self.bin_variants(key, depth_format, sample_count)?;
-        (variants.len() == 1).then(|| variants[0])
     }
 
     /// Derives the frame's draw-bin candidates from the visible work list.
@@ -578,5 +805,35 @@ mod tests {
         assert_eq!(registry.material_count(), 1);
         assert_eq!(registry.material_pass_index(handle), old_index);
         assert_eq!(registry.material(handle).unwrap().handle, handle);
+    }
+
+    #[test]
+    fn frozen_material_rejects_missing_pass_table_and_package_provenance() {
+        let handle = GenerationalHandle::new(0x43, 1);
+        let mut registry = SceneRegistry::new();
+        registry.insert_material(fallback_material_record(handle, 1));
+        registry.frozen_materials.insert(handle);
+        let pass = registry.fallback_pass();
+        let variant = pass.mesh_variant(
+            PrimitiveTopology::TriangleList,
+            Some(crate::RENDER_TARGET_FORMAT),
+            None,
+            1,
+        );
+        let table = registry.material_pass_index(handle).unwrap();
+        registry.material_passes.remove(&handle);
+        assert_eq!(
+            registry.pass_for_draw(handle, variant, pass.render_phase),
+            Err(())
+        );
+        registry.material_passes.insert(handle, table);
+        registry.pass_descriptors.intern(vec![pass]).unwrap();
+        registry.material_passes.insert(handle, table);
+        assert!(registry
+            .pass_for_draw(GenerationalHandle::new(0x44, 1), variant, pass.render_phase)
+            .is_ok_and(|resolved| resolved.is_none()));
+        assert!(registry
+            .pass_for_draw(handle, variant, pass.render_phase)
+            .is_err());
     }
 }

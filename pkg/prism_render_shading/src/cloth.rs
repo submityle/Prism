@@ -23,7 +23,7 @@
 
 use core::f32::consts::PI;
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::vecmath::{add, dot, mul, mul_scalar, normalize_or, saturate3};
 use crate::{DirectLightSample, ShadingFrame, SurfaceSample};

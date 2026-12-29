@@ -10,9 +10,9 @@
 //! exactly the set the golden `generate_page_requests` front end would have
 //! produced for the same receivers.
 
-use bevy_math::Vec2;
+use prism_math::{IVec2, Vec2};
 use prism_render_shading::{
-    slot_to_page_key, ClipmapConfig, Residency, ShadowPageKey, VirtualPageTable,
+    slot_to_page_key, window_slot, ClipmapConfig, Residency, ShadowPageKey, VirtualPageTable,
 };
 
 use super::super::abi::VSM_PAGE_UNMAPPED;
@@ -79,6 +79,29 @@ pub(crate) fn build_page_table(
         .collect()
 }
 
+/// Counts only requested slots that remain unmapped after residency resolution.
+/// Empty slots outside the current request set are normal sparse-table state,
+/// not a fallback event.
+pub(crate) fn requested_unmapped_count(
+    clipmap: &ClipmapConfig,
+    camera_light_space: Vec2,
+    keys: &[ShadowPageKey],
+    page_table: &[u32],
+) -> u32 {
+    keys.iter()
+        .filter_map(|key| {
+            let window = clipmap.build_level(key.level, camera_light_space);
+            let page = IVec2::new(
+                i32::from(key.x) - clipmap.page_coord_bias,
+                i32::from(key.y) - clipmap.page_coord_bias,
+            );
+            let local = window.local_page(page)?;
+            let slot = window_slot(clipmap, key.level, local) as usize;
+            (page_table.get(slot).copied() == Some(VSM_PAGE_UNMAPPED)).then_some(slot)
+        })
+        .count() as u32
+}
+
 /// Forward window-slot encoder mirror used by tests to assert the decode is a
 /// true inverse of the golden slot addressing.
 #[cfg(test)]
@@ -89,7 +112,7 @@ pub(crate) fn forward_slot(
 ) -> Option<u32> {
     let level = key.level;
     let window = clipmap.build_level(level, camera_light_space);
-    let page = bevy_math::IVec2::new(
+    let page = IVec2::new(
         i32::from(key.x) - clipmap.page_coord_bias,
         i32::from(key.y) - clipmap.page_coord_bias,
     );
@@ -100,7 +123,7 @@ pub(crate) fn forward_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::UVec2;
+    use prism_math::UVec2;
     use prism_render_shading::{
         window_slot, window_slot_count, VirtualShadowMap, VirtualShadowSettings,
     };
@@ -167,5 +190,30 @@ mod tests {
         assert_ne!(page_table[slot_a as usize], page_table[slot_b as usize]);
         let empty_slot = window_slot(&clipmap, 3, UVec2::new(7, 7));
         assert_eq!(page_table[empty_slot as usize], VSM_PAGE_UNMAPPED);
+    }
+
+    #[test]
+    fn requested_unmapped_count_ignores_normal_sparse_table_holes() {
+        let clipmap = test_clipmap();
+        let camera = Vec2::ZERO;
+        let light = 0;
+        let slot_count = window_slot_count(&clipmap);
+        let slot = window_slot(&clipmap, 0, UVec2::new(4, 4));
+        let mut bitmap = vec![0u32; slot_count as usize];
+        bitmap[slot as usize] = 1;
+        let keys = request_keys(&clipmap, camera, light, &bitmap);
+
+        let sparse_table = vec![VSM_PAGE_UNMAPPED; slot_count as usize];
+        assert_eq!(
+            requested_unmapped_count(&clipmap, camera, &keys, &sparse_table),
+            1
+        );
+
+        let mut resident_table = sparse_table;
+        resident_table[slot as usize] = 3;
+        assert_eq!(
+            requested_unmapped_count(&clipmap, camera, &keys, &resident_table),
+            0
+        );
     }
 }

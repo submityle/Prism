@@ -31,7 +31,7 @@
 //!   Image-Based Lighting* — the roughness-aware Fresnel used by [`fresnel_schlick_roughened`].
 //! * Khronos `KHR_materials_clearcoat` — the fixed `IOR = 1.5` clearcoat.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::gi::spec_gi::ggx_lobe::fresnel_schlick_scalar;
 

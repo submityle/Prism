@@ -15,18 +15,12 @@
 //! * [`resources`] — the `CPU` bake of the `LTC` look-up table and its upload to
 //!   two `Rgba32Float` textures ([`init_area_light_ltc_lut`]).
 //!
-//! The scene `WESL` kernel `shaders/area_light_ltc.wesl` inlines the golden
-//! polygon maths (horizon clip, edge integral, form factor, `M-inverse`
-//! transform); [`shader_tests`] compiles it and pins a `CPU` mirror of the
-//! kernel against the golden reference.
-//!
-//! Wiring the baked `LUT` and an `AreaLight` storage buffer into the resolve
-//! bind groups and `BRDF` accumulation is deferred to block 2; nothing here
-//! touches the lighting hot path.
+//! The scene `WESL` kernel inlines the rectangle LTC maths and uses deterministic
+//! fixed-sample estimators for disk and tube shapes. The ABI, CPU conversion,
+//! shader path and render-world upload are tested as one contract.
 
 mod abi;
 mod buffers;
-mod component;
 mod extract;
 mod resources;
 mod settings;

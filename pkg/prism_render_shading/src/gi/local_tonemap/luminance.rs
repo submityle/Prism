@@ -21,7 +21,7 @@
 //!
 //! # Conventions
 //! * Deterministic pure functions, no RNG / IO / GPU / unsafe / global state.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent method.
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent method.
 //! * Every log takes a floored, strictly-positive argument; every ratio and
 //!   output is finite and clamped. No path can emit `NaN` or `inf`.
 //! * Windows are passed as borrowed `&[f32]` slices; nothing here allocates.
@@ -33,7 +33,7 @@
 //!   SIGGRAPH 2002 — log-average luminance key estimation.
 //! * ITU-R BT.709 — relative luminance primary weights.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Rec. 709 relative-luminance weights for linear sRGB primaries.
 pub const LUMINANCE_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];

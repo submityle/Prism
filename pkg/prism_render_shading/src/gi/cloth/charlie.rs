@@ -25,7 +25,7 @@
 //!   linear, *not* squared), following Imageworks / glTF `KHR_materials_sheen`.
 //!   It is floored at [`MIN_ROUGHNESS`] so `1/α` stays finite.
 //! * [`d_charlie`] is normalised so `∫ D(h)·cosθ_h dω = 1` over the hemisphere.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent method. Every routine is a deterministic pure function (no RNG,
 //!   I/O, GPU, globals, or `unsafe`) and clamps defensively so it never returns
 //!   `NaN` or infinity.
@@ -36,8 +36,8 @@
 //!   The Order: 1886* (the Ashikhmin visibility).
 //! * Khronos `KHR_materials_sheen` reference implementation.
 
-use bevy_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 /// Smallest sheen roughness, so the Charlie exponent `1/α` stays finite.
 pub const MIN_ROUGHNESS: f32 = 1.0e-3;

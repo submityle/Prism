@@ -58,6 +58,7 @@ mod bigworld;
 mod f64;
 pub mod fixed;
 mod float;
+mod int_vec;
 mod mat;
 pub mod ops;
 mod quat;
@@ -89,6 +90,7 @@ pub mod intersect;
 
 pub use affine::Affine3;
 pub use backend::Backend;
+pub use int_vec::{IVec2, IVec3, UVec2, UVec3};
 pub use mat::{Mat2, Mat3, Mat4};
 pub use projection::{
     look_at_lh, look_at_rh, look_to_lh, look_to_rh, orthographic_lh, orthographic_rh,
@@ -234,8 +236,9 @@ pub mod prelude {
         lerp, neumaier_sum, to_degrees, to_radians, vec2, vec3, vec3a, vec4, Aabb3, Affine3,
         Backend, BoundingSphere, CompensableFloat, Containment, DAffine3, DMat2, DMat3, DMat4,
         DQuat, DVec2, DVec3, DVec4, Fixed, FixedGridPosition, Frustum, FxVec2, FxVec3, FxVec4,
-        GridCell, GridPosition, KahanSum, Mat2, Mat3, Mat4, MathCaps, NeumaierSum, Plane, Quat,
-        Ray3, RayHit, Segment3, StateHasher, Vec2, Vec3, Vec3A, Vec4, I16F16,
+        GridCell, GridPosition, IVec2, IVec3, KahanSum, Mat2, Mat3, Mat4, MathCaps, NeumaierSum,
+        Plane, Quat, Ray3, RayHit, Segment3, StateHasher, UVec2, UVec3, Vec2, Vec3, Vec3A, Vec4,
+        I16F16,
     };
     pub use crate::{
         dual_quat, f16, octahedral, soa, DualQuat, F16Vec2, F16Vec3, F16Vec4, SoaVec3, F16,

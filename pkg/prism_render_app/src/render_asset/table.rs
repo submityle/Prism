@@ -16,6 +16,9 @@ use super::RenderAsset;
 #[derive(Resource)]
 pub struct RenderAssets<A: RenderAsset> {
     prepared: BTreeMap<AssetId<A::SourceAsset>, A>,
+    /// Monotonic publication number used by frame-owned descriptor snapshots.
+    /// A changed prepared representation must not be mistaken for the old view.
+    version: u64,
 }
 
 impl<A: RenderAsset> Default for RenderAssets<A> {
@@ -30,6 +33,7 @@ impl<A: RenderAsset> RenderAssets<A> {
     pub fn new() -> Self {
         Self {
             prepared: BTreeMap::new(),
+            version: 0,
         }
     }
 
@@ -52,12 +56,23 @@ impl<A: RenderAsset> RenderAssets<A> {
 
     /// Inserts/replaces the representation of `id`, returning the old one.
     pub fn insert(&mut self, id: AssetId<A::SourceAsset>, value: A) -> Option<A> {
+        self.version = self.version.wrapping_add(1);
         self.prepared.insert(id, value)
     }
 
     /// Takes the representation of `id` out of the table.
     pub fn remove(&mut self, id: AssetId<A::SourceAsset>) -> Option<A> {
-        self.prepared.remove(&id)
+        let removed = self.prepared.remove(&id);
+        if removed.is_some() {
+            self.version = self.version.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Publication number for snapshots that retain prepared resource IDs.
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
     }
 
     /// Every prepared representation, in id order.

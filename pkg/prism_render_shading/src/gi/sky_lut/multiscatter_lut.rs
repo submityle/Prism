@@ -24,12 +24,12 @@
 //! * The stored factor is spectral linear-RGB, non-negative and finite (never
 //!   `NaN`); it is dimensionless (per unit sun irradiance when baked with unit
 //!   irradiance).
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the value
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the value
 //!   method. Every function is a deterministic pure function with no RNG, I/O,
 //!   GPU, or `unsafe`.
 
 use alloc::vec::Vec;
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::atmosphere::medium::Atmosphere;
 use crate::gi::atmosphere::scattering::multiscatter_estimate;

@@ -30,8 +30,8 @@
 //! separated R / TT / TRT highlights seen on real hair.
 //!
 //! # Conventions
-//! * `no_std`: vectors/scalars from `bevy_math`; every transcendental goes
-//!   through [`bevy_math::ops`] (never `f32::exp`), and square roots use the
+//! * `no_std`: vectors/scalars from `prism_math`; every transcendental goes
+//!   through [`prism_math::ops`] (never `f32::exp`), and square roots use the
 //!   `f32::sqrt` method.
 //! * All roughnesses, variances, and angles are defensively clamped: `beta_m`
 //!   and the derived variance are forced into a strictly positive finite
@@ -40,8 +40,8 @@
 //! * Every function is a deterministic, allocation-free pure function with no
 //!   RNG, I/O, GPU, or global state.
 
-use bevy_math::ops;
 use core::f32::consts::{FRAC_PI_2, LN_2};
+use prism_math::ops;
 
 /// Number of Marschner longitudinal lobes modelled: R (`p = 0`), TT (`p = 1`),
 /// and TRT (`p = 2`).

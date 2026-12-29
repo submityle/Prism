@@ -23,15 +23,12 @@
 //!   bright sub-pixel sample is down-weighted so it cannot dominate the blend
 //!   and flicker.
 //!
-//! Mirrored bit-for-bit by the `taa_resolve.wesl` GPU twin; every operation is
-//! plain arithmetic so CPU and GPU agree exactly. The `reactive` history-cut
-//! term (below) is the golden reference for the consumption end of the
-//! `PackedMasks.reactive()` channel; the GPU twin mirrors it once the reactive
-//! mask is bound into the resolve (the producer wires the per-pixel mask into
-//! the velocity G-buffer), so today's `reactive == 0` shipping path stays
-//! byte-identical.
+//! The `taa_resolve.wesl` GPU twin implements the same resolve, consuming an
+//! independent reactive-mask texture. Accumulation comparisons allow for GPU
+//! arithmetic, filtering and storage quantization; rejected history returns
+//! the current sample directly on both paths, without a colour-space round trip.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use super::super::{clip_history_to_aabb, variance_clip_box};
 
@@ -111,6 +108,10 @@ pub fn resolve_taa(
     if !history_valid {
         return current_rgb;
     }
+    let effective_blend = params.history_blend * (1.0 - reactive.clamp(0.0, 1.0));
+    if params.history_blend == 0.0 || effective_blend == 0.0 {
+        return current_rgb;
+    }
 
     let current = rgb_to_ycocg(current_rgb);
     let history = rgb_to_ycocg(history_rgb);
@@ -129,12 +130,6 @@ pub fn resolve_taa(
 
     let (box_min, box_max) = variance_clip_box(mean, mean_sq, params.variance_gamma);
     let clipped = clip_history_to_aabb(history, box_min, box_max);
-
-    // Reactive mask cuts the trusted history fraction for this pixel: a fully
-    // reactive surface (particles / translucency / stepped NPR) keeps no
-    // history and resolves to the current frame, so temporally unstable
-    // signals do not smear through the accumulation.
-    let effective_blend = params.history_blend * (1.0 - reactive.clamp(0.0, 1.0));
 
     // Luminance (YCoCg `.x`) feedback weighting: down-weight the brighter
     // contributor so a firefly cannot flicker the accumulation.
@@ -289,10 +284,35 @@ mod tests {
             true,
             1.0,
         );
-        assert!(
-            approx(out, current),
-            "reactive == 1 must yield the current frame: {out:?}"
-        );
+        assert_eq!(out, current);
+    }
+
+    #[test]
+    fn rejected_history_is_bit_exact_without_reading_discarded_inputs() {
+        let current = Vec3::new(-0.0, 0.12345679, 1023.75);
+        for (history_valid, history_blend, reactive) in [
+            (false, 0.9, 0.0),
+            (true, 0.9, 1.0),
+            (true, 0.9, 2.0),
+            (true, 0.0, 0.0),
+            (true, 0.0, f32::NAN),
+        ] {
+            let out = resolve_taa(
+                current,
+                Vec3::splat(f32::NAN),
+                &[Vec3::splat(f32::NAN); 9],
+                &TaaParams {
+                    history_blend,
+                    variance_gamma: f32::NAN,
+                },
+                history_valid,
+                reactive,
+            );
+            assert_eq!(
+                out.to_array().map(f32::to_bits),
+                current.to_array().map(f32::to_bits)
+            );
+        }
     }
 
     #[test]

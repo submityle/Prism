@@ -112,6 +112,10 @@ impl ObjectLayoutPolicy {
 pub struct ObjectResourceAccess {
     pub pass: PassKey,
     pub ordinal: usize,
+    /// Domain whose object streams expand this access. `None` derives from
+    /// the owning subsystem pass; `Some` is required for domainless service
+    /// outputs that are explicitly adopted by a domain-scoped producer.
+    pub domain: Option<RenderDomain>,
     pub role: PayloadRole,
     pub layout: ObjectLayoutPolicy,
 }

@@ -3,7 +3,11 @@ struct ParticleInput {
     depth: f32,
     particle_index: u32,
     flags: u32,
-    reserved: u32,
+    emitter_id: u32,
+    ribbon_id: u32,
+    birth_lo: u32,
+    birth_hi: u32,
+    topology_flags: u32,
 }
 
 struct AuxRecord {

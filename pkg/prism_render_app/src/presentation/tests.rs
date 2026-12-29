@@ -171,6 +171,10 @@ fn native_particle_multi_output_case(first: FirstParticleOutput) {
             registered_response_wgsl: None,
             ember: Some(&ember),
             ember_external: &external,
+            fabric_frame: None,
+            fabric_device: &mut crate::fabric_frame::NativeRenderFabricDevice::new(
+                runtime.device_generation(),
+            ),
         };
         let before_ember = stats.ember_compute_passes_recorded;
         let before_submit = stats.frames_submitted;

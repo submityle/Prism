@@ -26,7 +26,7 @@ pub mod preintegrated;
 pub mod separable;
 pub mod transmittance;
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Inputs to [`shade_skin`], the fused pre-integrated skin response.
 #[derive(Clone, Copy, Debug)]

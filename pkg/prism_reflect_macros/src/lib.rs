@@ -196,9 +196,10 @@ fn derive_named_struct(
                     ::prism_reflect::TypeInfo::Struct(::prism_reflect::StructInfo::new(
                         ::core::any::type_name::<#ident>(),
                         ::std::vec![
-                            #( ::prism_reflect::NamedField::new(
+                            #( ::prism_reflect::NamedField::with_type_info(
                                 #name_strs,
                                 ::core::any::type_name::<#types>(),
+                                <#types as ::prism_reflect::Typed>::type_info,
                             ), )*
                         ],
                     ))
@@ -297,9 +298,10 @@ fn derive_tuple_struct(
                     ::prism_reflect::TypeInfo::TupleStruct(::prism_reflect::TupleStructInfo::new(
                         ::core::any::type_name::<#ident>(),
                         ::std::vec![
-                            #( ::prism_reflect::UnnamedField::new(
+                            #( ::prism_reflect::UnnamedField::with_type_info(
                                 #indices,
                                 ::core::any::type_name::<#types>(),
+                                <#types as ::prism_reflect::Typed>::type_info,
                             ), )*
                         ],
                     ))
@@ -407,9 +409,10 @@ fn derive_enum(
                         #vname,
                         #vindex,
                         ::prism_reflect::VariantKind::Tuple(::std::vec![
-                            #( ::prism_reflect::UnnamedField::new(
+                            #( ::prism_reflect::UnnamedField::with_type_info(
                                 #idxs,
                                 ::core::any::type_name::<#types>(),
+                                <#types as ::prism_reflect::Typed>::type_info,
                             ), )*
                         ]),
                     )
@@ -474,9 +477,10 @@ fn derive_enum(
                         #vname,
                         #vindex,
                         ::prism_reflect::VariantKind::Struct(::std::vec![
-                            #( ::prism_reflect::NamedField::new(
+                            #( ::prism_reflect::NamedField::with_type_info(
                                 #fnames,
                                 ::core::any::type_name::<#types>(),
+                                <#types as ::prism_reflect::Typed>::type_info,
                             ), )*
                         ]),
                     )

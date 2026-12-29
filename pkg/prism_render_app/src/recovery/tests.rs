@@ -12,11 +12,11 @@ use std::sync::{
     Arc, Mutex,
 };
 
+use crate::mesh_pipelines::SurfaceEncodeProvider;
 use crate::{
     DeviceRecoveryStatus, GpuResourceAppExt, PrismRenderPlugin, RenderApp, RenderAppConfig,
     RenderFrameStats,
 };
-use crate::mesh_pipelines::SurfaceEncodeProvider;
 
 #[derive(Default)]
 struct Controls {
@@ -696,12 +696,14 @@ impl crate::RenderAsset for RecoveryAsset {
             return Err(crate::PrepareAssetError::RetryNextUpdate(id));
         }
         assert!(previous.is_none(), "old device assets must be invalidated");
-        let buffer = context.create_buffer(&rhi::BufferDescriptor {
-            label: None,
-            size: source.bytes.len() as u64,
-            usage: rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }).map_err(|_| crate::PrepareAssetError::RetryNextUpdate(id))?;
+        let buffer = context
+            .create_buffer(&rhi::BufferDescriptor {
+                label: None,
+                size: source.bytes.len() as u64,
+                usage: rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .map_err(|_| crate::PrepareAssetError::RetryNextUpdate(id))?;
         context.queue().write_buffer(buffer, 0, &source.bytes);
         Ok(Self(buffer))
     }

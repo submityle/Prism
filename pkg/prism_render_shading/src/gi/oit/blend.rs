@@ -30,7 +30,7 @@
 //! * Porter & Duff 1984, *Compositing Digital Images*, SIGGRAPH.
 //! * McGuire & Bavoil 2013, *Weighted Blended Order-Independent Transparency*.
 
-use bevy_math::{Vec3, Vec4};
+use prism_math::{Vec3, Vec4};
 
 /// Sanitises a scalar to a finite value, substituting `fallback` otherwise.
 #[inline]

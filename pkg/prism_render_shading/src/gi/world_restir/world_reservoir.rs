@@ -43,7 +43,7 @@
 
 use alloc::vec::Vec;
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::screen_probe::restir::{balance_heuristic, target_function, GiSample, Reservoir};
 
@@ -374,7 +374,7 @@ mod tests {
 
     fn key(cell: (i32, i32, i32), normal_bin: u32) -> HashGridKey {
         HashGridKey {
-            cell_coord: bevy_math::IVec3::new(cell.0, cell.1, cell.2),
+            cell_coord: prism_math::IVec3::new(cell.0, cell.1, cell.2),
             level: 0,
             normal_bin,
         }

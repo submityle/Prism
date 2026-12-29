@@ -15,9 +15,9 @@
 //! lives on the GPU (a smooth surface wants a tight kernel, a rough one a wide
 //! one); the golden takes the already-scaled sigma so it stays a pure,
 //! deterministic weight reference.  Every transcendental routes through
-//! [`bevy_math::ops`] for cross-platform determinism.
+//! [`prism_math::ops`] for cross-platform determinism.
 
-use bevy_math::{ops, Vec3, Vec4};
+use prism_math::{ops, Vec3, Vec4};
 
 /// One neighbourhood tap fed to the resolve: a neighbour pixel's reflected
 /// radiance and trace confidence plus the surface attributes the bilateral

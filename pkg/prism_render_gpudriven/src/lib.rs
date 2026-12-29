@@ -78,16 +78,11 @@ pub mod reference;
 pub mod scene;
 pub mod scene_draw;
 
+pub use particle::simulation_bridge;
+
 pub use camera::{FrameUniform, OrthoCamera};
 pub use cull::{CullOutput, CullParams, CullStage};
 pub use draw::{DrawStage, INDICES_PER_INSTANCE};
-pub use gpu_simulation::{
-    gpu_stage_dispatch_plan, GpuEventRecord, GpuParticle, GpuSimulationOutput,
-    GpuSimulationGraphOutputs, GpuSimulationParams, GpuSimulationStage, GpuSimulationStageKind,
-    GpuStageDispatch,
-    CONTROL_WORDS, EVENT_CHANNEL_COUNT, GPU_COLLIDER_STRIDE, GPU_EVENT_STRIDE,
-    GPU_FORCE_STRIDE, GPU_PARTICLE_STRIDE, SIMULATION_WORKGROUP_SIZE,
-};
 pub use ember::{
     AttributeUploadError, CompiledGraphGpuBinding, CompiledGraphGpuError,
     CompiledGraphGpuExternalKind, CompiledGraphGpuExternalResource, CompiledGraphGpuExternalUpdate,
@@ -97,16 +92,25 @@ pub use ember::{
 };
 pub use encoding::IndirectArgs;
 pub use frustum::{aabb_inside, signed_distance, Aabb, Frustum, Plane};
+pub use gpu_simulation::{
+    gpu_stage_dispatch_plan, GpuEventRecord, GpuParticle, GpuSimulationCheckpoint,
+    GpuSimulationCheckpointError, GpuSimulationError, GpuSimulationGraphOutputs,
+    GpuSimulationOutput, GpuSimulationParams, GpuSimulationStage, GpuSimulationStageKind,
+    GpuStageDispatch, CONTROL_WORDS, EVENT_CHANNEL_COUNT, GPU_COLLIDER_STRIDE, GPU_EVENT_STRIDE,
+    GPU_FORCE_STRIDE, GPU_PARTICLE_STRIDE, SIMULATION_WORKGROUP_SIZE,
+};
 pub use instances::{id_color, id_color_bytes, instance_storage_bytes, Instance};
 pub use naive::NaiveStage;
+pub use particle::simulation_bridge::{
+    ParticleEmitterRenderRoute, ParticleSimulationBridgeError,
+    ParticleSimulationBridgeGraphOutputs, ParticleSimulationRendererBridge,
+    PARTICLE_BRIDGE_FLAG_EVENT, PARTICLE_BRIDGE_FLAG_INVALID_LIFETIME, PARTICLE_EVENT_FLAG_STRIDE,
+    PARTICLE_RENDER_INPUT_STRIDE,
+};
 pub use particle::{
-    particle_storage_bytes, simulate_cpu, validate_particle_stage_config, Particle,
-    ParticleAuxiliaryGpu, ParticleAuxiliaryGraphOutputs, ParticleComputePipelineKind,
-    ParticleCullView, ParticleParams, ParticlePipelineCache, ParticleReferenceResult,
-    ParticleRenderInput, ParticleRendererGpu, ParticleRendererGpuError,
-    ParticleRendererGraphOutputs, ParticleRendererRoute, ParticleRendererRouteError, ParticleStage,
-    ParticleStageError, PARTICLE_CONTROL_BYTES, PARTICLE_INDEX_COUNT, PARTICLE_PARAMS_BYTES,
-    PARTICLE_STRIDE,
+    ParticleAuxiliaryGpu, ParticleAuxiliaryGraphOutputs, ParticleCullView, ParticleGpuError,
+    ParticleMeshVertex, ParticleRenderInput, ParticleRendererGpu, ParticleRendererGpuError,
+    ParticleRendererGraphOutputs, ParticleRendererRoute, ParticleRendererRouteError,
 };
 pub use quad::{corner_offset, corners, QUAD_HALF_EXTENT, QUAD_VERTICES};
 pub use readback::{count_lit_pixels, pixel_at, ReadBuffer};

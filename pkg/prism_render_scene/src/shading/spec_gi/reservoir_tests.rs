@@ -15,8 +15,8 @@
 //! `isFinite` by `(x - x) == 0.0`, matching the shader exactly.
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::Vec3;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_math::Vec3;
 use prism_render_shading::gi::screen_probe::restir::{GiSample, Reservoir};
 use prism_render_shading::gi::spec_gi::glossy_reservoir as golden;
 use prism_render_shading::gi::spec_gi::glossy_reservoir::GlossyShadingPoint;

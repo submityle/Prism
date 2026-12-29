@@ -39,13 +39,13 @@
 //! strictly positive over the whole hemisphere so no BRDF-supported direction
 //! is ever assigned zero probability.
 //!
-//! All transcendentals route through [`bevy_math::ops`] for cross-platform
+//! All transcendentals route through [`prism_math::ops`] for cross-platform
 //! determinism; all inputs are clamped and all table indices are bounds-safe.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// `core::f32::consts::PI` rounded to f32, byte-identical to the GPU twin.
 const MB_PI: f32 = core::f32::consts::PI;

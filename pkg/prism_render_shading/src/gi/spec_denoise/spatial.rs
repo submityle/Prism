@@ -25,12 +25,12 @@
 //!   matching the WESL/GPU twin bit-for-bit.
 //! * `roughness ∈ [0, 1]` perceptual; GGX `alpha = roughness²` via
 //!   [`crate::gi::spec_gi::ggx_lobe::roughness_to_alpha`].
-//! * Transcendentals go through [`bevy_math::ops`]; `sqrt` is inherent `f32`.
+//! * Transcendentals go through [`prism_math::ops`]; `sqrt` is inherent `f32`.
 //! * Every helper is pure (no RNG / IO / GPU / globals / `unsafe`), defends
 //!   against degeneracy (empty neighbourhoods, zero normals, non-finite input),
 //!   and never emits `NaN`; weights are clamped to `[0, 1]` and radii `≥ 0`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use crate::gi::spec_gi::ggx_lobe::roughness_to_alpha;
 

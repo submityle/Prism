@@ -6,6 +6,9 @@
 //! implementation cannot also hide in its own reference.
 
 use super::*;
+// The module under test dispatches film evaluation through `FilmSpectrum`, so
+// these two entry points are no longer imported by it directly.
+use prism_render_material::{film_reflectance, film_transmittance};
 
 const CHANNEL_WAVELENGTHS_NM: [f64; 3] = [650.0, 550.0, 450.0];
 

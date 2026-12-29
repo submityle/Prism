@@ -13,7 +13,7 @@
 //! # Bit-exact parity
 //!
 //! The geometric weight is radial coverage x off-plane falloff x normal
-//! agreement; the transcendentals go through [`bevy_math::ops`] (`exp` and
+//! agreement; the transcendentals go through [`prism_math::ops`] (`exp` and
 //! `powf`), the exact `libm` routines the golden uses, so the mirror and the
 //! golden agree bit-for-bit. The per-centre reduction sums the centre (unit
 //! weight) and then each kept neighbour in buffer order — the identical order
@@ -23,7 +23,7 @@
 //! Provenance: standard bilateral surfel reuse driven by a geometric weight; no
 //! Unreal Engine source or derived code.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use crate::gi::surface_cache::gpu::abi::{
     GpuSpatialCenter, GpuSpatialFilterParams, GpuSpatialNeighbor, GpuSpatialResult,

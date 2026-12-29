@@ -27,7 +27,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; none are needed here, so
+//! * Transcendental functions via [`prism_math::ops`]; none are needed here, so
 //!   the module stays in plain arithmetic.
 //! * Weights are non-negative and sum to one (within rounding) whenever at
 //!   least one layer has positive control weight.

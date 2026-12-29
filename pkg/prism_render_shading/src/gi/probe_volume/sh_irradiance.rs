@@ -35,7 +35,7 @@
 //! * Every item is a deterministic pure function: no RNG, no I/O, no GPU, no
 //!   `unsafe`, and no allocation.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// `0.5 * sqrt(1/pi)` — the L0 SH basis constant (mirrors `environment::K0`).
 const K0: f32 = 0.282_094_8;
@@ -345,7 +345,7 @@ impl ShL2Irradiance {
 /// solid-angle weights (`4*pi/n`), reproducing the analytic SH projection.
 #[cfg(test)]
 fn fibonacci_dir(i: usize, n: usize) -> Vec3 {
-    use bevy_math::ops;
+    use prism_math::ops;
     let n_f = n as f32;
     // z uniformly in (-1, 1), azimuth by the golden angle.
     let z = 1.0 - (2.0 * i as f32 + 1.0) / n_f;

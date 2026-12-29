@@ -28,7 +28,7 @@ pub use sphere::{
     disk_overlap_fraction, sphere_ambient_occlusion, sphere_soft_shadow, DiskLight, Sphere,
 };
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// High-level soft-shadow query for a character made of capsule proxies.
 ///

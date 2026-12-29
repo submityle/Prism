@@ -36,7 +36,7 @@
 //!   it is used as a divisor so no path divides by zero or yields `NaN`.
 //! * **Transcendental math.** This file needs none; where a square root is
 //!   required the inherent `f32::sqrt` method is used (Quilez's box form), and
-//!   all `Vec3` component algebra routes through `bevy_math`.  No `f32::tan`
+//!   all `Vec3` component algebra routes through `prism_math`.  No `f32::tan`
 //!   /`f32::powf`-style free functions appear anywhere.
 //! * **No qualified `Vec`/`alloc`.** This module stores nothing in a heap
 //!   collection, so it imports none.
@@ -47,7 +47,7 @@
 //! * Inigo Quilez, "smooth minimum" (2013),
 //!   <https://iquilezles.org/articles/smin/>.
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Exact signed distance from `point` to a sphere of `radius` centred at the
 /// local origin.

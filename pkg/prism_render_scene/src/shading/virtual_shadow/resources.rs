@@ -38,8 +38,8 @@ use prism_render_shading::ReceiverProjection;
 use super::super::runtime::PrismShadingSettings;
 use super::super::ssr::ViewSsrTextures;
 use super::abi::{GpuVsmReceiver, GpuVsmReceiverGenParams};
-use super::extract::VsmPrimaryLight;
 use super::settings::PrismVirtualShadowSettings;
+use super::VsmPrimaryLight;
 
 /// Per-view resources bound by the receiver-generation dispatch: the per-frame
 /// uniform and the persistent per-pixel receiver storage buffer.
@@ -182,9 +182,13 @@ pub(crate) fn prepare_vsm_receiver_resources(
         let inverse_view_proj = clip_from_world.inverse().to_cols_array();
         let camera_world = view.world_from_view.translation();
 
+        let math_light_direction =
+            prism_math::Vec3::new(light_direction.x, light_direction.y, light_direction.z);
+        let math_camera_world =
+            prism_math::Vec3::new(camera_world.x, camera_world.y, camera_world.z);
         let projection = ReceiverProjection::from_light_direction(
-            light_direction,
-            camera_world,
+            math_light_direction,
+            math_camera_world,
             vsm_settings.pcf_radius as f32,
         );
         let params = GpuVsmReceiverGenParams::new(inverse_view_proj, &projection, [size.x, size.y]);

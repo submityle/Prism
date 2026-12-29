@@ -20,15 +20,15 @@
 //! * Inputs are clamped to `[0, 1]` before indexing, so the cube is sampled
 //!   within its domain and sub-/super-range colours clamp to the boundary
 //!   lattice (standard LUT clamp-to-edge behaviour).
-//! * `floor` is taken via [`bevy_math::ops::floor`]; colours are
-//!   [`bevy_math::Vec3`]. All maths is deterministic `f32`.
+//! * `floor` is taken via [`prism_math::ops::floor`]; colours are
+//!   [`prism_math::Vec3`]. All maths is deterministic `f32`.
 //! * Degenerate sizes (`< 2`) are rejected at construction; sampling an empty or
 //!   malformed table falls back to the clamped input, never `NaN`.
 
 use alloc::vec::Vec;
 
-use bevy_math::ops;
-use bevy_math::Vec3;
+use prism_math::ops;
+use prism_math::Vec3;
 
 /// Minimum lattice edge length. A LUT needs at least the two endpoints `0` and
 /// `1` per axis to interpolate between.

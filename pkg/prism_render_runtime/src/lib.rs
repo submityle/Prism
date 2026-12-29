@@ -34,6 +34,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use prism_render_driver::{
     Adapter, AdapterInfo, DeviceDescriptor, DeviceLostReason, Extent3d, Instance, PowerPreference,
@@ -48,10 +49,12 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 mod frame_pacing;
 mod replay;
 mod submission;
+mod telemetry;
 
 pub use frame_pacing::{FramePacer, DEFAULT_FRAMES_IN_FLIGHT};
 pub use replay::{ReplayError, ReplayFailure, ReplayHandle};
 pub use submission::FrameSubmission;
+pub use telemetry::ExecutionTelemetry;
 // The waitable-submission contract is part of the RHI, so every backend can
 // satisfy it without depending on this crate. Re-exported for convenience.
 pub use prism_render_driver::{CompletionToken, FrameSync};
@@ -285,6 +288,7 @@ pub struct RenderRuntime<I: Instance + 'static> {
     /// `Outdated` surface can be reconfigured without the caller re-supplying it.
     surface_config: Option<SurfaceConfig>,
     replay: replay::ReplayRegistry<I>,
+    telemetry: Mutex<ExecutionTelemetry>,
     device_generation: u64,
     pending_device_loss: Mutex<Option<DeviceLostReason>>,
 }
@@ -360,6 +364,7 @@ impl<I: Instance + 'static> RenderRuntime<I> {
             surface_factory: None,
             surface_config: None,
             replay: replay::ReplayRegistry::new(),
+            telemetry: Mutex::new(ExecutionTelemetry::default()),
             device_generation: 0,
             pending_device_loss: Mutex::new(None),
         })
@@ -456,6 +461,17 @@ impl<I: Instance + 'static> RenderRuntime<I> {
     #[must_use]
     pub fn extent(&self) -> Extent3d {
         self.extent
+    }
+
+    /// Returns the cumulative graph-submission telemetry collected by this
+    /// runtime. GPU timestamp and residency fields remain `None` until the RHI
+    /// exposes those measurements.
+    #[must_use]
+    pub fn telemetry(&self) -> ExecutionTelemetry {
+        *self
+            .telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A fresh frame graph sized to this runtime's extent.
@@ -868,14 +884,21 @@ impl<I: Instance + 'static> RenderRuntime<I> {
         pacer.discard_while(|token| {
             token.value <= self.completed_value.load(AtomicOrdering::Acquire)
         });
-        if let Some(oldest) = pacer.begin_frame() {
+        let queue_wait_time = if let Some(oldest) = pacer.begin_frame() {
+            let wait_started = Instant::now();
             if !self.queue.wait_for(oldest.token.as_ref()) {
                 pacer.restore_oldest(oldest);
                 return Err(SubmissionError::CompletionUnconfirmed);
             }
-        }
+            Some(wait_started.elapsed())
+        } else {
+            None
+        };
+
+        let recorded_started = Instant::now();
         let recorded = prepared.record(&*self.device);
-        let (commands, _plan, allocations) = recorded.into_parts();
+        let record_time = recorded_started.elapsed();
+        let (commands, plan, allocations) = recorded.into_parts();
 
         self.submitted_value.store(value, AtomicOrdering::Release);
         self.submission_barrier
@@ -887,7 +910,12 @@ impl<I: Instance + 'static> RenderRuntime<I> {
             allocations,
             imports.to_vec(),
         );
+        let submit_started = Instant::now();
         let token = self.queue.submit_tracked(core::slice::from_ref(&commands));
+        let submit_time = submit_started.elapsed();
+        // Submission, not recording or callback registration, authorizes later
+        // same-queue writes to graph-pinned external resources.
+        frame.allocations().mark_submitted();
         pacer.record(PacedCompletion { token, value });
         drop(pacer);
         let completed = Arc::clone(&self.completed_value);
@@ -897,7 +925,48 @@ impl<I: Instance + 'static> RenderRuntime<I> {
             drop(completion_owner);
             completed.fetch_max(value, AtomicOrdering::Release);
         }));
+        self.record_execution_telemetry(
+            &plan,
+            commands.passes.len() as u64,
+            record_time,
+            submit_time,
+            queue_wait_time,
+        );
         Ok(frame)
+    }
+
+    fn record_execution_telemetry(
+        &self,
+        plan: &prism_render_graph::ExecutionPlan,
+        recorded_passes: u64,
+        record_time: std::time::Duration,
+        submit_time: std::time::Duration,
+        queue_wait_time: Option<std::time::Duration>,
+    ) {
+        let gpu_backend = !matches!(
+            self.adapter_info().backend,
+            prism_render_driver::Backend::Noop
+        ) && !matches!(
+            self.adapter_info().device_type,
+            prism_render_driver::DeviceType::Cpu
+        );
+        let logical_queue_waits = plan
+            .queue_batches
+            .iter()
+            .map(|batch| batch.waits_for.len() as u64)
+            .sum();
+        self.telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_submission(
+                gpu_backend,
+                recorded_passes,
+                logical_queue_waits,
+                plan.alias.heap_size,
+                record_time,
+                submit_time,
+                queue_wait_time,
+            );
     }
 
     /// Blocks until every outstanding frame has completed, leaving the pacer

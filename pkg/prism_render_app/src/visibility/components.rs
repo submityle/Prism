@@ -66,6 +66,8 @@ pub struct PrismCamera {
     pub flags: ViewFlags,
     /// Bump to invalidate temporal history (for example after a projection reset).
     pub history_epoch: u64,
+    /// Number of temporal history frames requested by the native camera.
+    pub history_frames: u32,
 }
 impl Component for PrismCamera {}
 impl Default for PrismCamera {
@@ -77,6 +79,7 @@ impl Default for PrismCamera {
             layer_mask: u32::MAX,
             flags: ViewFlags::default(),
             history_epoch: 0,
+            history_frames: 0,
         }
     }
 }

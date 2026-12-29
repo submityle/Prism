@@ -24,7 +24,7 @@
 //! Everything is per-channel `[f32; 3]` so coloured extinction (e.g. a warm
 //! dusty haze that eats blue faster than red) integrates correctly.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// A participating-medium sample inside one froxel.
 #[derive(Clone, Copy, Debug, PartialEq)]

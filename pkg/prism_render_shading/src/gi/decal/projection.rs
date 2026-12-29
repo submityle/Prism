@@ -25,7 +25,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; `sqrt` uses the inherent
+//! * Transcendental functions via [`prism_math::ops`]; `sqrt` uses the inherent
 //!   method.  No `f32::exp()`-style free functions.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit alignment).
 //! * The projection axis is the decal's local `+Z` mapped to world space; depth
@@ -36,7 +36,7 @@
 //! * Defensive clamping everywhere: non-finite inputs, singular matrices, and
 //!   degenerate fade ranges all fall back gracefully so no `NaN`/`inf` escapes.
 
-use bevy_math::{Mat4, Vec2, Vec3};
+use prism_math::{Mat4, Vec2, Vec3};
 
 /// Smallest absolute matrix determinant treated as invertible.
 ///
@@ -271,7 +271,7 @@ fn matrix_is_finite(m: &Mat4) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec4;
+    use prism_math::Vec4;
 
     /// Returns `true` when `a` and `b` agree to within `eps`.
     fn approx(a: f32, b: f32, eps: f32) -> bool {

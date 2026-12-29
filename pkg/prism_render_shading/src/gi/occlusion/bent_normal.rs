@@ -42,8 +42,8 @@
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
 //!   no allocation, and no global state.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::{FRAC_PI_2, PI};
+use prism_math::{ops, Vec3};
 
 /// A cone of unoccluded directions fitted to a shading point's hemisphere.
 ///

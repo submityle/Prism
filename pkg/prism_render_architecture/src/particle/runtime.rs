@@ -28,6 +28,10 @@ pub struct ParticleRecord {
     pub lifetime: f32,
     /// Stable identifier used by deterministic random streams.
     pub particle_id: u32,
+    /// Immutable, emitter-local birth order, assigned once on successful spawn.
+    /// Starts at 1, never wraps, and is independent of particle IDs and slots.
+    /// A recycled slot receives a new sequence; zero denotes an unused record.
+    pub birth_sequence: u64,
     /// Authoring size carried into render extraction.
     pub size: f32,
 }
@@ -119,7 +123,7 @@ pub struct EmitterStepStats {
     pub requested_spawns: u32,
     /// Spawns accepted by the pool.
     pub spawned: u32,
-    /// Spawns discarded by the capacity policy.
+    /// Spawns discarded by capacity policy or birth-sequence exhaustion.
     pub discarded: u32,
     /// Particles killed by lifetime expiration.
     pub expired: u32,
@@ -141,6 +145,9 @@ pub struct EmitterRuntime {
     time: f32,
     frame: u32,
     next_particle_id: u32,
+    // Number of successful births. Starting at zero reserves a distinct unused
+    // record value and permits every sequence through u64::MAX exactly once.
+    birth_counter: u64,
     last_stats: EmitterStepStats,
 }
 
@@ -166,6 +173,7 @@ impl EmitterRuntime {
             time: 0.0,
             frame: 0,
             next_particle_id: 0,
+            birth_counter: 0,
             last_stats: EmitterStepStats::default(),
         })
     }
@@ -268,10 +276,20 @@ impl EmitterRuntime {
             &self.config.bursts,
             self.time,
         );
+        // Reject exhausted births before allocation: in particular, do not let
+        // RecycleOldest evict a live particle for a birth we cannot identify.
+        // One-based birth sequences also limit total successful allocations to
+        // u64::MAX, so the pool's independent zero-based age counter never wraps.
+        let allocatable = u64::from(requested).min(u64::MAX - self.birth_counter) as u32;
         let slots = self
             .emitter
-            .allocate(&mut self.pool, requested, self.config.capacity_policy);
+            .allocate(&mut self.pool, allocatable, self.config.capacity_policy);
         for &slot in &slots {
+            self.birth_counter = self
+                .birth_counter
+                .checked_add(1)
+                .expect("spawn allocation respects the birth-sequence budget");
+            let birth_sequence = self.birth_counter;
             if self.live_slot_indices[slot as usize] == u32::MAX {
                 self.live_slot_indices[slot as usize] = self.live_slots.len() as u32;
                 self.live_slots.push(slot);
@@ -301,6 +319,7 @@ impl EmitterRuntime {
                 age: 0.0,
                 lifetime: self.config.lifetime,
                 particle_id,
+                birth_sequence,
                 size: self.config.size,
             };
         }
@@ -474,6 +493,142 @@ mod tests {
         assert_eq!(stats.requested_spawns, 10);
         assert_eq!(stats.spawned, 2);
         assert_eq!(stats.discarded, 8);
+        assert_eq!(runtime.birth_counter, 2);
+        assert_eq!(runtime.step(0.1).discarded, 10);
+        assert_eq!(runtime.birth_counter, 2, "capacity drops are not births");
+    }
+
+    #[test]
+    fn birth_sequence_carries_low_word_independently_of_particle_id() {
+        let mut runtime = emitter(3.0, 10.0, 4);
+        runtime.birth_counter = u64::from(u32::MAX) - 1;
+        runtime.next_particle_id = u32::MAX;
+
+        let stats = runtime.step(1.0);
+        assert_eq!(stats.spawned, 3);
+        assert_eq!(stats.discarded, 0);
+        let records: Vec<_> = runtime.live_particles().map(|(_, record)| record).collect();
+        assert_eq!(records[0].birth_sequence, u64::from(u32::MAX));
+        assert_eq!(records[1].birth_sequence, 1_u64 << 32);
+        assert_eq!(records[2].birth_sequence, (1_u64 << 32) + 1);
+        assert_eq!(records[0].particle_id, u32::MAX);
+        assert_eq!(records[1].particle_id, 0);
+        assert_eq!(records[2].particle_id, 1);
+
+        runtime.config.rate_per_second = 0.0;
+        runtime.step(1.0);
+        for (slot, original) in records.iter().enumerate() {
+            assert_eq!(
+                runtime.particle(slot as u32).unwrap().birth_sequence,
+                original.birth_sequence,
+                "simulation must not change an existing particle's birth"
+            );
+        }
+    }
+
+    #[test]
+    fn birth_sequence_is_fresh_on_expired_and_recycled_slots() {
+        for policy in [CapacityPolicy::DiscardNewest, CapacityPolicy::RecycleOldest] {
+            let lifetime = match policy {
+                CapacityPolicy::DiscardNewest => 0.5,
+                CapacityPolicy::RecycleOldest => 10.0,
+            };
+            let mut runtime = emitter(1.0, lifetime, 1);
+            runtime.config.capacity_policy = policy;
+            assert_eq!(runtime.step(1.0).spawned, 1);
+            let first = runtime.particle(0).unwrap();
+            assert_eq!(first.birth_sequence, 1);
+
+            let stats = runtime.step(1.0);
+            assert_eq!(stats.spawned, 1);
+            assert_eq!(stats.discarded, 0);
+            assert_eq!(stats.alive, 1);
+            assert_eq!(
+                stats.expired,
+                u32::from(policy == CapacityPolicy::DiscardNewest)
+            );
+            let replacement = runtime.particle(0).unwrap();
+            assert_eq!(replacement.birth_sequence, 2);
+            assert_ne!(replacement.particle_id, first.particle_id);
+            assert_eq!(replacement.age, 0.0);
+            assert_eq!(runtime.live_particles().count(), 1);
+        }
+    }
+
+    #[test]
+    fn birth_sequence_exhaustion_discards_before_pool_allocation() {
+        let mut runtime = emitter(3.0, 10.0, 2);
+        runtime.config.capacity_policy = CapacityPolicy::RecycleOldest;
+        runtime.birth_counter = u64::MAX - 1;
+
+        let stats = runtime.step(1.0);
+        assert_eq!(stats.requested_spawns, 3);
+        assert_eq!(stats.spawned, 1);
+        assert_eq!(stats.discarded, 2);
+        assert_eq!(stats.alive, 1);
+        assert_eq!(runtime.particle(0).unwrap().birth_sequence, u64::MAX);
+        assert!(
+            runtime.particle(1).is_none(),
+            "rejected births must not occupy slots"
+        );
+        assert_eq!(runtime.birth_counter, u64::MAX);
+        assert_eq!(runtime.next_particle_id, 1);
+
+        for _ in 0..2 {
+            let stats = runtime.step(1.0);
+            assert_eq!(stats.requested_spawns, 3);
+            assert_eq!(stats.spawned, 0);
+            assert_eq!(stats.discarded, 3);
+            assert_eq!(stats.alive, 1);
+            assert_eq!(runtime.last_stats(), stats);
+            assert_eq!(runtime.particle(0).unwrap().birth_sequence, u64::MAX);
+            assert_eq!(runtime.birth_counter, u64::MAX);
+            assert_eq!(runtime.next_particle_id, 1);
+            assert_eq!(runtime.live_particles().count(), 1);
+        }
+
+        let stats = runtime.step(10.0);
+        assert_eq!(stats.expired, 1);
+        assert_eq!(stats.spawned, 0);
+        assert_eq!(stats.discarded, stats.requested_spawns);
+        assert!(runtime.pool().is_empty());
+        assert_eq!(runtime.pool().dead_count(), 2);
+        assert_eq!(runtime.live_particles().count(), 0);
+    }
+
+    #[test]
+    fn exhausted_births_do_not_recycle_survivors_or_consume_ids() {
+        let mut runtime = emitter(2.0, 10.0, 2);
+        runtime.config.capacity_policy = CapacityPolicy::RecycleOldest;
+        assert_eq!(runtime.step(1.0).spawned, 2);
+        runtime.birth_counter = u64::MAX - 1;
+
+        let stats = runtime.step(1.0);
+        assert_eq!(stats.spawned, 1);
+        assert_eq!(stats.discarded, 1);
+        assert_eq!(stats.alive, 2);
+        assert_eq!(runtime.particle(0).unwrap().birth_sequence, u64::MAX);
+        assert_eq!(runtime.particle(1).unwrap().birth_sequence, 2);
+        let identities: Vec<_> = runtime
+            .live_particles()
+            .map(|(slot, record)| (slot, record.particle_id, record.birth_sequence))
+            .collect();
+        let next_particle_id = runtime.next_particle_id;
+
+        let stats = runtime.step(1.0);
+        assert_eq!(stats.spawned, 0);
+        assert_eq!(stats.discarded, 2);
+        assert_eq!(stats.alive, 2);
+        assert_eq!(runtime.next_particle_id, next_particle_id);
+        assert_eq!(
+            runtime
+                .live_particles()
+                .map(|(slot, record)| (slot, record.particle_id, record.birth_sequence))
+                .collect::<Vec<_>>(),
+            identities,
+            "rejected births must not evict or reidentify live particles"
+        );
+        assert_eq!(runtime.pool().dead_count(), 0);
     }
 
     #[test]

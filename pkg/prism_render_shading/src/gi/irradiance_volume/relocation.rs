@@ -30,9 +30,9 @@
 //!   uniform fallback when every probe is rejected, so the blend is always a
 //!   valid partition of unity.
 //! * Every function is deterministic: no RNG, no I/O, no GPU, no `unsafe`, no
-//!   heap allocation; transcendental use goes through [`bevy_math::ops`].
+//!   heap allocation; transcendental use goes through [`prism_math::ops`].
 
-use bevy_math::{IVec3, Vec3};
+use prism_math::{IVec3, Vec3};
 
 use crate::gi::world_space::visibility::chebyshev_weight;
 

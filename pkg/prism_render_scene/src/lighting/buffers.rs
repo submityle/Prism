@@ -1,9 +1,9 @@
-//! GPU storage buffers backing the extracted light tables.
+//! GPU storage buffers backing renderer-supplied light tables.
 //!
 //! The resolve compute pass binds three parallel storage buffers: a directional
 //! light array, a punctual (point/spot) light array, and a single-element
 //! environment record carrying the ambient/probe state and light counts.  All
-//! three are packed from [`ExtractedLights`] every frame; empty arrays are
+//! three are packed from the private [`SceneLightInputs`] table; empty arrays are
 //! padded with one neutral element so the bind group always has a valid,
 //! non-null binding even in an unlit scene.
 
@@ -15,10 +15,10 @@ use bevy_render::{
 
 use super::{
     abi::{GpuDirectionalLight, GpuLightEnvironment, GpuPunctualLight},
-    extract::ExtractedLights,
+    SceneLightInputs,
 };
 
-/// The three storage buffers mirroring the extracted lights onto the GPU.
+/// The three storage buffers mirroring supplied light records onto the GPU.
 #[derive(Resource)]
 pub struct LightGpuBuffers {
     directionals: RawBufferVec<GpuDirectionalLight>,
@@ -51,11 +51,11 @@ impl FromWorld for LightGpuBuffers {
 }
 
 impl LightGpuBuffers {
-    /// Repacks the extracted lights into the parallel storage arrays.
+    /// Repacks supplied lights into the parallel storage arrays.
     ///
     /// The environment always holds exactly one record, so its light counts
     /// stay authoritative even when both light arrays are empty.
-    pub fn rebuild(&mut self, lights: &ExtractedLights) {
+    pub fn rebuild(&mut self, lights: &SceneLightInputs) {
         self.directional_dirty = replace_changed_values(
             &mut self.directionals,
             &lights.directionals,
@@ -186,7 +186,7 @@ mod tests {
     fn rebuild_packs_both_arrays_and_single_environment() {
         let mut world = World::new();
         let mut buffers = LightGpuBuffers::from_world(&mut world);
-        let mut lights = ExtractedLights::default();
+        let mut lights = SceneLightInputs::default();
         lights.directionals.push(GpuDirectionalLight::default());
         lights.punctuals.push(GpuPunctualLight::default());
         lights.punctuals.push(GpuPunctualLight::default());
@@ -207,12 +207,12 @@ mod tests {
         let mut world = World::new();
         let mut buffers = LightGpuBuffers::from_world(&mut world);
         let before = buffers.version();
-        buffers.rebuild(&ExtractedLights::default());
+        buffers.rebuild(&SceneLightInputs::default());
         assert_ne!(buffers.version(), before);
         // The environment is always present even in an unlit scene.
         assert_eq!(buffers.environment.values().len(), 1);
         let after_change = buffers.version();
-        buffers.rebuild(&ExtractedLights::default());
+        buffers.rebuild(&SceneLightInputs::default());
         assert_eq!(buffers.version(), after_change);
     }
 
@@ -220,7 +220,7 @@ mod tests {
     fn identical_rebuild_has_no_dirty_ranges_and_sparse_edits_are_coalesced() {
         let mut world = World::new();
         let mut buffers = LightGpuBuffers::from_world(&mut world);
-        let mut lights = ExtractedLights::default();
+        let mut lights = SceneLightInputs::default();
         lights.punctuals = (0..5)
             .map(|i| GpuPunctualLight {
                 position: [i as f32; 3],

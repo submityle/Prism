@@ -20,7 +20,7 @@
 //!   transmittance are spectral linear-RGB with transmittance in `(0, 1]`.
 //! * All helpers are deterministic CPU golden pure functions (no RNG/IO/GPU/unsafe),
 //!   fully defensive (clamped, finite, never `NaN`), with transcendentals via
-//!   [`bevy_math::ops`].
+//!   [`prism_math::ops`].
 
 pub mod medium;
 pub mod phase;

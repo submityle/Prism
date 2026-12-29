@@ -18,7 +18,7 @@ mod integral;
 mod reconstruct;
 mod temporal;
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::vecmath::{dot, mul_scalar, normalize_or, sub};
 use integral::{combine_horizon, distance_weight, slice_visibility};

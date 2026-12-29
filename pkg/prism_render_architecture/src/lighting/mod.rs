@@ -4,6 +4,7 @@ pub mod cache;
 pub mod contract;
 pub mod culling;
 pub mod debug;
+pub mod incremental_table;
 pub mod metrics;
 pub mod ocio;
 pub mod radiance_cascades;
@@ -26,6 +27,11 @@ pub mod trace;
 pub mod r#virtual;
 
 pub use debug::{ChannelSemantics, DebugMeta, DebugView, Scale};
+pub use incremental_table::{
+    CompletionProof, DirtyRange, GpuSubmissionDomain, GpuTableHandle, GpuTablePayload,
+    IncrementalGpuTable, SlotRetirement, SubmissionProof, UploadPlan, UploadPolicy,
+    UploadPolicyError, UploadStats,
+};
 pub use scene::{
     GenerationSafeLightHandle, LightChange, LightClass, LightClassification, LightEmission,
     LightFieldEpochs, LightFieldMask, LightFlags, LightGeometry, LightMobility, LightPatch,

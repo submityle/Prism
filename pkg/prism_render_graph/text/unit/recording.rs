@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use prism_render_driver::{
     Backend, BindGroupDescriptor, BindGroupId, BindGroupLayoutDescriptor, BindGroupLayoutId,
@@ -39,6 +40,7 @@ struct TrackingDevice {
     destroyed: RefCell<Vec<Allocation>>,
     views: RefCell<Vec<(TextureViewId, TextureId)>>,
     texture_extents: RefCell<Vec<Extent3d>>,
+    panic_on_creation: Cell<Option<usize>>,
 }
 
 impl TrackingDevice {
@@ -55,6 +57,7 @@ impl TrackingDevice {
             destroyed: RefCell::new(Vec::new()),
             views: RefCell::new(Vec::new()),
             texture_extents: RefCell::new(Vec::new()),
+            panic_on_creation: Cell::new(None),
         }
     }
 
@@ -67,6 +70,15 @@ impl TrackingDevice {
     fn created(&self, allocation: Allocation) {
         self.live.borrow_mut().push(allocation);
         self.created.borrow_mut().push(allocation);
+    }
+
+    fn before_creation(&self) {
+        let attempt = self.created.borrow().len() + 1;
+        assert_ne!(
+            self.panic_on_creation.get(),
+            Some(attempt),
+            "injected resource creation panic at attempt {attempt}"
+        );
     }
 
     fn destroy(&self, allocation: Allocation) {
@@ -106,6 +118,7 @@ impl RenderDevice for TrackingDevice {
     }
 
     fn create_texture(&self, descriptor: &TextureDescriptor) -> TextureId {
+        self.before_creation();
         let id = TextureId::from_parts(self.mint(), 0);
         self.texture_extents.borrow_mut().push(descriptor.size);
         self.created(Allocation::Texture(id));
@@ -113,6 +126,7 @@ impl RenderDevice for TrackingDevice {
     }
 
     fn create_texture_view(&self, texture: TextureId, _: &TextureViewDescriptor) -> TextureViewId {
+        self.before_creation();
         let view = TextureViewId::from_parts(self.mint(), 0);
         assert!(self.live.borrow().contains(&Allocation::Texture(texture)));
         self.views.borrow_mut().push((view, texture));
@@ -121,6 +135,7 @@ impl RenderDevice for TrackingDevice {
     }
 
     fn create_buffer(&self, _: &BufferDescriptor) -> BufferId {
+        self.before_creation();
         let id = BufferId::from_parts(self.mint(), 0);
         self.created(Allocation::Buffer(id));
         id
@@ -281,6 +296,94 @@ fn prepare_is_pure_and_record_keeps_the_exact_plan_without_submitting() {
     assert!(device.destroyed.borrow().is_empty());
     // No RenderQueue is supplied to record; not even a submit capability exists.
     recorded.release(&device);
+    device.assert_fully_released();
+}
+
+fn assert_injected_panic(result: std::thread::Result<crate::RecordedGraph>, expected: &str) {
+    let payload = result.expect_err("recording must propagate the injected panic");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(|message| message.as_str())
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .expect("injected panic must have a string payload");
+    assert!(message.contains(expected), "unexpected panic: {message}");
+}
+
+#[test]
+fn creation_panics_release_partial_textures_and_all_preceding_allocations() {
+    // The real frame realizes texture/view, texture/view, then three buffers.
+    // Fail each trait call before returning an ID: attempts 2/4 leave a live
+    // texture without its default view, and later attempts have registered
+    // views and (for 6/7) buffers that must also be released.
+    for fail_at in 1..=7 {
+        let device = TrackingDevice::new();
+        device.panic_on_creation.set(Some(fail_at));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            frame(calls.clone()).record(&device).unwrap()
+        }));
+        assert_injected_panic(result, "injected resource creation panic");
+        assert_eq!(device.created.borrow().len(), fail_at - 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Rejects double destruction, destruction of imports, leaked IDs, and
+        // texture destruction before any of its live default views.
+        device.assert_fully_released();
+    }
+}
+
+#[test]
+fn recording_callback_panics_release_all_unsubmitted_allocations() {
+    // Exercise the explicit sequential path and the default strategy, which
+    // joins/rethrows worker panics when built with the parallel feature.
+    for sequential in [true, false] {
+        let device = TrackingDevice::new();
+        let mut graph = frame(Arc::new(AtomicUsize::new(0)));
+        let panic_calls = Arc::new(AtomicUsize::new(0));
+        let entered = panic_calls.clone();
+        graph.add_compute_pass("recording panic", PassFlags::SIDE_EFFECT, move |_| {
+            move |ctx| {
+                entered.fetch_add(1, Ordering::SeqCst);
+                ctx.dispatch(1, 1, 1);
+                panic!("injected graph recording panic");
+            }
+        });
+        let prepared = graph.prepare().unwrap();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if sequential {
+                prepared.record_sequential(&device)
+            } else {
+                prepared.record(&device)
+            }
+        }));
+        assert_injected_panic(result, "injected graph recording panic");
+        assert_eq!(panic_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(device.created.borrow().len(), 7);
+        device.assert_fully_released();
+    }
+}
+
+#[test]
+fn culled_capture_drop_panic_keeps_recording_allocations_guarded() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("injected culled capture drop panic");
+        }
+    }
+
+    let device = TrackingDevice::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut graph = frame(calls.clone());
+    let captured = PanicOnDrop;
+    graph.add_compute_pass("culled capture", PassFlags::EMPTY, move |_| {
+        move |_| drop(captured)
+    });
+    let prepared = graph.prepare().unwrap();
+    assert!(!prepared.plan().alive.last().copied().unwrap());
+    let result = catch_unwind(AssertUnwindSafe(|| prepared.record(&device)));
+    assert_injected_panic(result, "injected culled capture drop panic");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(device.created.borrow().len(), 7);
     device.assert_fully_released();
 }
 

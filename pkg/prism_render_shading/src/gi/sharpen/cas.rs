@@ -43,7 +43,7 @@
 //! * The sharpen weight is `w = CAS_WEIGHT_MAX · sharpness · amp` per channel,
 //!   bounded so the kernel denominator `1 - 4w` stays strictly positive.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Row-major index of the center tap within a [`Neighborhood3x3`] array.
 pub const CENTER: usize = 4;

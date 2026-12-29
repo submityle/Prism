@@ -41,11 +41,11 @@
 //! * AO is a *visibility* term in `[0, 1]` (`1` fully unoccluded).  The bent
 //!   normal is unit length; degenerate inputs fall back to the geometric normal
 //!   (then the view direction, then `+Y`).
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent
 //!   method.  No RNG, no I/O, no GPU, no allocation; never emits `NaN`.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::FRAC_PI_2;
+use prism_math::{ops, Vec3};
 
 /// Smallest squared length treated as a usable direction / projection.
 const MIN_LEN_SQ: f32 = 1.0e-12;
@@ -242,7 +242,7 @@ pub fn integrate(view: Vec3, normal: Vec3, slices: &[Slice]) -> VisibilityIntegr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
 
     fn approx(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() <= eps

@@ -12,16 +12,150 @@ use prism_render_architecture::particle::{
 use prism_render_driver::Instance as _;
 use prism_render_driver_wgpu::{require_hardware_gpu, HardwareDeviceError, WgpuInstance};
 
+fn null_device_with_limits(limits: rhi::Limits) -> prism_render_driver_null::NullDevice {
+    prism_render_driver_null::NullDevice::new_with_capabilities(rhi::DeviceCapabilities {
+        backend: rhi::Backend::Noop,
+        features: rhi::Features::NONE,
+        limits,
+    })
+}
+
+#[test]
+fn simulation_preflight_rejects_invalid_abi_before_allocating() {
+    for (capacity, event_capacity, expected) in [
+        (0, 1, GpuSimulationError::ZeroCapacity),
+        (1, 0, GpuSimulationError::ZeroCapacity),
+        (u32::MAX / 3 + 1, 1, GpuSimulationError::CapacityOverflow),
+        (
+            1,
+            u32::MAX / EVENT_CHANNEL_COUNT + 1,
+            GpuSimulationError::CapacityOverflow,
+        ),
+    ] {
+        let device = null_device_with_limits(rhi::Limits::desktop());
+        let baseline = device.live_resource_count();
+        assert_eq!(
+            GpuSimulationStage::new(&device, capacity, event_capacity).err(),
+            Some(expected)
+        );
+        assert_eq!(device.live_resource_count(), baseline);
+    }
+}
+
+#[test]
+fn simulation_preflight_covers_binding_buffer_and_dispatch_limits() {
+    let limits = rhi::Limits::desktop();
+    let mut cases = Vec::new();
+    macro_rules! case {
+        ($field:ident, $value:expr, $capacity:expr, $events:expr, $resource:literal) => {{
+            let mut limited = limits;
+            limited.$field = $value;
+            cases.push((limited, $capacity, $events, $resource));
+        }};
+    }
+    case!(max_bind_groups, 0, 1, 1, "bind_groups");
+    case!(max_bindings_per_bind_group, 10, 1, 1, "bindings_per_group");
+    case!(
+        max_storage_buffers_per_shader_stage,
+        9,
+        1,
+        1,
+        "storage_buffers_per_stage"
+    );
+    case!(max_uniform_buffer_binding_size, 79, 1, 1, "uniform_binding");
+    case!(max_buffer_size, 79, 1, 1, "params");
+    case!(
+        max_compute_invocations_per_workgroup,
+        63,
+        1,
+        1,
+        "workgroup_invocations"
+    );
+    case!(
+        max_compute_workgroups_per_dimension,
+        1,
+        65,
+        1,
+        "particle_dispatch"
+    );
+    case!(
+        max_compute_workgroups_per_dimension,
+        1,
+        1,
+        65,
+        "event_dispatch"
+    );
+    case!(
+        max_storage_buffer_binding_size,
+        256 * GPU_PARTICLE_STRIDE - 1,
+        256,
+        1,
+        "particles"
+    );
+    case!(
+        max_buffer_size,
+        256 * GPU_PARTICLE_STRIDE - 1,
+        256,
+        1,
+        "particles"
+    );
+    case!(max_storage_buffer_binding_size, 7_167, 1, 1, "forces");
+    case!(
+        max_storage_buffer_binding_size,
+        7_168,
+        1,
+        256,
+        "source_events"
+    );
+    case!(
+        max_storage_buffer_binding_size,
+        7_168,
+        1,
+        64,
+        "compact_events"
+    );
+    for (limited, capacity, events, resource) in cases {
+        let device = null_device_with_limits(limited);
+        let baseline = device.live_resource_count();
+        assert!(
+            matches!(
+                GpuSimulationStage::new(&device, capacity, events).err(),
+                Some(GpuSimulationError::LimitExceeded { resource: actual, requested, limit })
+                    if actual == resource && requested > limit
+            ),
+            "missing limit check for {resource}"
+        );
+        assert_eq!(
+            device.live_resource_count(),
+            baseline,
+            "allocation before rejecting {resource}"
+        );
+    }
+}
+
+#[test]
+fn simulation_accepts_exact_device_limits_and_releases_all_resources() {
+    let mut limits = rhi::Limits::desktop();
+    limits.max_bind_groups = 1;
+    limits.max_bindings_per_bind_group = 11;
+    limits.max_storage_buffers_per_shader_stage = 10;
+    limits.max_uniform_buffer_binding_size = PARAMS_BYTES;
+    limits.max_storage_buffer_binding_size = u64::from(MAX_FORCE_ENTRIES) * GPU_FORCE_STRIDE;
+    limits.max_buffer_size = limits.max_storage_buffer_binding_size;
+    limits.max_compute_invocations_per_workgroup = SIMULATION_WORKGROUP_SIZE;
+    limits.max_compute_workgroups_per_dimension = 1;
+    let device = null_device_with_limits(limits);
+    let baseline = device.live_resource_count();
+    let stage = GpuSimulationStage::new(&device, 64, 56).expect("exact limits supported");
+    assert!(device.live_resource_count() > baseline);
+    stage.destroy(&device);
+    assert_eq!(device.live_resource_count(), baseline);
+}
+
 #[test]
 fn null_rhi_records_gpu_simulation_in_authoritative_stage_order() {
-    let instance = prism_render_driver_null::NullInstance::new();
-    let adapter = instance
-        .request_adapter(&Default::default())
-        .expect("null adapter");
-    let (device, _queue) = instance
-        .create_device(&adapter, &Default::default())
-        .expect("null device");
-    let stage = GpuSimulationStage::new(&device, 128, 64);
+    let device = null_device_with_limits(rhi::Limits::desktop());
+    let stage = GpuSimulationStage::new(&device, 128, 64).expect("simulation resources");
     let mut graph =
         prism_render_graph::RenderGraph::new(prism_render_driver::Extent3d::new_2d(1, 1));
     let outputs = stage
@@ -29,9 +163,14 @@ fn null_rhi_records_gpu_simulation_in_authoritative_stage_order() {
         .expect("simulation graph admission");
     assert!(outputs.particles.version() > 0);
     let plan = graph.compile().expect("simulation graph compiles");
-    assert_eq!(plan.order, [0, 1, 2, 3, 4]);
-    assert_eq!(plan.declared_pass_count, 5);
-    assert!(plan.barrier_count() >= 4);
+    let dispatches = stage.dispatch_plan();
+    assert_eq!(plan.order, (0..dispatches.len()).collect::<Vec<_>>());
+    assert_eq!(plan.declared_pass_count, dispatches.len());
+    assert!(plan.barrier_count() >= dispatches.len() - 1);
+    assert_eq!(outputs.particles.version(), 2);
+    assert_eq!(outputs.active_indices.version(), 2);
+    assert_eq!(outputs.compact_events.version(), 2);
+    assert_eq!(outputs.control.version(), 4);
     stage.destroy(&device);
 }
 
@@ -93,6 +232,198 @@ fn collider_abi_keeps_gpu_record_stride_and_payload_offsets() {
 }
 
 #[test]
+fn particle_abi_preserves_prefix_and_round_trips_explicit_topology() {
+    let particle = GpuParticle::live([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], 7.0, 0.25, 91, 17)
+        .with_ribbon_topology(29, 0x1234_5678_ffff_ffff);
+    let mut bytes = [0; GPU_PARTICLE_STRIDE as usize];
+    encode_particle(&mut bytes, particle);
+    assert_eq!(GPU_PARTICLE_STRIDE, 64);
+    assert_eq!(f32_at(&bytes, 0), 1.0);
+    assert_eq!(f32_at(&bytes, 16), 4.0);
+    assert_eq!(u32_at(&bytes[36..]), 1);
+    assert_eq!(u32_at(&bytes[40..]), 91);
+    assert_eq!(u32_at(&bytes[44..]), 17);
+    assert_eq!(u32_at(&bytes[48..]), 29);
+    assert_eq!(u32_at(&bytes[52..]), u32::MAX);
+    assert_eq!(u32_at(&bytes[56..]), 0x1234_5678);
+    assert_eq!(u32_at(&bytes[60..]), 1);
+    assert_eq!(decode_particles(&bytes), [particle]);
+    let unavailable = GpuParticle::live([0.0; 3], [0.0; 3], 0.0, 0.0, 999, 17);
+    encode_particle(&mut bytes, unavailable);
+    assert_eq!(
+        &bytes[48..],
+        &[0; 16],
+        "imported topology must not be invented"
+    );
+
+    let source = include_str!("shaders/particle_sim_stages.wgsl");
+    let module = naga::front::wgsl::parse_str(source).expect("simulation shader parses");
+    let ty = module
+        .types
+        .iter()
+        .find_map(|(_, ty)| (ty.name.as_deref() == Some("Particle")).then_some(ty))
+        .expect("Particle ABI");
+    let naga::TypeInner::Struct { members, span } = &ty.inner else {
+        panic!("Particle must be a struct");
+    };
+    assert_eq!(u64::from(*span), GPU_PARTICLE_STRIDE);
+    assert_eq!(
+        members
+            .iter()
+            .map(|member| member.offset)
+            .collect::<Vec<_>>(),
+        [0, 16, 32, 36, 40, 44, 48, 52, 56, 60]
+    );
+}
+
+#[test]
+fn physical_gpu_birth_order_survives_low_word_carry_and_pool_slot_reuse() {
+    let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
+        Ok(pair) => pair,
+        Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_))
+            if !require_hardware_gpu() =>
+        {
+            return
+        }
+        Err(error) => panic!("physical GPU required for birth allocator test: {error}"),
+    };
+    let stage = GpuSimulationStage::new(&device, 3, 16).expect("simulation resources");
+    let mut free = GpuParticle::dead_for_emitter(91, 7, 11);
+    free.radius = 0.06;
+    let oldest = GpuParticle::live([-0.6, 0.45, 0.5], [0.0; 3], 0.25, 0.06, 3, 7)
+        .with_ribbon_topology(11, u64::from(u32::MAX) - 1);
+    let other_ribbon = GpuParticle::live([0.0, -0.45, 0.5], [0.0; 3], 0.0, 0.06, 8, 7)
+        .with_ribbon_topology(29, 10);
+    stage.initialize_particles(&queue, &[free, oldest, other_ribbon]);
+    for (frame, dt, spawn_count) in [
+        (0, 0.0, 1),
+        (1, 0.125, 0),
+        (2, 0.0, 1),
+        (3, 0.125, 0),
+        (4, 0.0, 1),
+    ] {
+        stage.upload_inputs(
+            &queue,
+            &[],
+            &[],
+            GpuSimulationParams {
+                dt,
+                spawn_count,
+                spawn_position: [0.6, 0.45, 0.5],
+                spawn_lifetime: if frame == 0 { 0.125 } else { 2.0 },
+                ..GpuSimulationParams::default()
+            },
+        );
+        let output = stage.run(&queue).expect("GPU simulation readback");
+        let mut expected_other = other_ribbon;
+        expected_other.age = if frame < 1 {
+            0.0
+        } else if frame < 3 {
+            0.125
+        } else {
+            0.25
+        };
+        assert_eq!(
+            output.particles[2], expected_other,
+            "other strip metadata survives simulation/reset"
+        );
+        assert_eq!(output.particles[0].particle_id, 91);
+        assert_eq!(output.particles[0].emitter_id, 7);
+        assert_eq!(output.particles[0].ribbon_id, 11);
+        assert_eq!(output.particles[0].topology_flags, 1);
+        assert_eq!(
+            output.particles[0].birth_sequence,
+            if frame < 2 {
+                u64::from(u32::MAX)
+            } else {
+                1u64 << 32
+            }
+        );
+        assert_eq!(output.particles[0].alive, frame != 1);
+        assert_eq!(
+            output.particles[1].birth_sequence,
+            if frame < 4 {
+                oldest.birth_sequence
+            } else {
+                (1u64 << 32) + 1
+            }
+        );
+        assert_eq!(output.particles[1].alive, frame != 3);
+        assert_eq!(output.particles[1].ribbon_id, 11);
+        assert_eq!(output.particles[1].topology_flags, 1);
+        assert_eq!(
+            output.control[11], 0,
+            "low-word carry is not u64 exhaustion"
+        );
+    }
+    stage.destroy(&device);
+}
+
+#[test]
+fn physical_gpu_birth_allocator_exhaustion_never_wraps_or_reuses_births() {
+    let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
+        Ok(pair) => pair,
+        Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_))
+            if !require_hardware_gpu() =>
+        {
+            return
+        }
+        Err(error) => panic!("physical GPU required for birth exhaustion test: {error}"),
+    };
+    // One final legal birth is accepted; a second claim must not wrap to zero.
+    // Multiple free slots exercise rank-based clipping at u64 exhaustion.
+    for imported_birth in [u64::MAX - 1, u64::MAX] {
+        let stage = GpuSimulationStage::new(&device, 4, 16).expect("simulation resources");
+        stage.initialize_particles(
+            &queue,
+            &[
+                GpuParticle::dead_for_emitter(91, 7, 11),
+                GpuParticle::dead_for_emitter(3, 7, 11),
+                GpuParticle::dead_for_emitter(77, 7, 29),
+                GpuParticle::live([0.0; 3], [0.0; 3], 0.0, 0.06, 8, 7)
+                    .with_ribbon_topology(11, imported_birth),
+            ],
+        );
+        for frame in 0..3 {
+            stage.upload_inputs(
+                &queue,
+                &[],
+                &[],
+                GpuSimulationParams {
+                    dt: 0.0,
+                    spawn_count: 3,
+                    ..GpuSimulationParams::default()
+                },
+            );
+            let output = stage.run(&queue).expect("GPU simulation readback");
+            let spawned: Vec<_> = output.particles[..3]
+                .iter()
+                .filter(|particle| particle.alive)
+                .collect();
+            assert_eq!(spawned.len(), usize::from(imported_birth != u64::MAX));
+            for particle in spawned {
+                assert_eq!(particle.birth_sequence, u64::MAX);
+                assert_eq!(particle.topology_flags, 1);
+            }
+            assert_eq!(output.particles[3].birth_sequence, imported_birth);
+            if frame > 0 || imported_birth == u64::MAX {
+                assert_eq!(
+                    output.control[11], 1,
+                    "exhaustion must persist across resets"
+                );
+            }
+            if frame > 0 {
+                assert_eq!(
+                    output.control[3], 0,
+                    "exhausted allocator cannot emit another spawn"
+                );
+            }
+        }
+        stage.destroy(&device);
+    }
+}
+
+#[test]
 fn stage_dispatch_maps_cpu_domains_without_fabricating_other_kernels() {
     let counts = StageCounts {
         live_particles: 129,
@@ -101,12 +432,468 @@ fn stage_dispatch_maps_cpu_domains_without_fabricating_other_kernels() {
         ..StageCounts::default()
     };
     let plan = gpu_stage_dispatch_plan(counts, 129);
-    assert_eq!(plan[2].domain, IterationDomain::PerParticle);
-    assert_eq!(plan[2].workgroups, 3);
-    assert_eq!(plan[4].domain, IterationDomain::PerEvent);
-    assert_eq!(plan[4].invocations, 65);
-    assert_eq!(plan[4].workgroups, 2);
+    let spawn = plan
+        .iter()
+        .find(|d| d.kind == GpuSimulationStageKind::Spawn)
+        .unwrap();
+    let scatter = plan
+        .iter()
+        .find(|d| d.kind == GpuSimulationStageKind::EventScatter)
+        .unwrap();
+    assert_eq!(spawn.domain, IterationDomain::PerParticle);
+    assert_eq!(spawn.workgroups, 3);
+    assert_eq!(scatter.domain, IterationDomain::PerParticle);
+    assert_eq!(scatter.invocations, 129);
+    assert_eq!(scatter.workgroups, 3);
+    assert_eq!(plan.last().unwrap().kind, GpuSimulationStageKind::Compact);
     assert_eq!(workgroup_count(0, SIMULATION_WORKGROUP_SIZE), 0);
+}
+
+#[test]
+fn deterministic_scan_plan_is_hierarchical_and_linear_work() {
+    use GpuSimulationStageKind as K;
+    for (capacity, expected_levels) in [
+        (1, vec![]),
+        (63, vec![]),
+        (64, vec![]),
+        (65, vec![2]),
+        (4096, vec![64]),
+        (4097, vec![65, 2]),
+        (262145, vec![4097, 65, 2]),
+    ] {
+        assert_eq!(scan_level_counts(capacity), expected_levels);
+        let plan = gpu_stage_dispatch_plan(
+            StageCounts {
+                events: 1,
+                ..StageCounts::default()
+            },
+            capacity,
+        );
+        assert_eq!(plan.iter().filter(|d| d.kind == K::Prefix).count(), 3);
+        assert_eq!(
+            plan.iter()
+                .filter(|d| matches!(d.kind, K::ScanSums(_)))
+                .count(),
+            3 * expected_levels.len()
+        );
+        assert_eq!(
+            plan.iter()
+                .filter(|d| matches!(d.kind, K::AddOffsets(_)))
+                .count(),
+            3 * expected_levels.len().saturating_sub(1)
+        );
+        let work = plan
+            .iter()
+            .map(|d| u64::from(d.workgroups) * 64)
+            .sum::<u64>();
+        assert!(
+            work <= 16 * u64::from(capacity) + 2048,
+            "nonlinear work at {capacity}: {work}"
+        );
+        let entries = 2 * u64::from(capacity)
+            + 1
+            + expected_levels.iter().copied().map(u64::from).sum::<u64>();
+        assert_eq!(scratch_bytes(capacity), entries * 16);
+        assert!(scratch_bytes(capacity) <= 64 * u64::from(capacity));
+    }
+    // Reset clears E event slots even when E exceeds the particle pool.
+    let plan = gpu_stage_dispatch_plan(
+        StageCounts {
+            events: 129,
+            ..StageCounts::default()
+        },
+        1,
+    );
+    assert_eq!(plan[0].workgroups, 3);
+}
+
+#[test]
+fn deterministic_scan_generated_shaders_validate_at_hierarchy_boundaries() {
+    for capacity in [1, 64, 65, 4096, 4097, 262145] {
+        let source = simulation_shader_source(capacity);
+        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| {
+            panic!("capacity {capacity}: {}", error.emit_to_string(&source))
+        });
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("capacity {capacity}: {error:?}"));
+        for dispatch in gpu_stage_dispatch_plan(StageCounts::default(), capacity) {
+            assert!(module
+                .entry_points
+                .iter()
+                .any(|entry| entry.name == dispatch.kind.entry_point()));
+        }
+    }
+    let source = include_str!("shaders/particle_sim_stages.wgsl");
+    assert!(
+        !source.contains("atomicAdd(&control[1]"),
+        "birth rank cannot use scheduling order"
+    );
+    assert!(
+        !source.contains("atomicAdd(&control[2]"),
+        "active rank cannot use scheduling order"
+    );
+    assert!(
+        !source.contains("atomicAdd(&control[0]"),
+        "event selection cannot use scheduling order"
+    );
+}
+
+#[test]
+fn deterministic_multilevel_stage_releases_all_scan_resources() {
+    let device = null_device_with_limits(rhi::Limits::desktop());
+    let baseline = device.live_resource_count();
+    let stage = GpuSimulationStage::new(&device, 4097, 17).unwrap();
+    assert_eq!(stage.scan_pipelines.len(), 2);
+    assert_eq!(stage.add_offset_pipelines.len(), 1);
+    let mut graph = RenderGraph::new(rhi::Extent3d::new_2d(1, 1));
+    stage.append_to_graph(&mut graph).unwrap();
+    let plan = graph.compile().unwrap();
+    assert_eq!(
+        plan.order,
+        (0..stage.dispatch_plan().len()).collect::<Vec<_>>()
+    );
+    stage.destroy(&device);
+    assert_eq!(device.live_resource_count(), baseline);
+}
+
+#[test]
+fn deterministic_graph_and_direct_encoder_record_identical_scan_commands() {
+    let device = null_device_with_limits(rhi::Limits::desktop());
+    let baseline = device.live_resource_count();
+    for capacity in [1, 64, 65, 4097, 262145] {
+        let stage = GpuSimulationStage::new(&device, capacity, 129).unwrap();
+        let direct = stage.encode();
+        let mut graph = RenderGraph::new(rhi::Extent3d::new_2d(1, 1));
+        stage.append_to_graph(&mut graph).unwrap();
+        let recorded = graph.record(&device).unwrap();
+        let compute_commands = |buffer: &CommandBuffer| {
+            buffer
+                .passes
+                .iter()
+                .filter_map(|pass| match pass {
+                    rhi::Pass::Compute { commands, .. } => Some(commands.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            compute_commands(recorded.commands()),
+            compute_commands(&direct)
+        );
+        recorded.release(&device); // Commands were never submitted.
+        stage.destroy(&device);
+        assert_eq!(device.live_resource_count(), baseline);
+    }
+}
+
+// Identities deliberately disagree with pool order. The maximum imported birth
+// puts the first spawned birth at u32::MAX, so allocation must carry to high.
+fn deterministic_scan_pool(capacity: u32) -> Vec<GpuParticle> {
+    let imported_max = (1u64 << 32) - 2;
+    (0..capacity)
+        .map(|slot| {
+            let id = 100_000 - slot;
+            let emitter = 7 + slot % 3;
+            let ribbon = 11 + slot % 5;
+            if slot % 3 == 0 {
+                let mut particle = GpuParticle::dead_for_emitter(id, emitter, ribbon);
+                particle.radius = 0.1;
+                particle
+            } else {
+                GpuParticle::live(
+                    [1.0, 0.05, 0.0],
+                    [0.0; 3],
+                    if slot % 5 == 0 { 0.125 } else { 2.0 },
+                    0.1,
+                    id,
+                    emitter,
+                )
+                .with_ribbon_topology(ribbon, imported_max - u64::from(capacity - 1 - slot))
+            }
+        })
+        .collect()
+}
+
+// These are the checkpoint's six persistent buffers. In particular scratch,
+// params, channel offsets and per-frame force/collider uploads are NOT restored.
+fn deterministic_persistent_buffers(stage: &GpuSimulationStage) -> [(BufferId, u64); 6] {
+    [
+        (
+            stage.particles,
+            u64::from(stage.capacity) * GPU_PARTICLE_STRIDE,
+        ),
+        (stage.control, u64::from(CONTROL_WORDS) * 4),
+        (stage.active_indices, u64::from(stage.capacity) * 4),
+        (
+            stage.compact_events,
+            u64::from(stage.event_capacity) * u64::from(EVENT_CHANNEL_COUNT) * GPU_EVENT_STRIDE,
+        ),
+        (
+            stage.source_events,
+            u64::from(stage.event_capacity) * GPU_EVENT_STRIDE,
+        ),
+        (stage.event_cursors, u64::from(EVENT_CHANNEL_COUNT) * 4),
+    ]
+}
+
+fn deterministic_read_full_state(
+    stage: &GpuSimulationStage,
+    queue: &impl ReadBuffer,
+) -> Vec<Vec<u8>> {
+    deterministic_persistent_buffers(stage)
+        .into_iter()
+        .map(|(buffer, size)| {
+            queue
+                .read_buffer(buffer, size)
+                .expect("deterministic simulation state readback")
+        })
+        .collect()
+}
+
+#[test]
+fn physical_gpu_deterministic_spawn_active_and_event_overflow_across_workgroups() {
+    let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
+        Ok(pair) => pair,
+        Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_))
+            if !require_hardware_gpu() =>
+        {
+            return
+        }
+        Err(error) => panic!("physical GPU required for deterministic scan: {error}"),
+    };
+    let capacity = 4097; // Two block-sum levels, with a partial last workgroup.
+    let pool = deterministic_scan_pool(capacity);
+    let colliders = [Collider::HalfSpace(Plane {
+        normal: Vec3::new(0.0, 1.0, 0.0),
+        d: 0.0,
+    })];
+    let params = GpuSimulationParams {
+        dt: 0.25,
+        spawn_count: 130,
+        spawn_position: [2.0, 0.05, 0.0],
+        spawn_lifetime: 0.5,
+        condition_enabled: true,
+        ..GpuSimulationParams::default()
+    };
+    // A cutoff inside the first slot, a cross-workgroup cutoff, and no overflow.
+    for event_capacity in [1, 257, 8192] {
+        let stage = GpuSimulationStage::new(&device, capacity, event_capacity).unwrap();
+        stage.initialize_particles(&queue, &pool);
+        stage.upload_inputs(&queue, &[], &colliders, params);
+        let output = stage.run(&queue).expect("GPU simulation readback");
+        let mut expected_active = Vec::new();
+        let mut expected_events = Vec::new();
+        let mut accepted = 0u64;
+        for (slot, original) in pool.iter().enumerate() {
+            let particle = output.particles[slot];
+            let spawned = !original.alive && slot / 3 < params.spawn_count as usize;
+            let lived = original.alive || spawned;
+            let died = lived && !spawned && original.lifetime <= params.dt;
+            assert_eq!(particle.alive, lived && !died, "slot {slot}");
+            assert_eq!(particle.particle_id, original.particle_id);
+            assert_eq!(particle.emitter_id, original.emitter_id);
+            assert_eq!(particle.ribbon_id, original.ribbon_id);
+            if spawned {
+                assert_eq!(particle.birth_sequence, (1u64 << 32) - 1 + accepted);
+                assert_eq!(particle.topology_flags, 1);
+                accepted += 1;
+            } else {
+                assert_eq!(particle.birth_sequence, original.birth_sequence);
+            }
+            if particle.alive {
+                expected_active.push(slot as u32);
+                assert!((particle.position[1] - 0.1).abs() < 1e-6);
+            }
+            for (kind, emitted) in [spawned, died, lived && !died, lived && !died]
+                .into_iter()
+                .enumerate()
+            {
+                if emitted {
+                    expected_events.push(GpuEventRecord {
+                        payload: if kind == 0 {
+                            [
+                                params.spawn_position[0],
+                                params.spawn_position[1],
+                                params.spawn_position[2],
+                                0.0,
+                            ]
+                        } else {
+                            [
+                                particle.position[0],
+                                particle.position[1],
+                                particle.position[2],
+                                particle.age,
+                            ]
+                        },
+                        kind: kind as u32,
+                        particle_index: slot as u32,
+                    });
+                }
+            }
+        }
+        assert_eq!(accepted, u64::from(params.spawn_count));
+        assert_eq!(output.control[1], params.spawn_count);
+        assert_eq!(output.control[2] as usize, expected_active.len());
+        assert_eq!(output.active_indices, expected_active);
+        let retained = expected_events.len().min(event_capacity as usize);
+        let selected = &expected_events[..retained];
+        assert_eq!(output.source_events.as_slice(), selected);
+        let expected_compact = (0..4)
+            .flat_map(|kind| {
+                selected
+                    .iter()
+                    .copied()
+                    .filter(move |event| event.kind == kind)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(output.compact_events, expected_compact);
+        assert_eq!(output.control[0] as usize, expected_events.len());
+        assert_eq!(output.control[7] as usize, expected_events.len() - retained);
+        assert_eq!(output.control[8] as usize, retained);
+        let bytes = deterministic_read_full_state(&stage, &queue);
+        assert!(bytes[2][expected_active.len() * 4..]
+            .iter()
+            .all(|&byte| byte == 0));
+        assert!(bytes[4][retained * GPU_EVENT_STRIDE as usize..]
+            .iter()
+            .all(|&byte| byte == 0));
+        let cursors = read_u32s(&bytes[5]);
+        for kind in 0..4usize {
+            assert_eq!(
+                output.control[3 + kind] as usize,
+                expected_events
+                    .iter()
+                    .filter(|event| event.kind == kind as u32)
+                    .count()
+            );
+            let selected_count = selected
+                .iter()
+                .filter(|event| event.kind == kind as u32)
+                .count();
+            assert_eq!(cursors[kind] as usize, selected_count);
+            let start =
+                (kind * event_capacity as usize + selected_count) * GPU_EVENT_STRIDE as usize;
+            let end = (kind + 1) * event_capacity as usize * GPU_EVENT_STRIDE as usize;
+            assert!(bytes[3][start..end].iter().all(|&byte| byte == 0));
+        }
+        stage.destroy(&device);
+    }
+}
+
+#[test]
+fn physical_gpu_deterministic_full_state_replay_rebuilds_scratch_after_repeated_restore() {
+    let (device, queue) = match WgpuInstance::new().request_default_hardware_device() {
+        Ok(pair) => pair,
+        Err(HardwareDeviceError::NoAdapter | HardwareDeviceError::NonHardware(_))
+            if !require_hardware_gpu() =>
+        {
+            return
+        }
+        Err(error) => panic!("physical GPU required for deterministic replay: {error}"),
+    };
+    let capacity = 4097;
+    let events = 257;
+    let baseline = GpuSimulationStage::new(&device, capacity, events).unwrap();
+    baseline.initialize_particles(&queue, &deterministic_scan_pool(capacity));
+    let mut restored: Option<GpuSimulationStage> = None;
+    let forces = [ForceEntry::new(Force::Gravity {
+        acceleration: Vec3::new(0.0, -1.0, 0.0),
+    })];
+    let colliders = [Collider::HalfSpace(Plane {
+        normal: Vec3::new(0.0, 1.0, 0.0),
+        d: 0.0,
+    })];
+    for (frame, spawn_count) in [130, 3, 211, 19, 0, 257, 11, 0].into_iter().enumerate() {
+        let params = GpuSimulationParams {
+            dt: if frame == 7 { 0.0 } else { 0.125 },
+            spawn_count,
+            spawn_position: [frame as f32 + 2.0, 0.05, 0.0],
+            spawn_lifetime: if frame % 2 == 0 { 0.25 } else { 0.5 },
+            condition_enabled: frame % 3 != 1 && frame != 7,
+            ..GpuSimulationParams::default()
+        };
+        let frame_forces = if frame == 7 { &[][..] } else { &forces[..] };
+        let frame_colliders = if frame % 2 == 0 {
+            &colliders[..]
+        } else {
+            &[][..]
+        };
+        baseline.upload_inputs(&queue, frame_forces, frame_colliders, params);
+        queue.submit(&[baseline.encode()]);
+        let expected = deterministic_read_full_state(&baseline, &queue);
+        if let Some(stage) = &restored {
+            stage.upload_inputs(&queue, frame_forces, frame_colliders, params);
+            // Alternate real graph execution and the standalone encoder. Both
+            // must preserve all bytes, including unused output tails and birth
+            // allocator words, not just sorted event/particle prefixes.
+            let recorded = if frame % 2 == 0 {
+                let mut graph = RenderGraph::new(rhi::Extent3d::new_2d(1, 1));
+                stage.append_to_graph(&mut graph).unwrap();
+                let packet = graph.record(&device).unwrap();
+                queue.submit(core::slice::from_ref(packet.commands()));
+                Some(packet)
+            } else {
+                queue.submit(&[stage.encode()]);
+                None
+            };
+            let actual = deterministic_read_full_state(stage, &queue);
+            for (buffer_index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    actual, expected,
+                    "frame {frame}, persistent buffer {buffer_index}"
+                );
+            }
+            if let Some(packet) = recorded {
+                packet.release(&device); // Blocking readback established completion.
+            }
+        }
+        if frame == 2 || frame == 5 {
+            if let Some(previous) = restored.take() {
+                previous.destroy(&device);
+            }
+            let stage = GpuSimulationStage::new(&device, capacity, events).unwrap();
+            // Deliberately produce unrelated scratch before restoring. The
+            // replay may rely on neither zero-init nor old hierarchy contents.
+            let unrelated =
+                vec![GpuParticle::live([0.0; 3], [0.0; 3], 0.0, 0.0, 0, 0); capacity as usize];
+            stage.initialize_particles(&queue, &unrelated);
+            stage.upload_inputs(
+                &queue,
+                &[],
+                &[],
+                GpuSimulationParams {
+                    dt: 0.0,
+                    ..GpuSimulationParams::default()
+                },
+            );
+            queue.submit(&[stage.encode()]);
+            let _ = deterministic_read_full_state(&stage, &queue);
+            for ((buffer, size), saved) in deterministic_persistent_buffers(&stage)
+                .into_iter()
+                .zip(&expected)
+            {
+                assert_eq!(saved.len() as u64, size);
+                queue.write_buffer(buffer, 0, saved);
+            }
+            assert_eq!(deterministic_read_full_state(&stage, &queue), expected);
+            restored = Some(stage);
+        }
+        if frame == 7 {
+            assert!(expected[3]
+                .iter()
+                .chain(&expected[4])
+                .chain(&expected[5])
+                .all(|&byte| byte == 0));
+        }
+    }
+    if let Some(stage) = restored {
+        stage.destroy(&device);
+    }
+    baseline.destroy(&device);
 }
 
 #[test]
@@ -122,11 +909,6 @@ fn shader_has_all_recorded_entry_points_and_no_placeholder_tokens() {
 #[test]
 fn particle_wgsl_shaders_parse_and_validate_without_a_gpu() {
     let shaders = [
-        ("particle.wgsl", include_str!("shaders/particle.wgsl")),
-        (
-            "particle_draw.wgsl",
-            include_str!("shaders/particle_draw.wgsl"),
-        ),
         (
             "particle_renderer_args.wgsl",
             include_str!("shaders/particle_renderer_args.wgsl"),

@@ -12,7 +12,7 @@
 //! ([`super::march`]) relies on that to compare interpolated ray depth against
 //! the depth pyramid.
 
-use bevy_math::{Mat4, Vec2, Vec3, Vec4};
+use prism_math::{Mat4, Vec2, Vec3, Vec4};
 
 /// Reflects an `incident` direction about a unit `normal`.
 ///
@@ -152,7 +152,7 @@ pub fn build_screen_ray(
 /// `far` is left unbounded, but takes an explicit finite `far` here so tests
 /// can place geometry at known device depths.
 pub fn reverse_z_perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
-    use bevy_math::ops;
+    use prism_math::ops;
     let focal = 1.0 / ops::tan(fov_y * 0.5);
     // Reverse-Z: z_ndc = near/(near - far) at far, -> maps near->1, far->0.
     // Column-major construction via from_cols.

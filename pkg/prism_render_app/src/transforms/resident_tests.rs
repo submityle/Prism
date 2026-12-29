@@ -160,7 +160,10 @@ fn assert_direct_row(app: &mut App, entity: Entity) -> BufferId {
         .decorate(&mut request, render.resource::<MeshPipelines>())
         .unwrap());
     assert_eq!(request.vertices.last(), column.buffer_id().as_ref());
-    assert_eq!(request.layout.last().unwrap().array_stride, 48);
+    assert_eq!(
+        request.layout.last().unwrap().array_stride,
+        RESIDENT_STRIDE as u64
+    );
     let item = item(request);
     let mut commands = Commands::default();
     render
@@ -171,8 +174,8 @@ fn assert_direct_row(app: &mut App, entity: Entity) -> BufferId {
         Some(&(
             2,
             column.buffer_id().unwrap(),
-            u64::from(location.row) * 48,
-            core::num::NonZeroU64::new(48),
+            u64::from(location.row) * RESIDENT_STRIDE as u64,
+            core::num::NonZeroU64::new(RESIDENT_STRIDE as u64),
         ))
     );
     assert_eq!(commands.draws, 1);
@@ -249,7 +252,9 @@ fn changed_affine_reuses_the_direct_column_then_returns_to_clean_uploads() {
         .resource::<GpuColumnSyncReport<Affine>>()
         .result
         .unwrap();
-    assert!(report.uploaded_bytes >= 48);
+    // The resident ABI row is 48B, but the native ECS column uploader writes
+    // its containing two-row physical chunk, so one-row edits account for 96B.
+    assert_eq!(report.uploaded_bytes, 2 * RESIDENT_STRIDE as u64);
     assert_eq!(report.allocations, 0);
     app.update();
     assert_eq!(assert_direct_row(&mut app, visible), buffer);
@@ -530,7 +535,7 @@ fn legacy_and_resident_sources_coexist_but_duplicate_scene_bindings_are_rejected
     app.update();
     assert_eq!(
         app.world().resource::<PublishedTransforms>().bytes().len(),
-        112
+        STRIDE
     );
     let render = app.get_sub_app(RenderApp).unwrap();
     assert!(render
@@ -588,7 +593,7 @@ fn generic_column_registration_does_not_opt_into_mesh_transform_semantics() {
             .resource::<RenderTransforms>()
             .stats()
             .uploaded_bytes,
-        112
+        STRIDE as u64
     );
     assert_eq!(
         render.world.resource::<RenderFrameStats>().draws_recorded,
@@ -694,7 +699,7 @@ fn hardware_resident_column_changes_pixels_and_clean_frames_keep_draws_without_u
         .resource::<GpuColumnSyncReport<Affine>>()
         .result
         .unwrap();
-    assert!(changed.uploaded_bytes >= 48);
+    assert_eq!(changed.uploaded_bytes, 2 * RESIDENT_STRIDE as u64);
     assert_eq!(changed.allocations, 0);
 
     app.world_mut().despawn(first);

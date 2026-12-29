@@ -44,7 +44,7 @@
 //! * Walter et al. 2007, *Microfacet Models for Refraction* — the vector form
 //!   of Snell's law used by [`refract`].
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::spec_gi::ggx_lobe::fresnel_schlick_scalar;
 

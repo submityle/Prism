@@ -43,7 +43,7 @@ use crate::raster::Framebuffer;
 use prism_ui_layout::Rect;
 
 /// Number of `f32` lanes per encoded primitive (eight `vec4<f32>` = 128 bytes).
-const PRIM_STRIDE: usize = 32;
+pub(crate) const PRIM_STRIDE: usize = 32;
 /// Clip lanes that leave a primitive unclipped (`x0, y0, x1, y1` all-inclusive).
 /// Matches the CPU reference's `None` scissor.
 const CLIP_UNBOUNDED: [f32; 4] = [
@@ -442,7 +442,7 @@ impl PrimRaw {
 /// `raster_glyph_sdf`, so the shader can sample [`atlas_sdf`] and apply the
 /// same `screenPxRange` coverage. When the atlas is unavailable the run falls
 /// back to a single opaque rect fill so text never silently vanishes.
-fn encode_prims(list: &DrawList) -> Vec<f32> {
+pub(crate) fn encode_prims(list: &DrawList) -> Vec<f32> {
     let transparent = Color::rgba(0.0, 0.0, 0.0, 0.0);
     let mut out = Vec::new();
     let mut opacity = 1.0_f32;
@@ -712,7 +712,7 @@ fn sampler_entry(binding: u32) -> BindGroupLayoutEntry {
 /// [`crate::sdf::SdfAtlas::sample_distance`] bilinear read. When the atlas is
 /// unavailable a `1x1` mid-grey (edge) texel is uploaded so the binding stays
 /// valid and glyph fallback blocks still render.
-fn build_atlas_texture(device: &Device, queue: &Queue) -> (TextureView, Sampler) {
+pub(crate) fn build_atlas_texture(device: &Device, queue: &Queue) -> (TextureView, Sampler) {
     let (w, h, data) = match atlas_sdf() {
         Some(a) => (a.width.max(1), a.height.max(1), a.data.clone()),
         None => (1u32, 1u32, alloc::vec![128u8]),

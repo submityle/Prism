@@ -27,7 +27,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions would go through [`bevy_math::ops`]; this module
+//! * Transcendental functions would go through [`prism_math::ops`]; this module
 //!   needs none (only multiplies and a dot product), so the maths is exact.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit `Vec2` centre).
 //! * Channel order is always `[R, G, B]`.
@@ -35,7 +35,7 @@
 //!   finite and bounded so a degenerate UV or coefficient never emits
 //!   `NaN`/`inf`.
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 /// Largest magnitude allowed for a per-channel aberration coefficient.
 ///

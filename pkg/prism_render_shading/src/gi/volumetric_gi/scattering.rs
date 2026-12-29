@@ -34,10 +34,10 @@
 //!   always in `[0, 1]` and every result is finite (never `NaN`).
 //! * Spectral quantities are linear-RGB [`Vec3`]s matching the GPU twin.
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
-//!   and no `unsafe`.  Transcendental maths goes through [`bevy_math::ops`].
+//!   and no `unsafe`.  Transcendental maths goes through [`prism_math::ops`].
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// Reciprocal of `4π`, the isotropic phase-function value.
 const INV_4PI: f32 = 1.0 / (4.0 * PI);
@@ -340,7 +340,7 @@ mod tests {
         let numeric = radiance * factor;
         assert!(
             (analytic - numeric).abs().max_element() < 2e-3,
-            "a={analytic} n={numeric}"
+            "a={analytic:?} n={numeric:?}"
         );
     }
 
@@ -349,14 +349,17 @@ mod tests {
         // sigma_t -> 0: single scattering -> sigma_s * p * L * d.
         let out = single_scattering_homogeneous(0.5, 0.0, 0.0, 0.0, Vec3::ONE, 3.0);
         let expected = 0.5 * INV_4PI * 3.0;
-        assert!((out.x - expected).abs() < 1e-5, "out={out} exp={expected}");
+        assert!(
+            (out.x - expected).abs() < 1e-5,
+            "out={out:?} exp={expected}"
+        );
     }
 
     #[test]
     fn in_scattering_is_phase_weighted() {
         let out = in_scattering(2.0, 0.0, 0.0, Vec3::new(1.0, 2.0, 4.0));
         let expected = Vec3::new(1.0, 2.0, 4.0) * (2.0 * INV_4PI);
-        assert!((out - expected).abs().max_element() < 1e-6, "out={out}");
+        assert!((out - expected).abs().max_element() < 1e-6, "out={out:?}");
     }
 
     #[test]
@@ -372,7 +375,7 @@ mod tests {
         }
         // Converges to single / (1 - albedo) = 2.
         let limit = multiple_scattering_octaves(single, albedo, 64);
-        assert!((limit.x - 2.0).abs() < 1e-3, "limit={limit}");
+        assert!((limit.x - 2.0).abs() < 1e-3, "limit={limit:?}");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! exactly as a real swapchain would; `present` releases them. No window or OS
 //! handle is touched, so the cycle runs on any host.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use prism_render_driver as rhi;
 use rhi::{
     CompositeAlphaMode, Extent3d, PresentMode, RenderDevice, Surface, SurfaceCapabilities,
@@ -25,6 +26,8 @@ pub struct NullSurface {
     /// The active configuration, or `None` before the first
     /// [`configure`](Surface::configure).
     config: Option<SurfaceConfig>,
+    next_suboptimal: AtomicBool,
+    reconfigure_required: AtomicBool,
 }
 
 /// A frame acquired from a [`NullSurface`].
@@ -34,6 +37,7 @@ pub struct NullSurface {
 pub struct NullFrame {
     /// The RHI image backing the acquired frame.
     image: SurfaceImage,
+    suboptimal: bool,
 }
 
 impl NullSurface {
@@ -53,7 +57,16 @@ impl NullSurface {
             device,
             caps,
             config: None,
+            next_suboptimal: AtomicBool::new(false),
+            reconfigure_required: AtomicBool::new(false),
         }
+    }
+
+    /// Makes the next acquired frame suboptimal and requires reconfiguration
+    /// before another frame can be acquired. Intended for deterministic driver
+    /// lifecycle tests; no physical surface is involved.
+    pub fn simulate_next_suboptimal_frame(&self) {
+        self.next_suboptimal.store(true, Ordering::Relaxed);
     }
 }
 
@@ -71,11 +84,19 @@ impl Surface for NullSurface {
             return Err(SurfaceError::Unsupported);
         }
         self.config = Some(*config);
+        self.reconfigure_required.store(false, Ordering::Relaxed);
         Ok(())
     }
 
     fn acquire(&self) -> Result<NullFrame, SurfaceError> {
+        if self.reconfigure_required.load(Ordering::Relaxed) {
+            return Err(SurfaceError::Outdated);
+        }
         let config = self.config.ok_or(SurfaceError::Outdated)?;
+        let suboptimal = self.next_suboptimal.swap(false, Ordering::Relaxed);
+        if suboptimal {
+            self.reconfigure_required.store(true, Ordering::Relaxed);
+        }
         let size = Extent3d::new_2d(config.width, config.height);
         let texture = self.device.create_texture(&TextureDescriptor {
             label: Some("null swapchain image".into()),
@@ -96,7 +117,12 @@ impl Surface for NullSurface {
                 format: config.format,
                 size,
             },
+            suboptimal,
         })
+    }
+
+    fn is_suboptimal(&self, frame: &NullFrame) -> bool {
+        frame.suboptimal
     }
 
     fn image(&self, frame: &NullFrame) -> SurfaceImage {

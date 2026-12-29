@@ -100,6 +100,7 @@ impl PostNode {
     pub const fn domain(self) -> PassDomain {
         match self {
             Self::MotionBlur(_) | Self::DepthOfField(_) | Self::Bloom(_) => PassDomain::PreUpscale,
+            Self::Exposure(settings) => settings.domain,
             Self::Raw { domain, .. } => domain,
             _ => PassDomain::PostUpscale,
         }
@@ -309,5 +310,19 @@ mod tests {
         assert!(matches!(stack.nodes[0], PostNode::Vignette(_)));
         assert!(matches!(stack.nodes[1], PostNode::Raw { id: 3, .. }));
         assert!(matches!(stack.nodes[2], PostNode::Raw { id: 20, .. }));
+    }
+
+    #[test]
+    fn exposure_domain_is_read_from_its_authored_settings() {
+        let pre = PostNode::Exposure(ExposureSettings {
+            compensation_ev: 1.0,
+            domain: PassDomain::PreUpscale,
+        });
+        let post = PostNode::Exposure(ExposureSettings {
+            compensation_ev: 1.0,
+            domain: PassDomain::PostUpscale,
+        });
+        assert_eq!(pre.domain(), PassDomain::PreUpscale);
+        assert_eq!(post.domain(), PassDomain::PostUpscale);
     }
 }

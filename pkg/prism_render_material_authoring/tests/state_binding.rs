@@ -1202,6 +1202,284 @@ fn values_for_reports_one_entry_per_binding() {
 }
 
 // -------------------------------------------------------------------------
+// Precedence against runtime overrides
+// -------------------------------------------------------------------------
+
+/// `RuntimeOverrideWins` accepts a dynamic parameter and still bakes it: the
+/// value travels over the declared range, so the binding is honoured even
+/// though an override may later shadow it at draw time.
+#[test]
+fn runtime_override_wins_accepts_dynamic_roughness() {
+    let shadowed = StateBinding::new_with_precedence(
+        MaterialStateKind::Wetness,
+        1,
+        LayerParameter::InterfaceRoughness,
+        (0.0, 1.0),
+        StateBindingPrecedence::RuntimeOverrideWins,
+    )
+    .expect("a runtime override may win");
+
+    assert_eq!(
+        shadowed.precedence(),
+        StateBindingPrecedence::RuntimeOverrideWins
+    );
+    // The declaration is not vacuous: roughness really is runtime-overridden.
+    assert!(LayerParameter::InterfaceRoughness.is_dynamic());
+    assert!(shadowed.is_shadowable());
+
+    let stack = two_layer_stack();
+    let set = set_of(&[shadowed]);
+    assert_eq!(set.len(), 1);
+    for (value, expected) in [(0.0_f32, 0.0_f32), (0.25, 0.25), (1.0, 1.0)] {
+        let driven = set.apply(&stack, &wetness(value)).expect("apply");
+        assert_eq!(
+            scalar(&driven, 1, LayerParameter::InterfaceRoughness),
+            expected
+        );
+    }
+}
+
+/// `BakeOnly` keeps the original rule, and `new` is exactly that constructor.
+#[test]
+fn bake_only_still_rejects_dynamic_roughness() {
+    let error = StateBinding::new_with_precedence(
+        MaterialStateKind::Wetness,
+        0,
+        LayerParameter::InterfaceRoughness,
+        (0.0, 1.0),
+        StateBindingPrecedence::BakeOnly,
+    )
+    .expect_err("a baked binding cannot be honoured");
+    assert_eq!(
+        error,
+        StateBindingError::DynamicParameter {
+            parameter: LayerParameter::InterfaceRoughness
+        }
+    );
+    assert_eq!(error.code(), "dynamic_parameter");
+    assert_eq!(
+        StateBinding::new(
+            MaterialStateKind::Wetness,
+            0,
+            LayerParameter::InterfaceRoughness,
+            (0.0, 1.0),
+        )
+        .expect_err("same rejection"),
+        error
+    );
+
+    // A static parameter is bindable under either precedence, and defaults are
+    // `BakeOnly`.
+    let static_binding = binding(
+        MaterialStateKind::Wetness,
+        0,
+        LayerParameter::FilmIor,
+        1.0,
+        2.0,
+    );
+    assert_eq!(
+        static_binding.precedence(),
+        StateBindingPrecedence::BakeOnly
+    );
+    assert!(!static_binding.is_shadowable());
+}
+
+/// Only bindings a runtime override can actually shadow are reported, sorted by
+/// target, and independent of `push` order.
+#[test]
+fn runtime_override_targets_reports_only_shadowable_sorted() {
+    let mut set = StateBindingSet::new();
+    set.push(
+        StateBinding::new_with_precedence(
+            MaterialStateKind::Wetness,
+            2,
+            LayerParameter::InterfaceRoughness,
+            (0.0, 1.0),
+            StateBindingPrecedence::RuntimeOverrideWins,
+        )
+        .expect("shadowable"),
+    )
+    .expect("unique target");
+    // `RuntimeOverrideWins` on a static parameter has no override slot to
+    // contend with, so it is not reported.
+    set.push(
+        StateBinding::new_with_precedence(
+            MaterialStateKind::Wetness,
+            1,
+            LayerParameter::FilmIor,
+            (1.0, 2.0),
+            StateBindingPrecedence::RuntimeOverrideWins,
+        )
+        .expect("static parameter is bindable"),
+    )
+    .expect("unique target");
+    set.push(binding(
+        MaterialStateKind::Wetness,
+        0,
+        LayerParameter::FilmThickness,
+        0.0,
+        200.0,
+    ))
+    .expect("unique target");
+
+    assert_eq!(
+        set.runtime_override_targets(),
+        vec![(2, LayerParameter::InterfaceRoughness)]
+    );
+
+    // A second shadowable target sorts before the first, whatever the push
+    // order was.
+    let mut sorted = StateBindingSet::new();
+    for layer in [2_usize, 0] {
+        sorted
+            .push(
+                StateBinding::new_with_precedence(
+                    MaterialStateKind::Wetness,
+                    layer,
+                    LayerParameter::InterfaceRoughness,
+                    (0.0, 1.0),
+                    StateBindingPrecedence::RuntimeOverrideWins,
+                )
+                .expect("shadowable"),
+            )
+            .expect("unique target");
+    }
+    assert_eq!(
+        sorted.runtime_override_targets(),
+        vec![
+            (0, LayerParameter::InterfaceRoughness),
+            (2, LayerParameter::InterfaceRoughness)
+        ]
+    );
+
+    // An empty set reports nothing.
+    assert!(StateBindingSet::new().runtime_override_targets().is_empty());
+}
+
+/// Precedence survives XML, and `BakeOnly` keeps the pre-precedence spelling.
+#[test]
+fn precedence_round_trips_through_xml() {
+    let baked = set_of(&[binding(
+        MaterialStateKind::Wetness,
+        0,
+        LayerParameter::FilmThickness,
+        0.0,
+        200.0,
+    )]);
+    let xml = baked.to_xml().expect("serializable");
+    assert!(
+        !xml.contains("precedence"),
+        "a bake-only binding must not spell out the default: {xml}"
+    );
+    assert_eq!(StateBindingSet::from_xml(&xml).expect("round trip"), baked);
+
+    let shadowed = set_of(&[StateBinding::new_with_precedence(
+        MaterialStateKind::Wetness,
+        1,
+        LayerParameter::InterfaceRoughness,
+        (0.0, 1.0),
+        StateBindingPrecedence::RuntimeOverrideWins,
+    )
+    .expect("shadowable")]);
+    let xml = shadowed.to_xml().expect("serializable");
+    assert!(
+        xml.contains("precedence=\"runtime_override_wins\""),
+        "the non-default precedence must be persisted: {xml}"
+    );
+    assert_eq!(
+        StateBindingSet::from_xml(&xml).expect("round trip"),
+        shadowed
+    );
+
+    // Spelling the default out is accepted and canonicalised away.
+    let explicit = document(
+        "1",
+        "    <prism_state_binding kind=\"wetness\" layer=\"0\" \
+         parameter=\"film_thickness\" min=\"0\" max=\"200\" precedence=\"bake_only\" />\n",
+    );
+    let decoded = StateBindingSet::from_xml(&explicit).expect("explicit default decodes");
+    assert_eq!(decoded, baked);
+    assert!(
+        !decoded
+            .to_xml()
+            .expect("serializable")
+            .contains("precedence"),
+        "canonical export drops the default attribute"
+    );
+}
+
+/// Precedence is part of the content identity.
+#[test]
+fn content_hash_is_sensitive_to_precedence() {
+    let baked = binding(
+        MaterialStateKind::Wetness,
+        0,
+        LayerParameter::FilmIor,
+        1.0,
+        2.0,
+    );
+    let shadowed = StateBinding::new_with_precedence(
+        MaterialStateKind::Wetness,
+        0,
+        LayerParameter::FilmIor,
+        (1.0, 2.0),
+        StateBindingPrecedence::RuntimeOverrideWins,
+    )
+    .expect("static parameter is bindable");
+
+    // Same kind, target and range; only the precedence differs.
+    assert_eq!(baked.kind(), shadowed.kind());
+    assert_eq!(baked.layer(), shadowed.layer());
+    assert_eq!(baked.parameter(), shadowed.parameter());
+    assert_eq!(baked.range(), shadowed.range());
+    assert_ne!(baked.precedence(), shadowed.precedence());
+    assert_ne!(
+        set_of(&[baked]).content_hash(),
+        set_of(&[shadowed]).content_hash()
+    );
+
+    // Equal precedence and target still hash equally.
+    assert_eq!(
+        set_of(&[shadowed]).content_hash(),
+        set_of(&[shadowed]).content_hash()
+    );
+}
+
+/// An unrecognised precedence is a malformed document, not a silent fallback.
+#[test]
+fn unknown_precedence_value_is_a_malformed_document() {
+    for value in ["runtime_wins_maybe", "", "RuntimeOverrideWins", "bake-only"] {
+        let xml = document(
+            "1",
+            &format!(
+                "    <prism_state_binding kind=\"wetness\" layer=\"0\" \
+                 parameter=\"film_thickness\" min=\"0\" max=\"200\" \
+                 precedence=\"{value}\" />\n"
+            ),
+        );
+        let error = StateBindingSet::from_xml(&xml).expect_err("unknown precedence");
+        assert!(
+            matches!(error, StateBindingError::MalformedDocument { .. }),
+            "expected a malformed document for '{value}', got {error:?}"
+        );
+        assert_eq!(error.code(), "malformed_document");
+    }
+
+    // Omitting the attribute is not malformed: it means `BakeOnly`.
+    let absent = document(
+        "1",
+        "    <prism_state_binding kind=\"wetness\" layer=\"0\" \
+         parameter=\"film_thickness\" min=\"0\" max=\"200\" />\n",
+    );
+    let decoded = StateBindingSet::from_xml(&absent).expect("absent precedence decodes");
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(
+        decoded.iter().next().expect("one binding").precedence(),
+        StateBindingPrecedence::BakeOnly
+    );
+}
+
+// -------------------------------------------------------------------------
 // Hostile documents
 // -------------------------------------------------------------------------
 

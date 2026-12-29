@@ -37,7 +37,7 @@ pub mod reproject;
 pub mod robust;
 pub mod sharpen;
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 use prism_render_architecture::history::InvalidationMask;
 use prism_render_architecture::temporal_upscale::TemporalUpscaleSettings;
 

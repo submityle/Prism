@@ -13,7 +13,7 @@
 //! # Bit-exact parity
 //!
 //! The coverage weight is radial coverage x off-plane falloff x point/surfel
-//! normal agreement; the transcendentals go through [`bevy_math::ops`] (`exp`
+//! normal agreement; the transcendentals go through [`prism_math::ops`] (`exp`
 //! and `powf`), the exact `libm` routines the golden uses, so the mirror and
 //! the golden agree bit-for-bit. The per-point reduction sums each covering
 //! surfel in buffer order — the identical order and associativity as the
@@ -25,7 +25,7 @@
 //! Provenance: standard surfel-coverage gather driven by a coverage kernel; no
 //! Unreal Engine source or derived code.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use crate::gi::surface_cache::gpu::abi::{
     GpuCoveragePoint, GpuCoverageResult, GpuCoverageSurfel, GpuSurfelCoverageParams,

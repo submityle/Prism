@@ -26,11 +26,11 @@
 //!   `(x + y + frame_parity)` is even; the opposite phase is reconstructed.
 //! * Sharpening clamps to the neighbourhood `[min, max]` box (no overshoot) and
 //!   uses a signed amount in `[0, ~1]`.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the value
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the value
 //!   method.  Every function is a deterministic pure function — no RNG, I/O,
 //!   GPU, or `unsafe` — and never produces `NaN`.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Small epsilon guarding weight normalisation against divide-by-zero.
 const EPSILON: f32 = 1.0e-6;

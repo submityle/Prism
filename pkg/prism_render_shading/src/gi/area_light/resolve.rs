@@ -27,7 +27,7 @@
 //!   - degenerate rectangles (`half_width <= 0 || half_height <= 0`) contribute
 //!     nothing.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::area_light::ltc_lut::LtcLut;
 use crate::gi::area_light::polygon::{quad_form_factor, quad_ltc_evaluate, rectangle_points};

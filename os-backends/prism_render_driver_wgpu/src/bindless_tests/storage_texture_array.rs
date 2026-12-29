@@ -144,12 +144,12 @@ fn gpu_binding_array_writes_the_indexed_storage_texture() {
 
     assert_eq!(
         queue.read_texture_rgba8(first, 1, 1),
-        vec![255, 0, 0, 255],
+        Ok(vec![255, 0, 0, 255]),
         "element 0 received the red write"
     );
     assert_eq!(
         queue.read_texture_rgba8(second, 1, 1),
-        vec![0, 255, 0, 255],
+        Ok(vec![0, 255, 0, 255]),
         "element 1 received the green write"
     );
 

@@ -31,11 +31,11 @@
 //!   shadowed (`T_sun = 0`).
 //! * Radiance is spectral linear-RGB, non-negative and finite (never `NaN`);
 //!   transmittance channels stay in `(0, 1]`.
-//! * Transcendental maths goes through [`bevy_math::ops`]. Every function is a
+//! * Transcendental maths goes through [`prism_math::ops`]. Every function is a
 //!   deterministic pure function with no RNG, I/O, GPU, or `unsafe`.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 use super::medium::Atmosphere;
 use super::phase::{cornette_shanks_phase, rayleigh_phase};

@@ -22,7 +22,7 @@
 //!
 //! Everything is plain arithmetic, mirrored bit-for-bit by the GPU twin.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::rgb_to_ycocg;
 

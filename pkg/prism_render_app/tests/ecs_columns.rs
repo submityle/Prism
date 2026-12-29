@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use prism_ecs::archetype::ArchetypeId;
-use prism_ecs::component::{Component, StorageType};
+use prism_ecs::archetype::{ArchetypeId, COLUMN_CHANGE_LOG_CAPACITY};
+use prism_ecs::component::{shared_box_of, Component, ComponentId, Components, StorageType};
 use prism_ecs::entity::Entity;
 use prism_ecs::world::World;
 use prism_render_app::{EcsColumnUploadError, EcsColumnUploadStats, EcsResidentColumns};
@@ -35,6 +35,16 @@ fn row(seed: u32) -> Row {
 #[derive(Clone, Copy)]
 struct Extra([u32; 128]);
 impl Component for Extra {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BatchKey(u32);
+impl Component for BatchKey {
+    const STORAGE: StorageType = StorageType::Shared;
+
+    fn install_storage_glue(components: &mut Components, id: ComponentId) {
+        components.set_shared_box(id, shared_box_of::<Self>());
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -185,7 +195,9 @@ fn roundtrip(
     assert_eq!(view.stride, 512);
     assert_eq!(view.rows, world.archetypes().get(archetype).unwrap().len());
     assert_eq!(
-        queue.read_buffer(view.buffer_id().unwrap(), view.live_bytes()),
+        queue
+            .read_buffer(view.buffer_id().unwrap(), view.live_bytes())
+            .expect("resident-column GPU readback must complete"),
         expected(world, archetype)
     );
 }
@@ -381,7 +393,9 @@ fn real_gpu_dirty_only_upload_preserves_clean_gpu_bytes() {
     let mut bytes = expected(&world, archetype);
     bytes[5 * 512..6 * 512].copy_from_slice(bytemuck::bytes_of(&sentinel));
     assert_eq!(
-        queue.read_buffer(current.buffer_id().unwrap(), current.live_bytes()),
+        queue
+            .read_buffer(current.buffer_id().unwrap(), current.live_bytes())
+            .expect("resident-column dirty upload readback must complete"),
         bytes
     );
     assert!(device.poll_wait());
@@ -408,7 +422,9 @@ fn real_gpu_resident_column_acceptance_matrix() {
     let initial_buffer = initial_view.buffer_id().unwrap();
     let initial_generation = initial_view.generation();
     assert_eq!(
-        queue.read_buffer(initial_buffer, initial_view.live_bytes()),
+        queue
+            .read_buffer(initial_buffer, initial_view.live_bytes())
+            .expect("resident-column initial readback must complete"),
         expected(&world, archetype),
         "initial resident allocation must be readable from the real wgpu device"
     );
@@ -435,7 +451,9 @@ fn real_gpu_resident_column_acceptance_matrix() {
     let mut dirty_expected = expected(&world, archetype);
     dirty_expected[5 * 512..6 * 512].copy_from_slice(bytemuck::bytes_of(&sentinel));
     assert_eq!(
-        queue.read_buffer(initial_buffer, dirty_view.live_bytes()),
+        queue
+            .read_buffer(initial_buffer, dirty_view.live_bytes())
+            .expect("resident-column dirty readback must complete"),
         dirty_expected,
         "dirty upload must preserve clean GPU bytes and update the changed chunk"
     );
@@ -461,7 +479,9 @@ fn real_gpu_resident_column_acceptance_matrix() {
     assert_ne!(grown_view.buffer_id(), Some(initial_buffer));
     assert!(grown_view.generation() > initial_generation);
     assert_eq!(
-        queue.read_buffer(grown_view.buffer_id().unwrap(), grown_view.live_bytes()),
+        queue
+            .read_buffer(grown_view.buffer_id().unwrap(), grown_view.live_bytes())
+            .expect("resident-column growth readback must complete"),
         expected(&world, archetype),
         "growth must initialize the replacement persistent buffer completely"
     );
@@ -495,7 +515,9 @@ fn real_gpu_growth_shrink_swap_remove_empty_and_retained_views() {
         }
     );
     roundtrip(&cache, &queue, &world, archetype);
-    let retained_bytes = queue.read_buffer(old.buffer_id().unwrap(), old.live_bytes());
+    let retained_bytes = queue
+        .read_buffer(old.buffer_id().unwrap(), old.live_bytes())
+        .expect("retained resident-column readback must complete");
 
     world.increment_change_tick();
     entities.push(world.spawn(row(64)));
@@ -514,7 +536,9 @@ fn real_gpu_growth_shrink_swap_remove_empty_and_retained_views() {
     assert_eq!(current.capacity_bytes(), 128 * 512);
     roundtrip(&cache, &queue, &world, archetype);
     assert_eq!(
-        queue.read_buffer(old.buffer_id().unwrap(), old.live_bytes()),
+        queue
+            .read_buffer(old.buffer_id().unwrap(), old.live_bytes())
+            .expect("old resident-column readback must complete"),
         retained_bytes
     );
 
@@ -565,9 +589,144 @@ fn real_gpu_growth_shrink_swap_remove_empty_and_retained_views() {
     assert!(cache.column(archetype).unwrap().generation() > last.generation());
     drop(cache);
     assert_eq!(
-        queue.read_buffer(last.buffer_id().unwrap(), 512),
+        queue
+            .read_buffer(last.buffer_id().unwrap(), 512)
+            .expect("reset resident-column readback must complete"),
         expected(&world, archetype)
     );
+    assert!(device.poll_wait());
+}
+
+#[test]
+fn real_gpu_shared_eviction_preserves_retained_bytes_across_churn_and_journal_gap() {
+    let Some((device, queue)) = gpu() else { return };
+    let mut world = World::new();
+    let anchor = world.spawn(row(50_000));
+    let unrelated = world.spawn(Extra([0; 128]));
+    let first = world.spawn((row(7), BatchKey(7)));
+    // This holder has no uploaded column. Losing it must still invalidate a
+    // previously synchronized empty table with the same shared binding.
+    let holder = world.spawn(BatchKey(7));
+    let anchor_id = arch(&world, anchor);
+    let first_id = arch(&world, first);
+    let mut cache = EcsResidentColumns::<Row>::new(device.clone(), &mut world).unwrap();
+    cache.sync(&queue, &world).unwrap();
+    let anchor_buffer = cache.column(anchor_id).unwrap().buffer_id();
+    let retained = cache.column(first_id).unwrap();
+    let retained_bytes = expected(&world, first_id);
+    assert_eq!(retained.live_bytes(), retained_bytes.len() as u64);
+
+    assert!(world.despawn(first));
+    assert!(world.archetypes().get(first_id).is_some());
+    assert_eq!(
+        cache.sync(&queue, &world).unwrap(),
+        EcsColumnUploadStats::default()
+    );
+    assert_eq!(cache.column(first_id).unwrap().rows, 0);
+    assert!(world.despawn(holder));
+    assert!(world.archetypes().get(first_id).is_none());
+    assert_eq!(
+        cache.sync(&queue, &world).unwrap(),
+        EcsColumnUploadStats::default()
+    );
+    assert!(cache.column(first_id).is_none());
+
+    let mut previous_id = first_id;
+    for seed in 8..39 {
+        let entity = world.spawn((row(seed), BatchKey(seed)));
+        let id = arch(&world, entity);
+        assert!(id > previous_id);
+        assert_eq!(cache.sync(&queue, &world).unwrap().allocations, 1);
+        roundtrip(&cache, &queue, &world, id);
+        assert!(world.despawn(entity));
+        assert!(world.archetypes().get(id).is_none());
+        cache.sync(&queue, &world).unwrap();
+        assert!(cache.column(id).is_none());
+        assert_eq!(cache.column(anchor_id).unwrap().buffer_id(), anchor_buffer);
+        assert_eq!(
+            queue
+                .read_buffer(retained.buffer_id().unwrap(), retained.live_bytes())
+                .expect("retained shared-column readback must complete"),
+            retained_bytes
+        );
+        previous_id = id;
+    }
+    roundtrip(&cache, &queue, &world, anchor_id);
+
+    let final_entity = world.spawn((row(39), BatchKey(39)));
+    let final_id = arch(&world, final_entity);
+    assert!(final_id > previous_id);
+    assert_eq!(cache.sync(&queue, &world).unwrap().allocations, 1);
+    let gap_retained = cache.column(final_id).unwrap();
+    let gap_bytes = expected(&world, final_id);
+    assert_eq!(gap_retained.live_bytes(), gap_bytes.len() as u64);
+    let destination = device.create_buffer(&BufferDescriptor::new(
+        gap_retained.live_bytes(),
+        BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+    ));
+    let mut commands = CommandEncoder::labeled(
+        "retained ECS allocation consumer after shared eviction journal gap",
+    );
+    commands.push_transfer_pass(
+        None,
+        vec![CopyCommand::CopyBufferToBuffer {
+            src: gap_retained.buffer_id().unwrap(),
+            src_offset: 0,
+            dst: destination,
+            dst_offset: 0,
+            size: gap_retained.live_bytes(),
+        }],
+    );
+    // Keep the final column's initial upload pending until this recorded
+    // consumer is submitted after gap reconciliation and cache destruction.
+    assert!(world.despawn(final_entity));
+    assert!(world.archetypes().get(final_id).is_none());
+    // Remove every journal record identifying the evicted column.
+    for write in 0..COLUMN_CHANGE_LOG_CAPACITY {
+        world.get_mut::<Extra>(unrelated).unwrap().0[0] = write as u32;
+    }
+    assert_eq!(
+        cache.sync(&queue, &world).unwrap(),
+        EcsColumnUploadStats {
+            allocations: 0,
+            upload_calls: 1,
+            uploaded_bytes: 512,
+        }
+    );
+    assert_eq!(cache.discovery_stats().full_rebuilds, 1);
+    assert!(cache.column(final_id).is_none());
+    assert_eq!(cache.column(anchor_id).unwrap().buffer_id(), anchor_buffer);
+    let anchor_retained = cache.column(anchor_id).unwrap();
+    let anchor_bytes = expected(&world, anchor_id);
+    drop(cache);
+    queue.submit(&[commands.finish()]);
+    assert_eq!(gap_retained.rows, 1);
+    assert_eq!(gap_retained.live_bytes(), gap_bytes.len() as u64);
+    assert_eq!(
+        queue
+            .read_buffer(destination, gap_retained.live_bytes())
+            .expect("eviction-gap destination readback must complete"),
+        gap_bytes
+    );
+    assert_eq!(
+        queue
+            .read_buffer(
+                anchor_retained.buffer_id().unwrap(),
+                anchor_retained.live_bytes(),
+            )
+            .expect("anchor resident-column readback must complete"),
+        anchor_bytes
+    );
+    assert_eq!(
+        queue
+            .read_buffer(retained.buffer_id().unwrap(), retained.live_bytes())
+            .expect("retained column readback must complete"),
+        retained_bytes
+    );
+    drop(gap_retained);
+    drop(anchor_retained);
+    drop(retained);
+    device.destroy_buffer(destination);
     assert!(device.poll_wait());
 }
 
@@ -779,7 +938,9 @@ fn real_gpu_recreated_tail_chunk_preserves_clean_front_chunk() {
     let mut bytes = expected(&world, archetype);
     bytes[5 * 512..6 * 512].copy_from_slice(bytemuck::bytes_of(&sentinel));
     assert_eq!(
-        queue.read_buffer(after.buffer_id().unwrap(), after.live_bytes()),
+        queue
+            .read_buffer(after.buffer_id().unwrap(), after.live_bytes())
+            .expect("archetype migration readback must complete"),
         bytes
     );
     assert_eq!(
@@ -802,7 +963,9 @@ fn real_gpu_snapshot_reset_and_replacement_device_roundtrip() {
     *world.get_mut::<Row>(entities[10]).unwrap() = row(12345);
     cache.sync(&queue, &world).unwrap();
     let before = cache.column(archetype).unwrap();
-    let previous_bytes = queue.read_buffer(before.buffer_id().unwrap(), before.live_bytes());
+    let previous_bytes = queue
+        .read_buffer(before.buffer_id().unwrap(), before.live_bytes())
+        .expect("snapshot source readback must complete");
     world.restore(&snapshot);
     // Restore changes the world's archetype generation. Even reused ids/ticks
     // must automatically invalidate allocation and structural history.
@@ -813,7 +976,9 @@ fn real_gpu_snapshot_reset_and_replacement_device_roundtrip() {
     assert!(cache.column(restored_archetype).unwrap().generation() > before.generation());
     roundtrip(&cache, &queue, &world, restored_archetype);
     assert_eq!(
-        queue.read_buffer(before.buffer_id().unwrap(), before.live_bytes()),
+        queue
+            .read_buffer(before.buffer_id().unwrap(), before.live_bytes())
+            .expect("pre-replacement resident-column readback must complete"),
         previous_bytes
     );
 
@@ -828,7 +993,9 @@ fn real_gpu_snapshot_reset_and_replacement_device_roundtrip() {
     roundtrip(&cache, &replacement_queue, &world, restored_archetype);
     // The old view still resolves through the original device after replacement.
     assert_eq!(
-        queue.read_buffer(before.buffer_id().unwrap(), before.live_bytes()),
+        queue
+            .read_buffer(before.buffer_id().unwrap(), before.live_bytes())
+            .expect("old-device resident-column readback must complete"),
         previous_bytes
     );
     assert!(device.poll_wait());
@@ -875,7 +1042,9 @@ fn real_gpu_compact_layout_new_archetype_and_partial_tail() {
         })
         .collect();
     assert_eq!(
-        queue.read_buffer(view.buffer_id().unwrap(), view.live_bytes()),
+        queue
+            .read_buffer(view.buffer_id().unwrap(), view.live_bytes())
+            .expect("compact-column initial readback must complete"),
         initial
     );
 
@@ -892,7 +1061,9 @@ fn real_gpu_compact_layout_new_archetype_and_partial_tail() {
     let mut updated = initial;
     updated[99 * 12..].copy_from_slice(bytemuck::bytes_of(&Compact([7, 9, 11])));
     assert_eq!(
-        queue.read_buffer(view.buffer_id().unwrap(), view.live_bytes()),
+        queue
+            .read_buffer(view.buffer_id().unwrap(), view.live_bytes())
+            .expect("compact-column dirty readback must complete"),
         updated
     );
 }
@@ -932,7 +1103,9 @@ fn real_gpu_recorded_consumer_survives_growth_reset_and_cache_drop() {
     drop(cache);
     queue.submit(&[commands.finish()]);
     assert_eq!(
-        queue.read_buffer(destination, retained.live_bytes()),
+        queue
+            .read_buffer(destination, retained.live_bytes())
+            .expect("recorded consumer destination readback must complete"),
         original_bytes
     );
     drop(retained);
@@ -1411,12 +1584,15 @@ mod automatic_recovery {
             expected,
             "replacement software device contains the complete resident column"
         );
-        let write_count = writes.len();
         drop(writes);
+        // Other render stages may upload their own buffers every frame. Only
+        // resident-column writes belong to this extraction/recovery contract.
+        let column_write_count = replacement.column_write_count();
+        assert_eq!(column_write_count, 3, "two Row spans and one Compact span");
         app.update();
         assert_eq!(report::<Row>(&app), Ok(EcsColumnUploadStats::default()));
         assert_eq!(report::<Compact>(&app), Ok(EcsColumnUploadStats::default()));
-        assert_eq!(replacement.writes.lock().unwrap().len(), write_count);
+        assert_eq!(replacement.column_write_count(), column_write_count);
         assert_eq!(old.write_count(old_buffer), 3);
 
         // Loss on an otherwise clean frame also removes all bindable cache rows.
@@ -1427,7 +1603,7 @@ mod automatic_recovery {
             .resource::<EcsResidentColumns<Row>>()
             .column(archetype)
             .is_none());
-        assert_eq!(replacement.writes.lock().unwrap().len(), write_count);
+        assert_eq!(replacement.column_write_count(), column_write_count);
         app.update();
         app.update();
         assert_eq!(generation(&app), 2);

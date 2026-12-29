@@ -40,6 +40,7 @@
 //! resident page.
 
 use bevy_math::{Mat4, UVec2, Vec2, Vec3, Vec4};
+use prism_math::Vec3 as MathVec3;
 use prism_render_shading::{ClipmapConfig, ReceiverProjection};
 
 /// Floor on a page's world edge, guarding the `2 / size` scale against a
@@ -72,15 +73,16 @@ pub(crate) fn page_light_projection(
 ) -> Mat4 {
     // Reuse the sampler's basis constructor so both sides span the light plane
     // with the identical (light_right, light_up) frame for a given direction.
-    let projection = ReceiverProjection::from_light_direction(light_direction, Vec3::ZERO, 0.0);
+    let math_direction = MathVec3::new(light_direction.x, light_direction.y, light_direction.z);
+    let projection = ReceiverProjection::from_light_direction(math_direction, MathVec3::ZERO, 0.0);
     let light_right = projection.light_right;
     let light_up = projection.light_up;
     // The forward (depth) axis, derived exactly as `from_light_direction` does
     // internally, so it completes the orthonormal (light_right, light_up) frame.
     let light_forward = {
-        let dir = light_direction.normalize_or_zero();
-        if dir == Vec3::ZERO {
-            Vec3::NEG_Y
+        let dir = math_direction.normalize_or_zero();
+        if dir == MathVec3::ZERO {
+            MathVec3::NEG_Y
         } else {
             dir
         }

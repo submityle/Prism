@@ -34,7 +34,7 @@
 //!   set to `1.0` and [`LightSample::is_delta`] is `true`, the convention the
 //!   MIS layer uses to force a unit weight.
 //! * All math is `f32` to mirror the GPU twin; transcendental calls go through
-//!   [`bevy_math::ops`] and `sqrt` through the inherent method.
+//!   [`prism_math::ops`] and `sqrt` through the inherent method.
 //! * Every routine is defensive: non-finite inputs, zero radius / area, a
 //!   coincident origin, an origin inside a sphere, and back-facing area samples
 //!   are all handled by a deterministic, non-negative fallback.  No routine
@@ -42,8 +42,8 @@
 //! * All functions are deterministic pure functions: no RNG, no I/O, no GPU,
 //!   no global state and no `unsafe`.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::{PI, TAU};
+use prism_math::{ops, Vec3};
 
 use crate::gi::sample::mapping::{concentric_disk, orthonormal_basis};
 

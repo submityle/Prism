@@ -73,10 +73,25 @@ pub struct Limits {
     pub max_bind_groups: u32,
     /// The maximum bindings per bind group.
     pub max_bindings_per_bind_group: u32,
+    /// The maximum storage-buffer bindings visible to one shader stage,
+    /// summed across all bind groups. This is independent of bindings per group.
+    pub max_storage_buffers_per_shader_stage: u32,
     /// The maximum uniform buffer binding size in bytes.
     pub max_uniform_buffer_binding_size: u64,
     /// The maximum storage buffer binding size in bytes.
     pub max_storage_buffer_binding_size: u64,
+    /// The maximum size of one buffer allocation in bytes.
+    pub max_buffer_size: u64,
+    /// Required byte alignment for the offset of a uniform-buffer binding.
+    ///
+    /// `1` means that every byte offset is valid. Dynamic uniform-buffer
+    /// arenas must pad each suballocation start to this boundary.
+    pub min_uniform_buffer_offset_alignment: u32,
+    /// Required byte alignment for the offset of a storage-buffer binding.
+    ///
+    /// `1` means that every byte offset is valid. Devices commonly require
+    /// `256`; GPU allocators must pad suballocation starts to this boundary.
+    pub min_storage_buffer_offset_alignment: u32,
     /// The maximum number of vertex buffers.
     pub max_vertex_buffers: u32,
     /// The maximum number of vertex attributes across all buffers.
@@ -102,8 +117,12 @@ impl Limits {
             max_texture_array_layers: 256,
             max_bind_groups: 4,
             max_bindings_per_bind_group: 1000,
+            max_storage_buffers_per_shader_stage: 8,
             max_uniform_buffer_binding_size: 64 * 1024,
             max_storage_buffer_binding_size: 128 * 1024 * 1024,
+            max_buffer_size: 256 * 1024 * 1024,
+            min_uniform_buffer_offset_alignment: 256,
+            min_storage_buffer_offset_alignment: 256,
             max_vertex_buffers: 8,
             max_vertex_attributes: 16,
             max_color_attachments: 8,
@@ -122,8 +141,12 @@ impl Limits {
             max_texture_array_layers: 2048,
             max_bind_groups: 8,
             max_bindings_per_bind_group: 1_000_000,
+            max_storage_buffers_per_shader_stage: 16,
             max_uniform_buffer_binding_size: 64 * 1024,
             max_storage_buffer_binding_size: 2 * 1024 * 1024 * 1024,
+            max_buffer_size: 2 * 1024 * 1024 * 1024,
+            min_uniform_buffer_offset_alignment: 256,
+            min_storage_buffer_offset_alignment: 256,
             max_vertex_buffers: 16,
             max_vertex_attributes: 32,
             max_color_attachments: 8,
@@ -142,8 +165,15 @@ impl Limits {
             && self.max_texture_array_layers >= required.max_texture_array_layers
             && self.max_bind_groups >= required.max_bind_groups
             && self.max_bindings_per_bind_group >= required.max_bindings_per_bind_group
+            && self.max_storage_buffers_per_shader_stage
+                >= required.max_storage_buffers_per_shader_stage
             && self.max_uniform_buffer_binding_size >= required.max_uniform_buffer_binding_size
             && self.max_storage_buffer_binding_size >= required.max_storage_buffer_binding_size
+            && self.max_buffer_size >= required.max_buffer_size
+            && self.min_uniform_buffer_offset_alignment
+                <= required.min_uniform_buffer_offset_alignment
+            && self.min_storage_buffer_offset_alignment
+                <= required.min_storage_buffer_offset_alignment
             && self.max_vertex_buffers >= required.max_vertex_buffers
             && self.max_vertex_attributes >= required.max_vertex_attributes
             && self.max_color_attachments >= required.max_color_attachments
@@ -194,4 +224,29 @@ pub enum Backend {
     Dx12,
     /// WebGPU / wgpu.
     WebGpu,
+}
+
+#[cfg(test)]
+mod storage_binding_limit_tests {
+    use super::Limits;
+
+    #[test]
+    fn storage_buffer_stage_limit_is_an_independent_requirement() {
+        let required = Limits {
+            max_storage_buffers_per_shader_stage: 11,
+            ..Limits::baseline()
+        };
+        let limited = Limits {
+            max_bindings_per_bind_group: 1_000_000,
+            ..Limits::baseline()
+        };
+        assert!(!limited.satisfies(&required));
+        assert!(!Limits {
+            max_storage_buffers_per_shader_stage: 10,
+            ..required
+        }
+        .satisfies(&required));
+        assert!(required.satisfies(&required));
+        assert!(Limits::desktop().satisfies(&required));
+    }
 }

@@ -384,11 +384,14 @@ pub struct EcsColumnUploadStats {
 
 /// Source-side work of the last successful sync, separate from upload bytes.
 /// Full baseline/restore/log-gap and allocation growth are intentionally NOT
-/// strict change-volume paths. Normal discovery costs O(events since cursor),
-/// with ordered sparse sets adding O(log affected archetypes/chunks) bookkeeping.
+/// strict change-volume paths. Normal discovery uses component revision indexes
+/// and costs O(selected writes + structural events), excluding index searches,
+/// plus cached empty shared archetypes when an eviction is observed. Ordered
+/// sparse sets add O(log affected archetypes/chunks) bookkeeping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EcsColumnDiscoveryStats {
-    /// All source journal events read, including unrelated component writes.
+    /// Selected component/structural records read, before chunk-run compression.
+    /// Unrelated component writes are not scanned or counted.
     pub events_read: usize,
     /// Discovery table lookups/iteration visits; payload addressing is separate.
     pub archetypes_visited: usize,
@@ -415,7 +418,7 @@ impl Drop for OwnedBuffer {
 
 /// A retained GPU allocation and a snapshot of its live row extent.
 ///
-/// Clones keep the allocation alive across growth, reset, or cache destruction.
+/// Clones keep the allocation alive across growth, eviction, reset, or cache destruction.
 /// Retain this value alongside bind groups/recorded work until they are retired.
 /// In-place uploads change its bytes; row/length metadata is for the sync that
 /// produced this view. Refresh the view each frame, and bind only `live_bytes()`.
@@ -466,9 +469,11 @@ struct ColumnState {
 /// component-id keyed buffer would alias unrelated archetypes. The render world
 /// can own this cache while `sync` borrows the authoritative source world during
 /// extraction. [`register_gpu_column`] installs automatic plugin synchronization.
-/// A non-destructive revision journal discovers writes AND structural edits
-/// without scanning clean archetypes/chunks. Independent cursors see same-tick
-/// writes. Structural events also invalidate recycled physical block addresses.
+/// A component-indexed, non-destructive journal discovers writes AND structural edits
+/// without scanning clean populated archetypes/chunks. Observed evictions also
+/// check cached empty shared archetypes that may have lost their last holder
+/// elsewhere. Independent cursors see same-tick writes. Structural events also
+/// invalidate recycled physical block addresses.
 /// Restore, reset and journal gaps rebuild a full baseline; growth uploads every
 /// live chunk of the affected newly allocated buffer.
 pub struct EcsResidentColumns<T: Component + Pod> {
@@ -478,6 +483,7 @@ pub struct EcsResidentColumns<T: Component + Pod> {
     component: ComponentId,
     cursor: Option<ColumnChangeCursor>,
     columns: BTreeMap<ArchetypeId, ColumnState>,
+    empty_shared_columns: BTreeSet<ArchetypeId>,
     generation: u64,
     discovery: EcsColumnDiscoveryStats,
     marker: PhantomData<T>,
@@ -501,6 +507,7 @@ impl<T: Component + Pod> EcsResidentColumns<T> {
             component,
             cursor: None,
             columns: BTreeMap::new(),
+            empty_shared_columns: BTreeSet::new(),
             generation: 0,
             discovery: EcsColumnDiscoveryStats::default(),
             marker: PhantomData,
@@ -508,6 +515,8 @@ impl<T: Component + Pod> EcsResidentColumns<T> {
     }
 
     /// Retain the allocation and current row extent for one source archetype.
+    /// A successful sync removes permanently evicted archetypes from the cache;
+    /// previously exported views retain their allocation and row metadata.
     pub fn column(&self, archetype: ArchetypeId) -> Option<ResidentEcsColumn> {
         self.columns
             .get(&archetype)
@@ -523,6 +532,7 @@ impl<T: Component + Pod> EcsResidentColumns<T> {
     /// data. Previously exported views retain their own allocations.
     pub fn reset(&mut self) {
         self.columns.clear();
+        self.empty_shared_columns.clear();
         self.cursor = None;
     }
 
@@ -564,12 +574,11 @@ impl<T: Component + Pod> EcsResidentColumns<T> {
             .capabilities()
             .limits
             .max_storage_buffer_binding_size;
-        let changes =
-            world
-                .archetypes()
-                .column_changes_since(if replaced { None } else { self.cursor });
+        let changes = world
+            .archetypes()
+            .column_chunks_since(if replaced { None } else { self.cursor }, self.component);
         let mut discovery = EcsColumnDiscoveryStats {
-            events_read: changes.events.len(),
+            events_read: changes.records_scanned,
             full_rebuilds: usize::from(changes.gap),
             ..Default::default()
         };
@@ -582,12 +591,10 @@ impl<T: Component + Pod> EcsResidentColumns<T> {
                 }
             }
         } else {
-            for event in &changes.events {
-                if event.component.is_none() || event.component == Some(self.component) {
-                    let chunks = affected.entry(event.archetype).or_default();
-                    if let Some(chunk) = event.chunk {
-                        chunks.insert(chunk);
-                    }
+            for event in changes.iter() {
+                let chunks = affected.entry(event.archetype).or_default();
+                if let Some(chunk) = event.chunk {
+                    chunks.insert(chunk);
                 }
             }
         }
@@ -595,9 +602,11 @@ impl<T: Component + Pod> EcsResidentColumns<T> {
         // Validate ALL affected capacities before mutating state/acknowledging
         // the cursor. An error is retryable without silently losing the delta.
         let mut capacities = BTreeMap::new();
+        let mut evicted = BTreeSet::new();
         for &id in affected.keys() {
             discovery.archetypes_visited += 1;
             let Some(archetype) = world.archetypes().get(id) else {
+                evicted.insert(id);
                 continue;
             };
             let table = archetype.table();
@@ -638,6 +647,26 @@ impl<T: Component + Pod> EcsResidentColumns<T> {
         if replaced {
             self.reset();
             self.world_generation = world.archetype_generation();
+        } else if changes.gap {
+            // A gap cannot name removed IDs. The validated baseline contains
+            // every live table for this component, including live empty tables.
+            self.columns.retain(|id, _| capacities.contains_key(id));
+            self.empty_shared_columns
+                .retain(|id| capacities.contains_key(id));
+        } else if !evicted.is_empty() {
+            // Releasing the last shared holder can also evict tables that were
+            // already empty at an earlier sync. Their own row-removal events
+            // have been acknowledged, so check those cached IDs as well.
+            for &id in &self.empty_shared_columns {
+                discovery.archetypes_visited += 1;
+                if world.archetypes().get(id).is_none() {
+                    evicted.insert(id);
+                }
+            }
+            for id in evicted {
+                self.columns.remove(&id);
+                self.empty_shared_columns.remove(&id);
+            }
         }
         let mut stats = EcsColumnUploadStats::default();
         for (id, chunks) in affected {
@@ -656,6 +685,11 @@ impl<T: Component + Pod> EcsResidentColumns<T> {
                 buffer: None,
             });
             state.rows = table.len();
+            if state.rows == 0 && !archetype.shared_bindings().is_empty() {
+                self.empty_shared_columns.insert(id);
+            } else {
+                self.empty_shared_columns.remove(&id);
+            }
             if stride == 0 {
                 continue; // markers have rows, but never allocate or upload
             }

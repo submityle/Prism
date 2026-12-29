@@ -392,7 +392,7 @@ impl Harness {
         });
         // No imports: this production WESL file is WGSL with immediates. Strip
         // WESL module docs only; preserve every declaration and entry point.
-        let source = include_str!("../../src/shaders/material_classification.wesl")
+        let source = prism_render_material::shaders::MATERIAL_CLASSIFICATION_SHADER_SOURCE
             .lines()
             .filter(|line| !line.trim_start().starts_with("//!"))
             .collect::<Vec<_>>()
@@ -850,6 +850,58 @@ fn assert_cpu_rejections(fixture: &Fixture) {
                 .work
                 .is_empty());
         }
+    }
+}
+
+#[test]
+fn production_material_shader_registry_matches_exported_sources_without_a_gpu() {
+    use bevy_app::App;
+    use bevy_asset::io::embedded::EmbeddedAssetRegistry;
+    use prism_render_material::shaders::{
+        MATERIAL_CLASSIFICATION_SHADER_SOURCE, MATERIAL_SAMPLE_SHADER_SOURCE,
+        MATERIAL_SHADER_SOURCE, MATERIAL_UNPACK_SHADER_SOURCE,
+        MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+    };
+    use std::path::Path;
+
+    // Exercise the real plugin registration, without a render sub-app or GPU.
+    // These are the classifier and the material modules linked by the reference
+    // shading-resolve harness, not copies from the former scene-owned paths.
+    let mut app = App::new();
+    app.init_resource::<EmbeddedAssetRegistry>()
+        .add_plugins(prism_render_scene::PrismMaterialPlugin);
+    let registry = app.world().resource::<EmbeddedAssetRegistry>();
+    for (path, source) in [
+        (
+            "prism_render_material/shaders/material_classification.wesl",
+            MATERIAL_CLASSIFICATION_SHADER_SOURCE,
+        ),
+        (
+            "prism_render_material/shaders/material.wesl",
+            MATERIAL_SHADER_SOURCE,
+        ),
+        (
+            "prism_render_material/shaders/material_sample.wesl",
+            MATERIAL_SAMPLE_SHADER_SOURCE,
+        ),
+        (
+            "prism_render_material/shaders/material_virtual_texture.wesl",
+            MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+        ),
+        (
+            "prism_render_material/shaders/material_unpack.wesl",
+            MATERIAL_UNPACK_SHADER_SOURCE,
+        ),
+    ] {
+        // Extract from this test-local registry to inspect the registered bytes.
+        // Registry paths omit the embedded:// asset-source prefix.
+        let registered = registry
+            .remove_asset(Path::new(path))
+            .unwrap_or_else(|| panic!("missing production shader registration: embedded://{path}"));
+        assert!(
+            registered.value() == source.as_bytes(),
+            "production registration differs from exported shader source: embedded://{path}"
+        );
     }
 }
 

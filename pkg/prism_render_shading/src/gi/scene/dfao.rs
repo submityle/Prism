@@ -36,7 +36,7 @@
 //! * **Determinism / safety.** Pure function, no RNG/IO/GPU/global state, no
 //!   `unsafe`; every divisor is guarded and the output can never be `NaN`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use super::mesh_sdf::MeshSdf;
 
@@ -219,7 +219,7 @@ pub fn cone_trace_ao(sdf: &MeshSdf, origin: Vec3, normal: Vec3, cfg: &AoConfig) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::UVec3;
+    use prism_math::UVec3;
 
     /// A field whose only geometry is far above the probe region, with enough
     /// padding that the origin sits inside the lattice in genuinely open space

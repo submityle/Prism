@@ -30,7 +30,7 @@
 //!   count plus a minimum step guarantee termination; non-finite samples abort
 //!   the march rather than looping.  Every result is finite.
 //! * **Transcendental math.** [`soft_shadow_k`] needs a tangent and routes it
-//!   through [`bevy_math::ops`] (`ops::tan`); the angular radius is clamped to
+//!   through [`prism_math::ops`] (`ops::tan`); the angular radius is clamped to
 //!   a sensible open interval so the tangent is finite and non-zero and the
 //!   reciprocal never divides by zero.  No `f32::tan`-style free function is
 //!   used.
@@ -42,7 +42,7 @@
 //! * Inigo Quilez, "raymarching distance fields" (2008),
 //!   <https://iquilezles.org/articles/raymarchingdf/>.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Hard cap on marching iterations; backstop against a non-advancing scene.
 const MAX_STEPS: u32 = 256;

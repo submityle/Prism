@@ -1,10 +1,10 @@
 use super::*;
 use crate::backend::capability::Capability;
-use crate::frame_graph::ResourceLifetime;
 use crate::shader_package::{
     ArtifactDigest, ModuleIdentity, PermutationKey, PermutationSelector, PermutationSpace,
     ShaderPackageId,
 };
+use prism_render_graph::frame_graph::ResourceLifetime;
 use std::collections::BTreeMap;
 
 use super::builtins::{

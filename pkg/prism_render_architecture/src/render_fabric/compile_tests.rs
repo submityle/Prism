@@ -1,5 +1,6 @@
 use super::*;
-use crate::{frame_graph::*, gpu_scene::SceneHandle, motion::MotionSource};
+use crate::{gpu_scene::SceneHandle, motion::MotionSource};
+use prism_render_graph::frame_graph::*;
 use prism_render_graph::{ExecutionPlan, LogicalResource};
 
 const ROOT: FeatureId = FeatureId(700);
@@ -128,6 +129,14 @@ fn compile_fixture(limits: GraphLimits) -> Result<CompiledFeatureGraph, FabricCo
         ],
     )?
     .compile(&select(&catalog), 10, &[], &[], limits)
+}
+
+#[test]
+fn default_templates_preserve_builtin_object_scope_contract() {
+    let catalog = builtin_catalog().expect("built-in catalog is valid");
+    assert!(!catalog.object_accesses().is_empty());
+    ResourceTemplates::new(&catalog, builtin_resource_templates())
+        .expect("default construction must retain catalog object accesses");
 }
 
 #[test]
@@ -2364,6 +2373,7 @@ mod object_instances {
             .map(|(pass, ordinal, role)| ObjectResourceAccess {
                 pass: PassKey(pass),
                 ordinal,
+                domain: None,
                 role,
                 layout: ObjectLayoutPolicy::Sized { max_bytes: 256 },
             })
@@ -2483,6 +2493,7 @@ mod object_instances {
             .map(|(pass, ordinal, role)| ObjectResourceAccess {
                 pass: PassKey(pass),
                 ordinal,
+                domain: None,
                 role,
                 layout,
             })
@@ -2784,6 +2795,7 @@ mod object_instances {
             .map(|id| ObjectResourceAccess {
                 pass: PassKey(id),
                 ordinal: 0,
+                domain: None,
                 role: ROLE,
                 layout: ObjectLayoutPolicy::Exact,
             })

@@ -22,7 +22,9 @@ struct RouteParams {
     _pad: vec3<u32>,
 }
 
-@group(0) @binding(0) var<storage, read> control: array<u32>;
+// Renderer control is a fixed 16-byte ABI: visible count, source-range start,
+// source-range end, and emitter identity.
+@group(0) @binding(0) var<storage, read> control: array<u32, 4>;
 @group(0) @binding(1) var<storage, read_write> sprite_args: SpriteArgs;
 @group(0) @binding(2) var<storage, read_write> indexed_args: IndexedArgs;
 @group(0) @binding(3) var<uniform> route: RouteParams;

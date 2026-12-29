@@ -262,6 +262,25 @@ fn limits_satisfies_and_tiers() {
 }
 
 #[test]
+fn limits_satisfies_prefers_smaller_uniform_offset_alignment() {
+    let required = Limits {
+        min_uniform_buffer_offset_alignment: 128,
+        ..Limits::baseline()
+    };
+    let more_permissive = Limits {
+        min_uniform_buffer_offset_alignment: 64,
+        ..required
+    };
+    let less_permissive = Limits {
+        min_uniform_buffer_offset_alignment: 256,
+        ..required
+    };
+
+    assert!(more_permissive.satisfies(&required));
+    assert!(!less_permissive.satisfies(&required));
+}
+
+#[test]
 fn device_capabilities_supports() {
     let caps = DeviceCapabilities {
         backend: Backend::Vulkan,

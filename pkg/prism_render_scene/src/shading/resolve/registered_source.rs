@@ -34,7 +34,9 @@ pub(super) fn catalogue(
             .map_err(|_| LinkError::InvalidTable)?;
         let entry = tables.program(index).map_err(|_| LinkError::InvalidTable)?;
         if let ProgramRef::Registered(id) = entry.program() {
-            let compiled = entry.compiled_entry();
+            let compiled = entry
+                .compiled_entry()
+                .ok_or(LinkError::MissingSource(id.0))?;
             if compiled.response_source().is_none() {
                 return Err(LinkError::MissingSource(id.0));
             }
@@ -110,7 +112,7 @@ pub(super) fn functions(modules: &[RegisteredModule<'_>]) -> Result<String, Link
             ));
         }
     }
-    source.push_str("fn registered_evaluate(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData, program_id: u32, permutation_low: u32, permutation_high: u32) -> RegisteredResponse {\nvar invalid: RegisteredResponse;\nif permutation_high != 0u { return invalid; }\nswitch program_id {\n");
+    source.push_str("fn registered_evaluate(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData, program_id: u32, permutation_low: u32, permutation_high: u32) -> RegisteredResponse {\nvar invalid: RegisteredResponse;\n// Keep unresolved dispatch fail-closed after packing: the scene admission guard\n// rejects this quiet NaN instead of treating a zero-initialized record as valid.\ninvalid.direct = vec3<f32>(bitcast<f32>(0x7fc00000u), 0.0, 0.0);\nif permutation_high != 0u { return invalid; }\nswitch program_id {\n");
     for module in modules {
         source.push_str(&format!(
             "case {}u: {{ switch permutation_low {{\n",
@@ -220,6 +222,13 @@ mod tests {
         }
     }
     #[test]
+    fn unresolved_dispatch_is_nan_marked_for_scene_admission() {
+        let source = functions(&[]).expect("empty catalogue still emits a dispatch");
+        assert!(source.contains("invalid.direct = vec3<f32>(bitcast<f32>(0x7fc00000u), 0.0, 0.0);"));
+        assert!(source.contains("default: { return invalid; }"));
+    }
+
+    #[test]
     fn full_surface_abi_tracks_every_scene_field() {
         for (source, scene, abi) in [
             (
@@ -233,12 +242,12 @@ mod tests {
                 "RegisteredFrame",
             ),
             (
-                include_str!("../../shaders/material.wesl"),
+                prism_render_material::shaders::MATERIAL_SHADER_SOURCE,
                 "PrismSurfaceParameters",
                 "RegisteredParameters",
             ),
             (
-                include_str!("../../shaders/material.wesl"),
+                prism_render_material::shaders::MATERIAL_SHADER_SOURCE,
                 "PrismMaterialHeader",
                 "RegisteredHeader",
             ),

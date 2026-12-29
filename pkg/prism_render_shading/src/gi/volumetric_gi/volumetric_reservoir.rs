@@ -40,9 +40,9 @@
 //! * All weights and radiances are finite and non-negative; every division is
 //!   guarded, inheriting the reservoir reference's `NaN`-free guarantees.
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
-//!   and no `unsafe`.  Transcendental maths goes through [`bevy_math::ops`].
+//!   and no `unsafe`.  Transcendental maths goes through [`prism_math::ops`].
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use super::scattering::{beer_lambert, henyey_greenstein};
 use crate::gi::screen_probe::restir::{luminance, Reservoir};
@@ -343,7 +343,7 @@ mod tests {
         let expected = Vec3::new(3.0, 1.0, 0.5) * scale;
         assert!(
             (out - expected).abs().max_element() < 1e-6,
-            "out={out} exp={expected}"
+            "out={out:?} exp={expected:?}"
         );
     }
 
@@ -394,7 +394,7 @@ mod tests {
         let avg = acc / trials as f32;
         assert!(
             (avg - exact).abs().max_element() < 5e-2,
-            "avg={avg} exact={exact}"
+            "avg={avg:?} exact={exact:?}"
         );
     }
 

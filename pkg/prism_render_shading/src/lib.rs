@@ -50,17 +50,18 @@ mod measured_brdf;
 mod measured_lobe;
 mod motion_blur;
 mod oit;
-// The conformance oracle is a *test* artifact (§4.5 constraint 1 / roadmap
-// P2-f): it exists to be compared against, so it is compiled only for tests and
-// adds nothing to the shipping shading binary.
+// The conformance oracle is an independent specification transcription. It is
+// kept out of the production response path and is exposed only as a reference
+// API for validation harnesses.
 pub mod custom_response;
-#[cfg(test)]
 mod openpbr_reference;
 mod ordered_dither;
 mod outline;
 mod posterize;
 mod punctual;
 mod quality;
+pub mod reference;
+pub mod reference_pt_adapter;
 mod resolve;
 pub mod response_output;
 mod schlick_bias_table;
@@ -205,9 +206,9 @@ pub use light_routing::{
 };
 pub use lighting::{
     evaluate_principled_direct, evaluate_principled_direct_channels,
-    evaluate_principled_direct_channels_with, evaluate_principled_direct_with, glint_shade_seed,
-    linear_furnace_response, principled_pre, DirectLightSample, PrincipledDirectChannels,
-    PrincipledPre, ShadingFrame, SurfaceSample,
+    evaluate_principled_direct_channels_with, evaluate_principled_direct_channels_with_budget,
+    evaluate_principled_direct_with, glint_shade_seed, linear_furnace_response, principled_pre,
+    DirectLightSample, PrincipledDirectChannels, PrincipledPre, ShadingFrame, SurfaceSample,
 };
 pub use lobe_sampling::{
     lobe_blue_noise_1d, lobe_blue_noise_2d, lobe_clamp_unit, lobe_estimate, lobe_estimator_weight,
@@ -248,6 +249,7 @@ pub use posterize::{
 };
 pub use punctual::PunctualLight;
 pub use quality::{LobeSampleBudget, ShadingQuality};
+pub use reference::{LayeredReferenceValue, PrincipledReference};
 pub use response_output::{
     blend_responses, evaluate_response_pair, validate_response_composition_inputs, AlphaMergeRule,
     Auxiliary, AuxiliaryMergeRule, AuxiliaryMergeRules, AuxiliaryValue, CompositionError,
@@ -263,7 +265,8 @@ pub use gi::sky_lut::multiscatter_lut::bake_multiscatter_lut_for_budget;
 pub use gi::subsurface::preintegrated::preintegrated_diffuse_for_budget;
 pub use gi::translucency::diffusion::profile_radial_energy_for_budget as diffusion_profile_radial_energy_for_budget;
 pub use resolve::{
-    resolve_pixel, resolve_pixel_with_cpu_responses, surface_sample_from_parameters,
+    evaluate_unlit_response, principled_area_contribution, resolve_pixel,
+    resolve_pixel_with_cpu_responses, surface_sample_from_parameters, AreaLight, AreaLightShape,
     DirectionalLight, LightingEnvironment, ResolveError, ResolveInput, ResolvedPixel,
     IDENTITY_WORLD_FROM_LOCAL,
 };
@@ -306,7 +309,7 @@ pub use stylized::{
     evaluate_stylized_direct, evaluate_toon_direct, StylizedParams, STYLIZED_LOBE_NAME,
 };
 pub use stylized_hair::{evaluate_stylized_hair_direct, StylizedHairParams};
-pub use subsurface::evaluate_subsurface_direct;
+pub use subsurface::{evaluate_subsurface_direct, evaluate_subsurface_direct_with_budget};
 pub use surface::{
     reconstruct_surface, GpuShadingPrimitive, GpuShadingVertex, SurfaceReconstructionError,
     SurfaceReconstructionFlags, SurfaceReconstructionInput, SurfaceSampleGeometry,

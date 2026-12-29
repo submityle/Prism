@@ -441,6 +441,17 @@ impl RenderGraph {
             .flatten()
     }
 
+    /// Returns the import payload for any valid SSA version of an imported
+    /// texture. Native graph appenders use this when a host pass must reuse
+    /// the latest version written earlier in the same graph.
+    #[must_use]
+    pub fn imported_texture_resource(&self, handle: TextureHandle) -> Option<ImportedTexture> {
+        let texture = self.textures.get(handle.resource().get() as usize)?;
+        (handle.version() <= texture.version)
+            .then_some(texture.imported)
+            .flatten()
+    }
+
     /// Returns the declaration for a buffer handle owned by this graph.
     ///
     /// Native graph appenders use this to authenticate a graph-local mapping
@@ -456,6 +467,17 @@ impl RenderGraph {
     pub fn imported_buffer(&self, handle: BufferHandle) -> Option<ImportedBuffer> {
         let buffer = self.buffers.get(handle.resource().get() as usize)?;
         (handle.version() == 0).then_some(buffer.imported).flatten()
+    }
+
+    /// Returns the import payload for any valid SSA version of an imported
+    /// buffer. Native graph appenders use this when a host pass must reuse the
+    /// latest version written earlier in the same graph.
+    #[must_use]
+    pub fn imported_buffer_resource(&self, handle: BufferHandle) -> Option<ImportedBuffer> {
+        let buffer = self.buffers.get(handle.resource().get() as usize)?;
+        (handle.version() <= buffer.version)
+            .then_some(buffer.imported)
+            .flatten()
     }
 
     /// Pins an external owner through declaration, recording and GPU retirement.

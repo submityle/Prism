@@ -209,6 +209,19 @@ impl PermutationSelector {
             coords: self.coords,
         }
     }
+
+    /// Finalizes the selector against its owning space.
+    ///
+    /// A selector is only a coordinate accumulator; it does not know the
+    /// number of options on each axis while it is being built.  Production
+    /// bindings must therefore validate the finished key at the package
+    /// boundary instead of carrying an unchecked coordinate list into a PSO
+    /// identity.
+    pub fn finish_in(self, space: &PermutationSpace) -> Result<PermutationKey, PermutationError> {
+        let key = self.finish();
+        space.checked_index_of(&key)?;
+        Ok(key)
+    }
 }
 
 #[cfg(test)]
@@ -307,6 +320,22 @@ mod tests {
         selector.push(0);
         selector.push(1);
         assert_eq!(selector.finish(), PermutationKey::new([0, 1]));
+    }
+
+    #[test]
+    fn selector_finish_in_rejects_key_outside_its_space() {
+        let space = PermutationSpace::new([2, 3]);
+        let key = PermutationSelector::new()
+            .select(1)
+            .select(2)
+            .finish_in(&space);
+        assert_eq!(key, Ok(PermutationKey::new([1, 2])));
+
+        let invalid = PermutationSelector::new()
+            .select(2)
+            .select(0)
+            .finish_in(&space);
+        assert_eq!(invalid, Err(PermutationError::CoordinateOutOfRange(0)));
     }
 
     #[test]

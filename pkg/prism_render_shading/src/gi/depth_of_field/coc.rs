@@ -33,7 +33,7 @@
 //! * Signed CoC: negative = near / foreground, positive = far / background,
 //!   zero = exactly on the focus plane.
 //! * No transcendental functions are needed here; the formula is rational, so
-//!   there is no [`bevy_math::ops`] dependency.  Only inherent `f32` methods are
+//!   there is no [`prism_math::ops`] dependency.  Only inherent `f32` methods are
 //!   used (`abs`, `clamp`, `is_finite`, ...).
 //! * Defensive clamping everywhere: a pinhole aperture (`N <= 0`), a
 //!   non-positive focal length, a focus distance at or inside the focal length

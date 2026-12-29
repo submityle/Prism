@@ -97,9 +97,17 @@ fn smooth_interface_preserves_snell_and_separate_measures() {
         assert!((dot(mapping.direction, mapping.direction) - 1.0).abs() < 2e-6);
     }
     assert!(
-        !map_interface([0.8, 0.0, 0.6], [0.0, 0.0, 1.0], 0.5, [0.0; 3], 0.0, 1.0, None)
-            .unwrap()
-            .open
+        !map_interface(
+            [0.8, 0.0, 0.6],
+            [0.0, 0.0, 1.0],
+            0.5,
+            [0.0; 3],
+            0.0,
+            1.0,
+            None
+        )
+        .unwrap()
+        .open
     );
 }
 
@@ -147,9 +155,8 @@ fn substrate_direct_and_emission_use_refracted_frames_and_radiance() {
         factor,
     );
     let single_pass = mul(mul(exit, entry), baseline.direct);
-    let expected = core::array::from_fn(|channel| {
-        (f64::from(single_pass[channel]) * gain[channel]) as f32
-    });
+    let expected =
+        core::array::from_fn(|channel| (f64::from(single_pass[channel]) * gain[channel]) as f32);
     let mut workspace = program.workspace();
     program.prepare(&mut workspace, &provider, &ctx).unwrap();
     let actual = program
@@ -361,7 +368,10 @@ fn nonlinear_rough_static_fallback_cost_is_budgeted_and_deterministic() {
     let compiled = CompiledLayeredResponse::compile(admitted.clone()).unwrap();
     assert_eq!(compiled.program().root(), admitted.root());
     let cost = compiled.transport_cost();
-    assert_eq!(cost.operations, 7, "four layers/terminals, two layers and one mix");
+    assert_eq!(
+        cost.operations, 7,
+        "four layers/terminals, two layers and one mix"
+    );
     assert!(cost.operations <= admitted.nodes().len());
     assert_eq!(cost.transport_nodes, reference_plan.nodes.len());
     assert_eq!(cost.transport_scopes, reference_plan.scopes.len());
@@ -381,7 +391,10 @@ fn nonlinear_rough_static_fallback_cost_is_budgeted_and_deterministic() {
         cost.leaf_branches,
         path_branches.iter().copied().max().unwrap()
     );
-    assert!(cost.leaf_branches > 1, "rough branches must expand the static path");
+    assert!(
+        cost.leaf_branches > 1,
+        "rough branches must expand the static path"
+    );
     assert!(cost.transport_nodes <= MAX_STATIC_EXPANDED_NODES);
     assert!(cost.transport_scopes <= MAX_EXPANDED_SCOPES);
     assert!(cost.leaf_branches <= MAX_LEAF_BRANCHES);
@@ -393,11 +406,8 @@ fn nonlinear_rough_static_fallback_cost_is_budgeted_and_deterministic() {
         CompiledLayeredResponse::compile_with_transport_budget(admitted.clone(), 0),
         Err(LayeredEvaluationError::TransportBudgetExceeded)
     ));
-    let exact = CompiledLayeredResponse::compile_with_transport_budget(
-        admitted.clone(),
-        64 * 1024,
-    )
-    .unwrap();
+    let exact = CompiledLayeredResponse::compile_with_transport_budget(admitted.clone(), 64 * 1024)
+        .unwrap();
     assert_eq!(exact.transport_cost(), cost);
     let compiled_again = CompiledLayeredResponse::compile(admitted).unwrap();
     assert_eq!(compiled_again.transport_cost(), cost);
@@ -422,7 +432,9 @@ fn nonlinear_rough_static_fallback_cost_is_budgeted_and_deterministic() {
         .unwrap();
     assert_eq!(first, second, "repeated evaluation must be deterministic");
     for channel in [first.direct, first.transmission, first.emission] {
-        assert!(channel.iter().all(|value| value.is_finite() && *value >= 0.0));
+        assert!(channel
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0));
     }
     assert!(first.alpha.is_finite() && first.alpha >= 0.0);
 

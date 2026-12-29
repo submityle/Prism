@@ -26,11 +26,11 @@
 //!   decreases monotonically with optical depth.
 //! * Every result is finite (never `NaN`); negative discriminants and missing
 //!   intersections fall back to "no hit".
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   value method. Every function is a deterministic pure function with no RNG,
 //!   I/O, GPU, or `unsafe`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 use super::medium::Atmosphere;
 

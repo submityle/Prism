@@ -28,13 +28,13 @@
 //!   a page coordinate with the same comparison sequence as the golden
 //!   [`indirection::GpuPageTable::lookup`].
 //!
-//! * [`atlas`] — the [`atlas::plan_atlas_copies`] layout planner that resolves
+//! * [`atlas`] — the [`atlas::try_plan_atlas_copies`] layout planner that resolves
 //!   each [`pool::PageUpload`] slot into a concrete atlas-array destination and
 //!   `wgpu`-aligned staging-buffer region, so the scene twin only records the
 //!   copies this crate has already laid out.
 //!
 //! The only device-side work left to a scene-layer twin is recording the
-//! staging-to-atlas copies laid out by [`atlas::plan_atlas_copies`] and
+//! staging-to-atlas copies laid out by [`atlas::try_plan_atlas_copies`] and
 //! uploading [`indirection::GpuPageTable::words`]; this crate computes both
 //! deterministically.
 
@@ -51,8 +51,8 @@ pub mod streamer_config;
 pub mod streamer_frame;
 
 pub use atlas::{
-    build_clamp_edge_gutter, build_neighbor_guttered_page, plan_atlas_copies,
-    plan_atlas_page_copies, AtlasCopy, AtlasCopyPlan, AtlasGeometry, AtlasGutteredPage,
+    build_clamp_edge_gutter, build_neighbor_guttered_page, plan_atlas_page_copies,
+    try_plan_atlas_copies, AtlasCopy, AtlasCopyPlan, AtlasGeometry, AtlasGutteredPage,
     AtlasPageCopyPlan, AtlasPageLayout, AtlasPageNeighborhood, AtlasTileFormat, SlotPlacement,
     COPY_BYTES_PER_ROW_ALIGNMENT,
 };

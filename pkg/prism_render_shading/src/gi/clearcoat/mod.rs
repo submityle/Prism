@@ -46,7 +46,7 @@ pub mod coupling;
 pub mod fresnel;
 pub mod lobe;
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::spec_gi::ggx_lobe::{fresnel_schlick_scalar, ndf_ggx, roughness_to_alpha, smith_g2};
 

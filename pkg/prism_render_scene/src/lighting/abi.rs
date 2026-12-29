@@ -8,7 +8,7 @@
 //! The CPU golden reference in [`prism_render_shading`] owns the lighting math;
 //! this module only mirrors its light *inputs* onto the GPU.  Conversions from
 //! the reference [`DirectionalLight`]/[`PunctualLight`] types are provided (and
-//! round-trip tested) so extraction can reuse the reference's well-tested cone
+//! round-trip tested) so renderer-side producers can reuse the reference's well-tested cone
 //! and attenuation encoding rather than re-deriving it here.
 
 use bytemuck::{Pod, Zeroable};

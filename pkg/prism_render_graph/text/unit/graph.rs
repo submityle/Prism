@@ -219,6 +219,127 @@ fn build_chain() -> RenderGraph {
     g
 }
 
+// --- texture extent queries -----------------------------------------------
+
+#[test]
+fn texture_extent_resolves_imported_absolute_description() {
+    let mut graph = RenderGraph::new(swap());
+    let texture = graph.import_texture(
+        "absolute",
+        TextureDesc::color(TextureFormat::Rgba16Float).with_size(
+            crate::desc::SizeClass::Absolute {
+                width: 123,
+                height: 45,
+                depth_or_array_layers: 3,
+            },
+        ),
+        ImportedTexture {
+            array_layers: 3,
+            ..imported_texture(1, 1)
+        },
+    );
+    assert_eq!(
+        graph.texture_extent(texture),
+        Some(Extent3d {
+            width: 123,
+            height: 45,
+            depth_or_array_layers: 3,
+        })
+    );
+    assert_eq!(
+        graph.pass_count(),
+        0,
+        "query needs no compilation or passes"
+    );
+}
+
+#[test]
+fn texture_extent_resolves_transient_relative_description() {
+    let mut graph = RenderGraph::new(Extent3d::new_2d(101, 65));
+    let mut handles = None;
+    graph.add_raster_pass("declare", PassFlags::EMPTY, |builder| {
+        let initial = builder.create_texture(
+            "half-resolution",
+            TextureDesc::color(TextureFormat::Rgba16Float)
+                .with_size(crate::desc::SizeClass::screen_fraction(2)),
+        );
+        let first = builder.color_attachment(initial);
+        handles = Some((initial, first));
+        |_context| {}
+    });
+    let (initial, first) = handles.unwrap();
+    let mut latest = first;
+    graph.add_raster_pass("rewrite", PassFlags::EMPTY, |builder| {
+        latest = builder.color_attachment(first);
+        |_context| {}
+    });
+    let pass_count = graph.pass_count();
+    for handle in [initial, first, latest] {
+        assert_eq!(
+            graph.texture_extent(handle),
+            Some(Extent3d::new_2d(51, 33)),
+            "relative extents round up and are shared by historical SSA versions"
+        );
+    }
+    assert_eq!(graph.pass_count(), pass_count, "query is read-only");
+}
+
+#[test]
+fn texture_extent_queries_color_and_depth_attachments_independently() {
+    let mut graph = RenderGraph::new(Extent3d::new_2d(1920, 1080));
+    let color = graph.import_texture(
+        "color",
+        TextureDesc::color(TextureFormat::Rgba16Float)
+            .with_size(crate::desc::SizeClass::absolute_2d(640, 480)),
+        imported_texture(1, 1),
+    );
+    let depth = graph.import_texture(
+        "depth",
+        TextureDesc::depth(TextureFormat::Depth32Float)
+            .with_size(crate::desc::SizeClass::screen_fraction(4)),
+        imported_texture(2, 2),
+    );
+    let (mut color_after, mut depth_after) = (color, depth);
+    graph.add_raster_pass("attachments", PassFlags::EMPTY, |builder| {
+        color_after = builder.color_attachment(color);
+        depth_after = builder.read_depth_attachment(depth);
+        |_context| {}
+    });
+    assert_eq!(
+        graph.texture_extent(color_after),
+        Some(Extent3d::new_2d(640, 480))
+    );
+    assert_eq!(
+        graph.texture_extent(depth_after),
+        Some(Extent3d::new_2d(480, 270))
+    );
+    assert_eq!(
+        depth_after, depth,
+        "read-only depth retains its SSA version"
+    );
+}
+
+#[test]
+fn texture_extent_returns_none_for_invalid_index_or_future_version() {
+    use crate::handle::ResourceIndex;
+
+    let mut graph = RenderGraph::new(swap());
+    assert_eq!(
+        graph.texture_extent(TextureHandle::new(ResourceIndex(0), 0)),
+        None
+    );
+    let texture = import_sc(&mut graph);
+    for handle in [
+        TextureHandle::new(ResourceIndex(1), 0),
+        TextureHandle::new(ResourceIndex(u32::MAX), 0),
+        TextureHandle::new(texture.resource(), 1),
+        TextureHandle::new(texture.resource(), u32::MAX),
+    ] {
+        assert_eq!(graph.texture_extent(handle), None);
+    }
+    assert_eq!(graph.texture_extent(texture), Some(swap()));
+}
+
 // --- culling --------------------------------------------------------------
 
 #[test]
@@ -357,6 +478,43 @@ fn clears_fresh_target_and_stores_only_consumed_output() {
         color.store,
         StoreOp::Store,
         "an output consumed by a later pass is stored"
+    );
+}
+
+#[test]
+fn explicit_color_clear_is_per_attachment_and_does_not_leak_to_later_writes() {
+    let mut graph = RenderGraph::new(swap());
+    let mut coverage = None;
+    graph.add_raster_pass("clear", PassFlags::SIDE_EFFECT, |builder| {
+        let normal =
+            builder.create_texture("normal", TextureDesc::color(TextureFormat::Rgba16Float));
+        let color = builder.create_texture("color", TextureDesc::color(TextureFormat::Rgba8Unorm));
+        coverage = Some(builder.clear_color_attachment(normal, Color::TRANSPARENT));
+        builder.color_attachment(color);
+        |_ctx| {}
+    });
+    graph.add_raster_pass("load", PassFlags::SIDE_EFFECT, |builder| {
+        coverage = Some(builder.color_attachment(coverage.unwrap()));
+        |_ctx| {}
+    });
+    let custom = Color::new(0.25, 0.5, 0.75, 0.0);
+    graph.add_raster_pass("reset", PassFlags::SIDE_EFFECT, |builder| {
+        builder.clear_color_attachment(coverage.unwrap(), custom);
+        |_ctx| {}
+    });
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.order, vec![0, 1, 2]);
+    let initial = plan.attachments[0].as_ref().unwrap();
+    assert_eq!(initial.colors[0].load, LoadOp::Clear(Color::TRANSPARENT));
+    assert_eq!(initial.colors[1].load, LoadOp::Clear(Color::BLACK));
+    assert_eq!(initial.colors[0].store, StoreOp::Store);
+    assert_eq!(
+        plan.attachments[1].as_ref().unwrap().colors[0].load,
+        LoadOp::Load
+    );
+    assert_eq!(
+        plan.attachments[2].as_ref().unwrap().colors[0].load,
+        LoadOp::Clear(custom)
     );
 }
 
@@ -930,6 +1088,63 @@ fn parallel_recording_matches_sequential_for_large_graph() {
 
 // --- indirect recording ---------------------------------------------------
 
+#[test]
+fn raster_buffer_bindings_preserve_exact_suballocation_lengths() {
+    use core::num::NonZeroU64;
+    use prism_render_driver::{IndexBufferBinding, IndexFormat};
+    let mut graph = RenderGraph::new(swap());
+    let target = import_sc(&mut graph);
+    let buffer = BufferId::from_parts(4010, 2);
+    let handle = graph.import_buffer(
+        "shared-geometry",
+        BufferDesc::new(256, BufferUsages::VERTEX.union(BufferUsages::INDEX)),
+        ImportedBuffer {
+            buffer,
+            entry_state: BufferState::initial(),
+        },
+    );
+    graph.add_raster_pass("bounded-geometry", PassFlags::EMPTY, move |builder| {
+        builder.color_attachment(target);
+        builder.read_vertex(handle);
+        builder.read_index(handle);
+        move |context| {
+            context.set_vertex_buffer(0, buffer, 64, NonZeroU64::new(32));
+            context.set_index_buffer(buffer, IndexFormat::Uint16, 128, NonZeroU64::new(12));
+            context.set_vertex_buffer(1, buffer, 160, None);
+        }
+    });
+    let device = MockDevice::new();
+    let queue = MockQueue::new();
+    graph.execute(&device, &queue).unwrap().release(&device);
+    let submitted = queue.submitted.borrow();
+    let Pass::Render { commands, .. } = &submitted[0].passes[0] else {
+        panic!("expected raster commands");
+    };
+    assert_eq!(
+        commands,
+        &vec![
+            RenderCommand::SetVertexBuffer {
+                slot: 0,
+                buffer,
+                offset: 64,
+                size: NonZeroU64::new(32)
+            },
+            RenderCommand::SetIndexBuffer(IndexBufferBinding {
+                buffer,
+                format: IndexFormat::Uint16,
+                offset: 128,
+                size: NonZeroU64::new(12)
+            }),
+            RenderCommand::SetVertexBuffer {
+                slot: 1,
+                buffer,
+                offset: 160,
+                size: None
+            },
+        ]
+    );
+}
+
 /// An imported indirect-argument buffer, as a GPU-authored cull would leave it.
 fn imported_args(buffer: u32) -> (BufferDesc, ImportedBuffer) {
     (
@@ -954,7 +1169,8 @@ fn imported_args(buffer: u32) -> (BufferDesc, ImportedBuffer) {
 fn raster_pass_records_indexed_and_multi_indirect_draws() {
     let mut g = RenderGraph::new(swap());
     let sc = import_sc(&mut g);
-    let (args_desc, args_import) = imported_args(4000);
+    let (mut args_desc, args_import) = imported_args(4000);
+    args_desc.size = 88;
     let args = g.import_buffer("args", args_desc, args_import);
 
     g.add_raster_pass("indirect", PassFlags::EMPTY, move |b| {
@@ -993,6 +1209,170 @@ fn raster_pass_records_indexed_and_multi_indirect_draws() {
         ],
         "both indirect recorders resolve the declared handle to the imported buffer"
     );
+}
+
+#[test]
+fn indirect_draw_ranges_are_checked_against_declared_buffer_size() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let make_graph = |buffer_size, offset, count| {
+        let mut graph = RenderGraph::new(swap());
+        let target = import_sc(&mut graph);
+        let (mut desc, imported) = imported_args(4200);
+        desc.size = buffer_size;
+        let args = graph.import_buffer("bounded-args", desc, imported);
+        graph.add_raster_pass("bounded-indirect", PassFlags::EMPTY, move |builder| {
+            builder.read_indirect(args);
+            builder.color_attachment(target);
+            move |context| {
+                context.multi_draw_indirect(args, offset, count, DRAW_INDEXED_INDIRECT_ARGS_SIZE);
+            }
+        });
+        graph
+    };
+
+    let device = MockDevice::new();
+    let queue = MockQueue::new();
+    make_graph(80, 0, 4)
+        .execute(&device, &queue)
+        .expect("exact final record boundary is legal")
+        .release(&device);
+    assert_eq!(queue.submitted.borrow().len(), 1);
+
+    let invalid = make_graph(79, 0, 4);
+    assert!(catch_unwind(AssertUnwindSafe(|| invalid.execute(&device, &queue))).is_err());
+    assert_eq!(
+        queue.submitted.borrow().len(),
+        1,
+        "invalid indirect commands are never submitted"
+    );
+
+    let overflow = make_graph(64, u64::MAX - 8, 1);
+    assert!(catch_unwind(AssertUnwindSafe(|| overflow.execute(&device, &queue))).is_err());
+    assert_eq!(
+        queue.submitted.borrow().len(),
+        1,
+        "overflowing ranges are never submitted"
+    );
+}
+
+#[test]
+fn indirect_dispatch_range_is_checked_against_declared_buffer_size() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let make_graph = |buffer_size, offset| {
+        let mut graph = RenderGraph::new(swap());
+        let (mut desc, imported) = imported_args(4201);
+        desc.size = buffer_size;
+        let args = graph.import_buffer("bounded-dispatch-args", desc, imported);
+        graph.add_compute_pass("bounded-dispatch", PassFlags::SIDE_EFFECT, move |builder| {
+            builder.read_indirect(args);
+            move |context| {
+                context.dispatch_indirect(args, offset);
+            }
+        });
+        graph
+    };
+
+    let device = MockDevice::new();
+    let queue = MockQueue::new();
+    make_graph(28, 16)
+        .execute(&device, &queue)
+        .expect("dispatch record exactly at the buffer end is legal")
+        .release(&device);
+    assert_eq!(queue.submitted.borrow().len(), 1);
+
+    let invalid = make_graph(27, 16);
+    assert!(catch_unwind(AssertUnwindSafe(|| invalid.execute(&device, &queue))).is_err());
+    assert_eq!(
+        queue.submitted.borrow().len(),
+        1,
+        "invalid indirect dispatches are never submitted"
+    );
+}
+
+#[test]
+fn single_indirect_draw_ranges_allow_exact_end_and_reject_overrun() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let make_graph = |indexed, offset| {
+        let mut graph = RenderGraph::new(swap());
+        let target = import_sc(&mut graph);
+        let (mut desc, imported) = imported_args(4202);
+        desc.size = 40;
+        let args = graph.import_buffer("single-draw-args", desc, imported);
+        graph.add_raster_pass("single-indirect", PassFlags::EMPTY, move |builder| {
+            builder.read_indirect(args);
+            builder.color_attachment(target);
+            move |context| {
+                if indexed {
+                    context.draw_indexed_indirect(args, offset);
+                } else {
+                    context.draw_indirect(args, offset);
+                }
+            }
+        });
+        graph
+    };
+
+    let device = MockDevice::new();
+    let queue = MockQueue::new();
+    for (indexed, offset) in [(true, 20), (false, 24)] {
+        make_graph(indexed, offset)
+            .execute(&device, &queue)
+            .expect("single indirect record may end exactly at buffer boundary")
+            .release(&device);
+    }
+    assert_eq!(queue.submitted.borrow().len(), 2);
+
+    for (indexed, offset) in [(true, 21), (false, 25)] {
+        let invalid = make_graph(indexed, offset);
+        assert!(catch_unwind(AssertUnwindSafe(|| invalid.execute(&device, &queue))).is_err());
+        assert_eq!(queue.submitted.borrow().len(), 2);
+    }
+}
+
+#[test]
+fn invalid_indirect_recording_is_sticky_after_callback_continues() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let make_graph = |misaligned, invalid_stride| {
+        let mut graph = RenderGraph::new(swap());
+        let target = import_sc(&mut graph);
+        let (desc, imported) = imported_args(4203);
+        let args = graph.import_buffer("sticky-indirect-args", desc, imported);
+        graph.add_raster_pass("sticky-indirect", PassFlags::EMPTY, move |builder| {
+            builder.read_indirect(args);
+            builder.color_attachment(target);
+            move |context| {
+                context.draw_indexed_indirect(args, if misaligned { 2 } else { 64 });
+                context.multi_draw_indirect(
+                    args,
+                    0,
+                    1,
+                    if invalid_stride {
+                        24
+                    } else {
+                        DRAW_INDEXED_INDIRECT_ARGS_SIZE
+                    },
+                );
+                context.set_render_pipeline(RenderPipelineId::from_parts(1, 0));
+                context.draw(0..3, 0..1);
+            }
+        });
+        graph
+    };
+
+    let device = MockDevice::new();
+    let queue = MockQueue::new();
+    for (misaligned, invalid_stride) in [(true, false), (false, true)] {
+        let invalid = make_graph(misaligned, invalid_stride);
+        assert!(catch_unwind(AssertUnwindSafe(|| invalid.execute(&device, &queue))).is_err());
+        assert!(
+            queue.submitted.borrow().is_empty(),
+            "sticky validation errors must reject the whole pass before submit"
+        );
+    }
 }
 
 /// A compute pass records an indirect dispatch from a declared argument buffer,
@@ -1072,4 +1452,101 @@ fn a_fresh_depth_attachment_is_cleared_to_the_reversed_z_far_plane() {
         prism_render_driver::DepthLoadOp::Clear(0.0),
         "a fresh depth attachment clears to the reversed-Z far plane"
     );
+}
+
+#[test]
+fn read_only_depth_descriptor_omits_operations_with_sampling_in_either_order() {
+    // Also cover a plain read-only depth test without a sampled binding.
+    for sample_first in [None, Some(true), Some(false)] {
+        let mut graph = RenderGraph::new(swap());
+        let imported = ImportedTexture {
+            entry_state: TextureState::depth_read(),
+            exit_state: TextureState::depth_read(),
+            ..imported_texture(3000, 3001)
+        };
+        let depth = graph.import_texture(
+            "scene depth",
+            TextureDesc::depth(TextureFormat::Depth32Float),
+            imported,
+        );
+        graph.add_raster_pass("read depth", PassFlags::SIDE_EFFECT, move |b| {
+            if sample_first == Some(true) {
+                b.sample(depth);
+            }
+            b.read_depth_attachment(depth);
+            if sample_first == Some(false) {
+                b.sample(depth);
+            }
+            |_ctx| {}
+        });
+
+        let device = MockDevice::new();
+        let recorded = graph.record(&device).expect("read-only depth records");
+        let attachment = recorded.plan().attachments[0]
+            .as_ref()
+            .unwrap()
+            .depth
+            .as_ref()
+            .unwrap();
+        assert!(!attachment.writes);
+        assert_eq!(
+            attachment.depth_load,
+            prism_render_driver::DepthLoadOp::Load
+        );
+        assert_eq!(attachment.depth_store, StoreOp::Store);
+        assert_eq!(recorded.commands().passes.len(), 1);
+        let Pass::Render { descriptor, .. } = &recorded.commands().passes[0] else {
+            panic!("read-only depth must record a render pass");
+        };
+        let depth = descriptor.depth_stencil_attachment.as_ref().unwrap();
+        assert_eq!(depth.view, imported.default_view);
+        assert_eq!(depth.depth, None, "load/store would make depth writable");
+        assert_eq!(depth.stencil, None);
+        recorded.release(&device);
+    }
+}
+
+#[test]
+fn writable_depth_descriptor_preserves_clear_load_and_store_operations() {
+    let mut graph = RenderGraph::new(swap());
+    let imported = ImportedTexture {
+        exit_state: TextureState::depth_read(),
+        ..imported_texture(3000, 3001)
+    };
+    let mut depth = graph.import_texture(
+        "scene depth",
+        TextureDesc::depth(TextureFormat::Depth32Float),
+        imported,
+    );
+    graph.add_raster_pass("clear depth", PassFlags::SIDE_EFFECT, |b| {
+        depth = b.depth_attachment(depth);
+        |_ctx| {}
+    });
+    graph.add_raster_pass("load depth", PassFlags::SIDE_EFFECT, |b| {
+        b.depth_attachment(depth);
+        |_ctx| {}
+    });
+
+    let device = MockDevice::new();
+    let recorded = graph.record(&device).expect("writable depth records");
+    assert_eq!(recorded.commands().passes.len(), 2);
+    for (pass, load) in recorded.commands().passes.iter().zip([
+        prism_render_driver::DepthLoadOp::Clear(0.0),
+        prism_render_driver::DepthLoadOp::Load,
+    ]) {
+        let Pass::Render { descriptor, .. } = pass else {
+            panic!("writable depth must record a render pass");
+        };
+        let depth = descriptor.depth_stencil_attachment.as_ref().unwrap();
+        assert_eq!(depth.view, imported.default_view);
+        assert_eq!(
+            depth.depth,
+            Some(prism_render_driver::DepthOperations {
+                load,
+                store: StoreOp::Store,
+            })
+        );
+        assert_eq!(depth.stencil, None);
+    }
+    recorded.release(&device);
 }

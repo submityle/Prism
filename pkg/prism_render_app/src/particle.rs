@@ -4,7 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 
 pub use gameplay_feedback::extract_particle_simulation_inputs;
@@ -117,8 +117,68 @@ pub struct ParticleGpuState {
     pending_checkpoint: Option<recovery::PendingParticleCheckpoint>,
     checkpoint_unsupported: bool,
     gameplay_readbacks: gameplay_feedback::GameplayReadbacks,
+    native_graph_receipt: Arc<ParticleNativeGraphReceiptState>,
     device: Arc<dyn RenderDevice + Send + Sync>,
     device_generation: u64,
+}
+
+/// Particle-specific evidence emitted by the production native graph path.
+///
+/// The counters are diagnostic only: graph construction, submission and
+/// completion remain owned by the render graph/runtime. The receipt lets an
+/// acceptance test prove that particle work reached the same host graph without
+/// adding a second execution path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParticleNativeGraphReceipt {
+    pub last_frame: u64,
+    pub graph_appends: u64,
+    pub renderer_passes: u64,
+    pub submitted_graphs: u64,
+    pub completed_graphs: u64,
+    pub last_submitted_frame: u64,
+    pub last_completed_frame: u64,
+}
+
+#[derive(Default)]
+struct ParticleNativeGraphReceiptState {
+    last_frame: AtomicU64,
+    graph_appends: AtomicU64,
+    renderer_passes: AtomicU64,
+    submitted_graphs: AtomicU64,
+    completed_graphs: AtomicU64,
+    last_submitted_frame: AtomicU64,
+    last_completed_frame: AtomicU64,
+}
+
+impl ParticleNativeGraphReceiptState {
+    fn record_append(&self, frame: u64, renderer_passes: usize) {
+        self.last_frame.store(frame, Ordering::Release);
+        self.graph_appends.fetch_add(1, Ordering::AcqRel);
+        self.renderer_passes
+            .fetch_add(renderer_passes as u64, Ordering::AcqRel);
+    }
+
+    fn record_submission(&self, frame: u64) {
+        self.last_submitted_frame.store(frame, Ordering::Release);
+        self.submitted_graphs.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn record_completion(&self, frame: u64) {
+        self.last_completed_frame.store(frame, Ordering::Release);
+        self.completed_graphs.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn snapshot(&self) -> ParticleNativeGraphReceipt {
+        ParticleNativeGraphReceipt {
+            last_frame: self.last_frame.load(Ordering::Acquire),
+            graph_appends: self.graph_appends.load(Ordering::Acquire),
+            renderer_passes: self.renderer_passes.load(Ordering::Acquire),
+            submitted_graphs: self.submitted_graphs.load(Ordering::Acquire),
+            completed_graphs: self.completed_graphs.load(Ordering::Acquire),
+            last_submitted_frame: self.last_submitted_frame.load(Ordering::Acquire),
+            last_completed_frame: self.last_completed_frame.load(Ordering::Acquire),
+        }
+    }
 }
 
 /// Completion channel for particle pipeline/resource specialization.
@@ -878,6 +938,8 @@ struct ParticleBridgePublication {
 pub struct ParticleGraphOutputLease {
     token: Weak<prism_render_graph::GraphSubmissionToken>,
     submitted: Arc<AtomicBool>,
+    receipt: Arc<ParticleNativeGraphReceiptState>,
+    frame: u64,
 }
 
 impl ParticleGraphOutputLease {
@@ -892,7 +954,9 @@ impl ParticleGraphOutputLease {
         {
             return false;
         }
-        self.submitted.store(true, Ordering::Release);
+        if !self.submitted.swap(true, Ordering::AcqRel) {
+            self.receipt.record_submission(self.frame);
+        }
         true
     }
 }
@@ -902,12 +966,15 @@ impl ParticleGraphOutputLease {
 struct ParticleBridgeSubmissionWitness {
     token: Arc<prism_render_graph::GraphSubmissionToken>,
     submitted: Arc<AtomicBool>,
+    receipt: Arc<ParticleNativeGraphReceiptState>,
+    frame: u64,
 }
 
 impl Drop for ParticleBridgeSubmissionWitness {
     fn drop(&mut self) {
         if self.token.is_submitted() {
             self.submitted.store(true, Ordering::Release);
+            self.receipt.record_completion(self.frame);
         }
     }
 }
@@ -2101,6 +2168,12 @@ fn import_simulation_outputs(
 }
 
 impl ParticleGpuState {
+    /// Returns particle-specific evidence from the native host graph path.
+    #[must_use]
+    pub fn native_graph_receipt(&self) -> ParticleNativeGraphReceipt {
+        self.native_graph_receipt.snapshot()
+    }
+
     /// Marks GPU-owned particle resources as unusable after device loss.
     ///
     /// Recovery removes this state without waiting for the old device. The
@@ -2175,6 +2248,7 @@ impl ParticleGpuState {
             pending_checkpoint: None,
             checkpoint_unsupported: false,
             gameplay_readbacks: gameplay_feedback::GameplayReadbacks::default(),
+            native_graph_receipt: Arc::new(ParticleNativeGraphReceiptState::default()),
             device: device_handle,
             device_generation,
         })
@@ -2236,6 +2310,16 @@ impl ParticleGpuState {
                 current.renderers != lifecycle.renderers
                     || current.spawn_renderer != lifecycle.spawn_renderer
             });
+        // Authoring changes replace renderer owners/bindings. Submitted work
+        // may still reference the old set, so a successful queue-idle proof is
+        // required before it is dropped. Same-route lifecycle resets only
+        // reinitialize resident simulation state and remain queue-ordered;
+        // they must not introduce a global idle wait (notably for feedback
+        // polling). Do this before changing any state so a failed retirement
+        // remains retryable with the previous lifecycle intact.
+        if renderer_authoring_changed && self.gpu_initialized && !queue.wait_idle() {
+            return Err(ParticleGpuError::InvalidSnapshotRange);
+        }
         if lifecycle_changed {
             self.gpu_initialized = false;
             self.applied_steps = 0;
@@ -2764,6 +2848,8 @@ impl ParticleGpuState {
                 graph.retain_external_owner(Arc::new(ParticleBridgeSubmissionWitness {
                     token: producer.upgrade().expect("live graph submission token"),
                     submitted: submitted.clone(),
+                    receipt: self.native_graph_receipt.clone(),
+                    frame: fabric.frame(),
                 }));
                 // Register before recorder admission. A partial/error graph may
                 // contain bridge writes and must block a replacement until drop.
@@ -2806,6 +2892,8 @@ impl ParticleGpuState {
             color,
             depth,
         )?;
+        self.native_graph_receipt
+            .record_append(fabric.frame(), output.emitters.len());
         for renderer in &output.emitters {
             fabric.consume_recorder_outputs(
                 bridge.renderer_input,
@@ -2831,6 +2919,8 @@ impl ParticleGpuState {
         Some(ParticleGraphOutputLease {
             token: publication.producer.clone(),
             submitted: publication.submitted.clone(),
+            receipt: self.native_graph_receipt.clone(),
+            frame: publication.key.frame,
         })
     }
 

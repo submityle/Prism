@@ -33,17 +33,18 @@
 //! `CPU`-testable. The numerical passes themselves are authored in `WESL` and
 //! mirror the `CPU` golden reference.
 //!
-//! **Device-verified twin; only perf calibration stays open.** The numerical
-//! passes are authored in `shaders/volumetric_clouds.wesl` and compile +
-//! type-check through the render-world `ShaderCache` / `wesl` pipeline, and
-//! every kernel entry-point name here is pinned against a live `@compute fn` in
-//! that twin. The render-graph dispatch recording is wired in
-//! `prism_render_scene::shading::volumetric_clouds` and all eight kernels pass
-//! on-device Metal parity against this `CPU` golden, so the schedule, bindings
-//! and buffer strides are proven correct on real hardware. What remains a
-//! design target is the *performance* calibration of the workgroup tiles and
-//! buffer strides — correctness is verified, but the tile/stride sizing still
-//! awaits a hardware profiling capture.
+//! **Shader twin; tile capability policy is closed.** The numerical passes are
+//! authored in `shaders/volumetric_clouds.wesl` and compile + type-check through
+//! the render-world `ShaderCache` / `wesl` pipeline, and every kernel entry-point
+//! name here is pinned against a live `@compute fn` in that twin. The
+//! render-graph dispatch recording is wired in
+//! `prism_render_scene::shading::volumetric_clouds`, with dedicated on-device
+//! parity tests available for hardware runs. The workgroup tiles are the shader
+//! ABI and are validated against live adapter limits before dispatch. This
+//! closes the portability decision without claiming that the fixed ABI tile is
+//! the fastest possible choice on every architecture. Any future performance
+//! change must ship a new shader variant and a measured benchmark result rather
+//! than silently changing dispatch math.
 
 pub mod buffers;
 pub mod kernels;
@@ -55,8 +56,8 @@ pub use buffers::{
     SlotState,
 };
 pub use kernels::{
-    linear_group_count, BindGroupLayout, DispatchDomain, KernelDescriptor, VolumetricKernel,
-    WorkgroupSize,
+    linear_group_count, BindGroupLayout, ComputeWorkgroupLimits, DispatchDomain, KernelDescriptor,
+    VolumetricKernel, WorkgroupSize, WorkgroupSupportError, WorkgroupSupportFailure,
 };
 pub use pipeline::{
     extract, plan_frame, prepare, queue, PassMask, PlannedDispatch, VolumetricGpuExtract,

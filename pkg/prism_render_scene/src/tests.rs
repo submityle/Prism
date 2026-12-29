@@ -1,6 +1,8 @@
 use bevy_app::App;
+use bevy_asset::{uuid::Uuid, AssetId};
 use bevy_ecs::{entity::Entity, schedule::Schedule, world::FromWorld};
 use bevy_mesh::{Mesh, Mesh3d};
+use bevy_pbr::StandardMaterial;
 use prism_render_architecture::{
     abi::GenerationalHandle,
     gpu_scene::{
@@ -260,5 +262,35 @@ fn ecs_spawn_update_remove_and_mode_switch_are_transactional() {
     assert_eq!(
         world.resource::<RenderGpuScene>().snapshot().instance_count,
         1
+    );
+}
+
+#[test]
+fn missing_authored_material_is_reported_and_does_not_publish_a_default_row() {
+    let (mut world, mut schedule) = gpu_scene_test_world();
+    let entity = world
+        .spawn(ExtractedSceneInstance {
+            material_asset: Some(AssetId::<StandardMaterial>::from(Uuid::from_u128(
+                0xBAD5_EED,
+            ))),
+            ..extracted_instance()
+        })
+        .id();
+
+    schedule.run(&mut world);
+
+    assert_eq!(
+        world
+            .resource::<GpuSceneDiagnostics>()
+            .material_binding_failures,
+        1
+    );
+    assert!(world
+        .entity(entity)
+        .get::<GpuSceneInstanceAddress>()
+        .is_none());
+    assert_eq!(
+        world.resource::<RenderGpuScene>().snapshot().instance_count,
+        0
     );
 }

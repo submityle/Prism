@@ -29,7 +29,7 @@
 //!   `Vec` is the single allocation; every component is finite.
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec2};
+use prism_math::{ops, Vec2};
 
 use super::weights::{half_velocity, velocity_magnitude};
 

@@ -99,7 +99,11 @@ impl RecipeId {
                 temporal_window: 8,
                 combine_with: INDIRECT,
             },
-            Self::SsgiScreenSpace | Self::SpecularRestir => DebugMeta {
+            Self::SsgiScreenSpace
+            | Self::SpecularRestir
+            | Self::SpecularScreenSpace
+            | Self::ProbeSplitSum
+            | Self::PlanarReflection => DebugMeta {
                 channel: ChannelSemantics::Radiance,
                 range: (0.0, 16.0),
                 scale: Scale::Log,
@@ -133,6 +137,7 @@ impl RecipeId {
             Self::DirectDeterministicCsm
             | Self::SpecializedDeterministic
             | Self::SsgiScreenSpace => 1,
+            Self::SpecularScreenSpace | Self::ProbeSplitSum | Self::PlanarReflection => 1,
         }
     }
 }

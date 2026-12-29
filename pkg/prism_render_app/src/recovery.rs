@@ -4,11 +4,12 @@ use alloc::string::{String, ToString};
 use prism_ecs::prelude::Resource;
 use prism_ecs::world::World;
 use prism_render_driver::{FrameSync, Instance};
-use prism_render_runtime::RecoveryReport;
+use prism_render_runtime::{RecoveryReport, RenderRuntime};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::device_loss::DeviceLossSignal;
-use crate::material::MaterialParameterBuffers;
+use crate::material::virtual_texture::{NativeMaterialVt, NativeVtScheduler, NativeVtSources};
+use crate::material::{MaterialParameterBuffers, NativeExecutionTableBuffers};
 use crate::mesh_pipeline::MeshPipelineSpecializer;
 use crate::mesh_pipelines::MeshPipelines;
 use crate::queue::RenderQueues;
@@ -59,8 +60,11 @@ where
     if !world.resource::<RecoveryState>().active {
         let Some(reason) = reason else { return false };
         world.resource_mut::<RecoveryState>().active = true;
+        invalidate_native_vt(world);
+        abandon_native_vt::<I::Device>(world);
         world.resource::<DeviceLossSignal>().report(reason);
         world.resource_mut::<RenderQueues>().clear();
+        world.resource_mut::<crate::SurfaceViewQueues>().clear();
         world.resource_mut::<VisibilityWorkList>().clear();
         // Give the main App a frame to observe DeviceLost before any restore.
         return true;
@@ -69,9 +73,10 @@ where
     let mut state = world
         .remove_resource::<RecoveryState>()
         .expect("recovery state");
-    state.attempts = state.attempts.saturating_add(1);
     // If the replacement itself was lost during startup, replace it again.
     if state.replacement.is_some() && reason.is_some() {
+        invalidate_native_vt(world);
+        abandon_native_vt::<I::Device>(world);
         state.replacement = None;
         state.core_rebuilt = false;
         state.provider_retry_backoff = 0;
@@ -81,8 +86,13 @@ where
         world.insert_resource(state);
         return true;
     }
+    // Count actual recovery work, not provider retry backoff frames. The
+    // diagnostic is an attempt counter, so an idle backoff tick must not make
+    // a later successful retry look like a fourth device rebuild.
+    state.attempts = state.attempts.saturating_add(1);
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
         let core_was_rebuilt = state.core_rebuilt;
+        let new_replacement = state.replacement.is_none();
         world
             .resource::<MeshPipelines>()
             .check_recovery()
@@ -112,6 +122,34 @@ where
                         .invalidate_feature_mapping_cache();
                 }
                 let runtime = runtime.runtime();
+                // Rebuild the original owner, retaining its exact revocation
+                // tombstones. Constructing a new owner here would strand old
+                // authored virtual rows after device replacement.
+                let vt_required = world
+                    .get_resource::<crate::config::RenderAppConfig>()
+                    .is_some()
+                    || world.get_resource::<NativeVtScheduler>().is_some()
+                    || world
+                        .get_resource::<NativeMaterialVt<I::Device>>()
+                        .is_some()
+                    || world.get_resource::<NativeVtSources>().is_some();
+                if vt_required {
+                    invalidate_native_vt(world);
+                    if world.get_resource::<NativeVtSources>().is_none()
+                        || world.get_resource::<NativeVtScheduler>().is_none()
+                    {
+                        return Err("native material VT recovery resources are missing".into());
+                    }
+                    world
+                        .get_resource_mut::<NativeMaterialVt<I::Device>>()
+                        .ok_or("native material VT recovery owner is missing")?
+                        .recreate_for_device(runtime)
+                        .map_err(|error| error.to_string())?;
+                    world
+                        .get_resource_mut::<NativeMaterialVt<I::Device>>()
+                        .expect("native material VT recovery owner is present")
+                        .activate_empty();
+                }
                 let extent = world.resource::<RenderTarget>().viewport().extent();
                 world.insert_resource(RenderTarget::new(runtime.device(), extent));
                 world
@@ -140,10 +178,23 @@ where
                 ember_status.outcome = crate::particle::EmberPrepareOutcome::Idle;
                 world
                     .resource_mut::<MaterialParameterBuffers>()
-                    .recover(runtime.device(), runtime.queue());
+                    .recover_owned(runtime.device_handle(), runtime.queue());
+                world
+                    .resource_mut::<NativeExecutionTableBuffers>()
+                    .recover(runtime.device_handle(), runtime.queue())
+                    .map_err(|error| {
+                        format!("native material execution-table recovery failed: {error:?}")
+                    })?;
+                if let Some(mut stats) =
+                    world.get_resource_mut::<crate::material::MaterialUploadStats>()
+                {
+                    stats.execution_tables_ready = false;
+                    stats.execution_tables_error = None;
+                }
                 world.insert_resource(TextureCache::new());
                 invalidate_registered_render_assets(world);
                 world.resource_mut::<RenderQueues>().clear();
+                world.resource_mut::<crate::SurfaceViewQueues>().clear();
                 world.resource_mut::<VisibilityWorkList>().clear();
                 world.init_resource::<RenderStartupState>();
                 world.resource_mut::<RenderStartupState>().invalidate();
@@ -169,9 +220,25 @@ where
         {
             return Err("replacement device was lost during startup".into());
         }
-        if !core_was_rebuilt && recovered_assets_pending(world) {
-            // The next one-way extract must first copy unchanged source assets.
+        if !core_was_rebuilt
+            && new_replacement
+            && (recovered_assets_pending(world) || native_recovery_needs_extraction(world))
+        {
+            // The replacement generation is only visible to the next one-way
+            // extraction. Do not replay native scene/geometry or assets from
+            // the pre-replacement extraction that preceded this frame.
             return Ok(false);
+        }
+        let mut runtime_resource = world
+            .remove_resource::<RenderRuntimeResource<I>>()
+            .expect("render runtime");
+        let deferred = catch_unwind(AssertUnwindSafe(|| {
+            rebuild_post_startup_resources(world, runtime_resource.runtime())
+        }));
+        world.insert_resource(runtime_resource);
+        match deferred {
+            Ok(result) => result?,
+            Err(payload) => return Err(panic_message(payload)),
         }
         world.run_schedule(PrepareRecoveredAssets);
         crate::transforms::prepare_transform_buffer::<I>(world)?;
@@ -213,6 +280,96 @@ where
     }
     world.insert_resource(state);
     true
+}
+
+fn rebuild_post_startup_resources<I>(
+    world: &mut World,
+    runtime: &RenderRuntime<I>,
+) -> Result<(), String>
+where
+    I: Instance + 'static,
+    I::Device: Send + Sync + 'static,
+    I::Queue: FrameSync,
+{
+    let mut extracted_scene = world.resource::<crate::ExtractedNativeScene>().clone();
+    if !extracted_scene.full_snapshot && extracted_scene.capacity != 0 {
+        return Err("native scene recovery requires a full snapshot".into());
+    }
+    extracted_scene.full_snapshot = true;
+    world
+        .resource_mut::<crate::NativeSceneGpuState>()
+        .prepare(runtime, &extracted_scene)
+        .map_err(|error| format!("native scene recovery failed: {error}"))?;
+
+    let mut extracted_geometry = world.resource::<crate::ExtractedNativeGeometry>().clone();
+    if !extracted_geometry.full_snapshot && extracted_geometry.capacity != 0 {
+        return Err("native geometry recovery requires a full snapshot".into());
+    }
+    extracted_geometry.full_snapshot = true;
+    world
+        .resource_mut::<crate::NativeGeometryGpuState>()
+        .prepare(runtime, &extracted_geometry)
+        .map_err(|error| format!("native geometry recovery failed: {error}"))?;
+
+    if let Some(surface_layout) = world
+        .resource::<MeshPipelines>()
+        .surface_bind_group_layout()
+    {
+        let surface_vt_layout = world
+            .resource::<MeshPipelines>()
+            .surface_vt_bind_group_layout();
+        let material_rows = world
+            .resource::<MaterialParameterBuffers>()
+            .header_capacity();
+        let mut canonical = world
+            .remove_resource::<crate::queue::CanonicalMaterialBindings>()
+            .ok_or("canonical material bindings are missing")?;
+        let rebuilt = canonical.ensure_layout(
+            runtime.device(),
+            runtime.device_generation(),
+            Some(surface_layout),
+        ) && canonical.ensure_vt_layout(
+            runtime.device(),
+            runtime.device_generation(),
+            surface_vt_layout,
+        ) && canonical.prepare_capacities(runtime.device(), material_rows, 0)
+            && canonical.prepare_material_buffers(
+                runtime.device(),
+                world.resource::<MaterialParameterBuffers>(),
+            );
+        world.insert_resource(canonical);
+        if !rebuilt {
+            return Err("canonical material bindings recovery failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn native_recovery_needs_extraction(world: &World) -> bool {
+    world
+        .get_resource::<crate::ExtractedNativeScene>()
+        .is_some_and(|scene| !scene.full_snapshot && scene.capacity != 0)
+        || world
+            .get_resource::<crate::ExtractedNativeGeometry>()
+            .is_some_and(|geometry| !geometry.full_snapshot && geometry.capacity != 0)
+}
+
+fn invalidate_native_vt(world: &mut World) {
+    if let Some(scheduler) = world.get_resource_mut::<NativeVtScheduler>() {
+        scheduler.invalidate();
+    }
+    if let Some(stats) = world.get_resource_mut::<crate::material::MaterialUploadStats>() {
+        stats.native_vt_ready = false;
+    }
+}
+
+fn abandon_native_vt<D: Send + Sync + 'static>(world: &mut World)
+where
+    D: prism_render_driver::RenderDevice,
+{
+    if let Some(owner) = world.get_resource_mut::<NativeMaterialVt<D>>() {
+        owner.abandon_device();
+    }
 }
 
 fn panic_message(payload: Box<dyn core::any::Any + Send>) -> String {

@@ -30,6 +30,7 @@ pub mod asset;
 pub mod bins;
 pub mod cluster_payload;
 pub mod cull;
+pub mod draw_transport;
 pub mod frame;
 pub mod gpu;
 pub mod hierarchy;
@@ -54,12 +55,15 @@ pub use asset::{
 pub use bins::{bin_cut, RasterBins};
 pub use cluster_payload::{
     cluster_position_error, cluster_position_error_squared, decode_cluster_payload,
-    encode_cluster_payload, encode_cluster_payload_with_attributes, ClusterPayloadError,
-    ClusterVertexAttribute, QuantizedClusterPayload, MAX_CLUSTER_ATTRIBUTES,
-    MAX_CLUSTER_ATTRIBUTE_NAME_BYTES, POSITION_ONLY_CLUSTER_PAYLOAD_VERSION,
+    encode_cluster_payload_with_attributes, ClusterPayloadError, ClusterVertexAttribute,
+    QuantizedClusterPayload, MAX_CLUSTER_ATTRIBUTES, MAX_CLUSTER_ATTRIBUTE_NAME_BYTES,
     STATIC_CLUSTER_PAYLOAD_MAGIC, STATIC_CLUSTER_PAYLOAD_VERSION,
 };
 pub use cull::{cluster_cull, CullVerdict, Frustum, OcclusionProbe, Plane};
+pub use draw_transport::{
+    ClstAssetIdentity, ClstClusterDescriptor, GeometryDrawBatch, GeometryDrawBatchError,
+    GeometryDrawBatchHeader, GeometryDrawRecord, GEOMETRY_DRAW_TRANSPORT_VERSION,
+};
 pub use frame::{plan_frame, FrameView, GeometryFramePlan, RasterConfig};
 pub use gpu::{
     VirtualGeometryGpuCluster, VirtualGeometryGpuDrawItem, VirtualGeometryGpuPage,

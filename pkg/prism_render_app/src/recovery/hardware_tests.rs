@@ -1,7 +1,8 @@
 use crate::{
-    DeviceRecoveryStatus, PrismRenderPlugin, RenderApp, RenderAppConfig, RenderAssets,
-    RenderFrameStats, RenderMesh, RenderRuntimeResource, RenderSystems, RenderTarget,
-    RenderTransformBinding, RenderTransforms, VisibilityWorkList,
+    DeviceRecoveryStatus, LightingLightScene, LightingSceneInputs, LightingSurfaceInput,
+    PrismRenderPlugin, RenderApp, RenderAppConfig, RenderAssets, RenderFrameStats, RenderMesh,
+    RenderRuntimeResource, RenderSystems, RenderTarget, RenderTransformBinding, RenderTransforms,
+    VisibilityWorkList,
 };
 use prism_app::lifecycle::{AppLifecycle, DeviceLost, DeviceRestored};
 use prism_app::App;
@@ -23,20 +24,54 @@ use std::time::Duration;
 
 const SIZE: u32 = 16;
 
-fn pixel(pixels: &[u8], x: u32, y: u32) -> &[u8] {
-    let start = ((y * SIZE + x) * 4) as usize;
-    &pixels[start..start + 4]
+fn pixel(pixels: &[[f32; 4]], x: u32, y: u32) -> &[f32; 4] {
+    &pixels[(y * SIZE + x) as usize]
 }
 
-fn read_target(world: &World) -> Vec<u8> {
+fn read_target(world: &World) -> Vec<[f32; 4]> {
     let runtime = world
         .resource::<RenderRuntimeResource<WgpuInstance>>()
         .runtime();
     let target = world.resource::<RenderTarget>();
-    runtime
+    let extent = target.viewport().extent();
+    let pixels = runtime
         .queue()
-        .read_texture_rgba8(target.texture(), SIZE, SIZE)
-        .expect("recovery target readback must complete")
+        .read_texture_rgba16f(target.texture(), extent.width, extent.height)
+        .expect("recovery target readback must complete");
+    assert_eq!(pixels.len(), (extent.width * extent.height) as usize);
+    pixels
+}
+
+fn read_composited_native_lighting(world: &World) -> Vec<[f32; 4]> {
+    let runtime = world
+        .resource::<RenderRuntimeResource<WgpuInstance>>()
+        .runtime();
+    let target = *world.resource::<RenderTarget>();
+    let lighting = world.resource::<crate::lighting_gpu::LightingGpuState<WgpuInstance>>();
+    let plan = &world.resource::<crate::lighting::LightingPlanState>().plan;
+    let surface = LightingSurfaceInput {
+        position: [0.0, 0.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        albedo: [0.8, 0.6, 0.4],
+        ambient: [0.0; 3],
+    };
+    crate::tests::write_lighting_test_gbuffer_pixel(
+        runtime.queue(),
+        &target,
+        0,
+        0,
+        surface,
+        0xf123_4567,
+    );
+    crate::tests::dispatch_lighting_test_composite(lighting, plan, &target, runtime);
+
+    let hdr = read_target(world);
+    assert!(
+        hdr[0][..3].iter().any(|channel| *channel > 0.0),
+        "a covered GBuffer texel receives the recovered native point light"
+    );
+    assert_eq!(hdr[0][3], 1.0);
+    hdr
 }
 
 fn read_material_buffers(world: &World) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -126,9 +161,10 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
         RenderAppConfig::new(extent),
     ));
     let geometry = crate::tests::queue_scene_fixture(&mut app);
+    let fixture_scene = crate::tests::queue_scene_handle(&app);
     let transform_entity = app.world_mut().spawn((
         Transform::from_xyz(0.75, 0.0, 0.0),
-        RenderTransformBinding(prism_render_architecture::gpu_scene::SceneHandle::new(3, 1)),
+        RenderTransformBinding(fixture_scene),
     ));
 
     let work_item: GpuRenderWorkItem = {
@@ -227,8 +263,8 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
             replay_bytes,
         )
     };
-    assert_eq!(pixel(&right_pixels, 13, 8), &[255, 255, 255, 255]);
-    assert_eq!(pixel(&right_pixels, 8, 8), &[0, 0, 0, 255]);
+    assert_eq!(pixel(&right_pixels, 13, 8), &[1.0; 4]);
+    assert_eq!(pixel(&right_pixels, 8, 8), &[0.0, 0.0, 0.0, 1.0]);
 
     // Record the expected post-recovery image before destroying the device.
     app.world_mut().increment_change_tick();
@@ -244,8 +280,8 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
         assert!(runtime.runtime().wait_idle());
         read_target(&render.world)
     };
-    assert_eq!(pixel(&left_pixels, 2, 8), &[255, 255, 255, 255]);
-    assert_eq!(pixel(&left_pixels, 8, 8), &[0, 0, 0, 255]);
+    assert_eq!(pixel(&left_pixels, 2, 8), &[1.0; 4]);
+    assert_eq!(pixel(&left_pixels, 8, 8), &[0.0, 0.0, 0.0, 1.0]);
 
     // Restore the right-hand baseline, then destroy the actual wgpu device.
     app.world_mut().increment_change_tick();
@@ -405,8 +441,8 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
     assert!(runtime.runtime().wait_idle());
     let pixels = read_target(&render.world);
     assert_eq!(pixels, left_pixels);
-    assert_eq!(pixel(&pixels, 2, 8), &[255, 255, 255, 255]);
-    assert_eq!(pixel(&pixels, 8, 8), &[0, 0, 0, 255]);
+    assert_eq!(pixel(&pixels, 2, 8), &[1.0; 4]);
+    assert_eq!(pixel(&pixels, 8, 8), &[0.0, 0.0, 0.0, 1.0]);
     assert!(
         render.world.resource::<RenderFrameStats>().frames_submitted > frames_before,
         "normal rendering resumes only after DeviceRestored"
@@ -418,4 +454,138 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
         .resource::<crate::SceneRegistry>()
         .geometry_mesh(geometry)
         .is_some());
+}
+
+/// Device recovery must replay the native lighting bundle as well as the
+/// generic render resources. This is intentionally a physical-GPU test: a
+/// null/software adapter cannot provide evidence that a destroyed wgpu device
+/// rebuilt the lighting pipelines and storage buffers.
+#[test]
+fn gpu_recovery_rebuilds_native_lighting_bundle_and_restores_output() {
+    if !gpu_available() {
+        eprintln!("SKIPPED native lighting recovery: no physical GPU adapter");
+        return;
+    }
+
+    let extent = prism_render_driver::Extent3d::new_2d(4, 4);
+    let mut app = App::new();
+    app.add_plugins(PrismRenderPlugin::with_config(
+        WgpuInstance::new(),
+        RenderAppConfig::new(extent),
+    ));
+
+    // Keep the normal render-world recovery path active. The lighting pass is
+    // independent of visibility, but a live mesh makes this gate exercise the
+    // same recovery ordering as the shipping render app.
+    let _geometry = crate::tests::queue_scene_fixture(&mut app);
+    app.world_mut()
+        .insert_resource(LightingLightScene::default());
+    app.world_mut()
+        .resource_mut::<LightingSceneInputs>()
+        .surfaces = vec![LightingSurfaceInput {
+        position: [0.0, 0.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        albedo: [0.8, 0.6, 0.4],
+        ambient: [0.0; 3],
+    }];
+    {
+        use prism_render_architecture::lighting::{
+            LightClass, LightClassification, LightEmission, LightGeometry, LightMobility,
+            LightRecord, LightUnit,
+        };
+
+        app.world_mut()
+            .resource_mut::<LightingLightScene>()
+            .scene
+            .insert(
+                LightRecord::new(
+                    LightClassification {
+                        class: LightClass::Point,
+                        mobility: LightMobility::Dynamic,
+                    },
+                    LightEmission::new([4.0, 8.0, 16.0], 1.0, LightUnit::Candela),
+                    LightGeometry::Point {
+                        position: [0.0, 2.0, 0.0],
+                        radius: 0.0,
+                        range: 0.0,
+                    },
+                ),
+                7,
+            )
+            .expect("insert native lighting recovery point light");
+    }
+
+    app.update();
+    let (old_device, old_generation, old_hdr, frames_before) = {
+        let render = app.get_sub_app(RenderApp).expect("render sub-app");
+        let runtime = render
+            .world
+            .resource::<RenderRuntimeResource<WgpuInstance>>();
+        assert!(runtime.runtime().wait_idle());
+        let pass_count = render
+            .world
+            .resource::<RenderFrameStats>()
+            .lighting_gpu_passes_recorded;
+        assert!(pass_count >= 1, "native lighting composite ran");
+        let hdr = read_composited_native_lighting(&render.world);
+        (
+            runtime.runtime().device_handle(),
+            runtime.runtime().device_generation(),
+            hdr,
+            render.world.resource::<RenderFrameStats>().frames_submitted,
+        )
+    };
+    assert_eq!(old_generation, 0);
+
+    old_device.wgpu_device().destroy();
+    wait_for_callback(&app.get_sub_app(RenderApp).expect("render sub-app").world);
+    assert_eq!(
+        app.get_sub_app(RenderApp)
+            .expect("render sub-app")
+            .world
+            .resource::<RenderRuntimeResource<WgpuInstance>>()
+            .runtime()
+            .device_lost(),
+        Some(prism_render_driver::DeviceLostReason::Destroyed)
+    );
+
+    let mut saw_recovery = false;
+    for _ in 0..16 {
+        app.update();
+        saw_recovery |= app.world().resource::<DeviceRecoveryStatus>().recovering;
+        let render = app.get_sub_app(RenderApp).expect("render sub-app");
+        let runtime = render
+            .world
+            .resource::<RenderRuntimeResource<WgpuInstance>>();
+        if runtime.runtime().device_generation() == 1
+            && !app.world().resource::<DeviceRecoveryStatus>().recovering
+            && runtime.runtime().device_lost().is_none()
+            && render.world.resource::<RenderFrameStats>().frames_submitted > frames_before
+        {
+            break;
+        }
+    }
+
+    assert!(saw_recovery, "native lighting recovery entered Recovering");
+    assert_eq!(
+        *app.world().resource::<AppLifecycle>(),
+        AppLifecycle::Running,
+        "normal rendering resumes only after lighting replay succeeds"
+    );
+    let render = app.get_sub_app(RenderApp).expect("render sub-app");
+    let runtime = render
+        .world
+        .resource::<RenderRuntimeResource<WgpuInstance>>();
+    assert_eq!(runtime.runtime().device_generation(), 1);
+    assert!(runtime.runtime().wait_idle());
+
+    let recovered_hdr = read_composited_native_lighting(&render.world);
+    assert_eq!(
+        old_hdr, recovered_hdr,
+        "RenderTarget HDR lighting survived device recreation and pipeline replay"
+    );
+    assert!(
+        render.world.resource::<RenderFrameStats>().frames_submitted > frames_before,
+        "a normal frame was submitted after native lighting recovery"
+    );
 }

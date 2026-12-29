@@ -1756,3 +1756,6 @@ mod native_receiver_projection;
 
 #[path = "../text/integration/native_gi_vt_feedback.rs"]
 mod native_gi_vt_feedback;
+
+#[path = "../text/integration/native_camera_world_origin.rs"]
+mod native_camera_world_origin;

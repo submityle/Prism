@@ -25,26 +25,21 @@
 //! share one clipmap-plane origin -- exactly the golden `build_level` snap.
 
 use bevy_ecs::prelude::*;
-use bevy_math::{UVec2, Vec2};
+use bevy_math::UVec2;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     render_resource::{Buffer, BufferDescriptor, BufferUsages},
     renderer::RenderDevice,
     view::{ExtractedView, RetainedViewEntity},
 };
+use prism_math::{Vec2, Vec3};
 use prism_render_shading::ReceiverProjection;
 
 use super::super::super::runtime::PrismShadingSettings;
 use super::super::abi::{window_slot_count, GpuVsmPageMarkParams};
-use super::super::extract::VsmPrimaryLight;
 use super::super::resources::ViewVsmReceivers;
 use super::super::settings::PrismVirtualShadowSettings;
-
-/// Light id whose pages this dispatch marks. The subsystem drives a single
-/// primary directional light (see [`VsmPrimaryLight`]); the id only rides the
-/// immediate block for future multi-light routing and does not affect the
-/// window-slot addressing.
-const PRIMARY_LIGHT_ID: u32 = 0;
+use super::super::VsmPrimaryLight;
 
 /// Per-view resources bound by the page-mark dispatch: the per-frame immediate
 /// block and the persistent resident-window request bitmap.
@@ -172,7 +167,9 @@ pub(crate) fn prepare_vsm_page_requests(
         cache.clear();
         return;
     }
-    let Some(light_direction) = primary_light.direction else {
+    let (Some(light_direction), Some(allocation_id)) =
+        (primary_light.direction, primary_light.allocation_id)
+    else {
         cache.clear();
         return;
     };
@@ -189,9 +186,12 @@ pub(crate) fn prepare_vsm_page_requests(
         }
 
         let camera_world = view.world_from_view.translation();
+        let math_light_direction =
+            Vec3::new(light_direction.x, light_direction.y, light_direction.z);
+        let math_camera_world = Vec3::new(camera_world.x, camera_world.y, camera_world.z);
         let projection = ReceiverProjection::from_light_direction(
-            light_direction,
-            camera_world,
+            math_light_direction,
+            math_camera_world,
             vsm_settings.pcf_radius as f32,
         );
         // Project the camera onto the light's clipmap plane exactly as the
@@ -199,14 +199,14 @@ pub(crate) fn prepare_vsm_page_requests(
         // (dot(world, right), dot(world, up))), so the whole-page window snap
         // shares the receivers' plane origin.
         let camera_xy = Vec2::new(
-            camera_world.dot(projection.light_right),
-            camera_world.dot(projection.light_up),
+            math_camera_world.dot(projection.light_right),
+            math_camera_world.dot(projection.light_up),
         );
 
         let receiver_count = size.x.saturating_mul(size.y);
         let params = GpuVsmPageMarkParams::new(
             &clipmap,
-            PRIMARY_LIGHT_ID,
+            allocation_id.raw(),
             [camera_xy.x, camera_xy.y],
             receiver_count,
         );

@@ -23,12 +23,12 @@
 //! * The emission is always in `[0, max_emission]`, finite, and non-negative;
 //!   every parameter is clamped to its valid range and degenerate inputs fall
 //!   back to "fully occluded" (`0`).
-//! * Transcendental maths goes through [`bevy_math::ops`]; the sun falloff uses
+//! * Transcendental maths goes through [`prism_math::ops`]; the sun falloff uses
 //!   [`ops::exp`].  Every function is deterministic: no RNG, I/O, GPU, `unsafe`.
 
 use alloc::vec::Vec;
 
-use bevy_math::{ops, Vec2, Vec3};
+use prism_math::{ops, Vec2, Vec3};
 
 /// Largest exponent fed to [`ops::exp`] for the sun falloff; `exp(-50)` is far
 /// below any meaningful intensity, so clamping keeps the result finite.

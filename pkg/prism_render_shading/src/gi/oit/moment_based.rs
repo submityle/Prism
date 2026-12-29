@@ -47,7 +47,7 @@
 //! * Peters & Klein 2015, *Moment Shadow Mapping* (the four-moment Hamburger
 //!   reconstruction reused here).
 
-use bevy_math::{ops, Vec3, Vec4};
+use prism_math::{ops, Vec3, Vec4};
 
 /// Neutral bias target for four power moments (Peters 2015).
 const POWER_MOMENT_BIAS: Vec4 = Vec4::new(0.0, 0.375, 0.0, 0.375);

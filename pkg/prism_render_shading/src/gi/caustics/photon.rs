@@ -30,7 +30,7 @@
 //!   detected and the normal/indices are flipped automatically.
 //! * `n_i` / `n_t` are the indices of refraction on the incident / transmitted
 //!   side; `eta = n_i / n_t` is the relative index fed to [`refract`].
-//! * `no_std`: math via `bevy_math`; transcendentals via `bevy_math::ops`;
+//! * `no_std`: math via `prism_math`; transcendentals via `prism_math::ops`;
 //!   square roots via the `f32::sqrt` method (never `f32::exp`).
 //! * Every input is defensively clamped (indices to `>= 1`, cosines to
 //!   `[0, 1]`), degenerate directions fall back to a fixed axis, and every
@@ -38,7 +38,7 @@
 //! * Every function is a deterministic, allocation-free pure function: no RNG,
 //!   no I/O, no GPU, no global state.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Smallest index of refraction accepted; physical dielectrics have `n >= 1`.
 const MIN_IOR: f32 = 1.0;

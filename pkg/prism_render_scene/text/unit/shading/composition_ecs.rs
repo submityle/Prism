@@ -8,7 +8,6 @@ use bevy_render::{
     camera::ExtractedCamera,
     renderer::{CurrentView, PendingCommandBuffers, RenderAdapter, RenderQueue},
 };
-use bevy_tasks::{ComputeTaskPool, TaskPool};
 use core::ops::Deref;
 
 fn device() -> Option<(
@@ -206,6 +205,105 @@ fn camera(size: UVec2) -> ExtractedCamera {
     }
 }
 
+fn committed_surface_frame(frame: u64) -> RenderFabricFrame {
+    use crate::{
+        buffers::GpuSceneBuffers, extract::ExtractedSceneInstance,
+        geometry::RenderGeometryRegistry, scene::RenderGpuScene,
+    };
+    use bevy_asset::{Assets, RenderAssetUsages};
+    use bevy_ecs::world::FromWorld;
+    use bevy_mesh::{Mesh, Mesh3d, PrimitiveTopology};
+    use bevy_render::sync_world::MainEntity;
+    use bevy_transform::components::GlobalTransform;
+    use prism_render_architecture::{
+        geometry::{GeometryLodRecord, GeometryRecord},
+        gpu_scene::{
+            GeometryHandle, InstanceRecord, SceneMaterialHandle, SceneOperation,
+            SceneTransactionBuilder, SceneTransform,
+        },
+    };
+
+    let mut assets = Assets::<Mesh>::default();
+    let mesh = assets.add(Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    ));
+    let geometry_handle = GeometryHandle::new(7, 1);
+    let material = SceneMaterialHandle::new(11, 3);
+    let mut geometry = RenderGeometryRegistry::default();
+    assert!(geometry.upsert(
+        mesh.id(),
+        GeometryRecord {
+            handle: geometry_handle,
+            lods: vec![GeometryLodRecord {
+                level: 0,
+                resident: true,
+                fallback: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    ));
+    let mut scene = RenderGpuScene::new(16);
+    let handle = scene.allocate().unwrap();
+    assert!(scene.bind_geometry_mesh(geometry_handle, mesh.id()));
+    let mut transaction = SceneTransactionBuilder::for_producer(1, 1, 1);
+    transaction.push(SceneOperation::Create {
+        handle,
+        record: InstanceRecord {
+            current_transform: SceneTransform::IDENTITY,
+            previous_transform: SceneTransform::IDENTITY,
+            bounds: prism_render_architecture::gpu_scene::SceneBounds {
+                center: [2.0, 3.0, 4.0],
+                radius: 5.0,
+                half_extents: [1.0, 2.0, 3.0],
+                _padding: 0.0,
+            },
+            geometry: geometry_handle,
+            material,
+            render_layers: 1,
+            flags: 0,
+        },
+    });
+    let mut world = World::new();
+    let mut buffers = GpuSceneBuffers::from_world(&mut world);
+    assert!(scene
+        .apply_transaction(&mut buffers, &transaction.finish())
+        .errors
+        .is_empty());
+    let instance = ExtractedSceneInstance {
+        main_entity: MainEntity::from(Entity::from_raw_u32(42).unwrap()),
+        handle: Some(handle),
+        transform: GlobalTransform::IDENTITY,
+        bounds: None,
+        mesh: Mesh3d(mesh),
+        lod_meshes: Vec::new(),
+        geometry: Some(geometry_handle),
+        material,
+        material_asset: None,
+        flags: 0,
+        render_layers: 1,
+    };
+    RenderFabricFrame::from_instances(frame, [&instance], &scene, &geometry).unwrap()
+}
+
+#[test]
+fn composition_shared_selection_preserves_nonempty_surface_frame() {
+    let frame = committed_surface_frame(41);
+    assert_eq!(frame.frame(), 41);
+    assert_eq!(frame.len(), 1);
+    let fabric = scene_fabric(CapabilitySet::WEBGPU_BASELINE);
+    let catalog = prism_render_architecture::render_fabric::builtin_catalog().unwrap();
+    let roots = prism_render_architecture::render_fabric::builtin_roots(&catalog).unwrap();
+    assert_eq!(fabric.0.selection().roots().responses(), roots.responses());
+    assert!(fabric
+        .0
+        .selection()
+        .roots()
+        .subsystems()
+        .contains(&COMPOSITION_FEATURE_ID));
+}
+
 /// Real view preparation must cache targets, render HDR once, reject stale
 /// frames, and invalidate the old bind group when a view/response is resized.
 #[test]
@@ -213,12 +311,14 @@ fn resident_composition_ecs_prepares_executes_and_invalidates_targets() {
     let Some((device, queue, render_device, bridge)) = device() else {
         return;
     };
-    ComputeTaskPool::get_or_init(TaskPool::new);
     let size = UVec2::new(3, 2);
     let pipelines = ResidentCompositionPipelines::new(&render_device);
     let responses = ViewResponseComposition::new(&render_device, &pipelines, size, 0).unwrap();
     let mut world = World::new();
     world.insert_resource(render_device.clone());
+    crate::gpu::fabric::init_scene_fabric(&mut world);
+    let frame = committed_surface_frame(41);
+    world.insert_resource(frame.clone());
     world.insert_resource(pipelines);
     world.insert_resource(PrismShadingSettings {
         enable_visibility_buffer: true,
@@ -312,8 +412,48 @@ fn resident_composition_ecs_prepares_executes_and_invalidates_targets() {
         .get_mut::<ViewResponseComposition>(view)
         .unwrap()
         .publish(9);
+    // A builtin-only frozen selection must fail, never secretly create a
+    // second composition authority or consume the producer's publication.
+    let shared = world.remove_resource::<SceneFabric>().unwrap();
+    let roots = shared.0.selection().roots().clone();
+    let catalog = prism_render_architecture::render_fabric::builtin_catalog().unwrap();
+    let builtin_roots = prism_render_architecture::render_fabric::builtin_roots(&catalog).unwrap();
+    world.insert_resource(SceneFabric(
+        DeviceFabric::new(
+            catalog,
+            builtin_roots,
+            CapabilitySet::WEBGPU_BASELINE,
+            RenderQualityTier::High,
+        )
+        .unwrap(),
+    ));
+    world.run_system_once(response_composition_pass).unwrap();
+    assert!(world.resource::<PendingCommandBuffers>().is_empty());
+    assert_eq!(
+        world
+            .get::<ViewResponseComposition>(view)
+            .unwrap()
+            .publication
+            .0,
+        Some(9)
+    );
+    assert_eq!(world.resource::<RenderFabricFrame>(), &frame);
+    world.insert_resource(shared);
     world.run_system_once(response_composition_pass).unwrap();
     assert_eq!(world.resource::<PendingCommandBuffers>().len(), 1);
+    assert_eq!(
+        world
+            .get::<ViewResponseComposition>(view)
+            .unwrap()
+            .publication
+            .0,
+        None
+    );
+    assert_eq!(world.resource::<RenderFabricFrame>(), &frame);
+    assert_eq!(
+        world.resource::<SceneFabric>().0.selection().roots(),
+        &roots
+    );
     queue.submit(world.resource_mut::<PendingCommandBuffers>().finish());
     world.run_system_once(response_composition_pass).unwrap();
     assert!(world.resource::<PendingCommandBuffers>().is_empty());
@@ -449,6 +589,11 @@ fn read_hdr(@builtin(global_invocation_id) id: vec3<u32>) {
         .publish(8);
     world.run_system_once(response_composition_pass).unwrap();
     assert!(world.resource::<PendingCommandBuffers>().is_empty());
+    assert_eq!(world.resource::<RenderFabricFrame>(), &frame);
+    assert_eq!(
+        world.resource::<SceneFabric>().0.selection().roots(),
+        &roots
+    );
 }
 
 /// Exercises the production allocator, without TextureCache, across all view

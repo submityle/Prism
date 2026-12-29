@@ -13,10 +13,10 @@
 //! `sqrt` is used. There are no `f32` equality tests and no AI/ML.
 
 use super::EPS;
-use crate::frame_graph::AccessKind;
 use crate::render_fabric::{
     FeatureId, FrameLag, ResourceInput, ResourceKey, ResourceScope, ResourceUse,
 };
+use prism_render_graph::frame_graph::AccessKind;
 
 /// Stable semantic owner for the water simulation feature declarations.
 pub const WATER_SIMULATION_FEATURE: FeatureId = FeatureId(0x1000);

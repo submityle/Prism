@@ -15,8 +15,8 @@ use core::ops::Range;
 use prism_render_driver::{
     BindGroupId, BufferId, Color, ComputeCommand, ComputePipelineId, CopyCommand, DepthLoadOp,
     Extent3d, IndexBufferBinding, IndexFormat, LoadOp, RenderCommand, RenderPipelineId,
-    ScissorRect, SubresourceRange, TextureId, TextureViewId, Viewport, DISPATCH_INDIRECT_ARGS_SIZE,
-    DRAW_INDEXED_INDIRECT_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE,
+    ScissorRect, ShaderStages, SubresourceRange, TextureId, TextureViewId, Viewport,
+    DISPATCH_INDIRECT_ARGS_SIZE, DRAW_INDEXED_INDIRECT_ARGS_SIZE, DRAW_INDIRECT_ARGS_SIZE,
 };
 
 use crate::access::{full_range, BufferUse, TextureUse};
@@ -683,6 +683,22 @@ impl<'e> ExecuteContext<'e> {
             index,
             bind_group,
             dynamic_offsets,
+        });
+        self
+    }
+
+    /// Uploads an owned immediate-constant payload to the active raster pipeline.
+    /// The pipeline layout must declare a compatible range for `stages`.
+    pub fn set_render_push_constants(
+        &mut self,
+        stages: ShaderStages,
+        offset: u32,
+        data: Vec<u8>,
+    ) -> &mut Self {
+        self.render_commands.push(RenderCommand::SetPushConstants {
+            stages,
+            offset,
+            data,
         });
         self
     }

@@ -28,12 +28,12 @@
 //!   `distance`, and equals `0` at `distance = 0`.
 //! * The linear ramp guards `end ≤ start`: a degenerate or inverted interval
 //!   collapses to a hard step (fully fogged beyond `start`, clear before it).
-//! * Exponents are bounded before [`bevy_math::ops::exp`] so no `NaN`/`inf`
+//! * Exponents are bounded before [`prism_math::ops::exp`] so no `NaN`/`inf`
 //!   escapes; colour channels are sanitised to be finite and non-negative.
-//! * Transcendental maths goes through [`bevy_math::ops`]. Every function is a
+//! * Transcendental maths goes through [`prism_math::ops`]. Every function is a
 //!   deterministic pure function: no RNG, no I/O, no GPU, no `unsafe`.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Largest optical-depth-like exponent fed to `exp`; `exp(-80)` underflows the
 /// meaningful transmittance range, so clamping keeps the result finite.

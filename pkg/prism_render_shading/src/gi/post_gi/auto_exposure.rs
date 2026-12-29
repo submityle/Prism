@@ -24,7 +24,7 @@
 //!
 //! # Conventions
 //! * Deterministic pure functions, no RNG / IO / GPU / unsafe / global state.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent method.
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent method.
 //! * Luminances and exposures are non-negative; log luminance is base-2.
 //! * Defensive clamping everywhere: non-positive luminance is floored to a tiny
 //!   epsilon so logs stay finite, empty / collapsed histograms fall back to a
@@ -32,7 +32,7 @@
 //! * `f32` storage mirrors the layout the WESL/GPU twin consumes.
 
 use alloc::vec::Vec;
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Rec. 709 luminance weights (linear sRGB primaries).
 pub const LUMINANCE_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];

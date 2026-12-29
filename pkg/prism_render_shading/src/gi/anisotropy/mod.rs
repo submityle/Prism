@@ -15,7 +15,7 @@ pub mod ndf;
 pub mod remap;
 pub mod sample;
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use crate::gi::spec_gi::ggx_lobe::fresnel_schlick;
 use ndf::{ndf_anisotropic, smith_g2};
@@ -147,8 +147,8 @@ mod tests {
             for j in 0..24u32 {
                 let theta = (i as f32 + 0.5) / 24.0 * core::f32::consts::FRAC_PI_2;
                 let phi = (j as f32 + 0.5) / 24.0 * core::f32::consts::TAU;
-                let (st, ct) = bevy_math::ops::sin_cos(theta);
-                let (sp, cp) = bevy_math::ops::sin_cos(phi);
+                let (st, ct) = prism_math::ops::sin_cos(theta);
+                let (sp, cp) = prism_math::ops::sin_cos(phi);
                 let wi = Vec3::new(st * cp, st * sp, ct);
                 let v = anisotropic_ggx_brdf(wi, wo, n, t, &params);
                 assert!(v.is_finite(), "non-finite: {v:?}");

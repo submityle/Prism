@@ -11,12 +11,12 @@
 //! [`CubemapFaces`] into a mip chain of [`CubemapFaces`], each baked at an
 //! increasing roughness, and reconstructs a trilinear sample the GPU
 //! `env_prefilter.wesl` twin reproduces.  All transcendentals route through
-//! `bevy_math::ops` for cross-platform determinism.
+//! `prism_math::ops` for cross-platform determinism.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use super::cubemap::{face_direction, CubemapFaces, FACE_COUNT};
 use super::sampling::{hammersley, importance_sample_ggx};

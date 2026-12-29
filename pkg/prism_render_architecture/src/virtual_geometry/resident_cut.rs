@@ -40,7 +40,7 @@ pub struct ResidentCut {
 /// their ancestor chains.
 pub struct ResidentCutResolver<'a> {
     hierarchy: &'a ClusterHierarchy,
-    parents: Vec<Vec<u32>>,
+    parents: &'a [Vec<u32>],
 }
 
 /// Why a selected cut cannot safely be resolved.
@@ -79,20 +79,10 @@ impl<'a> ResidentCutResolver<'a> {
         if !hierarchy.is_well_formed() {
             return Err(ResidentCutError::MalformedHierarchy);
         }
-        let nodes = hierarchy.nodes();
-        let mut parents = alloc::vec![Vec::<u32>::new(); nodes.len()];
-        for (parent_index, node) in nodes.iter().enumerate() {
-            let first = node.first_child as usize;
-            let end = first + node.child_count as usize;
-            for child in first..end {
-                parents[child].push(parent_index as u32);
-            }
-        }
-        for list in &mut parents {
-            list.sort_unstable();
-            list.dedup();
-        }
-        Ok(Self { hierarchy, parents })
+        Ok(Self {
+            hierarchy,
+            parents: &hierarchy.parents,
+        })
     }
 
     /// Resolves selected clusters using the cached hierarchy index.

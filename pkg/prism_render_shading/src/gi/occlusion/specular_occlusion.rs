@@ -31,8 +31,8 @@
 //! * Every function is a deterministic, allocation-free pure function so the
 //!   WESL/GPU twin reproduces it bit-for-bit under the same `f32` arithmetic.
 
-use bevy_math::{ops, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec3};
 
 /// Fraction of the bent-normal cone's half-angle used as the specular lobe's
 /// rim half-width in [`horizon_occlusion`].  A wider visibility cone therefore

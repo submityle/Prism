@@ -24,15 +24,15 @@
 //!   caller already folded into each sample's CoC radius.
 //! * CoC radii are magnitudes here (`>= 0`): the near/far *sign* handling lives
 //!   in [`super::layers`]; this accumulator treats a disk as a disk.
-//! * Transcendental math via [`bevy_math::ops`]; `sqrt` via the inherent
+//! * Transcendental math via [`prism_math::ops`]; `sqrt` via the inherent
 //!   method.
 //! * Defensive clamping everywhere: a minimum disk radius keeps the `1 / area`
 //!   weight finite, zero-weight gathers fall back to the centre colour, and no
 //!   path emits `NaN`/`inf`.
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec2, Vec3};
 use core::f32::consts::PI;
+use prism_math::{ops, Vec2, Vec3};
 
 /// Golden angle `pi * (3 - sqrt(5))` radians (~2.399963).
 ///

@@ -28,7 +28,7 @@
 //! true identity where there is no detail to lift.
 //!
 //! Everything is plain `f32` (only `sqrt`, which the determinism lint allows),
-//! so the module needs no `bevy_math::ops` import and stays bit-reproducible
+//! so the module needs no `prism_math::ops` import and stays bit-reproducible
 //! against `shaders/cas.wesl`, which mirrors it arm-for-arm.
 
 /// Minimum of three values.

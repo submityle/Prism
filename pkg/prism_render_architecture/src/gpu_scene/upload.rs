@@ -4,7 +4,7 @@ use super::{CpuRenderScene, DirtySceneSlot, InstanceRecord, SceneFieldMask, Scen
 
 /// Hot instance row consumed by visibility and classification shaders.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuSceneInstance {
     pub generation: u32,
     pub flags: u32,
@@ -15,6 +15,8 @@ pub struct GpuSceneInstance {
     pub active: u32,
     pub render_layers: u32,
 }
+
+crate::impl_atomic_pod!(GpuSceneInstance, GpuSceneInstanceBlob);
 
 impl GpuSceneInstance {
     pub fn from_record(generation: u32, record: Option<&InstanceRecord>) -> Self {
@@ -38,10 +40,12 @@ impl GpuSceneInstance {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuSceneTransform {
     pub rows: [[f32; 4]; 3],
 }
+
+crate::impl_atomic_pod!(GpuSceneTransform, GpuSceneTransformBlob);
 
 impl From<SceneTransform> for GpuSceneTransform {
     fn from(value: SceneTransform) -> Self {
@@ -50,11 +54,13 @@ impl From<SceneTransform> for GpuSceneTransform {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuSceneBounds {
     pub center_radius: [f32; 4],
     pub half_extents: [f32; 4],
 }
+
+crate::impl_atomic_pod!(GpuSceneBounds, GpuSceneBoundsBlob);
 
 impl GpuSceneBounds {
     pub fn from_record(record: Option<&InstanceRecord>) -> Self {
@@ -227,26 +233,26 @@ impl UploadPlanner {
 }
 
 pub fn instance_row(scene: &CpuRenderScene, index: u32) -> Option<GpuSceneInstance> {
-    let (generation, record) = scene.record_at(index)?;
+    let (generation, record) = scene.row_at(index)?;
     Some(GpuSceneInstance::from_record(generation, record))
 }
 
 pub fn current_transform_row(scene: &CpuRenderScene, index: u32) -> Option<GpuSceneTransform> {
-    let (_, record) = scene.record_at(index)?;
+    let (_, record) = scene.row_at(index)?;
     Some(record.map_or_else(GpuSceneTransform::default, |record| {
         record.current_transform.into()
     }))
 }
 
 pub fn previous_transform_row(scene: &CpuRenderScene, index: u32) -> Option<GpuSceneTransform> {
-    let (_, record) = scene.record_at(index)?;
+    let (_, record) = scene.row_at(index)?;
     Some(record.map_or_else(GpuSceneTransform::default, |record| {
         record.previous_transform.into()
     }))
 }
 
 pub fn bounds_row(scene: &CpuRenderScene, index: u32) -> Option<GpuSceneBounds> {
-    let (_, record) = scene.record_at(index)?;
+    let (_, record) = scene.row_at(index)?;
     Some(GpuSceneBounds::from_record(record))
 }
 

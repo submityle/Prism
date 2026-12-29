@@ -25,7 +25,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * The radial weight exponent uses [`bevy_math::ops::powf`]; no other
+//! * The radial weight exponent uses [`prism_math::ops::powf`]; no other
 //!   transcendental is needed.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit `Vec2`).
 //! * Channel order is always `[R, G, B]`; colours are kept non-negative.
@@ -33,7 +33,7 @@
 //!   so a degenerate configuration never emits `NaN`/`inf`.
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec2};
+use prism_math::{ops, Vec2};
 
 /// Hard upper bound on the number of ghost samples synthesized per pixel.
 pub const MAX_GHOSTS: u32 = 64;

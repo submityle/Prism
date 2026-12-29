@@ -19,7 +19,7 @@
 //!   (perceptually linear, *not* squared) following Imageworks/glTF, floored at
 //!   [`MIN_SHEEN_ROUGHNESS`].
 //! * `E_sheen` and the clearcoat env term lie in `[0, 1]`.
-//! * Transcendental maths goes through [`bevy_math::ops`]; `sqrt` uses the
+//! * Transcendental maths goes through [`prism_math::ops`]; `sqrt` uses the
 //!   inherent method. Every routine is a deterministic pure function (no RNG,
 //!   I/O, GPU, globals or `unsafe`) and never emits `NaN`.
 //!
@@ -29,8 +29,8 @@
 //! * Khronos `KHR_materials_sheen` / `KHR_materials_clearcoat`.
 
 use alloc::vec::Vec;
-use bevy_math::{ops, Vec3};
 use core::f32::consts::{PI, TAU};
+use prism_math::{ops, Vec3};
 
 use crate::gi::env_brdf::dfg_lut::integrate_dfg;
 

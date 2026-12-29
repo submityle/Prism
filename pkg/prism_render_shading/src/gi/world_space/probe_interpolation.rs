@@ -22,7 +22,7 @@
 //!   degenerate quad) the blend falls back to the neighbour with the largest
 //!   bilinear weight, guaranteeing a defined, non-black result.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 use super::radiance_cache::{evaluate_irradiance, ShL1Rgb};
 

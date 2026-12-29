@@ -12,12 +12,18 @@ use prism_render_material::{
     ProgramId, ProgramRef, RenderDomain,
 };
 
+use prism_math::Vec3;
+
 use crate::gi::area_light::ltc_lut::LtcLut;
-use crate::gi::area_light::representative::rect_representative_sample;
-use crate::gi::area_light::resolve::{accumulate_area_lights, AreaLightRect};
+use crate::gi::area_light::polygon::{ltc_evaluate, polygon_form_factor, rectangle_points};
+use crate::gi::specular_aa::normal_variance::{
+    is_normal_semantic, normal_variance_from_texel, screen_space_variance, OfflineNormalVariance,
+    DEFAULT_SIGMA2,
+};
+use crate::lighting::dielectric_f0;
 use crate::{
-    apply_tangent_space_normal, classify_material_header, evaluate_image_based_light,
-    reconstruct_surface, sample_material, ClassificationError, DirectLightSample,
+    apply_tangent_space_normal, classify_material_header, decode_tangent_normal,
+    evaluate_image_based_light, reconstruct_surface, ClassificationError, DirectLightSample,
     GpuShadingPrimitive, GpuShadingVertex, ImageBasedLight, MaterialModulationParams,
     PunctualLight, SampledTextureBinding, ShadingFrame, StylizedParams, SurfaceReconstructionError,
     SurfaceReconstructionFlags, SurfaceReconstructionInput, SurfaceSample, TangentBasis,
@@ -97,6 +103,380 @@ fn normal_matrix(m: &[[f32; 4]; 3]) -> [[f32; 3]; 3] {
     ]
 }
 
+/// The analytic emitter shape represented by the area-light resolve record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AreaLightShape {
+    /// A planar rectangle with `half_width` and `half_height` extents.
+    Rect,
+    /// A planar circular disk with `radius`.
+    Disk,
+    /// A capsule silhouette with a segment half-length and `radius`.
+    Capsule,
+}
+
+/// Backend-neutral area-light record shared by the CPU resolve oracle and the
+/// GPU `GpuAreaLight` ABI. Disk and capsule geometry use the same deterministic
+/// polygon reduction on both sides: an octagon for a disk and a ten-vertex
+/// capsule hull. This is deliberately a value type so callers can build a
+/// stable, cache-friendly light table without a shape-specific allocation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AreaLight {
+    /// World-space emitter centre.
+    pub center: [f32; 3],
+    /// First in-plane axis; for capsules this is the segment direction.
+    pub axis_u: [f32; 3],
+    /// Second in-plane axis; for capsules this is the fixed hull basis.
+    pub axis_v: [f32; 3],
+    /// Rectangle half-width or capsule segment half-length.
+    pub half_width: f32,
+    /// Rectangle half-height. Unused by disk and capsule records.
+    pub half_height: f32,
+    /// Disk/capsule radius. Unused by rectangle records.
+    pub radius: f32,
+    /// Emitter shape.
+    pub shape: AreaLightShape,
+    /// Linear radiance colour.
+    pub color: [f32; 3],
+    /// Scalar radiance multiplier.
+    pub intensity: f32,
+    /// Optional smooth range window; non-positive disables it.
+    pub range: f32,
+    /// Whether a planar emitter radiates from both sides. Capsules are always
+    /// treated as two-sided.
+    pub two_sided: bool,
+}
+
+impl Default for AreaLight {
+    fn default() -> Self {
+        Self {
+            center: [0.0; 3],
+            axis_u: [1.0, 0.0, 0.0],
+            axis_v: [0.0, 1.0, 0.0],
+            half_width: 0.0,
+            half_height: 0.0,
+            radius: 0.0,
+            shape: AreaLightShape::Rect,
+            color: [1.0; 3],
+            intensity: 0.0,
+            range: 0.0,
+            two_sided: false,
+        }
+    }
+}
+
+const AREA_POLYGON_CAPACITY: usize = 16;
+const AREA_DIAGONAL: f32 = 0.70710678118;
+
+#[inline]
+fn area_vec3(value: [f32; 3]) -> Vec3 {
+    Vec3::from_array(value)
+}
+
+#[inline]
+fn area_normalize_or(value: Vec3, fallback: Vec3) -> Vec3 {
+    let length_squared = value.length_squared();
+    if length_squared.is_finite() && length_squared > 1.0e-12 {
+        value * length_squared.sqrt().recip()
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn area_finite3(value: [f32; 3]) -> bool {
+    value.into_iter().all(f32::is_finite)
+}
+
+fn area_light_valid(light: &AreaLight) -> bool {
+    if !area_finite3(light.center)
+        || !area_finite3(light.axis_u)
+        || !area_finite3(light.axis_v)
+        || !area_finite3(light.color)
+        || !light.intensity.is_finite()
+        || light.intensity < 0.0
+        || !light.range.is_finite()
+        || !light.half_width.is_finite()
+        || !light.half_height.is_finite()
+        || !light.radius.is_finite()
+    {
+        return false;
+    }
+    match light.shape {
+        AreaLightShape::Rect => {
+            light.half_width > 0.0
+                && light.half_height > 0.0
+                && area_vec3(light.axis_u)
+                    .cross(area_vec3(light.axis_v))
+                    .length_squared()
+                    > 1.0e-12
+        }
+        AreaLightShape::Disk | AreaLightShape::Capsule => {
+            light.radius > 0.0
+                && area_vec3(light.axis_u)
+                    .cross(area_vec3(light.axis_v))
+                    .length_squared()
+                    > 1.0e-12
+                && (light.shape == AreaLightShape::Disk || light.half_width >= 0.0)
+        }
+    }
+}
+
+fn area_range_attenuation(position: Vec3, light: &AreaLight) -> Option<f32> {
+    if light.range <= 0.0 {
+        return Some(1.0);
+    }
+    let distance = (area_vec3(light.center) - position).length();
+    if !distance.is_finite() || distance >= light.range {
+        return None;
+    }
+    let x = (1.0 - distance / light.range).clamp(0.0, 1.0);
+    Some(x * x)
+}
+
+fn area_receiver_is_visible(position: Vec3, light: &AreaLight) -> bool {
+    if light.two_sided || light.shape == AreaLightShape::Capsule {
+        return true;
+    }
+    let normal = area_normalize_or(
+        area_vec3(light.axis_u).cross(area_vec3(light.axis_v)),
+        Vec3::ZERO,
+    );
+    normal != Vec3::ZERO && (position - area_vec3(light.center)).dot(normal) >= 0.0
+}
+
+fn area_shape_points(light: &AreaLight) -> ([Vec3; AREA_POLYGON_CAPACITY], usize) {
+    let mut points = [Vec3::ZERO; AREA_POLYGON_CAPACITY];
+    let center = area_vec3(light.center);
+    match light.shape {
+        AreaLightShape::Rect => {
+            let quad = rectangle_points(
+                center,
+                area_vec3(light.axis_u),
+                area_vec3(light.axis_v),
+                light.half_width,
+                light.half_height,
+            );
+            points[..4].copy_from_slice(&quad);
+            (points, 4)
+        }
+        AreaLightShape::Disk => {
+            let axis_u = area_normalize_or(area_vec3(light.axis_u), Vec3::X);
+            let axis_v = area_normalize_or(area_vec3(light.axis_v), Vec3::Y);
+            let radius = light.radius;
+            let q = AREA_DIAGONAL;
+            points[0] = center + axis_u * radius;
+            points[1] = center + (axis_u + axis_v) * (q * radius);
+            points[2] = center + axis_v * radius;
+            points[3] = center + (-axis_u + axis_v) * (q * radius);
+            points[4] = center - axis_u * radius;
+            points[5] = center + (-axis_u - axis_v) * (q * radius);
+            points[6] = center - axis_v * radius;
+            points[7] = center + (axis_u - axis_v) * (q * radius);
+            (points, 8)
+        }
+        AreaLightShape::Capsule => {
+            let axis_u = area_normalize_or(area_vec3(light.axis_u), Vec3::X);
+            let axis_v = area_normalize_or(area_vec3(light.axis_v), Vec3::Y);
+            let half_length = light.half_width.max(0.0);
+            let radius = light.radius;
+            let q = AREA_DIAGONAL;
+            points[0] = center - axis_u * half_length - axis_v * radius;
+            points[1] = center + axis_u * half_length - axis_v * radius;
+            points[2] = center + axis_u * (half_length + q * radius) - axis_v * (q * radius);
+            points[3] = center + axis_u * (half_length + radius);
+            points[4] = center + axis_u * (half_length + q * radius) + axis_v * (q * radius);
+            points[5] = center + axis_u * half_length + axis_v * radius;
+            points[6] = center - axis_u * half_length + axis_v * radius;
+            points[7] = center - axis_u * (half_length + q * radius) + axis_v * (q * radius);
+            points[8] = center - axis_u * (half_length + radius);
+            points[9] = center - axis_u * (half_length + q * radius) - axis_v * (q * radius);
+            (points, 10)
+        }
+    }
+}
+
+fn area_shading_axes(normal: Vec3, view: Vec3) -> (Vec3, Vec3) {
+    let projected = view - normal * normal.dot(view);
+    let tangent = if projected.length_squared() > 1.0e-12 {
+        area_normalize_or(projected, Vec3::X)
+    } else {
+        let helper = if normal.y.abs() < 0.999 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        area_normalize_or(helper.cross(normal), Vec3::X)
+    };
+    (tangent, normal.cross(tangent))
+}
+
+fn area_frame_points(
+    position: Vec3,
+    normal: Vec3,
+    view: Vec3,
+    light: &AreaLight,
+) -> ([Vec3; AREA_POLYGON_CAPACITY], usize) {
+    let (tangent, bitangent) = area_shading_axes(normal, view);
+    let (world_points, count) = area_shape_points(light);
+    let mut frame_points = [Vec3::ZERO; AREA_POLYGON_CAPACITY];
+    for (dst, world) in frame_points[..count]
+        .iter_mut()
+        .zip(world_points[..count].iter())
+    {
+        let relative = *world - position;
+        *dst = Vec3::new(
+            tangent.dot(relative),
+            bitangent.dot(relative),
+            normal.dot(relative),
+        );
+    }
+    (frame_points, count)
+}
+
+/// Evaluates one Rect/Disk/Capsule emitter with the same fixed polygon
+/// reduction used by `shading_resolve.wesl`.
+pub fn principled_area_contribution(
+    surface: &SurfaceSample,
+    frame: ShadingFrame,
+    position: [f32; 3],
+    light: &AreaLight,
+    lut: Option<&LtcLut>,
+) -> [f32; 3] {
+    if !area_light_valid(light) {
+        return [0.0; 3];
+    }
+    let position = area_vec3(position);
+    if !area_receiver_is_visible(position, light) {
+        return [0.0; 3];
+    }
+    let Some(attenuation) = area_range_attenuation(position, light) else {
+        return [0.0; 3];
+    };
+
+    let normal = area_normalize_or(area_vec3(frame.normal), Vec3::Y);
+    let view = area_normalize_or(area_vec3(frame.view), normal);
+    let n_dot_v = normal.dot(view).max(1.0e-4);
+    let roughness = surface.perceptual_roughness.clamp(0.0, 1.0);
+    let (points, count) = area_frame_points(position, normal, view, light);
+    let diffuse_response = polygon_form_factor(&points[..count]);
+    let specular_response = lut
+        .map(|lut| ltc_evaluate(&points[..count], &lut.sample(n_dot_v, roughness)))
+        .unwrap_or(0.0);
+    let f0 = area_vec3(dielectric_f0(surface)).lerp(
+        area_vec3(surface.base_color),
+        surface.metallic.clamp(0.0, 1.0),
+    );
+    let diffuse_color = area_vec3(surface.base_color) * (1.0 - surface.metallic.clamp(0.0, 1.0));
+    let radiance = area_vec3(light.color) * light.intensity;
+    let contribution =
+        radiance * (f0 * specular_response + diffuse_color * diffuse_response) * attenuation;
+    if contribution.is_finite() {
+        contribution.to_array()
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Accumulates all resident Rect/Disk/Capsule emitters for the principled
+/// response. The empty input is an exact zero and every output is finite.
+pub fn accumulate_area_lights(
+    surface: &SurfaceSample,
+    frame: ShadingFrame,
+    position: [f32; 3],
+    lights: &[AreaLight],
+    lut: Option<&LtcLut>,
+) -> [f32; 3] {
+    let mut total = Vec3::ZERO;
+    for light in lights {
+        total += area_vec3(principled_area_contribution(
+            surface, frame, position, light, lut,
+        ));
+    }
+    if total.is_finite() {
+        total.to_array()
+    } else {
+        [0.0; 3]
+    }
+}
+
+fn closest_point_on_area_light(position: Vec3, light: &AreaLight) -> Vec3 {
+    let center = area_vec3(light.center);
+    let axis_u = area_normalize_or(area_vec3(light.axis_u), Vec3::X);
+    let axis_v = area_normalize_or(area_vec3(light.axis_v), Vec3::Y);
+    let to_receiver = position - center;
+    match light.shape {
+        AreaLightShape::Rect => {
+            let u = to_receiver
+                .dot(axis_u)
+                .clamp(-light.half_width, light.half_width);
+            let v = to_receiver
+                .dot(axis_v)
+                .clamp(-light.half_height, light.half_height);
+            center + axis_u * u + axis_v * v
+        }
+        AreaLightShape::Disk => {
+            let radial = axis_u * to_receiver.dot(axis_u) + axis_v * to_receiver.dot(axis_v);
+            let radial_length = radial.length();
+            if radial_length > light.radius {
+                center + radial * (light.radius / radial_length.max(1.0e-5))
+            } else {
+                center + radial
+            }
+        }
+        AreaLightShape::Capsule => {
+            let half_length = light.half_width.max(0.0);
+            let segment =
+                center + axis_u * to_receiver.dot(axis_u).clamp(-half_length, half_length);
+            let radial = position - segment;
+            let radial_length = radial.length();
+            if radial_length > light.radius {
+                segment + radial * (light.radius / radial_length.max(1.0e-5))
+            } else {
+                segment
+            }
+        }
+    }
+}
+
+/// Converts an area emitter into the representative direct sample used by the
+/// specialized Toon/Hair/Water closures. Its diffuse energy is calibrated to
+/// the same fixed polygon form factor as [`principled_area_contribution`].
+fn area_representative_sample(
+    position: [f32; 3],
+    normal: [f32; 3],
+    light: &AreaLight,
+) -> Option<DirectLightSample> {
+    if !area_light_valid(light) {
+        return None;
+    }
+    let position = area_vec3(position);
+    if !area_receiver_is_visible(position, light) {
+        return None;
+    }
+    let attenuation = area_range_attenuation(position, light)?;
+    let normal = area_normalize_or(area_vec3(normal), Vec3::Y);
+    let (points, count) = area_frame_points(position, normal, normal, light);
+    let form_factor = polygon_form_factor(&points[..count]);
+    if !form_factor.is_finite() || form_factor <= 0.0 {
+        return None;
+    }
+    let direction = area_normalize_or(
+        closest_point_on_area_light(position, light) - position,
+        normal,
+    );
+    let n_dot_l = normal.dot(direction).max(1.0e-3);
+    let illuminance =
+        area_vec3(light.color) * (light.intensity * form_factor / n_dot_l * attenuation);
+    if !illuminance.is_finite() {
+        return None;
+    }
+    Some(DirectLightSample {
+        direction: direction.to_array(),
+        illuminance: illuminance.to_array(),
+        visibility: 1.0,
+    })
+}
+
 /// One analytic directional light expressed in world space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionalLight {
@@ -133,12 +513,11 @@ pub struct LightingEnvironment<'a> {
     /// Stylized (NPR) front-end controls used by the builtin Npr
     /// path. The default reproduces the historical four-band toon lobe.
     pub stylized: StylizedParams,
-    /// Resident polygonal rectangle area lights (LTC). The physically based
-    /// Lit surface response integrate the full
-    /// Linearly-Transformed-Cosine term; the specialized Toon/Hair/Water lobes
-    /// integrate each rectangle via the Most-Representative-Point conversion in
-    /// [`crate::gi::area_light::representative`].
-    pub area: &'a [AreaLightRect],
+    /// Resident polygonal area lights (LTC). The physically based Lit surface
+    /// response integrates Rect/Disk/Capsule records with the fixed polygon
+    /// oracle above; the specialized Toon/Hair/Water lobes use the matching
+    /// representative-point conversion.
+    pub area: &'a [AreaLight],
     /// Baked LTC coefficient LUT shared by every area light. `None` collapses
     /// the area specular lobe to the diffuse-only clamped-cosine term.
     pub ltc_lut: Option<&'a LtcLut>,
@@ -213,6 +592,38 @@ pub struct ResolveInput<'a> {
     /// shades at its true position; the WESL resolve applies the byte-identical
     /// `affine3_to_square` transform read from `scene_current_transforms`.
     pub world_from_local: [[f32; 4]; 3],
+}
+
+impl ResolveInput<'_> {
+    /// Resolves with explicit offline normal variance when the effective normal
+    /// record has no valid forward-sample footprint. A valid zero footprint
+    /// wins over the fallback; the two estimates are never added together.
+    /// Existing [`resolve_pixel`] callers retain their zero-fallback behavior.
+    /// This is a CPU input contract, not a GPU texture semantic or binding.
+    pub fn resolve_with_offline_normal_variance(
+        self,
+        lights: LightingEnvironment<'_>,
+        offline: OfflineNormalVariance,
+    ) -> Result<ResolvedPixel, ResolveError> {
+        resolve_pixel_impl(self, lights, None, Some(offline))
+    }
+
+    /// Same fallback as [`Self::resolve_with_offline_normal_variance`], with
+    /// the generation-checked registered-response route preserved.
+    pub fn resolve_with_cpu_responses_and_offline_normal_variance(
+        self,
+        lights: LightingEnvironment<'_>,
+        registry: &crate::CpuResponseRegistry<'_>,
+        expected_execution_generation: u64,
+        offline: OfflineNormalVariance,
+    ) -> Result<ResolvedPixel, ResolveError> {
+        resolve_pixel_impl(
+            self,
+            lights,
+            Some((registry, expected_execution_generation)),
+            Some(offline),
+        )
+    }
 }
 
 /// The linear HDR result of resolving one pixel plus its provenance.
@@ -350,8 +761,18 @@ pub fn surface_sample_from_parameters(parameters: &GpuSurfaceParameters) -> Surf
     }
 }
 
+/// Evaluates the builtin Unlit response from the shared surface ABI.
+///
+/// Keeping this projection beside [`resolve_pixel`] gives non-visibility
+/// consumers (for example GI hit radiance) the exact same base-plus-emission
+/// definition without reproducing a second material response model.
+#[must_use]
+pub fn evaluate_unlit_response(surface: SurfaceSample) -> [f32; 3] {
+    add(surface.base_color, surface.emissive)
+}
+
 /// Projects the stable GPU surface parameters onto the texture-modulation
-/// factors consumed by [`sample_material`].  Only the fields a texture can
+/// factors consumed by [`crate::sample_material`]. Only the fields a texture can
 /// scale are carried; the rest of the surface (reflectance, sheen, subsurface,
 /// anisotropy, ...) is read straight from the parameters.  Mirrors
 /// `sampled_material_defaults`'s view of `PrismSurfaceParameters` in
@@ -364,13 +785,139 @@ fn modulation_params_from(parameters: &GpuSurfaceParameters) -> MaterialModulati
             parameters.emission_color[1],
             parameters.emission_color[2],
         ],
+        emission_luminance: parameters.emission_luminance,
         metallic: parameters.base_metalness,
         perceptual_roughness: parameters.specular_roughness,
         ambient_occlusion: parameters.ambient_occlusion,
         normal_scale: parameters.normal_scale,
         clearcoat: parameters.coat_weight,
         clearcoat_roughness: parameters.coat_roughness,
+        base_weight: parameters.base_weight,
+        base_diffuse_roughness: parameters.base_diffuse_roughness,
+        specular_weight: parameters.specular_weight,
+        specular_color: [
+            parameters.specular_color[0],
+            parameters.specular_color[1],
+            parameters.specular_color[2],
+        ],
+        specular_ior: parameters.specular_ior,
+        coat_ior: parameters.coat_ior,
+        coat_color: [
+            parameters.coat_color[0],
+            parameters.coat_color[1],
+            parameters.coat_color[2],
+        ],
+        coat_roughness_anisotropy: parameters.coat_roughness_anisotropy,
+        coat_darkening: parameters.coat_darkening,
+        anisotropy: parameters.anisotropy,
+        anisotropy_rotation: parameters.anisotropy_rotation,
+        fuzz_weight: parameters.fuzz_weight,
+        fuzz_roughness: parameters.fuzz_roughness,
+        fuzz_color: [
+            parameters.fuzz_color[0],
+            parameters.fuzz_color[1],
+            parameters.fuzz_color[2],
+        ],
+        subsurface_weight: parameters.subsurface_weight,
+        subsurface_color: [
+            parameters.subsurface_color[0],
+            parameters.subsurface_color[1],
+            parameters.subsurface_color[2],
+        ],
+        subsurface_radius: parameters.subsurface_radius,
+        subsurface_radius_scale: [
+            parameters.subsurface_radius_scale[0],
+            parameters.subsurface_radius_scale[1],
+            parameters.subsurface_radius_scale[2],
+        ],
+        subsurface_scatter_anisotropy: parameters.subsurface_scatter_anisotropy,
+        transmission_weight: parameters.transmission_weight,
+        thickness: parameters.thickness,
+        index_of_refraction: parameters.index_of_refraction,
+        transmission_dispersion_scale: parameters.transmission_dispersion_scale,
+        transmission_color: [
+            parameters.transmission_color[0],
+            parameters.transmission_color[1],
+            parameters.transmission_color[2],
+        ],
+        transmission_scatter: [
+            parameters.transmission_scatter[0],
+            parameters.transmission_scatter[1],
+            parameters.transmission_scatter[2],
+        ],
+        transmission_scatter_anisotropy: parameters.transmission_scatter_anisotropy,
+        transmission_dispersion_abbe_number: parameters.transmission_dispersion_abbe_number,
+        thin_film_weight: parameters.thin_film_weight,
+        thin_film_thickness: parameters.thin_film_thickness,
+        thin_film_ior: parameters.thin_film_ior,
     }
+}
+
+fn finite3(value: [f32; 3]) -> bool {
+    value.into_iter().all(f32::is_finite)
+}
+
+fn normal_map_variance(
+    textures: &[SampledTextureBinding],
+    normal_scale: f32,
+    basis: TangentBasis,
+    geometry_normal: [f32; 3],
+    center_world: [f32; 3],
+    offline: Option<OfflineNormalVariance>,
+) -> f32 {
+    let Some((binding_index, binding)) = textures
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, binding)| is_normal_semantic(binding.semantic))
+    else {
+        return 0.0;
+    };
+    let center_texel = [binding.texel[0], binding.texel[1], binding.texel[2]];
+    if !normal_scale.is_finite()
+        || !finite3(center_texel)
+        || !finite3(basis.tangent)
+        || !finite3(basis.bitangent)
+        || !finite3(geometry_normal)
+        || !finite3(center_world)
+    {
+        return 0.0;
+    }
+    // A texture payload is self-associated with this exact record/UV/LOD.
+    // The legacy explicit sidecar only supplies ordinary normal records.
+    let fallback =
+        if binding.semantic == crate::gi::specular_aa::normal_variance::SEMANTIC_NORMAL_VARIANCE {
+            normal_variance_from_texel(binding.semantic, binding.texel)
+        } else {
+            offline
+                .filter(|value| value.binding_index() == binding_index)
+                .map_or(0.0, OfflineNormalVariance::projected_variance)
+        };
+    let center_tangent = decode_tangent_normal(center_texel, normal_scale);
+    let footprint_center = apply_tangent_space_normal(basis, geometry_normal, center_tangent);
+    if !finite3(footprint_center) || footprint_center != center_world {
+        return 0.0;
+    }
+    let Some([texel_dx, texel_dy]) = binding.normal_map_forward_texels else {
+        return fallback;
+    };
+    let texel_dx = [texel_dx[0], texel_dx[1], texel_dx[2]];
+    let texel_dy = [texel_dy[0], texel_dy[1], texel_dy[2]];
+    if !finite3(texel_dx) || !finite3(texel_dy) {
+        return fallback;
+    }
+    let tangent_dx = decode_tangent_normal(texel_dx, normal_scale);
+    let tangent_dy = decode_tangent_normal(texel_dy, normal_scale);
+    let normal_dx = apply_tangent_space_normal(basis, geometry_normal, tangent_dx);
+    let normal_dy = apply_tangent_space_normal(basis, geometry_normal, tangent_dy);
+    if !finite3(normal_dx) || !finite3(normal_dy) {
+        return fallback;
+    }
+    screen_space_variance(
+        Vec3::from_array(sub(normal_dx, center_world)),
+        Vec3::from_array(sub(normal_dy, center_world)),
+        DEFAULT_SIGMA2,
+    )
 }
 
 fn stylized_params_for_material(
@@ -393,7 +940,7 @@ pub fn resolve_pixel(
     input: ResolveInput<'_>,
     lights: LightingEnvironment<'_>,
 ) -> Result<ResolvedPixel, ResolveError> {
-    resolve_pixel_impl(input, lights, None)
+    resolve_pixel_impl(input, lights, None, None)
 }
 
 /// Executes registered host code only through a generation-checked registry.
@@ -408,6 +955,7 @@ pub fn resolve_pixel_with_cpu_responses(
         input,
         lights,
         Some((registry, expected_execution_generation)),
+        None,
     )
 }
 
@@ -415,6 +963,7 @@ fn resolve_pixel_impl(
     input: ResolveInput<'_>,
     lights: LightingEnvironment<'_>,
     registry: Option<(&crate::CpuResponseRegistry<'_>, u64)>,
+    offline_normal_variance: Option<OfflineNormalVariance>,
 ) -> Result<ResolvedPixel, ResolveError> {
     if !input.pixel.is_valid() {
         return Err(ResolveError::InvalidPixel);
@@ -500,25 +1049,66 @@ fn resolve_pixel_impl(
     // the BSDF sample so the indirect/ambient terms below see texture-modulated
     // base color, emissive and occlusion, exactly like the GPU resolve.
     let modulation = modulation_params_from(&input.parameters);
-    let sampled = sample_material(&modulation, input.textures);
+    // Resolve accepts the explicit normal/variance semantic without changing
+    // the legacy sample ABI or silently reinterpreting ordinary normal alpha.
+    let mut sampled = crate::sampled_material_defaults(&modulation);
+    for binding in input.textures {
+        let semantic = if is_normal_semantic(binding.semantic) {
+            crate::SEMANTIC_NORMAL
+        } else {
+            binding.semantic
+        };
+        sampled =
+            crate::fold_material_texel(semantic, binding.texel, modulation.normal_scale, sampled);
+    }
 
     let mut surface = surface_sample_from_parameters(&input.parameters);
     surface.base_color = sampled.base_color;
+    surface.base_weight = sampled.base_weight;
+    surface.diffuse_roughness = sampled.base_diffuse_roughness;
     surface.metallic = sampled.metallic;
     surface.perceptual_roughness = sampled.perceptual_roughness;
+    surface.specular_weight = sampled.specular_weight;
+    surface.specular_color = sampled.specular_color;
+    surface.specular_ior = sampled.specular_ior;
     surface.ambient_occlusion = sampled.occlusion;
     // `OpenPBR` emission radiance is `emission_color * emission_luminance`, and
     // the texture-modulated `sampled.emissive` carries the colour (times any
     // emissive map), so the luminance scale is applied here. Mirrors
     // `shading_resolve.wesl`: `surface.emissive = sampled.emissive *
-    // parameters.emission_luminance`.
+    // parameters.emission_luminance` (including an optional luminance map).
     surface.emissive = [
-        sampled.emissive[0] * input.parameters.emission_luminance,
-        sampled.emissive[1] * input.parameters.emission_luminance,
-        sampled.emissive[2] * input.parameters.emission_luminance,
+        sampled.emissive[0] * sampled.emission_luminance,
+        sampled.emissive[1] * sampled.emission_luminance,
+        sampled.emissive[2] * sampled.emission_luminance,
     ];
     surface.clearcoat = sampled.clearcoat;
     surface.clearcoat_roughness = sampled.clearcoat_roughness;
+    surface.coat_ior = sampled.coat_ior;
+    surface.coat_color = sampled.coat_color;
+    surface.coat_roughness_anisotropy = sampled.coat_roughness_anisotropy;
+    surface.coat_darkening = sampled.coat_darkening;
+    surface.anisotropy = sampled.anisotropy;
+    surface.anisotropy_rotation = sampled.anisotropy_rotation;
+    surface.sheen = sampled.fuzz_weight;
+    surface.fuzz_roughness = sampled.fuzz_roughness;
+    surface.fuzz_color = sampled.fuzz_color;
+    surface.subsurface = sampled.subsurface_weight;
+    surface.subsurface_color = sampled.subsurface_color;
+    surface.subsurface_radius = sampled.subsurface_radius;
+    surface.subsurface_radius_scale = sampled.subsurface_radius_scale;
+    surface.scatter_anisotropy = sampled.subsurface_scatter_anisotropy;
+    surface.transmission = sampled.transmission_weight;
+    surface.thickness = sampled.thickness;
+    surface.index_of_refraction = sampled.index_of_refraction;
+    surface.dispersion = sampled.transmission_dispersion_scale;
+    surface.transmission_color = sampled.transmission_color;
+    surface.transmission_scatter = sampled.transmission_scatter;
+    surface.transmission_scatter_anisotropy = sampled.transmission_scatter_anisotropy;
+    surface.transmission_dispersion_abbe_number = sampled.transmission_dispersion_abbe_number;
+    surface.iridescence = sampled.thin_film_weight;
+    surface.iridescence_thickness_nm = sampled.thin_film_thickness * 1_000.0;
+    surface.iridescence_ior = sampled.thin_film_ior;
     // Glint shade-time context (§17.6): the seed's cell is the reconstructed
     // surface UV and the footprint is the caller's `|det dUV/d(pixel)|`, so the
     // CPU golden and `shading_resolve.wesl` drive the estimator from the same
@@ -553,18 +1143,27 @@ fn resolve_pixel_impl(
 
     // A bound normal map rotates the tangent-space normal into world space
     // against the reconstructed basis; otherwise the geometric normal stands.
+    let tangent_basis = TangentBasis {
+        tangent: geometry.tangent,
+        bitangent: geometry.bitangent,
+        degenerate: false,
+    };
     let shading_normal = if sampled.has_normal_map {
-        apply_tangent_space_normal(
-            TangentBasis {
-                tangent: geometry.tangent,
-                bitangent: geometry.bitangent,
-                degenerate: false,
-            },
-            geometry.normal,
-            sampled.normal_tangent,
-        )
+        apply_tangent_space_normal(tangent_basis, geometry.normal, sampled.normal_tangent)
     } else {
         geometry.normal
+    };
+    surface.normal_variance = if sampled.has_normal_map {
+        normal_map_variance(
+            input.textures,
+            input.parameters.normal_scale,
+            tangent_basis,
+            geometry.normal,
+            shading_normal,
+            offline_normal_variance,
+        )
+    } else {
+        0.0
     };
 
     let frame = ShadingFrame {
@@ -632,7 +1231,7 @@ fn resolve_pixel_impl(
         None => ambient_term(base_color, ambient_occlusion, lights.ambient, metallic),
     };
 
-    // Analytic rectangle area lights (LTC): the specular + diffuse polygon
+    // Analytic area lights (LTC): the specular + diffuse polygon
     // response added once per physically based lobe, mirroring
     // `accumulate_area_lights` in `shading_resolve.wesl`. The default
     // `area: &[]` keeps every existing golden bit-for-bit stable.
@@ -679,7 +1278,14 @@ fn resolve_pixel_impl(
             let sample = direct_sample(*light);
             accumulated = add(
                 accumulated,
-                crate::evaluate_principled_direct_with(lit_surface, frame, sample, &pre),
+                crate::evaluate_principled_direct_channels_with_budget(
+                    lit_surface,
+                    frame,
+                    sample,
+                    &pre,
+                    &input.lobe_sampling.policy.budget(),
+                )
+                .radiance,
             );
             accumulated = add(accumulated, measured_term(sample));
         }
@@ -687,7 +1293,14 @@ fn resolve_pixel_impl(
             if let Some(sample) = light.sample(geometry.position) {
                 accumulated = add(
                     accumulated,
-                    crate::evaluate_principled_direct_with(lit_surface, frame, sample, &pre),
+                    crate::evaluate_principled_direct_channels_with_budget(
+                        lit_surface,
+                        frame,
+                        sample,
+                        &pre,
+                        &input.lobe_sampling.policy.budget(),
+                    )
+                    .radiance,
                 );
                 accumulated = add(accumulated, measured_term(sample));
             }
@@ -722,7 +1335,7 @@ fn resolve_pixel_impl(
             }
         }
         for light in lights.area {
-            if let Some(sample) = rect_representative_sample(geometry.position, frame.normal, light)
+            if let Some(sample) = area_representative_sample(geometry.position, frame.normal, light)
             {
                 accumulated = add(
                     accumulated,
@@ -754,7 +1367,7 @@ fn resolve_pixel_impl(
             }
         }
         for light in lights.area {
-            if let Some(sample) = rect_representative_sample(geometry.position, frame.normal, light)
+            if let Some(sample) = area_representative_sample(geometry.position, frame.normal, light)
             {
                 accumulated = add(
                     accumulated,
@@ -786,7 +1399,7 @@ fn resolve_pixel_impl(
             }
         }
         for light in lights.area {
-            if let Some(sample) = rect_representative_sample(geometry.position, frame.normal, light)
+            if let Some(sample) = area_representative_sample(geometry.position, frame.normal, light)
             {
                 accumulated = add(
                     accumulated,
@@ -800,7 +1413,7 @@ fn resolve_pixel_impl(
     // Domain/features select implementation details inside the Lit response;
     // they never change program identity or create separate dispatch buckets.
     let color = match response_program {
-        ProgramRef::Builtin(BuiltinProgram::Unlit) => add(base_color, emissive),
+        ProgramRef::Builtin(BuiltinProgram::Unlit) => evaluate_unlit_response(surface),
         ProgramRef::Builtin(BuiltinProgram::Npr) => shade_toon(),
         ProgramRef::Builtin(BuiltinProgram::Lit) => {
             if input.header.render_domain == RenderDomain::Hair as u32 {
@@ -1627,7 +2240,7 @@ mod tests {
     }
 
     #[test]
-    fn unlit_bypasses_lighting_and_returns_base_plus_emissive() {
+    fn evaluate_unlit_response_matches_resolve_and_bypasses_lighting() {
         let (primitives, vertices) = unit_triangle();
         let header = principled_header();
         let parameters = GpuSurfaceParameters {
@@ -1661,6 +2274,10 @@ mod tests {
         assert_eq!(
             resolved.response_program,
             ProgramRef::Builtin(BuiltinProgram::Unlit)
+        );
+        assert_eq!(
+            evaluate_unlit_response(surface_sample_from_parameters(&parameters)),
+            resolved.color
         );
         assert_eq!(resolved.color, [0.3, 0.4, 0.6]);
     }
@@ -1900,6 +2517,7 @@ mod tests {
         let textures = [SampledTextureBinding {
             semantic: SEMANTIC_BASE_COLOR,
             texel: [0.5, 0.5, 0.5, 1.0],
+            normal_map_forward_texels: None,
         }];
         let input = ResolveInput {
             textures: &textures,
@@ -1968,6 +2586,7 @@ mod tests {
         let textures = [SampledTextureBinding {
             semantic: SEMANTIC_NORMAL,
             texel: [0.9, 0.5, 0.85, 1.0],
+            normal_map_forward_texels: None,
         }];
         let input = ResolveInput {
             textures: &textures,
@@ -1994,6 +2613,411 @@ mod tests {
             "normal map must change the lit output: {tilted:?} vs {flat:?}"
         );
         assert!(tilted.iter().all(|c| c.is_finite() && *c >= 0.0));
+    }
+
+    #[test]
+    fn normal_map_variance_requires_a_valid_same_record_footprint() {
+        let basis = TangentBasis {
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 1.0, 0.0],
+            degenerate: false,
+        };
+        let geometric = [0.0, 0.0, 1.0];
+        let no_footprint = [SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            texel: [0.5, 0.5, 1.0, 1.0],
+            normal_map_forward_texels: None,
+        }];
+        assert_eq!(
+            normal_map_variance(&no_footprint, 1.0, basis, geometric, geometric, None),
+            0.0
+        );
+
+        let flat = [SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            texel: [0.5, 0.5, 1.0, 1.0],
+            normal_map_forward_texels: Some([[0.5, 0.5, 1.0, 1.0], [0.5, 0.5, 1.0, 1.0]]),
+        }];
+        assert_eq!(
+            normal_map_variance(&flat, 1.0, basis, geometric, geometric, None),
+            0.0
+        );
+
+        let varying = [SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            texel: [0.5, 0.5, 1.0, 1.0],
+            normal_map_forward_texels: Some([[1.0, 0.5, 1.0, 1.0], [0.5, 1.0, 1.0, 1.0]]),
+        }];
+        let center = geometric;
+        let dx = apply_tangent_space_normal(
+            basis,
+            geometric,
+            decode_tangent_normal([1.0, 0.5, 1.0], 1.0),
+        );
+        let dy = apply_tangent_space_normal(
+            basis,
+            geometric,
+            decode_tangent_normal([0.5, 1.0, 1.0], 1.0),
+        );
+        let expected = screen_space_variance(
+            prism_math::Vec3::from_array(sub(dx, center)),
+            prism_math::Vec3::from_array(sub(dy, center)),
+            DEFAULT_SIGMA2,
+        );
+        let actual = normal_map_variance(&varying, 1.0, basis, geometric, center, None);
+        assert!(actual.is_finite() && actual > 0.0);
+        assert!((actual - expected).abs() <= 1.0e-7);
+
+        let malformed = [SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            texel: [0.5, 0.5, 1.0, 1.0],
+            normal_map_forward_texels: Some([[f32::NAN, 0.5, 1.0, 1.0], [0.5, 1.0, 1.0, 1.0]]),
+        }];
+        assert_eq!(
+            normal_map_variance(&malformed, 1.0, basis, geometric, center, None),
+            0.0
+        );
+    }
+
+    #[test]
+    fn offline_normal_variance_only_fills_missing_or_invalid_footprints() {
+        let basis = TangentBasis {
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 1.0, 0.0],
+            degenerate: false,
+        };
+        let geometric = [0.0, 0.0, 1.0];
+        let offline = OfflineNormalVariance::new(0, 0.02).unwrap();
+        let sample = SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            texel: [0.5, 0.5, 1.0, 0.9],
+            normal_map_forward_texels: None,
+        };
+        let variance = |binding| {
+            normal_map_variance(&[binding], 1.0, basis, geometric, geometric, Some(offline))
+        };
+        assert_eq!(variance(sample), 0.02);
+        assert_eq!(
+            normal_map_variance(&[sample], 1.0, basis, geometric, geometric, None),
+            0.0,
+            "normal alpha is not an implicit variance input"
+        );
+        let flat = SampledTextureBinding {
+            normal_map_forward_texels: Some([sample.texel; 2]),
+            ..sample
+        };
+        assert_eq!(variance(flat), 0.0, "valid zero must not select fallback");
+        let varying = SampledTextureBinding {
+            normal_map_forward_texels: Some([[0.6, 0.5, 1.0, 1.0], [0.5, 0.6, 1.0, 1.0]]),
+            ..sample
+        };
+        let expected = normal_map_variance(&[varying], 1.0, basis, geometric, geometric, None);
+        assert!(expected > 0.0);
+        assert_eq!(variance(varying), expected, "estimates must not be added");
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let malformed = SampledTextureBinding {
+                normal_map_forward_texels: Some([[invalid, 0.5, 1.0, 1.0], sample.texel]),
+                ..sample
+            };
+            assert_eq!(variance(malformed), 0.02);
+            let invalid_center = SampledTextureBinding {
+                texel: [invalid, 0.5, 1.0, 1.0],
+                ..sample
+            };
+            assert_eq!(variance(invalid_center), 0.0);
+        }
+        assert_eq!(
+            normal_map_variance(
+                &[sample],
+                f32::NAN,
+                basis,
+                geometric,
+                geometric,
+                Some(offline)
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn offline_normal_variance_is_tied_to_the_last_normal_record() {
+        let basis = TangentBasis {
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 1.0, 0.0],
+            degenerate: false,
+        };
+        let geometric = [0.0, 0.0, 1.0];
+        let normal = SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            texel: [0.5, 0.5, 1.0, 1.0],
+            normal_map_forward_texels: None,
+        };
+        let base_color = SampledTextureBinding {
+            semantic: crate::SEMANTIC_BASE_COLOR,
+            ..normal
+        };
+        let textures = [normal, base_color, normal];
+        for (index, expected) in [(0, 0.0), (1, 0.0), (2, 0.02), (3, 0.0), (usize::MAX, 0.0)] {
+            let offline = OfflineNormalVariance::new(index, 0.02).unwrap();
+            assert_eq!(
+                normal_map_variance(&textures, 1.0, basis, geometric, geometric, Some(offline)),
+                expected,
+                "binding {index}"
+            );
+        }
+        let offline = OfflineNormalVariance::new(0, 0.02);
+        for textures in [&[][..], &[base_color][..]] {
+            assert_eq!(
+                normal_map_variance(textures, 1.0, basis, geometric, geometric, offline),
+                0.0
+            );
+        }
+    }
+
+    #[test]
+    fn offline_normal_variance_tagged_texture_uses_last_record_and_valid_footprint() {
+        use crate::gi::specular_aa::normal_variance::{
+            bake_normal_variance_texel, SEMANTIC_NORMAL_VARIANCE,
+        };
+        let basis = TangentBasis {
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 1.0, 0.0],
+            degenerate: false,
+        };
+        let geometric = [0.0, 0.0, 1.0];
+        let tagged = SampledTextureBinding {
+            semantic: SEMANTIC_NORMAL_VARIANCE,
+            texel: bake_normal_variance_texel(
+                [0.5, 0.5, 1.0],
+                &[[0.6, 0.5, 1.0], [0.4, 0.5, 1.0]],
+                1.0,
+            )
+            .unwrap(),
+            normal_map_forward_texels: None,
+        };
+        let ordinary = SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            ..tagged
+        };
+        let variance = |bindings: &[SampledTextureBinding]| {
+            normal_map_variance(bindings, 1.0, basis, geometric, geometric, None)
+        };
+        assert!(tagged.texel[3] > 0.0);
+        assert_eq!(variance(&[tagged]), tagged.texel[3]);
+        assert_eq!(variance(&[ordinary, tagged]), tagged.texel[3]);
+        assert_eq!(variance(&[tagged, ordinary]), 0.0);
+        assert_eq!(
+            variance(&[SampledTextureBinding {
+                normal_map_forward_texels: Some([tagged.texel; 2]),
+                ..tagged
+            }]),
+            0.0,
+            "a valid flat footprint must override offline variance"
+        );
+        assert_eq!(
+            variance(&[SampledTextureBinding {
+                normal_map_forward_texels: Some([[f32::NAN; 4], tagged.texel]),
+                ..tagged
+            }]),
+            tagged.texel[3]
+        );
+        for invalid in [-0.02, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                variance(&[SampledTextureBinding {
+                    texel: [0.5, 0.5, 1.0, invalid],
+                    ..tagged
+                }]),
+                0.0
+            );
+        }
+        assert_eq!(
+            variance(&[SampledTextureBinding {
+                texel: [f32::NAN, 0.5, 1.0, 0.02],
+                ..tagged
+            }]),
+            0.0
+        );
+        // Self-describing texture input wins over an unrelated legacy sidecar.
+        assert_eq!(
+            normal_map_variance(
+                &[tagged],
+                1.0,
+                basis,
+                geometric,
+                geometric,
+                OfflineNormalVariance::new(0, 0.07)
+            ),
+            tagged.texel[3]
+        );
+    }
+
+    #[test]
+    fn offline_normal_variance_changes_real_lit_bsdf_with_correct_units() {
+        let (primitives, vertices) = unit_triangle();
+        let textures = [SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            texel: [0.5, 0.5, 1.0, 1.0],
+            normal_map_forward_texels: None,
+        }];
+        let input = ResolveInput {
+            textures: &textures,
+            response_program: Some(ProgramRef::Builtin(BuiltinProgram::Lit)),
+            ..base_input(
+                &primitives,
+                &vertices,
+                principled_header(),
+                GpuSurfaceParameters {
+                    specular_roughness: 0.1,
+                    base_metalness: 1.0,
+                    ..Default::default()
+                },
+            )
+        };
+        let directional = [DirectionalLight {
+            direction: [0.0, 0.0, 1.0],
+            illuminance: [1.0; 3],
+            visibility: 1.0,
+        }];
+        let lights = LightingEnvironment {
+            directional: &directional,
+            ..Default::default()
+        };
+        let baseline = resolve_pixel(input, lights).unwrap();
+        let zero = OfflineNormalVariance::new(0, 0.0).unwrap();
+        assert_eq!(
+            input
+                .resolve_with_offline_normal_variance(lights, zero)
+                .unwrap(),
+            baseline
+        );
+        let offline = OfflineNormalVariance::new(0, 0.02).unwrap();
+        let filtered = input
+            .resolve_with_offline_normal_variance(lights, offline)
+            .unwrap();
+        let tagged = [SampledTextureBinding {
+            semantic: crate::gi::specular_aa::normal_variance::SEMANTIC_NORMAL_VARIANCE,
+            texel: [0.5, 0.5, 1.0, 0.02],
+            normal_map_forward_texels: None,
+        }];
+        assert_eq!(
+            resolve_pixel(
+                ResolveInput {
+                    textures: &tagged,
+                    ..input
+                },
+                lights
+            )
+            .unwrap(),
+            filtered,
+            "ordinary production resolve must consume tagged input without a sidecar API"
+        );
+        assert_eq!(filtered.response_program, baseline.response_program);
+        assert_eq!(filtered.surface_flags, baseline.surface_flags);
+        assert!(filtered.color.iter().all(|c| c.is_finite() && *c >= 0.0));
+        assert!(filtered
+            .color
+            .iter()
+            .zip(baseline.color)
+            .any(|(a, b)| (a - b).abs() > 1e-4));
+        // Bypass the resolver's fallback selection and feed the BSDF the
+        // known σ² directly. Changing authored roughness is not an equivalent
+        // oracle: the albedo/energy-compensation LUTs also consume that value.
+        let geometry = reconstruct_surface(
+            SurfaceReconstructionInput {
+                primitive_id: input.pixel.primitive_id,
+                barycentrics: input.pixel.barycentrics(),
+                geometry_generation: input.geometry_generation,
+                expected_geometry_generation: input.expected_geometry_generation,
+            },
+            &primitives,
+            &vertices,
+        )
+        .unwrap();
+        let frame = ShadingFrame {
+            normal: geometry.normal,
+            view: normalize_or(sub(input.view_position, geometry.position), geometry.normal),
+            tangent: geometry.tangent,
+            bitangent: geometry.bitangent,
+        };
+        let surface = SurfaceSample {
+            normal_variance: 0.02,
+            ..surface_sample_from_parameters(&input.parameters)
+        };
+        let expected =
+            crate::evaluate_principled_direct(surface, frame, direct_sample(directional[0]));
+        for (a, b) in filtered.color.into_iter().zip(expected) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        let mut stale = input;
+        stale.header.generation += 1;
+        assert_eq!(
+            stale.resolve_with_offline_normal_variance(lights, offline),
+            Err(ResolveError::StaleMaterial)
+        );
+    }
+
+    #[test]
+    fn offline_normal_variance_reaches_registered_response_after_generation_check() {
+        use crate::{
+            response_output::ResponseOutput, CpuResponseContext, CpuResponseError,
+            CpuResponseRegistry,
+        };
+        use core::cell::Cell;
+        use prism_render_material::{ExecutionFamily, ResponseProgramIndex};
+        let (tables, headers) = crate::classification::tests::execution_fixture(&[(
+            ProgramRef::Registered(ProgramId(0)),
+            ExecutionFamily::SplitResponse,
+        )]);
+        let observed = Cell::new(None);
+        let evaluator = |context: CpuResponseContext<'_>| {
+            observed.set(Some(context.surface.normal_variance));
+            Ok(ResponseOutput {
+                alpha: 1.0,
+                ..Default::default()
+            })
+        };
+        let mut registry = CpuResponseRegistry::new(&tables, 19);
+        let index = ResponseProgramIndex::from_raw(0, tables.programs()).unwrap();
+        registry.register(index, &evaluator).unwrap();
+        let (primitives, vertices) = unit_triangle();
+        let textures = [SampledTextureBinding {
+            semantic: crate::SEMANTIC_NORMAL,
+            texel: [0.5, 0.5, 1.0, 1.0],
+            normal_map_forward_texels: None,
+        }];
+        let input = ResolveInput {
+            textures: &textures,
+            ..base_input(
+                &primitives,
+                &vertices,
+                headers[0],
+                GpuSurfaceParameters::default(),
+            )
+        };
+        let lights = LightingEnvironment::default();
+        let offline = OfflineNormalVariance::new(0, 0.02).unwrap();
+        assert_eq!(
+            input.resolve_with_cpu_responses_and_offline_normal_variance(
+                lights, &registry, 20, offline
+            ),
+            Err(ResolveError::CpuResponse(
+                CpuResponseError::StaleGeneration {
+                    expected: 20,
+                    actual: 19
+                }
+            ))
+        );
+        assert_eq!(
+            observed.get(),
+            None,
+            "stale input must not invoke host code"
+        );
+        input
+            .resolve_with_cpu_responses_and_offline_normal_variance(lights, &registry, 19, offline)
+            .unwrap();
+        assert_eq!(observed.get(), Some(0.02));
+        resolve_pixel_with_cpu_responses(input, lights, &registry, 19).unwrap();
+        assert_eq!(observed.get(), Some(0.0));
     }
 
     #[test]
@@ -2031,6 +3055,7 @@ mod tests {
         let textures = [SampledTextureBinding {
             semantic: SEMANTIC_METALLIC_ROUGHNESS,
             texel: [0.0, 0.25, 0.5, 1.0],
+            normal_map_forward_texels: None,
         }];
         let input = ResolveInput {
             textures: &textures,
@@ -2102,14 +3127,17 @@ mod tests {
             SampledTextureBinding {
                 semantic: SEMANTIC_BASE_COLOR,
                 texel: [1.0, 1.0, 1.0, 1.0],
+                normal_map_forward_texels: None,
             },
             SampledTextureBinding {
                 semantic: SEMANTIC_METALLIC_ROUGHNESS,
                 texel: [0.0, 1.0, 1.0, 0.0],
+                normal_map_forward_texels: None,
             },
             SampledTextureBinding {
                 semantic: SEMANTIC_OCCLUSION,
                 texel: [1.0, 0.0, 0.0, 0.0],
+                normal_map_forward_texels: None,
             },
         ];
         let input = ResolveInput {
@@ -2428,12 +3456,14 @@ mod tests {
         }
 
         let lut = bake_ltc_lut_default();
-        let lights = [AreaLightRect {
+        let lights = [AreaLight {
             center: [0.3, 0.5, 2.0],
             axis_u: [1.0, 0.0, 0.0],
             axis_v: [0.0, 1.0, 0.0],
             half_width: 0.5,
             half_height: 0.5,
+            radius: 0.0,
+            shape: AreaLightShape::Rect,
             color: [1.0, 1.0, 1.0],
             intensity: 4.0,
             range: 0.0,
@@ -2467,5 +3497,118 @@ mod tests {
         .unwrap()
         .color;
         assert_eq!(empty, baseline, "empty area slice must stay bit-stable");
+    }
+
+    fn fixed_shape_area_lights() -> [AreaLight; 3] {
+        [
+            AreaLight {
+                center: [0.0, 0.0, 2.0],
+                axis_u: [1.0, 0.0, 0.0],
+                axis_v: [0.0, 1.0, 0.0],
+                half_width: 0.75,
+                half_height: 0.5,
+                radius: 0.0,
+                shape: AreaLightShape::Rect,
+                color: [1.0, 0.8, 0.6],
+                intensity: 3.0,
+                range: 0.0,
+                two_sided: true,
+            },
+            AreaLight {
+                center: [1.0, 0.0, 2.5],
+                axis_u: [1.0, 0.0, 0.0],
+                axis_v: [0.0, 1.0, 0.0],
+                half_width: 0.0,
+                half_height: 0.0,
+                radius: 0.6,
+                shape: AreaLightShape::Disk,
+                color: [0.7, 0.9, 1.0],
+                intensity: 2.0,
+                range: 0.0,
+                two_sided: true,
+            },
+            AreaLight {
+                center: [-0.75, 0.25, 2.25],
+                axis_u: [1.0, 0.0, 0.0],
+                axis_v: [0.0, 1.0, 0.0],
+                half_width: 0.75,
+                half_height: 0.0,
+                radius: 0.2,
+                shape: AreaLightShape::Capsule,
+                color: [1.0, 0.5, 0.3],
+                intensity: 4.0,
+                range: 0.0,
+                two_sided: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn rect_disk_capsule_cpu_oracle_is_finite_and_positive() {
+        let surface = SurfaceSample {
+            base_color: [0.8, 0.6, 0.4],
+            metallic: 0.0,
+            perceptual_roughness: 0.45,
+            ..SurfaceSample::default()
+        };
+        let frame = ShadingFrame {
+            normal: [0.0, 0.0, 1.0],
+            view: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 1.0, 0.0],
+        };
+        let lights = fixed_shape_area_lights();
+        let lut = crate::gi::area_light::ltc_lut::bake_ltc_lut_default();
+        for light in &lights {
+            let response =
+                principled_area_contribution(&surface, frame, [0.0, 0.0, 0.0], light, Some(&lut));
+            assert!(
+                response
+                    .iter()
+                    .all(|value| value.is_finite() && *value > 0.0),
+                "shape {:?} response was not positive and finite: {response:?}",
+                light.shape
+            );
+            let sample = area_representative_sample([0.0, 0.0, 0.0], frame.normal, light)
+                .expect("every fixed sample shape must produce a representative sample");
+            assert!(sample.direction.iter().all(|value| value.is_finite()));
+            assert!(sample
+                .illuminance
+                .iter()
+                .all(|value| value.is_finite() && *value > 0.0));
+            assert_eq!(sample.visibility, 1.0);
+        }
+    }
+
+    #[test]
+    fn fixed_shape_polygon_reduction_matches_the_expected_vertex_counts() {
+        let lights = fixed_shape_area_lights();
+        let expected_counts = [4, 8, 10];
+        for (light, expected) in lights.iter().zip(expected_counts) {
+            let (_, count) = area_shape_points(light);
+            assert_eq!(count, expected, "shape {:?}", light.shape);
+        }
+    }
+
+    #[test]
+    fn area_shape_gates_reject_invalid_records_without_nan() {
+        let mut lights = fixed_shape_area_lights();
+        lights[0].half_width = 0.0;
+        lights[1].radius = 0.0;
+        lights[2].radius = -1.0;
+        let surface = SurfaceSample::default();
+        let frame = ShadingFrame {
+            normal: [0.0, 0.0, 1.0],
+            view: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0],
+            bitangent: [0.0, 1.0, 0.0],
+        };
+        for light in &lights {
+            assert_eq!(
+                principled_area_contribution(&surface, frame, [0.0, 0.0, 0.0], light, None),
+                [0.0; 3]
+            );
+            assert!(area_representative_sample([0.0, 0.0, 0.0], frame.normal, light).is_none());
+        }
     }
 }

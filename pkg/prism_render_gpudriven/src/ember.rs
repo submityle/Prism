@@ -838,6 +838,38 @@ pub struct CompiledGraphGpuState {
     attribute_pool_size: u64,
 }
 
+// Records only successfully returned RHI ids. Reverse creation order releases
+// pipelines/groups before their dependencies, including on validation errors
+// and backend panics during asynchronous materialization.
+enum GraphBuildAllocation {
+    Buffer(BufferId),
+    GroupLayout(BindGroupLayoutId),
+    Group(BindGroupId),
+    PipelineLayout(PipelineLayoutId),
+    Shader(ShaderModuleId),
+    Pipeline(ComputePipelineId),
+}
+
+struct GraphBuildGuard<'a, D: RenderDevice> {
+    device: &'a D,
+    allocations: Vec<GraphBuildAllocation>,
+}
+
+impl<D: RenderDevice> Drop for GraphBuildGuard<'_, D> {
+    fn drop(&mut self) {
+        for allocation in self.allocations.drain(..).rev() {
+            match allocation {
+                GraphBuildAllocation::Buffer(id) => self.device.destroy_buffer(id),
+                GraphBuildAllocation::GroupLayout(id) => self.device.destroy_bind_group_layout(id),
+                GraphBuildAllocation::Group(id) => self.device.destroy_bind_group(id),
+                GraphBuildAllocation::PipelineLayout(id) => self.device.destroy_pipeline_layout(id),
+                GraphBuildAllocation::Shader(id) => self.device.destroy_shader_module(id),
+                GraphBuildAllocation::Pipeline(id) => self.device.destroy_compute_pipeline(id),
+            }
+        }
+    }
+}
+
 impl CompiledGraphGpuState {
     /// Creates all device-owned resources and uploads compiled defaults.
     pub fn new(
@@ -907,26 +939,43 @@ impl CompiledGraphGpuState {
             }
         }
 
+        let mut guard = GraphBuildGuard {
+            device,
+            allocations: Vec::new(),
+        };
+        macro_rules! allocate {
+            ($kind:ident, $expression:expr) => {{
+                let id = $expression;
+                guard.allocations.push(GraphBuildAllocation::$kind(id));
+                id
+            }};
+        }
         let group_count = group_count as usize;
         let attribute_pool_size = attribute_layout.total_bytes;
         let attribute_pool = (attribute_pool_size != 0).then(|| {
-            device.create_buffer(&BufferDescriptor {
-                label: Some(String::from("ember-attribute-pool")),
-                size: attribute_pool_size,
-                usage: BufferUsages::STORAGE
-                    .union(BufferUsages::COPY_DST)
-                    .union(BufferUsages::COPY_SRC),
-                mapped_at_creation: false,
-            })
+            allocate!(
+                Buffer,
+                device.create_buffer(&BufferDescriptor {
+                    label: Some(String::from("ember-attribute-pool")),
+                    size: attribute_pool_size,
+                    usage: BufferUsages::STORAGE
+                        .union(BufferUsages::COPY_DST)
+                        .union(BufferUsages::COPY_SRC),
+                    mapped_at_creation: false,
+                })
+            )
         });
         let mut parameter_buffers = Vec::with_capacity(graph.parameter_blocks.len());
         for block in &graph.parameter_blocks {
-            let buffer = device.create_buffer(&BufferDescriptor {
-                label: Some(format!("ember-parameter-{}", block.resource)),
-                size: block.size as u64,
-                usage: BufferUsages::UNIFORM.union(BufferUsages::COPY_DST),
-                mapped_at_creation: false,
-            });
+            let buffer = allocate!(
+                Buffer,
+                device.create_buffer(&BufferDescriptor {
+                    label: Some(format!("ember-parameter-{}", block.resource)),
+                    size: block.size as u64,
+                    usage: BufferUsages::UNIFORM.union(BufferUsages::COPY_DST),
+                    mapped_at_creation: false,
+                })
+            );
             queue.write_buffer(buffer, 0, &block.default_bytes);
             parameter_buffers.push(ParameterBuffer {
                 resource: block.resource.clone(),
@@ -946,12 +995,15 @@ impl CompiledGraphGpuState {
         let dispatch_counts = if dispatch_count_slots == 0 {
             None
         } else {
-            let buffer = device.create_buffer(&BufferDescriptor {
-                label: Some(String::from("ember-dispatch-counts")),
-                size: dispatch_count_slots as u64 * 4,
-                usage: BufferUsages::STORAGE.union(BufferUsages::COPY_DST),
-                mapped_at_creation: false,
-            });
+            let buffer = allocate!(
+                Buffer,
+                device.create_buffer(&BufferDescriptor {
+                    label: Some(String::from("ember-dispatch-counts")),
+                    size: dispatch_count_slots as u64 * 4,
+                    usage: BufferUsages::STORAGE.union(BufferUsages::COPY_DST),
+                    mapped_at_creation: false,
+                })
+            );
             let mut bytes = vec![0; dispatch_count_slots * 4];
             for dispatch in &graph.dispatches {
                 let offset = dispatch.stage_index * 4;
@@ -975,10 +1027,13 @@ impl CompiledGraphGpuState {
             )?;
             let mut layout_entries: Vec<_> = entries.iter().map(|entry| entry.layout).collect();
             layout_entries.sort_by_key(|entry| entry.binding);
-            bind_group_layouts.push(device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-                label: Some(format!("ember-graph-group-{group}")),
-                entries: layout_entries,
-            }));
+            bind_group_layouts.push(allocate!(
+                GroupLayout,
+                device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                    label: Some(format!("ember-graph-group-{group}")),
+                    entries: layout_entries,
+                })
+            ));
         }
         let mut bind_groups = [
             Vec::with_capacity(group_count),
@@ -1004,36 +1059,46 @@ impl CompiledGraphGpuState {
                     })
                     .collect();
                 bind_entries.sort_by_key(|entry| entry.binding);
-                bind_groups[frame_index as usize].push(device.create_bind_group(
-                    &BindGroupDescriptor {
+                bind_groups[frame_index as usize].push(allocate!(
+                    Group,
+                    device.create_bind_group(&BindGroupDescriptor {
                         label: Some(format!("ember-graph-group-{group}-frame-{frame_index}")),
                         layout: Some(bind_group_layouts[group as usize]),
                         entries: bind_entries,
-                    },
+                    },)
                 ));
             }
         }
 
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some(String::from("ember-graph-pipeline-layout")),
-            bind_group_layouts: bind_group_layouts.clone(),
-            push_constant_ranges: Vec::new(),
-        });
-        let shader = device.create_shader_module(&ShaderModuleDescriptor {
-            label: Some(String::from("ember-compiled-graph")),
-            source: ShaderSource::Wgsl(Cow::Owned(graph.source.clone())),
-        });
+        let pipeline_layout = allocate!(
+            PipelineLayout,
+            device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some(String::from("ember-graph-pipeline-layout")),
+                bind_group_layouts: bind_group_layouts.clone(),
+                push_constant_ranges: Vec::new(),
+            })
+        );
+        let shader = allocate!(
+            Shader,
+            device.create_shader_module(&ShaderModuleDescriptor {
+                label: Some(String::from("ember-compiled-graph")),
+                source: ShaderSource::Wgsl(Cow::Owned(graph.source.clone())),
+            })
+        );
         let mut compute_pipelines = Vec::with_capacity(graph.entry_points.len());
         for entry_point in &graph.entry_points {
-            compute_pipelines.push(device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some(format!("ember-graph-{entry_point}")),
-                layout: Some(pipeline_layout),
-                module: shader,
-                entry_point: Cow::Owned(entry_point.clone()),
-            }));
+            compute_pipelines.push(allocate!(
+                Pipeline,
+                device.create_compute_pipeline(&ComputePipelineDescriptor {
+                    label: Some(format!("ember-graph-{entry_point}")),
+                    layout: Some(pipeline_layout),
+                    module: shader,
+                    entry_point: Cow::Owned(entry_point.clone()),
+                })
+            ));
         }
 
-        Ok(Self {
+        let state = Self {
             compiled_graph: graph.clone(),
             graph_abi_fingerprint: compiled_graph_abi_fingerprint(graph),
             attribute_layout,
@@ -1048,7 +1113,9 @@ impl CompiledGraphGpuState {
             dispatch_count_slots,
             attribute_pool,
             attribute_pool_size,
-        })
+        };
+        guard.allocations.clear();
+        Ok(state)
     }
 
     /// Returns the caller-owned bindings resident in the current bind groups.
@@ -1785,7 +1852,7 @@ fn graph_accesses(
                 });
             }
             (
-                ResourceKind::Texture2d | ResourceKind::Texture3d,
+                ResourceKind::Texture2d | ResourceKind::DepthTexture2d | ResourceKind::Texture3d,
                 CompiledGraphGpuGraphBinding::Texture { handle, .. },
             ) => accesses.push(GraphAccess::Sample(*handle)),
             (ResourceKind::Uniform, _) => {
@@ -1881,11 +1948,13 @@ fn validate_external_resource_kind(
                 CompiledGraphGpuExternalResource::CurveBuffer { .. }
             )
         }
-        ResourceKind::Texture2d | ResourceKind::Texture3d => matches!(
-            resource,
-            CompiledGraphGpuExternalResource::Texture { .. }
-                | CompiledGraphGpuExternalResource::TextureView { .. }
-        ),
+        ResourceKind::Texture2d | ResourceKind::DepthTexture2d | ResourceKind::Texture3d => {
+            matches!(
+                resource,
+                CompiledGraphGpuExternalResource::Texture { .. }
+                    | CompiledGraphGpuExternalResource::TextureView { .. }
+            )
+        }
         ResourceKind::Uniform => false,
     };
     if valid {
@@ -1906,7 +1975,7 @@ fn validate_external_resource_kind(
     }
     if matches!(
         requirement.kind,
-        ResourceKind::Texture2d | ResourceKind::Texture3d
+        ResourceKind::Texture2d | ResourceKind::DepthTexture2d | ResourceKind::Texture3d
     ) && matches!(
         actual,
         CompiledGraphGpuExternalKind::StorageBuffer | CompiledGraphGpuExternalKind::CurveBuffer
@@ -2441,8 +2510,9 @@ impl FingerprintHasher {
             ResourceKind::Uniform => 0,
             ResourceKind::Curve => 1,
             ResourceKind::Texture2d => 2,
-            ResourceKind::Texture3d => 3,
-            ResourceKind::StorageBuffer => 4,
+            ResourceKind::DepthTexture2d => 3,
+            ResourceKind::Texture3d => 4,
+            ResourceKind::StorageBuffer => 5,
         });
     }
 
@@ -2616,7 +2686,7 @@ fn group_entries(
                     },
                 });
             }
-            ResourceKind::Texture2d | ResourceKind::Texture3d => {
+            ResourceKind::Texture2d | ResourceKind::DepthTexture2d | ResourceKind::Texture3d => {
                 let Some(external) = external
                     .iter()
                     .find(|entry| entry.slot() == (group, binding.binding))
@@ -2670,7 +2740,7 @@ fn texture_layout_entry(
     binding: &ResourceDecl,
 ) -> Result<BindGroupLayoutEntry, CompiledGraphGpuAbiError> {
     let view_dimension = match binding.kind {
-        ResourceKind::Texture2d => TextureViewDimension::D2,
+        ResourceKind::Texture2d | ResourceKind::DepthTexture2d => TextureViewDimension::D2,
         ResourceKind::Texture3d => TextureViewDimension::D3,
         _ => {
             return Err(CompiledGraphGpuAbiError::InvalidTextureBindingKind {
@@ -2683,7 +2753,11 @@ fn texture_layout_entry(
         binding: binding.binding,
         visibility: ShaderStages::COMPUTE,
         ty: BindingType::Texture {
-            sample_type: TextureSampleType::Float,
+            sample_type: if binding.kind == ResourceKind::DepthTexture2d {
+                TextureSampleType::Depth
+            } else {
+                TextureSampleType::Float
+            },
             view_dimension,
             multisampled: false,
         },

@@ -285,7 +285,9 @@ fn an_uploaded_image_is_sampleable_on_a_gpu() {
     recorded.release(device);
 
     assert_eq!(
-        queue.read_texture_rgba8(target_texture, WIDTH, HEIGHT),
+        queue
+            .read_texture_rgba8(target_texture, WIDTH, HEIGHT)
+            .expect("image sampling GPU readback must complete"),
         expected,
         "the sampled draw is the image's texels, texel for texel"
     );

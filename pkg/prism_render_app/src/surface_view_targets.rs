@@ -371,14 +371,22 @@ impl<D: RenderDevice> SurfaceViewTargets<D> {
             .filter(|key| !keys.contains(*key))
             .copied()
             .collect();
-        if !obsolete.is_empty() {
+        let upscaler_only_retirement = keys.is_empty()
+            && same_device
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|owner| owner.targets.is_empty() && owner.upscaler.is_some());
+        if !obsolete.is_empty() || upscaler_only_retirement {
             if !wait_idle() {
                 return Err(SurfaceViewTargetError::WaitFailed);
             }
-            let owner = self.active.as_ref().expect("same-device owner");
-            for key in &obsolete {
-                if !evict(&owner.targets[key], &owner.device, owner.generation) {
-                    return Err(SurfaceViewTargetError::EvictionFailed(*key));
+            if !obsolete.is_empty() {
+                let owner = self.active.as_ref().expect("same-device owner");
+                for key in &obsolete {
+                    if !evict(&owner.targets[key], &owner.device, owner.generation) {
+                        return Err(SurfaceViewTargetError::EvictionFailed(*key));
+                    }
                 }
             }
         }
@@ -391,7 +399,7 @@ impl<D: RenderDevice> SurfaceViewTargets<D> {
             targets: BTreeMap::new(),
         };
         let mut reused = 0;
-        for key in keys {
+        for key in keys.iter().copied() {
             if same_device && self.active.as_ref().unwrap().targets.contains_key(&key) {
                 reused += 1;
             } else {
@@ -418,6 +426,11 @@ impl<D: RenderDevice> SurfaceViewTargets<D> {
         for key in &obsolete {
             let target = owner.targets.remove(key).expect("obsolete target owned");
             target.destroy(&*owner.device);
+        }
+        if keys.is_empty() && owner.targets.is_empty() {
+            if let Some(upscaler) = owner.upscaler.take() {
+                upscaler.destroy();
+            }
         }
         owner.targets.append(&mut pending.targets);
         // A previous frame's completed callback cannot authorize destroying
@@ -626,7 +639,7 @@ mod tests {
     // One target owns: color (texture + view), three position planes (six),
     // normal/albedo/surface-id planes (six), the identity buffer (one), two
     // TAA producer planes (four), and depth (two).
-    const RESOURCES_PER_TARGET: usize = 21;
+    const RESOURCES_PER_TARGET: usize = 23;
 
     #[test]
     fn surface_view_extent_uses_stable_ceil_and_safe_scale_fallback() {
@@ -1003,6 +1016,26 @@ mod tests {
         );
         assert_eq!(old_device.live_resource_count(), 0);
         assert_eq!(new_device.live_resource_count(), 0);
+    }
+
+    #[test]
+    fn empty_reconcile_releases_active_upscaler_with_targets() {
+        let runtime =
+            RenderRuntime::headless(NullInstance::new(), Extent3d::new_2d(16, 8)).unwrap();
+        let baseline = runtime.device().live_resource_count();
+        let mut cache = SurfaceViewTargets::default();
+        let view = offscreen(1, 16);
+        cache.reconcile(&runtime, &[view], |_, _, _| true).unwrap();
+        assert!(cache.ensure_upscaler(&runtime).is_some());
+        assert_eq!(
+            runtime.device().live_resource_count(),
+            baseline + RESOURCES_PER_TARGET + 4
+        );
+
+        let update = cache.reconcile(&runtime, &[], |_, _, _| true).unwrap();
+        assert_eq!(update.destroyed, 1);
+        assert!(cache.is_empty());
+        assert_eq!(runtime.device().live_resource_count(), baseline);
     }
 
     #[test]

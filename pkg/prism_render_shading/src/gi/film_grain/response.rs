@@ -26,9 +26,9 @@
 //!   identity for every composite.
 //! * `strength` is clamped to `[0, 1]`; `strength = 0` is a strict identity.
 //! * The only transcendental ([`iso_to_strength`]) goes through
-//!   [`bevy_math::ops`].
+//!   [`prism_math::ops`].
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Lowest ISO of the strength ramp (strength `0`).
 pub const ISO_MIN: f32 = 100.0;

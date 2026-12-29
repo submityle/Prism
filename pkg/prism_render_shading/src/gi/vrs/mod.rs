@@ -18,10 +18,10 @@
 //! coarsened when *every* signal agrees it is safe to do so.
 //!
 //! # Conventions
-//! * `no_std`-friendly: only `core`/`bevy_math` types are used; the tile
+//! * `no_std`-friendly: only `core`/`prism_math` types are used; the tile
 //!   samples are borrowed as `&[f32]`, so no allocation ever happens here.
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions, when needed, route through [`bevy_math::ops`];
+//! * Transcendental functions, when needed, route through [`prism_math::ops`];
 //!   plain `x.sqrt()` is used directly where that suffices.
 //! * `-W unused-qualifications`-clean: types are referenced by their short
 //!   names, never fully path-qualified.
@@ -32,7 +32,7 @@
 //!   detail is the only visible failure, so the safe default is "shade
 //!   everything".
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 pub mod edge;
 pub mod luma;

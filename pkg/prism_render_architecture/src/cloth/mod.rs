@@ -57,6 +57,7 @@ pub mod pressure;
 pub mod self_ccd;
 pub mod sleep;
 pub mod tearing;
+pub mod topology;
 pub mod vbd;
 pub mod vbd_coloring;
 pub mod virtual_particles;

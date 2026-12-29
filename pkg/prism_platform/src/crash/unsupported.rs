@@ -7,15 +7,15 @@
 //! [`crate::crash::mock`] backend (feature `mock`) still works here, since it
 //! never touches the `OS`.
 
-use super::CrashError;
+use super::{CrashError, Result};
 
 /// Installing real handlers is unsupported on this target.
-pub(super) fn install() -> core::result::Result<(), CrashError> {
+pub(super) fn install() -> Result<()> {
     Err(CrashError::Unsupported)
 }
 
 /// Uninstalling real handlers is unsupported on this target.
-pub(super) fn uninstall() -> core::result::Result<(), CrashError> {
+pub(super) fn uninstall() -> Result<()> {
     Err(CrashError::Unsupported)
 }
 

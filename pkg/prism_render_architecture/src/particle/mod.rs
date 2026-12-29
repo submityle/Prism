@@ -78,6 +78,7 @@ pub mod camera;
 pub mod capsule_capsule_closest;
 pub mod capsule_sdf;
 pub mod checkerboard_resolve;
+pub mod checkpoint;
 pub mod chromatic_aberration;
 pub mod cie_luv;
 pub mod cie_xyz;

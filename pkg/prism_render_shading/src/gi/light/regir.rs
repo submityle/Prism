@@ -24,7 +24,7 @@
 //! * [`query`] reads the selected light and its unbiased weight back out.
 //!
 //! # Conventions
-//! * `no_std`: containers via `alloc`; math via `bevy_math`.  No transcendental
+//! * `no_std`: containers via `alloc`; math via `prism_math`.  No transcendental
 //!   functions are needed here, so none are called.
 //! * Candidate lights are proposed from a *uniform* source distribution over
 //!   the supplied candidate list, so a candidate's resampling weight is
@@ -38,7 +38,7 @@
 //! * Every function is a deterministic pure function: no RNG, no I/O, no GPU,
 //!   no global state, and no `unsafe`.
 
-use bevy_math::{UVec3, Vec3};
+use prism_math::{UVec3, Vec3};
 
 use crate::gi::screen_probe::restir::Reservoir;
 

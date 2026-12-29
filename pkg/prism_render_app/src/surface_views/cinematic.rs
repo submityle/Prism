@@ -2,16 +2,19 @@
 
 use prism_camera_ecs::PublishedCameraRenderParams;
 
-/// Converts authored exposure into scene-linear compensation stops.
+const LOG2_SATURATION_SPEED_CALIBRATION: f32 = 0.263_034_4;
+
+/// Converts authored physical exposure and normalized PostStack exposure to stops.
 ///
 /// EV100 is the logarithmic exposure value of camera settings, not the renderer
 /// multiplier. Prism defines that multiplier as 1 / (1.2 * 2^EV100), so the
 /// equivalent multiplier in stops is -EV100 - log2(1.2). An optional PostStack
-/// exposure node adds authored compensation in EV. Invalid values fail neutral.
+/// exposure node adds authored compensation in EV. Its PreUpscale/PostUpscale
+/// domain is equivalent around the linear bilinear filter because scalar
+/// multiplication commutes with interpolation. Missing exposure uses EV100 0;
+/// invalid values fail neutral.
 pub(super) fn camera_exposure_stops(params: &PublishedCameraRenderParams) -> f32 {
-    let base = params
-        .exposure
-        .map_or(0.0, |exposure| -exposure.ev100() - 0.263_034_4);
+    let base = -params.exposure.unwrap_or_default().ev100() - LOG2_SATURATION_SPEED_CALIBRATION;
     let post = params
         .post_stack
         .as_ref()
@@ -74,7 +77,22 @@ mod tests {
             prism_camera::Exposure::ManualEv100 { ev100: 0.0 },
             Some(stack),
         );
-        assert!((camera_exposure_stops(&input) - (2.0 - 0.263_034_4)).abs() < 1.0e-6);
+        assert!(
+            (camera_exposure_stops(&input) - (2.0 - LOG2_SATURATION_SPEED_CALIBRATION)).abs()
+                < 1.0e-6
+        );
+    }
+
+    #[test]
+    fn missing_exposure_uses_the_default_ev100_contract() {
+        let input = PublishedCameraRenderParams {
+            entity: Entity::from_bits(1_u64 << 32).unwrap(),
+            focal_length_mm: None,
+            exposure: None,
+            shutter: None,
+            post_stack: None,
+        };
+        assert!((camera_exposure_stops(&input) + LOG2_SATURATION_SPEED_CALIBRATION).abs() < 1.0e-6);
     }
 
     #[test]

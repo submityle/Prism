@@ -17,7 +17,7 @@
 //! inverse (and its forward direction), kept pure and golden-tested so the CPU
 //! decode stays byte-exact with the shader's encode.
 
-use bevy_math::{IVec2, UVec2, Vec2};
+use prism_math::{IVec2, UVec2, Vec2};
 
 use super::clipmap::ClipmapConfig;
 use super::ShadowPageKey;

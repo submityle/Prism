@@ -55,7 +55,10 @@ use bytemuck::Zeroable;
 use super::super::texel_cache::gpu::atlas::SHADE_ATLAS_FORMAT;
 use crate::material::runtime::RenderMaterialRegistry;
 use crate::shading::texel_cache::{GpuShadeChartInfo, GpuShadePageLookup, GpuShadeResolvePage};
-use crate::{ClusterBindGroup, LightBindGroup, MaterialBindGroup};
+use crate::{
+    scene_lighting::{ClusterBindGroup, LightBindGroup},
+    MaterialBindGroup,
+};
 
 use super::super::shadow::ShadowBindGroup;
 
@@ -270,8 +273,9 @@ fn vsm_layout_entries() -> BindGroupLayoutEntries<4> {
 /// 0. the per-frame `GpuAreaLight` storage array (read-only), and
 /// 1-2. the two baked `LTC` `Rgba32Float` coefficient LUTs,
 /// 3-6. independent shade-cache lookup, writer page table, page and chart buffers,
-/// 7. the shade-cache atlas, and
-/// 8. the shade-cache enable/count uniform.
+/// 7. the shade-cache atlas,
+/// 8. the shade-cache enable/count uniform, and
+/// 9. the shared expensive-lobe sample-budget uniform.
 ///
 /// The LUTs are declared non-filterable: the resolve twin fetches them with a
 /// manual bilinear `textureLoad` because the device may lack the optional
@@ -280,7 +284,7 @@ fn vsm_layout_entries() -> BindGroupLayoutEntries<4> {
 /// shader guards every index with `arrayLength`.
 /// The cache keeps its independent buffers and metadata ABI; only the physical
 /// group changes. A ninth group would exceed Metal's eight-group device limit.
-fn area_light_layout_entries() -> BindGroupLayoutEntries<9> {
+fn area_light_layout_entries() -> BindGroupLayoutEntries<10> {
     BindGroupLayoutEntries::sequential(
         ShaderStages::COMPUTE,
         (
@@ -293,6 +297,7 @@ fn area_light_layout_entries() -> BindGroupLayoutEntries<9> {
             storage_buffer_read_only_sized(false, None),
             texture_2d(TextureSampleType::Float { filterable: false }),
             uniform_buffer_sized(false, None),
+            uniform_buffer_sized(false, None),
         ),
     )
 }
@@ -302,10 +307,19 @@ mod layout_tests {
     use super::*;
     use bevy_render::render_resource::{BindingType, BufferBindingType, TextureViewDimension};
 
+    fn resolve_shader_declarations() -> String {
+        format!(
+            "{}\n{}",
+            include_str!("../../shaders/shading_resolve.wesl"),
+            include_str!("../../shaders/lobe_budget.wesl")
+        )
+    }
+
     #[test]
     fn resolve_auxiliary_layout_matches_shader_bindings() {
         let entries = area_light_layout_entries();
-        let shader = include_str!("../../shaders/shading_resolve.wesl");
+        let shader = resolve_shader_declarations();
+        let normalized_shader = shader.split_whitespace().collect::<Vec<_>>().join(" ");
         let names = [
             "area_lights",
             "area_light_ltc_coeffs",
@@ -316,6 +330,7 @@ mod layout_tests {
             "shade_chart_infos",
             "shade_atlas",
             "shade_cache_params",
+            "gpu_lobe_sample_budget",
         ];
         for (index, (entry, name)) in entries.iter().zip(names).enumerate() {
             assert_eq!(entry.binding, index as u32);
@@ -338,7 +353,7 @@ mod layout_tests {
                     },
                     "",
                 ),
-                8 => (
+                8 | 9 => (
                     BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -349,7 +364,7 @@ mod layout_tests {
                 _ => unreachable!(),
             };
             assert_eq!(entry.ty, ty, "binding {index}: {name}");
-            assert!(shader.contains(&format!(
+            assert!(normalized_shader.contains(&format!(
                 "@group(7) @binding({index}) var{qualifier} {name}:"
             )));
         }
@@ -357,7 +372,7 @@ mod layout_tests {
 
     #[test]
     fn resolve_shader_and_dispatch_stay_within_eight_groups() {
-        let shader = include_str!("../../shaders/shading_resolve.wesl");
+        let shader = resolve_shader_declarations();
         let mut bindings = std::collections::BTreeSet::new();
         for declaration in shader
             .lines()
@@ -378,7 +393,7 @@ mod layout_tests {
                 .filter(|(group, _)| *group == 7)
                 .copied()
                 .collect::<Vec<_>>(),
-            (0..9).map(|binding| (7, binding)).collect::<Vec<_>>()
+            (0..10).map(|binding| (7, binding)).collect::<Vec<_>>()
         );
 
         let dispatch = include_str!("dispatch.rs");
@@ -416,6 +431,7 @@ mod layout_tests {
                 "cache_charts,",
                 "cache_atlas,",
                 "cache_params_buffer.as_entire_binding(),",
+                "lobe_budget.buffer().as_entire_binding(),",
             ]
         );
     }
@@ -645,7 +661,7 @@ pub(crate) fn init_shading_resolve_pipeline(
         cluster_bindings.layout_descriptor.clone(),
         // group 6: virtual-shadow-map sample bindings.
         vsm_descriptor,
-        // group 7: area lights (bindings 0..2) + shade cache (3..8).
+        // group 7: area lights (0..2) + shade cache (3..8) + lobe budget (9).
         area_descriptor,
     ];
     let layout = layout_descriptors.clone();

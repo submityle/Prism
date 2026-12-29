@@ -59,10 +59,14 @@
 
 mod abi;
 mod bind_groups;
+mod composite;
 mod dispatch;
+mod extract;
 mod pipeline;
 mod resources;
 mod settings;
+mod temporal;
+mod weather;
 
 #[cfg(test)]
 mod gpu_tests;
@@ -73,9 +77,11 @@ mod shader_tests;
 pub(crate) use bind_groups::{
     prepare_volumetric_cloud_domain_bind_groups, prepare_volumetric_cloud_view_bind_groups,
 };
+pub(crate) use composite::{composite_volumetric_clouds, init_cloud_composite_pipeline};
 pub(crate) use dispatch::dispatch_volumetric_clouds;
+pub(crate) use extract::register_volumetric_cloud_extraction;
 pub(crate) use pipeline::init_volumetric_cloud_pipelines;
 pub(crate) use resources::{
     prepare_volumetric_cloud_domain, prepare_volumetric_cloud_views, VolumetricCloudViewCache,
 };
-pub(crate) use settings::PrismVolumetricCloudsSettings;
+pub use settings::PrismVolumetricCloudsSettings;

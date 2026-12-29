@@ -19,7 +19,7 @@
 //! same quadrant-selection order — by `shaders/kuwahara.wesl` so the CPU golden
 //! and the GPU twin agree.
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Rec. 709 luma weights (linear `sRGB` primaries) used for the variance metric.
 pub const KUWAHARA_LUMA_WEIGHTS: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);

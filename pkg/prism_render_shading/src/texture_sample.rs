@@ -58,6 +58,40 @@ pub const SEMANTIC_MEASURED_BRDF: u32 = 9;
 /// Dedicated region-illumination selector consumer; it is not a surface-factor fold.
 pub const SEMANTIC_ILLUMINATION_MASK: u32 = prism_render_material::ILLUMINATION_MASK_SEMANTIC;
 
+// OpenPBR texture-authorable surface fields. Values 0..11 are historical and
+// remain unchanged; new fields append to the ABI so existing rows keep their
+// meaning.
+pub const SEMANTIC_TRANSMISSION_WEIGHT: u32 = 12;
+pub const SEMANTIC_TRANSMISSION_COLOR: u32 = 13;
+pub const SEMANTIC_TRANSMISSION_SCATTER: u32 = 14;
+pub const SEMANTIC_TRANSMISSION_SCATTER_ANISOTROPY: u32 = 15;
+pub const SEMANTIC_TRANSMISSION_DISPERSION_SCALE: u32 = 16;
+pub const SEMANTIC_TRANSMISSION_DISPERSION_ABBE_NUMBER: u32 = 17;
+pub const SEMANTIC_FUZZ_WEIGHT: u32 = 18;
+pub const SEMANTIC_FUZZ_ROUGHNESS: u32 = 19;
+pub const SEMANTIC_FUZZ_COLOR: u32 = 20;
+pub const SEMANTIC_SUBSURFACE_WEIGHT: u32 = 21;
+pub const SEMANTIC_SUBSURFACE_COLOR: u32 = 22;
+pub const SEMANTIC_SUBSURFACE_RADIUS: u32 = 23;
+pub const SEMANTIC_SUBSURFACE_RADIUS_SCALE: u32 = 24;
+pub const SEMANTIC_SUBSURFACE_SCATTER_ANISOTROPY: u32 = 25;
+pub const SEMANTIC_THIN_FILM_WEIGHT: u32 = 26;
+pub const SEMANTIC_THIN_FILM_THICKNESS: u32 = 27;
+pub const SEMANTIC_THIN_FILM_IOR: u32 = 28;
+pub const SEMANTIC_THICKNESS: u32 = 29;
+pub const SEMANTIC_BASE_WEIGHT: u32 = 30;
+pub const SEMANTIC_BASE_DIFFUSE_ROUGHNESS: u32 = 31;
+pub const SEMANTIC_SPECULAR_WEIGHT: u32 = 32;
+pub const SEMANTIC_SPECULAR_COLOR: u32 = 33;
+pub const SEMANTIC_SPECULAR_IOR: u32 = 34;
+pub const SEMANTIC_ANISOTROPY: u32 = 35;
+pub const SEMANTIC_ANISOTROPY_ROTATION: u32 = 36;
+pub const SEMANTIC_COAT_IOR: u32 = 37;
+pub const SEMANTIC_COAT_COLOR: u32 = 38;
+pub const SEMANTIC_COAT_ROUGHNESS_ANISOTROPY: u32 = 39;
+pub const SEMANTIC_COAT_DARKENING: u32 = 40;
+pub const SEMANTIC_EMISSION_LUMINANCE: u32 = 41;
+
 // The semantic bytes are an ABI shared with the material crate and every
 // shader; pin the one the measured lobe scans for, so a drift is a build error.
 const _: () = assert!(SEMANTIC_MEASURED_BRDF == prism_render_material::MEASURED_BRDF_SEMANTIC);
@@ -87,7 +121,37 @@ pub const fn texture_semantic_route(semantic: u32) -> TextureSemanticRoute {
         | SEMANTIC_OCCLUSION
         | SEMANTIC_CLEAR_COAT
         | SEMANTIC_CLEAR_COAT_ROUGHNESS
-        | SEMANTIC_CLEAR_COAT_NORMAL => TextureSemanticRoute::SurfaceFold,
+        | SEMANTIC_CLEAR_COAT_NORMAL
+        | SEMANTIC_TRANSMISSION_WEIGHT
+        | SEMANTIC_TRANSMISSION_COLOR
+        | SEMANTIC_TRANSMISSION_SCATTER
+        | SEMANTIC_TRANSMISSION_SCATTER_ANISOTROPY
+        | SEMANTIC_TRANSMISSION_DISPERSION_SCALE
+        | SEMANTIC_TRANSMISSION_DISPERSION_ABBE_NUMBER
+        | SEMANTIC_FUZZ_WEIGHT
+        | SEMANTIC_FUZZ_ROUGHNESS
+        | SEMANTIC_FUZZ_COLOR
+        | SEMANTIC_SUBSURFACE_WEIGHT
+        | SEMANTIC_SUBSURFACE_COLOR
+        | SEMANTIC_SUBSURFACE_RADIUS
+        | SEMANTIC_SUBSURFACE_RADIUS_SCALE
+        | SEMANTIC_SUBSURFACE_SCATTER_ANISOTROPY
+        | SEMANTIC_THIN_FILM_WEIGHT
+        | SEMANTIC_THIN_FILM_THICKNESS
+        | SEMANTIC_THIN_FILM_IOR
+        | SEMANTIC_THICKNESS
+        | SEMANTIC_BASE_WEIGHT
+        | SEMANTIC_BASE_DIFFUSE_ROUGHNESS
+        | SEMANTIC_SPECULAR_WEIGHT
+        | SEMANTIC_SPECULAR_COLOR
+        | SEMANTIC_SPECULAR_IOR
+        | SEMANTIC_ANISOTROPY
+        | SEMANTIC_ANISOTROPY_ROTATION
+        | SEMANTIC_COAT_IOR
+        | SEMANTIC_COAT_COLOR
+        | SEMANTIC_COAT_ROUGHNESS_ANISOTROPY
+        | SEMANTIC_COAT_DARKENING
+        | SEMANTIC_EMISSION_LUMINANCE => TextureSemanticRoute::SurfaceFold,
         SEMANTIC_FACE_SDF | SEMANTIC_MEASURED_BRDF | SEMANTIC_ILLUMINATION_MASK => {
             TextureSemanticRoute::DedicatedConsumer
         }
@@ -173,6 +237,37 @@ pub struct MaterialModulationParams {
     pub clearcoat: f32,
     /// Clear-coat perceptual roughness factor.
     pub clearcoat_roughness: f32,
+    pub emission_luminance: f32,
+    pub base_weight: f32,
+    pub base_diffuse_roughness: f32,
+    pub specular_weight: f32,
+    pub specular_color: [f32; 3],
+    pub specular_ior: f32,
+    pub coat_ior: f32,
+    pub coat_color: [f32; 3],
+    pub coat_roughness_anisotropy: f32,
+    pub coat_darkening: f32,
+    pub anisotropy: f32,
+    pub anisotropy_rotation: f32,
+    pub fuzz_weight: f32,
+    pub fuzz_roughness: f32,
+    pub fuzz_color: [f32; 3],
+    pub subsurface_weight: f32,
+    pub subsurface_color: [f32; 3],
+    pub subsurface_radius: f32,
+    pub subsurface_radius_scale: [f32; 3],
+    pub subsurface_scatter_anisotropy: f32,
+    pub transmission_weight: f32,
+    pub thickness: f32,
+    pub index_of_refraction: f32,
+    pub transmission_dispersion_scale: f32,
+    pub transmission_color: [f32; 3],
+    pub transmission_scatter: [f32; 3],
+    pub transmission_scatter_anisotropy: f32,
+    pub transmission_dispersion_abbe_number: f32,
+    pub thin_film_weight: f32,
+    pub thin_film_thickness: f32,
+    pub thin_film_ior: f32,
 }
 
 impl Default for MaterialModulationParams {
@@ -186,6 +281,37 @@ impl Default for MaterialModulationParams {
             normal_scale: 1.0,
             clearcoat: 0.0,
             clearcoat_roughness: 0.0,
+            emission_luminance: 0.0,
+            base_weight: 1.0,
+            base_diffuse_roughness: 0.0,
+            specular_weight: 1.0,
+            specular_color: [1.0; 3],
+            specular_ior: 1.5,
+            coat_ior: 1.5,
+            coat_color: [1.0; 3],
+            coat_roughness_anisotropy: 0.0,
+            coat_darkening: 1.0,
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
+            fuzz_weight: 0.0,
+            fuzz_roughness: 0.5,
+            fuzz_color: [1.0; 3],
+            subsurface_weight: 0.0,
+            subsurface_color: [0.8; 3],
+            subsurface_radius: 1.0,
+            subsurface_radius_scale: [1.0, 0.5, 0.25],
+            subsurface_scatter_anisotropy: 0.0,
+            transmission_weight: 0.0,
+            thickness: 0.0,
+            index_of_refraction: 1.5,
+            transmission_dispersion_scale: 0.0,
+            transmission_color: [1.0; 3],
+            transmission_scatter: [0.0; 3],
+            transmission_scatter_anisotropy: 0.0,
+            transmission_dispersion_abbe_number: 20.0,
+            thin_film_weight: 0.0,
+            thin_film_thickness: 0.5,
+            thin_film_ior: 1.4,
         }
     }
 }
@@ -228,6 +354,37 @@ pub struct SampledMaterial {
     pub clearcoat_normal_tangent: [f32; 3],
     /// Whether a clear-coat normal map contributed.
     pub has_clearcoat_normal: bool,
+    pub emission_luminance: f32,
+    pub base_weight: f32,
+    pub base_diffuse_roughness: f32,
+    pub specular_weight: f32,
+    pub specular_color: [f32; 3],
+    pub specular_ior: f32,
+    pub coat_ior: f32,
+    pub coat_color: [f32; 3],
+    pub coat_roughness_anisotropy: f32,
+    pub coat_darkening: f32,
+    pub anisotropy: f32,
+    pub anisotropy_rotation: f32,
+    pub fuzz_weight: f32,
+    pub fuzz_roughness: f32,
+    pub fuzz_color: [f32; 3],
+    pub subsurface_weight: f32,
+    pub subsurface_color: [f32; 3],
+    pub subsurface_radius: f32,
+    pub subsurface_radius_scale: [f32; 3],
+    pub subsurface_scatter_anisotropy: f32,
+    pub transmission_weight: f32,
+    pub thickness: f32,
+    pub index_of_refraction: f32,
+    pub transmission_dispersion_scale: f32,
+    pub transmission_color: [f32; 3],
+    pub transmission_scatter: [f32; 3],
+    pub transmission_scatter_anisotropy: f32,
+    pub transmission_dispersion_abbe_number: f32,
+    pub thin_film_weight: f32,
+    pub thin_film_thickness: f32,
+    pub thin_film_ior: f32,
 }
 
 /// Seeds a [`SampledMaterial`] from the authored factors alone, before any
@@ -255,6 +412,37 @@ pub fn sampled_material_defaults(params: &MaterialModulationParams) -> SampledMa
         clearcoat_roughness: params.clearcoat_roughness,
         clearcoat_normal_tangent: [0.0, 0.0, 1.0],
         has_clearcoat_normal: false,
+        emission_luminance: params.emission_luminance,
+        base_weight: params.base_weight,
+        base_diffuse_roughness: params.base_diffuse_roughness,
+        specular_weight: params.specular_weight,
+        specular_color: params.specular_color,
+        specular_ior: params.specular_ior,
+        coat_ior: params.coat_ior,
+        coat_color: params.coat_color,
+        coat_roughness_anisotropy: params.coat_roughness_anisotropy,
+        coat_darkening: params.coat_darkening,
+        anisotropy: params.anisotropy,
+        anisotropy_rotation: params.anisotropy_rotation,
+        fuzz_weight: params.fuzz_weight,
+        fuzz_roughness: params.fuzz_roughness,
+        fuzz_color: params.fuzz_color,
+        subsurface_weight: params.subsurface_weight,
+        subsurface_color: params.subsurface_color,
+        subsurface_radius: params.subsurface_radius,
+        subsurface_radius_scale: params.subsurface_radius_scale,
+        subsurface_scatter_anisotropy: params.subsurface_scatter_anisotropy,
+        transmission_weight: params.transmission_weight,
+        thickness: params.thickness,
+        index_of_refraction: params.index_of_refraction,
+        transmission_dispersion_scale: params.transmission_dispersion_scale,
+        transmission_color: params.transmission_color,
+        transmission_scatter: params.transmission_scatter,
+        transmission_scatter_anisotropy: params.transmission_scatter_anisotropy,
+        transmission_dispersion_abbe_number: params.transmission_dispersion_abbe_number,
+        thin_film_weight: params.thin_film_weight,
+        thin_film_thickness: params.thin_film_thickness,
+        thin_film_ior: params.thin_film_ior,
     }
 }
 
@@ -315,6 +503,95 @@ pub fn fold_material_texel_checked(
                 sampled.clearcoat_normal_tangent = decode_tangent_normal(rgb, normal_scale);
                 sampled.has_clearcoat_normal = true;
             }
+            SEMANTIC_TRANSMISSION_WEIGHT => sampled.transmission_weight *= texel[0],
+            SEMANTIC_TRANSMISSION_COLOR => {
+                let linear = srgb_to_linear(rgb);
+                sampled.transmission_color = [
+                    sampled.transmission_color[0] * linear[0],
+                    sampled.transmission_color[1] * linear[1],
+                    sampled.transmission_color[2] * linear[2],
+                ];
+            }
+            SEMANTIC_TRANSMISSION_SCATTER => {
+                sampled.transmission_scatter = [
+                    sampled.transmission_scatter[0] * texel[0],
+                    sampled.transmission_scatter[1] * texel[1],
+                    sampled.transmission_scatter[2] * texel[2],
+                ];
+            }
+            SEMANTIC_TRANSMISSION_SCATTER_ANISOTROPY => {
+                sampled.transmission_scatter_anisotropy *= texel[0] * 2.0 - 1.0;
+            }
+            SEMANTIC_TRANSMISSION_DISPERSION_SCALE => {
+                sampled.transmission_dispersion_scale *= texel[0];
+            }
+            SEMANTIC_TRANSMISSION_DISPERSION_ABBE_NUMBER => {
+                sampled.transmission_dispersion_abbe_number *= texel[0];
+            }
+            SEMANTIC_FUZZ_WEIGHT => sampled.fuzz_weight *= texel[0],
+            SEMANTIC_FUZZ_ROUGHNESS => sampled.fuzz_roughness *= texel[0],
+            SEMANTIC_FUZZ_COLOR => {
+                let linear = srgb_to_linear(rgb);
+                sampled.fuzz_color = [
+                    sampled.fuzz_color[0] * linear[0],
+                    sampled.fuzz_color[1] * linear[1],
+                    sampled.fuzz_color[2] * linear[2],
+                ];
+            }
+            SEMANTIC_SUBSURFACE_WEIGHT => sampled.subsurface_weight *= texel[0],
+            SEMANTIC_SUBSURFACE_COLOR => {
+                let linear = srgb_to_linear(rgb);
+                sampled.subsurface_color = [
+                    sampled.subsurface_color[0] * linear[0],
+                    sampled.subsurface_color[1] * linear[1],
+                    sampled.subsurface_color[2] * linear[2],
+                ];
+            }
+            SEMANTIC_SUBSURFACE_RADIUS => sampled.subsurface_radius *= texel[0],
+            SEMANTIC_SUBSURFACE_RADIUS_SCALE => {
+                sampled.subsurface_radius_scale = [
+                    sampled.subsurface_radius_scale[0] * texel[0],
+                    sampled.subsurface_radius_scale[1] * texel[1],
+                    sampled.subsurface_radius_scale[2] * texel[2],
+                ];
+            }
+            SEMANTIC_SUBSURFACE_SCATTER_ANISOTROPY => {
+                sampled.subsurface_scatter_anisotropy *= texel[0] * 2.0 - 1.0;
+            }
+            SEMANTIC_THIN_FILM_WEIGHT => sampled.thin_film_weight *= texel[0],
+            SEMANTIC_THIN_FILM_THICKNESS => sampled.thin_film_thickness *= texel[0],
+            SEMANTIC_THIN_FILM_IOR => sampled.thin_film_ior *= texel[0],
+            SEMANTIC_THICKNESS => sampled.thickness *= texel[0],
+            SEMANTIC_BASE_WEIGHT => sampled.base_weight *= texel[0],
+            SEMANTIC_BASE_DIFFUSE_ROUGHNESS => {
+                sampled.base_diffuse_roughness *= texel[0];
+            }
+            SEMANTIC_SPECULAR_WEIGHT => sampled.specular_weight *= texel[0],
+            SEMANTIC_SPECULAR_COLOR => {
+                let linear = srgb_to_linear(rgb);
+                sampled.specular_color = [
+                    sampled.specular_color[0] * linear[0],
+                    sampled.specular_color[1] * linear[1],
+                    sampled.specular_color[2] * linear[2],
+                ];
+            }
+            SEMANTIC_SPECULAR_IOR => sampled.specular_ior *= texel[0],
+            SEMANTIC_ANISOTROPY => sampled.anisotropy *= texel[0],
+            SEMANTIC_ANISOTROPY_ROTATION => sampled.anisotropy_rotation *= texel[0],
+            SEMANTIC_COAT_IOR => sampled.coat_ior *= texel[0],
+            SEMANTIC_COAT_COLOR => {
+                let linear = srgb_to_linear(rgb);
+                sampled.coat_color = [
+                    sampled.coat_color[0] * linear[0],
+                    sampled.coat_color[1] * linear[1],
+                    sampled.coat_color[2] * linear[2],
+                ];
+            }
+            SEMANTIC_COAT_ROUGHNESS_ANISOTROPY => {
+                sampled.coat_roughness_anisotropy *= texel[0];
+            }
+            SEMANTIC_COAT_DARKENING => sampled.coat_darkening *= texel[0],
+            SEMANTIC_EMISSION_LUMINANCE => sampled.emission_luminance *= texel[0],
             _ => unreachable!("surface-fold route omitted a known semantic"),
         },
         TextureSemanticRoute::DedicatedConsumer => {}
@@ -339,6 +616,37 @@ fn fail_closed_sampled_material(mut sampled: SampledMaterial) -> SampledMaterial
     sampled.clearcoat_roughness = 1.0;
     sampled.clearcoat_normal_tangent = [0.0, 0.0, 1.0];
     sampled.has_clearcoat_normal = false;
+    sampled.emission_luminance = 0.0;
+    sampled.base_weight = 0.0;
+    sampled.base_diffuse_roughness = 1.0;
+    sampled.specular_weight = 0.0;
+    sampled.specular_color = [0.0; 3];
+    sampled.specular_ior = 1.0;
+    sampled.coat_ior = 1.0;
+    sampled.coat_color = [0.0; 3];
+    sampled.coat_roughness_anisotropy = 0.0;
+    sampled.coat_darkening = 0.0;
+    sampled.anisotropy = 0.0;
+    sampled.anisotropy_rotation = 0.0;
+    sampled.fuzz_weight = 0.0;
+    sampled.fuzz_roughness = 1.0;
+    sampled.fuzz_color = [0.0; 3];
+    sampled.subsurface_weight = 0.0;
+    sampled.subsurface_color = [0.0; 3];
+    sampled.subsurface_radius = 0.0;
+    sampled.subsurface_radius_scale = [0.0; 3];
+    sampled.subsurface_scatter_anisotropy = 0.0;
+    sampled.transmission_weight = 0.0;
+    sampled.thickness = 0.0;
+    sampled.index_of_refraction = 1.0;
+    sampled.transmission_dispersion_scale = 0.0;
+    sampled.transmission_color = [0.0; 3];
+    sampled.transmission_scatter = [0.0; 3];
+    sampled.transmission_scatter_anisotropy = 0.0;
+    sampled.transmission_dispersion_abbe_number = 1.0;
+    sampled.thin_film_weight = 0.0;
+    sampled.thin_film_thickness = 0.0;
+    sampled.thin_film_ior = 1.0;
     sampled.texture_contract_valid = false;
     sampled
 }
@@ -751,6 +1059,7 @@ mod tests {
             normal_scale: 1.0,
             clearcoat: 0.5,
             clearcoat_roughness: 0.25,
+            ..Default::default()
         };
         let mut sampled = sampled_material_defaults(&params);
         // sRGB(1.0) == 1.0, so a white base-color / emissive texel is identity.

@@ -102,6 +102,7 @@ import prism_render_material::shaders::material_sample::{
     decode_tangent_normal,
     sampled_material_defaults,
     material_texture_record_is_valid,
+    material_texture_dimensions,
     sample_texture_slot,
     fold_material_texel,
     prism_lod_in_range,
@@ -2941,10 +2942,8 @@ fn shading_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         // Per-record mip: the footprint is shared (one pixel), the texel count
         // is not, so each map converts the same UV gradients with its own size.
         var texel_dimensions = vec2<f32>(1.0, 1.0);
-        @if(MATERIAL_BINDLESS) {
-            if material_texture_record_is_valid(record) {
-                texel_dimensions = vec2<f32>(textureDimensions(material_texture_heap[record.index]));
-            }
+        if material_texture_record_is_valid(record) {
+            texel_dimensions = vec2<f32>(material_texture_dimensions(record.index));
         }
         let lod = prism_texture_lod(uv_gradients, texel_dimensions);
         let texel = sample_texture_slot(record, material_uv, lod);
@@ -2979,30 +2978,29 @@ fn shading_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // Assemble the analytic BSDF sample from the stable surface parameters.
     surface.base_color = sampled.base_color;
-    surface.base_weight = parameters.base_weight;
-    surface.diffuse_roughness = parameters.base_diffuse_roughness;
+    surface.base_weight = sampled.base_weight;
+    surface.diffuse_roughness = sampled.base_diffuse_roughness;
     surface.metallic = sampled.metallic;
     surface.perceptual_roughness = sampled.perceptual_roughness;
-    surface.specular_weight = parameters.specular_weight;
-    surface.specular_color = parameters.specular_color.xyz;
-    surface.specular_ior = parameters.specular_ior;
-    surface.transmission = parameters.transmission_weight;
-    surface.index_of_refraction = parameters.index_of_refraction;
-    surface.dispersion = parameters.transmission_dispersion_scale;
+    surface.specular_weight = sampled.specular_weight;
+    surface.specular_color = sampled.specular_color;
+    surface.specular_ior = sampled.specular_ior;
+    surface.transmission = sampled.transmission_weight;
+    surface.index_of_refraction = sampled.index_of_refraction;
+    surface.dispersion = sampled.transmission_dispersion_scale;
     surface.thin_walled = parameters.thin_walled;
-    surface.transmission_color = parameters.transmission_color.xyz;
-    surface.transmission_scatter = parameters.transmission_scatter.xyz;
-    surface.transmission_scatter_anisotropy = parameters.transmission_scatter_anisotropy;
-    surface.transmission_dispersion_abbe_number =
-        parameters.transmission_dispersion_abbe_number;
-    surface.coat_darkening = parameters.coat_darkening;
-    surface.scatter_anisotropy = parameters.subsurface_scatter_anisotropy;
+    surface.transmission_color = sampled.transmission_color;
+    surface.transmission_scatter = sampled.transmission_scatter;
+    surface.transmission_scatter_anisotropy = sampled.transmission_scatter_anisotropy;
+    surface.transmission_dispersion_abbe_number = sampled.transmission_dispersion_abbe_number;
+    surface.coat_darkening = sampled.coat_darkening;
+    surface.scatter_anisotropy = sampled.subsurface_scatter_anisotropy;
     // `OpenPBR` thin-film lobe -> Airy BSDF. The ABI stores micrometres (the
     // specification unit) and the shader evaluates nanometres, so convert here.
     // Weight 0 (the default) keeps the term inert.
-    surface.iridescence = parameters.thin_film_weight;
-    surface.iridescence_thickness_nm = parameters.thin_film_thickness * 1000.0;
-    surface.iridescence_ior = parameters.thin_film_ior;
+    surface.iridescence = sampled.thin_film_weight;
+    surface.iridescence_thickness_nm = sampled.thin_film_thickness * 1000.0;
+    surface.iridescence_ior = sampled.thin_film_ior;
     // Fold the screen-space GTAO visibility into the material occlusion so the
     // indirect/ambient term is darkened in geometric creases, mirroring
     // `resolve_pixel` in the CPU golden. The fallback texture and the disabled
@@ -3013,12 +3011,22 @@ fn shading_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     surface.ambient_occlusion = clamp(sampled.occlusion * screen_space_ao, 0.0, 1.0);
     // `OpenPBR` emission: radiance = emission_color * emission_luminance.
-    surface.emissive = sampled.emissive * parameters.emission_luminance;
+    surface.emissive = sampled.emissive * sampled.emission_luminance;
     surface.clearcoat = sampled.clearcoat;
     surface.clearcoat_roughness = sampled.clearcoat_roughness;
-    surface.coat_ior = parameters.coat_ior;
-    surface.coat_color = parameters.coat_color.xyz;
-    surface.coat_roughness_anisotropy = parameters.coat_roughness_anisotropy;
+    surface.coat_ior = sampled.coat_ior;
+    surface.coat_color = sampled.coat_color;
+    surface.coat_roughness_anisotropy = sampled.coat_roughness_anisotropy;
+    surface.sheen = sampled.fuzz_weight;
+    surface.fuzz_roughness = sampled.fuzz_roughness;
+    surface.fuzz_color = sampled.fuzz_color;
+    surface.subsurface = sampled.subsurface_weight;
+    surface.subsurface_color = sampled.subsurface_color;
+    surface.subsurface_radius = sampled.subsurface_radius;
+    surface.subsurface_radius_scale = sampled.subsurface_radius_scale;
+    surface.thickness = sampled.thickness;
+    surface.anisotropy = sampled.anisotropy;
+    surface.anisotropy_rotation = sampled.anisotropy_rotation;
     // Prism glint lobe (§17.6): the authored block plus the two shade-time
     // quantities the discrete estimator needs — the surface cell the seed
     // quantises, and the pixel's footprint area in that cell space, which is

@@ -2,7 +2,7 @@
 //!
 //! # Conventions
 //! * Pure, deterministic functions: no RNG, IO, GPU, or `unsafe`.
-//! * Transcendental functions via [`bevy_math::ops`]; never `f32::exp()` style.
+//! * Transcendental functions via [`prism_math::ops`]; never `f32::exp()` style.
 //! * Storage layouts mirror the GPU twin (f32 fields, explicit alignment).
 //! * Defensive clamping everywhere: guard divide-by-zero, enforce
 //!   non-negativity and finiteness, and fall back gracefully on degenerate
@@ -36,7 +36,7 @@ pub use absorption::{color_to_sigma_a, melanin_to_sigma_a, sigma_a_to_color};
 pub use azimuthal::azimuthal_scattering;
 pub use longitudinal::longitudinal_lobe;
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Number of scattering orders summed by the fiber BSDF: R, TT, TRT.
 pub const LOBE_COUNT: usize = longitudinal::LOBE_COUNT;

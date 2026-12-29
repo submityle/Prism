@@ -48,7 +48,7 @@
 //! under motion.
 //!
 //! # Conventions
-//! * Math via `bevy_math`; transcendentals via `bevy_math::ops` (never the
+//! * Math via `prism_math`; transcendentals via `prism_math::ops` (never the
 //!   `f32` inherent `exp`/`ln`/`cos`), square roots via the `f32::sqrt` method,
 //!   matching the sibling thin-film golden.
 //! * All roughnesses are clamped to `[MIN_ALPHA, 1]`, all cosines to
@@ -67,7 +67,7 @@
 //!   regime, trading a little bias for stability, exactly as the real-time
 //!   literature prescribes.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// `core::f32::consts::PI` rounded to `f32`, byte-identical to the GPU twin.
 pub const GLINT_PI: f32 = core::f32::consts::PI;

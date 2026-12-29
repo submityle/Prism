@@ -30,11 +30,11 @@
 //!   with optical depth.
 //! * Every phase function integrates to `1` over the sphere (energy conserving)
 //!   and every result is finite and non-negative (never `NaN`).
-//! * Transcendental maths goes through [`bevy_math::ops`]. Pure deterministic
+//! * Transcendental maths goes through [`prism_math::ops`]. Pure deterministic
 //!   functions: no RNG, I/O, GPU, or `unsafe`.
 
-use bevy_math::ops;
 use core::f32::consts::PI;
+use prism_math::ops;
 
 /// Reciprocal of `4π`, the isotropic phase-function value.
 const INV_4PI: f32 = 1.0 / (4.0 * PI);

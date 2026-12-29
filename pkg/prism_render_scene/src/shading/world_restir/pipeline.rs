@@ -67,14 +67,12 @@ pub(crate) struct WorldRestirPipeline {
 }
 
 impl WorldRestirPipeline {
-    /// The `seed_main` compute pipeline id. Recorded by the seed dispatch in a
-    /// follow-up slice.
+    /// The `seed_main` compute pipeline id, recorded by the ordered seed pass.
     pub(crate) fn seed(&self) -> CachedComputePipelineId {
         self.seed
     }
 
-    /// group-0 layout for the `seed_main` dispatch. The seed bind group builds
-    /// against it in a follow-up slice.
+    /// group-0 layout used by the production seed bind group.
     pub(crate) fn seed_layout(&self) -> &BindGroupLayout {
         &self.seed_layout
     }

@@ -30,16 +30,16 @@
 //! * Speeds are in **pixels per frame**, the natural output of a tile-velocity
 //!   / NeighborMax pass.
 //! * Pure, deterministic, `no_std`-friendly: no RNG, IO, GPU, or `unsafe`, and
-//!   no allocation (vectors come in as [`bevy_math::Vec2`], proposals as
+//!   no allocation (vectors come in as [`prism_math::Vec2`], proposals as
 //!   `&[ShadingRate]`).
-//! * [`bevy_math::Vec2`] provides the vector length; no transcendental from
-//!   [`bevy_math::ops`] is required.
+//! * [`prism_math::Vec2`] provides the vector length; no transcendental from
+//!   [`prism_math::ops`] is required.
 //! * Defensive clamping is pervasive.  A non-finite speed or vector component
 //!   makes the classifier fall back to the finest rate [`ShadingRate::X1x1`] —
 //!   shading more is never a visible error — and all thresholds are sanitized
 //!   before use.
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 use super::ShadingRate;
 

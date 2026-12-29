@@ -30,7 +30,7 @@
 //!   division matching the GPU twin.  Every function is a deterministic pure
 //!   function with no RNG, I/O, GPU, or `unsafe`, and never returns `NaN`.
 
-use bevy_math::Vec2;
+use prism_math::Vec2;
 
 /// Default number of distinct jitter phases before the pattern repeats.
 ///

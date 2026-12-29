@@ -9,10 +9,12 @@
 //! coverage sidecar alongside the stable colour/motion ABI outputs.
 
 use crate::render_fabric::{
-    AccessKind, FrameLag, PassKey, QueueClass, ResourceInput, ResourceKey, ResourceScope,
-    ResourceUse, ServiceSet, WATER_FOAM_RESOURCE, WATER_SERVICE_IDS, WATER_SPRAY_RESOURCE,
-    WATER_SURFACE_RESOURCE,
+    AccessKind, BufferUsages, FrameLag, ObjectLayoutPolicy, ObjectResourceAccess, PassKey,
+    PayloadRole, QueueClass, RenderDomain, ResourceInput, ResourceKey, ResourceLayout,
+    ResourceScope, ResourceTemplate, ResourceUse, ServiceSet, PARTICLE_SPRAY_RESOURCE,
+    WATER_FOAM_RESOURCE, WATER_SERVICE_IDS, WATER_SURFACE_RESOURCE,
 };
+use prism_render_graph::frame_graph::ResourceLifetime;
 
 use super::WaterShadingPlan;
 
@@ -30,6 +32,162 @@ pub const WATER_COVERAGE_RESOURCE: ResourceKey = ResourceKey::engine(0x7106);
 pub const SCENE_COLOR_RESOURCE: ResourceKey = ResourceKey::engine(0x7104);
 /// Stable engine-owned depth attachment tested by the water raster pass.
 pub const WATER_DEPTH_RESOURCE: ResourceKey = ResourceKey::engine(0x7105);
+
+/// Object roles used by the resident water simulation bridge. They are part of
+/// the contract so two water bodies cannot alias one another through a shared
+/// `(ResourceKey, frame)` address.
+pub const WATER_SURFACE_RESOURCE_ROLE: PayloadRole = PayloadRole(0x510);
+pub const WATER_FOAM_RESOURCE_ROLE: PayloadRole = PayloadRole(0x511);
+pub const WATER_SPRAY_RESOURCE_ROLE: PayloadRole = PayloadRole(0x512);
+
+/// The legacy built-in pass identities consumed by the current water compute
+/// bridge. The spray service pass is explicitly adopted by the Surface domain
+/// for object expansion; its physical owner remains the real spray history.
+pub const WATER_ADAPTER_SIMULATION_PASS: PassKey = PassKey(0x5000);
+pub const WATER_ADAPTER_SPRAY_PASS: PassKey = PassKey(0x6020);
+pub const WATER_ADAPTER_OBJECT_ACCESSES: &[ObjectResourceAccess] = &[
+    ObjectResourceAccess {
+        pass: WATER_ADAPTER_SIMULATION_PASS,
+        ordinal: 0,
+        domain: Some(RenderDomain::Surface),
+        role: WATER_SURFACE_RESOURCE_ROLE,
+        layout: ObjectLayoutPolicy::Sized {
+            max_bytes: u64::MAX,
+        },
+    },
+    ObjectResourceAccess {
+        pass: WATER_ADAPTER_SIMULATION_PASS,
+        ordinal: 1,
+        domain: Some(RenderDomain::Surface),
+        role: WATER_FOAM_RESOURCE_ROLE,
+        layout: ObjectLayoutPolicy::Sized {
+            max_bytes: u64::MAX,
+        },
+    },
+    ObjectResourceAccess {
+        pass: WATER_ADAPTER_SIMULATION_PASS,
+        ordinal: 2,
+        domain: Some(RenderDomain::Surface),
+        role: WATER_SPRAY_RESOURCE_ROLE,
+        layout: ObjectLayoutPolicy::Sized {
+            max_bytes: u64::MAX,
+        },
+    },
+    ObjectResourceAccess {
+        pass: WATER_ADAPTER_SPRAY_PASS,
+        ordinal: 0,
+        domain: Some(RenderDomain::Surface),
+        role: WATER_SURFACE_RESOURCE_ROLE,
+        layout: ObjectLayoutPolicy::Sized {
+            max_bytes: u64::MAX,
+        },
+    },
+    ObjectResourceAccess {
+        pass: WATER_ADAPTER_SPRAY_PASS,
+        ordinal: 1,
+        domain: Some(RenderDomain::Surface),
+        role: WATER_SPRAY_RESOURCE_ROLE,
+        layout: ObjectLayoutPolicy::Sized {
+            max_bytes: u64::MAX,
+        },
+    },
+];
+
+/// The five resident response-composition planes and their semantic owners.
+///
+/// The scene-side compositor must bind the concrete Bevy buffer for every
+/// member of this set. `Auxiliary` still gets a real one-element buffer when
+/// there are no auxiliary jobs; zero work is represented by zero dispatch, not
+/// by a missing plane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponseCompositionPlane {
+    /// The left radiance arm and in-place composition destination.
+    Left,
+    /// The right radiance arm.
+    Right,
+    /// Per-pixel composition controls.
+    Controls,
+    /// Typed auxiliary merge records.
+    Auxiliary,
+    /// Per-pixel water coverage flags.
+    WaterCoverage,
+}
+
+impl ResponseCompositionPlane {
+    /// Every resident response-composition plane in stable order.
+    pub const ALL: [Self; 5] = [
+        Self::Left,
+        Self::Right,
+        Self::Controls,
+        Self::Auxiliary,
+        Self::WaterCoverage,
+    ];
+
+    /// Stable semantic resource key owned by this plane.
+    pub const fn key(self) -> ResourceKey {
+        match self {
+            Self::Left => RESPONSE_LEFT_RESOURCE,
+            Self::Right => RESPONSE_RIGHT_RESOURCE,
+            Self::Controls => RESPONSE_CONTROLS_RESOURCE,
+            Self::Auxiliary => RESPONSE_AUXILIARY_RESOURCE,
+            Self::WaterCoverage => WATER_COVERAGE_RESOURCE,
+        }
+    }
+
+    /// Stable graph/debug name shared by declarations and concrete buffers.
+    pub const fn graph_name(self) -> &'static str {
+        match self {
+            Self::Left => "response_left",
+            Self::Right => "response_right",
+            Self::Controls => "response_controls",
+            Self::Auxiliary => "response_auxiliary",
+            Self::WaterCoverage => "water_coverage",
+        }
+    }
+
+    /// Required byte alignment for a concrete imported buffer.
+    pub const fn alignment(self) -> u64 {
+        match self {
+            Self::WaterCoverage => 4,
+            Self::Left | Self::Right | Self::Controls | Self::Auxiliary => 16,
+        }
+    }
+
+    /// Builds the imported storage template for one concrete allocation.
+    ///
+    /// The caller supplies the exact allocation size from the real Bevy
+    /// resource owner. This keeps the semantic key stable while allowing view
+    /// resizing and auxiliary-job count changes without inventing a second
+    /// resource namespace.
+    pub const fn template(self, bytes: u64) -> ResourceTemplate {
+        ResourceTemplate {
+            key: self.key(),
+            lifetime: ResourceLifetime::Imported,
+            layout: ResourceLayout::Buffer {
+                bytes,
+                usage: BufferUsages::STORAGE,
+            },
+            alignment: self.alignment(),
+        }
+    }
+}
+
+/// Builds all five concrete imported templates for one response allocation.
+pub const fn response_composition_templates(
+    left_bytes: u64,
+    right_bytes: u64,
+    controls_bytes: u64,
+    auxiliary_bytes: u64,
+    coverage_bytes: u64,
+) -> [ResourceTemplate; 5] {
+    [
+        ResponseCompositionPlane::Left.template(left_bytes),
+        ResponseCompositionPlane::Right.template(right_bytes),
+        ResponseCompositionPlane::Controls.template(controls_bytes),
+        ResponseCompositionPlane::Auxiliary.template(auxiliary_bytes),
+        ResponseCompositionPlane::WaterCoverage.template(coverage_bytes),
+    ]
+}
 
 /// Stable pass identity for the water simulation/output writers.
 pub const WATER_SIMULATION_PASS: PassKey = PassKey(0x7100);
@@ -65,7 +223,7 @@ const SIMULATION_ACCESSES: &[ResourceUse] = &[
     },
     ResourceUse {
         input: ResourceInput::Automatic,
-        key: WATER_SPRAY_RESOURCE,
+        key: PARTICLE_SPRAY_RESOURCE,
         access: AccessKind::StorageRead,
         scope: ResourceScope::Whole,
         frame_lag: FrameLag::new(1),
@@ -89,7 +247,7 @@ const SURFACE_RASTER_ACCESSES: &[ResourceUse] = &[
     },
     ResourceUse {
         input: ResourceInput::Automatic,
-        key: WATER_SPRAY_RESOURCE,
+        key: PARTICLE_SPRAY_RESOURCE,
         access: AccessKind::StorageRead,
         scope: ResourceScope::Whole,
         frame_lag: FrameLag::new(1),
@@ -133,7 +291,7 @@ const MASK_BLEND_ACCESSES: &[ResourceUse] = &[
     },
     ResourceUse {
         input: ResourceInput::Automatic,
-        key: WATER_SPRAY_RESOURCE,
+        key: PARTICLE_SPRAY_RESOURCE,
         access: AccessKind::StorageRead,
         scope: ResourceScope::Whole,
         frame_lag: FrameLag::new(1),
@@ -458,7 +616,7 @@ mod tests {
         for key in [
             WATER_SURFACE_RESOURCE,
             WATER_FOAM_RESOURCE,
-            WATER_SPRAY_RESOURCE,
+            PARTICLE_SPRAY_RESOURCE,
         ] {
             assert!(accesses
                 .iter()
@@ -476,7 +634,7 @@ mod tests {
         }
         let spray = accesses
             .iter()
-            .find(|access| access.key == WATER_SPRAY_RESOURCE)
+            .find(|access| access.key == PARTICLE_SPRAY_RESOURCE)
             .expect("MaskBlend reads the previous spray state");
         assert_eq!(spray.frame_lag.map(FrameLag::frames), Some(1));
     }
@@ -543,7 +701,7 @@ mod tests {
         let access = WaterFabricPlan::default()
             .accesses(WATER_SIMULATION_PASS)
             .iter()
-            .find(|access| access.key == WATER_SPRAY_RESOURCE)
+            .find(|access| access.key == PARTICLE_SPRAY_RESOURCE)
             .expect("simulation reads the previous spray state");
         assert_eq!(access.frame_lag.map(FrameLag::frames), Some(1));
     }

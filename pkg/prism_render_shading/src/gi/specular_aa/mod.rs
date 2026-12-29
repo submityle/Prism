@@ -26,8 +26,8 @@
 //! their own helpers when averaged-normal or slope-moment data is available.
 //!
 //! # Conventions
-//! * `no_std`, allocation-free; math via [`bevy_math`], transcendentals via
-//!   [`bevy_math::ops`].  Perceptual `roughness ∈ [0, 1]` maps to the GGX width
+//! * `no_std`, allocation-free; math via [`prism_math`], transcendentals via
+//!   [`prism_math::ops`].  Perceptual `roughness ∈ [0, 1]` maps to the GGX width
 //!   `alpha = roughness²` through
 //!   [`roughness_to_alpha`](crate::gi::spec_gi::ggx_lobe::roughness_to_alpha),
 //!   which this subsystem reuses rather than re-implements.
@@ -58,7 +58,7 @@ pub use toksvig::{
     toksvig_roughness,
 };
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 /// Screen-space partial derivatives of the shading normal, `(∂n/∂x, ∂n/∂y)`.
 ///

@@ -553,6 +553,96 @@ fn texture_semantic(value: u32) -> Option<StreamingTextureSemantic> {
         value if value == MaterialTextureSemantic::IlluminationMask as u32 => {
             StreamingTextureSemantic::Mask
         }
+        value if value == MaterialTextureSemantic::TransmissionWeight as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::TransmissionColor as u32 => {
+            StreamingTextureSemantic::Color
+        }
+        value if value == MaterialTextureSemantic::TransmissionScatter as u32 => {
+            StreamingTextureSemantic::Color
+        }
+        value if value == MaterialTextureSemantic::TransmissionScatterAnisotropy as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::TransmissionDispersionScale as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::TransmissionDispersionAbbeNumber as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::FuzzWeight as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::FuzzRoughness as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::FuzzColor as u32 => {
+            StreamingTextureSemantic::Color
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceWeight as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceColor as u32 => {
+            StreamingTextureSemantic::Color
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceRadius as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceRadiusScale as u32 => {
+            StreamingTextureSemantic::Color
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceScatterAnisotropy as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::ThinFilmWeight as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::ThinFilmThickness as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::ThinFilmIor as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::Thickness as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::BaseWeight as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::BaseDiffuseRoughness as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::SpecularWeight as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::SpecularColor as u32 => {
+            StreamingTextureSemantic::Color
+        }
+        value if value == MaterialTextureSemantic::SpecularIor as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::Anisotropy as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::AnisotropyRotation as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::CoatIor as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::CoatColor as u32 => {
+            StreamingTextureSemantic::Color
+        }
+        value if value == MaterialTextureSemantic::CoatRoughnessAnisotropy as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::CoatDarkening as u32 => {
+            StreamingTextureSemantic::RoughnessMetalAo
+        }
+        value if value == MaterialTextureSemantic::EmissionLuminance as u32 => {
+            StreamingTextureSemantic::Hdr
+        }
         _ => return None,
     })
 }
@@ -589,6 +679,96 @@ fn material_texture_semantic(value: u32) -> Option<MaterialTextureSemantic> {
         }
         value if value == MaterialTextureSemantic::IlluminationMask as u32 => {
             MaterialTextureSemantic::IlluminationMask
+        }
+        value if value == MaterialTextureSemantic::TransmissionWeight as u32 => {
+            MaterialTextureSemantic::TransmissionWeight
+        }
+        value if value == MaterialTextureSemantic::TransmissionColor as u32 => {
+            MaterialTextureSemantic::TransmissionColor
+        }
+        value if value == MaterialTextureSemantic::TransmissionScatter as u32 => {
+            MaterialTextureSemantic::TransmissionScatter
+        }
+        value if value == MaterialTextureSemantic::TransmissionScatterAnisotropy as u32 => {
+            MaterialTextureSemantic::TransmissionScatterAnisotropy
+        }
+        value if value == MaterialTextureSemantic::TransmissionDispersionScale as u32 => {
+            MaterialTextureSemantic::TransmissionDispersionScale
+        }
+        value if value == MaterialTextureSemantic::TransmissionDispersionAbbeNumber as u32 => {
+            MaterialTextureSemantic::TransmissionDispersionAbbeNumber
+        }
+        value if value == MaterialTextureSemantic::FuzzWeight as u32 => {
+            MaterialTextureSemantic::FuzzWeight
+        }
+        value if value == MaterialTextureSemantic::FuzzRoughness as u32 => {
+            MaterialTextureSemantic::FuzzRoughness
+        }
+        value if value == MaterialTextureSemantic::FuzzColor as u32 => {
+            MaterialTextureSemantic::FuzzColor
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceWeight as u32 => {
+            MaterialTextureSemantic::SubsurfaceWeight
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceColor as u32 => {
+            MaterialTextureSemantic::SubsurfaceColor
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceRadius as u32 => {
+            MaterialTextureSemantic::SubsurfaceRadius
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceRadiusScale as u32 => {
+            MaterialTextureSemantic::SubsurfaceRadiusScale
+        }
+        value if value == MaterialTextureSemantic::SubsurfaceScatterAnisotropy as u32 => {
+            MaterialTextureSemantic::SubsurfaceScatterAnisotropy
+        }
+        value if value == MaterialTextureSemantic::ThinFilmWeight as u32 => {
+            MaterialTextureSemantic::ThinFilmWeight
+        }
+        value if value == MaterialTextureSemantic::ThinFilmThickness as u32 => {
+            MaterialTextureSemantic::ThinFilmThickness
+        }
+        value if value == MaterialTextureSemantic::ThinFilmIor as u32 => {
+            MaterialTextureSemantic::ThinFilmIor
+        }
+        value if value == MaterialTextureSemantic::Thickness as u32 => {
+            MaterialTextureSemantic::Thickness
+        }
+        value if value == MaterialTextureSemantic::BaseWeight as u32 => {
+            MaterialTextureSemantic::BaseWeight
+        }
+        value if value == MaterialTextureSemantic::BaseDiffuseRoughness as u32 => {
+            MaterialTextureSemantic::BaseDiffuseRoughness
+        }
+        value if value == MaterialTextureSemantic::SpecularWeight as u32 => {
+            MaterialTextureSemantic::SpecularWeight
+        }
+        value if value == MaterialTextureSemantic::SpecularColor as u32 => {
+            MaterialTextureSemantic::SpecularColor
+        }
+        value if value == MaterialTextureSemantic::SpecularIor as u32 => {
+            MaterialTextureSemantic::SpecularIor
+        }
+        value if value == MaterialTextureSemantic::Anisotropy as u32 => {
+            MaterialTextureSemantic::Anisotropy
+        }
+        value if value == MaterialTextureSemantic::AnisotropyRotation as u32 => {
+            MaterialTextureSemantic::AnisotropyRotation
+        }
+        value if value == MaterialTextureSemantic::CoatIor as u32 => {
+            MaterialTextureSemantic::CoatIor
+        }
+        value if value == MaterialTextureSemantic::CoatColor as u32 => {
+            MaterialTextureSemantic::CoatColor
+        }
+        value if value == MaterialTextureSemantic::CoatRoughnessAnisotropy as u32 => {
+            MaterialTextureSemantic::CoatRoughnessAnisotropy
+        }
+        value if value == MaterialTextureSemantic::CoatDarkening as u32 => {
+            MaterialTextureSemantic::CoatDarkening
+        }
+        value if value == MaterialTextureSemantic::EmissionLuminance as u32 => {
+            MaterialTextureSemantic::EmissionLuminance
         }
         _ => return None,
     })

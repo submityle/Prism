@@ -33,7 +33,7 @@ pub use caustic::CausticParams;
 pub use cornea::{CorneaInterface, CorneaSample};
 pub use iris::{IrisGeometry, IrisSample, IrisStyle};
 
-use bevy_math::{Vec2, Vec3};
+use prism_math::{Vec2, Vec3};
 
 /// Complete parameter set for [`shade_eye`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,7 +192,7 @@ mod tests {
         let params = EyeParams::default();
         for i in 0..=16 {
             let a = i as f32 / 16.0 * core::f32::consts::FRAC_PI_2;
-            let view = Vec3::new(bevy_math::ops::sin(a), 0.0, bevy_math::ops::cos(a)).normalize();
+            let view = Vec3::new(prism_math::ops::sin(a), 0.0, prism_math::ops::cos(a)).normalize();
             for p in [0.08f32, 0.14, 0.25, 0.4] {
                 let s = shade_eye(view, Vec3::Z, Vec2::splat(0.5), p, params);
                 assert!(s.cornea_reflectance.is_finite());

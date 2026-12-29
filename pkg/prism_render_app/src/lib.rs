@@ -87,6 +87,7 @@ mod mesh_draw;
 mod mesh_pipeline;
 mod mesh_pipelines;
 mod mesh_source;
+mod native_frame;
 mod native_geometry_gpu;
 mod native_scene_gpu;
 mod particle;
@@ -162,7 +163,7 @@ pub use lighting::{
     ExtractedLightingInputs, LightingDirectionalInput, LightingGiCandidateInput,
     LightingMaterialProof, LightingMaterialTraceError, LightingPlanState, LightingPunctualInput,
     LightingReceiverFootprints, LightingSceneInputs, LightingSurfaceInput, LightingTraceSceneInput,
-    LightingTriangleMaterial, LightingTriangleRadiance,
+    LightingTriangleMaterial, LightingTriangleRadiance, NativeStylizedParams,
 };
 pub use lighting_gpu::LightingGpuPrepareError;
 pub use lighting_scene::{LightingLightScene, LightingSceneExtractError, NativeLights};
@@ -203,16 +204,17 @@ pub use mesh_pipeline::{
 };
 pub use mesh_pipelines::{
     MeshPipelines, ResidentResponseModule, ResponseModuleCache, ResponseModuleCacheError,
-    ResponseModuleSpec, SpineMeshPipeline,
+    ResponseModuleSpec,
 };
+pub use native_frame::{NativeFrameExecution, NativeFramePhase};
 pub use native_geometry_gpu::{
     extract_geometry_projection, extract_native_geometry, prepare_native_geometry_gpu,
     ExtractedNativeGeometry, NativeGeometryExtractionError, NativeGeometryGpuRow,
     NativeGeometryGpuState, NativeGeometryGpuUploadError, NativeGeometryGpuUploadReport,
 };
 pub use native_scene_gpu::{
-    extract_native_scene, prepare_native_scene_gpu, ExtractedNativeScene, NativeSceneGpuRow,
-    NativeSceneGpuState, NativeSceneGpuUploadError, NativeSceneGpuUploadReport,
+    extract_native_scene, prepare_native_scene_gpu, ExtractedNativeMaterials, ExtractedNativeScene,
+    NativeSceneGpuRow, NativeSceneGpuState, NativeSceneGpuUploadError, NativeSceneGpuUploadReport,
 };
 pub use particle::gameplay_feedback;
 pub use particle::{
@@ -223,7 +225,8 @@ pub use particle::{
     EmberGraphSource, EmberGraphStageModule, EmberPrepareErrorKind, EmberPrepareOutcome,
     EmberPrepareStatus, EmberRenderAsset, EmberRenderAssets, ExtractedEmberExternalGpuResources,
     ExtractedEmberRenderAssets, ExtractedParticleViews, ParticleGpuSimulationInputs,
-    ParticleGpuState, ParticleGraphOutputLease, ParticleUploadStatus, ParticleViewBudget,
+    ParticleGpuState, ParticleGraphOutputLease, ParticleNativeGraphReceipt, ParticleUploadStatus,
+    ParticleViewBudget,
     ParticleViewError, PreparedParticleFabricFrame,
 };
 #[cfg(feature = "physics-resident")]
@@ -253,27 +256,33 @@ pub use presentation::{
     WindowFrameStatus, WindowId, WindowRenderError, WindowRenderQueues, WindowRenderRequests,
     WindowRenderTargets, WindowSurfaceOptions,
 };
-pub use queue::{
-    phase_for_bin_class, phase_for_render_class, DrawRequest, IndirectArgs, PhaseItem, RenderQueues,
-};
+#[cfg(feature = "camera-cutscene")]
+pub use prism_camera_ecs::{PublishedCameraRenderParams, PublishedCameraRenderParamsSet};
+pub use queue::{phase_for_render_class, DrawRequest, IndirectArgs, PhaseItem, RenderQueues};
 pub use record::RenderRecord;
 pub use render_asset::{
-    extract_assets, prepare_assets, prepare_extracted_assets,
-    prepare_extracted_assets_with_context, register_fixed_page_streaming, register_render_assets,
-    AssetSyncReport, AssetSyncStats, ExtractedAssets, FixedPageBytesUploader,
-    FixedPageDeferredRelease, FixedPageDeferredReplacement, FixedPageIoReport, FixedPagePool,
-    FixedPagePoolDescriptor, FixedPagePoolEvent, FixedPageReclaimEvent, FixedPageReleasePayload,
-    FixedPageRenderPayload, FixedPageRenderQueue, FixedPageResidencyBridge, FixedPageSlotKey,
-    FixedPageStreamingConfig, FixedPageStreamingGpu, FixedPageStreamingManager,
-    FixedPageStreamingSource, FixedPageStreamingStats, FixedPageUpload, GpuPrepareBudget,
-    PageAllocation, PagePoolError, PageReleaseTransaction, PageReplaceTransaction,
-    PageResidencyBridgeError, PageUploadTransaction, PrepareAssetError, PrepareCancellation,
-    PrepareContext, PrepareContextError, RenderAsset, RenderAssets,
+    extract_assets, prepare_assets, prepare_extracted_assets_with_context,
+    register_fixed_page_streaming, register_render_assets, AssetSyncReport, AssetSyncStats,
+    ExtractedAssets, FixedPageBytesUploader, FixedPageDeferredRelease,
+    FixedPageDeferredReplacement, FixedPageIoReport, FixedPagePool, FixedPagePoolDescriptor,
+    FixedPagePoolEvent, FixedPageReclaimEvent, FixedPageReleasePayload, FixedPageRenderPayload,
+    FixedPageRenderQueue, FixedPageResidencyBridge, FixedPageSlotKey, FixedPageStreamingConfig,
+    FixedPageStreamingGpu, FixedPageStreamingSource, FixedPageStreamingStats, FixedPageUpload,
+    GpuPrepareBudget, PageAllocation, PagePoolError, PageReleaseTransaction,
+    PageReplaceTransaction, PageResidencyBridgeError, PageUploadTransaction, PrepareAssetError,
+    PrepareCancellation, PrepareContext, PrepareContextError, RenderAsset, RenderAssets,
+    VirtualGeometryGpuBuffers, VirtualGeometryGpuPublicationStore, VirtualGeometryGpuStoreError,
 };
 #[cfg(feature = "fixed-page-feedback")]
 pub use render_asset::{
     register_fixed_page_feedback, FixedPageFeedback, FixedPageFeedbackConfig,
     FixedPageFeedbackError, FixedPageFeedbackGpu, FixedPageFeedbackSample, FixedPageQuery,
+};
+pub use render_asset::{
+    register_virtual_geometry_publication_bridge, ExtractedVirtualGeometryPublicationRequests,
+    VirtualGeometryPublicationDiagnostics, VirtualGeometryPublicationRequest,
+    VirtualGeometryPublicationRequests, VirtualGeometryResidencyAssetSnapshot,
+    VirtualGeometryResidencySnapshot,
 };
 #[cfg(feature = "resident-page-streaming")]
 pub use render_asset::{
@@ -297,7 +306,11 @@ pub use surface_views::{
     SurfaceViewRejection,
 };
 pub use sync_world::{tag_extracted_entities, MainEntity, MainEntityHashSet};
-pub use target::RenderTarget;
+pub use taa_history::{TaaHistoryCache, TaaHistoryError, TaaHistoryKey, TaaOutput};
+pub use target::{
+    RenderTarget, TextureTargetError, TextureTargetHandle, TextureTargetReceipt,
+    TextureTargetRegistration, TextureTargetRegistry,
+};
 pub use texture_cache::{GpuTexture, TextureCache, TextureKey};
 pub use transforms::{
     ExtractedTransforms, PublishedTransforms, RenderTransformBinding, RenderTransforms,
@@ -334,7 +347,7 @@ pub mod prelude {
         ExtractedLightingInputs, LightingDirectionalInput, LightingGiCandidateInput,
         LightingMaterialProof, LightingMaterialTraceError, LightingPlanState,
         LightingPunctualInput, LightingSceneInputs, LightingSurfaceInput, LightingTraceSceneInput,
-        LightingTriangleMaterial, LightingTriangleRadiance,
+        LightingTriangleMaterial, LightingTriangleRadiance, NativeStylizedParams,
     };
     pub use crate::material::{
         BindlessSlot, MaterialParameterBuffers, MaterialSyncReport, MaterialUploadStats,
@@ -346,7 +359,7 @@ pub mod prelude {
     };
     pub use crate::mesh_pipelines::{
         MeshPipelines, ResidentResponseModule, ResponseModuleCache, ResponseModuleCacheError,
-        ResponseModuleSpec, SpineMeshPipeline,
+        ResponseModuleSpec,
     };
     pub use crate::native_scene_gpu::{
         ExtractedNativeScene, NativeSceneGpuRow, NativeSceneGpuState, NativeSceneGpuUploadError,
@@ -380,23 +393,26 @@ pub mod prelude {
         WindowRenderTargets, WindowSurfaceOptions,
     };
     pub use crate::queue::{
-        phase_for_bin_class, phase_for_render_class, DrawRequest, IndirectArgs, PhaseItem,
-        RenderQueues,
+        phase_for_render_class, DrawRequest, IndirectArgs, PhaseItem, RenderQueues,
     };
     pub use crate::record::RenderRecord;
     pub use crate::render_asset::{
-        extract_assets, prepare_assets, prepare_extracted_assets,
-        prepare_extracted_assets_with_context, register_fixed_page_streaming,
-        register_render_assets, AssetSyncReport, AssetSyncStats, ExtractedAssets,
-        FixedPageBytesUploader, FixedPageDeferredRelease, FixedPageDeferredReplacement,
-        FixedPageIoReport, FixedPagePool, FixedPagePoolDescriptor, FixedPagePoolEvent,
-        FixedPageReclaimEvent, FixedPageReleasePayload, FixedPageRenderPayload,
-        FixedPageRenderQueue, FixedPageResidencyBridge, FixedPageSlotKey, FixedPageStreamingConfig,
-        FixedPageStreamingGpu, FixedPageStreamingManager, FixedPageStreamingSource,
-        FixedPageStreamingStats, FixedPageUpload, GpuPrepareBudget, PageAllocation, PagePoolError,
-        PageReleaseTransaction, PageReplaceTransaction, PageResidencyBridgeError,
-        PageUploadTransaction, PrepareAssetError, PrepareCancellation, PrepareContext,
-        PrepareContextError, RenderAsset, RenderAssets,
+        extract_assets, prepare_assets, prepare_extracted_assets_with_context,
+        register_fixed_page_streaming, register_render_assets,
+        register_virtual_geometry_publication_bridge, AssetSyncReport, AssetSyncStats,
+        ExtractedAssets, ExtractedVirtualGeometryPublicationRequests, FixedPageBytesUploader,
+        FixedPageDeferredRelease, FixedPageDeferredReplacement, FixedPageIoReport, FixedPagePool,
+        FixedPagePoolDescriptor, FixedPagePoolEvent, FixedPageReclaimEvent,
+        FixedPageReleasePayload, FixedPageRenderPayload, FixedPageRenderQueue,
+        FixedPageResidencyBridge, FixedPageSlotKey, FixedPageStreamingConfig,
+        FixedPageStreamingGpu, FixedPageStreamingSource, FixedPageStreamingStats, FixedPageUpload,
+        GpuPrepareBudget, PageAllocation, PagePoolError, PageReleaseTransaction,
+        PageReplaceTransaction, PageResidencyBridgeError, PageUploadTransaction, PrepareAssetError,
+        PrepareCancellation, PrepareContext, PrepareContextError, RenderAsset, RenderAssets,
+        VirtualGeometryGpuBuffers, VirtualGeometryGpuPublicationStore,
+        VirtualGeometryGpuStoreError, VirtualGeometryPublicationDiagnostics,
+        VirtualGeometryPublicationRequest, VirtualGeometryPublicationRequests,
+        VirtualGeometryResidencyAssetSnapshot, VirtualGeometryResidencySnapshot,
     };
     #[cfg(feature = "fixed-page-feedback")]
     pub use crate::render_asset::{
@@ -418,7 +434,10 @@ pub mod prelude {
         ExtractedSurfaceViews, SurfaceView, SurfaceViewExtractError, SurfaceViewRejection,
     };
     pub use crate::sync_world::{tag_extracted_entities, MainEntity, MainEntityHashSet};
-    pub use crate::target::RenderTarget;
+    pub use crate::target::{
+        RenderTarget, TextureTargetError, TextureTargetHandle, TextureTargetReceipt,
+        TextureTargetRegistration, TextureTargetRegistry,
+    };
     pub use crate::texture_cache::{GpuTexture, TextureCache, TextureKey};
     pub use crate::view_driver::{for_each_view, with_current_view};
     pub use crate::view_query::{CurrentView, ViewQuery, ViewQueryState};

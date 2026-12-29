@@ -14,7 +14,7 @@
 
 use alloc::vec::Vec;
 
-use bevy_math::Vec3;
+use prism_math::Vec3;
 
 pub mod mask;
 pub mod occlusion;
@@ -147,7 +147,7 @@ pub fn render_light_shaft(
     for y in 0..half_height {
         for x in 0..half_width {
             let i = y * half_width + x;
-            let uv = bevy_math::Vec2::new((x as f32 + 0.5) * inv_hw, (y as f32 + 0.5) * inv_hh);
+            let uv = prism_math::Vec2::new((x as f32 + 0.5) * inv_hw, (y as f32 + 0.5) * inv_hh);
             shaft[i] = radial_scatter(uv, light_uv, config.sample_count, config.scatter, |p| {
                 sample_mask_bilinear(&emission, half_width, half_height, p)
             });
@@ -198,7 +198,7 @@ pub fn render_light_shaft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_math::Vec2;
+    use prism_math::Vec2;
 
     /// Builds a synthetic half-resolution scene: a bright sky with the sun at
     /// the top centre and a horizontal opaque occluder bar across the middle.

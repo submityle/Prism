@@ -32,7 +32,7 @@
 //! a WESL builtin, keeping this reference byte-for-byte in step with the GPU
 //! twin.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 use crate::vecmath::{add, dot, mul, mul_scalar, normalize_or};
 use crate::{DirectLightSample, ShadingFrame, SurfaceSample};

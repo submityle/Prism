@@ -20,8 +20,8 @@
 //! layout drift between the two also fails the build.
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::IVec3;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_math::IVec3;
 use prism_render_shading::gi::world_restir::spatial_hash::{self, HashGridKey};
 
 fn load_source(
@@ -324,8 +324,8 @@ fn fill_shader_hash_matches_cpu_golden() {
 /// float is on the raw bit pattern. `ctx` is the `(frame, slot, candidate_count)`
 /// coordinate, surfaced for diagnostics.
 fn assert_vec3_bits(
-    golden: bevy_math::Vec3,
-    mirror: bevy_math::Vec3,
+    golden: prism_math::Vec3,
+    mirror: prism_math::Vec3,
     field: &str,
     ctx: (u32, u32, u32),
 ) {
@@ -357,7 +357,7 @@ fn assert_vec3_bits(
 /// `Reservoir` golden it ports (`WGSL` has no 64-bit ints, so a CPU mirror is
 /// the only no-GPU check available).
 pub(super) mod seed_mirror {
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
     use prism_render_shading::gi::screen_probe::restir::GiSample;
 
     /// Smallest positive normal `f32` (golden `f32::MIN_POSITIVE`, WESL `MIN_POSITIVE`).
@@ -578,7 +578,7 @@ pub(super) mod seed_mirror {
 /// proof for the seed port under the no-GPU sandbox.
 #[test]
 fn seed_shader_matches_cpu_golden() {
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
     use prism_render_shading::gi::screen_probe::restir::{GiSample, Reservoir};
     use prism_render_shading::gi::world_restir::world_reservoir::{finalize, stream_candidate};
     use seed_mirror::{build_sample, pick_light, rng01, seed_cell, Light};
@@ -750,7 +750,7 @@ fn seed_shader_matches_cpu_golden() {
 /// are the golden `spatial_hash` / `WorldHashGrid::find_or_alloc` values, so the
 /// claimed slot sequence is bit-identical to the device path.
 mod inject_mirror {
-    use bevy_math::Vec3;
+    use prism_math::Vec3;
     use prism_render_shading::gi::world_restir::spatial_hash::{self, HashGridKey, HashGridParams};
     use prism_render_shading::gi::world_restir::world_reservoir::PROBE_LIMIT;
 
@@ -818,8 +818,8 @@ mod inject_mirror {
 #[test]
 fn inject_shader_matches_cpu_golden() {
     use super::abi::GpuWorldRestirReservoir;
-    use bevy_math::Vec3;
     use inject_mirror::{claim, Outcome};
+    use prism_math::Vec3;
     use prism_render_shading::gi::screen_probe::restir::GiSample;
     use prism_render_shading::gi::world_restir::spatial_hash::HashGridParams;
     use prism_render_shading::gi::world_restir::world_reservoir::WorldHashGrid;

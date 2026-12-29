@@ -5,9 +5,9 @@
 //! Hammersley sequence, so the sequence, its Van der Corput base-two radical
 //! inverse, and the GGX half-vector draw live here as one reference the GPU
 //! shaders mirror bit-for-bit.  All transcendentals route through
-//! `bevy_math::ops` for cross-platform determinism.
+//! `prism_math::ops` for cross-platform determinism.
 
-use bevy_math::ops;
+use prism_math::ops;
 
 /// Low-discrepancy Van der Corput radical inverse in base 2.
 pub(super) fn radical_inverse_vdc(mut bits: u32) -> f32 {

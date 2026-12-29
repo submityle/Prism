@@ -35,7 +35,7 @@
 
 use crate::gi::sample::mapping::orthonormal_basis;
 use crate::gi::screen_probe::restir::{luminance, GiSample, Reservoir};
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 pub use crate::gi::screen_probe::restir::balance_heuristic;
 

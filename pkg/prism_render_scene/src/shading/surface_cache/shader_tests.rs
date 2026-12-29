@@ -19,8 +19,9 @@
 //! divergence between the on-device kernels and the `CPU` reference fails here.
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::{ops, Vec3};
+use bevy_math::ops;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_math::Vec3;
 use prism_render_shading::gi::surface_cache::{
     confidence_alpha, integrate_radiance, is_disoccluded, normal_consistency, spatial_filter,
     CoverageParams, Surfel, SurfelCacheEntry, TemporalParams,

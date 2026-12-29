@@ -168,16 +168,27 @@ where
     if texture_bindings.device_generation() != runtime.device_generation() {
         return None;
     }
-    let vt_owner = vt_owner?;
+    let vt_owner = match vt_owner {
+        Some(owner) => owner,
+        None => return None,
+    };
     let publication_generation = vt_owner.publication_generation();
     if publication_generation == 0 {
         return None;
     }
-    let binding = vt_owner.active_binding(runtime).ok()??;
+    let binding = match vt_owner.active_binding(runtime).ok().flatten() {
+        Some(binding) => binding,
+        None => return None,
+    };
     let lease = binding.frame_lease(publication_generation);
-    let bundle =
-        MaterialFrameSnapshotBundle::new_with_vt(material_snapshot, execution_snapshot, lease)
-            .ok()?;
+    let bundle = match MaterialFrameSnapshotBundle::new_with_vt(
+        material_snapshot,
+        execution_snapshot,
+        lease,
+    ) {
+        Ok(bundle) => bundle,
+        Err(_) => return None,
+    };
     let material_snapshot = bundle.material();
     let execution_snapshot = bundle.execution();
     let vt = bundle.vt()?;
@@ -419,9 +430,9 @@ pub(crate) fn pump_pipeline_compiles<I>(
 /// nothing is recorded and the frame is counted as skipped.
 pub(crate) fn execute_frame<I>(
     record: Res<RenderRecord>,
-    (queues, cameras, mut camera_targets, mut texture_targets): (
+    (queues, mut cameras, mut camera_targets, mut texture_targets): (
         Res<crate::RenderQueues>,
-        Res<crate::SurfaceViewQueues>,
+        ResMut<crate::SurfaceViewQueues>,
         ResMut<crate::surface_view_targets::SurfaceViewTargets<I::Device>>,
         ResMut<crate::target::TextureTargetRegistry<I::Device>>,
     ),
@@ -653,6 +664,7 @@ pub(crate) fn execute_frame<I>(
         // preserve the admission-failure phase so callers can retry without
         // mistaking this for a post-recording GPU failure.
         native_frame.admission_failed_with("surface view target reconciliation failed");
+        cameras.invalidate_after_execution_failure();
         return;
     }
     if let Err(error) = lighting_gpu.prepare(&plan.plan, &inputs, record.frame_index, runtime) {
@@ -660,6 +672,7 @@ pub(crate) fn execute_frame<I>(
         stats.frames_failed = stats.frames_failed.saturating_add(1);
         stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
         native_frame.failed_with("lighting resource preparation failed");
+        cameras.invalidate_after_execution_failure();
         return;
     }
     stats.lighting_upload_error = None;
@@ -670,6 +683,7 @@ pub(crate) fn execute_frame<I>(
         stats.frames_failed = stats.frames_failed.saturating_add(1);
         stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
         native_frame.failed_with("canonical material snapshot is unavailable");
+        cameras.invalidate_after_execution_failure();
         return;
     }
     if let Some((_, owner)) = material_binding.as_ref() {
@@ -679,6 +693,7 @@ pub(crate) fn execute_frame<I>(
         frame_texture_imports.retain_owner(owner);
     }
     let composite_material_bindings = material_binding.as_ref().map(|(bindings, _)| *bindings);
+    let lighting_pass_required = lighting_available && composite_material_bindings.is_some();
     let registered_response_wgsl = material_binding.as_ref().map(|(_, owner)| {
         std::sync::Arc::<str>::from(owner.execution().registered_response_wgsl())
     });
@@ -739,6 +754,7 @@ pub(crate) fn execute_frame<I>(
         stats.frames_failed += 1;
         stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
         native_frame.failed_with("GPU trace preparation failed");
+        cameras.invalidate_after_execution_failure();
         return;
     }
     // Every registered texture output gets its own graph and receipt. It is
@@ -767,6 +783,7 @@ pub(crate) fn execute_frame<I>(
             native_frame.failed_with("registered target upscaler admission failed");
             continue;
         };
+        let lighting_pass_error = std::cell::Cell::new(false);
         let view_inputs: Vec<_> = selected
             .iter()
             .filter_map(|camera| {
@@ -792,21 +809,44 @@ pub(crate) fn execute_frame<I>(
                     lighting: composite_material_bindings
                         .as_ref()
                         .copied()
-                        .and_then(|bindings| {
-                            lighting_gpu.target_pass(
-                                &plan.plan,
-                                target,
-                                runtime,
-                                camera.surface.view_position,
-                                bindings,
-                                registered_response_wgsl.as_deref(),
-                            )
+                        .and_then(|bindings| match lighting_gpu.target_pass(
+                            &plan.plan,
+                            target,
+                            runtime,
+                            camera.surface.view_position,
+                            bindings,
+                            registered_response_wgsl.as_deref(),
+                        ) {
+                            Some(pass) => Some(pass),
+                            None if lighting_pass_required => {
+                                lighting_pass_error.set(true);
+                                None
+                            }
+                            None => None,
                         }),
                     upscale_pipeline,
                     upscale_bindings,
                 })
             })
             .collect();
+        if lighting_pass_error.get() {
+            texture_targets.publish_receipt(crate::target::TextureTargetReceipt {
+                handle,
+                frame_index: record.frame_index,
+                submission: None,
+                pass_count: 0,
+                submitted: false,
+                texture: output_target.texture(),
+                view: output_target.view(),
+                extent: output_target.viewport().extent(),
+                format: output_target.format(),
+            });
+            stats.surface_view_error =
+                Some(crate::stats::SurfaceViewExecutionError::GraphAdmission);
+            stats.frames_failed = stats.frames_failed.saturating_add(1);
+            native_frame.failed_with("registered target lighting pass admission failed");
+            continue;
+        }
         if view_inputs.is_empty() {
             continue;
         }
@@ -827,6 +867,24 @@ pub(crate) fn execute_frame<I>(
                     registered_response_wgsl.as_deref(),
                 )
             });
+        if lighting_pass_required && lighting_pass.is_none() {
+            texture_targets.publish_receipt(crate::target::TextureTargetReceipt {
+                handle,
+                frame_index: record.frame_index,
+                submission: None,
+                pass_count: 0,
+                submitted: false,
+                texture: output_target.texture(),
+                view: output_target.view(),
+                extent: output_target.viewport().extent(),
+                format: output_target.format(),
+            });
+            stats.surface_view_error =
+                Some(crate::stats::SurfaceViewExecutionError::GraphAdmission);
+            stats.frames_failed = stats.frames_failed.saturating_add(1);
+            native_frame.failed_with("registered target lighting pass admission failed");
+            continue;
+        }
         let mut prepared = match frame::prepare_surface_view_graph_with_fabric(
             &output_target,
             &queues,
@@ -1031,6 +1089,9 @@ pub(crate) fn execute_frame<I>(
             }
         }
         native_frame.observe_completion(runtime.completed_value());
+        if native_frame.phase() == crate::NativeFramePhase::Failed {
+            cameras.invalidate_after_execution_failure();
+        }
         return;
     }
     let viewport = record.viewport;
@@ -1050,6 +1111,7 @@ pub(crate) fn execute_frame<I>(
             stats.frames_failed += 1;
             stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
             native_frame.failed_with("offscreen resize completion was unconfirmed");
+            cameras.invalidate_after_execution_failure();
             return;
         }
         offscreen.output.invalidate();
@@ -1084,6 +1146,7 @@ pub(crate) fn execute_frame<I>(
         stats.frames_failed += 1;
         stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
         native_frame.failed_with("offscreen display transform preparation failed");
+        cameras.invalidate_after_execution_failure();
         return;
     }
     let mut manual_views = cameras.iter().filter(|camera| {
@@ -1096,6 +1159,7 @@ pub(crate) fn execute_frame<I>(
         (Some(camera), None) => camera.surface.view_position,
         _ => [f32::NAN; 3],
     };
+    drop(manual_views);
     let lighting_pass = composite_material_bindings
         .as_ref()
         .copied()
@@ -1109,6 +1173,14 @@ pub(crate) fn execute_frame<I>(
                 registered_response_wgsl.as_deref(),
             )
         });
+    if lighting_pass_required && lighting_pass.is_none() {
+        stats.surface_view_error = Some(crate::stats::SurfaceViewExecutionError::GraphAdmission);
+        stats.frames_failed = stats.frames_failed.saturating_add(1);
+        stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
+        native_frame.failed_with("offscreen lighting pass admission failed");
+        cameras.invalidate_after_execution_failure();
+        return;
+    }
     let upscaler = cameras
         .iter()
         .any(|camera| {
@@ -1119,6 +1191,7 @@ pub(crate) fn execute_frame<I>(
         })
         .then(|| camera_targets.ensure_upscaler(runtime))
         .flatten();
+    let lighting_pass_error = std::cell::Cell::new(false);
     let view_inputs: Vec<_> = cameras
         .iter()
         .filter_map(|camera| {
@@ -1150,21 +1223,34 @@ pub(crate) fn execute_frame<I>(
                 lighting: composite_material_bindings
                     .as_ref()
                     .copied()
-                    .and_then(|bindings| {
-                        lighting_gpu.target_pass(
-                            &plan.plan,
-                            target,
-                            runtime,
-                            camera.surface.view_position,
-                            bindings,
-                            registered_response_wgsl.as_deref(),
-                        )
+                    .and_then(|bindings| match lighting_gpu.target_pass(
+                        &plan.plan,
+                        target,
+                        runtime,
+                        camera.surface.view_position,
+                        bindings,
+                        registered_response_wgsl.as_deref(),
+                    ) {
+                        Some(pass) => Some(pass),
+                        None if lighting_pass_required => {
+                            lighting_pass_error.set(true);
+                            None
+                        }
+                        None => None,
                     }),
                 upscale_pipeline,
                 upscale_bindings,
             })
         })
         .collect();
+    if lighting_pass_error.get() {
+        stats.surface_view_error = Some(crate::stats::SurfaceViewExecutionError::GraphAdmission);
+        stats.frames_failed = stats.frames_failed.saturating_add(1);
+        stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
+        native_frame.failed_with("surface view lighting pass admission failed");
+        cameras.invalidate_after_execution_failure();
+        return;
+    }
     let prepared = match frame::prepare_surface_view_graph_with_fabric(
         &offscreen.target,
         &queues,
@@ -1187,6 +1273,7 @@ pub(crate) fn execute_frame<I>(
             stats.frames_failed += 1;
             stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
             native_frame.failed_with("offscreen graph admission failed");
+            cameras.invalidate_after_execution_failure();
             return;
         }
     };
@@ -1224,6 +1311,7 @@ pub(crate) fn execute_frame<I>(
             stats.frames_failed += 1;
             stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
             native_frame.failed_with("offscreen graph finalization failed");
+            cameras.invalidate_after_execution_failure();
             return;
         }
     };
@@ -1299,6 +1387,9 @@ pub(crate) fn execute_frame<I>(
             stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
             // The graph helper stores the concrete runtime error on the receipt.
         }
+    }
+    if native_frame.phase() == crate::NativeFramePhase::Failed {
+        cameras.invalidate_after_execution_failure();
     }
     native_frame.observe_completion(runtime.completed_value());
 }

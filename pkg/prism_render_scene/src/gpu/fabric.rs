@@ -7,7 +7,7 @@ use bevy_ecs::prelude::*;
 use bevy_render::renderer::RenderDevice;
 use prism_render_architecture::{
     backend::capability::{Capability, CapabilitySet},
-    render_fabric::{builtin_catalog, builtin_roots, DeviceFabric, RenderQualityTier},
+    render_fabric::DeviceFabric,
 };
 
 #[derive(Resource)]
@@ -49,9 +49,7 @@ pub(crate) fn init_scene_fabric(world: &mut World) {
     }
 
     // The build profile is static, never derived from extracted/visible bodies.
-    let catalog = builtin_catalog().expect("scene feature declarations");
-    let roots = builtin_roots(&catalog).expect("scene build-profile roots");
-    let fabric = DeviceFabric::new(catalog, roots, caps, RenderQualityTier::High)
-        .expect("device cannot satisfy scene build-profile features");
-    world.insert_resource(SceneFabric(fabric));
+    // Composition extends the same catalog before this single device-lifetime
+    // freeze; it does not install a second per-consumer selection.
+    world.insert_resource(crate::shading::composition::scene_fabric(caps));
 }

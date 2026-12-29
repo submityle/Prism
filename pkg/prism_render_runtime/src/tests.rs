@@ -603,6 +603,53 @@ fn tracked_submission_exposes_monotonic_completion_values() {
 }
 
 #[test]
+fn null_submission_reports_plan_and_cpu_telemetry_but_no_gpu_measurements() {
+    let rt = RenderRuntime::headless(NullInstance::new(), rhi::Extent3d::new_2d(SIZE, SIZE))
+        .expect("the null device always comes up");
+    let texture = rt.device().create_texture(&rhi::TextureDescriptor::new_2d(
+        rhi::Extent3d::new_2d(SIZE, SIZE),
+        rhi::TextureFormat::Rgba8Unorm,
+        TextureUsages::RENDER_ATTACHMENT,
+    ));
+    let view = rt
+        .device()
+        .create_texture_view(texture, &rhi::TextureViewDescriptor::default());
+
+    let mut graph = rt.new_graph();
+    let target = graph.import_texture(
+        "telemetry-target",
+        TextureDesc::color(rhi::TextureFormat::Rgba8Unorm),
+        ImportedTexture {
+            texture,
+            default_view: view,
+            entry_state: TextureState::initial(),
+            exit_state: TextureState::initial(),
+            mip_levels: 1,
+            array_layers: 1,
+        },
+    );
+    graph.add_raster_pass("telemetry-clear", PassFlags::SIDE_EFFECT, |b| {
+        let _ = b.color_attachment(target);
+        |_ctx| {}
+    });
+
+    rt.execute_tracked(graph).expect("null graph executes");
+    let telemetry = rt.telemetry();
+    assert_eq!(telemetry.submitted_graphs, 1);
+    assert_eq!(telemetry.gpu_passes_submitted, None);
+    assert_eq!(telemetry.logical_queue_waits, 0);
+    assert_eq!(telemetry.peak_graph_resource_bytes, 0);
+    assert!(telemetry.latest_record_cpu_ms.is_some());
+    assert!(telemetry.latest_submit_cpu_ms.is_some());
+    assert!(telemetry.latest_pass_throughput_per_sec.is_some());
+    assert_eq!(telemetry.latest_gpu_time_ms, None);
+    assert_eq!(telemetry.gpu_resident_bytes, None);
+
+    rt.device().destroy_texture_view(view);
+    rt.device().destroy_texture(texture);
+}
+
+#[test]
 fn discarding_a_frame_reclaims_its_image_ids() {
     let mut rt = RenderRuntime::headless(NullInstance::new(), rhi::Extent3d::new_2d(SIZE, SIZE))
         .expect("the null device always comes up");

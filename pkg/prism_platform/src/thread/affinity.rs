@@ -88,6 +88,7 @@ pub fn affinity_supported() -> bool {
 )]
 mod imp {
     use super::AffinityError;
+    use core::mem::size_of;
 
     /// Number of 64-bit words in the kernel CPU-set mask (1024 CPUs).
     const WORDS: usize = 16;
@@ -162,7 +163,15 @@ mod imp {
     unsafe extern "system" {
         fn GetCurrentThread() -> Handle;
         fn SetThreadAffinityMask(thread: Handle, mask: DwordPtr) -> DwordPtr;
+        fn GetThreadGroupAffinity(thread: Handle, affinity: *mut GroupAffinity) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    #[repr(C)]
+    struct GroupAffinity {
+        mask: DwordPtr,
+        reserved: [u16; 3],
+        group: u16,
     }
 
     pub(super) const SUPPORTED: bool = true;
@@ -171,7 +180,7 @@ mod imp {
         if cores.is_empty() {
             return Err(AffinityError::InvalidCore);
         }
-        let bits = core::mem::size_of::<DwordPtr>() * 8;
+        let bits = size_of::<DwordPtr>() * 8;
         let mut mask: DwordPtr = 0;
         for &core in cores {
             if core >= bits {
@@ -196,7 +205,22 @@ mod imp {
     }
 
     pub(super) fn get_mask() -> Result<Vec<usize>, AffinityError> {
-        Err(AffinityError::Unsupported)
+        let mut affinity = GroupAffinity {
+            mask: 0,
+            reserved: [0; 3],
+            group: 0,
+        };
+        // SAFETY: the pseudo-handle is valid for the calling thread and the
+        // output points to a fully initialized, correctly sized structure.
+        let ok = unsafe {
+            GetThreadGroupAffinity(GetCurrentThread(), core::ptr::from_mut(&mut affinity))
+        };
+        if ok == 0 {
+            return Err(AffinityError::SystemError(unsafe { GetLastError() } as i32));
+        }
+        Ok((0..size_of::<DwordPtr>() * 8)
+            .filter(|bit| affinity.mask & (1usize << bit) != 0)
+            .collect())
     }
 }
 

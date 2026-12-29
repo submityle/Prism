@@ -16,11 +16,15 @@
 //! the on-device kernel and the reference fails here.
 
 use bevy_asset::{uuid::Uuid, AssetId};
-use bevy_math::{ops, Vec3};
+use bevy_math::ops;
 use bevy_shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ValidateShader};
+use prism_math::Vec3;
 use prism_render_shading::gi::area_light::ltc_lut::{fit_ltc_default, LtcCoeffs};
 use prism_render_shading::gi::area_light::polygon::{
     integrate_edge, polygon_form_factor, quad_ltc_evaluate, rectangle_points,
+};
+use prism_render_shading::{
+    principled_area_contribution, AreaLight, AreaLightShape, ShadingFrame, SurfaceSample,
 };
 
 fn load_source(
@@ -54,6 +58,118 @@ fn area_light_ltc_wesl_compiles_standalone() {
     cache
         .get(0, id, &[])
         .unwrap_or_else(|error| panic!("area_light_ltc.wesl failed to compile: {error}"));
+}
+
+fn fixed_shape_shader_polygon(light: &AreaLight) -> Vec<Vec3> {
+    let center = Vec3::from_array(light.center);
+    let axis_u = Vec3::from_array(light.axis_u).normalize_or_zero();
+    let axis_v = Vec3::from_array(light.axis_v).normalize_or_zero();
+    let q = 0.70710678118;
+    match light.shape {
+        AreaLightShape::Rect => rectangle_points(
+            center,
+            Vec3::from_array(light.axis_u),
+            Vec3::from_array(light.axis_v),
+            light.half_width,
+            light.half_height,
+        )
+        .to_vec(),
+        AreaLightShape::Disk => vec![
+            center + axis_u * light.radius,
+            center + (axis_u + axis_v) * (q * light.radius),
+            center + axis_v * light.radius,
+            center + (-axis_u + axis_v) * (q * light.radius),
+            center - axis_u * light.radius,
+            center + (-axis_u - axis_v) * (q * light.radius),
+            center - axis_v * light.radius,
+            center + (axis_u - axis_v) * (q * light.radius),
+        ],
+        AreaLightShape::Capsule => {
+            let half_length = light.half_width.max(0.0);
+            let radius = light.radius;
+            vec![
+                center - axis_u * half_length - axis_v * radius,
+                center + axis_u * half_length - axis_v * radius,
+                center + axis_u * (half_length + q * radius) - axis_v * (q * radius),
+                center + axis_u * (half_length + radius),
+                center + axis_u * (half_length + q * radius) + axis_v * (q * radius),
+                center + axis_u * half_length + axis_v * radius,
+                center - axis_u * half_length + axis_v * radius,
+                center - axis_u * (half_length + q * radius) + axis_v * (q * radius),
+                center - axis_u * (half_length + radius),
+                center - axis_u * (half_length + q * radius) - axis_v * (q * radius),
+            ]
+        }
+    }
+}
+
+#[test]
+fn shading_resolve_fixed_shape_samples_match_cpu_polygon_oracle() {
+    let frame = ShadingFrame {
+        normal: [0.0, 0.0, 1.0],
+        view: [0.0, 0.0, 1.0],
+        tangent: [1.0, 0.0, 0.0],
+        bitangent: [0.0, 1.0, 0.0],
+    };
+    let surface = SurfaceSample {
+        base_color: [1.0; 3],
+        metallic: 0.0,
+        ..SurfaceSample::default()
+    };
+    let lights = [
+        AreaLight {
+            center: [0.0, 0.0, 2.0],
+            axis_u: [1.0, 0.0, 0.0],
+            axis_v: [0.0, 1.0, 0.0],
+            half_width: 0.75,
+            half_height: 0.5,
+            radius: 0.0,
+            shape: AreaLightShape::Rect,
+            color: [1.0; 3],
+            intensity: 1.0,
+            range: 0.0,
+            two_sided: true,
+        },
+        AreaLight {
+            center: [0.0, 0.0, 2.0],
+            axis_u: [1.0, 0.0, 0.0],
+            axis_v: [0.0, 1.0, 0.0],
+            half_width: 0.0,
+            half_height: 0.0,
+            radius: 0.6,
+            shape: AreaLightShape::Disk,
+            color: [1.0; 3],
+            intensity: 1.0,
+            range: 0.0,
+            two_sided: true,
+        },
+        AreaLight {
+            center: [0.0, 0.0, 2.0],
+            axis_u: [1.0, 0.0, 0.0],
+            axis_v: [0.0, 1.0, 0.0],
+            half_width: 0.75,
+            half_height: 0.0,
+            radius: 0.2,
+            shape: AreaLightShape::Capsule,
+            color: [1.0; 3],
+            intensity: 1.0,
+            range: 0.0,
+            two_sided: true,
+        },
+    ];
+
+    for light in &lights {
+        let expected = polygon_form_factor(&fixed_shape_shader_polygon(light));
+        let actual = principled_area_contribution(&surface, frame, [0.0, 0.0, 0.0], light, None);
+        for (index, channel) in actual.iter().copied().enumerate() {
+            assert!(
+                (channel - expected).abs() <= 2.0e-6,
+                "shape {:?} channel {index}: CPU {:?} != shader fixed-polygon form factor {expected}",
+                light.shape,
+                actual
+            );
+        }
+    }
 }
 
 // --- CPU mirror of the inlined WESL maths (transcribed op-for-op) -----------

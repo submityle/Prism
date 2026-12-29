@@ -22,13 +22,13 @@
 //!
 //! # Conventions
 //! * Deterministic pure functions, no RNG / IO / GPU / unsafe / global state.
-//! * Transcendental math via [`bevy_math::ops`]; vectors via [`bevy_math`].
+//! * Transcendental math via [`prism_math::ops`]; vectors via [`prism_math`].
 //! * Radiance, albedo and occlusion inputs are floored to their valid ranges
 //!   (`[0, inf)` light, `[0, 1]` occlusion) and the output is clamped to a
 //!   finite non-negative ceiling. No path can emit `NaN` or `inf`.
 //! * `f32` storage mirrors the layout the WESL/GPU twin consumes.
 
-use bevy_math::{ops, Vec3};
+use prism_math::{ops, Vec3};
 
 /// Rec. 709 luminance weights (linear sRGB primaries).
 pub const LUMINANCE_WEIGHTS: [f32; 3] = [0.2126, 0.7152, 0.0722];

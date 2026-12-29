@@ -21,7 +21,7 @@
 //!   a front-to-back one-bounce irradiance gather ([`cone_gather_gi`]).
 //! * The merged field is the per-sample minimum of transformed object SDFs
 //!   (union); tracing uses sphere marching with a cone-tapered occupancy
-//!   estimate. All transcendental math routes through [`bevy_math::ops`].
+//!   estimate. All transcendental math routes through [`prism_math::ops`].
 //! * All helpers are deterministic CPU golden pure functions (no RNG/IO/GPU/unsafe)
 //!   with defensive clamps so no path yields `NaN`.
 

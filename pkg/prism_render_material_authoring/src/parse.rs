@@ -109,11 +109,7 @@ fn parse_nodedef(
         category,
         inputs,
         outputs,
-        attributes: attrs(
-            xml,
-            element,
-            &[],
-        )?,
+        attributes: attrs(xml, element, &[])?,
     })
 }
 
