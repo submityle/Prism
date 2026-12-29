@@ -5,7 +5,7 @@
 > **着色一等公民**：粒子渲染复用共享材质系统的 closure/shading-model，PBR / NPR / 自定义 / 混合四者皆为一等公民，可达顶级次世代 AAA 质量。
 > 本文档同时保留目标设计并记录代码落地状态。Ember 运行时和完整渲染依赖闭包都必须只使用 Prism 自有 ECS/App/RHI，禁止直接或传递依赖任何 `bevy_*` crate；仓库遗留 Bevy 场景/材质实现不得进入该闭包。采用经典数值仿真路线，不含 AI/ML 内容。
 
-- 版本: v0.3（实现跟踪；设计目标与已验证能力分开记录）
+- 版本: v0.5（当前源码、定向验收证据与完整生产验收分别记录）
 - 范围: 一步到位（含 Simulation Stages / 网格流体 / 光追碰撞受光 / 四等公民着色）
 - 适用引擎: Prism 自有 ECS/App 与 Prism RHI/RenderGraph；不引入任何 `bevy_*` 依赖
 - 关键依赖边界: `prism_ecs` / `prism_app`、`prism_render_driver`、`prism_render_graph`、Prism 材质/场景/着色 crate；GPU 后端通过 Prism RHI 提供
@@ -49,10 +49,11 @@
 32. 性能预算与效果验收
 33. 质量与可信度基础设施
 34. Crate 拆分与落地形态
-35. 路线图
+35. 路线图与验收状态
 36. 关键扩展点清单
-37. 开放问题
+37. 已确定的设计决策
 38. 术语表
+39. 验收基础设施与证据边界
 
 ---
 
@@ -364,6 +365,8 @@ trait DataInterface {
 
 ## 15. 渲染器矩阵
 
+本节列出目标能力；当前 surface renderer、作者接口和软深度的实际边界见 §34.1，不能把下表的共享着色、场景消费者或 motion vector 视为已交付。
+
 一个 emitter 可挂多个渲染器，均走 indirect draw，接入 `render_phase`（Transparent3d / AlphaMask3d / Opaque3d）。**每个渲染器都可搭配任意 ShadingModel（PBR/NPR/自定义/混合，§16）**。
 
 | 渲染器 | 说明 | 支持的着色 |
@@ -377,7 +380,8 @@ trait DataInterface {
 | Volume | 网格流体密度场光线步进（对接 §10 与 §20） | 体积 PBR / 风格化体积 |
 
 **Ribbon GPU 生成**：
-1. 构建 pass：按 (RibbonId, age) 分段，写每条链 head/count 与前后邻居索引。
+
+1. 构建 pass：按 emitter/RibbonId 分组，以不可变 u64 birth sequence 排序，不能用 age、池槽号或 scatter 顺序代替出生身份；独立 head/count 与邻居缓冲属于目标扩展。
 2. 几何 pass：每段生成四边形条带，宽度=SizeOverLife，法线朝相机或速度，UV 沿弧长参数化，切线供各向异性着色。
 3. 断裂检测（相邻年龄差超阈值断开）、tessellation LOD。
 
@@ -387,6 +391,8 @@ trait DataInterface {
 ---
 
 ## 16. 粒子着色与材质集成：PBR/NPR/自定义/混合四等公民
+
+本节描述共享材质集成目标。当前已有 `shading_closure_codegen.rs` 生成 closure 调用和按需 binding，不只是描述合同；但固定 surface renderer 仍使用窄材质，尚未完成这些 closure 与共享场景光照的生产接线，详见 §34.1、§35。
 
 **核心立场**：粒子渲染阶段调用共享材质系统的 shading closure，与主渲染完全一致。ShadingModel 是 emitter（或单粒子）级选项，四者皆为一等公民：
 
@@ -622,104 +628,98 @@ prism_particle_tools  (可选) 图编辑器 / 预览(含着色预览) / 性能 H
 ```
 依赖方向：`tools → particle → {particle_graph, particle_render} → prism_app/prism_ecs/prism_render_*`。运行时不得依赖 Bevy crates；新代码落在 `pkg/` 下对应 Prism crate。
 
-### 31.1 实现状态（2026-10-21）
+### 34.1 当前源码实现状态（2026-10-28）
 
-| 能力 | 代码位置 | 状态与验证边界 |
+本节是当前共享工作树的源码清单，不是编译、物理 GPU、图像或性能验收结论。上面的 crate 拆分是目标形态；实际实现目前分布在 `prism_render_architecture`、`prism_particle_app`、`prism_particle_render`、`prism_render_gpudriven` 和 `prism_render_app`。§1–33 的目标设计不能据此整体标记完成；验收入口和证据边界统一见 §39。
+
+| 能力 | 当前代码位置 | 源码可确认的实现与边界 |
 |---|---|---|
-| CPU emitter runtime | `pkg/prism_render_architecture/src/particle/runtime.rs`、`pkg/prism_particle_app/src/lib.rs` | 已实现固定容量池、rate/burst、确定性采样、积分/力场、寿命回收及溢出计数；仿真与活粒子枚举现按活跃槽位迭代，不再按容量全扫描。`prism_particle_app` 已接入 `FixedUpdate` 推进、`Last` 主世界 snapshot，以及可复用连续内存的 typed secondary-world projection；当前隔离 target 下该 crate 的 3 项测试通过。|
-| `.ember` 二进制资产 | `pkg/prism_render_architecture/src/particle/authoring.rs` | 已实现版本化 little-endian codec v2、显式 `ParameterTarget { resource, field }`、输入校验、迁移模型与 round-trip/损坏输入测试；RON API 已移除 |
-| `.ember` asset registry | `pkg/prism_render_architecture/src/particle/asset_registry.rs`、`pkg/prism_render_app/src/particle.rs` | 已实现确定性句柄表、显式/自动分配、二进制加载、删除、revision 递增，以及带 revision 校验的编译失败保留旧资产和成功原子替换；RenderApp 通过独立的 `GraphAssetRef → CompiledGraph` registry 解析资产引用并提取 revision。作者图有界后台编译与不可变共享提取已有实现，详见 §39.4；这不代表完整变体特化、GPU 侧路由/材质与完整 GPU 生命周期均已验收。|
-| GPU 仿真与间接绘制切片 | `pkg/prism_render_gpudriven/src/particle.rs` 与 `shaders/particle*.wgsl` | Prism RHI/RenderGraph 上的 pool update、spawn、活跃索引、indirect args 与 quad 绘制；构造前校验设备缓冲/纹理/dispatch 限制，上传校验数值与记录；仅代表最小竖切片，不代表全功能 Ember |
-| GPU simulation → renderer bridge | `pkg/prism_render_gpudriven/src/particle/simulation_bridge.rs`、`shaders/particle_simulation_bridge.wgsl` | 已独立消费 `GpuSimulationGraphOutputs` 的 particle pool、active-index、compact-event、control handles；GPU 内完成 event flags 清理/标记、active-index gather，并写入 renderer 的 32-byte `ParticleRenderInput` ABI，同时返回按 emitter 的 packed range route。bridge 校验 stride、capacity、设备 binding/dispatch 限制、emitter range 唯一性/连续性及 lifetime；不做 readback、不把整池回灌 CPU inputs。Null RHI graph 与物理 GPU 测试入口已覆盖；当前机器物理 bridge 门禁因无可用 adapter 未形成通过证据。RenderApp 仍 CPU-authoritative，尚未完成正式 ECS/App 生命周期消费 |
-| 粒子竖切片管线缓存 | `pkg/prism_render_gpudriven/src/particle.rs` | 新增 per-device caller-owned `ParticlePipelineCache`，对固定 shader/layout、compute entry points 和 quad render pipeline 做内容缓存与引用计数释放；`ParticleStage::new_with_pipeline_cache` / `destroy_with_pipeline_cache` 已接线。缓存目前只覆盖竖切片，尚未接入 `prism_render_app::PipelineCache` 的异步编译、持久化 PSO 或完整 Ember pipeline specialization |
-| Graph → WGSL 编译器与 typed uniform ABI 基础 | `pkg/prism_render_architecture/src/particle/compiler.rs`、`modules.rs` | 校验 GraphIr、稳定拓扑序、模块属性需求与资源 ABI，生成活跃 SoA 布局和 WGSL storage bindings（含 previous/current ping-pong ABI）、运行时计数缓冲控制的 stage dispatch 与迭代计划、曲线 LUT 采样函数、DataInterface 函数合并、模块读/写/读旧帧契约、逻辑属性名到物理绑定名的 lowering，以及按帧奇偶选择 ping-pong 物理副本；模块资源按 group 稳定分配空闲 binding。typed uniform schema 支持确定性 WGSL/host 布局、默认字节和参数值编码；`.ember` 参数按显式资源/字段目标映射，支持 scalar/vec3/color/i32 与用 u32 0/1 编码的 bool，并拒绝缺失/多余/错类型字段。编译器仍不负责 GPU 资源创建、完整 pipeline specialization、ECS/App 生命周期或端到端 Ember 路径，不能单凭此层标记 M2 完成 |
-| 编译图 GPU 参数/管线资源生命周期 | `pkg/prism_render_gpudriven/src/ember.rs`、`pkg/prism_render_app/src/particle.rs`、`pkg/prism_render_app/src/frame.rs` | 已将 `CompiledGraph` 的 uniform 默认字节创建并上传到 GPU buffer；已创建 dispatch-count storage buffer、持久 SoA attribute pool、按 group 的双 parity bind-group layout/group、动态 WGSL shader module、pipeline layout 和每个 stage 的 compute pipeline；支持 `PreparedParameterBlock` 的完整帧更新、dispatch count 更新、属性池范围上传、previous/current offset 选择、显式资源声明、按 stage index 的 dispatch 记录、多次 iteration 及反向释放。caller-owned storage/curve/texture 现在有稳定 slot、revision、缺失/类型/过期校验、bind-group refresh 与 RenderGraph import API；RenderApp 已有主世界 external registry → extract → prepare 的 revision-preserving 链路，并在资源 revision 变化时刷新 bind group。外部 buffer 已进入 Ember frame-graph append；owner texture 可通过 `FrameGraphTextureImports` 发布准确的 `TextureDesc`、entry/exit state、mip/layer 元数据，经 extract 后自动导入当前帧图；内置 color/G-buffer/depth view 按 `TextureViewId` 复用已有 graph-local handle，view-only slot 也可复用当前帧图中已导入且 ID 匹配的 texture handle。depth texture 的 `DepthTexture2d` 资源种类、WGSL `texture_depth_2d` 与 `TextureSampleType::Depth` ABI 已完成定向验证，但 RenderApp 端到端专项验证仍未完成。GPU state 现在按设备 `min_storage_buffer_offset_alignment` 生成物理 SoA 布局，ping-pong 副本分别对齐；逻辑紧凑上传会自动重排到带 padding 的物理布局，并校验单 binding 与整个 pool 的 `max_storage_buffer_binding_size`/`max_buffer_size` 限制。当前独立 target 下 `prism_render_gpudriven --lib ember --no-fail-fast` 11 项测试通过，包含真实物理 GPU shader/dispatch 修改属性值的回归；本轮新增的 RenderApp frame import 测试尚未执行。仍缺异步 pipeline specialization、完整 frame 生命周期和完整 renderer matrix，因此只是 M2 的资源与提交子闭环 |
-| renderer matrix 合同与 GPU-facing 窄接线 | `pkg/prism_render_architecture/src/particle/{renderers,shading,sort_cull,motion_vectors}.rs`、`pkg/prism_render_gpudriven/src/particle/renderer_matrix.rs`、`shaders/particle_renderer_*.wgsl` | 已有统一 renderer plan（Sprite/Mesh/Ribbon/Beam/Light/Decal/Volume 路由及资源需求）、OIT fragment 节点布局、sort/cull 缓冲容量计划和 motion-vector 编码/目标行布局合同；GPU 侧新增 Sprite/Mesh/Ribbon/Beam 共用的输入、cull、显式 sort、compact、indirect-args 资源与 RenderGraph compute 接线，并完成 Sprite indirect draw 的窄路径。Mesh/Ribbon/Beam 尚未接入对应 raster pipeline；Light/Decal/Volume、真实 OIT target/resolve、depth/SDF/RT prepass 和 motion-vector pass 仍未完成，不代表 M4/M5 的生产渲染器完成 |
-| 合同/算法模块 | `pkg/prism_render_architecture/src/particle/` | 包含池、发射、模拟、事件、排序/剔除、着色/OIT 等 CPU 合同；纯合同或单算法模块不等于 GPU 生产接线 |
-| Bevy-free 依赖边界 | `prism_render_architecture`、`prism_render_gpudriven`、`prism_render_app` | 当前 `cargo tree -p prism_render_architecture --edges normal`、`cargo tree -p prism_render_gpudriven --edges normal` 与 `cargo tree -p prism_render_app --edges normal` 均未发现 `bevy_*`；目标三 crate 当前可作为 Ember 依赖闭包。仓库其他 Bevy 代码仍保持在独立边界，不得通过新粒子路径重新引入 |
-| ECS/App 生命周期与 RenderApp 竖切片 | `pkg/prism_particle_app/src/lib.rs`、`pkg/prism_render_app/src/particle.rs`、`pkg/prism_render_app/src/frame.rs`、`plugin.rs`、`systems.rs` | 已接入主世界 `Last` snapshot → RenderApp extract → `PrepareResources` GPU buffer 上传 → offscreen/window frame graph raster pass；CPU snapshot 已发布稳定的 emitter range 元数据并覆盖双 emitter 连续范围回归。RenderApp 按 `EmberAssetHandle + GraphAssetRef + revision` 管理 `EmberGpuAssetRegistry`，消费正式 graph registry，支持编译图 GPU 资源原子替换、stale revision 拒绝，并在设备恢复/关闭时释放或丢弃旧设备资源。caller-owned external registry 支持主世界发布、revision-preserving extract、prepare 校验/refresh、storage/curve frame-graph 接线及带描述纹理的导入；新的 `FrameGraphTextureImports` 支持 owner texture 的精确元数据提取和当前帧图导入，内置 color/G-buffer/depth view 复用已有 graph-local handle，view-only slot 可匹配当前帧图中已导入的 texture view。depth view 的 shader sample-type/binding ABI 已完成定向验证，但 RenderApp 端到端专项验证仍未完成。Ember compute 已追加到主帧图，使用 frame parity 选择 ping-pong bind group；准备阶段会区分首次失败与保留上一版有效 graph，并写入 `RenderFrameStats`。上传使用 caller-owned scratch，支持 per-particle size，并在设备恢复/关闭时释放和重建资源。粒子能力是可选的：不支持 indirect draw 的 Null RHI 等设备会记录 `disabled_reason` 而不阻塞主渲染。GPU simulation → renderer bridge 已在独立 `prism_render_gpudriven` graph contract 中消费 GPU handles 并生成 renderer input/range route，但 RenderApp 目前仍 CPU-authoritative，bridge 尚未接入正式 ECS/App 生命周期、材质消费或完整 renderer matrix，因此不是端到端完成 |
-| 图编译、完整渲染器矩阵、高级求解器及场景服务集成 | 对应 compiler/render/solver 模块 | 本轮 GPU 竖切片未覆盖；当前无可声称完成或已测的实现证据 |
+| CPU reference runtime | `pkg/prism_render_architecture/src/particle/runtime.rs`、`pkg/prism_particle_app/src/lib.rs` | 固定容量池、rate/burst、确定性采样、积分/力场、寿命回收、溢出计数及活跃槽位迭代；CPU runtime 的固定步推进、主世界 snapshot 和可复用容量的 secondary-world projection 已有代码。CPU snapshot 是 GPU lifecycle 的 bootstrap 来源，不是运行中 GPU pool 的逐帧权威。 |
+| 二进制资产与 registry | `pkg/prism_render_architecture/src/particle/{authoring,asset_registry}.rs`、`pkg/prism_render_app/src/particle{,/graph_compile}.rs` | `.ember` little-endian codec v2、显式 `ParameterTarget { resource, field }`、校验/迁移、revision-aware 资产与编译图 registry、旧结果拒绝及编译失败保留上一版；RenderApp 消费 `GraphAssetRef → CompiledGraph`。作者 GraphIr/module/DataInterface 已进入有界后台编译与 revision 校验发布，提取共享不可变 `Arc<CompiledGraph>`；完整变体调度和资产工作流仍须完成，作者编译与 GPU materialization 的边界见 §39.4。 |
+| Graph → WGSL 与资源 ABI | `pkg/prism_render_architecture/src/particle/{compiler,modules}.rs` | 图校验、稳定拓扑序、活跃 SoA、属性 current/previous/write 契约、模块资源 binding 重分配、DataInterface 函数合并、曲线 LUT、dispatch/iteration 计划及 frame-parity ping-pong 选择；typed uniform 编码支持 scalar/vec3/color/i32/u32-backed bool。编译器不等于全部内置模块与生产图效果已验收。 |
+| 着色 closure codegen | `pkg/prism_render_architecture/src/particle/{shading,shading_closure_codegen}.rs` | `ShadingProgram` 描述之外，`ShadingClosure::emit_wesl` / `emit_shading_closure` 已生成 Unlit/PBR/NPR/Custom 调用、Hybrid 双 lobe 与 `blend_shading`，按 footprint/服务声明并去重属性、光照和 deep-opacity bindings。此层生成源码片段，不提供完整共享 closure 实现、真实服务资源或固定 surface draw 的生产接线；不能据此宣称 PBR/NPR/Hybrid 画面已通过。 |
+| 编译图 GPU 资源与帧图接线 | `pkg/prism_render_gpudriven/src/ember.rs`、`pkg/prism_render_app/src/{particle,frame}.rs` | uniform/dispatch buffer、按设备 alignment 排列的持久属性池、双 parity bind group、动态 shader/pipeline、参数/属性范围更新及 RenderGraph compute 接线；caller-owned storage/curve/texture registry 有 slot/revision/type 校验和 refresh/import。owner texture 通过 `FrameGraphTextureImports` 携带真实描述/状态并复用匹配 view；depth texture binding ABI 已有实现。owner 在新设备上的外部资源重建、depth/texture RenderApp 端到端验收仍需专项验证。 |
+| GPU simulation | `pkg/prism_render_gpudriven/src/gpu_simulation.rs`、`gpu_simulation/scan.rs`、`src/shaders/particle_sim_stages.wgsl` | `GpuSimulationStage::new` 返回 `Result`，在分配前校验容量/设备限制；spawn 空闲槽排名、事件稳定截断和存活压缩使用 64-wide 分层扫描，O(C) 工作量、O(log₆₄ C) dispatch 深度，不再是固定五个 dispatch。一次性 `initialize_particles` 与逐固定步 `upload_inputs` 分离。`GPU_PARTICLE_STRIDE` 为 **64B**，含 RibbonId、u64 birth、topology flags；renderer input 是独立 **48B** ABI。当前布局的仿真/扫描/checkpoint 定向验证见 §39.2，不代表完整渲染链验收。 |
+| simulation → renderer bridge | `pkg/prism_render_gpudriven/src/particle/simulation_bridge.rs`、`src/shaders/particle_simulation_bridge.wgsl` | 消费持久 `GpuSimulationGraphOutputs` handles，在 GPU 上完成事件标记、emitter 计数/前缀扫描、分组 scatter、exact input count 和 route table。CPU 注册 emitter identity/route；CPU `active_start/particle_count` 仅是诊断/初始化容量信息，帧内实际范围来自 GPU route table。转传 simulation 的 RibbonId/birth/topology，输出 **48B** `ParticleRenderInput`；正常渲染链不读回或整池回灌 CPU。 |
+| renderer matrix | `pkg/prism_render_gpudriven/src/particle/renderer_matrix.rs`、`src/shaders/particle_renderer_*.wgsl` | Sprite/Mesh/Ribbon/Beam 已有 cull/sort/compact/indirect 与对应 raster，Mesh 支持经校验的自定义顶点/索引上传；Light/Decal/Volume 有 auxiliary compute 路径。逐 emitter consumer 读取 GPU route table，各自拥有工作缓冲、材质 uniform、排序与 indirect draw。此处的窄材质/auxiliary 输出不等于共享 PBR/NPR/OIT 或场景 light/decal/volume 的生产集成。 |
+| 主世界 simulation inputs → RenderApp | `pkg/prism_particle_app/src/lib.rs`、`pkg/prism_render_app/src/{particle,plugin}.rs` | 主世界配置/组件、固定时钟、seed、lifecycle、压缩 journal、预算与错误状态均已提取；prepare 提交尚未消费的固定步，帧图导入驻留仿真输出，再执行 bridge→逐 emitter renderer。不是每帧空 forces/colliders/default params；初始化后不逐帧上传整个 CPU pool。详见 §34.2 的恢复限制。 |
+| 有界后台构建 | `pkg/prism_render_app/src/particle/{graph_compile,pipeline_build,ember_build}.rs` | 作者编译在主世界接收不可变源码，在后台完成 GraphIr/module/DataInterface→验证过的 WGSL，队列/阶段/模块/接口/输出字节有界，revision/ticket 校验后原子发布。固定 simulation/bridge/renderer 管线至多一个在途构建；编译图 GPU materialization 按 revision/外部绑定/device generation 校验发布，持有 owner lease，默认上传先暂存再由 render queue 提交。初次待构建不阻塞 prepare，替换失败保留旧版；两阶段接线不等于完整变体特化与资产工作流全部完成。 |
+| 主世界 renderer/material 作者接口 | `pkg/prism_particle_app/src/render_authoring.rs`、`src/lib.rs` | `ParticleRendererComponent { renderers: Vec<ParticleRendererConfig> }` 提供有序、非空的多 consumer 列表；每项独立选择 Sprite/自定义 XYZ Mesh/Ribbon/Beam、sort 和 `ParticleMaterialStyle`。style 含 scale、softness、depth_fade_distance、HDR tint 与 ribbon_width；有限值/范围、Mesh 索引及 strip identity 冲突在提取阶段校验。同一 emitter 的 Ribbon/Beam consumer 必须共享 RibbonId。配置随 lifecycle 冻结，普通组件编辑不隐式重置 GPU pool，需新 lifecycle 采纳。支持三维顶点不等于完整 Mesh 资产/共享材质作者系统。 |
+| 正式 RenderApp route/material 与 Fabric | `pkg/prism_render_app/src/particle.rs`、`pkg/prism_particle_render/src/` | 作者配置进入 lifecycle bootstrap 与 spawn source；每个 emitter 只有一条 bridge route/共享仿真池，按作者顺序展开多个独立 material、工作缓冲、排序与 indirect draw，Mesh 顶点/索引实际上传。正式帧图消费 GPU route table；Fabric 发布容量包络/资源角色，consumer identity 为 `(object_id, renderer_index)`，不将 CPU snapshot 数量或包络冒充 GPU exact count。已有定向测试与 headless 示例源码，当前快照执行结论仍待主线记录。 |
+| Particle publication → SceneFabric runtime | `pkg/prism_render_scene/src/particle/fabric.rs`、`pkg/prism_render_scene/src/fabric_runtime/tests/particle_bridge_gpu_tests.rs`、`pkg/prism_particle_render/src/transport.rs` | 当前适配器消费带 device generation/lease 的 `ParticleFabricSceneTransport`，只解析同一资源表发布的真实 `BufferId`，将 live stream/alive `Buffer` 作为 `ImportedBuffer` 导入 SceneFabric，并以真实 bind group/pipeline 记录 bridge→renderer 的共享 recorder 路径；dispatch 元数据会校验 stream/alive 身份。空 publication 立即完成，非空 publication 通过 Bevy `RenderQueue::on_submitted_work_done` 退休 producer completion。2026-10-28 定向 `prism_render_scene` 测试 55 项通过，包含真实 GPU bridge→render→retirement；尚未等同于完整 RenderApp producer/bind-group 创建、全 renderer matrix、视觉 golden 或规模性能验收。 |
+| 旧 API 与依赖边界 | `pkg/prism_render_gpudriven/src/particle.rs`、上述粒子 crates | 旧 `ParticleStage` / `ParticlePipelineCache` 已删除，当前路径是 simulation→bridge→renderer，不再保留旧切片缓存的完成声明。`prism_particle_render` 承载无 Bevy 的 snapshot/Fabric 数据合同；旧 scene adapter 的兼容 re-export 不证明整个 `prism_render_scene` 无 Bevy。本轮未重跑依赖树，完整依赖闭包仍须持续门禁。 |
 
-验证记录（2026-10-20）：`cargo test -p prism_render_gpudriven --lib particle` 的 5 项测试通过；其中 `gpu_particle_vertical_slice_matches_reference_and_draws_indirectly` 在 Apple M2/Metal 物理 GPU 上通过，验证 pool 更新、活跃索引、indirect 参数、CPU reference 对比及实际绘制。设备资源上限与 simulation 参数校验也有定向测试。该结果仅覆盖此竖切片。当前 `cargo test -p prism_render_architecture --lib particle::runtime` 未能编译：共享工作树中的 `prism_physics_core/src/world.rs` 存在缺失函数/方法及 `BodyHandle: Ord` 错误，因此本轮 CPU runtime 与 verification tests 尚未运行；这不是粒子代码的编译诊断。此前的 CPU 测试记录不替代当前验证。结构化帧预算断言只是设计约束，不是 GPU 毫秒测量。
+#### 渲染输入与 Ribbon/Beam 的 ABI 边界
 
-后续验证记录（2026-10-20）：本轮 `cargo check -p prism_render_architecture --lib` 未到达粒子 crate，因共享工作树中未提交的 `pkg/prism_material_pcm/src/builtin.rs` 在 `builtin_author_node` 使用 `binary_search_by_key` 时触发 Rust E0521 生命周期错误而失败。该依赖文件属于并行改动，本轮未修改；compiler/module 改动仅完成 `rustfmt` 与 `git diff --check`，需在依赖编译恢复后重跑 crate 检查和定向测试。不得将此失败归因于 Ember 编译器，也不得将静态检查视为测试通过。
+`ParticleRenderInput` 为 48B：前 32B 是 center/radius、depth、particle index、event flags、emitter ID；offset 32/36/40/44 分别为 RibbonId、birth low、birth high、topology flags。仿真池是独立的 64B ABI，不能因为两个布局均含拓扑字段而共用 stride。GPU spawn 代码为复用槽位分配新的 birth，并保留显式 emitter/strip identity；bridge 转传这些字段。Ribbon/Beam 必须消费有效 topology，不允许把 pool index、compaction/scatter 顺序或深度顺序伪装成出生顺序。
 
-后续进度记录（2026-10-20）：编译器新增模块资源 binding 冲突的确定性重分配：group 0/1 保留给 SoA 属性/dispatch ABI，模块从声明组（须为 group 2 或以上）的声明 binding 起向后寻找空槽；相同名称且类型/访问/格式/组一致的资源共享一个 binding，保留名称冲突和保留组冲突报错。新增碰撞槽重分配测试。当前共享 checkout 的 `pkg/prism_editor_content/src/lib.rs` 被删除，导致 Cargo workspace 成员无 target，`cargo test -p prism_render_architecture --lib particle::compiler --no-fail-fast` 在加载 workspace manifest 阶段失败；本次代码尚未获得编译或测试验收，不能把测试视为通过。
+当前 CPU runtime 的 `ParticleRecord.birth_sequence` 是独立于 particle ID/池槽号的真实 u64 出生身份；RenderApp bootstrap 在 `GpuParticle::live(...).with_ribbon_topology(...)` 中传入作者 RibbonId 与该 birth。GPU spawn 延续真实出生序列，槽位重用获得新 birth，bridge 转传元数据，Ribbon/Beam 按 emitter/RibbonId/birth 排序并拒绝缺失或非法拓扑的连接。真实 bootstrap、GPU spawn→bridge→strip 及槽复用回归已有源码，不再列为“仅 ABI、无正式路由”；跨 emitter/strip、birth 高位/耗尽、scatter 和 stale tail 等当前快照仍须验收，完整弧长 UV、断裂策略和 tessellation LOD 不能由此视为完成。
 
-验证更新（2026-10-20）：共享 checkout 后续恢复了 `pkg/prism_editor_content/src/lib.rs`，定向测试进入依赖编译，但被并行改动中的 `pkg/prism_physics_core/src/world.rs:1036` 阻断（`expected f32, found Vec3`）。同一时段 `target` 再次被并发清理，导致 Naga 无法创建临时目录。故 `particle::compiler` 回归测试仍未运行；错误来自 workspace 依赖/共享构建目录，不是粒子编译器诊断。源码 `rustfmt` 与 `git diff --check` 通过。
+#### 原生相机、软粒子与 HDR/depth 合成
 
-验证更新（2026-10-20）：在保留当前共享工作树物理改动的前提下，使用独立的 `CARGO_TARGET_DIR=/private/tmp/prism-ember-target` 重跑 `cargo test -p prism_render_architecture --lib particle::compiler --no-fail-fast`，14 项测试全部通过。覆盖 GraphIr 校验、模块资源契约、资源 binding 冲突重分配、运行时 dispatch ABI、活跃属性与 ping-pong storage binding、曲线采样、Naga WGSL 验证和拓扑顺序；这仍不覆盖内置 kernel 语义 lowering、完整 DataInterface、pipeline-cache/RenderGraph 接线或端到端 Ember 生命周期。
+`ParticleMaterialStyle` 与 GPU `ParticleSurfaceMaterial` 均有有限、非负的 `depth_fade_distance: f32`，默认 `0`（关闭），与 UV 边缘的 `softness` 不同。Sprite/Mesh/Ribbon/Beam 的 HDR `fs_depth` 路径使用单采样 `Rgba16Float` 色附件和只读 `Depth32Float` 场景深度；真实 depth texture 必须同时具备 `TEXTURE_BINDING | RENDER_ATTACHMENT`。scene depth 通过 RenderGraph 持有的 group 1 / binding 0 绑定，生命周期延续到 recorded graph 释放；深度测试为 GreaterEqual，不写 scene depth，只有 color 推进 SSA。
 
-实现更新（2026-10-20）：编译器已加入模块级属性访问契约（current read / previous read / write）、生成源码的逻辑属性名解析，以及 `CompiledGraph::attribute_bindings_for_frame` 的 ping-pong 物理副本选择。`InheritVelocity`、`SetLifetime` 和三个标量约束 kernel 不再依赖 self-assignment；DataInterface 元数据不匹配会报错，未知接口函数名不再静默生成零值。由于共享工作树中的 `prism_physics_core/src/soft/topology.rs`、`ccd/leaf_sweep.rs` 等并行改动当前阻断 workspace 编译，本更新尚未取得新的 crate 测试验收；不能把源码格式检查当作编译通过。
+正式相机从 `ExtractedSurfaceViews` 与 `GlobalTransform` 提取，使用真实 viewport、clip/world 逆矩阵及去 scale 的相机基底，拒绝非法/含 shear 的变换；无相机不退回测试投影。原生深度分支沿同一 viewport ray 反投影 scene/particle depth，以相机 forward 上的世界空间距离衰减 alpha，支持透视及无限远 reversed-Z 的矩阵表达。显式 fixture 仍可选择 **linear reversed-Z、clip w=1** 的测试映射，但不能将其限制外推到正式路径。clear depth=0 表示没有场景表面，fade=1；关闭 fade 不关闭深度测试。真实相机/多视图/场景深度的完整物理与视觉矩阵仍须验收。
 
-实现更新（2026-10-20）：GPU 粒子竖切片新增 `ParticlePipelineCache`，并在 `ParticleStage::new_with_pipeline_cache` 与 `destroy_with_pipeline_cache` 中接入 compute/render pipeline 的复用和引用计数释放；RenderGraph 的 reset → simulate → spawn → finalize → indirect draw 路径保持不变。新增 Null RHI 下的缓存命中与两次释放测试源码，但本轮由于共享构建目录被并行 Cargo 清理、随后隔离 target 又因磁盘空间不足，未取得该测试的编译/执行验收；不得将此静态实现记录解释为 pipeline-cache 生产验收。
+该路径只衰减 alpha，不再次乘 HDR RGB；当前 straight-alpha RGB 混合、alpha REPLACE 的附件语义也不等于 over 合成 alpha。独立无深度 `fs` 不执行软深度衰减。已有深度重建代码不等于共享 OIT、生产材质或完整软粒子视觉验收完成；对应物理回归入口见 §39。
 
-验证更新（2026-10-20）：此前源码快照记录 `particle::compiler` 通过 21 项测试、`particle::` 通过 6467 项粒子单元测试。本轮在包含 `.ember` 参数显式目标/codec v2、i32/bool ABI 和活跃槽位迭代的当前快照下，`cargo test -p prism_render_architecture --lib particle:: --no-fail-fast` 通过 6473 项（0 failed）；其中 runtime 定向子集 5 项通过，包含活跃槽位过期与回收。该结果不证明参数资产到 GPU buffer 的运行时接线、物理 GPU 路径或完整 crate 全量通过；本轮没有物理 GPU 或视觉回归结果。
+#### 原生 headless Mesh + strip 示例
 
-验证更新（2026-10-20）：使用独立 `CARGO_TARGET_DIR=/private/tmp/prism-ember-particle-target` 执行 `cargo test -p prism_particle_app --lib`，3 项测试全部通过，覆盖固定步推进、寿命回收/连续 snapshot，以及 secondary-world projection 的内容复制和目标 `Vec` 容量复用。该验证仍未覆盖 `prism_render_app::RenderApp`、GPU buffer 上传、Ember 编译产物绑定、实际 RenderGraph 提交或视觉/性能回归。
+`pkg/prism_render_app/examples/native_particles.rs`（用法见同目录 `native_particles.md`）已有不依赖 Bevy/窗口的固定步 runner：一个 `ParticleSimulationSource` 附两个 consumer，自定义 HDR Mesh 三角形 + Ribbon 或 Beam，共享非零 RibbonId。空 bootstrap 经固定步提取、`ParticleGpuState::prepare_gpu_snapshot`、`append_gpu_to_graph`，执行真实 simulation→bridge→多 consumer raster；CPU 不上传 renderer inputs 或伪造 live ranges。
 
-验证更新（2026-10-20）：`cargo test -p prism_render_gpudriven --lib particle --no-fail-fast` 的当前源码快照通过 6 项（配置限制、CPU reference、布局、pipeline cache；本次环境的物理 GPU 用例因未发现 adapter 而跳过，不能作为新的硬件绘制证据）；`cargo test -p prism_render_app --lib --no-fail-fast` 通过 319 项，粒子接线不再因 Null RHI 缺少 `INDIRECT_DRAW` 触发启动 panic，剩余 6 项失败均落在当前共享工作树的 lighting 计划/候选断言，不涉及粒子路径。RenderApp 验收仍不是全绿，且没有新增图像回归或性能基准证据。
+示例提供实际 indirect/visible stream、birth 顺序/死亡/槽复用和 HDR 像素的读回检查，并输出 `scene.pfm`、`preview.ppm`、`frames.csv`、`report.txt`。入口为 `cargo run -p prism_render_app --example native_particles -- --strip ribbon --output /private/tmp/prism-native-ribbon`，切换 `--strip beam` 可选 Beam；输出目录须不存在，失败不静默跳过。它直接使用生产 GPU 集成点，不是安装完整 `PrismRenderPlugin` 的窗口/交换链示例，也不是性能 benchmark。源码存在不代表本轮已执行或已有视觉 golden；正式窗口应用、完整资产工作流与生产场景验收仍待交付。
 
-验证更新（2026-10-20）：使用独立 `CARGO_TARGET_DIR=/private/tmp/prism-ember-graph-target` 执行 `cargo test -p prism_render_gpudriven --lib ember --no-fail-fast`，4 项通过，覆盖编译图参数 buffer/bind group/pipeline 生命周期、完整参数更新、错误尺寸/缺失参数拒绝、持久 SoA attribute pool 的布局总字节数/范围上传/越界拒绝、previous/current ping-pong 的物理 offset/size、双 parity bind group、按 `stage_index` 索引的 dispatch-count、实际 RenderGraph compute pass 记录、多次 stage iteration 及资源反向销毁。该测试使用 Null RHI，不证明真实 GPU shader 执行、设备 storage-binding alignment/limit、RenderApp 生命周期、视觉结果或性能。
+### 34.2 固定步、生命周期与有界恢复政策
 
-实现更新（2026-10-20）：粒子内置模块已移除多处恒定输出伪实现：SetPosition/Velocity/Color/Size/Rotation 改为参数 uniform 驱动；Mesh/Skeleton/SDF 发射、VectorField、Depth 和 SDF 碰撞改为按资源与粒子位置采样，并补充对应资源声明、参数 ABI 和 Naga WGSL 测试。这里的 Mesh/Skeleton/SDF 仍是通用采样合同，不等同于完整三角形面积分布、骨骼蒙皮姿态或生产级碰撞服务。
+- **输入来源**：`ParticleSimulationConfig` 提供 capacity/seed/enabled/paused、forces/colliders 和 simulation params；组件 `ParticleForceComponent` / `ParticleColliderComponent` 追加输入，按 entity bits 稳定排序。dt 来自 `EngineClocks` 的 fixed timestep；seed 混入力场 turbulence 的 local seed，不代表 spawn 已实现随机分布。
+- **生命周期**：capacity、seed 或显式 `reset()` 改变时创建新的 immutable lifecycle/bootstrap；普通 CPU emitter snapshot 更新不会覆盖运行中的 GPU pool。初始化允许一次 dt=0、无 forces/colliders 的整理提交以生成 compact/control，不能将它误写为“每帧上传空输入”。后续 prepare 仅上传并提交尚未消费的固定步。
+- **暂停与时钟**：暂停/禁用停止捕获新固定步，禁用同时撤销渲染绑定；暂停不把已有历史重新计为新步。已捕获的待处理输入按绝对 step cursor 至多消费一次；零固定步的渲染帧仅使用驻留输出，不重复仿真。恢复追赶时冻结新的 GPU input clock，未追上前隐藏粒子绑定；这不是丢步后追求实时墙钟同步。
+- **预算**：相同输入按连续 segment 的绝对 end-step 压缩，默认 `max_history_segments=4096`、`max_recovery_steps=65536`、`max_checkpoint_bytes=256 MiB`、`checkpoint_interval_steps=256`、`max_backlog_steps=128`、`max_replay_steps_per_frame=256`。segment 压缩不降低实际重放步数；扫描 scratch、bridge 和 renderer 的显存不包含在 checkpoint 字节数内。
+- **持久 checkpoint 与背压**：异步 readback 在 tick K 提交后、K+1 写入前抓取六个持久 buffer；CPU-owned immutable checkpoint 独立于设备状态。只有校验 lifecycle/ABI/capacity/step 并完成发布后才能裁去其覆盖的历史前缀。预算用尽时暂停捕获新输入并报告背压，不通过淘汰历史撤销恢复资格；readback 失败保留上个 checkpoint 与完整尾部。暂停/禁用/无相机仍轮询完成；同一状态至多一个 readback 在途。
+- **设备恢复边界**：新设备恢复最近 checkpoint 的 pool/control/active/events/cursors，重建派生 offsets 后有界重放完整日志尾部；恢复后不再执行 bootstrap 或 dt=0 整理以覆盖快照事件。失效 lifecycle/generation 的 ticket 不发布。无 readback 能力或持续失败会达到有界背压，不承诺继续实时推进。定向恢复测试已有结果（§39.2）；任意时长故障注入、跨设备/平台及完整应用恢复仍须验收。显式 reset 丢弃旧状态，不算无损恢复。
 
-实现与验证更新（2026-10-20）：新增无 Bevy 的 `GraphAssetRef → CompiledGraph` revision-aware registry，支持原子发布、显式 revision、旧结果拒绝和删除；新增 Ember prepare 诊断，区分首次建图失败与保留上一版有效 graph，并写入 `RenderFrameStats`。`CARGO_TARGET_DIR=/private/tmp/prism-ember-architecture-target cargo test -p prism_render_architecture --lib 'particle::' --no-fail-fast` 通过 6482 项；`CARGO_TARGET_DIR=/private/tmp/prism-ember-renderapp-target cargo test -p prism_render_app --lib particle::tests:: --no-fail-fast` 通过 2 项。验证仍未覆盖真实 GPU Ember shader 执行、外部资源 registry 的 RenderApp 消费、视觉回归和性能基准。
+### 34.3 状态记录口径
 
-实现与验证更新（2026-10-21）：`CompiledGraphGpuResourceRegistry` 新增稳定 slot、单调 revision、exact-revision snapshot/clone、重复 slot 原子拒绝，以及 storage buffer、curve buffer、texture/texture-view 的类型校验；`CompiledGraphGpuState` 新增外部 bind-group refresh、stale revision 拒绝、外部资源 frame-graph import 和可观察 graph binding revision。此前独立 target 下 `cargo test -p prism_render_gpudriven --lib ember --no-fail-fast` 通过 9 项。RenderApp 新增 `EmberExternalGpuResources → ExtractedEmberExternalGpuResources`，prepare 阶段消费 exact snapshot 并在外部 revision 变化时刷新 bind group；缺失 graph/资源仍会保留为可诊断失败，不静默丢弃。
+此前逐轮追加的切片、缓存、CPU range 和构建阻塞记录已由本节的当前源码清单及 §39 的证据边界替代；旧命令/旧快照通过记录不得外推到当前 ABI 或未执行的测试。历史物理 GPU 子闭环仍可作为对应旧快照证据，但不构成本轮新快照验收。本轮不更新测试通过总数，待主线统一验证后补录。
 
-实现与验证更新（2026-10-21）：RenderApp 外部纹理现支持 `set_graph_import` 发布准确的 `TextureDesc`、entry/exit state、mip/layer 元数据，并通过 extract 原样携带到 `EmberGpuAssetRegistry::append_to_graph`；不会从裸 RHI view 猜格式或状态。view-only slot 可复用本帧已导入且视图 ID 匹配的 color `TextureHandle`；该阶段的中间状态暂不支持 depth view，因为当时 shader ABI 尚无 `texture_depth_2d`/depth sample-type 合同；后续已完成该 ABI 的定向验证，但 RenderApp 端到端专项验证仍未执行。新增了纹理描述抽取、真实 RHI texture descriptor 导入、缺失描述拒绝及既有 TextureHandle 绑定测试源码。当前 `CARGO_TARGET_DIR=/private/tmp/prism-ember-texture-target cargo test -p prism_render_gpudriven --lib ember --no-fail-fast` 通过 10 项；历史上的共享工作树编译阻断和本轮 `/private/tmp` 空间不足均不归因于粒子改动。该路径仍未有完整 RenderApp 物理 GPU shader/dispatch、视觉回归或性能基准证据；其他 view-only 资源此前仍需建图方提供当前帧的 graph-local handle。
-
-实现更新（2026-10-21）：新增 `FrameGraphTextureImports`，允许 owner 在主世界发布带准确 texture/view ID、`TextureDesc`、entry/exit state、mip/layer 元数据的 texture import；插件通过 extract 将其复制到 RenderApp，主帧图统一导入并按 `TextureViewId` 去重内置 color/G-buffer/depth view，再把 graph-local handle 提供给 Ember view-only binding。新增抽取元数据与 frame-graph 导入/去重测试源码；本轮因 `/private/tmp` 仅剩约 168 MiB，定向 `prism_render_app` 测试在依赖编译阶段因 `No space left on device` 中止，未形成通过结论。depth texture ABI 随后已完成定向验证；设备恢复后的 owner 资源重建和完整 RenderApp 端到端验收仍未完成。
-
-实现与验证更新（2026-10-21）：Ember GPU capability 现包含 `max_buffer_size` 与 `min_storage_buffer_offset_alignment`，wgpu 后端映射已补齐；属性池按设备对齐要求生成物理 SoA 布局，逻辑属性上传会重排到物理 padding，且单属性 binding 与完整属性池均执行设备容量校验。独立 target 下执行 `CARGO_TARGET_DIR=/private/tmp/prism-ember-alignment-target cargo test -p prism_render_gpudriven --lib ember --no-fail-fast`，11 项全部通过，其中 `physical_gpu_ember_compute_modifies_attribute_pool` 在真实物理 GPU 上验证 shader/dispatch 将属性值从 `1.5` 修改为 `2.5`。这仍只证明 Ember GPU 资源与 compute 提交子闭环，不代表完整 RenderApp、完整 renderer matrix 或生产性能。
-
-验证更新（2026-10-21）：重跑 `CARGO_TARGET_DIR=/private/tmp/prism-ember-renderapp-target cargo test -p prism_render_app --lib particle::tests:: --no-fail-fast` 时，构建在 `prism_render_shading` 阶段因 `/private/tmp` 磁盘空间不足失败，未进入粒子测试执行；因此本次不产生 RenderApp 通过/失败结论。此前记录的 lighting `compile_error!` 仍是共享工作树中的独立历史阻断，均不得归因于粒子改动。
-
-验证更新（2026-10-21）：在共享工作树存在并行构建变更的情况下，使用已有临时 target 执行 `CARGO_TARGET_DIR=/private/tmp/prism-particle-current-target cargo test -p prism_render_gpudriven --tests --no-fail-fast`，46 项库测试和 3 项 `particle_renderer_matrix` 外部测试全部通过；真实 GPU 项覆盖 Ember compute、GPU simulation force/lifetime/collision/spawn/event compaction、Mesh/Ribbon/Beam raster 以及 Light/Decal/Volume compute。新增 Mesh 自定义几何上传与非法索引/索引数量拒绝回归。该证据仍不覆盖 RenderApp 专项测试、设备恢复、共享材质/OIT、图像 golden 或性能基准。
-
-实现更新（2026-10-21）：`prism_particle_app` 的 CPU 快照新增稳定的 emitter range 元数据（`emitter_entity`、packed `first_particle`、`particle_count`），并在主世界到 secondary/render world 的提取过程中复用其容量；新增双 emitter 回归测试验证每个 emitter 的连续范围和跨 emitter 的 packed 索引。该改动只完成元数据闭环，不等同于 GPU renderer matrix、按 emitter 的独立材质/排序或正式 Sprite demo 已完成。
-
-实现与验证更新（2026-10-21）：renderer matrix 的 Mesh surface 不再只能依赖内部固定三角形。新增 `ParticleMeshVertex` 与 `set_mesh_geometry`，支持在固定容量的 GPU 顶点/索引缓冲内上传有限、经过索引范围校验的 Mesh 几何，并把 UV 传入 surface shader；新增 Null RHI 非法几何拒绝测试和物理 GPU 自定义四边形 raster 验收。该改动完成的是 renderer-matrix 几何输入合同，不等同于资产系统 Mesh handle、共享 PBR/NPR closure、深度/OIT/motion-vector 或完整材质消费链。
-
----
-
-实现更新（2026-10-21）：Bevy 边界迁移已落地一个可独立编译的粒子 Render Fabric 数据切片。新增 `pkg/prism_particle_render`，仅依赖 `prism_render_architecture` 与 `thiserror`；`ParticleExtractBatch` → `ParticleFabricFrame` 负责 immutable snapshot、粒子域 generational identity、Finite 校验、稳定排序和重复 identity 拒绝。`pkg/prism_render_scene/src/particle/mod.rs` 仅保留兼容性 re-export，不再包含 `bevy_ecs` 或任何 Bevy adapter；`PrismGpuScenePlugin` 不注册粒子资源、组件或系统，且本切片未修改 `pkg/prism_render_app/src/particle.rs`。独立执行 `cargo test -p prism_particle_render --lib --no-fail-fast`，3 项通过。验证边界：`prism_render_scene` 整体仍由旧 scene/material/plugin 路径依赖多个 `bevy_*` crate，不能据此宣称整个 render_scene 已无 Bevy；完整粒子 RenderApp/GPU 生命周期也不在本切片内。
-
-实现与验证更新（2026-10-21）：新增独立 `prism_render_gpudriven` simulation → renderer bridge，消费 `GpuSimulationGraphOutputs` 的 GPU handles，在 GPU 内完成事件标记、active-index gather、lifetime/stride/capacity 校验对应的执行合同，并生成 renderer `ParticleRenderInput` 与 packed emitter routes；没有 readback，也没有整池 CPU 回灌。`cargo test -p prism_render_gpudriven --lib particle::simulation_bridge --no-fail-fast` 通过 3 项，其中 Null RHI graph 与合同拒绝测试通过；本机无 wgpu adapter，`PRISM_REQUIRE_GPU=1` 的物理 bridge 门禁按设计明确失败于 adapter gate。已有 `particle_renderer_matrix` 物理 GPU 记录仍是独立的历史证据；本轮复核因 Cargo 构建产物再次耗尽磁盘而未进入执行，不能新增通过结论。RenderApp 与 `gpu_simulation.rs` 核心 simulation pass 未被修改；RenderApp 仍 CPU-authoritative。
+原生相机提取、XYZ Mesh、作者图异步编译和 compiled-graph GPU materialization worker 已有源码；完整变体调度、应用/视觉/压力验收仍分别列为待交付。多 output/camera 的共享仿真与独立绘制接线正在专项回归，不能以单视图测试替代。
 
 ---
 
 ## 35. 路线图与验收状态
 
-### 35.1 当前未完成项（截至 2026-10-21）
+### 35.1 当前未完成项（截至 2026-10-28）
 
-以下内容仍是明确的未完成项；设计章节中的目标、CPU 合同或 Null RHI 测试不能替代端到端验收：
+本节与 §34.1 使用同一源码状态：renderer/material 多 consumer 作者接口、真实 Ribbon bootstrap/正式路由、受限 soft depth、headless Mesh+strip 示例、三种 benchmark workload 和 closure codegen 均已有实现，不属于待从零补齐的功能。以下仅列剩余生产实现或验收任务；“已有源码、待验证”不等于“未实现”，源码、Null RHI、物理 GPU、视觉/压力验收必须分别报告：
 
-- **M0/M2 端到端生命周期**：完整 Ember pipeline 的异步编译/特化、完整 ECS/App → RenderApp → RenderGraph 帧生命周期、GPU 侧 emitter range 消费、正式 Sprite demo，以及 depth texture binding 的 RenderApp 端到端专项验证。depth texture 的 `DepthTexture2d` 资源种类、WGSL `texture_depth_2d` 与 `TextureSampleType::Depth` ABI 已完成定向验证。
-- **M1/M2 GPU 完整性**：更广泛的 shader/dispatch 组合、设备恢复后的完整重建矩阵、完整 RenderApp 生命周期和 GPU simulation 正式接入；当前 `GpuSimulationStage` 已能以 imported persistent buffer 接入 RenderGraph，固定记录 reset→spawn→simulate→compact→event_scatter，并将粒子池初始化与每帧输入上传分离。simulation → renderer bridge 能消费 `GpuSimulationGraphOutputs` handles，在 GPU 内生成 renderer input，按 emitter ID 检查 route 是否存在且不读回/整池回灌 CPU；但 route 的 `active_start/particle_count` 仍来自 CPU snapshot 的 packed ranges，没有按 GPU compact active list 分组或成为每 emitter draw range，renderer 也仍对整体输入执行一套 cull/sort/draw。RenderApp 初始池初始化后不再用快照覆盖粒子池，但目前每帧只上传空 forces/colliders 与默认 simulation 参数，尚未形成 GPU-authoritative emitter/输入生命周期，也未接入正式材质消费和完整 ECS/App 生命周期。真实 GPU 证据覆盖力/生命周期/碰撞/生成/事件压缩，以及单属性 Ember compute 与 renderer matrix 的 Mesh/Ribbon/Beam raster、Light/Decal/Volume compute 子闭环，仍不代表完整系统生命周期或生产压力目标已完成。
-- **M3 力与碰撞**：生产级力场、curl noise、depth/SDF/光追碰撞、事件与数据通道的 GPU 接线，以及烟火/瀑布/碎片验收场景。
-- **M4 渲染器**：Mesh、Ribbon、Beam、Light、Decal、Volume 的生产 GPU renderer；当前已有独立 renderer-matrix compute/raster 子闭环和 Mesh 几何上传合同，但资产 Mesh 消费、真实材质/OIT、软粒子、depth/SDF/RT prepass 与 motion-vector pass 仍未完成。
-- **M5–M8 着色与体积**：共享 PBR closure、聚类受光、GI/阴影、NPR ramp/描边/速度线、混合/自定义 closure、六向光照、deep shadow、phase function 与体积雾耦合。
-- **M9 高级求解器**：Simulation Stages、邻域网格、不可压缩流体、涡量/燃烧、XPBD/VBD 粒子约束与 Data Channels 的完整 GPU 实现。
-- **M10 次世代服务**：Prism 光线查询碰撞/受光、HZB 剔除、GPU→CPU gameplay 反馈、平台档案和完整设备兼容矩阵。
-- **验收基础设施**：`10^5/10^6/10^7` 粒子仿真+渲染性能/显存基准、golden image、CPU/GPU 数值一致性、容量/竞态/背压/compaction/OIT 溢出压力测试；当前设计预算仍不是实测结果。
+- **M0/M2 应用与资产工作流**：完整变体特化调度、完整资产工作流、窗口/交换链应用、owner texture/depth 的 RenderApp 端到端验证和外部资源设备恢复。作者图有界异步编译、主世界多 consumer renderer/material 作者接口、headless Mesh+Ribbon/Beam 示例、固定 GPU 管线有界后台构建和正式帧图接线已有源码，不再列为缺失；作者编译的定向证据单独记录在 §39.4，不外推为完整应用验收。
+- **M1 生命周期与恢复**：checkpoint＋完整 journal tail＋有界背压已有实现及定向证据，不再列为缺失。仍需完整 RenderApp 长时间运行、反复设备故障/恢复、暂停/禁用/reset/seed/capacity、零步帧、预算与溢出的硬件矩阵；不能把单个 GPU checkpoint 测试或 reset 当成任意时长恢复通过。
+- **M1/M4 拓扑与路由**：64B simulation→48B renderer 的 ABI/预算/readback 全链重跑，以及跨 emitter/strip、槽位重用、birth 高位/耗尽、scatter 置换与 stale tail 的当前快照回归。真实 RibbonId/u64 birth bootstrap、正式 Ribbon/Beam 路由和多 consumer 已有接线与测试源码；GPU route-table 已是实际 draw count/range 来源，剩余任务不是补造 bootstrap birth 或重新实现 CPU ranges 消费。完整条带 UV/断裂/LOD 等生产几何能力仍须扩展与验收。
+- **M3 力与碰撞**：已有 force library、积分器和解析碰撞 parity 源码/旧快照子系统证据；新 ABI 快照仍须重跑。纹理 depth/SDF、光线查询的真实场景服务输入、事件/数据通道消费和烟火/瀑布/碎片场景仍待实现或验收，不把解析 collider 合同等同于这些服务。
+- **M4 生产渲染器**：四种 surface raster、XYZ Mesh、原生相机与透视深度重建、Light/Decal/Volume auxiliary compute 已有源码。仍缺完整 Mesh 资产/共享材质消费、共享 OIT target/resolve、motion-vector pass，以及 auxiliary 输出到真实场景消费者的完整生产路径。当前相机/多 output/camera、四种 surface 交界淡出、关闭 fade、HDR/alpha 与只读 scene depth 的完整物理/视觉矩阵仍需验收。独立 material/tint 和交界淡出不等于 PBR/NPR closure 完成。
+- **SceneFabric RenderApp producer 接线**：`prism_render_scene` 侧的真实 resource import、bind-group metadata 校验、共享 recorder 和 queue completion 已形成可编译/可测试的最小消费闭环；仍需把正式 RenderApp 的 publication 生产、同设备 bind-group/pipeline 创建和 host generation 配置接入完整应用生命周期，并补多视图、设备恢复、视觉 golden 与长期压力验收。当前 adapter 不创建替代 BufferId、pipeline 或独立 queue。
+- **M5–M8 着色与体积**：已有 Unlit/PBR/NPR/Custom/Hybrid closure 调用及按需 binding codegen，不应仅记为合同。仍须完成共享 closure 实现/服务资源与 draw kernel 的生产接线、聚类受光、GI/阴影、NPR ramp/描边/速度线、混合/自定义着色、六向光照、deep shadow、phase function 与体积雾耦合的完整 GPU/场景验收；字符串代码生成不替代实际受光画面。
+- **M9 高级求解器**：通用 Simulation Stages、邻域网格、不可压缩流体、涡量/燃烧、XPBD/VBD 粒子约束及 Data Channels 的完整 GPU 路径；已有 CPU 合同/编译计划不替代求解器验收。
+- **M10 次世代服务**：Prism 光线查询碰撞/受光、HZB 剔除、GPU→CPU gameplay 反馈、平台档案与完整设备兼容矩阵。
+- **验收与规模门禁**：已有真实 GPU simulation→bridge→renderer 的 `10^5/10^6/10^7` ignored benchmark，支持 `imported_sprite`、`recycled_ribbon`、`recycled_beam`，后两者含 GPU 出生/死亡/槽复用和 u64 birth 读回，不再记为“只有导入 Sprite”或“无基础设施”。当前快照执行、目标容量/内存预算、P50/P95/P99、golden image、完整 renderer-matrix 与容量/竞态/背压/compaction/OIT 溢出压力结果仍待补录。CPU 墙钟不能冒充 GPU timestamp，估算/已知分配不能冒充实际 VRAM residency。
 
-| 阶段 | 内容 | 验收/状态 |
+### 35.2 里程碑边界
+
+| 阶段 | 当前源码进展 | 尚需交付/验收 |
 |---|---|---|
-| M0 骨架 | crate 布局、Asset/Component、CPU 简单求解器、Sprite Unlit 渲染 | CPU reference runtime 已有；ECS/App 与完整 sprite demo 未通过验收 |
-| M1 GPU 核心 | SoA 缓冲池、free-list、spawn/update compute、indirect draw | 已有小型 RHI pool/simulate/spawn/indirect draw slice；百万粒子无回读目标未验证 |
-| M2 图编译 | 图→IR→WESL codegen、按需分配、曲线 LUT | 已有 GraphIr→WGSL 编译器基础、活跃 SoA 布局和 storage-binding ABI、模块属性访问/语义 lowering、DataInterface 函数合并、运行时 dispatch-count ABI/host 计划、曲线 LUT WGSL 采样 helper 和 ping-pong 运行时绑定选择；`.ember` 参数已有按显式资源/字段目标编码到 uniform ABI 字节的 host 接口，支持 scalar/vec3/color/i32/u32-backed bool。`CompiledGraphGpuState` 已完成编译图到 uniform/dispatch buffer、持久属性池、双 parity bind group、动态 shader module、compute pipeline 和 RenderGraph compute-pass 记录的资源层接线；属性物理布局、storage-binding alignment/limit 校验和真实 GPU Ember compute 子用例已通过定向回归；RenderApp 已消费正式 graph registry，完成 external resource registry 的 revision-preserving extract/prepare、buffer/texture graph import 和 graph resource upsert；owner texture 的通用 frame-graph import 现在已有主世界发布、extract、准确描述携带与内置 view 去重，view-only slot 可获取当前帧图 handle；depth texture 的 shader binding ABI 已完成，RenderApp 端到端专项测试仍未完成。图 import metadata 按资源 revision 绑定，revision 更换后必须重新发布。仍缺异步 pipeline specialization、完整 frame 生命周期和完整 renderer matrix raster 接线，不能标记 M2 完成 |
-| M3 力/碰撞 | 力场库、curl noise、depth/SDF 碰撞、事件系统 | 烟火/瀑布/碎片 demo |
-| M4 渲染器 | Mesh/Ribbon/Beam/Light、GPU 排序、软粒子、motion vector | 完整特效场景 + TAA 无拖影 |
-| M5 PBR 着色 | 共享 PBR closure 接入、聚类受光、软粒子折射、共享 OIT | 物理受光火星/水花 demo |
-| M6 NPR 着色 | ramp/色阶、SDF 形状、描边、速度线/能量环、卡通体积 | 二次元风格化 VFX demo |
-| M7 混合/自定义 | Emitter 级 + 单粒子级混合、Custom WESL closure | 火焰 PBR + 卡通烟同场 demo |
-| M8 体积光照 | 六向 rig、deep shadow、相位函数、体积雾耦合 | 次世代体积烟火 demo |
-| M9 高级求解器 | Simulation Stages、邻域网格、不可压缩流体、涡量、燃烧、XPBD、Data Channels | 体素烟火 + 群体 + 布/绳 demo |
-| M10 次世代 | Prism 光线查询碰撞/受光、HZB 剔除、GPU→CPU 反馈、平台档案、golden-image + 基准 | 光追特效 + 回归门禁 |
+| M0 骨架 | CPU runtime、资产与 ECS/App extract/prepare、作者多 consumer 帧图路径、headless Mesh+strip 示例 | 当前快照/示例执行与视觉验证、正式窗口/交换链应用、完整资产工作流 |
+| M1 GPU 核心 | 分层扫描 simulation、输入 lifecycle、GPU bridge/route table、indirect draw、checkpoint＋完整日志尾部/背压 | 全链物理 GPU 回归、规模/压力结果、长期/跨设备无损恢复 |
+| M2 图编译 | GraphIr→WGSL、SoA/ping-pong/typed uniforms、GPU graph 资源、external registry/import 与 RenderApp append；作者编译、固定管线与 compiled-graph GPU materialization 有界 worker；不可变编译结果共享提取 | 完整变体特化调度、外部资源恢复、完整资产与图效果应用验收 |
+| M3 力/碰撞 | 力场/积分器/解析碰撞及 parity 测试源码 | 新快照回归、真实 depth/SDF/RT 输入、事件场景与 demo |
+| M4 渲染器 | 四种 surface raster、XYZ Mesh、三种 auxiliary compute、多 consumer、真实 Ribbon bootstrap、原生相机/透视软深度重建 | 完整 Mesh 资产、场景消费者、共享材质/OIT/MV、条带生产几何及多视图/软粒子物理视觉验收 |
+| M5 PBR 着色 | ShadingProgram 与 PBR closure 调用/按需 binding codegen | 共享 PBR/聚类受光、阴影/GI 的 draw 接线、折射与真实画面 |
+| M6 NPR 着色 | ShadingProgram 与 NPR closure 调用/按需 binding codegen | 共享受光、ramp/色阶/描边/速度线的生产接线与风格化场景 |
+| M7 混合/自定义 | Custom 稳定调用符号、Hybrid 双 lobe/blend 源码生成 | closure 实现/资源绑定、PBR/NPR 混合及自定义 closure 的 GPU 生产链 |
+| M8 体积光照 | 描述合同、deep-opacity binding codegen、auxiliary compute 子路径 | 六向 rig/deep shadow/phase/雾耦合的完整生产路径 |
+| M9 高级求解器 | CPU 合同/算法及部分 stage 编译基础 | 网格流体/燃烧/约束/Data Channels GPU 场景 |
+| M10 次世代 | 设计与验证接口 | RT/HZB/反馈/平台矩阵及生产质量门禁 |
 
-除 M0/M1 表中明确列出的窄切片外，后续阶段均为目标设计而非完成声明。所有性能门槛、GPU 质量和视觉目标只有在匹配设备/场景的实测与图像回归通过后才能标记完成。
+阶段存在源码子闭环不等于阶段完成；匹配设备/场景的实测、图像和压力门禁通过后才可标记对应验收完成。
 
 ---
 
@@ -774,24 +774,69 @@ prism_particle_tools  (可选) 图编辑器 / 预览(含着色预览) / 性能 H
 | Property Binder | CPU→GPU 参数绑定 |
 | Point Cache | 外部烘焙点云/属性贴图 |
 
-## 39. 验收基础设施记录（2026-10-21）
+## 39. 验收基础设施与证据边界（2026-10-22）
 
-新增 `pkg/prism_render_architecture/tests/particle_validation.rs`，仅调用现有粒子合同 API：
+### 39.1 当前可执行入口（源码清单，不代表本轮已执行）
 
-- 默认集成测试已覆盖 CPU runtime 重放确定性、`integrate` 对半隐式 Euler 闭式结果的数值比较、`ParticlePool` 容量/双释放竞态/compaction、`EventRouter` 背压、`FragmentList` OIT 溢出，以及 `validation` 结构化报告；这不冒充 CPU/GPU parity。
-- `benchmark_100k_particles` 与 `benchmark_1m_particles` 是可执行的 `#[ignore]` 入口，实际构造粒子池并运行 `CompactConfig` 压缩；命令：`cargo test -p prism_render_architecture --release --test particle_validation -- --ignored --nocapture`。
-- `gpu_readback_parity_gate` 是可执行的真实产物门禁，读取 `PRISM_PARTICLE_GPU_READBACK` 指定的 15 列 CSV（初始位置/速度、加速度、GPU 最终位置/速度），并用相同初值、加速度和 `PRISM_PARTICLE_GPU_DT` 经 CPU `integrate` 计算参考值，再比较位置与速度；没有真实 GPU readback 时保持 ignored，不把 CPU 复算冒充 GPU 证据。
-- `golden_image_gate` 是最小真实 P3/P6 PPM 图像门禁，读取 `PRISM_PARTICLE_IMAGE` 与 `PRISM_PARTICLE_GOLDEN`，逐像素计算 RGB 误差并调用 `evaluate_golden`；没有实际渲染输出和 golden 文件时保持 ignored。
-- `pkg/prism_render_gpudriven/src/gpu_simulation_tests.rs` 新增 Null RHI 图序门禁：确认五个 GPU simulation pass 按 reset→spawn→simulate→compact→event_scatter 编译，并存在跨阶段 barrier；simulation API 将一次性 `initialize_particles` 与每帧 `upload_inputs` 分离，避免 GPU-authoritative 路径每帧回灌整池。renderer-matrix 验收已补充到 `pkg/prism_render_gpudriven/tests/particle_renderer_matrix.rs`：Null RHI 检查四种 surface raster 与三种 auxiliary dispatch 的图记录，物理 GPU 检查 Mesh/Ribbon/Beam raster 和 Light/Decal/Volume compute；Mesh 额外覆盖自定义顶点/索引上传及非法几何拒绝。该测试集证明的是 GPU 子闭环，不是完整 Ember/RenderApp 生命周期。
-- `pkg/prism_render_app/src/frame.rs` 新增 owner texture import 的抽取元数据测试，以及当前帧图导入/内置 view 去重测试源码；本轮由于 `/private/tmp` 空间不足，`prism_render_app` 定向测试未进入执行阶段，因此不能把这两项测试记为通过。
+| 入口 | 核查内容 | 不能据此推出的结论 |
+|---|---|---|
+| `pkg/prism_render_architecture/tests/particle_validation.rs` | CPU 确定性/积分参考、容量/compaction、事件背压、OIT 溢出和结构化报告；ignored CPU pool benchmark；CSV readback parity 与 PPM golden 门禁 | CPU 测试不是物理 GPU parity；外部 CSV/图像门禁无真实产物不能判通过；CPU compaction benchmark 不是 GPU simulation+render benchmark |
+| `pkg/prism_render_gpudriven/src/gpu_simulation_tests.rs` | 五阶段图序/barrier、force/积分器/解析碰撞 parity、初始化与逐步输入，以及当前 simulation ABI 相关测试 | 旧布局下的硬件通过记录不覆盖新 64B pool/topology，也不覆盖 RenderApp 或场景 depth/SDF/RT |
+| `pkg/prism_render_gpudriven/src/particle/simulation_bridge.rs` 中测试 | GPU gather/count/prefix/scatter、route table/diagnostics、input count、设备/ABI/容量拒绝及物理 readback | 单独 bridge 通过不等于完整应用生命周期或 renderer 材质/视觉验收 |
+| `pkg/prism_render_gpudriven/tests/particle_renderer_matrix.rs` | 独立 emitter ranges/sort/indirect/material、surface raster/auxiliary dispatch、自定义 Mesh、HDR/reversed-depth；四种 surface 的接触/部分分离/充分分离/后方/clear0、关闭 fade、HDR/alpha 与只读深度不变回归；另有 simulation→Ribbon/Beam 槽复用及 birth/strip/scatter 边界 | 直接构造输入与真实 simulation 入口须分别看待，不能单独证明完整 RenderApp；受限 soft depth 不覆盖通用透视，当前快照仍待主线执行 |
+| `pkg/prism_particle_app/src/{lib,render_authoring}.rs` 中测试 | 多 consumer/Mesh/style/共享 RibbonId 校验、作者配置 lifecycle 冻结/reset、配置/fixed dt/seed 提取、bootstrap、相同输入压缩、pause/disable/重复 extract、backlog/历史淘汰和错误可观察性 | 仅主世界/提取测试不证明 GPU 命令、物理恢复或性能 |
+| `pkg/prism_render_app/src/particle.rs`、`frame.rs` 中测试 | 作者 renderer/material 进入 bootstrap、多 consumer 共用 bridge SSA 而独立 material/draw、真实 birth 拓扑、容量包络/Fabric、参数保真、插件保留主世界配置、恢复预算撤销/最新 lifecycle、owner texture import；另有物理 GPU input 消费/恢复入口 | 测试源码存在或 Null RHI 图记录不等于当前硬件恢复/图像通过；当前快照编译状态与串行执行结果由主线提供 |
+| `pkg/prism_render_architecture/src/particle/shading_closure_codegen.rs` 中测试 | closure 调用片段、Hybrid combine、按需 binding 与去重 | 代码生成断言不证明共享材质/真实光照的 draw kernel 已运行 |
+| `pkg/prism_render_app/examples/native_particles.rs` | 原生 headless Mesh+Ribbon/Beam、多 consumer Fabric/indirect/visible/birth/槽复用/HDR 读回入口及 CPU oracle 测试，见 §34.1 | 不是完整插件/窗口应用、视觉 golden 或性能结果；本轮未执行 |
+| `pkg/prism_render_gpudriven/tests/particle_gpu_benchmark.rs` | ignored 的驻留真实 GPU simulation→bridge→renderer 规模门禁，容量可选 `100000/1000000/10000000`；导入 Sprite 与持续回收 Ribbon/Beam workload、预热/多样本、状态/route/indirect/HDR 像素及 birth 证据 | 非完整 renderer-matrix、真实碰撞/透明 OIT 压力或 GPU timestamp benchmark；尚无本轮性能数字 |
 
-已执行定向格式检查与 `cargo test -p prism_render_architecture --test particle_validation --no-fail-fast`，默认测试通过。当前记录不声称物理 GPU parity、实际图像回归或性能数字已通过：这些仍需要粒子 GPU 渲染路径输出真实 readback/图像，并在目标设备上执行对应 ignored 门禁。
+CSV 门禁通过 `PRISM_PARTICLE_GPU_READBACK` 和 `PRISM_PARTICLE_GPU_DT` 读取真实 GPU 产物与 dt，图像门禁通过 `PRISM_PARTICLE_IMAGE` / `PRISM_PARTICLE_GOLDEN` 读取真实图像；缺少产物不能用 CPU 自算或空图冒充。物理 GPU 验证须启用 `PRISM_REQUIRE_GPU=1`，避免无 adapter 的 skip 被当作硬件通过。
 
-RenderApp 粒子接线复核（2026-10-21）：当前未提交的 `pkg/prism_render_app/src/particle.rs` 改动新增了 GPU stage/bridge/renderer 的帧图接线和 Fabric 物理资源绑定；源码检查同时确认 bridge 目前只按 emitter ID 校验 route 存在，CPU snapshot 的 `active_start/particle_count` 尚未对应 GPU compact list 的实际 emitter 分段。`cargo test -p prism_render_app --lib particle::tests:: --no-fail-fast` 本轮在依赖编译阶段因仓库 `target` 磁盘不足（`No space left on device`）中止，未进入粒子测试，不能记为通过或代码失败。当前帧输入仍传空 forces/colliders 和默认 simulation 参数；emitter 生命周期、GPU compact 后的独立 emitter ranges/draw、device recovery 与完整 RenderApp 端到端验收继续列为未完成项。
+### 39.2 当前验证状态：定向结果与完整验收分离
 
-GPU 力场实现与验证更新（2026-10-21）：修正 `particle_sim_stages.wgsl` 对 CPU force contract 的偏差，包括重力井在中心附近的 epsilon 软化、退化 Vortex/Orbital 轴、有限值分量清理、力项非有限贡献隔离、curl-noise 插值与浮点运算顺序，以及 turbulence seed/octave 作为原始 `u32` bit pattern 的 ABI 编码。新增覆盖 12 类力、4 种 falloff、权重/门限/禁用项、退化与非有限参数、近中心 gravity well 和三种积分器的物理 GPU 对照测试；另有 seed/octave 高位精确 ABI 回归。使用 `CARGO_TARGET_DIR=/private/tmp/prism-particle-verify-20261021 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -j 2 -p prism_render_gpudriven --lib gpu_simulation::tests:: --no-run` 成功编译后，在 `PRISM_REQUIRE_GPU=1` 下运行同一测试二进制，10 项全部通过（含硬件 GPU force-library parity、积分器 parity 和 shader/ABI 检查）。这是仿真力场子系统的定向硬件证据，不代表碰撞/SDF、完整 ECS/App 生命周期、renderer matrix 或性能/画面目标已通过。
+- 本次仅核对源码并修订文档，不运行 Cargo、物理 GPU 测试或 benchmark，不新增通过数字。主线已报告当前日志中的 `soft_depth_material_preserves_uniform_layout_and_rejects_invalid_distances` 单元测试通过；这是主线提供的定向证据，本次未独立重跑，不覆盖实际深度采样、四种 surface raster 或完整物理 GPU 矩阵。此前各轮的测试数字属于各自旧快照，不能合并为当前总数；待主线提供最终结果再更新。
+- 主线已报告旧 gpudriven 快照有物理 GPU 通过记录；**48B renderer input / Ribbon 拓扑及随后 64B simulation pool 的新快照尚待统一重跑**。旧 force/解析碰撞、Ember compute、renderer 子闭环证据不外推到本次布局变更。
+- 本轮未编译确认当前构建状态，旧 scheduler 报错及磁盘/adapter 记录不再作为当前阻塞断言；既不由历史失败推断仍失败，也不由源码更新推断构建或硬件测试已通过。
+- 当前已有持久 checkpoint＋完整日志尾部，历史预算耗尽改为背压，不能沿用旧版“淘汰前缀后恢复资格撤销”的描述。下面的定向结果不替代长时间、多平台或完整 RenderApp 的无损恢复验收。
+- 仍无本轮可发布的完整 RenderApp 视觉 golden、生产场景/平台压力、规模性能或实际 VRAM residency 结论。文档中的预算数字均是设计或显式配置，不是测量结果。
 
-GPU 解析碰撞一致性更新（2026-10-21）：CPU reference 与 WGSL 统一了非单位平面的法线/偏移归一化、无效粒子半径、AABB 内部及退化盒体接触、退化胶囊、SDF 样本梯度回退、最深接触及等深接触的字典序决胜，以及反弹/摩擦参数清理；修复浅接触或零深度盒体接触被初始 miss 覆盖的问题。`cargo test -j 2 -p prism_render_architecture --lib particle::collision::tests:: -- --nocapture` 在独立 target 下通过 29 项。对同一当前构建的 `prism_render_gpudriven` 库测试二进制设置 `PRISM_REQUIRE_GPU=1`，在 Apple M2/Metal 上串行通过全部 53 项；其中新增碰撞测试覆盖 25 组 collider 输入、14 个粒子、3 组响应参数、连续 3 帧的驻留 GPU 状态。位置/速度按相对数值容差比较，首帧事件严格一致；后续帧仅在经坐标/几何尺度约束的 32-ulp 接触边界允许事件位差异，深穿透、分离和无效几何不享有该例外。该验证不等于纹理 SDF/depth/RT 场景碰撞、完整 RenderApp 生命周期或生产性能已完成。
+2026-10-22 已独立核对的主线日志如下；每行只覆盖对应过滤器/快照，不合并为整个粒子系统的通过总数。GPU 两行使用 `PRISM_REQUIRE_GPU=1`，不以无 adapter 的跳过充当通过。复现均使用 offline、`-j1`、关闭 incremental/debug info 的任务专用 target。
+
+| 验证范围 | 结果 | 日志 |
+|---|---|---|
+| `prism_render_gpudriven --lib gpu_simulation` | 27 passed / 0 failed / 0 ignored；包括当前 64B ABI、分层扫描、checkpoint 在 K/K+1 间捕获及恢复后下一 tick 状态 | `/private/tmp/prism-particle-simulation-20261022-r5.log` |
+| `prism_render_driver_wgpu --lib async_readback` | 12 passed / 0 failed / 0 ignored（含 6 个物理 GPU 测试）；异步范围校验、队列位置快照、取消及 sticky device-loss | `/private/tmp/prism-particle-readback-20261022-r1.log` |
+| `prism_particle_app --lib` | 35 passed / 0 failed；checkpoint 发布、尾部保留、生命周期与背压的主世界测试 | `/private/tmp/prism-particle-app-checkpoint-20261022-r2.log` |
+| RenderApp checkpoint 定向过滤器 | 6 passed / 0 failed；受控完成、暂停/禁用/无相机、失效身份/失败结果与恢复 | `/private/tmp/prism-particle-renderapp-checkpoint-20261022-r1.log` |
+| `CARGO_NET_OFFLINE=true bash tools/check_particle_dependency_boundary.sh` | 依赖门禁通过；覆盖 all-features/all-targets 与 normal/build/dev 的 Bevy 禁入检查，不替代编译/运行 | `/private/tmp/prism-particle-boundary-20261022-r1.log` |
+
+### 39.3 GPU 规模 benchmark 的口径与执行入口
+
+benchmark 使用全量驻留 shards 处理所选总容量，不能静默降规模；硬件、buffer/binding/dispatch 限制或显式内存预算不满足时必须报错，不能 skip 冒充通过。计时区间为 CPU submission 和 CPU observed completed-frame 的墙钟 P50/P95/P99；当前没有 GPU timestamp query，报告必须明确标记不可用。分配报告区分预算估算、RHI 已知 requested buffer payload 与纹理 texel 估算；后端 staging、驱动分配和实际显存驻留未测。
+
+当前 benchmark 的容量预检、初始化与预算使用共享的 64B `GPU_PARTICLE_STRIDE`，bridge/render readback 使用独立的 48B `PARTICLE_RENDER_INPUT_STRIDE`，simulation control 按 12 words 读取；固定偏移的 readback oracle 对这三个布局值显式断言，后续 ABI 漂移须同步修改。`PRISM_PARTICLE_BENCH_WORKLOAD` 显式选择以下 workload，非法值报错，默认 `imported_sprite`：
+
+| workload | 实际负载与源码门禁 | 边界 |
+|---|---|---|
+| `imported_sprite` | 一次性导入存活 Sprite，无 spawn/death；力场积分、compact/input/route/visible/indirect 与 shard 容量一致性和像素读回；simulation/render topology tail 为零 | 不覆盖非零 RibbonId/birth 或槽位重用 |
+| `recycled_ribbon` | 每 strip 四槽、非零 RibbonId、固定步 GPU spawn/death/reuse，真实 birth 跨 u32 低位进位；持续执行满容量 simulation dispatch、拓扑排序及 Ribbon raster | 活跃占用按周期为 75–100%，不是始终容量等于 live count；无 forces/colliders，重叠不透明 strips，不代表真实透明场景 |
+| `recycled_beam` | 同样的四槽生命周期与 birth 门禁，改用 Beam raster 与其像素 oracle | 与 Ribbon 相同的合成负载限制，不覆盖完整 Mesh/auxiliary/OIT 矩阵 |
+
+strip 的小型生命周期读回在每帧计时区间外执行，包含最初实际 GPU birth 跨低位边界、死亡 tombstone 保持身份以及槽复用换新 birth 的检查；预热后的详细证据要求 bootstrap 粒子已全部死亡，读取实际 GPU-born simulation/bridge/visible 数据，检查按 birth 而非池槽/scatter 排序、route/indirect/live count 和 HDR 像素，采样结束再检查各槽 birth 已更新。跨 strip 原子分配顺序不固定，oracle 检查真实 reservation 区间而非伪造固定 claim 顺序。没有逐帧 CPU pool/renderer-input 回灌。这些是可执行门禁，不是本轮结果。
+
+下面是供主线选择预算后执行的命令示例，**本轮未执行**；`4096` MiB 是显式准入预算，不是设备可用显存保证。选择容量后须按当前 ABI 的预检估算与设备实际余量设置预算，不能复用旧 stride 的估算结论：
+
+```sh
+PRISM_REQUIRE_GPU=1 \
+PRISM_PARTICLE_BENCH_CAPACITY=100000 \
+PRISM_PARTICLE_BENCH_WORKLOAD=recycled_ribbon \
+PRISM_PARTICLE_BENCH_VRAM_MIB=4096 \
+cargo test -p prism_render_gpudriven --release --test particle_gpu_benchmark \
+  physical_gpu_simulation_bridge_renderer_benchmark -- \
+  --exact --ignored --nocapture --test-threads=1
+```
+
+将 workload 改为 `imported_sprite` 或 `recycled_beam` 可选择其余负载；将容量改为 `1000000` 或 `10000000` 可选择其余规模。每个 workload×容量都需要独立通过容量、内存与 readback 门禁后才有可报告结果。默认预热为 Sprite 5 帧、strip 10 帧（strip 至少 10），默认采样 31 帧，可用 `PRISM_PARTICLE_BENCH_WARMUP` / `PRISM_PARTICLE_BENCH_SAMPLES` 配置；逐帧等待完成，queue depth=1，不是流水吞吐测量。`PRISM_PARTICLE_BENCH_MAX_SUBMIT_P99_MS` / `PRISM_PARTICLE_BENCH_MAX_COMPLETED_P99_MS` 是可配置的 smoke 门槛，默认不代表目标硬件性能预算。当前快照编译/执行结果仍待主线验证，不以文档示例替代实际结果。
 
 ### 39.4 作者图后台编译与不可变发布
 

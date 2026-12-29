@@ -34,7 +34,7 @@
 
 ```text
 MaterialX / glTF / Bevy StandardMaterial
-        │  import.rs: adapt_openpbr_surface → import_openpbr_surface（只认 OpenPBR 词汇表，其余报错）
+        │  import.rs: adapt_openpbr_surface（只认 OpenPBR 词汇表，其余显式报错）
         ▼
 über 参数块（surface.toml: core words + 各 lobe words）    ← 参数的「布局与契约」真相源
         │  material_unpack.wesl / surface.rs：解包成同一个 SurfaceSample

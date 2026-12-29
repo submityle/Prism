@@ -1,0 +1,17 @@
+{
+  "schema": 2,
+  "kind": "ecs-controlled-performance-policy",
+  "sampling": {
+    "process_runs": 5,
+    "samples_per_process": 101,
+    "warmups_per_process": 5,
+    "process_execution": "serial_fresh_cargo_test",
+    "percentile_method": "nearest_rank",
+    "aggregation": "max_per_process_percentile"
+  },
+  "percentiles": {
+    "p50": {"max_regression_percent": 10.0},
+    "p95": {"max_regression_percent": 15.0},
+    "p99": {"max_regression_percent": 20.0}
+  }
+}

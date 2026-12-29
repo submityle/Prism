@@ -780,7 +780,7 @@
 - **算法要点**：把 visibility→material classify→material shade→lighting 的分发从 CPU 预录命令改为 **GPU 自驱 work graph**：上游节点动态产出下游工作项（如 vis-buffer 分箱后按材质桶 fan-out 着色节点，mesh node 直接产出微三角），消除往返 CPU 的 indirect 分发与过度保守的 worst-case 分配；与 bindless 堆 + SER（§6.12）协同提高着色相干。`prism_render_architecture/work_graph/`（5 文件）已有骨架，本赛道补齐节点图编排与材质桶 fan-out。
 - **预算**：work graph 调度省 CPU 录制与 indirect 读回；节点 backing 内存按峰值估算封顶；无硬件 work graph 平台降级为经典 indirect + 多 pass。
 - **效果**：GPU-driven 管线端到端自驱，材质分箱着色相干、空桶零开销；超大场景分发不再被 CPU 命令录制瓶颈。
-- **落点**：`prism_render_architecture/work_graph/`（节点图）+ `gpu_scene/` + `material/`（材质桶 fan-out）+ `frame_graph/`（降级路径）。
+- **落点**：`prism_render_architecture/work_graph/`（节点图）+ `gpu_scene/` + `material/`（材质桶 fan-out）+ `prism_render_graph/frame_graph/`（降级路径）。
 - **验收**：work graph 与经典 indirect 多 pass 结果逐像素一致；空材质桶无 launch 开销；降级路径 parity；节点 backing 不溢出封顶。
 
 #### 14.2.7 物理 — IPC 无穿透摩擦接触 + ABD 刚软统一（纯经典数值）　【移交专属引擎 · 仅渲染侧集成视角，不构成本渲染引擎路线图；本体规范见各自专属引擎文档】
@@ -1031,7 +1031,7 @@
 - **算法要点**：① 用上一帧亮度 / 边缘 / 运动分析生成每 tile 着色率图（SRI：1×1 / 1×2 / 2×2 / 2×4 / 4×4），平滑 / 低频 / 外围降率，高频 / 边缘 / 中心保 1×1；② 结合 motion / reactive mask 保护锐利分段（与 NPR reactive 协同）；③ 可叠 per-draw / per-primitive 率；④ 时序累积 + TSR 上采样掩盖降率伪影。纯图像统计（Sobel / 亮度方差）驱动，无学习路径。
 - **预算**：SRI 生成为轻量 compute；着色节省目标 15–40% 像素着色工作量，几何 / 深度不受影响。
 - **效果**：在不可见处省着色换帧时间 / 功耗，等画质下更高帧率或把预算让给 GI / 反射。
-- **落点**：`prism_render_architecture`（SRI 生成 pass + frame_graph 资源）+ `render_scene`（VRS attachment 绑定）+ `temporal_upscale`（reactive 协同）。
+- **落点**：`prism_render_architecture`（SRI 生成逻辑）+ `prism_render_graph/frame_graph`（pass 资源声明）+ `render_scene`（VRS attachment 绑定）+ `temporal_upscale`（reactive 协同）。
 - **分级 / 验收**：⬜（vrs/shading_rate 实测 0）。验收：VRS 结果与全率 1×1 参考的 SSIM/FLIP 在阈值内；降率区无可见块状；关闭 VRS 可回退逐像素 golden。
 
 #### 17.1.3 GTAO 水平基环境光遮蔽 + 弯曲法线 + 镜面遮蔽 + 多次反弹补偿
@@ -1112,7 +1112,7 @@
 - **算法要点**：① 把「材质 × 顶点工厂 × pass × 混合/深度状态」的 PSO 置换集合在**加载期 / 关卡切换期并行预编译**，运行期命中缓存零编译；② 置换来源 = `shader_package/permutation.rs` 现有置换枚举 + 运行期收集的「缺失 PSO」反馈清单（下次预热合并）；③ 管线缓存可**磁盘持久化 + 跨会话复用**，带驱动/设备指纹失效校验；④ 无硬件管线库平台降级为后台线程异步编译 + 占位 PSO + 完成前跳过该 draw（不阻塞主线程）。纯工程调度与缓存管理，无任何学习路径。
 - **预算**：预热在加载屏 / 后台计算队列，运行期编译时间趋零；缓存磁盘占用按置换数封顶 + LRU 淘汰；预热并行度随核数伸缩。
 - **效果**：**首见材质 / 首次特效不卡顿**（AAA 公认的「shader comp stutter」顽疾根除）——顶级次世代 AAA 的帧稳定性刚需。
-- **落点**：`prism_render_architecture/shader_package/`（置换枚举 + 预热编排 + 磁盘缓存，现有 registry/manifest/permutation/state 5 文件深化）+ `frame_graph/`（降级异步路径）。
+- **落点**：`prism_render_architecture/shader_package/`（置换枚举 + 预热编排 + 磁盘缓存，现有 registry/manifest/permutation/state 5 文件深化）+ `prism_render_graph/frame_graph/`（降级异步路径）。
 - **分级 / 验收**：⬜（`shader_package/` 置换骨架在，PSO 预热 / 磁盘缓存 / 缺失反馈实测 0）。验收：预热后运行期 PSO 编译次数 = 0（埋点计数）；冷启动 vs 热缓存首帧稳定度对比无 hitch；设备指纹变更后缓存正确失效重建；降级异步路径与同步路径最终像素一致。
 
 #### 18.1.2 可见性缓冲 / RT 光线微分纹理 LOD — ray cone / ray differentials（抗纹理走样）

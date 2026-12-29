@@ -80,12 +80,12 @@ fallback:
 | 1. 导入/插值 | groom 导入归一化（guide 弧长重采样到定长控制点 + per-strand 属性携带）→ guide→render strand 插值（丛聚/卷曲/frizz/随机化） | UE5 Groom / Alembic | **已落** `hair/groom_import.rs`（导入弧长重采样，喂 dynamics/interpolation）+ `hair/interpolation.rs`（插值）|
 | 2. Strand 动力学 | guide 的 XPBD sim（边长 + 局部/全局形状约束 + LRA + 代理体碰撞可选） | TressFX | **已落** `hair/dynamics.rs`（→ `deformation::schedule`）+ `hair/collision.rs`（sphere/capsule 代理体）+ `hair/binding.rs`（groom 根绑定蒙皮 scalp，逐帧重解根世界变换）|
 | 3. LOD | 覆盖度选档 + 连续减股 + 跨档 dither 过渡，禁硬切换；Cards 档从 strand 相干帧网格化代理带 | UE5/HairWorks | **已落** `hair/lod.rs` + `hair/transition.rs`（跨档 crossfade + per-strand dither）+ `hair/ribbon.rs`（strand→ribbon/card 网格化）+ `hair/mesh_shell.rs`（Cards→Mesh 最远档矩形箱体管壳，补全 Strands→减股→Cards→Mesh 几何梯）+ `hair/decimation.rs`（重要度加权嵌套抽稀序，修复 stride 采样跨档 pop）+ `hair/density_lod.rs`（guide 几何→binding 重要度传播→importance 抽稀端到端密度 LOD 驱动）|
-| 4. 光栅 | 发丝亚像素 compute 软光栅进 visibility；per-vertex 相干帧供 ribbon/card 宽度 + 各向异性切线 | UE5 Groom / TressFX | **已落** `hair/raster.rs`（挂 `virtual_geometry` 软光栅桶）+ `hair/frames.rs`（双反射 RMF 旋转最小化帧）|
+| 4. 光栅 | 发丝亚像素 compute 软光栅进 visibility；per-vertex 相干帧供 ribbon/card 宽度 + 各向异性切线 | UE5 Groom / TressFX | **已落** `hair/raster.rs`（挂 `virtual_geometry` 软光栅桶）+ `hair/frames.rs`（双反射 RMF 旋转最小化帧）+ `prism_render_scene::hair_raster`（真实 geometry → visibility → deep-opacity → shading producer/consumer 链）|
 | 5. 着色 | HairPbr 闭包（Chiang/Marschner）+ dual-scattering（见 §7）| 影视 BSDF | `material` 的 `HairPbr` closure（不在 hair 内重写）|
 | 6. 透射/自阴影 | deep opacity map / voxel 透射 | UE5/TressFX | **已落** `hair/deep_transmittance.rs`（per-ray 透射服务）+ `hair/deep_opacity_layout.rs`（跨纹素定长层 slab host 打包）|
 | 7. 透明合成 | OIT，走 `HairVisibility` 路径 | TressFX PPLL | **已落** `transparency::routing`（`TransparentKind::Hair`）|
 
-**关键边界**：着色（阶段 5）走材质系统的 `HairPbr` closure，透明（阶段 7）走共享 OIT——毛发模块**不重写**着色与透明，只产几何、形变与透射。sim/LOD/光栅落"compute 可移植"桶，可 CPU golden。
+**关键边界**：着色（阶段 5）走材质系统的 `HairPbr` closure，透明（阶段 7）走共享 OIT——毛发模块**不重写**着色与透明，只产几何、形变与透射。sim/LOD/光栅落"compute 可移植"桶，可 CPU golden。当前 `prism_render_scene::hair_raster` 已把真实生产消费者闭环接起来：`HairRenderWorldOwner` 投影出的段上传到 `SceneRhi`，依次经过 geometry producer、visibility depth/resolve/publish、deep-opacity consumer、shading consumer；每阶段共享真实 storage allocation/bind-group/dispatch，完成后对 geometry、visibility、deep-opacity、shading 做受 completion 保护的 readback。
 
 ---
 

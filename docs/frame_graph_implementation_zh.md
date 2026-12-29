@@ -7,7 +7,7 @@
 ## 唯一 authority 与受检入口
 
 - `prism_render_graph::compile::kernel` 统一 SSA、RAW/WAR/WAW、确定性拓扑、生命周期与 checked first-fit；queue batches 由 `compile::schedule::queue_batches` 派生。
-- 可执行 `RenderGraph` 与声明 `frame_graph::GpuFrameGraphBuilder` 共用该内核；`prism_render_architecture::frame_graph` 只重导出，不维护第二份 compiler。
+- 可执行 `RenderGraph` 与声明 `prism_render_graph::frame_graph::GpuFrameGraphBuilder` 共用该内核；Architecture 不再暴露旧 frame-graph re-export，也不维护第二份 compiler。
 - `GraphLimits`、`try_*` admission 在缩窄 ID、增长表、修改版本或运行 pass setup 前检查。拒绝访问不改该操作的 usage/version/access table；这是单操作原子性，不是用户 setup closure 的全事务回滚。
 - `ExecutionPlan` 暴露逐访问 `CompiledAccess { resource, input_version, output_version }`、logical barriers、order/liveness/position 与 queue batches。`LogicalResource::Texture / Buffer` 保持各自 namespace，不以同数值索引冒充同一资源。
 - driver StateTracker lower 具体 layout、子资源及 imported 入口/出口状态，不重新求解 SSA。logical queue batches 不等于物理多队列提交。

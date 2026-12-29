@@ -1,8 +1,11 @@
 # Prism `pkg/` 各模块 对照设计文档 详细完成度审计
 
-> 审计对象：`pkg/` 下 141 个目录 / **140 个真实 crate**（`pkg/prism_bevy/` 为空目录）；对照对象：`docs/` 下 117 篇设计与实现规范（5.4 MB）。
-> 结论口径：**静态证据**（读码 + grep），未运行 `cargo build` / `cargo test`；所有百分比均由计数的「要求单元」推出，分母随表给出。
-> 审计时间：2025-10（基线 `main @ c3e0de176`）。
+> 审计对象（v4.2）：`pkg/` 下 **167 个目录 / 166 个真实 crate**（`pkg/prism_bevy/` 仍为空目录）；对照对象：`docs/` 顶层 **210 篇** + `refactoring-dev/` 6 篇（合计 7,807,844 + 347,395 字节 = 8,155,239 字节 ≈ 7.78 MiB）。
+> 结论口径：v4 只重算**机器可判定列**（crate 清单、Cargo 消费者图、行数/测试数、文档引用、Bevy 耦合），并**新增 §2.13「Bevy 上游对齐」**（`crates/bevy_*` 62 个 crate → `pkg/` 映射）；§2.1–2.12 的逐单元人工完成度判定**沿用 v1 未重算**，引用时须看标注。v4/v4.1 同样**未运行 `cargo build` / `cargo test`**。
+> **完成度速览（v4.2，详细定义见 §3.1.2）**：Bevy 上游能力面按代码量加权 **~86.6%**（区间 77.2%–96.0%，B 档按半分计）、按模块数 **53.2%**（33/62；剔除 7 个无需移植的壳后 60.0%）、`pkg/` crate 生产接通率 **63.9%**（106/166；默认特性解析口径 59.0%）。**上游一行都没写的只占 4.0%**（A 档 21,339 / 532,949 行）——主要缺口不是「没写」，而是「写了没人接」（60 个零消费者 crate）。
+> **编译状态（v4.2 实测）**：`cargo check` 抽检改动最集中的 5 个 crate，`prism_render_scene` / `prism_render_shading` / `prism_physics_gpu` / `prism_audio_core` 通过（仅 warning），**`prism_render_app` 7 个错误、编不过**——工作树是在途重构。详见 §1.4 / 附录 I。
+> 审计时间（v4 / v4.1 / v4.2 增补）：2026-10-22；基线 `main @ 35218fc56`（`feat(physics): integrate GPU resident MPM surface lifecycle with ECS`）+ 工作树快照（**v4.2 复测 1,119 条 status = 964 M + 16 D + 138 ?? + 1 A**；已跟踪 981 文件 `+63,591/−15,479`、未跟踪 138 项 64,933 行；数值随并行 agent 写入持续漂移）。
+> 历史版本：v1（2026-10-16，`c3e0de176`，140 crate / 59 零消费者 / 30 个 Bevy 耦合）→ v2（2026-10-20，`e5d4791c9` + 工作树，163 crate / 65 零消费者 / 1 个耦合）→ v3（2026-10-21，`b8600e84a` + 工作树，165 crate / 61 零消费者 / 1 个耦合）→ v4（同日，§2.13 Bevy 上游对齐）→ v4.1（§3.1.2 完成度四口径 + §2.13 行数重测）→ **v4.2（本版，§1.4 工作树与编译核验 + 机器列复测）**。各版差异见 **§0.2**，v2 变更见 **附录 E**，v3 变更见 **附录 F**，v4 变更见 **附录 G**，v4.1 增补见 **附录 H**，v4.2 增补见 **附录 I**。
 
 ---
 
@@ -15,7 +18,9 @@
 | **骨架/类型层** | 文档要求的数据结构、trait、模块、函数签名在代码中存在 | 本仓多数模块类型层近乎完备，只看这一轨会得出「接近完成」的错误结论 |
 | **端到端接通层** | 该能力有**非测试**消费者（被 `pkg/*/Cargo.toml` 依赖，或被 `pkg/` 之外的 manifest 依赖/调用），且文档要求的证据（验收/门禁）存在 | 本仓最普遍的失败形态是「类型齐备但没有生产调用者」 |
 
-> 关于「消费者」的实测边界：仓库根 `Cargo.toml` 仍是上游 Bevy 门面包（`name = "bevy"`、`0.20.0-dev`），它对 `pkg/` 的依赖数为 **0**；`src/`、`examples/`、`tests-integration/` 属于该老栈，**并不消费 pkg crate**。`pkg/` 之外真正的消费者只有 4 个 manifest（`benches/`、两个 `os-backends/prism_render_driver_*`、`tools/render_triangle`），合计只拉到 8 个 crate。因此本审计另做了一份**客观机器判定**的全仓反向依赖图（§3.1、§3.2、附录 D）：**140 个 crate 中 59 个（42%）在全仓没有任何消费者**（该计数已把 dev-dependency 计为消费者）。
+> 关于「消费者」的实测边界：仓库根 `Cargo.toml` 仍是上游 Bevy 门面包（`name = "bevy"`、`0.20.0-dev`），它对 `pkg/` 的依赖数为 **0**；`src/`、`examples/`、`tests-integration/` 属于该老栈，**并不消费 pkg crate**。`pkg/` 之外真正的消费者只有 4 个 manifest（`benches/`、两个 `os-backends/prism_render_driver_*`、`tools/render_triangle`），合计只拉到 8 个 crate。因此本审计另做了一份**客观机器判定**的全仓反向依赖图（§3.1、§3.2、附录 D）：**140 个 crate 中 59 个（42%）在全仓没有任何消费者**（v1 口径；v2 复核为 65/163 = 39.9%，v3 复核为 61/165 = 37.0%，v4 复核为 60/165 = 36.4%，**v4.2 复测为 60/166 = 36.1%**，见 §3.1.1；该计数已把 dev-dependency 计为消费者）。
+>
+> **两种口径的差异（v4 新增说明）**：§3.1.1 / 附录 D 采用**声明口径**——`Cargo.toml` 里写了 `path` 依赖即算消费者，与 v1–v3 可直接比较；若改用 `cargo metadata` 的**默认特性解析口径**（`optional` 未启用、且非默认构建目标的依赖不计），v4 零消费者为 70/165 = 42.4%（**v4.2 复测 68/166 = 41.0%**），多出的 10 个是「唯一消费者以 `optional = true` 声明或以 bench-only 引入」的 crate：`prism_camera_ecs`、`prism_diagnostic`、`prism_gdeflate_gpu`、`prism_physics_ecs`、`prism_replication`、`prism_ui_input`、`prism_ui_timetravel`、`prism_virtual_texture_gpu`、`prism_window_winit`、`prism_world_sim`。本版继续用声明口径，避免与历史版本不可比——但**引用「哪些 crate 已接通」时必须两个口径都看**：例如 `prism_physics_ecs` 的消费者是 `prism_render_app` 的 `optional = true` 依赖（feature `physics`），默认构建并不启用。
 
 每个「要求单元」的判定分四档：**落地**（有生产调用者）/ **骨架**（类型或模块存在，无生产调用者）/ **部分**（子情形缺失）/ **未落地**（文档要求但代码没有）。
 
@@ -41,7 +46,56 @@
 - 影响面：上述文件落在 §2.2（`render_fabric/compile.rs`）、§2.3（`prism_render_app/*`、`prism_render_scene/gpu/fabric.rs`、`gpu/rhi.rs`）的对照范围内，因此这两节反映的是**工作树状态**；若需以 `c3e0de176` 为准复核，需先 `git stash`。其余 §2.1、§2.4–§2.12 不受影响。
 - 另注：`docs/refactoring-dev/`、`.mnemon/`、`.idea/` 在 `git status` 中为未跟踪目录。
 
----
+### 0.2 版本对照（v1 → v2 → v3 → v4 → v4.1）
+
+**为什么再出 v4**：v3 落盘（10-21 12:50）之后一天内又有 **116 个提交**，`pkg/` `.rs` **+199,405 行**、`#[test]` **+2,216 个**，`docs/` 顶层从 186 篇增到 **209 篇**（+23 篇）；工作树 status 从 740 条涨到 **900 条**（738 M + 16 D + 146 ??）。v3 的行数、测试数、文档数、状态标记均已过期。v4 同时补两件 v1–v3 都没做的事：**① 把「是否耦合 Bevy」的判定从「有没有 `path` 依赖」细化到「默认依赖闭包是否含 Bevy」；② 新增 §2.13，逐个回答「`crates/bevy_*` 的 62 个上游模块，在 `pkg/` 里有没有相同实现」。**
+
+**方法不变**：只重算机器可判定列（crate 清单、`path` 依赖图解析、行数与 `#[test]` 计数、`docs/` 字面引用、`crates/bevy_*` path 依赖）；§2 的 2.1–2.12 逐单元人工判定**仍未重算**；仍未运行 `cargo build` / `cargo test`。
+
+**v4 基线**：`main @ 35218fc56`（`feat(physics): integrate GPU resident MPM surface lifecycle with ECS`）+ 工作树快照（`git status` 900 条 = 738 M + 16 D + 146 ??；已跟踪 754 文件 `+61,305/−15,048`、146 个未跟踪文件 98,614 行）。
+
+**四版指标**（v4.1 只做增补，未改动下列任何数值）：
+
+| 指标 | v1（`c3e0de176`，10-16） | v2（`e5d4791c9` + 工作树，10-20） | v3（`b8600e84a` + 工作树，10-21） | v4（`35218fc56` + 工作树，10-22） |
+|---|---:|---:|---:|---:|
+| `pkg/` 真实 crate | 140 | 163 | 165（166 目录） | **165**（166 目录，无新增） |
+| `pkg/` `.rs` 行数 | 2,670,701 | 2,818,562 | 2,982,502 | **3,181,907** |
+| `pkg/` `#[test]` | 42,436 | 43,498 | 44,914 | **47,130** |
+| 全仓 `.rs` 行数 | 3,327,586 | 3,475,775 | 3,639,805（`pkg/` 81.9%） | **3,840,402**（`pkg/` 82.9%） |
+| `docs/` 顶层文档 | 117 篇 / 5.4 MB | 135 篇 / 6.4 MB | 186 篇 / 7.29 MB | **209 篇 / 7.22 MiB**（7,566,169 字节；另 `refactoring-dev/` 6 篇 300,442 字节） |
+| crate→crate 声明依赖边 | 320 | 415 | 473 | **493**（v4 去重口径，见附录 D） |
+| 零消费者 crate（声明口径） | 59 / 140（42%） | 65 / 163（39.9%） | 61 / 165（37.0%） | **60 / 165（36.4%）** |
+| 零消费者 crate（默认特性解析口径） | — | — | — | 70 / 165（42.4%） |
+| 依赖 `crates/bevy_*` 的 crate | 30 | 1（18 个 deps） | 1（17 个 deps） | **1（17 个 deps，且全部 `optional`，默认闭包 0）** |
+| `docs/` 中零字面命中的 crate | 6 | 1 | 0 | **0** |
+| 文档侧状态标记（原始出现次数） | ✅475 / 🟡124 / ❌46 / PLANNED 69 | ✅518 / 🟡140 / ❌58 / PLANNED 90 | ✅518 / 🟡145 / ❌55 / PLANNED 93 | ✅**525** / 🟡**159** / ❌**54** / PLANNED **96** |
+| 提交数（自 v1 基线） | 0 | 342 | 343 | **458**（自 v3 起 +116） |
+| 工作树 status 条目 | — | 717 | 740 | **900**（+160） |
+
+**v3 → v4 的变化**：
+
+- **零消费者 61 → 60**：唯一变化是 `pkg/prism_physics_ecs` 被 `pkg/prism_render_app/Cargo.toml` 声明为 `optional = true` 依赖（feature `physics`，默认不启用），按声明口径退出零消费者名单；**声明口径下物理组的零消费者名单清空**（v3 为 1 个），默认特性解析口径下它仍是零消费者。其余 60 个与 v3 逐一相同。
+- **无新增/删除 crate**：165 个与 v3 完全一致；`pkg/prism_bevy` 仍是空目录（0 `.rs`、无 `Cargo.toml`）。
+- **规模增长集中在渲染/物理/编辑器**：`pkg/` +199,405 行（+6.7%）、+2,216 个测试；`docs/` +23 篇。
+- **Bevy 耦合从「有依赖」变为「默认闭包无依赖」**：`prism_render_scene` 的 17 个 `crates/bevy_*` 依赖**全部是 `optional = true`，只在 `legacy-bevy` feature 下启用，`default = []`**（`pkg/prism_render_scene/Cargo.toml:13-29`、`:58`）。按 `cargo metadata` 默认解析图，`pkg` 对 Bevy 的依赖是 **0**——这是 v1 以来第一次做到「默认构建完全不碰 Bevy」，值得单列（§1.3、§3.2）。
+
+**25 个新增 crate（相对 v1）**：`prism_asset_macros`、`prism_physics_ecs`、`prism_particle_app`、`prism_particle_render`、`prism_runtime`、`prism_settings`、`prism_settings_io`、`prism_world_physics_bridge`、`prism_world_physics_cell_runtime`，以及 16 个编辑器 crate `prism_editor_{app,collab,content,core,dock,domains,graph,panels,profiler,reflect,remote,shell,timeline,ui,viewport,world}`。v4 口径下其中 **7 个仍为零消费者**（v3 为 8 个）：`prism_editor_{app,collab,domains,remote}`、`prism_runtime`、`prism_settings_io`、`prism_world_physics_cell_runtime`；`prism_physics_ecs` 已被 `prism_render_app` 消费。
+
+**v2 → v3 的接通变化（历史，未重算）**：5 个 crate 由零消费者转为有消费者（`prism_camera_ecs`、`prism_editor_graph`、`prism_editor_timeline`、`prism_particle_app`、`prism_ui_hotreload`）；新增零消费者 1 个（`prism_runtime`）；净 −4。文档侧 `prism_physics_ecs` 也被新增文档覆盖，零命中 crate 归零。
+
+**v4 新增维度：Bevy 上游对齐**（详见 §2.13）。62 个 `crates/bevy_*` 逐个映射到 `pkg/` 后：**真空白 6 个**（`bevy_animation`、`bevy_sprite`、`bevy_sprite_render`、`bevy_gltf`、`bevy_clipboard`、`bevy_gilrs`）、**部分覆盖 16 个**、**已有对应 33 个**、**壳/无需移植 7 个**。这推翻了仓库里两份旧文档的乐观表述：`docs/prism_bevy_refactor_plan_zh.md` §4.5 的 Q 类 12 个「`pkg/` 暂无覆盖」中 **9 个已过期**（7 个 B 档、2 个 C 档：`bevy_camera_controller`→`prism_camera_rig`、`bevy_remote`→`prism_editor_remote`），真空白只剩 3 个，另加 Q 表外 3 个（`bevy_gltf`/`bevy_clipboard`/`bevy_gilrs`）。
+
+**v4.2 增补（同日，复测）**：用户指出「未提交」后实测工作树：1,119 条 status（964 M / 16 D / 138 ?? / 1 A）、已跟踪 981 文件 `+63,591/−15,479`、未跟踪 138 项 64,933 行；**`prism_render_app` 当前编译失败（7 个错误）**，另 4 个受改动影响最重的 crate 通过——工作树是在途重构而非可提交状态。机器列复测：**166 个真实 crate**（167 目录）、`pkg/` `.rs` 3,250,189（+68,282）、`#[test]` 47,709（+579）、`docs/` 210 篇 7,807,844 字节、零消费者 **60/166 = 36.1%**、默认特性解析口径 **68/166 = 41.0%**、接通率 **106/166 = 63.9%**、状态标记 ✅522/🟡160/❌55/PLANNED 96。新增 **§1.4** 与 **附录 I**。
+
+**v4.1 增补（同日）**：补上原 v4 缺的两件事——① §2.13 的行数全部改按 `crates/bevy_*/src/**/*.rs` 的 `wc -l` 原始行数重测（合计 **532,949**，与 §1.1 的 `crates/bevy_*` 行数一致，可交叉校验；原「513,412」是旧文档混合口径），C 档表补「行数」列；② 新增 **§3.1.2**，给出四个带定义的完成度（模块数 53.2%、B 折半 74.5%、代码量加权 86.6%、crate 接通率 63.6%），并把「没有单一总完成度」写成显式结论。分档行数：A 21,339（4.0%）/ B 99,572（18.7%）/ C 408,196（76.6%）/ D 3,842（0.7%）。
+
+**仍未改变的结构性结论**（v1–v4 一致）：`pkg/` 与 `crates/bevy_*` 仍是两套互不消费的平行世界；仓库根 `Cargo.toml`（`name="bevy"`, `0.20.0-dev`）对 `pkg/` 依赖数为 0；`pkg/` 之外仅 4 个 manifest 消费 pkg crate（合计 8 个 crate）；无任何应用装配 `pkg/`。`prism_render_scene` 仍是唯一「声明了 Bevy 依赖」的 crate，且仍零消费者——**但依赖已全部 `optional`，默认闭包不再耦合 Bevy**（v4 定性变化）。
+
+**v1 反例中已关闭/部分关闭的**（详见 §3.3.1）：
+
+- **已关闭 #11（物理 M10/M13/M14/M15）**：`RagdollBuilder`（`pkg/prism_physics_core/src/joint/ragdoll/mod.rs:351`）、`reduced/`、`snap_align`（`dynamics/assembly.rs:1717`）、`tests/articulation_topology_m14_m15.rs` 均已在当前工作树出现（多为未提交）。
+- **部分关闭 #10（资产派生宏）**：新增 `pkg/prism_asset_macros`（`src/{expand.rs,lib.rs}`），但 `prism_asset` 对 `prism_reflect` 仍 0 依赖。
+- **部分关闭 §3.2 #5 的 `ui_render_backend` 例**：`gpu` feature 已被 `pkg/prism_editor_app/Cargo.toml:34` 的 `desktop` feature 启用，不再是「全仓无 feature 启用」。
 
 ## 1. 全局盘点
 
@@ -49,37 +103,96 @@
 
 | 项目 | 数量 |
 |---|---:|
-| `pkg/` 目录数 / 真实 crate 数 | 141 个目录，**140 个是真实 crate**（均有 `Cargo.toml`，且均为 workspace 成员）；`pkg/prism_bevy/` 是**空目录**（`src/`、`tests/` 皆空，0 个 `.rs`，无 `Cargo.toml`） |
-| `pkg/` `.rs` 行数 | 2,670,701 |
-| 全仓 `.rs` 行数（不含 `target/`） | 3,327,586（`pkg/` 占 80.3%，`crates/bevy_*` 老栈 532,949） |
-| `pkg/` `#[test]` 数 | 42,436 |
-| `docs/` 文档数 / 体量 | 117 篇 / 5.4 MB |
-| 显式「验收/门禁」表格行 | 143 行（`refactoring-dev/05` 独占 53 行） |
+| `pkg/` 目录数 / 真实 crate 数 | **167 个目录，166 个是真实 crate**（v4.2 复测；v4 读数 165，差额见附录 I；`pkg/prism_bevy/` 仍是**空目录**，`src/`、`tests/` 皆空，0 个 `.rs`，无 `Cargo.toml`） |
+| `pkg/` `.rs` 行数 | **3,250,189**（v4 3,181,907，+68,282 = +2.1%；含 93 个未跟踪新 `.rs`） |
+| 全仓 `.rs` 行数（不含 `target/`） | **3,908,773**（`pkg/` 占 **83.2%**，`crates/bevy_*` 老栈 **532,967**，随并行改动 ±18 行漂移） |
+| `pkg/` `#[test]` 数 | **47,709**（v4 47,130，+579） |
+| `docs/` 文档数 / 体量 | **210 篇顶层**（另 `refactoring-dev/` 6 篇）/ 7,807,844 + 347,395 字节 = **8,155,239 字节 ≈ 7.78 MiB** |
+| 显式「验收/门禁」表格行 | 143 行（v1 口径，v2–v4 未重算；`refactoring-dev/05` 独占 53 行） |
 
 ### 1.2 文档与代码的覆盖关系
 
-- **有 crate 无文档**：6 个 crate 在 `docs/` 中零字面命中 —— `prism_ray_reorder_gpu`、`prism_radiance_cascades_gpu`、`prism_motion_gpu`、`prism_dmm_gpu`、`prism_dmm`、`prism_audio_codec`。其中 `prism_audio_codec` 已确认是**孤儿**：主文档 0 次提及、§39 表不列、且无任何 crate 依赖它。
+- **有 crate 无文档**：v4 中 **0 个** crate 在 `docs/` 中零字面命中（v3 为 0，v2 仅 `prism_physics_ecs` 1 个）。v1 记录的 6 个（`prism_ray_reorder_gpu`、`prism_radiance_cascades_gpu`、`prism_motion_gpu`、`prism_dmm_gpu`、`prism_dmm`、`prism_audio_codec`）已在 v9–v12 光照/材质系列文档中被补提；其中 `prism_audio_codec` 仍是**孤儿**：主音频文档 0 次提及，且无任何 crate 依赖。
 - **有文档无同名 crate ≠ 缺口**：`docs/` 中大量文档名是**机制名**而非 crate 名（如 `prism_gi_lumen_design_zh.md` 落在 `prism_render_scene`）。按文件名机械匹配会严重高估缺口，故本审计按「文档章节 → 机制 → crate」语义归位。
-- **文档自述状态**：`docs/` 中 ✅ 475 处、🟡 124 处、❌ 46 处、`PLANNED` 69 行。这些是**文档侧自述**，本审计逐条回代码核验，并把「文档标 ✅ 但代码查无实现」单列为反例。
+- **文档自述状态**（原始出现次数，含正文与表格）：`docs/` 顶层 **210 篇**中 ✅ **522** 处、🟡 **160** 处、❌ **55** 处、`PLANNED` **96** 处（v4.2 复测；v4 为 525/159/54/96，v3 为 518/145/55/93，v2 为 518/140/58/90，v1 为 475/124/46/69）。这些是**文档侧自述**，本审计逐条回代码核验（v4 复核见 §3.3.1），并把「文档标 ✅ 但代码查无实现」单列为反例。
 
 ### 1.3 与 Bevy 老栈的耦合（完成度的独立维度）
 
-30 / 140 个真实 crate 仍依赖仓库内 `crates/bevy_*` fork（该目录是上游原版 Bevy crate，如 `crates/bevy_math` 自述 `version "0.20.0-dev"`、`repository github.com/bevyengine/bevy`，并传递依赖 `bevy_reflect`）：
+**声明口径仍是 1 / 166，但默认依赖闭包已经归零（v4 定性变化）。**
+
+**1 / 166** 个真实 crate 在 `Cargo.toml` 里仍声明依赖仓库内 `crates/bevy_*` fork（v1 基线时为 30/140；v2 起已基本完成脱钩；该目录是上游原版 Bevy crate，如 `crates/bevy_math` 自述 `version "0.20.0-dev"`、`repository github.com/bevyengine/bevy`）：
 
 | 类别 | crate 数 | 说明 |
 |---|---:|---|
-| 仅依赖 `bevy_math`（纯数学类型，机械替换） | 27 | 音频系 24 个 + `prism_render_shading`、`prism_physics_gpu`、`prism_asset` 等；典型用法是 `use bevy_math::ops` 取确定性 f32 超越函数 |
-| 依赖 2 个及以上 `bevy_*`（需换地基重接） | 3 | `prism_render_scene`（19 个：app/asset/camera/color/core_pipeline/derive/ecs/image/light/log/material/math/mesh/pbr/platform/render/shader/tasks/transform）、`prism_render_material`（6 个：asset/color/image/material/math/pbr）、`prism_render_visibility`（4 个：camera/math/shape/transform） |
+| 仅依赖 `bevy_math`（纯数学类型，机械替换） | 0 | v1 的 27 个已全部迁到 `prism_math`（该 crate 现被 **47** 个 crate 依赖，见附录 D.2） |
+| 依赖 2 个及以上 `bevy_*`（需换地基重接） | 1 | `prism_render_scene`（17 个：app/asset/camera/color/core_pipeline/derive/ecs/image/log/material/math/mesh/pbr/platform/render/shader/transform；v2 时 18 个，`bevy_tasks` 已改用 `prism_tasks`） |
 
-（计数由 `pkg/*/Cargo.toml` 中 `crates/bevy_*` path 依赖解析得出，已排除 `description` 字符串等假阳性，二者合计 30，无第三类。）
+**v4 关键发现：这 17 个依赖全部是 `optional = true`，只在 `legacy-bevy` feature 下启用，且 `default = []`。**
+
+- `pkg/prism_render_scene/Cargo.toml:13-29` 的 17 条 `[dependencies]` 均带 `optional = true`；同文件 `:58` 起 `[features] default = []`，`legacy-bevy` 聚合这 17 个 optional 依赖。
+- 因此按 `cargo metadata` 的**特性解析口径**，`pkg` 对 `crates/bevy_*` 的耦合是 **0**——**默认依赖闭包已完全不含 Bevy**。该文件注释原文：「the shipped Prism scene and particle contracts have a Bevy-free dependency closure」。
+- 对完成度的含义：v3 说「`prism_render_scene` 仍是唯一耦合 Bevy 的 crate」在**声明口径**下成立，但已不再是「换地基才能用」的阻塞项——不启用 `legacy-bevy` 时它不拉任何 Bevy crate。真正的遗留是**该 feature 下的旧路径仍在、零消费者、且没有任何测试/CI 组合启用它**（v4 未运行构建，故未验证 `legacy-bevy` 是否仍可编译）。
+
+（计数由 `pkg/*/Cargo.toml` 中 `crates/bevy_*` path 依赖解析得出，已排除 `description` 字符串等假阳性。v1 的 27+3=30 中 29 个已完成脱钩，`prism_render_scene` 是唯一仍声明 2+ 耦合者，但已全部 optional。）
 
 `prism_audio_bevy` 已退化为纯重导出 facade（187 行，仅依赖 `prism_audio_ecs`，无 Bevy 运行时依赖）；而 `prism_bevy` **已被清空成空目录**（`pkg/prism_bevy/` 下 `src/`、`tests/` 皆空，无 `Cargo.toml`）。需注意这不是文档与代码矛盾——`docs/prism_bevy_refactor_plan_zh.md:30,184,241-242` 明确记载旧桥接「✅ 完成并退役」，空目录是退役残留；**真正的缺口是同文档 §6（`:170`）规定的替代集成 crate `prism_bevy`(渲染) / `prism_bevy_ui` / `prism_bevy_audio` / `prism_bevy_physics` 四个全部不存在**（「退役了旧的、没建新的」）。
+
+---
+
+### 1.4 工作树状态与编译核验（v4.2 新增）
+
+前三版的机器列都是对「某一时刻的工作树」拍的快照，但没有一条记录**这棵树本身能不能编译**。v4.2 补上这个维度，因为它直接决定「完成度」的可信度：如果被审计的代码编不过，那么所有「骨架%」都是在读设计意图而非可运行实现。
+
+**1.4.1 工作树规模（2026-10-22 复测）**
+
+| 项 | 数值 |
+|---|---:|
+| `git status --porcelain` 条目 | **1,119**（964 M / 16 D / 138 ?? / 1 A） |
+| 已跟踪改动 | 981 文件 **+63,591 / −15,479** 行（`.rs` 905 个、`.md` 36 个、shader 24 个） |
+| 未跟踪 | 138 项 / **64,933 行**（其中 93 个 `.rs` 共 55,640 行、15 篇 `.md`） |
+| 相对远端 | `main` 落后 0、**领先 `origin/main` 3 个提交** |
+
+改动集中于 `pkg/prism_render_shading`（299 条）、`prism_render_scene`（190）、`prism_render_app`（93）、`prism_physics_gpu`（61）、`prism_render_architecture`（55）、`docs`（49）、`prism_audio_core`（42）。
+
+**1.4.2 编译核验（`cargo check --offline`，抽检 5 个改动最集中的 crate）**
+
+| crate | 结果 |
+|---|---|
+| `prism_render_scene` | ✅ 通过（仅 warning） |
+| `prism_render_shading` | ✅ 通过 |
+| `prism_physics_gpu` | ✅ 通过 |
+| `prism_audio_core` | ✅ 通过 |
+| `prism_render_app` | ❌ **7 个错误，编不过** |
+
+`prism_render_app` 的错误全部落在**未提交**的改动文件上，是一次没跟完的签名变更：
+
+| 位置 | 错误 | 含义 |
+|---|---|---|
+| `src/frame/surface_views.rs:412`、`:426` | `E0277` ×4 | `<impl Instance as Instance>::Device` 不满足 `Send`/`Sync` |
+| `src/plugin.rs:659` | `E0599` | `execute_frame` 的 trait bound 不满足，`.in_set(...)` 不可用 |
+| `src/systems.rs:556`、`:843` | `E0061` ×2 | `execute_frame` 已改 8 参，调用处仍传 7 个 |
+
+结论：**当前工作树不是可提交状态**，且 `prism_render_app` 处于渲染主链上（被 `prism_particle_render`、`pkg` 外的 `os-backends` 等 2 个 manifest 依赖，反向排名第 47），它编不过会让 `cargo check --workspace` 整体失败——这也是为什么「v4.2 只抽检 5 个 crate」不能当作「工作区可编译」的证据。这不改变本研究对「实现是否已写」的判断（源码在），但把「这些实现此刻能否一起编译」这个前提显式标成 **未通过**。
+
+**1.4.3 16 个删除文件的性质：迁移而非丢弃**
+
+- `prism_render_scene/src/lighting/{extract,incremental,plugin,probe,stylized_config}.rs` 已从同目录 `mod.rs` 的模块声明中移除（现存声明只剩 abi/adapter/bindings/buffers/cluster/systems）；
+- 删除的 `shaders/material*.wesl` 是 `prism_render_material` 同名 shader 的复制版，引用已改指 `embedded://prism_render_material/...`；
+- `docs/prism_lighting_gi_design_v8_aaa_zh.md` 被删，但工作树里有 v6/v9/v10/v11/v13/v15–v18/v21 共 14 篇未跟踪的 lighting 设计稿——是版本链迭代的中间产物，属文档卫生问题而非能力缺失。
+
+**1.4.4 对前文数字的影响**
+
+- 真实 crate 数由 v4 的 165 改为 **166**（`pkg/` 167 个目录 − 空 `prism_bevy`）。差额无法回溯到具体 crate：v4 测量窗口与并行 agent 的写入重叠，某次读数可能撞上 manifest 临时不在位。**引用「第 N 个 crate」这类精确计数时，应使用本版数字并注明测量时刻。**
+- 由此联动：零消费者 **60/166 = 36.1%**、接通 **106/166 = 63.9%**、默认特性解析口径零消费者 **68/166 = 41.0%**（连通 98/166 = 59.0%）。
+- §2.13 的分档行数（532,949）本次未重算，`crates/bevy_*` 现测 532,967（±18 行漂移），对四个百分比的影响 < 0.01 个百分点，故保留原值并在附录 I 记录。
 
 ---
 
 ## 2. 逐模块完成度
 
 （本节按子系统分列；每个子系统给出「要求单元 → 状态 → file:line 证据 → 缺口」明细表与汇总表。）
+
+> **v2/v3/v4 标注**：本节各分节的完成度判定、百分比与 crate 分组是 v1（基线 `c3e0de176`，2026-10-16）的**静态人工审计结果，v2/v3/v4 均未重算**；v2–v4 只重算了机器可判定列（§1.1、§3.1.1、附录 A/D）。2026-10-17～22 的 458 个提交与 ~15 万行未提交改动**未回灌到本节**，故本节数字应与 §0.2 对照使用。**v4 新增的 §2.13 是本节之外的新维度**（`crates/bevy_*` → `pkg/` 的上游对齐），不与 §2.1–2.12 的「文档要求单元」口径混用。
 
 ---
 
@@ -252,7 +365,7 @@
 | §8 虚拟资源 | 0/0/3 | virtual_resource/{mod,registry,scheduler,budget}.rs:51,66,86 | **0 外部引用**，纯骨架 |
 | §9 虚拟阴影 | 1/2/0 | mod.rs:30,38；prism_render_shading/shadow/virtual_sm/request.rs:24 | clipmap/coverage 无外部证据 |
 | §10 GI/光追/离线 | 3/1/0 | ray_scene/(620 引用)、reference_pt/(119)、lighting/(148) | denoise/reservoir 未证 |
-| §11 Render Graph 2.0 | 1/1/1 | frame_graph/mod.rs:3（re-export）；work_graph/*(1213 LOC) | work_graph 0 调用者 |
+| §11 Render Graph 2.0 | 1/1/1 | `prism_render_graph::frame_graph` 为唯一公开入口；`work_graph/*` (1213 LOC) | work_graph 0 调用者 |
 | §12 离线渲染预留 | 0/1/0 | reference_pt/42 文件 | 无 AOV/批处理/checkpoint |
 | §13 跨平台 profile | 0/0/2 | backend/capability.rs:77 CapabilitySet | 仅 2 处外部引用 |
 | §14 性能/诊断 | 0/0/2 | diagnostics/(1790 LOC)、capture/(1274 LOC) | 0 外部引用 |
@@ -1275,7 +1388,7 @@ captain 亲自复验了 (c) 中前三条（全仓 `grep -rn --include='*.rs'`，
 - **骨架%/接通%**：`骨架% = (落地+骨架+部分)/声明单元数`（表示"类型/结构层已存在的比例"）；`接通% = 落地/声明单元数`（表示"已接入生产调用链的比例"）。**接通只计 crate 之外的非测试调用者**；测试、`[dev-dependencies]`、bench、同 crate 内调用一律不计。每个 crate 的分母在对应表格的"声明单元数"列中给出。
 - **未实测运行**：本次审计为静态审计，**未执行 `cargo build`/`cargo test`**。所有"有回归测试"类结论均来自代码与 `tests/` 文件存在性，不代表测试实际通过；文档中给出的性能数字（§24 基准目标、§21 性能目标）**均未核实**。
 - 基准 revision：工作区 `/Users/wangkailong/Documents/GitHub/Prism` 静态快照；文档状态日期多为 2026-10-16。
-- `pkg/prism_bevy/` **经实测为空目录**（`ls -la pkg/prism_bevy` 返回仅 `src/`、`tests/` 两个空目录，无 `Cargo.toml`、无任何 `.rs`），故 `pkg/` 实际存在 140 个 crate 而非 141 个目录。
+- `pkg/prism_bevy/` **经实测为空目录**（`ls -la pkg/prism_bevy` 返回仅 `src/`、`tests/` 两个空目录，无 `Cargo.toml`、无任何 `.rs`），故 `pkg/` 实际存在 140 个 crate 而非 141 个目录（v2：163 个 crate / 164 个目录）。
 
 ---
 
@@ -1610,9 +1723,9 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 
 #### 关键结论
 
-1. **`pkg/prism_bevy` 经实测为空目录**（`ls -la pkg/prism_bevy` 仅有空 `src/`、`tests/`，无 `Cargo.toml`、无 `.rs`），故 `pkg/` 实际 crate 数为 **140**（141 个目录 − 1 空目录）。**但它不是"文档描述了不存在的 crate"那么简单**：`docs/prism_bevy_refactor_plan_zh.md:30,184,241-242` 明确记载旧 `prism_bevy` 桥接插件"✅ 完成并退役"，空目录是**退役后的残留物**——文档与代码在此**一致**，真正的问题是同一文档 §6（`:170`）规定的替代集成 crate `prism_bevy`(渲染)/`prism_bevy_ui`/`prism_bevy_audio`/`prism_bevy_physics` **四个全部不存在**（`ls -d` 均报 No such file or directory），即"退役了旧的、没建新的"。
+1. **`pkg/prism_bevy` 经实测为空目录**（`ls -la pkg/prism_bevy` 仅有空 `src/`、`tests/`，无 `Cargo.toml`、无 `.rs`），故 `pkg/` 实际 crate 数为 **140**（141 个目录 − 1 空目录；**v4 已为 165**，见 §1.1）。**但它不是"文档描述了不存在的 crate"那么简单**：`docs/prism_bevy_refactor_plan_zh.md:30,184,241-242` 明确记载旧 `prism_bevy` 桥接插件"✅ 完成并退役"，空目录是**退役后的残留物**——文档与代码在此**一致**，真正的问题是同一文档 §6（`:170`）规定的替代集成 crate `prism_bevy`(渲染)/`prism_bevy_ui`/`prism_bevy_audio`/`prism_bevy_physics` **四个全部不存在**（`ls -d` 均报 No such file or directory），即"退役了旧的、没建新的"。
 
-2. **Bevy 耦合裁决：8 个存在 crate 中 7 个完全解耦，唯一耦合点是 `pkg/prism_physics_gpu/Cargo.toml:12-14` 对上游原版 Bevy crate `crates/bevy_math`（`version = "0.20.0-dev"`, `repository = github.com/bevyengine/bevy`）的 path 依赖，且会传递引入 `bevy_reflect`**。使用面仅 `bevy_math::ops` 的确定性 `f32` 超越函数（11 个文件，如 `pkg/prism_physics_gpu/src/rigid/joint/d6_drive_cpu.rs:106`），用于 CPU/GPU 位等对齐——因此这是"为了确定性借用 Bevy 数学库"，而非渲染栈耦合，但**它确实使 `prism_physics_gpu` 违反"pkg 不依赖 Bevy"的架构约束**，且替换成本极低（换成 `libm` 或 `prism_math` 的 ops 即可）。仓库级还有约 35 个 `pkg/` crate 依赖同一 path，与 `docs/prism_engine_component_gap_zh.md:163` 的"M4 批量换 `prism_math`"未完成相符。
+2. **Bevy 耦合裁决：8 个存在 crate 中 7 个完全解耦，唯一耦合点是 `pkg/prism_physics_gpu/Cargo.toml:12-14` 对上游原版 Bevy crate `crates/bevy_math`（`version = "0.20.0-dev"`, `repository = github.com/bevyengine/bevy`）的 path 依赖，且会传递引入 `bevy_reflect`**。使用面仅 `bevy_math::ops` 的确定性 `f32` 超越函数（11 个文件，如 `pkg/prism_physics_gpu/src/rigid/joint/d6_drive_cpu.rs:106`），用于 CPU/GPU 位等对齐——因此这是"为了确定性借用 Bevy 数学库"，而非渲染栈耦合，但**它确实使 `prism_physics_gpu` 违反"pkg 不依赖 Bevy"的架构约束**，且替换成本极低（换成 `libm` 或 `prism_math` 的 ops 即可）。v1 时仓库级还有约 35 个 `pkg/` crate 依赖同一 path，与 `docs/prism_engine_component_gap_zh.md:163` 的"M4 批量换 `prism_math`"未完成相符；**v2 复核该迁移已完成：仅 `prism_render_scene` 仍保留 18 个 `bevy_*` path 依赖**（见 §1.3）。
 
 3. **`prism_physics_gpu` 的最大缺口是全无接通（接通% = 0/5）**：368 个 `.rs`、21 个顶层内核模块（broadphase/bvh/fluid/mpm/xpbd/cloth/fracture…）齐备，但 grep `prism_physics_gpu` 于全部 `Cargo.toml` **只命中自身**（`pkg/prism_physics_gpu/Cargo.toml:2` 与自 dev-dep `:20`），无任何生产依赖者；而 `prism_physics_core` 的接通也只靠单一窄桥 `pkg/prism_render_architecture/src/cloth/*`（`wind.rs:159,200`、`collision.rs:140,158,176`），且 `wind.rs:262` 一处仍标注"reserved for the wind solver"。物理体系整体呈"内核宽、接通极窄"形态。
 
@@ -1621,6 +1734,152 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 5. **`prism_asset` 的最大单体缺口是 §26 的 `#[derive(Asset)]` 派生宏完全缺失（未落地），并连带压垮 prelude 与编辑器暴露**：全工作区无 `prism_asset_macros` crate，`#[derive(Asset)]` 仅以文档注释文本存在；同时 `pkg/prism_asset/Cargo.toml` 实测**不依赖 `prism_reflect`**，而 `docs/prism_asset_design_zh.md:938` 明确把 `prism_reflect`（settings/meta）列为依赖、`:1100` 要求"经 `prism_reflect` 把句柄/加载态/依赖关系暴露给编辑器与脚本层"——依赖缺失使该单元无法成立。同类高价值缺口还有：§23.3 占位/兜底资产（grep `placeholder` 零命中，`src/loader.rs:30` 注释显式声明本 crate 不做兜底）、§23.8 / §9.2 的 `LoadPriority`（`scheduler.rs` 无 `Immediate`/`Prefetch`）、§25（`docs/prism_asset_design_zh.md:1050,1051,1053`）要求的 `loom` 并发穷举与 fuzz 常驻语料库（`prism_asset` 无 `loom`/`proptest` 依赖，工作区无 `fuzz/` 目录）。
 
 6. **`prism_asset_build_core` 是全部分配 crate 中落地最扎实、且文档最诚实的**（骨架% 89%、接通% 58%）：其验收矩阵 15 行中 8 行"已实现"、6 行"部分实现"、1 行"未实现"（`docs/prism_asset_build_design_zh.md:42-56`），且本次抽验的每一项都能落到具体 file:line——包括"已实现"行（如 `src/validation.rs` 字节预算、`src/graph.rs` wave 并行、`src/bake.rs` BakeService）与协调切片的 `flock`（`src/transaction.rs:141`）、非 Unix fail-closed（`src/ddc.rs:32,375`、`src/transaction.rs:2267`）。其最大缺口是**规格化 crate 全部缺位的 `prism_bake_*` 烘焙内核族**（`pkg/prism_bake_*` 无匹配）与**GPU 直通/远程 Build Farm/完整 Cook**（文档自标"未实现"）。另注：`prism_asset_build_cli` 接通% 为 0 仅因其为调用链顶端的二进制入口（`src/main.rs`，`Command` 枚举 `src/args.rs:15-23` 含 Plan/Import/Build/Package/Patch/Validate/Inspect 共 7 个，缺文档 §3.1 `:217` 规定的 `cook`/`diff`）。
+
+---
+
+## 2.13 Bevy 上游对齐：62 个 `crates/bevy_*` → `pkg/` 映射（v4 新增；v4.1 行数重测）
+
+**为什么单列这一节**：仓库里两份文档都谈过 Bevy 模块归属，但都不能回答「还有哪些没有相同实现」——
+
+- `docs/prism_bevy_refactor_plan_zh.md`（2026-10-02，245 行）§4 的 R/M/P/A/Q 分类是**当时 `pkg/` 只有 47 个 crate** 时做的，其 §4.5「Q 类 = `pkg/` 暂无覆盖」已严重过期（见本节末的逐项复核）。
+- 本报告的 §2.1–2.12 是「文档要求单元 → 代码」的正向审计，**不含 `bevy_*` → `pkg/` 的方向**。
+
+**方法**：以 `crates/<bevy>/src` 的模块清单与 `pub struct/enum/trait/type/fn` 符号为输入，在 `pkg/**/*.rs` 全文检索关键类型名，再按「功能是否等价」人工归位；**不按名字机械匹配**（例：`pkg/prism_ui_input/src/focus.rs` 的 `Focus` 与 `bevy_input_focus` 的 `InputFocus` 是不同机制；`pkg/prism_render_scene/.../virtual_texture/atlas.rs` 的 `TextureAtlas` 是虚拟纹理 atlas，不是 2D 精灵图集）。分四档：
+
+| 档 | 判定 | 含义 |
+|---|---|---|
+| **A 真空白** | `pkg/` 无任何同功能实现 | 要「相同实现」必须新建能力域 |
+| **B 部分覆盖** | 主体已实现，但有明确子能力缺失 | 补齐成本按缺口计，不是新建 |
+| **C 已有对应** | 有等价实现（crate 名/API 可不同） | 不需要移植，只需接线 |
+| **D 壳/无需移植** | 编译期脚手架、平台空壳或上游内部胶水 | 不应按功能域移植 |
+
+**计数（62 个 crate 全覆盖；上游 `crates/bevy_*/src` 共 532,949 行 `.rs`，`wc -l` 原始行数口径）**：**A 真空白 6 个 / B 部分覆盖 16 个 / C 已有对应 33 个 / D 壳或无需移植 7 个**。
+
+| 档 | 数量 | crate |
+|---|---:|---|
+| A | **6** | `bevy_animation`、`bevy_sprite`、`bevy_sprite_render`、`bevy_gltf`、`bevy_clipboard`、`bevy_gilrs` |
+| B | **16** | `bevy_light`、`bevy_core_pipeline`、`bevy_anti_alias`、`bevy_post_process`、`bevy_color`、`bevy_curve`、`bevy_shape`、`bevy_state`、`bevy_extract`、`bevy_dev_tools`、`bevy_feathers`、`bevy_picking`、`bevy_gizmos`、`bevy_gizmos_render`、`bevy_solari`、`bevy_world_serialization` |
+| C | **33** | `bevy_a11y`、`bevy_app`、`bevy_asset`、`bevy_audio`、`bevy_camera`、`bevy_camera_controller`、`bevy_diagnostic`、`bevy_ecs`、`bevy_image`、`bevy_input`、`bevy_input_focus`、`bevy_log`、`bevy_material`、`bevy_math`、`bevy_mesh`、`bevy_pbr`、`bevy_platform`、`bevy_reflect`、`bevy_remote`、`bevy_render`、`bevy_scene`、`bevy_settings`、`bevy_shader`、`bevy_tasks`、`bevy_text`、`bevy_time`、`bevy_transform`、`bevy_ui`、`bevy_ui_render`、`bevy_ui_widgets`、`bevy_utils`、`bevy_window`、`bevy_winit` |
+| D | **7** | `bevy_android`、`bevy_derive`、`bevy_dylib`、`bevy_encase_derive`、`bevy_internal`、`bevy_macro_utils`、`bevy_ptr` |
+
+### 2.13.1 A 档：真空白（6 个）——要「相同实现」必须新建
+
+| bevy crate | 上游 `src/` 行数 | `pkg/` 查证结果（为什么算空白） |
+|---|---:|---|
+| `bevy_animation` | 5,526 | `AnimationPlayer` / `AnimationClip` / `AnimationGraph` / `AnimationTargetId` 在 `pkg/**/*.rs` **全部 0 命中**；只有 `pkg/prism_mesh/src/skin.rs`（skin 蒙皮数据）与 `pkg/prism_mesh/src/morph.rs`（morph target 数据）——是**网格数据**，无播放器、无剪辑采样、无状态图、无动画事件。`docs/prism_animation_engine_design_zh.md` 标题下自标「版本 v0.1（设计阶段，未进入编码）」，且依赖列写的是 `bevy_*` 栈，无 `prism_animation` crate。 |
+| `bevy_sprite` | 2,051 | 无 `Sprite` 组件、无 `Text2d`、无 `Camera2d`、无 `TextureSlice`/`TextureSlicer`；`pkg/prism_render_scene/.../virtual_texture/atlas.rs` 的 `TextureAtlas` 是虚拟纹理页表，与 2D 图集无关。 |
+| `bevy_sprite_render` | 7,223 | 无 2D 精灵渲染 pass、无 2D 批处理/材质、无 `SpritePipeline`；`pkg/prism_render_architecture/src/particle/renderers.rs` 的 `RendererKind::Sprite` 是**粒子面片**渲染器，不是 2D 精灵。 |
+| `bevy_gltf` | 5,609 | `gltf`/`glb` 在 `pkg/*/Cargo.toml` **0 依赖**；`pkg/**/*.rs` 中仅路径字符串（`pkg/prism_asset/src/path.rs:12`、`guid.rs:62`）与测试数据里的 `models/hero.gltf`，无加载器、无 scene/node/mesh/材料导入、无动画通道导入。 |
+| `bevy_clipboard` | 427 | `pkg/` 无任何 OS 剪贴板 I/O；唯一命中 `pkg/prism_ui_component_kit/src/utils/copy_button.rs:5` 明言「The control performs *no* clipboard I/O」，`:111` 的 `pub type Clipboard = CopyButton;` 只是控件别名。 |
+| `bevy_gilrs` | 503 | `pkg/prism_input/src/gamepad.rs` 只是手柄**状态模型**（按钮位、轴、deadzone），`gilrs`/`sdl2` 在 `pkg/*/Cargo.toml` 0 依赖；无设备枚举、无热插拔事件、无 rumble。 |
+
+### 2.13.2 B 档：部分覆盖（16 个）——主体有，缺口点名
+
+| bevy crate | 上游行数 | `pkg/` 已覆盖（路径） | 缺什么 |
+|---|---:|:|---|---|
+| `bevy_light` | 5,469 | `prism_render_shading`：`punctual.rs`、`cluster/`、`shadow/`、`gi/area_light/{representative,resolve}.rs`、`gi/atmosphere/`；`prism_render_scene/src/lighting/probe.rs`（SH 探针）、`lighting/extract.rs`、`lighting/abi.rs` | 无 irradiance volume（实体化体积光照）与 light gizmo 可视化；无 `AmbientLight` 资源（`AmbientLight`/`ambient_light` 在 pkg 0 命中，环境项分散在 IBL/atmosphere） |
+| `bevy_core_pipeline` | 7,851 | 3D 主链：`core_3d`/prepass/OIT/tonemap/upscale 由 `prism_render_scene/src/shading/{post_graph,composition}` 与 `prism_render_shading/{tonemap,oit,upscale}` 承担 | 无 2D core pipeline（依赖 sprite 空白）；无独立 `blit` 阶段（`Blit` 在 pkg 0 命中，最终呈现走 `prism_window_winit` present 路径） |
+| `bevy_anti_alias` | 2,903 | TAA：`prism_render_shading/src/taa/`；CAS：`taa/cas.rs`；FXAA：`prism_render_architecture/src/particle/fxaa.rs` + `prism_volumetric_gpu/src/fxaa.rs` + `tests/fxaa_parity.rs` | **无 SMAA 实现**（仅 `pkg/prism_camera/src/post.rs:74-75` 的 `Smaa(u8)` 枚举变体，无算法）；无 DLSS（仅在 `temporal_upscale/mod.rs:1` 有契约注释）；无 FSR 上采样（只有 RCAS 锐化 `upscale/sharpen.rs`、`gi/sharpen/rcas.rs`） |
+| `bevy_post_process` | 4,252 | bloom `prism_render_shading/src/bloom.rs`、dof `dof.rs`、motion blur `motion_blur.rs`、auto exposure `prism_render_scene/src/shading/exposure/{histogram,average,resources}.rs`（64-bin log 亮度直方图）、tonemap `tonemap.rs` | **无 msaa_writeback**（`msaa_writeback`/`MsaaWriteback` 在 pkg 0 命中）；无 effect_stack 的统一后处理栈概念（各效果独立接线） |
+| `bevy_color` | 9,855 | `pkg/prism_math/src/color/`：`Srgba`/`LinearRgba`/`Xyza`/`Oklaba`/`Oklcha`/`Hsla`/`Hsva` + `from_temperature` | 无 `ColorGradient`/`ColorRange`/调色板（`palette` 仅 `prism_ui_style` 主题词表）、无 ΔE 色差/色域映射工具 |
+| `bevy_curve` | 8,559 | `pkg/prism_math/src/curve/`：`easing.rs`、`spline.rs`（bezier/catmull-rom/hermite 及切线）、`surface.rs`（BSpline surface、Bezier patch） | 无通用 `Curve` trait（`pub trait Curve` 0 命中）、无 `CubicCurve`/`SampleIter`/自适应采样/区间与重参数化；只有具体曲线函数，没有统一曲线抽象 |
+| `bevy_shape` | 11,587 | `pkg/prism_mesh/src/primitives/{cube,sphere,plane,capsule,terrain,common}`（7 形状）+ `pkg/prism_physics_geometry` 的 `Aabb`/`Ray`/`TriangleMesh` | 无 2D 形状族、无 polygon/half_space/inset/extrusion/采样、无 `view_frustum` 形状、无 3D 基础体全集（torus/cone/tetra 等） |
+| `bevy_state` | 4,659 | `pkg/prism_state_tree_*`（core/behavior_pack/counterfactual/debugger/frame/model 等，状态树运行时） | 无 `States`/`SubStates`/`ComputedStates`/`NextState` API 与 `OnEnter`/`OnExit` 调度；模型不同构，不能直接互换 |
+| `bevy_extract` | 2,076 | `prism_render_app` + `prism_render_scene` 已有增量提取（scene 提取、GPU 场景上传） | 无 `Extract` 阶段式的统一提取调度（`bevy_extract` 的 SystemSet/`Extract<Query>` 语义），提取散在各自 crate |
+| `bevy_dev_tools` | 5,096 | `prism_diagnostic`（`hud.rs` 指标 HUD、gpu/hitch/replay/crash）、`prism_render_architecture/src/diagnostics/{breadcrumb,counters,health,registry}`、`prism_ui_devtools`、`prism_ui_inspector`、`prism_app/src/pie.rs` | **无 system stepping / ci_testing / easy_screenshot**（三个关键词在 pkg 0 命中）；无统一的 dev 面板聚合入口 |
+| `bevy_feathers` | 11,859 | `prism_ui_component_kit`：`inputs/` 31 个控件（button/checkbox/slider/select/toggle/text_area/number_field…）、`containers/`、`display/`、`editor/`（property_grid/asset_browser/sequencer/knob/ruler 等）、`node_editor` | editor 专有控件不全；无 Feathers 式的 token/theme 全套（主题在 `prism_ui_style`，词表与 Feathers 不一一对应） |
+| `bevy_picking` | 5,137 | `pkg/prism_camera/src/pick.rs`（`viewport_to_world_ray`/`world_to_viewport`）、`pkg/prism_physics_geometry/src/mesh/triangle_mesh.rs`（`ray_triangle` + BVH 最近命中）、`pkg/prism_editor_viewport/src/gpu_picking.rs`（GPU 拾取） | 无统一 pick backend 抽象、无 `Pickable`/hover/click 事件系统、无 2D 拾取 |
+| `bevy_gizmos` | 8,760 | `pkg/prism_editor_viewport`：`GizmoAxis`/`GizmoMode`/`ScreenGizmoLayout`/`GizmoInteraction`/`SnapSettings`/`TransformDelta`；`pkg/prism_editor_app/src/desktop_gizmo.rs`（666 行）+ `tests/gizmo.rs` + `examples/native_gizmo.rs` | 只有**编辑器变换手柄**；无通用调试绘制 API（arrows/arcs/circles/grids/curves/frustum/stroke text/retained gizmo） |
+| `bevy_gizmos_render` | 2,031 | `pkg/prism_ui_render_backend/src/line_raster.rs`（CPU 线段光栅）+ `pkg/prism_editor_viewport/geometry.wgsl`（GPU 手柄几何） | 无通用 gizmo 渲染 pass：无即时模式线段批、无 instanced gizmo pipeline、无 retained gizmo 顶点缓存 |
+| `bevy_solari` | 4,977 | `prism_render_architecture/{ray_scene,reference_pt,temporal_upscale}` + `prism_ray_reorder_gpu` + `prism_radiance_cascades_gpu`（光线重排 + radiance cascades GI + reference path tracer） | 非 ReSTIR 路径（无 reservoir/di 重采样/世界空间光探针实时光追链路）；`docs/prism_lighting_gi_architecture_zh.md` v2.6 的镜面 recipe 尚未实现 |
+| `bevy_world_serialization` | 4,501 | `pkg/prism_world_persist`（CRDT/`codec`/`log`/`timeline`，自有世界持久化格式与迁移） | 无「`prism_reflect` + serde 的反射世界序列化」：`prism_reflect` 无 serde 依赖、`prism_world_persist` 不依赖 `prism_reflect`，两条世界 I/O 路线不互通 |
+
+### 2.13.3 C 档：已有对应（33 个）——不构成缺口
+
+| bevy crate | 行数 | `pkg/` 对应 | 说明 |
+|---|---:|---|---|
+| `bevy_a11y` | 283 | `prism_ui_a11y` | `derive`/`focus`/`keyboard`/`label`/`live`/`node`/`role`/`setpos`/`sr`/`state`/`tree` |
+| `bevy_app` | 6,328 | `prism_app` | 含 `pie.rs`、`settings.rs`（五层级联） |
+| `bevy_asset` | 24,411 | `prism_asset` + `prism_asset_build_core` / `prism_asset_container` / `prism_asset_macros` / `prism_asset_build_cli` | 加载/句柄/构建/容器/宏齐备（v1 反例 #10 部分关闭） |
+| `bevy_audio` | 1,893 | `prism_audio_*`（31 个 crate） | 播放、混音、空间、PCM、引擎全套 |
+| `bevy_camera` | 5,152 | `prism_camera`（+ `camera_ecs`/`camera_gpu`） | 视图/投影/后处理枚举 |
+| `bevy_camera_controller` | 3,619 | `prism_camera_rig` | rig/director 原语 |
+| `bevy_diagnostic` | 1,277 | `prism_diagnostic` | `hud.rs`/`gpu`/`hitch`/`replay`/`crash` |
+| `bevy_ecs` | 124,530 | `prism_ecs` + `prism_ecs_macros` | 组件/查询/调度/诊断 |
+| `bevy_image` | 8,106 | `prism_image` | 图像格式/压缩/上传 |
+| `bevy_input` | 6,909 | `prism_input` | 键鼠/触控/轴/haptics/`gamepad.rs`（仅状态模型） |
+| `bevy_input_focus` | 3,320 | `prism_ui_input`（`focus.rs`） | UI 焦点模型（与 Bevy `InputFocus` 不同构） |
+| `bevy_log` | 599 | `prism_diagnostic`（`logging`/`sink`/`fmt`/`macros`） | 结构化日志与 sink 层 |
+| `bevy_material` | 1,322 | `prism_render_material`（+ `prism_material_schema`、`bevy_bridge.rs`） | 材质 ABI v8、schema v3 |
+| `bevy_math` | 7,196 | `prism_math`（+ `prism_math_gpu`） | 向量/矩阵/曲线/颜色；被 47 个 crate 依赖 |
+| `bevy_mesh` | 11,927 | `prism_mesh` | 网格/图元/skin/morph |
+| `bevy_pbr` | 40,936 | `prism_render_shading` + `prism_render_material` + `prism_render_architecture` | 着色/材质/渲染架构（BLAS/管线） |
+| `bevy_platform` | 5,672 | `prism_platform`（+ `prism_platform_os`） | 时间/线程/崩溃上下文 |
+| `bevy_reflect` | 44,576 | `prism_reflect` + `prism_reflect_macros` | 反射/注册/派生（无 serde，见 B 档 `bevy_world_serialization`） |
+| `bevy_remote` | 5,547 | `prism_editor_remote` | 8,417 行：`jsonrpc.rs`（BRP 风格方法）、`transport`、`replica`、`pie`、`endpoint` |
+| `bevy_render` | 37,612 | `prism_render_driver` + `prism_render_graph` + `prism_render_runtime` + `prism_render_app` + `prism_render_architecture` | 设备/图/运行时/应用/架构分层 |
+| `bevy_scene` | 8,951 | `prism_scene` | 场景图与模板（与 Bevy dynamic scene 不同构） |
+| `bevy_settings` | 1,395 | `prism_settings` + `prism_settings_io` | `prism_settings` 1,882 行（schema/registry/resolver）；`prism_settings_io` 含 `document`/`journal`/`migration`/`pipeline`/`store`/`transaction`；设计与代码对应 `docs/prism_settings_design_zh.md` |
+| `bevy_shader` | 1,184 | `prism_shader` | 着色器源/组合/包 |
+| `bevy_tasks` | 3,564 | `prism_tasks` | 任务池与并行 |
+| `bevy_text` | 6,278 | `prism_ui_text` + `prism_ui_font` | 排版/字体/字形 |
+| `bevy_time` | 3,456 | `prism_time` | 时钟/时间步 |
+| `bevy_transform` | 2,744 | `prism_transform`（+ `prism_transform_gpu`/`_ecs`） | 层级/传播/GPU 变体 |
+| `bevy_ui` | 16,179 | `prism_ui` 全家（`ui`/`ui_layout`/`ui_reactive`/`ui_style`/`ui_a11y`/`ui_input`/`ui_text`/`ui_component_kit`/`ui_render_backend`…） | 布局/样式/响应式/输入/渲染 |
+| `bevy_ui_render` | 7,207 | `prism_ui_render_backend` | UI 绘制后端（含 `line_raster.rs`） |
+| `bevy_ui_widgets` | 6,709 | `prism_ui_component_kit` | 控件族（与 `bevy_feathers` 共用同一 kit，见 B 档） |
+| `bevy_utils` | 1,214 | `prism_utils` | `ArrayVec`/`SmallVec`/`Arena` 等容器 |
+| `bevy_window` | 3,172 | `prism_window` | 窗口/事件包络 |
+| `bevy_winit` | 4,928 | `prism_window_winit` | winit 后端（字符输入翻译缺口见反例 #6） |
+
+### 2.13.4 D 档：壳或无需移植（7 个）
+
+| bevy crate | 行数 | 不移植的理由 |
+|---|---:|---|
+| `bevy_android` | 10 | 平台入口空壳；`pkg/` 走 `prism_platform_os` 的 android 后端，不需要独立 crate |
+| `bevy_dylib` | 62 | 动态库聚合壳，与功能域无关 |
+| `bevy_internal` | 427 | 上游内部重导出门面 |
+| `bevy_ptr` | 1,676 | `OwningPtr`/`PtrMut` 等 unsafe 指针工具；`pkg/` 全体 `#![forbid(unsafe_code)]` 或受控 unsafe，不需要 |
+| `bevy_derive` | 765 | `Deref`/`bevy_main`/`EnumVariantMeta` 派生；`pkg/` 各域自带派生宏（`prism_ecs_macros`/`prism_reflect_macros`/`prism_asset_macros`/`prism_ui_macro`），无对等物也不构成功能缺口 |
+| `bevy_macro_utils` | 864 | proc-macro 工具函数，随派生宏分散在 `prism_*_macros` |
+| `bevy_encase_derive` | 38 | `ShaderType` 派生；`pkg/` 的 GPU 布局走 `prism_render_material` 的 ABI 与手写布局校验，不用 encase |
+
+### 2.13.5 旧文档逐项复核：`prism_bevy_refactor_plan_zh.md` §4.5 Q 类已过期
+
+该文档 §4.5（`:116-132`）把 **12 个** crate 标为「`pkg/` 暂无覆盖」（Q 类，合计 59 行 + 3 个平台壳 = 62）。v4 逐项复核：
+
+| Q 类 crate | 行数 | v4 实况 | 结论 |
+|---|---:|---|---|
+| `bevy_color` | 9,855 | `prism_math/color` 七色空间 + 温度 | **已过期**（有部分对应，缺 gradient/palette/deltaE/ColorRange） |
+| `bevy_shape` | 11,587 | `prism_mesh/primitives` 7 形状 + 物理几何 | **已过期**（有部分对应，缺 2D/多边形/half_space/inset） |
+| `bevy_animation` | 5,526 | 无 AnimationPlayer/AnimationClip/Graph，仅 `prism_mesh` 的 skin/morph 数据 | 仍正确（A 档） |
+| `bevy_anti_alias` | 2,903 | TAA/CAS/FXAA/upscale 有，SMAA 无 | **部分过期** |
+| `bevy_post_process` | 4,252 | bloom/dof/motion_blur/exposure/tonemap 有，msaa_writeback 无 | **部分过期** |
+| `bevy_solari` | 4,977 | ray_scene/reference_pt/RC GI 有，非 ReSTIR 实时路径 | **部分过期** |
+| `bevy_sprite` | 2,051 | 无 Sprite/Text2d/Camera2d | 仍正确（A 档） |
+| `bevy_sprite_render` | 7,223 | 无 2D 渲染管线（`TextureAtlas` 命中是虚拟纹理 atlas） | 仍正确（A 档） |
+| `bevy_gizmos` | 8,760 | 编辑器变换手柄有，无通用调试绘制 API | **部分过期** |
+| `bevy_gizmos_render` | 2,031 | 编辑器手柄有 `line_raster.rs`/`geometry.wgsl`，无通用 gizmo pass | **部分过期** |
+| `bevy_camera_controller` | 3,619 | `prism_camera_rig` 已存在 | **已过期（有对应）** |
+| `bevy_remote` | 5,547 | `prism_editor_remote` 8,417 行（jsonrpc/transport/replica/pie/endpoint） | **已过期（完整覆盖）** |
+
+不在 Q 表、但同样需要判定归属的 4 个：
+
+| crate | 行数 | v4 实况 | 结论 |
+|---|---:|---|---|
+| `bevy_curve` | 8,559 | `prism_math/curve` 有 bezier/catmull/hermite/easing/surface | B 档（缺通用 Curve trait/自适应采样/区间） |
+| `bevy_gltf` | 5,609 | `pkg` manifests 中 gltf 依赖 0 | A 档（真空白） |
+| `bevy_clipboard` | 427 | 仅 `prism_ui_component_kit/src/utils/copy_button.rs:5` 明言 no clipboard I/O | A 档（真空白） |
+| `bevy_gilrs` | 503 | `prism_input/src/gamepad.rs` 只是状态模型，无 gilrs/sdl 依赖 | A 档（真空白） |
+
+**结论**：Q 表 12 个中 **9 个已过期**（7 个仍有缺口 = B 档，2 个已有对应 = C 档），**只剩 3 个真空白**（`bevy_animation`、`bevy_sprite`、`bevy_sprite_render`）；Q 表外再补 4 个（`bevy_curve` 为 B 档，`bevy_gltf`/`bevy_clipboard`/`bevy_gilrs` 为 A 档）。**真空白合计 6 个 = Q 表内 3 + 表外 3**，与 §2.13.1 的 A 档一致。该文档 `prism_bevy_refactor_plan_zh.md` 的 `:116-132` 与 §4.6 汇总表应整体重写。
+
+### 2.13.6 缺口优先级（结论，供路由用）
+
+1. **最大空白域是「2D + 动画 + glTF 导入」**：`bevy_sprite`+`bevy_sprite_render` 合计 9,274 行、`bevy_animation` 5,482 行、`bevy_gltf` 5,609 行，三者构成「外部资产 → 2D/动画播放」整条链，`pkg/` 目前一段都没有；而 `pkg/` 已有 166 个 crate、325 万行，缺的不是地基而是这条终端链。
+2. **B 档里「只差一个模块」的 5 个**：`bevy_anti_alias`（只差 SMAA 算法，FXAA/TAA/CAS 已有）、`bevy_post_process`（只差 msaa_writeback）、`bevy_core_pipeline`（只差 2D 链与 blit）、`bevy_color`（只差 gradient/palette/ΔE）、`bevy_curve`（只差 `Curve` trait 与自适应采样）——补齐成本远低于 A 档。
+3. **`bevy_gilrs`/`bevy_clipboard` 是「薄但真空」**：合计 930 行上游代码，但涉及 OS 后端；`pkg/` 的手柄模型与 UI 复制控件都已就位，只缺设备层与系统剪贴板绑定。
+4. **C 档 33 个不是「已经能用」，而是「实现已在、接线未做」**：其中 60/166 个 `pkg` crate 零消费者（§3.1.1），`prism_editor_remote`、`prism_settings`、`prism_settings_io` 等 C 档对应物本身也零消费者——**「有相同实现」不等于「已接通」**。
 
 ---
 
@@ -1646,19 +1905,56 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 | 2.12 | 物理・资产・Bevy 桥 | 8 | 5 | 3 | 38% | 45–89% | 0–58% | 文档最诚实的一组（build_core 89%/58%） |
 | — | **合计** | **140** | **81** | **59** | **42%** | — | — | 见 §3.2 |
 
+> **v2–v4.2 重算**：上表为 v1（2026-10-16）口径；v2 机器重算为 163 / 98 / 65（39.9%），v3 为 165 / 104 / 61（37.0%），v4 为 165 / 105 / 60（36.4%），**v4.2 复测为 166 / 106 / 60（36.1%）**，见 §3.1.1。v4.2 只校准总数（真实 crate 165→166），**未重排分组**，故下表分组行仍是 v4 快照。
+
 > 口径警告：各节的骨架%/接通% **分母由各自子审计从文档抽出的「具名要求单元数」定义，彼此不可比**（同一 crate 在不同分节口径下分母可能不同，例如 `prism_math_gpu` 在 2.1 以 46 个文件计、`prism_audio_bevy` 同时在 2.9 与 2.12 出现）。因此本表**不做跨子系统的百分比加总**，跨子系统比较只使用「有消费者/零消费者」这一客观列。表中百分比仅表示各节自述区间。
+
+### 3.1.1 机器重算（v4，2026-10-22，按目录前缀机械分组）
+
+> v2/v3/v4 只重算「有消费者/零消费者」。分组规则（v3 起写全，v4 沿用）：`prism_editor_*` → 编辑器；`prism_audio_*` → 音频；`prism_ui*` → UI；`prism_world_*` → 世界；`prism_physics_*` → 物理；`prism_render_*` / `prism_particle_*` / `prism_{dmm,hair,micromap,motion,radiance,ray_reorder,shader,virtual,volumetric,water_render}*` → 渲染/粒子；`prism_{asset_*,gdeflate,image,mesh}` → 资产/几何数据；`prism_{platform,window,input,camera}*` → 平台/窗口/输入；其余（`app`/`diagnostic`/`ecs`/`math`/`material`/`reflect`/`replication`/`runtime`/`scene`/`settings`/`state_tree`/`tasks`/`time`/`transform`/`utils`）→ 核心运行时。与 v3 表相比：crate 数不变（无新增 crate），**唯一变化是物理组的 `prism_physics_ecs` 被 `pkg/prism_render_app/Cargo.toml` 接入**（`prism_render_app` 依赖它做 ECS 侧物理桥），故物理组零消费者 1 → 0，合计 61 → 60。声明口径；默认特性解析口径下为 70（多 10 个「唯一消费者为 `optional` 或 bench-only」者，名单见 §0）。**注意：`prism_physics_ecs` 的接入也是 `optional = true`（`pkg/prism_render_app/Cargo.toml:23`，feature `physics`），默认构建不启用**——所以「物理组清零」只在声明口径成立。
+
+| 机械分组 | crate | 有消费者 | 零消费者 | 零率 | 零消费者（v4 全名单） |
+|---|---:|---:|---:|---:|---|
+| UI | 34 | 20 | 14 | 41% | `prism_ui_async`, `prism_ui_ecs`, `prism_ui_form`, `prism_ui_i18n`, `prism_ui_inspector`, `prism_ui_motion`, `prism_ui_overlay`, `prism_ui_router`, `prism_ui_scheduler`, `prism_ui_scoped`, `prism_ui_sdui`, `prism_ui_store`, `prism_ui_text`, `prism_ui_virtual` |
+| 音频 | 31 | 13 | 18 | 58% | `prism_audio_accessibility`, `prism_audio_authoring`, `prism_audio_bevy`, `prism_audio_codec`, `prism_audio_comm`, `prism_audio_conditioning`, `prism_audio_exec`, `prism_audio_geometry_gpu`, `prism_audio_haptics`, `prism_audio_immersive`, `prism_audio_midi`, `prism_audio_music`, `prism_audio_output`, `prism_audio_physics`, `prism_audio_profiler`, `prism_audio_remote`, `prism_audio_snapshot`, `prism_audio_wave` |
+| 渲染/粒子 | 27 | 14 | 13 | 48% | `prism_dmm_gpu`, `prism_hair_gpu`, `prism_micromap_gpu`, `prism_motion_gpu`, `prism_radiance_cascades_gpu`, `prism_ray_reorder_gpu`, `prism_render_material_authoring`, `prism_render_material_gpu`, `prism_render_scene`, `prism_shader`, `prism_virtual_geometry_gpu`, `prism_volumetric_gpu`, `prism_water_render` |
+| 核心运行时 | 24 | 18 | 6 | 25% | `prism_math_gpu`, `prism_runtime`, `prism_settings_io`, `prism_state_tree_gpu`, `prism_transform_ecs`, `prism_transform_gpu` |
+| 编辑器 | 16 | 12 | 4 | 25% | `prism_editor_app`, `prism_editor_collab`, `prism_editor_domains`, `prism_editor_remote` |
+| 世界 | 12 | 10 | 2 | 17% | `prism_world_network`, `prism_world_physics_cell_runtime` |
+| 平台/窗口/输入 | 9 | 7 | 2 | 22% | `prism_camera_gpu`, `prism_input` |
+| 资产/几何数据 | 8 | 7 | 1 | 12% | `prism_asset_build_cli` |
+| 物理 | 4 | **4** | **0** | **0%** | （v4 清空；v3 为 `prism_physics_ecs`） |
+| **合计（v4 快照）** | **165** | **105** | **60** | **36.4%** | 见附录 D.1 |
+| **合计（v4.2 复测）** | **166** | **106** | **60** | **36.1%** | 分组行未重排，仅总数校准；新增的 1 个 crate 落在哪一组未追溯 |
+
+> 注意 `prism_render_scene` 在 v4 仍是**零 Cargo 消费者**：663 个文件 / 183,800 行没有任何 crate 或 `pkg/` 外 manifest 依赖（`benches`、`tools/render_triangle` 均未引用它）。「唯一仍声明耦合 Bevy 的 crate 也无人依赖」仍是本审计最值得注意的组合；但该耦合已全部 `optional`（`legacy-bevy` feature，`default = []`），默认依赖闭包不含 Bevy（§1.3）。
+
+### 3.1.2 总体完成度：四个可辩护的数字（v4.1 新增，增补记录见附录 H）
+
+**本报告不给单一「总完成度」百分比**——分母是人为选定的，任何单数都能被另一套口径推翻。可辩护的只有下面四个，各自带定义：
+
+| # | 口径 | 数值 | 计算方式 |
+|---|---|---:|---|
+| ① | Bevy 上游模块覆盖（模块数，只算完整对应） | **53.2%** | C 档 33 / 62；D 档 7 个是编译期壳、无需移植，剔除后 **33/55 = 60.0%** |
+| ② | Bevy 上游模块覆盖（模块数，B 档按半分计） | **74.5%** | (33 + 16×0.5) / 55；A 档 6 个全缺 |
+| ③ | Bevy 上游**代码量**加权（B 档按半分计） | **86.6%** | (C 408,196 + B/2 49,786) / (532,949 − D 3,842) = 458,082 / 529,107 |
+| ④ | `pkg/` crate 生产接通率 | **63.9%** | 106 / 166（声明口径有消费者；v4.1 读数 105/165 = 63.6%）；默认特性解析口径 98/166 = **59.0%** |
+
+- ③ 的敏感区间：**77.2%**（B 档全不算，408,196/529,107）～**96.0%**（B 档全算，507,768/529,107）。B 档 16 个都有主体实现，但缺口是「一个模块」级别的（SMAA、msaa_writeback、2D 链、`Curve` trait…），半分只是折中假设，不是测量。
+- **不要用文档自述的 ✅ 占比（525/738 = 71.1%）当完成度**：§3.3.1 的 17 条反例证明自述系统性偏高，且 ✅ 的计数单位是「文档行/表格行」，不是功能单元。
+- ④ 与 ③ 不可混用：③ 回答「能力有没有」，④ 回答「有没有被用」。当前 Prism 的真实状态是 **能力面 ~87%（行权）、装配面 63.9%**——最大的损失不在「没写」，而在「写了没人接」（60 个零消费者 crate，其中 **14 个**是 `_gpu` parity 孪生——渲染 9 + `camera_gpu`/`math_gpu`/`transform_gpu`/`state_tree_gpu`/`audio_geometry_gpu`，按 §3.2 第 3 条属设计使然）。
 
 ### 3.2 五条全局结论
 
 1. **仓库是两套互不消费的平行世界。** 仓库根 `Cargo.toml:1-14` 的 `[package]` 仍是上游 Bevy 老栈门面（`name = "bevy"`、`version = "0.20.0-dev"`、`repository github.com/bevyengine/bevy`）；根依赖表对 `pkg/` 的引用数为 **0**（`grep -c 'path = "pkg/' Cargo.toml` = 0），根 Cargo.toml 中出现的 `pkg/prism_*` 全部来自 `[workspace] members` 列举（如 `:27`、`:50`、`:56`、`:78`）。`pkg/` 之外**仅 4 个 manifest** 消费 pkg crate——`benches/Cargo.toml`、`os-backends/prism_render_driver_wgpu/Cargo.toml`、`os-backends/prism_render_driver_null/Cargo.toml`、`tools/render_triangle/Cargo.toml`——合计只拉到 **8 个**不同 crate（prism_render_driver 最多）。**没有任何应用把 pkg/ 装配成可运行产品。**
 
-2. **42%（59/140）的 crate 在全仓没有任何消费者。** 明细见附表 D；重灾子系统是 GPU 特性层（11/16）、音频 part 2（9/15）、UI 高级层（9/16）、音频 part 1（9/16）。这些 crate 的「骨架% 高」并不等于进度，它们连编译期依赖边都没有。
+2. **36.1%（60/166）的 crate 在全仓没有任何消费者。** 明细见附录 D；v4 机械分组（§3.1.1）下零率最高的是音频（18/31，58%）、渲染/粒子（13/27，48%）、UI（14/34，41%）。较 v3 的 61/165（37.0%）净减 1：`prism_physics_ecs` 被 `prism_render_app` 声明接入（**但该依赖是 `optional = true`，feature `physics`，默认构建不启用**，故特性解析口径下它仍是零消费者），**声明口径下物理组零消费者清空**；其余 60 个与 v3 逐一相同。这些 crate 的「骨架% 高」并不等于进度，它们连编译期依赖边都没有。
 
 3. **`pkg/*_gpu` 的「高骨架 / 零接通」多数是设计使然，不应记为缺陷。** 本仓 GPU 层的架构是「真机 wgpu parity 孪生」：设备无关的黄金实现在 `pkg/prism_render_architecture/`，生产 GPU 路径在 `pkg/prism_render_scene/src/shaders/*.wesl` + dispatch 接线。因此判断这些 crate 的进度**必须看其 golden 宿主是否被生产消费**，而不是看孪生 crate 自身的依赖者数。此判据同样适用于 ECS 侧的三套 GPU twin（`prism_transform_gpu` / `prism_math_gpu` / `prism_state_tree_gpu`）。
 
 4. **文档体系本身是分层的：三份台账（`docs/prism_ecs_completion_zh.md`、`prism_asset_build_core` 的验收矩阵、`prism_scene`/`prism_state_tree` 的 IMPLEMENTED/DESIGNED/VERIFIED 三分标签）口径诚实且可逐条回落到 `file:line`；而面向特性的大文档（`prism_aaa_advanced_features_zh.md`、`prism_audio_engine_design_zh.md`、`prism_material_pipeline_refactor_*`、`prism_bevy_refactor_plan_zh.md`）存在大量过期快照、错报消费点与「✅ 而已」。** 后者是本报告 §3.3/§3.4 反例的主要来源。
 
-5. **最普遍的单点失败形态不是「未实现」，而是「零消费者孤岛」与「私有/未启用入口」。** 典型三例：`prism_ui_macro` 的 `hoist`/`dualmode` 因 `lib.rs:60-61` 私有而在 crate 外不可达；`prism_ui_render_backend` 的 wgpu/Metal 后端（`gpu.rs`，820 行）全仓无任何 `Cargo.toml` 启用 `gpu` feature；`prism_render_material::install_execution_tables` 全仓唯一命中是其定义处，导致 `prism_render_scene/src/shading/resources.rs:434` 的 `from_execution_tables` 分支不可达、生产恒走内置表。
+5. **最普遍的单点失败形态不是「未实现」，而是「零消费者孤岛」与「私有/未启用入口」。** 典型三例中两例在 v2 仍成立：`prism_ui_macro` 的 `hoist`/`dualmode` 因 `pkg/prism_ui_macro/src/lib.rs:60-61` 私有而在 crate 外不可达；`prism_render_material::install_execution_tables` 全仓唯一命中仍是其定义处（`pkg/prism_render_material/src/registry.rs:288`），导致 `prism_render_scene/src/shading/resources.rs:434` 的 `from_execution_tables` 分支不可达、生产恒走内置表。第三例 `prism_ui_render_backend` 的 wgpu/Metal 后端（`gpu.rs`）**已被 v2 关闭**：`gpu` feature 由 `pkg/prism_editor_app/Cargo.toml:34` 的 `desktop` feature 启用。
 
 ### 3.3 反例汇总（文档标 ✅／「已验收」而代码查无实现）
 
@@ -1680,24 +1976,50 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 | 14 | `docs/prism_asset_build_design_zh.md:208-227`、`prism_derived_data_contract_zh.md:47-58` | `prism_asset_registry/graph/processor/build/cas/ddc/profile/validation/package/build_editor`、`prism_import_*`、`prism_bake_*`（含 `prism_bake_audio`）全部无目录 | 功能层缺失 |
 | 15 | `docs/prism_ui_component_kit_design_zh.md` §16 的 node_editor/editor/media/qr | `pkg/prism_ui_component_kit/Cargo.toml:20-30` 无这些 feature gate | 设计未落 feature |
 | 16 | `prism_transform_gpu` 文档 §24.7「5 项真机 parity 全绿」 | `pkg/prism_transform_gpu/tests/hierarchy_parity.rs:28` 的 `with_gpu()` 无 adapter 时仅 `eprintln!("skipping: no usable GPU adapter on this host")` 后返回 `None`，**测试照常通过** ⇒ 「全绿」与「全跳过」不可区分 | 声称无法与事实区分 |
+| 17 | `docs/prism_bevy_refactor_plan_zh.md` §4.5（`:116-132`）Q 类 12 个「`pkg/` 暂无覆盖」 | v4 逐项复核（§2.13.5）后仅剩 3 个真空白（`bevy_sprite`/`bevy_sprite_render`/`bevy_animation`）；`bevy_color`/`bevy_curve`/`bevy_shape`/`bevy_post_process`/`bevy_camera_controller`/`bevy_remote` 已有实现，`bevy_anti_alias`/`bevy_gizmos`/`bevy_gizmos_render`/`bevy_solari` 有部分实现 | **文档整体过期**（陈旧快照，非造假） |
+
+### 3.3.1 反例复核（v4，2026-10-22）：17 条反例的现状
+
+复核口径：对每条反例的关键符号/文件在**当前工作树**重新 grep（`pkg/` 全部 `.rs`）+ 读 `Cargo.toml`，未运行测试。结论：**15 条原样成立，1 条部分关闭（#10），1 条已关闭（#11）**；v4 新增 #17（旧 Bevy 归属文档过期），属「文档整体过期」而非造假。
+
+| # | v4 状态 | 证据（2026-10-22 工作树） |
+|---|---|---|
+| 1 | 仍存在 | `pkg/prism_render_shading/src/classification.rs` 仍 709 行；`from_registry` / `UnhandledResponseMode` 仍 0 命中（`class_count` 的命中均为 `class_counts` 变体） |
+| 2 | 仍存在（证据路径变更） | `MATERIAL_ABI_VERSION` 仍只是别名：`pkg/prism_render_material/src/lib.rs:141` `pub use surface_layout::SURFACE_ABI_VERSION as MATERIAL_ABI_VERSION;` → `surface_layout.rs:13` = **8**；**schema 文件已迁到 `pkg/prism_material_schema/schema/surface.toml`**，其中 `:13 schema_version = 3`（v3 记 2）、`:18 abi_version = 8`，文档仍写 6 |
+| 3 | 仍存在 | `MAX_IN_FLIGHT_COMPILES` 仍 0 命中；等价物仍是 `pkg/prism_render_app/src/pipeline_cache.rs:403-415` 的 `PipelineCompileConfig { worker_count: 4, queue_capacity: 64 }` |
+| 4 | 仍存在 | `pkg/prism_platform/src/crash/` 仍无 `minidump.rs`（只有 `context.rs`/`mock.rs`/`mod.rs`/`posix.rs`/`unsupported.rs`）；`crash::install` 仍只被测试调用 |
+| 5 | 仍存在 | `pkg/prism_window_winit/Cargo.toml` 仍无 `[features]` 段 |
+| 6 | 仍存在 | `translate` 仍把 `KeyboardInput`/`ModifiersChanged`/`Ime`/`MouseWheel`/`MouseInput` 等映射为 `None`（`pkg/prism_window_winit/src/translate.rs:71-74`）；新增的 `is_input_device_event`（同文件 `:95`）**全仓无调用方**，`prism_input` 也仍零消费者 |
+| 7 | 仍存在 | `UPOLS`/`NUPOLS`/`DspKernel`/`rt-alloc-guard`/`DriftResampler` 在 `pkg/` 仍 0 命中 |
+| 8 | 仍存在 | `cost_hint` 在 `pkg/` 仍 0 命中；`prism_material_pcm/Cargo.toml` 依赖仍为空 |
+| 9 | 仍存在 | `pkg/prism_render_shading/Cargo.toml` 仍不依赖 `prism_material_pcm` |
+| 10 | **部分关闭** | `pkg/prism_asset_macros`（`src/expand.rs`、`src/lib.rs`）仍在，`#[derive(Asset)]` 派生宏有落点；但 `pkg/prism_asset/Cargo.toml` 对 `prism_reflect` 仍 0 依赖，`docs/prism_asset_design_zh.md:938/:1100` 要求的 reflect 集成仍缺 |
+| 11 | **已关闭**（工作树，未提交） | `RagdollBuilder`（`pkg/prism_physics_core/src/joint/ragdoll/mod.rs:351`）、`reduced/` 目录、`snap_align`（`dynamics/assembly.rs:1717`）、`tests/articulation_topology_m14_m15.rs` 均存在 |
+| 12 | 仍存在 | `prism_bevy_ui`/`prism_bevy_audio`/`prism_bevy_physics` 仍无目录，`pkg/prism_bevy/` 仍空 |
+| 13 | 仍存在 | `pkg/` 与根 `Cargo.toml` 仍无任何 `prism_runtime_*` |
+| 14 | 仍存在 | 仍无 `prism_asset_registry/graph/processor/ddc`、`prism_import_*`、`prism_bake_*` |
+| 15 | 仍存在 | `pkg/prism_ui_component_kit/Cargo.toml` 的 `[features]` 仍只有 `default = ["std"]`、`gallery`、`std`；无 node_editor/media/qr |
+| 16 | 仍存在 | `tests/hierarchy_parity.rs:28` 的 `with_gpu()` 跳过路径仍照常通过；同类跳过现也见于 `pkg/prism_radiance_cascades_gpu/tests/gpu_parity.rs:58`、`pkg/prism_motion_gpu/tests/{disocclusion,dilation}_parity.rs:33/23` |
+| 17 | **新增（v4）** | `docs/prism_bevy_refactor_plan_zh.md` §4.5 Q 类 12 个「`pkg/` 暂无覆盖」中，6 个已有部分/完整对应、4 个改为部分、仅 3 个仍真空白（详见 §2.13.5）；该文档写于 `pkg/` 仅 47 个 crate 时（2026-10-02），已被 165 个 crate 的现状全面超越 |
 
 ### 3.4 反向失真（文档低估代码）
 
 | # | 文档声明 | 实测 | 影响 |
 |---|---|---|---|
 | 1 | `prism_aaa_advanced_features_zh.md:12/:622/:734/:812` 四处称 micromap / DMM / gdeflate / virtual_texture **当前 0 文件**；`:492` 辐射级联标 ⬜ 待建 | `prism_micromap` 9 文件、`prism_micromap_gpu` 4、`prism_dmm` 8、`prism_dmm_gpu` 4、`prism_gdeflate_gpu` 9、`prism_virtual_texture_gpu` 12、`prism_render_architecture/src/lighting/radiance_cascades/` 6 + RC GPU 5 | **会误导排期**：把已存在的孪生读成待建 |
-| 2 | `docs/prism_engine_component_gap_zh.md:98` 标「资产内核 prism_asset ❌」 | `pkg/prism_asset` 存在、M0/M1 已交付，且被 `prism_image`/`prism_scene`/`prism_render_app` 生产依赖 | 该文档整体已过时（其称 pkg 仅 59 crate） |
-| 3 | `prism_material_pipeline_design_zh.md:123` 记 schema crate 2431 行、`:269` 记 `schema_version=1`/`abi_version=6` | 实测 `src`+`src/bin` **3529 行**；`schema/surface.toml:13,18` = **2 / 8** | 三份文档 ABI 版本 6/7/8 互不一致 |
+| 2 | `docs/prism_engine_component_gap_zh.md:98` 标「资产内核 prism_asset ❌」 | `pkg/prism_asset` 存在、M0/M1 已交付，且被 `prism_image`/`prism_scene`/`prism_render_app` 生产依赖 | 该文档整体已过时（其称 pkg 仅 59 crate，v3 实测 165） |
+| 3 | `prism_material_pipeline_design_zh.md:123` 记 schema crate 2431 行、`:269` 记 `schema_version=1`/`abi_version=6` | 实测 `src`+`src/bin` **3529 行**；**schema 已迁到 `pkg/prism_material_schema/schema/surface.toml`，`:13 schema_version = 3`、`:18 abi_version = 8`**（v3 记 2/8，v4 再变 3/8） | 三份文档 ABI 版本 6/7/8 互不一致，schema_version 也落后 2 版 |
 | 4 | `prism_audio_codec` 在主音频文档中 **0 次字面提及**、§39 表不列该行 | 该 crate 存在且已接 Symphonia（`Cargo.toml:18-27`），FLAC/Vorbis/MP3/AAC 均实现（`decoder.rs:206`、`:307-315`），Opus 明确不支持；`src/lib.rs:5` 自述实现 §20/§44.1 | 孤儿 crate：实现存在但无文档归属，也无消费者 |
 | 5 | `docs/prism_platform_os` 无独立设计文档，规格散在 4 份文档，`:383-385` 仍写 PLANNED | 代码已有 Linux 后端：`pkg/prism_platform_os/src/topology/mod.rs:44,93,158` 的 `probe_numa_nodes`/`bind_current_thread_to_node`/`probe_topology`，且被 `pkg/prism_tasks/src/numa.rs:105` 生产调用 | 文档滞后于代码 |
 | 6 | 音频文档记测试数：`prism_audio_authoring` 83、`prism_audio_object` 72；`docs/prism_ecs_completion_zh.md:17` 记 audio_ecs 30 | 实测 120、101；audio_ecs 实测 **37**（主文档 `design:163` 亦记 37） | 文档内部自相矛盾 |
 | 7 | `docs/prism_ecs_completion_zh.md` §24.1 把「App 接入 time 帧预算」列为待补证据 | 已在 `pkg/prism_app/src/budget.rs:15` 落地 | 台账保守 |
 | 8 | `pkg/prism_audio_hrtf` 文档未列 SOFA 二进制解码 | `pkg/prism_audio_hrtf/src/sofa/decode.rs:131` 已实现 | 低估 |
+| 9 | `docs/prism_engine_component_gap_zh.md`（v0.1，未更新）仍称「~50 个只依赖 `bevy_math`」「7 个深耦合 crate」 | v4 实测**声明口径仅 1 个**：`prism_render_scene`（17 个 `bevy_*` path 依赖，且**全部 `optional`、只在 `legacy-bevy` feature 下启用、`default = []`**，默认依赖闭包 0 个 Bevy）；其余 164 个 crate 已全部脱 Bevy，`prism_math` 被 47 个 crate 依赖 | **会高估迁移成本**：按该文档判断「~50 个待迁」会把已完成的脱钩重复排期；连「1 个耦合」也已是可选项而非阻塞 |
 
 ### 3.5 命名与归属错位（按文件名机械匹配文档会严重误判）
 
 - **文档名多为机制名而非 crate 名**：`prism_gi_lumen_design_zh.md` → `prism_render_scene`/`prism_render_architecture`，`prism_ui_loom_design_zh.md` → `prism_ui*` 全家。按文件名匹配会得出完全错误的缺口。
-- **6 个 crate 在 `docs/` 中零字面命中**：`prism_ray_reorder_gpu`、`prism_radiance_cascades_gpu`、`prism_motion_gpu`、`prism_dmm_gpu`、`prism_dmm`、`prism_audio_codec`。其中 `prism_water_render` 虽有水体文档但**两份实现文档的全部落点都在 `prism_render_scene`，零处提及该 crate**。
+- **v3 中 0 个 crate 在 `docs/` 中零字面命中**（v2 仅 `prism_physics_ecs`，一天内新增/改动的 68 篇文档已覆盖它；v1 的 6 个已在此前光照/材质系列文档补提）。`prism_water_render` 虽有水体文档但**两份实现文档的全部落点都在 `prism_render_scene`，零处提及该 crate**（v2 仍如此）。
 - **文档规定的 crate 名与代码不符**：`prism_physics_design_zh.md:406-413` 规定 7 个 `bevy_prism_*` 前缀 crate，实际是 `prism_physics_core/geometry/gpu`；`docs/prism_bevy_refactor_plan_zh.md:166` 写 `prism_bevy_audio`、`:58` 把 `bevy_audio` 映射到 `prism_audio_core`+`device`，与实际的 `prism_audio_bevy` 不一致。
 - **文档引用了不存在的 crate**：`docs/prism_derived_data_contract_zh.md:52` 引用 `prism_bake_audio`；`prism_asset_design_zh.md:928,935` 引用 `prism_asset_import`/`prism_vfs`。
 - **文档–crate 覆盖不对称**：`prism_platform_os` 无独立设计文档；反向地，`docs/prism_rhi_port_surface_zh.md`、`water_render_fabric_implementation_zh.md`、`water_hybrid_implementation_verification_zh.md` 等文档在受审 crate 中没有对应实现落点。
@@ -1712,6 +2034,7 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 4. **§16.2 活数据布局迁移、§15 GPU 常驻列、§17 NUMA 收益、§21 可执行性能回归**：源码中无对应入口，未核实。
 5. **跨进程/跨机/公网/NAT·ICE·relay 与音频真实 device callback**：未验证。
 6. **`crates/*` 反向依赖环**、fuzz/loom 效果、崩溃恢复细节：未核实。
+7. **§2.13 的 Bevy 上游映射是静态符号比对，不是「功能等价性证明」**：分档依据是「`pkg/` 是否存在同功能实现」而非逐 API 对照；B 档列出的「缺什么」来自模块清单与符号检索，未逐项验证缺失项是否真无等价物；`prism_render_scene` 的 `legacy-bevy` feature 也**未实际编译验证**是否仍可工作（本轮未运行 `cargo build`）。
 
 ### 3.7 本报告自身的复核（详见附录 C）
 
@@ -1721,152 +2044,180 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 
 ### 附录 A：pkg/ 各 crate 规模、测试数与文档引用数
 
+> **本附录是 v3（2026-10-21）的逐 crate 快照，v4 未重算**（v4 只重算了总行数/总测试数，见 §1.1；逐 crate 行数因工作树持续写入会漂移）。v4 口径下 `prism_render_scene` 的「bevy 依赖 17」应理解为「17 个可选依赖」，见 §1.3。
+
 | crate | .rs 文件 | 行数 | #[test] | 被文档引用次数 | bevy 依赖 |
-|---|---:|---:|---:|---:|---|
-| `prism_volumetric_gpu` | 1277 | 572,597 | 4,839 | 6 | — |
-| `prism_render_architecture` | 861 | 415,765 | 11,372 | 29 | — |
-| `prism_render_scene` | 653 | 170,057 | 1,894 | 39 | bevy_app,bevy_asset,bevy_camera,bevy_color,bevy_core_pipeline,bevy_derive,bevy_ecs,bevy_image,bevy_light,bevy_log,bevy_material,bevy_math,bevy_mesh,bevy_pbr,bevy_platform,bevy_render,bevy_shader,bevy_tasks,bevy_transform |
-| `prism_render_shading` | 376 | 134,862 | 3,424 | 16 | bevy_math |
-| `prism_physics_core` | 431 | 133,017 | 2,661 | 11 | — |
-| `prism_physics_gpu` | 489 | 127,669 | 1,483 | 6 | bevy_math |
-| `prism_audio_core` | 149 | 96,236 | 2,267 | 3 | bevy_math |
-| `prism_ecs` | 215 | 91,883 | 1,374 | 29 | — |
-| `prism_hair_gpu` | 176 | 51,516 | 602 | 5 | — |
-| `prism_render_material` | 140 | 48,584 | 950 | 20 | bevy_asset,bevy_color,bevy_image,bevy_material,bevy_math,bevy_pbr |
-| `prism_app` | 67 | 35,392 | 497 | 28 | — |
-| `prism_render_app` | 83 | 34,413 | 274 | 22 | — |
-| `prism_ui_component_kit` | 172 | 31,816 | 595 | 1 | — |
-| `prism_audio_spatial` | 60 | 30,028 | 778 | 3 | bevy_math |
-| `prism_world_gpu` | 49 | 28,711 | 215 | 22 | — |
-| `prism_math` | 86 | 25,736 | 267 | 27 | — |
-| `prism_replication` | 37 | 24,572 | 256 | 12 | — |
-| `prism_asset_build_core` | 45 | 22,579 | 211 | 5 | — |
-| `prism_tasks` | 70 | 21,286 | 318 | 34 | — |
-| `prism_math_gpu` | 89 | 20,826 | 215 | 7 | — |
-| `prism_platform` | 80 | 18,618 | 178 | 17 | — |
-| `prism_world_terrain` | 32 | 18,589 | 197 | 11 | — |
-| `prism_asset` | 36 | 18,534 | 235 | 33 | — |
-| `prism_reflect` | 74 | 18,135 | 208 | 19 | — |
-| `prism_diagnostic` | 80 | 17,973 | 257 | 29 | — |
-| `prism_state_tree_core` | 24 | 16,783 | 125 | 1 | — |
-| `prism_world_runtime` | 34 | 15,799 | 174 | 12 | — |
-| `prism_utils` | 65 | 15,062 | 209 | 9 | — |
-| `prism_ui_dock` | 32 | 14,889 | 156 | 1 | — |
-| `prism_transform` | 46 | 14,451 | 256 | 14 | — |
-| `prism_ui_render_backend` | 43 | 13,887 | 310 | 8 | — |
-| `prism_virtual_geometry_gpu` | 52 | 13,051 | 102 | 8 | — |
-| `prism_scene` | 30 | 12,049 | 158 | 14 | — |
-| `prism_world_residency` | 17 | 11,147 | 125 | 10 | — |
-| `prism_time` | 51 | 10,862 | 222 | 20 | — |
-| `prism_render_material_gpu` | 8 | 10,222 | 74 | 5 | — |
-| `prism_render_graph` | 31 | 9,602 | 78 | 12 | — |
-| `prism_physics_geometry` | 34 | 9,148 | 226 | 5 | — |
-| `prism_audio_geometry` | 20 | 8,253 | 147 | 1 | bevy_math |
-| `prism_asset_container` | 13 | 7,729 | 75 | 3 | — |
-| `prism_render_driver` | 30 | 7,538 | 88 | 21 | — |
-| `prism_audio_authoring` | 47 | 7,239 | 134 | 1 | bevy_math |
-| `prism_audio_hrtf` | 14 | 7,218 | 139 | 3 | bevy_math |
-| `prism_render_visibility` | 27 | 6,682 | 131 | 10 | bevy_camera,bevy_math,bevy_shape,bevy_transform |
-| `prism_world_io` | 11 | 6,440 | 78 | 4 | — |
-| `prism_audio_immersive` | 22 | 6,403 | 93 | 1 | bevy_math |
-| `prism_audio_conditioning` | 22 | 6,354 | 132 | 1 | bevy_math |
-| `prism_audio_procedural` | 30 | 5,884 | 113 | 1 | bevy_math |
-| `prism_audio_governor` | 21 | 5,869 | 172 | 1 | bevy_math |
-| `prism_ui_layout` | 20 | 5,808 | 94 | 2 | — |
-| `prism_audio_assets` | 26 | 5,463 | 42 | 1 | bevy_math |
-| `prism_state_tree_ecs` | 15 | 5,222 | 47 | 1 | — |
-| `prism_audio_ecs` | 20 | 5,138 | 61 | 3 | — |
-| `prism_mesh` | 26 | 5,012 | 48 | 4 | — |
-| `prism_audio_wave` | 20 | 4,985 | 85 | 2 | bevy_math |
-| `prism_camera` | 14 | 4,521 | 40 | 4 | — |
-| `prism_render_runtime` | 8 | 4,500 | 44 | 7 | — |
-| `prism_ui_text` | 19 | 4,425 | 89 | 5 | — |
-| `prism_audio_comm` | 17 | 4,424 | 67 | 1 | bevy_math |
-| `prism_audio_object` | 23 | 4,348 | 110 | 1 | bevy_math |
-| `prism_audio_midi` | 17 | 4,241 | 72 | 1 | bevy_math |
-| `prism_audio_content` | 14 | 3,975 | 86 | 1 | bevy_math |
-| `prism_world_network` | 3 | 3,735 | 24 | 1 | — |
-| `prism_world_persist` | 15 | 3,587 | 22 | 4 | — |
-| `prism_ui_ecs` | 11 | 3,542 | 88 | 5 | — |
-| `prism_material_schema` | 4 | 3,529 | 26 | 6 | — |
-| `prism_render_gpudriven` | 15 | 3,447 | 18 | 9 | — |
-| `prism_audio_music` | 13 | 3,431 | 61 | 1 | bevy_math |
-| `prism_material_pcm` | 10 | 3,315 | 28 | 5 | — |
-| `prism_render_material_authoring` | 13 | 3,285 | 28 | 4 | — |
-| `prism_ui_i18n` | 16 | 3,270 | 61 | 4 | — |
-| `prism_world_sim` | 8 | 3,194 | 27 | 3 | — |
-| `prism_audio_resample` | 10 | 3,109 | 57 | 1 | bevy_math |
-| `prism_ui_style` | 12 | 3,037 | 48 | 4 | — |
-| `prism_ui_input` | 11 | 3,013 | 65 | 7 | — |
-| `prism_virtual_texture_gpu` | 12 | 2,967 | 32 | 3 | — |
-| `prism_audio_geometry_gpu` | 13 | 2,828 | 18 | 1 | bevy_math |
-| `prism_ui_inspector` | 9 | 2,736 | 69 | 6 | — |
-| `prism_window` | 14 | 2,604 | 44 | 11 | — |
-| `prism_motion_gpu` | 11 | 2,578 | 25 | 0 | — |
-| `prism_ui` | 11 | 2,572 | 40 | 27 | — |
-| `prism_audio_physics` | 14 | 2,513 | 65 | 1 | bevy_math |
-| `prism_ui_reactive` | 12 | 2,496 | 44 | 4 | — |
-| `prism_ui_theme` | 8 | 2,488 | 53 | 4 | — |
-| `prism_ui_timetravel` | 9 | 2,466 | 47 | 6 | — |
-| `prism_asset_build_cli` | 10 | 2,422 | 21 | 2 | — |
-| `prism_ui_a11y` | 13 | 2,379 | 57 | 5 | — |
-| `prism_ecs_macros` | 10 | 2,378 | 62 | 1 | — |
-| `prism_ui_snapshot` | 9 | 2,366 | 44 | 2 | — |
-| `prism_audio_snapshot` | 13 | 2,359 | 69 | 1 | bevy_math |
-| `prism_ui_anim` | 10 | 2,332 | 42 | 3 | — |
-| `prism_audio_profiler` | 10 | 2,294 | 35 | 1 | bevy_math |
-| `prism_ui_sdui` | 10 | 2,212 | 53 | 3 | — |
-| `prism_camera_rig` | 2 | 2,203 | 15 | 1 | — |
-| `prism_audio_remote` | 9 | 2,179 | 49 | 1 | bevy_math |
-| `prism_audio_haptics` | 9 | 2,177 | 61 | 1 | bevy_math |
-| `prism_ui_hotreload` | 9 | 2,177 | 52 | 4 | — |
-| `prism_ui_motion` | 8 | 2,167 | 47 | 3 | — |
-| `prism_input` | 12 | 2,122 | 46 | 9 | — |
-| `prism_ui_macro` | 9 | 2,110 | 56 | 1 | — |
-| `prism_ui_router` | 9 | 2,110 | 54 | 4 | — |
-| `prism_audio_device` | 9 | 1,997 | 29 | 4 | — |
-| `prism_ui_workbench` | 7 | 1,959 | 40 | 3 | — |
-| `prism_image` | 8 | 1,952 | 18 | 3 | — |
-| `prism_audio_exec` | 10 | 1,951 | 39 | 1 | — |
-| `prism_ui_form` | 9 | 1,940 | 45 | 4 | — |
-| `prism_gdeflate_gpu` | 9 | 1,901 | 22 | 3 | — |
-| `prism_window_winit` | 9 | 1,893 | 43 | 6 | — |
-| `prism_ui_overlay` | 8 | 1,885 | 35 | 4 | — |
-| `prism_ui_async` | 10 | 1,871 | 44 | 4 | — |
-| `prism_audio_accessibility` | 8 | 1,862 | 38 | 1 | bevy_math |
-| `prism_world` | 6 | 1,727 | 18 | 42 | — |
-| `prism_water_render` | 11 | 1,710 | 2 | 1 | — |
-| `prism_audio_output` | 5 | 1,633 | 37 | 2 | bevy_math |
-| `prism_shader` | 8 | 1,517 | 18 | 3 | — |
-| `prism_micromap` | 9 | 1,423 | 19 | 3 | — |
-| `prism_camera_gpu` | 2 | 1,394 | 7 | 1 | — |
-| `prism_audio_rt` | 7 | 1,324 | 11 | 3 | — |
-| `prism_ui_scheduler` | 9 | 1,324 | 17 | 4 | — |
-| `prism_camera_ecs` | 2 | 1,323 | 9 | 1 | — |
-| `prism_ui_scoped` | 6 | 1,306 | 31 | 2 | — |
-| `prism_ui_virtual` | 8 | 1,294 | 31 | 5 | — |
-| `prism_ui_tree` | 7 | 1,136 | 12 | 3 | — |
-| `prism_platform_os` | 7 | 1,114 | 8 | 4 | — |
-| `prism_reflect_macros` | 2 | 1,092 | 2 | 1 | — |
-| `prism_ui_component` | 6 | 1,080 | 22 | 4 | — |
-| `prism_transform_ecs` | 4 | 1,015 | 12 | 1 | — |
-| `prism_dmm` | 8 | 1,004 | 14 | 0 | — |
-| `prism_state_tree_gpu` | 6 | 983 | 7 | 1 | — |
-| `prism_world_stream` | 2 | 967 | 5 | 3 | — |
-| `prism_radiance_cascades_gpu` | 5 | 929 | 6 | 0 | — |
-| `prism_dmm_gpu` | 5 | 901 | 5 | 0 | — |
-| `prism_ui_font` | 3 | 875 | 11 | 2 | — |
-| `prism_transform_gpu` | 5 | 843 | 5 | 1 | — |
-| `prism_micromap_gpu` | 5 | 830 | 5 | 3 | — |
-| `prism_ray_reorder_gpu` | 8 | 793 | 6 | 0 | — |
-| `prism_ui_devtools` | 5 | 736 | 15 | 6 | — |
-| `prism_audio_codec` | 4 | 717 | 11 | 0 | — |
-| `prism_ui_store` | 4 | 567 | 11 | 3 | — |
-| `prism_audio_bevy` | 2 | 187 | 4 | 4 | — |
-| `prism_bevy` | 0 | 0 | 0 | 5 | — |
-| **合计 141 crate** | | **2,670,701** | **42,436** | | 30 个耦合 |
+|---|---:|---:|---:|---:|---:|
+| `prism_volumetric_gpu` | 1277 | 572,597 | 4,839 | 30 | — |
+| `prism_render_architecture` | 883 | 443,317 | 11,649 | 323 | — |
+| `prism_render_scene` | 663 | 183,800 | 1,995 | 518 | 17 |
+| `prism_physics_core` | 460 | 150,633 | 2,809 | 93 | — |
+| `prism_render_shading` | 379 | 138,062 | 3,452 | 224 | — |
+| `prism_physics_gpu` | 494 | 128,530 | 1,487 | 58 | — |
+| `prism_audio_core` | 149 | 96,236 | 2,267 | 198 | — |
+| `prism_ecs` | 215 | 96,163 | 1,431 | 247 | — |
+| `prism_render_app` | 99 | 61,542 | 478 | 296 | — |
+| `prism_hair_gpu` | 176 | 51,516 | 602 | 62 | — |
+| `prism_asset_build_core` | 82 | 49,834 | 556 | 67 | — |
+| `prism_render_material` | 140 | 49,092 | 962 | 228 | — |
+| `prism_ui_component_kit` | 172 | 31,816 | 595 | 21 | — |
+| `prism_world_gpu` | 51 | 30,958 | 230 | 95 | — |
+| `prism_audio_spatial` | 60 | 30,028 | 778 | 77 | — |
+| `prism_app` | 64 | 28,906 | 369 | 197 | — |
+| `prism_editor_ui` | 52 | 26,882 | 162 | 60 | — |
+| `prism_math` | 86 | 26,165 | 269 | 138 | — |
+| `prism_asset` | 47 | 25,392 | 337 | 238 | — |
+| `prism_replication` | 37 | 24,789 | 256 | 42 | — |
+| `prism_editor_app` | 34 | 22,251 | 127 | 53 | — |
+| `prism_tasks` | 68 | 20,949 | 312 | 243 | — |
+| `prism_math_gpu` | 89 | 20,826 | 215 | 91 | — |
+| `prism_reflect` | 74 | 19,858 | 227 | 190 | — |
+| `prism_world_terrain` | 33 | 19,732 | 206 | 63 | — |
+| `prism_platform` | 80 | 18,618 | 178 | 149 | — |
+| `prism_diagnostic` | 80 | 17,973 | 257 | 144 | — |
+| `prism_world_runtime` | 39 | 17,865 | 193 | 66 | — |
+| `prism_state_tree_core` | 24 | 16,783 | 125 | 15 | — |
+| `prism_ui_render_backend` | 45 | 15,540 | 321 | 36 | — |
+| `prism_utils` | 64 | 14,967 | 208 | 58 | — |
+| `prism_ui_dock` | 32 | 14,889 | 156 | 23 | — |
+| `prism_transform` | 44 | 14,333 | 252 | 70 | — |
+| `prism_asset_container` | 21 | 13,974 | 130 | 51 | — |
+| `prism_render_gpudriven` | 22 | 13,553 | 53 | 41 | — |
+| `prism_virtual_geometry_gpu` | 52 | 13,051 | 102 | 47 | — |
+| `prism_editor_world` | 28 | 12,606 | 97 | 24 | — |
+| `prism_scene` | 30 | 12,049 | 158 | 71 | — |
+| `prism_world_residency` | 17 | 11,278 | 127 | 39 | — |
+| `prism_time` | 50 | 10,838 | 222 | 92 | — |
+| `prism_render_material_gpu` | 8 | 10,221 | 74 | 27 | — |
+| `prism_editor_remote` | 13 | 9,950 | 62 | 34 | — |
+| `prism_editor_content` | 15 | 9,618 | 89 | 33 | — |
+| `prism_render_graph` | 31 | 9,602 | 78 | 97 | — |
+| `prism_editor_timeline` | 18 | 9,282 | 94 | 25 | — |
+| `prism_physics_geometry` | 34 | 9,148 | 226 | 39 | — |
+| `prism_asset_build_cli` | 21 | 8,874 | 89 | 41 | — |
+| `prism_audio_geometry` | 20 | 8,271 | 147 | 11 | — |
+| `prism_render_driver` | 30 | 7,580 | 89 | 98 | — |
+| `prism_editor_viewport` | 10 | 7,437 | 42 | 22 | — |
+| `prism_audio_authoring` | 47 | 7,239 | 134 | 19 | — |
+| `prism_audio_hrtf` | 14 | 7,218 | 139 | 33 | — |
+| `prism_editor_profiler` | 16 | 7,162 | 27 | 28 | — |
+| `prism_world_io` | 11 | 6,440 | 78 | 24 | — |
+| `prism_audio_immersive` | 22 | 6,403 | 93 | 7 | — |
+| `prism_audio_conditioning` | 22 | 6,354 | 132 | 9 | — |
+| `prism_render_visibility` | 26 | 6,272 | 124 | 56 | — |
+| `prism_audio_ecs` | 22 | 5,992 | 64 | 33 | — |
+| `prism_gdeflate_gpu` | 14 | 5,982 | 78 | 37 | — |
+| `prism_audio_procedural` | 30 | 5,884 | 113 | 9 | — |
+| `prism_audio_governor` | 21 | 5,869 | 172 | 9 | — |
+| `prism_ui_layout` | 20 | 5,808 | 94 | 14 | — |
+| `prism_world_physics_cell_runtime` | 11 | 5,574 | 42 | 22 | — |
+| `prism_audio_assets` | 26 | 5,463 | 42 | 14 | — |
+| `prism_settings_io` | 7 | 5,462 | 33 | 14 | — |
+| `prism_editor_graph` | 8 | 5,269 | 43 | 16 | — |
+| `prism_state_tree_ecs` | 15 | 5,222 | 47 | 15 | — |
+| `prism_mesh` | 26 | 5,012 | 48 | 57 | — |
+| `prism_audio_wave` | 20 | 4,985 | 85 | 14 | — |
+| `prism_material_schema` | 5 | 4,979 | 32 | 87 | — |
+| `prism_camera` | 14 | 4,521 | 40 | 51 | — |
+| `prism_render_material_authoring` | 14 | 4,517 | 39 | 27 | — |
+| `prism_render_runtime` | 8 | 4,500 | 44 | 30 | — |
+| `prism_ui_text` | 19 | 4,425 | 89 | 40 | — |
+| `prism_audio_comm` | 17 | 4,424 | 67 | 9 | — |
+| `prism_audio_object` | 23 | 4,348 | 110 | 7 | — |
+| `prism_editor_domains` | 9 | 4,266 | 30 | 11 | — |
+| `prism_world_physics_bridge` | 11 | 4,250 | 49 | 22 | — |
+| `prism_audio_midi` | 17 | 4,241 | 72 | 9 | — |
+| `prism_audio_content` | 14 | 3,975 | 86 | 9 | — |
+| `prism_editor_core` | 8 | 3,772 | 24 | 20 | — |
+| `prism_world_network` | 3 | 3,735 | 24 | 13 | — |
+| `prism_world_persist` | 15 | 3,633 | 22 | 20 | — |
+| `prism_editor_collab` | 9 | 3,608 | 20 | 7 | — |
+| `prism_ui_ecs` | 11 | 3,542 | 88 | 32 | — |
+| `prism_audio_music` | 13 | 3,431 | 61 | 11 | — |
+| `prism_material_pcm` | 10 | 3,422 | 29 | 67 | — |
+| `prism_ui_i18n` | 16 | 3,270 | 61 | 15 | — |
+| `prism_world_sim` | 8 | 3,194 | 27 | 14 | — |
+| `prism_audio_resample` | 10 | 3,109 | 57 | 9 | — |
+| `prism_ui_style` | 12 | 3,037 | 48 | 13 | — |
+| `prism_ui_input` | 11 | 3,013 | 65 | 18 | — |
+| `prism_virtual_texture_gpu` | 12 | 2,967 | 32 | 19 | — |
+| `prism_audio_device` | 11 | 2,917 | 34 | 25 | — |
+| `prism_audio_geometry_gpu` | 13 | 2,828 | 18 | 9 | — |
+| `prism_ui_inspector` | 9 | 2,736 | 69 | 14 | — |
+| `prism_window` | 14 | 2,604 | 44 | 96 | — |
+| `prism_motion_gpu` | 11 | 2,578 | 25 | 9 | — |
+| `prism_ui` | 11 | 2,572 | 40 | 53 | — |
+| `prism_image` | 9 | 2,517 | 21 | 32 | — |
+| `prism_audio_physics` | 14 | 2,513 | 65 | 10 | — |
+| `prism_ui_reactive` | 12 | 2,496 | 44 | 15 | — |
+| `prism_ui_theme` | 8 | 2,488 | 53 | 10 | — |
+| `prism_ui_timetravel` | 9 | 2,466 | 47 | 14 | — |
+| `prism_ui_a11y` | 13 | 2,379 | 57 | 16 | — |
+| `prism_ecs_macros` | 10 | 2,378 | 62 | 5 | — |
+| `prism_ui_snapshot` | 9 | 2,366 | 44 | 7 | — |
+| `prism_audio_snapshot` | 13 | 2,359 | 69 | 7 | — |
+| `prism_ui_anim` | 10 | 2,332 | 42 | 6 | — |
+| `prism_audio_profiler` | 10 | 2,294 | 35 | 10 | — |
+| `prism_ui_sdui` | 10 | 2,212 | 53 | 11 | — |
+| `prism_camera_rig` | 2 | 2,203 | 15 | 40 | — |
+| `prism_audio_remote` | 9 | 2,179 | 49 | 7 | — |
+| `prism_audio_haptics` | 9 | 2,177 | 61 | 7 | — |
+| `prism_ui_hotreload` | 9 | 2,177 | 52 | 17 | — |
+| `prism_ui_motion` | 8 | 2,167 | 47 | 10 | — |
+| `prism_world` | 6 | 2,157 | 22 | 26 | — |
+| `prism_input` | 12 | 2,122 | 46 | 76 | — |
+| `prism_ui_macro` | 9 | 2,110 | 56 | 21 | — |
+| `prism_ui_router` | 9 | 2,110 | 54 | 13 | — |
+| `prism_settings` | 6 | 1,972 | 10 | 15 | — |
+| `prism_ui_workbench` | 7 | 1,959 | 40 | 7 | — |
+| `prism_audio_exec` | 10 | 1,951 | 39 | 10 | — |
+| `prism_ui_form` | 9 | 1,940 | 45 | 23 | — |
+| `prism_window_winit` | 9 | 1,893 | 43 | 68 | — |
+| `prism_physics_ecs` | 3 | 1,890 | 16 | 13 | — |
+| `prism_ui_overlay` | 8 | 1,885 | 35 | 18 | — |
+| `prism_ui_async` | 10 | 1,871 | 44 | 23 | — |
+| `prism_audio_accessibility` | 8 | 1,862 | 38 | 9 | — |
+| `prism_water_render` | 11 | 1,710 | 2 | 16 | — |
+| `prism_audio_output` | 5 | 1,633 | 37 | 12 | — |
+| `prism_shader` | 8 | 1,517 | 18 | 26 | — |
+| `prism_micromap` | 9 | 1,423 | 19 | 11 | — |
+| `prism_transform_ecs` | 6 | 1,398 | 15 | 14 | — |
+| `prism_world_stream` | 2 | 1,395 | 9 | 29 | — |
+| `prism_camera_gpu` | 2 | 1,394 | 7 | 27 | — |
+| `prism_editor_shell` | 4 | 1,357 | 7 | 7 | — |
+| `prism_editor_reflect` | 6 | 1,329 | 8 | 9 | — |
+| `prism_audio_rt` | 7 | 1,324 | 11 | 25 | — |
+| `prism_ui_scheduler` | 9 | 1,324 | 17 | 16 | — |
+| `prism_camera_ecs` | 2 | 1,323 | 9 | 43 | — |
+| `prism_ui_scoped` | 6 | 1,306 | 31 | 11 | — |
+| `prism_ui_virtual` | 8 | 1,294 | 31 | 19 | — |
+| `prism_ui_tree` | 7 | 1,136 | 12 | 11 | — |
+| `prism_editor_dock` | 5 | 1,115 | 9 | 7 | — |
+| `prism_platform_os` | 7 | 1,114 | 8 | 35 | — |
+| `prism_reflect_macros` | 2 | 1,092 | 2 | 9 | — |
+| `prism_ui_component` | 6 | 1,080 | 22 | 17 | — |
+| `prism_dmm` | 8 | 1,004 | 14 | 8 | — |
+| `prism_state_tree_gpu` | 6 | 983 | 7 | 13 | — |
+| `prism_radiance_cascades_gpu` | 5 | 929 | 6 | 12 | — |
+| `prism_dmm_gpu` | 5 | 901 | 5 | 13 | — |
+| `prism_ui_font` | 3 | 875 | 11 | 20 | — |
+| `prism_transform_gpu` | 5 | 843 | 5 | 17 | — |
+| `prism_micromap_gpu` | 5 | 830 | 5 | 16 | — |
+| `prism_asset_macros` | 4 | 817 | 8 | 9 | — |
+| `prism_ray_reorder_gpu` | 8 | 793 | 6 | 11 | — |
+| `prism_ui_devtools` | 5 | 736 | 15 | 14 | — |
+| `prism_audio_codec` | 4 | 717 | 11 | 11 | — |
+| `prism_ui_store` | 4 | 567 | 11 | 19 | — |
+| `prism_editor_panels` | 1 | 483 | 6 | 6 | — |
+| `prism_particle_app` | 1 | 419 | 4 | 13 | — |
+| `prism_runtime` | 3 | 299 | 2 | 8 | — |
+| `prism_particle_render` | 2 | 232 | 3 | 4 | — |
+| `prism_audio_bevy` | 2 | 187 | 4 | 47 | — |
+| **合计 165 crate** | | **2,982,502** | **44,914** | | 1 个耦合（`prism_render_scene`，17 个 `bevy_*`） |
 
 ### 附录 B：docs/ 自述状态标记与验收/门禁行数
+
+> 本附录为 **v1（2026-10-16）逐文档口径，v2 未重算**；v2 全量计数为 ✅518 / 🟡140 / ❌58 / PLANNED 90（§1.2）。
 
 | 文档 | 行数 | ✅ | 🟡 | ❌ | PLANNED 行 | 验收/门禁表行 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -1989,6 +2340,7 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 
 # 独立复核记录（captain 亲自执行，非子代理转述）
 
+> **时效标注**：本附录是 v1（2026-10-16）复核的原始记录，数字与结论以当时工作树为准。其中部分条目已被 v2/v3 取代——例如 V6 的「30 个耦合 / 27 个仅 bevy_math / 3 个深耦合」现为 1 / 0 / 1（见 §1.3 与附录 D）；V5 的 `lib.rs:112` 现为 `:129`。
 #### V1 `prism_ui_macro` 公开入口不存在
 - `pkg/prism_ui_macro/src/lib.rs:61` = `mod hoist;`（私有，无 `pub`）；`hoist.rs:20` 为 `pub(crate) enum StaticClass`。
 - `pkg/prism_ui_macro/src/lib.rs:60` = `mod dualmode;`（私有）；`dualmode.rs:28` 为 `pub(crate) enum Mode`。
@@ -2030,11 +2382,22 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 方法：遍历仓库内**所有** `Cargo.toml`（排除 `target/`、`.git/`、`crates/`），解析 `path = "…"` 依赖并把目标解析为 `pkg/<name>`，源记为所属 crate 名（`pkg/*` 用目录名，其余用其目录路径）。同 crate 自引用（dev-dependency 自引）不计。
 
 结果：
-- `pkg/` 真实 crate **140** 个；指向 `pkg/*` 的内部 path 依赖边 **323** 条。
-- **零消费者 crate 共 59 个**（占 140 的 **42%**）——这些 crate 在全仓任何 `Cargo.toml` 中都没有被别的 crate 依赖过一次。
+- `pkg/` 真实 crate **140** 个（v1 口径；v2 为 163）；指向 `pkg/*` 的内部 path 依赖边 **323** 条（v1 复核值；v2 为 415）。
+- **零消费者 crate 共 61 个**（v3 时点；**v4 为 60，见 V9**。v1 口径 59/140 = 42%，v2 65/163 = 39.9%）——这些 crate 在全仓任何 `Cargo.toml` 中都没有被别的 crate 依赖过一次。
 - 注意口径：本计数**把 dev-dependency 也算作消费者**，因此严格「仅非测试生产消费者」口径下的零接通数 **≥ 59**（只会更多，不会更少）。
 - 完整名单与消费者数已存 `/tmp/prism_audit/reverse_deps.tsv`。名单（59）：prism_asset_build_cli, prism_audio_accessibility, prism_audio_authoring, prism_audio_bevy, prism_audio_codec, prism_audio_comm, prism_audio_conditioning, prism_audio_device, prism_audio_exec, prism_audio_geometry_gpu, prism_audio_haptics, prism_audio_immersive, prism_audio_midi, prism_audio_music, prism_audio_output, prism_audio_physics, prism_audio_profiler, prism_audio_remote, prism_audio_snapshot, prism_audio_wave, prism_camera_ecs, prism_camera_gpu, prism_dmm_gpu, prism_gdeflate_gpu, prism_hair_gpu, prism_input, prism_math_gpu, prism_micromap_gpu, prism_motion_gpu, prism_physics_gpu, prism_radiance_cascades_gpu, prism_ray_reorder_gpu, prism_render_app, prism_render_material_authoring, prism_render_material_gpu, prism_render_scene, prism_shader, prism_state_tree_gpu, prism_transform_ecs, prism_transform_gpu, prism_ui_async, prism_ui_ecs, prism_ui_form, prism_ui_hotreload, prism_ui_i18n, prism_ui_inspector, prism_ui_motion, prism_ui_overlay, prism_ui_router, prism_ui_scheduler, prism_ui_scoped, prism_ui_sdui, prism_ui_store, prism_ui_text, prism_ui_virtual, prism_virtual_geometry_gpu, prism_volumetric_gpu, prism_water_render, prism_world_network。
 - 被依赖最多的 crate：prism_audio_core 29、prism_ui 22、prism_render_architecture 19、prism_render_driver 16、prism_ecs 15、prism_math 13、prism_ui_reactive 13、prism_asset 10、prism_platform 9。
+
+#### V9 v4 机器重算（2026-10-22，含 Bevy 耦合定性复核）
+
+> V8 的数字是 v1 方法与 v3 时点的混合记录（140/323/61 并列），已被 V9 取代；V8 保留作为方法演进记录。
+
+- **规模**：`pkg/` 166 目录 / **165 真实 crate**（无新增）；`pkg/` `.rs` **3,181,907**、`#[test]` **47,130**；全仓 `.rs` **3,840,402**（`pkg/` 82.9%，`crates/bevy_*` 532,949）；`docs/` 顶层 **209 篇 / 7,566,169 字节（7.22 MiB）**、状态标记 ✅525/🟡159/❌54/PLANNED 96。
+- **消费者图**（`cargo metadata --format-version 1 --offline --no-deps`，`(消费者包, 依赖包)` 去重，含 dev）：workspace **261 packages**；pkg→pkg 声明边 **493**（排除 dev 为 **443**）；含 4 个 `pkg/` 外 manifest 共 **503**。
+- **零消费者 60/165 = 36.4%**；v3 的 61 个中唯一变化是 `prism_physics_ecs` 被 `pkg/prism_render_app` 依赖，物理组清空。默认特性解析口径（optional 未启用不计）为 **70/165 = 42.4%**，多出的 10 个 crate 见 §0。
+- **Bevy 耦合**：声明口径 1 个 crate（`prism_render_scene`，17 个 `optional` deps，`legacy-bevy` feature，`default = []`）；`cargo metadata` 默认解析图 **0**。
+- **反例复核**：17 条中 **15 仍存在 / 1 部分关闭（#10）/ 1 已关闭（#11）**；新增 #17（旧 Bevy 归属文档过期）。#2 证据路径更新为 `pkg/prism_render_material/src/lib.rs:141` + `pkg/prism_material_schema/schema/surface.toml`（`schema_version=3`、`abi_version=8`）。
+- **Bevy 上游映射**：62 个 `crates/bevy_*` → A 真空白 6 / B 部分 16 / C 已有 33 / D 壳 7（§2.13）。
 
 ### 关键结构事实：pkg/ 之外**几乎没有任何消费者**
 仓库根 `Cargo.toml` 的 `[package]` 是 **`name = "bevy"` / `version = "0.20.0-dev"` / `repository github.com/bevyengine/bevy`**——即仓库根仍是上游 Bevy 老栈的门面包，`[workspace] members` 里虽然列了 `pkg/*`，但根的 `[dependencies]`/`[dev-dependencies]` 对 `pkg/` crate **0 引用**（`grep -c 'path = "pkg/' Cargo.toml` = 0；第 27/50/56/78 行的 `pkg/prism_*` 全是 workspace members 列举）。
@@ -2043,7 +2406,7 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 - `os-backends/prism_render_driver_wgpu/Cargo.toml`、`os-backends/prism_render_driver_null/Cargo.toml` → prism_render_driver
 - `tools/render_triangle/Cargo.toml` → prism_render_driver、prism_render_graph、prism_render_runtime
 
-⇒ 仓库存在**两套互不消费的平行世界**：`crates/bevy_*` + 根 package + `examples/`/`tests/`（老栈）与 `pkg/`（新栈 140 crate）。**没有任何应用把 pkg/ 装配起来**。
+⇒ 仓库存在**两套互不消费的平行世界**：`crates/bevy_*` + 根 package + `examples/`/`tests/`（老栈）与 `pkg/`（新栈 163 crate）。**没有任何应用把 pkg/ 装配起来**。
 
 ---
 
@@ -2051,103 +2414,109 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 
 方法：遍历仓库内全部 `Cargo.toml`（排除 `target/`、`.git/`、`crates/`），把 `path = "…"` 依赖解析到 `pkg/<crate>`，源记为所属 crate 目录名（`pkg/*` 用目录名，其余用其相对路径），同 crate 自引不计。**dev-dependency 亦计为消费者**，故严格「仅非测试生产消费者」口径下的零接通数只会 ≥ 本表。
 
-- `pkg/` 真实 crate：**140**（`pkg/` 下 141 个目录，其中 `pkg/prism_bevy/` 为空目录）
-- 去重后的 crate→crate 依赖边（不同消费者 crate 计数）：**320**
-- 零消费者 crate：**59**（占 42%）
+- `pkg/` 真实 crate：**165**（`pkg/` 下 166 个目录，其中 `pkg/prism_bevy/` 为空目录）
+- 去重后的 crate→crate 声明依赖边（`(消费者, 目标)` 去重，含 dev）：**493**（v1 320，v2 415，v3 473）
+- 零消费者 crate：**60**（占 36.4%，v1 59/140，v2 65/163，v3 61/165）
+- 依赖 `crates/bevy_*` 的 crate：**1**（`prism_render_scene`，17 个 deps；v1 30，v2 1/18，v3 1/17）——**v4 起确认这 17 个全部 `optional = true`，只在 `legacy-bevy` feature 下启用，`default = []`，默认依赖闭包 0 个 Bevy**（§1.3）
 
-#### D.1 零消费者 crate 清单（59 个）
+> **v4 口径微调**：v4 的依赖边改用 `cargo metadata --no-deps` 的 `(消费者包, 依赖包)` 去重计数，与 v1–v3 的手写解析器不完全可比（同一声明在 metadata 中可能因 `kind` 出现多条，已去重；`os-backends/*` 两个包名也以 `prism_` 开头，已单列在 D.3）。同一口径下若排除 dev-dependency，pkg→pkg 边为 **443**。
 
-| crate | 所属子系统 |
-|---|---|
-| `prism_asset_build_cli` | 2.12 物理・资产・Bevy 桥 |
-| `prism_audio_accessibility` | 2.9 音频 part 2 |
-| `prism_audio_authoring` | 2.9 音频 part 2 |
-| `prism_audio_bevy` | 2.12 物理・资产・Bevy 桥 |
-| `prism_audio_codec` | 2.9 音频 part 2 |
-| `prism_audio_comm` | 2.8 音频 part 1 |
-| `prism_audio_conditioning` | 2.8 音频 part 1 |
-| `prism_audio_device` | 2.8 音频 part 1 |
-| `prism_audio_exec` | 2.8 音频 part 1 |
-| `prism_audio_geometry_gpu` | 2.8 音频 part 1 |
-| `prism_audio_haptics` | 2.9 音频 part 2 |
-| `prism_audio_immersive` | 2.9 音频 part 2 |
-| `prism_audio_midi` | 2.9 音频 part 2 |
-| `prism_audio_music` | 2.9 音频 part 2 |
-| `prism_audio_output` | 2.8 音频 part 1 |
-| `prism_audio_physics` | 2.8 音频 part 1 |
-| `prism_audio_profiler` | 2.8 音频 part 1 |
-| `prism_audio_remote` | 2.9 音频 part 2 |
-| `prism_audio_snapshot` | 2.9 音频 part 2 |
-| `prism_audio_wave` | 2.8 音频 part 1 |
-| `prism_camera_ecs` | 2.10 平台・窗口・输入・相机 |
-| `prism_camera_gpu` | 2.10 平台・窗口・输入・相机 |
-| `prism_dmm_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_gdeflate_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_hair_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_input` | 2.10 平台・窗口・输入・相机 |
-| `prism_math_gpu` | 2.1 ECS/核心运行时 |
-| `prism_micromap_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_motion_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_physics_gpu` | 2.12 物理・资产・Bevy 桥 |
-| `prism_radiance_cascades_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_ray_reorder_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_render_app` | 2.3 渲染应用层 |
-| `prism_render_material_authoring` | 2.3 渲染应用层 |
-| `prism_render_material_gpu` | 2.3 渲染应用层 |
-| `prism_render_scene` | 2.3 渲染应用层 |
-| `prism_shader` | 2.4 GPU 几何・特性・派生 |
-| `prism_state_tree_gpu` | 2.1 ECS/核心运行时 |
-| `prism_transform_ecs` | 2.1 ECS/核心运行时 |
-| `prism_transform_gpu` | 2.1 ECS/核心运行时 |
-| `prism_ui_async` | 2.7 UI 高级层 |
-| `prism_ui_ecs` | 2.6 UI 核心 |
-| `prism_ui_form` | 2.6 UI 核心 |
-| `prism_ui_hotreload` | 2.7 UI 高级层 |
-| `prism_ui_i18n` | 2.7 UI 高级层 |
-| `prism_ui_inspector` | 2.7 UI 高级层 |
-| `prism_ui_motion` | 2.7 UI 高级层 |
-| `prism_ui_overlay` | 2.7 UI 高级层 |
-| `prism_ui_router` | 2.7 UI 高级层 |
-| `prism_ui_scheduler` | 2.6 UI 核心 |
-| `prism_ui_scoped` | 2.6 UI 核心 |
-| `prism_ui_sdui` | 2.7 UI 高级层 |
-| `prism_ui_store` | 2.6 UI 核心 |
-| `prism_ui_text` | 2.6 UI 核心 |
-| `prism_ui_virtual` | 2.7 UI 高级层 |
-| `prism_virtual_geometry_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_volumetric_gpu` | 2.4 GPU 几何・特性・派生 |
-| `prism_water_render` | 2.4 GPU 几何・特性・派生 |
-| `prism_world_network` | 2.11 世界系统 |
+#### D.1 零消费者 crate 清单（60 个，v4）
+
+| crate | 机器分组 | 消费者数 |
+|---|---|---:|
+| `prism_ui_async` | UI | 0 |
+| `prism_ui_ecs` | UI | 0 |
+| `prism_ui_form` | UI | 0 |
+| `prism_ui_i18n` | UI | 0 |
+| `prism_ui_inspector` | UI | 0 |
+| `prism_ui_motion` | UI | 0 |
+| `prism_ui_overlay` | UI | 0 |
+| `prism_ui_router` | UI | 0 |
+| `prism_ui_scheduler` | UI | 0 |
+| `prism_ui_scoped` | UI | 0 |
+| `prism_ui_sdui` | UI | 0 |
+| `prism_ui_store` | UI | 0 |
+| `prism_ui_text` | UI | 0 |
+| `prism_ui_virtual` | UI | 0 |
+| `prism_world_network` | 世界 | 0 |
+| `prism_world_physics_cell_runtime` | 世界 | 0 |
+| `prism_camera_gpu` | 其他/平台 | 0 |
+| `prism_input` | 其他/平台 | 0 |
+| `prism_math_gpu` | 核心运行时 | 0 |
+| `prism_runtime` | 核心运行时 | 0 |
+| `prism_settings_io` | 核心运行时 | 0 |
+| `prism_state_tree_gpu` | 核心运行时 | 0 |
+| `prism_transform_ecs` | 核心运行时 | 0 |
+| `prism_transform_gpu` | 核心运行时 | 0 |
+| `prism_dmm_gpu` | 渲染/粒子 | 0 |
+| `prism_hair_gpu` | 渲染/粒子 | 0 |
+| `prism_micromap_gpu` | 渲染/粒子 | 0 |
+| `prism_motion_gpu` | 渲染/粒子 | 0 |
+| `prism_radiance_cascades_gpu` | 渲染/粒子 | 0 |
+| `prism_ray_reorder_gpu` | 渲染/粒子 | 0 |
+| `prism_render_material_authoring` | 渲染/粒子 | 0 |
+| `prism_render_material_gpu` | 渲染/粒子 | 0 |
+| `prism_render_scene` | 渲染/粒子 | 0 |
+| `prism_shader` | 渲染/粒子 | 0 |
+| `prism_virtual_geometry_gpu` | 渲染/粒子 | 0 |
+| `prism_volumetric_gpu` | 渲染/粒子 | 0 |
+| `prism_water_render` | 渲染/粒子 | 0 |
+| `prism_editor_app` | 编辑器 | 0 |
+| `prism_editor_collab` | 编辑器 | 0 |
+| `prism_editor_domains` | 编辑器 | 0 |
+| `prism_editor_remote` | 编辑器 | 0 |
+| `prism_asset_build_cli` | 资产/几何数据 | 0 |
+| `prism_audio_accessibility` | 音频 | 0 |
+| `prism_audio_authoring` | 音频 | 0 |
+| `prism_audio_bevy` | 音频 | 0 |
+| `prism_audio_codec` | 音频 | 0 |
+| `prism_audio_comm` | 音频 | 0 |
+| `prism_audio_conditioning` | 音频 | 0 |
+| `prism_audio_exec` | 音频 | 0 |
+| `prism_audio_geometry_gpu` | 音频 | 0 |
+| `prism_audio_haptics` | 音频 | 0 |
+| `prism_audio_immersive` | 音频 | 0 |
+| `prism_audio_midi` | 音频 | 0 |
+| `prism_audio_music` | 音频 | 0 |
+| `prism_audio_output` | 音频 | 0 |
+| `prism_audio_physics` | 音频 | 0 |
+| `prism_audio_profiler` | 音频 | 0 |
+| `prism_audio_remote` | 音频 | 0 |
+| `prism_audio_snapshot` | 音频 | 0 |
+| `prism_audio_wave` | 音频 | 0 |
 
 #### D.2 被依赖最多的 25 个 crate
 
-| crate | 消费者数 | 主要消费者 |
+| crate | 消费者数 | 备注 |
 |---|---:|---|
-| `prism_audio_core` | 29 | `prism_audio_accessibility`, `prism_audio_assets`, `prism_audio_authoring`, `prism_audio_bevy`, `prism_audio_codec`, `prism_audio_comm` |
-| `prism_ui` | 22 | `prism_ui_a11y`, `prism_ui_async`, `prism_ui_component`, `prism_ui_component_kit`, `prism_ui_devtools`, `prism_ui_dock` |
-| `prism_render_architecture` | 19 | `benches`, `prism_asset_build_core`, `prism_camera`, `prism_camera_ecs`, `prism_gdeflate_gpu`, `prism_hair_gpu` |
-| `prism_render_driver` | 16 | `benches`, `os-backends/prism_render_driver_null`, `os-backends/prism_render_driver_wgpu`, `prism_asset_build_core`, `prism_camera_gpu`, `prism_image` |
-| `prism_ecs` | 15 | `prism_app`, `prism_asset`, `prism_audio_bevy`, `prism_audio_ecs`, `prism_camera_ecs`, `prism_render_app` |
-| `prism_math` | 13 | `prism_audio_bevy`, `prism_audio_ecs`, `prism_camera`, `prism_camera_ecs`, `prism_camera_rig`, `prism_ecs` |
-| `prism_ui_reactive` | 13 | `prism_ui`, `prism_ui_async`, `prism_ui_component`, `prism_ui_ecs`, `prism_ui_form`, `prism_ui_i18n` |
-| `prism_asset` | 10 | `prism_asset_build_cli`, `prism_asset_build_core`, `prism_asset_container`, `prism_audio_ecs`, `prism_image`, `prism_mesh` |
-| `prism_platform` | 9 | `prism_app`, `prism_diagnostic`, `prism_ecs`, `prism_math`, `prism_platform_os`, `prism_tasks` |
-| `prism_tasks` | 8 | `prism_app`, `prism_asset`, `prism_asset_build_core`, `prism_ecs`, `prism_render_app`, `prism_transform` |
-| `prism_ui_style` | 8 | `prism_ui`, `prism_ui_component_kit`, `prism_ui_hotreload`, `prism_ui_motion`, `prism_ui_render_backend`, `prism_ui_scoped` |
-| `prism_app` | 6 | `prism_audio_bevy`, `prism_audio_ecs`, `prism_camera_ecs`, `prism_render_app`, `prism_replication`, `prism_state_tree_ecs` |
-| `prism_audio_spatial` | 6 | `prism_audio_geometry`, `prism_audio_geometry_gpu`, `prism_audio_hrtf`, `prism_audio_immersive`, `prism_audio_object`, `prism_audio_wave` |
-| `prism_reflect` | 6 | `prism_app`, `prism_ecs`, `prism_replication`, `prism_scene`, `prism_state_tree_ecs`, `prism_ui_inspector` |
-| `prism_render_graph` | 6 | `prism_render_app`, `prism_render_architecture`, `prism_render_gpudriven`, `prism_render_runtime`, `prism_render_scene`, `tools/render_triangle` |
-| `prism_render_material` | 6 | `prism_render_app`, `prism_render_material_authoring`, `prism_render_material_gpu`, `prism_render_scene`, `prism_render_shading`, `prism_render_visibility` |
-| `prism_transform` | 6 | `prism_audio_bevy`, `prism_audio_ecs`, `prism_ecs`, `prism_render_app`, `prism_transform_ecs`, `prism_transform_gpu` |
-| `prism_ui_layout` | 5 | `prism_ui`, `prism_ui_overlay`, `prism_ui_render_backend`, `prism_ui_snapshot`, `prism_ui_virtual` |
-| `prism_world_stream` | 5 | `prism_world`, `prism_world_gpu`, `prism_world_network`, `prism_world_runtime`, `prism_world_terrain` |
-| `prism_asset_container` | 4 | `prism_asset_build_cli`, `prism_asset_build_core`, `prism_image`, `prism_world_runtime` |
-| `prism_mesh` | 4 | `prism_asset_build_core`, `prism_render_app`, `prism_render_scene`, `prism_world_terrain` |
-| `prism_physics_core` | 4 | `benches`, `prism_audio_physics`, `prism_physics_gpu`, `prism_render_architecture` |
-| `prism_physics_geometry` | 4 | `benches`, `prism_audio_geometry`, `prism_physics_core`, `prism_transform_ecs` |
-| `prism_ui_devtools` | 4 | `prism_ui_inspector`, `prism_ui_snapshot`, `prism_ui_timetravel`, `prism_ui_workbench` |
-| `prism_world_persist` | 4 | `prism_world`, `prism_world_network`, `prism_world_runtime`, `prism_world_sim` |
+| `prism_math` | 47 | 全仓被依赖最多 |
+| `prism_audio_core` | 30 | 音频家族根 |
+| `prism_ecs` | 27 | |
+| `prism_render_architecture` | 26 | 含 `benches/` |
+| `prism_ui` | 25 | |
+| `prism_render_driver` | 23 | 含 `benches/` 与两个 `os-backends` |
+| `prism_asset` | 14 | |
+| `prism_app` | 14 | |
+| `prism_ui_reactive` | 13 | |
+| `prism_reflect` | 11 | |
+| `prism_tasks` | 11 | |
+| `prism_render_graph` | 10 | |
+| `prism_ui_style` | 9 | |
+| `prism_platform` | 9 | |
+| `prism_transform` | 7 | |
+| `prism_audio_spatial` | 6 | |
+| `prism_editor_core` | 6 | |
+| `prism_physics_core` | 6 | 含 `benches/` |
+| `prism_render_material` | 6 | |
+| `prism_ui_layout` | 6 | |
+| `prism_world_residency` | 6 | |
+| `prism_world_stream` | 6 | |
+| `prism_asset_container` | 5 | |
+| `prism_mesh` | 5 | |
+| `prism_physics_geometry` | 5 | 含 `benches/` |
+
+> 消费者数按 `(消费者包, 依赖包)` 去重后计（含 dev-dependency）；`prism_render_driver_wgpu`/`_null` 两个 `os-backends` 包同样以 `prism_` 开头，它们自身被依赖 12/8 次，不属于 `pkg/`，故不进本表。
 
 #### D.3 `pkg/` 之外的消费者（全部 4 个 manifest）
 
@@ -2159,4 +2528,184 @@ Denominator：可执行验收矩阵 15 行（`docs/prism_asset_build_design_zh.m
 | `tools/render_triangle/Cargo.toml` | prism_render_driver, prism_render_graph, prism_render_runtime |
 
 > 仓库根 `Cargo.toml` 是上游 Bevy 门面包（`name = "bevy"`、`0.20.0-dev`），其对 `pkg/` 的依赖数为 0；`pkg/prism_*` 仅出现在 `[workspace] members` 列举中。
+
+---
+
+### 附录 E：v2 变更记录（2026-10-20）
+
+**性质**：就地增量复审（v1 → v2）。v1 的 §2 逐单元人工判定与证据链**原样保留**，v2 只重算机器可判定列并复核反例；v1 原文与 v2 结论并列可查，不作覆盖式重写。
+
+**触发**：v1 基线 `c3e0de176`（2026-10-16）之后 4 天内产生 120 个提交（+113,407 / −11,514）与 4.8 万行工作树改动，v1 的 crate 计数、Bevy 耦合、零消费者数、文档零命中数均已失效。
+
+**重算范围**：
+
+1. crate 清单与规模：`pkg/*/Cargo.toml` 存在性、`.rs` 文件数/行数、`#[test]` 计数。
+2. 消费者图：解析全仓 `Cargo.toml`（排除 `target/`、`.git/`、`crates/`）的 `path = "…"` 依赖到 `pkg/<crate>`，dev-dependency 计为消费者；产出 415 条 crate→crate 边、65 个零消费者（附录 D）。
+3. 文档引用：`docs/` 全量 `.md` 对 crate 名的字面命中（词边界匹配，排除 `prism_audio_core` 误匹配 `prism_audio_core_xxx` 类前缀）。
+4. Bevy 耦合：`pkg/*/Cargo.toml` 中 `crates/bevy_*` path 依赖。
+5. 反例复核：§3.3 的 16 条逐条在当前工作树重 grep（结果见 §3.3.1）。
+
+**更新位置**：文件头 blockquote、§0.2（新增）、§1.1、§1.2、§1.3、§2 引言标注、§3.1.1（新增）、§3.2 第 2/5 条、§3.3.1（新增）、§3.4 #2 与新增 #9、§3.5、附录 A（163 行）、附录 D.1/D.2、本附录。
+
+**复现命令**（在仓库根执行）：
+
+```bash
+# crate 清单与规模
+for d in pkg/*/; do [ -f "$d/Cargo.toml" ] && echo "$d"; done | wc -l
+grep -ro '#\[test\]' pkg --include='*.rs' | wc -l
+# 消费者图（Python：解析 path 依赖 → 计数；dev-dependency 亦计为消费者）
+python3 - <<'EOF'
+import glob, re, os, collections
+crates={os.path.basename(os.path.dirname(p)) for p in glob.glob("pkg/*/Cargo.toml")}
+cons=collections.defaultdict(set)
+manifests=glob.glob("*/Cargo.toml")+glob.glob("pkg/*/Cargo.toml")+glob.glob("os-backends/*/Cargo.toml")+glob.glob("tools/*/Cargo.toml")
+for m in manifests:
+    if m.startswith(("crates/","target/")): continue
+    src="pkg/"+m.split("/")[1] if m.startswith("pkg/") else m
+    for d in re.findall(r'path\s*=\s*"([^"]+)"',open(m,encoding="utf-8",errors="replace").read()):
+        name=os.path.normpath(os.path.join(os.path.dirname(m),d))
+        if name.startswith("pkg/") and os.path.basename(name) in crates and src!=name:
+            cons[os.path.basename(name)].add(src)
+print(len(crates),"crates;",sum(len(v) for v in cons.values()),"edges;",len(crates-set(cons)),"zero consumers")
+EOF
+# 文档零命中
+grep -roE 'prism_[a-z0-9_]+' docs | sort | uniq -c | sort -rn | head
+```
+
+**未做**：`cargo build` / `cargo test`；真机 GPU/NUMA/音频验证；§2 的 2.1–2.12 重算；120 个提交的逐条 review；工作树未提交改动的归属判定。
+
+**v3 建议**：先把工作树提交并固定 SHA，再以「按提交重算」替代「按工作树重算」；§2 各节改用与 §3.1.1 相同的机械口径（crate 前缀分组 + 消费者计数），消除 140/141 这类分母重复；给附录 D.1 增加「计划 owner / 目标里程碑」列，便于把孤岛排期。
+
+---
+
+### 附录 F：v3 变更记录（2026-10-21）
+
+**性质**：v2 之后的第二次机器重算（v2 → v3），方法、口径与 v2 一致；v1/v2 的人工判定与证据链不动，本版只刷新机器列并重 grep 反例。
+
+**触发**：v2 落盘（10-20 21:45）后一天内 176 个提交、2 个新 crate（`prism_particle_render`、`prism_runtime`）、`pkg/` +163,940 行、+1,416 个 `#[test]`、顶层文档 135 → 186 篇；零消费者 65 → 61，文档零命中 1 → 0。
+
+**v2 → v3 关键差异**：
+
+| 项 | v2 | v3 |
+|---|---:|---:|
+| 真实 crate | 163 | 165 |
+| `pkg/` `.rs` 行 | 2,818,562 | 2,982,502 |
+| `#[test]` | 43,498 | 44,914 |
+| 依赖边 | 415 | 473 |
+| 零消费者 | 65（39.9%） | 61（37.0%） |
+| 零命中文档的 crate | 1 | 0 |
+| 顶层文档 | 135 篇 / 6.4 MB | 186 篇 / 7.29 MB |
+| 工作树 status 条目 | 717 | 740 |
+
+**更新位置**：文件头 blockquote、§0 的消费者边界注、§0.2（改写为三版对照）、§1.1、§1.2、§1.3、§2 引言、§3.1 合计注、§3.1.1、§3.2 第 2 条、§3.3.1 第 2/6/16 条、§3.4 #2/#9、§3.5、§3.6 关键结论、附录 A（165 行）、附录 D 引言与 D.1（61 行）/D.2、本附录。
+
+**未做**：`cargo build` / `cargo test`；真机 GPU/NUMA/音频验证；§2.1–2.12 重算；343 个提交逐条 review；工作树未提交改动的归属判定。
+
+**下版建议**：先让工作树收敛为一次提交并固定 SHA，再按「提交 + CI 产物」重算，替代一天内两次瞬时快照，避免读数漂移。
+
+---
+
+### 附录 G：v4 变更记录（2026-10-22）
+
+**性质**：v3 之后的第三次机器重算（v3 → v4）。方法沿用「只重算机器可判定列」，v4 另加两项新工作：**① Bevy 耦合从「声明依赖」细化到「默认依赖闭包」；② 新增 §2.13，完成 `crates/bevy_*` 62 个 crate 到 `pkg/` 的逐个映射。**
+
+**触发**：v3 落盘（10-21 12:50）后一天内 **+116 个提交**、`pkg/` **+199,405 行**、`#[test]` **+2,216 个**、`docs/` 顶层 186 → **209 篇**、工作树 740 → **900 条 status**。同时用户提出「bevy 下的模块还有哪些没有相同实现」，仓库既有文档（`prism_bevy_refactor_plan_zh.md` §4.5、本报告 §2.1–2.12）都无法直接回答。
+
+**v3 → v4 关键差异**：
+
+| 项 | v3 | v4 |
+|---|---:|---:|
+| 真实 crate | 165 | 165（无新增） |
+| `pkg/` `.rs` 行 | 2,982,502 | 3,181,907 |
+| `#[test]` | 44,914 | 47,130 |
+| 依赖边（去重） | 473 | 493 |
+| 零消费者（声明口径） | 61（37.0%） | 60（36.4%） |
+| 零消费者（默认特性解析口径） | — | 70（42.4%） |
+| Bevy 耦合 | 1 个 crate / 17 deps | 1 个 crate / 17 deps，**全部 optional，默认闭包 0** |
+| 顶层文档 | 186 篇 / 7.29 MB | 209 篇 / 7.22 MiB |
+| 工作树 status 条目 | 740 | 900 |
+| 反例 | 16 条 | 17 条（新增 #17） |
+
+**更新位置**：文件头 blockquote、§0 口径注（新增两口径说明）、§0.2（改写为四版对照 + v3→v4 变化 + Bevy 上游对齐摘要）、§1.1、§1.2、§1.3（全部重写，加 `optional`/`legacy-bevy` 发现）、**新增 §2.13（六小节）**、§3.1 合计注、§3.1.1（v4 表，物理组清零）、**§3.1.2（新增：四个可辩护的完成度数字）**、§3.2 第 2 条、§3.3 新增 #17、§3.3.1（v4 复核 17 条，#2 证据路径更新）、§3.4 #3/#9、§3.6 新增第 7 条、附录 A 标注、附录 C 新增 V9、附录 D 引言/D.1（61→60，删 `prism_physics_ecs`）/D.2（重算消费者数并去掉无效的「主要消费者」列）、本附录。
+
+**勘误（本版最重要的自我修正）**：在向用户口头回答「bevy 下还有哪些没有相同实现」的第一轮中，曾把 **`bevy_remote`、`bevy_settings`、`bevy_picking`、`bevy_gizmos`/`bevy_gizmos_render`** 误判为空白。复核后确认：`prism_editor_remote`（8,417 行，JSON-RPC/BRP 风格）已存在、`prism_settings`（1,882 行）+ `prism_settings_io`（document/journal/migration/pipeline/store/transaction）已存在、`prism_editor_viewport/src/gpu_picking.rs` 已实现 GPU 拾取、`prism_editor_viewport` 的 gizmo 交互/布局与 `prism_editor_app/src/desktop_gizmo.rs`（666 行）已实现编辑器变换手柄。**§2.13 的最终分档以本版为准**（A 6 / B 16 / C 33 / D 7），不要沿用第一轮口头数字（A 9 / B 15 / C 31 / D 7）。误判原因：第一轮只 grep 了 `pkg/` 顶层 crate 名，未深入 `prism_editor_viewport`/`prism_editor_app`/`prism_settings_io` 的模块级实现。
+
+**未做**：`cargo build` / `cargo test`；真机 GPU/NUMA/音频验证；§2.1–2.12 重算；116 个提交逐条 review；`legacy-bevy` feature 的实际编译验证；§2.13 的功能等价性逐 API 对照（仅模块/符号级）。
+
+**下版建议**：① 先修 `prism_window_winit/src/translate.rs` 的输入丢弃（反例 #6，`prism_input` 至今零消费者，等于输入链路两端都断着）；② 若要补 Bevy 上游能力，按 §2.13.6 的优先级从「2D + 动画 + glTF」与 5 个「只差一个模块」的 B 档入手；③ 工作树应收敛成一次提交并固定 SHA，避免读数继续漂移。
+
+---
+
+### 附录 H：v4.1 增补记录（2026-10-22，同日）
+
+**触发**：用户问「完成度多少？」。v4 通篇有骨架%/接通% 的**分节区间**，但明确拒绝加总（§3.1 口径警告），于是无法一句话回答。v4.1 不是重算，而是**补齐两个可辩护的度量层**。
+
+**增补 1：§2.13 行数重测**
+
+| 项 | 原（v4） | 现（v4.1） |
+|---|---|---|
+| 上游 62 crate `src` 行数合计 | 513,412（旧文档混合口径：部分取 `bevy` 上游统计、部分取仓库 fork 实测） | **532,949**（`wc -l` 原始行数，与 §1.1 全仓 `crates/bevy_*` 独立读数一致） |
+| A 档行数 | 21,295 | **21,339**（4.0%） |
+| B 档行数 | 98,967 | **99,572**（18.7%） |
+| C 档行数 | 表内无此列 | **408,196**（76.6%） |
+| D 档行数 | 3,438 | **3,842**（0.7%） |
+
+逐 crate 修正 7 处：`bevy_animation` 5,482→5,526、`bevy_color` 9,644→9,855、`bevy_state` 4,493→4,659、`bevy_extract` 1,878→2,076、`bevy_gizmos` 8,730→8,760、`bevy_ptr` 1,624→1,676、`bevy_derive` 413→765。C 档 33 行全部补「行数」列。
+
+**增补 2：§3.1.2 四个完成度口径**
+
+| # | 口径 | 数值 | 计算 |
+|---|---|---:|---|
+| ① | Bevy 上游模块覆盖（只算完整对应） | **53.2%** | 33/62；剔除 7 个无需移植的 D 档后 33/55 = **60.0%** |
+| ② | 同上，B 档按半分计 | **74.5%** | (33 + 16×0.5)/55 |
+| ③ | 按上游代码量加权（B 折半） | **86.6%** | (408,196 + 49,786)/529,107，区间 **77.2%–96.0%** |
+| ④ | `pkg/` crate 生产接通率 | **63.9%**（v4.1 读数 63.6%） | 106/166；默认特性解析口径 98/166 = **59.0%**（v4.1 读数 57.6%） |
+
+**为什么仍不给单一总完成度**：③ 的分母（「值得移植的上游表面积」）与 ④ 的分母（「应当被装配的 crate」）不是同一个东西；合成一个数只能靠未言明的权重。文档选择给区间与定义，并在文件头写「速览」，让读者能自己复算。
+
+**同步更新**：文件头 blockquote（版本 v4.1 + 完成度速览 + 历史链）、§0.2 增补段、§3.1.2 正文、本附录；`docs/` 顶部说明未改（那是 v1 静态结论，仍标注沿用）。
+
+**仍未验证**：`legacy-bevy` feature 的实际编译；B 档 16 个「部分」的缺口深度是否真如「只差一个模块」——②③ 的半分假设没有逐模块成本估算支撑，属折中而非测量。
+
+---
+
+### 附录 I：v4.2 增补记录（2026-10-22，同日）
+
+**触发**：用户指出「未提交」。前三版都在审计「代码写了多少」，但从未记录**这棵树处于什么状态、能不能编译**。v4.2 补这一层，并对机器列做一次复测。
+
+**I.1 数字对照（v4.1 → v4.2）**
+
+| 项 | v4.1 | v4.2（复测） |
+|---|---|---|
+| `pkg/` 目录 / 真实 crate | 166 / 165 | **167 / 166** |
+| `pkg/` `.rs` 行数 | 3,181,907 | **3,250,189**（+68,282） |
+| 全仓 `.rs` 行数 | 3,840,402 | **3,908,773**（`pkg/` 占 83.2%） |
+| `pkg/` `#[test]` | 47,130 | **47,709**（+579） |
+| `crates/bevy_*` 行数 | 532,949 | **532,967**（±18，未重算百分比） |
+| `docs/` 顶层篇数 / 字节 | 209 / 7,566,169 | **210 / 7,807,844**（+ refactoring-dev 347,395） |
+| 状态标记 ✅/🟡/❌/PLANNED | 525/159/54/96 | **522/160/55/96** |
+| 零消费者（声明口径） | 60/165 = 36.4% | **60/166 = 36.1%** |
+| 零消费者（默认特性解析） | 70/165 = 42.4% | **68/166 = 41.0%** |
+| crate 接通率 | 105/165 = 63.6% | **106/166 = 63.9%** |
+| 工作树 status 条目 | 900（738 M/16 D/146 ??） | **1,119（964 M/16 D/138 ??/1 A）** |
+
+**I.2 口径教训（本次复测发现的）**
+
+- **「零消费者」两种口径必须排除自依赖**。多个 crate 用 `prism_x = { path = "." }` 这种自我 dev-dependency 来激活 feature（如 `pkg/prism_audio_wave/Cargo.toml:19`、`pkg/prism_audio_midi/Cargo.toml:17`）。若按 `cargo metadata` 解析图算「有没有消费者」而不剔除 `dep.pkg == node.id`，会凭空多出 14 个「已被消费」的 crate，把解析口径零消费者从 68 压到 46。
+- **同一棵树两次读数会差 1 个 crate**：v4.1 读 165、v4.2 读 166，差额无法回溯到具体 crate（测量窗口与并行 agent 写入重叠）。凡引用精确计数，必须带测量时刻。
+- **文档侧状态标记随文档增删漂移**：14 篇未跟踪的 lighting 设计稿使 ✅ 从 525 降到 522。
+
+**I.3 编译核验**：见 §1.4.2。抽检 5 个 crate，4 通过、`prism_render_app` 7 错（`E0277`×4 @ `frame/surface_views.rs:412,426`；`E0599` @ `plugin.rs:659`；`E0061`×2 @ `systems.rs:556,843`），错误全部位于未提交改动文件——在途重构未完成。
+
+**I.4 删除文件性质**：见 §1.4.3。16 个删除均为模块迁移/去重（lighting 5 个模块取消声明、material shader 复制版归并、v8 设计稿被 v9–v21 取代），**不是能力回退**。
+
+**I.5 顺带发现的仓库卫生问题**
+
+- 93 个未跟踪 `.rs`（55,640 行）尚未 `git add`，一次 `git clean -fd` 即永久丢失；
+- 14 篇 lighting 设计稿（v6/v9/v10/v11/v13/v15–v18/v21）同时存在且互相矛盾，正文口径不一，直接进库会让 `docs/` 的设计权威再次分裂；
+- CI 工作流（`.github/workflows/ecs-performance*.yml`）与 `tools/ecs-perf/{gate.py,test_gate.py,portable-baseline.json}` 也在未提交清单里，与渲染重构无关，混在同一棵树里会污染基线。
+
+**I.6 建议的提交切分（未执行）**：① render/粒子矩阵 + `prism_render_app`（**先修 7 个编译错误**）；② `prism_render_scene` lighting 去重 + shader 归并（含 16 个删除）；③ `prism_physics_gpu`/`prism_physics_ecs`；④ audio 的 ECS 控制面；⑤ `prism_asset_build_*` + editor；⑥ `docs`（只提交最终版）+ `tools/ecs-perf` + CI。
+
+**未做**：`cargo check --workspace` 全量（仅抽检 5 个 crate）；`cargo build`/`cargo test`；不修错误（本附录只记录状态，不动代码）。
 

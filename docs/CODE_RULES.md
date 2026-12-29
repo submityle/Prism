@@ -255,7 +255,7 @@ pkg/prism_render_driver/
 | 效果 | 正确性；保真 | §8 parity；`prism_render_driver` |
 | 易用性 | API ergonomics；合理默认值；doctest；Plugin 装配简单 | §7.9 |
 | 易维护性 | 单一职责；no_std；注释讲 why；无散落耦合 | §3；§6.2；§7.9 |
-| 易拓展性 | trait/feature 扩展点；新后端=新 crate 不改 facade；ABI 稳定 | `RenderBackend`；§7.8；§9.2；`src/abi` |
+| 易拓展性 | capability/feature 扩展点；具体 RHI 在 driver crate 内演进；ABI 稳定 | `prism_render_driver`；§7.8；§9.2；`src/abi` |
 | 易迭代性 | 增量文档；迁移指引；分批迁移；feature 门控 | §5.2；§11.5；§7.8 |
 | 健壮性 | Result；无静默吞错；best-effort 获取；确定性测试 | §7.1；§7.4；`try_new` |
 | 安全 | unsafe 局部化+//SAFETY；输入输出校验；依赖审计；无 UB | §7.2；§9.2 |

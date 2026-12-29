@@ -15,7 +15,7 @@ Decal 写集把一个稳定的 `DomainFrameIdentity` 降低为一个独立的 Sc
 
 ## 六类 ABI buffer
 
-每个 Decal object 都独立拥有以下六类 buffer，顺序由 Decal resource contract 固定，bind group 与 WESL binding 采用同一顺序：
+每个 Decal object 都独立拥有以下六类 buffer，顺序由 `prism_render_architecture::render_fabric::DECAL_ABI_BUFFERS` 和 Decal resource contract 共同固定，bind group 与 WESL binding 采用同一顺序：
 
 | Fabric role | ABI 内容 | consumer 用途 |
 | --- | --- | --- |
@@ -57,6 +57,6 @@ owner/object B -> six buffers -> DomainRecordReadyView -> bind group B -> dispat
 cargo test -p prism_render_scene --features legacy-bevy --lib decal --no-fail-fast
 ```
 
-该命令覆盖 CPU clustered reference、semantic item count、WESL standalone compile、单对象 GPU/CPU parity、多对象 GPU/CPU parity、六 buffer non-alias、错帧、remove/re-register identity 和 resize generation 生命周期。当前结果为 10 passed、0 failed。
+该命令覆盖 ABI stride/order、CPU clustered reference、semantic item count、WESL standalone compile、单对象 GPU/CPU parity、多对象 GPU/CPU parity、六 buffer non-alias、错帧、remove/re-register identity、resize generation 和 completion-gated retirement。GPU 用例只有在发现硬件 adapter 时才执行真实 dispatch；没有硬件 adapter 时只能报告 skip，不能把 CPU/软件 adapter 结果当作 GPU 证据。
 
 GPU parity 测试只接受硬件 adapter；设置 `PRISM_REQUIRE_GPU=1` 时，无硬件 adapter 或软件 adapter 会直接失败而不是静默伪造 GPU 证据。

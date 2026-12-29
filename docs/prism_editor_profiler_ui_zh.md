@@ -144,7 +144,7 @@ parent 深度计算使用迭代方式。build 扫描可见轨道中的跨度，�
 - 像素证据来自 Loom RetainedScene 的 CPU 参考栅格；GPU 证据来自真实采集
   query/readback。这里不声明 native 窗口或 GPU UI renderer 挂接已经完成。
 
-公共导出和依赖已合入主仓库；2026-10-21 默认 features 的 UI 全 targets 76 项通过，其中 profiler_panel 8 项；同范围 strict Clippy 通过。可复跑：
+公共导出和依赖已合入主仓库。2026-10-21 主仓库 session 59363 在授权的沙盒外执行真实 GPU 测试：Apple M2 / Metal，frame/span 228,875 ns，256 个计算结果、实际绿色 span 像素、点击选择及 Fit span 全部通过。沙盒内 session 65164 因无法枚举 Metal adapter 失败，未计入 GPU 证据。默认 features 的 UI session 19031 合计 93 项通过，其中 profiler_panel 8 项；新增图/手势的联合 lint 单独记录。可复跑：
 
 ```sh
 cargo test -p prism_editor_ui --test profiler_panel

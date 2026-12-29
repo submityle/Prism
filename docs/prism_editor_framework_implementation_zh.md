@@ -4,9 +4,9 @@
 
 ## 当前结论
 
-内核、通用数据层、协议/进程桥、Loom 装配和原生 GPU 应用路径已实现多个可验证切片，完整系统仍在实施。原生文档会话已提供异步保存/加载、精确快照确认及 `SceneDocumentAdapter` 候选/提交边界；app 已有真实内容图像、Git 刷新、校验保存门禁、集合持久化和 Gizmo 命令回写。2026-10-21 app 全 features/targets 的 94 项测试通过，包含 Apple M2/Metal 离屏图像/Gizmo/dock 测试。原生 smoke 因桌面锁定在 15 秒后 TimeLimit，呈现帧/原生输入均为 0；没有完整窗口交互验收证据。详见 `pkg/prism_editor_app/README.md`。
+内核、通用数据层、协议/进程桥、Loom 装配和原生 GPU 应用路径已实现多个可验证切片，完整系统仍在实施。原生文档会话已提供异步保存/加载、精确快照确认及 `SceneDocumentAdapter` 候选/提交边界；app 已有真实内容图像、Git 刷新、校验保存门禁、集合持久化和 Gizmo 命令回写。Graph/Timeline/Prefab/帧图已挂载原生宿主，Sequence 作者及项目异步存储于 `33913731f` 提交，最新默认 app 回归 100 项通过（session 42691）；此前 desktop/真实 GPU 回归为 118 项（session 10449），不能用这一旧结果覆盖随后增加的 Sequence 接线。原生 smoke 因桌面锁定在 15 秒后 TimeLimit，呈现帧/原生输入均为 0；没有完整窗口交互验收证据。详见 `prism_editor_native_panels_zh.md` 与 `pkg/prism_editor_app/README.md`。
 
-本次主仓库验证时间轴 37 项和 UI 76 项（默认 features）通过，严格 Clippy 通过。时间轴已加入逆命令历史、完整文档 codec、Hermite 曲线、Loom 作者面板和真实播放控制；world/profiler 面板及集合存储已接入 UI 公共导出。真实 ECS adapter 已提交，原生面板挂载、实际构建 worker、帧图捕获和图编辑器继续分别实施，尚未计作完整交付。
+主仓库 session 35031 验证时间轴 91 项、UI 141 项和世界 97 项（默认 features）通过。时间轴已有逆命令历史、完整文档/Sequence 项目 codec、真实异步原子文件存储、嵌套子序列、Hermite 曲线/切线手柄和释放时单步提交的拖拽预览。真实 checkout session 17937 再次通过 timeline/world 全 targets；session 46011 的 profiler/timeline/world 全 targets/features 严格 Clippy 通过。UI 新增 World membership 作者面板正在集成，当前联合严格检查被其进行中的编译缺口阻断，尚不能声称最新 UI/app 完整严格检查通过。实际内容构建 worker、相机/音频域适配和生产帧图预览原生显示继续实施。
 
 编辑器包此前的全 targets、全 features 普通回归与强制真实 GPU 回归以独立 target 执行；历史强制 GPU 证据使用 Apple M2 / Metal。当前视口增量已将矩形逐像素读回改为 GPU 去重归约，2026-10-20 重新执行的视口全 features 测试为 37 项通过，包含 8 项真实 GPU 测试。测试总数随切片增量变化，以下以命令输出和对应提交状态为准，不把固定总数当作产品完成度证据。此前 `prism_editor_app` 严格 Clippy(`--no-deps`)也通过，依赖树无 `bevy_*`。这证明当前切片可验证，不等于完整桌面产品或引擎集成已完成。
 
@@ -14,22 +14,22 @@
 
 | 包 | 已实现并验证 | 尚未据此宣称交付的能力 | 测试数 |
 |---|---|---|---:|
-| `prism_editor_core` | Document/Layer、命令事务与失败回滚、Undo/Redo、稳定选择集、类型服务、可注销贡献 | 完整编辑器应用和项目业务规则 | 5 |
+| `prism_editor_core` | Document/Layer、命令事务与失败回滚、Undo/Redo、稳定选择集、类型服务、可注销贡献；真实嵌套 Prefab/变体、覆盖还原/应用/传播、稀疏逆历史及完整 codec；Loom Prefab 面板与原生挂载 | Prefab 到生产反射/ECS 与文件会话的完整集成 | 24（含 Prefab 19） |
 | `prism_editor_reflect` | 语义字段路径、Inspector 投影、元数据校验、字段命令、`InspectorSession` 选择/修改/撤销/重做/快照回写闭环 | 原生输入到反射编辑的桌面端到端流程 | 8 |
 | `prism_editor_dock` | 面板贡献/实例、工作区校验、Primary/LastGood/Default 恢复、有界持久化 | 多原生窗口拖拽和跨屏交互 | 9 |
 | `prism_editor_shell` | 命令索引/搜索、上下文键位/冲突、菜单/工具栏/状态栏聚合 | 宿主键盘焦点和事件路由 | 7 |
 | `prism_editor_panels` | 稳定 Outliner 层级、展开/隐藏/窗口查询、有界 Console/过滤 | 生产内容浏览器与域编辑器界面 | 6 |
-| `prism_editor_graph` | 稳定图身份、类型/基数校验、分组/索引维护、确定性拓扑与评估回调 | 材质/VFX 等具体节点 UI 和编译器适配 | 10 |
-| `prism_editor_timeline` | 整数 tick、索引、Hermite 切线、有界原子逆命令历史、确定性命令/完整文档 codec、真实 Once/Loop 有理速率播放 | 异步磁盘接入、原生手势、子序列/相机/音频域适配 | 37（主仓库本次） |
-| `prism_editor_profiler` | 有界 frame/span、帧图/关键路径、预算、可视日志、真实 Instant 与可选 wgpu timestamp producer；Loom CPU/GPU 面板 | Tracy、原生采集挂载、真实帧图资源/中间缓冲预览 | 见 capture/UI 专用文档 |
+| `prism_editor_graph` | 稳定图身份、类型/基数校验、分组/索引维护、确定性拓扑/评估、稀疏作者历史、完整文档 codec、真实异步 CAS 文件存储/进程中断恢复；Loom/原生节点拖动、连线与选择路由 | 材质/VFX 等具体节点和编译器适配、完整窗口事件验收 | 43（存储提交验证） |
+| `prism_editor_timeline` | 整数 tick/索引、Hermite、有界原子逆历史、命令/完整文档 codec、异步 CAS 文件存储、Once/Loop 有理速率播放、真实嵌套子序列/事件；完整 Sequence 项目作者历史、codec/存储和 Loom/原生面板 | 相机/音频域适配、完整原生窗口验收 | 91（session 17937） |
+| `prism_editor_profiler` | 有界 frame/span、帧图/关键路径、预算、可视日志、真实 Instant/wgpu timestamp producer；权威编译/准备帧图及 Loom 面板；实际 Fabric 录制 pass-point 复制、HDR/深度/整数显示、有界异步 GPU 读回 | Tracy、全生产入口自动采集与原生像素显示 | 27（session 79648，全 features/targets、真实 Metal GPU） |
 | `prism_editor_content` | 目录/子树索引、末项续查分页、有界缓存与诊断、增量反向依赖、真实异步文件扫描、精确快照围栏的源/VCS 原子发布、可贡献校验规则与精确快照门禁、真实 PNG 缩略图解码/缩放/缓存、真实只读 Git worker、导入导出任务状态 | 缩略图网格/原生图像接线、实际 importer/exporter/Cook 和完整原生内容流程 | 59（目录/扫描/发布/校验）+14（缩略图）+12（Git） |
 | `prism_editor_domains` | 域/能力/贡献/Profile、版本约束、依赖启停、确定性冲突诊断 | 材质/VFX/动画/地形/音频/物理的具体编辑器 | 13 |
-| `prism_editor_remote` | 有界 JSON-RPC/codec、PIE、TCP、受控子进程、真实 Prism ECS 反射快照/差分/已有组件原子写入 | 生产场景运行时/Inspector 挂载、增量扫描优化和结构编辑 | 60（agent 的全 features 验证） |
+| `prism_editor_remote` | 有界 JSON-RPC/codec、PIE、TCP、受控子进程、真实 Prism ECS 反射快照/差分/已有组件原子写入；未变 World 复用已验证投影，批写直接更新投影 | 生产场景运行时/Inspector 挂载、宿主修改的细粒度扫描和结构编辑 | 62（`6453d1cc3` 全 features 验证） |
 | `prism_editor_collab` | 有界因果副本/LWW/tombstone、Presence/租约软锁、TCP 接纳顺序/广播/重连/历史重放/能力拒绝 | 身份认证/TLS、产品级权限/部署和 UI 到命令栈协同接线 | 20 |
-| `prism_editor_ui` | Loom Element/语义事件、内容网格/图像/诊断/集合持久化、真实 world/profiler/timeline 面板、精确快照围栏 | 新增面板的原生宿主挂载；通用图编辑界面和具体域流程 | 76（主仓库本次默认 features） |
+| `prism_editor_ui` | Loom Element/语义事件、内容网格/图像/诊断/集合持久化、真实 graph/world/profiler/timeline/sequence/Prefab/帧图面板；图和时间轴指针预览与单步提交、精确快照围栏 | World membership 新作者 UI 正在实施；帧图生产预览的联合验证、完整窗口输入和具体域流程 | 141（session 35031 默认 features；不覆盖随后 World UI 改动） |
 | `prism_editor_app` | 有界 headless runner、工作区组合、窗口/surface 生命周期、错误回滚/恢复/退出及 `prism_app` 退出传播；原生文档会话接线、Ctrl/Cmd+S 保存、Ctrl/Cmd+O 加载、receipt 围栏、引擎中立 `SceneDocumentAdapter` 候选/提交边界、点选/拖拽框选、重载 renderer 失效钩子、单对象 transform 增量更新和 native CLI smoke entry | 完整原生输入→Loom→真实场景→Inspector→保存重载验收，以及具体引擎/项目场景 adapter | 见验证命令 |
 | `prism_editor_viewport` | 稳定场景 ID/增量提交、indexed geometry/depth ID pass、真实整数 ID target/异步读回、GPU 矩形去重归约、多 viewport target 生命周期/过期拒绝、Gizmo 屏幕命中与会话、有界 sRGB 图像 GPU 合成 | 引擎材质/场景提取、完整原生产品接线 | 42（本次全 features） |
-| `prism_editor_world` | cell/actor 真实文件、payload/数据层/dirty/租约、跨 cell/OFPA generation 事务/恢复、Loom world 面板 | HLOD 实际烘焙/渲染、项目 membership codec、原生宿主挂载及大世界吞吐优化 | 78 + 1 doc（事务切片），UI 8 |
+| `prism_editor_world` | cell/actor 真实文件、payload/数据层/dirty/租约、跨 cell/OFPA generation 事务/恢复、Loom world 面板；完整 membership codec、稀疏作者历史/真实项目存储 | HLOD 实际烘焙/渲染、membership UI/原生宿主挂载及大世界吞吐优化 | 97（session 17937），另 1 doctest |
 
 ### 运行时进程桥
 
@@ -37,7 +37,7 @@
 
 请求上限覆盖**执行中加排队中**的未完成工作，不再取决于 worker 调度时机。worker 在交付响应前释放容量；调用者丢弃 `RuntimeRequest` 不会提前释放尚未完成的请求。32 项协议/传输单元测试与 9 项子进程集成测试通过。
 
-`ecs` feature 的真实 adapter 使用 Prism World、反射白名单与 typed FromReflect 回建；Table/Sparse 已有组件批写在全部验证后原子安装，Shared 只读。实体 namespace/generation、schema 和 host `world_mut` 修订围栏拒绝陈旧写入；宿主 spawn/despawn 在后续差分中可见。19 项真实 ECS 测试及 strict Clippy 通过（提交 `7b61c0d39`）；当前每次请求仍扫描整个 World，不能以协议差分宣称读取成本只随变化量增长。见 `prism_editor_remote_ecs_zh.md`。
+`ecs` feature 的真实 adapter 使用 Prism World、反射白名单与 typed FromReflect 回建；Table/Sparse 已有组件批写在全部验证后原子安装，Shared 只读。实体 namespace/generation、schema 和 host `world_mut` 修订围栏拒绝陈旧写入；宿主 spawn/despawn 在后续差分中可见。`6453d1cc3` 让未变 World 用常数时间检查复用已验证投影，批写直接维护投影；`EcsSyncWork` 可观测实际 scans/entities/components。失败扫描仍要求后续刷新；注册、World 结构变化与 `world_mut` 明确失效缓存。62 项全 features 回归和 strict Clippy 通过；snapshot clone、宿主修改后的刷新和写入 staging 仍可能处理完整投影，不能扩写为所有读取成本只随变化量增长。见 `prism_editor_remote_ecs_zh.md`。
 
 ### GPU 视口
 
@@ -99,6 +99,10 @@ Loom world 面板使用真实网格、数据层、租约和 dirty 状态，加�
 
 ### 应用生命周期与 UI
 
+时间轴 9 项手势测试覆盖：200 次移动只在 release 发布一次逆事务；取消/无移动保持历史；文档 token/controller 身份围栏；u64 高位时间、真实 Hermite 通道、手柄/连杆布局与栅格像素。曲线预览只查询相邻未移动键和有界捕获集，不复制完整轨道。主仓库 session 35031 的 timeline 91/UI 141/world 97 全部通过；app session 42691 的最新默认测试 100 项通过。早期集合异步持久化失败已修复；Graph/Timeline/Sequence 对存储 Busy 有界退避重试并显示终态错误，取消围栏阻止后续发布。最新 World UI 改动的联合严格检查尚待完成。
+
+Prefab 内核提交 `3ecf268ab` 的 24 项测试、子序列提交 `a2892cfbf` 的 13 项测试、图存储提交 `5f2003162` 的 43 项测试及帧图捕获提交 `0997a3c37` 的 23 项测试分别通过。验证范围和实际限制见各自专用文档。Prefab 组合/历史、图文件存储和编译帧图元数据不能替代各自原生 UI、完整引擎域适配或 GPU 资源内容预览。
+
 `EditorApplication` 区分 Headless/Windowed。Windowed 必须显式注入 `WindowBackend` 和 `GpuSurfaceLifecycle`，按窗口→GPU→surface 启动并逆序清理；部分失败同样回滚，清理错误不阻止其他资源释放。窗口数量和每帧事件均有限额，多窗口独立挂起，零尺寸暂停、恢复尺寸后继续，关闭不再多提交一帧。
 
 16 项应用测试使用 recording backend，验证顺序、恢复、预算和退出传播；另有 native CLI smoke run 在 Apple M2/Metal 上实际提交 1 帧并返回 `error=None`。这仍不等于完整输入→action→模型变更→Loom 绘制→场景编辑闭环。`prism_editor_ui` 的 bound builders 可将语义事件解析为 `EditorAction`。
@@ -120,7 +124,7 @@ cargo clippy -p 'prism_editor_*' --all-targets --all-features --no-deps -- -D wa
 cargo tree -p 'prism_editor_*' --all-features --prefix none --edges normal,build,dev
 ```
 
-- 本轮 `cargo test -p 'prism_editor_*' --all-targets --all-features` 与同命令前置 `PRISM_REQUIRE_GPU=1` 均通过，0 失败；不把无适配器时的可选跳过计入 GPU 证据。
+- 2026-10-20 历史基线的 `cargo test -p 'prism_editor_*' --all-targets --all-features` 与同命令前置 `PRISM_REQUIRE_GPU=1` 均通过，0 失败；不把无适配器时的可选跳过计入 GPU 证据。后续增量使用各节命令单独记录，历史基线不证明当前正在修改的全包集成通过。
 - GPU 硬件：Apple M2，IntegratedGpu，Metal。强制回归输出真实 adapter 信息及 `EXERCISED`，并覆盖 viewport 与 editor app 的真实 wgpu 路径。
 - 严格 Clippy 范围为编辑器包及其全部 targets/features（`--no-deps`）；不能扩写为全仓库/全部依赖零告警。此前完整依赖 lint 曾遇到 `prism_ecs` 既有告警，未越界修改。
 - 编辑器 Cargo 依赖树的 normal/build/dev 路径未发现 `bevy_*`；根 workspace 的 `serde`/`serde_json` 声明也已补齐，保证使用 `workspace = true` 的构建 CLI 清单可解析。该结论基于实际依赖树，而不只搜索源码文字。

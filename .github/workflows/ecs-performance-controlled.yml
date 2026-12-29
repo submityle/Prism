@@ -4,8 +4,9 @@ name: ECS controlled performance regression
 # Configure a protected `ecs-performance` environment and an exclusive Linux
 # x64 runner labelled `ecs-perf-exclusive`. Set these environment variables:
 # ECS_PERF_MACHINE_ID, ECS_PERF_BASELINE_PATH (persistent absolute path),
-# ECS_PERF_TARGET_DIR (shared absolute Cargo target path). Baseline creation and
-# replacement are explicit operator actions, never a compare fallback.
+# ECS_PERF_TARGET_DIR (shared absolute Cargo target path), and ECS_PERF_CPU_SET
+# (a reviewed comma/range list of at least four logical CPUs). Baseline creation
+# and replacement are explicit operator actions, never a compare fallback.
 permissions:
   contents: read
 
@@ -20,10 +21,6 @@ on:
           - create-baseline
           - replace-baseline
         default: compare
-      max_regression_percent:
-        description: Maximum allowed median slowdown percent (operator-selected, not an absolute hardware target)
-        type: string
-        required: true
 
 # The entire runner is reserved across ECS perf runs, including baseline writes.
 concurrency:
@@ -42,8 +39,8 @@ jobs:
       ECS_PERF_MACHINE_ID: ${{ vars.ECS_PERF_MACHINE_ID }}
       ECS_PERF_BASELINE_PATH: ${{ vars.ECS_PERF_BASELINE_PATH }}
       ECS_PERF_TARGET_DIR: ${{ vars.ECS_PERF_TARGET_DIR }}
+      ECS_PERF_CPU_SET: ${{ vars.ECS_PERF_CPU_SET }}
       OPERATION: ${{ inputs.operation }}
-      THRESHOLD: ${{ inputs.max_regression_percent }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -52,12 +49,29 @@ jobs:
         shell: bash
         run: |
           test -n "$ECS_PERF_MACHINE_ID"
-          test -n "$THRESHOLD"
+          test -n "$ECS_PERF_CPU_SET"
+          case "$OPERATION" in compare|create-baseline|replace-baseline) ;; *) echo 'Unknown performance operation'; exit 2 ;; esac
           case "$ECS_PERF_BASELINE_PATH" in /*) ;; *) echo 'Baseline path must be absolute'; exit 2 ;; esac
           case "$ECS_PERF_TARGET_DIR" in /*) ;; *) echo 'Shared target path must be absolute'; exit 2 ;; esac
+          # Resolve symlinks too: acceptance must outlive checkout/temp/target cleanup.
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          baseline = Path(os.environ["ECS_PERF_BASELINE_PATH"]).resolve()
+          for name in ("GITHUB_WORKSPACE", "RUNNER_TEMP", "ECS_PERF_TARGET_DIR"):
+              root = Path(os.environ[name]).resolve()
+              if baseline == root or root in baseline.parents:
+                  raise SystemExit(f"Baseline must be outside {name}: {baseline}")
+          PY
+          python3 tools/ecs-perf/gate.py validate-cpu-set --cpu-set "$ECS_PERF_CPU_SET"
           if [ "$OPERATION" = compare ]; then
             test -f "$ECS_PERF_BASELINE_PATH"
           fi
+      - name: Snapshot comparison input for reproducible run evidence
+        if: inputs.operation == 'compare'
+        shell: bash
+        run: |
+          cp -- "$ECS_PERF_BASELINE_PATH" "$RUNNER_TEMP/ecs-perf-baseline-${{ github.run_id }}-${{ github.run_attempt }}.json"
       - name: Comparator self-tests
         run: python3 -m unittest discover -s tools/ecs-perf -p 'test_*.py' -v
       - uses: ./.github/actions/install-rust
@@ -66,31 +80,61 @@ jobs:
           cargo test --locked --release --target-dir "$ECS_PERF_TARGET_DIR" \
             --manifest-path pkg/prism_ecs/Cargo.toml -p prism_ecs --features multi_thread,simd \
             --test scale perf_contract_ -- --test-threads=1
-      - name: Collect real release-mode samples
+      - name: Verify actual Rust producer wire format with synthetic timings
+        shell: bash
+        run: |
+          cargo test --locked --release --target-dir "$ECS_PERF_TARGET_DIR" \
+            --manifest-path pkg/prism_ecs/Cargo.toml -p prism_ecs --features multi_thread,simd \
+            --test scale perf_gate::perf_contract_controlled_protocol_smoke \
+            -- --exact --nocapture --test-threads=1 \
+            > "$RUNNER_TEMP/ecs-perf-protocol-${{ github.run_id }}-${{ github.run_attempt }}.txt"
+          python3 tools/ecs-perf/gate.py validate-controlled-output \
+            --input "$RUNNER_TEMP/ecs-perf-protocol-${{ github.run_id }}-${{ github.run_attempt }}.txt"
+      - name: Verify portable baseline against actual workload before timing acceptance
+        shell: bash
+        run: |
+          python3 tools/ecs-perf/gate.py portable \
+            --baseline tools/ecs-perf/portable-baseline.json \
+            --target-dir "$ECS_PERF_TARGET_DIR" \
+            --output "$RUNNER_TEMP/ecs-perf-portable-${{ github.run_id }}-${{ github.run_attempt }}.json" \
+            --report "$RUNNER_TEMP/ecs-perf-portable-report-${{ github.run_id }}-${{ github.run_attempt }}.json"
+      # Fixed policy: five serial fresh test processes, no retries or pooling.
+      - name: Collect five independent release-mode process runs
         run: |
           python3 tools/ecs-perf/gate.py measure --controlled-machine \
-            --machine-id "$ECS_PERF_MACHINE_ID" --target-dir "$ECS_PERF_TARGET_DIR" \
+            --machine-id "$ECS_PERF_MACHINE_ID" --cpu-set "$ECS_PERF_CPU_SET" \
+            --target-dir "$ECS_PERF_TARGET_DIR" \
+            --policy tools/ecs-perf/controlled-policy.json \
             --output "$RUNNER_TEMP/ecs-perf-${{ github.run_id }}-${{ github.run_attempt }}.json"
       - name: Reject regression or incompatible runner
         if: inputs.operation == 'compare'
         run: |
           python3 tools/ecs-perf/gate.py compare \
-            --baseline "$ECS_PERF_BASELINE_PATH" \
+            --baseline "$RUNNER_TEMP/ecs-perf-baseline-${{ github.run_id }}-${{ github.run_attempt }}.json" \
             --measurement "$RUNNER_TEMP/ecs-perf-${{ github.run_id }}-${{ github.run_attempt }}.json" \
-            --max-regression-percent "$THRESHOLD" \
+            --policy tools/ecs-perf/controlled-policy.json \
             --report "$RUNNER_TEMP/ecs-perf-report-${{ github.run_id }}-${{ github.run_attempt }}.json"
       - name: Create baseline without overwriting an existing acceptance
         if: inputs.operation == 'create-baseline'
         run: |
           python3 tools/ecs-perf/gate.py record-baseline \
+            --policy tools/ecs-perf/controlled-policy.json \
             --baseline "$ECS_PERF_BASELINE_PATH" \
             --measurement "$RUNNER_TEMP/ecs-perf-${{ github.run_id }}-${{ github.run_attempt }}.json"
       - name: Explicitly replace accepted baseline
         if: inputs.operation == 'replace-baseline'
         run: |
           python3 tools/ecs-perf/gate.py record-baseline --replace \
+            --policy tools/ecs-perf/controlled-policy.json \
             --baseline "$ECS_PERF_BASELINE_PATH" \
             --measurement "$RUNNER_TEMP/ecs-perf-${{ github.run_id }}-${{ github.run_attempt }}.json"
+      - name: Copy accepted baseline into run evidence
+        if: success() && (inputs.operation == 'create-baseline' || inputs.operation == 'replace-baseline')
+        shell: bash
+        run: |
+          if [ -f "$ECS_PERF_BASELINE_PATH" ]; then
+            cp -- "$ECS_PERF_BASELINE_PATH" "$RUNNER_TEMP/ecs-perf-baseline-${{ github.run_id }}-${{ github.run_attempt }}.json"
+          fi
       - name: Preserve measurement and comparison evidence (also on regression)
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -100,3 +144,8 @@ jobs:
           path: |
             ${{ runner.temp }}/ecs-perf-${{ github.run_id }}-${{ github.run_attempt }}.json
             ${{ runner.temp }}/ecs-perf-report-${{ github.run_id }}-${{ github.run_attempt }}.json
+            ${{ runner.temp }}/ecs-perf-baseline-${{ github.run_id }}-${{ github.run_attempt }}.json
+            tools/ecs-perf/controlled-policy.json
+            ${{ runner.temp }}/ecs-perf-protocol-${{ github.run_id }}-${{ github.run_attempt }}.txt
+            ${{ runner.temp }}/ecs-perf-portable-${{ github.run_id }}-${{ github.run_attempt }}.json
+            ${{ runner.temp }}/ecs-perf-portable-report-${{ github.run_id }}-${{ github.run_attempt }}.json

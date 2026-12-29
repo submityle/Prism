@@ -20,11 +20,15 @@ Reload 的 `PreparedDocumentLoad::install/install_ui` 在发布前继承宿主�
 
 - `scene.geometry_bytes` 在 controller 的 bootstrap、属性候选及结构变更发布前检查全文档总量，而不是提交成功后才由 scene 投影报错。属性批次仅计量最终 changed roots；先减全部旧贡献再加全部新贡献，任一策略超限、checked arithmetic 溢出或贡献错误均保留模型、selection、history、dirty 和 revisions。标量 Undo/Redo 使用稀疏缓存逆补丁，从当前总量推导，保留其后 bootstrap 的贡献；结构恢复可重新计量涉及根。
 - controller 用实例身份、shape revision 与 model revision 区分外来文档、对象/层级变化和属性修改；选择等 UI-only 修改不触发几何重建。
-- 有界 changed-fields 日志按对象合并顶层字段，Undo/Redo 也记录同样路径。日志缺口保守回退完整重建；idle 路径只核对身份/revision，O(1)。
+- 有界 changed-fields 日志按对象合并顶层字段，Undo/Redo 也记录同样路径。日志缺口或 shape 变化重新核对完整作者快照，但同一 controller 保留原 World 和存活对象的 generational entity；idle 路径只核对身份/revision，O(1)。外来 controller 或显式 document prepare 才构建独立 World。
 - 完整构建先检查对象数、entity 身份和借用长度的累计几何预算，再执行 `FromReflect`、描述符克隆和 ECS 装配。上限为 4096 objects / 64 MiB vertex-index payload；这不是总进程内存上限。
 - matrix/visible-only 更新只借用读取相应属性，保留 ECS entity 和 CPU geometry allocations。几何更新仅解码被修改对象，先检查最终累计预算；同批 grow/shrink 不按中间总量误拒绝。
 - 全部 CPU identity、schema、matrix、geometry 与预算检查在发布前完成。候选 prepare 不改变 live ECS；discard 丢候选，commit 同时切换 ECS 与场景。prepare 期间禁止 synchronize 和摄像机变更，避免候选被覆盖。
 - 活跃 controller 编辑或 Gizmo preview 期间暂停已提交投影同步。Gizmo 仍使用 drag-start 快照和 controller 稀疏命令，释放后归入同一文档历史。
+
+同一文档的结构同步先验证完整几何长度总量、schema、唯一 row 绑定和最终描述符，再 stage scene，最后通过 `EditorEcsDocumentBridge::synchronize_structure` 对新对象装配组件、更新 ChildOf、移除废弃实体。bridge 拒绝时丢弃 staged scene，不发布已有对象属性、投影 revisions 或工作计数。通用 bridge 的关系删除策略和宿主 hook 边界见 [ECS 文档生命周期](prism_editor_ecs_document_lifecycle_zh.md)。session 的 World 私有，没有外部插入 hook。
+
+存活对象按作者根与上次已发布 descriptor 比较，不用运行时 ECS 值判断作者差分。作者没有变化的字段不会覆盖运行时值；只改 geometry 时保留 ECS matrix/visible，只改 matrix/visible 时保留 ECS geometry allocations。未修改的实体及额外 runtime-only 组件不因创建、删除、移动或字段日志丢失而重建。删除后 Undo 新建该对象的实体，不复用已失效的 generational handle；切换到外来文档仍更换 World。
 
 controller 的 `ControllerObjectValidator` TypeData 在注册/解码时验证完整根，在隔离编辑候选完成后验证最终状态；不会因耦合字段的临时无效中间状态拒绝合法批次。readonly、metadata、标量转换和资源限制仍生效。准入失败不发布模型、selection、history 或 revision。
 
@@ -42,7 +46,7 @@ controller 的 `ControllerObjectValidator` TypeData 在注册/解码时验证完
 
 结构删除在 controller 确定 alias/子树闭包后单遍裁剪 selection，保留存活顺序、仍存活的显式 primary，并清理失效 anchor，避免逐个删除对象重复扫描 selection。这不改变 shape-change 的完整投影/GPU 同步边界；详见 `prism_editor_object_authoring_zh.md`。
 
-成本限制：controller 当前每个 touched object 的候选事务仍克隆一次完整根；不能把投影的借用路径称为整条编辑链零拷贝。完整构建会同时存在作者数据、typed ECS mesh 和 scene descriptor，GPU 另有 buffers；完整 GPU upload 会扫描 pass metadata。没有大型项目 P50/P95/P99 或跨后端性能结论。
+成本限制：controller 当前每个 touched object 的候选事务仍克隆一次完整根；不能把投影的借用路径称为整条编辑链零拷贝。同一文档结构同步仍遍历有界完整对象/层级，校验和借用比较所有几何，并为完整 scene candidate 克隆 descriptor 的几何向量；保留的是 ECS 实体和未修改 ECS geometry allocations，不是所有 CPU/GPU 分配。`EditorSceneSyncWork::document_rebuilds` 计完整 scene restage（含初始安装），不再等同于 World 重建次数。完整构建会同时存在作者数据、typed ECS mesh 和 scene descriptor，GPU 另有 buffers；完整结构 GPU upload 仍扫描 pass metadata。没有大型项目 P50/P95/P99 或跨后端性能结论。
 
 ## 运行入口
 

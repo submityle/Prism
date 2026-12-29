@@ -48,7 +48,7 @@ mesh profile 的 `scene.geometry_bytes` 上限为 64 MiB（`64 * 1024 * 1024` by
 - 删除闭包确定后，selection 只遍历一遍，按受影响身份集合裁剪，不再为每个删除对象重复扫描整个 selection；保留存活条目的插入顺序和仍存活的显式 primary（它可能不是最后一个条目），anchor 随被删除 row 清理。该优化不改变删除范围或 Undo/Redo 的选择快照语义，也不表示整个删除过程为无分配或常数时间。
 - Undo/Redo 恢复/重做对象、rows 及对应选择快照。成功模型操作标 dirty；Undo 回原值也不等于已保存。
 - scene session 从 controller 同步真实 ECS/scene 投影；命令工厂不直接上传 GPU 数据。
-- 结构提交及其 Undo/Redo 清除字段增量日志。跨结构版本的 `changed_objects_since` 返回 `None`，要求消费者全量重建，而不是把创建/删除误报为无变化。结构之后的纯字段编辑重新形成有界增量日志；相同 model revision 查询仍返回空增量。bootstrap 注册另外由 `shape_revision` 围栏识别。
+- 结构提交及其 Undo/Redo 清除字段增量日志。跨结构版本的 `changed_objects_since` 返回 `None`，要求消费者重新核对完整作者快照，而不是把创建/删除误报为无变化。scene session 对同一 controller 保留 World 及存活对象实体，重新 stage scene；外来文档才装配独立 World。结构之后的纯字段编辑重新形成有界增量日志；相同 model revision 查询仍返回空增量。bootstrap 注册另外由 `shape_revision` 围栏识别。
 
 同一 shape 内的后续属性编辑使用 retained GPU 路径：encode 只对 geometry/visibility dirty 并集执行 metadata `apply_patch`，读取多次同步后的最终状态；纯几何更新保留 transform binding，geometry+matrix 混合更新只上传一次已改变矩阵。`DesktopSceneStatus::scene_metadata_upserts` 按实际提交的 metadata item 累计，便于断言单网格修改不扫描提交全场景。结构增删、完整文档替换和 fresh attach/recovery 仍允许完整同步，不承诺结构 GPU 资源增量复用；计数定义和回归见 `prism_editor_scene_session_zh.md`。
 
@@ -58,7 +58,9 @@ mesh profile 的 `scene.geometry_bytes` 上限为 64 MiB（`64 * 1024 * 1024` by
 
 CLI 的初次 create/open 安装 profile。后续 `PreparedDocumentLoad::install` / `install_ui` 在候选及 durable base 发布前继承当前宿主的 action/authoring 工厂和文档预算策略；回调经 `Arc` 共享，不执行命令工厂。预算针对加载候选的新根重新计量，不能复制旧 controller 的 used 缓存；容量、计量或总量失败保留原 controller/UI、历史和 durable base。成功 Reload 清空文档历史及临时 UI 状态，保留窗口逻辑尺寸、宿主命令及策略，因此创作按钮可在新 UI 中重新构建。直接替换 controller 的其他宿主必须自行转交配置，不能从 codec 推断 profile。
 
-不包含任意 mesh 导入、其他 schema 的对象创建菜单、层级重排/复制、多选创作 UI、OFPA、World cell payload 的正式 runtime consumers、物理或 gameplay 集成。Delete 使用当前 selection；此 profile 不限制删除对象必须是 mesh。
+层级复制/移动通过通用 controller 命令和显式 Outliner row 操作实现，见 [子树创作](prism_editor_subtree_authoring_zh.md)。复制使用 schema 的显式引用重映射策略；不猜测数值字段是否为对象引用。此 Mesh profile 的复制不引入项目 gameplay policy。
+
+不包含任意 mesh 导入、其他 schema 的对象创建菜单、完整多选批量创作 UI、OFPA、World cell payload 的正式 runtime consumers、物理或 gameplay 集成。Delete 使用当前 selection；此 profile 不限制删除对象必须是 mesh。
 
 ## 验证状态
 

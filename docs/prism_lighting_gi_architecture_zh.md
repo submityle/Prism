@@ -6,6 +6,8 @@
 > 范围：`pkg/` 内光照、阴影、全局光照、虚拟流送、增量更新的**架构**演进；不含 `crates/bevy_*` 旧栈改造，也不含具体 GI 算法推导。
 > 与既有文档的关系：**不是** GI 算法设计（那是 `prism_gi_lumen_design_zh.md` v4 的职责），而是让 16 个光照/GI/反射技术能共存、可预算、可维护、可扩展的**架构层**方案。
 > 关联文档：`prism_gi_lumen_design_zh.md`（GI 子系统设计 v4）、`prism_rendering_architecture_zh.md`（总架构与分档表）、`prism_material_pipeline_refactor_zh.md`（四前端唯一执行路径）、`prism_render_scene_rhi_port_zh.md`（bevy 轨移植切片）、`prism_derived_data_contract_zh.md`（B1 / E1 派生数据登记）。
+
+> **2026-11-09 当前 API/验收口径**：生产 target-aware lighting 入口统一为 `LightingGpuState::target_pass`；历史 `pass_for_target*` 仅能作为旧记录阅读。当前 Native 材质消费已包含局部 builtin/registered/MaskBlend 代码，但完整 canonical response、默认 Native 全帧非零 GBuffer parity、跨 adapter 和性能证据仍未完成。
 > 数值路线：**纯经典数值**（蒙特卡洛 / reservoir 重采样 / SH / SDF 步进 / 时空降噪），不含任何 AI / ML / 神经网络路径。
 
 ### 0.9 实施落点（2026-10-23 增量更新）

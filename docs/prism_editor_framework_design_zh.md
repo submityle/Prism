@@ -13,21 +13,21 @@
 > **Figma·Zed**(GPU 驱动画布 / CRDT 协同 / 瓦片重绘)、
 > **RenderDoc·PIX·Tracy**(帧捕获 / GPU 计时 / 性能回放)、**Perforce·Git**(大二进制资产版本控制)。
 >
-> 本文为**设计规格**。地基层(Loom `prism_ui*` 全家桶 + 已 pkg 化的 `prism_reflect`/`prism_asset`/`prism_diagnostic`/`prism_app`/`prism_ui_devtools`)作为复用地基；编辑器已交付通用内核/数据层、运行时通用进程桥、协同 TCP、Loom 语义 action 绑定、窗口/surface 生命周期编排、世界异步 provider 驱动和多视口 ID target/readback；`prism_editor_app` 已提供引擎中立 `SceneDocumentAdapter` 的候选/提交边界。完整场景绘制、原生桌面渲染/输入/Gizmo、生产存储及具体域 UI 仍待接入(见 §17、§19)。**所有编辑器 pkg 禁止依赖已废弃的 `bevy_*` crate；文中 Bevy 名称仅作为历史迁移边界，不是实现依赖。**
+> 本文为**设计规格**。地基层(Loom `prism_ui*` 全家桶 + 已 pkg 化的 `prism_reflect`/`prism_asset`/`prism_diagnostic`/`prism_app`/`prism_ui_devtools`)作为复用地基；编辑器已交付通用内核/数据层、运行时进程桥/真实 ECS adapter、协同 TCP、Loom 面板、世界文件事务、多视口 geometry/depth ID pass、图/时间轴异步文件存储、Prefab 作者组合和权威帧图捕获。`prism_editor_app` 已提供原生 wgpu/Loom、图像/Gizmo 命令回写与 `SceneDocumentAdapter` 候选/提交边界；完整窗口输入、引擎生产场景和具体域 UI 仍需验收(见 §17、§19)。**所有编辑器 pkg 禁止依赖已废弃的 `bevy_*` crate；文中 Bevy 名称仅作为历史迁移边界，不是实现依赖。**
 > 编辑器专有层(E 系列)须区分**已验证切片**与**尚未交付的产品流程**；**域编辑器**的成熟度受对应引擎子系统成熟度约束。2026-10-20 的基线验证为 16 包、225 项测试通过(含 Apple M2/Metal 两项强制真实 GPU 测试)，不等于完整桌面编辑器已完成；后续原生文档会话接线的当前验证状态详见 `prism_editor_framework_implementation_zh.md`。
 > 全文严格区分「已实现并通过测试」与「规划中」,不把未落地能力描述为已落地。
 >
 > **非目标(与引擎文档一致)**:纯经典数值与确定性工具链,**不含 AI / ML / 神经网络 / LLM** 功能;
 > 不以替代专业 DCC(Maya/Houdini/Substance)为目标,而以**无缝往返 + 引擎内权威编辑**为目标。
 
-- 版本: v2.3(2026-10-21：时间轴命令/文档/播放/UI、真实 ECS、world 事务和 profiler 采集/面板；v2.2 集成闸门；v2.0 AAA 设计)
+- 版本: v2.4(2026-10-21：时间轴手势/异步存储/子序列、图文档存储、Prefab 内核与权威帧图捕获；v2.3 真实 ECS/world/profiler；v2.0 AAA 设计)
 - 适用引擎: Prism 原生 ECS / 反射 / 应用 / Loom / RHI 体系
 - 关键地基 — 已就绪(SHIPPED,`pkg/prism_*`): `prism_ui*`(响应/树/布局/样式/后端/调度/虚拟化/输入)、`prism_ui_inspector`、
   `prism_ui_timetravel`、`prism_ui_workbench`、`prism_ui_hotreload`、`prism_ui_ecs`、`prism_ui_overlay`、
   `prism_ui_form`、`prism_ui_router`、`prism_ui_i18n`、`prism_ui_a11y`、`prism_ui_sdui`、
   `prism_ui_render_backend`、`prism_ui_devtools`;`prism_reflect`、`prism_asset`、`prism_diagnostic`、`prism_app`
 - 关键边界 — **不引入 Bevy 机制底座**:历史 `bevy_scene`/`bevy_state`/`bevy_remote`/`bevy_input` 只作为迁移对照，编辑器实现使用 `prism_*` 契约、TCP transport、Loom 和 Prism RHI
-- 关键地基 — 分阶段建设: `prism_editor_remote` 已提供 BRP 风格 JSON-RPC/PIE、有界 TCP 和通用子进程桥；引擎专属 runtime adapter、原生窗口/Loom 渲染输入、实际 geometry/depth 和 Gizmo 绘制仍需接入
+- 关键地基 — 分阶段建设: `prism_editor_remote` 已提供 BRP 风格 JSON-RPC/PIE、有界 TCP、通用子进程桥和真实 Prism ECS 反射批写；实际 geometry/depth、原生 Loom/Gizmo 已有离屏验证，完整窗口设备输入和生产场景 runtime adapter 仍需验收
 - 域子系统(编辑器挂接对象,成熟度各异): 材质/WESL 管线、`Ember` 粒子、`Animation` 动画、
   `Resonance` 音频、Lumen GI、物理、地形/世界系统、虚拟几何/体积/毛发 GPU 孪生
 - 核心契约: 继承 Loom「**成本 ∝ 变化量**」;编辑器一切编辑走**命令**,一切状态可**内省/回放**,一切长任务**异步可取消**。
@@ -135,7 +135,7 @@ UI 与模型混写 → 命令强制单向;整文档撤销快照(大世界爆内�
 
 每层一个或多个独立 crate,可单独编译/测试/演进。L0 完全复用,L1–L4 新建。
 
-> **地基就绪度**:`prism_ui*` 及反射/资产/诊断/应用地基已 pkg 化；编辑器 normal/build/dev 依赖树无 `bevy_*`。远程协议/PIE/TCP/通用进程桥和多视口 ID target/readback 已验证，应用提供宿主生命周期编排。原生适配、引擎 runtime adapter、真实场景 geometry/depth、设备输入和 Gizmo 绘制仍按依赖闸门推进(见 §19)，不能用契约测试代替这些接入证据。
+> **地基就绪度**:`prism_ui*` 及反射/资产/诊断/应用地基已 pkg 化；编辑器 normal/build/dev 依赖树无 `bevy_*`。远程协议/PIE/TCP/真实 ECS adapter、多视口 geometry/depth/异步 ID 拾取和图像/Gizmo 已分别验证。完整窗口呈现/设备输入和生产引擎场景接线仍按依赖闸门推进(见 §19)，不能用离屏或契约测试代替窗口端到端证据。
 
 ---
 
@@ -184,7 +184,7 @@ pub trait Command: Send {
 - `EditorModule` trait:一个模块 = 一组贡献 + 生命周期;卸载时 `Disposables` 自动回收,防泄漏。
 
 ### 4.6 运行时协议(D4,详见随文各处)
-- `prism_editor_remote` 封装 BRP 风格 JSON-RPC 2.0、PIE 隔离内核、有界 TCP 和受控子进程 stdio/TCP 桥；支持启动/取消/超时/重启/退出诊断。`ecs` feature 已接入真实 Prism World 反射、快照/差分和已有组件原子批写；结构编辑与生产场景运行时挂载仍需完成。现有 adapter 每次扫描 World，不将协议差分视为增量读取性能证据。
+- `prism_editor_remote` 封装 BRP 风格 JSON-RPC 2.0、PIE 隔离内核、有界 TCP 和受控子进程 stdio/TCP 桥；支持启动/取消/超时/重启/退出诊断。`ecs` feature 已接入真实 Prism World 反射、快照/差分和已有组件原子批写；结构编辑与生产场景运行时挂载仍需完成。未变 World 已通过常数时间检查复用验证过的投影，批写直接维护投影（`6453d1cc3`）；宿主 `world_mut`/结构变化后的刷新、快照复制和写入 staging 仍可能处理完整投影，不以协议差分宣称所有读取成本只随变化量增长。
 - Inspector 直接吃 BRP 的反射数据,**本地无需链接游戏逻辑 crate**;变更回传经命令→BRP。
 
 ---
@@ -201,7 +201,7 @@ pub trait Command: Send {
 ---
 
 ## 6. 大世界编辑:World Partition / 数据层 / HLOD / OFPA(D8)
-> crate: `prism_editor_world`；版本化 cell/actor 真实存储、payload/dirty/租约、跨 cell/OFPA version-root 事务和故障恢复已交付。Loom world 面板已接入真实模型及 provider receipt；HLOD 烘焙/渲染、项目 membership codec 和原生宿主挂载仍需完成。事务目前复制完整有界 generation，尚无大世界吞吐证据。
+> crate: `prism_editor_world`；版本化 cell/actor 真实存储、payload/dirty/租约、跨 cell/OFPA version-root 事务和故障恢复已交付。项目 membership codec、稀疏作者历史和真实文件存储已交付并通过 97 项包回归；Loom world 面板已接入真实模型及 provider receipt，membership 作者 UI 正在集成。HLOD 烘焙/渲染和原生宿主挂载仍需完成。事务目前复制完整有界 generation，尚无大世界吞吐证据。
 
 借鉴 Unreal World Partition / Frostbite 大世界:
 
@@ -217,16 +217,15 @@ pub trait Command: Send {
 ---
 
 ## 7. GPU 驱动视口(D5/D8)
-> crate: `prism_editor_viewport`；稳定 ID/增量场景提交、indexed geometry/depth ID pass、多 viewport target、异步单像素读回及 GPU 矩形去重归约已交付。`prism_editor_app` 已接入原生点选/拖拽框选；引擎场景提取、材质/GI/虚拟几何预览和原生 Gizmo 绘制/变换命令继续接入。
+> crate: `prism_editor_viewport`；稳定 ID/增量场景提交、indexed geometry/depth ID pass、多 viewport target、异步单像素读回及 GPU 矩形去重归约已交付。`prism_editor_app` 已接入点选/框选、图像和 Gizmo 绘制/变换命令，并有真实 GPU 离屏验证；完整窗口事件、引擎场景提取及材质/GI/虚拟几何预览仍需验收。
 
 - **多视口**:透视 + 正交(顶/前/侧)+ 可同步相机 + 独立显示模式(线框/光照/光照复杂度/overdraw/LOD 着色)。
-- **GPU 拾取(D8)**:十万实体下走 GPU id-buffer 拾取而非 CPU 射线逐个测,拾取能力由 `prism_ui_input` 提供(**前置待建**)为基线,
-  大场景扩展 GPU 路径;框选/刷选同理。
+- **GPU 拾取(D8)**:十万实体下走 GPU id-buffer 拾取而非 CPU 射线逐个测。当前 `prism_editor_viewport` 已提供真实单点读回和 GPU 框选去重归约，`prism_editor_app` 提供输入到拾取/选择的路由；刷选与十万实体延迟仍需独立验收。
 - **虚拟几何预览**:对接 `prism_virtual_geometry_gpu`(SHIPPED 实验孪生),编辑态预览细分几何不爆显存。
 - **实时 GI 预览**:对接 Lumen GI 子系统,编辑移动光源/物体实时反馈间接光(可切「预览质量/最终质量」)。
 - **高级 Gizmo(借鉴 Unreal/Blender)**:移动/旋转/缩放 + **吸附**(网格/顶点/表面/角度/增量)、
   **轴心模式**(中心/各自/游标)、**坐标系**(世界/局部/视图/自定义)、就地数值输入、测量尺、
-  多物体公共轴心。交互产出变换**命令**(可撤销、拖拽合并)。绘制走 Prism Gizmo 调试绘制(暂无 pkg 等价,**前置待建**)。
+  多物体公共轴心。交互产出变换**命令**(可撤销、拖拽合并)。现有 `prism_editor_app` 已提供 Gizmo 绘制和变换命令回写；高级吸附、轴心/坐标系与完整窗口交互按实际功能逐项验收。
 - **软选择(soft/proportional)**:衰减半径内的加权变换(Blender proportional edit)。
 - **视口叠加贡献点**:导航网格、碰撞体、光照探针、流送网格、调试箭头等由模块贡献,可独立开关。
 - **瓦片/脏矩形重绘(§14)**:画布只重绘变化区域(Figma 式),走 `prism_ui_render_backend` 保留绘制 + 批合并。
@@ -252,18 +251,19 @@ pub trait Command: Send {
 **通用节点图内核**(`prism_editor_graph`):端口/连线/框选/对齐/折叠分组/子图;大图**虚拟化 + 视口裁剪**;
 连线即命令;渲染走保留绘制流。材质/VFX/动画状态机/行为树/几何节点**共用**此内核,只换节点贡献集(D3)。
 **通用时间线内核**(`prism_editor_timeline`):多轨 + 关键帧 + 曲线编辑器(复用 `prism_ui_anim` 曲线/弹簧,SHIPPED)+
-轨道虚拟化;序列器/动画/VFX 时间轴共用。2026-10-21 已实现有界逆命令历史、确定性命令/完整文档 codec、显式 Hermite 切线、真实 Loom 作者面板、Once/Loop/有理数速率播放与借用事件派发。主仓库时间轴 37 项及 timeline UI 9 项通过；原生拖拽、切线手柄、子序列/相机/音频运行时适配继续实施，见 `prism_editor_timeline_authoring_zh.md`。
+轨道虚拟化;序列器/动画/VFX 时间轴共用。2026-10-21 已实现有界逆历史、确定性命令/完整文档 codec、异步 CAS 文件存储、显式 Hermite 双侧手柄/连杆、成组拖动预览及 release 单步提交、Once/Loop/有理速率播放、嵌套子序列/裁剪/事件派发；完整 Sequence 项目作者/存储和 Loom/原生面板也已接入。主仓库时间轴 91 项、UI 141 项默认测试通过（timeline_panel 9、timeline_gesture 9；不覆盖随后正在集成的 World UI）；相机/音频域适配与完整原生窗口事件仍需完成，见 `prism_editor_timeline_authoring_zh.md`。通用图已实现 Loom 节点/端口/实际连线、裁剪查询、命令与完整文档 codec、真实异步 CAS 文件存储和指针手势，原生宿主已挂载，具体域编译适配继续实施。
 
 ---
 
 ## 9. 分析与诊断(D7)
 > crate: `prism_editor_profiler`;挂接 `prism_diagnostic`/`prism_ui_devtools`/Tracy/帧图
+> 当前权威帧图捕获读取真实 `CompiledFeatureGraph` / `RuntimeFeatureGraph` 的 pass、资源描述、SSA、依赖、alias heap 和预算；有界 codec 可回放诊断拓扑，Loom 帧图面板已挂载原生宿主。只有全部 pass 具备同一时钟域的真实测量才显示关键路径；未测量不填零。真实纹理 pass-point 复制、异步读回、HDR/深度/整数显示和预算/取消围栏已在 Apple M2/Metal 验证。`RuntimePreviewFrame` 进一步接入实际 Fabric 录制/物理资源解析和 prefix→copy→suffix，非零 mip/layer 与取消后资源回收也有真实 GPU 证据（`e56464589`、`e93b9228f`，最新 profiler 27 项）；全生产入口自动挂载、原生像素显示、Tracy 仍需完成，见 `prism_editor_frame_graph_capture_zh.md`、`prism_editor_gpu_texture_preview_zh.md`。
 
 借鉴 Unreal Insights / Unity Profiler / RenderDoc / Tracy:
 
 - **帧分析器**:CPU/GPU 时间轴火焰图 + 调用树 + 统计数值(FPS/draw calls/三角数/内存),数据源 `prism_diagnostic`
   (SHIPPED)+ Tracy span(见 `docs/profiling.md`,SHIPPED);轨道可由模块**贡献**(§4.5)。
-- **帧图调试器(Frame Graph / 渲染调试,RenderDoc 式)**:对接 `prism_render_architecture`(SHIPPED)的帧图,
+- **帧图调试器(Frame Graph / 渲染调试,RenderDoc 式)**:对接 `prism_render_graph`(SHIPPED)的帧图,
   列出 pass / 资源 / 依赖 / 读写,逐 pass 预览中间缓冲(颜色/深度/GBuffer/阴影);离线捕获可回放。
 - **内存与预算(D8)**:分类内存(纹理/网格/音频/世界 cell)+ **预算阈值**,超预算在编辑器内高亮告警
   (借鉴主机平台 memory budget 守门)。
@@ -285,7 +285,7 @@ pub trait Command: Send {
 ## 11. 内容与资产管线(D7/D8/D10)
 > crate: `prism_editor_content`;挂接 `prism_asset`(SHIPPED)
 - **内容浏览器**:缩略图网格(虚拟化,`prism_ui_virtual`)+ 集合(Collections)+ 标签/过滤/搜索 + 收藏/固定。
-  当前实际 PNG worker 已提供有界解码、线性光/预乘透明度缩放、源修订缓存和异步取消围栏；14 项真实文件测试通过。网格/GPU 图像接入和完整格式/色彩管理仍按实现状态文档验收。
+  当前实际 PNG worker 已提供有界解码、线性光/预乘透明度缩放、源修订缓存和异步取消围栏；14 项真实文件测试通过。原生内容网格和实际 GPU 图像已接入；完整格式/色彩管理仍按实现状态文档验收。
 - **资产依赖/引用图**:谁引用谁、反向引用、循环检测;复用通用节点图内核(§8)+ `prism_ui_inspector` 的
   依赖图分析(SHIPPED)渲染。删除前提示引用者,避免悬空引用。
 - **资产校验(Validation)**:可贡献校验规则(命名/预算/缺失引用/非法配置),保存/提交时门禁,报告可点击跳转。
@@ -298,6 +298,7 @@ pub trait Command: Send {
 
 ## 12. Prefab / 变体 / 覆盖传播(D9/D10)
 > 挂接 §4.1 分层 + §6 层级实例
+> `prism_editor_core::prefab` 已提供稳定 u128 身份、多层变体/嵌套、精确字段覆盖、Revert/ApplyToBase/Propagate、原子事务、稀疏逆历史及有界确定性保存格式；19 项 Prefab 回归通过。Loom 覆盖/冲突面板及原生宿主已挂载，生产反射/ECS 映射与完整文件会话仍需集成，详见 `prism_editor_prefab_zh.md`、`prism_editor_native_panels_zh.md`。
 - **嵌套 Prefab + 变体**:Prefab 可嵌套;变体继承基底并记录覆盖(Unity Prefab Variant / UE Child Actor)。
 - **覆盖追踪**:实例对基底的每处修改被显式记录,Inspector 高亮「已覆盖字段」,支持「还原」「应用到基底」「向下传播」。
 - **分层组合**:复用 §4.1 Layer 组合语义,Prefab 覆盖 = 覆盖层;与 USD 组合/Omniverse 分层思路一致。
@@ -328,7 +329,7 @@ pub trait Command: Send {
 | 增量布局 RelayoutBoundary | 局部变化不触发全局重排 | `prism_ui_layout`(SHIPPED) |
 | 字段相等性守卫 | ECS 回写值未变不置脏,掐断振荡 | `prism_ui_ecs`(SHIPPED) |
 | World Partition 流送 | 公里级世界不整载,延迟与规模解耦 | 新增 `prism_editor_world` |
-| GPU 拾取 | 十万实体拾取不随数量线性恶化 | `prism_ui_input`(前置待建)+ `prism_editor_viewport` GPU ID-buffer |
+| GPU 拾取 | 用 ID-buffer 和 GPU 去重归约限制 CPU 读回；十万实体延迟须测量 | `prism_editor_viewport` 已实现单点/框选，app 已接输入路由 |
 | 视口瓦片/脏矩形重绘 | 画布只重绘变化区域 | 新增 `prism_editor_viewport` |
 | GPU 保留绘制 + 批合并 | 面板与画布走保留绘制流 | `prism_ui_render_backend`(SHIPPED,GPU parity 待验证) |
 | BRP 增量同步 | 只拉变化组件,不整表轮询 | 新增 `prism_editor_remote` |
@@ -370,20 +371,20 @@ pub trait Command: Send {
 | `prism_editor_dock` | 嵌套 split/tab/浮动停靠 + 持久化 + 工作区 | ✅ 数据层已交付 |
 | `prism_editor_shell` | 外壳装配:活动栏/侧栏/命令面板/菜单/工具栏/状态栏/键位/主题 | ✅ 数据层已交付 |
 | `prism_editor_panels` | Inspector / Outliner / Content / Console 等通用面板 | ✅ 数据层已交付 |
-| `prism_editor_viewport` | 多视口、GPU 拾取、虚拟几何/GI 预览、高级 Gizmo、瓦片重绘 | 🟡 增量 ID 提交/geometry/depth/真实 target/单点读回/GPU 框选归约/屏幕轴命中已交付，引擎预览和原生 Gizmo 回写待接 |
+| `prism_editor_viewport` | 多视口、GPU 拾取、虚拟几何/GI 预览、高级 Gizmo、瓦片重绘 | 🟡 增量 ID 提交/geometry/depth/真实 target/单点读回/GPU 框选归约/屏幕轴命中、app Gizmo 绘制与命令回写已验证；生产引擎预览与完整窗口待验收 |
 | `prism_editor_world` | World Partition 流送、数据层、HLOD、OFPA、层级实例 | 🟡 cell/actor 文件、跨 cell/OFPA 事务/恢复、dirty/租约和 Loom 网格已验证；HLOD 烘焙/原生挂载/规模性能待验收 |
 | `prism_editor_graph` | 通用节点图内核(材质/VFX/动画/行为树/几何节点) | ✅ 通用内核已交付 |
-| `prism_editor_timeline` | 通用时间线/序列器/关键帧曲线 | 🟡 有界原子作者命令、Hermite、命令/完整文档 codec、真实播放与 Loom 面板已验证；原生手势/子序列/具体域轨道待完成 |
+| `prism_editor_timeline` | 通用时间线/序列器/关键帧曲线 | 🟡 原子作者历史、Hermite 手柄/成组拖动、完整 codec/异步文件存储、真实播放/嵌套子序列和完整 Sequence 项目作者/存储已验证；Loom/原生挂载已接入，具体域轨道/完整窗口待完成 |
 | `prism_editor_domains` | 各域编辑器装配(挂接子系统) | ✅ 装配契约已交付，具体域待接入 |
-| `prism_editor_profiler` | 帧分析器、帧图调试、内存预算、Gameplay Debugger、可视日志 | 🟡 真实 Instant/wgpu timestamp producer 与 Loom CPU/GPU 面板已验证；原生挂载、Tracy/帧图资源预览待完成 |
+| `prism_editor_profiler` | 帧分析器、帧图调试、内存预算、Gameplay Debugger、可视日志 | 🟡 真实 Instant/wgpu timestamp/Loom 面板、权威帧图捕获/面板和真实 GPU 纹理读回已验证；生产采集挂载、Tracy/原生预览待完成 |
 | `prism_editor_content` | 内容浏览器、依赖图、校验、导入导出、cook/构建、版本控制 | 🟡 目录/末项续查分页/有界缓存与诊断/增量依赖/真实异步源扫描/原子目录发布/可贡献校验规则与精确快照门禁/原子 VCS 元数据/任务层已交付，实际管线与原生 UI 待接 |
-| `prism_editor_remote` | BRP 风格 JSON-RPC、PIE、增量同步、安全 | 🟡 协议/TCP/进程桥、真实 Prism ECS 反射与已有组件批写已验证；生产运行时挂载/结构编辑/增量读取优化待完成 |
+| `prism_editor_remote` | BRP 风格 JSON-RPC、PIE、增量同步、安全 | 🟡 协议/TCP/进程桥、真实 Prism ECS 反射/批写及空闲投影复用已验证；生产运行时挂载/结构编辑/宿主变更的细粒度读取待完成 |
 | `prism_editor_collab` | 命令广播 / CRDT 协同 / 在场锁(可选) | 🟡 有界副本/TCP 广播/重连/能力拒绝已交付，认证与产品流程待接 |
-| `prism_editor_ui` | Loom Element 装配：Shell、面板、Dock、Viewport host、workspace | 🟡 内容/world/profiler/timeline 真实面板及命令围栏已验证；新增面板原生宿主和具体域流程待接 |
+| `prism_editor_ui` | Loom Element 装配：Shell、面板、Dock、Viewport host、workspace | 🟡 内容/graph/world/profiler/timeline/Prefab/帧图面板和图/时间轴手势已分别验证；新增面板原生宿主和具体域流程继续实施 |
 | `prism_editor_app` | 无头应用装配、`prism_app` 集成、workspace 组合 | 🟡 原生 wgpu/Loom、图像、Git、文档门禁/存储、Gizmo 已有离屏验证；锁屏导致窗口呈现/设备输入验收未完成 |
 | — 复用地基(已 pkg 化) — | `prism_ui*` 全家桶 + `prism_ui_devtools` + `prism_reflect`/`prism_asset`/`prism_diagnostic`/`prism_app` | ✅ 已交付 |
 | — 禁止依赖的历史边界 — | `bevy_*` 仅作迁移对照，编辑器不链接 | ✅ 已隔离 |
-| — 产品集成闸门 — | 引擎 runtime adapter · 原生窗口/Loom 渲染输入 · geometry/depth ID pass · Gizmo/debug drawing · 生产存储 | 🔜 待接 |
+| — 产品集成闸门 — | 引擎 runtime adapter · 原生窗口/Loom 渲染输入 · geometry/depth ID pass · Gizmo/debug drawing · 生产存储 | 🟡 geometry/depth、Gizmo 与文件存储已有实际验证；完整窗口/生产场景和内容管线尚未验收 |
 
 > 原则:每个新 crate 以「crate + 测试 + 文档」三件套闭环交付,不堆半成品;域编辑器成熟度受子系统约束;
 > 未落地并本地提交前不计入「已胜出」。
@@ -420,7 +421,7 @@ pub trait Command: Send {
 **建议优先级**:E1→E2→E4 = 可用属性编辑器最短路径;E3 外壳并行;E5/E6 = 能动场景的分水岭;
 E7/E8 = AAA 规模前提;E9/E10/E11 = 高级生产力;E12 为增量。
 
-> **依赖闸门**:E5 的通用协议/PIE/TCP/进程桥已就绪，但真实引擎 adapter 未接入；E6 的增量 ID 提交与 target/readback 已就绪，但 geometry/depth、设备输入、Gizmo 与模型回写未闭环。应用宿主编排不等于 OS/GPU 呈现实现。下一验收主线为「原生窗口→Loom 渲染/输入→场景→拾取→Inspector 命令→Undo/Redo→保存重载」，不能用 contracts/recording tests 代替完整产品证据(见 §17)。
+> **依赖闸门**:E5 的通用协议/PIE/TCP/进程桥和真实 Prism ECS adapter 已验证，生产场景运行时尚需挂载；E6 的 geometry/depth、GPU 拾取、Gizmo 绘制/模型回写及设备事件路由已有实现和离屏验证。完整原生窗口呈现/设备输入及生产内容仍未验收。下一验收主线为「原生窗口→Loom 渲染/输入→场景→拾取→Inspector 命令→Undo/Redo→保存重载」，不能用 contracts/recording tests 代替完整产品证据(见 §17)。
 
 ---
 
@@ -459,4 +460,4 @@ E7/E8 = AAA 规模前提;E9/E10/E11 = 高级生产力;E12 为增量。
 
 > 本文为设计规格，不把 L0 历史测试数或编辑器正确性测试扩写为全仓库/全产品验收。
 > **不保留 Bevy 作为编辑器依赖**；2026-10-20 编辑器全 targets/features 普通与强制真实 GPU 回归均通过，编辑器范围严格 Clippy 通过(`--no-deps`)，依赖树无 `bevy_*`。这只证明当前切片，不等于引擎 adapter、生产内容管线和完整域编辑器已交付。
-> **完整桌面与场景编辑闭环尚未完成**：原生窗口/Loom 渲染输入、引擎 adapter、geometry/depth/Gizmo、生产存储和具体域 UI 继续按实现状态文档验收。域编辑器成熟度受子系统约束。本框架为**纯经典数值 / 确定性**工具链，不含 AI/ML/LLM 功能。
+> **完整桌面与场景编辑闭环尚未完成**：geometry/depth/Gizmo、图/时间轴文件存储和真实 ECS adapter 已有各自验证；完整原生窗口输入、生产场景/内容管线、各域 UI 和规模性能仍按实现状态文档验收。域编辑器成熟度受子系统约束。本框架为**纯经典数值 / 确定性**工具链，不含 AI/ML/LLM 功能。

@@ -24,7 +24,17 @@ Step、Linear 和 Cubic Hermite 都对真实通道采样。Hermite 切线是每 
 
 面板已有轨道名/通道数、轨道增删、当前位置插帧、事件增删、关键帧选择、整数时间/向量/插值/双侧切线编辑、通道切换、成组移动/删除及 Undo/Redo。成组移动先撤出全部选中键再放到目标 tick，允许使用组内腾出的时间；外部碰撞使整组回滚。选择上限为 1024，Extend 只查询同轨 anchor 与目标间的区间。
 
-每视图最多 32 轨、1024 个关键帧标记、128 个事件和 128 个曲线样本。轨道范围/时间窗口可操作，超出标记容量会显式显示提示。key marker、playhead 和 curve point 均为真实 keyed Loom 盒，采用现有样式 token。u64 时间先整数相减再投影像素，避免接近 u64::MAX 时相邻 tick 被浮点舍入合并。曲线采样使用真实 Timeline 值，有限点才投影。当前曲线用有界采样点绘制；直接鼠标拖键和切线手柄尚未实现。
+每视图最多 32 轨、1024 个关键帧标记、128 个事件和 128 个曲线样本。轨道范围/时间窗口可操作，超出标记容量会显式显示提示。key marker、playhead、curve point、双侧切线手柄及连杆均为真实 keyed Loom 盒，采用现有样式 token。u64 时间先整数相减再投影像素，避免接近 u64::MAX 时相邻 tick 被浮点舍入合并。曲线采样使用真实 Timeline 值，有限点才投影。
+
+## 指针捕获与发布
+
+`begin_key_drag` 捕获实际 view 中的可见关键帧；已选 marker 保留多选组，否则按 SelectionMode 构造有界候选。捕获失败不改变选择或旧 view。`begin_tangent_drag` 只接受实际绘制的 incoming/outgoing 手柄；手柄使用选中通道的真实 Hermite 斜率。捕获后暂停播放，屏蔽语义命令和时钟推进。
+
+宿主从实际布局换算局部坐标：关键帧相对 `timeline:lane:{track}`，切线相对 `timeline:curve`。`update_drag` 仅更新预览；完整文档、精确 token 和 undo 不变。相对像素位移先换算、舍入为 i128 tick 差，再检查每个 u64 tick；不把绝对时间转成 f64。外部目标碰撞、溢出、NaN/Inf、超过一百万像素及切线横向距离不足两像素均拒绝，并保留上一有效预览。若 release 的最后一次更新失败，宿主须取消手势，不能提交旧预览冒充最终位置。
+
+曲线预览通过索引查询左右未移动邻居与最多 1024 个捕获键，仅重用至多两个邻接键的真实采样器；不复制或扫描完整轨道。每次最多 128 个样本，复杂度受可见采样数与选中键数约束。切线捕获固定纵向尺度和 anchor，避免自动缩放使拖动坐标系漂移；有限值投影允许饱和裁剪，避免极端量级的缩放除法产生 NaN。
+
+`commit_drag` 将整组键的 remove/put 合并成一条原子事务，允许组内腾出位置，Undo/Redo 各一步。切线只修改捕获侧与通道。零移动不添加历史。`cancel_drag` 丢弃预览；Escape、焦点丢失、pointer cancel 和文档替换由宿主调用。每一步核对文档精确 token 与 controller 身份；build 发现文档已变会自动取消。API 与实际 Loom 手柄已验证，原生事件路由由 app 集成另行验收。
 
 ## 播放与宿主时钟
 
@@ -32,7 +42,7 @@ Play/Pause/Stop、Once/Loop、起止 tick、频率和正有理数速率直接驱
 
 `advance(&editor, Duration)` 由宿主单调时钟驱动，返回真实样本及按循环代次排序的借用事件，播放不改作者模型/token/history。暂停保留小数 tick；Stop 原子采样起点后暂停并重置起点事件；改配置验证后夹紧当前位置并暂停。修改速率重置小数余量，相同速率保留。Once 到终点后 Finished，Stop/Seek 后才能重新开始。详细整数余量和闭区间循环语义见 `prism_editor_timeline_playback_zh.md`。
 
-事件超限、时间计算溢出或采样错误均不消耗 elapsed；调用者应分片重试或显式停止，不能跳过失败区间继续伪称已完整派发。原生时钟唤醒、运行时消费、文件存储、子序列/相机/音频域轨道仍需各自接入与验收。
+事件超限、时间计算溢出或采样错误均不消耗 elapsed；调用者应分片重试或显式停止，不能跳过失败区间继续伪称已完整派发。实际异步文件存储已接入公共 API，见 `prism_editor_timeline_storage_zh.md`。子序列已提供真实嵌套、裁剪、有理数时间映射和事件派发，见 `prism_editor_sequence_zh.md`；相机/音频域适配和完整原生窗口输入仍需分别验收。
 
 ## 已执行验证
 
@@ -43,4 +53,4 @@ cargo test --offline -p prism_editor_timeline -p prism_editor_ui --all-targets
 cargo clippy --offline -p prism_editor_timeline -p prism_editor_ui --all-targets --no-deps -- -D warnings
 ```
 
-时间轴 37 项通过（3 单元、8 authoring、4 document、17 playback、5 wire），UI 76 项通过，其中 timeline_panel 9 项。覆盖事务/历史预算和回滚、全部编码截断、完整大事件文档独立于命令限制、精确身份和浮点位、实际布局及蓝色选择/曲线像素、u64 高位时间精度、真实循环事件与样本、失败重试和 pause/stop/速率。严格 Clippy 通过。此次是默认 features 测试，不能作为 GPU、原生窗口事件或所有具体域序列器完成的证据。
+主仓库 session 19031：时间轴 68 项通过（10 单元、8 authoring、4 document、17 playback、13 sequence、11 storage、5 wire），UI 93 项通过，其中 timeline_panel 9 项、timeline_gesture 9 项。手势回归覆盖 200 次预览仅一次 Undo、碰撞/下溢/非有限输入、取消/零移动、精确 view 围栏、真实 Hermite 通道隔离、u64 高位时间、失败捕获保留选择、实际布局/手柄/连杆像素与极端有限值。此为默认 features 验证，不能作为 GPU、原生窗口事件或所有具体域序列器完成的证据。严格检查结果另按实际执行范围记录。

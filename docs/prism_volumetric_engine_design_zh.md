@@ -364,7 +364,7 @@ volumetric/
 
 ## 15. 性能预算与效果验收
 
-> 逐 kernel parity 与 dispatch 结构已具备验证入口；以下整帧预算、workgroup tile 和 buffer stride 仍是**设计目标（design target）**，必须在有 adapter 的 Metal/Vulkan/DX12 设备上校准。
+> 逐 kernel parity 与 dispatch 结构已具备验证入口。云体 shader 的 workgroup ABI 已由 `volumetric_clouds.wesl` 与 Rust kernel contract 双向测试锁定：3D pass 为 `4×4×4`，2D pass 为 `8×8×1`，均为 64 invocations；真实 adapter 在录制前检查轴向、总 invocation 和 dispatch 维度限制，不满足时明确跳过该 solve，不静默换 tile。这个结论是可移植性/正确性证据，不宣称该固定 ABI 在所有 GPU 上都是最快。整帧预算与 buffer stride 的性能数字仍是**设计目标（design target）**，需要目标硬件 profile 校准。
 
 **性能预算（1080p→4K，桌面/主机档，设计目标）**：
 

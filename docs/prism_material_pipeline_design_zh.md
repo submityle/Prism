@@ -126,7 +126,7 @@ v2 把"PBR / NPR / 自定义"写成一个互斥的 `MaterialShadingModel` 枚举
 | 材质 | `prism_render_material_gpu` (431) | 压缩纹理硬解 oracle（BC/ETC2/ASTC 的 GPU 真值），**不是** 材质头 ABI |
 | 着色 | `prism_render_shading` (131510) | 材质求值、分类、NPR/风格化、GI(257 文件)、阴影(19)、AO、后处理族 |
 | 场景 | `prism_render_scene` (152228) | GPU Scene 与渲染集成（`shading/` 438 文件为最大子目录） |
-| 地基 | `prism_render_architecture` (401871) | 后端无关契约：frame graph、PSO 缓存、可见性、虚拟资源、各子系统契约 |
+| 地基 | `prism_render_architecture` (401871) | 后端无关契约：PSO 缓存、可见性、虚拟资源、各子系统契约；frame graph 由 `prism_render_graph` 持有 |
 | 地基 | `prism_render_app` / `prism_render_driver` / `prism_render_graph` / `prism_render_gpudriven` / `prism_render_visibility` / `prism_render_runtime` | 应用装配、RHI 驱动、帧图、GPU-driven 提交、可见性、运行时 |
 | 子系统 | `prism_hair_gpu` (28382) / `prism_volumetric_gpu` (347165) / `prism_virtual_geometry_gpu` (7453) / `prism_virtual_texture_gpu` (1329) / `prism_water_render` (1476) | 各自带几何+模拟+专用渲染 |
 | 物理 | `prism_physics_core` (129271) / `prism_physics_gpu` (97521) / `prism_physics_geometry` (9148) | 引擎无关物理内核 + GPU 求解；**注意**其依赖接入现状见 §6.4 |
@@ -465,8 +465,7 @@ v2 文档 §6.2 描述的"四档子系统注册表"是**文档产物，不是代
 | `CapabilitySet(u32)` | `EMPTY` `:81`、`WEBGPU_BASELINE = Compute` `:87`、`from_slice` `:91`、`contains_all` / `union` / `intersection` / `difference` / `missing_from` `:103-160` | `:77` |
 | `FeatureRequirement` | `validate() -> Result<(), MissingCapabilities>` | `:167,188,201` |
 | 协商 | `negotiate_features`：`enabled = WEBGPU_BASELINE ∪ (adapter ∩ requested)`；`unavailable = requested − adapter`；`EnabledFeatures { enabled, unavailable }` | `negotiation.rs:26,63` |
-| 后端接口 | `trait RenderBackend { capabilities, wait_idle_for_shutdown, supports }` | `backend/mod.rs:46-56` |
-| 测试替身 | `FakeBackend::baseline()` / `with_all_extensions()` / `is_shut_down()` | `fake.rs:20-137` |
+| 后端能力契约 | `Capability` / `CapabilitySet` / `FeatureRequirement` 与 `negotiate_features`；实际资源、命令和提交由 `prism_render_driver` 承担 | `backend/capability.rs`、`backend/negotiation.rs` |
 
 **确定性与降级**：扩展能力缺失时**丢位**（`unavailable`），换更便宜的路径，**绝不切换后端**（`negotiation.rs`）。全仓库 0 命中 `BackendId` / `BackendTier` / `VulkanTier`——没有"多后端分层"这回事。
 
@@ -501,7 +500,7 @@ v2 文档 §6.2 描述的"四档子系统注册表"是**文档产物，不是代
 | ① Surface ABI / 数据布局 | `PermutationSpace`（可枚举混合基数空间，`permutation.rs:1-75`）**已存在**；但材质身份仍是手写位打包的 `bin_class` —— 19 位窗口使第 4 个扩展瓣（bit 19）被静默丢弃，且 u32 是共享预算（`2 + 8 + W`，W=22 即极限）**最多再加 3 个瓣** | `axis.rs:162-192` | 身份改用 `(ShaderPackageId, PermutationIndex, PipelineStateHash)` 密集索引；瓣数与响应程序数**不设位宽上限**（`docs/refactoring-dev/01-surface-abi_refactor_zh.md` §3、`03-shader-package_refactor_zh.md` §2） |
 | ② 着色响应 | 9 类表已是注册驱动（`ShadingClassTable::from_registry` `classification.rs:453`、loud error `:170-217`）；但 9 臂 `match` 与 WESL switch 仍手工同步，NPR 只吃 3 个参数 | §4.5 缺口 1–3 | 加一个响应模式 = 1 行 PCM 注册 + 1 次 codegen，Rust/WESL 自动同步；缺实现则构建失败 |
 | ③ 管线缓存 | `PsoCacheKey { package, permutation_index, state: PipelineStateHash }`（`shader_package/pso_cache/mod.rs:61`）、`WarmRuntime`（`warm_runtime.rs:120`）、`DeviceFingerprint`（`fingerprint.rs:41`）齐备；`prism_render_app::PipelineKey`（`pipeline_cache.rs:47`）**没有 state 维度**，blend/depth/cull 折进 `class` 一个 u32，启动时 0 预热 | `pipeline_cache.rs:43-45,79,509` | 预热后冷编译 = 0（`warm_runtime.rs:35-37`）；每个影响 PSO 身份的状态都是具名键字段 |
-| ④ 调度 | 声明式 `GpuFrameGraphBuilder`（`frame_graph/builder.rs:6-29`）只覆盖 **9 个** pass（`shading/graph.rs:76,91,104,115,129,139`、`visibility/graph.rs:98,145,160`）；其余约 69 个 `*_pass` 系统手工排程（`prism_render_scene/src/shading/plugin.rs`，1655 行，41 个 `.add_systems`） | §9.2 行的证据 | 加一个 pass = 1 个 `PassDescriptor` + 1 个 WESL + 1 个 settings 结构，不在 `plugin.rs` 手写顺序 |
+| ④ 调度 | 声明式 `GpuFrameGraphBuilder`（`prism_render_graph/src/frame_graph/builder.rs:6-29`）只覆盖 **9 个** pass（`shading/graph.rs:76,91,104,115,129,139`、`visibility/graph.rs:98,145,160`）；其余约 69 个 `*_pass` 系统手工排程（`prism_render_scene/src/shading/plugin.rs`，1655 行，41 个 `.add_systems`） | §9.2 行的证据 | 加一个 pass = 1 个 `PassDescriptor` + 1 个 WESL + 1 个 settings 结构，不在 `plugin.rs` 手写顺序 |
 
 **同一场景里并存三套"图"概念**（v2 未澄清）：`prism_render_graph`（**被执行**：`RenderGraph` / `PassNode` / `PassFlags` / `ExecutionPlan`，经 `add_raster_pass` 等组装，作者是 `prism_render_app/src/frame.rs:121,155` 与 `prism_render_gpudriven/src/scene_draw.rs:407,421,456`，合计 ≤8 个 pass）、架构侧 `frame_graph`（**只用于校验/诊断**：编译结果仅被 `debug_assert` 与诊断读取）、以及 Bevy 的 `RenderGraph` 调度标签。收口时需要一张能力并集表，而不是再造第四套。
 
@@ -635,7 +634,7 @@ v2 文档 §6.2 描述的"四档子系统注册表"是**文档产物，不是代
 | `pkg/prism_material_pcm` | 能力基座（九类 kind、四区 × 16 槽、载入期协商） | `namespace.rs:89-96,213-232`；`registry.rs:79`；`manifest.rs:238`；`negotiate.rs` |
 | `pkg/prism_render_material_authoring` | 作者层（archetype/节点图，1895 行） | `authoring`：语义常量 `FACE_SHADOW_SDF_SEMANTIC` 等 |
 | `pkg/prism_render_material_gpu` | 块压缩纹理硬件解码 oracle（**不是**材质 ABI crate） | `BlockOracle::try_new` |
-| `pkg/prism_render_architecture` | 共享基底：能力协商、帧图、着色包/PSO 缓存、GPU 场景、描述符堆、分页、子系统 | §8.1、§9.2；`shader_package/pso_cache/mod.rs:61`；`frame_graph/builder.rs:6-29`；`gpu_scene/`；`descriptor_heap/` |
+| `pkg/prism_render_architecture` | 共享基底：能力协商、着色包/PSO 缓存、GPU 场景、描述符堆、分页、子系统 | §8.1、§9.2；`shader_package/pso_cache/mod.rs:61`；`gpu_scene/`；`descriptor_heap/`；frame graph 唯一公开入口为 `prism_render_graph::frame_graph` |
 | `pkg/prism_render_shading` | 响应函数与光照/阴影/后处理算法（131 510 行） | `classification.rs:433,453,673`；`resolve.rs:760-771`；`lighting.rs:24,369`；`stylized.rs:185`；`gi/`、`shadow/virtual_sm/`、`ao/` |
 | `pkg/prism_render_scene` | 场景编排、pass、WESL 主体（175 个 `.wesl`） | `shading/plugin.rs`（1655 行）；`shading/graph.rs:76-139`；`motion/encode.rs:26`；`shaders/material_unpack.wesl` |
 | `pkg/prism_render_app` | 管线缓存、帧编排、Bevy 集成 | `pipeline_cache.rs:47,509`；`frame.rs:121,155`；`sets.rs:126` |

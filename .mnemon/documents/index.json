@@ -1,4 +1,377 @@
 {
   "version": 1,
-  "documents": []
+  "documents": [
+    {
+      "id": "5b23afc7-3fb6-4bf3-b351-e7b7ee0d285a",
+      "title": "Prism 分层光学材质图原型与 Substrate 验收基准",
+      "description": "Prism 对标 UE Substrate 的现有能力边界、可编译分层光学材质图提案及首个画质与成本基准。",
+      "status": "active",
+      "filename": "prism-substrate-5b23afc7.md",
+      "relativePath": "documents/active/prism-substrate-5b23afc7.md",
+      "sourcePaths": [
+        "pkg/prism_render_material/src/bake.rs",
+        "docs/prism_material_pipeline_refactor_zh.md",
+        "docs/prism_material_pipeline_refactor_verification_zh.md",
+        "pkg/prism_render_app/tests/native_nonempty_lifecycle_acceptance.rs",
+        "pkg/prism_render_app/src/lighting_trace_gpu.rs"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-520f0306-302d-48b3-a31a-4cfe24ee6829"
+      ],
+      "createdAt": "2026-11-20T05:13:46.986Z",
+      "updatedAt": "2026-11-20T05:13:46.986Z",
+      "lastAccessedAt": "2026-12-29T02:18:38.611Z",
+      "revision": 1,
+      "contentHash": "792714f8bd4c97529d9ad503e0d69b622e9c251b9b68d875411c1d2692bbe01f",
+      "sizeBytes": 3536,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "4ea3e8d4-db81-41c9-b57f-650d92d9c709",
+      "title": "Prism 光学分层 §17.7：生产集成与准入门禁",
+      "description": "已落入 Prism 设计 §17.7 的架构增订：统一执行、保层序编译、有限准入、安全边界与 Native/GI 发布门禁。",
+      "status": "active",
+      "filename": "prism-17-7-4ea3e8d4.md",
+      "relativePath": "documents/active/prism-17-7-4ea3e8d4.md",
+      "sourcePaths": [
+        "docs/prism_material_pipeline_refactor_zh.md",
+        "pkg/prism_render_material_authoring/src/artifact.rs",
+        "pkg/prism_render_material/src/execution.rs",
+        "pkg/prism_render_app/src/material/buffers.rs"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-0559bab2-82e2-46b3-bb47-be54c5582474"
+      ],
+      "createdAt": "2026-11-23T02:25:01.089Z",
+      "updatedAt": "2026-11-23T02:25:01.089Z",
+      "lastAccessedAt": "2026-12-01T10:54:50.546Z",
+      "revision": 1,
+      "contentHash": "509c681edfe92b8415161a548847dd5dd0de4c5be280e39b2b25eedb143be397",
+      "sizeBytes": 3097,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "32e35645-acd8-40ad-9a28-f3fcb7687c75",
+      "title": "Prism 五方对标：创作者工作流设计缺口与首批验收切片",
+      "description": "五方对标的设计缺口与既有能力边界，含桌面 3D 的导入、导出、可玩关卡验收和 Houdini 式程序化资产首切片；非承诺路线图。",
+      "status": "active",
+      "filename": "prism-32e35645.md",
+      "relativePath": "documents/active/prism-32e35645.md",
+      "sourcePaths": [
+        "docs/prism_engine_design_vs_ue_unity_godot_zh.md",
+        "docs/prism_asset_build_design_zh.md",
+        "docs/prism_transform_design_zh.md",
+        "docs/prism_app_design_zh.md",
+        "docs/prism_world_system_design_zh.md",
+        "docs/prism_particle_design_vs_houdini_zh.md"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-986940f2-8f60-406b-80b1-9d1e9a5b7246"
+      ],
+      "createdAt": "2026-11-23T02:40:22.959Z",
+      "updatedAt": "2026-11-23T02:40:22.959Z",
+      "lastAccessedAt": "2026-12-15T10:01:54.768Z",
+      "revision": 1,
+      "contentHash": "a9f627bb692108623b074f54288ce91a5c529f06921045e0ec5776f078411912",
+      "sizeBytes": 4814,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "e4e733aa-9e33-40ee-a710-23734b15e8b4",
+      "title": "Prism 材质重构结项范围：有序光学组合 L0–L3 必交付",
+      "description": "正式结项口径与双线验收依赖：OpenPBR 单块生产基线保留，有序光学 L0–L3 必交付，L4 不阻塞。",
+      "status": "active",
+      "filename": "prism-l0-l3-e4e733aa.md",
+      "relativePath": "documents/active/prism-l0-l3-e4e733aa.md",
+      "sourcePaths": [
+        "docs/prism_material_pipeline_refactor_zh.md",
+        "docs/prism_material_pipeline_refactor_verification_zh.md"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-471f46ad-ada4-4a67-b865-972a78058971"
+      ],
+      "createdAt": "2026-11-23T02:50:38.394Z",
+      "updatedAt": "2026-11-23T02:50:38.394Z",
+      "lastAccessedAt": "2026-12-29T02:01:52.955Z",
+      "revision": 1,
+      "contentHash": "551dea53505ca08b04c2cb7d5f31718c5ae571fe006e03a96627e67dfb04c848",
+      "sizeBytes": 2666,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "8d810b3e-181f-43d8-93b9-dbff03b64d14",
+      "title": "Prism 材质实例与参数覆盖体系",
+      "description": "Prism 材质实例与参数覆盖的分层模型、schema 约束、运行时更新契约和跨后端验收范围。",
+      "status": "active",
+      "filename": "prism-8d810b3e.md",
+      "relativePath": "documents/active/prism-8d810b3e.md",
+      "sourcePaths": [
+        "docs/prism_material_pipeline_refactor_zh.md"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-b94fd965-84cd-4adc-b632-540480828cc7"
+      ],
+      "createdAt": "2026-11-24T05:04:44.879Z",
+      "updatedAt": "2026-11-24T05:04:44.879Z",
+      "lastAccessedAt": "2026-12-01T10:54:50.546Z",
+      "revision": 1,
+      "contentHash": "f1e896c98cbfb6fab792c761ac1b87ae0c3070a8385209489d9e67fb0a76f8f9",
+      "sizeBytes": 2560,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "0cb23436-004f-44f8-aa78-3052bb2b301f",
+      "title": "Prism 渲染系统\"顶级次时代\"评审：设计水位与差距（2026-11-24）",
+      "description": "基于仓库文档与源码静态阅读的渲染设计评审：对齐 UE5 主干但未押注 2025–26 前沿；wgpu 封顶、GI 软件优先、神经渲染缺位、统一设计未统一实现；原生全帧尚未闭环。",
+      "status": "active",
+      "filename": "prism-2026-11-24-0cb23436.md",
+      "relativePath": "documents/active/prism-2026-11-24-0cb23436.md",
+      "sourcePaths": [
+        "docs/prism_rendering_architecture_zh.md",
+        "docs/prism_lighting_gi_design_v21_aaa_zh.md",
+        "docs/refactoring-dev/00-overview_refactor_zh.md",
+        "docs/prism_engine_completion_status_20261102_zh.md",
+        "docs/prism_render_vs_ue5_gap_zh.md",
+        "os-backends/prism_render_driver_wgpu/src/instance.rs",
+        "pkg/prism_render_architecture/src/lighting/recipe_backend.rs",
+        "pkg/prism_render_app/src/lighting.rs"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-fc6844a5-de7d-40eb-b144-ee9036327e95"
+      ],
+      "createdAt": "2026-11-24T05:05:27.209Z",
+      "updatedAt": "2026-11-24T05:05:27.209Z",
+      "lastAccessedAt": "2026-12-29T02:18:38.611Z",
+      "revision": 1,
+      "contentHash": "1a6b361cda0b719b0a334c22ceae90850836cd51bf2dd9511a75298232103133",
+      "sizeBytes": 5192,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "8e653e6b-1180-45e7-9f8f-6bc142f516fc",
+      "title": "Prism 物理次世代差距：多物态耦合、固定步预算与载具场景验收",
+      "description": "物理架构评审：现有 XPBD/ECS 和驻留 MPM 的证据边界、万刚体尾延迟、双向耦合与 GPU 同步契约、载具沙地场景验收。",
+      "status": "active",
+      "filename": "prism-8e653e6b.md",
+      "relativePath": "documents/active/prism-8e653e6b.md",
+      "sourcePaths": [
+        "docs/prism_physics_design_zh.md",
+        "pkg/prism_physics_ecs/src/lib.rs",
+        "pkg/prism_physics_core/benches/scale_10k.rs",
+        "pkg/prism_render_app/src/physics_surface/resident.rs",
+        "pkg/prism_render_app/Cargo.toml",
+        "pkg/prism_runtime/Cargo.toml"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-f3dbe361-2275-47eb-a716-dd2eedb9dbd3"
+      ],
+      "createdAt": "2026-11-24T08:10:17.499Z",
+      "updatedAt": "2026-11-24T08:10:17.499Z",
+      "lastAccessedAt": "2026-11-24T08:10:17.499Z",
+      "revision": 1,
+      "contentHash": "77207256ef83319b18e4249ba75e99a35063da44256f4f8a6b2fd82883952935",
+      "sizeBytes": 3931,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "bb1ffd9b-db62-4641-ab53-2308382005a8",
+      "title": "Prism 引擎交付：原生场景、可玩运行时与内容链路验收",
+      "description": "整机集成审计的可复用验收方案：区分 Null 启动器与硬件非空出图，按可玩运行时、编辑器到发布和实机矩阵分层推进。",
+      "status": "active",
+      "filename": "prism-bb1ffd9b.md",
+      "relativePath": "documents/active/prism-bb1ffd9b.md",
+      "sourcePaths": [
+        "pkg/prism_runtime/src/lib.rs",
+        "pkg/prism_runtime/src/main.rs",
+        "docs/prism_engine_completion_status_20261102_zh.md"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-d4a3434e-5142-49ab-8a62-f02a32355d77"
+      ],
+      "createdAt": "2026-11-24T08:29:15.317Z",
+      "updatedAt": "2026-11-24T08:29:15.317Z",
+      "lastAccessedAt": "2026-12-15T10:01:54.768Z",
+      "revision": 1,
+      "contentHash": "f8f350936c40ee577e58a3b8d6bb24ba89ff5ecaae0a97439f64da60c62753d3",
+      "sizeBytes": 4160,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "843f002f-a17c-4923-9aa7-4a44668f9f66",
+      "title": "Prism 有序光学运行时：静态终端与逐层采样的实现边界",
+      "description": "源码级实现交接：静态 RGB 终端、共享入射角与已有 GI 入口的边界，以及双涂层覆金属需要补的逐层求值。",
+      "status": "active",
+      "filename": "prism-843f002f.md",
+      "relativePath": "documents/active/prism-843f002f.md",
+      "sourcePaths": [
+        "pkg/prism_render_material/src/optical_codegen.rs",
+        "pkg/prism_render_app/tests/native_nonempty_lifecycle_acceptance.rs",
+        "pkg/prism_render_app/src/shaders/native_gi_material_evaluator.wesl"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-c639da07-a28b-48db-8162-a6ff9191c5ec"
+      ],
+      "createdAt": "2026-12-01T02:35:20.921Z",
+      "updatedAt": "2026-12-01T02:35:20.921Z",
+      "lastAccessedAt": "2026-12-01T02:35:20.921Z",
+      "revision": 1,
+      "contentHash": "ea013337cf1792f97478c931fe14da6800ea905182fe89b9691e19032ce7503b",
+      "sizeBytes": 2947,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "4c0a1534-c4ff-4082-a2d2-a8f380f75f51",
+      "title": "Prism 工作树月度大快照审计（2026-11-25）：Render Fabric、原生光照材质与半成品风险",
+      "description": "979 个未提交改动的分区构成、三条主线实现落点，以及实测编译失败与未接线、勿提交杂物清单。",
+      "status": "active",
+      "filename": "prism-2026-11-25-render-fabric-4c0a1534.md",
+      "relativePath": "documents/active/prism-2026-11-25-render-fabric-4c0a1534.md",
+      "sourcePaths": [
+        "pkg/prism_physics_core/src/joint/bounded_pd.rs",
+        "pkg/prism_physics_core/src/joint/damping.rs",
+        "pkg/prism_physics_core/src/joint/desc.rs",
+        "pkg/prism_render_scene/src/lighting/adapter.rs",
+        "pkg/prism_render_scene/src/plugin.rs",
+        "pkg/prism_render_scene/src/fabric_runtime.rs",
+        "pkg/prism_render_scene/src/shading/shadow/provider.rs",
+        "pkg/prism_render_material/src/optical_codegen.rs",
+        "pkg/prism_audio_ecs/src/input.rs",
+        "pkg/prism_asset_build_core/src/journal.rs",
+        "pkg/prism_asset_build_core/src/transaction.rs",
+        "pkg/prism_asset_build_core/src/executor/observation.rs",
+        "pkg/prism_world_persist/src/durable.rs",
+        "pkg/prism_editor_content/src/pipeline.rs",
+        "pkg/prism_physics_ecs/src/assembly/rigid.rs"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-11ea0262-d67f-422a-b153-7a403e342a0f"
+      ],
+      "createdAt": "2026-12-01T02:40:04.829Z",
+      "updatedAt": "2026-12-01T02:40:04.829Z",
+      "lastAccessedAt": "2026-12-29T02:18:38.611Z",
+      "revision": 1,
+      "contentHash": "0f8584c3ba2c48863e73fb37c7123508398a677829bc78d20c509a2c7fcc5864",
+      "sizeBytes": 10468,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "78d9fc8c-9a95-49ee-a667-72ee4f75c300",
+      "title": "Prism 编辑器：Agent 一等作者链路的设计缺口与提案",
+      "description": "基于源码阅读的评审：编辑器命令层缺少主体/基线/提案/审批/provenance，给出把 agent 变成一等作者（与人同管线）的七处改动、取舍与分期。",
+      "status": "active",
+      "filename": "prism-agent-78d9fc8c.md",
+      "relativePath": "documents/active/prism-agent-78d9fc8c.md",
+      "sourcePaths": [
+        "pkg/prism_editor_core/src/command.rs",
+        "pkg/prism_editor_core/src/document.rs",
+        "pkg/prism_editor_core/src/service.rs",
+        "pkg/prism_editor_core/src/prefab.rs",
+        "pkg/prism_editor_reflect/src/edit.rs",
+        "pkg/prism_editor_ui/src/prefab.rs",
+        "pkg/prism_editor_collab/src/transport.rs",
+        "docs/prism_editor_framework_design_zh.md",
+        "docs/prism_visual_scripting_design_zh.md"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-9578af81-9597-4b30-a8dc-e8a1533cfc54"
+      ],
+      "createdAt": "2026-12-01T10:59:57.833Z",
+      "updatedAt": "2026-12-01T10:59:57.833Z",
+      "lastAccessedAt": "2026-12-01T10:59:57.833Z",
+      "revision": 1,
+      "contentHash": "ed19222036651f33581554eb2dc313360851509d3db0b9225d12e7d697608a2d",
+      "sizeBytes": 10289,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "11cd0514-9dcf-4183-80cd-0f3554c14700",
+      "title": "Prism 次时代引擎设计缺口：三条生产线与 Agent 轴（2026-12-01 讨论）",
+      "description": "Prism 对标 UE 5.9 Preview / Unity 7 / Godot 4.7 / Houdini 21 的设计缺口讨论：五个品类与 2026 新轴、五个优先契约、P0–P2 建议排序；属未确认的设计讨论，非路线图。",
+      "status": "active",
+      "filename": "prism-agent-2026-12-01-11cd0514.md",
+      "relativePath": "documents/active/prism-agent-2026-12-01-11cd0514.md",
+      "sourcePaths": [
+        "docs/prism_engine_design_vs_ue_unity_godot_zh.md",
+        "docs/prism_engine_component_gap_zh.md",
+        "docs/prism_engine_completion_status_20261102_zh.md",
+        "docs/prism_render_vs_ue5_gap_zh.md",
+        "docs/prism_particle_design_vs_houdini_zh.md",
+        "docs/prism_animation_engine_design_zh.md",
+        "docs/prism_gameplay_design_zh.md",
+        "pkg/prism_runtime/Cargo.toml",
+        ".prism-compare-notes/A-core.md",
+        ".prism-compare-notes/B-render.md",
+        ".prism-compare-notes/C-content.md",
+        ".prism-compare-notes/D-reality.md"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-cc0feae7-ff8e-447c-accc-c729661e8048"
+      ],
+      "createdAt": "2026-12-01T11:00:48.431Z",
+      "updatedAt": "2026-12-01T11:00:48.431Z",
+      "lastAccessedAt": "2026-12-29T02:18:38.611Z",
+      "revision": 1,
+      "contentHash": "53907372301875d08795732fed575fafe23c6c18f9a3920be3f7ea4c26750945",
+      "sizeBytes": 11956,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "50f91837-019d-4999-8c94-0eec0c6cf479",
+      "title": "Prism 如何“超过”UE/Unity/Godot/Houdini：硬指标、生成性原语与工程量算术（2026-12-02 讨论）",
+      "description": "只谈引擎技术的超越策略：强项四分类与逐家 tradeoff 负债、8 项硬指标与“3 项第一即超过”、12 个生成性原语与 4 个 Pareto 前沿、150–300 人/5–7 年/$300M–$1B 的工程量算术及 84 个月路线；属未确认的设计讨论，非承诺路线图。",
+      "status": "active",
+      "filename": "prism-ue-unity-godot-houdini-2026-12-02-50f91837.md",
+      "relativePath": "documents/active/prism-ue-unity-godot-houdini-2026-12-02-50f91837.md",
+      "sourcePaths": [
+        "docs/prism_engine_component_gap_zh.md",
+        "docs/prism_render_vs_ue5_gap_zh.md",
+        "docs/prism_particle_design_vs_houdini_zh.md",
+        "docs/prism_aaa_advanced_features_zh.md",
+        "docs/prism_engine_completion_status_20261102_zh.md",
+        "pkg/prism_runtime/Cargo.toml"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-30628775-7e26-45be-8cf7-678cbe8f7f8d"
+      ],
+      "createdAt": "2026-12-02T02:05:16.747Z",
+      "updatedAt": "2026-12-02T02:05:16.747Z",
+      "lastAccessedAt": "2026-12-02T02:05:16.747Z",
+      "revision": 1,
+      "contentHash": "8d19b3f44d8837030bc22be2f78dba1285d2ff76638c4c899a63cccd79f3f006",
+      "sizeBytes": 12556,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "fe3f038a-f550-47c4-b59c-871a7d9e7c44",
+      "title": "Prism 光照与重构完成度审计（2026-12-29）：契约接近完成、生产帧级闭环为零",
+      "description": "2026-12-29 定向核对的 Prism 光照/重构完成度结论：基线 f1a4660e48 + 未提交工作树、实测测试红绿、各子系统证据与加权估计、三大阻塞项与修基线建议。",
+      "status": "active",
+      "filename": "prism-2026-12-29-fe3f038a.md",
+      "relativePath": "documents/active/prism-2026-12-29-fe3f038a.md",
+      "sourcePaths": [
+        "pkg/prism_render_shading/src/reference_pt_adapter.rs",
+        "pkg/prism_render_architecture/src/lighting/contract.rs",
+        "pkg/prism_render_architecture/src/lighting/recipe_backend.rs",
+        "pkg/prism_render_architecture/src/particle/env_brdf_split_sum.rs",
+        "pkg/prism_render_architecture/tests/fixtures/render_fabric_gate_matrix.tsv",
+        "pkg/prism_render_architecture/tests/scene_fabric_full_frame_acceptance.rs",
+        "pkg/prism_render_app/src/lighting_gpu.rs",
+        "pkg/prism_render_app/src/config.rs",
+        "pkg/prism_render_app/src/systems.rs",
+        "pkg/prism_render_app/src/tests.rs",
+        "docs/prism_refactor_completion_status_20261102_zh.md",
+        "docs/prism_native_lighting_m1_implementation_status_zh.md"
+      ],
+      "sessionIds": [
+        "mnemon-review-v1-7b30300c-2e63-4fa3-8ab3-be542660a27f"
+      ],
+      "createdAt": "2026-12-29T02:19:09.290Z",
+      "updatedAt": "2026-12-29T02:19:09.290Z",
+      "lastAccessedAt": "2026-12-29T02:19:09.290Z",
+      "revision": 1,
+      "contentHash": "6467ff85b5e0ddc80abc7cf364a406f965e8c2abdc8cf2d98dac0124bf5af36b",
+      "sizeBytes": 10586,
+      "memoryBodyIds": []
+    }
+  ]
 }

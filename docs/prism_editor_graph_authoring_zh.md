@@ -11,13 +11,13 @@
 - `GraphCommand`：Edit 批、Undo、Redo；提供 `encode/decode`。
 - `GraphNodeDraft/GraphPortDraft/GraphPoint` 和 `GraphAuthoringError`；原内核的 `EdgeId` 也已导出。
 
-UI 共享 roots 由 main 所有，本切片不修改。所需普通依赖为：
+2026-10-21 UI 共享 roots 已集成；普通依赖为：
 
 ```toml
 prism_editor_graph = { path = "../prism_editor_graph" }
 ```
 
-UI lib 接线如下，无新增 dev-dependency：
+UI lib 已接线如下，无新增 dev-dependency：
 
 ```rust
 mod graph;
@@ -52,7 +52,7 @@ v1 为 magic PGRF、little-endian u16 版本 1、操作 tag。Edit 包含 u32 �
 
 编码逐次 append 检查 command_bytes；解码先拒绝总长度、版本、tag、计数和局部长度，再拷贝相应记录；拒绝空批、无效 UTF-8、零/耗尽 ID、截断和尾随数据。解码只验证结构；依赖已有图的引用/类型/拓扑校验在 execute 完成。
 
-从空 editor 用相同 limits 重放成功命令流，包括 Undo/Redo，得到相同结构、位置、payload、分配高水位和历史状态。失败命令不进入成功日志；重放者若需要审计失败，可以记录并比较 Result。此切片不是图快照格式、磁盘 journal、协同编辑或崩溃持久化系统。
+从空 editor 用相同 limits 重放成功命令流，包括 Undo/Redo，得到相同结构、位置、payload、分配高水位和历史状态。失败命令不进入成功日志；重放者若需要审计失败，可以记录并比较 Result。完整图文档 codec 和异步原子文件存储已另行交付，见 `prism_editor_graph_storage_zh.md`；命令字节与完整文档格式保持各自用途。
 
 ## 实际交互、裁剪与成本
 
@@ -67,7 +67,7 @@ v1 为 magic PGRF、little-endian u16 版本 1、操作 tag。Edit 包含 u32 �
 
 ## 验证证据与剩余边界
 
-实际运行使用自有隔离 workspace，源码链接回真实指定文件，最小 UI harness 包含现有 action/support 和本切片 graph/graph_view；不是全 UI crate、app 或 native 窗口集成测试。单 job、dev/test debug=0、incremental=0、offline。命令：
+最初验证使用自有隔离 workspace，源码链接回真实指定文件，最小 UI harness 包含现有 action/support 和本切片 graph/graph_view。随后主仓库已实际集成依赖及导出，`cargo test --offline -p prism_editor_timeline -p prism_editor_ui --all-targets`（session 70535）中 graph_panel 8/8 通过。两种验证都不代表 app 或 native 窗口集成测试。原隔离验证单 job、dev/test debug=0、incremental=0、offline，命令：
 
 ```sh
 CARGO_TARGET_DIR=/private/tmp/prism-foundation-compat.qFtoL5/target-graph-ui CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --offline --manifest-path /private/tmp/prism-foundation-compat.qFtoL5/Cargo.toml -p prism_editor_graph -p prism_editor_ui --test graph_panel --test authoring --test graph_kernel --lib
@@ -75,4 +75,4 @@ CARGO_TARGET_DIR=/private/tmp/prism-foundation-compat.qFtoL5/target-graph-ui CAR
 
 结果：graph 原有 9 lib + 1 integration，新增 authoring 9，全部通过；graph_panel 8/8；harness 既有 action 4/4。authoring 含真实数值拓扑求值、ID/索引恢复、typed/cardinality/cycle 回滚、有界历史、规范字节、截断/损坏/资源拒绝和 300 次确定性命令重放。UI 含真实 Ui mount/update、BackendOp::SetLayout 的节点/端口/线段尺寸与位置断言、typed 交互、800 节点可见查询预算和离屏端点连线。限定 package 的隔离 clippy --lib --tests --no-deps -D warnings 通过；不等价于整个 workspace lint 通过。
 
-材质域 native 接入尚未实现：没有 WESL 编译/往返、预览球、native viewport 的命中/拖动/框选事件翻译或 app/domain 注册。当前语义 UiEvent 与 document-space controller API 可实际编辑模型；鼠标事件路由、拖动过程预览、贝塞尔线、对齐、折叠分组、子图、快照存储、域编译与实时预览是后续工作。没有以静态状态文字或 command plan 代替本切片中的 Create/Delete/Connect/Undo 执行。
+材质域 native 接入尚未实现：没有 WESL 编译/往返、预览球、native viewport 的命中/拖动/框选事件翻译或 app/domain 注册。当前语义 UiEvent 与 document-space controller API 可实际编辑模型；鼠标事件路由、拖动过程预览、贝塞尔线、对齐、折叠分组、子图、域编译与实时预览继续实施。完整文档及真实存储提交 `5f2003162` 的 graph 包 43 项测试通过，包含实际子进程中断/恢复。没有以静态状态文字或 command plan 代替本切片中的 Create/Delete/Connect/Undo 执行。

@@ -1,10 +1,10 @@
-# Prism 原生 Light / Shadow / GI / Reflection 总体设计 v8.0
+# Prism 原生 Light / Shadow / GI / Reflection 总体设计 v9.0
 
 > 日期：2026-10-20
 >
 > 定位：面向通用实时 3D 引擎的生产级照明系统设计、破坏性迁移方案与验收基线。
 >
-> 状态：目标架构，不是功能完成声明。代码、GPU capture、HDR readback、性能原始数据和自动化测试优先于本文。
+> 状态：架构与实现状态合并版，不是功能完成声明。本文区分“已验证”“已接线但未闭环”和“目标设计”；代码、GPU capture、HDR readback、性能原始数据和自动化测试优先于本文。
 >
 > 兼容策略：允许删除旧 Bevy Light 权威、旧双写路径和长期兼容层；迁移只保留短期、单向、可删除的导入适配器。
 
@@ -12,7 +12,7 @@
 
 Prism 缺少的不是一个名为 `LightPlugin` 的模块，而是一个完整的照明产品域：从作者输入、物理单位、稳定身份、GPU 场景、工作生成、阴影、GI、反射、时域重建，一直到 HDR 合成、诊断、性能预算和编辑器体验，必须形成唯一数据流和可验收闭环。
 
-v8 的核心决策如下：
+v9 的核心决策如下：
 
 1. `LightScene`、`EmitterScene`、`EnvironmentScene` 与 `RadianceScene` 分域拥有数据，但共享 identity、revision、budget、capability 和 explain 协议。
 2. 直接光采用 exact clustered/tiled 与 stochastic many-light 双路径，由 planner 根据 overlap、屏幕覆盖、阴影成本和设备能力选择，而不是仅按灯数切换。
@@ -24,6 +24,7 @@ v8 的核心决策如下：
 8. 性能目标必须绑定硬件、API、驱动、分辨率、内部比例、场景哈希、相机路径、profile、seed 和 P50/P95/P99；不再给无上下文的“AAA”“4096 灯”“4.3 ms”承诺。
 9. 所有不支持、拒绝、降级、延迟、页 miss、历史拒绝和预算超限都必须结构化可解释；有效灯不能因同帧某个不支持灯型而整体失效。
 10. 先完成可证明的垂直切片，再扩展算法广度；模块存在、shader 编译或 null backend 通过不等于产品能力完成。
+11. Rect/Disk/Capsule 已完成 direct-light 的第一条有限面积发光垂直切片：canonical 单位转换、stable area table、三表事务和 4-sample deterministic estimator 已接线；这不等同于阴影、GI、emissive mesh 或 many-light 完成。
 
 目标主链：
 
@@ -377,6 +378,24 @@ planner 输入包括：
 
 切换采用 hysteresis，避免 exact/stochastic 每帧抖动。切换必须清理或转换相关 history，并在 Explain 中记录原因。
 
+### 8.4 Extended emitter direct vertical slice
+
+当前实现的 Rect/Disk/Capsule 只属于 deterministic direct-light provider，边界必须明确：
+
+| 形状 | canonical 输入 | 当前 estimator | 当前状态 |
+|---|---|---|---|
+| Rect | width × height + Nits/Lumen | 4 点规则采样，按面积归一化 | 已接线，未接生产阴影 |
+| Disk | radius + Nits/Lumen | 4 个确定性盘内样本 | 已接线，未接生产阴影 |
+| Capsule | endpoint A/B + radius + Nits/Lumen | 4 个圆柱表面样本，按 capsule 表面积归一化 | 已接线，未接生产阴影 |
+
+实现约束：
+
+- GPU ABI 为固定 7 个 `vec4` 等价槽位；shape kind、visibility 和 radiance 不得通过隐式 magic value 解释。
+- 四个样本是固定、可复现的低成本 estimator，不是解析面积光积分，也不是随机 many-light 采样。
+- 目前 direct shader 尚未接入逐样本 shadow visibility，因此不能宣称真实面积软阴影。
+- 下一步必须补 CPU `sample/pdf/evaluate` oracle、exact/reference 对比、可见性 provider、误差预算和高 overlap planner 接线。
+- Area table 与 Directional/Punctual 共用一次 prepare/ack 事务；任意一表校验或提交证明失败，三表都不能确认。
+
 ## 9. Shadow 系统
 
 ### 9.1 作者意图与执行 provider 分离
@@ -420,8 +439,8 @@ light_generation
 | Directional | clipmapped virtual pages | cascaded map | 大世界 invalidation、远景稳定性 |
 | Spot | perspective virtual/map | conventional map | cone 边界、分辨率浪费 |
 | Point | octahedral/cube virtual pages | cubemap map | 六面成本、接缝、页爆炸 |
-| Rect/Disk | ray visibility 或多样本近似 | map + source-size filter | VSM 不自动等于真实面积软影 |
-| Capsule/Line | ray/analytic approximation | capsule/contact proxy | 近场形状误差 |
+| Rect/Disk | ray visibility 或多样本近似 | map + source-size filter | 当前 4-sample direct 仍无逐样本 shadow visibility |
+| Capsule/Line | ray/analytic approximation | capsule/contact proxy | 当前仅有 direct emitter estimator，近场形状误差未验收 |
 | Sky/Environment | occlusion provider | probe sky occlusion | 不能当作单一 shadow map |
 | Emissive | sampled visibility | contact/cache | source 数量与噪声 |
 
@@ -817,9 +836,11 @@ author schema/import
 
 ### M4：Area 与 Many-Light
 
-交付：Rect/Disk/Capsule、light tree/distribution、stochastic direct、reservoir identity。
+交付：Rect/Disk/Capsule direct vertical slice；随后接入 light tree/distribution、stochastic direct 和 reservoir identity。
 
-退出：面积/PDF/能量 oracle、exact/reference 对比、动态 source 变化和高 overlap 性能曲线通过。
+当前进展：Area canonical conversion、stable area table、三表 transactional upload、ABI/layout tests 和 4-sample direct shader 已完成接线。
+
+退出：面积/PDF/能量 oracle、逐样本 visibility、exact/reference 对比、动态 source 变化和高 overlap 性能曲线通过。
 
 ### M5：Emitter 与 RadianceQuery
 
@@ -886,25 +907,30 @@ v3.1 中的指标保留为候选 benchmark，不再是无条件产品承诺：
 
 ## 22. 当前仓库状态快照
 
-截至 2026-10-20，可确认的状态分为“已验证基础”“当前工作树候选”和“未闭环”三类。
+截至 2026-10-20，可确认的状态分为“已验证基础”“当前工作树已接线但未闭环”和“未实现/未证明”三类。
 
 ### 22.1 已验证基础
 
 - architecture 层已有 Light contract、recipe/plan、trace/cache/replay 和 reference 资产。
 - stable table 已具备 slot/generation、neutral retirement、submission/completion proof、device generation/queue domain 和恢复重建语义。
 - `prism_render_architecture` 的 incremental table 定向测试已取得 `13 passed; 0 failed`；这证明表生命周期单测通过，不证明整个照明产品完成。
+- Area direct slice 已具备 Rect/Disk/Capsule 的 canonical scene conversion、Nits/Lumen → scene-linear radiance、stable area handles、capacity validation 和 4-sample shader estimator。
+- `prism_render_app` 的 light-table 定向测试已覆盖三表事务；最新一次运行结果为 `13 passed; 0 failed`。
+- Area shader 的 WGSL 构造器错误已修复；随后执行 `PRISM_REQUIRE_GPU=1` 的真实 GPU 测试时，当前宿主未发现 adapter，因此本轮没有形成 HDR/readback 通过证据。
 
 ### 22.2 当前工作树候选，尚需完整集成证明
 
-- app 侧已存在 Directional/Point/Spot canonical payload、增量上传和真实 submission receipt 接线。
-- directional 与 punctual stable upload 已统一为双表事务：prepare 先完成双侧校验、容量预测和必要的 wait-idle，再改变任一表；ack 先验证两侧 plan、domain、epoch、revision 与 submission，再统一确认。
-- upload transaction 已绑定单调 token，迟到的旧 submission 不会确认后续 frame 的 pending plan；compaction 失败保持两张表和两套 canonical-slot map 不变。
+- app 侧已存在 Directional/Point/Spot/Rect/Disk/Capsule canonical payload、增量上传和真实 submission receipt 接线。
+- directional、punctual 与 area stable upload 已统一为三表事务：prepare 先完成三侧校验、容量预测和必要的 wait-idle，再改变任一表；ack 先验证三侧 plan、domain、epoch、revision 与 submission，再统一确认。
+- upload transaction 已绑定单调 token，迟到的旧 submission 不会确认后续 frame 的 pending plan；compaction 失败保持三张表和三套 canonical-slot map 不变。
+- Area table 已覆盖稳定 slot、update/remove/neutral、ABI size/alignment 和第三表失败时全事务不确认的定向测试。
+- CPU/空后端与 shader 接线测试已通过；真实 GPU、面积光 readback、阴影可见性和图像误差仍待具备 adapter 的硬件环境验收。
 - per-emitter rejection、有效灯保留和旧 Bevy lighting authority 删除正在并行迁移。
 - 事务边界已补充应用层定向测试；受当前工作树物理模块编译和宿主磁盘容量影响，完整 app 编译、真实 GPU、HDR 输出和精确 diff 审核仍不能作为已完成声明。
 
 ### 22.3 关键未闭环
 
-- Rect/Disk/Capsule 尚未统一进入 stable canonical direct/shadow/GI 路径。
+- Rect/Disk/Capsule 已进入 stable canonical direct 路径，但尚未进入生产 shadow/GI/many-light 路径；当前有限采样仍是 4-sample deterministic estimator。
 - Sky/Environment/IBL 尚未形成唯一 EnvironmentScene 与 miss-radiance 权威。
 - Emissive 缺稳定分布、PDF、visibility、source identity 和 ReSTIR 接线。
 - BVH 命中仍需完整 hit-time RadianceQuery；常量 triangle radiance 不能作为生产方案。

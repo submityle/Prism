@@ -12,7 +12,7 @@
 - 版本：v0.2（开发中，允许破坏性调整；状态以本文“实施状态”和代码/测试为准）
 - 变更记录：本轮补充锁外异步 streaming executor、请求取消竞态门禁、异步 range 短读拒绝、容器单请求 range 预算门禁、异步 streaming gate 终态清理、构建验证字节预算、RenderAsset 延迟准备保留、`AssetServer` 事件/快照到 RenderAsset 的窄桥接、PrepareContext 事务 API 的根级/prelude 导出、CPU fixed-page residency、事务化 GPU fixed-page pool，以及有限范围的异步完整读/解码/依赖装配和独立 I/O/CPU 池切片；初次异步装配现会原子 staging labeled 输出及其声明的普通依赖，避免 payload 跨 await 借用；本轮另交付了已 resident 根资产的窄异步 reload、epoch supersede、source revision 门禁、失败不污染旧 revision，以及已 resident labeled outputs 的有限异步 staging 和回归测试；fixed-page key 现在绑定 source revision，范围检查覆盖末端溢出，失败/取消元数据按预算上限回收；新增 GPU fixed-page replacement 的调用方 completion proof、retiring/reclaim 状态和 CPU residency bridge 的显式 deferred API；新增 RenderApp fixed-page streaming 的 CPU read → owned extract → GPU upload 生产接线、按 revision 的稳定 slot 替换与迟到旧 revision 拒绝、CPU 驱逐后的 deferred release、驱逐前保存 slot/revision 元数据和每帧诊断；新增受 part/byte/concurrency 预算约束的 range-backed assembly、并行 range 读取、短读校验和协作取消；新增已解码 feedback demand 到 fixed-page CPU residency 的有界接线、运行时容器到 world cell provider 的同步兼容桥、可选只读 mmap range source，以及继续将 loader/AssetServer 的同步现实、RangeSource 的稳定内容前提、raw 容器能力边界和完整 EDL 目标规格显式分离。
 - 本文定位：运行时资产身份、存储、加载、VFS、热重载、流送与消费契约的**目标规格**；已交付能力与目标设计分开记录，不以设计段落冒充实现。
-- 当前基线：核心身份/存储/依赖核、同步 `AssetServer`/VFS/loader、有限锁外异步装配、watch/reload、CPU fixed-page residency 和 v1/v2 容器消费已有实现。渲染侧有 GPU fixed-page pool、CPU residency bridge、completion-safe deferred reclaim，以及请求→范围读取→extract→上传的接线；固定 buffer 页另有 opt-in GPU feedback/page-table/consumer，Bake 已有 ECS 和 opt-in Image 消费者。容器提供独立 GPU resident 范围输出，world 另有同步 CellProvider 桥；这些仍未连成压缩容器到实际 VT/VG 页的生产链。完整 EDL、执行中可抢占取消、通用资产消费、编辑器预览和远程发行仍独立验收。
+- 当前基线：核心身份/存储/依赖核、同步 `AssetServer`/VFS/loader、有限锁外异步装配、watch/reload、CPU fixed-page residency 和 v1/v2 容器消费已有实现。渲染侧有 GPU fixed-page pool、CPU residency bridge、completion-safe deferred reclaim，以及请求→范围读取→extract→上传的接线；固定 buffer 页另有 opt-in GPU feedback/page-table/consumer，Bake 已有 ECS 和 opt-in Image 消费者。容器提供 reader-owned GPU resident 范围输出及 Manifest route snapshot，渲染侧 GPU gather→原设备/队列 RHI fixed STORAGE buffer 的六项真实 RenderApp GPU 测试已通过（见 §11.3），world 另有同步 CellProvider 桥；这些仍未连成压缩容器到实际 VT/VG 页的生产链。完整 EDL、执行中可抢占取消、通用资产消费、编辑器预览和远程发行仍独立验收。
 - 兼容策略：开发期不承诺旧 API/格式兼容；一旦进入发行，`StableGuid`、容器 ToC、Runtime Manifest 和资产 ABI 必须通过显式 schema 版本与迁移窗口演进。
 - 适用引擎： Prism（后 Bevy 时代，独立运行时）
 - 关键依赖： `prism_utils`（稳定哈希/句柄位打包/小容器）、`prism_tasks`（异步作业图/优先级/背压）、`prism_reflect`（导入设置/元数据序列化）、`prism_diagnostic`（计数器/trace）、可选 `prism_gdeflate_gpu`（GPU 解压）
@@ -22,13 +22,60 @@
 
 ### 实施状态（2026-10-21）
 
+最新构建观察增量：Build Core 已有共享执行路径的 `execute_observed` 与
+`BuildObservationOptions`，覆盖并行、资源、增量与确定性双跑；coordinator 顺序事件在
+GraphReady 后为每节点给出唯一 accepted/failed/abandoned/not_run 终态，报告实际
+cache、processor_calls、phase、key、descriptor 和双跑证据，accepted 不等于发布。
+sink error/unwind panic 停用 sink，不替换主错误或改变发布；UnknownCommit 单列
+commit_uncertain，不能解释为失败回滚。core/CLI/container 与 editor 已分批验证通过；
+首次联合命令的 sandbox 权限阻断见下文，不能合并表述为同一联合全量通过。
+
+CLI JSONL **v1** 已增加真实逐节点事件，以及先同步日志后 stdout 的
+`--event-log PATH`；stdout 失败后健康日志继续接收，已提交构建不重跑。
+`replay-events --log PATH [--after-sequence N]` 只读取同一已打开文件的冻结长度前缀，
+保留原序号并校验跳过的记录；拒绝超限、非普通文件、最终符号链接和完整损坏记录，
+只忽略有界末尾半条，提前截断报错。单条含换行 1 MiB、整次 64 MiB；
+日志与 CURRENT 非原子事务，日志/输出失败可发生于提交之后，不能据退出码断言回滚。
+这些检查不提供抗恶意路径竞争的 fd-safe 沙箱。
+
+`prism_editor_content/src/pipeline.rs` 已有类型化 DAG 事件、命令结果和
+`PipelineProgress`，保留失败/取消后的已校验前缀；CLI 终态与实际进程退出须匹配，
+checked poll/`ensure_current` 校验 catalog snapshot，只约束 editor 接受而不撤销 store 写入。
+editor Git 专项 **12/12 通过**；之后将 `cancellation_reaps` fixture 从 1 秒硬轮询调整为
+10 秒 startup deadline，editor 全套 **105 项通过、0 失败**（测试组 23+8+28+12+7+3+4+14+6），
+doc tests 0，完整 editor 命令 exit 0，包含 uncertainty 协议与真实 CLI 流程。完整编辑器 UI、
+预览与历史仍未交付。
+
+证据不能跨批次替代：下述 SDK **719 项**为历史全量；最新
+`/private/tmp/prism-asset-cli-events-20261021.log` 仅证明 **CLI 121 项通过、0 失败**
+（含 node_events 9 项），不是最新 core/editor 验收。
+事务专项权威日志 `/private/tmp/prism-asset-durability-20261021.log` 已记录
+**13 项通过、0 失败**；未决事务越过与 Abort 目录 resync 两项修复已落盘并定向通过。
+其中 preopened writer 覆盖 6 场景，验证新事务追加前稳定前序不确定事务并保留历史与包；
+Abort parent resync 覆盖 3 场景，验证子路径已删除后重试仍同步父目录再记录 Abort。
+这些场景包含在 13 项测试内，不重复计数，也不代表完整故障矩阵或全量通过。
+首次 core/CLI/container/editor 联合命令以 **exit 101** 结束，权威日志
+`/private/tmp/prism-asset-full-regression-20261021.log` 表明阻断仅为 editor Git 子进程
+被 sandbox 拒绝；其中其余已执行 suites 通过，但该联合命令不算全量通过。观察回归的
+corruption fixture 边界断言随后已修正：CURRENT 绑定 payload 损坏按 fail-closed 拒绝，
+非 current DDC 损坏条目另测修复。journal 查询短读及 phase 诊断修复也已进入后续验证。
+之后 editor Git 专项 **12/12** 通过，并且设置
+`PRISM_ASSET_BUILD_CLI=/private/tmp/prism-asset-sdk-verify.JcuQJ2/debug/prism_asset_build_cli`
+执行 `cargo test -p prism_editor_content` **exit 0**，包含新 uncertainty 协议测试与真实
+CLI 流程；随后 `cancellation_reaps` fixture 改用 10 秒 startup deadline 后，editor 全套
+105 项通过、doc tests 0、完整命令 exit 0。core/CLI/container 与 editor 是分批通过，不拼成同一联合全量通过。
+状态查询仅观察可读 journal，不是持久化恢复；UnknownCommit 后仍须按 TransactionId
+reconcile 或明确恢复流程，即使可读 Commit marker 也不能跳过必要同步。
+本地子进程锁竞争/杀进程释放锁已有 `core/tests/cross_process.rs`，
+不是跨主机、Windows 原生耐久性或规模性能证明；完整目标边界不变。
+
 2026-10-21 构建进程内 SDK 增量：Build Core 的 `processor.rs` 已交付
 `Processor::descriptor/analyze/execute`、显式 `InputCatalog`、分析期命名
 动态依赖、冻结的输入/资源/输出契约和私有有界 `ArtifactWriter`。未声明
 访问、忽略读写错误、输出报告不符和分析/执行 panic 均拒绝发布；不可缓存
 计划跳过 DDC，warm cache 不能绕过冻结契约、取消或输出限额。命名别名
 保持独立 cursor；有序重复输入槽位进入 ArtifactKey，发布 descriptor 的
-直接依赖按首次出现顺序去重。本轮完整默认 core/CLI/container 回归
+直接依赖按首次出现顺序去重。SDK 批次历史完整默认 core/CLI/container 回归
 `/private/tmp/prism-asset-sdk-integration-20261021.log` 已核验退出码 0，
 49 个 suite、719 项通过、0 失败、0 忽略；包含 SDK 19 项、PNG SDK 15 项、
 streaming 9 项和 reader 逃逸 compile-fail doctest 1 项，子集不再次相加。
@@ -175,15 +222,27 @@ commit 前拒绝。显式依赖 handle 保留闭包，pending/failed 依赖沿�
 通过 258 项单元、63 项集成和 1 项文档测试，共 322 项，0 失败、0 忽略。
 这项修复不改变下述同步解码 ABI 或完整 EDL 的未完成边界。
 
-容器现提供独立的 GPU 常驻范围输出：`GpuBlockDecodeBackend::bind_validated_chunk`
-以完整 stored-container hash 将已完成普通挂载校验的 reader 绑定到不可变
-`Arc<[u8]>`，复用 BlockIndex 验证记录并核对内外层 payload hash。
+容器现提供独立的 GPU 常驻范围输出：
+`GpuBlockDecodeBackend::bind_validated_reader_chunk(reader, chunk_id)` 只从已验证
+reader 自取其持有的不可变 memory `Arc<[u8]>` 或可选 mmap backing，并共享同一
+`ContainerReadBudget`；不接受调用方另传 bytes、chunk metadata 或第二套 budget。
+普通 range/remote reader 明确返回 `ResidentBackingUnsupported`，不会为 resident
+绑定偷偷全读/复制容器。绑定时解析并校验 BlockIndex，核对内外层 payload hash；
+完整性依据是普通挂载的 CPU hash 校验与同一不可变 backing，而不是 GPU hash。
+`ManifestReader::bind_gpu_resident_asset` 经 logical GUID、命名 mount、winning overlay、
+priority、container-local GUID 及容器长度/hash/generation 校验，授权 v2 BlockDeflate
+entry 的不可变 route snapshot。remount 不撤销旧 capability；选择新 revision 必须重新
+bind。mmap 文件在 capability 整个生命周期（包括 reader drop 后）都必须保持不可变。
+asset-relative range 会校验 entry 边界，但返回 buffer 含完整 decoded block，选中范围
+不是同一 chunk 内不同 entry 间的访问控制边界。
 `GpuResidentBlockPayload::read_range_resident` 在提交前统一校验命中 block、主机与
 设备预算，通过 GPU 批量解码返回 owned buffer、精确切片范围与输出偏移；仅回读
 状态，不回读解码 payload，也不执行 CPU fallback。Raw block 使用 stored-DEFLATE
-帧进入同一批次。挂载时仍由 CPU 校验 hash，绑定对象保留完整压缩容器字节，状态
-等待是同步的，设备预算是每请求 admission；尚未接入 runtime page/texture 流送。
-沙盒外 `PRISM_REQUIRE_GPU=1 cargo test -j 1 -p prism_asset_container --all-targets
+帧进入同一批次。绑定对象保留 reader-owned 压缩 backing，状态等待是同步的；设备
+预算是每批 admission，不是累计 live VRAM 配额。GPU gather→原设备/队列上的 RHI
+fixed buffer pool 已有代码，六项真实 RenderApp GPU 测试已通过；其固定 STORAGE buffer
+与 compute consumer 验收不等于实际 VT/VG 或 texture 流送完成，细节与证据见 §11.3。
+2026-10-20 历史记录：沙盒外 `PRISM_REQUIRE_GPU=1 cargo test -j 1 -p prism_asset_container --all-targets
 --all-features --quiet -- --test-threads=1` 通过 87 项单元、13 项 `block_format`、
 10 项 `read_budget` 和 7 项 `resident_blocks` 集成测试，共 117 项，0 失败、0 忽略。
 新增回归覆盖混合 codec 的跨块范围、精确 GPU 内容、独立生命周期、完整性绑定、
@@ -208,8 +267,9 @@ commit 前拒绝。显式依赖 handle 保留闭包，pending/failed 依赖沿�
 活跃字节缓冲。新增的 `BlockDeflate` 已提供 v2 Chunk 内独立 block 表、逐 block
 Raw/raw-DEFLATE、block hash、完整 payload hash、按逻辑范围只读取命中 block，以及
 range-backed reader 的严格 budget/布局校验；后续已接入可选 GPU block 解码桥，
-底层与容器 GPU 常驻范围输出及批量 dispatch 已交付；runtime 页流送和远程交付
-闭环仍未完成，最新容器验收为上文的 117 项强制 GPU 回归。
+底层与容器 GPU 常驻范围输出及批量 dispatch 已交付；原设备/队列 RHI fixed buffer
+窄桥及六项真实 GPU 验收见 §11.3，实际 VT/VG 页流送和远程交付
+闭环仍未完成；上文 117 项是 2026-10-20 历史容器强制 GPU 回归，不能替代当前 RenderApp 验收。
 
 容器现遵循 `RangeSource::maximum_read_bytes` 的非零物理读取上限：挂载 header、
 元数据、完整 hash、Raw/Deflate/BlockDeflate 及运行时范围读取统一拆成连续小请求，
@@ -261,10 +321,10 @@ closure。根源每次重新读取，依赖共享读取在无活跃 reload 时�
 本轮还落地了运行时 API 收口：`#[derive(Asset)]` 与 `#[derive(VisitAssetDependencies)]` 支持嵌套字段/集合遍历并拒绝无法推导的泛型；`LoadPriority` 已作用于排队的 I/O/CPU 工作，SoftHandle 批次在 admission 前执行请求数、唯一根资产数、类型和容量检查；`AssetFallbacks` 保持真实加载状态不变，`RetainCache` 对驻留值执行显式字节/条目预扣、KeepAlive/LRU/Pinned 策略和确定性淘汰。AssetServer 的同帧 fixpoint 回收不会重复推进 KeepAlive 计龄。相关能力已提交；当前完整 workspace Cargo 验证仍受并发物理模块的编译错误阻断，不能把该阻断误写成资产模块已全绿。这些能力也不改变完整 EDL、runtime GPU 页流送或远程交付尚未完成的边界。
 
 - **已完成**：`prism_asset` M0/M1 核（稳定身份、句柄、代际存储、依赖图、加载状态、错误注册、loader 选择与同步 `AssetServer`/VFS）；`prism_asset_container` 的 v1 原始 payload 容器与 v2 独立 Chunk Table 容器读写、严格目录/Chunk Table/哈希/对齐/填充校验、Raw 与确定性 raw-DEFLATE、按 payload 范围读取与优先级 overlay；ChunkPlanner/Writer 的起始对齐约束、Runtime Manifest 的 manifest/chunk priority 传递、同名容器 remount 替换旧 mount，以及基于 `RangeSource` 的文件按范围读取（含 positional I/O、并发读取、短读/截断/篡改门禁）均已有测试覆盖。
-- **部分完成**：M2 已有同步装配之上的 bounded scheduler facade，以及 `AsyncStreamIoExecutor`；后者使用现有 `prism_tasks::TaskPool`，在 controller 锁外真实调用 `AssetSources::read_range`，覆盖提交、预算拒绝、失败释放、读前取消和读中协作取消。当前还交付了有限的 M2.1 锁外完整读/解码/依赖等待/提交切片：不同路径可并行进入 source read，I/O 与 CPU 使用独立池，父资产只在依赖成功后发布，失败和环会终态失败；`max_in_flight` 现在限制并发 assembly 执行槽位，父资产等待依赖时释放槽位，依赖按逐项推进进入有界优先级队列后再恢复父装配，根请求仍在容量满时快速失败，队列溢出会显式终态失败而不是无界累积。初次异步 load 现在会为主资产的 labeled 输出建立稳定身份、校验类型、解析其声明的普通依赖，并把主资产、label graph 和 retained closure 一次性提交；重复标签、类型不一致、依赖失败和环不会发布部分 revision。异步 reload 目前可递归读取并暂存新普通依赖、label 对应源和 sibling 新 label 的依赖，所有候选在一次 revision-local commit 中发布；重复 label、类型变化、依赖失败、cycle、source overlay 变化、旧 epoch supersede 和超出候选上限都会保留旧值、旧图和旧 retained closure。`RangeAssemblyPlan`/`assemble_ranges`/`assemble_ranges_async` 已补齐显式 range 的 bounded 并行读取、严格短读与预算门禁、按声明顺序拼接及协作取消；其 loader-declared read plan 已接入同步加载、初次异步加载和异步 reload，解码 ABI 仍接收连续字节，因此完整 EDL 的增量依赖就绪、真正可抢占 worker 和 GPU 上传闭环仍未完成。直接请求 `path#label` 已复用源资产的异步装配并返回精确 labeled handle，未知 label 会终态失败且不污染已成功的源 revision。
-- **部分完成**：Asset Build 已有确定性串行 `BuildGraph`/`Processor`、ArtifactKey、BLAKE3 CAS、持久化本地 DDC 描述符索引、本地 manifest revision、带 `TransactionId` 的 append-only publication journal、启动恢复和显式 reconcile；`BuildExecutor` 已把图执行、DDC/CAS 校验和、缓存损坏重建及事务发布接成单机核心闭环，并提供受限的 ready-wave 并行 DDC/CAS 处理，按稳定 JobId 顺序应用缓存、Manifest staging 和发布结果；RuntimePackage 现在以来源 Build Manifest hash 绑定到同一 Revision，且 publication 会拒绝缺失 `AssetId -> StableGuid` runtime route 的包；RevisionStore 还提供了基于已提交 Manifest roots、带 grace period 且遇到 pending transaction 自动延期的本地 CAS 可达性 sweep；本地 DDC 另提供显式 `DdcCapacity`/`evict_to_capacity` 容量回收，但不是完整分层策略；PNG→canonical RGBA8 artifact→BuildExecutor→CAS/Manifest 的真实纹理切片、可复用的 Recipe/Importer 主链和调用同一核心的 `prism_asset_build_cli`（`plan/import/build/inspect`）已落地，CLI 另有受限 `package`/`validate` 发行命令，并可通过 `package --signing-key-file` 生成、`validate --verification-key-file` 验证 Ed25519 `release.sig`，但只支持单 PNG 垂直切片，不能视为通用 Cook；仍缺远程 CAS、runtime texture loader 的完整发行接线、真实跨进程验收、Windows 原生验证和完整磁盘故障恢复；底层 BuildExecutor 并行路径已有串并行等价、限流、缓存命中和失败不发布测试，但尚无大规模性能证据。
-- **部分完成**：M5 容器已有 v1 raw/per-payload Deflate reader/writer，以及 v2 独立 Chunk Table reader/writer；v2 的每个 Chunk 独立使用 Raw、raw-DEFLATE 或 `BlockDeflate`。后者采用独立 `PRBLKDF2` header/index、逐 block Raw/raw-DEFLATE、block hash 与完整 payload hash，支持 range-backed reader 按逻辑范围只取命中 block；目录记录 `chunk_id`/`raw_offset`/原始长度和 hash，Chunk Table 记录物理 offset、stored/raw 长度、codec 和 Chunk hash，读写均执行严格 ToC/Chunk Table/范围/哈希/对齐/零填充校验。Raw Chunk 支持物理范围合并读取，整 Chunk Deflate 仍完整解码后切片。Runtime Manifest v3、overlay、`ManifestAssetReader`、ChunkPlanner 驱动的物理布局和同名换包拒绝已有测试/接线。容器版本闭集为 `{1, 2}`；BlockDeflate 容器已有可注入且带报告的 GPU 解码桥，容器级 GPU 常驻/批处理范围输出已交付，runtime 页流送接线仍未完成，且加密、签名信任根、跨包/远程 Provenance 证明、远程 CDN/DirectStorage 调度和完整发行协议仍未实现。当前 runtime 新增受 `RangeBatchPolicy` 限制的确定性批量 range 调度：同一容器内的重叠/近邻请求会合并为有界物理读，单请求不得超过物理读上限，`ManifestReader` 会在 manifest 身份校验后按容器分组并保持调用方结果顺序；无序、重复、重叠、v2 `raw_offset`、溢出、源边界和源失败均有回归测试。它仍不等价于完整 EDL；loader-declared range-backed assembly 已接入正常加载路径，但 GPU feedback/page-table 和通用 Cook/发行闭环仍未接入。运行时安装现另有 `RuntimeInstallPolicy`：在 staged overlay 发布前约束 route 的 capability 位、初始驻留等级、streaming 等级和已实现 codec，策略失败保持旧 overlay 不变；这仍不是签名信任根或远程发行服务。
-- **部分完成**：M3 已有文件 watcher/去抖事件模型、`Arc<AssetServer>::watch` 托管后台消费入口、可由调用方驱动的 `AssetServer::apply_change_batch` 接线、依赖闭包重装配计划、失败依赖门禁及 labeled 子资产候选图校验；source reload 现在会传播到 labeled 输出的消费者，且有 promotion journal 与 tombstone cycle collector 回归，避免 source→label→source 形成永久强引用环。成功 reload 移除旧 label、旧 label 外部 handle 的失败/身份语义、provisional label 的临时 `interned`/catalog 回滚，以及候选失败后 foreign label promotion 的回滚均已有回归；完整 labeled 生命周期和更大规模 staging 交错验证仍未闭环。锁外异步 reload 现在可递归加载新普通依赖、label 对应源和 sibling 新 label 的依赖闭包，并在一次 revision-local commit 中发布；保留旧值/旧图/旧 retained closure，重复 label、类型变化、cycle、source overlay 变化、旧 epoch supersede、读取/解码失败和候选上限超出均拒绝发布，移除 label 转为失败。loader-declared range-backed assembly 已覆盖同步、初次异步加载和异步 reload；完整 EDL、可抢占取消或 GPU 上传闭环仍未完成。M4 的**流送预算决策层**已提供 CPU/GPU/staging 预算、优先级滞回、取消/失败/驱逐状态机和确定性驱逐候选排序；新增 `PageResidency` 以固定页大小真实调用 `AssetSources::read_range`，`PageKey` 绑定 source revision，页范围在请求阶段同时校验偏移和末端溢出，终态失败/取消元数据按显式上限保留并确定性回收，提供 CPU 页预算、in-flight 背压、失败/取消释放和确定性 eviction。同步 `StreamIoExecutor` 与新增 `AsyncStreamIoExecutor` 仍会真实调用 `AssetSources::read_range`，后者在 controller 锁外执行并验证取消/失败预算释放，且在成功、取消、失败等终态清理请求 gate，避免完成请求在 gate 表中无界累积；这些仍不是解码或 GPU 上传闭环。加密容器、DirectStorage 形态队列和容器级 GPU 常驻交付仍未实现；`prism_gdeflate_gpu` 现在提供真实 adapter/device probe、显式失败原因、完整 raw-DEFLATE tile GPU 解码（stored/fixed/dynamic/mixed）以及显式 CPU fallback；`prism_asset_build_core::BakeService` 的独立进程内切片现已完成（有界 in-flight、确定性 key、协作取消、kernel error/panic 隔离、owned result descriptor 和无外部发布副作用），调度已复用有界 `prism_tasks::TaskPool`（最多 64 个 worker），并与 BuildExecutor 的 DirtySet 增量入口保持边界分离；这些能力已有 ECS 结果消费和 opt-in Image 消费切片，但通用材质/场景消费者、完整渲染/编辑器接线、发行闭包/patch/DLC、远程/跨包 Provenance 与签名信任根仍未完成。
+- **部分完成**：M2 已有同步装配之上的 bounded scheduler facade，以及 `AsyncStreamIoExecutor`；后者使用现有 `prism_tasks::TaskPool`，在 controller 锁外真实调用 `AssetSources::read_range`，覆盖提交、预算拒绝、失败释放、读前取消和读中协作取消。当前还交付了有限的 M2.1 锁外完整读/解码/依赖等待/提交切片：不同路径可并行进入 source read，I/O 与 CPU 使用独立池，父资产只在依赖成功后发布，失败和环会终态失败；`max_in_flight` 现在限制并发 assembly 执行槽位，父资产等待依赖时释放槽位，普通首次 load 的依赖已按 bounded ready-wave 进入有界优先级队列，容量允许时先启动 sibling，随完成补位并在依赖就绪后恢复父装配，根请求仍在容量满时快速失败，队列溢出会显式终态失败而不是无界累积。初次异步 load 现在会为主资产的 labeled 输出建立稳定身份、校验类型、解析其声明的普通依赖，并把主资产、label graph 和 retained closure 一次性提交；重复标签、类型不一致、依赖失败和环不会发布部分 revision。异步 reload 同样已有 bounded ready-wave，可按 scheduler limit 并行读取/解码并暂存新普通依赖、label 对应源和 sibling 新 label 的依赖，所有候选在一次 revision-local commit 中发布；重复 label、类型变化、依赖失败、cycle、source overlay 变化、旧 epoch supersede 和超出候选上限都会保留旧值、旧图和旧 retained closure。普通异步 load 现按共享 flight 的活跃消费者计数传播取消：取消/丢弃一个 joiner 只移除该等待者；最后一个消费者离开后，未开始的 flight 在执行入口短路，运行中的 range 读取在阻塞操作返回后丢弃结果，并在读取、解码、依赖等待、重新获取执行槽和 commit 边界协作检查。同步 loader 的 read/decode 仍不可抢占，取消只在其前后边界生效。`RangeAssemblyPlan`/`assemble_ranges`/`assemble_ranges_async` 已补齐显式 range 的 bounded 并行读取、严格短读与预算门禁、按声明顺序拼接及协作取消；其 loader-declared read plan 已接入同步加载、初次异步加载和异步 reload，解码 ABI 仍接收连续字节，但 bounded ready-wave 不等于完整 EDL，真正可抢占 worker 和生产级 GPU feed 仍未完成。直接请求 `path#label` 已复用源资产的异步装配并返回精确 labeled handle，未知 label 会终态失败且不污染已成功的源 revision。
+- **部分完成**：Asset Build 已有确定性串行 `BuildGraph`/`Processor`、ArtifactKey、BLAKE3 CAS、持久化本地 DDC 描述符索引、本地 manifest revision、带 `TransactionId` 的 append-only publication journal、启动恢复和显式 reconcile；`BuildExecutor` 已把图执行、DDC/CAS 校验和、缓存损坏重建及事务发布接成单机核心闭环，并提供受限的 ready-wave 并行 DDC/CAS 处理，按稳定 JobId 顺序应用缓存、Manifest staging 和发布结果；RuntimePackage 以来源 Build Manifest hash 绑定到同一 Revision，publication 拒绝缺失 `AssetId -> StableGuid` runtime route 的包；RevisionStore 提供基于已提交 Manifest roots、带 grace period 且遇到 pending transaction 自动延期的本地 CAS 可达性 sweep；本地 DDC 另有显式 `DdcCapacity`/`evict_to_capacity` 容量回收，但不是完整分层策略。PNG→canonical RGBA8 artifact→BuildExecutor→CAS/Manifest、Recipe/Importer/SDK 和 CLI 本地 source/工作区构建、package/validate、签名验签已接线，仍不能视为通用 Cook。真实本机子进程发布竞争、DDC stale writer 合并及杀进程锁释放已有测试，不应再列为全无；远程 CAS、runtime texture loader 的完整发行接线、Windows 原生验证和完整磁盘故障矩阵仍缺。逐节点 observer/CLI replay/editor 协议及最新待验范围见本节开头；已有串并行等价、限流和缓存测试不提供大规模性能证据。
+- **部分完成**：M5 容器已有 v1 raw/per-payload Deflate reader/writer，以及 v2 独立 Chunk Table reader/writer；v2 的每个 Chunk 独立使用 Raw、raw-DEFLATE 或 `BlockDeflate`。后者采用独立 `PRBLKDF2` header/index、逐 block Raw/raw-DEFLATE、block hash 与完整 payload hash，支持 range-backed reader 按逻辑范围只取命中 block；目录记录 `chunk_id`/`raw_offset`/原始长度和 hash，Chunk Table 记录物理 offset、stored/raw 长度、codec 和 Chunk hash，读写均执行严格 ToC/Chunk Table/范围/哈希/对齐/零填充校验。Raw Chunk 支持物理范围合并读取，整 Chunk Deflate 仍完整解码后切片。Runtime Manifest v3、overlay、`ManifestAssetReader`、ChunkPlanner 驱动的物理布局和同名换包拒绝已有测试/接线。容器版本闭集为 `{1, 2}`；BlockDeflate 容器已有可注入且带报告的 GPU 解码桥，容器级 GPU 常驻/批处理范围输出已交付，GPU gather→原设备/队列 RHI fixed buffer pool 窄桥已有六项真实 RenderApp GPU 通过证据（§11.3），实际 VT/VG 页生产链仍未完成，且加密、签名信任根、跨包/远程 Provenance 证明、远程 CDN/DirectStorage 调度和完整发行协议仍未实现。当前 runtime 新增受 `RangeBatchPolicy` 限制的确定性批量 range 调度：同一容器内的重叠/近邻请求会合并为有界物理读，单请求不得超过物理读上限，`ManifestReader` 会在 manifest 身份校验后按容器分组并保持调用方结果顺序；无序、重复、重叠、v2 `raw_offset`、溢出、源边界和源失败均有回归测试。它仍不等价于完整 EDL；loader-declared range-backed assembly 已接入正常加载路径，固定 buffer 页已有独立 GPU feedback/page-table，但压缩容器到实际 VT/VG 页的闭环及通用 Cook/发行仍未接通。运行时安装现另有 `RuntimeInstallPolicy`：在 staged overlay 发布前约束 route 的 capability 位、初始驻留等级、streaming 等级和已实现 codec，策略失败保持旧 overlay 不变；这仍不是签名信任根或远程发行服务。
+- **部分完成**：M3 已有文件 watcher/去抖事件模型、`Arc<AssetServer>::watch` 托管后台消费入口、可由调用方驱动的 `AssetServer::apply_change_batch` 接线、依赖闭包重装配计划、失败依赖门禁及 labeled 子资产候选图校验；source reload 现在会传播到 labeled 输出的消费者，且有 promotion journal 与 tombstone cycle collector 回归，避免 source→label→source 形成永久强引用环。成功 reload 移除旧 label、旧 label 外部 handle 的失败/身份语义、provisional label 的临时 `interned`/catalog 回滚，以及候选失败后 foreign label promotion 的回滚均已有回归；完整 labeled 生命周期和更大规模 staging 交错验证仍未闭环。锁外异步 reload 现在可递归加载新普通依赖、label 对应源和 sibling 新 label 的依赖闭包，并在一次 revision-local commit 中发布；保留旧值/旧图/旧 retained closure，重复 label、类型变化、cycle、source overlay 变化、旧 epoch supersede、读取/解码失败和候选上限超出均拒绝发布，移除 label 转为失败。loader-declared range-backed assembly 已覆盖同步、初次异步加载和异步 reload；完整 EDL、可抢占取消或 GPU 上传闭环仍未完成。M4 的**流送预算决策层**已提供 CPU/GPU/staging 预算、优先级滞回、取消/失败/驱逐状态机和确定性驱逐候选排序；新增 `PageResidency` 以固定页大小真实调用 `AssetSources::read_range`，`PageKey` 绑定 source revision，页范围在请求阶段同时校验偏移和末端溢出，终态失败/取消元数据按显式上限保留并确定性回收，提供 CPU 页预算、in-flight 背压、失败/取消释放和确定性 eviction。同步 `StreamIoExecutor` 与新增 `AsyncStreamIoExecutor` 仍会真实调用 `AssetSources::read_range`，后者在 controller 锁外执行并验证取消/失败预算释放，且在成功、取消、失败等终态清理请求 gate，避免完成请求在 gate 表中无界累积；这些仍不是解码或 GPU 上传闭环。加密容器、DirectStorage 形态队列仍未实现；容器级 GPU resident/批处理范围输出已有独立实现，尚未接到实际 VT/VG 页消费。`prism_gdeflate_gpu` 提供真实 adapter/device probe、显式失败原因、完整 raw-DEFLATE tile GPU 解码（stored/fixed/dynamic/mixed）以及显式 CPU fallback；`prism_asset_build_core::BakeService` 的独立进程内切片现已完成（有界 in-flight、确定性 key、协作取消、kernel error/panic 隔离、owned result descriptor 和无外部发布副作用），调度已复用有界 `prism_tasks::TaskPool`（最多 64 个 worker），并与 BuildExecutor 的 DirtySet 增量入口保持边界分离；这些能力已有 ECS 结果消费和 opt-in Image 消费切片，但通用材质/场景消费者、完整渲染/编辑器接线、发行闭包/patch/DLC、远程/跨包 Provenance 与签名信任根仍未完成。
 - **部分完成**：渲染侧通用 `RenderAsset` 阶段已经真实执行 `Assets<T> -> AssetEvent -> ExtractedAssets -> prepare -> RenderAssets<T>`，并覆盖 Mesh/Image 的 GPU buffer/texture 上传；本轮修复了 `RetryNextUpdate` 丢失 pending source 的问题：最新副本会保留到下一次 prepare，removal 优先于 retry，重复 extraction 按 id 合并，且无需新的 source event 即可重试成功。现在还交付了窄桥接：`AssetServer` 在同一把锁内原子 drain typed arena 事件并复制 Added/Modified source，Render extract 复用原始代际 `AssetId`，Removed/Unused/Failed/LoadedWithDependencies 不复制 source；无 server resource 时仍走 `Assets<T>` 兼容路径，并有真实 null-RHI prepare/release 回归。新增 `PrepareContext` 提供可回滚的 buffer 分配预算、协作取消检查、Retry 失败恢复和显式替换卸载；本轮将 `GpuPrepareBudget`、`PrepareCancellation`、`PrepareContext`、`PrepareContextError` 和 `prepare_extracted_assets_with_context` 正式暴露到 `prism_render_app` 根 API 与 prelude，供实际渲染集成调用。另新增固定页 streaming 的真实 RenderApp 接线：主世界有界 `read_range`、owned payload extract、render prepare 的真实 buffer upload、completion-safe replacement/reclaim，以及按 revision 的提取去重、驱逐追踪和每帧诊断；测试覆盖 Null backend 的一次 `App::update` 全链路。固定 buffer 页另有 opt-in 的 feedback/page-table/consumer 接线，但 asset 层只消费已解码 `FeedbackDemand`，尚未把 GPU feedback 生成/读回统一接入解码和 residency 淘汰；它仍不是完整纹理/解码/DirectStorage 流送闭环。依赖 ready 触发的生产级 GPU feed、完整纹理资源回滚、上传队列时间预算和端到端全资产 residency 仍未接入。
 
 因此本文下方路线图仍是目标规格；任何“已支持”表述均以上述实现状态和对应测试为准。
@@ -611,7 +671,7 @@ AAA 资产系统的瓶颈常不在 CPU 而在**内存布局与分配抖动**。�
 
 ## 9. 加载管线：AssetServer / AssetLoader / 事件驱动装配
 
-> **实现契约（必须与目标规格分开阅读）**：当前 `AssetLoader::load(&[u8], &mut LoadContext)` 是同步、纯 CPU 解码函数；新增的 `read_plan` 允许 loader 声明完整源或可拼接的有限物理 ranges，运行时先以 metadata 验证边界和预算，再以 `read_range` 组装一个连续 `&[u8]` 输入。同步 `AssetServer` 的公开路径仍在一次 mutex 临界区内完成读取、解码和依赖登记；默认 `Whole` 在正常情况下走 range I/O，并仅为 `NotFound` 的 overlay 语义保留 VFS 全读回退。`LoadScheduler` 已增加有限的锁外 `read -> decode -> dependency wait -> commit` 装配切片，并把阻塞 source read 与 CPU decode 放入独立池；它还提供一个受限异步 reload 切片：已 resident 的根资产在独立 reload flight 中读取/解码，候选阶段会在锁外递归读取并解码 root、普通依赖、label 对应源和 label 声明的依赖，统一以 revision-local candidate 原子提交；按路径 epoch 只允许最新结果提交，source overlay 变化、解码失败、类型不匹配、cycle 和重复 label 均不会污染旧 revision。该切片仍不是完整 EDL，也不包含可抢占取消或 GPU 上传闭环；候选闭包受固定数量上限约束，优先级不能抢占已经开始的同步 loader，取消也只取消等待者而不强杀正在执行的 loader。下文 §9.3–§9.4 的依赖增量就绪、可抢占阶段和真正 EDL 仍是待实现目标，不能作为当前性能或并发保证。
+> **实现契约（必须与目标规格分开阅读）**：当前 `AssetLoader::load(&[u8], &mut LoadContext)` 是同步、纯 CPU 解码函数；新增的 `read_plan` 允许 loader 声明完整源或可拼接的有限物理 ranges，运行时先以 metadata 验证边界和预算，再以 `read_range` 组装一个连续 `&[u8]` 输入。同步 `AssetServer` 的公开路径仍在一次 mutex 临界区内完成读取、解码和依赖登记；默认 `Whole` 在正常情况下走 range I/O，并仅为 `NotFound` 的 overlay 语义保留 VFS 全读回退。`LoadScheduler` 已增加有限的锁外 `read -> decode -> dependency wait -> commit` 装配切片，并把阻塞 source read 与 CPU decode 放入独立池；它还提供一个受限异步 reload 切片：已 resident 的根资产在独立 reload flight 中读取/解码，候选阶段会在锁外递归读取并解码 root、普通依赖、label 对应源和 label 声明的依赖，统一以 revision-local candidate 原子提交；按路径 epoch 只允许最新结果提交，source overlay 变化、解码失败、类型不匹配、cycle 和重复 label 均不会污染旧 revision。普通异步 load 的取消是共享 flight 级协作语义：joiner 取消只停止自身等待；最后一个消费者离开后，flight 会在未开始时短路，并在阻塞 range read 返回后的边界丢弃结果。同步 read/decode 不可抢占，不能声称为执行中强杀。该切片仍不是完整 EDL，也不包含 GPU 上传闭环；候选闭包受固定数量上限约束，优先级不能抢占已经开始的同步 loader。普通首次 load 的 `resolve_dependency_batch` 与 reload 的 `decode_reload_batch` 都已有 bounded ready-wave：在容量内先启动 sibling，增量消费完成结果并补位，reload 最后仍原子提交候选闭包。下文 §9.3–§9.4 的完整 EDL、可抢占阶段与生产级 GPU feed 仍是目标，不能把已有 ready-wave 笼统列为未实现，也不能据此宣称整体性能达标。
 
 ### 9.1 AssetLoader 协议
 
@@ -826,7 +886,7 @@ mount("assets", patch_pak,priority=30)   // 热补丁
 - **压缩块独立可解**：每块独立压缩（GDeflate/zstd/平台专有）+ 独立 `content_hash`，支撑随机 mip/page 访问与并行/GPU 解压；块表让 `read_range(mip_offset,len)` 精确定位到块集合。
 - **挂载叠加**：多容器按优先级构成合并 ToC（§10.3/§10.4），同 ChunkId 高优先级覆盖——补丁/DLC 只追加容器 + 新 ToC。
 
-> **当前实现边界**：上图仍是目标协议的扩展形态，包含当前实现尚未覆盖的 runtime GPU 页流送与远程交付字段。仓库当前同时支持 v1 与 v2：v1 是逐 payload 的 Raw/raw-DEFLATE；v2 是独立 Chunk Table，支持每 Chunk Raw/raw-DEFLATE/`BlockDeflate`。`BlockDeflate` 的独立 `PRBLKDF2` block header/index、逐 block hash、完整 payload hash、range-backed 按命中 block 读取、metadata/布局/budget 拒绝均已有实现和回归；Raw Chunk 支持物理范围合并读取，整 Chunk Deflate 仍按完整 Chunk 解码后切片。未知版本/codec 返回结构化错误；加密、认证签名、Merkle/防回滚、完整依赖/流送表、容器 resident 与 runtime 页流送的对接和远程 CDN/DirectStorage 发行协议仍未实现。
+> **当前实现边界**：上图仍是目标协议的扩展形态，包含当前实现尚未覆盖的 runtime GPU 页流送与远程交付字段。仓库当前同时支持 v1 与 v2：v1 是逐 payload 的 Raw/raw-DEFLATE；v2 是独立 Chunk Table，支持每 Chunk Raw/raw-DEFLATE/`BlockDeflate`。`BlockDeflate` 的独立 `PRBLKDF2` block header/index、逐 block hash、完整 payload hash、range-backed 按命中 block 读取、metadata/布局/budget 拒绝均已有实现和回归；Raw Chunk 支持物理范围合并读取，整 Chunk Deflate 仍按完整 Chunk 解码后切片。未知版本/codec 返回结构化错误；加密、认证签名、Merkle/防回滚、完整依赖/流送表、实际 VT/VG 页/texture 生产接线和远程 CDN/DirectStorage 发行协议仍未实现；resident→原设备/队列 RHI fixed buffer 窄桥及六项 GPU 通过证据见 §11.3。
 
 本轮新增的可选 `mmap` 只是本地只读 `RangeSource` 后端：它避免每次 range 请求都重新执行文件定位读取，但调用方仍获得 owned bytes，且必须保证挂载期间文件不可变；空文件、越界和容器完整性错误仍拒绝。它是 I/O 后端切片，不是性能达标证据，也不改变 v1/v2 容器 ABI。
 
@@ -845,7 +905,7 @@ mount("assets", patch_pak,priority=30)   // 热补丁
 
 大世界/高清资产装不下显存，必须按需换入换出。`StreamingManager` 对标 DOOM Eternal / Decima 的预算驱动流送：
 
-> **当前实现边界**：`prism_asset` 已实现预算控制器、同步 `StreamIoExecutor` 和使用现有 `TaskPool` 的锁外 `AsyncStreamIoExecutor`，两者都会真实调用 `AssetSources::read_range`；异步 executor 会在成功、取消、失败等请求终态清理 gate，并把重复执行/重复取消映射为明确错误，但只负责有界范围读取与状态提交，仍不包含解码器、GPU 资源上传或 DirectStorage 形态批量队列。完整预取、GPU 反馈闭环和按 Chunk 流送调度仍未实现。`prism_gdeflate_gpu::GDeflateDecoder` 已能在真实设备上完整解码 stored/fixed/dynamic/mixed raw-DEFLATE，并返回 `DecodeReport`；设备限制、拒绝或无设备会显式 CPU fallback。容器的可选 GPU backend 已把独立 block 接入该路径并验证报告与 hash，但输出仍返回 CPU 字节；底层批量 resident API 已交付；容器 resident 与 runtime 页流送的对接、DirectStorage 队列和 page-table 生产闭环仍未完成。
+> **当前实现边界**：`prism_asset` 已实现预算控制器、同步 `StreamIoExecutor` 和使用现有 `TaskPool` 的锁外 `AsyncStreamIoExecutor`，两者都会真实调用 `AssetSources::read_range`；异步 executor 会在成功、取消、失败等请求终态清理 gate，并把重复执行/重复取消映射为明确错误，但只负责有界范围读取与状态提交，仍不包含解码器、GPU 资源上传或 DirectStorage 形态批量队列。完整预取和按 Chunk 流送调度仍未实现。`prism_gdeflate_gpu::GDeflateDecoder` 已能在真实设备上完整解码 stored/fixed/dynamic/mixed raw-DEFLATE，并返回 `DecodeReport`；设备限制、拒绝或无设备会显式 CPU fallback。容器普通验证读取仍返回 CPU 字节，另有显式 `GpuResidentBlockPayload::read_range_resident` 容器级批量 resident 输出，GPU gather→原设备/队列 RHI fixed STORAGE buffer 窄桥也已有六项真实 RenderApp GPU 通过证据（§11.3）。固定 buffer 页已有独立 feedback/page-table；压缩容器 resident 到实际 VT/VG 页的 feedback→解码→上传→消费、DirectStorage 队列仍未接成生产闭环。
 
 - **可流送资产声明分级**：纹理按 mip、网格按 LOD、虚拟纹理按 page。资产值内只常驻「低清兜底 + 元数据」，高清层级按需 `read_range` 流入。
 - **预算驱动驻留**：`StreamingBudget`（显存上限、每帧 I/O 带宽、并发解码）。管理器维护「每个可流送资产的目标层级」，由**请求器**（相机距离、屏幕占比、可见性、显式 pin）打分，预算内尽量满足高分请求，超预算则驱逐低分层级。
@@ -870,7 +930,7 @@ NVMe ──(批量队列, DirectStorage 形态)──▶ 显存暂存 ──(GPU
 ```
 
 - **批量队列**：成百上千小请求（mip/page）打包提交，摊薄每请求开销；完成走 fence/回调驱动 §9.3 作业图。
-- **GPU 解压（kernel 与容器桥已实现，直通交付仍未完成）**：`prism_gdeflate_gpu::GDeflateDecoder` 已覆盖 stored/fixed/dynamic/mixed raw-DEFLATE 的完整 GPU 解码，设备拒绝时执行有界 CPU fallback 并报告原因；`prism_asset_container/gpu` 已连接独立 BlockDeflate block，完整/范围读取的真实 GPU 回归断言零 fallback。容器 backend 当前同步返回 CPU bytes；底层 GPU API 已提供批量 dispatch 和 owned resident 输出，压缩 chunk 到 runtime page/texture 的统一生产接线仍未完成。
+- **GPU 解压（kernel、容器桥与独立 resident 已实现，直通交付仍未完成）**：`prism_gdeflate_gpu::GDeflateDecoder` 已覆盖 stored/fixed/dynamic/mixed raw-DEFLATE 的完整 GPU 解码，设备拒绝时执行有界 CPU fallback 并报告原因；`prism_asset_container/gpu` 已连接独立 BlockDeflate block，完整/范围读取的真实 GPU 回归断言零 fallback。普通验证读取返回 CPU bytes；容器另提供批量 owned resident 范围输出，并已通过 GPU gather→原设备/队列 RHI fixed STORAGE buffer 的六项真实 RenderApp GPU 测试（§11.3），但不等于 NVMe→GPU 零拷贝或实际 VT/VG 页消费，压缩 chunk 到 runtime page/texture 的统一生产接线仍未完成。
 - **优雅降级**：平台无 DirectStorage/无 GPU 解压则回退 CPU 路径（`async_io` + CPU zstd/gdeflate），上层无感——档位铁律（§3）。
 
 ### 11.3 与渲染驻留的边界
@@ -889,7 +949,7 @@ dynamic channels 或 execution binding，每个材质只标脏一次，epoch 每
 
 `prism_asset` 负责「字节到达 + 层级决策 + 解压」，**GPU 资源对象的创建/销毁**归渲染侧（`prism_render_*`）：流送管理器发「层级 N 的字节已就绪」事件，渲染侧据此建/换 `wgpu` 纹理视图。两者经句柄 + 事件解耦，`prism_asset` 不依赖任何渲染 crate（保持 L5→L4 单向）。
 
-**2026-10-15 渲染侧窄切片已交付**：`prism_render_app::render_asset` 新增
+**2026-10-15 历史 CPU 上传窄切片**（不是下述 resident native callback 契约）：`prism_render_app::render_asset` 新增
 `FixedPagePool`，以 `FixedPagePoolDescriptor` 创建单一固定页 RHI buffer；资产或
 streaming producer 只需提交 typed `FixedPageUpload`，不需要依赖 `AssetId` 或
 `AssetServer`。`PageUploadTransaction`、`PageReplaceTransaction` 和
@@ -910,6 +970,75 @@ DirectStorage、GDeflate 完整 GPU 解压、GPU page-table、按反馈驱动的
 ECS/渲染闭环。Null RHI 回归覆盖完整 CPU→GPU 接线；有真实 adapter 时 wgpu 测试执行 buffer
 readback，无 adapter 时显式 skip，设置 `PRISM_REQUIRE_GPU=1` 则明确失败，不把 Null RHI 当作
 硬件可见性证明。
+
+**当前 GPU resident→固定 buffer 窄桥**：`pkg/prism_render_app/src/resident_instance.rs`
+的 `ResidentWgpuInstance` 保留原始 adapter acquisition ancestry、native device/queue 和
+同一套 RHI resource tables；`ResidentRenderDevice::from_runtime` 只接受匹配 runtime
+已提交 native tuple 的 snapshot，不能以 adapter 描述或独立设备中碰巧相等的 RHI ID
+代替身份校验。factory 的最新 creation snapshot 可能领先于失败的 recovery replay，
+此时应保留旧 runtime snapshot，不能把候选设备当作恢复完成。
+`render_asset/page_resident.rs::ResidentPagePool::upload_range` 已将 Manifest 授权的
+resident range 通过 GPU gather 拼接（含非 word 对齐边界），再 GPU→GPU copy 到原始
+device/queue 的 RHI fixed STORAGE buffer pool，不回读 decoded payload。
+
+- 旧 allocation 的 consumer 必须使用同一 native queue，并在 release/replace **之前提交
+  最后一次使用（LAST consumer）**；retirement 只覆盖该 queue 已提交工作，不保护未来或
+  尚未提交的 consumer。`reclaim_completed` 只依据真实 `queue.on_submitted_work_done`
+  callback 回收，不接受调用方伪造的 completion proof，也不猜固定帧延迟。
+- native submit 失败或 panic 时保留旧 publication，新 reservation 隔离到 pool 销毁，
+  不得回收复用；提交失败后重建 pool。设备恢复产生新的 device/table generation，成功
+  commit 后重新取得 runtime snapshot 并重建 pool/相关 GPU capability，旧资源不能迁移。
+- 预算只约束该 pool backing buffer 与每次 assembly admission，不覆盖调用方保留的
+  source tiles、pipeline、driver overhead 或所有存活 GPU 输出，不是全局 live VRAM 配额。
+
+**GPU resident fresh evidence（主代理提供，已核对实际日志）**：本轮沙盒外
+`PRISM_REQUIRE_GPU=1 cargo test -j1 --locked -p prism_render_app --features resident-page-streaming --test resident_page_pool_gpu --quiet -- --test-threads=1 --nocapture`
+运行 exit 0（session 90848），**6 passed / 0 failed / 0 ignored**，
+Apple M2 / Metal Hardware，1.29s；权威日志
+`/private/tmp/prism-asset-resident-evidence.2FUzTT/integration.log`。
+本轮记录替代此前 1.73s 的六项结果，不计为额外六项；编译通过与实际运行通过分开认定。
+`pkg/prism_render_app/tests/resident_page_pool_gpu.rs` 包含真实 `PrismRenderPlugin`
+RenderApp，覆盖 Manifest 跨块/奇数边界 compute 消费、completion-safe replacement、
+release/stale handle、跨 instance/device/pool 拒绝、host/assembly admission 原子性和
+精确长度/零 padding 复用。该证据只验收固定 STORAGE buffer 与 compute consumer；
+不证明实际 VT/VG feedback→解码→上传→材质/几何 consumer 的完整生产链、DirectStorage /
+NVMe 零拷贝或全局 VRAM quota 完成，完整设备故障矩阵与规模验收仍待补。
+**本轮集成与生产 lib 的可复核环境、命令和结果**：运行时 base HEAD 为
+`1ad844451`，resident 改动尚未提交，运行对象来自混合 dirty 共享工作区（含并发修改）；
+以下结果不代表该 HEAD 提交本身已包含 resident 改动。三次运行均使用生产
+`prism_render_app` 的 `resident-page-streaming` feature；两个 lib 筛选使用同一版本
+lib executable，集成测试使用独立 integration executable，共用环境：
+
+```sh
+export PRISM_REQUIRE_GPU=1
+export CARGO_TARGET_DIR=/private/tmp/prism-asset-resident.OxKyTX
+export CARGO_INCREMENTAL=0
+export CARGO_PROFILE_TEST_DEBUG=0
+export CARGO_PROFILE_DEV_DEBUG=0
+cargo test -j1 --locked -p prism_render_app --features resident-page-streaming --test resident_page_pool_gpu --quiet -- --test-threads=1 --nocapture
+cargo test -j1 --locked -p prism_render_app --features resident-page-streaming --lib resident_instance:: --quiet -- --test-threads=1 --nocapture
+/private/tmp/prism-asset-resident.OxKyTX/debug/deps/prism_render_app-edc29ccc76ed9ddf render_asset:: --test-threads=1 --nocapture
+```
+
+- `resident_page_pool_gpu`：session 90848 已收取 exit 0，
+  **6 passed / 0 failed / 0 ignored / 0 filtered out**，1.29s，Apple M2 / Metal Hardware；
+  权威日志 `/private/tmp/prism-asset-resident-evidence.2FUzTT/integration.log`。
+- `resident_instance::`：exit 0，**7 passed / 0 failed / 0 ignored / 676 filtered out**，0.11s；
+  权威日志 `/private/tmp/prism-asset-resident-evidence.2FUzTT/resident-instance.log`。
+- `render_asset::`：直接运行上述同版本实际 lib executable（不是另一次 Cargo 命令），
+  exit 0，**58 passed / 0 failed / 0 ignored / 625 filtered out**，0.13s；
+  权威日志 `/private/tmp/prism-asset-resident-evidence.2FUzTT/render-asset.log`。
+  包含 5 项 `page_pool::resident_copy` 事务/边界测试：中止替换保留旧发布、精确完成值后
+  回收、奇数长度 padding、提交错误保留旧页并隔离新区间、提交 panic 不复用可能已提交的
+  区间。日志中的 expected caught panic 最终为 `ok`，不计失败；还包括
+  `page_resident::tests::submit_validation_is_captured_before_publication_even_with_an_outer_scope`
+  GPU scope 校验及固定页池真实 GPU 上传/替换、queue completion 和反馈/重建测试；
+  日志明确记录 Apple M2 / Metal 硬件。
+
+以上为本轮六项 RenderApp 集成与独立 lib/页池专项记录，不与此前六项或旧日期容器
+记录重复累加为新全量通过数。集成验收仍限固定 STORAGE buffer 与 compute consumer；
+上述通过不证明真实纹理消费、实际 VT/VG feedback→解码→上传→材质/几何 consumer
+生产闭环、DirectStorage/NVMe 零拷贝、全局 live VRAM 配额或完整设备故障/恢复矩阵完成。
 
 ---
 
@@ -1275,7 +1404,7 @@ pkg/prism_vfs/                   # pak/容器打包工具 + 远程/CDN 源（可
 - **M1 内核重铸（已交付）**：三层身份（+`StableGuid`/`AssetTypeId`）、`SoftHandle`、类型擦除注册、`Asset` trait + `visit_dependencies`、`reserve/fulfill/fail` + 延迟回收、依赖图增量就绪/失效、`ErrorRegistry`、确定性 loader 选择。旧 API 已按开发期策略重铸。
 - **M2 加载管线（部分交付）**：`AssetServer`、`AssetLoader`/`LoadContext`、VFS、同步依赖装配、bounded scheduler facade 和锁外异步 range executor 已有；loader-declared、校验且有界的 range-backed assembly 已覆盖同步加载、初次异步加载和异步 reload，loader 仍接收连续输入；M2.1 已交付独立 I/O/CPU 池上的有限完整读/解码/依赖等待/提交切片。依赖增量驱动的 EDL 作业图和真正可抢占阶段仍待交付。
 - **M3 热重载（部分交付）**：watch/去抖、失效反向传播、reload plan、失败保留 last-known-good 和 `Modified` 已有；锁外异步重装配现在覆盖新普通依赖、label 对应源和 sibling 新 label 的候选闭包，并以一次 revision-local commit 发布；完整 labeled revision 生命周期、可抢占阶段和跨平台安全打开语义仍待交付。
-- **M4 流送（部分交付）**：预算/滞回/取消/失败/驱逐状态机、同步与锁外异步 range executor，以及经 `PageResidency`/`read_range` 到 RenderApp GPU 上传/延迟回收的固定页窄垂直切片已交付；固定 buffer 页另有 opt-in GPU feedback 生成/读回/解码、持久 GPU page-table 和 shader consumer 接线。压缩容器 resident 到实际 VT/VG 页、真实材质/几何消费者、预取和 DirectStorage 形态队列仍待交付；独立 BlockDeflate 容器块解码桥已有强制 GPU 且零 fallback 的测试证据，不能等同于这些生产链完成。
+- **M4 流送（部分交付）**：预算/滞回/取消/失败/驱逐状态机、同步与锁外异步 range executor，以及经 `PageResidency`/`read_range` 到 RenderApp GPU 上传/延迟回收的固定页窄垂直切片已交付；固定 buffer 页另有 opt-in GPU feedback 生成/读回/解码、持久 GPU page-table 和 shader consumer 接线。resident→原设备/队列 RHI fixed STORAGE buffer 与 compute consumer 窄桥已有六项真实 GPU 通过证据（§11.3）。压缩容器 resident 到实际 VT/VG 页、真实材质/几何消费者、预取和 DirectStorage 形态队列仍待交付；独立 BlockDeflate 容器块解码桥已有强制 GPU 且零 fallback 的测试证据，不能等同于这些生产链完成。
 - **M5 资产包消费与容器挂载（部分交付）**：v1 raw/Deflate 与 v2 独立 Chunk Table 容器、Manifest/overlay、范围读取和 ChunkPlanner 驱动的物理布局已有；v2 已覆盖 Raw/Deflate/BlockDeflate、BlockDeflate 独立 block 索引与命中 block 读取、Chunk hash、entry raw offset、确定性对齐与严格损坏拒绝。容器加密/运行时签名信任根、runtime GPU 页流送接线、完整 Cook/发行闭环仍待交付；BlockDeflate GPU 桥已实现，本地 release descriptor 已支持 Ed25519 签名/验签。
 - **M6 集成（目标）**：ECS、渲染驻留、场景/编辑器和 Asset Build 制品的端到端接线。
 
@@ -1355,7 +1484,7 @@ pkg/prism_vfs/                   # pak/容器打包工具 + 远程/CDN 源（可
 
 ### 25.0 当前实现的最小验收门槛
 
-- 同一 `AssetPath` 的并发 load 必须只产生一次实际读取/解码；等待者取消不得伪造成功或中断仍被其他消费者使用的工作。
+- 同一 `AssetPath` 的并发 load 必须只产生一次实际读取/解码；取消一个 joiner 不得影响仍有消费者的工作；最后一个消费者离开后，尚未开始的 flight 必须短路，运行中的阻塞 read 只能在返回后丢弃结果，且不得发布部分资产。
 - loader 的 malformed、unsupported、dependency failure 和 decode limit 必须保留可诊断错误；loader 不得把未验证的长度/递归/分配请求直接交给下游。
 - `RangeSource` 在 reader 生命周期内必须提供稳定内容；完整 `read_all` 必须复验 entry digest，局部 range 在 Merkle/chunk hash 协议实现前不得宣称具有独立密码学认证。
 - reload 的新 epoch 只能发布最新结果；旧结果不得覆盖新 revision，失败 staging 不得污染当前可消费 revision。

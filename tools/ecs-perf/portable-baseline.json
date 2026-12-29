@@ -1,4 +1,5 @@
 {
+  "acceptance_eligible": false,
   "complexity": [
     {
       "changed_units": 3,
@@ -93,7 +94,8 @@
     }
   ],
   "contract": {
-    "benchmark_sha256": "edee3b3f0d54e2a78256451184f5eb1d2c71282fe06357ee69ecd34fea72db33",
+    "benchmark_sha256": "12066a9c72de0eebe4a4098aae4cee8034da71ecffad529308d35a4dd6009a80",
+    "collector_sha256": "c27d2745417b21ab05679469dc3bdd505ec823577fd65132952d1724cd611d83",
     "complexity_metrics": {
       "changed_scan_rows": 2,
       "dirty_candidate_archetype_checks": 1,
@@ -107,6 +109,86 @@
       "query_match_new_archetype_calls": 1,
       "query_match_warm_calls": 1
     },
+    "complexity_points": [
+      {
+        "changed_units": 3,
+        "comparison": "exact",
+        "metric": "changed_scan_rows",
+        "world_units": 256
+      },
+      {
+        "changed_units": 3,
+        "comparison": "exact",
+        "metric": "changed_scan_rows",
+        "world_units": 16384
+      },
+      {
+        "changed_units": 4096,
+        "comparison": "upper_bound",
+        "metric": "dirty_candidate_archetype_checks",
+        "world_units": 131072
+      },
+      {
+        "changed_units": 4096,
+        "comparison": "upper_bound",
+        "metric": "dirty_candidate_chunk_marks",
+        "world_units": 131072
+      },
+      {
+        "changed_units": 3,
+        "comparison": "exact",
+        "metric": "dirty_chunks_output",
+        "world_units": 256
+      },
+      {
+        "changed_units": 3,
+        "comparison": "exact",
+        "metric": "dirty_chunks_output",
+        "world_units": 16384
+      },
+      {
+        "changed_units": 4096,
+        "comparison": "upper_bound",
+        "metric": "dirty_index_summaries_tested",
+        "world_units": 131072
+      },
+      {
+        "changed_units": 4096,
+        "comparison": "upper_bound",
+        "metric": "dirty_journal_records_scanned",
+        "world_units": 131072
+      },
+      {
+        "changed_units": 4096,
+        "comparison": "exact",
+        "metric": "dirty_merged_candidates",
+        "world_units": 131072
+      },
+      {
+        "changed_units": 4096,
+        "comparison": "exact",
+        "metric": "dirty_reported_chunks",
+        "world_units": 131072
+      },
+      {
+        "changed_units": 0,
+        "comparison": "upper_bound",
+        "metric": "query_match_cold_calls",
+        "world_units": 3
+      },
+      {
+        "changed_units": 1,
+        "comparison": "upper_bound",
+        "metric": "query_match_new_archetype_calls",
+        "world_units": 4
+      },
+      {
+        "changed_units": 0,
+        "comparison": "upper_bound",
+        "metric": "query_match_warm_calls",
+        "world_units": 3
+      }
+    ],
     "protocol": "PRISM_ECS_COMPLEXITY_V1",
     "samples": 9,
     "test": "perf_gate::portable_complexity_samples",
@@ -118,53 +200,94 @@
     },
     "timing_protocol": "PRISM_ECS_TIMING_V1"
   },
-  "contract_sha256": "49e9016f783d06e173b9a317db5cebaffa1a016c517783eebc7fe3c4e174b032",
+  "contract_sha256": "1edf0fdf294708a50f372eb36bff5280e039f6ea33bbae322bb049b756cfc173",
   "kind": "portable-baseline",
+  "provenance": {
+    "acceptance_eligible": false,
+    "command": [
+      "cargo",
+      "test",
+      "--locked",
+      "--offline",
+      "--release",
+      "--target-dir",
+      "/Users/wangkailong/Documents/GitHub/Prism/target",
+      "--manifest-path",
+      "/Users/wangkailong/Documents/GitHub/Prism/pkg/prism_ecs/Cargo.toml",
+      "-p",
+      "prism_ecs",
+      "--features",
+      "multi_thread,simd",
+      "--test",
+      "scale",
+      "perf_gate::portable_complexity_samples",
+      "--",
+      "--exact",
+      "--nocapture",
+      "--test-threads=1"
+    ],
+    "kind": "recorded-portable-measurement",
+    "measurement_contract_sha256": "1edf0fdf294708a50f372eb36bff5280e039f6ea33bbae322bb049b756cfc173",
+    "measurement_created_at": "2026-10-22T23:16:14.939968+00:00",
+    "measurement_sha256": "0b849d7c4eabab93464553c5166b181616fe07dd1cff371584ef8d6ac13b63ef",
+    "source": {
+      "cargo_lock_sha256": "cd0c5528a6638ce813f717e97a6ce02728a4b18abb1dbe5ef26dbb29afab03d6",
+      "dirty": true,
+      "revision": "197effe9f8b28ddfede9f55a7bb001806fb5f09a",
+      "workspace_content": {
+        "algorithm": "sha256-workspace-source-v1",
+        "files": 10429,
+        "schema": 1,
+        "sha256": "21e252e8a22c6ca03af1400eecfcec0f892f9f63385b5b5ab361dbc7293e74ac"
+      }
+    },
+    "timing_source_benchmark_sha256": "12066a9c72de0eebe4a4098aae4cee8034da71ecffad529308d35a4dd6009a80"
+  },
   "schema": 1,
   "timing": {
     "changed_scan_16384": [
-      4416,
-      4500,
-      4292,
-      4292,
-      4375,
-      4292,
-      4291,
-      4333,
-      4250
+      5292,
+      5417,
+      5333,
+      5292,
+      5333,
+      5291,
+      5291,
+      5250,
+      5334
     ],
     "changed_scan_256": [
-      708,
-      667,
-      1375,
-      750,
       666,
-      667,
-      666,
-      625,
-      666
+      541,
+      542,
+      542,
+      1084,
+      584,
+      583,
+      584,
+      583
     ],
     "dirty_chunks_16384": [
-      3333,
-      3292,
-      3292,
-      3083,
-      3084,
-      7292,
-      3542,
-      7500,
-      6667
+      1750,
+      1542,
+      1542,
+      1459,
+      1416,
+      2917,
+      2583,
+      1667,
+      1625
     ],
     "dirty_chunks_256": [
-      1208,
-      1041,
-      1042,
-      1000,
-      958,
-      917,
-      875,
-      917,
-      916
+      5459,
+      625,
+      375,
+      417,
+      375,
+      334,
+      375,
+      375,
+      375
     ]
   }
 }

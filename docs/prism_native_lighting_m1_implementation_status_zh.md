@@ -1,10 +1,10 @@
 # Prism Native Lighting M1 实施状态与验收记录
 
-> 更新日期：2026-10-21
+> 更新日期：2026-10-22
 >
 > 状态：M1 surface/view 接入切片进行中；不是 AAA 光照/GI 完成声明。
 >
-> 设计权威：[v20 AAA 设计](prism_lighting_gi_design_v20_aaa_zh.md)；验证口径：[Native Lighting 验收基线](prism_native_lighting_validation_acceptance_zh.md)。
+> 设计权威：[v21 AAA 设计](prism_lighting_gi_design_v21_aaa_zh.md)；验证口径：[Native Lighting 验收基线](prism_native_lighting_validation_acceptance_zh.md)。
 
 ## 1. 本切片的目标
 
@@ -13,7 +13,7 @@
 1. opaque surface pipeline 只编码 surface，不在 raster provider 内评价灯光；
 2. 每个真实 native camera 提供有效的当前/上一帧 clip-from-world 与 viewport，历史无效时显式标记，不合成默认相机。
 
-此切片不包含逐像素 direct lighting、shadow、GI、reflection、HDR output，也不表示 queue 已形成可执行的 per-view draw。
+此切片不包含逐像素 direct lighting、shadow、GI、reflection、HDR output，也不表示已经完成多视图 queue/target/output 或生产照明闭环。
 
 ## 2. 当前实现证据
 
@@ -23,10 +23,11 @@
 | Pipeline/recovery | `MeshPipelines::surface_encode` 作为显式生产构造器；设备恢复时重建 provider layout | 已实现，待构建验证 |
 | Native camera extraction | `surface_views.rs` 要求 `PrismCamera + PrismFrustum + GlobalTransform`，验证矩阵、frustum、viewport；拒绝原因结构化 | 已实现；内嵌测试存在，尚未运行 |
 | Camera history | 仅连续的同 world/entity incarnation、viewport、epoch 且无 camera cut 才继承上一帧；否则 previous=current 且 history invalid | 已实现；测试存在，尚未运行 |
-| Plugin extraction | `surface_views.rs` 已声明为 app 模块、公开导出，并注册到 native render extraction 链 | 已接入，待编译验证 |
-| Per-view visibility | 当前 `VisibilityWorkList` 仍是无 view identity 的 `GpuRenderWorkItem` 集合 | 未实现；不能把多相机 work 合并后绑定任意相机 |
-| 实际 draw bindings | 当前 `queue_stage.rs` 仍将空 bind-group 列表入队；frame/material arena、对齐动态 offsets、buffer 生命周期与真实 bind group 尚未接通 | 未实现；当前 surface pipeline 不能据此宣称可绘制 |
-| GBuffer profile | 当前 provider/target 实际为六附件：XYZ 拆分 world position、normal、albedo、surface ID | 与 v20 四 MRT 目标不符；缺 roughness/metallic/emission packing 与独立 motion |
+| Plugin extraction | `surface_views.rs` 和 `visibility_bridge.rs` 已公开导出，并按 surface view → per-view visibility 的顺序注册到 native render extraction 链 | 已接入，待编译验证 |
+| Per-view visibility extraction + queue admission | `ExtractedVisibilityViews` 按完整 camera `Entity` 配对 culling `GpuViewRecord`、已校验 `SurfaceView` 与专属 work；`fill_queues` 只接受恰好一个 visibility view 和一个 surface view，并验证 camera 与 surface snapshot 一致后消费该 view 的 work；缺失/多 view/不匹配均记录结构化拒绝原因 | 源码接线已完成，双相机拒绝及配对测试已添加；本轮代码尚无构建/测试通过证据；这是单 view admission，不是 multi-view queue |
+| Single-view queue/record admission | `fill_queues` 已使用经校验 view 的专属 work 和 surface frame 数据；`RenderQueues` / `record` 仍不带 view key；`execute_frame` 和 target graph 仍只有一个 `RenderTarget` | 单 view admission 已接线；多视图 record/output 未实现，当前以 gate 拒绝多视图，不能把它当成完整 per-view 渲染 |
+| 实际 draw bindings | `CanonicalMaterialBindings` 提供 material bind group；queue 从已配对 `SurfaceView` 准备 frame binding，并为已解析材质生成绑定；缺少必要布局/容量/材质绑定时不入队 | 单 view 的 view/work 来源已校验；动态 offset 对齐、buffer bounds、扩容与 resize 时的在途资源退休尚未验证 |
+| GBuffer profile | 当前 provider/target 实际为六附件：XYZ 拆分 world position、normal、albedo、surface ID | 尚未达到 v21 compact surface profile 的字段目标；缺 roughness/metallic/emission packing 与独立 motion |
 | 真实 surface/material 输入 | LightingSceneInputs 的默认值和 with_stats 构造器现为空 surface 集，新增回归测试；逐像素材质采样未接通 | 默认输入已修正，draw data 链未完成 |
 | GPU raster/readback | 尚无本切片的真实场景→相机→opaque raster→GBuffer readback 证据 | 未验证 |
 
@@ -34,18 +35,19 @@
 
 - `PrismCamera.clip_from_world` 已是 clip-from-world；不得再次乘相机 transform。`GlobalTransform` 用于校验相机实体具备有效 native pose。
 - 无有效 view 时拒绝或跳过该 view，并留下诊断；不得 identity fallback。
-- 队列项必须保留 view identity/generation。禁止把不同 view 的工作列表 union 后统一绑定一个 camera。
+- 全局 queue 不得用 `views.iter().next()` 代表多个相机；当前 admission 仅在 visibility/surface 都唯一且 camera 与 surface snapshot 完全匹配时消费该 view 的 work，多 view 必须拒绝。
+- 多视图队列项和 recorder 必须保留 view identity/generation；当前 queue admission 仅允许一个已匹配 view，且身份尚未贯穿 `RenderQueues` / `record`。禁止把不同 view 的工作列表 union 后统一绑定一个 camera。
 - provider 的实际 bind-group layout 是资源创建依据；设备恢复后旧 layout/bind group 不可复用。
 - dynamic uniform offset 必须符合设备最小对齐；每个 draw 的绑定范围、buffer bounds 和在途帧退休都必须验证。
 - 空 bind groups、默认材质/灯光、shader 能编译、pipeline 能创建，都不能作为真实 surface draw 或照明完成证据。
 
 ## 4. 下一阶段完成门
 
-### M1a：可提交的真实 surface draw
+### M1a：可提交的真实 surface draw 与 per-view 资源链
 
-- 把可见工作改为携带 view identity 的 per-view work；视图 generation 与 target generation 纳入键。
+- 将当前安全的单 view admission 扩展为携带 view identity 的 per-view queue/record；视图 generation 与 target generation 纳入键，多视图各自使用匹配的 work、frame uniform、viewport 和 target。
 - 建立按帧/代际管理的 frame/material uniform arena，验证动态 offset 对齐、最大 binding range、容量溢出策略和 deferred retirement。
-- queue 阶段按真实 camera、material、geometry 解析 surface bindings；任一必需输入缺失时 fail closed 并产出结构化诊断。
+- 将 queue 阶段从当前唯一 view 的 admission 扩展为可并存的 view-keyed camera/material/geometry bindings 与 recorder；任一必需输入缺失时 fail closed 并产出结构化诊断。
 - 将 default test fixture 移出生产插件初始化，但保留 CPU/GPU oracle 测试 fixture。
 - 扩展测试覆盖双相机、resize、camera cut、entity/component 重建、buffer 扩容与设备恢复。
 
@@ -57,7 +59,7 @@
 
 ### 后续照明阶段
 
-本记录的 M1a/M1b 只是 v20 M1 内部的 surface/view 子步骤，不替代 v20 M1 所要求的紧凑逐像素材质、motion、dynamic binding 与 composite 闭环。随后按 v20 M2 接 direct GGX、传统 shadow 和 HDR 回读，再逐项完成间接光、reflection、temporal、HDR 输出、自动预算与规模化 provider。每项绑定需求、合同、测试、GPU artifact 和退出门。
+本记录的 M1a/M1b 是 v21 M1 内部的 surface/view 子步骤，不替代 v21 M1 所要求的紧凑逐像素材质、motion、dynamic binding 与 GPU readback 闭环。随后按 v21 M2 接 direct GGX、传统 shadow 和 HDR 回读，再逐项完成间接光、reflection、temporal、HDR 输出、自动预算与规模化 provider。每项绑定需求、合同、测试、GPU artifact 和退出门。
 
 ## 5. 本轮验证记录
 
@@ -67,6 +69,7 @@
 | Surface view 模块定向 rustfmt | `PASS`（worker 报告） | 21 项内嵌测试尚未执行 |
 | 定向 cargo test | `BLOCKED`（worker 报告） | 当时链接 `parking_lot_core` build script 因磁盘空间不足失败；未清理共享 target |
 | `cargo check -p prism_render_app --lib` | `BLOCKED` | target 清理后并发 workspace 构建占满磁盘；Cargo 在建 fingerprint 时返回 `No space left on device`。未重复清理共享 target |
+| Visibility bridge / queue admission tests | `NOT VERIFIED` | 较早构建曾在模块声明缺失及 queue system 注册处失败；这些源码问题已修正，queue 已接入唯一配对 view 与多视图拒绝测试，但修正后的构建/测试尚未成功完成。共享 target 空间有限，未清理共享产物 |
 | 真实物理 GPU raster/readback | `NOT RUN` | 没有 GPU 像素证据 |
 | 性能/显存 P50/P95/P99 | `NOT RUN` | 没有 benchmark 证据 |
 
@@ -75,5 +78,17 @@
 - `pkg/prism_render_app/src/forward_lit.rs`：surface-only provider 与 shader/ABI。
 - `pkg/prism_render_app/src/mesh_pipelines.rs`：provider selection 与恢复 recipe。
 - `pkg/prism_render_app/src/surface_views.rs`：真实相机提取、history 和拒绝诊断。
-- `pkg/prism_render_app/src/lib.rs`、`plugin.rs`：后续需要完成模块声明/导出及原生 render extraction 注册。
-- `pkg/prism_render_app/src/queue_stage.rs`、`scene.rs`：下一阶段 per-view identity 与 binding 闭环的主要缺口。
+- `pkg/prism_render_app/src/visibility_bridge.rs`：把每相机 culling 结果与已验证 native surface view 按完整 Entity 配对；差异 fail closed。
+- `pkg/prism_render_app/src/queue.rs`、`queue_stage.rs`、`scene.rs`：多视图 queue key/record、独立 frame uniform、绑定生命周期与消费路径的主要缺口；当前 queue_stage 仅完成唯一匹配 view 的 admission。
+- `pkg/prism_render_app/src/systems.rs`、`frame.rs`、`target.rs`、`presentation.rs`：单个 offscreen target/graph 到 camera-to-target/output 映射的主要缺口；viewport 也尚未落实到 raster pass。
+
+## 7. 2026-10-21 Direct/GI graph integration checkpoint
+
+此节记录 M1 之外正在进行的 direct/GI 原型，不能解释为 M1 或 M2 已验收：
+
+- `lighting_gpu.rs` 将共享 direct-light WGSL 声明与 composite body 拼接；composite 从当前 target 的 GBuffer 逐像素读取 world position、normal、albedo，并在其中评价 direct。`surface_id` 对 direct 仅作为无效像素哨兵，不作为 direct 数组下标。
+- `frame.rs` 不再包含独立 direct-output dispatch；保留 GI compute 与 lighting composite。Direct-only 准入允许 host GI surface 列表为空，且 surface 上传跳过空 payload。graph 的 lighting dispatch 统计只计 GI compute 与 composite；direct recipe 单独作为诊断状态。
+- 当前 shader 仍是逐像素全灯 Lambert diffuse 原型，visibility 使用 light record 标量；没有 GGX、shadow provider 或 many-light 剔除/采样路径。其线性全灯循环不是性能验收结果。
+- GI composite 仍把 `surface_id` 用作 GI 输出索引；稳定 identity 到紧凑 GI slot 的映射尚未证明。当前不能把 GI 结果视为生产安全的身份查找。
+- 测试源码已从旧 direct/final-buffer readback 迁移到真实 HDR target：覆盖了手写 GBuffer 的 direct/GI composite oracle、area-light CPU oracle，以及 recovery 前后的 HDR 像素比较；direct-only area-light 物理 GPU 用例现在刻意使用空 host GI surface 列表，并断言 composite pass 仍可准入。GI estimator 输出仍单独以 buffer 做算法诊断。GI-only graph 的预期 pass label 也已同步 composite dispatch 名称。以上仅表示测试代码已更新，不表示这些测试已编译或执行。
+- 本 checkpoint 尚无成功构建、WGSL/pipeline 创建、GPU HDR readback、CPU oracle 对拍的执行结果或性能测量证据；direct/GI 均为 `Experimental / Unverified`，M2 未完成。

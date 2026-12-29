@@ -4,7 +4,7 @@
 
 ## 权威来源与接入点
 
-prism_render_architecture::frame_graph 是 prism_render_graph 的兼容导出；SSA、hazard、调度、别名计算只有后者一个权威实现。适配器没有重新编译图或另写 hazard solver。
+`prism_render_graph::frame_graph` 是 Frame Graph 声明类型的唯一公共入口；Architecture 不再提供兼容 re-export。SSA、hazard、调度、别名计算只有 `prism_render_graph` 一个权威实现。Profiler 适配器没有重新编译图或另写 hazard solver。
 
 两个入口均已从 profiler 根导出（仅 render-graph feature）：
 
