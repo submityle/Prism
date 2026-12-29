@@ -174,3 +174,50 @@
 2. **AOV/EXR**：直接光/间接光/反射/阴影 visibility 分通道导出，验收：各通道之和等于合成 HDR（容差内）。
 3. **many-light**：punctual/spot 聚类 + 重要性采样（今天 composite 是 ≤1024 directional 的线性循环），验收：>1024 灯时每像素耗时与参考图都不退化。
 4. **shadow 覆盖**：目前只有 directional 级联；spot/point 仍走标量 `light.visibility`。
+
+## 10. 2026-12-30 检查点（续）：GI temporal 复用与正式 AOV/EXR 导出
+
+§9.2 的第 4、5 条（temporal、AOV）在本节落地，§9 保留为上一检查点口径。本节只写实测与代码位置。
+
+### 10.1 GI temporal：按 stable surface id 累积，不做屏幕空间重投影
+
+- **为什么不需要重投影**：`gi[i]` 的内容是 `surface.albedo.xyz * selected_radiance * (cos(primary_normal, dir)/π) * visibility * reservoir_weight`（`pkg/prism_render_app/src/lighting_gpu.rs:448-457`），**不含任何相机项**；composite 只按 surface 索引读 `.xyz`（`:1060`、`:1646`）。reservoir 的随机性本就按 `(frame, surface, ray)` hash（`lighting_trace_gpu.rs:474-484`），所以历史按「view lane × surface stable id」对齐即可，与相机姿态、深度、motion vector 都无关。这是与 TAA 最大的差异，也是本设计刻意放弃屏幕空间重投影的理由：没有重采样就没有失配/拖影。
+- **数据与容量**：每 view lane 一份 history，`GI_HISTORY_SLOT_BYTES = 32`、`GI_HISTORY_BYTES = MAX_LIGHTING_SURFACES(1024) × 32 = 32 KiB`（`lighting_gpu.rs` 常量区；`GiViewLane` 的 `history` 字段），上限仍由 `MAX_TRACED_VIEWS = 4`（`lighting_trace_gpu/gi_views.rs:107`）约束，合计 128 KiB。
+- **混合**：`GI_TEMPORAL_SAMPLE_CAP = 8`，权重 `w = n / (n + 1)`、`n' = min(n + 1, cap)`，即稳定后每次只注入 1/9 的新样本。**故意不做邻域 clamp**：GI 值按 surface 身份索引，结构上不可能空间拖影，clamp 只会白丢信息。
+- **失效**：surface id 不匹配、或 `HistoryEpochs`（`scene` / `lighting` / `material`）与 lane 记录的 epochs 不同、或 `GI_TEMPORAL_SHADER_VERSION` 变化即重启累积；**相机 cut / 移动不作废**。帧级 epochs 在 `systems.rs` 由 `HistoryEpochs { scene: light_scene_identity, lighting: light_scene_epoch, material: radiance_revision, origin: 0 }` 构造并调 `reconcile_gi_history_epochs`，其中 `radiance_revision` 的既有语义就是「material/texture 求值变化时才前进」（`lighting.rs:641`），因此直接充当 material epoch（`d57b06e8a8`）。
+- **接线**：`fe6e952e05` 在 GI dispatch 与 `buffers.publish(lighting.gi_output, gi_output)` 之间插 `"prism-lighting-gi-temporal-blend"`，条件 `lighting.run_gi && lighting.gi_temporal.is_some()`。**该门不可省**：`lighting_gpu.rs:7241` 每帧把 `gi_output` 零化，`run_gi == false` 时若仍混合，画面会被逐帧拉黑。
+- **证据**：`text/unit/gi_temporal_history.rs`（S1 纯函数 10 条：cap 饱和、identity 变化重启、epoch 失效、shader version 失效、`w = n/(n+1)` 数值）＋ `text/unit/lighting_gpu_gi_temporal.rs`（真 Metal：首帧直通 `[1,2,4]`、第二帧 `[3,6,12] → [2,4,8]` 且 samples=2、`invalidate_gi_history` 后 `[8,8,8]` 原样且 samples/valid 回 `(1,1)`）。`PRISM_REQUIRE_GPU=1 cargo test -p prism_render_app --lib -- gi_temporal` = 11/0。
+
+### 10.2 AOV 与 EXR 导出
+
+- **通道集**（`pkg/prism_render_app/src/aov.rs:65-110`）：`DirectDiffuse`、`DirectSpecular`、`Indirect`、`Reflection`、`Transmission`、`Emission`、`ShadowVisibility`。前六个的 RGB 之和**恰好**等于合成 HDR（`AovChannel::RADIANCE`）；`ShadowVisibility` 是标量（红通道复制到 RGB）。注意 `DirectDiffuse`/`DirectSpecular` 是复合里那一个 direct 值按介质 slab 能量做的**能量拆分**，不是逐 lobe 的 BSDF 求值（注释已写明）。
+- **GPU 布局**：`group 1 binding 8` 的 storage texture，行带堆叠成单张 `(width, 7 * height)` 的 `Rgba16Float`（`AovChannel::COUNT` 层）。选这个位置是因为它是 `composite_target_layout` 里唯一的空洞，且是 storage **texture** 而非 buffer，所以 `composite_storage_buffer_count`（row=8 / bindless=9）两条预算合同一字未改。上限：`7 * height ≤ 16384` ⇒ 高度 > 2340 无法捕获（`AovTarget::new` 返回 `None`，显式而非静默）。
+- **EXR**：零依赖 writer/reader（`pkg/prism_render_app/src/aov/exr.rs`），FLOAT 数据、magic `0x01312f76`、version 2、8 个必需属性、25 个 channel、扫描线偏移表；拒绝错 magic / multipart / deep / 压缩 / 截断 / 空尺寸。`AovSet::{encode_exr, decode_exr, write_exr, read_exr, from_stacked_planes, to_stacked_planes}`。
+- **生产接线**（`ba594e9452`）：`PrismRenderPlugin::with_aov_output(path)`，默认关；`AovStatus::{Written{path,frame}, Unavailable{reason}, WriteFailed{reason}}` 三态，不允许静默降级。不新增 graph pass（复用 composite pipeline 换 bind group + 帧后独立 transfer），故 pass-label 白名单无需改。
+- **D2 数字**：6 通道求和 vs `combined()` 的 `max_abs = 1.5258789e-4`（16×16 视口）；**1024 个 combined 采样在 AOV 与 plain pipeline 之间 `to_bits()` 全等**（即关开关时逐位不变）；无阴影时 visibility 恰 1.0，`light.visibility = 0.5` 时 0.5；255 个无效 surface 像素全 0。`--lib -- aov` 20/0、`--test aov_frame_export` 2/0。
+- **已知限制（未解决）**：`admit()` 仍拒绝「非空 registered response source」的帧。根因不是程序形状而是**帧形状**：`frame/surface_views.rs:835-862` 要求同一帧所有 lighting pass 共享 `composite_pipeline`，而 AOV 目标只穿过 view-less 的 canonical composite，带 GI lane 的 view 走 `target_pass_for_view`（无 AOV 参数）⇒ AOV/plain 混用必然 `InconsistentLighting`。`633b50a2f7` 先把 registered pipeline 拆成 `(source, variant)` 双槽（`CompositeTargetCache::{registered_pipeline, registered_pipeline_aov}` + `LightingGpuPass::is_aov()`），这是「整帧统一变体」的前置件；真正的解锁要把 AOV 目标穿过 per-view pass 并规定 `lit_views > 1` 时拒绝捕获。
+
+### 10.3 本轮其它真 bug 与质量修复
+
+- **TAA resolve 在无 `FLOAT32_FILTERABLE` 的适配器上非法**（`e5ead9d697`）：`target.rs:97` 的 `TAA_REACTIVE_FORMAT = R32Float`，shader 只用 `textureLoad`，但 resolve layout 的 binding 3 声明成 filterable `Float`。此前没暴露是因为帧从不 `poll_wait()`、硬件验收走延迟假队列。修法：布局抽成 `resolve_bind_group_entries()`，binding 3 改 `UnfilterableFloat`，新增 D1 `taa_history::tests::the_reactive_binding_matches_the_shader_load`。
+- **particle 全量并行 flake**（`0a6a2a4045`）：GPU pipeline 由工作线程构建、经 mpsc 回队列，单次 `app.update()` 在高负载下收不到 ⇒ 断言改成最多 64 帧轮询，并删掉只在「恰好一帧」成立的 `frame() == 1`。
+- **lobe 缩减策略均衡化**（`58ecdff288`）：超 `MAX_STATIC_EXPANDED_NODES` 时不再反复砍最外层 interface，而是每轮对所有 rough interface 同一几何减半（`*lobes = (*lobes/2).max(1)`）。实测 `[1,4] → [2,2]`、`{3:1,4:4} → {3:2,4:2}`、coverage `[2,2] → [2,1]`；`prism_render_material` 1129/0、`PRISM_REQUIRE_GPU=1 -- dag` 3/0。约束由 `assert_balanced_budget` 钉住（总分支 ≤ 预算、每 interface ∈ {1,2,4,8}、`max ≤ 2*min`、禁止旧的 `min==1 && max>=4`）。
+- **DAG 求积分支与 interface 配额不一致**（`18be96e235`、`ad900316fd`、`b578b5de2d`）：codegen 原来固定 `branches = ROUGH_LOBE_COUNT`，与 `plan.interface_lobes` 不匹配；改为逐 interface 取配额后，nonlinear static `max_abs` 1.014e-2 → **2.06e-4**、layered DAG 4.798e-2 → **2.438e-3**（oracle 一行未动）。
+
+### 10.4 执行证据（本节提交后）
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| GI temporal | `PRISM_REQUIRE_GPU=1 cargo test -p prism_render_app --lib -- gi_temporal` | 11 passed / 0 failed |
+| AOV | `--lib -- aov` / `--test aov_frame_export` | 20/0、2/0 |
+| temporal lane（per-view） | `--lib -- lighting_gpu::gi_view_lane_tests` | 通过（双相机各自 history/bind group、surface=0 → None） |
+| material（lobe 均衡） | `cargo test -p prism_render_material --lib` | 1129 passed / 0 failed |
+| DAG 对拍 | `PRISM_REQUIRE_GPU=1 cargo test -p prism_render_app --lib -- dag` | 3 passed / 0 failed / 168.36s |
+| TAA / particle / recovery 定向 | `--lib -- taa_history::` / `-- particle::` / `-- recovery:: --test-threads=1` | 全绿 |
+
+### 10.5 下一阶段门
+
+1. **AOV 解锁 per-view**：把 AOV 目标穿过 `target_pass_for_view`，整帧统一变体；`lit_views > 1` 时显式拒绝捕获（每个 view 各有自己的 target，AOV 栈只能服务一个）。验收：开启 `with_aov_output` 的完整生产帧写出 EXR，通道和 == combined（1e-3 + 1%），且关闭时逐位不变。
+2. **many-light**：>64 光源时的候选聚类与重要性采样（今天每 surface 候选上限 64、`LightTables` 线性遍历，area 光 rect/disk/capsule 只有解析积分）。验收：>1024 灯时参考图与耗时都不退化，超预算走显式状态而非静默。
+3. **GI 降噪与 AOV 的 indirect 通道**：今天 indirect 通道在 `run_gi == true` 时未单独验证；temporal 之外还没有空间滤波。
+4. **区域光阴影**：只有 directional 级联；area 光仍走标量 `light.visibility`。
