@@ -1060,10 +1060,32 @@ fn composite_evaluate_program(
         indirect_diffuse = gi[identity.lighting_surface_index].xyz
             * (occlusion * diffuse_weight);
     }
+    // Split-sum environment reflection, added exactly once and never scaled by
+    // AO or the diffuse metal weight: those only shape the diffuse lanes. The
+    // provider returns exactly 0 when `REFLECTION_FLAG_ENVIRONMENT` is clear, so
+    // a frame without an uploaded environment keeps the pre-wiring result
+    // bit-for-bit. `f0` reproduces the canonical OpenPBR dielectric/metal mix
+    // (`native/brdf.wesl:254-259`); the linked module's helper is name-mangled,
+    // so the three lines are inlined here.
+    let reflection_ior = clamp(surface.specular_ior, 1.0, 3.0);
+    let reflection_r = (reflection_ior - 1.0) / (reflection_ior + 1.0);
+    let reflection_f0_scalar =
+        reflection_r * reflection_r * clamp(surface.specular_weight, 0.0, 1.0);
+    let reflection_f0 = mix(
+        vec3<f32>(reflection_f0_scalar) * surface.specular_color,
+        surface.base_color,
+        clamp(surface.metallic, 0.0, 1.0),
+    );
+    let reflection = composite_environment_reflection(
+        frame.normal,
+        frame.view,
+        surface.perceptual_roughness,
+        reflection_f0,
+    );
     result.response = composite_response_from_channels(
         direct,
         indirect_diffuse,
-        vec3<f32>(0.0),
+        reflection,
         transmission,
         emission,
         alpha,
@@ -1413,12 +1435,14 @@ fn build_composite_shader_source(response_link: Option<&str>, bindless: bool) ->
         )
         }
     };
-    // Module-scope WGSL declarations are order independent, so the shadow
-    // sampling contract is appended: it may reference `camera_view` (group 0,
-    // binding 5) declared above, and the directional arms above call into it.
+    // Module-scope WGSL declarations are order independent, so the shadow and
+    // reflection sampling contracts are appended: they may reference
+    // `camera_view` (group 0, binding 5) declared above, and the directional /
+    // composite arms above call into them.
     format!(
-        "{source}\n{}\n{}",
+        "{source}\n{}\n{}\n{}",
         crate::shadow::composite::SHADOW_SAMPLING_WGSL,
+        crate::reflection::composite::REFLECTION_SAMPLING_WGSL,
         native_layered_primitives_wgsl()
     )
 }
@@ -1888,6 +1912,40 @@ fn texture_layout(binding: u32, sample_type: TextureSampleType) -> BindGroupLayo
     }
 }
 
+/// A sampled **cube** texture entry (`texture_cube<f32>`).
+///
+/// [`texture_layout`] hard-codes `D2`; the reflection provider samples cube
+/// views, and the driver's layout validation compares `view_dimension`
+/// verbatim, so a `D2` entry would fail when the cube view is bound. Keeping a
+/// separate helper makes the mismatch a compile-time choice instead of a
+/// create-time validation error.
+fn cube_texture_layout(binding: u32, sample_type: TextureSampleType) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::Texture {
+            sample_type,
+            view_dimension: TextureViewDimension::Cube,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// A filtering sampler entry (`sampler`).
+///
+/// The environment sampler is created with `Linear` mag/min/mipmap filters so
+/// the reflection cube blurs between mips instead of stair-stepping the
+/// roughness ladder; `Filtering` is the matching layout type.
+fn sampler_layout(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
 fn storage_texture_layout(binding: u32, format: TextureFormat) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
@@ -2022,9 +2080,26 @@ fn composite_static_layout_descriptor() -> BindGroupLayoutDescriptor {
         entries: vec![
             uniform_layout(0),
             storage_layout(1, LIGHT_TABLES_BYTES, true),
+            cube_texture_layout(
+                crate::reflection::ENV_CUBE_BINDING,
+                TextureFormat::Rgba16Float.sample_type(),
+            ),
+            cube_texture_layout(
+                crate::reflection::IRRADIANCE_CUBE_BINDING,
+                TextureFormat::Rgba16Float.sample_type(),
+            ),
             storage_layout(4, OUTPUT_BYTES, true),
             camera_view_layout(5),
             lobe_budget_layout(6),
+            sampler_layout(crate::reflection::ENV_SAMPLER_BINDING),
+            texture_layout(
+                crate::reflection::DFG_LUT_BINDING,
+                TextureFormat::Rg16Float.sample_type(),
+            ),
+            uniform_buffer_layout(
+                crate::reflection::REFLECTION_UNIFORM_BINDING,
+                crate::reflection::REFLECTION_UNIFORM_BYTES,
+            ),
         ],
     }
 }
@@ -5995,6 +6070,10 @@ pub struct LightingGpuBundle {
     pub composite_bind_group: prism_render_driver::BindGroupId,
     /// Published material resources are supplied per frame after admission.
     pub composite_material_resources: Option<LightingCompositeMaterialResourceIds>,
+    /// Reflection-lane allocations (cubes, `DFG` lattice, uniforms) owned by
+    /// this bundle. Always bindable: the initial contents are a black
+    /// environment with an absent uniform.
+    pub reflection: crate::reflection::resources::ReflectionTargets,
 }
 
 /// A graph-ready view of the current lighting GPU bundle.
@@ -6041,6 +6120,12 @@ pub(crate) struct LightingGpuPass {
     pub lobe_sample_budget: BufferId,
     pub camera_view: BufferId,
     pub composite_material_resources: Option<LightingCompositeMaterialResourceIds>,
+    /// Group-0 reflection bindings (cubes, sampler, `DFG`, uniforms) this view
+    /// records. Copied from the bundle and refreshed from
+    /// [`crate::reflection::resources::ReflectionGpuState::sync`] per frame.
+    pub reflection: crate::reflection::resources::ReflectionBindings,
+    /// Why the reflection lane reads zero for this view, if it does.
+    pub reflection_fallback: Option<crate::reflection::resources::ReflectionFallback>,
     /// Target-specific group-1 binding. It is populated only by the
     /// canonical material-aware target pass.
     pub composite_target_bind_group: Option<BindGroupId>,
@@ -6327,13 +6412,14 @@ impl LightingGpuPass {
         device.create_bind_group(&BindGroupDescriptor {
             label: Some("lighting-composite-static-bind-group".into()),
             layout: Some(self.composite_static_layout),
-            entries: vec![
-                buffer_binding(0, self.params, PARAM_BYTES),
-                buffer_binding(1, self.lights, LIGHT_TABLES_BYTES),
-                buffer_binding(4, self.gi_output, OUTPUT_BYTES),
-                buffer_binding(5, camera_view, CAMERA_VIEW_BYTES),
-                buffer_binding(6, self.lobe_sample_budget, LOBE_SAMPLE_BUDGET_BYTES),
-            ],
+            entries: composite_static_bind_group_entries(
+                self.params,
+                self.lights,
+                self.gi_output,
+                self.lobe_sample_budget,
+                camera_view,
+                self.reflection,
+            ),
         })
     }
 
@@ -6421,6 +6507,8 @@ where
     shadow: crate::shadow::ShadowGpuResources,
     /// The directional lights and frame epoch the shadow planner reads.
     shadow_inputs: Mutex<ShadowPlannerInputs>,
+    /// Scene-level baked environment for the composite reflection lane.
+    reflection: crate::reflection::resources::ReflectionGpuState,
     marker: core::marker::PhantomData<fn() -> I>,
 }
 
@@ -6480,6 +6568,9 @@ struct CompositeTargetCache {
     device: Option<Arc<dyn RenderDevice + Send + Sync>>,
     groups: BTreeMap<CompositeTargetKey, BindGroupId>,
     camera_groups: BTreeMap<(CompositeTargetKey, [u32; 3]), (BindGroupId, BufferId)>,
+    /// Reflection revision the cached camera groups were built for; a change
+    /// invalidates all of them because they embed cube views and the uniform.
+    reflection_revision: Option<u64>,
     identity_groups: BTreeMap<
         (
             CompositeTargetKey,
@@ -6967,6 +7058,36 @@ where
         &self.shadow
     }
 
+    /// Installs (or clears) the baked environment the composite reflection lane
+    /// samples.
+    ///
+    /// `None` reverts to the absent uniform, so the lane contributes exactly
+    /// zero and the frame is bit-identical to one wired before reflection
+    /// existed. The upload happens lazily on the next target pass, where the
+    /// bundle's textures are known; this call only validates the bake geometry
+    /// and publishes the revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::reflection::bake::EnvironmentBakeError`] when the bake
+    /// does not match the production `128`/`8`/`16`/`32` allocation. The
+    /// previous environment stays resident, the next frame reports
+    /// [`crate::reflection::resources::ReflectionFallback::GeometryMismatch`],
+    /// and the reflection lane keeps the old radiance instead of sampling a
+    /// resized cube.
+    pub fn set_environment(
+        &self,
+        environment: Option<crate::reflection::bake::BakedEnvironment>,
+    ) -> Result<(), crate::reflection::bake::EnvironmentBakeError> {
+        self.reflection.set_environment(environment)
+    }
+
+    /// Snapshot of the reflection lane for logs and acceptance output.
+    #[must_use]
+    pub fn reflection_diagnostics(&self) -> crate::reflection::resources::ReflectionDiagnostics {
+        self.reflection.diagnostics()
+    }
+
     /// Creates the initial resource bundle and registers its replay recipe.
     pub fn new(
         runtime: &mut RenderRuntime<I>,
@@ -6994,6 +7115,7 @@ where
             composite_texture_owner: Mutex::new(None),
             shadow: crate::shadow::ShadowGpuResources::new(),
             shadow_inputs: Mutex::new(ShadowPlannerInputs::default()),
+            reflection: crate::reflection::resources::ReflectionGpuState::new(),
             marker: core::marker::PhantomData,
         })
     }
@@ -7298,6 +7420,8 @@ where
             lobe_sample_budget: bundle.lobe_sample_budget,
             camera_view: bundle.camera_view,
             composite_material_resources: bundle.composite_material_resources,
+            reflection: bundle.reflection.bindings,
+            reflection_fallback: None,
             composite_target_bind_group: None,
             response_output: BufferId::from_parts(0, 0),
             response_output_size_bytes: 0,
@@ -7361,6 +7485,14 @@ where
         let device = runtime.device_handle();
         let device_dyn: Arc<dyn RenderDevice + Send + Sync> = device.clone();
         let generation = runtime.device_generation();
+        // Refresh the reflection lane before the static group is (re)created:
+        // the group embeds the cube views and the uniform buffer, so an
+        // environment change must be visible to this frame's bind group. The
+        // upload is a no-op unless the bake or the bundle's targets changed.
+        let reflection_revision = self.reflection.revision();
+        let (reflection, reflection_fallback) = self.reflection.sync(runtime.queue(), &bundle.reflection);
+        pass.reflection = reflection;
+        pass.reflection_fallback = reflection_fallback;
         let camera_key = (key, camera_view_position.map(f32::to_bits));
         let mut cache = self
             .composite_targets
@@ -7393,6 +7525,21 @@ where
             cache.bundle = Some(Arc::clone(&bundle));
             cache.device_generation = Some(generation);
             cache.device = Some(device_dyn);
+        }
+        // A new reflection revision re-binds different cube views and a new
+        // uniform buffer, so every cached camera group is stale. The group only
+        // varies with the camera position and the reflection resources, so
+        // dropping them here is cheaper than widening the cache key (and keeps
+        // `evict_target`'s two-element key intact).
+        if cache.reflection_revision != Some(reflection_revision) {
+            if let Some(device) = &cache.device {
+                for (group, buffer) in cache.camera_groups.values().copied() {
+                    device.destroy_bind_group(group);
+                    device.destroy_buffer(buffer);
+                }
+            }
+            cache.camera_groups.clear();
+            cache.reflection_revision = Some(reflection_revision);
         }
         let (camera_group, camera_buffer) =
             if let Some(binding) = cache.camera_groups.get(&camera_key).copied() {
@@ -9377,6 +9524,54 @@ fn buffer_binding(
     }
 }
 
+/// Builds the composite group-0 entries, including the reflection lane.
+///
+/// One builder feeds both the per-frame camera bind group and the bundle's
+/// initial group, so the reflection bindings cannot be present in one and
+/// missing in the other. Every reflection entry is a texture, a sampler or the
+/// 16-byte uniform — never a storage buffer — which keeps
+/// [`composite_storage_buffer_count`] at the baseline `8` (`9` bindless).
+fn composite_static_bind_group_entries(
+    params: BufferId,
+    lights: BufferId,
+    gi_output: BufferId,
+    lobe_sample_budget: BufferId,
+    camera_view: BufferId,
+    reflection: crate::reflection::resources::ReflectionBindings,
+) -> Vec<BindGroupEntry> {
+    vec![
+        buffer_binding(0, params, PARAM_BYTES),
+        buffer_binding(1, lights, LIGHT_TABLES_BYTES),
+        BindGroupEntry {
+            binding: crate::reflection::ENV_CUBE_BINDING,
+            resource: BindingResource::TextureView(reflection.environment),
+        },
+        BindGroupEntry {
+            binding: crate::reflection::IRRADIANCE_CUBE_BINDING,
+            resource: BindingResource::TextureView(reflection.irradiance),
+        },
+        buffer_binding(4, gi_output, OUTPUT_BYTES),
+        buffer_binding(5, camera_view, CAMERA_VIEW_BYTES),
+        buffer_binding(6, lobe_sample_budget, LOBE_SAMPLE_BUDGET_BYTES),
+        BindGroupEntry {
+            binding: crate::reflection::ENV_SAMPLER_BINDING,
+            resource: BindingResource::Sampler(reflection.sampler),
+        },
+        BindGroupEntry {
+            binding: crate::reflection::DFG_LUT_BINDING,
+            resource: BindingResource::TextureView(reflection.dfg),
+        },
+        BindGroupEntry {
+            binding: crate::reflection::REFLECTION_UNIFORM_BINDING,
+            resource: BindingResource::Buffer {
+                buffer: reflection.uniforms,
+                offset: 0,
+                size: Some(crate::reflection::REFLECTION_UNIFORM_BYTES),
+            },
+        },
+    ]
+}
+
 fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
     device: &D,
     queue: &Q,
@@ -9408,6 +9603,10 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
     });
     let lobe_budget = GpuLobeSampleBudget::for_quality(shading_quality);
     queue.write_buffer(lobe_sample_budget, 0, bytes_of(&lobe_budget));
+    // The reflection lane is allocated with the bundle and starts in its
+    // absent state (black cubes, flags = 0), so the very first frame is
+    // bindable and its reflection contribution is exactly zero.
+    let reflection = crate::reflection::resources::ReflectionTargets::create(device, queue);
     let lights = device.create_buffer(&BufferDescriptor {
         label: Some("lighting-light-tables".into()),
         size: LIGHT_TABLES_BYTES,
@@ -9604,13 +9803,14 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
     let composite_bind_group = device.create_bind_group(&BindGroupDescriptor {
         label: Some("lighting-composite-static-bind-group".into()),
         layout: Some(composite_static_layout),
-        entries: vec![
-            buffer_binding(0, params, PARAM_BYTES),
-            buffer_binding(1, lights, LIGHT_TABLES_BYTES),
-            buffer_binding(4, gi_output, OUTPUT_BYTES),
-            buffer_binding(5, camera_view, CAMERA_VIEW_BYTES),
-            buffer_binding(6, lobe_sample_budget, LOBE_SAMPLE_BUDGET_BYTES),
-        ],
+        entries: composite_static_bind_group_entries(
+            params,
+            lights,
+            gi_output,
+            lobe_sample_budget,
+            camera_view,
+            reflection.bindings,
+        ),
     });
 
     LightingGpuBundle {
@@ -9637,6 +9837,7 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         camera_view,
         composite_bind_group,
         composite_material_resources: None,
+        reflection,
     }
 }
 
@@ -9717,4 +9918,18 @@ mod composite_storage_budget_tests {
             "the group 3 shadow contract must not consume a storage buffer slot"
         );
     }
+}
+
+// The environment-reflection acceptance gates read the real composite pipeline
+// (target layout, material group, shadow group, ResponseOutput) through their
+// own fixture, so they only need the production pipeline handles. Their bodies
+// live in `text/unit` per the repository's test layout rule.
+#[cfg(test)]
+mod reflection_acceptance_tests {
+    include!("../text/unit/lighting_reflection_gpu.rs");
+}
+
+#[cfg(test)]
+mod reflection_layout_tests {
+    include!("../text/unit/lighting_reflection_layout.rs");
 }
