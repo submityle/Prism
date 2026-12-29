@@ -109,11 +109,20 @@ fn item(request: DrawRequest) -> crate::PhaseItem {
 
 #[derive(Default)]
 struct Commands {
+    bind_groups: Vec<(u32, rhi::BindGroupId)>,
     vertices: Vec<(u32, BufferId, u64, Option<core::num::NonZeroU64>)>,
     draws: usize,
 }
 impl crate::MeshRecorder for Commands {
     fn set_pipeline(&mut self, _: rhi::RenderPipelineId) {}
+    fn set_render_bind_group(
+        &mut self,
+        index: u32,
+        bind_group: rhi::BindGroupId,
+        _: Vec<u32>,
+    ) {
+        self.bind_groups.push((index, bind_group));
+    }
     fn set_vertex_buffer(
         &mut self,
         slot: u32,
@@ -121,6 +130,11 @@ impl crate::MeshRecorder for Commands {
         offset: u64,
         size: Option<core::num::NonZeroU64>,
     ) {
+        assert_eq!(
+            self.bind_groups.len(),
+            2,
+            "the transform draw's surface contract must be bound before geometry"
+        );
         self.vertices.push((slot, buffer, offset, size));
     }
     fn set_index_buffer(
@@ -147,6 +161,29 @@ impl crate::MeshRecorder for Commands {
     }
 }
 
+/// The per-item groups the transform draw's surface contract requires: the
+/// canonical material group at 0 and the Material-VT group at 1, in that order.
+/// Production resolves them in `queue_stage`; this direct recording path must
+/// supply the same list or the fail-closed contract rejects it.
+fn contract_bindings() -> Vec<crate::draw::RenderBindGroupBinding> {
+    use crate::draw::{canonical, BindGroupBindingId, RenderBindGroupBinding};
+    [
+        (canonical::SURFACE_MATERIAL, canonical::SURFACE_GROUP),
+        (BindGroupBindingId(1), 1),
+    ]
+    .into_iter()
+    .map(|(identity, index)| RenderBindGroupBinding {
+        identity,
+        index,
+        bind_group: rhi::BindGroupId::from_parts(index + 1, 1),
+        dynamic_offsets: Vec::new(),
+        buffers: Vec::new(),
+        sampled_textures: Vec::new(),
+        external_owners: Vec::new(),
+    })
+    .collect()
+}
+
 fn assert_direct_row(app: &mut App, entity: Entity) -> BufferId {
     let location = app.world().entities().location(entity).unwrap();
     let render = &mut app.sub_app_mut(RenderApp).unwrap().world;
@@ -166,9 +203,19 @@ fn assert_direct_row(app: &mut App, entity: Entity) -> BufferId {
     );
     let item = item(request);
     let mut commands = Commands::default();
+    let bindings = contract_bindings();
     render
         .resource::<DrawFunctions>()
-        .call(item.draw, &item, &mut commands);
+        .call_with_bindings(item.draw, &item, &bindings, &mut commands);
+    assert_eq!(
+        commands
+            .bind_groups
+            .iter()
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>(),
+        vec![0, 1],
+        "the material and Material-VT groups must be recorded in contract order"
+    );
     assert_eq!(
         commands.vertices.last(),
         Some(&(
@@ -305,12 +352,17 @@ fn scene_generation_and_binding_removal_do_not_reuse_a_stale_draw_row() {
         .unwrap());
     render.insert_resource(transforms);
     let mut commands = Commands::default();
+    let bindings = contract_bindings();
     render
         .resource::<DrawFunctions>()
-        .call(draw, &stale, &mut commands);
+        .call_with_bindings(draw, &stale, &bindings, &mut commands);
     assert_eq!(
         commands.draws, 0,
         "old scene generation has no resident row"
+    );
+    assert!(
+        commands.vertices.is_empty(),
+        "a rejected item records no geometry"
     );
 
     app.world_mut().despawn(first);
@@ -319,10 +371,15 @@ fn scene_generation_and_binding_removal_do_not_reuse_a_stale_draw_row() {
     let render = &app.get_sub_app(RenderApp).unwrap().world;
     assert!(render.resource::<RenderTransforms>().resident.0.is_empty());
     assert_eq!(render.resource::<RenderTransforms>().draw, Some(draw));
+    let mut commands = Commands::default();
     render
         .resource::<DrawFunctions>()
-        .call(draw, &stale, &mut commands);
+        .call_with_bindings(draw, &stale, &bindings, &mut commands);
     assert_eq!(commands.draws, 0, "unbound draw closure is cleared");
+    assert!(
+        commands.vertices.is_empty(),
+        "the cleared draw must not bind geometry"
+    );
 }
 
 #[test]

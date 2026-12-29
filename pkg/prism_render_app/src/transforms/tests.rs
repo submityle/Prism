@@ -37,6 +37,27 @@ fn device() -> Arc<dyn RenderDevice + Send + Sync> {
     Arc::new(device)
 }
 
+/// The per-item groups the transform draw's surface contract requires: the
+/// canonical material group at 0 and the Material-VT group at 1, in that order.
+fn contract_bindings() -> Vec<crate::draw::RenderBindGroupBinding> {
+    use crate::draw::{canonical, BindGroupBindingId, RenderBindGroupBinding};
+    [
+        (canonical::SURFACE_MATERIAL, canonical::SURFACE_GROUP),
+        (BindGroupBindingId(1), 1),
+    ]
+    .into_iter()
+    .map(|(identity, index)| RenderBindGroupBinding {
+        identity,
+        index,
+        bind_group: rhi::BindGroupId::from_parts(index + 1, 1),
+        dynamic_offsets: Vec::new(),
+        buffers: Vec::new(),
+        sampled_textures: Vec::new(),
+        external_owners: Vec::new(),
+    })
+    .collect()
+}
+
 fn translation(bytes: &[u8], row: usize) -> [f32; 3] {
     core::array::from_fn(|axis| {
         let offset = row * STRIDE + axis * 16 + 12;
@@ -392,11 +413,20 @@ fn plugin_publishes_extracts_uploads_and_records_transform_bound_meshes() {
 fn draw_consumes_the_bound_scene_row_and_reports_unsupported_providers() {
     #[derive(Default)]
     struct Commands {
+        bind_groups: Vec<(u32, rhi::BindGroupId)>,
         vertices: Vec<(u32, rhi::BufferId, u64, Option<core::num::NonZeroU64>)>,
         draws: Vec<(core::ops::Range<u32>, core::ops::Range<u32>)>,
     }
     impl crate::MeshRecorder for Commands {
         fn set_pipeline(&mut self, _: rhi::RenderPipelineId) {}
+        fn set_render_bind_group(
+            &mut self,
+            index: u32,
+            bind_group: rhi::BindGroupId,
+            _: Vec<u32>,
+        ) {
+            self.bind_groups.push((index, bind_group));
+        }
         fn set_vertex_buffer(
             &mut self,
             slot: u32,
@@ -493,8 +523,18 @@ fn draw_consumes_the_bound_scene_row_and_reports_unsupported_providers() {
     };
     let functions = render.resource::<DrawFunctions>();
     let expected_row = transforms.source.rows[&request.scene];
+    let bindings = contract_bindings();
     let mut commands = Commands::default();
-    functions.call(item.draw, &item, &mut commands);
+    functions.call_with_bindings(item.draw, &item, &bindings, &mut commands);
+    assert_eq!(
+        commands
+            .bind_groups
+            .iter()
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>(),
+        vec![0, 1],
+        "the transform draw records its surface contract before geometry"
+    );
     assert_eq!(
         commands.vertices.last().unwrap(),
         &(
@@ -506,11 +546,16 @@ fn draw_consumes_the_bound_scene_row_and_reports_unsupported_providers() {
     );
     assert_eq!(commands.draws, vec![(0..6, 0..1)]);
     item.scene = scene(3, 2);
-    functions.call(item.draw, &item, &mut commands);
+    let mut commands = Commands::default();
+    functions.call_with_bindings(item.draw, &item, &bindings, &mut commands);
     assert_eq!(
         commands.draws.len(),
-        1,
+        0,
         "a reused slot cannot consume another generation's row"
+    );
+    assert!(
+        commands.vertices.is_empty(),
+        "a rejected item records no geometry"
     );
     render.insert_resource(transforms);
 }

@@ -391,12 +391,29 @@ impl RenderTransforms {
             // Clear a previous closure's retained views even after all bindings
             // disappear; its stable id may still be referenced by recorded work.
             if let Some(id) = self.draw {
-                functions.replace(id, |_, _| {});
+                // `DrawFunctions::replace` keeps the id's binding contract, and
+                // a contract-carrying draw is recorded through
+                // `BoundMeshRecorder`, which requires the pipeline to be bound
+                // before the function returns. Binding it here is NOT a draw and
+                // grants no data: the cleared closure still records zero
+                // geometry, exactly as the empty closure did, but it no longer
+                // aborts the whole frame through the recorder invariant.
+                functions.replace(id, |item: &crate::PhaseItem, ctx: &mut dyn crate::MeshRecorder| {
+                    ctx.set_pipeline(item.pipeline);
+                });
             }
             return;
         }
         let rows = self.source.rows.clone();
         let draw = move |item: &crate::PhaseItem, ctx: &mut dyn crate::MeshRecorder| {
+            // The transform draw keeps the canonical surface binding contract
+            // (frame routing reads it), so it is recorded through
+            // `BoundMeshRecorder`, which asserts the pipeline was bound. Binding
+            // it up front is NOT a draw and does not relax any check: every
+            // rejection below still returns without recording geometry, and the
+            // missing/foreign binding groups are still rejected by
+            // `RegisteredDrawFunction` before this closure runs.
+            ctx.set_pipeline(item.pipeline);
             let (buffer, offset, stride) = match resident.0.get(&item.scene) {
                 Some(Ok(binding)) => {
                     let Some(buffer) = binding.column.buffer_id() else {
@@ -447,7 +464,6 @@ impl RenderTransforms {
             {
                 return;
             }
-            ctx.set_pipeline(item.pipeline);
             for (slot, &buffer) in item.vertices.iter().enumerate() {
                 let offset = if slot + 1 == item.vertices.len() {
                     offset
