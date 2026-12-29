@@ -588,6 +588,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
             particle,
             None,
             None,
+            None,
             stats,
         )
     }
@@ -618,6 +619,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
             lighting_context,
             trace,
             particle,
+            None,
             None,
             Some(context),
             stats,
@@ -654,6 +656,51 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
             lighting_context,
             trace,
             particle,
+            None,
+            Some(native_frame),
+            Some(context),
+            stats,
+        )
+    }
+
+    /// Production window driver with the native frame lifecycle attached and
+    /// one trace per camera view.
+    ///
+    /// Window presentation used to run frame work (trace, candidate build and
+    /// GI) only for the first window driven in a frame
+    /// (`frame_work = receipt.first_submission.is_none()`), because a frame
+    /// owned one frame-global GI trace and one GI output. With per-view GI every
+    /// routed window camera owns its own recorder and its own composite output,
+    /// so the first-window gate no longer applies to camera views.
+    pub(crate) fn drive_with_surface_views_native_and_view_traces(
+        &mut self,
+        runtime: &RenderRuntime<I>,
+        requests: &WindowRenderRequests<I>,
+        overrides: &WindowRenderQueues,
+        queues: &RenderQueues,
+        functions: &DrawFunctions,
+        lighting_context: Option<(&LightingGpuState<I>, &LightingPlan)>,
+        trace: Option<TraceGraphRecorder>,
+        view_traces: &BTreeMap<crate::lighting_trace_gpu::GiViewKey, TraceGraphRecorder>,
+        particle: Option<&crate::particle::ParticleGpuState>,
+        native_frame: &mut crate::NativeFrameExecution,
+        context: SurfaceViewDriveContext<'_, I>,
+        stats: &mut RenderFrameStats,
+    ) -> WindowDriveReceipt
+    where
+        I::Device: Send + Sync + 'static,
+        I::Queue: FrameSync,
+    {
+        self.drive_internal(
+            runtime,
+            requests,
+            overrides,
+            queues,
+            functions,
+            lighting_context,
+            trace,
+            particle,
+            Some(view_traces),
             Some(native_frame),
             Some(context),
             stats,
@@ -670,6 +717,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
         lighting_context: Option<(&LightingGpuState<I>, &LightingPlan)>,
         trace: Option<TraceGraphRecorder>,
         particle: Option<&crate::particle::ParticleGpuState>,
+        view_traces: Option<&BTreeMap<crate::lighting_trace_gpu::GiViewKey, TraceGraphRecorder>>,
         mut native_frame: Option<&mut crate::NativeFrameExecution>,
         mut context: Option<SurfaceViewDriveContext<'_, I>>,
         stats: &mut RenderFrameStats,
@@ -780,6 +828,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                 functions,
                 lighting_context,
                 trace.clone(),
+                view_traces,
                 particle,
                 context.as_mut(),
                 native_frame.as_deref_mut(),
@@ -824,6 +873,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
         functions: &DrawFunctions,
         lighting_context: Option<(&LightingGpuState<I>, &LightingPlan)>,
         trace: Option<TraceGraphRecorder>,
+        view_traces: Option<&BTreeMap<crate::lighting_trace_gpu::GiViewKey, TraceGraphRecorder>>,
         particle: Option<&crate::particle::ParticleGpuState>,
         mut context: Option<&mut SurfaceViewDriveContext<'_, I>>,
         mut native_frame: Option<&mut crate::NativeFrameExecution>,
@@ -1052,6 +1102,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
             .map(|context| context.texture_imports.clone())
             .unwrap_or(empty_imports);
         let mut inputs = Vec::new();
+        let mut view_trace_slots: Vec<Option<TraceGraphRecorder>> = Vec::new();
         let needs_upscaler = context.as_deref().is_some_and(|context| {
             context.cameras.iter().any(|camera| {
                 (match camera.surface.target {
@@ -1131,33 +1182,56 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                             .into(),
                     )
                 })?;
+                let own_trace = view_traces.and_then(|traces| {
+                    view_trace_key(traces.keys().copied(), camera.camera())
+                        .and_then(|key| traces.get(&key).map(|recorder| (key, recorder.clone())))
+                });
                 let mut lighting = if let Some((state, plan)) = lighting_context {
-                    Some(
-                        state
-                            .target_pass(
-                                plan,
-                                target,
-                                runtime,
-                                camera.surface.view_position,
-                                material_buffers
-                                    .expect("validated canonical material snapshots"),
-                                registered_response_wgsl.as_deref(),
-                            )
-                            .ok_or_else(|| {
-                                WindowRenderError::Graph(
-                                    "lighting plan has no target-aware surface-view composite binding"
-                                        .into(),
-                                )
-                            })?,
-                    )
+                    let pass = match own_trace {
+                        Some((key, _)) => state.target_pass_for_view(
+                            plan,
+                            key,
+                            target,
+                            runtime,
+                            camera.surface.view_position,
+                            material_buffers
+                                .expect("validated canonical material snapshots"),
+                            registered_response_wgsl.as_deref(),
+                        ),
+                        None => state.target_pass(
+                            plan,
+                            target,
+                            runtime,
+                            camera.surface.view_position,
+                            material_buffers
+                                .expect("validated canonical material snapshots"),
+                            registered_response_wgsl.as_deref(),
+                        ),
+                    };
+                    Some(pass.ok_or_else(|| {
+                        WindowRenderError::Graph(
+                            "lighting plan has no target-aware surface-view composite binding"
+                                .into(),
+                        )
+                    })?)
                 } else {
                     None
                 };
-                if !frame_work {
+                // Per-view GI: whether this view traces is decided by its own
+                // recorder, not by the frame's first-window gate. The legacy
+                // single-trace path keeps that gate because a frame owned one
+                // trace and one GI output.
+                if view_traces.is_none() && !frame_work {
                     if let Some(pass) = lighting.as_mut() {
                         pass.run_gi = false;
                     }
                 }
+                let traces_gi = lighting.as_ref().is_some_and(|pass| pass.run_gi);
+                view_trace_slots.push(if traces_gi {
+                    own_trace.map(|(_, recorder)| recorder)
+                } else {
+                    None
+                });
                 inputs.push(crate::frame::SurfaceViewGraphInput {
                     camera: camera.camera(),
                     order: camera.surface.order,
@@ -1173,7 +1247,24 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                 });
             }
         }
-        let prepared = if let Some(fabric_device) = fabric_device {
+        let prepared = if view_traces.is_some() {
+            crate::frame::prepare_surface_view_graph_with_view_traces(
+                &gpu.target,
+                queues,
+                functions,
+                lighting,
+                &mut view_trace_slots,
+                &inputs,
+                &imports,
+                fabric_frame,
+                fabric_device,
+                crate::TaaOutput::Window(id.0),
+                // Window presentation builds its graph with no caster context,
+                // so the composite keeps its 1x1 fallback (unshadowed `1.0`).
+                // The offscreen and texture-target paths own the shadow pass.
+                None,
+            )
+        } else if let Some(fabric_device) = fabric_device {
             crate::frame::prepare_surface_view_graph_with_fabric(
                 &gpu.target,
                 queues,
@@ -1543,6 +1634,24 @@ fn publish_winit<I>(
         }
     }
 }
+
+/// Key of the per-view trace that belongs to `camera`.
+///
+/// The revision in [`crate::lighting_trace_gpu::GiViewKey`] is deliberately not
+/// part of the comparison: a window surface is rebuilt from the swapchain every
+/// frame while a trace slot is keyed by the camera and the scene radiance
+/// revision. Matching the full key would miss every recorder whose revision
+/// moved and silently drop that view back to an unlit composite.
+fn view_trace_key(
+    keys: impl IntoIterator<Item = crate::lighting_trace_gpu::GiViewKey>,
+    camera: prism_ecs::prelude::Entity,
+) -> Option<crate::lighting_trace_gpu::GiViewKey> {
+    keys.into_iter().find(|key| key.camera == Some(camera))
+}
+
+#[cfg(test)]
+#[path = "../text/unit/presentation_view_trace_key.rs"]
+mod view_trace_key_tests;
 
 #[cfg(test)]
 mod tests;

@@ -1193,7 +1193,11 @@ pub(crate) fn execute_frame<I>(
     let submitted_before = stats.frames_submitted;
     let skipped_before = stats.frames_skipped;
     let failed_before = stats.frames_failed;
-    let window_receipt = windows.drive_with_surface_views_native(
+    // Window cameras own their GI trace like every other camera view: the
+    // presentation path looks each routed camera up in this map instead of
+    // borrowing the frame's first recorder and gating the rest on
+    // `frame_work`.
+    let window_receipt = windows.drive_with_surface_views_native_and_view_traces(
         runtime,
         &requests,
         &overrides,
@@ -1201,6 +1205,7 @@ pub(crate) fn execute_frame<I>(
         &functions,
         lighting_available.then_some((&*lighting_gpu, &plan.plan)),
         trace.clone(),
+        &view_recorders,
         particle.as_ref().map(|value| &**value),
         &mut native_frame,
         crate::presentation::SurfaceViewDriveContext {

@@ -180,6 +180,48 @@ fn a_repeated_key_reuses_the_frame_trace_instead_of_dispatching_twice() {
     assert_eq!(state.trace_view_slots(), 1);
 }
 
+/// A window surface is rebuilt from the swapchain every frame while its camera
+/// identity and the scene radiance revision stay put. The per-view slots must
+/// follow that camera, not the frame: otherwise every present reallocates the
+/// upload slot and the hit output.
+#[test]
+fn a_stable_camera_keeps_one_slot_across_frames_like_a_rebuilt_window_surface() {
+    let (device, queue) = null_pair();
+    let erased: Arc<dyn RenderDevice + Send + Sync> = device.clone();
+    let mut state = LightingTraceState::default();
+    let input = scene(vec![101, 102], 2);
+    let surfaces = surfaces();
+    let keys = [GiViewKey::new(camera(1), 5), GiViewKey::new(camera(2), 5)];
+    let mut capacity = None;
+    for frame_index in 1..=4 {
+        let views: Vec<_> = keys
+            .iter()
+            .map(|key| request(*key, &input, &surfaces))
+            .collect();
+        let trace = state.prepare_views(GiFrameInput {
+            views: &views,
+            frame_index,
+            device_generation: 7,
+            device: Arc::clone(&erased),
+            queue: &queue,
+            material_evaluator: None,
+            budget: GiViewBudget::default(),
+        });
+        assert_eq!(trace.diagnostics.views_traced, 2, "frame {frame_index}");
+        assert_eq!(
+            trace.diagnostics.retired_this_frame, 0,
+            "frame {frame_index}: a rebuilt surface must not retire a live view"
+        );
+        assert_eq!(state.trace_view_slots(), 2, "frame {frame_index}");
+        let live = state.output_snapshot_capacity().0;
+        assert_eq!(
+            capacity.get_or_insert(live),
+            &live,
+            "frame {frame_index}: the hit output pool must not grow per frame"
+        );
+    }
+}
+
 #[test]
 fn the_view_budget_refuses_extra_views_visibly() {
     let (device, queue) = null_pair();

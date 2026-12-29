@@ -225,6 +225,7 @@ fn native_particle_multi_output_case(first: FirstParticleOutput) {
                         &functions,
                         None,
                         None,
+                        None,
                         Some(&particle),
                         Some(&mut context),
                         None,
