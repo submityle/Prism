@@ -156,8 +156,12 @@ unsafe impl<T: Resource> SystemParam for Res<'_, T> {
         let world: &'w World = unsafe { world.world() };
         // SAFETY: `state` is the id minted for `T` in `init_state`; the declared
         // read guarantees no `ResMut<T>` aliases it.
-        let ptr = unsafe { world.resources().get_ptr::<T>(*state) }
-            .expect("Res<T>: resource not present in world");
+        let ptr = unsafe { world.resources().get_ptr::<T>(*state) }.unwrap_or_else(|| {
+            panic!(
+                "Res<{}>: resource not present in world",
+                core::any::type_name::<T>()
+            )
+        });
         // SAFETY: `ptr` points at the live `T` inside the resource store, which
         // outlives `'w`; our declared read means no `&mut T` is live.
         let value = unsafe { &*ptr };
@@ -221,8 +225,12 @@ unsafe impl<T: Resource> SystemParam for ResMut<'_, T> {
         let world: &'w World = unsafe { world.world() };
         // SAFETY: `state` is the id minted for `T`; our declared exclusive write
         // means no other borrow of this resource is live.
-        let ptr = unsafe { world.resources().get_ptr::<T>(*state) }
-            .expect("ResMut<T>: resource not present in world");
+        let ptr = unsafe { world.resources().get_ptr::<T>(*state) }.unwrap_or_else(|| {
+            panic!(
+                "ResMut<{}>: resource not present in world",
+                core::any::type_name::<T>()
+            )
+        });
         // SAFETY: `ptr` is the sole live route to this resource's `T` (exclusive
         // write declared), so promoting it to `&mut T` for `'w` is sound.
         let value = unsafe { &mut *ptr };
