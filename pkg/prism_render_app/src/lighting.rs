@@ -4,6 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use prism_ecs::prelude::{Entity, Res, ResMut, Resource};
 use prism_ecs::world::World;
 use prism_render_architecture::abi::GenerationalHandle;
+use prism_render_architecture::history::{HistoryEpochs, InvalidationMask};
 use prism_render_architecture::lighting::contract::{
     BudgetCompiler, ChangeFields, ChangeJournal, GiCandidateAvailability, GiCandidateRejection,
     LightingPlan, PlanCaps, RecipeExecution, RecipeId, RejectionExplanation, SceneStats, Tier,
@@ -1731,6 +1732,87 @@ fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// The sample-count cap for one surface's accumulated GI history.
+///
+/// The blend weight is `n / (n + 1)`, so the cap fixes both the steady-state
+/// responsiveness (`1 / (cap + 1)`) and the memory the history needs: the
+/// fourth channel of each slot can stay unused instead of holding `n`.
+pub(crate) const GI_TEMPORAL_SAMPLE_CAP: u32 = 8;
+
+/// Version of the GI temporal blend math.
+///
+/// Bumping this discards every accumulated history slot, which is what keeps a
+/// change to the blend from silently mixing two different estimators.
+pub(crate) const GI_TEMPORAL_SHADER_VERSION: u32 = 1;
+
+/// The history epochs that force a GI history reset.
+///
+/// GI radiance is indexed by stable surface identity and carries no camera
+/// term, so a camera cut and an origin rebase deliberately do *not* appear here:
+/// the radiance of a surface is equally valid from any viewpoint. Scene,
+/// lighting, and material changes do, because they change the quantity being
+/// accumulated.
+pub(crate) const GI_TEMPORAL_INVALIDATING: InvalidationMask = InvalidationMask::from_bits(
+    InvalidationMask::SCENE.0
+        | InvalidationMask::LIGHTING.0
+        | InvalidationMask::MATERIAL.0
+        | InvalidationMask::SHADER_VERSION.0,
+);
+
+/// One surface's cached GI history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GiHistorySlot {
+    /// The stable surface identity the cached radiance belongs to.
+    pub surface: u64,
+    /// Accumulated scene-linear radiance.
+    pub radiance: [f32; 3],
+    /// How many frames are already accumulated (`1..=GI_TEMPORAL_SAMPLE_CAP`).
+    pub samples: u32,
+}
+
+/// The result of one temporal accumulation step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GiHistoryStep {
+    /// Radiance after the blend.
+    pub radiance: [f32; 3],
+    /// Sample count after the blend (`1..=GI_TEMPORAL_SAMPLE_CAP`).
+    pub samples: u32,
+}
+
+/// Blends this frame's GI radiance into a surface's cached history.
+///
+/// The history is reused only when it belongs to the same stable surface and no
+/// invalidating epoch moved since it was cached; every other case restarts the
+/// accumulation, so a stale slot can never leak into a different surface.
+/// The blend is the exponential moving average `w = n / (n + 1)` with a sample
+/// cap, which is exactly the arithmetic the GPU blend pass performs.
+#[must_use]
+pub(crate) fn accumulate_gi_history(
+    history: Option<GiHistorySlot>,
+    current: [f32; 3],
+    surface: u64,
+    epochs: HistoryEpochs,
+    cached_epochs: HistoryEpochs,
+    cached_shader_version: u32,
+) -> GiHistoryStep {
+    let invalidated = epochs.diff(cached_epochs).intersects(GI_TEMPORAL_INVALIDATING)
+        || cached_shader_version != GI_TEMPORAL_SHADER_VERSION;
+    let reusable = !invalidated
+        && history.is_some_and(|slot| slot.surface == surface && slot.samples > 0);
+    let (previous, samples_before) = match history {
+        Some(slot) if reusable => (
+            slot.radiance,
+            slot.samples.min(GI_TEMPORAL_SAMPLE_CAP),
+        ),
+        _ => ([0.0; 3], 0),
+    };
+    let weight = samples_before as f32 / (samples_before as f32 + 1.0);
+    GiHistoryStep {
+        radiance: add(scale(previous, weight), scale(current, 1.0 - weight)),
+        samples: (samples_before + 1).min(GI_TEMPORAL_SAMPLE_CAP),
+    }
+}
+
 #[cfg(test)]
 mod lighting_input_defaults_tests {
     use super::*;
@@ -2423,4 +2505,11 @@ mod radiance_tests {
             )
         );
     }
+}
+
+/// D1 coverage for [`accumulate_gi_history`] and the temporal constants it
+/// obeys. The body lives in `text/unit` per the repository's test layout rule.
+#[cfg(test)]
+mod gi_temporal_history_tests {
+    include!("../text/unit/gi_temporal_history.rs");
 }
