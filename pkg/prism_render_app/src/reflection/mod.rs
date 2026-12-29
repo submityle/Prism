@@ -1,11 +1,11 @@
 //! `CPU`-baked environment lighting for the composite reflection channel.
 //!
-//! The composite lighting kernel currently evaluates three indirect channels:
-//! direct lighting, the GI irradiance reservoir (`gi[]`), and a reflection
-//! channel that is still hard-coded to `vec3<f32>(0.0)`. This module starts the
-//! reflection provider that fills it, following design §8.2 (a provider must
-//! own one estimator, not stack a second copy of the same energy) and §15.1
-//! (`D1` is a `CPU` oracle, `D2` is a physical `GPU` readback).
+//! The composite lighting kernel evaluates three indirect channels: direct
+//! lighting, the GI irradiance reservoir (`gi[]`), and the reflection channel
+//! this module fills (it used to be a hard-coded `vec3<f32>(0.0)`). The provider
+//! is an estimator of its own, following design §8.2 (a provider must own one
+//! estimator, not stack a second copy of the same energy) and §15.1 (`D1` is a
+//! `CPU` oracle, `D2` is a physical `GPU` readback).
 //!
 //! The provider is the split sum of `recipe_backend::execute_probe_split_sum`
 //! (`pkg/prism_render_architecture/src/lighting/recipe_backend.rs:421`):

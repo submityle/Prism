@@ -136,3 +136,41 @@
 1. **shadow**：depth-only caster → cascade/spot map → composite 逐像素 PCF 替换 `light.visibility` 标量；验收：visibility 图与 CPU oracle 逐像素一致 + HDR 与 reference_pt 对拍。
 2. **reflection**：给 `ProbeSplitSum` 注册 GPU provider（prefiltered env cube + DFG LUT），填上 composite 的 reflection 通道；验收：固定 roughness 序列的 GPU readback 与 split-sum oracle 一致。
 3. **GI per-view**：把 trace/reservoir 提到 per-view，去掉 `run_gi=false`；验收：双相机各派发一次 GI。
+
+## 9. 2026-12-30 检查点：8.3 的 shadow / reflection / GI per-view 全部接线后的实测状态
+
+本节只写实测与代码位置，不含推断。§8 保留为 2026-12-29 的历史口径。
+
+### 9.1 执行证据
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| `prism_render_app` lib | `cargo test -p prism_render_app --lib` | **1239 passed / 0 failed / 790.80s**（Apple M2 Metal，含真机 GPU 用例） |
+| `prism_render_architecture` lib | `cargo test -p prism_render_architecture --lib` | **11903 passed / 0 failed / 40.12s** |
+| `prism_render_material` lib | `cargo test -p prism_render_material --lib` | **1128 passed / 0 failed / 11.10s** |
+| `prism_render_shading` lib | `cargo test -p prism_render_shading --lib` | **3522 passed / 0 failed / 6 ignored / 34.58s** |
+| `prism_render_material_authoring` lib | `cargo test -p prism_render_material_authoring --lib` | **21 passed / 0 failed** |
+| recovery 定向（真机） | `cargo test -p prism_render_app --lib -- recovery:: --test-threads=1` | **15 passed / 0 failed** |
+| 设备丢失/恢复回归 | `-- device_loss::` / `-- transforms::` | 2/0、22/0 |
+
+§8 记录的 `1066 passed / 67 failed`、`11892 / 9` 已全部关闭；关闭过程里修掉的两个真 bug 见 9.3。
+
+### 9.2 §8.3 五条缺口的现状
+
+1. **shadow（已接线，仅 directional）**：`pkg/prism_render_app/src/shadow/{mod,cascade,caster,composite,frame,map}.rs` + `src/shaders/shadow_caster.wgsl`；render graph 插 depth-only caster pass（显式 `DepthLoadOp::Clear(1.0)`，与 reversed-Z 主通道的清 0 不同），composite 在 group 3 采样级联图并把 `clamp(light.visibility,0,1) * shadow_visibility(...)` 乘进 directional 分支。`target_pass` 默认绑中性 fallback group（独立零初始化 uniform/matrix 缓冲、`cascade_count = 0` 时 shader 提前返回 1.0），只有真插入 caster pass 的帧才升级成 live group。证据：`pkg/prism_render_app/text/unit/shadow_gpu.rs`（整帧 `caster_draws == 2*layer_count`、遮挡像素 ×4 变暗、跨 cascade 边界 9 采样无亮缝）+ shadow 单测 46/0。
+2. **reflection（已接线，CPU bake + GPU split-sum）**：`src/reflection/{mod,bake,env,composite,resources}.rs`；composite group 0 追加 binding 2/3/7/8/9（不新增 bind group，保持 baseline `max_bind_groups = 4`，storage 仍 row=8 / bindless=9，采样纹理 12→14 ≤ 16）。单次散射 `prefiltered(R, lod) · (F0·scale + bias)`、多次散射 `E(N)/π · F_ms · (1 − E_ss)` 取自 `recipe_backend::execute_probe_split_sum` 与 `particle::ggx_energy_compensation` 的同一表达式；env cube / irradiance cube 在 CPU 上按 reference 的同一求和顺序烘焙，使 D1 比的是 shader 而不是 filter 宽度。无环境时 `flags = 0`，函数首行返回 0，与接线前逐位相同。D2：白炉 0.99975～0.99994；roughness 0.05→1.0 单调不增 0.4003→0.3320；`PRISM_REQUIRE_GPU=1 ... -- reflection` 29/0。
+3. **GI per-view（已接线）**：`TraceViewSlot` 按 `(camera, revision)` 持有一份 hit output / upload slot / scatter buffer，`prepare_views` 同帧复用，视图消失或 generation 变化即退休；`GiViewBudget{max_views,max_rays}` 达上限记 `SkippedBudget(ViewCount|RayCount)` 而不是静默降级。`run_gi=false` 的“只服务首个光照相机”限制只在“一帧只有一份 trace”的历史入口保留，窗口/多相机路径已按 view 派发。证据：`text/unit/lighting_gpu_view_lanes.rs`（双相机拿到两个不同 `gi_output` BufferId/bind group，同相机复用同一 lane）+ `lighting_trace_gpu::tests` 121/0。
+4. **temporal 与降噪**：仍然缺。两个 GPU 光照文件都没有 history 命中/重投影；`GiDiagnostics` 只统计派发。
+5. **正式 AOV/EXR 导出**：仍然缺。`target.rs` 只有 64B/px 的 response 中间产物。
+
+### 9.3 本轮修掉的两个真 bug
+
+- **glint / 各向异性镜面 lobe 恒为零**（`7d4394e7bb`）：`directional_codegen/transport.rs` 的 `emit_glint_reflection_lobe` 与 `emit_anisotropic_reflection_lobe` 把 Smith 可见性写成 `select(1.0e6, lambda, cos <= 1e-6)`；WGSL `select(f,t,cond)` 在 cond 为真时返回 `t`，于是**非掠射**分支拿到 `1e6` 的 lambda backstop（应为 `select(lambda, 1.0e6, cos <= 1.0e-6)`，同文件 `emit_layer_geometry` 的 `layer_lv/layer_ll` 本来是对的）。探针：`layer_rplv = layer_rqlv = layer_rpll = layer_rqll = 1e6`（正常入射应为 0）⇒ `layer_rr = 9.7e-9`（应 0.01943）。修后真机 GPU 与 CPU 一致（`max_abs = 1.33e-3`、`max_rel = 6.62e-4`），`-- directional_layered_tests` 26/0。
+- **设备恢复永久卡在 `Recovering`**（`fe68a26e1d`）：`systems.rs:370-377` 的 `drive_render_schedule` 在恢复帧直接 return、整帧不跑 `Render` 调度，而 `extract_native_geometry`/`prepare_native_geometry_gpu` 正挂在 `RenderSystems::Extract`，于是 geometry 冻在丢设备前的 delta，`rebuild_post_startup_resources` 又无条件要求 full snapshot ⇒ 互相等待、attempts 只增不减。修法：恢复帧内用 `crate::extract_geometry_projection(&SceneRegistry, true)` 现算权威投影；`accept_{scene,geometry}_projection_for_device` 在本代 GPU 状态已 prepared 时接受合法 delta；延后门改成“每代最多延后一次”（`state.deferred_generation != Some(gen)`），超时硬报错而非静默自旋。
+
+### 9.4 下一阶段门（按顺序，每项都要有物理 GPU 证据）
+
+1. **temporal**：GI/reflection 的 history 复用 + 重投影（含 disocclusion 判定与 motion vector），验收：静止相机下 8 帧后噪声方差相对单帧下降、移动相机无拖影（与单帧 reference 逐像素对拍）。
+2. **AOV/EXR**：直接光/间接光/反射/阴影 visibility 分通道导出，验收：各通道之和等于合成 HDR（容差内）。
+3. **many-light**：punctual/spot 聚类 + 重要性采样（今天 composite 是 ≤1024 directional 的线性循环），验收：>1024 灯时每像素耗时与参考图都不退化。
+4. **shadow 覆盖**：目前只有 directional 级联；spot/point 仍走标量 `light.visibility`。
