@@ -313,6 +313,33 @@ fn prepare_scalar(
     if !h.is_finite() || h <= 0.0 || !impulse.is_finite() {
         return Err(BoundedPdFailure::NonFiniteImpulse);
     }
+    // Reflected rotor inertia is an internal mass on this coordinate, so the
+    // same generalized impulse changes the endpoints by `W' / W`, not `1`.
+    // The effort cap still acts on the impulse, never on this factor.
+    let body_share = joint.joint_armature.map_or(1.0, |armature| {
+        if armature.inertia() == 0.0 {
+            return 1.0;
+        }
+        let mut w = 0.0;
+        for (side, &slot) in slots.iter().enumerate() {
+            if !view.is_dynamic(slot) {
+                continue;
+            }
+            let mass = view.mass_props[slot];
+            let orientation = view.orientations[slot];
+            w += coordinate.linear[side].dot(
+                inv_mass_world(mass.inv_mass, orientation).as_dmat3()
+                    * coordinate.linear[side],
+            ) + coordinate.angular[side].dot(
+                inv_inertia_world(mass.inv_inertia, orientation).as_dmat3()
+                    * coordinate.angular[side],
+            );
+        }
+        (1.0 + armature.inertia() * w).recip()
+    });
+    if !body_share.is_finite() {
+        return Err(BoundedPdFailure::NonFiniteImpulse);
+    }
     let mut linear = [Vec3::ZERO; 2];
     let mut angular = [Vec3::ZERO; 2];
     for (side, &slot) in slots.iter().enumerate() {
@@ -327,6 +354,8 @@ fn prepare_scalar(
         angular[side] = (inv_inertia_world(mass.inv_inertia, orientation).as_dmat3()
             * (coordinate.angular[side] * impulse))
             .as_vec3();
+        linear[side] *= body_share as f32;
+        angular[side] *= body_share as f32;
     }
     let load_linear = (coordinate.linear[0] * impulse).as_vec3();
     let load_angular = (coordinate.pure_angular_a * impulse).as_vec3();

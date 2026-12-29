@@ -5,6 +5,10 @@
 //! substep. It is integrated with backward Euler, so the discrete equation for
 //! one row is `qd_new = qd - h * coefficient * qd_new`; rows that share a body
 //! are factored together because the endpoint identity matrices couple them.
+//! A joint's reflected inertia (`armature`) is added in parallel to that row's
+//! generalized inertia, so the row uses `W' = 1 / (1 / W + armature)` with
+//! `W = J M^-1 J^T`; the added diagonal is an exact mass term, not a decay
+//! approximation, and it never changes either body's mass properties.
 //!
 //! # Atomicity
 //!
@@ -32,7 +36,7 @@
 use super::bounded_pd::{coordinate_kinematics, Coordinate, KinematicsFailure, Recyclable};
 use super::rigid::{inv_inertia_world, inv_mass_world};
 use crate::dynamics::assembly::JointLoadAccumulator;
-use crate::joint::{JointDampingFailure, JointHandle, JointStorage};
+use crate::joint::{JointArmature, JointDampingFailure, JointHandle, JointStorage};
 use crate::state::storage::BodyStorage;
 use crate::state::view::BodySolverView;
 use glam::{DVec3, Vec3};
@@ -76,6 +80,11 @@ struct Row {
     pure_angular_a: DVec3,
     speed: f64,
     damping: f64,
+    /// Reflected inertia added to this coordinate's generalized inertia.
+    armature: Option<JointArmature>,
+    /// Unaugmented `J M^-1 J^T` of this row, captured while factoring so the
+    /// body share of the solved impulse can be separated from the rotor's.
+    w_ii: f64,
     /// Endpoint is a dynamic, awake body whose velocity this pass may write.
     awake: [bool; 2],
     /// Validation diagnostic for the current batch, if any.
@@ -169,6 +178,8 @@ pub(super) fn apply(
             pure_angular_a: DVec3::ZERO,
             speed: 0.0,
             damping: policy.coefficient(),
+            armature: joint.joint_armature,
+            w_ii: 0.0,
             awake: [false; 2],
             failure: None,
             impulse: 0.0,
@@ -335,7 +346,10 @@ fn fill(row: &mut Row, coordinate: Coordinate, view: &BodySolverView<'_>) {
         row.speed += coordinate.linear[side].dot(view.linear_velocities[slot].as_dvec3())
             + coordinate.angular[side].dot(view.angular_velocities[slot].as_dvec3());
     }
-    if !row.speed.is_finite() || !row.damping.is_finite() || row.damping < 0.0 {
+    if !row.speed.is_finite()
+        || !row.damping.is_finite()
+        || row.damping < 0.0
+    {
         row.failure = Some(JointDampingFailure::NonFiniteImpulse);
     }
 }
@@ -372,17 +386,29 @@ fn solve_component(
 
     for (i, &row_i) in component.iter().enumerate() {
         let b_i = (h * rows[row_i].damping).sqrt();
+        let mut w_ii = 0.0;
         for (j, &row_j) in component.iter().enumerate().take(i + 1) {
             let b_j = (h * rows[row_j].damping).sqrt();
             let weight = coupling(view, &rows[row_i], &rows[row_j]);
-            let diagonal = if i == j { 1.0 } else { 0.0 };
-            let value = diagonal + b_i * b_j * weight;
+            // Armature is a mass term on this row's own coordinate only, so it
+            // replaces that row's diagonal weight with the parallel sum of the
+            // body inertia and the reflected inertia.
+            let value = if i == j {
+                w_ii = weight;
+                let augmented = rows[row_i]
+                    .armature
+                    .map_or(weight, |armature| armature.effective_inverse_mass(weight));
+                1.0 + b_i * b_i * augmented
+            } else {
+                b_i * b_j * weight
+            };
             if !value.is_finite() {
                 return Err(ComponentFailure::Singular);
             }
             matrix[i * n + j] = value;
             matrix[j * n + i] = value;
         }
+        rows[row_i].w_ii = w_ii;
     }
 
     // Cholesky in the lower triangle.
@@ -433,6 +459,20 @@ fn solve_component(
         }
         row.impulse = impulse;
         row.active = impulse != 0.0;
+        // The rotor carries part of the generalized impulse internally; only
+        // the remaining body share changes the endpoints' velocities. Without
+        // armature this factor is exactly one.
+        let body_share = row.armature.map_or(1.0, |armature| {
+            if armature.inertia() == 0.0 {
+                1.0
+            } else {
+                (1.0 + armature.inertia() * row.w_ii).recip()
+            }
+        });
+        let body_impulse = impulse * body_share;
+        if !body_impulse.is_finite() {
+            return Err(ComponentFailure::NonFinite);
+        }
         for side in 0..2 {
             if !row.awake[side] {
                 continue;
@@ -441,10 +481,10 @@ fn solve_component(
             let mass = view.mass_props[slot];
             let orientation = view.orientations[slot];
             row.delta_linear[side] = (inv_mass_world(mass.inv_mass, orientation).as_dmat3()
-                * (row.linear[side] * impulse))
+                * (row.linear[side] * body_impulse))
                 .as_vec3();
             row.delta_angular[side] = (inv_inertia_world(mass.inv_inertia, orientation).as_dmat3()
-                * (row.angular[side] * impulse))
+                * (row.angular[side] * body_impulse))
                 .as_vec3();
         }
         row.load_linear = (row.linear[0] * impulse).as_vec3();

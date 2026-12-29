@@ -16,6 +16,7 @@
 //! code**.
 
 pub mod anchor;
+pub mod armature;
 pub mod bounded_pd;
 pub mod damping;
 pub mod desc;
@@ -29,6 +30,7 @@ pub mod revolute;
 pub mod swing_twist;
 
 pub use anchor::JointAnchor;
+pub use armature::{JointArmature, JointArmatureError};
 pub use bounded_pd::{
     AxisPd, BoundedPd, BoundedPdChart, BoundedPdError, BoundedPdFailure, BoundedPdLaw, ScalarPd,
 };
@@ -170,6 +172,11 @@ pub struct Joint {
     /// velocity.
     #[cfg_attr(feature = "serialize", serde(default))]
     pub joint_damping_failure: Option<JointDampingFailure>,
+    /// Reflected rotor inertia on this joint's own coordinate, added to the
+    /// generalized inertia seen by damping, drives, and limit projections.
+    /// It never changes a body's mass properties or the joint's limits.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub joint_armature: Option<JointArmature>,
     /// World-owned continuous angular history and substep XPBD multiplier.
     /// Cloned by full snapshots; never shared with another joint or solver.
     #[cfg_attr(feature = "serialize", serde(default))]
@@ -202,6 +209,7 @@ impl Joint {
             bounded_pd_failure: None,
             joint_damping: desc.joint_damping,
             joint_damping_failure: None,
+            joint_armature: desc.joint_armature,
             gear_state: GearJointState::default(),
             revolute_state: RevoluteJointState::default(),
             limit_kick: LimitKick::default(),

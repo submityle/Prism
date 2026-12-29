@@ -10,6 +10,7 @@
 //! code**.
 
 use crate::joint::anchor::JointAnchor;
+use crate::joint::armature::JointArmature;
 use crate::joint::bounded_pd::BoundedPd;
 use crate::joint::damping::JointDamping;
 use crate::joint::kind::{
@@ -45,6 +46,12 @@ pub struct JointDesc {
     /// Physical scalar viscous damping, independent of motor policy.
     #[cfg_attr(feature = "serialize", serde(default))]
     pub joint_damping: Option<JointDamping>,
+    /// Reflected rotor inertia on the joint's own coordinate. It adds to the
+    /// generalized inertia used by damping, drives, and limit projections
+    /// without touching either body's mass properties. A fixed joint has no
+    /// free coordinate, so the value is inert there.
+    #[cfg_attr(feature = "serialize", serde(default))]
+    pub joint_armature: Option<JointArmature>,
 }
 
 impl JointDesc {
@@ -59,6 +66,7 @@ impl JointDesc {
             limits: JointLimit::None,
             bounded_pd: None,
             joint_damping: None,
+            joint_armature: None,
         }
     }
 
@@ -94,6 +102,17 @@ impl JointDesc {
     #[must_use]
     pub const fn with_joint_damping(mut self, policy: JointDamping) -> JointDesc {
         self.joint_damping = Some(policy);
+        self
+    }
+
+    /// Attaches reflected rotor inertia to the joint's own coordinate.
+    ///
+    /// The value is validated by [`JointArmature::new`]; zero is a no-op. A
+    /// joint without a free coordinate (fixed) keeps the value but never
+    /// applies it.
+    #[must_use]
+    pub const fn with_joint_armature(mut self, policy: JointArmature) -> JointDesc {
+        self.joint_armature = Some(policy);
         self
     }
 
