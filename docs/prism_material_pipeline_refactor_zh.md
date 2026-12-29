@@ -4406,6 +4406,73 @@ storage buffer 而测试设备只请求 8 个（`max_storage_buffers_per_shader_
 ④ GPU 数值对拍在本轮被同仓并发改动阻塞，尚缺一次通过的记录；
 ⑤ 光谱模式与 glint 可以同时开启（薄膜走逐波长 Airy，glint 只改瓣宽），但没有专门的光谱 glint 用例。
 
+#### 17.7.60 L21：薄膜光谱模式进入资产与作者层（2026-12-29）
+
+L17 把分层薄膜的光谱采样做进了求值器与生成器，但那个开关只活在代码里：资产无法表达“这个材质
+要光谱薄膜”，作者也无法在面板上切换，于是光谱路径实际上只有测试能用到。本轮把它做成
+**作者可写、资产可带、报告可校验**的一等属性，同时保持历史文档逐字节不变。
+
+##### 17.7.60.1 稳定标识与文档形态
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 标识 | `spectral.rs:846` | `FilmSpectrum::as_str()` → `"three_channel"` / `"spectral"`；`from_tag`(:861) 未知拼写返回 `None` |
+| 作者字段 | `layer_stack.rs:862` | `LayerStack::film_spectrum: FilmSpectrum`（默认 `ThreeChannel`），`film_spectrum()`(:933)、`set_film_spectrum()`(:945) |
+| XML 写出 | `:1137` | 只有 `is_spectral()` 时才在 `<prism_layer_stack>` 上写 `film_spectrum="spectral"` |
+| XML 读入 | `:1324` | 属性白名单放行 `film_spectrum`；未知取值 → `MalformedDocument`（reason 列出两个合法拼写），缺省即三通道 |
+
+关键取舍：**默认值不落盘**。所以 L14 之前写出的层栈文档、以及所有 pin 测试的字节，都不因为新增
+这个能力而改变；显式写 `three_channel` 也能读入，规范化后与默认文档逐字节相等。未知拼写不走
+“静默降级到三通道”——那会让作者以为开着光谱、实际跑的是旧路径。
+
+##### 17.7.60.2 从预演到发布的一致性
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 预演 | `layer_stack.rs:1808` | `preview` 改用 `compile_bound_directional_response_body_with(.., DirectionalCodegenOptions { film_spectrum })`；`LayerStackPreview` 新增 `pub film_spectrum`(:2082)，阻塞态预演同样携带 |
+| 资产 | `artifact.rs:310` | `MaterialArtifact.film_spectrum`，构建时取自层栈（无层栈则默认三通道） |
+| 两条编译路径 | `artifact.rs:767`/`:837` | `compile_directional_optical_response_body_with` 与 `compile_bound_directional_response_body_with` 都传该模式 |
+| 报告 | `compile_report/collect.rs:289` | `check_snapshot` 在 artifact 与预演的 `film_spectrum` 不一致时记 `InconsistentArtifact`，reason 明写 "artifact and layer stack preview disagree on the film spectrum mode" |
+| 编辑流 | `session.rs:65`/`:471`、`layer_stack_workbench.rs:557` | `LayerStackEdit::SetFilmSpectrum` 经 `apply_edit` 走真实编辑流：标脏、推进 revision、进 undo/redo |
+
+模式是**生成期属性而不是 IR 属性**：它不参与光学程序、`topology_hash` 或 `transport_cost`，
+只改变生成的响应体。这保证了“同一份拓扑 + 两种求值模式”可以共存，也让报告能证明发布出去的源码
+和记录里的模式是同一个。
+
+##### 17.7.60.3 编辑器入口
+
+`material_panel.rs`：动作键 `material:spectral:toggle`(:61)、`material:spectral:three-channel`(:63)、
+`material:spectral:spectral`(:65)，面板新增一行 `spectral film: three-channel|spectral`(:1569)，
+状态行输出 `spectral film: <mode> (revision N)`(:768)；`Action::SpectralToggle`/`Action::Spectral`
+经 `toggle_film_spectrum`(:774)/`set_film_spectrum`(:762) 调 workbench，因此切换可撤销、会推进
+revision、会把预览标脏，而不是只改一个 UI 标志。
+
+##### 17.7.60.4 测试与验证
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p prism_render_material --lib` | **1124 passed / 0 failed**（基线 1117，+2，其余 +5 来自并行改动） |
+| `cargo test -p prism_render_material_authoring --lib --tests` | **254 passed / 0 failed**（18 个二进制，+3） |
+| `cargo test -p prism_editor_app --lib` | **122 passed / 0 failed**（+1） |
+
+**数值证据**（`spectral.rs:877` `film_spectrum_selector_changes_the_number`，强色散薄膜 IOR 2.35 /
+700 nm，最差通道 |spectral − three_channel|）：`cos=1.0` 反射率差 **0.24489447**、透射率差
+**0.2448945**；`cos=0.6` **0.13896829 / 0.13896835**；`cos=0.3` **0.13412449 / 0.13412446**。
+即两种模式不是“同一数字的两种写法”，而是在强色散膜上差到 20 个百分点以上。
+
+字节证据：带一个强色散膜的 2 层栈，绑定响应体从三通道 **30464 B** 变为光谱 **31209 B**（+745 B），
+`topology_hash` 与 `transport_cost` 不变（`layer_stack.rs:3241`）。报告一致性证据在
+`tests/layer_stack_artifact.rs:838`：从带属性的文档构建 artifact 后 `Admitted` 且无
+`InconsistentArtifact`，把 artifact 的字段篡改为三通道后立刻出现该诊断。
+
+##### 17.7.60.5 已知限制
+
+① 只覆盖 directional 与 bound 两条生成路径，非 directional 的 optical resolver 路径不含分层薄膜语义；
+② 报告的检查覆盖“artifact 字段 vs 预演字段”，不追踪调用方塞进来的 `optical_response_source` 字节
+是否真由该模式生成；③ 纯 procedural（无层栈）资产恒为三通道；④ 重复属性由 XML 解析器在更早阶段
+以 `InvalidXml` 拒绝，未知取值才走 `MalformedDocument`；⑤ 面板显示用连字符 `three-channel`，文档与
+`as_str()` 用下划线，二者有意不同（一个面向人、一个面向磁盘格式）。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

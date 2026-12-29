@@ -4403,3 +4403,35 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
    因此“GPU 与 CPU 在 `density × scale` 上一致”的第三方记录仍待下一次可编译窗口补齐。
 8. 限制：glint 为静态元数据（无运行时覆盖槽）；子瓣不含法线方差滤波；共享积分用等效各向同性粗糙度，
    强各向异性 + 强 glint 下分支权重略偏；无专门的光谱 glint 用例。
+
+## 8.79 2026-12-29 L21 薄膜光谱模式进入资产与作者层
+
+| 项 | 结果 |
+| --- | --- |
+| 代码落点 | `spectral.rs`（`as_str` :846、`from_tag` :861）；`layer_stack.rs`（字段 :862、`film_spectrum` :933、`set_film_spectrum` :945、XML 写出 :1137、读入 :1324、预演 :1808、`LayerStackPreview.film_spectrum` :2082）；`artifact.rs`（字段 :310、构建 :552、两条编译路径 :767/:837）；`compile_report/collect.rs`（一致性检查 :289）；`session.rs`（`SetFilmSpectrum` :65/:471）；`layer_stack_workbench.rs`（`set_film_spectrum` :557）；`material_panel.rs`（三个动作键 :61-65、状态行 :768、行渲染 :1569、`set_film_spectrum` :762、`toggle_film_spectrum` :774） |
+| material 测试 | `-p prism_render_material --lib` **1124 passed / 0 failed**（基线 1117） |
+| authoring 测试 | `-p prism_render_material_authoring --lib --tests` **254 passed / 0 failed**（18 个二进制，基线 251） |
+| editor 测试 | `-p prism_editor_app --lib` **122 passed / 0 failed**（基线 121） |
+| 提交 | `3d2d9af18d feat(material): author the spectral film mode in layer stacks and artifacts`（10 文件） |
+
+1. 文档形态：默认值不落盘——只有 `is_spectral()` 时写 `film_spectrum="spectral"`，因此 L14 之前写出的
+   层栈文档与所有 pin 字节不变；显式 `three_channel` 读入并规范化后与默认文档逐字节相等；
+   `film_spectrum_is_an_optional_stack_attribute_with_a_strict_parser`（`tests/layer_stack.rs:3168`）
+   覆盖四种情形，未知取值 `rainbow` 报 `MalformedDocument` 且 reason 含合法拼写提示。
+2. 模式不进入 IR：`film_spectrum_selection_changes_the_bound_source_but_not_the_program`
+   （`tests/layer_stack.rs:3241`）断言光谱预演源码出现 `let layer_film_wl=vec4<f32>` 而三通道没有，
+   同时 `report.topology_hash` 与 `transport_cost` 完全不变，切回三通道源码逐字节还原。
+3. 资产链路：`layer_stack_artifact_carries_the_authored_film_spectrum_into_its_source_and_report`
+   （`tests/layer_stack_artifact.rs:838`）从带属性的文档构建 artifact，确认字段、预演与绑定源码一致，
+   报告 `Admitted` 无 `InconsistentArtifact`；把 artifact 字段篡改为三通道后报告立即出现
+   `InconsistentArtifact` 且 reason 含 "film spectrum"，结论不再是 `Admitted`。
+4. 数值意义：`spectral.rs:877` `film_spectrum_selector_changes_the_number` 用强色散膜（IOR 2.35 /
+   700 nm）实测最差通道差——`cos=1.0` 反射率 **0.24489447**、透射率 **0.2448945**；`cos=0.6`
+   **0.13896829 / 0.13896835**；`cos=0.3` **0.13412449 / 0.13412446**。
+5. 字节代价：带一个强色散膜的 2 层栈，绑定响应体三通道 **30464 B** → 光谱 **31209 B**（+745 B）。
+6. 编辑流：`spectral_action_keys_switch_the_film_mode_through_undo_and_redo`
+   （`material_panel.rs:2925`）验证三个动作键都能激活、切换后 revision 增加、状态行与视图行变为
+   `spectral film: spectral`、`layer_stack().film_spectrum()` 可读回，且 undo/redo 在两种模式间往返。
+7. 限制：非 directional 的 optical resolver 路径不含分层薄膜语义；报告不追踪调用方注入的
+   `optical_response_source` 来源；纯 procedural 资产恒为三通道；重复属性在 XML 解析阶段以 `InvalidXml`
+   拒绝，未知取值才走 `MalformedDocument`。
