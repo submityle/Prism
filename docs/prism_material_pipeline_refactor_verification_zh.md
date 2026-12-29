@@ -4368,3 +4368,38 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
    在行里显示 `<missing #k>`。
 7. 限制：绑定按层索引定位（重排会错位，无自动重映射）；无通用绑定编辑器与关键帧编辑；拖动会造出
    大量编辑历史（无“拖动预览、松手提交”两段式）；运行时覆盖路径尚未读取 `RuntimeOverrideWins` 声明。
+
+## 8.78 2026-12-29 L20 接口双尺度 glint 反射瓣
+
+| 项 | 结果 |
+| --- | --- |
+| 代码落点 | `optical.rs`（`InterfaceGlint` :564、`new` :577、`IDENTITY` :591、`is_identity` :603、`interface_glint` :805/:1039、`glint_interface` :1310、`glint_rough_interface` :1326、`layered_rough_interface` :1387、哈希标记 `0xF5` :2137）；`directional_codegen/transport.rs`（收窄寄存器 :449、分支门 :781/:1006、混合瓣 :1420、权重 :833/:1092）；`layered.rs`（`sampled_roughness` :2389、`samples_glint` :2404、混合 `ndf`/`smith_g2`/`lobe_product` :2415-2429、`equivalent_isotropic_roughness` :2441、`branch_weight_roughness` :2233） |
+| material 测试 | `-p prism_render_material --lib` **1117 passed / 0 failed**（基线 1110，+7） |
+| shading 测试 | `-p prism_render_shading --lib layered` **65 passed / 0 failed**（基线 60，+5） |
+| authoring 测试 | `-p prism_render_material_authoring --lib --tests` **251 passed / 0 failed**（18 个二进制；`layer_stack` 21 → 23） |
+| editor 测试 | `-p prism_editor_app --lib` **121 passed / 0 failed** |
+| 提交 | `506cf93eba feat(material): two-scale glint mixture on layered optical interfaces`（9 文件） |
+
+1. 恒等语义：`is_identity()` 在 `density == 0` 或 `scale == 1` 时成立，`hash_program` 只在非恒等时写
+   `0xF5` 标记；`directional_codegen/tests.rs:1924` 对 2/3/4 层断言恒等 glint 与无 glint 参考的
+   `hash()`、静态体、绑定体**三种字节完全相等**，且 `layer_gd/layer_gt/layer_rgr/layer_sfr` 一次都不出现。
+2. 生成面覆盖：`directional_codegen/tests.rs:1973` 跑 2/3 层 × `(0.0,0.1)/(0.25,0.1)/(0.25,1.0)/
+   (0.5,0.5)/(1.0,0.1)/(1.0,1.0)` × 纯/各向异性/薄膜 = 36 组，静态与绑定两条路径都过 naga 30，
+   并断言 `layer_gd`/`layer_gt`/`layer_l_gt`/`layer_rpnd`/`layer_rqnd` 各出现 `layers` 次、
+   `select(layer_md` 出现 `2 * layers` 次、凸组合权重以 `(1 - d)`/`d` 字面量出现、两种体积均 `< 64 KiB`。
+3. 归一化：`directional_codegen/tests.rs:2073` 确认混合瓣在多个 `(density, scale)` 下仍满足标准
+   GGX 归一化（`∫ D * cos θ dω = 1` 的数值界）。
+4. 参考求值器：`layered/tests.rs:2233` 在 `density × scale` 网格上做半球积分给出能量界，
+   `:2327` 对齐两瓣混合的 `D * G` 与 `equivalent_isotropic_roughness` 的用途划分（采样用子瓣、能量用混合）。
+5. 作者侧：`tests/layer_stack.rs:2574` 覆盖 `glint_density`/`glint_scale` 的 XML 往返与越界/NaN 拒绝，
+   `:2660` 断言恒等 glint 不改变 program hash、非恒等 glint 把两字段写入接口字。
+6. 权重缺陷与修正：GPU 对拍 `physical_gpu_glinted_layers_match_cpu_across_density_and_scale` 首跑
+   `glint_d0.5_s0.5_boundfalse` lane 0 `GPU 1.2732395 / CPU 1.3583211`（差 6%），根因是分支权重按逐分支
+   子瓣取宽度；改为发射 `layer_gr = sqrt((1 - d) * layer_ma + d * layer_ga)` 后 view/light 两侧共用，
+   material 侧 1117 项仍全绿。
+7. 未完成的证据：该 GPU 用例在本轮**没有跑成**——同仓另一会话正在写 `pkg/prism_render_app/src/shadow/`，
+   `lighting-composite-pipeline-layout` 需 9 个 compute storage buffer，而测试设备按默认 limits 只请求 8 个
+   （`max_storage_buffers_per_shader_stage`），建管线即失败；这是他人未落地的改动，不属本轮材质代码。
+   因此“GPU 与 CPU 在 `density × scale` 上一致”的第三方记录仍待下一次可编译窗口补齐。
+8. 限制：glint 为静态元数据（无运行时覆盖槽）；子瓣不含法线方差滤波；共享积分用等效各向同性粗糙度，
+   强各向异性 + 强 glint 下分支权重略偏；无专门的光谱 glint 用例。

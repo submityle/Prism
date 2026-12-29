@@ -4310,6 +4310,102 @@ authoring `tests/state_binding.rs` 新增 6 项（`:1212` `runtime_override_wins
 长刻度拖动会造出大量编辑历史，缺少“拖动预览、松手提交”的两段式交互；
 ④ `RuntimeOverrideWins` 只在文档与面板里表达优先级，运行时覆盖路径本身尚未读取这个声明。
 
+#### 17.7.59 L20：接口双尺度 glint 反射瓣（2026-12-29）
+
+划痕、汽车漆金属片、拉丝金属和雪面在真实相机下表现为“基底宽瓣 + 少量极窄闪烁瓣”的**双尺度**
+分布。只调粗糙度是把两者压成一瓣，等于用平均亮度冒充闪烁。本轮在接口层面加一个
+**确定性的两瓣混合**：一部分微表面按 `alpha * scale` 收窄，另一部分保持原粗糙度，两者按
+`density` 做凸组合；不引入随机数与逐像素状态，因此 CPU 参考与生成 shader 可以对拍。
+
+##### 17.7.59.1 光学 IR 与恒等语义
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 类型 | `optical.rs:564` | `InterfaceGlint { scale, density }`，`scale ∈ [0.01, 1.0]`、`density ∈ [0, 1]`，`IDENTITY { scale: 1.0, density: 0.0 }` |
+| 校验 | `:577` | `InterfaceGlint::new` — 非有限 → `NonFinite`，越界 → `OutsideUnitInterval` |
+| 恒等 | `:591` | `is_identity()` = `density == 0.0 \|\| scale == 1.0`：`density` 为 0 时所有瓣都走基瓣，`scale` 为 1 时不收窄任何东西 |
+| 查询 | `:805`/`:1039` | `OpticalProgram::interface_glint` / `OpticalGraph::interface_glint` |
+| 构造 | `:1310`/`:1326`/`:1387` | `glint_interface` / `glint_rough_interface` / `layered_rough_interface(.., glint)` |
+| 哈希 | `:2137` | 仅在非恒等时写标记 `0xF5` 与两个字段，故**无 glint 的程序哈希与字节完全不变** |
+
+glint 只能挂在 rough-capable 接口上（平滑接口没有微观瓣可混合，`InvalidValueReason` 拒绝），
+并且和薄膜、各向异性可以叠加：三者分别占据“瓣宽/瓣形/瓣内光谱”三个维度，互不改写对方的字。
+
+##### 17.7.59.2 参考求值器：采样分层 + 共享积分用等效粗糙度
+
+`pkg/prism_render_shading/src/layered.rs`：
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 采样 | `InterfaceGlintGgx::sampled_roughness`(:2389) | 第 `index`/`count` 个瓣的中点在 `density` 之下就走窄瓣 `sqrt(alpha * scale)`，否则走原瓣 |
+| 分层门 | `samples_glint`(:2404) | `((index + 0.5) / count) < density`，是 `(index, count, density)` 的纯函数 |
+| 混合 | `ndf`(:2415)/`smith_g2`(:2420)/`lobe_product`(:2429) | `(1 - d) * f(base_alpha) + d * f(glint_alpha)`，凸组合而不是相加 |
+| 等效粗糙度 | `equivalent_isotropic_roughness`(:2441) | `sqrt((1 - d) * base_alpha + d * glint_alpha)` |
+| 权重 | `branch_weight_roughness`(:2233) | 与各向异性同样处理：共享能量积分（分支权重、内部返回、多次散射增益）用**等效粗糖度** |
+
+这里的分工是本轮最重要的物理约定：**瓣选择决定“这次采样落在哪里”，等效粗糙度决定“这次界面
+传输多少能量”**。把两者混为一谈，会让同一个界面在不同分支上传输出不同的能量——这正是下面
+GPU 对拍抓到的缺陷。
+
+##### 17.7.59.3 生成器与 WGSL
+
+`pkg/prism_render_material/src/directional_codegen/transport.rs`：
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 收窄寄存器 | `:449` | `layer_ga = max(layer_ma * scale, 1e-4)`、`layer_gd = layer_ga² - 1`、`layer_gf = sqrt(layer_ga)`、`layer_gr = sqrt((1 - d) * layer_ma + d * layer_ga)` |
+| 逐分支门 | `:781`/`:1006` 附近 | view 与 light 各一条 `layer_gt`/`layer_l_gt`，再用 `select` 取该分支的 `layer_sm`（瓣参数）与各向异性轴长 |
+| 混合瓣 | `:1420` | `emit_glint_reflection_lobe`：两层子瓣共用同一半程向量与同一次 Fresnel（薄膜或标量），只把 `D * G` 按 `(1 - d)`/`d` 加权 |
+| 权重 | `:833`/`:1092` | 分支权重传 `layer_gr`（混合等效粗糙度），不传逐分支子瓣宽度 |
+
+只有非恒等的 glint 才发射上述代码，且 glint-free 与恒等 glint 的静态/绑定源码被 pin 测试逐字节
+对齐到无 glint 参考，`layer_gd/layer_gt/layer_rgr/layer_sfr` 这些寄存器一个都不许出现。
+
+##### 17.7.59.4 作者参数与编辑器
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 参数 | `layer_stack.rs:263-267` | `LayerParameter::GlintDensity`（`0.0..=1.0`）、`LayerParameter::GlintScale`（`0.01..=1.0`），`ALL` 增至 14 |
+| 元数据 | `:458-478` | 两者 `float / Unitless / NonColor`、`dynamic: false / affects_permutation: true / STATIC_INVALIDATION`——混合形状烘进发射的子瓣，改值必须重建程序 |
+| 降级 | `:712-718` | `LayerSpec::glint()`：`density == 0` → `None`，否则 `InterfaceGlint::new` |
+| 编辑器 | `material_panel.rs:1895` | 短名 `glint_density → glint_d`、`glint_scale → glint_s`，动作键 `material:layer:{id}:param:glint_density\|glint_scale` 由 `LayerParameter::ALL` 自动生成 |
+
+##### 17.7.59.5 测试与验证
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p prism_render_material --lib` | **1117 passed / 0 failed**（基线 1110，+7） |
+| `cargo test -p prism_render_shading --lib layered` | **65 passed / 0 failed**（基线 60，+5） |
+| `cargo test -p prism_render_material_authoring --lib --tests` | **251 passed / 0 failed**（18 个二进制；`layer_stack` 21 → 23） |
+| `cargo test -p prism_editor_app --lib` | **121 passed / 0 failed** |
+
+证据：`directional_codegen/tests.rs:1924` 钉住恒等 glint 与无 glint 的哈希/静态/绑定**逐字节相同**；
+`:1973` 用 2/3 层 × 6 组 `(density, scale)` × 纯/各向异性/薄膜共 36 组栈跑 naga 30 静态与绑定
+两条路径，断言每种寄存器恰好出现 `layers` 次、`select(layer_md` 出现 `2 * layers` 次、两种体积
+都 `< 64 KiB` 且大括号配平；`:2073` 校验混合瓣仍满足标准 GGX 归一化；`optical.rs:3183`/`:3283`
+覆盖哈希标记与拒绝路径；shading `layered/tests.rs:2233` 在 `density × scale` 网格上做半球积分，
+`glint_mixture_matches_the_reference_lobe_product`(:2327) 对齐两瓣混合的 `D * G`；authoring
+`tests/layer_stack.rs:2574`/`:2660` 覆盖 XML 往返、越界拒绝，以及“恒等 glint 不改变 program hash”。
+
+GPU 对拍 `physical_gpu_glinted_layers_match_cpu_across_density_and_scale`
+（`pkg/prism_render_app/text/unit/lighting_gpu_directional.rs:1208`）在这一轮**暴露了上面的权重缺陷**：
+首跑 `glint_d0.5_s0.5_boundfalse` 的 lane 0 出现 `GPU 1.2732395 / CPU 1.3583211`（差 6%），原因是
+view/light 两侧的分支权重按逐分支子瓣取了 `layer_sfr = select(layer_fr, layer_gf, layer_gt)`，
+8 个分支里 4 个走窄瓣，导致同一界面在不同分支上按不同能量传输。改成 `layer_gr` 之后
+material 侧 1117 项仍全绿；**但该 GPU 用例在本轮未能跑完**——同一时间另一会话正在写
+`pkg/prism_render_app/src/shadow/`，`lighting-composite-pipeline-layout` 需要 9 个 compute
+storage buffer 而测试设备只请求 8 个（`max_storage_buffers_per_shader_stage`），编译通过但
+建管线即失败，属他人未落地的改动，与本轮材质代码无关。
+
+##### 17.7.59.6 已知限制
+
+① glint 是静态元数据，没有运行时覆盖槽（改变混合形状要重建程序变体）；
+② 逐分支子瓣不携带法线方差滤波，方差只作用于基瓣——强方差 + 强 glint 的远距离闪烁未被抑制；
+③ 共享能量积分用等效各向同性粗糙度，故强各向异性 + 强 glint 组合下分支权重略偏（与各向异性
+既有的近似一致，属于同一取舍）；
+④ GPU 数值对拍在本轮被同仓并发改动阻塞，尚缺一次通过的记录；
+⑤ 光谱模式与 glint 可以同时开启（薄膜走逐波长 Airy，glint 只改瓣宽），但没有专门的光谱 glint 用例。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。
