@@ -49,9 +49,11 @@
 use std::path::Path;
 
 mod exr;
+pub mod export;
 pub mod gpu;
 
 pub use exr::{AovError, ExrPixelFormat};
+pub use export::{AovCapture, AovStatus};
 pub use gpu::{AovTarget, AOV_TARGET_FORMAT};
 
 /// One render channel the composite publishes out of band.

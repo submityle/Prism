@@ -449,9 +449,10 @@ pub(crate) fn execute_frame<I>(
     inputs: Res<crate::ExtractedLightingInputs>,
     lighting_gpu: Res<LightingGpuState<I>>,
     mut offscreen: OffscreenFrameTargets,
-    (execution, vt_owner): (
+    (execution, vt_owner, mut aov_capture): (
         FrameExecutionResources,
         Option<Res<'_, NativeMaterialVt<I::Device>>>,
+        Option<ResMut<'_, crate::aov::AovCapture>>,
     ),
     requests: Res<crate::WindowRenderRequests<I>>,
     overrides: Res<crate::WindowRenderQueues>,
@@ -585,6 +586,13 @@ pub(crate) fn execute_frame<I>(
             .frame(),
     );
     let runtime = runtime.runtime();
+    // AOV capture is off unless the plugin was given an output path; when it is
+    // absent every composite below runs the historical pipeline unchanged.
+    let mut aov_capture = aov_capture.as_deref_mut();
+    if let Some(aov) = aov_capture.as_deref_mut() {
+        aov.begin_frame();
+        aov.poll();
+    }
     texture_targets.collect_completed();
     texture_targets.recover(runtime);
     use crate::surface_view_targets::{SurfaceViewOutput, SurfaceViewTargetKey};
@@ -933,13 +941,18 @@ pub(crate) fn execute_frame<I>(
                             bindings,
                             registered_response_wgsl.as_deref(),
                         ),
-                        _ => lighting_gpu.target_pass(
+                        // A view-less target is the canonical composite, so it is
+                        // the pass that can carry the AOV planes; a view target
+                        // only has the plain pipeline.
+                        _ => crate::aov::AovCapture::composite_pass(
+                            &*lighting_gpu,
                             &plan.plan,
                             target,
                             runtime,
                             camera.surface.view_position,
                             bindings,
                             registered_response_wgsl.as_deref(),
+                            aov_capture.as_deref_mut(),
                         ),
                     };
                     match admitted {
@@ -1007,13 +1020,15 @@ pub(crate) fn execute_frame<I>(
             .as_ref()
             .copied()
             .and_then(|bindings| {
-                lighting_gpu.target_pass(
+                crate::aov::AovCapture::composite_pass(
+                    &*lighting_gpu,
                     &plan.plan,
                     &output_target,
                     runtime,
                     output_view_position,
                     bindings,
                     registered_response_wgsl.as_deref(),
+                    aov_capture.as_deref_mut(),
                 )
             });
         if lighting_pass_required && lighting_pass.is_none() {
@@ -1320,17 +1335,32 @@ pub(crate) fn execute_frame<I>(
         _ => [f32::NAN; 3],
     };
     drop(manual_views);
+    // A camera-bearing frame composites through its view targets below, so the
+    // aggregate pass only carries the AOV planes when it is the frame's one and
+    // only composite.
+    let has_offscreen_view = cameras.iter().any(|camera| {
+        matches!(
+            camera.surface.target,
+            prism_camera::RenderTarget::PrimaryWindow | prism_camera::RenderTarget::Texture(0)
+        )
+    });
+    let aggregate_capture = match has_offscreen_view {
+        true => None,
+        false => aov_capture.as_deref_mut(),
+    };
     let lighting_pass = composite_material_bindings
         .as_ref()
         .copied()
         .and_then(|bindings| {
-            lighting_gpu.target_pass(
+            crate::aov::AovCapture::composite_pass(
+                &*lighting_gpu,
                 &plan.plan,
                 &offscreen.target,
                 runtime,
                 manual_view_position,
                 bindings,
                 registered_response_wgsl.as_deref(),
+                aggregate_capture,
             )
         });
     // A frame with no offscreen view is a legitimate clear-only frame: there
@@ -1338,12 +1368,6 @@ pub(crate) fn execute_frame<I>(
     // target pass is not a failure. Zero-camera frames are a valid completed
     // batch (see `surface_view_frame::tests`), and gating them here used to
     // turn every empty frame after device recovery into a failed frame.
-    let has_offscreen_view = cameras.iter().any(|camera| {
-        matches!(
-            camera.surface.target,
-            prism_camera::RenderTarget::PrimaryWindow | prism_camera::RenderTarget::Texture(0)
-        )
-    });
     if lighting_pass_required && lighting_pass.is_none() && has_offscreen_view {
         stats.surface_view_error = Some(crate::stats::SurfaceViewExecutionError::GraphAdmission);
         stats.frames_failed = stats.frames_failed.saturating_add(1);
@@ -1387,13 +1411,15 @@ pub(crate) fn execute_frame<I>(
                 lighting: composite_material_bindings
                     .as_ref()
                     .copied()
-                    .and_then(|bindings| match lighting_gpu.target_pass(
+                    .and_then(|bindings| match crate::aov::AovCapture::composite_pass(
+                        &*lighting_gpu,
                         &plan.plan,
                         target,
                         runtime,
                         camera.surface.view_position,
                         bindings,
                         registered_response_wgsl.as_deref(),
+                        aov_capture.as_deref_mut(),
                     ) {
                         Some(pass) => Some(pass),
                         None if lighting_pass_required => {
@@ -1513,6 +1539,11 @@ pub(crate) fn execute_frame<I>(
         .and_then(|particle| particle.graph_output_lease(&graph));
     match crate::native_frame::execute_native_graph(&mut native_frame, runtime, graph) {
         Ok(submission) => {
+            // The composite has been submitted, so the plane stack holds this
+            // frame's channels; copy it out and start a non-blocking readback.
+            if let Some(aov) = aov_capture.as_deref_mut() {
+                aov.after_submit(runtime.device(), runtime.queue());
+            }
             taa_history.mark_output_submitted(
                 crate::TaaOutput::Texture(0),
                 record.frame_index,

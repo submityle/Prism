@@ -85,6 +85,8 @@ pub struct PrismRenderPlugin<I> {
     config: RenderAppConfig,
     /// Optional driver-local PSO cache persistence.
     pso_cache_persistence: Option<PipelineCachePersistenceConfig>,
+    /// Optional AOV capture output path; `None` disables capture entirely.
+    aov_output: Option<PathBuf>,
 }
 
 impl<I: Instance> PrismRenderPlugin<I> {
@@ -101,7 +103,36 @@ impl<I: Instance> PrismRenderPlugin<I> {
             instance: Mutex::new(Some(instance)),
             config,
             pso_cache_persistence: None,
+            aov_output: None,
         }
+    }
+
+    /// Enables AOV capture, exporting one frame's channels to `path` as OpenEXR.
+    ///
+    /// The switch is off by default and lives on the plugin rather than in
+    /// [`RenderAppConfig`] because a capture path is an `Option<PathBuf>`, which
+    /// `RenderAppConfig` cannot hold: it is `Copy` with a `const DEFAULT`, and a
+    /// heap path would break both. [`PrismRenderPlugin::with_pso_cache_path`] is
+    /// the same kind of path-valued option and follows the same shape.
+    ///
+    /// Capture costs one extra composite pipeline compiled at bundle time (the
+    /// AOV variant of the composite) plus one AOV storage texture, one staging
+    /// buffer, and one non-blocking readback per captured frame; the composite
+    /// itself does the same shading work either way. With capture off none of
+    /// those exist and the rendered frame is bit-for-bit the historical frame.
+    ///
+    /// Shading quality follows [`RenderAppConfig::shading_quality`], so enabling
+    /// capture never changes the image's shading tier.
+    ///
+    /// # Panics
+    ///
+    /// [`Plugin::build`] panics when `path`'s parent directory cannot be created,
+    /// because an exporter that cannot ever write is a configuration error worth
+    /// failing at startup rather than discovering on the first capture.
+    #[must_use]
+    pub fn with_aov_output(mut self, path: impl Into<PathBuf>) -> Self {
+        self.aov_output = Some(path.into());
+        self
     }
 
     /// Enables driver-local PSO persistence at `path`.
@@ -409,10 +440,28 @@ where
         .unwrap_or_else(|error| {
             panic!("PrismRenderPlugin: render backend bring-up failed: {error}")
         });
-        let lighting_gpu = crate::lighting_gpu::LightingGpuState::new_with_quality(
-            &mut runtime,
-            config.shading_quality,
-        )
+        // AOV capture is opt-in: the exporter validates its output path here so a
+        // misconfigured capture fails at startup instead of on the first frame.
+        let aov_capture = self.aov_output.as_ref().map(|path| {
+            crate::aov::AovCapture::new(path).unwrap_or_else(|error| {
+                panic!(
+                    "PrismRenderPlugin: AOV capture output {} is unusable: {error}",
+                    path.display()
+                )
+            })
+        });
+        // The AOV bundle compiles one extra composite pipeline; when capture is
+        // off the historical bundle is built and nothing else changes.
+        let lighting_gpu = match aov_capture.is_some() {
+            true => crate::lighting_gpu::LightingGpuState::new_with_aov_with_quality(
+                &mut runtime,
+                config.shading_quality,
+            ),
+            false => crate::lighting_gpu::LightingGpuState::new_with_quality(
+                &mut runtime,
+                config.shading_quality,
+            ),
+        }
         .unwrap_or_else(|error| panic!("PrismRenderPlugin: lighting GPU setup failed: {error}"));
 
         // Device-loss bridge (design §12/§24.3): one queue, cloned into both the
@@ -465,6 +514,9 @@ where
         });
         render.world.insert_resource(config);
         render.world.insert_resource(target);
+        if let Some(capture) = aov_capture {
+            render.world.insert_resource(capture);
+        }
         render
             .world
             .init_resource::<crate::target::TextureTargetRegistry<I::Device>>();

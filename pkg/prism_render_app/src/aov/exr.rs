@@ -99,6 +99,8 @@ pub enum AovError {
         /// Scanline whose block disagrees with the header.
         row: u32,
     },
+    /// A GPU capture could not be turned into a channel set.
+    Capture(&'static str),
 }
 
 impl fmt::Display for AovError {
@@ -119,6 +121,7 @@ impl fmt::Display for AovError {
             Self::InvalidScanlineBlock { row } => {
                 write!(f, "AOV EXR scanline block for row {row} disagrees with the header")
             }
+            Self::Capture(reason) => write!(f, "AOV capture failed: {reason}"),
         }
     }
 }

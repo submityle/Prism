@@ -1073,7 +1073,11 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                     "canonical material snapshots are required for the lighting composite".into(),
                 )
             })?;
-            let pass = lighting_gpu.target_pass(
+            // A window presentation renders its own frame, so it never claims the
+            // AOV capture: one export path describes one frame, and the export is
+            // bound to the render world's offscreen frame in `execute_frame`.
+            let pass = crate::aov::AovCapture::composite_pass(
+                lighting_gpu,
                 plan,
                 &gpu.target,
                 runtime,
@@ -1082,6 +1086,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                 context
                     .as_deref()
                     .and_then(|context| context.registered_response_wgsl.as_deref()),
+                None,
             );
             Some(pass.ok_or_else(|| {
                 WindowRenderError::Graph(
@@ -1198,7 +1203,8 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                                 .expect("validated canonical material snapshots"),
                             registered_response_wgsl.as_deref(),
                         ),
-                        None => state.target_pass(
+                        None => crate::aov::AovCapture::composite_pass(
+                            state,
                             plan,
                             target,
                             runtime,
@@ -1206,6 +1212,7 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                             material_buffers
                                 .expect("validated canonical material snapshots"),
                             registered_response_wgsl.as_deref(),
+                            None,
                         ),
                     };
                     Some(pass.ok_or_else(|| {

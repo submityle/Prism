@@ -143,4 +143,4 @@ impl AovTarget {
 
 #[cfg(test)]
 #[path = "../../text/unit/aov_gpu.rs"]
-mod aov_gpu_tests;
+pub(crate) mod aov_gpu_tests;

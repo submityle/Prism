@@ -45,20 +45,20 @@ use prism_render_runtime::RenderRuntime;
 /// Target extent. The composite dispatches one 8x8 workgroup, so a 16x16 frame
 /// exercises four workgroups: pixel (0,0) is authored, every other pixel takes
 /// the invalid-surface early return and must leave its planes cleared.
-const WIDTH: u32 = 16;
-const HEIGHT: u32 = 16;
+pub(crate) const WIDTH: u32 = 16;
+pub(crate) const HEIGHT: u32 = 16;
 
 /// The camera looks straight down +Y at the authored pixel, so the shader's
 /// `frame.view` is exactly the surface normal instead of the undefined
 /// `normalize(vec3(0.0))` a zero camera position would produce.
-const CAMERA: [f32; 3] = [0.0, 4.0, 0.0];
+pub(crate) const CAMERA: [f32; 3] = [0.0, 4.0, 0.0];
 
 /// Absolute tolerance when comparing a plane sum against the combined frame.
 /// Both sides are half-float samples, so the dominant error is the 2^-11
 /// quantization of each of the (at most) six terms; 1e-3 is roughly two orders
 /// of magnitude above that for the fixture's radiance range and is still tight
 /// enough that a mis-mapped plane fails loudly.
-const SUM_TOLERANCE: f32 = 1e-3;
+pub(crate) const SUM_TOLERANCE: f32 = 1e-3;
 
 fn half_rgba_bytes(values: [f32; 4]) -> Vec<u8> {
     values
@@ -71,8 +71,18 @@ fn half_rgba_bytes(values: [f32; 4]) -> Vec<u8> {
 /// four groups. The pipeline comes from the pass, so this dispatches the
 /// AOV-writing variant when the pass was prepared through
 /// [`LightingGpuState::target_pass_with_aov`].
-fn composite_commands(pass: LightingGpuPass) -> Vec<ComputeCommand> {
-    let [x, y, z] = [WIDTH.div_ceil(8), HEIGHT.div_ceil(8), 1];
+pub(crate) fn composite_commands(pass: LightingGpuPass) -> Vec<ComputeCommand> {
+    composite_commands_for(pass, WIDTH, HEIGHT)
+}
+
+/// The same dispatch for an arbitrary extent, so a resize test can composite a
+/// target whose size differs from the fixture's authored one.
+pub(crate) fn composite_commands_for(
+    pass: LightingGpuPass,
+    width: u32,
+    height: u32,
+) -> Vec<ComputeCommand> {
+    let [x, y, z] = [width.div_ceil(8), height.div_ceil(8), 1];
     vec![
         ComputeCommand::SetPipeline(pass.surface_identity_pipeline),
         ComputeCommand::SetBindGroup {
@@ -131,7 +141,7 @@ fn normalize(direction: [f32; 3]) -> [f32; 3] {
 }
 
 /// Bake a production-geometry environment from a radiance function.
-fn bake_environment(radiance: impl Fn([f32; 3]) -> [f32; 3]) -> BakedEnvironment {
+pub(crate) fn bake_environment(radiance: impl Fn([f32; 3]) -> [f32; 3]) -> BakedEnvironment {
     let edge = crate::reflection::REFLECTION_ENV_CUBE_EDGE;
     let texels = (edge * edge) as usize;
     let mut faces: [Vec<[f32; 3]>; 6] = core::array::from_fn(|_| vec![[0.0; 3]; texels]);
@@ -155,22 +165,22 @@ fn bake_environment(radiance: impl Fn([f32; 3]) -> [f32; 3]) -> BakedEnvironment
 }
 
 /// One composite frame with a real AOV plane stack attached.
-struct AovFixture {
-    runtime: RenderRuntime<WgpuInstance>,
-    lighting: LightingGpuState<WgpuInstance>,
-    target: RenderTarget,
-    aov: AovTarget,
+pub(crate) struct AovFixture {
+    pub(crate) runtime: RenderRuntime<WgpuInstance>,
+    pub(crate) lighting: LightingGpuState<WgpuInstance>,
+    pub(crate) target: RenderTarget,
+    pub(crate) aov: AovTarget,
     /// The AOV-writing pass, dispatched by [`Self::capture_channels`].
-    pass: LightingGpuPass,
+    pub(crate) pass: LightingGpuPass,
     /// The plain pass over the same target, used only for the bit-identity gate.
-    plain: LightingGpuPass,
-    plan: LightingPlan,
-    buffers: LightingCompositeMaterialBuffers,
+    pub(crate) plain: LightingGpuPass,
+    pub(crate) plan: LightingPlan,
+    pub(crate) buffers: LightingCompositeMaterialBuffers,
 }
 
 impl AovFixture {
     /// Dispatch the composite through `pass` and read back its combined frame.
-    fn dispatch_combined(&self, pass: LightingGpuPass) -> Vec<[f32; 4]> {
+    pub(crate) fn dispatch_combined(&self, pass: LightingGpuPass) -> Vec<[f32; 4]> {
         let queue = self.runtime.queue();
         let mut encoder = CommandEncoder::new();
         encoder.push_compute_pass(None, composite_commands(pass));
@@ -182,7 +192,7 @@ impl AovFixture {
     }
 
     /// Dispatch the AOV pass and read back the combined frame plus the stack.
-    fn capture_channels(&self) -> (Vec<[f32; 4]>, AovSet) {
+    pub(crate) fn capture_channels(&self) -> (Vec<[f32; 4]>, AovSet) {
         let combined = self.dispatch_combined(self.pass);
         // The stack is one plain 2D texture of (width, 7 * height), so the same
         // frame-capture hook reads it back in one piece.
@@ -204,7 +214,7 @@ impl AovFixture {
 /// `authored` feeds the shade-time parameter heap; `sampled_roughness` feeds the
 /// sampled `surface_material_b` texel; `light_visibility` is the directional
 /// visibility the composite folds together with the shadow term.
-fn aov_fixture(
+pub(crate) fn aov_fixture(
     authored: GpuSurfaceParameters,
     sampled_roughness: f32,
     light_visibility: f32,
