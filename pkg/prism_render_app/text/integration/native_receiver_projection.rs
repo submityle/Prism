@@ -605,8 +605,13 @@ fn native_default_app_registered_texture_traces_gi_and_publishes_actual_hdr_rece
             _ => None,
         })
         .collect();
-    assert_eq!(software_compute.len(), 3,
-        "the registered graph must submit covered trace, material evaluation and candidate construction");
+    // Four compute dispatches, not three: the registered graph now traces the
+    // receiver's candidates *and* runs its GI recipe. Before per-view traces the
+    // registered path forced `run_gi = false` on every camera view, so the GI
+    // dispatch never appeared once a projection replaced the screen-space
+    // candidates; the trace therefore covers the same view it lights.
+    assert_eq!(software_compute.len(), 4,
+        "the registered graph must submit covered trace, material evaluation, candidate construction and the GI recipe");
 
     let render = app.get_sub_app(RenderApp).expect("native render sub-app");
     let runtime = render
