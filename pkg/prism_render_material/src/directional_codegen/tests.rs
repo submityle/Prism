@@ -19,7 +19,8 @@ fn rough_interface_codegen_perturbs_the_layer_normal() {
     let medium = b.medium([0.0; 3], 0.0).unwrap();
     let root = b.layer(top, bottom, interface, medium).unwrap();
     let program = b.finish(root, Default::default()).unwrap();
-    let layout = crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+    let layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
     let source = compile_bound_directional_response_body(&program, &layout).unwrap();
     assert!(source.contains("layer_hn1="));
     assert!(source.contains("layer_hln1="));
@@ -43,12 +44,12 @@ fn rough_interface_codegen_perturbs_the_layer_normal() {
     let root = smooth.layer(top, bottom, interface, medium).unwrap();
     let smooth_program = smooth.finish(root, Default::default()).unwrap();
     let smooth_layout =
-        crate::directional_parameters::DirectionalParameterLayout::compile(&smooth_program).unwrap();
+        crate::directional_parameters::DirectionalParameterLayout::compile(&smooth_program)
+            .unwrap();
     let smooth_source =
         compile_bound_directional_response_body(&smooth_program, &smooth_layout).unwrap();
     assert!(!smooth_source.contains("layer_hn1="));
 }
-
 
 const LAYER_TEST_PREAMBLE: &str = r#"
 struct NativeLayerPrepared {
@@ -137,6 +138,88 @@ fn prism_layer_map_interface(direction: vec3<f32>, normal: vec3<f32>, eta: f32, 
     result.open = true;
     return result;
 }
+// Mirrors the film helpers in
+// `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`.
+// Thin homogeneous dielectric film on the incident side of one layer
+// interface. Mirrors `pkg/prism_render_material/src/thin_film.rs`: the film is a
+// single lossless slab of index `film_ior` and physical thickness
+// `thickness_nm` between an absolute incident index `incident_ior` and an
+// absolute transmitted index `exit_ior`. Each polarization carries its own
+// admittance (`s`: `n cos`, `p`: `cos / n`) and the two are averaged per
+// channel; the film is lossless, so `transmittance = 1 - reflectance` exactly.
+// Degenerate cases follow the reference: a closed path (non-positive or
+// non-finite index, non-finite cosine, `cosine < 0`) is `(0, 0)`; exact
+// grazing, a non-finite thickness and total internal reflection at either
+// interface are `(1, 0)`; a grazing-degenerate Airy denominator reports `1` for
+// that channel.
+struct NativeLayerFilm {
+    reflectance: vec3<f32>,
+    transmittance: vec3<f32>,
+}
+
+fn prism_layer_film_channel(r01: f32, r12: f32, interference: vec3<f32>) -> vec3<f32> {
+    let r01_sq = r01 * r01;
+    let r12_sq = r12 * r12;
+    let cross = 2.0 * r01 * r12 * interference;
+    let denominator = vec3<f32>(1.0) + r01_sq * r12_sq + cross;
+    let ratio = (r01_sq + r12_sq + cross) / max(denominator, vec3<f32>(1.0e-12));
+    return select(vec3<f32>(1.0), ratio, denominator > vec3<f32>(1.0e-12));
+}
+
+fn prism_layer_film(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32) -> NativeLayerFilm {
+    let closed = !(incident_ior > 0.0) || !prism_optical_finite(incident_ior) || !(exit_ior > 0.0) || !prism_optical_finite(exit_ior) || !prism_optical_finite(cosine) || cosine < 0.0;
+    if closed || !prism_optical_finite(film_ior) || film_ior <= 0.0 { return NativeLayerFilm(vec3<f32>(0.0), vec3<f32>(0.0)); }
+    if !prism_optical_finite(thickness_nm) || thickness_nm < 0.0 { return NativeLayerFilm(vec3<f32>(1.0), vec3<f32>(0.0)); }
+    let c0 = min(cosine, 1.0);
+    if c0 <= 0.0 { return NativeLayerFilm(vec3<f32>(1.0), vec3<f32>(0.0)); }
+    let sin0 = sqrt(max(1.0 - c0 * c0, 0.0));
+    let sin1 = incident_ior * sin0 / film_ior;
+    let sin2 = incident_ior * sin0 / exit_ior;
+    if sin1 >= 1.0 || sin2 >= 1.0 { return NativeLayerFilm(vec3<f32>(1.0), vec3<f32>(0.0)); }
+    let c1 = sqrt(max(1.0 - sin1 * sin1, 0.0));
+    let c2 = sqrt(max(1.0 - sin2 * sin2, 0.0));
+    let r01_s = (incident_ior * c0 - film_ior * c1) / (incident_ior * c0 + film_ior * c1);
+    let r12_s = (film_ior * c1 - exit_ior * c2) / (film_ior * c1 + exit_ior * c2);
+    let r01_p = (c0 / incident_ior - c1 / film_ior) / (c0 / incident_ior + c1 / film_ior);
+    let r12_p = (c1 / film_ior - c2 / exit_ior) / (c1 / film_ior + c2 / exit_ior);
+    let phase_scale = 12.566370614359172 * film_ior * thickness_nm * c1;
+    let interference = cos(vec3<f32>(phase_scale / 650.0, phase_scale / 550.0, phase_scale / 450.0));
+    let reflectance_s = prism_layer_film_channel(r01_s, r12_s, interference);
+    let reflectance_p = prism_layer_film_channel(r01_p, r12_p, interference);
+    let r = 0.5 * (reflectance_s + reflectance_p);
+    let clamped = clamp(r, vec3<f32>(0.0), vec3<f32>(1.0));
+    let reflectance = vec3<f32>(
+        select(clamped.x, 1.0, !prism_optical_finite(r.x)),
+        select(clamped.y, 1.0, !prism_optical_finite(r.y)),
+        select(clamped.z, 1.0, !prism_optical_finite(r.z)),
+    );
+    return NativeLayerFilm(reflectance, vec3<f32>(1.0) - reflectance);
+}
+
+fn prism_layer_film_reflectance(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32) -> vec3<f32> {
+    return prism_layer_film(incident_ior, exit_ior, film_ior, thickness_nm, cosine).reflectance;
+}
+
+fn prism_layer_film_beam(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, absorption: vec3<f32>, thickness: f32, cos_t: f32) -> vec3<f32> {
+    let film = prism_layer_film(incident_ior, exit_ior, film_ior, thickness_nm, cosine);
+    return film.transmittance * exp(-absorption * thickness / max(cos_t, 1.0e-6));
+}
+
+// Film-aware twin of `prism_layer_map_interface`: identical refraction and
+// closed-path behaviour, with the transmitted beam replaced by the film
+// transmittance (times the medium attenuation along the refracted direction).
+// `cos_t` is recovered from the mapping's angular ratio, which is exactly
+// `cosine / cos_t` and is already validated as finite and positive.
+fn prism_layer_map_interface_film(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, thickness: f32, incident_ior: f32, film_ior: f32, film_thickness_nm: f32) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, absorption, thickness);
+    if !result.open || !(result.angular_ratio > 0.0) { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    let cos_t = cosine / result.angular_ratio;
+    if !(cos_t > 0.0) { result.beam = vec3<f32>(0.0); return result; }
+    result.beam = prism_layer_film_beam(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, cosine, absorption, thickness, cos_t);
+    return result;
+}
+
 
 // Mirrors `prism_layer_branch_weight` in
 // `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`; keep this
@@ -195,6 +278,37 @@ fn prism_layer_branch_weight(direction: vec3<f32>, macro_normal: vec3<f32>, inte
     if !prism_optical_finite(weight) || weight < 0.0 || !prism_optical_finite(result.x) || !prism_optical_finite(result.y) || !prism_optical_finite(result.z) { return vec4<f32>(0.0); }
     return vec4<f32>(result, 1.0);
 }
+// Mirrors `prism_layer_branch_weight_film` in
+// `pkg/prism_render_app/src/shaders/native_layered_primitives.wgsl`.
+// Film-aware twin of `prism_layer_branch_weight`, mirroring the film branch of
+// the CPU `interface_branch_weight`: the same guards, Smith G2 and angular
+// ratio, with the scalar interface transmission replaced by the per-channel
+// film transmittance (evaluated at the absolute incident index `incident_ior`
+// and the film's `eta * incident_ior`). A film is never the CPU `eta == 1`
+// attenuation-only shortcut, so that early return is absent here.
+fn prism_layer_branch_weight_film(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, thickness: f32, view: bool, incident_ior: f32, film_ior: f32, film_thickness_nm: f32) -> vec4<f32> {
+    if !mapped.open || !(eta > 0.0) || !prism_optical_finite(eta) { return vec4<f32>(0.0); }
+    let cos_x = dot(direction, macro_normal);
+    let cos_t = dot(mapped.direction, macro_normal);
+    let cos_nh = dot(macro_normal, interface_normal);
+    let cos_xh = dot(direction, interface_normal);
+    if cos_x <= 1.0e-6 || cos_t <= 1.0e-6 || cos_nh <= 1.0e-6 || cos_xh <= 0.0 { return vec4<f32>(0.0); }
+    let depth = absorption * thickness;
+    let attenuation = select(vec3<f32>(1.0), exp(-depth / max(cos_t, 1.0e-6)), depth > vec3<f32>(0.0));
+    let transmission = clamp(prism_layer_film(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, min(cos_xh, 1.0)).transmittance, vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(roughness, 0.0, 1.0);
+    let alpha_sq = alpha * alpha;
+    let c1 = clamp(cos_x, 0.0, 1.0);
+    let t1 = clamp(cos_t, 0.0, 1.0);
+    let geometry = 1.0 / (1.0 + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - c1 * c1) / (c1 * c1)) - 1.0) + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - t1 * t1) / (t1 * t1)) - 1.0));
+    let ratio = select(cos_xh / (cos_nh * max(cos_t, 1.0e-6)), cos_xh / (cos_x * cos_nh), view);
+    let scale = geometry * ratio * select(1.0, mapped.inverse_eta_sq, view);
+    let result = transmission * scale * attenuation;
+    if !prism_optical_finite(scale) || scale < 0.0 || !prism_optical_finite(result.x) || !prism_optical_finite(result.y) || !prism_optical_finite(result.z) { return vec4<f32>(0.0); }
+    return vec4<f32>(result, 1.0);
+}
+
+
 
 
 // Mirrors `prism_layer_lobe_table` in
@@ -282,26 +396,23 @@ fn normalized_wgsl_function(source: &str, name: &str) -> String {
         .find(&format!("fn {name}"))
         .unwrap_or_else(|| panic!("{name} is missing from the source"));
     let body = &source[start..];
-    let end = body.find("\n}").map(|index| index + 2).unwrap_or(body.len());
+    let end = body
+        .find("\n}")
+        .map(|index| index + 2)
+        .unwrap_or(body.len());
     body[..end].split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[test]
 fn layered_primitives_filter_helper_matches_the_codegen_stub() {
-    let production = normalized_wgsl_function(
-        LAYERED_PRIMITIVES_SRC,
-        "prism_layer_filtered_alpha_sq",
-    );
-    let stub = normalized_wgsl_function(
-        LAYER_TEST_PREAMBLE,
-        "prism_layer_filtered_alpha_sq",
-    );
+    let production =
+        normalized_wgsl_function(LAYERED_PRIMITIVES_SRC, "prism_layer_filtered_alpha_sq");
+    let stub = normalized_wgsl_function(LAYER_TEST_PREAMBLE, "prism_layer_filtered_alpha_sq");
     assert_eq!(
         stub, production,
         "the LAYER_TEST_PREAMBLE stub drifted from native_layered_primitives.wgsl"
     );
 }
-
 
 fn rough_bound_program(eta_a: f32, eta_b: f32, roughness: f32) -> OpticalProgram {
     let mut b = OpticalGraphBuilder::new();
@@ -318,7 +429,8 @@ fn rough_bound_program(eta_a: f32, eta_b: f32, roughness: f32) -> OpticalProgram
 }
 
 fn validate_bound_rough_source(program: &OpticalProgram) -> String {
-    let layout = crate::directional_parameters::DirectionalParameterLayout::compile(program).unwrap();
+    let layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(program).unwrap();
     let body = compile_bound_directional_response_body(program, &layout).unwrap();
     let source = format!(
         "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn validate_rough(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{}\n}}\n",
@@ -328,8 +440,12 @@ fn validate_bound_rough_source(program: &OpticalProgram) -> String {
         LAYER_TEST_PREAMBLE,
         body,
     );
-    let module = naga::front::wgsl::parse_str(&source)
-        .unwrap_or_else(|e| panic!("rough bound WGSL parse failed: {}", e.emit_to_string(&source)));
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+        panic!(
+            "rough bound WGSL parse failed: {}",
+            e.emit_to_string(&source)
+        )
+    });
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
@@ -344,8 +460,14 @@ fn rough_bound_interface_wgsl_parses_and_validates_for_high_and_low_eta() {
     for (eta_a, eta_b) in [(1.0f32, 4.0f32), (4.0f32, 1.0f32), (1.0, 1.5)] {
         let program = rough_bound_program(eta_a, eta_b, 0.65);
         let body = validate_bound_rough_source(&program);
-        assert!(body.contains("layer_bw1="), "rough branch must carry its weight in WGSL");
-        assert!(body.contains("layer_hln1="), "light-side lobe normal must be emitted");
+        assert!(
+            body.contains("layer_bw1="),
+            "rough branch must carry its weight in WGSL"
+        );
+        assert!(
+            body.contains("layer_hln1="),
+            "light-side lobe normal must be emitted"
+        );
         assert_eq!(body.matches('{').count(), body.matches('}').count());
     }
 }
@@ -357,9 +479,15 @@ fn rough_capable_default_roughness_extremes_validate_in_bound_and_static_wgsl() 
     for roughness in [0.0f32, 1.0e-8, 0.9, 1.0] {
         for (eta_a, eta_b) in [(1.0f32, 4.0f32), (4.0f32, 1.0f32)] {
             let program = rough_bound_program(eta_a, eta_b, roughness);
-            assert!(program.is_rough_capable(program.nodes().iter().find_map(|node| {
-                matches!(node.op, OpticalOp::Interface { .. }).then_some(node.id)
-            }).unwrap()));
+            assert!(program.is_rough_capable(
+                program
+                    .nodes()
+                    .iter()
+                    .find_map(|node| {
+                        matches!(node.op, OpticalOp::Interface { .. }).then_some(node.id)
+                    })
+                    .unwrap()
+            ));
             let interface_index = program
                 .nodes()
                 .iter()
@@ -407,9 +535,7 @@ fn rough_capable_default_roughness_extremes_validate_in_bound_and_static_wgsl() 
                 compile_directional_optical_response_body(&program, &|_, _| Some(terminal()))
                     .unwrap();
             assert!(
-                static_source.contains(&format!(
-                    "let layer_rough{interface_index}={roughness:?};"
-                )),
+                static_source.contains(&format!("let layer_rough{interface_index}={roughness:?};")),
                 "the interface emits its authored default roughness"
             );
         }
@@ -523,8 +649,8 @@ fn transport_source_len_with_budget(program: &OpticalProgram, budget: usize) -> 
         .enumerate()
         .map(|(i, node)| (node.id, i))
         .collect();
-    let plan = crate::directional_transport::DirectionalTransportPlan::compile(program, budget)
-        .unwrap();
+    let plan =
+        crate::directional_transport::DirectionalTransportPlan::compile(program, budget).unwrap();
     let mut out = String::new();
     super::transport::emit_transport(&mut out, program, &indices, &plan).unwrap();
     out.len()
@@ -717,7 +843,12 @@ fn linear_rough_stack_bakes_cpu_lobe_samples_and_applies_weight_once() {
     let program = nested_rough_bound_program(&[0.4, 0.7]);
     let body = validate_bound_rough_source(&program);
     let samples: Vec<_> = (0..crate::rough_transport::ROUGH_LOBE_COUNT)
-        .map(|index| crate::rough_transport::ggx_lobe_sampling(index, crate::rough_transport::ROUGH_LOBE_COUNT))
+        .map(|index| {
+            crate::rough_transport::ggx_lobe_sampling(
+                index,
+                crate::rough_transport::ROUGH_LOBE_COUNT,
+            )
+        })
         .collect();
     let join = |select: fn(&crate::rough_transport::GgxLobeSampling) -> f32| {
         samples
@@ -781,15 +912,30 @@ fn smooth_bound_interface_wgsl_keeps_single_branch_text_and_validates() {
     let root = b.layer(top, bottom, interface, medium).unwrap();
     let program = b.finish(root, Default::default()).unwrap();
     let body = validate_bound_rough_source(&program);
-    assert!(!body.contains("layer_bw"), "smooth branch must not gain rough weight terms");
-    assert!(!body.contains("layer_hn"), "smooth branch must not gain lobe normalization");
-    assert!(body.contains("let layer_so1=layer_wv1.xyz;"), "smooth view weight is the branch weight");
+    assert!(
+        !body.contains("layer_bw"),
+        "smooth branch must not gain rough weight terms"
+    );
+    assert!(
+        !body.contains("layer_hn"),
+        "smooth branch must not gain lobe normalization"
+    );
+    assert!(
+        body.contains("let layer_so1=layer_wv1.xyz;"),
+        "smooth view weight is the branch weight"
+    );
     assert!(
         body.contains("=prism_layer_branch_weight(layer_sv0,layer_n0,layer_n0,layer_vm1,layer_eta2,0.0,layer_abs3,layer_thickness3,true);"),
         "smooth branch passes the macro normal as the interface normal"
     );
-    assert!(body.contains("layer_wv1.w>0.5"), "smooth branch carries its VNDF weight validity");
-    assert!(body.contains("let layer_cb"), "light beam accumulation remains present");
+    assert!(
+        body.contains("layer_wv1.w>0.5"),
+        "smooth branch carries its VNDF weight validity"
+    );
+    assert!(
+        body.contains("let layer_cb"),
+        "light beam accumulation remains present"
+    );
     // Smooth interfaces have no roughness/variance payload, so specular AA must
     // not appear in their text at all: word 3 stays rejected and zero.
     assert!(
@@ -824,12 +970,20 @@ fn rough_nonlinear_dag_loop_wgsl_parses_and_validates() {
         "the mix must exercise the general DAG runtime loop path"
     );
     // Compilation must also succeed inside the executable source budget.
-    let _plan = crate::directional_transport::DirectionalTransportPlan::compile(&program, 64 * 1024).unwrap();
+    let _plan =
+        crate::directional_transport::DirectionalTransportPlan::compile(&program, 64 * 1024)
+            .unwrap();
     let body =
         compile_directional_optical_response_body(&program, &|_, _| Some(terminal())).unwrap();
     assert_eq!(body.matches('{').count(), body.matches('}').count());
-    assert!(body.contains("layer_rr"), "the runtime loop must emit its reflection lobe");
-    assert!(body.contains("layer_gain"), "the transport must apply the series gain");
+    assert!(
+        body.contains("layer_rr"),
+        "the runtime loop must emit its reflection lobe"
+    );
+    assert!(
+        body.contains("layer_gain"),
+        "the transport must apply the series gain"
+    );
     assert!(
         body.contains("prism_layer_branch_weight("),
         "codegen must call the shared CPU-exact branch-weight helper"
@@ -850,8 +1004,12 @@ fn rough_nonlinear_dag_loop_wgsl_parses_and_validates() {
         LAYER_TEST_PREAMBLE,
         body,
     );
-    let module = naga::front::wgsl::parse_str(&source)
-        .unwrap_or_else(|e| panic!("static rough WGSL parse failed: {}", e.emit_to_string(&source)));
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+        panic!(
+            "static rough WGSL parse failed: {}",
+            e.emit_to_string(&source)
+        )
+    });
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
@@ -1068,7 +1226,8 @@ fn admitted_graph_cannot_bypass_executable_source_budget() {
 }
 
 fn validate_static_rough_source(program: &OpticalProgram) -> String {
-    let body = compile_directional_optical_response_body(program, &|_, _| Some(terminal())).unwrap();
+    let body =
+        compile_directional_optical_response_body(program, &|_, _| Some(terminal())).unwrap();
     let source = format!(
         "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn validate_rough_static(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{}\n}}\n",
         crate::response_source::RESPONSE_FUNCTION_ABI,
@@ -1077,8 +1236,12 @@ fn validate_static_rough_source(program: &OpticalProgram) -> String {
         LAYER_TEST_PREAMBLE,
         body,
     );
-    let module = naga::front::wgsl::parse_str(&source)
-        .unwrap_or_else(|e| panic!("rough static WGSL parse failed: {}", e.emit_to_string(&source)));
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| {
+        panic!(
+            "rough static WGSL parse failed: {}",
+            e.emit_to_string(&source)
+        )
+    });
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
@@ -1125,9 +1288,7 @@ fn nonlinear_rough_program(topology: NonlinearRoughTopology) -> OpticalProgram {
             let inner = b
                 .layer(middle, substrate, inner_interface, inner_medium)
                 .unwrap();
-            let outer = b
-                .layer(top, inner, outer_interface, outer_medium)
-                .unwrap();
+            let outer = b.layer(top, inner, outer_interface, outer_medium).unwrap();
             let mask = b.coverage_mask(0.85).unwrap();
             let root = b.coverage(outer, mask).unwrap();
             (root, ())
@@ -1150,8 +1311,7 @@ fn nonlinear_rough_program(topology: NonlinearRoughTopology) -> OpticalProgram {
 #[test]
 fn nonlinear_rough_static_fallback_source_and_plan_stay_inside_budgets() {
     use crate::directional_transport::{
-        DirectionalTransportPlan, MAX_EXPANDED_SCOPES, MAX_LEAF_BRANCHES,
-        MAX_STATIC_EXPANDED_NODES,
+        DirectionalTransportPlan, MAX_EXPANDED_SCOPES, MAX_LEAF_BRANCHES, MAX_STATIC_EXPANDED_NODES,
     };
     use crate::rough_transport::ROUGH_LOBE_COUNTS;
 
@@ -1159,7 +1319,10 @@ fn nonlinear_rough_static_fallback_source_and_plan_stay_inside_budgets() {
     let mut report = String::new();
     for (label, topology) in [
         ("mix-two-rough-layers", NonlinearRoughTopology::MixedLayers),
-        ("coverage-two-layer-stack", NonlinearRoughTopology::CoverageStack),
+        (
+            "coverage-two-layer-stack",
+            NonlinearRoughTopology::CoverageStack,
+        ),
         ("rough-layer-over-mix", NonlinearRoughTopology::LayerOverMix),
     ] {
         let program = nonlinear_rough_program(topology);
@@ -1342,7 +1505,11 @@ fn exterior_medium_validates_its_physical_contract() {
             "ior {ior} must be rejected"
         );
     }
-    for absorption in [[-0.1, 0.0, 0.0], [0.0, f32::NAN, 0.0], [f32::INFINITY, 0.0, 0.0]] {
+    for absorption in [
+        [-0.1, 0.0, 0.0],
+        [0.0, f32::NAN, 0.0],
+        [f32::INFINITY, 0.0, 0.0],
+    ] {
         assert!(ExteriorMedium::new(1.5, absorption, 0.0).is_err());
     }
     for thickness in [-1.0, f32::NAN, f32::INFINITY] {
@@ -1381,7 +1548,12 @@ fn exterior_medium_round_trips_through_graph_and_program() {
     assert_eq!(readmitted.root(), program.root());
     let legacy = exterior_layer_program(1.33, 1.5, Some(0.3), None);
     assert_eq!(legacy.exterior_medium(), None);
-    assert_eq!(OpticalGraph::from_program(&legacy).unwrap().exterior_medium(), None);
+    assert_eq!(
+        OpticalGraph::from_program(&legacy)
+            .unwrap()
+            .exterior_medium(),
+        None
+    );
 }
 
 #[test]
@@ -1412,7 +1584,10 @@ fn exterior_absent_codegen_keeps_the_legacy_relative_ratio() {
     let program = exterior_layer_program(1.0, 1.5, Some(0.3), None);
     let interface = top_interface_index(&program);
     let body = flat(&validate_bound_rough_source(&program));
-    assert!(!body.contains("layer_ext_"), "no exterior constant without a declaration");
+    assert!(
+        !body.contains("layer_ext_"),
+        "no exterior constant without a declaration"
+    );
     assert!(
         body.contains(&format!(
             "letlayer_eta{interface}=layer_eta_b{interface}/layer_eta_a{interface};"
@@ -1430,7 +1605,10 @@ fn exterior_codegen_emits_constants_and_derives_the_top_ratio() {
     let program = exterior_layer_program(1.33, 1.5, Some(0.4), Some(exterior));
     let interface = top_interface_index(&program);
     let body = flat(&validate_bound_rough_source(&program));
-    assert!(body.contains("letlayer_ext_ior=1.33;"), "exterior IOR is a program constant");
+    assert!(
+        body.contains("letlayer_ext_ior=1.33;"),
+        "exterior IOR is a program constant"
+    );
     assert!(body.contains("letlayer_ext_abs=vec3<f32>(0.05,0.1,0.2);"));
     assert!(body.contains("letlayer_ext_thickness=0.5;"));
     assert!(body.contains(
@@ -1485,7 +1663,8 @@ fn exterior_codegen_rejects_a_mismatched_top_eta_a() {
         }
         other => panic!("expected an exterior mismatch, got {other:?}"),
     }
-    let layout = crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+    let layout =
+        crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
     let bound = compile_bound_directional_response_body(&program, &layout);
     assert!(matches!(
         bound,
@@ -1515,9 +1694,9 @@ fn exterior_absorbing_static_and_bound_sources_validate_with_naga() {
             // The exterior Beer term must gate every exiting channel of the
             // final composition in both lowering paths.
             let flat = flat(body);
-            assert!(
-                flat.contains("layer_ext_beam=prism_layer_exterior_beam(layer_ext_abs,layer_ext_thickness);")
-            );
+            assert!(flat.contains(
+                "layer_ext_beam=prism_layer_exterior_beam(layer_ext_abs,layer_ext_thickness);"
+            ));
             assert_eq!(flat.matches("*layer_ext_beam").count(), 3, "{flat}");
         }
         // The bound path has to derive the outermost ratio from the exterior
@@ -1602,7 +1781,8 @@ fn anisotropic_interfaces_compile_valid_bounded_wgsl() {
                 for rotation in [0.0f32, -0.7, 2.0] {
                     let roughnesses = vec![roughness; layers];
                     let interface = InterfaceAnisotropy::new(anisotropy, rotation).unwrap();
-                    let program = nested_anisotropic_program(&roughnesses, &[interface; 3][..layers]);
+                    let program =
+                        nested_anisotropic_program(&roughnesses, &[interface; 3][..layers]);
                     let body = validate_bound_rough_source(&program);
                     // The anisotropic lobe and NDF/Smith tail are emitted once
                     // per anisotropic interface, never for an isotropic one.
@@ -1682,7 +1862,9 @@ fn anisotropic_bodies_grow_linearly_and_stay_inside_the_budget() {
     let roughnesses = vec![0.35f32; 5];
     let program = nested_anisotropic_program(&roughnesses, &[interface; 5]);
     let transport_bytes = transport_source_len_with_budget(&program, usize::MAX / 2);
-    eprintln!("[anisotropic-size] 5-layer all-anisotropic: transport={transport_bytes}B (over budget)");
+    eprintln!(
+        "[anisotropic-size] 5-layer all-anisotropic: transport={transport_bytes}B (over budget)"
+    );
     let layout =
         crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
     let over = compile_bound_directional_response_body(&program, &layout);
@@ -1691,4 +1873,378 @@ fn anisotropic_bodies_grow_linearly_and_stay_inside_the_budget() {
         "a 5-layer all-anisotropic stack exceeds the 64 KiB executable budget and must be \
          rejected with SourceTooLarge instead of being truncated, got {over:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Thin-film (Airy) realtime transport.
+// ---------------------------------------------------------------------------
+
+/// A filmed layer stack. One interface per entry, bottom-up like
+/// `nested_rough_bound_program`; `None` roughness admits a smooth interface and
+/// every interface shares the one film.
+fn filmed_stack_program(
+    interfaces: &[(f32, f32, Option<f32>)],
+    film_ior: f32,
+    film_thickness_nm: f32,
+) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for (index, (eta_a, eta_b, roughness)) in interfaces.iter().enumerate() {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let film = crate::optical::ThinFilm::new(film_ior, film_thickness_nm).unwrap();
+        let interface = match roughness {
+            Some(roughness) => {
+                b.layered_rough_interface(*eta_a, *eta_b, *roughness, 0.0, None, Some(film))
+            }
+            None => b.film_interface(*eta_a, *eta_b, film),
+        }
+        .unwrap();
+        let medium = b.medium([0.0; 3], 0.0).unwrap();
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+/// Same stack topology with no film, for the byte-identity guard.
+fn unfilmed_stack_program(interfaces: &[(f32, f32, Option<f32>)]) -> OpticalProgram {
+    let mut b = OpticalGraphBuilder::new();
+    let schema = crate::ClosureSchemaId::new(1);
+    let mut root = b.surface_with_content_hash(schema, 1).unwrap();
+    for (index, (eta_a, eta_b, roughness)) in interfaces.iter().enumerate() {
+        let top = b
+            .surface_with_content_hash(schema, (index + 2) as u64)
+            .unwrap();
+        let interface = match roughness {
+            Some(roughness) => {
+                b.layered_rough_interface(*eta_a, *eta_b, *roughness, 0.0, None, None)
+            }
+            None => b.interface(*eta_a, *eta_b),
+        }
+        .unwrap();
+        let medium = b.medium([0.0; 3], 0.0).unwrap();
+        root = b.layer(top, root, interface, medium).unwrap();
+    }
+    b.finish(root, Default::default()).unwrap()
+}
+
+/// The emitted transport source, ignoring the shipping budget so a film-free
+/// stack can be pinned byte for byte.
+fn transport_source_with_infinite_budget(program: &OpticalProgram) -> String {
+    let indices: std::collections::BTreeMap<_, _> = program
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id, i))
+        .collect();
+    let plan =
+        crate::directional_transport::DirectionalTransportPlan::compile(program, usize::MAX / 2)
+            .unwrap();
+    let mut out = String::new();
+    super::transport::emit_transport(&mut out, program, &indices, &plan).unwrap();
+    out
+}
+
+/// FNV-1a over the generated bytes: a compact recorded expectation.
+fn source_hash(source: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in source.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[test]
+fn layered_primitives_film_helpers_match_the_codegen_stub() {
+    // `prism_layer_film(` keeps the parenthesis: without it `find` would match
+    // the `prism_layer_film_channel` definition first.
+    for name in [
+        "prism_layer_film_channel",
+        "prism_layer_film(",
+        "prism_layer_film_reflectance",
+        "prism_layer_film_beam",
+        "prism_layer_map_interface_film",
+        "prism_layer_branch_weight_film",
+    ] {
+        let production = normalized_wgsl_function(LAYERED_PRIMITIVES_SRC, name);
+        let stub = normalized_wgsl_function(LAYER_TEST_PREAMBLE, name);
+        assert_eq!(
+            stub, production,
+            "{name} drifted from native_layered_primitives.wgsl"
+        );
+    }
+}
+
+#[test]
+fn filmed_interfaces_emit_the_airy_helpers_and_validate_in_both_paths() {
+    let cases: [(&str, Vec<(f32, f32, Option<f32>)>, f32, f32); 7] = [
+        ("smooth", vec![(1.0, 1.5, None)], 1.38, 100.0),
+        ("rough", vec![(1.0, 1.5, Some(0.65))], 1.38, 100.0),
+        (
+            "two-layer",
+            vec![(1.0, 1.5, Some(0.5)), (1.5, 1.0, Some(0.25))],
+            2.0,
+            220.0,
+        ),
+        ("thin-film", vec![(1.0, 1.52, Some(0.35))], 1.38, 1.0),
+        ("thick-film", vec![(1.0, 1.5, Some(0.35))], 1.38, 4000.0),
+        ("grazing", vec![(1.0, 1.5, Some(1.0))], 1.38, 137.5),
+        // An interface whose film side reaches total internal reflection.
+        (
+            "total-internal-reflection",
+            vec![(1.52, 1.0, Some(0.4))],
+            1.38,
+            90.0,
+        ),
+    ];
+    for (label, interfaces, film_ior, film_nm) in cases {
+        let program = filmed_stack_program(&interfaces, film_ior, film_nm);
+        let static_body = validate_static_rough_source(&program);
+        let bound_body = validate_bound_rough_source(&program);
+        for (path, body) in [("static", &static_body), ("bound", &bound_body)] {
+            assert!(
+                body.contains("prism_layer_map_interface_film("),
+                "{label}/{path}: the filmed beam must use the film mapping"
+            );
+            assert!(
+                body.contains("prism_layer_branch_weight_film("),
+                "{label}/{path}: the filmed branch weight must use the film weight"
+            );
+            assert!(
+                body.contains("layer_film_ior"),
+                "{label}/{path}: the film index must be baked as a literal"
+            );
+            assert!(
+                !body.contains("prism_layer_map_interface(")
+                    && !body.contains("prism_layer_branch_weight("),
+                "{label}/{path}: a filmed interface must not fall back to the scalar helpers"
+            );
+            assert_eq!(body.matches('{').count(), body.matches('}').count());
+        }
+        // Rough stacks evaluate the continuous lobe, which must use the
+        // per-channel film reflectance instead of the scalar Fresnel average.
+        if interfaces
+            .iter()
+            .any(|(_, _, roughness)| roughness.is_some())
+        {
+            assert!(
+                static_body.contains("prism_layer_film_reflectance("),
+                "{label}: a rough filmed stack must emit the film reflectance"
+            );
+            assert!(
+                bound_body.contains("prism_layer_film_reflectance("),
+                "{label}: a rough filmed stack must emit the film reflectance"
+            );
+        }
+    }
+}
+
+#[test]
+fn film_free_stacks_keep_their_recorded_source_bytes() {
+    // Recorded from the shipping emitter: the film work is additive and must
+    // never move a film-free program's bytes.
+    let expected: [(usize, usize, u64, u64); 3] = [
+        // (layers, transport bytes, transport hash, bound body hash)
+        (
+            2,
+            19799,
+            5_283_039_290_618_202_964,
+            9_751_626_106_351_808_204,
+        ),
+        (
+            3,
+            26953,
+            6_745_834_809_573_754_488,
+            17_739_458_266_170_263_927,
+        ),
+        (4, 34022, 859_331_185_454_345_722, 5_099_346_618_333_444_133),
+    ];
+    for (layers, transport_bytes, transport_hash, bound_hash) in expected {
+        let interfaces: Vec<(f32, f32, Option<f32>)> = (0..layers)
+            .map(|index| {
+                let roughness = 0.65 - 0.1 * index as f32;
+                if index % 2 == 0 {
+                    (1.0, 1.5, Some(roughness))
+                } else {
+                    (1.5, 1.0, Some(roughness))
+                }
+            })
+            .collect();
+        let program = unfilmed_stack_program(&interfaces);
+        let source = transport_source_with_infinite_budget(&program);
+        let layout =
+            crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+        let body = compile_bound_directional_response_body(&program, &layout).unwrap();
+        assert_eq!(
+            source.len(),
+            transport_bytes,
+            "film-free {layers}-layer transport bytes moved"
+        );
+        assert_eq!(
+            source_hash(&source),
+            transport_hash,
+            "film-free {layers}-layer transport bytes changed"
+        );
+        assert_eq!(
+            source_hash(&body),
+            bound_hash,
+            "film-free {layers}-layer bound body changed"
+        );
+        assert!(
+            !source.contains("layer_film_") && !body.contains("layer_film_"),
+            "a film-free program must not emit film registers"
+        );
+    }
+}
+
+/// The emitted film arithmetic, evaluated in `f32` exactly as WGSL will.
+fn film_mirror(
+    incident_ior: f32,
+    exit_ior: f32,
+    film_ior: f32,
+    thickness_nm: f32,
+    cosine: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let closed = !(incident_ior > 0.0)
+        || !incident_ior.is_finite()
+        || !(exit_ior > 0.0)
+        || !exit_ior.is_finite()
+        || !cosine.is_finite()
+        || cosine < 0.0;
+    if closed || !film_ior.is_finite() || film_ior <= 0.0 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    if !thickness_nm.is_finite() || thickness_nm < 0.0 {
+        return ([1.0; 3], [0.0; 3]);
+    }
+    let c0 = cosine.min(1.0);
+    if !(c0 > 0.0) {
+        return ([1.0; 3], [0.0; 3]);
+    }
+    let sin0 = (1.0 - c0 * c0).max(0.0).sqrt();
+    let sin1 = incident_ior * sin0 / film_ior;
+    let sin2 = incident_ior * sin0 / exit_ior;
+    if sin1 >= 1.0 || sin2 >= 1.0 {
+        return ([1.0; 3], [0.0; 3]);
+    }
+    let c1 = (1.0 - sin1 * sin1).max(0.0).sqrt();
+    let c2 = (1.0 - sin2 * sin2).max(0.0).sqrt();
+    let r01_s = (incident_ior * c0 - film_ior * c1) / (incident_ior * c0 + film_ior * c1);
+    let r12_s = (film_ior * c1 - exit_ior * c2) / (film_ior * c1 + exit_ior * c2);
+    let r01_p = (c0 / incident_ior - c1 / film_ior) / (c0 / incident_ior + c1 / film_ior);
+    let r12_p = (c1 / film_ior - c2 / exit_ior) / (c1 / film_ior + c2 / exit_ior);
+    let phase_scale = 4.0 * core::f32::consts::PI * film_ior * thickness_nm * c1;
+    let airy = |r01: f32, r12: f32, interference: f32| -> f32 {
+        let r01_sq = r01 * r01;
+        let r12_sq = r12 * r12;
+        let cross = 2.0 * r01 * r12 * interference;
+        let denominator = 1.0 + r01_sq * r12_sq + cross;
+        if !(denominator > 1.0e-12) {
+            return 1.0;
+        }
+        (r01_sq + r12_sq + cross) / denominator
+    };
+    let mut reflectance = [0.0f32; 3];
+    for channel in 0..3 {
+        let interference =
+            (phase_scale / crate::thin_film::FILM_CHANNEL_WAVELENGTHS_NM[channel]).cos();
+        let average = 0.5 * (airy(r01_s, r12_s, interference) + airy(r01_p, r12_p, interference));
+        reflectance[channel] = if average.is_finite() {
+            average.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+    let transmittance = [
+        1.0 - reflectance[0],
+        1.0 - reflectance[1],
+        1.0 - reflectance[2],
+    ];
+    (reflectance, transmittance)
+}
+
+#[test]
+fn film_airy_mirror_matches_the_cpu_reference_within_five_decades() {
+    let mut checked = 0usize;
+    for incident_ior in [1.0f32, 1.33, 1.5, 1.52] {
+        for exit_ior in [1.0f32, 1.33, 1.5, 1.52, 2.4] {
+            for (film_ior, thickness_nm) in [
+                (1.0f32, 0.0f32),
+                (1.38, 100.0),
+                (1.38, 137.5),
+                (2.0, 550.0),
+                (2.4, 1.0),
+            ] {
+                for cosine in [0.02f32, 0.1, 0.3, 0.5, 0.7071, 0.9, 1.0] {
+                    let film = crate::optical::ThinFilm::new(film_ior, thickness_nm).unwrap();
+                    let expected_r =
+                        crate::thin_film::film_reflectance(incident_ior, exit_ior, film, cosine);
+                    let expected_t =
+                        crate::thin_film::film_transmittance(incident_ior, exit_ior, film, cosine);
+                    let (r, t) =
+                        film_mirror(incident_ior, exit_ior, film_ior, thickness_nm, cosine);
+                    for channel in 0..3 {
+                        assert!(
+                            (r[channel] - expected_r[channel]).abs() < 1.0e-5,
+                            "reflectance drifted at (eta_a={incident_ior}, eta_b={exit_ior}, \
+                             film={film_ior}/{thickness_nm}nm, cos={cosine}) channel {channel}: \
+                             mirror {} vs reference {}",
+                            r[channel],
+                            expected_r[channel]
+                        );
+                        assert!(
+                            (t[channel] - expected_t[channel]).abs() < 1.0e-5,
+                            "transmittance drifted at (eta_a={incident_ior}, eta_b={exit_ior}, \
+                             film={film_ior}/{thickness_nm}nm, cos={cosine}) channel {channel}: \
+                             mirror {} vs reference {}",
+                            t[channel],
+                            expected_t[channel]
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        checked >= 500,
+        "the film grid must stay wide, only {checked} cases"
+    );
+}
+
+#[test]
+fn filmed_stacks_stay_inside_the_executable_budget() {
+    for layers in [2usize, 3, 4] {
+        let filmed: Vec<(f32, f32, Option<f32>)> = (0..layers)
+            .map(|index| {
+                if index % 2 == 0 {
+                    (1.0, 1.5, Some(0.5))
+                } else {
+                    (1.5, 1.0, Some(0.35))
+                }
+            })
+            .collect();
+        let filmed_program = filmed_stack_program(&filmed, 1.38, 180.0);
+        let plain_program = unfilmed_stack_program(&filmed);
+        let filmed_len = transport_source_len_with_budget(&filmed_program, usize::MAX / 2);
+        let plain_len = transport_source_len_with_budget(&plain_program, usize::MAX / 2);
+        let layout =
+            crate::directional_parameters::DirectionalParameterLayout::compile(&filmed_program)
+                .unwrap();
+        let body = compile_bound_directional_response_body(&filmed_program, &layout).unwrap();
+        eprintln!(
+            "[film-size] {layers}-layer transport filmed={filmed_len}B plain={plain_len}B \
+             delta={}B bound_body={}B",
+            filmed_len as i64 - plain_len as i64,
+            body.len()
+        );
+        assert!(
+            body.len() < 64 * 1024,
+            "{layers}-layer filmed body {}B exceeds the 64 KiB budget",
+            body.len()
+        );
+    }
 }

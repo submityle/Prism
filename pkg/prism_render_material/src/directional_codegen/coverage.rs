@@ -53,7 +53,9 @@ fn compile_coverage(
                 return Err(OpticalCodegenError::InvalidTerminalPayload);
             }
             if let Some(slot) = layout.inputs().iter().find(|slot| slot.node == node.id) {
-                emit_bound_input(&mut out, i, slot, None);
+                // Coverage never transports a beam, so the film registers are
+                // not read here and the coverage body stays byte-identical.
+                emit_bound_input(&mut out, i, slot, None, None);
                 continue;
             }
             if matches!(

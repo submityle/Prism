@@ -967,7 +967,9 @@ fn override_name(parameter: LayerParameter, names: &LayerOverrideNames) -> Optio
         LayerParameter::SurfaceSchema
         | LayerParameter::SurfaceContentHash
         | LayerParameter::InterfaceAnisotropy
-        | LayerParameter::InterfaceRotation => None,
+        | LayerParameter::InterfaceRotation
+        | LayerParameter::FilmIor
+        | LayerParameter::FilmThickness => None,
         LayerParameter::InterfaceEtaA => Some(names.eta_a.clone()),
         LayerParameter::InterfaceEtaB => Some(names.eta_b.clone()),
         LayerParameter::InterfaceRoughness => Some(names.roughness.clone()),

@@ -17,10 +17,10 @@ mod blend;
 pub use blend::blend_openpbr_terminals;
 mod coverage;
 mod transport;
-pub use transport::exterior_facing_interfaces;
 pub use coverage::{
     compile_bound_directional_coverage_body, compile_directional_optical_coverage_body,
 };
+pub use transport::exterior_facing_interfaces;
 
 #[cfg(test)]
 #[path = "../text/unit/runtime_parameter_blend.rs"]
@@ -241,7 +241,13 @@ fn compile_directional(
                         });
                     }
                 }
-                emit_bound_input(&mut source, i, slot, exterior_ior(node.id));
+                emit_bound_input(
+                    &mut source,
+                    i,
+                    slot,
+                    exterior_ior(node.id),
+                    program.interface_film(node.id),
+                );
                 continue;
             }
             if matches!(
@@ -303,6 +309,20 @@ fn compile_directional(
                     None => eta_b / eta_a,
                 };
                 source.push_str(&format!("let layer_eta{i} = {:?};\n", eta));
+                if let Some(film) = program.interface_film(node.id) {
+                    // Absolute incident index of the film (the authored `eta_a`,
+                    // which an exterior-facing interface must share with the
+                    // declared exterior medium) plus the immutable film
+                    // description. The film lives on the incident side, so the
+                    // helpers are called with `eta_a` and `eta * eta_a` as
+                    // absolute indices; nothing here is a runtime parameter.
+                    source.push_str(&format!(
+                        "let layer_film_in{i} = {:?}; let layer_film_ior{i} = {:?}; let layer_film_nm{i} = {:?};\n",
+                        eta_a,
+                        film.ior(),
+                        film.thickness_nm()
+                    ));
+                }
                 if program.is_rough_capable(node.id) {
                     let roughness = program.interface_roughness(node.id);
                     if !roughness.is_finite() || !(0.0..=1.0).contains(&roughness) {
@@ -430,9 +450,7 @@ fn emit_bound_validation(
         let offset = slot.offset_words + slot.surface_words + 9;
         out.push_str(&format!("let lts{offset}=prism_layer_parameter_word(custom,{offset}u); let ltc{offset}=prism_layer_parameter_word(custom,{}u); if(lts{offset}!=lte || ltc{offset}>32u || lte>128u || ltc{offset}>128u-lte) {{return iv;}} lte+=ltc{offset};\n", offset+1));
     }
-    out.push_str(
-        "if(lte!=prism_layer_parameter_word(custom,9u)) {return iv;}\n",
-    );
+    out.push_str("if(lte!=prism_layer_parameter_word(custom,9u)) {return iv;}\n");
 }
 
 fn emit_bound_input(
@@ -440,6 +458,7 @@ fn emit_bound_input(
     i: usize,
     slot: &crate::directional_parameters::DirectionalInputSlot,
     exterior_ior: Option<f32>,
+    film: Option<crate::optical::ThinFilm>,
 ) {
     use crate::directional_parameters::DirectionalInputValue;
     let offset = slot.offset_words;
@@ -472,7 +491,18 @@ fn emit_bound_input(
                     String::new(),
                 ),
             };
-            let reads = format!("let layer_eta_a{i}=bitcast<f32>(layer_input{i}_0); let layer_eta_b{i}=bitcast<f32>(layer_input{i}_1); ");
+            // A filmed interface reads its absolute incident index from the
+            // instance (the CPU pass updates `incident_ior` the same way) and
+            // keeps the film itself immutable, exactly like the static path.
+            let film_reads = match film {
+                Some(film) => format!(
+                    "let layer_film_in{i}=layer_eta_a{i}; let layer_film_ior{i}={:?}; let layer_film_nm{i}={:?}; ",
+                    film.ior(),
+                    film.thickness_nm()
+                ),
+                None => String::new(),
+            };
+            let reads = format!("let layer_eta_a{i}=bitcast<f32>(layer_input{i}_0); let layer_eta_b{i}=bitcast<f32>(layer_input{i}_1); {film_reads}");
             if slot.rough_capable {
                 out.push_str(&format!("{reads}{eta}let layer_rough{i}=bitcast<f32>(layer_input{i}_2); let layer_var{i}=bitcast<f32>(layer_input{i}_3); {guard}if(!prism_optical_finite(layer_eta_a{i}) || !prism_optical_finite(layer_eta_b{i}) || !prism_optical_finite(layer_eta{i}) || !prism_optical_finite(layer_eta2_{i}) || layer_eta_a{i}<1.17549435e-38 || layer_eta_b{i}<1.17549435e-38 || layer_eta2_{i}<1.17549435e-38 || !prism_optical_finite(layer_rough{i}) || layer_rough{i}<0.0 || layer_rough{i}>1.0 || !prism_optical_finite(layer_var{i}) || layer_var{i}<0.0 || layer_var{i}>1.0) {{return iv;}}\n{filtered}", filtered = filtered_roughness(i)));
             } else {

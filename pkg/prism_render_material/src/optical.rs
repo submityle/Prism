@@ -1192,6 +1192,34 @@ impl OpticalGraphBuilder {
         self.push_interface(eta_a, eta_b, Some((roughness, 0.0)), None, Some(film))
     }
 
+    /// Adds a rough interface carrying every optional side-metadata attribute
+    /// that a layered layer stack can author: the geometric normal variance,
+    /// the static GGX anisotropy frame, and a thin dielectric film.
+    ///
+    /// Each attribute is stored only when it differs from its identity
+    /// default (`normal_variance == 0`, `anisotropy == None`,
+    /// `film == None`), so a stack with none of them keeps the exact program
+    /// hash of [`Self::rough_interface_with_variance`]. The roughness map entry
+    /// always keeps the interface rough-capable, even at roughness `0`, so the
+    /// runtime roughness override stays available.
+    pub fn layered_rough_interface(
+        &mut self,
+        eta_a: f32,
+        eta_b: f32,
+        roughness: f32,
+        normal_variance: f32,
+        anisotropy: Option<InterfaceAnisotropy>,
+        film: Option<ThinFilm>,
+    ) -> Result<InterfacePort, OpticalError> {
+        self.push_interface(
+            eta_a,
+            eta_b,
+            Some((roughness, normal_variance)),
+            anisotropy,
+            film,
+        )
+    }
+
     fn push_interface(
         &mut self,
         eta_a: f32,

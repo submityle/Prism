@@ -11,9 +11,9 @@
 //! count, which the plan still exposes (`scopes`, `nodes`, and
 //! `LayeredTransportCost`) for budgeting.
 use super::*;
-use std::collections::BTreeSet;
 use crate::directional_transport::DirectionalTransportPlan;
 use crate::optical::InterfaceAnisotropy;
+use std::collections::BTreeSet;
 
 /// One optical layer resolved for the generated per-layer optics loop.
 struct OpticsLayer {
@@ -80,9 +80,7 @@ pub fn exterior_facing_interfaces(program: &OpticalProgram) -> BTreeSet<OpticalN
             continue;
         };
         match node.op {
-            OpticalOp::Layer {
-                top, interface, ..
-            } => {
+            OpticalOp::Layer { top, interface, .. } => {
                 facing.insert(interface);
                 pending.push(top);
             }
@@ -146,7 +144,12 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
     let count = layers.len();
     let join = |values: Vec<String>| values.join(",");
     let n_list = join(layers.iter().map(|l| format!("layer_n{}", l.top)).collect());
-    let e_list = join(layers.iter().map(|l| format!("layer_eta{}", l.interface)).collect());
+    let e_list = join(
+        layers
+            .iter()
+            .map(|l| format!("layer_eta{}", l.interface))
+            .collect(),
+    );
     let r_list = join(
         layers
             .iter()
@@ -159,8 +162,18 @@ fn emit_optics_block(out: &mut String, layers: &[OpticsLayer], any_rough: bool) 
             })
             .collect(),
     );
-    let a_list = join(layers.iter().map(|l| format!("layer_abs{}", l.medium)).collect());
-    let t_list = join(layers.iter().map(|l| format!("layer_thickness{}", l.medium)).collect());
+    let a_list = join(
+        layers
+            .iter()
+            .map(|l| format!("layer_abs{}", l.medium))
+            .collect(),
+    );
+    let t_list = join(
+        layers
+            .iter()
+            .map(|l| format!("layer_thickness{}", l.medium))
+            .collect(),
+    );
     out.push_str(&format!(
         "let layer_ol_n=array<vec3<f32>,{count}>({n_list});\nlet layer_ol_e=array<f32,{count}>({e_list});\nlet layer_ol_r=array<f32,{count}>({r_list});\nlet layer_ol_a=array<vec3<f32>,{count}>({a_list});\nlet layer_ol_t=array<f32,{count}>({t_list});\nvar layer_ol_p=array<vec3<f32>,64>();\nvar layer_ol_rf=array<vec3<f32>,{count}>();\nvar layer_ol_esc=array<vec3<f32>,{count}>();\nvar layer_ol_df=array<f32,{count}>();\nfor(var layer_oi=0u; layer_oi<{count}u; layer_oi+=1u) {{\n",
     ));
@@ -250,6 +263,10 @@ struct LayerInfo {
     /// Compile-time GGX anisotropy of the interface. An isotropic interface
     /// emits exactly the isotropic body, so existing programs keep their bytes.
     anisotropy: InterfaceAnisotropy,
+    /// The interface carries a thin dielectric film. A filmed interface swaps
+    /// its Fresnel beam, branch weights and reflection lobe for the per-channel
+    /// Airy helpers; every film-free interface keeps the legacy bytes.
+    film: bool,
 }
 
 /// View-side value of one `(source, scope)` transport node: emission and the
@@ -317,6 +334,9 @@ fn emit_dag_transport(
             } else {
                 InterfaceAnisotropy::ISOTROPIC
             };
+            // A film is immutable program metadata, so one boolean decides the
+            // emitted helper family for every occurrence of this interface.
+            let film = program.interface_film(interface).is_some();
             layer_of.insert(i, layers.len());
             layers.push(LayerInfo {
                 node: i,
@@ -327,6 +347,7 @@ fn emit_dag_transport(
                 rough_capable,
                 branches,
                 anisotropy,
+                film,
             });
         }
     }
@@ -608,7 +629,10 @@ impl<'a> DagEmitter<'a> {
     ) -> String {
         let node = layer.node;
         let (x, y) = if layer.anisotropy.rotation == 0.0 {
-            (format!("{local}_lx*{local}_li"), format!("{local}_ly*{local}_li"))
+            (
+                format!("{local}_lx*{local}_li"),
+                format!("{local}_ly*{local}_li"),
+            )
         } else {
             (
                 format!("({local}_lx*layer_ocr{node}-{local}_ly*layer_osr{node})*{local}_li"),
@@ -620,7 +644,13 @@ impl<'a> DagEmitter<'a> {
         )
     }
 
-    fn emit_view_scope(&mut self, out: &mut String, parent: usize, child: usize, layer: &LayerInfo) {
+    fn emit_view_scope(
+        &mut self,
+        out: &mut String,
+        parent: usize,
+        child: usize,
+        layer: &LayerInfo,
+    ) {
         let (n, j, m) = (layer.top, layer.interface, layer.medium);
         let parent_ray = self.view_ray(parent);
         let parent_open = self.view_open(parent);
@@ -629,9 +659,28 @@ impl<'a> DagEmitter<'a> {
         } else {
             "0.0".to_string()
         };
+        // A filmed interface swaps the Fresnel mapping/weight for the per-channel
+        // Airy family and passes the interface's absolute incident index plus the
+        // baked film literals; the film-free names and empty extra arguments keep
+        // every existing stack byte-identical.
+        let map = if layer.film {
+            "prism_layer_map_interface_film"
+        } else {
+            "prism_layer_map_interface"
+        };
+        let weight = if layer.film {
+            "prism_layer_branch_weight_film"
+        } else {
+            "prism_layer_branch_weight"
+        };
+        let extra = if layer.film {
+            format!(",layer_film_in{j},layer_film_ior{j},layer_film_nm{j}")
+        } else {
+            String::new()
+        };
         if layer.branches <= 1 {
-            out.push_str(&format!("let layer_vm{child}=prism_layer_map_interface({parent_ray},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
-            out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_n{n},layer_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_so{child}=layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n"));
+            out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
+            out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_n{n},layer_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_so{child}=layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n"));
         } else {
             let node = layer.node;
             let local = format!("layer_loc{child}");
@@ -647,8 +696,8 @@ impl<'a> DagEmitter<'a> {
                 )
             };
             out.push_str(&format!("let layer_u1{child}=layer_lobe_u1[layer_b{child}]; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_fr{j}>1.0e-6) {{ {lobe} layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
-            out.push_str(&format!("let layer_vm{child}=prism_layer_map_interface({parent_ray},layer_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
-            out.push_str(&format!("let layer_wv{child}=prism_layer_branch_weight({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},layer_fr{j},layer_abs{m},layer_thickness{m},true); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
+            out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
+            out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},layer_fr{j},layer_abs{m},layer_thickness{m},true{extra}); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
     }
 
@@ -748,6 +797,7 @@ impl<'a> DagEmitter<'a> {
                             &parent_ray,
                             layer.interface,
                             &open,
+                            layer.film,
                         );
                     } else {
                         // The anisotropic tail evaluates both Smith lambdas on
@@ -762,6 +812,7 @@ impl<'a> DagEmitter<'a> {
                             layer.interface,
                             &open,
                             layer.anisotropy,
+                            layer.film,
                         );
                     }
                 }
@@ -819,9 +870,9 @@ impl<'a> DagEmitter<'a> {
                 };
                 let cd_reflection = |branch_gate: Option<&str>| -> String {
                     match (&reflection, branch_gate) {
-                        (Some(reflection), Some(gate)) => format!(
-                            "+select(vec3<f32>(0.0),{reflection},{gate}==0u)"
-                        ),
+                        (Some(reflection), Some(gate)) => {
+                            format!("+select(vec3<f32>(0.0),{reflection},{gate}==0u)")
+                        }
                         (Some(reflection), None) => format!("+{reflection}"),
                         (None, _) => String::new(),
                     }
@@ -856,7 +907,13 @@ impl<'a> DagEmitter<'a> {
     /// Crosses one interface for the light ray. The view mapping is recomputed
     /// because the view-pass registers live in another loop body; the light
     /// branch weight only scales the internal round trip, never the exit beam.
-    fn emit_light_scope(&mut self, out: &mut String, parent: usize, child: usize, layer: &LayerInfo) {
+    fn emit_light_scope(
+        &mut self,
+        out: &mut String,
+        parent: usize,
+        child: usize,
+        layer: &LayerInfo,
+    ) {
         let (n, j, m) = (layer.top, layer.interface, layer.medium);
         let parent_view = self.light_view(parent);
         let parent_view_open = self.light_view_open(parent);
@@ -872,9 +929,27 @@ impl<'a> DagEmitter<'a> {
         } else {
             format!("layer_fr{j}")
         };
+        // Exactly like the view pass: the film helper family and its extra
+        // absolute-index/film arguments replace the Fresnel ones only when the
+        // interface actually carries a film.
+        let map = if layer.film {
+            "prism_layer_map_interface_film"
+        } else {
+            "prism_layer_map_interface"
+        };
+        let weight = if layer.film {
+            "prism_layer_branch_weight_film"
+        } else {
+            "prism_layer_branch_weight"
+        };
+        let extra = if layer.film {
+            format!(",layer_film_in{j},layer_film_ior{j},layer_film_nm{j}")
+        } else {
+            String::new()
+        };
         if layer.branches <= 1 {
-            out.push_str(&format!("let layer_l_vm{child}=prism_layer_map_interface({parent_view},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}=prism_layer_map_interface({parent_ray}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
-            out.push_str(&format!("let layer_l_wv{child}=prism_layer_branch_weight({parent_view},layer_n{n},layer_n{n},layer_l_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true); let layer_l_wl{child}=prism_layer_branch_weight({parent_ray}.direction,layer_n{n},layer_n{n},layer_l_lm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false); let layer_l_so{child}=layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n"));
+            out.push_str(&format!("let layer_l_vm{child}={map}({parent_view},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}={map}({parent_ray}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
+            out.push_str(&format!("let layer_l_wv{child}={weight}({parent_view},layer_n{n},layer_n{n},layer_l_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_l_wl{child}={weight}({parent_ray}.direction,layer_n{n},layer_n{n},layer_l_lm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false{extra}); let layer_l_so{child}=layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n"));
         } else {
             let node = layer.node;
             let local = format!("layer_l_loc{child}");
@@ -890,8 +965,8 @@ impl<'a> DagEmitter<'a> {
                 )
             };
             out.push_str(&format!("let layer_l_u{child}=layer_lobe_u1[layer_lb{child}]; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_fr{j}>1.0e-6) {{ {lobe} let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
-            out.push_str(&format!("let layer_l_vm{child}=prism_layer_map_interface({parent_view},layer_l_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}=prism_layer_map_interface({parent_ray}.direction,layer_hln{child},layer_eta{j},layer_abs{m},layer_thickness{m}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
-            out.push_str(&format!("let layer_l_wv{child}=prism_layer_branch_weight({parent_view},layer_n{n},layer_l_hn{child},layer_l_vm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},true); let layer_l_wl{child}=prism_layer_branch_weight({parent_ray}.direction,layer_n{n},layer_hln{child},layer_l_lm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},false); let layer_l_so{child}={}*layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n", self.branch_weight_name(child)));
+            out.push_str(&format!("let layer_l_vm{child}={map}({parent_view},layer_l_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}={map}({parent_ray}.direction,layer_hln{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
+            out.push_str(&format!("let layer_l_wv{child}={weight}({parent_view},layer_n{n},layer_l_hn{child},layer_l_vm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_l_wl{child}={weight}({parent_ray}.direction,layer_n{n},layer_hln{child},layer_l_lm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},false{extra}); let layer_l_so{child}={}*layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
     }
 }
@@ -930,7 +1005,6 @@ fn emit_static_descriptors(
     Ok(())
 }
 
-
 /// Emit the scope-independent layer albedo chain once per optical node for the
 /// runtime transport. Nesting duplicates a source node across branch scopes,
 /// but the albedo and series gain depend only on the layer optics and the
@@ -960,9 +1034,7 @@ fn emit_static_albedo(
                 out.push_str(&format!("let layer_alb{i}=layer_alb{input};\n"));
             }
             OpticalOp::Layer {
-                bottom,
-                interface,
-                ..
+                bottom, interface, ..
             } => {
                 let (b, j) = (indices[&bottom], indices[&interface]);
                 let slot = layer_slots[&i];
@@ -992,6 +1064,31 @@ fn emit_layer_geometry(
     ));
 }
 
+/// Scalar dielectric Fresnel at the half vector: the film-free reflectance of
+/// one reflection lobe, an `s`/`p` average that reports total reflection at
+/// grazing and beyond the critical angle.
+fn emit_scalar_fresnel(out: &mut String, id: usize, interface: usize) {
+    out.push_str(&format!(
+        "let layer_rch{id}=clamp(layer_rvh{id},0.0,1.0);let layer_rst{id}=(1.0-layer_rch{id}*layer_rch{id})/(layer_eta{interface}*layer_eta{interface});let layer_rct{id}=sqrt(max(0.0,1.0-layer_rst{id}));let layer_rrs{id}=(layer_rch{id}-layer_eta{interface}*layer_rct{id})/max(layer_rch{id}+layer_eta{interface}*layer_rct{id},1.0e-6);let layer_rrp{id}=(layer_eta{interface}*layer_rch{id}-layer_rct{id})/max(layer_eta{interface}*layer_rch{id}+layer_rct{id},1.0e-6);let layer_rF{id}=select(1.0,0.5*(layer_rrs{id}*layer_rrs{id}+layer_rrp{id}*layer_rrp{id}),layer_rst{id}<1.0);"
+    ));
+}
+
+/// Per-channel Airy reflectance at the half vector: the replacement for
+/// `layer_rF{id}` when the interface carries a film. It reads the same
+/// absolute-incident-index and film registers as the film branch weights, so a
+/// film is described in exactly one place.
+fn emit_film_fresnel(out: &mut String, id: usize, interface: usize) {
+    out.push_str(&format!(
+        "let layer_rF{id}=prism_layer_film_reflectance(layer_film_in{interface},layer_eta{interface}*layer_film_in{interface},layer_film_ior{interface},layer_film_nm{interface},layer_rvh{id});"
+    ));
+}
+
+/// Shared open-path guards of a reflection lobe: both directions above the
+/// geometry normal, a front-facing half vector and a non-degenerate lobe.
+fn reflection_guard(id: usize, interface: usize, open: &str) -> String {
+    format!("layer_rci{id}>0.0 && layer_rco{id}>0.0 && layer_rnh{id}>0.0 && layer_rvh{id}>0.0 && layer_fr{interface}>1.0e-6 && ({open}) && dot(layer_rl{id},layer_geometry_normal)>0.0 && dot(layer_rv{id},layer_geometry_normal)>0.0")
+}
+
 /// Anisotropic twin of `emit_reflection_lobe`. The two alphas are the same
 /// filtered interface roughness split by the anisotropy aspect ratio, the half
 /// vector and both directions are projected on the interface tangent frame and
@@ -999,7 +1096,8 @@ fn emit_layer_geometry(
 /// height-correlated Smith term are evaluated there. Both reduce to the
 /// isotropic expressions when `alpha_t == alpha_b`, so the two emitted forms
 /// agree; an isotropic interface never reaches this function and keeps the
-/// isotropic bytes.
+/// isotropic bytes. A filmed interface swaps the scalar Fresnel for the
+/// per-channel Airy reflectance exactly like the isotropic body.
 fn emit_anisotropic_reflection_lobe(
     out: &mut String,
     id: usize,
@@ -1009,10 +1107,16 @@ fn emit_anisotropic_reflection_lobe(
     interface: usize,
     open: &str,
     anisotropy: InterfaceAnisotropy,
+    film: bool,
 ) {
     out.push_str(&format!(
-        "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});let layer_rch{id}=clamp(layer_rvh{id},0.0,1.0);let layer_rst{id}=(1.0-layer_rch{id}*layer_rch{id})/(layer_eta{interface}*layer_eta{interface});let layer_rct{id}=sqrt(max(0.0,1.0-layer_rst{id}));let layer_rrs{id}=(layer_rch{id}-layer_eta{interface}*layer_rct{id})/max(layer_rch{id}+layer_eta{interface}*layer_rct{id},1.0e-6);let layer_rrp{id}=(layer_eta{interface}*layer_rch{id}-layer_rct{id})/max(layer_eta{interface}*layer_rch{id}+layer_rct{id},1.0e-6);let layer_rF{id}=select(1.0,0.5*(layer_rrs{id}*layer_rrs{id}+layer_rrp{id}*layer_rrp{id}),layer_rst{id}<1.0);"
+        "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});"
     ));
+    if film {
+        emit_film_fresnel(out, id, interface);
+    } else {
+        emit_scalar_fresnel(out, id, interface);
+    }
     // Filtered alpha split by the aspect ratio, floored exactly like the CPU
     // `rough_transport::anisotropy_to_alpha`.
     let aspect = crate::rough_transport::anisotropy_aspect(anisotropy.anisotropy);
@@ -1054,15 +1158,19 @@ fn emit_anisotropic_reflection_lobe(
         slope(&vx, &vy),
         slope(&lx, &ly),
     ));
+    let guard = reflection_guard(id, interface, open);
+    let reflectance = if film { "vec3<f32>(0.0)" } else { "0.0" };
     out.push_str(&format!(
-        "let layer_rr{id}=select(0.0,layer_rd{id}*(1.0/(1.0+layer_rlv{id}+layer_rll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),layer_rci{id}>0.0 && layer_rco{id}>0.0 && layer_rnh{id}>0.0 && layer_rvh{id}>0.0 && layer_fr{interface}>1.0e-6 && ({open}) && dot(layer_rl{id},layer_geometry_normal)>0.0 && dot(layer_rv{id},layer_geometry_normal)>0.0);"
+        "let layer_rr{id}=select({reflectance},layer_rd{id}*(1.0/(1.0+layer_rlv{id}+layer_rll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),{guard});"
     ));
 }
 
 /// Continuous dielectric GGX reflection lobe on the macro normal: two
 /// polarization Fresnel at the half vector, GGX NDF, Smith masking/shadowing
 /// and the `1 / (4 cos_i cos_o)` geometry factor. Emits `layer_rr{id}` as the
-/// response `f * cos(light, n)` including the open/backface/roughness guards.
+/// response `f * cos(light, n)` including the open/backface/roughness guards. A
+/// filmed interface replaces the scalar `s`/`p` average with the per-channel
+/// Airy reflectance, so its lobe response is a `vec3` and still energy bounded.
 fn emit_reflection_lobe(
     out: &mut String,
     id: usize,
@@ -1071,8 +1179,19 @@ fn emit_reflection_lobe(
     light: &str,
     interface: usize,
     open: &str,
+    film: bool,
 ) {
     out.push_str(&format!(
-        "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});let layer_rga{id}=max(layer_fr{interface}*layer_fr{interface},1.0e-4);let layer_rg2_{id}=layer_rga{id}*layer_rga{id};let layer_rc{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rden{id}=layer_rc{id}*layer_rc{id}*(layer_rg2_{id}-1.0)+1.0;let layer_rd{id}=layer_rg2_{id}/max(3.14159274*layer_rden{id}*layer_rden{id},1.0e-8);let layer_rch{id}=clamp(layer_rvh{id},0.0,1.0);let layer_rst{id}=(1.0-layer_rch{id}*layer_rch{id})/(layer_eta{interface}*layer_eta{interface});let layer_rct{id}=sqrt(max(0.0,1.0-layer_rst{id}));let layer_rrs{id}=(layer_rch{id}-layer_eta{interface}*layer_rct{id})/max(layer_rch{id}+layer_eta{interface}*layer_rct{id},1.0e-6);let layer_rrp{id}=(layer_eta{interface}*layer_rch{id}-layer_rct{id})/max(layer_eta{interface}*layer_rch{id}+layer_rct{id},1.0e-6);let layer_rF{id}=select(1.0,0.5*(layer_rrs{id}*layer_rrs{id}+layer_rrp{id}*layer_rrp{id}),layer_rst{id}<1.0);let layer_rr{id}=select(0.0,layer_rd{id}*(1.0/(1.0+layer_lv{id}+layer_ll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),layer_rci{id}>0.0 && layer_rco{id}>0.0 && layer_rnh{id}>0.0 && layer_rvh{id}>0.0 && layer_fr{interface}>1.0e-6 && ({open}) && dot(layer_rl{id},layer_geometry_normal)>0.0 && dot(layer_rv{id},layer_geometry_normal)>0.0);"
+        "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});let layer_rga{id}=max(layer_fr{interface}*layer_fr{interface},1.0e-4);let layer_rg2_{id}=layer_rga{id}*layer_rga{id};let layer_rc{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rden{id}=layer_rc{id}*layer_rc{id}*(layer_rg2_{id}-1.0)+1.0;let layer_rd{id}=layer_rg2_{id}/max(3.14159274*layer_rden{id}*layer_rden{id},1.0e-8);"
+    ));
+    if film {
+        emit_film_fresnel(out, id, interface);
+    } else {
+        emit_scalar_fresnel(out, id, interface);
+    }
+    let guard = reflection_guard(id, interface, open);
+    let reflectance = if film { "vec3<f32>(0.0)" } else { "0.0" };
+    out.push_str(&format!(
+        "let layer_rr{id}=select({reflectance},layer_rd{id}*(1.0/(1.0+layer_lv{id}+layer_ll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),{guard});"
     ));
 }

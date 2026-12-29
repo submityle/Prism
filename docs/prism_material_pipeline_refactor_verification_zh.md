@@ -4150,3 +4150,50 @@ stale + blocking，undo 后仍 stale，门禁 `ValidationStale`）、
 
 本轮磁盘一度只剩 256 MiB：删除了 `target/debug/deps` 里**其他 crate 的、超过 30–60 分钟未变的**
 测试可执行文件（两批共约 2.8–3.8 GB）后才继续跑测试；没有 `cargo clean`，未删除任何源码或 rlib。
+
+## 8.71 2026-12-29 L15 薄膜干涉的实时生成 WGSL、作者参数与编辑器入口
+
+| 套件 | 结果 |
+|---|---|
+| `prism_render_material --lib` | **1084 passed / 0 failed** |
+| `prism_render_material --tests` | **136 passed / 0 failed**（11 个二进制） |
+| `prism_render_material_authoring`（17 个二进制） | **201 passed / 0 failed** |
+| `prism_editor_app --lib` | **107 passed / 0 failed** |
+| `prism_render_app --lib` 定向 GPU（Metal） | `physical_gpu_filmed_layers_match_cpu_interference_response` **1 passed** |
+| `prism_render_app --lib` 定向 GPU 回归 | `physical_gpu_rough_roughness_updates_at_runtime_without_rebuilding_the_pipeline` **1 passed** |
+
+GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个层栈 × 静态/绑定两条路径；
+容差沿用既有 `ROUGH_RESPONSE_TOLERANCE = 0.003` 与 HDR 通道 `max(0.004, 1e-3·|target|)`）。
+
+证据要点：
+
+1. `directional_codegen::tests::filmed_interfaces_emit_the_airy_helpers_and_validate_in_both_paths`
+   —— 7 个薄膜栈（smooth+film、rough+film、2 层双层膜、1 nm 极薄、4000 nm 极厚、掠射 cos=1、TIR）
+   在静态与绑定两条路径均通过 naga 30 parse + `Validator`；断言 `prism_layer_film*` 调用与
+   film 寄存器确实出现在生成源码里。
+2. `directional_codegen::tests::film_free_stacks_keep_their_recorded_source_bytes`
+   —— 2/3/4 层无薄膜栈的 `transport` 源码字节数与哈希与上一轮完全相同（薄膜接线不影响无薄膜路径）。
+3. `directional_codegen::tests::layered_primitives_film_helpers_match_the_codegen_stub`
+   —— 出厂 `native_layered_primitives.wgsl` 的六个薄膜函数与 codegen 自用的镜像实现逐行一致，
+   避免两侧漂移。
+4. `directional_codegen::tests::film_airy_mirror_matches_the_cpu_reference_within_five_decades`
+   —— Rust 镜面对 `thin_film::film_reflectance/transmittance` 在 700 组
+   (eta_a, eta_b, film_ior, d, cos) 上误差 < 1e-5，含 `cosine<0`/`cosine==0`/两侧 TIR 与 §17.7.52.2
+   的退化约定。
+5. `pkg/prism_render_app/text/unit/lighting_gpu_directional.rs` 的
+   `physical_gpu_filmed_layers_match_cpu_interference_response`：6 个层栈 × 静态与绑定，
+   断言 GPU 与 `CompiledLayeredResponse` 的 `direct/transmission/emission` 与 HDR 一致；
+   其中 5 个有膜层栈还断言与同一栈无膜版本差 > 1e-3（薄膜必须真的参与求值）；
+   `smooth_thin_film` / `smooth_thick_film` / `rough_film` / `two_films` / `film_tir` 覆盖薄、厚、
+   粗糙、双层膜、TIR；`no_film_baseline` 断言无薄膜栈程序 hash 不变。
+6. `tests/layer_stack.rs::film_parameters_lower_into_the_interface_and_default_to_no_film`
+   —— 只写折射率不改变 hash、写厚度才产生薄膜、厚度回零恢复原 hash、XML 无损往返（275.5 nm）、
+   删两行旧文档按默认 1.5/0.0 解析、越界与 NaN/Inf 六种输入全被拒且栈不变、
+   两个参数静态且 `affects_permutation = true`、`ALL = 12`。
+
+字节尺寸（roughness 0.5/0.35、膜 1.38@180 nm）：有薄膜 transport 2/3/4 层 19777/26937/34033 B，
+无薄膜 19799/26953/34022 B；绑定 body 30558/41648/52671 B；64 KiB 硬上限未提高。
+
+本轮仍只用共享 `target`（`--jobs 1`、`CARGO_INCREMENTAL=0`、无 `cargo clean`），
+构建前后 `/System/Volumes/Data` 可用空间 7928 MiB → 5663 MiB。限制同正文 §17.7.52.6：
+多次散射增益仍是标量、薄膜为静态接口级（无运行时覆盖）、覆盖率通道不搬运、未做跨后端与性能门禁。

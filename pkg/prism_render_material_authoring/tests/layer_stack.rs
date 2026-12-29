@@ -212,7 +212,7 @@ fn parameter_descriptors_expose_units_color_space_ranges_and_dynamic_flags() {
     }
 
     // Descriptor metadata, kind predicates and names are self-consistent.
-    assert_eq!(LayerParameter::ALL.len(), 10);
+    assert_eq!(LayerParameter::ALL.len(), 12);
     let names: BTreeSet<_> = LayerParameter::ALL.iter().map(|p| p.name()).collect();
     assert_eq!(names.len(), LayerParameter::ALL.len());
     for parameter in LayerParameter::ALL {
@@ -2771,4 +2771,143 @@ fn lowered_interface_anisotropy_changes_the_program_only_when_non_zero() {
         rotated_hash, stretched_hash,
         "the frame rotation must change the program hash"
     );
+}
+
+#[test]
+fn film_parameters_lower_into_the_interface_and_default_to_no_film() {
+    let mut stack = two_layer_stack();
+    let profile = capable_profile(&[4]);
+    let film_free = stack.preview(&profile);
+    let film_free_hash = film_free.report.topology_hash.expect("admitted stack");
+    let film_free_program = film_free.program.expect("lowered stack");
+    assert!(
+        film_free_program
+            .nodes()
+            .iter()
+            .all(|node| film_free_program.interface_film(node.id).is_none()),
+        "a stack without an authored film must not carry film metadata"
+    );
+
+    // Authoring an index alone keeps the interface film-free: the thickness is
+    // the film's on/off switch, so the previous program hash is preserved.
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::FilmIor,
+            LayerParameterValue::Scalar(1.38),
+        )
+        .unwrap();
+    let index_only = stack.preview(&profile);
+    assert_eq!(
+        index_only.report.topology_hash.expect("admitted stack"),
+        film_free_hash,
+        "the film index alone must not change the program"
+    );
+    assert_eq!(stack.layers()[0].film_ior(), 1.38);
+    assert_eq!(stack.layers()[0].film_thickness_nm(), 0.0);
+    assert_eq!(stack.layers()[0].film().unwrap(), None);
+
+    // A positive thickness lowers a genuine film into the interface.
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::FilmThickness,
+            LayerParameterValue::Scalar(120.0),
+        )
+        .unwrap();
+    let filmed = stack.preview(&profile);
+    let filmed_hash = filmed.report.topology_hash.expect("admitted filmed stack");
+    assert_ne!(
+        filmed_hash, film_free_hash,
+        "an authored film must change the program hash"
+    );
+    let program = filmed.program.expect("lowered filmed stack");
+    let with_film = program
+        .nodes()
+        .iter()
+        .filter_map(|node| program.interface_film(node.id).map(|film| (node.id, film)))
+        .collect::<Vec<_>>();
+    assert_eq!(with_film.len(), 1, "exactly the coat interface carries a film");
+    assert_eq!(with_film[0].1.ior(), 1.38);
+    assert_eq!(with_film[0].1.thickness_nm(), 120.0);
+    let film = stack.layers()[0].film().unwrap().expect("authored film");
+    assert_eq!(film.ior(), 1.38);
+    assert_eq!(film.thickness_nm(), 120.0);
+
+    // Removing the thickness removes the film again, restoring the exact
+    // film-free program.
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::FilmThickness,
+            LayerParameterValue::Scalar(0.0),
+        )
+        .unwrap();
+    let restored = stack.preview(&profile);
+    assert_eq!(
+        restored.report.topology_hash.expect("admitted stack"),
+        film_free_hash,
+        "dropping the thickness must restore the film-free program"
+    );
+
+    // Film inputs round-trip through the MaterialX extension.
+    stack
+        .set_parameter(
+            "coat",
+            LayerParameter::FilmThickness,
+            LayerParameterValue::Scalar(275.5),
+        )
+        .unwrap();
+    let xml = stack.to_xml().expect("serialized stack");
+    let parsed = LayerStack::from_xml(&xml).expect("parsed stack");
+    assert_eq!(parsed, stack);
+    assert_eq!(parsed.layers()[0].film_ior(), 1.38);
+    assert_eq!(parsed.layers()[0].film_thickness_nm(), 275.5);
+    // Older documents without the film inputs stay film-free.
+    let legacy = xml
+        .lines()
+        .filter(|line| {
+            !line.contains("name=\"film_ior\"") && !line.contains("name=\"film_thickness\"")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let legacy_stack = LayerStack::from_xml(&legacy).expect("parsed legacy stack");
+    assert_eq!(legacy_stack.layers()[0].film_ior(), 1.5);
+    assert_eq!(legacy_stack.layers()[0].film_thickness_nm(), 0.0);
+
+    // Out-of-range or non-finite film values are rejected without mutating the
+    // stack.
+    let before = stack.clone();
+    for (parameter, value) in [
+        (LayerParameter::FilmIor, 0.5f32),
+        (LayerParameter::FilmIor, 4.5),
+        (LayerParameter::FilmIor, f32::NAN),
+        (LayerParameter::FilmThickness, -1.0),
+        (LayerParameter::FilmThickness, 5_000.0),
+        (LayerParameter::FilmThickness, f32::INFINITY),
+    ] {
+        let error = stack
+            .set_parameter(
+                "coat",
+                parameter,
+                LayerParameterValue::Scalar(value),
+            )
+            .expect_err("out-of-range film values must be rejected");
+        assert!(
+            matches!(error, LayerStackError::InvalidValue { .. }),
+            "unexpected error for {parameter:?}={value}: {error:?}"
+        );
+        assert_eq!(stack, before, "a rejected film edit must not mutate the stack");
+    }
+    assert!(
+        !LayerParameter::FilmIor.is_dynamic() && !LayerParameter::FilmThickness.is_dynamic(),
+        "the film is baked into the emitted response and is static metadata"
+    );
+    assert!(LayerParameter::FilmIor.affects_permutation());
+    assert!(LayerParameter::FilmThickness.affects_permutation());
+    let descriptors = LayerParameter::ALL
+        .iter()
+        .map(|parameter| parameter.name())
+        .collect::<BTreeSet<_>>();
+    assert!(descriptors.contains("film_ior") && descriptors.contains("film_thickness"));
 }

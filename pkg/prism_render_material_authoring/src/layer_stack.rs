@@ -154,7 +154,7 @@ use prism_render_material::directional_parameters::DirectionalParameterLayout;
 use prism_render_material::response_source::MAX_RESPONSE_BODY_BYTES;
 use prism_render_material::{
     ClosureSchemaId, ExteriorMedium, OpticalBudget, OpticalCodegenError, OpticalError,
-    OpticalGraphBuilder, OpticalNodeId, OpticalProgram, InterfaceAnisotropy,
+    OpticalGraphBuilder, OpticalNodeId, OpticalProgram, InterfaceAnisotropy, ThinFilm,
 };
 use prism_render_shading::layered::LayeredTransportCost;
 
@@ -247,11 +247,19 @@ pub enum LayerParameter {
     /// Static GGX anisotropy frame rotation of the interface in radians within
     /// `[-pi, pi]`; only meaningful together with a non-zero anisotropy.
     InterfaceRotation,
+    /// Static refractive index of the thin dielectric film on the incident
+    /// side of the interface; a physical dielectric index (typically
+    /// `1.0..=4.0`).
+    FilmIor,
+    /// Static physical thickness of the thin dielectric film in nanometres;
+    /// `0` removes the film entirely, so the interface keeps the exact
+    /// film-free program hash and optics.
+    FilmThickness,
 }
 
 impl LayerParameter {
     /// All parameters, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::SurfaceSchema,
         Self::SurfaceContentHash,
         Self::InterfaceEtaA,
@@ -262,6 +270,8 @@ impl LayerParameter {
         Self::MediumThickness,
         Self::InterfaceAnisotropy,
         Self::InterfaceRotation,
+        Self::FilmIor,
+        Self::FilmThickness,
     ];
 
     /// Stable parameter name matching the MaterialX extension input name.
@@ -278,6 +288,8 @@ impl LayerParameter {
             Self::MediumThickness => "medium_thickness",
             Self::InterfaceAnisotropy => "interface_anisotropy",
             Self::InterfaceRotation => "interface_rotation",
+            Self::FilmIor => "film_ior",
+            Self::FilmThickness => "film_thickness",
         }
     }
 
@@ -401,6 +413,31 @@ impl LayerParameter {
                 affects_permutation: true,
                 invalidation: STATIC_INVALIDATION,
             },
+            // The film is baked into the emitted Airy response, so it is static
+            // metadata: changing either parameter rebuilds the program.
+            Self::FilmIor => LayerParameterDescriptor {
+                parameter: self,
+                materialx_type: "float",
+                unit: InstanceUnit::Unitless,
+                color_space: InstanceColorSpace::NonColor,
+                range: Some(InstanceValueRange { min: 1.0, max: 4.0 }),
+                dynamic: false,
+                affects_permutation: true,
+                invalidation: STATIC_INVALIDATION,
+            },
+            Self::FilmThickness => LayerParameterDescriptor {
+                parameter: self,
+                materialx_type: "float",
+                unit: InstanceUnit::Unitless,
+                color_space: InstanceColorSpace::NonColor,
+                range: Some(InstanceValueRange {
+                    min: 0.0,
+                    max: 2_000.0,
+                }),
+                dynamic: false,
+                affects_permutation: true,
+                invalidation: STATIC_INVALIDATION,
+            },
         }
     }
 
@@ -414,7 +451,9 @@ impl LayerParameter {
             | Self::NormalVariance
             | Self::MediumThickness
             | Self::InterfaceAnisotropy
-            | Self::InterfaceRotation => "scalar",
+            | Self::InterfaceRotation
+            | Self::FilmIor
+            | Self::FilmThickness => "scalar",
             Self::MediumAbsorption => "color",
         }
     }
@@ -511,6 +550,8 @@ pub struct LayerSpec {
     interface_normal_variance: f32,
     interface_anisotropy: f32,
     interface_rotation: f32,
+    film_ior: f32,
+    film_thickness_nm: f32,
     medium_absorption: [f32; 3],
     medium_thickness: f32,
 }
@@ -540,6 +581,8 @@ impl LayerSpec {
             interface_normal_variance: 0.0,
             interface_anisotropy: 0.0,
             interface_rotation: 0.0,
+            film_ior: 1.5,
+            film_thickness_nm: 0.0,
             medium_absorption,
             medium_thickness,
         };
@@ -589,6 +632,32 @@ impl LayerSpec {
         self.interface_rotation
     }
 
+    /// Thin-film refractive index; `1.5` is the default while no film is
+    /// authored (`film_thickness_nm == 0`).
+    #[must_use]
+    pub const fn film_ior(&self) -> f32 {
+        self.film_ior
+    }
+
+    /// Thin-film physical thickness in nanometres; `0` means no film.
+    #[must_use]
+    pub const fn film_thickness_nm(&self) -> f32 {
+        self.film_thickness_nm
+    }
+
+    /// Returns the authored film, or `None` when the thickness is zero.
+    pub fn film(&self) -> Result<Option<ThinFilm>, LayerStackError> {
+        if self.film_thickness_nm == 0.0 {
+            return Ok(None);
+        }
+        ThinFilm::new(self.film_ior, self.film_thickness_nm).map_err(|reason| {
+            LayerStackError::InvalidValue {
+                parameter: LayerParameter::FilmIor,
+                reason: format!("thin film ({reason:?})"),
+            }
+        }).map(Some)
+    }
+
     /// Homogeneous medium `(absorption, thickness)` in linear-sRGB per scene
     /// unit and scene units.
     #[must_use]
@@ -620,6 +689,8 @@ impl LayerSpec {
                 LayerParameterValue::Scalar(self.interface_anisotropy)
             }
             LayerParameter::InterfaceRotation => LayerParameterValue::Scalar(self.interface_rotation),
+            LayerParameter::FilmIor => LayerParameterValue::Scalar(self.film_ior),
+            LayerParameter::FilmThickness => LayerParameterValue::Scalar(self.film_thickness_nm),
         })
     }
 
@@ -664,6 +735,12 @@ impl LayerSpec {
             }
             (LayerParameter::InterfaceRotation, LayerParameterValue::Scalar(value)) => {
                 self.interface_rotation = value;
+            }
+            (LayerParameter::FilmIor, LayerParameterValue::Scalar(value)) => {
+                self.film_ior = value;
+            }
+            (LayerParameter::FilmThickness, LayerParameterValue::Scalar(value)) => {
+                self.film_thickness_nm = value;
             }
             _ => {}
         }
@@ -1031,6 +1108,15 @@ impl LayerStack {
                         "float",
                         layer.interface_rotation().to_string(),
                     )?,
+                    // Static thin film. Both inputs are always written so a
+                    // round-trip is lossless even while no film is authored; a
+                    // thickness of `0` removes the film.
+                    typed_input("film_ior", "float", layer.film_ior().to_string())?,
+                    typed_input(
+                        "film_thickness",
+                        "float",
+                        layer.film_thickness_nm().to_string(),
+                    )?,
                     typed_input(
                         "medium_absorption",
                         "color3",
@@ -1258,6 +1344,24 @@ impl LayerStack {
                     }
                     None => 0.0,
                 };
+            // Static thin film; older stacks carry neither input, which is the
+            // film-free default and keeps their lowered program hash.
+            let film_ior = match child_inputs.take_optional("film_ior", "float")? {
+                Some(raw) => raw.parse::<f32>().map_err(|_| LayerStackError::MalformedDocument {
+                    reason: "input 'film_ior' must be a float".to_owned(),
+                })?,
+                None => 1.5,
+            };
+            let film_thickness =
+                match child_inputs.take_optional("film_thickness", "float")? {
+                    Some(raw) => {
+                        raw.parse::<f32>()
+                            .map_err(|_| LayerStackError::MalformedDocument {
+                                reason: "input 'film_thickness' must be a float".to_owned(),
+                            })?
+                    }
+                    None => 0.0,
+                };
             let absorption = read_color(
                 child_inputs.take("medium_absorption", "color3")?,
                 "medium_absorption",
@@ -1288,6 +1392,14 @@ impl LayerStack {
             layer.set_parameter(
                 LayerParameter::InterfaceRotation,
                 LayerParameterValue::Scalar(interface_rotation),
+            )?;
+            layer.set_parameter(
+                LayerParameter::FilmIor,
+                LayerParameterValue::Scalar(film_ior),
+            )?;
+            layer.set_parameter(
+                LayerParameter::FilmThickness,
+                LayerParameterValue::Scalar(film_thickness),
             )?;
             if layers
                 .iter()
@@ -1407,33 +1519,30 @@ impl LayerStack {
             // Anisotropy is static: at its isotropic default the legacy
             // constructor is used verbatim, so existing stacks keep their exact
             // program hash and generated WGSL bytes.
-            let interface = if layer.interface_anisotropy() == 0.0 {
-                builder.rough_interface_with_variance(eta_a, eta_b, roughness, normal_variance)?
+            //
+            // The thin film is likewise static: at `thickness_nm == 0` no film
+            // is stored, which keeps the film-free program hash byte-identical.
+            let anisotropy = if layer.interface_anisotropy() == 0.0 {
+                None
             } else {
-                match InterfaceAnisotropy::new(
+                InterfaceAnisotropy::new(
                     layer.interface_anisotropy(),
                     layer.interface_rotation(),
-                ) {
-                    Ok(anisotropy) => builder.anisotropic_rough_interface_with_variance(
-                        eta_a,
-                        eta_b,
-                        roughness,
-                        normal_variance,
-                        anisotropy,
-                    )?,
-                    // Unreachable: `LayerSpec::validate` range-checks both
-                    // values on every mutation. The builder re-validates, so the
-                    // failure keeps its real node attribution instead of a
-                    // fabricated node id here.
-                    Err(_) => builder.anisotropic_rough_interface_with_rotation(
-                        eta_a,
-                        eta_b,
-                        roughness,
-                        layer.interface_anisotropy(),
-                        layer.interface_rotation(),
-                    )?,
-                }
+                )
+                .ok()
             };
+            // `LayerSpec::validate` range-checks both film parameters on every
+            // mutation, so a stored film always reconstructs; the fallback to
+            // `None` only keeps this path total.
+            let film = layer.film().ok().flatten();
+            let interface = builder.layered_rough_interface(
+                eta_a,
+                eta_b,
+                roughness,
+                normal_variance,
+                anisotropy,
+                film,
+            )?;
             let (absorption, thickness) = layer.medium();
             let medium = builder.medium(absorption, thickness)?;
             let layered = builder.layer(surface, bottom, interface, medium)?;
@@ -2143,7 +2252,9 @@ fn validate_parameter_value(
             | LayerParameter::NormalVariance
             | LayerParameter::MediumThickness
             | LayerParameter::InterfaceAnisotropy
-            | LayerParameter::InterfaceRotation,
+            | LayerParameter::InterfaceRotation
+            | LayerParameter::FilmIor
+            | LayerParameter::FilmThickness,
             LayerParameterValue::Scalar(scalar),
         ) => validate_numeric(parameter, scalar),
         (LayerParameter::MediumAbsorption, LayerParameterValue::Color(color)) => {
@@ -2405,6 +2516,8 @@ fn reject_non_finite_roughness_literal(xml: &str) -> Result<(), LayerStackError>
             Some("normal_variance") => LayerParameter::NormalVariance,
             Some("interface_anisotropy") => LayerParameter::InterfaceAnisotropy,
             Some("interface_rotation") => LayerParameter::InterfaceRotation,
+            Some("film_ior") => LayerParameter::FilmIor,
+            Some("film_thickness") => LayerParameter::FilmThickness,
             _ => continue,
         };
         let Some(raw) = find_attribute(tag, "value") else {

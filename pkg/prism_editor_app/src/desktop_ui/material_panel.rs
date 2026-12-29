@@ -1411,6 +1411,8 @@ fn short_parameter_name(name: &str) -> &str {
         "interface_roughness" => "roughness",
         "medium_absorption" => "absorption",
         "medium_thickness" => "thickness",
+        "film_ior" => "film_n",
+        "film_thickness" => "film_d",
         other => other,
     }
 }
@@ -1493,7 +1495,9 @@ fn parse_parameter_value(
         | LayerParameter::InterfaceAnisotropy
         | LayerParameter::InterfaceRotation
         | LayerParameter::NormalVariance
-        | LayerParameter::MediumThickness => {
+        | LayerParameter::MediumThickness
+        | LayerParameter::FilmIor
+        | LayerParameter::FilmThickness => {
             LayerParameterValue::Scalar(parse_f32(value)?)
         }
         LayerParameter::MediumAbsorption => LayerParameterValue::Color(parse_color(value)?),

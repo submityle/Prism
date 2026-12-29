@@ -265,6 +265,7 @@ pub(super) fn run_layered_probe_with_scene(
                                 eta_a: 1.0,
                                 eta_b: 1.65,
                                                             roughness: 0.0,
+                                                            normal_variance: 0.0,
                             },
                         )
                         .unwrap(),
@@ -275,6 +276,7 @@ pub(super) fn run_layered_probe_with_scene(
                                 eta_a: 1.15,
                                 eta_b: 1.2,
                                                             roughness: 0.0,
+                                                            normal_variance: 0.0,
                             },
                         )
                         .unwrap(),
@@ -316,6 +318,7 @@ pub(super) fn run_layered_probe_with_scene(
                                 eta_a: 1.1,
                                 eta_b: 1.6,
                                                             roughness: 0.0,
+                                                            normal_variance: 0.0,
                             },
                         )
                         .unwrap();

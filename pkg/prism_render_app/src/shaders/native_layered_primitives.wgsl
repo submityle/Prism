@@ -118,6 +118,86 @@ fn prism_layer_map_interface(direction: vec3<f32>, normal: vec3<f32>, eta: f32, 
     return result;
 }
 
+// Thin homogeneous dielectric film on the incident side of one layer
+// interface. Mirrors `pkg/prism_render_material/src/thin_film.rs`: the film is a
+// single lossless slab of index `film_ior` and physical thickness
+// `thickness_nm` between an absolute incident index `incident_ior` and an
+// absolute transmitted index `exit_ior`. Each polarization carries its own
+// admittance (`s`: `n cos`, `p`: `cos / n`) and the two are averaged per
+// channel; the film is lossless, so `transmittance = 1 - reflectance` exactly.
+// Degenerate cases follow the reference: a closed path (non-positive or
+// non-finite index, non-finite cosine, `cosine < 0`) is `(0, 0)`; exact
+// grazing, a non-finite thickness and total internal reflection at either
+// interface are `(1, 0)`; a grazing-degenerate Airy denominator reports `1` for
+// that channel.
+struct NativeLayerFilm {
+    reflectance: vec3<f32>,
+    transmittance: vec3<f32>,
+}
+
+fn prism_layer_film_channel(r01: f32, r12: f32, interference: vec3<f32>) -> vec3<f32> {
+    let r01_sq = r01 * r01;
+    let r12_sq = r12 * r12;
+    let cross = 2.0 * r01 * r12 * interference;
+    let denominator = vec3<f32>(1.0) + r01_sq * r12_sq + cross;
+    let ratio = (r01_sq + r12_sq + cross) / max(denominator, vec3<f32>(1.0e-12));
+    return select(vec3<f32>(1.0), ratio, denominator > vec3<f32>(1.0e-12));
+}
+
+fn prism_layer_film(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32) -> NativeLayerFilm {
+    let closed = !(incident_ior > 0.0) || !prism_optical_finite(incident_ior) || !(exit_ior > 0.0) || !prism_optical_finite(exit_ior) || !prism_optical_finite(cosine) || cosine < 0.0;
+    if closed || !prism_optical_finite(film_ior) || film_ior <= 0.0 { return NativeLayerFilm(vec3<f32>(0.0), vec3<f32>(0.0)); }
+    if !prism_optical_finite(thickness_nm) || thickness_nm < 0.0 { return NativeLayerFilm(vec3<f32>(1.0), vec3<f32>(0.0)); }
+    let c0 = min(cosine, 1.0);
+    if c0 <= 0.0 { return NativeLayerFilm(vec3<f32>(1.0), vec3<f32>(0.0)); }
+    let sin0 = sqrt(max(1.0 - c0 * c0, 0.0));
+    let sin1 = incident_ior * sin0 / film_ior;
+    let sin2 = incident_ior * sin0 / exit_ior;
+    if sin1 >= 1.0 || sin2 >= 1.0 { return NativeLayerFilm(vec3<f32>(1.0), vec3<f32>(0.0)); }
+    let c1 = sqrt(max(1.0 - sin1 * sin1, 0.0));
+    let c2 = sqrt(max(1.0 - sin2 * sin2, 0.0));
+    let r01_s = (incident_ior * c0 - film_ior * c1) / (incident_ior * c0 + film_ior * c1);
+    let r12_s = (film_ior * c1 - exit_ior * c2) / (film_ior * c1 + exit_ior * c2);
+    let r01_p = (c0 / incident_ior - c1 / film_ior) / (c0 / incident_ior + c1 / film_ior);
+    let r12_p = (c1 / film_ior - c2 / exit_ior) / (c1 / film_ior + c2 / exit_ior);
+    let phase_scale = 12.566370614359172 * film_ior * thickness_nm * c1;
+    let interference = cos(vec3<f32>(phase_scale / 650.0, phase_scale / 550.0, phase_scale / 450.0));
+    let reflectance_s = prism_layer_film_channel(r01_s, r12_s, interference);
+    let reflectance_p = prism_layer_film_channel(r01_p, r12_p, interference);
+    let r = 0.5 * (reflectance_s + reflectance_p);
+    let clamped = clamp(r, vec3<f32>(0.0), vec3<f32>(1.0));
+    let reflectance = vec3<f32>(
+        select(clamped.x, 1.0, !prism_optical_finite(r.x)),
+        select(clamped.y, 1.0, !prism_optical_finite(r.y)),
+        select(clamped.z, 1.0, !prism_optical_finite(r.z)),
+    );
+    return NativeLayerFilm(reflectance, vec3<f32>(1.0) - reflectance);
+}
+
+fn prism_layer_film_reflectance(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32) -> vec3<f32> {
+    return prism_layer_film(incident_ior, exit_ior, film_ior, thickness_nm, cosine).reflectance;
+}
+
+fn prism_layer_film_beam(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, absorption: vec3<f32>, thickness: f32, cos_t: f32) -> vec3<f32> {
+    let film = prism_layer_film(incident_ior, exit_ior, film_ior, thickness_nm, cosine);
+    return film.transmittance * exp(-absorption * thickness / max(cos_t, 1.0e-6));
+}
+
+// Film-aware twin of `prism_layer_map_interface`: identical refraction and
+// closed-path behaviour, with the transmitted beam replaced by the film
+// transmittance (times the medium attenuation along the refracted direction).
+// `cos_t` is recovered from the mapping's angular ratio, which is exactly
+// `cosine / cos_t` and is already validated as finite and positive.
+fn prism_layer_map_interface_film(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, thickness: f32, incident_ior: f32, film_ior: f32, film_thickness_nm: f32) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, absorption, thickness);
+    if !result.open || !(result.angular_ratio > 0.0) { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    let cos_t = cosine / result.angular_ratio;
+    if !(cos_t > 0.0) { result.beam = vec3<f32>(0.0); return result; }
+    result.beam = prism_layer_film_beam(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, cosine, absorption, thickness, cos_t);
+    return result;
+}
+
 // Mirrors CPU `interface_branch_weight` in
 // `pkg/prism_render_shading/src/layered.rs` for one view or light branch.
 // Returns (weight.rgb, ok as 0/1). The formula is symmetric in view and light:
@@ -182,6 +262,34 @@ fn prism_layer_branch_weight(direction: vec3<f32>, macro_normal: vec3<f32>, inte
     let weight = transmission * geometry * ratio * select(1.0, mapped.inverse_eta_sq, view);
     let result = weight * attenuation;
     if !prism_optical_finite(weight) || weight < 0.0 || !prism_optical_finite(result.x) || !prism_optical_finite(result.y) || !prism_optical_finite(result.z) { return vec4<f32>(0.0); }
+    return vec4<f32>(result, 1.0);
+}
+
+// Film-aware twin of `prism_layer_branch_weight`, mirroring the film branch of
+// the CPU `interface_branch_weight`: the same guards, Smith G2 and angular
+// ratio, with the scalar interface transmission replaced by the per-channel
+// film transmittance (evaluated at the absolute incident index `incident_ior`
+// and the film's `eta * incident_ior`). A film is never the CPU `eta == 1`
+// attenuation-only shortcut, so that early return is absent here.
+fn prism_layer_branch_weight_film(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, thickness: f32, view: bool, incident_ior: f32, film_ior: f32, film_thickness_nm: f32) -> vec4<f32> {
+    if !mapped.open || !(eta > 0.0) || !prism_optical_finite(eta) { return vec4<f32>(0.0); }
+    let cos_x = dot(direction, macro_normal);
+    let cos_t = dot(mapped.direction, macro_normal);
+    let cos_nh = dot(macro_normal, interface_normal);
+    let cos_xh = dot(direction, interface_normal);
+    if cos_x <= 1.0e-6 || cos_t <= 1.0e-6 || cos_nh <= 1.0e-6 || cos_xh <= 0.0 { return vec4<f32>(0.0); }
+    let depth = absorption * thickness;
+    let attenuation = select(vec3<f32>(1.0), exp(-depth / max(cos_t, 1.0e-6)), depth > vec3<f32>(0.0));
+    let transmission = clamp(prism_layer_film(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, min(cos_xh, 1.0)).transmittance, vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(roughness, 0.0, 1.0);
+    let alpha_sq = alpha * alpha;
+    let c1 = clamp(cos_x, 0.0, 1.0);
+    let t1 = clamp(cos_t, 0.0, 1.0);
+    let geometry = 1.0 / (1.0 + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - c1 * c1) / (c1 * c1)) - 1.0) + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - t1 * t1) / (t1 * t1)) - 1.0));
+    let ratio = select(cos_xh / (cos_nh * max(cos_t, 1.0e-6)), cos_xh / (cos_x * cos_nh), view);
+    let scale = geometry * ratio * select(1.0, mapped.inverse_eta_sq, view);
+    let result = transmission * scale * attenuation;
+    if !prism_optical_finite(scale) || scale < 0.0 || !prism_optical_finite(result.x) || !prism_optical_finite(result.y) || !prism_optical_finite(result.z) { return vec4<f32>(0.0); }
     return vec4<f32>(result, 1.0);
 }
 

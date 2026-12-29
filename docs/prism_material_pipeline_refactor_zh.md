@@ -3743,6 +3743,100 @@ lobe    : tanθ = sqrt(u1/(1-u1)); x = alpha_t·tanθ·cosφ, y = alpha_b·tanθ
 ③各向异性属于**接口**而非表面（表面各向异性 GGX 已存在于 `gi/anisotropy`）；④**光谱渲染不在本轮范围**——
 各向异性按 RGB 传输求值，没有任何波长依赖。
 
+#### 17.7.52 L15：薄膜干涉的实时生成 WGSL、作者参数与编辑器入口（2026-12-29）
+
+薄膜干涉此前只存在于独立参考 PT 与 CPU 分层求值器（§17.7.49.2）。本节把它推进到**实时生成路径**：
+一条线材质作者参数 → `ThinFilm` → 光学 IR 边元数据 → 生成 WGSL 中的 Airy 求值，CPU 与 WGSL 逐通道一致，
+作者工具与编辑器面板可直接编辑。
+
+##### 17.7.52.1 光学 IR 的单点准入
+
+`OpticalGraphBuilder` 新增 public `layered_rough_interface(eta_a, eta_b, roughness, normal_variance,
+anisotropy, film)`，把内部 `push_interface` 的五个可选元数据（粗糙度、法线方差、各向异性、薄膜）收成
+一个作者入口。它只在非默认值时才写入 `interface_*` 映射，因此
+
+- 没有薄膜、没有各向异性、方差为零的层栈，其 `OpticalProgram` hash 与 `rough_interface_with_variance`
+  路径**逐字节相同**（作者工具测试钉住这一点）；
+- `ThinFilm::new(ior, thickness_nm)` 仍校验 `ior` 有限且为正、`thickness_nm` 有限且 ≥0；`thickness_nm == 0`
+  视为"无薄膜"，在解析上退化为直通 Fresnel，因此"只写折射率、不写厚度"不改变程序。
+
+##### 17.7.52.2 实时 WGSL 的 Airy 求值
+
+`native_layered_primitives.wgsl` 新增（纯增量，既有函数签名不变）：
+
+- `struct NativeLayerFilm { reflectance: vec3<f32>, transmittance: vec3<f32> }`；
+- `prism_layer_film(incident_ior, exit_ior, film_ior, thickness_nm, cosine) -> NativeLayerFilm`
+  ——RGB = 650/550/450 nm 三通道、s/p 平均的 Airy 强度；相位 `4π n_f d cosθ_f`；
+  `R = clamp(0.5*(R_s + R_p), 0, 1)`、`T = 1 - R`，逐通道 `1 - R` 保证无损；
+- `prism_layer_film_reflectance(...)`、`prism_layer_film_beam(...)`、
+  `prism_layer_map_interface_film(...)`（先调用原有 `prism_layer_map_interface`，再覆写 `beam`）、
+  `prism_layer_branch_weight_film(...)`。
+
+退化约定与 CPU `thin_film` 完全对齐：入射侧 IOR 非有限、`cosine` 非有限、`cosine < 0`（关闭面）→ `R = T = 0`；
+`cosine == 0`、`sin_1 >= 1`（入射侧 TIR）、`sin_2 >= 1`（出射侧 TIR）→ `R = 1, T = 0`；
+`thickness_nm < 0` 或非有限 → `R = 1, T = 0`。这与裸 Fresnel 的物理极限一致：
+
+| 情形 | 裸 Fresnel | 薄膜 |
+|---|---|---|
+| `cosine < 0` | 不适用 | `R = T = 0` |
+| `cosine == 0` | `R = 1, T = 0` | 同 |
+| `cosine` 任意正 | Fresnel 曲线 | Airy 振荡，`R + T = 1` |
+
+##### 17.7.52.3 生成器的接线
+
+`directional_codegen/transport.rs` 为每个接口记录 `LayerInfo.film`；有薄膜时
+
+- 视图与光照两侧都改用 `prism_layer_map_interface_film` / `prism_layer_branch_weight_film`，
+  绝对入射 IOR 取自程序的外部介质（`ExternalMedium`，缺省为真空），`film_ior` / `film_nm` 烘焙成字面量
+  （静态路径）或读自参数块（绑定路径）；
+- 连续反射瓣从标量 Fresnel 换成逐通道 `prism_layer_film_reflectance`，`layer_rr` 由标量变为 `vec3`；
+- 无薄膜接口的 `{extra}` 为空串、函数名不变，因此已有层栈的源码**字节完全不变**（测试用源码哈希与字节数钉住）。
+
+覆盖率通道不搬运 beam，故 `directional_codegen/coverage.rs` 不注册薄膜寄存器，字节不变。
+
+##### 17.7.52.4 作者参数与编辑器入口
+
+`LayerParameter` 增至 `ALL: [Self; 12]`，新增 `FilmIor`（`float`/`Unitless`/`NonColor`，范围 `1.0..=4.0`）、
+`FilmThickness`（范围 `0.0..=2000.0` nm）。两者都是**静态**参数（`dynamic: false`、
+`affects_permutation: true`、`STATIC_INVALIDATION`），因为它们烘焙进生成的 WGSL；动态覆盖名仍是 6 个，
+薄膜不新增运行时覆盖名。`LayerSpec` 默认 `film_ior = 1.5`、`film_thickness_nm = 0.0`；XML 总是写出两个输入
+（无损往返），旧文档缺少这两个输入时按默认值解析。`lower()` 改为单一 `layered_rough_interface` 调用。
+
+编辑器 `material_panel` 的参数行由 `LayerParameter::ALL` 自动渲染，动作键为
+`material:layer:{id}:param:film_ior|film_thickness`，短名为 `film_n` / `film_d`。
+
+##### 17.7.52.5 验证
+
+| 套件 | 结果 |
+|---|---|
+| `prism_render_material --lib` | **1084 passed / 0 failed** |
+| `prism_render_material --tests` | **136 passed / 0 failed**（11 个二进制） |
+| `prism_render_material_authoring`（全 17 个二进制） | **201 passed / 0 failed** |
+| `prism_editor_app --lib` | **107 passed / 0 failed** |
+| `prism_render_app --lib` 定向 GPU | `physical_gpu_filmed_layers_match_cpu_interference_response` **1 passed**（12 次 GPU 运行，静态+绑定各 6） |
+
+GPU 对拍（Apple M2 / Metal，6 个层栈 × 静态与绑定两条路径）：`[film] tested=12
+max_abs=0.003877 max_rel=0.000762`，其中 5 个有薄膜的层栈还断言「薄膜必须改变响应」
+（与同一栈的无薄膜版本 `direct` 差 > 1e-3），确保薄膜真的参与而不是只通过编译。
+另有 naga 30 parse+`Validator` 覆盖 7 个薄膜栈（smooth+film、rough+film、2 层双层膜、1 nm 极薄、
+4000 nm 极厚、掠射 `cos = 1`、TIR 1.52→1.0）的静态与绑定两条路径；
+一个 Rust 镜像把 `prism_layer_film` 的公式与 `thin_film::film_reflectance/transmittance` 在 700 组
+`(eta_a, eta_b, film_ior, d, cos)` 上对拍，误差 < 1e-5。
+
+字节尺寸（roughness 0.5/0.35，膜 1.38@180 nm）：有薄膜 transport 2/3/4 层
+19777/26937/34033 B，无薄膜 19799/26953/34022 B（薄膜可能更小：标量 Fresnel 块被一条
+`prism_layer_film_reflectance` 调用替代）；绑定 body 30558/41648/52671 B，全部远低于 64 KiB。
+
+##### 17.7.52.6 仍未完成
+
+1. **多次散射增益仍是标量**：分支权重、出射 beam、反射瓣都已是逐通道薄膜能量，但 `layer_gain` /
+   `layer_l_gain` 仍由标量反射率驱动，强色散薄膜的多次散射项会略偏（能量仍有界）。
+2. 薄膜是接口级、静态的：没有运行时厚度/折射率覆盖、没有纹理驱动的厚度，也没有作者曲线。
+3. CPU 与 WGSL 的 `cos_t` 来源不同（WGSL 用 `cosine / angular_ratio` 反解，CPU 用 `sqrt(1 - sin²)`），
+   镜像测试证明两者在 f32 舍入内一致。
+4. 覆盖率通道不注册薄膜寄存器（不影响正确性，只是不搬运）。
+5. 未做 GPU 性能预算与跨后端数值门禁。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

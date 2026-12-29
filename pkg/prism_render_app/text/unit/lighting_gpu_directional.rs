@@ -367,6 +367,7 @@ fn run_directional_layered_response(
                                     eta_a: 1.0,
                                     eta_b: 1.5,
                                                                     roughness: 0.0,
+                                                                    normal_variance: 0.0,
                                 },
                             )
                             .unwrap();
@@ -394,6 +395,7 @@ fn run_directional_layered_response(
                                     eta_a: 1.4,
                                     eta_b: 1.1,
                                                                     roughness: 0.0,
+                                                                    normal_variance: 0.0,
                                 },
                             )
                             .unwrap(),
@@ -424,6 +426,7 @@ fn run_directional_layered_response(
                                     eta_a: 1.0,
                                     eta_b: 1.65,
                                                                     roughness: 0.0,
+                                                                    normal_variance: 0.0,
                                 },
                             )
                             .unwrap(),
@@ -434,6 +437,7 @@ fn run_directional_layered_response(
                                     eta_a: 1.15,
                                     eta_b: 1.2,
                                                                     roughness: 0.0,
+                                                                    normal_variance: 0.0,
                                 },
                             )
                             .unwrap(),
@@ -1828,6 +1832,7 @@ fn physical_gpu_rough_roughness_updates_at_runtime_without_rebuilding_the_pipeli
                     eta_a: eta[0].0,
                     eta_b: eta[0].1,
                     roughness: roughness_top,
+                    normal_variance: 0.0,
                 },
             ),
             (
@@ -1836,6 +1841,7 @@ fn physical_gpu_rough_roughness_updates_at_runtime_without_rebuilding_the_pipeli
                     eta_a: eta[1].0,
                     eta_b: eta[1].1,
                     roughness: roughness_bottom,
+                    normal_variance: 0.0,
                 },
             ),
         ];
@@ -1928,6 +1934,7 @@ fn physical_gpu_rough_roughness_updates_at_runtime_without_rebuilding_the_pipeli
                     eta_a: eta[0].0,
                     eta_b: eta[0].1,
                     roughness: 0.5,
+                    normal_variance: 0.0,
                 },
             )
             .is_err(),
@@ -2439,6 +2446,7 @@ fn physical_gpu_nonlinear_rough_dag_runtime_roughness_updates_match_cpu() {
                     eta_a: eta[0].0,
                     eta_b: eta[0].1,
                     roughness: roughness_top,
+                    normal_variance: 0.0,
                 },
             ),
             (
@@ -2447,6 +2455,7 @@ fn physical_gpu_nonlinear_rough_dag_runtime_roughness_updates_match_cpu() {
                     eta_a: eta[1].0,
                     eta_b: eta[1].1,
                     roughness: roughness_bottom,
+                    normal_variance: 0.0,
                 },
             ),
         ];
@@ -2511,3 +2520,175 @@ fn physical_gpu_nonlinear_rough_dag_runtime_roughness_updates_match_cpu() {
 mod layered_surface_matrix {
     include!("lighting_gpu_layered_matrix.rs");
 }
+
+/// Builds a linear layer stack whose interfaces may carry a thin film.
+///
+/// `films[k]` is the film on interface `k`, counted from the top of the stack.
+fn build_filmed_stack(
+    roughness: &[f32],
+    eta: &[(f32, f32)],
+    films: &[Option<(f32, f32)>],
+    surfaces: &[GpuSurfaceParameters],
+    beams: &[[f32; 3]],
+    absorption: &[[f32; 3]],
+    thickness: &[f32],
+) -> RoughStack {
+    let layers = roughness.len();
+    assert_eq!(eta.len(), layers);
+    assert_eq!(films.len(), layers);
+    assert_eq!(surfaces.len(), layers + 1);
+    assert_eq!(beams.len(), layers + 1);
+    let mut b = OpticalGraphBuilder::new();
+    let schema = ClosureSchemaId::new(ROUGH_STACK_SCHEMA);
+    let handles: Vec<_> = (1..=(layers + 1) as u64)
+        .map(|hash| b.surface_with_content_hash(schema, hash).unwrap())
+        .collect();
+    let top = handles[0];
+    let substrate = handles[1];
+    let mids = handles[2..].to_vec();
+    let mut interfaces = vec![None; layers];
+    let mut root = substrate;
+    for k in (0..layers).rev() {
+        let top_node = if k == 0 { top } else { mids[k - 1] };
+        let film = films[k].map(|(ior, thickness_nm)| {
+            prism_render_material::ThinFilm::new(ior, thickness_nm).unwrap()
+        });
+        let interface = b
+            .layered_rough_interface(eta[k].0, eta[k].1, roughness[k], 0.0, None, film)
+            .unwrap();
+        interfaces[k] = Some(interface.node_id());
+        let medium = b.medium(absorption[k], thickness[k]).unwrap();
+        root = b.layer(top_node, root, interface, medium).unwrap();
+    }
+    let program = b.finish(root, Default::default()).unwrap();
+    let terminals: Vec<_> = surfaces
+        .iter()
+        .zip(beams)
+        .map(|(surface, beam)| DirectionalOpticalTerminal::new(*surface, *beam).unwrap())
+        .collect();
+    RoughStack {
+        program,
+        interfaces: interfaces.into_iter().map(Option::unwrap).collect(),
+        terminals,
+    }
+}
+
+#[test]
+fn physical_gpu_filmed_layers_match_cpu_interference_response() {
+    struct Case {
+        label: &'static str,
+        roughness: [f32; 2],
+        eta: [(f32, f32); 2],
+        films: [Option<(f32, f32)>; 2],
+    }
+    let cases = [
+        Case {
+            label: "smooth_thin_film",
+            roughness: [0.0, 0.0],
+            eta: [(1.0, 1.5), (1.5, 1.2)],
+            films: [Some((1.38, 180.0)), None],
+        },
+        Case {
+            label: "smooth_thick_film",
+            roughness: [0.0, 0.0],
+            eta: [(1.0, 1.5), (1.5, 1.2)],
+            films: [Some((1.38, 520.0)), None],
+        },
+        Case {
+            label: "rough_film",
+            roughness: [0.35, 0.2],
+            eta: [(1.0, 1.5), (1.5, 1.2)],
+            films: [Some((1.38, 275.0)), None],
+        },
+        Case {
+            label: "two_films",
+            roughness: [0.25, 0.15],
+            eta: [(1.0, 1.4), (1.4, 1.2)],
+            films: [Some((2.05, 120.0)), Some((1.32, 240.0))],
+        },
+        Case {
+            label: "film_tir",
+            roughness: [0.3, 0.3],
+            eta: [(1.5, 1.0), (1.5, 1.2)],
+            films: [Some((1.38, 300.0)), None],
+        },
+        Case {
+            label: "no_film_baseline",
+            roughness: [0.35, 0.2],
+            eta: [(1.0, 1.5), (1.5, 1.2)],
+            films: [None, None],
+        },
+    ];
+    let (top_surface, lower_surface) = rough_surface_pair(false);
+    let surfaces = [top_surface, lower_surface, lower_surface];
+    let beams = [[0.7; 3], [0.0; 3], [0.0; 3]];
+    let absorption = [[0.0; 3], [0.12, 0.05, 0.02]];
+    let thickness = [0.0, 0.4];
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let mut tested = 0;
+    for case in &cases {
+        let base = build_filmed_stack(
+            &case.roughness,
+            &case.eta,
+            &[None, None],
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+        );
+        let filmed = build_filmed_stack(
+            &case.roughness,
+            &case.eta,
+            &case.films,
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+        );
+        if case.label == "no_film_baseline" {
+            assert_eq!(
+                filmed.program.hash(),
+                base.program.hash(),
+                "a stack without an authored film must keep its program"
+            );
+        }
+        for bound in [false, true] {
+            let Some((f, layout)) = rough_gpu_fixture(&filmed.program, bound, &filmed.terminals)
+            else {
+                return;
+            };
+            let gpu = rough_gpu_run(
+                &f,
+                layout.as_ref(),
+                &filmed.program,
+                &filmed.terminals,
+                &[],
+                None,
+            );
+            let expected = rough_cpu_response(&filmed.program, &filmed.terminals);
+            compare_rough_output(
+                &format!("{}-{}", case.label, if bound { "bound" } else { "static" }),
+                &gpu,
+                &expected,
+                &mut max_abs,
+                &mut max_rel,
+            );
+            if case.films != [None, None] {
+                let plain = rough_cpu_response(&base.program, &base.terminals);
+                let shift = (0..3)
+                    .map(|channel| (expected.direct[channel] - plain.direct[channel]).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    shift > 1.0e-3,
+                    "{}: the authored film must change the response, shift {shift}",
+                    case.label
+                );
+            }
+            tested += 1;
+        }
+    }
+    assert!(tested >= cases.len() * 2);
+    eprintln!("[film] tested={tested} max_abs={max_abs:.6} max_rel={max_rel:.6}");
+}
+
