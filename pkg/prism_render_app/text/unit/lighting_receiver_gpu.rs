@@ -135,8 +135,8 @@ pub(super) fn prepare_automatic_probe(
     );
     assert_eq!(report.first_unavailable, None);
     assert_eq!(report.geometry_queries, 1);
-    assert_eq!(state.ray_scratch.len(), 1);
-    let ray = state.ray_scratch[0];
+    assert_eq!(state.implicit_slot().ray_scratch.len(), 1);
+    let ray = state.implicit_slot().ray_scratch[0];
     assert_eq!(ray.origin, expected_ray.origin);
     assert_eq!(ray.direction, expected_ray.direction);
     assert_eq!(ray.direction_pdf, expected_ray.direction_pdf);
@@ -173,7 +173,7 @@ pub(super) fn assert_automatic_gpu_hit(
         .map(bytemuck::pod_read_unaligned::<u32>)
         .collect();
     assert_eq!(words.len(), HIT_WORDS);
-    let cpu = trace_reference(scene, &state.ray_scratch).unwrap()[0];
+    let cpu = trace_reference(scene, &state.implicit_slot().ray_scratch).unwrap()[0];
     assert!(cpu.hit);
     assert_eq!(cpu.primitive, 19);
     assert_eq!(words[0], 1, "the real GPU BVH must commit an intersection");

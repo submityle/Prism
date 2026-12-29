@@ -52,6 +52,10 @@ pub enum ReceiverViewRejection {
 }
 
 /// Frame-local source proof passed by the native render schedule.
+///
+/// Copied per view: one frame may carry a receiver context for each lighting
+/// camera, and each view borrows the same material-slot slice.
+#[derive(Clone, Copy, Debug)]
 pub struct LightingReceiverContext<'a> {
     /// Result of selecting the actual reconciled reference camera target.
     pub view: Result<LightingReceiverView, ReceiverViewRejection>,

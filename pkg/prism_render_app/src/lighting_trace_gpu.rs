@@ -51,6 +51,12 @@ mod upload_state;
 use upload_state::TraceUploadState;
 mod scene_snapshot;
 use scene_snapshot::NativeSceneCache;
+mod gi_views;
+pub use gi_views::{
+    GiDiagnostics, GiFrameInput, GiFrameTrace, GiViewBudget, GiViewBudgetLimit, GiViewDiagnostic,
+    GiViewKey, GiViewOutcome, GiViewRequest, GiViewTrace,
+};
+use gi_views::TraceViewSlot;
 
 const WORKGROUP_SIZE: u32 = 64;
 const MAX_STACK: usize = 64;
@@ -945,21 +951,22 @@ pub enum TracePreparationStatus {
 }
 
 /// Render-world owner for trace resources and the most recent preparation result.
+///
+/// Trace resources are split per view: [`LightingTraceState::views`] holds one
+/// [`TraceViewSlot`] per `(camera, view revision)` with that view's hit output,
+/// host scratch and receiver/material caches, while the pipelines, packed BVH
+/// and material snapshots stay frame-global. See the `gi_views` module for why
+/// GI cannot share one hit stream between cameras.
 #[derive(Resource, Default)]
 pub struct LightingTraceState {
     generation: Option<u64>,
     gpu: Option<LightingTraceGpu>,
-    output: Option<Arc<TraceOutputBuffer>>,
+    views: Vec<TraceViewSlot>,
     output_pool: Vec<Arc<TraceOutputBuffer>>,
     status: TracePreparationStatus,
+    diagnostics: GiDiagnostics,
     validated_scene: Option<Arc<GpuBvhBuffers>>,
-    surface_id_scratch: Vec<u64>,
-    ray_scratch: Vec<TraceRay>,
-    raygen_scratch: Vec<GiRay>,
-    receiver_footprints: ReceiverFootprintCache,
     gi_feedback: Option<Arc<gi_feedback::GiFeedbackPublication>>,
-    material_proof_scratch: Vec<LightingMaterialProof>,
-    material_proof_identity: Option<(usize, usize, usize, u64)>,
 }
 
 impl Default for TracePreparationStatus {
@@ -990,7 +997,18 @@ impl LightingTraceState {
 
     /// Receiver footprint availability and cumulative geometric query counters.
     pub fn receiver_footprint_report(&self) -> ReceiverFootprintReport {
-        self.receiver_footprints.report()
+        self.views
+            .iter()
+            .fold(ReceiverFootprintReport::default(), |mut total, slot| {
+                let report = slot.receiver_footprints.report();
+                total.explicit += report.explicit;
+                total.projected += report.projected;
+                total.unknown += report.unknown;
+                total.first_unavailable = total.first_unavailable.or(report.first_unavailable);
+                total.geometry_queries += report.geometry_queries;
+                total.triangle_projections += report.triangle_projections;
+                total
+            })
     }
 
     /// Latest trace preparation status, suitable for diagnostics and tests.
@@ -1001,14 +1019,26 @@ impl LightingTraceState {
     /// Cached hit-output allocations and their logical resident bytes, including
     /// snapshots still pinned by recorded or submitted graphs.
     pub fn output_snapshot_capacity(&self) -> (usize, u64) {
-        (
-            self.output_pool.len() + usize::from(self.output.is_some()),
-            self.output
-                .iter()
-                .chain(&self.output_pool)
-                .map(|o| o.capacity_bytes)
-                .sum(),
-        )
+        let mut snapshots = self.output_pool.len();
+        let mut bytes: u64 = self.output_pool.iter().map(|o| o.capacity_bytes).sum();
+        for output in self.views.iter().filter_map(|slot| slot.output.as_ref()) {
+            snapshots += 1;
+            bytes += output.capacity_bytes;
+        }
+        (snapshots, bytes)
+    }
+
+    /// The implicit (camera-less) view slot.
+    ///
+    /// The single-view compatibility entry point always traces through this
+    /// slot; tests that pin the retained per-frame ray scratch read it here.
+    pub(crate) fn implicit_slot(&self) -> &TraceViewSlot {
+        let index = self
+            .views
+            .iter()
+            .position(|slot| slot.key == GiViewKey::IMPLICIT)
+            .expect("the implicit view slot exists after a single-view prepare");
+        &self.views[index]
     }
 
     /// Prepares a deterministic per-surface trace batch for this frame.
@@ -1035,9 +1065,17 @@ impl LightingTraceState {
         )
     }
 
-    /// Prepares trace, material evaluation, and candidate passes from one
-    /// immutable material frame. The evaluator is required by the production
-    /// GI path and is intentionally optional only for trace-only callers.
+    /// Prepares trace, material evaluation, and candidate passes for the
+    /// frame's single implicit view.
+    ///
+    /// Compatibility entry point for callers without a camera identity: the
+    /// frame records exactly one view under [`GiViewKey::IMPLICIT`], so a
+    /// single-camera frame produces the same dispatch, the same hit output and
+    /// the same publication as before per-view traces existed. Multi-view
+    /// frames use [`Self::prepare_views`].
+    ///
+    /// The evaluator is required by the production GI path and is intentionally
+    /// optional only for trace-only callers.
     pub fn prepare_with_material_evaluator(
         &mut self,
         input: Option<&crate::LightingTraceSceneInput>,
@@ -1058,11 +1096,94 @@ impl LightingTraceState {
         if let Some(gpu) = self.gpu.as_mut() { gpu.retire_idle_input_leases(); }
         if self.generation != Some(device_generation) {
             self.gpu = None;
-            self.output = None;
+            self.views.clear();
             self.output_pool.clear();
-            self.receiver_footprints = ReceiverFootprintCache::default();
             self.generation = Some(device_generation);
         }
+        let key = GiViewKey::IMPLICIT;
+        let (index, slot_reused) = match self.view_index(key) {
+            Some(index) => (index, true),
+            None => {
+                self.views.push(TraceViewSlot {
+                    key,
+                    upload_slot: self.free_upload_slot(),
+                    ..TraceViewSlot::default()
+                });
+                (self.views.len() - 1, false)
+            }
+        };
+        let mut slot = core::mem::take(&mut self.views[index]);
+        let recorder = self.prepare_view(
+            &mut slot,
+            input,
+            surfaces,
+            frame_index,
+            device_generation,
+            Arc::clone(&device),
+            queue,
+            candidate_target,
+            material_evaluator,
+            receiver_context,
+        );
+        slot.last_frame = Some(frame_index);
+        slot.prepared |= recorder.is_some();
+        self.views[index] = slot;
+        self.gi_feedback = match recorder.as_ref() {
+            Some(recorder) => gi_feedback::GiFeedbackPublication::new(
+                recorder.clone(),
+                device,
+                frame_index,
+                device_generation,
+            )
+            .map(Arc::new),
+            None => None,
+        };
+        self.diagnostics = GiDiagnostics {
+            views_requested: 1,
+            views_traced: u32::from(recorder.is_some()),
+            views_slot_reused: u32::from(slot_reused && recorder.is_some()),
+            traced_rays: match self.status {
+                TracePreparationStatus::Prepared { rays, .. } => rays,
+                _ => 0,
+            },
+            budget: GiViewBudget::default(),
+            views: vec![GiViewDiagnostic {
+                key,
+                outcome: match self.status {
+                    TracePreparationStatus::Prepared { rays, .. } => GiViewOutcome::Traced {
+                        rays,
+                        slot_reused,
+                    },
+                    TracePreparationStatus::Failed(error) => GiViewOutcome::Failed(error),
+                    status => GiViewOutcome::Idle(status),
+                },
+            }],
+            ..GiDiagnostics::default()
+        };
+        recorder
+    }
+
+    /// Prepares one view's trace, material evaluation and candidate passes.
+    ///
+    /// `slot` supplies this view's hit output, host scratch, receiver
+    /// footprints and material proof cache; `self` still owns the frame-global
+    /// GPU pass, validated BVH and output pool. The caller owns publishing,
+    /// slot bookkeeping and diagnostics so that the multi-view path can report
+    /// one outcome per view.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_view(
+        &mut self,
+        slot: &mut TraceViewSlot,
+        input: Option<&crate::LightingTraceSceneInput>,
+        surfaces: &[crate::LightingSurfaceInput],
+        frame_index: u64,
+        device_generation: u64,
+        device: Arc<dyn RenderDevice + Send + Sync>,
+        queue: &dyn RenderQueue,
+        candidate_target: Option<LightingGiCandidateTarget>,
+        material_evaluator: Option<NativeGiMaterialEvaluatorInput<'_>>,
+        receiver_context: Option<LightingReceiverContext<'_>>,
+    ) -> Option<TraceGraphRecorder> {
         let Some(input) = input else {
             self.status = TracePreparationStatus::Disabled;
             return None;
@@ -1100,9 +1221,9 @@ impl LightingTraceState {
             self.status = TracePreparationStatus::NoSurfaces;
             return None;
         }
-        self.surface_id_scratch.clear();
-        if self.surface_id_scratch.capacity() < input.surface_ids.len()
-            && self
+        slot.surface_id_scratch.clear();
+        if slot.surface_id_scratch.capacity() < input.surface_ids.len()
+            && slot
                 .surface_id_scratch
                 .try_reserve_exact(input.surface_ids.len())
                 .is_err()
@@ -1110,10 +1231,10 @@ impl LightingTraceState {
             self.status = TracePreparationStatus::Failed(TracePreparationError::RayCapacity);
             return None;
         }
-        self.surface_id_scratch
+        slot.surface_id_scratch
             .extend_from_slice(&input.surface_ids);
-        self.surface_id_scratch.sort_unstable();
-        if let Some(pair) = self
+        slot.surface_id_scratch.sort_unstable();
+        if let Some(pair) = slot
             .surface_id_scratch
             .windows(2)
             .find(|pair| pair[0] == pair[1])
@@ -1150,11 +1271,11 @@ impl LightingTraceState {
                     })
                 * 4) as u64,
         );
-        if self.output.as_ref().is_some_and(|output| {
+        if slot.output.as_ref().is_some_and(|output| {
             Arc::strong_count(output) > 1 || output.capacity_bytes < output_capacity
         }) {
-            let previous = self.output.take().expect("output was present");
-            self.output = self
+            let previous = slot.output.take().expect("output was present");
+            slot.output = self
                 .output_pool
                 .iter()
                 .position(|output| {
@@ -1163,7 +1284,7 @@ impl LightingTraceState {
                 .map(|index| self.output_pool.swap_remove(index));
             self.output_pool.push(previous);
         }
-        if self.output.is_none() {
+        if slot.output.is_none() {
             let limits = device.capabilities().limits;
             if output_capacity > limits.max_storage_buffer_binding_size
                 || output_capacity > limits.max_buffer_size
@@ -1177,33 +1298,33 @@ impl LightingTraceState {
                 output_capacity,
                 rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_SRC,
             ));
-            self.output = Some(Arc::new(TraceOutputBuffer {
+            slot.output = Some(Arc::new(TraceOutputBuffer {
                 id,
                 capacity_bytes: output_capacity,
                 device: Arc::clone(&device),
             }));
         }
 
-        if self.ray_scratch.capacity() < ray_count
-            && self
+        if slot.ray_scratch.capacity() < ray_count
+            && slot
                 .ray_scratch
-                .try_reserve_exact(ray_count - self.ray_scratch.len())
+                .try_reserve_exact(ray_count - slot.ray_scratch.len())
                 .is_err()
         {
             self.status = TracePreparationStatus::Failed(TracePreparationError::RayCapacity);
             return None;
         }
-        if self.raygen_scratch.capacity() < ray_count
-            && self
+        if slot.raygen_scratch.capacity() < ray_count
+            && slot
                 .raygen_scratch
-                .try_reserve_exact(ray_count - self.raygen_scratch.len())
+                .try_reserve_exact(ray_count - slot.raygen_scratch.len())
                 .is_err()
         {
             self.status = TracePreparationStatus::Failed(TracePreparationError::RayCapacity);
             return None;
         }
-        self.ray_scratch.clear();
-        self.raygen_scratch.clear();
+        slot.ray_scratch.clear();
+        slot.raygen_scratch.clear();
         let scene = BorrowedPackedTraceScene::from(&input.bvh);
         if self
             .validated_scene
@@ -1223,10 +1344,10 @@ impl LightingTraceState {
                 input.material_proofs.len(),
                 input.radiance_revision,
             );
-            if self.material_proof_identity != Some(proof_identity) {
-                self.material_proof_scratch.clear();
-                if self.material_proof_scratch.capacity() < input.material_proofs.len()
-                    && self
+            if slot.material_proof_identity != Some(proof_identity) {
+                slot.material_proof_scratch.clear();
+                if slot.material_proof_scratch.capacity() < input.material_proofs.len()
+                    && slot
                         .material_proof_scratch
                         .try_reserve_exact(input.material_proofs.len())
                         .is_err()
@@ -1239,18 +1360,18 @@ impl LightingTraceState {
                     );
                     return None;
                 }
-                self.material_proof_scratch
+                slot.material_proof_scratch
                     .extend_from_slice(&input.material_proofs);
-                self.material_proof_scratch
+                slot.material_proof_scratch
                     .sort_unstable_by_key(|proof| proof.primitive_id);
-                self.material_proof_identity = Some(proof_identity);
+                slot.material_proof_identity = Some(proof_identity);
             }
-            if let Err(error) = validate_material_snapshots(&scene, &self.material_proof_scratch) {
+            if let Err(error) = validate_material_snapshots(&scene, &slot.material_proof_scratch) {
                 self.status = TracePreparationStatus::Failed(error);
                 return None;
             }
         }
-        if let Err(error) = self.receiver_footprints.prepare(
+        if let Err(error) = slot.receiver_footprints.prepare(
             input,
             surfaces,
             frame_index,
@@ -1265,7 +1386,7 @@ impl LightingTraceState {
         {
             if let Err(error) = append_surface_gi_rays(
                 SurfaceRayGenInput {
-                    differentials: self.receiver_footprints.get(surface_index),
+                    differentials: slot.receiver_footprints.get(surface_index),
                     position: prism_math::Vec3::new(
                         surface.position[0],
                         surface.position[1],
@@ -1283,20 +1404,20 @@ impl LightingTraceState {
                     epsilon: input.ray_epsilon,
                     tmax: input.ray_tmax,
                 },
-                &mut self.raygen_scratch,
+                &mut slot.raygen_scratch,
             ) {
                 self.status =
                     TracePreparationStatus::Failed(TracePreparationError::RayGeneration(error));
                 return None;
             }
         }
-        for (surface_index, rays) in self
+        for (surface_index, rays) in slot
             .raygen_scratch
             .chunks(input.rays_per_surface as usize)
             .enumerate()
         {
             let stable_id = input.surface_ids[surface_index];
-            self.ray_scratch
+            slot.ray_scratch
                 .extend(rays.iter().enumerate().map(|(sample_index, ray)| TraceRay {
                     origin: ray.origin.to_array(),
                     t_min: ray.tmin,
@@ -1307,7 +1428,12 @@ impl LightingTraceState {
                     differentials: ray.differentials,
                 }));
         }
-        let output = self.output.as_ref().expect("output allocated above");
+        let output = slot.output.as_ref().expect("output allocated above");
+        // Bind groups, ray upload and leased material resources are per view.
+        self.gpu
+            .as_mut()
+            .expect("GPU pass created above")
+            .activate_view(slot.upload_slot);
         let recorder = match material_evaluator {
             Some(evaluator) => self
                 .gpu
@@ -1316,7 +1442,7 @@ impl LightingTraceState {
                 .prepare_graph_with_material_evaluator(
                     queue,
                     &scene,
-                    &self.ray_scratch,
+                    &slot.ray_scratch,
                     output.id,
                     output.capacity_bytes,
                     candidate_target,
@@ -1330,7 +1456,7 @@ impl LightingTraceState {
                 .prepare_graph(
                     queue,
                     &scene,
-                    &self.ray_scratch,
+                    &slot.ray_scratch,
                     output.id,
                     output.capacity_bytes,
                     candidate_target,
@@ -1338,14 +1464,7 @@ impl LightingTraceState {
         };
         match recorder {
             Ok(mut recorder) => {
-                recorder.output_owner = self.output.clone();
-                self.gi_feedback = gi_feedback::GiFeedbackPublication::new(
-                    recorder.clone(),
-                    device,
-                    frame_index,
-                    device_generation,
-                )
-                .map(Arc::new);
+                recorder.output_owner = slot.output.clone();
                 self.status = TracePreparationStatus::Prepared {
                     rays: ray_count as u32,
                     frame_index,
@@ -1948,6 +2067,11 @@ pub struct LightingTraceGpu {
     scene_cache: NativeSceneCache,
     upload: TraceUploadState,
     upload_pool: Vec<TraceUploadState>,
+    /// Parked upload/bind-group state per view slot; the active view's state is
+    /// in `upload`. Pipelines, geometry and material snapshots stay shared.
+    view_uploads: Vec<Option<TraceUploadState>>,
+    /// View slot whose state is currently active in `upload`.
+    active_view: Option<usize>,
     resource_owner: Arc<TraceResourceLifetime>,
     covered: Option<covered_gpu::CoveredTraceGpu>,
     validated_scene: Option<Arc<GpuBvhBuffers>>,
@@ -1997,6 +2121,45 @@ impl LightingTraceGpu {
     fn retire_idle_input_leases(&mut self) {
         self.upload.clear_idle_scene_pins();
         for slot in &mut self.upload_pool { slot.clear_idle_scene_pins(); }
+        for slot in self.parked_view_uploads_mut() { slot.clear_idle_scene_pins(); }
+    }
+
+    fn parked_view_uploads(&self) -> impl Iterator<Item = &TraceUploadState> {
+        self.view_uploads.iter().filter_map(Option::as_ref)
+    }
+
+    fn parked_view_uploads_mut(&mut self) -> impl Iterator<Item = &mut TraceUploadState> {
+        self.view_uploads.iter_mut().filter_map(Option::as_mut)
+    }
+
+    /// Makes `slot`'s upload state active, parking the previously active one.
+    ///
+    /// A single-view frame keeps one slot active for its whole life, so this is
+    /// a no-op after the first frame and the warm bind groups are retained.
+    fn activate_view(&mut self, slot: usize) {
+        if self.active_view == Some(slot) {
+            return;
+        }
+        while self.view_uploads.len() <= slot {
+            self.view_uploads.push(None);
+        }
+        // Park the state of the view that was active. The first activation has
+        // nothing to park: the initial `upload` was never used for a dispatch.
+        if let Some(current) = self.active_view {
+            let active = core::mem::replace(
+                &mut self.upload,
+                TraceUploadState::new(self.device.clone()),
+            );
+            if let Some(previous) = self.view_uploads[current].replace(active) {
+                // Unreachable while callers keep one slot per view; recycle
+                // rather than drop so its buffers still reach the lifetime owner.
+                self.upload_pool.push(previous);
+            }
+        }
+        self.upload = self.view_uploads[slot]
+            .take()
+            .unwrap_or_else(|| TraceUploadState::new(self.device.clone()));
+        self.active_view = Some(slot);
     }
 
     // A slot can be reused only after all recorders and completion-owned graphs
@@ -2392,6 +2555,8 @@ impl LightingTraceGpu {
             scene_cache: NativeSceneCache::new(device.clone()),
             upload: TraceUploadState::new(device.clone()),
             upload_pool: Vec::new(),
+            view_uploads: Vec::new(),
+            active_view: None,
             covered: None,
             validated_scene: None,
             validated_secondary: false,
@@ -2507,11 +2672,18 @@ impl LightingTraceGpu {
                 .scene_layout
                 .map_or(0, |layout| layout.ranges[2].capacity),
             rays_bytes: self.upload.rays.map_or(0, |buffer| buffer.capacity_bytes),
-            upload_snapshots: 1 + self.upload_pool.len(),
-            upload_bytes: self.upload.resident_bytes(),
+            // A single-view frame parks nothing, so these totals are exactly
+            // the single-view numbers; extra views add their parked state.
+            upload_snapshots: 1 + self.upload_pool.len() + self.parked_view_uploads().count(),
+            upload_bytes: self.upload.resident_bytes()
+                + self
+                    .parked_view_uploads()
+                    .map(TraceUploadState::resident_bytes)
+                    .sum::<u64>(),
             pooled_upload_bytes: self
                 .upload_pool
                 .iter()
+                .chain(self.parked_view_uploads())
                 .map(TraceUploadState::resident_bytes)
                 .sum(),
             pooled_scene_bytes: self.scene_cache.pooled_bytes(),
@@ -2519,6 +2691,10 @@ impl LightingTraceGpu {
                 + self
                     .upload_pool
                     .iter()
+                    .map(|slot| slot.retired_buffers.len())
+                    .sum::<usize>()
+                + self
+                    .parked_view_uploads()
                     .map(|slot| slot.retired_buffers.len())
                     .sum::<usize>(),
             allocations: self.allocations,
@@ -3595,6 +3771,7 @@ impl Drop for LightingTraceGpu {
         let upload =
             core::mem::replace(&mut self.upload, TraceUploadState::new(self.device.clone()));
         let upload_pool = core::mem::take(&mut self.upload_pool);
+        let view_uploads = core::mem::take(&mut self.view_uploads);
         let covered = self.covered.take();
         let scene_cache = core::mem::replace(
             &mut self.scene_cache,
@@ -3645,6 +3822,7 @@ impl Drop for LightingTraceGpu {
         self.resource_owner.retire(Box::new(move || {
             drop(upload);
             drop(upload_pool);
+            drop(view_uploads);
             drop(covered);
             drop(scene_cache);
             for buffer in buffers {
@@ -4365,6 +4543,9 @@ mod tests {
     }
     mod receiver_gpu_tests {
         include!("../text/unit/lighting_receiver_gpu.rs");
+    }
+    mod gi_views_tests {
+        include!("../text/unit/lighting_trace_gi_views.rs");
     }
     use prism_render_architecture::ray_scene::{Bvh, BvhBuildConfig, Triangle};
     use prism_render_driver::{BufferDescriptor, BufferState, BufferUsages, Instance as _};
@@ -7563,7 +7744,7 @@ mod tests {
                 frame_index: 3
             }
         );
-        let surface_id_capacity = state.surface_id_scratch.capacity();
+        let surface_id_capacity = state.implicit_slot().surface_id_scratch.capacity();
         assert!(state
             .prepare(
                 Some(&input),
@@ -7575,7 +7756,7 @@ mod tests {
                 None,
             )
             .is_some());
-        assert_eq!(state.surface_id_scratch.capacity(), surface_id_capacity);
+        assert_eq!(state.implicit_slot().surface_id_scratch.capacity(), surface_id_capacity);
 
         let duplicate_ids = crate::LightingTraceSceneInput::new(
             Arc::clone(&input.bvh),

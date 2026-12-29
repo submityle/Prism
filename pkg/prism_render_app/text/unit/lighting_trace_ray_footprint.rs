@@ -154,15 +154,15 @@ fn hardware_host_raygen_publication_reaches_trace_footprints_and_reuses_capacity
                 None,
             )
             .unwrap();
-        assert_eq!(state.ray_scratch.len(), 32);
-        assert!(state.ray_scratch.iter().all(|r| r.differentials.is_some()));
-        assert!(trace_reference(&scene, &state.ray_scratch)
+        assert_eq!(state.implicit_slot().ray_scratch.len(), 32);
+        assert!(state.implicit_slot().ray_scratch.iter().all(|r| r.differentials.is_some()));
+        assert!(trace_reference(&scene, &state.implicit_slot().ray_scratch)
             .unwrap()
             .iter()
             .any(|h| h.hit));
         let current = (
-            state.ray_scratch.capacity(),
-            state.raygen_scratch.capacity(),
+            state.implicit_slot().ray_scratch.capacity(),
+            state.implicit_slot().raygen_scratch.capacity(),
             state.gpu.as_ref().unwrap().buffer_capacity_stats(),
         );
         if let Some((ray_capacity, generator_capacity, ref gpu)) = capacities {
@@ -173,7 +173,7 @@ fn hardware_host_raygen_publication_reaches_trace_footprints_and_reuses_capacity
         }
         capacities = Some(current);
         let words = run_footprint_graph(device.as_ref(), &queue, recorder);
-        assert_gpu_footprints(&scene, &state.ray_scratch, &words);
+        assert_gpu_footprints(&scene, &state.implicit_slot().ray_scratch, &words);
     }
 }
 
