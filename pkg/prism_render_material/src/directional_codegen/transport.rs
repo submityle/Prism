@@ -258,8 +258,9 @@ struct LayerInfo {
     /// Program index of the bottom subtree root; owns the lobe descriptor.
     bottom: usize,
     rough_capable: bool,
-    /// Runtime GGX lobe branches of the interface: the full CPU lobe count for
-    /// every rough-capable interface, one for a smooth interface.
+    /// Runtime GGX lobe branches of the interface: the CPU reference's lobe
+    /// allocation for it (`plan.interface_lobes`, one of `1`, `2`, `4`, `8`),
+    /// and one for a smooth interface.
     branches: usize,
     /// Compile-time GGX anisotropy of the interface. An isotropic interface
     /// emits exactly the isotropic body, so existing programs keep their bytes.
@@ -291,28 +292,25 @@ struct LightValue {
     beam: String,
 }
 
-/// Emits the transport as a data-driven program.
-///
-/// A `Layer` node becomes one runtime loop over the `interface_lobes` branches
-/// of its interface, so all branches of a layer share one WGSL body. The
-/// bottom subtree is emitted inside that loop and accumulated afterwards,
-/// which is exactly the CPU evaluator's walk over the expanded scopes. Per
-/// `(source, scope)` values are memoized so a shared DAG child is emitted once
-/// per scope.
-///
-/// Cost model: generated size is linear in the number of layer occurrences
-/// times their nested subtrees; runtime work is the plan's expanded scope and
-/// node count (still reported through `DirectionalTransportPlan` and
-/// `LayeredTransportCost`).
-fn emit_dag_transport(
-    out: &mut String,
+/// Program index of every optical node id.
+fn program_indices(program: &OpticalProgram) -> BTreeMap<OpticalNodeId, usize> {
+    program
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id, i))
+        .collect()
+}
+
+/// Resolves every `Layer` node of `program` for the emitter: the branch count
+/// the transport plan allocates to its interface, plus the immutable interface
+/// metadata the emitted body depends on.
+fn resolve_layers(
     program: &OpticalProgram,
     indices: &BTreeMap<OpticalNodeId, usize>,
     plan: &DirectionalTransportPlan,
-    options: DirectionalCodegenOptions,
-) -> Result<(), OpticalCodegenError> {
+) -> Vec<LayerInfo> {
     let mut layers = Vec::new();
-    let mut layer_of = BTreeMap::new();
     for node in program.nodes() {
         if let OpticalOp::Layer {
             top,
@@ -323,14 +321,23 @@ fn emit_dag_transport(
         {
             let i = indices[&node.id];
             let rough_capable = program.is_rough_capable(interface);
-            // Every rough-capable interface runs the full CPU lobe quadrature at
-            // runtime. The transport plan's `interface_lobes` stays the CPU
-            // branch budget (it still bounds the expanded `scopes`/`nodes` that
-            // the cost report charges), but codegen never reduces the GPU lobe
-            // count: one runtime loop body costs the same source for 1, 2, 4 or
-            // 8 lobes. A smooth interface is crossed once.
+            // The loop trip count is the plan's lobe allocation, not a fixed
+            // eight: the CPU reference walks `plan.interface_lobes[interface]`
+            // branches of that interface and weights each by `1 / count`, so a
+            // GPU loop with a different trip count integrates a different
+            // quadrature of the same surface. A general DAG budgets nonlinear
+            // interfaces down to 1/2/4 lobes (`MAX_EXPANDED_SCOPES`,
+            // `MAX_STATIC_EXPANDED_NODES`); a linear stack keeps all eight. The
+            // fallback only covers a `Layer` node the plan never reached (it is
+            // unreachable from the root, so its emitted body is dead), and it
+            // keeps the full quadrature rather than silently dropping lobes.
+            // A smooth interface is crossed once, which is also what
+            // `interface_lobes` holds for it (no entry, count one).
             let branches = if rough_capable {
-                crate::rough_transport::ROUGH_LOBE_COUNT
+                plan.interface_lobes
+                    .get(&interface)
+                    .copied()
+                    .unwrap_or(crate::rough_transport::ROUGH_LOBE_COUNT)
             } else {
                 1
             };
@@ -354,7 +361,6 @@ fn emit_dag_transport(
             } else {
                 None
             };
-            layer_of.insert(i, layers.len());
             layers.push(LayerInfo {
                 node: i,
                 top: indices[&top],
@@ -368,6 +374,56 @@ fn emit_dag_transport(
                 glint,
             });
         }
+    }
+    layers
+}
+
+/// GGX branch count the emitter uses for every rough-capable interface of
+/// `program`, keyed by interface node.
+///
+/// This is the GPU side of the CPU reference's [`DirectionalTransportPlan::
+/// interface_lobes`] allocation and it is what the emitted `layer_b*` and
+/// `layer_lb*` loops iterate: an interface missing from the plan (a `Layer`
+/// node unreachable from the root) keeps the full quadrature. A linear layer
+/// stack reports eight lobes for every rough interface on both sides.
+pub(crate) fn emitted_interface_branches(
+    program: &OpticalProgram,
+    plan: &DirectionalTransportPlan,
+) -> BTreeMap<OpticalNodeId, usize> {
+    let indices = program_indices(program);
+    let mut branches = BTreeMap::new();
+    for layer in resolve_layers(program, &indices, plan) {
+        if layer.rough_capable {
+            branches.insert(program.nodes()[layer.interface].id, layer.branches);
+        }
+    }
+    branches
+}
+
+/// Emits the transport as a data-driven program.
+///
+/// A `Layer` node becomes one runtime loop over the `interface_lobes` branches
+/// of its interface, so all branches of a layer share one WGSL body. The
+/// bottom subtree is emitted inside that loop and accumulated afterwards,
+/// which is exactly the CPU evaluator's walk over the expanded scopes. Per
+/// `(source, scope)` values are memoized so a shared DAG child is emitted once
+/// per scope.
+///
+/// Cost model: generated size is linear in the number of layer occurrences
+/// times their nested subtrees; runtime work is the plan's expanded scope and
+/// node count (still reported through `DirectionalTransportPlan` and
+/// `LayeredTransportCost`).
+fn emit_dag_transport(
+    out: &mut String,
+    program: &OpticalProgram,
+    indices: &BTreeMap<OpticalNodeId, usize>,
+    plan: &DirectionalTransportPlan,
+    options: DirectionalCodegenOptions,
+) -> Result<(), OpticalCodegenError> {
+    let layers = resolve_layers(program, indices, plan);
+    let mut layer_of = BTreeMap::new();
+    for (slot, layer) in layers.iter().enumerate() {
+        layer_of.insert(layer.node, slot);
     }
     let any_rough = layers.iter().any(|layer| layer.rough_capable);
     if any_rough {
@@ -611,6 +667,25 @@ impl<'a> DagEmitter<'a> {
         format!("layer_bw{child}")
     }
 
+    /// WGSL expression for the radial coordinate of one branch of `layer`.
+    ///
+    /// The baked `layer_lobe_u1` table holds the CPU `ggx_lobe_sampling`
+    /// coordinates of the full eight-lobe quadrature, so an interface the
+    /// transport plan gives all eight lobes reads it directly and keeps the
+    /// exact bytes of the linear stack. An interface the plan budgets down to
+    /// `1`, `2` or `4` lobes recomputes the CPU's `(index + 0.5) / count`
+    /// midpoint instead: the reference walks that strided quadrature, and a
+    /// table read would sample eight midpoints while the reference only visits
+    /// the first few. Every supported count is a power of two, so the division
+    /// is exact and agrees with the CPU bit for bit.
+    fn lobe_u1(&self, layer: &LayerInfo, branch: &str) -> String {
+        if layer.branches == crate::rough_transport::ROUGH_LOBE_COUNT {
+            format!("layer_lobe_u1[{branch}]")
+        } else {
+            format!("((f32({branch})+0.5)/{:?})", layer.branches as f32)
+        }
+    }
+
     fn emit_view(
         &mut self,
         out: &mut String,
@@ -834,7 +909,10 @@ impl<'a> DagEmitter<'a> {
             } else {
                 format!("layer_fr{j}")
             };
-            out.push_str(&format!("let layer_u1{child}=layer_lobe_u1[layer_b{child}]; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_fr{j}>1.0e-6) {{ {lobe} layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
+            // The plan's lobe count decides the strided radial coordinate; the
+            // azimuth table stays the shared bit-reversed sequence.
+            let u1 = self.lobe_u1(&layer, &format!("layer_b{child}"));
+            out.push_str(&format!("let layer_u1{child}={u1}; let layer_cphi{child}=layer_lobe_cos[layer_b{child}]; let layer_sphi{child}=layer_lobe_sin[layer_b{child}];\nvar layer_hn{child}=layer_n{n}; if(layer_fr{j}>1.0e-6) {{ {lobe} layer_hn{child}=normalize(layer_mt{node}*layer_loc{child}.x+layer_mb{node}*layer_loc{child}.y+layer_n{n}*layer_loc{child}.z); }}\n"));
             out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
             out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_hn{child},layer_vm{child},layer_eta{j},{weight_roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_so{child}={}*layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
@@ -1143,7 +1221,10 @@ impl<'a> DagEmitter<'a> {
                     &ay,
                 )
             };
-            out.push_str(&format!("let layer_l_u{child}=layer_lobe_u1[layer_lb{child}]; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_fr{j}>1.0e-6) {{ {lobe} let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
+            // Same strided radial coordinate as the view pass, so a view and a
+            // light branch with the same index sample the same half vector.
+            let u1 = self.lobe_u1(layer, &format!("layer_lb{child}"));
+            out.push_str(&format!("let layer_l_u{child}={u1}; let layer_l_c{child}=layer_lobe_cos[layer_lb{child}]; let layer_l_s{child}=layer_lobe_sin[layer_lb{child}];\nvar layer_l_hn{child}=layer_n{n}; var layer_hln{child}=layer_n{n};\nif(layer_fr{j}>1.0e-6) {{ {lobe} let layer_l_hnorm{child}=normalize(layer_mt{node}*layer_l_loc{child}.x+layer_mb{node}*layer_l_loc{child}.y+layer_n{n}*layer_l_loc{child}.z); layer_l_hn{child}=layer_l_hnorm{child}; layer_hln{child}=layer_l_hnorm{child}; }}\n"));
             out.push_str(&format!("let layer_l_vm{child}={map}({parent_view},layer_l_hn{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}={map}({parent_ray}.direction,layer_hln{child},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
             out.push_str(&format!("let layer_l_wv{child}={weight}({parent_view},layer_n{n},layer_l_hn{child},layer_l_vm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_l_wl{child}={weight}({parent_ray}.direction,layer_n{n},layer_hln{child},layer_l_lm{child},layer_eta{j},{view_weight_roughness},layer_abs{m},layer_thickness{m},false{extra}); let layer_l_so{child}={}*layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n", self.branch_weight_name(child)));
         }
@@ -1525,3 +1606,7 @@ fn emit_reflection_lobe(
         "let layer_rr{id}=select({reflectance},layer_rd{id}*(1.0/(1.0+layer_lv{id}+layer_ll{id}))*layer_rF{id}*layer_rci{id}/max(4.0*max(layer_rci{id},1.0e-6)*max(layer_rco{id},1.0e-6),1.0e-8),{guard});"
     ));
 }
+
+#[cfg(test)]
+#[path = "../../text/unit/directional_codegen_lobes.rs"]
+mod lobe_allocation_tests;
