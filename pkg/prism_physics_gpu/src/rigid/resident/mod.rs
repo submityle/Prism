@@ -134,11 +134,13 @@
 //! Karras (2012) refit bottom-up each frame. No Unreal Engine source or derived
 //! code.
 
+mod capsule_twin;
 mod error;
 mod layout;
 mod scene;
 mod world;
 
+pub use capsule_twin::{ResidentManifold, capsule_axis_of, resident_manifold};
 pub use error::{LatchedFailure, ResidentRigidError};
 pub use scene::{DEFAULT_FRICTION, ResidentBody, ResidentShape, ResidentWorldConfig};
 pub use world::{
