@@ -2372,7 +2372,7 @@ fn install_native_builtin_scene_materials(
 /// Run extraction/reconcile once and wait for any queued publication before the
 /// frame assertions below. The builtin table is installed by the production
 /// plugin; this helper does not write render-world state directly.
-fn warm_native_execution_tables(app: &mut App) {
+pub(crate) fn warm_native_execution_tables(app: &mut App) {
     app.update();
     let render = app.sub_app_mut(RenderApp).expect("the render sub-app");
     assert!(
@@ -7752,7 +7752,23 @@ pub(super) fn queue_scene_handle(app: &App) -> prism_render_architecture::gpu_sc
 /// renderable feed native per-view culling; geometry/work-list inputs are
 /// registered in the render world while material rows arrive through the
 /// production extraction/reconcile path.
+///
+/// The camera keeps the legacy `[0, 0, 8, 8]` pixel viewport, so a mesh lands in
+/// the top-left 8x8 pixels of whatever target the app runs with. Tests that
+/// assert against the whole target must use
+/// [`queue_scene_fixture_with_viewport`] and pass the target extent instead:
+/// a viewport narrower than the target is a real, honoured sub-rect, not a
+/// scaling instruction.
 pub(super) fn queue_scene_fixture(app: &mut App) -> GenerationalHandle {
+    queue_scene_fixture_with_viewport(app, [0, 0, 8, 8])
+}
+
+/// [`queue_scene_fixture`] with an explicit camera pixel viewport. Pass the
+/// frame target extent when the assertions read the whole target.
+pub(super) fn queue_scene_fixture_with_viewport(
+    app: &mut App,
+    viewport: [u32; 4],
+) -> GenerationalHandle {
     use prism_math::{Frustum, Mat4, Plane, Vec3};
     use prism_mesh::{Indices, Mesh, MeshVertexAttribute, VertexAttributeValues};
     use prism_render_architecture::geometry::{
@@ -7836,7 +7852,7 @@ pub(super) fn queue_scene_fixture(app: &mut App) -> GenerationalHandle {
         material_record.surface.base_color = [1.0; 4];
         scene.insert_material(material_record);
     }
-    let mut camera = crate::visibility::PrismCamera::new(Mat4::IDENTITY, [0, 0, 8, 8]);
+    let mut camera = crate::visibility::PrismCamera::new(Mat4::IDENTITY, viewport);
     camera.layer_mask = 1;
     app.world_mut().spawn((
         camera,
