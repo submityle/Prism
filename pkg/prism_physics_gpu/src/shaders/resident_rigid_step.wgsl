@@ -50,6 +50,12 @@ const COUNTER_OVERFLOW: u32 = 1u;
 const COUNTER_UNSUPPORTED: u32 = 2u;
 const COUNTER_POINTS: u32 = 3u;
 const COUNTER_WARM_ADOPTED: u32 = 4u;
+// Set by `motion_probe` when any body's pose changed this frame. `build_motion_args`
+// reads it before `reset_scratch` clears it: a frame that starts with the flag
+// clear executes no broad-phase workgroups at all.
+const COUNTER_MOVED: u32 = 5u;
+// Set (to one) by `reset_scratch` for a frame whose broad phase was gated off.
+const COUNTER_SKIPPED: u32 = 6u;
 
 const OVERFLOW_PAIR_CAPACITY: u32 = 1u;
 const OVERFLOW_INCIDENCE_CAPACITY: u32 = 2u;
@@ -324,7 +330,20 @@ fn overlaps(amin: vec3<f32>, amax: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) 
 fn reset_scratch(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i == 0u) {
+        // The previous frame's `motion_probe` gates this frame's broad phase: if
+        // no body left its frame-start pose, there is no new overlap, so the
+        // broad phase, the narrow phase, the incidence build and the solve all
+        // collapse. Counting the gate here is purely so a test can tell a gated
+        // frame from a frame that legitimately found no pair; the pair counter
+        // itself is cleared unconditionally, which is what shrinks every later
+        // dispatch to zero workgroups through the indirect argument block.
+        if (atomicLoad(&counters[COUNTER_MOVED]) == 0u) {
+            atomicStore(&counters[COUNTER_SKIPPED], 1u);
+        } else {
+            atomicStore(&counters[COUNTER_SKIPPED], 0u);
+        }
         atomicStore(&counters[COUNTER_PAIRS], 0u);
+        atomicStore(&counters[COUNTER_MOVED], 0u);
         atomicStore(&counters[COUNTER_OVERFLOW], 0u);
         atomicStore(&counters[COUNTER_UNSUPPORTED], 0u);
         atomicStore(&counters[COUNTER_POINTS], 0u);
@@ -389,6 +408,37 @@ fn integrate_positions(@builtin(global_invocation_id) gid: vec3<u32>) {
         body.rot = q_normalize(body.rot + 0.5 * h * q_mul(omega, body.rot));
     }
     bodies[i] = body;
+}
+
+// Records whether any body's pose changed since `capture_frame_pose`: the signal
+// the next frame's broad phase uses to decide whether it has any work to do.
+//
+// The quiet-timer lane (`pos.w`) is deliberately excluded: a sleeping body keeps
+// its position while its timer changes, so a frame where every body merely ticks
+// its timer is exactly the frame whose pair set is still valid. A body that left
+// its frame-start pose (including one that rotated by a fraction of an ULP) marks
+// the frame dirty, which costs one full broad-phase rebuild but can never lose a
+// contact.
+@compute @workgroup_size(64)
+fn motion_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.counts.x) {
+        return;
+    }
+    let body = bodies[i];
+    // Component-wise rather than `vec3<bool>` / `vec4<bool>` comparisons: WGSL
+    // logical operators do not lift over vector operands, so the test is spelled
+    // out one lane at a time.
+    let moved = body.pos.x != body.pos0.x
+        || body.pos.y != body.pos0.y
+        || body.pos.z != body.pos0.z
+        || body.rot.x != body.rot0.x
+        || body.rot.y != body.rot0.y
+        || body.rot.z != body.rot0.z
+        || body.rot.w != body.rot0.w;
+    if (moved) {
+        atomicOr(&counters[COUNTER_MOVED], 1u);
+    }
 }
 
 // Recomputes the primitive box of every body in original primitive order, the

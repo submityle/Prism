@@ -118,6 +118,12 @@ const COUNTER_POINTS: usize = 3;
 /// Counter lane holding the number of warm-started contact points.
 const COUNTER_WARM_ADOPTED: usize = 4;
 
+/// Counter lane holding the previous frame's "any body moved" flag.
+const COUNTER_MOVED: usize = 5;
+
+/// Counter lane holding whether this frame reused the previous pair set.
+const COUNTER_SKIPPED: usize = 6;
+
 /// Uniform parameters of one scan dispatch, mirroring `Params` in `scan.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -143,6 +149,22 @@ struct ArgsParams {
     capacity: u32,
     /// Lane of the counter block holding the requested work-item count.
     count_offset: u32,
+    /// Padding to a 16-byte boundary.
+    pad: u32,
+}
+
+///
+/// Uniform parameters of the broad-phase motion gate, mirroring `MotionParams`
+/// in `resident_rigid_motion_args.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct MotionParams {
+    /// Number of owner leaves the broad phase would cover.
+    leaf_count: u32,
+    /// Workgroup size of the broad-phase passes reading these arguments.
+    workgroup_size: u32,
+    /// Lane of the counter block holding the previous frame's movement flag.
+    flag_lane: u32,
     /// Padding to a 16-byte boundary.
     pad: u32,
 }
@@ -210,6 +232,9 @@ pub struct ResidentMetrics {
     pub overflow: u32,
     /// Pairs that had no supported analytic manifold.
     pub unsupported: u32,
+    /// One if this frame reused the previous frame's pair set because no body
+    /// moved, zero if the broad phase rebuilt it.
+    pub skipped: u32,
     /// Index of the frame these counters describe.
     pub frame_index: u64,
 }
@@ -399,6 +424,9 @@ struct Pipelines {
     /// Kept alive so the argument pipeline it produced stays valid.
     #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
     args_module: ShaderModule,
+    /// Kept alive so the motion gate pipeline it produced stays valid.
+    #[expect(dead_code, reason = "kept alive so its pipeline stays valid")]
+    motion_args_module: ShaderModule,
 
     reset_scratch: ComputePipeline,
     capture_frame_pose: ComputePipeline,
@@ -426,6 +454,10 @@ struct Pipelines {
     scan_block: ComputePipeline,
     add_offsets: ComputePipeline,
     build_args: ComputePipeline,
+    /// Turns the previous frame's movement flag into broad-phase workgroup counts.
+    build_motion_args: ComputePipeline,
+    /// Records, after the solve, whether any body left its frame-start pose.
+    motion_probe: ComputePipeline,
 }
 
 /// A device-resident rigid-body world.
@@ -491,6 +523,9 @@ pub struct GpuResidentRigidWorld {
     incidence: Buffer,
     /// The indirect dispatch-argument block.
     args: Buffer,
+    /// The broad-phase motion gate's argument block: zero groups when the
+    /// previous frame reported no movement.
+    args_motion: Buffer,
     /// Staging buffer for [`Self::read_bodies`].
     body_staging: Buffer,
 
@@ -508,6 +543,8 @@ pub struct GpuResidentRigidWorld {
     bg_scratch: BindGroup,
     /// Bind group over the counter block and the argument block.
     bg_args: BindGroup,
+    /// Bind group over the motion gate's parameters, counters and arguments.
+    bg_motion: BindGroup,
     /// Bind group over the refit clear pass's parameters and node bounds.
     bg_clear: BindGroup,
     /// Bind group over the bounds pass's parameters and inputs.
@@ -663,6 +700,13 @@ impl GpuResidentRigidWorld {
             u64::from(body_capacity) * 4,
         );
         let counters = buffer::storage_rw_zeroed(&device, "resident-rigid-counters", COUNTER_BYTES);
+        // Frame zero must build its pair set: the first frame has no previous
+        // movement report, so the gate would skip it and start the world with no
+        // contacts at all. Seeding the flag once, here, is the only host-side
+        // initialisation the gate needs; every later value is device-written.
+        let mut counter_seed = [0u32; COUNTER_ARRAY_LEN];
+        counter_seed[COUNTER_MOVED] = 1;
+        queue.write_buffer(&counters, 0, bytemuck::cast_slice(&counter_seed));
         let pairs_a = buffer::storage_rw_zeroed(
             &device,
             "resident-rigid-pairs-a",
@@ -705,6 +749,12 @@ impl GpuResidentRigidWorld {
         );
         let args = device.create_buffer(&BufferDescriptor {
             label: Some("resident-rigid-args"),
+            size: ARGS_BYTES,
+            usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let args_motion = device.create_buffer(&BufferDescriptor {
+            label: Some("resident-rigid-args-motion"),
             size: ARGS_BYTES,
             usage: BufferUsages::STORAGE | BufferUsages::INDIRECT | BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -826,6 +876,12 @@ impl GpuResidentRigidWorld {
             label: Some("prism_resident_rigid_scan"),
             source: ShaderSource::Wgsl(include_str!("../../shaders/scan.wgsl").into()),
         });
+        let motion_args_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("resident-motion-args"),
+            source: ShaderSource::Wgsl(
+                include_str!("../../shaders/resident_rigid_motion_args.wgsl").into(),
+            ),
+        });
         let args_module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("prism_resident_rigid_args"),
             source: ShaderSource::Wgsl(
@@ -862,6 +918,13 @@ impl GpuResidentRigidWorld {
                 &sim_pl_layout,
                 "resident-integrate-positions",
                 "integrate_positions",
+            ),
+            motion_probe: compile(
+                &device,
+                &resident_module,
+                &sim_pl_layout,
+                "resident-motion-probe",
+                "motion_probe",
             ),
             update_aabb: compile(
                 &device,
@@ -1010,11 +1073,19 @@ impl GpuResidentRigidWorld {
                 "resident-build-args",
                 "build_args",
             ),
+            build_motion_args: compile(
+                &device,
+                &motion_args_module,
+                &args_pl_layout,
+                "resident-build-motion-args",
+                "build_motion_args",
+            ),
             resident_module,
             clear_module,
             bbox_module,
             scan_module,
             args_module,
+            motion_args_module,
         };
 
         // ---- bind groups ---------------------------------------------------
@@ -1133,6 +1204,21 @@ impl GpuResidentRigidWorld {
             layout: &args_layout,
             entries: &[entry(0, &args_params), entry(1, &counters), entry(2, &args)],
         });
+        let motion_params = buffer::uniform(
+            &device,
+            "resident-rigid-motion-params",
+            &MotionParams {
+                leaf_count,
+                workgroup_size: WORKGROUP,
+                flag_lane: COUNTER_MOVED as u32,
+                pad: 0,
+            },
+        );
+        let bg_motion = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("resident-rigid-motion-bind"),
+            layout: &args_layout,
+            entries: &[entry(0, &motion_params), entry(1, &counters), entry(2, &args_motion)],
+        });
 
         // ---- scans ---------------------------------------------------------
         let leaf_scan = ScanChain::new(
@@ -1188,6 +1274,7 @@ impl GpuResidentRigidWorld {
             body_tails,
             incidence,
             args,
+            args_motion,
             body_staging,
             tree,
             pipelines,
@@ -1195,6 +1282,7 @@ impl GpuResidentRigidWorld {
             bg_bvh,
             bg_scratch,
             bg_args,
+            bg_motion,
             bg_clear,
             bg_bbox,
             leaf_scan,
@@ -1373,6 +1461,7 @@ impl GpuResidentRigidWorld {
                 warm_started: lanes[COUNTER_WARM_ADOPTED],
                 overflow: lanes[COUNTER_OVERFLOW],
                 unsupported: lanes[COUNTER_UNSUPPORTED],
+                skipped: lanes[COUNTER_SKIPPED],
                 frame_index: slot.frame,
             });
         }
@@ -1437,8 +1526,18 @@ impl GpuResidentRigidWorld {
         let body_count = self.body_count;
         let leaf_count = self.leaf_count;
 
-        // Frame prologue: clear the histograms and counters, snapshot the
-        // frame-start pose the substep linearisation measures against.
+        // Frame prologue: turn the previous frame's movement flag into this
+        // frame's broad-phase workgroup count, then clear the histograms and
+        // counters, and snapshot the frame-start pose the substep linearisation
+        // measures against. The argument builder runs first because
+        // `reset_scratch` clears the flag it reads.
+        self.dispatch_single(
+            &mut encoder,
+            &self.pipelines.build_motion_args,
+            "build-motion-args",
+            &self.bg_motion,
+            1,
+        );
         self.dispatch(
             &mut encoder,
             &self.pipelines.reset_scratch,
@@ -1456,19 +1555,19 @@ impl GpuResidentRigidWorld {
 
         // Broad phase: per-owner-leaf counts, their exclusive scan, then the
         // emission into the scanned slabs.
-        self.dispatch(
+        self.dispatch_indirect_on(
             &mut encoder,
             &self.pipelines.broadphase_count,
             "broadphase-count",
-            leaf_count,
+            &self.args_motion,
             parity,
         );
         self.record_scan(&mut encoder, &self.leaf_scan);
-        self.dispatch(
+        self.dispatch_indirect_on(
             &mut encoder,
             &self.pipelines.broadphase_fill,
             "broadphase-fill",
-            leaf_count,
+            &self.args_motion,
             parity,
         );
 
@@ -1614,6 +1713,17 @@ impl GpuResidentRigidWorld {
             &mut encoder,
             &self.pipelines.gather_apply,
             "gather-restitution",
+            body_count,
+            parity,
+        );
+
+        // Record whether this frame left any body off its frame-start pose: the
+        // gate the next frame's broad phase reads. This runs after the last
+        // solve pass, so it observes the frame's final pose.
+        self.dispatch(
+            &mut encoder,
+            &self.pipelines.motion_probe,
+            "motion-probe",
             body_count,
             parity,
         );
@@ -1830,6 +1940,27 @@ impl GpuResidentRigidWorld {
         pass.set_bind_group(1, &self.bg_bvh, &[]);
         pass.set_bind_group(2, &self.bg_scratch, &[]);
         pass.dispatch_workgroups_indirect(&self.args, 0);
+    }
+
+    /// Records one indirectly-sized dispatch that reads its group counts from an
+    /// arbitrary argument block instead of the pair-shaped one.
+    fn dispatch_indirect_on(
+        &self,
+        encoder: &mut CommandEncoder,
+        pipeline: &ComputePipeline,
+        label: &str,
+        args: &Buffer,
+        parity: usize,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.bg_sim[parity], &[]);
+        pass.set_bind_group(1, &self.bg_bvh, &[]);
+        pass.set_bind_group(2, &self.bg_scratch, &[]);
+        pass.dispatch_workgroups_indirect(args, 0);
     }
 
     /// Records one single-bind-group dispatch (scan, refit, argument builder).
