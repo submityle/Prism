@@ -591,7 +591,6 @@ pub(crate) fn execute_frame<I>(
     let mut aov_capture = aov_capture.as_deref_mut();
     if let Some(aov) = aov_capture.as_deref_mut() {
         aov.begin_frame();
-        aov.poll();
     }
     texture_targets.collect_completed();
     texture_targets.recover(runtime);
@@ -901,6 +900,32 @@ pub(crate) fn execute_frame<I>(
             native_frame.failed_with("registered target upscaler admission failed");
             continue;
         };
+        // The lighting variant is decided once for the whole graph, not per
+        // pass: the surface-view graph admits every pass of an output only when
+        // they share `composite_pipeline`, so a per-view AOV decision would make
+        // the frame fail with `InconsistentLighting`. `frame_aov` is that one
+        // decision — the same stack for the canonical pass and every view pass,
+        // or `None` for all of them.
+        let output_extent = output_target.viewport();
+        let views_cover_output = selected.iter().all(|camera| {
+            let extent = crate::surface_view_targets::surface_view_render_extent(
+                camera.surface.viewport,
+                camera.surface.resolution_scale,
+            );
+            (extent.width, extent.height) == (output_extent.width, output_extent.height)
+        });
+        let frame_aov = aov_capture.as_deref_mut().and_then(|capture| {
+            capture.begin_output(
+                runtime.device(),
+                runtime.device_generation(),
+                crate::aov::OutputShape {
+                    width: output_extent.width,
+                    height: output_extent.height,
+                    lit_views: selected.len(),
+                    views_cover_output,
+                },
+            )
+        });
         let lighting_pass_error = std::cell::Cell::new(false);
         let mut view_inputs = Vec::with_capacity(selected.len());
         let mut view_traces = Vec::with_capacity(selected.len());
@@ -952,6 +977,7 @@ pub(crate) fn execute_frame<I>(
                             camera.surface.view_position,
                             bindings,
                             registered_response_wgsl.as_deref(),
+                            frame_aov.as_ref(),
                         ),
                         // A view-less target is the canonical composite, so it is
                         // the pass that can carry the AOV planes; a view target
@@ -1148,6 +1174,11 @@ pub(crate) fn execute_frame<I>(
             .and_then(|particle| particle.graph_output_lease(&graph));
         match crate::native_frame::execute_native_graph(&mut native_frame, runtime, graph) {
             Ok(submission) => {
+                // The composite has been submitted, so the plane stack holds this
+                // frame's channels; copy it out and start a non-blocking readback.
+                if let Some(aov) = aov_capture.as_deref_mut() {
+                    aov.after_submit(runtime.device(), runtime.queue());
+                }
                 taa_history.mark_output_submitted(
                     crate::TaaOutput::Texture(handle.route_id()),
                     record.frame_index,
@@ -1336,30 +1367,46 @@ pub(crate) fn execute_frame<I>(
         cameras.invalidate_after_execution_failure();
         return;
     }
-    let mut manual_views = cameras.iter().filter(|camera| {
-        matches!(
-            camera.surface.target,
-            prism_camera::RenderTarget::PrimaryWindow | prism_camera::RenderTarget::Texture(0)
-        )
-    });
-    let manual_view_position = match (manual_views.next(), manual_views.next()) {
-        (Some(camera), None) => camera.surface.view_position,
+    let manual_views: Vec<_> = cameras
+        .iter()
+        .filter(|camera| {
+            matches!(
+                camera.surface.target,
+                prism_camera::RenderTarget::PrimaryWindow | prism_camera::RenderTarget::Texture(0)
+            )
+        })
+        .collect();
+    let manual_view_position = match manual_views.as_slice() {
+        [camera] => camera.surface.view_position,
         _ => [f32::NAN; 3],
     };
-    drop(manual_views);
-    // A camera-bearing frame composites through its view targets below, so the
-    // aggregate pass only carries the AOV planes when it is the frame's one and
-    // only composite.
-    let has_offscreen_view = cameras.iter().any(|camera| {
-        matches!(
-            camera.surface.target,
-            prism_camera::RenderTarget::PrimaryWindow | prism_camera::RenderTarget::Texture(0)
-        )
+    let has_offscreen_view = !manual_views.is_empty();
+    // One decision for the whole graph, taken before any pass is built: the
+    // canonical aggregate pass and every view pass then composite with the same
+    // variant, which is what the surface-view graph admits. Capture therefore
+    // serves exactly one camera view of this output; `begin_output` refuses
+    // (with a reason in `last_skip`) a graph whose views each write their own
+    // target, or whose view target does not cover the output extent.
+    let offscreen_extent = offscreen.target.viewport();
+    let views_cover_output = manual_views.iter().all(|camera| {
+        let extent = crate::surface_view_targets::surface_view_render_extent(
+            camera.surface.viewport,
+            camera.surface.resolution_scale,
+        );
+        (extent.width, extent.height) == (offscreen_extent.width, offscreen_extent.height)
     });
-    let aggregate_capture = match has_offscreen_view {
-        true => None,
-        false => aov_capture.as_deref_mut(),
-    };
+    if let Some(capture) = aov_capture.as_deref_mut() {
+        capture.begin_output(
+            runtime.device(),
+            runtime.device_generation(),
+            crate::aov::OutputShape {
+                width: offscreen_extent.width,
+                height: offscreen_extent.height,
+                lit_views: manual_views.len(),
+                views_cover_output,
+            },
+        );
+    }
     let lighting_pass = composite_material_bindings
         .as_ref()
         .copied()
@@ -1372,7 +1419,7 @@ pub(crate) fn execute_frame<I>(
                 manual_view_position,
                 bindings,
                 registered_response_wgsl.as_deref(),
-                aggregate_capture,
+                aov_capture.as_deref_mut(),
             )
         });
     // A frame with no offscreen view is a legitimate clear-only frame: there
@@ -1605,6 +1652,15 @@ pub(crate) fn execute_frame<I>(
     }
     if native_frame.phase() == crate::NativeFramePhase::Failed {
         cameras.invalidate_after_execution_failure();
+    }
+    // A capture's readback is checked as late as this frame allows: the
+    // composites above submitted this frame's planes, so a readback started by
+    // an earlier frame has had the whole frame to complete. Polling here also
+    // leaves the frame ending in the state the export reached, which is what an
+    // operator reads back as [`crate::aov::AovStatus::Written`]. A frame rejected
+    // before it reaches this point simply completes its readback a frame later.
+    if let Some(aov) = aov_capture.as_deref_mut() {
+        aov.poll();
     }
     native_frame.observe_completion(runtime.completed_value());
 }

@@ -1202,6 +1202,10 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                             material_buffers
                                 .expect("validated canonical material snapshots"),
                             registered_response_wgsl.as_deref(),
+                            // The window path owns no `AovCapture`: presentation
+                            // composites plain, exactly as before the capture
+                            // existed.
+                            None,
                         ),
                         None => crate::aov::AovCapture::composite_pass(
                             state,

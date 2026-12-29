@@ -8,36 +8,34 @@
 //!
 //! 1. a renderer built with capture enabled submits frames and never fails a
 //!    frame because of the capture,
-//! 2. a frame the capture cannot serve reports *why* through
+//! 2. that frame writes its channels to the configured file, and the six
+//!    radiance channels sum to the combined image the same composite wrote,
+//! 3. a frame the capture cannot serve reports *why* through
 //!    [`AovCapture::last_skip`](prism_render_app::aov::AovCapture::last_skip)
 //!    instead of writing an empty or stale file,
-//! 3. a renderer built *without* the switch has no capture state at all, so the
+//! 4. a renderer built *without* the switch has no capture state at all, so the
 //!    historical frame path is what runs.
 //!
-//! ## Why a real frame reports a skip today
+//! ## Why the combined image can be compared at all
 //!
-//! Every production frame passes a non-empty `registered_response_wgsl` to the
-//! composite: the link section always carries the registered-response ABI plus
-//! its dispatcher, even when the material has no registered program. That path
-//! replaces the pass's composite pipeline after target preparation, and the AOV
-//! variant is built from the built-in composite, so binding the AOV planes to
-//! that frame would export texels nothing wrote. The capture therefore declines
-//! the frame and says so. Writing planes for registered-response frames needs the
-//! AOV pipeline to be keyed by the response link as well; that change lives in
-//! `lighting_gpu.rs` and is reported as the remaining gap.
+//! The composite writes the combined image into its own target *and* the channel
+//! stack from the same dispatch, and the surface-view upscaler is a linear-HDR
+//! blit of that target at the same extent. The offscreen `RenderTarget` resource
+//! is therefore, texel for texel, what the captured channels sum to — read on the
+//! very frame the capture was submitted, before any later frame can overwrite it.
 #![forbid(unsafe_code)]
 
 use prism_app::App;
 use prism_asset::{AssetId, Assets};
 use prism_math::{Aabb3, Frustum, Mat4, Plane, Vec3};
 use prism_mesh::{Indices, Mesh, MeshVertexAttribute, VertexAttributeValues};
-use prism_render_app::aov::{AovCapture, AovStatus};
+use prism_render_app::aov::{AovCapture, AovChannel, AovSet, AovStatus};
 use prism_render_app::prelude::{PrismRenderPlugin, RenderApp, RenderAppConfig, RenderFrameStats};
 use prism_render_app::visibility::{
     sync_scene, GeometryHandle, LocalBounds, PrismCamera, PrismFrustum, PrismRenderScene,
     PrismRenderable, PrismVisibilityPlugin,
 };
-use prism_render_app::{RenderMaterials, SceneRegistry, VisibilityWorkList};
+use prism_render_app::{RenderMaterials, RenderRuntimeResource, RenderTarget, SceneRegistry, VisibilityWorkList};
 use prism_render_architecture::geometry::{
     GeometryLodRecord, GeometryPrimitiveKind, GeometryRecord,
 };
@@ -254,7 +252,7 @@ fn skip_without_hardware() -> bool {
 }
 
 #[test]
-fn a_real_frame_declines_the_capture_with_a_reason_instead_of_writing_it() {
+fn a_real_frame_writes_its_channels_and_they_sum_to_the_combined_image() {
     if skip_without_hardware() {
         return;
     }
@@ -262,15 +260,18 @@ fn a_real_frame_declines_the_capture_with_a_reason_instead_of_writing_it() {
     let output = root.join("frame.aov.exr");
     let mut app = app_with_scene(|render| render.with_aov_output(&output));
 
+    // The combined image of the same composite that wrote the channels, read on
+    // the frame the capture was submitted.
+    let mut combined: Option<((u32, u32), Vec<[f32; 4]>)> = None;
     let mut submitted = 0_u64;
-    for frame in 0..4 {
+    for frame in 0..FRAME_BUDGET {
         // The material virtual texture publishes its residency through the queue,
         // and a headless loop has to drive the device for that completion to be
         // observed before a frame can admit a composite at all.
         {
             let world = &app.get_sub_app(RenderApp).expect("render sub-app").world;
             world
-                .resource::<prism_render_app::RenderRuntimeResource<WgpuInstance>>()
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
                 .runtime()
                 .device()
                 .poll_wait();
@@ -282,10 +283,27 @@ fn a_real_frame_declines_the_capture_with_a_reason_instead_of_writing_it() {
             .get_resource::<AovCapture>()
             .expect("a plugin configured with AOV output must install capture state");
         eprintln!(
-            "aov frame {frame}: submitted {submitted}, status {:?}, skip {:?}",
+            "aov frame {frame}: submitted {submitted}, captures {}, pending {}, status {:?}, skip {:?}",
+            capture.captures(),
+            capture.is_pending(),
             capture.status(),
-            capture.last_skip()
+            capture.last_skip(),
         );
+        if capture.is_pending() && combined.is_none() {
+            let runtime = world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime();
+            let target = world.resource::<RenderTarget>();
+            let extent = target.viewport();
+            let pixels = runtime
+                .queue()
+                .read_texture_rgba16f(target.texture(), extent.width, extent.height)
+                .expect("the offscreen HDR target is readable");
+            combined = Some(((extent.width, extent.height), pixels));
+        }
+        if capture.captures() > 0 {
+            break;
+        }
     }
 
     let world = &app.get_sub_app(RenderApp).expect("render sub-app").world;
@@ -300,22 +318,56 @@ fn a_real_frame_declines_the_capture_with_a_reason_instead_of_writing_it() {
     let capture = world
         .get_resource::<AovCapture>()
         .expect("a plugin configured with AOV output must install capture state");
-    assert_eq!(capture.captures(), 0, "this frame is not capturable");
-    assert!(!capture.is_pending(), "a declined frame leaves nothing in flight");
-    match capture.status() {
-        AovStatus::Idle => {}
-        other => panic!("a declined capture must stay idle, found {other:?}"),
-    }
-    let skip = capture
-        .last_skip()
-        .expect("a declined frame must explain itself");
-    assert!(
-        skip.contains("registered composite response program"),
-        "unexpected skip reason: {skip}"
+    assert_eq!(
+        capture.captures(),
+        1,
+        "a real frame must export exactly one capture, skip: {:?}",
+        capture.last_skip()
     );
-    assert!(
-        !output.exists(),
-        "a frame the capture declined must not leave a file behind"
+    match capture.status() {
+        AovStatus::Written { path, .. } => assert_eq!(path, &output, "the file must be the configured one"),
+        other => panic!("a written capture must say so, found {other:?}"),
+    }
+    assert!(output.exists(), "the capture must be on disk at {output:?}");
+
+    let ((width, height), pixels) =
+        combined.expect("the capture frame's combined image must be read back");
+    let set = AovSet::read_exr(&output).expect("the exported channels are a readable EXR");
+    assert_eq!(
+        (set.width(), set.height()),
+        (width, height),
+        "the export must be the captured extent"
+    );
+    let mut compared = 0_usize;
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0_f32; 3];
+            for channel in AovChannel::RADIANCE {
+                let sample = set
+                    .sample(channel, x, y)
+                    .expect("the export covers the captured texel");
+                for lane in 0..3 {
+                    sum[lane] += sample[lane];
+                }
+            }
+            let reference = pixels[(y * width + x) as usize];
+            for lane in 0..3 {
+                let expected = reference[lane];
+                let tolerance = 1e-3 + 1e-2 * expected.abs();
+                assert!(
+                    (sum[lane] - expected).abs() <= tolerance,
+                    "texel ({x}, {y}) lane {lane}: channels sum to {} but the composite wrote \
+                     {expected} (tolerance {tolerance})",
+                    sum[lane],
+                );
+            }
+            compared += 1;
+        }
+    }
+    assert_eq!(
+        compared,
+        (width * height) as usize,
+        "every texel of the captured extent must be compared"
     );
 
     let _ = std::fs::remove_dir_all(&root);
