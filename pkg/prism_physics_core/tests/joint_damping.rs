@@ -1,5 +1,6 @@
-//! Passive scalar joint damping: implicit semantics, atomic rejection, and
-//! composition with drives, sleeping, substepping and snapshots.
+//! Passive scalar joint damping: implicit semantics, per-joint family
+//! diagnostics with an atomic batch for real row failures, and composition
+//! with drives, sleeping, substepping and snapshots.
 
 use glam::Vec3;
 use prism_physics_core::joint::{
@@ -232,13 +233,40 @@ fn rows_sharing_a_body_are_solved_as_one_implicit_system() {
 }
 
 #[test]
-fn mixed_batch_rejection_changes_no_velocity_and_reports_every_joint() {
-    // A supported revolute damping row is batched with an unsupported spherical
-    // row. The spherical family rejects the whole batch, so the revolute must
-    // not decay at all and both joints must carry a diagnostic.
+fn unsupported_family_is_diagnosed_without_rejecting_other_rows() {
+    // A family that has no scalar coordinate (`Spherical`, `Fixed`) cannot
+    // carry this policy at all. That is a fact about one joint's authoring, so
+    // it must not strip damping from every other joint in the world: the
+    // spherical joint reports `UnsupportedFamily` on itself once, and both
+    // revolutes still decay at their predicted per-frame ratios in the same
+    // step.
+    let h = 0.05_f32;
+    let coefficient = 5.0_f64;
     let mut world = world();
     let anchor = world.spawn(BodyDesc::static_at(Vec3::ZERO));
-    let body = world.spawn(
+    let mut spinning = Vec::new();
+    let mut revolute_joints = Vec::new();
+    for axis in [Vec3::Z, Vec3::X] {
+        let body = world.spawn(
+            BodyDesc::dynamic_at(Vec3::ZERO)
+                .with_mass_properties(MassProperties {
+                    inv_mass: 1.0,
+                    inv_inertia: Vec3::ONE,
+                })
+                .with_angular_velocity(axis * 2.0),
+        );
+        let joint = world.spawn_joint(
+            JointDesc::new(
+                JointAnchor::at_center(anchor),
+                JointAnchor::at_center(body),
+                JointKind::Revolute(RevoluteJoint::new(axis)),
+            )
+            .with_joint_damping(damping(coefficient)),
+        );
+        spinning.push(body);
+        revolute_joints.push(joint);
+    }
+    let unreachable = world.spawn(
         BodyDesc::dynamic_at(Vec3::ZERO)
             .with_mass_properties(MassProperties {
                 inv_mass: 1.0,
@@ -246,36 +274,80 @@ fn mixed_batch_rejection_changes_no_velocity_and_reports_every_joint() {
             })
             .with_angular_velocity(Vec3::Z * 2.0),
     );
-    let revolute = world.spawn_joint(
-        JointDesc::new(
-            JointAnchor::at_center(anchor),
-            JointAnchor::at_center(body),
-            JointKind::Revolute(RevoluteJoint::new(Vec3::Z)),
-        )
-        .with_joint_damping(damping(5.0)),
-    );
     let spherical = world.spawn_joint(
         JointDesc::new(
             JointAnchor::at_center(anchor),
-            JointAnchor::at_center(body),
+            JointAnchor::at_center(unreachable),
             JointKind::Spherical(SphericalJoint::default()),
         )
-        .with_joint_damping(damping(5.0)),
+        .with_joint_damping(damping(coefficient)),
     );
-    let h = 0.05_f32;
-    solver().step(&mut world, h, 1);
+    // Reference: the same spin with no joint at all. The skipped joint must
+    // leave its body bit-identical to this one.
+    let free = world.spawn(
+        BodyDesc::dynamic_at(Vec3::ZERO)
+            .with_mass_properties(MassProperties {
+                inv_mass: 1.0,
+                inv_inertia: Vec3::ONE,
+            })
+            .with_angular_velocity(Vec3::Z * 2.0),
+    );
+
+    let mut solver = solver();
+    let mut expected = [2.0_f64; 2];
+    let mut step_once = |world: &mut PhysicsWorld, expected: &mut [f64; 2]| {
+        solver.step(world, h, 1);
+        for (index, body) in spinning.iter().enumerate() {
+            expected[index] = implied(
+                damped(expected[index], f64::from(h), coefficient, 1.0),
+                f64::from(h),
+            );
+            near(angular_speed(world, *body), expected[index] as f32, 3.0e-4);
+        }
+        // Exactly one diagnostic value per joint: never the batch rejection
+        // and never a per-substep accumulation.
+        assert_eq!(
+            world.joints.get(spherical).unwrap().joint_damping_failure,
+            Some(JointDampingFailure::UnsupportedFamily)
+        );
+        for joint in revolute_joints.iter() {
+            assert_eq!(
+                world.joints.get(*joint).unwrap().joint_damping_failure,
+                None,
+                "the unsupported joint must not reject a supported row"
+            );
+        }
+    };
+    for _ in 0..5 {
+        step_once(&mut world, &mut expected);
+    }
+    // Substepping must not multiply the diagnostic either: four substeps of a
+    // step still leave one `UnsupportedFamily` on that joint.
+    solver.step(&mut world, h, 4);
+    for value in expected.iter_mut() {
+        for _ in 0..4 {
+            *value = implied(
+                damped(*value, f64::from(h) / 4.0, coefficient, 1.0),
+                f64::from(h) / 4.0,
+            );
+        }
+    }
+    for (index, body) in spinning.iter().enumerate() {
+        near(
+            angular_speed(&world, *body),
+            expected[index] as f32,
+            1.0e-3,
+        );
+    }
     assert_eq!(
         world.joints.get(spherical).unwrap().joint_damping_failure,
         Some(JointDampingFailure::UnsupportedFamily)
     );
+    // The unsupported joint itself is still undamped: it has no row at all, so
+    // its body follows the free spin exactly, recovery bias included.
     assert_eq!(
-        world.joints.get(revolute).unwrap().joint_damping_failure,
-        Some(JointDampingFailure::BatchRejected)
-    );
-    near(
-        angular_speed(&world, body),
-        implied(2.0, f64::from(h)) as f32,
-        2.0e-5,
+        world.bodies.angular_velocity(unreachable),
+        world.bodies.angular_velocity(free)
     );
 }
 
@@ -522,10 +594,9 @@ fn snapshot_round_trip_preserves_policy_and_failure_state() {
         world.joints.get(bad).unwrap().joint_damping_failure,
         Some(JointDampingFailure::UnsupportedFamily)
     );
-    assert_eq!(
-        world.joints.get(good).unwrap().joint_damping_failure,
-        Some(JointDampingFailure::BatchRejected)
-    );
+    // The supported row kept damping in the same step, so it carries no
+    // diagnostic; only the family that cannot use the policy reports one.
+    assert_eq!(world.joints.get(good).unwrap().joint_damping_failure, None);
     let snapshot = FullStateSnapshot::capture(7, &world);
     let mut restored = snapshot.fork_world();
     assert_eq!(restored.joints.get(good), world.joints.get(good));

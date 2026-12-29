@@ -12,11 +12,19 @@
 //!
 //! # Atomicity
 //!
-//! All rows are validated against the same pre-damping velocities and the
-//! whole coupled system is factored before the first body velocity is written.
-//! Any rejected row (unsupported family, stale endpoint, undefined geometry,
-//! singular system, non-finite impulse) rejects the entire batch: no body
-//! velocity changes and every affected joint carries a diagnostic.
+//! A family that has no scalar coordinate (`Spherical`, `Fixed`) cannot carry
+//! this policy at all. That is a fact about one joint's authoring, so it is
+//! diagnosed on that joint and the remaining rows still solve: a single such
+//! joint must not be able to strip damping from every other joint in the world.
+//! The diagnostic is `UnsupportedFamily` on that joint; it is the only row that
+//! is dropped, and dropping it is what keeps the batch physically meaningful.
+//!
+//! Every row that *is* a scalar coordinate is validated against the same
+//! pre-damping velocities and the whole coupled system is factored before the
+//! first body velocity is written. Any rejected row of that kind (stale
+//! endpoint, undefined geometry, singular system, non-finite impulse) rejects
+//! the entire batch: no body velocity changes and every affected joint carries
+//! a diagnostic.
 //!
 //! # Composition
 //!
@@ -45,6 +53,8 @@ use glam::{DVec3, Vec3};
 #[derive(Default)]
 pub(super) struct Scratch {
     valid: Vec<(JointHandle, bool)>,
+    /// Joints whose family has no scalar coordinate for this policy.
+    family_unsupported: Vec<JointHandle>,
     rows: Vec<Row>,
     parent: Vec<usize>,
     members: Vec<usize>,
@@ -57,6 +67,7 @@ pub(super) struct Scratch {
 impl Recyclable for Scratch {
     fn recycle(&mut self) {
         self.valid.clear();
+        self.family_unsupported.clear();
         self.rows.clear();
         self.parent.clear();
         self.members.clear();
@@ -97,7 +108,10 @@ struct Row {
     active: bool,
 }
 
-/// Applies every enabled scalar damping row as one atomic implicit batch.
+/// Applies every enabled scalar damping row as one coupled implicit batch.
+///
+/// Families without a scalar coordinate are diagnosed per joint and skipped;
+/// the rest of the batch is still solved and written.
 ///
 /// Returns nothing: passive damping never drives an island awake, so it has no
 /// activity mask to propagate.
@@ -110,6 +124,7 @@ pub(super) fn apply(
 ) {
     let Scratch {
         valid,
+        family_unsupported,
         rows,
         parent,
         members,
@@ -119,6 +134,7 @@ pub(super) fn apply(
         solution,
     } = scratch;
     valid.clear();
+    family_unsupported.clear();
     rows.clear();
     parent.clear();
     members.clear();
@@ -199,15 +215,21 @@ pub(super) fn apply(
                 fill(&mut row, coordinate, &view);
                 rows.push(row);
             }
-            Err(KinematicsFailure::UnsupportedFamily) => {
-                row.failure = Some(JointDampingFailure::UnsupportedFamily);
-                rows.push(row);
-            }
+            // The family carries no scalar coordinate, so neither the damping
+            // row nor its armature can exist. Diagnose this joint instead of
+            // letting it reject the rows of unrelated joints.
+            Err(KinematicsFailure::UnsupportedFamily) => family_unsupported.push(handle),
             Err(KinematicsFailure::InvalidGeometry) => {
                 row.failure = Some(JointDampingFailure::InvalidGeometry);
                 rows.push(row);
             }
         }
+    }
+    for handle in family_unsupported.iter().copied() {
+        joints
+            .get_mut(handle)
+            .expect("live damping joint")
+            .joint_damping_failure = Some(JointDampingFailure::UnsupportedFamily);
     }
 
     // The couplings are quadratic in the coefficient. An absurd authored value
