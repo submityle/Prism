@@ -877,10 +877,12 @@ fn composite_evaluate_program(
             let directional_count = min(params.counts.y, 1024u);
             for (var index = 0u; index < directional_count; index += 1u) {
                 let light = lights.directionals[index];
+                let to_light = normalize_or(light.direction_to_light, frame.normal);
                 let sample = composite_make_direct_light(
-                    normalize_or(light.direction_to_light, frame.normal),
+                    to_light,
                     light.illuminance,
-                    clamp(light.visibility, 0.0, 1.0),
+                    clamp(light.visibility, 0.0, 1.0)
+                        * shadow_visibility(index, world_position, frame.normal, to_light, camera_view.position.xyz),
                 );
                 let channels = composite_evaluate_builtin_npr(surface, frame, sample, npr_modifiers);
                 if (!channels.valid) { return result; }
@@ -985,10 +987,12 @@ fn composite_evaluate_program(
         let directional_count = min(params.counts.y, 1024u);
         for (var index = 0u; index < directional_count; index += 1u) {
             let light = lights.directionals[index];
+            let to_light = normalize_or(light.direction_to_light, normal);
             let sample = composite_make_direct_light(
-                normalize_or(light.direction_to_light, normal),
+                to_light,
                 light.illuminance,
-                clamp(light.visibility, 0.0, 1.0),
+                clamp(light.visibility, 0.0, 1.0)
+                    * shadow_visibility(index, world_position, normal, to_light, camera_view.position.xyz),
             );
             let channels = composite_evaluate_builtin_direct(surface, frame, sample, pre);
             if (!channels.valid) { return result; }
@@ -1409,7 +1413,24 @@ fn build_composite_shader_source(response_link: Option<&str>, bindless: bool) ->
         )
         }
     };
-    format!("{source}\n{}", native_layered_primitives_wgsl())
+    // Module-scope WGSL declarations are order independent, so the shadow
+    // sampling contract is appended: it may reference `camera_view` (group 0,
+    // binding 5) declared above, and the directional arms above call into it.
+    format!(
+        "{source}\n{}\n{}",
+        crate::shadow::composite::SHADOW_SAMPLING_WGSL,
+        native_layered_primitives_wgsl()
+    )
+}
+
+/// The production composite source for the builtin (non-registered) path.
+///
+/// Tests assert the shadow contract against the real assembled module instead
+/// of a copy of it, so the shader the GPU compiles and the shader the test
+/// reads cannot drift apart.
+#[cfg(test)]
+pub(crate) fn composite_shader_source_for_test() -> String {
+    build_composite_shader_source(None, false)
 }
 
 /// Pure shader-local bridge shared by Native and GI optical packages.
@@ -1920,6 +1941,79 @@ fn validate_composite_target(
         }
     }
     Ok(())
+}
+
+/// The largest number of storage buffers the composite compute stage may bind.
+///
+/// `Limits::baseline()` is the portability floor every adapter is expected to
+/// meet, so a layout that needs more storage buffers than this fails
+/// `create_pipeline_layout` on uniform hardware. That is exactly what happened
+/// when the directional cascade matrices were bound as a storage array: the
+/// composite already spends eight slots on the GBuffers, light tables and GI
+/// output, and the ninth was rejected at pipeline-layout creation, taking every
+/// frame with it. The ceiling lives here so the check can run *before* wgpu
+/// validation and report a readable reason.
+const COMPOSITE_STORAGE_BUFFER_LIMIT: u32 =
+    prism_render_driver::Limits::baseline().max_storage_buffers_per_shader_stage;
+
+/// Counts the storage buffers the composite's compute stage binds.
+///
+/// `bindless` selects the material group variant, because the bindless form
+/// binds a different number of storage buffers. The shadow group is included so
+/// a future binding cannot silently push the total over the ceiling.
+fn composite_storage_buffer_count(bindless: bool) -> u32 {
+    let groups = [
+        composite_static_layout_descriptor(),
+        composite_target_layout_descriptor(),
+        composite_material_layout_descriptor_for(bindless),
+        crate::shadow::map::shadow_bind_group_layout_descriptor(),
+    ];
+    groups
+        .iter()
+        .flat_map(|group| group.entries.iter())
+        .filter(|entry| entry.visibility.contains(ShaderStages::COMPUTE))
+        .filter(|entry| {
+            matches!(
+                entry.ty,
+                BindingType::Buffer {
+                    ty: BufferBindingType::Storage { .. },
+                    ..
+                }
+            )
+        })
+        .count() as u32
+}
+
+/// Whether the bindless material group may be selected on an adapter.
+///
+/// The bindless variant spends one extra storage buffer on the heap generation
+/// table, which puts the composite one slot above the portability floor of
+/// [`COMPOSITE_STORAGE_BUFFER_LIMIT`]. It is therefore a capability and not a
+/// default: an adapter that advertises `Features::BINDLESS` but reports only the
+/// floor gets the row form and a frame that runs, instead of a pipeline layout
+/// that fails validation on every dispatch.
+fn composite_bindless_admissible(has_bindless_feature: bool, max_storage_buffers: u32) -> bool {
+    has_bindless_feature && max_storage_buffers >= composite_storage_buffer_count(true)
+}
+
+/// Fails with a readable message before the composite pipeline layout exists.
+///
+/// The message names the two remedies: move the binding to a uniform buffer, or
+/// merge the tables into one storage binding.
+///
+/// # Panics
+///
+/// Panics when the composite declares more storage buffers than the adapter
+/// reported, which would otherwise surface as an opaque `wgpu` validation error
+/// from `create_pipeline_layout`.
+fn check_composite_storage_budget(bindless: bool, max_storage_buffers: u32) {
+    let declared = composite_storage_buffer_count(bindless);
+    assert!(
+        declared <= max_storage_buffers,
+        "the composite compute stage declares {declared} storage buffers, above the device \
+         limit of {max_storage_buffers}: move a binding to a uniform buffer or merge the tables \
+         into one storage binding"
+    );
 }
 
 fn composite_static_layout_descriptor() -> BindGroupLayoutDescriptor {
@@ -4696,6 +4790,14 @@ return RegisteredResponse(
                 bind_group: pass.composite_material_bind_group.unwrap(),
                 dynamic_offsets: vec![],
             },
+            // Group 3 is part of the composite layout, so a pass that omits it
+            // fails validation before it can dispatch. The fallback bind group
+            // is always resident, which is why the shadowless case still binds.
+            ComputeCommand::SetBindGroup {
+                index: LightingGpuPass::composite_shadow_group(),
+                bind_group: pass.composite_shadow_bind_group,
+                dynamic_offsets: vec![],
+            },
             ComputeCommand::Dispatch { x, y, z },
         ]
     }
@@ -5739,6 +5841,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                     bind_group: f.pass.composite_material_bind_group.unwrap(),
                     dynamic_offsets: vec![],
                 },
+                ComputeCommand::SetBindGroup {
+                    index: LightingGpuPass::composite_shadow_group(),
+                    bind_group: f.pass.composite_shadow_bind_group,
+                    dynamic_offsets: vec![],
+                },
                 ComputeCommand::Dispatch {
                     x: WIDTH.div_ceil(COMPOSITE_WORKGROUP_X),
                     y: HEIGHT.div_ceil(COMPOSITE_WORKGROUP_Y),
@@ -5869,6 +5976,17 @@ pub struct LightingGpuBundle {
     pub surface_identity_layout: BindGroupLayoutId,
     /// Canonical material group-2 layout consumed by the composite resolver.
     pub composite_material_layout: BindGroupLayoutId,
+    /// Group-3 layout of the directional cascade shadow sampling contract.
+    ///
+    /// Declared unconditionally, so the composite pipeline layout never depends
+    /// on whether a shadow map exists this frame: an absent map binds
+    /// [`Self::composite_shadow_fallback_bind_group`] instead of an incomplete
+    /// bind group, and the shader reports `visibility = 1.0`.
+    pub composite_shadow_layout: BindGroupLayoutId,
+    /// The group-3 binding used when no shadow map is resident: a 1×1 depth
+    /// array, the comparison sampler, and zeroed uniforms (`cascade_count = 0`,
+    /// so every lookup returns unshadowed).
+    pub composite_shadow_fallback_bind_group: prism_render_driver::BindGroupId,
     /// Whether group 2 includes the direct bindless texture/sampler arrays.
     pub composite_material_bindless: bool,
     /// Native shading-quality budget consumed by the composite lobe helpers.
@@ -5898,6 +6016,22 @@ pub(crate) struct LightingGpuPass {
     pub composite_target_layout: BindGroupLayoutId,
     pub surface_identity_layout: BindGroupLayoutId,
     pub composite_material_layout: BindGroupLayoutId,
+    /// Group-3 shadow sampling layout (always declared).
+    pub composite_shadow_layout: BindGroupLayoutId,
+    /// Group-3 binding to record when no shadow map is resident.
+    pub composite_shadow_fallback_bind_group: BindGroupId,
+    /// Group-3 binding this view must actually record: the live cascade map,
+    /// or the fallback when the plan is inactive.
+    pub composite_shadow_bind_group: BindGroupId,
+    /// Cascade plan this view renders and samples.
+    pub shadow_plan: crate::shadow::ShadowFramePlan,
+    /// Depth array of the live cascade map, for the caster's layer imports.
+    pub shadow_texture: Option<prism_render_driver::TextureId>,
+    /// Per-cascade edge length in texels (`0` when no map is resident).
+    pub shadow_resolution: u32,
+    /// Single-layer attachment views, indexed `set * CASCADE_COUNT + cascade`.
+    pub shadow_layer_views:
+        [Option<prism_render_driver::TextureViewId>; crate::shadow::SHADOW_CASCADE_SLOTS],
     pub composite_material_bindless: bool,
     pub composite_bind_group: prism_render_driver::BindGroupId,
     pub lobe_sample_budget: BufferId,
@@ -5955,6 +6089,43 @@ impl LightingGpuPass {
     #[must_use]
     pub(crate) const fn composite_material_group() -> u32 {
         COMPOSITE_MATERIAL_GROUP
+    }
+
+    /// Returns the fixed group index of the directional cascade shadow set.
+    #[must_use]
+    pub(crate) const fn composite_shadow_group() -> u32 {
+        crate::shadow::map::SHADOW_GROUP
+    }
+
+    /// Returns the group-3 shadow layout (always declared by the pipeline).
+    #[must_use]
+    pub(crate) const fn composite_shadow_layout(self) -> BindGroupLayoutId {
+        self.composite_shadow_layout
+    }
+
+    /// Returns the group-3 binding to record.
+    ///
+    /// The frame graph always records this group instead of skipping it,
+    /// because an absent binding would fail pipeline-layout validation and take
+    /// the whole composite down for a shadow-map gap. When no map is resident
+    /// this is the bundle's 1x1 fallback, whose zeroed uniforms make the shader
+    /// return an unshadowed `1.0`.
+    #[must_use]
+    pub(crate) const fn composite_shadow_bind_group(self) -> BindGroupId {
+        self.composite_shadow_bind_group
+    }
+
+    /// Returns this view's shadow plan, bind group and layer views.
+    #[must_use]
+    pub(crate) fn shadow_prepared(self) -> crate::shadow::ShadowPrepared {
+        crate::shadow::ShadowPrepared {
+            plan: self.shadow_plan,
+            bind_group: self.composite_shadow_bind_group,
+            texture: self.shadow_texture,
+            resolution: self.shadow_resolution,
+            layer_views: self.shadow_layer_views,
+            diagnostics: crate::shadow::ShadowDiagnostics::from_plan(&self.shadow_plan),
+        }
     }
 
     /// Returns the exact layout required by the canonical material factory.
@@ -6242,7 +6413,21 @@ where
     composite_material_resources: Mutex<Option<LightingCompositeMaterialResourceIds>>,
     composite_texture_owner:
         Mutex<Option<Arc<crate::material::NativeMaterialTextureBindingOwner>>>,
+    /// Directional cascade shadow maps, owned per device generation.
+    shadow: crate::shadow::ShadowGpuResources,
+    /// The directional lights and frame epoch the shadow planner reads.
+    shadow_inputs: Mutex<ShadowPlannerInputs>,
     marker: core::marker::PhantomData<fn() -> I>,
+}
+
+/// Directional lights in composite order, published once per frame.
+///
+/// `prepare` runs before any target pass, so the shadow planner never reads a
+/// half-published light table.
+#[derive(Default)]
+struct ShadowPlannerInputs {
+    epoch: u64,
+    directionals: alloc::vec::Vec<crate::shadow::ShadowDirectional>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -6768,6 +6953,16 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner) = owner;
     }
 
+    /// Returns the shared directional-cascade shadow resources.
+    ///
+    /// The frame graph borrows these to insert the caster passes; they are the
+    /// same objects `target_pass` plans and binds, so caster and composite can
+    /// never disagree about which layers exist.
+    #[must_use]
+    pub(crate) const fn shadow(&self) -> &crate::shadow::ShadowGpuResources {
+        &self.shadow
+    }
+
     /// Creates the initial resource bundle and registers its replay recipe.
     pub fn new(
         runtime: &mut RenderRuntime<I>,
@@ -6793,6 +6988,8 @@ where
             composite_targets: Mutex::new(CompositeTargetCache::default()),
             composite_material_resources: Mutex::new(None),
             composite_texture_owner: Mutex::new(None),
+            shadow: crate::shadow::ShadowGpuResources::new(),
+            shadow_inputs: Mutex::new(ShadowPlannerInputs::default()),
             marker: core::marker::PhantomData,
         })
     }
@@ -6926,6 +7123,33 @@ where
         let area_count = inputs.areas.len().min(MAX_AREAS);
         let directional_handles = &inputs.directional_handles[..directional_count];
         let directionals = &inputs.directionals[..directional_count];
+        // Publish the shadow planner's view of the same, already-truncated
+        // directional table: set `n` of the cascade maps must address light `n`
+        // of the composite's ABI, so both sides have to cut at the same index.
+        {
+            let mut planner = self
+                .shadow_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            planner.directionals.clear();
+            planner.directionals.extend(directionals.iter().map(|light| {
+                let to_light = prism_math::Vec3::new(
+                    light.direction_to_light[0],
+                    light.direction_to_light[1],
+                    light.direction_to_light[2],
+                );
+                crate::shadow::ShadowDirectional {
+                    direction_to_light: to_light,
+                    // A light the artist dimmed to nothing, or one the canonical
+                    // scene rejected, must not pay for a cascade set: an
+                    // all-zero illuminance cannot produce a visible shadow.
+                    cast_shadows: light.visibility > 0.0
+                        && light.illuminance.iter().any(|channel| *channel > 0.0),
+                }
+            }));
+            planner.epoch = planner.epoch.wrapping_add(1).max(1);
+            self.shadow.begin_frame(planner.epoch);
+        }
         let punctual_handles = &inputs.punctual_handles[..punctual_count];
         let punctuals = &inputs.punctuals[..punctual_count];
         let area_handles = &inputs.area_handles[..area_count];
@@ -7056,6 +7280,15 @@ where
             composite_target_layout: bundle.composite_target_layout,
             surface_identity_layout: bundle.surface_identity_layout,
             composite_material_layout: bundle.composite_material_layout,
+            composite_shadow_layout: bundle.composite_shadow_layout,
+            composite_shadow_fallback_bind_group: bundle.composite_shadow_fallback_bind_group,
+            composite_shadow_bind_group: bundle.composite_shadow_fallback_bind_group,
+            shadow_plan: crate::shadow::ShadowFramePlan::empty(
+                crate::shadow::ShadowFallback::Disabled,
+            ),
+            shadow_texture: None,
+            shadow_resolution: 0,
+            shadow_layer_views: [None; crate::shadow::SHADOW_CASCADE_SLOTS],
             composite_material_bindless: bundle.composite_material_bindless,
             composite_bind_group: bundle.composite_bind_group,
             lobe_sample_budget: bundle.lobe_sample_budget,
@@ -7396,6 +7629,35 @@ where
             group
         };
         pass.surface_identity_bind_group = Some(identity_group);
+
+        // Directional cascades are planned here because this is the first point
+        // that holds the camera position, the device and the frame's already
+        // validated directional table at once. `prepare` never fails: an absent
+        // map degrades to the 1x1 fallback group with a named reason, so the
+        // composite stays admissible.
+        let directionals = self
+            .shadow_inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .directionals
+            .clone();
+        let shadow = self.shadow.prepare(
+            &*device,
+            runtime.queue(),
+            generation,
+            prism_math::Vec3::new(
+                camera_view_position[0],
+                camera_view_position[1],
+                camera_view_position[2],
+            ),
+            &directionals,
+            &crate::shadow::ShadowFramePolicy::default(),
+        );
+        pass.composite_shadow_bind_group = shadow.bind_group;
+        pass.shadow_plan = shadow.plan;
+        pass.shadow_texture = shadow.texture;
+        pass.shadow_resolution = shadow.resolution;
+        pass.shadow_layer_views = shadow.layer_views;
         Some(pass)
     }
 
@@ -9199,16 +9461,26 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         ],
     });
 
-    let composite_material_bindless = device
-        .capabilities()
-        .features
-        .contains(prism_render_driver::Features::BINDLESS);
+    let capabilities = device.capabilities();
+    let max_storage_buffers = capabilities
+        .limits
+        .max_storage_buffers_per_shader_stage;
+    let composite_material_bindless = composite_bindless_admissible(
+        capabilities
+            .features
+            .contains(prism_render_driver::Features::BINDLESS),
+        max_storage_buffers,
+    );
     let composite_shader_source =
         build_composite_shader_source(None, composite_material_bindless);
     let composite_shader = device.create_shader_module(&ShaderModuleDescriptor {
         label: Some("lighting-composite-shader".into()),
         source: ShaderSource::Wgsl(Cow::Owned(composite_shader_source)),
     });
+    // Checked before any layout object exists: a violation must be a readable
+    // panic naming the count, not a wgpu validation error from
+    // `create_pipeline_layout` that kills every frame.
+    check_composite_storage_budget(composite_material_bindless, max_storage_buffers);
     let composite_static_layout =
         device.create_bind_group_layout(&composite_static_layout_descriptor());
     let composite_target_layout =
@@ -9217,12 +9489,79 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         device.create_bind_group_layout(&composite_material_layout_descriptor_for(
             composite_material_bindless,
         ));
+    // The shadow contract is group 3. Its layout is always declared so the
+    // pipeline layout is independent of per-frame shadow availability; the
+    // fallback binding below makes the group always bindable.
+    let composite_shadow_layout = device.create_bind_group_layout(
+        &crate::shadow::map::shadow_bind_group_layout_descriptor(),
+    );
+    let composite_shadow_fallback_bind_group = {
+        let texture =
+            device.create_texture(&crate::shadow::map::shadow_texture_descriptor(1, 1));
+        let view = device.create_texture_view(
+            texture,
+            &crate::shadow::map::shadow_array_view_descriptor(1),
+        );
+        let sampler = device.create_sampler(&crate::shadow::map::shadow_sampler_descriptor());
+        let uniforms = device.create_buffer(&prism_render_driver::BufferDescriptor {
+            label: Some("lighting-composite-shadow-fallback-uniforms".into()),
+            size: crate::shadow::composite::SHADOW_UNIFORM_BYTES as u64,
+            usage: prism_render_driver::BufferUsages::UNIFORM
+                | prism_render_driver::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            uniforms,
+            0,
+            &vec![0u8; crate::shadow::composite::SHADOW_UNIFORM_BYTES],
+        );
+        let matrices = device.create_buffer(&prism_render_driver::BufferDescriptor {
+            label: Some("lighting-composite-shadow-fallback-matrices".into()),
+            size: (crate::shadow::composite::SHADOW_MATRIX_COUNT
+                * crate::shadow::composite::SHADOW_MATRIX_STRIDE) as u64,
+            usage: prism_render_driver::BufferUsages::UNIFORM
+                | prism_render_driver::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            matrices,
+            0,
+            &vec![
+                0u8;
+                crate::shadow::composite::SHADOW_MATRIX_COUNT
+                    * crate::shadow::composite::SHADOW_MATRIX_STRIDE
+            ],
+        );
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("lighting-composite-shadow-fallback-bind-group".into()),
+            layout: Some(composite_shadow_layout),
+            entries: vec![
+                buffer_binding(0, uniforms, crate::shadow::composite::SHADOW_UNIFORM_BYTES as u64),
+                buffer_binding(
+                    1,
+                    matrices,
+                    (crate::shadow::composite::SHADOW_MATRIX_COUNT
+                        * crate::shadow::composite::SHADOW_MATRIX_STRIDE)
+                        as u64,
+                ),
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    };
     let composite_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some("lighting-composite-pipeline-layout".into()),
         bind_group_layouts: vec![
             composite_static_layout,
             composite_target_layout,
             composite_material_layout,
+            composite_shadow_layout,
         ],
         push_constant_ranges: Vec::new(),
     });
@@ -9282,10 +9621,91 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         composite_target_layout,
         surface_identity_layout,
         composite_material_layout,
+        composite_shadow_layout,
+        composite_shadow_fallback_bind_group,
         composite_material_bindless,
         lobe_sample_budget,
         camera_view,
         composite_bind_group,
         composite_material_resources: None,
+    }
+}
+
+#[cfg(test)]
+mod composite_storage_budget_tests {
+    //! Guards the composite compute stage against the storage-buffer ceiling.
+    //!
+    //! The regression these tests pin: binding the directional cascade matrices
+    //! as a storage array pushed the group layouts to nine compute storage
+    //! buffers, so `create_pipeline_layout` failed on every adapter that
+    //! reports the portability floor and every frame died with it.
+
+    use super::{COMPOSITE_STORAGE_BUFFER_LIMIT, composite_storage_buffer_count};
+
+    #[test]
+    fn the_row_form_stays_within_the_storage_buffer_ceiling() {
+        let declared = composite_storage_buffer_count(false);
+        assert!(
+            declared <= COMPOSITE_STORAGE_BUFFER_LIMIT,
+            "the row form declares {declared} storage buffers, above the portability floor of \
+             {COMPOSITE_STORAGE_BUFFER_LIMIT}"
+        );
+    }
+
+    #[test]
+    fn bindless_is_only_admitted_when_the_adapter_pays_for_its_extra_slot() {
+        let row = composite_storage_buffer_count(false);
+        let bindless = composite_storage_buffer_count(true);
+        assert_eq!(
+            bindless,
+            row + 1,
+            "the bindless form must cost exactly the heap generation table"
+        );
+        assert!(
+            bindless > COMPOSITE_STORAGE_BUFFER_LIMIT,
+            "this test only means something while the bindless form is over the floor"
+        );
+        assert!(
+            !super::composite_bindless_admissible(true, COMPOSITE_STORAGE_BUFFER_LIMIT),
+            "an adapter at the floor must fall back to the row form"
+        );
+        assert!(
+            super::composite_bindless_admissible(true, bindless),
+            "an adapter that can pay for the extra slot must get the bindless form"
+        );
+        assert!(
+            !super::composite_bindless_admissible(false, 64),
+            "the feature flag alone is not enough"
+        );
+    }
+
+    #[test]
+    fn the_shadow_group_spends_no_storage_buffer_slots() {
+        let with_shadow = composite_storage_buffer_count(false);
+        let without_shadow = {
+            let groups = [
+                super::composite_static_layout_descriptor(),
+                super::composite_target_layout_descriptor(),
+                super::composite_material_layout_descriptor_for(false),
+            ];
+            groups
+                .iter()
+                .flat_map(|group| group.entries.iter())
+                .filter(|entry| entry.visibility.contains(prism_render_driver::ShaderStages::COMPUTE))
+                .filter(|entry| {
+                    matches!(
+                        entry.ty,
+                        prism_render_driver::BindingType::Buffer {
+                            ty: prism_render_driver::BufferBindingType::Storage { .. },
+                            ..
+                        }
+                    )
+                })
+                .count() as u32
+        };
+        assert_eq!(
+            with_shadow, without_shadow,
+            "the group 3 shadow contract must not consume a storage buffer slot"
+        );
     }
 }

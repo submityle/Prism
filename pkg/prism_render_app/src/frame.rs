@@ -8,7 +8,7 @@ use core::any::Any;
 use prism_ecs::prelude::Resource;
 use prism_ecs::world::World;
 use prism_render_driver::{
-    BufferId, BufferState, BufferUsages, Color, DepthLoadOp, TextureFormat, TextureId,
+    BufferId, BufferState, BufferUsages, Color, DepthLoadOp, RenderDevice, TextureFormat, TextureId,
     TextureState, TextureUsages, TextureViewId,
 };
 use prism_render_gpudriven::{CompiledGraphGpuGraphImport, CompiledGraphGpuResourceSlot};
@@ -411,6 +411,9 @@ fn target_graph_output_with_trace_and_particles_and_external_views(
         external_views,
         None,
         None,
+        // The legacy identity pass is CPU-only: it has no scene queue and no
+        // device, so it never renders casters and keeps the 1x1 fallback.
+        None,
     )
     .expect("legacy target graph identity pass must be admitted");
     graph.blackboard_mut().set(appended.stages);
@@ -710,6 +713,36 @@ fn clear_color_or_write(
 }
 
 /// Appends one target without creating a second graph or reimporting shared buffers.
+/// Why the caster pass reads the opaque queue itself.
+///
+/// The shadow map is a property of the *scene*, not of a phase: every opaque
+/// item is a caster candidate, and its pipeline (a depth-only specialization of
+/// the same vertex layout) is chosen at record time from the item's geometry.
+/// Reusing [`RenderQueues::phase`] keeps caster selection and the colour pass
+/// selection from drifting apart.
+/// Device, scene registry and shadow pool for one graph build.
+///
+/// All three are optional at the call site: a headless or resource-less frame
+/// passes `None`, which inserts no caster pass and leaves the composite bound to
+/// its 1x1 fallback (unshadowed `1.0`, named diagnostic) rather than producing
+/// an inadmissible graph or a black frame.
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowGraphContext<'a> {
+    /// Device used to specialize depth-only pipelines per mesh layout.
+    pub device: &'a dyn RenderDevice,
+    /// Registry that resolves `PhaseItem::geometry` into a vertex layout.
+    pub registry: &'a crate::SceneRegistry,
+    /// Per-device-generation cascade maps.
+    pub resources: &'a crate::shadow::ShadowGpuResources,
+}
+
+impl ShadowGraphContext<'_> {
+    /// Raster passes this frame needs, or `None` when the map has no layers.
+    fn pass_count(self, prepared: crate::shadow::ShadowPrepared) -> Option<u32> {
+        (prepared.is_active() && prepared.texture.is_some()).then_some(prepared.pass_count())
+    }
+}
+
 fn append_target_graph(
     graph: &mut RenderGraph,
     buffers: &mut FrameGraphBuffers,
@@ -724,6 +757,7 @@ fn append_target_graph(
     external_views: &FrameGraphTextureImports,
     fabric_frame: Option<&crate::fabric_frame::ExtractedRenderFabricFrame>,
     fabric_device: Option<&mut crate::fabric_frame::NativeRenderFabricDevice>,
+    shadow: Option<ShadowGraphContext<'_>>,
 ) -> Result<TargetGraphAppend, crate::fabric_frame::NativeFabricFrameAdmissionError> {
     for owner in &external_views.external_owners {
         graph.retain_external_owner(owner.clone());
@@ -750,8 +784,19 @@ fn append_target_graph(
     let (surface_queues, hdr_queues) = split_surface_opaque(queues, functions);
     // GBuffer is cleared every frame, even when the last native draw disappears.
     // Without a composite, HDR needs its own initializer as well.
+    // One depth-only raster pass per cascade layer. The count comes from the
+    // plan the same pass will record, so the budget cannot drift from the number
+    // of passes actually inserted: `shadow_caster_passes` is computed once and
+    // the insertion loop below consumes exactly it.
+    let shadow_caster_passes = shadow
+        .and_then(|shadow| {
+            let prepared = lighting.map(LightingGpuPass::shadow_prepared)?;
+            shadow.pass_count(prepared)
+        })
+        .unwrap_or(0);
     let scene_passes = 2
         + u32::from(lighting.is_none())
+        + shadow_caster_passes
         + 2 * u32::from(!surface_queues.phase(RenderPhase::Opaque).is_empty())
         + RenderPhase::ORDER
             .into_iter()
@@ -2230,6 +2275,75 @@ fn append_target_graph(
 
     buffers.publish(lighting.gi_output, gi_output);
 
+    // Shadow casters, recorded immediately before the composite that samples
+    // them.
+    //
+    // Ordering reason: bind groups are opaque to the render graph, so it cannot
+    // see that the composite reads these layers; the producer pass must be
+    // recorded before the consumer in graph order. They sit after the
+    // colour/GBuffer passes because a caster reads the CPU-side queue, never a
+    // rendered output: only the *map contents* have to precede the composite.
+    if let (Some(shadow), Some(texture)) = (shadow, lighting.shadow_texture) {
+        let prepared = lighting.shadow_prepared();
+        let resolution = prepared.resolution;
+        for layer in 0..shadow_caster_passes {
+            let Some(view) = prepared.layer_view(layer) else {
+                debug_assert!(
+                    false,
+                    "a plan with {shadow_caster_passes} layers must publish every layer view"
+                );
+                continue;
+            };
+            let handle = match external_texture_handles.get(&view) {
+                Some(handle) => *handle,
+                None => {
+                    let handle = graph.import_texture(
+                        format!("prism-shadow-cascade-{layer}"),
+                        TextureDesc::depth(crate::shadow::caster::SHADOW_CASTER_DEPTH_FORMAT)
+                            .with_size(prism_render_graph::SizeClass::absolute_2d(
+                                resolution, resolution,
+                            ))
+                            .with_usage(
+                                TextureUsages::RENDER_ATTACHMENT
+                                    .union(TextureUsages::TEXTURE_BINDING),
+                            ),
+                        ImportedTexture {
+                            texture,
+                            default_view: view,
+                            entry_state: TextureState::initial(),
+                            exit_state: TextureState::depth_write(),
+                            mip_levels: 1,
+                            array_layers: 1,
+                        },
+                    );
+                    external_texture_handles.insert(view, handle);
+                    handle
+                }
+            };
+            // Selection and pipeline specialization happen here, while the
+            // device and the registry are still in hand: the graph demands a
+            // `'static` recorder closure, so the closure can only capture the
+            // owned batch, never a `&dyn RenderDevice` or a `&SceneRegistry`.
+            let batch = shadow.resources.batch_layer(
+                shadow.device,
+                queues,
+                RenderPhase::Opaque,
+                shadow.registry,
+                layer,
+            );
+            graph.add_raster_pass(
+                format!("prism-shadow-cascade-{layer}"),
+                PassFlags::SIDE_EFFECT,
+                |builder| {
+                    let _depth = builder.depth_attachment(handle);
+                    move |ctx| {
+                        crate::shadow::record_shadow_caster_batch(ctx, &batch);
+                    }
+                },
+            );
+        }
+    }
+
     let target_bind_group = lighting
         .composite_target_bind_group
         .expect("lighting graph requires a target-aware composite bind group");
@@ -2298,6 +2412,15 @@ fn append_target_graph(
                 context.set_compute_bind_group(
                     crate::lighting_gpu::LightingGpuPass::composite_material_group(),
                     material_bind_group,
+                    Vec::new(),
+                );
+                // Group 3 is always recorded: when no shadow map is resident
+                // the pass binds its 1×1 fallback, whose zeroed uniforms make
+                // the shader report `cascade_count = 0` and return an
+                // unshadowed visibility of `1.0` with a structured diagnostic.
+                context.set_compute_bind_group(
+                    crate::lighting_gpu::LightingGpuPass::composite_shadow_group(),
+                    lighting.composite_shadow_bind_group(),
                     Vec::new(),
                 );
                 context.dispatch(

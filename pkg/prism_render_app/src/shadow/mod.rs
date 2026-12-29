@@ -1,0 +1,51 @@
+//! Conventional shadow mapping for directional lights.
+//!
+//! The module is split along the only seam that lets each half be tested for
+//! what it actually claims:
+//!
+//! - [`cascade`] is pure policy: split distances and the orthographic light
+//!   matrix of every cascade, as a function of (camera position, light
+//!   direction, policy). No GPU handle, no clock, no global state, so the
+//!   composite's cascade *selection* and the caster's cascade *fit* are
+//!   verified to use one metric.
+//! - [`composite`] is the sampling contract: the uniform bytes the shader
+//!   reads, the bias policy derived from each cascade's texel size, the PCF
+//!   kernel, and the documented fallback (`1.0`, unshadowed) with a
+//!   structured reason. Its WGSL lives here as a constant and is asserted
+//!   against the production composite source.
+//! - [`map`] owns the GPU objects: one `Depth32Float` array per device
+//!   generation, one view per layer, a comparison sampler, the uniform
+//!   buffers and the bind groups. Everything is created per device generation
+//!   and per cascade resolution, never as a fixed-size global singleton.
+//! - [`caster`] draws scene geometry into those depth layers with a
+//!   depth-only pipeline specialized per mesh vertex layout.
+//!
+//! # Fallback policy
+//!
+//! Shadow visibility is a *multiplier* on the directional light's artistic
+//! `visibility`. A missing shadow map, a failed cascade fit, a fragment beyond
+//! the last split, or a fragment projected outside its cascade's texel
+//! rectangle all resolve to `1.0` — never `0.0` — so a broken shadow path
+//! loses contrast instead of blacking the frame out, and every one of those
+//! transitions records a [`ShadowFallback`] reason in [`ShadowDiagnostics`].
+//! Silently leaking light is a diagnostics failure, not a rendering choice.
+
+pub mod cascade;
+pub mod caster;
+pub mod composite;
+pub mod frame;
+pub mod map;
+
+pub use cascade::{
+    CASCADE_COUNT, CascadeChain, CascadeConfig, CascadeError, CascadeFit, CascadeFitSource,
+    CascadeSelection, CascadeSplits, DEFAULT_CASCADE_RESOLUTION, MAX_SHADOW_DIRECTIONALS,
+    MIN_CASCADE_RESOLUTION,
+};
+pub use composite::{
+    SHADOW_CASCADE_SLOTS, SHADOW_CASCADE_STRIDE, SHADOW_MATRIX_COUNT, SHADOW_MATRIX_STRIDE,
+    SHADOW_UNIFORM_BYTES, ShadowCascadeSlot, ShadowDiagnostics, ShadowDirectional, ShadowFallback,
+    ShadowFramePlan, ShadowFramePolicy, ShadowUniforms,
+};
+pub use caster::{ShadowCasterBatch, batch_shadow_casters, record_shadow_caster_batch};
+pub use frame::{ShadowGpuResources, ShadowPrepared};
+pub use map::{SHADOW_GROUP, ShadowMapPool, ShadowMapPoolError};

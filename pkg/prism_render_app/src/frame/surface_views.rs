@@ -199,6 +199,8 @@ pub(crate) fn prepare_surface_view_graph(
         None,
         None,
         taa_output,
+        // The context-free entry point renders no casters.
+        None,
     )
 }
 
@@ -213,6 +215,7 @@ pub(crate) fn prepare_surface_view_graph_with_fabric(
     fabric_frame: Option<&crate::fabric_frame::ExtractedRenderFabricFrame>,
     fabric_device: Option<&mut crate::fabric_frame::NativeRenderFabricDevice>,
     taa_output: crate::TaaOutput,
+    shadow: Option<crate::frame::ShadowGraphContext<'_>>,
 ) -> Result<PreparedSurfaceViewGraph, SurfaceViewGraphError> {
     let mut ordered: Vec<_> = views.iter().collect();
     ordered.sort_by_key(|view| (view.order, view.camera.index(), view.camera.generation()));
@@ -283,6 +286,7 @@ pub(crate) fn prepare_surface_view_graph_with_fabric(
         external_views,
         fabric_frame,
         fabric_device.as_deref_mut(),
+        shadow,
     )
     .map_err(SurfaceViewGraphError::FabricIdentity)?;
     let color = appended.color;
@@ -316,6 +320,7 @@ pub(crate) fn prepare_surface_view_graph_with_fabric(
             external_views,
             fabric_frame,
             fabric_device.as_deref_mut(),
+            shadow,
         )
         .map_err(SurfaceViewGraphError::FabricIdentity)?;
         // Delay composition until the camera's own particles have sampled its

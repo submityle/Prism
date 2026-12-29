@@ -107,6 +107,7 @@ mod resident_instance;
 mod runtime_resource;
 mod scene;
 mod sets;
+mod shadow;
 mod startup;
 mod stats;
 pub mod surface_view_frame;

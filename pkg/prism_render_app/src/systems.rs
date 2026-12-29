@@ -430,11 +430,18 @@ pub(crate) fn pump_pipeline_compiles<I>(
 /// nothing is recorded and the frame is counted as skipped.
 pub(crate) fn execute_frame<I>(
     record: Res<RenderRecord>,
-    (queues, mut cameras, mut camera_targets, mut texture_targets): (
+    // `scene` rides in this tuple rather than as its own parameter: the ECS
+    // implements `SystemParamFunction` for at most twelve parameters and this
+    // system already used twelve.
+    //
+    // Caster geometry layouts: the shadow pass specializes one depth-only
+    // pipeline per mesh vertex layout, which only the registry can resolve.
+    (queues, mut cameras, mut camera_targets, mut texture_targets, scene): (
         Res<crate::RenderQueues>,
         ResMut<crate::SurfaceViewQueues>,
         ResMut<crate::surface_view_targets::SurfaceViewTargets<I::Device>>,
         ResMut<crate::target::TextureTargetRegistry<I::Device>>,
+        Res<crate::SceneRegistry>,
     ),
     functions: Res<crate::DrawFunctions>,
     runtime: Res<RenderRuntimeResource<I>>,
@@ -885,6 +892,11 @@ pub(crate) fn execute_frame<I>(
             native_frame.failed_with("registered target lighting pass admission failed");
             continue;
         }
+        let shadow_context = frame::ShadowGraphContext {
+            device: runtime.device(),
+            registry: &scene,
+            resources: lighting_gpu.shadow(),
+        };
         let mut prepared = match frame::prepare_surface_view_graph_with_fabric(
             &output_target,
             &queues,
@@ -896,6 +908,7 @@ pub(crate) fn execute_frame<I>(
             fabric_frame.as_deref(),
             Some(&mut fabric_device),
             crate::TaaOutput::Texture(handle.route_id()),
+            Some(shadow_context),
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1251,6 +1264,11 @@ pub(crate) fn execute_frame<I>(
         cameras.invalidate_after_execution_failure();
         return;
     }
+    let shadow_context = frame::ShadowGraphContext {
+        device: runtime.device(),
+        registry: &scene,
+        resources: lighting_gpu.shadow(),
+    };
     let prepared = match frame::prepare_surface_view_graph_with_fabric(
         &offscreen.target,
         &queues,
@@ -1262,6 +1280,7 @@ pub(crate) fn execute_frame<I>(
         fabric_frame.as_deref(),
         Some(&mut fabric_device),
         crate::TaaOutput::Texture(0),
+        Some(shadow_context),
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
