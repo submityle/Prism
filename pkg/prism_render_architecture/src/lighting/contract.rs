@@ -2140,6 +2140,8 @@ mod tests {
                 RecipeId::DirectStochasticRt,
                 RecipeId::DirectStochasticVsm,
                 RecipeId::SpecializedDeterministic,
+                RecipeId::WorldRestir,
+                RecipeId::ProbeSplitSum,
             ]
         );
     }

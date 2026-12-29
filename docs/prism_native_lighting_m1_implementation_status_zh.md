@@ -92,3 +92,47 @@
 - GI composite 仍把 `surface_id` 用作 GI 输出索引；稳定 identity 到紧凑 GI slot 的映射尚未证明。当前不能把 GI 结果视为生产安全的身份查找。
 - 测试源码已从旧 direct/final-buffer readback 迁移到真实 HDR target：覆盖了手写 GBuffer 的 direct/GI composite oracle、area-light CPU oracle，以及 recovery 前后的 HDR 像素比较；direct-only area-light 物理 GPU 用例现在刻意使用空 host GI surface 列表，并断言 composite pass 仍可准入。GI estimator 输出仍单独以 buffer 做算法诊断。GI-only graph 的预期 pass label 也已同步 composite dispatch 名称。以上仅表示测试代码已更新，不表示这些测试已编译或执行。
 - 本 checkpoint 尚无成功构建、WGSL/pipeline 创建、GPU HDR readback、CPU oracle 对拍的执行结果或性能测量证据；direct/GI 均为 `Experimental / Unverified`，M2 未完成。
+
+## 8. 2026-12-29 原生光照路径实地复核
+
+本节是读代码 + 跑测试得到的**当前事实**，用于替换此前"测试存在即完成"的乐观口径。仍然不是 AAA 光照/GI 完成声明。
+
+### 8.1 执行证据
+
+| 检查 | 命令 | 结果 |
+| --- | --- | --- |
+| `prism_render_app` lib | `cargo test -p prism_render_app --lib` | `1066 passed / 67 failed`，963.78s；失败集中在 `surface_view_targets::tests`(13)、`transforms::resident_tests`(9)、`lighting_trace_gpu::tests::directional_layered_tests`(6)。这些失败源自本记录之前就已合入的 resident/transforms 重构（`draw.rs:490` "draw item is missing required dynamic render bind groups"），不是 shader 归属迁移引入。 |
+| `prism_render_architecture` lib | `cargo test -p prism_render_architecture --lib` | `11892 passed / 9 failed`；9 项全部是 `lighting::contract::tests` 与 `particle::compiler::tests` 对 provider 注册表的**陈旧期望**（见 8.4）。 |
+| `prism_render_material_gpu` 集成测试 | `cargo test -p prism_render_material_gpu --tests` | 66 项通过（真实 Metal 适配器，`PRISM_MATERIAL_ADAPTER backend=metal physical=1`）；`cross_backend_adapter_acceptance` 仍是陈旧测试（bind group 定义 2 个 binding，pipeline layout 只声明 1 个）。 |
+| legacy 边界 | `tools/check_prism_bevy_boundary.sh --strict` | 168 个成员、7879 个 rust 文件、0 处 `bevy` 前缀命中，7.3s 通过。 |
+
+### 8.2 已经真实成立的链路
+
+- **direct 光照**：`pkg/prism_render_app/src/lighting_gpu.rs:1101` 的 composite compute 逐像素重建 surface；`:859` `composite_evaluate_program` 遍历 directional(`:992`，≤1024)、punctual(`:1002`) 与 area(`:1015`，固定 4 样本)，走 OpenPBR `composite_principled_pre`。真实帧图接线见 `frame.rs:2246` 的 `prism-lighting-composite-dispatch`。
+- **HDR 输出**：`lighting_gpu.rs:85` `COMPOSITE_HDR_FORMAT=Rgba16Float`；物理 GPU 回读断言在 `tests/native_nonempty_lifecycle_acceptance.rs:896`（normal `[0,0,1,1]`、albedo 255、HDR≈1.0±0.002）。
+- **GI（单次 GPU trace）**：`lighting_trace_gpu.rs` 是真实 GPU 软件 BVH（WGSL 有界栈）；`frame.rs:1748` 派发 trace，`lighting_gpu.rs:360` 建 reservoir，`:1056` 用 `indirect_diffuse` 合成。
+- **per-view 资源**：`surface_view_frame.rs` 的 `SurfaceViewQueues`、`surface_view_targets.rs` 的 `SurfaceViewTargets`（key = camera+output+w+h），以及 `frame/surface_views.rs:205` 的逐 view 排序/去重/视口校验。
+
+### 8.3 仍然缺失（不得当作已完成）
+
+1. **shadow 只有 CPU 合同**：`pkg/prism_render_architecture/src/lighting/shadow.rs:1-5` 自述"before it is wired into the render graph"；render app 没有 cascade/shadow-map pass，composite 只吃标量 `light.visibility`(`lighting_gpu.rs:992`)。
+2. **reflection 通道恒 0**：`lighting_gpu.rs:1061-1066` 第三实参写死 `vec3<f32>(0.0)`，composite 未绑定 env/IBL；`ProbeSplitSum` 目前只有 CPU reference provider。
+3. **GI 只服务首个光照相机**：`frame/surface_views.rs:294-297` 对后续 view 强制 `pass.run_gi=false`，trace 资源仍是单个共享实例。
+4. **无 temporal 复用与降噪**：两个 GPU 光照文件都没有 history 命中。
+5. **无正式 AOV 导出**；`target.rs:90` 只有 64B/px 的 response 中间产物。
+
+### 8.4 provider 注册表已扩容，contract 测试未跟上
+
+`pkg/prism_render_architecture/src/lighting/recipe_backend.rs:282-286` 现在注册 5 个 provider：`DirectStochasticRt`、`DirectStochasticVsm`、`SpecializedDeterministic`（`RecipeProvider::DirectRis`）、`WorldRestir`（`WorldRestirCpuReference`）、`ProbeSplitSum`（`ProbeSplitSumCpuReference`）。`contract.rs` 里 7 项断言仍按"只有前 3 个注册、WorldRestir 必被判 `Unavailable`"编写，需要按 v21 的口径决定 CPU reference provider 是否计入 `has_execution_backend()`，再统一更新断言——**不能靠放宽断言让它变绿**。
+
+### 8.5 legacy 渲染树已彻底解耦
+
+- 21 个 legacy `.wesl` 快照迁到 `pkg/prism_render_shading/tests/fixtures/legacy_shaders/`，命名空间改 `legacy_shaders::`，作为历史 oracle 而非生产代码。
+- 31-pass 清单、gate matrix、边界脚本改读 `pkg/prism_render_architecture/tests/fixtures/`（冻结 commit 见其 README），不再扫描 `pkg/prism_render_scene`。
+- 旧 crate 已被删除；`grep -rn prism_render_scene pkg crates tools` 只剩 v21 文档与单行注释里的历史说明。
+
+### 8.6 下一阶段门（按顺序，每项都要有物理 GPU 证据）
+
+1. **shadow**：depth-only caster → cascade/spot map → composite 逐像素 PCF 替换 `light.visibility` 标量；验收：visibility 图与 CPU oracle 逐像素一致 + HDR 与 reference_pt 对拍。
+2. **reflection**：给 `ProbeSplitSum` 注册 GPU provider（prefiltered env cube + DFG LUT），填上 composite 的 reflection 通道；验收：固定 roughness 序列的 GPU readback 与 split-sum oracle 一致。
+3. **GI per-view**：把 trace/reservoir 提到 per-view，去掉 `run_gi=false`；验收：双相机各派发一次 GI。
