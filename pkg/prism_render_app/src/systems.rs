@@ -838,6 +838,41 @@ pub(crate) fn execute_frame<I>(
         if selected.is_empty() {
             continue;
         }
+        // A lit texture output composites exactly one camera view. Rejecting
+        // here, before any per-view work, keeps the failure diagnosable: the
+        // NaN sentinel this used to hand the lighting plan failed inside
+        // `target_pass`'s finite check and surfaced only as "graph admission
+        // failed".
+        let output_view_position = match texture_output_view_position(
+            selected.iter().map(|camera| camera.surface.view_position),
+        ) {
+            Ok(position) => position,
+            Err(cameras) if lighting_pass_required => {
+                texture_targets.publish_receipt(crate::target::TextureTargetReceipt {
+                    handle,
+                    frame_index: record.frame_index,
+                    submission: None,
+                    pass_count: 0,
+                    submitted: false,
+                    texture: output_target.texture(),
+                    view: output_target.view(),
+                    extent: output_target.viewport().extent(),
+                    format: output_target.format(),
+                });
+                stats.surface_view_error =
+                    Some(crate::stats::SurfaceViewExecutionError::MultiCameraTextureOutput {
+                        cameras,
+                        texture: handle.route_id(),
+                    });
+                stats.frames_failed = stats.frames_failed.saturating_add(1);
+                native_frame
+                    .failed_with(texture_output_admission_message(cameras, handle.route_id()));
+                continue;
+            }
+            // Without a composite lighting pass nothing consumes the
+            // position: the per-view passes already wrote their viewports.
+            Err(_) => [f32::NAN; 3],
+        };
         let upscaler = camera_targets.ensure_upscaler(runtime);
         let Some((upscale_pipeline, upscale_bindings)) = upscaler else {
             stats.surface_view_error =
@@ -968,10 +1003,6 @@ pub(crate) fn execute_frame<I>(
         if view_inputs.is_empty() {
             continue;
         }
-        let output_view_position = match selected.as_slice() {
-            [camera] => camera.surface.view_position,
-            _ => [f32::NAN; 3],
-        };
         let lighting_pass = composite_material_bindings
             .as_ref()
             .copied()
@@ -1531,6 +1562,36 @@ pub(crate) fn execute_frame<I>(
 /// Resolve a receiver camera from the successfully reconciled, frame-local
 /// desired set. The lookup must pair a validated queue surface with the actual
 /// target extent from the current runtime, never a cached requested size.
+/// Camera position a registered texture output composites its lighting pass
+/// from.
+///
+/// A registered texture output is a single composite surface: the composite
+/// material lighting pass takes one view position and one camera buffer, so two
+/// camera views cannot share it. Returning the view count keeps the rejection
+/// diagnosable instead of feeding a NaN sentinel into
+/// [`LightingGpuState::target_pass`](crate::lighting_gpu::LightingGpuState),
+/// whose finite check failed such a frame with an opaque graph-admission error.
+fn texture_output_view_position(
+    positions: impl IntoIterator<Item = [f32; 3]>,
+) -> Result<[f32; 3], u32> {
+    let mut positions = positions.into_iter();
+    let Some(first) = positions.next() else {
+        return Err(0);
+    };
+    let mut extra = 0u32;
+    for _ in positions {
+        extra += 1;
+    }
+    if extra == 0 { Ok(first) } else { Err(extra + 1) }
+}
+
+/// Operator-facing reason a registered texture output rejected its frame.
+fn texture_output_admission_message(cameras: u32, texture: u64) -> String {
+    format!(
+        "registered texture {texture} composites {cameras} camera views; a lit texture output requires exactly one view"
+    )
+}
+
 pub(crate) fn resolve_lighting_receiver_view(
     reference_camera: Option<prism_ecs::prelude::Entity>,
     desired: &[crate::surface_view_targets::SurfaceViewTargetKey],
@@ -1647,6 +1708,10 @@ fn seal_surface_view_submission_bookkeeping<I>(
 #[cfg(test)]
 #[path = "../text/unit/lighting_receiver_view.rs"]
 mod lighting_receiver_view_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/systems_texture_output_views.rs"]
+mod texture_output_views_tests;
 
 #[cfg(test)]
 mod tests {

@@ -137,6 +137,16 @@ pub enum SurfaceViewExecutionError {
     Target(crate::surface_view_targets::SurfaceViewTargetError),
     /// Target/lighting declarations failed the graph's admission contract.
     GraphAdmission,
+    /// Two or more camera views were routed into one registered texture
+    /// output. A lit texture output is one composite surface: its lighting
+    /// pass takes a single camera position and camera buffer, so the frame is
+    /// rejected at admission instead of compositing from an undefined view.
+    MultiCameraTextureOutput {
+        /// Number of camera views routed into the texture this frame.
+        cameras: u32,
+        /// Registered texture route id the views collide on.
+        texture: u64,
+    },
     /// The canonical material and execution-table snapshots are not available
     /// for this frame; a simplified non-material composite must not be used.
     MaterialSnapshotUnavailable,
