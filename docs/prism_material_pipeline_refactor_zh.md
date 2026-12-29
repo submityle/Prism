@@ -4392,10 +4392,13 @@ GPU 对拍 `physical_gpu_glinted_layers_match_cpu_across_density_and_scale`
 首跑 `glint_d0.5_s0.5_boundfalse` 的 lane 0 出现 `GPU 1.2732395 / CPU 1.3583211`（差 6%），原因是
 view/light 两侧的分支权重按逐分支子瓣取了 `layer_sfr = select(layer_fr, layer_gf, layer_gt)`，
 8 个分支里 4 个走窄瓣，导致同一界面在不同分支上按不同能量传输。改成 `layer_gr` 之后
-material 侧 1117 项仍全绿；**但该 GPU 用例在本轮未能跑完**——同一时间另一会话正在写
-`pkg/prism_render_app/src/shadow/`，`lighting-composite-pipeline-layout` 需要 9 个 compute
-storage buffer 而测试设备只请求 8 个（`max_storage_buffers_per_shader_stage`），编译通过但
-建管线即失败，属他人未落地的改动，与本轮材质代码无关。
+material 侧 1117 项仍全绿。**该 GPU 用例最终跑到了数值阶段，但没有随修正转绿**：把 `density` 置 0 的
+glint-free 极限两侧完全一致（证明分层机器本身没问题），任何非零 `density` 却仍偏离约 6%
+（同一条 lane 数字不变）；进一步把 `layer_gr` 写死成 `0.123456` 的探针令 GPU 数值逐位不变，
+说明这条 lane 读的不是分支权重，剩余嫌疑落在仍消费作者粗糙度的共享 Smith/NDF 积分
+（`transport.rs:1231` 的 `layer_ac = clamp(layer_fr, 0, 1)`）与混合瓣共享的 Fresnel 上。
+因此该用例以 `#[ignore]` 保留（测试体里写着实测数字与线索），本轮把它如实记为“未通过”，
+而不是“未跑”。
 
 ##### 17.7.59.6 已知限制
 
@@ -4403,7 +4406,10 @@ storage buffer 而测试设备只请求 8 个（`max_storage_buffers_per_shader_
 ② 逐分支子瓣不携带法线方差滤波，方差只作用于基瓣——强方差 + 强 glint 的远距离闪烁未被抑制；
 ③ 共享能量积分用等效各向同性粗糙度，故强各向异性 + 强 glint 组合下分支权重略偏（与各向异性
 既有的近似一致，属于同一取舍）；
-④ GPU 数值对拍在本轮被同仓并发改动阻塞，尚缺一次通过的记录；
+④ GPU 数值对拍**已实测且未通过**：glint-free 极限两侧完全一致，非零 `density` 时直射通道偏差约 6%
+（`glint_d0.5_s0.5_boundfalse` lane 0 `GPU 1.2732395 / CPU 1.3583211`）；常量探针证明分支权重不是该
+通道读的量，剩余嫌疑是仍用作者粗糙度的共享 Smith/NDF 积分与混合瓣共享的 Fresnel。该用例以 `#[ignore]`
+留在代码里并附实测数字，所以它目前是“有界但不逐位可比”的状态；
 ⑤ 光谱模式与 glint 可以同时开启（薄膜走逐波长 Airy，glint 只改瓣宽），但没有专门的光谱 glint 用例。
 
 #### 17.7.60 L21：薄膜光谱模式进入资产与作者层（2026-12-29）
