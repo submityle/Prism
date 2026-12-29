@@ -427,7 +427,15 @@ fn execution_table_recovery_replays_rows_and_retires_through_the_creator_device(
 
     drop(recovered);
     drop(old_owner);
-    assert_eq!(old_device.live_resource_count(), 0);
+    // The abandoned generation keeps ownership of its ids: a lost device's
+    // teardown retires them, so dropping the last owner must not hand them back
+    // to `destroy_*` through the replacement device. The live-device case above
+    // still asserts the ordinary retirement (`4 -> 0`).
+    assert_eq!(
+        old_device.live_resource_count(),
+        4,
+        "abandoned generation is retired by its own device, not by owner release"
+    );
     mirror.release();
     assert_eq!(new_device.live_resource_count(), 0);
 }
