@@ -1583,6 +1583,18 @@ impl AssetServer {
         inner.stores.get::<A>(id).map(f)
     }
 
+    /// Reads a typed arena under the server lock without consuming its events.
+    ///
+    /// `None` means the arena is absent, not that a particular asset is missing.
+    /// This distinction lets extraction observers select the same authoritative
+    /// source as the event-draining extractor. The closure must not reenter this
+    /// server while its lock is held.
+    #[must_use]
+    pub fn with_asset_arena<A: Asset, R>(&self, f: impl FnOnce(&Assets<A>) -> R) -> Option<R> {
+        let inner = self.lock();
+        inner.stores.arena::<A>().map(f)
+    }
+
     /// Atomically drains one typed arena's events and snapshots its current
     /// ready values for added/modified events.
     ///

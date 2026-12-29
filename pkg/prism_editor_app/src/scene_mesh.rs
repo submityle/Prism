@@ -14,8 +14,8 @@ use prism_editor_viewport::{SceneIdMatrix, SceneObjectId, TransformDelta};
 use prism_reflect::{Access, Array, List, Reflect, ReflectRef, Struct, TypeRegistry};
 
 use crate::{
-    ControllerFieldEdit, ControllerObjectValidator, DesktopError, DocumentError,
-    DocumentSchemaCatalog, SceneTransformAdapter,
+    ControllerFieldEdit, ControllerObjectDuplicator, ControllerObjectValidator, DesktopError,
+    DocumentError, DocumentSchemaCatalog, SceneTransformAdapter,
 };
 
 // Match DesktopScene's vertex/index payload budget, not allocator capacity or
@@ -67,6 +67,15 @@ pub fn editor_scene_mesh_registry() -> TypeRegistry {
         .expect("mesh root was registered")
         .insert(ControllerObjectValidator::new(|root, paths| {
             validate_mesh_edits(root, paths).map_err(|e| e.to_string())
+        }));
+    // This schema contains geometry, transform and visibility only: no object
+    // references or embedded identity fields need remapping. Dynamic decoded
+    // roots retain their represented schema and are admitted again by caller.
+    registry
+        .get_mut(TypeId::of::<EditorSceneMesh>())
+        .expect("mesh root was registered")
+        .insert(ControllerObjectDuplicator::new(|_, root, _| {
+            Ok(root.reflect_clone())
         }));
     registry
 }

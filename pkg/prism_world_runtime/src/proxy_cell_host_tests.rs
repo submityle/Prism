@@ -258,7 +258,10 @@ fn same_sector_reload_host_failure_preserves_original_proxy_generation() {
             adapter.load_cell(&m, b"replacement"),
             Err(ProxyCellHostError::Host(TestError("load rejected")))
         ));
-        assert_eq!(adapter.registry().sector_handles(m.sector), Some(&[handle][..]));
+        assert_eq!(
+            adapter.registry().sector_handles(m.sector),
+            Some(&[handle][..])
+        );
         assert_eq!(adapter.registry().get(handle), Some(&proxy(99)));
         assert_eq!(adapter.registry().dense_slot(handle), dense_slot);
         assert_eq!(adapter.registry().has_pending_uploads(), pending_uploads);

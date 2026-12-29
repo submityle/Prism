@@ -7,12 +7,10 @@ use prism_editor_profiler::{
     runtime_preview::RuntimePreviewFrame, GraphCaptureInputs, GraphCaptureLimits,
 };
 use prism_editor_ui::{FrameGraphPanelAction, FrameGraphPanelController, UiEvent};
-use prism_render_architecture::{
-    frame_graph::{AccessKind, QueueClass, ResourceLifetime},
-    render_fabric::*,
-};
+use prism_render_architecture::render_fabric::*;
 use prism_render_driver::{Extent3d, TextureState};
 use prism_render_driver_wgpu::{WgpuDevice, WgpuInstance, WgpuQueue};
+use prism_render_graph::frame_graph::{AccessKind, QueueClass, ResourceLifetime};
 use prism_render_graph::{capacity::GraphLimits, ImportedTexture};
 use prism_ui_layout::{Point, Rect, Size};
 use std::{
@@ -187,7 +185,7 @@ fn runtime_frame<'q>(
         .prepare_runtime(
             Extent3d::new_2d(4, 2),
             &[RuntimeImport::Texture {
-                resource: prism_render_architecture::frame_graph::ResourceId(0),
+                resource: prism_render_graph::frame_graph::ResourceId(0),
                 imported: ImportedTexture {
                     texture,
                     default_view: view,

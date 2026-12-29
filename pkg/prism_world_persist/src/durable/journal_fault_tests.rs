@@ -206,6 +206,39 @@ fn append_faults_poison_even_when_rollback_succeeds_and_preserve_both_errors_whe
 }
 
 #[test]
+fn failed_sync_with_failed_truncate_can_recover_the_complete_committed_batch() {
+    let path = temporary_path("committed-batch-indeterminate");
+    let first = transaction(501, 1, 0, 10);
+    let batch = [transaction(502, 2, 1, 20), transaction(503, 3, 2, 30)];
+    let mut journal = FileJournal::open(&path).unwrap();
+    journal.append(first.clone()).unwrap();
+
+    let bytes_to_write = encode_batch(&batch, 1).unwrap().len();
+    let error = {
+        let mut fault_file = FaultFile::new(
+            &mut journal.file,
+            Failure::Sync,
+            Some(RollbackFailure::Truncate),
+            bytes_to_write,
+        );
+        journal
+            .writer
+            .append_batch(&mut fault_file, &mut journal.log, &batch)
+            .expect_err("injected sync and rollback failures must be reported")
+    };
+    assert!(matches!(error, JournalError::RollbackFailed { .. }));
+    assert_eq!(journal.log().as_slice(), &[first.clone()]);
+    drop(journal);
+
+    let reopened = FileJournal::open(&path).unwrap();
+    assert_eq!(
+        reopened.log().as_slice(),
+        &[first, batch[0].clone(), batch[1].clone()]
+    );
+    assert_eq!(reopened.recovery(), None);
+}
+
+#[test]
 fn failed_batch_rollback_recovers_complete_prefix_before_allowing_more_appends() {
     for rollback_fails in [false, true] {
         let path = temporary_path("batch-fault");
@@ -215,11 +248,7 @@ fn failed_batch_rollback_recovers_complete_prefix_before_allowing_more_appends()
             transaction(303, 3, 2, 30),
             transaction(304, 4, 3, 40),
         ];
-        let bytes_to_write = batch
-            .iter()
-            .map(|tx| encode_record(tx).unwrap().len())
-            .sum::<usize>()
-            - 1;
+        let bytes_to_write = encode_batch(&batch, 1).unwrap().len() - 1;
         let mut journal = FileJournal::open(&path).unwrap();
         journal.append(first.clone()).unwrap();
         let before = read_journal_bytes(&mut journal);
@@ -255,17 +284,11 @@ fn failed_batch_rollback_recovers_complete_prefix_before_allowing_more_appends()
 
         let mut reopened = FileJournal::open(&path).unwrap();
         if rollback_fails {
-            assert_eq!(
-                reopened.log().as_slice(),
-                &[first, batch[0].clone(), batch[1].clone()]
-            );
+            assert_eq!(reopened.log().as_slice(), &[first.clone()]);
             let recovery = reopened.recovery().expect("recover partial final record");
             assert_eq!(recovery.reason(), RecoveryReason::Truncated);
-            assert_eq!(
-                recovery.truncated_bytes(),
-                encode_record(&batch[2]).unwrap().len() as u64 - 1
-            );
-            reopened.append(batch[2].clone()).unwrap();
+            assert_eq!(recovery.truncated_bytes(), bytes_to_write as u64);
+            reopened.append_batch(&batch).unwrap();
         } else {
             assert_eq!(reopened.log().as_slice(), &[first]);
             assert_eq!(reopened.recovery(), None);

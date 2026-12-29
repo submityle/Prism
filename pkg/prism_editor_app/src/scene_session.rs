@@ -671,7 +671,14 @@ impl DesktopRenderer for EditorSceneSession {
         bounds: DesktopViewportBounds,
     ) -> Result<(), DesktopError> {
         self.synchronize(ui.controller())?;
-        self.scene.encode(gpu, ui, encoder, target, bounds)
+        self.scene.encode_preview_with_composition(
+            gpu,
+            ui.controller(),
+            encoder,
+            target,
+            bounds,
+            Some(&self.projection.world),
+        )
     }
 
     fn pointer(

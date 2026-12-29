@@ -6,9 +6,9 @@ use prism_asset_container::{
 };
 
 const CONTAINER: &str = "assets";
-// v3 header, one container record/name, then the first route record/name.
+// v4 header, one container record/name, then the first route record/name.
 const FIRST_METADATA_OFFSET: usize = 20 + 50 + CONTAINER.len() + 38 + CONTAINER.len();
-const FIRST_DEPENDENCY_OFFSET: usize = FIRST_METADATA_OFFSET + 24;
+const FIRST_DEPENDENCY_OFFSET: usize = FIRST_METADATA_OFFSET + 40;
 
 type RouteSpec<'a> = (u128, &'a [u128], &'a [u128]);
 

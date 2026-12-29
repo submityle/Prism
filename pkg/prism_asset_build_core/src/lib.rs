@@ -100,7 +100,7 @@ pub use bake::{
 #[cfg(feature = "ecs")]
 pub use bake_ecs::{
     BakeEcsConfig, BakeEcsConfigError, BakeEcsError, BakeEcsFrame, BakeEcsPlugin, BakeOutput,
-    BakeRequestComponent, BakeRevision, BakeRuntime, BakeState, BakeStatus,
+    BakeRequestComponent, BakeRequestId, BakeRevision, BakeRuntime, BakeState, BakeStatus,
 };
 pub use cas::{CasError, CasSweepReport, CasWriteResult, CasWriter, ContentAddressedStore};
 pub use ddc::{Ddc, DdcCapacity, DdcError, DdcEviction, DerivedDataCache, LocalDdc};
@@ -146,8 +146,11 @@ pub use editable_storage::{
     EditablePayloadGcReport, EditablePayloadLease, EditableWorkspaceSnapshot,
 };
 pub use executor::{
-    ArtifactSpec, BuildExecution, BuildExecutionError, BuildExecutor, BuildOutputMemoryStats,
-    CommittedBuildInputs, DeterminismDifference,
+    ArtifactSpec, BuildEvent, BuildEventKind, BuildExecution, BuildExecutionError, BuildExecutor,
+    BuildObservationOptions, BuildObserver, BuildOutcome, BuildOutputMemoryStats, CacheBypass,
+    CacheDisposition, CommitUncertainty, CommittedBuildInputs, DeterminismDifference,
+    DeterminismStatus, NodeEvidence, NodeFailure, NodeFailureKind, NodeOutcome, NodePhase,
+    NodeReport, ObservedBuild, ObserverError, ObserverFailure,
 };
 pub use graph::{BuildError, BuildGraph, BuildOutputs};
 pub use hash::{derive_artifact_key, ArtifactKeyInputs, HashError};
@@ -204,9 +207,8 @@ pub use virtual_geometry_lod::{
 };
 pub use virtual_geometry_payload::{
     cluster_position_error, cluster_position_error_squared, decode_cluster_payload,
-    encode_cluster_payload, encode_cluster_payload_with_attributes, ClusterPayloadError,
-    ClusterVertexAttribute, QuantizedClusterPayload, MAX_CLUSTER_ATTRIBUTES,
-    MAX_CLUSTER_ATTRIBUTE_NAME_BYTES, POSITION_ONLY_CLUSTER_PAYLOAD_VERSION,
+    encode_cluster_payload_with_attributes, ClusterPayloadError, ClusterVertexAttribute,
+    QuantizedClusterPayload, MAX_CLUSTER_ATTRIBUTES, MAX_CLUSTER_ATTRIBUTE_NAME_BYTES,
     STATIC_CLUSTER_PAYLOAD_MAGIC as QUANTIZED_CLUSTER_PAYLOAD_MAGIC,
     STATIC_CLUSTER_PAYLOAD_VERSION as QUANTIZED_CLUSTER_PAYLOAD_VERSION,
 };

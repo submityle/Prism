@@ -484,10 +484,29 @@ pub struct StreamBudget {
 pub enum StreamAction {
     /// Begin loading a sector.
     Load(StreamRequest),
+    /// Stage a changed revision of a resident sector for atomic replacement.
+    Reload(StreamRequest),
     /// Load a predicted sector when budget remains.
     Prefetch(StreamRequest),
     /// Evict a sector outside all unload radii.
     Unload(SectorId),
+}
+
+impl StreamAction {
+    /// Returns the request for load, reload, or prefetch actions.
+    #[must_use]
+    pub const fn request(self) -> Option<StreamRequest> {
+        match self {
+            Self::Load(request) | Self::Reload(request) | Self::Prefetch(request) => Some(request),
+            Self::Unload(_) => None,
+        }
+    }
+
+    /// Whether this action atomically replaces an already-resident revision.
+    #[must_use]
+    pub const fn is_reload(self) -> bool {
+        matches!(self, Self::Reload(_))
+    }
 }
 
 /// Result of one deterministic scheduling pass.
@@ -576,6 +595,7 @@ impl ResidentState {
 #[derive(Clone, Debug, Default)]
 pub struct StreamScheduler {
     resident: BTreeMap<SectorId, ResidentState>,
+    reload_required: BTreeSet<SectorId>,
     frame: u64,
 }
 
@@ -584,6 +604,7 @@ impl StreamScheduler {
     pub const fn new() -> Self {
         Self {
             resident: BTreeMap::new(),
+            reload_required: BTreeSet::new(),
             frame: 0,
         }
     }
@@ -596,8 +617,30 @@ impl StreamScheduler {
     /// Marks a sector resident and records the manifest revision that was
     /// actually committed by the provider/host.
     pub fn mark_resident_manifest(&mut self, manifest: CellManifest) {
+        self.reload_required.remove(&manifest.sector);
         self.resident
             .insert(manifest.sector, ResidentState::Resident(Some(manifest)));
+    }
+
+    /// Restores a previously committed resident revision after a failed
+    /// replacement attempt without acknowledging a pending explicit reload.
+    pub fn restore_resident_manifest(&mut self, manifest: CellManifest) {
+        self.resident
+            .insert(manifest.sector, ResidentState::Resident(Some(manifest)));
+    }
+
+    /// Requests a budgeted reload for a currently resident sector.
+    ///
+    /// The request remains pending until the caller commits the replacement
+    /// through mark_resident_manifest. A failed or cancelled load therefore
+    /// retries on a later required-demand frame.
+    pub fn request_reload(&mut self, sector: SectorId) -> bool {
+        if matches!(self.resident.get(&sector), Some(ResidentState::Resident(_))) {
+            self.reload_required.insert(sector);
+            true
+        } else {
+            false
+        }
     }
 
     /// Marks a validated prefetch as available without making the cell scene
@@ -610,6 +653,7 @@ impl StreamScheduler {
     /// Marks a sector as no longer resident.
     pub fn mark_unloaded(&mut self, sector: SectorId) {
         self.resident.remove(&sector);
+        self.reload_required.remove(&sector);
     }
 
     /// Returns whether a sector is resident or loading.
@@ -660,12 +704,13 @@ impl StreamScheduler {
                 {
                     continue;
                 }
-                let stale = self
-                    .resident
-                    .get(&manifest.sector)
-                    .copied()
-                    .filter(|state| state.is_stale(*manifest))
-                    .is_some();
+                let stale = self.reload_required.contains(&manifest.sector)
+                    || self
+                        .resident
+                        .get(&manifest.sector)
+                        .copied()
+                        .filter(|state| state.is_stale(*manifest))
+                        .is_some();
                 if stale {
                     stale_sectors.insert(manifest.sector);
                 }
@@ -700,20 +745,24 @@ impl StreamScheduler {
         }
 
         let mut actions = Vec::new();
-        let mut candidates: Vec<StreamRequest> = requests
+        let mut candidates: Vec<(StreamRequest, bool)> = requests
             .values()
             .copied()
-            .filter(|r| {
-                self.resident.get(&r.sector).is_none_or(|state| {
+            .filter_map(|r| {
+                let state = self.resident.get(&r.sector);
+                let reload = stale_sectors.contains(&r.sector)
+                    && matches!(state, Some(ResidentState::Resident(_)));
+                let should_admit = state.is_none_or(|state| {
                     stale_sectors.contains(&r.sector)
                         || (r.kind == StreamKind::Required
                             && matches!(state, ResidentState::Prefetched(_)))
-                })
+                });
+                should_admit.then_some((r, reload))
             })
             .collect();
-        candidates.sort_by(request_order);
+        candidates.sort_by(|(left, _), (right, _)| request_order(left, right));
         let mut admitted_bytes: u64 = 0;
-        for request in candidates {
+        for (request, reload) in candidates {
             if actions.len() >= budget.max_actions
                 || admitted_bytes.saturating_add(request.io_bytes) > budget.io_bytes
             {
@@ -723,7 +772,11 @@ impl StreamScheduler {
             admitted_bytes = admitted_bytes.saturating_add(request.io_bytes);
             trace.push(VmInstruction::Admit(request.sector));
             actions.push(if request.kind == StreamKind::Required {
-                StreamAction::Load(request)
+                if reload {
+                    StreamAction::Reload(request)
+                } else {
+                    StreamAction::Load(request)
+                }
             } else {
                 StreamAction::Prefetch(request)
             });
@@ -801,12 +854,13 @@ impl StreamScheduler {
                 {
                     continue;
                 }
-                let stale = self
-                    .resident
-                    .get(&manifest.sector)
-                    .copied()
-                    .filter(|state| state.is_stale(manifest))
-                    .is_some();
+                let stale = self.reload_required.contains(&manifest.sector)
+                    || self
+                        .resident
+                        .get(&manifest.sector)
+                        .copied()
+                        .filter(|state| state.is_stale(manifest))
+                        .is_some();
                 if stale {
                     stale_sectors.insert(manifest.sector);
                 }
@@ -832,20 +886,24 @@ impl StreamScheduler {
         }
 
         let mut actions = Vec::new();
-        let mut candidates: Vec<StreamRequest> = requests
+        let mut candidates: Vec<(StreamRequest, bool)> = requests
             .values()
             .copied()
-            .filter(|request| {
-                self.resident.get(&request.sector).is_none_or(|state| {
+            .filter_map(|request| {
+                let state = self.resident.get(&request.sector);
+                let reload = stale_sectors.contains(&request.sector)
+                    && matches!(state, Some(ResidentState::Resident(_)));
+                let should_admit = state.is_none_or(|state| {
                     stale_sectors.contains(&request.sector)
                         || (request.kind == StreamKind::Required
                             && matches!(state, ResidentState::Prefetched(_)))
-                })
+                });
+                should_admit.then_some((request, reload))
             })
             .collect();
-        candidates.sort_by(request_order);
+        candidates.sort_by(|(left, _), (right, _)| request_order(left, right));
         let mut admitted_bytes = 0_u64;
-        for request in candidates {
+        for (request, reload) in candidates {
             if actions.len() >= budget.max_actions
                 || admitted_bytes.saturating_add(request.io_bytes) > budget.io_bytes
             {
@@ -855,7 +913,11 @@ impl StreamScheduler {
             admitted_bytes = admitted_bytes.saturating_add(request.io_bytes);
             trace.push(VmInstruction::Admit(request.sector));
             actions.push(if request.kind == StreamKind::Required {
-                StreamAction::Load(request)
+                if reload {
+                    StreamAction::Reload(request)
+                } else {
+                    StreamAction::Load(request)
+                }
             } else {
                 StreamAction::Prefetch(request)
             });
@@ -1227,7 +1289,10 @@ mod tests {
                 max_actions: 1,
             },
         );
-        assert!(matches!(reload.actions.as_slice(), [StreamAction::Load(_)]));
+        assert!(matches!(
+            reload.actions.as_slice(),
+            [StreamAction::Reload(_)]
+        ));
     }
 
     #[test]
@@ -1392,7 +1457,7 @@ mod tests {
         assert_eq!(plan.admitted_bytes, 4);
         assert_eq!(
             plan.actions,
-            vec![StreamAction::Load(StreamRequest {
+            vec![StreamAction::Reload(StreamRequest {
                 sector,
                 io_bytes: 4,
                 priority: StreamPriority(10),
@@ -1401,5 +1466,89 @@ mod tests {
             })]
         );
         assert_eq!(plan.trace.replay(), Ok(1));
+    }
+
+    #[test]
+    fn explicit_reload_is_budgeted_and_survives_rollback_until_commit() {
+        let mut scheduler = StreamScheduler::new();
+        let sector = SectorId::new(0, 4, -2, 1);
+        let current = CellManifest {
+            sector,
+            bounds: AabbI64::new(GlobalPos::new(0, 0, 0), GlobalPos::new(1, 1, 1)).unwrap(),
+            scene_key: 1,
+            content_version: 1,
+            derived_hash: 1,
+            io_bytes: 10,
+            data_layers: DataLayerMask::EMPTY,
+        };
+        scheduler.mark_resident_manifest(current);
+        assert!(scheduler.request_reload(sector));
+        let demand = DemandSource::new(sector, 0, 1, 5).unwrap();
+        let denied = scheduler.plan(
+            &[demand],
+            &[current],
+            StreamBudget {
+                io_bytes: 0,
+                max_actions: 1,
+            },
+        );
+        assert!(denied.actions.is_empty());
+        let admitted = scheduler.plan(
+            &[demand],
+            &[current],
+            StreamBudget {
+                io_bytes: 10,
+                max_actions: 1,
+            },
+        );
+        assert!(matches!(
+            admitted.actions.as_slice(),
+            [StreamAction::Reload(_)]
+        ));
+        scheduler.restore_resident_manifest(current);
+        let retry = scheduler.plan(
+            &[demand],
+            &[current],
+            StreamBudget {
+                io_bytes: 10,
+                max_actions: 1,
+            },
+        );
+        assert!(matches!(
+            retry.actions.as_slice(),
+            [StreamAction::Reload(_)]
+        ));
+        let updated = CellManifest {
+            content_version: 2,
+            ..current
+        };
+        scheduler.mark_resident_manifest(updated);
+        assert!(scheduler
+            .plan(
+                &[demand],
+                &[updated],
+                StreamBudget {
+                    io_bytes: 10,
+                    max_actions: 1
+                },
+            )
+            .actions
+            .is_empty());
+    }
+
+    #[test]
+    fn reload_action_exposes_the_same_request_contract_without_becoming_load() {
+        let request = StreamRequest {
+            sector: SectorId::new(0, -1, 2, 3),
+            io_bytes: 123,
+            priority: StreamPriority(9),
+            distance: 2,
+            kind: StreamKind::Required,
+        };
+        let action = StreamAction::Reload(request);
+        assert_eq!(action.request(), Some(request));
+        assert!(action.is_reload());
+        assert!(!StreamAction::Load(request).is_reload());
+        assert_eq!(StreamAction::Unload(request.sector).request(), None);
     }
 }

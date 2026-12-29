@@ -33,6 +33,8 @@ use prism_reflect::{InspectorHints, InspectorKind, InspectorNode};
 use prism_ui::Element;
 
 mod backend;
+#[cfg(feature = "desktop")]
+mod composition_overlay;
 mod controller;
 mod controller_validation;
 #[cfg(feature = "desktop")]
@@ -58,9 +60,9 @@ mod scene_session;
 mod world_session;
 
 pub use controller::{
-    ControllerAuthoringCommand, ControllerDocumentBudget, ControllerError, ControllerFieldEdit,
-    ControllerLimits, ControllerObject, ControllerOutcome, EditorController,
-    PreparedControllerEdit,
+    ControllerAuthoringCommand, ControllerDocumentBudget, ControllerDuplicationMap,
+    ControllerError, ControllerFieldEdit, ControllerLimits, ControllerObject,
+    ControllerObjectDuplicator, ControllerOutcome, EditorController, PreparedControllerEdit,
 };
 pub use controller_validation::ControllerObjectValidator;
 #[cfg(feature = "desktop")]

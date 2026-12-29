@@ -22,6 +22,7 @@ use alloc::{
 mod gizmo;
 pub use gizmo::{GizmoFrame, SceneTransformAdapter};
 
+use prism_ecs::world::World;
 use prism_editor_core::SelectionItem;
 use prism_editor_panels::OutlinerId;
 use prism_editor_ui::{EditorAction, SelectionMode};
@@ -35,6 +36,7 @@ use prism_editor_viewport::{
 };
 use wgpu::{CommandEncoder, TextureView};
 
+use crate::composition_overlay::{CompositionFrame, CompositionGuidePainter};
 use crate::desktop::{
     DesktopError, DesktopGpu, DesktopRenderer, DesktopViewportBounds, DesktopWork,
 };
@@ -210,6 +212,7 @@ impl ReadyBoxSelection {
 
 struct GpuScene {
     gizmo: gizmo::GizmoPainter,
+    composition: CompositionGuidePainter,
     renderer: SceneIdGeometryRenderer,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -224,6 +227,7 @@ struct GpuScene {
 /// `set_camera` for world geometry; camera math/aspect policy is host-owned.
 /// No full material rendering or automatic model-to-mesh extraction is claimed.
 pub struct DesktopScene {
+    composition_frame: CompositionFrame,
     objects: Vec<DesktopSceneObject>,
     object_indices: BTreeMap<SceneObjectId, usize>,
     scene: SceneIdPass,
@@ -260,6 +264,7 @@ impl DesktopScene {
             .open("Object-ID debug preview")
             .map_err(renderer_error)?;
         Ok(Self {
+            composition_frame: CompositionFrame::new(),
             object_indices: objects.iter().enumerate().map(|(i, o)| (o.id, i)).collect(),
             objects,
             scene: SceneIdPass::new(),
@@ -632,6 +637,19 @@ impl DesktopScene {
         target: &TextureView,
         bounds: DesktopViewportBounds,
     ) -> Result<(), DesktopError> {
+        self.encode_preview_with_composition(gpu, controller, encoder, target, bounds, None)
+    }
+
+    /// Encodes the viewport and consumes camera composition output from an optional ECS world.
+    pub fn encode_preview_with_composition(
+        &mut self,
+        gpu: &DesktopGpu,
+        controller: &EditorController,
+        encoder: &mut CommandEncoder,
+        target: &TextureView,
+        bounds: DesktopViewportBounds,
+        world: Option<&World>,
+    ) -> Result<(), DesktopError> {
         self.sync_transforms(controller)?;
         let Some(region) = preview_region(&bounds)? else {
             self.cancel_pending();
@@ -767,6 +785,7 @@ impl DesktopScene {
         }
         self.bounds = Some(bounds);
         self.paint_gizmo(gpu, controller, encoder, target, bounds)?;
+        self.paint_composition(gpu, encoder, target, bounds, world)?;
         Ok(())
     }
 
@@ -1508,6 +1527,7 @@ impl GpuScene {
         Self {
             renderer: SceneIdGeometryRenderer::new(&gpu.device),
             gizmo: gizmo::GizmoPainter::new(gpu),
+            composition: CompositionGuidePainter::new(gpu),
             pipeline,
             layout,
             uniform,

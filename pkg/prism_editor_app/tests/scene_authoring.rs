@@ -4,13 +4,14 @@
 
 use prism_editor_app::{
     editor_scene_mesh_catalog, editor_scene_mesh_registry, install_scene_authoring_commands,
-    ControllerDocumentBudget, ControllerError, ControllerLimits, DocumentCodec, DocumentLimits,
-    EditorController, EditorSceneMesh, EditorSceneSession, SCENE_ADD_TRIANGLE_COMMAND,
-    SCENE_DELETE_SELECTION_COMMAND,
+    ControllerDocumentBudget, ControllerError, ControllerFieldEdit, ControllerLimits,
+    DocumentCodec, DocumentLimits, EditorController, EditorSceneMesh, EditorSceneSession,
+    SCENE_ADD_TRIANGLE_COMMAND, SCENE_DELETE_SELECTION_COMMAND,
 };
 use prism_editor_core::SelectionItem;
 use prism_editor_panels::{OutlinerId, OutlinerNode};
-use prism_editor_ui::EditorAction;
+use prism_editor_reflect::FieldPath;
+use prism_editor_ui::{ActionValue, EditorAction};
 use prism_editor_viewport::SCENE_ID_IDENTITY_MATRIX;
 use prism_reflect::FromReflect;
 
@@ -486,4 +487,140 @@ fn scene_constructor_and_profile_share_policy_even_with_authored_history() {
     assert!(EditorSceneSession::new(&mut controller).is_ok());
     assert_eq!(controller.revision(), revision);
     assert_eq!(controller.document_history_lengths(), (0, 1));
+}
+
+#[test]
+fn duplicate_edit_reparent_and_reload_use_real_mesh_policy_and_scene_projection() {
+    for decode_before_copy in [false, true] {
+        let catalog = editor_scene_mesh_catalog().unwrap();
+        let mut controller = EditorController::new();
+        install_scene_authoring_commands(&mut controller).unwrap();
+        execute(&mut controller, SCENE_ADD_TRIANGLE_COMMAND);
+        let original = primary(&controller);
+        let original_row = controller.selected_outliner().unwrap();
+        let expected = mesh(&controller, &original);
+        if decode_before_copy {
+            let bytes =
+                DocumentCodec::encode(&controller, &catalog, DocumentLimits::default()).unwrap();
+            controller = DocumentCodec::decode(
+                &bytes,
+                &catalog,
+                DocumentLimits::default(),
+                ControllerLimits::default(),
+            )
+            .unwrap()
+            .into_controller();
+            install_scene_authoring_commands(&mut controller).unwrap();
+        }
+        let mut session = EditorSceneSession::new(&mut controller).unwrap();
+        controller.duplicate_rows(&[original_row]).unwrap();
+        let copy = primary(&controller);
+        let copy_row = controller.selected_outliner().unwrap();
+        assert_ne!(copy, original);
+        assert_ne!(copy_row, original_row);
+        assert_eq!(mesh(&controller, &copy), expected);
+        assert_geometry_usage(&controller, 96);
+        assert!(session.synchronize(&controller).unwrap());
+        assert_eq!(session.scene().objects().len(), 2);
+        let copy_entity = session.bridge().entity_for_object(&copy).unwrap();
+        assert_eq!(
+            session.world().get::<EditorSceneMesh>(copy_entity),
+            Some(&expected)
+        );
+
+        let prepared = controller
+            .prepare_edits(vec![
+                ControllerFieldEdit {
+                    item: copy.clone(),
+                    path: FieldPath::parse("matrix[3][0]").unwrap(),
+                    value: ActionValue::float(0.25),
+                },
+                ControllerFieldEdit {
+                    item: copy.clone(),
+                    path: FieldPath::parse("visible").unwrap(),
+                    value: ActionValue::bool(false),
+                },
+            ])
+            .unwrap();
+        controller.commit_edits(prepared).unwrap();
+        let mut edited = expected.clone();
+        edited.matrix[3][0] = 0.25;
+        edited.visible = false;
+        assert_eq!(mesh(&controller, &original), expected);
+        assert_eq!(mesh(&controller, &copy), edited);
+        assert!(session.synchronize(&controller).unwrap());
+        assert_eq!(
+            session.world().get::<EditorSceneMesh>(copy_entity),
+            Some(&edited)
+        );
+        let selection = controller.selection().clone();
+        let anchor = controller.outliner_anchor();
+
+        controller
+            .reparent_rows(&[copy_row], Some(original_row))
+            .unwrap();
+        assert_eq!(controller.selection(), &selection);
+        assert_eq!(controller.outliner_anchor(), anchor);
+        assert_eq!(
+            mesh(&controller, &copy),
+            edited,
+            "row hierarchy is not transform inheritance"
+        );
+        assert_geometry_usage(&controller, 96);
+        assert!(session.synchronize(&controller).unwrap());
+        let child = session.bridge().entity_for_object(&copy).unwrap();
+        let parent = session.bridge().entity_for_object(&original).unwrap();
+        assert_eq!(
+            session
+                .world()
+                .relation_targets::<prism_ecs::prelude::ChildOf>(child),
+            &[parent]
+        );
+        let rendered = session
+            .scene()
+            .objects()
+            .iter()
+            .find(|o| o.selection == copy)
+            .unwrap();
+        assert_eq!(rendered.model, edited.matrix);
+        assert!(!rendered.visible);
+        assert_eq!(rendered.positions, expected.positions);
+
+        controller.execute(EditorAction::Undo).unwrap();
+        assert_eq!(controller.outliner().node(copy_row).unwrap().parent(), None);
+        assert_eq!(mesh(&controller, &copy), edited);
+        controller.execute(EditorAction::Undo).unwrap();
+        assert_eq!(mesh(&controller, &copy), expected);
+        controller.execute(EditorAction::Undo).unwrap();
+        assert!(controller.object_root(&copy).is_err());
+        assert_geometry_usage(&controller, 48);
+        assert!(session.synchronize(&controller).unwrap());
+        assert_eq!(session.scene().objects().len(), 1);
+        for _ in 0..3 {
+            controller.execute(EditorAction::Redo).unwrap();
+        }
+        let bytes =
+            DocumentCodec::encode(&controller, &catalog, DocumentLimits::default()).unwrap();
+        let mut loaded = DocumentCodec::decode(
+            &bytes,
+            &catalog,
+            DocumentLimits::default(),
+            ControllerLimits::default(),
+        )
+        .unwrap()
+        .into_controller();
+        assert_eq!(mesh(&loaded, &original), expected);
+        assert_eq!(mesh(&loaded, &copy), edited);
+        assert_eq!(
+            loaded.outliner().node(copy_row).unwrap().parent(),
+            Some(original_row)
+        );
+        install_scene_authoring_commands(&mut loaded).unwrap();
+        let loaded_session = EditorSceneSession::new(&mut loaded).unwrap();
+        assert_eq!(loaded_session.scene().objects().len(), 2);
+        assert_geometry_usage(&loaded, 96);
+        loaded.duplicate_rows(&[copy_row]).unwrap();
+        assert_eq!(mesh(&loaded, &primary(&loaded)), edited);
+        assert_geometry_usage(&loaded, 144);
+    }
 }

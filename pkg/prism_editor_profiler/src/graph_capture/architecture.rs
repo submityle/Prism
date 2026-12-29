@@ -1,13 +1,15 @@
 //! Borrow-only adapters for real render-fabric compiler products.
 use super::*;
 use prism_render_architecture::{
-    frame_graph::{AccessKind, QueueClass, ResourceLifetime},
     memory::FrameBudgetLedger,
     render_fabric::{
         CompiledFeatureGraph, ResourceLayout, ResourceOwner, RuntimeFeatureGraph, TextureDimension,
     },
 };
-use prism_render_graph::{ExecutionPlan, LogicalResource};
+use prism_render_graph::{
+    frame_graph::{AccessKind, QueueClass, ResourceLifetime},
+    ExecutionPlan, LogicalResource,
+};
 use std::collections::BTreeMap;
 
 /// Optional measured durations and budget snapshots. Empty timings remain unmeasured.
@@ -69,6 +71,9 @@ fn kind(kind: AccessKind) -> u8 {
         AccessKind::IndirectRead => 5,
         AccessKind::TransferRead => 6,
         AccessKind::TransferWrite => 7,
+        AccessKind::UniformRead => 8,
+        AccessKind::IndexRead => 9,
+        AccessKind::DepthAttachmentRead => 10,
     }
 }
 fn queue(queue: QueueClass) -> u8 {
@@ -214,10 +219,7 @@ fn capture(
     if source == GraphCaptureSource::Declaration {
         is_texture.fill(false);
         for access in graph.passes().iter().flat_map(|pass| pass.accesses()) {
-            if matches!(
-                access.declaration.access,
-                AccessKind::SampledRead | AccessKind::ColorAttachment | AccessKind::DepthAttachment
-            ) {
+            if access.declaration.access.requires_texture() {
                 *is_texture
                     .get_mut(access.resource.0 as usize)
                     .ok_or_else(invalid)? = true;

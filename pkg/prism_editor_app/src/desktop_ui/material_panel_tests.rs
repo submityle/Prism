@@ -1,10 +1,12 @@
 //! Headless behavior of the native material layer-stack panel.
 use super::*;
+use crate::desktop_ui::material_panel::{STATE_BINDING_ROUGHNESS_RANGE, STATE_TIME_MAX_MS};
+use prism_render_material::state_graph::MaterialStateKind;
 use prism_render_material::{ClosureSchemaId, OpticalBudget};
 use prism_render_material_authoring::compile_report::{CompileCapability, CompileReportProfile};
 use prism_render_material_authoring::{
     LayerParameter, LayerParameterValue, LayerSpec, LayerStack, LayerStackWorkbench,
-    SurfaceIdentity,
+    StateBindingPrecedence, SurfaceIdentity,
 };
 use prism_ui::{Element, Key};
 use std::collections::BTreeSet;
@@ -1696,4 +1698,267 @@ fn material_panel_publish_manifest_records_budget_decisions() {
     assert_eq!(nodes.get("budget").text(), "within_limit");
     assert_eq!(nodes.get("limit").unsigned(), 4096);
     assert_eq!(nodes.get("value").unsigned(), 17);
+}
+
+/// One scalar parameter of the authored stack, by layer id.
+fn scalar_parameter(
+    panel: &MaterialLayerStackPanel,
+    layer: &str,
+    parameter: LayerParameter,
+) -> f32 {
+    let stack = panel.layer_stack().expect("layer stack");
+    match stack.parameter(layer, parameter).expect("parameter") {
+        LayerParameterValue::Scalar(value) => value,
+        other => panic!("{layer} {parameter:?} is not a scalar: {other:?}"),
+    }
+}
+
+#[test]
+fn material_panel_state_row_reports_a_configured_binding() {
+    let mut panel = panel();
+    assert_eq!(panel.state_time_ms(), 0);
+    assert!(panel.state_bindings().is_empty());
+
+    panel
+        .event("material:layer:coat", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:state:add", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.state_bindings().len(), 1);
+
+    let view = panel.build().unwrap();
+    let text = view_text(&view);
+    assert!(
+        text.contains("state: t=0ms wetness=0.000 snow=0.000 (bindings: 1)"),
+        "{text}"
+    );
+    // The demo timeline binds a runtime-overridden parameter, so the row must
+    // warn that a published override can still win at draw time.
+    assert!(
+        text.contains(
+            "state binding wetness -> layer coat interface_roughness [0.000, 1.000] \
+             (runtime override may win)"
+        ),
+        "{text}"
+    );
+    let mut keys = BTreeSet::new();
+    collect_keys(&view.element, &mut keys);
+    for key in [
+        "material:state:time",
+        "material:state:time-up",
+        "material:state:time-down",
+        "material:state:add",
+        "material:state:clear",
+    ] {
+        assert!(keys.contains(key), "missing {key}: {keys:?}");
+    }
+}
+
+#[test]
+fn material_panel_state_time_step_drives_the_bound_parameter() {
+    let mut panel = panel();
+    panel
+        .event("material:layer:coat", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:state:add", &UiEvent::Activate)
+        .unwrap();
+    let start_revision = panel.workbench().revision();
+    assert_eq!(
+        scalar_parameter(&panel, "coat", LayerParameter::InterfaceRoughness),
+        0.0
+    );
+
+    // Ten steps of +100ms walk the cursor to the wet end of the demo ramp.
+    for _ in 0..10 {
+        panel
+            .event("material:state:time-up", &UiEvent::Activate)
+            .unwrap();
+    }
+    assert_eq!(panel.state_time_ms(), 1_000);
+    assert_eq!(
+        scalar_parameter(&panel, "coat", LayerParameter::InterfaceRoughness),
+        1.0
+    );
+    // The drive went through the workbench, so it is a real undoable edit.
+    assert!(panel.workbench().revision() > start_revision);
+    assert!(panel.workbench().is_dirty());
+    assert_eq!(
+        panel.status(),
+        "state t=1000ms: 1 binding(s), 1 parameter(s) driven"
+    );
+    let text = view_text(&panel.build().unwrap());
+    assert!(
+        text.contains("state: t=1000ms wetness=1.000 snow=0.000 (bindings: 1)"),
+        "{text}"
+    );
+    assert!(text.contains("roughness=1.000"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "revision={} dirty=true",
+            panel.workbench().revision()
+        )),
+        "{text}"
+    );
+
+    // Halfway back the ramp is interpolated, and the preview follows again.
+    for _ in 0..5 {
+        panel
+            .event("material:state:time-down", &UiEvent::Activate)
+            .unwrap();
+    }
+    assert_eq!(panel.state_time_ms(), 500);
+    assert_eq!(
+        scalar_parameter(&panel, "coat", LayerParameter::InterfaceRoughness),
+        0.5
+    );
+    let text = view_text(&panel.build().unwrap());
+    assert!(text.contains("roughness=0.500"), "{text}");
+
+    // The cursor accepts an absolute time and clamps at the timeline ceiling.
+    commit(
+        &mut panel,
+        "material:state:time",
+        ActionValue::text("125").unwrap(),
+    );
+    assert_eq!(panel.state_time_ms(), 125);
+    assert!(scalar_parameter(&panel, "coat", LayerParameter::InterfaceRoughness) > 0.062);
+    commit(
+        &mut panel,
+        "material:state:time",
+        ActionValue::text("not-a-time").unwrap(),
+    );
+    assert_eq!(panel.state_time_ms(), 125);
+    assert!(panel.status().starts_with("error:"), "{}", panel.status());
+    // An out-of-range time is clamped rather than rejecting the edit.
+    commit(
+        &mut panel,
+        "material:state:time",
+        ActionValue::text("999999999").unwrap(),
+    );
+    assert_eq!(panel.state_time_ms(), STATE_TIME_MAX_MS);
+}
+
+#[test]
+fn material_panel_state_binding_add_and_clear_round_trip() {
+    let mut panel = panel();
+    panel
+        .event("material:layer:base", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:state:add", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.state_bindings().len(), 1);
+    let binding = panel
+        .state_bindings()
+        .iter()
+        .next()
+        .copied()
+        .expect("binding");
+    assert_eq!(binding.kind(), MaterialStateKind::Wetness);
+    assert_eq!(binding.layer(), 1, "base is the second layer");
+    assert_eq!(binding.parameter(), LayerParameter::InterfaceRoughness);
+    assert_eq!(binding.range(), STATE_BINDING_ROUGHNESS_RANGE);
+    assert_eq!(
+        binding.precedence(),
+        StateBindingPrecedence::RuntimeOverrideWins
+    );
+    assert!(binding.is_shadowable());
+    assert_eq!(
+        panel.status(),
+        "bound wetness -> layer base interface_roughness [0.000, 1.000] \
+         (runtime override may win)"
+    );
+
+    panel
+        .event("material:state:clear", &UiEvent::Activate)
+        .unwrap();
+    assert!(panel.state_bindings().is_empty());
+    assert_eq!(
+        panel.status(),
+        "cleared 1 state binding(s); driven values stay in the stack"
+    );
+    let text = view_text(&panel.build().unwrap());
+    assert!(
+        text.contains("state: t=0ms wetness=0.000 snow=0.000 (bindings: 0)"),
+        "{text}"
+    );
+    assert!(!text.contains("state binding wetness"), "{text}");
+    // Clearing an empty set is reported, not treated as an error.
+    panel
+        .event("material:state:clear", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.status(), "no state bindings to clear");
+}
+
+#[test]
+fn material_panel_state_actions_reject_missing_graph_and_selection() {
+    // No timeline configured: both the add and the time step explain themselves
+    // instead of panicking, and the row says so.
+    let mut unconfigured = panel();
+    unconfigured
+        .event("material:layer:coat", &UiEvent::Activate)
+        .unwrap();
+    unconfigured.set_state_graph(None);
+    assert!(unconfigured.state_graph_mut().is_none());
+    unconfigured
+        .event("material:state:add", &UiEvent::Activate)
+        .unwrap();
+    assert!(unconfigured.state_bindings().is_empty());
+    assert_eq!(
+        unconfigured.status(),
+        "error: no state graph is configured for this panel"
+    );
+    unconfigured
+        .event("material:state:time-up", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(unconfigured.state_time_ms(), 0);
+    assert_eq!(
+        unconfigured.status(),
+        "error: no state graph is configured for this panel"
+    );
+    let text = view_text(&unconfigured.build().unwrap());
+    assert!(text.contains("state: unconfigured (bindings: 0)"), "{text}");
+
+    // Nothing selected: the add action refuses instead of guessing a layer.
+    let mut unselected = panel();
+    unselected
+        .event("material:state:add", &UiEvent::Activate)
+        .unwrap();
+    assert!(unselected.state_bindings().is_empty());
+    assert_eq!(
+        unselected.status(),
+        "error: select a layer before binding its roughness"
+    );
+}
+
+#[test]
+fn material_panel_state_actions_reject_a_removed_layer() {
+    // The bound layer disappears: driving reports the stale index, the binding
+    // is not silently dropped, and the row names the missing layer.
+    // Bind the *last* layer, then delete the layer before it: the binding is
+    // positional, so its index now points past the end of the stack.
+    let mut stale = panel();
+    stale
+        .event("material:layer:base", &UiEvent::Activate)
+        .unwrap();
+    stale
+        .event("material:state:add", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(stale.state_bindings().len(), 1);
+    stale
+        .event("material:layer:coat:remove", &UiEvent::Activate)
+        .unwrap();
+    stale
+        .event("material:state:time-up", &UiEvent::Activate)
+        .unwrap();
+    assert!(stale.status().starts_with("error:"), "{}", stale.status());
+    let text = view_text(&stale.build().unwrap());
+    assert!(text.contains("layer <missing #1>"), "{text}");
+    // Clearing still works, so a stale binding is recoverable from the panel.
+    stale
+        .event("material:state:clear", &UiEvent::Activate)
+        .unwrap();
+    assert!(stale.state_bindings().is_empty());
 }

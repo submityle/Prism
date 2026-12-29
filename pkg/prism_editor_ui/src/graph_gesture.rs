@@ -298,10 +298,10 @@ impl GraphPanelController {
                     ])))?;
                 }
                 GraphGesturePreview::Marquee { rect } => {
-                    self.apply(GraphPanelAction::SelectRect(rect, capture.mode))?
+                    self.apply(GraphPanelAction::SelectRect(rect, capture.mode))?;
                 }
                 GraphGesturePreview::Pan { viewport } => {
-                    self.apply(GraphPanelAction::Viewport(viewport))?
+                    self.apply(GraphPanelAction::Viewport(viewport))?;
                 }
             }
             Ok(())

@@ -34,6 +34,7 @@ mod collections;
 mod content;
 mod git;
 mod material_panel;
+mod outliner_authoring;
 mod panel_pointer;
 mod panel_storage;
 mod panels;
@@ -60,6 +61,8 @@ mod authoring_panel_tests;
 mod content_tests;
 #[cfg(test)]
 mod material_panel_tests;
+#[cfg(test)]
+mod outliner_authoring_tests;
 #[cfg(test)]
 mod panel_tests;
 #[cfg(all(test, feature = "runtime-preview"))]
@@ -199,6 +202,7 @@ pub struct EditorDesktopUi {
     focus: Option<Focus>,
     error: Option<String>,
     outliner_start: usize,
+    outliner_authoring: outliner_authoring::OutlinerAuthoring,
     content: Option<NativeContent>,
     git: git::NativeGit,
     collections: collections::NativeCollections,
@@ -228,6 +232,7 @@ impl EditorDesktopUi {
             focus: None,
             error: None,
             outliner_start: 0,
+            outliner_authoring: outliner_authoring::OutlinerAuthoring::default(),
             content: None,
             git: git::NativeGit::default(),
             collections: collections::NativeCollections::default(),
@@ -267,9 +272,12 @@ impl EditorDesktopUi {
     }
 
     /// After direct model/registration/save operations call `refresh`. Access
-    /// invalidates the `UI` and cancels drafts to prevent stale-object commits.
+    /// invalidates the `UI`, cancels drafts and clears explicit row provenance
+    /// to prevent stale-object commits or guessed alias operations.
     pub fn controller_mut(&mut self) -> &mut EditorController {
         self.focus = None;
+        self.outliner_authoring.clear();
+        self.outliner_authoring.stale = true;
         self.invalidated = true;
         &mut self.controller
     }
@@ -287,11 +295,21 @@ impl EditorDesktopUi {
     }
 
     /// Executes an action and updates the retained projection immediately.
+    /// Explicit row focus may report `changed` without a controller revision
+    /// change (group focus or destination picking changes only local `UI`).
     pub fn execute(&mut self, action: EditorAction) -> Result<ControllerOutcome, DesktopUiError> {
+        if let EditorAction::SelectOutliner { node, mode } = &action {
+            return self.select_authoring_row(*node, *mode);
+        }
+        let history_navigation = matches!(action, EditorAction::Undo | EditorAction::Redo);
         #[cfg(feature = "desktop")]
         self.fence_scene_authoring(&action)?;
         match self.controller.execute(action) {
             Ok(outcome) => {
+                if history_navigation {
+                    self.outliner_authoring.clear();
+                    self.invalidated = true;
+                }
                 if outcome.changed {
                     self.focus = None;
                 }
@@ -380,6 +398,7 @@ impl EditorDesktopUi {
     /// Reconciles after controller revision, catalog generation or local input changes.
     /// Returns false on an idle frame without rebuilding the retained tree.
     pub fn refresh(&mut self) -> Result<bool, DesktopUiError> {
+        self.reconcile_outliner_authoring();
         if self.collections.poll() {
             self.invalidated = true;
         }
@@ -544,6 +563,17 @@ impl EditorDesktopUi {
                         panel: false,
                     });
                 }
+                if outliner_authoring::RowOperation::from_target(key).is_some() {
+                    // Disabled controls still consume their click, preserving
+                    // drafts instead of falling through to background blur.
+                    hits.push(Hit {
+                        target: key.clone(),
+                        trigger: UiTrigger::Activate,
+                        rect: intersection(clip, *rect),
+                        content: false,
+                        panel: false,
+                    });
+                }
                 if !self.panels.active()
                     && let Some(&trigger) = content_bindings.get(key.as_str())
                 {
@@ -654,6 +684,7 @@ impl EditorDesktopUi {
         self.rendered_primary = self.controller.selection().primary().cloned();
         self.invalidated = false;
         self.panels.stale = false;
+        self.outliner_authoring.stale = false;
         Ok(true)
     }
 
@@ -682,7 +713,20 @@ impl EditorDesktopUi {
                 .rev()
                 .find(|hit| contains(hit.rect, x, y))
                 .is_some_and(|hit| hit.panel);
+        let stale_outliner = (self.outliner_authoring.stale
+            || self.rendered_revision != Some(self.controller.revision()))
+            && self
+                .hits
+                .iter()
+                .rev()
+                .find(|hit| contains(hit.rect, x, y))
+                .is_some_and(|hit| outliner_authoring::is_target(&hit.target));
         let refreshed = self.refresh()?;
+        if stale_outliner {
+            // Never reinterpret old coordinates against newly rebound rows or
+            // a newly enabled structural button. Require a fresh click.
+            return Ok(refreshed);
+        }
         if stale_content {
             return Ok(refreshed);
         }
@@ -705,6 +749,10 @@ impl EditorDesktopUi {
                 Ok(true)
             }
             Some(hit) => {
+                if let Some(operation) = outliner_authoring::RowOperation::from_target(&hit.target)
+                {
+                    return self.outliner_authoring_event(operation);
+                }
                 let event = if hit.trigger == UiTrigger::Select {
                     UiEvent::Select { mode }
                 } else {
@@ -726,6 +774,10 @@ impl EditorDesktopUi {
                     });
                 }
                 let action = self.bindings.dispatch(&hit.target, &event)?;
+                if matches!(action, EditorAction::SelectOutliner { .. }) {
+                    let outcome = self.execute(action)?;
+                    return Ok(refreshed || outcome.changed);
+                }
                 // Check before taking focus: rejected structural commands must
                 // preserve the user's draft and IME composition.
                 #[cfg(feature = "desktop")]
@@ -804,6 +856,9 @@ impl EditorDesktopUi {
             DesktopKey::Escape => {
                 if self.cancel_panel_pointer()? {
                     return Ok(true);
+                }
+                if self.outliner_authoring.moving.is_some() {
+                    return self.cancel_outliner_move();
                 }
                 if self.focus.take().is_none() {
                     return Ok(false);
@@ -1098,7 +1153,7 @@ impl EditorDesktopUi {
             filter: "",
             start: self.outliner_start,
             count,
-            selected: self.controller.selected_outliner(),
+            selected: self.outliner_authoring.active,
         })?
         .into_parts();
         let inspector = if self.controller.selection().primary().is_some() {
@@ -1135,7 +1190,8 @@ impl EditorDesktopUi {
                     .class("desktop-button")
                     .child(Element::text("Redo")),
             )
-            .child(Element::text(dirty).class("desktop-dirty"));
+            .child(Element::text(dirty).class("desktop-dirty"))
+            .child(self.outliner_authoring_tools());
         #[cfg(feature = "desktop")]
         for (id, target, label) in [
             (

@@ -7,6 +7,9 @@ pub struct PrismAssetBuild {
     /// emit versioned JSONL events instead of text (place before the command)
     #[argh(switch)]
     pub json: bool,
+    /// create a new durable JSONL invocation log (1 MiB/record, 64 MiB total)
+    #[argh(option)]
+    pub event_log: Option<PathBuf>,
     /// operation to perform
     #[argh(subcommand)]
     pub command: Command,
@@ -30,6 +33,7 @@ pub enum Command {
     Graph(Graph),
     Diff(Diff),
     Cache(Cache),
+    ReplayEvents(ReplayEvents),
 }
 
 impl Command {
@@ -49,8 +53,21 @@ impl Command {
             Self::Graph(_) => "graph",
             Self::Diff(_) => "diff",
             Self::Cache(_) => "cache",
+            Self::ReplayEvents(_) => "replay-events",
         }
     }
+}
+
+/// Replay complete recorded events without opening a store or executing a build.
+#[derive(FromArgs)]
+#[argh(subcommand, name = "replay-events")]
+pub struct ReplayEvents {
+    /// regular non-symlink invocation log, at most 64 MiB
+    #[argh(option)]
+    pub log: PathBuf,
+    /// resume strictly after this original sequence (omit to replay from zero)
+    #[argh(option)]
+    pub after_sequence: Option<u64>,
 }
 
 /// Derive and print deterministic artifact keys without publishing.

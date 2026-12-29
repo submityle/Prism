@@ -19,6 +19,24 @@ struct Instance {
     cancelled: AtomicBool,
 }
 
+/// Opaque identity of one submission attempt, independent of revision or key.
+/// Keeping this token alive prevents allocation reuse from aliasing an old ID.
+#[derive(Clone)]
+pub struct BakeRequestId(Arc<Instance>);
+impl PartialEq for BakeRequestId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for BakeRequestId {}
+impl fmt::Debug for BakeRequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BakeRequestId")
+            .field(&Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
 /// One immutable bake submission on an entity. Replacing this request creates
 /// a new attempt, even with the same revision and identical request bytes.
 /// Removing it or despawning cancels its subscription. Outputs survive request
@@ -63,6 +81,16 @@ impl BakeRequestComponent {
         &self.request
     }
 
+    /// Exact attempt identity, including replacements with identical inputs.
+    pub fn request_id(&self) -> BakeRequestId {
+        BakeRequestId(Arc::clone(&self.instance))
+    }
+
+    /// Whether this attempt has been cancelled, even before the next update.
+    pub fn is_cancelled(&self) -> bool {
+        self.instance.cancelled.load(Ordering::Acquire)
+    }
+
     /// Prevents ECS publication, including a result already delivered by the
     /// service but not yet drained. Worker cancellation follows next update.
     pub fn cancel(&self) {
@@ -84,8 +112,15 @@ pub struct BakeOutput {
     pub revision: BakeRevision,
     /// Owned bytes and descriptor delivered by BakeService.
     pub result: BakeResult,
+    request_id: BakeRequestId,
 }
 impl Component for BakeOutput {}
+impl BakeOutput {
+    /// Exact request attempt that produced these bytes.
+    pub fn request_id(&self) -> BakeRequestId {
+        self.request_id.clone()
+    }
+}
 
 /// Observable admission or execution failure for one request.
 #[derive(Clone, Debug)]
@@ -142,6 +177,12 @@ pub struct BakeStatus {
     instance: Arc<Instance>,
 }
 impl Component for BakeStatus {}
+impl BakeStatus {
+    /// Exact request attempt described by this status.
+    pub fn request_id(&self) -> BakeRequestId {
+        BakeRequestId(Arc::clone(&self.instance))
+    }
+}
 
 /// Explicit nonzero work bounds. These count attempts/results, not kernel time
 /// or bytes; kernels run on the injected service's pool, never in App.update.
@@ -475,7 +516,14 @@ fn update_bakes(world: &mut World) {
             .revision;
         let state = match result {
             Ok(result) => {
-                if world.insert(entry.entity, (BakeOutput { revision, result },)) {
+                if world.insert(
+                    entry.entity,
+                    (BakeOutput {
+                        revision,
+                        result,
+                        request_id: BakeRequestId(Arc::clone(&entry.instance)),
+                    },),
+                ) {
                     world.resource_mut::<BakeRuntime>().frame.applied += 1;
                 }
                 BakeState::Ready

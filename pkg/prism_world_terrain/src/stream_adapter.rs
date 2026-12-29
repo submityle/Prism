@@ -14,6 +14,7 @@ pub struct TerrainStreamConfig {
     content_version: u64,
     derived_hash_seed: u128,
     io_bytes: u64,
+    data_layers: DataLayerMask,
 }
 
 impl TerrainStreamConfig {
@@ -24,6 +25,7 @@ impl TerrainStreamConfig {
         content_version: u64,
         derived_hash_seed: u128,
         io_bytes: u64,
+        data_layers: DataLayerMask,
     ) -> Result<Self, TerrainStreamError> {
         if radius_mm <= 0 || radius_mm > i64::MAX / 2 {
             return Err(TerrainStreamError::RadiusOutOfRange);
@@ -37,6 +39,7 @@ impl TerrainStreamConfig {
             content_version,
             derived_hash_seed,
             io_bytes,
+            data_layers,
         })
     }
 
@@ -63,6 +66,11 @@ impl TerrainStreamConfig {
     /// Returns the estimated bytes required by one tile representation.
     pub const fn io_bytes(self) -> u64 {
         self.io_bytes
+    }
+
+    /// Returns the canonical Data Layers required by every emitted tile.
+    pub const fn data_layers(self) -> DataLayerMask {
+        self.data_layers
     }
 }
 
@@ -159,7 +167,7 @@ impl TerrainStreamAdapter {
             content_version: self.config.content_version,
             derived_hash: derived_hash(self.config.derived_hash_seed, tile),
             io_bytes: self.config.io_bytes,
-            data_layers: DataLayerMask::EMPTY,
+            data_layers: self.config.data_layers,
         })
     }
 
@@ -231,7 +239,8 @@ mod tests {
 
     fn adapter() -> TerrainStreamAdapter {
         TerrainStreamAdapter::new(
-            TerrainStreamConfig::new(6_371_000_000, 0xabc, 7, 0x1234, 4096).expect("valid config"),
+            TerrainStreamConfig::new(6_371_000_000, 0xabc, 7, 0x1234, 4096, DataLayerMask::EMPTY)
+                .expect("valid config"),
         )
     }
 
@@ -287,13 +296,52 @@ mod tests {
     }
 
     #[test]
+    fn configured_data_layers_propagate_to_manifest_and_stream_admission() {
+        let layers = DataLayerMask::from_layers(&[prism_world_stream::DataLayerId::new(4)])
+            .expect("valid layer mask");
+        let adapter = TerrainStreamAdapter::new(
+            TerrainStreamConfig::new(6_371_000_000, 1, 1, 1, 4096, layers).expect("valid config"),
+        );
+        let manifest = adapter
+            .manifest_for(TileKey::root(CubeFace::PositiveY))
+            .unwrap();
+        assert_eq!(adapter.config().data_layers(), layers);
+        assert_eq!(manifest.data_layers, layers);
+
+        let mut scheduler = StreamScheduler::new();
+        let blocked = scheduler.plan(
+            &[DemandSource::new(manifest.sector, 0, 0, 1).unwrap()],
+            &[manifest],
+            StreamBudget {
+                io_bytes: 4096,
+                max_actions: 1,
+            },
+        );
+        assert!(blocked.actions.is_empty());
+        let admitted = scheduler.plan(
+            &[DemandSource::new(manifest.sector, 0, 0, 1)
+                .unwrap()
+                .with_data_layers(layers)],
+            &[manifest],
+            StreamBudget {
+                io_bytes: 4096,
+                max_actions: 1,
+            },
+        );
+        assert!(matches!(
+            admitted.actions.as_slice(),
+            [StreamAction::Load(_)]
+        ));
+    }
+
+    #[test]
     fn invalid_configuration_and_level_boundary_are_rejected_or_handled() {
         assert_eq!(
-            TerrainStreamConfig::new(0, 1, 1, 1, 1),
+            TerrainStreamConfig::new(0, 1, 1, 1, 1, DataLayerMask::EMPTY),
             Err(TerrainStreamError::RadiusOutOfRange)
         );
         assert_eq!(
-            TerrainStreamConfig::new(1, 1, 1, 1, 0),
+            TerrainStreamConfig::new(1, 1, 1, 1, 0, DataLayerMask::EMPTY),
             Err(TerrainStreamError::ZeroIoBytes)
         );
         let manifest = adapter()

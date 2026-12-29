@@ -56,7 +56,7 @@ impl WorkspaceInput<'_> {
         Ok(EditableBuildPlan::from_workspace(
             &EditableWorkspace::open(path)?,
             &roots,
-            &EditableCookerRegistry::with_builtin(),
+            &editable_cookers()?,
             &options,
         )?)
     }
@@ -90,6 +90,12 @@ impl WorkspaceInput<'_> {
         }
         Ok(None)
     }
+}
+
+fn editable_cookers() -> Result<EditableCookerRegistry, CommandError> {
+    let mut registry = EditableCookerRegistry::with_builtin();
+    registry.register(crate::scene_cooker::EditableSceneCooker)?;
+    Ok(registry)
 }
 
 fn fingerprint(value: Option<&str>) -> Result<Vec<u8>, CommandError> {
@@ -187,7 +193,10 @@ pub fn plan(command: EditablePlan) -> Result<EditablePlanResult, CommandError> {
     })
 }
 
-pub fn build(command: EditableBuild) -> Result<EditableBuildResult, CommandError> {
+pub fn build(
+    command: EditableBuild,
+    observer: &mut dyn prism_asset_build_core::executor::observation::BuildObserver,
+) -> Result<EditableBuildResult, CommandError> {
     if command.max_concurrency == 0 || command.cpu_threads == 0 {
         return Err(CommandError::InvalidInput(
             "--max-concurrency and --cpu-threads must be positive".into(),
@@ -219,14 +228,27 @@ pub fn build(command: EditableBuild) -> Result<EditableBuildResult, CommandError
         memory_bytes: command.memory_bytes,
         ..BuildResources::default()
     };
-    let execution = plan.execute(
+    let observed = prism_asset_build_core::BuildExecutor {
+        protocol_version: 1,
+    }
+    .execute_observed(
+        plan.graph(),
+        plan.specs(),
         &store,
         &mut ddc,
         BuildRevision(revision),
-        command.max_concurrency,
-        budget,
-        command.verify_determinism,
-    )?;
+        prism_asset_build_core::executor::observation::BuildObservationOptions {
+            max_concurrency: command.max_concurrency,
+            resources: budget,
+            verify_determinism: command.verify_determinism,
+            inputs: Some(plan.inputs()),
+            ..Default::default()
+        },
+        observer,
+    );
+    let execution = observed
+        .result
+        .map_err(prism_asset_build_core::EditableBuildError::Execution)?;
     let manifest = &execution.published.manifest;
     Ok(EditableBuildResult {
         revision: manifest.revision.0,

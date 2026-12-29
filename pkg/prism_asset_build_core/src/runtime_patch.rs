@@ -850,6 +850,7 @@ fn build_target_runtime_manifest(
                     container_guid,
                 },
                 ManifestMetadata {
+                    kind: descriptor.kind,
                     hard_dependencies,
                     optional_dependencies,
                     initial_residency: 0,

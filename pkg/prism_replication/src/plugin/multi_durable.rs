@@ -8,9 +8,10 @@
 use alloc::vec::Vec;
 
 const MAGIC: [u8; 4] = *b"MPAO";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+const LEGACY_VERSION: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + 8 + 8;
-const PEER_HEADER_LEN: usize = 8 + 8 + 8 + 8;
+const PEER_HEADER_LEN: usize = 8 + 8 + 8 + 8 + 8;
 
 /// Resource limits applied before allocating or accepting checkpoint data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,10 @@ pub struct MultiPeerCheckpoint {
 pub struct MultiPeerPeerCheckpoint {
     /// Stable peer identity.
     pub peer_id: u64,
+    /// Nonzero durable peer incarnation. Reusing a peer ID after retirement
+    /// requires a strictly newer generation so delayed deliveries and ACKs
+    /// from an earlier incarnation cannot be mistaken for current state.
+    pub generation: u64,
     /// Highest delivery sequence durably acknowledged by the peer.
     pub acknowledged_sequence: u64,
     /// Sequence to assign to the next newly enqueued payload.
@@ -115,6 +120,7 @@ impl MultiPeerCheckpoint {
         bytes.extend_from_slice(&self.aoi_snapshot);
         for peer in &self.peers {
             bytes.extend_from_slice(&peer.peer_id.to_le_bytes());
+            bytes.extend_from_slice(&peer.generation.to_le_bytes());
             bytes.extend_from_slice(&peer.acknowledged_sequence.to_le_bytes());
             bytes.extend_from_slice(&peer.next_sequence.to_le_bytes());
             bytes.extend_from_slice(
@@ -145,7 +151,11 @@ impl MultiPeerCheckpoint {
             return Err(MultiPeerCheckpointCodecError::LimitExceeded);
         }
         let mut cursor = Cursor::new(bytes);
-        if cursor.take(4)? != MAGIC || cursor.byte()? != VERSION {
+        if cursor.take(4)? != MAGIC {
+            return Err(MultiPeerCheckpointCodecError::Invalid);
+        }
+        let version = cursor.byte()?;
+        if version != VERSION && version != LEGACY_VERSION {
             return Err(MultiPeerCheckpointCodecError::Invalid);
         }
         let aoi_len = cursor.usize_u64()?;
@@ -162,6 +172,13 @@ impl MultiPeerCheckpoint {
         for _ in 0..peer_count {
             let peer = MultiPeerPeerCheckpoint {
                 peer_id: cursor.u64()?,
+                // MPAO v1 had no incarnation field. Preserve its original
+                // single-incarnation semantics as generation one.
+                generation: if version == LEGACY_VERSION {
+                    1
+                } else {
+                    cursor.u64()?
+                },
                 acknowledged_sequence: cursor.u64()?,
                 next_sequence: cursor.u64()?,
                 outbox: Vec::new(),
@@ -212,6 +229,9 @@ fn validate_peer(
 ) -> Result<(), MultiPeerCheckpointCodecError> {
     if peer.outbox.len() > limits.max_events_per_peer {
         return Err(MultiPeerCheckpointCodecError::LimitExceeded);
+    }
+    if peer.generation == 0 {
+        return Err(MultiPeerCheckpointCodecError::Invalid);
     }
     for payload in &peer.outbox {
         if payload.len() > limits.max_payload_bytes {
@@ -296,7 +316,7 @@ mod tests {
 
     use super::{
         MultiPeerCheckpoint, MultiPeerCheckpointCodecError as Error, MultiPeerCheckpointLimits,
-        MultiPeerPeerCheckpoint,
+        MultiPeerPeerCheckpoint, PEER_HEADER_LEN,
     };
 
     const LIMITS: MultiPeerCheckpointLimits = MultiPeerCheckpointLimits {
@@ -313,12 +333,14 @@ mod tests {
             peers: vec![
                 MultiPeerPeerCheckpoint {
                     peer_id: 2,
+                    generation: 3,
                     acknowledged_sequence: 7,
                     next_sequence: 11,
                     outbox: vec![vec![1, 2], vec![], vec![3, 4, 5]],
                 },
                 MultiPeerPeerCheckpoint {
                     peer_id: 9,
+                    generation: 1,
                     acknowledged_sequence: 0,
                     next_sequence: 1,
                     outbox: vec![],
@@ -331,7 +353,7 @@ mod tests {
         let mut pos = 21 + 3;
         let mut result = Vec::new();
         for _ in 0..2 {
-            pos += 32;
+            pos += PEER_HEADER_LEN;
             let count = u64::from_le_bytes(bytes[pos - 8..pos].try_into().unwrap()) as usize;
             for _ in 0..count {
                 let len_pos = pos;
@@ -348,7 +370,7 @@ mod tests {
     fn canonical_roundtrip_is_stable() {
         let checkpoint = sample();
         let encoded = checkpoint.encode(LIMITS).unwrap();
-        assert_eq!(&encoded[..5], b"MPAO\x01");
+        assert_eq!(&encoded[..5], b"MPAO\x02");
         assert_eq!(
             MultiPeerCheckpoint::decode(&encoded, LIMITS).unwrap(),
             checkpoint
@@ -384,7 +406,7 @@ mod tests {
             Err(Error::Invalid)
         );
         let mut bad_version = encoded;
-        bad_version[4] = 2;
+        bad_version[4] = 3;
         assert_eq!(
             MultiPeerCheckpoint::decode(&bad_version, LIMITS),
             Err(Error::Invalid)
@@ -409,6 +431,7 @@ mod tests {
             aoi_snapshot: Vec::new(),
             peers: vec![MultiPeerPeerCheckpoint {
                 peer_id: 1,
+                generation: 1,
                 acknowledged_sequence: u64::MAX,
                 next_sequence: 0,
                 outbox: Vec::new(),
@@ -491,7 +514,7 @@ mod tests {
     #[test]
     fn rejects_malformed_wire_peer_order_sequence_and_payload_lengths() {
         let encoded = sample().encode(LIMITS).unwrap();
-        // First peer's ID starts after the fixed header and opaque AOI bytes.
+        // First peer's ID and generation start after the fixed header and AOI.
         let mut unsorted = encoded.clone();
         unsorted[24..32].copy_from_slice(&9u64.to_le_bytes());
         assert_eq!(
@@ -500,7 +523,7 @@ mod tests {
         );
 
         let mut bad_next = encoded.clone();
-        bad_next[40..48].copy_from_slice(&12u64.to_le_bytes());
+        bad_next[48..56].copy_from_slice(&12u64.to_le_bytes());
         assert_eq!(
             MultiPeerCheckpoint::decode(&bad_next, LIMITS),
             Err(Error::Invalid)
@@ -515,10 +538,61 @@ mod tests {
         );
 
         let mut excessive_events = encoded;
-        excessive_events[48..56].copy_from_slice(&5u64.to_le_bytes());
+        excessive_events[56..64].copy_from_slice(&5u64.to_le_bytes());
         assert_eq!(
             MultiPeerCheckpoint::decode(&excessive_events, LIMITS),
             Err(Error::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_generation_on_encode_and_decode() {
+        let mut checkpoint = sample();
+        checkpoint.peers[0].generation = 0;
+        assert_eq!(checkpoint.encode(LIMITS), Err(Error::Invalid));
+
+        let mut encoded = sample().encode(LIMITS).unwrap();
+        encoded[32..40].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            MultiPeerCheckpoint::decode(&encoded, LIMITS),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn v1_checkpoint_maps_missing_generation_to_one_and_reencodes_as_v2() {
+        let current = sample().encode(LIMITS).unwrap();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&current[..24]);
+        legacy[4] = 1;
+
+        let mut cursor = 24;
+        for _ in 0..2 {
+            let peer_start = cursor;
+            let event_count = u64::from_le_bytes(
+                current[peer_start + 32..peer_start + 40]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            legacy.extend_from_slice(&current[peer_start..peer_start + 8]);
+            legacy.extend_from_slice(&current[peer_start + 16..peer_start + 40]);
+            cursor += PEER_HEADER_LEN;
+            for _ in 0..event_count {
+                let payload_len =
+                    u64::from_le_bytes(current[cursor..cursor + 8].try_into().unwrap()) as usize;
+                let end = cursor + 8 + payload_len;
+                legacy.extend_from_slice(&current[cursor..end]);
+                cursor = end;
+            }
+        }
+
+        let decoded = MultiPeerCheckpoint::decode(&legacy, LIMITS).unwrap();
+        assert!(decoded.peers.iter().all(|peer| peer.generation == 1));
+        let canonical = decoded.encode(LIMITS).unwrap();
+        assert_eq!(&canonical[..5], b"MPAO\x02");
+        assert_eq!(
+            MultiPeerCheckpoint::decode(&canonical, LIMITS).unwrap(),
+            decoded
         );
     }
 }

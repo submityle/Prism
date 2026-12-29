@@ -62,6 +62,55 @@ fn journal_restarts_with_all_durable_transactions() {
 }
 
 #[test]
+fn journal_discards_the_entire_uncommitted_batch_at_every_cut_boundary() {
+    let source_path = temporary_path("batch-cut-source");
+    let _source_cleanup = RemoveOnDrop(source_path.clone());
+    let first = transaction(91, 1, 0, 10);
+    let second = transaction(92, 2, 1, 20);
+    let complete;
+    {
+        let mut journal = FileJournal::open(&source_path).unwrap();
+        journal
+            .append_batch(&[first.clone(), second.clone()])
+            .unwrap();
+        complete = read_journal_bytes(&mut journal);
+    }
+    for cut in 8..complete.len() {
+        let path = temporary_path("batch-cut");
+        let _cleanup = RemoveOnDrop(path.clone());
+        fs::write(&path, &complete[..cut]).unwrap();
+        let recovered = FileJournal::open(&path).unwrap();
+        assert!(
+            recovered.log().is_empty(),
+            "partial batch visible at byte {cut}"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            8,
+            "unclean tail at byte {cut}"
+        );
+    }
+    drop(complete);
+}
+
+#[test]
+fn journal_v1_is_rejected_instead_of_being_mixed_with_v2_records() {
+    let path = temporary_path("version-one");
+    let _cleanup = RemoveOnDrop(path.clone());
+    {
+        let _journal = FileJournal::open(&path).unwrap();
+    }
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[4..8].copy_from_slice(&1_u32.to_le_bytes());
+    fs::write(&path, bytes.clone()).unwrap();
+    assert!(matches!(
+        FileJournal::open(&path),
+        Err(JournalError::UnsupportedVersion(1))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn default_event_log_backend_replays_with_a_bounded_cursor() {
     let path = temporary_path("event-backend");
     let _cleanup = RemoveOnDrop(path.clone());
@@ -271,11 +320,11 @@ fn journal_discards_checksum_corruption_and_allows_append_after_recovery() {
         reopened.recovery().map(JournalRecovery::reason),
         Some(RecoveryReason::ChecksumMismatch)
     );
-    assert_eq!(reopened.log().as_slice(), &[first]);
+    assert!(reopened.log().is_empty());
     reopened
-        .append(transaction(8, 3, 1, 30))
+        .append(transaction(8, 3, 0, 30))
         .expect("append after recovery");
-    assert_eq!(reopened.log().len(), 2);
+    assert_eq!(reopened.log().len(), 1);
 }
 
 #[test]

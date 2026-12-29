@@ -6,6 +6,10 @@ pub const ERROR_QUANTUM: f32 = 256.0;
 /// Error thresholds for LOD 0, 1, and 2. LOD 3 is the coarsest result.
 pub const LOD_THRESHOLDS: [f32; 3] = [64.0, 16.0, 4.0];
 
+/// Marks a proxy as intentionally excluded from visibility and draw compaction.
+/// Other flag bits remain application-defined and are preserved unchanged.
+pub const PROXY_FLAG_DISABLED: u32 = 1 << 0;
+
 /// A normalised plane in the form `dot(normal, position) + distance >= 0`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrustumPlane {
@@ -166,6 +170,9 @@ impl VisibilityInput {
     /// Evaluates one proxy using the exact scalar sequence mirrored in WGSL.
     #[must_use]
     pub fn evaluate(self, proxy: &ProxyInstance) -> VisibilityOutput {
+        if proxy.flags & PROXY_FLAG_DISABLED != 0 {
+            return VisibilityOutput::culled(proxy.proxy_id);
+        }
         let mut visible = true;
         for plane in self.frustum {
             if plane.signed_distance(proxy.position) < -proxy.radius {

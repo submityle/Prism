@@ -6,11 +6,11 @@ use prism_editor_profiler::{
     ProfilerError,
 };
 use prism_render_architecture::{
-    frame_graph::{AccessKind, QueueClass, ResourceLifetime},
     memory::{FrameBudgetLedger, FrameWorkBudget},
     render_fabric::*,
 };
 use prism_render_graph::capacity::GraphLimits;
+use prism_render_graph::frame_graph::{AccessKind, QueueClass, ResourceLifetime};
 
 const ROOT: FeatureId = FeatureId(700);
 const BUFFER: ResourceKey = ResourceKey::of(ROOT, 0);
@@ -132,8 +132,8 @@ fn capture() -> GraphCaptureReport {
 
 #[test]
 fn imported_first_backend_indices_are_mapped_back_for_buffers_and_textures() {
-    use prism_render_architecture::frame_graph::ResourceId;
     use prism_render_driver::{BufferState, TextureState, TextureViewId};
+    use prism_render_graph::frame_graph::ResourceId;
     use prism_render_graph::{ImportedBuffer, ImportedTexture, LogicalResource};
     for texture in [false, true] {
         let layout = if texture {

@@ -1,7 +1,10 @@
 //! End-to-end ECS request, physical GPU dispatch, readback, and publication.
 #![cfg(feature = "sdf_ecs_gpu")]
 
-use prism_ecs::prelude::World;
+use prism_ecs::{
+    observer::LifecycleEvent,
+    prelude::{Entity, World},
+};
 use prism_world_gpu::{GpuAcquireError, GpuContext};
 use prism_world_residency::{BrickCoord, SdfClipmapConfig, SparseSdfBrickGrid};
 use prism_world_runtime::{
@@ -9,6 +12,7 @@ use prism_world_runtime::{
     WorldSdfEcsGpuPolicy, WorldSdfEcsRequest, WorldSdfEcsSample, WorldSdfEcsSampleValue,
     WorldSdfFocusConfig,
 };
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 fn context() -> Option<GpuContext> {
     let context = match GpuContext::try_headless_with_limits(wgpu::Limits {
@@ -17,6 +21,10 @@ fn context() -> Option<GpuContext> {
     }) {
         Ok(Some(context)) => context,
         Ok(None) | Err(GpuAcquireError::Adapter(_)) | Err(GpuAcquireError::NonHardware(_)) => {
+            assert!(
+                std::env::var_os("PRISM_REQUIRE_GPU").is_none(),
+                "PRISM_REQUIRE_GPU requires physical SDF ECS GPU coverage"
+            );
             eprintln!("physical SDF ECS GPU unavailable; skipping hardware coverage");
             return None;
         }
@@ -71,6 +79,10 @@ fn request(voxel: [i32; 3], mip: u8, request_id: u64) -> WorldSdfEcsRequest {
     }
 }
 
+fn read(world: &World, entity: Entity) -> Option<(u64, WorldSdfEcsSampleValue)> {
+    world.get::<WorldSdfEcsSample>(entity)?.read().unwrap()
+}
+
 #[test]
 fn physical_gpu_evidence_is_required_and_skip_policy_is_explicit() {
     let required = wgpu::Limits {
@@ -90,6 +102,10 @@ fn physical_gpu_evidence_is_required_and_skip_policy_is_explicit() {
                 config(),
             );
             assert!(matches!(strict, Err(WorldSdfEcsGpuError::NoPhysicalGpu)));
+            assert!(
+                std::env::var_os("PRISM_REQUIRE_GPU").is_none(),
+                "PRISM_REQUIRE_GPU forbids skipping physical hardware"
+            );
         }
         Err(error) => panic!("unexpected policy result: {error}"),
     }
@@ -111,32 +127,36 @@ fn ecs_requests_dispatch_readback_publish_unknown_and_multimip_values() {
     let report = bridge.sample_world(&mut world).unwrap();
     assert_eq!(report.sampled_entities, 4);
     assert_eq!(
-        world.get::<WorldSdfEcsSample>(min_entity),
-        Some(&WorldSdfEcsSample {
-            request_id: 101,
-            value: WorldSdfEcsSampleValue::Value(i16::MIN),
-        })
+        world
+            .get::<WorldSdfEcsSample>(min_entity)
+            .unwrap()
+            .read()
+            .unwrap(),
+        Some((101, WorldSdfEcsSampleValue::Value(i16::MIN)))
     );
     assert_eq!(
-        world.get::<WorldSdfEcsSample>(max_entity),
-        Some(&WorldSdfEcsSample {
-            request_id: 102,
-            value: WorldSdfEcsSampleValue::Value(10),
-        })
+        world
+            .get::<WorldSdfEcsSample>(max_entity)
+            .unwrap()
+            .read()
+            .unwrap(),
+        Some((102, WorldSdfEcsSampleValue::Value(10)))
     );
     assert_eq!(
-        world.get::<WorldSdfEcsSample>(unknown_entity),
-        Some(&WorldSdfEcsSample {
-            request_id: 103,
-            value: WorldSdfEcsSampleValue::Unknown,
-        })
+        world
+            .get::<WorldSdfEcsSample>(unknown_entity)
+            .unwrap()
+            .read()
+            .unwrap(),
+        Some((103, WorldSdfEcsSampleValue::Unknown))
     );
     assert_eq!(
-        world.get::<WorldSdfEcsSample>(missing_entity),
-        Some(&WorldSdfEcsSample {
-            request_id: 104,
-            value: WorldSdfEcsSampleValue::Unknown,
-        })
+        world
+            .get::<WorldSdfEcsSample>(missing_entity)
+            .unwrap()
+            .read()
+            .unwrap(),
+        Some((104, WorldSdfEcsSampleValue::Unknown))
     );
 }
 
@@ -151,8 +171,8 @@ fn dirty_fence_requires_flush_and_entity_recycle_does_not_reuse_old_result() {
     let old = world.spawn(request([0, 0, 0], 0, 1));
     bridge.sample_world(&mut world).unwrap();
     assert_eq!(
-        world.get::<WorldSdfEcsSample>(old).unwrap().value,
-        WorldSdfEcsSampleValue::Value(0)
+        world.get::<WorldSdfEcsSample>(old).unwrap().read().unwrap(),
+        Some((1, WorldSdfEcsSampleValue::Value(0)))
     );
     assert!(world.despawn(old));
 
@@ -170,8 +190,12 @@ fn dirty_fence_requires_flush_and_entity_recycle_does_not_reuse_old_result() {
     let recycled = world.spawn(request([0, 0, 0], 0, 3));
     bridge.sample_world(&mut world).unwrap();
     assert_eq!(
-        world.get::<WorldSdfEcsSample>(recycled).unwrap().value,
-        WorldSdfEcsSampleValue::Value(i16::MAX)
+        world
+            .get::<WorldSdfEcsSample>(recycled)
+            .unwrap()
+            .read()
+            .unwrap(),
+        Some((3, WorldSdfEcsSampleValue::Value(i16::MAX)))
     );
     assert_ne!(
         old, recycled,
@@ -192,4 +216,140 @@ fn empty_batches_and_invalid_mips_fail_without_gpu_work() {
         bridge.sample_world(&mut invalid),
         Err(WorldSdfEcsGpuError::InvalidRequestMip { index: 0, mip: 2 })
     ));
+}
+
+#[test]
+fn real_gpu_callback_panic_preserves_batch_then_retry_publishes_all() {
+    let Some(context) = context() else { return };
+    let mut bridge = WorldSdfEcsGpuBridge::new(context, config()).unwrap();
+    let grid = grid();
+    bridge.update_focus(&grid, [0; 3]).unwrap();
+    let mut world = World::new();
+    let first = world.spawn(request([0; 3], 0, 1));
+    bridge.sample_world(&mut world).unwrap();
+    world.insert(first, request([1, 0, 0], 0, 11));
+    let second = world.spawn(request([0; 3], 1, 2));
+    let third = world.spawn(request([4, 0, 0], 0, 3));
+    let observer = world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Insert, move |ctx| {
+        assert_eq!(
+            read(ctx.world, first),
+            Some((1, WorldSdfEcsSampleValue::Value(0)))
+        );
+        assert_eq!(read(ctx.world, second), None);
+        assert_eq!(read(ctx.world, third), None);
+        if ctx.entity == third {
+            panic!("real GPU regression: final target observer panics");
+        }
+    });
+    assert!(catch_unwind(AssertUnwindSafe(|| bridge.sample_world(&mut world))).is_err());
+    assert_eq!(
+        read(&world, first),
+        Some((1, WorldSdfEcsSampleValue::Value(0)))
+    );
+    assert_eq!(read(&world, second), None);
+    assert_eq!(read(&world, third), None);
+    world.remove_observer(observer);
+    assert_eq!(bridge.sample_world(&mut world).unwrap().sampled_entities, 3);
+    assert_eq!(
+        read(&world, first),
+        Some((11, WorldSdfEcsSampleValue::Value(10)))
+    );
+    assert_eq!(
+        read(&world, second),
+        Some((2, WorldSdfEcsSampleValue::Value(i16::MIN)))
+    );
+    assert_eq!(
+        read(&world, third),
+        Some((3, WorldSdfEcsSampleValue::Unknown))
+    );
+}
+
+#[test]
+fn real_gpu_final_callback_request_mutation_rejects_then_retries_complete_batch() {
+    let Some(context) = context() else { return };
+    let mut bridge = WorldSdfEcsGpuBridge::new(context, config()).unwrap();
+    let grid = grid();
+    bridge.update_focus(&grid, [0; 3]).unwrap();
+    let mut world = World::new();
+    let first = world.spawn(request([0; 3], 0, 1));
+    bridge.sample_world(&mut world).unwrap();
+    let second = world.spawn(request([1, 0, 0], 0, 2));
+    let observer = world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Add, move |ctx| {
+        // Same request_id is insufficient to detect this stale GPU result.
+        ctx.world
+            .get_mut::<WorldSdfEcsRequest>(first)
+            .unwrap()
+            .voxel = [-1, 0, 0];
+    });
+    assert_eq!(
+        bridge.sample_world(&mut world),
+        Err(WorldSdfEcsGpuError::RequestChanged(first))
+    );
+    assert_eq!(
+        read(&world, first),
+        Some((1, WorldSdfEcsSampleValue::Value(0)))
+    );
+    assert_eq!(read(&world, second), None);
+    world.remove_observer(observer);
+    assert_eq!(bridge.sample_world(&mut world).unwrap().sampled_entities, 2);
+    assert_eq!(
+        read(&world, first),
+        Some((1, WorldSdfEcsSampleValue::Value(-10)))
+    );
+    assert_eq!(
+        read(&world, second),
+        Some((2, WorldSdfEcsSampleValue::Value(10)))
+    );
+}
+
+#[test]
+fn real_gpu_dirty_capacity_and_mip_failures_preserve_committed_values() {
+    let Some(context) = context() else { return };
+    let mut bridge = WorldSdfEcsGpuBridge::new(context, config()).unwrap();
+    let mut grid = grid();
+    bridge.update_focus(&grid, [0; 3]).unwrap();
+    let mut world = World::new();
+    let first = world.spawn(request([0; 3], 0, 1));
+    bridge.sample_world(&mut world).unwrap();
+    grid.insert_brick(brick(0, 0, 0), vec![i16::MAX]).unwrap();
+    bridge.mark_dirty(&[brick(0, 0, 0)]).unwrap();
+    assert!(matches!(
+        bridge.sample_world(&mut world),
+        Err(WorldSdfEcsGpuError::Submit(_))
+    ));
+    assert_eq!(
+        read(&world, first),
+        Some((1, WorldSdfEcsSampleValue::Value(0)))
+    );
+    bridge.flush_dirty(&grid, 1, 4096).unwrap();
+    let invalid = world.spawn(request([0; 3], 2, 2));
+    assert!(matches!(
+        bridge.sample_world(&mut world),
+        Err(WorldSdfEcsGpuError::InvalidRequestMip { .. })
+    ));
+    assert_eq!(
+        read(&world, first),
+        Some((1, WorldSdfEcsSampleValue::Value(0)))
+    );
+    world.despawn(invalid);
+    let extra: Vec<_> = (2..=17)
+        .map(|id| world.spawn(request([0; 3], 0, id)))
+        .collect();
+    assert!(matches!(
+        bridge.sample_world(&mut world),
+        Err(WorldSdfEcsGpuError::RequestCapacityExceeded { .. })
+    ));
+    assert_eq!(
+        read(&world, first),
+        Some((1, WorldSdfEcsSampleValue::Value(0)))
+    );
+    for entity in extra {
+        assert!(!world.has::<WorldSdfEcsSample>(entity));
+        world.despawn(entity);
+    }
+    bridge.sample_world(&mut world).unwrap();
+    assert_eq!(
+        read(&world, first),
+        Some((1, WorldSdfEcsSampleValue::Value(i16::MAX)))
+    );
 }

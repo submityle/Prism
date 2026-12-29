@@ -4,14 +4,17 @@ use crate::output::CommandResult;
 use crate::pipeline;
 
 /// Runs one parsed command.
-pub fn run(command: Command) -> Result<CommandResult, CommandError> {
+pub fn run(
+    command: Command,
+    observer: &mut dyn prism_asset_build_core::executor::observation::BuildObserver,
+) -> Result<CommandResult, CommandError> {
     match command {
         Command::Plan(command) => pipeline::plan(command).map(CommandResult::Plan),
         Command::EditablePlan(command) => {
             crate::editable::plan(command).map(CommandResult::EditablePlan)
         }
         Command::EditableBuild(command) => {
-            crate::editable::build(command).map(CommandResult::EditableBuild)
+            crate::editable::build(command, observer).map(CommandResult::EditableBuild)
         }
         Command::EditableDiff(command) => {
             crate::editable_diff::run(command).map(CommandResult::EditableDiff)
@@ -22,6 +25,7 @@ pub fn run(command: Command) -> Result<CommandResult, CommandError> {
             command.asset_id,
             command.store,
             command.verify_determinism,
+            observer,
         )
         .map(CommandResult::Publish),
         Command::Build(command) => pipeline::publish(
@@ -30,6 +34,7 @@ pub fn run(command: Command) -> Result<CommandResult, CommandError> {
             command.asset_id,
             command.store,
             command.verify_determinism,
+            observer,
         )
         .map(CommandResult::Publish),
         Command::Package(command) => pipeline::package(command).map(CommandResult::Package),
@@ -62,5 +67,8 @@ pub fn run(command: Command) -> Result<CommandResult, CommandError> {
                 .map(CommandResult::CachePrune)
             }
         },
+        Command::ReplayEvents(_) => Err(CommandError::InvalidInput(
+            "replay-events is handled before command execution".into(),
+        )),
     }
 }

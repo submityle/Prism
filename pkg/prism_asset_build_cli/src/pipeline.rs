@@ -68,6 +68,7 @@ pub fn publish(
     asset_id: u128,
     store_root: PathBuf,
     verify_determinism: bool,
+    observer: &mut dyn prism_asset_build_core::executor::observation::BuildObserver,
 ) -> Result<PublishResult, CommandError> {
     let source = snapshot(&source_path, &logical_path)?;
     let source_asset = asset_id.checked_sub(1).ok_or_else(|| {
@@ -145,17 +146,22 @@ pub fn publish(
         disk_write_bytes: CanonicalPngProcessor::MAX_ENCODED_BYTES,
         ..BuildResources::default()
     };
-    let execution = executor.execute_explained_with_resources(
+    let observed = executor.execute_observed(
         &graph,
         &specs,
-        &inputs,
         &store,
         &mut ddc,
         BuildRevision(revision),
-        limit,
-        budget,
-        verify_determinism,
-    )?;
+        prism_asset_build_core::executor::observation::BuildObservationOptions {
+            max_concurrency: limit,
+            resources: budget,
+            verify_determinism,
+            inputs: Some(&inputs),
+            ..Default::default()
+        },
+        observer,
+    );
+    let execution = observed.result?;
     let image_descriptor = execution
         .published
         .manifest
@@ -839,6 +845,7 @@ mod tests {
             7,
             root.join("store"),
             false,
+            &mut crate::output::Output::new(std::io::sink(), false),
         )
         .unwrap();
         publish(
@@ -847,6 +854,7 @@ mod tests {
             7,
             root.join("store"),
             false,
+            &mut crate::output::Output::new(std::io::sink(), false),
         )
         .unwrap();
 
@@ -874,6 +882,7 @@ mod tests {
             7,
             root.join("store"),
             false,
+            &mut crate::output::Output::new(std::io::sink(), false),
         )
         .is_err());
         let store = RevisionStore::open(root.join("store")).unwrap();

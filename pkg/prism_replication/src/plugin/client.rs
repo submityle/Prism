@@ -1,6 +1,7 @@
 //! The client half of the app seam: predict locally, reconcile authority.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use std::sync::Mutex;
@@ -136,8 +137,11 @@ pub struct Replication<S: ReplicationStrategy> {
     inbound_delivery_events: VecDeque<DeliveredEvent>,
     delivery_generation: Option<u64>,
     highest_delivery_received: u64,
-    highest_delivery_dequeued: u64,
+    highest_delivery_applied: u64,
+    dequeued_delivery_sequences: BTreeSet<u64>,
+    applied_delivery_sequences: BTreeSet<u64>,
     acknowledged_delivery_sequence: u64,
+    pending_delivery_ack: Option<(u64, u64)>,
     inbound_rpcs: VecDeque<Vec<u8>>,
     inbound_inputs: VecDeque<Vec<u8>>,
     inbound_bulk: VecDeque<Vec<u8>>,
@@ -222,8 +226,11 @@ impl<S: ReplicationStrategy> Replication<S> {
             inbound_delivery_events: VecDeque::new(),
             delivery_generation: None,
             highest_delivery_received: 0,
-            highest_delivery_dequeued: 0,
+            highest_delivery_applied: 0,
+            dequeued_delivery_sequences: BTreeSet::new(),
+            applied_delivery_sequences: BTreeSet::new(),
             acknowledged_delivery_sequence: 0,
+            pending_delivery_ack: None,
             inbound_rpcs: VecDeque::new(),
             inbound_inputs: VecDeque::new(),
             inbound_bulk: VecDeque::new(),
@@ -280,10 +287,15 @@ impl<S: ReplicationStrategy> Replication<S> {
         if !matches!(self.connection, ConnectionState::Established(_)) {
             return 0;
         }
+        let _ = self.flush_delivery_ack();
 
         let mut applied = 0;
         let event_queue_limit = self.config.mux.reliable_queue.max(1);
-        while self.inbound_events.len() + self.inbound_delivery_events.len() < event_queue_limit
+        while self.inbound_events.len()
+            + self.inbound_delivery_events.len()
+            + self.dequeued_delivery_sequences.len()
+            + self.applied_delivery_sequences.len()
+            < event_queue_limit
             && (!defer_authority
                 || self.deferred_authority.len() < event_queue_limit
                 || self.deferred_resync_required)
@@ -825,8 +837,33 @@ impl<S: ReplicationStrategy> Replication<S> {
         }
         self.delivery_generation = Some(generation);
         self.highest_delivery_received = applied_sequence;
-        self.highest_delivery_dequeued = applied_sequence;
+        self.highest_delivery_applied = applied_sequence;
+        self.dequeued_delivery_sequences.clear();
+        self.applied_delivery_sequences.clear();
         self.acknowledged_delivery_sequence = applied_sequence;
+        self.pending_delivery_ack =
+            (applied_sequence > 0).then_some((generation, applied_sequence));
+        true
+    }
+
+    /// Mark a dequeued event as durably applied by the application. The cursor
+    /// advances only across a contiguous prefix, so completing a later event
+    /// cannot acknowledge an earlier event that is still pending. Persist the
+    /// application effects and cursor atomically before calling this method.
+    pub fn mark_delivery_applied(&mut self, generation: u64, sequence: u64) -> bool {
+        if self.delivery_generation != Some(generation)
+            || sequence <= self.highest_delivery_applied
+            || !self.dequeued_delivery_sequences.remove(&sequence)
+        {
+            return false;
+        }
+        self.applied_delivery_sequences.insert(sequence);
+        while let Some(next) = self.highest_delivery_applied.checked_add(1) {
+            if !self.applied_delivery_sequences.remove(&next) {
+                break;
+            }
+            self.highest_delivery_applied = next;
+        }
         true
     }
 
@@ -841,15 +878,30 @@ impl<S: ReplicationStrategy> Replication<S> {
         if self.delivery_generation != Some(generation)
             || applied_sequence == 0
             || applied_sequence < self.acknowledged_delivery_sequence
-            || applied_sequence > self.highest_delivery_dequeued
+            || applied_sequence > self.highest_delivery_applied
         {
             return Err(DeliveryAckError::InvalidCursor);
         }
-        let bytes = encode_delivery_ack(generation, applied_sequence);
-        let result = self.mux.send(NetChannel::RpcReliable, &bytes);
-        self.record_send(result).map_err(DeliveryAckError::Send)?;
+        self.pending_delivery_ack = Some((generation, applied_sequence));
+        self.flush_delivery_ack().map_err(DeliveryAckError::Send)?;
         self.acknowledged_delivery_sequence = applied_sequence;
         Ok(())
+    }
+
+    fn flush_delivery_ack(&mut self) -> Result<(), MuxSendError> {
+        let Some((generation, sequence)) = self.pending_delivery_ack else {
+            return Ok(());
+        };
+        let bytes = encode_delivery_ack(generation, sequence);
+        let result = self.mux.send(NetChannel::RpcReliable, &bytes);
+        match self.record_send(result) {
+            Ok(_) => {
+                self.pending_delivery_ack = None;
+                self.acknowledged_delivery_sequence = sequence;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Retained ECS hash comparison, independent of application event traffic.
@@ -945,7 +997,7 @@ impl<S: ReplicationStrategy> Replication<S> {
     /// the application calls [`Self::acknowledge_delivery`] after applying it.
     pub fn recv_delivery_event(&mut self) -> Option<DeliveredEvent> {
         let event = self.inbound_delivery_events.pop_front()?;
-        self.highest_delivery_dequeued = event.sequence;
+        self.dequeued_delivery_sequences.insert(event.sequence);
         Some(event)
     }
 
@@ -1295,6 +1347,11 @@ mod tests {
             .resource_mut::<ServerReplication<AddAuthority>>()
             .send_delivery(9, 1, b"committed payload")
             .unwrap();
+        server_app
+            .world_mut()
+            .resource_mut::<ServerReplication<AddAuthority>>()
+            .send_delivery(9, 2, b"second committed payload")
+            .unwrap();
         for _ in 0..3 {
             client_app.update();
             server_app.update();
@@ -1310,7 +1367,16 @@ mod tests {
         assert_eq!(event.generation, 9);
         assert_eq!(event.sequence, 1);
         assert_eq!(event.payload, b"committed payload");
-        client.acknowledge_delivery(9, 1).unwrap();
+        let second = client.recv_delivery_event().unwrap();
+        assert_eq!(second.sequence, 2);
+        assert!(client.mark_delivery_applied(9, 2));
+        assert_eq!(
+            client.acknowledge_delivery(9, 2),
+            Err(DeliveryAckError::InvalidCursor),
+            "an out-of-order application cannot skip the pending prefix"
+        );
+        assert!(client.mark_delivery_applied(9, 1));
+        client.acknowledge_delivery(9, 2).unwrap();
 
         for _ in 0..3 {
             client_app.update();
@@ -1321,7 +1387,7 @@ mod tests {
                 .world_mut()
                 .resource_mut::<ServerReplication<AddAuthority>>()
                 .recv_delivery_ack(),
-            Some((9, 1))
+            Some((9, 2))
         );
     }
 

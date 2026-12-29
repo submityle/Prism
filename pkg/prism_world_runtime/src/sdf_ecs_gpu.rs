@@ -1,8 +1,12 @@
 //! ECS-facing bounded GPU SDF sampling.
 
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{mpsc, Arc, RwLock},
+    time::Duration,
+};
 
 use prism_ecs::prelude::{Component, Entity, World};
+use prism_ecs::resource::Resource;
 use prism_world_gpu::{GpuAcquireError, GpuContext, GpuSdfQuery};
 use prism_world_residency::{BrickCoord, SparseSdfBrickGrid};
 
@@ -33,13 +37,43 @@ pub enum WorldSdfEcsSampleValue {
     Unknown,
 }
 
-/// Result written to the requesting entity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+type SampleRecord = (Entity, u64, WorldSdfEcsSampleValue);
+
+/// Private, world-local commit cell. Its contents have no user-defined drop glue.
+#[derive(Clone, Debug, Default)]
+struct Publication(Arc<RwLock<Vec<SampleRecord>>>);
+
+impl Resource for Publication {}
+
+/// Entity-bound view of the last completely committed GPU batch.
+///
+/// Installing this component is preparation, not publication: [`Self::read`]
+/// returns the previous committed value (or `None`) until the batch commits.
+/// Read the request id and value together; public mutable payload fields would
+/// allow lifecycle callbacks to observe partially published batches.
+#[derive(Clone, Debug)]
 pub struct WorldSdfEcsSample {
-    /// Request version that produced this result.
-    pub request_id: u64,
-    /// Explicit GPU result.
-    pub value: WorldSdfEcsSampleValue,
+    entity: Entity,
+    publication: Publication,
+}
+
+impl WorldSdfEcsSample {
+    /// Atomically reads this entity's committed `(request_id, value)` pair.
+    ///
+    /// `None` means no committed result, not a GPU `Unknown` result. Across an
+    /// ECS query, a shared World borrow excludes `sample_world`, so every read
+    /// observes the same batch. A detached clone is a live view, not a snapshot.
+    pub fn read(&self) -> Result<Option<(u64, WorldSdfEcsSampleValue)>, WorldSdfEcsGpuError> {
+        let records = self
+            .publication
+            .0
+            .read()
+            .map_err(|_| WorldSdfEcsGpuError::PublicationPoisoned)?;
+        Ok(records
+            .binary_search_by_key(&self.entity, |record| record.0)
+            .ok()
+            .map(|index| (records[index].1, records[index].2)))
+    }
 }
 
 impl Component for WorldSdfEcsSample {}
@@ -91,6 +125,25 @@ pub enum WorldSdfEcsGpuError {
     },
     /// Request entity is no longer live.
     EntityUnavailable(Entity),
+    /// A callback changed or removed a request, including its coordinate/mip.
+    RequestChanged(Entity),
+    /// A callback changed the batch membership (for example, added a request).
+    RequestBatchChanged,
+    /// A callback removed or replaced a prepared result view.
+    ResultTargetChanged(Entity),
+    /// A callback replaced the world or its private publication resource.
+    PublicationChanged,
+    /// A commit/read lock was poisoned; no error is silently converted to absence.
+    PublicationPoisoned,
+    /// Readback produced a different number of results than requested.
+    ResultCountMismatch {
+        /// Number of requests.
+        expected: usize,
+        /// Number of decoded values.
+        actual: usize,
+    },
+    /// Host batch allocation failed before publication.
+    AllocationFailed,
     /// Runtime focus/upload/dispatch failed.
     Runtime(WorldSdfGpuFocusError),
     /// Query submission or GPU upload failed.
@@ -124,6 +177,17 @@ impl core::fmt::Display for WorldSdfEcsGpuError {
                 write!(f, "SDF ECS request {index} has invalid mip {mip}")
             }
             Self::EntityUnavailable(entity) => write!(f, "SDF ECS entity unavailable: {entity:?}"),
+            Self::RequestChanged(entity) => write!(f, "SDF ECS request changed: {entity:?}"),
+            Self::RequestBatchChanged => f.write_str("SDF ECS request batch changed"),
+            Self::ResultTargetChanged(entity) => {
+                write!(f, "SDF ECS result target changed: {entity:?}")
+            }
+            Self::PublicationChanged => f.write_str("SDF ECS publication owner changed"),
+            Self::PublicationPoisoned => f.write_str("SDF ECS publication lock poisoned"),
+            Self::ResultCountMismatch { expected, actual } => {
+                write!(f, "SDF ECS result count {actual} differs from {expected}")
+            }
+            Self::AllocationFailed => f.write_str("SDF ECS host batch allocation failed"),
             Self::Runtime(e) => write!(f, "SDF ECS runtime GPU path: {e}"),
             Self::Submit(e) => write!(f, "SDF ECS GPU submission: {e}"),
             Self::ReadbackPoll => f.write_str("SDF ECS GPU readback poll failed"),
@@ -236,7 +300,12 @@ impl WorldSdfEcsGpuBridge {
             .map_err(WorldSdfEcsGpuError::Submit)
     }
 
-    /// Dispatches ECS requests, reads GPU results, then publishes all results.
+    /// Dispatches, decodes, prepares ECS views, and commits the complete batch.
+    ///
+    /// Structural hooks/observers and required constructors run only when a
+    /// result view needs installing. They see the old committed batch. Their
+    /// panics propagate, without committing new values; their own side effects
+    /// are not rolled back. All targets are revalidated after the last callback.
     pub fn sample_world(
         &mut self,
         world: &mut World,
@@ -265,13 +334,14 @@ impl WorldSdfEcsGpuBridge {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
-        let queries: Vec<_> = requests
-            .iter()
-            .map(|(_, request)| GpuSdfQuery {
-                voxel: request.voxel,
-                mip: request.mip,
-            })
-            .collect();
+        let mut queries = Vec::new();
+        queries
+            .try_reserve_exact(requests.len())
+            .map_err(|_| WorldSdfEcsGpuError::AllocationFailed)?;
+        queries.extend(requests.iter().map(|(_, request)| GpuSdfQuery {
+            voxel: request.voxel,
+            mip: request.mip,
+        }));
         let encoder =
             self.context
                 .device()
@@ -283,24 +353,131 @@ impl WorldSdfEcsGpuBridge {
                 encoder.copy_buffer_to_buffer(results, 0, &staging, 0, bytes)
             })
             .map_err(WorldSdfEcsGpuError::Submit)?;
-        let values = readback_results(&self.context, staging, requests.len())?;
-        let samples: Vec<_> = requests
+        publish_results(
+            world,
+            &requests,
+            readback_results(&self.context, staging, requests.len()),
+            self.max_queries,
+            self.focus.ring().scheduler().config().clipmap.mip_levels,
+        )
+    }
+}
+
+/// The only publication path, shared by real readback and CPU failure tests.
+fn publish_results(
+    world: &mut World,
+    requests: &[(Entity, WorldSdfEcsRequest)],
+    readback: Result<Vec<WorldSdfEcsSampleValue>, WorldSdfEcsGpuError>,
+    capacity: usize,
+    mip_levels: u8,
+) -> Result<WorldSdfEcsSampleReport, WorldSdfEcsGpuError> {
+    let values = readback?;
+    if values.len() != requests.len() {
+        return Err(WorldSdfEcsGpuError::ResultCountMismatch {
+            expected: requests.len(),
+            actual: values.len(),
+        });
+    }
+    validate_requests(world, requests, capacity, mip_levels)?;
+    if requests.is_empty() {
+        return Ok(WorldSdfEcsSampleReport {
+            sampled_entities: 0,
+        });
+    }
+    let mut records = Vec::new();
+    records
+        .try_reserve_exact(requests.len())
+        .map_err(|_| WorldSdfEcsGpuError::AllocationFailed)?;
+    records.extend(
+        requests
             .iter()
             .zip(values)
-            .map(|((_, request), value)| WorldSdfEcsSample {
-                request_id: request.request_id,
-                value,
-            })
-            .collect();
-        for ((entity, _), sample) in requests.into_iter().zip(samples) {
-            if !world.insert(entity, sample) {
-                return Err(WorldSdfEcsGpuError::EntityUnavailable(entity));
-            }
+            .map(|((entity, request), value)| (*entity, request.request_id, value)),
+    );
+    let publication = match world.get_resource::<Publication>() {
+        Some(publication) => publication.clone(),
+        None => {
+            let publication = Publication::default();
+            world.insert_resource(publication.clone());
+            publication
         }
-        Ok(WorldSdfEcsSampleReport {
-            sampled_entities: queries.len(),
-        })
+    };
+    // Do not hold the commit lock across user code. Hooks, observers and
+    // required constructors may panic, despawn targets, or replace the World.
+    for (entity, _) in requests {
+        let ready = world
+            .get::<WorldSdfEcsSample>(*entity)
+            .is_some_and(|sample| {
+                sample.entity == *entity && Arc::ptr_eq(&sample.publication.0, &publication.0)
+            });
+        if !ready
+            && !world.insert(
+                *entity,
+                WorldSdfEcsSample {
+                    entity: *entity,
+                    publication: publication.clone(),
+                },
+            )
+        {
+            return Err(WorldSdfEcsGpuError::EntityUnavailable(*entity));
+        }
     }
+    if !world
+        .get_resource::<Publication>()
+        .is_some_and(|current| Arc::ptr_eq(&current.0, &publication.0))
+    {
+        return Err(WorldSdfEcsGpuError::PublicationChanged);
+    }
+    validate_requests(world, requests, capacity, mip_levels)?;
+    for (entity, _) in requests {
+        if !world
+            .get::<WorldSdfEcsSample>(*entity)
+            .is_some_and(|sample| {
+                sample.entity == *entity && Arc::ptr_eq(&sample.publication.0, &publication.0)
+            })
+        {
+            return Err(WorldSdfEcsGpuError::ResultTargetChanged(*entity));
+        }
+    }
+    // Non-structural change tracking does not invoke lifecycle callbacks.
+    // All potentially fallible work, including change-log allocation, precedes
+    // the swap. An unwind here still leaves the old GPU result batch intact.
+    for (entity, _) in requests {
+        world
+            .get_mut::<WorldSdfEcsSample>(*entity)
+            .ok_or(WorldSdfEcsGpuError::ResultTargetChanged(*entity))?
+            .set_changed();
+    }
+    let mut committed = publication
+        .0
+        .write()
+        .map_err(|_| WorldSdfEcsGpuError::PublicationPoisoned)?;
+    // Linearization point: exclusive World ownership, no user code, no
+    // allocation, and only plain-data records are moved/dropped from here on.
+    *committed = records;
+    Ok(WorldSdfEcsSampleReport {
+        sampled_entities: requests.len(),
+    })
+}
+
+fn validate_requests(
+    world: &mut World,
+    requests: &[(Entity, WorldSdfEcsRequest)],
+    capacity: usize,
+    mip_levels: u8,
+) -> Result<(), WorldSdfEcsGpuError> {
+    for (entity, request) in requests {
+        if !world.contains(*entity) {
+            return Err(WorldSdfEcsGpuError::EntityUnavailable(*entity));
+        }
+        if world.get::<WorldSdfEcsRequest>(*entity) != Some(request) {
+            return Err(WorldSdfEcsGpuError::RequestChanged(*entity));
+        }
+    }
+    if collect_requests(world, capacity, mip_levels)? != requests {
+        return Err(WorldSdfEcsGpuError::RequestBatchChanged);
+    }
+    Ok(())
 }
 
 fn collect_requests(
@@ -313,13 +490,16 @@ fn collect_requests(
     for (entity, request) in query.iter(world) {
         if requests.len() == capacity {
             return Err(WorldSdfEcsGpuError::RequestCapacityExceeded {
-                required: capacity + 1,
+                required: requests.len().saturating_add(1),
                 capacity,
             });
         }
+        requests
+            .try_reserve(1)
+            .map_err(|_| WorldSdfEcsGpuError::AllocationFailed)?;
         requests.push((entity, *request));
     }
-    requests.sort_by_key(|(entity, _)| *entity);
+    requests.sort_unstable_by_key(|(entity, _)| *entity);
     for (index, (_, request)) in requests.iter().enumerate() {
         if request.mip >= mip_levels {
             return Err(WorldSdfEcsGpuError::InvalidRequestMip {
@@ -399,7 +579,7 @@ fn decode_gpu_records(
     let mut values = Vec::new();
     values
         .try_reserve_exact(count)
-        .map_err(|_| WorldSdfEcsGpuError::ArithmeticOverflow)?;
+        .map_err(|_| WorldSdfEcsGpuError::AllocationFailed)?;
     for (index, record) in bytes.chunks_exact(16).enumerate() {
         if record[8..16] != [0; 8] {
             return Err(WorldSdfEcsGpuError::InvalidGpuRecord { index });
@@ -420,6 +600,428 @@ fn decode_gpu_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prism_ecs::{
+        component_hooks::{ComponentHooks, HookContext},
+        observer::LifecycleEvent,
+    };
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn request(id: u64) -> WorldSdfEcsRequest {
+        WorldSdfEcsRequest {
+            voxel: [0; 3],
+            mip: 0,
+            request_id: id,
+        }
+    }
+
+    fn publish(
+        world: &mut World,
+        value: i16,
+    ) -> Result<WorldSdfEcsSampleReport, WorldSdfEcsGpuError> {
+        let requests = collect_requests(world, 8, 2)?;
+        let values = vec![WorldSdfEcsSampleValue::Value(value); requests.len()];
+        publish_results(world, &requests, Ok(values), 8, 2)
+    }
+
+    fn read(world: &World, entity: Entity) -> Option<(u64, WorldSdfEcsSampleValue)> {
+        world.get::<WorldSdfEcsSample>(entity)?.read().unwrap()
+    }
+
+    #[test]
+    fn add_hook_panic_cannot_publish_a_prefix_and_retry_commits_every_value() {
+        let mut world = World::new();
+        let first = world.spawn(request(1));
+        let second = world.spawn(request(2));
+        let third = world.spawn(request(3));
+        world.register_component_hooks::<WorldSdfEcsSample>(ComponentHooks::new().with_on_add(
+            |ctx| {
+                let requests = collect_requests(ctx.world, 8, 2).unwrap();
+                for (entity, _) in &requests {
+                    assert_eq!(read(ctx.world, *entity), None);
+                }
+                if ctx
+                    .world
+                    .get::<WorldSdfEcsRequest>(ctx.entity)
+                    .unwrap()
+                    .request_id
+                    == 2
+                {
+                    panic!("regression: panic after preparing the second target");
+                }
+            },
+        ));
+        assert!(catch_unwind(AssertUnwindSafe(|| publish(&mut world, 7))).is_err());
+        assert!(world.has::<WorldSdfEcsSample>(first));
+        assert!(world.has::<WorldSdfEcsSample>(second));
+        assert!(!world.has::<WorldSdfEcsSample>(third));
+        for entity in [first, second, third] {
+            assert_eq!(read(&world, entity), None);
+        }
+        world.register_component_hooks::<WorldSdfEcsSample>(ComponentHooks::new());
+        assert_eq!(publish(&mut world, 8).unwrap().sampled_entities, 3);
+        for (entity, id) in [(first, 1), (second, 2), (third, 3)] {
+            assert_eq!(
+                read(&world, entity),
+                Some((id, WorldSdfEcsSampleValue::Value(8)))
+            );
+        }
+    }
+
+    #[test]
+    fn insert_observer_panic_preserves_old_batch_and_never_exposes_new_values() {
+        let mut world = World::new();
+        let old = world.spawn(request(1));
+        publish(&mut world, 11).unwrap();
+        let new = world.spawn(request(2));
+        world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Insert, move |ctx| {
+            assert_eq!(
+                read(ctx.world, old),
+                Some((1, WorldSdfEcsSampleValue::Value(11)))
+            );
+            assert_eq!(read(ctx.world, new), None);
+            panic!("regression: observer panic after structural insertion");
+        });
+        assert!(catch_unwind(AssertUnwindSafe(|| publish(&mut world, 22))).is_err());
+        assert_eq!(
+            read(&world, old),
+            Some((1, WorldSdfEcsSampleValue::Value(11)))
+        );
+        assert_eq!(read(&world, new), None);
+        // The view is now resident: later batches are non-structural and do
+        // not rerun structural hooks/observers merely because the GPU updated.
+        publish(&mut world, 33).unwrap();
+        assert_eq!(
+            read(&world, old),
+            Some((1, WorldSdfEcsSampleValue::Value(33)))
+        );
+        assert_eq!(
+            read(&world, new),
+            Some((2, WorldSdfEcsSampleValue::Value(33)))
+        );
+    }
+
+    #[test]
+    fn callback_despawn_and_recycle_of_later_entity_rejects_the_whole_batch() {
+        let mut world = World::new();
+        let first = world.spawn(request(1));
+        let later = world.spawn(request(2));
+        world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Add, move |ctx| {
+            if ctx.entity == first {
+                assert!(ctx.world.despawn(later));
+                let recycled = ctx.world.spawn(request(2));
+                assert_ne!(recycled, later);
+            }
+        });
+        assert_eq!(
+            publish(&mut world, 8),
+            Err(WorldSdfEcsGpuError::EntityUnavailable(later))
+        );
+        assert_eq!(read(&world, first), None);
+    }
+
+    fn corrupt_request(ctx: HookContext<'_>) {
+        let first = collect_requests(ctx.world, 8, 2).unwrap()[0].0;
+        // Keep request_id unchanged: compare the entire request, not just id.
+        ctx.world
+            .get_mut::<WorldSdfEcsRequest>(first)
+            .unwrap()
+            .voxel = [7; 3];
+    }
+
+    #[test]
+    fn last_callback_cannot_change_an_earlier_request_or_result_view() {
+        let mut world = World::new();
+        let first = world.spawn(request(1));
+        publish(&mut world, 11).unwrap();
+        world.spawn(request(2));
+        world.register_component_hooks::<WorldSdfEcsSample>(
+            ComponentHooks::new().with_on_insert(corrupt_request),
+        );
+        assert_eq!(
+            publish(&mut world, 22),
+            Err(WorldSdfEcsGpuError::RequestChanged(first))
+        );
+        assert_eq!(
+            read(&world, first),
+            Some((1, WorldSdfEcsSampleValue::Value(11)))
+        );
+
+        world.register_component_hooks::<WorldSdfEcsSample>(ComponentHooks::new());
+        publish(&mut world, 33).unwrap();
+        world.spawn(request(3));
+        let observer = world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Insert, move |ctx| {
+            assert!(ctx.world.remove::<WorldSdfEcsSample>(first));
+        });
+        assert_eq!(
+            publish(&mut world, 44),
+            Err(WorldSdfEcsGpuError::ResultTargetChanged(first))
+        );
+        // The callback's explicit removal remains; the commit cell did not move.
+        let publication = world.resource::<Publication>();
+        assert!(publication
+            .0
+            .read()
+            .unwrap()
+            .iter()
+            .all(|record| record.2 == WorldSdfEcsSampleValue::Value(33)));
+        world.remove_observer(observer);
+        publish(&mut world, 55).unwrap();
+        assert_eq!(
+            read(&world, first),
+            Some((1, WorldSdfEcsSampleValue::Value(55)))
+        );
+    }
+
+    #[test]
+    fn membership_growth_capacity_and_mip_changes_after_hooks_fail_closed() {
+        for mode in 0..3 {
+            let mut world = World::new();
+            let first = world.spawn(request(1));
+            publish(&mut world, 11).unwrap();
+            world.spawn(request(2));
+            world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Add, move |ctx| match mode {
+                0 => {
+                    ctx.world.spawn(request(3));
+                }
+                1 => {
+                    for id in 3..10 {
+                        ctx.world.spawn(request(id));
+                    }
+                }
+                _ => {
+                    ctx.world.get_mut::<WorldSdfEcsRequest>(first).unwrap().mip = 2;
+                }
+            });
+            let error = publish(&mut world, 22).unwrap_err();
+            assert!(match mode {
+                0 => error == WorldSdfEcsGpuError::RequestBatchChanged,
+                1 => matches!(error, WorldSdfEcsGpuError::RequestCapacityExceeded { .. }),
+                _ => error == WorldSdfEcsGpuError::RequestChanged(first),
+            });
+            assert_eq!(
+                read(&world, first),
+                Some((1, WorldSdfEcsSampleValue::Value(11)))
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_world_or_private_owner_during_callback_never_commits() {
+        for replace_world in [false, true] {
+            let mut world = World::new();
+            let first = world.spawn(request(1));
+            publish(&mut world, 11).unwrap();
+            let detached = world.get::<WorldSdfEcsSample>(first).unwrap().clone();
+            world.spawn(request(2));
+            world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Insert, move |ctx| {
+                if replace_world {
+                    *ctx.world = World::new();
+                } else {
+                    ctx.world.insert_resource(Publication::default());
+                }
+            });
+            assert_eq!(
+                publish(&mut world, 22),
+                Err(WorldSdfEcsGpuError::PublicationChanged)
+            );
+            assert_eq!(
+                detached.read().unwrap(),
+                Some((1, WorldSdfEcsSampleValue::Value(11)))
+            );
+        }
+    }
+
+    #[test]
+    fn required_component_hook_panic_does_not_publish() {
+        #[derive(Default)]
+        struct Required;
+        impl Component for Required {}
+        let mut world = World::new();
+        world.spawn(request(1));
+        world.register_required_component::<WorldSdfEcsSample, Required>();
+        world.register_component_hooks::<Required>(
+            ComponentHooks::new().with_on_add(|_| panic!("regression: required hook panic")),
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| publish(&mut world, 22))).is_err());
+        assert!(world.resource::<Publication>().0.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_readback_errors_and_late_abi_corruption_preserve_previous_results() {
+        let mut world = World::new();
+        let first = world.spawn(request(1));
+        let second = world.spawn(request(2));
+        publish(&mut world, 11).unwrap();
+        let requests = collect_requests(&mut world, 8, 2).unwrap();
+        for error in [
+            WorldSdfEcsGpuError::ReadbackPoll,
+            WorldSdfEcsGpuError::ReadbackCallback,
+            WorldSdfEcsGpuError::ReadbackMap,
+            WorldSdfEcsGpuError::ArithmeticOverflow,
+            WorldSdfEcsGpuError::AllocationFailed,
+        ] {
+            let expected = error.to_string();
+            assert_eq!(
+                publish_results(&mut world, &requests, Err(error), 8, 2)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert_eq!(
+                read(&world, first),
+                Some((1, WorldSdfEcsSampleValue::Value(11)))
+            );
+            assert_eq!(
+                read(&world, second),
+                Some((2, WorldSdfEcsSampleValue::Value(11)))
+            );
+        }
+        let bytes = [record(1, 22, [0; 8]), record(2, 22, [0; 8])].concat();
+        assert_eq!(
+            publish_results(&mut world, &requests, decode_gpu_records(&bytes, 2), 8, 2),
+            Err(WorldSdfEcsGpuError::InvalidGpuRecord { index: 1 })
+        );
+        for count in [1, 3] {
+            assert_eq!(
+                publish_results(
+                    &mut world,
+                    &requests,
+                    Ok(vec![WorldSdfEcsSampleValue::Value(22); count]),
+                    8,
+                    2
+                ),
+                Err(WorldSdfEcsGpuError::ResultCountMismatch {
+                    expected: 2,
+                    actual: count
+                })
+            );
+        }
+        assert_eq!(
+            read(&world, first),
+            Some((1, WorldSdfEcsSampleValue::Value(11)))
+        );
+        assert_eq!(
+            read(&world, second),
+            Some((2, WorldSdfEcsSampleValue::Value(11)))
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_stale_targets_without_installing_any_views() {
+        for mode in 0..4 {
+            let mut world = World::new();
+            let first = world.spawn(request(1));
+            let later = world.spawn(request(2));
+            let requests = collect_requests(&mut world, 8, 2).unwrap();
+            match mode {
+                0 => {
+                    world.despawn(later);
+                }
+                1 => {
+                    world.remove::<WorldSdfEcsRequest>(later);
+                }
+                2 => {
+                    world
+                        .get_mut::<WorldSdfEcsRequest>(later)
+                        .unwrap()
+                        .request_id = 3;
+                }
+                _ => {
+                    world.spawn(request(3));
+                }
+            }
+            assert!(publish_results(
+                &mut world,
+                &requests,
+                Ok(vec![WorldSdfEcsSampleValue::Value(22); 2]),
+                8,
+                2,
+            )
+            .is_err());
+            assert!(!world.has::<WorldSdfEcsSample>(first));
+            assert!(world.get_resource::<Publication>().is_none());
+        }
+    }
+
+    #[test]
+    fn cloned_view_with_wrong_entity_cannot_survive_final_validation() {
+        let mut world = World::new();
+        let first = world.spawn(request(1));
+        let second = world.spawn(request(2));
+        publish(&mut world, 11).unwrap();
+        world.spawn(request(3));
+        world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Add, move |ctx| {
+            let wrong = ctx.world.get::<WorldSdfEcsSample>(second).unwrap().clone();
+            ctx.world.insert(first, wrong);
+        });
+        assert_eq!(
+            publish(&mut world, 22),
+            Err(WorldSdfEcsGpuError::ResultTargetChanged(first))
+        );
+        assert!(world
+            .resource::<Publication>()
+            .0
+            .read()
+            .unwrap()
+            .iter()
+            .all(|record| record.2 == WorldSdfEcsSampleValue::Value(11)));
+    }
+
+    #[test]
+    fn poisoned_publication_is_an_error_not_unknown_or_partial_success() {
+        let mut world = World::new();
+        let entity = world.spawn(request(1));
+        publish(&mut world, 11).unwrap();
+        let publication = world.resource::<Publication>().clone();
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _guard = publication.0.write().unwrap();
+            panic!("regression: poison private commit lock");
+        }))
+        .is_err());
+        assert_eq!(
+            publish(&mut world, 22),
+            Err(WorldSdfEcsGpuError::PublicationPoisoned)
+        );
+        assert_eq!(
+            world.get::<WorldSdfEcsSample>(entity).unwrap().read(),
+            Err(WorldSdfEcsGpuError::PublicationPoisoned)
+        );
+        // Inspect only in the test: production never silently clears poison.
+        assert_eq!(
+            publication.0.read().unwrap_err().into_inner()[0].2,
+            WorldSdfEcsSampleValue::Value(11)
+        );
+    }
+
+    #[test]
+    fn nonstructural_updates_notify_changed_observers_after_complete_commit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut world = World::new();
+        let first = world.spawn(request(1));
+        let second = world.spawn(request(2));
+        publish(&mut world, 11).unwrap();
+        // Existing views must not fire structural observers on another batch.
+        world.observe::<WorldSdfEcsSample, _>(LifecycleEvent::Insert, |_| {
+            panic!("resident result updates must be nonstructural")
+        });
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let observed = deliveries.clone();
+        world.observe_changed::<WorldSdfEcsSample, _>(move |ctx| {
+            assert_eq!(ctx.entities, &[first, second]);
+            for (entity, id) in [(first, 1), (second, 2)] {
+                assert_eq!(
+                    read(ctx.world, entity),
+                    Some((id, WorldSdfEcsSampleValue::Value(22)))
+                );
+            }
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        publish(&mut world, 22).unwrap();
+        assert_eq!(deliveries.load(Ordering::SeqCst), 0);
+        assert_eq!(world.flush_changed_observers(), 1);
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+        assert_eq!(world.flush_changed_observers(), 0);
+    }
 
     fn record(status: u32, value: i32, reserved: [u8; 8]) -> [u8; 16] {
         let mut bytes = [0; 16];

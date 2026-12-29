@@ -169,3 +169,96 @@ fn synchronous_runtime_fails_closed_at_identity_exhaustion() {
     );
     assert_eq!(io.in_flight(), 1);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn concurrent_late_completion_after_cancel_never_crosses_host_boundary() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct ConcurrentLateIo {
+        request: Option<CellReadRequest>,
+        ready: Arc<AtomicBool>,
+        waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    impl CellIo for ConcurrentLateIo {
+        type Error = ();
+
+        fn submit(&mut self, request: CellReadRequest) -> Result<RequestId, SubmitError> {
+            assert!(self.request.replace(request).is_none());
+            Ok(RequestId(1))
+        }
+
+        fn cancel(&mut self, _: RequestId) -> bool {
+            self.request.is_some()
+        }
+
+        fn in_flight(&self) -> usize {
+            usize::from(self.request.is_some())
+        }
+
+        fn poll_completion(&mut self, cx: &mut Context<'_>) -> Poll<Result<IoCompletion<()>, ()>> {
+            if !self.ready.load(Ordering::Acquire) {
+                *self.waker.lock().expect("waker mutex") = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let Some(request) = self.request.take() else {
+                return Poll::Pending;
+            };
+            Poll::Ready(Ok(IoCompletion::Completed {
+                request_id: RequestId(1),
+                bytes: ManifestHeader::from_manifest(request.manifest()).encode(),
+                request,
+            }))
+        }
+    }
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let waker = Arc::new(Mutex::new(None::<Waker>));
+    let mut coordinator = CellFrameCoordinator::with_io(ConcurrentLateIo {
+        request: None,
+        ready: Arc::clone(&ready),
+        waker: Arc::clone(&waker),
+    });
+    let m = manifest();
+    let mut host = Host::default();
+    coordinator.plan_frame(
+        &[DemandSource::new(m.sector, 0, 1, 1).unwrap()],
+        &[m],
+        &[],
+        StreamBudget {
+            io_bytes: m.io_bytes,
+            max_actions: 1,
+        },
+        &mut host,
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(coordinator
+        .poll_io_with_context(&mut cx, &mut host)
+        .is_pending());
+
+    let producer = std::thread::spawn(move || {
+        ready.store(true, Ordering::Release);
+        if let Some(waker) = waker.lock().expect("waker mutex").take() {
+            waker.wake();
+        }
+    });
+    assert!(coordinator.cancel_sector(m.sector));
+    assert_eq!(coordinator.in_flight(), 1);
+    producer.join().expect("completion producer");
+
+    assert_eq!(
+        coordinator.poll_io_with_context(&mut cx, &mut host),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(coordinator.in_flight(), 0);
+    assert_eq!(host.0, 0);
+    assert!(coordinator.trace().as_slice().iter().any(|event| matches!(
+        event,
+        TraceEvent::Failed {
+            stage: FailureStage::Cancelled,
+            ..
+        }
+    )));
+}

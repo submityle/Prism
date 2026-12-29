@@ -19,12 +19,24 @@ mod content_diagnostics_view;
 mod content_thumbnails;
 mod content_view;
 mod dock;
+mod frame_graph;
+#[cfg(feature = "frame-graph-preview")]
+mod frame_graph_preview;
+mod frame_graph_view;
+mod graph;
+mod graph_gesture;
+mod graph_view;
 mod inspector;
 mod outliner;
+mod prefab;
+mod prefab_view;
 mod profiler;
 mod profiler_view;
+mod sequence;
+mod sequence_view;
 mod support;
 mod timeline;
+mod timeline_gesture;
 mod timeline_view;
 mod viewport;
 mod workspace;
@@ -62,14 +74,48 @@ pub use content_thumbnails::{
 };
 pub use content_view::{BoundContentBrowser, ContentImageVisual};
 pub use dock::{dock_workspace, DockWorkspaceProps};
+pub use frame_graph::{
+    FrameGraphPage, FrameGraphPanelAction, FrameGraphPanelController, FrameGraphPanelError,
+    FrameGraphPanelLimits, FrameGraphSelection, MAX_FRAME_GRAPH_PAGE_ROWS,
+};
+#[cfg(feature = "frame-graph-preview")]
+pub use frame_graph_preview::{
+    BoundFrameGraphPreview, FrameGraphPreviewAction, FrameGraphPreviewController,
+    FrameGraphPreviewError, FrameGraphPreviewImage, FrameGraphPreviewLimits,
+    FrameGraphPreviewRequest, FrameGraphPreviewReservation, FrameGraphPreviewState,
+    MAX_FRAME_GRAPH_PREVIEW_PIXELS,
+};
+pub use frame_graph_view::{
+    BoundFrameGraphPanel, FrameGraphAccessVisual, FrameGraphBudgetVisual,
+    FrameGraphDependencyVisual, FrameGraphPanelStats, FrameGraphPassVisual,
+};
+pub use graph::{
+    GraphNodeTemplate, GraphPanelAction, GraphPanelController, GraphPanelError, GraphPanelLimits,
+    GraphPanelViewport,
+};
+pub use graph_gesture::{GraphGesturePreview, GraphPointerButton, GraphPointerHit};
+pub use graph_view::{
+    BoundGraphPanel, GraphNodeVisual, GraphPanelViewStats, GraphPortVisual, GraphWireVisual,
+};
 pub use inspector::{inspector_view, inspector_view_bound, InspectorViewProps};
 pub use outliner::{outliner_panel, outliner_panel_bound, OutlinerViewProps};
+pub use prefab::{
+    PrefabPanelAction, PrefabPanelController, PrefabPanelError, PrefabPanelLimits,
+    PrefabPanelSnapshot,
+};
+pub use prefab_view::{BoundPrefabPanel, PrefabOverrideVisual, PrefabPanelViewStats};
 pub use profiler::{
     ProfilerAction, ProfilerController, ProfilerDomain, ProfilerFrameSelection, ProfilerPanelError,
     ProfilerPanelLimits, ProfilerSources, ProfilerTimeWindow, MAX_PROFILER_INDEXED_SPANS,
     MAX_PROFILER_VISIBLE_FRAMES, MAX_PROFILER_VISIBLE_SPANS, MAX_PROFILER_VISIBLE_TRACKS,
 };
 pub use profiler_view::{BoundProfilerPanel, ProfilerSpanVisual, ProfilerViewStats};
+pub use sequence::{
+    SequenceClipDraft, SequenceClipField, SequenceEventDiagnostic, SequencePage,
+    SequencePanelAction, SequencePanelController, SequencePanelError, SequencePanelLimits,
+    SequencePreview, SequenceSampleDiagnostic,
+};
+pub use sequence_view::BoundSequencePanel;
 pub use support::{
     MAX_ACTION_BINDINGS, MAX_INSPECTOR_DEPTH, MAX_INSPECTOR_NODES, MAX_VISIBLE_ROWS,
 };
@@ -77,6 +123,7 @@ pub use timeline::{
     TimelineKeySelection, TimelinePanelAction, TimelinePanelController, TimelinePanelError,
     TimelineWindow,
 };
+pub use timeline_gesture::{TimelineDragPreview, TimelineTangentHandle, TimelineTangentSide};
 pub use timeline_view::{BoundTimelinePanel, TimelineCurvePoint};
 pub use viewport::{viewport_host, ViewportHostProps};
 pub use workspace::{
@@ -84,7 +131,8 @@ pub use workspace::{
 };
 pub use world::{
     WorldGridPlane, WorldPanelAction, WorldPanelController, WorldPanelError, WorldPanelIntent,
-    WorldPanelIntentKind, WorldPanelLease, WorldPanelLimits, WorldPanelViewport,
+    WorldPanelIntentKind, WorldPanelLease, WorldPanelLimits, WorldPanelSave, WorldPanelTransaction,
+    WorldPanelTransition, WorldPanelViewport, WorldProjectIoState, WorldProjectPanelLimits,
     MAX_WORLD_PANEL_CELLS, MAX_WORLD_PANEL_INTENTS, MAX_WORLD_PANEL_LAYERS, MAX_WORLD_PANEL_LEASES,
 };
 pub use world_view::{BoundWorldPanel, WorldCellVisual, WorldPanelViewStats};

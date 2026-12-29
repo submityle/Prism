@@ -366,7 +366,7 @@ impl GraphCaptureReport {
             validate_limit(total_accesses, limits.accesses, "capture accesses")?;
             for access in &pass.accesses {
                 if access.resource as usize >= self.resources.len()
-                    || access.kind > 7
+                    || access.kind > 10
                     || access.writes() != access.output_version.is_some()
                     || access
                         .output_version

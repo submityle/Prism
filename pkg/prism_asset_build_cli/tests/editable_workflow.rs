@@ -39,15 +39,16 @@ fn invoke_with_exit(args: &[&str], expected_exit: i32) -> Value {
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(events.len(), 2);
+    assert!(events.len() >= 2);
     for (sequence, event) in events.iter().enumerate() {
         assert_eq!(event["schema_version"], 1);
         assert_eq!(event["sequence"], sequence);
         assert_eq!(event["command"], args[0]);
     }
     assert_eq!(events[0]["event"], "command_started");
+    let end = events.last().unwrap();
     assert_eq!(
-        events[1]["event"],
+        end["event"],
         if success {
             "command_succeeded"
         } else {
@@ -55,11 +56,11 @@ fn invoke_with_exit(args: &[&str], expected_exit: i32) -> Value {
         }
     );
     if success {
-        assert!(events[1]["error"].is_null());
-        events[1]["result"].clone()
+        assert!(end["error"].is_null());
+        end["result"].clone()
     } else {
-        assert!(events[1]["result"].is_null());
-        events[1]["error"].clone()
+        assert!(end["result"].is_null());
+        end["error"].clone()
     }
 }
 

@@ -139,6 +139,8 @@ pub enum TimelinePanelError {
     UnboundEvent,
     /// View belongs to a different controller state or document snapshot.
     StaleView,
+    /// Another pointer gesture is active, or no gesture exists to update.
+    GestureState,
     /// Underlying authoring command failed without partial changes.
     Timeline(TimelineError),
     /// Invalid transport request or atomic advancement failure.
@@ -150,6 +152,7 @@ impl fmt::Display for TimelinePanelError {
             Self::InvalidValue => f.write_str("invalid timeline value"),
             Self::UnboundEvent => f.write_str("unbound timeline event"),
             Self::StaleView => f.write_str("timeline view is stale"),
+            Self::GestureState => f.write_str("invalid timeline gesture state"),
             Self::Timeline(error) => error.fmt(f),
             Self::Playback(error) => error.fmt(f),
         }
@@ -178,6 +181,7 @@ pub struct TimelinePanelController {
     pub(crate) anchor: Option<TimelineKeySelection>,
     pub(crate) channel: usize,
     pub(crate) identity: Arc<()>,
+    pub(crate) drag: Option<crate::timeline_gesture::TimelineDrag>,
 }
 impl Default for TimelinePanelController {
     fn default() -> Self {
@@ -198,6 +202,7 @@ impl Default for TimelinePanelController {
             anchor: None,
             channel: 0,
             identity: Arc::new(()),
+            drag: None,
         }
     }
 }
@@ -226,6 +231,9 @@ impl TimelinePanelController {
         editor: &'a TimelineEditor,
         elapsed: Duration,
     ) -> Result<PlaybackFrame<'a>, TimelinePanelError> {
+        if self.drag.is_some() {
+            return Err(TimelinePanelError::GestureState);
+        }
         let before = self.playback.clone();
         let frame = self.playback.advance(editor.timeline(), elapsed)?;
         if self.playback != before {
@@ -252,6 +260,9 @@ impl TimelinePanelController {
         editor: &TimelineEditor,
     ) -> Result<BoundTimelinePanel, TimelinePanelError> {
         self.window.validate()?;
+        if self.drag.as_ref().is_some_and(|drag| !drag.matches(editor)) {
+            self.cancel_drag();
+        }
         self.selection
             .retain(|target| lookup(editor, *target).is_ok());
         if self
@@ -284,6 +295,9 @@ impl TimelinePanelController {
         action: TimelinePanelAction,
     ) -> Result<(), TimelinePanelError> {
         use TimelinePanelAction as A;
+        if self.drag.is_some() {
+            return Err(TimelinePanelError::GestureState);
+        }
         match action {
             A::TrackName(name) => {
                 validate_name(&name, editor)?;
@@ -377,46 +391,7 @@ impl TimelinePanelController {
                 self.anchor = None;
             }
             A::Select { target, mode } => {
-                let target_tick = lookup(editor, target)?.tick();
-                let mut selected = self.selection.clone();
-                match mode {
-                    SelectionMode::Replace => {
-                        selected.clear();
-                        selected.insert(target);
-                    }
-                    SelectionMode::Add => {
-                        selected.insert(target);
-                    }
-                    SelectionMode::Toggle => {
-                        if !selected.remove(&target) {
-                            selected.insert(target);
-                        }
-                    }
-                    SelectionMode::Extend => {
-                        let anchor = self
-                            .anchor
-                            .filter(|anchor| anchor.track == target.track)
-                            .unwrap_or(target);
-                        let anchor_tick = lookup(editor, anchor)?.tick();
-                        let track = editor
-                            .timeline()
-                            .track(target.track)
-                            .ok_or(TimelineError::MissingTrack(target.track))?;
-                        for key in track
-                            .keys_in(anchor_tick.min(target_tick)..=anchor_tick.max(target_tick))
-                            .take(1025)
-                        {
-                            selected.insert(TimelineKeySelection {
-                                track: target.track,
-                                key: key.id(),
-                            });
-                        }
-                    }
-                }
-                if selected.len() > 1024 {
-                    return Err(TimelinePanelError::InvalidValue);
-                }
-                self.selection = selected;
+                self.selection = self.selected(editor, target, mode)?;
                 if mode != SelectionMode::Extend {
                     self.anchor = Some(target);
                 }
@@ -492,6 +467,53 @@ impl TimelinePanelController {
         self.identity = Arc::new(());
         Ok(())
     }
+    pub(crate) fn selected(
+        &self,
+        editor: &TimelineEditor,
+        target: TimelineKeySelection,
+        mode: SelectionMode,
+    ) -> Result<BTreeSet<TimelineKeySelection>, TimelinePanelError> {
+        let target_tick = lookup(editor, target)?.tick();
+        let mut selected = self.selection.clone();
+        match mode {
+            SelectionMode::Replace => {
+                selected.clear();
+                selected.insert(target);
+            }
+            SelectionMode::Add => {
+                selected.insert(target);
+            }
+            SelectionMode::Toggle => {
+                if !selected.remove(&target) {
+                    selected.insert(target);
+                }
+            }
+            SelectionMode::Extend => {
+                let anchor = self
+                    .anchor
+                    .filter(|anchor| anchor.track == target.track)
+                    .unwrap_or(target);
+                let anchor_tick = lookup(editor, anchor)?.tick();
+                let track = editor
+                    .timeline()
+                    .track(target.track)
+                    .ok_or(TimelineError::MissingTrack(target.track))?;
+                for key in track
+                    .keys_in(anchor_tick.min(target_tick)..=anchor_tick.max(target_tick))
+                    .take(1025)
+                {
+                    selected.insert(TimelineKeySelection {
+                        track: target.track,
+                        key: key.id(),
+                    });
+                }
+            }
+        }
+        if selected.len() > 1024 {
+            return Err(TimelinePanelError::InvalidValue);
+        }
+        Ok(selected)
+    }
     pub(crate) fn single(&self) -> Result<TimelineKeySelection, TimelinePanelError> {
         if self.selection.len() != 1 {
             return Err(TimelinePanelError::InvalidValue);
@@ -532,7 +554,7 @@ pub(crate) fn lookup(
         .key(target.key)
         .ok_or(TimelineError::MissingKey(target.key))
 }
-fn modified(
+pub(crate) fn modified(
     old: &Keyframe,
     tick: Option<u64>,
     values: Option<Vec<f64>>,

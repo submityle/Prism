@@ -71,21 +71,37 @@ pub(crate) fn read_committed_binding(
             "journal is not a regular file or exceeds 256 MiB admission limit",
         ));
     }
-    let mut reader = io::BufReader::new(file.take(metadata.len()));
-    let mut header = vec![0; FILE_MAGIC.len()];
+    read_committed_binding_prefix(file, metadata.len(), target)
+}
+
+fn read_committed_binding_prefix(
+    reader: impl Read,
+    frozen_len: u64,
+    target: BuildRevision,
+) -> io::Result<Option<CommittedBinding>> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    if frozen_len < FILE_MAGIC.len() as u64 {
+        return Err(invalid("invalid transaction journal header"));
+    }
+    let mut reader = io::BufReader::new(reader.take(frozen_len));
+    let mut header = [0; FILE_MAGIC.len()];
     reader.read_exact(&mut header)?;
     if header != FILE_MAGIC {
         return Err(invalid("invalid transaction journal header"));
     }
     let mut prepared: Option<CommittedBinding> = None;
     let mut committed = None;
-    loop {
-        let mut header = [0; FRAME_HEADER_LEN];
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(error) => return Err(error),
+    let mut offset = FILE_MAGIC.len() as u64;
+    while offset < frozen_len {
+        let remaining = frozen_len - offset;
+        // Match scan_prefix: only the admitted length can identify an
+        // interrupted append. EOF inside an admitted complete header/frame
+        // instead means the reader lost bytes and must not certify evidence.
+        if remaining < FRAME_HEADER_LEN as u64 {
+            break;
         }
+        let mut header = [0; FRAME_HEADER_LEN];
+        reader.read_exact(&mut header)?;
         if &header[..4] != FRAME_MAGIC
             || u32::from_le_bytes(header[4..].try_into().unwrap()) as usize != PAYLOAD_LEN
         {
@@ -93,12 +109,11 @@ pub(crate) fn read_committed_binding(
                 "journal record has no supported transaction binding",
             ));
         }
-        let mut frame = [0; PAYLOAD_LEN + CHECKSUM_LEN];
-        match reader.read_exact(&mut frame) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(error) => return Err(error),
+        if remaining < FRAME_SIZE as u64 {
+            break;
         }
+        let mut frame = [0; PAYLOAD_LEN + CHECKSUM_LEN];
+        reader.read_exact(&mut frame)?;
         let payload = &frame[..PAYLOAD_LEN];
         if ContentHash::digest(payload).0 != frame[PAYLOAD_LEN..] {
             return Err(invalid("transaction journal checksum mismatch"));
@@ -107,6 +122,7 @@ pub(crate) fn read_committed_binding(
         if encode_payload(record) != payload {
             return Err(invalid("noncanonical transaction journal record"));
         }
+        offset += FRAME_SIZE as u64;
         let (revision, binding, terminal) = match record {
             JournalRecord::Prepare {
                 transaction_id,
@@ -222,60 +238,29 @@ impl TransactionJournal {
     }
 
     pub(crate) fn scan(&self) -> Result<Vec<JournalRecord>, io::Error> {
-        let bytes = fs::read(&self.path)?;
-        if bytes.len() < FILE_MAGIC.len() || !bytes.starts_with(FILE_MAGIC) {
+        self.scan_prefix(false)
+    }
+
+    /// Repairs interrupted appends only while the caller holds the exclusive
+    /// publication lock. Ordinary queries must never truncate a live append.
+    pub(crate) fn scan_recover(&self) -> Result<Vec<JournalRecord>, io::Error> {
+        self.scan_prefix(true)
+    }
+
+    fn scan_prefix(&self, repair_tail: bool) -> Result<Vec<JournalRecord>, io::Error> {
+        let file = File::open(&self.path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "asset transaction journal has invalid header",
+                "asset transaction journal is not a regular file",
             ));
         }
-
-        let mut offset = FILE_MAGIC.len();
-        let mut records = Vec::new();
-        loop {
-            let frame_start = offset;
-            let remaining = bytes.len().saturating_sub(offset);
-            if remaining == 0 {
-                break;
-            }
-            if remaining < FRAME_HEADER_LEN {
-                self.truncate_tail(frame_start)?;
-                break;
-            }
-            if &bytes[offset..offset + 4] != FRAME_MAGIC {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "asset transaction journal has an invalid frame",
-                ));
-            }
-            let payload_len = u32::from_le_bytes(
-                bytes[offset + 4..offset + FRAME_HEADER_LEN]
-                    .try_into()
-                    .expect("journal frame header has four length bytes"),
-            );
-            if payload_len as usize != PAYLOAD_LEN && payload_len as usize != LEGACY_PAYLOAD_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "asset transaction journal has an invalid record length",
-                ));
-            }
-            let payload_start = offset + FRAME_HEADER_LEN;
-            let payload_end = payload_start + payload_len as usize;
-            let checksum_end = payload_end + CHECKSUM_LEN;
-            if checksum_end > bytes.len() {
-                self.truncate_tail(frame_start)?;
-                break;
-            }
-            let payload = &bytes[payload_start..payload_end];
-            let checksum = blake3::hash(payload);
-            if checksum.as_bytes() != &bytes[payload_end..checksum_end] {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "asset transaction journal checksum mismatch",
-                ));
-            }
-            records.push(decode_payload(payload)?);
-            offset = checksum_end;
+        // Freeze work at admission even if a publisher keeps appending. Keep
+        // only decoded history plus one fixed frame, not a second full byte copy.
+        let (records, incomplete_tail) = read_records(file, metadata.len())?;
+        if repair_tail && let Some(offset) = incomplete_tail {
+            self.truncate_tail(offset)?;
         }
         Ok(records)
     }
@@ -291,17 +276,101 @@ impl TransactionJournal {
         frame.extend_from_slice(checksum.as_bytes());
 
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        #[cfg(test)]
+        crate::transaction::faults::check(
+            &self.path,
+            crate::transaction::faults::Point::JournalWrite,
+        )?;
+        #[cfg(test)]
+        if let Err(error) = crate::transaction::faults::check(
+            &self.path,
+            crate::transaction::faults::Point::JournalPartialWrite,
+        ) {
+            file.write_all(&frame[..frame.len() / 2])?;
+            return Err(error);
+        }
         file.write_all(&frame)?;
+        #[cfg(test)]
+        crate::transaction::faults::check(
+            &self.path,
+            crate::transaction::faults::Point::JournalSync,
+        )?;
         file.sync_all()?;
         Ok(())
     }
 
-    fn truncate_tail(&self, length: usize) -> Result<(), io::Error> {
+    /// Recovery must not infer durability from a complete readable frame. A
+    /// failed sync can leave precisely those bytes in the OS page cache.
+    pub(crate) fn sync(&self) -> io::Result<()> {
         let file = OpenOptions::new().write(true).open(&self.path)?;
-        file.set_len(length as u64)?;
+        #[cfg(test)]
+        crate::transaction::faults::check(
+            &self.path,
+            crate::transaction::faults::Point::JournalSync,
+        )?;
+        file.sync_all()?;
+        sync_parent(&self.path)
+    }
+
+    fn truncate_tail(&self, length: u64) -> Result<(), io::Error> {
+        let file = OpenOptions::new().write(true).open(&self.path)?;
+        file.set_len(length)?;
         file.sync_all()?;
         Ok(())
     }
+}
+
+/// The record vector is required by recovery's history validation. Raw byte
+/// buffering is constant; a short physical read of a previously complete frame
+/// is an error, not permission to truncate a concurrently changed journal.
+fn read_records(
+    reader: impl Read,
+    frozen_len: u64,
+) -> io::Result<(Vec<JournalRecord>, Option<u64>)> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    if frozen_len < FILE_MAGIC.len() as u64 {
+        return Err(invalid("asset transaction journal has invalid header"));
+    }
+    let mut reader = io::BufReader::new(reader.take(frozen_len));
+    let mut magic = [0; FILE_MAGIC.len()];
+    reader.read_exact(&mut magic)?;
+    if magic != FILE_MAGIC {
+        return Err(invalid("asset transaction journal has invalid header"));
+    }
+    let mut offset = FILE_MAGIC.len() as u64;
+    let mut records = Vec::new();
+    while offset < frozen_len {
+        let remaining = frozen_len - offset;
+        if remaining < FRAME_HEADER_LEN as u64 {
+            return Ok((records, Some(offset)));
+        }
+        let mut header = [0; FRAME_HEADER_LEN];
+        reader.read_exact(&mut header)?;
+        if &header[..4] != FRAME_MAGIC {
+            return Err(invalid("asset transaction journal has an invalid frame"));
+        }
+        let payload_len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        if payload_len != PAYLOAD_LEN && payload_len != LEGACY_PAYLOAD_LEN {
+            return Err(invalid(
+                "asset transaction journal has an invalid record length",
+            ));
+        }
+        let frame_len = FRAME_HEADER_LEN + payload_len + CHECKSUM_LEN;
+        if remaining < frame_len as u64 {
+            return Ok((records, Some(offset)));
+        }
+        let mut frame = [0; PAYLOAD_LEN + CHECKSUM_LEN];
+        reader.read_exact(&mut frame[..payload_len + CHECKSUM_LEN])?;
+        let payload = &frame[..payload_len];
+        if blake3::hash(payload).as_bytes() != &frame[payload_len..payload_len + CHECKSUM_LEN] {
+            return Err(invalid("asset transaction journal checksum mismatch"));
+        }
+        let record = decode_payload(payload)?;
+        records.try_reserve(1).map_err(io::Error::other)?;
+        records.push(record);
+        offset += frame_len as u64;
+    }
+    Ok((records, None))
 }
 
 fn encode_payload(record: JournalRecord) -> Vec<u8> {
@@ -534,6 +603,13 @@ fn decode_legacy_payload(payload: &[u8]) -> Result<JournalRecord, io::Error> {
 }
 
 fn sync_parent(path: &Path) -> Result<(), io::Error> {
+    #[cfg(test)]
+    if let Some(parent) = path.parent() {
+        crate::transaction::faults::check(
+            parent,
+            crate::transaction::faults::Point::DirectorySync,
+        )?;
+    }
     #[cfg(unix)]
     {
         if let Some(parent) = path.parent() {
@@ -545,4 +621,322 @@ fn sync_parent(path: &Path) -> Result<(), io::Error> {
         let _ = path;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    fn record() -> JournalRecord {
+        JournalRecord::Prepare {
+            transaction_id: TransactionId([7; 16]),
+            revision: BuildRevision(1),
+            expected_current: Some(BuildRevision(0)),
+            manifest_hash: ContentHash([9; 32]),
+            publication_hash: None,
+        }
+    }
+
+    fn frame(record: JournalRecord) -> Vec<u8> {
+        let payload = encode_payload(record);
+        let mut bytes = Vec::with_capacity(FRAME_SIZE);
+        bytes.extend_from_slice(FRAME_MAGIC);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes.extend_from_slice(blake3::hash(&payload).as_bytes());
+        bytes
+    }
+
+    fn prefix() -> Vec<u8> {
+        let mut bytes = FILE_MAGIC.to_vec();
+        bytes.extend(frame(record()));
+        bytes
+    }
+
+    fn committed_prefix() -> Vec<u8> {
+        let mut bytes = prefix();
+        bytes.extend(frame(JournalRecord::Commit {
+            transaction_id: TransactionId([7; 16]),
+            revision: BuildRevision(1),
+            manifest_hash: ContentHash([9; 32]),
+            publication_hash: None,
+        }));
+        bytes
+    }
+
+    fn binding() -> CommittedBinding {
+        CommittedBinding {
+            id: TransactionId([7; 16]),
+            manifest_hash: ContentHash([9; 32]),
+            previous_revision: Some(BuildRevision(0)),
+            publication_hash: None,
+        }
+    }
+
+    #[test]
+    fn binding_query_physical_short_reads_never_become_absent_or_committed_evidence() {
+        let mut later = committed_prefix();
+        later.extend(frame(JournalRecord::Prepare {
+            transaction_id: TransactionId([8; 16]),
+            revision: BuildRevision(2),
+            expected_current: Some(BuildRevision(1)),
+            manifest_hash: ContentHash([10; 32]),
+            publication_hash: None,
+        }));
+        for (case, bytes) in [
+            ("prepare", prefix()),
+            ("commit", committed_prefix()),
+            ("later revision", later),
+        ] {
+            for available in 0..bytes.len() {
+                // Admission claimed every frame was complete; the reader
+                // deterministically loses bytes afterward, including at exact
+                // header/frame boundaries and after a valid target Commit.
+                for target in [BuildRevision(1), BuildRevision(99)] {
+                    let error = read_committed_binding_prefix(
+                        io::Cursor::new(&bytes[..available]),
+                        bytes.len() as u64,
+                        target,
+                    )
+                    .unwrap_err();
+                    assert_eq!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof,
+                        "{case}: available {available}, target {target:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binding_query_admitted_partial_frame_still_requires_its_complete_header() {
+        let complete = committed_prefix();
+        let tail = frame(record());
+        for admitted_tail in FRAME_HEADER_LEN..FRAME_SIZE {
+            for available_header in 0..FRAME_HEADER_LEN {
+                let mut bytes = complete.clone();
+                bytes.extend_from_slice(&tail[..available_header]);
+                assert_eq!(
+                    read_committed_binding_prefix(
+                        io::Cursor::new(bytes),
+                        (complete.len() + admitted_tail) as u64,
+                        BuildRevision(1),
+                    )
+                    .unwrap_err()
+                    .kind(),
+                    io::ErrorKind::UnexpectedEof,
+                    "admitted tail {admitted_tail}, available header {available_header}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binding_query_ignores_admitted_incomplete_tails_without_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("transactions/journal.bin");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tail = frame(record());
+        for (complete, expected) in [
+            (FILE_MAGIC.to_vec(), None),
+            (prefix(), None),
+            (committed_prefix(), Some(binding())),
+        ] {
+            for length in 0..FRAME_SIZE {
+                let mut bytes = complete.clone();
+                bytes.extend_from_slice(&tail[..length]);
+                fs::write(&path, &bytes).unwrap();
+                assert_eq!(
+                    read_committed_binding(directory.path(), BuildRevision(1)).unwrap(),
+                    expected,
+                    "prefix {}, tail {length}",
+                    complete.len()
+                );
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn binding_query_accepts_fragmented_reads_but_never_reads_beyond_admission() {
+        struct OneByte<R>(R);
+        impl<R: Read> Read for OneByte<R> {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                let length = output.len().min(1);
+                self.0.read(&mut output[..length])
+            }
+        }
+        let mut bytes = committed_prefix();
+        let admitted = bytes.len() as u64;
+        bytes.extend(vec![0xff; FRAME_SIZE]);
+        let mut reader = io::Cursor::new(bytes);
+        assert_eq!(
+            read_committed_binding_prefix(OneByte(&mut reader), admitted, BuildRevision(1))
+                .unwrap(),
+            Some(binding())
+        );
+        assert_eq!(reader.position(), admitted);
+        let full_len = reader.get_ref().len() as u64;
+        reader.set_position(0);
+        assert_eq!(
+            read_committed_binding_prefix(OneByte(&mut reader), full_len, BuildRevision(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn binding_query_rejects_corrupt_complete_tail_even_after_target_commit() {
+        for position in [0, 4, FRAME_HEADER_LEN, FRAME_SIZE - 1] {
+            let mut bytes = committed_prefix();
+            let mut corrupt = frame(record());
+            corrupt[position] ^= 0xff;
+            bytes.extend(corrupt);
+            assert_eq!(
+                read_committed_binding_prefix(
+                    io::Cursor::new(&bytes),
+                    bytes.len() as u64,
+                    BuildRevision(1),
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_prefix_is_frozen_even_when_the_reader_appends() {
+        struct AppendingReader {
+            file: File,
+            path: PathBuf,
+            append: Option<Vec<u8>>,
+            consumed: u64,
+        }
+        impl Read for AppendingReader {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if let Some(bytes) = self.append.take() {
+                    OpenOptions::new()
+                        .append(true)
+                        .open(&self.path)?
+                        .write_all(&bytes)?;
+                }
+                let count = self.file.read(output)?;
+                self.consumed += count as u64;
+                Ok(count)
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("journal.bin");
+        let bytes = prefix();
+        fs::write(&path, &bytes).unwrap();
+        let mut reader = AppendingReader {
+            file: File::open(&path).unwrap(),
+            path: path.clone(),
+            append: Some(frame(record())),
+            consumed: 0,
+        };
+        let (records, incomplete) = read_records(&mut reader, bytes.len() as u64).unwrap();
+        assert_eq!(records, [record()]);
+        assert_eq!(incomplete, None);
+        assert_eq!(reader.consumed, bytes.len() as u64);
+        let journal = TransactionJournal { path };
+        assert_eq!(journal.scan().unwrap(), [record(), record()]);
+    }
+
+    #[test]
+    fn every_incomplete_tail_is_read_only_until_explicit_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path().join("journal.bin")).unwrap();
+        let complete = prefix();
+        let tail = frame(record());
+        for length in 1..tail.len() {
+            let mut bytes = complete.clone();
+            bytes.extend_from_slice(&tail[..length]);
+            fs::write(&journal.path, &bytes).unwrap();
+            assert_eq!(journal.scan().unwrap(), [record()], "tail length {length}");
+            assert_eq!(fs::read(&journal.path).unwrap(), bytes);
+            assert_eq!(journal.scan_recover().unwrap(), [record()]);
+            assert_eq!(fs::read(&journal.path).unwrap(), complete);
+        }
+    }
+
+    #[test]
+    fn complete_corruption_never_authorizes_tail_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = TransactionJournal::open(directory.path().join("journal.bin")).unwrap();
+        for position in [0, 4, FRAME_HEADER_LEN, FRAME_SIZE - 1] {
+            let mut corrupt = frame(record());
+            corrupt[position] ^= 0xff;
+            let mut bytes = prefix();
+            bytes.extend(corrupt);
+            fs::write(&journal.path, &bytes).unwrap();
+            assert_eq!(
+                journal.scan().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                journal.scan_recover().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&journal.path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn physical_short_read_of_admitted_complete_frame_is_an_error() {
+        let complete = prefix();
+        for missing in [1, CHECKSUM_LEN, FRAME_SIZE] {
+            let reader = io::Cursor::new(&complete[..complete.len() - missing]);
+            assert_eq!(
+                read_records(reader, complete.len() as u64)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_declared_lengths_fail_before_reading_payload() {
+        for length in [0, 1, PAYLOAD_LEN as u32 + 1, u32::MAX] {
+            let mut bytes = FILE_MAGIC.to_vec();
+            bytes.extend_from_slice(FRAME_MAGIC);
+            bytes.extend_from_slice(&length.to_le_bytes());
+            let admitted = bytes.len() as u64;
+            assert_eq!(
+                read_records(io::Cursor::new(bytes), admitted)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn empty_history_and_invalid_file_headers_are_distinct() {
+        assert_eq!(
+            read_records(io::Cursor::new(FILE_MAGIC), FILE_MAGIC.len() as u64).unwrap(),
+            (Vec::new(), None)
+        );
+        for length in 0..FILE_MAGIC.len() {
+            assert_eq!(
+                read_records(io::Cursor::new(FILE_MAGIC), length as u64)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            read_records(
+                io::Cursor::new(vec![0; FILE_MAGIC.len()]),
+                FILE_MAGIC.len() as u64
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

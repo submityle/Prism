@@ -236,22 +236,83 @@ impl GpuResidentManifestAsset {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| self.invalid_range(offset, len))?;
-        if offset > self.entry.raw_len || end > self.entry.raw_len {
-            return Err(self.invalid_range(offset, len));
+        self.read_ranges_resident(&[offset..end], admission)?
+            .pop()
+            .ok_or_else(|| ContainerError::InvalidDecodeReport.into())
+    }
+
+    /// Reads one asset-relative batch, preserving order, duplicates and empties.
+    ///
+    /// All asset bounds and translations are checked before decoding. The
+    /// complete batch shares one admission policy and each touched physical
+    /// block is decoded only once, even when several asset ranges overlap it.
+    pub fn read_ranges_resident(
+        &self,
+        ranges: &[core::ops::Range<u64>],
+        admission: prism_gdeflate_gpu::DeflateBatchLimits,
+    ) -> Result<Vec<GpuResidentAssetRange>, ManifestReadError> {
+        let mut output_bytes = 0u64;
+        for range in ranges {
+            let len = range
+                .end
+                .checked_sub(range.start)
+                .ok_or_else(|| self.invalid_range(range.start, 0))?;
+            if range.end > self.entry.raw_len {
+                return Err(self.invalid_range(range.start, len));
+            }
+            self.entry
+                .raw_offset
+                .checked_add(range.end)
+                .ok_or_else(|| self.invalid_range(range.start, len))?;
+            output_bytes = output_bytes
+                .checked_add(len)
+                .ok_or(ContainerError::IntegerOverflow)?;
         }
-        let chunk_offset = self
-            .entry
-            .raw_offset
-            .checked_add(offset)
-            .ok_or_else(|| self.invalid_range(offset, len))?;
-        self.payload
-            .read_range_resident(chunk_offset, len, admission)
-            .map(|blocks| GpuResidentAssetRange {
+        let budget = self.payload.budget();
+        let limits = budget.limits();
+        limits.check("output bytes", output_bytes, limits.max_output_bytes)?;
+        let descriptor_bytes = u64::try_from(ranges.len())
+            .map_err(|_| ContainerError::IntegerOverflow)?
+            .checked_mul(
+                (size_of::<core::ops::Range<u64>>() + size_of::<GpuResidentAssetRange>()) as u64,
+            )
+            .ok_or(ContainerError::IntegerOverflow)?;
+        // Keep wrapper/translation storage reserved across the inner batch;
+        // it shares the payload's immutable budget, not a per-range allowance.
+        let _reservation = budget.reserve(descriptor_bytes)?;
+        let mut translated = Vec::new();
+        let mut results = Vec::new();
+        translated
+            .try_reserve_exact(ranges.len())
+            .map_err(|_| ContainerError::BackendAllocationFailed)?;
+        results
+            .try_reserve_exact(ranges.len())
+            .map_err(|_| ContainerError::BackendAllocationFailed)?;
+        for range in ranges {
+            let start = self
+                .entry
+                .raw_offset
+                .checked_add(range.start)
+                .ok_or(ContainerError::IntegerOverflow)?;
+            let end = self
+                .entry
+                .raw_offset
+                .checked_add(range.end)
+                .ok_or(ContainerError::IntegerOverflow)?;
+            translated.push(start..end);
+        }
+        let blocks = self.payload.read_ranges_resident(&translated, admission)?;
+        if blocks.len() != ranges.len() {
+            return Err(ContainerError::InvalidDecodeReport.into());
+        }
+        for (range, blocks) in ranges.iter().zip(blocks) {
+            results.push(GpuResidentAssetRange {
                 logical_guid: self.logical_guid,
-                range: offset..end,
+                range: range.clone(),
                 blocks,
-            })
-            .map_err(ManifestReadError::Container)
+            });
+        }
+        Ok(results)
     }
 
     fn invalid_range(&self, offset: u64, len: u64) -> ManifestReadError {

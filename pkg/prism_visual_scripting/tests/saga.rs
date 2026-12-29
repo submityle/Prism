@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use std::collections::BTreeMap;
 use prism_visual_scripting::prelude::*;
+use std::collections::BTreeMap;
 
 fn spec(operation: &str) -> EffectSpec {
     EffectSpec {
@@ -25,18 +25,16 @@ fn compensation(operation: &str, input: i64) -> CompensationIntent {
 #[test]
 fn saga_compensates_committed_steps_in_reverse_order() {
     let mut saga = SagaState::new("order-7").unwrap();
-    assert!(
-        saga.commit_step(
+    assert!(saga
+        .commit_step(
             "reserve",
             "effect-reserve",
             Some(compensation("release", 7)),
         )
-        .unwrap()
-    );
-    assert!(
-        saga.commit_step("charge", "effect-charge", Some(compensation("refund", 7)),)
-            .unwrap()
-    );
+        .unwrap());
+    assert!(saga
+        .commit_step("charge", "effect-charge", Some(compensation("refund", 7)),)
+        .unwrap());
     saga.begin_compensation("shipping failed").unwrap();
     let first = saga.next_compensation().unwrap().unwrap();
     assert_eq!(first.step_id, "charge");

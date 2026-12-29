@@ -57,7 +57,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let position_radius = positions[index];
     let error_range = errors[index];
     let proxy_id = metadata[index].x;
-    var visible = 1u;
+    var visible = select(1u, 0u, (metadata[index].z & 1u) != 0u);
 
     for (var plane_index = 0u; plane_index < 6u; plane_index = plane_index + 1u) {
         let plane = params.frustum[plane_index];

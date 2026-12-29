@@ -13,7 +13,10 @@ use prism_ui::{
 };
 use prism_ui_component::Component;
 use prism_ui_component_kit::inputs::{SearchField, SearchFieldProps};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// One actual curve sample projected to logical canvas pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,8 +67,15 @@ pub struct BoundTimelinePanel {
     tangents: (Vec<f64>, Vec<f64>),
     playback_config: PlaybackConfig,
     playback_rate: PlaybackRate,
+    pub(crate) visible_targets: BTreeSet<TimelineKeySelection>,
+    pub(crate) tangent_handles: Vec<crate::TimelineTangentHandle>,
 }
 impl BoundTimelinePanel {
+    /// Actual Hermite handles, relative to the timeline:curve layout box.
+    #[must_use]
+    pub fn tangent_handles(&self) -> &[crate::TimelineTangentHandle] {
+        &self.tangent_handles
+    }
     /// Actual tree to mount or reconcile.
     #[must_use]
     pub fn element(&self) -> &Element {
@@ -207,6 +217,8 @@ pub(crate) fn build(
         tangents: (Vec::new(), Vec::new()),
         playback_config: controller.playback.config(),
         playback_rate: controller.playback.rate(),
+        visible_targets: BTreeSet::new(),
+        tangent_handles: Vec::new(),
     };
     let config = controller.playback.config();
     let status = controller.playback.status();
@@ -445,13 +457,16 @@ pub(crate) fn build(
                 key: key.id(),
             };
             let identity = format!("timeline:key:{}:{}", track.id().raw(), key.id().raw());
+            view.visible_targets.insert(target);
             view.bindings.insert(
                 (identity.clone(), UiTrigger::Select),
                 Recipe::Select(target),
             );
             lane = lane.child(
                 mark(
-                    window.x(key.tick()).clamp(0.0, window.width - 8.0),
+                    window
+                        .x(controller.preview_tick(target, key.tick()))
+                        .clamp(0.0, window.width - 8.0),
                     8.0,
                     8.0,
                     12.0,
@@ -600,7 +615,7 @@ pub(crate) fn build(
             let tick = window
                 .start
                 .saturating_add((u128::from(window.span) * index / 127) as u64);
-            if let Some(values) = track.sample(tick)? {
+            if let Some(values) = controller.preview_sample(track, tick)? {
                 view.curve.push(TimelineCurvePoint {
                     tick,
                     value: values[channel],
@@ -622,9 +637,16 @@ pub(crate) fn build(
         let scale = min.abs().max(max.abs()).max(1.0);
         let lower = min / scale;
         let upper = max / scale;
+        let captured = match controller.drag_preview() {
+            Some(crate::TimelineDragPreview::Tangent { handle, .. }) => Some(handle),
+            _ => None,
+        };
         let mut curve = canvas(window.width, 96.0).key_str("timeline:curve");
         for (index, point) in view.curve.iter_mut().enumerate() {
-            point.y = if lower == upper {
+            point.y = if let Some(handle) = captured {
+                (handle.anchor[1] - (point.value - key.values()[channel]) / handle.value_per_pixel)
+                    .clamp(4.0, 92.0) as f32
+            } else if lower == upper {
                 48.0
             } else {
                 (92.0 - (point.value / scale - lower) / (upper - lower) * 88.0) as f32
@@ -638,6 +660,108 @@ pub(crate) fn build(
                     "color.primary",
                 )
                 .key_str(format!("timeline:curve:{index}")),
+            );
+        }
+        let preview_tick = controller.preview_tick(target, key.tick());
+        if (window.start..=window.end()).contains(&preview_tick) {
+            let value = key.values()[channel];
+            let anchor_y = if lower == upper {
+                48.0
+            } else {
+                92.0 - (value / scale - lower) / (upper - lower) * 88.0
+            };
+            let value_per_pixel = captured.map_or_else(
+                || {
+                    if lower == upper {
+                        scale / 44.0
+                    } else {
+                        (scale / 88.0 * (upper - lower)).max(f64::MIN_POSITIVE)
+                    }
+                },
+                |handle| handle.value_per_pixel,
+            );
+            let ticks_per_pixel = window.span as f64 / f64::from(window.width);
+            let anchor = captured.map_or(
+                [
+                    f64::from(window.x(preview_tick)).clamp(4.0, f64::from(window.width) - 4.0),
+                    anchor_y.clamp(4.0, 92.0),
+                ],
+                |handle| handle.anchor,
+            );
+            for (side, name, sign, slope) in [
+                (
+                    crate::TimelineTangentSide::Incoming,
+                    "incoming",
+                    -1.0,
+                    key.incoming()[channel],
+                ),
+                (
+                    crate::TimelineTangentSide::Outgoing,
+                    "outgoing",
+                    1.0,
+                    key.outgoing()[channel],
+                ),
+            ] {
+                let slope = match controller.drag_preview() {
+                    Some(crate::TimelineDragPreview::Tangent { handle, slope })
+                        if handle.side == side =>
+                    {
+                        slope
+                    }
+                    _ => slope,
+                };
+                let dx = sign * 24.0;
+                let dy = (-slope / value_per_pixel * ticks_per_pixel * dx).clamp(-40.0, 40.0);
+                let position = [
+                    (anchor[0] + dx).clamp(4.0, f64::from(window.width) - 4.0),
+                    (anchor[1] + dy).clamp(4.0, 92.0),
+                ];
+                // No handle is published on the wrong side or at a singular dx.
+                if (position[0] - anchor[0]) * sign < 2.0 || !value_per_pixel.is_finite() {
+                    continue;
+                }
+                view.tangent_handles.push(crate::TimelineTangentHandle {
+                    side,
+                    target,
+                    channel,
+                    anchor,
+                    position,
+                    value_per_pixel,
+                    ticks_per_pixel,
+                });
+                for index in 1..8 {
+                    let amount = f64::from(index) / 8.0;
+                    curve = curve.child(
+                        mark(
+                            (anchor[0] + (position[0] - anchor[0]) * amount) as f32 - 1.0,
+                            (anchor[1] + (position[1] - anchor[1]) * amount) as f32 - 1.0,
+                            2.0,
+                            2.0,
+                            "color.text",
+                        )
+                        .key_str(format!("timeline:tangent:{name}:stem:{index}")),
+                    );
+                }
+                curve = curve.child(
+                    mark(
+                        position[0] as f32 - 4.0,
+                        position[1] as f32 - 4.0,
+                        8.0,
+                        8.0,
+                        "color.text",
+                    )
+                    .key_str(format!("timeline:tangent:{name}")),
+                );
+            }
+            curve = curve.child(
+                mark(
+                    anchor[0] as f32 - 3.0,
+                    anchor[1] as f32 - 3.0,
+                    6.0,
+                    6.0,
+                    "color.primary",
+                )
+                .key_str("timeline:curve-anchor"),
             );
         }
         properties = properties

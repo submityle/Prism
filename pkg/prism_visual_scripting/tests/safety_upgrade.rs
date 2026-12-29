@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use prism_visual_scripting::prelude::*;
+use std::sync::Arc;
 
 #[test]
 fn static_report_surfaces_recursive_fork_and_unbounded_cost() {

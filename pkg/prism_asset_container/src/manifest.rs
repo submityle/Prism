@@ -15,11 +15,12 @@ use crate::{ManifestReadError, ManifestReader, OverlaySet};
 /// Eight-byte discriminator for runtime manifests.
 pub const MANIFEST_MAGIC: [u8; 8] = *b"PRSMAN\0\0";
 /// Current runtime manifest wire version.
-pub const MANIFEST_VERSION: u16 = 3;
+pub const MANIFEST_VERSION: u16 = 4;
 const HEADER_LEN: usize = 20;
 const CONTAINER_FIXED_LEN: usize = 50;
 const ROUTE_FIXED_LEN: usize = 38;
-const ROUTE_METADATA_FIXED_LEN: usize = 24;
+const ROUTE_METADATA_V3_FIXED_LEN: usize = 24;
+const ROUTE_METADATA_V4_FIXED_LEN: usize = 40;
 const HASH_LEN: usize = 32;
 
 /// One asset routing record. `container_guid` may differ from `guid` when an
@@ -43,6 +44,10 @@ pub struct ManifestRoute {
 /// values mean that the package has no additional admission requirement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestMetadata {
+    /// Stable artifact kind emitted by the asset cooker. Zero denotes a
+    /// route without build-time type metadata (for example, an overlay-derived
+    /// manifest).
+    pub kind: u128,
     /// Required route dependencies that must be available before this route.
     pub hard_dependencies: Vec<StableGuid>,
     /// Soft references that may be prefetched or installed later. Targets may
@@ -64,6 +69,7 @@ pub struct ManifestMetadata {
 impl Default for ManifestMetadata {
     fn default() -> Self {
         Self {
+            kind: 0,
             hard_dependencies: Vec::new(),
             optional_dependencies: Vec::new(),
             initial_residency: 0,
@@ -382,6 +388,7 @@ impl RuntimeManifest {
             out.push(0);
             out.extend_from_slice(&metadata.schema.to_le_bytes());
             out.extend_from_slice(&metadata.install_capabilities.to_le_bytes());
+            out.extend_from_slice(&metadata.kind.to_le_bytes());
             for dependency in metadata
                 .hard_dependencies
                 .iter()
@@ -413,7 +420,7 @@ impl RuntimeManifest {
             return Err(ManifestError::BadMagic);
         }
         let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
-        if version != 2 && version != MANIFEST_VERSION {
+        if version != 2 && version != 3 && version != MANIFEST_VERSION {
             return Err(ManifestError::UnsupportedVersion(version));
         }
         if bytes[10..12] != [0, 0] {
@@ -516,8 +523,13 @@ impl RuntimeManifest {
             let metadata = if version == 2 {
                 ManifestMetadata::default()
             } else {
+                let metadata_fixed_len = if version >= 4 {
+                    ROUTE_METADATA_V4_FIXED_LEN
+                } else {
+                    ROUTE_METADATA_V3_FIXED_LEN
+                };
                 let metadata_end = cursor
-                    .checked_add(ROUTE_METADATA_FIXED_LEN)
+                    .checked_add(metadata_fixed_len)
                     .ok_or(ManifestError::InvalidFormat)?;
                 let fixed = bytes
                     .get(cursor..metadata_end)
@@ -545,6 +557,11 @@ impl RuntimeManifest {
                 }
                 cursor = deps_end;
                 let metadata = ManifestMetadata {
+                    kind: if version >= 4 {
+                        u128::from_le_bytes(fixed[24..40].try_into().unwrap())
+                    } else {
+                        0
+                    },
                     hard_dependencies: dependencies[..hard_count].to_vec(),
                     optional_dependencies: dependencies[hard_count..].to_vec(),
                     initial_residency: fixed[8],

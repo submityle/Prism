@@ -85,6 +85,8 @@ pub struct FrameGraphPanelStats {
 /// An actual keyed Loom subtree plus exact publication/navigation fences.
 #[derive(Clone, Debug)]
 pub struct BoundFrameGraphPanel {
+    #[cfg(feature = "frame-graph-preview")]
+    preview: Option<crate::frame_graph_preview::BoundFrameGraphPreview>,
     element: Element,
     bindings: BTreeMap<String, Action>,
     passes: Vec<FrameGraphPassVisual>,
@@ -96,6 +98,11 @@ pub struct BoundFrameGraphPanel {
     pub(crate) stamp: Arc<()>,
 }
 impl BoundFrameGraphPanel {
+    /// Actual texture inspector subtree and optional real image publication.
+    #[cfg(feature = "frame-graph-preview")]
+    pub fn preview(&self) -> Option<&crate::frame_graph_preview::BoundFrameGraphPreview> {
+        self.preview.as_ref()
+    }
     /// Mount/reconcile this retained subtree into a native dock body.
     pub fn element(&self) -> &Element {
         &self.element
@@ -144,6 +151,8 @@ impl BoundFrameGraphPanel {
 
 pub(crate) fn build(c: &FrameGraphPanelController) -> BoundFrameGraphPanel {
     let mut v = BoundFrameGraphPanel {
+        #[cfg(feature = "frame-graph-preview")]
+        preview: None,
         element: Element::box_(),
         bindings: BTreeMap::new(),
         passes: Vec::new(),
@@ -432,6 +441,26 @@ pub(crate) fn build(c: &FrameGraphPanelController) -> BoundFrameGraphPanel {
             input_version: a.input_version,
             output_version: a.output_version,
         });
+        #[cfg(feature = "frame-graph-preview")]
+        if matches!(
+            r.resources()[a.resource as usize].layout,
+            CapturedResourceLayout::Texture {
+                dimension: 2,
+                samples: 1,
+                ..
+            }
+        ) {
+            root = root.child(button(
+                &mut v,
+                &format!("{base}:preview"),
+                "Preview pass texture",
+                Some(Action::Preview {
+                    pass,
+                    resource: a.resource,
+                }),
+                false,
+            ));
+        }
     }
     v.stats.visible[3] = v.accesses.len();
     root = root.child(pager(c, &mut v, Page::Budgets, "budgets"));
@@ -498,6 +527,12 @@ pub(crate) fn build(c: &FrameGraphPanelController) -> BoundFrameGraphPanel {
         });
     }
     v.stats.visible[4] = v.budgets.len();
+    #[cfg(feature = "frame-graph-preview")]
+    {
+        let preview = c.preview.build();
+        root = root.child(preview.element().clone());
+        v.preview = Some(preview);
+    }
     v.element = root;
     v
 }

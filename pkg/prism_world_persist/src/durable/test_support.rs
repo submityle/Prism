@@ -21,13 +21,13 @@ pub(crate) fn read_journal_bytes(journal: &mut FileJournal) -> Vec<u8> {
 
 #[test]
 fn inspecting_locked_journal_preserves_non_eof_cursor_and_lock() {
-    use super::{encode_record, journal_header, JournalError};
+    use super::{encode_batch, journal_header, JournalError};
     use crate::durable_tests::{temporary_path, transaction};
 
     let path = temporary_path("locked-inspection");
     let first = transaction(104, 1, 0, 10);
     let mut expected = journal_header().to_vec();
-    expected.extend_from_slice(&encode_record(&first).unwrap());
+    expected.extend_from_slice(&encode_batch(core::slice::from_ref(&first), 0).unwrap());
     let mut journal = FileJournal::open(&path).unwrap();
     journal.append(first).unwrap();
 

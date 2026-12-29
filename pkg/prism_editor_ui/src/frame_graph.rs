@@ -75,6 +75,14 @@ pub enum FrameGraphSelection {
 /// Host commands and exact bound semantic activations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameGraphPanelAction {
+    /// Inspect a texture at this exact real pass access.
+    #[cfg(feature = "frame-graph-preview")]
+    Preview {
+        /// Original pass table index.
+        pass: u32,
+        /// Original resource table index.
+        resource: u32,
+    },
     /// Select a real pass and reveal its accesses/relationships.
     Pass(u32),
     /// Select a real resource and reveal its users/relationships.
@@ -94,6 +102,9 @@ pub enum FrameGraphPanelAction {
 /// Rejection before publication or navigation state changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameGraphPanelError {
+    /// Texture inspection admission or exact-capture validation failed.
+    #[cfg(feature = "frame-graph-preview")]
+    Preview(crate::frame_graph_preview::FrameGraphPreviewError),
     /// Page sizes must be nonzero and no larger than the hard row cap.
     InvalidLimits,
     /// Published report exceeds independent UI admission bounds.
@@ -114,8 +125,11 @@ impl std::fmt::Display for FrameGraphPanelError {
 }
 impl std::error::Error for FrameGraphPanelError {}
 
-/// UI state only: no recorder, renderer, GPU buffer or capture device is owned.
+/// Retained panel state. With frame-graph-preview, the preview controller can
+/// also own actual runtime submissions until their readback staging drains.
 pub struct FrameGraphPanelController {
+    #[cfg(feature = "frame-graph-preview")]
+    pub(crate) preview: crate::frame_graph_preview::FrameGraphPreviewController,
     pub(crate) report: Option<Arc<GraphCaptureReport>>,
     pub(crate) limits: FrameGraphPanelLimits,
     pub(crate) offsets: [usize; 5],
@@ -147,6 +161,8 @@ impl FrameGraphPanelController {
             return Err(FrameGraphPanelError::InvalidLimits);
         }
         Ok(Self {
+            #[cfg(feature = "frame-graph-preview")]
+            preview: crate::frame_graph_preview::FrameGraphPreviewController::default(),
             report: None,
             limits,
             offsets: [0; 5],
@@ -177,6 +193,8 @@ impl FrameGraphPanelController {
             .map(|p| p.node_ids().iter().map(|id| id.raw() as u32).collect())
             .unwrap_or_default();
         self.report = report;
+        #[cfg(feature = "frame-graph-preview")]
+        self.preview.clear();
         self.critical = critical;
         self.critical_passes = critical_passes;
         self.selection = None;
@@ -228,6 +246,22 @@ impl FrameGraphPanelController {
             .as_deref()
             .ok_or(FrameGraphPanelError::MissingTarget)?;
         match action {
+            #[cfg(feature = "frame-graph-preview")]
+            A::Preview { pass, resource } => {
+                let binding = prism_editor_profiler::gpu_preview::TexturePreviewBinding::new(
+                    self.report.as_ref().expect("checked report").clone(),
+                    pass,
+                    resource,
+                )
+                .map_err(|error| {
+                    FrameGraphPanelError::Preview(
+                        crate::frame_graph_preview::FrameGraphPreviewError::Capture(error),
+                    )
+                })?;
+                self.preview
+                    .select(binding, 0, 0)
+                    .map_err(FrameGraphPanelError::Preview)?;
+            }
             A::Pass(id) if id as usize >= r.passes().len() => {
                 return Err(FrameGraphPanelError::MissingTarget)
             }
@@ -240,7 +274,16 @@ impl FrameGraphPanelController {
             _ => {}
         }
         match action {
+            #[cfg(feature = "frame-graph-preview")]
+            A::Preview { pass, resource } => {
+                self.selection = Some(FrameGraphSelection::Resource(resource));
+                self.focus = Some(FrameGraphSelection::Pass(pass));
+                self.offsets[1] = reveal(resource as usize, self.limits.resources);
+                self.offsets[3] = 0;
+            }
             A::Pass(id) => {
+                #[cfg(feature = "frame-graph-preview")]
+                self.preview.clear();
                 self.selection = Some(FrameGraphSelection::Pass(id));
                 self.focus = self.selection;
                 self.offsets[0] = reveal(
@@ -254,13 +297,19 @@ impl FrameGraphPanelController {
                 self.offsets[3] = 0;
             }
             A::Resource(id) => {
+                #[cfg(feature = "frame-graph-preview")]
+                self.preview.clear();
                 self.selection = Some(FrameGraphSelection::Resource(id));
                 self.focus = self.selection;
                 self.offsets[1] = reveal(id as usize, self.limits.resources);
                 self.offsets[2] = 0;
                 self.offsets[3] = 0;
             }
-            A::Dependency(id) => self.selection = Some(FrameGraphSelection::Dependency(id)),
+            A::Dependency(id) => {
+                #[cfg(feature = "frame-graph-preview")]
+                self.preview.clear();
+                self.selection = Some(FrameGraphSelection::Dependency(id));
+            }
             A::Next(page) => {
                 let (count, size) = self.page_info(page);
                 let offset = &mut self.offsets[page.index()];
@@ -276,6 +325,8 @@ impl FrameGraphPanelController {
                 self.offsets[2] = 0;
             }
             A::ClearSelection => {
+                #[cfg(feature = "frame-graph-preview")]
+                self.preview.clear();
                 self.selection = None;
                 self.focus = None;
                 self.offsets[2] = 0;

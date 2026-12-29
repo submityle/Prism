@@ -5,16 +5,21 @@
 //! the authoring model and its compile report.
 
 use super::*;
+use prism_render_material::state_graph::{
+    MaterialStateGraph, MaterialStateKey, MaterialStateKind, MaterialStateValue,
+    MaterialStateValues,
+};
 use prism_render_material::ClosureSchemaId;
 use prism_render_material_authoring::compile_report::{
     CompileBudgetDecision, CompileBudgetStatus, CompileDecision, CompileObservation, CompileReport,
     CompileReportProfile, CompileResource,
 };
 use prism_render_material_authoring::{
-    AuthoringSession, Document, ExteriorMedium, LayerParameter, LayerParameterValue, LayerSpec,
-    LayerStack, LayerStackError, LayerStackPreview, LayerStackPublishError,
-    LayerStackPublishRejection, LayerStackValidationIssue, LayerStackValidationOptions,
-    LayerStackValidationReport, LayerStackValidationStatus, LayerStackWorkbench, SurfaceIdentity,
+    sample_and_apply, AuthoringSession, Document, ExteriorMedium, LayerParameter,
+    LayerParameterValue, LayerSpec, LayerStack, LayerStackError, LayerStackPreview,
+    LayerStackPublishError, LayerStackPublishRejection, LayerStackValidationIssue,
+    LayerStackValidationOptions, LayerStackValidationReport, LayerStackValidationStatus,
+    LayerStackWorkbench, StateBinding, StateBindingPrecedence, StateBindingSet, SurfaceIdentity,
     MAX_IDENTITY_BYTES,
 };
 use prism_render_shading::layered::LayeredSurfaceProvider;
@@ -74,6 +79,22 @@ const LAYERED_COST_RESOURCES: [(&str, CompileResource); 5] = [
 ];
 const ROUGHNESS_STEP: f32 = 0.1;
 const DEFAULT_VALIDATION_TIME_BUDGET: Duration = Duration::from_secs(5);
+const STATE_TIME_KEY: &str = "material:state:time";
+const STATE_TIME_UP_KEY: &str = "material:state:time-up";
+const STATE_TIME_DOWN_KEY: &str = "material:state:time-down";
+const STATE_BINDING_ADD_KEY: &str = "material:state:add";
+const STATE_BINDING_CLEAR_KEY: &str = "material:state:clear";
+/// Milliseconds one timeline step button advances the cursor.
+const STATE_TIME_STEP_MS: u64 = 100;
+/// Upper bound on the cursor, so stepping never wraps and the summary stays
+/// readable; an hour of state time is far beyond any authoring preview.
+pub(crate) const STATE_TIME_MAX_MS: u64 = 3_600_000;
+/// Demo binding range for wetness onto interface roughness: dry to standing
+/// water. Roughness is normalized, so the parameter's own `[0, 1]` descriptor
+/// range is exactly this interval.
+pub(crate) const STATE_BINDING_ROUGHNESS_RANGE: (f32, f32) = (0.0, 1.0);
+/// Timeline position at which the built-in demo graph reaches full wetness.
+const STATE_DEMO_WETNESS_MS: u64 = 1_000;
 
 /// Mountable panel over one material layer-stack workbench.
 ///
@@ -91,6 +112,9 @@ pub struct MaterialLayerStackPanel {
     validation_error: Option<String>,
     validated_revision: Option<u64>,
     publish_dir: Option<PathBuf>,
+    state_graph: Option<MaterialStateGraph>,
+    state_bindings: StateBindingSet,
+    state_time_ms: u64,
 }
 
 /// Outcome of one [`MaterialLayerStackPanel::publish`] run.
@@ -147,6 +171,9 @@ impl MaterialLayerStackPanel {
             validation_error: None,
             validated_revision: None,
             publish_dir: None,
+            state_graph: Some(default_state_graph()),
+            state_bindings: StateBindingSet::new(),
+            state_time_ms: 0,
         }
     }
 
@@ -224,6 +251,29 @@ impl MaterialLayerStackPanel {
     #[must_use]
     pub fn status(&self) -> &str {
         &self.status
+    }
+
+    /// Current state-timeline cursor in milliseconds.
+    #[must_use]
+    pub fn state_time_ms(&self) -> u64 {
+        self.state_time_ms
+    }
+
+    /// State bindings currently driving the previewed stack.
+    #[must_use]
+    pub fn state_bindings(&self) -> &StateBindingSet {
+        &self.state_bindings
+    }
+
+    /// Replaces the state graph behind the timeline; `None` disables it, after
+    /// which time steps report a status line instead of driving anything.
+    pub fn set_state_graph(&mut self, graph: Option<MaterialStateGraph>) {
+        self.state_graph = graph;
+    }
+
+    /// Owning access to the state graph, for callers that want to author keys.
+    pub fn state_graph_mut(&mut self) -> Option<&mut MaterialStateGraph> {
+        self.state_graph.as_mut()
     }
 
     /// Current validated stack snapshot.
@@ -877,6 +927,186 @@ impl MaterialLayerStackPanel {
         }
         Ok(())
     }
+
+    /// State values sampled at the current cursor, or `None` when the timeline
+    /// is not configured.
+    fn state_sample(&self) -> Option<MaterialStateValues> {
+        self.state_graph
+            .as_ref()
+            .map(|graph| graph.sample_at(self.state_time_ms))
+    }
+
+    /// The one-line timeline summary row.
+    fn state_summary(&self) -> String {
+        let Some(sampled) = self.state_sample() else {
+            return format!(
+                "state: unconfigured (bindings: {})",
+                self.state_bindings.len()
+            );
+        };
+        format!(
+            "state: t={}ms wetness={:.3} snow={:.3} (bindings: {})",
+            self.state_time_ms,
+            sampled.get(MaterialStateKind::Wetness),
+            sampled.get(MaterialStateKind::Snow),
+            self.state_bindings.len(),
+        )
+    }
+
+    /// One row per binding, in canonical `(layer, parameter)` order.
+    ///
+    /// `layer_ids` is indexed by the binding's layer index; an index the stack
+    /// no longer has is spelled out rather than silently dropped, because a
+    /// stale binding is exactly what an author needs to see.
+    fn state_binding_lines(&self, layer_ids: &[&str]) -> Vec<String> {
+        let mut ordered: Vec<&StateBinding> = self.state_bindings.iter().collect();
+        ordered.sort_by_key(|binding| (binding.layer(), binding.parameter()));
+        ordered
+            .into_iter()
+            .map(|binding| {
+                let layer = layer_ids.get(binding.layer()).map_or_else(
+                    || format!("<missing #{}>", binding.layer()),
+                    |id| (*id).to_owned(),
+                );
+                // A dynamic target is reachable by a runtime override slot, so
+                // the row must say the baked value may lose at draw time.
+                let shadow = if binding.is_shadowable() {
+                    " (runtime override may win)"
+                } else {
+                    ""
+                };
+                format!(
+                    "state binding {} -> layer {} {} [{:.3}, {:.3}]{shadow}",
+                    state_kind_name(binding.kind()),
+                    layer,
+                    binding.parameter().name(),
+                    binding.range().0,
+                    binding.range().1,
+                )
+            })
+            .collect()
+    }
+
+    /// Moves the cursor by `delta_ms` and re-drives the bound parameters.
+    fn step_state_time(&mut self, delta_ms: i64) -> Result<(), String> {
+        let stepped = if delta_ms < 0 {
+            self.state_time_ms.saturating_sub(delta_ms.unsigned_abs())
+        } else {
+            self.state_time_ms
+                .saturating_add(delta_ms.unsigned_abs())
+                .min(STATE_TIME_MAX_MS)
+        };
+        self.set_state_time(stepped)
+    }
+
+    /// Samples the graph at `time_ms` and writes every bound value into the
+    /// stack through the workbench, so the preview follows the state exactly as
+    /// it follows a hand edit: the change is a real, undoable, dirtying edit and
+    /// the revision moves with it.
+    ///
+    /// Parameters the state did not change are left untouched, so a step that
+    /// samples the same value does not manufacture a revision.
+    fn set_state_time(&mut self, time_ms: u64) -> Result<(), String> {
+        let time_ms = time_ms.min(STATE_TIME_MAX_MS);
+        let authored = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?;
+        let driven = {
+            let Some(graph) = self.state_graph.as_ref() else {
+                return Err("no state graph is configured for this panel".to_owned());
+            };
+            sample_and_apply(&authored, graph, &self.state_bindings, time_ms)
+                .map_err(|error| error.to_string())?
+        };
+        let mut driven_values = Vec::new();
+        for binding in self.state_bindings.iter() {
+            let Some(layer) = driven.layers().get(binding.layer()) else {
+                continue;
+            };
+            let id = layer.id().to_owned();
+            let value = driven
+                .parameter(&id, binding.parameter())
+                .map_err(|error| error.to_string())?;
+            driven_values.push((id, binding.parameter(), value));
+        }
+        let mut edited = 0_usize;
+        for (id, parameter, value) in driven_values {
+            if authored
+                .parameter(&id, parameter)
+                .map_err(|error| error.to_string())?
+                == value
+            {
+                continue;
+            }
+            self.workbench
+                .set_parameter(&id, parameter, value)
+                .map_err(|error| error.to_string())?;
+            edited += 1;
+        }
+        self.state_time_ms = time_ms;
+        self.status = format!(
+            "state t={time_ms}ms: {} binding(s), {edited} parameter(s) driven",
+            self.state_bindings.len(),
+        );
+        Ok(())
+    }
+
+    /// Binds the selected layer's interface roughness to wetness over
+    /// [`STATE_BINDING_ROUGHNESS_RANGE`].
+    ///
+    /// Roughness is a runtime-overridden parameter, so the demo binding declares
+    /// [`StateBindingPrecedence::RuntimeOverrideWins`]: the sampled value is
+    /// baked into the preview and a published override still wins at draw time.
+    fn add_state_binding(&mut self) -> Result<(), String> {
+        if self.state_graph.is_none() {
+            return Err("no state graph is configured for this panel".to_owned());
+        }
+        let Some(selected) = self.workbench.selected_layer().map(str::to_owned) else {
+            return Err("select a layer before binding its roughness".to_owned());
+        };
+        let stack = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?;
+        let Some(index) = stack.layer_index(&selected) else {
+            return Err(format!("the selected layer '{selected}' is gone"));
+        };
+        let binding = StateBinding::new_with_precedence(
+            MaterialStateKind::Wetness,
+            index,
+            LayerParameter::InterfaceRoughness,
+            STATE_BINDING_ROUGHNESS_RANGE,
+            StateBindingPrecedence::RuntimeOverrideWins,
+        )
+        .map_err(|error| error.to_string())?;
+        self.state_bindings
+            .push(binding)
+            .map_err(|error| error.to_string())?;
+        self.set_state_time(self.state_time_ms)?;
+        self.status = format!(
+            "bound wetness -> layer {selected} interface_roughness [{:.3}, {:.3}] \
+             (runtime override may win)",
+            STATE_BINDING_ROUGHNESS_RANGE.0, STATE_BINDING_ROUGHNESS_RANGE.1,
+        );
+        Ok(())
+    }
+
+    /// Drops every state binding.
+    ///
+    /// The last sampled values stay in the stack: the timeline writes through
+    /// the workbench, so clearing stops future driving rather than rewinding
+    /// history (undo does that).
+    fn clear_state_bindings(&mut self) {
+        let removed = self.state_bindings.len();
+        if removed == 0 {
+            self.status = "no state bindings to clear".to_owned();
+            return;
+        }
+        self.state_bindings = StateBindingSet::new();
+        self.status =
+            format!("cleared {removed} state binding(s); driven values stay in the stack");
+    }
 }
 
 impl DesktopPanel for MaterialLayerStackPanel {
@@ -1117,6 +1347,30 @@ impl DesktopPanel for MaterialLayerStackPanel {
             row = row.child(Element::text(format!("parameters: {parameters}")));
             root = root.child(row);
         }
+        root = root.child(Element::text(self.state_summary()));
+        let mut state_row = Element::box_()
+            .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
+            .style(StyleProp::AlignItems, StyleValue::keyword(Keyword::Center))
+            .style(StyleProp::ColumnGap, StyleValue::px(6.0));
+        for (key, label, width) in [
+            (STATE_TIME_DOWN_KEY, "-100ms", 64.0),
+            (STATE_TIME_UP_KEY, "+100ms", 64.0),
+            (STATE_BINDING_ADD_KEY, "Bind roughness", 112.0),
+            (STATE_BINDING_CLEAR_KEY, "Clear bindings", 104.0),
+        ] {
+            state_row = state_row.child(button(key, label, width));
+            bindings.push((key.to_owned(), UiTrigger::Activate));
+        }
+        state_row = state_row.child(edit_field(
+            STATE_TIME_KEY,
+            format!("time ms: {}", self.state_time_ms),
+        ));
+        bindings.push((STATE_TIME_KEY.to_owned(), UiTrigger::Commit));
+        root = root.child(state_row);
+        let layer_ids: Vec<&str> = view.layers.iter().map(|layer| layer.id.as_str()).collect();
+        for line in self.state_binding_lines(&layer_ids) {
+            root = root.child(Element::text(line));
+        }
         if view.preview.costs.is_empty() {
             root = root.child(Element::text("costs: none"));
         } else {
@@ -1326,6 +1580,11 @@ impl DesktopPanel for MaterialLayerStackPanel {
                 delta: f32,
             },
             ExteriorField(&'static str),
+            StateTimeUp,
+            StateTimeDown,
+            StateTime,
+            StateAdd,
+            StateClear,
         }
         let action = match target {
             INSERT_TOP_KEY => Action::InsertTop,
@@ -1338,6 +1597,11 @@ impl DesktopPanel for MaterialLayerStackPanel {
             PUBLISH_KEY => Action::Publish(None),
             SUBSTRATE_SCHEMA_KEY => Action::SubstrateSchema,
             SUBSTRATE_HASH_KEY => Action::SubstrateHash,
+            STATE_TIME_UP_KEY => Action::StateTimeUp,
+            STATE_TIME_DOWN_KEY => Action::StateTimeDown,
+            STATE_TIME_KEY => Action::StateTime,
+            STATE_BINDING_ADD_KEY => Action::StateAdd,
+            STATE_BINDING_CLEAR_KEY => Action::StateClear,
             _ => {
                 if let Some(rest) = target.strip_prefix(PUBLISH_DIR_PREFIX) {
                     if rest.is_empty() {
@@ -1469,6 +1733,17 @@ impl DesktopPanel for MaterialLayerStackPanel {
                 }
                 return Ok(());
             }
+            Action::StateTime => {
+                let UiEvent::Commit { value } = event else {
+                    self.status = format!("ignored event for {target}: expected Commit");
+                    return Ok(());
+                };
+                if let Err(error) = parse_unsigned(value).and_then(|time| self.set_state_time(time))
+                {
+                    self.fail(error);
+                }
+                return Ok(());
+            }
             _ => {}
         }
         if !matches!(event, UiEvent::Activate) {
@@ -1513,8 +1788,16 @@ impl DesktopPanel for MaterialLayerStackPanel {
             Action::ExteriorAbsorption { channel, delta } => {
                 self.step_exterior_absorption(channel, delta)
             }
+            Action::StateTimeUp => self.step_state_time(STATE_TIME_STEP_MS as i64),
+            Action::StateTimeDown => self.step_state_time(-(STATE_TIME_STEP_MS as i64)),
+            Action::StateAdd => self.add_state_binding(),
+            Action::StateClear => {
+                self.clear_state_bindings();
+                Ok(())
+            }
             Action::Parameter { .. } | Action::SubstrateSchema | Action::SubstrateHash => Ok(()),
             Action::ExteriorField(_) => Ok(()),
+            Action::StateTime => Ok(()),
         };
         if let Err(error) = result {
             self.fail(error);
@@ -1611,6 +1894,41 @@ fn short_parameter_name(name: &str) -> &str {
         "film_thickness" => "film_d",
         other => other,
     }
+}
+
+/// Stable lowercase spelling of a state kind, matching the MaterialX binding
+/// vocabulary the authoring crate writes.
+fn state_kind_name(kind: MaterialStateKind) -> &'static str {
+    match kind {
+        MaterialStateKind::Wetness => "wetness",
+        MaterialStateKind::Snow => "snow",
+        MaterialStateKind::Ice => "ice",
+        MaterialStateKind::Oxidation => "oxidation",
+        MaterialStateKind::Contamination => "contamination",
+        MaterialStateKind::Temperature => "temperature",
+        MaterialStateKind::Scratches => "scratches",
+        MaterialStateKind::Wear => "wear",
+        MaterialStateKind::Damage => "damage",
+    }
+}
+
+/// The built-in demo timeline: dry at `t=0`, fully wet at
+/// [`STATE_DEMO_WETNESS_MS`], holding afterwards.
+///
+/// The graph starts from the all-zero pose, so a rejected key would leave a
+/// flat dry timeline rather than panicking a panel constructor; the constants
+/// below are valid by inspection.
+fn default_state_graph() -> MaterialStateGraph {
+    let mut graph = MaterialStateGraph::new("state").expect("non-empty state graph name");
+    for (time_ms, wetness) in [(0_u64, 0.0_f32), (STATE_DEMO_WETNESS_MS, 1.0)] {
+        if let Ok(key) = MaterialStateKey::from_sparse(
+            time_ms,
+            &[MaterialStateValue::new(MaterialStateKind::Wetness, wetness)],
+        ) {
+            let _ = graph.push_key(key);
+        }
+    }
+    graph
 }
 
 fn parse_f32(value: &ActionValue) -> Result<f32, String> {

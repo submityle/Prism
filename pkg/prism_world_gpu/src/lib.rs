@@ -23,7 +23,7 @@ pub mod placement_rhi;
 
 pub use contract::{
     Cluster, FrustumPlane, ProxyInstance, VisibilityInput, VisibilityOutput, ERROR_QUANTUM,
-    LOD_THRESHOLDS,
+    LOD_THRESHOLDS, PROXY_FLAG_DISABLED,
 };
 pub use density::{density_dither_visible, DensityPolicy, DensityPolicyError};
 pub use packing::{ClusterSoa, ProxySoa, SoaBufferPack};
@@ -201,6 +201,17 @@ mod tests {
         assert_eq!(a.words()[0], 1);
         assert!(!b.visible);
         assert_eq!(b.words(), [0, 0, 0, 8]);
+    }
+
+    #[test]
+    fn disabled_proxy_flag_culls_without_changing_identity() {
+        let camera = input();
+        let mut proxy = ProxyInstance::new(19, 3, [0.0, 0.0, 2.0], 0.5, 1.0, 100.0);
+        proxy.flags = PROXY_FLAG_DISABLED;
+        let output = camera.evaluate(&proxy);
+        assert_eq!(output.words(), [0, 0, 0, 19]);
+        proxy.flags |= 1 << 7;
+        assert_eq!(camera.evaluate(&proxy).words(), [0, 0, 0, 19]);
     }
 
     #[test]

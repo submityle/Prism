@@ -784,8 +784,8 @@ fn sector_upload_compaction_stale_handles_and_unload_drive_real_pixels() {
 #[test]
 fn coordinator_cell_host_upload_and_indirect_draw_share_sector_lifecycle() {
     use prism_world_runtime::{
-        CancellationToken, CellProvider, CellReadRequest, LoadedCell, ManifestHeader,
-        ProxyCellHost, SceneHost, TraceEvent, WorldFrameCoordinator, CELL_HEADER_SIZE,
+        CancellationToken, CellProvider, CellReadRequest, GpuProxyCellHost, LoadedCell,
+        ManifestHeader, SceneHost, TraceEvent, WorldFrameCoordinator, CELL_HEADER_SIZE,
     };
     use prism_world_stream::{AabbI64, CellManifest, DemandSource, GlobalPos, StreamBudget};
 
@@ -852,7 +852,7 @@ fn coordinator_cell_host_upload_and_indirect_draw_share_sector_lifecycle() {
         max_actions: 1,
     };
     {
-        let mut coupled = ProxyCellHost::new(&mut host, sector.registry_mut(), decoder);
+        let mut coupled = GpuProxyCellHost::new(&mut host, &mut sector, decoder);
         let report = coordinator.plan_frame(
             &[DemandSource::new(manifest.sector, 0, 1, 10).unwrap()],
             &[manifest],
@@ -862,9 +862,13 @@ fn coordinator_cell_host_upload_and_indirect_draw_share_sector_lifecycle() {
         );
         assert_eq!((report.submitted, report.failed), (1, 0));
         assert!(coordinator.poll_io(&mut coupled));
+        assert_eq!(coupled.stage_upload().unwrap().proxies, 2);
+        coupled.write_camera(camera()).unwrap();
+        let mut encoder = ctx.device().create_command_encoder(&Default::default());
+        coupled.encode_visibility(camera(), &mut encoder).unwrap();
+        ctx.queue().submit(Some(encoder.finish()));
     }
     assert!(host.loaded.contains(&manifest.sector));
-    assert_eq!(sector.upload().unwrap().proxies, 2);
     let visible = draw.draw_sector(&ctx, &mut sector);
     assert_eq!(pixel(&visible, 16, 32), &[0, 255, 0, 255]);
     let handles = sector
@@ -874,7 +878,7 @@ fn coordinator_cell_host_upload_and_indirect_draw_share_sector_lifecycle() {
         .to_vec();
     // Eviction originates in the real stream policy, not a manual registry edit.
     {
-        let mut coupled = ProxyCellHost::new(&mut host, sector.registry_mut(), decoder);
+        let mut coupled = GpuProxyCellHost::new(&mut host, &mut sector, decoder);
         let report = coordinator.plan_frame(
             &[],
             &[manifest],
@@ -883,12 +887,12 @@ fn coordinator_cell_host_upload_and_indirect_draw_share_sector_lifecycle() {
             &mut coupled,
         );
         assert_eq!((report.actions, report.failed), (1, 0));
+        assert_eq!(coupled.stage_upload().unwrap().dense_count, 0);
     }
     assert!(host.loaded.is_empty());
     assert!(handles
         .iter()
         .all(|&handle| sector.registry().get(handle).is_none()));
-    assert_eq!(sector.upload().unwrap().dense_count, 0);
     assert!(draw
         .draw_sector(&ctx, &mut sector)
         .chunks_exact(4)

@@ -717,7 +717,8 @@ fn prefab_native_review_confirm_and_undo_apply_real_base_and_pin() {
 }
 
 fn capture() -> prism_editor_profiler::GraphCaptureReport {
-    use prism_render_architecture::{frame_graph::QueueClass, render_fabric::*};
+    use prism_render_architecture::render_fabric::*;
+    use prism_render_graph::frame_graph::QueueClass;
     static PASSES: [PassTemplate; 1] = [PassTemplate {
         id: PassKey(3),
         queue: QueueClass::Compute,

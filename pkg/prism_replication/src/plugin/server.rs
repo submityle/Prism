@@ -60,6 +60,9 @@ pub struct ServerReplication<S: ServerStrategy> {
     next_rpc_id: Option<u64>,
     pending_commands: VecDeque<QueuedInboundCommand>,
     inbound_delivery_acks: VecDeque<(u64, u64)>,
+    delivery_generation: Option<u64>,
+    highest_delivery_sequence: u64,
+    acknowledged_delivery_sequence: u64,
     next_inbound_command_id: Option<u64>,
     leased_inbound_command: Option<u64>,
     external_command_consumer: bool,
@@ -152,6 +155,9 @@ impl<S: ServerStrategy> ServerReplication<S> {
             next_rpc_id: Some(0),
             pending_commands: VecDeque::new(),
             inbound_delivery_acks: VecDeque::new(),
+            delivery_generation: None,
+            highest_delivery_sequence: 0,
+            acknowledged_delivery_sequence: 0,
             next_inbound_command_id: Some(0),
             leased_inbound_command: None,
             external_command_consumer: false,
@@ -527,6 +533,19 @@ impl<S: ServerStrategy> ServerReplication<S> {
                         );
                         break;
                     }
+                    if self.delivery_generation != Some(generation)
+                        || sequence > self.highest_delivery_sequence
+                        || sequence < self.acknowledged_delivery_sequence
+                    {
+                        self.reject(
+                            ProtocolError::MalformedMessage {
+                                channel: NetChannel::RpcReliable,
+                            },
+                            true,
+                        );
+                        break;
+                    }
+                    self.acknowledged_delivery_sequence = sequence;
                     self.inbound_delivery_acks.push_back((generation, sequence));
                 }
                 RpcEnvelope::Accept(_) | RpcEnvelope::Reject(_) => {
@@ -688,9 +707,39 @@ impl<S: ServerStrategy> ServerReplication<S> {
         if generation == 0 || sequence == 0 {
             return Err(MuxSendError::InvalidDeliveryIdentity);
         }
+        if self
+            .delivery_generation
+            .is_some_and(|current| current != generation)
+            || self
+                .highest_delivery_sequence
+                .checked_add(1)
+                .is_none_or(|expected| expected != sequence)
+        {
+            return Err(MuxSendError::InvalidDeliveryIdentity);
+        }
         let event = encode_delivery(generation, sequence, bytes);
         let result = self.mux.send(NetChannel::EventsReliable, &event);
-        self.record_send(result)
+        let outcome = self.record_send(result)?;
+        self.delivery_generation = Some(generation);
+        self.highest_delivery_sequence = sequence;
+        Ok(outcome)
+    }
+
+    /// Restore the application-delivery cursor for a resumed durable peer
+    /// before sending or pumping application traffic. The authority must
+    /// restore its matching outbox and generation from the same checkpoint.
+    pub fn restore_delivery_cursor(&mut self, generation: u64, acknowledged_sequence: u64) -> bool {
+        if generation == 0
+            || self.delivery_generation.is_some()
+            || self.highest_delivery_sequence != 0
+            || !self.inbound_delivery_acks.is_empty()
+        {
+            return false;
+        }
+        self.delivery_generation = Some(generation);
+        self.highest_delivery_sequence = acknowledged_sequence;
+        self.acknowledged_delivery_sequence = acknowledged_sequence;
+        true
     }
 
     /// Take the next client application-level cumulative delivery ACK.

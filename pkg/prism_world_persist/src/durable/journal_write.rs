@@ -1,11 +1,10 @@
 //! Shared production write path with a private I/O seam for fault injection.
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 
-use super::{encode_record, JournalError};
+use super::{encode_batch, JournalError};
 use crate::{AppendOnlyLog, Transaction};
 
 pub(super) trait JournalIo: Write + Seek {
@@ -52,7 +51,7 @@ impl JournalWriter {
     ) -> Result<(), JournalError> {
         self.ensure_writable()?;
         log.validate_append(&transaction)?;
-        let record = encode_record(&transaction)?;
+        let record = encode_batch(core::slice::from_ref(&transaction), log.next_sequence())?;
         if let Err(error) = self.write_durable(file, &record) {
             return Err(self.failed_append(file, error.into()));
         }
@@ -74,12 +73,11 @@ impl JournalWriter {
             return Ok(());
         }
         let mut candidate = log.clone();
-        let mut bytes = Vec::new();
         for transaction in transactions {
             candidate.validate_append(transaction)?;
-            bytes.extend_from_slice(&encode_record(transaction)?);
             candidate.append(transaction.clone())?;
         }
+        let bytes = encode_batch(transactions, log.next_sequence())?;
         if let Err(error) = self.write_durable(file, &bytes) {
             return Err(self.failed_append(file, error.into()));
         }

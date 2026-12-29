@@ -17,12 +17,14 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use prism_world_stream::{AabbI64, CellManifest, DemandSource, GlobalPos, SectorId};
-use prism_world_stream::{StreamBudget, StreamScheduler};
+use prism_world_stream::{
+    AabbI64, CellManifest, DataLayerId, DataLayerMask, DemandSource, GlobalPos, SectorId,
+    StreamBudget, StreamScheduler,
+};
 
 const MANIFESTS: usize = 10_000;
 const DEMANDS: usize = 16;
-const PASSES: usize = 8;
+const PASSES: usize = 32;
 
 struct CountingAllocator;
 
@@ -75,13 +77,20 @@ fn stats() -> AllocationStats {
 }
 
 fn workload() -> (Vec<DemandSource>, Vec<CellManifest>, u64) {
+    let available_layers = DataLayerMask::from_layers(&[
+        DataLayerId::new(1),
+        DataLayerId::new(3),
+        DataLayerId::new(7),
+    ])
+    .expect("benchmark layers are canonical");
     let mut demands = Vec::with_capacity(DEMANDS);
     for index in 0..DEMANDS {
         let center = SectorId::new(0, index as i64 * 97 - 700, 0, 0);
         demands.push(
             DemandSource::new(center, 10_000, 12_000, 100 + index as u16)
                 .expect("benchmark demand radii are ordered")
-                .with_prediction(SectorId::new(0, center.x + 1, 0, 0)),
+                .with_prediction(SectorId::new(0, center.x + 1, 0, 0))
+                .with_data_layers(available_layers),
         );
     }
 
@@ -104,7 +113,12 @@ fn workload() -> (Vec<DemandSource>, Vec<CellManifest>, u64) {
             content_version: 1,
             derived_hash: index as u128 ^ 0xA5A5,
             io_bytes,
-            data_layers: prism_world_stream::DataLayerMask::EMPTY,
+            data_layers: match index % 4 {
+                0 => DataLayerMask::EMPTY,
+                1 => DataLayerMask::from_bits(1 << 1),
+                2 => DataLayerMask::from_bits((1 << 1) | (1 << 3)),
+                _ => available_layers,
+            },
         });
         expected_bytes += io_bytes;
     }
@@ -139,49 +153,48 @@ fn main() {
     let (demands, manifests, expected_bytes) = workload();
     let _ = sample(&demands, &manifests);
 
-    let mut best = f64::INFINITY;
-    let mut best_actions = 0;
-    let mut best_bytes = 0;
-    let mut best_stats = AllocationStats {
-        allocations: 0,
-        allocated_bytes: 0,
-        deallocations: 0,
-        deallocated_bytes: 0,
-    };
+    let mut samples = Vec::with_capacity(PASSES);
     for _ in 0..PASSES {
-        let (elapsed, actions, admitted_bytes, allocation_stats) = sample(&demands, &manifests);
-        if elapsed < best {
-            best = elapsed;
-            best_actions = actions;
-            best_bytes = admitted_bytes;
-            best_stats = allocation_stats;
-        }
+        samples.push(sample(&demands, &manifests));
     }
+    samples.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let percentile = |percent: usize| -> &(f64, usize, u64, AllocationStats) {
+        let index = ((PASSES - 1) * percent + 99) / 100;
+        &samples[index]
+    };
+    let best = &samples[0];
+    let p50 = percentile(50);
+    let p95 = percentile(95);
+    let p99 = percentile(99);
 
     assert_eq!(
-        best_actions, MANIFESTS,
+        best.1, MANIFESTS,
         "all benchmark manifests must be admitted"
     );
     assert_eq!(
-        best_bytes, expected_bytes,
+        best.2, expected_bytes,
         "all benchmark bytes must be admitted"
     );
-    let solves_per_second = 1.0 / best;
-    let actions_per_second = best_actions as f64 / best;
+    let solves_per_second = 1.0 / p50.0;
+    let actions_per_second = p50.1 as f64 / p50.0;
     println!("prism_world_stream demand_solve");
     println!("  manifests       : {MANIFESTS}");
     println!("  demand sources  : {DEMANDS}");
-    println!("  best solve      : {:.3} ms", best * 1e3);
-    println!("  solves/s        : {:.2}", solves_per_second);
-    println!("  actions/s       : {:.2} M", actions_per_second / 1e6);
+    println!("  samples         : {PASSES}");
+    println!("  best solve      : {:.3} ms", best.0 * 1e3);
+    println!("  p50 solve       : {:.3} ms", p50.0 * 1e3);
+    println!("  p95 solve       : {:.3} ms", p95.0 * 1e3);
+    println!("  p99 solve       : {:.3} ms", p99.0 * 1e3);
+    println!("  p50 solves/s    : {:.2}", solves_per_second);
+    println!("  p50 actions/s   : {:.2} M", actions_per_second / 1e6);
     println!(
-        "  allocations     : {} ({:.1} KiB)",
-        best_stats.allocations,
-        best_stats.allocated_bytes as f64 / 1024.0
+        "  p50 allocations : {} ({:.1} KiB)",
+        p50.3.allocations,
+        p50.3.allocated_bytes as f64 / 1024.0
     );
     println!(
-        "  deallocations   : {} ({:.1} KiB)",
-        best_stats.deallocations,
-        best_stats.deallocated_bytes as f64 / 1024.0
+        "  p50 deallocs    : {} ({:.1} KiB)",
+        p50.3.deallocations,
+        p50.3.deallocated_bytes as f64 / 1024.0
     );
 }

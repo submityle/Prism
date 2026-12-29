@@ -149,7 +149,7 @@ fn terminal(args: &[String], exit: i32) -> Value {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events.len(), 2, "{text}");
+    assert!(events.len() >= 2, "{text}");
     for (sequence, event) in events.iter().enumerate() {
         assert_eq!(event["schema_version"], 1);
         assert_eq!(event["sequence"], sequence);
@@ -158,9 +158,10 @@ fn terminal(args: &[String], exit: i32) -> Value {
     }
     assert_eq!(events[0]["event"], "command_started");
     assert!(events[0]["result"].is_null());
-    assert_eq!(events[1]["exit_code"], exit);
+    let end = events.last().unwrap();
+    assert_eq!(end["exit_code"], exit);
     assert_eq!(
-        events[1]["event"],
+        end["event"],
         if exit == 0 {
             "command_succeeded"
         } else {
@@ -168,12 +169,12 @@ fn terminal(args: &[String], exit: i32) -> Value {
         }
     );
     if exit == 0 {
-        assert!(events[1]["error"].is_null());
+        assert!(end["error"].is_null());
     } else {
-        assert!(events[1]["result"].is_null());
-        assert!(events[1]["error"]["message"].as_str().unwrap().len() > 0);
+        assert!(end["result"].is_null());
+        assert!(end["error"]["message"].as_str().unwrap().len() > 0);
     }
-    events[1].clone()
+    end.clone()
 }
 fn success(args: &[String]) -> Value {
     terminal(args, 0)["result"].clone()

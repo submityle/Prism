@@ -33,7 +33,10 @@ mod structure;
 pub use budget::ControllerDocumentBudget;
 use budget::{BudgetState, CostPatch};
 use structure::StoredStructure;
-pub use structure::{ControllerAuthoringCommand, ControllerObject};
+pub use structure::{
+    ControllerAuthoringCommand, ControllerDuplicationMap, ControllerObject,
+    ControllerObjectDuplicator,
+};
 
 /// Resource bounds checked before committing controller state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,7 +287,7 @@ impl DocumentEdit {
             || self
                 .structure
                 .as_ref()
-                .is_some_and(|s| s.objects.contains_key(item))
+                .is_some_and(|s| s.touched_objects.contains(item))
     }
 }
 
@@ -597,6 +600,10 @@ impl EditorController {
                     return match command {
                         ControllerAuthoringCommand::Create(objects) => self.create_objects(objects),
                         ControllerAuthoringCommand::Delete(items) => self.delete_objects(&items),
+                        ControllerAuthoringCommand::Duplicate(rows) => self.duplicate_rows(&rows),
+                        ControllerAuthoringCommand::Reparent { rows, parent } => {
+                            self.reparent_rows(&rows, parent)
+                        }
                     };
                 }
             }
@@ -684,6 +691,13 @@ impl EditorController {
     #[must_use]
     pub const fn outliner(&self) -> &Outliner {
         &self.outliner
+    }
+
+    /// Returns the range-selection anchor row, not the set of selected rows.
+    /// Aliases may share an object identity while having distinct row identities.
+    #[must_use]
+    pub const fn outliner_anchor(&self) -> Option<OutlinerId> {
+        self.anchor
     }
 
     /// Borrows every loaded object and its actual schema registry for document

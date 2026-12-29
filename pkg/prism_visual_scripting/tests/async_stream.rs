@@ -1,13 +1,13 @@
 //! 异步 / 流式 / 取消 集成测试。
 
 use async_trait::async_trait;
+use prism_visual_scripting::prelude::*;
+use prism_visual_scripting::PinIndex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use prism_visual_scripting::PinIndex;
-use prism_visual_scripting::prelude::*;
 
 fn make_node(id: NodeId, def: &str) -> Node {
     Node {

@@ -9,11 +9,11 @@ use prism_editor_ui::{
     FrameGraphSelection as Selection, SelectionMode, UiEvent, MAX_FRAME_GRAPH_PAGE_ROWS,
 };
 use prism_render_architecture::{
-    frame_graph::{AccessKind, QueueClass, ResourceLifetime},
     memory::{FrameBudgetLedger, FrameWorkBudget},
     render_fabric::*,
 };
 use prism_render_graph::capacity::GraphLimits;
+use prism_render_graph::frame_graph::{AccessKind, QueueClass, ResourceLifetime};
 use prism_ui::{
     backend::RecordingBackend,
     layout::{AvailableSpace, Rect, Size},

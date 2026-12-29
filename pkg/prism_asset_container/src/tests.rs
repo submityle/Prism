@@ -2441,6 +2441,7 @@ fn runtime_manifest_persists_route_dependencies_and_delivery_metadata() {
         .set_metadata(
             root,
             ManifestMetadata {
+                kind: 0x5343_454e_455f_5445_5354,
                 hard_dependencies: vec![hard],
                 optional_dependencies: vec![optional],
                 initial_residency: 2,
@@ -2456,8 +2457,66 @@ fn runtime_manifest_persists_route_dependencies_and_delivery_metadata() {
     assert_eq!(decoded, manifest);
     assert_eq!(decoded.metadata(root).unwrap().schema, 9);
     assert_eq!(
+        decoded.metadata(root).unwrap().kind,
+        0x5343_454e_455f_5445_5354
+    );
+    assert_eq!(
         decoded.metadata(root).unwrap().hard_dependencies,
         vec![hard]
+    );
+}
+
+#[test]
+fn runtime_manifest_v2_v3_decode_compatibility_defaults_artifact_kind() {
+    let asset = guid("legacy-manifest-route");
+    let container_bytes = build(&[("legacy", b"payload")]);
+    let mut manifest = RuntimeManifest::new();
+    manifest
+        .insert(ManifestRoute {
+            guid: asset,
+            container_name: "legacy".into(),
+            priority: 0,
+            container_guid: asset,
+        })
+        .unwrap();
+    manifest
+        .bind_container("legacy", identity(&container_bytes))
+        .unwrap();
+    manifest
+        .set_metadata(
+            asset,
+            ManifestMetadata {
+                kind: 0x5343_454e_455f_5445_5354,
+                schema: 17,
+                ..ManifestMetadata::default()
+            },
+        )
+        .unwrap();
+
+    let current = manifest.encode().unwrap();
+    let route_table = 20 + 50 + "legacy".len();
+    let metadata_at = route_table + 38 + "legacy".len();
+
+    let mut v3 = current.clone();
+    v3.drain(metadata_at + 24..metadata_at + 40);
+    v3[8..10].copy_from_slice(&3_u16.to_le_bytes());
+    let digest_at = v3.len() - 32;
+    let digest = blake3::hash(&v3[..digest_at]);
+    v3[digest_at..].copy_from_slice(digest.as_bytes());
+    let decoded_v3 = RuntimeManifest::decode(&v3).unwrap();
+    assert_eq!(decoded_v3.metadata(asset).unwrap().schema, 17);
+    assert_eq!(decoded_v3.metadata(asset).unwrap().kind, 0);
+
+    let mut v2 = v3;
+    v2.drain(metadata_at..metadata_at + 24);
+    v2[8..10].copy_from_slice(&2_u16.to_le_bytes());
+    let digest_at = v2.len() - 32;
+    let digest = blake3::hash(&v2[..digest_at]);
+    v2[digest_at..].copy_from_slice(digest.as_bytes());
+    let decoded_v2 = RuntimeManifest::decode(&v2).unwrap();
+    assert_eq!(
+        decoded_v2.metadata(asset),
+        Some(&ManifestMetadata::default())
     );
 }
 
@@ -2557,7 +2616,7 @@ fn runtime_manifest_rejects_duplicate_guid_records_even_with_valid_hash() {
             .try_into()
             .unwrap(),
     ) as usize;
-    let second_guid_at = route_table + 38 + first_name_len + 24;
+    let second_guid_at = route_table + 38 + first_name_len + 40;
     bytes[second_guid_at..second_guid_at + 16].copy_from_slice(&first_guid);
     let body_end = bytes.len() - 32;
     let digest = blake3::hash(&bytes[..body_end]);

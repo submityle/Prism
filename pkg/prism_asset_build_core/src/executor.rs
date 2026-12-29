@@ -22,13 +22,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::thread;
 
 mod determinism;
+pub mod observation;
 mod output_limits;
 mod wave_results;
 pub use determinism::DeterminismDifference;
+use observation::Observation;
+pub use observation::{
+    BuildEvent, BuildEventKind, BuildObservationOptions, BuildObserver, BuildOutcome, CacheBypass,
+    CacheDisposition, CommitUncertainty, DeterminismStatus, NodeEvidence, NodeFailure,
+    NodeFailureKind, NodeOutcome, NodePhase, NodeReport, ObservedBuild, ObserverError,
+    ObserverFailure,
+};
 
 /// Immutable semantic settings and output contract for one graph node.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -202,6 +211,32 @@ pub struct BuildExecutor {
 }
 
 impl BuildExecutor {
+    /// Executes once using the ordinary engine, with coordinator-ordered events
+    /// and complete node reports. Sink failures do not change build semantics.
+    pub fn execute_observed(
+        &self,
+        graph: &BuildGraph,
+        specs: &BTreeMap<JobId, ArtifactSpec>,
+        store: &RevisionStore,
+        ddc: &mut DerivedDataCache,
+        revision: BuildRevision,
+        options: BuildObservationOptions<'_>,
+        observer: &mut dyn BuildObserver,
+    ) -> ObservedBuild {
+        let mut observation = Observation::new(Some(observer));
+        observation.emit(BuildEventKind::BuildStarted { revision });
+        let result = self.execute_engine(
+            graph,
+            specs,
+            store,
+            ddc,
+            revision,
+            options,
+            &mut observation,
+        );
+        observation.finish(result)
+    }
+
     /// Builds against a captured committed baseline and persists semantic inputs
     /// and their actual invalidation plan before publication. The transaction
     /// journal binds the metadata digest and manifest together. Dirty jobs bypass
@@ -567,6 +602,40 @@ impl BuildExecutor {
         dirty: Option<&DirtySet>,
         inputs: Option<&BuildInputSnapshot>,
     ) -> Result<BuildExecution, BuildExecutionError> {
+        self.execute_engine(
+            graph,
+            specs,
+            store,
+            ddc,
+            revision,
+            BuildObservationOptions {
+                max_concurrency,
+                resources: budget,
+                verify_determinism,
+                dirty,
+                inputs,
+            },
+            &mut Observation::new(None),
+        )
+    }
+
+    fn execute_engine(
+        &self,
+        graph: &BuildGraph,
+        specs: &BTreeMap<JobId, ArtifactSpec>,
+        store: &RevisionStore,
+        ddc: &mut DerivedDataCache,
+        revision: BuildRevision,
+        options: BuildObservationOptions<'_>,
+        observation: &mut Observation<'_>,
+    ) -> Result<BuildExecution, BuildExecutionError> {
+        let BuildObservationOptions {
+            max_concurrency,
+            resources: budget,
+            verify_determinism,
+            dirty,
+            inputs,
+        } = options;
         if max_concurrency == 0 {
             return Err(BuildExecutionError::Graph(BuildError::InvalidConcurrency));
         }
@@ -575,6 +644,8 @@ impl BuildExecutor {
         if let Some(dirty) = dirty {
             validate_dirty(&order, dirty)?;
         }
+        observation.graph_ready(&order, specs);
+        observation.phase(NodePhase::Publication);
         // Freeze the optimistic baseline before executing processors, never
         // recapture CURRENT after work has raced with another publisher.
         let expected_current = store.build_baseline()?;
@@ -592,6 +663,7 @@ impl BuildExecutor {
             .root()
             .parent()
             .ok_or(PublishError::Invalid("CAS has no store root"))?;
+        observation.phase(NodePhase::Explanation);
         let explanation = if let Some(inputs) = inputs {
             // Reject oversized or malformed evidence before processors or cache
             // writes. A successful build must have a decodable durable record.
@@ -633,6 +705,7 @@ impl BuildExecutor {
         if let Some(dirty) = dirty {
             validate_dirty(&order, dirty)?;
         }
+        observation.phase(NodePhase::Admission);
         if budget.cpu_threads == 0 {
             return Err(BuildExecutionError::Resources(ResourceError::ZeroCpuBudget));
         }
@@ -640,6 +713,7 @@ impl BuildExecutor {
         let mut dependents: BTreeMap<JobId, Vec<JobId>> = BTreeMap::new();
         let mut ready = BTreeSet::new();
         for &id in &order {
+            observation.activate(id, NodePhase::Admission);
             let job = graph.job(id).expect("validated job exists");
             let request = job.resources();
             job.processor()
@@ -668,6 +742,10 @@ impl BuildExecutor {
             for &dependency in job.dependencies() {
                 dependents.entry(dependency).or_default().push(id);
             }
+        }
+        observation.clear_active();
+        for &id in &ready {
+            observation.emit(BuildEventKind::NodeReady { job: id });
         }
 
         // Jobs exchange durable CAS descriptors, never retained payload Vecs.
@@ -707,6 +785,7 @@ impl BuildExecutor {
 
             let mut work = Vec::with_capacity(wave.len());
             for &id in &wave {
+                observation.activate(id, NodePhase::Key);
                 let job = graph.job(id).expect("ordered job must exist");
                 let spec = &specs[&id];
                 let input_keys: Vec<_> = job
@@ -720,11 +799,41 @@ impl BuildExecutor {
                     .map(|dependency| descriptors[dependency].clone())
                     .collect();
                 let key = spec.artifact_key(self.protocol_version, &input_keys)?;
+                observation.set_key(id, key);
+                observation.activate(id, NodePhase::Validation);
                 let processor = job.processor();
                 processor.validate(spec, &inputs).map_err(|source| {
                     BuildExecutionError::Graph(BuildError::ProcessorFailed { job: id, source })
                 })?;
                 let force_rebuild = dirty.is_some_and(|dirty| dirty.contains(id));
+                let bypass = CacheBypass {
+                    dirty: force_rebuild,
+                    determinism: verify_determinism,
+                    non_cacheable: !processor.cacheable(),
+                };
+                observation.activate(id, NodePhase::Cache);
+                let cached = if bypass.determinism || bypass.dirty || bypass.non_cacheable {
+                    None
+                } else {
+                    ddc.get(key)
+                };
+                let evidence = NodeEvidence {
+                    phase: NodePhase::Cache,
+                    cache: if bypass.determinism || bypass.dirty || bypass.non_cacheable {
+                        CacheDisposition::Bypass(bypass)
+                    } else if cached.is_some() {
+                        CacheDisposition::Unverified
+                    } else {
+                        CacheDisposition::Miss
+                    },
+                    determinism: if verify_determinism {
+                        DeterminismStatus::NotCompleted
+                    } else {
+                        DeterminismStatus::NotRequested
+                    },
+                    ..NodeEvidence::default()
+                };
+                observation.evidence(id, evidence.clone());
                 work.push((
                     id,
                     key,
@@ -734,12 +843,13 @@ impl BuildExecutor {
                     job.max_output_bytes(),
                     job.max_materialized_input_bytes(),
                     inputs,
-                    if verify_determinism || force_rebuild || !processor.cacheable() {
-                        None
-                    } else {
-                        ddc.get(key)
-                    },
+                    cached,
+                    evidence,
                 ));
+            }
+            observation.clear_active();
+            for (id, key, ..) in &work {
+                observation.dispatched(*id, *key);
             }
 
             let results = thread::scope(|scope| {
@@ -756,24 +866,34 @@ impl BuildExecutor {
                             max_materialized_input_bytes,
                             inputs,
                             cached,
+                            mut evidence,
                         )| {
                             let store = store;
                             (
                                 id,
                                 scope.spawn(move || {
-                                    prepare_job(
-                                        id,
-                                        key,
-                                        spec,
-                                        input_keys,
-                                        processor,
-                                        max_output_bytes,
-                                        max_materialized_input_bytes,
-                                        inputs,
-                                        cached,
-                                        store,
-                                        verify_determinism,
-                                    )
+                                    // Catch inside the worker so callback/phase evidence survives
+                                    // a processor panic. Never invoke the observer on this thread.
+                                    let result = recover_worker_unwind(
+                                        catch_unwind(AssertUnwindSafe(|| {
+                                            prepare_job(
+                                                id,
+                                                key,
+                                                spec,
+                                                input_keys,
+                                                processor,
+                                                max_output_bytes,
+                                                max_materialized_input_bytes,
+                                                inputs,
+                                                cached,
+                                                store,
+                                                verify_determinism,
+                                                &mut evidence,
+                                            )
+                                        })),
+                                        || Err(worker_panic(id)),
+                                    );
+                                    (result, evidence)
                                 }),
                             )
                         },
@@ -782,16 +902,8 @@ impl BuildExecutor {
                 handles
                     .into_iter()
                     .map(|(id, handle)| {
-                        let result = handle.join().unwrap_or_else(|_| {
-                            Err((
-                                BuildExecutionError::Graph(BuildError::ProcessorFailed {
-                                    job: id,
-                                    source: crate::job::ProcessorError::new(
-                                        "build worker thread panicked",
-                                    ),
-                                }),
-                                false,
-                            ))
+                        let result = recover_worker_unwind(handle.join(), || {
+                            (Err(worker_panic(id)), NodeEvidence::default())
                         });
                         (id, result)
                     })
@@ -801,37 +913,93 @@ impl BuildExecutor {
             // Canonicalize at the side-effect boundary, independently of the
             // collector's arrival/join order. No cache mutation or failure
             // selection may happen before this ordering step.
-            for (id, result) in wave_results::ordered(results) {
+            let mut primary_error = None;
+            for (id, (result, mut evidence)) in wave_results::ordered(results) {
+                observation.evidence(id, evidence.clone());
+                // After the first canonical failure, report remaining worker evidence
+                // without applying any more DDC side effects or dependency releases.
+                if primary_error.is_some() {
+                    match result {
+                        Ok(prepared) => observation.terminal(
+                            id,
+                            || NodeOutcome::Abandoned,
+                            Some(&prepared.descriptor),
+                        ),
+                        Err((error, _)) => observation.terminal(
+                            id,
+                            || NodeOutcome::Failed(NodeFailure::from_error(&error, evidence.phase)),
+                            None,
+                        ),
+                    }
+                    continue;
+                }
                 let prepared = match result {
                     Ok(prepared) => prepared,
                     Err((error, invalidate_cache)) => {
-                        if invalidate_cache {
-                            let key = work_key_for(
-                                id,
-                                graph,
-                                &artifact_keys,
-                                specs,
-                                self.protocol_version,
-                            )?;
-                            ddc.invalidate(key)?;
-                        }
-                        return Err(error);
+                        let worker_phase = evidence.phase;
+                        let error = if invalidate_cache {
+                            evidence.phase = NodePhase::CoordinatorCache;
+                            let invalidation = (|| -> Result<(), BuildExecutionError> {
+                                let key = work_key_for(
+                                    id,
+                                    graph,
+                                    &artifact_keys,
+                                    specs,
+                                    self.protocol_version,
+                                )?;
+                                ddc.invalidate(key)?;
+                                Ok(())
+                            })();
+                            match invalidation {
+                                Ok(()) => {
+                                    evidence.phase = worker_phase;
+                                    error
+                                }
+                                Err(error) => error,
+                            }
+                        } else {
+                            error
+                        };
+                        observation.evidence(id, evidence.clone());
+                        observation.terminal(
+                            id,
+                            || NodeOutcome::Failed(NodeFailure::from_error(&error, evidence.phase)),
+                            None,
+                        );
+                        primary_error = Some((error, evidence.phase));
+                        continue;
                     }
                 };
-                if prepared.invalidate_cache {
-                    ddc.invalidate(prepared.key)?;
+                evidence.phase = NodePhase::CoordinatorCache;
+                let accepted = (|| -> Result<(), BuildExecutionError> {
+                    if prepared.invalidate_cache {
+                        ddc.invalidate(prepared.key)?;
+                    }
+                    if !prepared.cache_hit
+                        && graph
+                            .job(id)
+                            .expect("completed job exists")
+                            .processor()
+                            .cacheable()
+                    {
+                        ddc.put(prepared.key, prepared.descriptor.clone())?;
+                    }
+                    Ok(())
+                })();
+                observation.evidence(id, evidence.clone());
+                if let Err(error) = accepted {
+                    observation.terminal(
+                        id,
+                        || NodeOutcome::Failed(NodeFailure::from_error(&error, evidence.phase)),
+                        Some(&prepared.descriptor),
+                    );
+                    primary_error = Some((error, evidence.phase));
+                    continue;
                 }
-                if !prepared.cache_hit
-                    && graph
-                        .job(id)
-                        .expect("completed job exists")
-                        .processor()
-                        .cacheable()
-                {
-                    ddc.put(prepared.key, prepared.descriptor.clone())?;
-                } else if prepared.cache_hit {
+                if prepared.cache_hit {
                     cache_hits.insert(id);
                 }
+                observation.terminal(id, || NodeOutcome::Accepted, Some(&prepared.descriptor));
                 artifact_keys.insert(id, prepared.key);
                 descriptors.insert(id, prepared.descriptor);
                 completed.insert(id);
@@ -844,12 +1012,18 @@ impl BuildExecutor {
                         *pending -= 1;
                         if *pending == 0 {
                             ready.insert(*child);
+                            observation.emit(BuildEventKind::NodeReady { job: *child });
                         }
                     }
                 }
             }
+            if let Some((error, phase)) = primary_error {
+                observation.phase(phase);
+                return Err(error);
+            }
         }
 
+        observation.phase(NodePhase::Acceptance);
         for &id in &order {
             graph
                 .job(id)
@@ -860,6 +1034,7 @@ impl BuildExecutor {
                     BuildExecutionError::Graph(BuildError::ProcessorFailed { job: id, source })
                 })?;
         }
+        observation.phase(NodePhase::Explanation);
         let mut transaction = if let (Some(snapshot), Some(plan)) = (inputs, explanation) {
             let manifest = Manifest::new(
                 revision,
@@ -893,6 +1068,7 @@ impl BuildExecutor {
         } else {
             store.begin(revision, expected_current)
         };
+        observation.phase(NodePhase::Publication);
         for &id in &order {
             transaction.stage_existing(specs[&id].asset, descriptors[&id].clone())?;
         }
@@ -1040,6 +1216,38 @@ struct PreparedJob {
     invalidate_cache: bool,
 }
 
+fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(secondary_payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        // Either the original payload or the payload from its destructor may
+        // have a panicking Drop. Recursively disposing payloads cannot guarantee
+        // termination or isolation. Forget only the secondary payload, leaking
+        // at most one payload per caught panic (not a fixed number of bytes),
+        // so cleanup cannot replace the build result or escape worker recovery.
+        // Ordinary payloads are still dropped. Aborting panics remain uncatchable.
+        std::mem::forget(secondary_payload);
+    }
+}
+
+fn recover_worker_unwind<T>(result: thread::Result<T>, on_panic: impl FnOnce() -> T) -> T {
+    match result {
+        Ok(result) => result,
+        Err(payload) => {
+            discard_panic_payload(payload);
+            on_panic()
+        }
+    }
+}
+
+fn worker_panic(id: JobId) -> (BuildExecutionError, bool) {
+    (
+        BuildExecutionError::Graph(BuildError::ProcessorFailed {
+            job: id,
+            source: crate::job::ProcessorError::new("build worker thread panicked"),
+        }),
+        false,
+    )
+}
+
 fn work_key_for(
     id: JobId,
     graph: &BuildGraph,
@@ -1069,6 +1277,7 @@ fn prepare_job(
     cached: Option<ArtifactDescriptor>,
     store: &RevisionStore,
     verify_determinism: bool,
+    evidence: &mut NodeEvidence,
 ) -> Result<PreparedJob, (BuildExecutionError, bool)> {
     // Input slots remain ordered and may repeat for key derivation and stream
     // execution. A published descriptor records each direct dependency once,
@@ -1078,6 +1287,7 @@ fn prepare_job(
         .into_iter()
         .filter(|key| seen.insert(*key))
         .collect();
+    evidence.phase = NodePhase::Validation;
     processor.validate(spec, &inputs).map_err(|source| {
         (
             BuildExecutionError::Graph(BuildError::ProcessorFailed { job: id, source }),
@@ -1086,6 +1296,7 @@ fn prepare_job(
     })?;
     let mut invalidate_cache = false;
     if let Some(descriptor) = cached {
+        evidence.phase = NodePhase::Cache;
         if descriptor.key != key
             || descriptor.kind != spec.kind
             || descriptor.schema != spec.schema
@@ -1097,6 +1308,7 @@ fn prepare_job(
         let valid = output_limits::verify_cached(id, store.cas(), &descriptor, max_output_bytes)
             .map_err(|error| (error, false))?;
         if valid {
+            evidence.cache = CacheDisposition::Hit;
             return Ok(PreparedJob {
                 key,
                 descriptor,
@@ -1104,37 +1316,44 @@ fn prepare_job(
                 invalidate_cache: false,
             });
         }
+        evidence.cache = CacheDisposition::InvalidBlob;
         invalidate_cache = true;
     }
-    let mut output = run_processor(
+    let mut output = run_processor_with_evidence(
         id,
         &processor,
         &inputs,
         store,
         max_output_bytes,
         max_materialized_input_bytes,
+        evidence,
     )
     .map_err(|error| (error, invalidate_cache))?;
     if verify_determinism {
-        let mut second = run_processor(
+        let mut second = run_processor_with_evidence(
             id,
             &processor,
             &inputs,
             store,
             max_output_bytes,
             max_materialized_input_bytes,
+            evidence,
         )
         .map_err(|error| (error, invalidate_cache))?;
+        evidence.phase = NodePhase::Determinism;
         determinism::verify_streams(id, key, &mut output, &mut second)
             .map_err(|error| (error, invalidate_cache))?;
+        evidence.determinism = DeterminismStatus::Verified;
     }
     // Both executions have passed before any candidate output enters CAS.
+    evidence.phase = NodePhase::Acceptance;
     processor.check().map_err(|source| {
         (
             BuildExecutionError::Graph(BuildError::ProcessorFailed { job: id, source }),
             invalidate_cache,
         )
     })?;
+    evidence.phase = NodePhase::CasPublication;
     let stored = output
         .finish()
         .map_err(|error| (BuildExecutionError::Cas(error), invalidate_cache))?;
@@ -1156,6 +1375,7 @@ fn prepare_job(
     })
 }
 
+#[cfg(test)]
 fn run_processor(
     id: JobId,
     processor: &JobProcessor,
@@ -1164,8 +1384,29 @@ fn run_processor(
     max_output_bytes: u64,
     max_materialized_input_bytes: u64,
 ) -> Result<crate::cas::CasWriter, BuildExecutionError> {
+    run_processor_with_evidence(
+        id,
+        processor,
+        descriptors,
+        store,
+        max_output_bytes,
+        max_materialized_input_bytes,
+        &mut NodeEvidence::default(),
+    )
+}
+
+fn run_processor_with_evidence(
+    id: JobId,
+    processor: &JobProcessor,
+    descriptors: &[ArtifactDescriptor],
+    store: &RevisionStore,
+    max_output_bytes: u64,
+    max_materialized_input_bytes: u64,
+    evidence: &mut NodeEvidence,
+) -> Result<crate::cas::CasWriter, BuildExecutionError> {
     let failure =
         |source| BuildExecutionError::Graph(BuildError::ProcessorFailed { job: id, source });
+    evidence.phase = NodePhase::InputAdmission;
     if matches!(processor, JobProcessor::Buffered(_)) {
         admit_materialized_inputs(
             descriptors
@@ -1175,6 +1416,7 @@ fn run_processor(
         )
         .map_err(failure)?;
     }
+    evidence.phase = NodePhase::InputRead;
     let mut inputs = Vec::with_capacity(descriptors.len());
     for descriptor in descriptors {
         let reader = store
@@ -1194,16 +1436,22 @@ fn run_processor(
             let payloads =
                 materialize_inputs(&mut inputs, max_materialized_input_bytes).map_err(failure)?;
             let refs: Vec<_> = payloads.iter().map(|bytes| bytes.as_ref()).collect();
+            evidence.phase = NodePhase::Execute;
+            evidence.processor_calls += 1;
             let bytes = processor.process(&refs).map_err(failure)?;
             output_limits::check_len(id, bytes.len() as u64, max_output_bytes)?;
             output.write_all(&bytes).map_err(CasError::Io)?;
         }
         JobProcessor::Streaming(processor) => {
+            evidence.phase = NodePhase::Execute;
+            evidence.processor_calls += 1;
             processor
                 .execute(&mut inputs, &mut output)
                 .map_err(failure)?;
         }
         JobProcessor::Planned(processor) => {
+            evidence.phase = NodePhase::Execute;
+            evidence.processor_calls += 1;
             processor
                 .execute(&mut inputs, &mut output)
                 .map_err(failure)?;
@@ -1266,6 +1514,55 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn worker_join_isolates_nested_panicking_payload_drop() {
+        struct Payload {
+            drops: Arc<AtomicUsize>,
+            secondary_drops: Arc<AtomicUsize>,
+        }
+        struct SecondaryPayload(Arc<AtomicUsize>);
+
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                std::panic::panic_any(SecondaryPayload(Arc::clone(&self.secondary_drops)));
+            }
+        }
+
+        impl Drop for SecondaryPayload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("the secondary join payload must not be dropped");
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let secondary_drops = Arc::new(AtomicUsize::new(0));
+        let payload = Payload {
+            drops: Arc::clone(&drops),
+            secondary_drops: Arc::clone(&secondary_drops),
+        };
+        let (error, invalidate_cache) = thread::scope(|scope| {
+            // Bypass the processor catch to exercise a real join Err with the
+            // same recovery function used by the executor's join boundary.
+            let handle = scope.spawn(move || -> (BuildExecutionError, bool) {
+                std::panic::panic_any(payload);
+            });
+            recover_worker_unwind(handle.join(), || worker_panic(JobId(7)))
+        });
+
+        assert!(matches!(
+            error,
+            BuildExecutionError::Graph(BuildError::ProcessorFailed {
+                job: JobId(7),
+                source,
+            }) if source.message() == "build worker thread panicked"
+        ));
+        assert!(!invalidate_cache);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_drops.load(Ordering::SeqCst), 0);
+    }
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(

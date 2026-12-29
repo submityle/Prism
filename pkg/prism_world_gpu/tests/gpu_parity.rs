@@ -5,6 +5,7 @@
 use prism_world_gpu::gpu::GpuContext;
 use prism_world_gpu::{
     FrustumPlane, GpuVisibility, ProxyInstance, VisibilityInput, VisibilityOutput,
+    PROXY_FLAG_DISABLED,
 };
 
 fn test_input() -> VisibilityInput {
@@ -24,13 +25,18 @@ fn test_input() -> VisibilityInput {
 }
 
 fn proxies() -> Vec<ProxyInstance> {
-    vec![
+    let mut proxies = vec![
         ProxyInstance::new(10, 1, [0.0, 0.0, 2.0], 0.5, 1.0, 100.0),
         ProxyInstance::new(11, 1, [0.0, 0.0, 8.0], 0.5, 16.0, 100.0),
         ProxyInstance::new(12, 2, [20.0, 0.0, 2.0], 0.5, 8.0, 100.0),
         ProxyInstance::new(13, 2, [0.0, 0.0, 2.0], 0.5, 1.0, 1.0),
         ProxyInstance::new(14, 3, [-9.8, 0.0, 2.0], 0.5, 0.25, 100.0),
-    ]
+    ];
+    // Residency transitions toggle only the disabled bit; unrelated metadata
+    // bits must not affect visibility. This pair also exercises CPU/WGSL parity.
+    proxies[0].flags = PROXY_FLAG_DISABLED;
+    proxies[1].flags = 1 << 7;
+    proxies
 }
 
 fn golden(input: VisibilityInput, proxies: &[ProxyInstance]) -> Vec<VisibilityOutput> {
@@ -107,6 +113,8 @@ fn gpu_visibility_readback_matches_cpu_golden() {
     }
     assert!(actual.iter().any(|record| record.visible));
     assert!(actual.iter().any(|record| !record.visible));
+    assert!(!actual[0].visible, "disabled proxies must be culled");
+    assert!(actual[1].visible, "unrecognized flag bits must be ignored");
 
     // Exact binary fractions avoid platform-specific threshold rounding while
     // testing every LOD boundary, quantization half-step, saturation, and tails

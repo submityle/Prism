@@ -43,8 +43,8 @@ pub enum PublishError {
     Io(io::Error),
     Cas(CasError),
     Invalid(&'static str),
-    /// `CURRENT` was replaced, but the durable commit marker could not be
-    /// written. The revision may already be visible; callers must reconcile
+    /// `CURRENT` was replaced, but its directory entry or the commit marker
+    /// could not be synced. The revision may already be visible; callers must reconcile
     /// it instead of retrying the same revision as a fresh transaction.
     UnknownCommit {
         transaction_id: TransactionId,
@@ -250,9 +250,6 @@ impl RevisionStore {
             publish_lock: Arc::new(Mutex::new(())),
         };
         store.recover_transactions()?;
-        // CURRENT is the publication boundary. Never open a store that points
-        // at a missing, malformed, or differently-numbered manifest.
-        store.current_revision()?;
         Ok(store)
     }
 
@@ -368,7 +365,11 @@ impl RevisionStore {
         Ok(current)
     }
 
-    /// Returns the last durable journal state for `revision`.
+    /// Returns the currently readable journal state for `revision`.
+    ///
+    /// This is an observation, not a durability barrier: a complete frame can
+    /// remain readable after its sync failed. After `UnknownCommit`, callers
+    /// must use `reconcile_transaction` even if this query reports Committed.
     pub fn transaction_state(
         &self,
         revision: BuildRevision,
@@ -445,7 +446,32 @@ impl RevisionStore {
             return Ok(TransactionState::Unknown);
         };
         self.recover_transactions()?;
-        self.transaction_state(revision)
+        // An aborted revision can be retried with a fresh id. Return the state
+        // of the requested attempt, not the last attempt at its revision.
+        let mut state = TransactionState::Unknown;
+        for record in self.journal.scan()? {
+            let (candidate, candidate_revision, observed) = match record {
+                JournalRecord::Prepare {
+                    transaction_id,
+                    revision,
+                    ..
+                } => (transaction_id, revision, TransactionState::Prepared),
+                JournalRecord::Commit {
+                    transaction_id,
+                    revision,
+                    ..
+                } => (transaction_id, revision, TransactionState::Committed),
+                JournalRecord::Abort {
+                    transaction_id,
+                    revision,
+                    ..
+                } => (transaction_id, revision, TransactionState::Aborted),
+            };
+            if candidate == transaction_id && candidate_revision == revision {
+                state = observed;
+            }
+        }
+        Ok(state)
     }
 
     /// Returns committed revisions after `after`, suitable for replaying a
@@ -477,8 +503,10 @@ impl RevisionStore {
         }
     }
 
-    fn recover_transactions(&self) -> Result<(), PublishError> {
-        let records = self.journal.scan()?;
+    /// Requires the exclusive publication lock. Returns the validated and
+    /// stabilized baseline, so publishers need not rehash its payloads twice.
+    fn recover_transactions(&self) -> Result<Option<BuildRevision>, PublishError> {
+        let records = self.journal.scan_recover()?;
         let mut pending = BTreeMap::new();
         let mut states = BTreeMap::new();
         for record in records {
@@ -583,6 +611,59 @@ impl RevisionStore {
         }
 
         let current = self.read_current_pointer()?;
+        let latest_committed = states.iter().rev().find_map(|(revision, state)| {
+            (*state == TransactionState::Committed).then_some(*revision)
+        });
+        // CURRENT may still name the committed baseline, or the next prepared
+        // candidate after its pointer replacement. Missing/rewound pointers
+        // must not turn a committed revision into a fresh publication slot.
+        // No committed history is also a legitimate cold store (including a
+        // failed first Prepare), so absence alone is not an error in that case.
+        if let Some(committed) = latest_committed {
+            match current {
+                None => {
+                    return Err(PublishError::Invalid(
+                        "CURRENT is missing despite committed journal history",
+                    ));
+                }
+                Some(revision) if revision < committed => {
+                    return Err(PublishError::Invalid(
+                        "CURRENT precedes committed journal history",
+                    ));
+                }
+                Some(revision) if revision > committed && !pending.contains_key(&revision) => {
+                    return Err(PublishError::Invalid(
+                        "CURRENT advances beyond committed history without a prepare",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Some(revision) = current {
+            if states.get(&revision) == Some(&TransactionState::Aborted) {
+                return Err(PublishError::Invalid("CURRENT names an aborted revision"));
+            }
+            if let Some((_, expected_current, _, _)) = pending.get(&revision) {
+                let valid_next = expected_current.map_or(revision.0 == 0, |previous| {
+                    previous.0.checked_add(1) == Some(revision.0)
+                });
+                if !valid_next
+                    || latest_committed
+                        .is_some_and(|committed| *expected_current != Some(committed))
+                {
+                    return Err(PublishError::Invalid(
+                        "CURRENT prepared revision does not extend committed history",
+                    ));
+                }
+            }
+            self.validate_current_manifest(revision)?;
+            // A visible rename does not prove that its directory sync succeeded.
+            // Stabilize CURRENT before accepting even an already-readable Commit.
+            sync_directory(&self.root)?;
+        }
+        // A complete checksummed marker can be visible after append's sync
+        // failed. Re-sync the file and its directory before claiming recovery.
+        self.journal.sync()?;
         for (revision, (transaction_id, _, manifest_hash, publication_hash)) in pending {
             let manifest_path = self
                 .root
@@ -620,7 +701,6 @@ impl RevisionStore {
                 // A pointer replacement may have succeeded immediately before
                 // the commit marker write.  Validate the complete payload
                 // closure before converting that ambiguous state to committed.
-                self.validate_current_manifest(revision)?;
                 self.journal.append(JournalRecord::Commit {
                     transaction_id,
                     revision,
@@ -628,7 +708,7 @@ impl RevisionStore {
                     publication_hash,
                 })?;
             } else {
-                if manifest_path.exists() {
+                if manifest_path.try_exists()? {
                     let bytes = fs::read(&manifest_path)?;
                     if crate::types::ContentHash::digest(&bytes) != manifest_hash {
                         return Err(PublishError::Invalid(
@@ -636,18 +716,13 @@ impl RevisionStore {
                         ));
                     }
                     fs::remove_file(&manifest_path)?;
-                    sync_directory(
-                        manifest_path
-                            .parent()
-                            .ok_or(PublishError::Invalid("manifest path has no parent"))?,
-                    )?;
                 }
                 let publication_path = self
                     .root
                     .join("revisions")
                     .join(format!("{}.publication", revision.0));
                 if let Some(publication_hash) = publication_hash {
-                    if publication_path.exists() {
+                    if publication_path.try_exists()? {
                         let bytes = fs::read(&publication_path)?;
                         if crate::types::ContentHash::digest(&bytes) != publication_hash {
                             return Err(PublishError::Invalid(
@@ -655,21 +730,24 @@ impl RevisionStore {
                             ));
                         }
                         fs::remove_file(&publication_path)?;
-                        sync_directory(
-                            publication_path
-                                .parent()
-                                .ok_or(PublishError::Invalid("publication path has no parent"))?,
-                        )?;
                     }
                 }
+                // The previous recovery attempt may have unlinked a child
+                // and then failed its directory sync. Absence on retry is not
+                // durability evidence. Both revision entries share a parent.
+                sync_directory(&self.root.join("revisions"))?;
                 let runtime_root = self.root.join("runtime").join(revision.0.to_string());
-                if publication_hash.is_some() && runtime_root.exists() {
-                    fs::remove_dir_all(&runtime_root)?;
-                    sync_directory(
-                        runtime_root
-                            .parent()
-                            .ok_or(PublishError::Invalid("runtime path has no parent"))?,
-                    )?;
+                if publication_hash.is_some() {
+                    if runtime_root.try_exists()? {
+                        fs::remove_dir_all(&runtime_root)?;
+                    }
+                    // A failure before runtime output creation need not have
+                    // created this parent. Otherwise stabilize it even when
+                    // the candidate directory was removed on an earlier try.
+                    let parent = self.root.join("runtime");
+                    if parent.try_exists()? {
+                        sync_directory(&parent)?;
+                    }
                 }
                 self.journal.append(JournalRecord::Abort {
                     transaction_id,
@@ -680,7 +758,7 @@ impl RevisionStore {
             }
         }
         cleanup_transaction_temps(&self.root)?;
-        Ok(())
+        Ok(current)
     }
 
     pub fn begin(
@@ -781,7 +859,14 @@ impl RevisionStore {
         revision: BuildRevision,
         build_manifest_bytes: &[u8],
     ) -> Result<(), PublishError> {
-        let publication_required = self.publication_requirement(revision)?;
+        let binding = self.publication_binding(revision)?;
+        if let Some((manifest_hash, _)) = binding
+            && crate::types::ContentHash::digest(build_manifest_bytes) != manifest_hash
+        {
+            return Err(PublishError::Invalid(
+                "CURRENT manifest differs from transaction journal",
+            ));
+        }
         let descriptor_path = self
             .root
             .join("revisions")
@@ -789,7 +874,7 @@ impl RevisionStore {
         let descriptor_bytes = match fs::read(&descriptor_path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if publication_required == Some(true) {
+                if binding.is_some_and(|(_, publication_hash)| publication_hash.is_some()) {
                     return Err(PublishError::Invalid(
                         "CURRENT package publication descriptor is missing",
                     ));
@@ -800,9 +885,16 @@ impl RevisionStore {
             }
             Err(error) => return Err(PublishError::Io(error)),
         };
-        if publication_required == Some(false) {
+        if matches!(binding, Some((_, None))) {
             return Err(PublishError::Invalid(
                 "build-only revision unexpectedly has a runtime publication",
+            ));
+        }
+        if let Some((_, Some(publication_hash))) = binding
+            && crate::types::ContentHash::digest(&descriptor_bytes) != publication_hash
+        {
+            return Err(PublishError::Invalid(
+                "CURRENT publication differs from transaction journal",
             ));
         }
         let publication =
@@ -895,29 +987,44 @@ impl RevisionStore {
         Ok(())
     }
 
-    fn publication_requirement(
+    fn publication_binding(
         &self,
         revision: BuildRevision,
-    ) -> Result<Option<bool>, PublishError> {
-        let mut requirement = None;
+    ) -> Result<Option<(crate::types::ContentHash, Option<crate::types::ContentHash>)>, PublishError>
+    {
+        let mut binding = None;
+        let mut aborted = false;
         for record in self.journal.scan()? {
             match record {
                 JournalRecord::Prepare {
                     revision: candidate,
+                    manifest_hash,
                     publication_hash,
                     ..
                 }
                 | JournalRecord::Commit {
                     revision: candidate,
+                    manifest_hash,
                     publication_hash,
                     ..
                 } if candidate == revision => {
-                    requirement = Some(publication_hash.is_some());
+                    binding = Some((manifest_hash, publication_hash));
+                    aborted = false;
+                }
+                JournalRecord::Abort {
+                    revision: candidate,
+                    ..
+                } if candidate == revision => {
+                    binding = None;
+                    aborted = true;
                 }
                 _ => {}
             }
         }
-        Ok(requirement)
+        if aborted {
+            return Err(PublishError::Invalid("CURRENT names an aborted revision"));
+        }
+        Ok(binding)
     }
 
     fn validate_new_transaction(
@@ -925,7 +1032,10 @@ impl RevisionStore {
         transaction_id: TransactionId,
         revision: BuildRevision,
     ) -> Result<(), PublishError> {
-        for record in self.journal.scan()? {
+        let mut prepared = false;
+        // The caller holds both publication locks. An interrupted Prepare can
+        // leave no complete record, but its tail must be removed before append.
+        for record in self.journal.scan_recover()? {
             match record {
                 JournalRecord::Prepare {
                     transaction_id: candidate_id,
@@ -947,15 +1057,21 @@ impl RevisionStore {
                             "transaction id has already been used",
                         ));
                     }
-                    if candidate_revision == revision
-                        && matches!(record, JournalRecord::Prepare { .. })
-                    {
-                        return Err(PublishError::Invalid(
-                            "revision already has a prepared transaction",
-                        ));
+                    if candidate_revision == revision {
+                        if matches!(record, JournalRecord::Commit { .. }) {
+                            return Err(PublishError::Invalid(
+                                "revision has already been committed",
+                            ));
+                        }
+                        prepared = matches!(record, JournalRecord::Prepare { .. });
                     }
                 }
             }
+        }
+        if prepared {
+            return Err(PublishError::Invalid(
+                "revision already has a prepared transaction",
+            ));
         }
         Ok(())
     }
@@ -1102,7 +1218,8 @@ impl PublishTransaction {
     }
 
     /// Runs acceptance after both publication locks and all pure validation,
-    /// immediately before Prepare. Rejection has no transaction side effects.
+    /// immediately before Prepare. Rejection has no candidate transaction side
+    /// effects; recovery may first stabilize a previous publication attempt.
     /// Once accepted, publication proceeds even if cancellation arrives later.
     pub(crate) fn commit_checked<E>(
         self,
@@ -1114,7 +1231,11 @@ impl PublishTransaction {
             .lock()
             .map_err(|_| PublishError::Invalid("publish lock poisoned"))?;
         let _cross_process_guard = FilePublishLock::acquire(&self.store.root)?;
-        let actual = self.store.current_revision()?;
+        // A preopened handle must not advance CURRENT past an unresolved
+        // publication. Otherwise recovery could mistake that historical
+        // revision for an orphan and delete its immutable package. Recovery
+        // also re-syncs complete readable markers whose earlier sync failed.
+        let actual = self.store.recover_transactions()?;
         if actual != self.expected_current {
             return Err(PublishError::Conflict {
                 expected: self.expected_current,
@@ -1259,24 +1380,31 @@ impl PublishTransaction {
             .into());
         }
 
-        // Last mutating operation is atomic pointer replacement. If anything above
-        // fails, CURRENT still names the prior complete revision.
-        atomic_replace(&self.store.root, "CURRENT", &self.revision.0.to_le_bytes())?;
-        if let Err(source) = self.store.journal.append(JournalRecord::Commit {
+        // Replacement is the visibility boundary; directory sync and the
+        // journal marker establish durability afterwards. Never report their
+        // failure as an ordinary pre-publication error.
+        let uncertain = |source| PublishError::UnknownCommit {
             transaction_id: self.transaction_id,
             revision: self.revision,
             manifest_hash,
             publication_hash,
-        }) {
-            return Err(PublishError::UnknownCommit {
+            source,
+        };
+        atomic_replace(&self.store.root, "CURRENT", &self.revision.0.to_le_bytes()).map_err(
+            |error| match error {
+                PointerReplaceError::BeforeReplace(source) => PublishError::Io(source),
+                PointerReplaceError::AfterReplace(source) => uncertain(source),
+            },
+        )?;
+        self.store
+            .journal
+            .append(JournalRecord::Commit {
                 transaction_id: self.transaction_id,
                 revision: self.revision,
                 manifest_hash,
                 publication_hash,
-                source,
-            }
-            .into());
-        }
+            })
+            .map_err(uncertain)?;
         Ok(PublishedManifest {
             manifest,
             manifest_hash,
@@ -1545,8 +1673,14 @@ fn write_immutable(path: &Path, bytes: &[u8]) -> Result<(), PublishError> {
     let tmp = temp_path(parent);
     let result = (|| -> Result<(), PublishError> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        #[cfg(test)]
+        faults::check(path, faults::Point::ImmutableWrite)?;
         f.write_all(bytes)?;
+        #[cfg(test)]
+        faults::check(path, faults::Point::ImmutableSync)?;
         f.sync_all()?;
+        #[cfg(test)]
+        faults::check(path, faults::Point::ImmutableReplace)?;
         match fs::rename(&tmp, path) {
             Ok(()) => sync_directory(parent),
             Err(_e) if path.exists() && fs::read(path)? == bytes => {
@@ -1565,17 +1699,37 @@ fn write_immutable(path: &Path, bytes: &[u8]) -> Result<(), PublishError> {
     result
 }
 
-fn atomic_replace(root: &Path, name: &str, bytes: &[u8]) -> Result<(), PublishError> {
-    let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
+#[derive(Debug)]
+enum PointerReplaceError {
+    BeforeReplace(io::Error),
+    AfterReplace(io::Error),
+}
+
+fn atomic_replace(root: &Path, name: &str, bytes: &[u8]) -> Result<(), PointerReplaceError> {
+    let destination = root.join(name);
+    let before = PointerReplaceError::BeforeReplace;
+    let mut temporary = tempfile::NamedTempFile::new_in(root).map_err(before)?;
+    #[cfg(test)]
+    faults::check(&destination, faults::Point::PointerWrite).map_err(before)?;
+    temporary.write_all(bytes).map_err(before)?;
+    #[cfg(test)]
+    faults::check(&destination, faults::Point::PointerSync).map_err(before)?;
+    temporary.as_file().sync_all().map_err(before)?;
+    #[cfg(test)]
+    faults::check(&destination, faults::Point::PointerReplace).map_err(before)?;
     temporary
-        .persist(root.join(name))
-        .map_err(|error| PublishError::Io(error.error))?;
-    sync_directory(root)
+        .persist(destination)
+        .map_err(|error| before(error.error))?;
+    sync_directory_io(root).map_err(PointerReplaceError::AfterReplace)
 }
 
 fn sync_directory(path: &Path) -> Result<(), PublishError> {
+    sync_directory_io(path).map_err(PublishError::Io)
+}
+
+fn sync_directory_io(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    faults::check(path, faults::Point::DirectorySync)?;
     #[cfg(unix)]
     {
         File::open(path)?.sync_all()?;
@@ -1586,6 +1740,15 @@ fn sync_directory(path: &Path) -> Result<(), PublishError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) mod faults;
+
+#[cfg(test)]
+mod durability_tests;
+
+#[cfg(test)]
+mod recovery_integrity_tests;
 
 /// Creates a directory tree and durably records every newly-created child in
 /// its parent, from the deepest new entry back to the pre-existing ancestor.

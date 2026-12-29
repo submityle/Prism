@@ -706,6 +706,7 @@ fn package_runtime_impl(
                     container_guid: mapping.guid,
                 },
                 ManifestMetadata {
+                    kind: descriptor.kind,
                     hard_dependencies,
                     optional_dependencies: Vec::new(),
                     initial_residency: 0,

@@ -527,6 +527,44 @@ impl DesktopScene {
         }
         Ok(())
     }
+
+    pub(super) fn paint_composition(
+        &mut self,
+        gpu: &DesktopGpu,
+        encoder: &mut CommandEncoder,
+        target: &TextureView,
+        bounds: DesktopViewportBounds,
+        world: Option<&World>,
+    ) -> Result<(), DesktopError> {
+        // Reset retained CPU output even when the publisher/resources disappear.
+        self.composition_frame.clear([0; 4]);
+        let Some(world) = world else {
+            return Ok(());
+        };
+        let Some(guides) = world.get_resource::<prism_camera_ecs::PublishedCompositionGizmos>()
+        else {
+            return Ok(());
+        };
+        let Some(views) = world.get_resource::<prism_camera_ecs::PublishedViews>() else {
+            return Ok(());
+        };
+        let Some(native) = self.gpu.as_mut() else {
+            return Ok(());
+        };
+        let Some(region) = preview_region(&bounds)? else {
+            return Ok(());
+        };
+        self.composition_frame
+            .update(guides.iter(), views, bounds, region.scissor);
+        native.composition.paint(
+            gpu,
+            encoder,
+            target,
+            &self.composition_frame,
+            bounds.surface_extent,
+        );
+        Ok(())
+    }
 }
 
 fn validate_targets(

@@ -3,6 +3,11 @@
 use super::*;
 use prism_editor_core::SelectionKind;
 
+mod duplicate;
+mod reparent;
+
+pub use duplicate::{ControllerDuplicationMap, ControllerObjectDuplicator};
+
 /// One reflected object and its explicitly associated primary Outliner row.
 pub struct ControllerObject {
     /// Stable authored identity; never inferred from row numbers.
@@ -21,11 +26,22 @@ pub enum ControllerAuthoringCommand {
     Create(Vec<ControllerObject>),
     /// Deletes objects, their row subtrees and all affected aliases atomically.
     Delete(Vec<SelectionItem>),
+    /// Duplicates the explicit row subtrees using schema-owned clone/remap.
+    Duplicate(Vec<OutlinerId>),
+    /// Moves row subtrees only; schema-owned transforms remain unchanged.
+    Reparent {
+        /// Existing rows, normalized to topmost subtrees in source tree order.
+        rows: Vec<OutlinerId>,
+        /// Destination parent, or the end of the root list.
+        parent: Option<OutlinerId>,
+    },
 }
 
 pub(super) struct StoredStructure {
     // Desired state: Some installs an absent object; None removes a live one.
     pub(super) objects: BTreeMap<SelectionItem, Option<ReflectEditorContext>>,
+    // History attribution is independent of root ownership/cost changes.
+    pub(super) touched_objects: BTreeSet<SelectionItem>,
     remove_rows: BTreeSet<OutlinerId>,
     insert_rows: Vec<(usize, OutlinerNode)>,
     selection: Selection,
@@ -105,6 +121,7 @@ impl EditorController {
         ensure_bound(objects.len(), self.limits.max_selection, "selection")?;
         let mut change = StoredStructure {
             objects: BTreeMap::new(),
+            touched_objects: BTreeSet::new(),
             remove_rows: BTreeSet::new(),
             insert_rows: Vec::with_capacity(objects.len()),
             selection: Selection::default(),
@@ -133,6 +150,7 @@ impl EditorController {
             }
             validate_object(&item, &*root, &registry, &[])?;
             change.selection.add(item.clone());
+            change.touched_objects.insert(item.clone());
             change.anchor = Some(row.id());
             change
                 .insert_rows
@@ -215,6 +233,7 @@ impl EditorController {
         }
         let anchor = self.anchor.filter(|id| !removed.contains(id));
         self.commit_structure(StoredStructure {
+            touched_objects: affected.clone(),
             objects: affected.into_iter().map(|item| (item, None)).collect(),
             remove_rows: removed,
             insert_rows: Vec::new(),
@@ -255,8 +274,14 @@ impl EditorController {
         // every retained batch once per candidate object (quadratic in batch
         // size). Count intersections in one pass per retained undo entry.
         // Redo is deliberately excluded: successful branching discards it.
-        let mut counts: BTreeMap<&SelectionItem, usize> =
-            change.objects.keys().map(|item| (item, 0)).collect();
+        let mut counts: BTreeMap<&SelectionItem, usize> = change
+            .touched_objects
+            .iter()
+            .map(|item| (item, 0))
+            .collect();
+        if counts.is_empty() {
+            return Ok(());
+        }
         ensure_capacity(
             0,
             self.limits.max_history_per_object,
@@ -268,7 +293,12 @@ impl EditorController {
                 .fields
                 .iter()
                 .map(|field| &field.item)
-                .chain(entry.structure.iter().flat_map(|s| s.objects.keys()))
+                .chain(
+                    entry
+                        .structure
+                        .iter()
+                        .flat_map(|s| s.touched_objects.iter()),
+                )
                 .filter(|item| counts.contains_key(*item))
                 .collect();
             for item in touched {

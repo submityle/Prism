@@ -115,7 +115,7 @@ impl<B: EventLogBackend> MultiPeerDurableJournal<B> {
         initial_checkpoint: MultiPeerCheckpoint,
         limits: MultiPeerCheckpointLimits,
     ) -> Result<Self, MultiPeerJournalError<B::Error>> {
-        let initial_bytes = initial_checkpoint
+        let _initial_bytes = initial_checkpoint
             .encode(limits)
             .map_err(MultiPeerJournalError::CheckpointCodec)?;
         let start = log.backend().start_cursor().next_sequence();
@@ -174,7 +174,7 @@ impl<B: EventLogBackend> MultiPeerDurableJournal<B> {
                 }
                 let state = MultiPeerCheckpoint::decode(&event.record.payload, limits)
                     .map_err(MultiPeerJournalError::CheckpointCodec)?;
-                if sequence == 0 && event.record.payload != initial_bytes {
+                if sequence == 0 && state != initial_checkpoint {
                     return Err(MultiPeerJournalError::InvalidJournal(
                         "initial checkpoint/configuration mismatch",
                     ));

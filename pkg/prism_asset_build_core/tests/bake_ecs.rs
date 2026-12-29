@@ -223,6 +223,54 @@ fn cached_owned_output_and_revision_are_consumed_once_by_real_updates() {
     assert_eq!(controlled.gate.calls.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn exact_attempt_identity_survives_output_and_distinguishes_identical_replacement() {
+    let controlled = Controlled::new(1);
+    controlled.seed(b"identity");
+    let mut app = app(&controlled.service, config());
+    let entity = spawn(&mut app, 7, b"identity");
+    let first = BakeRuntime::request(app.world(), entity)
+        .unwrap()
+        .request_id();
+    assert_eq!(
+        app.world().get::<BakeStatus>(entity).unwrap().request_id(),
+        first
+    );
+    app.update();
+    app.update();
+    assert_eq!(
+        app.world().get::<BakeOutput>(entity).unwrap().request_id(),
+        first
+    );
+    put(&mut app, entity, 7, b"identity");
+    let replacement = BakeRuntime::request(app.world(), entity).unwrap();
+    let second = replacement.request_id();
+    assert_ne!(first, second);
+    assert!(!replacement.is_cancelled());
+    assert_eq!(
+        app.world().get::<BakeOutput>(entity).unwrap().request_id(),
+        first
+    );
+    app.update();
+    app.update();
+    assert_eq!(
+        app.world().get::<BakeOutput>(entity).unwrap().request_id(),
+        second
+    );
+    assert_eq!(
+        app.world().get::<BakeStatus>(entity).unwrap().request_id(),
+        second
+    );
+    BakeRuntime::request(app.world(), entity).unwrap().cancel();
+    assert!(BakeRuntime::request(app.world(), entity)
+        .unwrap()
+        .is_cancelled());
+    assert_eq!(
+        app.world().get::<BakeOutput>(entity).unwrap().request_id(),
+        second
+    );
+}
+
 #[derive(Default)]
 struct Frames(usize);
 impl Resource for Frames {}

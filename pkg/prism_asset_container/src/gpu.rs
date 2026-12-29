@@ -234,9 +234,9 @@ impl GpuResidentBlockRange {
 ///
 /// Offsets need not be word aligned. Consumers must use byte addressing or
 /// align GPU copies themselves; allocation padding is never logical output.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GpuResidentBlockSlice {
-    tile: ResidentDeflateTile,
+    tile: Arc<ResidentDeflateTile>,
     block_index: u32,
     buffer_range: Range<u64>,
     output_offset: u64,
@@ -267,9 +267,10 @@ impl GpuResidentBlockSlice {
         self.output_offset
     }
 
-    /// Transfers the block while preserving its selected interval and offset.
+    /// Transfers shared block ownership, preserving its interval and offset.
+    /// Overlapping/duplicate batch requests retain the same resident tile.
     #[must_use]
-    pub fn into_parts(self) -> (ResidentDeflateTile, Range<u64>, u64) {
+    pub fn into_parts(self) -> (Arc<ResidentDeflateTile>, Range<u64>, u64) {
         (self.tile, self.buffer_range, self.output_offset)
     }
 }
@@ -287,11 +288,16 @@ impl GpuResidentBlockPayload {
         &self.context
     }
 
+    pub(crate) fn budget(&self) -> &ContainerReadBudget {
+        &self.budget
+    }
+
     /// Decodes only independent blocks intersecting `offset..offset + len`.
     ///
     /// Admission includes complete touched blocks, lane padding, uniforms, and
     /// status staging. Host byte buffers use the shared container budget. All
-    /// ranges and admission are checked before allocation or submission. The
+    /// ranges and admission are checked before GPU submission; temporary host
+    /// allocations are reserved against that budget before allocation. The
     /// CPU only validates compressed syntax/counts and transposes stored words;
     /// it neither inflates nor receives decoded payload bytes.
     ///
@@ -307,23 +313,84 @@ impl GpuResidentBlockPayload {
         let end = offset
             .checked_add(len)
             .ok_or(ContainerError::IntegerOverflow)?;
-        if offset > self.chunk.raw_len || end > self.chunk.raw_len {
-            return Err(ContainerError::InvalidRange);
-        }
+        self.read_ranges_resident(&[offset..end], admission)?
+            .pop()
+            .ok_or(ContainerError::InvalidDecodeReport)
+    }
+
+    /// Decodes the union of blocks touched by a complete batch, once per block.
+    ///
+    /// Results preserve request order, duplicates and empty ranges. Slices of
+    /// the same block share one resident tile; their offsets are relative to
+    /// their own request. Output bytes (including duplicates), unique tiles,
+    /// device bytes and host descriptors are admitted for the entire batch
+    /// before GPU submission. No decoded payload is read back or CPU-inflated.
+    pub fn read_ranges_resident(
+        &self,
+        ranges: &[Range<u64>],
+        admission: DeflateBatchLimits,
+    ) -> Result<Vec<GpuResidentBlockRange>, ContainerError> {
         let limits = self.budget.limits();
-        limits.check("output bytes", len, limits.max_output_bytes)?;
-        if len == 0 {
-            return Ok(GpuResidentBlockRange {
-                range: offset..end,
-                slices: Vec::new(),
-            });
-        }
         let block_size = u64::from(self.index.block_size());
-        let first =
-            u32::try_from(offset / block_size).map_err(|_| ContainerError::IntegerOverflow)?;
-        let last =
-            u32::try_from((end - 1) / block_size).map_err(|_| ContainerError::IntegerOverflow)?;
-        let count = u64::from(last) - u64::from(first) + 1;
+        let mut output_bytes = 0u64;
+        let mut slice_count = 0u64;
+        // Validate even late/empty requests before any allocation or decode.
+        for range in ranges {
+            if range.start > range.end || range.end > self.chunk.raw_len {
+                return Err(ContainerError::InvalidRange);
+            }
+            output_bytes = output_bytes
+                .checked_add(range.end - range.start)
+                .ok_or(ContainerError::IntegerOverflow)?;
+            slice_count = slice_count
+                .checked_add(resident_span(range, block_size)?.count())
+                .ok_or(ContainerError::IntegerOverflow)?;
+        }
+        limits.check("output bytes", output_bytes, limits.max_output_bytes)?;
+        let range_count =
+            u64::try_from(ranges.len()).map_err(|_| ContainerError::IntegerOverflow)?;
+        let plan_bytes = range_count
+            .checked_mul(
+                (size_of::<ResidentBlockSpan>() + size_of::<GpuResidentBlockRange>()) as u64,
+            )
+            .and_then(|size| {
+                slice_count
+                    .checked_mul(size_of::<GpuResidentBlockSlice>() as u64)
+                    .and_then(|slices| size.checked_add(slices))
+            })
+            .ok_or(ContainerError::IntegerOverflow)?;
+        // Empty requests still consume result descriptors and cannot bypass
+        // the shared host budget. This reservation lives through submission.
+        let _plan_reservation = self.budget.reserve(plan_bytes)?;
+        let mut spans = Vec::new();
+        spans
+            .try_reserve_exact(ranges.len())
+            .map_err(|_| ContainerError::BackendAllocationFailed)?;
+        for range in ranges {
+            let span = resident_span(range, block_size)?;
+            if span.count() != 0 {
+                spans.push(span);
+            }
+        }
+        // Sorting intervals, not every repeated block hit, bounds planning
+        // memory by request count even for many overlapping large requests.
+        spans.sort_unstable_by_key(|span| span.first);
+        let mut merged = 0usize;
+        for index in 0..spans.len() {
+            let span = spans[index];
+            if merged != 0 && u64::from(span.first) <= u64::from(spans[merged - 1].last) + 1 {
+                spans[merged - 1].last = spans[merged - 1].last.max(span.last);
+            } else {
+                spans[merged] = span;
+                merged += 1;
+            }
+        }
+        spans.truncate(merged);
+        let count = spans.iter().try_fold(0u64, |count, span| {
+            count
+                .checked_add(span.count())
+                .ok_or(ContainerError::IntegerOverflow)
+        })?;
         limits.check(
             "resident tiles",
             count,
@@ -331,16 +398,20 @@ impl GpuResidentBlockPayload {
         )?;
         let mut device_bytes = 0u64;
         let mut padded_bytes = 0u64;
-        // Separate admission from preparation: even the last block can reject
-        // this request before any input buffer is allocated or work submitted.
-        for number in first..=last {
+        // Separate admission from preparation: even the final unique block
+        // rejects the whole batch before input preparation or submission.
+        for number in spans.iter().flat_map(|span| span.first..=span.last) {
             let record = resident_record(self.backing.bytes(), &self.index, number)?;
             limits.unit(record.stored.len() as u64, record.raw_len)?;
             let padded = padded_len(record.stream_len()?)?;
             padded_bytes = padded_bytes
                 .checked_add(padded)
                 .ok_or(ContainerError::IntegerOverflow)?;
-            let output_bytes = record.raw_len.div_ceil(4) * 4;
+            let output_bytes = record
+                .raw_len
+                .div_ceil(4)
+                .checked_mul(4)
+                .ok_or(ContainerError::IntegerOverflow)?;
             device_bytes = device_bytes
                 .checked_add(padded)
                 .and_then(|size| size.checked_add(output_bytes))
@@ -356,8 +427,18 @@ impl GpuResidentBlockPayload {
         let count_usize = usize::try_from(count).map_err(|_| ContainerError::IntegerOverflow)?;
         let descriptor_size = size_of::<Vec<u8>>()
             + size_of::<DeflateTile<'_>>()
-            + size_of::<GpuResidentBlockSlice>()
-            + size_of::<ResidentDeflateTile>();
+            + size_of::<ResidentBlockPlan>()
+            + size_of::<Arc<ResidentDeflateTile>>()
+            // Returned decoder vector plus the retained Arc allocation and
+            // its strong/weak counters. Slice descriptors were reserved above.
+            + 2 * size_of::<ResidentDeflateTile>()
+            + 2 * size_of::<usize>()
+            // Decoder preparation owns 32-byte parameters, a word-vector
+            // descriptor and an output length. Its dispatch owns three GPU
+            // handles; conservatively charge a whole retained tile per handle
+            // (buffer plus instance/device ownership), not just an Arc pointer.
+            + size_of::<([u32; 8], Vec<u32>, u64)>()
+            + 3 * size_of::<ResidentDeflateTile>();
         let host_bytes = count
             .checked_mul(descriptor_size as u64 + 8)
             // Adapter lane bytes plus the batch transport's copied u32 words.
@@ -370,34 +451,87 @@ impl GpuResidentBlockPayload {
         let _reservation = self.budget.reserve(host_bytes)?;
         let mut inputs = Vec::new();
         let mut requests = Vec::new();
-        let mut slices = Vec::new();
+        let mut blocks = Vec::new();
+        let mut shared_tiles = Vec::new();
+        let mut results = Vec::new();
         inputs
             .try_reserve_exact(count_usize)
             .map_err(|_| ContainerError::BackendAllocationFailed)?;
         requests
             .try_reserve_exact(count_usize)
             .map_err(|_| ContainerError::BackendAllocationFailed)?;
-        slices
+        blocks
             .try_reserve_exact(count_usize)
             .map_err(|_| ContainerError::BackendAllocationFailed)?;
-        for number in first..=last {
+        shared_tiles
+            .try_reserve_exact(count_usize)
+            .map_err(|_| ContainerError::BackendAllocationFailed)?;
+        results
+            .try_reserve_exact(ranges.len())
+            .map_err(|_| ContainerError::BackendAllocationFailed)?;
+        for range in ranges {
+            let count = usize::try_from(resident_span(range, block_size)?.count())
+                .map_err(|_| ContainerError::IntegerOverflow)?;
+            let mut slices = Vec::new();
+            slices
+                .try_reserve_exact(count)
+                .map_err(|_| ContainerError::BackendAllocationFailed)?;
+            results.push(GpuResidentBlockRange {
+                range: range.clone(),
+                slices,
+            });
+        }
+        if count == 0 {
+            return Ok(results);
+        }
+        for number in spans.iter().flat_map(|span| span.first..=span.last) {
             let record = resident_record(self.backing.bytes(), &self.index, number)?;
+            let raw_len =
+                usize::try_from(record.raw_len).map_err(|_| ContainerError::IntegerOverflow)?;
             if !record.raw {
-                let decoded_len = validate_deflate_bounded(record.stored, record.raw_len as usize)
+                let decoded_len = validate_deflate_bounded(record.stored, raw_len)
                     .map_err(|_| ContainerError::CompressionFailed)?;
                 if decoded_len as u64 != record.raw_len {
                     return Err(ContainerError::LengthMismatch);
                 }
             }
             inputs.push(interleave_record(&record)?);
+            blocks.push(ResidentBlockPlan {
+                number,
+                raw_offset: record.raw_offset,
+                raw_len: record.raw_len,
+                stream_len: usize::try_from(record.stream_len()?)
+                    .map_err(|_| ContainerError::IntegerOverflow)?,
+            });
         }
-        for (input, number) in inputs.iter().zip(first..=last) {
-            let record = resident_record(self.backing.bytes(), &self.index, number)?;
+        // Validate coverage and all slice arithmetic for every request before
+        // submitting; reconstruction below only retains shared tile handles.
+        for result in &results {
+            let mut covered = 0u64;
+            let span = resident_span(&result.range, block_size)?;
+            if span.count() == 0 {
+                continue;
+            }
+            let indices = span.indices(&blocks)?;
+            for block in &blocks[indices] {
+                let (selected, offset) = block.selection(&result.range)?;
+                if offset != covered {
+                    return Err(ContainerError::InvalidDirectory);
+                }
+                covered = covered
+                    .checked_add(selected.end - selected.start)
+                    .ok_or(ContainerError::IntegerOverflow)?;
+            }
+            if covered != result.range.end - result.range.start {
+                return Err(ContainerError::InvalidDirectory);
+            }
+        }
+        for (input, block) in inputs.iter().zip(&blocks) {
             requests.push(DeflateTile {
                 interleaved: input,
-                compressed_size: usize::try_from(record.stream_len()?)
+                compressed_size: block.stream_len,
+                expected_output_size: usize::try_from(block.raw_len)
                     .map_err(|_| ContainerError::IntegerOverflow)?,
-                expected_output_size: record.raw_len as usize,
             });
         }
         let tiles = self
@@ -407,38 +541,102 @@ impl GpuResidentBlockPayload {
         if tiles.len() != count_usize {
             return Err(ContainerError::InvalidDecodeReport);
         }
-        let mut covered = 0u64;
-        for (tile, number) in tiles.into_iter().zip(first..=last) {
-            let record = resident_record(self.backing.bytes(), &self.index, number)?;
-            if tile.byte_len() != record.raw_len {
+        for (tile, block) in tiles.into_iter().zip(&blocks) {
+            if tile.byte_len() != block.raw_len {
                 return Err(ContainerError::InvalidDecodeReport);
             }
-            let start = offset.max(record.raw_offset);
-            let block_end = record
-                .raw_offset
-                .checked_add(record.raw_len)
-                .ok_or(ContainerError::IntegerOverflow)?;
-            let stop = end.min(block_end);
-            if start >= stop || start.checked_sub(offset) != Some(covered) {
-                return Err(ContainerError::InvalidDirectory);
+            shared_tiles.push(Arc::new(tile));
+        }
+        for result in &mut results {
+            let span = resident_span(&result.range, block_size)?;
+            if span.count() == 0 {
+                continue;
             }
-            covered = covered
-                .checked_add(stop - start)
-                .ok_or(ContainerError::IntegerOverflow)?;
-            slices.push(GpuResidentBlockSlice {
-                tile,
-                block_index: number,
-                buffer_range: start - record.raw_offset..stop - record.raw_offset,
-                output_offset: start - offset,
-            });
+            for index in span.indices(&blocks)? {
+                let block = &blocks[index];
+                let (buffer_range, output_offset) = block.selection(&result.range)?;
+                result.slices.push(GpuResidentBlockSlice {
+                    tile: shared_tiles[index].clone(),
+                    block_index: block.number,
+                    buffer_range,
+                    output_offset,
+                });
+            }
         }
-        if covered != len {
-            return Err(ContainerError::InvalidDecodeReport);
+        Ok(results)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResidentBlockSpan {
+    first: u32,
+    last: u32,
+}
+
+impl ResidentBlockSpan {
+    fn count(self) -> u64 {
+        if self.first > self.last {
+            0
+        } else {
+            u64::from(self.last) - u64::from(self.first) + 1
         }
-        Ok(GpuResidentBlockRange {
-            range: offset..end,
-            slices,
-        })
+    }
+
+    fn indices(self, blocks: &[ResidentBlockPlan]) -> Result<Range<usize>, ContainerError> {
+        if self.count() == 0 {
+            return Ok(0..0);
+        }
+        let first = blocks
+            .binary_search_by_key(&self.first, |block| block.number)
+            .map_err(|_| ContainerError::InvalidDirectory)?;
+        let count = usize::try_from(self.count()).map_err(|_| ContainerError::IntegerOverflow)?;
+        let end = first
+            .checked_add(count)
+            .ok_or(ContainerError::IntegerOverflow)?;
+        let selected = blocks
+            .get(first..end)
+            .ok_or(ContainerError::InvalidDirectory)?;
+        if selected.last().map(|block| block.number) != Some(self.last) {
+            return Err(ContainerError::InvalidDirectory);
+        }
+        Ok(first..end)
+    }
+}
+
+fn resident_span(range: &Range<u64>, block_size: u64) -> Result<ResidentBlockSpan, ContainerError> {
+    if range.is_empty() {
+        return Ok(ResidentBlockSpan { first: 1, last: 0 });
+    }
+    Ok(ResidentBlockSpan {
+        first: u32::try_from(range.start / block_size)
+            .map_err(|_| ContainerError::IntegerOverflow)?,
+        last: u32::try_from((range.end - 1) / block_size)
+            .map_err(|_| ContainerError::IntegerOverflow)?,
+    })
+}
+
+struct ResidentBlockPlan {
+    number: u32,
+    raw_offset: u64,
+    raw_len: u64,
+    stream_len: usize,
+}
+
+impl ResidentBlockPlan {
+    fn selection(&self, range: &Range<u64>) -> Result<(Range<u64>, u64), ContainerError> {
+        let end = self
+            .raw_offset
+            .checked_add(self.raw_len)
+            .ok_or(ContainerError::IntegerOverflow)?;
+        let start = range.start.max(self.raw_offset);
+        let stop = range.end.min(end);
+        if start >= stop {
+            return Err(ContainerError::InvalidDirectory);
+        }
+        Ok((
+            start - self.raw_offset..stop - self.raw_offset,
+            start - range.start,
+        ))
     }
 }
 

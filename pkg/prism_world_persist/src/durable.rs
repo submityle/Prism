@@ -1,10 +1,11 @@
 //! Durable std-backed journal and atomic snapshot files.
 //!
-//! The journal keeps the deterministic AppendOnlyLog as its in-memory index
-//! and stores each transaction as one self-checking record. Opening a journal
-//! replays the valid prefix and truncates only the first incomplete or invalid
-//! tail record. A snapshot is encoded completely before it is written to a
-//! sibling temporary file, flushed, synced, and renamed into place.
+//! The journal keeps the deterministic AppendOnlyLog as its in-memory index.
+//! Version 2 stores each batch as self-checking transaction records followed
+//! by a checksummed commit marker; recovery publishes whole committed batches
+//! and truncates an incomplete tail to its batch boundary. A snapshot is
+//! encoded completely before it is written to a sibling temporary file,
+//! flushed, synced, and renamed into place.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -29,11 +30,17 @@ mod journal_fault_tests;
 pub(crate) mod test_support;
 
 const JOURNAL_MAGIC: [u8; 4] = *b"PWRJ";
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
 const JOURNAL_HEADER_LEN: u64 = 8;
 const RECORD_HEADER_LEN: u64 = 12;
 const RECORD_TRAILER_LEN: u64 = 4;
 const MAX_RECORD_PAYLOAD: u32 = 16 * 1024 * 1024;
+/// Maximum transactions in one crash-atomic journal batch.
+pub const MAX_JOURNAL_BATCH_TRANSACTIONS: usize = 65_536;
+/// Maximum encoded transaction bytes in one crash-atomic journal batch.
+pub const MAX_JOURNAL_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const COMMIT_SEQUENCE: u64 = u64::MAX;
+const COMMIT_MAGIC: [u8; 4] = *b"PBAT";
 /// Maximum number of transactions returned by one replay call.
 pub const MAX_REPLAY_BATCH: usize = 4096;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -215,6 +222,13 @@ pub enum JournalError {
         /// Maximum number of events returned by one replay call.
         max: usize,
     },
+    /// A batch exceeds a fixed transaction-count or encoded-byte bound.
+    BatchTooLarge {
+        /// Transactions supplied by the caller.
+        transactions: usize,
+        /// Encoded transaction bytes.
+        bytes: usize,
+    },
 }
 
 impl fmt::Display for JournalError {
@@ -259,6 +273,13 @@ impl fmt::Display for JournalError {
             Self::ReplayLimitExceeded { requested, max } => write!(
                 formatter,
                 "journal replay limit {requested} exceeds maximum {max}"
+            ),
+            Self::BatchTooLarge {
+                transactions,
+                bytes,
+            } => write!(
+                formatter,
+                "journal batch exceeds limits: {transactions} transactions, {bytes} bytes"
             ),
         }
     }
@@ -341,7 +362,9 @@ pub struct FileJournal {
 }
 
 impl FileJournal {
-    /// Opens or creates a journal and recovers its valid transaction prefix.
+    /// Opens or creates a version-2 journal and recovers its valid committed
+    /// batch prefix. Version 1 is rejected explicitly and must be migrated by
+    /// reading it with a version-1 runtime and writing a new version-2 file.
     /// Returns [`JournalError::Locked`] if another handle owns the file lock,
     /// and [`JournalError::Lock`] if the OS cannot provide the lock. Locking
     /// precedes all header reads, initialization, and tail recovery.
@@ -389,24 +412,27 @@ impl FileJournal {
         let mut log = AppendOnlyLog::new();
         let mut offset = JOURNAL_HEADER_LEN;
         let mut recovery = None;
+        let mut batch_start = offset;
+        let mut batch_transactions: Vec<Transaction> = Vec::new();
+        let mut batch_bytes = Vec::new();
         while offset < file_len {
             let record_start = offset;
             let remaining = file_len - record_start;
             if remaining < RECORD_HEADER_LEN + RECORD_TRAILER_LEN {
-                recovery = Some((record_start, RecoveryReason::Truncated));
+                recovery = Some((batch_start, RecoveryReason::Truncated));
                 break;
             }
 
             file.seek(SeekFrom::Start(record_start))?;
             let mut record_header = [0_u8; 12];
             if !read_exact_or_truncated(&mut file, &mut record_header)? {
-                recovery = Some((record_start, RecoveryReason::Truncated));
+                recovery = Some((batch_start, RecoveryReason::Truncated));
                 break;
             }
             let payload_len =
                 u32::from_le_bytes(record_header[..4].try_into().expect("fixed record"));
             if payload_len > MAX_RECORD_PAYLOAD {
-                recovery = Some((record_start, RecoveryReason::InvalidPayload));
+                recovery = Some((batch_start, RecoveryReason::InvalidPayload));
                 break;
             }
             let total_len = RECORD_HEADER_LEN
@@ -414,7 +440,7 @@ impl FileJournal {
                 .and_then(|value| value.checked_add(RECORD_TRAILER_LEN))
                 .expect("bounded record length");
             if total_len > remaining {
-                recovery = Some((record_start, RecoveryReason::Truncated));
+                recovery = Some((batch_start, RecoveryReason::Truncated));
                 break;
             }
 
@@ -425,12 +451,12 @@ impl FileJournal {
             );
             let mut payload = vec![0_u8; payload_len as usize];
             if !read_exact_or_truncated(&mut file, &mut payload)? {
-                recovery = Some((record_start, RecoveryReason::Truncated));
+                recovery = Some((batch_start, RecoveryReason::Truncated));
                 break;
             }
             let mut checksum_bytes = [0_u8; 4];
             if !read_exact_or_truncated(&mut file, &mut checksum_bytes)? {
-                recovery = Some((record_start, RecoveryReason::Truncated));
+                recovery = Some((batch_start, RecoveryReason::Truncated));
                 break;
             }
             let expected_checksum = u32::from_le_bytes(checksum_bytes);
@@ -438,27 +464,73 @@ impl FileJournal {
             checksum_input.extend_from_slice(&record_header);
             checksum_input.extend_from_slice(&payload);
             if checksum32(&checksum_input) != expected_checksum {
-                recovery = Some((record_start, RecoveryReason::ChecksumMismatch));
+                recovery = Some((batch_start, RecoveryReason::ChecksumMismatch));
                 break;
             }
 
+            let record_end = record_start + total_len;
+            let mut raw_record = Vec::with_capacity(total_len as usize);
+            raw_record.extend_from_slice(&record_header);
+            raw_record.extend_from_slice(&payload);
+            raw_record.extend_from_slice(&checksum_bytes);
+            if record_sequence == COMMIT_SEQUENCE {
+                let expected_start = log.next_sequence();
+                let commit_valid = decode_commit(&payload).is_some_and(|(count, start, hash)| {
+                    count == batch_transactions.len()
+                        && count != 0
+                        && start == expected_start
+                        && checksum32(&batch_bytes) == hash
+                        && batch_transactions
+                            .iter()
+                            .enumerate()
+                            .all(|(index, transaction)| {
+                                start.checked_add(index as u64) == Some(transaction.sequence())
+                            })
+                });
+                if !commit_valid {
+                    recovery = Some((batch_start, RecoveryReason::InvalidPayload));
+                    break;
+                }
+                if log.append_batch(&batch_transactions).is_err() {
+                    recovery = Some((batch_start, RecoveryReason::LogValidation));
+                    break;
+                }
+                batch_transactions.clear();
+                batch_bytes.clear();
+                offset = record_end;
+                batch_start = offset;
+                continue;
+            }
+            if batch_transactions.len() >= MAX_JOURNAL_BATCH_TRANSACTIONS
+                || batch_bytes.len().saturating_add(raw_record.len()) > MAX_JOURNAL_BATCH_BYTES
+            {
+                recovery = Some((batch_start, RecoveryReason::InvalidPayload));
+                break;
+            }
             let transaction = match decode_transaction(&payload) {
                 Ok(transaction) => transaction,
                 Err(_) => {
-                    recovery = Some((record_start, RecoveryReason::InvalidPayload));
+                    recovery = Some((batch_start, RecoveryReason::InvalidPayload));
                     break;
                 }
             };
-            if transaction.sequence() != record_sequence {
-                recovery = Some((record_start, RecoveryReason::SequenceMismatch));
+            if transaction.sequence() != record_sequence || record_sequence == COMMIT_SEQUENCE {
+                recovery = Some((batch_start, RecoveryReason::SequenceMismatch));
                 break;
             }
-            if log.validate_append(&transaction).is_err() {
-                recovery = Some((record_start, RecoveryReason::LogValidation));
+            let expected = log
+                .next_sequence()
+                .checked_add(batch_transactions.len() as u64);
+            if expected != Some(record_sequence) {
+                recovery = Some((batch_start, RecoveryReason::LogValidation));
                 break;
             }
-            log.append(transaction).map_err(JournalError::Log)?;
-            offset = record_start + total_len;
+            batch_transactions.push(transaction);
+            batch_bytes.extend_from_slice(&raw_record);
+            offset = record_end;
+        }
+        if recovery.is_none() && !batch_transactions.is_empty() {
+            recovery = Some((batch_start, RecoveryReason::Truncated));
         }
 
         let recovery = recovery.map(|(valid_end, reason)| {
@@ -541,16 +613,18 @@ impl FileJournal {
         Ok(ReplayBatch::new(events, next_cursor, end))
     }
 
-    /// Appends one transaction, flushes it, and calls sync_all before return.
+    /// Appends one transaction as a one-entry committed batch, flushes it, and
+    /// calls sync_all before return. Recovery never exposes an uncommitted record.
     /// Any I/O failure poisons this handle until it is dropped and reopened.
     pub fn append(&mut self, transaction: Transaction) -> Result<(), JournalError> {
         self.writer
             .append(&mut self.file, &mut self.log, transaction)
     }
 
-    /// Appends a batch with one flush and one sync_all for better throughput.
-    /// Any I/O failure poisons this handle. If rollback fails, reopening may
-    /// recover a complete prefix of the batch; batches are not crash-atomic.
+    /// Appends one crash-atomic logical batch with one flush and one sync_all.
+    /// Recovery exposes either every transaction or none. If an I/O error is
+    /// reported after the commit bytes reached storage, reopening may expose
+    /// the complete batch; callers must treat an errored append as indeterminate.
     pub fn append_batch(&mut self, transactions: &[Transaction]) -> Result<(), JournalError> {
         self.writer
             .append_batch(&mut self.file, &mut self.log, transactions)
@@ -658,6 +732,77 @@ fn encode_record(transaction: &Transaction) -> Result<Vec<u8>, JournalError> {
     record.extend_from_slice(&payload);
     record.extend_from_slice(&checksum32(&record).to_le_bytes());
     Ok(record)
+}
+
+pub(super) fn encode_batch(
+    transactions: &[Transaction],
+    start_sequence: u64,
+) -> Result<Vec<u8>, JournalError> {
+    let mut bytes = Vec::new();
+    if transactions.len() > MAX_JOURNAL_BATCH_TRANSACTIONS {
+        return Err(JournalError::BatchTooLarge {
+            transactions: transactions.len(),
+            bytes: 0,
+        });
+    }
+    for (index, transaction) in transactions.iter().enumerate() {
+        if start_sequence.checked_add(index as u64) != Some(transaction.sequence())
+            || transaction.sequence() == COMMIT_SEQUENCE
+        {
+            return Err(JournalError::RecordSequenceMismatch {
+                record: start_sequence.saturating_add(index as u64),
+                transaction: transaction.sequence(),
+            });
+        }
+        let record = encode_record(transaction)?;
+        let next = bytes
+            .len()
+            .checked_add(record.len())
+            .ok_or(JournalError::BatchTooLarge {
+                transactions: transactions.len(),
+                bytes: usize::MAX,
+            })?;
+        if next > MAX_JOURNAL_BATCH_BYTES {
+            return Err(JournalError::BatchTooLarge {
+                transactions: transactions.len(),
+                bytes: next,
+            });
+        }
+        bytes.extend_from_slice(&record);
+    }
+    if transactions.is_empty() {
+        return Ok(bytes);
+    }
+    let mut commit = Vec::with_capacity(16);
+    commit.extend_from_slice(&COMMIT_MAGIC);
+    commit.extend_from_slice(&(transactions.len() as u32).to_le_bytes());
+    commit.extend_from_slice(&start_sequence.to_le_bytes());
+    commit.extend_from_slice(&checksum32(&bytes).to_le_bytes());
+    bytes.extend_from_slice(&encode_raw_record(COMMIT_SEQUENCE, &commit));
+    Ok(bytes)
+}
+
+fn encode_raw_record(sequence: u64, payload: &[u8]) -> Vec<u8> {
+    let mut record = Vec::with_capacity(12 + payload.len() + 4);
+    record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    record.extend_from_slice(&sequence.to_le_bytes());
+    record.extend_from_slice(payload);
+    record.extend_from_slice(&checksum32(&record).to_le_bytes());
+    record
+}
+
+fn decode_commit(payload: &[u8]) -> Option<(usize, u64, u32)> {
+    if payload.len() != 20 || payload[..4] != COMMIT_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(payload[4..8].try_into().ok()?) as usize;
+    let start = u64::from_le_bytes(payload[8..16].try_into().ok()?);
+    let hash = u32::from_le_bytes(payload[16..20].try_into().ok()?);
+    if count == 0 || count > MAX_JOURNAL_BATCH_TRANSACTIONS {
+        return None;
+    }
+    start.checked_add(count as u64)?;
+    Some((count, start, hash))
 }
 
 fn read_exact_or_truncated(file: &mut File, bytes: &mut [u8]) -> io::Result<bool> {

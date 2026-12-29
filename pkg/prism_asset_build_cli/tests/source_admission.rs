@@ -74,7 +74,7 @@ fn terminal(output: &Output, command: &str, exit_code: i32) -> Value {
         .lines()
         .map(|line| serde_json::from_str(line).expect("each line must be a JSON event"))
         .collect();
-    assert_eq!(events.len(), 2, "{command}: {stdout}");
+    assert!(events.len() >= 2, "{command}: {stdout}");
     for (sequence, event) in events.iter().enumerate() {
         assert_eq!(event["schema_version"], 1);
         assert_eq!(event["sequence"], sequence);
@@ -84,7 +84,7 @@ fn terminal(output: &Output, command: &str, exit_code: i32) -> Value {
     assert!(events[0]["result"].is_null());
     assert!(events[0]["error"].is_null());
     assert!(events[0]["exit_code"].is_null());
-    let end = &events[1];
+    let end = events.last().unwrap();
     assert_eq!(end["exit_code"], exit_code);
     if exit_code == 0 {
         assert_eq!(end["event"], "command_succeeded");

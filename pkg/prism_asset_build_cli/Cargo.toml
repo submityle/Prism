@@ -12,12 +12,15 @@ argh = "0.1.12"
 prism_asset = { path = "../prism_asset" }
 prism_asset_build_core = { path = "../prism_asset_build_core" }
 prism_asset_container = { path = "../prism_asset_container" }
+prism_scene_bake = { path = "../prism_scene_bake" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3.27"
 
 [dev-dependencies]
 png = "0.18.1"
+prism_scene = { path = "../prism_scene" }
+prism_world_runtime = { path = "../prism_world_runtime", default-features = false, features = ["scene_templates", "asset_container_mmap"] }
 
 [lints]
 workspace = true

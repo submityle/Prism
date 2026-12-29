@@ -1,6 +1,7 @@
 //! CLI event protocol v1. Each JSON invocation emits `command_started` (sequence
-//! 0), followed by exactly one `command_succeeded` or `command_failed` (sequence
-//! 1). Every envelope has the same fields, including explicit nulls. Exit codes
+//! 0), execution events, then exactly one `command_succeeded` or `command_failed`.
+//! All events share one contiguous sequence. Every envelope has the same fields,
+//! including explicit nulls. Exit codes
 //! are 0 for success, 1 for operation/output errors, and 2 for invalid arguments.
 //! Unknown/unparsed commands use a null command. Help is a successful result.
 //!
@@ -303,14 +304,6 @@ pub struct PatchResult {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum EventKind {
-    CommandStarted,
-    CommandSucceeded,
-    CommandFailed,
-}
-
-#[derive(Serialize)]
 struct ErrorResult<'a> {
     code: &'a str,
     message: &'a str,
@@ -319,31 +312,63 @@ struct ErrorResult<'a> {
 #[derive(Serialize)]
 struct Event<'a> {
     schema_version: u32,
-    sequence: u32,
-    event: EventKind,
+    sequence: u64,
+    event: &'a str,
     command: Option<&'a str>,
-    result: Option<&'a CommandResult>,
+    result: Option<EventResult<'a>>,
     error: Option<ErrorResult<'a>>,
     exit_code: Option<u8>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum EventResult<'a> {
+    Command(&'a CommandResult),
+    Execution(&'a serde_json::Value),
 }
 
 /// Owns stdout for the invocation. Command implementations never print.
 pub struct Output<W: Write> {
     writer: W,
     json: bool,
+    sequence: u64,
+    command: Option<String>,
+    sink_error: Option<io::Error>,
+    stdout_error: Option<(io::ErrorKind, String)>,
+    log: Option<crate::event_log::EventLog>,
 }
 
 impl<W: Write> Output<W> {
     pub fn new(writer: W, json: bool) -> Self {
-        Self { writer, json }
+        Self {
+            writer,
+            json,
+            sequence: 0,
+            command: None,
+            sink_error: None,
+            stdout_error: None,
+            log: None,
+        }
+    }
+
+    pub fn with_log(mut self, log: crate::event_log::EventLog) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    /// Execution callbacks never replace the executor's typed primary error.
+    /// After a broken stdout, a healthy durable log still receives later events.
+    pub fn take_sink_error(&mut self) -> Option<io::Error> {
+        self.sink_error.take()
     }
 
     pub fn started(&mut self, command: Option<&str>) -> io::Result<()> {
-        if self.json {
+        self.command = command.map(str::to_owned);
+        if self.json || self.log.is_some() {
             self.event(Event {
                 schema_version: 1,
                 sequence: 0,
-                event: EventKind::CommandStarted,
+                event: "command_started",
                 command,
                 result: None,
                 error: None,
@@ -354,20 +379,22 @@ impl<W: Write> Output<W> {
     }
 
     pub fn succeeded(&mut self, command: Option<&str>, result: &CommandResult) -> io::Result<()> {
-        if self.json {
+        if self.json || self.log.is_some() {
             self.event(Event {
                 schema_version: 1,
                 sequence: 1,
-                event: EventKind::CommandSucceeded,
+                event: "command_succeeded",
                 command,
-                result: Some(result),
+                result: Some(EventResult::Command(result)),
                 error: None,
                 exit_code: Some(0),
-            })
-        } else {
-            result.write_human(&mut self.writer)?;
-            self.writer.flush()
+            })?;
         }
+        if !self.json {
+            result.write_human(&mut self.writer)?;
+            self.writer.flush()?;
+        }
+        Ok(())
     }
 
     pub fn failed(
@@ -377,28 +404,70 @@ impl<W: Write> Output<W> {
         message: &str,
         exit_code: u8,
     ) -> io::Result<()> {
-        if self.json {
+        if self.json || self.log.is_some() {
             self.event(Event {
                 schema_version: 1,
                 sequence: 1,
-                event: EventKind::CommandFailed,
+                event: "command_failed",
                 command,
                 result: None,
                 error: Some(ErrorResult { code, message }),
                 exit_code: Some(exit_code),
-            })
-        } else {
-            writeln!(io::stderr().lock(), "prism asset build failed: {message}")
+            })?;
+        }
+        if !self.json {
+            writeln!(io::stderr().lock(), "prism asset build failed: {message}")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn execution_event(&mut self, name: &str, result: &serde_json::Value) {
+        if !self.json && self.log.is_none() {
+            return;
+        }
+        let command = self.command.clone();
+        if let Err(error) = self.event(Event {
+            schema_version: 1,
+            sequence: 0,
+            event: name,
+            command: command.as_deref(),
+            result: Some(EventResult::Execution(result)),
+            error: None,
+            exit_code: None,
+        }) {
+            if self.sink_error.is_none() {
+                self.sink_error = Some(error);
+            }
         }
     }
 
-    fn event(&mut self, event: Event<'_>) -> io::Result<()> {
+    fn event(&mut self, mut event: Event<'_>) -> io::Result<()> {
         // Serialize completely before touching stdout; valid escaped JSON is
         // never interleaved with human diagnostics or split across flushes.
-        let mut line = serde_json::to_vec(&event).map_err(io::Error::other)?;
+        event.sequence = self.sequence;
+        let mut line = crate::event_log::encode_line(&event)?;
         line.push(b'\n');
-        self.writer.write_all(&line)?;
-        self.writer.flush()
+        if let Some(log) = &mut self.log {
+            log.append(&line)?;
+        }
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("event sequence exhausted"))?;
+        if let Some((kind, message)) = &self.stdout_error {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
+        if self.json {
+            if let Err(error) = self
+                .writer
+                .write_all(&line)
+                .and_then(|()| self.writer.flush())
+            {
+                self.stdout_error = Some((error.kind(), error.to_string()));
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -717,5 +786,195 @@ mod tests {
     fn event_flush_failure_propagates_to_exit_status() {
         let mut output = Output::new(FlushFailure, true);
         assert!(output.started(Some("plan")).is_err());
+    }
+
+    #[derive(Default)]
+    struct TracedWriter(Vec<u8>);
+
+    impl Write for TracedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            crate::event_log::testing::check(crate::event_log::testing::Point::StdoutWrite)?;
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn each_event_is_file_synced_before_stdout_and_replays_byte_exactly() {
+        use crate::event_log::{
+            replay,
+            testing::{Guard, Point},
+            EventLog,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let guard = Guard::trace();
+        let log = EventLog::create(&path).unwrap();
+        let mut output = Output::new(TracedWriter::default(), true).with_log(log);
+        output.started(Some("build")).unwrap();
+        output.execution_event("node_ready", &serde_json::json!({"job_id":"7"}));
+        output
+            .succeeded(
+                Some("build"),
+                &CommandResult::Help {
+                    help: "done".into(),
+                },
+            )
+            .unwrap();
+        assert!(output.take_sink_error().is_none());
+        let mut expected = vec![Point::FileSync, Point::FileSynced];
+        if cfg!(unix) {
+            expected.extend([Point::DirectorySync, Point::DirectorySynced]);
+        }
+        for _ in 0..3 {
+            expected.extend([
+                Point::Write,
+                Point::FileSync,
+                Point::FileSynced,
+                Point::StdoutWrite,
+            ]);
+        }
+        assert_eq!(guard.events(), expected);
+        assert_eq!(std::fs::read(&path).unwrap(), output.writer.0);
+        let mut replayed = Vec::new();
+        replay(&path, None, &mut replayed).unwrap();
+        assert_eq!(replayed, output.writer.0);
+    }
+
+    #[test]
+    fn log_write_or_sync_failure_blocks_stdout_and_disables_further_appends() {
+        use crate::event_log::{
+            testing::{Guard, Point},
+            EventLog,
+        };
+        for point in [Point::Write, Point::FileSync] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("events");
+            let log = EventLog::create(&path).unwrap();
+            let mut output = Output::new(TracedWriter::default(), true).with_log(log);
+            output.started(Some("build")).unwrap();
+            let stdout_prefix = output.writer.0.clone();
+            let log_prefix = std::fs::read(&path).unwrap();
+            // Inject only after the acknowledged start event. Sync failure can
+            // leave a readable record, but must never acknowledge it on stdout.
+            let guard = Guard::fail(point, 0);
+            output.execution_event("node_ready", &serde_json::json!({"job_id":"7"}));
+            guard.assert_triggered();
+            assert!(output.take_sink_error().is_some());
+            assert_eq!(output.writer.0, stdout_prefix);
+            let failed_bytes = std::fs::read(&path).unwrap();
+            if point == Point::Write {
+                assert_eq!(failed_bytes, log_prefix);
+            } else {
+                assert!(failed_bytes.starts_with(&log_prefix));
+                assert!(failed_bytes.len() > log_prefix.len());
+                assert_eq!(guard.events(), [Point::Write, Point::FileSync]);
+            }
+            output.execution_event(
+                "build_completed",
+                &serde_json::json!({"outcome":"published"}),
+            );
+            assert!(output
+                .succeeded(
+                    Some("build"),
+                    &CommandResult::Help {
+                        help: "done".into()
+                    }
+                )
+                .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), failed_bytes);
+            assert_eq!(output.writer.0, stdout_prefix);
+            assert!(!guard.events().contains(&Point::StdoutWrite));
+        }
+    }
+
+    #[test]
+    fn broken_stdout_does_not_stop_healthy_log_or_lose_primary_failure() {
+        use crate::event_log::{
+            replay,
+            testing::{Guard, Point},
+            EventLog,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let log = EventLog::create(&path).unwrap();
+        let mut output = Output::new(TracedWriter::default(), true).with_log(log);
+        output.started(Some("build")).unwrap();
+        let stdout_prefix = output.writer.0.clone();
+        let guard = Guard::fail(Point::StdoutWrite, 0);
+        output.execution_event("node_ready", &serde_json::json!({"job_id":"7"}));
+        guard.assert_triggered();
+        output.execution_event("build_completed", &serde_json::json!({"outcome":"failed"}));
+        assert!(output
+            .failed(
+                Some("build"),
+                "editable_build_error",
+                "primary processor failure",
+                1
+            )
+            .is_err());
+        assert!(output.take_sink_error().is_some());
+        // Stdout is sticky even though the injected failure itself is one-shot.
+        assert_eq!(output.writer.0, stdout_prefix);
+        assert_eq!(
+            guard
+                .events()
+                .iter()
+                .filter(|&&point| point == Point::StdoutWrite)
+                .count(),
+            1
+        );
+        let mut replayed = Vec::new();
+        replay(&path, None, &mut replayed).unwrap();
+        let events: Vec<serde_json::Value> = std::str::from_utf8(&replayed)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 4);
+        for (sequence, event) in events.iter().enumerate() {
+            assert_eq!(event["sequence"], sequence);
+        }
+        assert_eq!(events[3]["event"], "command_failed");
+        assert_eq!(events[3]["error"]["code"], "editable_build_error");
+        assert_eq!(events[3]["error"]["message"], "primary processor failure");
+        assert_eq!(events[3]["exit_code"], 1);
+    }
+
+    #[test]
+    fn human_mode_still_records_execution_events_without_json_on_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let log = crate::event_log::EventLog::create(&path).unwrap();
+        let mut output = Output::new(Vec::new(), false).with_log(log);
+        output.started(Some("inspect")).unwrap();
+        output.execution_event("build_started", &serde_json::json!({"revision":0}));
+        assert!(output.writer.is_empty());
+        output
+            .succeeded(
+                Some("inspect"),
+                &CommandResult::Inspect(InspectResult {
+                    current_revision: None,
+                    build_manifest_hash: None,
+                    asset_count: 0,
+                    artifacts: Vec::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(output.writer, b"current_revision=none\n");
+        let mut replayed = Vec::new();
+        crate::event_log::replay(&path, None, &mut replayed).unwrap();
+        let events: Vec<serde_json::Value> = std::str::from_utf8(&replayed)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["event"], "build_started");
+        assert_eq!(events[2]["event"], "command_succeeded");
     }
 }
