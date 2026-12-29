@@ -35,7 +35,9 @@ use prism_render_app::visibility::{
     sync_scene, GeometryHandle, LocalBounds, PrismCamera, PrismFrustum, PrismRenderScene,
     PrismRenderable, PrismVisibilityPlugin,
 };
-use prism_render_app::{RenderMaterials, RenderRuntimeResource, RenderTarget, SceneRegistry, VisibilityWorkList};
+use prism_render_app::{
+    RenderMaterials, RenderRuntimeResource, RenderTarget, SceneRegistry, VisibilityWorkList,
+};
 use prism_render_architecture::geometry::{
     GeometryLodRecord, GeometryPrimitiveKind, GeometryRecord,
 };
@@ -325,7 +327,9 @@ fn a_real_frame_writes_its_channels_and_they_sum_to_the_combined_image() {
         capture.last_skip()
     );
     match capture.status() {
-        AovStatus::Written { path, .. } => assert_eq!(path, &output, "the file must be the configured one"),
+        AovStatus::Written { path, .. } => {
+            assert_eq!(path, &output, "the file must be the configured one");
+        }
         other => panic!("a written capture must say so, found {other:?}"),
     }
     assert!(output.exists(), "the capture must be on disk at {output:?}");

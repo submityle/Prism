@@ -105,7 +105,10 @@ fn a_view_that_does_not_cover_the_output_refuses_the_capture_with_a_reason() {
         stack.is_none(),
         "a view of another extent cannot write the output's planes"
     );
-    let reason = capture.last_skip().expect("a refusal is recorded").to_owned();
+    let reason = capture
+        .last_skip()
+        .expect("a refusal is recorded")
+        .to_owned();
     assert!(
         reason.contains("does not cover the 64x32 output"),
         "the reason must name the mismatch: {reason}"
@@ -124,13 +127,21 @@ fn only_the_first_output_graph_of_a_frame_owns_the_planes() {
     capture.begin_frame();
     assert!(
         capture
-            .begin_output(runtime.device(), runtime.device_generation(), single_view(32, 16))
+            .begin_output(
+                runtime.device(),
+                runtime.device_generation(),
+                single_view(32, 16)
+            )
             .is_some(),
         "a single view covering the output can capture"
     );
     assert!(
         capture
-            .begin_output(runtime.device(), runtime.device_generation(), single_view(32, 16))
+            .begin_output(
+                runtime.device(),
+                runtime.device_generation(),
+                single_view(32, 16)
+            )
             .is_none(),
         "the second graph of one frame must not write the same file"
     );
@@ -144,7 +155,11 @@ fn only_the_first_output_graph_of_a_frame_owns_the_planes() {
     capture.begin_frame();
     assert!(
         capture
-            .begin_output(runtime.device(), runtime.device_generation(), single_view(32, 16))
+            .begin_output(
+                runtime.device(),
+                runtime.device_generation(),
+                single_view(32, 16)
+            )
             .is_some(),
         "the next frame captures again"
     );
