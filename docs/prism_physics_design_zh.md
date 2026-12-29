@@ -1461,6 +1461,16 @@ GPU compact/reorder、生产 CCD/BVH consumer 或 CPU/GPU parity 已完成。
 
 设备丢失已被 typed 化：`prism_physics_gpu::GpuFault{DeviceLost|OutOfMemory|Internal, stage}` 首次故障即锁存（`Arc<OnceLock<GpuFault>>`，先到者胜，故报出的是真正坏掉设备的那个 stage，而不是最晚发现它的调用），`GpuContext::{fault,latch_fault,try_wait,try_poll}`、`buffer::try_read_back`、`GpuScan::{try_exclusive_scan,try_compact}`、`GpuResidentRigidWorld::{step,read_bodies,try_poll_metrics}`、`MpmRuntime::{try_advance,snapshot}`、`field` 采样读回都返回 typed error；锁存后世界拒绝继续步进，恢复方式是丢掉并用 CPU 权威状态重建，不做原地重建。之所以只能用 `map_async` 回调判定、而不能用 `wgpu::PollError`，是因为 wgpu 30 的 `PollError` 只有 `Timeout`/`WrongSubmissionIndex`，故 poll 失败一律报 `Internal` 而**不**冒充 `DeviceLost`。契约由 `pkg/prism_physics_gpu/tests/device_loss.rs` 在真 Metal adapter 上用测试钩子锁存故障来证明（首次与后续调用都返回同一 fault、健康路径逐字节读回不受影响）。仍会 panic 的只剩「调用方本来也无从补救」的包装层（`read_back`、`exclusive_scan`/`compact`、`poll_metrics`、`MpmRuntime::advance`），其 panic 文本就是锁存 fault 的 `Display`；`mpm/gpu/solver.rs` 内部的最深等待仍未感知 fault（要改它的签名）。
 
+### 未发布期的兼容性审计（2026-12-29）
+
+本引擎尚未发布，因此任何「为了不破坏既有用户而保留」的脚手架都应被视为负债而不是资产。审计结论：**没有这种脚手架**。
+
+- `#[deprecated]` 项：7 个物理 crate 的 `src/` 中 0 个。没有任何函数、类型或字段靠 `#[deprecated]` 并存。
+- 兼容模块 / 转发层 / 旧别名（`legacy`、`compat`、`*_v1`、`*_v2`、`*_old`、`shim` 命名的模块、`pub use` 转发、保留旧默认值）：0 个。
+- 上述关键词在源码里共 60 处命中，逐条看过，全部是**描述历史演进的注释**：例如 `pkg/prism_physics_core/src/soft/topology.rs:3` 的 "The legacy damage pass removes stretch constraints"（说明撕裂前旧流程与 `TearableMesh` 的分工）、`src/joint/desc.rs:42/84` 的 "legacy `Motor`"（说明该字段不支持旧式电机）、`src/soft/rigid_coupling/driver.rs:149` 的 "single-leaf legacy"（说明父级序列化的分工）、`src/solver/xpbd/bounded_pd.rs:37` 的 "legacy family motors"（说明被动阻尼与主动电机的解耦）。它们描述的是**曾经存在、现已不存在**的路径，不是保留的代码。因此本轮没有删除项，也没把注释当成 API 证据。
+- 本轮顺手把「当前的设计被写成兼容妥协」的两处注释改掉（`pkg/prism_physics_core/src/driver/mod.rs` 的 `&self` 接收者、`src/collide/primitives.rs` 的单流形入口）：驱动器是长活句柄、单流形入口给最深子流形，都各有理由，不是为了兼容某个旧版本。
+- crate 根 lint：现在 7 个物理 crate 全部在 `lib.rs` 顶部声明 `#![forbid(unsafe_code)]`（本轮补上此前缺的 `prism_physics_ecs`）；全部 `src/` 中 `unsafe` 块/`unsafe fn`/`unsafe impl` 0 个，`unsafe` 相关的唯一可疑对象是 `bytemuck` 派生的 `Pod`/`Zeroable` 实现——该派生不触发本 lint（GPU crate 早已在 `forbid` 下使用它，可作证据）。
+
 本轮提交前验证（`--offline -j 1`，debug 信息与 incremental 关闭）：
 
 | 包 / 测试选择 | 结果 | 验证范围 |
