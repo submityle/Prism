@@ -22,6 +22,7 @@ pub mod restir_spatial;
 pub mod restir_temporal;
 pub mod scene;
 pub mod shadow;
+pub mod shadow_area;
 pub mod stochastic;
 pub mod trace;
 pub mod r#virtual;
