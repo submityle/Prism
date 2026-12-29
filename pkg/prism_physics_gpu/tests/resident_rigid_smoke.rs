@@ -202,11 +202,20 @@ fn unsupported_scenes_are_rejected_before_device_setup() {
         sphere(0.0),
         ResidentBody::solid_box(Vec3::ZERO, glam::Quat::IDENTITY, Vec3::splat(0.5), 1000.0),
     ];
+    prism_physics_gpu::rigid::resident::validate_scene(&bodies, ResidentWorldConfig::default())
+        .expect("a sphere over a box has an analytic manifold");
+
+    // The one remaining typed rejection: two halfspaces share no bounded contact
+    // patch, so no manifold can describe their meeting.
+    let planes = vec![
+        ResidentBody::halfspace(Vec3::Y, 0.0),
+        ResidentBody::halfspace(Vec3::Y, 1.0),
+    ];
     let error = prism_physics_gpu::rigid::resident::validate_scene(
-        &bodies,
+        &planes,
         ResidentWorldConfig::default(),
     )
-    .expect_err("a sphere over a box needs a clipped manifold");
+    .expect_err("two halfspaces have no bounded contact patch");
     println!("rejected as {error}");
     assert!(matches!(
         error,
