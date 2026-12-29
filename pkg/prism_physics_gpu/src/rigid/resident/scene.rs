@@ -13,12 +13,19 @@
 //! # Supported shapes
 //!
 //! Spheres, boxes, and halfspaces, because those are the pairs the resident
-//! narrow-phase kernels model exactly (sphere/sphere, sphere/halfspace,
-//! box/halfspace). Boxes against spheres, and boxes against boxes, need a
-//! feature-clipped manifold that the resident path does not implement, so a
-//! scene mixing them is rejected rather than solved with invented contacts.
-//! Halfspaces are immovable and carry an infinite extent; the hierarchy keeps
-//! them as leaves with a degenerate box and they own their candidate pairs.
+//! narrow-phase kernels model analytically: sphere/sphere, sphere/halfspace,
+//! box/halfspace, sphere/box, and box/box. A box pair builds a feature-clipped
+//! manifold (SAT face/edge selection followed by Sutherland-Hodgman clipping of
+//! the incident face against the reference face, capped at four corners),
+//! deepest-first, while a sphere pair builds one point. Every supported pair
+//! keeps a stable, ascending point order inside its slot so the warm-start
+//! identity `(pair, point, side)` survives from frame to frame.
+//!
+//! Capsules are not a resident shape at all: they are rejected at construction
+//! with [`ResidentRigidError::UnsupportedPair`], and that rejection stays
+//! explicit rather than being approximated by a sphere or a box. Halfspaces are
+//! immovable and carry an infinite extent; the hierarchy keeps them as leaves
+//! with a degenerate box and they own their candidate pairs.
 
 use glam::{Quat, Vec3};
 
