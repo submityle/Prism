@@ -35,6 +35,10 @@ struct RecoveryState {
     provider_retry_backoff: u32,
     replacement: Option<RecoveryReport>,
     core_rebuilt: bool,
+    /// Device generation whose post-replacement extraction the recovery has
+    /// already deferred to. A generation is deferred at most once so a stale
+    /// projection surfaces as an error instead of a silent retry loop.
+    deferred_generation: Option<u64>,
 }
 
 pub(crate) fn is_recovering(world: &World) -> bool {
@@ -79,6 +83,7 @@ where
         abandon_native_vt::<I::Device>(world);
         state.replacement = None;
         state.core_rebuilt = false;
+        state.deferred_generation = None;
         state.provider_retry_backoff = 0;
     }
     if state.provider_retry_backoff != 0 {
@@ -91,8 +96,6 @@ where
     // a later successful retry look like a fourth device rebuild.
     state.attempts = state.attempts.saturating_add(1);
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<bool, String> {
-        let core_was_rebuilt = state.core_rebuilt;
-        let new_replacement = state.replacement.is_none();
         world
             .resource::<MeshPipelines>()
             .check_recovery()
@@ -220,13 +223,23 @@ where
         {
             return Err("replacement device was lost during startup".into());
         }
-        if !core_was_rebuilt
-            && new_replacement
-            && (recovered_assets_pending(world) || native_recovery_needs_extraction(world))
+        let device_generation = world
+            .resource::<RenderRuntimeResource<I>>()
+            .runtime()
+            .device_generation();
+        // Geometry extraction runs inside the Render schedule, which a recovery
+        // frame skips by design. Derive the replacement projection from the
+        // authoritative CPU registry here instead of replaying the delta that
+        // was measured against the lost device.
+        refresh_native_geometry_for_replacement(world, device_generation)?;
+        if state.deferred_generation != Some(device_generation)
+            && (recovered_assets_pending(world)
+                || native_scene_recovery_needs_extraction(world, device_generation))
         {
             // The replacement generation is only visible to the next one-way
-            // extraction. Do not replay native scene/geometry or assets from
-            // the pre-replacement extraction that preceded this frame.
+            // extraction. Do not replay the scene or assets from the
+            // pre-replacement extraction that preceded this frame.
+            state.deferred_generation = Some(device_generation);
             return Ok(false);
         }
         let mut runtime_resource = world
@@ -292,20 +305,20 @@ where
     I::Queue: FrameSync,
 {
     let mut extracted_scene = world.resource::<crate::ExtractedNativeScene>().clone();
-    if !extracted_scene.full_snapshot && extracted_scene.capacity != 0 {
-        return Err("native scene recovery requires a full snapshot".into());
-    }
-    extracted_scene.full_snapshot = true;
+    let scene_needs_full = world
+        .resource::<crate::NativeSceneGpuState>()
+        .needs_full_snapshot(runtime.device_generation());
+    accept_scene_projection_for_device(scene_needs_full, &mut extracted_scene)?;
     world
         .resource_mut::<crate::NativeSceneGpuState>()
         .prepare(runtime, &extracted_scene)
         .map_err(|error| format!("native scene recovery failed: {error}"))?;
 
     let mut extracted_geometry = world.resource::<crate::ExtractedNativeGeometry>().clone();
-    if !extracted_geometry.full_snapshot && extracted_geometry.capacity != 0 {
-        return Err("native geometry recovery requires a full snapshot".into());
-    }
-    extracted_geometry.full_snapshot = true;
+    let geometry_needs_full = world
+        .resource::<crate::NativeGeometryGpuState>()
+        .needs_full_snapshot(runtime.device_generation());
+    accept_geometry_projection_for_device(geometry_needs_full, &mut extracted_geometry)?;
     world
         .resource_mut::<crate::NativeGeometryGpuState>()
         .prepare(runtime, &extracted_geometry)
@@ -345,13 +358,84 @@ where
     Ok(())
 }
 
-fn native_recovery_needs_extraction(world: &World) -> bool {
-    world
-        .get_resource::<crate::ExtractedNativeScene>()
-        .is_some_and(|scene| !scene.full_snapshot && scene.capacity != 0)
-        || world
-            .get_resource::<crate::ExtractedNativeGeometry>()
-            .is_some_and(|geometry| !geometry.full_snapshot && geometry.capacity != 0)
+/// Returns whether the scene projection still belongs to the lost device
+/// generation and must wait for the next one-way main-world extraction.
+///
+/// A delta is only valid on top of a complete image that already lives on the
+/// current device: [`NativeSceneGpuState`] only reaches a generation through a
+/// successful full upload. When its generation still trails the replacement,
+/// the extracted delta addresses rows of the lost device.
+fn native_scene_recovery_needs_extraction(world: &World, device_generation: u64) -> bool {
+    let state_needs_full = world
+        .get_resource::<crate::NativeSceneGpuState>()
+        .is_some_and(|state| state.needs_full_snapshot(device_generation));
+    state_needs_full
+        && world
+            .get_resource::<crate::ExtractedNativeScene>()
+            .is_some_and(|scene| !scene.full_snapshot && scene.capacity != 0)
+}
+
+/// Re-derives the geometry projection for the replacement device.
+///
+/// `extract_native_geometry` is a Render-schedule system, and recovery frames
+/// skip that schedule entirely, so the stored projection would otherwise stay
+/// frozen on the pre-loss generation forever. The render-world
+/// [`SceneRegistry`](crate::SceneRegistry) is device-independent authoritative
+/// CPU state, so a complete projection can be rebuilt from it without the main
+/// world.
+fn refresh_native_geometry_for_replacement(
+    world: &mut World,
+    device_generation: u64,
+) -> Result<(), String> {
+    let Some(state) = world.get_resource::<crate::NativeGeometryGpuState>() else {
+        return Ok(());
+    };
+    let needs_full = state.needs_full_snapshot(device_generation);
+    if !needs_full {
+        return Ok(());
+    }
+    let projection = {
+        let registry = world.resource::<crate::SceneRegistry>();
+        crate::extract_geometry_projection(registry, true)
+            .map_err(|error| format!("native geometry recovery extraction failed: {error}"))?
+    };
+    world.insert_resource(projection);
+    Ok(())
+}
+
+/// Validates the scene projection against the device that must receive it.
+///
+/// When the GPU owner already holds this generation, the buffers contain a
+/// complete image uploaded on this device, so a delta projection addresses
+/// exactly the rows that changed since that upload. Otherwise the owner resets
+/// to empty buffers and only a complete slot image can be applied.
+fn accept_scene_projection_for_device(
+    state_needs_full: bool,
+    extracted: &mut crate::ExtractedNativeScene,
+) -> Result<(), String> {
+    if !state_needs_full {
+        return Ok(());
+    }
+    if !extracted.full_snapshot && extracted.capacity != 0 {
+        return Err("native scene recovery requires a full snapshot".into());
+    }
+    extracted.full_snapshot = true;
+    Ok(())
+}
+
+/// Geometry analogue of [`accept_scene_projection_for_device`].
+fn accept_geometry_projection_for_device(
+    state_needs_full: bool,
+    extracted: &mut crate::ExtractedNativeGeometry,
+) -> Result<(), String> {
+    if !state_needs_full {
+        return Ok(());
+    }
+    if !extracted.full_snapshot && extracted.capacity != 0 {
+        return Err("native geometry recovery requires a full snapshot".into());
+    }
+    extracted.full_snapshot = true;
+    Ok(())
 }
 
 fn invalidate_native_vt(world: &mut World) {
