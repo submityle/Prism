@@ -1123,27 +1123,10 @@ mod tests {
                 .as_ref()
                 .expect("forward-lit fragment")
                 .targets,
-            vec![
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_X_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_Y_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::POSITION_Z_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(crate::target::GBUFFER_FORMAT)),
-                Some(ColorTargetState::opaque(
-                    crate::target::ALBEDO_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::SURFACE_ID_GBUFFER_FORMAT
-                )),
-                Some(ColorTargetState::opaque(
-                    crate::target::SURFACE_DATA_GBUFFER_FORMAT
-                )),
-            ]
+            crate::forward_lit::SURFACE_GEOMETRY_TARGET_FORMATS
+                .into_iter()
+                .map(|format| Some(ColorTargetState::opaque(format)))
+                .collect::<Vec<_>>()
         );
     }
 }

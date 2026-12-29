@@ -27,7 +27,11 @@ fn indirect_range_is_valid(offset: u64, count: u32, stride: u32) -> bool {
         .is_some()
 }
 
-fn ranges_are_valid(item: &PhaseItem, indirect: bool) -> bool {
+/// Whether an item's vertex and index ranges are internally consistent.
+///
+/// Shared with the shadow caster pass, which must count exactly the items this
+/// module would refuse to draw instead of claiming it drew them.
+pub(crate) fn ranges_are_valid(item: &PhaseItem, indirect: bool) -> bool {
     if item.vertices.len() != item.vertex_sizes.len()
         || item.vertex_sizes.iter().any(|&size| size == 0)
     {

@@ -1185,6 +1185,10 @@ impl<I: Instance + 'static> WindowRenderTargets<I> {
                 fabric_frame,
                 Some(fabric_device),
                 crate::TaaOutput::Window(id.0),
+                // Window presentation builds its graph with no caster context,
+                // so the composite keeps its 1x1 fallback (unshadowed `1.0`).
+                // The offscreen and texture-target paths own the shadow pass.
+                None,
             )
         } else {
             crate::frame::prepare_surface_view_graph(

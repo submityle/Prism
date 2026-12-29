@@ -1056,7 +1056,7 @@ fn physical_wgpu_driver_specializes_frozen_surface_and_retires_it_on_clear() {
             checked_permutation_index: permutation,
         }),
     };
-    let layout = vec![VertexBufferLayout {
+    let authored = vec![VertexBufferLayout {
         array_stride: 32,
         step_mode: VertexStepMode::Vertex,
         attributes: vec![
@@ -1077,6 +1077,15 @@ fn physical_wgpu_driver_specializes_frozen_surface_and_retires_it_on_clear() {
             },
         ],
     }];
+    // The surface ABI always consumes UV1 at location 4. Production aliases the
+    // authored first set into that location before specializing, so a raw
+    // three-attribute layout never reaches a surface pipeline.
+    let layout = crate::forward_lit::surface_uv1_layout(&authored)
+        .expect("canonical surface layout aliases UV0 into the UV1 location");
+    assert!(layout
+        .iter()
+        .flat_map(|buffer| buffer.attributes.iter())
+        .any(|attribute| attribute.shader_location == 4));
     let mut specializer = MeshPipelineSpecializer::new();
     let resolution = specializer
         .specialize_frozen_pass(&device, &pass, variant, &layout, |variant| {
