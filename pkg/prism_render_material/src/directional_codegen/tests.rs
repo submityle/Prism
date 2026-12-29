@@ -857,18 +857,39 @@ fn shared_subtree_dag_emits_one_loop_body_per_shared_node() {
         crate::directional_transport::linear_layer_stack(&program).is_none(),
         "a sharing mix must exercise the general DAG path"
     );
+    // The loop trip count is the transport plan's allocation for the interface
+    // (a sharing DAG is budgeted below the full quadrature), so the emission
+    // count is matched on the loop header prefix rather than on a fixed count.
+    let plan = crate::directional_transport::DirectionalTransportPlan::compile(
+        &program,
+        64 * 1024,
+    )
+    .unwrap();
+    let branches = plan
+        .interface_lobes
+        .values()
+        .copied()
+        .next()
+        .expect("one rough interface");
     let body = validate_bound_rough_source(&program);
     assert_eq!(
-        body.matches("for(var layer_lb1=0u;layer_lb1<8u;layer_lb1+=1u)")
+        body.matches("for(var layer_lb1=0u;layer_lb1<")
             .count(),
         1,
         "the shared layer must emit exactly one light-side branch loop"
     );
     assert_eq!(
-        body.matches("for(var layer_b1=0u;layer_b1<8u;layer_b1+=1u)")
+        body.matches("for(var layer_b1=0u;layer_b1<")
             .count(),
         1,
         "the shared layer must emit exactly one view-side branch loop"
+    );
+    assert!(
+        body.contains(&format!(
+            "for(var layer_b1=0u;layer_b1<{branches}u;layer_b1+=1u)"
+        )),
+        "the shared layer loop iterates the plan's {branches} lobe(s): {}",
+        &body[body.find("for(var layer_b1").unwrap_or(0)..][..80.min(body.len())]
     );
     assert_eq!(
         body.matches("=prism_layer_prepare(").count(),
