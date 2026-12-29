@@ -2556,9 +2556,23 @@ pub(super) fn write_lighting_test_gbuffer_pixel(
             (1.0 - oct[0].abs()) * if oct[1] >= 0.0 { 1.0 } else { -1.0 },
         ];
     }
+    // The material-C plane packs (coat oct x, coat oct y, coat roughness, flags).
+    // The composite rejects a sample whose flag word carries bits outside the
+    // declared mask, and then requires SURFACE_VALID | TEXTURE_CONTRACT_VALID |
+    // UV_GRADIENTS_VALID, so a fixture that leaves the flag byte at its clear
+    // value looks like an uncovered sample and silently produces transparent
+    // black.
+    const COMPOSITE_MATERIAL_C_FLAG_SURFACE_VALID: u32 = 1;
+    const COMPOSITE_MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID: u32 = 2;
+    const COMPOSITE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID: u32 = 16;
+    let material_c_flags = COMPOSITE_MATERIAL_C_FLAG_SURFACE_VALID
+        | COMPOSITE_MATERIAL_C_FLAG_TEXTURE_CONTRACT_VALID
+        | COMPOSITE_MATERIAL_C_FLAG_UV_GRADIENTS_VALID;
+    let coat_roughness_byte = (0.5_f32 * 255.0).round() as u32;
     let sampled_material_c = (u32::from(((oct[0] * 0.5 + 0.5) * 255.0).round() as u8)
         | (u32::from(((oct[1] * 0.5 + 0.5) * 255.0).round() as u8) << 8)
-        | (255_u32 << 24))
+        | (coat_roughness_byte << 16)
+        | (material_c_flags << 24))
         .to_le_bytes();
     upload(target.surface_material_c_texture(), &sampled_material_c);
     surface
@@ -2567,6 +2581,19 @@ pub(super) fn write_lighting_test_gbuffer_pixel(
 /// Executes the production composite pipeline against one target's actual
 /// GBuffer bindings, without invoking the frame graph's GBuffer clear first.
 pub(super) fn dispatch_lighting_test_composite<I>(
+    lighting: &LightingGpuState<I>,
+    plan: &LightingPlan,
+    target: &RenderTarget,
+    runtime: &RenderRuntime<I>,
+) where
+    I: prism_render_driver::Instance + 'static,
+    I::Device: Send + Sync + 'static,
+    I::Queue: prism_render_driver::FrameSync,
+{
+    run_lighting_test_composite(lighting, plan, target, runtime);
+}
+
+fn run_lighting_test_composite<I>(
     lighting: &LightingGpuState<I>,
     plan: &LightingPlan,
     target: &RenderTarget,
@@ -2636,14 +2663,15 @@ pub(super) fn dispatch_lighting_test_composite<I>(
         .composite_target_bind_group
         .expect("target-aware lighting pass owns its GBuffer bindings");
     let extent = target.viewport().extent();
-    let mut encoder = CommandEncoder::new();
-    encoder.push_compute_pass(
-        Some("prism-test-lighting-composite".into()),
+    // The composite consumes the post-raster material identity tuple, not the
+    // raw surface-id texel alone.  Reconstruct it after the fixture writes its
+    // GBuffer sample, exactly as the production frame graph does between raster
+    // and composite, and submit it as its own pass so an observer can read the
+    // tuple before the composite zeroes the slot it rejects.
+    let mut identity_encoder = CommandEncoder::new();
+    identity_encoder.push_compute_pass(
+        Some("prism-test-lighting-identity".into()),
         vec![
-            // The composite consumes the post-raster material identity tuple,
-            // not the raw surface-id texel alone.  Reconstruct it after the
-            // fixture writes its GBuffer sample, exactly as the production
-            // frame graph does between raster and composite.
             ComputeCommand::SetPipeline(pass.surface_identity_pipeline),
             ComputeCommand::SetBindGroup {
                 index: 0,
@@ -2661,6 +2689,17 @@ pub(super) fn dispatch_lighting_test_composite<I>(
                     .div_ceil(crate::lighting_gpu::COMPOSITE_WORKGROUP_Y),
                 z: 1,
             },
+        ],
+    );
+    runtime.queue().submit(&[identity_encoder.finish()]);
+    assert!(
+        runtime.wait_idle(),
+        "the test identity pass completes on the GPU"
+    );
+    let mut encoder = CommandEncoder::new();
+    encoder.push_compute_pass(
+        Some("prism-test-lighting-composite".into()),
+        vec![
             ComputeCommand::SetPipeline(pass.composite_pipeline),
             ComputeCommand::SetBindGroup {
                 index: 0,
@@ -8457,6 +8496,20 @@ fn native_scene_mesh_reaches_composite_hdr_on_a_gpu() {
     assert_eq!(surface_ids[center_index], 2);
     let center = pixels[center_index];
     assert_eq!(center, [1.0, 1.0, 1.0, 1.0]);
+}
+
+/// Linear base color from the target's sRGB8 albedo plane.
+fn decode_srgb_albedo(encoded: &[u8]) -> [f32; 3] {
+    let mut linear = [0.0_f32; 3];
+    for (channel, byte) in encoded.iter().take(3).enumerate() {
+        let value = f32::from(*byte) / 255.0;
+        linear[channel] = if value <= 0.040_45 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    linear
 }
 
 /// The builtin Lit response must consume the same native light snapshot as the
