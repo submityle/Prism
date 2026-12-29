@@ -112,4 +112,45 @@ fn physical_gpu_camera_views_own_distinct_gi_output_lanes() {
             .is_none(),
         "a view without a prepared lane must not fall back to the frame-global output"
     );
+
+    // A view also owns its own GI history: reuse must never mix two cameras'
+    // accumulation, and the blend must run on the shared pipeline.
+    let blend_a = lighting
+        .temporal_pass_for_view(first, 1)
+        .expect("the first view owns a history lane");
+    let blend_b = lighting
+        .temporal_pass_for_view(second, 1)
+        .expect("the second view owns a history lane");
+    assert_ne!(
+        blend_a.bind_group, blend_b.bind_group,
+        "each view must blend its own history into its own output"
+    );
+    assert_eq!(
+        blend_a.pipeline, blend_b.pipeline,
+        "the blend pipeline is shared by every lane"
+    );
+    assert_eq!(blend_a.surfaces, 1);
+    assert_eq!(
+        blend_a.workgroups(),
+        1,
+        "one surface needs one 64-invocation workgroup"
+    );
+    assert_eq!(
+        lighting
+            .temporal_pass_for_view(first, 65)
+            .expect("the lane still exists")
+            .workgroups(),
+        2,
+        "a workgroup is 64 invocations, not 65"
+    );
+    assert!(
+        lighting.temporal_pass_for_view(first, 0).is_none(),
+        "an empty surface set records no blend at all"
+    );
+    assert!(
+        lighting
+            .temporal_pass_for_view(GiViewKey::new(camera(3), 3), 1)
+            .is_none(),
+        "a view without a lane must not blend against another view's history"
+    );
 }

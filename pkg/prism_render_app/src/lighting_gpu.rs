@@ -85,6 +85,19 @@ pub(crate) const COMPOSITE_SURFACE_DATA_FORMAT: TextureFormat = TextureFormat::R
 pub(crate) const COMPOSITE_HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub(crate) const OUTPUT_BYTES: u64 =
     (MAX_LIGHTING_SURFACES * core::mem::size_of::<[f32; 4]>()) as u64;
+/// Bytes of one GI temporal history slot.
+///
+/// The layout mirrors `GI_TEMPORAL_BLEND_WGSL`'s `HistorySlot`: accumulated
+/// radiance, the stable surface identity the radiance belongs to (low and high
+/// words), the number of frames already accumulated, and a validity flag. The
+/// explicit flag matters because an all-zero slot would otherwise claim the
+/// identity `0`, which a real surface can have.
+pub(crate) const GI_HISTORY_SLOT_BYTES: u64 = 32;
+/// Bytes of one view's whole GI history (one slot per lighting surface).
+pub(crate) const GI_HISTORY_BYTES: u64 =
+    (MAX_LIGHTING_SURFACES as u64) * GI_HISTORY_SLOT_BYTES;
+/// Bytes of the temporal blend parameters.
+pub(crate) const GI_TEMPORAL_PARAM_BYTES: u64 = 16;
 const DIRECTIONAL_BYTES: u64 =
     (MAX_DIRECTIONALS * core::mem::size_of::<LightingDirectionalInput>()) as u64;
 const PUNCTUAL_BYTES: u64 = (MAX_PUNCTUALS * core::mem::size_of::<LightingPunctualInput>()) as u64;
@@ -356,6 +369,72 @@ fn area_measure(light: AreaLight) -> f32 {
 }
 
 "#;
+
+/// The per-view GI temporal accumulation pass.
+///
+/// GI radiance is indexed by stable surface identity and carries no camera term,
+/// so reuse needs no reprojection: the only questions are whether the slot still
+/// belongs to the same surface and whether an invalidating epoch moved
+/// (`counts.z`). The blend is a plain exponential moving average with a sample
+/// cap, and it never samples a neighbour, so this pass cannot spread a spatial
+/// smear.
+const GI_TEMPORAL_BLEND_WGSL: &str = r#"
+struct HistorySlot {
+    radiance: vec4<f32>,
+    id_low: u32,
+    id_high: u32,
+    samples: u32,
+    valid: u32,
+};
+
+struct BlendParams {
+    counts: vec4<u32>,
+};
+
+@group(0) @binding(0) var<storage, read_write> history: array<HistorySlot>;
+@group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
+// The published surface table already carries the stable identity in the
+// `candidate_range.zw` words, so the blend reads it instead of a second upload
+// that could disagree with what the trace used.
+@group(0) @binding(2) var<storage, read> surfaces: array<vec4<u32>>;
+@group(0) @binding(3) var<uniform> params: BlendParams;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.x;
+    if (index >= params.counts.x) {
+        return;
+    }
+    let n_cap = max(params.counts.y, 1u);
+    let identity = surfaces[index].zw;
+    let current = output[index];
+    var slot = history[index];
+    let reusable = params.counts.z == 0u
+        && slot.valid == 1u
+        && slot.id_low == identity.x
+        && slot.id_high == identity.y
+        && slot.samples > 0u;
+    var samples_before = 0u;
+    var previous = vec3<f32>(0.0);
+    if (reusable) {
+        samples_before = min(slot.samples, n_cap);
+        previous = slot.radiance.xyz;
+    }
+    let weight = f32(samples_before) / (f32(samples_before) + 1.0);
+    let blended = previous * weight + current.xyz * (1.0 - weight);
+    slot.radiance = vec4<f32>(blended, 0.0);
+    slot.id_low = identity.x;
+    slot.id_high = identity.y;
+    slot.samples = min(samples_before + 1u, n_cap);
+    slot.valid = 1u;
+    history[index] = slot;
+    output[index] = vec4<f32>(blended, 1.0);
+}
+"#;
+
+/// The number of GI history slots that the CPU zeroes when an epoch invalidates
+/// every surface.
+const ZERO_HISTORY: [u8; GI_HISTORY_BYTES as usize] = [0; GI_HISTORY_BYTES as usize];
 
 const GI_SHADER: &str = r#"
 struct GiCandidate {
@@ -6212,6 +6291,17 @@ pub struct LightingGpuBundle {
     pub gi_bind_group: prism_render_driver::BindGroupId,
     /// Layout of the GI dispatch group, shared by every per-view output lane.
     pub gi_layout: BindGroupLayoutId,
+    /// Uniform `(surface_count, sample_cap, reset, unused)` of the temporal blend.
+    ///
+    /// Frame-global on purpose: every view blends the same published surface set
+    /// with the same cap, so only the per-view history differs.
+    pub gi_temporal_params: prism_render_driver::BufferId,
+    /// Layout of the temporal blend group: one view's history and output, the
+    /// published surface table (its `candidate_range.zw` words are the stable
+    /// identity), and the frame-global parameters.
+    pub gi_temporal_layout: BindGroupLayoutId,
+    /// Temporal blend pipeline shared by every view lane.
+    pub gi_temporal_pipeline: prism_render_driver::ComputePipelineId,
     /// Composite pipeline and bind group.
     pub composite_pipeline: prism_render_driver::ComputePipelineId,
     /// Composite variant that also writes the AOV plane stack.
@@ -6817,6 +6907,10 @@ struct CompositeTargetCache {
 struct GiViewLane {
     output: prism_render_driver::BufferId,
     bind_group: prism_render_driver::BindGroupId,
+    /// This view's GI history: one [`GI_HISTORY_SLOT_BYTES`] slot per surface.
+    history: prism_render_driver::BufferId,
+    /// Temporal blend group bound to `history` and `output`.
+    blend_bind_group: prism_render_driver::BindGroupId,
 }
 
 /// Per-view GI output lanes, owned per device and per lighting bundle.
@@ -7367,7 +7461,21 @@ where
     pub fn new_with_aov(
         runtime: &mut RenderRuntime<I>,
     ) -> Result<Self, prism_render_runtime::ReplayFailure> {
-        Self::new_with_options(runtime, ShadingQuality::High, true)
+        Self::new_with_aov_with_quality(runtime, ShadingQuality::High)
+    }
+
+    /// Creates the lighting bundle for frames that export AOV channels at an
+    /// explicit expensive-lobe quality policy.
+    ///
+    /// [`Self::new_with_aov`] pins [`ShadingQuality::High`]; a caller that
+    /// configures a different quality would otherwise silently lose it as soon
+    /// as it enables capture. Both the quality and the AOV flag live in the
+    /// replay recipe, so device replacement rebuilds the same pair of pipelines.
+    pub fn new_with_aov_with_quality(
+        runtime: &mut RenderRuntime<I>,
+        shading_quality: ShadingQuality,
+    ) -> Result<Self, prism_render_runtime::ReplayFailure> {
+        Self::new_with_options(runtime, shading_quality, true)
     }
 
     fn new_with_options(
@@ -7488,6 +7596,20 @@ where
             cast_slice(&material_lighting_surfaces),
         );
         queue.write_buffer(bundle.gi_output, 0, &ZERO_OUTPUT);
+        // Surface count, sample cap, and a clear reset word. Every view blends
+        // the same published surface set, so the parameters are frame-global and
+        // only the per-view history differs.
+        let temporal_counts = [
+            staged.surfaces.len() as u32,
+            crate::lighting::GI_TEMPORAL_SAMPLE_CAP,
+            0,
+            0,
+        ];
+        queue.write_buffer(
+            bundle.gi_temporal_params,
+            0,
+            cast_slice(&temporal_counts),
+        );
         // Publish one coherent frame only after every validation and write.
         *prepared = PreparedLightingFrame {
             bundle: Some(bundle),
@@ -8306,7 +8428,30 @@ where
                     buffer_binding(3, bundle.surfaces, SURFACE_BYTES),
                 ],
             });
-            cache.lanes.insert(*key, GiViewLane { output, bind_group });
+            let history = device_dyn.create_buffer(&BufferDescriptor::new(
+                GI_HISTORY_BYTES,
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            ));
+            runtime.queue().write_buffer(history, 0, &ZERO_HISTORY);
+            let blend_bind_group = device_dyn.create_bind_group(&BindGroupDescriptor {
+                label: Some("lighting-gi-temporal-bind-group".into()),
+                layout: Some(bundle.gi_temporal_layout),
+                entries: vec![
+                    buffer_binding(0, history, GI_HISTORY_BYTES),
+                    buffer_binding(1, output, OUTPUT_BYTES),
+                    buffer_binding(2, bundle.surfaces, SURFACE_BYTES),
+                    buffer_binding(3, bundle.gi_temporal_params, GI_TEMPORAL_PARAM_BYTES),
+                ],
+            });
+            cache.lanes.insert(
+                *key,
+                GiViewLane {
+                    output,
+                    bind_group,
+                    history,
+                    blend_bind_group,
+                },
+            );
         }
         drop(cache);
         if !retired.is_empty() {
@@ -8314,7 +8459,9 @@ where
             runtime.queue().on_submitted_work_done(Box::new(move || {
                 for lane in retired {
                     device.destroy_bind_group(lane.bind_group);
+                    device.destroy_bind_group(lane.blend_bind_group);
                     device.destroy_buffer(lane.output);
+                    device.destroy_buffer(lane.history);
                 }
             }));
         }
@@ -8334,6 +8481,73 @@ where
         pass.gi_output = lane.output;
         pass.gi_bind_group = lane.bind_group;
         Some(pass)
+    }
+
+    /// Returns this view's temporal blend dispatch, if the view owns a lane.
+    ///
+    /// Returns `None` for a view without a lane and for an empty surface set:
+    /// dispatching zero workgroups is not the same thing as "nothing to blend",
+    /// it would still record a pass that touches no history.
+    pub(crate) fn temporal_pass_for_view(
+        &self,
+        view: GiViewKey,
+        surfaces: u32,
+    ) -> Option<GiTemporalPass> {
+        if surfaces == 0 {
+            return None;
+        }
+        let bundle = self.bundle.current();
+        let cache = self
+            .view_lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lane = cache.lanes.get(&view)?;
+        Some(GiTemporalPass {
+            pipeline: bundle.gi_temporal_pipeline,
+            bind_group: lane.blend_bind_group,
+            surfaces,
+        })
+    }
+
+    /// Drops the accumulated GI of `views` so their next blend restarts from the
+    /// current frame.
+    ///
+    /// This is the cheap whole-view form of epoch invalidation: the history pass
+    /// already restarts a slot whose identity moved, so an epoch that changes
+    /// every surface's meaning (scene, lighting, material, shader version) only
+    /// needs its slots zeroed.
+    pub(crate) fn invalidate_gi_history(&self, views: &[GiViewKey], runtime: &RenderRuntime<I>)
+    where
+        I::Device: Send + Sync + 'static,
+        I::Queue: FrameSync,
+    {
+        let cache = self
+            .view_lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in views {
+            let Some(lane) = cache.lanes.get(key) else {
+                continue;
+            };
+            runtime.queue().write_buffer(lane.history, 0, &ZERO_HISTORY);
+        }
+    }
+}
+
+/// One view's GI temporal blend dispatch.
+pub(crate) struct GiTemporalPass {
+    /// Pipeline shared by every lane.
+    pub pipeline: prism_render_driver::ComputePipelineId,
+    /// Group bound to this view's history and output.
+    pub bind_group: prism_render_driver::BindGroupId,
+    /// Number of surfaces to blend.
+    pub surfaces: u32,
+}
+
+impl GiTemporalPass {
+    /// Workgroups of [`WORKGROUP_SIZE`] invocations that cover `surfaces`.
+    pub(crate) fn workgroups(&self) -> u32 {
+        self.surfaces.div_ceil(WORKGROUP_SIZE)
     }
 }
 
@@ -9947,17 +10161,25 @@ fn storage_layout(binding: u32, min_binding_size: u64, read_only: bool) -> BindG
     }
 }
 
-fn uniform_layout(binding: u32) -> BindGroupLayoutEntry {
+/// Uniform binding of a fixed minimum size.
+///
+/// `min_binding_size` is a contract, not a hint: a smaller buffer fails group
+/// creation instead of reading past the end of a uniform in a shader.
+fn uniform_layout_of(binding: u32, min_binding_size: u64) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
         visibility: ShaderStages::COMPUTE,
         ty: BindingType::Buffer {
             ty: BufferBindingType::Uniform,
             has_dynamic_offset: false,
-            min_binding_size: Some(PARAM_BYTES),
+            min_binding_size: Some(min_binding_size),
         },
         count: None,
     }
+}
+
+fn uniform_layout(binding: u32) -> BindGroupLayoutEntry {
+    uniform_layout_of(binding, PARAM_BYTES)
 }
 
 fn uniform_buffer_layout(binding: u32, min_binding_size: u64) -> BindGroupLayoutEntry {
@@ -10159,6 +10381,34 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
             buffer_binding(3, surfaces, SURFACE_BYTES),
         ],
     });
+    let gi_temporal_params = device.create_buffer(&BufferDescriptor {
+        label: Some("lighting-gi-temporal-params".into()),
+        size: GI_TEMPORAL_PARAM_BYTES,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let gi_temporal_shader =
+        device.create_shader_module(&ShaderModuleDescriptor::wgsl(GI_TEMPORAL_BLEND_WGSL));
+    let gi_temporal_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("lighting-gi-temporal-layout".into()),
+        entries: vec![
+            storage_layout(0, GI_HISTORY_BYTES, false),
+            storage_layout(1, OUTPUT_BYTES, false),
+            storage_layout(2, SURFACE_BYTES, true),
+            uniform_layout_of(3, GI_TEMPORAL_PARAM_BYTES),
+        ],
+    });
+    let gi_temporal_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("lighting-gi-temporal-pipeline-layout".into()),
+        bind_group_layouts: vec![gi_temporal_layout],
+        push_constant_ranges: Vec::new(),
+    });
+    let gi_temporal_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some("lighting-gi-temporal-compute".into()),
+        layout: Some(gi_temporal_pipeline_layout),
+        module: gi_temporal_shader,
+        entry_point: "main".into(),
+    });
 
     let capabilities = device.capabilities();
     let max_storage_buffers = capabilities
@@ -10350,6 +10600,9 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         gi_pipeline,
         gi_bind_group,
         gi_layout,
+        gi_temporal_params,
+        gi_temporal_layout,
+        gi_temporal_pipeline,
         composite_pipeline,
         composite_pipeline_aov,
         composite_aov_placeholder,
