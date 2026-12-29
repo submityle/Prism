@@ -225,3 +225,41 @@ fn noise_variance_falls_with_accumulation() {
         "accumulation must cut the variance at least 4x, got {single} -> {accumulated}"
     );
 }
+
+#[test]
+fn a_lane_is_current_only_while_every_invalidating_epoch_matches() {
+    let (current, cached) = epochs();
+    assert!(crate::lighting::gi_history_is_current(
+        current,
+        cached,
+        GI_TEMPORAL_SHADER_VERSION
+    ));
+    for category in [
+        EpochCategory::Scene,
+        EpochCategory::Lighting,
+        EpochCategory::Material,
+    ] {
+        let moved = current.bumped(category);
+        assert!(
+            !crate::lighting::gi_history_is_current(moved, cached, GI_TEMPORAL_SHADER_VERSION),
+            "{category:?} must restart the lane"
+        );
+    }
+    assert!(
+        !crate::lighting::gi_history_is_current(current, cached, GI_TEMPORAL_SHADER_VERSION - 1),
+        "a stale blend shader must restart the lane"
+    );
+}
+
+#[test]
+fn a_camera_cut_alone_leaves_the_lane_current() {
+    // GI radiance is a surface property here: a moved camera changes which
+    // surfaces are visible, not what their accumulated irradiance means.
+    let (current, cached) = epochs();
+    let moved_camera = current.bumped(EpochCategory::Origin);
+    assert!(crate::lighting::gi_history_is_current(
+        moved_camera,
+        cached,
+        GI_TEMPORAL_SHADER_VERSION
+    ));
+}

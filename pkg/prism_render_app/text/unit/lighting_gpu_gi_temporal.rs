@@ -255,3 +255,119 @@ fn physical_gpu_gi_temporal_lane_accumulates_saturates_and_restarts() {
         "invalidation also resets the sample counter"
     );
 }
+
+#[test]
+fn physical_gpu_gi_temporal_lane_restarts_only_when_an_epoch_moves() {
+    use prism_render_architecture::history::HistoryEpochs;
+
+    let extent = Extent3d::new_2d(8, 8);
+    let mut runtime = match RenderRuntime::headless(WgpuInstance::new(), extent) {
+        Ok(runtime) => runtime,
+        Err(prism_render_runtime::RenderInitError::NoAdapter) => {
+            assert!(
+                !require_hardware_gpu(),
+                "PRISM_REQUIRE_GPU=1 but no adapter was found"
+            );
+            eprintln!("SKIPPED GI temporal epoch acceptance: no adapter");
+            return;
+        }
+        Err(error) => panic!("GI temporal device creation failed: {error}"),
+    };
+    if !matches!(
+        runtime.adapter_info().device_type,
+        rhi::DeviceType::IntegratedGpu | rhi::DeviceType::DiscreteGpu
+    ) {
+        assert!(
+            !require_hardware_gpu(),
+            "GI temporal epoch acceptance requires a physical GPU"
+        );
+        eprintln!("SKIPPED GI temporal epoch acceptance: non-hardware adapter");
+        return;
+    }
+    let lighting = LightingGpuState::new(&mut runtime).unwrap();
+    lighting
+        .prepare(&plan(), &surface_inputs(), 1, &runtime)
+        .unwrap();
+    let view = GiViewKey::new(camera(2), 11);
+    lighting.prepare_view_lanes(&[view], &runtime);
+    let pass = lighting
+        .temporal_pass_for_view(view, 1)
+        .expect("the view owns a temporal lane");
+    let lane_output = lighting
+        .pass_for_view(&plan(), view)
+        .expect("the view owns an output lane")
+        .gi_output;
+
+    let lighting_epoch_1 = HistoryEpochs {
+        lighting: 1,
+        ..HistoryEpochs::ZERO
+    };
+    let blend = |radiance: [f32; 4]| {
+        runtime
+            .queue()
+            .write_buffer(lane_output, 0, &radiance_bytes(radiance));
+        dispatch_blend(&lighting, view, &runtime);
+        let output = read_buffer(&runtime, lane_output, 16);
+        let rgba: [f32; 4] = bytemuck::pod_read_unaligned(&output[..16]);
+        [rgba[0], rgba[1], rgba[2]]
+    };
+
+    // Stamp the epoch before the first blend: the lane is created under the
+    // all-zero epoch, so the very first reconcile is expected to zero it (the
+    // history is already zero) and adopt the frame's epochs.
+    lighting.reconcile_gi_history_epochs(&[view], lighting_epoch_1, &runtime);
+    assert!(runtime.wait_idle(), "the epoch stamp lands");
+    assert!(lighting
+        .temporal_pass_for_view(view, 1)
+        .is_some_and(|lane| lane.history == pass.history));
+    assert_close(
+        blend([1.0, 2.0, 4.0, 1.0]),
+        [1.0, 2.0, 4.0],
+        "the fresh lane starts from its first sample",
+    );
+    assert_close(
+        blend([3.0, 6.0, 12.0, 1.0]),
+        [2.0, 4.0, 8.0],
+        "the lane accumulates within one epoch",
+    );
+    let history = read_buffer(&runtime, pass.history, GI_HISTORY_SLOT_BYTES);
+    assert_eq!(
+        history_samples(&history).0,
+        2,
+        "two frames accumulated under one epoch"
+    );
+
+    // Same epochs again: nothing may be thrown away, so a third frame keeps the
+    // 1/2 weight instead of restarting.
+    lighting.reconcile_gi_history_epochs(&[view], lighting_epoch_1, &runtime);
+    assert!(runtime.wait_idle(), "the repeat stamp lands");
+    let weight = 2.0f32 / 3.0;
+    let mut expected = [0.0f32; 3];
+    for axis in 0..3 {
+        expected[axis] = [2.0f32, 4.0, 8.0][axis] * weight + 4.0 * (1.0 - weight);
+    }
+    assert_close(
+        blend([4.0, 4.0, 4.0, 1.0]),
+        expected,
+        "an unchanged epoch keeps the accumulated history",
+    );
+
+    // A moved lighting epoch restarts the lane exactly, never partially.
+    let lighting_epoch_2 = HistoryEpochs {
+        lighting: 2,
+        ..HistoryEpochs::ZERO
+    };
+    lighting.reconcile_gi_history_epochs(&[view], lighting_epoch_2, &runtime);
+    assert!(runtime.wait_idle(), "the invalidation lands");
+    assert_close(
+        blend([8.0, 8.0, 8.0, 1.0]),
+        [8.0, 8.0, 8.0],
+        "a moved epoch restarts at exactly the current frame",
+    );
+    let history = read_buffer(&runtime, pass.history, GI_HISTORY_SLOT_BYTES);
+    assert_eq!(
+        history_samples(&history),
+        (1, 1),
+        "the restart also resets the sample counter"
+    );
+}

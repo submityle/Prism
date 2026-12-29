@@ -1795,9 +1795,7 @@ pub(crate) fn accumulate_gi_history(
     cached_epochs: HistoryEpochs,
     cached_shader_version: u32,
 ) -> GiHistoryStep {
-    let invalidated = epochs.diff(cached_epochs).intersects(GI_TEMPORAL_INVALIDATING)
-        || cached_shader_version != GI_TEMPORAL_SHADER_VERSION;
-    let reusable = !invalidated
+    let reusable = gi_history_is_current(epochs, cached_epochs, cached_shader_version)
         && history.is_some_and(|slot| slot.surface == surface && slot.samples > 0);
     let (previous, samples_before) = match history {
         Some(slot) if reusable => (
@@ -1811,6 +1809,26 @@ pub(crate) fn accumulate_gi_history(
         radiance: add(scale(previous, weight), scale(current, 1.0 - weight)),
         samples: (samples_before + 1).min(GI_TEMPORAL_SAMPLE_CAP),
     }
+}
+
+/// Whether a cached GI history still describes the frame being shaded.
+///
+/// This is the frame-level half of the reuse decision: a lane has to restart
+/// when any of [`GI_TEMPORAL_INVALIDATING`] moved or when the blend shader
+/// changed, because neither can be repaired by reweighting what is already
+/// accumulated. Camera motion is deliberately absent: GI radiance is a surface
+/// property in this pipeline, so a moved camera changes which surfaces are
+/// visible, not what their cached irradiance means.
+#[must_use]
+pub(crate) fn gi_history_is_current(
+    epochs: HistoryEpochs,
+    cached_epochs: HistoryEpochs,
+    cached_shader_version: u32,
+) -> bool {
+    !epochs
+        .diff(cached_epochs)
+        .intersects(GI_TEMPORAL_INVALIDATING)
+        && cached_shader_version == GI_TEMPORAL_SHADER_VERSION
 }
 
 #[cfg(test)]

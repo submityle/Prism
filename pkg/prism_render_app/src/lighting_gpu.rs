@@ -6917,6 +6917,10 @@ struct GiViewLane {
     history: prism_render_driver::BufferId,
     /// Temporal blend group bound to `history` and `output`.
     blend_bind_group: prism_render_driver::BindGroupId,
+    /// The epochs this lane's history was accumulated under.
+    epochs: prism_render_architecture::history::HistoryEpochs,
+    /// The blend shader version the history was accumulated with.
+    shader_version: u32,
 }
 
 /// Per-view GI output lanes, owned per device and per lighting bundle.
@@ -8457,6 +8461,8 @@ where
                     bind_group,
                     history,
                     blend_bind_group,
+                    epochs: prism_render_architecture::history::HistoryEpochs::ZERO,
+                    shader_version: 0,
                 },
             );
         }
@@ -8548,6 +8554,38 @@ where
                 continue;
             };
             runtime.queue().write_buffer(lane.history, 0, &ZERO_HISTORY);
+        }
+    }
+
+    /// Restarts the history of every lane whose cached epochs no longer
+    /// describe `epochs`, and stamps the rest so the next diff stays honest.
+    ///
+    /// The restart is an explicit zeroing upload rather than a blend weight:
+    /// a lane that kept its samples would fade the frame's radiance in at
+    /// `1/(n+1)`, which is exactly the stale-energy leak this gate exists to
+    /// prevent.
+    pub(crate) fn reconcile_gi_history_epochs(
+        &self,
+        views: &[GiViewKey],
+        epochs: prism_render_architecture::history::HistoryEpochs,
+        runtime: &RenderRuntime<I>,
+    ) where
+        I::Device: Send + Sync + 'static,
+        I::Queue: FrameSync,
+    {
+        let mut cache = self
+            .view_lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in views {
+            let Some(lane) = cache.lanes.get_mut(key) else {
+                continue;
+            };
+            if !crate::lighting::gi_history_is_current(epochs, lane.epochs, lane.shader_version) {
+                runtime.queue().write_buffer(lane.history, 0, &ZERO_HISTORY);
+            }
+            lane.epochs = epochs;
+            lane.shader_version = crate::lighting::GI_TEMPORAL_SHADER_VERSION;
         }
     }
 }
