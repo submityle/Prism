@@ -1186,7 +1186,18 @@ pub(crate) fn execute_frame<I>(
                 registered_response_wgsl.as_deref(),
             )
         });
-    if lighting_pass_required && lighting_pass.is_none() {
+    // A frame with no offscreen view is a legitimate clear-only frame: there
+    // is no camera whose composite could be admitted, so a missing canonical
+    // target pass is not a failure. Zero-camera frames are a valid completed
+    // batch (see `surface_view_frame::tests`), and gating them here used to
+    // turn every empty frame after device recovery into a failed frame.
+    let has_offscreen_view = cameras.iter().any(|camera| {
+        matches!(
+            camera.surface.target,
+            prism_camera::RenderTarget::PrimaryWindow | prism_camera::RenderTarget::Texture(0)
+        )
+    });
+    if lighting_pass_required && lighting_pass.is_none() && has_offscreen_view {
         stats.surface_view_error = Some(crate::stats::SurfaceViewExecutionError::GraphAdmission);
         stats.frames_failed = stats.frames_failed.saturating_add(1);
         stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
@@ -1194,14 +1205,7 @@ pub(crate) fn execute_frame<I>(
         cameras.invalidate_after_execution_failure();
         return;
     }
-    let upscaler = cameras
-        .iter()
-        .any(|camera| {
-            matches!(
-                camera.surface.target,
-                prism_camera::RenderTarget::PrimaryWindow | prism_camera::RenderTarget::Texture(0)
-            )
-        })
+    let upscaler = has_offscreen_view
         .then(|| camera_targets.ensure_upscaler(runtime))
         .flatten();
     let lighting_pass_error = std::cell::Cell::new(false);
