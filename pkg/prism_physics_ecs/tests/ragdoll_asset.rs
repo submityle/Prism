@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use prism_app::{App, TimeUpdateStrategy};
-use prism_ecs::prelude::*;
 use prism_physics_ecs::core::joint::ragdoll::skeleton::RagdollAsset;
 use prism_physics_ecs::ragdoll::{spawn_skeleton_standing, EcsRagdollBindings};
 use prism_physics_ecs::*;

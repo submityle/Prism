@@ -310,9 +310,9 @@ fn point_velocity(view: &BodySolverView<'_>, slot: usize, r: Vec3) -> Vec3 {
     view.linear_velocities[slot] + view.angular_velocities[slot].cross(r)
 }
 
-/// Counts [`inv_mass`] calls in unit tests, so a future edit cannot quietly move
-/// the computation back into the per-point loop: the velocity pass computes at
-/// most one inverse mass per contact body, not one per point.
+// Counts [`inv_mass`] calls in unit tests, so a future edit cannot quietly move
+// the computation back into the per-point loop: the velocity pass computes at
+// most one inverse mass per contact body, not one per point.
 #[cfg(test)]
 thread_local! {
     static INV_MASS_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };

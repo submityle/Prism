@@ -27,11 +27,9 @@
 use std::collections::BTreeMap;
 
 use glam::{Quat, Vec3};
-use prism_physics_gpu::Particle;
 use prism_physics_gpu::context::GpuContext;
 use prism_physics_gpu::narrowphase::{
-    Obb, ObbObbPair, ObbPlanePair, Plane, SphereObbPair, cpu_obb_halfspace_manifold,
-    cpu_obb_narrowphase, cpu_obb_obb_manifold,
+    Obb, ObbObbPair, ObbPlanePair, Plane, cpu_obb_halfspace_manifold, cpu_obb_obb_manifold,
 };
 use prism_physics_gpu::rigid::resident::{
     GpuResidentRigidWorld, ResidentBody, ResidentShape, ResidentWorldConfig,
@@ -488,7 +486,6 @@ fn a_yawed_stack_stays_at_rest() {
     let gpu_velocities: Vec<Vec3> = read[..2].iter().map(|body| body.linear_velocity).collect();
     let gpu_angular: Vec<f32> = read[..2].iter().map(|body| body.angular_velocity.length()).collect();
     let cpu_positions: Vec<Vec3> = state.positions[..2].to_vec();
-    let cpu_velocities: Vec<Vec3> = state.linear_velocities[..2].to_vec();
     for index in 0..2 {
         println!(
             "yawed stack body {index}: gpu {:?} w {:.6} | cpu {:?}",

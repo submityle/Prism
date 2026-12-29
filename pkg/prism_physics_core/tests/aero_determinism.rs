@@ -9,7 +9,7 @@
 
 use glam::Vec3;
 use prism_physics_core::aero::{
-    AeroBodyConfig, AeroScene, AeroSurface, CpuFlowBatch, FlowJet, FluidKind, FluidPlane,
+    AeroBodyConfig, AeroScene, AeroSurface, CpuFlowBatch, FlowJet, FluidKind,
     FluidProperties, Gust, MagnusParams, MediumChoice, SceneBody, SpatialWind, Thruster,
     Turbulence, WakeEmitter, WakeSource, WaterBody, WindShear, AddedMass,
 };

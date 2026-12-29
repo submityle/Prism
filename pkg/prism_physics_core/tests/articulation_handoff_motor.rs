@@ -15,7 +15,7 @@ use prism_physics_core::reduced::{
 use prism_physics_core::snapshot::{world_hash::hash_world, FullStateSnapshot};
 use prism_physics_core::solver::xpbd::FieldStepError;
 use prism_physics_core::solver::{Solver, XpbdConfig, XpbdSolver};
-use prism_physics_core::state::body::{BodyDesc, MassProperties};
+use prism_physics_core::state::body::BodyDesc;
 use prism_physics_core::state::handle::BodyHandle;
 use prism_physics_core::world::PhysicsWorld;
 

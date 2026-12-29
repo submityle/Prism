@@ -9,7 +9,7 @@
 use glam::Vec3;
 
 use prism_physics_core::joint::ragdoll::posture::PostureServo;
-use prism_physics_core::joint::ragdoll::scene::{RagdollCrowd, RagdollScene};
+use prism_physics_core::joint::ragdoll::scene::RagdollScene;
 use prism_physics_core::joint::ragdoll::skeleton::{BoneShape, RagdollAsset, RagdollBone};
 use prism_physics_core::joint::ragdoll::{HumanoidPart, HumanoidPreset};
 use prism_physics_core::math::transform::Isometry;
@@ -56,7 +56,7 @@ fn the_humanoid_preset_is_one_constructor_over_the_general_path() {
 
 #[test]
 fn every_asset_refusal_is_typed_and_leaves_the_world_untouched() {
-    let mut world = PhysicsWorld::default();
+    let world = PhysicsWorld::default();
     let before = hash(&world);
 
     // No bones at all.
@@ -76,7 +76,7 @@ fn every_asset_refusal_is_typed_and_leaves_the_world_untouched() {
     assert!(two_roots.validate().is_err());
 
     // A non-finite rest transform.
-    let mut non_finite = RagdollAsset::new()
+    let non_finite = RagdollAsset::new()
         .with_bone(RagdollBone::root(
             BoneShape::Sphere { radius: 0.1 },
             1.0,
@@ -94,7 +94,7 @@ fn every_asset_refusal_is_typed_and_leaves_the_world_untouched() {
     println!("non-finite rest: {error}");
 
     // A mass-less bone is refused because it would float forever.
-    let mut massless = RagdollAsset::new()
+    let massless = RagdollAsset::new()
         .with_bone(RagdollBone::root(
             BoneShape::Sphere { radius: 0.1 },
             1.0,
@@ -109,7 +109,7 @@ fn every_asset_refusal_is_typed_and_leaves_the_world_untouched() {
     println!("mass-less bone: {error}");
 
     // A degenerate (zero-length) limb is refused.
-    let mut degenerate = RagdollAsset::new()
+    let degenerate = RagdollAsset::new()
         .with_bone(RagdollBone::root(
             BoneShape::Sphere { radius: 0.1 },
             1.0,
@@ -127,7 +127,7 @@ fn every_asset_refusal_is_typed_and_leaves_the_world_untouched() {
     println!("zero-length limb: {error}");
 
     // A cycle among non-root bones is refused.
-    let mut cycle = RagdollAsset::new()
+    let cycle = RagdollAsset::new()
         .with_bone(RagdollBone::root(
             BoneShape::Sphere { radius: 0.1 },
             1.0,
@@ -187,7 +187,6 @@ fn a_populated_ragdoll_survives_a_snapshot_round_trip() {
     }
     let snapshot = FullStateSnapshot::capture(120, &world);
     let captured = snapshot.state_hash().expect("capturable").0;
-    let captured = snapshot.state_hash().expect("capturable").0;
     assert_eq!(captured, hash(&world));
 
     for _ in 0..120 {
@@ -198,7 +197,7 @@ fn a_populated_ragdoll_survives_a_snapshot_round_trip() {
     let mut restored = PhysicsWorld::default();
     snapshot.restore_into(&mut restored);
     assert_eq!(hash(&restored), captured);
-    let mut restored_scene = scene;
+    let restored_scene = scene;
     let restored_solver = restored_scene.solver();
     for _ in 0..120 {
         restored_scene.step(&restored_solver, &mut restored, DT, 2);
@@ -206,10 +205,6 @@ fn a_populated_ragdoll_survives_a_snapshot_round_trip() {
     let resumed = hash(&restored);
     println!("snapshot round trip: captured={captured} continued={continued} resumed={resumed}");
     assert_eq!(resumed, continued);
-}
-
-fn world_hash_of(world: &PhysicsWorld) -> u64 {
-    hash_world(world).expect("hashable").0
 }
 
 #[test]

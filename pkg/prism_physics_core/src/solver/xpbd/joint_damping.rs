@@ -574,22 +574,6 @@ mod tests {
     use crate::state::body::{BodyDesc, MassProperties};
     use glam::Vec3;
 
-    fn bodies(inertia_z: f32, angular: bool) -> (BodyStorage, crate::state::handle::BodyHandle) {
-        let mut bodies = BodyStorage::new();
-        let _anchor = bodies.insert(BodyDesc::static_at(Vec3::ZERO));
-        let mut body = BodyDesc::dynamic_at(Vec3::ZERO).with_mass_properties(MassProperties {
-            inv_mass: 1.0,
-            inv_inertia: Vec3::new(1.0, 1.0, inertia_z),
-        });
-        if angular {
-            body = body.with_angular_velocity(Vec3::Z * 2.0);
-        } else {
-            body = body.with_linear_velocity(Vec3::X * 4.0);
-        }
-        let handle = bodies.insert(body);
-        (bodies, handle)
-    }
-
     fn insert_hinge(
         joints: &mut JointStorage,
         anchor: crate::state::handle::BodyHandle,
@@ -697,7 +681,7 @@ mod tests {
                 .with_angular_velocity(Vec3::Z * 2.0),
         );
         {
-            let mut view = bodies.solver_view_mut();
+            let view = bodies.solver_view_mut();
             view.sleeping[body.index() as usize] = true;
             view.linear_velocities[body.index() as usize] = Vec3::ZERO;
             view.angular_velocities[body.index() as usize] = Vec3::ZERO;

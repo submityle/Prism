@@ -472,7 +472,7 @@ fn unrepresentable_attachment_fails_without_allocating_and_retries() {
     // `InvalidColliderGeometry`. Do not restore the old damping fixture.
     let (owner, handle) = source(&mut app, authored());
     let (shape, invalid) = {
-        let mut physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
         (
             physics.shapes.insert(ColliderShape::Sphere { radius: 0.1 }),
             physics.shapes.insert(ColliderShape::Plane {
@@ -543,7 +543,7 @@ fn unrepresentable_attachment_fails_without_allocating_and_retries() {
     // registered on an intact model, so the retried tree is staged unbroken and
     // then broken again; no ECS authoring round trip happens.
     {
-        let mut physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        let physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
         assert!(physics.articulation_colliders.remove(attachment));
         *physics.articulations.get_mut(handle).unwrap() = authored().build().unwrap();
     }

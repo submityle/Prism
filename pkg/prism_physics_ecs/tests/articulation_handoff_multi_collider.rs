@@ -479,7 +479,7 @@ fn failed_multi_attachment_handoff_retains_all_sources_and_retries_without_parti
     let (old_id, mut desc) = f.attachments[0].clone();
     desc.shape = f.nested;
     {
-        let mut physics = f.app.world_mut().resource_mut::<PhysicsWorldResource>();
+        let physics = f.app.world_mut().resource_mut::<PhysicsWorldResource>();
         assert!(physics.articulation_colliders.remove(old_id));
         *physics.articulations.get_mut(f.source).unwrap() = f.config.build().unwrap();
     }

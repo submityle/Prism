@@ -615,11 +615,6 @@ mod tests {
         );
     }
 
-    /// Radius of the chest capsule plus the hand radius, in metres.
-    const CHEST_CONTACT_RADIUS: f32 = 0.12;
-    /// Radius of the hand capsule, in metres.
-    const HAND_RADIUS: f32 = 0.05;
-
     #[test]
     fn folding_a_limb_does_not_explode() {
         let (mut world, scene) = scene();
