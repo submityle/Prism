@@ -13,8 +13,8 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use prism_audio_core::Sample;
+use prism_math::ops;
 
 /// A monotone-friendly response curve mapping an input in `[0, 1]` to an output
 /// in `[0, 1]`.

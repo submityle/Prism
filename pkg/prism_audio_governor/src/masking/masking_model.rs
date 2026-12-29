@@ -40,8 +40,8 @@
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::masking::critical_bands::CriticalBands;
 

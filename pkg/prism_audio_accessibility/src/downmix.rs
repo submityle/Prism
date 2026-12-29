@@ -24,9 +24,9 @@
 
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use prism_audio_core::buffer::{AudioBuffer, ChannelLayout};
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Returns `true` when the channel at `index` of `layout` is the `LFE` channel.
 ///

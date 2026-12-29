@@ -56,8 +56,8 @@
 //! azimuth/elevation geometry are implemented from standard, publicly
 //! documented rotation and signal-processing knowledge.
 
-use prism_math::{ops, Quat, Vec3};
 use prism_audio_core::math::Sample;
+use prism_math::{ops, Quat, Vec3};
 
 /// Upper bound on the look-ahead used for pose prediction, in seconds.
 ///

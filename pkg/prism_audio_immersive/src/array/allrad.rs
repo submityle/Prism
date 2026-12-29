@@ -31,11 +31,11 @@
 use alloc::vec::Vec;
 use core::f32::consts::PI;
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::Sample;
 use prism_audio_object::pan::vbap::vbap_gains;
 use prism_audio_spatial::hoa::{encode_hoa, MAX_HOA_CHANNELS};
 use prism_audio_spatial::hoa_decode::{DecodeBand, DualBandDecoder};
+use prism_math::{ops, Vec3};
 
 use crate::array::layout::ArrayLayout;
 

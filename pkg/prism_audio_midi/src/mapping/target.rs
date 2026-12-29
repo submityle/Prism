@@ -20,8 +20,8 @@
 //! engine's section 12 modulation routing understands; [`crate::mapping::router`]
 //! uses these mappings to emit modulation writes.
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// A modulation destination inside the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

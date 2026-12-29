@@ -33,7 +33,6 @@
 //! Original work; no Unreal Engine, Unity, Godot, Wwise, FMOD, Steam Audio,
 //! Dolby, or Google Resonance Audio source or derived code; no AI/ML.
 
-use prism_math::{ops, Quat, Vec3};
 use prism_audio_core::buffer::{AudioBuffer, ChannelLayout};
 use prism_audio_core::math::Sample;
 use prism_audio_geometry::direct_path::resolve_direct;
@@ -44,6 +43,7 @@ use prism_audio_spatial::geometry::{Emitter, Listener};
 use prism_audio_spatial::material_spectrum::BandedAcousticMaterial;
 use prism_audio_spatial::propagation::PathKind;
 use prism_audio_spatial::{BandGains, BandedPropagationShaper};
+use prism_math::{ops, Quat, Vec3};
 
 const SR: u32 = 48_000;
 const FRAMES: usize = 4096;

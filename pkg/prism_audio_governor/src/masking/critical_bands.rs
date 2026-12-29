@@ -36,8 +36,8 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Converts a frequency in hertz to the Bark scale (Zwicker 1961
 /// approximation).

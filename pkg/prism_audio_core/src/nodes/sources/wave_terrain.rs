@@ -105,8 +105,8 @@
 use crate::graph::{AudioNode, ProcessIo, RenderContext};
 use crate::math::Sample;
 use crate::param::{Ramp, Smoothed};
-use prism_math::ops;
 use core::f32::consts::{PI, TAU};
+use prism_math::ops;
 
 /// Minimum orbit rate in hertz (direct current, a frozen orbit).
 pub const MIN_FREQUENCY_HZ: Sample = 0.0;

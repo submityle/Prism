@@ -18,8 +18,8 @@
 //! Built on the sample scalar and deterministic math of `prism_audio_core`; it
 //! is the final stage of [`crate::uplink::UplinkChain`] and gates the encoder.
 
-use prism_math::ops;
 use prism_audio_core::math::{flush_denormal, Sample};
+use prism_math::ops;
 
 /// Tuning parameters for [`VoiceActivityDetector`].
 #[derive(Clone, Copy, Debug, PartialEq)]

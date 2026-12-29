@@ -18,8 +18,8 @@
 //! multiply-adds, so localisation is bit-reproducible across targets and can be
 //! golden-compared sample-for-sample.
 
-use prism_math::{ops, Quat, Vec3};
 use prism_audio_core::math::Sample;
+use prism_math::{ops, Quat, Vec3};
 
 /// Distances below this (in metres) are treated as "at the listener": the
 /// direction collapses to local forward and the radial velocity to zero,

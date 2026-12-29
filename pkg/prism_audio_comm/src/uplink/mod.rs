@@ -202,8 +202,8 @@ impl UplinkChain {
 mod tests {
     use super::*;
     use crate::rng::CommRng;
-    use prism_math::ops;
     use core::f32::consts::PI;
+    use prism_math::ops;
 
     #[test]
     fn processes_fixed_frame() {

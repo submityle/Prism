@@ -10,8 +10,8 @@
 //! `cutoff_hz` parameter using `prism_math::ops`, keeping the response
 //! deterministic across platforms.
 
-use prism_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 use prism_audio_core::graph::{AudioNode, ProcessIo, RenderContext};
 use prism_audio_core::Sample;

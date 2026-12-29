@@ -3,8 +3,8 @@
 //! All functions here are branch-light and safe to call from the real-time
 //! audio thread; none allocate.
 
-use prism_math::ops;
 use core::f32::consts::PI;
+use prism_math::ops;
 
 /// The audio sample scalar used throughout the engine.
 ///

@@ -53,8 +53,8 @@
 
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 use crate::math::Sample;
 

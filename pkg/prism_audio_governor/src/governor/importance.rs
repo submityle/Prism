@@ -37,9 +37,9 @@
 //! `prism_audio_core` ranks. The `masked` input is supplied by
 //! [`crate::masking`].
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
 use prism_audio_core::voice::Importance;
+use prism_math::ops;
 
 /// Default multiplicative penalty applied to a masked voice's importance.
 ///

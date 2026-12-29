@@ -216,8 +216,8 @@ pub fn run(
 mod tests {
     use super::*;
     use alloc::vec::Vec;
-    use prism_math::ops;
     use core::f32::consts::TAU;
+    use prism_math::ops;
 
     /// Builds a minimal canonical WAV file holding 16-bit stereo `PCM`.
     fn build_wav(sample_rate: u32, data: &[u8]) -> Vec<u8> {

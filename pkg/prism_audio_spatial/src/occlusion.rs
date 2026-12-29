@@ -47,11 +47,11 @@
 //! source or derived code**; only publicly documented acoustics knowledge is
 //! used.
 
-use prism_math::ops;
 use prism_audio_core::graph::{AudioNode, ProcessIo, RenderContext};
 use prism_audio_core::math::{db_to_linear, Sample};
 use prism_audio_core::nodes::biquad::{Biquad, BiquadCoeffs, BiquadKind};
 use prism_audio_core::param::{Ramp, Smoothed};
+use prism_math::ops;
 
 use crate::geometry::{Emitter, Listener};
 

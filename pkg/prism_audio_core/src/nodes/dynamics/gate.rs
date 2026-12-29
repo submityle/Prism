@@ -93,7 +93,8 @@ impl ExpanderGateNode {
     pub fn new(sample_rate: u32, _channels: usize, params: GateParams) -> Self {
         let closed_gain = db_to_linear(-params.range_db.max(0.0));
         let hold_frames =
-            prism_math::ops::round(params.hold_ms.max(0.0) * (sample_rate as Sample) * 0.001) as u32;
+            prism_math::ops::round(params.hold_ms.max(0.0) * (sample_rate as Sample) * 0.001)
+                as u32;
         Self {
             threshold_db: params.threshold_db,
             ratio: params.ratio.max(1.0),

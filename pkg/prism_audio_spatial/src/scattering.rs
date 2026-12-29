@@ -47,9 +47,9 @@
 //! Steam Audio, or Google Resonance Audio source or derived code**; it is
 //! implemented purely from that publicly documented acoustics knowledge.
 
+use core::f32::consts::PI;
 use prism_math::ops;
 use prism_math::Vec3;
-use core::f32::consts::PI;
 
 use prism_audio_core::math::Sample;
 

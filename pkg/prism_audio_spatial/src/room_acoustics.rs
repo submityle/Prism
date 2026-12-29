@@ -60,8 +60,8 @@
 //! Resonance Audio source or derived code**; it is implemented purely from that
 //! publicly documented acoustics knowledge.
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::early_reflections::ShoeboxRoom;
 use crate::propagation::AcousticMaterial;

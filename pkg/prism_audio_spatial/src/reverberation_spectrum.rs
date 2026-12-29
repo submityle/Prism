@@ -56,9 +56,9 @@
 
 use crate::material_library::{OCTAVE_BAND_CENTERS, OCTAVE_BAND_COUNT};
 use alloc::{vec, vec::Vec};
-use prism_math::ops;
 use core::f32::consts::{LN_10, LN_2, PI};
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Upper decibel bound of the per-band reverberation-time fit window.
 pub const T30_FIT_UPPER_DB: Sample = -5.0;

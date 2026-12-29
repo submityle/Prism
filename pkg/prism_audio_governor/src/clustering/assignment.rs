@@ -35,8 +35,8 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use prism_math::Vec3;
 use prism_audio_core::math::Sample;
+use prism_math::Vec3;
 
 use crate::clustering::cluster::{Cluster, ClusterAccumulator, ClusterMember};
 use crate::clustering::timbre::Timbre;

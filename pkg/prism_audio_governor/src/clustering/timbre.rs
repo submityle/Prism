@@ -33,8 +33,8 @@
 //! Supports the source-clustering half of design section 33. Consumes the
 //! critical-band spectra of [`crate::masking`].
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::masking::critical_bands::CriticalBands;
 use crate::masking::masking_model::VoiceSpectrum;

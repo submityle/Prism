@@ -19,10 +19,10 @@
 //! it runs after [`crate::uplink::aec`] and before [`crate::uplink::agc`]
 //! inside [`crate::uplink::UplinkChain`].
 
-use prism_math::ops;
 use core::f32::consts::PI;
 use prism_audio_core::fft::Fft;
 use prism_audio_core::math::{flush_denormal, Sample};
+use prism_math::ops;
 
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};

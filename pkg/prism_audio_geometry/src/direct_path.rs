@@ -169,10 +169,10 @@ pub fn transmission_product(
 mod tests {
     use super::{resolve_direct, transmission_product};
     use alloc::vec;
-    use prism_math::Vec3;
     use prism_audio_spatial::geometry::{Emitter, Listener};
     use prism_audio_spatial::material_spectrum::BandedAcousticMaterial;
     use prism_audio_spatial::propagation::{AcousticMaterial, PathKind};
+    use prism_math::Vec3;
 
     use crate::config::GeometricConfig;
     use crate::material_map::MaterialTable;

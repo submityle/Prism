@@ -15,8 +15,8 @@
 //! [`ParameterLookup`]. Querying it is allocation free, lock free, and panic
 //! free, matching the geometric backend's real-time behaviour.
 
-use prism_math::Vec3;
 use prism_audio_spatial::SpatialParams;
+use prism_math::Vec3;
 
 use crate::encoding::PerceptualParams;
 use crate::field::ParameterField;

@@ -19,6 +19,7 @@ pub mod client_resource;
 pub mod commands;
 pub mod device;
 pub mod emitter;
+pub mod input;
 pub mod listener;
 pub mod master_gain;
 pub mod playback;
@@ -44,6 +45,16 @@ pub use device::{
     AudioDevicePlugin, AudioDeviceRuntimeHost, AudioDeviceStatus,
 };
 pub use emitter::AudioEmitter;
+pub use input::{
+    audio_input_frame, AudioInputBackend, AudioInputBackendError, AudioInputBackendFactory,
+    AudioInputCapture, AudioInputCatalog, AudioInputCatalogChanged, AudioInputCatalogSnapshot,
+    AudioInputCommand, AudioInputCommands, AudioInputConfig, AudioInputDefaultChanged,
+    AudioInputDevice, AudioInputError, AudioInputEvent, AudioInputEventRecord, AudioInputPlugin,
+    AudioInputRuntimeHost, AudioInputSelection, AudioInputState, AudioInputStatus,
+    AudioInputStream, AudioInputStreamInfo,
+};
+#[cfg(feature = "cpal-backend")]
+pub use input::{CpalAudioInputBackend, CpalAudioInputBackendFactory, CpalAudioInputPlugin};
 pub use listener::AudioListener;
 pub use master_gain::MasterGain;
 pub use playback::{PlaybackMode, PlaybackSettings};
@@ -73,6 +84,18 @@ pub mod prelude {
         AudioDeviceConfig, AudioDevicePlugin, AudioDeviceRuntimeHost, AudioDeviceStatus,
     };
     pub use crate::emitter::AudioEmitter;
+    pub use crate::input::{
+        audio_input_frame, AudioInputBackend, AudioInputBackendError, AudioInputBackendFactory,
+        AudioInputCapture, AudioInputCatalog, AudioInputCatalogChanged, AudioInputCatalogSnapshot,
+        AudioInputCommand, AudioInputCommands, AudioInputConfig, AudioInputDefaultChanged,
+        AudioInputDevice, AudioInputError, AudioInputEvent, AudioInputEventRecord,
+        AudioInputPlugin, AudioInputRuntimeHost, AudioInputSelection, AudioInputState,
+        AudioInputStatus, AudioInputStream, AudioInputStreamInfo,
+    };
+    #[cfg(feature = "cpal-backend")]
+    pub use crate::input::{
+        CpalAudioInputBackend, CpalAudioInputBackendFactory, CpalAudioInputPlugin,
+    };
     pub use crate::listener::AudioListener;
     pub use crate::master_gain::MasterGain;
     pub use crate::playback::{PlaybackMode, PlaybackSettings};

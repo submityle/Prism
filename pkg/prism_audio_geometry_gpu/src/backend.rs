@@ -48,7 +48,6 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use prism_math::Vec3;
 use prism_audio_geometry::GeometricConfig;
 use prism_audio_spatial::doppler::SPEED_OF_SOUND_MPS;
 use prism_audio_spatial::geometry::{Emitter, Listener};
@@ -57,6 +56,7 @@ use prism_audio_spatial::propagation::{
     PathKind, PropagationPath, FULL_BAND_CUTOFF_HZ, MAX_PROPAGATION_PATHS,
 };
 use prism_audio_spatial::BandGains;
+use prism_math::Vec3;
 
 use crate::context::GpuContext;
 use crate::direct::{cpu_direct, DirectKernel};
@@ -345,12 +345,12 @@ fn is_duplicate(existing: &[PropagationPath], candidate: &PropagationPath) -> bo
 mod tests {
     use super::*;
 
-    use prism_math::{Quat, Vec3};
     use prism_audio_geometry::direct_path::resolve_direct;
     use prism_audio_geometry::reflection_path::resolve_reflections;
     use prism_audio_geometry::{AcousticScene, GeometricBackend, MaterialTable};
     use prism_audio_spatial::propagation::{AcousticMaterial, PropagationBackend};
     use prism_audio_spatial::BandedAcousticMaterial;
+    use prism_math::{Quat, Vec3};
 
     use crate::direct::cpu_direct;
     use crate::query::DIRECT_KIND_TRANSMISSION;

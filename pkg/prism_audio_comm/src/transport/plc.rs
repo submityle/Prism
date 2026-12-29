@@ -19,8 +19,8 @@
 //! and [`crate::transport::codec`] decoding; uses [`crate::rng`] for comfort
 //! noise.
 
-use prism_math::ops;
 use prism_audio_core::math::{flush_denormal, Sample};
+use prism_math::ops;
 
 use crate::rng::CommRng;
 

@@ -50,9 +50,9 @@
 //! [`crate::dataset`]. Pairs with [`crate::personalization`]: pick the nearest
 //! dataset first, then calibrate the residual elevation bias.
 
-use prism_math::ops;
 use core::f32::consts::FRAC_PI_2;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Default integrator step (learning rate) for the feedback loop.
 pub const DEFAULT_STEP: Sample = 0.5;

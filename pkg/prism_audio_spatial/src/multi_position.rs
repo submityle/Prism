@@ -57,8 +57,8 @@
 //! source by several positions and combining them by nearest/weighted/all is a
 //! standard, publicly documented spatial-audio technique.
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::{Sample, MIN_AUDIBLE_GAIN};
+use prism_math::{ops, Vec3};
 
 use crate::geometry::{Emitter, Listener, LocalSource};
 use crate::occlusion::OcclusionFactors;

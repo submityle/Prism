@@ -99,8 +99,8 @@ mod tests {
     use crate::fractional_delay::close;
     use alloc::vec;
     use alloc::vec::Vec;
-    use prism_math::ops;
     use core::f32::consts::TAU;
+    use prism_math::ops;
 
     fn run(res: &mut HighOrderSincResampler, input: &[Sample]) -> Vec<Sample> {
         let mut out = Vec::new();

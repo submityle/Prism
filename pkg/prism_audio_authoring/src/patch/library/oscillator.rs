@@ -12,8 +12,8 @@
 //! sample. Frequency and amplitude are exposed parameters read from
 //! [`ParamCell`]s.
 
-use prism_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 use prism_audio_core::graph::{AudioNode, ProcessIo, RenderContext};
 use prism_audio_core::param::{Ramp, Smoothed};

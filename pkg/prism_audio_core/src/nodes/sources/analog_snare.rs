@@ -92,8 +92,8 @@
 //! resonant filter and shaped by an envelope, so the whole voice reproduces
 //! bit-for-bit.
 
-use prism_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 use crate::graph::{AudioNode, ProcessIo, RenderContext};
 use crate::math::{flush_denormal, Sample};

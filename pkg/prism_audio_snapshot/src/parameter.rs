@@ -19,8 +19,8 @@
 //! the decibel arithmetic path reuse `prism_math::ops` for deterministic
 //! `ln`/`exp` and reuse the decibel convention of `prism_audio_core::math`.
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Opaque, stable identifier for one mixer, bus, or effect parameter.
 ///

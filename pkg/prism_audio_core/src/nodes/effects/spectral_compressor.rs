@@ -71,8 +71,8 @@
 //! widely documented transform, window, and compressor formulas are used.
 
 use alloc::{vec, vec::Vec};
-use prism_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 use crate::fft::Fft;
 use crate::graph::{AudioNode, ProcessIo, RenderContext};

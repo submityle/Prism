@@ -42,7 +42,6 @@
 //! [`Listener`]/[`Emitter`]/[`PropagationPath`] types from
 //! [`prism_audio_spatial`].
 
-use prism_math::{Quat, Vec3};
 use prism_audio_geometry::{AcousticScene, GeometricBackend, GeometricConfig, MaterialTable};
 use prism_audio_geometry_gpu::{GpuContext, GpuGeometryBackend, GpuScene, ResolvedQuery};
 use prism_audio_spatial::geometry::{Emitter, Listener};
@@ -50,6 +49,7 @@ use prism_audio_spatial::propagation::{
     AcousticMaterial, PathKind, PropagationBackend, PropagationPath, FULL_BAND_CUTOFF_HZ,
     MAX_PROPAGATION_PATHS,
 };
+use prism_math::{Quat, Vec3};
 
 /// Absolute tolerance for comparing the device against an independent `f32`
 /// arithmetic path (the `CPU` reference backend), matching the in-module

@@ -30,9 +30,9 @@
 use alloc::vec::Vec;
 use core::f32::consts::PI;
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::Sample;
 use prism_audio_spatial::doppler::SPEED_OF_SOUND_MPS;
+use prism_math::{ops, Vec3};
 
 use crate::array::layout::ArrayLayout;
 

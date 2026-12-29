@@ -25,8 +25,8 @@
 //! are bit-reproducible across targets, as the workspace lints enforce. The
 //! remaining arithmetic is plain multiply/add/divide plus range clamping.
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Smallest positive reference distance (in metres) permitted by
 /// [`Attenuation::new`]. Keeping the reference strictly positive guarantees the

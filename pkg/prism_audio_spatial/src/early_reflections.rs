@@ -82,8 +82,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::{equal_power_pan, Sample};
+use prism_math::{ops, Vec3};
 
 use crate::geometry::Listener;
 
@@ -530,8 +530,8 @@ impl EarlyReflectionRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_math::Quat;
     use core::f32::consts::FRAC_PI_2;
+    use prism_math::Quat;
 
     fn approx(a: Sample, b: Sample, eps: Sample) -> bool {
         (a - b).abs() <= eps

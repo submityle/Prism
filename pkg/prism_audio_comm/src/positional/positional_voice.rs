@@ -28,8 +28,8 @@
 //! renderer (the engine's spatial/HRTF crates) from a decoded remote speaker;
 //! consumed by [`crate::pipeline`] once the downlink has produced playable PCM.
 
-use prism_math::{ops, Quat, Vec3};
 use prism_audio_core::math::Sample;
+use prism_math::{ops, Quat, Vec3};
 
 /// Distances below this (in metres) are treated as coincident with the
 /// listener: the direction collapses to local forward to avoid dividing by a
@@ -272,8 +272,8 @@ impl PositionalVoice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_math::ops;
     use core::f32::consts::{FRAC_PI_2, PI};
+    use prism_math::ops;
 
     fn close(a: Sample, b: Sample, eps: Sample) -> bool {
         ops::abs(a - b) <= eps

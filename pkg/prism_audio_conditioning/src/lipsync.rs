@@ -129,8 +129,8 @@ pub fn analyze(channel: &[Sample], sample_rate: u32, config: &LipsyncConfig) -> 
 mod tests {
     use super::*;
     use alloc::vec::Vec;
-    use prism_math::ops;
     use core::f32::consts::TAU;
+    use prism_math::ops;
 
     fn tone(amp: Sample, freq: Sample, rate: u32, frames: usize) -> Vec<Sample> {
         (0..frames)

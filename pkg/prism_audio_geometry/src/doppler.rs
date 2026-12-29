@@ -381,8 +381,8 @@ fn one_pole_alpha(dt: Sample, tau: Sample) -> Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_math::Vec3;
     use prism_audio_spatial::propagation::MAX_PROPAGATION_PATHS;
+    use prism_math::Vec3;
 
     /// Builds a path of the given kind at the given delay; the other fields do
     /// not affect the Doppler and are left neutral.

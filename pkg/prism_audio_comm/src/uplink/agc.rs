@@ -19,8 +19,8 @@
 //! runs after [`crate::uplink::noise_suppress`] and before
 //! [`crate::uplink::vad`] inside [`crate::uplink::UplinkChain`].
 
-use prism_math::ops;
 use prism_audio_core::math::{flush_denormal, Sample};
+use prism_math::ops;
 
 /// Tuning parameters for [`AutomaticGainControl`].
 #[derive(Clone, Copy, Debug, PartialEq)]

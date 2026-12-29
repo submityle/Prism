@@ -15,8 +15,8 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use prism_math::ops;
 use prism_audio_core::fft::Fft;
+use prism_math::ops;
 
 use crate::solver::ImpulseResponse;
 

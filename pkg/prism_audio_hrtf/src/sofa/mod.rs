@@ -69,9 +69,9 @@ pub mod decode;
 pub mod hdf5;
 
 use alloc::vec::Vec;
-use prism_math::ops;
 use core::f32::consts::{FRAC_PI_2, PI};
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::dataset::{DatasetError, HrtfDataset, Measurement};
 

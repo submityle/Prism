@@ -336,9 +336,9 @@ pub fn condition(dataset: &HrtfDataset, config: &HrtfConditionConfig) -> Conditi
 mod tests {
     use super::*;
     use alloc::vec::Vec;
-    use prism_math::ops;
     use core::f32::consts::TAU;
     use prism_audio_hrtf::dataset::HrtfDataset;
+    use prism_math::ops;
 
     fn decaying_tone(len: usize) -> Vec<Sample> {
         (0..len)

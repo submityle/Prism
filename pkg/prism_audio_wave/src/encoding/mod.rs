@@ -22,8 +22,8 @@ pub mod wet_dry;
 
 pub use direction::DirectionalProbe;
 
-use prism_math::ops;
 use prism_audio_spatial::{SpatialParams, SpreadParams};
+use prism_math::ops;
 
 use crate::solver::ImpulseResponse;
 

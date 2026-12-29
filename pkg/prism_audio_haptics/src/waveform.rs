@@ -22,8 +22,8 @@
 
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// How many physical actuators a haptic device exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

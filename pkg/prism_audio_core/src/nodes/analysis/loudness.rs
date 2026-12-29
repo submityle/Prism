@@ -65,8 +65,8 @@
 
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use core::f32::consts::PI;
+use prism_math::ops;
 
 use crate::buffer::ChannelLayout;
 use crate::graph::{AudioNode, ProcessIo, RenderContext};

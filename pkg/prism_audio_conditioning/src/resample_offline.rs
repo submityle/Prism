@@ -99,9 +99,9 @@ pub fn resample_to(
 mod tests {
     use super::*;
     use alloc::vec;
-    use prism_math::ops;
     use core::f32::consts::TAU;
     use prism_audio_core::buffer::ChannelLayout;
+    use prism_math::ops;
 
     fn sine(freq: Sample, rate: u32, frames: usize) -> Vec<Sample> {
         (0..frames)

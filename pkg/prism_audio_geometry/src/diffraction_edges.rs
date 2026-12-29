@@ -25,11 +25,11 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::f32::consts::PI;
 
-use prism_math::ops;
-use prism_math::Vec3;
 use prism_audio_core::math::Sample;
 use prism_audio_spatial::doppler::SPEED_OF_SOUND_MPS;
 use prism_audio_spatial::UtdWedge;
+use prism_math::ops;
+use prism_math::Vec3;
 
 use crate::scene::AcousticScene;
 
@@ -198,8 +198,8 @@ pub(crate) fn utd_wedge_index(normals: &[Vec3]) -> Sample {
 mod tests {
     use super::{diffracting_edges, least_detour_point, utd_wedge_index};
     use alloc::vec;
-    use prism_math::Vec3;
     use prism_audio_spatial::propagation::AcousticMaterial;
+    use prism_math::Vec3;
 
     use crate::material_map::MaterialTable;
     use crate::scene::AcousticScene;

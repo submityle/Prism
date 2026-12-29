@@ -70,7 +70,6 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use prism_math::Vec3;
 use prism_audio_core::math::Sample;
 use prism_audio_spatial::doppler::SPEED_OF_SOUND_MPS;
 use prism_audio_spatial::geometry::{Emitter, Listener};
@@ -79,6 +78,7 @@ use prism_audio_spatial::propagation::{
     FULL_BAND_CUTOFF_HZ,
 };
 use prism_audio_spatial::BandGains;
+use prism_math::Vec3;
 
 use crate::config::{DiffractionModel, GeometricConfig, MAX_SUPPORTED_COUPLED_ORDER};
 use crate::diffraction_edges::{
@@ -543,10 +543,10 @@ fn is_duplicate(paths: &[PropagationPath], candidate: &PropagationPath) -> bool 
 mod tests {
     use super::resolve_coupled_sequences;
     use alloc::vec;
-    use prism_math::{Quat, Vec3};
     use prism_audio_spatial::doppler::SPEED_OF_SOUND_MPS;
     use prism_audio_spatial::geometry::{Emitter, Listener};
     use prism_audio_spatial::propagation::{AcousticMaterial, PathKind};
+    use prism_math::{Quat, Vec3};
 
     use crate::config::GeometricConfig;
     use crate::material_map::MaterialTable;

@@ -40,8 +40,8 @@
 
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::band_spectrum::{
     BandGains, PROPAGATION_BAND_EDGES, PROPAGATION_BAND_HIGH_HZ, PROPAGATION_BAND_LOW_HZ,

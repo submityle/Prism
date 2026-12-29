@@ -15,8 +15,8 @@
 //! [`crate::transition`] (pairwise interpolation) and [`crate::stack`]
 //! (weighted multi-snapshot combination).
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::parameter::ParameterKind;
 

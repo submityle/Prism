@@ -22,8 +22,8 @@
 //! **no Unreal Engine, Unity, Godot, Wwise, or FMOD source or derived code**;
 //! only publicly documented acoustics knowledge is used.
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::Sample;
+use prism_math::{ops, Vec3};
 
 use core::f32::consts::TAU;
 

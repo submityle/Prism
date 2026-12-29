@@ -29,8 +29,8 @@
 //! `Sample` scalar from `prism_audio_core`, and `prism_math` vector/quaternion
 //! types.
 
-use prism_math::{Quat, Vec3};
 use prism_audio_core::math::Sample;
+use prism_math::{Quat, Vec3};
 
 use prism_audio_comm::{
     CodecError, CommRng, DefaultVoiceCommPipeline, JitterBuffer, JitterConfig, JitterResult,

@@ -65,8 +65,8 @@
 
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use core::f32::consts::FRAC_PI_2;
+use prism_math::ops;
 
 use crate::graph::{AudioNode, ProcessIo, RenderContext};
 use crate::math::{flush_denormal, Sample};

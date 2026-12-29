@@ -28,7 +28,6 @@
 //! `prism_math` as ordinary dev-visible dependencies and treats them as black
 //! boxes through their public interfaces.
 
-use prism_math::{Quat, Vec3};
 use core::f32::consts::FRAC_PI_2;
 use prism_audio_spatial::ambisonics::{
     decode_foa, encode_foa_gains, encode_foa_sample, rotate_foa, FOA_CHANNELS, IDX_W, IDX_X, IDX_Y,
@@ -38,6 +37,7 @@ use prism_audio_spatial::attenuation::{Attenuation, DistanceModel};
 use prism_audio_spatial::geometry::{Emitter, Listener};
 use prism_audio_spatial::occlusion::OcclusionFactors;
 use prism_audio_spatial::spatializer::{resolve, SourceDescriptor};
+use prism_math::{Quat, Vec3};
 
 const SR: u32 = 48_000;
 

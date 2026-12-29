@@ -107,8 +107,8 @@
 //! derived code**; only the widely documented membrane-mode ratios, Bessel
 //! series, resonator, and window formulas are used.
 
-use prism_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 use crate::graph::{AudioNode, ProcessIo, RenderContext};
 use crate::math::{flush_denormal, Sample};

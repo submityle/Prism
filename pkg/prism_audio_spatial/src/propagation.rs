@@ -67,8 +67,8 @@
 //! Unreal Engine, Unity, Godot, Wwise, or FMOD source or derived code**; it is
 //! implemented purely from that publicly documented acoustics knowledge.
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::{db_to_linear, Sample};
+use prism_math::{ops, Vec3};
 
 use crate::band_spectrum::BandGains;
 use crate::doppler::SPEED_OF_SOUND_MPS;

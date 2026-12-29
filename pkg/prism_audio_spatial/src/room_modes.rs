@@ -46,8 +46,8 @@
 //! Resonance Audio source or derived code**; it is implemented purely from that
 //! publicly documented acoustics knowledge.
 
-use prism_math::ops;
 use core::f32::consts::{PI, SQRT_2};
+use prism_math::ops;
 
 use prism_audio_core::math::Sample;
 

@@ -56,8 +56,8 @@
 //! implemented purely from that publicly documented acoustics literature.
 
 use alloc::{vec, vec::Vec};
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Speech sliding-window width `delta_tau_E` in milliseconds.
 pub const SPEECH_WINDOW_MS: Sample = 9.0;

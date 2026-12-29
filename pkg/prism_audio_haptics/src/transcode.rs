@@ -20,11 +20,11 @@
 //! is re-implemented here. It emits a [`crate::waveform::HapticWaveform`] for a
 //! [`crate::backend::HapticBackend`].
 
-use prism_math::ops;
 use prism_audio_core::buffer::{AudioBuffer, ChannelLayout};
 use prism_audio_core::math::Sample;
 use prism_audio_core::nodes::biquad::{Biquad, BiquadKind};
 use prism_audio_core::nodes::dynamics::detector::time_to_coef;
+use prism_math::ops;
 
 use crate::waveform::{ActuatorLayout, HapticWaveform};
 

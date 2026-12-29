@@ -129,8 +129,8 @@ impl VoiceCodec for LinearPcmCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_math::ops;
     use core::f32::consts::PI;
+    use prism_math::ops;
 
     #[cfg(not(feature = "std"))]
     use alloc::vec::Vec;

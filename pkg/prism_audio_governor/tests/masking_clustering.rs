@@ -20,7 +20,6 @@
 //! the Prism audio engine design, over `prism_audio_governor::{masking,
 //! clustering}`. Depends only on the crate's public API plus `prism_math::Vec3`.
 
-use prism_math::Vec3;
 use prism_audio_core::math::Sample;
 use prism_audio_governor::clustering::assignment::{assign, merge_to_capacity, ClusterConfig};
 use prism_audio_governor::clustering::cluster::{Cluster, ClusterMember};
@@ -32,6 +31,7 @@ use prism_audio_governor::masking::masking_model::{MaskingAnalyzer, MaskingModel
 use prism_audio_governor::masking::virtualization::{
     combine, force_virtualize_set, virtualized_count,
 };
+use prism_math::Vec3;
 
 /// Branch-free absolute value, avoiding `Sample::abs` (std float math is
 /// disallowed in these integration tests by the crate lint policy).

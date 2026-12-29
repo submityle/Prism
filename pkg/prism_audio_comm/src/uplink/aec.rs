@@ -26,8 +26,8 @@
 //! runs after [`crate::uplink::high_pass`] and before
 //! [`crate::uplink::noise_suppress`] inside [`crate::uplink::UplinkChain`].
 
-use prism_math::ops;
 use prism_audio_core::math::{flush_denormal, Sample};
+use prism_math::ops;
 
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};

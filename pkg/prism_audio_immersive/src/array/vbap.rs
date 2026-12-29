@@ -21,9 +21,9 @@
 
 use alloc::vec::Vec;
 
-use prism_math::Vec3;
 use prism_audio_core::math::Sample;
 use prism_audio_object::pan::vbap::vbap_gains;
+use prism_math::Vec3;
 
 use crate::array::layout::ArrayLayout;
 
@@ -105,8 +105,8 @@ impl VbapArrayPanner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_math::ops;
     use prism_audio_object::bed::{direction_from_angles, BedLayout};
+    use prism_math::ops;
 
     use crate::array::layout::ArrayLayout;
 

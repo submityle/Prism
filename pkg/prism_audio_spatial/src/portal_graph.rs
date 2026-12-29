@@ -66,8 +66,8 @@
 //! from [`crate::rooms`]) and elementary bounded graph search (acyclic
 //! depth-first enumeration of shortest paths), with no proprietary algorithm.
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::Sample;
+use prism_math::{ops, Vec3};
 
 use crate::acoustic_format::AcousticFormat;
 use crate::geometry::{Emitter, Listener};

@@ -43,8 +43,8 @@
 //! spherical direction geometry are implemented from standard, publicly
 //! documented DSP and scattered-data-interpolation knowledge.
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::{Sample, MIN_AUDIBLE_GAIN};
+use prism_math::{ops, Vec3};
 
 use crate::dataset::HrtfDataset;
 

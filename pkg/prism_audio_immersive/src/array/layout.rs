@@ -25,9 +25,9 @@
 
 use alloc::vec::Vec;
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::Sample;
 use prism_audio_object::bed::BedLayout;
+use prism_math::{ops, Vec3};
 
 use crate::eif::ChannelLabel;
 

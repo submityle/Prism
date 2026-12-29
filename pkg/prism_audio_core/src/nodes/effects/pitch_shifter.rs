@@ -77,8 +77,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use core::f32::consts::{PI, TAU};
+use prism_math::ops;
 
 use crate::fft::{power_of_two_at_least, Fft};
 use crate::graph::{AudioNode, ProcessIo, RenderContext};

@@ -25,8 +25,8 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use prism_math::ops;
 use core::f32::consts::PI;
+use prism_math::ops;
 
 use super::impulse::ImpulseResponse;
 use super::partition::partition_scene;

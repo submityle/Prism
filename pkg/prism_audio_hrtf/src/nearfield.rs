@@ -46,8 +46,8 @@
 //! implemented from standard, publicly documented acoustics knowledge
 //! (spherical-head near-field model).
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::{db_to_linear, linear_to_db, Sample};
+use prism_math::{ops, Vec3};
 
 /// Default head radius in metres (average adult, the value used by most
 /// spherical-head models).

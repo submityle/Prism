@@ -438,8 +438,8 @@ impl AudioNode for ShimmerReverb {
 mod tests {
     use super::*;
     use alloc::{vec, vec::Vec};
-    use prism_math::ops;
     use core::f32::consts::TAU;
+    use prism_math::ops;
 
     const SR: u32 = 48_000;
     const BLOCK: usize = 512;

@@ -195,7 +195,6 @@ mod tests {
     use super::GpuPropagationBackend;
 
     use alloc::vec;
-    use prism_math::{Quat, Vec3};
     use prism_audio_geometry::material_map::MaterialTable;
     use prism_audio_geometry::scene::AcousticScene;
     use prism_audio_geometry::{GeometricBackend, GeometricConfig};
@@ -203,6 +202,7 @@ mod tests {
     use prism_audio_spatial::propagation::{
         AcousticMaterial, PathKind, PropagationBackend, PropagationPath, MAX_PROPAGATION_PATHS,
     };
+    use prism_math::{Quat, Vec3};
 
     use crate::context::GpuContext;
 

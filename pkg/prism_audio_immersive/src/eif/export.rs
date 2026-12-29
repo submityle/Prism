@@ -111,8 +111,8 @@ pub fn export_object_scene(scene: &ObjectScene) -> EifScene {
 mod tests {
     use super::*;
     use crate::eif::source::EifSourceKind;
-    use prism_math::{ops, Vec3};
     use prism_audio_object::object::ObjectId;
+    use prism_math::{ops, Vec3};
 
     const EPS: Sample = 1e-4;
 

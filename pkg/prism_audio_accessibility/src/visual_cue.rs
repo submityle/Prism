@@ -20,8 +20,8 @@
 //! (design section 26) that carries captions; the direction convention matches
 //! the spatial listener frame used elsewhere in the engine.
 
-use prism_math::{ops, Vec3};
 use prism_audio_core::math::Sample;
+use prism_math::{ops, Vec3};
 
 /// Category of a visual sound cue, used by the UI to pick an icon or color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

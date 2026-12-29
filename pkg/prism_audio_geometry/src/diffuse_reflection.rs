@@ -66,12 +66,12 @@
 //! together, specular `(sqrt(1 - s))^2` plus diffuse `(sqrt(s))^2` conserve the
 //! surface's total reflected energy `s + (1 - s) = 1`.
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
 use prism_audio_spatial::band_spectrum::BandGains;
 use prism_audio_spatial::doppler::SPEED_OF_SOUND_MPS;
 use prism_audio_spatial::geometry::{Emitter, Listener};
 use prism_audio_spatial::PROPAGATION_BAND_COUNT;
+use prism_math::ops;
 
 use crate::config::GeometricConfig;
 use crate::diffraction_edges::distance;
@@ -508,8 +508,8 @@ pub fn resolve_diffuse_energy_response(
 mod tests {
     use super::*;
     use alloc::vec;
-    use prism_math::{Quat, Vec3};
     use prism_audio_spatial::material_spectrum::BandedAcousticMaterial;
+    use prism_math::{Quat, Vec3};
 
     use crate::material_map::MaterialTable;
 

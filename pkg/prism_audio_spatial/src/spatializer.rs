@@ -224,8 +224,8 @@ pub fn resolve(
 mod tests {
     use super::*;
     use crate::attenuation::DistanceModel;
-    use prism_math::Vec3;
     use core::f32::consts::FRAC_PI_2;
+    use prism_math::Vec3;
 
     const SR: u32 = 48_000;
 

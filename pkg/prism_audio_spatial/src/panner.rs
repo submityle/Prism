@@ -50,8 +50,8 @@
 //! with the classic constant-power (sine/cosine) pan law. This file contains
 //! **no Unreal Engine, Unity, Godot, Wwise, or FMOD source or derived code**.
 
-use prism_math::ops;
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
+use prism_math::ops;
 
 use prism_audio_core::buffer::ChannelLayout;
 use prism_audio_core::graph::{AudioNode, ProcessIo, RenderContext};

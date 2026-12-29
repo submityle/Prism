@@ -10,8 +10,8 @@
 //! is latched and held until the next edge. Paired with a random source in
 //! `super::random` it becomes the classic stepped-random modulator.
 
-use prism_math::ops;
 use prism_audio_core::Sample;
+use prism_math::ops;
 
 /// A rate-clocked latch that samples its input on each clock edge and holds the
 /// value in between.

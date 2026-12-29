@@ -118,8 +118,8 @@
 use crate::graph::{AudioNode, ProcessIo, RenderContext};
 use crate::math::Sample;
 use crate::param::{Ramp, Smoothed};
-use prism_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 /// Minimum drive frequency in hertz (a frozen oscillator).
 pub const MIN_FREQUENCY_HZ: Sample = 0.0;

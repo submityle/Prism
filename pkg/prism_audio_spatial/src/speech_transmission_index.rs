@@ -59,9 +59,9 @@
 //! publicly documented standards and formulas.
 
 use alloc::{vec, vec::Vec};
-use prism_math::ops;
 use core::f32::consts::{LN_10, LN_2, PI};
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Number of octave bands used by the index (125 Hz to 8 kHz).
 pub const OCTAVE_COUNT: usize = 7;

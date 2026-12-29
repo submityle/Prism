@@ -23,8 +23,8 @@
 //! no audio state and performs no DSP; it is a pure function sampler.
 
 use alloc::vec::Vec;
-use prism_math::ops;
 use prism_audio_core::math::{lerp, Sample};
+use prism_math::ops;
 
 /// The interpolation shape applied across a single curve segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

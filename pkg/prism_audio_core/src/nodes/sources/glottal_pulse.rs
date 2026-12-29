@@ -95,8 +95,8 @@
 //! Engine, Unity, Godot, Wwise, FMOD, Steam Audio, Google Resonance Audio, Web
 //! Audio, or STK was referenced.
 
-use prism_math::ops;
 use core::f32::consts::PI;
+use prism_math::ops;
 
 use super::oscillator::poly_blep;
 use crate::graph::{AudioNode, ProcessIo, RenderContext};

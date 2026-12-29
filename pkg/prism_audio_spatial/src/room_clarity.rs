@@ -75,8 +75,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use core::f32::consts::LN_10;
+use prism_math::ops;
 
 use prism_audio_core::math::Sample;
 

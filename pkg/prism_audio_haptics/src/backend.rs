@@ -23,8 +23,8 @@
 //! the plugin-delay-compensation contract of design section 29 via
 //! [`crate::latency::LatencyAligner`].
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::waveform::HapticWaveform;
 

@@ -13,9 +13,9 @@
 
 use alloc::vec::Vec;
 
-use prism_math::ops;
 use prism_audio_core::math::{linear_to_db, Sample};
 use prism_audio_core::nodes::analysis::spectrum::SpectrumAnalyzer;
+use prism_math::ops;
 
 #[cfg(feature = "serialize")]
 use serde::{Deserialize, Serialize};

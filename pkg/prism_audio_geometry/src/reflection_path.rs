@@ -31,12 +31,12 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use prism_math::ops;
-use prism_math::Vec3;
 use prism_audio_core::math::Sample;
 use prism_audio_spatial::doppler::SPEED_OF_SOUND_MPS;
 use prism_audio_spatial::geometry::{Emitter, Listener};
 use prism_audio_spatial::propagation::{PathKind, PropagationPath, FULL_BAND_CUTOFF_HZ};
+use prism_math::ops;
+use prism_math::Vec3;
 
 use crate::config::GeometricConfig;
 use crate::receiver_directivity;
@@ -204,9 +204,9 @@ fn distance(a: Vec3, b: Vec3) -> Sample {
 mod tests {
     use super::{point_in_triangle, resolve_reflections};
     use alloc::vec;
-    use prism_math::{Quat, Vec3};
     use prism_audio_spatial::geometry::{Emitter, Listener};
     use prism_audio_spatial::propagation::{AcousticMaterial, PathKind};
+    use prism_math::{Quat, Vec3};
 
     use crate::config::GeometricConfig;
     use crate::material_map::MaterialTable;

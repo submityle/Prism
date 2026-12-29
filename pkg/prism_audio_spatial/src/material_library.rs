@@ -46,8 +46,8 @@
 //! code**; it is implemented purely from that publicly documented acoustics
 //! knowledge.
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 /// Number of octave bands in every material spectrum.
 pub const OCTAVE_BAND_COUNT: usize = 8;

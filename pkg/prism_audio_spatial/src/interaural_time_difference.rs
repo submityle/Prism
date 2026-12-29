@@ -88,8 +88,8 @@
 //! derived code**; it is implemented purely from those publicly documented
 //! acoustic models.
 
-use prism_math::ops;
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
+use prism_math::ops;
 
 use prism_audio_core::math::Sample;
 

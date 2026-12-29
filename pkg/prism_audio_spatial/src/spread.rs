@@ -47,8 +47,8 @@
 
 use core::f32::consts::{FRAC_PI_2, PI};
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::panner::Panner;
 

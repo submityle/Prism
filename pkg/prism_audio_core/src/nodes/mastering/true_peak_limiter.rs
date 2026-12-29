@@ -240,7 +240,8 @@ impl TruePeakLimiter {
         // Look-ahead length (host frames). At least one frame so the detector
         // always leads the output.
         let lookahead =
-            (prism_math::ops::round(params.lookahead_ms.max(0.0) * (sr as Sample) * 0.001) as usize)
+            (prism_math::ops::round(params.lookahead_ms.max(0.0) * (sr as Sample) * 0.001)
+                as usize)
                 .max(1);
         // The oversampler's own group delay eats into the usable look-ahead, so
         // the signal is delayed by both to keep the detector ahead of output.
@@ -454,8 +455,8 @@ mod tests {
     use super::*;
     use crate::buffer::{AudioBuffer, ChannelLayout};
     use crate::oversampler::Oversampler;
-    use prism_math::ops;
     use core::f32::consts::PI;
+    use prism_math::ops;
 
     const SR: u32 = 48_000;
 

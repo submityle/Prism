@@ -6,8 +6,8 @@
 //! read once per sample and used as a control signal rather than mixed into the
 //! audio itself.
 
-use prism_math::ops;
 use core::f32::consts::TAU;
+use prism_math::ops;
 
 use crate::math::Sample;
 

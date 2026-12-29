@@ -31,8 +31,8 @@
 
 use core::f32::consts::FRAC_PI_2;
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::id::{MarkerId, SegmentId};
 

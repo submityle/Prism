@@ -328,8 +328,8 @@ impl AudioNode for ChaoticOscillatorNode {
 mod tests {
     use super::*;
     use crate::buffer::{AudioBuffer, ChannelLayout};
-    use prism_math::ops;
     use core::f32::consts::TAU;
+    use prism_math::ops;
 
     const SR: u32 = 48_000;
 

@@ -50,8 +50,8 @@
 //! Independent of [`crate::sofa`] loading: a candidate may originate from any
 //! [`crate::sofa::HrirSource`].
 
-use prism_math::ops;
 use prism_audio_core::math::Sample;
+use prism_math::ops;
 
 use crate::dataset::HrtfDataset;
 

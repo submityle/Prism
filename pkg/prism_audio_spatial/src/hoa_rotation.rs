@@ -409,8 +409,8 @@ pub fn rotate_hoa(coeffs: &mut [Sample], order: usize, rotation: Quat) {
 mod tests {
     use super::*;
     use crate::hoa::encode_hoa;
-    use prism_math::Quat;
     use core::f32::consts::{FRAC_PI_2, PI};
+    use prism_math::Quat;
 
     const EPS: Sample = 1.0e-4;
 
