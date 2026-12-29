@@ -105,10 +105,13 @@ impl SurfaceViewGraphStages {
                     .map(|(_, stages)| stages.particle_passes)
                     .sum::<u32>()
         );
-        assert!(self.trace_dispatches <= 1);
-        assert!(self.candidate_build_dispatches <= self.trace_dispatches);
-        assert!(self.candidate_build_dispatches <= self.gi_recipes);
-        assert!(self.gi_recipes <= 1);
+        assert_lighting_accounting(
+            self.trace_dispatches,
+            self.candidate_build_dispatches,
+            self.gi_recipes,
+            self.cameras.len() as u32,
+            self.manual.gi_recipes,
+        );
         assert!(self.composite_passes as usize <= self.cameras.len() + 1);
         assert_eq!(self.copy_passes, 0);
         assert_eq!(self.upscale_passes as usize, self.cameras.len());
@@ -117,6 +120,51 @@ impl SurfaceViewGraphStages {
             self.surface_identity_passes + self.gi_recipes + self.composite_passes
         );
         assert!(self.present_passes <= 1);
+    }
+}
+
+/// The per-frame lighting accounting invariant shared by every view.
+///
+/// A lit view always dispatches its GI recipe, and the recipe is gated on
+/// `lighting.run_gi` alone (`frame.rs` records `prism-lighting-gi-dispatch`
+/// whenever the pass asks for GI), so a view whose candidate list is empty
+/// still runs it and writes its zeroed output. A *traced* view is therefore
+/// always a subset of the GI views, never the other way around: host-authored
+/// candidates (`LightingSceneInputs::gi_candidates`) and candidate sources with
+/// no host traversal dispatch GI without any trace recorder at all.
+pub(crate) fn assert_lighting_accounting(
+    trace_dispatches: u32,
+    candidate_build_dispatches: u32,
+    gi_recipes: u32,
+    lit_views: u32,
+    manual_gi_recipes: u32,
+) {
+    assert!(
+        trace_dispatches <= gi_recipes,
+        "a traced view must have an admitted GI recipe"
+    );
+    assert!(
+        candidate_build_dispatches <= trace_dispatches,
+        "candidate construction requires a trace dispatch"
+    );
+    assert!(
+        candidate_build_dispatches <= gi_recipes,
+        "candidate construction requires an admitted GI recipe"
+    );
+    // One GI recipe per lit view, plus whatever the host-authored queue
+    // already admitted for itself: a manual graph view is a view too.
+    let ceiling = lit_views.max(1) + manual_gi_recipes;
+    assert!(
+        gi_recipes <= ceiling,
+        "one GI recipe per lit view"
+    );
+    assert!(
+        trace_dispatches <= ceiling,
+        "one trace per lit view"
+    );
+    if lit_views <= 1 && manual_gi_recipes == 0 {
+        assert!(trace_dispatches <= 1, "a single view traces at most once");
+        assert!(gi_recipes <= 1, "a single view runs at most one GI recipe");
     }
 }
 
@@ -217,6 +265,79 @@ pub(crate) fn prepare_surface_view_graph_with_fabric(
     taa_output: crate::TaaOutput,
     shadow: Option<crate::frame::ShadowGraphContext<'_>>,
 ) -> Result<PreparedSurfaceViewGraph, SurfaceViewGraphError> {
+    prepare_surface_view_graph_inner(
+        output,
+        manual,
+        functions,
+        lighting,
+        trace,
+        None,
+        views,
+        external_views,
+        fabric_frame,
+        fabric_device,
+        taa_output,
+        shadow,
+    )
+}
+
+/// Same as [`prepare_surface_view_graph_with_fabric`], except that every camera
+/// view consumes its own trace.
+///
+/// `view_traces` is indexed like `views` before ordering is resolved, so the
+/// caller must supply one entry per input view. A view whose entry is `None`
+/// composites without running GI; it never borrows another view's trace.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_surface_view_graph_with_view_traces(
+    output: &RenderTarget,
+    manual: &RenderQueues,
+    functions: &DrawFunctions,
+    lighting: Option<LightingGpuPass>,
+    view_traces: &mut [Option<TraceGraphRecorder>],
+    views: &[SurfaceViewGraphInput<'_>],
+    external_views: &FrameGraphTextureImports,
+    fabric_frame: Option<&crate::fabric_frame::ExtractedRenderFabricFrame>,
+    fabric_device: Option<&mut crate::fabric_frame::NativeRenderFabricDevice>,
+    taa_output: crate::TaaOutput,
+    shadow: Option<crate::frame::ShadowGraphContext<'_>>,
+) -> Result<PreparedSurfaceViewGraph, SurfaceViewGraphError> {
+    assert_eq!(
+        view_traces.len(),
+        views.len(),
+        "one trace slot per input view"
+    );
+    prepare_surface_view_graph_inner(
+        output,
+        manual,
+        functions,
+        lighting,
+        None,
+        Some(view_traces),
+        views,
+        external_views,
+        fabric_frame,
+        fabric_device,
+        taa_output,
+        shadow,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_surface_view_graph_inner(
+    output: &RenderTarget,
+    manual: &RenderQueues,
+    functions: &DrawFunctions,
+    lighting: Option<LightingGpuPass>,
+    trace: Option<TraceGraphRecorder>,
+    view_traces: Option<&mut [Option<TraceGraphRecorder>]>,
+    views: &[SurfaceViewGraphInput<'_>],
+    external_views: &FrameGraphTextureImports,
+    fabric_frame: Option<&crate::fabric_frame::ExtractedRenderFabricFrame>,
+    fabric_device: Option<&mut crate::fabric_frame::NativeRenderFabricDevice>,
+    taa_output: crate::TaaOutput,
+    shadow: Option<crate::frame::ShadowGraphContext<'_>>,
+) -> Result<PreparedSurfaceViewGraph, SurfaceViewGraphError> {
+    let mut view_traces = view_traces;
     let mut ordered: Vec<_> = views.iter().collect();
     ordered.sort_by_key(|view| (view.order, view.camera.index(), view.camera.generation()));
     let mut identities = BTreeSet::new();
@@ -265,13 +386,24 @@ pub(crate) fn prepare_surface_view_graph_with_fabric(
     let mut textures = BTreeMap::new();
     let mut fabric_device = fabric_device;
     let mut used_lighting = lighting.is_some();
+    let per_view = view_traces.is_some();
     // A camera-only lighting plan must see its trace on that first camera,
     // rather than consuming the trace in an unrelated unlit manual target.
-    let manual_trace = if lighting.is_some() || first_lighting.is_none() {
+    // In per-view mode the manual target owns no view, so it never traces and
+    // never dispatches GI: the cameras do both for themselves.
+    let manual_trace = if per_view {
+        None
+    } else if lighting.is_some() || first_lighting.is_none() {
         trace.clone()
     } else {
         None
     };
+    let mut manual_lighting = lighting;
+    if per_view {
+        if let Some(pass) = manual_lighting.as_mut() {
+            pass.run_gi = false;
+        }
+    }
     let appended = append_target_graph(
         &mut graph,
         &mut buffers,
@@ -279,7 +411,7 @@ pub(crate) fn prepare_surface_view_graph_with_fabric(
         output,
         manual,
         functions,
-        lighting,
+        manual_lighting,
         manual_trace,
         None,
         ClearMode::ColorAndDepth,
@@ -293,16 +425,37 @@ pub(crate) fn prepare_surface_view_graph_with_fabric(
     let depth = appended.depth;
     let mut stages = SurfaceViewGraphStages::new(appended.stages);
     let mut camera_outputs = Vec::with_capacity(ordered.len());
-    for (view, (resolved_camera, clear)) in ordered.into_iter().zip(resolved_clears) {
+    for (index, (view, (resolved_camera, clear))) in
+        ordered.into_iter().zip(resolved_clears).enumerate()
+    {
         debug_assert_eq!(view.camera, resolved_camera);
+        // Each view consumes its own trace. The shared `trace` argument stays
+        // supported for the single-view entry points: it belongs to the first
+        // lit view only, never to every view.
+        let own_trace = match view_traces.as_mut() {
+            Some(traces) => traces
+                .get_mut(index)
+                .and_then(core::option::Option::take),
+            None if index == 0 => trace.clone(),
+            None => None,
+        };
         let (view_lighting, view_trace) = match view.lighting {
-            Some(mut pass) if used_lighting => {
-                pass.run_gi = false;
-                (Some(pass), None)
-            }
-            Some(pass) => {
+            Some(mut pass) => {
+                // The single-trace entry points keep their historical rule:
+                // the frame-global recipe is admitted once, by whichever
+                // target consumed the manual pass first. Per-view graphs give
+                // every traced camera its own recipe.
+                pass.run_gi = if per_view {
+                    own_trace.is_some()
+                } else {
+                    pass.run_gi && !used_lighting
+                };
                 used_lighting = true;
-                (Some(pass), trace.clone())
+                // A refused recipe must not carry a trace: `FrameGraphStages`
+                // couples the two, and an unpaired trace would claim a host
+                // dispatch the graph never records.
+                let admitted_trace = if pass.run_gi { own_trace } else { None };
+                (Some(pass), admitted_trace)
             }
             None => (None, None),
         };
@@ -677,15 +830,18 @@ fn validate_lighting(
         return Err(SurfaceViewGraphError::MissingCompositeBinding(camera));
     }
     if let Some(shared) = *first {
+        // Views share one published scene snapshot (parameters, lights,
+        // candidates, surfaces and radiance) and the same kernels, but each
+        // view owns its GI output stream: `gi_output` and `gi_bind_group` are
+        // deliberately absent from this comparison so two cameras cannot be
+        // rejected for tracing and compositing their own reservoirs.
         if [
-            pass.gi_output,
             pass.params,
             pass.lights,
             pass.candidates,
             pass.surfaces,
             pass.radiance,
         ] != [
-            shared.gi_output,
             shared.params,
             shared.lights,
             shared.candidates,
@@ -695,7 +851,6 @@ fn validate_lighting(
             || pass.run_direct != shared.run_direct
             || pass.candidate_source != shared.candidate_source
             || pass.gi_pipeline != shared.gi_pipeline
-            || pass.gi_bind_group != shared.gi_bind_group
             || pass.composite_pipeline != shared.composite_pipeline
             || pass.composite_static_layout != shared.composite_static_layout
             || pass.composite_target_layout != shared.composite_target_layout

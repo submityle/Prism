@@ -351,7 +351,10 @@ impl LightingTraceState {
         let mut traces = Vec::with_capacity(frame.views.len());
         let mut traced_views = 0usize;
         let mut traced_rays = 0u32;
-        let mut last_status = TracePreparationStatus::Disabled;
+        // A frame with no views leaves the previous status alone: the trace
+        // state must keep reporting the last real failure instead of decaying
+        // to Disabled just because nothing was requested.
+        let mut last_status = self.status;
 
         for request in frame.views {
             let key = request.key;
@@ -464,6 +467,21 @@ impl LightingTraceState {
         } else {
             last_status
         };
+        // GI viewport feedback is a single frame-global region: every traced
+        // view samples the same secondary table, so the first admitted trace
+        // publishes it. Without this the VT fine page demand never sees a GI
+        // sample and the frame silently stalls on coarse residency.
+        self.gi_feedback = traces.iter().find_map(|view| {
+            view.recorder.as_ref().and_then(|recorder| {
+                gi_feedback::GiFeedbackPublication::new(
+                    recorder.clone(),
+                    Arc::clone(&frame.device),
+                    frame.frame_index,
+                    frame.device_generation,
+                )
+                .map(Arc::new)
+            })
+        });
         self.diagnostics = diagnostics;
         GiFrameTrace {
             diagnostics: self.diagnostics.clone(),

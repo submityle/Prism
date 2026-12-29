@@ -26,7 +26,7 @@ use crate::lighting::{
     ExtractedLightingInputs, LightingAreaInput, LightingDirectionalInput, LightingGiCandidateInput,
     LightingPunctualInput, LightingSurfaceInput, NativeStylizedParams,
 };
-use crate::lighting_trace_gpu::TracePreparationError;
+use crate::lighting_trace_gpu::{GiViewKey, TracePreparationError};
 use crate::material::DEFAULT_TEXTURE_HEAP_CAPACITY as MATERIAL_TEXTURE_HEAP_CAPACITY;
 use crate::target::RenderTarget;
 
@@ -6035,6 +6035,8 @@ pub struct LightingGpuBundle {
     /// GI pipeline and bind group.
     pub gi_pipeline: prism_render_driver::ComputePipelineId,
     pub gi_bind_group: prism_render_driver::BindGroupId,
+    /// Layout of the GI dispatch group, shared by every per-view output lane.
+    pub gi_layout: BindGroupLayoutId,
     /// Composite pipeline and bind group.
     pub composite_pipeline: prism_render_driver::ComputePipelineId,
     /// Shared pipeline layout for both the builtin and linked registered
@@ -6500,6 +6502,8 @@ where
     radiance_upload: Mutex<RadianceUploadCache>,
     light_upload: Mutex<LightUploadCache>,
     composite_targets: Mutex<CompositeTargetCache>,
+    /// Per-view GI output streams for the current bundle and device.
+    view_lanes: Mutex<GiViewLaneCache>,
     composite_material_resources: Mutex<Option<LightingCompositeMaterialResourceIds>>,
     composite_texture_owner:
         Mutex<Option<Arc<crate::material::NativeMaterialTextureBindingOwner>>>,
@@ -6567,7 +6571,11 @@ struct CompositeTargetCache {
     device_generation: Option<u64>,
     device: Option<Arc<dyn RenderDevice + Send + Sync>>,
     groups: BTreeMap<CompositeTargetKey, BindGroupId>,
-    camera_groups: BTreeMap<(CompositeTargetKey, [u32; 3]), (BindGroupId, BufferId)>,
+    // The per-view GI output is embedded in the static group, so the view key
+    // is part of the cache identity: one view must never composite another
+    // view's reservoir output.
+    camera_groups:
+        BTreeMap<(CompositeTargetKey, [u32; 3], Option<GiViewKey>), (BindGroupId, BufferId)>,
     /// Reflection revision the cached camera groups were built for; a change
     /// invalidates all of them because they embed cube views and the uniform.
     reflection_revision: Option<u64>,
@@ -6587,6 +6595,22 @@ struct CompositeTargetCache {
     material_group: Option<BindGroupId>,
     material_owner: Option<Arc<crate::material::NativeMaterialTextureBindingOwner>>,
     registered_pipeline: Option<RegisteredCompositePipeline>,
+}
+
+/// One per-view GI output stream: the buffer the GI dispatch writes and the
+/// composite reads, plus the group that binds it to the shared frame scene.
+struct GiViewLane {
+    output: prism_render_driver::BufferId,
+    bind_group: prism_render_driver::BindGroupId,
+}
+
+/// Per-view GI output lanes, owned per device and per lighting bundle.
+#[derive(Default)]
+struct GiViewLaneCache {
+    bundle: Option<Arc<LightingGpuBundle>>,
+    device_generation: Option<u64>,
+    device: Option<Arc<dyn RenderDevice + Send + Sync>>,
+    lanes: BTreeMap<GiViewKey, GiViewLane>,
 }
 
 struct RegisteredCompositePipeline {
@@ -6632,7 +6656,7 @@ impl CompositeTargetCache {
             .camera_groups
             .keys()
             .copied()
-            .filter(|(target_key, _)| *target_key == key)
+            .filter(|(target_key, _, _)| *target_key == key)
             .collect::<Vec<_>>();
         for camera_key in camera_keys {
             if let Some((group, buffer)) = self.camera_groups.remove(&camera_key) {
@@ -7111,6 +7135,7 @@ where
             radiance_upload: Mutex::new(RadianceUploadCache::default()),
             light_upload: Mutex::new(LightUploadCache::default()),
             composite_targets: Mutex::new(CompositeTargetCache::default()),
+            view_lanes: Mutex::new(GiViewLaneCache::default()),
             composite_material_resources: Mutex::new(None),
             composite_texture_owner: Mutex::new(None),
             shadow: crate::shadow::ShadowGpuResources::new(),
@@ -7451,6 +7476,7 @@ where
         target: &RenderTarget,
         runtime: &RenderRuntime<I>,
         camera_view_position: [f32; 3],
+        view: Option<GiViewKey>,
     ) -> Option<LightingGpuPass>
     where
         I::Device: Send + Sync + 'static,
@@ -7480,7 +7506,10 @@ where
             height: key.height,
         })
         .ok()?;
-        let mut pass = self.pass(plan)?;
+        let mut pass = match view {
+            Some(view) => self.pass_for_view(plan, view)?,
+            None => self.pass(plan)?,
+        };
         let bundle = self.bundle.current();
         let device = runtime.device_handle();
         let device_dyn: Arc<dyn RenderDevice + Send + Sync> = device.clone();
@@ -7493,7 +7522,7 @@ where
         let (reflection, reflection_fallback) = self.reflection.sync(runtime.queue(), &bundle.reflection);
         pass.reflection = reflection;
         pass.reflection_fallback = reflection_fallback;
-        let camera_key = (key, camera_view_position.map(f32::to_bits));
+        let camera_key = (key, camera_view_position.map(f32::to_bits), view);
         let mut cache = self
             .composite_targets
             .lock()
@@ -7617,6 +7646,59 @@ where
         I::Device: Send + Sync + 'static,
         I::Queue: FrameSync,
     {
+        self.target_pass_impl(
+            plan,
+            target,
+            runtime,
+            camera_view_position,
+            buffers,
+            registered_response_wgsl,
+            None,
+        )
+    }
+
+    /// Returns the target-aware pass of one GI view, compositing that view's own
+    /// reservoir output lane instead of the frame-global one.
+    pub(crate) fn target_pass_for_view(
+        &self,
+        plan: &LightingPlan,
+        view: GiViewKey,
+        target: &RenderTarget,
+        runtime: &RenderRuntime<I>,
+        camera_view_position: [f32; 3],
+        buffers: LightingCompositeMaterialBuffers,
+        registered_response_wgsl: Option<&str>,
+    ) -> Option<LightingGpuPass>
+    where
+        I::Device: Send + Sync + 'static,
+        I::Queue: FrameSync,
+    {
+        self.target_pass_impl(
+            plan,
+            target,
+            runtime,
+            camera_view_position,
+            buffers,
+            registered_response_wgsl,
+            Some(view),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn target_pass_impl(
+        &self,
+        plan: &LightingPlan,
+        target: &RenderTarget,
+        runtime: &RenderRuntime<I>,
+        camera_view_position: [f32; 3],
+        buffers: LightingCompositeMaterialBuffers,
+        registered_response_wgsl: Option<&str>,
+        view: Option<GiViewKey>,
+    ) -> Option<LightingGpuPass>
+    where
+        I::Device: Send + Sync + 'static,
+        I::Queue: FrameSync,
+    {
         let configured_resources = self
             .composite_material_resources
             .lock()
@@ -7628,7 +7710,8 @@ where
             .filter(|resources| validate_composite_material_resources(*resources).is_ok())?;
         validate_composite_material_generation(buffers, composite_material_resources).ok()?;
         validate_material_buffers(buffers).ok()?;
-        let mut pass = self.target_pass_core(plan, target, runtime, camera_view_position)?;
+        let mut pass =
+            self.target_pass_core(plan, target, runtime, camera_view_position, view)?;
         let device = runtime.device_handle();
         pass.composite_material_resources = Some(composite_material_resources);
         let device_owner: Arc<dyn RenderDevice + Send + Sync> = device.clone();
@@ -7844,6 +7927,110 @@ where
     #[must_use]
     pub fn gi_output_buffer(&self) -> prism_render_driver::BufferId {
         self.bundle.current().gi_output
+    }
+
+    /// Allocates one GI output lane per requested view, reusing existing lanes.
+    ///
+    /// The candidate, surface and parameter buffers stay frame-global: every
+    /// view traces the same published scene snapshot, so one upload per frame
+    /// is enough. The reservoir output does *not*: a view must composite its
+    /// own trace, never whatever view happened to dispatch last. Lanes of views
+    /// that disappeared are retired after the work that may still read them
+    /// completes, and a device or bundle replacement drops them without issuing
+    /// destruction against the old device.
+    pub(crate) fn prepare_view_lanes(&self, views: &[GiViewKey], runtime: &RenderRuntime<I>)
+    where
+        I::Device: Send + Sync + 'static,
+        I::Queue: FrameSync,
+    {
+        let bundle = self.bundle.current();
+        let device_dyn: Arc<dyn RenderDevice + Send + Sync> = runtime.device_handle();
+        let generation = runtime.device_generation();
+        let mut cache = self
+            .view_lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation_changed = cache.device_generation != Some(generation)
+            || !cache
+                .device
+                .as_ref()
+                .is_some_and(|owner| Arc::ptr_eq(owner, &device_dyn));
+        if generation_changed {
+            // The old device owns its lane objects; recovery must not destroy
+            // them through the replacement device.
+            cache.lanes.clear();
+            cache.bundle = None;
+            cache.device = Some(Arc::clone(&device_dyn));
+            cache.device_generation = Some(generation);
+        }
+        let mut retired: Vec<GiViewLane> = Vec::new();
+        if !cache
+            .bundle
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, &bundle))
+        {
+            cache.bundle = Some(Arc::clone(&bundle));
+            let dropped = core::mem::take(&mut cache.lanes);
+            retired.extend(dropped.into_iter().map(|(_, lane)| lane));
+        }
+        let absent: Vec<GiViewKey> = cache
+            .lanes
+            .keys()
+            .copied()
+            .filter(|key| !views.contains(key))
+            .collect();
+        for key in absent {
+            if let Some(lane) = cache.lanes.remove(&key) {
+                retired.push(lane);
+            }
+        }
+        for key in views {
+            if cache.lanes.contains_key(key) {
+                continue;
+            }
+            let output = device_dyn.create_buffer(&BufferDescriptor::new(
+                OUTPUT_BYTES,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            ));
+            runtime.queue().write_buffer(output, 0, &ZERO_OUTPUT);
+            let bind_group = device_dyn.create_bind_group(&BindGroupDescriptor {
+                label: Some("lighting-gi-view-bind-group".into()),
+                layout: Some(bundle.gi_layout),
+                entries: vec![
+                    buffer_binding(0, output, OUTPUT_BYTES),
+                    buffer_binding(1, bundle.params, PARAM_BYTES),
+                    buffer_binding(2, bundle.candidates, GI_CANDIDATE_BYTES),
+                    buffer_binding(3, bundle.surfaces, SURFACE_BYTES),
+                ],
+            });
+            cache.lanes.insert(*key, GiViewLane { output, bind_group });
+        }
+        drop(cache);
+        if !retired.is_empty() {
+            let device = Arc::clone(&device_dyn);
+            runtime.queue().on_submitted_work_done(Box::new(move || {
+                for lane in retired {
+                    device.destroy_bind_group(lane.bind_group);
+                    device.destroy_buffer(lane.output);
+                }
+            }));
+        }
+    }
+
+    /// Returns the GI pass of one view, bound to that view's output lane.
+    ///
+    /// Returns `None` when the view has no lane yet, so a caller can never
+    /// silently composite a frame-global buffer in place of a missing view.
+    pub(crate) fn pass_for_view(&self, plan: &LightingPlan, view: GiViewKey) -> Option<LightingGpuPass> {
+        let mut pass = self.pass(plan)?;
+        let cache = self
+            .view_lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lane = cache.lanes.get(&view)?;
+        pass.gi_output = lane.output;
+        pass.gi_bind_group = lane.bind_group;
+        Some(pass)
     }
 }
 
@@ -9823,6 +10010,7 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         radiance,
         gi_pipeline,
         gi_bind_group,
+        gi_layout,
         composite_pipeline,
         composite_pipeline_layout,
         surface_identity_pipeline,

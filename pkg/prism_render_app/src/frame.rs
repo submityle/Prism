@@ -31,9 +31,15 @@ use crate::target::RenderTarget;
 use prism_camera::ClearMode;
 
 mod surface_views;
+
+// The accounting invariant is exercised by unit tests that live outside this
+// module, so the helper is only reachable inside the test build.
+#[cfg(test)]
+pub(crate) use surface_views::assert_lighting_accounting;
 pub(crate) use surface_views::{
     finalize_surface_view_graph, prepare_surface_view_graph,
-    prepare_surface_view_graph_with_fabric, PreparedSurfaceViewGraph, SurfaceViewGraphError,
+    prepare_surface_view_graph_with_fabric, prepare_surface_view_graph_with_view_traces,
+    PreparedSurfaceViewGraph, SurfaceViewGraphError,
     SurfaceViewGraphInput, SurfaceViewGraphStages,
 };
 

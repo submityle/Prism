@@ -739,21 +739,77 @@ pub(crate) fn execute_frame<I>(
             });
     let trace_device: std::sync::Arc<dyn prism_render_driver::RenderDevice + Send + Sync> =
         runtime.device_handle();
-    let trace = trace_gpu.prepare_with_material_evaluator(
-        (plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu)
-            .then_some(inputs.trace_scene.as_ref())
-            .flatten(),
-        &inputs.surfaces,
-        record.frame_index,
-        runtime.device_generation(),
-        trace_device,
-        runtime.queue(),
-        lighting_plan_pass
-            .filter(|pass| pass.run_gi)
-            .map(crate::lighting_gpu::LightingGpuPass::gi_candidate_target),
+    // One trace request per camera view. Every lit view owns its ray batch, its
+    // candidate build and its GI output; the published scene snapshot and the
+    // receiver list stay frame-global because the host still publishes one
+    // receiver set per frame (per-view receiver publication is separate work).
+    let gi_revision = inputs
+        .trace_scene
+        .as_ref()
+        .map_or(0, |input| input.radiance_revision);
+    let mut view_keys: Vec<(_, crate::lighting_trace_gpu::GiViewKey)> = Vec::new();
+    for camera in cameras.iter() {
+        let entity = camera.camera();
+        if view_keys.iter().any(|(existing, _)| *existing == entity) {
+            continue;
+        }
+        view_keys.push((
+            entity,
+            crate::lighting_trace_gpu::GiViewKey::new(entity, gi_revision),
+        ));
+    }
+    let trace_scene = (plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu)
+        .then_some(inputs.trace_scene.as_ref())
+        .flatten();
+    let candidate_target = lighting_plan_pass
+        .filter(|pass| pass.run_gi)
+        .map(crate::lighting_gpu::LightingGpuPass::gi_candidate_target);
+    let mut trace_requests: Vec<crate::lighting_trace_gpu::GiViewRequest<'_>> = view_keys
+        .iter()
+        .map(|(_, key)| crate::lighting_trace_gpu::GiViewRequest {
+            key: *key,
+            input: trace_scene,
+            surfaces: &inputs.surfaces,
+            candidate_target,
+            receiver_context,
+        })
+        .collect();
+    if trace_requests.is_empty() && (trace_scene.is_some() || receiver_context.is_some()) {
+        // A frame with no camera views still has to validate the published
+        // trace snapshot and its receiver coverage: failing closed is a frame
+        // property, not a per-view one. The implicit view owns no output, so
+        // it can only report a status and never dispatches.
+        trace_requests.push(crate::lighting_trace_gpu::GiViewRequest {
+            key: crate::lighting_trace_gpu::GiViewKey::IMPLICIT,
+            input: trace_scene,
+            surfaces: &inputs.surfaces,
+            candidate_target,
+            receiver_context,
+        });
+    }
+    let frame_trace = trace_gpu.prepare_views(crate::lighting_trace_gpu::GiFrameInput {
+        views: &trace_requests,
+        frame_index: record.frame_index,
+        device_generation: runtime.device_generation(),
+        device: trace_device,
+        queue: runtime.queue(),
         material_evaluator,
-        receiver_context,
-    );
+        budget: crate::lighting_trace_gpu::GiViewBudget::default(),
+    });
+    if lighting_plan_pass.is_some_and(|pass| pass.run_gi) {
+        let lanes: Vec<_> = view_keys.iter().map(|(_, key)| *key).collect();
+        lighting_gpu.prepare_view_lanes(&lanes, runtime);
+    }
+    let mut view_recorders: std::collections::BTreeMap<
+        crate::lighting_trace_gpu::GiViewKey,
+        crate::lighting_trace_gpu::TraceGraphRecorder,
+    > = std::collections::BTreeMap::new();
+    for view in &frame_trace.views {
+        if let Some(recorder) = view.recorder.clone() {
+            view_recorders.insert(view.key, recorder);
+        }
+    }
+    let trace = view_recorders.values().next().cloned();
     if plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu
         && lighting_plan_pass.is_some_and(|pass| pass.run_gi)
         && trace.is_none()
@@ -791,51 +847,106 @@ pub(crate) fn execute_frame<I>(
             continue;
         };
         let lighting_pass_error = std::cell::Cell::new(false);
-        let view_inputs: Vec<_> = selected
-            .iter()
-            .filter_map(|camera| {
-                let extent = crate::surface_view_targets::surface_view_render_extent(
-                    camera.surface.viewport,
-                    camera.surface.resolution_scale,
-                );
-                let key = SurfaceViewTargetKey::new(
-                    camera.camera(),
-                    SurfaceViewOutput::Offscreen(handle.route_id()),
-                    extent,
-                );
-                let target = camera_targets.get(runtime, key)?;
-                Some(frame::SurfaceViewGraphInput {
-                    camera: camera.camera(),
-                    order: camera.surface.order,
-                    clear: camera.surface.clear,
-                    viewport: camera.surface.viewport,
-                    exposure_stops: camera.surface.exposure_stops,
-                    target,
-                    surface: camera.surface,
-                    queues: &camera.queues,
-                    lighting: composite_material_bindings
-                        .as_ref()
-                        .copied()
-                        .and_then(|bindings| match lighting_gpu.target_pass(
+        let mut view_inputs = Vec::with_capacity(selected.len());
+        let mut view_traces = Vec::with_capacity(selected.len());
+        // A view traces and dispatches GI once per graph: a second target of
+        // the same camera composites from the same view output instead of
+        // repeating the recipe.
+        let mut claimed_views: Vec<crate::lighting_trace_gpu::GiViewKey> = Vec::new();
+        for camera in &selected {
+            let extent = crate::surface_view_targets::surface_view_render_extent(
+                camera.surface.viewport,
+                camera.surface.resolution_scale,
+            );
+            let key = SurfaceViewTargetKey::new(
+                camera.camera(),
+                SurfaceViewOutput::Offscreen(handle.route_id()),
+                extent,
+            );
+            let Some(target) = camera_targets.get(runtime, key) else {
+                continue;
+            };
+            let view_key = view_keys
+                .iter()
+                .find_map(|(entity, view_key)| (*entity == camera.camera()).then_some(*view_key));
+            let already_claimed =
+                view_key.is_some_and(|view_key| claimed_views.contains(&view_key));
+            if let Some(view_key) = view_key {
+                if !already_claimed {
+                    claimed_views.push(view_key);
+                }
+            }
+            let recorder = if already_claimed {
+                None
+            } else {
+                view_key.and_then(|view_key| view_recorders.get(&view_key).cloned())
+            };
+            let lighting = composite_material_bindings
+                .as_ref()
+                .copied()
+                .and_then(|bindings| {
+                    let admitted = match (view_key, recorder.as_ref()) {
+                        // Every admitted view reads its own output lane, even
+                        // when a sibling target already dispatched this view's
+                        // recipe.
+                        (Some(view_key), _) => lighting_gpu.target_pass_for_view(
+                            &plan.plan,
+                            view_key,
+                            target,
+                            runtime,
+                            camera.surface.view_position,
+                            bindings,
+                            registered_response_wgsl.as_deref(),
+                        ),
+                        _ => lighting_gpu.target_pass(
                             &plan.plan,
                             target,
                             runtime,
                             camera.surface.view_position,
                             bindings,
                             registered_response_wgsl.as_deref(),
-                        ) {
-                            Some(pass) => Some(pass),
-                            None if lighting_pass_required => {
-                                lighting_pass_error.set(true);
-                                None
-                            }
-                            None => None,
-                        }),
-                    upscale_pipeline,
-                    upscale_bindings,
-                })
-            })
-            .collect();
+                        ),
+                    };
+                    match admitted {
+                        Some(pass) => Some(pass),
+                        None if lighting_pass_required => {
+                            lighting_pass_error.set(true);
+                            None
+                        }
+                        None => None,
+                    }
+                });
+            // A view with no trace of its own cannot admit the GI recipe: the
+            // graph would record a dispatch whose host trace is missing. It
+            // degrades to direct-only and stays visible in the view
+            // diagnostics instead of silently reading another view's output.
+            let mut lighting = lighting;
+            if let Some(pass) = lighting.as_mut() {
+                let needs_host_trace = pass.run_gi
+                    && plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu;
+                if already_claimed || (needs_host_trace && recorder.is_none()) {
+                    pass.run_gi = false;
+                }
+            }
+            // Only a view whose pass actually runs GI keeps a trace: handing a
+            // trace to a pass with `run_gi == false` would make the graph count
+            // a dispatch that never happens.
+            let traces_gi = lighting.is_some_and(|pass| pass.run_gi);
+            view_traces.push(if traces_gi { recorder } else { None });
+            view_inputs.push(frame::SurfaceViewGraphInput {
+                camera: camera.camera(),
+                order: camera.surface.order,
+                clear: camera.surface.clear,
+                viewport: camera.surface.viewport,
+                exposure_stops: camera.surface.exposure_stops,
+                target,
+                surface: camera.surface,
+                queues: &camera.queues,
+                lighting,
+                upscale_pipeline,
+                upscale_bindings,
+            });
+        }
         if lighting_pass_error.get() {
             texture_targets.publish_receipt(crate::target::TextureTargetReceipt {
                 handle,
@@ -897,12 +1008,12 @@ pub(crate) fn execute_frame<I>(
             registry: &scene,
             resources: lighting_gpu.shadow(),
         };
-        let mut prepared = match frame::prepare_surface_view_graph_with_fabric(
+        let mut prepared = match frame::prepare_surface_view_graph_with_view_traces(
             &output_target,
             &queues,
             &functions,
             lighting_pass,
-            trace.clone(),
+            &mut view_traces,
             &view_inputs,
             &frame_texture_imports,
             fabric_frame.as_deref(),
