@@ -427,14 +427,26 @@ fn emit_dag_transport(
         }
         // A glinted interface narrows a fraction of its micro-surface to
         // `alpha * scale`. The narrowed alpha, its `alpha^2 - 1` lobe parameter
-        // and its perceptual root are compile-time scalings of the filtered
+        // and the mixture roughness are compile-time scalings of the filtered
         // alpha, so they are hoisted here and only `select`ed per branch; the
         // isolated glint sub-lobe carries no variance filter of its own, which
         // is the one deliberate approximation of the emitted form.
+        //
+        // `layer_gr` is the *mixture* roughness the shared energy integrals
+        // see. The per-branch lobe table splits its eight samples between the
+        // two sub-lobes, so a branch-local weight would scale the same
+        // interface by two different energies depending on the branch index;
+        // the reference evaluator collapses the mixture to
+        // `sqrt((1 - d) * alpha + d * alpha * scale)` for exactly the
+        // integrals (`branch_weight_roughness`) and lights the lobe itself from
+        // the two-scale convex combination, and this register is that same
+        // scalar.
         if let Some(glint) = layer.glint {
             let scale = glint.scale;
+            let base = 1.0 - glint.density;
+            let narrowed = glint.density;
             out.push_str(&format!(
-                "let layer_ga{node}=max(layer_ma{node}*{scale:?},1.0e-4);let layer_gd{node}=layer_ga{node}*layer_ga{node}-1.0;let layer_gf{node}=sqrt(layer_ga{node});\n"
+                "let layer_ga{node}=max(layer_ma{node}*{scale:?},1.0e-4);let layer_gd{node}=layer_ga{node}*layer_ga{node}-1.0;let layer_gr{node}=sqrt({base:?}*layer_ma{node}+{narrowed:?}*layer_ga{node});\n"
             ));
             if !layer.anisotropy.is_isotropic() {
                 let aspect = crate::rough_transport::anisotropy_aspect(layer.anisotropy.anisotropy);
@@ -778,7 +790,7 @@ impl<'a> DagEmitter<'a> {
             if let Some(glint) = layer.glint {
                 let inv_branches = 1.0 / layer.branches as f64;
                 out.push_str(&format!(
-                    "let layer_gt{child}=((f32(layer_b{child})+0.5)*{inv_branches:?})<{density:?};let layer_sm{child}=select(layer_md{node},layer_gd{node},layer_gt{child});let layer_sfr{child}=select(layer_fr{j},layer_gf{node},layer_gt{child});",
+                    "let layer_gt{child}=((f32(layer_b{child})+0.5)*{inv_branches:?})<{density:?};let layer_sm{child}=select(layer_md{node},layer_gd{node},layer_gt{child});",
                     density = glint.density
                 ));
                 if !layer.anisotropy.is_isotropic() {
@@ -811,11 +823,14 @@ impl<'a> DagEmitter<'a> {
                     &ay,
                 )
             };
-            // The branch weight integrates the same lobe the branch sampled, so
-            // a glint branch passes the narrowed perceptual roughness instead of
-            // the authored one.
+            // The branch weight does *not* integrate the sub-lobe the branch
+            // sampled: a glinted interface passes the mixture roughness the
+            // reference evaluator's shared integrals use, so the sub-lobe split
+            // stays a quadrature decision inside one interface. Letting it
+            // rescale the branch energy would make the same interface transmit
+            // two different amounts depending on the branch index.
             let weight_roughness = if layer.glint.is_some() {
-                format!("layer_sfr{child}")
+                format!("layer_gr{node}")
             } else {
                 format!("layer_fr{j}")
             };
@@ -1070,8 +1085,11 @@ impl<'a> DagEmitter<'a> {
         let view_weight_roughness = if layer.branches <= 1 {
             roughness.clone()
         } else if layer.glint.is_some() {
-            // A glint branch integrates the narrowed sub-lobe it sampled.
-            format!("layer_l_sfr{child}")
+            // The glint mixture's shared-integral roughness, exactly like the
+            // view pass: the sub-lobe split decides *where* a branch samples,
+            // never how much energy the interface transmits.
+            let node = layer.node;
+            format!("layer_gr{node}")
         } else {
             format!("layer_fr{j}")
         };
@@ -1092,7 +1110,7 @@ impl<'a> DagEmitter<'a> {
             if let Some(glint) = layer.glint {
                 let inv_branches = 1.0 / layer.branches as f64;
                 out.push_str(&format!(
-                    "let layer_l_gt{child}=((f32(layer_lb{child})+0.5)*{inv_branches:?})<{density:?};let layer_l_sm{child}=select(layer_md{node},layer_gd{node},layer_l_gt{child});let layer_l_sfr{child}=select(layer_fr{j},layer_gf{node},layer_l_gt{child});",
+                    "let layer_l_gt{child}=((f32(layer_lb{child})+0.5)*{inv_branches:?})<{density:?};let layer_l_sm{child}=select(layer_md{node},layer_gd{node},layer_l_gt{child});",
                     density = glint.density
                 ));
                 if !layer.anisotropy.is_isotropic() {

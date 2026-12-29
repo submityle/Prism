@@ -1960,7 +1960,7 @@ fn glint_free_and_identity_glint_stacks_keep_their_hashes_and_bytes() {
             validate_static_rough_source(&reference),
             "{count}-layer identity glint changed the static body"
         );
-        for forbidden in ["layer_gd", "layer_gt", "layer_rgr", "layer_sfr"] {
+        for forbidden in ["layer_gd", "layer_gt", "layer_gr", "layer_rgr", "layer_sfr"] {
             assert!(
                 !bound.contains(forbidden),
                 "{count}-layer identity glint emitted {forbidden}"
@@ -2051,6 +2051,24 @@ fn glinted_interfaces_compile_valid_bounded_wgsl() {
                     assert!(
                         bound.contains(",layer_gd"),
                         "{layers}-layer {label} d={density}: narrowed lobe parameter exists"
+                    );
+                    // Every weight call integrates the *mixture*, never the
+                    // sub-lobe a branch happened to sample: the stratified
+                    // split decides where a branch samples, not how much
+                    // energy the interface transmits.
+                    assert_eq!(
+                        bound.matches("let layer_gr").count(),
+                        layers,
+                        "{layers}-layer {label} d={density}: mixture roughness register"
+                    );
+                    assert_eq!(
+                        bound.matches(",layer_gr").count(),
+                        3 * layers,
+                        "{layers}-layer {label} d={density}: weight calls use the mixture"
+                    );
+                    assert!(
+                        !bound.contains(",layer_sfr"),
+                        "{layers}-layer {label} d={density}: a branch is charged its sub-lobe roughness"
                     );
                 }
                 assert!(
