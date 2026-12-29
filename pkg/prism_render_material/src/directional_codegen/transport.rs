@@ -327,7 +327,8 @@ fn resolve_layers(
             // branches of that interface and weights each by `1 / count`, so a
             // GPU loop with a different trip count integrates a different
             // quadrature of the same surface. A general DAG budgets nonlinear
-            // interfaces down to 1/2/4 lobes (`MAX_EXPANDED_SCOPES`,
+            // interfaces down to 1/2/4 lobes by one uniform halving step over
+            // every interface (`MAX_EXPANDED_SCOPES`,
             // `MAX_STATIC_EXPANDED_NODES`); a linear stack keeps all eight. The
             // fallback only covers a `Layer` node the plan never reached (it is
             // unreachable from the root, so its emitted body is dead), and it

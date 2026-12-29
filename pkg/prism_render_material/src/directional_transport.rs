@@ -65,10 +65,11 @@ pub struct TransportScope {
     /// `ROUGH_LOBE_COUNT` (eight) branches; general DAGs receive a
     /// deterministic budgeted branch count in the CPU plan (see
     /// `DirectionalTransportPlan::interface_lobes`, one of `1`, `2`, `4`, `8`).
-    /// Codegen ignores that number and always emits an eight-iteration runtime
-    /// loop, so this value is a reference/cost figure rather than the GPU trip
-    /// count. Their lobe normals are evaluated at runtime from the interface
-    /// roughness input.
+    /// Codegen follows the same allocation: the emitted `layer_b*`/`layer_lb*`
+    /// loops iterate exactly `branch_count` times and a budgeted interface
+    /// recomputes the CPU strided sample coordinates `(index + 0.5) / count`
+    /// instead of reading the baked eight-lobe table. The lobe normals are
+    /// evaluated at runtime from the interface roughness input.
     pub branch_count: usize,
 }
 
@@ -202,14 +203,15 @@ pub struct DirectionalTransportPlan {
     /// Deterministically allocated GGX branch count for each rough-capable
     /// interface node (one of `1`, `2`, `4`, `8`).
     ///
-    /// This is the **CPU/reference** allocation: it decides how many scopes the
-    /// reference expansion walks and therefore how much the compile-cost report
-    /// charges. It is *not* what codegen loops over — the runtime emitter emits
-    /// one branch loop per rough-capable interface and always uses
-    /// `ROUGH_LOBE_COUNT` (`8`) iterations, because a loop costs one body of
-    /// text regardless of its trip count. For linear layer stacks the two agree
-    /// (both eight); for general DAGs the GPU evaluates eight lobes while the
-    /// CPU plan may evaluate fewer (see the constants below).
+    /// This allocation is shared by both sides of the CPU/GPU comparison: it
+    /// decides how many scopes the reference expansion walks (and therefore how
+    /// much the compile-cost report charges) and it is also the trip count of
+    /// the emitted `layer_b*`/`layer_lb*` loops. An interface budgeted below
+    /// eight lobes emits loops that recompute the same strided quadrature
+    /// coordinates `(index + 0.5) / count` the reference walks, so both sides
+    /// evaluate the identical lobe set. Linear layer stacks keep all eight
+    /// lobes on every rough interface; general DAGs reduce every interface by
+    /// the same rule (see `DirectionalTransportPlan::compile`).
     pub interface_lobes: BTreeMap<OpticalNodeId, usize>,
     /// Index of the final evaluation.
     pub root: usize,
@@ -278,19 +280,44 @@ impl DirectionalTransportPlan {
         {
             return Err(OpticalCodegenError::SourceTooLarge);
         }
-        // General-DAG graphs lower every expanded branch into static WGSL, so
-        // an eight-lobe allocation on several interfaces can exceed the 64 KiB
-        // source budget. Shrink the outermost interfaces deterministically
-        // until the plan fits the static node budget (or only single-lobe
-        // interfaces remain, in which case the source checks decide).
+        // The general-DAG reference expansion can exceed the node budget even
+        // though the emitted loops are linear in the number of layer
+        // occurrences. Reduce the whole program by one common geometric step
+        // instead of starving a single interface: each pass halves *every*
+        // rough interface (with a floor of one lobe) and recompiles.
+        //
+        // Why this is balanced: the round-robin allocation above grows every
+        // interface by at most one doubling step more than any other, so their
+        // levels differ by at most one entering this loop. Subtracting the same
+        // level from all of them preserves that difference, so the final counts
+        // stay within one power of two (a factor of at most two) and no
+        // interface drops to 1 while another keeps 4. The price of a uniform
+        // step is that an interface may lose a level even when folding only the
+        // over-budget interface would have sufficed; that is the intended
+        // trade: equal relative resolution on every interface.
+        //
+        // Budget: `MAX_STATIC_EXPANDED_NODES` bounds `plan.nodes.len()`, one
+        // node per expanded `(source, scope)` pair. Every candidate allocation
+        // is recompiled, so the check uses the exact expansion instead of a
+        // product estimate. Halving cannot increase the expansion, so the loop
+        // is monotone and terminates.
+        //
+        // Rounding: allocations are powers of two and `count / 2` is exact, so
+        // there is nothing to round. The single-lobe floor is the last resort:
+        // if the all-ones expansion still exceeds the node budget the plan is
+        // rejected instead of being returned over the documented cap.
         let mut plan = plan;
         while plan.nodes.len() > MAX_STATIC_EXPANDED_NODES {
-            let Some(id) = order.iter().find(|id| interface_lobes[id] > 1) else {
+            if interface_lobes.values().all(|lobes| *lobes == 1) {
                 break;
-            };
-            let count = interface_lobes[id];
-            interface_lobes.insert(*id, count / 2);
+            }
+            for lobes in interface_lobes.values_mut() {
+                *lobes = (*lobes / 2).max(1);
+            }
             plan = Self::compile_with_lobes(program, max_evaluations, &interface_lobes)?;
+        }
+        if plan.nodes.len() > MAX_STATIC_EXPANDED_NODES {
+            return Err(OpticalCodegenError::SourceTooLarge);
         }
         Ok(plan)
     }
