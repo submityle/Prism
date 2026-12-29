@@ -4066,6 +4066,115 @@ L13 已经有发布门禁（`preview_for_publish` + 记录式校验），但编�
 ④ 无异步 I/O、无发布撤销、未做 GPU 侧发布（材质仍是纯 CPU 导出）；
 ⑤ clippy 门禁仍被依赖 crate `prism_render_shading` 的既有 lint 阻塞（与本轮无关）。
 
+#### 17.7.56 L17：分层传输的光谱薄膜模式（2026-12-29）
+
+L15 把薄膜干涉送进了实时分层路径，但每个膜界面只在 650/550/450 三个中心波长求一次 Airy
+响应，色散被折进三个通道中心；L16 补上了 CIE 1931 光谱积分，却只活在 CPU 侧的参考实现里。
+本段把**同一套光谱采样搬进实时分层传输**：CPU 评估器与生成的 `WGSL` 共享同一组烘焙波长、
+同一组烘焙权重、同一套 Airy 求值，研究/离线对拍与实时渲染从此用同一个膜模型。
+
+##### 17.7.56.1 采样器：等能量分位、有符号权重、逐通道归一
+
+`pkg/prism_render_material/src/spectral.rs` 新增固定采样器（无抖动、无种子，因此 CPU 与
+`WGSL` 可以逐位共享）：
+
+| 项 | 锚点 | 内容 |
+|---|---|---|
+| 采样数 | `spectral.rs:680` | `SPECTRAL_FILM_SAMPLE_COUNT = 4` |
+| 波长 | `spectral.rs:696` | `[513.6374, 545.77795, 572.97986, 609.2595]` nm |
+| 权重 | `spectral.rs:717` | `[channel][sample]`，每通道和恰为 1（见下） |
+| 生成器 | `spectral.rs:732` | `spectral_film_bake::<N>()` |
+| 求值 | `spectral.rs:774` | `spectral_film_channels` = Σ `wᵢ · film_response_at(λᵢ)`，再 clamp `[0,1]` |
+| 模式 | `spectral.rs:834` | `FilmSpectrum { ThreeChannel（默认）, Spectral }` |
+
+采样点取 `y_bar` CDF 的等**能量**中点分位 `wavelength_from_cdf((i + 0.5) / N)`，而不是等波长
+分段：视觉亮度意义上的每一层能量各有一个代表波长。代价是四个样本全落在 514–610 nm，
+红蓝两端只能靠**有符号权重外推**（`R [-0.3519, -0.0744, 0.2989, 1.1274]`、
+`G [0.4237, 0.3468, 0.2370, -0.0074]`、`B [-0.0642, 0.4328, 0.3920, 0.2394]`）。权重由
+`hero_weight(λᵢ)/N` 经 `xyz_to_linear_srgb` 转到线性 sRGB，再按理想漫反射白
+（`PERFECT_DIFFUSE_WHITE_LINEAR_SRGB`）标定，最后逐通道除以本通道权重和，因此
+“每个波长都反射 1”必定重构出 `[1,1,1]`（测试实测误差 0，容差 1e-4）。
+
+常量与生成器由 `spectral_film_bake_reproduces_the_shared_constants`（`text/unit/spectral.rs:683`）
+用 `to_bits()` 钉成位相等——常量就是生成器的输出，不是另抄的一份。
+
+在能量上，`spectral_film_channels` 先把 R 与 T 各自 clamp。因为逐波长 `R + T = 1` 且两条通道
+共用同一组权重，逐通道也是 `R + T = 1`；clamp 只会把“一侧 >1、另一侧 <0”同时推回 `(1, 0)`
+或 `(0, 1)`，和仍为 1，所以实时传输依赖的能量假设没有被破坏。测试
+`spectral_film_sampler_conserves_energy` 断言 clamp 前 `|R + T - 1| ≤ 2e-4`。
+
+##### 17.7.56.2 CPU 评估器：孪生入口 + 默认不变
+
+`pkg/prism_render_shading/src/layered.rs` 的 `CompiledLayeredResponse` 新增
+`spectrum: FilmSpectrum`（`:298`，默认 `ThreeChannel` 于 `:614`），访问器 `film_spectrum()`
+（`:623`）与 `with_film_spectrum()`（`:637`）。四个求值点做成 `_spectrum` 孪生、原签名保留
+一行转发：`map_interface_spectrum`（`:1626`）、`film_beam_spectrum`（`:1712`）、
+`interface_branch_weight_spectrum`（`:2064`）、
+`interface_reflection_beam_anisotropic_spectrum`（`:2255`）。因此全部历史测试零改动，
+三通道数值不受影响。
+
+##### 17.7.56.3 生成器与 WGSL：每 body 一组常量，四次 unroll
+
+`directional_codegen.rs:166` 新增 `DirectionalCodegenOptions { film_spectrum }`，配
+`compile_directional_optical_response_body_with`（`:182`）与
+`compile_bound_directional_response_body_with`（`:203`），旧入口以 `default()` 转发。
+`directional_codegen/transport.rs` 里 `DagEmitter` 通过 `map_helper`（`:486`）/
+`weight_helper`（`:495`）/`film_extra`（`:507`）按模式选 helper 名与额外实参；
+`emit_spectral_film_registers`（`:1104`）在每个 body 里只发一次
+`layer_film_wl/wr/wg/wb` 四个常量向量，`emit_film_fresnel`（`:1136`）在光谱分支改调
+`prism_layer_film_reflectance_spectral`。
+
+`native_layered_primitives.wgsl:301-392` 的运行时侧：`prism_layer_film_at`（单波长，镜像
+`film_response_at` 的 Closed/TIR/退化分支）、`prism_layer_film_airy`、
+`prism_layer_film_spectral`（4 次 unroll + `dot` + clamp）、
+`prism_layer_film_reflectance_spectral`、`prism_layer_film_beam_spectral`、
+`prism_layer_map_interface_film_spectral`、`prism_layer_branch_weight_film_spectral`。
+反射瓣由标量 Fresnel 换成 vec3 薄膜反射，与 L15 的接法一致。
+
+##### 17.7.56.4 体积与预算
+
+| 层数 | 三通道 transport | 光谱 transport | 三通道 bound | 光谱 bound |
+|---|---|---|---|---|
+| 2 | 19777 | 20977 | 30558 | 31758 |
+| 3 | 26937 | 28592 | 41648 | 43303 |
+| 4 | 34033 | 36143 | 52671 | **54781** |
+
+最坏 54781 B，距 64 KiB 上限余 10755 B，因此 4 个采样可以保留（试过 N=6/8，误差反而更差，
+已弃用）。光谱模式相对三通道多 6–7% 源码；`coarse` 与 `strong` 膜字节相同（界面数相同）。
+
+##### 17.7.56.5 验证证据与模式意义
+
+- **naga 30 矩阵** `spectral_filmed_stacks_validate_and_stay_inside_the_budget`
+  （`directional_codegen/tests.rs:2535`）：2 片膜（1.38/180 与 2.35/700）× 3 个层数 ×
+  2 个模式 × {static, bound} = 24 次 `parse_str` + `Validator::validate` 全过；并断言默认体
+  不含 `_spectral`/`layer_film_wl`、光谱体恰好一次 `layer_film_wl=vec4<f32>(…)`。
+- **默认路径不变**：既有 `film_free_stacks_keep_their_recorded_source_bytes` 逐字节通过，
+  另有 filmed 默认字节 pin。
+- **CPU/WGSL 算术镜像** `spectral_film_mirror_matches_the_cpu_sampler_and_separates_from_three_channels`
+  （`tests.rs:2476`）覆盖 105 个（膜 × cos × 折射率对）组合，`mirror_error = 3.725e-9`。
+- **GPU 对拍** `physical_gpu_spectral_filmed_layers_match_cpu_sampler`
+  （`lighting_gpu_directional.rs:2729`，119 s）：4 个 case（2 片膜 × static/bound），
+  `max_abs = 0.001858`、`max_rel = 0.000583`，阈值 0.003 内；同一次运行里的三通道对照与
+  CPU 逐值一致。
+- **既有三通道端到端**：`physical_gpu_filmed_layers_match_cpu_interference_response` 重跑
+  235 s 仍 12/12 通过（`max_abs = 0.003877`）。
+- **模式确实不同**：强色散膜 `(2.35, 700 nm)`、`cos = 1` 时 WGSL 算术层最大通道差 **0.4168**
+  （断言 >0.1）；GPU direct lane 上 coarse 0.0245、strong 2.4950；对 95 点参考积分，
+  strong 膜光谱误差 0.052，而三通道路径 0.245——这正是本模式存在的理由。
+
+##### 17.7.56.6 仍未完成
+
+① 蓝端是有符号外推：4 个样本全在 514–610 nm，光谱 RGB 可越出 `[0,1]`，两侧都在 clamp，
+严格能量守恒只在 clamp 前成立（2e-4 内）；根治需要按 `y_bar` 分组并在端点补采样，代价是
+更高采样数与更差的权条件数（N=6/8 实测误差 0.22/2.06，已弃用）。
+② 成本：光谱模式每界面 4 次标量 Airy（三通道是 1 次矢量），源码 +6–7%，**未做运行期性能测量**。
+③ `FilmSpectrum` 只到 `prism_render_shading` 与 codegen 选项，尚未进入资产格式、作者参数与
+编辑器面板（本轮不改这两个 crate 之外的写集）。
+④ 4 层 bound 光谱 54781 B 距上限仅 10755 B：将来提高采样数或为每界面写真名而不复用寄存器
+会超限，该约束已被测试钉住。
+⑤ 全反射（TIR）分支在 `WGSL` 里直接返回 `(1,0)`，与三通道共用代码路径，未单独为 `film_tir`
+栈跑光谱 GPU 用例。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

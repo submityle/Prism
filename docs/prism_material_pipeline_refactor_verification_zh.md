@@ -4282,3 +4282,36 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
 4. 限制：`MaterialPublishOutcome` 仍 crate 内可见（`desktop_ui.rs` 有他人改动，本轮不动）、
    两文件非目录级原子、校验运行出错时按 `validation missing` 拒绝、无异步 I/O 与发布撤销、
    clippy 仍被 `prism_render_shading` 既有 lint 阻塞。
+
+## 8.75 2026-12-29 L17 分层传输的光谱薄膜模式
+
+| 项 | 结果 |
+| --- | --- |
+| 改动 | `spectral.rs`(+190)、`lib.rs`(+16)、`directional_codegen.rs`(+41)、`transport.rs`(+147/−26)、`text/unit/spectral.rs`(+167)、`layered.rs`(+171/−?, 指令口径见下)、`layered/tests.rs`(+195)、`native_layered_primitives.wgsl`(+106)、`lighting_gpu_directional.rs`(+159)，合计 +1582 |
+| 采样器 | `SPECTRAL_FILM_SAMPLE_COUNT = 4`；波长 `[513.6374, 545.77795, 572.97986, 609.2595]` nm（`y_bar` CDF 等能量中点分位） |
+| 权重 | 线性 sRGB `[channel][sample]`，每通道和 1；由 `spectral_film_bake` 生成，`to_bits()` 与常量位相等 |
+| 白场重构 | 逐波长反射 1 的理想膜重构 `[1,1,1]`，实测误差 0（容差 1e-4） |
+| 能量 | clamp 前 `|R + T − 1| ≤ 2e-4`；clamp 只把越界对推回 `(1,0)`/`(0,1)`，和仍为 1 |
+| 材料库 | `prism_render_material --lib` **1110 passed / 0 failed**（基线 1101 + 9） |
+| 着色库 | `prism_render_shading --lib layered` **62 passed / 0 failed**（基线 61 + 1） |
+| 体积 | transport 2/3/4 层 三通道 19777/26937/34033 → 光谱 20977/28592/36143；bound 30558/41648/52671 → 31758/43303/**54781**（64 KiB 余量 10755 B） |
+| naga 30 | 2 膜 × 3 层数 × 2 模式 × {static, bound} = 24 次 parse+validate 全过 |
+| GPU 对拍 | 4 case，`max_abs = 0.001858`、`max_rel = 0.000583`（阈值 0.003），单次 119 s |
+| 三通道回归 | 既有 12 case 重跑 235 s 仍通过（`max_abs = 0.003877`） |
+| WGSL 镜像 | 105 组（膜 × cos × 折射率对），`mirror_error = 3.725e-9` |
+| 模式差异 | 强色散膜 `(2.35, 700)` WGSL 层最大通道差 0.4168（断言 >0.1）；对 95 点参考积分 strong 光谱 0.052 vs 三通道 0.245 |
+| 磁盘 | 开始 2897 MiB → 结束 2637 MiB |
+
+1. 默认三通道路径**逐字节不变**：既有 `film_free_stacks_keep_their_recorded_source_bytes`
+   按改动前录制的哈希通过，另加 filmed 默认字节 pin；naga 断言默认体不含 `_spectral` 与
+   `layer_film_wl`。
+2. CPU 侧四个求值点做成 `_spectrum` 孪生（`map_interface_spectrum`、`film_beam_spectrum`、
+   `interface_branch_weight_spectrum`、`interface_reflection_beam_anisotropic_spectrum`），
+   原签名一行转发，历史测试零改动；`CompiledLayeredResponse` 默认
+   `FilmSpectrum::ThreeChannel`。
+3. `spectral_film_mode_integrates_the_baked_wavelengths`（`layered/tests.rs:1630`）用独立 f64
+   重建期望值（rel ≤ 5e-3），并断言光谱与三通道相对差 >0.1。
+4. 限制：蓝端靠有符号权重外推（光谱 RGB 可越出 `[0,1]`，两侧 clamp，严格能量守恒仅在 clamp
+   前成立）；光谱模式每界面 4 次标量 Airy、源码 +6–7%，**未做运行期性能测量**；
+   `FilmSpectrum` 未进资产/作者/编辑器层；4 层 bound 光谱距 64 KiB 上限仅 10755 B；
+   `film_tir` 栈未单独跑光谱 GPU 用例（TIR 分支与三通道共用 `(1,0)` 路径）。

@@ -3,8 +3,9 @@ mod parameter_blend_oracle {
     include!("parameter_blend_oracle.rs");
 }
 use prism_render_material::directional_codegen::{
-    compile_bound_directional_response_body, compile_directional_optical_response_body,
-    DirectionalOpticalTerminal,
+    compile_bound_directional_response_body, compile_bound_directional_response_body_with,
+    compile_directional_optical_response_body, compile_directional_optical_response_body_with,
+    DirectionalCodegenOptions, DirectionalOpticalTerminal,
 };
 use prism_render_material::directional_parameters::{
     DirectionalParameterBlock, DirectionalParameterLayout,
@@ -1163,6 +1164,17 @@ fn rough_gpu_fixture(
     bound: bool,
     terminals: &[DirectionalOpticalTerminal],
 ) -> Option<(Fixture, Option<Arc<DirectionalParameterLayout>>)> {
+    rough_gpu_fixture_with(program, bound, terminals, DirectionalCodegenOptions::default())
+}
+
+/// [`rough_gpu_fixture`] with explicit compile options, so a test can build the
+/// same stack in three-channel and spectral film mode.
+fn rough_gpu_fixture_with(
+    program: &OpticalProgram,
+    bound: bool,
+    terminals: &[DirectionalOpticalTerminal],
+    options: DirectionalCodegenOptions,
+) -> Option<(Fixture, Option<Arc<DirectionalParameterLayout>>)> {
     let layout = if bound {
         Some(Arc::new(
             DirectionalParameterLayout::compile(program).unwrap(),
@@ -1171,7 +1183,7 @@ fn rough_gpu_fixture(
         None
     };
     let body = if let Some(layout) = &layout {
-        compile_bound_directional_response_body(program, layout).unwrap()
+        compile_bound_directional_response_body_with(program, layout, options).unwrap()
     } else {
         let schema = ClosureSchemaId::new(ROUGH_STACK_SCHEMA);
         let resolver = |s: ClosureSchemaId, h: u64| {
@@ -1181,7 +1193,7 @@ fn rough_gpu_fixture(
                 None
             }
         };
-        compile_directional_optical_response_body(program, &resolver).unwrap()
+        compile_directional_optical_response_body_with(program, &resolver, options).unwrap()
     };
     let mut tables = prism_render_material::MaterialExecutionTables::builtin();
     tables
@@ -1369,7 +1381,23 @@ fn rough_cpu_response(
     program: &OpticalProgram,
     terminals: &[DirectionalOpticalTerminal],
 ) -> prism_render_shading::ResponseOutput {
-    let cpu = CompiledLayeredResponse::compile(program.clone()).unwrap();
+    rough_cpu_response_with(
+        program,
+        terminals,
+        prism_render_material::FilmSpectrum::ThreeChannel,
+    )
+}
+
+/// [`rough_cpu_response`] with an explicit film evaluation mode: the CPU oracle
+/// of the spectral GPU path.
+fn rough_cpu_response_with(
+    program: &OpticalProgram,
+    terminals: &[DirectionalOpticalTerminal],
+    spectrum: prism_render_material::FilmSpectrum,
+) -> prism_render_shading::ResponseOutput {
+    let cpu = CompiledLayeredResponse::compile(program.clone())
+        .unwrap()
+        .with_film_spectrum(spectrum);
     let mut work = cpu.workspace();
     let ctx = LayeredShadingContext {
         frame: ShadingFrame {
@@ -2692,3 +2720,124 @@ fn physical_gpu_filmed_layers_match_cpu_interference_response() {
     eprintln!("[film] tested={tested} max_abs={max_abs:.6} max_rel={max_rel:.6}");
 }
 
+
+/// Spectral film mode against the CPU oracle: the generated sampler must match
+/// the CPU spectral evaluation on both a coarse and a strong dispersion film,
+/// statically and with a bound parameter layout, and the strong film must
+/// actually move the response away from the three-channel path.
+#[test]
+fn physical_gpu_spectral_filmed_layers_match_cpu_sampler() {
+    let spectral = DirectionalCodegenOptions {
+        film_spectrum: prism_render_material::FilmSpectrum::Spectral,
+    };
+    let (top_surface, lower_surface) = rough_surface_pair(false);
+    let surfaces = [top_surface, lower_surface, lower_surface];
+    let beams = [[0.7; 3], [0.0; 3], [0.0; 3]];
+    let absorption = [[0.0; 3], [0.12, 0.05, 0.02]];
+    let thickness = [0.0, 0.4];
+    let roughness = [0.35f32, 0.2];
+    let eta = [(1.0f32, 1.5f32), (1.5, 1.2)];
+    // One coarse film (small spectral error) and one strong dispersion film
+    // (the case the three-channel path cannot represent).
+    let stacks = [
+        ("coarse_film", (1.38f32, 275.0f32), false),
+        ("strong_dispersion_film", (2.35, 700.0), true),
+    ];
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let mut tested = 0;
+    for (label, film, must_separate) in stacks {
+        let filmed = build_filmed_stack(
+            &roughness,
+            &eta,
+            &[Some(film), None],
+            &surfaces,
+            &beams,
+            &absorption,
+            &thickness,
+        );
+        let expected = rough_cpu_response_with(
+            &filmed.program,
+            &filmed.terminals,
+            prism_render_material::FilmSpectrum::Spectral,
+        );
+        let legacy = rough_cpu_response(&filmed.program, &filmed.terminals);
+        let separation = (0..3)
+            .map(|channel| (expected.direct[channel] - legacy.direct[channel]).abs())
+            .fold(0.0f32, f32::max);
+        if must_separate {
+            assert!(
+                separation > 1.0e-2,
+                "{label}: the spectral mode must move the response, worst channel difference {separation}"
+            );
+        }
+        for bound in [false, true] {
+            let Some((f, layout)) =
+                rough_gpu_fixture_with(&filmed.program, bound, &filmed.terminals, spectral)
+            else {
+                return;
+            };
+            let gpu = rough_gpu_run(
+                &f,
+                layout.as_ref(),
+                &filmed.program,
+                &filmed.terminals,
+                &[],
+                None,
+            );
+            compare_rough_output(
+                &format!(
+                    "{label}-{}",
+                    if bound {
+                        "spectral/bound"
+                    } else {
+                        "spectral/static"
+                    }
+                ),
+                &gpu,
+                &expected,
+                &mut max_abs,
+                &mut max_rel,
+            );
+            // The same stack in three-channel mode must still match the
+            // three-channel oracle, so the separation above is the mode, not a
+            // broken fixture.
+            let Some((legacy_fixture, legacy_layout)) =
+                rough_gpu_fixture(&filmed.program, bound, &filmed.terminals)
+            else {
+                return;
+            };
+            let legacy_gpu = rough_gpu_run(
+                &legacy_fixture,
+                legacy_layout.as_ref(),
+                &filmed.program,
+                &filmed.terminals,
+                &[],
+                None,
+            );
+            compare_rough_output(
+                &format!(
+                    "{label}-{}",
+                    if bound {
+                        "three-channel/bound"
+                    } else {
+                        "three-channel/static"
+                    }
+                ),
+                &legacy_gpu,
+                &legacy,
+                &mut max_abs,
+                &mut max_rel,
+            );
+            tested += 1;
+            eprintln!(
+                "[spectral-film] {label} {}: separation={separation:.6} gpu_direct={:?} cpu_direct={:?}",
+                if bound { "bound" } else { "static" },
+                [gpu.response[0], gpu.response[1], gpu.response[2]],
+                expected.direct,
+            );
+        }
+    }
+    assert_eq!(tested, 4);
+    eprintln!("[spectral-film] tested={tested} max_abs={max_abs:.6} max_rel={max_rel:.6}");
+}

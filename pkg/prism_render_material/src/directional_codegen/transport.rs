@@ -23,14 +23,15 @@ struct OpticsLayer {
     rough_capable: bool,
 }
 
-pub(super) fn emit_transport(
+pub(super) fn emit_transport_with(
     out: &mut String,
     program: &OpticalProgram,
     indices: &BTreeMap<OpticalNodeId, usize>,
     plan: &DirectionalTransportPlan,
+    options: DirectionalCodegenOptions,
 ) -> Result<(), OpticalCodegenError> {
     let start = out.len();
-    let result = emit_dag_transport(out, program, indices, plan);
+    let result = emit_dag_transport(out, program, indices, plan, options);
     result?;
     // WGSL does not require whitespace around operators or punctuation; only
     // adjacent identifier/number tokens need a separator. Keep the space
@@ -303,6 +304,7 @@ fn emit_dag_transport(
     program: &OpticalProgram,
     indices: &BTreeMap<OpticalNodeId, usize>,
     plan: &DirectionalTransportPlan,
+    options: DirectionalCodegenOptions,
 ) -> Result<(), OpticalCodegenError> {
     let mut layers = Vec::new();
     let mut layer_of = BTreeMap::new();
@@ -410,7 +412,15 @@ fn emit_dag_transport(
     }
     let root_source = indices[&program.root()];
     out.push_str("let layer_sv0=layer_view; let layer_sopen0=true;\n");
+    // The spectral sampler's wavelengths and CIE-to-linear-sRGB weights are
+    // compile-time constants of the shader, not parameters: bake them once per
+    // body (never per interface) so a spectral stack pays four registers in
+    // total. A three-channel or film-free program emits nothing here.
+    if options.film_spectrum.is_spectral() && layers.iter().any(|layer| layer.film) {
+        emit_spectral_film_registers(out);
+    }
     let mut emitter = DagEmitter {
+        spectrum: options.film_spectrum,
         program,
         indices,
         layers,
@@ -439,6 +449,10 @@ fn emit_dag_transport(
 /// ids name one emitted value of a `(source, scope)` pair; the root pair is
 /// forced to the plan's root node index so the entry point can read it back.
 struct DagEmitter<'a> {
+    /// How filmed interfaces evaluate their Airy response. Every film-free
+    /// interface, and every filmed interface in the default mode, keeps the
+    /// recorded three-channel bytes.
+    spectrum: crate::spectral::FilmSpectrum,
     program: &'a OpticalProgram,
     indices: &'a BTreeMap<OpticalNodeId, usize>,
     layers: Vec<LayerInfo>,
@@ -464,6 +478,43 @@ impl<'a> DagEmitter<'a> {
         let id = self.next_scope;
         self.next_scope += 1;
         id
+    }
+
+    /// WGSL mapping helper of one interface: the film family when the interface
+    /// carries a film, and the spectral film family when the body was compiled
+    /// in spectral mode.
+    fn map_helper(&self, film: bool) -> &'static str {
+        match (film, self.spectrum.is_spectral()) {
+            (false, _) => "prism_layer_map_interface",
+            (true, false) => "prism_layer_map_interface_film",
+            (true, true) => "prism_layer_map_interface_film_spectral",
+        }
+    }
+
+    /// WGSL branch-weight helper of one interface, mirroring [`Self::map_helper`].
+    fn weight_helper(&self, film: bool) -> &'static str {
+        match (film, self.spectrum.is_spectral()) {
+            (false, _) => "prism_layer_branch_weight",
+            (true, false) => "prism_layer_branch_weight_film",
+            (true, true) => "prism_layer_branch_weight_film_spectral",
+        }
+    }
+
+    /// Extra arguments of the film helpers: the interface's absolute incident
+    /// index and baked film literals, plus the baked spectral registers in
+    /// spectral mode. Empty for a film-free interface, which is what keeps
+    /// every film-free stack byte-identical.
+    fn film_extra(&self, film: bool, interface: usize) -> String {
+        if !film {
+            return String::new();
+        }
+        if self.spectrum.is_spectral() {
+            format!(
+                ",layer_film_in{interface},layer_film_ior{interface},layer_film_nm{interface},layer_film_wl,layer_film_wr,layer_film_wg,layer_film_wb"
+            )
+        } else {
+            format!(",layer_film_in{interface},layer_film_ior{interface},layer_film_nm{interface}")
+        }
     }
 
     /// View-side parent scope direction. Scope 0 is the exterior view ray.
@@ -659,25 +710,14 @@ impl<'a> DagEmitter<'a> {
         } else {
             "0.0".to_string()
         };
-        // A filmed interface swaps the Fresnel mapping/weight for the per-channel
-        // Airy family and passes the interface's absolute incident index plus the
+        // A filmed interface swaps the Fresnel mapping/weight for the Airy
+        // family and passes the interface's absolute incident index plus the
         // baked film literals; the film-free names and empty extra arguments keep
-        // every existing stack byte-identical.
-        let map = if layer.film {
-            "prism_layer_map_interface_film"
-        } else {
-            "prism_layer_map_interface"
-        };
-        let weight = if layer.film {
-            "prism_layer_branch_weight_film"
-        } else {
-            "prism_layer_branch_weight"
-        };
-        let extra = if layer.film {
-            format!(",layer_film_in{j},layer_film_ior{j},layer_film_nm{j}")
-        } else {
-            String::new()
-        };
+        // every existing stack byte-identical, and the spectral family only
+        // appears when the body was compiled in spectral mode.
+        let map = self.map_helper(layer.film);
+        let weight = self.weight_helper(layer.film);
+        let extra = self.film_extra(layer.film, j);
         if layer.branches <= 1 {
             out.push_str(&format!("let layer_vm{child}={map}({parent_ray},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_vm{child}.valid) {{return iv;}} let layer_sv{child}=layer_vm{child}.direction;\n"));
             out.push_str(&format!("let layer_wv{child}={weight}({parent_ray},layer_n{n},layer_n{n},layer_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_so{child}=layer_wv{child}.xyz; let layer_sopen{child}={parent_open} && layer_wv{child}.w>0.5;\n"));
@@ -798,6 +838,7 @@ impl<'a> DagEmitter<'a> {
                             layer.interface,
                             &open,
                             layer.film,
+                            self.spectrum,
                         );
                     } else {
                         // The anisotropic tail evaluates both Smith lambdas on
@@ -813,6 +854,7 @@ impl<'a> DagEmitter<'a> {
                             &open,
                             layer.anisotropy,
                             layer.film,
+                            self.spectrum,
                         );
                     }
                 }
@@ -932,21 +974,9 @@ impl<'a> DagEmitter<'a> {
         // Exactly like the view pass: the film helper family and its extra
         // absolute-index/film arguments replace the Fresnel ones only when the
         // interface actually carries a film.
-        let map = if layer.film {
-            "prism_layer_map_interface_film"
-        } else {
-            "prism_layer_map_interface"
-        };
-        let weight = if layer.film {
-            "prism_layer_branch_weight_film"
-        } else {
-            "prism_layer_branch_weight"
-        };
-        let extra = if layer.film {
-            format!(",layer_film_in{j},layer_film_ior{j},layer_film_nm{j}")
-        } else {
-            String::new()
-        };
+        let map = self.map_helper(layer.film);
+        let weight = self.weight_helper(layer.film);
+        let extra = self.film_extra(layer.film, j);
         if layer.branches <= 1 {
             out.push_str(&format!("let layer_l_vm{child}={map}({parent_view},layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_vm{child}.valid) {{return iv;}} let layer_l_sv{child}=layer_l_vm{child}.direction;\nlet layer_l_lm{child}={map}({parent_ray}.direction,layer_n{n},layer_eta{j},layer_abs{m},layer_thickness{m}{extra}); if(!layer_l_lm{child}.valid) {{return iv;}} var layer_l_sl{child}={parent_ray}; layer_l_sl{child}.direction=layer_l_lm{child}.direction;\n"));
             out.push_str(&format!("let layer_l_wv{child}={weight}({parent_view},layer_n{n},layer_n{n},layer_l_vm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},true{extra}); let layer_l_wl{child}={weight}({parent_ray}.direction,layer_n{n},layer_n{n},layer_l_lm{child},layer_eta{j},{roughness},layer_abs{m},layer_thickness{m},false{extra}); let layer_l_so{child}=layer_l_wv{child}.xyz; let layer_l_si{child}=layer_l_wl{child}.xyz; let layer_l_sopen{child}={parent_view_open} && layer_l_wv{child}.w>0.5; let layer_l_slopen{child}={parent_ray_open} && layer_l_wl{child}.w>0.5;\n"));
@@ -1064,6 +1094,30 @@ fn emit_layer_geometry(
     ));
 }
 
+/// Bakes the spectral film sampler into four `vec4<f32>` registers.
+///
+/// The representative wavelengths and their CIE-1931-to-linear-sRGB weights are
+/// compile-time data ([`crate::spectral::SPECTRAL_FILM_WAVELENGTHS_NM`] and
+/// [`crate::spectral::SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB`]), so they are emitted
+/// as literals once per body instead of costing uniforms or one literal per
+/// interface. Only spectral bodies of filmed stacks reach here.
+fn emit_spectral_film_registers(out: &mut String) {
+    let register = |values: [f32; 4]| {
+        format!(
+            "vec4<f32>({:?},{:?},{:?},{:?})",
+            values[0], values[1], values[2], values[3]
+        )
+    };
+    let weights = crate::spectral::SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB;
+    out.push_str(&format!(
+        "let layer_film_wl={};let layer_film_wr={};let layer_film_wg={};let layer_film_wb={};\n",
+        register(crate::spectral::SPECTRAL_FILM_WAVELENGTHS_NM),
+        register(weights[0]),
+        register(weights[1]),
+        register(weights[2])
+    ));
+}
+
 /// Scalar dielectric Fresnel at the half vector: the film-free reflectance of
 /// one reflection lobe, an `s`/`p` average that reports total reflection at
 /// grazing and beyond the critical angle.
@@ -1076,8 +1130,21 @@ fn emit_scalar_fresnel(out: &mut String, id: usize, interface: usize) {
 /// Per-channel Airy reflectance at the half vector: the replacement for
 /// `layer_rF{id}` when the interface carries a film. It reads the same
 /// absolute-incident-index and film registers as the film branch weights, so a
-/// film is described in exactly one place.
-fn emit_film_fresnel(out: &mut String, id: usize, interface: usize) {
+/// film is described in exactly one place. In spectral mode the reflectance
+/// comes from the baked-wavelength sampler instead, which costs four extra
+/// register arguments and leaves the three-channel call byte-identical.
+fn emit_film_fresnel(
+    out: &mut String,
+    id: usize,
+    interface: usize,
+    spectrum: crate::spectral::FilmSpectrum,
+) {
+    if spectrum.is_spectral() {
+        out.push_str(&format!(
+            "let layer_rF{id}=prism_layer_film_reflectance_spectral(layer_film_in{interface},layer_eta{interface}*layer_film_in{interface},layer_film_ior{interface},layer_film_nm{interface},layer_rvh{id},layer_film_wl,layer_film_wr,layer_film_wg,layer_film_wb);"
+        ));
+        return;
+    }
     out.push_str(&format!(
         "let layer_rF{id}=prism_layer_film_reflectance(layer_film_in{interface},layer_eta{interface}*layer_film_in{interface},layer_film_ior{interface},layer_film_nm{interface},layer_rvh{id});"
     ));
@@ -1108,12 +1175,13 @@ fn emit_anisotropic_reflection_lobe(
     open: &str,
     anisotropy: InterfaceAnisotropy,
     film: bool,
+    spectrum: crate::spectral::FilmSpectrum,
 ) {
     out.push_str(&format!(
         "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});"
     ));
     if film {
-        emit_film_fresnel(out, id, interface);
+        emit_film_fresnel(out, id, interface, spectrum);
     } else {
         emit_scalar_fresnel(out, id, interface);
     }
@@ -1180,12 +1248,13 @@ fn emit_reflection_lobe(
     interface: usize,
     open: &str,
     film: bool,
+    spectrum: crate::spectral::FilmSpectrum,
 ) {
     out.push_str(&format!(
         "let layer_rn{id}={normal};let layer_rv{id}={view};let layer_rl{id}={light}.direction;let layer_rci{id}=dot(layer_rl{id},layer_rn{id});let layer_rco{id}=dot(layer_rv{id},layer_rn{id});let layer_rsi{id}=layer_rv{id}+layer_rl{id};let layer_rh{id}=select(layer_rn{id},normalize(layer_rsi{id}),dot(layer_rsi{id},layer_rsi{id})>1.0e-12);let layer_rnh{id}=dot(layer_rn{id},layer_rh{id});let layer_rvh{id}=dot(layer_rv{id},layer_rh{id});let layer_rga{id}=max(layer_fr{interface}*layer_fr{interface},1.0e-4);let layer_rg2_{id}=layer_rga{id}*layer_rga{id};let layer_rc{id}=clamp(layer_rnh{id},0.0,1.0);let layer_rden{id}=layer_rc{id}*layer_rc{id}*(layer_rg2_{id}-1.0)+1.0;let layer_rd{id}=layer_rg2_{id}/max(3.14159274*layer_rden{id}*layer_rden{id},1.0e-8);"
     ));
     if film {
-        emit_film_fresnel(out, id, interface);
+        emit_film_fresnel(out, id, interface, spectrum);
     } else {
         emit_scalar_fresnel(out, id, interface);
     }

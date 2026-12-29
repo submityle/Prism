@@ -675,3 +675,170 @@ fn hero_estimator_reproduces_a_film_response() {
         );
     }
 }
+
+/// The baked sampler is a *generated* table, so the generator and the table are
+/// pinned against each other: if either the CIE table, the CDF inversion, the
+/// white calibration or the constant itself moves, this fails.
+#[test]
+fn spectral_film_bake_reproduces_the_shared_constants() {
+    let (wavelengths, weights) = spectral_film_bake::<SPECTRAL_FILM_SAMPLE_COUNT>();
+    for (index, (baked, generated)) in SPECTRAL_FILM_WAVELENGTHS_NM
+        .iter()
+        .zip(wavelengths.iter())
+        .enumerate()
+    {
+        // The constant is the generator output itself, not a transcription of
+        // it: bit equality keeps the baked sampler the one source of truth.
+        assert_eq!(
+            baked.to_bits(),
+            generated.to_bits(),
+            "sample {index}: baked={baked} generated={generated}"
+        );
+        // The samples are the mid-quantiles of the y_bar CDF, strictly
+        // increasing and inside the table.
+        assert!(*baked > CIE_MIN_WAVELENGTH_NM && *baked < CIE_MAX_WAVELENGTH_NM);
+        if index > 0 {
+            assert!(SPECTRAL_FILM_WAVELENGTHS_NM[index - 1] < *baked);
+        }
+    }
+    for channel in 0..3 {
+        for index in 0..SPECTRAL_FILM_SAMPLE_COUNT {
+            let baked = SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB[channel][index];
+            let generated = weights[channel][index];
+            assert_eq!(
+                baked.to_bits(),
+                generated.to_bits(),
+                "channel {channel} sample {index}: baked={baked} generated={generated}"
+            );
+        }
+    }
+}
+
+/// A hypothetical film that reflects everything — here, total internal
+/// reflection at a grazing cosine — must reconstruct to perfect white.
+///
+/// This is the normalisation contract of the mode: the weights sum to one per
+/// channel, so the sampler is exactly unbiased for a flat response and the
+/// three channels agree by construction rather than by luck.
+#[test]
+fn spectral_film_sampler_reconstructs_perfect_white() {
+    let film = film(1.38, 275.0);
+    // `cosine == 0` is the grazing limit: the Airy setup reports total
+    // reflection, so every sample reflects exactly 1.
+    let reflectance = film_reflectance_spectral(1.0, 1.5, film, 0.0);
+    let worst = max_channel_difference(reflectance, [1.0, 1.0, 1.0]);
+    assert!(
+        worst <= 1.0e-4,
+        "reflectance={reflectance:?} worst={worst}"
+    );
+    // The weights themselves, against a flat unit spectrum.
+    let mut sums = [0.0f32; 3];
+    for channel in 0..3 {
+        for weight in SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB[channel] {
+            sums[channel] += weight;
+        }
+        assert!(
+            (sums[channel] - 1.0).abs() <= 1.0e-4,
+            "channel {channel} sums to {}",
+            sums[channel]
+        );
+    }
+}
+
+/// On films whose fringes are broad compared with the sampled band, four
+/// wavelengths track the 95-sample reference integral closely.
+#[test]
+fn spectral_film_sampler_agrees_with_the_high_resolution_integral() {
+    for (ior, thickness_nm) in COARSE_FRINGE_FILMS {
+        let film = film(ior, thickness_nm);
+        for cosine in [1.0, 0.6, 0.3] {
+            let reference = film_reflectance_linear_srgb(1.0, 1.5, film, cosine);
+            let sampled = film_reflectance_spectral(1.0, 1.5, film, cosine);
+            let worst = max_channel_difference(reference, sampled);
+            assert!(
+                worst <= 0.02,
+                "ior={ior} d={thickness_nm} cosine={cosine}: \
+                 reference={reference:?} sampled={sampled:?} worst={worst}"
+            );
+        }
+    }
+}
+
+/// The point of the mode: on a film whose fringes are narrower than the channel
+/// spacing, the three-channel path is simply wrong, and the spectral sampler
+/// must both (a) disagree with it and (b) be closer to the reference integral.
+#[test]
+fn spectral_film_sampler_resolves_the_strong_dispersion_film() {
+    let (ior, thickness_nm) = STRONG_DISPERSION_FILM;
+    let film = film(ior, thickness_nm);
+    let reference = film_reflectance_linear_srgb(1.0, 1.5, film, 1.0);
+    let sampled = film_reflectance_spectral(1.0, 1.5, film, 1.0);
+    let three_channel = three_channel_reflectance_linear_srgb(1.0, 1.5, film, 1.0);
+
+    let sampled_error = max_channel_difference(reference, sampled);
+    let three_channel_error = max_channel_difference(reference, three_channel);
+    let disagreement = max_channel_difference(three_channel, sampled);
+    assert!(
+        disagreement > 0.10,
+        "expected the modes to disagree on a strong film: \
+         sampled={sampled:?} three_channel={three_channel:?} disagreement={disagreement}"
+    );
+    assert!(
+        sampled_error <= 0.08,
+        "sampled={sampled:?} reference={reference:?} error={sampled_error}"
+    );
+    assert!(
+        sampled_error < 0.4 * three_channel_error,
+        "sampled_error={sampled_error} three_channel_error={three_channel_error}"
+    );
+}
+
+/// The film model is lossless, and the sampler preserves that: reflectance plus
+/// transmittance is one per channel even though the weights carry both signs.
+#[test]
+fn spectral_film_sampler_conserves_energy() {
+    for (ior, thickness_nm) in COARSE_FRINGE_FILMS {
+        let film = film(ior, thickness_nm);
+        for cosine in [1.0, 0.6, 0.3] {
+            let reflectance = film_reflectance_spectral(1.0, 1.5, film, cosine);
+            let transmittance = film_transmittance_spectral(1.0, 1.5, film, cosine);
+            for channel in 0..3 {
+                let sum = reflectance[channel] + transmittance[channel];
+                assert!(
+                    (sum - 1.0).abs() <= 2.0e-4,
+                    "ior={ior} d={thickness_nm} cosine={cosine} channel={channel}: \
+                     r={reflectance:?} t={transmittance:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The default is the historic path, bit for bit: opting in must be explicit.
+#[test]
+fn film_spectrum_defaults_to_the_three_channel_path() {
+    assert_eq!(FilmSpectrum::default(), FilmSpectrum::ThreeChannel);
+    assert!(!FilmSpectrum::default().is_spectral());
+    assert!(FilmSpectrum::Spectral.is_spectral());
+    for (ior, thickness_nm) in [COARSE_FRINGE_FILMS[1], STRONG_DISPERSION_FILM] {
+        let film = film(ior, thickness_nm);
+        for cosine in [1.0, 0.6] {
+            assert_eq!(
+                FilmSpectrum::ThreeChannel.reflectance(1.0, 1.5, film, cosine),
+                film_reflectance(1.0, 1.5, film, cosine)
+            );
+            assert_eq!(
+                FilmSpectrum::ThreeChannel.transmittance(1.0, 1.5, film, cosine),
+                film_transmittance(1.0, 1.5, film, cosine)
+            );
+            assert_eq!(
+                FilmSpectrum::Spectral.reflectance(1.0, 1.5, film, cosine),
+                film_reflectance_spectral(1.0, 1.5, film, cosine)
+            );
+            assert_eq!(
+                FilmSpectrum::Spectral.transmittance(1.0, 1.5, film, cosine),
+                film_transmittance_spectral(1.0, 1.5, film, cosine)
+            );
+        }
+    }
+}

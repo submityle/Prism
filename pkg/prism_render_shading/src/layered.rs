@@ -63,8 +63,8 @@ use prism_render_material::{
         fresnel_dielectric, ggx_lobe_normal, ggx_ndf, perturb_normal as perturb_interface_normal,
         smith_g2, tangent_frame, InterfaceAnisotropyGgx,
     },
-    exterior_facing_interfaces, film_reflectance, film_transmittance, InterfaceAnisotropy,
-    ClosureSchemaId, OpticalNodeId, OpticalOp, OpticalProgram, ThinFilm, EXTERIOR_IOR_TOLERANCE,
+    exterior_facing_interfaces, ClosureSchemaId, FilmSpectrum, InterfaceAnisotropy, OpticalNodeId,
+    OpticalOp, OpticalProgram, ThinFilm, EXTERIOR_IOR_TOLERANCE,
 };
 
 use crate::{
@@ -292,6 +292,10 @@ pub struct CompiledLayeredResponse {
     /// `[1.0; 3]` when the program declares no exterior medium or no
     /// absorption, which keeps every legacy response bit-identical.
     exterior_beam: [f32; 3],
+    /// How filmed interfaces evaluate their Airy response. The default
+    /// ([`FilmSpectrum::ThreeChannel`]) is the historic path; the spectral
+    /// opt-in is set by [`Self::with_film_spectrum`].
+    spectrum: FilmSpectrum,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -607,11 +611,32 @@ impl CompiledLayeredResponse {
             exterior_beam: exterior
                 .filter(|exterior| exterior.has_absorption())
                 .map_or([1.0; 3], |exterior| exterior.beer_transmittance()),
+            spectrum: FilmSpectrum::ThreeChannel,
         })
     }
 
     pub fn program(&self) -> &OpticalProgram {
         &self.program
+    }
+
+    /// Film evaluation mode of every filmed interface in this response.
+    pub fn film_spectrum(&self) -> FilmSpectrum {
+        self.spectrum
+    }
+
+    /// Opts this response into spectral film evaluation.
+    ///
+    /// The mode is not part of the optical program or of the transport plan, so
+    /// switching it only changes how a filmed interface evaluates its Airy
+    /// response — every other coefficient, and the whole non-filmed path, stays
+    /// bit-identical. [`FilmSpectrum::ThreeChannel`] restores the default.
+    ///
+    /// A response must be prepared after switching modes for the view-side
+    /// scopes to be re-evaluated; `prepare` is idempotent per shading point and
+    /// is what recomputes them.
+    pub fn with_film_spectrum(mut self, spectrum: FilmSpectrum) -> Self {
+        self.spectrum = spectrum;
+        self
     }
 
     /// Structural work counts for this compiled response.
@@ -940,7 +965,7 @@ impl CompiledLayeredResponse {
             } else {
                 perturb_interface_normal(macro_normal, [0.0, 0.0, 1.0])
             };
-            let mapped = map_interface(
+            let mapped = map_interface_spectrum(
                 parent.view,
                 interface_normal,
                 eta,
@@ -948,8 +973,9 @@ impl CompiledLayeredResponse {
                 thickness,
                 incident_ior,
                 film,
+                self.spectrum,
             )?;
-            let weights = interface_branch_weight(
+            let weights = interface_branch_weight_spectrum(
                 parent.view,
                 macro_normal,
                 interface_normal,
@@ -961,6 +987,7 @@ impl CompiledLayeredResponse {
                 true,
                 incident_ior,
                 film,
+                self.spectrum,
             );
             workspace.scopes[scope_index] = ScopeState {
                 view: mapped.direction,
@@ -1173,7 +1200,7 @@ impl CompiledLayeredResponse {
                 } else {
                     perturb_interface_normal(macro_normal, [0.0, 0.0, 1.0])
                 };
-                let mapped = map_interface(
+                let mapped = map_interface_spectrum(
                     parent.light,
                     interface_normal,
                     eta,
@@ -1181,8 +1208,9 @@ impl CompiledLayeredResponse {
                     thickness,
                     incident_ior,
                     film,
+                    self.spectrum,
                 )?;
-                let weights = interface_branch_weight(
+                let weights = interface_branch_weight_spectrum(
                     parent.light,
                     macro_normal,
                     interface_normal,
@@ -1194,6 +1222,7 @@ impl CompiledLayeredResponse {
                     false,
                     incident_ior,
                     film,
+                    self.spectrum,
                 );
                 workspace.scopes[index].light = mapped.direction;
                 workspace.scopes[index].light_open = parent.light_open && weights.is_some();
@@ -1354,7 +1383,7 @@ impl CompiledLayeredResponse {
                                 && dot(scope.light, workspace.geometry_normal) > 0.0
                                 && dot(scope.view, workspace.geometry_normal) > 0.0
                             {
-                                let response = interface_reflection_beam_anisotropic(
+                                let response = interface_reflection_beam_anisotropic_spectrum(
                                     normal,
                                     scope.view,
                                     scope.light,
@@ -1363,6 +1392,7 @@ impl CompiledLayeredResponse {
                                     anisotropy,
                                     incident_ior,
                                     film,
+                                    self.spectrum,
                                 );
                                 if response.into_iter().any(|value| value > 0.0) {
                                     let beam = mul(top.beam_in, top.beam_out);
@@ -1580,6 +1610,29 @@ fn map_interface(
     incident_ior: f32,
     film: Option<ThinFilm>,
 ) -> Result<InterfaceMapping, LayeredEvaluationError> {
+    map_interface_spectrum(
+        direction,
+        normal,
+        eta,
+        absorption,
+        thickness,
+        incident_ior,
+        film,
+        FilmSpectrum::ThreeChannel,
+    )
+}
+
+/// [`map_interface`] with an explicit film evaluation mode.
+fn map_interface_spectrum(
+    direction: [f32; 3],
+    normal: [f32; 3],
+    eta: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+    incident_ior: f32,
+    film: Option<ThinFilm>,
+    spectrum: FilmSpectrum,
+) -> Result<InterfaceMapping, LayeredEvaluationError> {
     let cosine = dot(direction, normal).min(1.0);
     let mut mapping = InterfaceMapping {
         direction: normal,
@@ -1611,7 +1664,16 @@ fn map_interface(
     }
     mapping.direction = normalize_or(refracted, normal);
     mapping.beam = match film {
-        Some(film) => film_beam(incident_ior, eta, film, cosine, absorption, thickness, cos_t),
+        Some(film) => film_beam_spectrum(
+            incident_ior,
+            eta,
+            film,
+            cosine,
+            absorption,
+            thickness,
+            cos_t,
+            spectrum,
+        ),
         None => interface_beam(cosine, eta, absorption, thickness),
     };
     mapping.inverse_eta_sq = inverse_eta_sq;
@@ -1633,8 +1695,32 @@ fn film_beam(
     thickness: f32,
     cos_t: f32,
 ) -> [f32; 3] {
+    film_beam_spectrum(
+        incident_ior,
+        eta,
+        film,
+        cosine,
+        absorption,
+        thickness,
+        cos_t,
+        FilmSpectrum::ThreeChannel,
+    )
+}
+
+/// [`film_beam`] with an explicit film evaluation mode.
+#[allow(clippy::too_many_arguments)]
+fn film_beam_spectrum(
+    incident_ior: f32,
+    eta: f32,
+    film: ThinFilm,
+    cosine: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+    cos_t: f32,
+    spectrum: FilmSpectrum,
+) -> [f32; 3] {
     let transmittance =
-        film_transmittance(incident_ior, eta * incident_ior, film, cosine.min(1.0));
+        spectrum.transmittance(incident_ior, eta * incident_ior, film, cosine.min(1.0));
     core::array::from_fn(|channel| {
         transmittance[channel]
             * prism_math::ops::exp(-absorption[channel] * thickness / cos_t.max(1.0e-6))
@@ -1957,6 +2043,38 @@ fn interface_branch_weight(
     incident_ior: f32,
     film: Option<ThinFilm>,
 ) -> Option<[f32; 3]> {
+    interface_branch_weight_spectrum(
+        direction,
+        macro_normal,
+        interface_normal,
+        mapped,
+        eta,
+        roughness,
+        absorption,
+        thickness,
+        view,
+        incident_ior,
+        film,
+        FilmSpectrum::ThreeChannel,
+    )
+}
+
+/// [`interface_branch_weight`] with an explicit film evaluation mode.
+#[allow(clippy::too_many_arguments)]
+fn interface_branch_weight_spectrum(
+    direction: [f32; 3],
+    macro_normal: [f32; 3],
+    interface_normal: [f32; 3],
+    mapped: &InterfaceMapping,
+    eta: f32,
+    roughness: f32,
+    absorption: [f32; 3],
+    thickness: f32,
+    view: bool,
+    incident_ior: f32,
+    film: Option<ThinFilm>,
+    spectrum: FilmSpectrum,
+) -> Option<[f32; 3]> {
     if !mapped.open || !(eta > 0.0) || !eta.is_finite() {
         return None;
     }
@@ -1991,8 +2109,12 @@ fn interface_branch_weight(
             // A lossless film is an index-matched refraction identity too, but
             // it still reflects: its power response is per channel, so the
             // scalar microfacet factor is applied channel-wise.
-            let transmittance =
-                film_transmittance(incident_ior, eta * incident_ior, film, cos_xh.min(1.0));
+            let transmittance = spectrum.transmittance(
+                incident_ior,
+                eta * incident_ior,
+                film,
+                cos_xh.min(1.0),
+            );
             let scale = geometry * ratio * if view { mapped.inverse_eta_sq } else { 1.0 };
             for channel in 0..3 {
                 result[channel] =
@@ -2116,6 +2238,31 @@ fn interface_reflection_beam_anisotropic(
     incident_ior: f32,
     film: Option<ThinFilm>,
 ) -> [f32; 3] {
+    interface_reflection_beam_anisotropic_spectrum(
+        normal,
+        view,
+        light,
+        eta,
+        roughness,
+        anisotropy,
+        incident_ior,
+        film,
+        FilmSpectrum::ThreeChannel,
+    )
+}
+
+/// [`interface_reflection_beam_anisotropic`] with an explicit film mode.
+fn interface_reflection_beam_anisotropic_spectrum(
+    normal: [f32; 3],
+    view: [f32; 3],
+    light: [f32; 3],
+    eta: f32,
+    roughness: f32,
+    anisotropy: InterfaceAnisotropy,
+    incident_ior: f32,
+    film: Option<ThinFilm>,
+    spectrum: FilmSpectrum,
+) -> [f32; 3] {
     if !(roughness > 0.0) || !(eta > 0.0) {
         return [0.0; 3];
     }
@@ -2162,7 +2309,7 @@ fn interface_reflection_beam_anisotropic(
             // coherent film reflectance, evaluated at the microfacet half
             // vector like the bare Fresnel term it replaces.
             let reflectance =
-                film_reflectance(incident_ior, eta * incident_ior, film, v_dot_h);
+                spectrum.reflectance(incident_ior, eta * incident_ior, film, v_dot_h);
             let scale = distribution * geometry * cos_light / (4.0 * ci * co);
             for channel in 0..3 {
                 let value = scale * reflectance[channel];

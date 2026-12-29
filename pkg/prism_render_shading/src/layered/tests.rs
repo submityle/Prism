@@ -6,8 +6,9 @@ mod exterior;
 use crate::{evaluate_principled_direct_channels, ShadingQuality};
 use prism_render_material::{
     directional_codegen::DirectionalOpticalTerminal,
-    directional_parameters::DirectionalParameterLayout, InterfaceAnisotropy, OpticalGraph,
-    OpticalGraphBuilder, ThinFilm,
+    directional_parameters::DirectionalParameterLayout, FilmSpectrum, InterfaceAnisotropy,
+    OpticalGraph, OpticalGraphBuilder, ThinFilm, SPECTRAL_FILM_WAVELENGTHS_NM,
+    SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB,
 };
 
 struct Provider {
@@ -1515,53 +1516,55 @@ fn filmed_rough_stack(interfaces: &[(f32, f32, f32, ThinFilm)]) -> CompiledLayer
     CompiledLayeredResponse::compile(b.finish(node, Default::default()).unwrap()).unwrap()
 }
 
+/// Independent f64 Airy transmittance of a lossless film, per channel.
+fn airy_transmittance(
+    eta_a: f64,
+    eta_b: f64,
+    n_f: f64,
+    thickness_nm: f64,
+    cosine: f64,
+    lambda: f64,
+) -> f64 {
+    let c0 = cosine.min(1.0);
+    let sin0 = (1.0f64 - c0 * c0).max(0.0).sqrt();
+    let sin1 = eta_a * sin0 / n_f;
+    let sin2 = eta_a * sin0 / eta_b;
+    if sin1 >= 1.0 || sin2 >= 1.0 {
+        return 0.0;
+    }
+    let c1 = (1.0 - sin1 * sin1).max(0.0).sqrt();
+    let c2 = (1.0 - sin2 * sin2).max(0.0).sqrt();
+    let interference = (4.0 * core::f64::consts::PI * n_f * thickness_nm * c1 / lambda).cos();
+    let reflectance = |a: f64, f: f64, b: f64| -> f64 {
+        let r01 = (a - f) / (a + f);
+        let r12 = (f - b) / (f + b);
+        (r01 * r01 + r12 * r12 + 2.0 * r01 * r12 * interference)
+            / (1.0 + r01 * r01 * r12 * r12 + 2.0 * r01 * r12 * interference)
+    };
+    let r = 0.5 * (reflectance(eta_a * c0, n_f * c1, eta_b * c2)
+        + reflectance(c0 / eta_a, c1 / n_f, c2 / eta_b));
+    (1.0 - r.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+// The substrate-side multiple-scattering series keeps the bare Fresnel of
+// the inner surface (documented approximation); the exterior entry
+// transmission is the film transmittance.
+fn internal_return(eta: f32) -> [f64; 3] {
+    let mut integral = [0.0f64; 3];
+    let steps = 4096usize;
+    for i in 0..steps {
+        let c = (i as f64 + 0.5) / steps as f64;
+        let reflectance =
+            1.0 - f64::from(interface_beam(c as f32, 1.0 / eta, [0.0; 3], 0.0)[0]);
+        for channel in 0..3 {
+            integral[channel] += reflectance * 2.0 * c / steps as f64;
+        }
+    }
+    integral
+}
+
 #[test]
 fn smooth_film_replaces_the_entry_transmission_with_its_airy_transmittance() {
-    /// Independent f64 Airy transmittance of a lossless film, per channel.
-    fn airy_transmittance(
-        eta_a: f64,
-        eta_b: f64,
-        n_f: f64,
-        thickness_nm: f64,
-        cosine: f64,
-        lambda: f64,
-    ) -> f64 {
-        let c0 = cosine.min(1.0);
-        let sin0 = (1.0f64 - c0 * c0).max(0.0).sqrt();
-        let sin1 = eta_a * sin0 / n_f;
-        let sin2 = eta_a * sin0 / eta_b;
-        if sin1 >= 1.0 || sin2 >= 1.0 {
-            return 0.0;
-        }
-        let c1 = (1.0 - sin1 * sin1).max(0.0).sqrt();
-        let c2 = (1.0 - sin2 * sin2).max(0.0).sqrt();
-        let interference = (4.0 * core::f64::consts::PI * n_f * thickness_nm * c1 / lambda).cos();
-        let reflectance = |a: f64, f: f64, b: f64| -> f64 {
-            let r01 = (a - f) / (a + f);
-            let r12 = (f - b) / (f + b);
-            (r01 * r01 + r12 * r12 + 2.0 * r01 * r12 * interference)
-                / (1.0 + r01 * r01 * r12 * r12 + 2.0 * r01 * r12 * interference)
-        };
-        let r = 0.5 * (reflectance(eta_a * c0, n_f * c1, eta_b * c2)
-            + reflectance(c0 / eta_a, c1 / n_f, c2 / eta_b));
-        (1.0 - r.clamp(0.0, 1.0)).clamp(0.0, 1.0)
-    }
-    // The substrate-side multiple-scattering series keeps the bare Fresnel of
-    // the inner surface (documented approximation); the exterior entry
-    // transmission is the film transmittance.
-    fn internal_return(eta: f32) -> [f64; 3] {
-        let mut integral = [0.0f64; 3];
-        let steps = 4096usize;
-        for i in 0..steps {
-            let c = (i as f64 + 0.5) / steps as f64;
-            let reflectance =
-                1.0 - f64::from(interface_beam(c as f32, 1.0 / eta, [0.0; 3], 0.0)[0]);
-            for channel in 0..3 {
-                integral[channel] += reflectance * 2.0 * c / steps as f64;
-            }
-        }
-        integral
-    }
     let rho = 0.6f32;
     let eta = 1.5f32;
     let film = film(1.35, 120.0);
@@ -1616,6 +1619,106 @@ fn smooth_film_replaces_the_entry_transmission_with_its_airy_transmittance() {
         differs,
         "the film must change the transported radiance, not just the topology"
     );
+}
+
+/// The spectral opt-in must change the film response and nothing else.
+///
+/// The expectation is rebuilt here from the published sampler constants and an
+/// independent `f64` Airy evaluation, so the CPU evaluator is checked against
+/// the sampler, not against itself.
+#[test]
+fn spectral_film_mode_integrates_the_baked_wavelengths() {
+    let rho = 0.6f32;
+    let eta = 1.5f32;
+    let p = provider(
+        clear(),
+        terminal(
+            SurfaceSample {
+                base_color: [rho; 3],
+                base_weight: 1.0,
+                specular_weight: 0.0,
+                ..Default::default()
+            },
+            [0.0; 3],
+        ),
+    );
+    let e = internal_return(eta);
+    // The three-channel centres the default path uses.
+    let channels = [650.0f64, 550.0, 450.0];
+    let mut legacy_differs = 0.0f64;
+    for (ior, thickness_nm) in [(1.38f32, 120.0f32), (2.35, 700.0)] {
+        let film = film(ior, thickness_nm);
+        let program = film_layer([0.0; 3], 0.0, 1.0, eta, film);
+        assert_eq!(program.film_spectrum(), FilmSpectrum::ThreeChannel);
+        let spectral_program = program.clone().with_film_spectrum(FilmSpectrum::Spectral);
+        assert_eq!(spectral_program.film_spectrum(), FilmSpectrum::Spectral);
+
+        let legacy = eval(&program, &p, &context(), light());
+        let spectral = eval(&spectral_program, &p, &context(), light());
+
+        for channel in 0..3 {
+            let mut transmittance = 0.0f64;
+            for (index, wavelength_nm) in SPECTRAL_FILM_WAVELENGTHS_NM.iter().enumerate() {
+                transmittance += f64::from(SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB[channel][index])
+                    * airy_transmittance(
+                        1.0,
+                        f64::from(eta),
+                        f64::from(film.ior()),
+                        f64::from(film.thickness_nm()),
+                        1.0,
+                        f64::from(*wavelength_nm),
+                    );
+            }
+            let transmittance = transmittance.clamp(0.0, 1.0);
+            let expected = (transmittance * transmittance * f64::from(rho)
+                / (f64::from(eta) * f64::from(eta))
+                / core::f64::consts::PI)
+                / (1.0 - f64::from(rho) * e[channel]);
+            let actual = f64::from(spectral.direct[channel]);
+            let rel = (actual - expected).abs() / expected.max(1.0e-8);
+            assert!(
+                rel <= 5.0e-3,
+                "ior={ior} d={thickness_nm} channel={channel}: actual {actual} expected {expected} (rel {rel})"
+            );
+
+            // The same expectation through the three-channel path, to show the
+            // two modes really do give different answers on a strong film.
+            let legacy_expected = {
+                let t = airy_transmittance(
+                    1.0,
+                    f64::from(eta),
+                    f64::from(film.ior()),
+                    f64::from(film.thickness_nm()),
+                    1.0,
+                    channels[channel],
+                );
+                (t * t * f64::from(rho) / (f64::from(eta) * f64::from(eta))
+                    / core::f64::consts::PI)
+                    / (1.0 - f64::from(rho) * e[channel])
+            };
+            let legacy_actual = f64::from(legacy.direct[channel]);
+            let legacy_rel = (legacy_actual - legacy_expected).abs() / legacy_expected.max(1.0e-8);
+            assert!(
+                legacy_rel <= 5.0e-3,
+                "ior={ior} d={thickness_nm} channel={channel}: legacy {legacy_actual} expected {legacy_expected}"
+            );
+            legacy_differs = legacy_differs
+                .max((actual - legacy_actual).abs() / legacy_actual.max(1.0e-8));
+        }
+    }
+    assert!(
+        legacy_differs > 0.1,
+        "the strong film must separate the modes, worst relative difference {legacy_differs}"
+    );
+
+    // No film, no difference: opting in is inert on an unfilmed stack, down to
+    // the bit.
+    let plain = layer([0.0; 3], 0.0, eta);
+    let spectral_plain = plain.clone().with_film_spectrum(FilmSpectrum::Spectral);
+    let a = eval(&plain, &p, &context(), light());
+    let b = eval(&spectral_plain, &p, &context(), light());
+    assert_eq!(a.direct.map(f32::to_bits), b.direct.map(f32::to_bits));
+    assert_eq!(a.transmission.map(f32::to_bits), b.transmission.map(f32::to_bits));
 }
 
 #[test]

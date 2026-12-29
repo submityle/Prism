@@ -672,6 +672,196 @@ pub fn hero_estimate_linear_srgb(
     ]
 }
 
+/// Number of representative wavelengths in the built-in spectral film sampler.
+///
+/// Four is the smallest count that still samples both sides of one Airy fringe
+/// on a coarse film, and it is the largest count whose white-normalised weights
+/// stay well conditioned (see [`SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB`]).
+pub const SPECTRAL_FILM_SAMPLE_COUNT: usize = 4;
+
+/// Representative wavelengths of the built-in spectral film sampler, in nm.
+///
+/// Sample `i` is the mid-quantile of the `y_bar` CDF,
+/// `wavelength_from_cdf((i + 0.5) / N)`: the unit interval is cut into `N`
+/// equal photopic-energy strata and each sample sits at the middle of its
+/// stratum. The set is therefore *fixed* (no jitter, no seed) so the CPU
+/// evaluator and generated `WGSL` can share literally the same numbers.
+///
+/// Every sample lands between 514 nm and 610 nm, which is where `y_bar` carries
+/// its energy: the partition is photopic by construction, and the red and blue
+/// edges of the visible band are reached by *extrapolation* through the signed
+/// weights rather than by sampling there. That is the documented price of an
+/// equal-energy (rather than equal-wavelength) partition, and it is why the
+/// weights below carry negative entries.
+pub const SPECTRAL_FILM_WAVELENGTHS_NM: [f32; SPECTRAL_FILM_SAMPLE_COUNT] =
+    [513.637_4, 545.777_95, 572.979_86, 609.259_5];
+
+/// Linear-`sRGB` weights of [`SPECTRAL_FILM_WAVELENGTHS_NM`], indexed
+/// `[channel][sample]`.
+///
+/// Sample `i` carries `hero_weight(lambda_i) / N` in `XYZ`, converted to linear
+/// `sRGB` and calibrated against [`PERFECT_DIFFUSE_WHITE_LINEAR_SRGB`]; each
+/// channel is then divided by the sum of its own weights, so a spectrum that is
+/// `1.0` at every wavelength — and therefore any film with reflectance `1` at
+/// every wavelength — reconstructs to exactly `[1, 1, 1]`.
+///
+/// The negative entries are not a mistake: the equal-energy partition has no
+/// samples outside 514–610 nm, so the blue estimate is a finite-difference
+/// extrapolation across that band. It is accurate for spectra that are smooth
+/// on the scale of the fringe spacing and can overshoot outside `[0, 1]` for
+/// spectra that are not, which is why [`film_reflectance_spectral`] clamps its
+/// result.
+///
+/// Baked by [`spectral_film_bake`]; the test
+/// `spectral_film_bake_reproduces_the_shared_constants` keeps them in step.
+pub const SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB: [[f32; SPECTRAL_FILM_SAMPLE_COUNT]; 3] = [
+    [-0.351_918_85, -0.074_377_42, 0.298_851_97, 1.127_444_3],
+    [0.423_679_8, 0.346_790_28, 0.236_960_32, -0.007_430_379],
+    [-0.064_246_07, 0.432_828_34, 0.391_992_24, 0.239_425_51],
+];
+
+/// Recomputes the baked sampler for an arbitrary sample count.
+///
+/// Returns `(wavelengths_nm, weights_linear_srgb)` with the same definitions as
+/// [`SPECTRAL_FILM_WAVELENGTHS_NM`] and [`SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB`].
+/// This is the generator behind those constants, kept in the shipped API so the
+/// bake can be re-derived — and re-tested — instead of being trusted. It is not
+/// the hot path; the film evaluators use the baked constants directly.
+///
+/// `N == 0` yields empty arrays.
+pub fn spectral_film_bake<const N: usize>() -> ([f32; N], [[f32; N]; 3]) {
+    let mut wavelengths = [0.0f32; N];
+    let mut columns = [[0.0f64; N]; 3];
+    for index in 0..N {
+        let wavelength_nm = wavelength_from_cdf((index as f64 + 0.5) / N as f64);
+        wavelengths[index] = wavelength_nm;
+        // `hero_weight / N`, calibrated to linear `sRGB` exactly like
+        // `spectrum_to_linear_srgb` calibrates its integral.
+        let weight = hero_weight(wavelength_nm);
+        let xyz = [
+            weight[0] / N as f32,
+            weight[1] / N as f32,
+            weight[2] / N as f32,
+        ];
+        let rgb = xyz_to_linear_srgb(xyz);
+        for channel in 0..3 {
+            columns[channel][index] =
+                (rgb[channel] / PERFECT_DIFFUSE_WHITE_LINEAR_SRGB[channel]) as f64;
+        }
+    }
+    let mut weights = [[0.0f32; N]; 3];
+    for channel in 0..3 {
+        let total: f64 = columns[channel].iter().sum();
+        for (index, slot) in weights[channel].iter_mut().enumerate() {
+            *slot = if total.abs() > f64::EPSILON {
+                (columns[channel][index] / total) as f32
+            } else {
+                0.0
+            };
+        }
+    }
+    (wavelengths, weights)
+}
+
+/// Sums `sample(eta_a, eta_b, film, cosine, wavelength)` over the baked
+/// wavelengths with the baked weights, in `f32`.
+///
+/// The sum is clamped to `[0, 1]`: the film model is lossless, so a reflectance
+/// (or transmittance) outside that range is always sampler error rather than
+/// physics, and clamping both channels of the pair keeps the transport code's
+/// energy assumption. For a film whose response is smooth across the sampled
+/// band — every coarse film — the clamp is inactive.
+fn spectral_film_channels(
+    eta_a: f32,
+    eta_b: f32,
+    film: ThinFilm,
+    cosine: f32,
+    transmittance: bool,
+) -> [f32; 3] {
+    let mut channels = [0.0f32; 3];
+    for (index, wavelength_nm) in SPECTRAL_FILM_WAVELENGTHS_NM.iter().enumerate() {
+        let (reflectance, transmission) = film_response_at(eta_a, eta_b, film, cosine, *wavelength_nm);
+        let sample = if transmittance {
+            transmission
+        } else {
+            reflectance
+        };
+        for channel in 0..3 {
+            channels[channel] += SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB[channel][index] * sample;
+        }
+    }
+    for channel in 0..3 {
+        channels[channel] = channels[channel].clamp(0.0, 1.0);
+    }
+    channels
+}
+
+/// Spectral film reflectance in linear `sRGB`.
+///
+/// Evaluates the Airy response at the [`SPECTRAL_FILM_SAMPLE_COUNT`] baked
+/// wavelengths and weights them with [`SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB`], so
+/// dispersion across the visible band is resolved instead of being folded into
+/// three channel centres. Because the weights are normalised per channel, a
+/// film that reflects `1.0` at every wavelength returns `[1, 1, 1]` exactly.
+pub fn film_reflectance_spectral(
+    eta_a: f32,
+    eta_b: f32,
+    film: ThinFilm,
+    cosine: f32,
+) -> [f32; 3] {
+    spectral_film_channels(eta_a, eta_b, film, cosine, false)
+}
+
+/// Spectral film transmittance in linear `sRGB`; the transpose of
+/// [`film_reflectance_spectral`] on the transmission side.
+pub fn film_transmittance_spectral(
+    eta_a: f32,
+    eta_b: f32,
+    film: ThinFilm,
+    cosine: f32,
+) -> [f32; 3] {
+    spectral_film_channels(eta_a, eta_b, film, cosine, true)
+}
+
+/// Which film evaluation a filmed interface uses.
+///
+/// [`FilmSpectrum::ThreeChannel`] is the historic path — one Airy evaluation per
+/// channel centre (650 / 550 / 450 nm) written straight into the channel — and
+/// is the default so every existing number, test and generated shader stays
+/// exactly as it was. [`FilmSpectrum::Spectral`] opts into the baked spectral
+/// sampler above.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilmSpectrum {
+    /// Three channel centres, the historic realtime path.
+    #[default]
+    ThreeChannel,
+    /// `SPECTRAL_FILM_SAMPLE_COUNT` baked wavelengths with `sRGB` weights.
+    Spectral,
+}
+
+impl FilmSpectrum {
+    /// True for [`FilmSpectrum::Spectral`].
+    pub const fn is_spectral(self) -> bool {
+        matches!(self, Self::Spectral)
+    }
+
+    /// Film reflectance in linear `sRGB` for this mode.
+    pub fn reflectance(self, eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -> [f32; 3] {
+        match self {
+            Self::ThreeChannel => film_reflectance(eta_a, eta_b, film, cosine),
+            Self::Spectral => film_reflectance_spectral(eta_a, eta_b, film, cosine),
+        }
+    }
+
+    /// Film transmittance in linear `sRGB` for this mode.
+    pub fn transmittance(self, eta_a: f32, eta_b: f32, film: ThinFilm, cosine: f32) -> [f32; 3] {
+        match self {
+            Self::ThreeChannel => crate::thin_film::film_transmittance(eta_a, eta_b, film, cosine),
+            Self::Spectral => film_transmittance_spectral(eta_a, eta_b, film, cosine),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../text/unit/spectral.rs"]
 mod tests;

@@ -174,13 +174,15 @@ pub use shading_plan::{
     SurfaceContract, SurfaceFieldCatalog, TemporalRequirement, ValidatedPlan, STYLIZED_LOBE_NAME,
 };
 pub use spectral::{
-    cie_xyz_at, film_reflectance_linear_srgb, film_transmittance_linear_srgb,
-    hero_estimate_linear_srgb, hero_estimate_xyz, hero_wavelength, hero_weight,
-    linear_srgb_to_xyz, spectrum_to_linear_srgb, spectrum_to_xyz,
-    three_channel_reflectance_linear_srgb, xyz_to_linear_srgb, CieSample, CIE_1931_2DEG_CMF,
-    CIE_MAX_WAVELENGTH_NM, CIE_MIN_WAVELENGTH_NM, CIE_SAMPLE_COUNT, CIE_WAVELENGTH_STEP_NM,
-    HERO_WAVELENGTH_SAMPLES, LINEAR_SRGB_TO_XYZ, PERFECT_DIFFUSE_WHITE_LINEAR_SRGB,
-    PERFECT_DIFFUSE_WHITE_XYZ, TRISTIMULUS_INTEGRALS, XYZ_TO_LINEAR_SRGB,
+    cie_xyz_at, film_reflectance_linear_srgb, film_reflectance_spectral,
+    film_transmittance_linear_srgb, film_transmittance_spectral, hero_estimate_linear_srgb,
+    hero_estimate_xyz, hero_wavelength, hero_weight, linear_srgb_to_xyz, spectral_film_bake,
+    spectrum_to_linear_srgb, spectrum_to_xyz, three_channel_reflectance_linear_srgb,
+    xyz_to_linear_srgb, CieSample, FilmSpectrum, CIE_1931_2DEG_CMF, CIE_MAX_WAVELENGTH_NM,
+    CIE_MIN_WAVELENGTH_NM, CIE_SAMPLE_COUNT, CIE_WAVELENGTH_STEP_NM, HERO_WAVELENGTH_SAMPLES,
+    LINEAR_SRGB_TO_XYZ, PERFECT_DIFFUSE_WHITE_LINEAR_SRGB, PERFECT_DIFFUSE_WHITE_XYZ,
+    SPECTRAL_FILM_SAMPLE_COUNT, SPECTRAL_FILM_WAVELENGTHS_NM, SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB,
+    TRISTIMULUS_INTEGRALS, XYZ_TO_LINEAR_SRGB,
 };
 pub use surface::{
     GpuAnisotropyLobe, GpuClearCoatLobe, GpuEmissionLobe, GpuGlintLobe, GpuMeasuredBrdfLobe,

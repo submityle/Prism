@@ -293,6 +293,112 @@ fn prism_layer_branch_weight_film(direction: vec3<f32>, macro_normal: vec3<f32>,
     return vec4<f32>(result, 1.0);
 }
 
+// One Airy sample at a single wavelength: `(reflectance, transmittance)` for
+// that wavelength only. Same physics and degenerate limits as
+// `prism_layer_film`, with the fixed three-channel centres replaced by an
+// arbitrary `wavelength_nm`, so the spectral sampler can ask for representative
+// wavelengths instead of the display primaries.
+fn prism_layer_film_at(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, wavelength_nm: f32) -> vec2<f32> {
+    if !(wavelength_nm > 0.0) || !prism_optical_finite(wavelength_nm) { return vec2<f32>(0.0, 0.0); }
+    let closed = !(incident_ior > 0.0) || !prism_optical_finite(incident_ior) || !(exit_ior > 0.0) || !prism_optical_finite(exit_ior) || !prism_optical_finite(cosine) || cosine < 0.0;
+    if closed || !prism_optical_finite(film_ior) || film_ior <= 0.0 { return vec2<f32>(0.0, 0.0); }
+    if !prism_optical_finite(thickness_nm) || thickness_nm < 0.0 { return vec2<f32>(1.0, 0.0); }
+    let c0 = min(cosine, 1.0);
+    if c0 <= 0.0 { return vec2<f32>(1.0, 0.0); }
+    let sin0 = sqrt(max(1.0 - c0 * c0, 0.0));
+    let sin1 = incident_ior * sin0 / film_ior;
+    let sin2 = incident_ior * sin0 / exit_ior;
+    if sin1 >= 1.0 || sin2 >= 1.0 { return vec2<f32>(1.0, 0.0); }
+    let c1 = sqrt(max(1.0 - sin1 * sin1, 0.0));
+    let c2 = sqrt(max(1.0 - sin2 * sin2, 0.0));
+    let r01_s = (incident_ior * c0 - film_ior * c1) / (incident_ior * c0 + film_ior * c1);
+    let r12_s = (film_ior * c1 - exit_ior * c2) / (film_ior * c1 + exit_ior * c2);
+    let r01_p = (c0 / incident_ior - c1 / film_ior) / (c0 / incident_ior + c1 / film_ior);
+    let r12_p = (c1 / film_ior - c2 / exit_ior) / (c1 / film_ior + c2 / exit_ior);
+    let phase_scale = 12.566370614359172 * film_ior * thickness_nm * c1;
+    let interference = cos(phase_scale / wavelength_nm);
+    let r = 0.5 * (prism_layer_film_airy(r01_s, r12_s, interference) + prism_layer_film_airy(r01_p, r12_p, interference));
+    let reflectance = select(clamp(r, 0.0, 1.0), 1.0, !prism_optical_finite(r));
+    return vec2<f32>(reflectance, 1.0 - reflectance);
+}
+
+// Scalar twin of `prism_layer_film_channel` for a single wavelength.
+fn prism_layer_film_airy(r01: f32, r12: f32, interference: f32) -> f32 {
+    let r01_sq = r01 * r01;
+    let r12_sq = r12 * r12;
+    let cross = 2.0 * r01 * r12 * interference;
+    let denominator = 1.0 + r01_sq * r12_sq + cross;
+    return select(1.0, (r01_sq + r12_sq + cross) / max(denominator, 1.0e-12), denominator > 1.0e-12);
+}
+
+// Spectral film response in linear sRGB: the Airy response of four
+// representative wavelengths weighted by the baked CIE-1931-to-linear-sRGB
+// coefficients (`SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB` in
+// `prism_render_material::spectral`, baked by the generator as `vec4<f32>`
+// registers). Both vectors are compile-time constants, so the four samples
+// reduce to one `dot` product per channel. The result is clamped to [0, 1]: the
+// equal-energy sample set is a signed extrapolation at the spectrum ends, so a
+// reconstructed channel can leave range, and the caller needs a bounded
+// response exactly like the three-channel path.
+fn prism_layer_film_spectral(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> NativeLayerFilm {
+    let first = prism_layer_film_at(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths.x);
+    let second = prism_layer_film_at(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths.y);
+    let third = prism_layer_film_at(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths.z);
+    let fourth = prism_layer_film_at(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths.w);
+    let reflectance = vec4<f32>(first.x, second.x, third.x, fourth.x);
+    let transmittance = vec4<f32>(first.y, second.y, third.y, fourth.y);
+    let r = clamp(vec3<f32>(dot(reflectance, weight_r), dot(reflectance, weight_g), dot(reflectance, weight_b)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let t = clamp(vec3<f32>(dot(transmittance, weight_r), dot(transmittance, weight_g), dot(transmittance, weight_b)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return NativeLayerFilm(r, t);
+}
+
+fn prism_layer_film_reflectance_spectral(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec3<f32> {
+    return prism_layer_film_spectral(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths, weight_r, weight_g, weight_b).reflectance;
+}
+
+fn prism_layer_film_beam_spectral(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, absorption: vec3<f32>, thickness: f32, cos_t: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec3<f32> {
+    let film = prism_layer_film_spectral(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths, weight_r, weight_g, weight_b);
+    return film.transmittance * exp(-absorption * thickness / max(cos_t, 1.0e-6));
+}
+
+// Spectral twin of `prism_layer_map_interface_film`: identical refraction and
+// closed-path behaviour, with the transmitted beam replaced by the spectral
+// film transmittance.
+fn prism_layer_map_interface_film_spectral(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, thickness: f32, incident_ior: f32, film_ior: f32, film_thickness_nm: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, absorption, thickness);
+    if !result.open || !(result.angular_ratio > 0.0) { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    let cos_t = cosine / result.angular_ratio;
+    if !(cos_t > 0.0) { result.beam = vec3<f32>(0.0); return result; }
+    result.beam = prism_layer_film_beam_spectral(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, cosine, absorption, thickness, cos_t, wavelengths, weight_r, weight_g, weight_b);
+    return result;
+}
+
+// Spectral twin of `prism_layer_branch_weight_film`: the same guards, Smith G2
+// and angular ratio, with the film transmission taken from the spectral
+// sampler. A film never takes the CPU `eta == 1` attenuation-only shortcut.
+fn prism_layer_branch_weight_film_spectral(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, thickness: f32, view: bool, incident_ior: f32, film_ior: f32, film_thickness_nm: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec4<f32> {
+    if !mapped.open || !(eta > 0.0) || !prism_optical_finite(eta) { return vec4<f32>(0.0); }
+    let cos_x = dot(direction, macro_normal);
+    let cos_t = dot(mapped.direction, macro_normal);
+    let cos_nh = dot(macro_normal, interface_normal);
+    let cos_xh = dot(direction, interface_normal);
+    if cos_x <= 1.0e-6 || cos_t <= 1.0e-6 || cos_nh <= 1.0e-6 || cos_xh <= 0.0 { return vec4<f32>(0.0); }
+    let depth = absorption * thickness;
+    let attenuation = select(vec3<f32>(1.0), exp(-depth / max(cos_t, 1.0e-6)), depth > vec3<f32>(0.0));
+    let transmission = prism_layer_film_spectral(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, min(cos_xh, 1.0), wavelengths, weight_r, weight_g, weight_b).transmittance;
+    let alpha = clamp(roughness, 0.0, 1.0);
+    let alpha_sq = alpha * alpha;
+    let c1 = clamp(cos_x, 0.0, 1.0);
+    let t1 = clamp(cos_t, 0.0, 1.0);
+    let geometry = 1.0 / (1.0 + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - c1 * c1) / (c1 * c1)) - 1.0) + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - t1 * t1) / (t1 * t1)) - 1.0));
+    let ratio = select(cos_xh / (cos_nh * max(cos_t, 1.0e-6)), cos_xh / (cos_x * cos_nh), view);
+    let scale = geometry * ratio * select(1.0, mapped.inverse_eta_sq, view);
+    let result = transmission * scale * attenuation;
+    if !prism_optical_finite(scale) || scale < 0.0 || !prism_optical_finite(result.x) || !prism_optical_finite(result.y) || !prism_optical_finite(result.z) { return vec4<f32>(0.0); }
+    return vec4<f32>(result, 1.0);
+}
+
 // CPU `lobe_table` for one layer (16 cosine nodes): `lobe_average(profile,
 // (node+0.5)/16, roughness)` with the fixed 8 quantile x 8 azimuth samples,
 // Smith geometry weighting, linear profile interpolation and [0,1] clamp.

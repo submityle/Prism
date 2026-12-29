@@ -308,6 +308,112 @@ fn prism_layer_branch_weight_film(direction: vec3<f32>, macro_normal: vec3<f32>,
     return vec4<f32>(result, 1.0);
 }
 
+// One Airy sample at a single wavelength: `(reflectance, transmittance)` for
+// that wavelength only. Same physics and degenerate limits as
+// `prism_layer_film`, with the fixed three-channel centres replaced by an
+// arbitrary `wavelength_nm`, so the spectral sampler can ask for representative
+// wavelengths instead of the display primaries.
+fn prism_layer_film_at(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, wavelength_nm: f32) -> vec2<f32> {
+    if !(wavelength_nm > 0.0) || !prism_optical_finite(wavelength_nm) { return vec2<f32>(0.0, 0.0); }
+    let closed = !(incident_ior > 0.0) || !prism_optical_finite(incident_ior) || !(exit_ior > 0.0) || !prism_optical_finite(exit_ior) || !prism_optical_finite(cosine) || cosine < 0.0;
+    if closed || !prism_optical_finite(film_ior) || film_ior <= 0.0 { return vec2<f32>(0.0, 0.0); }
+    if !prism_optical_finite(thickness_nm) || thickness_nm < 0.0 { return vec2<f32>(1.0, 0.0); }
+    let c0 = min(cosine, 1.0);
+    if c0 <= 0.0 { return vec2<f32>(1.0, 0.0); }
+    let sin0 = sqrt(max(1.0 - c0 * c0, 0.0));
+    let sin1 = incident_ior * sin0 / film_ior;
+    let sin2 = incident_ior * sin0 / exit_ior;
+    if sin1 >= 1.0 || sin2 >= 1.0 { return vec2<f32>(1.0, 0.0); }
+    let c1 = sqrt(max(1.0 - sin1 * sin1, 0.0));
+    let c2 = sqrt(max(1.0 - sin2 * sin2, 0.0));
+    let r01_s = (incident_ior * c0 - film_ior * c1) / (incident_ior * c0 + film_ior * c1);
+    let r12_s = (film_ior * c1 - exit_ior * c2) / (film_ior * c1 + exit_ior * c2);
+    let r01_p = (c0 / incident_ior - c1 / film_ior) / (c0 / incident_ior + c1 / film_ior);
+    let r12_p = (c1 / film_ior - c2 / exit_ior) / (c1 / film_ior + c2 / exit_ior);
+    let phase_scale = 12.566370614359172 * film_ior * thickness_nm * c1;
+    let interference = cos(phase_scale / wavelength_nm);
+    let r = 0.5 * (prism_layer_film_airy(r01_s, r12_s, interference) + prism_layer_film_airy(r01_p, r12_p, interference));
+    let reflectance = select(clamp(r, 0.0, 1.0), 1.0, !prism_optical_finite(r));
+    return vec2<f32>(reflectance, 1.0 - reflectance);
+}
+
+// Scalar twin of `prism_layer_film_channel` for a single wavelength.
+fn prism_layer_film_airy(r01: f32, r12: f32, interference: f32) -> f32 {
+    let r01_sq = r01 * r01;
+    let r12_sq = r12 * r12;
+    let cross = 2.0 * r01 * r12 * interference;
+    let denominator = 1.0 + r01_sq * r12_sq + cross;
+    return select(1.0, (r01_sq + r12_sq + cross) / max(denominator, 1.0e-12), denominator > 1.0e-12);
+}
+
+// Spectral film response in linear sRGB: the Airy response of four
+// representative wavelengths weighted by the baked CIE-1931-to-linear-sRGB
+// coefficients (`SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB` in
+// `prism_render_material::spectral`, baked by the generator as `vec4<f32>`
+// registers). Both vectors are compile-time constants, so the four samples
+// reduce to one `dot` product per channel. The result is clamped to [0, 1]: the
+// equal-energy sample set is a signed extrapolation at the spectrum ends, so a
+// reconstructed channel can leave range, and the caller needs a bounded
+// response exactly like the three-channel path.
+fn prism_layer_film_spectral(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> NativeLayerFilm {
+    let first = prism_layer_film_at(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths.x);
+    let second = prism_layer_film_at(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths.y);
+    let third = prism_layer_film_at(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths.z);
+    let fourth = prism_layer_film_at(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths.w);
+    let reflectance = vec4<f32>(first.x, second.x, third.x, fourth.x);
+    let transmittance = vec4<f32>(first.y, second.y, third.y, fourth.y);
+    let r = clamp(vec3<f32>(dot(reflectance, weight_r), dot(reflectance, weight_g), dot(reflectance, weight_b)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let t = clamp(vec3<f32>(dot(transmittance, weight_r), dot(transmittance, weight_g), dot(transmittance, weight_b)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return NativeLayerFilm(r, t);
+}
+
+fn prism_layer_film_reflectance_spectral(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec3<f32> {
+    return prism_layer_film_spectral(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths, weight_r, weight_g, weight_b).reflectance;
+}
+
+fn prism_layer_film_beam_spectral(incident_ior: f32, exit_ior: f32, film_ior: f32, thickness_nm: f32, cosine: f32, absorption: vec3<f32>, thickness: f32, cos_t: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec3<f32> {
+    let film = prism_layer_film_spectral(incident_ior, exit_ior, film_ior, thickness_nm, cosine, wavelengths, weight_r, weight_g, weight_b);
+    return film.transmittance * exp(-absorption * thickness / max(cos_t, 1.0e-6));
+}
+
+// Spectral twin of `prism_layer_map_interface_film`: identical refraction and
+// closed-path behaviour, with the transmitted beam replaced by the spectral
+// film transmittance.
+fn prism_layer_map_interface_film_spectral(direction: vec3<f32>, normal: vec3<f32>, eta: f32, absorption: vec3<f32>, thickness: f32, incident_ior: f32, film_ior: f32, film_thickness_nm: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> NativeLayerInterfaceMapping {
+    var result = prism_layer_map_interface(direction, normal, eta, absorption, thickness);
+    if !result.open || !(result.angular_ratio > 0.0) { return result; }
+    let cosine = min(dot(direction, normal), 1.0);
+    let cos_t = cosine / result.angular_ratio;
+    if !(cos_t > 0.0) { result.beam = vec3<f32>(0.0); return result; }
+    result.beam = prism_layer_film_beam_spectral(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, cosine, absorption, thickness, cos_t, wavelengths, weight_r, weight_g, weight_b);
+    return result;
+}
+
+// Spectral twin of `prism_layer_branch_weight_film`: the same guards, Smith G2
+// and angular ratio, with the film transmission taken from the spectral
+// sampler. A film never takes the CPU `eta == 1` attenuation-only shortcut.
+fn prism_layer_branch_weight_film_spectral(direction: vec3<f32>, macro_normal: vec3<f32>, interface_normal: vec3<f32>, mapped: NativeLayerInterfaceMapping, eta: f32, roughness: f32, absorption: vec3<f32>, thickness: f32, view: bool, incident_ior: f32, film_ior: f32, film_thickness_nm: f32, wavelengths: vec4<f32>, weight_r: vec4<f32>, weight_g: vec4<f32>, weight_b: vec4<f32>) -> vec4<f32> {
+    if !mapped.open || !(eta > 0.0) || !prism_optical_finite(eta) { return vec4<f32>(0.0); }
+    let cos_x = dot(direction, macro_normal);
+    let cos_t = dot(mapped.direction, macro_normal);
+    let cos_nh = dot(macro_normal, interface_normal);
+    let cos_xh = dot(direction, interface_normal);
+    if cos_x <= 1.0e-6 || cos_t <= 1.0e-6 || cos_nh <= 1.0e-6 || cos_xh <= 0.0 { return vec4<f32>(0.0); }
+    let depth = absorption * thickness;
+    let attenuation = select(vec3<f32>(1.0), exp(-depth / max(cos_t, 1.0e-6)), depth > vec3<f32>(0.0));
+    let transmission = prism_layer_film_spectral(incident_ior, eta * incident_ior, film_ior, film_thickness_nm, min(cos_xh, 1.0), wavelengths, weight_r, weight_g, weight_b).transmittance;
+    let alpha = clamp(roughness, 0.0, 1.0);
+    let alpha_sq = alpha * alpha;
+    let c1 = clamp(cos_x, 0.0, 1.0);
+    let t1 = clamp(cos_t, 0.0, 1.0);
+    let geometry = 1.0 / (1.0 + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - c1 * c1) / (c1 * c1)) - 1.0) + 0.5 * (sqrt(1.0 + alpha_sq * alpha_sq * (1.0 - t1 * t1) / (t1 * t1)) - 1.0));
+    let ratio = select(cos_xh / (cos_nh * max(cos_t, 1.0e-6)), cos_xh / (cos_x * cos_nh), view);
+    let scale = geometry * ratio * select(1.0, mapped.inverse_eta_sq, view);
+    let result = transmission * scale * attenuation;
+    if !prism_optical_finite(scale) || scale < 0.0 || !prism_optical_finite(result.x) || !prism_optical_finite(result.y) || !prism_optical_finite(result.z) { return vec4<f32>(0.0); }
+    return vec4<f32>(result, 1.0);
+}
+
 
 
 
@@ -405,13 +511,25 @@ fn normalized_wgsl_function(source: &str, name: &str) -> String {
 
 #[test]
 fn layered_primitives_filter_helper_matches_the_codegen_stub() {
-    let production =
-        normalized_wgsl_function(LAYERED_PRIMITIVES_SRC, "prism_layer_filtered_alpha_sq");
-    let stub = normalized_wgsl_function(LAYER_TEST_PREAMBLE, "prism_layer_filtered_alpha_sq");
-    assert_eq!(
-        stub, production,
-        "the LAYER_TEST_PREAMBLE stub drifted from native_layered_primitives.wgsl"
-    );
+    // Every helper the generated bodies call must exist in the stub with the
+    // same arithmetic, otherwise naga would validate text the GPU never sees.
+    for name in [
+        "prism_layer_filtered_alpha_sq",
+        "prism_layer_film_at",
+        "prism_layer_film_airy",
+        "prism_layer_film_spectral",
+        "prism_layer_film_reflectance_spectral",
+        "prism_layer_film_beam_spectral",
+        "prism_layer_map_interface_film_spectral",
+        "prism_layer_branch_weight_film_spectral",
+    ] {
+        let production = normalized_wgsl_function(LAYERED_PRIMITIVES_SRC, name);
+        let stub = normalized_wgsl_function(LAYER_TEST_PREAMBLE, name);
+        assert_eq!(
+            stub, production,
+            "the LAYER_TEST_PREAMBLE stub drifted from native_layered_primitives.wgsl at {name}"
+        );
+    }
 }
 
 fn rough_bound_program(eta_a: f32, eta_b: f32, roughness: f32) -> OpticalProgram {
@@ -429,9 +547,16 @@ fn rough_bound_program(eta_a: f32, eta_b: f32, roughness: f32) -> OpticalProgram
 }
 
 fn validate_bound_rough_source(program: &OpticalProgram) -> String {
+    validate_bound_rough_source_with(program, super::DirectionalCodegenOptions::default())
+}
+
+fn validate_bound_rough_source_with(
+    program: &OpticalProgram,
+    options: super::DirectionalCodegenOptions,
+) -> String {
     let layout =
         crate::directional_parameters::DirectionalParameterLayout::compile(program).unwrap();
-    let body = compile_bound_directional_response_body(program, &layout).unwrap();
+    let body = compile_bound_directional_response_body_with(program, &layout, options).unwrap();
     let source = format!(
         "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn validate_rough(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{}\n}}\n",
         crate::response_source::RESPONSE_FUNCTION_ABI,
@@ -652,7 +777,14 @@ fn transport_source_len_with_budget(program: &OpticalProgram, budget: usize) -> 
     let plan =
         crate::directional_transport::DirectionalTransportPlan::compile(program, budget).unwrap();
     let mut out = String::new();
-    super::transport::emit_transport(&mut out, program, &indices, &plan).unwrap();
+    super::transport::emit_transport_with(
+        &mut out,
+        program,
+        &indices,
+        &plan,
+        super::DirectionalCodegenOptions::default(),
+    )
+    .unwrap();
     out.len()
 }
 
@@ -1226,8 +1358,16 @@ fn admitted_graph_cannot_bypass_executable_source_budget() {
 }
 
 fn validate_static_rough_source(program: &OpticalProgram) -> String {
+    validate_static_rough_source_with(program, super::DirectionalCodegenOptions::default())
+}
+
+fn validate_static_rough_source_with(
+    program: &OpticalProgram,
+    options: super::DirectionalCodegenOptions,
+) -> String {
     let body =
-        compile_directional_optical_response_body(program, &|_, _| Some(terminal())).unwrap();
+        compile_directional_optical_response_body_with(program, &|_, _| Some(terminal()), options)
+            .unwrap();
     let source = format!(
         "{}{}const SURFACE_WORDS: u32 = {}u;\n{}\nfn validate_rough_static(surface: RegisteredSurfaceData, lighting: RegisteredLightingContext, view: RegisteredView, custom: RegisteredCustomData) -> RegisteredOpticalResponse {{\n{}\n}}\n",
         crate::response_source::RESPONSE_FUNCTION_ABI,
@@ -1943,7 +2083,44 @@ fn transport_source_with_infinite_budget(program: &OpticalProgram) -> String {
         crate::directional_transport::DirectionalTransportPlan::compile(program, usize::MAX / 2)
             .unwrap();
     let mut out = String::new();
-    super::transport::emit_transport(&mut out, program, &indices, &plan).unwrap();
+    super::transport::emit_transport_with(
+        &mut out,
+        program,
+        &indices,
+        &plan,
+        super::DirectionalCodegenOptions::default(),
+    )
+    .unwrap();
+    out
+}
+
+/// The emitted transport source in spectral film mode, same budget as
+/// [`transport_source_with_infinite_budget`] so the two modes are comparable.
+fn spectral_transport_source(program: &OpticalProgram) -> String {
+    transport_source_with_options(
+        program,
+        super::DirectionalCodegenOptions {
+            film_spectrum: crate::spectral::FilmSpectrum::Spectral,
+        },
+    )
+}
+
+/// [`spectral_transport_source`]'s generic form, for both modes.
+fn transport_source_with_options(
+    program: &OpticalProgram,
+    options: super::DirectionalCodegenOptions,
+) -> String {
+    let indices: std::collections::BTreeMap<_, _> = program
+        .nodes()
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id, i))
+        .collect();
+    let plan =
+        crate::directional_transport::DirectionalTransportPlan::compile(program, usize::MAX / 2)
+            .unwrap();
+    let mut out = String::new();
+    super::transport::emit_transport_with(&mut out, program, &indices, &plan, options).unwrap();
     out
 }
 
@@ -2108,6 +2285,35 @@ fn film_mirror(
     thickness_nm: f32,
     cosine: f32,
 ) -> ([f32; 3], [f32; 3]) {
+    let mut reflectance = [0.0f32; 3];
+    let mut transmittance = [0.0f32; 3];
+    for channel in 0..3 {
+        let (r, t) = film_mirror_at(
+            incident_ior,
+            exit_ior,
+            film_ior,
+            thickness_nm,
+            cosine,
+            crate::thin_film::FILM_CHANNEL_WAVELENGTHS_NM[channel],
+        );
+        reflectance[channel] = r;
+        transmittance[channel] = t;
+    }
+    (reflectance, transmittance)
+}
+
+/// `prism_layer_film_at` of `native_layered_primitives.wgsl`, in `f32`.
+fn film_mirror_at(
+    incident_ior: f32,
+    exit_ior: f32,
+    film_ior: f32,
+    thickness_nm: f32,
+    cosine: f32,
+    wavelength_nm: f32,
+) -> (f32, f32) {
+    if !(wavelength_nm > 0.0) || !wavelength_nm.is_finite() {
+        return (0.0, 0.0);
+    }
     let closed = !(incident_ior > 0.0)
         || !incident_ior.is_finite()
         || !(exit_ior > 0.0)
@@ -2115,20 +2321,20 @@ fn film_mirror(
         || !cosine.is_finite()
         || cosine < 0.0;
     if closed || !film_ior.is_finite() || film_ior <= 0.0 {
-        return ([0.0; 3], [0.0; 3]);
+        return (0.0, 0.0);
     }
     if !thickness_nm.is_finite() || thickness_nm < 0.0 {
-        return ([1.0; 3], [0.0; 3]);
+        return (1.0, 0.0);
     }
     let c0 = cosine.min(1.0);
     if !(c0 > 0.0) {
-        return ([1.0; 3], [0.0; 3]);
+        return (1.0, 0.0);
     }
     let sin0 = (1.0 - c0 * c0).max(0.0).sqrt();
     let sin1 = incident_ior * sin0 / film_ior;
     let sin2 = incident_ior * sin0 / exit_ior;
     if sin1 >= 1.0 || sin2 >= 1.0 {
-        return ([1.0; 3], [0.0; 3]);
+        return (1.0, 0.0);
     }
     let c1 = (1.0 - sin1 * sin1).max(0.0).sqrt();
     let c2 = (1.0 - sin2 * sin2).max(0.0).sqrt();
@@ -2147,22 +2353,49 @@ fn film_mirror(
         }
         (r01_sq + r12_sq + cross) / denominator
     };
+    let interference = (phase_scale / wavelength_nm).cos();
+    let average = 0.5 * (airy(r01_s, r12_s, interference) + airy(r01_p, r12_p, interference));
+    let reflectance = if average.is_finite() {
+        average.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (reflectance, 1.0 - reflectance)
+}
+
+/// `prism_layer_film_spectral` of `native_layered_primitives.wgsl`, in `f32`:
+/// the four baked wavelengths weighted by the baked linear-sRGB coefficients,
+/// clamped exactly like the WGSL.
+fn spectral_film_mirror(
+    incident_ior: f32,
+    exit_ior: f32,
+    film_ior: f32,
+    thickness_nm: f32,
+    cosine: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let sample_count = crate::spectral::SPECTRAL_FILM_SAMPLE_COUNT;
+    let wavelengths = crate::spectral::SPECTRAL_FILM_WAVELENGTHS_NM;
+    let weights = crate::spectral::SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB;
     let mut reflectance = [0.0f32; 3];
+    let mut transmittance = [0.0f32; 3];
     for channel in 0..3 {
-        let interference =
-            (phase_scale / crate::thin_film::FILM_CHANNEL_WAVELENGTHS_NM[channel]).cos();
-        let average = 0.5 * (airy(r01_s, r12_s, interference) + airy(r01_p, r12_p, interference));
-        reflectance[channel] = if average.is_finite() {
-            average.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        let mut weighted_reflectance = 0.0f32;
+        let mut weighted_transmittance = 0.0f32;
+        for index in 0..sample_count {
+            let (r, t) = film_mirror_at(
+                incident_ior,
+                exit_ior,
+                film_ior,
+                thickness_nm,
+                cosine,
+                wavelengths[index],
+            );
+            weighted_reflectance += weights[channel][index] * r;
+            weighted_transmittance += weights[channel][index] * t;
+        }
+        reflectance[channel] = weighted_reflectance.clamp(0.0, 1.0);
+        transmittance[channel] = weighted_transmittance.clamp(0.0, 1.0);
     }
-    let transmittance = [
-        1.0 - reflectance[0],
-        1.0 - reflectance[1],
-        1.0 - reflectance[2],
-    ];
     (reflectance, transmittance)
 }
 
@@ -2246,5 +2479,246 @@ fn filmed_stacks_stay_inside_the_executable_budget() {
             "{layers}-layer filmed body {}B exceeds the 64 KiB budget",
             body.len()
         );
+    }
+}
+
+/// The emitted spectral film arithmetic, evaluated in `f32` exactly as WGSL
+/// will, must reproduce the CPU sampler and must actually move the response.
+#[test]
+fn spectral_film_mirror_matches_the_cpu_sampler_and_separates_from_three_channels() {
+    let mut worst_mirror = 0.0f32;
+    let mut worst_separation = 0.0f32;
+    let mut checked = 0usize;
+    for (film_ior, thickness_nm) in [
+        (1.0f32, 0.0f32),
+        (1.38, 100.0),
+        (1.38, 180.0),
+        (2.05, 120.0),
+        (2.35, 700.0),
+    ] {
+        for cosine in [0.02f32, 0.1, 0.3, 0.5, 0.7071, 0.9, 1.0] {
+            for (incident_ior, exit_ior) in [(1.0f32, 1.5f32), (1.5, 1.0), (1.0, 1.0)] {
+                let film = crate::optical::ThinFilm::new(film_ior, thickness_nm).unwrap();
+                let (reflectance, transmittance) =
+                    spectral_film_mirror(incident_ior, exit_ior, film_ior, thickness_nm, cosine);
+                let expected_reflectance =
+                    crate::spectral::film_reflectance_spectral(incident_ior, exit_ior, film, cosine);
+                let expected_transmittance = crate::spectral::film_transmittance_spectral(
+                    incident_ior,
+                    exit_ior,
+                    film,
+                    cosine,
+                );
+                for channel in 0..3 {
+                    worst_mirror = worst_mirror
+                        .max((reflectance[channel] - expected_reflectance[channel]).abs())
+                        .max((transmittance[channel] - expected_transmittance[channel]).abs());
+                }
+                let (three_channel, _) =
+                    film_mirror(incident_ior, exit_ior, film_ior, thickness_nm, cosine);
+                if (film_ior, thickness_nm) == (2.35, 700.0) && cosine == 1.0 {
+                    for channel in 0..3 {
+                        worst_separation = worst_separation
+                            .max((reflectance[channel] - three_channel[channel]).abs());
+                    }
+                }
+                checked += 1;
+            }
+        }
+    }
+    eprintln!(
+        "[spectral-mirror] checked={checked} mirror_error={worst_mirror:.3e} \
+         strong_film_separation={worst_separation:.4}"
+    );
+    assert!(
+        worst_mirror < 1.0e-5,
+        "the emitted spectral arithmetic drifted from the CPU sampler by {worst_mirror}"
+    );
+    assert!(
+        worst_separation > 0.1,
+        "the strong dispersion film must separate the spectral and three-channel responses, \
+         worst channel difference {worst_separation}"
+    );
+}
+
+/// Spectral mode must be additive: the same program compiles to the recorded
+/// three-channel source by default and only adds the baked sampler when asked.
+#[test]
+fn spectral_filmed_stacks_validate_and_stay_inside_the_budget() {
+    let spectral = super::DirectionalCodegenOptions {
+        film_spectrum: crate::spectral::FilmSpectrum::Spectral,
+    };
+    let sample_count = crate::spectral::SPECTRAL_FILM_SAMPLE_COUNT;
+    let (baked_wavelengths, baked_weights) =
+        crate::spectral::spectral_film_bake::<{ crate::spectral::SPECTRAL_FILM_SAMPLE_COUNT }>();
+    assert_eq!(baked_wavelengths, crate::spectral::SPECTRAL_FILM_WAVELENGTHS_NM);
+    assert_eq!(baked_weights, crate::spectral::SPECTRAL_FILM_WEIGHTS_LINEAR_SRGB);
+    let wavelength_register = format!(
+        "let layer_film_wl=vec4<f32>({:?},{:?},{:?},{:?})",
+        baked_wavelengths[0], baked_wavelengths[1], baked_wavelengths[2], baked_wavelengths[3]
+    );
+    assert_eq!(sample_count, 4);
+    for (label, film_ior, film_nm) in [("coarse", 1.38f32, 180.0f32), ("strong", 2.35, 700.0)] {
+        for layers in [2usize, 3, 4] {
+            let interfaces: Vec<(f32, f32, Option<f32>)> = (0..layers)
+                .map(|index| {
+                    if index % 2 == 0 {
+                        (1.0, 1.5, Some(0.5))
+                    } else {
+                        (1.5, 1.0, Some(0.35))
+                    }
+                })
+                .collect();
+            let program = filmed_stack_program(&interfaces, film_ior, film_nm);
+            let plain = transport_source_with_options(
+                &program,
+                super::DirectionalCodegenOptions::default(),
+            );
+            let boosted = spectral_transport_source(&program);
+
+            // The default path keeps the three-channel family and never sees a
+            // spectral register.
+            assert!(plain.contains("prism_layer_map_interface_film("));
+            assert!(plain.contains("prism_layer_branch_weight_film("));
+            assert!(
+                !plain.contains("_spectral") && !plain.contains("layer_film_wl"),
+                "{label}/{layers}: the default mode must stay three-channel"
+            );
+            // Spectral mode swaps the family and bakes the sampler exactly once.
+            for needed in [
+                "prism_layer_map_interface_film_spectral(",
+                "prism_layer_branch_weight_film_spectral(",
+                "prism_layer_film_reflectance_spectral(",
+                wavelength_register.as_str(),
+            ] {
+                assert!(
+                    boosted.contains(needed),
+                    "{label}/{layers}: the spectral body must contain {needed}"
+                );
+            }
+            assert!(
+                !boosted.contains("prism_layer_map_interface_film(")
+                    && !boosted.contains("prism_layer_branch_weight_film(")
+                    && !boosted.contains("prism_layer_film_reflectance("),
+                "{label}/{layers}: spectral mode must not mix in the three-channel family"
+            );
+            assert_eq!(
+                boosted.matches("let layer_film_wl=").count(),
+                1,
+                "{label}/{layers}: the baked sampler must be emitted once per body"
+            );
+            // The transport fragment opens the light loop that the caller
+            // closes, so it is deliberately one brace short like every other
+            // emitted fragment; the full bodies below are the balanced check.
+            assert_eq!(
+                plain.matches('{').count() - plain.matches('}').count(),
+                boosted.matches('{').count() - boosted.matches('}').count(),
+                "{label}/{layers}: spectral mode must not change the fragment shape"
+            );
+
+            // Both modes must parse and validate under naga 30, statically and
+            // with a bound parameter layout.
+            let static_plain = validate_static_rough_source_with(
+                &program,
+                super::DirectionalCodegenOptions::default(),
+            );
+            let static_spectral = validate_static_rough_source_with(&program, spectral);
+            let bound_plain = validate_bound_rough_source_with(
+                &program,
+                super::DirectionalCodegenOptions::default(),
+            );
+            let bound_spectral = validate_bound_rough_source_with(&program, spectral);
+            assert!(static_plain.len() > 0 && static_spectral.len() > 0);
+            assert!(bound_plain.len() > 0 && bound_spectral.len() > 0);
+
+            let grown = boosted.len() as i64 - plain.len() as i64;
+            eprintln!(
+                "[spectral-size] {label} {layers}-layer: three-channel transport={}B \
+                 spectral transport={}B delta={grown}B bound three-channel={}B bound spectral={}B",
+                plain.len(),
+                boosted.len(),
+                bound_plain.len(),
+                bound_spectral.len(),
+            );
+            assert!(
+                bound_spectral.len() < 64 * 1024,
+                "{label}/{layers}: spectral bound body {}B exceeds the 64 KiB budget",
+                bound_spectral.len()
+            );
+            assert!(
+                boosted.len() < 64 * 1024,
+                "{label}/{layers}: spectral transport {}B exceeds the 64 KiB budget",
+                boosted.len()
+            );
+        }
+    }
+}
+
+/// Recorded default-mode bytes of a filmed stack: the three-channel path must
+/// not move when the spectral option was added.
+#[test]
+fn filmed_stacks_keep_their_recorded_three_channel_source_bytes() {
+    let expected: [(usize, usize, u64, u64); 3] = [
+        // (layers, transport bytes, transport hash, bound body hash)
+        (
+            2,
+            19777,
+            15_525_768_137_625_902_574,
+            16_436_220_361_947_073_852,
+        ),
+        (
+            3,
+            26937,
+            7_181_341_488_133_130_111,
+            449_847_886_251_464_771,
+        ),
+        (
+            4,
+            34033,
+            5_967_092_352_134_927_812,
+            14_818_133_803_470_397_759,
+        ),
+    ];
+    for (layers, transport_bytes, transport_hash, bound_hash) in expected {
+        let interfaces: Vec<(f32, f32, Option<f32>)> = (0..layers)
+            .map(|index| {
+                if index % 2 == 0 {
+                    (1.0, 1.5, Some(0.5))
+                } else {
+                    (1.5, 1.0, Some(0.35))
+                }
+            })
+            .collect();
+        let program = filmed_stack_program(&interfaces, 1.38, 180.0);
+        let source = transport_source_with_options(
+            &program,
+            super::DirectionalCodegenOptions::default(),
+        );
+        let layout =
+            crate::directional_parameters::DirectionalParameterLayout::compile(&program).unwrap();
+        let body = compile_bound_directional_response_body(&program, &layout).unwrap();
+        eprintln!(
+            "[film-pin] {layers}: transport={}B hash={} bound_hash={}",
+            source.len(),
+            source_hash(&source),
+            source_hash(&body)
+        );
+        assert_eq!(
+            source.len(),
+            transport_bytes,
+            "filmed {layers}-layer transport bytes moved"
+        );
+        assert_eq!(
+            source_hash(&source),
+            transport_hash,
+            "filmed {layers}-layer transport bytes changed"
+        );
+        assert_eq!(
+            source_hash(&body),
+            bound_hash,
+            "filmed {layers}-layer bound body changed"
+        );
+        assert!(source.contains("layer_film_ior"));
+        assert!(!source.contains("_spectral"));
     }
 }
