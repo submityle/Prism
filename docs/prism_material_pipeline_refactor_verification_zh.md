@@ -4197,3 +4197,35 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
 本轮仍只用共享 `target`（`--jobs 1`、`CARGO_INCREMENTAL=0`、无 `cargo clean`），
 构建前后 `/System/Volumes/Data` 可用空间 7928 MiB → 5663 MiB。限制同正文 §17.7.52.6：
 多次散射增益仍是标量、薄膜为静态接口级（无运行时覆盖）、覆盖率通道不搬运、未做跨后端与性能门禁。
+
+## 8.72 2026-12-29 L15（二）绝对介质栈接入分层传输
+
+| 项 | 结果 |
+| --- | --- |
+| 新增模块 | `pkg/prism_render_material_authoring/src/medium_stack.rs`（458 行；`lib.rs` 注册 + 重导出） |
+| 新增测试 | `tests/medium_stack_bridge.rs`（1036 行，17 项） |
+| 下行/上行 | `lower_medium_stack` = `medium_stack.rs:287`、`to_layer_stack` = `:370`、`LayerStack::to_medium_stack` = `:388` |
+| 接口记账 | `N` 个介质 → `N + 1` 个层规约（`medium_layer_k` + `substrate_interface`） |
+| 绝对链路容差 | 复用 `EXTERIOR_IOR_TOLERANCE = 1e-4`（按参考量归一），与评测器 `eta` 比值诊断同源 |
+| 散射 | 任何通道 `sigma_s != 0`（含 `1e-30`）→ `ScatteringUnsupported { layer, sigma_s }`，无 epsilon |
+| 全 crate 测试 | **218 passed / 0 failed**（lib 21 + 15 个集成二进制 180 + 新增 17） |
+| 磁盘 | 构建前后 `/System/Volumes/Data` 可用 6879 → 5841 MiB（共享 `target`、`--jobs 1`、无 `cargo clean`） |
+
+1. `lowered_stack_evaluates_like_the_authored_equivalent`：手写等价栈与下行结果 `to_xml()` 逐字节相同、
+   `program.hash()` 相同；3 视角 × 3 光源 × 3 粗糙度全网格 `direct/transmission/emission/alpha`
+   差 ≤ 1e-7，且传输通道非零。
+2. `absorption_only_stack_matches_the_reference_slab`：与 `reference_pt::medium_stack` 的
+   `sigma_s = 0` 解析极限对拍（零吸收对照归一，对照值 `0.63661957 = 2/π`）：
+   `sigma_a = [2.0, 1.0, 0.5]` 实测 `0.96078944 / 0.98019867 / 0.99004984`，与
+   `single_pass² = exp(-2τ)` 差 < 1e-5；厚度翻倍比值等于 `single_pass⁴`（≤ 1e-5）；
+   实时通道恒 ≤ 解析 `transmittance`。Fresnel 配置只断言"只减不增、通道序保持、高于双面下界"，
+   因为折射界面还叠加了 shading crate 自己的逐方向界面权重（零吸收对照 0.61834186，比值 0.97129）。
+3. 拒绝路径：断链报 `(medium_layer_0, 1.4, medium_layer_1, 1.33)`；半容差通过、四倍容差拒绝；
+   顶层 1.0 vs 外部 1.33 拒绝、清除外部后按真空读回；远界面携带介质拒绝；表面数不匹配（3 vs 2 / 4）。
+4. 规模与持久化：64 层 → 65 规约（≤ `MAX_LAYER_STACK_LAYERS = 128`）；`to_xml`/`from_xml` 保真且下行幂等。
+5. 模糊：固定种子 `0x5eed_1234_9abc_def0`，**1024** 例（0–8 层、外部 1.0–2.0、折射率 1.0–2.5、含
+   零厚度与不透明基板）全程无 panic，逐例校验界面链按 f32 拷贝闭合与往返等价。
+
+限制（同正文 §17.7.53.5）：下行界面恒光滑（`MediumStack` 无粗糙度/各向异性/薄膜）；散射按契约拒绝；
+基板闭包身份复用使其自身 BSDF 直接响应被计一次；`Opaque{ior}` 索引匹配时与 `Transmissive` 不可区分；
+本轮只做 CPU 桥接，未做 GPU 证据与性能门禁。

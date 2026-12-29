@@ -3837,6 +3837,97 @@ max_abs=0.003877 max_rel=0.000762`，其中 5 个有薄膜的层栈还断言「�
 4. 覆盖率通道不注册薄膜寄存器（不影响正确性，只是不搬运）。
 5. 未做 GPU 性能预算与跨后端数值门禁。
 
+#### 17.7.53 L15（二）：绝对介质栈接入分层传输（2026-12-29）
+
+`pkg/prism_render_material/src/medium_stack.rs` 自 L14 起就有绝对参与介质 IR（每层绝对折射率 +
+逐通道 `sigma_a`/`sigma_s` + 米制厚度 + 基板标记），但它与生产分层路径之间没有桥：`LayerStack`
+存的是 `(eta_a, eta_b)` 相对对，两者各自被 L14/L11 的测试覆盖，却从未互相校验。本轮补上这条桥，
+并把它放在**唯一**的翻译点，避免每个调用方各自重推一遍绝对/相对换算。
+
+新模块 `pkg/prism_render_material_authoring/src/medium_stack.rs`（458 行，`pub mod medium_stack;`
+注册于 `src/lib.rs`），`lower_medium_stack` / `to_layer_stack` 下行，`LayerStack::to_medium_stack`
+上行。
+
+##### 17.7.53.1 接口记账：`N` 个介质 → `N + 1` 个层规约
+
+`MediumStack` 的接口定义是"相邻两个绝对折射率构成一个界面，基板最多拥有一个界面"，也就是 `N` 层
+介质拥有 `N` 个成对界面**加上**一个层本身够不到的远界面（`MediumStack::exit_ior`）。`LayerStack`
+没有这种拆分：层规约**就是**界面，脱离界面的层不存在。因此下行必然产出 `N + 1` 个层规约：
+
+| 层规约 | 接口 `(eta_a, eta_b)` | 介质 |
+| --- | --- | --- |
+| `medium_layer_k`（`k < N`） | `(外部 \| medium[k-1], medium[k])` | `medium[k]` 的 `(sigma_a, thickness)` |
+| `substrate_interface` | `(medium[N-1], exit_ior)` | 空（`[0.0; 3]`、`0.0`） |
+
+末尾这个规约拥有远界面，其透射侧是 `MediumStack::exit_ior`：`Transmissive` 基板时就是外部折射率
+（体在外部介质中闭合），`Opaque` 时是基板自身折射率。这是**同时**满足"最外层 `eta_a` 等于声明外部
+折射率"与"最内层 `eta_b` 等于基板透射侧折射率"的唯一形态。64 层上限只产生 65 个规约，远低于
+`MAX_LAYER_STACK_LAYERS = 128`。
+
+调用方给 `N + 1` 个 `SurfaceIdentity`（最后一个既作远界面规约的表面，又作 `LayerStack::substrate`，
+因为层 IR 没有"裸界面"节点）。由此产生的记账结果已文档化：基板闭包自身的 BSDF 既被算作远界面的
+直接响应、又出现在其子树里，这是层模型自身的记账口径，不是桥引入的偏差。
+
+##### 17.7.53.2 以拒绝代替静默代入
+
+1. **绝对链路**：入射侧从 `MediumStack::exterior()` 起算，逐层把 `eta_b` 传给下一层的 `eta_a`，
+   不做任何"就近取整"。
+2. **上行必须自洽**：顶层 `eta_a` 要对得上声明外部折射率（`ExteriorMedium::matches_ior`）；相邻两层
+   `layers[k].eta_b` 与 `layers[k+1].eta_a` 必须在 `EXTERIOR_IOR_TOLERANCE = 1e-4`（按参考量归一）
+   内同指一个绝对折射率。超差即 `InterfaceChainMismatch { upper, upper_eta_b, lower, lower_eta_a }`
+   或 `TopInterfaceExteriorMismatch { layer, eta_a, exterior_ior }`，两侧层名与数值都写进错误里；
+   容差与评测器自身的 `eta` 比值诊断同源，所以桥与运行时的边界永远一致。
+3. **远界面不得携带介质**：最后一个规约若写了吸收或厚度，返回
+   `SubstrateInterfaceCarriesMedium { layer }`，而不是把它当体处理。
+4. **散射精确拒绝**：`LayerStack` 只有 `sigma_a`，评测器也只做 Beer 衰减。任何通道的 `sigma_s`
+   非零（**恰好** `0.0` 才通过，`1e-30` 也拒绝，不加 epsilon）都返回
+   `ScatteringUnsupported { layer, sigma_s }`，因为极小散射系数同样改变层栈无法表达的物理。
+5. **不可表达项**：`MediumStack` 没有粗糙度/各向异性/薄膜字段，故下行界面恒为光滑（这是画质缺口，
+   不是 bug：要光滑以上外观时，先下行成形、再用 `LayerParameter` 把界面参数化）；`Opaque{ior}`
+   与外部折射率索引匹配时与 `Transmissive` 产生完全相同的远界面，上行按 `Transmissive` 读回并
+   记录取舍（信息论上不可恢复）；空栈下行成"仅基板"的 0 规约栈，上行把基板标记归一为 `Transmissive`。
+
+##### 17.7.53.3 实时一致性证据（纯 CPU）
+
+1. `lowered_stack_evaluates_like_the_authored_equivalent`：手写等价栈（数字不来自下行）与下行结果
+   的 `to_xml()` 逐字节相同、`program.hash()` 相同；视角 `[0°, 30°, 50°]` × 光源
+   `[180°, 150°, 0°]` × 界面粗糙度 `[0.0, 0.15, 0.4]` 全网格上 `direct/transmission/emission/alpha`
+   差 ≤ 1e-7，并断言传输通道确实非零（证明该 lane 真的被走到）。
+2. `absorption_only_stack_matches_the_reference_slab`：与 `reference_pt::medium_stack` 的
+   `sigma_s = 0` 解析极限对拍。用同几何零吸收对照归一（抵消终端单位透射与 `2/π` 约定，对照值
+   `0.63661957 = 2/π`），只留容积项：`sigma_a = [2.0, 1.0, 0.5]` 时实测
+   `0.96078944 / 0.98019867 / 0.99004984`，与 `single_pass² = exp(-2τ)`（`τ = [0.02, 0.01, 0.005]`、
+   厚度 0.01 m）差 < 1e-5；厚度翻倍时比值等于 `single_pass⁴`（≤ 1e-5），验证 Beer 对路径长度线性；
+   实时通道恒 ≤ 解析 `transmittance`（后者含 `1/(1-F²E²)` 内反射级数）。
+3. 约定差异已文档化而非算作缺陷：折射界面（η = 1.5）时实时通道还叠加了 shading crate 自己的逐方向
+   界面权重（零吸收对照 0.61834186 vs 索引匹配 0.63661957，比值 0.97129，既不等于 `T² = 0.9216`
+   也不等于 `T²/η² = 0.4096`），因此 Fresnel 配置只断言"只减不增、通道序保持、高于双面 Fresnel 下界"。
+
+##### 17.7.53.4 测试与验证
+
+`tests/medium_stack_bridge.rs`（1036 行，17 项）：绝对链 `[(1.0,1.33),(1.33,1.5),(1.5,1.0)]`、更密
+外部介质（1.5）、无损往返、断链报 `(medium_layer_0, 1.4, medium_layer_1, 1.33)`、半容差通过/四倍
+容差拒绝、顶层对不上外部（1.0 vs 1.33）且清除外部时按真空读回、远界面携带介质被拒、表面数不匹配
+（3 vs 2 / 4）、透射 vs 不透明基板与 `Opaque == 外部` 取舍、空栈双向一致、散射（含 `1e-30` 与参考
+`SlabMedium::analytic` 交叉验证）、零厚度介质仍是界面、64 层 → 65 规约 ≤ 128、XML 保真 + 下行幂等、
+固定种子 `0x5eed_1234_9abc_def0` 的 **1024** 例模糊（0–8 层、外部 1.0–2.0、折射率 1.0–2.5、含
+零厚度与不透明基板）全程无 panic 且逐例校验界面链按 f32 拷贝闭合。
+
+`cargo test --offline -p prism_render_material_authoring --jobs 1` 全 crate **218 passed / 0 failed**
+（lib 21、artifact 17、archetypes 2、compile_report_layered_cost 7、evaluator 12、layer_stack 21、
+layer_stack_artifact 11、layer_stack_exterior 9、layer_stack_session 5、layer_stack_untrusted 13、
+layer_stack_validation 10、layer_stack_workbench 18、materialx 33、medium_stack_bridge 17、
+openpbr_reduction 4、optical_reference 11、procedural 7）。改动文件 rustfmt 干净。
+
+##### 17.7.53.5 仍未完成
+
+1. 下行界面恒光滑：`MediumStack` 没有粗糙度/各向异性/薄膜，多粗糙度对比只能在手写等价栈上做，
+   下行路径本身表达不了；要端到端粗糙需先扩展 `MediumLayer` 或增加"外观参数覆盖"第三张表。
+2. 散射（`sigma_s > 0`）按契约拒绝，实时侧仍无 delta/多散射近似通道（参考侧已有随机游走）。
+3. 基板闭包身份复用导致其自身 BSDF 直接响应被计一次（层模型记账，已文档化）。
+4. `Opaque{ior}` 与外部折射率匹配时与 `Transmissive` 不可区分（信息论限制）。
+5. 未做 GPU 侧证据与性能门禁（本轮限定 CPU 桥接）。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

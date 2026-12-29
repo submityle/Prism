@@ -27,6 +27,7 @@ mod ir;
 mod layer_stack;
 mod layer_stack_validation;
 pub mod layer_stack_workbench;
+pub mod medium_stack;
 mod optical_reference;
 mod parse;
 mod procedural;
@@ -74,6 +75,11 @@ pub use layer_stack_workbench::{
     LayerStackPublishRejection, LayerStackWorkbench, LayerStackWorkbenchLayer,
     LayerStackWorkbenchParameter, LayerStackWorkbenchPreview, LayerStackWorkbenchValidation,
     LayerStackWorkbenchValidationError, LayerStackWorkbenchView,
+};
+pub use medium_stack::{
+    lower_medium_stack, to_layer_stack, LayerStackMediumError, LoweredInterface,
+    LoweredMediumStack, MediumStackLoweringError, MEDIUM_LAYER_ID_PREFIX, MEDIUM_STACK_GRAPH,
+    SUBSTRATE_INTERFACE_ID,
 };
 pub use optical_reference::{
     resolve_optical_program, OpticalParameterPayload, OpticalParameterSchema,
