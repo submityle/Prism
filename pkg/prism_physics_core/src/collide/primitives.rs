@@ -1103,9 +1103,9 @@ pub fn generate_contact_in(
     pose_b: &Isometry,
     shapes: &ShapeRegistry,
 ) -> Option<ContactManifold> {
-    // The compatibility API returns one real child manifold, never a merged
-    // patch with incompatible normals. Simulation uses generate_contacts_in
-    // below to retain *all* child contacts.
+    // A single-manifold caller gets the deepest real child manifold, never a
+    // merged patch with incompatible normals. Callers that retain *all* child
+    // contacts (the simulation narrow phase) use generate_contacts_in below.
     if matches!(shape_a, ColliderShape::Compound { .. })
         || matches!(shape_b, ColliderShape::Compound { .. })
     {

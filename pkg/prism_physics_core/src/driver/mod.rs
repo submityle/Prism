@@ -277,10 +277,9 @@ struct OfflineState {
 
 /// Drives a simulation according to a [`DriveMode`].
 ///
-/// The receiver remains shared (`&self`) for compatibility with the original
-/// realtime API. Offline progress, playback cursors, and registered caches are
-/// kept behind interior mutability because those modes are intentionally
-/// stateful across frame calls.
+/// The receiver is shared (`&self`) because a driver is a long-lived handle:
+/// offline progress, playback cursors, and registered caches are stateful
+/// across frame calls and live behind interior mutability.
 #[derive(Clone, Debug)]
 pub struct SimulationDriver {
     /// The active drive mode.
