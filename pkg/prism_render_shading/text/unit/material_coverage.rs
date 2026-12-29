@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn shared_coverage_wgsl_is_valid_and_scene_delegates_resolve() {
     let source = include_str!("../../../prism_render_material/src/shaders/material_coverage.wesl");
-    let delegate = include_str!("../../../prism_render_scene/src/shaders/dynamic_mask.wesl");
+    let delegate = include_str!("../../../prism_render_shading/tests/fixtures/legacy_shaders/dynamic_mask.wesl");
     let delegate = &delegate[delegate.find("fn dyn_dissolve_mask").unwrap()..];
     let source = alloc::format!("{source}\n{delegate}");
     let module = naga::front::wgsl::parse_str(&source).unwrap();

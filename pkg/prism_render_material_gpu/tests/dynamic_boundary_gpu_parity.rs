@@ -19,9 +19,9 @@ const WORKGROUP: usize = 64;
 const GUARD: [f32; 4] = [-12_345.0; 4];
 
 const PROBE: &str = r#"
-import prism_render_scene::shaders::brdf::SurfaceSample;
-import prism_render_scene::shaders::dynamic::apply_dynamic_channels;
-import prism_render_scene::shaders::dynamic_mask::{dyn_dissolve_mask, dyn_dissolve_coverage};
+import legacy_shaders::brdf::SurfaceSample;
+import legacy_shaders::dynamic::apply_dynamic_channels;
+import legacy_shaders::dynamic_mask::{dyn_dissolve_mask, dyn_dissolve_coverage};
 // Exercise the same word-to-float bitcast as the material header, without
 // claiming that this component dispatch is a full header/resolve consumer.
 struct Input { channels: vec4<u32>, cell_emission: vec4<f32>, }

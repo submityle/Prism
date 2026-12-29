@@ -1,8 +1,9 @@
 //! Resolve-level analytic rectangle area-light accumulation (CPU golden).
 //!
 //! This is the backend-neutral authoritative reference for the
-//! `accumulate_area_lights` block of `prism_render_scene`'s
-//! `shaders/shading_resolve.wesl`: given a reconstructed [`SurfaceSample`], its
+//! `accumulate_area_lights` block of the retired legacy renderer's
+//! `shading_resolve.wesl` (frozen under
+//! `tests/fixtures/legacy_shaders/`): given a reconstructed [`SurfaceSample`], its
 //! [`ShadingFrame`] and world position, it integrates every resident polygonal
 //! rectangle area light with Heitz et al. 2016 Linearly Transformed Cosines.
 //! The GPU resolve kernel is a byte-exact twin of this logic (it inlines the
@@ -37,7 +38,7 @@ use crate::{ShadingFrame, SurfaceSample};
 /// A planar rectangle (quad) polygonal area light expressed in world space.
 ///
 /// Mirrors the resident `GpuAreaLight` record consumed by the GPU resolve
-/// (`prism_render_scene::shading::area_light::abi`) restricted to the rectangle
+/// (the legacy renderer's `shading::area_light::abi`) restricted to the rectangle
 /// shape. `axis_u` / `axis_v` are the orthonormal in-plane axes; `half_width` /
 /// `half_height` are the half-extents along them. `color * intensity` is the
 /// emitted radiance.

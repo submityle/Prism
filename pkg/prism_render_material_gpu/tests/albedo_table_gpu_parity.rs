@@ -25,8 +25,8 @@ use wgpu::{
     ShaderSource, ShaderStages,
 };
 
-const BRDF_WESL: &str = include_str!("../../prism_render_scene/src/shaders/brdf.wesl");
-const CLOTH_WESL: &str = include_str!("../../prism_render_scene/src/shaders/cloth.wesl");
+const BRDF_WESL: &str = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/brdf.wesl");
+const CLOTH_WESL: &str = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/cloth.wesl");
 
 /// The WESL source that owns a given table/lookup pair (the fuzz table lives in
 /// the Cloth shader, the rest in the shared BRDF shader).

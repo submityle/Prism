@@ -53,6 +53,18 @@
 //! redistributes the highlight shape without changing the per-branch energy
 //! split. Making those integrals anisotropic would need new shader primitives
 //! and would exceed the 64 KiB generated-source budget.
+//!
+//! A rough interface may also carry a compile-time two-scale *glint* mixture
+//! (`InterfaceGlint`): a fraction `density` of the micro-surface reflects
+//! through facets whose alpha is narrowed to `alpha * scale`, the rest keeps
+//! the authored lobe. The sampled interface normals alternate between the two
+//! sub-lobes by a deterministic function of the lobe index (no RNG), and the
+//! continuous reflection lobe evaluates the mixture *at the sampled half
+//! vector* as `(1 - d) * D_b * G_b + d * D_g * G_g`, which is a convex
+//! combination of two unit-normalised lobes and therefore cannot add energy.
+//! The per-branch energy split stays isotropic for the same budget reason as
+//! anisotropy: it is evaluated with the mixture's equivalent isotropic
+//! roughness.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
 use core::cell::RefCell;
@@ -64,7 +76,7 @@ use prism_render_material::{
         smith_g2, tangent_frame, InterfaceAnisotropyGgx,
     },
     exterior_facing_interfaces, ClosureSchemaId, FilmSpectrum, InterfaceAnisotropy, OpticalNodeId,
-    OpticalOp, OpticalProgram, ThinFilm, EXTERIOR_IOR_TOLERANCE,
+    InterfaceGlint, OpticalOp, OpticalProgram, ThinFilm, EXTERIOR_IOR_TOLERANCE,
 };
 
 use crate::{
@@ -240,6 +252,13 @@ enum Op {
         /// normals and the continuous reflection lobe along the rotated
         /// tangent axis.
         anisotropy: InterfaceAnisotropy,
+        /// Compile-time two-scale glint mixture of this interface, if any.
+        /// `None` is the glint-free single lobe and keeps every lobe
+        /// bit-identical to the pre-glint evaluator; otherwise a fraction
+        /// `density` of the sampled interfaces uses the alpha narrowed by
+        /// `scale` and the continuous reflection lobe evaluates the mixture at
+        /// the sampled half vector.
+        glint: Option<InterfaceGlint>,
         absorption: [f32; 3],
         thickness: f32,
         interface_slot: usize,
@@ -562,6 +581,7 @@ impl CompiledLayeredResponse {
                         roughness: program.interface_roughness(interface),
                         normal_variance: program.interface_normal_variance(interface),
                         anisotropy: program.interface_anisotropy_or_isotropic(interface),
+                        glint: program.interface_glint(interface),
                         absorption: *absorption,
                         thickness: *thickness,
                         interface_slot: input_slot(interface)?,
@@ -935,6 +955,7 @@ impl CompiledLayeredResponse {
                 eta,
                 roughness,
                 anisotropy,
+                glint,
                 absorption,
                 thickness,
                 film,
@@ -955,6 +976,7 @@ impl CompiledLayeredResponse {
                         interface_lobe_normal(
                             roughness,
                             anisotropy,
+                            glint,
                             scope.branch,
                             scope.branch_count,
                         ),
@@ -981,7 +1003,7 @@ impl CompiledLayeredResponse {
                 interface_normal,
                 &mapped,
                 eta,
-                branch_weight_roughness(roughness, anisotropy),
+                branch_weight_roughness(roughness, anisotropy, glint),
                 absorption,
                 thickness,
                 true,
@@ -1173,6 +1195,7 @@ impl CompiledLayeredResponse {
                     eta,
                     roughness,
                     anisotropy,
+                    glint,
                     absorption,
                     thickness,
                     film,
@@ -1190,6 +1213,7 @@ impl CompiledLayeredResponse {
                             interface_lobe_normal(
                                 roughness,
                                 anisotropy,
+                                glint,
                                 scope.branch,
                                 scope.branch_count,
                             ),
@@ -1216,7 +1240,7 @@ impl CompiledLayeredResponse {
                     interface_normal,
                     &mapped,
                     eta,
-                    branch_weight_roughness(roughness, anisotropy),
+                    branch_weight_roughness(roughness, anisotropy, glint),
                     absorption,
                     thickness,
                     false,
@@ -1311,6 +1335,7 @@ impl CompiledLayeredResponse {
                         eta,
                         roughness,
                         anisotropy,
+                        glint,
                         film,
                         incident_ior,
                         ..
@@ -1390,6 +1415,7 @@ impl CompiledLayeredResponse {
                                     eta,
                                     roughness,
                                     anisotropy,
+                                    glint,
                                     incident_ior,
                                     film,
                                     self.spectrum,
@@ -2171,16 +2197,28 @@ fn interface_reflection_response(
 /// pre-anisotropy interface bit-identical; an anisotropic interface samples the
 /// same deterministic lobe coordinates through the elongated GGX slope
 /// distribution and rotates them by the authored tangent-frame rotation.
+///
+/// A glinted interface keeps the very same lobe coordinates but feeds them the
+/// roughness of the sub-lobe that lobe index belongs to (see
+/// [`InterfaceGlintGgx::samples_glint`]), so the sequence is deterministic and
+/// the CPU and the generated shader pick the same sub-lobe for the same index.
 fn interface_lobe_normal(
     roughness: f32,
     anisotropy: InterfaceAnisotropy,
+    glint: Option<InterfaceGlint>,
     index: usize,
     count: usize,
 ) -> [f32; 3] {
+    let sampled = match glint.filter(|glint| !glint.is_identity()) {
+        Some(glint) => {
+            InterfaceGlintGgx::from_roughness(roughness, glint).sampled_roughness(index, count)
+        }
+        None => roughness,
+    };
     if anisotropy.is_isotropic() {
-        return ggx_lobe_normal(roughness, index, count);
+        return ggx_lobe_normal(sampled, index, count);
     }
-    InterfaceAnisotropyGgx::new(roughness, anisotropy.anisotropy, anisotropy.rotation)
+    InterfaceAnisotropyGgx::new(sampled, anisotropy.anisotropy, anisotropy.rotation)
         .lobe_normal(index, count)
 }
 
@@ -2192,12 +2230,222 @@ fn interface_lobe_normal(
 /// alpha), so anisotropy redistributes the highlight shape without changing the
 /// per-branch energy split. Making those integrals anisotropic would need new
 /// shader primitives and would exceed the 64 KiB generated-source budget.
-fn branch_weight_roughness(roughness: f32, anisotropy: InterfaceAnisotropy) -> f32 {
+fn branch_weight_roughness(
+    roughness: f32,
+    anisotropy: InterfaceAnisotropy,
+    glint: Option<InterfaceGlint>,
+) -> f32 {
+    // A glinted interface collapses to the equivalent isotropic roughness of
+    // its mixture first, so the shared energy integrals see one scalar lobe
+    // exactly as they do for anisotropy. The identity is not stored, so the
+    // glint-free path keeps the authored roughness untouched.
+    let roughness = match glint.filter(|glint| !glint.is_identity()) {
+        Some(glint) => {
+            InterfaceGlintGgx::from_roughness(roughness, glint).equivalent_isotropic_roughness()
+        }
+        None => roughness,
+    };
     if anisotropy.is_isotropic() {
         return roughness;
     }
     InterfaceAnisotropyGgx::new(roughness, anisotropy.anisotropy, anisotropy.rotation)
         .equivalent_isotropic_roughness()
+}
+
+/// GGX alpha of a perceptual roughness, matching [`ggx_ndf`]'s remap.
+///
+/// The floor is the one the isotropic helpers apply inside the NDF, so
+/// plugging [`InterfaceGlintGgx::glint_roughness`] back into [`ggx_ndf`]
+/// reproduces `glint_alpha` exactly.
+fn glint_alpha_of(roughness: f32) -> f32 {
+    let r = roughness.clamp(0.0, 1.0);
+    (r * r).max(1.0e-4)
+}
+
+/// Isotropic GGX normal distribution written in alpha space; the formula is the
+/// one [`ggx_ndf`] uses, so a mixture term reproduces it bit for bit.
+fn ggx_ndf_alpha(n_dot_h: f32, alpha: f32) -> f32 {
+    if n_dot_h <= 0.0 {
+        return 0.0;
+    }
+    let alpha = alpha.max(1.0e-4);
+    let alpha2 = alpha * alpha;
+    let c = n_dot_h.min(1.0);
+    let denominator = c * c * (alpha2 - 1.0) + 1.0;
+    alpha2 / (core::f32::consts::PI * denominator * denominator).max(1.0e-8)
+}
+
+/// Height-correlated Smith GGX term written in alpha space; the formula is the
+/// one [`smith_g2`] uses.
+fn smith_g2_alpha(cos_i: f32, cos_o: f32, alpha: f32) -> f32 {
+    if cos_i <= 0.0 || cos_o <= 0.0 {
+        return 0.0;
+    }
+    let lambda = |cos_theta: f32| -> f32 {
+        let c = cos_theta.clamp(0.0, 1.0);
+        if c <= 1.0e-6 {
+            return 1.0e6;
+        }
+        let tan2 = (1.0 - c * c) / (c * c);
+        0.5 * ((1.0 + alpha * alpha * tan2).sqrt() - 1.0)
+    };
+    1.0 / (1.0 + lambda(cos_i) + lambda(cos_o))
+}
+
+/// Two-scale ("glint") interface lobe of the reference evaluator.
+///
+/// Mirrors [`InterfaceAnisotropyGgx`] for the interface glint mixture: it keeps
+/// the authored geometry in GGX alpha space and exposes the normal
+/// distribution, the Smith term, the deterministic sub-lobe selection and the
+/// equivalent isotropic roughness of the mixture, so the reference evaluator
+/// and the generated WGSL share one arithmetic.
+///
+/// **Mixture:** the interface reflects as `(1 - density)` of the authored lobe
+/// and `density` of the narrowed "glitter" lobe. Both sub-lobes are normalised
+/// GGX lobes sharing one sample direction, so the lobe weight is the convex
+/// combination
+///
+/// ```text
+/// weight(h) = (1 - density) * D_base(h) * G_base(v, l)
+///           +      density  * D_glint(h) * G_glint(v, l)
+/// ```
+///
+/// evaluated at the *sampled* half vector `h`. A convex combination of two
+/// unit-normalised lobes can never exceed the larger of the two, so the
+/// interface stays energy bounded (its white-furnace integral never exceeds the
+/// authored single lobe's). Adding two *independently normalised* lobes instead
+/// would double count the shared quadrature weight and could exceed unit
+/// energy.
+///
+/// **Sub-lobe selection:** [`Self::samples_glint`] depends only on the lobe
+/// index and the quadrature count, mirroring the baked `layer_lobe_*` tables
+/// and the compile-time glint literals of the generated shader. There is no RNG
+/// and no per-pixel state, so the CPU and the GPU choose the same sub-lobe for
+/// the same index and every sequence is reproducible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InterfaceGlintGgx {
+    /// Authored GGX alpha of the base lobe, in `[1.0e-4, 1.0]`.
+    pub base_alpha: f32,
+    /// GGX alpha of the glitter sub-lobe, `base_alpha * scale`.
+    pub glint_alpha: f32,
+    /// Fraction of the micro-surface that mirrors with `glint_alpha`.
+    pub density: f32,
+}
+
+impl InterfaceGlintGgx {
+    /// Smallest alpha the mixture reasons in.
+    pub const MIN_ALPHA: f32 = 1.0e-4;
+
+    /// Builds the mixture from two alphas and a density.
+    ///
+    /// Every input is clamped into its valid range, so a malformed authoring
+    /// value can never produce a NaN lobe; the constructors upstream already
+    /// validate, this is the total fallback.
+    pub fn new(base_alpha: f32, glint_alpha: f32, density: f32) -> Self {
+        let clamp_alpha = |alpha: f32| -> f32 {
+            if alpha.is_finite() {
+                alpha.clamp(Self::MIN_ALPHA, 1.0)
+            } else {
+                Self::MIN_ALPHA
+            }
+        };
+        Self {
+            base_alpha: clamp_alpha(base_alpha),
+            glint_alpha: clamp_alpha(glint_alpha),
+            density: if density.is_finite() {
+                density.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Builds the mixture of `roughness` narrowed by `glint.scale`.
+    ///
+    /// The narrowing happens in alpha space (`alpha * scale`), which is exactly
+    /// the authored contract, so the glitter sub-lobe's perceptual roughness is
+    /// `sqrt(glint_alpha)`.
+    pub fn from_roughness(roughness: f32, glint: InterfaceGlint) -> Self {
+        let base = glint_alpha_of(roughness);
+        Self::new(base, base * glint.scale, glint.density)
+    }
+
+    /// Returns whether the mixture names the single-lobe interface exactly.
+    pub fn is_glint_free(self) -> bool {
+        self.density == 0.0 || self.glint_alpha == self.base_alpha
+    }
+
+    /// Perceptual roughness of the base sub-lobe.
+    pub fn base_roughness(self) -> f32 {
+        self.base_alpha.sqrt()
+    }
+
+    /// Perceptual roughness of the glitter sub-lobe.
+    pub fn glint_roughness(self) -> f32 {
+        self.glint_alpha.sqrt()
+    }
+
+    /// Perceptual roughness the sub-lobe `index` of `count` samples.
+    pub fn sampled_roughness(self, index: usize, count: usize) -> f32 {
+        if self.samples_glint(index, count) {
+            self.glint_roughness()
+        } else {
+            self.base_roughness()
+        }
+    }
+
+    /// Returns whether lobe `index` of `count` belongs to the glitter sub-lobe.
+    ///
+    /// The quadrature lobes carry uniform weights, so assigning the lobes whose
+    /// midpoint falls below `density` to the glitter sub-lobe represents the
+    /// authored fraction to within one lobe, deterministically: the choice is a
+    /// pure function of `(index, count, density)` with no random number
+    /// generator and no per-pixel state, so it is identical on the CPU and in
+    /// the generated shader.
+    pub fn samples_glint(self, index: usize, count: usize) -> bool {
+        if count == 0 || self.is_glint_free() {
+            return false;
+        }
+        ((index as f32) + 0.5) / (count as f32) < self.density
+    }
+
+    /// Mixture normal distribution: `(1 - d) * D_base + d * D_glint`.
+    pub fn ndf(self, n_dot_h: f32) -> f32 {
+        (1.0 - self.density) * ggx_ndf_alpha(n_dot_h, self.base_alpha)
+            + self.density * ggx_ndf_alpha(n_dot_h, self.glint_alpha)
+    }
+
+    /// Mixture height-correlated Smith term: `(1 - d) * G_base + d * G_glint`.
+    pub fn smith_g2(self, cos_view: f32, cos_light: f32) -> f32 {
+        (1.0 - self.density) * smith_g2_alpha(cos_view, cos_light, self.base_alpha)
+            + self.density * smith_g2_alpha(cos_view, cos_light, self.glint_alpha)
+    }
+
+    /// Lobe weight at the sampled half vector, i.e. the exact `D * G` product
+    /// the Fresnel/film term multiplies.
+    pub fn lobe_product(self, n_dot_h: f32, cos_view: f32, cos_light: f32) -> f32 {
+        (1.0 - self.density)
+            * ggx_ndf_alpha(n_dot_h, self.base_alpha)
+            * smith_g2_alpha(cos_view, cos_light, self.base_alpha)
+            + self.density
+                * ggx_ndf_alpha(n_dot_h, self.glint_alpha)
+                * smith_g2_alpha(cos_view, cos_light, self.glint_alpha)
+    }
+
+    /// Equivalent isotropic roughness of the mixture, `sqrt(alpha_mix)` with
+    /// `alpha_mix = (1 - d) * base_alpha + d * glint_alpha`.
+    ///
+    /// Used by the deliberately isotropic shared integrals (the per-branch
+    /// energy split, the internal return factor and the multiple-scattering
+    /// gain), exactly like [`InterfaceAnisotropyGgx`]'s equivalent roughness.
+    pub fn equivalent_isotropic_roughness(self) -> f32 {
+        ((1.0 - self.density) * self.base_alpha + self.density * self.glint_alpha).sqrt()
+    }
+
+    /// Tangent-space lobe normal of sub-lobe choice `index` of `count`.
+    pub fn lobe_normal(self, index: usize, count: usize) -> [f32; 3] {
+        ggx_lobe_normal(self.sampled_roughness(index, count), index, count)
+    }
 }
 
 /// Unpolarized continuous reflection lobe response, per channel because a film
@@ -2245,6 +2493,7 @@ fn interface_reflection_beam_anisotropic(
         eta,
         roughness,
         anisotropy,
+        None,
         incident_ior,
         film,
         FilmSpectrum::ThreeChannel,
@@ -2252,6 +2501,9 @@ fn interface_reflection_beam_anisotropic(
 }
 
 /// [`interface_reflection_beam_anisotropic`] with an explicit film mode.
+///
+/// `glint` replaces the single microfacet weight `D * G` by the two-scale
+/// mixture; see [`InterfaceGlintGgx`] for why that stays energy bounded.
 fn interface_reflection_beam_anisotropic_spectrum(
     normal: [f32; 3],
     view: [f32; 3],
@@ -2259,6 +2511,7 @@ fn interface_reflection_beam_anisotropic_spectrum(
     eta: f32,
     roughness: f32,
     anisotropy: InterfaceAnisotropy,
+    glint: Option<InterfaceGlint>,
     incident_ior: f32,
     film: Option<ThinFilm>,
     spectrum: FilmSpectrum,
@@ -2283,24 +2536,44 @@ fn interface_reflection_beam_anisotropic_spectrum(
     // anisotropic interface replaces them with the anisotropic NDF and the
     // height-correlated Smith term of the same tangent frame, so the lobe is
     // elongated along the rotated anisotropy axis while staying reciprocal in
-    // the macro normal.
-    let (distribution, geometry) = if anisotropy.is_isotropic() {
-        (ggx_ndf(n_dot_h, roughness), smith_g2(ci, co, roughness))
-    } else {
-        let ggx = InterfaceAnisotropyGgx::new(
-            roughness,
-            anisotropy.anisotropy,
-            anisotropy.rotation,
-        );
-        let (tangent, bitangent, unit_normal) = tangent_frame(normal);
-        let local = |direction: [f32; 3]| {
-            [
-                dot(direction, tangent),
-                dot(direction, bitangent),
-                dot(direction, unit_normal),
-            ]
-        };
-        (ggx.ndf(local(half)), ggx.smith_g2(local(view), local(light)))
+    // the macro normal. Factored as a closure so both glint sub-lobes reuse the
+    // *same* half vector and tangent frame.
+    let product = |roughness: f32| -> f32 {
+        if anisotropy.is_isotropic() {
+            ggx_ndf(n_dot_h, roughness) * smith_g2(ci, co, roughness)
+        } else {
+            let ggx =
+                InterfaceAnisotropyGgx::new(roughness, anisotropy.anisotropy, anisotropy.rotation);
+            let (tangent, bitangent, unit_normal) = tangent_frame(normal);
+            let local = |direction: [f32; 3]| {
+                [
+                    dot(direction, tangent),
+                    dot(direction, bitangent),
+                    dot(direction, unit_normal),
+                ]
+            };
+            ggx.ndf(local(half)) * ggx.smith_g2(local(view), local(light))
+        }
+    };
+    // **Energy.** The glint mixture is the convex combination of the two
+    // *complete* `D * G` weights, both evaluated at the sampled half vector:
+    //
+    //     (1 - d) * D_base(h) * G_base(v, l) + d * D_glint(h) * G_glint(v, l)
+    //
+    // Both sub-lobes are unit-normalised GGX lobes, so the combination is
+    // bounded by the larger of the two weights and its white-furnace integral
+    // can never exceed the authored single lobe's. Summing two independently
+    // normalised lobes instead would double count the quadrature weight and
+    // could exceed unit energy. A glint-free interface (or one whose mixture
+    // is the identity) evaluates exactly `product(roughness)`, i.e. the old
+    // single lobe bit-for-bit.
+    let distribution_times_geometry = match glint.filter(|glint| !glint.is_identity()) {
+        Some(glint) => {
+            let mixture = InterfaceGlintGgx::from_roughness(roughness, glint);
+            (1.0 - mixture.density) * product(mixture.base_roughness())
+                + mixture.density * product(mixture.glint_roughness())
+        }
+        None => product(roughness),
     };
     let mut response = [0.0f32; 3];
     match film {
@@ -2310,7 +2583,7 @@ fn interface_reflection_beam_anisotropic_spectrum(
             // vector like the bare Fresnel term it replaces.
             let reflectance =
                 spectrum.reflectance(incident_ior, eta * incident_ior, film, v_dot_h);
-            let scale = distribution * geometry * cos_light / (4.0 * ci * co);
+            let scale = distribution_times_geometry * cos_light / (4.0 * ci * co);
             for channel in 0..3 {
                 let value = scale * reflectance[channel];
                 response[channel] = if value.is_finite() && value > 0.0 {
@@ -2322,7 +2595,7 @@ fn interface_reflection_beam_anisotropic_spectrum(
         }
         None => {
             let fresnel = fresnel_dielectric(v_dot_h, 1.0, eta);
-            let value = distribution * geometry * fresnel * cos_light / (4.0 * ci * co);
+            let value = distribution_times_geometry * fresnel * cos_light / (4.0 * ci * co);
             if value.is_finite() && value > 0.0 {
                 response = [value; 3];
             }

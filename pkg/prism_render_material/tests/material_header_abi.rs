@@ -142,7 +142,7 @@ fn mirror_source(file: &str) -> Cow<'static, str> {
     }
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../prism_render_scene/src/shaders")
+        .join("../prism_render_shading/tests/fixtures/legacy_shaders")
         .join(file);
     Cow::Owned(
         std::fs::read_to_string(&path)
@@ -183,7 +183,7 @@ fn registered_geometry_footprint_contract_matches_scene_and_gi() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (path, name) in [
         (
-            "../prism_render_scene/src/shaders/surface.wesl",
+            "../prism_render_shading/tests/fixtures/legacy_shaders/surface.wesl",
             "SurfaceSampleGeometry",
         ),
         (

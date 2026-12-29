@@ -7,9 +7,9 @@
 6|payload_declares_resources_and_values_explicitly|src/render_fabric/payload.rs|pub enum DomainPayload|contract|typed payload representation and compiler checks
 7|spray_foam_edge_is_one_frame_lagged|src/render_fabric/compile_tests.rs|FrameLag::new(1)|contract|history declaration and cycle rejection fixture
 8|single_shading_frontend_definition|tests/render_fabric_legacy_gate.rs|ShadingFrontend|contract|scoped old-authority absence gate
-9|every_bucket_resolves_to_a_compiled_entry|../prism_render_scene/src/shading/resolve/registered_source.rs|compiled_entry()|contract|shader entry validation source
-10|region_selection_materials_compile_both_response_arms|../prism_render_scene/src/shaders/visibility_raster.wesl|REGION_ILLUMINATION|contract|response entry/selection shader contract
-11|shading_graph_execution_order_assertion_is_single_sourced|../prism_render_scene/src/shading/graph.rs|declared_pass_count_matches_runtime_assertion|contract|compiled graph pass-count source
+9|every_bucket_resolves_to_a_compiled_entry|tests/fixtures/legacy_shading_sources/registered_source.rs|compiled_entry()|contract|frozen legacy baseline (crate removed); shader entry validation source
+10|region_selection_materials_compile_both_response_arms|tests/fixtures/legacy_shading_sources/visibility_raster.wesl|REGION_ILLUMINATION|contract|frozen legacy baseline (crate removed); response entry/selection shader contract
+11|shading_graph_execution_order_assertion_is_single_sourced|tests/fixtures/legacy_shading_sources/graph.rs|declared_pass_count_matches_runtime_assertion|contract|frozen legacy baseline (crate removed); compiled graph pass-count source
 12|extension_manifest_has_no_graph_fields|../prism_material_pcm/src/manifest.rs|pub struct ExtensionManifest|contract|PCM manifest boundary source
 13|feature_catalog_owns_no_material_params|src/render_fabric/catalog.rs|pub struct FeatureCatalog|contract|catalog semantic ownership source
 14|feature_catalog_owns_no_frame_resources|src/render_fabric/catalog.rs|ResourceKey|contract|catalog/resource-id separation source
@@ -21,7 +21,7 @@
 20|resource_keys_are_namespaced_and_unique|src/render_fabric/tests.rs|resource_keys_are_namespaced_and_unique|contract|explicit owner/slot validation
 21|every_required_service_has_a_selected_provider|src/render_fabric/tests.rs|every_service_id_has_exactly_one_provider_feature|contract|provider and requirement validation
 22|variant_selection_is_deterministic_and_registration_order_independent|src/render_fabric/tests.rs|variant_selection_is_deterministic_and_registration_order_independent|contract|selection determinism fixture
-23|water_hybrid_golden_matches_before_entry_removal|../prism_render_scene/tests/water_hybrid_gpu.rs|water_legacy_gpu_parity_|partial|16x16 water fixture parity; not deletion-time history or full Scene/Fabric/TAA parity
+23|water_hybrid_golden_matches_before_entry_removal|tests/fixtures/legacy_shading_sources/water_hybrid_gpu.rs|water_legacy_gpu_parity_|partial|frozen legacy baseline (crate removed); 16x16 water fixture parity; not deletion-time history or full Scene/Fabric/TAA parity
 24|domain_plus_render_class_plus_features_maps_to_pipeline_state|src/render_fabric/pipeline_tests.rs|pipeline_mapping_is_const_evaluable_for_every_domain_class_and_feature_set|contract|all-domain/class/feature mapping
 25|every_service_output_resource_is_written_by_every_provider_variant|src/render_fabric/tests.rs|every_service_output_resource_is_written_by_every_provider_variant|contract|all-provider-variant output-write validation
 26|resource_keys_and_feature_ids_are_explicitly_declared|src/render_fabric/tests.rs|inserting_unused_declarations_preserves_existing_explicit_ids|contract|explicit identity stability

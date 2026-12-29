@@ -28,8 +28,8 @@ use wgpu::{
     RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource, ShaderStages,
 };
 
-const GLINT_WESL: &str = include_str!("../../prism_render_scene/src/shaders/glint.wesl");
-const BRDF_WESL: &str = include_str!("../../prism_render_scene/src/shaders/brdf.wesl");
+const GLINT_WESL: &str = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/glint.wesl");
+const BRDF_WESL: &str = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/brdf.wesl");
 
 /// Extract one `fn NAME(...) -> ... { ... }` body verbatim.
 fn extract_fn(source: &str, label: &str, name: &str) -> String {

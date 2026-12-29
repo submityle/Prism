@@ -138,6 +138,10 @@ fn resolver() -> Resolver {
             prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
         ),
         (
+            "prism_render_material::shaders::material_coverage",
+            prism_render_material::shaders::MATERIAL_COVERAGE_SHADER_SOURCE,
+        ),
+        (
             "prism_render_app::shaders::lighting",
             include_str!("../../prism_render_app/src/shaders/native/lighting.wesl"),
         ),
@@ -419,7 +423,8 @@ fn dispatch_evaluator(
         execution_program_count: 1,
         texture_slot_count: 0,
         vt_page_table_word_count: 0,
-        flags: 0,
+        // The synthetic trace hits below are a test oracle, not scene lighting.
+        lighting_mode: 2,
         _padding: [0; 2],
     };
     let trace = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&trace_hit(header)), usage: wgpu::BufferUsages::STORAGE });

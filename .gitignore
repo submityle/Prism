@@ -59,3 +59,5 @@ assets/textures/GroundSand005/**
 
 # Symlink farm left in a legacy crate directory by the path-rewrite tooling.
 /crates/bevy_a11y/bevy_*
+/target-verify/
+/target-fixtures/

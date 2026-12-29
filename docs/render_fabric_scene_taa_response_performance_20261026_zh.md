@@ -1,5 +1,7 @@
 # Render Fabric / Scene / TAA / Response 性能验收切片（2026-10-26）
 
+> **2026-12-29 注**：本记录的 `pkg/prism_render_scene` 已于 legacy 解耦中删除（非 workspace 成员、无依赖方），文中路径与命令仅作历史证据；当前对应 fixture 见 `pkg/prism_render_architecture/tests/fixtures/`。
+
 ## 入口审计
 
 当前工作区已有以下相关入口：

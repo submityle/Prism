@@ -75,6 +75,9 @@ pub mod shaders {
     /// Schema-generated material classification compute shader.
     pub const MATERIAL_CLASSIFICATION_SHADER_SOURCE: &str =
         include_str!("shaders/material_classification.wesl");
+    /// Geometry-coverage shader shared by raster and ray consumers.
+    pub const MATERIAL_COVERAGE_SHADER_SOURCE: &str =
+        include_str!("shaders/material_coverage.wesl");
 
     /// Embedded bytes for the material shader source.
     pub const MATERIAL_SHADER_BYTES: &[u8] = include_bytes!("shaders/material.wesl");
@@ -133,7 +136,8 @@ pub use openpbr::{
 };
 pub use optical::{
     BudgetResource, ClosureSchemaId, ColorPort, CoveragePort, ExteriorMedium, InterfaceAnisotropy,
-    InterfacePort, InvalidValueReason, MediumPort, NormalPort, OpticalBudget, OpticalCost,
+    InterfaceGlint, InterfacePort, InvalidValueReason, MediumPort, NormalPort, OpticalBudget,
+    OpticalCost,
     OpticalError,
     OpticalGraph, OpticalGraphBuilder, OpticalGraphHash, OpticalNode, OpticalNodeId, OpticalOp,
     OpticalPortType, OpticalProgram, ScalarPort, SurfaceClosurePort, ThinFilm,

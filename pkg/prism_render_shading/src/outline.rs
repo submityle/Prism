@@ -20,7 +20,7 @@
 //! returns a single `[0, 1]` outline coverage the resolve/composite pass can
 //! `mix` toward the authored line colour. This module owns only the math; the
 //! render-world pass that samples the cross and applies the colour lives in
-//! `prism_render_scene` and its GPU twin in `shaders/outline.wesl` mirrors this
+//! the retired legacy renderer and its GPU twin `outline.wesl` mirrors this
 //! file arm-for-arm.
 //!
 //! The kernel is a fixed four-neighbour cross (left/right/up/down) so the CPU

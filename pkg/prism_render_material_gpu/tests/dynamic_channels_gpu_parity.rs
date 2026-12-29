@@ -22,12 +22,12 @@ use wgpu::{
     RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource, ShaderStages,
 };
 
-const DYNAMIC_WESL: &str = include_str!("../../prism_render_scene/src/shaders/dynamic.wesl");
-const BRDF_WESL: &str = include_str!("../../prism_render_scene/src/shaders/brdf.wesl");
+const DYNAMIC_WESL: &str = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/dynamic.wesl");
+const BRDF_WESL: &str = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/brdf.wesl");
 const DYNAMIC_MASK_WESL: &str =
-    include_str!("../../prism_render_scene/src/shaders/dynamic_mask.wesl");
+    include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/dynamic_mask.wesl");
 const LOBE_SAMPLING_WESL: &str =
-    include_str!("../../prism_render_scene/src/shaders/lobe_sampling.wesl");
+    include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/lobe_sampling.wesl");
 
 fn extract_fn(source: &str, label: &str, name: &str) -> String {
     let needle = format!("fn {name}(");

@@ -23,7 +23,7 @@ use wgpu::{
 };
 
 const LOBE_SAMPLING_WESL: &str =
-    include_str!("../../prism_render_scene/src/shaders/lobe_sampling.wesl");
+    include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/lobe_sampling.wesl");
 
 fn extract_fn(source: &str, label: &str, name: &str) -> String {
     let needle = format!("fn {name}(");

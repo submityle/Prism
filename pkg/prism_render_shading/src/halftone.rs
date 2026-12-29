@@ -9,7 +9,7 @@
 //! the original luminance while the image reads as discrete dots up close.
 //!
 //! The whole module is split into small pure functions so the GPU twin in
-//! `prism_render_scene/src/shaders/halftone.wesl` can mirror it arm-for-arm
+//! the retired legacy renderer's `halftone.wesl` can mirror it arm-for-arm
 //! (same function split, same constants, same operation order):
 //!
 //! * [`luminance`] — Rec. 709 luma of the scene colour.

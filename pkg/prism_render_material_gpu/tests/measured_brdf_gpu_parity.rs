@@ -30,10 +30,10 @@ use wgpu::{
 };
 
 const MEASURED_LOBE_WESL: &str =
-    include_str!("../../prism_render_scene/src/shaders/measured_lobe.wesl");
+    include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/measured_lobe.wesl");
 const MEASURED_BRDF_WESL: &str =
-    include_str!("../../prism_render_scene/src/shaders/measured_brdf.wesl");
-const BRDF_WESL: &str = include_str!("../../prism_render_scene/src/shaders/brdf.wesl");
+    include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/measured_brdf.wesl");
+const BRDF_WESL: &str = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/brdf.wesl");
 
 fn extract_fn(source: &str, label: &str, name: &str) -> String {
     let needle = format!("fn {name}(");

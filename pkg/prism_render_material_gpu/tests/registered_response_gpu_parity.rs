@@ -11,7 +11,7 @@
 //! skip for ordinary local runs, but `PRISM_REQUIRE_GPU=1` turns that state into
 //! a failure.
 
-#[path = "../../prism_render_scene/src/shading/resolve/registered_source.rs"]
+#[path = "../../prism_render_shading/tests/fixtures/legacy_shaders/registered_source.rs"]
 mod registered_source;
 
 use bytemuck::{Pod, Zeroable};

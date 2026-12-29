@@ -6,7 +6,7 @@ use wgpu::naga;
 
 /// Match `bevy_shader::ShaderResolver`'s package canonicalization. WESL
 /// qualifies dependency imports with their parent package (for example,
-/// `probe/prism_render_scene`); the production catalogue keys the dependency's
+/// `probe/legacy_shaders`); the production catalogue keys the dependency's
 /// own identity. Canonicalize paths, never rewrite shader source or imports.
 struct ShaderResolver(wesl::VirtualResolver<'static>);
 
@@ -47,12 +47,18 @@ pub fn parse_and_validate(wgsl: &str) -> naga::Module {
 
 pub fn compile(source: &str, root: &str, bindless: bool) -> String {
     let mut resolver = wesl::VirtualResolver::new();
+    // Namespace convention: the frozen oracle fixtures under
+    // `prism_render_shading/tests/fixtures/legacy_shaders/` form one standalone
+    // WESL module root, so every module they import is registered as
+    // `legacy_shaders::<name>` and the fixtures import it the same way
+    // (`import legacy_shaders::brdf::{...}`). This keeps them linkable without
+    // the retired `prism_render_scene` crate.
     macro_rules! scene {
         ($($name:literal),+ $(,)?) => {
             $(resolver.add_module(
-                concat!("prism_render_scene::shaders::", $name).parse().unwrap(),
+                concat!("legacy_shaders::", $name).parse().unwrap(),
                 Cow::Borrowed(include_str!(concat!(
-                    "../../../prism_render_scene/src/shaders/", $name, ".wesl"
+                    "../../../prism_render_shading/tests/fixtures/legacy_shaders/", $name, ".wesl"
                 ))),
             );)+
         };
@@ -99,6 +105,10 @@ pub fn compile(source: &str, root: &str, bindless: bool) -> String {
         (
             "material_virtual_texture",
             prism_render_material::shaders::MATERIAL_VIRTUAL_TEXTURE_SHADER_SOURCE,
+        ),
+        (
+            "material_coverage",
+            prism_render_material::shaders::MATERIAL_COVERAGE_SHADER_SOURCE,
         ),
     ] {
         resolver.add_module(

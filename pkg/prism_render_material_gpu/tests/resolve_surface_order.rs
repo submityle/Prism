@@ -3,7 +3,7 @@
 //! STATIC evidence, not execution of a native resolve or its GPU recorder.
 
 // Reuse the production finite-catalogue linker, not a copied test substitute.
-#[path = "../../prism_render_scene/src/shading/resolve/registered_source.rs"]
+#[path = "../../prism_render_shading/tests/fixtures/legacy_shaders/registered_source.rs"]
 mod registered_source;
 mod wesl_support;
 
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wesl::Mangler;
 use wgpu::naga::{self, Block, Expression, Function, Handle, LocalVariable, Module, Statement};
 
-const SOURCE: &str = include_str!("../../prism_render_scene/src/shaders/shading_resolve.wesl");
+const SOURCE: &str = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/shading_resolve.wesl");
 const CONSUMERS: [&str; 4] = [
     "image_based_prefiltered",
     "image_based_sh",
@@ -27,7 +27,7 @@ fn compile(source: &str, bindless: bool) -> Module {
         .expect("link production registered-response catalogue");
     let wgsl = wesl_support::compile(
         &linked,
-        "prism_render_scene::shaders::shading_resolve",
+        "legacy_shaders::shading_resolve",
         bindless,
     );
     wesl_support::parse_and_validate(&wgsl)
@@ -37,8 +37,8 @@ fn symbol(module: &Module, handle: Handle<Function>, item: &str) -> bool {
     // Root declarations keep their names; imported functions must have the
     // exact canonical module identity, not merely a matching name suffix.
     let imported_from = match item {
-        "apply_dynamic_channels" => Some("prism_render_scene::shaders::dynamic"),
-        "ls_select_expensive_lobe_factors" => Some("prism_render_scene::shaders::lobe_sampling"),
+        "apply_dynamic_channels" => Some("legacy_shaders::dynamic"),
+        "ls_select_expensive_lobe_factors" => Some("legacy_shaders::lobe_sampling"),
         _ => None,
     };
     let expected = imported_from.map_or_else(

@@ -1730,7 +1730,7 @@ mod tests {
         // The CPU/reference image fixture above is restricted to the dedicated
         // clearcoat path; ensure the corresponding WESL path retains the same
         // independent coat lobe and base-only double-pass/darkening operations.
-        let wesl = include_str!("../../prism_render_scene/src/shaders/clearcoat.wesl");
+        let wesl = include_str!("../../prism_render_shading/tests/fixtures/legacy_shaders/clearcoat.wesl");
         let throughput = wesl
             .find("let throughput = (1.0 - coat * fresnel_dielectric(n_dot_v, coat_ior))")
             .expect("WESL view/light double-pass throughput exists");
