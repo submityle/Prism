@@ -586,9 +586,14 @@ fn hardware_shader_consumes_published_translation() {
         WgpuInstance::new(),
         RenderAppConfig::new(extent),
     ));
-    crate::tests::queue_scene_fixture(&mut app);
+    // The assertions below read the whole 16x16 target, so the fixture camera
+    // must cover the target rather than the legacy `[0, 0, 8, 8]` sub-rect.
+    crate::tests::queue_scene_fixture_with_viewport(&mut app, [0, 0, SIZE, SIZE]);
     let fixture_scene = crate::tests::queue_scene_handle(&app);
     spawn(app.world_mut(), fixture_scene, 0.75);
+    // Warm the cold native execution-table publication once; the frame below is
+    // still the measured one and must not fail admission.
+    crate::tests::warm_native_execution_tables(&mut app);
     app.update();
     let render = app.get_sub_app(RenderApp).unwrap();
     let runtime = render
@@ -605,8 +610,8 @@ fn hardware_shader_consumes_published_translation() {
     let pixel = |x: u32, y: u32| &pixels[(y * SIZE + x) as usize];
     assert_eq!(
         pixel(8, 8),
-        &[0.0, 0.0, 0.0, 1.0],
-        "the original center must be cleared"
+        &[0.0, 0.0, 0.0, 0.0],
+        "the original center must be cleared back to the transparent clear"
     );
     assert_eq!(
         pixel(13, 8),

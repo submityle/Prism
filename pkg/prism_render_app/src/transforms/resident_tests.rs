@@ -720,12 +720,20 @@ fn hardware_resident_column_changes_pixels_and_clean_frames_keep_draws_without_u
         RenderAppConfig::new(extent),
     ));
     app.register_gpu_transform_column::<Affine>().unwrap();
-    crate::tests::queue_scene_fixture(&mut app);
+    // These assertions read the whole 16x16 target: the fixture camera must
+    // cover it instead of the legacy `[0, 0, 8, 8]` corner viewport.
+    crate::tests::queue_scene_fixture_with_viewport(&mut app, [0, 0, SIZE, SIZE]);
+    // Cold native execution tables need one real queue publication before the
+    // admission gate lets the frame through; the measured frames below still
+    // assert `frames_failed == 0`.
+    crate::tests::warm_native_execution_tables(&mut app);
     let (first, visible) = entities(&mut app);
     app.update();
     let right = pixels(&app);
     assert_eq!(pixel(&right, 13), &[1.0; 4]);
-    assert_eq!(pixel(&right, 8), &[0.0, 0.0, 0.0, 1.0]);
+    // The frame color target is cleared transparent (`Color::TRANSPARENT`),
+    // so uncovered texels keep alpha zero even though the quad writes alpha one.
+    assert_eq!(pixel(&right, 8), &[0.0, 0.0, 0.0, 0.0]);
     let buffer = assert_direct_row(&mut app, visible);
 
     app.update();
@@ -746,7 +754,7 @@ fn hardware_resident_column_changes_pixels_and_clean_frames_keep_draws_without_u
     app.update();
     let left = pixels(&app);
     assert_eq!(pixel(&left, 2), &[1.0; 4]);
-    assert_eq!(pixel(&left, 13), &[0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(pixel(&left, 13), &[0.0, 0.0, 0.0, 0.0]);
     assert_ne!(left, right);
     assert_eq!(assert_direct_row(&mut app, visible), buffer);
     let changed = app
