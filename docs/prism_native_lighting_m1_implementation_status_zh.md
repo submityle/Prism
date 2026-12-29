@@ -221,3 +221,34 @@
 2. **many-light**：>64 光源时的候选聚类与重要性采样（今天每 surface 候选上限 64、`LightTables` 线性遍历，area 光 rect/disk/capsule 只有解析积分）。验收：>1024 灯时参考图与耗时都不退化，超预算走显式状态而非静默。
 3. **GI 降噪与 AOV 的 indirect 通道**：今天 indirect 通道在 `run_gi == true` 时未单独验证；temporal 之外还没有空间滤波。
 4. **区域光阴影**：只有 directional 级联；area 光仍走标量 `light.visibility`。
+
+## 11. 2026-12-30 检查点（三）：AOV 端到端、区域光阴影策略、光源层次
+
+本节记录 §10 之后的三块进展与它们的**真实边界**。凡未接线者一律标注"未接线"，不写作已完成。
+
+### 11.1 AOV 已穿过 per-view pass（§10.2 的限制解除）
+
+- `4971050491` 删掉 `AovCapture::admit()` 的逐 composite 决策，改为 `begin_output(device, generation, OutputShape { width, height, lit_views, views_cover_output }) -> Option<AovTarget>`：**每张输出图决策一次**，该图的全部 lighting pass 共享同一栈 ⇒ 同一帧不再出现 AOV/plain 两种 `composite_pipeline`，`prepare_surface_view_graph` 的 `InconsistentLighting` 不再触发。`target_pass_for_view` 因此新增 `aov: Option<&AovTarget>` 参数，`target_pass_with_aov` 补 `registered_response_wgsl`（registered 程序同样写平面）。
+- 显式拒绝仍然是显式的：`lit_views > 1` → `AovStatus::Unavailable { reason }`（一个栈只能服务一个 view 的 target），view target 与输出 extent 不一致同样 `Unavailable`；同帧第二张输出图、上一帧 readback 未完成只写 `last_skip`（瞬时原因不污染 status）。
+- `99bcda4300` 修了两个产品路径缺陷：registered 目标路径**此前从不**调 `after_submit`（只有 legacy 分支能导出），以及 `poll()` 在帧首导致同帧捕获被下一帧覆盖、`AovStatus::Written` 从外部不可观测——`poll()` 移到 `execute_frame` 末尾后帧末恰好是 `Written`。
+- 证据：`cargo test -p prism_render_app --test aov_frame_export` 2/0，其中 `a_real_frame_writes_its_channels_and_they_sum_to_the_combined_image` 用真 GPU 跑完整帧：`captures() == 1`、`Written { path == output }`、EXR 落盘、逐 texel 六通道和 vs offscreen HDR（容差 `1e-3 + 1%`）、`compared == width * height`。关闭开关时 `--lib -- aov` 的 4096 样本逐位相同用例仍绿。
+- **仍缺**：窗口呈现路径不带 `AovCapture`（只有 offscreen/registered 输出可导出）；多 view 不捕获（按设计拒绝）。EXR 无压缩 / 多 part / deep / tiled。
+
+### 11.2 区域光软阴影：策略与 CPU 参考已定案，GPU 侧未接线
+
+- 新文件 `pkg/prism_render_architecture/src/lighting/shadow_area.rs`（`97ceef5abd`）把"区域光阴影"变成可验收的合同，而不是等待实现的模糊愿望：`AreaLightShape { kind: Rect | Disk | Capsule, center, normal, right, up, half_extent, length }`（`orthonormal()`、`bounds()`、`area()`、`emitter_radius()`）、`Occluder { min, max }`、`penumbra_width(radius, blocker_distance, receiver_distance)`（PCSS：`radius * (receiver - blocker) / blocker`，接触为 0，上限 `4 * radius`，非有限入参返回 0）、`area_sample_uv` / `area_sample_position`（分层网格 + 黄金比抖动；disk 同心映射、capsule 沿轴）、`solid_angle_pdf`、`area_visibility_reference(...)`（按 `cos · solid-angle` 加权的可见比例）、`blocker_search_offsets`（黄金角螺旋）、`ray_blocked` / `ray_hits_box`（slab 测试，零厚度也拦）。
+- 语义选择：可见比例按**立体角**加权而不是均匀平均（均匀平均会让掠射采样过度代表），所以 oracle 与未来 GPU 实现的比较对象是同一个量。`cargo test -p prism_render_architecture --lib` = 11917/0（含 14 条 D1）。
+- **未接线**：composite 今天对 area 光仍用标量 `light.visibility`；没有区域光阴影图、没有 blocker search 的 GPU 版本、没有预算/降级策略。要落 GPU，最小可行路径是「面光源中心深度图 + PCSS 核 + `area_visibility_reference` 作为 D1 对拍」。
+
+### 11.3 光源层次（many-light 地基）：CPU oracle 已落地，未接进 GI
+
+- 新文件 `pkg/prism_render_architecture/src/lighting/light_tree.rs`（`19729210b2`）：`LIGHT_TREE_LEAF_SIZE = 32`、`LightTreeSource` / `LightTreeLeaf` / `LightTreeNode` / `LightTree` / `LightTreeStats`、`build_light_tree(&[LightTreeSource]) -> Result<LightTree, LightTreeError>`（最长 AABB 轴 + power 加权中位数，切点量化到 32 的整数倍，确定性可复现）、`sample_light(tree, point, normal, budget, seed, visit_budget) -> LightSelection`。
+- 与既有 `stochastic::select_tile_lights` 的语义**逐字节一致**：同一个 `splitmix64` / `hash3` / `unit_f32`、同一套"剩余候选 ≤ budget 时走 exact、weight = 1"的约定、重要性 `power / max(d², 1e-4)`、weight `S / (K · importance)`、重复 draw 用 `BTreeMap` 合并、输出按光源序号升序；`sampled_weights_match_stochastic_tile_selection` 用 `to_bits()` 逐位对拍。`visit_budget` 超限返回 `SkippedBudget(VisitBudget)` 而不是静默截断（截断会引入偏差）。
+- 实测规模（`three_thousand_lights_scale_is_compact`，值已写进断言）：3072 灯 → 191 节点（36 B）、96 个 leaf 块、3072 条 24 B 的 leaf 记录，合计 **80604 B ≈ 78.7 KiB ≈ 26 B/灯**、depth 7。**此前 §10.5 写的"~9 KiB / 3072 灯"是错的**：它把 96 个 leaf 块当成了 leaf 记录数；只有把光源属性放进 side buffer、只在块上存 AABB 才能到 9 KiB 量级，那需要改 `LightTreeLeaf` 的字段约定。
+- `cargo test -p prism_render_architecture --lib -- light_tree` = 14/0（覆盖性、AABB 紧并、确定性、exact 与暴力逐位相同、100k seed 频率对齐解析概率 < 2%、20k seed 无偏估计 < 1%、visit budget、非法输入、空/单灯边界）。
+- **未接线**：GI 候选仍是 `lighting_gpu.rs` 的逐 surface 64 上限 + 线性 `LightTables` 遍历；light tree 没有 GPU twin，也没有把 `visit_budget` 超限的 fallback（回落 `stochastic::select_tile_lights` 或对命中集走 exact）接进任何渲染路径。
+
+### 11.4 已知的测试债务（不是产品回归）
+
+- `pkg/prism_render_app/tests/lighting_m1_acceptance.rs` 在 HEAD 上 4/4 红，全部是**期望值与现行设计脱节**：去重纹理数仍写 6（现为 8，三张 position 平面各一张独立 `R32Float`）、`assert_target_group` 仍假设 group 1 全是 texture view（现有 13 个 entry，binding 6 是 buffer、7/8 是 HDR/AOV 视图）、且 fixture 从不发布材质（冷帧 `MaterialSnapshotUnavailable` ⇒ 没有 lighting pass ⇒ `target_groups()` 为空）。修复中，判据见 `tests/native_nonempty_lifecycle_acceptance.rs:480-510` 的发布与预热写法。
+- 结论性提醒：`cargo test -p prism_render_app --lib`（1239 用例）一直是本轮的验收口径，`tests/` 下的集成目标不在这条命令里，因此它们会静默腐烂；下一阶段门之一是把集成目标也纳入常规回归。
