@@ -6,9 +6,9 @@ use crate::collider::{
 };
 use crate::collision_filter::CollisionExclusionError;
 use crate::joint::{
-    AngleLimit, AxisBox, AxisPd, BoundedPd, FixedLimits, JointAnchor, JointDesc, JointHandle,
-    JointKind, JointLimit, LinearLimit, PrismaticJoint, RevoluteJoint, RevoluteJointState,
-    SphericalJoint, SphericalLimit,
+    AngleLimit, AxisBox, AxisPd, BoundedPd, FixedLimits, JointAnchor, JointArmature, JointDamping,
+    JointDesc, JointHandle, JointKind, JointLimit, LinearLimit, PrismaticJoint, RevoluteJoint,
+    RevoluteJointState, SphericalJoint, SphericalLimit,
 };
 use crate::math::transform::Isometry;
 use crate::reduced::articulation::ArticulationBodyState;
@@ -65,17 +65,12 @@ pub struct ArticulationHandoffReport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedJointPolicy {
-    /// Reduced non-zero `damping`. It divides the accelerated joint velocity
-    /// by `1 + dt * damping`, an implicit mass-independent decay of the
-    /// generalized coordinate; the maximal joint has no equivalent law and a
-    /// viscous bounded-PD effort is not the same actuator.
-    ViscousDamping {
+    /// Reduced `damping` is not a finite, non-negative coefficient.
+    InvalidDamping {
         link: usize,
     },
-    /// Reduced non-zero `armature`. It adds a reflected rotor inertia to the
-    /// joint's own generalized inertia, which the maximal body's inertia does
-    /// not model.
-    Armature {
+    /// Reduced `armature` is not a finite, non-negative inertia.
+    InvalidArmature {
         link: usize,
     },
     /// Motor parameters failed bounded-PD validation.
@@ -114,8 +109,12 @@ impl PhysicsWorld {
     /// a hinge or slider keeps its scalar law and bounds, a spherical joint gets
     /// a three-axis drive and either its per-component or cone/twist limit, and
     /// a fixed joint gets a rotational pose drive plus per-axis pose boxes.
-    /// Independent reduced velocity decay (`damping`) and `armature` have no
-    /// equivalent maximal law and are rejected without mutating the world.
+    /// Independent passive `damping` and reflected `armature` are carried over
+    /// as the maximal joint's own viscous coefficient and rotor inertia. Both
+    /// are the same physical quantity in joint space: the maximal damping pass
+    /// solves `(M + dt * C) qd_new = M qd + dt * tau` with the solid `C`, and
+    /// the armature enters as `W' = 1 / (1 / W + armature)` on the joint's own
+    /// coordinate, so neither changes a body's mass properties.
     /// Policies on the removed broken joint do not need conversion.
     pub fn handoff_articulation(
         &mut self,
@@ -146,7 +145,9 @@ impl PhysicsWorld {
             return Err(ArticulationHandoffError::UnsupportedGravity);
         }
         validate_attachments(&self.shapes, &attachments, links.len())?;
-        validate_joint_policies(&links, broken_link)?;
+        // Passive damping and armature are staged with the force laws: their
+        // typed rejection happens before any allocation or topology change.
+        let passive = passive_policies(&links, broken_link)?;
         // Stage validated force laws before any allocation or topology change.
         let policies = links
             .iter()
@@ -377,6 +378,7 @@ impl PhysicsWorld {
             let mut desc =
                 joint_desc(link, model, parent_body, child_body, a, b, limits[link])?;
             desc.bounded_pd = policies[link];
+            (desc.joint_damping, desc.joint_armature) = passive[link];
             let joint = self.spawn_joint(desc);
             if let Some(mut state) = revolute_states[link] {
                 state.remap_bodies(parent_body, child_body);
@@ -707,34 +709,42 @@ fn inverse_or_zero(value: f32) -> f32 {
     }
 }
 
-fn validate_joint_policies(
+/// Stages each surviving joint's passive damping and reflected inertia.
+///
+/// The reduced model already validates both as finite and non-negative, so a
+/// failure here can only come from a bookkeeping bug and is reported as a
+/// typed policy rejection rather than silently dropped.
+fn passive_policies(
     links: &[ArticulationLink],
     broken_link: usize,
-) -> Result<(), ArticulationHandoffError> {
+) -> Result<Vec<(Option<JointDamping>, Option<JointArmature>)>, ArticulationHandoffError> {
+    let mut staged = Vec::with_capacity(links.len());
     for (link, model) in links.iter().enumerate() {
-        // Only surviving joints are converted to maximum coordinates.
+        // The broken joint disappears, so its policies need no conversion.
         if link == broken_link {
+            staged.push((None, None));
             continue;
         }
         let joint = &model.joint;
-        // Reduced independent damping is an implicit, mass-independent decay
-        // of generalized velocity, not the physical effort -damping * qdot.
-        // Reject it before allocating anything rather than change its law.
-        if joint.damping != 0.0 {
-            return Err(ArticulationHandoffError::UnsupportedJointPolicy(
-                UnsupportedJointPolicy::ViscousDamping { link },
-            ));
-        }
-        // Armature is reflected rotor inertia in the reduced generalized
-        // inertia. A maximal body would need the same inertia added to its own
-        // diagonal, which is a different physical model.
-        if joint.armature != 0.0 {
-            return Err(ArticulationHandoffError::UnsupportedJointPolicy(
-                UnsupportedJointPolicy::Armature { link },
-            ));
-        }
+        let damping = if joint.damping == 0.0 {
+            None
+        } else {
+            Some(
+                JointDamping::new(f64::from(joint.damping))
+                    .map_err(|_| invalid_damping(link))?,
+            )
+        };
+        let armature = if joint.armature == 0.0 {
+            None
+        } else {
+            Some(
+                JointArmature::new(f64::from(joint.armature))
+                    .map_err(|_| invalid_armature(link))?,
+            )
+        };
+        staged.push((damping, armature));
     }
-    Ok(())
+    Ok(staged)
 }
 
 /// Converts a reduced joint motor into the bounded-PD chart of its family.
@@ -834,6 +844,18 @@ fn invalid_motor(link: usize) -> ArticulationHandoffError {
 
 fn invalid_limit(link: usize) -> ArticulationHandoffError {
     ArticulationHandoffError::UnsupportedJointPolicy(UnsupportedJointPolicy::InvalidLimit { link })
+}
+
+fn invalid_damping(link: usize) -> ArticulationHandoffError {
+    ArticulationHandoffError::UnsupportedJointPolicy(UnsupportedJointPolicy::InvalidDamping {
+        link,
+    })
+}
+
+fn invalid_armature(link: usize) -> ArticulationHandoffError {
+    ArticulationHandoffError::UnsupportedJointPolicy(UnsupportedJointPolicy::InvalidArmature {
+        link,
+    })
 }
 
 fn joint_desc(

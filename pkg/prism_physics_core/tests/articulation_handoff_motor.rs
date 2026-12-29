@@ -5,11 +5,8 @@ use prism_physics_core::dynamics::field::{
     FieldBatchSampler, FieldBody, FieldRegistry, FieldSample,
 };
 use prism_physics_core::joint::{
-    BoundedPd, BoundedPdFailure, JointAnchor, JointDesc, JointHandle, JointKind, LinearLimit,
-    Motor, PrismaticJoint, RevoluteJoint,
-};
-use prism_physics_core::reduced::articulation::handoff::{
-    ArticulationHandoffError, UnsupportedJointPolicy,
+    BoundedPd, BoundedPdFailure, JointAnchor, JointArmature, JointDamping, JointDesc, JointHandle,
+    JointKind, LinearLimit, Motor, PrismaticJoint, RevoluteJoint,
 };
 use prism_physics_core::reduced::{
     ArticulationBase, ArticulationBuilder, ArticulationJoint, JointLimits, JointMotor,
@@ -414,7 +411,7 @@ fn serial_and_parallel_islands_preserve_drives_history_loads_and_snapshot_hash()
 }
 
 #[test]
-fn independent_reduced_decay_rejects_atomically_with_or_without_a_motor() {
+fn independent_reduced_damping_hands_off_atomically_with_or_without_a_motor() {
     let motor = JointMotor::new(Vec3::ONE, Vec3::ONE, 2.0, 1.0, Vec3::splat(10.0));
     for base in [ArticulationBase::Fixed, ArticulationBase::Floating] {
         for hinge in [false, true] {
@@ -451,23 +448,24 @@ fn independent_reduced_decay_rejects_atomically_with_or_without_a_motor() {
                     assert!(tree.set_velocity(0, 1.0));
                     tree.break_joint(broken);
                     let mut world = PhysicsWorld::with_gravity(Vec3::ZERO);
-                    // Rejection must not affect unrelated live bodies either.
-                    world.spawn(BodyDesc::dynamic_at(Vec3::ONE));
+                    // An unrelated live body must survive the handoff untouched.
+                    let unrelated = world.spawn(BodyDesc::dynamic_at(Vec3::ONE));
                     let source = world.spawn_articulation(tree);
-                    let before = hash_world(&world).unwrap();
-                    let mut replay = FullStateSnapshot::capture(0, &world).fork_world();
-                    let expected = Err(ArticulationHandoffError::UnsupportedJointPolicy(
-                        UnsupportedJointPolicy::ViscousDamping { link: surviving },
-                    ));
-                    for _ in 0..2 {
-                        assert_eq!(world.handoff_articulation(source), expected);
-                        assert_eq!(replay.handoff_articulation(source), expected);
-                        assert_eq!(hash_world(&world).unwrap(), before);
-                        assert_eq!(hash_world(&replay).unwrap(), before);
-                        assert_eq!(world.bodies.len(), 1);
-                        assert!(world.joints.is_empty());
-                        assert!(world.articulations.contains(source));
-                    }
+                    let report = world.handoff_articulation(source).unwrap();
+                    assert!(world.bodies.contains(unrelated));
+                    assert_eq!(world.bodies.len(), 4);
+                    assert_eq!(report.joints.len(), 1);
+                    let converted = world.joints.get(report.joints[0].joint).unwrap();
+                    assert_eq!(
+                        converted.joint_damping.map(JointDamping::coefficient),
+                        Some(0.25),
+                        "damping must carry through the handoff"
+                    );
+                    assert_eq!(
+                        converted.joint_damping_failure, None,
+                        "carried damping must not fail validation"
+                    );
+                    assert!(!world.articulations.contains(source));
                 }
             }
         }
@@ -534,10 +532,8 @@ fn reduced_viscous_damping_uses_physical_mass_and_reports_implicit_acceleration(
     }
 }
 
-/// Reflected rotor inertia has no body-level equivalent, so it still rejects
-/// atomically even when the same joint carries a convertible drive.
 #[test]
-fn armature_still_rejects_atomically_even_with_a_convertible_drive() {
+fn armature_hands_off_as_reflected_joint_inertia_with_a_convertible_drive() {
     let motor = JointMotor::new(Vec3::ONE, Vec3::ONE, 2.0, 1.0, Vec3::splat(10.0));
     for policy in [
         ArticulationJoint::prismatic(Vec3::X)
@@ -565,15 +561,16 @@ fn armature_still_rejects_atomically_even_with_a_convertible_drive() {
         tree.break_joint(1);
         let mut world = PhysicsWorld::with_gravity(Vec3::ZERO);
         let source = world.spawn_articulation(tree);
-        let before = hash_world(&world).unwrap();
+        let report = world.handoff_articulation(source).unwrap();
+        let converted = world.joints.get(report.joints[0].joint).unwrap();
         assert_eq!(
-            world.handoff_articulation(source),
-            Err(ArticulationHandoffError::UnsupportedJointPolicy(
-                UnsupportedJointPolicy::Armature { link: 0 }
-            ))
+            converted.joint_armature.map(JointArmature::inertia),
+            Some(f64::from(0.1f32)),
+            "armature must carry as the joint's own reflected inertia"
         );
-        assert_eq!(before, hash_world(&world).unwrap());
-        assert!(world.articulations.contains(source));
+        // The drive still lands in the chart of the converted family.
+        assert!(converted.bounded_pd.is_some());
+        assert!(!world.articulations.contains(source));
     }
 }
 

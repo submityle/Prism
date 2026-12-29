@@ -1,13 +1,11 @@
 use glam::{Mat3, Quat, Vec3};
 use prism_physics_core::collider::ColliderShape;
 use prism_physics_core::joint::{
-    BoundedPdChart, BoundedPdLaw, JointAnchor, JointDesc, JointKind, JointLimit,
-    SphericalLimit,
+    BoundedPdChart, BoundedPdLaw, Joint, JointAnchor, JointArmature, JointDamping, JointDesc,
+    JointKind, JointLimit, SphericalLimit,
 };
 use prism_physics_core::math::transform::Isometry;
-use prism_physics_core::reduced::articulation::handoff::{
-    ArticulationHandoffError, UnsupportedJointPolicy,
-};
+use prism_physics_core::reduced::articulation::handoff::ArticulationHandoffError;
 use prism_physics_core::reduced::{
     ArticulationBase, ArticulationBuilder, ArticulationColliderDesc, ArticulationHandle,
     ArticulationJoint, JointLimits, JointMotor, SpatialInertia, SpatialMotion, SpatialTransform,
@@ -199,23 +197,21 @@ fn handoff_groups_members_without_colliders_and_does_not_group_separate_trees() 
     assert_eq!(world.collision_exclusions().len(), 3);
 }
 
-/// Reduced policies with no equivalent in maximal coordinates.
+/// Reduced passive policies that must survive the handoff unchanged.
 ///
-/// Motors and enabled limits on every family now convert into the chart of the
-/// surviving joint, so only the two mass-shaping parameters remain: reduced
-/// `damping` is an implicit decay of generalized velocity rather than a
-/// physical viscous effort, and `armature` is reflected rotor inertia in the
-/// reduced generalized inertia rather than a body's own inertia.
-fn unsupported_joint_policies() -> [(&'static str, ArticulationJoint); 4] {
+/// `damping` and `armature` are already physical joint-space quantities in the
+/// reduced model, so the maximal joint keeps them as its own viscous
+/// coefficient and reflected rotor inertia instead of rejecting the handoff.
+fn passive_joint_policies() -> [(&'static str, ArticulationJoint); 4] {
     let motor = JointMotor::new(Vec3::ZERO, Vec3::ZERO, 2.0, 0.5, Vec3::splat(10.0));
     let limits = JointLimits::vector(Vec3::splat(-0.5), Vec3::splat(0.5));
     [
         (
-            "implicit angular velocity decay (not viscous torque)",
+            "angular viscous coefficient",
             ArticulationJoint::revolute(Vec3::Y).with_damping(0.25),
         ),
         (
-            "armature",
+            "reflected angular inertia",
             ArticulationJoint::revolute(Vec3::Y).with_armature(0.5),
         ),
         (
@@ -227,19 +223,34 @@ fn unsupported_joint_policies() -> [(&'static str, ArticulationJoint); 4] {
                 .with_limits(limits),
         ),
         (
-            "implicit linear velocity decay (not viscous force)",
+            "linear viscous coefficient",
             ArticulationJoint::prismatic(Vec3::X).with_damping(0.25),
         ),
     ]
 }
 
-fn unsupported_policy_variant(policy: &ArticulationJoint, link: usize) -> UnsupportedJointPolicy {
-    // `damping` is validated before `armature`, so it wins when both are set.
-    if policy.damping != 0.0 {
-        UnsupportedJointPolicy::ViscousDamping { link }
-    } else {
-        UnsupportedJointPolicy::Armature { link }
+/// Asserts one converted joint carries exactly the source's passive policies.
+fn assert_passive_policies(joint: &Joint, policy: &ArticulationJoint, context: &str) {
+    match policy.damping {
+        0.0 => assert!(joint.joint_damping.is_none(), "unexpected damping: {context}"),
+        damping => assert_eq!(
+            joint.joint_damping.map(JointDamping::coefficient),
+            Some(f64::from(damping)),
+            "damping mismatch: {context}"
+        ),
     }
+    match policy.armature {
+        0.0 => assert!(joint.joint_armature.is_none(), "unexpected armature: {context}"),
+        armature => assert_eq!(
+            joint.joint_armature.map(JointArmature::inertia),
+            Some(f64::from(armature)),
+            "armature mismatch: {context}"
+        ),
+    }
+    assert_eq!(
+        joint.joint_damping_failure, None,
+        "passive policies must not fail validation: {context}"
+    );
 }
 
 fn world_with_broken_chain(
@@ -284,8 +295,8 @@ fn close_vec(actual: Vec3, expected: Vec3) {
 }
 
 #[test]
-fn handoff_ignores_unsupported_policies_only_on_the_broken_joint() {
-    for (name, policy) in unsupported_joint_policies() {
+fn handoff_drops_passive_policies_only_with_the_broken_joint() {
+    for (name, policy) in passive_joint_policies() {
         for broken_link in 0..3 {
             let mut joints = [ArticulationJoint::revolute(Vec3::Y); 3];
             joints[broken_link] = policy;
@@ -317,6 +328,7 @@ fn handoff_ignores_unsupported_policies_only_on_the_broken_joint() {
                     .map_or(report.base.body, |link| report.links[link].body);
                 assert_eq!(joint.anchor_a.body, parent);
                 assert_eq!(joint.anchor_b.body, report.links[mapping.link].body);
+                assert_passive_policies(joint, &ArticulationJoint::revolute(Vec3::Y), name);
             }
             assert!(!world.articulations.contains(articulation));
         }
@@ -324,11 +336,9 @@ fn handoff_ignores_unsupported_policies_only_on_the_broken_joint() {
 }
 
 #[test]
-fn handoff_rejects_unsupported_policies_on_every_surviving_joint() {
-    use prism_physics_core::snapshot::world_hash::hash_world;
-
-    let broken_policy = unsupported_joint_policies()[0].1;
-    for (name, policy) in unsupported_joint_policies() {
+fn handoff_carries_passive_policies_on_every_surviving_joint() {
+    let broken_policy = passive_joint_policies()[0].1;
+    for (name, policy) in passive_joint_policies() {
         for broken_link in 0..3 {
             // Descendant joints remain alive even in the detached subtree.
             for surviving_link in (0..3).filter(|&link| link != broken_link) {
@@ -336,27 +346,19 @@ fn handoff_rejects_unsupported_policies_on_every_surviving_joint() {
                 joints[broken_link] = broken_policy;
                 joints[surviving_link] = policy;
                 let (mut world, articulation) = world_with_broken_chain(joints, broken_link);
-                let hash_before = hash_world(&world).unwrap();
-                let states_before = world
-                    .articulations
-                    .get(articulation)
-                    .unwrap()
-                    .maximal_body_states();
-                let expected = unsupported_policy_variant(&policy, surviving_link);
-
-                assert_eq!(
-                    world.handoff_articulation(articulation),
-                    Err(ArticulationHandoffError::UnsupportedJointPolicy(expected)),
-                    "{name}, broken link {broken_link}, surviving link {surviving_link}"
-                );
-                assert!(world.bodies.is_empty());
-                assert!(world.joints.is_empty());
-                assert_eq!(hash_world(&world).unwrap(), hash_before);
-                let source = world.articulations.get(articulation).unwrap();
-                assert_eq!(source.broken_joint(), Some(broken_link));
-                assert_eq!(source.maximal_body_states(), states_before);
-                for (link, joint) in joints.iter().enumerate() {
-                    assert_eq!(source.links()[link].joint, *joint);
+                let context =
+                    format!("{name}, broken link {broken_link}, surviving link {surviving_link}");
+                let report = world
+                    .handoff_articulation(articulation)
+                    .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+                for mapping in &report.joints {
+                    let joint = world.joints.get(mapping.joint).unwrap();
+                    let mut expected = ArticulationJoint::revolute(Vec3::Y);
+                    if mapping.link == surviving_link {
+                        expected = policy;
+                    }
+                    let context = format!("{context}, link {}", mapping.link);
+                    assert_passive_policies(joint, &expected, &context);
                 }
             }
         }

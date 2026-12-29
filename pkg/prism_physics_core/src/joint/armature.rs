@@ -111,7 +111,10 @@ mod tests {
         assert_eq!(armature.effective_inverse_mass(1.0), 0.25);
         // No body inertia (W = 0) is fully carried by the armature.
         assert_eq!(armature.effective_inverse_mass(0.0), 0.0);
-        assert_eq!(JointArmature::new(0.0).unwrap().effective_inverse_mass(0.5), 0.5);
+        assert_eq!(
+            JointArmature::new(0.0).unwrap().effective_inverse_mass(0.5),
+            0.5
+        );
         // A massless body coordinate is carried entirely by the armature.
         assert!((armature.effective_inverse_mass(f64::INFINITY) - 1.0 / 3.0).abs() < 1e-12);
     }
