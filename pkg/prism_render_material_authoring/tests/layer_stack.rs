@@ -3305,3 +3305,200 @@ fn film_spectrum_selection_changes_the_bound_source_but_not_the_program() {
     assert_eq!(restored.film_spectrum, FilmSpectrum::ThreeChannel);
     assert_eq!(restored.response_source.as_deref(), Some(three_source));
 }
+
+// -------------------------------------------------------------------------
+// Layer identity
+// -------------------------------------------------------------------------
+
+/// One `<prism_layer>` element with a valid parameter set and an optional
+/// identity attribute.
+fn layer_element(name: &str, identity: Option<&str>) -> String {
+    let identity = identity
+        .map(|identity| format!(" id=\"{identity}\""))
+        .unwrap_or_default();
+    format!(
+        "<prism_layer name=\"{name}\"{identity}>\
+         <input name=\"surface_schema\" type=\"string\" value=\"4\" />\
+         <input name=\"surface_content_hash\" type=\"string\" value=\"11\" />\
+         <input name=\"interface_eta_a\" type=\"float\" value=\"1\" />\
+         <input name=\"interface_eta_b\" type=\"float\" value=\"1.5\" />\
+         <input name=\"medium_absorption\" type=\"color3\" value=\"0.1, 0.2, 0.3\" />\
+         <input name=\"medium_thickness\" type=\"float\" value=\"0.25\" />\
+         </prism_layer>"
+    )
+}
+
+/// A well-formed stack document whose layers are given in parse order.
+fn layer_document(layers: &str) -> String {
+    format!(
+        "<materialx version=\"1.39\"><prism_layer_stack name=\"s\" graph=\"g\" version=\"1\">\
+         <input name=\"substrate_schema\" type=\"string\" value=\"4\" />\
+         <input name=\"substrate_content_hash\" type=\"string\" value=\"10\" />\
+         {layers}</prism_layer_stack></materialx>"
+    )
+}
+
+/// Identities are allocated monotonically, survive reordering and are never
+/// recycled, so a removed layer cannot be resurrected by a later insertion.
+#[test]
+fn layer_identities_are_monotonic_and_never_reused() {
+    let mut stack = two_layer_stack();
+    let base_identity = stack.layer("base").expect("base layer").identity();
+    let coat_identity = stack.layer("coat").expect("coat layer").identity();
+    assert_eq!(base_identity.get(), 1, "base was inserted first");
+    assert_eq!(coat_identity.get(), 2);
+    assert_eq!(base_identity.to_string(), "L1");
+    assert_eq!(format!("{coat_identity}"), "L2");
+
+    // Reordering changes positions only.
+    stack.swap_layers(0, 1).expect("swap");
+    assert_eq!(stack.layers()[0].identity(), base_identity);
+    assert_eq!(stack.layers()[1].identity(), coat_identity);
+    stack.move_layer(0, 1).expect("move");
+    assert_eq!(stack.layers()[0].identity(), coat_identity);
+    assert_eq!(stack.layer_index_of_identity(base_identity), Some(1));
+
+    // Parameters are addressable by identity, which survives the reorder.
+    stack
+        .set_parameter_by_identity(
+            base_identity,
+            LayerParameter::FilmThickness,
+            LayerParameterValue::Scalar(12.5),
+        )
+        .expect("identity still present");
+    assert_eq!(
+        stack.layer("base").expect("base layer").film_thickness_nm(),
+        12.5
+    );
+
+    // Removing and reinserting allocates a new identity.
+    let removed = stack.remove_layer("coat").expect("remove coat");
+    assert_eq!(removed.identity(), coat_identity);
+    stack
+        .add_top_layer(layer("glaze", 4, 14, 1.0, 1.5, [0.2; 3], 0.1))
+        .expect("add glaze");
+    let glaze_identity = stack.layer("glaze").expect("glaze layer").identity();
+    assert_ne!(glaze_identity, coat_identity);
+    assert!(glaze_identity.get() > coat_identity.get());
+
+    // The retired identity resolves to nothing and says so.
+    assert_eq!(stack.layer_index_of_identity(coat_identity), None);
+    assert_eq!(stack.layer_index_of_identity(glaze_identity), Some(0));
+    let error = stack
+        .layer_by_identity(coat_identity)
+        .expect_err("retired identity");
+    assert_eq!(
+        error,
+        LayerStackError::UnknownLayerIdentity {
+            identity: coat_identity
+        }
+    );
+    assert_eq!(error.to_string(), "unknown layer identity L2");
+    assert_eq!(
+        stack
+            .set_parameter_by_identity(
+                coat_identity,
+                LayerParameter::FilmThickness,
+                LayerParameterValue::Scalar(1.0),
+            )
+            .expect_err("retired identity"),
+        LayerStackError::UnknownLayerIdentity {
+            identity: coat_identity
+        }
+    );
+}
+
+/// Documents without `id` attributes keep their byte shape: synthetic
+/// identities are never written, and only real divergence is spelled out.
+#[test]
+fn xml_writes_only_identities_that_differ_from_the_parse_order() {
+    let legacy = layer_document(&format!(
+        "{}{}",
+        layer_element("coat", None),
+        layer_element("base", None)
+    ));
+    let parsed = LayerStack::from_xml(&legacy).expect("legacy document");
+    assert_eq!(ids(&parsed), ["coat", "base"]);
+    assert_eq!(
+        parsed.layer("coat").expect("coat layer").identity().get(),
+        1,
+        "an absent id is synthesised from the parse order"
+    );
+    assert_eq!(parsed.layer("base").expect("base layer").identity().get(), 2);
+
+    // Round-trip is byte-stable: no `id` is introduced for synthetic values.
+    let exported = parsed.to_xml().expect("serializable");
+    assert!(!exported.contains(" id=\""), "unexpected id in {exported}");
+    assert_eq!(
+        LayerStack::from_xml(&exported).expect("reparsable"),
+        parsed
+    );
+    assert_eq!(LayerStack::from_xml(&exported).expect("reparsable").to_xml().expect("serializable"), exported);
+
+    // After a reorder the identities differ from the parse order, so they are
+    // written out; the document then keeps them.
+    let mut reordered = parsed.clone();
+    reordered.swap_layers(0, 1).expect("swap");
+    let xml = reordered.to_xml().expect("serializable");
+    assert!(xml.contains("name=\"coat\" id=\"1\""), "missing id in {xml}");
+    assert!(xml.contains("name=\"base\" id=\"2\""), "missing id in {xml}");
+    let reparsed = LayerStack::from_xml(&xml).expect("reparsable");
+    assert_eq!(reparsed, reordered);
+    assert_eq!(reparsed.layers()[0].identity().get(), 2, "base keeps L2");
+    assert_eq!(reparsed.layers()[1].identity().get(), 1, "coat keeps L1");
+    assert_eq!(reparsed.to_xml().expect("serializable"), xml);
+
+    // A fresh insertion receives a new identity that is also persisted.
+    reordered
+        .add_top_layer(layer("glaze", 4, 15, 1.0, 1.5, [0.3; 3], 0.2))
+        .expect("add glaze");
+    let xml = reordered.to_xml().expect("serializable");
+    assert!(xml.contains("name=\"glaze\" id=\"3\""), "missing id in {xml}");
+    assert_eq!(
+        LayerStack::from_xml(&xml).expect("reparsable"),
+        reordered,
+        "identities survive a reordered round trip"
+    );
+}
+
+/// `id` is strictly a nonzero decimal integer, and duplicates are refused
+/// rather than silently renumbered.
+#[test]
+fn xml_layer_identity_attribute_is_strict() {
+    for raw in ["0", "abc", "", "-1", "1.5"] {
+        let xml = layer_document(&layer_element("coat", Some(raw)));
+        let error = match LayerStack::from_xml(&xml) {
+            Ok(_) => panic!("id '{raw}' must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, LayerStackError::MalformedDocument { .. }),
+            "id '{raw}' produced {error:?}"
+        );
+    }
+
+    // Two layers cannot share an identity.
+    let duplicate = layer_document(&format!(
+        "{}{}",
+        layer_element("coat", Some("7")),
+        layer_element("base", Some("7"))
+    ));
+    let error = LayerStack::from_xml(&duplicate).expect_err("duplicate identity");
+    assert!(
+        matches!(error, LayerStackError::MalformedDocument { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("L7"), "{error}");
+
+    // Unknown attributes are still refused and are not read as identities.
+    let unknown = layer_document(&layer_element("coat", None).replace(
+        "<prism_layer name=\"coat\">",
+        "<prism_layer name=\"coat\" hue=\"1\">",
+    ));
+    let error = LayerStack::from_xml(&unknown).expect_err("unknown attribute");
+    assert!(
+        matches!(error, LayerStackError::MalformedDocument { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("hue"), "{error}");
+}

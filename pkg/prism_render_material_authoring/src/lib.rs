@@ -55,7 +55,7 @@ pub use ir::{
 pub use prism_render_material::ExteriorMedium;
 pub use layer_stack::{
     LAYER_CATEGORY, LAYER_STACK_CATEGORY, LAYER_STACK_SOURCE_DIAGNOSTIC_VERSION,
-    LAYER_STACK_VERSION, LayerNodeMap, LayerOverrideNames, LayerParameter,
+    LAYER_STACK_VERSION, LayerIdentity, LayerNodeMap, LayerOverrideNames, LayerParameter,
     LayerParameterDescriptor, LayerParameterValue, LayerSpec, LayerStack, LayerStackError,
     LayerStackPreview, LayerStackSourceDiagnostic,
     LayerStackSourceDiagnosticCode, LayerStackSourceStage, LayerStackStrategy,
@@ -101,7 +101,7 @@ pub use shade_time::{ShadeTimeProvider, StaticShadeTimeContext};
 pub use state_binding::{
     sample_and_apply, StateBinding, StateBindingError, StateBindingPrecedence, StateBindingSet,
     MAX_STATE_BINDINGS, MAX_STATE_BINDINGS_XML_BYTES, STATE_BINDING_CATEGORY,
-    STATE_BINDINGS_CATEGORY, STATE_BINDINGS_VERSION,
+    STATE_BINDINGS_CATEGORY, STATE_BINDINGS_LEGACY_INDEX_VERSION, STATE_BINDINGS_VERSION,
 };
 /// Validate a parsed document before publishing or editing it.
 pub fn validate_document(document: &Document) -> Result<(), AuthoringError> {

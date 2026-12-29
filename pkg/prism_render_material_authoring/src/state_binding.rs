@@ -65,11 +65,24 @@
 //! # XML shape
 //!
 //! ```xml
-//! <prism_state_bindings version="1">
-//!   <prism_state_binding kind="wetness" layer="0" parameter="film_thickness" min="0" max="200" />
+//! <prism_state_bindings version="2">
+//!   <prism_state_binding kind="wetness" layer="2" parameter="film_thickness" min="0" max="200" />
 //!   <prism_state_binding kind="wetness" layer="1" parameter="interface_roughness" min="0" max="1" precedence="runtime_override_wins" />
 //! </prism_state_bindings>
 //! ```
+//!
+//! # What `layer` names
+//!
+//! `layer` is a [`LayerIdentity`], not an index into [`LayerStack::layers`]:
+//! it survives [`LayerStack::swap_layers`] and [`LayerStack::move_layer`], and
+//! [`StateBindingSet::apply`] reports
+//! [`StateBindingError::MissingLayer`] once the layer is removed instead of
+//! driving whichever layer slid into the old position. Document version `2`
+//! means identities; version `1` shipped index addressing, so
+//! [`StateBindingSet::from_xml`] rejects it with a diagnostic pointing at
+//! [`StateBindingSet::from_xml_with_legacy_indices`], the explicit migration
+//! entry that resolves the old indices against a supplied stack. Nothing is
+//! interpreted as an index implicitly.
 //!
 //! The optional `precedence` attribute is written only for
 //! [`StateBindingPrecedence::RuntimeOverrideWins`], so a
@@ -90,7 +103,8 @@ use prism_render_material::state_graph::{
     MaterialStateGraph, MaterialStateKind, MaterialStateValues,
 };
 
-use crate::layer_stack::{LayerParameter, LayerParameterValue, LayerStack};
+use crate::layer_stack::{LayerIdentity, LayerParameter, LayerParameterValue, LayerStack};
+use std::str::FromStr;
 use crate::{export_materialx, parse_materialx, Document, DocumentElement};
 
 /// Maximum number of bindings in one [`StateBindingSet`].
@@ -109,7 +123,18 @@ pub const STATE_BINDINGS_CATEGORY: &str = "prism_state_bindings";
 pub const STATE_BINDING_CATEGORY: &str = "prism_state_binding";
 
 /// Version of the MaterialX state-binding extension schema.
-pub const STATE_BINDINGS_VERSION: u32 = 1;
+///
+/// `2` addresses layers by [`LayerIdentity`]. `1` is the retired index
+/// addressing scheme: it is still *readable*, but only through
+/// [`StateBindingSet::from_xml_with_legacy_indices`], which needs the stack the
+/// indices pointed into. Version `2` is what [`StateBindingSet::to_xml`] writes.
+pub const STATE_BINDINGS_VERSION: u32 = 2;
+
+/// Retired schema version that addresses layers by index.
+///
+/// A version `1` document cannot be decoded without its stack, so the strict
+/// [`StateBindingSet::from_xml`] rejects it instead of guessing.
+pub const STATE_BINDINGS_LEGACY_INDEX_VERSION: u32 = 1;
 
 /// Maximum UTF-8 byte length of a document accepted by
 /// [`StateBindingSet::from_xml`].
@@ -122,11 +147,13 @@ pub const MAX_STATE_BINDINGS_XML_BYTES: usize = 1_048_576;
 
 /// Version byte mixed into [`StateBindingSet::content_hash`].
 ///
-/// Bumped from `1` when bindings gained a precedence: the per-binding encoding
-/// is now `(kind tag, layer, parameter name, precedence tag, range start bits,
-/// range end bits)`, so a digest produced by the previous layout would otherwise
-/// be indistinguishable from one produced by this one.
-const HASH_SCHEMA_VERSION: u8 = 2;
+/// History: `1` was the original layout, `2` added the precedence tag, and `3`
+/// encodes the target layer as a [`LayerIdentity`] instead of a position. The
+/// per-binding encoding is now `(kind tag, layer identity, parameter name,
+/// precedence tag, range start bits, range end bits)`. Every bump is required:
+/// without it a digest from the older layout would be indistinguishable from a
+/// digest of the newer one.
+const HASH_SCHEMA_VERSION: u8 = 3;
 
 /// Who wins when a binding targets a parameter a runtime override can publish.
 ///
@@ -194,7 +221,7 @@ impl StateBindingPrecedence {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StateBinding {
     kind: MaterialStateKind,
-    layer: usize,
+    layer: LayerIdentity,
     parameter: LayerParameter,
     range: (f32, f32),
     precedence: StateBindingPrecedence,
@@ -219,13 +246,13 @@ impl StateBinding {
     /// parameter such as [`LayerParameter::MediumAbsorption`] is both, and the
     /// missing scalar is the more fundamental defect.
     ///
-    /// `layer` is only an index into [`LayerStack::layers`] and is *not* checked
-    /// here: a binding set is authored against a stack it may be reused with,
-    /// and a stale index is reported by [`StateBindingSet::apply`], the point
-    /// where the stack is actually known.
+    /// `layer` is a [`LayerIdentity`] and is *not* resolved here: a binding set
+    /// is authored against a stack it may be reused with, and a retired
+    /// identity is reported by [`StateBindingSet::apply`], the point where the
+    /// stack is actually known.
     pub fn new(
         kind: MaterialStateKind,
-        layer: usize,
+        layer: LayerIdentity,
         parameter: LayerParameter,
         range: (f32, f32),
     ) -> Result<Self, StateBindingError> {
@@ -250,7 +277,7 @@ impl StateBinding {
     /// parameter can carry a scalar at all.
     pub fn new_with_precedence(
         kind: MaterialStateKind,
-        layer: usize,
+        layer: LayerIdentity,
         parameter: LayerParameter,
         range: (f32, f32),
         precedence: StateBindingPrecedence,
@@ -295,10 +322,25 @@ impl StateBinding {
         self.kind
     }
 
-    /// Index of the driven layer in [`LayerStack::layers`] (`0` = top).
+    /// Identity of the driven layer.
+    ///
+    /// Stable across [`LayerStack::swap_layers`] and
+    /// [`LayerStack::move_layer`]: those only change the position, never the
+    /// identity, so the binding keeps naming the same physical layer.
     #[must_use]
-    pub const fn layer(&self) -> usize {
+    pub const fn layer(&self) -> LayerIdentity {
         self.layer
+    }
+
+    /// Current top-to-bottom index of the driven layer in `stack`.
+    ///
+    /// `None` means the identity is retired (the layer was removed) or belongs
+    /// to another stack. It is a *lookup*, never a fallback: a caller that
+    /// needs the position for rendering gets `None` instead of the position of
+    /// whichever layer slid into the old slot.
+    #[must_use]
+    pub fn layer_index(&self, stack: &LayerStack) -> Option<usize> {
+        stack.layer_index_of_identity(self.layer)
     }
 
     /// Scalar parameter driven by this binding.
@@ -421,7 +463,11 @@ impl StateBindingSet {
     }
 
     /// Removes and returns the binding for `(layer, parameter)`.
-    pub fn remove(&mut self, layer: usize, parameter: LayerParameter) -> Option<StateBinding> {
+    pub fn remove(
+        &mut self,
+        layer: LayerIdentity,
+        parameter: LayerParameter,
+    ) -> Option<StateBinding> {
         let index = self
             .bindings
             .iter()
@@ -462,13 +508,13 @@ impl StateBindingSet {
     #[must_use]
     pub fn content_hash(&self) -> u64 {
         let mut ordered: Vec<&StateBinding> = self.bindings.iter().collect();
-        ordered.sort_by_key(|binding| (binding.layer, binding.parameter));
+        ordered.sort_by_key(|binding| (binding.layer.get(), binding.parameter));
         let mut hasher = Fnv1a::new();
         hasher.byte(HASH_SCHEMA_VERSION);
         hasher.usize(self.bindings.len());
         for binding in ordered {
             hasher.byte(binding.kind.tag());
-            hasher.usize(binding.layer);
+            hasher.u64(binding.layer.get());
             hasher.text(binding.parameter.name());
             hasher.byte(binding.precedence.tag());
             hasher.f32(binding.range.0);
@@ -487,8 +533,8 @@ impl StateBindingSet {
     /// canonical `(layer, parameter)` order used by [`Self::values_for`], so a
     /// caller can render a stable list instead of one that follows `push` order.
     #[must_use]
-    pub fn runtime_override_targets(&self) -> Vec<(usize, LayerParameter)> {
-        let mut targets: Vec<(usize, LayerParameter)> = self
+    pub fn runtime_override_targets(&self) -> Vec<(LayerIdentity, LayerParameter)> {
+        let mut targets: Vec<(LayerIdentity, LayerParameter)> = self
             .bindings
             .iter()
             .filter(|binding| binding.is_shadowable())
@@ -507,8 +553,8 @@ impl StateBindingSet {
     pub fn values_for(
         &self,
         values: &MaterialStateValues,
-    ) -> Vec<((usize, LayerParameter), f32)> {
-        let mut resolved: Vec<((usize, LayerParameter), f32)> = self
+    ) -> Vec<((LayerIdentity, LayerParameter), f32)> {
+        let mut resolved: Vec<((LayerIdentity, LayerParameter), f32)> = self
             .bindings
             .iter()
             .map(|binding| {
@@ -544,11 +590,17 @@ impl StateBindingSet {
     ) -> Result<LayerStack, StateBindingError> {
         let mut driven = stack.clone();
         for ((layer, parameter), value) in self.values_for(values) {
-            let count = driven.layers().len();
-            if layer >= count {
-                return Err(StateBindingError::MissingLayer { layer, count });
-            }
-            let layer_id = driven.layers()[layer].id().to_owned();
+            // Identity is resolved against the live copy for each binding, so a
+            // value can only ever land on the layer the binding names. A
+            // retired identity stops the whole apply: skipping it would hide the
+            // drift, and using its old position would write to a neighbour.
+            let Some(index) = driven.layer_index_of_identity(layer) else {
+                return Err(StateBindingError::MissingLayer {
+                    layer,
+                    count: driven.layers().len(),
+                });
+            };
+            let layer_id = driven.layers()[index].id().to_owned();
             driven
                 .set_parameter(&layer_id, parameter, LayerParameterValue::Scalar(value))
                 .map_err(|error| StateBindingError::RejectedValue {
@@ -607,6 +659,39 @@ impl StateBindingSet {
     /// * the [`StateBinding::new_with_precedence`] range and parameter-class
     ///   errors.
     pub fn from_xml(xml: &str) -> Result<Self, StateBindingError> {
+        Self::from_xml_with_addressing(xml, None)
+    }
+
+    /// Parses a version `1` document, resolving its `layer` indices against
+    /// `stack`.
+    ///
+    /// This is the migration entry point for documents authored before layers
+    /// had identities. The `layer` attribute of a version `1` document is an
+    /// index into `stack.layers()`, so the stack is required: an index is
+    /// converted to the identity of the layer currently at that position, which
+    /// makes the result independent of later reordering. An index outside the
+    /// stack is [`StateBindingError::LegacyIndexOutsideStack`].
+    ///
+    /// A version `2` document passed here is decoded exactly as
+    /// [`Self::from_xml`] would (identities, no stack needed), so a caller can
+    /// accept both generations without sniffing the version itself.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::from_xml`], plus
+    /// [`StateBindingError::LegacyIndexOutsideStack`] for an index the stack
+    /// does not have.
+    pub fn from_xml_with_legacy_indices(
+        stack: &LayerStack,
+        xml: &str,
+    ) -> Result<Self, StateBindingError> {
+        Self::from_xml_with_addressing(xml, Some(stack))
+    }
+
+    fn from_xml_with_addressing(
+        xml: &str,
+        legacy_stack: Option<&LayerStack>,
+    ) -> Result<Self, StateBindingError> {
         if xml.len() > MAX_STATE_BINDINGS_XML_BYTES {
             return Err(StateBindingError::ByteLimit {
                 observed: xml.len(),
@@ -616,7 +701,7 @@ impl StateBindingSet {
         let document = parse_materialx(xml).map_err(|error| StateBindingError::MalformedDocument {
             reason: error.to_string(),
         })?;
-        Self::from_document(&document)
+        Self::from_document_with_addressing(&document, legacy_stack)
     }
 
     /// Extracts the single binding set from an already parsed document.
@@ -626,6 +711,28 @@ impl StateBindingSet {
     /// See [`Self::from_xml`]; parsing failures are excluded because the
     /// document is already a tree.
     pub fn from_document(document: &Document) -> Result<Self, StateBindingError> {
+        Self::from_document_with_addressing(document, None)
+    }
+
+    /// Extracts a version `1` binding set from an already parsed document,
+    /// resolving its layer indices against `stack`.
+    ///
+    /// The parsed-document form of [`Self::from_xml_with_legacy_indices`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::from_xml_with_legacy_indices`].
+    pub fn from_document_with_legacy_indices(
+        stack: &LayerStack,
+        document: &Document,
+    ) -> Result<Self, StateBindingError> {
+        Self::from_document_with_addressing(document, Some(stack))
+    }
+
+    fn from_document_with_addressing(
+        document: &Document,
+        legacy_stack: Option<&LayerStack>,
+    ) -> Result<Self, StateBindingError> {
         let mut found: Option<&DocumentElement> = None;
         let mut count = 0usize;
         for element in &document.elements {
@@ -637,7 +744,9 @@ impl StateBindingSet {
             }
         }
         match found {
-            Some(element) if count == 1 => Self::from_document_element(element),
+            Some(element) if count == 1 => {
+                Self::from_document_element_with_addressing(element, legacy_stack)
+            }
             Some(_) => Err(StateBindingError::MultipleBindings { count }),
             None => Err(StateBindingError::MissingBindings),
         }
@@ -645,11 +754,36 @@ impl StateBindingSet {
 
     /// Parses and strictly validates one [`STATE_BINDINGS_CATEGORY`] element.
     ///
+    /// The element must be version `2`; a version `1` element is rejected with
+    /// a diagnostic naming the migration entry point.
+    ///
     /// # Errors
     ///
     /// See [`Self::from_xml`].
     pub fn from_document_element(
         element: &DocumentElement,
+    ) -> Result<Self, StateBindingError> {
+        Self::from_document_element_with_addressing(element, None)
+    }
+
+    /// Parses one version `1` element, resolving its layer indices against
+    /// `stack`.
+    ///
+    /// The element form of [`Self::from_xml_with_legacy_indices`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::from_xml_with_legacy_indices`].
+    pub fn from_document_element_with_legacy_indices(
+        stack: &LayerStack,
+        element: &DocumentElement,
+    ) -> Result<Self, StateBindingError> {
+        Self::from_document_element_with_addressing(element, Some(stack))
+    }
+
+    fn from_document_element_with_addressing(
+        element: &DocumentElement,
+        legacy_stack: Option<&LayerStack>,
     ) -> Result<Self, StateBindingError> {
         if element.category != STATE_BINDINGS_CATEGORY {
             return Err(StateBindingError::MalformedDocument {
@@ -689,14 +823,30 @@ impl StateBindingSet {
             .map_err(|_| StateBindingError::MalformedDocument {
                 reason: format!("invalid state bindings version '{version}'"),
             })?;
-        if version != STATE_BINDINGS_VERSION {
-            return Err(StateBindingError::MalformedDocument {
-                reason: format!(
-                    "unsupported state bindings version {version}; expected \
-                     {STATE_BINDINGS_VERSION}"
-                ),
-            });
-        }
+        // Version 1 is index addressing and cannot be decoded without the stack
+        // those indices pointed into, so only the migration entry supplies it.
+        // Everything else would be a guess about which layer an integer means.
+        let legacy_stack = match version {
+            STATE_BINDINGS_VERSION => None,
+            STATE_BINDINGS_LEGACY_INDEX_VERSION => Some(legacy_stack.ok_or_else(|| {
+                StateBindingError::MalformedDocument {
+                    reason: format!(
+                        "state bindings version {STATE_BINDINGS_LEGACY_INDEX_VERSION} addresses \
+                         layers by index; read it with from_xml_with_legacy_indices (or \
+                         from_document_with_legacy_indices) and the stack it belongs to"
+                    ),
+                }
+            })?),
+            other => {
+                return Err(StateBindingError::MalformedDocument {
+                    reason: format!(
+                        "unsupported state bindings version {other}; expected \
+                         {STATE_BINDINGS_VERSION} (or {STATE_BINDINGS_LEGACY_INDEX_VERSION} through \
+                         from_xml_with_legacy_indices)"
+                    ),
+                });
+            }
+        };
         // Bound the child count before decoding any child, so an untrusted
         // document cannot make the set allocate proportionally to its size.
         if element.children.len() > MAX_STATE_BINDINGS {
@@ -707,7 +857,7 @@ impl StateBindingSet {
         }
         let mut set = Self::new();
         for child in &element.children {
-            set.push(decode_binding(child)?)?;
+            set.push(decode_binding(child, legacy_stack)?)?;
         }
         Ok(set)
     }
@@ -740,7 +890,7 @@ impl StateBindingSet {
         for binding in &self.bindings {
             let mut attributes = BTreeMap::new();
             attributes.insert("kind".to_owned(), binding.kind.name().to_owned());
-            attributes.insert("layer".to_owned(), binding.layer.to_string());
+            attributes.insert("layer".to_owned(), binding.layer.get().to_string());
             attributes.insert(
                 "parameter".to_owned(),
                 binding.parameter.name().to_owned(),
@@ -795,7 +945,14 @@ pub fn sample_and_apply(
 }
 
 /// Decodes one `prism_state_binding` child.
-fn decode_binding(element: &DocumentElement) -> Result<StateBinding, StateBindingError> {
+///
+/// `legacy_stack` is `Some` only for a version `1` document, whose `layer`
+/// attribute is an index into that stack; every other document names an
+/// identity directly.
+fn decode_binding(
+    element: &DocumentElement,
+    legacy_stack: Option<&LayerStack>,
+) -> Result<StateBinding, StateBindingError> {
     if element.category != STATE_BINDING_CATEGORY {
         return Err(StateBindingError::MalformedDocument {
             reason: format!(
@@ -833,14 +990,7 @@ fn decode_binding(element: &DocumentElement) -> Result<StateBinding, StateBindin
     let parameter_name = attribute(&element.attributes, "parameter")?;
     let parameter = parameter_from_name(parameter_name)
         .ok_or_else(|| StateBindingError::UnknownParameter(parameter_name.to_owned()))?;
-    let layer = attribute(&element.attributes, "layer")?
-        .parse::<usize>()
-        .map_err(|_| StateBindingError::MalformedDocument {
-            reason: format!(
-                "binding attribute 'layer' must be a decimal unsigned integer, got '{}'",
-                attribute(&element.attributes, "layer").unwrap_or("")
-            ),
-        })?;
+    let layer = decode_layer_identity(&element.attributes, legacy_stack)?;
     let min = read_bound(&element.attributes, "min")?;
     let max = read_bound(&element.attributes, "max")?;
     // Absent means `BakeOnly`, which is also what every document authored
@@ -861,6 +1011,42 @@ fn decode_binding(element: &DocumentElement) -> Result<StateBinding, StateBindin
         })?,
     };
     StateBinding::new_with_precedence(kind, layer, parameter, (min, max), precedence)
+}
+
+/// Decodes the `layer` attribute into a [`LayerIdentity`].
+///
+/// In the current schema the attribute *is* an identity: a nonzero decimal
+/// integer. A version `1` document (only reachable through the migration entry,
+/// which supplies the stack) carries an index instead, so it is resolved to the
+/// identity of the layer at that position — never to a position that the
+/// binding would keep using.
+fn decode_layer_identity(
+    attributes: &BTreeMap<String, String>,
+    legacy_stack: Option<&LayerStack>,
+) -> Result<LayerIdentity, StateBindingError> {
+    let raw = attribute(attributes, "layer")?;
+    let Some(stack) = legacy_stack else {
+        return LayerIdentity::from_str(raw).map_err(|_| StateBindingError::MalformedDocument {
+            reason: format!(
+                "binding attribute 'layer' must be a nonzero decimal layer identity, got '{raw}'"
+            ),
+        });
+    };
+    let index = raw
+        .parse::<usize>()
+        .map_err(|_| StateBindingError::MalformedDocument {
+            reason: format!(
+                "binding attribute 'layer' must be a decimal layer index, got '{raw}'"
+            ),
+        })?;
+    stack
+        .layers()
+        .get(index)
+        .map(|layer| layer.identity())
+        .ok_or(StateBindingError::LegacyIndexOutsideStack {
+            index,
+            count: stack.layers().len(),
+        })
 }
 
 /// Reads a required attribute or reports the expected shape.
@@ -969,8 +1155,8 @@ pub enum StateBindingError {
     InvalidRange {
         /// State kind of the rejected binding.
         kind: MaterialStateKind,
-        /// Target layer index.
-        layer: usize,
+        /// Target layer identity.
+        layer: LayerIdentity,
         /// Target parameter.
         parameter: LayerParameter,
         /// Supplied low bound.
@@ -989,8 +1175,8 @@ pub enum StateBindingError {
     },
     /// Two bindings target the same `(layer, parameter)`.
     DuplicateBinding {
-        /// Target layer index.
-        layer: usize,
+        /// Target layer identity.
+        layer: LayerIdentity,
         /// Target parameter.
         parameter: LayerParameter,
     },
@@ -1001,17 +1187,32 @@ pub enum StateBindingError {
         /// Permitted maximum.
         max: usize,
     },
-    /// A binding indexes a layer the stack no longer has.
+    /// A binding names a [`LayerIdentity`] the stack does not hold.
+    ///
+    /// With identity addressing this means exactly one thing: the layer was
+    /// removed after the set was authored (identities are never reused), or the
+    /// set belongs to a different stack.
     MissingLayer {
-        /// Requested layer index.
-        layer: usize,
+        /// Retired or foreign identity.
+        layer: LayerIdentity,
         /// Current layer count.
+        count: usize,
+    },
+    /// A version `1` binding names an index the migration stack does not have.
+    ///
+    /// Only [`StateBindingSet::from_xml_with_legacy_indices`] can report this:
+    /// the index has to be resolved against a concrete stack before it becomes
+    /// an identity.
+    LegacyIndexOutsideStack {
+        /// Authored index.
+        index: usize,
+        /// Layer count of the stack it was resolved against.
         count: usize,
     },
     /// The layer stack rejected a resolved parameter value.
     RejectedValue {
-        /// Target layer index.
-        layer: usize,
+        /// Target layer identity.
+        layer: LayerIdentity,
         /// Target parameter.
         parameter: LayerParameter,
         /// Rejection reported by the layer stack.
@@ -1054,6 +1255,7 @@ impl StateBindingError {
             Self::DuplicateBinding { .. } => "duplicate_binding",
             Self::TooManyBindings { .. } => "too_many_bindings",
             Self::MissingLayer { .. } => "missing_layer",
+            Self::LegacyIndexOutsideStack { .. } => "legacy_index_outside_stack",
             Self::RejectedValue { .. } => "rejected_value",
             Self::MalformedDocument { .. } => "malformed_document",
             Self::MissingBindings => "missing_bindings",
@@ -1120,7 +1322,11 @@ impl fmt::Display for StateBindingError {
             }
             Self::MissingLayer { layer, count } => write!(
                 formatter,
-                "binding layer index {layer} does not exist in a stack with {count} layers"
+                "binding layer {layer} does not exist in a stack with {count} layers"
+            ),
+            Self::LegacyIndexOutsideStack { index, count } => write!(
+                formatter,
+                "legacy binding layer index {index} does not exist in a stack with {count} layers"
             ),
             Self::RejectedValue {
                 layer,

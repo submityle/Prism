@@ -20,7 +20,8 @@ use prism_render_material_authoring::{
     LayerParameterValue, LayerSpec, LayerStack, LayerStackError, LayerStackPreview,
     LayerStackPublishError, LayerStackPublishRejection, LayerStackValidationIssue,
     LayerStackValidationOptions, LayerStackValidationReport, LayerStackValidationStatus,
-    LayerStackWorkbench, StateBinding, StateBindingPrecedence, StateBindingSet, SurfaceIdentity,
+    LayerStackWorkbench, LayerStackWorkbenchLayer, StateBinding, StateBindingPrecedence,
+    StateBindingSet, SurfaceIdentity,
     MAX_IDENTITY_BYTES,
 };
 use prism_render_shading::layered::LayeredSurfaceProvider;
@@ -990,21 +991,24 @@ impl MaterialLayerStackPanel {
         )
     }
 
-    /// One row per binding, in canonical `(layer, parameter)` order.
+    /// One row per binding, in canonical `(identity, parameter)` order.
     ///
-    /// `layer_ids` is indexed by the binding's layer index; an index the stack
-    /// no longer has is spelled out rather than silently dropped, because a
-    /// stale binding is exactly what an author needs to see.
-    fn state_binding_lines(&self, layer_ids: &[&str]) -> Vec<String> {
+    /// The row names the layer by its stable identity and, when the stack still
+    /// holds it, by its current position. A binding whose layer was removed is
+    /// spelled out as `(removed)` rather than silently dropped or re-pointed at
+    /// whatever layer now sits in the old slot, because a dead binding is
+    /// exactly what an author needs to see.
+    fn state_binding_lines(&self, layers: &[LayerStackWorkbenchLayer]) -> Vec<String> {
         let mut ordered: Vec<&StateBinding> = self.state_bindings.iter().collect();
         ordered.sort_by_key(|binding| (binding.layer(), binding.parameter()));
         ordered
             .into_iter()
             .map(|binding| {
-                let layer = layer_ids.get(binding.layer()).map_or_else(
-                    || format!("<missing #{}>", binding.layer()),
-                    |id| (*id).to_owned(),
-                );
+                let identity = binding.layer();
+                let layer = match layers.iter().find(|layer| layer.identity == identity) {
+                    Some(current) => format!("{identity} (index {})", current.index),
+                    None => format!("{identity} (removed)"),
+                };
                 // A dynamic target is reachable by a runtime override slot, so
                 // the row must say the baked value may lose at draw time.
                 let shadow = if binding.is_shadowable() {
@@ -1058,10 +1062,13 @@ impl MaterialLayerStackPanel {
         };
         let mut driven_values = Vec::new();
         for binding in self.state_bindings.iter() {
-            let Some(layer) = driven.layers().get(binding.layer()) else {
+            // `sample_and_apply` already refused a removed identity, so this
+            // lookup only ever fails for a stack that changed underneath the
+            // set; skipping is safe because no value is written for it.
+            let Some(index) = binding.layer_index(&driven) else {
                 continue;
             };
-            let id = layer.id().to_owned();
+            let id = driven.layers()[index].id().to_owned();
             let value = driven
                 .parameter(&id, binding.parameter())
                 .map_err(|error| error.to_string())?;
@@ -1106,12 +1113,13 @@ impl MaterialLayerStackPanel {
             .workbench
             .layer_stack()
             .map_err(|error| error.to_string())?;
-        let Some(index) = stack.layer_index(&selected) else {
-            return Err(format!("the selected layer '{selected}' is gone"));
-        };
+        let identity = stack
+            .layer(&selected)
+            .map_err(|error| error.to_string())?
+            .identity();
         let binding = StateBinding::new_with_precedence(
             MaterialStateKind::Wetness,
-            index,
+            identity,
             LayerParameter::InterfaceRoughness,
             STATE_BINDING_ROUGHNESS_RANGE,
             StateBindingPrecedence::RuntimeOverrideWins,
@@ -1404,8 +1412,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
         ));
         bindings.push((STATE_TIME_KEY.to_owned(), UiTrigger::Commit));
         root = root.child(state_row);
-        let layer_ids: Vec<&str> = view.layers.iter().map(|layer| layer.id.as_str()).collect();
-        for line in self.state_binding_lines(&layer_ids) {
+        for line in self.state_binding_lines(&view.layers) {
             root = root.child(Element::text(line));
         }
         if view.preview.costs.is_empty() {

@@ -1737,7 +1737,7 @@ fn material_panel_state_row_reports_a_configured_binding() {
     // warn that a published override can still win at draw time.
     assert!(
         text.contains(
-            "state binding wetness -> layer coat interface_roughness [0.000, 1.000] \
+            "state binding wetness -> layer L2 (index 0) interface_roughness [0.000, 1.000] \
              (runtime override may win)"
         ),
         "{text}"
@@ -1857,7 +1857,17 @@ fn material_panel_state_binding_add_and_clear_round_trip() {
         .copied()
         .expect("binding");
     assert_eq!(binding.kind(), MaterialStateKind::Wetness);
-    assert_eq!(binding.layer(), 1, "base is the second layer");
+    assert_eq!(
+        binding.layer(),
+        panel
+            .layer_stack()
+            .expect("layer stack")
+            .layer("base")
+            .expect("base layer")
+            .identity(),
+        "the binding names base's identity, not its position"
+    );
+    assert_eq!(binding.layer().to_string(), "L1");
     assert_eq!(binding.parameter(), LayerParameter::InterfaceRoughness);
     assert_eq!(binding.range(), STATE_BINDING_ROUGHNESS_RANGE);
     assert_eq!(
@@ -1934,11 +1944,66 @@ fn material_panel_state_actions_reject_missing_graph_and_selection() {
 }
 
 #[test]
-fn material_panel_state_actions_reject_a_removed_layer() {
-    // The bound layer disappears: driving reports the stale index, the binding
-    // is not silently dropped, and the row names the missing layer.
-    // Bind the *last* layer, then delete the layer before it: the binding is
-    // positional, so its index now points past the end of the stack.
+fn material_panel_state_binding_survives_removing_another_layer() {
+    // Binding `base` and deleting `coat` used to leave the binding pointing past
+    // the end of the stack; identity addressing keeps it on `base`, which simply
+    // moves to index 0.
+    let mut panel = panel();
+    panel
+        .event("material:layer:base", &UiEvent::Activate)
+        .unwrap();
+    panel
+        .event("material:state:add", &UiEvent::Activate)
+        .unwrap();
+    let identity = panel
+        .state_bindings()
+        .iter()
+        .next()
+        .copied()
+        .expect("binding")
+        .layer();
+    assert_eq!(identity.to_string(), "L1");
+
+    panel
+        .event("material:layer:coat:remove", &UiEvent::Activate)
+        .unwrap();
+    assert_eq!(panel.status(), "removed layer coat");
+    panel
+        .event("material:state:time-up", &UiEvent::Activate)
+        .unwrap();
+    assert!(
+        panel.status().starts_with("state t="),
+        "driving must still succeed: {}",
+        panel.status()
+    );
+
+    let text = view_text(&panel.build().unwrap());
+    assert!(
+        text.contains(&format!(
+            "state binding wetness -> layer {identity} (index 0) interface_roughness"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("(removed)"), "{text}");
+    assert!(!text.contains("missing"), "{text}");
+
+    // The surviving layer kept its own value, so the binding still drives it.
+    let stack = panel.layer_stack().expect("layer stack");
+    assert_eq!(
+        matches!(
+            stack
+                .parameter("base", LayerParameter::InterfaceRoughness)
+                .expect("roughness"),
+            LayerParameterValue::Scalar(_)
+        ),
+        true
+    );
+}
+
+#[test]
+fn material_panel_reports_a_removed_bound_layer() {
+    // Deleting the layer the binding names invalidates it: driving reports the
+    // error, the binding is not silently dropped, and the row says `(removed)`.
     let mut stale = panel();
     stale
         .event("material:layer:base", &UiEvent::Activate)
@@ -1946,16 +2011,39 @@ fn material_panel_state_actions_reject_a_removed_layer() {
     stale
         .event("material:state:add", &UiEvent::Activate)
         .unwrap();
+    let identity = stale
+        .state_bindings()
+        .iter()
+        .next()
+        .copied()
+        .expect("binding")
+        .layer();
+    assert_eq!(identity.to_string(), "L1");
     assert_eq!(stale.state_bindings().len(), 1);
+
     stale
-        .event("material:layer:coat:remove", &UiEvent::Activate)
+        .event("material:layer:base:remove", &UiEvent::Activate)
         .unwrap();
     stale
         .event("material:state:time-up", &UiEvent::Activate)
         .unwrap();
     assert!(stale.status().starts_with("error:"), "{}", stale.status());
+    assert!(
+        stale.status().contains("L1"),
+        "the error names the identity: {}",
+        stale.status()
+    );
+
     let text = view_text(&stale.build().unwrap());
-    assert!(text.contains("layer <missing #1>"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "state binding wetness -> layer {identity} (removed) interface_roughness"
+        )),
+        "{text}"
+    );
+    // The surviving layer is not a fallback target.
+    assert!(!text.contains("layer L2"), "{text}");
+
     // Clearing still works, so a stale binding is recoverable from the panel.
     stale
         .event("material:state:clear", &UiEvent::Activate)

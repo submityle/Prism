@@ -144,6 +144,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::str::FromStr;
 
 use prism_render_material::instance::{
     InstanceColorSpace, InstanceInvalidation, InstanceUnit, InstanceValueRange,
@@ -584,9 +585,90 @@ impl SurfaceIdentity {
     }
 }
 
+/// Stable identity of one layer inside a [`LayerStack`].
+///
+/// Layers used to be located by their position, so reordering or deleting one
+/// silently re-pointed every position-based reference at a different layer.
+/// An identity is allocated once, is carried by the layer through
+/// [`LayerStack::swap_layers`] and [`LayerStack::move_layer`], and is never
+/// reused after [`LayerStack::remove_layer`]: a reference that still holds it
+/// resolves to "removed" instead of drifting onto a neighbour.
+///
+/// `0` is reserved for [`Self::UNASSIGNED`] and is rejected by
+/// [`Self::new`], by the `id` XML attribute and by the state-binding `layer`
+/// attribute, so "no identity" can never masquerade as a real layer.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct LayerIdentity(u64);
+
+impl LayerIdentity {
+    /// The identity of a [`LayerSpec`] no stack has inserted yet.
+    pub const UNASSIGNED: Self = Self(0);
+
+    /// Wraps a raw identity, rejecting the reserved `0`.
+    #[must_use]
+    pub const fn new(raw: u64) -> Option<Self> {
+        if raw == 0 { None } else { Some(Self(raw)) }
+    }
+
+    /// Raw identity, as spelled in the `id` and `layer` XML attributes.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Whether a stack has assigned this identity.
+    #[must_use]
+    pub const fn is_assigned(self) -> bool {
+        self.0 != 0
+    }
+
+    /// Wraps an identity the caller already validated.
+    ///
+    /// Every in-crate producer allocates from a counter that starts at `1` or
+    /// adopts a parsed `id`, so this never sees `0`.
+    pub(crate) const fn assigned(raw: u64) -> Self {
+        Self(raw)
+    }
+}
+
+impl fmt::Display for LayerIdentity {
+    /// Renders as `L<number>`, the spelling an author sees in the editor.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "L{}", self.0)
+    }
+}
+
+impl FromStr for LayerIdentity {
+    type Err = LayerStackError;
+
+    /// Parses a nonzero decimal identity.
+    ///
+    /// Non-decimal text, a negative value and the reserved `0` are all
+    /// [`LayerStackError::MalformedDocument`]: silently accepting them would
+    /// let a document name a layer that cannot exist.
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let value = raw
+            .parse::<u64>()
+            .map_err(|_| LayerStackError::MalformedDocument {
+                reason: format!("layer identity '{raw}' must be a decimal unsigned integer"),
+            })?;
+        Self::new(value).ok_or_else(|| LayerStackError::MalformedDocument {
+            reason: "layer identity 0 is reserved and cannot name a layer".to_owned(),
+        })
+    }
+}
+
 /// One validated layer of a [`LayerStack`].
+///
+/// A layer's [`LayerIdentity`] is assigned by the stack it is inserted into and
+/// is not part of the authored parameters: [`LayerSpec::new`] leaves it
+/// [`LayerIdentity::UNASSIGNED`] and [`LayerStack::insert_layer`] stamps the
+/// stack's next free identity. Two specs with identical parameters but different
+/// identities are therefore different layers, which is what makes a reorder
+/// byte-visible in [`LayerStack::to_xml`] while leaving every parameter intact.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerSpec {
+    identity: LayerIdentity,
     id: String,
     surface: SurfaceIdentity,
     interface_eta_a: f32,
@@ -620,6 +702,7 @@ impl LayerSpec {
         medium_thickness: f32,
     ) -> Result<Self, LayerStackError> {
         let spec = Self {
+            identity: LayerIdentity::UNASSIGNED,
             id: id.into(),
             surface,
             interface_eta_a,
@@ -643,6 +726,27 @@ impl LayerSpec {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Stack-assigned layer identity.
+    ///
+    /// [`LayerIdentity::UNASSIGNED`] on a spec no [`LayerStack`] has inserted
+    /// yet; every layer stored in a stack carries an assigned identity.
+    #[must_use]
+    pub const fn identity(&self) -> LayerIdentity {
+        self.identity
+    }
+
+    /// Re-stamps the layer identity.
+    ///
+    /// Identity is owned by the stack, so this is crate-internal: the insert
+    /// path uses it to allocate, and the parser uses it to adopt the `id`
+    /// attribute (or its synthetic fallback). A caller outside the crate always
+    /// goes through [`LayerStack::insert_layer`], which assigns a fresh
+    /// identity and therefore never reuses a removed one.
+    pub(crate) fn with_identity(mut self, identity: LayerIdentity) -> Self {
+        self.identity = identity;
+        self
     }
 
     /// Static terminal surface identity.
@@ -854,17 +958,38 @@ impl LayerSpec {
 /// Layers at index `0` are topmost. All fields stay valid because every
 /// constructor, edit operation and parser validates before mutating, so a
 /// failed edit leaves the stack unchanged.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LayerStack {
     name: String,
     graph: String,
     substrate: SurfaceIdentity,
     layers: Vec<LayerSpec>,
+    /// Next identity [`Self::insert_layer`] will hand out; monotonic, so a
+    /// removed identity is retired instead of reused.
+    next_identity: u64,
     /// Declared exterior medium; `None` means the legacy implicit vacuum.
     exterior: Option<ExteriorMedium>,
     /// Film evaluation mode for filmed interfaces, authored here and applied by
     /// code generation; it never changes the lowered optical program.
     film_spectrum: FilmSpectrum,
+}
+
+impl PartialEq for LayerStack {
+    /// Compares the authored value: name, graph, substrate, layers, exterior and
+    /// film mode.
+    ///
+    /// The identity allocator is deliberately excluded. It is bookkeeping, not
+    /// authored state, so a stack whose layers were removed still equals the
+    /// document it round-trips through even though its next free identity is
+    /// ahead of the highest stored one.
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.graph == other.graph
+            && self.substrate == other.substrate
+            && self.layers == other.layers
+            && self.exterior == other.exterior
+            && self.film_spectrum == other.film_spectrum
+    }
 }
 
 impl LayerStack {
@@ -883,6 +1008,7 @@ impl LayerStack {
             graph,
             substrate,
             layers: Vec::new(),
+            next_identity: 1,
             exterior: None,
             film_spectrum: FilmSpectrum::default(),
         };
@@ -1007,6 +1133,28 @@ impl LayerStack {
         self.layers.iter().position(|layer| layer.id == id)
     }
 
+    /// Finds the current top-to-bottom index of an identity.
+    ///
+    /// `None` means the identity belongs to a layer this stack no longer holds:
+    /// it was either removed or never belonged here. Callers must treat that as
+    /// "gone" rather than fall back to a position.
+    #[must_use]
+    pub fn layer_index_of_identity(&self, identity: LayerIdentity) -> Option<usize> {
+        self.layers
+            .iter()
+            .position(|layer| layer.identity == identity)
+    }
+
+    /// Borrows one layer by identity.
+    pub fn layer_by_identity(
+        &self,
+        identity: LayerIdentity,
+    ) -> Result<&LayerSpec, LayerStackError> {
+        self.layer_index_of_identity(identity)
+            .map(|index| &self.layers[index])
+            .ok_or(LayerStackError::UnknownLayerIdentity { identity })
+    }
+
     /// Borrows one layer by stable identity.
     pub fn layer(&self, id: &str) -> Result<&LayerSpec, LayerStackError> {
         self.layer_index(id)
@@ -1015,6 +1163,12 @@ impl LayerStack {
     }
 
     /// Inserts `layer` at `index`; `index == len` appends at the bottom.
+    ///
+    /// The inserted layer receives the stack's next free [`LayerIdentity`],
+    /// whatever identity the argument carried: a removed layer's identity is
+    /// retired and never handed out again, so an old reference can only resolve
+    /// to "removed". Allocation happens after every validation passes, so a
+    /// rejected insert does not burn an identity.
     pub fn insert_layer(&mut self, index: usize, layer: LayerSpec) -> Result<(), LayerStackError> {
         if index > self.layers.len() {
             return Err(LayerStackError::InvalidIndex {
@@ -1035,7 +1189,20 @@ impl LayerStack {
         if self.layer_index(&layer.id).is_some() {
             return Err(LayerStackError::DuplicateLayer(layer.id));
         }
-        self.layers.insert(index, layer);
+        // `next_identity` starts at `1` and only grows, so it names an identity
+        // no live or removed layer ever had. A stack that has reached
+        // `u64::MAX` cannot allocate without reusing one, so it refuses rather
+        // than mint a duplicate.
+        if self.next_identity == u64::MAX {
+            return Err(LayerStackError::LimitExceeded {
+                limit: "layer_identities",
+                observed: u64::MAX,
+                maximum: u64::MAX - 1,
+            });
+        }
+        let identity = LayerIdentity::assigned(self.next_identity);
+        self.next_identity += 1;
+        self.layers.insert(index, layer.with_identity(identity));
         Ok(())
     }
 
@@ -1108,6 +1275,24 @@ impl LayerStack {
         self.layers[index].set_parameter(parameter, value)
     }
 
+    /// Sets one parameter of the layer carrying `identity`.
+    ///
+    /// The identity is resolved at call time, so an edit aimed at a layer that
+    /// has since been removed fails with
+    /// [`LayerStackError::UnknownLayerIdentity`] instead of landing on whichever
+    /// layer now occupies the old position.
+    pub fn set_parameter_by_identity(
+        &mut self,
+        identity: LayerIdentity,
+        parameter: LayerParameter,
+        value: LayerParameterValue,
+    ) -> Result<(), LayerStackError> {
+        let index = self
+            .layer_index_of_identity(identity)
+            .ok_or(LayerStackError::UnknownLayerIdentity { identity })?;
+        self.layers[index].set_parameter(parameter, value)
+    }
+
     /// Validates identities, uniqueness and every parameter value.
     pub fn validate(&self) -> Result<(), LayerStackError> {
         validate_identity("stack name", &self.name)?;
@@ -1121,10 +1306,25 @@ impl LayerStack {
             LayerParameterValue::ContentHash(self.substrate.content_hash()),
         )?;
         let mut seen = BTreeSet::new();
+        let mut seen_identities = BTreeSet::new();
         for layer in &self.layers {
             layer.validate()?;
             if !seen.insert(layer.id.as_str()) {
                 return Err(LayerStackError::DuplicateLayer(layer.id.clone()));
+            }
+            // Identity is what references resolve through, so two layers
+            // sharing one would make a binding ambiguous. An unassigned
+            // identity is equally invalid: it means the layer never passed
+            // through the insert path.
+            if !layer.identity.is_assigned() {
+                return Err(LayerStackError::MalformedDocument {
+                    reason: format!("layer '{}' has no assigned identity", layer.id),
+                });
+            }
+            if !seen_identities.insert(layer.identity) {
+                return Err(LayerStackError::MalformedDocument {
+                    reason: format!("duplicate layer identity '{}'", layer.identity),
+                });
             }
         }
         Ok(())
@@ -1180,14 +1380,23 @@ impl LayerStack {
             )?);
         }
         let mut children = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
+        for (index, layer) in self.layers.iter().enumerate() {
             let (eta_a, eta_b) = layer.interface();
             let (absorption, thickness) = layer.medium();
+            // The identity is written only when it differs from the synthetic
+            // `index + 1` a document without `id` attributes would be read back
+            // with. A stack that was parsed and never reordered therefore
+            // rewrites the exact bytes it came from, while any reorder, removal
+            // or re-insertion makes the difference explicit and permanent.
+            let mut attributes = BTreeMap::new();
+            if layer.identity.get() != u64::try_from(index + 1).unwrap_or(u64::MAX) {
+                attributes.insert("id".to_owned(), layer.identity.get().to_string());
+            }
             children.push(DocumentElement {
                 category: LAYER_CATEGORY.to_owned(),
                 name: Some(layer.id.clone()),
                 value: None,
-                attributes: BTreeMap::new(),
+                attributes,
                 inputs: vec![
                     typed_input(
                         "surface_schema",
@@ -1394,7 +1603,7 @@ impl LayerStack {
                 },
             )?;
         let mut layers = Vec::with_capacity(element.children.len());
-        for child in &element.children {
+        for (index, child) in element.children.iter().enumerate() {
             if child.category != LAYER_CATEGORY {
                 return Err(LayerStackError::MalformedDocument {
                     reason: format!(
@@ -1413,10 +1622,19 @@ impl LayerStack {
                         .to_owned(),
                 });
             }
-            if let Some(key) = child.attributes.keys().next() {
-                return Err(LayerStackError::MalformedDocument {
-                    reason: format!("unknown layer attribute '{key}'"),
-                });
+            // `id` is the only attribute a layer element carries, and it is
+            // optional so that a document written before identities existed
+            // keeps its exact bytes. Anything else is a typo, not an extension.
+            let mut identity = None;
+            for (key, value) in &child.attributes {
+                match key.as_str() {
+                    "id" => identity = Some(value.parse::<LayerIdentity>()?),
+                    other => {
+                        return Err(LayerStackError::MalformedDocument {
+                            reason: format!("unknown layer attribute '{other}'"),
+                        });
+                    }
+                }
             }
             let id = child
                 .name
@@ -1561,6 +1779,24 @@ impl LayerStack {
                 LayerParameter::GlintScale,
                 LayerParameterValue::Scalar(glint_scale),
             )?;
+            // A document without `id` attributes is numbered by parse order,
+            // so the first child is `L1`. An explicit `id` overrides that
+            // synthetic value, which is what lets a reordered or edited
+            // document keep naming the same layer.
+            let identity = identity.unwrap_or_else(|| {
+                LayerIdentity::assigned(u64::try_from(index + 1).unwrap_or(u64::MAX))
+            });
+            let layer = layer.with_identity(identity);
+            // Identities and names are both unique; either collision makes a
+            // layer ambiguous for every reference that resolves through it.
+            if layers
+                .iter()
+                .any(|existing: &LayerSpec| existing.identity == layer.identity)
+            {
+                return Err(LayerStackError::MalformedDocument {
+                    reason: format!("duplicate layer identity '{}'", layer.identity),
+                });
+            }
             if layers
                 .iter()
                 .any(|existing: &LayerSpec| existing.id == layer.id)
@@ -1569,11 +1805,22 @@ impl LayerStack {
             }
             layers.push(layer);
         }
+        // The allocator resumes above the highest identity the document
+        // mentions, so an edit after a parse never mints an identity the
+        // document already uses. It is not persisted: a document only needs to
+        // record identities it actually deviates from, and re-reading it
+        // reconstructs the same allocator floor.
+        let next_identity = layers
+            .iter()
+            .map(|layer| layer.identity.get())
+            .max()
+            .map_or(1, |highest| highest.saturating_add(1));
         let stack = Self {
             name,
             graph,
             substrate,
             layers,
+            next_identity,
             exterior,
             film_spectrum,
         };
@@ -2142,6 +2389,15 @@ pub enum LayerStackError {
     DuplicateLayer(String),
     /// No layer has this identity.
     UnknownLayer(String),
+    /// No layer in the stack carries this [`LayerIdentity`].
+    ///
+    /// Reported instead of falling back to a position when the layer a
+    /// reference named has been removed: the identity is retired, so the
+    /// reference is dead rather than silently re-pointed.
+    UnknownLayerIdentity {
+        /// Retired or foreign identity.
+        identity: LayerIdentity,
+    },
     /// A layer index is outside the current layer order.
     InvalidIndex {
         /// Requested index.
@@ -2206,6 +2462,9 @@ impl fmt::Display for LayerStackError {
             ),
             Self::DuplicateLayer(id) => write!(formatter, "duplicate layer '{id}'"),
             Self::UnknownLayer(id) => write!(formatter, "unknown layer '{id}'"),
+            Self::UnknownLayerIdentity { identity } => {
+                write!(formatter, "unknown layer identity {identity}")
+            }
             Self::InvalidIndex { index, len } => {
                 write!(
                     formatter,

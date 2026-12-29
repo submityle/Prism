@@ -60,9 +60,25 @@ fn wetness(value: f32) -> MaterialStateValues {
     .expect("valid wetness block")
 }
 
+/// Identity of the fixture's bottom layer (`base`), which occupies index `1`.
+fn base() -> LayerIdentity {
+    LayerIdentity::new(1).expect("identity 1")
+}
+
+/// Identity of the fixture's top layer (`coat`), which occupies index `0`.
+fn coat() -> LayerIdentity {
+    LayerIdentity::new(2).expect("identity 2")
+}
+
+/// An identity no fixture stack ever allocates, standing in for a removed
+/// layer: bindings must fail loudly rather than slide onto a neighbour.
+fn retired() -> LayerIdentity {
+    LayerIdentity::new(7).expect("identity 7")
+}
+
 fn binding(
     kind: MaterialStateKind,
-    layer: usize,
+    layer: LayerIdentity,
     parameter: LayerParameter,
     min: f32,
     max: f32,
@@ -111,7 +127,7 @@ fn differing_parameters(
 fn wetness_maps_onto_anisotropy_range() {
     let mut set = set_of(&[binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::InterfaceAnisotropy,
         0.0,
         1.0,
@@ -131,7 +147,7 @@ fn wetness_maps_onto_anisotropy_range() {
         "wetness above its kind range saturates"
     );
 
-    set.remove(0, LayerParameter::InterfaceAnisotropy)
+    set.remove(coat(), LayerParameter::InterfaceAnisotropy)
         .expect("binding present");
     assert!(set.is_empty());
 }
@@ -141,21 +157,21 @@ fn wetness_maps_onto_film_thickness_range() {
     let set = set_of(&[
         binding(
             MaterialStateKind::Wetness,
-            1,
+            base(),
             LayerParameter::FilmIor,
             1.0,
             2.0,
         ),
         binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.0,
             200.0,
         ),
         binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::InterfaceRotation,
             -1.0,
             1.0,
@@ -171,14 +187,14 @@ fn wetness_maps_onto_film_thickness_range() {
             .map(|(target, _)| *target)
             .collect::<Vec<_>>(),
         vec![
-            (0, LayerParameter::InterfaceRotation),
-            (0, LayerParameter::FilmThickness),
-            (1, LayerParameter::FilmIor),
+            (base(), LayerParameter::FilmIor),
+            (coat(), LayerParameter::InterfaceRotation),
+            (coat(), LayerParameter::FilmThickness),
         ]
     );
     assert_eq!(
         resolved.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
-        vec![0.0, 100.0, 1.5]
+        vec![1.5, 0.0, 100.0]
     );
 
     let driven = set.apply(&stack, &wetness(0.25)).expect("apply");
@@ -191,7 +207,7 @@ fn wetness_maps_onto_film_thickness_range() {
 fn bound_state_saturates_at_kind_endpoints() {
     let anisotropy = binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::InterfaceAnisotropy,
         0.0,
         1.0,
@@ -219,7 +235,7 @@ fn temperature_uses_declared_kind_range() {
 
     let binding = binding(
         MaterialStateKind::Temperature,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         1500.0,
@@ -250,7 +266,7 @@ fn temperature_uses_declared_kind_range() {
 fn equal_bounds_produce_a_constant() {
     let binding = binding(
         MaterialStateKind::Snow,
-        0,
+        coat(),
         LayerParameter::FilmIor,
         1.5,
         1.5,
@@ -282,7 +298,7 @@ fn every_kind_round_trips_through_xml_by_name() {
 
         let set = set_of(&[binding(
             kind,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.0,
             1_000.0,
@@ -308,24 +324,25 @@ fn every_kind_round_trips_through_xml_by_name() {
 fn xml_shape_matches_the_documented_form() {
     let set = set_of(&[binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         200.0,
     )]);
     let xml = set.to_xml().expect("serializable");
     assert!(
-        xml.contains("<prism_state_bindings version=\"1\">"),
+        xml.contains("<prism_state_bindings version=\"2\">"),
         "unexpected set element in {xml}"
     );
     assert!(
         xml.contains(
-            "<prism_state_binding kind=\"wetness\" layer=\"0\" max=\"200\" min=\"0\" \
+            "<prism_state_binding kind=\"wetness\" layer=\"2\" max=\"200\" min=\"0\" \
              parameter=\"film_thickness\" />"
         ),
         "unexpected binding element in {xml}"
     );
-    assert_eq!(STATE_BINDINGS_VERSION, 1);
+    assert_eq!(STATE_BINDINGS_VERSION, 2);
+    assert_eq!(STATE_BINDINGS_LEGACY_INDEX_VERSION, 1);
     assert_eq!(STATE_BINDINGS_CATEGORY, "prism_state_bindings");
     assert_eq!(STATE_BINDING_CATEGORY, "prism_state_binding");
     assert_eq!(MAX_STATE_BINDINGS_XML_BYTES, 1_048_576);
@@ -336,14 +353,14 @@ fn bindings_embed_in_a_material_document() {
     let set = set_of(&[
         binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.0,
             200.0,
         ),
         binding(
             MaterialStateKind::Wear,
-            1,
+            base(),
             LayerParameter::FilmIor,
             1.0,
             2.0,
@@ -382,7 +399,7 @@ fn bindings_embed_in_a_material_document() {
 
 #[test]
 fn xml_rejects_unknown_names_and_malformed_shape() {
-    let unknown_parameter = document("1", &binding_xml("wetness", "0", "roughness", "0", "1"));
+    let unknown_parameter = document("2", &binding_xml("wetness", "2", "roughness", "0", "1"));
     let error = StateBindingSet::from_xml(&unknown_parameter).expect_err("unknown parameter");
     assert_eq!(
         error,
@@ -390,7 +407,7 @@ fn xml_rejects_unknown_names_and_malformed_shape() {
     );
     assert_eq!(error.code(), "unknown_parameter");
 
-    let unknown_kind = document("1", &binding_xml("soot", "0", "film_thickness", "0", "200"));
+    let unknown_kind = document("2", &binding_xml("soot", "2", "film_thickness", "0", "200"));
     let error = StateBindingSet::from_xml(&unknown_kind).expect_err("unknown kind");
     assert_eq!(error, StateBindingError::UnknownKind("soot".to_owned()));
     assert_eq!(error.code(), "unknown_kind");
@@ -405,36 +422,50 @@ fn xml_rejects_unknown_names_and_malformed_shape() {
         "malformed_document"
     );
     assert_eq!(
-        StateBindingSet::from_xml(&document("2", ""))
+        StateBindingSet::from_xml(&document("3", ""))
             .expect_err("version bounded")
             .code(),
         "malformed_document"
     );
 
+    // Version 1 is the index-addressed schema: it is refused here with a
+    // pointer to the migration entry rather than silently bound by position.
+    let legacy = document(
+        "1",
+        "    <prism_state_binding kind=\"wetness\" layer=\"0\" \
+         parameter=\"film_thickness\" min=\"0\" max=\"200\" />\n",
+    );
+    let error = StateBindingSet::from_xml(&legacy).expect_err("legacy addressing");
+    assert_eq!(error.code(), "malformed_document");
+    assert!(
+        error.to_string().contains("from_xml_with_legacy_indices"),
+        "the diagnostic points at the migration entry, got {error}"
+    );
+
     // Unknown attributes, missing attributes and non-numeric values.
-    let unknown_attribute = document("1", &binding_xml("wetness", "0", "film_thickness", "0", "200"))
-        .replace("version=\"1\"", "version=\"1\" count=\"1\"");
+    let unknown_attribute = document("2", &binding_xml("wetness", "2", "film_thickness", "0", "200"))
+        .replace("version=\"2\"", "version=\"2\" count=\"1\"");
     assert_eq!(
         StateBindingSet::from_xml(&unknown_attribute)
             .expect_err("unknown attribute")
             .code(),
         "malformed_document"
     );
-    let missing_layer = document("1", "<prism_state_binding kind=\"wetness\" parameter=\"film_ior\" min=\"1\" max=\"2\" />");
+    let missing_layer = document("2", "<prism_state_binding kind=\"wetness\" parameter=\"film_ior\" min=\"1\" max=\"2\" />");
     assert_eq!(
         StateBindingSet::from_xml(&missing_layer)
             .expect_err("layer required")
             .code(),
         "malformed_document"
     );
-    let bad_layer = document("1", &binding_xml("wetness", "top", "film_thickness", "0", "200"));
+    let bad_layer = document("2", &binding_xml("wetness", "top", "film_thickness", "0", "200"));
     assert_eq!(
         StateBindingSet::from_xml(&bad_layer)
             .expect_err("layer numeric")
             .code(),
         "malformed_document"
     );
-    let bad_bound = document("1", &binding_xml("wetness", "0", "film_thickness", "low", "200"));
+    let bad_bound = document("2", &binding_xml("wetness", "2", "film_thickness", "low", "200"));
     assert_eq!(
         StateBindingSet::from_xml(&bad_bound)
             .expect_err("bound numeric")
@@ -443,7 +474,7 @@ fn xml_rejects_unknown_names_and_malformed_shape() {
     );
 
     // Wrong child category.
-    let wrong_child = document("1", "<prism_layer version=\"1\" />");
+    let wrong_child = document("2", "<prism_layer version=\"1\" />");
     assert_eq!(
         StateBindingSet::from_xml(&wrong_child)
             .expect_err("child category")
@@ -452,7 +483,7 @@ fn xml_rejects_unknown_names_and_malformed_shape() {
     );
 
     // The set element must not carry a name.
-    let named_set = document("1", "").replace("<prism_state_bindings ", "<prism_state_bindings name=\"x\" ");
+    let named_set = document("2", "").replace("<prism_state_bindings ", "<prism_state_bindings name=\"x\" ");
     assert_eq!(
         StateBindingSet::from_xml(&named_set)
             .expect_err("set name rejected")
@@ -464,7 +495,7 @@ fn xml_rejects_unknown_names_and_malformed_shape() {
 #[test]
 fn xml_round_trips_ranges_and_rejects_invalid_targets() {
     // Reversed range.
-    let reversed = document("1", &binding_xml("wetness", "0", "film_thickness", "200", "0"));
+    let reversed = document("2", &binding_xml("wetness", "2", "film_thickness", "200", "0"));
     assert_eq!(
         StateBindingSet::from_xml(&reversed)
             .expect_err("reversed range")
@@ -473,7 +504,7 @@ fn xml_round_trips_ranges_and_rejects_invalid_targets() {
     );
 
     // Range outside the descriptor range.
-    let outside = document("1", &binding_xml("wetness", "0", "film_ior", "0.5", "2"));
+    let outside = document("2", &binding_xml("wetness", "2", "film_ior", "0.5", "2"));
     assert_eq!(
         StateBindingSet::from_xml(&outside)
             .expect_err("outside descriptor")
@@ -482,7 +513,7 @@ fn xml_round_trips_ranges_and_rejects_invalid_targets() {
     );
 
     // A dynamic parameter cannot be baked.
-    let dynamic = document("1", &binding_xml("wetness", "0", "interface_roughness", "0", "1"));
+    let dynamic = document("2", &binding_xml("wetness", "2", "interface_roughness", "0", "1"));
     assert_eq!(
         StateBindingSet::from_xml(&dynamic)
             .expect_err("dynamic parameter")
@@ -491,7 +522,7 @@ fn xml_round_trips_ranges_and_rejects_invalid_targets() {
     );
 
     // A non-scalar parameter cannot be baked.
-    let non_scalar = document("1", &binding_xml("wetness", "0", "medium_absorption", "0", "1"));
+    let non_scalar = document("2", &binding_xml("wetness", "2", "medium_absorption", "0", "1"));
     assert_eq!(
         StateBindingSet::from_xml(&non_scalar)
             .expect_err("non-scalar parameter")
@@ -501,11 +532,11 @@ fn xml_round_trips_ranges_and_rejects_invalid_targets() {
 
     // Duplicate targets are rejected while decoding children.
     let duplicate = document(
-        "1",
+        "2",
         &format!(
             "{}{}",
-            binding_xml("wetness", "0", "film_thickness", "0", "200"),
-            binding_xml("snow", "0", "film_thickness", "0", "300")
+            binding_xml("wetness", "2", "film_thickness", "0", "200"),
+            binding_xml("snow", "2", "film_thickness", "0", "300")
         ),
     );
     assert_eq!(
@@ -528,20 +559,20 @@ fn xml_rejects_missing_multiple_and_duplicate_elements() {
         "missing_bindings"
     );
 
-    let multiple = document("1", "").replace(
+    let multiple = document("2", "").replace(
         "</materialx>",
-        "<prism_state_bindings version=\"1\"></prism_state_bindings></materialx>",
+        "<prism_state_bindings version=\"2\"></prism_state_bindings></materialx>",
     );
     let error = StateBindingSet::from_xml(&multiple).expect_err("multiple sets");
     assert_eq!(error, StateBindingError::MultipleBindings { count: 2 });
     assert_eq!(error.code(), "multiple_bindings");
 
     let duplicate_element = document(
-        "1",
+        "2",
         &format!(
             "{}{}",
-            binding_xml("wetness", "0", "film_thickness", "0", "200"),
-            binding_xml("wetness", "0", "film_thickness", "0", "200")
+            binding_xml("wetness", "2", "film_thickness", "0", "200"),
+            binding_xml("wetness", "2", "film_thickness", "0", "200")
         ),
     );
     assert_eq!(
@@ -556,7 +587,7 @@ fn xml_rejects_missing_multiple_and_duplicate_elements() {
 fn xml_byte_limit_and_binding_limit_are_enforced() {
     let set = set_of(&[binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         200.0,
@@ -583,9 +614,9 @@ fn xml_byte_limit_and_binding_limit_are_enforced() {
 
     // Too many children is rejected before any child is decoded.
     let children: String = (0..=MAX_STATE_BINDINGS)
-        .map(|index| binding_xml("wetness", &index.to_string(), "film_thickness", "0", "200"))
+        .map(|index| binding_xml("wetness", &(index + 1).to_string(), "film_thickness", "0", "200"))
         .collect();
-    let error = StateBindingSet::from_xml(&document("1", &children)).expect_err("too many children");
+    let error = StateBindingSet::from_xml(&document("2", &children)).expect_err("too many children");
     assert_eq!(
         error,
         StateBindingError::TooManyBindings {
@@ -599,7 +630,8 @@ fn xml_byte_limit_and_binding_limit_are_enforced() {
     for index in 0..MAX_STATE_BINDINGS {
         set.push(binding(
             MaterialStateKind::Wetness,
-            index,
+            LayerIdentity::new(u64::try_from(index).expect("small index") + 1)
+                .expect("nonzero identity"),
             LayerParameter::FilmThickness,
             0.0,
             200.0,
@@ -610,7 +642,8 @@ fn xml_byte_limit_and_binding_limit_are_enforced() {
     let error = set
         .push(binding(
             MaterialStateKind::Wetness,
-            MAX_STATE_BINDINGS,
+            LayerIdentity::new(u64::try_from(MAX_STATE_BINDINGS).expect("small limit") + 1)
+                .expect("nonzero identity"),
             LayerParameter::FilmThickness,
             0.0,
             200.0,
@@ -637,14 +670,14 @@ fn xml_byte_limit_and_binding_limit_are_enforced() {
 fn content_hash_is_order_independent() {
     let coarse = binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         200.0,
     );
     let fine = binding(
         MaterialStateKind::Snow,
-        1,
+        base(),
         LayerParameter::FilmIor,
         1.1,
         1.9,
@@ -656,7 +689,9 @@ fn content_hash_is_order_independent() {
     assert_eq!(forward, backward, "set equality ignores insertion order");
 
     let mut removed = forward.clone();
-    removed.remove(0, LayerParameter::FilmThickness).expect("present");
+    removed
+        .remove(coat(), LayerParameter::FilmThickness)
+        .expect("present");
     assert_ne!(removed.content_hash(), forward.content_hash());
     assert_ne!(removed, forward);
 
@@ -680,7 +715,7 @@ fn content_hash_is_order_independent() {
 fn content_hash_is_sensitive_to_every_field() {
     let baseline = set_of(&[binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         1.0,
@@ -691,7 +726,7 @@ fn content_hash_is_sensitive_to_every_field() {
         // Different kind.
         set_of(&[binding(
             MaterialStateKind::Snow,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.0,
             1.0,
@@ -699,7 +734,7 @@ fn content_hash_is_sensitive_to_every_field() {
         // Different layer.
         set_of(&[binding(
             MaterialStateKind::Wetness,
-            1,
+            base(),
             LayerParameter::FilmThickness,
             0.0,
             1.0,
@@ -707,7 +742,7 @@ fn content_hash_is_sensitive_to_every_field() {
         // Different parameter.
         set_of(&[binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::InterfaceAnisotropy,
             0.0,
             1.0,
@@ -715,7 +750,7 @@ fn content_hash_is_sensitive_to_every_field() {
         // Different high bound.
         set_of(&[binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.0,
             1.5,
@@ -723,7 +758,7 @@ fn content_hash_is_sensitive_to_every_field() {
         // Different low bound.
         set_of(&[binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.5,
             1.0,
@@ -732,14 +767,14 @@ fn content_hash_is_sensitive_to_every_field() {
         set_of(&[
             binding(
                 MaterialStateKind::Wetness,
-                0,
+                coat(),
                 LayerParameter::FilmThickness,
                 0.0,
                 1.0,
             ),
             binding(
                 MaterialStateKind::Wetness,
-                0,
+                coat(),
                 LayerParameter::InterfaceAnisotropy,
                 0.0,
                 1.0,
@@ -753,7 +788,7 @@ fn content_hash_is_sensitive_to_every_field() {
     // Bit-pattern sensitivity: the smallest representable difference matters.
     let nudged = set_of(&[binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         1.0 + f32::EPSILON,
@@ -773,7 +808,7 @@ fn duplicate_target_is_rejected() {
     let mut set = StateBindingSet::new();
     let first = binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         200.0,
@@ -783,7 +818,7 @@ fn duplicate_target_is_rejected() {
     let error = set
         .push(binding(
             MaterialStateKind::Snow,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.0,
             300.0,
@@ -792,7 +827,7 @@ fn duplicate_target_is_rejected() {
     assert_eq!(
         error,
         StateBindingError::DuplicateBinding {
-            layer: 0,
+            layer: coat(),
             parameter: LayerParameter::FilmThickness,
         }
     );
@@ -803,7 +838,7 @@ fn duplicate_target_is_rejected() {
     // different layer are both distinct targets.
     set.push(binding(
         MaterialStateKind::Snow,
-        0,
+        coat(),
         LayerParameter::FilmIor,
         1.0,
         2.0,
@@ -811,7 +846,7 @@ fn duplicate_target_is_rejected() {
     .expect("different parameter");
     set.push(binding(
         MaterialStateKind::Snow,
-        1,
+        base(),
         LayerParameter::FilmThickness,
         0.0,
         300.0,
@@ -834,7 +869,7 @@ fn dynamic_parameters_are_rejected() {
         assert!(parameter.is_dynamic(), "{parameter:?} should be dynamic");
         let error = StateBinding::new(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             parameter,
             (0.0, 1.0),
         )
@@ -882,7 +917,7 @@ fn non_scalar_parameters_are_rejected() {
     ] {
         assert_ne!(parameter.descriptor().materialx_type, "float");
         let error =
-            StateBinding::new(MaterialStateKind::Wetness, 0, parameter, (0.0, 1.0))
+            StateBinding::new(MaterialStateKind::Wetness, coat(), parameter, (0.0, 1.0))
                 .expect_err("non-scalar parameter");
         assert_eq!(
             error,
@@ -904,7 +939,7 @@ fn non_finite_and_reversed_ranges_are_rejected() {
     ] {
         let error = StateBinding::new(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::InterfaceAnisotropy,
             range,
         )
@@ -916,7 +951,7 @@ fn non_finite_and_reversed_ranges_are_rejected() {
     // Equal bounds are legal.
     StateBinding::new(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::InterfaceAnisotropy,
         (0.5, 0.5),
     )
@@ -928,7 +963,7 @@ fn ranges_outside_the_descriptor_are_rejected() {
     // `film_ior` is declared over 1.0..=4.0.
     let error = StateBinding::new(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmIor,
         (0.5, 2.0),
     )
@@ -942,7 +977,7 @@ fn ranges_outside_the_descriptor_are_rejected() {
     // `film_thickness` is declared over 0..=2000.
     let error = StateBinding::new(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         (0.0, 2_001.0),
     )
@@ -952,7 +987,7 @@ fn ranges_outside_the_descriptor_are_rejected() {
     // The full descriptor range is legal.
     StateBinding::new(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         (0.0, 2_000.0),
     )
@@ -970,14 +1005,14 @@ fn apply_is_pure_and_touches_only_bound_parameters() {
     let set = set_of(&[
         binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             50.0,
             150.0,
         ),
         binding(
             MaterialStateKind::Wetness,
-            1,
+            base(),
             LayerParameter::InterfaceRotation,
             0.5,
             1.5,
@@ -1019,49 +1054,83 @@ fn apply_is_pure_and_touches_only_bound_parameters() {
 }
 
 #[test]
-fn stale_layer_index_is_rejected() {
+fn removed_layer_identity_is_rejected_instead_of_rebound() {
     let stack = two_layer_stack();
-    let set = set_of(&[
-        binding(
-            MaterialStateKind::Wetness,
-            2,
-            LayerParameter::FilmIor,
-            1.0,
-            2.0,
-        ),
-    ]);
-    let error = set.apply(&stack, &wetness(0.5)).expect_err("stale index");
+    let coat_identity = stack.layer("coat").expect("coat layer").identity();
+    let set = set_of(&[binding(
+        MaterialStateKind::Wetness,
+        coat_identity,
+        LayerParameter::FilmIor,
+        1.0,
+        2.0,
+    )]);
+    let driven = set
+        .apply(&stack, &wetness(0.5))
+        .expect("the bound layer still exists");
+    assert_eq!(scalar(&driven, 0, LayerParameter::FilmIor), 1.5);
+
+    // Removing the bound layer must fail: `base` slides into index 0, but the
+    // binding names an identity, so it cannot drift onto the neighbour.
+    let mut trimmed = stack.clone();
+    trimmed.remove_layer("coat").expect("remove coat");
+    assert_eq!(trimmed.layers().len(), 1);
+    assert_eq!(trimmed.layers()[0].id(), "base");
+    let error = set
+        .apply(&trimmed, &wetness(0.5))
+        .expect_err("removed identity");
     assert_eq!(
         error,
-        StateBindingError::MissingLayer { layer: 2, count: 2 }
+        StateBindingError::MissingLayer {
+            layer: coat_identity,
+            count: 1,
+        }
     );
     assert_eq!(error.code(), "missing_layer");
+    assert!(
+        error.to_string().contains("L2"),
+        "the error names the identity, got {error}"
+    );
 
-    // A stack with an extra layer resolves the same set.
-    let mut taller = stack.clone();
-    taller
-        .add_bottom_layer(layer("deep", 4, 13, 1.5, 1.0, [0.25; 3], 0.5))
-        .expect("add deep layer");
-    let driven = set.apply(&taller, &wetness(0.5)).expect("index now valid");
-    assert_eq!(scalar(&driven, 2, LayerParameter::FilmIor), 1.5);
+    // A layer inserted afterwards receives a fresh identity; the binding stays
+    // dead rather than inheriting the slot or the identity.
+    let mut refilled = trimmed.clone();
+    refilled
+        .add_top_layer(layer("glaze", 4, 14, 1.0, 1.5, [0.2; 3], 0.1))
+        .expect("add glaze");
+    let glaze_identity = refilled.layer("glaze").expect("glaze layer").identity();
+    assert_ne!(glaze_identity, coat_identity, "identities are never reused");
+    assert_eq!(
+        set.apply(&refilled, &wetness(0.5))
+            .expect_err("still the same dead identity"),
+        StateBindingError::MissingLayer {
+            layer: coat_identity,
+            count: 2,
+        }
+    );
 
-    // A rejected apply never mutates the input, and the failure is reported.
-    let before = taller.to_xml().expect("serializable");
+    // An identity no stack ever held fails the same way, and a rejected apply
+    // leaves its input untouched.
+    let before = refilled.to_xml().expect("serializable");
     let mut stale = StateBindingSet::new();
     stale
         .push(binding(
             MaterialStateKind::Snow,
-            9,
+            LayerIdentity::new(9).expect("identity 9"),
             LayerParameter::FilmIor,
             1.0,
             2.0,
         ))
         .expect("unique target");
     assert_eq!(
-        stale.apply(&taller, &wetness(0.5)).expect_err("stale index"),
-        StateBindingError::MissingLayer { layer: 9, count: 3 }
+        stale
+            .apply(&refilled, &wetness(0.5))
+            .expect_err("unknown identity"),
+        StateBindingError::MissingLayer {
+            layer: LayerIdentity::new(9).expect("identity 9"),
+            count: 2,
+        }
     );
-    assert_eq!(taller.to_xml().expect("serializable"), before);
+    assert_eq!(refilled.to_xml().expect("serializable"), before);
 }
 
 #[test]
@@ -1092,7 +1161,7 @@ fn sample_and_apply_follows_graph_sampling() {
     let stack = two_layer_stack();
     let set = set_of(&[binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         200.0,
@@ -1134,14 +1203,14 @@ fn insertion_remove_and_accessors() {
 
     let first = binding(
         MaterialStateKind::Wetness,
-        1,
+        base(),
         LayerParameter::FilmThickness,
         0.0,
         100.0,
     );
     let second = binding(
         MaterialStateKind::Temperature,
-        0,
+        coat(),
         LayerParameter::InterfaceRotation,
         -1.0,
         1.0,
@@ -1154,19 +1223,19 @@ fn insertion_remove_and_accessors() {
     assert_eq!(set.iter().copied().collect::<Vec<_>>(), vec![first, second]);
 
     assert_eq!(
-        set.remove(1, LayerParameter::FilmThickness),
+        set.remove(base(), LayerParameter::FilmThickness),
         Some(first)
     );
-    assert_eq!(set.remove(1, LayerParameter::FilmThickness), None);
+    assert_eq!(set.remove(base(), LayerParameter::FilmThickness), None);
     assert_eq!(set.len(), 1);
 
     let stored = set.iter().next().expect("remaining binding");
     assert_eq!(stored.kind(), MaterialStateKind::Temperature);
-    assert_eq!(stored.layer(), 0);
+    assert_eq!(stored.layer(), coat());
     assert_eq!(stored.parameter(), LayerParameter::InterfaceRotation);
     assert_eq!(stored.range(), (-1.0, 1.0));
 
-    set.remove(0, LayerParameter::InterfaceRotation)
+    set.remove(coat(), LayerParameter::InterfaceRotation)
         .expect("remaining binding");
     assert!(set.is_empty());
     assert_eq!(set, StateBindingSet::new());
@@ -1177,14 +1246,14 @@ fn values_for_reports_one_entry_per_binding() {
     let set = set_of(&[
         binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.0,
             100.0,
         ),
         binding(
             MaterialStateKind::Temperature,
-            0,
+            coat(),
             LayerParameter::InterfaceAnisotropy,
             0.0,
             1.0,
@@ -1214,7 +1283,7 @@ fn values_for_reports_one_entry_per_binding() {
 fn runtime_override_wins_accepts_dynamic_roughness() {
     let shadowed = StateBinding::new_with_precedence(
         MaterialStateKind::Wetness,
-        1,
+        base(),
         LayerParameter::InterfaceRoughness,
         (0.0, 1.0),
         StateBindingPrecedence::RuntimeOverrideWins,
@@ -1246,7 +1315,7 @@ fn runtime_override_wins_accepts_dynamic_roughness() {
 fn bake_only_still_rejects_dynamic_roughness() {
     let error = StateBinding::new_with_precedence(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::InterfaceRoughness,
         (0.0, 1.0),
         StateBindingPrecedence::BakeOnly,
@@ -1262,7 +1331,7 @@ fn bake_only_still_rejects_dynamic_roughness() {
     assert_eq!(
         StateBinding::new(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::InterfaceRoughness,
             (0.0, 1.0),
         )
@@ -1274,7 +1343,7 @@ fn bake_only_still_rejects_dynamic_roughness() {
     // `BakeOnly`.
     let static_binding = binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmIor,
         1.0,
         2.0,
@@ -1294,7 +1363,7 @@ fn runtime_override_targets_reports_only_shadowable_sorted() {
     set.push(
         StateBinding::new_with_precedence(
             MaterialStateKind::Wetness,
-            2,
+            retired(),
             LayerParameter::InterfaceRoughness,
             (0.0, 1.0),
             StateBindingPrecedence::RuntimeOverrideWins,
@@ -1307,7 +1376,7 @@ fn runtime_override_targets_reports_only_shadowable_sorted() {
     set.push(
         StateBinding::new_with_precedence(
             MaterialStateKind::Wetness,
-            1,
+            base(),
             LayerParameter::FilmIor,
             (1.0, 2.0),
             StateBindingPrecedence::RuntimeOverrideWins,
@@ -1317,7 +1386,7 @@ fn runtime_override_targets_reports_only_shadowable_sorted() {
     .expect("unique target");
     set.push(binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         200.0,
@@ -1326,13 +1395,13 @@ fn runtime_override_targets_reports_only_shadowable_sorted() {
 
     assert_eq!(
         set.runtime_override_targets(),
-        vec![(2, LayerParameter::InterfaceRoughness)]
+        vec![(retired(), LayerParameter::InterfaceRoughness)]
     );
 
     // A second shadowable target sorts before the first, whatever the push
     // order was.
     let mut sorted = StateBindingSet::new();
-    for layer in [2_usize, 0] {
+    for layer in [retired(), base()] {
         sorted
             .push(
                 StateBinding::new_with_precedence(
@@ -1349,8 +1418,8 @@ fn runtime_override_targets_reports_only_shadowable_sorted() {
     assert_eq!(
         sorted.runtime_override_targets(),
         vec![
-            (0, LayerParameter::InterfaceRoughness),
-            (2, LayerParameter::InterfaceRoughness)
+            (base(), LayerParameter::InterfaceRoughness),
+            (retired(), LayerParameter::InterfaceRoughness)
         ]
     );
 
@@ -1363,7 +1432,7 @@ fn runtime_override_targets_reports_only_shadowable_sorted() {
 fn precedence_round_trips_through_xml() {
     let baked = set_of(&[binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmThickness,
         0.0,
         200.0,
@@ -1377,7 +1446,7 @@ fn precedence_round_trips_through_xml() {
 
     let shadowed = set_of(&[StateBinding::new_with_precedence(
         MaterialStateKind::Wetness,
-        1,
+        base(),
         LayerParameter::InterfaceRoughness,
         (0.0, 1.0),
         StateBindingPrecedence::RuntimeOverrideWins,
@@ -1395,8 +1464,8 @@ fn precedence_round_trips_through_xml() {
 
     // Spelling the default out is accepted and canonicalised away.
     let explicit = document(
-        "1",
-        "    <prism_state_binding kind=\"wetness\" layer=\"0\" \
+        "2",
+        "    <prism_state_binding kind=\"wetness\" layer=\"2\" \
          parameter=\"film_thickness\" min=\"0\" max=\"200\" precedence=\"bake_only\" />\n",
     );
     let decoded = StateBindingSet::from_xml(&explicit).expect("explicit default decodes");
@@ -1415,14 +1484,14 @@ fn precedence_round_trips_through_xml() {
 fn content_hash_is_sensitive_to_precedence() {
     let baked = binding(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmIor,
         1.0,
         2.0,
     );
     let shadowed = StateBinding::new_with_precedence(
         MaterialStateKind::Wetness,
-        0,
+        coat(),
         LayerParameter::FilmIor,
         (1.0, 2.0),
         StateBindingPrecedence::RuntimeOverrideWins,
@@ -1452,9 +1521,9 @@ fn content_hash_is_sensitive_to_precedence() {
 fn unknown_precedence_value_is_a_malformed_document() {
     for value in ["runtime_wins_maybe", "", "RuntimeOverrideWins", "bake-only"] {
         let xml = document(
-            "1",
+            "2",
             &format!(
-                "    <prism_state_binding kind=\"wetness\" layer=\"0\" \
+                "    <prism_state_binding kind=\"wetness\" layer=\"2\" \
                  parameter=\"film_thickness\" min=\"0\" max=\"200\" \
                  precedence=\"{value}\" />\n"
             ),
@@ -1469,8 +1538,8 @@ fn unknown_precedence_value_is_a_malformed_document() {
 
     // Omitting the attribute is not malformed: it means `BakeOnly`.
     let absent = document(
-        "1",
-        "    <prism_state_binding kind=\"wetness\" layer=\"0\" \
+        "2",
+        "    <prism_state_binding kind=\"wetness\" layer=\"2\" \
          parameter=\"film_thickness\" min=\"0\" max=\"200\" />\n",
     );
     let decoded = StateBindingSet::from_xml(&absent).expect("absent precedence decodes");
@@ -1601,14 +1670,14 @@ fn mutated_documents_never_panic() {
     let canonical = set_of(&[
         binding(
             MaterialStateKind::Wetness,
-            0,
+            coat(),
             LayerParameter::FilmThickness,
             0.0,
             200.0,
         ),
         binding(
             MaterialStateKind::Temperature,
-            1,
+            base(),
             LayerParameter::InterfaceRotation,
             -1.0,
             1.0,
@@ -1679,10 +1748,10 @@ fn mutated_documents_never_panic() {
                 // Oversized child list.
                 let children: String = (0..=MAX_STATE_BINDINGS)
                     .map(|index| {
-                        binding_xml("wetness", &index.to_string(), "film_thickness", "0", "200")
+                        binding_xml("wetness", &(index + 1).to_string(), "film_thickness", "0", "200")
                     })
                     .collect();
-                document("1", &children)
+                document("2", &children)
             }
         };
 
@@ -1710,5 +1779,256 @@ fn mutated_documents_never_panic() {
                 assert_eq!(driven.layers().len(), stack.layers().len(), "case {case}");
             }
         }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Layer identity
+// -------------------------------------------------------------------------
+
+/// Reordering layers keeps every binding on the layer it named, so the driven
+/// value travels with the layer instead of staying at a position.
+#[test]
+fn reorder_keeps_bindings_on_their_layers() {
+    let stack = two_layer_stack();
+    let coat_identity = stack.layer("coat").expect("coat layer").identity();
+    let base_identity = stack.layer("base").expect("base layer").identity();
+    let set = set_of(&[binding(
+        MaterialStateKind::Wetness,
+        coat_identity,
+        LayerParameter::FilmThickness,
+        0.0,
+        200.0,
+    )]);
+    let before = set.apply(&stack, &wetness(0.75)).expect("apply");
+    assert_eq!(scalar(&before, 0, LayerParameter::FilmThickness), 150.0);
+    assert_eq!(scalar(&before, 1, LayerParameter::FilmThickness), 0.0);
+
+    let mut swapped = stack.clone();
+    swapped.swap_layers(0, 1).expect("swap");
+    assert_eq!(swapped.layers()[0].identity(), base_identity);
+    assert_eq!(swapped.layers()[1].identity(), coat_identity);
+
+    let after = set.apply(&swapped, &wetness(0.75)).expect("apply after swap");
+    assert_eq!(
+        scalar(&after, 1, LayerParameter::FilmThickness),
+        150.0,
+        "the bound layer now sits at index 1 and still receives the state"
+    );
+    assert_eq!(
+        scalar(&after, 0, LayerParameter::FilmThickness),
+        0.0,
+        "the layer that moved into index 0 must stay untouched"
+    );
+
+    // Moving the layer back produces the original stack again.
+    let mut restored = swapped.clone();
+    restored.move_layer(1, 0).expect("move back");
+    assert_eq!(restored, stack);
+    assert_eq!(
+        set.apply(&restored, &wetness(0.75)).expect("apply"),
+        before
+    );
+}
+
+/// Inserting a layer allocates a fresh identity and leaves existing bindings
+/// where they were.
+#[test]
+fn insertion_does_not_move_existing_bindings() {
+    let stack = two_layer_stack();
+    let coat_identity = stack.layer("coat").expect("coat layer").identity();
+    let set = set_of(&[binding(
+        MaterialStateKind::Wetness,
+        coat_identity,
+        LayerParameter::FilmThickness,
+        0.0,
+        200.0,
+    )]);
+    let before = set.apply(&stack, &wetness(0.5)).expect("apply");
+    assert_eq!(scalar(&before, 0, LayerParameter::FilmThickness), 100.0);
+
+    let mut taller = stack.clone();
+    taller
+        .add_top_layer(layer("glaze", 4, 14, 1.0, 1.5, [0.2; 3], 0.1))
+        .expect("add glaze");
+    let glaze_identity = taller.layer("glaze").expect("glaze layer").identity();
+    assert!(
+        !matches!(glaze_identity, id if id == coat_identity),
+        "a new layer must not reuse an existing identity"
+    );
+
+    let binding = set.iter().next().expect("one binding");
+    assert_eq!(binding.layer(), coat_identity);
+    assert_eq!(binding.layer_index(&stack), Some(0));
+    assert_eq!(
+        binding.layer_index(&taller),
+        Some(1),
+        "the identity now resolves one position lower"
+    );
+
+    let after = set.apply(&taller, &wetness(0.5)).expect("apply");
+    assert_eq!(scalar(&after, 1, LayerParameter::FilmThickness), 100.0);
+    assert_eq!(
+        scalar(&after, 0, LayerParameter::FilmThickness),
+        0.0,
+        "the inserted layer keeps its own value"
+    );
+}
+
+/// The hash encodes the identity, not the position the binding happened to
+/// resolve to when it was written.
+#[test]
+fn content_hash_follows_identity_not_position() {
+    let stack = two_layer_stack();
+    let coat_identity = stack.layer("coat").expect("coat layer").identity();
+    let written = set_of(&[binding(
+        MaterialStateKind::Wetness,
+        coat_identity,
+        LayerParameter::FilmIor,
+        1.0,
+        2.0,
+    )]);
+
+    // Reordering the stack cannot change a set that names identities, and the
+    // same set is still resolvable against the reordered stack.
+    let mut swapped = stack.clone();
+    swapped.swap_layers(0, 1).expect("swap");
+    let after_swap = set_of(&[binding(
+        MaterialStateKind::Wetness,
+        swapped
+            .layer("coat")
+            .expect("coat layer")
+            .identity(),
+        LayerParameter::FilmIor,
+        1.0,
+        2.0,
+    )]);
+    assert_eq!(after_swap.content_hash(), written.content_hash());
+    assert_eq!(after_swap, written);
+
+    // A different identity naming the same parameter is a different set.
+    let on_base = set_of(&[binding(
+        MaterialStateKind::Wetness,
+        base(),
+        LayerParameter::FilmIor,
+        1.0,
+        2.0,
+    )]);
+    assert_ne!(on_base.content_hash(), written.content_hash());
+    assert_ne!(on_base, written);
+}
+
+/// Identities survive XML and resolve against the stack they are applied to.
+#[test]
+fn xml_round_trips_layer_identities() {
+    let stack = two_layer_stack();
+    let set = set_of(&[
+        binding(
+            MaterialStateKind::Wetness,
+            coat(),
+            LayerParameter::FilmThickness,
+            0.0,
+            200.0,
+        ),
+        binding(
+            MaterialStateKind::Temperature,
+            base(),
+            LayerParameter::FilmIor,
+            1.0,
+            2.0,
+        ),
+    ]);
+    let xml = set.to_xml().expect("serializable");
+    assert!(xml.contains("layer=\"2\""));
+    assert!(xml.contains("layer=\"1\""));
+
+    let parsed = StateBindingSet::from_xml(&xml).expect("reparsable");
+    assert_eq!(parsed, set);
+    assert_eq!(parsed.content_hash(), set.content_hash());
+    assert_eq!(
+        parsed
+            .iter()
+            .find(|binding| binding.parameter() == LayerParameter::FilmThickness)
+            .expect("film thickness binding")
+            .layer_index(&stack),
+        Some(0)
+    );
+    assert_eq!(
+        parsed
+            .iter()
+            .find(|binding| binding.parameter() == LayerParameter::FilmIor)
+            .expect("film ior binding")
+            .layer_index(&stack),
+        Some(1)
+    );
+}
+
+/// Version `1` documents address layers by index; converting them needs the
+/// stack, and the result is an identity-addressed set.
+#[test]
+fn legacy_index_documents_migrate_through_the_stack() {
+    let stack = two_layer_stack();
+    let legacy = document(
+        "1",
+        &format!(
+            "{}{}",
+            binding_xml("wetness", "0", "film_thickness", "0", "200"),
+            binding_xml("temperature", "1", "film_ior", "1", "2"),
+        ),
+    );
+
+    // The default entry refuses index addressing instead of reading `0` as an
+    // identity.
+    let error = StateBindingSet::from_xml(&legacy).expect_err("legacy addressing");
+    assert_eq!(error.code(), "malformed_document");
+
+    let migrated =
+        StateBindingSet::from_xml_with_legacy_indices(&stack, &legacy).expect("migrated");
+    assert_eq!(migrated.len(), 2);
+    assert_eq!(
+        migrated
+            .iter()
+            .find(|binding| binding.parameter() == LayerParameter::FilmThickness)
+            .expect("film thickness binding")
+            .layer(),
+        stack.layer("coat").expect("coat layer").identity()
+    );
+    assert_eq!(
+        migrated
+            .iter()
+            .find(|binding| binding.parameter() == LayerParameter::FilmIor)
+            .expect("film ior binding")
+            .layer(),
+        stack.layer("base").expect("base layer").identity()
+    );
+
+    // Migration writes the identity schema, and that document is readable by
+    // the default entry.
+    let xml = migrated.to_xml().expect("serializable");
+    assert!(xml.contains("version=\"2\""));
+    assert_eq!(StateBindingSet::from_xml(&xml).expect("reparsable"), migrated);
+
+    // An index outside the stack cannot be migrated silently.
+    let beyond = document("1", &binding_xml("wetness", "2", "film_thickness", "0", "200"));
+    let error = StateBindingSet::from_xml_with_legacy_indices(&stack, &beyond)
+        .expect_err("index outside the stack");
+    assert_eq!(
+        error,
+        StateBindingError::LegacyIndexOutsideStack { index: 2, count: 2 }
+    );
+    assert_eq!(error.code(), "legacy_index_outside_stack");
+}
+
+/// The `layer` attribute is an identity: zero and non-numeric values are
+/// malformed, never silently reinterpreted.
+#[test]
+fn binding_layer_attribute_is_strict() {
+    for raw in ["0", "-1", "L2", "2.0", ""] {
+        let xml = document("2", &binding_xml("wetness", raw, "film_thickness", "0", "200"));
+        let error = match StateBindingSet::from_xml(&xml) {
+            Ok(_) => panic!("'{raw}' must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "malformed_document", "raw='{raw}'");
     }
 }

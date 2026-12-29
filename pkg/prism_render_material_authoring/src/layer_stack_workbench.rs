@@ -58,7 +58,7 @@ use crate::compile_report::{
     CompileReportDiagnostic, CompileReportDiagnosticCode, CompileReportProfile, CompileResource,
 };
 use crate::layer_stack::{
-    LayerNodeMap, LayerOverrideNames, LayerParameter, LayerParameterDescriptor,
+    LayerIdentity, LayerNodeMap, LayerOverrideNames, LayerParameter, LayerParameterDescriptor,
     LayerParameterValue, LayerSpec, LayerStack, LayerStackError, LayerStackPreview,
     LayerStackSourceDiagnostic, LayerStackStrategy, SurfaceIdentity,
 };
@@ -912,6 +912,7 @@ impl LayerStackWorkbench {
         let (medium_absorption, medium_thickness) = layer.medium();
         Ok(LayerStackWorkbenchLayer {
             index,
+            identity: layer.identity(),
             id: layer.id().to_owned(),
             surface: layer.surface(),
             interface_eta_a,
@@ -1092,7 +1093,13 @@ impl LayerStackWorkbenchView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerStackWorkbenchLayer {
     /// Top-to-bottom position; index `0` is topmost.
+    ///
+    /// Rendering may use this, but anything that must survive a reorder — a
+    /// state binding, an edit, an undo check — resolves [`Self::identity`]
+    /// instead.
     pub index: usize,
+    /// Stable layer identity.
+    pub identity: LayerIdentity,
     /// Stable layer identity.
     pub id: String,
     /// Static terminal surface identity (`schema` + `content_hash`).
