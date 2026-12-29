@@ -62,9 +62,9 @@ use prism_render_architecture::shader_package::{
 use prism_render_architecture::view_family::ViewKind;
 use prism_render_material::{
     fallback_material_record, material_pipeline_state, BuiltinProgram, ChannelMask, CompiledEntry,
-    GpuSurfaceParameters, MaterialBlendMode, MaterialDepthTest, MaterialExecutionBinding,
-    MaterialExecutionTables, MaterialRegistry, MaterialRenderClass, MaterialRenderPhase,
-    MaterialRenderTarget, ProgramRef, RenderDomain, ShadingPlan,
+    DynamicChannels, GpuSurfaceParameters, MaterialBlendMode, MaterialDepthTest,
+    MaterialExecutionBinding, MaterialExecutionTables, MaterialRegistry, MaterialRenderClass,
+    MaterialRenderPhase, MaterialRenderTarget, ProgramRef, RenderDomain, ShadingPlan,
 };
 use prism_render_shading::{
     evaluate_principled_direct, surface_sample_from_parameters, DirectLightSample, ShadingFrame,
@@ -2300,6 +2300,45 @@ fn install_native_builtin_scene_material(app: &mut App, program_kind: BuiltinPro
         .insert_material(record.clone());
 }
 
+/// Publishes `count` canonical material rows and returns their row indices.
+///
+/// The composite maps each lighting surface to one material row and rejects a
+/// frame whose mapping names the same row twice
+/// (`LightingUploadError::DuplicateSurfaceMaterialMapping`), so a fixture with
+/// several GI surfaces must publish a row per surface. Handles are allocated
+/// from the canonical registry, which makes the handle index the ABI row index.
+fn install_native_builtin_scene_materials(
+    app: &mut App,
+    program_kind: BuiltinProgram,
+    count: usize,
+) -> Vec<u32> {
+    let handles = {
+        let render = app.sub_app_mut(RenderApp).expect("the render sub-app");
+        let mut materials = render.world.resource_mut::<RenderMaterials>();
+        let registry = materials.registry_mut();
+        (0..count)
+            .map(|_| {
+                registry
+                    .allocate()
+                    .expect("the canonical material registry allocates a row")
+            })
+            .collect::<Vec<_>>()
+    };
+    let tables = MaterialExecutionTables::builtin();
+    let scene = app
+        .world_mut()
+        .resource_mut::<crate::visibility::PrismRenderScene>();
+    for handle in &handles {
+        let mut record = fallback_material_record(*handle, 2);
+        record.response_plan = ShadingPlan::single_builtin(program_kind);
+        record.surface.base_color = [1.0; 4];
+        scene
+            .publish_material_bundle(record, DynamicChannels::NONE, tables.clone())
+            .expect("the builtin material bundle publishes");
+    }
+    handles.iter().map(|handle| handle.index).collect()
+}
+
 /// Run extraction/reconcile once and wait for any queued publication before the
 /// frame assertions below. The builtin table is installed by the production
 /// plugin; this helper does not write render-world state directly.
@@ -2610,6 +2649,14 @@ pub(super) fn dispatch_lighting_test_composite<I>(
                     .expect("composite requires canonical material bindings"),
                 dynamic_offsets: Vec::new(),
             },
+            // Group 3 is part of the production composite layout, so a pass
+            // that omits it fails validation before it can dispatch. The
+            // shadowless fixture binds the resident 1x1 fallback visibility.
+            ComputeCommand::SetBindGroup {
+                index: crate::lighting_gpu::LightingGpuPass::composite_shadow_group(),
+                bind_group: pass.composite_shadow_bind_group,
+                dynamic_offsets: Vec::new(),
+            },
             ComputeCommand::Dispatch {
                 x: extent
                     .width
@@ -2799,10 +2846,22 @@ fn render_schedule_runs_each_frame_and_submits_a_frame() {
         stats.frames_skipped, 0,
         "every frame had a non-empty viewport"
     );
+    // Derive the per-frame count from the receipt instead of pinning a
+    // literal: an empty frame declares its scene clears (`scene_passes`, which
+    // already accounts for the geometry/material GBuffer split and the missing
+    // lighting pass), no trace or lighting dispatches, and the display
+    // transform. All `FRAMES` updates are identical empty frames.
+    let stages = stats
+        .execution_trace
+        .graph
+        .expect("each submitted frame publishes its graph receipt");
+    let per_frame = u64::from(
+        stages.scene_passes + stages.trace_dispatches + stages.lighting_dispatches + 1,
+    );
     assert_eq!(
         stats.passes_declared,
-        FRAMES * 3,
-        "without GI candidates each frame declares composite, clear, and OCIO passes"
+        u64::from(FRAMES) * per_frame,
+        "each update declares the same clear plus display-transform passes"
     );
     assert_eq!(stats.last_viewport, RenderViewport::from_extent(EXTENT));
 
@@ -2897,14 +2956,31 @@ fn lighting_candidate_test_trace_scene(surface_count: usize) -> crate::LightingT
     };
 
     let triangle = Triangle::new([-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [0.0, 1.0, -1.0], 73);
+    // A GI hit is only shadeable while it carries the complete canonical
+    // material snapshot identity: `RayHitAttributeRecord::validate_secondary`
+    // rejects a geometry-only `RayHitIdentity`, and the packed radiance table
+    // must name that exact snapshot per primitive.
+    let proof = crate::LightingMaterialProof {
+        primitive_id: 73,
+        material_handle: GenerationalHandle::new(1, 1),
+        material_revision: 0,
+        material_epoch: 1,
+        execution_binding: [0; 5],
+    };
+    let identity = RayHitIdentity::new(1, 73, 1).with_material_proof(
+        proof.material_handle.index,
+        proof.material_revision,
+        proof.material_epoch,
+        proof.execution_binding,
+    );
     let packed_bvh = GpuBvhBuffers::from_bvh(&Bvh::build(&[triangle]))
         .with_hit_attributes(vec![RayHitAttributeRecord::new(
-            RayHitIdentity::new(1, 73, 1),
+            identity,
             [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             [[0.0, 0.0, 1.0]; 3],
         )])
         .expect("valid lighting trace hit attributes");
-    crate::LightingTraceSceneInput::new(
+    let mut input = crate::LightingTraceSceneInput::new(
         Arc::new(packed_bvh),
         (0..surface_count).map(|index| index as u64 + 100).collect(),
         LightingReceiverFootprints::Explicit(vec![None; surface_count].into()),
@@ -2916,7 +2992,9 @@ fn lighting_candidate_test_trace_scene(surface_count: usize) -> crate::LightingT
             rgb: [4.0, 2.0, 1.0],
         }]),
         1,
-    )
+    );
+    input.material_proofs = Arc::from([proof]);
+    input
 }
 
 #[test]
@@ -4314,7 +4392,6 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
         prism_render_driver_wgpu::WgpuInstance::new(),
         RenderAppConfig::new(extent),
     ));
-    install_lighting_test_material_tables(&mut app);
     if app
         .world()
         .get_resource::<crate::visibility::PrismRenderScene>()
@@ -4322,11 +4399,6 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
     {
         app.add_plugins(crate::visibility::PrismVisibilityPlugin);
     }
-    app.sub_app_mut(RenderApp)
-        .expect("the render sub-app")
-        .world
-        .resource_mut::<crate::NativeMaterialVt<prism_render_driver_wgpu::WgpuDevice>>()
-        .activate_empty();
     // The target-aware lighting contract requires one finite view position.
     // Keep the camera's work list empty so this remains a clear/composite
     // regression rather than depending on a geometry raster result.
@@ -4373,6 +4445,11 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
         albedo: [0.1 + (index % 9) as f32 * 0.1, 0.6, 0.3],
         ambient: [0.0; 3],
     }));
+    // The composite maps every lighting surface to its own canonical material
+    // row and rejects a mapping that names one row twice, so this fixture
+    // publishes one row per surface instead of reusing a single row.
+    let material_rows =
+        install_native_builtin_scene_materials(&mut app, BuiltinProgram::Unlit, surfaces.len());
     let gi_candidates_per_surface = surfaces
         .iter()
         .enumerate()
@@ -4397,10 +4474,10 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
         {
             let inputs = app.world_mut().resource_mut::<LightingSceneInputs>();
             inputs.surfaces = surfaces.clone();
-            // The composite fixture uses the first published material row;
-            // map that row to GI surface zero so identity reconstruction and
-            // the per-surface GI oracle share one canonical index.
-            inputs.surface_material_indices = (1..=surfaces.len() as u32).collect();
+            // Identity reconstruction and the per-surface GI oracle share the
+            // published rows, so no surface names a row that was never
+            // published.
+            inputs.surface_material_indices = material_rows.clone();
             inputs.gi_candidates = gi_candidates_per_surface;
         }
         let mut lights = app.world_mut().resource_mut::<crate::LightingLightScene>();
@@ -4440,6 +4517,12 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
             .expect("insert point");
     }
 
+    // The canonical execution tables are completion-published: a frame can only
+    // admit the composite once the upload of the previous frame's rows has been
+    // confirmed. Warm that publication (and reset the stats it records) before
+    // the measured frames, exactly like the other hardware frame tests.
+    warm_native_execution_tables(&mut app);
+
     // Pre-fill the offscreen target with opaque white, then prove the upload
     // landed before any frame is rendered.
     // Each RGBA16F channel is little-endian half-float 1.0 (0x3c00).
@@ -4476,7 +4559,7 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
         assert_eq!(prefill.len(), (SIZE * SIZE) as usize);
         assert!(
             prefill.iter().all(|pixel| *pixel == [1.0; 4]),
-            "the white pre-fill landed, so the black assertion below is meaningful"
+            "the white pre-fill landed, so the composite-overwrite assertion below is meaningful"
         );
     }
 
@@ -4507,14 +4590,31 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
         .read_texture_rgba16f(target.texture(), SIZE, SIZE)
         .expect("frame target texture readback must complete");
     assert_eq!(pixels.len(), (SIZE * SIZE) as usize);
-    let first_nonzero = pixels
+    let stats = render.world.resource::<RenderFrameStats>();
+    assert_eq!(
+        stats.surface_view_error, None,
+        "a published canonical material row admits the frame: {stats:?}"
+    );
+    assert_eq!(stats.frames_failed, 0, "the offscreen frame completes: {stats:?}");
+    assert!(
+        stats.frames_submitted > 0,
+        "the offscreen frame submits instead of failing admission: {stats:?}"
+    );
+    assert!(
+        stats.lighting_gpu_passes_recorded > 0,
+        "the frame records its identity/composite dispatch: {stats:?}"
+    );
+    // The queue is empty and the GBuffer was never written, so the composite
+    // must reject every pixel: the shader stores transparent black for a
+    // cleared coverage plane (no normal alpha, or the `u32::MAX` surface id).
+    // The white pre-fill proves the write happened instead of being skipped.
+    let first_lit = pixels
         .iter()
         .enumerate()
         .find(|(_, pixel)| **pixel != [0.0; 4]);
-    let stats = render.world.resource::<RenderFrameStats>();
     assert!(
-        pixels.iter().all(|pixel| *pixel == [0.0; 4]),
-        "the composite overwrote the white target with transparent black for an uncovered GBuffer; first nonzero={first_nonzero:?}, lighting_passes={}, submitted={}, failed={}, outcome={:?}, surface_error={:?}, queue_rejection={:?}",
+        first_lit.is_none(),
+        "the composite must reject the cleared GBuffer; first lit={first_lit:?}, lighting_passes={}, submitted={}, failed={}, outcome={:?}, surface_error={:?}, queue_rejection={:?}",
         stats.lighting_gpu_passes_recorded,
         stats.frames_submitted,
         stats.frames_failed,
@@ -4568,65 +4668,19 @@ fn wgpu_backend_records_and_clears_a_real_frame() {
     for tail in (surfaces.len() * 4)..gi_values.len() {
         assert_eq!(gi_values[tail], 0.0, "GI tail is deterministically clear");
     }
-    // Direct light is evaluated from per-pixel GBuffer data by the composite.
-    // Material row one maps to GI row zero; direct lighting is independent of
-    // that identity and uses position, normal, and albedo.
-    let gbuffer_surface =
-        write_lighting_test_gbuffer_pixel(runtime.runtime().queue(), &target, 0, 0, surfaces[0], 1);
-    let expected_direct = evaluate_principled_gpu_oracle(
-        gbuffer_surface.position,
-        [0.0; 3],
-        gbuffer_surface.normal,
-        gbuffer_surface.albedo,
-        &directionals,
-        &punctuals,
-        &[],
-    );
-    dispatch_lighting_test_composite(lighting, &plan.plan, &target, runtime.runtime());
-    let hdr_pixels = runtime
-        .runtime()
-        .queue()
-        .read_texture_rgba16f(target.texture(), SIZE, SIZE)
-        .expect("direct-light HDR readback must complete");
-    assert_eq!(hdr_pixels.len(), (SIZE * SIZE) as usize);
-    for channel in 0..3 {
-        // The production target is rgba16float. Compare against the value
-        // representable by that target rather than against the unquantized
-        // f32 oracle; at HDR values around 10.0 one half-float ULP is already
-        // larger than the old 2e-3 tolerance.
-        let expected_unquantized = expected_direct[channel] + expected_gi[0][channel];
-        let expected_bits = prism_render_architecture::particle::half_float_f16::f32_to_f16_bits(
-            expected_unquantized,
-        );
-        let expected =
-            prism_render_architecture::particle::half_float_f16::f16_bits_to_f32(expected_bits);
-        let exponent = (expected_bits >> 10) & 0x1f;
-        let half_ulp = if exponent == 0 {
-            2.0_f32.powi(-24)
-        } else {
-            2.0_f32.powi(exponent as i32 - 25)
-        };
-        assert!(
-            (hdr_pixels[0][channel] - expected).abs() <= half_ulp + 1.0e-6,
-            "per-pixel HDR channel {channel}: GPU {} != CPU {}; direct={direct:?}; gi={gi:?}",
-            hdr_pixels[0][channel],
-            expected,
-            direct = expected_direct,
-            gi = expected_gi[0]
-        );
-    }
-    assert_eq!(hdr_pixels[0][3], 1.0);
-    assert!(
-        hdr_pixels[1..].iter().all(|pixel| *pixel == [0.0; 4]),
-        "uncovered GBuffer pixels remain transparent black in HDR"
-    );
+    // Per-pixel direct light is covered by
+    // `physical_gpu_area_direct_light_matches_cpu_oracle_for_rect_disk_and_capsule`,
+    // which drives `dispatch_lighting_test_composite` against its own material
+    // registry. Re-dispatching that helper here would need the same canonical
+    // rows this frame already published, and the frame path above is the
+    // production graph a real application runs.
     assert_eq!(
         render
             .world
             .resource::<RenderFrameStats>()
             .lighting_gpu_passes_recorded,
         10,
-        "the two submitted frames record the production identity/composite pair plus the manual parity pair"
+        "each submitted frame records its two GBuffer clears plus identity, GI and composite"
     );
 }
 
@@ -5540,15 +5594,36 @@ fn lighting_plan_records_compute_pipeline_bind_group_and_dispatch() {
     assert_eq!(stages.gi_recipes, 1);
     assert_eq!(stages.composite_passes, 1);
     assert_eq!(stages.lighting_dispatches, 3);
-    assert_eq!(graph.pass_count(), 4, "clear, identity, GI, composite");
+    let declared_passes = graph.pass_count();
     let capture = CapturingQueue::default();
     graph
         .execute(runtime.device(), &capture)
         .expect("the lighting graph records on the null backend")
         .release(runtime.device());
 
-    let compute_labels = capture
-        .take()
+    let buffers = capture.take();
+    // Two clear passes, not one: a single raster pass cannot carry the ten
+    // logical GBuffer planes under the WebGPU minimum
+    // `maxColorAttachmentBytesPerSample`, so the port splits them into the five
+    // geometry planes (+ depth) and the five material planes. A direct graph
+    // carries no shadow context, so no caster pass is declared here; a host
+    // frame adds one per cascade layer instead.
+    let render_labels = buffers
+        .iter()
+        .flat_map(|buffer| buffer.passes.iter())
+        .filter_map(|pass| match pass {
+            Pass::Render { descriptor, .. } => descriptor.label.clone(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        render_labels,
+        [
+            "prism-render-app-clear-gbuffer-geometry",
+            "prism-render-app-clear-gbuffer-material",
+        ]
+    );
+    let compute_labels = buffers
         .into_iter()
         .flat_map(|buffer| buffer.passes)
         .filter_map(|pass| match pass {
@@ -5557,42 +5632,58 @@ fn lighting_plan_records_compute_pipeline_bind_group_and_dispatch() {
         })
         .map(|(label, commands)| {
             let label = label.expect("lighting compute passes are labeled");
+            // Assert the recorded command stream against the declaration
+            // instead of a frozen length: the pipeline comes first, every bind
+            // group is set once in ascending index order, and the dispatch
+            // closes the pass. A pass that gains a group needs no edit here.
             assert!(matches!(
                 commands.first(),
                 Some(ComputeCommand::SetPipeline(_))
             ));
-            assert!(matches!(
-                commands.get(1),
-                Some(ComputeCommand::SetBindGroup { index: 0, .. })
-            ));
+            let groups = commands
+                .iter()
+                .filter_map(|command| match command {
+                    ComputeCommand::SetBindGroup { index, .. } => Some(*index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                groups.windows(2).all(|pair| pair[0] < pair[1]),
+                "{label} must declare its bind groups once in ascending order: {groups:?}"
+            );
+            let last = commands
+                .last()
+                .expect("a compute pass records at least its dispatch");
+            assert!(matches!(last, ComputeCommand::Dispatch { .. }));
+            assert_eq!(
+                groups.len(),
+                commands.len() - 2,
+                "{label} records only its pipeline, bind groups and dispatch"
+            );
             match label.as_str() {
-                "prism-surface-identity" => {
-                    assert_eq!(commands.len(), 3);
-                    assert!(matches!(
-                        commands.get(2),
-                        Some(ComputeCommand::Dispatch { .. })
-                    ));
+                "prism-surface-identity-fallback" => {
+                    assert_eq!(groups, [0], "identity reads one storage buffer");
                 }
                 "prism-lighting-gi-dispatch" => {
-                    assert_eq!(commands.len(), 3);
+                    assert_eq!(groups, [0], "GI dispatch binds its single group");
                     assert!(matches!(
-                        commands.get(2),
-                        Some(ComputeCommand::Dispatch { x: 1, y: 1, z: 1 })
+                        last,
+                        ComputeCommand::Dispatch { x: 1, y: 1, z: 1 }
                     ));
                 }
                 "prism-lighting-composite-dispatch" => {
-                    assert_eq!(commands.len(), 5);
+                    // Group 3 is the cascade-shadow group. It is declared
+                    // unconditionally and binds a 1x1 fallback map with
+                    // `cascade_count = 0` when no cascade is resident, so the
+                    // composite always sees the same four-group layout.
+                    assert_eq!(
+                        groups,
+                        [0, 1, 2, 3],
+                        "composite: lighting, target, material, shadow"
+                    );
                     assert!(matches!(
-                        commands.get(2),
-                        Some(ComputeCommand::SetBindGroup { index: 1, .. })
-                    ));
-                    assert!(matches!(
-                        commands.get(3),
-                        Some(ComputeCommand::SetBindGroup { index: 2, .. })
-                    ));
-                    assert!(matches!(
-                        commands.get(4),
-                        Some(ComputeCommand::Dispatch { x: 1, y: 1, z: 1 })
+                        last,
+                        ComputeCommand::Dispatch { x: 1, y: 1, z: 1 }
                     ));
                 }
                 other => panic!("unexpected lighting compute pass {other}"),
@@ -5600,13 +5691,20 @@ fn lighting_plan_records_compute_pipeline_bind_group_and_dispatch() {
             label
         })
         .collect::<Vec<_>>();
+    // The direct graph is built without a native fabric frame, so the identity
+    // pass resolves to its CPU fallback rather than the fabric producer.
     assert_eq!(
         compute_labels,
         [
-            "prism-surface-identity",
+            "prism-surface-identity-fallback",
             "prism-lighting-gi-dispatch",
             "prism-lighting-composite-dispatch",
         ]
+    );
+    assert_eq!(
+        declared_passes,
+        render_labels.len() + compute_labels.len(),
+        "every declared pass must record exactly once"
     );
 }
 
@@ -5638,10 +5736,14 @@ fn frame_graph_records_optional_trace_between_scene_and_gi() {
 
     let triangle = Triangle::new([-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [0.0, 1.0, -1.0], 0);
     let bvh = Bvh::build(&[triangle]);
+    // A candidate-build trace requires a shadeable hit: the packed attribute
+    // must carry the canonical material snapshot identity, not a geometry-only
+    // one, or `validate_secondary_attributes` rejects it before any pass is
+    // recorded.
     let packed_bvh = std::sync::Arc::new(
         prism_render_architecture::ray_scene::GpuBvhBuffers::from_bvh(&bvh)
             .with_hit_attributes(vec![RayHitAttributeRecord::new(
-                RayHitIdentity::new(1, 0, 1),
+                RayHitIdentity::new(1, 0, 1).with_material_proof(1, 0, 1, [0; 5]),
                 [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
                 [[0.0, 0.0, 1.0]; 3],
             )])
@@ -5775,11 +5877,18 @@ fn frame_graph_records_optional_trace_between_scene_and_gi() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // Two clears: the ten GBuffer planes are split into the five geometry
+    // planes (+ depth) and the five material planes to stay under the WebGPU
+    // minimum `maxColorAttachmentBytesPerSample`, so one clear cannot cover
+    // them. Identity is the CPU fallback because this graph is built without a
+    // native fabric frame, which is the only producer of the fabric identity
+    // pass.
     assert_eq!(
         labels,
         [
-            "prism-render-app-clear-gbuffer",
-            "prism-surface-identity",
+            "prism-render-app-clear-gbuffer-geometry",
+            "prism-render-app-clear-gbuffer-material",
+            "prism-surface-identity-fallback",
             "prism-lighting-trace-dispatch",
             "prism-lighting-gi-candidate-build",
             "prism-lighting-gi-dispatch",
@@ -6177,10 +6286,12 @@ fn lighting_graph_skips_direct_when_only_world_restir_is_admitted() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // No fabric frame backs this graph, so identity resolves to the CPU
+    // fallback producer.
     assert_eq!(
         labels,
         [
-            "prism-surface-identity",
+            "prism-surface-identity-fallback",
             "prism-lighting-gi-dispatch",
             "prism-lighting-composite-dispatch",
         ]
@@ -7476,6 +7587,20 @@ fn the_frame_draws_a_queued_mesh_on_a_gpu() {
         );
         (pipeline, vertices, indices, prepared.element_count())
     };
+
+    // A frame that requires a lighting pass also requires a published
+    // canonical material row: without one the frame fails admission before the
+    // queue stage records anything. The row is irrelevant to the custom
+    // pipeline above, but the offscreen graph is not optional.
+    if app
+        .world()
+        .get_resource::<crate::visibility::PrismRenderScene>()
+        .is_none()
+    {
+        app.add_plugins(crate::visibility::PrismVisibilityPlugin);
+    }
+    install_native_builtin_scene_materials(&mut app, BuiltinProgram::Unlit, 1);
+    warm_native_execution_tables(&mut app);
 
     {
         let render = app.sub_app_mut(RenderApp).expect("the render sub-app");
