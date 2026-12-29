@@ -929,3 +929,134 @@ fn recovery_replays_latest_transform_before_restored_and_rejects_invalid_publica
         1
     );
 }
+
+fn recovery_geometry_record(
+    index: u32,
+    generation: u32,
+) -> prism_render_architecture::geometry::GeometryRecord {
+    use prism_render_architecture::geometry::{
+        GeometryLodRecord, GeometryPrimitiveKind, GeometryRecord,
+    };
+    use prism_render_architecture::gpu_scene::GeometryHandle;
+    GeometryRecord {
+        handle: GeometryHandle::new(index, generation),
+        revision: generation,
+        vertex_buffer_class: 4,
+        index_buffer_class: 5,
+        primitive_start: 6,
+        primitive_count: 7,
+        lods: vec![GeometryLodRecord {
+            level: 0,
+            primitive_kind: GeometryPrimitiveKind::Indexed,
+            element_count: 12,
+            first_element: 8,
+            base_vertex: -2,
+            vertex_count: 9,
+            screen_error: 0.25,
+            resident: true,
+            fallback: true,
+        }],
+    }
+}
+
+#[test]
+fn recovery_accepts_a_delta_only_on_the_generation_its_gpu_state_owns() {
+    // The GPU state already uploaded a full image on this device, so the
+    // extracted delta addresses live rows and must be replayed verbatim.
+    let mut scene_delta = crate::ExtractedNativeScene {
+        capacity: 2,
+        scene_epoch: 4,
+        full_snapshot: false,
+        ..Default::default()
+    };
+    accept_scene_projection_for_device(false, &mut scene_delta)
+        .expect("a delta over a complete image is replayable");
+    assert!(
+        !scene_delta.full_snapshot,
+        "the delta stays a delta instead of claiming a full image"
+    );
+
+    // A projection left over from the lost generation cannot be replayed.
+    let mut scene_stale = crate::ExtractedNativeScene {
+        capacity: 2,
+        scene_epoch: 4,
+        full_snapshot: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        accept_scene_projection_for_device(true, &mut scene_stale).unwrap_err(),
+        "native scene recovery requires a full snapshot"
+    );
+
+    // An empty slot space has nothing to replay and needs no snapshot.
+    let mut scene_empty = crate::ExtractedNativeScene::default();
+    accept_scene_projection_for_device(true, &mut scene_empty)
+        .expect("an empty slot space needs no snapshot");
+    assert!(scene_empty.full_snapshot);
+
+    let mut geometry_delta = crate::ExtractedNativeGeometry {
+        capacity: 3,
+        full_snapshot: false,
+        ..Default::default()
+    };
+    accept_geometry_projection_for_device(false, &mut geometry_delta)
+        .expect("a delta over a complete image is replayable");
+    assert!(!geometry_delta.full_snapshot);
+
+    let mut geometry_stale = crate::ExtractedNativeGeometry {
+        capacity: 3,
+        full_snapshot: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        accept_geometry_projection_for_device(true, &mut geometry_stale).unwrap_err(),
+        "native geometry recovery requires a full snapshot"
+    );
+}
+
+#[test]
+fn recovery_reprojects_geometry_from_the_authoritative_registry() {
+    let mut world = prism_ecs::world::World::new();
+    let mut registry = crate::SceneRegistry::new();
+    registry.insert_geometry(recovery_geometry_record(2, 7));
+    world.insert_resource(registry);
+    world.insert_resource(crate::NativeGeometryGpuState::new());
+    // Geometry extraction is a Render-schedule system, so a recovery frame
+    // inherits the delta that was cut before the device was lost.
+    let mut stale =
+        crate::extract_geometry_projection(world.resource::<crate::SceneRegistry>(), true)
+            .expect("geometry projection");
+    stale.full_snapshot = false;
+    stale.rows.clear();
+    world.insert_resource(stale);
+
+    refresh_native_geometry_for_replacement(&mut world, 1).expect("replacement projection");
+
+    let projection = world.resource::<crate::ExtractedNativeGeometry>();
+    assert!(
+        projection.full_snapshot,
+        "the replacement generation is served a complete image"
+    );
+    assert_eq!(projection.capacity, 3);
+    assert_eq!(projection.rows.len(), 3);
+
+    // Once the GPU state owns the replacement generation, the extracted delta
+    // is kept as-is instead of being reprojected from the registry.
+    let runtime = prism_render_runtime::RenderRuntime::headless(
+        NullInstance::new(),
+        rhi::Extent3d::new_2d(1, 1),
+    )
+    .expect("null runtime");
+    let prepared = projection.clone();
+    world
+        .resource_mut::<crate::NativeGeometryGpuState>()
+        .prepare(&runtime, &prepared)
+        .expect("full upload on the replacement generation");
+    let before = world.resource::<crate::ExtractedNativeGeometry>().clone();
+    refresh_native_geometry_for_replacement(&mut world, 1).expect("no reprojection needed");
+    assert_eq!(
+        world.resource::<crate::ExtractedNativeGeometry>(),
+        &before,
+        "a native state that owns the generation does not force a reprojection"
+    );
+}

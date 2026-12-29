@@ -335,9 +335,21 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
         .expect("transform") = Transform::from_xyz(-0.75, 0.0, 0.0);
 
     let mut saw_recovering = false;
+    let mut replayed_transform = false;
     let mut rebuilt = false;
+    let mut lost_events = 0;
+    let mut restored_events = 0;
     for _ in 0..24 {
         app.update();
+        // Lifecycle events live in a two-frame double buffer and the main world
+        // forwards the render-side outcome one frame after it happens, so they
+        // are latched per frame instead of read once after the loop.
+        lost_events += lost
+            .read(app.world().resource::<Events<DeviceLost>>())
+            .count();
+        restored_events += restored
+            .read(app.world().resource::<Events<DeviceRestored>>())
+            .count();
         if app.world().resource::<DeviceRecoveryStatus>().recovering {
             saw_recovering = true;
             assert_eq!(
@@ -353,6 +365,10 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
             .next()
             .is_some();
         let transforms = render.world.resource::<RenderTransforms>();
+        // `TransformUploadStats` describes one preparation, so the replay
+        // upload is only observable on the recovery frame itself, one frame
+        // before the main-world status publishes `!recovering`.
+        replayed_transform |= transforms.stats().uploaded_bytes == crate::transforms::STRIDE as u64;
         // Recovery frames intentionally skip the whole Render schedule
         // (`systems.rs` `drive_render_schedule` returns before
         // `run_schedule(Render)` while `recover_before_render` reports work),
@@ -365,7 +381,6 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
             .device_generation()
             == 1
             && ready
-            && transforms.stats().uploaded_bytes == 48
             && !app.world().resource::<DeviceRecoveryStatus>().recovering
             && *app.world().resource::<AppLifecycle>() == AppLifecycle::Running
         {
@@ -378,16 +393,14 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
         "recovery rebuilt resources before normal rendering resumed"
     );
     assert!(saw_recovering, "the real callback entered App Recovering");
-    assert_eq!(
-        lost.read(app.world().resource::<Events<DeviceLost>>())
-            .count(),
-        1
+    assert!(
+        replayed_transform,
+        "recovery replayed the latest transform onto the replacement device"
     );
+    assert_eq!(lost_events, 1, "the loss is published exactly once");
     assert_eq!(
-        restored
-            .read(app.world().resource::<Events<DeviceRestored>>())
-            .count(),
-        0
+        restored_events, 1,
+        "the update that resumes rendering publishes DeviceRestored once"
     );
     assert_eq!(
         app.get_sub_app(RenderApp)
@@ -437,7 +450,8 @@ fn gpu_recovery_rebuilds_resources_and_restores_pixels() {
         restored
             .read(app.world().resource::<Events<DeviceRestored>>())
             .count(),
-        1
+        0,
+        "DeviceRestored is not published twice"
     );
     let render = app.get_sub_app(RenderApp).expect("render sub-app");
     let runtime = render
@@ -585,6 +599,15 @@ fn gpu_recovery_rebuilds_native_lighting_bundle_and_restores_output() {
     assert_eq!(runtime.runtime().device_generation(), 1);
     assert!(runtime.runtime().wait_idle());
 
+    // The update that resumes rendering submits a frame before the native
+    // lighting composite for the replacement bundle is recorded, so the
+    // composited artifact is only readable on the following frame.
+    app.update();
+    let render = app.get_sub_app(RenderApp).expect("render sub-app");
+    let runtime = render
+        .world
+        .resource::<RenderRuntimeResource<WgpuInstance>>();
+    assert!(runtime.runtime().wait_idle());
     let recovered_hdr = read_composited_native_lighting(&render.world);
     assert_eq!(
         old_hdr, recovered_hdr,
