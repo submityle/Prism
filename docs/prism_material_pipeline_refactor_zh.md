@@ -4561,6 +4561,64 @@ revision、会把预览标脏，而不是只改一个 UI 标志。
 没有新增按身份的参数 API；③ 文档里没有“身份 → 名字”的历史表，改名不迁移绑定（绑定的是身份而非名字，
 所以改名不影响绑定，但改名本身仍有既有的重名规则）。
 
+#### 17.7.62 L23：AAA 材质预设库（2026-12-29）
+
+前面十来个切片一直在补单项能力：薄膜、光谱、glint、各向异性、法线方差、绝对介质栈、状态绑定。
+但“能力都在、却没人拼得出一块像样材质”是真实的可用性问题——作者要手写四五层、把 IOR 链对齐、
+给每层挑对参数，才知道能出什么。本轮把这些能力拼成一组可复用、可验证的预设，并且坚持一个原则：
+**预设不是第二种材质表示**。
+
+##### 17.7.62.1 一个预设就是一个普通层栈
+
+`MaterialPreset::build()` 只经公共作者 API 返回普通 [`LayerStack`]，因此预设构建出来的东西和手写
+的栈完全同权：可编辑、可序列化、可预演、可撤销、可发布。`LayerStack::from_preset(preset)` 是同一条
+路径的第二个入口（断言两者等价）。预设模块自己只加三样东西：
+
+① 稳定目录：`MaterialPreset::{ALL, name, description}`，`name` 是稳定 tag，直接进编辑器动作键
+`material:preset:{tag}` 与清单，改名即破坏性变更；
+② 物理门禁：`MaterialPreset::check()` = `build()` + `check_layer_stack()`，重新推导绝对 IOR 链
+（相邻界面 `eta_a == 上一层 eta_b`，相对容差 `1e-4`）、重跑每个膜的 0..=1 能量界、
+并用 `LayerStack::to_medium_stack()` 真正重建绝对介质栈——所以“看起来合理”的参数链过不了门禁；
+③ 机器可查的报告 `PresetReport`：报告里 film / glint / anisotropy / normal variance 的计数
+**从 lowering 后的 `OpticalProgram` 元数据重新数**，不是读作者参数——预设写了但 lowering 静默丢掉的
+参数会变成测试失败，而不是文档 bug。
+
+##### 17.7.62.2 六个预设与它们真正用到的能力
+
+| 预设 | 层数 | 实际能力（从 program 元数据数出） | 关键结构（自上而下） |
+| --- | --- | --- | --- |
+| `automotive_paint` | 4 | 2 薄膜 + 1 glint + 2 法线方差 | clearcoat 1.0→1.52 r0.03 膜1.38/180nm；base_coat 1.52→1.62 r0.22 glint d0.32 s0.30 吸收[0.35,0.05,0.04]；flake_layer 1.62→1.80 r0.38 nv0.12 膜1.62/420nm；substrate 1.80→1.44；光谱模式 |
+| `brushed_metal` | 4 | 2 各向异性 + 2 法线方差 | clear_lacquer 1.0→1.52 r0.04；brush_coarse 1.52→1.58 r0.62 nv0.10 aniso0.85 rot0.55；brush_fine 1.58→1.66 r0.34 nv0.05 aniso0.65 rot0.55；substrate |
+| `frosted_glass` | 3 | 吸收体 + 非真空外部介质 + 2 法线方差 | frost_surface 1.0→1.52 r0.85 nv0.45；glass_body 1.52→1.52 r0.06 吸收[0.42,0.10,1.10] 厚5e-3；substrate 1.52→1.0 与外部介质匹配；外部介质 (1.0,[0.008,0.004,0.002],0.02) |
+| `car_paint_flakes` | 4 | 2 薄膜 + 1 glint + 2 法线方差 | 与 automotive_paint 同构但更强：clearcoat r0.02；base_coat r0.30 glint d0.72 s0.22；flake_layer 1.62→1.85 nv0.18 膜1.62/520nm |
+| `skin_like` | 5 | 1 薄膜 + 4 法线方差 + 埋入吸收 | sebum_film 1.0→1.42 膜1.40/220nm；stratum_corneum 1.42→1.40；epidermis 1.40→1.36 吸收[8.0,3.5,2.2]；dermis 1.36→1.36 吸收[12.0,9.0,7.0] 厚1.5e-3；substrate |
+| `snow` | 3 | 2 glint + 2 法线方差 | fresh_powder 1.0→1.31 r0.92 nv0.55 glint d0.45 s0.18 厚8e-3；wind_packed 1.31→1.35 r0.72 nv0.32 glint d0.12 s0.30 厚3e-2；substrate 1.35→1.31 |
+
+全部预设共用 schema 4、graph `"material"` 与默认 `OpticalBudget`；承受预演的六个 bound 源码都 `< 64 KiB`
+（最宽 63414 B，`frosted_glass` 最省）。
+
+##### 17.7.62.3 一次预设装载就是一次可撤销编辑
+
+`LayerStackEdit::ApplyPreset { preset }` 是唯一会同时改写全部层、基底、外部介质与薄膜模式的编辑，
+但它仍走共享的校验路径：预设先在面板里 `build()` 成功、再交给 `AuthoringSession::apply_layer_stack`
+整体替换，因此装载要么完整生效、要么完全不生效。`LayerStackWorkbench::load_preset()` 只是
+`apply_edit(LayerStackEdit::preset(..))` 的薄封装，所以 revision 递增、redo 清空、撤销历史里
+一步可回退、已记录的验证被标 stale——和手工替换完全一致。
+
+##### 17.7.62.4 编辑器
+
+面板底部新增一行 `preset: <六个 132px 按钮>`，动作键 `material:preset:{tag}`；装载成功时状态行
+`loaded preset automotive_paint (4 layers, film spectral, revision 5)`，失败时 `error:` 开头且不 panic，
+未知 tag 直接拒绝。这一行放在 `build()` 末尾是有意的：面板内容是底部锚定的，把预设行插到工具栏下方
+会把第二层的 `coat:up` 按钮挤出 900 px 窗口的裁剪区，既有命中测试会连带失败。
+
+##### 17.7.62.5 已知限制
+
+① 预设只是程序内目录，没有外部清单/文件格式，也没有“用户自定义预设”的持久化；
+② 预设的物理性靠门禁（IOR 链、能量界、介质栈重建）保证，没有与参考 PT 逐条对拍的整图证据；
+③ `frosted_glass` 的玻璃体厚度是 5 mm 量级的吸收片，不是体积散射介质（各向同性散射仍未接入分层传输）；
+④ 预设没有版本/迁移机制：一旦参数或层级结构变化，旧清单里的 tag 仍能装载但语义会漂移。
+
 ### 17.8 核心分层之后的次时代升级路线
 
 > **定位**：本节是本次重构完成后的正式增强路线，不替代 L0–L3 核心交付，也不把远期能力写成当前已实现。核心分层完成后，优先提升多尺度真实感、复杂介质、时空稳定性和生产可验证性，而不是无上限增加节点数量。

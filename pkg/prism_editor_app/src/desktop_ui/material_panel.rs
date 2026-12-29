@@ -20,8 +20,8 @@ use prism_render_material_authoring::{
     LayerParameterValue, LayerSpec, LayerStack, LayerStackError, LayerStackPreview,
     LayerStackPublishError, LayerStackPublishRejection, LayerStackValidationIssue,
     LayerStackValidationOptions, LayerStackValidationReport, LayerStackValidationStatus,
-    LayerStackWorkbench, LayerStackWorkbenchLayer, StateBinding, StateBindingPrecedence,
-    StateBindingSet, SurfaceIdentity,
+    LayerStackWorkbench, LayerStackWorkbenchLayer, MaterialPreset, StateBinding,
+    StateBindingPrecedence, StateBindingSet, SurfaceIdentity,
     MAX_IDENTITY_BYTES,
 };
 use prism_render_shading::layered::LayeredSurfaceProvider;
@@ -41,6 +41,11 @@ const VALIDATE_KEY: &str = "material:validate";
 const PUBLISH_KEY: &str = "material:publish";
 /// Prefix of the publish action that also selects a directory for the run.
 const PUBLISH_DIR_PREFIX: &str = "material:publish:";
+/// Prefix of the one-click preset load, followed by the preset's stable tag.
+///
+/// The row is generated from [`MaterialPreset::ALL`], so a new catalogue entry
+/// gains its action key without touching this panel.
+const PRESET_PREFIX: &str = "material:preset:";
 /// Manifest format version written next to every published XML export.
 const PUBLISH_MANIFEST_VERSION: u32 = 1;
 /// Panel status for a publish run without any recorded validation.
@@ -786,6 +791,32 @@ impl MaterialLayerStackPanel {
         self.set_film_spectrum(next)
     }
 
+    /// Loads a built-in AAA preset, replacing the whole authored stack.
+    ///
+    /// This is the one panel action that rewrites every layer, the substrate,
+    /// the exterior medium and the film mode at once. It still runs through the
+    /// workbench, so it advances the revision, enters the undo history as a
+    /// single step, clears redo and marks a recorded validation stale exactly
+    /// like a hand-authored replacement would. A preset that cannot be built
+    /// leaves the book unchanged and reports a readable status, never a panic.
+    fn load_preset(&mut self, preset: MaterialPreset) -> Result<(), String> {
+        let revision = self
+            .workbench
+            .load_preset(preset)
+            .map_err(|error| error.to_string())?;
+        let stack = self
+            .workbench
+            .layer_stack()
+            .map_err(|error| error.to_string())?;
+        self.status = format!(
+            "loaded preset {} ({} layers, film {}, revision {revision})",
+            preset.name(),
+            stack.layer_count(),
+            film_spectrum_label(stack.film_spectrum()),
+        );
+        Ok(())
+    }
+
     fn declare_exterior(&mut self) -> Result<(), String> {
         if self.exterior_medium()?.is_some() {
             self.status = "exterior medium is already declared".into();
@@ -1193,7 +1224,6 @@ impl DesktopPanel for MaterialLayerStackPanel {
             bindings.push((key.to_owned(), UiTrigger::Activate));
         }
         root = root.child(toolbar);
-
         root = root.child(Element::text(format!("status: {}", self.status)));
         root = root.child(Element::text(format!(
             "stack: {} graph={} layers={} revision={} dirty={} selected={}",
@@ -1604,6 +1634,25 @@ impl DesktopPanel for MaterialLayerStackPanel {
         if let Some(error) = &self.validation_error {
             root = root.child(Element::text(format!("validation error: {error}")));
         }
+
+        // Built-in AAA presets: one action key per catalogue entry. A load
+        // replaces the whole authored stack, so it is grouped with the other
+        // whole-document actions at the end of the panel body instead of
+        // shifting the layer rows the author is working in.
+        let mut preset_row = Element::box_()
+            .style(StyleProp::FlexDirection, StyleValue::keyword(Keyword::Row))
+            .style(StyleProp::AlignItems, StyleValue::keyword(Keyword::Center))
+            .style(StyleProp::ColumnGap, StyleValue::px(6.0))
+            .child(Element::text(format!(
+                "preset: {}",
+                preset_catalogue_line()
+            )));
+        for preset in MaterialPreset::ALL {
+            let key = preset_key(preset);
+            preset_row = preset_row.child(button(&key, preset.name(), 132.0));
+            bindings.push((key, UiTrigger::Activate));
+        }
+        root = root.child(preset_row);
         Ok(DesktopPanelView {
             element: root,
             bindings,
@@ -1645,6 +1694,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             ExteriorField(&'static str),
             SpectralToggle,
             Spectral(FilmSpectrum),
+            Preset(MaterialPreset),
             StateTimeUp,
             StateTimeDown,
             StateTime,
@@ -1676,6 +1726,11 @@ impl DesktopPanel for MaterialLayerStackPanel {
                         return Err(format!("unknown material panel target: {target}"));
                     }
                     Action::Publish(Some(PathBuf::from(rest)))
+                } else if let Some(tag) = target.strip_prefix(PRESET_PREFIX) {
+                    match preset_by_tag(tag) {
+                        Some(preset) => Action::Preset(preset),
+                        None => return Err(format!("unknown material panel target: {target}")),
+                    }
                 } else if let Some(rest) = target.strip_prefix("material:exterior:") {
                     match rest {
                         "declare" => Action::ExteriorDeclare,
@@ -1858,6 +1913,7 @@ impl DesktopPanel for MaterialLayerStackPanel {
             }
             Action::SpectralToggle => self.toggle_film_spectrum(),
             Action::Spectral(spectrum) => self.set_film_spectrum(spectrum),
+            Action::Preset(preset) => self.load_preset(preset),
             Action::StateTimeUp => self.step_state_time(STATE_TIME_STEP_MS as i64),
             Action::StateTimeDown => self.step_state_time(-(STATE_TIME_STEP_MS as i64)),
             Action::StateAdd => self.add_state_binding(),
@@ -1912,6 +1968,27 @@ fn layer_key(id: &str) -> String {
 
 fn action_key(id: &str, action: &str) -> String {
     format!("material:layer:{id}:{action}")
+}
+
+/// Action key that loads one built-in preset.
+fn preset_key(preset: MaterialPreset) -> String {
+    format!("{PRESET_PREFIX}{}", preset.name())
+}
+
+/// Resolves a preset tag back to its catalogue entry.
+fn preset_by_tag(tag: &str) -> Option<MaterialPreset> {
+    MaterialPreset::ALL
+        .into_iter()
+        .find(|preset| preset.name() == tag)
+}
+
+/// The preset legend rendered in the panel's preset row.
+fn preset_catalogue_line() -> String {
+    MaterialPreset::ALL
+        .iter()
+        .map(|preset| preset.name())
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 fn unique_layer_id(stack: &LayerStack, base: &str) -> String {
@@ -2994,5 +3071,102 @@ mod exterior_and_cost_tests {
             panel.layer_stack().expect("stack").film_spectrum(),
             FilmSpectrum::Spectral
         );
+    }
+
+    #[test]
+    fn preset_row_lists_the_whole_catalogue() {
+        let mut panel = panel();
+        let text = view_text(&mut panel);
+        assert!(
+            text.contains("preset: automotive_paint | brushed_metal | frosted_glass | car_paint_flakes | skin_like | snow"),
+            "preset row text: {text}"
+        );
+        let view = panel.build().expect("panel builds");
+        for preset in MaterialPreset::ALL {
+            let key = preset_key(preset);
+            assert!(
+                view.bindings
+                    .iter()
+                    .any(|(bound, trigger)| *bound == key && *trigger == UiTrigger::Activate),
+                "{key} must be an Activate binding"
+            );
+        }
+    }
+
+    #[test]
+    fn activating_a_preset_replaces_the_stack_in_one_undoable_edit() {
+        let mut panel = panel();
+        let before = panel.layer_stack().expect("stack");
+        assert_eq!(before.layer_count(), 1);
+        let revision = panel.workbench.revision();
+
+        activate(&mut panel, "material:preset:brushed_metal");
+
+        let loaded = panel.layer_stack().expect("stack");
+        assert_eq!(loaded.name(), "brushed_metal");
+        assert_eq!(loaded.layer_count(), 4);
+        assert!(
+            panel.workbench.is_dirty(),
+            "a preset load marks the panel dirty"
+        );
+        assert_eq!(panel.workbench.revision(), revision + 1);
+        assert!(
+            panel.status.contains("loaded preset brushed_metal"),
+            "status: {}",
+            panel.status
+        );
+        assert!(panel.status.contains("4 layers"), "status: {}", panel.status);
+
+        activate(&mut panel, UNDO_KEY);
+        let restored = panel.layer_stack().expect("stack");
+        assert_eq!(restored.layer_count(), 1, "undo restores the single layer");
+        assert_eq!(restored.name(), before.name());
+    }
+
+    #[test]
+    fn activating_a_preset_keeps_the_declared_exterior_and_film_mode() {
+        let mut panel = panel();
+        activate(&mut panel, "material:preset:frosted_glass");
+        let stack = panel.layer_stack().expect("stack");
+        assert!(stack.exterior_medium().is_some(), "glass declares exterior");
+        assert_eq!(stack.film_spectrum(), FilmSpectrum::ThreeChannel);
+        assert!(panel.status.contains("film three-channel"));
+
+        activate(&mut panel, "material:preset:automotive_paint");
+        let stack = panel.layer_stack().expect("stack");
+        assert_eq!(stack.film_spectrum(), FilmSpectrum::Spectral);
+        assert!(stack.exterior_medium().is_none(), "paint keeps vacuum");
+    }
+
+    #[test]
+    fn unknown_preset_target_is_rejected_without_panicking() {
+        let mut panel = panel();
+        let before = panel.layer_stack().expect("stack").clone();
+        let error = panel
+            .event("material:preset:not_a_preset", &UiEvent::Activate)
+            .expect_err("an unknown preset tag is not a target");
+        assert!(error.contains("unknown material panel target"), "{error}");
+        assert_eq!(panel.layer_stack().expect("stack"), before);
+        let error = panel
+            .event("material:preset:", &UiEvent::Activate)
+            .expect_err("an empty preset tag is not a target");
+        assert!(error.contains("unknown material panel target"), "{error}");
+    }
+
+    #[test]
+    fn preset_target_reports_a_wrong_event_in_the_status_line() {
+        let mut panel = panel();
+        let before = panel.layer_stack().expect("stack").clone();
+        panel
+            .event("material:preset:snow", &UiEvent::Commit {
+                value: ActionValue::text("x").expect("valid text value"),
+            })
+            .expect("a wrong event is reported, not raised");
+        assert!(
+            panel.status.contains("expected Activate"),
+            "status: {}",
+            panel.status
+        );
+        assert_eq!(panel.layer_stack().expect("stack"), before);
     }
 }

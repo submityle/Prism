@@ -4479,3 +4479,38 @@ GPU 对拍数字：`[film] tested=12 max_abs=0.003877 max_rel=0.000762`（6 个�
    以 `error:` 开头且含 `L1`，行显示 `layer L1 (removed)`，不含 `layer L2`，clear 可恢复）。
 8. 限制：undo/redo 会重置身份高水位（被撤销编辑里的身份可能再次分配）；workbench 仍以层 id 字符串
    选择，无按身份的参数 API；文档不持久化高水位。
+
+## 8.80 2026-12-29 L23 AAA 材质预设库
+
+| 项 | 结果 |
+| --- | --- |
+| 代码落点 | 新增 `pkg/prism_render_material_authoring/src/presets.rs`（1489 行）与 `tests/presets.rs`（578 行，13 测试）；`lib.rs` +5 行导出；`session.rs` +21/−2（`LayerStackEdit::ApplyPreset` 与 `preset()`）；`layer_stack_workbench.rs` +10（`load_preset`）；`material_panel.rs` +180/−4（预设行、`material:preset:{tag}`、`load_preset`、5 个面板测试） |
+| authoring 测试 | `-p prism_render_material_authoring --lib --tests` **276 passed / 0 failed**（19 个二进制，基线 263，+13） |
+| editor 测试 | `-p prism_editor_app --lib` **128 passed / 0 failed**（基线 123，+5） |
+| 提交 | 见下一笔提交（6 文件） |
+
+1. 预设目录：`MaterialPreset::{AutomotivePaint, BrushedMetal, FrostedGlass, CarPaintFlakes, SkinLike, Snow}`，
+   `ALL` 为 6 项，`name()` 是稳定 tag（`automotive_paint` 等），`description()` 非空（测试断言）。
+2. 能力是数出来的，不是声明的：`preset_capabilities_are_present_in_the_lowered_program`
+   先比对 `PresetReport`，再独立从 `program.interface_film/interface_glint/interface_anisotropy/
+   interface_normal_variance` 重数一遍；六个预设的 film/glint/anisotropy/normal variance 计数分别为
+   (2,1,0,2)、(0,0,2,2)、(0,0,0,2)、(2,1,0,2)、(1,0,0,4)、(0,2,0,2)。
+3. 物理门禁：`every_preset_builds_and_passes_all_invariants` 断言 6 个预设 `build()` + `check()` 全通过，
+   门禁内含绝对 IOR 链推导（`eta_a == 上一层 eta_b`，相对容差 `1e-4`）、每个膜的 4 个入射角
+   (`cos = 1.0/0.6/0.35/0.15`) 上 R、T 都落在 `0..=1`、以及 `LayerStack::to_medium_stack()` 重建成功。
+4. 序列化：`preset_xml_round_trip_preserves_the_report` 走 `to_xml()` → `from_xml()` → `check_layer_stack`，
+   层数、film/glint/anisotropy/方差计数、薄膜模式、外部介质逐字段相等。
+5. 预算：`preset_preview_stays_inside_the_bound_source_budget` 断言 6 个预设的 bound 源码均 `< 64 KiB`
+   （最宽 63414 B）、`response_source`/`coverage_source`/`parameter_layout` 均 `Some`。
+6. 数值：`automotive_paint_film_changes_the_reflection_response` 用法向入射、1.0→1.52 的界面实测
+   无膜（`ThinFilm::new(1.38, 0.0)` 退化膜）反射率 `0.042579994`（三通道相同，与裸 Fresnel 差 < 1e-5），
+   有膜（1.38/180 nm）`[0.029165005, 0.03997024, 0.039576348]`，最大逐通道差 `0.01341`；
+   `removing_the_film_changes_the_interface_topology_hash` 断言 `film_thickness = 0` 后 `topology_hash` 改变。
+7. 编辑语义：`loading_a_preset_is_one_undoable_edit` 断言一次 `load_preset` 只推进 revision 1、置 dirty、
+   `undo` 恢复原文档；`invalid_preset_parameters_are_rejected` 用 `PresetOverrides` 注入 NaN IOR、
+   负厚度等，全部被拒且不产生部分栈；`from_preset_matches_build` 断言两个入口等价。
+8. 编辑器：`preset_row_lists_the_whole_catalogue`、`activating_a_preset_replaces_the_stack_in_one_undoable_edit`、
+   `activating_a_preset_keeps_the_declared_exterior_and_film_mode`、`unknown_preset_target_is_rejected_without_panicking`、
+   `preset_target_reports_a_wrong_event_in_the_status_line` 全绿。
+9. 限制：预设只是程序内目录（无文件清单、无用户自定义持久化）；只有门禁级物理证据，没有整图 PT 对拍；
+   `frosted_glass` 是吸收片而非体积散射介质；预设无版本/迁移机制。

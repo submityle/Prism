@@ -69,6 +69,7 @@ use crate::layer_stack_validation::{
 use crate::session::{AuthoringEditError, AuthoringSession, LayerStackEdit};
 use crate::Document;
 use crate::ExteriorMedium;
+use crate::MaterialPreset;
 
 /// Version of the headless workbench diagnostic view contract.
 ///
@@ -559,6 +560,15 @@ impl LayerStackWorkbench {
         spectrum: FilmSpectrum,
     ) -> Result<u64, AuthoringEditError> {
         self.apply_edit(LayerStackEdit::SetFilmSpectrum { spectrum })
+    }
+
+    /// Loads a built-in AAA preset, replacing the whole stack.
+    ///
+    /// The load is one normal stack edit: it bumps the revision, clears redo,
+    /// enters the undo history as a single step and marks a recorded validation
+    /// stale, exactly like a hand-authored replacement would.
+    pub fn load_preset(&mut self, preset: MaterialPreset) -> Result<u64, AuthoringEditError> {
+        self.apply_edit(LayerStackEdit::preset(preset))
     }
 
     /// Undoes the last successful edit and marks a recorded validation stale.

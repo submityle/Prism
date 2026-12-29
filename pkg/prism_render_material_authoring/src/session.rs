@@ -7,7 +7,7 @@ use prism_render_material::spectral::FilmSpectrum;
 use crate::{
     export_materialx, parse_materialx, validate_document, AuthoringError, Connection, Document,
     ExteriorMedium, Input, LayerParameter, LayerParameterValue, LayerSpec, LayerStack,
-    LayerStackError, SurfaceIdentity, TypedValue,
+    LayerStackError, MaterialPreset, SurfaceIdentity, TypedValue,
 };
 
 /// One validated layer-stack mutation an editor can apply to an authored document.
@@ -66,6 +66,18 @@ pub enum LayerStackEdit {
         /// Film evaluation mode to apply.
         spectrum: FilmSpectrum,
     },
+    /// Replace the whole layer stack with a built-in AAA preset.
+    ///
+    /// This is the only edit that rewrites every layer, the substrate, the
+    /// exterior medium and the film mode at once. It still goes through the
+    /// shared validating path — the preset stack is built through the public
+    /// authoring API and re-validated before it replaces the document — so a
+    /// preset load is a single undoable step that can never leave a partially
+    /// applied stack behind.
+    ApplyPreset {
+        /// Preset to load.
+        preset: MaterialPreset,
+    },
     /// Set one validated parameter on a layer.
     SetParameter {
         /// Stable layer identity.
@@ -88,6 +100,12 @@ impl LayerStackEdit {
     #[must_use]
     pub fn remove(id: impl Into<String>) -> Self {
         Self::RemoveLayer { id: id.into() }
+    }
+
+    /// Convenience constructor for loading a built-in preset.
+    #[must_use]
+    pub const fn preset(preset: MaterialPreset) -> Self {
+        Self::ApplyPreset { preset }
     }
 }
 
@@ -469,6 +487,7 @@ fn apply_layer_stack_edit(
             None => stack.clear_exterior_medium(),
         },
         LayerStackEdit::SetFilmSpectrum { spectrum } => stack.set_film_spectrum(spectrum),
+        LayerStackEdit::ApplyPreset { preset } => stack = preset.build()?,
         LayerStackEdit::SetParameter {
             layer,
             parameter,

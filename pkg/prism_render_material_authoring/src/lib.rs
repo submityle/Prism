@@ -30,6 +30,7 @@ pub mod layer_stack_workbench;
 pub mod medium_stack;
 mod optical_reference;
 mod parse;
+mod presets;
 mod procedural;
 mod reduction;
 mod reference;
@@ -89,6 +90,10 @@ pub use optical_reference::{
     TerminalResponseResolver,
 };
 pub use parse::parse_materialx;
+pub use presets::{
+    check_layer_stack, preset_profile, MaterialPreset, PresetError, PresetInvariant,
+    PresetOverrides, PresetReport,
+};
 pub use procedural::{bake_procedural_graph, lower_procedural_graph, ProceduralGraphError};
 pub use reduction::MaterialOpenPbrReduction;
 pub use reference::{
