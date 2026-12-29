@@ -8,9 +8,7 @@ use prism_physics_core::collider::compound::CompoundLeafPolicy;
 use prism_physics_core::collider::{CompoundChild, PhysicsMaterial};
 use prism_physics_core::math::transform::Isometry;
 use prism_physics_core::query::QueryFilter;
-use prism_physics_core::reduced::articulation::handoff::{
-    ArticulationHandoffError, UnsupportedJointPolicy,
-};
+use prism_physics_core::reduced::articulation::handoff::ArticulationHandoffError;
 use prism_physics_core::reduced::{
     ArticulationBase, ArticulationColliderDesc, ArticulationColliderId, ArticulationHandle,
     ArticulationJoint, ArticulationLink, SpatialInertia, SpatialTransform,
@@ -36,7 +34,7 @@ struct Fixture {
     config: ArticulationBinding,
 }
 
-fn fixture(base: ArticulationBase, unsupported: bool) -> Fixture {
+fn fixture(base: ArticulationBase, unusable_attachment: bool) -> Fixture {
     let mut app = App::new();
     let step = Duration::from_millis(10);
     app.set_time_update_strategy(TimeUpdateStrategy::ManualDelta(step))
@@ -63,10 +61,6 @@ fn fixture(base: ArticulationBase, unsupported: bool) -> Fixture {
             inertia,
             joint: ArticulationJoint::revolute(Vec3::Z),
         });
-    }
-    if unsupported {
-        // Link 0 survives the break at link 1: its extra policy rejects handoff.
-        config.links[0].joint.damping = 0.5;
     }
     let owner = app.world_mut().spawn((config.clone(),));
     app.update();
@@ -115,6 +109,20 @@ fn fixture(base: ArticulationBase, unsupported: bool) -> Fixture {
             let id = physics.attach_articulation_collider(desc.clone()).unwrap();
             attachments.push((id, desc));
         }
+    }
+    if unusable_attachment {
+        // Reduced `damping` and `armature` now convert, so the atomic handoff
+        // rejection is exercised with an attachment the maximal side cannot
+        // express: a plane whose normal is not unit length is a typed
+        // `InvalidColliderGeometry`. Do not restore the old damping fixture.
+        let invalid = physics.shapes.insert(ColliderShape::Plane {
+            normal: Vec3::new(2.0, 0.0, 0.0),
+            offset: 0.0,
+        });
+        let (id, desc) = attachments.first_mut().unwrap();
+        desc.shape = invalid;
+        assert!(physics.articulation_colliders.remove(*id));
+        *id = physics.attach_articulation_collider(desc.clone()).unwrap();
     }
     let source_poses = physics
         .articulations
@@ -461,24 +469,41 @@ fn failed_multi_attachment_handoff_retains_all_sources_and_retries_without_parti
             .any(|issue| issue.entity == Some(f.owner)
                 && issue.issue
                     == ArticulationIssue::HandoffFailed(
-                        ArticulationHandoffError::UnsupportedJointPolicy(
-                            UnsupportedJointPolicy::ViscousDamping { link: 0 }
-                        )
+                        ArticulationHandoffError::InvalidColliderGeometry { link: None }
                     )));
         f.app.update();
     }
-    // Match the existing handoff retry API: repair the stopped core runtime
-    // in-place; preserve its generational identity and every attachment ID.
-    let mut config = f.config.clone();
-    config.links[0].joint.damping = 0.0;
-    let mut repaired = config.build().unwrap();
-    repaired.break_joint(1).unwrap();
-    *f.app
+    // Replace the unusable attachment and retry, preserving the core runtime
+    // generation. Attachments register only on an intact model, so the retried
+    // tree is staged unbroken and broken again; no ECS authoring round trip.
+    let (old_id, mut desc) = f.attachments[0].clone();
+    desc.shape = f.nested;
+    {
+        let mut physics = f.app.world_mut().resource_mut::<PhysicsWorldResource>();
+        assert!(physics.articulation_colliders.remove(old_id));
+        *physics.articulations.get_mut(f.source).unwrap() = f.config.build().unwrap();
+    }
+    let new_id = f
+        .app
+        .world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .attach_articulation_collider(desc.clone())
+        .unwrap();
+    f.attachments[0] = (new_id, desc);
+    // The replacement gets a fresh identity; restore the ascending order the
+    // report uses inside each body's pair so the recorded sources line up.
+    for pair in f.attachments.chunks_mut(2) {
+        pair.sort_by_key(|(id, _)| *id);
+    }
+    assert!(f
+        .app
         .world_mut()
         .resource_mut::<PhysicsWorldResource>()
         .articulations
         .get_mut(f.source)
-        .unwrap() = repaired;
+        .unwrap()
+        .break_joint(1)
+        .is_some());
     f.app.update();
     let converted = view(&f);
     assert_adopted(&f, &converted);

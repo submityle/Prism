@@ -5,9 +5,7 @@ use glam::{Mat3, Quat, Vec3};
 use prism_app::{App, FixedUpdate, TimeUpdateStrategy};
 use prism_ecs::prelude::*;
 use prism_physics_core::math::transform::Isometry;
-use prism_physics_core::reduced::articulation::handoff::{
-    ArticulationHandoffError, UnsupportedJointPolicy,
-};
+use prism_physics_core::reduced::articulation::handoff::ArticulationHandoffError;
 use prism_physics_core::reduced::{
     ArticulationBase, ArticulationColliderDesc, ArticulationHandle, ArticulationJoint,
     ArticulationLink, JointMotor, SpatialInertia, SpatialTransform,
@@ -466,20 +464,27 @@ fn authoring_edits_do_not_rebuild_but_remove_readd_starts_new_lifetime() {
 }
 
 #[test]
-fn unsupported_surviving_policy_fails_without_allocating_and_retries() {
+fn unrepresentable_attachment_fails_without_allocating_and_retries() {
     let mut app = app();
-    let mut config = authored();
-    config.links[0].joint.damping = 0.5;
-    let (owner, handle) = source(&mut app, config);
-    let shape = app
-        .world_mut()
-        .resource_mut::<PhysicsWorldResource>()
-        .shapes
-        .insert(ColliderShape::Sphere { radius: 0.1 });
+    // Reduced `damping` and `armature` now convert instead of rejecting, so the
+    // atomic-failure path is exercised by an attachment the maximal side cannot
+    // express: a plane whose normal is not unit length is a typed
+    // `InvalidColliderGeometry`. Do not restore the old damping fixture.
+    let (owner, handle) = source(&mut app, authored());
+    let (shape, invalid) = {
+        let mut physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        (
+            physics.shapes.insert(ColliderShape::Sphere { radius: 0.1 }),
+            physics.shapes.insert(ColliderShape::Plane {
+                normal: Vec3::new(2.0, 0.0, 0.0),
+                offset: 0.0,
+            }),
+        )
+    };
     let attachment = app
         .world_mut()
         .resource_mut::<PhysicsWorldResource>()
-        .attach_articulation_collider(ArticulationColliderDesc::new(handle, Some(1), shape))
+        .attach_articulation_collider(ArticulationColliderDesc::new(handle, Some(1), invalid))
         .unwrap();
     let count = app.world().entity_count();
     break_tree(&mut app, handle);
@@ -504,13 +509,13 @@ fn unsupported_surviving_policy_fails_without_allocating_and_retries() {
     let physics = app.world().resource::<PhysicsWorldResource>();
     assert_eq!(physics.bodies.len(), 0);
     assert_eq!(physics.joints.len(), 0);
-    let expected_attachment = ArticulationColliderDesc::new(handle, Some(1), shape);
+    let expected_attachment = ArticulationColliderDesc::new(handle, Some(1), invalid);
     assert_eq!(
         physics.articulation_colliders.get(attachment),
         Some(&expected_attachment),
-        "a stopped broken tree still owns its geometry when handoff rejects a surviving policy"
+        "a stopped broken tree still owns its geometry when handoff rejects the attachment"
     );
-    assert_eq!(physics.shapes.len(), 1);
+    assert_eq!(physics.shapes.len(), 2);
     assert_eq!(app.world().entity_count(), count);
     assert!(app
         .world()
@@ -520,12 +525,10 @@ fn unsupported_surviving_policy_fails_without_allocating_and_retries() {
         .any(|d| d.entity == Some(owner)
             && d.issue
                 == ArticulationIssue::HandoffFailed(
-                    ArticulationHandoffError::UnsupportedJointPolicy(
-                        UnsupportedJointPolicy::ViscousDamping { link: 0 }
-                    )
+                    ArticulationHandoffError::InvalidColliderGeometry { link: Some(1) }
                 )));
     // Another complete fixed step must neither prune the attachment nor allocate
-    // a partial replacement while the same unsupported policy is still present.
+    // a partial replacement while the same unusable attachment is still present.
     app.update();
     let physics = app.world().resource::<PhysicsWorldResource>();
     assert_eq!(
@@ -534,21 +537,34 @@ fn unsupported_surviving_policy_fails_without_allocating_and_retries() {
     );
     assert_eq!(physics.bodies.len(), 0);
     assert_eq!(physics.joints.len(), 0);
-    assert_eq!(physics.shapes.len(), 1);
+    assert_eq!(physics.shapes.len(), 2);
     assert_eq!(app.world().entity_count(), count);
-    // Repair through core without an authoring rebuild; conversion retries.
-    let mut repaired = authored().build().unwrap();
-    repaired.break_joint(1).unwrap();
-    *app.world_mut()
+    // Replace the unusable attachment and retry. Attachments are only
+    // registered on an intact model, so the retried tree is staged unbroken and
+    // then broken again; no ECS authoring round trip happens.
+    {
+        let mut physics = app.world_mut().resource_mut::<PhysicsWorldResource>();
+        assert!(physics.articulation_colliders.remove(attachment));
+        *physics.articulations.get_mut(handle).unwrap() = authored().build().unwrap();
+    }
+    let repaired_attachment = app
+        .world_mut()
+        .resource_mut::<PhysicsWorldResource>()
+        .attach_articulation_collider(ArticulationColliderDesc::new(handle, Some(1), shape))
+        .unwrap();
+    assert!(app
+        .world_mut()
         .resource_mut::<PhysicsWorldResource>()
         .articulations
         .get_mut(handle)
-        .unwrap() = repaired;
+        .unwrap()
+        .break_joint(1)
+        .is_some());
     app.update();
     let converted = view(&app, owner);
     assert_eq!(converted.report.articulation, handle);
     assert_eq!(converted.report.colliders.len(), 1);
-    assert_eq!(converted.report.colliders[0].source, attachment);
+    assert_eq!(converted.report.colliders[0].source, repaired_attachment);
     assert_eq!(converted.report.colliders[0].source_shape, shape);
     assert!(app
         .world()
@@ -559,7 +575,7 @@ fn unsupported_surviving_policy_fails_without_allocating_and_retries() {
 }
 
 #[test]
-fn broken_joint_motor_damping_armature_are_not_surviving_policies() {
+fn removed_broken_joint_policies_are_dropped_while_the_rest_hands_off() {
     let mut app = app();
     let mut config = authored();
     config.links[1].joint.motor = Some(JointMotor::new(
