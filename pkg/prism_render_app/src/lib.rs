@@ -60,6 +60,7 @@
 
 extern crate alloc;
 
+pub mod aov;
 #[cfg(feature = "baked-image")]
 mod baked_image;
 mod bin_queue;
