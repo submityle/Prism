@@ -373,9 +373,14 @@ impl AovCapture {
             return Err("the composite target has no extent".to_owned());
         }
         // The production frame path always passes a source string: an empty one
-        // is how it says "the built-in composite evaluates the response". Only a
-        // non-empty source replaces the composite program, and that replacement
-        // has no AOV twin.
+        // is how it says "the built-in composite evaluates the response". A
+        // non-empty source replaces the composite program with one keyed by the
+        // link *and* the AOV variant
+        // (`lighting_gpu::ensure_registered_composite_pipeline(.., aov)`), so the
+        // program shape is no longer what blocks a capture. Frame shape is: the
+        // surface-view graph requires every pass of a frame to composite with the
+        // same pipeline, and per-view passes are built without an AOV target, so
+        // a frame that renders views would mix the AOV and plain variants.
         if registered_response_wgsl.is_some_and(|source| !source.trim().is_empty()) {
             return Err(
                 "a registered composite response program owns this frame, and AOV planes are \

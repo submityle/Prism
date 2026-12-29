@@ -1735,8 +1735,8 @@ fn prism_native_registered_evaluate(
 /// Appends the validated registered-response dispatch to the fixed Native
 /// composite. Registered bodies are function-scoped and receive only the
 /// canonical response ABI plus the Native read-only lighting helpers below.
-fn native_registered_shader_source(response_link: &str, bindless: bool) -> String {
-    build_composite_shader_source(Some(response_link), bindless)
+fn native_registered_shader_source(response_link: &str, bindless: bool, aov: bool) -> String {
+    build_composite_shader_source_with_aov(Some(response_link), bindless, aov)
 }
 
 const NATIVE_REGISTERED_HELPERS_WGSL: &str = r#"
@@ -6373,6 +6373,10 @@ pub(crate) struct LightingGpuPass {
     pub gi_pipeline: prism_render_driver::ComputePipelineId,
     pub gi_bind_group: prism_render_driver::BindGroupId,
     pub composite_pipeline: prism_render_driver::ComputePipelineId,
+    /// Whether this pass resolves into the AOV plane stack. Only the AOV shader
+    /// variant stores planes, so a caller that replaces the composite pipeline
+    /// (a registered response source) must keep the variant.
+    aov: bool,
     /// AOV-writing composite variant, when the state was built with one.
     pub composite_pipeline_aov: Option<prism_render_driver::ComputePipelineId>,
     /// Placeholder bound at group 1 binding 8 when no AOV target is attached.
@@ -6441,6 +6445,12 @@ pub(crate) struct LightingGpuPass {
 }
 
 impl LightingGpuPass {
+    /// Returns whether this pass resolves into the AOV plane stack.
+    #[must_use]
+    pub(crate) const fn is_aov(self) -> bool {
+        self.aov
+    }
+
     #[must_use]
     pub(crate) const fn pass_count(self) -> u64 {
         (self.run_gi as u64) + 1
@@ -6906,6 +6916,10 @@ struct CompositeTargetCache {
     material_group: Option<BindGroupId>,
     material_owner: Option<Arc<crate::material::NativeMaterialTextureBindingOwner>>,
     registered_pipeline: Option<RegisteredCompositePipeline>,
+    /// AOV-writing twin of `registered_pipeline`, kept in its own slot because
+    /// the plain variant folds every AOV store away: reusing it for a capture
+    /// frame would leave the channel stack at zero.
+    registered_pipeline_aov: Option<RegisteredCompositePipeline>,
 }
 
 /// One per-view GI output stream: the buffer the GI dispatch writes and the
@@ -6939,8 +6953,13 @@ struct RegisteredCompositePipeline {
 }
 
 impl CompositeTargetCache {
-    fn retire_registered_pipeline<Q: FrameSync>(&mut self, queue: &Q) {
-        let Some(pipeline) = self.registered_pipeline.take() else {
+    fn retire_registered_pipeline<Q: FrameSync>(&mut self, queue: &Q, aov: bool) {
+        let slot = if aov {
+            &mut self.registered_pipeline_aov
+        } else {
+            &mut self.registered_pipeline
+        };
+        let Some(pipeline) = slot.take() else {
             return;
         };
         let Some(device) = self.device.as_ref().map(Arc::clone) else {
@@ -7022,13 +7041,18 @@ impl CompositeTargetCache {
             if let Some(group) = self.material_group.take() {
                 device.destroy_bind_group(group);
             }
-            if let Some(pipeline) = self.registered_pipeline.take() {
+            if let Some(pipeline) = self
+                .registered_pipeline
+                .take()
+                .or_else(|| self.registered_pipeline_aov.take())
+            {
                 device.destroy_compute_pipeline(pipeline.pipeline);
                 device.destroy_shader_module(pipeline.shader);
             }
         } else {
             self.material_group = None;
             self.registered_pipeline = None;
+            self.registered_pipeline_aov = None;
         }
         self.groups.clear();
         self.camera_groups.clear();
@@ -7048,21 +7072,27 @@ fn ensure_registered_composite_pipeline<D, Q>(
     queue: &Q,
     pass: LightingGpuPass,
     response_link: &str,
+    aov: bool,
 ) -> prism_render_driver::ComputePipelineId
 where
     D: RenderDevice,
     Q: FrameSync,
 {
-    if let Some(existing) = cache
-        .registered_pipeline
+    let slot = if aov {
+        &cache.registered_pipeline_aov
+    } else {
+        &cache.registered_pipeline
+    };
+    if let Some(existing) = slot
         .as_ref()
         .filter(|existing| existing.source.as_ref() == response_link)
     {
         return existing.pipeline;
     }
 
-    cache.retire_registered_pipeline(queue);
-    let shader_source = native_registered_shader_source(response_link, pass.composite_material_bindless);
+    cache.retire_registered_pipeline(queue, aov);
+    let shader_source =
+        native_registered_shader_source(response_link, pass.composite_material_bindless, aov);
     let shader = device.create_shader_module(&ShaderModuleDescriptor {
         label: Some("lighting-composite-registered-shader".into()),
         source: ShaderSource::Wgsl(Cow::Owned(shader_source)),
@@ -7073,11 +7103,16 @@ where
         module: shader,
         entry_point: "main".into(),
     });
-    cache.registered_pipeline = Some(RegisteredCompositePipeline {
+    let registered = RegisteredCompositePipeline {
         source: Arc::<str>::from(response_link),
         shader,
         pipeline,
-    });
+    };
+    if aov {
+        cache.registered_pipeline_aov = Some(registered);
+    } else {
+        cache.registered_pipeline = Some(registered);
+    }
     pipeline
 }
 
@@ -7806,6 +7841,7 @@ where
             gi_pipeline: bundle.gi_pipeline,
             gi_bind_group: bundle.gi_bind_group,
             composite_pipeline: bundle.composite_pipeline,
+            aov: false,
             composite_pipeline_aov: bundle.composite_pipeline_aov,
             composite_aov_placeholder_view: bundle.composite_aov_placeholder_view,
             composite_pipeline_layout: bundle.composite_pipeline_layout,
@@ -7937,6 +7973,7 @@ where
                 // The old device owns the registered module/pipeline. Do not
                 // reuse its IDs after recovery; device teardown owns cleanup.
                 cache.registered_pipeline = None;
+                cache.registered_pipeline_aov = None;
                 cache.device = None;
             } else {
                 cache.clear();
@@ -8023,6 +8060,7 @@ where
         // rendering a frame whose channel stack stays zero.
         if key.aov_view.is_some() {
             pass.composite_pipeline = pass.composite_pipeline_aov?;
+            pass.aov = true;
         }
         Some(pass)
     }
@@ -8171,6 +8209,7 @@ where
                 runtime.queue(),
                 pass,
                 response_link,
+                pass.is_aov(),
             );
         }
         let owner_matches = cache.device_generation == Some(generation)
