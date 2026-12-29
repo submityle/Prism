@@ -293,6 +293,7 @@ struct LightValue {
 }
 
 /// Program index of every optical node id.
+#[cfg(test)]
 fn program_indices(program: &OpticalProgram) -> BTreeMap<OpticalNodeId, usize> {
     program
         .nodes()
@@ -386,6 +387,7 @@ fn resolve_layers(
 /// `layer_lb*` loops iterate: an interface missing from the plan (a `Layer`
 /// node unreachable from the root) keeps the full quadrature. A linear layer
 /// stack reports eight lobes for every rough interface on both sides.
+#[cfg(test)]
 pub(crate) fn emitted_interface_branches(
     program: &OpticalProgram,
     plan: &DirectionalTransportPlan,
