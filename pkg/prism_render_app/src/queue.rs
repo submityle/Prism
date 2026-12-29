@@ -1069,6 +1069,18 @@ impl RenderQueues {
     }
 
     /// Drops every queued item, ready for the next frame.
+    ///
+    /// Deliberately keeps [`Self::secondary_pipelines`]: that map is a
+    /// pipeline-level recipe registration (primary -> paired surface-material
+    /// recipe), not per-frame item state. `queue_stage::clear_queues` calls this
+    /// every frame, and a host-owned queue (the global queue or a window queue)
+    /// is filled by the host rather than by the queue stage, so clearing the
+    /// registrations would make the next frame's [`Self::record_secondary`]
+    /// miss a recipe that is still valid. Retained entries are inert:
+    /// [`prism_render_driver::RenderPipelineId`] carries a generation, so a
+    /// destroyed pipeline's slot is reclaimed under a new generation and never
+    /// matches a stale key. Use [`Self::reset_pipeline_registrations`] when the
+    /// pipeline set itself is rebuilt.
     pub fn clear(&mut self) {
         for phase in &mut self.phases {
             phase.clear();
@@ -1079,6 +1091,16 @@ impl RenderQueues {
         for phase in &mut self.external_indirect {
             phase.clear();
         }
+    }
+
+    /// Forgets every primary -> secondary pipeline recipe.
+    ///
+    /// Call this only when the pipeline cache is rebuilt from scratch (for
+    /// example after a device loss re-specializes every recipe): the retained
+    /// mappings are keyed by pipeline identity, so they stay valid across
+    /// ordinary frame boundaries but become dead weight once their device is
+    /// gone.
+    pub(crate) fn reset_pipeline_registrations(&mut self) {
         self.secondary_pipelines.clear();
     }
 
@@ -1447,3 +1469,7 @@ impl RenderQueues {
         self.len() == 0
     }
 }
+
+#[cfg(test)]
+#[path = "../text/unit/queue_secondary_pipeline_registry.rs"]
+mod secondary_pipeline_registry_tests;
