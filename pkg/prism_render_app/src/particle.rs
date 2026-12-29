@@ -4984,6 +4984,22 @@ mod tests {
         ));
         app.update();
 
+        // The first frame requests the GPU pipeline from a worker thread, so its
+        // completion can land after that frame. Production renders the same
+        // frames and shows the reason a frame later; the test must not assume
+        // one frame is enough, or it turns a scheduling delay into a failure.
+        let mut disabled_reason = None;
+        for _ in 0..64 {
+            let render = app
+                .get_sub_app(RenderApp)
+                .expect("the render sub-app is installed");
+            disabled_reason = render.world.resource::<ParticleUploadStatus>().disabled_reason;
+            if disabled_reason.is_some() {
+                break;
+            }
+            app.update();
+        }
+
         let render = app
             .get_sub_app(RenderApp)
             .expect("the render sub-app is installed");
@@ -4998,8 +5014,9 @@ mod tests {
             status.disabled_reason,
             Some(ParticleGpuError::MissingIndirectDraw)
         );
+        // The Fabric projection is frame-independent: an empty scene stays empty
+        // no matter how many frames the reason took to arrive.
         let fabric = render.world.resource::<PreparedParticleFabricFrame>();
-        assert_eq!(fabric.frame().frame(), 1);
         assert!(fabric.frame().is_empty());
         assert_eq!(fabric.error(), None);
     }
