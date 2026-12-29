@@ -79,6 +79,61 @@ pub(crate) const COMPOSITE_NORMAL_FORMAT: TextureFormat = TextureFormat::Rgba16F
 pub(crate) const COMPOSITE_ALBEDO_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 /// The required format for the surface-id GBuffer view.
 pub(crate) const COMPOSITE_SURFACE_ID_FORMAT: TextureFormat = TextureFormat::R32Uint;
+/// Edge of one forward+ light-cull tile in pixels.
+///
+/// The cull pass, the composite's tile lookup and the CPU oracle all read this
+/// one constant, and the WGSL mirror is emitted by [`light_cull_common_wgsl`]
+/// from it, so the tile a light is culled in and the tile the composite looks up
+/// can never disagree.
+pub(crate) const LIGHT_CULL_TILE: u32 = 16;
+/// Largest number of punctual lights one tile may list.
+///
+/// The cap bounds the composite's per-pixel loop and the tile-list size. It is
+/// *not* a truncation budget: a tile that would need more entries than this
+/// stores [`LIGHT_CULL_TILE_FULL`] and the composite keeps its untouched loop
+/// over every punctual, so overflow can never drop a light.
+pub(crate) const LIGHT_CULL_TILE_CAP: u32 = 64;
+/// Words reserved per tile: one count word plus [`LIGHT_CULL_TILE_CAP`] indices.
+pub(crate) const LIGHT_CULL_TILE_STRIDE: u32 = LIGHT_CULL_TILE_CAP + 1;
+/// Physical row width of the flat tile-index texture.
+///
+/// A 4K frame is `240 * 135 = 32400` tiles, i.e. `32400 * 65 = 2106000` words.
+/// Spreading them over a row of this width keeps the texture inside the 8192
+/// texel floor that [`prism_render_driver::Limits::baseline`] guarantees, and
+/// inside the 16384 texels an Apple-class adapter reports.
+pub(crate) const LIGHT_CULL_TEX_WIDTH: u32 = 4096;
+/// Byte size of the cull pass's overflow counter (one `atomic<u32>`).
+pub(crate) const LIGHT_CULL_OVERFLOW_BYTES: u64 = 4;
+/// Count-word sentinel meaning "this tile keeps the full punctual loop".
+///
+/// Written when the tile cannot be bounded (a non-finite position) or when more
+/// lights reach the tile than [`LIGHT_CULL_TILE_CAP`] can list. Both cases keep
+/// every light, so the sentinel is the conservative answer, never a truncation.
+pub(crate) const LIGHT_CULL_TILE_FULL: u32 = u32::MAX;
+/// Relative margin added to a punctual's range before a tile trusts the
+/// analytic zero of `punctual_attenuation`.
+///
+/// The tile bound is the distance to the tile box, which is computed from the
+/// same `f32` positions the per-pixel distance uses, but not necessarily with
+/// the same rounding. Inflating the range by this margin keeps a light that is
+/// *analytically* exactly at the cutoff in the list.
+pub(crate) const LIGHT_CULL_RANGE_MARGIN: f32 = 1.0e-3;
+/// Absolute margin (in squared metres) added on top of the range margin.
+pub(crate) const LIGHT_CULL_RANGE_EPSILON: f32 = 1.0e-6;
+/// A punctual whose illuminance upper bound over a tile is below this is culled.
+///
+/// `punctual_attenuation` returns `intensity / max(d^2, 1e-4)` times factors that
+/// are all at most one (range window, spot cone, visibility clamp), so this is a
+/// true upper bound of the illuminance the light can add to any pixel of the
+/// tile. `1e-8` leaves two orders of magnitude of headroom over the `1e-6`
+/// contribution the CPU consistency test proves.
+pub(crate) const LIGHT_CULL_MIN_ILLUMINANCE: f32 = 1.0e-8;
+/// Rec. 709 luminance weights, matched by the WGSL mirror.
+pub(crate) const LIGHT_CULL_LUMINANCE: [f32; 3] = [0.2126, 0.7152, 0.0722];
+/// WebGPU read-write storage formats are limited to the `r32*` family; `r32uint`
+/// is the one a tile list needs and needs no optional feature.
+pub(crate) const LIGHT_CULL_TILE_FORMAT: TextureFormat = TextureFormat::R32Uint;
+
 /// The canonical per-pixel UV/footprint/tangent-angle surface input.
 pub(crate) const COMPOSITE_SURFACE_DATA_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The scene-linear HDR format written by the composite.
@@ -159,6 +214,15 @@ struct GpuLightingParams {
     counts: [u32; 4],
     flags: [u32; 4],
     stylized: NativeStylizedParams,
+    /// Forward+ light cull selector, mirrored by `Params.cull` in WGSL.
+    ///
+    /// `[active, cap, 0, 0]`: `active` is `1` exactly on the frames the cull
+    /// pass is dispatched, so the composite can pick the tile list without
+    /// re-deriving the dispatch decision from the light count. Keeping it in the
+    /// same uniform the composite already reads costs no binding and cannot
+    /// desynchronise from the dispatch, because both are written from one
+    /// decision ([`light_cull_active`]).
+    cull: [u32; 4],
 }
 
 #[repr(C)]
@@ -218,6 +282,7 @@ struct Params {
     counts: vec4<u32>,
     flags: vec4<u32>,
     stylized: NativeStylizedParams,
+    cull: vec4<u32>,
 };
 
 struct NativeStylizedParams {
@@ -533,6 +598,100 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// WGSL mirror of the light-cull constants plus the tile-list accessors.
+///
+/// Emitted from the Rust constants instead of being hand-copied, so the cull
+/// pass, the composite's lookup and the CPU oracle cannot drift. Both shaders
+/// declare a module-scope `cull_tiles` (the cull pass writes it, the composite
+/// reads it through the same accessors), which is why one block serves both.
+fn light_cull_common_wgsl() -> String {
+    format!(
+        r#"
+const LIGHT_CULL_TILE: u32 = {tile}u;
+const LIGHT_CULL_TILE_CAP: u32 = {cap}u;
+const LIGHT_CULL_TILE_STRIDE: u32 = {stride}u;
+const LIGHT_CULL_TEX_WIDTH: u32 = {tex_width}u;
+const LIGHT_CULL_TILE_FULL: u32 = 0xffffffffu;
+const LIGHT_CULL_RANGE_MARGIN: f32 = {range_margin};
+const LIGHT_CULL_RANGE_EPSILON: f32 = {range_epsilon};
+const LIGHT_CULL_MIN_ILLUMINANCE: f32 = {min_illuminance};
+const LIGHT_CULL_LUMINANCE: vec3<f32> = vec3<f32>({lum_r}, {lum_g}, {lum_b});
+
+fn light_cull_tiles_x(extent: vec2<u32>) -> u32 {{
+    return (extent.x + LIGHT_CULL_TILE - 1u) / LIGHT_CULL_TILE;
+}}
+
+/// Flat tile ordinal of a pixel, row-major over the tile grid.
+fn light_cull_tile_index(pixel: vec2<u32>, extent: vec2<u32>) -> u32 {{
+    return (pixel.y / LIGHT_CULL_TILE) * light_cull_tiles_x(extent) + (pixel.x / LIGHT_CULL_TILE);
+}}
+
+/// First word of a tile's record: the count, then `LIGHT_CULL_TILE_CAP` indices.
+fn light_cull_tile_word(tile_index: u32) -> u32 {{
+    return tile_index * LIGHT_CULL_TILE_STRIDE;
+}}
+
+/// Flat word ordinal to texel coordinate of the row-major tile texture.
+fn light_cull_texel(word: u32) -> vec2<i32> {{
+    return vec2<i32>(i32(word % LIGHT_CULL_TEX_WIDTH), i32(word / LIGHT_CULL_TEX_WIDTH));
+}}
+
+fn light_cull_load(word: u32) -> u32 {{
+    return textureLoad(cull_tiles, light_cull_texel(word)).x;
+}}
+
+fn light_cull_store(word: u32, value: u32) {{
+    textureStore(cull_tiles, light_cull_texel(word), vec4<u32>(value, 0u, 0u, 0u));
+}}
+
+/// How many punctual entries this pixel's tile visits.
+///
+/// With the cull pass off this is exactly `punctual_count`, so the total-light
+/// path keeps the untouched loop and its bit-exact result. A `FULL` tile also
+/// returns `punctual_count`: overflowing or unbounded tiles keep every light.
+fn light_cull_visit_count(pixel: vec2<u32>, extent: vec2<u32>, punctual_count: u32) -> u32 {{
+    if (params.cull.x != 1u) {{ return punctual_count; }}
+    let word = light_cull_tile_word(light_cull_tile_index(pixel, extent));
+    let count = light_cull_load(word);
+    if (count == LIGHT_CULL_TILE_FULL) {{ return punctual_count; }}
+    return min(count, punctual_count);
+}}
+
+/// Light index visited at `slot` for this pixel's tile.
+fn light_cull_light_index(
+    pixel: vec2<u32>,
+    extent: vec2<u32>,
+    slot: u32,
+    punctual_count: u32,
+) -> u32 {{
+    if (params.cull.x != 1u) {{ return slot; }}
+    let word = light_cull_tile_word(light_cull_tile_index(pixel, extent));
+    if (light_cull_load(word) == LIGHT_CULL_TILE_FULL) {{ return slot; }}
+    return light_cull_load(word + 1u + slot);
+}}
+"#,
+        tile = LIGHT_CULL_TILE,
+        cap = LIGHT_CULL_TILE_CAP,
+        stride = LIGHT_CULL_TILE_STRIDE,
+        tex_width = LIGHT_CULL_TEX_WIDTH,
+        range_margin = format_f32_literal(LIGHT_CULL_RANGE_MARGIN),
+        range_epsilon = format_f32_literal(LIGHT_CULL_RANGE_EPSILON),
+        min_illuminance = format_f32_literal(LIGHT_CULL_MIN_ILLUMINANCE),
+        lum_r = format_f32_literal(LIGHT_CULL_LUMINANCE[0]),
+        lum_g = format_f32_literal(LIGHT_CULL_LUMINANCE[1]),
+        lum_b = format_f32_literal(LIGHT_CULL_LUMINANCE[2]),
+    )
+}
+
+/// Formats a Rust constant as a WGSL float literal.
+///
+/// `{:?}` would print `1e-8`, which is legal WGSL but easy to misread as an
+/// integer exponent form when reviewing a shader diff; a fixed eight-decimal
+/// form keeps every cull constant uniform.
+fn format_f32_literal(value: f32) -> String {
+    format!("{value:.8}")
+}
+
 pub(crate) const LIGHTING_COMPOSITE_WGSL: &str = r#"
 // WESL's EscapeMangler keeps imported BRDF types module-qualified. These
 // aliases bridge the raw runtime entry code to that linked, canonical ABI.
@@ -648,6 +807,18 @@ var hdr_target: texture_storage_2d<rgba16float, write>;
 // placeholder instead of a plane stack.
 @group(1) @binding(8)
 var aov_target: texture_storage_2d<rgba16float, write>;
+
+// --- Forward+ tile light list ---------------------------------------------
+//
+// `prism-lighting-light-cull` writes one record per 16x16 tile into this flat
+// texture (see `light_cull_common_wgsl`), and the punctual loop below reads the
+// record of the pixel's own tile. `read_write` — not `read` — because the cull
+// pass shares this one binding with the composite: one layout entry, one view,
+// one transition, and the frame graph orders the writer before this pass. The
+// `r32uint` format is in the WebGPU read-write storage set, so the shared
+// read-write access needs no optional feature.
+@group(1) @binding(13)
+var cull_tiles: texture_storage_2d<r32uint, read_write>;
 
 /// Height of one AOV plane in the stacked texture.
 fn aov_plane_height() -> i32 {
@@ -1069,6 +1240,7 @@ fn composite_parameters_from_sampled_surface(
 fn composite_evaluate_program(
     program_kind: u32,
     program_id: u32,
+    pixel: vec2<u32>,
     surface: SurfaceSample,
     frame: ShadingFrame,
     world_position: vec3<f32>,
@@ -1100,7 +1272,14 @@ fn composite_evaluate_program(
             }
 
             let punctual_count = min(params.counts.z, 1024u);
-            for (var index = 0u; index < punctual_count; index += 1u) {
+            // Forward+ tile list: `visit_count` is `punctual_count` unless this
+            // pixel's tile carries a bounded list, so the total-light frame runs
+            // the same loop in the same order as before the cull pass existed.
+            let tile_extent = textureDimensions(hdr_target);
+            let visit_count = light_cull_visit_count(pixel, tile_extent, punctual_count);
+            for (var slot = 0u; slot < visit_count; slot += 1u) {
+                let index = light_cull_light_index(pixel, tile_extent, slot, punctual_count);
+                if (index >= punctual_count) { continue; }
                 let light = lights.punctuals[index];
                 let to_light = light.position_range.xyz - world_position;
                 let distance_squared = dot(to_light, to_light);
@@ -1215,7 +1394,12 @@ fn composite_evaluate_program(
         }
 
         let punctual_count = min(params.counts.z, 1024u);
-        for (var index = 0u; index < punctual_count; index += 1u) {
+        // Principled twin of the NPR tile loop above; both must stay in sync.
+        let tile_extent = textureDimensions(hdr_target);
+        let visit_count = light_cull_visit_count(pixel, tile_extent, punctual_count);
+        for (var slot = 0u; slot < visit_count; slot += 1u) {
+            let index = light_cull_light_index(pixel, tile_extent, slot, punctual_count);
+            if (index >= punctual_count) { continue; }
             let light = lights.punctuals[index];
             let to_light = light.position_range.xyz - world_position;
             let distance_squared = dot(to_light, to_light);
@@ -1547,6 +1731,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let left_evaluation = composite_evaluate_program(
             identity.left_program_kind,
             identity.left_program_id,
+            id.xy,
             surface,
             frame,
             world_position,
@@ -1578,6 +1763,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let right_evaluation = composite_evaluate_program(
                 identity.right_program_kind,
                 identity.right_program_id,
+                id.xy,
                 surface,
                 frame,
                 world_position,
@@ -1634,6 +1820,186 @@ fn build_composite_shader_source(response_link: Option<&str>, bindless: bool) ->
     build_composite_shader_source_with_aov(response_link, bindless, false)
 }
 
+/// The forward+ tile light-cull dispatch.
+///
+/// One invocation per 16x16 tile. The pass never shades: it only writes the
+/// per-tile record the composite's punctual loop reads, so turning it on cannot
+/// change a pixel on its own — only which lights the loop visits.
+///
+/// # Conservativeness
+///
+/// A light is left out of a tile's record only when its contribution to *every*
+/// pixel of that tile is provably zero:
+///
+/// * `punctual_attenuation` is exactly `0` once the range window closes
+///   (`d^2 >= range^2`), and the tile bound is the distance from the light to the
+///   tile's axis-aligned box, which is at most the distance to any pixel inside
+///   it. The margin in `LIGHT_CULL_RANGE_MARGIN` covers `f32` rounding.
+/// * otherwise the illuminance upper bound `luminance / max(d^2, 1e-4)` uses the
+///   box distance and leaves out the window, the spot cone and the visibility
+///   clamp — all of which only reduce the contribution — so a light under
+///   `LIGHT_CULL_MIN_ILLUMINANCE` cannot move a pixel by more than that bound.
+///
+/// Directional and area lights are never culled: they have no range or cutoff to
+/// prove zero contribution with, so the composite keeps their loops untouched.
+const LIGHT_CULL_WGSL: &str = r#"
+// `params` (group 0, binding 0) and `lights` (group 0, binding 1) come from
+// `DIRECT_LIGHTING_COMMON_WGSL`, so the struct layouts and the light tables are
+// the composite's, not a second copy that could drift.
+@group(0) @binding(2) var cull_position_x: texture_2d<f32>;
+@group(0) @binding(3) var cull_position_y: texture_2d<f32>;
+@group(0) @binding(4) var cull_position_z: texture_2d<f32>;
+@group(0) @binding(5) var cull_normal: texture_2d<f32>;
+@group(0) @binding(6) var cull_tiles: texture_storage_2d<r32uint, read_write>;
+// One counter per dispatch: tiles that could not be listed and therefore fall
+// back to the full loop. It lives in its own buffer because WGSL storage
+// textures have no atomics; the engine never waits for it, but a host that does
+// read it can see whether the frame degraded.
+@group(0) @binding(7) var<storage, read_write> cull_overflow: atomic<u32>;
+
+/// Squared distance from a point to an axis-aligned box; `0` inside it.
+fn light_cull_box_distance_squared(box_min: vec3<f32>, box_max: vec3<f32>, point: vec3<f32>) -> f32 {
+    let outside = max(max(box_min - point, point - box_max), vec3<f32>(0.0));
+    return dot(outside, outside);
+}
+
+/// Upper bound of the illuminance `light` can add anywhere inside the tile box.
+///
+/// `punctual_attenuation` is `1 / max(d^2, 1e-4)` scaled by factors that never
+/// exceed one (range window squared, spot cone, visibility clamp), so dropping
+/// them yields a value no pixel in the box can beat.
+fn light_cull_illuminance_bound(
+    light: PunctualLight,
+    box_min: vec3<f32>,
+    box_max: vec3<f32>,
+) -> f32 {
+    let distance_squared =
+        light_cull_box_distance_squared(box_min, box_max, light.position_range.xyz);
+    let intensity = max(light.intensity_spot_scale.xyz, vec3<f32>(0.0));
+    let luminance = dot(intensity, LIGHT_CULL_LUMINANCE);
+    return luminance / max(distance_squared, 1.0e-4);
+}
+
+/// Whether `light` can still move a pixel inside the tile box.
+fn light_cull_is_relevant(
+    light: PunctualLight,
+    box_min: vec3<f32>,
+    box_max: vec3<f32>,
+) -> bool {
+    let range = light.position_range.w;
+    let distance_squared =
+        light_cull_box_distance_squared(box_min, box_max, light.position_range.xyz);
+    if (finite(range) && range > 0.0) {
+        let range_squared = range * range;
+        // `punctual_attenuation` is exactly zero past the window; the margin
+        // keeps a light that is analytically at the cutoff in the record.
+        if (distance_squared
+            >= range_squared * (1.0 + LIGHT_CULL_RANGE_MARGIN) + LIGHT_CULL_RANGE_EPSILON) {
+            return false;
+        }
+    }
+    return light_cull_illuminance_bound(light, box_min, box_max) >= LIGHT_CULL_MIN_ILLUMINANCE;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let extent = textureDimensions(cull_position_x);
+    let tiles_x = light_cull_tiles_x(extent);
+    let tiles_y = (extent.y + LIGHT_CULL_TILE - 1u) / LIGHT_CULL_TILE;
+    if (id.x >= tiles_x || id.y >= tiles_y) {
+        return;
+    }
+    let tile_index = id.y * tiles_x + id.x;
+    let base = light_cull_tile_word(tile_index);
+    let punctual_count = min(params.counts.z, 1024u);
+
+    // The tile bound comes from the positions the composite actually shades,
+    // not from a camera frustum: a light outside the frustum of a tile's pixels
+    // can still reach them through transmission, so a frustum test here would
+    // not be sound. Coverage is the normal GBuffer's alpha, the same gate the
+    // composite's own early-out uses; a pixel with coverage but no admitted
+    // material still widens the box, which only keeps more lights.
+    let pixel_min = vec2<i32>(id.xy * LIGHT_CULL_TILE);
+    let pixel_max =
+        vec2<i32>(min((id.xy + vec2<u32>(1u, 1u)) * LIGHT_CULL_TILE, extent));
+    let tile_width = max(pixel_max.x - pixel_min.x, 0);
+    let tile_height = max(pixel_max.y - pixel_min.y, 0);
+    let pixel_count = u32(tile_width) * u32(tile_height);
+
+    var box_min = vec3<f32>(0.0);
+    var box_max = vec3<f32>(0.0);
+    var covered = false;
+    var bounded = true;
+    for (var offset = 0u; offset < pixel_count; offset += 1u) {
+        let pixel = pixel_min
+            + vec2<i32>(i32(offset) % tile_width, i32(offset) / tile_width);
+        if (textureLoad(cull_normal, pixel, 0).a <= 0.0) {
+            continue;
+        }
+        let position = vec3<f32>(
+            textureLoad(cull_position_x, pixel, 0).x,
+            textureLoad(cull_position_y, pixel, 0).x,
+            textureLoad(cull_position_z, pixel, 0).x,
+        );
+        // A non-finite position has no meaningful distance to a light, so the
+        // tile cannot be bounded: fall back to the full loop instead of guessing.
+        let magnitude = abs(position);
+        if (!(magnitude.x < 3.0e38) || !(magnitude.y < 3.0e38) || !(magnitude.z < 3.0e38)) {
+            bounded = false;
+            break;
+        }
+        if (!covered) {
+            box_min = position;
+            box_max = position;
+            covered = true;
+        } else {
+            box_min = min(box_min, position);
+            box_max = max(box_max, position);
+        }
+    }
+
+    if (!bounded) {
+        light_cull_store(base, LIGHT_CULL_TILE_FULL);
+        atomicAdd(&cull_overflow, 1u);
+        return;
+    }
+    // A tile with no covered pixel draws nothing: its record stays empty and the
+    // composite never reaches the shading loop for it.
+    if (!covered || punctual_count == 0u) {
+        light_cull_store(base, 0u);
+        return;
+    }
+
+    var kept = 0u;
+    for (var index = 0u; index < punctual_count; index += 1u) {
+        if (!light_cull_is_relevant(lights.punctuals[index], box_min, box_max)) {
+            continue;
+        }
+        // Overflow is never a truncation: the tile asks for the untouched loop.
+        if (kept == LIGHT_CULL_TILE_CAP) {
+            light_cull_store(base, LIGHT_CULL_TILE_FULL);
+            atomicAdd(&cull_overflow, 1u);
+            return;
+        }
+        light_cull_store(base + 1u + kept, index);
+        kept = kept + 1u;
+    }
+    light_cull_store(base, kept);
+}
+"#;
+
+/// Assembles the complete light-cull module.
+///
+/// The common lighting block supplies `Params`, `LightTables` and the shared
+/// `finite` helper; only the tile pass itself is appended, so the cull module
+/// reads the very same `params.counts.z` the composite loops over.
+fn light_cull_shader_source() -> String {
+    format!(
+        "{DIRECT_LIGHTING_COMMON_WGSL}\n{}\n{LIGHT_CULL_WGSL}",
+        light_cull_common_wgsl()
+    )
+}
+
 /// Builds the composite module, optionally enabling the AOV plane stack.
 ///
 /// `aov` is a compile-time constant rather than a runtime flag because the
@@ -1657,9 +2023,13 @@ fn build_composite_shader_source_with_aov(
     } else {
         "\nconst AOV_ENABLED: bool = false;\nconst AOV_LAYERS: u32 = 7u;\n"
     };
+    // The tile constants and accessors are emitted from the Rust values, so the
+    // composite's lookup and the cull pass cannot disagree about tile size,
+    // stride, texture width or the overflow sentinel.
+    let light_cull_constants = light_cull_common_wgsl();
     let source = match response_link {
         Some(response_link) if !response_link.trim().is_empty() => format!(
-            "{aov_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{response_link}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+            "{aov_constants}{light_cull_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{response_link}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
             NATIVE_REGISTERED_HELPERS_WGSL,
             NATIVE_REGISTERED_ADAPTER_WGSL,
             NATIVE_OPTICAL_ADAPTER_WGSL,
@@ -1668,7 +2038,7 @@ fn build_composite_shader_source_with_aov(
             let optical_link =
                 prism_render_material::response_source::linked_optical_response_wgsl(&[]);
             format!(
-            "{aov_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{}\n{}\n{}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
+            "{aov_constants}{light_cull_constants}{DIRECT_LIGHTING_COMMON_WGSL}\n{generated_material}\n{}\n{}\n{}\n{}\n{}\n{}\n{LIGHTING_COMPOSITE_WGSL}",
             prism_render_material::response_source::RESPONSE_FUNCTION_ABI,
             NATIVE_REGISTERED_HELPERS_WGSL,
             NATIVE_REGISTERED_ADAPTER_WGSL,
@@ -2202,6 +2572,25 @@ fn storage_texture_layout(binding: u32, format: TextureFormat) -> BindGroupLayou
     }
 }
 
+/// A read-write storage texture entry (`texture_storage_2d<..., read_write>`).
+///
+/// The light-cull list is written by the cull compute pass and read by the
+/// composite, which are separate pipelines. Both must declare the same access,
+/// because a `WriteOnly` writer and a `ReadOnly` reader would not share one
+/// layout entry and the group-1 bind group is shared by both pipelines.
+fn storage_texture_read_write_layout(binding: u32, format: TextureFormat) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::StorageTexture {
+            access: StorageTextureAccess::ReadWrite,
+            format,
+            view_dimension: TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
 fn validate_composite_target(
     target: LightingCompositeTarget,
 ) -> Result<(), LightingCompositeTargetError> {
@@ -2380,6 +2769,16 @@ fn composite_target_layout_descriptor() -> BindGroupLayoutDescriptor {
                 12,
                 crate::target::SURFACE_MATERIAL_C_GBUFFER_FORMAT.sample_type(),
             ),
+            // 13 carries the per-tile punctual-light list. It is one storage
+            // texture shared by the cull writer and the composite reader, so
+            // the list costs no extra storage buffer (the pinned budget in
+            // `composite_storage_buffer_count` is untouched) and no extra bind
+            // group (the composite pipeline layout already spends the four
+            // groups the portability floor allows). `ReadWrite` because the
+            // writer and the reader are separate pipelines over the same
+            // layout entry; `R32Uint` is in the WebGPU read-write storage set,
+            // so no adapter feature is required.
+            storage_texture_read_write_layout(13, LIGHT_CULL_TILE_FORMAT),
         ],
     }
 }
@@ -2509,9 +2908,7 @@ impl core::fmt::Display for LightingCompositeMaterialBindingError {
             Self::MissingExecutionPrograms => {
                 "canonical material execution program buffer is missing"
             }
-            Self::MissingOpticalPrograms => {
-                "canonical material optical program buffer is missing"
-            }
+            Self::MissingOpticalPrograms => "canonical material optical program buffer is missing",
             Self::MissingOpticalNodes => "canonical material optical node buffer is missing",
             Self::MissingTextureOwner => "bindless composite is missing its texture owner",
             Self::InvalidResourceId { .. } => "canonical material resource id is invalid",
@@ -3052,13 +3449,17 @@ mod composite_contract_tests {
         // Binding 8 is the AOV plane stack. It is a real binding with a real
         // resource (a 1x1 placeholder when no capture is requested), not a
         // placeholder slot: the plain shader variant simply never stores to it.
+        // Binding 13 is the forward+ tile list. It is shared with the cull
+        // dispatch through `read_write` so the writer and this reader use one
+        // layout entry, one view and one transition — a storage *texture* also
+        // costs no slot in the pinned storage-buffer budget.
         assert_eq!(
             target_layout
                 .entries
                 .iter()
                 .map(|entry| entry.binding)
                 .collect::<Vec<_>>(),
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         assert!(target_layout
             .entries
@@ -3201,7 +3602,10 @@ mod composite_contract_tests {
         for (missing, expected) in [
             (0, LightingCompositeMaterialBindingError::MissingHeaders),
             (1, LightingCompositeMaterialBindingError::MissingParameters),
-            (10, LightingCompositeMaterialBindingError::MissingExecutionPlans),
+            (
+                10,
+                LightingCompositeMaterialBindingError::MissingExecutionPlans,
+            ),
         ] {
             let mut incomplete = valid;
             match missing {
@@ -3885,16 +4289,33 @@ mod gbuffer_gpu_contract_tests {
         fixture_with_response_link(None, None)
     }
 
-    fn fixture_with_response_link(response_link: Option<&str>, optical: Option<&prism_render_material::MaterialExecutionTables>) -> Option<Fixture> {
+    fn fixture_with_response_link(
+        response_link: Option<&str>,
+        optical: Option<&prism_render_material::MaterialExecutionTables>,
+    ) -> Option<Fixture> {
         fixture_with_parameter_capacity(response_link, optical, 0)
     }
 
-    fn fixture_with_parameter_capacity(response_link: Option<&str>, optical: Option<&prism_render_material::MaterialExecutionTables>, minimum_words: usize) -> Option<Fixture> {
-        fixture_with_layer_texture_capacity(response_link,optical,minimum_words,2,1)
+    fn fixture_with_parameter_capacity(
+        response_link: Option<&str>,
+        optical: Option<&prism_render_material::MaterialExecutionTables>,
+        minimum_words: usize,
+    ) -> Option<Fixture> {
+        fixture_with_layer_texture_capacity(response_link, optical, minimum_words, 2, 1)
     }
 
-    fn fixture_with_layer_texture_capacity(response_link:Option<&str>,optical:Option<&prism_render_material::MaterialExecutionTables>,minimum_words:usize,texture_count:u64,atlas_edge:u32) -> Option<Fixture> {
-        let vt_page_table_bytes=if atlas_edge>1 {MATERIAL_VT_PAGE_TABLE_BYTES*texture_count}else{MATERIAL_VT_PAGE_TABLE_BYTES};
+    fn fixture_with_layer_texture_capacity(
+        response_link: Option<&str>,
+        optical: Option<&prism_render_material::MaterialExecutionTables>,
+        minimum_words: usize,
+        texture_count: u64,
+        atlas_edge: u32,
+    ) -> Option<Fixture> {
+        let vt_page_table_bytes = if atlas_edge > 1 {
+            MATERIAL_VT_PAGE_TABLE_BYTES * texture_count
+        } else {
+            MATERIAL_VT_PAGE_TABLE_BYTES
+        };
         let extent = rhi::Extent3d::new_2d(WIDTH, HEIGHT);
         let mut runtime = match RenderRuntime::headless(WgpuInstance::new(), extent) {
             Ok(runtime) => runtime,
@@ -4087,16 +4508,12 @@ mod gbuffer_gpu_contract_tests {
         // Keep the fixture's portable atlas to one texel. This is a valid
         // non-bindless VT publication and makes mask readback independent of
         // adapter-specific binding-array support.
-        runtime.queue().write_buffer(
-            vt_page_table,
-            0,
-            cast_slice(&[0u32, 0, 0, 0]),
-        );
-        runtime.queue().write_buffer(
-            vt_config,
-            0,
-            cast_slice(&[1u32, 1, 1, 1, 1, 1, 0, 0]),
-        );
+        runtime
+            .queue()
+            .write_buffer(vt_page_table, 0, cast_slice(&[0u32, 0, 0, 0]));
+        runtime
+            .queue()
+            .write_buffer(vt_config, 0, cast_slice(&[1u32, 1, 1, 1, 1, 1, 0, 0]));
         runtime.queue().write_texture(
             rhi::TextureWrite {
                 texture: vt_atlas,
@@ -4111,18 +4528,39 @@ mod gbuffer_gpu_contract_tests {
                 rows_per_image: Some(1),
             },
         );
-        let (optical_programs, optical_programs_size_bytes, optical_nodes, optical_nodes_size_bytes) = if let Some(tables) = optical {
+        let (
+            optical_programs,
+            optical_programs_size_bytes,
+            optical_nodes,
+            optical_nodes_size_bytes,
+        ) = if let Some(tables) = optical {
             let programs = tables.gpu_optical_program_rows();
             let nodes = tables.gpu_optical_node_rows().expect("admitted optical descriptor rows");
             let program_bytes = bytemuck::cast_slice(&programs);
             let node_bytes = bytemuck::cast_slice(&nodes);
-            let programs = runtime.device().create_buffer(&BufferDescriptor::new(program_bytes.len() as u64, BufferUsages::STORAGE | BufferUsages::COPY_DST));
-            let nodes = runtime.device().create_buffer(&BufferDescriptor::new(node_bytes.len() as u64, BufferUsages::STORAGE | BufferUsages::COPY_DST));
+            let programs = runtime.device().create_buffer(&BufferDescriptor::new(
+                program_bytes.len() as u64,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            ));
+            let nodes = runtime.device().create_buffer(&BufferDescriptor::new(
+                node_bytes.len() as u64,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            ));
             runtime.queue().write_buffer(programs, 0, program_bytes);
             runtime.queue().write_buffer(nodes, 0, node_bytes);
-            (programs, program_bytes.len() as u64, nodes, node_bytes.len() as u64)
+            (
+                programs,
+                program_bytes.len() as u64,
+                nodes,
+                node_bytes.len() as u64,
+            )
         } else {
-            (execution_plans, MATERIAL_OPTICAL_PROGRAM_ROW_BYTES, execution_programs, MATERIAL_OPTICAL_NODE_ROW_BYTES)
+            (
+                execution_plans,
+                MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
+                execution_programs,
+                MATERIAL_OPTICAL_NODE_ROW_BYTES,
+            )
         };
         let material_resources = LightingCompositeMaterialResourceIds {
             headers,
@@ -4257,11 +4695,7 @@ mod gbuffer_gpu_contract_tests {
         queue.write_buffer(
             f.execution_programs,
             0,
-            cast_slice(&[
-                0u32, 0, 1, 0, 0,
-                1, 0, 1, 0, 1,
-                0, 0, 1, 0, 0,
-            ]),
+            cast_slice(&[0u32, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0]),
         );
         queue.write_buffer(
             f.texture_rows,
@@ -4317,7 +4751,10 @@ mod gbuffer_gpu_contract_tests {
                 0.0,
             ]),
         );
-        write(target.surface_material_c_texture(), &0x13008080_u32.to_le_bytes());
+        write(
+            target.surface_material_c_texture(),
+            &0x13008080_u32.to_le_bytes(),
+        );
 
         let lit = canonical_principled_reference([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0; 3]);
         let npr = canonical_stylized_reference([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0; 3]);
@@ -4659,19 +5096,45 @@ return RegisteredResponse(
         let Some(f) = fixture() else { return; };
         let queue = f.runtime.queue();
         let target = f.target;
-        let write = |texture, bytes: &[u8]| queue.write_texture(
-            rhi::TextureWrite { texture, mip_level: 0, origin: [0; 3], size: Extent3d::new_2d(1, 1) },
-            bytes,
-            rhi::ImageDataLayout { offset: 0, bytes_per_row: Some(bytes.len() as u32), rows_per_image: Some(1) },
+        let write = |texture, bytes: &[u8]| {
+            queue.write_texture(
+                rhi::TextureWrite {
+                    texture,
+                    mip_level: 0,
+                    origin: [0; 3],
+                    size: Extent3d::new_2d(1, 1),
+                },
+                bytes,
+                rhi::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes.len() as u32),
+                    rows_per_image: Some(1),
+                },
+            )
+        };
+        write(
+            target.normal_texture(),
+            &half_rgba_bytes([0.0, 1.0, 0.0, 1.0]),
         );
-        write(target.normal_texture(), &half_rgba_bytes([0.0, 1.0, 0.0, 1.0]));
         write(target.albedo_texture(), &[255; 4]);
         write(target.surface_id_texture(), &1u32.to_le_bytes());
-        write(target.surface_data_texture(), &half_rgba_bytes([0.0, 0.0, 0.0, 1.0]));
-        write(target.surface_material_a_texture(), &half_rgba_bytes([1.0, 0.0, 0.0, -1.0]));
-        write(target.surface_material_b_texture(), &half_rgba_bytes([0.3, 1.0, 0.0, 0.0]));
+        write(
+            target.surface_data_texture(),
+            &half_rgba_bytes([0.0, 0.0, 0.0, 1.0]),
+        );
+        write(
+            target.surface_material_a_texture(),
+            &half_rgba_bytes([1.0, 0.0, 0.0, -1.0]),
+        );
+        write(
+            target.surface_material_b_texture(),
+            &half_rgba_bytes([0.3, 1.0, 0.0, 0.0]),
+        );
         for flags in [19u32, 3, 19 | 32, 255, 19] {
-            write(target.surface_material_c_texture(), &((flags << 24) | 0x008080).to_le_bytes());
+            write(
+                target.surface_material_c_texture(),
+                &((flags << 24) | 0x008080).to_le_bytes(),
+            );
             let mut encoder = CommandEncoder::new();
             encoder.push_compute_pass(None, composite_commands(f.pass));
             queue.submit(&[encoder.finish()]);
@@ -4688,6 +5151,195 @@ return RegisteredResponse(
                 assert_eq!(&words[..16], &[0.0; 16], "invalid metadata must clear response");
             }
         }
+    }
+
+    #[test]
+    fn light_cull_composite_path_is_bit_identical_to_the_full_loop() {
+        let Some(f) = fixture() else {
+            return;
+        };
+        let queue = f.runtime.queue();
+        let target = f.target;
+        let plan = LightingPlan {
+            tier: prism_render_architecture::lighting::contract::Tier::Balanced,
+            recipes: vec![RecipeId::SpecializedDeterministic],
+            candidate_source: GiCandidateSource::Disabled,
+            partition: Default::default(),
+            budget: Default::default(),
+            rejected: Vec::new(),
+        };
+        // Author a valid principled pixel: coverage comes from the normal's
+        // alpha, the program identity from surface_id, and the sampled planes
+        // must carry the validity markers the composite demands.
+        let write = |texture, bytes: &[u8]| {
+            queue.write_texture(
+                rhi::TextureWrite {
+                    texture,
+                    mip_level: 0,
+                    origin: [0; 3],
+                    size: Extent3d::new_2d(1, 1),
+                },
+                bytes,
+                rhi::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes.len() as u32),
+                    rows_per_image: Some(1),
+                },
+            );
+        };
+        write(
+            target.normal_texture(),
+            &half_rgba_bytes([0.0, 1.0, 0.0, 1.0]),
+        );
+        write(target.albedo_texture(), &[255; 4]);
+        write(target.surface_id_texture(), &1_u32.to_le_bytes());
+        write(
+            target.surface_data_texture(),
+            &half_rgba_bytes([0.0, 0.0, 0.0, 1.0]),
+        );
+        write(
+            target.surface_material_a_texture(),
+            &half_rgba_bytes([1.0, 0.0, 0.0, -1.0]),
+        );
+        write(
+            target.surface_material_b_texture(),
+            &half_rgba_bytes([0.3, 1.0, 0.0, 0.0]),
+        );
+        write(
+            target.surface_material_c_texture(),
+            &((19_u32 << 24) | 0x008080).to_le_bytes(),
+        );
+
+        // Six punctual lights, all inside the single tile this 9x7 target has.
+        // Their range window is wide open at the shaded pixel, so the cull must
+        // keep every one of them.
+        let punctuals = (0..6_u32)
+            .map(|index| LightingPunctualInput {
+                position: [0.0, 1.0, 0.5 + 0.1 * f32::from(index as u16)],
+                range: 4.0,
+                intensity: [1.0, 0.75, 0.5],
+                spot_scale: 0.0,
+                direction: [0.0, -1.0, 0.0],
+                spot_offset: -1.0,
+                visibility: 1.0,
+                _padding: [0.0; 7],
+            })
+            .collect::<Vec<_>>();
+        queue.write_buffer(
+            f.pass.lights,
+            PUNCTUAL_LIGHTS_OFFSET,
+            bytemuck::cast_slice(&punctuals),
+        );
+        // Patch only the fields this test owns: the punctual count the shader
+        // loops over, and the cull word `light_cull_active` normally writes.
+        // Uniform buffers are not readable on every backend, so the offsets are
+        // spelled out here instead of read back.
+        const COUNTS_Z_OFFSET: u64 = 8;
+        let cull_offset = PARAM_BYTES - 16;
+        let mut write_cull = |params: prism_render_driver::BufferId, active: u32| {
+            queue.write_buffer(
+                params,
+                COUNTS_Z_OFFSET,
+                &(punctuals.len() as u32).to_le_bytes(),
+            );
+            queue.write_buffer(
+                params,
+                cull_offset,
+                bytemuck::cast_slice(&[active, LIGHT_CULL_TILE_CAP, 0, 0]),
+            );
+        };
+        write_cull(f.pass.params, 0);
+
+        let mut encoder = CommandEncoder::new();
+        encoder.push_compute_pass(None, composite_commands(f.pass));
+        queue.submit(&[encoder.finish()]);
+        assert!(queue.wait_idle(), "full-loop composite dispatch completes");
+        let full_loop = queue
+            .read_texture_rgba16f(target.texture(), WIDTH, HEIGHT)
+            .expect("full-loop HDR readback must complete");
+        assert!(
+            full_loop[0][..3].iter().any(|value| *value > 0.0),
+            "the fixture must actually be lit for this comparison to mean anything: {:?}",
+            full_loop[0]
+        );
+        assert!(
+            f.pass.light_cull.is_none(),
+            "a frame at the cap must not build a cull target"
+        );
+
+        // Second arm: the same six lights, but the frame publishes a punctual
+        // count past the cap and advertises the cull to the shader, so the
+        // composite reads the tile list the cull pass writes.
+        f._lighting
+            .force_punctual_count_for_test(LIGHT_CULL_TILE_CAP + 1);
+        let mut pass = f
+            ._lighting
+            .target_pass(
+                &plan,
+                &target,
+                &f.runtime,
+                [0.0; 3],
+                f.pass
+                    .composite_material_buffers
+                    .expect("published fixture material buffers"),
+                None,
+            )
+            .expect("cull-enabled pass must be admitted");
+        let cull = pass
+            .light_cull
+            .expect("cull-enabled pass owns a tile target");
+        assert_eq!(cull.tile_count, 1, "a 9x7 target is exactly one 16x16 tile");
+        assert_eq!(
+            pass.params, f.pass.params,
+            "both arms share one param buffer"
+        );
+        write_cull(pass.params, 1);
+
+        let mut encoder = CommandEncoder::new();
+        encoder.push_compute_pass(
+            None,
+            vec![
+                ComputeCommand::SetPipeline(cull.pipeline),
+                ComputeCommand::SetBindGroup {
+                    index: 0,
+                    bind_group: cull.bind_group,
+                    dynamic_offsets: vec![],
+                },
+                ComputeCommand::Dispatch {
+                    x: cull.workgroups_x(),
+                    y: cull.workgroups_y(),
+                    z: 1,
+                },
+            ],
+        );
+        queue.submit(&[encoder.finish()]);
+        assert!(queue.wait_idle(), "light cull dispatch completes");
+
+        let mut encoder = CommandEncoder::new();
+        encoder.push_compute_pass(None, composite_commands(pass));
+        queue.submit(&[encoder.finish()]);
+        assert!(queue.wait_idle(), "culled composite dispatch completes");
+        let culled = queue
+            .read_texture_rgba16f(target.texture(), WIDTH, HEIGHT)
+            .expect("culled HDR readback must complete");
+
+        for (pixel, (full, culled)) in full_loop.iter().zip(culled.iter()).enumerate() {
+            assert_eq!(
+                full.map(f32::to_bits),
+                culled.map(f32::to_bits),
+                "pixel {pixel}: the cull path must reproduce the full loop bit for bit"
+            );
+        }
+        // The response buffer is written by the composite too; a differing word
+        // there would mean the two arms shaded different programs.
+        let response = queue
+            .read_buffer(pass.response_output, pass.response_output_size_bytes)
+            .expect("culled response readback must complete");
+        let response_words = bytemuck::cast_slice::<u8, f32>(&response);
+        assert!(
+            response_words[..16].iter().any(|word| *word != 0.0),
+            "the culled arm must shade a real response"
+        );
     }
 
     #[test]
@@ -4963,7 +5615,12 @@ return RegisteredResponse(
         sampled_surface.base_color = core::array::from_fn(|c| srgb8_to_linear(srgb8(parameters.base_color[c])));
         sampled_surface.emissive = core::array::from_fn(|c| parameters.emission_color[c] * parameters.emission_luminance);
         sampled_surface.metallic = parameters.base_metalness;
-        let b = half_rgba_values([parameters.specular_roughness, parameters.ambient_occlusion, parameters.coat_weight, 0.0]);
+        let b = half_rgba_values([
+            parameters.specular_roughness,
+            parameters.ambient_occlusion,
+            parameters.coat_weight,
+            0.0,
+        ]);
         sampled_surface.perceptual_roughness = b[0];
         sampled_surface.ambient_occlusion = b[1];
         sampled_surface.clearcoat = b[2];
@@ -4978,8 +5635,14 @@ return RegisteredResponse(
             },
         );
         let expected = channels.radiance;
-        let expected_response = response_oracle(channels.direct, [0.0; 3], [0.0; 3],
-            channels.transmission, sampled_surface.emissive, 1.0);
+        let expected_response = response_oracle(
+            channels.direct,
+            [0.0; 3],
+            [0.0; 3],
+            channels.transmission,
+            sampled_surface.emissive,
+            1.0,
+        );
         for channel in 0..3 {
             assert!(
                 (hdr[0][channel] - expected[channel]).abs() <= 0.004,
@@ -5590,9 +6253,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                         assert!((f32::from_bits(sample[4 + channel]) - expected).abs() <= 0.0005);
                     }
                     assert_eq!(sample[7], surface_id, "canonical header row identity");
-                    let expected_gradients = half_rgba_values([
-                        2.0 / WIDTH as f32, 0.0, 0.0, -2.0 / HEIGHT as f32,
-                    ]);
+                    let expected_gradients =
+                        half_rgba_values([2.0 / WIDTH as f32, 0.0, 0.0, -2.0 / HEIGHT as f32]);
                     for (channel, expected) in expected_gradients.into_iter().enumerate() {
                         assert_eq!(f32::from_bits(sample[12 + channel]), expected,
                             "actual UV derivative {channel} at {x},{y}");
@@ -6321,6 +6983,14 @@ pub struct LightingGpuBundle {
     pub composite_aov_placeholder: prism_render_driver::TextureId,
     /// Reserved 1x1 view of [`Self::composite_aov_placeholder`].
     pub composite_aov_placeholder_view: prism_render_driver::TextureViewId,
+    /// 1x1 `R32Uint` bound at group 1 binding 13 on frames that do not cull.
+    pub light_cull_placeholder: prism_render_driver::TextureId,
+    /// Reserved 1x1 view of [`Self::light_cull_placeholder`].
+    pub light_cull_placeholder_view: prism_render_driver::TextureViewId,
+    /// Forward+ tile cull pipeline, shared by every target of this bundle.
+    pub light_cull_pipeline: prism_render_driver::ComputePipelineId,
+    /// Group-0 layout of [`Self::light_cull_pipeline`].
+    pub light_cull_layout: BindGroupLayoutId,
     /// Shared pipeline layout for both the builtin and linked registered
     /// composite variants. Keeping the layout in the replay bundle lets a
     /// registered response pipeline swap only its shader module and pipeline.
@@ -6377,10 +7047,16 @@ pub(crate) struct LightingGpuPass {
     /// variant stores planes, so a caller that replaces the composite pipeline
     /// (a registered response source) must keep the variant.
     aov: bool,
+    /// Per-tile punctual-light list this view must dispatch before the
+    /// composite, or `None` when the frame keeps the untouched full punctual
+    /// loop. See [`LightCullTarget`].
+    pub(crate) light_cull: Option<LightCullTarget>,
     /// AOV-writing composite variant, when the state was built with one.
     pub composite_pipeline_aov: Option<prism_render_driver::ComputePipelineId>,
     /// Placeholder bound at group 1 binding 8 when no AOV target is attached.
     pub composite_aov_placeholder_view: prism_render_driver::TextureViewId,
+    /// Placeholder bound at group 1 binding 13 when this view does not cull.
+    pub composite_light_cull_placeholder_view: prism_render_driver::TextureViewId,
     pub composite_pipeline_layout: prism_render_driver::PipelineLayoutId,
     pub surface_identity_pipeline: prism_render_driver::ComputePipelineId,
     pub composite_static_layout: BindGroupLayoutId,
@@ -6444,11 +7120,101 @@ pub(crate) struct LightingGpuPass {
     pub workgroups: u32,
 }
 
+/// One frame's forward+ light-cull dispatch for a single target.
+///
+/// The frame graph records a compute pass that walks each 16x16 tile, bounds it
+/// by the positions the tile actually shades, and writes the punctual lights
+/// whose attenuation cannot be zero there. The composite then visits only the
+/// listed indices.
+///
+/// The list lives in one `R32Uint` storage texture laid out flat: tile `t` owns
+/// words `[t * S, t * S + S)` where `S` is
+/// [`LIGHT_CULL_TILE_STRIDE`] (`cap + 1`). Word `t * S` is the listed count, or
+/// [`LIGHT_CULL_TILE_FULL`] when the tile has more than `cap` relevant lights
+/// and the composite must fall back to the full loop for it. The flat layout
+/// keeps a 4K frame (32400 tiles, 2.1M words) inside
+/// `max_texture_dimension_2d`, which a `(cap + 1, tiles)` layout would not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LightCullTarget {
+    /// Cull compute pipeline, created once per lighting bundle.
+    pub pipeline: prism_render_driver::ComputePipelineId,
+    /// Group-0 binding for the tile pass: params, light tables, the four
+    /// GBuffer planes the tile bound reads, and the tile texture itself.
+    pub bind_group: prism_render_driver::BindGroupId,
+    /// Flat tile-list storage texture, owned by the target cache.
+    pub tiles: prism_render_driver::TextureId,
+    /// The view the composite binds at group 1 binding 13.
+    pub tiles_view: prism_render_driver::TextureViewId,
+    /// Four-byte counter the cull pass increments once per tile that fell back
+    /// to the full loop (either not boundable or over the cap). Read-only for
+    /// every consumer of [`LightingGpuPass::light_cull_overflow_counter`]; the
+    /// engine zeroes it before each dispatch and never blocks on it.
+    pub overflow: prism_render_driver::BufferId,
+    /// Allocated texture width in texels (always [`LIGHT_CULL_TEX_WIDTH`]).
+    pub texture_width: u32,
+    /// Allocated texture height in texels.
+    pub texture_height: u32,
+    /// Tiles along x for this target extent.
+    pub tiles_x: u32,
+    /// Tiles along y for this target extent.
+    pub tiles_y: u32,
+    /// `tiles_x * tiles_y`.
+    pub tile_count: u32,
+    /// Per-tile list capacity this dispatch was sized for.
+    pub cap: u32,
+}
+
+impl LightCullTarget {
+    /// Tiles along each axis for `extent`, the exact formula both shaders use.
+    #[must_use]
+    pub(crate) const fn tiles_for(extent: u32) -> u32 {
+        extent.div_ceil(LIGHT_CULL_TILE)
+    }
+
+    /// Workgroups the cull dispatch needs: one invocation per tile, 16x16 tiles
+    /// per workgroup, so one workgroup covers a 256x256 pixel block.
+    #[must_use]
+    pub(crate) const fn workgroups_x(self) -> u32 {
+        self.tiles_x.div_ceil(LIGHT_CULL_TILE)
+    }
+
+    /// See [`Self::workgroups_x`].
+    #[must_use]
+    pub(crate) const fn workgroups_y(self) -> u32 {
+        self.tiles_y.div_ceil(LIGHT_CULL_TILE)
+    }
+}
+
 impl LightingGpuPass {
     /// Returns whether this pass resolves into the AOV plane stack.
     #[must_use]
     pub(crate) const fn is_aov(self) -> bool {
         self.aov
+    }
+
+    /// Buffer the cull pass increments once per tile that fell back to the full
+    /// loop, or `None` when this frame keeps the untouched loop.
+    ///
+    /// Read-only by contract: the engine zeroes the counter before the dispatch
+    /// and never waits for it, so a host that wants the number reads this buffer
+    /// after the submission completes. `0` therefore means "no tile degraded",
+    /// and any other value means the composite visited every punctual light for
+    /// that many tiles — the conservative outcome, not a dropped light.
+    #[must_use]
+    pub const fn light_cull_overflow_counter(self) -> Option<prism_render_driver::BufferId> {
+        match self.light_cull {
+            Some(cull) => Some(cull.overflow),
+            None => None,
+        }
+    }
+
+    /// Tiles this frame's cull pass covered, or `0` when it does not cull.
+    #[must_use]
+    pub const fn light_cull_tile_count(self) -> u32 {
+        match self.light_cull {
+            Some(cull) => cull.tile_count,
+            None => 0,
+        }
     }
 
     #[must_use]
@@ -6538,18 +7304,18 @@ impl LightingGpuPass {
     ) -> Result<BindGroupId, LightingCompositeMaterialBindingError> {
         validate_composite_material_resources(resources)?;
         validate_composite_material_generation(buffers, resources)?;
-        let [
-            (headers, headers_size),
-            (parameters, parameters_size),
-            (execution_plans, execution_plans_size),
-        ] =
+        let [(headers, headers_size), (parameters, parameters_size), (execution_plans, execution_plans_size)] =
             validate_composite_material_buffers(buffers)?;
         let mut entries = vec![
             buffer_binding(0, headers, headers_size),
             buffer_binding(1, parameters, parameters_size),
             buffer_binding(2, resources.texture_rows, resources.texture_rows_size_bytes),
             buffer_binding(10, execution_plans, execution_plans_size),
-            buffer_binding(5, resources.vt_page_table, resources.vt_page_table_size_bytes),
+            buffer_binding(
+                5,
+                resources.vt_page_table,
+                resources.vt_page_table_size_bytes,
+            ),
             buffer_binding(6, resources.vt_config, resources.vt_config_size_bytes),
             BindGroupEntry {
                 binding: 7,
@@ -6612,8 +7378,7 @@ impl LightingGpuPass {
                 buffers,
                 resources,
                 direct_owner,
-            )?,
-        );
+            )?);
         self.composite_material_buffers = Some(buffers);
         self.composite_material_resources = Some(resources);
         Ok(self)
@@ -6647,6 +7412,7 @@ impl LightingGpuPass {
         device: &D,
         target: LightingCompositeTarget,
         aov_view: TextureViewId,
+        cull_view: TextureViewId,
     ) -> Result<BindGroupId, LightingCompositeTargetError> {
         validate_composite_target(target)?;
         Ok(device.create_bind_group(&BindGroupDescriptor {
@@ -6708,6 +7474,10 @@ impl LightingGpuPass {
                 BindGroupEntry {
                     binding: 8,
                     resource: BindingResource::TextureView(aov_view),
+                },
+                BindGroupEntry {
+                    binding: 13,
+                    resource: BindingResource::TextureView(cull_view),
                 },
             ],
         }))
@@ -6850,6 +7620,11 @@ struct CompositeTargetKey {
     /// AOV plane stack bound at binding 8. Part of the identity so a target
     /// rendered once with and once without AOV never shares a bind group.
     aov_view: Option<TextureViewId>,
+    /// Per-tile light list bound at binding 13. Part of the identity for the
+    /// same reason as `aov_view`: the frame that culls binds the real tile
+    /// texture, and every frame that does not must bind the 1x1 placeholder,
+    /// so the two forms can never share a cached bind group.
+    cull_view: Option<TextureViewId>,
     width: u32,
     height: u32,
 }
@@ -6861,6 +7636,23 @@ impl CompositeTargetKey {
     /// (it is not part of [`RenderTarget`]), so the target pass stamps it.
     fn with_aov_view(self, aov_view: Option<TextureViewId>) -> Self {
         Self { aov_view, ..self }
+    }
+
+    /// Returns this key with the light-cull tile texture attached.
+    fn with_light_cull_view(self, cull_view: Option<TextureViewId>) -> Self {
+        Self { cull_view, ..self }
+    }
+
+    /// This key with every optional slot cleared, i.e. the target identity.
+    ///
+    /// Cache eviction matches on this form so one `evict_target` call drops the
+    /// plain, AOV and culled bind groups of a target in one sweep.
+    fn target_identity(self) -> Self {
+        Self {
+            aov_view: None,
+            cull_view: None,
+            ..self
+        }
     }
 }
 
@@ -6880,6 +7672,7 @@ impl From<&RenderTarget> for CompositeTargetKey {
             surface_identity_buffer: target.surface_identity_buffer(),
             hdr_target_view: target.view(),
             aov_view: None,
+            cull_view: None,
             width: target.viewport().extent().width,
             height: target.viewport().extent().height,
         }
@@ -6911,6 +7704,12 @@ struct CompositeTargetCache {
         ),
         BindGroupId,
     >,
+    /// Per-target tile list and cull dispatch, keyed by the target identity.
+    ///
+    /// AOV and non-AOV variants of one target share it, exactly like the
+    /// response buffer: the list is written by a pass that never reads the AOV
+    /// planes, and both variants read the same tiles during one composite.
+    light_cull: BTreeMap<CompositeTargetKey, LightCullTarget>,
     material_buffers: Option<LightingCompositeMaterialBuffers>,
     material_resources: Option<LightingCompositeMaterialResourceIds>,
     material_group: Option<BindGroupId>,
@@ -6944,6 +7743,81 @@ struct GiViewLaneCache {
     device_generation: Option<u64>,
     device: Option<Arc<dyn RenderDevice + Send + Sync>>,
     lanes: BTreeMap<GiViewKey, GiViewLane>,
+}
+
+/// Builds the tile list storage texture and the cull bind group for one target.
+///
+/// The texture is `LIGHT_CULL_TEX_WIDTH` wide and as tall as the frame's tile
+/// list needs. The width is a fixed constant rather than `words` so the shader's
+/// flat-texel mapping (`word % LIGHT_CULL_TEX_WIDTH`) is exact for every extent,
+/// including small windows that need a single row.
+fn create_light_cull_target<D: RenderDevice>(
+    device: &D,
+    bundle: &LightingGpuBundle,
+    key: CompositeTargetKey,
+) -> LightCullTarget {
+    let tiles_x = LightCullTarget::tiles_for(key.width);
+    let tiles_y = LightCullTarget::tiles_for(key.height);
+    let tile_count = tiles_x * tiles_y;
+    let words = tile_count * LIGHT_CULL_TILE_STRIDE;
+    let texture_width = LIGHT_CULL_TEX_WIDTH;
+    let texture_height = words.div_ceil(texture_width).max(1);
+    let tiles = device.create_texture(&TextureDescriptor {
+        label: Some("lighting-light-cull-tiles".into()),
+        size: Extent3d::new_2d(texture_width, texture_height),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: LIGHT_CULL_TILE_FORMAT,
+        usage: TextureUsages::STORAGE_BINDING,
+    });
+    let tiles_view = device.create_texture_view(tiles, &TextureViewDescriptor::default());
+    let overflow = device.create_buffer(&BufferDescriptor::new(
+        LIGHT_CULL_OVERFLOW_BYTES,
+        BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+    ));
+    let bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("lighting-light-cull-bind-group".into()),
+        layout: Some(bundle.light_cull_layout),
+        entries: vec![
+            buffer_binding(0, bundle.params, PARAM_BYTES),
+            buffer_binding(1, bundle.lights, LIGHT_TABLES_BYTES),
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(key.position_x_view),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::TextureView(key.position_y_view),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(key.position_z_view),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::TextureView(key.normal_view),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::TextureView(tiles_view),
+            },
+            buffer_binding(7, overflow, LIGHT_CULL_OVERFLOW_BYTES),
+        ],
+    });
+    LightCullTarget {
+        pipeline: bundle.light_cull_pipeline,
+        bind_group,
+        tiles,
+        tiles_view,
+        overflow,
+        texture_width,
+        texture_height,
+        tiles_x,
+        tiles_y,
+        tile_count,
+        cap: LIGHT_CULL_TILE_CAP,
+    }
 }
 
 struct RegisteredCompositePipeline {
@@ -6994,12 +7868,16 @@ impl CompositeTargetCache {
             .groups
             .keys()
             .copied()
-            .filter(|target_key| target_key.with_aov_view(None) == key)
+            .filter(|target_key| target_key.target_identity() == key)
             .collect::<Vec<_>>();
         for group_key in group_keys {
             if let Some(group) = self.groups.remove(&group_key) {
                 device.destroy_bind_group(group);
             }
+        }
+        if let Some(cull) = self.light_cull.remove(&key.target_identity()) {
+            device.destroy_bind_group(cull.bind_group);
+            device.destroy_texture(cull.tiles);
         }
         let camera_keys = self
             .camera_groups
@@ -7038,6 +7916,10 @@ impl CompositeTargetCache {
             for group in self.identity_groups.values().copied() {
                 device.destroy_bind_group(group);
             }
+            for cull in self.light_cull.values().copied() {
+                device.destroy_bind_group(cull.bind_group);
+                device.destroy_texture(cull.tiles);
+            }
             if let Some(group) = self.material_group.take() {
                 device.destroy_bind_group(group);
             }
@@ -7057,6 +7939,7 @@ impl CompositeTargetCache {
         self.groups.clear();
         self.camera_groups.clear();
         self.identity_groups.clear();
+        self.light_cull.clear();
         self.material_buffers = None;
         self.material_resources = None;
         self.material_owner = None;
@@ -7136,6 +8019,11 @@ struct PreparedLightingFrame {
     candidate_rays_per_surface: u32,
     candidate_source: GiCandidateSource,
     execution_flags: u32,
+    /// Punctual lights in the published table. The light-cull pass is gated on
+    /// this: at or below [`LIGHT_CULL_TILE_CAP`] every tile would list every
+    /// light anyway, so the frame keeps the untouched full loop and stays
+    /// bit-identical.
+    punctual_count: u32,
 }
 
 #[derive(Default)]
@@ -7224,6 +8112,24 @@ struct StagedLightingInputs {
 fn lighting_execution_flags(plan: &LightingPlan) -> u32 {
     u32::from(plan.recipes.contains(&RecipeId::SpecializedDeterministic))
         | (u32::from(plan.recipes.contains(&RecipeId::WorldRestir)) << 1)
+}
+
+/// Whether this frame dispatches the light-cull pass.
+///
+/// Two conditions, and the second is the acceptance contract: at or below
+/// [`LIGHT_CULL_TILE_CAP`] punctual lights a 64-entry tile list is provably
+/// lossless but still costs a dispatch, a read and an indirection per pixel, so
+/// the frame keeps the untouched full loop instead — same shader, same light
+/// order, same `to_bits()` output. The direct lane must also be running;
+/// without it the composite never enters a punctual loop and the list would be
+/// dead work.
+///
+/// The decision is published to the shader in `params.cull.x` by the same
+/// caller that writes `params.counts`, so the composite and the dispatcher can
+/// never disagree.
+pub(crate) fn light_cull_active(execution_flags: u32, punctual_count: u32) -> bool {
+    const DIRECT_LANE: u32 = 1;
+    execution_flags & DIRECT_LANE != 0 && punctual_count > LIGHT_CULL_TILE_CAP
 }
 
 fn validate_radiance_capacity(
@@ -7604,6 +8510,11 @@ where
         }
         let surface_count = staged.surfaces.len() as u32;
         let execution_flags = lighting_execution_flags(plan);
+        // The tile list only pays off once a tile cannot list every punctual
+        // light. Below the cap the composite's per-pixel loop and the tile loop
+        // would visit the same lights in the same order, so the frame keeps the
+        // untouched loop, dispatches no cull pass and stays bit-identical.
+        let light_cull = light_cull_active(execution_flags, punctual_count as u32);
         let params = GpuLightingParams {
             counts: [
                 surface_count,
@@ -7621,6 +8532,7 @@ where
                     .map_or(0, |packed| packed.len() as u32),
             ],
             stylized: inputs.stylized,
+            cull: [u32::from(light_cull), LIGHT_CULL_TILE_CAP, 0, 0],
         };
         queue.write_buffer(bundle.params, 0, bytes_of(&params));
         if !staged.surfaces.is_empty() {
@@ -7650,11 +8562,7 @@ where
             0,
             0,
         ];
-        queue.write_buffer(
-            bundle.gi_temporal_params,
-            0,
-            cast_slice(&temporal_counts),
-        );
+        queue.write_buffer(bundle.gi_temporal_params, 0, cast_slice(&temporal_counts));
         // Publish one coherent frame only after every validation and write.
         *prepared = PreparedLightingFrame {
             bundle: Some(bundle),
@@ -7662,6 +8570,7 @@ where
             candidate_rays_per_surface: staged.rays_per_surface,
             candidate_source: plan.candidate_source,
             execution_flags,
+            punctual_count: punctual_count as u32,
         };
         Ok(())
     }
@@ -7844,6 +8753,8 @@ where
             aov: false,
             composite_pipeline_aov: bundle.composite_pipeline_aov,
             composite_aov_placeholder_view: bundle.composite_aov_placeholder_view,
+            composite_light_cull_placeholder_view: bundle.light_cull_placeholder_view,
+            light_cull: None,
             composite_pipeline_layout: bundle.composite_pipeline_layout,
             surface_identity_pipeline: bundle.surface_identity_pipeline,
             composite_static_layout: bundle.composite_static_layout,
@@ -7934,6 +8845,15 @@ where
             Some(view) => self.pass_for_view(plan, view)?,
             None => self.pass(plan)?,
         };
+        // The list is only worth a dispatch once a tile cannot hold every
+        // punctual light; below the cap the composite keeps its untouched loop.
+        let light_cull_requested = {
+            let prepared = self
+                .prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            light_cull_active(prepared.execution_flags, prepared.punctual_count)
+        };
         let bundle = self.bundle.current();
         let device = runtime.device_handle();
         let device_dyn: Arc<dyn RenderDevice + Send + Sync> = device.clone();
@@ -7967,6 +8887,7 @@ where
                 cache.groups.clear();
                 cache.camera_groups.clear();
                 cache.identity_groups.clear();
+                cache.light_cull.clear();
                 cache.material_group = None;
                 cache.material_buffers = None;
                 cache.material_resources = None;
@@ -7997,6 +8918,37 @@ where
             cache.camera_groups.clear();
             cache.reflection_revision = Some(reflection_revision);
         }
+        // One tile list per target, shared by its plain and AOV variants: the
+        // cull pass never reads the AOV planes and both variants composite the
+        // same tiles. Frames that do not cull bind the 1x1 placeholder instead,
+        // which is why the view is part of the group key below.
+        let light_cull = if light_cull_requested {
+            let target_key = plain_key;
+            let existing = cache.light_cull.get(&target_key).copied();
+            match existing {
+                Some(existing) => Some(existing),
+                None => {
+                    let created = create_light_cull_target(&*device, &bundle, target_key);
+                    cache.light_cull.insert(target_key, created);
+                    Some(created)
+                }
+            }
+        } else {
+            None
+        };
+        let cull_view = light_cull.map_or(pass.composite_light_cull_placeholder_view, |cull| {
+            cull.tiles_view
+        });
+        if let Some(cull) = light_cull {
+            // The counter is per dispatch, not per target: a cached list must not
+            // carry a previous frame's degradation into this frame's reading.
+            runtime.queue().write_buffer(
+                cull.overflow,
+                0,
+                &[0u8; LIGHT_CULL_OVERFLOW_BYTES as usize],
+            );
+        }
+        let key = key.with_light_cull_view(light_cull.map(|cull| cull.tiles_view));
         let (camera_group, camera_buffer) =
             if let Some(binding) = cache.camera_groups.get(&camera_key).copied() {
                 binding
@@ -8047,12 +8999,14 @@ where
                         height: key.height,
                     },
                     key.aov_view.unwrap_or(pass.composite_aov_placeholder_view),
+                    cull_view,
                 )
                 .ok()?;
             cache.groups.insert(key, group);
             group
         };
         pass.composite_target_bind_group = Some(group);
+        pass.light_cull = light_cull;
         pass.response_output = response_output;
         pass.response_output_size_bytes = response_output_size_bytes;
         // AOV output needs the AOV-writing pipeline. A state built without AOV
@@ -8068,6 +9022,17 @@ where
     /// Returns the only target-aware production pass. Its material bindings
     /// must reference one completion-published canonical generation; the
     /// optional source is used only for registered response programs.
+    /// Test-only seam: publishes a punctual count larger than the staged light
+    /// table, so a GPU test can exercise the Forward+ cull path on a small
+    /// fixture without staging hundreds of real emitters.
+    #[cfg(test)]
+    pub(crate) fn force_punctual_count_for_test(&self, punctual_count: u32) {
+        self.prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .punctual_count = punctual_count;
+    }
+
     pub(crate) fn target_pass(
         &self,
         plan: &LightingPlan,
@@ -8321,21 +9286,23 @@ where
                 .identity_groups
                 .keys()
                 .copied()
-                .filter(|(
-                    target_key,
-                    old_headers,
-                    old_plans,
-                    old_programs,
-                    old_optical_programs,
-                    old_optical_nodes,
-                )| {
-                    *target_key == key
-                        && (*old_headers != headers
-                            || *old_plans != execution_plans
-                            || *old_programs != execution_programs
-                            || *old_optical_programs != optical_programs
-                            || *old_optical_nodes != optical_nodes)
-                })
+                .filter(
+                    |(
+                        target_key,
+                        old_headers,
+                        old_plans,
+                        old_programs,
+                        old_optical_programs,
+                        old_optical_nodes,
+                    )| {
+                        *target_key == key
+                            && (*old_headers != headers
+                                || *old_plans != execution_plans
+                                || *old_programs != execution_programs
+                                || *old_optical_programs != optical_programs
+                                || *old_optical_nodes != optical_nodes)
+                    },
+                )
                 .collect::<Vec<_>>();
             for old_key in old_keys {
                 if let Some(old_group) = cache.identity_groups.remove(&old_key) {
@@ -8534,7 +9501,11 @@ where
     ///
     /// Returns `None` when the view has no lane yet, so a caller can never
     /// silently composite a frame-global buffer in place of a missing view.
-    pub(crate) fn pass_for_view(&self, plan: &LightingPlan, view: GiViewKey) -> Option<LightingGpuPass> {
+    pub(crate) fn pass_for_view(
+        &self,
+        plan: &LightingPlan,
+        view: GiViewKey,
+    ) -> Option<LightingGpuPass> {
         let mut pass = self.pass(plan)?;
         let cache = self
             .view_lanes
@@ -10569,16 +11540,14 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         device.create_bind_group_layout(&composite_static_layout_descriptor());
     let composite_target_layout =
         device.create_bind_group_layout(&composite_target_layout_descriptor());
-    let composite_material_layout =
-        device.create_bind_group_layout(&composite_material_layout_descriptor_for(
-            composite_material_bindless,
-        ));
+    let composite_material_layout = device.create_bind_group_layout(
+        &composite_material_layout_descriptor_for(composite_material_bindless),
+    );
     // The shadow contract is group 3. Its layout is always declared so the
     // pipeline layout is independent of per-frame shadow availability; the
     // fallback binding below makes the group always bindable.
-    let composite_shadow_layout = device.create_bind_group_layout(
-        &crate::shadow::map::shadow_bind_group_layout_descriptor(),
-    );
+    let composite_shadow_layout =
+        device.create_bind_group_layout(&crate::shadow::map::shadow_bind_group_layout_descriptor());
     let composite_shadow_fallback_bind_group = {
         let texture =
             device.create_texture(&crate::shadow::map::shadow_texture_descriptor(1, 1));
@@ -10620,7 +11589,11 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
             label: Some("lighting-composite-shadow-fallback-bind-group".into()),
             layout: Some(composite_shadow_layout),
             entries: vec![
-                buffer_binding(0, uniforms, crate::shadow::composite::SHADOW_UNIFORM_BYTES as u64),
+                buffer_binding(
+                    0,
+                    uniforms,
+                    crate::shadow::composite::SHADOW_UNIFORM_BYTES as u64,
+                ),
                 buffer_binding(
                     1,
                     matrices,
@@ -10657,15 +11630,62 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
     });
     // Same layout, same entry point: only the injected `AOV_ENABLED` constant
     // differs, so the AOV variant cannot drift from the shipped composite.
-    let composite_pipeline_aov =
-        composite_shader_aov.map(|module| {
-            device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("lighting-composite-compute-aov".into()),
-                layout: Some(composite_pipeline_layout),
-                module,
-                entry_point: "main".into(),
-            })
-        });
+    let composite_pipeline_aov = composite_shader_aov.map(|module| {
+        device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("lighting-composite-compute-aov".into()),
+            layout: Some(composite_pipeline_layout),
+            module,
+            entry_point: "main".into(),
+        })
+    });
+    // Forward+ light cull. Group 0 is its own layout rather than the
+    // composite's: the pass reads `params`, the light tables, four GBuffer
+    // planes and the tile list, and nothing else. Keeping it separate leaves
+    // the composite's four-group pipeline layout — already at the portability
+    // floor of `max_bind_groups` — and its pinned storage-buffer count exactly
+    // as they were.
+    let light_cull_shader = device.create_shader_module(&ShaderModuleDescriptor {
+        label: Some("lighting-light-cull-shader".into()),
+        source: ShaderSource::Wgsl(Cow::Owned(light_cull_shader_source())),
+    });
+    let light_cull_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("lighting-light-cull-layout".into()),
+        entries: vec![
+            uniform_layout(0),
+            storage_layout(1, LIGHT_TABLES_BYTES, true),
+            texture_layout(2, COMPOSITE_POSITION_X_FORMAT.sample_type()),
+            texture_layout(3, COMPOSITE_POSITION_Y_FORMAT.sample_type()),
+            texture_layout(4, COMPOSITE_POSITION_Z_FORMAT.sample_type()),
+            texture_layout(5, COMPOSITE_NORMAL_FORMAT.sample_type()),
+            storage_texture_read_write_layout(6, LIGHT_CULL_TILE_FORMAT),
+            storage_layout(7, LIGHT_CULL_OVERFLOW_BYTES, false),
+        ],
+    });
+    let light_cull_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("lighting-light-cull-pipeline-layout".into()),
+        bind_group_layouts: vec![light_cull_layout],
+        push_constant_ranges: Vec::new(),
+    });
+    let light_cull_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some("lighting-light-cull-compute".into()),
+        layout: Some(light_cull_pipeline_layout),
+        module: light_cull_shader,
+        entry_point: "main".into(),
+    });
+    // Group 1 binding 13 must be bound on every frame, culling or not, because
+    // a bind group has to satisfy every entry of its layout. Frames at or below
+    // the cap bind this 1x1 placeholder and never read it.
+    let light_cull_placeholder = device.create_texture(&TextureDescriptor {
+        label: Some("lighting-light-cull-placeholder".into()),
+        size: Extent3d::new_2d(1, 1),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: LIGHT_CULL_TILE_FORMAT,
+        usage: TextureUsages::STORAGE_BINDING,
+    });
+    let light_cull_placeholder_view =
+        device.create_texture_view(light_cull_placeholder, &TextureViewDescriptor::default());
     let surface_identity_shader = device.create_shader_module(&ShaderModuleDescriptor {
         label: Some("lighting-surface-identity-shader".into()),
         source: ShaderSource::Wgsl(Cow::Borrowed(include_str!(concat!(
@@ -10718,6 +11738,10 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         composite_pipeline_aov,
         composite_aov_placeholder,
         composite_aov_placeholder_view,
+        light_cull_placeholder,
+        light_cull_placeholder_view,
+        light_cull_pipeline,
+        light_cull_layout,
         composite_pipeline_layout,
         surface_identity_pipeline,
         composite_static_layout,
@@ -10744,7 +11768,7 @@ mod composite_storage_budget_tests {
     //! buffers, so `create_pipeline_layout` failed on every adapter that
     //! reports the portability floor and every frame died with it.
 
-    use super::{COMPOSITE_STORAGE_BUFFER_LIMIT, composite_storage_buffer_count};
+    use super::{composite_storage_buffer_count, COMPOSITE_STORAGE_BUFFER_LIMIT};
 
     #[test]
     fn the_row_form_stays_within_the_storage_buffer_ceiling() {
@@ -10795,7 +11819,11 @@ mod composite_storage_budget_tests {
             groups
                 .iter()
                 .flat_map(|group| group.entries.iter())
-                .filter(|entry| entry.visibility.contains(prism_render_driver::ShaderStages::COMPUTE))
+                .filter(|entry| {
+                    entry
+                        .visibility
+                        .contains(prism_render_driver::ShaderStages::COMPUTE)
+                })
                 .filter(|entry| {
                     matches!(
                         entry.ty,
