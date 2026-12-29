@@ -794,6 +794,20 @@ fn append_target_graph(
             shadow.pass_count(prepared)
         })
         .unwrap_or(0);
+    // The live cascade map is only valid once this graph inserts the caster
+    // passes that clear and fill it. Bind it only in that case; a prepared
+    // pass consumed outside the graph (headless readback, direct compute
+    // submission) keeps the neutral fallback that `target_pass` selected.
+    let lighting = lighting.map(|mut pass| {
+        if shadow_caster_passes > 0 {
+            if let Some(live) = shadow.and_then(|shadow| {
+                shadow.resources.live_bind_group(&pass.shadow_plan)
+            }) {
+                pass.composite_shadow_bind_group = live;
+            }
+        }
+        pass
+    });
     let scene_passes = 2
         + u32::from(lighting.is_none())
         + shadow_caster_passes
@@ -2335,7 +2349,13 @@ fn append_target_graph(
                 format!("prism-shadow-cascade-{layer}"),
                 PassFlags::SIDE_EFFECT,
                 |builder| {
-                    let _depth = builder.depth_attachment(handle);
+                    // The shadow path projects to a standard [0, 1] depth
+                    // (near = 0, far = 1), not the reversed-Z convention the
+                    // graph's implicit first-write clear uses. Clear the layer
+                    // to the far value so a cascade with no caster in it reads
+                    // as unoccluded instead of fully shadowed.
+                    let _depth =
+                        builder.depth_attachment_load(handle, prism_render_driver::DepthLoadOp::Clear(1.0));
                     move |ctx| {
                         crate::shadow::record_shadow_caster_batch(ctx, &batch);
                     }

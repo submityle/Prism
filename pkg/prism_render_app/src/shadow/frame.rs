@@ -308,6 +308,20 @@ impl ShadowGpuResources {
         self.lock().last
     }
 
+    /// The live map's bind group for `plan`, when a map exists.
+    ///
+    /// The frame graph binds this only after it has inserted the caster
+    /// passes that clear and fill the map for the current frame. A composite
+    /// recorded outside the graph (headless readback, direct compute
+    /// submission) has no such passes and must keep the pool's neutral
+    /// fallback group instead.
+    #[must_use]
+    pub(crate) fn live_bind_group(&self, plan: &ShadowFramePlan) -> Option<BindGroupId> {
+        let state = self.lock();
+        let pool = state.pool.as_ref()?;
+        (plan.is_active() && pool.texture().is_some()).then(|| pool.bind_group(plan))
+    }
+
     /// Rebuilds every GPU object for `generation`, dropping pipeline handles for
     /// the old device.
     ///

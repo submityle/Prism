@@ -6020,8 +6020,12 @@ pub(crate) struct LightingGpuPass {
     pub composite_shadow_layout: BindGroupLayoutId,
     /// Group-3 binding to record when no shadow map is resident.
     pub composite_shadow_fallback_bind_group: BindGroupId,
-    /// Group-3 binding this view must actually record: the live cascade map,
-    /// or the fallback when the plan is inactive.
+    /// Group-3 binding this view records when no shadow caster pass runs for
+    /// the plan. The target pass prepares the plan from the camera position,
+    /// but only the frame graph knows whether it inserts the caster passes
+    /// that clear and fill the map, so it upgrades this to the live map's
+    /// group when it does; a composite recorded outside the graph keeps the
+    /// neutral fallback.
     pub composite_shadow_bind_group: BindGroupId,
     /// Cascade plan this view renders and samples.
     pub shadow_plan: crate::shadow::ShadowFramePlan,
@@ -7653,7 +7657,12 @@ where
             &directionals,
             &crate::shadow::ShadowFramePolicy::default(),
         );
-        pass.composite_shadow_bind_group = shadow.bind_group;
+        // Default to the neutral fallback. The map only becomes valid once the
+        // frame graph inserts the caster passes that clear and fill it, so the
+        // graph upgrades this binding to `shadow.bind_group`; a composite
+        // recorded without those passes (headless readback, direct compute
+        // submission) must not sample the uninitialised depth array.
+        pass.composite_shadow_bind_group = pass.composite_shadow_fallback_bind_group;
         pass.shadow_plan = shadow.plan;
         pass.shadow_texture = shadow.texture;
         pass.shadow_resolution = shadow.resolution;

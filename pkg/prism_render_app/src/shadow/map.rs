@@ -17,10 +17,12 @@
 //! # Fallback
 //!
 //! `bind_group` always exists, even when no map has been rendered: in that case
-//! it is the *fallback* group, built against a 1x1 depth texture and the
-//! disabled uniform block. The composite's pipeline layout therefore always
-//! declares four groups and never has to recompile or drop the shadow binding
-//! when the map is absent.
+//! it is the *fallback* group, built against a 1x1 depth texture and its own
+//! zero-initialised uniform and matrix buffers. The zero block records no
+//! cascades (`cascade_count == 0`), so the composite shader's first guard
+//! returns an unshadowed `1.0` no matter what the live buffers contain. The
+//! composite's pipeline layout therefore always declares four groups and never
+//! has to recompile or drop the shadow binding when the map is absent.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -235,6 +237,15 @@ pub struct ShadowMapPool {
     sampler: SamplerId,
     uniforms: BufferId,
     matrices: BufferId,
+    /// Zero-initialised uniform block bound by the fallback group only.
+    ///
+    /// The fallback group must stay neutral even while the live map's
+    /// `upload` has written an active plan into `uniforms`. Keeping its own
+    /// buffers means binding the fallback never depends on upload order, and
+    /// its zero `cascade_count` makes the shader return `1.0` early.
+    fallback_uniforms: BufferId,
+    /// Zero-initialised matrix block bound by the fallback group only.
+    fallback_matrices: BufferId,
     bind_group_layout: BindGroupLayoutId,
     fallback_texture: TextureId,
     fallback_view: TextureViewId,
@@ -259,6 +270,16 @@ impl ShadowMapPool {
             "prism-shadow-matrices",
             (SHADOW_MATRIX_COUNT * SHADOW_MATRIX_STRIDE) as u64,
         );
+        let fallback_uniforms = create_buffer(
+            device,
+            "prism-shadow-fallback-uniforms",
+            SHADOW_UNIFORM_BYTES as u64,
+        );
+        let fallback_matrices = create_buffer(
+            device,
+            "prism-shadow-fallback-matrices",
+            (SHADOW_MATRIX_COUNT * SHADOW_MATRIX_STRIDE) as u64,
+        );
         let fallback_texture = device.create_texture(&TextureDescriptor {
             label: Some(String::from("prism-shadow-fallback")),
             size: Extent3d {
@@ -280,7 +301,7 @@ impl ShadowMapPool {
                 BindGroupEntry {
                     binding: 0,
                     resource: BindingResource::Buffer {
-                        buffer: uniforms,
+                        buffer: fallback_uniforms,
                         offset: 0,
                         size: Some(SHADOW_UNIFORM_BYTES as u64),
                     },
@@ -288,7 +309,7 @@ impl ShadowMapPool {
                 BindGroupEntry {
                     binding: 1,
                     resource: BindingResource::Buffer {
-                        buffer: matrices,
+                        buffer: fallback_matrices,
                         offset: 0,
                         size: Some((SHADOW_MATRIX_COUNT * SHADOW_MATRIX_STRIDE) as u64),
                     },
@@ -308,6 +329,8 @@ impl ShadowMapPool {
             sampler,
             uniforms,
             matrices,
+            fallback_uniforms,
+            fallback_matrices,
             bind_group_layout: layout,
             fallback_texture,
             fallback_view,
@@ -406,6 +429,8 @@ impl ShadowMapPool {
         device.destroy_texture(self.fallback_texture);
         device.destroy_buffer(self.uniforms);
         device.destroy_buffer(self.matrices);
+        device.destroy_buffer(self.fallback_uniforms);
+        device.destroy_buffer(self.fallback_matrices);
         device.destroy_bind_group_layout(self.layout);
         *self = Self::create(device, generation);
         self.diagnostics.fallback = ShadowFallback::ResourcesLost;
@@ -517,6 +542,8 @@ impl ShadowMapPool {
         device.destroy_texture(self.fallback_texture);
         device.destroy_buffer(self.uniforms);
         device.destroy_buffer(self.matrices);
+        device.destroy_buffer(self.fallback_uniforms);
+        device.destroy_buffer(self.fallback_matrices);
         device.destroy_sampler(self.sampler);
         device.destroy_bind_group_layout(self.layout);
     }
