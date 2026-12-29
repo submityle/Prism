@@ -275,60 +275,72 @@ struct ResolvePipeline {
     motion_pipeline: rhi::ComputePipelineId,
 }
 
+/// The resolve bind group's layout entries.
+///
+/// Kept as data so a test can assert the reactive binding stays unfilterable
+/// without creating a device: `TAA_REACTIVE_FORMAT` is `R32Float`, which is only
+/// filterable on adapters that opted into `FLOAT32_FILTERABLE`. Declaring it
+/// `Float` produced a bind group that every such adapter rejects, and nothing
+/// observed it because no frame polled the device.
+fn resolve_bind_group_entries() -> [rhi::BindGroupLayoutEntry; 5] {
+    [
+        rhi::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: rhi::ShaderStages::COMPUTE,
+            ty: rhi::BindingType::Texture {
+                sample_type: rhi::TextureSampleType::UnfilterableFloat,
+                view_dimension: rhi::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        rhi::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: rhi::ShaderStages::COMPUTE,
+            ty: rhi::BindingType::Texture {
+                sample_type: rhi::TextureSampleType::UnfilterableFloat,
+                view_dimension: rhi::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        rhi::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: rhi::ShaderStages::COMPUTE,
+            ty: rhi::BindingType::Texture {
+                sample_type: rhi::TextureSampleType::UnfilterableFloat,
+                view_dimension: rhi::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        // Sampled only with `textureLoad`: see `resolve_bind_group_entries`.
+        rhi::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: rhi::ShaderStages::COMPUTE,
+            ty: rhi::BindingType::Texture {
+                sample_type: rhi::TextureSampleType::UnfilterableFloat,
+                view_dimension: rhi::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        rhi::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: rhi::ShaderStages::COMPUTE,
+            ty: rhi::BindingType::StorageTexture {
+                access: rhi::StorageTextureAccess::WriteOnly,
+                format: rhi::TextureFormat::Rgba16Float,
+                view_dimension: rhi::TextureViewDimension::D2,
+            },
+            count: None,
+        },
+    ]
+}
+
 impl ResolvePipeline {
     fn create(device: Arc<dyn rhi::RenderDevice + Send + Sync>, generation: u64) -> Self {
-        let entries = [
-            rhi::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: rhi::ShaderStages::COMPUTE,
-                ty: rhi::BindingType::Texture {
-                    sample_type: rhi::TextureSampleType::UnfilterableFloat,
-                    view_dimension: rhi::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            rhi::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: rhi::ShaderStages::COMPUTE,
-                ty: rhi::BindingType::Texture {
-                    sample_type: rhi::TextureSampleType::UnfilterableFloat,
-                    view_dimension: rhi::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            rhi::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: rhi::ShaderStages::COMPUTE,
-                ty: rhi::BindingType::Texture {
-                    sample_type: rhi::TextureSampleType::UnfilterableFloat,
-                    view_dimension: rhi::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            rhi::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: rhi::ShaderStages::COMPUTE,
-                ty: rhi::BindingType::Texture {
-                    sample_type: rhi::TextureSampleType::Float,
-                    view_dimension: rhi::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            rhi::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: rhi::ShaderStages::COMPUTE,
-                ty: rhi::BindingType::StorageTexture {
-                    access: rhi::StorageTextureAccess::WriteOnly,
-                    format: rhi::TextureFormat::Rgba16Float,
-                    view_dimension: rhi::TextureViewDimension::D2,
-                },
-                count: None,
-            },
-        ];
+        let entries = resolve_bind_group_entries();
         let layout = device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
             label: Some("Prism camera TAA bindings".into()),
             entries: entries.to_vec(),
@@ -1249,6 +1261,43 @@ mod tests {
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ]
+    }
+
+    #[test]
+    fn the_reactive_binding_matches_the_shader_load() {
+        let entries = resolve_bind_group_entries();
+        assert_eq!(
+            crate::target::TAA_REACTIVE_FORMAT,
+            rhi::TextureFormat::R32Float,
+            "the reactive mask format is the fact this layout must agree with"
+        );
+        assert!(
+            matches!(
+                entries[3].ty,
+                rhi::BindingType::Texture {
+                    sample_type: rhi::TextureSampleType::UnfilterableFloat,
+                    view_dimension: rhi::TextureViewDimension::D2,
+                    multisampled: false,
+                }
+            ),
+            "R32Float is not filterable without FLOAT32_FILTERABLE; declaring the \
+             binding filterable makes every resolve bind group invalid"
+        );
+        assert!(
+            TAA_RESOLVE_WGSL.contains("textureLoad(reactive_mask"),
+            "the reactive mask is loaded, never sampled, which is why it may be unfilterable"
+        );
+        assert!(
+            matches!(
+                entries[4].ty,
+                rhi::BindingType::StorageTexture {
+                    access: rhi::StorageTextureAccess::WriteOnly,
+                    format: rhi::TextureFormat::Rgba16Float,
+                    view_dimension: rhi::TextureViewDimension::D2,
+                }
+            ),
+            "the resolve writes its history as Rgba16Float"
+        );
     }
 
     #[test]
