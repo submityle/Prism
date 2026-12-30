@@ -8692,23 +8692,26 @@ fn native_scene_mesh_lit_response_reaches_composite_hdr_on_a_gpu() {
 
 /// One frame of the many-light fixture: the shaded center pixel, the punctual
 /// lights the composite consumed, and the frame statistics.
-struct PunctualFrame {
+struct RangedFrame {
     center: [f32; 4],
     punctuals: Vec<LightingPunctualInput>,
+    areas: Vec<crate::lighting::LightingAreaInput>,
     light_cull_passes: u64,
     oracle: [f32; 3],
 }
 
-/// Builds a Lit scene whose only varying parameter is how many punctual lights
-/// it holds, then reads the composite result back.
+/// Builds a Lit scene whose only varying parameters are how many punctual and
+/// how many area lights it holds, then reads the composite result back.
 ///
-/// The lights are laid out deterministically on a sphere around the shaded
-/// surface with a finite range, so the far half is analytically dead at the
-/// surface and the near half carries the image. That shape is what makes the
-/// frame a culling test: below the tile capacity the composite must visit all
-/// `count` entries, above it the cull pass must drop the dead ones without
-/// changing a single bit of the result.
-fn render_punctual_frame(count: u32) -> Option<PunctualFrame> {
+/// The lights are laid out deterministically around the shaded surface: punctual
+/// lights sit on a ring with a finite range so the far half is analytically dead
+/// at the surface, and area lights are rectangles whose emitting boxes are either
+/// close to the surface (bright) or far and dim (provably below the area budget).
+/// That shape is what makes the frame a culling test: below the token capacity
+/// the composite must visit every entry, above it the cull pass must drop only
+/// the provably negligible ones, and the oracle — which sums *all* of them — must
+/// still match.
+fn render_ranged_frame(punctual_count: u32, area_count: u32) -> Option<RangedFrame> {
     use prism_render_architecture::lighting::{
         LightClass, LightClassification, LightEmission, LightGeometry, LightMobility, LightRecord,
         LightUnit,
@@ -8766,7 +8769,7 @@ fn render_punctual_frame(count: u32) -> Option<PunctualFrame> {
                 1,
             )
             .expect("the fixture directional light inserts");
-        for index in 0..count {
+        for index in 0..punctual_count {
             let angle = index as f32 * 0.7;
             let radius = 1.0 + (index % 8) as f32 * 0.75;
             lights
@@ -8794,6 +8797,48 @@ fn render_punctual_frame(count: u32) -> Option<PunctualFrame> {
                 )
                 .expect("the fixture punctual light inserts");
         }
+        for index in 0..area_count {
+            // Rectangles facing straight down at the shaded surface, hung above
+            // it on a line. Every third one is tiny and far away, so the area
+            // budget has something provably negligible to drop while the rest
+            // carries the image; the oracle sums all of them either way.
+            //
+            // The frame must stay right-handed and orthonormal (`direction`,
+            // `right`, `up`), which the axis-aligned basis satisfies exactly.
+            let dim = index % 3 == 2;
+            let position = [
+                -1.5 + (index % 7) as f32 * 0.5,
+                if dim {
+                    6.0
+                } else {
+                    1.5 + (index % 3) as f32 * 0.5
+                },
+                0.0,
+            ];
+            let radiance = if dim { 1.0e-4 } else { 2.0 };
+            let size = if dim { 0.05 } else { 0.6 };
+            lights
+                .scene
+                .insert(
+                    LightRecord::new(
+                        LightClassification {
+                            class: LightClass::Rect,
+                            mobility: LightMobility::Static,
+                        },
+                        LightEmission::new([radiance; 3], 1.0, LightUnit::Nits),
+                        LightGeometry::Rect {
+                            position,
+                            direction: [0.0, -1.0, 0.0],
+                            right: [1.0, 0.0, 0.0],
+                            up: [0.0, 0.0, 1.0],
+                            width: size,
+                            height: size,
+                        },
+                    ),
+                    10_000 + u64::from(index),
+                )
+                .expect("the fixture area light inserts");
+        }
     }
 
     warm_native_execution_tables(&mut app);
@@ -8804,7 +8849,8 @@ fn render_punctual_frame(count: u32) -> Option<PunctualFrame> {
     let light_cull_passes = stats.light_cull_passes_recorded;
     assert_eq!(stats.draws_recorded, 1);
     let extracted = render.world.resource::<ExtractedLightingInputs>();
-    assert_eq!(extracted.punctuals.len() as u32, count);
+    assert_eq!(extracted.punctuals.len() as u32, punctual_count);
+    assert_eq!(extracted.areas.len() as u32, area_count);
     let punctuals = extracted.punctuals.clone();
     let directionals = extracted.directionals.clone();
     let areas = extracted.areas.clone();
@@ -8877,9 +8923,10 @@ fn render_punctual_frame(count: u32) -> Option<PunctualFrame> {
         &punctuals,
         &areas,
     );
-    Some(PunctualFrame {
+    Some(RangedFrame {
         center: pixels[center_index],
         punctuals,
+        areas,
         light_cull_passes,
         oracle,
     })
@@ -8897,18 +8944,18 @@ fn render_punctual_frame(count: u32) -> Option<PunctualFrame> {
 /// even build the pass — without ever comparing against a stored image.
 #[test]
 fn light_cull_engages_only_above_the_cap_and_keeps_every_light() {
-    use crate::lighting_gpu::{LIGHT_CULL_MIN_ILLUMINANCE, LIGHT_CULL_TILE_CAP};
+    use crate::lighting_gpu::{LIGHT_CULL_MIN_ILLUMINANCE, LIGHT_CULL_TOKEN_CAP};
 
     // A culled frame records the pass once per recorded lighting graph; the
     // count only has to be the same for every above-cap case, so the fixture
     // asserts "zero below, non-zero and stable above" instead of hard-coding a
     // graph count that unrelated host changes could move.
-    let cases = [(LIGHT_CULL_TILE_CAP + 1, true)];
+    let cases = [(LIGHT_CULL_TOKEN_CAP + 1, true)];
     let mut culled_dispatches = None;
     let mut collected = Vec::new();
     let mut dead_lights_seen = false;
     for (count, culling) in cases {
-        let Some(frame) = render_punctual_frame(count) else {
+        let Some(frame) = render_ranged_frame(count, 0) else {
             return;
         };
         if culling {
@@ -8967,6 +9014,159 @@ fn light_cull_engages_only_above_the_cap_and_keeps_every_light() {
         "the 256-light fixture must contain lights whose range window is closed at \
          the shaded surface, otherwise the cull case is vacuous"
     );
+}
+
+/// Half-ULP of an `rgba16float` channel at its own magnitude.
+///
+/// The composite renders into `rgba16float`, so a host can never compare closer
+/// than the target can store: the mantissa is 11 bits, which is a relative
+/// rounding of `2^-11` at the top of each binade. Every tolerance below is
+/// "the requested relative bound, plus the rounding the image itself performs".
+fn hdr_rounding(value: f32) -> f32 {
+    let magnitude = value.abs();
+    if !(magnitude > 0.0) || !magnitude.is_finite() {
+        return 0.0;
+    }
+    let exponent = magnitude.log2().floor();
+    // Two half-ULPs of headroom: one for the composite's own f32 sum rounding and
+    // one for the store.
+    2.0 * 2.0_f32.powf(exponent - 10.0)
+}
+
+/// The area-light twin of the punctual acceptance test.
+///
+/// The area budget is an explicit epsilon, not a cutoff, so the acceptance is
+/// stated the only way it can be: below the shared token capacity the frame must
+/// not dispatch the cull at all, and above it the cull may drop only lights whose
+/// *whole* four-sample contribution is under the budget — which is exactly what
+/// "the GPU still matches the oracle that sums every light" proves.
+#[test]
+fn light_cull_area_lights_are_culled_only_above_the_budget() {
+    use crate::lighting_gpu::{LIGHT_CULL_AREA_EPSILON, LIGHT_CULL_TOKEN_CAP};
+
+    // Two rectangles on their own are far under the capacity: no dispatch, and the
+    // image must match an oracle that sums both.
+    let Some(below) = render_ranged_frame(0, 2) else {
+        return;
+    };
+    assert_eq!(
+        below.light_cull_passes, 0,
+        "two area lights must not dispatch the cull pass"
+    );
+    for channel in 0..3 {
+        let expected = below.oracle[channel];
+        assert!(
+            (below.center[channel] - expected).abs()
+                <= 1.0e-4 * expected.abs() + hdr_rounding(expected),
+            "below the cap, channel {channel}: GPU {} != all-lights CPU oracle {expected}",
+            below.center[channel]
+        );
+    }
+    assert!(below.center[3] == 1.0);
+    assert!(
+        below.areas.len() == 2,
+        "the fixture must stage the two area lights the case is about"
+    );
+
+    // One more area light than a record can hold, most of them dim and far: the
+    // pass must run and the result must still match the all-lights oracle.
+    let Some(above) = render_ranged_frame(0, LIGHT_CULL_TOKEN_CAP + 1) else {
+        return;
+    };
+    assert!(
+        above.light_cull_passes > 0,
+        "{} area lights must dispatch the cull pass",
+        above.areas.len()
+    );
+    assert_eq!(
+        above.areas.len() as u32,
+        LIGHT_CULL_TOKEN_CAP + 1,
+        "the fixture must stage every area light the case is about"
+    );
+    for channel in 0..3 {
+        let expected = above.oracle[channel];
+        assert!(
+            (above.center[channel] - expected).abs()
+                <= 1.0e-4 * expected.abs() + hdr_rounding(expected),
+            "above the cap, channel {channel}: GPU {} != all-lights CPU oracle {expected}",
+            above.center[channel]
+        );
+    }
+    assert!(above.center[3] == 1.0);
+
+    // The fixture must actually contain area lights the budget can drop and area
+    // lights it must keep, otherwise the above-cap case proves nothing.
+    let mut droppable = 0usize;
+    let mut significant = 0usize;
+    for light in &above.areas {
+        let luminance = 0.2126 * light.radiance[0]
+            + 0.7152 * light.radiance[1]
+            + 0.0722 * light.radiance[2];
+        let measure = 4.0 * light.shape[0] * light.shape[1];
+        let origin = [light.origin[0], light.origin[1], light.origin[2]];
+        let distance_squared = origin[0] * origin[0] + origin[1] * origin[1] + origin[2] * origin[2];
+        let bound = luminance * measure / distance_squared.max(1.0e-4);
+        if bound < LIGHT_CULL_AREA_EPSILON {
+            droppable += 1;
+        } else {
+            significant += 1;
+        }
+    }
+    assert!(
+        droppable > 0,
+        "the {}-area fixture must contain lights below the area budget",
+        above.areas.len()
+    );
+    assert!(
+        significant > 0,
+        "the {}-area fixture must contain lights the area budget keeps",
+        above.areas.len()
+    );
+}
+
+/// The token budget is shared, so the two tables can push a frame over the
+/// capacity neither of them reaches alone.
+#[test]
+fn light_cull_shared_budget_counts_punctuals_and_areas_together() {
+    use crate::lighting_gpu::LIGHT_CULL_TOKEN_CAP;
+
+    // 63 punctuals plus one area lamp is exactly the capacity: the frame must keep
+    // the untouched loops and dispatch nothing.
+    let Some(exactly_at) = render_ranged_frame(LIGHT_CULL_TOKEN_CAP - 1, 1) else {
+        return;
+    };
+    assert_eq!(
+        exactly_at.light_cull_passes, 0,
+        "63 punctuals plus one area is exactly the shared capacity"
+    );
+    for channel in 0..3 {
+        let expected = exactly_at.oracle[channel];
+        assert!(
+            (exactly_at.center[channel] - expected).abs()
+                <= 1.0e-4 * expected.abs() + hdr_rounding(expected),
+            "at the capacity, channel {channel}: GPU {} != all-lights CPU oracle {expected}",
+            exactly_at.center[channel]
+        );
+    }
+
+    // One more punctual crosses it: 64 punctuals and one area is 65 tokens, even
+    // though neither table alone exceeds 64.
+    let Some(over) = render_ranged_frame(LIGHT_CULL_TOKEN_CAP, 1) else {
+        return;
+    };
+    assert!(
+        over.light_cull_passes > 0,
+        "64 punctuals plus one area must dispatch the cull pass: the budget is shared"
+    );
+    for channel in 0..3 {
+        let expected = over.oracle[channel];
+        assert!(
+            (over.center[channel] - expected).abs()
+                <= 1.0e-4 * expected.abs() + hdr_rounding(expected),
+            "over the capacity, channel {channel}: GPU {} != all-lights CPU oracle {expected}",
+            over.center[channel]
+        );
+    }
 }
 
 fn mark_prepare_assets(mut log: ResMut<OrderLog>) {
