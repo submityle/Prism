@@ -481,3 +481,58 @@ evaluator 在加树之前**恰好**用满可移植下限：group 0 两个（trac
 - 上限 ≥9 ⇒ group 2 是 `[执行表, 树]`，bindless 同理（bindless 自己还要多一个 generation 表，因此它本来就需要更高的上限）。
 
 `NATIVE_GI_LIGHT_TREE_BINDING` 作为 ABI 常量放在 `native_material_evaluator` 里，和其余绑定号同处，并在文档里点明它是**唯一可选**的绑定。
+
+## 17. 2026-12-30 检查点（七）：light tree 让剪枝生效（P1）
+
+§16 把树接通了但预算恒为零，本节点亮它。核心问题不是「怎么剪」而是「什么才算上界」——上一轮把这两个问题混在一起，结果差点用一个会让 NPR 材质变暗的剪枝换掉正确答案。
+
+### 17.1 零法线不是保守，是唯一正确的查询朝向
+
+树的重要性里带朝向因子：`oriented_importance = power · max(N·L, MIN_FACING) / falloff`。要让它成为「该灯任一通道贡献」的上界，需要
+
+```
+max(N·L, MIN_FACING) >= body_factor
+```
+
+三类消费者里只有一类成立：
+
+| 消费者 | body_factor | 是否成立 |
+| --- | --- | --- |
+| `lit`（`principled_direct_channels_with`） | 恰好 `N·L` | 成立（两边同一个余弦） |
+| `npr`（`stylized_direct`，`wrap ∈ [0,1]`） | 可到 1（wrap 会把背面点亮） | **不成立** |
+| 任意 registered body | 自由，可以不乘余弦 | **不成立** |
+
+因此朝向因子是**采样密度**，不是上界——`LightTreeSource::power` 的文档（`light_tree.rs`）本来就是这么写的，P0 里「零法线会不可预测地丢灯」的说法是错的：零法线查询 + 溢出退回全量循环是**精确**的，被去掉的只有「importance 恒为 0」的灯，也就是出 reach 窗、range 窗外的灯，其贡献可证为 0。
+
+零法线的真实代价是**覆盖率**：某点 300 盏在 reach 内、只有 100 盏朝向表面时，零法线要收 300（可能溢出），真法线能装进 256。这是「速度换保守」的取舍，不是正确性差异，因此留作后续任务，且只对 `lit` 路径开（届时要同时改 `light_tree.rs` 的上界契约，不能只改调用方）。
+
+### 17.2 选择是集合，不是抽样
+
+遍历完成时收集到的就是 `importance > 0` 的全部灯，即可达集；上界性由 `power = max(r,g,b)` 保证（`LightTreeSource::power` 文档钉住，测试 `importance_bounds_every_evaluator_punctual_contribution` 432 次断言）。因此：
+
+- **不加 `1/p` 权重**：这是保守剪枝，不是重要性抽样，加了反而错。
+- 候选数组满（`candidate_overflow`）或访问预算耗尽（`visit_overflow`）时，shader 报 published count，取**今天的那条全量循环** ⇒ 一帧要么是精确的剪枝结果，要么逐位等于未剪枝的帧，没有第三种。
+- `capacity >= punctual_count` 时头里写的就是灯数，循环路径原样保留。
+- `range <= 0` 的灯（无距离窗 = 无界衰减）无法用可达性界定，于是**整帧撤销预算**，不是静默丢灯。
+
+### 17.3 变快了还是变慢了要能说清
+
+`light_tree_budget()`（`#[must_use]`）返回 `LightTreeBudget`，其中 `UnboundedReach` 明确表示「本帧因为有灯无距离窗而不剪枝」。没有这条，一个永远没变快的帧会安静地付一次 buffer 代价。
+
+### 17.4 证据（D2，真 Metal）
+
+`lattice_scene(1024)`，hit `[0,0,-1]`，cap 256 / budget 128：
+
+- `published = 1024`，`visited = 23` 个节点，`candidates = 4`，即保留 4 盏、剪掉 1020 盏（**99.6%**）；
+- 剪枝后 radiance 与全量循环 **逐位相等**（`5.8297377 == 5.8297377`）；断言仍是 `≤3e-2` 相对差，不依赖本场景「被剪掉的全是 0 贡献」这个巧合；
+- 两条降级路径都由**真树溢出**触发（不是合成 flag）：cap=63 触发候选溢出、`budget = visited-1` 触发访问溢出，两者都断言 `to_bits()` 等于未剪枝路径；
+- 边界：单灯发布、`punctual_count == capacity` 都逐位相同。
+
+数字：`-- light_tree_gi_tests` **13 / 0**（162.35s）、`-- incident_lighting_tests` **10 / 0**（207.42s）、`-- light_tree`（architecture）**40 / 0**。
+
+### 17.5 仍然缺的
+
+- **没有与 forward+ 合并**：tile 剔除是每像素「哪些灯可能相关」的宽相位，树是窄相位。今天的顺序是先 tile 后树才省，但两条链各自独立编译与计数，合并（树只在 tile 预选集合上建/遍历，或 tile 直接吃树的 node 访问位）还没做。
+- **area 光源不进树**：`incident_lighting.validate()` 的 fail-closed 没放松，区域光仍不进 incident 表，因此也不参与剪枝。
+- **registered body 不能引用 `lt_*`**：`covered_gpu.rs` 会重编 registered body 但不注入 light-tree 文本，任何在 body 里出现的 `lt_*` 符号都会编译失败。遍历计数因此不对外发布（测试改用「枚举 count + light id 求和」观测）。
+- **没有 GPU 计时**：RHI 不给时间戳，剪枝的收益只能用 CPU 侧节点访问数与候选数间接表示。
