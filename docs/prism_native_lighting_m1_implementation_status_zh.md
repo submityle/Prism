@@ -285,3 +285,41 @@
 3. **light tree 的 GPU twin 与 GI 候选接线**：`visit_budget` 超限时的 fallback 也必须显式（回落 `stochastic::select_tile_lights` 或命中集 exact）。
 4. **GI 命中点的直射能量**：当前 trace 的候选辐射只积分自发光 `Le`（`albedo * Le * cos / π`），命中点的光源直射完全缺失；落点在 `prism_render_architecture::ray_scene::native_material_evaluator`，该目录目前有第三方未提交改动，必须先避让。
 5. **窗口路径的 cull / AOV 覆盖**与 **temporal 降噪**（今天只有按 stable surface id 的 EMA，没有空域降噪）。
+
+## 13. 2026-12-30 检查点（五）：light tree 的 GPU 布局与共享遍历
+
+§11.3 只交付了 CPU oracle，§12.4 把「GPU twin」列为下一道门。本节记录它的前两级：字节布局与遍历，以及为什么必须先有它们。
+
+### 13.1 为什么不能直接把 `Vec<LightTreeNode>` 上传
+
+CPU 树用 `[f32; 3]` 存包围盒与中心。WGSL 把聚合体对齐到 16 字节，`vec3<f32>` 后必然插 4 字节填充——同一段字节在两侧会被读成不同的结构。因此 `lighting::light_tree_gpu` 定义**唯一**允许共享的布局，把填充显式写出来：
+
+| 记录 | 字段 | 字节 |
+| --- | --- | --- |
+| `GpuLightTreeNode` | `bounds_min: vec4` / `bounds_max: vec4` / `importance: f32` / `first_child: u32` / `count: u32` / `_pad: u32` | 48 |
+| `GpuLightTreeLeaf` | `center: vec4` / `radius_and_power: vec2` / `light: u32` / `_pad: u32` | 32 |
+| `GpuLightCandidate` | `light: u32` / `importance: f32` | 8 |
+
+两条不变式：记录字节数都是 16 的整数倍（`storage` 数组在两侧同 stride），importance 与 power 按位存储、往返不丢精度。`repr(C, align(16))` 让 Rust 侧的对齐也等于 WGSL 的 `vec4` 对齐，`encode` 拒绝非有限值（否则 NaN 会被排序到最前），`write_nodes`/`write_leaves` 拒绝过短的缓冲（否则树被静默截断）。
+
+### 13.2 一套遍历，两侧共用
+
+`LIGHT_TREE_GPU_WGSL` 带 `lt_collect_candidates`：深度优先、左子树先弹（与 CPU oracle 的 pop 顺序一致）、同样的 AABB/平面剔除、同样的 `power · max(cos, 1e-3) / max(d², 1e-4)` 重要性。与 CPU 侧的三处差异都是被迫的、且都在接口上写明：
+
+- **没有 64 位整数**（WGSL 无 `u64`），所以 twin 的 salt/draw 是 32 位推导（`gpu_light_hash`/`gpu_light_salt`/`gpu_light_draw`），与 `light_tree::light_selection_salt` 的 `splitmix64` 是两套序列，**不混用**：调用方要么回放 CPU oracle 的 draw，要么回放 GPU 的，没有第三种。
+- **没有动态分配**，候选数组由消费方提供，栈固定 `array<u32, 64>`（`LIGHT_TREE_GPU_MAX_DEPTH`）。容量或深度不够时返回 `candidate_overflow`/`visit_overflow` 而不是截断——截断的候选表会让 `1/(K·p)` 估计产生偏差，这是 many-light 里最容易悄悄出错的地方。
+- **不排序**：GPU 侧只收集 `(light, importance)`，排序与合并留在消费方（WGSL 没有动态排序）。
+
+### 13.3 证据（D1，无需设备）
+
+- naga **解析 + 类型检查**整个 snippet（`the_traversal_snippet_type_checks_as_wgsl`），并检查 WGSL 结构体的 `size`/`alignment` 与 Rust 打包记录相等（`the_wgsl_record_sizes_equal_the_packed_ones`）——两侧布局从此不可能静默漂移。
+- 逐位对拍：`gpu_light_importance` 与 `light_tree::light_importance` 在 4 个点 × 4 个法线（含掠射、背面、零法线）上 `to_bits()` 全等（`the_gpu_importance_matches_the_cpu_oracle`）。
+- 往返：3072 灯树逐字段比对（importance/power 按位），leaf 块数与 `LightTreeStats::leaf_count` 一致，写入缓冲的 stride 与 `bytemuck::cast_slice` 解码一致。
+- draw 序列：确定性、落在 `[0, 1)`、4096 次 draw 的 8 个分箱偏离期望值均小于 25%。
+- 数字：`cargo test -p prism_render_architecture --lib -- light_tree` = **29 / 0**；`--lib` 全量 **11946 / 0**（42.65s）。
+
+### 13.4 仍然缺的那一半
+
+- **没有接进 GI**：`lighting_trace_gpu` 的 bind group 0 已经是 8~9 个 storage buffer（`rays`/`hits`/`triangles`/`attributes`/`outgoing`/`surfaces`/`candidates`/`evaluations`/`nodes`），`max_storage_buffers_per_shader_stage` 的可移植下限是 8。twin 要进 GI 必须先决定是复用 `attributes` 的打包槽，还是走能力门控（像 `composite_bindless_admissible` 那样按适配器 limit 决定）。
+- **没有 GPU 对拍**：目前只有 CPU 侧镜像；真正的 D2（同一棵树、同一 draw 序列，GPU 选出的候选集与权重与 CPU 逐位一致）要等上一条落地。
+- **没有和 forward+ 合并**：tile 剔除解决「每像素遍历多少光源」，light tree 解决「数千光源里选哪些」，两者今天互不知情；合并点是「tile 剔除后的超预算 tile 用 tree 采样」，不是简单叠加。
