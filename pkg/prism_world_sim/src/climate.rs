@@ -754,12 +754,33 @@ fn suitability_coefficient(temperature_mdeg_c: i32, precipitation_mm: u32) -> u1
     u16::try_from(combined).unwrap_or(0)
 }
 
+/// Vegetation share of a temperature and a precipitation amount, before gain.
+///
+/// The share is the product of a temperature window and a precipitation
+/// saturation: it is zero more than `30.000 °C` away from the `20.000 °C`
+/// optimum, and it stops growing once precipitation reaches `6 mm` per tick.
+/// The result is monotone non-decreasing in precipitation at every
+/// temperature, and monotone non-decreasing in temperature while the
+/// temperature rises towards the optimum.
+///
+/// [`ClimateField`] blends this raw shape with the neutral coefficient through
+/// [`ClimateConfig::suitability_gain`] before it stores
+/// [`ClimateCoefficients::suitability`]; this function exposes the unblended
+/// shape so callers and tests can reason about the raw climate signal.
+#[must_use]
+pub fn vegetation_suitability(temperature_mdeg_c: i32, precipitation_mm: u32) -> u16 {
+    suitability_coefficient(temperature_mdeg_c, precipitation_mm)
+}
+
 /// Blends a raw coefficient with the neutral one according to a gain.
 ///
 /// `gain == 0` returns [`NEUTRAL_COEFFICIENT`] exactly, and `gain == 65_535`
 /// returns `raw` exactly, so a disabled or fully enabled signal never loses a
-/// unit to rounding.
-fn blend(gain: u16, raw: u16) -> u16 {
+/// unit to rounding. The blend is monotone non-decreasing in `gain` and in
+/// `raw`, which is what lets a caller raise a budgeted signal without ever
+/// lowering the resulting rate.
+#[must_use]
+pub fn blend_coefficient(gain: u16, raw: u16) -> u16 {
     let distance = u64::from(NEUTRAL_COEFFICIENT - raw);
     let taken = u64::from(gain) * distance / u64::from(NEUTRAL_COEFFICIENT);
     u16::try_from(u64::from(NEUTRAL_COEFFICIENT) - taken).unwrap_or(NEUTRAL_COEFFICIENT)
@@ -770,12 +791,12 @@ fn sample(config: &ClimateConfig, coord: CellCoord, phase_mdeg: u32) -> ClimateC
     let temperature = temperature_mdeg_c(config, coord, phase_mdeg);
     let precipitation = precipitation_mm(config, coord, phase_mdeg);
     let coefficients = ClimateCoefficients {
-        runoff: blend(config.runoff_gain, runoff_coefficient(precipitation)),
-        erodibility: blend(
+        runoff: blend_coefficient(config.runoff_gain, runoff_coefficient(precipitation)),
+        erodibility: blend_coefficient(
             config.erodibility_gain,
             erodibility_coefficient(temperature),
         ),
-        suitability: blend(
+        suitability: blend_coefficient(
             config.suitability_gain,
             suitability_coefficient(temperature, precipitation),
         ),

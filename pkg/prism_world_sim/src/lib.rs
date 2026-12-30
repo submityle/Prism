@@ -27,12 +27,16 @@
 extern crate alloc;
 
 #[cfg(test)]
+#[path = "../text/unit/biome_vegetation.rs"]
+mod biome_vegetation_evidence;
+#[cfg(test)]
 #[path = "../text/unit/climate.rs"]
 mod climate_evidence;
 #[cfg(test)]
 #[path = "../text/unit/coupling.rs"]
 mod coupling_evidence;
 
+mod biome;
 mod climate;
 mod codec;
 mod ecology;
@@ -41,13 +45,20 @@ mod hydrology;
 mod persist;
 mod sim;
 mod types;
+mod vegetation;
 mod voxel;
 
+pub use biome::{
+    classify, Biome, BiomeSample, ALPINE_ALTITUDE_M, ALPINE_SLOPE_MILLI, BIOME_COUNT,
+    BOREAL_TEMPERATURE_MDEG_C, DESERT_PRECIPITATION_MM, FOREST_PRECIPITATION_MM,
+    ICE_TEMPERATURE_MDEG_C, TROPICAL_TEMPERATURE_MDEG_C, TUNDRA_TEMPERATURE_MDEG_C,
+    WETLAND_MAX_SLOPE_MILLI, WETLAND_PRECIPITATION_MM,
+};
 pub use climate::{
-    annual_cosine, apply_coefficient, phase_for_tick, ClimateBudget, ClimateBudgetDimension,
-    ClimateBudgetExceeded, ClimateCell, ClimateCoefficients, ClimateConfig, ClimateField,
-    ClimateRequirement, Season, ANNUAL_PHASE_MDEG, CLIMATE_SEASON_WORK, CLIMATE_WORK_PER_CELL,
-    NEUTRAL_COEFFICIENT,
+    annual_cosine, apply_coefficient, blend_coefficient, phase_for_tick, vegetation_suitability,
+    ClimateBudget, ClimateBudgetDimension, ClimateBudgetExceeded, ClimateCell, ClimateCoefficients,
+    ClimateConfig, ClimateField, ClimateRequirement, Season, ANNUAL_PHASE_MDEG,
+    CLIMATE_SEASON_WORK, CLIMATE_WORK_PER_CELL, NEUTRAL_COEFFICIENT,
 };
 pub use codec::{
     decode_delta, decode_delta_with_limits, encode_delta, CodecError, DeltaDecodeLimits,
@@ -69,6 +80,12 @@ pub use sim::{
     WorldSim, WorldSimConfig,
 };
 pub use types::{CellCoord, DirtyRegion, Region};
+pub use vegetation::{
+    cover_of, growth_gate, slope_milli, slope_share, vigor_at, VegetationBudget,
+    VegetationBudgetDimension, VegetationBudgetExceeded, VegetationCell, VegetationConfig,
+    VegetationField, VegetationRequirement, SLOPE_CEILING_MILLI, SLOPE_MILLI_PER_METRE,
+    VEGETATION_ENTRY_BYTES, VEGETATION_WORK_PER_CELL,
+};
 pub use voxel::{
     stable_fragment_key, FragmentDelta, FragmentField, VoxelCell, VoxelDelta, VoxelField,
 };

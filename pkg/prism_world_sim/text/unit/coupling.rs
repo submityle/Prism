@@ -105,6 +105,7 @@ fn tick(sim: &mut WorldSim, budget: TickBudget) -> TickReport {
         budget: BudgetUsage::default(),
         coupling: None,
         climate: None,
+        vegetation: None,
     })
 }
 

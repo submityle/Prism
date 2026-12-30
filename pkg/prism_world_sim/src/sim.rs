@@ -13,6 +13,10 @@ use crate::hydrology::{
     SedimentTransport,
 };
 use crate::types::{CellCoord, DirtyRegion, DirtyRegions, Region};
+use crate::vegetation::{
+    VegetationBudget, VegetationBudgetExceeded, VegetationConfig, VegetationField,
+    VegetationRequirement,
+};
 use crate::voxel::{
     stable_fragment_key, FragmentDelta, FragmentField, VoxelCell, VoxelDelta, VoxelField,
 };
@@ -44,6 +48,15 @@ pub struct TickBudget {
     /// own work or output allowance; [`TickBudget::with_climate_budget`]
     /// overrides them explicitly.
     pub climate: ClimateBudget,
+    /// Admission limits for the vegetation phase of one tick.
+    ///
+    /// The vegetation is derived once per tick over the sampled climate
+    /// domain, and the derivation is admitted as a whole before any field is
+    /// written. [`TickBudget::new`] derives the four limits from `work_units`
+    /// and `output_records`, so a budget can never admit a vegetation field
+    /// that outgrows its own work or output allowance;
+    /// [`TickBudget::with_vegetation_budget`] overrides them explicitly.
+    pub vegetation: VegetationBudget,
 }
 
 impl TickBudget {
@@ -55,6 +68,7 @@ impl TickBudget {
             dirty_regions,
             sediment_units: work_units,
             climate: ClimateBudget::from_work_units(work_units, output_records),
+            vegetation: VegetationBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -71,12 +85,19 @@ impl TickBudget {
             dirty_regions,
             sediment_units,
             climate: ClimateBudget::from_work_units(work_units, output_records),
+            vegetation: VegetationBudget::from_work_units(work_units, output_records),
         }
     }
 
     /// Creates a tick budget with an explicit climate admission limit.
     pub const fn with_climate_budget(mut self, climate: ClimateBudget) -> Self {
         self.climate = climate;
+        self
+    }
+
+    /// Creates a tick budget with an explicit vegetation admission limit.
+    pub const fn with_vegetation_budget(mut self, vegetation: VegetationBudget) -> Self {
+        self.vegetation = vegetation;
         self
     }
 }
@@ -92,6 +113,8 @@ pub struct BudgetUsage {
     pub sediment_units: u32,
     /// Climate units consumed by the seasonal phase.
     pub climate: ClimateRequirement,
+    /// Vegetation units consumed by the cover phase.
+    pub vegetation: VegetationRequirement,
 }
 
 pub(crate) struct BudgetLedger {
@@ -108,6 +131,7 @@ impl BudgetLedger {
                 output_records: 0,
                 sediment_units: 0,
                 climate: ClimateRequirement::ZERO,
+                vegetation: VegetationRequirement::ZERO,
             },
         }
     }
@@ -178,6 +202,13 @@ pub struct TickReport {
     /// part of [`SimulationDelta`] either: replay samples the same tick again
     /// from the same pure function.
     pub climate: Option<ClimateField>,
+    /// Vegetation sample derived from this tick's climate, or `None`.
+    ///
+    /// The sample carries one entry per sampled coordinate: the biome, the
+    /// cover share and the growth gate the ecology phase read. It is not part
+    /// of [`SimulationDelta`] either: replay derives the same field again from
+    /// the same previous-tick state and pure function.
+    pub vegetation: Option<VegetationField>,
 }
 
 /// Configuration for the simulation owner.
@@ -202,6 +233,14 @@ pub struct WorldSimConfig {
     /// gains still samples and reports the atmosphere but scales every rate by
     /// [`crate::NEUTRAL_COEFFICIENT`], which is the identity.
     pub climate: Option<ClimateConfig>,
+    /// Optional deterministic vegetation cover fed into ecology growth.
+    ///
+    /// `None` disables the vegetation entirely, and the ecology phase then
+    /// grows exactly as it did before the vegetation existed. A configured
+    /// vegetation without a climate is inert, because the biome classification
+    /// needs the sampled temperature and precipitation; the growth gate then
+    /// stays neutral.
+    pub vegetation: Option<VegetationConfig>,
 }
 
 impl WorldSimConfig {
@@ -222,6 +261,7 @@ impl WorldSimConfig {
                 ecology,
                 coupling: None,
                 climate: None,
+                vegetation: None,
             })
         }
     }
@@ -237,6 +277,12 @@ impl WorldSimConfig {
         self.climate = Some(climate);
         self
     }
+
+    /// Enables the deterministic vegetation cover field.
+    pub const fn with_vegetation(mut self, vegetation: VegetationConfig) -> Self {
+        self.vegetation = Some(vegetation);
+        self
+    }
 }
 
 impl Default for WorldSimConfig {
@@ -248,6 +294,7 @@ impl Default for WorldSimConfig {
             ecology: EcologyConfig::default(),
             coupling: None,
             climate: None,
+            vegetation: None,
         }
     }
 }
@@ -289,11 +336,33 @@ pub enum SimulationError {
         /// Units the budget admits.
         limit: u64,
     },
+    /// The vegetation phase needed more than the tick budget admits.
+    ///
+    /// The tick is rejected before any field changes, so a caller that retries
+    /// with a larger [`VegetationBudget`] observes the same state.
+    VegetationBudgetExceeded {
+        /// Budget dimension the vegetation derivation overran.
+        dimension: crate::vegetation::VegetationBudgetDimension,
+        /// Units the derivation requires.
+        required: u64,
+        /// Units the budget admits.
+        limit: u64,
+    },
 }
 
 impl From<ClimateBudgetExceeded> for SimulationError {
     fn from(error: ClimateBudgetExceeded) -> Self {
         Self::ClimateBudgetExceeded {
+            dimension: error.dimension,
+            required: error.required,
+            limit: error.limit,
+        }
+    }
+}
+
+impl From<VegetationBudgetExceeded> for SimulationError {
+    fn from(error: VegetationBudgetExceeded) -> Self {
+        Self::VegetationBudgetExceeded {
             dimension: error.dimension,
             required: error.required,
             limit: error.limit,
@@ -555,10 +624,21 @@ impl WorldSim {
     /// tick, so `water -> erosion -> nutrients -> cover -> runoff` closes over
     /// one tick and cannot oscillate within a tick.
     ///
+    /// The vegetation phase extends the same chain with `climate -> biome ->
+    /// cover -> growth`. It is derived after the climate of the tick is sampled
+    /// and before any field is written, so it reads the previous tick's ecology
+    /// and hydrology; the ecology phase then multiplies its potential growth by
+    /// the resulting gate. Cover therefore never depends on the growth it
+    /// gates, and growth never depends on the cover derived from it, which
+    /// keeps the vegetation feedback loop explicitly one tick wide.
+    ///
     /// A transport plan that does not fit [`TickBudget::sediment_units`] rejects
     /// the whole tick: the pre-tick state is restored before the error returns.
     pub fn step(&mut self, budget: TickBudget) -> Result<TickReport, SimulationError> {
-        let rollback = if self.config.coupling.is_some() || self.config.climate.is_some() {
+        let rollback = if self.config.coupling.is_some()
+            || self.config.climate.is_some()
+            || self.config.vegetation.is_some()
+        {
             Some(self.clone())
         } else {
             None
@@ -602,6 +682,19 @@ impl WorldSim {
                 )?)
             }
             None => None,
+        };
+        // The vegetation is derived from this tick's climate and from the
+        // previous tick's ecology and hydrology, and it is admitted before the
+        // tick is published and before any field write.
+        let vegetation = match (climate.as_ref(), self.config.vegetation) {
+            (Some(field), Some(config)) => Some(VegetationField::try_build(
+                config,
+                field,
+                &self.ecology,
+                &self.hydrology,
+                budget.vegetation,
+            )?),
+            _ => None,
         };
         self.tick = tick;
         let mut ledger = BudgetLedger::new(budget);
@@ -652,6 +745,7 @@ impl WorldSim {
             EcologyInputs {
                 hydrology: &self.hydrology,
                 climate: climate.as_ref(),
+                vegetation: vegetation.as_ref(),
             },
             self.config.active_region,
             &mut ledger,
@@ -662,12 +756,16 @@ impl WorldSim {
         if let Some(field) = &climate {
             usage.climate = field.requirement();
         }
+        if let Some(field) = &vegetation {
+            usage.vegetation = field.requirement();
+        }
         Ok(TickReport {
             delta,
             dirty_regions: dirty.into_vec(),
             budget: usage,
             coupling,
             climate,
+            vegetation,
         })
     }
 
@@ -714,6 +812,20 @@ impl WorldSim {
             let coordinates = self.climate_domain();
             ClimateField::build(config, delta.tick, &coordinates)
         });
+
+        // The vegetation of the replayed tick is derived from the receiver's own
+        // pre-tick ecology and hydrology through the same pure function the
+        // sender used, so replay reconstructs the growth gate instead of
+        // trusting a copy of it.
+        let vegetation = match (climate.as_ref(), self.config.vegetation) {
+            (Some(field), Some(config)) => Some(VegetationField::build(
+                config,
+                field,
+                &self.ecology,
+                &self.hydrology,
+            )),
+            _ => None,
+        };
 
         let mut flow_adjustments = BTreeMap::<CellCoord, i64>::new();
         let mut flow_sources = BTreeSet::new();
@@ -1015,6 +1127,10 @@ impl WorldSim {
                 Some(field) => {
                     apply_coefficient(potential, field.coefficients(ecology.coord).suitability)
                 }
+                None => potential,
+            };
+            let potential = match vegetation.as_ref() {
+                Some(field) => apply_coefficient(potential, field.growth_gate_at(ecology.coord)),
                 None => potential,
             };
             let crowding_loss = neighbor_average.saturating_sub(current.biomass) / 32;

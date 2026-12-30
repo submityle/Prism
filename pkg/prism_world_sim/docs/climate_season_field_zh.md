@@ -90,10 +90,10 @@ runoff       = 26_214 + (65_535 - 26_214) * min(P, 9_000) / 9_000        // 0.4 
 erodibility  = 6_553  + (65_535 - 6_553)  * (clamp(T,-10_000,+10_000) + 10_000) / 20_000   // 0.1 … 1.0
 suitability  = thermal(T) * min(P, 6_000) / 65_535
 thermal(T)   = T 在 [20_000 - 30_000, 20_000 + 30_000] 内为线性窗，窗外为 0
-coefficient  = blend(gain, raw) = 65_535 - gain * (65_535 - raw) / 65_535
+coefficient  = blend_coefficient(gain, raw) = 65_535 - gain * (65_535 - raw) / 65_535
 ```
 
-`blend` 的两个端点都是**精确**的：`gain = 0 → 65_535`（恒等），`gain = 65_535 → raw`。
+`blend_coefficient` 的两个端点都是**精确**的：`gain = 0 → 65_535`（恒等），`gain = 65_535 → raw`。
 这正是"气候冻结不回归"的结构性原因：`ClimateConfig::frozen()` 的三个 gain 都是 0，三个系数全部等于 65_535，
 而 `apply_coefficient(value, 65_535) == value`，于是每个接入点的整数中间量与未接气候时逐位相同。
 

@@ -5,6 +5,7 @@ use crate::climate::{apply_coefficient, ClimateField};
 use crate::hydrology::{HydrologyField, NutrientDelta};
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
+use crate::vegetation::VegetationField;
 
 /// Integer ecological state stored at one simulation cell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,11 +100,19 @@ pub struct EcologyField {
 /// the moisture chain explicitly delayed by one tick. The climate sample is the
 /// one built for the tick being simulated; it is a pure function of the tick
 /// and the coordinate, so it never depends on the state it steers.
+///
+/// The vegetation sample is also read from the previous tick's end state: it is
+/// derived from the ecology and hydrology fields as they stood before this
+/// update began. The vegetation therefore gates growth with a value that cannot
+/// depend on the growth it gates, which is the second half of the one-tick
+/// delay that keeps the ecology feedback loop open.
 pub(crate) struct EcologyInputs<'a> {
     /// Hydrology state the moisture of each cell is read from.
     pub hydrology: &'a HydrologyField,
     /// Climate sample applied as a vegetation-suitability coefficient.
     pub climate: Option<&'a ClimateField>,
+    /// Vegetation sample applied as a growth-gate coefficient.
+    pub vegetation: Option<&'a VegetationField>,
 }
 
 impl EcologyField {
@@ -203,6 +212,10 @@ impl EcologyField {
                 / u32::from(config.growth_divisor);
             let potential = match inputs.climate {
                 Some(field) => apply_coefficient(potential, field.coefficients(coord).suitability),
+                None => potential,
+            };
+            let potential = match inputs.vegetation {
+                Some(field) => apply_coefficient(potential, field.growth_gate_at(coord)),
                 None => potential,
             };
             let crowding_loss = neighbor_average.saturating_sub(cell.biomass) / 32;
