@@ -5,7 +5,8 @@
 //  * D1 — `gi_bilateral_taps` / `gi_bilateral_weights` / `gi_bilateral_resolve`
 //    are the CPU mirror of the composite's inlined upsample. They own the
 //    arithmetic the shader runs: the 2x2 bilinear cell neighbourhood, the hard
-//    depth/normal gates, the covered-centre rule and the fallback.
+//    tangent-plane/normal gates, the tangential cap, the covered-centre rule and
+//    the fallback.
 //  * D2 — the real Metal pipeline: the composite reads a published cell grid
 //    through the target's own GBuffer and HDR attachments. The default frame
 //    (`gi.z == 0`) is pinned to a bit-exact hash of every pixel it writes, so
@@ -16,8 +17,9 @@
 // assertions that own them.
 
 use super::{
-    gi_bilateral_resolve, gi_bilateral_taps, gi_bilateral_weights, GiBilateralTap, GiCellGrid,
-    LightingGpuState, GI_BILATERAL_DEPTH_METRES, GI_BILATERAL_NORMAL_COS, GI_OUTPUT_SLOT_BYTES,
+    gi_bilateral_resolve, gi_bilateral_tangent_limit, gi_bilateral_taps, gi_bilateral_weights,
+    GiBilateralTap, GiCellGrid, LightingGpuState, GI_BILATERAL_NORMAL_COS,
+    GI_BILATERAL_PLANE_METRES, GI_BILATERAL_TANGENT_CELLS, GI_OUTPUT_SLOT_BYTES,
     LIGHTING_PARAMS_BYTES,
 };
 use crate::lighting::{ExtractedLightingInputs, LightingSurfaceInput};
@@ -25,7 +27,9 @@ use crate::target::RenderTarget;
 use crate::tests::{
     dispatch_lighting_test_composite, require_gpu, write_lighting_test_gbuffer_pixel,
 };
-use prism_render_architecture::lighting::contract::{GiCandidateSource, LightingPlan, RecipeId, Tier};
+use prism_render_architecture::lighting::contract::{
+    GiCandidateSource, LightingPlan, RecipeId, Tier,
+};
 use prism_render_driver::{Extent3d, ImageDataLayout, RenderQueue, TextureWrite};
 use prism_render_driver_wgpu::WgpuInstance;
 use prism_render_runtime::RenderRuntime;
@@ -49,14 +53,9 @@ fn grid() -> GiCellGrid {
     }
 }
 
-fn plane(x: u32, y: u32, z: f32) -> LightingSurfaceInput {
-    LightingSurfaceInput {
-        position: [x as f32 * 0.01, y as f32 * 0.01, z],
-        normal: [0.0, 0.0, 1.0],
-        albedo: [1.0, 1.0, 1.0],
-        ambient: [0.0; 3],
-    }
-}
+/// The fixture's flat geometry: one hundredth of a metre per texel, so a cell
+/// of four texels is four centimetres wide.
+const TEXEL_METRES: f32 = 0.01;
 
 fn tap(position: [f32; 3]) -> GiBilateralTap {
     GiBilateralTap {
@@ -76,6 +75,10 @@ fn flat_taps(depth: f32) -> [GiBilateralTap; 4] {
 // D1 — the pure filter
 // ---------------------------------------------------------------------------
 
+/// The shipped 45° normal, `(1, 0, 1)/sqrt(2)`, i.e. the outward normal of the
+/// plane `x + z = 0`.
+const SLOPE: [f32; 3] = [0.707_106_78, 0.0, 0.707_106_78];
+
 /// A pixel at a cell centre reads exactly that cell.
 ///
 /// `cell_size = 4` puts cell 0's centre on texel (2, 2); the bilinear fraction
@@ -91,6 +94,7 @@ fn a_pixel_at_a_cell_centre_reads_that_cell() {
         grid,
         [0.0, 0.0, -2.0],
         [0.0, 0.0, 1.0],
+        0.0,
         flat_taps(-2.0),
     );
     assert!(
@@ -103,7 +107,10 @@ fn a_pixel_at_a_cell_centre_reads_that_cell() {
         weights[0]
     );
     let resolved = gi_bilateral_resolve(weights, [[0.4, 0.4, 0.4]; 4]).expect("a weighted resolve");
-    assert!((resolved[0] - 0.4).abs() <= 1.0e-6, "a constant field is preserved");
+    assert!(
+        (resolved[0] - 0.4).abs() <= 1.0e-6,
+        "a constant field is preserved"
+    );
 }
 
 /// Border pixels clamp to the grid instead of addressing cells that do not
@@ -128,6 +135,7 @@ fn border_pixels_clamp_to_the_grid() {
             grid,
             [0.0, 0.0, -2.0],
             [0.0, 0.0, 1.0],
+            0.0,
             flat_taps(-2.0),
         );
         assert!(
@@ -137,32 +145,130 @@ fn border_pixels_clamp_to_the_grid() {
     }
 }
 
-/// The depth gate is `|Δz| <= 0.05 m` and it is hard: a neighbour on the far
-/// side of a step contributes exactly zero, not a small fraction.
+/// The gate is a distance to the receiver's own tangent plane, so a slope whose
+/// neighbours sit far apart *along an axis* still blends.
+///
+/// This is the regression the plane distance exists for. On the 45° plane the
+/// neighbour's centre is `0.24 m` away along `z` — almost five times the gate —
+/// while lying exactly *on* the plane, so an axis test (`|Δz| <= 0.05`) rejects
+/// it and every pixel of a slope falls back to its own cell, which is the
+/// 14,400-square grid on precisely the geometry where the squares show worst.
 #[test]
-fn a_depth_step_beyond_five_centimetres_drops_the_neighbour() {
+fn the_plane_gate_accepts_a_sloped_neighbour_an_axis_gate_would_reject() {
+    let grid = grid();
+    let neighbour: [f32; 3] = [0.24, 0.0, -0.24];
+    assert!(
+        neighbour[2].abs() > GI_BILATERAL_PLANE_METRES,
+        "the fixture only means something while the axis difference alone is out of gate"
+    );
+    let mut taps = [GiBilateralTap {
+        position: [0.0, 0.0, 0.0],
+        normal: SLOPE,
+        covered: true,
+    }; 4];
+    taps[1].position = neighbour;
+    // One texel is 5 cm here: a cell of four texels is 20 cm of surface, and the
+    // neighbour is one cell away, so the tangential cap (2.5 cells) admits it.
+    let weights = gi_bilateral_weights([2, 2], grid, [0.0; 3], SLOPE, 0.05, taps);
+    assert!(
+        weights[1] > 0.0,
+        "a coplanar neighbour 0.24 m away along z is the same surface: {weights:?}"
+    );
+    assert!(
+        (weights.iter().sum::<f32>() - 1.0).abs() <= 1.0e-6,
+        "and it still partitions unity: {weights:?}"
+    );
+}
+
+/// A real step is out of the receiver's plane, so it is still refused: the gate
+/// was not loosened to make slopes work.
+#[test]
+fn a_plane_step_beyond_five_centimetres_drops_the_neighbour() {
     let grid = grid();
     let mut taps = flat_taps(-2.0);
-    taps[1] = tap([0.0, 0.0, -2.0 - GI_BILATERAL_DEPTH_METRES - 0.001]);
+    taps[1] = tap([0.0, 0.0, -2.0 - GI_BILATERAL_PLANE_METRES - 0.001]);
     taps[3] = tap([0.0, 0.0, 2.0]);
-    let weights = gi_bilateral_weights([2, 2], grid, [0.0, 0.0, -2.0], [0.0, 0.0, 1.0], taps);
-    assert_eq!(weights[1], 0.0, "one millimetre past the gate is a different surface");
+    let weights = gi_bilateral_weights([2, 2], grid, [0.0, 0.0, -2.0], [0.0, 0.0, 1.0], 0.0, taps);
+    assert_eq!(
+        weights[1], 0.0,
+        "one millimetre past the gate is a different surface"
+    );
     assert_eq!(weights[3], 0.0, "and so is a tap four metres away");
-    assert!(weights[0] > 0.0 && weights[2] > 0.0, "the near taps survive");
+    assert!(
+        weights[0] > 0.0 && weights[2] > 0.0,
+        "the near taps survive"
+    );
 }
 
 /// A neighbour exactly at the gate passes: the shipped comparison is `<=`.
 #[test]
-fn the_depth_gate_includes_exactly_five_centimetres() {
+fn the_plane_gate_includes_exactly_five_centimetres() {
     let grid = grid();
     let mut taps = flat_taps(0.0);
-    taps[1] = tap([0.0, 0.0, GI_BILATERAL_DEPTH_METRES]);
-    let weights = gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 1.0], taps);
+    taps[1] = tap([0.0, 0.0, GI_BILATERAL_PLANE_METRES]);
+    let weights = gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 1.0], 0.0, taps);
     assert!(
         weights[1] > 0.0,
-        "|Δz| == 0.05 m is inside the gate, got {}",
+        "a plane distance of exactly 0.05 m is inside the gate, got {}",
         weights[1]
     );
+}
+
+/// Being in the plane is not enough: a coplanar surface further away than a
+/// couple of cell widths is not the neighbour the bilinear weights were built
+/// for (the same wall across a window hole, a shelf at the same height).
+#[test]
+fn the_tangential_cap_refuses_a_coplanar_neighbour_far_inside_the_plane() {
+    let grid = grid();
+    let mut taps = flat_taps(0.0);
+    taps[1] = tap([0.5, 0.0, 0.0]);
+    // One texel is 1 cm, so one cell is 4 cm and the cap is 10 cm: the tap is
+    // coplanar (`plane == 0`) but five cells away *along* the surface.
+    let refused = gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 1.0], 0.01, taps);
+    assert_eq!(refused[1], 0.0, "the cap is what refuses it: {refused:?}");
+    assert!(refused[0] > 0.0 && refused[2] > 0.0, "its neighbours stay");
+    // The same taps with a 10x texel: 0.5 m is inside 2.5 cells now, so the only
+    // thing that changed is the cap that measures them.
+    let admitted = gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 1.0], 0.1, taps);
+    assert!(
+        admitted[1] > 0.0,
+        "with a coarser texel the same tap is one cell away: {admitted:?}"
+    );
+}
+
+/// An unmeasurable pixel scale (`0.0` from both G-buffer probes, or a non-finite
+/// one) leaves the cap off instead of rejecting everything: a bound we could not
+/// compute must not be the reason a pixel keeps its square.
+#[test]
+fn an_unmeasurable_pixel_scale_leaves_the_tangential_cap_off() {
+    let grid = grid();
+    let mut taps = flat_taps(0.0);
+    taps[1] = tap([0.5, 0.0, 0.0]);
+    for unusable in [0.0f32, f32::NAN, f32::INFINITY, -1.0] {
+        let weights = gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 1.0], unusable, taps);
+        assert!(
+            weights[1] > 0.0,
+            "an unmeasurable scale ({unusable}) cannot cap anything: {weights:?}"
+        );
+    }
+}
+
+/// The cap is 2.5 cell widths, and it needs a usable scale on both inputs.
+#[test]
+fn the_tangential_cap_is_two_and_a_half_cells() {
+    assert_eq!(GI_BILATERAL_TANGENT_CELLS, 2.5);
+    let coarse = gi_bilateral_tangent_limit(4, 0.01).expect("a measurable scale");
+    assert!(
+        (coarse - 0.1).abs() <= 1.0e-6,
+        "4 px x 1 cm x 2.5, got {coarse}"
+    );
+    assert_eq!(
+        gi_bilateral_tangent_limit(0, 0.01),
+        None,
+        "no cell, no width"
+    );
+    assert_eq!(gi_bilateral_tangent_limit(4, 0.0), None);
+    assert_eq!(gi_bilateral_tangent_limit(4, f32::NAN), None);
 }
 
 /// The normal gate is `dot >= cos(30°)`. A 40° bend is a different surface, a
@@ -177,7 +283,7 @@ fn the_normal_gate_separates_a_bent_surface_from_a_neighbouring_one() {
     let mut taps = flat_taps(0.0);
     taps[1].normal = bent(20.0);
     taps[3].normal = bent(40.0);
-    let weights = gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 1.0], taps);
+    let weights = gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 1.0], 0.0, taps);
     assert!(weights[1] > 0.0, "a 20° bend is still the same surface");
     assert_eq!(weights[3], 0.0, "a 40° bend is not");
     assert!(
@@ -194,7 +300,7 @@ fn an_uncovered_cell_contributes_nothing() {
     let mut taps = flat_taps(-2.0);
     taps[1].covered = false;
     taps[2].covered = false;
-    let weights = gi_bilateral_weights([2, 2], grid, [0.0, 0.0, -2.0], [0.0, 0.0, 1.0], taps);
+    let weights = gi_bilateral_weights([2, 2], grid, [0.0, 0.0, -2.0], [0.0, 0.0, 1.0], 0.0, taps);
     assert_eq!(weights[1], 0.0);
     assert_eq!(weights[2], 0.0);
     assert!(weights[0] > 0.0 && weights[3] > 0.0);
@@ -210,7 +316,7 @@ fn a_fully_gated_pixel_falls_back_instead_of_darkening() {
     for tap in &mut taps {
         tap.covered = false;
     }
-    let weights = gi_bilateral_weights([2, 2], grid, [0.0, 0.0, -2.0], [0.0, 0.0, 1.0], taps);
+    let weights = gi_bilateral_weights([2, 2], grid, [0.0, 0.0, -2.0], [0.0, 0.0, 1.0], 0.0, taps);
     assert_eq!(weights, [0.0; 4]);
     assert_eq!(gi_bilateral_resolve(weights, [[0.4, 0.4, 0.4]; 4]), None);
 }
@@ -224,6 +330,7 @@ fn a_non_finite_pixel_has_no_neighbours_and_resolves_to_nan_free_weights() {
         grid,
         [f32::NAN, 0.0, -2.0],
         [0.0, 0.0, 1.0],
+        0.0,
         flat_taps(-2.0),
     );
     assert_eq!(weights, [0.0; 4], "a NaN position cannot be gated");
@@ -232,9 +339,20 @@ fn a_non_finite_pixel_has_no_neighbours_and_resolves_to_nan_free_weights() {
         grid,
         [0.0, 0.0, -2.0],
         [0.0, 0.0, 1.0],
+        0.0,
         [tap([f32::NAN, 0.0, -2.0]); 4],
     );
     assert_eq!(weights, [0.0; 4], "a NaN neighbour cannot be gated either");
+    // A NaN normal on a sloped pixel must not produce a plane distance either.
+    let weights = gi_bilateral_weights(
+        [2, 2],
+        grid,
+        [0.0; 3],
+        [f32::NAN, 0.0, 1.0],
+        0.0,
+        flat_taps(0.0),
+    );
+    assert_eq!(weights, [0.0; 4], "a NaN normal closes the plane gate");
     assert_eq!(gi_bilateral_resolve([0.0; 4], [[f32::NAN; 3]; 4]), None);
 }
 
@@ -243,7 +361,8 @@ fn a_non_finite_pixel_has_no_neighbours_and_resolves_to_nan_free_weights() {
 #[test]
 fn a_degenerate_normal_does_not_blend() {
     let grid = grid();
-    let weights = gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 0.0], flat_taps(0.0));
+    let weights =
+        gi_bilateral_weights([2, 2], grid, [0.0; 3], [0.0, 0.0, 0.0], 0.0, flat_taps(0.0));
     assert_eq!(weights, [0.0; 4]);
 }
 
@@ -347,14 +466,35 @@ impl Fixture {
         normals: &[(u32, u32, [f32; 3])],
         slots: &[[f32; 3]],
     ) -> Vec<[f32; 4]> {
+        let positions: Vec<(u32, u32, [f32; 3])> = pixels
+            .iter()
+            .map(|&(x, y, z)| (x, y, [x as f32 * TEXEL_METRES, y as f32 * TEXEL_METRES, z]))
+            .collect();
+        self.render_with_positions(admitted_cells, &positions, normals, slots)
+    }
+
+    /// The same frame over explicit world positions, for the slanted cases whose
+    /// per-texel step is not the flat `TEXEL_METRES`.
+    fn render_with_positions(
+        &self,
+        admitted_cells: u32,
+        positions: &[(u32, u32, [f32; 3])],
+        normals: &[(u32, u32, [f32; 3])],
+        slots: &[[f32; 3]],
+    ) -> Vec<[f32; 4]> {
         let mut first = None;
-        for &(x, y, z) in pixels {
+        for &(x, y, position) in positions {
             let surface = write_lighting_test_gbuffer_pixel(
                 self.runtime.queue(),
                 &self.target,
                 x,
                 y,
-                plane(x, y, z),
+                LightingSurfaceInput {
+                    position,
+                    normal: [0.0, 0.0, 1.0],
+                    albedo: [1.0, 1.0, 1.0],
+                    ambient: [0.0; 3],
+                },
                 1,
             );
             first.get_or_insert(surface);
@@ -492,7 +632,12 @@ fn physical_gpu_default_frame_is_bit_identical_to_the_pre_p3_golden() {
     let Some(fixture) = gpu_fixture() else {
         return;
     };
-    let pixels = [(0u32, 0u32, -2.0f32), (1, 1, -2.0), (6, 6, -2.0), (7, 0, -2.0)];
+    let pixels = [
+        (0u32, 0u32, -2.0f32),
+        (1, 1, -2.0),
+        (6, 6, -2.0),
+        (7, 0, -2.0),
+    ];
     let slots = [
         [0.4, 0.2, 0.1],
         [0.05, 0.1, 0.2],
@@ -519,10 +664,7 @@ fn physical_gpu_default_frame_is_bit_identical_to_the_pre_p3_golden() {
         );
     }
     let digest = hash_frame(&hdr);
-    assert_eq!(
-        digest, DEFAULT_FRAME_HASH,
-        "the default frame moved"
-    );
+    assert_eq!(digest, DEFAULT_FRAME_HASH, "the default frame moved");
 }
 
 /// The defect the task names: two adjacent pixels inside one cell read one
@@ -601,9 +743,91 @@ fn physical_gpu_cell_frame_removes_the_cell_boundary() {
     }
 }
 
+/// The slanted frame the plane distance exists for.
+///
+/// The whole frame lies on a real 45° plane — normals `(1,0,1)/sqrt(2)`, one
+/// texel 6 cm along both `x` and `z`, so a single cell (four texels) spans
+/// 0.24 m of `z`: almost five times the gate, on every cell, in both directions.
+/// The axis gate the upsample shipped with refused every one of those neighbours
+/// and the cells stayed flat squares; the plane distance admits them, so the
+/// same ramp the flat frame shows must show up here.
+#[test]
+fn physical_gpu_a_forty_five_degree_plane_blends_instead_of_staying_square() {
+    let Some(fixture) = gpu_fixture() else {
+        return;
+    };
+    // The fixture is only meaningful while one cell really is out of an axis
+    // gate: `cell_size * step` must exceed the plane gate along `z`.
+    let step = 0.06f32;
+    assert!(
+        step * CELL_SIZE as f32 > GI_BILATERAL_PLANE_METRES,
+        "the slope has to exceed the gate along z or the axis gate would pass too"
+    );
+    let positions: Vec<(u32, u32, [f32; 3])> = Fixture::all_pixels()
+        .into_iter()
+        .map(|(x, y)| {
+            let along = x as f32 * step;
+            (x, y, [along, y as f32 * TEXEL_METRES, -3.0 - along])
+        })
+        .collect();
+    // Every pixel is tilted the same way, so only the plane distance decides.
+    let normals: Vec<(u32, u32, [f32; 3])> = Fixture::all_pixels()
+        .into_iter()
+        .map(|(x, y)| (x, y, SLOPE))
+        .collect();
+    let slots = [
+        [0.20, 0.20, 0.20],
+        [0.22, 0.22, 0.22],
+        [0.20, 0.20, 0.20],
+        [0.22, 0.22, 0.22],
+    ];
+    let hdr = fixture.render_with_positions(CELL_COUNT, &positions, &normals, &slots);
+    let mut worst_inside = 0.0f32;
+    let mut worst = 0.0f32;
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH - 1 {
+            let left = Fixture::pixel(&hdr, x, y)[0];
+            let right = Fixture::pixel(&hdr, x + 1, y)[0];
+            let delta = (left - right).abs();
+            if x / CELL_SIZE == (x + 1) / CELL_SIZE {
+                worst_inside = worst_inside.max(delta);
+            }
+            worst = worst.max(delta);
+        }
+    }
+    assert!(
+        worst_inside > 0.0,
+        "the slope is still one constant per cell: every neighbour was gated out"
+    );
+    let quarter = (quantize(0.22) - quantize(0.20)) * 0.25;
+    assert!(
+        (worst_inside - quarter).abs() <= 5.0e-5,
+        "on the slope a texel still ramps by a quarter of the cell delta ({quarter}), got {worst_inside}"
+    );
+    assert!(
+        (worst - quarter).abs() <= 5.0e-5,
+        "and no adjacent pair steps more than that ({quarter}), got {worst}"
+    );
+    // Interpolation moves the interior only: the sample cells keep their values.
+    for x in [0u32, 1] {
+        assert_eq!(
+            Fixture::pixel(&hdr, x, 0)[0],
+            quantize(0.20),
+            "the first cell keeps its value"
+        );
+    }
+    for x in [6u32, 7] {
+        assert_eq!(
+            Fixture::pixel(&hdr, x, 0)[0],
+            quantize(0.22),
+            "the last cell keeps its value"
+        );
+    }
+}
+
 /// A depth step wider than the gate is a silhouette: nothing leaks across it.
 ///
-/// Two flat halves 0.20 m apart (four times `GI_BILATERAL_DEPTH_METRES`) with
+/// Two flat halves 0.20 m apart (four times `GI_BILATERAL_PLANE_METRES`) with
 /// cells that read `0.20` on the near side and `0.60` on the far side. Every
 /// pixel must read its own side's value exactly: leakage would show up as a
 /// near-side pixel above `0.20` or a far-side pixel below `0.60`.
@@ -717,16 +941,14 @@ fn physical_gpu_normal_gate_blocks_a_folded_neighbour() {
         for x in CELL_SIZE..WIDTH {
             let value = Fixture::pixel(&hdr, x, y)[0];
             assert_eq!(
-                value,
-                far_reference,
+                value, far_reference,
                 "({x},{y}) is on the folded side and must keep its own cell"
             );
         }
         for x in 0..CELL_SIZE {
             let value = Fixture::pixel(&hdr, x, y)[0];
             assert_eq!(
-                value,
-                near_reference,
+                value, near_reference,
                 "({x},{y}) is on the flat side and must keep its own cell"
             );
         }

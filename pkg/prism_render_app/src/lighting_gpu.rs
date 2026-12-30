@@ -403,14 +403,42 @@ pub(crate) fn gi_cell_center_texel(
     Some((center_x.min(width - 1), center_y.min(height - 1)))
 }
 
-/// Largest world-space depth difference, in metres, that still lets a
-/// neighbouring cell contribute to a pixel's GI.
+/// Largest distance, in metres, between a neighbour's centre and the receiver's
+/// own tangent plane.
 ///
-/// Mirrors `GI_BILATERAL_DEPTH_METRES` in [`LIGHTING_COMPOSITE_WGSL`]. The gate
-/// is a hard one: a neighbour on the far side of a silhouette carries no
-/// transport for this pixel, so its weight is exactly zero and no amount of
-/// bilinear fraction can leak light across the edge.
-pub(crate) const GI_BILATERAL_DEPTH_METRES: f32 = 0.05;
+/// Mirrors `GI_BILATERAL_PLANE_METRES` in [`GI_BILATERAL_WGSL`]. The gate is a
+/// hard one: a neighbour on the far side of a silhouette carries no transport
+/// for this pixel, so its weight is exactly zero and no amount of bilinear
+/// fraction can leak light across the edge.
+///
+/// The distance is measured *against the receiver's normal*, not against an axis.
+/// A world-axis difference (`|Δz| <= 0.05`) reads as a depth gate but is really
+/// an "is this the same plane at the same height" test: on a 45° slope, or on a
+/// wall, two centres one cell apart are more than 5 cm apart along `z` while
+/// lying exactly on the receiver's plane, so an axis test rejects every
+/// neighbour and the cell squares survive on precisely the geometry that shows
+/// them best. The plane distance is orientation-free: coplanar neighbours are at
+/// distance zero whatever the surface faces, while a real step stays out of
+/// plane and is still refused.
+pub(crate) const GI_BILATERAL_PLANE_METRES: f32 = 0.05;
+
+/// How many cell widths a neighbour may be from the receiver *within* its
+/// tangent plane.
+///
+/// The plane distance alone cannot tell a neighbouring cell from a piece of the
+/// same plane that happens to be far away (the same wall on the other side of a
+/// window, a shelf at the same height); the two are coplanar by construction.
+/// The cell grid bounds that: a tap is at most 1.5 cells away in *screen* space,
+/// so anything much further than a couple of cell widths on the surface is not
+/// the neighbour the bilinear weights were built for.
+///
+/// Expressed in cell widths rather than metres so it scales with the projection:
+/// one pixel's world size is measured from the G-buffer at shade time. `2.5` is
+/// the 1.5-cell worst case plus a margin for a slanted surface whose world
+/// footprint is under-measured.
+///
+/// Mirrors `GI_BILATERAL_TANGENT_CELLS` in [`GI_BILATERAL_WGSL`].
+pub(crate) const GI_BILATERAL_TANGENT_CELLS: f32 = 2.5;
 
 /// Smallest normal agreement, as a cosine, that still lets a neighbour
 /// contribute. `cos(30°)`: two surfaces more than 30° apart are treated as
@@ -473,12 +501,32 @@ pub(crate) fn gi_bilateral_taps(pixel: [u32; 2], grid: GiCellGrid) -> [u32; 4] {
     ]
 }
 
+/// Largest tangential offset, in metres, that a neighbour may have.
+///
+/// `world_per_pixel` is the world-space size of one pixel on the receiver's own
+/// surface, so `cell_size * world_per_pixel` is the cell's width in metres.
+///
+/// `None` means "not measurable": the shader reports `0.0` when both G-buffer
+/// probes that measure one pixel land on background. The cap is then *not
+/// applied*, because a bound that cannot be measured must not be the reason
+/// every neighbour is rejected — the plane and normal gates still decide.
+pub(crate) fn gi_bilateral_tangent_limit(cell_size: u32, world_per_pixel: f32) -> Option<f32> {
+    if cell_size > 0 && world_per_pixel.is_finite() && world_per_pixel > 0.0 {
+        Some(GI_BILATERAL_TANGENT_CELLS * cell_size as f32 * world_per_pixel)
+    } else {
+        None
+    }
+}
+
 /// The four unnormalised bilateral weights for one pixel, in the tap order
 /// [`gi_bilateral_taps`] returns.
 ///
 /// CPU mirror of `composite_gi_bilateral`: `w = bilinear_weight * gate`, where
-/// the gate is `0` unless the neighbour is covered, on the same side of the
-/// `GI_BILATERAL_DEPTH_METRES` depth step, and within `GI_BILATERAL_NORMAL_COS`.
+/// the gate is `0` unless the neighbour is covered, within
+/// [`GI_BILATERAL_PLANE_METRES`] of the receiver's tangent plane, within
+/// [`gi_bilateral_tangent_limit`] inside that plane, and within
+/// [`GI_BILATERAL_NORMAL_COS`].
+///
 /// Every gate test is a *positive* comparison, so a NaN in the GBuffer closes
 /// the gate instead of slipping through it: `NaN <= limit` and `NaN >= limit`
 /// are both false.
@@ -487,6 +535,7 @@ pub(crate) fn gi_bilateral_weights(
     grid: GiCellGrid,
     pixel_position: [f32; 3],
     pixel_normal: [f32; 3],
+    world_per_pixel: f32,
     taps: [GiBilateralTap; 4],
 ) -> [f32; 4] {
     if grid.cells_x == 0 || grid.cells_y == 0 || grid.cell_size == 0 {
@@ -519,11 +568,39 @@ pub(crate) fn gi_bilateral_weights(
             continue;
         }
         // A tap with no finite position cannot be placed on either side of the
-        // depth step, so it is not a neighbour.
+        // receiver's plane, so it is not a neighbour.
         if !tap.position.iter().all(|value| value.is_finite()) {
             continue;
         }
-        if !((tap.position[2] - pixel_position[2]).abs() <= GI_BILATERAL_DEPTH_METRES) {
+        let offset = [
+            tap.position[0] - pixel_position[0],
+            tap.position[1] - pixel_position[1],
+            tap.position[2] - pixel_position[2],
+        ];
+        // Signed distance to the receiver's tangent plane: orientation-free, so a
+        // slope does not look like a step.
+        let plane =
+            offset[0] * pixel_normal[0] + offset[1] * pixel_normal[1] + offset[2] * pixel_normal[2];
+        if !(plane.abs() <= GI_BILATERAL_PLANE_METRES) {
+            continue;
+        }
+        // Where the neighbour sits *inside* the plane, so a coplanar surface far
+        // away is not mistaken for the next cell over.
+        let tangential = [
+            offset[0] - plane * pixel_normal[0],
+            offset[1] - plane * pixel_normal[1],
+            offset[2] - plane * pixel_normal[2],
+        ];
+        let tangential = (tangential[0] * tangential[0]
+            + tangential[1] * tangential[1]
+            + tangential[2] * tangential[2])
+            .sqrt();
+        if let Some(limit) = gi_bilateral_tangent_limit(grid.cell_size, world_per_pixel) {
+            if !(tangential <= limit) {
+                continue;
+            }
+        }
+        if !tangential.is_finite() {
             continue;
         }
         let Some(neighbour) = normalize3(tap.normal) else {
@@ -3184,9 +3261,18 @@ fn native_registered_shader_source(response_link: &str, bindless: bool, aov: boo
 /// its callers, and after [`DIRECT_LIGHTING_COMMON_WGSL`], whose `finite` and
 /// `normalize_or` it uses.
 const GI_BILATERAL_WGSL: &str = r#"
-/// Largest world-space depth difference, in metres, that still lets a
-/// neighbouring cell contribute. Mirrors `GI_BILATERAL_DEPTH_METRES` on the CPU.
-const GI_BILATERAL_DEPTH_METRES: f32 = 0.05;
+/// Largest distance, in metres, from a neighbour's centre to the receiver's own
+/// tangent plane. Mirrors `GI_BILATERAL_PLANE_METRES` on the CPU.
+///
+/// Measured against the receiver's normal rather than along an axis: an axis
+/// difference reads as a depth gate but rejects every neighbour on a slope or a
+/// wall, where cell centres one apart are far apart in `z` while perfectly
+/// coplanar — and that is where the squares show worst.
+const GI_BILATERAL_PLANE_METRES: f32 = 0.05;
+
+/// Longest a neighbour may be from the receiver *within* the tangent plane,
+/// counted in cell widths. Mirrors `GI_BILATERAL_TANGENT_CELLS` on the CPU.
+const GI_BILATERAL_TANGENT_CELLS: f32 = 2.5;
 
 /// Smallest normal agreement, as a cosine (`cos(30deg)`), that still lets a
 /// neighbouring cell contribute. Mirrors `GI_BILATERAL_NORMAL_COS` on the CPU.
@@ -3201,6 +3287,51 @@ fn composite_gi_cell_center(cell: u32, extent: vec2<u32>) -> vec2<i32> {
     let origin = vec2<u32>(cell % cells_x, cell / cells_x) * cell_size;
     let center = origin + vec2<u32>(cell_size / 2u);
     return vec2<i32>(min(center, extent - vec2<u32>(1u)));
+}
+
+/// World position of one texel, decoded the way `main` decodes the pixel's own.
+fn composite_gi_position(texel: vec2<i32>) -> vec3<f32> {
+    return vec3<f32>(
+        textureLoad(position_x_gbuffer, texel, 0).x,
+        textureLoad(position_y_gbuffer, texel, 0).x,
+        textureLoad(position_z_gbuffer, texel, 0).x,
+    );
+}
+
+/// World-space size of one pixel on the receiver's own surface, or `0.0` when it
+/// cannot be measured.
+///
+/// The cell grid is in pixels, so the tangential cap has to be turned into
+/// metres: one pixel of screen offset is this many metres of surface. The
+/// measurement is a pair of one-texel G-buffer probes, which is exactly one pixel
+/// of offset on any projection, so no camera scale is needed (the uniform carries
+/// only the eye position). A probe may land on background or outside the target;
+/// `0.0` then means "not measurable" and the cap is left off rather than
+/// rejecting every neighbour on the strength of a bound we could not compute.
+fn composite_gi_world_per_pixel(
+    pixel: vec2<u32>,
+    pixel_position: vec3<f32>,
+    unit_normal: vec3<f32>,
+) -> f32 {
+    let last = textureDimensions(normal_gbuffer) - vec2<u32>(1u);
+    var scale = 0.0;
+    for (var axis = 0u; axis < 2u; axis += 1u) {
+        let step = select(vec2<u32>(1u, 0u), vec2<u32>(0u, 1u), axis != 0u);
+        let probe = min(pixel + step, last);
+        if (!any(probe != pixel)) {
+            continue;
+        }
+        if (!(textureLoad(normal_gbuffer, probe, 0).w > 0.0)) {
+            continue;
+        }
+        let offset = composite_gi_position(vec2<i32>(probe)) - pixel_position;
+        let within = offset - dot(offset, unit_normal) * unit_normal;
+        if (!finite(within.x) || !finite(within.y) || !finite(within.z)) {
+            continue;
+        }
+        scale = max(scale, length(within));
+    }
+    return select(0.0, scale, finite(scale));
 }
 
 /// GI radiance for one covered pixel.
@@ -3224,6 +3355,13 @@ fn composite_gi_bilateral(
         !finite(pixel_normal.x) || !finite(pixel_normal.y) || !finite(pixel_normal.z)) {
         return fallback;
     }
+    // A degenerate normal defines no tangent plane, so there is nothing to gate
+    // against; the CPU mirror refuses the pixel for the same reason.
+    let normal_length_squared = dot(pixel_normal, pixel_normal);
+    if (!(normal_length_squared > 1.0e-24)) {
+        return fallback;
+    }
+    let unit_normal = pixel_normal / sqrt(normal_length_squared);
     let extent = textureDimensions(normal_gbuffer);
     let cells = vec2<u32>(max(params.gi.x, 1u), max(params.gi.y, 1u));
     let cell_size = max(params.gi.w, 1u);
@@ -3243,7 +3381,10 @@ fn composite_gi_bilateral(
         (1.0 - fraction.x) * fraction.y,
         fraction.x * fraction.y,
     );
-    let unit_normal = normalize_or(pixel_normal, vec3<f32>(0.0, 1.0, 0.0));
+    // A cap that cannot be measured (background probes) is `0.0` and is skipped.
+    let tangent_limit = GI_BILATERAL_TANGENT_CELLS
+        * f32(cell_size)
+        * composite_gi_world_per_pixel(pixel, pixel_position, unit_normal);
     var accumulated = vec3<f32>(0.0);
     var total = 0.0;
     for (var tap = 0u; tap < 4u; tap += 1u) {
@@ -3268,8 +3409,25 @@ fn composite_gi_bilateral(
         if (!(centre_sample.w > 0.0)) {
             continue;
         }
-        let centre_z = textureLoad(position_z_gbuffer, centre, 0).x;
-        if (!(abs(centre_z - pixel_position.z) <= GI_BILATERAL_DEPTH_METRES)) {
+        let offset = composite_gi_position(centre) - pixel_position;
+        if (!finite(offset.x) || !finite(offset.y) || !finite(offset.z)) {
+            continue;
+        }
+        // Signed distance to the receiver's tangent plane: orientation-free, so a
+        // slope does not look like a step and a real step stays out of plane.
+        let plane = dot(offset, unit_normal);
+        if (!(abs(plane) <= GI_BILATERAL_PLANE_METRES)) {
+            continue;
+        }
+        // Where the neighbour sits inside that plane, so a coplanar surface far
+        // away is not taken for the next cell over.
+        let tangential = length(offset - plane * unit_normal);
+        if (tangent_limit > 0.0) {
+            if (!(tangential <= tangent_limit)) {
+                continue;
+            }
+        }
+        if (!finite(tangential)) {
             continue;
         }
         let neighbour_normal = normalize_or(centre_sample.xyz, vec3<f32>(0.0, 1.0, 0.0));
