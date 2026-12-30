@@ -919,3 +919,38 @@ disk 的 `LightingAreaInput.shape` 只带一个半径（`shape = [radius, 0, 0, 
 - **按形状铺 tap 布局**（rect 网格 / disk 盘 / capsule 轴×截面）：本轮只把半影**宽度**钉准，**各向异性**没做，所以胶囊的半影仍是圆盘核。
 - AOV 的逐灯阴影可见度通道（EXR 契约会变）。
 - 胶囊只有一张半球图，背面遮蔽仍是省略项。
+
+## 29. 2026-12-30 检查点（十九）：GI 空域降噪（默认关）
+
+temporal 只做每 cell 的指数滑动平均（`GI_TEMPORAL_SAMPLE_CAP = 8`），composite 的双边上采样又只有一个读数可用，所以低采样时噪声会以 `cell_size` 方块的形式留在画面上。这一节补上 temporal **之后**的 à-trous 滤波（提交 `db42e1f39a`，接线 `frame.rs`/`systems.rs`）。
+
+### 29.1 形状
+
+- 一条 compute pipeline `lighting-gi-denoise-compute`，`@workgroup_size(64)`，一个 invocation 一个 cell；
+- 每 view lane 一份 scratch（`OUTPUT_BYTES = 1 MiB`）与**三条** 32 B 参数（不是一条带 offset：wgpu 静态 uniform offset 必须 256 对齐，32 B 步长永远不满足）；
+- 4 个 storage binding：追踪读数、scratch、已发布 cell records、参数；**sampled texture 0 个**；
+- 三级乒乓：L0 `output → scratch`、L1 `scratch → output`、L2 `output → scratch`，所以三级之后结果落在 scratch，`frame.rs` 发布的就是 scratch（`const _: () = assert!(GI_DENOISE_LEVELS % 2 == 1)` 钉住这条前提）。
+
+### 29.2 权重
+
+`w = w_spatial · w_plane · w_normal`，硬门 `|dot(Δp, n_p)| > 0.05 m` 或 `dot(n_p,n_q) < 0.9` 直接 0；权重和为 0 时保留自身值。平面项用**到像素切平面的距离**而不是世界 z 轴差——§25.3 记过这个错（45° 面上 z 跨 24 cm，轴差门会把所有邻居门掉，于是回退自身、方块原样保留）。
+
+### 29.3 证据（真 Metal，16×16 cell、每 cell 白噪声 ±0.5）
+
+| 指标 | 前 | 后 | 门槛 |
+| --- | --- | --- | --- |
+| 方差 | 0.249980 | 0.000431 | ≥3× 降（实测 **579.63×**） |
+| 均值漂移 | — | **0.377%** | ≤2% |
+| 边界对比度 | 0.9 | 0.9（**1.0000×**） | >0.9× |
+
+噪声用 xorshift32 而非棋盘：棋盘是 tent 核的零空间（每对 tap 相互抵消），拿它量方差会虚高。关闭时逐位相同：radiance `2e1856daa617d259`、history `7121d5f830cd1839`、合并 `97fa2c26b8ad40d5`（4,196,352 B），scratch 全零（关闭帧从不 dispatch）。链路契约另有硬件用例（`the_chain_resolves_per_view_and_its_result_lands_in_the_scratch`）：3 级同 pipeline、`workgroups = cell_count.div_ceil(64)`、偶数级读追踪表而奇数级读 scratch、二次解析复用同一 lane、无线程/空网格返回 `None`，实跑后 scratch 方差 0.249985 → 0.000806、均值漂移 0.3%。
+
+### 29.4 开关与嵌套
+
+`PrismRenderPlugin::with_gi_denoise()` 只在 build 时插入 `GiDenoiseOptIn(true)`。它**嵌在** cell 路线里：`systems.rs` 把开关折成 `gi_cells_enabled && gi_denoise_enabled` 再交给 `prepare_with_gi_cells`，因为滤波读的是 cell 读数，材质帧没有 cell 表可滤。这条折法让"只开 denoise 不开 cells"变成明确的 no-op，而不是把一片陈旧读数交给 composite。
+
+### 29.5 仍缺
+
+- cell 模式本身合成端 +6.0~6.5 ms（§27.2），denoise 再加三级 dispatch（每级 `cell_count/64` 个 workgroup），但**没有 GPU timer**，只有 tap/工作项计数，绝对帧时间仍不可声称；
+- 只做了一阶（3 级 à-trous），没有方差引导的自适应步长；
+- 与 AOV 的关系未验证：AOV 通道读的是 composite 的输出，滤波后语义不变，但没有专门的逐通道用例。
