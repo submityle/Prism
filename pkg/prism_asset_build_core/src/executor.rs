@@ -12,7 +12,7 @@ use crate::job::{
     admit_materialized_inputs, materialize_inputs, JobId, JobProcessor, ProcessorInput,
 };
 use crate::journal::read_committed_binding as input_binding;
-use crate::resources::{BuildResources, ResourceError};
+use crate::resources::{BuildResources, ExecutionBounds, ResourceError};
 use crate::transaction::{CommitError, PublishError, PublishedManifest, RevisionStore};
 use crate::types::{
     ArtifactDescriptor, ArtifactKey, AssetId, BuildRevision, ContentHash, Manifest, ManifestEntry,
@@ -29,6 +29,7 @@ use std::thread;
 mod determinism;
 pub mod observation;
 mod output_limits;
+mod report;
 mod wave_results;
 pub use determinism::DeterminismDifference;
 use observation::Observation;
@@ -38,6 +39,8 @@ pub use observation::{
     NodeFailureKind, NodeOutcome, NodePhase, NodeReport, ObservedBuild, ObserverError,
     ObserverFailure,
 };
+use report::ReportBuilder;
+pub use report::{ExecutionReport, JobOutcome, JobReport, ReportOutcome, WaveReport};
 
 /// Immutable semantic settings and output contract for one graph node.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,6 +109,28 @@ pub struct BuildOutputMemoryStats {
     pub peak_retained_bytes: u64,
     /// Largest number of retained outputs after a completed wave.
     pub peak_retained_outputs: usize,
+}
+
+/// One bounded execution together with its deterministic scheduling report.
+#[derive(Debug)]
+pub struct ReportedBuild {
+    /// Ordinary execution result: the published revision, or the rejection.
+    pub result: Result<BuildExecution, BuildExecutionError>,
+    /// Scheduling report. Populated even when `result` is a rejection, and equal
+    /// across repeated executions of the same graph, revision, and bounds.
+    pub report: ExecutionReport,
+}
+
+impl ReportedBuild {
+    /// Consumes the report and returns only the execution result.
+    // Mirrors the engine's diagnostic error type instead of boxing it.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the report wrapper deliberately mirrors the engine error type"
+    )]
+    pub fn into_result(self) -> Result<BuildExecution, BuildExecutionError> {
+        self.result
+    }
 }
 
 /// Failure during deterministic execution or publication.
@@ -232,7 +257,9 @@ impl BuildExecutor {
             ddc,
             revision,
             options,
+            ExecutionBounds::UNLIMITED,
             &mut observation,
+            &mut ReportBuilder::disabled(),
         );
         observation.finish(result)
     }
@@ -615,8 +642,137 @@ impl BuildExecutor {
                 dirty,
                 inputs,
             },
+            ExecutionBounds::UNLIMITED,
             &mut Observation::new(None),
+            &mut ReportBuilder::disabled(),
         )
+    }
+
+    /// Executes under explicit, fail-closed execution bounds.
+    ///
+    /// The graph still runs wave by wave in dependency order, and results are
+    /// applied at one canonical, single-threaded commit boundary; `bounds` only
+    /// decides how many workers a wave may use. A non-positive bound is rejected
+    /// before any processor, cache, or CAS mutation.
+    // Each bounded entry point returns the engine's rich diagnostic error type;
+    // boxing it here would only move the allocation into every caller.
+    #[expect(
+        clippy::result_large_err,
+        reason = "mirrors the engine's diagnostic error type"
+    )]
+    pub fn execute_bounded(
+        &self,
+        graph: &BuildGraph,
+        specs: &BTreeMap<JobId, ArtifactSpec>,
+        store: &RevisionStore,
+        ddc: &mut DerivedDataCache,
+        revision: BuildRevision,
+        bounds: ExecutionBounds,
+        verify_determinism: bool,
+    ) -> Result<BuildExecution, BuildExecutionError> {
+        self.run_bounded(
+            graph,
+            specs,
+            store,
+            ddc,
+            revision,
+            None,
+            bounds,
+            verify_determinism,
+            false,
+        )
+        .result
+    }
+
+    /// Executes under explicit bounds and returns the deterministic scheduling
+    /// report, which is populated even when the build is rejected or fails.
+    pub fn execute_bounded_reported(
+        &self,
+        graph: &BuildGraph,
+        specs: &BTreeMap<JobId, ArtifactSpec>,
+        store: &RevisionStore,
+        ddc: &mut DerivedDataCache,
+        revision: BuildRevision,
+        bounds: ExecutionBounds,
+        verify_determinism: bool,
+    ) -> ReportedBuild {
+        self.run_bounded(
+            graph,
+            specs,
+            store,
+            ddc,
+            revision,
+            None,
+            bounds,
+            verify_determinism,
+            true,
+        )
+    }
+
+    /// Executes an incremental rebuild under explicit bounds, restricted to the
+    /// dirty closure, and reports the deterministic scheduling decisions.
+    pub fn execute_incremental_bounded_reported(
+        &self,
+        graph: &BuildGraph,
+        specs: &BTreeMap<JobId, ArtifactSpec>,
+        dirty: &DirtySet,
+        store: &RevisionStore,
+        ddc: &mut DerivedDataCache,
+        revision: BuildRevision,
+        bounds: ExecutionBounds,
+        verify_determinism: bool,
+    ) -> ReportedBuild {
+        self.run_bounded(
+            graph,
+            specs,
+            store,
+            ddc,
+            revision,
+            Some(dirty),
+            bounds,
+            verify_determinism,
+            true,
+        )
+    }
+
+    fn run_bounded(
+        &self,
+        graph: &BuildGraph,
+        specs: &BTreeMap<JobId, ArtifactSpec>,
+        store: &RevisionStore,
+        ddc: &mut DerivedDataCache,
+        revision: BuildRevision,
+        dirty: Option<&DirtySet>,
+        bounds: ExecutionBounds,
+        verify_determinism: bool,
+        reported: bool,
+    ) -> ReportedBuild {
+        let mut report = if reported {
+            ReportBuilder::enabled(revision, bounds)
+        } else {
+            ReportBuilder::disabled()
+        };
+        let result = self.execute_engine(
+            graph,
+            specs,
+            store,
+            ddc,
+            revision,
+            BuildObservationOptions {
+                max_concurrency: bounds.max_parallelism,
+                resources: BuildResources::UNLIMITED,
+                verify_determinism,
+                dirty,
+                inputs: None,
+            },
+            bounds,
+            &mut Observation::new(None),
+            &mut report,
+        );
+        ReportedBuild {
+            result,
+            report: report.finish(),
+        }
     }
 
     fn execute_engine(
@@ -627,7 +783,9 @@ impl BuildExecutor {
         ddc: &mut DerivedDataCache,
         revision: BuildRevision,
         options: BuildObservationOptions<'_>,
+        bounds: ExecutionBounds,
         observation: &mut Observation<'_>,
+        report: &mut ReportBuilder,
     ) -> Result<BuildExecution, BuildExecutionError> {
         let BuildObservationOptions {
             max_concurrency,
@@ -636,6 +794,9 @@ impl BuildExecutor {
             dirty,
             inputs,
         } = options;
+        // Every bound must be positive. This is the first check in the engine,
+        // so a rejected bound cannot observe or mutate any store state.
+        let bounds = bounds.checked().map_err(BuildExecutionError::Resources)?;
         if max_concurrency == 0 {
             return Err(BuildExecutionError::Graph(BuildError::InvalidConcurrency));
         }
@@ -644,6 +805,9 @@ impl BuildExecutor {
         if let Some(dirty) = dirty {
             validate_dirty(&order, dirty)?;
         }
+        // Record the validated order before any dispatch, so jobs that never
+        // run stay distinguishable from jobs that are not in the graph.
+        report.graph(&order);
         observation.graph_ready(&order, specs);
         observation.phase(NodePhase::Publication);
         // Freeze the optimistic baseline before executing processors, never
@@ -757,6 +921,7 @@ impl BuildExecutor {
         let mut cache_hits = BTreeSet::new();
 
         let mut completed = BTreeSet::new();
+        let wave_limit = bounds.wave_limit(max_concurrency);
         while completed.len() < order.len() {
             let mut available = budget;
             let wave: Vec<_> = ready
@@ -769,7 +934,7 @@ impl BuildExecutor {
                         .resources()
                         .reserve(&mut available)
                 })
-                .take(max_concurrency)
+                .take(wave_limit)
                 .collect();
             if wave.is_empty() {
                 // `execution_order` has already validated the graph; this is
@@ -781,6 +946,21 @@ impl BuildExecutor {
                         .filter(|id| !completed.contains(id))
                         .collect(),
                 }));
+            }
+            // Temporary files are the one budget that can be enforced before a
+            // single worker starts: every in-flight job stages exactly one CAS
+            // write, and the two-run determinism gate keeps a second stage open
+            // per job until both streams are compared. Rejecting here means no
+            // processor, cache, or CAS state can change.
+            let temp_files = bounds.temp_files_for(wave.len(), verify_determinism);
+            if temp_files > bounds.max_temp_files {
+                return Err(BuildExecutionError::Resources(
+                    ResourceError::ExceedsTempFileBudget {
+                        jobs: wave.len(),
+                        temp_files,
+                        budget: bounds.max_temp_files,
+                    },
+                ));
             }
 
             let mut work = Vec::with_capacity(wave.len());
@@ -913,23 +1093,76 @@ impl BuildExecutor {
             // Canonicalize at the side-effect boundary, independently of the
             // collector's arrival/join order. No cache mutation or failure
             // selection may happen before this ordering step.
+            let ordered = wave_results::ordered(results);
+            // Payload bytes this wave held simultaneously. A failed job dropped
+            // its staged output before returning, so it contributes nothing.
+            let wave_resident_bytes: u64 = ordered
+                .iter()
+                .filter_map(|(_, (result, _))| match result {
+                    Ok(prepared) => Some(prepared.resident_bytes),
+                    Err(_) => None,
+                })
+                .fold(0u64, u64::saturating_add);
+            let wave_index = report.wave(&wave, wave_resident_bytes, temp_files);
+            // Residency is measured, not declared, so it is checked once the
+            // wave has finished and before any of its cache writes. A rejected
+            // build leaves CURRENT and the DDC untouched; only unreferenced CAS
+            // blobs remain.
+            if wave_resident_bytes > bounds.max_resident_bytes {
+                return Err(BuildExecutionError::Resources(
+                    ResourceError::ExceedsResidentBytes {
+                        resident_bytes: wave_resident_bytes,
+                        budget: bounds.max_resident_bytes,
+                    },
+                ));
+            }
             let mut primary_error = None;
-            for (id, (result, mut evidence)) in wave_results::ordered(results) {
+            for (id, (result, mut evidence)) in ordered {
                 observation.evidence(id, evidence.clone());
                 // After the first canonical failure, report remaining worker evidence
                 // without applying any more DDC side effects or dependency releases.
                 if primary_error.is_some() {
+                    let dependencies = graph
+                        .job(id)
+                        .map_or(&[][..], crate::job::BuildJob::dependencies);
                     match result {
-                        Ok(prepared) => observation.terminal(
-                            id,
-                            || NodeOutcome::Abandoned,
-                            Some(&prepared.descriptor),
-                        ),
-                        Err((error, _)) => observation.terminal(
-                            id,
-                            || NodeOutcome::Failed(NodeFailure::from_error(&error, evidence.phase)),
-                            None,
-                        ),
+                        Ok(prepared) => {
+                            observation.terminal(
+                                id,
+                                || NodeOutcome::Abandoned,
+                                Some(&prepared.descriptor),
+                            );
+                            report.job(
+                                id,
+                                wave_index,
+                                dependencies,
+                                prepared.cache_hit,
+                                prepared.resident_bytes,
+                                prepared.descriptor.byte_len,
+                                JobOutcome::Abandoned,
+                            );
+                        }
+                        Err((error, _)) => {
+                            observation.terminal(
+                                id,
+                                || {
+                                    NodeOutcome::Failed(NodeFailure::from_error(
+                                        &error,
+                                        evidence.phase,
+                                    ))
+                                },
+                                None,
+                            );
+                            report.job(
+                                id,
+                                wave_index,
+                                dependencies,
+                                false,
+                                0,
+                                0,
+                                JobOutcome::Failed,
+                            );
+                        }
                     }
                     continue;
                 }
@@ -966,6 +1199,17 @@ impl BuildExecutor {
                             || NodeOutcome::Failed(NodeFailure::from_error(&error, evidence.phase)),
                             None,
                         );
+                        report.job(
+                            id,
+                            wave_index,
+                            graph
+                                .job(id)
+                                .map_or(&[][..], crate::job::BuildJob::dependencies),
+                            false,
+                            0,
+                            0,
+                            JobOutcome::Failed,
+                        );
                         primary_error = Some((error, evidence.phase));
                         continue;
                     }
@@ -993,6 +1237,17 @@ impl BuildExecutor {
                         || NodeOutcome::Failed(NodeFailure::from_error(&error, evidence.phase)),
                         Some(&prepared.descriptor),
                     );
+                    report.job(
+                        id,
+                        wave_index,
+                        graph
+                            .job(id)
+                            .map_or(&[][..], crate::job::BuildJob::dependencies),
+                        prepared.cache_hit,
+                        prepared.resident_bytes,
+                        prepared.descriptor.byte_len,
+                        JobOutcome::Failed,
+                    );
                     primary_error = Some((error, evidence.phase));
                     continue;
                 }
@@ -1000,6 +1255,17 @@ impl BuildExecutor {
                     cache_hits.insert(id);
                 }
                 observation.terminal(id, || NodeOutcome::Accepted, Some(&prepared.descriptor));
+                report.job(
+                    id,
+                    wave_index,
+                    graph
+                        .job(id)
+                        .map_or(&[][..], crate::job::BuildJob::dependencies),
+                    prepared.cache_hit,
+                    prepared.resident_bytes,
+                    prepared.descriptor.byte_len,
+                    JobOutcome::Accepted,
+                );
                 artifact_keys.insert(id, prepared.key);
                 descriptors.insert(id, prepared.descriptor);
                 completed.insert(id);
@@ -1088,6 +1354,7 @@ impl BuildExecutor {
                 CommitError::Publish(error) => BuildExecutionError::Publish(error),
                 CommitError::Rejected(error) => BuildExecutionError::Graph(error),
             })?;
+        report.published();
         Ok(BuildExecution {
             published,
             artifact_keys,
@@ -1214,6 +1481,9 @@ struct PreparedJob {
     descriptor: ArtifactDescriptor,
     cache_hit: bool,
     invalidate_cache: bool,
+    /// Output bytes this job held while its wave was in flight. A cache hit
+    /// reuses a descriptor and retains nothing, so it reports zero.
+    resident_bytes: u64,
 }
 
 fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) {
@@ -1314,6 +1584,7 @@ fn prepare_job(
                 descriptor,
                 cache_hit: true,
                 invalidate_cache: false,
+                resident_bytes: 0,
             });
         }
         evidence.cache = CacheDisposition::InvalidBlob;
@@ -1372,6 +1643,7 @@ fn prepare_job(
         descriptor,
         cache_hit: false,
         invalidate_cache,
+        resident_bytes: stored.byte_len,
     })
 }
 

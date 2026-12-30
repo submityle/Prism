@@ -149,8 +149,9 @@ pub use executor::{
     ArtifactSpec, BuildEvent, BuildEventKind, BuildExecution, BuildExecutionError, BuildExecutor,
     BuildObservationOptions, BuildObserver, BuildOutcome, BuildOutputMemoryStats, CacheBypass,
     CacheDisposition, CommitUncertainty, CommittedBuildInputs, DeterminismDifference,
-    DeterminismStatus, NodeEvidence, NodeFailure, NodeFailureKind, NodeOutcome, NodePhase,
-    NodeReport, ObservedBuild, ObserverError, ObserverFailure,
+    DeterminismStatus, ExecutionReport, JobOutcome, JobReport, NodeEvidence, NodeFailure,
+    NodeFailureKind, NodeOutcome, NodePhase, NodeReport, ObservedBuild, ObserverError,
+    ObserverFailure, ReportOutcome, ReportedBuild, WaveReport,
 };
 pub use graph::{BuildError, BuildGraph, BuildOutputs};
 pub use hash::{derive_artifact_key, ArtifactKeyInputs, HashError};
@@ -176,7 +177,7 @@ pub use release::{
     ReleaseSignatureError, ReleaseSigner, ReleaseTrustError, ReleaseTrustStore,
     ReleaseVerification, ReleaseVerifier, SignedReleaseDescriptor, TrustPolicy,
 };
-pub use resources::{BuildResources, ResourceError};
+pub use resources::{BuildResources, ExecutionBounds, ResourceError};
 pub use runtime_patch::{
     package_runtime_patch, package_runtime_patch_with_options, RuntimePatchError,
     RuntimePatchPackage, RuntimePatchRequest,

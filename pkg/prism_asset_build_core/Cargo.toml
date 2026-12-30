@@ -36,5 +36,9 @@ harness = false
 name = "incremental_rebuild_evidence"
 path = "text/integration/incremental_rebuild_evidence.rs"
 
+[[test]]
+name = "parallel_determinism_evidence"
+path = "text/integration/parallel_determinism_evidence.rs"
+
 [lints]
 workspace = true
