@@ -208,6 +208,27 @@ pub(crate) const MAX_GI_CELLS: usize = 65_536;
 pub(crate) const GI_MAX_RAYS_PER_CELL: u32 = 4;
 /// Cell index meaning "this pixel was not admitted to a GI cell".
 pub(crate) const GI_CELL_INVALID: u32 = u32::MAX;
+/// `vec4<f32>` words per cell record: position, normal, albedo.
+///
+/// Three 16-byte words keep every field naturally aligned inside the WGSL
+/// `array<vec4<f32>>` the cell pass writes, so a record can be read back as a
+/// plain byte slice without a packing round-trip. Ambient is deliberately not a
+/// fourth word: it is per-cell *lighting*, not a surface attribute, and the
+/// consumer fills it when it builds a [`LightingSurfaceInput`].
+pub(crate) const GI_CELL_RECORD_WORDS: usize = 3;
+/// Bytes of one cell record ([`GI_CELL_RECORD_WORDS`] `vec4<f32>`s).
+pub(crate) const GI_CELL_RECORD_BYTES: u64 = (GI_CELL_RECORD_WORDS * 16) as u64;
+/// Byte offset of the albedo word inside one cell record.
+pub(crate) const GI_CELL_ALBEDO_OFFSET: u64 = 32;
+/// Byte offset of the validity flag, the `w` lane of the position word.
+pub(crate) const GI_CELL_VALID_OFFSET: u64 = 12;
+/// X dimension of the cell-build workgroup.
+///
+/// One invocation owns one whole cell, so the extent of the dispatch is
+/// `cell_count` and not the target's texel count: a 1080p frame dispatches
+/// `ceil(14_400 / 64) = 225` workgroups, and the pass never visits a texel that
+/// is not a cell centre.
+pub(crate) const GI_CELL_WORKGROUP_X: u32 = 64;
 
 /// The screen-cell grid that maps a target pixel to a GI slot.
 ///
@@ -292,6 +313,124 @@ impl GiCellGrid {
             return GI_CELL_INVALID;
         }
         cell
+    }
+}
+
+/// Bytes one grid's cell-record buffer needs.
+pub(crate) fn gi_cell_bytes(grid: GiCellGrid) -> u64 {
+    u64::from(grid.cell_count) * GI_CELL_RECORD_BYTES
+}
+
+/// Decides from the published `params.gi` word whether cells are admitted.
+///
+/// This is the single admission read the publisher (`prepare`, which writes the
+/// word) and every dispatcher share, in the shape of [`light_cull_active`]:
+/// word `2` is `0` on every frame that keeps the untouched per-material GI
+/// mapping, and a frame with no admitted cell must not dispatch the build pass
+/// at all. A word that does not describe a complete grid — a cell count that is
+/// not `cells_x * cells_y`, an edge of zero, or more cells than
+/// [`MAX_GI_CELLS`] — is refused here rather than in the shader, so a
+/// half-published plan can never build a partial table.
+pub(crate) fn gi_cell_admission(words: [u32; 4]) -> Option<GiCellGrid> {
+    let [cells_x, cells_y, cell_count, cell_size] = words;
+    if cells_x == 0 || cells_y == 0 || cell_size == 0 || cell_count == 0 {
+        return None;
+    }
+    if u64::from(cells_x) * u64::from(cells_y) != u64::from(cell_count) {
+        return None;
+    }
+    if cell_count as usize > MAX_GI_CELLS {
+        return None;
+    }
+    Some(GiCellGrid {
+        cells_x,
+        cells_y,
+        cell_size,
+        cell_count,
+    })
+}
+
+/// The texel one cell samples: its centre, clamped into the target.
+///
+/// This is the CPU mirror of the shader's `gi_cell_center_pixel`, and the order
+/// matters: the centre is `cell_origin + cell_size / 2` and *then* clamped to
+/// `extent - 1`. A remainder column is narrower than `cell_size` (a 900px wide
+/// target at `cell_size = 8` has a 4px last column), so its mathematical centre
+/// addresses a texel that no pixel maps to; clamping keeps the sample inside the
+/// cell instead of reading whatever the next row starts with.
+pub(crate) fn gi_cell_center_texel(
+    cell: u32,
+    grid: GiCellGrid,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32)> {
+    if grid.cells_x == 0 || grid.cell_size == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let origin_x = (cell % grid.cells_x) * grid.cell_size;
+    let origin_y = (cell / grid.cells_x) * grid.cell_size;
+    let center_x = origin_x + grid.cell_size / 2;
+    let center_y = origin_y + grid.cell_size / 2;
+    Some((center_x.min(width - 1), center_y.min(height - 1)))
+}
+
+/// One cell's surface, as the build pass recorded it.
+///
+/// The fields are exactly the surface attributes a [`LightingSurfaceInput`]
+/// needs, so a consumer turns a sample into a shader-ready surface with
+/// [`Self::surface_input`] and supplies the incident ambient it computed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GiCellSample {
+    /// Cell index inside the grid the sample was built for.
+    pub cell: u32,
+    /// World-space position of the sampled texel.
+    pub position: [f32; 3],
+    /// World-space normal of the sampled texel, as the GBuffer stored it.
+    pub normal: [f32; 3],
+    /// Scene-linear diffuse reflectance (the sRGB GBuffer plane, decoded).
+    pub albedo: [f32; 3],
+    /// Whether the cell's centre texel carried a surface. A background cell is
+    /// recorded rather than skipped, so the caller can tell "no surface here"
+    /// from "this cell was never built".
+    pub valid: bool,
+}
+
+impl GiCellSample {
+    /// Parses one record, or `None` when `record` is shorter than a record.
+    ///
+    /// The pass writes zeros into a background cell; only the position word's
+    /// `w` lane distinguishes it, which is why the flag is part of the record
+    /// instead of an inferred "position is zero" test (the world origin is a
+    /// perfectly valid surface position).
+    pub(crate) fn from_record(cell: u32, record: &[u8]) -> Option<Self> {
+        if record.len() < GI_CELL_RECORD_BYTES as usize {
+            return None;
+        }
+        let mut words = [0.0f32; GI_CELL_RECORD_WORDS * 4];
+        for (slot, bytes) in words.iter_mut().zip(record.chunks_exact(4)) {
+            *slot = f32::from_ne_bytes(bytes.try_into().ok()?);
+        }
+        Some(Self {
+            cell,
+            position: [words[0], words[1], words[2]],
+            normal: [words[4], words[5], words[6]],
+            albedo: [words[8], words[9], words[10]],
+            valid: words[3] > 0.5,
+        })
+    }
+
+    /// Builds the lighting surface this cell describes.
+    ///
+    /// `ambient` is the caller's incident diffuse irradiance; the cell record
+    /// carries only the surface, never light.
+    #[must_use]
+    pub fn surface_input(self, ambient: [f32; 3]) -> LightingSurfaceInput {
+        LightingSurfaceInput {
+            position: self.position,
+            normal: self.normal,
+            albedo: self.albedo,
+            ambient,
+        }
     }
 }
 
@@ -2410,6 +2549,104 @@ fn light_cull_shader_source() -> String {
         "{DIRECT_LIGHTING_COMMON_WGSL}\n{}\n{LIGHT_CULL_WGSL}",
         light_cull_common_wgsl()
     )
+}
+
+/// Builds one surface record per admitted GI screen cell.
+///
+/// The pass exists because the composite's GI lane is addressed per *material*
+/// and the next stage traces per *screen cell*: something has to turn the cell
+/// grid into `(position, normal, albedo)` samples before a tracer can shoot rays
+/// from them. It is a separate pipeline with its own group-0 layout rather than
+/// extra work inside the composite, for the same reason the light cull is: the
+/// composite's four-group layout and its pinned storage-buffer count stay
+/// exactly as they were, and a frame that admits no cell pays nothing at all.
+const GI_CELL_BUILD_WGSL: &str = r#"
+// `params` (group 0, binding 0) and `lights` (group 0, binding 1) come from
+// `DIRECT_LIGHTING_COMMON_WGSL`, so this pass reads the very `params.gi` word
+// the host publishes and the composite maps pixels with — there is no second
+// copy of the grid ABI that could drift. `lights` is bound only because the
+// shared block declares it; the pass never touches the tables.
+@group(0) @binding(2) var gbuffer_position_x: texture_2d<f32>;
+@group(0) @binding(3) var gbuffer_position_y: texture_2d<f32>;
+@group(0) @binding(4) var gbuffer_position_z: texture_2d<f32>;
+@group(0) @binding(5) var gbuffer_normal: texture_2d<f32>;
+@group(0) @binding(6) var gbuffer_albedo: texture_2d<f32>;
+@group(0) @binding(7) var gbuffer_surface_id: texture_2d<u32>;
+// Three `vec4<f32>` per cell (position + validity, normal, albedo), which is
+// `GI_CELL_RECORD_WORDS` words and `GI_CELL_RECORD_BYTES` bytes per cell.
+@group(0) @binding(8) var<storage, read_write> cell_records: array<vec4<f32>>;
+
+/// The texel a cell samples: its centre, clamped into the target.
+///
+/// Clamping is not defensive noise: the last column of a grid whose
+/// `cell_size` does not divide the width is narrower than a cell, so the
+/// mathematical centre addresses a texel outside the plane. Clamping keeps the
+/// sample inside its own cell, and the CPU mirror
+/// (`gi_cell_center_texel`) applies the identical rule.
+fn gi_cell_center_pixel(cell: u32, extent: vec2<u32>) -> vec2<u32> {
+    let cells_x = max(params.gi.x, 1u);
+    let cell_size = max(params.gi.w, 1u);
+    let origin = vec2<u32>((cell % cells_x) * cell_size, (cell / cells_x) * cell_size);
+    let center = origin + vec2<u32>(cell_size / 2u);
+    let last_texel = max(extent, vec2<u32>(1u)) - vec2<u32>(1u);
+    return min(center, last_texel);
+}
+
+fn gi_cell_store_background(base: u32) {
+    for (var word = 0u; word < 3u; word = word + 1u) {
+        cell_records[base + word] = vec4<f32>(0.0);
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let cell = invocation.x;
+    // One word decides admission: below the admitted cell count an invocation
+    // owns a record, and past it the thread is silent rather than clearing a
+    // slot the host sized for a different grid.
+    if (cell >= params.gi.z) {
+        return;
+    }
+    let base = cell * 3u;
+    let extent = vec2<u32>(textureDimensions(gbuffer_position_x));
+    let pixel = gi_cell_center_pixel(cell, extent);
+    let surface_id = textureLoad(gbuffer_surface_id, pixel, 0).x;
+    let normal_sample = textureLoad(gbuffer_normal, pixel, 0);
+    let position = vec3<f32>(
+        textureLoad(gbuffer_position_x, pixel, 0).x,
+        textureLoad(gbuffer_position_y, pixel, 0).x,
+        textureLoad(gbuffer_position_z, pixel, 0).x,
+    );
+    // The composite's own "this pixel has a surface" predicate: the normal
+    // plane's alpha is the coverage mask and `0xffffffff` is the cleared
+    // surface id. The composite additionally rejects an identity row that
+    // disagrees with `surface_id`; this pass does not bind the identity table,
+    // so it can only ever be more permissive than the composite and never claim
+    // a surface the composite would draw.
+    if (normal_sample.a <= 0.0 || surface_id == 0xffffffffu) {
+        gi_cell_store_background(base);
+        return;
+    }
+    if (!(finite(position.x) && finite(position.y) && finite(position.z))) {
+        gi_cell_store_background(base);
+        return;
+    }
+    // The albedo plane is `rgba8unorm-srgb`, so `textureLoad` already returns
+    // the scene-linear reflectance the composite samples. Doing the transfer
+    // function by hand here would decode it twice.
+    let albedo = textureLoad(gbuffer_albedo, pixel, 0);
+    cell_records[base] = vec4<f32>(position, 1.0);
+    cell_records[base + 1u] = vec4<f32>(normal_sample.xyz, 0.0);
+    cell_records[base + 2u] = vec4<f32>(albedo.xyz, 0.0);
+}
+"#;
+
+/// Assembles the complete cell-build module.
+///
+/// Same shape as [`light_cull_shader_source`]: the common lighting block owns
+/// `Params`, `LightTables` and `finite`, and only the cell pass is appended.
+fn gi_cell_shader_source() -> String {
+    format!("{DIRECT_LIGHTING_COMMON_WGSL}\n{GI_CELL_BUILD_WGSL}")
 }
 
 /// Builds the composite module, optionally enabling the AOV plane stack.
@@ -7588,6 +7825,15 @@ pub struct LightingGpuBundle {
     pub light_cull_pipeline: prism_render_driver::ComputePipelineId,
     /// Group-0 layout of [`Self::light_cull_pipeline`].
     pub light_cull_layout: BindGroupLayoutId,
+    /// GI screen-cell build pipeline, shared by every target of this bundle.
+    ///
+    /// Its group-0 layout is its own: `params` and the light tables (the shared
+    /// block declares them), the five GBuffer planes a cell samples, and the
+    /// cell-record buffer. Keeping it out of the composite's four-group layout
+    /// is what lets the pass exist without moving a single composite binding.
+    pub gi_cell_pipeline: prism_render_driver::ComputePipelineId,
+    /// Group-0 layout of [`Self::gi_cell_pipeline`].
+    pub gi_cell_layout: BindGroupLayoutId,
     /// Shared pipeline layout for both the builtin and linked registered
     /// composite variants. Keeping the layout in the replay bundle lets a
     /// registered response pipeline swap only its shader module and pipeline.
@@ -8197,7 +8443,40 @@ where
     reflection: crate::reflection::resources::ReflectionGpuState,
     /// Deferred reading of the cull pass's tile-fallback counter.
     light_cull_overflow: Mutex<LightCullOverflowState>,
+    /// Deferred reading of the GI cell-build pass's per-cell surface records.
+    gi_cell_readback: Mutex<GiCellReadbackState>,
     marker: core::marker::PhantomData<fn() -> I>,
+}
+
+/// The cell-record buffer of the frame being watched, read back one frame late.
+///
+/// The records are GPU-written, so nothing host-side may wait for them inside a
+/// frame: [`LightingGpuState::request_gi_cell_readback`] submits one copy and
+/// [`LightingGpuState::poll_gi_cells`] publishes whatever completed. `targets`
+/// collects every lit view's buffer with the grid it was sized for, because the
+/// bytes alone do not say how many cells there are — unlike the cull counter,
+/// which is a single word.
+#[derive(Default)]
+struct GiCellReadbackState {
+    /// Cell buffers the frame being watched dispatched, with their grids.
+    targets: alloc::vec::Vec<(prism_render_driver::BufferId, GiCellGrid)>,
+    /// The copy in flight, if any.
+    pending: Option<GiCellReadback>,
+    /// Device generation the pending copy belongs to.
+    generation: u64,
+    /// Newest completed reading; sticky until a newer one lands or the frame's
+    /// records stop being trustworthy.
+    latest: Option<alloc::vec::Vec<GiCellSample>>,
+}
+
+/// One in-flight copy of a frame's cell records, with the grids to parse them.
+///
+/// The grids travel with the copy rather than with the state: a later frame may
+/// plan a different grid, and a completion must be parsed with the grid whose
+/// bytes it actually holds.
+struct GiCellReadback {
+    readback: Box<dyn prism_render_driver::BufferReadback>,
+    grids: alloc::vec::Vec<GiCellGrid>,
 }
 
 /// The cull fallback counter, read back one frame late.
@@ -8252,6 +8531,32 @@ pub(crate) fn sum_light_cull_overflow(ranges: &[alloc::vec::Vec<u8>]) -> u32 {
         }
     }
     total
+}
+
+/// Parses a completed cell reading into samples, grids in request order.
+///
+/// The pass writes a fixed [`GI_CELL_RECORD_WORDS`]-word record per cell, so cell
+/// `n` starts at `n * GI_CELL_RECORD_BYTES`. A short buffer yields fewer samples
+/// rather than a panic: a backend that truncated the copy must not take the
+/// frame's reporting down with it, and the caller can compare `len()` against
+/// `grid.cell_count` to see the truncation.
+pub(crate) fn parse_gi_cell_records(
+    grids: &[GiCellGrid],
+    ranges: &[alloc::vec::Vec<u8>],
+) -> alloc::vec::Vec<GiCellSample> {
+    let mut samples = alloc::vec::Vec::new();
+    for (grid, bytes) in grids.iter().zip(ranges) {
+        for cell in 0..grid.cell_count {
+            let base = cell as usize * GI_CELL_RECORD_BYTES as usize;
+            let Some(record) = bytes.get(base..) else {
+                break;
+            };
+            if let Some(sample) = GiCellSample::from_record(cell, record) {
+                samples.push(sample);
+            }
+        }
+    }
+    samples
 }
 
 /// Directional lights in composite order, published once per frame.
@@ -8406,6 +8711,11 @@ struct CompositeTargetCache {
     /// response buffer: the list is written by a pass that never reads the AOV
     /// planes, and both variants read the same tiles during one composite.
     light_cull: BTreeMap<CompositeTargetKey, LightCullTarget>,
+    /// Per-target GI cell records, keyed by the target identity.
+    ///
+    /// Only populated on frames that admit cells, which is why the default path
+    /// allocates no record buffer at all.
+    gi_cells: BTreeMap<CompositeTargetKey, GiCellTarget>,
     material_buffers: Option<LightingCompositeMaterialBuffers>,
     material_resources: Option<LightingCompositeMaterialResourceIds>,
     material_group: Option<BindGroupId>,
@@ -8516,6 +8826,87 @@ fn create_light_cull_target<D: RenderDevice>(
     }
 }
 
+/// One target's GI cell records and the bind group that writes them.
+///
+/// Like [`LightCullTarget`] this is per target rather than per frame, because the
+/// records live in the target's own GBuffer planes and a second target would
+/// otherwise read the first target's surfaces. The buffer is allocated on first
+/// use, so a frame that admits no cell allocates nothing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GiCellTarget {
+    /// Cell-build pipeline, created once per lighting bundle.
+    pub(crate) pipeline: prism_render_driver::ComputePipelineId,
+    /// Group-0 bind group: params, light tables, six GBuffer planes, records.
+    pub(crate) bind_group: prism_render_driver::BindGroupId,
+    /// `GI_CELL_RECORD_WORDS` `vec4<f32>` per cell.
+    pub(crate) cells: prism_render_driver::BufferId,
+    /// The grid these records were sized for.
+    pub(crate) grid: GiCellGrid,
+    /// Bytes of [`Self::cells`].
+    pub(crate) bytes: u64,
+    /// Workgroup counts of the dispatch (`z` is always `1`).
+    pub(crate) dispatch: [u32; 3],
+}
+
+/// Builds the cell-record buffer and the build bind group for one target.
+///
+/// The buffer is `STORAGE | COPY_DST | COPY_SRC`: the pass writes it, a host may
+/// clear it before a dispatch (a refused grid must not replay last frame's
+/// records), and the readback copy needs it as a source.
+fn create_gi_cell_target<D: RenderDevice>(
+    device: &D,
+    bundle: &LightingGpuBundle,
+    key: CompositeTargetKey,
+    grid: GiCellGrid,
+) -> GiCellTarget {
+    let bytes = gi_cell_bytes(grid);
+    let cells = device.create_buffer(&BufferDescriptor::new(
+        bytes,
+        BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+    ));
+    let bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("lighting-gi-cell-build-bind-group".into()),
+        layout: Some(bundle.gi_cell_layout),
+        entries: vec![
+            buffer_binding(0, bundle.params, PARAM_BYTES),
+            buffer_binding(1, bundle.lights, LIGHT_TABLES_BYTES),
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(key.position_x_view),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::TextureView(key.position_y_view),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(key.position_z_view),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::TextureView(key.normal_view),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: BindingResource::TextureView(key.albedo_view),
+            },
+            BindGroupEntry {
+                binding: 7,
+                resource: BindingResource::TextureView(key.surface_id_view),
+            },
+            buffer_binding(8, cells, bytes),
+        ],
+    });
+    GiCellTarget {
+        pipeline: bundle.gi_cell_pipeline,
+        bind_group,
+        cells,
+        grid,
+        bytes,
+        dispatch: [grid.cell_count.div_ceil(GI_CELL_WORKGROUP_X), 1, 1],
+    }
+}
+
 struct RegisteredCompositePipeline {
     source: Arc<str>,
     shader: ShaderModuleId,
@@ -8575,6 +8966,10 @@ impl CompositeTargetCache {
             device.destroy_bind_group(cull.bind_group);
             device.destroy_texture(cull.tiles);
         }
+        if let Some(cells) = self.gi_cells.remove(&key.target_identity()) {
+            device.destroy_bind_group(cells.bind_group);
+            device.destroy_buffer(cells.cells);
+        }
         let camera_keys = self
             .camera_groups
             .keys()
@@ -8616,6 +9011,10 @@ impl CompositeTargetCache {
                 device.destroy_bind_group(cull.bind_group);
                 device.destroy_texture(cull.tiles);
             }
+            for cells in self.gi_cells.values().copied() {
+                device.destroy_bind_group(cells.bind_group);
+                device.destroy_buffer(cells.cells);
+            }
             if let Some(group) = self.material_group.take() {
                 device.destroy_bind_group(group);
             }
@@ -8636,6 +9035,7 @@ impl CompositeTargetCache {
         self.camera_groups.clear();
         self.identity_groups.clear();
         self.light_cull.clear();
+        self.gi_cells.clear();
         self.material_buffers = None;
         self.material_resources = None;
         self.material_owner = None;
@@ -9157,6 +9557,7 @@ where
             shadow_inputs: Mutex::new(ShadowPlannerInputs::default()),
             reflection: crate::reflection::resources::ReflectionGpuState::new(),
             light_cull_overflow: Mutex::new(LightCullOverflowState::default()),
+            gi_cell_readback: Mutex::new(GiCellReadbackState::default()),
             marker: core::marker::PhantomData,
         })
     }
@@ -9184,6 +9585,13 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .buffers
+            .clear();
+        // Same rule for the cell records: a frame that failed before submission
+        // must not leave its cell buffers queued for a later frame's reading.
+        self.gi_cell_readback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .targets
             .clear();
         if !inputs.stylized.is_valid() {
             return Err(LightingGpuPrepareError::InvalidStylizedParams);
@@ -9626,6 +10034,7 @@ where
                 cache.camera_groups.clear();
                 cache.identity_groups.clear();
                 cache.light_cull.clear();
+                cache.gi_cells.clear();
                 cache.material_group = None;
                 cache.material_buffers = None;
                 cache.material_resources = None;
@@ -10168,6 +10577,190 @@ where
             // A backend that cannot read back is not an error here: the frame is
             // already correct, it just cannot report its own degradation.
             Err(_) => {}
+        }
+    }
+
+    /// Builds, or reuses, the cell records for one target under `grid`.
+    ///
+    /// The caller gates this on [`gi_cell_admission`] over the very words it
+    /// published in `params.gi`: a frame that admits no cell never reaches this
+    /// method, and therefore allocates no buffer, dispatches no pass and queues
+    /// no readback. Reserving the target here is also what makes the readback
+    /// request cover exactly the views that built cells this frame.
+    pub(crate) fn gi_cell_build_target(
+        &self,
+        target: &RenderTarget,
+        runtime: &RenderRuntime<I>,
+        grid: GiCellGrid,
+    ) -> Option<GiCellTarget>
+    where
+        I::Device: Send + Sync + 'static,
+    {
+        if grid.cell_count == 0 || grid.cell_count as usize > MAX_GI_CELLS {
+            return None;
+        }
+        let key = CompositeTargetKey::from(target);
+        let bundle = self.bundle.current();
+        let device = runtime.device_handle();
+        let device_dyn: Arc<dyn RenderDevice + Send + Sync> = device.clone();
+        let generation = runtime.device_generation();
+        let created = {
+            let mut cache = self
+                .composite_targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bundle_changed = cache
+                .bundle
+                .as_ref()
+                .is_some_and(|cached| !Arc::ptr_eq(cached, &bundle));
+            let generation_changed = cache.device_generation != Some(generation)
+                || !cache
+                    .device
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, &device_dyn));
+            if bundle_changed || generation_changed {
+                if generation_changed {
+                    cache.groups.clear();
+                    cache.camera_groups.clear();
+                    cache.identity_groups.clear();
+                    cache.light_cull.clear();
+                    cache.gi_cells.clear();
+                    cache.material_group = None;
+                    cache.material_buffers = None;
+                    cache.material_resources = None;
+                    cache.registered_pipeline = None;
+                    cache.registered_pipeline_aov = None;
+                    cache.device = None;
+                } else {
+                    cache.clear();
+                }
+                cache.bundle = Some(Arc::clone(&bundle));
+                cache.device_generation = Some(generation);
+                cache.device = Some(device_dyn);
+            }
+            match cache.gi_cells.get(&key).copied() {
+                Some(existing) if existing.grid == grid => existing,
+                existing => {
+                    if let Some(stale) = existing {
+                        if let Some(owner) = &cache.device {
+                            owner.destroy_bind_group(stale.bind_group);
+                            owner.destroy_buffer(stale.cells);
+                        }
+                    }
+                    let created = create_gi_cell_target(&*device, &bundle, key, grid);
+                    cache.gi_cells.insert(key, created);
+                    created
+                }
+            }
+        };
+        // Remember the buffer for this frame's readback request. A view that
+        // reuses its target across frames still has to be listed once per frame,
+        // because the request is what captures *this* frame's bytes.
+        let mut state = self
+            .gi_cell_readback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state
+            .targets
+            .iter()
+            .any(|(buffer, _)| *buffer == created.cells)
+        {
+            state.targets.push((created.cells, created.grid));
+        }
+        Some(created)
+    }
+
+    /// Asks the backend to copy this frame's cell records out.
+    ///
+    /// Call this after the frame is submitted: the records are GPU-written by the
+    /// cell dispatch, so a request before it would capture whatever the buffer
+    /// held (zeros on a fresh allocation). At most one copy is in flight, and a
+    /// frame that runs faster than the readback gets no new reading instead of
+    /// queuing copies. Backends without asynchronous readback leave the samples
+    /// unknown, which is why [`Self::poll_gi_cells`] publishes `Option` rather
+    /// than a fabricated table.
+    pub(crate) fn request_gi_cell_readback(&self, runtime: &RenderRuntime<I>) {
+        let mut state = self
+            .gi_cell_readback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.pending.is_some() {
+            return;
+        }
+        let targets = core::mem::take(&mut state.targets);
+        if targets.is_empty() {
+            return;
+        }
+        let mut budget = 0u64;
+        let mut grids = alloc::vec::Vec::with_capacity(targets.len());
+        let ranges = targets
+            .into_iter()
+            .map(|(buffer, grid)| {
+                budget = budget.saturating_add(gi_cell_bytes(grid));
+                grids.push(grid);
+                BufferReadbackRange {
+                    buffer,
+                    offset: 0,
+                    size: gi_cell_bytes(grid),
+                }
+            })
+            .collect::<alloc::vec::Vec<_>>();
+        match runtime.queue().request_buffer_readback(&ranges, budget) {
+            Ok(readback) => {
+                state.pending = Some(GiCellReadback { readback, grids });
+                state.generation = runtime.device_generation();
+            }
+            // A backend that cannot read back is not an error here: the frame is
+            // already correct, it just cannot report its own cells.
+            Err(_) => {}
+        }
+    }
+
+    /// Publishes the newest completed cell reading.
+    ///
+    /// The reading is sticky while it stays valid, so a caller that polls once
+    /// per frame keeps seeing the last built table instead of `None` on frames
+    /// where no copy landed. It is *not* sticky across a device generation or a
+    /// failed copy: those bytes belong to a device or a buffer that no longer
+    /// describes this frame, so the reading is dropped and the caller sees
+    /// `None` until a newer copy completes.
+    pub(crate) fn poll_gi_cells(
+        &self,
+        device_generation: u64,
+    ) -> Option<alloc::vec::Vec<GiCellSample>> {
+        let mut state = self
+            .gi_cell_readback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A reading belongs to the device that produced it. Comparing the
+        // generation before looking at the copy is what makes a recovered device
+        // stop serving the old one's bytes: a published table would otherwise
+        // outlive the buffer it was parsed from.
+        if state.generation != device_generation {
+            state.pending = None;
+            state.latest = None;
+            return None;
+        }
+        let Some(pending) = state.pending.take() else {
+            return state.latest.clone();
+        };
+        let GiCellReadback {
+            mut readback,
+            grids,
+        } = pending;
+        match readback.try_complete() {
+            Ok(None) => {
+                state.pending = Some(GiCellReadback { readback, grids });
+                state.latest.clone()
+            }
+            Ok(Some(ranges)) => {
+                state.latest = Some(parse_gi_cell_records(&grids, &ranges));
+                state.latest.clone()
+            }
+            Err(_) => {
+                state.latest = None;
+                None
+            }
         }
     }
 
@@ -12490,6 +13083,42 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         module: light_cull_shader,
         entry_point: "main".into(),
     });
+    // GI screen-cell build. Same separation argument as the cull above: the
+    // pass samples five GBuffer planes and writes one record buffer, so it gets
+    // its own group-0 layout and leaves the composite's four-group pipeline
+    // layout, its pinned storage-buffer count and its eight bindings untouched.
+    let gi_cell_shader = device.create_shader_module(&ShaderModuleDescriptor {
+        label: Some("lighting-gi-cell-build-shader".into()),
+        source: ShaderSource::Wgsl(Cow::Owned(gi_cell_shader_source())),
+    });
+    let gi_cell_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("lighting-gi-cell-build-layout".into()),
+        entries: vec![
+            uniform_layout(0),
+            storage_layout(1, LIGHT_TABLES_BYTES, true),
+            texture_layout(2, COMPOSITE_POSITION_X_FORMAT.sample_type()),
+            texture_layout(3, COMPOSITE_POSITION_Y_FORMAT.sample_type()),
+            texture_layout(4, COMPOSITE_POSITION_Z_FORMAT.sample_type()),
+            texture_layout(5, COMPOSITE_NORMAL_FORMAT.sample_type()),
+            texture_layout(6, COMPOSITE_ALBEDO_FORMAT.sample_type()),
+            texture_layout(7, COMPOSITE_SURFACE_ID_FORMAT.sample_type()),
+            // `read_write`, not `read`: the same pipeline writes a cell's three
+            // words and a background cell's zeros, and one entry has to cover
+            // both.
+            storage_layout(8, GI_CELL_RECORD_BYTES, false),
+        ],
+    });
+    let gi_cell_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("lighting-gi-cell-build-pipeline-layout".into()),
+        bind_group_layouts: vec![gi_cell_layout],
+        push_constant_ranges: Vec::new(),
+    });
+    let gi_cell_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some("lighting-gi-cell-build-compute".into()),
+        layout: Some(gi_cell_pipeline_layout),
+        module: gi_cell_shader,
+        entry_point: "main".into(),
+    });
     // Group 1 binding 13 must be bound on every frame, culling or not, because
     // a bind group has to satisfy every entry of its layout. Frames at or below
     // the cap bind this 1x1 placeholder and never read it.
@@ -12560,6 +13189,8 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         light_cull_placeholder_view,
         light_cull_pipeline,
         light_cull_layout,
+        gi_cell_pipeline,
+        gi_cell_layout,
         composite_pipeline_layout,
         surface_identity_pipeline,
         composite_static_layout,
@@ -12687,4 +13318,9 @@ mod gi_temporal_lane_tests {
 #[cfg(test)]
 mod gi_cell_tests {
     include!("../text/unit/lighting_gpu_gi_cells.rs");
+}
+
+#[cfg(test)]
+mod gi_cell_build_tests {
+    include!("../text/unit/gi_cell_build.rs");
 }
