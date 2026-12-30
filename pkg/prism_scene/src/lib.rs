@@ -106,8 +106,9 @@ pub use identity_migration::{
 };
 pub use instance::SceneInstance;
 pub use instantiate::{
-    despawn_instance, spawn_from_view, spawn_plan, spawn_typed_plan, InstantiateError,
-    SceneAttachError, SceneSpawn, SpawnContext, SpawnContextError, TypedSpawnError, TypedSpawnPlan,
+    despawn_instance, spawn_from_view, spawn_plan, spawn_typed_from_view, spawn_typed_plan,
+    spawn_typed_plan_view, InstantiateError, SceneAttachError, SceneSpawn, SpawnContext,
+    SpawnContextError, TypedSpawnError, TypedSpawnPlan,
 };
 pub use layers::{compose_layers, OrphanKey, OverrideComposition, OverrideCompositionError};
 pub use manifest::{
@@ -176,8 +177,9 @@ pub mod prelude {
     pub use crate::identity::{LocalEntityId, NameTable, PersistentId, PersistentIdBuilder};
     pub use crate::instance::SceneInstance;
     pub use crate::instantiate::{
-        despawn_instance, spawn_plan, spawn_typed_plan, InstantiateError, SceneAttachError,
-        SceneSpawn, SpawnContext, SpawnContextError, TypedSpawnError, TypedSpawnPlan,
+        despawn_instance, spawn_from_view, spawn_plan, spawn_typed_from_view, spawn_typed_plan,
+        spawn_typed_plan_view, InstantiateError, SceneAttachError, SceneSpawn, SpawnContext,
+        SpawnContextError, TypedSpawnError, TypedSpawnPlan,
     };
     pub use crate::layers::{
         compose_layers, OrphanKey, OverrideComposition, OverrideCompositionError,
@@ -238,3 +240,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../text/unit/template_view.rs"]
 mod template_view_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/typed_view_spawn.rs"]
+mod typed_view_spawn_tests;

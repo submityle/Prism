@@ -8,6 +8,7 @@ use crate::audio::AudioSourceNode;
 use crate::identity::LocalEntityId;
 use crate::instance::SceneInstance;
 use crate::plan::{InstantiationPlan, PlanError};
+use crate::plan_codec::PlanView;
 use crate::remap::RemapTable;
 use crate::residency::ResidencyTier;
 use crate::template::TemplateError;
@@ -458,6 +459,83 @@ pub fn spawn_typed_plan(
     reject_opaque_plan(plan)?;
     let locals = plan_locals(plan);
     spawn_locals_core(world, plan.entity_count, &locals, &plan.hierarchy, typed)
+}
+
+/// Spawns a borrowed plan view with caller-supplied typed constructors.
+///
+/// This is the mmap-friendly counterpart of [`spawn_typed_plan`]: the
+/// structural tables are borrowed from the wire buffer, no owned
+/// [`InstantiationPlan`] is materialized, and no column payload is copied.
+/// Transactional semantics are identical — the whole instance range is reserved
+/// first and any constructor failure rolls every reserved entity back.
+///
+/// # Errors
+///
+/// Returns [`InstantiateError::InvalidPlan`] when the view fails structural
+/// validation, and the same guard errors [`spawn_typed_plan`] reports for opaque
+/// payloads or entity-valued byte slots.
+pub fn spawn_typed_plan_view(
+    world: &mut World,
+    plan: &PlanView<'_>,
+    typed: TypedSpawnPlan,
+) -> Result<SceneSpawn, InstantiateError> {
+    plan.validate().map_err(InstantiateError::InvalidPlan)?;
+    spawn_typed_view_core(world, plan, typed)
+}
+
+/// Spawns a validated template view with caller-supplied typed constructors.
+///
+/// Equivalent to [`spawn_from_view`] except that the caller provides the
+/// per-local component constructors, so templates whose payloads need a typed
+/// materializer are accepted as long as the constructors cover them.
+///
+/// # Errors
+///
+/// Returns [`InstantiateError::InvalidTemplate`] when the view fails semantic
+/// validation, plus the structural errors of [`spawn_typed_plan`].
+pub fn spawn_typed_from_view(
+    world: &mut World,
+    view: &TemplateView<'_>,
+    typed: TypedSpawnPlan,
+) -> Result<SceneSpawn, InstantiateError> {
+    view.validate().map_err(InstantiateError::InvalidTemplate)?;
+    spawn_typed_view_core(world, &view.plan, typed)
+}
+
+/// Shared core for the borrowed typed entry points.
+///
+/// The caller has already validated the view, so only the guards that depend on
+/// the typed materializer's coverage remain.
+fn spawn_typed_view_core(
+    world: &mut World,
+    plan: &PlanView<'_>,
+    typed: TypedSpawnPlan,
+) -> Result<SceneSpawn, InstantiateError> {
+    reject_opaque_view(plan)?;
+    let locals: Vec<LocalEntityId> = plan
+        .groups
+        .iter()
+        .flat_map(|group| group.locals.iter().copied())
+        .collect();
+    spawn_locals_core(world, plan.entity_count, &locals, &plan.hierarchy, typed)
+}
+
+/// Rejects borrowed views whose payload this spawner cannot materialize.
+fn reject_opaque_view(plan: &PlanView<'_>) -> Result<(), InstantiateError> {
+    if let Some(column) = plan
+        .groups
+        .iter()
+        .flat_map(|group| group.columns.iter())
+        .next()
+    {
+        return Err(InstantiateError::TypedSpawnRequired {
+            component: column.component,
+        });
+    }
+    if !plan.entity_valued_fields.is_empty() {
+        return Err(InstantiateError::TypedFieldRemapRequired);
+    }
+    Ok(())
 }
 
 /// Reserves the whole instance range, then runs constructors and hierarchy.
