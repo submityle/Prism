@@ -9297,36 +9297,81 @@ struct ShadowPlannerInputs {
 
 /// Maps one composite area light into the shadow planner's view of it.
 ///
-/// Returns `None` for a capsule: a line emitter's shadow is not one
-/// orthographic slab, so a capsule keeps its scalar visibility and no shadow
-/// map rather than getting a map that would be wrong.
+/// All three outlines fit one bounding sphere, and one perspective slab is
+/// built around that sphere, so a capsule gets a real map instead of the scalar
+/// visibility it used to keep.
+///
+/// **The capsule's map is an approximation.** A tube emits over the full 360°
+/// around its axis, while one slab covers one 90° cone, so the constructor is
+/// handed the hemisphere the map should cover — down for the usual horizontal
+/// tube, sideways for a vertical one — and occlusion on the far side of the
+/// tube does not reach this map. The transmission diagnostic is unaffected: it
+/// counts samples that had no slot or fell outside the slab, not samples on the
+/// far hemisphere.
 fn shadow_area_light_from(
     light: &crate::lighting::LightingAreaInput,
 ) -> Option<crate::shadow::ShadowAreaLight> {
     let kind = light.shape_kind[0];
     let half_x = light.shape[0].max(0.0);
     let half_y = light.shape[1].max(0.0);
-    // Rectangles and discs are the two shapes an orthographic slab can hold.
-    let (emitter_radius, measure) = match kind {
-        0 => (half_x.hypot(half_y), 4.0 * half_x * half_y),
-        1 => (half_x, core::f32::consts::PI * half_x * half_x),
-        _ => return None,
-    };
     let radiance = prism_math::Vec3::new(light.radiance[0], light.radiance[1], light.radiance[2]);
-    Some(crate::shadow::ShadowAreaLight {
-        center: prism_math::Vec3::new(light.origin[0], light.origin[1], light.origin[2]),
-        emission_normal: prism_math::Vec3::new(
-            light.vector_a[0],
-            light.vector_a[1],
-            light.vector_a[2],
+    // `origin` is the centre for a rect/disc and endpoint A for a capsule;
+    // `vector_a` is the propagation direction for the first two and endpoint B
+    // for the capsule.
+    let center = prism_math::Vec3::new(light.origin[0], light.origin[1], light.origin[2]);
+    let direction =
+        prism_math::Vec3::new(light.vector_a[0], light.vector_a[1], light.vector_a[2]);
+    let cast_shadows = light.shape_kind[1] != 0
+        && (radiance.x > 0.0 || radiance.y > 0.0 || radiance.z > 0.0);
+    // Rank by emitted power, so a big bright window wins its layer over a
+    // small dim one when the atlas runs out. The measure is only a common
+    // factor of every candidate's importance (and of the reference
+    // quadrature's weights), so it never moves a visibility ratio.
+    let power = radiance.length();
+    match kind {
+        0 => crate::shadow::ShadowAreaLight::rect(
+            center,
+            direction,
+            [half_x, half_y],
+            power * (4.0 * half_x * half_y),
+            cast_shadows,
         ),
-        emitter_radius,
-        // Rank by emitted power, so a big bright window wins its layer over a
-        // small dim one when the atlas runs out.
-        importance: radiance.length() * measure,
-        cast_shadows: light.shape_kind[1] != 0
-            && (radiance.x > 0.0 || radiance.y > 0.0 || radiance.z > 0.0),
-    })
+        1 => crate::shadow::ShadowAreaLight::disk(
+            center,
+            direction,
+            // A disc carries one radius in `shape[0]`; the second semi-axis is
+            // the same value, and `shape[1]` is unused for it.
+            [half_x, half_x],
+            power * (core::f32::consts::PI * half_x * half_x),
+            cast_shadows,
+        ),
+        2 => {
+            let axis = direction - center;
+            let length = axis.length();
+            let downward = prism_math::Vec3::new(0.0, -1.0, 0.0);
+            // A tube with no direction of its own: aim the single map down, and
+            // sideways when the tube itself is vertical (a parallel normal is
+            // refused by the constructor).
+            let normal = if length > 0.0 && axis.dot(downward).abs() > 0.999 * length {
+                prism_math::Vec3::new(0.0, 0.0, -1.0)
+            } else {
+                downward
+            };
+            crate::shadow::ShadowAreaLight::capsule(
+                center,
+                direction,
+                half_x,
+                normal,
+                // The tube's surface area, the same expression
+                // `lighting_scene` uses for its power: `2πrL + 4πr²`.
+                power
+                    * (2.0 * core::f32::consts::PI * half_x * length
+                        + 4.0 * core::f32::consts::PI * half_x * half_x),
+                cast_shadows,
+            )
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
