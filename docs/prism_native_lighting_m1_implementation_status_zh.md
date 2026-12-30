@@ -866,3 +866,56 @@ P2/P3 让 GI 有了空间变化，但 cell 模式一直默认关着，理由只�
 理由：+6.0~6.5 ms 是结构性的（4 个 cell 中心的 4 次读 + 每像素 8 次切线探针，tap 循环里没有可省的重复 load），且这只是合成端；cell 路线还额外付出 57,600 条 trace + cell-build pass + 回读。6.5 ms 在 1080p 60 fps 的 16.7 ms 预算里占 39%，没有任何"分辨率 / rays_per_cell"条件能让它变成白送。
 
 要让 cell 模式默认开，正确的方向不是找条件，而是**降采样**：cell 数由 `MAX_HOST_TRACE_RAYS`（65,536）而不是像素数决定，所以把 cell 数减半（K=17 → 约 7,200 cell）同时把 upsample 的 tap 从 4 降到 2× 一维，可以把合成端增量压到 3 ms 量级——但那要先证明视觉上没有回退，属下一轮。
+
+## 28. 2026-12-30 检查点（十八）：三种区域光轮廓都进了阴影图
+
+§15 只把矩形接进 atlas，长半影也刚由 PCSS 追上。这一节把 disk 与 capsule 补齐，并把"拟合半径"和"核半径"拆成两个概念（提交 `414bf99926`、`2003d92537`、`a935b1cef3`、`3471564209`）。
+
+### 28.1 形状 ABI：`AreaLightShape` 新增 `tube_radius`
+
+| 字段 | rect | disk | capsule |
+| --- | --- | --- | --- |
+| `center` | 中心 | 中心 | 轴中点 |
+| `normal` | 面法线 | 面法线 | 单侧半球方向（正交化后 `right ⟂ normal`） |
+| `right` | 面内 x | 面内 x（长短轴） | **轴** |
+| `up` | 面内 y | 面内 y | 截面第二轴 |
+| `half_extent` | 半宽/半高 | 两半径 | 忽略 |
+| `length` | 忽略 | 忽略 | 沿轴的半长 |
+| `tube_radius` | 忽略 | 忽略 | 管半径（0 精确退化成线段） |
+
+`capsule` 的截面平面是 `up`×`normal`（`right` 已被轴占掉）。`area()` 用 `4·length·tube + π·tube²`，`tube == 0` 时取 `2·length`——这个在 0 处**刻意不连续**：长度与面积不是同类量，零测度会让 `solid_angle_pdf` 拒掉全部样本；度量只作为求积权重的公因子，任何 visibility 比值与它无关。`bounds()` 按 `|right|·length + tube` 三轴膨胀，`emitter_radius()` 取 `length + tube`（端盘边缘）。
+
+### 28.2 一张 slab 装三种轮廓，但只有一半的管面
+
+拟合只认 `emitter_radius`（rect `hypot(hx,hy)`、disk `max(rx,ry)`、capsule `|b−a|/2 + tube`），因此三种轮廓都落进同一张透视锥。**胶囊是近似**：管面 360° 发光，一张 slab 只覆盖一个半球（水平管取向下、竖直管取侧向），另一侧的遮蔽不参与这张图；`area_transmission_unshadowed` 只统计"无槽位 / 出 slab"的样本，不受该近似影响。轴 ∥ 法线、零长零管、负管、非有限端点各自有 D1 拒绝。
+
+一 emitter 一 layer 不变（layer 是单个 `view_proj`，拆象限需要第二张矩阵），`SHADOW_AREA_SLOTS = 8` 按 importance 排序，槽仍是 32 B、`SHADOW_UNIFORM_BYTES = 784`、`SHADOW_TOTAL_SLOTS = 24`，**WGSL 一行未改**。
+
+### 28.3 拟合半径 ≠ 核半径
+
+- 拟合半径 → `reach`（`8 × radius`）、`depth_span`、texel 密度、blocker 搜索半径。
+- 核半径 → PCSS 的 `penumbra_width`。
+
+两者对胶囊不同：`emitter_radius = 1.5`（要盖住端盘），但它的剪影横跨轴线只有 `2·tube = 1.0`。所以新增 `ShadowAreaLight::penumbra_radius`：rect/disk 等于拟合半径，capsule 取 `tube.max(MIN_AREA_EMITTER_RADIUS)`。这只走 Rust 侧，槽布局与 shader 不变。
+
+### 28.4 证据（真 Metal）
+
+| 形状 | 遮挡中心 | 无遮挡 | 5%–95% 带宽 | 50% 交点 | 几何轮廓 |
+| --- | --- | --- | --- | --- | --- |
+| rect 2×2 | 0.0 | 1.7431641 | 2.0 m | 2.4 m | 2.4 m |
+| disk r=√2 | 0.0 | 0.8754883 | 2.0 m | 2.3 m | 2.4 m |
+| capsule L=2, tube=0.5 | 0.0 | 0.16455078 | **0.60 m** | 2.4 m | 2.4 m |
+
+胶囊的 `0.60 m` 是"核按截面半径铺"的直接证据：把槽写入改回拟合半径（1.5 m 球）后实测带宽变成 **2.1 m**、且 `x=1.4` 就漏 0.0625，umbra 断言当场失败——这个反向数字写进了测试注释，没有留两套代码。断言区间 `0.5 < 带宽 < 1.6`。
+
+逐位 1.0 的三处证明：① 把遮挡体移出锥外的那一帧与无遮挡体帧四通道 `to_bits()` 全等（原来只比 3 通道，加严）；② 9 组 NaN/±∞/越界投影全部 `to_bits() == 1.0f32.to_bits()`；③ `emitter_radius = 0.0` 的退化 emitter 只会给 0.0 或 1.0，且两者都出现。
+
+### 28.5 顺手抓到的一个真 bug
+
+disk 的 `LightingAreaInput.shape` 只带一个半径（`shape = [radius, 0, 0, 0]`）。第一版直接把 `[half_x, half_y]` 喂给 `disk()` 构造器，而构造器要求两个半轴都 > 0 ⇒ **所有 disk 灯 `area_slots = 0`、完全无阴影**。现在映射传 `[half_x, half_x]` 并写注释。这类"手写字面量 vs 构造器"的差异只有构造器校验才抓得住。
+
+### 28.6 仍缺
+
+- **按形状铺 tap 布局**（rect 网格 / disk 盘 / capsule 轴×截面）：本轮只把半影**宽度**钉准，**各向异性**没做，所以胶囊的半影仍是圆盘核。
+- AOV 的逐灯阴影可见度通道（EXR 契约会变）。
+- 胶囊只有一张半球图，背面遮蔽仍是省略项。
