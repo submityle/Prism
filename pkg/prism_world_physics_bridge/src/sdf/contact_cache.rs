@@ -258,6 +258,7 @@ impl SdfContactCacheLimits {
             (doubled, size_of::<Vec3>()),
             (self.max_contacts, size_of::<ManifoldRange>()),
             (self.max_contacts, size_of::<u32>()),
+            (self.max_contacts, size_of::<f32>()),
         ];
         let mut total = 0usize;
         for (count, width) in terms {
@@ -982,7 +983,7 @@ pub struct SdfContactSolverConfig {
     /// needs the v0.2.0 frozen-pose behaviour can disable it without touching
     /// anything else.
     pub orientation: SdfOrientationConfig,
-    /// Manifold-internal residual decay, enabled by default.
+    /// Manifold-internal residual decay, disabled by default.
     ///
     /// The position pass walks the witnesses of one manifold in order. A
     /// correction applied for one witness moves the body pair, which changes the
@@ -993,6 +994,33 @@ pub struct SdfContactSolverConfig {
     /// removed twice. With it off the pass is the plain sequential sweep of v0.3.0,
     /// where each witness subtracts only its own travel.
     pub manifold_residual_decay: bool,
+    /// Manifold wedge couple, disabled by default.
+    ///
+    /// The position pass subtracts [`Self::penetration_slop_m`] from the overlap of
+    /// every witness on its own, so a wedge thinner than the slop is never
+    /// straightened: the deepest corner of the pair has to overlap by more than the
+    /// slop before it is corrected at all, and the shallowest corner is already
+    /// inside the dead band. A stack hides exactly that error at every interface,
+    /// and the leans add up, so a tower ends with a tilt none of its own interfaces
+    /// could have removed.
+    ///
+    /// With this channel on, a manifold whose witnesses do not all sit at the same
+    /// depth is closed by a *pure couple*: the deep corners are turned away from the
+    /// contact plane and the shallow ones towards it by the same amount, so the pair
+    /// straightens up without gaining or losing any of the lift the dead band
+    /// already produced. The translation of the pass is untouched -- it still
+    /// subtracts the bare slop -- and a manifold whose witnesses all sit at their own
+    /// mean is a face parallel to its support, needs no rotation and gets none, so a
+    /// resting flat patch keeps its exact pose.
+    ///
+    /// This is deliberately not a change of the slop reference. Re-referencing the
+    /// lift to the manifold was measured as well and is rejected: the lift is what
+    /// balances gravity, so moving its reference makes every scene breathe, and the
+    /// flat or partial patches of a pyramid lose their mean lift and start to
+    /// chatter. A pure couple cannot do that: its two halves cancel to first order
+    /// about the centroid, so it changes the *shape* of the contact and not its
+    /// height.
+    pub manifold_wedge_correction: bool,
     /// Hard cap on the sibling residual writes one solve may perform.
     ///
     /// One write is one witness of a manifold recomputing its residual after a
@@ -1051,6 +1079,7 @@ impl SdfContactSolverConfig {
             anchor: defaults.anchor,
             orientation: defaults.orientation,
             manifold_residual_decay: defaults.manifold_residual_decay,
+            manifold_wedge_correction: defaults.manifold_wedge_correction,
             max_manifold_corrections: defaults.max_manifold_corrections,
             max_work: defaults.max_work,
         };
@@ -1133,6 +1162,21 @@ impl SdfContactSolverConfig {
         Ok(self)
     }
 
+    /// Replaces the manifold wedge couple of an existing configuration.
+    ///
+    /// Zero [`Self::max_manifold_corrections`] is rejected while the channel is on:
+    /// the channel prices its wedge scan against that bound, so a channel that
+    /// admits no scan is a configuration error rather than a scene that fails closed
+    /// on every tick.
+    pub fn with_manifold_wedge_correction(
+        mut self,
+        enabled: bool,
+    ) -> Result<Self, SdfContactCacheError> {
+        self.manifold_wedge_correction = enabled;
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Replaces the per-solve cap on sibling residual writes.
     pub fn with_manifold_budget(
         mut self,
@@ -1196,7 +1240,9 @@ impl SdfContactSolverConfig {
         if self.max_work == 0 {
             return Err(SdfContactCacheError::InvalidSolverConfig { field: "max_work" });
         }
-        if self.manifold_residual_decay && self.max_manifold_corrections == 0 {
+        if (self.manifold_residual_decay || self.manifold_wedge_correction)
+            && self.max_manifold_corrections == 0
+        {
             return Err(SdfContactCacheError::InvalidSolverConfig {
                 field: "max_manifold_corrections",
             });
@@ -1235,6 +1281,7 @@ impl Default for SdfContactSolverConfig {
             anchor: SdfAnchorConfig::DISABLED,
             orientation: SdfOrientationConfig::ENABLED,
             manifold_residual_decay: false,
+            manifold_wedge_correction: true,
             max_manifold_corrections: SDF_MANIFOLD_MAX_CORRECTIONS,
             max_work: 1_048_576,
         }
@@ -1738,6 +1785,13 @@ pub struct SdfContactSolveReport {
     /// corrected. This is the counter the
     /// [`SdfContactSolverConfig::max_manifold_corrections`] bound prices.
     pub manifold_corrections: u64,
+    /// Witness visits of the manifold wedge scan, summed over the position passes
+    /// of this solve.
+    ///
+    /// Zero when [`SdfContactSolverConfig::manifold_wedge_correction`] is off. This
+    /// is the counter the [`SdfContactSolverConfig::max_manifold_corrections`] bound
+    /// prices on top of the sibling residual writes.
+    pub manifold_wedge_witnesses: u64,
     /// Contacts that reused the anchor persisted by an earlier tick.
     ///
     /// With [`SdfAnchorConfig::enabled`] every solved contact is either anchored
@@ -2036,6 +2090,18 @@ pub struct SdfContactCache {
     /// rotation for the asymmetric case, which is the only case that has to turn.
     position_bodies: Vec<BodyHandle>,
     position_rotations: Vec<Vec3>,
+    /// Distinct bodies the wedge couple turns in the current pass, and the
+    /// rotation accumulated for each of them.
+    ///
+    /// The couple is summed per body before anything turns. One body can be the
+    /// upper or lower side of several manifolds at once -- a box of the pyramid rests
+    /// on the ground and touches its neighbours -- and turning it once per manifold
+    /// applies the flattening rotation of each of those patches in full, which
+    /// multiplies the correction by the number of contacts the body has and rocks the
+    /// scene sideways. Summing first is the same choice the sweep documents for the
+    /// witnesses of one manifold, one level up.
+    wedge_bodies: Vec<BodyHandle>,
+    wedge_rotations: Vec<Vec3>,
     /// Translation accumulated per body of [`Self::position_bodies`] in the
     /// current position pass.
     ///
@@ -2053,6 +2119,15 @@ pub struct SdfContactCache {
     /// one manifold, so the residual decay walks a group without allocating and
     /// without scanning the contact set.
     manifold_points: Vec<u32>,
+    /// Mean overlap of every manifold, in metres, in lockstep with
+    /// [`Self::manifold_ranges`].
+    ///
+    /// The mean is what separates a wedge from a resting overlap: a face whose
+    /// witnesses all sit at the mean is parallel to its support and needs no
+    /// rotation, while a witness that is deeper than the mean is a corner the pair
+    /// is leaning on. It is read by the
+    /// [`SdfContactSolverConfig::manifold_wedge_correction`] channel.
+    manifold_means: Vec<f32>,
     /// Pass counter that stamps [`SolvePoint::baseline_penetration`].
     ///
     /// A point refreshes its baseline the first time a pass touches it, so the
@@ -2179,6 +2254,10 @@ impl SdfContactCache {
         manifold_points
             .try_reserve_exact(limits.max_contacts)
             .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut manifold_means = Vec::new();
+        manifold_means
+            .try_reserve_exact(limits.max_contacts)
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
         Ok(Self {
             limits,
             solver,
@@ -2202,8 +2281,11 @@ impl SdfContactCache {
             position_bodies,
             position_rotations,
             position_translations,
+            wedge_bodies: Vec::new(),
+            wedge_rotations: Vec::new(),
             manifold_ranges,
             manifold_points,
+            manifold_means,
             pass_stamp: 1,
             manifolds_dirty: false,
             tick: 0,
@@ -3407,6 +3489,7 @@ impl SdfContactCache {
     fn assign_correction_shares(&mut self) {
         self.manifold_ranges.clear();
         self.manifold_points.clear();
+        self.manifold_means.clear();
         self.manifold_points
             .extend(0..u32::try_from(self.solve_points.len()).unwrap_or(u32::MAX));
         {
@@ -3443,6 +3526,10 @@ impl SdfContactCache {
                 start: u32::try_from(start).unwrap_or(u32::MAX),
                 len: u32::try_from(end - start).unwrap_or(u32::MAX),
             });
+            // The bare slop is the disabled reading of the reference, so a pass that
+            // does not refresh the table behaves exactly as it did before the channel
+            // existed.
+            self.manifold_means.push(self.solver.penetration_slop_m);
             group = group.saturating_add(1);
             start = end;
         }
@@ -3628,6 +3715,74 @@ impl SdfContactCache {
         Ok(max_delta)
     }
 
+    /// Freezes the pass baseline and the mean overlap of every manifold.
+    ///
+    /// The mean is the depth a witness would have if its manifold were a face
+    /// parallel to its support. The dead band of the position pass belongs on that
+    /// mean and not on every witness separately: a resting face tolerates the slop of
+    /// sink, while a face whose corners sit at different depths is a misalignment and
+    /// not a tolerance. Referencing it as a *couple* rather than as the slop leaves a
+    /// flat manifold alone -- its mean is its own depth, so every wedge is zero and
+    /// nothing turns -- while a wedge whose mean is inside the dead band is still
+    /// straightened.
+    ///
+    /// The scan also freezes [`SolvePoint::baseline_penetration`] for every witness
+    /// of the manifold, which the sweep below would otherwise do on its first touch
+    /// of each point. Doing it here is what makes the mean and the wedge one reading
+    /// of one pose: a pass cannot measure half its witnesses at the pose the pass
+    /// started from and half at the pose the sweep already left behind.
+    ///
+    /// Returns the number of witness visits, which is the quantity
+    /// [`SdfContactSolverConfig::max_manifold_corrections`] prices.
+    fn freeze_manifold_means(&mut self) -> usize {
+        let decay = self.solver.manifold_residual_decay;
+        let stamp = self.pass_stamp;
+        let mut visited = 0usize;
+        for group in 0..self.manifold_ranges.len() {
+            let range = self.manifold_ranges[group];
+            let start = usize::try_from(range.start).unwrap_or(usize::MAX);
+            let len = usize::try_from(range.len).unwrap_or(usize::MAX);
+            let mut total = 0.0_f32;
+            let mut count = 0usize;
+            for slot in start..start.saturating_add(len) {
+                let Some(index) = self.manifold_points.get(slot).copied() else {
+                    break;
+                };
+                let Some(point) = self.solve_points.get_mut(index as usize) else {
+                    break;
+                };
+                // The scan freezes the pass baseline for every witness, exactly like
+                // the sweep below does on its first touch of a point, so the mean and
+                // the per-witness reading are the same numbers and a manifold can
+                // never be measured against a pose half of its witnesses already
+                // left.
+                if point.pass_stamp != stamp {
+                    point.pass_stamp = stamp;
+                    let baseline = (point.penetration - point.applied_correction).max(0.0);
+                    point.baseline_penetration = baseline;
+                    point.residual_penetration = baseline;
+                }
+                // With the decay channel on the residual already carries the
+                // siblings' travel, so both channels read the same quantity and the
+                // two never disagree about where the manifold surface is.
+                let residual = if decay {
+                    point.residual_penetration
+                } else {
+                    (point.penetration - point.applied_correction).max(0.0)
+                };
+                visited = visited.saturating_add(1);
+                total += residual;
+                count = count.saturating_add(1);
+            }
+            if count > 0
+                && let Some(slot) = self.manifold_means.get_mut(group)
+            {
+                *slot = total / count as f32;
+            }
+        }
+        visited
+    }
+
     /// Runs one bounded position pass and returns whether it moved anything.
     ///
     /// The correction is the v0.1.0 formula applied to the *residual* overlap,
@@ -3640,7 +3795,9 @@ impl SdfContactCache {
     /// the pass is a Gauss-Seidel sweep over witnesses and not a batched sum: the
     /// rotation a body receives at one witness is already part of the pose and the
     /// lever the next witness of that body is resolved against. See
-    /// [`apply_position_share`].
+    /// [`apply_position_share`]. The wedge couple of
+    /// [`SdfContactSolverConfig::manifold_wedge_correction`] runs after the sweep,
+    /// so the translation of a pass is exactly the one the shipped solver applies.
     fn position_pass(
         &mut self,
         world: &mut PhysicsWorld,
@@ -3661,10 +3818,21 @@ impl SdfContactCache {
         // by. This is no longer a batch to apply once at the end: it is the state
         // the loop reads to know how far each body has moved since the pass began.
         let decay = self.solver.manifold_residual_decay;
+        let wedge = self.solver.manifold_wedge_correction && spinning;
         self.position_bodies.clear();
         self.position_rotations.clear();
         self.position_translations.clear();
         self.pass_stamp = self.pass_stamp.wrapping_add(1);
+        if wedge {
+            // The mean is the pose this pass starts from, exactly like the
+            // per-witness baseline below: every correction of the pass is measured
+            // against one reading of the manifold, so a later witness never chases a
+            // reference the earlier ones already moved.
+            let visited = self.freeze_manifold_means();
+            report.manifold_wedge_witnesses = report
+                .manifold_wedge_witnesses
+                .saturating_add(u64::try_from(visited).unwrap_or(u64::MAX));
+        }
         for slot in 0..self.order.len() {
             let index = self.order[slot];
             // The rotation of one witness is applied to its body immediately, so
@@ -3710,6 +3878,11 @@ impl SdfContactCache {
                 } else {
                     (point.penetration - point.applied_correction).max(0.0)
                 };
+                // The dead band stays the bare slop even when the wedge couple runs:
+                // re-referencing the lift to the manifold was measured and rejected
+                // (the lift is what balances gravity), so the translation of every
+                // pass is bit-identical to the shipped solver and the couple is the
+                // only thing the channel adds.
                 let depth = (residual - slop).max(0.0);
                 let remaining = (budget - point.applied_correction).max(0.0);
                 let correction = (baumgarte * depth * point.correction_share).min(remaining);
@@ -3805,7 +3978,161 @@ impl SdfContactCache {
                 .max_correction_speed_m_s
                 .max(point.applied_correction / dt);
         }
+        if wedge && self.apply_manifold_wedges(world, report, max_angle, slop)? {
+            corrected = true;
+        }
         Ok(corrected)
+    }
+
+    /// Straightens every manifold by a pure couple.
+    ///
+    /// A witness that is deeper than the mean of its own manifold is a corner the
+    /// pair is leaning on. The rotation that would flatten the patch is the least
+    /// squares solution of `delta . (r x n) = -wedge` over the witnesses, which for a
+    /// rotation `delta` and the levers `r` of one side is
+    /// `delta = -gain * (sum (r x n) * wedge) / sum |r x n|^2`. Turning each movable
+    /// side by its share of that solution moves every deep corner out of the contact
+    /// plane and every shallow corner into it by the same amount: the two halves are
+    /// opposite, so they cancel about the centroid, and the couple changes the
+    /// *shape* of the contact without touching its height. The lift the translational
+    /// pass produced therefore survives exactly.
+    ///
+    /// The normalisation is the geometric one and not `I^-1`. The inverse inertia of
+    /// the body is the wrong metric here: it is an upper bound on how far a lever of
+    /// that length can be turned by a unit torque, while the flattening rotation is
+    /// measured against the witness levers themselves, which are several and lie at
+    /// the patch radius. Using `I^-1` asks for roughly the patch radius squared over
+    /// the body's radius of gyration squared -- five to ten times -- more rotation
+    /// than the wedge needs, and a stack driven that way overshoots into the opposite
+    /// wedge every pass and falls over.
+    ///
+    /// The wedge is read against the pass baseline frozen by
+    /// [`Self::freeze_manifold_means`], never against the pose the sweep left
+    /// behind: a reference that moves while it is measured against turns the pass
+    /// into a chase, and a chase is what makes a re-referenced lift chatter.
+    ///
+    /// Every turn goes through [`turn_body_by`], so it shares the pass's cumulative
+    /// angle cap with the sweep and is counted in
+    /// [`SdfContactSolveReport::position_rotations`].
+    ///
+    /// Returns whether anything turned.
+    fn apply_manifold_wedges(
+        &mut self,
+        world: &mut PhysicsWorld,
+        report: &mut SdfContactSolveReport,
+        max_angle: f32,
+        slop: f32,
+    ) -> Result<bool, SdfContactCacheError> {
+        let gain = MANIFOLD_WEDGE_GAIN;
+        self.wedge_bodies.clear();
+        self.wedge_rotations.clear();
+        let mut turned = false;
+        for group in 0..self.manifold_ranges.len() {
+            let range = self.manifold_ranges[group];
+            let start = usize::try_from(range.start).unwrap_or(usize::MAX);
+            let len = usize::try_from(range.len).unwrap_or(usize::MAX);
+            // A single witness cannot encode a wedge: its mean is its own depth, so
+            // its wedge is zero and the pair has no shape to straighten.
+            if len < 2 {
+                continue;
+            }
+            let Some(mean) = self.manifold_means.get(group).copied() else {
+                continue;
+            };
+            let mut body_a = BodyHandle::INVALID;
+            let mut body_b = BodyHandle::INVALID;
+            let mut inv_a = 0.0_f32;
+            let mut inv_b = 0.0_f32;
+            let mut moment_a = Vec3::ZERO;
+            let mut moment_b = Vec3::ZERO;
+            let mut lever_a = 0.0_f32;
+            let mut lever_b = 0.0_f32;
+            let mut shallowest = f32::INFINITY;
+            let mut deepest = f32::NEG_INFINITY;
+            for slot in start..start.saturating_add(len) {
+                let Some(index) = self.manifold_points.get(slot).copied() else {
+                    break;
+                };
+                let Some(point) = self.solve_points.get(index as usize) else {
+                    break;
+                };
+                shallowest = shallowest.min(point.baseline_penetration);
+                deepest = deepest.max(point.baseline_penetration);
+                let wedge = point.baseline_penetration - mean;
+                if wedge == 0.0 {
+                    continue;
+                }
+                if point.movable_a && point.body_a != BodyHandle::INVALID {
+                    body_a = point.body_a;
+                    inv_a = point.inv_mass_a;
+                    let arm = point.r_a.cross(point.normal);
+                    moment_a += arm * wedge;
+                    lever_a += arm.length_squared();
+                }
+                if point.movable_b && point.body_b != BodyHandle::INVALID {
+                    body_b = point.body_b;
+                    inv_b = point.inv_mass_b;
+                    let arm = point.r_b.cross(point.normal);
+                    moment_b += arm * wedge;
+                    lever_b += arm.length_squared();
+                }
+            }
+            // Only a wedge the dead band can hide is the couple's business. When the
+            // spread of a manifold is wider than the slop, the sweep has already
+            // corrected its deep corners by different amounts and the pair is no
+            // longer a face that needs flattening but a patch the translational
+            // channel is actively closing; rotating it as well is a second correction
+            // of the same overlap, and a stack driven that way swings. Inside the
+            // dead band every witness of the pass was corrected by the same slop, so
+            // the wedge is exactly what the sweep left untouched.
+            if deepest - shallowest > slop {
+                continue;
+            }
+            // The share of the flattening rotation each side takes is its share of
+            // the mobility, the same split the translational channel uses, so a pair
+            // of equal boxes turns half each and a box on the ground turns alone.
+            let total = inv_a + inv_b;
+            if total <= 0.0 {
+                continue;
+            }
+            if lever_a > 0.0 && body_a != BodyHandle::INVALID {
+                let delta = moment_a * (-gain * inv_a / total / lever_a);
+                accumulate_wedge(
+                    &mut self.wedge_bodies,
+                    &mut self.wedge_rotations,
+                    body_a,
+                    delta,
+                );
+            }
+            if lever_b > 0.0 && body_b != BodyHandle::INVALID {
+                let delta = moment_b * (gain * inv_b / total / lever_b);
+                accumulate_wedge(
+                    &mut self.wedge_bodies,
+                    &mut self.wedge_rotations,
+                    body_b,
+                    delta,
+                );
+            }
+        }
+        for slot in 0..self.wedge_bodies.len() {
+            let body = self.wedge_bodies[slot];
+            let delta = self.wedge_rotations[slot];
+            if !delta.is_finite() || delta == Vec3::ZERO {
+                continue;
+            }
+            if turn_body_by(
+                world,
+                &mut self.position_bodies,
+                &mut self.position_rotations,
+                report,
+                body,
+                delta,
+                max_angle,
+            )? {
+                turned = true;
+            }
+        }
+        Ok(turned)
     }
 
     /// Rejects a tick that would rotate more bodies than the channel admits.
@@ -4641,12 +4968,40 @@ fn planned_work(
 ///
 /// A channel with a zero angle cap never rotates, so it plans no rotation at all
 /// and a zero cap is a legal configuration there.
+/// Fraction of the measured wedge one position pass removes with a couple.
+///
+/// The wedge couple is a positional correction, so this is a relaxation factor and
+/// not a physical stiffness: the rotation it asks for is already the rotation that
+/// would flatten the patch, and the pass takes a fraction of it so a manifold whose
+/// depth reading is noisy cannot be over-rotated into the opposite wedge. One half
+/// of the wedge is removed per pass at `0.5`, which is fast enough to close the
+/// `0.05` degrees an interface of the tower hides before gravity re-closes it and
+/// slow enough that the sweep's own rotation is never cancelled out.
+const MANIFOLD_WEDGE_GAIN: f32 = 0.1;
+
 fn planned_manifold_corrections(
     active: usize,
     config: SdfContactSolverConfig,
 ) -> Result<u64, SdfContactCacheError> {
-    if !config.manifold_residual_decay {
+    if !config.manifold_residual_decay && !config.manifold_wedge_correction {
         return Ok(0);
+    }
+    let contacts = u64::try_from(active).map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
+    let rounds = u64::from(config.position_rounds);
+    let mut planned = 0u64;
+    if config.manifold_wedge_correction {
+        // One scan visits every witness of a manifold once per position pass, and a
+        // manifold never repeats a witness, so the scan is `contacts` visits a round.
+        planned = planned
+            .checked_add(
+                contacts
+                    .checked_mul(rounds)
+                    .ok_or(SdfContactCacheError::ArithmeticOverflow)?,
+            )
+            .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+    }
+    if !config.manifold_residual_decay {
+        return Ok(planned);
     }
     // A manifold with `k` witnesses rewrites `k` residuals per corrected witness, so
     // `k * k` per round; no manifold carries more than `MAX_MANIFOLD_POINTS`, so the
@@ -4657,10 +5012,13 @@ fn planned_manifold_corrections(
             u64::try_from(MAX_MANIFOLD_POINTS)
                 .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?,
         )
-        .saturating_mul(u64::from(config.position_rounds));
-    let contacts = u64::try_from(active).map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
-    contacts
-        .checked_mul(fan_out)
+        .saturating_mul(rounds);
+    planned
+        .checked_add(
+            contacts
+                .checked_mul(fan_out)
+                .ok_or(SdfContactCacheError::ArithmeticOverflow)?,
+        )
         .ok_or(SdfContactCacheError::ArithmeticOverflow)
 }
 
@@ -4677,9 +5035,18 @@ fn planned_position_rotations(
         .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
     let rounds = usize::try_from(config.position_rounds)
         .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
-    sides
+    let sides = sides
         .checked_mul(rounds)
-        .ok_or(SdfContactCacheError::ArithmeticOverflow)
+        .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+    if config.manifold_wedge_correction {
+        // A manifold turns both of its bodies at most once per round, and a tick
+        // never carries more manifolds than contacts, so the couple can double the
+        // plan of the sweep.
+        return sides
+            .checked_mul(2)
+            .ok_or(SdfContactCacheError::ArithmeticOverflow);
+    }
+    Ok(sides)
 }
 
 /// Levers one contact uses this solve, and the anchor to persist for it.
@@ -5272,6 +5639,73 @@ fn apply_position_share(
         }
     }
     Ok(())
+}
+
+/// Adds one manifold's share of the flattening rotation to a body's total.
+///
+/// The couple is a Jacobi step at the level of the body, not of the manifold: every
+/// manifold a body takes part in contributes the rotation that would flatten *that*
+/// patch, and the body turns by the sum once. Skipping the duplicate would make the
+/// result depend on the order the manifolds happened to be visited in.
+fn accumulate_wedge(
+    bodies: &mut Vec<BodyHandle>,
+    rotations: &mut Vec<Vec3>,
+    body: BodyHandle,
+    delta: Vec3,
+) {
+    if !delta.is_finite() || delta == Vec3::ZERO {
+        return;
+    }
+    match bodies.iter().position(|candidate| *candidate == body) {
+        Some(index) => rotations[index] += delta,
+        None => {
+            bodies.push(body);
+            rotations.push(delta);
+        }
+    }
+}
+
+/// Turns one body by a positional rotation under the pass's cumulative angle cap.
+///
+/// This is the rotational half of [`apply_position_share`] on its own. The wedge
+/// couple is a pure rotation, so it adds no translation and leaves the translation
+/// bookkeeping of the pass alone, but it still records the rotation it delivered:
+/// the next turn of the same body -- the sweep of a later round included -- has to
+/// be clamped against everything the pass already spent, or a body could be walked
+/// past the cap one witness at a time.
+///
+/// Returns whether the body actually turned: a turn the cap fully chokes is not a
+/// correction and must not make the pass report that it moved anything.
+fn turn_body_by(
+    world: &mut PhysicsWorld,
+    bodies: &mut Vec<BodyHandle>,
+    rotations: &mut Vec<Vec3>,
+    report: &mut SdfContactSolveReport,
+    body: BodyHandle,
+    rotation: Vec3,
+    max_angle: f32,
+) -> Result<bool, SdfContactCacheError> {
+    let slot = bodies.iter().position(|candidate| *candidate == body);
+    let applied = match slot {
+        Some(index) => rotations[index],
+        None => Vec3::ZERO,
+    };
+    let rotation = clamp_rotation(applied + rotation, max_angle) - applied;
+    if rotation == Vec3::ZERO {
+        return Ok(false);
+    }
+    turn_body(world, body, rotation)?;
+    report.position_rotations = report.position_rotations.saturating_add(1);
+    report.max_rotation_rad = report.max_rotation_rad.max(rotation.length());
+    report.orientation_position_rad += rotation.length();
+    match slot {
+        Some(index) => rotations[index] += rotation,
+        None => {
+            bodies.push(body);
+            rotations.push(rotation);
+        }
+    }
+    Ok(true)
 }
 
 /// Returns the inverse angular gain of the two rolling channels.

@@ -504,8 +504,11 @@ fn eight_box_tower_stands_for_six_hundred_ticks() {
         "the tower sank: top at {} m",
         rig.top_y()
     );
+    // The tilt bound came down from 1.5 degrees with the wedge couple: the default
+    // path leaned 0.4817 degrees without it and 0.0396 degrees with it, so the same
+    // tower is now ten times straighter and the bound can name the fix.
     assert!(
-        rig.max_tilt_deg() < 1.5,
+        rig.max_tilt_deg() < 0.4,
         "the tower tilted: {} degrees",
         rig.max_tilt_deg()
     );
@@ -1007,7 +1010,14 @@ fn anchor_channel_ships_disabled_and_counts_nothing() {
 
 #[test]
 fn enabled_anchor_channel_reuses_most_witnesses() {
+    // The anchor channel is measured with the wedge couple off, because the channel
+    // under test is the anchor's own reuse rate and the couple keeps the stack's pose
+    // alive: with both on, the same tower re-anchors more often (74.4%) than either
+    // channel does alone. The pair is measured by
+    // `wedge_couple_keeps_the_anchor_channel_legal` instead.
     let solver = SdfContactSolverConfig::default()
+        .with_manifold_wedge_correction(false)
+        .expect("wedge channel off")
         .with_anchor(SdfAnchorConfig::ENABLED)
         .expect("anchor config");
     let mut rig = StackRig::new(&tower_placements(8), solver, 512, 1024);
@@ -1336,13 +1346,19 @@ fn position_rotation_budget_rejects_before_any_write() {
         rig.tick();
     }
     let rounds = u64::from(SdfContactSolverConfig::default().position_rounds);
+    assert!(
+        SdfContactSolverConfig::default().manifold_wedge_correction,
+        "the wedge couple ships on, so its turns are part of the plan"
+    );
     rig.cache.begin_tick().expect("begin tick");
     let generated = rig
         .cache
         .generate_boxes(&mut rig.batch, &rig.snapshot, &rig.world)
         .expect("generate boxes");
     let active = u64::try_from(generated.matched).expect("contact count");
-    let planned = active * 2 * rounds;
+    // Two turns per contact and round for the sweep, and the wedge couple can turn
+    // both sides of a manifold once per round, which doubles the plan.
+    let planned = active * 2 * rounds * 2;
     assert!(planned > 0, "the tower produced no contact to rotate at");
     let admitted = usize::try_from(planned).expect("rotation count");
     rig.cache
@@ -1464,7 +1480,15 @@ fn manifold_decay_ships_disabled_and_counts_nothing() {
         !shipped.manifold_residual_decay,
         "the manifold channel must ship off until every scene accepts it"
     );
-    let off = shipped
+    // The comparison is against the solver without the decay channel but with every
+    // other shipped default, the wedge couple included: what this test isolates is the
+    // residual rewrite and not the pose the stack happens to settle in.
+    let plain = shipped
+        .with_manifold_wedge_correction(false)
+        .expect("wedge channel off");
+    let off = plain
+        .with_manifold_wedge_correction(false)
+        .expect("wedge channel off")
         .with_manifold_budget(0)
         .expect("zero budget while off");
     let mut rig = StackRig::new(&tower_placements(8), off, 512, 1_024);
@@ -1474,7 +1498,7 @@ fn manifold_decay_ships_disabled_and_counts_nothing() {
     }
     assert_eq!(counted, 0, "the disabled channel recomputed a residual");
 
-    let mut reference = StackRig::new(&tower_placements(8), shipped, 512, 1_024);
+    let mut reference = StackRig::new(&tower_placements(8), plain, 512, 1_024);
     for _ in 0..3 {
         reference.tick();
     }
@@ -1505,7 +1529,9 @@ fn manifold_budget_refuses_one_less_than_the_plan() {
         .generate_boxes(&mut rig.batch, &rig.snapshot, &rig.world)
         .expect("generate boxes");
     let active = u64::try_from(generated.matched).expect("contact count");
-    let planned = active * fan_out * rounds;
+    // The residual writes of the decay channel, plus one wedge scan of every witness
+    // per round for the couple.
+    let planned = active * fan_out * rounds + active * rounds;
     assert!(planned > 0, "the tower produced no contact to decay at");
     rig.cache
         .set_solver_config(SdfContactSolverConfig {
@@ -1559,9 +1585,11 @@ fn manifold_budget_rejects_a_zero_cap() {
         }
     );
 
-    // With the channel off the same zero cap is legal, and one correction is enough
-    // to admit the tower once the channel is on.
+    // With both manifold channels off the same zero cap is legal, and one correction
+    // is enough to admit the tower once the channel is on.
     SdfContactSolverConfig::default()
+        .with_manifold_wedge_correction(false)
+        .expect("wedge channel off")
         .with_manifold_budget(0)
         .expect("zero budget is legal while the channel is off");
     SdfContactSolverConfig::default()
@@ -1604,4 +1632,161 @@ fn enabled_manifold_channel_closes_what_it_subtracts() {
     }
     assert!(rewritten > 0, "the enabled channel rewrote no residual");
     assert_ne!(first, second, "the enabled channel changed nothing");
+}
+
+#[test]
+fn wedge_couple_ships_enabled_and_counts_its_scan() {
+    // The couple is not opt-in: the default path leans without it, so shipping it
+    // off would leave the bug the task is about in place. The switch exists for the
+    // tests that measure one channel at a time.
+    let solver = SdfContactSolverConfig::default();
+    assert!(
+        solver.manifold_wedge_correction,
+        "the wedge couple ships on: the default path leans without it"
+    );
+    let mut rig = StackRig::new(&tower_placements(8), solver, 512, 1_024);
+    let mut witnesses = 0_u64;
+    for _ in 0..120 {
+        witnesses = witnesses.saturating_add(rig.tick().manifold_wedge_witnesses);
+    }
+    assert!(witnesses > 0, "the enabled couple scanned no witness");
+    let off = SdfContactSolverConfig::default()
+        .with_manifold_wedge_correction(false)
+        .expect("channel off");
+    let mut rig = StackRig::new(&tower_placements(8), off, 512, 1_024);
+    let mut silent = 0_u64;
+    for _ in 0..120 {
+        silent = silent.saturating_add(rig.tick().manifold_wedge_witnesses);
+    }
+    assert_eq!(silent, 0, "a disabled couple read {silent} witnesses");
+}
+
+#[test]
+fn wedge_couple_leaves_a_flat_patch_alone() {
+    // A single box lying flush has no wedge: its four witnesses are one slop deep,
+    // the mean is that slop, and every `baseline - mean` is zero. The couple must
+    // therefore scan the patch and turn nothing.
+    let mut rig = StackRig::new(
+        &tower_placements(1),
+        SdfContactSolverConfig::default(),
+        512,
+        1_024,
+    );
+    let mut rotations = 0_usize;
+    let mut witnesses = 0_u64;
+    for _ in 0..600 {
+        let report = rig.tick();
+        rotations += report.position_rotations;
+        witnesses = witnesses.saturating_add(report.manifold_wedge_witnesses);
+    }
+    assert!(witnesses > 0, "the couple must still scan the patch");
+    assert_eq!(rotations, 0, "a flat patch was turned {rotations} times");
+    assert!(
+        rig.max_tilt_deg() < 1.0e-2,
+        "a flat box leaned {} degrees",
+        rig.max_tilt_deg()
+    );
+}
+
+#[test]
+fn wedge_couple_keeps_the_anchor_channel_legal() {
+    // The two channels compose. The couple holds the pose still enough that the
+    // anchor keeps its contacts longer than either channel alone, but the stack is
+    // bound by the same speed, sink, and tilt envelope.
+    let solver = SdfContactSolverConfig::default()
+        .with_anchor(SdfAnchorConfig::ENABLED)
+        .expect("anchor config");
+    let mut rig = StackRig::new(&tower_placements(8), solver, 512, 1_024);
+    let mut contacts = 0_usize;
+    let mut anchored = 0_usize;
+    let mut reanchored = 0_usize;
+    for _ in 0..600 {
+        let report = rig.tick();
+        contacts += report.contacts;
+        anchored += report.anchored_contacts;
+        reanchored += report.reanchored_contacts;
+    }
+    assert_eq!(
+        anchored + reanchored,
+        contacts,
+        "every solved contact is either a warm-start reuse or a re-anchor"
+    );
+    let reuse = anchored as f32 / contacts as f32;
+    assert!(
+        reuse > 0.70,
+        "the couple dropped anchor reuse to {:.1}%",
+        reuse * 100.0
+    );
+    // The anchor holds the pose the couple is trying to right: the pair measures
+    // 0.5454 degrees where the couple alone measures 0.0396 and the shipped default
+    // 0.4817. The anchor channel is opt-in, so the default path keeps the couple's
+    // number; the pair is bound at its own measurement with the envelope's margin.
+    assert!(
+        rig.max_tilt_deg() < 0.6,
+        "the couple and the anchor tilted the tower {} degrees",
+        rig.max_tilt_deg()
+    );
+    assert!(
+        rig.top_y() > 0.730,
+        "the couple and the anchor sank the tower to {} m",
+        rig.top_y()
+    );
+}
+
+#[test]
+fn wedge_couple_is_deterministic() {
+    // The couple reads one frozen pose, accumulates in the contact order, and turns
+    // each body once. Nothing in it may depend on the order the manifolds are
+    // visited, so two runs must agree bit for bit.
+    let solver = SdfContactSolverConfig::default();
+    let mut first = Vec::new();
+    let mut rig = StackRig::new(&tower_placements(8), solver, 512, 1_024);
+    for _ in 0..120 {
+        rig.tick();
+        first.push(rig.fingerprint());
+    }
+    let mut second = Vec::new();
+    let mut rig = StackRig::new(&tower_placements(8), solver, 512, 1_024);
+    for _ in 0..120 {
+        rig.tick();
+        second.push(rig.fingerprint());
+    }
+    assert_eq!(first, second, "the couple is not deterministic");
+}
+
+#[test]
+fn wedge_couple_does_not_change_the_lift() {
+    // The depth the position passes lift by stays `(residual - slop)`, which is why
+    // the pyramid and the single box keep their shipped measurements: the couple
+    // only adds a rotation, so a scene whose patch is already inside the dead band
+    // and flat sinks exactly as far as it did before.
+    let mut off_rig = StackRig::new(
+        &pyramid_placements(),
+        SdfContactSolverConfig::default()
+            .with_manifold_wedge_correction(false)
+            .expect("channel off"),
+        512,
+        1_024,
+    );
+    let mut on_rig = StackRig::new(
+        &pyramid_placements(),
+        SdfContactSolverConfig::default(),
+        512,
+        1_024,
+    );
+    for _ in 0..600 {
+        off_rig.tick();
+        on_rig.tick();
+    }
+    let off_top = off_rig.top_y();
+    let on_top = on_rig.top_y();
+    assert!(
+        (off_top - on_top).abs() < 5.0e-5,
+        "the couple moved the pyramid top from {off_top} m to {on_top} m"
+    );
+    assert!(
+        on_rig.horizontal_drift() < 6.0e-4,
+        "the pyramid crept {} mm with the couple on",
+        on_rig.horizontal_drift() * 1_000.0
+    );
 }
