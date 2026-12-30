@@ -18,6 +18,7 @@ extern crate alloc;
 mod clipmap;
 mod hlod;
 mod hlod_bake;
+mod hlod_streaming;
 mod pcg;
 mod qos;
 mod residency;
@@ -40,6 +41,13 @@ pub use hlod::{
 pub use hlod_bake::{
     bake_hlod, HlodBakeBudget, HlodBakeConfig, HlodBakeError, HlodBakeOutput, HlodBudgetKind,
     HlodProxyRecord,
+};
+pub use hlod_streaming::{
+    hlod_distance_units, HlodAdmission, HlodAssetState, HlodClusterDecision, HlodClusterResidency,
+    HlodDecisionReason, HlodDeferralCounts, HlodRequestKind, HlodStreamingBudget,
+    HlodStreamingBudgetKind, HlodStreamingCluster, HlodStreamingConfig, HlodStreamingError,
+    HlodStreamingPlan, HlodStreamingRequest, HlodStreamingSelector, HlodStreamingState,
+    HlodSwitchDirection, HlodUrgency, HlodView,
 };
 pub use pcg::{
     derive_cache_key, pcg_hash_u32, DependencySet, DerivedCacheKey, DirtySector, NodeId, NodeInput,
@@ -80,6 +88,10 @@ pub use sdf::{
     BrickCoord, SdfBounds, SdfBrickExport, SdfError, SdfExportBrick, SdfExportBudget,
     SdfExportResource, SdfQueryConsumer, SdfQueryResult, SparseSdfBrickGrid, SparseSdfQuery,
 };
+
+#[cfg(test)]
+#[path = "../text/unit/hlod_streaming.rs"]
+mod hlod_streaming_tests;
 
 #[cfg(test)]
 #[path = "../text/unit/scatter_wind.rs"]
