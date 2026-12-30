@@ -42,6 +42,37 @@ pub const LIGHT_TREE_GPU_ALIGNMENT: usize = 16;
 /// deeper tree instead of letting the twin stop early and bias the estimate.
 pub const LIGHT_TREE_GPU_MAX_DEPTH: u32 = 64;
 
+/// Deepest leaf depth [`build_light_tree`](super::light_tree::build_light_tree)
+/// output may have and still be walked without the stack ever filling.
+///
+/// The traversal pops the node at stack level `d` for tree depth `d` and then
+/// pushes both children at levels `d + 1` and `d + 2`, so an internal node at
+/// depth `d` needs `d + 2 <= LIGHT_TREE_GPU_MAX_DEPTH`. Leaves are only popped,
+/// so a leaf at depth `d` needs `d <= LIGHT_TREE_GPU_MAX_DEPTH - 1`. Bounding
+/// the deepest *leaf* by `LIGHT_TREE_GPU_MAX_DEPTH - 2` therefore also bounds
+/// every internal ancestor by that value, and the runtime overflow branch in
+/// the WGSL becomes unreachable for any tree this module encoded.
+pub const LIGHT_TREE_GPU_MAX_TREE_DEPTH: u32 = LIGHT_TREE_GPU_MAX_DEPTH - 2;
+
+/// `u32` words in the packed light-tree storage header.
+///
+/// A consumer that can only bind one storage slot packs the hierarchy into a
+/// single `array<u32>`: this header first, then the node records, then the
+/// leaf records. The header is what makes the packing self-describing, so the
+/// shader never needs the three values stamped into the evaluator config (the
+/// published 16-word uniform ABI cannot grow without a version bump).
+///
+/// Word layout: `0` node count, `1` leaf offset in words from the start of the
+/// buffer, `2` selection capacity (`0` means "do not prune"), `3` visit budget
+/// (`0` means "do not traverse"). Node word `i` starts at
+/// [`LIGHT_TREE_GPU_HEADER_WORDS`]` + i * 3`.
+pub const LIGHT_TREE_GPU_HEADER_WORDS: usize = 4;
+
+/// Bytes of the packed light-tree storage header; the node array starts at
+/// this byte offset and every node record is 16-byte aligned.
+pub const LIGHT_TREE_GPU_HEADER_BYTES: usize = LIGHT_TREE_GPU_HEADER_WORDS
+    * core::mem::size_of::<u32>();
+
 /// WGSL declarations matching [`GpuLightTreeNode`], [`GpuLightTreeLeaf`] and
 /// [`GpuLightCandidate`], plus the traversal every GPU consumer shares.
 ///
@@ -169,20 +200,28 @@ fn lt_node_relevant(node: GpuLightTreeNode, point: vec3<f32>, normal: vec3<f32>,
 // stack is fixed size because WGSL has no dynamic allocation; a tree deeper
 // than LT_MAX_DEPTH must be rejected by the producer, not silently walked.
 //
-// The consumer declares the three storage bindings this reads, at whatever
-// group/binding its pass owns:
+// This is the **only** traversal implementation. A consumer does not copy it;
+// it provides three module-scope functions, so the same text walks a typed
+// `array<GpuLightTreeNode>` binding (see
+// LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL) and a single packed `array<u32>` buffer
+// that also holds the header (see the Native evaluator):
 //
-//     @group(0) @binding(N) var<storage, read> lt_nodes: array<GpuLightTreeNode>;
-//     @group(0) @binding(N) var<storage, read> lt_leaves: array<GpuLightTreeLeaf>;
-//     @group(0) @binding(N) var<storage, read_write> lt_candidates: array<GpuLightCandidate>;
+//     fn lt_load_node(index: u32) -> GpuLightTreeNode;
+//     fn lt_load_leaf(index: u32) -> GpuLightTreeLeaf;
+//     fn lt_emit_candidate(slot: u32, candidate: GpuLightCandidate);
+//
+// `node_count` is passed in rather than read from a binding, because the
+// packed layout has no `arrayLength` that equals the node count. A zero node
+// count returns immediately: an absent tree must never index the node array.
 fn lt_collect_candidates(
     point: vec3<f32>,
     normal: vec3<f32>,
+    node_count: u32,
     capacity: u32,
     visit_budget: u32,
 ) -> GpuLightCollect {
     var result = GpuLightCollect(0u, 0u, false, false);
-    if (arrayLength(&lt_nodes) == 0u) {
+    if (node_count == 0u) {
         return result;
     }
     let oriented = lt_has_orientation(normal);
@@ -197,7 +236,7 @@ fn lt_collect_candidates(
             result.visit_overflow = true;
             return result;
         }
-        let node = lt_nodes[index];
+        let node = lt_load_node(index);
         if (!lt_node_relevant(node, point, normal, oriented)) {
             continue;
         }
@@ -205,19 +244,22 @@ fn lt_collect_candidates(
             let end = node.first_child + node.count;
             var leaf_index = node.first_child;
             while (leaf_index < end) {
-                let leaf = lt_leaves[leaf_index];
+                let leaf = lt_load_leaf(leaf_index);
                 let importance = lt_importance(point, normal, leaf);
                 if (importance > 0.0) {
                     if (result.count >= capacity) {
                         result.candidate_overflow = true;
                         return result;
                     }
-                    lt_candidates[result.count] = GpuLightCandidate(leaf.light, importance);
+                    lt_emit_candidate(result.count, GpuLightCandidate(leaf.light, importance));
                     result.count = result.count + 1u;
                 }
                 leaf_index = leaf_index + 1u;
             }
         } else {
+            // Unreachable for a tree encoded with depth <= LT_MAX_DEPTH - 2, but
+            // kept because a shader cannot abort the dispatch and a truncated
+            // list must be reported rather than silently reused.
             if (depth + 2u > LT_MAX_DEPTH) {
                 result.candidate_overflow = true;
                 return result;
@@ -231,6 +273,28 @@ fn lt_collect_candidates(
     return result;
 }
 "#;
+
+// Typed-binding accessors for a consumer that stores nodes and leaves as the
+// declared record arrays. `LIGHT_TREE_GPU_WGSL` plus this string compiles as a
+// complete module once the consumer declares:
+//
+//     @group(G) @binding(N) var<storage, read> lt_nodes: array<GpuLightTreeNode>;
+//     @group(G) @binding(N) var<storage, read> lt_leaves: array<GpuLightTreeLeaf>;
+//     @group(G) @binding(N) var<storage, read_write> lt_candidates: array<GpuLightCandidate>;
+pub const LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL: &str = r#"
+fn lt_load_node(index: u32) -> GpuLightTreeNode {
+    return lt_nodes[index];
+}
+
+fn lt_load_leaf(index: u32) -> GpuLightTreeLeaf {
+    return lt_leaves[index];
+}
+
+fn lt_emit_candidate(slot: u32, candidate: GpuLightCandidate) {
+    lt_candidates[slot] = candidate;
+}
+"#;
+
 
 /// One packed hierarchy node.
 ///
@@ -295,6 +359,18 @@ pub enum GpuLightTreeError {
         /// Leaf count that failed the bound.
         count: usize,
     },
+    /// The tree is deeper than the shader's fixed traversal stack can walk.
+    ///
+    /// The WGSL cannot raise this at run time, so it must be proven here: a
+    /// tree this deep would otherwise set `candidate_overflow` on every shaded
+    /// point of every frame and every consumer would silently degrade to its
+    /// fallback.
+    TreeTooDeep {
+        /// Deepest leaf depth in the rejected tree.
+        depth: u32,
+        /// Deepest depth this layout may carry.
+        limit: u32,
+    },
     /// A node or leaf carried a value the GPU layout cannot represent.
     NonFinite {
         /// Index of the offending record.
@@ -322,6 +398,12 @@ impl core::fmt::Display for GpuLightTreeError {
                 write!(
                     formatter,
                     "light tree has {count} leaf records, above the u32 bound"
+                )
+            }
+            Self::TreeTooDeep { depth, limit } => {
+                write!(
+                    formatter,
+                    "light tree is {depth} levels deep, above the {limit}-level GPU stack bound"
                 )
             }
             Self::NonFinite { index } => {
@@ -355,6 +437,15 @@ pub struct GpuLightTree {
 impl GpuLightTree {
     /// Packs a CPU tree, rejecting values the GPU layout cannot carry.
     pub fn encode(tree: &LightTree) -> Result<Self, GpuLightTreeError> {
+        // Proven here, never at run time: the shader's stack overflow branch
+        // reuses `candidate_overflow`, so a tree this deep would render every
+        // frame at every point with a silent degraded fallback.
+        if tree.stats.depth > LIGHT_TREE_GPU_MAX_TREE_DEPTH {
+            return Err(GpuLightTreeError::TreeTooDeep {
+                depth: tree.stats.depth,
+                limit: LIGHT_TREE_GPU_MAX_TREE_DEPTH,
+            });
+        }
         if tree.nodes.len() > u32::MAX as usize {
             return Err(GpuLightTreeError::TooManyNodes {
                 count: tree.nodes.len(),
@@ -414,6 +505,166 @@ impl GpuLightTree {
     /// [`Self::leaf_bytes`] long.
     pub fn write_leaves(&self, destination: &mut [u8]) -> Result<(), GpuLightTreeError> {
         write_records(&self.leaves, destination)
+    }
+
+    /// Offset of the first leaf word from the start of the packed buffer.
+    ///
+    /// Nodes start after [`LIGHT_TREE_GPU_HEADER_WORDS`] and each record is
+    /// three words ([`LIGHT_TREE_GPU_NODE_BYTES`]), so the raw offset is a pure
+    /// function of the node count; it is then rounded up to
+    /// [`LIGHT_TREE_GPU_ALIGNMENT`], which keeps the leaf segment 16-byte
+    /// aligned even when the node count is odd. The at most three padding words
+    /// are written as zero by [`Self::write_packed`]. [`GpuLightTreeHeader`] and
+    /// the shader accessors both rely on this staying in lockstep with
+    /// [`Self::node_bytes`].
+    #[must_use]
+    pub const fn leaf_offset_words_for(node_count: u32) -> u32 {
+        let words_per_node = (LIGHT_TREE_GPU_NODE_BYTES / core::mem::size_of::<u32>()) as u32;
+        let alignment_words = (LIGHT_TREE_GPU_ALIGNMENT / core::mem::size_of::<u32>()) as u32;
+        let raw = LIGHT_TREE_GPU_HEADER_WORDS as u32 + node_count * words_per_node;
+        raw.div_ceil(alignment_words) * alignment_words
+    }
+
+    /// Offset of the first leaf word for this tree.
+    #[must_use]
+    pub fn leaf_offset_words(&self) -> u32 {
+        Self::leaf_offset_words_for(self.node_count())
+    }
+
+    /// Words the header plus both record arrays occupy.
+    #[must_use]
+    pub fn packed_words(&self) -> usize {
+        self.leaf_offset_words() as usize + self.leaf_bytes() / core::mem::size_of::<u32>()
+    }
+
+    /// Bytes the header plus both record arrays occupy.
+    #[must_use]
+    pub fn packed_bytes(&self) -> usize {
+        self.packed_words() * core::mem::size_of::<u32>()
+    }
+
+    /// Packs header, nodes and leaves into one `u32` word slice.
+    ///
+    /// This is the single-slot form a pass uses when its storage budget leaves
+    /// no room for three separate bindings. `destination` must be at least
+    /// [`Self::packed_words`] long; the header is written first so a reader can
+    /// reject a truncated buffer before indexing anything.
+    pub fn write_packed(
+        &self,
+        header: GpuLightTreeHeader,
+        destination: &mut [u32],
+    ) -> Result<(), GpuLightTreeError> {
+        let required = self.packed_words();
+        if destination.len() < required {
+            return Err(GpuLightTreeError::DestinationTooSmall {
+                required: required * core::mem::size_of::<u32>(),
+                available: destination.len() * core::mem::size_of::<u32>(),
+            });
+        }
+        destination[..LIGHT_TREE_GPU_HEADER_WORDS].copy_from_slice(&header.words());
+        let node_words = LIGHT_TREE_GPU_HEADER_WORDS;
+        let leaf_words = self.leaf_offset_words() as usize;
+        // The alignment gap between the node and leaf segments is part of the
+        // buffer, so it must be deterministic instead of caller garbage.
+        destination[node_words + self.node_bytes() / core::mem::size_of::<u32>()..leaf_words]
+            .fill(0);
+        bytemuck::cast_slice(&self.nodes)
+            .iter()
+            .copied()
+            .enumerate()
+            .for_each(|(index, word)| destination[node_words + index] = word);
+        bytemuck::cast_slice(&self.leaves)
+            .iter()
+            .copied()
+            .enumerate()
+            .for_each(|(index, word)| destination[leaf_words + index] = word);
+        Ok(())
+    }
+
+    /// Reads the packed header back, rejecting a buffer too short for it.
+    #[must_use]
+    pub fn read_header(words: &[u32]) -> Option<GpuLightTreeHeader> {
+        let head = words.get(..LIGHT_TREE_GPU_HEADER_WORDS)?;
+        Some(GpuLightTreeHeader {
+            node_count: head[0],
+            leaf_offset: head[1],
+            select_capacity: head[2],
+            visit_budget: head[3],
+        })
+    }
+}
+
+/// First four words of a packed light-tree storage buffer.
+///
+/// The published 16-word evaluator uniform cannot grow without an ABI bump, so
+/// the counts live in the storage buffer itself: a consumer reads them once per
+/// hit, and an absent tree is simply a 16-byte zeroed buffer whose
+/// `node_count == 0` and `select_capacity == 0` mean "no tree" and "do not
+/// prune" respectively. Nothing else in the shader may index the node array
+/// before `node_count` has been checked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuLightTreeHeader {
+    /// Node records following the header; `0` means the tree is absent.
+    pub node_count: u32,
+    /// Word offset of the first leaf record, from the buffer start.
+    pub leaf_offset: u32,
+    /// Candidate slots the traversal may fill; `0` means "do not prune".
+    pub select_capacity: u32,
+    /// Nodes the traversal may visit; `0` means "do not traverse".
+    pub visit_budget: u32,
+}
+
+impl GpuLightTreeHeader {
+    /// Header that binds a tree but never lets it change shading.
+    ///
+    /// `select_capacity == 0` is the P0 sentinel: the hierarchy is uploaded and
+    /// validated, yet the consumer keeps its unpruned light loop, so the
+    /// response stays bit-identical to a build without a light tree.
+    #[must_use]
+    pub fn bound_without_selection(tree: &GpuLightTree) -> Self {
+        Self {
+            node_count: tree.node_count(),
+            leaf_offset: tree.leaf_offset_words(),
+            select_capacity: 0,
+            visit_budget: 0,
+        }
+    }
+
+    /// Header that lets the traversal fill `select_capacity` candidate slots.
+    ///
+    /// `visit_budget` must be at least `node_count` for a complete pass over the
+    /// hierarchy; it is a separate bound because a partially traversed list is
+    /// reported (`visit_overflow`) rather than reused.
+    #[must_use]
+    pub fn with_selection(tree: &GpuLightTree, select_capacity: u32, visit_budget: u32) -> Self {
+        Self {
+            node_count: tree.node_count(),
+            leaf_offset: tree.leaf_offset_words(),
+            select_capacity,
+            visit_budget,
+        }
+    }
+
+    /// The header as the four storage words it is stored as.
+    #[must_use]
+    pub const fn words(self) -> [u32; LIGHT_TREE_GPU_HEADER_WORDS] {
+        [self.node_count, self.leaf_offset, self.select_capacity, self.visit_budget]
+    }
+
+    /// Whether this header describes a traversal that may run at all.
+    #[must_use]
+    pub const fn selects(self) -> bool {
+        self.node_count > 0 && self.select_capacity > 0 && self.visit_budget > 0
+    }
+
+    /// Whether the header is internally consistent with its own node count.
+    ///
+    /// A reader rejects an inconsistent header instead of trusting it: a
+    /// `leaf_offset` that does not match the node count would make the leaf
+    /// accessor read node padding as leaf centers.
+    #[must_use]
+    pub const fn is_consistent(self) -> bool {
+        self.node_count == 0 || self.leaf_offset == GpuLightTree::leaf_offset_words_for(self.node_count)
     }
 }
 

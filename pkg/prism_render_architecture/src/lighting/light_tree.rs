@@ -84,6 +84,31 @@ pub struct LightTreeSource {
     /// Light extent (e.g. emitter radius) in world units, `>= 0`.
     pub radius: f32,
     /// Scalar power driving importance, `> 0`.
+    ///
+    /// A producer feeding the GPU light tree from punctual lights must pass
+    /// `max(r, g, b)` of the emitter's radiance, **not** its luminance.
+    ///
+    /// Why the maximum channel: the GI material evaluator sums a punctual
+    /// light's contribution as
+    ///
+    /// ```text
+    /// intensity * 1 / max(d², 1e-4) * window(range) * cone(spot) * visibility
+    /// ```
+    ///
+    /// and every factor after `intensity` is `<= 1`. With `power` set to the
+    /// maximum channel and the consumer querying with an unoriented normal
+    /// (`importance == power / max(d², 1e-4)` inside the reach), the tree's
+    /// importance is then a strict upper bound of what the light can add to any
+    /// channel — which is exactly what makes pruning a subtree safe. A
+    /// luminance power (`0.2126 r + 0.7152 g + 0.0722 b`) is at most the
+    /// maximum channel but can be less than a saturated blue emitter needs, so
+    /// a pruned node could drop real radiance.
+    ///
+    /// The orientation factor inside [`light_importance`] is a *sampling
+    /// density*, not an upper bound: `max(cos, MIN_FACING) <= 1` can make the
+    /// importance of a grazing light smaller than its un-attenuated
+    /// contribution. A consumer that needs the bound must therefore query with
+    /// a zero normal, which skips that factor (and the back-facing prune).
     pub power: f32,
     /// Falloff reach beyond `radius` in world units, `>= 0`.
     pub influence_range: f32,
@@ -102,7 +127,9 @@ pub struct LightTreeLeaf {
     pub center: [f32; 3],
     /// Total influence radius (`radius + influence_range` of the source).
     pub radius: f32,
-    /// Scalar power driving importance, `> 0`.
+    /// Scalar power driving importance, `> 0`; `max(r, g, b)` of the emitter's
+    /// radiance for a consumer that treats importance as a radiance bound (see
+    /// [`LightTreeSource::power`]).
     pub power: f32,
 }
 

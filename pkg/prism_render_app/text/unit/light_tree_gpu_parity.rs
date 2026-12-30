@@ -38,7 +38,8 @@ use std::borrow::Cow;
 
 use prism_render_architecture::lighting::light_tree::{build_light_tree, LightTreeSource};
 use prism_render_architecture::lighting::light_tree_gpu::{
-    collect_light_candidates, GpuLightCandidate, GpuLightCollect, GpuLightTree, LIGHT_TREE_GPU_WGSL,
+    collect_light_candidates, GpuLightCandidate, GpuLightCollect, GpuLightTree,
+    LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL, LIGHT_TREE_GPU_WGSL,
 };
 use prism_render_driver as rhi;
 use prism_render_driver::{
@@ -101,6 +102,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let collected = lt_collect_candidates(
         query.point.xyz,
         query.normal.xyz,
+        arrayLength(&lt_nodes),
         lt_params.capacity,
         lt_params.visit_budget,
     );
@@ -114,9 +116,15 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 "#;
 
 fn shader_source() -> String {
-    let mut source = String::with_capacity(LIGHT_TREE_GPU_WGSL.len() + PARITY_WGSL.len());
+    let mut source = String::with_capacity(
+        LIGHT_TREE_GPU_WGSL.len() + PARITY_WGSL.len() + LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL.len(),
+    );
     source.push_str(LIGHT_TREE_GPU_WGSL);
     source.push_str(PARITY_WGSL);
+    // The typed-binding instantiation of the shared traversal: this is the
+    // same text the Native evaluator compiles, with only the three accessor
+    // functions differing.
+    source.push_str(LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL);
     source
 }
 

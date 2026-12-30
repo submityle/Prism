@@ -615,3 +615,136 @@ fn three_thousand_lights_scale_is_compact() {
     assert!(tree.stats.bytes < 96 * 1024);
     assert_eq!(tree.stats.leaf_count, leaf_block_count(&tree));
 }
+
+/// The GI material evaluator's punctual contribution for one light, evaluated
+/// in `f64` exactly as `native_gi_material_evaluator.wesl` does in `f32`.
+///
+/// `intensity` is the emitter's radiance, `range` its falloff window (zero for
+/// a light without one), `spot` the `(scale, offset)` pair of its cone and
+/// `visibility` the published attenuation factor. The result is per channel.
+fn evaluator_punctual_contribution(
+    world_position: [f64; 3],
+    center: [f64; 3],
+    intensity: [f64; 3],
+    range: f64,
+    spot: (f64, f64),
+    axis: [f64; 3],
+    visibility: f64,
+) -> [f64; 3] {
+    let mut delta = [0.0_f64; 3];
+    let mut distance_sq = 0.0_f64;
+    for channel in 0..3 {
+        delta[channel] = center[channel] - world_position[channel];
+        distance_sq += delta[channel] * delta[channel];
+    }
+    if distance_sq <= 1.0e-8 {
+        return [0.0; 3];
+    }
+    let distance = distance_sq.sqrt();
+    let direction = [
+        delta[0] / distance,
+        delta[1] / distance,
+        delta[2] / distance,
+    ];
+    let mut attenuation = 1.0 / distance_sq.max(1.0e-4);
+    if range > 0.0 {
+        let ratio = (distance_sq / (range * range)).min(1.0);
+        let window = (1.0 - ratio * ratio).max(0.0);
+        attenuation *= window * window;
+    }
+    let (scale, offset) = spot;
+    if scale != 0.0 {
+        let cosine = -(axis[0] * direction[0] + axis[1] * direction[1] + axis[2] * direction[2]);
+        let cone = (cosine * scale + offset).clamp(0.0, 1.0);
+        attenuation *= cone * cone;
+    }
+    [
+        intensity[0] * attenuation * visibility,
+        intensity[1] * attenuation * visibility,
+        intensity[2] * attenuation * visibility,
+    ]
+}
+
+#[test]
+fn importance_bounds_every_evaluator_punctual_contribution() {
+    // D1: the tree may only prune a light when the pruned importance is at
+    // least what the light could still add. The evaluator has no cosine term in
+    // its punctual sum (the BRDF owns it), so the bound is only valid for an
+    // unoriented query — which is why the evaluator passes a zero normal.
+    let intensity = [0.0_f32, 4.0, 1.5];
+    let power = intensity[0].max(intensity[1]).max(intensity[2]);
+    let range = 2.5_f32;
+    let source = LightTreeSource {
+        center: [1.0, -0.5, 0.25],
+        radius: 0.05,
+        power,
+        influence_range: range,
+    };
+    let tree = build_light_tree(&[source]).expect("tree");
+    let leaf = tree.leaves[0];
+    let center = source.center.map(f64::from);
+    let intensity_f64 = intensity.map(f64::from);
+    let axis = [0.0, 1.0, 0.0];
+    let mut checked = 0_u32;
+    for distance in [
+        0.0_f32, 1.0e-5, 0.3e-2, 1.0e-2, 0.05, 0.25, 1.0, 2.4, 2.4999, 2.5, 2.5001, 7.5,
+    ] {
+        for spot in [(0.0_f32, 0.0_f32), (1.0, 0.0), (4.0, 0.5), (2.0, 1.0)] {
+            for visibility in [0.0_f32, 0.35, 1.0] {
+                // Approach the light along `+x` and below the cone axis, so both
+                // the window and the cone actually move the contribution.
+                let point = [source.center[0] - distance, source.center[1], source.center[2]];
+                let importance = f64::from(light_importance(point, [0.0; 3], leaf));
+                let contribution = evaluator_punctual_contribution(
+                    point.map(f64::from),
+                    center,
+                    intensity_f64,
+                    f64::from(range),
+                    (f64::from(spot.0), f64::from(spot.1)),
+                    axis,
+                    f64::from(visibility),
+                );
+                for (channel_index, channel) in contribution.iter().enumerate() {
+                    assert!(
+                        importance >= channel - 1.0e-6 * importance.abs(),
+                        "distance {distance} spot {spot:?} visibility {visibility}: \
+                         importance {importance} is below channel {channel_index} \
+                         contribution {channel}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 12 * 4 * 3 * 3);
+}
+
+#[test]
+fn importance_uses_the_maximum_channel_not_the_luminance() {
+    // A saturated green emitter: luminance (0.7152 * 4) would sit below the
+    // channel the evaluator can actually emit, so the bound would fail.
+    let source = LightTreeSource {
+        center: [0.0; 3],
+        radius: 0.0,
+        power: 4.0,
+        influence_range: 1.0,
+    };
+    let tree = build_light_tree(&[source]).expect("tree");
+    let leaf = tree.leaves[0];
+    let importance = f64::from(light_importance([0.75, 0.0, 0.0], [0.0; 3], leaf));
+    let contribution = evaluator_punctual_contribution(
+        [0.75, 0.0, 0.0],
+        [0.0; 3],
+        [0.0, 4.0, 0.0],
+        1.0,
+        (0.0, 0.0),
+        [0.0, 1.0, 0.0],
+        1.0,
+    );
+    assert!(importance >= contribution[1]);
+    let luminance = 0.2126 * contribution[0] + 0.7152 * contribution[1] + 0.0722 * contribution[2];
+    assert!(
+        luminance < contribution[1],
+        "a luminance power would under-bound the saturated channel"
+    );
+}

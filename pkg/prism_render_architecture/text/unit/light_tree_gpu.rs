@@ -48,6 +48,18 @@ fn the_wgsl_snippet_declares_both_record_types() {
     assert!(LIGHT_TREE_GPU_WGSL.contains("node.count > 0u"));
     assert!(LIGHT_TREE_GPU_WGSL.contains("LT_MAX_DEPTH: u32 = 64u"));
     assert_eq!(LIGHT_TREE_GPU_MAX_DEPTH, 64);
+    // The traversal is shared, not copied: the snippet must reach the records
+    // only through the three consumer-provided functions, and the typed form
+    // must be the only implementation that touches the record bindings.
+    assert!(LIGHT_TREE_GPU_WGSL.contains("let node = lt_load_node(index);"));
+    assert!(LIGHT_TREE_GPU_WGSL.contains("let leaf = lt_load_leaf(leaf_index);"));
+    assert!(LIGHT_TREE_GPU_WGSL.contains("lt_emit_candidate(result.count"));
+    assert!(!LIGHT_TREE_GPU_WGSL.contains("lt_candidates["));
+    assert!(!LIGHT_TREE_GPU_WGSL.contains("lt_nodes["));
+    assert!(!LIGHT_TREE_GPU_WGSL.contains("lt_leaves["));
+    assert!(LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL.contains("fn lt_load_node"));
+    assert!(LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL.contains("fn lt_load_leaf"));
+    assert!(LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL.contains("fn lt_emit_candidate"));
 }
 
 #[test]
@@ -71,9 +83,10 @@ fn shader_module() -> naga::Module {
          @group(0) @binding(0) var<storage, read> lt_nodes: array<GpuLightTreeNode>;\n\
          @group(0) @binding(1) var<storage, read> lt_leaves: array<GpuLightTreeLeaf>;\n\
          @group(0) @binding(2) var<storage, read_write> lt_candidates: array<GpuLightCandidate>;\n\
+         {LIGHT_TREE_GPU_TYPED_ACCESSORS_WGSL}\n\
          @compute @workgroup_size(1) fn lt_probe() {{\n\
              var result = lt_collect_candidates(\n\
-                 vec3<f32>(0.0), vec3<f32>(1.0), 64u, 128u);\n\
+                 vec3<f32>(0.0), vec3<f32>(1.0), arrayLength(&lt_nodes), 64u, 128u);\n\
              let draw = lt_draw(result.visited, result.count, lt_leaves[0u].light);\n\
              if (result.candidate_overflow || result.visit_overflow) {{\n\
                  lt_candidates[0u] = GpuLightCandidate(result.count, draw);\n\
@@ -448,4 +461,92 @@ fn an_unoriented_normal_still_selects_by_distance_only() {
         assert_eq!(a.light, b.light);
         assert!(b.importance >= a.importance, "dropping the cosine can only raise importance");
     }
+}
+
+#[test]
+fn the_packed_header_and_segment_offsets_are_self_consistent() {
+    // D1: header word count, leaf offset and total size are three views of one
+    // packing, so a reader that checks the header cannot walk off the buffer.
+    for count in [1_u32, 2, 31, 32, 48, 3072] {
+        let source = spread_sources(count);
+        let tree = GpuLightTree::encode(&build_light_tree(&source).expect("tree")).expect("encode");
+        let header = GpuLightTreeHeader::bound_without_selection(&tree);
+        assert_eq!(header.node_count, tree.node_count());
+        // Dense node segment: a 48-byte node is twelve words, so the leaf
+        // segment lands on a 16-byte boundary with no gap at all.
+        assert_eq!(tree.node_bytes() % 4, 0);
+        assert_eq!(
+            header.leaf_offset,
+            LIGHT_TREE_GPU_HEADER_WORDS as u32 + tree.node_count() * 12
+        );
+        assert!(header.is_consistent());
+        // P0 binds the hierarchy without ever pruning: capacity zero is the
+        // sentinel that keeps the consumer's unpruned loop bit-identical.
+        assert_eq!(header.select_capacity, 0);
+        assert_eq!(header.visit_budget, 0);
+        assert!(!header.selects());
+        // Nodes are whole words and the leaf segment keeps the 16-byte
+        // alignment every record type requires.
+        assert_eq!(tree.node_bytes() % 4, 0);
+        assert_eq!(
+            header.leaf_offset as usize * 4 % LIGHT_TREE_GPU_ALIGNMENT,
+            0
+        );
+        assert_eq!(
+            tree.packed_bytes(),
+            LIGHT_TREE_GPU_HEADER_BYTES + tree.node_bytes() + tree.leaf_bytes()
+        );
+        let mut words = vec![u32::MAX; tree.packed_words()];
+        tree.write_packed(header, &mut words).expect("packed");
+        assert_eq!(GpuLightTree::read_header(&words), Some(header));
+        assert_eq!(
+            &words[..LIGHT_TREE_GPU_HEADER_WORDS],
+            header.words().as_slice()
+        );
+        // The first node starts exactly at the header end, so no word between
+        // the header and the node array is left uninitialised.
+        let node_words = LIGHT_TREE_GPU_NODE_BYTES / size_of::<u32>();
+        let first_node =
+            &words[LIGHT_TREE_GPU_HEADER_WORDS..LIGHT_TREE_GPU_HEADER_WORDS + node_words];
+        assert_eq!(
+            first_node,
+            bytemuck::cast_slice::<GpuLightTreeNode, u32>(&tree.nodes[..1])
+        );
+    }
+}
+
+#[test]
+fn a_packed_destination_that_is_too_short_is_rejected() {
+    let source = spread_sources(16);
+    let tree = GpuLightTree::encode(&build_light_tree(&source).expect("tree")).expect("encode");
+    let header = GpuLightTreeHeader::bound_without_selection(&tree);
+    let mut short = vec![0_u32; tree.packed_words() - 1];
+    assert!(matches!(
+        tree.write_packed(header, &mut short),
+        Err(GpuLightTreeError::DestinationTooSmall { .. })
+    ));
+    assert!(GpuLightTree::read_header(&[0_u32; 3]).is_none());
+}
+
+#[test]
+fn an_overdeep_tree_is_rejected_before_it_reaches_the_gpu() {
+    // The shader reports stack exhaustion through `candidate_overflow`, which
+    // every consumer treats as "fall back to the full light list". A tree deep
+    // enough to trip it must therefore never be encodable.
+    let source = spread_sources(8);
+    let mut tree = build_light_tree(&source).expect("tree");
+    tree.stats.depth = LIGHT_TREE_GPU_MAX_TREE_DEPTH;
+    assert!(
+        GpuLightTree::encode(&tree).is_ok(),
+        "the deepest supported tree still encodes"
+    );
+    tree.stats.depth = LIGHT_TREE_GPU_MAX_TREE_DEPTH + 1;
+    assert_eq!(
+        GpuLightTree::encode(&tree),
+        Err(GpuLightTreeError::TreeTooDeep {
+            depth: LIGHT_TREE_GPU_MAX_TREE_DEPTH + 1,
+            limit: LIGHT_TREE_GPU_MAX_TREE_DEPTH,
+        })
+    );
+    assert_eq!(LIGHT_TREE_GPU_MAX_TREE_DEPTH, 62);
 }
