@@ -509,8 +509,21 @@ pub struct ShadowFramePlan {
     pub fit_failures: u32,
     /// The last fit failure, for `explain`.
     pub last_fit_error: Option<CascadeError>,
-    /// Number of 2D array layers the map needs.
+    /// Number of 2D array layers the map spans, as an *extent*: the highest
+    /// occupied layer plus one.
+    ///
+    /// This is an extent rather than a count because the atlas reserves
+    /// [`SHADOW_CASCADE_SLOTS`] layers for cascades and the area lights live
+    /// above them; on a frame with fewer cascade sets than the reserve, the
+    /// occupied layers are not contiguous. Use [`Self::layer_count`] to size
+    /// the map and [`Self::occupied_layer_count`] to count the passes.
     pub layer_count: u32,
+    /// One bit per occupied array layer, indexed by layer.
+    ///
+    /// A layer is occupied when a cascade or an area light was fitted into it;
+    /// the caster pass renders exactly these layers, so a frame that fits one
+    /// cascade set does not pay for the eleven reserved layers above it.
+    pub layer_mask: u32,
 }
 
 impl ShadowFramePlan {
@@ -524,7 +537,36 @@ impl ShadowFramePlan {
             fit_failures: 0,
             last_fit_error: None,
             layer_count: 0,
+            layer_mask: 0,
         }
+    }
+
+    /// Whether `layer` holds a fitted cascade or area light this frame.
+    #[must_use]
+    pub const fn layer_occupied(&self, layer: u32) -> bool {
+        layer < SHADOW_TOTAL_SLOTS as u32 && self.layer_mask & (1 << layer) != 0
+    }
+
+    /// Number of layers the caster pass must actually render.
+    #[must_use]
+    pub const fn occupied_layer_count(&self) -> u32 {
+        self.layer_mask.count_ones()
+    }
+
+    /// The `ordinal`-th occupied layer, ascending.
+    #[must_use]
+    pub fn occupied_layer(&self, ordinal: u32) -> Option<u32> {
+        let mut seen = 0_u32;
+        for layer in 0..SHADOW_TOTAL_SLOTS as u32 {
+            if self.layer_mask & (1 << layer) == 0 {
+                continue;
+            }
+            if seen == ordinal {
+                return Some(layer);
+            }
+            seen += 1;
+        }
+        None
     }
 
     /// Whether any cascade set was fitted.
@@ -622,6 +664,7 @@ impl ShadowFramePolicy {
         uniforms.flags = u32::from(self.pcf) * SHADOW_FLAG_PCF
             | u32::from(self.normal_offset) * SHADOW_FLAG_NORMAL_OFFSET;
         let mut matrices = [0.0_f32; SHADOW_MATRIX_COUNT * 16];
+        let mut layer_mask = 0_u32;
         let mut set_count = 0u32;
         let mut cascade_count = 0u32;
         let mut last_failure = None;
@@ -654,6 +697,7 @@ impl ShadowFramePolicy {
                             layer_base: (index * CASCADE_COUNT) as f32,
                             _pad: 0.0,
                         };
+                        layer_mask |= 1 << slot_index;
                         let matrix: Mat4 = fit.view_proj;
                         matrices[slot_index * 16..slot_index * 16 + 16]
                             .copy_from_slice(&matrix.to_cols_array());
@@ -667,9 +711,12 @@ impl ShadowFramePolicy {
         }
         uniforms.directional_count = set_count;
         uniforms.cascade_count = cascade_count;
-        // Area layers start after the last cascade layer, so the atlas stays
-        // contiguous even when only one set was fitted.
+        // Area layers start at the reserved cascade reserve, never right after
+        // the last fitted cascade: the reserve is what keeps an area light on
+        // the same layer when the number of shadow-casting directionals
+        // changes between frames, and the caster pass clears what it uses.
         let cascade_layers = set_count * cascade_count;
+        debug_assert!(cascade_layers as usize <= SHADOW_CASCADE_SLOTS);
         // Top-k by importance, without an allocation: at most
         // `AREA_SHADOW_SLOTS` entries, insertion-sorted descending. A tie keeps
         // the earlier light, so the choice is stable frame to frame.
@@ -709,7 +756,7 @@ impl ShadowFramePolicy {
                 // degradation anyway.
                 continue;
             };
-            let layer = cascade_layers + area_slot_count as u32;
+            let layer = SHADOW_CASCADE_SLOTS as u32 + area_slot_count as u32;
             if layer as usize >= SHADOW_TOTAL_SLOTS {
                 break;
             }
@@ -725,6 +772,7 @@ impl ShadowFramePolicy {
             };
             matrices[layer as usize * 16..layer as usize * 16 + 16]
                 .copy_from_slice(&fit.view_proj.to_cols_array());
+            layer_mask |= 1 << layer;
             area_slot_count += 1;
         }
         uniforms.set_area_slot_count(area_slot_count as u32);
@@ -735,13 +783,22 @@ impl ShadowFramePolicy {
         } else {
             ShadowFallback::FitFailed(last_failure.unwrap_or(CascadeError::DegenerateLightBounds))
         };
+        // The extent has to cover the reserved area layers even when no
+        // cascade was fitted; `layer_mask` keeps that from costing empty
+        // passes.
+        let area_extent = if area_slot_count > 0 {
+            SHADOW_CASCADE_SLOTS as u32 + area_slot_count as u32
+        } else {
+            0
+        };
         ShadowFramePlan {
             uniforms,
             matrices,
             fallback,
             fit_failures: failures,
             last_fit_error: last_failure,
-            layer_count: cascade_layers + area_slot_count as u32,
+            layer_count: cascade_layers.max(area_extent),
+            layer_mask,
         }
     }
 }
@@ -1367,10 +1424,19 @@ mod tests {
             "an area-only frame still needs its layer cleared and filled"
         );
         assert_eq!(plan.uniforms.area_slot_count(), 1);
-        assert_eq!(plan.layer_count, 1);
+        // The atlas is an extent: the area layers are reserved above the
+        // cascade reserve, so a single area light alone spans [0, 17).
+        assert_eq!(plan.layer_count, SHADOW_CASCADE_SLOTS as u32 + 1);
+        assert_eq!(plan.occupied_layer_count(), 1, "only the area layer is drawn");
+        assert_eq!(plan.occupied_layer(0), Some(SHADOW_CASCADE_SLOTS as u32));
+        assert!(plan.layer_occupied(SHADOW_CASCADE_SLOTS as u32));
+        assert!(!plan.layer_occupied(0), "the cascade reserve stays empty");
         let slot = plan.uniforms.area_slot(0).expect("first area slot");
         assert_eq!(slot.light_index, 0);
-        assert_eq!(slot.layer, 0, "with no cascades the area layers start at zero");
+        assert_eq!(
+            slot.layer, SHADOW_CASCADE_SLOTS as u32,
+            "the area layers stay at the reserved offset even with no cascades"
+        );
         let reach = 0.5 * AREA_SHADOW_REACH_SCALE;
         assert_eq!(slot.emitter_radius, 0.5);
         assert_eq!(slot.depth_span, reach);
@@ -1380,7 +1446,7 @@ mod tests {
         );
         assert!(slot.depth_bias > 0.0 && slot.normal_bias > 0.0);
         // The slot's matrix is the fitted projection, not a leftover zero.
-        let matrix = &plan.matrices[0..16];
+        let matrix = &plan.matrices[SHADOW_CASCADE_SLOTS * 16..SHADOW_CASCADE_SLOTS * 16 + 16];
         assert!(matrix.iter().all(|value| value.is_finite()));
         assert!(matrix.iter().any(|value| *value != 0.0));
         let diagnostics = ShadowDiagnostics::from_plan(&plan);
@@ -1393,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn area_layers_follow_the_cascade_layers_in_importance_order() {
+    fn area_layers_sit_at_the_reserved_offset_in_importance_order() {
         let mut policy = ShadowFramePolicy::default();
         policy.max_sets = 2;
         let areas = [area_light(0.5, 1.0), area_light(0.25, 2.0)];
@@ -1404,17 +1470,23 @@ mod tests {
         );
         let cascade_layers = 2 * CASCADE_COUNT as u32;
         assert_eq!(plan.uniforms.area_slot_count(), 2);
-        assert_eq!(plan.layer_count, cascade_layers + 2);
+        // The extent reaches past the reserved area offset; it does not stop at
+        // the last fitted cascade just because the reserve is partly empty.
+        assert_eq!(
+            plan.layer_count,
+            (SHADOW_CASCADE_SLOTS as u32 + 2).max(cascade_layers)
+        );
+        assert_eq!(plan.occupied_layer_count(), cascade_layers + 2);
         // Ranked by importance, not by table order.
         let first = plan.uniforms.area_slot(0).expect("slot");
         let second = plan.uniforms.area_slot(1).expect("slot");
         assert_eq!(first.light_index, 1);
-        assert_eq!(first.layer, cascade_layers);
+        assert_eq!(first.layer, SHADOW_CASCADE_SLOTS as u32);
         assert_eq!(second.light_index, 0);
-        assert_eq!(second.layer, cascade_layers + 1);
+        assert_eq!(second.layer, SHADOW_CASCADE_SLOTS as u32 + 1);
         // The area matrices must not have overwritten a cascade matrix.
         let cascade_matrix = &plan.matrices[0..16];
-        let area_start = cascade_layers as usize * 16;
+        let area_start = SHADOW_CASCADE_SLOTS * 16;
         assert!(cascade_matrix.iter().any(|value| *value != 0.0));
         assert_ne!(cascade_matrix, &plan.matrices[area_start..area_start + 16]);
     }
@@ -1478,7 +1550,10 @@ mod tests {
         );
         assert_eq!(plan.uniforms.area_slot_count(), 1);
         assert_eq!(plan.uniforms.area_slot(0).expect("slot").light_index, 2);
-        assert_eq!(plan.uniforms.area_slot(0).expect("slot").layer, CASCADE_COUNT as u32);
+        assert_eq!(
+            plan.uniforms.area_slot(0).expect("slot").layer,
+            SHADOW_CASCADE_SLOTS as u32
+        );
         assert_eq!(
             plan.fallback,
             ShadowFallback::None,

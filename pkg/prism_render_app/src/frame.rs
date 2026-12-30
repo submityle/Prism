@@ -2366,12 +2366,20 @@ fn append_target_graph(
     if let (Some(shadow), Some(texture)) = (shadow, lighting.shadow_texture) {
         let prepared = lighting.shadow_prepared();
         let resolution = prepared.resolution;
-        for layer in 0..shadow_caster_passes {
-            let Some(view) = prepared.layer_view(layer) else {
+        for ordinal in 0..shadow_caster_passes {
+            // The plan publishes the layers it fitted, not a dense range: an
+            // area-only frame occupies the reserved area layers and nothing
+            // else, so the pass ordinal and the atlas layer are not the same
+            // number.
+            let Some(layer) = prepared.layer_of(ordinal) else {
                 debug_assert!(
                     false,
-                    "a plan with {shadow_caster_passes} layers must publish every layer view"
+                    "a plan with {shadow_caster_passes} passes must publish every layer"
                 );
+                continue;
+            };
+            let Some(view) = prepared.layer_view(layer) else {
+                debug_assert!(false, "layer {layer} was published with no view");
                 continue;
             };
             let handle = match external_texture_handles.get(&view) {

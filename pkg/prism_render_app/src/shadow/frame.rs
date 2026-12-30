@@ -49,7 +49,7 @@ use super::composite::{
     ShadowAreaLight, ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan,
     ShadowFramePolicy,
 };
-use super::composite::SHADOW_TOTAL_SLOTS;
+use super::composite::{SHADOW_CASCADE_SLOTS, SHADOW_TOTAL_SLOTS};
 use super::map::ShadowMapPool;
 use crate::draw::MeshRecorder;
 use crate::{RenderPhase, RenderQueues};
@@ -79,9 +79,30 @@ impl ShadowPrepared {
     }
 
     /// Number of raster passes the caster side must insert.
+    ///
+    /// One per layer view that was actually published, so an area-only frame
+    /// pays for its area layers and not for the twelve reserved cascade layers
+    /// underneath an empty cascade reserve.
     #[must_use]
-    pub const fn pass_count(&self) -> u32 {
-        self.plan.layer_count
+    pub fn pass_count(&self) -> u32 {
+        self.layer_views.iter().filter(|view| view.is_some()).count() as u32
+    }
+
+    /// The `ordinal`-th published layer, ascending — the layer the `ordinal`-th
+    /// caster pass renders.
+    #[must_use]
+    pub fn layer_of(&self, ordinal: u32) -> Option<u32> {
+        let mut seen = 0_u32;
+        for (layer, view) in self.layer_views.iter().enumerate() {
+            if view.is_none() {
+                continue;
+            }
+            if seen == ordinal {
+                return Some(layer as u32);
+            }
+            seen += 1;
+        }
+        None
     }
 
     /// The single-layer view for `layer`, when it exists.
@@ -234,6 +255,9 @@ impl ShadowGpuResources {
 
         let mut layer_views = [None; SHADOW_TOTAL_SLOTS];
         for layer in 0..plan.layer_count.min(SHADOW_TOTAL_SLOTS as u32) {
+            if !plan.layer_occupied(layer) {
+                continue;
+            }
             layer_views[layer as usize] = pool.layer_view(layer);
         }
         let prepared = ShadowPrepared {
@@ -435,7 +459,12 @@ mod tests {
             &ShadowFramePolicy::default(),
         );
         assert!(prepared.is_active());
+        // One set of four cascades occupies the first four reserved layers; the
+        // twelve unused cascade layers above them cost no pass.
         assert_eq!(prepared.pass_count(), 4);
+        assert_eq!(prepared.layer_of(0), Some(0));
+        assert_eq!(prepared.layer_of(3), Some(3));
+        assert_eq!(prepared.layer_of(4), None);
         assert_eq!(prepared.resolution, 1024);
         assert!(prepared.texture.is_some());
         for layer in 0..4 {
@@ -446,6 +475,42 @@ mod tests {
         }
         assert_eq!(prepared.diagnostics.cascades, 4);
         assert!(!prepared.diagnostics.composite_bound_to_fallback);
+    }
+
+    #[test]
+    fn an_area_only_frame_publishes_the_reserved_layer_not_layer_zero() {
+        let device = device();
+        let queue = queue();
+        let resources = ShadowGpuResources::new();
+        resources.begin_frame(1);
+        let prepared = resources.prepare(
+            &device,
+            &queue,
+            7,
+            Vec3::new(0.0, 1.0, 0.0),
+            &[],
+            &[ShadowAreaLight {
+                center: Vec3::new(0.0, 3.0, 0.0),
+                emission_normal: Vec3::NEG_Y,
+                emitter_radius: 0.5,
+                importance: 1.0,
+                cast_shadows: true,
+            }],
+            &ShadowFramePolicy::default(),
+        );
+        assert!(prepared.is_active(), "an area light is a reason to render");
+        // The regression this guards: an area-only frame used to report a
+        // layer count of one, so the caster pass rendered layer zero and left
+        // the reserved area layer uncleared.
+        assert_eq!(prepared.pass_count(), 1);
+        assert_eq!(prepared.layer_of(0), Some(SHADOW_CASCADE_SLOTS as u32));
+        assert!(
+            prepared.layer_view(0).is_none(),
+            "no cascade layer is drawn on an area-only frame"
+        );
+        assert!(prepared.layer_view(SHADOW_CASCADE_SLOTS as u32).is_some());
+        assert_eq!(prepared.plan.layer_count, SHADOW_CASCADE_SLOTS as u32 + 1);
+        assert_eq!(prepared.diagnostics.area_slots, 1);
     }
 
     #[test]
