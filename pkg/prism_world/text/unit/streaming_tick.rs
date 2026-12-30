@@ -9,6 +9,7 @@ extern crate alloc;
 
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
+use core::convert::Infallible;
 use prism_asset::StableGuid;
 use prism_ecs::component::Component;
 use prism_ecs::entity::Entity;
@@ -20,15 +21,16 @@ use prism_scene::{
     TypedSpawnPlan,
 };
 use prism_world::{
-    ByteRange, CellPersistenceState, HlodLoadState, HlodTickConfig, HlodTickInput, ObserverPose,
-    SceneEcsHost, SceneEcsProvider, SceneHost, ScenePersistenceBatch, ScenePersistenceCapture,
-    ScenePersistenceRestoreLayout, ScenePersistenceSchema, SceneTreeKey, SceneTreeLedger,
-    StreamingCellCompletion, StreamingCellHandle, StreamingCellIo, StreamingCellPayload,
-    StreamingCellRequest, StreamingDeferralCause, StreamingDemandRules, StreamingFrameBudget,
-    StreamingIoDenial, StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig,
-    StreamingSectorState, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
-    StreamingTickPhase, StreamingTickStats, StreamingWorkDimension, TickAdmission,
-    TickAdmissionBudget, TickAdmissionDecision, TickDeferralCause, TickRequestId,
+    ByteRange, CellPersistenceState, FixedStepClock, FramePass, HlodLoadState, HlodTickConfig,
+    HlodTickInput, ObserverPose, SceneEcsHost, SceneEcsProvider, SceneHost, ScenePersistenceBatch,
+    ScenePersistenceCapture, ScenePersistenceRestoreLayout, ScenePersistenceSchema, SceneTreeKey,
+    SceneTreeLedger, SchedulerOwnedPhysics, StepIndex, StreamingCellCompletion,
+    StreamingCellHandle, StreamingCellIo, StreamingCellPayload, StreamingCellRequest,
+    StreamingDeferralCause, StreamingDemandRules, StreamingFrameBudget, StreamingIoDenial,
+    StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig, StreamingSectorState,
+    StreamingTickBudget, StreamingTickConfig, StreamingTickDriver, StreamingTickFailure,
+    StreamingTickPhase, StreamingTickStats, StreamingWorkDimension, SubStepBody, SubStepScheduler,
+    TickAdmission, TickAdmissionBudget, TickAdmissionDecision, TickDeferralCause, TickRequestId,
     TickRequestSource,
 };
 use prism_world_persist::PersistentId as WorldPersistentId;
@@ -3152,4 +3154,124 @@ fn unified_run(
         frames.push(stats);
     }
     frames
+}
+
+/// Body that routes the real streaming tick through the fixed-step scheduler.
+///
+/// Physics is owned by the scheduler ([`SchedulerOwnedPhysics`]), so the driver's
+/// phase ⑤ must stay a counter: the frame-level streaming pass is the only place
+/// that ticks, and it ticks exactly once per frame no matter how many fixed
+/// steps that frame executed.
+struct StreamingFrameBody<'host, 'ledger> {
+    driver: StreamingTickDriver<'host, 'ledger, Cells, MemoryIo, Trees>,
+    hook: SchedulerOwnedPhysics,
+    demanded: Vec<SectorId>,
+    physics: Vec<StepIndex>,
+    passes: Vec<FramePass>,
+    ticks: Vec<u64>,
+}
+
+impl SubStepBody for StreamingFrameBody<'_, '_> {
+    /// The provider error of `Cells` is `()`, the hook's is `Infallible`.
+    type Error = StreamingTickFailure<(), Infallible>;
+
+    fn physics_step(&mut self, step: StepIndex) -> Result<(), Self::Error> {
+        // A real host integrates here; the test only has to prove the callback
+        // ran once per executed step, with a usable time base.
+        self.physics.push(step);
+        Ok(())
+    }
+
+    fn streaming_pass(&mut self, pass: FramePass) -> Result<(), Self::Error> {
+        self.passes.push(pass);
+        let result = self.driver.tick(
+            &self.demanded,
+            &[],
+            NestedSpawnLimits::default(),
+            &mut self.hook,
+        );
+        match result {
+            Ok(_report) => {
+                self.ticks.push(self.driver.tick_index());
+                Ok(())
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+}
+
+/// The scheduler drives the real five-phase streaming tick once per frame while
+/// physics runs on every sub-step: a 30 fps frame yields two physics steps and
+/// one streaming tick, and the driver's phase ⑤ never steps physics itself.
+#[test]
+fn substep_scheduler_drives_the_streaming_tick_once_per_frame() {
+    let cell = sector(1);
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[cell]);
+    let driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()),
+    );
+    let mut body = StreamingFrameBody {
+        driver,
+        hook: SchedulerOwnedPhysics::default(),
+        demanded: alloc::vec![cell],
+        physics: Vec::new(),
+        passes: Vec::new(),
+        ticks: Vec::new(),
+    };
+    let mut scheduler = SubStepScheduler::new(FixedStepClock::default());
+
+    // Origin frame: no elapsed time, so neither physics nor streaming runs.
+    let origin = scheduler.advance(0, &mut body);
+    assert!(
+        origin.frame().is_some(),
+        "the origin frame must complete: {origin:?}"
+    );
+    assert!(body.physics.is_empty());
+    assert!(body.ticks.is_empty());
+
+    // Two 30 fps frames: two 60 Hz steps each, one streaming tick each.
+    let mut now = 0_u64;
+    for frame in 1..=2_u32 {
+        now += 33_333_333;
+        let outcome = scheduler.advance(now, &mut body);
+        let Some(report) = outcome.frame().copied() else {
+            return;
+        };
+        assert_eq!(report.steps_executed, 2, "30 fps is two 60 Hz steps");
+        assert_eq!(report.physics_steps, 2);
+        assert_eq!(report.streaming_passes, 1);
+        assert_eq!(body.ticks.len(), frame as usize);
+        assert_eq!(body.ticks.last(), Some(&(u64::from(frame))));
+    }
+
+    // Physics ran four times, the driver ticked twice, and phase ⑤ absorbed the
+    // two ticks without integrating anything itself.
+    assert_eq!(body.physics.len(), 4);
+    assert_eq!(body.passes.len(), 2);
+    assert_eq!(body.hook.calls(), 2);
+    assert_eq!(scheduler.clock().steps(), 4);
+    assert_eq!(scheduler.clock().accumulator_nanos(), 2);
+    assert_eq!(scheduler.clock().presentation_nanos(), 2 * 33_333_333);
+
+    // The passes saw the settled frame, and the sub-step time base is exact.
+    let Some(first_pass) = body.passes.first() else {
+        return;
+    };
+    assert_eq!(first_pass.frame, 2);
+    assert_eq!(first_pass.steps, 2);
+    // The pass sees the frame's own time base: two steps plus the carried
+    // nanosecond, i.e. exactly the timestamp that frame was advanced to.
+    assert_eq!(first_pass.presentation_nanos, 33_333_333);
+    let Some(last_step) = body.physics.last() else {
+        return;
+    };
+    assert_eq!(last_step.absolute, 3);
+    assert_eq!(last_step.start_nanos, 3 * 16_666_666);
+    assert_eq!(last_step.end_nanos(), 4 * 16_666_666);
 }

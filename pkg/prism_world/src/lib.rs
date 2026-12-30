@@ -12,6 +12,8 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod fixed_step;
+
 #[cfg(feature = "scene_host")]
 pub mod hlod_tick;
 
@@ -48,6 +50,16 @@ pub use hlod_tick::{
     TickDeferralCause, TickDeferralTotals, TickPool, TickPoolSnapshot, TickRequestId,
     TickRequestSource,
 };
+
+pub use fixed_step::{
+    step_nanos_for_rate, FixedAlpha, FixedStepAdvance, FixedStepBudget, FixedStepClock,
+    FixedStepError, FrameAbort, FramePass, FrameStepReport, InterpolationFrame, StepDrops,
+    StepIndex, SubStepBody, SubStepDomain, SubStepOutcome, SubStepScheduler, SubStepStates,
+    ALPHA_ONE, NANOS_PER_MILLI, NANOS_PER_SECOND,
+};
+
+#[cfg(feature = "scene_host")]
+pub use fixed_step::SchedulerOwnedPhysics;
 #[cfg(feature = "scene_host")]
 pub use scene_host::{
     CellPersistenceState, ResidencyBinding, SceneEcsHost, SceneEcsHostConfigError,
@@ -538,6 +550,10 @@ fn validate_residency_application<E>(
     }
     Ok(action_indices)
 }
+
+#[cfg(test)]
+#[path = "../text/unit/fixed_step.rs"]
+mod fixed_step_tests;
 
 #[cfg(test)]
 mod tests {
