@@ -42,6 +42,14 @@ pub use hlod_runtime::{
     HlodDistanceRequest, HlodRuntime, HlodRuntimeError, HlodSelection, HlodSelectionBudget,
     HlodSelectionPlan, HlodTransitionAssets, HLOD_RUNTIME_SELECTION_VERSION,
 };
+mod hlod_provider;
+pub use hlod_provider::{
+    HlodAssetKey, HlodDisplayLedger, HlodDisplayUpdate, HlodLedgerAction, HlodLedgerFrame,
+    HlodLedgerTotals, HlodLoadOutcome, HlodLoadTicket, HlodMemoryProxyReader, HlodProviderBudget,
+    HlodProviderCounters, HlodProviderError, HlodProviderUsage, HlodProxyBytes, HlodProxyHandle,
+    HlodProxyProvider, HlodProxyReadError, HlodProxyReader, HlodResidencyError,
+    HlodResidencyProvider, HlodResidentGeometry, HlodUnloadDrain, HlodUnloadOutcome,
+};
 mod sdf_local_volume;
 pub use sdf_local_volume::{WorldSdfLocalVolume, WorldSdfLocalVolumeError};
 mod sdf_objects;
@@ -91,6 +99,18 @@ pub use data_layers::{
 };
 pub use prism_world_stream::{DataLayerMask, DataLayerMaskError, MAX_DATA_LAYERS};
 #[cfg(feature = "scene_templates")]
+mod hlod_scene_provider;
+#[cfg(feature = "scene_templates")]
+pub use hlod_scene_provider::{
+    HlodSceneProxyGeometry, HlodSceneProxyMode, HlodSceneProxyRoute, HlodSceneProxySummary,
+    HlodSceneTemplateReader, HLOD_SCENE_PROXY_CODE_DEPENDENCY_MISMATCH,
+    HLOD_SCENE_PROXY_CODE_GUID_MISMATCH, HLOD_SCENE_PROXY_CODE_INVALID_TEMPLATE,
+    HLOD_SCENE_PROXY_CODE_KIND, HLOD_SCENE_PROXY_CODE_MANIFEST, HLOD_SCENE_PROXY_CODE_MIGRATION,
+    HLOD_SCENE_PROXY_CODE_PAYLOAD_LENGTH_OVERFLOW, HLOD_SCENE_PROXY_CODE_PAYLOAD_SCHEMA,
+    HLOD_SCENE_PROXY_CODE_PAYLOAD_TOO_LARGE, HLOD_SCENE_PROXY_CODE_SCHEMA,
+    HLOD_SCENE_PROXY_CODE_TEMPLATE,
+};
+#[cfg(feature = "scene_templates")]
 mod scene_template_provider;
 #[cfg(feature = "scene_templates")]
 pub use scene_template_provider::{
@@ -134,6 +154,8 @@ mod asset_container_provider;
 mod file_provider;
 #[cfg(feature = "gpu_proxy")]
 mod gpu_proxy_cell_host;
+#[cfg(feature = "streaming_tick")]
+mod hlod_tick_host;
 #[cfg(feature = "std")]
 mod io_adapter;
 mod io_preempt;
@@ -148,6 +170,10 @@ mod residency_proxy_host;
 #[cfg(feature = "std")]
 mod scheduled_io;
 #[cfg(feature = "streaming_tick")]
+pub use hlod_tick_host::{
+    HlodHostConfig, HlodHostError, HlodHostFailure, HlodHostFrame, HlodHostLoad, HlodTickHost,
+};
+#[cfg(feature = "streaming_tick")]
 mod streaming_io_adapter;
 #[cfg(feature = "tasks")]
 mod task_cell_io;
@@ -160,6 +186,15 @@ mod asset_container_provider_tests;
 mod file_provider_tests;
 #[cfg(all(test, feature = "gpu_proxy"))]
 mod gpu_proxy_cell_host_tests;
+#[cfg(test)]
+#[path = "../text/unit/hlod_provider.rs"]
+mod hlod_provider_tests;
+#[cfg(all(test, feature = "scene_templates"))]
+#[path = "../text/unit/hlod_scene_provider.rs"]
+mod hlod_scene_provider_tests;
+#[cfg(all(test, feature = "streaming_tick"))]
+#[path = "../text/unit/hlod_tick_host.rs"]
+mod hlod_tick_host_tests;
 #[cfg(test)]
 #[path = "../text/unit/io_preempt_starvation.rs"]
 mod io_preempt_starvation_tests;
