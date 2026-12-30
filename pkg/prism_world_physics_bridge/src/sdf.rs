@@ -29,13 +29,21 @@ pub use box_contact::{
     SdfBoxBatchError, SdfBoxBatchLimits, SdfBoxBatchReport, SdfBoxBody, SdfBoxContactBatch,
     SDF_BOX_QUERIES_PER_BOX,
 };
+mod contract_pair;
+pub use contract_pair::{
+    box_box_contacts, box_sphere_contacts, sphere_box_contacts, SdfPairBatchLimits,
+    SdfPairBatchReport, SdfPairBox, SdfPairCacheError, SdfPairContactBatch, SdfPairContactError,
+    SdfPairContactKind, SdfPairDescriptor, SdfPairManifold, SdfPairPoint, SdfPairShape,
+    SdfPairSphere, SDF_PAIR_MAX_CENTER_UM, SDF_PAIR_MAX_POINTS, SDF_PAIR_TOLERANCE_UM,
+    SDF_PAIR_UM_PER_M, SDF_PAIR_WORK_PER_PAIR, SDF_PAIR_WORK_PER_POINT,
+};
 mod contact_cache;
 pub use contact_cache::{
     SdfBodySleep, SdfBoxGenerateReport, SdfBroadPhaseGenerateReport, SdfContactCache,
     SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport, SdfContactGenerateReport,
     SdfContactKey, SdfContactMaterial, SdfContactSolveReport, SdfContactSolverConfig,
-    SdfOrientedContactError, SdfPersistentContact, SdfRollingConfig, SdfSleepConfig,
-    SdfSleepReport, SdfSolveOrder,
+    SdfOrientedContactError, SdfPairGenerateReport, SdfPersistentContact, SdfRollingConfig,
+    SdfSleepConfig, SdfSleepReport, SdfSolveOrder,
 };
 mod broad_phase;
 pub use broad_phase::{

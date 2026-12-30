@@ -147,8 +147,9 @@ use prism_physics_core::{
 use prism_world_residency::BrickCoord;
 
 use super::{
-    SdfBoxContactBatch, SdfBridgeError, SdfBroadPhase, SdfDistanceGradient, SdfPhysicsSnapshot,
-    SdfSphereBatchError, SdfSphereBody, SdfSphereContactBatch, WorldSdfTransform,
+    SdfBoxContactBatch, SdfBridgeError, SdfBroadPhase, SdfDistanceGradient, SdfPairCacheError,
+    SdfPairContactBatch, SdfPhysicsSnapshot, SdfSphereBatchError, SdfSphereBody,
+    SdfSphereContactBatch, WorldSdfTransform,
 };
 
 /// Hard limits for [`SdfContactCache`].
@@ -1286,6 +1287,27 @@ pub struct SdfBoxGenerateReport {
     pub max_penetration_m: f32,
 }
 
+/// Result of one [`SdfContactCache::generate_pairs`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SdfPairGenerateReport {
+    /// Pairs supplied by the batch.
+    pub pairs: usize,
+    /// Contact points emitted by the narrow phase.
+    pub contacts: usize,
+    /// Pairs that emitted at least one contact point.
+    pub pairs_with_contacts: usize,
+    /// Points that matched a resident contact.
+    pub matched: usize,
+    /// Points inserted as new resident contacts.
+    pub inserted: usize,
+    /// Resident contacts after the merge.
+    pub resident: usize,
+    /// Configured resident capacity.
+    pub capacity: usize,
+    /// Deepest penetration emitted by the narrow phase, in metres.
+    pub max_penetration_m: f32,
+}
+
 /// Persistent contact cache and minimal sequential-impulse solver.
 ///
 /// The cache owns every allocation; the hot path reuses reserved buffers.
@@ -1974,6 +1996,107 @@ impl SdfContactCache {
             },
             &mut self.staged,
         )
+    }
+
+    /// Generates rigid body pair contacts and folds them into the persistent
+    /// cache.
+    ///
+    /// May run once per tick and is mutually exclusive with [`Self::generate`]
+    /// and [`Self::generate_boxes`], exactly like those two are with each other.
+    /// Staged contacts go through the same [`stage_manifold`] pipeline as the
+    /// sphere and box paths, so warm starting, friction, sleeping and the
+    /// impulse solver are reused verbatim.
+    ///
+    /// # Key space
+    ///
+    /// A pair contact is keyed by the canonical body pair plus the pair ordinal
+    /// in the batch's sorted descriptor list (stored in the `sphere` slot of
+    /// [`SdfContactKey`]) and the point index (the `feature` slot). Every field
+    /// contact, by contrast, has the SDF world body on one side: both batches
+    /// reject a descriptor that names it, and this path re-checks it while
+    /// staging. The two key spaces are therefore disjoint, so reusing the slot
+    /// cannot alias a field contact.
+    ///
+    /// # Budgets
+    ///
+    /// The worst-case point count is checked against
+    /// [`SdfContactCacheLimits::max_contacts_per_tick`] *before* the narrow
+    /// phase runs, and the realised count is checked again before anything is
+    /// staged, so a rejected call leaves the cache, the tick state and the world
+    /// untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdfPairCacheError`] for a lifecycle violation, a narrow-phase
+    /// failure, or an exceeded contact budget.
+    pub fn generate_pairs(
+        &mut self,
+        batch: &mut SdfPairContactBatch,
+        world: &PhysicsWorld,
+    ) -> Result<SdfPairGenerateReport, SdfPairCacheError> {
+        if !self.open {
+            return Err(SdfContactCacheError::TickNotOpen.into());
+        }
+        if self.generated {
+            return Err(SdfContactCacheError::GenerateAlreadyPerformed.into());
+        }
+        let worst = batch.worst_case_contacts();
+        if worst > self.limits.max_contacts_per_tick {
+            return Err(SdfPairCacheError::ContactBudgetExceeded {
+                required: worst,
+                limit: self.limits.max_contacts_per_tick,
+            });
+        }
+        self.query.clear();
+        let narrow = batch.generate(world, &mut self.query)?;
+        if self.query.len() > self.limits.max_contacts_per_tick {
+            return Err(SdfPairCacheError::ContactBudgetExceeded {
+                required: self.query.len(),
+                limit: self.limits.max_contacts_per_tick,
+            });
+        }
+        self.stage_generated_pairs(batch, world)?;
+        self.generated = true;
+        let committed = self.commit_staged()?;
+        Ok(SdfPairGenerateReport {
+            pairs: narrow.pairs,
+            contacts: narrow.contacts,
+            pairs_with_contacts: narrow.pairs_with_contacts,
+            matched: committed.matched,
+            inserted: committed.inserted,
+            resident: self.records.len(),
+            capacity: self.limits.max_contacts,
+            max_penetration_m: narrow.max_penetration_m,
+        })
+    }
+
+    /// Stages the pair manifolds, validating both endpoints against the batch.
+    fn stage_generated_pairs(
+        &mut self,
+        batch: &SdfPairContactBatch,
+        world: &PhysicsWorld,
+    ) -> Result<(), SdfPairCacheError> {
+        let pairs = batch.pairs();
+        let world_body = batch.world_body();
+        self.staged.clear();
+        for manifold in &self.query {
+            if let Some(field) =
+                world_body.filter(|field| manifold.body_a == *field || manifold.body_b == *field)
+            {
+                return Err(SdfPairCacheError::PairIsWorldBody(field));
+            }
+            let ordinal =
+                super::contract_pair::pair_ordinal(pairs, manifold.body_a, manifold.body_b)?;
+            stage_manifold(
+                manifold,
+                ordinal,
+                world,
+                &self.materials,
+                self.default_material,
+                &mut self.staged,
+            )?;
+        }
+        Ok(())
     }
 
     /// Ingests one narrow-phase manifold, folding its points into the cache.

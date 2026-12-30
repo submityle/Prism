@@ -1956,3 +1956,1025 @@ fn contact_and_rolling_budgets_reject_before_any_write() {
     );
     braked.cache.end_tick().expect("end tick");
 }
+
+use prism_world_physics_bridge::{
+    box_box_contacts, box_sphere_contacts, sphere_box_contacts, SdfPairBatchLimits, SdfPairBox,
+    SdfPairCacheError, SdfPairContactBatch, SdfPairContactError, SdfPairContactKind,
+    SdfPairDescriptor, SdfPairShape, SdfPairSphere, SDF_PAIR_WORK_PER_PAIR,
+    SDF_PAIR_WORK_PER_POINT,
+};
+
+// ---------------------------------------------------------------------------
+// Rigid body pair narrow phase: box vs box and box vs sphere.
+// ---------------------------------------------------------------------------
+
+/// Millimetre-accurate witness tolerance for the closed-form kernels.
+const PAIR_WITNESS_M: f64 = 1.0e-9;
+/// Quantisation bound of the fixed-point classifier, in metres.
+const PAIR_QUANTUM_M: f64 = 1.0e-4;
+
+fn pair_point(point: Vec3) -> [f64; 3] {
+    [f64::from(point.x), f64::from(point.y), f64::from(point.z)]
+}
+
+fn pair_basis(rotation: Quat) -> Result<SdfFixedBasis, String> {
+    SdfFixedBasis::from_quat(rotation).map_err(|error| format!("basis: {error:?}"))
+}
+
+fn pair_box(half_mm: [u32; 3], position: Vec3, rotation: Quat) -> Result<SdfPairBox, String> {
+    let basis = pair_basis(rotation)?;
+    SdfPairBox::new(half_mm, basis, pair_point(position))
+        .map_err(|error| format!("pair box: {error:?}"))
+}
+
+fn pair_sphere(radius_mm: u32, position: Vec3) -> Result<SdfPairSphere, String> {
+    SdfPairSphere::new(radius_mm, pair_point(position))
+        .map_err(|error| format!("pair sphere: {error:?}"))
+}
+
+fn pair_dot(left: [f64; 3], right: [f64; 3]) -> f64 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+}
+
+fn pair_close(actual: f64, expected: f64, tolerance: f64, what: &str) -> Result<(), String> {
+    if (actual - expected).abs() > tolerance {
+        return Err(format!(
+            "{what}: measured {actual}, expected {expected}, tolerance {tolerance}"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a world point lies inside a placed box, allowing a slack.
+fn pair_inside(shape: &SdfPairBox, point: [f64; 3], slack_m: f64) -> bool {
+    let centre = shape.center_m();
+    let offset = [
+        point[0] - centre[0],
+        point[1] - centre[1],
+        point[2] - centre[2],
+    ];
+    let local = shape.basis().inverse_rotate(offset);
+    let half = shape.half_extents_mm();
+    (0..3).all(|axis| local[axis].abs() <= half[axis] as f64 / 1_000.0 + slack_m)
+}
+
+/// Bitwise state fingerprint: contacts, poses, plus linear and angular velocities.
+fn pair_fingerprint(
+    world: &PhysicsWorld,
+    cache: &SdfContactCache,
+    bodies: &[BodyHandle],
+) -> Vec<u64> {
+    let mut values = fingerprint(world, cache, bodies);
+    for &handle in bodies {
+        let orientation = world.bodies.orientation(handle).unwrap_or(Quat::IDENTITY);
+        for value in [orientation.x, orientation.y, orientation.z, orientation.w] {
+            values.push(u64::from(value.to_bits()));
+        }
+        let linear = world.bodies.linear_velocity(handle).unwrap_or(Vec3::ZERO);
+        let angular = world.bodies.angular_velocity(handle).unwrap_or(Vec3::ZERO);
+        for value in [
+            linear.x, linear.y, linear.z, angular.x, angular.y, angular.z,
+        ] {
+            values.push(u64::from(value.to_bits()));
+        }
+    }
+    for contact in cache.contacts() {
+        values.push(u64::from(contact.penetration().to_bits()));
+        values.push(u64::from(contact.point_a().x.to_bits()));
+        values.push(u64::from(contact.normal().y.to_bits()));
+    }
+    values
+}
+
+/// One rigid body pair scene: a static box plus dynamic boxes or spheres.
+struct PairRig {
+    world: PhysicsWorld,
+    cache: SdfContactCache,
+    batch: SdfPairContactBatch,
+    ground: BodyHandle,
+    dynamic: Vec<BodyHandle>,
+    contacts: usize,
+    penetration: f32,
+}
+
+impl PairRig {
+    fn new(
+        ground: (SdfPairShape, Vec3, Quat),
+        bodies: &[(SdfPairShape, Vec3, Quat, MassProperties)],
+        points_per_pair: usize,
+        per_tick: usize,
+        capacity: usize,
+    ) -> Result<Self, String> {
+        let mut world = empty_world();
+        let ground_handle =
+            world.spawn(BodyDesc::static_at(ground.1).with_material(PhysicsMaterial::DEFAULT));
+        if !world.bodies.set_orientation(ground_handle, ground.2) {
+            return Err("ground orientation rejected".to_owned());
+        }
+        let mut dynamic = Vec::new();
+        let mut descriptors = Vec::new();
+        for (shape, position, rotation, mass) in bodies {
+            let handle = world.spawn(
+                BodyDesc::dynamic_at(*position)
+                    .with_mass_properties(*mass)
+                    .with_material(PhysicsMaterial::DEFAULT),
+            );
+            if !world.bodies.set_orientation(handle, *rotation) {
+                return Err("body orientation rejected".to_owned());
+            }
+            dynamic.push(handle);
+            descriptors.push(SdfPairDescriptor {
+                body_a: ground_handle,
+                body_b: handle,
+                shape_a: ground.0,
+                shape_b: *shape,
+            });
+        }
+        let pairs = descriptors.len();
+        let worst_contacts = pairs * points_per_pair;
+        let worst_work = worst_contacts * SDF_PAIR_WORK_PER_POINT + pairs * SDF_PAIR_WORK_PER_PAIR;
+        let batch = SdfPairContactBatch::new(
+            &descriptors,
+            None,
+            SdfPairBatchLimits::new(pairs, points_per_pair, worst_contacts, worst_work),
+        )
+        .map_err(|error| format!("pair batch: {error:?}"))?;
+        let mut cache = SdfContactCache::new(
+            SdfContactCacheLimits::new(capacity, per_tick, 8, 8),
+            stacking_solver(8),
+            SdfContactMaterial::default(),
+        )
+        .map_err(|error| format!("cache: {error:?}"))?;
+        cache
+            .set_sleep_config(SdfSleepConfig::disabled())
+            .map_err(|error| format!("sleep config: {error:?}"))?;
+        Ok(Self {
+            world,
+            cache,
+            batch,
+            ground: ground_handle,
+            dynamic,
+            contacts: 0,
+            penetration: 0.0,
+        })
+    }
+
+    fn tick(&mut self) -> Result<usize, String> {
+        for &body in &self.dynamic {
+            let velocity = self
+                .world
+                .bodies
+                .linear_velocity(body)
+                .ok_or_else(|| "missing velocity".to_owned())?;
+            if !self
+                .world
+                .bodies
+                .set_linear_velocity(body, velocity - Vec3::Y * 9.81 * DT)
+            {
+                return Err("velocity write rejected".to_owned());
+            }
+        }
+        self.cache
+            .begin_tick()
+            .map_err(|error| format!("begin: {error:?}"))?;
+        let report = self
+            .cache
+            .generate_pairs(&mut self.batch, &self.world)
+            .map_err(|error| format!("generate: {error:?}"))?;
+        self.contacts = report.contacts;
+        self.penetration = report.max_penetration_m;
+        self.cache
+            .solve(&mut self.world, DT)
+            .map_err(|error| format!("solve: {error:?}"))?;
+        for &body in &self.dynamic {
+            integrate_pose(&mut self.world, body);
+        }
+        self.cache
+            .end_tick()
+            .map_err(|error| format!("end: {error:?}"))?;
+        Ok(report.contacts)
+    }
+
+    fn body(&self, entry: usize) -> Result<BodyHandle, String> {
+        self.dynamic
+            .get(entry)
+            .copied()
+            .ok_or_else(|| format!("entry {entry} missing"))
+    }
+
+    fn position(&self, entry: usize) -> Result<Vec3, String> {
+        let body = self.body(entry)?;
+        self.world
+            .bodies
+            .position(body)
+            .ok_or_else(|| "missing position".to_owned())
+    }
+
+    fn orientation(&self, entry: usize) -> Result<Quat, String> {
+        let body = self.body(entry)?;
+        self.world
+            .bodies
+            .orientation(body)
+            .ok_or_else(|| "missing orientation".to_owned())
+    }
+
+    fn tilt_deg(&self, entry: usize) -> Result<f32, String> {
+        Ok(Vec3::Y
+            .angle_between(self.orientation(entry)? * Vec3::Y)
+            .to_degrees())
+    }
+
+    fn angular_speed(&self, entry: usize) -> Result<f32, String> {
+        let body = self.body(entry)?;
+        Ok(self
+            .world
+            .bodies
+            .angular_velocity(body)
+            .ok_or_else(|| "missing angular velocity".to_owned())?
+            .length())
+    }
+
+    fn linear_speed(&self, entry: usize) -> Result<f32, String> {
+        let body = self.body(entry)?;
+        Ok(self
+            .world
+            .bodies
+            .linear_velocity(body)
+            .ok_or_else(|| "missing velocity".to_owned())?
+            .length())
+    }
+}
+
+#[test]
+fn pair_face_face_manifold_has_four_ordered_points() -> Result<(), String> {
+    let ground = pair_box([500, 50, 500], Vec3::new(0.0, -0.05, 0.0), Quat::IDENTITY)?;
+    let body = pair_box([100, 50, 100], Vec3::new(0.0, 0.0495, 0.0), Quat::IDENTITY)?;
+    let manifold =
+        box_box_contacts(&ground, &body).map_err(|error| format!("manifold: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::FaceFace {
+        return Err(format!(
+            "expected a face-face manifold, got {:?}",
+            manifold.kind()
+        ));
+    }
+    if manifold.count() != 4 {
+        return Err(format!(
+            "expected four contact points, got {}",
+            manifold.count()
+        ));
+    }
+    let normal = manifold.normal();
+    pair_close(normal[0], 0.0, PAIR_WITNESS_M, "normal x")?;
+    pair_close(normal[1], 1.0, PAIR_WITNESS_M, "normal y")?;
+    pair_close(normal[2], 0.0, PAIR_WITNESS_M, "normal z")?;
+    let mut quadrants = [false; 4];
+    for point in manifold.points() {
+        pair_close(point.penetration_m, 0.0005, 2.0e-5, "face penetration")?;
+        for ((left, right), direction) in point
+            .point_a_m
+            .iter()
+            .zip(point.point_b_m.iter())
+            .zip(normal.iter())
+        {
+            pair_close(
+                *left,
+                *right + point.penetration_m * *direction,
+                PAIR_QUANTUM_M,
+                "witness identity point_a = point_b + depth * normal",
+            )?;
+        }
+        if !pair_inside(&ground, point.point_a_m, PAIR_QUANTUM_M) {
+            return Err("projected witness left the ground box".to_owned());
+        }
+        if !pair_inside(&body, point.point_b_m, PAIR_QUANTUM_M) {
+            return Err("incident witness left the pushed box".to_owned());
+        }
+        let x = point.point_b_m[0];
+        let z = point.point_b_m[2];
+        if (x.abs() - 0.1).abs() > PAIR_QUANTUM_M || (z.abs() - 0.1).abs() > PAIR_QUANTUM_M {
+            return Err(format!("witness ({x}, {z}) is not a bottom-face corner"));
+        }
+        let index = usize::from(x > 0.0) + 2 * usize::from(z > 0.0);
+        quadrants[index] = true;
+    }
+    if !quadrants.iter().all(|hit| *hit) {
+        return Err("the four witnesses do not cover the four face corners".to_owned());
+    }
+
+    // Replay: the same arguments reproduce the same point order bit for bit.
+    let replay = box_box_contacts(&ground, &body).map_err(|error| format!("replay: {error:?}"))?;
+    if replay.points() != manifold.points() || replay.normal() != manifold.normal() {
+        return Err("the manifold is not reproducible for identical arguments".to_owned());
+    }
+
+    // Swapping the operands negates the normal and swaps the witnesses exactly.
+    let mirrored =
+        box_box_contacts(&body, &ground).map_err(|error| format!("mirror: {error:?}"))?;
+    if mirrored.kind() != manifold.kind() || mirrored.count() != manifold.count() {
+        return Err("the mirrored manifold changed classification or point count".to_owned());
+    }
+    for axis in 0..3 {
+        let negated = -manifold.normal()[axis];
+        if mirrored.normal()[axis].to_bits() != negated.to_bits() {
+            return Err(format!(
+                "mirrored normal axis {axis} is {:?}, expected the bitwise negation of {:?}",
+                mirrored.normal()[axis],
+                manifold.normal()[axis]
+            ));
+        }
+    }
+    for (left, right) in manifold.points().iter().zip(mirrored.points()) {
+        if left.penetration_m.to_bits() != right.penetration_m.to_bits() {
+            return Err("mirrored penetration differs".to_owned());
+        }
+        for axis in 0..3 {
+            if left.point_a_m[axis].to_bits() != right.point_b_m[axis].to_bits()
+                || left.point_b_m[axis].to_bits() != right.point_a_m[axis].to_bits()
+            {
+                return Err("mirrored witness pair does not swap exactly".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_edge_edge_manifold_witnesses_the_crossing_edges() -> Result<(), String> {
+    let rod_a = pair_box([500, 20, 20], Vec3::ZERO, Quat::IDENTITY)?;
+    let rotation = Quat::from_rotation_x(core::f32::consts::FRAC_PI_4)
+        * Quat::from_rotation_y(core::f32::consts::FRAC_PI_4)
+        * Quat::from_rotation_z(core::f32::consts::FRAC_PI_2);
+    let rod_b = pair_box(
+        [500, 20, 20],
+        Vec3::new(0.0, -0.037_878_68, 0.037_878_68),
+        rotation,
+    )?;
+    let manifold =
+        box_box_contacts(&rod_a, &rod_b).map_err(|error| format!("manifold: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::EdgeEdge {
+        return Err(format!(
+            "expected an edge-edge manifold, got {:?}",
+            manifold.kind()
+        ));
+    }
+    if manifold.count() != 1 {
+        return Err(format!(
+            "expected one contact point, got {}",
+            manifold.count()
+        ));
+    }
+    let normal = manifold.normal();
+    pair_close(normal[0], 0.0, 1.0e-4, "normal x")?;
+    pair_close(
+        normal[1],
+        -core::f64::consts::FRAC_1_SQRT_2,
+        2.0e-3,
+        "normal y",
+    )?;
+    pair_close(
+        normal[2],
+        core::f64::consts::FRAC_1_SQRT_2,
+        2.0e-3,
+        "normal z",
+    )?;
+    if (pair_dot(normal, normal) - 1.0).abs() > 1.0e-4 {
+        return Err("the edge normal is not unit length".to_owned());
+    }
+    // Geometric signature: the normal is perpendicular to both edge directions.
+    let long_b = rod_b.basis().column(0);
+    let long_b = [
+        f64::from(long_b[0]) / f64::from(SDF_ORIENTATION_ONE),
+        f64::from(long_b[1]) / f64::from(SDF_ORIENTATION_ONE),
+        f64::from(long_b[2]) / f64::from(SDF_ORIENTATION_ONE),
+    ];
+    pair_close(
+        pair_dot(normal, [1.0, 0.0, 0.0]),
+        0.0,
+        1.0e-4,
+        "normal vs rod A",
+    )?;
+    pair_close(pair_dot(normal, long_b), 0.0, 1.0e-4, "normal vs rod B")?;
+
+    let point = manifold.points()[0];
+    pair_close(point.penetration_m, 0.003, 2.0e-4, "edge penetration")?;
+    for ((left, right), direction) in point
+        .point_a_m
+        .iter()
+        .zip(point.point_b_m.iter())
+        .zip(normal.iter())
+    {
+        pair_close(
+            *left,
+            *right + point.penetration_m * *direction,
+            PAIR_QUANTUM_M,
+            "edge witness identity",
+        )?;
+    }
+    if !pair_inside(&rod_a, point.point_a_m, PAIR_QUANTUM_M) {
+        return Err("the witness on rod A left the box".to_owned());
+    }
+    if !pair_inside(&rod_b, point.point_b_m, PAIR_QUANTUM_M) {
+        return Err("the witness on rod B left the box".to_owned());
+    }
+    pair_close(
+        point.point_a_m[1],
+        -0.02,
+        PAIR_QUANTUM_M,
+        "witness on rod A y edge",
+    )?;
+    pair_close(
+        point.point_a_m[2],
+        0.02,
+        PAIR_QUANTUM_M,
+        "witness on rod A z edge",
+    )?;
+
+    let mirrored =
+        box_box_contacts(&rod_b, &rod_a).map_err(|error| format!("mirror: {error:?}"))?;
+    if mirrored.count() != 1 || mirrored.kind() != SdfPairContactKind::EdgeEdge {
+        return Err("the mirrored edge manifold changed shape".to_owned());
+    }
+    for (axis, (flipped, original)) in mirrored.normal().iter().zip(normal.iter()).enumerate() {
+        if flipped.to_bits() != (-*original).to_bits() {
+            return Err(format!("mirrored edge normal axis {axis} is not negated"));
+        }
+    }
+    let mirrored_point = mirrored.points()[0];
+    if mirrored_point.penetration_m.to_bits() != point.penetration_m.to_bits() {
+        return Err("mirrored edge penetration differs".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_corner_face_manifold_is_a_single_point() -> Result<(), String> {
+    let ground = pair_box([500, 500, 500], Vec3::ZERO, Quat::IDENTITY)?;
+    let rotation = Quat::from_rotation_arc(Vec3::new(1.0, 1.0, 1.0).normalize(), Vec3::NEG_Y);
+    let centre = Vec3::new(0.0, 0.5 + 0.1 * 3.0f32.sqrt() - 0.001, 0.0);
+    let cube = pair_box([100, 100, 100], centre, rotation)?;
+    let manifold =
+        box_box_contacts(&ground, &cube).map_err(|error| format!("manifold: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::FaceFace {
+        return Err(format!(
+            "expected a face-face manifold for a corner resting on a face, got {:?}",
+            manifold.kind()
+        ));
+    }
+    if manifold.count() != 1 {
+        return Err(format!(
+            "a single corner can only touch with one point, got {}",
+            manifold.count()
+        ));
+    }
+    let normal = manifold.normal();
+    pair_close(normal[0], 0.0, 1.0e-4, "normal x")?;
+    pair_close(normal[1], 1.0, 1.0e-4, "normal y")?;
+    pair_close(normal[2], 0.0, 1.0e-4, "normal z")?;
+    let point = manifold.points()[0];
+    pair_close(point.penetration_m, 0.001, 5.0e-5, "corner penetration")?;
+    pair_close(
+        point.point_a_m[1],
+        0.5,
+        PAIR_QUANTUM_M,
+        "witness on the face plane",
+    )?;
+    if !pair_inside(&cube, point.point_b_m, PAIR_QUANTUM_M) {
+        return Err("the corner witness left the cube".to_owned());
+    }
+    // The witness sits on a corner of the tilted cube: every local axis is extreme.
+    let centre_local = cube.center_m();
+    let offset = [
+        point.point_b_m[0] - centre_local[0],
+        point.point_b_m[1] - centre_local[1],
+        point.point_b_m[2] - centre_local[2],
+    ];
+    let local = cube.basis().inverse_rotate(offset);
+    for (axis, value) in local.iter().enumerate() {
+        if (value.abs() - 0.1).abs() > PAIR_QUANTUM_M {
+            return Err(format!(
+                "local axis {axis} is {value:?}, expected a corner at 0.1"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_box_sphere_contact_is_closed_form() -> Result<(), String> {
+    let ground = pair_box([500, 500, 500], Vec3::ZERO, Quat::IDENTITY)?;
+    let ball = pair_sphere(100, Vec3::new(0.3, 0.58, 0.2))?;
+    let manifold =
+        box_sphere_contacts(&ground, &ball).map_err(|error| format!("manifold: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::SphereFace {
+        return Err(format!(
+            "expected a sphere-face manifold, got {:?}",
+            manifold.kind()
+        ));
+    }
+    if manifold.count() != 1 {
+        return Err(format!(
+            "expected one contact point, got {}",
+            manifold.count()
+        ));
+    }
+    let normal = manifold.normal();
+    pair_close(normal[0], 0.0, PAIR_WITNESS_M, "normal x")?;
+    pair_close(normal[1], 1.0, PAIR_WITNESS_M, "normal y")?;
+    pair_close(normal[2], 0.0, PAIR_WITNESS_M, "normal z")?;
+    let point = manifold.points()[0];
+    // Centre 0.08 m above the top face, radius 0.1 m: depth = radius - gap.
+    pair_close(
+        point.penetration_m,
+        0.02,
+        PAIR_WITNESS_M,
+        "closed-form depth",
+    )?;
+    pair_close(
+        point.point_a_m[0],
+        0.3,
+        PAIR_WITNESS_M,
+        "witness on the box x",
+    )?;
+    pair_close(
+        point.point_a_m[1],
+        0.5,
+        PAIR_WITNESS_M,
+        "witness on the box y",
+    )?;
+    pair_close(
+        point.point_a_m[2],
+        0.2,
+        PAIR_WITNESS_M,
+        "witness on the box z",
+    )?;
+    pair_close(point.point_b_m[0], 0.3, PAIR_WITNESS_M, "sphere witness x")?;
+    pair_close(point.point_b_m[1], 0.48, PAIR_WITNESS_M, "sphere witness y")?;
+    pair_close(point.point_b_m[2], 0.2, PAIR_WITNESS_M, "sphere witness z")?;
+
+    let mirrored =
+        sphere_box_contacts(&ball, &ground).map_err(|error| format!("mirror: {error:?}"))?;
+    for (axis, (flipped, original)) in mirrored.normal().iter().zip(normal.iter()).enumerate() {
+        if flipped.to_bits() != (-*original).to_bits() {
+            return Err(format!("mirrored sphere normal axis {axis} is not negated"));
+        }
+    }
+    for (axis, (swapped, original)) in mirrored.points()[0]
+        .point_a_m
+        .iter()
+        .zip(point.point_b_m.iter())
+        .enumerate()
+    {
+        if swapped.to_bits() != original.to_bits() {
+            return Err(format!(
+                "mirrored sphere manifold did not swap witness axis {axis}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_box_sphere_interior_depth_is_distance_plus_radius() -> Result<(), String> {
+    let ground = pair_box([500, 500, 500], Vec3::ZERO, Quat::IDENTITY)?;
+    let ball = pair_sphere(100, Vec3::new(0.0, 0.2, 0.0))?;
+    let manifold =
+        box_sphere_contacts(&ground, &ball).map_err(|error| format!("manifold: {error:?}"))?;
+    if manifold.kind() != SdfPairContactKind::SphereInterior {
+        return Err(format!(
+            "expected the interior branch for a contained centre, got {:?}",
+            manifold.kind()
+        ));
+    }
+    if manifold.count() != 1 {
+        return Err(format!(
+            "expected one contact point, got {}",
+            manifold.count()
+        ));
+    }
+    let normal = manifold.normal();
+    pair_close(normal[0], 0.0, PAIR_WITNESS_M, "interior normal x")?;
+    pair_close(normal[1], 1.0, PAIR_WITNESS_M, "interior normal y")?;
+    pair_close(normal[2], 0.0, PAIR_WITNESS_M, "interior normal z")?;
+    let point = manifold.points()[0];
+    // 0.2 m above the centre: 0.3 m from the top face, plus the 0.1 m radius.
+    pair_close(point.penetration_m, 0.4, PAIR_WITNESS_M, "interior depth")?;
+    pair_close(
+        point.point_a_m[1],
+        0.5,
+        PAIR_WITNESS_M,
+        "nearest face witness",
+    )?;
+    pair_close(
+        point.point_b_m[1],
+        0.1,
+        PAIR_WITNESS_M,
+        "sphere surface witness",
+    )?;
+
+    // Degenerate tie: a centre exactly at the box centre is finite and resolved.
+    let centred = pair_sphere(100, Vec3::ZERO)?;
+    let tie = box_sphere_contacts(&ground, &centred).map_err(|error| format!("tie: {error:?}"))?;
+    if tie.kind() != SdfPairContactKind::SphereInterior || tie.count() != 1 {
+        return Err("the centred sphere did not take the interior branch".to_owned());
+    }
+    let tie_point = tie.points()[0];
+    if !tie_point.penetration_m.is_finite() || tie_point.penetration_m <= 0.0 {
+        return Err(format!(
+            "the centred sphere produced depth {:?}",
+            tie_point.penetration_m
+        ));
+    }
+    pair_close(
+        tie_point.penetration_m,
+        0.6,
+        PAIR_WITNESS_M,
+        "centred depth",
+    )?;
+    pair_close(tie.normal()[0], 1.0, PAIR_WITNESS_M, "centred normal x")?;
+    pair_close(tie.normal()[1], 0.0, PAIR_WITNESS_M, "centred normal y")?;
+    pair_close(
+        tie_point.point_a_m[0],
+        0.5,
+        PAIR_WITNESS_M,
+        "centred face witness",
+    )?;
+    Ok(())
+}
+
+fn pair_rest_scene() -> (
+    (SdfPairShape, Vec3, Quat),
+    (SdfPairShape, Vec3, Quat, MassProperties),
+) {
+    (
+        (
+            SdfPairShape::Box {
+                half_extents_mm: [500, 50, 500],
+            },
+            Vec3::new(0.0, -0.05, 0.0),
+            Quat::IDENTITY,
+        ),
+        (
+            SdfPairShape::Box {
+                half_extents_mm: [100, 50, 100],
+            },
+            Vec3::new(0.0, 0.0495, 0.0),
+            Quat::IDENTITY,
+            box_mass(Vec3::new(0.1, 0.05, 0.1)),
+        ),
+    )
+}
+
+fn pair_roll_scene() -> (
+    (SdfPairShape, Vec3, Quat),
+    (SdfPairShape, Vec3, Quat, MassProperties),
+) {
+    (
+        (
+            SdfPairShape::Box {
+                half_extents_mm: [2_000, 50, 500],
+            },
+            Vec3::new(0.0, -0.05, 0.0),
+            Quat::IDENTITY,
+        ),
+        (
+            SdfPairShape::Sphere { radius_mm: 100 },
+            Vec3::new(-1.0, 0.099, 0.0),
+            Quat::IDENTITY,
+            sphere_mass(0.1),
+        ),
+    )
+}
+
+#[test]
+fn pair_face_face_rest_holds_four_points_for_240_ticks() -> Result<(), String> {
+    let (ground, body) = pair_rest_scene();
+    let mut rig = PairRig::new(ground, &[body], 4, 4, 8)?;
+    let mut minimum = usize::MAX;
+    let mut deepest = 0.0f32;
+    let mut worst_tilt = 0.0f32;
+    for _ in 0..240 {
+        let contacts = rig.tick()?;
+        minimum = minimum.min(contacts);
+        deepest = deepest.max(rig.penetration);
+        worst_tilt = worst_tilt.max(rig.tilt_deg(0)?);
+    }
+    if minimum < 4 {
+        return Err(format!(
+            "the resting face dropped to {minimum} contact points over 240 ticks"
+        ));
+    }
+    let tilt = rig.tilt_deg(0)?;
+    if tilt >= 0.01 {
+        return Err(format!(
+            "the resting face tilted {tilt} deg (worst {worst_tilt} deg)"
+        ));
+    }
+    if deepest >= 0.002 {
+        return Err(format!("the resting face sank {deepest} m"));
+    }
+    let height = rig.position(0)?.y;
+    if (height - 0.05).abs() >= 0.002 {
+        return Err(format!("the resting box settled at y = {height}"));
+    }
+    let speed = rig.linear_speed(0)?;
+    if speed >= 1.0e-3 {
+        return Err(format!("the resting box still drifts at {speed} m/s"));
+    }
+    let spin = rig.angular_speed(0)?;
+    if spin >= 1.0e-2 {
+        return Err(format!("the resting box still spins at {spin} rad/s"));
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_single_point_control_cannot_hold_the_face() -> Result<(), String> {
+    let (ground, body) = pair_rest_scene();
+    let mut rig = PairRig::new(ground, &[body], 4, 4, 8)?;
+    for _ in 0..240 {
+        rig.tick()?;
+    }
+    let multi_tilt = rig.tilt_deg(0)?;
+    let multi_spin = rig.angular_speed(0)?;
+
+    let (ground, body) = pair_rest_scene();
+    let mut control = PairRig::new(ground, &[body], 1, 1, 8)?;
+    let mut control_points = 0usize;
+    for _ in 0..240 {
+        control_points = control.tick()?;
+    }
+    let control_tilt = control.tilt_deg(0)?;
+    let control_spin = control.angular_speed(0)?;
+    if control_points != 1 {
+        return Err(format!(
+            "the capped control emitted {control_points} points instead of one"
+        ));
+    }
+    if control_tilt <= 1.0 {
+        return Err(format!(
+            "the single-point control only tilted {control_tilt} deg (four points: {multi_tilt} deg)"
+        ));
+    }
+    if control_spin <= 0.1 {
+        return Err(format!(
+            "the single-point control only spun at {control_spin} rad/s (four points: {multi_spin} rad/s)"
+        ));
+    }
+    if control_tilt <= 100.0 * multi_tilt.max(1.0e-6) {
+        return Err(format!(
+            "the single-point tilt {control_tilt} deg did not separate from {multi_tilt} deg"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_box_sphere_rest_keeps_one_point_and_holds_height() -> Result<(), String> {
+    let (ground, ball) = pair_roll_scene();
+    let mut rig = PairRig::new(ground, &[ball], 4, 4, 8)?;
+    let mut deepest = 0.0f32;
+    for _ in 0..120 {
+        let contacts = rig.tick()?;
+        if contacts != 1 {
+            return Err(format!(
+                "a resting sphere reported {contacts} contact points"
+            ));
+        }
+        deepest = deepest.max(rig.penetration);
+    }
+    if deepest >= 0.002 {
+        return Err(format!("the resting sphere sank {deepest} m"));
+    }
+    let position = rig.position(0)?;
+    if (position.y - 0.1).abs() >= 0.0015 {
+        return Err(format!("the resting sphere floats at y = {}", position.y));
+    }
+    if (position.x + 1.0).abs() >= 1.0e-3 || position.z.abs() >= 1.0e-3 {
+        return Err(format!(
+            "the resting sphere drifted to ({}, {}, {})",
+            position.x, position.y, position.z
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_box_sphere_rolls_under_friction() -> Result<(), String> {
+    let (ground, ball) = pair_roll_scene();
+    let mut rig = PairRig::new(ground, &[ball], 4, 4, 8)?;
+    let body = rig.body(0)?;
+    if !rig
+        .world
+        .bodies
+        .set_linear_velocity(body, Vec3::new(1.0, 0.0, 0.0))
+    {
+        return Err("velocity write rejected".to_owned());
+    }
+    let start = rig.position(0)?.x;
+    for _ in 0..120 {
+        let contacts = rig.tick()?;
+        if contacts != 1 {
+            return Err(format!(
+                "the rolling sphere lost contact ({contacts} points)"
+            ));
+        }
+    }
+    let travelled = rig.position(0)?.x - start;
+    let spin = rig.angular_speed(0)?;
+    let speed = rig.linear_speed(0)?;
+    if travelled <= 0.3 {
+        return Err(format!("the sphere only travelled {travelled} m"));
+    }
+    if spin <= 0.5 {
+        return Err(format!("friction did not spin the sphere up: {spin} rad/s"));
+    }
+    // Pure rolling: the contact-speed of a 100 mm sphere is `omega * r`.
+    let contact_speed = spin * 0.1;
+    if (speed - contact_speed).abs() > 0.01 {
+        return Err(format!(
+            "the sphere slips: translation {speed} m/s against rolling {contact_speed} m/s"
+        ));
+    }
+    Ok(())
+}
+
+fn run_pair_replay() -> Result<Vec<Vec<u64>>, String> {
+    let ground = (
+        SdfPairShape::Box {
+            half_extents_mm: [500, 50, 500],
+        },
+        Vec3::new(0.0, -0.05, 0.0),
+        Quat::IDENTITY,
+    );
+    let tilt = Quat::from_rotation_z(3.0f32.to_radians());
+    let body = (
+        SdfPairShape::Box {
+            half_extents_mm: [100, 50, 100],
+        },
+        Vec3::new(0.0, 0.06, 0.0),
+        tilt,
+        box_mass(Vec3::new(0.1, 0.05, 0.1)),
+    );
+    let mut rig = PairRig::new(ground, &[body], 4, 4, 8)?;
+    let mut trace = Vec::new();
+    for _ in 0..120 {
+        rig.tick()?;
+        trace.push(pair_fingerprint(&rig.world, &rig.cache, &rig.dynamic));
+    }
+    Ok(trace)
+}
+
+#[test]
+fn pair_ticks_are_bitwise_reproducible() -> Result<(), String> {
+    let first = run_pair_replay()?;
+    let second = run_pair_replay()?;
+    if first.len() != second.len() {
+        return Err("the two replays produced different tick counts".to_owned());
+    }
+    for (tick, (left, right)) in first.iter().zip(second.iter()).enumerate() {
+        if left != right {
+            return Err(format!(
+                "tick {tick} diverged: {} values against {} values",
+                left.len(),
+                right.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pair_budgets_reject_before_any_write() -> Result<(), String> {
+    let (ground_shape, body_shape) = (
+        SdfPairShape::Box {
+            half_extents_mm: [500, 50, 500],
+        },
+        SdfPairShape::Box {
+            half_extents_mm: [100, 50, 100],
+        },
+    );
+    let rig = PairRig::new(
+        (ground_shape, Vec3::new(0.0, -0.05, 0.0), Quat::IDENTITY),
+        &[(
+            body_shape,
+            Vec3::new(0.0, 0.0495, 0.0),
+            Quat::IDENTITY,
+            box_mass(Vec3::new(0.1, 0.05, 0.1)),
+        )],
+        4,
+        4,
+        8,
+    )?;
+    let descriptors = [SdfPairDescriptor {
+        body_a: rig.ground,
+        body_b: rig.dynamic[0],
+        shape_a: ground_shape,
+        shape_b: body_shape,
+    }];
+    let build = |limits: SdfPairBatchLimits| SdfPairContactBatch::new(&descriptors, None, limits);
+
+    // One pair, four points and 36 work units is exactly the admitted envelope.
+    let admitted = build(SdfPairBatchLimits::new(1, 4, 4, 36));
+    if admitted.is_err() {
+        return Err(format!(
+            "the admitted envelope was rejected: {:?}",
+            admitted.err()
+        ));
+    }
+
+    match build(SdfPairBatchLimits::new(0, 4, 4, 36)) {
+        Err(SdfPairContactError::PairLimitExceeded { required, limit }) => {
+            if (required, limit) != (1, 0) {
+                return Err(format!("pair limit reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("pair limit: {:?}", other.err())),
+    }
+    match build(SdfPairBatchLimits::new(1, 4, 3, 36)) {
+        Err(SdfPairContactError::ContactLimitExceeded { required, limit }) => {
+            if (required, limit) != (4, 3) {
+                return Err(format!("contact limit reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("contact limit: {:?}", other.err())),
+    }
+    match build(SdfPairBatchLimits::new(1, 4, 4, 35)) {
+        Err(SdfPairContactError::WorkLimitExceeded { required, limit }) => {
+            if (required, limit) != (36, 35) {
+                return Err(format!("work limit reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("work limit: {:?}", other.err())),
+    }
+
+    // Per-tick budget: one point below the worst case is refused before staging.
+    let (ground, body) = pair_rest_scene();
+    let mut tight = PairRig::new(ground, &[body], 4, 3, 8)?;
+    let before = pair_fingerprint(&tight.world, &tight.cache, &tight.dynamic);
+    tight
+        .cache
+        .begin_tick()
+        .map_err(|error| format!("begin: {error:?}"))?;
+    match tight.cache.generate_pairs(&mut tight.batch, &tight.world) {
+        Err(SdfPairCacheError::ContactBudgetExceeded { required, limit }) => {
+            if (required, limit) != (4, 3) {
+                return Err(format!(
+                    "per-tick budget reported {required} against {limit}"
+                ));
+            }
+        }
+        other => return Err(format!("per-tick budget: {:?}", other.err())),
+    }
+    if pair_fingerprint(&tight.world, &tight.cache, &tight.dynamic) != before {
+        return Err("a rejected per-tick generation mutated the cache or the world".to_owned());
+    }
+    if !tight.cache.is_tick_open() {
+        return Err("a rejected per-tick generation closed the tick".to_owned());
+    }
+    tight
+        .cache
+        .end_tick()
+        .map_err(|error| format!("end: {error:?}"))?;
+
+    // Resident capacity: four resident contacts plus four new ones needs eight.
+    let (ground, body) = pair_rest_scene();
+    let mut crowded = PairRig::new(ground, &[body], 4, 4, 4)?;
+    crowded.tick()?;
+    let extra = crowded.world.spawn(
+        BodyDesc::dynamic_at(Vec3::new(0.0, 0.0495, 0.0))
+            .with_mass_properties(box_mass(Vec3::new(0.1, 0.05, 0.1)))
+            .with_material(PhysicsMaterial::DEFAULT),
+    );
+    let second = [SdfPairDescriptor {
+        body_a: crowded.ground,
+        body_b: extra,
+        shape_a: ground_shape,
+        shape_b: body_shape,
+    }];
+    let mut second_batch =
+        SdfPairContactBatch::new(&second, None, SdfPairBatchLimits::new(1, 4, 4, 36))
+            .map_err(|error| format!("second batch: {error:?}"))?;
+    crowded
+        .cache
+        .begin_tick()
+        .map_err(|error| format!("begin: {error:?}"))?;
+    let before = pair_fingerprint(&crowded.world, &crowded.cache, &crowded.dynamic);
+    match crowded
+        .cache
+        .generate_pairs(&mut second_batch, &crowded.world)
+    {
+        Err(SdfPairCacheError::Cache(SdfContactCacheError::ContactCapacityExceeded {
+            required,
+            limit,
+        })) => {
+            if (required, limit) != (8, 4) {
+                return Err(format!("capacity reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("capacity: {:?}", other.err())),
+    }
+    if pair_fingerprint(&crowded.world, &crowded.cache, &crowded.dynamic) != before {
+        return Err("a rejected capacity generation mutated the cache or the world".to_owned());
+    }
+    Ok(())
+}

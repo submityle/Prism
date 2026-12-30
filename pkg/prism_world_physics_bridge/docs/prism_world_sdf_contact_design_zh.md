@@ -430,3 +430,148 @@ prism_world_physics_bridge -- --check` 干净；`cargo clippy -p prism_world_phy
    算力矩，新接触的法向冲量为 0，滚动通道整个 tick 都失效。
 6. **预算预检放在窄相位之前**：`ContactBudgetExceeded` 用 `worst_case_contacts()`（盒数 × 每盒上限），
    宁可误拒也不半途写世界；滚动预算预检放在 `solve_boxes` 入口，避免「解了一半才发现超限」。
+
+## 16. 刚体对刚体：盒-盒 SAT + 参考面裁剪、盒-球闭合形式
+
+### 16.1 问题
+
+到 §15 为止窄相位只有「盒 vs SDF 场」一条路：盒的 5 次场查询给出支撑面 4 角。两个**刚体**之间的
+接触（堆叠底盒、斜靠、球压盒）没有任何路径，只能退化到 `prism_physics_core::cuboid_cuboid`（浮点、
+无预算、无持久键）。本节点补齐刚体对刚体窄相位，并把它接进同一套 `SdfContactCache` 生命周期。
+
+### 16.2 盒-盒：15 轴 SAT + 参考面 + 侧平面裁剪
+
+两个有朝向盒 A、B（世界中心 `d = c_B − c_A`，列向量基 `c_k`，半长 `h_k`）先做分离轴测试。任意
+候选轴 `u` 上
+
+```
+sep(u) = |d · u| − r_A(u) − r_B(u),        r(u) = Σ_k h_k |u · c_k|
+```
+
+`sep > τ`（`τ = SDF_PAIR_TOLERANCE_UM = 100 µm`）即分离。候选轴 15 条：6 条面轴 `±c_k`，9 条棱轴
+`c_i^A × c_j^B`（长度小于 `1e-3` 视作平行跳过）。判定全整数：`u` 是 Q16.16，`d`、`h` 是整数微米，
+中间量 `i128`，比较前不引入浮点。
+
+**为什么必须 15 轴**：只用 6 条面轴会把「两杆斜交」判成接触（棱-棱场景面轴 `sep` 比真实值深 0.3527 m），
+接触点将落在空格里。
+
+选定轴后按「面轴 / 棱轴」分派：
+
+* **参考面路径**。取 `sep` 最负的**面轴**（深穿透时它给出正确的法线方向与面面积，棱轴在深穿透下
+  会给出退化法线）。外向法线 `n` 由参考盒的列与 `sign(d · c_k^ref)` 决定，整体朝向另一盒；入射面
+  取 6 个面中 `n · (s c_m^inc)` 最小者（最反向），得到入射四边形 4 角 `v_j`。
+* **侧平面裁剪**（Sutherland–Hodgman）。参考面 4 条侧边给出 4 个半空间，保留
+  `(v − c_ref) · (±c_p^ref) ≤ h_p^ref` 的点，逐个平面裁剪多边形；点跨平面时插值出交点并按顺序写入。
+* **穿透深度与 witness**。`p(v) = h_k^ref − (v − c_ref) · n`，保留 `p ≥ −τ`。接触点
+  `point_a = v + p·n`、`point_b = v`（参考盒是 A 时；参考盒是 B 时两者互换、法线取反）。
+* **点数与顺序**。裁剪后点数可能 > 4，按 `p` 降序取前 4，再按参考面两个切向坐标
+  `(s_0, s_1)` 字典序重排，得到与姿态无关的规范顺序（同一姿态两次调用逐位一致，换序调用只取反
+  法线、精确互换 witness）。
+* **裁剪为空时**回退未裁剪的入射四边形，保证退化姿态仍有接触（不致丢点）。
+
+* **棱-棱路径**。`n` 取该棱轴，并按 `(c_hi − c_lo) · n ≥ 0` 定向（叉积本身没有符号偏好，不定向
+  会让同一对盒正反两次调用给出同向法线）。两侧各取「沿 `n` 的极值角点」在其棱轴上的投影作为线段
+  端点，用标准线段-线段最近点（分母 `1 − (u·v)²` 保护到 `1e-9`）得到 `p_A`、`p_B`，
+  `mid = (p_A + p_B)/2`、`p = −sep`、`point_a = mid + (p/2)n`、`point_b = mid − (p/2)n`。
+
+**对称性**：`box_box_contacts` 先按 `(center, half_extents, basis)` 的规范序比较两个盒；顺序相反时
+调用同一内核后整体 `reversed()`（法线逐位取反、witness 逐位互换、深度不动）。因此「A→B / B→A 法线
+取反、深度相同」是构造性成立，不靠容差。
+
+### 16.3 盒-球：闭合形式与球心在盒内的退化
+
+球心 `c`，盒局部系下 `local = B^T (c − c_box)`，最近点 `q_i = clamp(local_i, −h_i, h_i)`：
+
+* **球心在盒外**（`|local_i| > h_i` 存在）：`δ = local − q`、`D = |δ|`、`n_local = δ / D`、
+  深度 `p = r − D`；`p ≤ 0` 即分离。
+* **球心在盒内**：取 `k = argmax_i (h_i − |local_i|)`（等值时取最小轴号，保证确定性），
+  `n_local = sign(local_k) · e_k`、`p = (h_k − |local_k|) + r`。深度是「到最近面的距离 + 半径」，
+  不是 0，也不是 NaN；球心正好在盒心时 `local = 0`，`sign(0) = +1` → 法线 `(1,0,0)`，深度
+  `h_0 + r`，仍然可复现。
+
+法线由盒指向球，`point_a` 在盒表面（`c_box + B(n_local · h)`）、`point_b = c − n·r`。
+`sphere_box_contacts` = 内核结果 `reversed()`。
+
+### 16.4 定点与误差界
+
+SAT 判定、参考面选择、棱轴定向全在整数域：中心与半长是**整数微米**（`SDF_PAIR_UM_PER_M = 1_000_000`），
+轴向基是 Q16.16（`SDF_ORIENTATION_ONE = 65_536`），点积 `i64`、深穿透比较 `i128`。裁剪与 witness
+投影用 `f64`（多边形插值没有整数闭式），随后量化回微米整数。
+
+误差界：中心/半长各 ≤ 0.5 µm（入口一次量化），方向 ≤ 7.6e-6 rad（Q16.16 步长），裁剪插值 ≤ 1e-12 m。
+于是单点穿透误差 ≤ 2 µm，远小于 `τ = 100 µm` 与缓存 `-1e-4` 的穿透门限，不会把「刚好接触」判成
+分离或反过来。`ContactManifold` 边界上才降到 `f32`（1e-7 相对误差，与既有球路径一致）。
+
+### 16.5 键设计：为什么不与 SDF 场接触冲突
+
+`SdfContactKey { body_a, body_b, sphere, feature }` 早已存在，本轮不扩字段：
+
+* `body_a / body_b` 仍是规范化的 `(index, generation)` 对；
+* `sphere` 槽放**规范化后的 pair ordinal**（批次内按 `(body 对)` 排序后的下标）；
+* `feature` 槽放 manifold 内的点序（与球路径同义）。
+
+不相交论证：场接触的**一端必是 SDF 世界体**——球批与盒批在构造期就拒绝 `body == world_body`，
+`generate_pairs` 在 staging 期再查一次（`PairIsWorldBody`）。刚体对接触的两端都来自 pair 列表，
+且同样被禁止等于世界体。因此「两端都不是世界体」与「一端是世界体」是两个互斥的键空间，复用
+`sphere` 槽不可能 alias 到任何场接触。ordinal 由 `pair_ordinal()` 用 `(body 对)` 二元查表得到，
+与描述符顺序无关（描述符重排后键不变，暖启动仍能匹配）。
+
+### 16.6 生命周期与预算
+
+`SdfPairContactBatch::new` 只做校验与排序，`generate(world, &mut Vec<ContactManifold>)` 先写私有
+scratch、全部成功后一次性 `extend`（失败不留半截写）。缓存侧 `SdfContactCache::generate_pairs`
+复用既有的 `open / generated` 状态机、`stage_manifold`、`commit_staged` 与同一个求解器：暖启动、
+库仑摩擦、岛级休眠、位置修正全部原样生效，没有第二套求解器。
+
+fail-closed 的五个维度：`max_pairs`、`max_contacts`（最坏点数，窄相位之前）、`max_work`、
+`max_contacts_per_tick`（同样在窄相位之前，用 `worst_case_contacts()`）、常驻容量
+`max_contacts`（在 `commit_staged` 写入前）。`max_points_per_pair` 不拒绝而是**按深度截断**
+（保最深 N 点、保持规范序），这样「只取最深 1 点」的对照组与正式路径共享全部代码，唯一差异是点数。
+
+错误类型独立：`SdfPairContactError`（形状、端点、预算、非有限状态）与
+`SdfPairCacheError { Cache, Pair, ContactBudgetExceeded, UnknownPair, PairIsWorldBody }`，
+用 `From` 映射到既有 `SdfContactCacheError` / `SdfBoxBatchError`，不扩既有枚举。
+
+### 16.7 验证证据（真实执行，2026-12-30）
+
+`cargo test -p prism_world_physics_bridge --offline`：9 个 suite 共 **103 项 + 1 doctest** 全绿
+（`sdf_contact_cache` 22 → **33** 项，新增 11 项），1 项既有 wall-clock 基准仍 `ignore`。
+`cargo fmt -p prism_world_physics_bridge -- --check` 干净；`cargo clippy -p prism_world_physics_bridge
+--all-targets --no-deps --offline -- -D warnings` 只剩既有 7 条：4×`std_instead_of_alloc`
+（`sphere_batch.rs:4`、`sphere_batch.rs:376`、`sdf.rs:506`、`lib.rs:42`）与 3×`collapsible_if`
+（`lib.rs:332`、`lib.rs:447`、`sdf.rs:480`），本轮新增/改动文件 0 条。（`lib.rs` 的行号相对 §15
+整体 +7，因为新加的 `pub use sdf::{…}` 语句被 `cargo fmt` 归到文件头部的 use 组里；测试目标另有
+3 条既有告警：`sdf_contact_cache.rs:838` 的未用方法、`:995` 的 `contains()` 建议、`:1316` 的未读字段，
+都不在本轮改动范围内。）下面数字均来自测试真实断言（`dt = 1/60 s`，`stacking_solver(8)`，休眠关闭）：
+
+| 场景 | 观测 |
+| --- | --- |
+| 盒-盒面-面静止 240 tick（盒 `[100,50,100]` mm/2 kg，地面盒 `[500,50,500]` mm） | 每 tick 接触点 **4**（`min_contacts = 4`）、倾角 **0.000e0°**、穿透 **5.000e-4 m** 恒定、y = **0.049500**、末速 **3.953e-9 m/s**、`|ω| = 7.761e-8 rad/s`、常驻 4 条 |
+| 同场景 1 点对照（`max_points_per_pair = 1`） | 倾角 **4.540°**、`|ω| = 4.538 rad/s`、y = **0.044450**（下沉 5.05 mm）、常驻 1 条 |
+| 棱-棱（两杆 `[500,20,20]` mm，B 绕 X/Y/Z 复合旋转，中心 `(0,−0.037879,0.037879)`） | 1 点、法线 `(0, −0.7071, 0.7071)`（垂直两杆各 1e-4 内）、穿透 **0.003 m**（±2e-4）、witness `(0,−0.02,0.02)` 落在 rod A 的棱上；换序法线逐位取反、witness 逐位互换、深度 `to_bits()` 相同 |
+| 角-面（`[100,100,100]` mm 立方体沿 `(1,1,1) → −Y` 落在大盒 y = 0.5） | 1 点、法线 `(0,1,0)`、穿透 **0.001 m**、`point_a.y = 0.5`、`point_b` 三个局部轴 `|l| = 0.1`（真角点） |
+| 盒-球闭合形式（盒 `[500,500,500]` mm，球 r = 100 mm @ `(0.3,0.58,0.2)`） | 1 点、穿透 **0.02 m**、`point_a = (0.3,0.5,0.2)`、`point_b = (0.3,0.48,0.2)`（1e-9）、换序法线取反且 witness 互换 |
+| 球心在盒内（球 @ `(0,0.2,0)`） | `SphereInterior`、穿透 **0.4 m** = 0.3 + 0.1、法线 `(0,1,0)`；球心正好在盒心（全局并列）→ 轴 0、法线 `(1,0,0)`、穿透 **0.6 m**，有限非 NaN |
+| 盒-球静止 120 tick | 穿透 **1.000e-3 m** 恒定、y = **0.099000** 不漂移 |
+| 盒-球滚动 120 tick（v₀ = 1 m/s） | 位移 **1.4347 m**、`|ω| = 7.1428 rad/s`、v = **0.7143 m/s** = ω·r（纯滚动）且 = **5/7 v₀**（滑→滚解析值） |
+| 确定性 | 同场景 120 tick 两遍，逐 tick 位姿/速度/法线/穿透 `to_bits()` 全等 |
+| 预算 fail-closed | `max_pairs 1→0`、`max_contacts 4→3`、`max_work 36→35`、每 tick 接触 `4→3`、常驻容量 `4→3`（二次批次需 8）全部被拒，且 5 次被拒后世界 fingerprint 不变、tick 仍 open |
+
+### 16.8 未覆盖项与决策
+
+未覆盖：球-球（`UnsupportedShapePair`，显式报错而非静默）；凸多面体一般化（只做盒与球）；ECS
+自动注册（调用方仍需自己建 `SdfPairDescriptor`）；GPU physics；`cuboid_cuboid` 的 `retain_deepest`
+风格与本次截断策略未合并（两条路径各自独立，core 侧未改动）。
+
+决策点：
+
+1. **15 轴 SAT 而非 8 角采样**：角点包含测试在面-面接触会丢点（面中心无角点），且点数随姿态跳变，
+   暖启动键会抖。15 轴给出面/棱/角三类接触的判定与法线，代价是每对 ~O(100) 次整数比较。
+2. **棱轴只在比最优面轴深 `bias` 时胜出**：`bias = max_half/1000 + τ`。深穿透时棱轴会给出与几何
+   不符的斜法线，用 bias 让面轴优先；浅穿透时棱轴才接管（棱-棱场景比最优面轴深 0.3527 m）。
+3. **裁剪后的规范序按切向坐标字典序**，不是按生成顺序：Sutherland–Hodgman 的写入顺序依赖裁剪
+   平面顺序，切向字典序与姿态连续，保证同一姿态重复调用逐位一致。
+4. **`max_points_per_pair` 截断而非拒绝**：拒绝会让「1 点对照」跑不起来；而总点数（`max_contacts`）
+   与每 tick 点数仍在窄相位之前 fail-closed，安全性没有让步。
+5. **键复用 `sphere` 槽放 pair ordinal**：新增字段会改 `SdfContactKey` 的布局与所有既有键，且
+   「一端必是世界体」的互斥性已经足够强；ordinal 走 `(body 对)` 查表，与描述符顺序解耦。

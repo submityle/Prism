@@ -13,6 +13,13 @@
 mod sdf;
 
 pub use sdf::{
+    box_box_contacts, box_sphere_contacts, sphere_box_contacts, SdfPairBatchLimits,
+    SdfPairBatchReport, SdfPairBox, SdfPairCacheError, SdfPairContactBatch, SdfPairContactError,
+    SdfPairContactKind, SdfPairDescriptor, SdfPairGenerateReport, SdfPairManifold, SdfPairPoint,
+    SdfPairShape, SdfPairSphere, SDF_PAIR_MAX_CENTER_UM, SDF_PAIR_MAX_POINTS,
+    SDF_PAIR_TOLERANCE_UM, SDF_PAIR_UM_PER_M, SDF_PAIR_WORK_PER_PAIR, SDF_PAIR_WORK_PER_POINT,
+};
+pub use sdf::{
     SdfBodySleep, SdfBounds, SdfBoxBatchError, SdfBoxBatchLimits, SdfBoxBatchReport, SdfBoxBody,
     SdfBoxContactBatch, SdfBoxGenerateReport, SdfBridgeError, SdfBroadPhase,
     SdfBroadPhaseCandidate, SdfBroadPhaseCell, SdfBroadPhaseConfig, SdfBroadPhaseError,
