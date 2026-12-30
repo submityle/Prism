@@ -44,6 +44,11 @@ gpu_proxy = ["proxy_host", "dep:wgpu", "prism_world_gpu/gpu"]
 # ECS request/result components plus a real GPU dispatch/readback bridge.
 sdf_ecs_gpu = ["gpu_proxy", "dep:prism_ecs"]
 
+[[test]]
+name = "cell_payload_zero_copy"
+path = "text/integration/cell_payload_zero_copy.rs"
+required-features = ["asset_container_mmap"]
+
 [[bench]]
 name = "threaded_archive"
 harness = false

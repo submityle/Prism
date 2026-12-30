@@ -13,7 +13,7 @@ use crate::format::{
     read_u16, read_u32, read_u64, ChunkInfo, Codec, ContainerError, ContainerInfo, EntryInfo,
     CHUNK_FORMAT_VERSION, CHUNK_HEADER_SIZE, CHUNK_RECORD_SIZE, CHUNK_TABLE_RECORD_SIZE, MAGIC,
 };
-use crate::{ContainerReadBudget, MmapRangeSource, RangeSource};
+use crate::{CellPayload, ContainerReadBudget, MmapRangeSource, RangeSource};
 
 use super::decode_chunk_source;
 
@@ -29,6 +29,8 @@ pub struct MmapV2DirectoryView {
     entry_count: usize,
     table_offset: usize,
     chunk_count: usize,
+    metadata_bytes: u64,
+    budget: ContainerReadBudget,
 }
 
 pub(crate) struct MmapGuidIter<'a> {
@@ -57,6 +59,7 @@ impl fmt::Debug for MmapV2DirectoryView {
             .field("info", &self.info)
             .field("entry_count", &self.entry_count)
             .field("chunk_count", &self.chunk_count)
+            .field("metadata_bytes", &self.metadata_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -462,6 +465,8 @@ impl MmapV2DirectoryView {
             table_offset: usize::try_from(table_offset_u64)
                 .map_err(|_| ContainerError::IntegerOverflow)?,
             chunk_count,
+            metadata_bytes,
+            budget,
         })
     }
 
@@ -495,6 +500,98 @@ impl MmapV2DirectoryView {
     #[must_use]
     pub fn contains(&self, guid: StableGuid) -> bool {
         self.entry(guid).is_some()
+    }
+
+    /// Delivers one validated entry as a borrowed window or an owned buffer.
+    ///
+    /// A raw chunk is contiguous inside the mapping, so the entry is returned
+    /// as [`CellPayload::Mapped`] after hashing the borrowed bytes in place:
+    /// neither a cell-sized copy nor an intermediate allocation happens. A
+    /// compressed chunk is inflated exactly once, and the entry is moved out of
+    /// that buffer when it spans the whole chunk. Entries sharing a compressed
+    /// chunk with other entries are copied once because decompression results
+    /// cannot alias a per-entry window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerError::MissingAsset`] for an unknown GUID,
+    /// [`ContainerError::OutOfBounds`] or [`ContainerError::Truncated`] when a
+    /// validated range falls outside the mapping, and
+    /// [`ContainerError::HashMismatch`] when the bytes no longer match the
+    /// directory checksum.
+    pub fn entry_payload(&self, guid: StableGuid) -> Result<CellPayload, ContainerError> {
+        self.entry_payload_with_backend(guid, &crate::block::CpuBlockDecodeBackend)
+    }
+
+    /// Delivers one validated entry using an explicit block-decode backend.
+    ///
+    /// This is the same zero-copy delivery as [`Self::entry_payload`], but it
+    /// routes `BlockDeflate` chunks through the caller's backend instead of the
+    /// CPU implementation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same variants as [`Self::entry_payload`], plus whatever the
+    /// block backend reports through [`ContainerError::BlockDecodeFailed`].
+    pub fn entry_payload_with_backend(
+        &self,
+        guid: StableGuid,
+        block_decode_backend: &dyn crate::block::BlockDecodeBackend,
+    ) -> Result<CellPayload, ContainerError> {
+        let entry = self.entry(guid).ok_or(ContainerError::MissingAsset(guid))?;
+        let chunk = self
+            .chunk(entry.chunk_id)
+            .ok_or(ContainerError::InvalidDirectory)?;
+        let bytes = self.source.mapped_bytes();
+        if chunk.codec == Codec::Raw {
+            let start = chunk
+                .offset
+                .checked_add(entry.raw_offset)
+                .ok_or(ContainerError::IntegerOverflow)?;
+            let range = checked_range(start, entry.raw_len, bytes.len())?;
+            let borrowed = bytes
+                .get(range.clone())
+                .ok_or(ContainerError::OutOfBounds)?;
+            if blake3::hash(borrowed).as_bytes() != &entry.hash {
+                return Err(ContainerError::HashMismatch);
+            }
+            return Ok(CellPayload::Mapped {
+                source: Arc::clone(&self.source),
+                range,
+            });
+        }
+        let decoded = decode_chunk_source(
+            self.source.as_ref(),
+            chunk,
+            self.metadata_bytes,
+            &self.budget,
+            block_decode_backend,
+        )?;
+        if blake3::hash(&decoded).as_bytes() != &chunk.hash {
+            return Err(ContainerError::HashMismatch);
+        }
+        let start =
+            usize::try_from(entry.raw_offset).map_err(|_| ContainerError::IntegerOverflow)?;
+        let end = usize::try_from(
+            entry
+                .raw_offset
+                .checked_add(entry.raw_len)
+                .ok_or(ContainerError::IntegerOverflow)?,
+        )
+        .map_err(|_| ContainerError::IntegerOverflow)?;
+        if start == 0 && end == decoded.len() {
+            if blake3::hash(&decoded).as_bytes() != &entry.hash {
+                return Err(ContainerError::HashMismatch);
+            }
+            return Ok(CellPayload::Owned(decoded.into_vec()));
+        }
+        let slice = decoded.get(start..end).ok_or(ContainerError::OutOfBounds)?;
+        if blake3::hash(slice).as_bytes() != &entry.hash {
+            return Err(ContainerError::HashMismatch);
+        }
+        let mut owned = crate::budget::zeroed(entry.raw_len)?;
+        owned.copy_from_slice(slice);
+        Ok(CellPayload::Owned(owned))
     }
 
     /// Returns validated chunk metadata by its canonical ordinal.

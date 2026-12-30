@@ -185,6 +185,13 @@ pub use gpu_proxy_cell_host::{GpuProxyCellHost, GpuProxyCellHostError};
 pub use io_adapter::{IoAdapterEvent, IoByteLimits, IoRequestId, IoSchedulerAdapter};
 #[cfg(feature = "tasks")]
 pub use priority_cell_io::{PrioritizedCellIo, PriorityCellIo};
+/// Borrowed-or-owned cell payload delivered by
+/// [`AssetContainerCellProvider::open_cell`].
+///
+/// Re-exported so a decoder can name the payload without depending on
+/// `prism_asset_container` directly.
+#[cfg(feature = "asset_container")]
+pub use prism_asset_container::CellPayload;
 #[cfg(feature = "proxy_host")]
 pub use proxy_cell_host::{CellProxyDecoder, ProxyCellHost, ProxyCellHostError};
 #[cfg(all(feature = "reactor", unix))]
@@ -274,7 +281,12 @@ pub struct CancellationToken {
 }
 
 impl CancellationToken {
-    const fn new(cancelled: bool) -> Self {
+    /// Creates a cancellation view with the given state.
+    ///
+    /// Providers accept a token per call, so callers outside this crate need a
+    /// way to build the uncancelled token for a fresh read.
+    #[must_use]
+    pub const fn new(cancelled: bool) -> Self {
         Self { cancelled }
     }
 

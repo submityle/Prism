@@ -16,7 +16,10 @@
 //! optional `mmap` feature adds a read-only local-file [`MmapRangeSource`]; v2
 //! [`ContainerReader`] instances retain a direct mapped directory/table index
 //! without changing the validated container ABI or the default positional-I/O
-//! path.
+//! path. Validated entries can be delivered as a [`CellPayload`], which either
+//! borrows a validated window of that mapping or owns exactly one buffer, so
+//! callers decode straight from borrowed bytes instead of reassembling a
+//! complete entry first.
 
 extern crate alloc;
 
@@ -31,6 +34,7 @@ mod manifest;
 mod manifest_reader;
 mod overlay;
 mod patch;
+mod payload;
 mod range_batch;
 mod range_source;
 mod reader;
@@ -68,6 +72,7 @@ pub use manifest_reader::{GpuResidentAssetRange, GpuResidentManifestAsset};
 pub use manifest_reader::{ManifestRangeRequest, ManifestReadError, ManifestReader};
 pub use overlay::{MountedContainer, OverlaySet};
 pub use patch::{PatchDescriptorError, RuntimePatchDescriptor, PATCH_MAGIC, PATCH_VERSION};
+pub use payload::CellPayload;
 pub use range_batch::{RangeBatchPolicy, RangeRequest};
 #[cfg(feature = "mmap")]
 pub use range_source::MmapRangeSource;

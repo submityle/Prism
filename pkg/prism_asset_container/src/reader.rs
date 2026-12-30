@@ -15,7 +15,7 @@ use crate::format::{
     CHUNK_FORMAT_VERSION, CHUNK_HEADER_SIZE, CHUNK_RECORD_SIZE, CHUNK_TABLE_RECORD_SIZE,
     FORMAT_VERSION, HEADER_SIZE, MAGIC, RECORD_SIZE,
 };
-use crate::{ContainerReadBudget, RangeBatchPolicy, RangeRequest};
+use crate::{CellPayload, ContainerReadBudget, RangeBatchPolicy, RangeRequest};
 
 const VALIDATION_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -1254,6 +1254,29 @@ impl ContainerReader {
             return Err(ContainerError::HashMismatch);
         }
         Ok(out.into_vec())
+    }
+
+    /// Delivers and verifies the complete entry as a borrowable payload.
+    ///
+    /// When this reader was opened from a read-only mapping and the entry is
+    /// stored raw, the payload is a validated window into that mapping: the
+    /// checksum runs over the borrowed bytes and no cell-sized copy is made.
+    /// Every other backing (memory or range source) and every compressed entry
+    /// returns [`CellPayload::Owned`] with the same verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerError::MissingAsset`] for an unknown GUID,
+    /// [`ContainerError::HashMismatch`] when the stored bytes disagree with the
+    /// directory checksum, and the mapped-range variants
+    /// ([`ContainerError::OutOfBounds`], [`ContainerError::Truncated`]) when a
+    /// recorded range no longer fits the backing.
+    pub fn entry_payload(&self, guid: StableGuid) -> Result<CellPayload, ContainerError> {
+        #[cfg(feature = "mmap")]
+        if let DirectoryIndex::Mmap(view) = &self.directory {
+            return view.entry_payload_with_backend(guid, self.block_decode_backend.as_ref());
+        }
+        self.read_all(guid).map(CellPayload::Owned)
     }
 }
 

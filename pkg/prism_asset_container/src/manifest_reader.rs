@@ -12,8 +12,8 @@ use prism_asset::StableGuid;
 
 use crate::range_batch::{checked_physical_range_within, validate_range, RangeBatchPolicy};
 use crate::{
-    Codec, ContainerError, ContainerReader, EntryInfo, ManifestRoute, OverlaySet, RangeRequest,
-    RuntimeManifest, CHUNK_FORMAT_VERSION,
+    CellPayload, Codec, ContainerError, ContainerReader, EntryInfo, ManifestRoute, OverlaySet,
+    RangeRequest, RuntimeManifest, CHUNK_FORMAT_VERSION,
 };
 
 #[cfg(feature = "gpu")]
@@ -758,6 +758,36 @@ impl<'manifest, 'overlay> ManifestReader<'manifest, 'overlay> {
                 container_name: route.container_name.clone(),
                 container_guid: route.container_guid,
             })
+    }
+
+    /// Delivers and verifies the routed payload as a borrowable view.
+    ///
+    /// The route is resolved and identity-checked exactly like
+    /// [`Self::read_all`]; a memory-mapped, raw entry then arrives as
+    /// [`CellPayload::Mapped`] instead of an assembled `Vec<u8>`, so a decoder
+    /// can parse the payload where it already lives.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same binding and identity failures as [`Self::read_all`],
+    /// plus [`ManifestReadError::MissingContainerGuid`] when the mounted
+    /// container lost the route's local GUID.
+    pub fn entry_payload(
+        &self,
+        logical_guid: StableGuid,
+    ) -> Result<CellPayload, ManifestReadError> {
+        let route = self.route(logical_guid)?;
+        let reader = self.resolve(route)?;
+        if reader.entry(route.container_guid).is_none() {
+            return Err(ManifestReadError::MissingContainerGuid {
+                logical_guid,
+                container_name: route.container_name.clone(),
+                container_guid: route.container_guid,
+            });
+        }
+        reader
+            .entry_payload(route.container_guid)
+            .map_err(|error| self.map_read_error(logical_guid, 0, 0, error))
     }
 
     /// Authorizes a logical manifest asset for GPU-resident `BlockDeflate`

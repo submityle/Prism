@@ -10,6 +10,13 @@
 //! observed before binding, before the read, and after the read; a blocking
 //! container read cannot be interrupted once it has started. It performs no
 //! GPU upload or GPU-direct transfer.
+//!
+//! [`AssetContainerCellProvider::read_cell`] keeps the owned `Vec<u8>` contract
+//! required by the bounded IO runtime. [`AssetContainerCellProvider::open_cell`]
+//! is the zero-copy delivery entry point: a raw entry in a memory-mapped
+//! container is returned as a validated window over the mapping, so a decoder
+//! parses the cell where it already lives instead of reading a reassembled
+//! copy.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -17,8 +24,8 @@ use core::fmt;
 
 use prism_asset::StableGuid;
 use prism_asset_container::{
-    ManifestRangeRequest, ManifestReadError, ManifestReader, OverlaySet, RangeBatchPolicy,
-    RuntimeManifest,
+    CellPayload, ManifestRangeRequest, ManifestReadError, ManifestReader, OverlaySet,
+    RangeBatchPolicy, RuntimeManifest,
 };
 use prism_world_io::checksum;
 use prism_world_stream::CellManifest;
@@ -365,6 +372,85 @@ impl AssetContainerCellProvider {
     #[must_use]
     pub const fn limits(&self) -> AssetContainerProviderLimits {
         self.limits
+    }
+
+    /// Delivers one complete cell without assembling an intermediate copy.
+    ///
+    /// The request goes through the same admission checks as
+    /// [`CellProvider::read_cell`]: declared length, configured bound, route
+    /// binding, container identity, entry length, the `PRWC` header, and the
+    /// optional request checksum. The difference is the delivery: a raw entry
+    /// read from a memory-mapped container is returned as
+    /// [`CellPayload::Mapped`], so the checksum and the caller's decode both run
+    /// over the mapped bytes. Memory- and range-backed containers, and
+    /// compressed entries, still return [`CellPayload::Owned`] with identical
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssetContainerProviderError::Cancelled`] when the token is set
+    /// at a boundary, the archived admission variants
+    /// ([`AssetContainerProviderError::InvalidByteOffset`],
+    /// [`AssetContainerProviderError::RequestTooLarge`], ...), a
+    /// [`AssetContainerProviderError::Manifest`] error when the route or
+    /// container fails closed, [`AssetContainerProviderError::Header`] when the
+    /// cell header is malformed or does not match the manifest,
+    /// [`AssetContainerProviderError::ReadLengthMismatch`] for a short or long
+    /// payload, and [`AssetContainerProviderError::ChecksumMismatch`] when the
+    /// borrowed bytes disagree with the requested checksum.
+    pub fn open_cell(
+        &self,
+        request: &CellReadRequest,
+        cancel: CancellationToken,
+    ) -> Result<CellPayload, AssetContainerProviderError> {
+        if cancel.is_cancelled() {
+            return Err(AssetContainerProviderError::Cancelled);
+        }
+        let (manifest, length, expected_checksum) = self.validate_request(request)?;
+        if cancel.is_cancelled() {
+            return Err(AssetContainerProviderError::Cancelled);
+        }
+        let reader = self
+            .manifest
+            .bind(&self.overlays)
+            .map_err(|error| AssetContainerProviderError::Manifest(Box::new(error)))?;
+        let guid = StableGuid::from_u128(manifest.scene_key);
+        let entry = reader
+            .entry_info(guid)
+            .map_err(|error| AssetContainerProviderError::Manifest(Box::new(error)))?;
+        let expected =
+            u64::try_from(length).map_err(|_| AssetContainerProviderError::LengthOverflow {
+                io_bytes: manifest.io_bytes,
+            })?;
+        if entry.raw_len != expected {
+            return Err(AssetContainerProviderError::PayloadLengthMismatch {
+                scene_key: manifest.scene_key,
+                expected_io_bytes: expected,
+                actual_payload_bytes: entry.raw_len,
+            });
+        }
+        let payload = reader
+            .entry_payload(guid)
+            .map_err(|error| AssetContainerProviderError::Manifest(Box::new(error)))?;
+        if cancel.is_cancelled() {
+            return Err(AssetContainerProviderError::Cancelled);
+        }
+        if payload.len() != length {
+            return Err(AssetContainerProviderError::ReadLengthMismatch {
+                scene_key: manifest.scene_key,
+                expected_io_bytes: expected,
+                actual_bytes: payload.len(),
+            });
+        }
+        validate_header(manifest, payload.as_bytes())
+            .map_err(AssetContainerProviderError::Header)?;
+        if let Some(expected) = expected_checksum {
+            let actual = checksum(payload.as_bytes());
+            if actual != expected {
+                return Err(AssetContainerProviderError::ChecksumMismatch { expected, actual });
+            }
+        }
+        Ok(payload)
     }
 
     fn validate_request(
