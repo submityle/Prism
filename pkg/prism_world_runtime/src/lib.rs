@@ -94,9 +94,12 @@ pub use prism_world_stream::{DataLayerMask, DataLayerMaskError, MAX_DATA_LAYERS}
 mod scene_template_provider;
 #[cfg(feature = "scene_templates")]
 pub use scene_template_provider::{
-    load_scene_template, NestedSceneTreeId, NestedSceneTreeRegistry, NestedSceneTreeRegistryError,
-    SceneTemplateApplyOutcome, SceneTemplateBatchError, SceneTemplateCache,
-    SceneTemplateInvalidation, SceneTemplateLoadError,
+    load_scene_template, load_scene_template_report, load_scene_template_with_migrations,
+    with_scene_template_body, NestedSceneTreeId, NestedSceneTreeRegistry,
+    NestedSceneTreeRegistryError, SceneTemplateApplyOutcome, SceneTemplateBatchError,
+    SceneTemplateBody, SceneTemplateBodyError, SceneTemplateCache, SceneTemplateInvalidation,
+    SceneTemplateLoad, SceneTemplateLoadError, SceneTemplateLoadStats, SceneTemplateMappedSpan,
+    SceneTemplateRoute,
 };
 #[cfg(feature = "placement")]
 mod placement_persist;
@@ -171,6 +174,12 @@ mod proxy_cell_host_tests;
 mod reactor_cell_io_tests;
 #[cfg(all(test, feature = "residency_proxy_host"))]
 mod residency_proxy_host_tests;
+#[cfg(all(test, feature = "scene_templates"))]
+#[path = "../text/unit/scene_template_borrow.rs"]
+mod scene_template_borrow_tests;
+#[cfg(all(test, feature = "scene_templates", feature = "asset_container_mmap"))]
+#[path = "../text/unit/scene_template_mmap_borrow.rs"]
+mod scene_template_mmap_borrow_tests;
 #[cfg(all(test, feature = "std"))]
 mod scheduled_io_tests;
 #[cfg(all(test, feature = "streaming_tick"))]

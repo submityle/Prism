@@ -8,10 +8,13 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use prism_asset::{AssetEvent, AssetId, Assets, StableGuid};
-use prism_asset_container::{ManifestReadError, ManifestReader, OverlaySet, RuntimeManifest};
+use prism_asset_container::{
+    CellPayload, ManifestMetadata, ManifestReadError, ManifestReader, OverlaySet, RuntimeManifest,
+};
 use prism_scene::{
-    decode_template, SceneTemplate, SchemaMigrationError, SchemaMigrationRegistry,
-    TemplateCodecError, TemplateDecodeLimits, SCENE_TEMPLATE_KIND, SCENE_TEMPLATE_SCHEMA,
+    decode_template, decode_template_view, SceneTemplate, SchemaMigrationError,
+    SchemaMigrationRegistry, TemplateCodecError, TemplateDecodeLimits, TemplateError, TemplateView,
+    SCENE_TEMPLATE_KIND, SCENE_TEMPLATE_SCHEMA,
 };
 
 /// One scene-template identity invalidated by an asset event batch.
@@ -589,13 +592,298 @@ impl fmt::Display for SceneTemplateLoadError {
 
 impl std::error::Error for SceneTemplateLoadError {}
 
+/// One bounded scene-template load request routed through the runtime manifest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SceneTemplateRoute {
+    /// Template identity resolved through the runtime manifest.
+    pub guid: StableGuid,
+    /// Caller bound on the decoded payload size.
+    pub max_payload_bytes: u64,
+    /// Bounds applied to the bounded PRST decoder.
+    pub decode_limits: TemplateDecodeLimits,
+}
+
+impl SceneTemplateRoute {
+    /// Creates a bounded route request.
+    #[must_use]
+    pub const fn new(
+        guid: StableGuid,
+        max_payload_bytes: u64,
+        decode_limits: TemplateDecodeLimits,
+    ) -> Self {
+        Self {
+            guid,
+            max_payload_bytes,
+            decode_limits,
+        }
+    }
+}
+
+/// Extent of the mapped container window a borrowed load decoded from.
+///
+/// Both addresses are plain integer addresses obtained without any unsafe
+/// pointer read; they exist so callers and tests can prove that borrowed column
+/// payloads really point inside the container mapping instead of a copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SceneTemplateMappedSpan {
+    /// Address of the first mapped byte of the container.
+    pub base: usize,
+    /// Byte offset of the template payload inside that mapping.
+    pub offset: usize,
+    /// Payload length in bytes.
+    pub len: usize,
+}
+
+impl SceneTemplateMappedSpan {
+    /// Absolute address of the first payload byte, when representable.
+    #[must_use]
+    pub fn start(&self) -> Option<usize> {
+        self.base.checked_add(self.offset)
+    }
+
+    /// Absolute address one past the payload, when representable.
+    #[must_use]
+    pub fn end(&self) -> Option<usize> {
+        self.start()?.checked_add(self.len)
+    }
+
+    /// Reports whether `address` lies inside the borrowed payload window.
+    #[must_use]
+    pub fn contains(&self, address: usize) -> bool {
+        match (self.start(), self.end()) {
+            (Some(start), Some(end)) => address >= start && address < end,
+            (None, _) | (_, None) => false,
+        }
+    }
+}
+
+/// Why a routed load had to materialize owned scene columns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SceneTemplateFallbackReason {
+    /// The route schema needs a semantic migration, which requires owned columns.
+    Migration,
+    /// The payload arrived in a decoded (compressed) chunk instead of a mapping.
+    Compressed,
+    /// The container backend cannot hand out mapped bytes.
+    Memory,
+}
+
+/// Delivery accounting for routed scene-template loads.
+///
+/// Every successful load increments exactly one of [`Self::borrowed_hits`] or
+/// [`Self::owned_fallbacks`], and each owned fallback increments exactly one
+/// reason counter, so the reason counters always partition the fallback total.
+/// Counters are cumulative: reset them with [`Self::reset`] to scope one batch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SceneTemplateLoadStats {
+    /// Loads that decoded columns straight out of a mapped container window.
+    pub borrowed_hits: u64,
+    /// Loads that had to decode into owned scene columns.
+    pub owned_fallbacks: u64,
+    /// Owned fallbacks caused by a payload held in a decoded chunk.
+    pub compressed_fallbacks: u64,
+    /// Owned fallbacks caused by a container backend without mapped payloads.
+    pub memory_fallbacks: u64,
+    /// Owned fallbacks caused by a schema that needed a semantic migration.
+    pub migration_fallbacks: u64,
+    /// Payload bytes handed to the template decoder.
+    pub decoded_bytes: u64,
+    /// Column payload bytes the decoder produced, borrowed or owned.
+    pub column_bytes: u64,
+    /// Mapping window of the most recent load that touched a mapped payload,
+    /// whether it borrowed those columns or migrated them into owned ones.
+    pub last_mapped_span: Option<SceneTemplateMappedSpan>,
+}
+
+impl SceneTemplateLoadStats {
+    /// Reports whether every recorded load borrowed its column bytes.
+    #[must_use]
+    pub const fn is_zero_copy(&self) -> bool {
+        self.borrowed_hits > 0 && self.owned_fallbacks == 0
+    }
+
+    /// Clears every counter and the retained mapping window.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record_borrowed(
+        &mut self,
+        span: SceneTemplateMappedSpan,
+        payload_len: usize,
+        column_bytes: usize,
+    ) {
+        self.borrowed_hits = self.borrowed_hits.saturating_add(1);
+        self.decoded_bytes = self.decoded_bytes.saturating_add(byte_count(payload_len));
+        self.column_bytes = self.column_bytes.saturating_add(byte_count(column_bytes));
+        self.last_mapped_span = Some(span);
+    }
+
+    fn record_owned(
+        &mut self,
+        reason: SceneTemplateFallbackReason,
+        mapped_span: Option<SceneTemplateMappedSpan>,
+        payload_len: usize,
+        column_bytes: usize,
+    ) {
+        self.owned_fallbacks = self.owned_fallbacks.saturating_add(1);
+        match reason {
+            SceneTemplateFallbackReason::Migration => {
+                self.migration_fallbacks = self.migration_fallbacks.saturating_add(1);
+            }
+            SceneTemplateFallbackReason::Compressed => {
+                self.compressed_fallbacks = self.compressed_fallbacks.saturating_add(1);
+            }
+            SceneTemplateFallbackReason::Memory => {
+                self.memory_fallbacks = self.memory_fallbacks.saturating_add(1);
+            }
+        }
+        self.decoded_bytes = self.decoded_bytes.saturating_add(byte_count(payload_len));
+        self.column_bytes = self.column_bytes.saturating_add(byte_count(column_bytes));
+        if let Some(span) = mapped_span {
+            self.last_mapped_span = Some(span);
+        }
+    }
+}
+
+/// A routed template body: borrowed from the container mapping when possible.
+///
+/// The borrowed arm is only produced when the payload is a mapped raw entry and
+/// needs no schema migration, so its columns alias the container mapping. Every
+/// other delivery mode is reported as [`Self::Owned`] and counted in
+/// [`SceneTemplateLoadStats`]; a caller that must not accept copies can reject
+/// that arm explicitly instead of silently receiving one.
+pub enum SceneTemplateBody<'a> {
+    /// Columns borrow the mapped container window handed to the decoder.
+    Borrowed(&'a TemplateView<'a>),
+    /// Columns are owned because this load took a counted fallback.
+    Owned(SceneTemplate),
+}
+
+impl SceneTemplateBody<'_> {
+    /// Reports whether this body borrows mapped container bytes.
+    #[must_use]
+    pub const fn is_borrowed(&self) -> bool {
+        matches!(self, Self::Borrowed(_))
+    }
+
+    /// Template identity, equal to the routed identity that produced the body.
+    #[must_use]
+    pub fn guid(&self) -> StableGuid {
+        match self {
+            Self::Borrowed(view) => view.guid,
+            Self::Owned(template) => template.guid,
+        }
+    }
+
+    /// Content schema of the delivered body.
+    #[must_use]
+    pub fn schema(&self) -> u32 {
+        match self {
+            Self::Borrowed(view) => view.schema,
+            Self::Owned(template) => template.schema,
+        }
+    }
+
+    /// Total number of base-segment entities the body instantiates.
+    #[must_use]
+    pub fn entity_count(&self) -> u32 {
+        match self {
+            Self::Borrowed(view) => view.entity_count(),
+            Self::Owned(template) => template.plan.entity_count,
+        }
+    }
+
+    /// Total column payload bytes the body carries.
+    #[must_use]
+    pub fn column_byte_len(&self) -> usize {
+        match self {
+            Self::Borrowed(view) => view.column_byte_len(),
+            Self::Owned(template) => owned_column_bytes(template),
+        }
+    }
+
+    /// Consumes the body, producing the owned template.
+    ///
+    /// The borrowed arm copies every column exactly once, which is the only
+    /// column copy the mapped load path can perform at all.
+    pub fn into_owned(self) -> Result<SceneTemplate, TemplateError> {
+        match self {
+            Self::Borrowed(view) => view.to_template(),
+            Self::Owned(template) => Ok(template),
+        }
+    }
+}
+
+/// Error from a closure-scoped routed load.
+#[derive(Debug)]
+pub enum SceneTemplateBodyError<E> {
+    /// The routed load failed before the visitor observed a body.
+    Load(SceneTemplateLoadError),
+    /// The visitor rejected or failed to apply the delivered body.
+    Visit(E),
+}
+
+impl<E: fmt::Display> fmt::Display for SceneTemplateBodyError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Load(error) => write!(f, "{error}"),
+            Self::Visit(error) => write!(f, "scene template body visit failed: {error}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for SceneTemplateBodyError<E> {}
+
+/// One owned routed load plus the delivery statistics of that single load.
+#[derive(Debug)]
+pub struct SceneTemplateLoad {
+    /// The owned, migrated template.
+    pub template: SceneTemplate,
+    /// Delivery statistics accumulated for this load.
+    pub stats: SceneTemplateLoadStats,
+}
+
+/// Loads one routed template and hands its body to `visit` inside the load scope.
+///
+/// This is the borrowing entry point. When the payload is a mapped raw container
+/// entry and the route needs no schema migration, the decoder returns a
+/// [`TemplateView`] whose columns point straight into the container mapping, and
+/// `visit` runs before that borrow ends. A compressed chunk, a container backend
+/// without mapped payloads, or a required migration instead delivers owned
+/// columns, counted in `stats`; the scope is what lets the borrowed form be
+/// expressed without `unsafe`.
+///
+/// Every routed check still runs on both paths: kind, route schema, payload
+/// budget, payload length, decoder limits and grammar, payload schema, template
+/// GUID, and the canonical dependency closure. Container payload integrity is
+/// verified by the container itself before the bytes reach this decoder.
+///
+/// `stats` is only updated for loads that reach a body, so a rejected route
+/// leaves it untouched.
+#[allow(clippy::result_large_err)] // returns the pre-existing routed load error type
+pub fn with_scene_template_body<R, E>(
+    manifest: &RuntimeManifest,
+    overlays: &OverlaySet,
+    route: SceneTemplateRoute,
+    migrations: &SchemaMigrationRegistry,
+    stats: &mut SceneTemplateLoadStats,
+    visit: impl FnOnce(SceneTemplateBody<'_>) -> Result<R, E>,
+) -> Result<R, SceneTemplateBodyError<E>> {
+    let reader = manifest
+        .bind(overlays)
+        .map_err(|error| SceneTemplateBodyError::Load(SceneTemplateLoadError::Manifest(error)))?;
+    decode_routed_body(&reader, manifest, route, migrations, stats, visit)
+}
+
 /// Loads one published PRST template using a validated runtime manifest.
 ///
-/// The route schema and payload size are checked before allocating the payload
-/// buffer. After bounded decoding, the scene GUID and canonical dependency
-/// list are cross-checked against the runtime route metadata. Container mmap
-/// can avoid copying the container backing, but this API currently decodes
-/// PRST into owned scene columns; it does not claim zero-copy scene loading.
+/// The route schema and payload size are checked before the payload is touched.
+/// After bounded decoding, the scene GUID and canonical dependency list are
+/// cross-checked against the runtime route metadata. A mapped container payload
+/// is decoded in place and its columns are copied exactly once into the owned
+/// result, so this owned API adds no intermediate payload copy; see
+/// [`with_scene_template_body`] for the path that never copies columns at all.
 pub fn load_scene_template(
     manifest: &RuntimeManifest,
     overlays: &OverlaySet,
@@ -626,19 +914,160 @@ pub fn load_scene_template_with_migrations(
     decode_limits: TemplateDecodeLimits,
     migrations: &SchemaMigrationRegistry,
 ) -> Result<SceneTemplate, SceneTemplateLoadError> {
+    load_scene_template_report(
+        manifest,
+        overlays,
+        SceneTemplateRoute::new(guid, max_payload_bytes, decode_limits),
+        migrations,
+    )
+    .map(|load| load.template)
+}
+
+/// Loads one routed template as owned columns while reporting its delivery.
+///
+/// This is [`load_scene_template_with_migrations`] plus the
+/// [`SceneTemplateLoadStats`] that prove which path served the load. Use
+/// [`with_scene_template_body`] when the caller can consume borrowed columns and
+/// wants to skip the copy entirely.
+#[allow(clippy::result_large_err)] // returns the pre-existing routed load error type
+pub fn load_scene_template_report(
+    manifest: &RuntimeManifest,
+    overlays: &OverlaySet,
+    route: SceneTemplateRoute,
+    migrations: &SchemaMigrationRegistry,
+) -> Result<SceneTemplateLoad, SceneTemplateLoadError> {
     let reader = manifest
         .bind(overlays)
         .map_err(SceneTemplateLoadError::Manifest)?;
-    decode_routed_template(
-        &reader,
-        manifest,
-        guid,
-        max_payload_bytes,
-        decode_limits,
-        migrations,
-    )
+    let mut stats = SceneTemplateLoadStats::default();
+    let template = decode_routed_owned(&reader, manifest, route, migrations, &mut stats)?;
+    Ok(SceneTemplateLoad { template, stats })
 }
 
+#[allow(clippy::result_large_err)] // returns the pre-existing routed load error type
+fn decode_routed_body<R, E>(
+    reader: &ManifestReader<'_, '_>,
+    manifest: &RuntimeManifest,
+    route: SceneTemplateRoute,
+    migrations: &SchemaMigrationRegistry,
+    stats: &mut SceneTemplateLoadStats,
+    visit: impl FnOnce(SceneTemplateBody<'_>) -> Result<R, E>,
+) -> Result<R, SceneTemplateBodyError<E>> {
+    let metadata = manifest.metadata(route.guid).ok_or_else(|| {
+        SceneTemplateBodyError::Load(SceneTemplateLoadError::Manifest(
+            ManifestReadError::MissingRoute(route.guid),
+        ))
+    })?;
+    if metadata.kind != SCENE_TEMPLATE_KIND {
+        return Err(SceneTemplateBodyError::Load(SceneTemplateLoadError::Kind {
+            expected: SCENE_TEMPLATE_KIND,
+            actual: metadata.kind,
+        }));
+    }
+    if metadata.schema == 0 || metadata.schema > SCENE_TEMPLATE_SCHEMA {
+        return Err(SceneTemplateBodyError::Load(
+            SceneTemplateLoadError::Schema {
+                expected: SCENE_TEMPLATE_SCHEMA,
+                actual: metadata.schema,
+            },
+        ));
+    }
+    let entry = reader
+        .entry_info(route.guid)
+        .map_err(|error| SceneTemplateBodyError::Load(SceneTemplateLoadError::Manifest(error)))?;
+    if entry.raw_len > route.max_payload_bytes {
+        return Err(SceneTemplateBodyError::Load(
+            SceneTemplateLoadError::PayloadTooLarge {
+                actual: entry.raw_len,
+                limit: route.max_payload_bytes,
+            },
+        ));
+    }
+    let payload_len = usize::try_from(entry.raw_len).map_err(|_| {
+        SceneTemplateBodyError::Load(SceneTemplateLoadError::PayloadLengthOverflow(entry.raw_len))
+    })?;
+    let payload = reader
+        .entry_payload(route.guid)
+        .map_err(|error| SceneTemplateBodyError::Load(SceneTemplateLoadError::Manifest(error)))?;
+    if payload.len() != payload_len {
+        return Err(SceneTemplateBodyError::Load(
+            SceneTemplateLoadError::Template(TemplateCodecError::Truncated),
+        ));
+    }
+    let routed_dependencies = routed_dependency_closure(metadata);
+    let mapped_span = mapped_payload_span(&payload);
+
+    if let Some(span) = mapped_span.filter(|_| metadata.schema == SCENE_TEMPLATE_SCHEMA) {
+        let view =
+            decode_template_view(payload.as_bytes(), route.decode_limits).map_err(|error| {
+                SceneTemplateBodyError::Load(SceneTemplateLoadError::Template(error))
+            })?;
+        verify_routed_identity(
+            route.guid,
+            metadata.schema,
+            view.guid,
+            view.schema,
+            &view.deps,
+            &routed_dependencies,
+        )
+        .map_err(SceneTemplateBodyError::Load)?;
+        stats.record_borrowed(span, payload_len, view.column_byte_len());
+        return visit(SceneTemplateBody::Borrowed(&view)).map_err(SceneTemplateBodyError::Visit);
+    }
+
+    let reason = if mapped_span.is_some() {
+        SceneTemplateFallbackReason::Migration
+    } else if matches!(payload, CellPayload::Shared { .. }) {
+        SceneTemplateFallbackReason::Compressed
+    } else {
+        SceneTemplateFallbackReason::Memory
+    };
+    let template = decode_template(payload.as_bytes(), route.decode_limits)
+        .map_err(|error| SceneTemplateBodyError::Load(SceneTemplateLoadError::Template(error)))?;
+    verify_routed_identity(
+        route.guid,
+        metadata.schema,
+        template.guid,
+        template.schema,
+        &template.deps,
+        &routed_dependencies,
+    )
+    .map_err(SceneTemplateBodyError::Load)?;
+    let template = migrations
+        .migrate(template, SCENE_TEMPLATE_SCHEMA)
+        .map_err(|error| SceneTemplateBodyError::Load(SceneTemplateLoadError::Migration(error)))?;
+    stats.record_owned(
+        reason,
+        mapped_span,
+        payload_len,
+        owned_column_bytes(&template),
+    );
+    visit(SceneTemplateBody::Owned(template)).map_err(SceneTemplateBodyError::Visit)
+}
+
+#[allow(clippy::result_large_err)] // returns the pre-existing routed load error type
+fn decode_routed_owned(
+    reader: &ManifestReader<'_, '_>,
+    manifest: &RuntimeManifest,
+    route: SceneTemplateRoute,
+    migrations: &SchemaMigrationRegistry,
+    stats: &mut SceneTemplateLoadStats,
+) -> Result<SceneTemplate, SceneTemplateLoadError> {
+    let loaded: Result<SceneTemplate, SceneTemplateBodyError<TemplateError>> =
+        decode_routed_body(reader, manifest, route, migrations, stats, |body| {
+            body.into_owned()
+        });
+    match loaded {
+        Ok(template) => Ok(template),
+        Err(SceneTemplateBodyError::Load(error)) => Err(error),
+        Err(SceneTemplateBodyError::Visit(error)) => Err(invalid_template(error)),
+    }
+}
+
+/// Convenience wrapper around the owned route, kept for the unit tests in this
+/// module that assert the pre-borrowing error surface.
+#[allow(clippy::result_large_err)] // returns the pre-existing routed load error type
+#[cfg(test)]
 fn decode_routed_template(
     reader: &ManifestReader<'_, '_>,
     manifest: &RuntimeManifest,
@@ -647,65 +1076,90 @@ fn decode_routed_template(
     decode_limits: TemplateDecodeLimits,
     migrations: &SchemaMigrationRegistry,
 ) -> Result<SceneTemplate, SceneTemplateLoadError> {
-    let metadata = manifest
-        .metadata(guid)
-        .ok_or_else(|| SceneTemplateLoadError::Manifest(ManifestReadError::MissingRoute(guid)))?;
-    if metadata.kind != SCENE_TEMPLATE_KIND {
-        return Err(SceneTemplateLoadError::Kind {
-            expected: SCENE_TEMPLATE_KIND,
-            actual: metadata.kind,
-        });
-    }
-    if metadata.schema == 0 || metadata.schema > SCENE_TEMPLATE_SCHEMA {
-        return Err(SceneTemplateLoadError::Schema {
-            expected: SCENE_TEMPLATE_SCHEMA,
-            actual: metadata.schema,
-        });
-    }
-    let entry = reader
-        .entry_info(guid)
-        .map_err(SceneTemplateLoadError::Manifest)?;
-    if entry.raw_len > max_payload_bytes {
-        return Err(SceneTemplateLoadError::PayloadTooLarge {
-            actual: entry.raw_len,
-            limit: max_payload_bytes,
-        });
-    }
-    let payload_len = usize::try_from(entry.raw_len)
-        .map_err(|_| SceneTemplateLoadError::PayloadLengthOverflow(entry.raw_len))?;
-    let payload = reader
-        .read_all(guid)
-        .map_err(SceneTemplateLoadError::Manifest)?;
-    if payload.len() != payload_len {
-        return Err(SceneTemplateLoadError::Template(
-            TemplateCodecError::Truncated,
-        ));
-    }
-    let template =
-        decode_template(&payload, decode_limits).map_err(SceneTemplateLoadError::Template)?;
-    if template.schema != metadata.schema {
-        return Err(SceneTemplateLoadError::PayloadSchemaMismatch {
-            route: metadata.schema,
-            payload: template.schema,
-        });
-    }
-    if template.guid != guid {
-        return Err(SceneTemplateLoadError::GuidMismatch {
-            route: guid,
-            template: template.guid,
-        });
-    }
+    decode_routed_owned(
+        reader,
+        manifest,
+        SceneTemplateRoute::new(guid, max_payload_bytes, decode_limits),
+        migrations,
+        &mut SceneTemplateLoadStats::default(),
+    )
+}
 
-    let mut routed_dependencies = metadata.hard_dependencies.clone();
-    routed_dependencies.extend_from_slice(&metadata.optional_dependencies);
-    routed_dependencies.sort_unstable();
-    routed_dependencies.dedup();
-    if template.deps.as_ref() != routed_dependencies.as_slice() {
+/// Maps a post-decode view failure onto the routed load error surface.
+fn invalid_template(error: TemplateError) -> SceneTemplateLoadError {
+    SceneTemplateLoadError::Template(TemplateCodecError::InvalidTemplate(error))
+}
+
+/// Canonical route dependency closure: hard and optional routes, sorted, deduped.
+fn routed_dependency_closure(metadata: &ManifestMetadata) -> Vec<StableGuid> {
+    let mut routed = metadata.hard_dependencies.clone();
+    routed.extend_from_slice(&metadata.optional_dependencies);
+    routed.sort_unstable();
+    routed.dedup();
+    routed
+}
+
+/// Cross-checks the decoded payload identity against the routed metadata.
+#[allow(clippy::result_large_err)] // returns the pre-existing routed load error type
+fn verify_routed_identity(
+    route_guid: StableGuid,
+    route_schema: u32,
+    payload_guid: StableGuid,
+    payload_schema: u32,
+    payload_dependencies: &[StableGuid],
+    routed_dependencies: &[StableGuid],
+) -> Result<(), SceneTemplateLoadError> {
+    if payload_schema != route_schema {
+        return Err(SceneTemplateLoadError::PayloadSchemaMismatch {
+            route: route_schema,
+            payload: payload_schema,
+        });
+    }
+    if payload_guid != route_guid {
+        return Err(SceneTemplateLoadError::GuidMismatch {
+            route: route_guid,
+            template: payload_guid,
+        });
+    }
+    if payload_dependencies != routed_dependencies {
         return Err(SceneTemplateLoadError::DependencyMismatch);
     }
-    migrations
-        .migrate(template, SCENE_TEMPLATE_SCHEMA)
-        .map_err(SceneTemplateLoadError::Migration)
+    Ok(())
+}
+
+/// Payload bytes carried by an owned template's columns.
+fn owned_column_bytes(template: &SceneTemplate) -> usize {
+    template
+        .plan
+        .groups
+        .iter()
+        .flat_map(|group| group.columns.iter())
+        .map(|column| column.blob.len())
+        .sum()
+}
+
+/// Widens a byte count without panicking on platforms with wider `usize`.
+fn byte_count(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// Returns the mapped window a payload borrows, when the backend mapped it.
+#[cfg(feature = "asset_container_mmap")]
+fn mapped_payload_span(payload: &CellPayload) -> Option<SceneTemplateMappedSpan> {
+    let CellPayload::Mapped { source, range } = payload else {
+        return None;
+    };
+    Some(SceneTemplateMappedSpan {
+        base: source.mapped_bytes().as_ptr() as usize,
+        offset: range.start,
+        len: range.len(),
+    })
+}
+
+/// Without the mmap feature no payload can borrow container backing bytes.
+#[cfg(not(feature = "asset_container_mmap"))]
+fn mapped_payload_span(_payload: &CellPayload) -> Option<SceneTemplateMappedSpan> {
+    None
 }
 
 #[cfg(test)]
