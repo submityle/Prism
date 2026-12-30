@@ -289,7 +289,7 @@ fn direct_tick(
     cache.begin_tick().ok()?;
     if !pairs.is_empty() {
         let limits =
-            SdfPairBatchLimits::new(pairs.len(), 4, config.limits.max_contacts, usize::MAX);
+            SdfPairBatchLimits::new(pairs.len(), 4, config.limits.max_contacts, 30, usize::MAX);
         let mut batch = SdfPairContactBatch::new(&pairs, None, limits).ok()?;
         cache.generate_pairs(&mut batch, &world).ok()?;
     }

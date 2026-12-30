@@ -162,3 +162,91 @@ fn the_schedule_advances_one_frame_per_run() {
         );
     }
 }
+
+/// A capsule dropped onto a static box runs the whole chain through the
+/// schedule: extract, pair generation, solve, and write-back.
+#[test]
+fn installed_schedule_simulates_a_capsule_on_a_box() {
+    let mut world = World::new();
+    let ground = world.spawn((
+        SdfBodyState::at_rest([0.0, 0.0, 0.0]),
+        SdfRigidBody::immovable(),
+        SdfColliderShape::oriented_box([400, 100, 400]),
+        SdfSleepFlag::default(),
+    ));
+    let radius_m = 0.02f32;
+    let capsule = world.spawn((
+        SdfBodyState::at_rest([0.0, 0.5, 0.0]),
+        SdfRigidBody {
+            inv_mass: 1.0,
+            // A capsule rolls about its own axis, so its inertia has to be the
+            // real one rather than an arbitrary diagonal.
+            inv_inertia: [1.0 / (0.5 * radius_m * radius_m); 3],
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+        },
+        SdfColliderShape::capsule(100, 20),
+        SdfSleepFlag::default(),
+    ));
+    assert!(install_resources(&mut world), "resources");
+    let mut schedule = Schedule::new();
+    install_physics_schedule(&mut schedule).add_systems(
+        sdf_physics_commit_system.in_set(prism_world_physics_bridge::SdfPhysicsSet::Commit),
+    );
+    schedule.initialize(&mut world);
+
+    let mut saw_contact = false;
+    for frame in 1..=120u64 {
+        schedule.run(&mut world);
+        let report = report_of(&world);
+        assert_eq!(report.failure, None, "frame {frame} failed");
+        assert_eq!(report.frame, frame, "frame {frame} advanced the barrier");
+        assert_eq!(report.bodies, 2, "frame {frame} extracted both bodies");
+        assert_eq!(
+            report.pairs, 1,
+            "frame {frame} paired the capsule and the box"
+        );
+        assert_eq!(report.applied, 2, "frame {frame} wrote both bodies back");
+        if report.contacts > 0 {
+            saw_contact = true;
+            assert!(
+                report.support_evaluations > 0,
+                "frame {frame} reported contacts without support evaluations"
+            );
+            assert!(
+                report.support_evaluations <= 30,
+                "frame {frame} spent {} support evaluations",
+                report.support_evaluations
+            );
+        }
+    }
+    assert!(saw_contact, "the capsule never touched the box");
+    assert!(
+        world.get::<SdfBodyState>(capsule).is_some(),
+        "the capsule lost its state component"
+    );
+    let state = world
+        .get::<SdfBodyState>(capsule)
+        .copied()
+        .unwrap_or_default();
+    // The box top is at 0.1 m and the capsule's surface radius is 0.02 m, so a
+    // capsule with a horizontal axis rests 0.12 m above the ground.
+    assert!(
+        (state.position[1] - 0.12).abs() < 0.01,
+        "the capsule settled at {} m, expected about 0.12 m",
+        state.position[1]
+    );
+    assert!(
+        state.position[1] < 0.5,
+        "the capsule did not fall from its start height"
+    );
+    assert!(
+        state.linear_velocity[1].abs() < 0.5,
+        "the capsule is still falling at {} m/s",
+        state.linear_velocity[1]
+    );
+    assert!(
+        world.get::<SdfBodyState>(ground).is_some(),
+        "the static body kept its state"
+    );
+}

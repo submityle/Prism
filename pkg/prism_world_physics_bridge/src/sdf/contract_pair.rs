@@ -106,9 +106,22 @@
 //!
 //! Every limit is fail-closed and checked before any output is written:
 //! construction rejects an over-full descriptor set, a point cap outside
-//! `1..=4`, a worst case above the contact budget and a worst case above the
-//! work budget; generation rejects an over-deep manifold before it reaches the
-//! caller's buffer.
+//! `1..=4`, a worst case above the contact budget, a worst case above the
+//! support-evaluation budget and a worst case above the work budget;
+//! generation rejects an over-deep manifold before it reaches the caller's
+//! buffer and re-checks the measured support-evaluation count.
+//!
+//! # Support functions and the generalized SAT
+//!
+//! Before a kernel runs, every pair goes through the support-function layer of
+//! [`super::convex_support`]: the placed bodies are projected on the candidate
+//! axes of [`super::convex_support::probe_contact`], and a positive minimum
+//! interval gap proves the two solids disjoint for *any* convex pair — box,
+//! sphere, capsule and any future shape that supplies a support function. The
+//! probe is sound but not complete for curved bodies, so it only ever rejects;
+//! it never fabricates a contact. Its cost is counted in support evaluations
+//! and reserved at construction from the shape kinds alone, which is why the
+//! budget cannot be exceeded by an unlucky pose.
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -386,11 +399,14 @@ pub enum SdfPairShape {
         radius_mm: u32,
     },
     /// Capsule swept around a segment on local `X`.
+    ///
+    /// Either length may be zero, and both have a documented limit meaning:
+    /// `half_segment_mm == 0` is a ball, `radius_mm == 0` is the bare segment.
+    /// Both zero is rejected by [`SdfOrientedCapsule::new`].
     Capsule {
-        /// Half length of the segment along local `X`, in millimetres;
-        /// non-zero.
+        /// Half length of the segment along local `X`, in millimetres.
         half_segment_mm: u32,
-        /// Sweep radius in millimetres; non-zero.
+        /// Sweep radius in millimetres.
         radius_mm: u32,
     },
 }
@@ -601,8 +617,8 @@ impl SdfPairCapsule {
     ///
     /// # Errors
     ///
-    /// Returns [`SdfPairContactError::Shape`] for a zero or oversized half
-    /// segment or radius, or a non-orthonormal basis, and
+    /// Returns [`SdfPairContactError::Shape`] for both lengths zero, an
+    /// oversized half segment or radius, or a non-orthonormal basis, and
     /// [`SdfPairContactError::NonFiniteCentre`] /
     /// [`SdfPairContactError::CentreOutOfRange`] for an unusable centre.
     pub fn new(
@@ -669,6 +685,28 @@ impl SdfPairCapsule {
     #[must_use]
     pub const fn radius_um(&self) -> i64 {
         self.radius_mm as i64 * 1_000
+    }
+
+    /// Whether the authoring values collapsed the capsule onto its point: a
+    /// zero half segment and a zero radius is a single point, which the
+    /// constructor rejects, so this is `false` for every admitted capsule.
+    #[must_use]
+    pub const fn is_point(&self) -> bool {
+        self.half_segment_mm == 0 && self.radius_mm == 0
+    }
+
+    /// Whether a zero half segment turned the capsule into a sphere of
+    /// `radius_mm`.
+    #[must_use]
+    pub const fn degenerates_to_sphere(&self) -> bool {
+        self.half_segment_mm == 0 && self.radius_mm > 0
+    }
+
+    /// Whether a zero radius turned the capsule into the segment between its
+    /// two endpoints.
+    #[must_use]
+    pub const fn degenerates_to_segment(&self) -> bool {
+        self.half_segment_mm > 0 && self.radius_mm == 0
     }
 
     /// Centre in metres, re-read from the micrometre grid.
@@ -758,6 +796,13 @@ pub enum SdfPairContactError {
         /// Work units implied by the descriptor set.
         required: usize,
         /// Maximum accepted work units.
+        limit: usize,
+    },
+    /// The worst-case support-evaluation count exceeds the configured budget.
+    SupportLimitExceeded {
+        /// Support evaluations implied by the descriptor set.
+        required: usize,
+        /// Maximum accepted support evaluations.
         limit: usize,
     },
     /// Checked arithmetic overflowed.
@@ -1620,6 +1665,13 @@ pub struct SdfPairBatchLimits {
     pub max_points_per_pair: usize,
     /// Maximum contact points one generation may publish.
     pub max_contacts: usize,
+    /// Maximum support-function evaluations one generation may spend.
+    ///
+    /// One pair costs at most
+    /// [`super::convex_support::worst_case_support_evaluations`], which is
+    /// derived from the two shape kinds, so the check is exact before any work
+    /// happens.
+    pub max_support_evaluations: usize,
     /// Maximum work units one generation may spend.
     pub max_work: usize,
 }
@@ -1631,12 +1683,14 @@ impl SdfPairBatchLimits {
         max_pairs: usize,
         max_points_per_pair: usize,
         max_contacts: usize,
+        max_support_evaluations: usize,
         max_work: usize,
     ) -> Self {
         Self {
             max_pairs,
             max_points_per_pair,
             max_contacts,
+            max_support_evaluations,
             max_work,
         }
     }
@@ -1651,6 +1705,8 @@ pub struct SdfPairBatchReport {
     pub contacts: usize,
     /// Pairs that emitted at least one point.
     pub pairs_with_contacts: usize,
+    /// Support-function evaluations spent by the disjointness probe.
+    pub support_evaluations: usize,
     /// Deepest penetration emitted, in metres.
     pub max_penetration_m: f32,
 }
@@ -1742,6 +1798,20 @@ impl SdfPairContactBatch {
                 limit: limits.max_work,
             });
         }
+        let mut worst_support = 0usize;
+        for pair in &sorted {
+            let per_pair =
+                super::convex_support::worst_case_support_evaluations(pair.shape_a, pair.shape_b);
+            worst_support = worst_support
+                .checked_add(per_pair)
+                .ok_or(SdfPairContactError::ArithmeticOverflow)?;
+        }
+        if worst_support > limits.max_support_evaluations {
+            return Err(SdfPairContactError::SupportLimitExceeded {
+                required: worst_support,
+                limit: limits.max_support_evaluations,
+            });
+        }
         let mut scratch = Vec::new();
         scratch
             .try_reserve_exact(sorted.len())
@@ -1782,6 +1852,17 @@ impl SdfPairContactBatch {
             .saturating_add(self.pairs.len().saturating_mul(SDF_PAIR_WORK_PER_PAIR))
     }
 
+    /// Support evaluations one generation can spend, in the worst case.
+    #[must_use]
+    pub fn worst_case_support_evaluations(&self) -> usize {
+        self.pairs.iter().fold(0usize, |total, pair| {
+            total.saturating_add(super::convex_support::worst_case_support_evaluations(
+                pair.shape_a,
+                pair.shape_b,
+            ))
+        })
+    }
+
     /// Generates pair manifolds and appends them to `output`.
     ///
     /// Nothing is appended when any pair fails, so a rejected call leaves the
@@ -1798,10 +1879,23 @@ impl SdfPairContactBatch {
         self.scratch.clear();
         let mut pairs_with_contacts = 0usize;
         let mut contacts = 0usize;
+        let mut support_evaluations = 0usize;
         let mut max_penetration_m = 0.0f32;
         for index in 0..self.pairs.len() {
             let pair = self.pairs[index];
-            let manifold = resolve_pair(&pair, world)?;
+            let resolved = resolve_pair(&pair, world)?;
+            support_evaluations = support_evaluations
+                .checked_add(resolved.support_evaluations)
+                .ok_or(SdfPairContactError::ArithmeticOverflow)?;
+            if support_evaluations > self.limits.max_support_evaluations {
+                return Err(SdfPairContactError::SupportLimitExceeded {
+                    required: support_evaluations,
+                    limit: self.limits.max_support_evaluations,
+                });
+            }
+            let Some(manifold) = resolved.manifold else {
+                continue;
+            };
             if manifold.is_empty() {
                 continue;
             }
@@ -1847,19 +1941,43 @@ impl SdfPairContactBatch {
             pairs: self.pairs.len(),
             contacts,
             pairs_with_contacts,
+            support_evaluations,
             max_penetration_m,
         })
     }
 }
 
+/// One resolved pair: the manifold, absent when the probe proved separation,
+/// plus the support evaluations it cost.
+struct SdfPairResolved {
+    manifold: Option<SdfPairManifold>,
+    support_evaluations: usize,
+}
+
 /// Resolves one descriptor against the live world and runs the kernel.
+///
+/// The support-function probe runs first. A positive minimum interval gap is a
+/// proof of separation for any convex pair, so the kernel is skipped and the
+/// pair contributes nothing but its probe cost. A gap at or below zero is not
+/// a contact proof for curved bodies, so the kernel still decides.
 fn resolve_pair(
     pair: &SdfPairDescriptor,
     world: &PhysicsWorld,
-) -> Result<SdfPairManifold, SdfPairContactError> {
+) -> Result<SdfPairResolved, SdfPairContactError> {
     let first = resolve_endpoint(pair.body_a, pair.shape_a, world)?;
     let second = resolve_endpoint(pair.body_b, pair.shape_b, world)?;
-    super::pair_shape::endpoint_contacts(&first, &second)
+    let probe = super::convex_support::probe_endpoints(&first, &second);
+    let support_evaluations = probe.evaluations;
+    if probe.is_separating() {
+        return Ok(SdfPairResolved {
+            manifold: None,
+            support_evaluations,
+        });
+    }
+    Ok(SdfPairResolved {
+        manifold: Some(super::pair_shape::endpoint_contacts(&first, &second)?),
+        support_evaluations,
+    })
 }
 
 /// Reads one endpoint from the world and places its shape.

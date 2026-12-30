@@ -44,6 +44,12 @@ pub use pair_shape::{
     box_capsule_contacts, capsule_box_contacts, capsule_capsule_contacts, capsule_sphere_contacts,
     endpoint_contacts, sphere_capsule_contacts, sphere_sphere_contacts, SdfPairEndpoint,
 };
+mod convex_support;
+pub use convex_support::{
+    probe_contact, probe_endpoints, shape_feature_count, worst_case_support_evaluations,
+    SdfConvexBody, SdfSatProbe, SdfSatVerdict, SDF_SAT_MAX_AXES,
+    SDF_SAT_SUPPORT_EVALUATIONS_PER_AXIS, SDF_SAT_TOUCHING_GUARD_UM,
+};
 mod contact_cache;
 pub use contact_cache::{
     SdfBodySleep, SdfBoxGenerateReport, SdfBroadPhaseGenerateReport, SdfContactCache,

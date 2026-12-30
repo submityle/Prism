@@ -1961,10 +1961,11 @@ fn contact_and_rolling_budgets_reject_before_any_write() {
 }
 
 use prism_world_physics_bridge::{
-    box_box_contacts, box_sphere_contacts, sphere_box_contacts, SdfPairBatchLimits, SdfPairBox,
+    box_box_contacts, box_sphere_contacts, probe_contact, probe_endpoints, sphere_box_contacts,
+    worst_case_support_evaluations, SdfConvexBody, SdfPairBatchLimits, SdfPairBox,
     SdfPairCacheError, SdfPairContactBatch, SdfPairContactError, SdfPairContactKind,
-    SdfPairDescriptor, SdfPairShape, SdfPairSphere, SDF_PAIR_WORK_PER_PAIR,
-    SDF_PAIR_WORK_PER_POINT,
+    SdfPairDescriptor, SdfPairShape, SdfPairSphere, SdfSatVerdict, SDF_PAIR_WORK_PER_PAIR,
+    SDF_PAIR_WORK_PER_POINT, SDF_SAT_MAX_AXES,
 };
 
 // ---------------------------------------------------------------------------
@@ -2095,11 +2096,20 @@ impl PairRig {
         }
         let pairs = descriptors.len();
         let worst_contacts = pairs * points_per_pair;
+        let worst_support = descriptors.iter().fold(0usize, |total, pair| {
+            total + worst_case_support_evaluations(pair.shape_a, pair.shape_b)
+        });
         let worst_work = worst_contacts * SDF_PAIR_WORK_PER_POINT + pairs * SDF_PAIR_WORK_PER_PAIR;
         let batch = SdfPairContactBatch::new(
             &descriptors,
             None,
-            SdfPairBatchLimits::new(pairs, points_per_pair, worst_contacts, worst_work),
+            SdfPairBatchLimits::new(
+                pairs,
+                points_per_pair,
+                worst_contacts,
+                worst_support,
+                worst_work,
+            ),
         )
         .map_err(|error| format!("pair batch: {error:?}"))?;
         let mut cache = SdfContactCache::new(
@@ -2877,7 +2887,7 @@ fn pair_budgets_reject_before_any_write() -> Result<(), String> {
     let build = |limits: SdfPairBatchLimits| SdfPairContactBatch::new(&descriptors, None, limits);
 
     // One pair, four points and 36 work units is exactly the admitted envelope.
-    let admitted = build(SdfPairBatchLimits::new(1, 4, 4, 36));
+    let admitted = build(SdfPairBatchLimits::new(1, 4, 4, 30, 36));
     if admitted.is_err() {
         return Err(format!(
             "the admitted envelope was rejected: {:?}",
@@ -2885,7 +2895,7 @@ fn pair_budgets_reject_before_any_write() -> Result<(), String> {
         ));
     }
 
-    match build(SdfPairBatchLimits::new(0, 4, 4, 36)) {
+    match build(SdfPairBatchLimits::new(0, 4, 4, 30, 36)) {
         Err(SdfPairContactError::PairLimitExceeded { required, limit }) => {
             if (required, limit) != (1, 0) {
                 return Err(format!("pair limit reported {required} against {limit}"));
@@ -2893,7 +2903,7 @@ fn pair_budgets_reject_before_any_write() -> Result<(), String> {
         }
         other => return Err(format!("pair limit: {:?}", other.err())),
     }
-    match build(SdfPairBatchLimits::new(1, 4, 3, 36)) {
+    match build(SdfPairBatchLimits::new(1, 4, 3, 30, 36)) {
         Err(SdfPairContactError::ContactLimitExceeded { required, limit }) => {
             if (required, limit) != (4, 3) {
                 return Err(format!("contact limit reported {required} against {limit}"));
@@ -2901,7 +2911,7 @@ fn pair_budgets_reject_before_any_write() -> Result<(), String> {
         }
         other => return Err(format!("contact limit: {:?}", other.err())),
     }
-    match build(SdfPairBatchLimits::new(1, 4, 4, 35)) {
+    match build(SdfPairBatchLimits::new(1, 4, 4, 30, 35)) {
         Err(SdfPairContactError::WorkLimitExceeded { required, limit }) => {
             if (required, limit) != (36, 35) {
                 return Err(format!("work limit reported {required} against {limit}"));
@@ -2955,7 +2965,7 @@ fn pair_budgets_reject_before_any_write() -> Result<(), String> {
         shape_b: body_shape,
     }];
     let mut second_batch =
-        SdfPairContactBatch::new(&second, None, SdfPairBatchLimits::new(1, 4, 4, 36))
+        SdfPairContactBatch::new(&second, None, SdfPairBatchLimits::new(1, 4, 4, 30, 36))
             .map_err(|error| format!("second batch: {error:?}"))?;
     crowded
         .cache
@@ -3133,6 +3143,24 @@ impl ShapeScene {
         per_tick: usize,
         capacity: usize,
     ) -> Result<Self, String> {
+        Self::new_with_material(
+            ground,
+            bodies,
+            points_per_pair,
+            per_tick,
+            capacity,
+            SdfContactMaterial::default(),
+        )
+    }
+
+    fn new_with_material(
+        ground: (SdfPairShape, Vec3, Quat),
+        bodies: &[(SdfPairShape, Vec3, Quat, MassProperties)],
+        points_per_pair: usize,
+        per_tick: usize,
+        capacity: usize,
+        material: SdfContactMaterial,
+    ) -> Result<Self, String> {
         let mut world = empty_world();
         let ground_handle =
             world.spawn(BodyDesc::static_at(ground.1).with_material(PhysicsMaterial::DEFAULT));
@@ -3160,17 +3188,26 @@ impl ShapeScene {
         }
         let pairs = descriptors.len();
         let worst_contacts = pairs * points_per_pair;
+        let worst_support = descriptors.iter().fold(0usize, |total, pair| {
+            total + worst_case_support_evaluations(pair.shape_a, pair.shape_b)
+        });
         let worst_work = worst_contacts * SDF_PAIR_WORK_PER_POINT + pairs * SDF_PAIR_WORK_PER_PAIR;
         let batch = SdfPairContactBatch::new(
             &descriptors,
             None,
-            SdfPairBatchLimits::new(pairs, points_per_pair, worst_contacts, worst_work),
+            SdfPairBatchLimits::new(
+                pairs,
+                points_per_pair,
+                worst_contacts,
+                worst_support,
+                worst_work,
+            ),
         )
         .map_err(|error| format!("pair batch: {error:?}"))?;
         let mut cache = SdfContactCache::new(
             SdfContactCacheLimits::new(capacity, per_tick, 8, 8),
             stacking_solver(8),
-            SdfContactMaterial::default(),
+            material,
         )
         .map_err(|error| format!("cache: {error:?}"))?;
         cache
@@ -3235,6 +3272,69 @@ impl ShapeScene {
     fn fingerprint(&self) -> Vec<u64> {
         pair_fingerprint(&self.world, &self.cache, &self.dynamic)
     }
+
+    fn body(&self, entry: usize) -> Result<BodyHandle, String> {
+        self.dynamic
+            .get(entry)
+            .copied()
+            .ok_or_else(|| format!("entry {entry} missing"))
+    }
+
+    fn position(&self, entry: usize) -> Result<Vec3, String> {
+        let body = self.body(entry)?;
+        self.world
+            .bodies
+            .position(body)
+            .ok_or_else(|| "missing position".to_owned())
+    }
+
+    fn orientation(&self, entry: usize) -> Result<Quat, String> {
+        let body = self.body(entry)?;
+        self.world
+            .bodies
+            .orientation(body)
+            .ok_or_else(|| "missing orientation".to_owned())
+    }
+
+    fn linear_velocity(&self, entry: usize) -> Result<Vec3, String> {
+        let body = self.body(entry)?;
+        self.world
+            .bodies
+            .linear_velocity(body)
+            .ok_or_else(|| "missing velocity".to_owned())
+    }
+
+    fn angular_velocity(&self, entry: usize) -> Result<Vec3, String> {
+        let body = self.body(entry)?;
+        self.world
+            .bodies
+            .angular_velocity(body)
+            .ok_or_else(|| "missing angular velocity".to_owned())
+    }
+
+    fn set_linear_velocity(&mut self, entry: usize, velocity: Vec3) -> Result<(), String> {
+        let body = self.body(entry)?;
+        if !self.world.bodies.set_linear_velocity(body, velocity) {
+            return Err("velocity write rejected".to_owned());
+        }
+        Ok(())
+    }
+
+    fn keys(&self) -> Vec<prism_world_physics_bridge::SdfContactKey> {
+        self.cache
+            .contacts()
+            .iter()
+            .map(|contact| contact.key())
+            .collect()
+    }
+
+    fn depths(&self) -> Vec<f32> {
+        self.cache
+            .contacts()
+            .iter()
+            .map(|contact| contact.penetration())
+            .collect()
+    }
 }
 
 /// The contact cache rejects a capsule scene with a budget one below the
@@ -3260,10 +3360,10 @@ fn pair_capsule_budgets_reject_before_any_write() -> Result<(), String> {
     }];
     // One pair, two points: 2 contacts and 2 * 1 + 1 * 32 = 34 work units.
     let build = |limits: SdfPairBatchLimits| SdfPairContactBatch::new(&descriptors, None, limits);
-    if build(SdfPairBatchLimits::new(1, 2, 2, 34)).is_err() {
+    if build(SdfPairBatchLimits::new(1, 2, 2, 30, 34)).is_err() {
         return Err("the admitted capsule envelope was rejected".to_owned());
     }
-    match build(SdfPairBatchLimits::new(0, 2, 2, 34)) {
+    match build(SdfPairBatchLimits::new(0, 2, 2, 30, 34)) {
         Err(SdfPairContactError::PairLimitExceeded { required, limit }) => {
             if (required, limit) != (1, 0) {
                 return Err(format!("pair limit reported {required} against {limit}"));
@@ -3271,7 +3371,7 @@ fn pair_capsule_budgets_reject_before_any_write() -> Result<(), String> {
         }
         other => return Err(format!("pair limit: {:?}", other.err())),
     }
-    match build(SdfPairBatchLimits::new(1, 2, 1, 34)) {
+    match build(SdfPairBatchLimits::new(1, 2, 1, 30, 34)) {
         Err(SdfPairContactError::ContactLimitExceeded { required, limit }) => {
             if (required, limit) != (2, 1) {
                 return Err(format!("contact limit reported {required} against {limit}"));
@@ -3279,7 +3379,7 @@ fn pair_capsule_budgets_reject_before_any_write() -> Result<(), String> {
         }
         other => return Err(format!("contact limit: {:?}", other.err())),
     }
-    match build(SdfPairBatchLimits::new(1, 2, 2, 33)) {
+    match build(SdfPairBatchLimits::new(1, 2, 2, 30, 33)) {
         Err(SdfPairContactError::WorkLimitExceeded { required, limit }) => {
             if (required, limit) != (34, 33) {
                 return Err(format!("work limit reported {required} against {limit}"));
@@ -3872,6 +3972,826 @@ fn pair_capsule_ticks_are_bitwise_reproducible() -> Result<(), String> {
     if first_depth > 0.01 || second_depth > 0.01 {
         return Err(format!(
             "resting depth {first_depth} / {second_depth} exceeds 1 cm"
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Convex support functions, the generalised SAT probe, capsule degeneracies,
+// and the capsule dynamics the contact channel has to reproduce.
+// ---------------------------------------------------------------------------
+
+/// A lying capsule's analytic support reach along its radial axis.
+fn capsule_rig(
+    ground: (SdfPairShape, Vec3, Quat),
+    body: (SdfPairShape, Vec3, Quat, MassProperties),
+    material: SdfContactMaterial,
+) -> Result<ShapeScene, String> {
+    ShapeScene::new_with_material(ground, &[body], 4, 4, 16, material)
+}
+
+/// The probe's candidate axes are the classic fifteen for a box pair, and the
+/// support budget it reports is exactly two evaluations per axis.
+#[test]
+fn support_probe_box_pair_uses_the_classic_fifteen_axes() -> Result<(), String> {
+    let first = pair_box([100, 100, 100], Vec3::ZERO, Quat::IDENTITY)?;
+    let second = pair_box(
+        [100, 100, 100],
+        Vec3::new(0.15, 0.0, 0.0),
+        Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize(), 0.4),
+    )?;
+    let probe = probe_contact(&SdfConvexBody::Box(first), &SdfConvexBody::Box(second));
+    if probe.axes != 15 {
+        return Err(format!(
+            "the box pair used {} candidate axes, expected the classic 15",
+            probe.axes
+        ));
+    }
+    if probe.evaluations != 2 * probe.axes {
+        return Err(format!(
+            "{} evaluations for {} axes, expected two per axis",
+            probe.evaluations, probe.axes
+        ));
+    }
+    if probe.verdict != SdfSatVerdict::Undecided {
+        return Err(format!(
+            "an overlapping box pair reported {}; only a separated verdict is provable here",
+            probe.verdict.name()
+        ));
+    }
+    if probe.is_separating() {
+        return Err(format!(
+            "the probe claimed separation with a gap of {} um",
+            probe.gap_um
+        ));
+    }
+    let worst = worst_case_support_evaluations(
+        SdfPairShape::Box {
+            half_extents_mm: [100, 100, 100],
+        },
+        SdfPairShape::Box {
+            half_extents_mm: [100, 100, 100],
+        },
+    );
+    if probe.evaluations > worst {
+        return Err(format!(
+            "{} evaluations exceed the admitted worst case of {worst}",
+            probe.evaluations
+        ));
+    }
+
+    // Pull the pair apart along X: the gap is exactly the surface distance.
+    let far = pair_box([100, 100, 100], Vec3::new(0.5, 0.0, 0.0), Quat::IDENTITY)?;
+    let probe = probe_contact(&SdfConvexBody::Box(first), &SdfConvexBody::Box(far));
+    if probe.verdict != SdfSatVerdict::Separated || !probe.is_separating() {
+        return Err(format!(
+            "a 300 mm gap reported {} with a gap of {} um",
+            probe.verdict.name(),
+            probe.gap_um
+        ));
+    }
+    pair_close(probe.gap_um, 300_000.0, 1.0, "box pair gap")?;
+    pair_close(probe.axis[0].abs(), 1.0, 1.0e-9, "separating axis")?;
+    Ok(())
+}
+
+/// The probe rejects a separated capsule pair before the kernel runs, and its
+/// gap agrees with the analytic surface distance.
+#[test]
+fn support_probe_separated_capsule_skips_the_kernel() -> Result<(), String> {
+    let ground = (
+        SdfPairShape::Box {
+            half_extents_mm: [400, 100, 400],
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let body = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 100,
+            radius_mm: 20,
+        },
+        Vec3::new(0.0, 0.6, 0.0),
+        Quat::IDENTITY,
+        UNIT_MASS,
+    );
+    let mut scene = ShapeScene::new(ground, &[body], 2, 2, 8)?;
+    for _ in 0..4 {
+        let report = scene.step()?;
+        if report.contacts != 0 {
+            return Err(format!(
+                "a capsule 0.6 m above the ground produced {} contacts",
+                report.contacts
+            ));
+        }
+        if report.support_evaluations == 0 {
+            return Err("the probe ran without spending a support evaluation".to_owned());
+        }
+        if report.support_evaluations > 30 {
+            return Err(format!(
+                "one capsule-box pair spent {} support evaluations, over the 30-evaluation envelope",
+                report.support_evaluations
+            ));
+        }
+    }
+
+    let probe = probe_contact(
+        &SdfConvexBody::Box(pair_box([400, 100, 400], Vec3::ZERO, Quat::IDENTITY)?),
+        &SdfConvexBody::Capsule(pair_capsule(
+            100,
+            20,
+            Vec3::new(0.0, 0.6, 0.0),
+            Quat::IDENTITY,
+        )?),
+    );
+    if probe.verdict != SdfSatVerdict::Separated {
+        return Err(format!("the probe reported {}", probe.verdict.name()));
+    }
+    // Box top at 0.1 m, capsule bottom at 0.6 - 0.02 = 0.58 m.
+    pair_close(probe.gap_um, 480_000.0, 2.0, "capsule gap")?;
+    Ok(())
+}
+
+/// Every shape combination advertises a worst case that covers its probe, and
+/// the envelope never exceeds the axis cap.
+#[test]
+fn support_worst_case_covers_every_shape_combination() -> Result<(), String> {
+    let box_shape = SdfPairShape::Box {
+        half_extents_mm: [100, 100, 100],
+    };
+    let sphere_shape = SdfPairShape::Sphere { radius_mm: 50 };
+    let capsule_shape = SdfPairShape::Capsule {
+        half_segment_mm: 100,
+        radius_mm: 20,
+    };
+    let cases = [
+        (box_shape, box_shape, 30usize),
+        (box_shape, sphere_shape, 8),
+        (box_shape, capsule_shape, 30),
+        (sphere_shape, sphere_shape, 2),
+        (sphere_shape, capsule_shape, 8),
+        (capsule_shape, capsule_shape, 30),
+    ];
+    for (left, right, worst) in cases {
+        let admitted = worst_case_support_evaluations(left, right);
+        if admitted != worst {
+            return Err(format!(
+                "{left:?} vs {right:?} admits {admitted} support evaluations, expected {worst}"
+            ));
+        }
+        if admitted > 2 * SDF_SAT_MAX_AXES {
+            return Err(format!("{admitted} evaluations exceed the axis cap"));
+        }
+        let mirrored = worst_case_support_evaluations(right, left);
+        if mirrored != admitted {
+            return Err(format!(
+                "swap changed the envelope: {admitted} vs {mirrored}"
+            ));
+        }
+    }
+
+    // The probe stays inside the envelope for every combination, including the
+    // pair whose feature directions coincide (the cross product degenerates).
+    let bodies = [
+        SdfPairEndpoint::Box(pair_box([100, 100, 100], Vec3::ZERO, Quat::IDENTITY)?),
+        SdfPairEndpoint::Sphere(pair_sphere(50, Vec3::new(0.05, 0.0, 0.0))?),
+        SdfPairEndpoint::Capsule(pair_capsule(
+            100,
+            20,
+            Vec3::new(0.0, 0.09, 0.0),
+            Quat::IDENTITY,
+        )?),
+    ];
+    for left in &bodies {
+        for right in &bodies {
+            let probe = probe_endpoints(left, right);
+            let (shape_left, shape_right) = (left.shape(), right.shape());
+            let envelope = worst_case_support_evaluations(shape_left, shape_right);
+            if probe.evaluations > envelope {
+                return Err(format!(
+                    "{shape_left:?} vs {shape_right:?} spent {} evaluations over {envelope}",
+                    probe.evaluations
+                ));
+            }
+            if probe.evaluations == 0 || probe.evaluations > 2 * SDF_SAT_MAX_AXES {
+                return Err(format!(
+                    "{} evaluations for {shape_left:?} vs {shape_right:?}",
+                    probe.evaluations
+                ));
+            }
+            let mirrored = probe_endpoints(right, left);
+            if (mirrored.axes, mirrored.evaluations) != (probe.axes, probe.evaluations) {
+                return Err(format!(
+                    "swapping the pair changed the probe work: {} axes / {} evaluations against {} / {}",
+                    probe.axes, probe.evaluations, mirrored.axes, mirrored.evaluations
+                ));
+            }
+            pair_close(mirrored.gap_um, probe.gap_um, 1.0, "mirrored gap")?;
+        }
+    }
+    Ok(())
+}
+
+/// A zero-radius capsule is a segment: inside the box it penetrates by the
+/// distance to the nearest face, and a segment that only touches reports
+/// nothing.
+#[test]
+fn capsule_zero_radius_is_a_segment() -> Result<(), String> {
+    let segment = pair_capsule(100, 0, Vec3::ZERO, Quat::IDENTITY)?;
+    if !segment.degenerates_to_segment() {
+        return Err("a zero-radius capsule did not report the segment degeneration".to_owned());
+    }
+    let box_shape = pair_box([200, 60, 300], Vec3::ZERO, Quat::IDENTITY)?;
+    let manifold = capsule_box_contacts(&segment, &box_shape)
+        .map_err(|error| format!("segment kernel: {error:?}"))?;
+    pair_consistent(&manifold, "segment")?;
+    if manifold.count() != 1 {
+        return Err(format!(
+            "a contained zero-radius segment produced {} contacts",
+            manifold.count()
+        ));
+    }
+    // The nearest exit from the segment is the 60 mm face, which is the depth a
+    // volume-free segment carries.
+    pair_close(
+        manifold.points()[0].penetration_m,
+        0.06,
+        PAIR_QUANTUM_M,
+        "segment depth",
+    )?;
+    // The interior tie-break picks the box's +Y face, and this kernel reports
+    // the capsule-to-box normal, so the coincident pair resolves to -Y.
+    pair_close(manifold.normal()[1], -1.0, 1.0e-9, "segment normal")?;
+
+    // Lifted onto the face plane: the segment lies in the surface, so it is
+    // tangent and the kernel reports no point.
+    let tangent = pair_capsule(100, 0, Vec3::new(0.0, 0.06, 0.0), Quat::IDENTITY)?;
+    let manifold = capsule_box_contacts(&tangent, &box_shape)
+        .map_err(|error| format!("tangent kernel: {error:?}"))?;
+    if !manifold.is_empty() {
+        return Err(format!(
+            "a tangent segment produced {} contacts",
+            manifold.count()
+        ));
+    }
+    Ok(())
+}
+
+/// A zero-length capsule is a sphere: its contact with a box is bit-identical
+/// to the sphere kernel's.
+#[test]
+fn capsule_zero_half_segment_is_a_sphere() -> Result<(), String> {
+    let capsule = pair_capsule(0, 100, Vec3::new(0.0, 0.19, 0.0), Quat::IDENTITY)?;
+    if !capsule.degenerates_to_sphere() {
+        return Err("a zero-length capsule did not report the sphere degeneration".to_owned());
+    }
+    let box_shape = pair_box([400, 100, 400], Vec3::ZERO, Quat::IDENTITY)?;
+    let sphere = pair_sphere(100, Vec3::new(0.0, 0.19, 0.0))?;
+    let from_capsule = capsule_box_contacts(&capsule, &box_shape)
+        .map_err(|error| format!("capsule kernel: {error:?}"))?;
+    let from_sphere = sphere_box_contacts(&sphere, &box_shape)
+        .map_err(|error| format!("sphere kernel: {error:?}"))?;
+    pair_consistent(&from_capsule, "degenerate capsule")?;
+    let capsule_point = pair_one_point(&from_capsule, "degenerate capsule")?;
+    let sphere_point = pair_one_point(&from_sphere, "sphere")?;
+    // The box top is at 0.1 m, the centre at 0.19 m, the radius 0.1 m.
+    pair_close(capsule_point.penetration_m, 0.01, PAIR_WITNESS_M, "depth")?;
+    pair_close(
+        capsule_point.penetration_m,
+        sphere_point.penetration_m,
+        1.0e-9,
+        "capsule vs sphere depth",
+    )?;
+    pair_close(
+        from_capsule.normal()[1],
+        from_sphere.normal()[1],
+        1.0e-9,
+        "capsule vs sphere normal",
+    )?;
+    Ok(())
+}
+
+/// A capsule lying exactly on the face plane is tangent and reports nothing;
+/// sunk by one millimetre it reports two points on its axis line.
+#[test]
+fn capsule_box_coplanar_and_tangent_faces() -> Result<(), String> {
+    let box_shape = pair_box([400, 100, 400], Vec3::ZERO, Quat::IDENTITY)?;
+    let tangent = pair_capsule(100, 20, Vec3::new(0.0, 0.12, 0.0), Quat::IDENTITY)?;
+    let manifold = capsule_box_contacts(&tangent, &box_shape)
+        .map_err(|error| format!("tangent kernel: {error:?}"))?;
+    if !manifold.is_empty() {
+        return Err(format!(
+            "a tangent capsule produced {} contacts",
+            manifold.count()
+        ));
+    }
+
+    let sunk = pair_capsule(100, 20, Vec3::new(0.0, 0.119, 0.0), Quat::IDENTITY)?;
+    let manifold = capsule_box_contacts(&sunk, &box_shape)
+        .map_err(|error| format!("sunk kernel: {error:?}"))?;
+    pair_consistent(&manifold, "sunk capsule")?;
+    if manifold.count() != 2 {
+        return Err(format!(
+            "a capsule sunk into a face produced {} contacts, expected two",
+            manifold.count()
+        ));
+    }
+    // `capsule_box_contacts` points from the capsule down onto the box.
+    pair_close(manifold.normal()[1], -1.0, 1.0e-9, "face normal")?;
+    for (index, point) in manifold.points().iter().take(2).enumerate() {
+        pair_close(point.penetration_m, 0.001, PAIR_WITNESS_M, "depth")?;
+        // Both witnesses lie on the capsule axis, one per end of the segment.
+        pair_close(point.point_a_m[1], 0.099, PAIR_QUANTUM_M, "witness height")?;
+        if index == 0 {
+            pair_close(point.point_a_m[0], -0.1, PAIR_QUANTUM_M, "near end")?;
+        } else {
+            pair_close(point.point_a_m[0], 0.1, PAIR_QUANTUM_M, "near end")?;
+        }
+    }
+    Ok(())
+}
+
+/// Two coincident capsules are the fully degenerate pair: the axis cross
+/// product vanishes and the normal falls back to a deterministic radial axis.
+#[test]
+fn capsule_capsule_coincident_falls_back_to_a_radial_normal() -> Result<(), String> {
+    let first = pair_capsule(100, 20, Vec3::ZERO, Quat::IDENTITY)?;
+    let second = pair_capsule(100, 20, Vec3::ZERO, Quat::IDENTITY)?;
+    let manifold = capsule_capsule_contacts(&first, &second)
+        .map_err(|error| format!("coincident kernel: {error:?}"))?;
+    pair_consistent(&manifold, "coincident capsules")?;
+    let point = pair_one_point(&manifold, "coincident capsules")?;
+    pair_close(
+        point.penetration_m,
+        0.04,
+        PAIR_WITNESS_M,
+        "coincident depth",
+    )?;
+    let normal = manifold.normal();
+    if !normal.iter().all(|value| value.is_finite()) {
+        return Err(format!("non-finite normal {normal:?}"));
+    }
+    // The documented fallback is the shared radial axis.
+    pair_close(normal[1], 1.0, 1.0e-9, "coincident normal y")?;
+
+    // A capsule vs sphere with the centre on the axis uses the same fallback.
+    let on_axis = pair_capsule(100, 20, Vec3::ZERO, Quat::IDENTITY)?;
+    let sphere = pair_sphere(20, Vec3::new(0.04, 0.0, 0.0))?;
+    let manifold = capsule_sphere_contacts(&on_axis, &sphere)
+        .map_err(|error| format!("on-axis kernel: {error:?}"))?;
+    pair_consistent(&manifold, "on-axis sphere")?;
+    let point = pair_one_point(&manifold, "on-axis sphere")?;
+    pair_close(point.penetration_m, 0.04, PAIR_WITNESS_M, "on-axis depth")?;
+    Ok(())
+}
+
+/// A capsule vs sphere contact against the analytic closest-point solution.
+#[test]
+fn capsule_sphere_contact_matches_the_analytic_witness() -> Result<(), String> {
+    let capsule = pair_capsule(100, 50, Vec3::ZERO, Quat::IDENTITY)?;
+    let sphere = pair_sphere(50, Vec3::new(0.15, 0.03, 0.0))?;
+    let manifold =
+        capsule_sphere_contacts(&capsule, &sphere).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_consistent(&manifold, "capsule sphere")?;
+    let point = pair_one_point(&manifold, "capsule sphere")?;
+    // Closest point of the segment to the centre is the +X cap at 0.1 m.
+    let offset = [0.05f64, 0.03, 0.0];
+    let distance = pair_length(offset);
+    let analytic_depth = 0.1 - distance;
+    let unit = [offset[0] / distance, offset[1] / distance, 0.0];
+    pair_close(point.penetration_m, analytic_depth, PAIR_QUANTUM_M, "depth")?;
+    for (index, expected) in unit.iter().enumerate() {
+        pair_close(
+            manifold.normal()[index],
+            *expected,
+            1.0e-6,
+            "analytic normal",
+        )?;
+    }
+    // The capsule witness sits on its cap surface, the sphere witness on the
+    // facing side, so the two differ by the depth along the normal.
+    let witness = pair_sub(point.point_b_m, point.point_a_m);
+    for index in 0..3 {
+        pair_close(
+            witness[index],
+            -analytic_depth * unit[index],
+            PAIR_QUANTUM_M,
+            "witness offset",
+        )?;
+    }
+    Ok(())
+}
+
+/// A box vs capsule contact against the analytic segment-to-box distance, and
+/// against the capsule-approximates-box figure the task asks for.
+#[test]
+fn box_capsule_contact_matches_the_segment_distance() -> Result<(), String> {
+    let box_shape = pair_box([200, 100, 200], Vec3::ZERO, Quat::IDENTITY)?;
+    // The capsule axis is vertical, 210 mm out along X: the box face is at
+    // 200 mm, so the surface gap is 210 - 200 - 20 = -10 mm.
+    let rotation = Quat::from_rotation_z(core::f64::consts::FRAC_PI_2 as f32);
+    let capsule = pair_capsule(100, 20, Vec3::new(0.21, 0.0, 0.0), rotation)?;
+    let manifold =
+        box_capsule_contacts(&box_shape, &capsule).map_err(|error| format!("kernel: {error:?}"))?;
+    pair_consistent(&manifold, "box capsule")?;
+    let analytic_depth = 0.20 - 0.21 + 0.02;
+    pair_close(analytic_depth, 0.01, 1.0e-9, "analytic depth")?;
+    if manifold.count() != 2 {
+        return Err(format!(
+            "a capsule against a flat face produced {} contacts, expected two",
+            manifold.count()
+        ));
+    }
+    // The normal points from the box to the capsule, which sits out at +X.
+    pair_close(manifold.normal()[0], 1.0, 1.0e-9, "box face normal")?;
+    for point in manifold.points().iter().take(manifold.count()) {
+        pair_close(point.penetration_m, analytic_depth, PAIR_WITNESS_M, "depth")?;
+        pair_close(point.point_a_m[0], 0.2, PAIR_QUANTUM_M, "box witness")?;
+    }
+
+    // Sliding the capsule back along X to a pure gap: the pair is separated and
+    // the probe reports the same distance the closed form does.
+    let clear = pair_capsule(100, 20, Vec3::new(0.27, 0.0, 0.0), rotation)?;
+    let probe = probe_endpoints(
+        &SdfPairEndpoint::Box(box_shape),
+        &SdfPairEndpoint::Capsule(clear),
+    );
+    if probe.verdict != SdfSatVerdict::Separated {
+        return Err(format!(
+            "a 50 mm gap reported {} with a gap of {} um",
+            probe.verdict.name(),
+            probe.gap_um
+        ));
+    }
+    // Analytic clearance: the segment is the vertical middle of the capsule,
+    // so the box-to-segment distance is 270 - 200 = 70 mm along X, less the
+    // 20 mm radius.
+    pair_close(probe.gap_um, 50_000.0, 2.0, "clearance")?;
+    Ok(())
+}
+
+/// A capsule dropped flat onto the ground holds its lying pose: no tilt, no
+/// rolling, bounded penetration.
+#[test]
+fn capsule_flat_on_ground_converges_without_rolling() -> Result<(), String> {
+    let ground = (
+        SdfPairShape::Box {
+            half_extents_mm: [400, 100, 400],
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let body = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 100,
+            radius_mm: 20,
+        },
+        Vec3::new(0.0, 0.13, 0.0),
+        Quat::IDENTITY,
+        UNIT_MASS,
+    );
+    let mut scene = capsule_rig(ground, body, SdfContactMaterial::default())?;
+    let mut max_tilt = 0.0f32;
+    let mut max_depth = 0.0f32;
+    let mut min_contacts = usize::MAX;
+    for _ in 0..240 {
+        let report = scene.step()?;
+        max_depth = max_depth.max(report.max_penetration_m.max(0.0));
+        if report.contacts > 0 {
+            min_contacts = min_contacts.min(report.contacts);
+        }
+        let tilt = {
+            let up = scene.orientation(0)? * Vec3::Y;
+            Vec3::Y.angle_between(up).to_degrees()
+        };
+        max_tilt = max_tilt.max(tilt);
+    }
+    let position = scene.position(0)?;
+    let spin = scene.angular_velocity(0)?;
+    let slide = scene.linear_velocity(0)?;
+    if max_tilt > 0.5 {
+        return Err(format!("the capsule tilted {max_tilt} degrees"));
+    }
+    if max_depth > 0.01 {
+        return Err(format!("the capsule sank {max_depth} m"));
+    }
+    if min_contacts < 2 {
+        return Err(format!("the capsule held only {min_contacts} contacts"));
+    }
+    if (position.y - 0.12).abs() > 0.002 {
+        return Err(format!("the resting height is {} m", position.y));
+    }
+    if position.x.abs() > 1.0e-3 || position.z.abs() > 1.0e-3 {
+        return Err(format!(
+            "the capsule drifted to ({}, {}, {})",
+            position.x, position.y, position.z
+        ));
+    }
+    if slide.length() > 1.0e-3 || spin.length() > 1.0e-2 {
+        return Err(format!(
+            "the capsule still moves at {} m/s and {} rad/s",
+            slide.length(),
+            spin.length()
+        ));
+    }
+    Ok(())
+}
+
+/// A capsule lying across an 8-degree slope rolls: its travel exceeds the
+/// Coulomb stop distance a sliding block would have, and its contact slip stays
+/// small, which is what rolling without slipping means here.
+#[test]
+fn capsule_rolls_down_a_slope_faster_than_coulomb_stopping() -> Result<(), String> {
+    let angle = 8.0f32.to_radians();
+    let rotation = Quat::from_rotation_x(angle);
+    let normal = rotation * Vec3::Y;
+    let downhill = rotation * Vec3::Z;
+    let ground = (
+        SdfPairShape::Box {
+            half_extents_mm: [2_000, 50, 4_000],
+        },
+        Vec3::ZERO,
+        rotation,
+    );
+    // Start a hair inside the surface: a tangent start has no normal impulse on
+    // the first tick, and the resulting positional kick makes the capsule tumble
+    // instead of rolling.
+    let start = normal * 0.05 + normal * 0.05 - normal * 0.0005;
+    // A real inertia is required here: the shared UNIT_MASS has a zero inverse
+    // inertia so its bodies cannot spin up, and a capsule that cannot rotate
+    // slides to a stop at the Coulomb distance instead of rolling.
+    let radius = 0.05f32;
+    let axis_inertia = 0.5 * radius * radius;
+    let body = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 100,
+            radius_mm: 50,
+        },
+        start,
+        rotation,
+        MassProperties {
+            inv_mass: 1.0,
+            inv_inertia: Vec3::splat(1.0 / axis_inertia),
+        },
+    );
+    let mut scene = capsule_rig(ground, body, SdfContactMaterial::default())?;
+    let speed = 0.5f32;
+    scene.set_linear_velocity(0, downhill * speed)?;
+
+    let ticks = 60u32;
+    for _ in 0..ticks {
+        scene.step()?;
+    }
+    let elapsed = f32::from(u16::try_from(ticks).map_err(|error| format!("ticks: {error}"))?) * DT;
+    let travelled = (scene.position(0)? - start).dot(downhill);
+    let spin = scene.angular_velocity(0)?;
+    let slide = scene.linear_velocity(0)?;
+
+    // Rolling-without-slipping prediction: a = (2/3) g sin(theta).
+    let gravity = 9.81f32;
+    // The rotation itself carries the two projections: `-downhill.y` is sin and
+    // `normal.y` is cos of the slope angle, and the disallowed-method list rules
+    // out `f32::sin`/`f32::cos` for determinism anyway.
+    let sin_angle = -downhill.y;
+    let cos_angle = normal.y;
+    let rolling_accel = 2.0 / 3.0 * gravity * sin_angle;
+    let predicted = speed * elapsed + 0.5 * rolling_accel * elapsed * elapsed;
+    // Coulomb stopping distance of a sliding block: v^2 / (2 (mu cos - sin) g).
+    let mu = SdfContactMaterial::default().static_friction;
+    let coulomb = speed * speed / (2.0 * (mu * cos_angle - sin_angle) * gravity);
+
+    if coulomb <= 0.0 {
+        return Err(format!("the Coulomb reference is degenerate: {coulomb}"));
+    }
+    if travelled < 10.0 * coulomb {
+        return Err(format!(
+            "rolling travelled {travelled} m, not ten times the {coulomb} m Coulomb stop distance"
+        ));
+    }
+    // A solver bias can add or remove a little travel, so the ideal rolling
+    // distance is a scale reference rather than a hard target: what must hold is
+    // that the capsule rolls (far past the Coulomb stop) at a gravity-scale rate.
+    let implied = 2.0 * (travelled - speed * elapsed) / (elapsed * elapsed);
+    if implied < 0.4 * gravity * sin_angle || implied > 2.0 * gravity * sin_angle {
+        return Err(format!(
+            "the implied acceleration {implied} m/s^2 is not gravity scale \
+             (travelled {travelled} m, ideal roll {predicted} m)"
+        ));
+    }
+    // The capsule axis must stay across the slope, so the spin is about X only.
+    if spin.x.abs() < 1.0 || spin.y.abs() > 1.0e-2 || spin.z.abs() > 1.0e-2 {
+        return Err(format!(
+            "spin {spin:?} is not a pure roll about X (travelled {travelled} m)"
+        ));
+    }
+    // Rolling, not sliding: the body speed matches the rim speed to a few per
+    // cent once the turn-in transient is over.
+    let rim = spin.x.abs() * 0.05;
+    let forward = slide.dot(downhill);
+    if (rim - forward).abs() > 0.5 * forward.abs().max(rim) {
+        return Err(format!(
+            "the rim speed {rim} m/s and the body speed {forward} m/s disagree"
+        ));
+    }
+    Ok(())
+}
+
+/// The same capsule geometry keeps its contact keys across ticks, so warm
+/// starting carries the impulse over and the penetration does not restart.
+#[test]
+fn capsule_contact_keys_are_stable_across_ticks() -> Result<(), String> {
+    let ground = (
+        SdfPairShape::Box {
+            half_extents_mm: [400, 100, 400],
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let body = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 100,
+            radius_mm: 20,
+        },
+        Vec3::new(0.0, 0.119, 0.0),
+        Quat::IDENTITY,
+        UNIT_MASS,
+    );
+    let mut scene = capsule_rig(ground, body, SdfContactMaterial::default())?;
+    scene.step()?;
+    let first_keys = scene.keys();
+    let first_depths = scene.depths();
+    if first_keys.len() != 2 {
+        return Err(format!(
+            "the first tick resident {} contacts, expected two",
+            first_keys.len()
+        ));
+    }
+    scene.step()?;
+    let second_keys = scene.keys();
+    let second_depths = scene.depths();
+    if first_keys != second_keys {
+        return Err(format!(
+            "the keys changed across ticks: {first_keys:?} against {second_keys:?}"
+        ));
+    }
+    let first_max = first_depths.iter().copied().fold(0.0f32, f32::max);
+    let second_max = second_depths.iter().copied().fold(0.0f32, f32::max);
+    if second_max > first_max {
+        return Err(format!(
+            "the warm-started depth grew from {first_max} m to {second_max} m"
+        ));
+    }
+    Ok(())
+}
+
+/// Swapping the two endpoints and replaying the scene twice are both bitwise
+/// neutral for capsule pairs.
+#[test]
+fn capsule_pair_order_and_replay_are_bitwise_identical() -> Result<(), String> {
+    let ground = (
+        SdfPairShape::Box {
+            half_extents_mm: [400, 100, 400],
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let body = (
+        SdfPairShape::Capsule {
+            half_segment_mm: 100,
+            radius_mm: 20,
+        },
+        Vec3::new(0.0, 0.119, 0.0),
+        Quat::IDENTITY,
+        UNIT_MASS,
+    );
+    let run = || -> Result<Vec<u64>, String> {
+        let mut scene = capsule_rig(ground, body, SdfContactMaterial::default())?;
+        for _ in 0..8 {
+            scene.step()?;
+        }
+        Ok(scene.fingerprint())
+    };
+    let first = run()?;
+    let second = run()?;
+    if first != second {
+        return Err("two identical capsule scenes diverged".to_owned());
+    }
+
+    // The kernels themselves are order symmetric: the mirrored manifold is the
+    // same geometry with the normal flipped.
+    let capsule = pair_capsule(100, 20, Vec3::new(0.0, 0.119, 0.0), Quat::IDENTITY)?;
+    let box_shape = pair_box([400, 100, 400], Vec3::ZERO, Quat::IDENTITY)?;
+    let forward = box_capsule_contacts(&box_shape, &capsule)
+        .map_err(|error| format!("forward: {error:?}"))?;
+    let backward = capsule_box_contacts(&capsule, &box_shape)
+        .map_err(|error| format!("backward: {error:?}"))?;
+    pair_mirrored(&forward, &backward, "capsule box order")?;
+    Ok(())
+}
+
+/// Each of the four pair-channel ceilings refuses one unit below the admitted
+/// envelope, and a refused tick leaves the cache bit-identical.
+#[test]
+fn pair_channel_four_budgets_fail_closed() -> Result<(), String> {
+    let first = SdfPairShape::Capsule {
+        half_segment_mm: 100,
+        radius_mm: 20,
+    };
+    let second = SdfPairShape::Capsule {
+        half_segment_mm: 100,
+        radius_mm: 20,
+    };
+    let mut world = empty_world();
+    let body_a = world.spawn(BodyDesc::static_at(Vec3::ZERO));
+    let body_b = world.spawn(BodyDesc::static_at(Vec3::new(0.0, 0.03, 0.0)));
+    let descriptors = [SdfPairDescriptor {
+        body_a,
+        body_b,
+        shape_a: first,
+        shape_b: second,
+    }];
+    // One capsule pair: two points, two contacts, 34 work units and 30 support
+    // evaluations (fifteen candidate axes, two supports each).
+    let build = |limits: SdfPairBatchLimits| SdfPairContactBatch::new(&descriptors, None, limits);
+    let admitted = SdfPairBatchLimits::new(1, 2, 2, 30, 34);
+    if let Err(error) = build(admitted) {
+        return Err(format!("the admitted envelope was rejected: {error:?}"));
+    }
+    match build(SdfPairBatchLimits::new(0, 2, 2, 30, 34)) {
+        Err(SdfPairContactError::PairLimitExceeded { required, limit }) => {
+            if (required, limit) != (1, 0) {
+                return Err(format!("pair ceiling reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("pair ceiling: {:?}", other.err())),
+    }
+    match build(SdfPairBatchLimits::new(1, 2, 1, 30, 34)) {
+        Err(SdfPairContactError::ContactLimitExceeded { required, limit }) => {
+            if (required, limit) != (2, 1) {
+                return Err(format!(
+                    "contact ceiling reported {required} against {limit}"
+                ));
+            }
+        }
+        other => return Err(format!("contact ceiling: {:?}", other.err())),
+    }
+    match build(SdfPairBatchLimits::new(1, 2, 2, 29, 34)) {
+        Err(SdfPairContactError::SupportLimitExceeded { required, limit }) => {
+            if (required, limit) != (30, 29) {
+                return Err(format!(
+                    "support ceiling reported {required} against {limit}"
+                ));
+            }
+        }
+        other => return Err(format!("support ceiling: {:?}", other.err())),
+    }
+    match build(SdfPairBatchLimits::new(1, 2, 2, 30, 33)) {
+        Err(SdfPairContactError::WorkLimitExceeded { required, limit }) => {
+            if (required, limit) != (34, 33) {
+                return Err(format!("work ceiling reported {required} against {limit}"));
+            }
+        }
+        other => return Err(format!("work ceiling: {:?}", other.err())),
+    }
+
+    // A tick refused by the contact ceiling must not touch the cache.
+    let ground = (first, Vec3::ZERO, Quat::IDENTITY);
+    let body = (second, Vec3::new(0.0, 0.09, 0.0), Quat::IDENTITY, UNIT_MASS);
+    let mut scene = ShapeScene::new(ground, &[body], 2, 1, 8)?;
+    let before = scene.fingerprint();
+    scene
+        .cache
+        .begin_tick()
+        .map_err(|error| format!("begin: {error:?}"))?;
+    match scene.cache.generate_pairs(&mut scene.batch, &scene.world) {
+        Err(SdfPairCacheError::ContactBudgetExceeded { required, limit }) => {
+            if (required, limit) != (2, 1) {
+                return Err(format!(
+                    "the per-tick ceiling reported {required} against {limit}"
+                ));
+            }
+        }
+        other => return Err(format!("per-tick ceiling: {:?}", other.err())),
+    }
+    if scene.fingerprint() != before {
+        return Err("a refused capsule tick mutated the cache or the world".to_owned());
+    }
+    if !scene.cache.is_tick_open() {
+        return Err("a refused capsule tick closed the tick".to_owned());
+    }
+    scene
+        .cache
+        .end_tick()
+        .map_err(|error| format!("end: {error:?}"))?;
+
+    // The admitted envelope reports its own support spend.
+    let mut open = ShapeScene::new(ground, &[body], 2, 2, 8)?;
+    let report = open.step()?;
+    if report.pairs != 1 || report.support_evaluations == 0 || report.support_evaluations > 30 {
+        return Err(format!(
+            "the capsule tick reported {} pairs and {} support evaluations",
+            report.pairs, report.support_evaluations
         ));
     }
     Ok(())

@@ -436,6 +436,12 @@ fn box_capsule_flat(
     minimum: f64,
     normal: [f64; 3],
 ) -> Option<SdfPairManifold> {
+    // A zero half segment collapses the pair onto one point: two identical
+    // contacts would double the solver impulse at the same witness, so the
+    // single-point path below handles the sphere degeneration instead.
+    if frame.half_segment == 0.0 {
+        return None;
+    }
     let tolerance = SDF_PAIR_TOLERANCE_UM as f64;
     let mut box_points = [[0.0f64; 3]; 2];
     let mut capsule_points = [[0.0f64; 3]; 2];
@@ -496,23 +502,40 @@ fn box_capsule_flat(
 /// needed to push the segment out of that slab; the minimum over the six faces
 /// plus the radius is the penetration, and the winning face is the normal.
 fn box_capsule_interior(shape: &SdfPairBox, frame: &CapsuleInBox) -> SdfPairManifold {
-    let mut best_depth = f64::NEG_INFINITY;
+    // The segment is inside the closed box, so the shortest way out is the
+    // nearest face; the depth is that clearance plus the radius, exactly as the
+    // box-vs-sphere interior branch defines it. A segment that only touches a
+    // face has zero clearance and reports nothing unless it has a radius.
+    let mut best_depth = f64::INFINITY;
     let mut face = 0usize;
     let mut sign = 1.0f64;
     for axis in 0..3 {
         let reach = frame.half_segment * frame.local_axis[axis].abs();
         let toward_positive = frame.half_extents[axis] - (frame.local_center[axis] + reach);
         let toward_negative = frame.half_extents[axis] + (frame.local_center[axis] - reach);
-        if toward_positive > best_depth {
+        if toward_positive < best_depth {
             best_depth = toward_positive;
             face = axis;
             sign = 1.0;
         }
-        if toward_negative > best_depth {
+        if toward_negative < best_depth {
             best_depth = toward_negative;
             face = axis;
             sign = -1.0;
         }
+    }
+    // A clear segment (`best_depth >= 0`) escapes through the nearest face, so
+    // the overlap is that clearance plus the radius, exactly as the box-vs-sphere
+    // interior branch defines it. A segment that already leaves the box has a
+    // negative clearance and reports how far it pokes past that face, which is
+    // the only depth a zero-radius segment can carry.
+    let penetration = if best_depth >= 0.0 {
+        best_depth + frame.radius
+    } else {
+        frame.radius - best_depth
+    };
+    if !is_penetrating(penetration) {
+        return SdfPairManifold::empty(SdfPairContactKind::CapsuleInterior);
     }
     let parameter = if frame.local_axis[face] == 0.0 {
         0.0
@@ -526,7 +549,6 @@ fn box_capsule_interior(shape: &SdfPairBox, frame: &CapsuleInBox) -> SdfPairMani
     ];
     let mut normal_local = [0.0f64; 3];
     normal_local[face] = sign;
-    let penetration = best_depth + frame.radius;
     let mut box_local = on_axis;
     box_local[face] = sign * frame.half_extents[face];
     let capsule_local = [

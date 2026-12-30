@@ -27,6 +27,26 @@
 //! Both stay far below the `100 µm` contact tolerance
 //! ([`super::SDF_PAIR_TOLERANCE_UM`]), and the `f64` arithmetic of a single
 //! kernel evaluation adds less than `1 µm` at the `1 km` coordinate limit.
+//!
+//! # Degenerate authoring values
+//!
+//! Both radii may be zero on purpose, because the pair channel supports the
+//! two limits of the shape and callers use them as explicit test geometry:
+//!
+//! - `half_segment_mm == 0` collapses the solid to the ball of `radius_mm`
+//!   around the centre; the pair channel then behaves exactly like
+//!   [`super::SdfPairSphere`] of the same radius;
+//! - `radius_mm == 0` leaves the bare segment
+//!   `[centre - half_segment_mm * axis, centre + half_segment_mm * axis]`,
+//!   which is a lowered-dimension convex body: a kernel only reports a contact
+//!   when the segment truly penetrates the other solid, so a merely touching
+//!   segment produces no manifold instead of a zero-depth one;
+//! - both zero is a single point and has no separating volume, so it is
+//!   rejected rather than silently turned into a "contact at every tick".
+//!
+//! The fallback normal of a degenerate capsule is documented on
+//! [`super::capsule_capsule_contacts`] and friends: the segment axis, then the
+//! basis radial, then world `+X`.
 
 use core::fmt;
 
@@ -51,11 +71,12 @@ const UM_PER_MM: i64 = 1_000;
 /// enum keeps its shape and does not grow a capsule-specific arm.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SdfCapsuleError {
-    /// The half segment was zero, which would silently turn the capsule into a
-    /// sphere of radius `radius_mm`.
-    ZeroHalfSegment,
-    /// The radius was zero, which would make the solid a bare segment.
-    ZeroRadius,
+    /// Half segment and radius were both zero, leaving a single point.
+    ///
+    /// One zero alone is admitted as the documented sphere or segment limit;
+    /// two zeros leave a body with no volume whose separating-axis test would
+    /// degenerate to "touching at one point", which is not a useful contact.
+    DegenerateCapsule,
     /// The half segment exceeds [`SDF_MAX_HALF_EXTENT_MM`].
     HalfSegmentOutOfRange {
         /// Requested half segment, in millimetres.
@@ -85,12 +106,7 @@ impl std::error::Error for SdfCapsuleError {}
 impl From<SdfCapsuleError> for SdfShapeError {
     fn from(error: SdfCapsuleError) -> Self {
         match error {
-            SdfCapsuleError::ZeroHalfSegment => Self::ZeroHalfExtent {
-                axis: SDF_CAPSULE_AXIS as u8,
-            },
-            SdfCapsuleError::ZeroRadius => Self::ZeroHalfExtent {
-                axis: SDF_CAPSULE_RADIAL_AXIS as u8,
-            },
+            SdfCapsuleError::DegenerateCapsule => Self::ZeroHalfExtent { axis: 0 },
             SdfCapsuleError::HalfSegmentOutOfRange { .. } => Self::HalfExtentOutOfRange {
                 axis: SDF_CAPSULE_AXIS as u8,
             },
@@ -120,18 +136,20 @@ impl SdfOrientedCapsule {
     ///
     /// # Errors
     ///
-    /// Returns [`SdfCapsuleError`] for a zero or oversized half segment or
-    /// radius, and for a basis that fails [`SdfFixedBasis::validate`].
+    /// Returns [`SdfCapsuleError::DegenerateCapsule`] when both lengths are
+    /// zero, [`SdfCapsuleError::HalfSegmentOutOfRange`] or
+    /// [`SdfCapsuleError::RadiusOutOfRange`] above the shape limit, and the
+    /// basis variant of [`SdfFixedBasis::validate`] for a bad orientation.
+    ///
+    /// A single zero is admitted: see the module section on degenerate
+    /// authoring values.
     pub fn new(
         half_segment_mm: u32,
         radius_mm: u32,
         basis: SdfFixedBasis,
     ) -> Result<Self, SdfCapsuleError> {
-        if half_segment_mm == 0 {
-            return Err(SdfCapsuleError::ZeroHalfSegment);
-        }
-        if radius_mm == 0 {
-            return Err(SdfCapsuleError::ZeroRadius);
+        if half_segment_mm == 0 && radius_mm == 0 {
+            return Err(SdfCapsuleError::DegenerateCapsule);
         }
         if half_segment_mm > SDF_MAX_HALF_EXTENT_MM {
             return Err(SdfCapsuleError::HalfSegmentOutOfRange {
@@ -220,6 +238,18 @@ impl SdfOrientedCapsule {
     #[must_use]
     pub fn bounding_radius_mm(&self) -> f64 {
         f64::from(self.half_segment_mm) + f64::from(self.radius_mm)
+    }
+
+    /// Whether the segment collapsed and the body is a ball of `radius_mm`.
+    #[must_use]
+    pub const fn degenerates_to_sphere(&self) -> bool {
+        self.half_segment_mm == 0
+    }
+
+    /// Whether the radius collapsed and the body is the bare segment.
+    #[must_use]
+    pub const fn degenerates_to_segment(&self) -> bool {
+        self.radius_mm == 0
     }
 }
 

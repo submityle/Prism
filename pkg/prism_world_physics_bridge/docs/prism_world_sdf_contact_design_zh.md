@@ -764,3 +764,104 @@ RadiusOutOfRange, Basis }`，`From<SdfCapsuleError> for SdfShapeError`（零 →
    约定；`SDF_CAPSULE_AXIS = 0` 把这件事显式化。
 8. **删除 `UnsupportedShapePair`**：现在 9 种组合都有内核，保留它会留下一条永远不会命中的错误分支；
    引擎未发布，允许破坏性变更。
+
+## 18. 凸体支撑函数与一般化 SAT（胶囊与一般凸体）
+
+### 18.1 问题
+
+§17 把形状对渠道从「盒/球」扩到胶囊，但每对组合仍各写一个内核，判定「这一对是否可能接触」完全靠
+内核自己；预检只有 pairs / points / contacts / work 四项，无法表达「这一对要花多少次支撑函数评估」，
+也无法把 SAT 复用到盒以外的组合。本轮把判定抽成「凸体 + 支撑函数」，并把支撑评估次数做成第四项
+fail-closed 预算。
+
+### 18.2 `SdfConvexBody` 与支撑函数
+
+`src/sdf/convex_support.rs`：
+
+| 形状 | `reach_um(axis)`（沿单位轴的支撑半径） | 特征方向 |
+| --- | --- | --- |
+| 盒 | `Σ half_um[i] * |dot(column_i, axis)|` | 基的三列（3 个） |
+| 球 | `radius_um`（各向同性） | 无（0 个） |
+| 胶囊 | `half_seg_um * |dot(axis, capsule_axis)| + radius_um` | 局部 X（轴）、径向列、第三列（3 个） |
+
+`probe_contact(a, b)` 的候选轴 = A 的特征方向 ∪ B 的特征方向 ∪ 两者两两叉积；任一方无特征方向（球）
+时追加质心连线轴。轴先规范化（取使最大分量为正的符号）并按 `AXIS_DUPLICATE_SINE = 1e-9` 去重，
+所以交换 a/b 后轴集合逐位相同。逐轴算区间间隙
+
+```
+gap = |dot(c_b - c_a, unit)| - reach_a(unit) - reach_b(unit)
+```
+
+取**最大** gap：只要存在一个轴使 gap > 0，两凸体就被该轴分离（分离对任何凸体都可靠）。判据是
+`gap > SDF_SAT_TOUCHING_GUARD_UM = 1e-3`（1 nm），再往下交给内核判相切。反过来「所有轴都 ≤ 0」对
+盒这种多面体是重叠证明，对曲面体只是「未证明分离」，因此 `SdfSatVerdict` 明确分成 `Separated` 与
+`Undecided`，内核仍然照常调用——probe 只做「确定分离时跳过内核」这一件保守的事。
+
+- 盒-盒：3 + 3 + 9 = 15 轴（与 §16.2 的经典 15 轴一致），30 次支撑评估。
+- 胶囊-盒 / 胶囊-胶囊：30 次；球-盒 / 球-胶囊：8 次；球-球：2 次。
+- 轴数上限 `SDF_SAT_MAX_AXES = 16`，评估数 = 轴数 × `SDF_SAT_SUPPORT_EVALUATIONS_PER_AXIS = 2`。
+
+`worst_case_support_evaluations(shape_a, shape_b)` 给出上述上界的闭式，供批构造期预检。
+
+### 18.3 四项预算
+
+`SdfPairBatchLimits::new(max_pairs, max_points_per_pair, max_contacts, max_support_evaluations, max_work)`：
+
+| 预算 | 检查时机 | 错误 |
+| --- | --- | --- |
+| pairs（= 查询数） | 构造期 | `PairLimitExceeded` |
+| contacts | 构造期（worst = pairs × points） | `ContactLimitExceeded` |
+| support evaluations | 构造期（worst = Σ 每对上界）**且** 生成期实测累加 | `SupportLimitExceeded` |
+| work | 构造期（worst = contacts + 32/pair） | `WorkLimitExceeded` |
+
+`SdfPairBatchReport` 与 `SdfPairGenerateReport` 各加一个 `support_evaluations` 字段，ECS 的
+`SdfPhysicsTickReport.support_evaluations` 直接透出。
+
+### 18.4 胶囊退化取值表
+
+| 退化 | 语义 | 取值 |
+| --- | --- | --- |
+| `radius_mm == 0` | 退化为线段（无体积） | 盒内：深度 = 最近面逃逸距离；相切于面：深度 0，不报接触 |
+| `half_segment_mm == 0` | 退化为球 | 盒-胶囊与该球的 `sphere_box_contacts` 逐位一致（1 点，不再出 2 点重复 witness） |
+| 两者都 0 | 拒绝 | `SdfCapsuleError::DegenerateCapsule` → `SdfShapeError::ZeroHalfExtent{axis:0}` |
+| 共面 | 面内相切 | 深度 0，空流形 |
+| 相切 | 深度 0 | 空流形（`is_penetrating` 要求严格 > 0） |
+| 完全重合 | 法线退化 | 胶囊-胶囊用径向列（`+Y`）；胶囊-盒 interior 取盒 `+Y` 面，故 capsule→box 法线为 `-Y` |
+| 法线退化 | 同心 / 轴上 / 线段相交 | 同心 `+X`、轴上径向列、相交取叉积（平行时回退径向列） |
+
+同时修掉两个真实缺陷：`box_capsule_interior` 原本取**最远**面（与盒-球的「最近面 + 半径」语义相反，
+相切线段会报 0.2 m 假深度），改为最近面；`box_capsule_flat` 在 `half_segment == 0` 时两个 slot 产生
+同一 witness（求解器同一处双倍冲量），改为回退单点路径。
+
+### 18.5 验证证据（真实执行，2026-12-31）
+
+| 用例 | 数字 |
+| --- | --- |
+| 胶囊平放落地 240 tick | 倾角 ≤ 0.5°，穿透 ≤ 0.01 m，静置高度 0.120 m（±0.002），x/z 漂移 < 1e-3 m，末速 < 1e-3 m/s，角速度 < 1e-2 rad/s |
+| 胶囊斜放（8° 坡，r=50 mm，v0=0.5 m/s，60 tick） | 滚出 0.798 m，库仑摩擦停止距离 0.0358 m（22×）；自旋 (24.88, -3.5e-4, -2.3e-5) rad/s，纯绕轴；轮缘速度 1.244 m/s vs 质心 1.232 m/s（差 1%） |
+| 胶囊-球解析对比 | 轴端到球心 (0.05, 0.03, 0) ⇒ 深度 0.1 − 0.0583095 = 0.0416905 m，法线 (0.857, 0.5145, 0) |
+| 盒-胶囊 | 深度 0.01 m、2 点、法线 +X、盒侧 witness x=0.2；抬到间隙 0.05 m 时 probe 判 `Separated`，gap 50 000 µm（±2） |
+| SAT 轴数 | 盒-盒 15 轴 / 30 次评估；4.8e5 µm 间隙的胶囊-盒对判分离，跳过内核（4 tick 内 0 接触） |
+| 接触键稳定 | y=0.119 起第 1 tick 即 2 个驻留接触，两 tick 键完全相同，暖启动后最大穿透不增 |
+| 换序/两遍 | 8 tick 两遍指纹逐位相同；`box_capsule_contacts` 与 `capsule_box_contacts` 逐位互为镜像 |
+| 四项预算各减一 | (1,2,2,30,34) 通过；pairs 0 → `{1,0}`、contacts 1 → `{2,1}`、support 29 → `{30,29}`、work 33 → `{34,33}`；被拒 tick 指纹不变、tick 未关闭 |
+| ECS 端到端胶囊 | 落地 120 tick：每 tick pairs=1、applied=2，接触出现时 support_evaluations ∈ (0, 30]，静置高度 0.12 m（±0.01） |
+
+测试规模：`sdf_contact_cache` 62 → 76，`sdf_ecs_schedule` 4 → 5。
+
+### 18.6 未覆盖与决策
+
+未覆盖：圆柱/圆锥/一般凸多面体的**内核**（probe 已通用，内核仍只覆盖盒/球/胶囊）；胶囊穿入盒时的
+多点内部流形（只给 1 点）；滚动阻抗（§13 的力矩通道不作用于胶囊）；ECS 自动注册形状。
+
+决策：
+
+1. **probe 只做「确定分离」**：对曲面体「所有轴 ≤ 0」不是重叠证明，所以 `Undecided` 必须照常调用内核，
+   代价是多算一次支撑，收益是绝不漏接触。
+2. **取最大 gap 而非最小**：分离只需一个轴为正，取最小会把分离对判成重叠（本轮实测把 0.48 m 间隙的
+   胶囊-盒对判成 `Undecided`）。间隙取 `|dot|` 使结果与操作数顺序无关。
+3. **轴规范化 + 去重后才入栈**：保证 swap 后轴数、评估数、gap 逐位相同，换序无关于是构造性的。
+4. **支撑评估做成第四项预算而不是统计量**：它可以被形状组合的闭式上界预检，构造期就能 fail-closed；
+   实测累加再兜一次，防止上界与实际实现漂移。
+5. **零半径胶囊允许存在**：线段是有明确几何的极限（深度 = 逃逸距离），比在构造期拒绝更能表达
+   「细杆」；只有 `half_segment` 与 `radius` 同时为 0 才拒绝，因为那才是没有形状。

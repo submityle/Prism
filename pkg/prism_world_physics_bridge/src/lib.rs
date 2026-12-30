@@ -23,12 +23,15 @@ pub use ecs::{
 };
 pub use sdf::{
     box_box_contacts, box_capsule_contacts, box_sphere_contacts, capsule_box_contacts,
-    capsule_capsule_contacts, capsule_sphere_contacts, endpoint_contacts, sphere_box_contacts,
-    sphere_capsule_contacts, sphere_sphere_contacts, SdfPairBatchLimits, SdfPairBatchReport,
-    SdfPairBox, SdfPairCacheError, SdfPairCapsule, SdfPairContactBatch, SdfPairContactError,
-    SdfPairContactKind, SdfPairDescriptor, SdfPairEndpoint, SdfPairGenerateReport, SdfPairManifold,
-    SdfPairPoint, SdfPairShape, SdfPairSphere, SDF_PAIR_MAX_CENTER_UM, SDF_PAIR_MAX_POINTS,
-    SDF_PAIR_TOLERANCE_UM, SDF_PAIR_UM_PER_M, SDF_PAIR_WORK_PER_PAIR, SDF_PAIR_WORK_PER_POINT,
+    capsule_capsule_contacts, capsule_sphere_contacts, endpoint_contacts, probe_contact,
+    probe_endpoints, shape_feature_count, sphere_box_contacts, sphere_capsule_contacts,
+    sphere_sphere_contacts, worst_case_support_evaluations, SdfConvexBody, SdfPairBatchLimits,
+    SdfPairBatchReport, SdfPairBox, SdfPairCacheError, SdfPairCapsule, SdfPairContactBatch,
+    SdfPairContactError, SdfPairContactKind, SdfPairDescriptor, SdfPairEndpoint,
+    SdfPairGenerateReport, SdfPairManifold, SdfPairPoint, SdfPairShape, SdfPairSphere, SdfSatProbe,
+    SdfSatVerdict, SDF_PAIR_MAX_CENTER_UM, SDF_PAIR_MAX_POINTS, SDF_PAIR_TOLERANCE_UM,
+    SDF_PAIR_UM_PER_M, SDF_PAIR_WORK_PER_PAIR, SDF_PAIR_WORK_PER_POINT, SDF_SAT_MAX_AXES,
+    SDF_SAT_SUPPORT_EVALUATIONS_PER_AXIS, SDF_SAT_TOUCHING_GUARD_UM,
 };
 pub use sdf::{
     SdfBodySleep, SdfBounds, SdfBoxBatchError, SdfBoxBatchLimits, SdfBoxBatchReport, SdfBoxBody,

@@ -1306,6 +1306,8 @@ pub struct SdfPairGenerateReport {
     pub contacts: usize,
     /// Pairs that emitted at least one contact point.
     pub pairs_with_contacts: usize,
+    /// Support-function evaluations the pair probe spent this tick.
+    pub support_evaluations: usize,
     /// Points that matched a resident contact.
     pub matched: usize,
     /// Points inserted as new resident contacts.
@@ -2156,6 +2158,7 @@ impl SdfContactCache {
             pairs: narrow.pairs,
             contacts: narrow.contacts,
             pairs_with_contacts: narrow.pairs_with_contacts,
+            support_evaluations: narrow.support_evaluations,
             matched: committed.matched,
             inserted: committed.inserted,
             resident: self.records.len(),

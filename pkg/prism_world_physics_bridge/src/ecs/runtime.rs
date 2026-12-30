@@ -19,11 +19,11 @@ use prism_ecs::world::World;
 use prism_physics_core::{BodyDesc, BodyHandle, MassProperties, PhysicsWorld, WorldConfig};
 
 use crate::sdf::{
-    SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactMaterial,
-    SdfContactSolverConfig, SdfPairBatchLimits, SdfPairCacheError, SdfPairContactBatch,
-    SdfPairContactError, SdfPairDescriptor, SdfPairShape, SdfSleepConfig, SdfTerrainBatchLimits,
-    SdfTerrainBody, SdfTerrainCacheError, SdfTerrainContactBatch, SdfTerrainContactError,
-    SdfTerrainTriangles,
+    worst_case_support_evaluations, SdfContactCache, SdfContactCacheError, SdfContactCacheLimits,
+    SdfContactMaterial, SdfContactSolverConfig, SdfPairBatchLimits, SdfPairCacheError,
+    SdfPairContactBatch, SdfPairContactError, SdfPairDescriptor, SdfPairShape, SdfSleepConfig,
+    SdfTerrainBatchLimits, SdfTerrainBody, SdfTerrainCacheError, SdfTerrainContactBatch,
+    SdfTerrainContactError, SdfTerrainTriangles,
 };
 
 use super::component::{SdfBodyState, SdfColliderShape};
@@ -269,6 +269,8 @@ pub struct SdfPhysicsTickReport {
     pub contacts: usize,
     /// Narrow-phase queries spent, summed over both channels.
     pub queries: u64,
+    /// Support-function evaluations the pair probe spent.
+    pub support_evaluations: u64,
     /// Work units spent, summed over the narrow phase and the solver.
     pub work: u64,
     /// Bodies asleep after this tick.
@@ -729,10 +731,14 @@ impl SdfPhysicsRuntime {
         let mut queries = 0u64;
         let mut work = 0u64;
         if !self.pairs.is_empty() {
+            let support = self.pairs.iter().fold(0usize, |total, pair| {
+                total.saturating_add(worst_case_support_evaluations(pair.shape_a, pair.shape_b))
+            });
             let limits = SdfPairBatchLimits::new(
                 self.pairs.len(),
                 4,
                 self.config.limits.max_contacts,
+                support,
                 usize::MAX,
             );
             let mut batch = SdfPairContactBatch::new(&self.pairs, None, limits)
@@ -742,6 +748,7 @@ impl SdfPhysicsRuntime {
                 .generate_pairs(&mut batch, &self.world)
                 .map_err(SdfPhysicsFailure::Pair)?;
             self.report.pairs = report.pairs;
+            self.report.support_evaluations = report.support_evaluations as u64;
             queries = queries.saturating_add(report.pairs as u64);
         }
         if let (Some(set), Some(rank)) = (terrain, terrain_rank) {
