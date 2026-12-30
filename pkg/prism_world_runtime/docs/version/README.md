@@ -1,0 +1,5 @@
+# prism_world_runtime 版本变更
+
+按时间倒序。新增版本追加在顶部，历史条目不改写（`docs/CODE_RULES.md` §5.2.4）。
+
+- [v0.1.0](./v0.1.0.md) — 2026-12-30 — cell IO 三车道抢占与无饥饿准入（`io_preempt`）、流式 tick 的 IO 适配层（`streaming_io_adapter`）
