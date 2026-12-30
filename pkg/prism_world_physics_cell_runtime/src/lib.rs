@@ -34,6 +34,7 @@ mod sdf_codec;
 mod streaming;
 mod terrain_codec;
 mod terrain_collision;
+mod terrain_collision_lod;
 
 #[cfg(feature = "tasks")]
 pub use sdf::{
@@ -53,14 +54,14 @@ pub use sdf_codec::{
     SDF_CELL_CODEC_VERSION,
 };
 pub use streaming::{
-    BudgetDimension, BudgetPolicy, BudgetUsage, CellPriority, DeferralReason, DemandToken,
-    FetchOutcome, PhysicsCellApplyError, PhysicsCellApplyReport, PhysicsCellBudget,
-    PhysicsCellBudgetError, PhysicsCellDeferral, PhysicsCellDemand, PhysicsCellEviction,
-    PhysicsCellFrameReport, PhysicsCellHostSink, PhysicsCellLifecycleError, PhysicsCellLoad,
-    PhysicsCellPlan, PhysicsCellPlanError, PhysicsCellSink, PhysicsCellSinkError,
-    PhysicsCellSource, PhysicsCellStreamError, PhysicsCellStreaming,
-    PhysicsCellStreamingFingerprint, PlanOutcome, PHYSICS_CELL_PLAN_VERSION, WORK_PER_EVICTION,
-    WORK_PER_LOAD,
+    BudgetDimension, BudgetPolicy, BudgetUsage, CellPriority, CollisionLodRequirement,
+    DeferralReason, DemandToken, FetchOutcome, PhysicsCellApplyError, PhysicsCellApplyReport,
+    PhysicsCellBudget, PhysicsCellBudgetError, PhysicsCellDeferral, PhysicsCellDegradedCell,
+    PhysicsCellDemand, PhysicsCellEviction, PhysicsCellFrameReport, PhysicsCellHostSink,
+    PhysicsCellLifecycleError, PhysicsCellLoad, PhysicsCellPlan, PhysicsCellPlanError,
+    PhysicsCellSink, PhysicsCellSinkError, PhysicsCellSource, PhysicsCellStreamError,
+    PhysicsCellStreaming, PhysicsCellStreamingFingerprint, PlanOutcome, PHYSICS_CELL_PLAN_VERSION,
+    WORK_PER_EVICTION, WORK_PER_LOAD,
 };
 pub use terrain_codec::{
     encode_cell_payload, TerrainCollisionCellCodec, TerrainCollisionCodecError,
@@ -68,11 +69,16 @@ pub use terrain_codec::{
     TERRAIN_COLLISION_CODEC_VERSION, TERRAIN_COLLISION_HEADER_BYTES, TERRAIN_COLLISION_MAGIC,
 };
 pub use terrain_collision::{
-    TerrainCollisionCellDecoder, TerrainCollisionCellHost, TerrainCollisionCellHostError,
-    TerrainCollisionCellSnapshot, TerrainCollisionCellStats, TerrainCollisionCellView,
-    TerrainCollisionMesh, TerrainCollisionMeshError, TerrainCollisionPatch,
-    TerrainCollisionPatchView, TerrainCollisionQueryBudget, TerrainCollisionQueryError,
-    TerrainCollisionResidencyBudget, TerrainCollisionStream,
+    CellCollisionHeight, TerrainCollisionCellDecoder, TerrainCollisionCellHost,
+    TerrainCollisionCellHostError, TerrainCollisionCellSnapshot, TerrainCollisionCellStats,
+    TerrainCollisionCellView, TerrainCollisionMesh, TerrainCollisionMeshError,
+    TerrainCollisionPatch, TerrainCollisionPatchView, TerrainCollisionQueryBudget,
+    TerrainCollisionQueryError, TerrainCollisionResidencyBudget, TerrainCollisionStream,
+};
+pub use terrain_collision_lod::{
+    CellCollisionPhase, CellCollisionPhaseError, CollisionSide, COLLISION_PHASE_TAG_STABLE,
+    COLLISION_PHASE_TAG_TRANSITIONING, COLLISION_SIDE_TAG_DUAL_CONTOURING,
+    COLLISION_SIDE_TAG_HEIGHTFIELD,
 };
 
 use alloc::collections::BTreeMap;

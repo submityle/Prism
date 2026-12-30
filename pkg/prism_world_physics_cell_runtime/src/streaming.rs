@@ -68,12 +68,13 @@ use prism_world_stream::{CellManifest, SectorId};
 use crate::terrain_collision::{
     TerrainCollisionCellDecoder, TerrainCollisionCellHost, TerrainCollisionCellHostError,
 };
+use crate::terrain_collision_lod::CellCollisionPhase;
 
 /// Schema version of a [`PhysicsCellPlan`].
 ///
 /// It changes whenever the plan layout or its ordering rules change, so a
 /// persisted or logged plan can be rejected instead of misread.
-pub const PHYSICS_CELL_PLAN_VERSION: u16 = 1;
+pub const PHYSICS_CELL_PLAN_VERSION: u16 = 2;
 
 /// Work units charged for one admitted load.
 ///
@@ -609,6 +610,83 @@ impl fmt::Display for PhysicsCellStreamError {
 
 impl std::error::Error for PhysicsCellStreamError {}
 
+/// Which collision LOD a frame needs for one cell.
+///
+/// A demand with no requirement ([`Self::Any`]) is the historical behaviour:
+/// the cell is loaded once and whatever LOD its payload happens to carry
+/// answers. An [`Self::Exact`] requirement is what a display-side LOD switch, or
+/// a heightfield/dual-contouring switch, publishes: the frame states the phase
+/// the physics side must be able to answer from, and a resident that cannot
+/// cover it is re-demanded instead of being silently kept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CollisionLodRequirement {
+    /// Any resident representation answers; the cell is only loaded when absent.
+    Any,
+    /// Exactly this phase has to be answerable.
+    Exact(CellCollisionPhase),
+}
+
+impl CollisionLodRequirement {
+    /// Returns whether this requirement accepts any representation.
+    #[must_use]
+    pub const fn is_any(self) -> bool {
+        matches!(self, Self::Any)
+    }
+
+    /// Returns the required phase, when there is one.
+    #[must_use]
+    pub const fn phase(self) -> Option<CellCollisionPhase> {
+        match self {
+            Self::Any => None,
+            Self::Exact(phase) => Some(phase),
+        }
+    }
+
+    /// Returns whether a resident phase covers this requirement.
+    ///
+    /// Coverage is inclusive: a window holding both the required target and the
+    /// required outgoing side covers it, and so does a settled cell holding
+    /// exactly the required target. A resident holding neither does not cover
+    /// it, which is what turns "the payload did not move" into a reload instead
+    /// of an unchanged-but-wrong answer.
+    #[must_use]
+    pub fn satisfied_by(self, resident: CellCollisionPhase) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(required) => {
+                resident.contains(required.target())
+                    && required
+                        .outgoing()
+                        .is_none_or(|side| resident.contains(side))
+            }
+        }
+    }
+
+    /// Merges two requirements recorded for the same sector.
+    ///
+    /// `Any` yields to an exact requirement, identical requirements stay one,
+    /// and two different exact requirements keep the one recorded first: a
+    /// sector carries one requirement per frame, so a caller asking for two
+    /// different phases of one sector is asking for something the frame cannot
+    /// express, and the first statement wins deterministically.
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Any, other) => other,
+            (this, Self::Any | Self::Exact(_)) => this,
+        }
+    }
+}
+
+impl fmt::Display for CollisionLodRequirement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Any => f.write_str("any"),
+            Self::Exact(phase) => write!(f, "exact({})", phase.fingerprint()),
+        }
+    }
+}
+
 /// One demand for a physics cell, recorded into an open frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PhysicsCellDemand {
@@ -626,6 +704,8 @@ pub struct PhysicsCellDemand {
     pub expected_bytes: usize,
     /// Content revision carried into the plan and the resident entry.
     pub revision: u64,
+    /// Which collision LOD the frame needs, or [`CollisionLodRequirement::Any`].
+    pub lod: CollisionLodRequirement,
 }
 
 impl PhysicsCellDemand {
@@ -643,6 +723,7 @@ impl PhysicsCellDemand {
             distance,
             expected_bytes,
             revision: 1,
+            lod: CollisionLodRequirement::Any,
         }
     }
 
@@ -661,6 +742,7 @@ impl PhysicsCellDemand {
             distance,
             expected_bytes,
             revision: 1,
+            lod: CollisionLodRequirement::Any,
         }
     }
 
@@ -668,6 +750,18 @@ impl PhysicsCellDemand {
     #[must_use]
     pub const fn with_revision(self, revision: u64) -> Self {
         Self { revision, ..self }
+    }
+
+    /// Returns this demand requiring a specific collision LOD.
+    ///
+    /// # Examples
+    ///
+    /// A frame that just saw the display side switch asks for the switch phase
+    /// explicitly, so the physics side is re-demanded until it can answer from
+    /// both of the switch window's sides.
+    #[must_use]
+    pub const fn with_lod(self, lod: CollisionLodRequirement) -> Self {
+        Self { lod, ..self }
     }
 }
 
@@ -684,11 +778,30 @@ pub struct PhysicsCellLoad {
     pub expected_bytes: usize,
     /// Content revision to publish.
     pub revision: u64,
+    /// Collision LOD this load was demanded for.
+    pub lod: CollisionLodRequirement,
     /// Whether this load retries a cell that is already in flight.
     ///
     /// A retry stays charged against the in-flight budget it already occupies; it
     /// is listed again so a caller can see exactly what this frame will do.
     pub retry: bool,
+}
+
+/// One demanded cell whose collision LOD is not resident after an apply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhysicsCellDegradedCell {
+    /// Sector whose demand is not met.
+    pub sector: SectorId,
+    /// The phase the frame demanded.
+    pub wanted: CellCollisionPhase,
+    /// The phase still resident and still answering, if any.
+    ///
+    /// `None` means the cell had no collision representation at all before this
+    /// frame, so a caller must treat it as unavailable rather than as an
+    /// implicit fallback. This is the explicit "degraded but serving" answer:
+    /// the cell is never reported as healthy while its geometry is the wrong
+    /// one, and the previously resident side stays answerable throughout.
+    pub serving: Option<CellCollisionPhase>,
 }
 
 /// One planned eviction.
@@ -1049,6 +1162,15 @@ struct ResidentCell {
     last_use: u64,
     pins: usize,
     last_query_tick: Option<u64>,
+    /// The phase the load was demanded for, or `None` for an [`Any`] load.
+    ///
+    /// The driver never decodes a payload, so this is what was *demanded*, not
+    /// what was published; the host owns the decoded truth. A `None` therefore
+    /// means "loaded without a stated LOD", and a later exact demand re-loads
+    /// once to learn the phase.
+    ///
+    /// [`Any`]: CollisionLodRequirement::Any
+    phase: Option<CellCollisionPhase>,
 }
 
 /// One admitted load whose payload is not published yet.
@@ -1116,7 +1238,16 @@ pub struct PhysicsCellStreamingFingerprint {
     /// Resident bytes.
     pub resident_bytes: usize,
     /// Resident entries, sorted by sector.
-    pub residents: Vec<(SectorId, u64, usize, CellPriority, u64, usize, Option<u64>)>,
+    pub residents: Vec<(
+        SectorId,
+        u64,
+        usize,
+        CellPriority,
+        u64,
+        usize,
+        Option<u64>,
+        Option<CellCollisionPhase>,
+    )>,
     /// In-flight entries, sorted by sector.
     pub in_flight: Vec<(SectorId, CellPriority, usize, u64, u64)>,
 }
@@ -1190,6 +1321,13 @@ pub struct PhysicsCellApplyReport {
     pub evicted: Vec<SectorId>,
     /// Sectors that stayed in flight because the backend was not ready.
     pub pending: Vec<SectorId>,
+    /// Demanded cells whose exact collision LOD is not resident yet, by sector.
+    ///
+    /// This is the explicit answer a frame needs when the right geometry has not
+    /// landed: the cell is still answerable from `serving`, which is exactly the
+    /// outgoing side a switch window must keep alive while its target is in
+    /// flight, and it is never reported as healthy geometry of the wrong LOD.
+    pub degraded: Vec<PhysicsCellDegradedCell>,
     /// Resident bytes after the commit.
     pub resident_bytes: usize,
 }
@@ -1388,6 +1526,7 @@ impl PhysicsCellStreaming {
                         cell.last_use,
                         cell.pins,
                         cell.last_query_tick,
+                        cell.phase,
                     )
                 })
                 .collect(),
@@ -1472,6 +1611,7 @@ impl PhysicsCellStreaming {
                 existing.distance = existing.distance.min(demand.distance);
                 existing.expected_bytes = existing.expected_bytes.max(demand.expected_bytes);
                 existing.revision = existing.revision.max(demand.revision);
+                existing.lod = existing.lod.merge(demand.lod);
                 frame.merged += 1;
             }
             Err(index) => frame.demands.insert(index, demand),
@@ -1564,7 +1704,7 @@ impl PhysicsCellStreaming {
         let mut loads: Vec<PhysicsCellLoad> = Vec::new();
         let mut new_demands = 0_usize;
         for demand in &frame.demands {
-            if self.is_resident(demand.sector) {
+            if self.satisfies(demand) {
                 continue;
             }
             let retry = self.is_loading(demand.sector);
@@ -1577,6 +1717,7 @@ impl PhysicsCellStreaming {
                 distance: demand.distance,
                 expected_bytes: demand.expected_bytes,
                 revision: demand.revision,
+                lod: demand.lod,
                 retry,
             });
         }
@@ -1848,11 +1989,35 @@ impl PhysicsCellStreaming {
             frame.planned = Some(plan.clone());
             frame.applied = true;
         }
+        // Every demand that named an exact phase and is still not covered is
+        // reported with what is answering instead. The resident side was never
+        // evicted to make room for the target, so `serving` is the previous
+        // geometry, not a hole.
+        let mut degraded: Vec<PhysicsCellDegradedCell> = Vec::new();
+        if let Some(frame) = &self.frame {
+            for demand in &frame.demands {
+                let Some(wanted) = demand.lod.phase() else {
+                    continue;
+                };
+                let serving = self
+                    .index_of(demand.sector)
+                    .and_then(|index| self.residents[index].phase);
+                if serving.is_some_and(|phase| demand.lod.satisfied_by(phase)) {
+                    continue;
+                }
+                degraded.push(PhysicsCellDegradedCell {
+                    sector: demand.sector,
+                    wanted,
+                    serving,
+                });
+            }
+        }
         Ok(PhysicsCellApplyReport {
             tick,
             loaded,
             evicted,
             pending: pending_sectors,
+            degraded,
             resident_bytes: self.resident_bytes,
         })
     }
@@ -1925,6 +2090,23 @@ impl PhysicsCellStreaming {
             .ok()
     }
 
+    /// Returns whether the resident set already answers one demand's LOD.
+    ///
+    /// A resident loaded without a stated LOD ([`CollisionLodRequirement::Any`])
+    /// cannot prove it covers an exact demand, so it is re-demanded once rather
+    /// than assumed to be the wanted geometry.
+    fn satisfies(&self, demand: &PhysicsCellDemand) -> bool {
+        let Some(index) = self.index_of(demand.sector) else {
+            return false;
+        };
+        if demand.lod.is_any() {
+            return true;
+        }
+        self.residents[index]
+            .phase
+            .is_some_and(|resident| demand.lod.satisfied_by(resident))
+    }
+
     fn require_resident(&self, sector: SectorId) -> Result<usize, PhysicsCellStreamError> {
         if let Some(index) = self.index_of(sector) {
             return Ok(index);
@@ -1952,6 +2134,7 @@ impl PhysicsCellStreaming {
             last_use: tick,
             pins: 0,
             last_query_tick: None,
+            phase: load.lod.phase(),
         };
         match self
             .residents

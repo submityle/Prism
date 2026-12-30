@@ -1,7 +1,7 @@
 //! Deterministic wire format for terrain-derived collision cells.
 //!
 //! [`TerrainCollisionCellCodec`] encodes one
-//! [`TerrainCollisionCellSnapshot`] into a self-describing `PTCC` v1 frame and
+//! [`TerrainCollisionCellSnapshot`] into a self-describing `PTCC` v2 frame and
 //! decodes it back with every structural check performed *before* any heap
 //! allocation is committed. A rejected frame never produces a partial snapshot,
 //! so the caller's previous physics snapshot always stays intact.
@@ -34,12 +34,33 @@
 //! | 112 | 4 | patch side, zero for a soup |
 //! | 116 | 4 | patch height count, zero for a soup |
 //! | 120 | 40 | reserved, must be zero |
+//! | 160 | 4 | target side morph ladder level |
+//! | 164 | 4 | target side LOD difference |
+//! | 168 | 4 | target side `Q0.32` morph image |
+//! | 172 | 1 | target side representation: `1` heightfield, `2` dual contouring |
+//! | 173 | 1 | switch window: `0` stable, `1` transitioning |
+//! | 174 | 1 | outgoing side representation, zero when stable |
+//! | 175 | 1 | reserved, must be zero |
+//! | 176 | 4 | outgoing side morph ladder level, zero when stable |
+//! | 180 | 4 | outgoing side LOD difference, zero when stable |
+//! | 184 | 4 | outgoing side `Q0.32` morph image, zero when stable |
+//! | 188 | 4 | reserved, must be zero |
 //!
 //! The body is the concatenation of the position stream (`12` bytes per
 //! vertex), the normal stream (`12` bytes per vertex), the triangle stream (`12`
 //! bytes per triangle) and, for a patch, the height stream (`4` bytes per
 //! lattice sample). Nothing is padded, so the encoding is a pure function of the
 //! snapshot.
+//!
+//! # The phase block
+//!
+//! A v2 header names the collision *side* it carries and, when the cell is in a
+//! representation-switch window, the side that stays resident until the window
+//! closes. Both sides are recorded as a representation tag plus a morph ladder
+//! node *and* that node's `Q0.32` image, so a frame that disagrees with itself is
+//! refused instead of being interpreted. A stable frame must leave the whole
+//! outgoing block zero, and a heightfield side must carry a patch payload while a
+//! dual-contoured side must carry a soup payload; anything else is a refusal.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -52,13 +73,49 @@ use crate::terrain_collision::{
     TerrainCollisionCellDecoder, TerrainCollisionCellSnapshot, TerrainCollisionMesh,
     TerrainCollisionMeshError, TerrainCollisionPatch, TerrainCollisionStream,
 };
+use crate::terrain_collision_lod::{
+    CellCollisionPhase, CellCollisionPhaseError, CollisionSide, COLLISION_PHASE_TAG_STABLE,
+};
 
 /// Format version written into every [`TerrainCollisionCellCodec`] frame.
-pub const TERRAIN_COLLISION_CODEC_VERSION: u16 = 1;
+pub const TERRAIN_COLLISION_CODEC_VERSION: u16 = 2;
 /// Magic bytes that open every frame.
 pub const TERRAIN_COLLISION_MAGIC: [u8; 4] = *b"PTCC";
 /// Header size in bytes.
-pub const TERRAIN_COLLISION_HEADER_BYTES: usize = 160;
+pub const TERRAIN_COLLISION_HEADER_BYTES: usize = 192;
+
+/// Offset of the target side's morph ladder level in a `PTCC` v2 header.
+const OFF_MORPH_LEVEL: usize = 160;
+
+/// Offset of the target side's LOD difference in a `PTCC` v2 header.
+const OFF_MORPH_DELTA: usize = 164;
+
+/// Offset of the target side's `Q0.32` morph image in a `PTCC` v2 header.
+const OFF_MORPH_LOCAL: usize = 168;
+
+/// Offset of the target side's representation tag in a `PTCC` v2 header.
+const OFF_KIND: usize = 172;
+
+/// Offset of the switch-window tag in a `PTCC` v2 header.
+const OFF_TRANSITION: usize = 173;
+
+/// Offset of the outgoing side's representation tag in a `PTCC` v2 header.
+const OFF_OUTGOING_KIND: usize = 174;
+
+/// Offset of the first reserved phase byte in a `PTCC` v2 header.
+const OFF_PHASE_RESERVED: usize = 175;
+
+/// Offset of the outgoing side's morph ladder level in a `PTCC` v2 header.
+const OFF_OUTGOING_LEVEL: usize = 176;
+
+/// Offset of the outgoing side's LOD difference in a `PTCC` v2 header.
+const OFF_OUTGOING_DELTA: usize = 180;
+
+/// Offset of the outgoing side's `Q0.32` morph image in a `PTCC` v2 header.
+const OFF_OUTGOING_LOCAL: usize = 184;
+
+/// Offset of the trailing reserved phase bytes in a `PTCC` v2 header.
+const OFF_PHASE_TAIL: usize = 188;
 /// Trailing CRC size in bytes.
 pub const TERRAIN_COLLISION_CHECKSUM_BYTES: usize = 4;
 
@@ -174,6 +231,8 @@ pub enum TerrainCollisionCodecError {
     },
     /// The body violates a mesh invariant.
     Mesh(TerrainCollisionMeshError),
+    /// The collision phase block, or its agreement with the payload, is invalid.
+    Phase(CellCollisionPhaseError),
 }
 
 impl fmt::Display for TerrainCollisionCodecError {
@@ -221,6 +280,7 @@ impl fmt::Display for TerrainCollisionCodecError {
                 "collision cell content hash {computed:#018x} does not match {declared:#018x}"
             ),
             Self::Mesh(error) => write!(f, "collision cell geometry is invalid: {error}"),
+            Self::Phase(error) => write!(f, "collision cell phase is invalid: {error}"),
         }
     }
 }
@@ -229,6 +289,7 @@ impl std::error::Error for TerrainCollisionCodecError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Mesh(error) => Some(error),
+            Self::Phase(error) => Some(error),
             _ => None,
         }
     }
@@ -282,6 +343,7 @@ struct FrameHeader {
     vertices: u32,
     triangles: u32,
     patch: Option<FramePatch>,
+    phase: CellCollisionPhase,
 }
 
 /// Patch fields a frame declares, once structurally validated.
@@ -445,6 +507,7 @@ fn parse_header(header: &[u8]) -> Result<FrameHeader, TerrainCollisionCodecError
             })
         }
     };
+    let phase = parse_phase(header, patch.is_some())?;
     Ok(FrameHeader {
         body_bytes,
         content_hash,
@@ -454,7 +517,71 @@ fn parse_header(header: &[u8]) -> Result<FrameHeader, TerrainCollisionCodecError
         vertices,
         triangles,
         patch,
+        phase,
     })
+}
+
+/// Parses the `PTCC` v2 phase block and checks it against the payload format.
+///
+/// Every decision is a pure function of the borrowed header: a refused frame has
+/// allocated nothing and therefore published nothing.
+fn parse_phase(
+    header: &[u8],
+    patch: bool,
+) -> Result<CellCollisionPhase, TerrainCollisionCodecError> {
+    let target = CollisionSide::from_wire(
+        read_byte(header, OFF_KIND)?,
+        read_u32(header, OFF_MORPH_LEVEL)?,
+        read_u32(header, OFF_MORPH_DELTA)?,
+        read_u32(header, OFF_MORPH_LOCAL)?,
+    )
+    .map_err(TerrainCollisionCodecError::Phase)?;
+    let transition = read_byte(header, OFF_TRANSITION)?;
+    let outgoing = if transition == COLLISION_PHASE_TAG_STABLE {
+        // A stable cell owns one side, so the whole outgoing block is reserved.
+        if !all_zero(header, OFF_OUTGOING_KIND, TERRAIN_COLLISION_HEADER_BYTES) {
+            return Err(TerrainCollisionCodecError::Phase(
+                CellCollisionPhaseError::ReservedNotZero {
+                    field: "outgoing side",
+                },
+            ));
+        }
+        None
+    } else {
+        if !all_zero(header, OFF_PHASE_RESERVED, OFF_OUTGOING_LEVEL)
+            || !all_zero(header, OFF_PHASE_TAIL, TERRAIN_COLLISION_HEADER_BYTES)
+        {
+            return Err(TerrainCollisionCodecError::Phase(
+                CellCollisionPhaseError::ReservedNotZero {
+                    field: "phase reserved",
+                },
+            ));
+        }
+        Some(
+            CollisionSide::from_wire(
+                read_byte(header, OFF_OUTGOING_KIND)?,
+                read_u32(header, OFF_OUTGOING_LEVEL)?,
+                read_u32(header, OFF_OUTGOING_DELTA)?,
+                read_u32(header, OFF_OUTGOING_LOCAL)?,
+            )
+            .map_err(TerrainCollisionCodecError::Phase)?,
+        )
+    };
+    let phase = CellCollisionPhase::from_wire(transition, target, outgoing)
+        .map_err(TerrainCollisionCodecError::Phase)?;
+    let mut index = 0;
+    while let Some(side) = phase.side(index) {
+        if side.governs_lattice() != patch {
+            return Err(TerrainCollisionCodecError::Phase(
+                CellCollisionPhaseError::RepresentationFormatMismatch {
+                    kind: side.kind(),
+                    patch,
+                },
+            ));
+        }
+        index += 1;
+    }
+    Ok(phase)
 }
 
 /// Returns the body bytes the header's counts imply.
@@ -753,11 +880,8 @@ fn decode_payload(
     };
     let mesh = TerrainCollisionMesh::new(header.format, positions, normals, indices, patch)
         .map_err(TerrainCollisionCodecError::Mesh)?;
-    Ok(TerrainCollisionCellSnapshot::new(
-        manifest.sector,
-        header.revision,
-        mesh,
-    ))
+    TerrainCollisionCellSnapshot::new(manifest.sector, header.revision, mesh, header.phase)
+        .map_err(TerrainCollisionCodecError::Phase)
 }
 
 /// Decodes one 12-byte vertex chunk.
@@ -793,7 +917,7 @@ fn push_f32(buffer: &mut Vec<u8>, value: f32) {
     buffer.extend_from_slice(&value.to_le_bytes());
 }
 
-/// Encodes one snapshot into a complete `PTCC` v1 frame.
+/// Encodes one snapshot into a complete `PTCC` v2 frame.
 ///
 /// # Errors
 ///
@@ -851,6 +975,22 @@ pub fn encode_cell_payload(
         header[112..116].copy_from_slice(&patch.side().to_le_bytes());
         header[116..120].copy_from_slice(&heights.to_le_bytes());
     }
+    let phase = snapshot.phase();
+    let target = phase.target();
+    header[OFF_MORPH_LEVEL..OFF_MORPH_LEVEL + 4].copy_from_slice(&target.level().to_le_bytes());
+    header[OFF_MORPH_DELTA..OFF_MORPH_DELTA + 4].copy_from_slice(&target.delta().to_le_bytes());
+    header[OFF_MORPH_LOCAL..OFF_MORPH_LOCAL + 4].copy_from_slice(&target.local_q32().to_le_bytes());
+    header[OFF_KIND] = target.tag();
+    header[OFF_TRANSITION] = phase.tag();
+    if let Some(outgoing) = phase.outgoing() {
+        header[OFF_OUTGOING_KIND] = outgoing.tag();
+        header[OFF_OUTGOING_LEVEL..OFF_OUTGOING_LEVEL + 4]
+            .copy_from_slice(&outgoing.level().to_le_bytes());
+        header[OFF_OUTGOING_DELTA..OFF_OUTGOING_DELTA + 4]
+            .copy_from_slice(&outgoing.delta().to_le_bytes());
+        header[OFF_OUTGOING_LOCAL..OFF_OUTGOING_LOCAL + 4]
+            .copy_from_slice(&outgoing.local_q32().to_le_bytes());
+    }
     frame.extend_from_slice(&header);
     for position in mesh.positions() {
         for value in position {
@@ -880,7 +1020,7 @@ pub fn encode_cell_payload(
     Ok(frame)
 }
 
-/// Deterministic `PTCC` v1 codec for terrain-derived collision cells.
+/// Deterministic `PTCC` v2 codec for terrain-derived collision cells.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TerrainCollisionCellCodec {
     limits: TerrainCollisionCodecLimits,

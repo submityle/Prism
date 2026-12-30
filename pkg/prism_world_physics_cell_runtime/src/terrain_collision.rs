@@ -14,6 +14,17 @@
 //! adapted with a struct literal and never with a copy. Every borrow is charged
 //! against the host's query budget.
 //!
+//! # Switch windows
+//!
+//! A cell whose payload declares a representation-switch window keeps **two**
+//! sides resident: the target side the payload carries and the outgoing side that
+//! was already resident. Both sides answer until
+//! [`TerrainCollisionCellHost::settle`] closes the window, which is what keeps a
+//! physics query from falling through the floor while a representation is being
+//! replaced. Opening a window never evicts the outgoing side first: an incoming
+//! frame that does not fit *beside* the outgoing side is refused before anything
+//! is published, so residency degrades to an explicit error instead of a hole.
+//!
 //! # Coexistence with SDF cells
 //!
 //! Both hosts keep their own residency. One cell may carry only a collision
@@ -29,9 +40,10 @@ use core::fmt;
 use prism_world_physics_bridge::{SdfTerrainContactError, SdfTerrainTriangles};
 use prism_world_runtime::SceneHost;
 use prism_world_stream::{CellManifest, SectorId};
-use prism_world_terrain::CollisionFormat;
+use prism_world_terrain::{CollisionFormat, SwitchAnswer};
 
 use crate::checksum::Fnv1a64;
+use crate::terrain_collision_lod::{CellCollisionPhase, CellCollisionPhaseError, CollisionSide};
 
 /// Bytes one position or normal occupies on the wire and in memory.
 const VERTEX_BYTES: usize = 12;
@@ -624,23 +636,72 @@ pub(crate) fn bounds_of(positions: &[[f32; 3]]) -> ([f64; 3], [f64; 3]) {
     (min, max)
 }
 
-/// One decoded collision cell: its identity, revision and mesh.
+/// One decoded collision cell: its identity, revision, phase and mesh.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerrainCollisionCellSnapshot {
     sector: SectorId,
     revision: u64,
+    phase: CellCollisionPhase,
     mesh: TerrainCollisionMesh,
 }
 
 impl TerrainCollisionCellSnapshot {
-    /// Associates a decoded mesh with its cell identity and revision.
-    #[must_use]
-    pub const fn new(sector: SectorId, revision: u64, mesh: TerrainCollisionMesh) -> Self {
-        Self {
+    /// Associates a decoded mesh with its identity, revision and collision phase.
+    ///
+    /// # Errors
+    ///
+    /// [`CellCollisionPhaseError::RepresentationFormatMismatch`] when a declared
+    /// side is a heightfield but the mesh carries no patch lattice, or when a
+    /// declared side is dual-contoured but the mesh carries one. The check runs
+    /// for both sides of a window, so an in-memory snapshot can never disagree
+    /// with the frame [`encode_cell_payload`](crate::encode_cell_payload) writes.
+    pub fn new(
+        sector: SectorId,
+        revision: u64,
+        mesh: TerrainCollisionMesh,
+        phase: CellCollisionPhase,
+    ) -> Result<Self, CellCollisionPhaseError> {
+        let patch = mesh.patch().is_some();
+        let mut index = 0;
+        while let Some(side) = phase.side(index) {
+            if side.governs_lattice() != patch {
+                return Err(CellCollisionPhaseError::RepresentationFormatMismatch {
+                    kind: side.kind(),
+                    patch,
+                });
+            }
+            index += 1;
+        }
+        Ok(Self {
             sector,
             revision,
+            phase,
             mesh,
-        }
+        })
+    }
+
+    /// Returns the collision phase this cell was published under.
+    #[must_use]
+    pub const fn phase(&self) -> CellCollisionPhase {
+        self.phase
+    }
+
+    /// Returns the side the payload carries, which is the window's target side.
+    #[must_use]
+    pub const fn side(&self) -> CollisionSide {
+        self.phase.target()
+    }
+
+    /// Returns how many morph samples this payload's geometry owns.
+    ///
+    /// The payload carries exactly one mesh, so a window declares two sides but
+    /// still owns one lattice. A heightfield geometry owns one sample per lattice
+    /// vertex, because the morph ladder is defined on the lattice. A
+    /// dual-contoured geometry owns none: the pool is adopted verbatim and its
+    /// deviation bound is exactly `0.0`.
+    #[must_use]
+    pub fn morph_samples(&self) -> usize {
+        self.mesh.patch().map_or(0, |patch| patch.heights().len())
     }
 
     /// Returns the owning cell identity.
@@ -859,6 +920,15 @@ pub trait TerrainCollisionCellDecoder {
 ///
 /// Zero limits admit only an empty residency; a fully empty mesh is refused
 /// before admission, so a zero `max_vertices` admits nothing.
+///
+/// The two switch-window dimensions are separate from the aggregate ones on
+/// purpose. `max_bytes` bounds what a cell keeps in total, while
+/// `max_transition_bytes` bounds only the outgoing sides a window holds on top of
+/// their target sides; a transition budget that is smaller than one side makes
+/// every window impossible, which is exactly the explicit refusal a caller with
+/// no room for double residency wants. `max_morph_samples` bounds the morph
+/// samples the resident heightfield sides own, so a coarse-to-fine switch cannot
+/// quietly multiply the sample count the physics side has to walk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TerrainCollisionResidencyBudget {
     /// Maximum resident cells.
@@ -869,6 +939,10 @@ pub struct TerrainCollisionResidencyBudget {
     pub max_triangles: usize,
     /// Maximum resident vertices.
     pub max_vertices: usize,
+    /// Maximum logical bytes held by outgoing sides of open switch windows.
+    pub max_transition_bytes: usize,
+    /// Maximum morph samples owned by resident heightfield sides.
+    pub max_morph_samples: usize,
 }
 
 impl TerrainCollisionResidencyBudget {
@@ -879,12 +953,16 @@ impl TerrainCollisionResidencyBudget {
         max_bytes: usize,
         max_triangles: usize,
         max_vertices: usize,
+        max_transition_bytes: usize,
+        max_morph_samples: usize,
     ) -> Self {
         Self {
             max_cells,
             max_bytes,
             max_triangles,
             max_vertices,
+            max_transition_bytes,
+            max_morph_samples,
         }
     }
 }
@@ -951,6 +1029,32 @@ pub enum TerrainCollisionCellHostError<D, H> {
         /// Maximum resident logical bytes.
         limit: usize,
     },
+    /// Outgoing-side bytes of open switch windows would exceed their bound.
+    ResidentTransitionBudgetExceeded {
+        /// Outgoing-side bytes requested after replacement.
+        required: usize,
+        /// Maximum outgoing-side bytes.
+        limit: usize,
+    },
+    /// Resident morph samples would exceed the aggregate bound.
+    ResidentMorphSampleBudgetExceeded {
+        /// Morph samples requested after replacement.
+        required: usize,
+        /// Maximum resident morph samples.
+        limit: usize,
+    },
+    /// A switch window named an outgoing side but nothing was resident to keep.
+    OutgoingSideUnavailable {
+        /// Cell the window was opened for.
+        sector: SectorId,
+    },
+    /// A switch window named an outgoing side the host is not holding.
+    OutgoingSideMismatch {
+        /// Side the frame declared as outgoing.
+        declared: CollisionSide,
+        /// Side the resident cell answers with.
+        resident: CollisionSide,
+    },
     /// Checked aggregate accounting overflowed.
     AccountingOverflow,
     /// The adapter could not reserve a resident-cell index slot.
@@ -986,6 +1090,22 @@ impl<D: fmt::Display, H: fmt::Display> fmt::Display for TerrainCollisionCellHost
             Self::ResidentByteBudgetExceeded { required, limit } => write!(
                 f,
                 "collision residency needs {required} bytes; limit is {limit}"
+            ),
+            Self::ResidentTransitionBudgetExceeded { required, limit } => write!(
+                f,
+                "collision switch windows need {required} outgoing bytes; limit is {limit}"
+            ),
+            Self::ResidentMorphSampleBudgetExceeded { required, limit } => write!(
+                f,
+                "collision residency needs {required} morph samples; limit is {limit}"
+            ),
+            Self::OutgoingSideUnavailable { sector } => write!(
+                f,
+                "collision switch window for {sector:?} has no resident outgoing side"
+            ),
+            Self::OutgoingSideMismatch { declared, resident } => write!(
+                f,
+                "collision switch window declared outgoing {declared} but {resident} is resident"
             ),
             Self::AccountingOverflow => f.write_str("collision residency accounting overflow"),
             Self::AllocationFailed => f.write_str("collision residency index allocation failed"),
@@ -1035,16 +1155,163 @@ impl fmt::Display for TerrainCollisionQueryError {
 
 impl std::error::Error for TerrainCollisionQueryError {}
 
+/// Height answered at one point by a cell's resident collision sides.
+///
+/// The answer follows `prism_world_terrain`'s switch contract rather than a new
+/// one: when both sides cover the point the answer is their supremum and
+/// [`SwitchAnswer::Both`]; when a window is open but only one side covers it the
+/// answer is that side and [`SwitchAnswer::Degraded`]; when no window is open the
+/// answer is [`SwitchAnswer::Single`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellCollisionHeight {
+    /// Supremum over every answering side, `None` when no side covers the point.
+    pub height: Option<f32>,
+    /// Switch answer for this point.
+    pub answer: SwitchAnswer,
+    /// Height answered by the target side.
+    pub target: Option<f32>,
+    /// Height answered by the outgoing side, when a window is open.
+    pub outgoing: Option<f32>,
+}
+
+impl CellCollisionHeight {
+    /// Combines the two sides' answers under the switch contract.
+    fn new(target: Option<f32>, outgoing: Option<f32>, window: bool) -> Self {
+        let height = match (target, outgoing) {
+            (Some(target), Some(outgoing)) => {
+                Some(if target >= outgoing { target } else { outgoing })
+            }
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        };
+        let answer = match (target.is_some(), outgoing.is_some()) {
+            (true, true) => SwitchAnswer::Both,
+            _ if window => SwitchAnswer::Degraded,
+            _ => SwitchAnswer::Single,
+        };
+        Self {
+            height,
+            answer,
+            target,
+            outgoing,
+        }
+    }
+}
+
+/// Samples one patch lattice at `(x, z)`, splitting each cell along its
+/// `h10`-`h01` diagonal.
+///
+/// The split is the one a heightfield LOD cell is defined on: two triangles per
+/// cell, ascending through the diagonal. A point outside the lattice, or a side
+/// that carries no lattice at all, answers `None` instead of guessing.
+fn lattice_height(patch: &TerrainCollisionPatchView<'_>, x: f64, z: f64) -> Option<f32> {
+    let spacing = patch.spacing();
+    if !spacing[0].is_finite() || !spacing[1].is_finite() || spacing[0] <= 0.0 || spacing[1] <= 0.0
+    {
+        return None;
+    }
+    let origin = patch.origin();
+    if !origin[0].is_finite() || !origin[1].is_finite() {
+        return None;
+    }
+    let segments = u64::from(patch.segments());
+    if segments == 0 {
+        return None;
+    }
+    let side = usize::try_from(patch.side()).ok()?;
+    if side < 2 {
+        return None;
+    }
+    let heights = patch.heights();
+    if heights.len() != side.checked_mul(side)? {
+        return None;
+    }
+    let u = (x - origin[0]) / spacing[0];
+    let v = (z - origin[1]) / spacing[1];
+    if !u.is_finite() || !v.is_finite() {
+        return None;
+    }
+    let columns = f64::from(patch.segments());
+    if u < 0.0 || v < 0.0 || u > columns || v > columns {
+        return None;
+    }
+    let column = (u.floor() as u64).min(segments.saturating_sub(1));
+    let row = (v.floor() as u64).min(segments.saturating_sub(1));
+    let fx = (u - column as f64) as f32;
+    let fz = (v - row as f64) as f32;
+    let base = usize::try_from(row).ok()?.checked_mul(side)?;
+    let column = usize::try_from(column).ok()?;
+    let lower = *heights.get(base.checked_add(column)?)?;
+    let lower_right = *heights.get(base.checked_add(column)?.checked_add(1)?)?;
+    let upper_base = base.checked_add(side)?;
+    let upper = *heights.get(upper_base.checked_add(column)?)?;
+    let upper_right = *heights.get(upper_base.checked_add(column)?.checked_add(1)?)?;
+    let value = if fx + fz <= 1.0 {
+        lower + (lower_right - lower) * fx + (upper - lower) * fz
+    } else {
+        upper_right + (upper - upper_right) * (1.0 - fx) + (lower_right - upper_right) * (1.0 - fz)
+    };
+    if value.is_finite() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Samples one snapshot's own lattice, when it has one.
+fn sample_side(snapshot: &TerrainCollisionCellSnapshot, x: f64, z: f64) -> Option<f32> {
+    let patch = snapshot.mesh().patch()?;
+    let view = patch.view();
+    lattice_height(&view, x, z)
+}
+
+/// The collision sides resident for one cell.
+#[derive(Clone, Debug, PartialEq)]
+struct ResidentCollisionCell {
+    target: TerrainCollisionCellSnapshot,
+    outgoing: Option<TerrainCollisionCellSnapshot>,
+}
+
+impl ResidentCollisionCell {
+    /// Returns `(vertices, triangles, bytes, morph samples)` over both sides.
+    fn usage(&self) -> (usize, usize, usize, usize) {
+        let mut usage = (
+            self.target.vertex_count(),
+            self.target.triangle_count(),
+            self.target.logical_bytes(),
+            self.target.morph_samples(),
+        );
+        if let Some(outgoing) = self.outgoing.as_ref() {
+            usage = (
+                usage.0.saturating_add(outgoing.vertex_count()),
+                usage.1.saturating_add(outgoing.triangle_count()),
+                usage.2.saturating_add(outgoing.logical_bytes()),
+                usage.3.saturating_add(outgoing.morph_samples()),
+            );
+        }
+        usage
+    }
+
+    /// Returns the bytes held by the outgoing side alone.
+    fn transition_bytes(&self) -> usize {
+        self.outgoing
+            .as_ref()
+            .map_or(0, TerrainCollisionCellSnapshot::logical_bytes)
+    }
+}
+
 /// Scene-host decorator that atomically publishes collision cell snapshots.
 pub struct TerrainCollisionCellHost<'a, H: SceneHost, D: TerrainCollisionCellDecoder> {
     host: &'a mut H,
     decoder: D,
     residency_budget: TerrainCollisionResidencyBudget,
     query_budget: TerrainCollisionQueryBudget,
-    residents: Vec<(SectorId, TerrainCollisionCellSnapshot)>,
+    residents: Vec<(SectorId, ResidentCollisionCell)>,
     resident_vertices: usize,
     resident_triangles: usize,
     resident_bytes: usize,
+    resident_transition_bytes: usize,
+    resident_morph_samples: usize,
     queries_used: usize,
 }
 
@@ -1066,6 +1333,8 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
             resident_vertices: 0,
             resident_triangles: 0,
             resident_bytes: 0,
+            resident_transition_bytes: 0,
+            resident_morph_samples: 0,
             queries_used: 0,
         }
     }
@@ -1081,10 +1350,25 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
         &mut self.decoder
     }
 
-    /// Returns the resident snapshot for one cell.
+    /// Returns the resident target snapshot for one cell.
     #[must_use]
     pub fn resident(&self, sector: SectorId) -> Option<&TerrainCollisionCellSnapshot> {
-        self.index_of(sector).map(|index| &self.residents[index].1)
+        self.index_of(sector)
+            .map(|index| &self.residents[index].1.target)
+    }
+
+    /// Returns the outgoing snapshot a cell keeps resident while its window is open.
+    #[must_use]
+    pub fn resident_outgoing(&self, sector: SectorId) -> Option<&TerrainCollisionCellSnapshot> {
+        self.index_of(sector)
+            .and_then(|index| self.residents[index].1.outgoing.as_ref())
+    }
+
+    /// Returns the collision phase one cell was published under.
+    #[must_use]
+    pub fn phase(&self, sector: SectorId) -> Option<CellCollisionPhase> {
+        self.resident(sector)
+            .map(TerrainCollisionCellSnapshot::phase)
     }
 
     /// Returns cell statistics without charging the query budget.
@@ -1103,6 +1387,21 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
             self.resident_triangles,
             self.resident_bytes,
         )
+    }
+
+    /// Returns the logical bytes held by outgoing sides of open switch windows.
+    ///
+    /// This is a subset of [`Self::resident_usage`]'s byte count, not an extra
+    /// charge: a window's two sides are both resident and both counted there.
+    #[must_use]
+    pub const fn transition_bytes(&self) -> usize {
+        self.resident_transition_bytes
+    }
+
+    /// Returns the morph samples owned by resident heightfield sides.
+    #[must_use]
+    pub const fn morph_samples(&self) -> usize {
+        self.resident_morph_samples
     }
 
     /// Returns how many queries this host has charged.
@@ -1134,7 +1433,119 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
             .index_of(sector)
             .ok_or(TerrainCollisionQueryError::Evicted { sector })?;
         self.charge_query()?;
-        Ok(self.residents[index].1.view())
+        Ok(self.residents[index].1.target.view())
+    }
+
+    /// Borrows every side a cell answers from, charging one query.
+    ///
+    /// During a switch window both sides are returned, target first, so a caller
+    /// that needs the outgoing geometry never has to wait for the window to close
+    /// (and never sees a gap while the target lands).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::view`].
+    pub fn views(
+        &mut self,
+        sector: SectorId,
+    ) -> Result<
+        (
+            TerrainCollisionCellView<'_>,
+            Option<TerrainCollisionCellView<'_>>,
+        ),
+        TerrainCollisionQueryError,
+    > {
+        let index = self
+            .index_of(sector)
+            .ok_or(TerrainCollisionQueryError::Evicted { sector })?;
+        self.charge_query()?;
+        let slot = &self.residents[index].1;
+        Ok((
+            slot.target.view(),
+            slot.outgoing
+                .as_ref()
+                .map(TerrainCollisionCellSnapshot::view),
+        ))
+    }
+
+    /// Answers one point's height from every resident side, charging one query.
+    ///
+    /// A heightfield side is sampled on its own patch lattice; a dual-contoured
+    /// side carries no lattice, so it answers `None` and the remaining side (or
+    /// the open window's [`SwitchAnswer`]) is what the caller sees. When both
+    /// sides answer, the answer is their supremum, which is the contract
+    /// `prism_world_terrain` already defines for a switch window.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::view`].
+    pub fn height_at(
+        &mut self,
+        sector: SectorId,
+        x: f64,
+        z: f64,
+    ) -> Result<CellCollisionHeight, TerrainCollisionQueryError> {
+        let index = self
+            .index_of(sector)
+            .ok_or(TerrainCollisionQueryError::Evicted { sector })?;
+        self.charge_query()?;
+        let slot = &self.residents[index].1;
+        let target = sample_side(&slot.target, x, z);
+        let outgoing = slot
+            .outgoing
+            .as_ref()
+            .and_then(|side| sample_side(side, x, z));
+        Ok(CellCollisionHeight::new(
+            target,
+            outgoing,
+            slot.outgoing.is_some(),
+        ))
+    }
+
+    /// Closes one cell's switch window, keeping only the target side.
+    ///
+    /// Returns the side that was dropped, or `None` when no window was open. The
+    /// outgoing side is charged out of every counter it was charged into, so the
+    /// aggregate residency falls back to exactly one side.
+    ///
+    /// # Errors
+    ///
+    /// [`TerrainCollisionCellHostError::AccountingOverflow`] if the resident
+    /// accounting is inconsistent.
+    pub fn settle(
+        &mut self,
+        sector: SectorId,
+    ) -> Result<Option<CollisionSide>, TerrainCollisionCellHostError<D::Error, H::Error>> {
+        let Some(index) = self.index_of(sector) else {
+            return Ok(None);
+        };
+        let Some(outgoing) = self.residents[index].1.outgoing.as_ref() else {
+            return Ok(None);
+        };
+        let side = outgoing.phase().target();
+        let vertices = self
+            .resident_vertices
+            .checked_sub(outgoing.vertex_count())
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        let triangles = self
+            .resident_triangles
+            .checked_sub(outgoing.triangle_count())
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        let bytes = self
+            .resident_bytes
+            .checked_sub(outgoing.logical_bytes())
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        let transition = self
+            .resident_transition_bytes
+            .checked_sub(outgoing.logical_bytes())
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        let samples = self
+            .resident_morph_samples
+            .checked_sub(outgoing.morph_samples())
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        self.residents[index].1.outgoing = None;
+        self.set_usage((vertices, triangles, bytes), transition, samples);
+        Ok(Some(side))
     }
 
     /// Adapts one resident cell into the physics triangle contract, charging one
@@ -1186,7 +1597,7 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
         };
         let usage = self.usage_without(index)?;
         self.residents.remove(index);
-        self.set_usage(usage);
+        self.set_usage((usage.0, usage.1, usage.2), usage.3, usage.4);
         Ok(true)
     }
 
@@ -1207,38 +1618,63 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
         Ok(())
     }
 
-    fn set_usage(&mut self, usage: (usize, usize, usize)) {
+    fn set_usage(
+        &mut self,
+        usage: (usize, usize, usize),
+        transition_bytes: usize,
+        morph_samples: usize,
+    ) {
         self.resident_vertices = usage.0;
         self.resident_triangles = usage.1;
         self.resident_bytes = usage.2;
+        self.resident_transition_bytes = transition_bytes;
+        self.resident_morph_samples = morph_samples;
     }
 
     /// Returns the aggregate usage without the snapshot at `index`.
+    ///
+    /// The result is `(vertices, triangles, bytes, outgoing bytes, morph samples)`
+    /// and covers both sides of a cell whose window is open.
     fn usage_without(
         &self,
         index: usize,
-    ) -> Result<(usize, usize, usize), TerrainCollisionCellHostError<D::Error, H::Error>> {
-        let resident = &self.residents[index].1;
+    ) -> Result<
+        (usize, usize, usize, usize, usize),
+        TerrainCollisionCellHostError<D::Error, H::Error>,
+    > {
+        let slot = &self.residents[index].1;
+        let (vertices, triangles, bytes, samples) = slot.usage();
         let vertices = self
             .resident_vertices
-            .checked_sub(resident.vertex_count())
+            .checked_sub(vertices)
             .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
         let triangles = self
             .resident_triangles
-            .checked_sub(resident.triangle_count())
+            .checked_sub(triangles)
             .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
         let bytes = self
             .resident_bytes
-            .checked_sub(resident.logical_bytes())
+            .checked_sub(bytes)
             .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
-        Ok((vertices, triangles, bytes))
+        let transition = self
+            .resident_transition_bytes
+            .checked_sub(slot.transition_bytes())
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        let samples = self
+            .resident_morph_samples
+            .checked_sub(samples)
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        Ok((vertices, triangles, bytes, transition, samples))
     }
 
     fn stage(
         &mut self,
         manifest: &CellManifest,
         decoded: &TerrainCollisionCellSnapshot,
-    ) -> Result<(usize, usize, usize), TerrainCollisionCellHostError<D::Error, H::Error>> {
+    ) -> Result<
+        (usize, usize, usize, usize, usize),
+        TerrainCollisionCellHostError<D::Error, H::Error>,
+    > {
         if decoded.sector() != manifest.sector {
             return Err(TerrainCollisionCellHostError::ManifestSectorMismatch {
                 manifest: manifest.sector,
@@ -1247,7 +1683,7 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
         }
         let replaced = self.index_of(manifest.sector);
         if let Some(index) = replaced {
-            let current = self.residents[index].1.revision();
+            let current = self.residents[index].1.target.revision();
             if decoded.revision() <= current {
                 return Err(TerrainCollisionCellHostError::StaleRevision {
                     current,
@@ -1255,25 +1691,71 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
                 });
             }
         }
+        // A window must name the side the host is already holding: the outgoing
+        // geometry is the resident target's own payload, never a second payload
+        // from the wire. Anything else would publish a window whose outgoing side
+        // has no geometry behind it, which is exactly the hole this refuses.
+        let mut outgoing = None;
+        if let Some(declared) = decoded.phase().outgoing() {
+            let Some(index) = replaced else {
+                return Err(TerrainCollisionCellHostError::OutgoingSideUnavailable {
+                    sector: manifest.sector,
+                });
+            };
+            let resident = self.residents[index].1.target.phase().target();
+            if resident != declared {
+                return Err(TerrainCollisionCellHostError::OutgoingSideMismatch {
+                    declared,
+                    resident,
+                });
+            }
+            outgoing = Some(&self.residents[index].1.target);
+        }
         let base = match replaced {
             Some(index) => self.usage_without(index)?,
             None => (
                 self.resident_vertices,
                 self.resident_triangles,
                 self.resident_bytes,
+                self.resident_transition_bytes,
+                self.resident_morph_samples,
             ),
         };
+        let mut added = (
+            decoded.vertex_count(),
+            decoded.triangle_count(),
+            decoded.logical_bytes(),
+            decoded.morph_samples(),
+        );
+        let mut transition = 0;
+        if let Some(outgoing) = outgoing {
+            added = (
+                added.0.saturating_add(outgoing.vertex_count()),
+                added.1.saturating_add(outgoing.triangle_count()),
+                added.2.saturating_add(outgoing.logical_bytes()),
+                added.3.saturating_add(outgoing.morph_samples()),
+            );
+            transition = outgoing.logical_bytes();
+        }
         let vertices = base
             .0
-            .checked_add(decoded.vertex_count())
+            .checked_add(added.0)
             .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
         let triangles = base
             .1
-            .checked_add(decoded.triangle_count())
+            .checked_add(added.1)
             .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
         let bytes = base
             .2
-            .checked_add(decoded.logical_bytes())
+            .checked_add(added.2)
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        let transition = base
+            .3
+            .checked_add(transition)
+            .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
+        let samples = base
+            .4
+            .checked_add(added.3)
             .ok_or(TerrainCollisionCellHostError::AccountingOverflow)?;
         if replaced.is_none() && self.residents.len() >= self.residency_budget.max_cells {
             return Err(
@@ -1305,28 +1787,59 @@ impl<'a, H: SceneHost, D: TerrainCollisionCellDecoder> TerrainCollisionCellHost<
                 limit: self.residency_budget.max_bytes,
             });
         }
+        if transition > self.residency_budget.max_transition_bytes {
+            return Err(
+                TerrainCollisionCellHostError::ResidentTransitionBudgetExceeded {
+                    required: transition,
+                    limit: self.residency_budget.max_transition_bytes,
+                },
+            );
+        }
+        if samples > self.residency_budget.max_morph_samples {
+            return Err(
+                TerrainCollisionCellHostError::ResidentMorphSampleBudgetExceeded {
+                    required: samples,
+                    limit: self.residency_budget.max_morph_samples,
+                },
+            );
+        }
         if replaced.is_none() {
             self.residents
                 .try_reserve(1)
                 .map_err(|_| TerrainCollisionCellHostError::AllocationFailed)?;
         }
-        Ok((vertices, triangles, bytes))
+        Ok((vertices, triangles, bytes, transition, samples))
     }
 
     fn commit(
         &mut self,
         sector: SectorId,
         decoded: TerrainCollisionCellSnapshot,
-        usage: (usize, usize, usize),
+        usage: (usize, usize, usize, usize, usize),
     ) {
+        // Taking the previous slot out first means the outgoing side keeps its
+        // own decoded storage: the window is two independently owned meshes, not
+        // one mesh referenced twice.
+        let previous = self
+            .index_of(sector)
+            .map(|index| self.residents.remove(index).1);
+        let outgoing = if decoded.phase().is_transitioning() {
+            previous.map(|slot| slot.target)
+        } else {
+            None
+        };
+        let slot = ResidentCollisionCell {
+            target: decoded,
+            outgoing,
+        };
         match self
             .residents
             .binary_search_by_key(&sector, |(key, _)| *key)
         {
-            Ok(index) => self.residents[index].1 = decoded,
-            Err(index) => self.residents.insert(index, (sector, decoded)),
+            Ok(index) => self.residents[index].1 = slot,
+            Err(index) => self.residents.insert(index, (sector, slot)),
         }
-        self.set_usage(usage);
+        self.set_usage((usage.0, usage.1, usage.2), usage.3, usage.4);
     }
 }
 
@@ -1357,7 +1870,7 @@ impl<H: SceneHost, D: TerrainCollisionCellDecoder> SceneHost
         if let Some(index) = self.index_of(sector) {
             self.residents.remove(index);
             if let Some(usage) = usage {
-                self.set_usage(usage);
+                self.set_usage((usage.0, usage.1, usage.2), usage.3, usage.4);
             }
         }
         Ok(())

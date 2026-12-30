@@ -12,17 +12,31 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use prism_world_physics_bridge::{SdfPhysicsBridgeBudget, WorldSdfSnapshot, WorldSdfTransform};
 use prism_world_physics_cell_runtime::{
-    SdfCellDecoder, SdfCellSnapshot, SdfPhysicsCellHost, SdfResidencyBudget,
-    TerrainCollisionCellCodec, TerrainCollisionCellHost, TerrainCollisionMesh,
+    CellCollisionPhase, CollisionSide, SdfCellDecoder, SdfCellSnapshot, SdfPhysicsCellHost,
+    SdfResidencyBudget, TerrainCollisionCellCodec, TerrainCollisionCellHost, TerrainCollisionMesh,
     TerrainCollisionQueryBudget, TerrainCollisionResidencyBudget,
 };
 use prism_world_residency::{BrickCoord, SparseSdfBrickGrid};
 use prism_world_runtime::SceneHost;
 use prism_world_stream::{AabbI64, CellManifest, DataLayerMask, GlobalPos, SectorId};
 use prism_world_terrain::{
-    export_collision, CollisionExportLimits, CollisionFormat, CubeFace, RegionSurface, TileEdge,
-    TileKey,
+    export_collision, CollisionExportLimits, CollisionFormat, CubeFace, MorphWeight, RegionSurface,
+    TileEdge, TileKey,
 };
+
+/// Returns the stable collision phase that matches a payload's own format.
+///
+/// A heightfield side owns a lattice and must back a patch payload; a
+/// dual-contoured side owns no lattice and must back a soup payload.
+fn stable_phase(patch: bool) -> Result<CellCollisionPhase, Box<dyn Error>> {
+    let weight = MorphWeight::new(0, 1)?;
+    let side = if patch {
+        CollisionSide::heightfield(weight)?
+    } else {
+        CollisionSide::dual_contouring(weight)?
+    };
+    Ok(CellCollisionPhase::stable(side))
+}
 
 /// Test-only error type.
 #[derive(Debug)]
@@ -203,15 +217,27 @@ fn exported_collision_meshes_publish_and_answer_queries() -> Result<(), Box<dyn 
         assert_eq!(mesh.bounds(), collision.bounds());
         assert_stream_bits(mesh.positions(), collision.positions());
         assert_eq!(mesh.indices(), collision.indices());
-        let snapshot =
-            prism_world_physics_cell_runtime::TerrainCollisionCellSnapshot::new(cell, 5, mesh);
+        let patch = mesh.patch().is_some();
+        let snapshot = prism_world_physics_cell_runtime::TerrainCollisionCellSnapshot::new(
+            cell,
+            5,
+            mesh,
+            stable_phase(patch)?,
+        )?;
         let payload = TerrainCollisionCellCodec::default().encode(&snapshot)?;
         let control = Arc::new(Control::default());
         let mut scene = Scene(Arc::clone(&control));
         let mut host = TerrainCollisionCellHost::new(
             &mut scene,
             TerrainCollisionCellCodec::default(),
-            TerrainCollisionResidencyBudget::new(2, 1 << 16, 1 << 10, 1 << 12),
+            TerrainCollisionResidencyBudget::new(
+                2,
+                1 << 16,
+                1 << 10,
+                1 << 12,
+                usize::MAX,
+                usize::MAX,
+            ),
             TerrainCollisionQueryBudget::new(8),
         );
         host.load_cell(&manifest, &payload)?;
@@ -260,8 +286,13 @@ fn sdf_and_collision_residency_are_independent() -> Result<(), Box<dyn Error>> {
         export_limits(),
     )?;
     let mesh = TerrainCollisionMesh::from_export(&collision)?;
-    let snapshot =
-        prism_world_physics_cell_runtime::TerrainCollisionCellSnapshot::new(cell, 2, mesh);
+    let patch = mesh.patch().is_some();
+    let snapshot = prism_world_physics_cell_runtime::TerrainCollisionCellSnapshot::new(
+        cell,
+        2,
+        mesh,
+        stable_phase(patch)?,
+    )?;
     let payload = TerrainCollisionCellCodec::default().encode(&snapshot)?;
     let control = Arc::new(Control::default());
     let mut terrain_scene = Scene(Arc::clone(&control));
@@ -281,7 +312,7 @@ fn sdf_and_collision_residency_are_independent() -> Result<(), Box<dyn Error>> {
     let mut terrain_host = TerrainCollisionCellHost::new(
         &mut terrain_scene,
         TerrainCollisionCellCodec::default(),
-        TerrainCollisionResidencyBudget::new(1, 1 << 16, 1 << 10, 1 << 12),
+        TerrainCollisionResidencyBudget::new(1, 1 << 16, 1 << 10, 1 << 12, usize::MAX, usize::MAX),
         TerrainCollisionQueryBudget::new(8),
     );
     sdf_host.load_cell(&manifest, &[])?;

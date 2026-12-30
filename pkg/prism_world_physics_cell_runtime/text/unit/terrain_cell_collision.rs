@@ -14,16 +14,16 @@ use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use prism_world_physics_cell_runtime::{
-    TerrainCollisionCellCodec, TerrainCollisionCellHost, TerrainCollisionCellHostError,
-    TerrainCollisionCellSnapshot, TerrainCollisionCodecError, TerrainCollisionCodecLimits,
-    TerrainCollisionCodecResource, TerrainCollisionMesh, TerrainCollisionMeshError,
-    TerrainCollisionPatch, TerrainCollisionQueryBudget, TerrainCollisionQueryError,
-    TerrainCollisionResidencyBudget, TERRAIN_COLLISION_CHECKSUM_BYTES,
+    CellCollisionPhase, CollisionSide, TerrainCollisionCellCodec, TerrainCollisionCellHost,
+    TerrainCollisionCellHostError, TerrainCollisionCellSnapshot, TerrainCollisionCodecError,
+    TerrainCollisionCodecLimits, TerrainCollisionCodecResource, TerrainCollisionMesh,
+    TerrainCollisionMeshError, TerrainCollisionPatch, TerrainCollisionQueryBudget,
+    TerrainCollisionQueryError, TerrainCollisionResidencyBudget, TERRAIN_COLLISION_CHECKSUM_BYTES,
     TERRAIN_COLLISION_HEADER_BYTES,
 };
 use prism_world_runtime::SceneHost;
 use prism_world_stream::{AabbI64, CellManifest, DataLayerMask, GlobalPos, SectorId};
-use prism_world_terrain::CollisionFormat;
+use prism_world_terrain::{CollisionFormat, MorphWeight};
 
 /// Test-only error type for helper conversions and for the scene host.
 #[derive(Debug)]
@@ -174,6 +174,20 @@ fn patch_mesh(offset: f32) -> Result<TerrainCollisionMesh, TerrainCollisionMeshE
     )
 }
 
+/// Returns the stable collision phase that matches a payload's own format.
+///
+/// A heightfield side owns a lattice and must back a patch payload; a
+/// dual-contoured side owns no lattice and must back a soup payload.
+fn stable_phase(patch: bool) -> Result<CellCollisionPhase, Box<dyn Error>> {
+    let weight = MorphWeight::new(0, 1)?;
+    let side = if patch {
+        CollisionSide::heightfield(weight)?
+    } else {
+        CollisionSide::dual_contouring(weight)?
+    };
+    Ok(CellCollisionPhase::stable(side))
+}
+
 /// Returns a soup snapshot for one cell and revision.
 fn soup_snapshot(
     sector: SectorId,
@@ -184,7 +198,8 @@ fn soup_snapshot(
         sector,
         revision,
         soup_mesh(offset)?,
-    ))
+        stable_phase(false)?,
+    )?)
 }
 
 /// Returns a patch snapshot for one cell and revision.
@@ -197,7 +212,8 @@ fn patch_snapshot(
         sector,
         revision,
         patch_mesh(offset)?,
-    ))
+        stable_phase(true)?,
+    )?)
 }
 
 /// Asserts two `f32` values are bit-identical, including signed zero and NaN.
@@ -302,7 +318,7 @@ fn view_borrows_the_decoded_storage() -> Result<(), Box<dyn Error>> {
     let mut host = TerrainCollisionCellHost::new(
         &mut scene,
         codec(),
-        TerrainCollisionResidencyBudget::new(1, 1 << 16, 1 << 10, 1 << 12),
+        TerrainCollisionResidencyBudget::new(1, 1 << 16, 1 << 10, 1 << 12, usize::MAX, usize::MAX),
         TerrainCollisionQueryBudget::new(4),
     );
     host.load_cell(&manifest, &payload)?;
@@ -359,7 +375,14 @@ fn successful_stage_publishes_and_bumps_revision() -> Result<(), Box<dyn Error>>
         let mut host = TerrainCollisionCellHost::new(
             &mut scene,
             codec(),
-            TerrainCollisionResidencyBudget::new(2, 1 << 16, 1 << 10, 1 << 12),
+            TerrainCollisionResidencyBudget::new(
+                2,
+                1 << 16,
+                1 << 10,
+                1 << 12,
+                usize::MAX,
+                usize::MAX,
+            ),
             TerrainCollisionQueryBudget::new(8),
         );
         host.load_cell(&manifest, &codec().encode(&first)?)?;
@@ -398,7 +421,7 @@ fn host_failure_preserves_previous_snapshot() -> Result<(), Box<dyn Error>> {
     let mut host = TerrainCollisionCellHost::new(
         &mut scene,
         codec(),
-        TerrainCollisionResidencyBudget::new(2, 1 << 16, 1 << 10, 1 << 12),
+        TerrainCollisionResidencyBudget::new(2, 1 << 16, 1 << 10, 1 << 12, usize::MAX, usize::MAX),
         TerrainCollisionQueryBudget::new(8),
     );
     host.load_cell(&manifest, &codec().encode(&first)?)?;
@@ -439,7 +462,14 @@ fn stale_revision_is_rejected() -> Result<(), Box<dyn Error>> {
         let mut host = TerrainCollisionCellHost::new(
             &mut scene,
             codec(),
-            TerrainCollisionResidencyBudget::new(1, 1 << 16, 1 << 10, 1 << 12),
+            TerrainCollisionResidencyBudget::new(
+                1,
+                1 << 16,
+                1 << 10,
+                1 << 12,
+                usize::MAX,
+                usize::MAX,
+            ),
             TerrainCollisionQueryBudget::new(4),
         );
         host.load_cell(&manifest, &codec().encode(&first)?)?;
@@ -466,7 +496,7 @@ fn evict_derived_cell_frees_only_that_snapshot() -> Result<(), Box<dyn Error>> {
     let mut host = TerrainCollisionCellHost::new(
         &mut scene,
         codec(),
-        TerrainCollisionResidencyBudget::new(4, 1 << 16, 1 << 10, 1 << 12),
+        TerrainCollisionResidencyBudget::new(4, 1 << 16, 1 << 10, 1 << 12, usize::MAX, usize::MAX),
         TerrainCollisionQueryBudget::new(16),
     );
     host.load_cell(
@@ -516,7 +546,8 @@ fn residency_budgets_reject_one_less() -> Result<(), Box<dyn Error>> {
     let vertices = snapshot.vertex_count();
     let triangles = snapshot.triangle_count();
     let bytes = snapshot.logical_bytes();
-    let exact = TerrainCollisionResidencyBudget::new(1, bytes, triangles, vertices);
+    let exact =
+        TerrainCollisionResidencyBudget::new(1, bytes, triangles, vertices, usize::MAX, usize::MAX);
     let control = Arc::new(Control::default());
     let mut scene = Scene::new(Arc::clone(&control));
     {
@@ -530,10 +561,31 @@ fn residency_budgets_reject_one_less() -> Result<(), Box<dyn Error>> {
         assert_eq!(host.resident_usage(), (1, vertices, triangles, bytes));
     }
     let cases = [
-        TerrainCollisionResidencyBudget::new(0, bytes, triangles, vertices),
-        TerrainCollisionResidencyBudget::new(1, bytes - 1, triangles, vertices),
-        TerrainCollisionResidencyBudget::new(1, bytes, triangles - 1, vertices),
-        TerrainCollisionResidencyBudget::new(1, bytes, triangles, vertices - 1),
+        TerrainCollisionResidencyBudget::new(0, bytes, triangles, vertices, usize::MAX, usize::MAX),
+        TerrainCollisionResidencyBudget::new(
+            1,
+            bytes - 1,
+            triangles,
+            vertices,
+            usize::MAX,
+            usize::MAX,
+        ),
+        TerrainCollisionResidencyBudget::new(
+            1,
+            bytes,
+            triangles - 1,
+            vertices,
+            usize::MAX,
+            usize::MAX,
+        ),
+        TerrainCollisionResidencyBudget::new(
+            1,
+            bytes,
+            triangles,
+            vertices - 1,
+            usize::MAX,
+            usize::MAX,
+        ),
     ];
     for budget in cases {
         let control = Arc::new(Control::default());
@@ -637,7 +689,7 @@ fn query_budget_exhausts_and_resets() -> Result<(), Box<dyn Error>> {
     let mut host = TerrainCollisionCellHost::new(
         &mut scene,
         codec(),
-        TerrainCollisionResidencyBudget::new(1, 1 << 16, 1 << 10, 1 << 12),
+        TerrainCollisionResidencyBudget::new(1, 1 << 16, 1 << 10, 1 << 12, usize::MAX, usize::MAX),
         TerrainCollisionQueryBudget::new(2),
     );
     host.load_cell(&manifest, &codec().encode(&snapshot)?)?;
@@ -667,7 +719,7 @@ fn manifest_sector_mismatch_is_rejected() -> Result<(), Box<dyn Error>> {
     let mut host = TerrainCollisionCellHost::new(
         &mut scene,
         codec(),
-        TerrainCollisionResidencyBudget::new(2, 1 << 16, 1 << 10, 1 << 12),
+        TerrainCollisionResidencyBudget::new(2, 1 << 16, 1 << 10, 1 << 12, usize::MAX, usize::MAX),
         TerrainCollisionQueryBudget::new(4),
     );
     let error = host.load_cell(&manifest(claimed_cell)?, &payload).err();

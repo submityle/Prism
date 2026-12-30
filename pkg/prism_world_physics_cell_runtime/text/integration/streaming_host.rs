@@ -15,18 +15,33 @@ use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use prism_world_physics_cell_runtime::{
-    CellPriority, FetchOutcome, PhysicsCellApplyReport, PhysicsCellBudget, PhysicsCellBudgetError,
-    PhysicsCellDemand, PhysicsCellHostSink, PhysicsCellPlan, PhysicsCellPlanError,
-    PhysicsCellSource, PhysicsCellStreaming, TerrainCollisionCellCodec, TerrainCollisionCellHost,
-    TerrainCollisionCellSnapshot, TerrainCollisionMesh, TerrainCollisionQueryBudget,
-    TerrainCollisionQueryError, TerrainCollisionResidencyBudget,
+    CellCollisionPhase, CellPriority, CollisionLodRequirement, CollisionSide, FetchOutcome,
+    PhysicsCellApplyReport, PhysicsCellBudget, PhysicsCellBudgetError, PhysicsCellDemand,
+    PhysicsCellHostSink, PhysicsCellPlan, PhysicsCellPlanError, PhysicsCellSource,
+    PhysicsCellStreaming, TerrainCollisionCellCodec, TerrainCollisionCellHost,
+    TerrainCollisionCellSnapshot, TerrainCollisionMesh, TerrainCollisionPatch,
+    TerrainCollisionQueryBudget, TerrainCollisionQueryError, TerrainCollisionResidencyBudget,
 };
 use prism_world_runtime::SceneHost;
 use prism_world_stream::{AabbI64, CellManifest, DataLayerMask, GlobalPos, SectorId};
 use prism_world_terrain::{
-    export_collision, CollisionExportLimits, CollisionFormat, CubeFace, RegionSurface, TileEdge,
-    TileKey,
+    export_collision, CollisionExportLimits, CollisionFormat, CubeFace, MorphWeight, RegionSurface,
+    TileEdge, TileKey,
 };
+
+/// Returns the stable collision phase that matches a payload's own format.
+///
+/// A heightfield side owns a lattice and must back a patch payload; a
+/// dual-contoured side owns no lattice and must back a soup payload.
+fn stable_phase(patch: bool) -> Result<CellCollisionPhase, Box<dyn Error>> {
+    let weight = MorphWeight::new(0, 1)?;
+    let side = if patch {
+        CollisionSide::heightfield(weight)?
+    } else {
+        CollisionSide::dual_contouring(weight)?
+    };
+    Ok(CellCollisionPhase::stable(side))
+}
 
 /// Test-only error type.
 #[derive(Debug)]
@@ -83,12 +98,33 @@ type Host<'a> = TerrainCollisionCellHost<'a, Scene, TerrainCollisionCellCodec>;
 struct CellSource {
     cells: Vec<(SectorId, Vec<u8>)>,
     fetches: usize,
+    pending: bool,
 }
 
 impl CellSource {
     /// Serves the given cells.
     fn new(cells: Vec<(SectorId, Vec<u8>)>) -> Self {
-        Self { cells, fetches: 0 }
+        Self {
+            cells,
+            fetches: 0,
+            pending: false,
+        }
+    }
+
+    /// Makes every later fetch stay in flight instead of answering.
+    fn set_pending(&mut self, pending: bool) {
+        self.pending = pending;
+    }
+
+    /// Replaces the payload a sector serves, keeping the fixture addressable.
+    fn replace(&mut self, sector: SectorId, payload: Vec<u8>) -> Result<(), TestError> {
+        for (entry, stored) in &mut self.cells {
+            if *entry == sector {
+                *stored = payload;
+                return Ok(());
+            }
+        }
+        Err(TestError("the fixture has no payload for the sector"))
     }
 
     /// Returns the payload of one sector.
@@ -115,6 +151,9 @@ impl PhysicsCellSource for CellSource {
         load: &prism_world_physics_cell_runtime::PhysicsCellLoad,
     ) -> Result<FetchOutcome, Self::Error> {
         self.fetches += 1;
+        if self.pending {
+            return Ok(FetchOutcome::Pending);
+        }
         self.payload(load.sector)
             .map(|payload| FetchOutcome::Ready(payload.clone()))
             .ok_or(TestError("the backend has no payload for the sector"))
@@ -195,7 +234,8 @@ fn payload(sector: SectorId) -> Result<Vec<u8>, Box<dyn Error>> {
         export_limits(),
     )?;
     let mesh = TerrainCollisionMesh::from_export(&collision)?;
-    let snapshot = TerrainCollisionCellSnapshot::new(sector, 1, mesh);
+    let patch = mesh.patch().is_some();
+    let snapshot = TerrainCollisionCellSnapshot::new(sector, 1, mesh, stable_phase(patch)?)?;
     Ok(TerrainCollisionCellCodec::default().encode(&snapshot)?)
 }
 
@@ -249,7 +289,7 @@ fn run() -> Result<Run, Box<dyn Error>> {
     let mut host: Host<'_> = TerrainCollisionCellHost::new(
         &mut scene,
         TerrainCollisionCellCodec::default(),
-        TerrainCollisionResidencyBudget::new(4, 1 << 16, 1 << 12, 1 << 12),
+        TerrainCollisionResidencyBudget::new(4, 1 << 16, 1 << 12, 1 << 12, usize::MAX, usize::MAX),
         TerrainCollisionQueryBudget::new(64),
     );
     let mut plans = Vec::new();
@@ -387,7 +427,7 @@ fn a_refused_budget_leaves_the_host_untouched() -> Result<(), Box<dyn Error>> {
     let mut host: Host<'_> = TerrainCollisionCellHost::new(
         &mut scene,
         TerrainCollisionCellCodec::default(),
-        TerrainCollisionResidencyBudget::new(4, 1 << 16, 1 << 12, 1 << 12),
+        TerrainCollisionResidencyBudget::new(4, 1 << 16, 1 << 12, 1 << 12, usize::MAX, usize::MAX),
         TerrainCollisionQueryBudget::new(64),
     );
     let mut driver = PhysicsCellStreaming::new(
@@ -444,5 +484,246 @@ fn a_refused_budget_leaves_the_host_untouched() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(host.resident_usage(), before, "the host published nothing");
     assert_eq!(control.loads(), 1, "no extra load reached the scene host");
+    Ok(())
+}
+
+/// Number of lattice vertices along one axis of a morph fixture.
+const LOD_SIDE: usize = 3;
+
+/// Returns the morph weight of one ladder rung in the streaming fixtures.
+fn lod_weight(level: u32) -> Result<MorphWeight, Box<dyn Error>> {
+    Ok(MorphWeight::new(level, 8)?)
+}
+
+/// Returns a stable heightfield phase on one ladder rung.
+fn lod_phase(level: u32) -> Result<CellCollisionPhase, Box<dyn Error>> {
+    Ok(CellCollisionPhase::stable(CollisionSide::heightfield(
+        lod_weight(level)?,
+    )?))
+}
+
+/// Returns a window that moves from `outgoing` to `target`.
+fn lod_window(target: u32, outgoing: u32) -> Result<CellCollisionPhase, Box<dyn Error>> {
+    Ok(CellCollisionPhase::transitioning(
+        CollisionSide::heightfield(lod_weight(target)?)?,
+        CollisionSide::heightfield(lod_weight(outgoing)?)?,
+    )?)
+}
+
+/// Encodes a `3 x 3` heightfield payload for one cell, revision and phase.
+fn lod_payload(
+    sector: SectorId,
+    revision: u64,
+    phase: CellCollisionPhase,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let level = phase.target().level();
+    let mut positions = Vec::new();
+    let mut heights = Vec::new();
+    for z in 0..LOD_SIDE {
+        for x in 0..LOD_SIDE {
+            let height = 1.0 + 0.125 * level as f32 + 0.1 * x as f32 - 0.05 * z as f32;
+            positions.push([x as f32 * 0.5, height, z as f32 * 0.5]);
+            heights.push(height);
+        }
+    }
+    let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
+    let mut indices = Vec::new();
+    for z in 0..LOD_SIDE - 1 {
+        for x in 0..LOD_SIDE - 1 {
+            let base = (z * LOD_SIDE + x) as u32;
+            let step = LOD_SIDE as u32;
+            indices.push([base, base + step, base + 1]);
+            indices.push([base + 1, base + step, base + step + 1]);
+        }
+    }
+    let patch = TerrainCollisionPatch::new([0.0, 0.0], [0.5, 0.5], 2, LOD_SIDE as u32, heights)?;
+    let mesh = TerrainCollisionMesh::new(
+        CollisionFormat::HeightfieldPatch,
+        positions,
+        normals,
+        indices,
+        Some(patch),
+    )?;
+    let snapshot = TerrainCollisionCellSnapshot::new(sector, revision, mesh, phase)?;
+    Ok(TerrainCollisionCellCodec::default().encode(&snapshot)?)
+}
+
+/// A demanded LOD tier that is not resident yet is reported, never hidden.
+#[test]
+fn an_unready_lod_target_is_reported_as_degraded_instead_of_a_hole() -> Result<(), Box<dyn Error>> {
+    let sector = cell_a();
+    let first = lod_phase(0)?;
+    let second = lod_window(5, 0)?;
+    let third = lod_window(6, 5)?;
+    let mut source = CellSource::new(Vec::from([(sector, lod_payload(sector, 1, first)?)]));
+    let bytes = source.bytes(sector)?;
+    let control = Arc::new(Control::default());
+    let mut scene = Scene(Arc::clone(&control));
+    let mut host: Host<'_> = TerrainCollisionCellHost::new(
+        &mut scene,
+        TerrainCollisionCellCodec::default(),
+        TerrainCollisionResidencyBudget::new(4, 1 << 16, 1 << 12, 1 << 12, usize::MAX, usize::MAX),
+        TerrainCollisionQueryBudget::new(64),
+    );
+    let mut driver = PhysicsCellStreaming::new(
+        PhysicsCellBudget::new()
+            .with_max_loads(2)
+            .with_max_in_flight(2)
+            .with_max_bytes(2 * bytes)
+            .with_max_evictions(2)
+            .with_max_work(8),
+    );
+
+    driver.begin_frame(1)?;
+    driver.request(
+        PhysicsCellDemand::new(sector, CellPriority::Near, 0, bytes)
+            .with_lod(CollisionLodRequirement::Exact(first)),
+    )?;
+    let plan = driver.plan()?;
+    assert_eq!(plan.loads.len(), 1);
+    assert_eq!(plan.loads[0].lod, CollisionLodRequirement::Exact(first));
+    let report = publish(&mut driver, &plan, &mut source, &mut host)?;
+    assert!(
+        report.degraded.is_empty(),
+        "an exact demand that is served is not degraded"
+    );
+    driver.end_frame()?;
+    assert_eq!(host.phase(sector), Some(first));
+
+    driver.begin_frame(2)?;
+    driver.request(
+        PhysicsCellDemand::new(sector, CellPriority::Near, 0, bytes)
+            .with_lod(CollisionLodRequirement::Exact(second)),
+    )?;
+    let plan = driver.plan()?;
+    assert_eq!(
+        plan.loads.len(),
+        1,
+        "a different LOD tier reloads the cell even though the sector is resident"
+    );
+    assert_eq!(plan.loads[0].lod, CollisionLodRequirement::Exact(second));
+    source.replace(sector, lod_payload(sector, 2, second)?)?;
+    let report = publish(&mut driver, &plan, &mut source, &mut host)?;
+    assert!(report.degraded.is_empty());
+    assert_eq!(report.loaded.len(), 1);
+    driver.end_frame()?;
+    assert_eq!(host.phase(sector), Some(second));
+
+    driver.begin_frame(3)?;
+    driver.request(
+        PhysicsCellDemand::new(sector, CellPriority::Near, 0, bytes)
+            .with_lod(CollisionLodRequirement::Exact(third)),
+    )?;
+    let plan = driver.plan()?;
+    assert_eq!(plan.loads.len(), 1, "the missing tier is demanded");
+    source.set_pending(true);
+    let report = publish(&mut driver, &plan, &mut source, &mut host)?;
+    assert_eq!(report.loaded.len(), 0, "nothing was published");
+    assert_eq!(
+        report.pending.len(),
+        1,
+        "the target payload is still in flight"
+    );
+    assert_eq!(
+        report.degraded.len(),
+        1,
+        "the frame answers with an explicit state"
+    );
+    assert_eq!(report.degraded[0].sector, sector);
+    assert_eq!(report.degraded[0].wanted, third);
+    assert_eq!(
+        report.degraded[0].serving,
+        Some(second),
+        "the state names what is still answering"
+    );
+    driver.end_frame()?;
+    assert!(driver.is_loading(sector), "the target stays in flight");
+    assert_eq!(
+        host.phase(sector),
+        Some(second),
+        "the outgoing tier keeps answering while the target is in flight"
+    );
+    assert_eq!(
+        control.loads(),
+        2,
+        "the third payload never reached the scene"
+    );
+    assert_eq!(control.evictions(), 0, "the serving cell was never evicted");
+    Ok(())
+}
+
+/// A reload that cannot fit is refused instead of evicting what it replaces.
+#[test]
+fn a_reload_that_cannot_fit_never_evicts_the_cell_it_replaces() -> Result<(), Box<dyn Error>> {
+    let sector = cell_a();
+    let first = lod_phase(0)?;
+    let second = lod_window(5, 0)?;
+    let mut source = CellSource::new(Vec::from([(sector, lod_payload(sector, 1, first)?)]));
+    let bytes = source.bytes(sector)?;
+    let control = Arc::new(Control::default());
+    let mut scene = Scene(Arc::clone(&control));
+    let mut host: Host<'_> = TerrainCollisionCellHost::new(
+        &mut scene,
+        TerrainCollisionCellCodec::default(),
+        TerrainCollisionResidencyBudget::new(4, 1 << 16, 1 << 12, 1 << 12, usize::MAX, usize::MAX),
+        TerrainCollisionQueryBudget::new(64),
+    );
+    let mut driver = PhysicsCellStreaming::new(
+        PhysicsCellBudget::new()
+            .with_max_loads(2)
+            .with_max_in_flight(2)
+            .with_max_bytes(bytes)
+            .with_max_evictions(2)
+            .with_max_work(8),
+    );
+    driver.begin_frame(1)?;
+    driver.request(
+        PhysicsCellDemand::new(sector, CellPriority::Near, 0, bytes)
+            .with_lod(CollisionLodRequirement::Exact(first)),
+    )?;
+    let plan = driver.plan()?;
+    publish(&mut driver, &plan, &mut source, &mut host)?;
+    driver.end_frame()?;
+    let resident = host.resident_usage();
+    assert_eq!(resident.0, 1);
+    assert_eq!(driver.resident_bytes(), bytes);
+
+    driver.begin_frame(2)?;
+    driver.request(
+        PhysicsCellDemand::new(sector, CellPriority::Near, 0, bytes)
+            .with_lod(CollisionLodRequirement::Exact(second)),
+    )?;
+    let fingerprint = driver.fingerprint();
+    assert_eq!(
+        driver.plan(),
+        Err(PhysicsCellPlanError::Budget(
+            PhysicsCellBudgetError::Bytes {
+                required: 2 * bytes,
+                limit: bytes,
+            }
+        )),
+        "the reload needs room for both tiers and says so instead of evicting"
+    );
+    assert_eq!(
+        driver.fingerprint(),
+        fingerprint,
+        "the refused plan changed nothing"
+    );
+    assert_eq!(
+        host.resident_usage(),
+        resident,
+        "the host published nothing"
+    );
+    assert_eq!(
+        host.phase(sector),
+        Some(first),
+        "the old tier keeps answering"
+    );
+    assert_eq!(control.loads(), 1);
+    assert_eq!(
+        control.evictions(),
+        0,
+        "the cell was never evicted to make room"
+    );
     Ok(())
 }

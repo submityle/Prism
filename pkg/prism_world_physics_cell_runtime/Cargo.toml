@@ -48,3 +48,7 @@ name = "sdf_cell_rebake"
 path = "text/integration/sdf_cell_rebake_bench.rs"
 required-features = ["tasks"]
 harness = false
+
+[[test]]
+name = "terrain_cell_lod_runtime"
+path = "text/integration/terrain_cell_lod_runtime.rs"
