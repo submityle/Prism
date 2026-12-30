@@ -48,8 +48,9 @@ pub use scene_host::{
 };
 #[cfg(feature = "scene_host")]
 pub use scene_transaction::{
-    SceneReloadError, SceneReloadOutcome, SceneTreeKey, SceneTreeLedger, SceneTreeReloadFailure,
-    SceneTreeStageError, StagedTreeBatch,
+    InPlaceBudgetExceeded, InPlaceUpdateBudget, InPlaceUpdateFailure, SceneReloadError,
+    SceneReloadOutcome, SceneTreeKey, SceneTreeLedger, SceneTreeReloadClass, SceneTreeReloadDetail,
+    SceneTreeReloadFailure, SceneTreeStageError, SceneTreeUpdates, StagedTreeBatch,
 };
 #[cfg(feature = "scene_host")]
 pub use streaming_tick::{

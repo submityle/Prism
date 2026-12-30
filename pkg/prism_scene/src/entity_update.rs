@@ -702,6 +702,17 @@ impl UpdateRequest {
     pub fn is_empty(&self) -> bool {
         self.candidates.is_empty()
     }
+
+    /// The declared candidates, in declaration order.
+    ///
+    /// This is the read-only view a caller needs when it has to classify a
+    /// request before deciding whether to hand it over (for example: "does this
+    /// request declare any rebuild?"), because
+    /// [`prepare_scene_tree`] consumes the request.
+    #[must_use]
+    pub fn candidates(&self) -> &[UpdateCandidate] {
+        &self.candidates
+    }
 }
 
 /// The live layout of `local`, or `None` when the slot is unmapped or dead.
@@ -1229,32 +1240,135 @@ fn swap_node(
     swap_node(&mut child.tree, rest, replacement, template)
 }
 
-/// Applies a declared update plan to a live tree.
+/// A tree update whose plan is complete and whose component writes have not
+/// landed yet.
+///
+/// This is the first half of [`update_scene_tree`], exposed on its own so a
+/// caller that owns a larger transaction can run **every** rejectable check of a
+/// whole batch before the first write of any tree in it. Nothing in the plan
+/// mutates a live entity: [`prepare_scene_tree`] resolves slots, compares
+/// layouts, runs migrations and stages declared rebuilds beside the previous
+/// generation, and every one of those steps either records a [`ComponentWrite`]
+/// that has not been applied or is additive.
+///
+/// The value must be consumed exactly once, by
+/// [`apply_prepared_scene_tree`] or by [`Self::discard`]; dropping it leaks
+/// whatever rebuild generations it staged.
+#[must_use = "a prepared tree update must be applied or discarded; dropping it leaks every staged generation"]
+pub struct PreparedSceneTree {
+    previous: SceneTreeSpawn,
+    plans: Vec<NodePlan>,
+    staged: Vec<StagedRebuild>,
+}
+
+impl PreparedSceneTree {
+    /// Number of node candidates in the plan.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.plans.len()
+    }
+
+    /// Whether the plan declares no candidate at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plans.is_empty()
+    }
+
+    /// Number of candidates declared as [`CandidateKind::Rebuild`].
+    #[must_use]
+    pub fn rebuilds(&self) -> usize {
+        self.plans
+            .iter()
+            .filter(|plan| matches!(plan, NodePlan::Rebuild { .. }))
+            .count()
+    }
+
+    /// Whether the plan only rewrites entities that already exist.
+    ///
+    /// A pure update stages nothing: applying it cannot add or retire an entity,
+    /// so every `Entity` of the previous tree survives.
+    #[must_use]
+    pub fn is_pure_update(&self) -> bool {
+        self.staged.is_empty()
+    }
+
+    /// Instances the staged rebuilds already own, and therefore the instances
+    /// applying this plan adds to the world before retiring anything.
+    #[must_use]
+    pub fn instance_count(&self) -> usize {
+        self.staged
+            .iter()
+            .map(|entry| entry.stage.instance_count())
+            .sum()
+    }
+
+    /// The previous generation this plan was prepared against.
+    #[must_use]
+    pub fn previous(&self) -> &SceneTreeSpawn {
+        &self.previous
+    }
+
+    /// Discards every staged generation and hands the previous tree back
+    /// untouched, leaving the world exactly as it was before preparation.
+    ///
+    /// Use this when the plan itself succeeded but the transaction it belongs to
+    /// is abandoned: no component write has happened yet, so there is nothing
+    /// else to undo.
+    pub fn discard(self, world: &mut World) -> SceneTreeSpawn {
+        let Self {
+            previous,
+            plans: _,
+            staged,
+        } = self;
+        for entry in staged.into_iter().rev() {
+            entry.stage.discard(world);
+        }
+        previous
+    }
+}
+
+/// Runs every rejectable check of a tree update without writing a component.
 ///
 /// The request is a batch of candidates addressed by slot path. Update
-/// candidates are prepared — layouts checked, migrations evaluated — before any
-/// write; rebuild candidates are staged beside the old generation; the write and
-/// commit phases only run once every candidate has succeeded. A refused update
-/// or a failed stage therefore returns the previous tree with every old `Entity`
-/// still live.
+/// candidates are prepared — layouts checked, migrations evaluated — producing
+/// [`ComponentWrite`] values that are **not** applied; rebuild candidates are
+/// staged beside the old generation, additively, exactly like
+/// [`stage_nested_tree`]. Neither step retires anything.
 ///
-/// A rebuild is performed only for [`CandidateKind::Rebuild`]: a node whose
-/// structure no longer corresponds is refused with
-/// [`EntityUpdateError::NestedStructureMismatch`] rather than respawned behind
-/// the caller's back, because respawning is exactly the operation that
-/// invalidates the handles this module exists to preserve.
+/// The returned plan is the proof that the update will be accepted: the only
+/// remaining failure mode of [`apply_prepared_scene_tree`] is the
+/// structurally-unreachable invariant that the live column set changed between
+/// prepare and apply.
+///
+/// # The contract between the two phases
+///
+/// This function is the boundary that lets a larger transaction stay
+/// single-commit and zero-change-on-failure:
+///
+/// * **prepare writes no column.** Every effect is either an unapplied
+///   [`ComponentWrite`] held by the returned plan, or an additive staged
+///   rebuild beside the previous generation;
+/// * **apply is unfailable by construction.** It re-reads exactly what this
+///   function validated, in a world this function has already inspected, so
+///   nothing in the plan can be refused there;
+/// * **nothing may run between the two calls.** No provider callback, no despawn
+///   hook, no other module's world mutation. Any of those voids the second
+///   guarantee and re-arms [`EntityUpdateError::LayoutNotApplied`], whose writes
+///   cannot be rolled back — which is precisely why the pair is designed to be
+///   called back to back inside one critical section.
 ///
 /// # Errors
 /// Returns [`EntityUpdateFailure`] carrying the untouched previous tree when a
 /// candidate is refused ([`EntityUpdateFailure::Refused`]) or when a declared
-/// rebuild cannot be staged ([`EntityUpdateFailure::Rebuild`]).
-pub fn update_scene_tree<P: NestedSceneProvider>(
+/// rebuild cannot be staged ([`EntityUpdateFailure::Rebuild`]). Both leave the
+/// world bit-for-bit as it was.
+pub fn prepare_scene_tree<P: NestedSceneProvider>(
     world: &mut World,
     previous: SceneTreeSpawn,
     request: UpdateRequest,
     provider: &P,
     limits: NestedSpawnLimits,
-) -> Result<(SceneTreeSpawn, EntityUpdateReport), EntityUpdateFailure> {
+) -> Result<PreparedSceneTree, EntityUpdateFailure> {
     let candidates = request.candidates;
     if let Err(cause) = check_paths(&candidates) {
         return Err(EntityUpdateFailure::Refused {
@@ -1262,7 +1376,7 @@ pub fn update_scene_tree<P: NestedSceneProvider>(
             previous: Box::new(previous),
         });
     }
-    let mut plans = match plan_candidates(world, &previous, candidates) {
+    let plans = match plan_candidates(world, &previous, candidates) {
         Ok(plans) => plans,
         Err(cause) => {
             return Err(EntityUpdateFailure::Refused {
@@ -1319,6 +1433,47 @@ pub fn update_scene_tree<P: NestedSceneProvider>(
             stage,
         });
     }
+    Ok(PreparedSceneTree {
+        previous,
+        plans,
+        staged,
+    })
+}
+
+/// Lands a prepared tree update: rewrites the prepared slots, then commits every
+/// staged rebuild.
+///
+/// This is the apply phase of [`update_scene_tree`] and it holds every step that
+/// changes a live tree: the prepared [`ComponentWrite`] values are applied
+/// first, in candidate order, and each committed rebuild replaces its node and
+/// retires the displaced generation.
+///
+/// **It is unfailable by construction**, not by rollback: [`prepare_scene_tree`]
+/// already proved that every declared layout matches the live archetype and that
+/// every migration succeeded, and this function re-reads nothing but the columns
+/// that proof covered. The guarantee is conditional on the caller not mutating
+/// the world between the two calls (see the contract documented on
+/// [`prepare_scene_tree`]); writes that have landed cannot be undone, so a
+/// caller that needs "failure leaves the world bit-identical" must run every
+/// rejectable step before this one.
+///
+/// # Errors
+/// Returns [`EntityUpdateFailure::Invariant`] only when the live column set
+/// changed between prepare and apply, which no caller can trigger through this
+/// module's API: every mutation between the two phases belongs to the plan
+/// itself. The error is still reported instead of being silently absorbed, and
+/// it carries the previous tree; the writes of this plan may already have
+/// landed, which is exactly what
+/// [`EntityUpdateFailure::Invariant`] documents.
+pub fn apply_prepared_scene_tree(
+    world: &mut World,
+    prepared: PreparedSceneTree,
+) -> Result<(SceneTreeSpawn, EntityUpdateReport), EntityUpdateFailure> {
+    let PreparedSceneTree {
+        previous,
+        mut plans,
+        staged,
+    } = prepared;
 
     let mut applied: Vec<Option<Vec<SlotDetail>>> = plans.iter().map(|_| None).collect();
     for (index, plan) in plans.iter_mut().enumerate() {
@@ -1415,6 +1570,42 @@ pub fn update_scene_tree<P: NestedSceneProvider>(
         }
     }
     Ok((tree, report))
+}
+
+/// Applies a declared update plan to a live tree.
+///
+/// The request is a batch of candidates addressed by slot path. Update
+/// candidates are prepared — layouts checked, migrations evaluated — before any
+/// write; rebuild candidates are staged beside the old generation; the write and
+/// commit phases only run once every candidate has succeeded. A refused update
+/// or a failed stage therefore returns the previous tree with every old `Entity`
+/// still live.
+///
+/// This is [`prepare_scene_tree`] followed by [`apply_prepared_scene_tree`]. A
+/// caller that has to coordinate several trees — or a whole transaction — should
+/// call those two directly: preparing every tree before applying any of them is
+/// the difference between "a refused candidate wrote nothing" and "a refused
+/// candidate wrote nothing *and* no sibling tree wrote either".
+///
+/// A rebuild is performed only for [`CandidateKind::Rebuild`]: a node whose
+/// structure no longer corresponds is refused with
+/// [`EntityUpdateError::NestedStructureMismatch`] rather than respawned behind
+/// the caller's back, because respawning is exactly the operation that
+/// invalidates the handles this module exists to preserve.
+///
+/// # Errors
+/// Returns [`EntityUpdateFailure`] carrying the untouched previous tree when a
+/// candidate is refused ([`EntityUpdateFailure::Refused`]) or when a declared
+/// rebuild cannot be staged ([`EntityUpdateFailure::Rebuild`]).
+pub fn update_scene_tree<P: NestedSceneProvider>(
+    world: &mut World,
+    previous: SceneTreeSpawn,
+    request: UpdateRequest,
+    provider: &P,
+    limits: NestedSpawnLimits,
+) -> Result<(SceneTreeSpawn, EntityUpdateReport), EntityUpdateFailure> {
+    let prepared = prepare_scene_tree(world, previous, request, provider, limits)?;
+    apply_prepared_scene_tree(world, prepared)
 }
 
 /// The root entity of the node at `path`.

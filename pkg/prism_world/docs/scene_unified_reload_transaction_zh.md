@@ -1,8 +1,8 @@
 # prism_world 场景统一重载事务（cell + 嵌套树）设计
 
-- 版本：v0.2（树退休点对齐 cell ownership 发布点）
+- 版本：v0.3（稳定实体原地更新接入统一重载事务）
 - 适用引擎：Prism（脱离 Bevy 后的独立引擎，`edition 2024`，`no_std + alloc`）
-- 状态：**SHIPPED**（实现 + 14 项专项测试 + 既有回归通过；见 §7 验证）
+- 状态：**SHIPPED**（实现 + 21 项专项测试 + 既有回归通过；见 §7 验证）
 - 关联：`docs/prism_scene_design_zh.md` §27 live reload 接缝、`docs/prism_world_system_implementation_zh.md`
 - 回链模块：`pkg/prism_world/src/scene_transaction.rs`、`pkg/prism_world/src/scene_host.rs`、
   `pkg/prism_world/text/unit/scene_transaction.rs`
@@ -25,6 +25,14 @@
   始终存活，退休只发生在发布阶段；
 - 持久化路径两侧共用同一个 `AppendOnlyLog` 快照，两侧持久化记录属于同一批。
 
+v0.3 追加一个目标，它把「模板演进」与「实体身份」解耦：
+
+- **能原地更新时优先原地更新**：布局兼容的树模板演进不再无条件作废旧 `Entity`。候选树的
+  `UpdateRequest` 若不声明 `Rebuild`，走 `prism_scene::entity_update` 的原地路径（解析每个 slot、
+  校验布局、产出 `ComponentWrite`），实体身份、`World::entity_count()` 与 ledger 中的树句柄
+  全部保持不变；只有显式声明 `Rebuild` 或原地准备被拒时，才回到既有 stage/commit 路径。
+  原地路径的 slot 数计入新的 `InPlaceUpdateBudget`，超限 fail-closed 且世界零改动。
+
 ## 2. 公开 API
 
 | 项 | 语义 |
@@ -35,8 +43,15 @@
 | `SceneTreeLedger::admit_invalidations/pending_invalidations` | 记录并读出待重载模板闭包 |
 | `SceneTreeLedger::candidates/candidates_for/validate` | 由闭包求候选（按 key 升序）、或在 staging 前排序 + 校验 |
 | `SceneEcsHost::reload_cells_and_trees_atomic` | 总事务入口（cell 批次 + 候选树批次 + 可选持久化日志） |
-| `SceneEcsHost::reload_pending_cells_and_trees_atomic` | 便捷入口：候选由 ledger 的 pending invalidation 闭包派生 |
-| `SceneReloadOutcome { cells, trees, persistence_snapshot }` | 实际提交顺序 + 使用的持久化快照序号 |
+| `SceneEcsHost::reload_pending_cells_and_trees_atomic` | 便捷入口（既有语义不变）：候选由 ledger 的 pending invalidation 闭包派生，全部走 stage/commit |
+| `SceneEcsHost::reload_cells_and_trees_with_updates_atomic` | 原地优先的总事务入口：多一个 `SceneTreeUpdates` 参数；两个既有入口都以 `SceneTreeUpdates::without_in_place()` 委托给它，因此三条入口共用同一实现、同一提交点 |
+| `SceneTreeUpdates` | 一次事务的「逐树更新请求 + 原地预算」：`new(budget)`/`without_in_place()`/`with(key, request)`/`len`/`is_empty`/`budget`/`get`；不声明任何请求即等价于纯 stage/commit |
+| `InPlaceUpdateBudget { max_trees, max_slots }` | 原地路径独立预算：`new`/`none`（= `Default`）/`max_trees`/`max_slots`；在**任何 staging 之前**校验，超限返回 `InPlaceBudget` 且世界零改动 |
+| `InPlaceBudgetExceeded { budget, trees, slots }` | 超限明细：预算本身 + 本次请求的树数/slot 数，便于调用方按差值调参 |
+| `InPlaceUpdateFailure { Refused, Rebuild, Invariant }` | 原地失败三臂，均带失败的 `SceneTreeKey`：`Refused`（准备期被拒，世界未改）、`Rebuild`（准备期 stage 重建失败）、`Invariant`（落地期布局不变量，见 §6.6） |
+| `SceneTreeReloadClass { InPlace, Migrated, Rebuilt }` | 单棵树的实际类别；`preserves_identity()` 精确表达「`Entity` 身份是否被保留」（`InPlace`/`Migrated` 保留，`Rebuilt` 换代） |
+| `SceneTreeReloadDetail { key, class, root, preserved, instances, in_place_slots, migrated_slots }` | 逐树明细：`root` 是重载后该树的根实体，`preserved` 是被保留身份的具体 `Entity` 列表，`instances` 是该树实例数 |
+| `SceneReloadOutcome { cells, trees, persistence_snapshot, in_place, migrated, rebuilt, tree_details }` | 提交顺序 + 快照序号 + **三类计数** + 逐树明细；`trees` 语义收紧为「**换代**的树」（原地树不在其中），`detail(key)`/`preserved_entities()`/`kept_every_identity()` 提供查询 |
 | `StagedTreeBatch` | 已 staging、未发布的树批次：持有每棵候选的 `NestedTreeStage` 与旧树句柄，**尚未退休任何旧树** |
 | `StagedTreeBatch::len/is_empty/keys/staged_root` | 批次查询；`staged_root(key)` 暴露「发布前已存活的新树根」，这是加性窗口无害的证明点 |
 | `StagedTreeBatch::publish(self, &mut World, &mut SceneTreeLedger)` | 明确的**发布**阶段：按 key 升序逐棵 `NestedTreeStage::commit`（安装新树 + 退休旧树），最后清 pending 闭包；不可失败 |
@@ -54,19 +69,58 @@
    持久化路径先`Timeline::replay` 一次得到唯一快照序号，再对每个 sector
    `restore_cell_persistence`，随后 provider typed replay。任一 sector 失败 → 逆序 despawn
    已 staged replacement 并返回。
-3. **tree staging（加性，不退休）**：把候选句柄从 ledger 移出，逐棵调用
-   `prism_scene::stage_nested_replacement`，得到 `Vec<NestedTreeStage>` 并连同旧树句柄一起
-   收进 `StagedTreeBatch`。每一步都是**加性**的：新树在旁边长全并存活，旧树一个实体都不动，
-   跨候选共享 `NestedSpawnLimits::max_instances` 预算。失败时逆序 `NestedTreeStage::discard`
-   **逐棵**回收已完成的暂存树（不泄漏），按原序把全部旧树重新登记进 ledger，丢弃 cell 批次的
-   staged replacement，保留 pending，返回 `Candidate`。
-4. **发布（先 cell，后树）**：先 `publish_staged_cell_batch` 一次性切换 cell ownership
+   校验阶段还包含两项 v0.3 前置检查：`updates` 里出现的每个 key 必须是**本次候选**
+   （否则 `UpdateTreeNotSelected`），且 `InPlaceUpdateBudget` 必须容得下将要原地更新的
+   树数与 slot 数（否则 `InPlaceBudget`）。两者都发生在任何 staging 之前。
+3. **tree staging（加性，不退休；只针对要换代的候选）**：把**声明了 `Rebuild` 或没有请求**的
+   候选句柄从 ledger 移出，逐棵调用 `prism_scene::stage_nested_replacement`，得到
+   `Vec<NestedTreeStage>` 并连同旧树句柄一起收进 `StagedTreeBatch`。每一步都是**加性**的：
+   新树在旁边长全并存活，旧树一个实体都不动，跨候选共享 `NestedSpawnLimits::max_instances`
+   预算。失败时逆序 `NestedTreeStage::discard` **逐棵**回收已完成的暂存树（不泄漏），按原序把
+   全部旧树重新登记进 ledger，丢弃 cell 批次的 staged replacement，保留 pending，返回
+   `Candidate`。
+4. **in-place prepare（零写入，唯一可失败的原地阶段）**：把**纯更新**候选的句柄从 ledger 移出，
+   逐棵调用 `prism_scene::entity_update::prepare_scene_tree`：解析每个候选 path 对应的 slot、
+   把声明的 `SlotLayout` 与实存 archetype 对齐、执行调用方的迁移函数、把结果物化为类型擦除的
+   `ComponentWrite`，**一个列都不写**。按 `SceneTreeKey` 升序逐棵准备，任何一棵被拒
+   （`Refused`/`Rebuild`/`Invariant`）→ 逆序 `PreparedSceneTree::discard` 丢弃**全部**已准备好的
+   计划（含已 staged 的重建代），旧树按原 key 重新登记，返回 `InPlace`。因此「先准备好的兄弟
+   树」不会留下任何已改写的列——这正是本阶段存在的理由。
+5. **in-place apply（不可失败）**：`apply_prepared_scene_tree` 把准备好的写落盘，并把更新后的树
+   重新登记回原 key（`Entity` 身份与根句柄不变）。阶段 4 已证明每个 slot 的实存集合与新模板
+   声明一致，而阶段 4→5 之间事务独占 `&mut World` 且不调用任何 provider，因此这一阶段不可能
+   返回错误（残留的 `LayoutNotApplied` 需要实存集合在两步之间被改动，见 §6.6）。
+6. **发布（先 cell，后树）**：先 `publish_staged_cell_batch` 一次性切换 cell ownership
    （含 retired 队列与持久化对象表），再 `StagedTreeBatch::publish` 逐棵
-   `NestedTreeStage::commit` 安装新树并退休旧树，最后清 pending 闭包。两步都不可失败。
-   顺序固定为「cell 先、树后」，理由见 §6.1。
+   `NestedTreeStage::commit` 安装新树并退休旧树，最后清 pending 闭包；原地更新过的模板同样
+   不再 pending（`SceneTreeLedger::settle_invalidations`，否则同一个失效闭包会被反复重放）。
+   两步都不可失败。顺序固定为「cell 先、树后」，理由见 §6.1。
 
-失败点的对称性由此成立：阶段 1–3 的任何失败都在发布之前返回，世界只剩「全部旧的」且
-`World::entity_count()` 不变；发布之后不再有任何 `Result`，因此不存在「一半新一半旧」。
+失败点的对称性由此成立：阶段 1–5 的任何失败都在发布之前返回，世界只剩「全部旧的」且
+`World::entity_count()` 不变；阶段 4 零写入、阶段 5 不可失败，因此**没有任何失败路径会留下
+已改写的列**；发布之后不再有任何 `Result`，因此不存在「一半新一半旧」。
+
+### 3.1 发布顺序的最终选择与理由（v0.3 决策点）
+
+原地写列**无法回滚**（`World` 不实现 `Clone`，也没有可整体回滚的快照入口；`WorldSnapshot`
+只覆盖显式登记的组件且无法还原「写入前的位模式」）。因此要把原地更新接进「单点、不可失败、
+失败零改动」的事务，只有两条自洽的路：
+
+- **方案 B：排在 cell 发布之后**。发布先完成，原地写列落在「已不可失败」的区域里。代价是
+  提交点之后仍留着一个可失败步骤：若某个 slot 的实存集合在准备与落地之间变化，就只能要么
+  返回错误（世界已发布却报错），要么静默偏离调用方声明的版本。二者都违反「提交点不可失败」。
+- **方案 A（最终选择）：先准备、再落地、最后发布**。把**全部**可失败工作（校验、cell staging、
+  树的加性 staging、原地准备）压到发布之前，让唯一写列的阶段成为「已被证明不可能被拒」的阶段，
+  于是错误路径保持零改动、提交点保持不可失败。
+
+选择 A 的代价是一个有界的观察窗口：阶段 5 到阶段 6 之间，外部若能看到世界，会看到「旧 cell +
+已推进到新模板值的树」。这不是代际错配：树没有换代、没有任何旧实体被释放，只是同一批实体的
+列值前进了；反向顺序（方案 B）暴露的是镜像窗口（新 cell + 旧值），却把提交点变成可失败的。
+而且这个窗口在实现上不可观测：事务从阶段 4 到阶段 6 独占 `&mut World`，期间不调用任何能重入
+世界的 provider 回调（原地路径不 staging 任何重建代，`stage.commit` 只发生在阶段 6）。
+
+**被否决的第三条路**：把两类候选拆成两个事务串行提交。它会把「重建后的树」与「另一代模板下的
+原地树」同时留在一个世界里，正好是本模块存在要消除的错配，因此不接受。
 
 ## 4. 顺序与确定性
 
@@ -95,6 +149,13 @@
 | **证据②：发布后换代正确** | `publication_retires_previous_trees_after_cells_take_ownership` | 旧树 6 个实体全部消失；新根可解析（`SceneInstance::template` 匹配、provider override 已重放为 `TreeMarker(2)`）；cell 全是新 root；ledger 长度不变、pending 清空、`entity_count` 前后相等 |
 | **证据③：发布前失败两例** | `failure_before_cell_publication_keeps_every_previous_tree` | ①tree staging 失败（先成功 staged 兄弟再失败）：`cause == Provider(Unavailable)`、候选列表按 key 升序、旧树全存活并按原 key 恢复、pending 保留、`entity_count` 不变；②cell staging 失败：`observed` 为空（树侧一棵都没 stage）、旧树全存活、pending 保留、`entity_count` 不变 |
 | **证据④：无暂存树泄漏** | `no_path_abandons_a_staged_generation` | 成功路径连跑 3 轮 + tree staging 失败路径 1 轮，`abandoned_nested_stage_leaks()` 增量恒为 `(0, 0)`，`entity_count` 每轮都不变 |
+| **证据⑤：原地优先，身份保留** | `in_place_update_keeps_entity_identity_across_template_evolution` | 布局兼容的模板演进后：旧 `Entity` 仍能取到组件且值为新值（`TreeMarker == 9`）、`ledger.root(key)` 仍是旧根、树的 4 个旧实体全部存活、`entity_count` 不变、`abandoned_nested_stage_leaks()` 增量 `(0, 0)`、`outcome.in_place == 1` 且 `rebuilt == 0`、`outcome.trees` 为空、`detail.class == InPlace` 且 `preserved.len() == 2`、pending 被结算 |
+| **证据⑥：必须重建时仍走既有阶段（同批混合）** | `rebuild_candidate_keeps_the_stage_commit_path_in_a_mixed_batch` | 同一批里一棵原地、一棵显式 `Rebuild`：`outcome.trees == [key_three]`（只有重建树换代）、计数 `(in_place, migrated, rebuilt) == (1, 0, 1)`、原地树旧实体全存活且根不变、重建树旧实体全部回收且 `detail.preserved` 为空、`entity_count` 不变、泄漏增量 `(0, 0)` |
+| **证据⑦：原地准备被拒 → 已准备的兄弟树一列未改** | `refused_in_place_candidate_writes_no_column_of_a_prepared_sibling` | 按 key 升序先准备树 1、再由树 3 的迁移函数拒绝：`InPlaceUpdateFailure::Refused { key: key_three }`、两棵树全部列的 `(entity, 存活, 值)` 快照与失败前逐位相等、`entity_count` 不变、ledger 两棵根不变、pending 保留 |
+| **证据⑧：cell staging 失败 → 原地零落盘** | `cell_staging_failure_lands_no_in_place_write` | `Cell(Provider(()))`、列快照逐位相等、ledger 根不变、pending 保留、泄漏增量 `(0, 0)` |
+| **证据⑨：tree staging 失败 → 原地零落盘** | `tree_staging_failure_lands_no_in_place_write` | 混合批里重建候选 staging 失败：`Candidate(_)`、原地候选列快照逐位相等、`entity_count` 不变、ledger 两棵都在、pending 保留、泄漏增量 `(0, 0)` |
+| **证据⑩：原地预算 fail-closed** | `in_place_budget_fails_closed_before_any_staging` | 声明 2 slot 的请求遇 `max_slots = 1` → `InPlaceBudget{trees: 1, slots: 2}` 且 `stage_attempts == 0`（连 cell 都没 staging）；遇 `max_trees = 0` → `InPlaceBudget{trees: 1, slots: 2}`；两次都列快照逐位相等、`entity_count` 不变、ledger 与 pending 不变 |
+| **证据⑪：更新必须点到候选** | `update_for_a_tree_outside_the_candidate_list_is_rejected` | 给未列入本次候选的树发请求 → `UpdateTreeNotSelected(key_three)`、`stage_attempts == 0`、世界与 pending 不变 |
 
 「无半提交」用 `World::entity_count` 强断言：替换体若被提前发布或被提前回收，计数必然改变。
 
@@ -123,16 +184,28 @@
 5. **`candidates` 即失效闭包**：事务从候选反推闭包（候选的模板集合），因此调用方传入候选即
    表示「请求重载它」。这样不会出现「闭包命中但漏传候选」或相反的错配；`candidates_for`
    仍保留显式闭包查询能力。
+6. **原地路径的残留窗口：`InPlaceUpdateFailure::Invariant`**。落地阶段（§3 阶段 5）写列本身不可
+   回滚，它的「不可失败」不是靠回滚，而是靠**前置证明**：阶段 4 已校验每个 slot 的实存组件集合
+   与新模板声明一致，而阶段 4→5 之间事务独占 `&mut World`、不调用任何 provider，故实存集合
+   不可能变化，`LayoutNotApplied` 在本事务内不可达。若将来策划「准备与落地之间插入可重入调用」，
+   这条不变量立即失效，必须重新设计（而不是在此处加回滚）。测试用 `Refused` 覆盖了同样强的事实：
+   一棵树在准备期被拒时，**已准备好的兄弟树一列未改**（证据⑦）。
+7. **混合批不是「最严格意义」的原子**。阶段 3 staging 重建代、阶段 5 写原地列、阶段 6 发布：
+   一次事务里两类树同时推进，但任何失败都发生在发布之前，且失败路径上文已证明不留下已改写列。
+   把两类拆成两个事务被明确否决（见 §3.1 末段）：那会把两代模板的树留在同一个世界里。
+8. **原地更新不 staging 重建代，因此不受 `NestedSpawnLimits` 约束**，改用独立的
+   `InPlaceUpdateBudget`（树数 + slot 数）。两者预算口径不同（实例数 vs slot 数），混用会让
+   调用方无法表达「允许重建 8 个实例、但只允许原地改 2 个 slot」这类策略。
 
 ## 7. 验证（真实执行）
 
 ```
-CARGO_TARGET_DIR=/private/tmp/prism-t-swap CARGO_PROFILE_DEV_DEBUG=0 \
+CARGO_TARGET_DIR=/private/tmp/prism-t-inplace CARGO_PROFILE_DEV_DEBUG=0 \
 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
 cargo test -p prism_world --features scene_host --offline
 ```
-- `scene_transaction` target：14 passed / 0 failed（既有 10 项 + 新增 4 项证据全部保留并通过）。
-- `--lib`：52 passed / 0 failed；`streaming_tick` target：16 passed / 0 failed。
+- `scene_transaction` target：**21 passed / 0 failed**（既有 14 项 + v0.3 新增 7 项证据全部通过）。
+- `--lib`：52 passed / 0 failed；`streaming_tick` target：23 passed / 0 failed。
 - `cargo build -p prism_world_runtime --features streaming_tick --offline`：通过（跨 crate 无破损，
   调用点 `streaming_tick.rs` 无需改动）。
 - `cargo clippy -p prism_world --features scene_host --all-targets --no-deps -- -D warnings`：
@@ -158,18 +231,26 @@ cargo test -p prism_world --features scene_host --offline
 | `SceneTreeLedger::stage_trees` | 结束时已退休旧树 | 返回持有 `NestedTreeStage` 的批次，**不退休任何旧树** |
 | 发布顺序 | 树先、cell 后 | **cell 先、树后** |
 | `StagedTreeBatch` 生命周期 | 无 `must_use` 提示 | `#[must_use = "…dropping it leaks every staged generation"]` |
+| 原地/迁移/重建 计数 | `SceneReloadOutcome { cells, trees, persistence_snapshot }` | 追加 `in_place`/`migrated`/`rebuilt`/`tree_details`，`trees` 收紧为「换代的树」，并新增 `detail`/`preserved_entities`/`kept_every_identity` |
+| 原地更新入口 | 无（`prism_scene::update_scene_tree` 只能单棵树、且自带提交） | `SceneEcsHost::reload_cells_and_trees_with_updates_atomic` + `SceneTreeUpdates` + `InPlaceUpdateBudget` |
+| 原地更新的准备/落地拆分 | `prism_scene::update_scene_tree` 一步完成准备与落地 | 追加 `prepare_scene_tree` / `apply_prepared_scene_tree` / `PreparedSceneTree`（`update_scene_tree` 改为二者的组合，行为不变），这是 `prism_world` 能在发布前「零写入地验证、再统一落地」的前提 |
+| pending 结算 | 只由 `StagedTreeBatch::publish` 清掉换代的模板 | 增加 `settle_invalidations`：原地更新的模板同样不再 pending，否则同一失效闭包会被反复重放 |
 
 不变量：`reload_cells_atomic` / `reload_cells_atomic_with_persistence` 行为不变；
-`SceneReloadError` / `SceneReloadOutcome` / `SceneTreeKey` / `SceneTreeStageError` 形状不变；
+`SceneReloadError` / `SceneTreeKey` 形状不变；`SceneReloadOutcome` **只增字段不删字段**；
+`SceneTreeStageError` 只增变体（`UpdateTreeNotSelected`/`InPlaceBudget`/`InPlace`）；
 `reload_cells_and_trees_atomic` 与 `reload_pending_cells_and_trees_atomic` 的签名不变
-（`pkg/prism_world_runtime` 与 `streaming_tick.rs` 的调用点因此零改动）。
+（`pkg/prism_world_runtime` 与 `streaming_tick.rs` 的调用点因此零改动），二者现在都委托给
+`reload_cells_and_trees_with_updates_atomic` 并以 `SceneTreeUpdates::without_in_place()`
+表达「本批不做原地更新」，因此**不提供请求时行为与 v0.2 完全一致**。
+`prism_scene::entity_update::update_scene_tree` 的签名与语义不变（205 项 `prism_scene` 测试全绿）。
 
 ## 9. 多维质量评估（§12）
 
 | 维度 | 结论 | 依据 |
 |---|---|---|
 | 性能 | 满足 | 稳态热路径只有一次 `BTreeMap` 插入与一次 ownership swap；排序 O(n log n) 且 n = 单批 cell/树数量；无额外分配热点、无锁、无 panic 路径、无 `unsafe` |
-| 效果 | 满足 | 14 个用例（10 既有 + 4 证据）覆盖四个要求失败点与「旧树在 staging 中存活」；`entity_count` 强断言排除半提交；成功用例断言两侧同代际；`abandoned_nested_stage_leaks()` 增量断言排除暂存树泄漏 |
+| 效果 | 满足 | 21 个用例（14 既有 + 7 v0.3 证据）覆盖四个要求失败点、「旧树在 staging 中存活」与原地四条证据（身份保留 / 混合批两类互不干扰 / 三种失败零改动含「已准备的兄弟树一列未改」/ 预算 fail-closed）；`entity_count` 强断言排除半提交；成功用例断言两侧同代际与三类计数；`abandoned_nested_stage_leaks()` 增量断言排除暂存树泄漏 |
 | 易用性 | 部分 | 总入口 + 便捷入口两档，错误类型只分两臂，`SceneReloadOutcome` 直接给出提交顺序；代价是调用方需自建 `SceneTreeLedger` 并保持其与 `prism_scene` 树句柄同源（不可绕过 ledger 私自 despawn） |
 | 易维护性 | 满足 | cell 侧 staging/publish/discard 三段收敛为单一实现，两个既有入口与新入口共用，逻辑不再重复；`no_std`、无 `unsafe`、注释讲 why |
 | 易拓展性 | 满足 | 新增树批次/持久化模式只需扩 `SceneTreeLedger` 与 `SceneReloadOutcome`；§6.1 的「旧树已死、新 cell 未发布」窗口已由 `prism_scene` stage-only 原语（commit `4fc63ff961`）消除，剩余边界只剩每棵树内部「安装 + 退休」不可再拆 |

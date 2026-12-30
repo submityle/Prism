@@ -13,27 +13,76 @@
 //!
 //! 1. **Validate** — the nested tree candidate list is sorted into one stable
 //!    order and every candidate must be registered with a live root anchor of
-//!    the expected template. Nothing is staged yet.
+//!    the expected template. A caller that supplies
+//!    [`SceneTreeUpdates`] is checked here too: every update must name a
+//!    candidate tree ([`SceneTreeStageError::UpdateTreeNotSelected`]) and the
+//!    declared slots must fit the [`InPlaceUpdateBudget`]. Nothing is staged
+//!    yet.
 //! 2. **Stage cells** — sectors are sorted and staged through
 //!    [`SceneEcsHost::stage_cell_batch`](crate::SceneEcsHost), optionally
 //!    against one replayed persistence snapshot shared by the whole batch.
-//! 3. **Stage trees** — every candidate tree is regenerated inside one
+//! 3. **Stage trees** — every candidate whose request declares a rebuild (and
+//!    every candidate with no request at all) is regenerated inside one
 //!    `prism_scene` batch built on
 //!    [`prism_scene::stage_nested_replacement`], which is additive: the staged
 //!    generation is complete and live before any old entity is touched, and
 //!    this phase retires nothing. The batch therefore holds one
 //!    [`prism_scene::NestedTreeStage`] per candidate plus its own handle to the
 //!    previous generation.
-//! 4. **Publish** — cell ownership switches first
+//! 4. **Prepare in place** — every candidate whose request is a pure update is
+//!    planned through [`prism_scene::entity_update::prepare_scene_tree`], which
+//!    resolves every slot, validates every declared layout against the live
+//!    archetype and produces type-erased
+//!    [`prism_scene::entity_update::ComponentWrite`]s **without touching a
+//!    single column**. This is the fallible half of the in-place path and it is
+//!    deliberately the last fallible phase: once it returns, nothing the
+//!    transaction does can be refused.
+//! 5. **Apply in place** — the prepared writes land. The plans were proven
+//!    applicable in phase 4 and this phase calls no provider, so the only error
+//!    left ([`prism_scene::entity_update::EntityUpdateError::LayoutNotApplied`])
+//!    requires a component set to change between phase 4 and phase 5, which a
+//!    caller holding `&mut World` cannot do. See "Why the in-place writes are
+//!    prepared before publication".
+//! 6. **Publish** — cell ownership switches first
 //!    ([`SceneEcsHost::publish_staged_cell_batch`](crate::SceneEcsHost)), then
 //!    [`StagedTreeBatch::publish`] installs every staged generation into the
 //!    ledger (tree map, GUID to tree IDs reverse index) and retires every
-//!    previous one, clearing its pending invalidation closure. Neither step can
-//!    fail.
+//!    previous one, clearing its pending invalidation closure. Once both
+//!    publish steps return, the templates reloaded in place stop being pending
+//!    too (the ledger's `settle_invalidations`). Neither step can fail.
 //!
-//! Any failure before phase 4 despawns every staged cell replacement, restores
-//! every previous tree in candidate order, keeps every pending invalidation and
-//! leaves all previous cell ownership tokens authoritative.
+//! Any failure before phase 6 despawns every staged cell replacement, discards
+//! every staged tree generation, abandons every prepared in-place plan,
+//! restores every previous tree in candidate order, keeps every pending
+//! invalidation and leaves all previous cell ownership tokens authoritative.
+//! Because phase 5 cannot fail, the transaction has no failure that leaves a
+//! rewritten column behind.
+//!
+//! ## Why the in-place writes are prepared before publication
+//!
+//! The two candidate orders were:
+//!
+//! * **Apply after publication** — cell ownership and staged trees publish
+//!   first, then the prepared writes land. This looks simpler, but it puts a
+//!   fallible step after the commit point: a layout that changed between
+//!   planning and apply would have to either fail (leaving a world that
+//!   published and then reported an error) or silently diverge from what the
+//!   caller's revision declared. Neither is acceptable for a single, unfailable
+//!   commit point.
+//! * **Prepare before publication, apply before publication** (chosen) —
+//!   every fallible step runs while the world is still untouched, and the only
+//!   step that writes columns is one that phase 4 proved cannot be refused. The
+//!   publication point stays infallible and the error paths stay zero-change.
+//!
+//! The cost is a bounded window in which a caller observing the world between
+//! phase 5 and phase 6 sees the previous cell generation paired with the *new
+//! template values* of a tree that kept its identity. That is a value
+//! advancement on the same entities, not a generation mismatch: no entity of
+//! the previous tree is freed, and the alternative order would expose the
+//! mirrored window (new cells paired with the previous values) while making the
+//! commit point fallible. The window is also unobservable in practice: the
+//! transaction holds `&mut World` from phase 4 through phase 6 and calls no
+//! provider that could re-enter the world.
 //!
 //! ## Why cell ownership publishes before the old trees retire
 //!
@@ -74,13 +123,27 @@
 //! teardown — never a world with no resolvable generation. See
 //! `pkg/prism_world/docs/scene_unified_reload_transaction_zh.md` §6 for the
 //! remaining boundary.
+//!
+//! A batch that mixes both classes is not atomic in the strictest sense either:
+//! phase 3 stages the rebuild generations, phase 5 rewrites the in-place
+//! columns, and phase 6 publishes. A failure in phase 5 therefore has to undo
+//! columns that were already rewritten — which is why phase 5 is proven
+//! infallible rather than made recoverable. Serialising the two classes (one
+//! transaction per class) was rejected because it would reintroduce exactly the
+//! mixed state this module exists to prevent: a world holding a rebuilt tree
+//! beside an in-place tree from a different template revision.
 
 use crate::scene_host::StagedCellBatch;
 use crate::{SceneEcsHost, SceneEcsHostError, SceneEcsProvider};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use prism_asset::StableGuid;
+use prism_ecs::entity::Entity;
 use prism_ecs::world::World;
+use prism_scene::entity_update::{
+    apply_prepared_scene_tree, prepare_scene_tree, CandidateKind, EntityUpdateError,
+    EntityUpdateFailure, EntityUpdateReport, PreparedSceneTree, UpdateRequest,
+};
 use prism_scene::{
     stage_nested_replacement, NestedInstantiateError, NestedSceneProvider, NestedSpawnLimits,
     NestedTreeStage, SceneInstance, SceneTreeSpawn,
@@ -139,6 +202,173 @@ pub enum SceneTreeStageError {
     },
     /// A candidate tree could not be regenerated.
     Candidate(SceneTreeReloadFailure),
+    /// The update set named a tree the transaction was not asked to reload.
+    UpdateTreeNotSelected(SceneTreeKey),
+    /// The in-place phase was rejected by its own budget before staging.
+    InPlaceBudget(InPlaceBudgetExceeded),
+    /// One in-place tree update was refused, so the whole transaction aborted.
+    InPlace(InPlaceUpdateFailure),
+}
+
+/// Cost bound of the in-place half of a unified reload transaction.
+///
+/// The in-place phase rewrites one slot per declared candidate slot, so its cost
+/// is counted separately from [`NestedSpawnLimits`], which bounds *instances*
+/// spawned. Both bounds are checked before the first write of the transaction:
+/// exceeding either one is a hard rejection with zero change, never a partial
+/// in-place pass. A budget of `unlimited()` accepts every declared request, and
+/// the default of [`SceneTreeUpdates::new`] is `unlimited()`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InPlaceUpdateBudget {
+    max_trees: usize,
+    max_slots: usize,
+}
+
+impl Default for InPlaceUpdateBudget {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl InPlaceUpdateBudget {
+    /// A budget of at most `max_trees` in-place trees and `max_slots` slots
+    /// across all of them.
+    #[must_use]
+    pub fn new(max_trees: usize, max_slots: usize) -> Self {
+        Self {
+            max_trees,
+            max_slots,
+        }
+    }
+
+    /// A budget that allows no in-place update at all.
+    ///
+    /// This is what a transaction without an update set uses: every candidate is
+    /// regenerated through the stage/commit path.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::new(0, 0)
+    }
+
+    /// The largest number of in-place trees this budget allows.
+    #[must_use]
+    pub fn max_trees(self) -> usize {
+        self.max_trees
+    }
+
+    /// The largest number of declared slots this budget allows.
+    #[must_use]
+    pub fn max_slots(self) -> usize {
+        self.max_slots
+    }
+}
+
+/// One rejected in-place budget check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InPlaceBudgetExceeded {
+    /// Budget the transaction was given.
+    pub budget: InPlaceUpdateBudget,
+    /// In-place trees the update set declared.
+    pub trees: usize,
+    /// Slots the update set declared across those trees.
+    pub slots: usize,
+}
+
+/// One failed in-place tree update inside a unified reload transaction.
+///
+/// Every variant means the refusing tree wrote nothing: the in-place path runs
+/// its whole prepare phase — layout checks, migrations, rebuild staging —
+/// against `&World` and against additive staging before a single component
+/// column is rewritten.
+#[derive(Debug, Eq, PartialEq)]
+pub enum InPlaceUpdateFailure {
+    /// The candidate batch was refused before any write.
+    Refused {
+        /// Tree the refused candidate belongs to.
+        key: SceneTreeKey,
+        /// Why the candidate batch was refused.
+        cause: EntityUpdateError,
+    },
+    /// A declared rebuild could not be staged beside the previous generation.
+    Rebuild {
+        /// Tree whose rebuild could not be staged.
+        key: SceneTreeKey,
+        /// Reason the staging failed.
+        cause: NestedInstantiateError,
+    },
+    /// The apply phase found a column set the prepare phase had not observed.
+    ///
+    /// This is the one in-place failure that can happen after a write; it is
+    /// unreachable through this API because every mutation between prepare and
+    /// apply belongs to the plan itself, and it is reported rather than absorbed.
+    Invariant {
+        /// Tree whose apply phase hit the invariant.
+        key: SceneTreeKey,
+        /// Invariant that fired.
+        cause: EntityUpdateError,
+    },
+}
+
+/// In-place update requests plus their budget for one unified reload.
+///
+/// A tree named here is reloaded **in place** when its request declares no
+/// [`CandidateKind::Rebuild`]: its entities survive, no generation is staged and
+/// nothing is retired. A tree named here whose request does declare a rebuild —
+/// and every candidate not named here — takes the previous stage/commit path and
+/// retires its old generation exactly as before. Both classes may appear in the
+/// same transaction, and each tree reports which one it took.
+#[derive(Default)]
+pub struct SceneTreeUpdates {
+    requests: BTreeMap<SceneTreeKey, UpdateRequest>,
+    budget: InPlaceUpdateBudget,
+}
+
+impl SceneTreeUpdates {
+    /// An empty update set with the given in-place budget.
+    #[must_use]
+    pub fn new(budget: InPlaceUpdateBudget) -> Self {
+        Self {
+            requests: BTreeMap::new(),
+            budget,
+        }
+    }
+
+    /// An empty update set that allows no in-place update.
+    #[must_use]
+    pub fn without_in_place() -> Self {
+        Self::new(InPlaceUpdateBudget::none())
+    }
+
+    /// Declares the request of one tree, replacing an earlier one.
+    #[must_use]
+    pub fn with(mut self, key: SceneTreeKey, request: UpdateRequest) -> Self {
+        self.requests.insert(key, request);
+        self
+    }
+
+    /// Number of trees with a declared request.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Whether no tree has a declared request.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
+    /// The in-place budget this set is accounted against.
+    #[must_use]
+    pub fn budget(&self) -> InPlaceUpdateBudget {
+        self.budget
+    }
+
+    /// The request declared for `key`, if any.
+    #[must_use]
+    pub fn get(&self, key: SceneTreeKey) -> Option<&UpdateRequest> {
+        self.requests.get(&key)
+    }
 }
 
 /// One failed nested-tree candidate batch.
@@ -166,15 +396,109 @@ pub enum SceneReloadError<E> {
     Tree(SceneTreeStageError),
 }
 
+/// How one tree was reloaded by a unified reload transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SceneTreeReloadClass {
+    /// Every declared slot kept its layout: values were rewritten in place.
+    InPlace,
+    /// Every entity survived, but at least one slot changed its layout.
+    Migrated,
+    /// The previous generation was retired and a new one took its place.
+    Rebuilt,
+}
+
+impl SceneTreeReloadClass {
+    /// Whether every `Entity` of the previous generation survived the reload.
+    ///
+    /// Only [`Self::Rebuilt`] fails this: it is the one outcome that invalidates
+    /// the handles an external subsystem may hold.
+    #[must_use]
+    pub fn preserves_identity(self) -> bool {
+        !matches!(self, Self::Rebuilt)
+    }
+}
+
+/// What one tree of a unified reload transaction did.
+///
+/// This is the per-tree witness behind the [`SceneReloadOutcome`] counters: it
+/// names the class the tree took and, for the identity-preserving classes, the
+/// `Entity` values that survived the reload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SceneTreeReloadDetail {
+    /// Stable key of the tree.
+    pub key: SceneTreeKey,
+    /// How the tree was reloaded.
+    pub class: SceneTreeReloadClass,
+    /// Root entity after the reload; unchanged for the identity-preserving
+    /// classes.
+    pub root: Option<Entity>,
+    /// Entities of this tree whose identity survived, in slot order.
+    ///
+    /// Empty for [`SceneTreeReloadClass::Rebuilt`], where every previous entity
+    /// was retired.
+    pub preserved: Vec<Entity>,
+    /// Instances the tree owns after the reload.
+    pub instances: usize,
+    /// Slots rewritten without a layout change.
+    pub in_place_slots: usize,
+    /// Slots whose layout changed.
+    pub migrated_slots: usize,
+}
+
+impl SceneTreeReloadDetail {
+    /// Whether every `Entity` of the previous generation survived.
+    #[must_use]
+    pub fn preserves_identity(&self) -> bool {
+        self.class.preserves_identity()
+    }
+}
+
 /// What one committed unified reload transaction published.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SceneReloadOutcome {
     /// Sectors whose ownership switched, in commit order.
     pub cells: Vec<SectorId>,
-    /// Trees whose ownership switched, in commit order.
+    /// Trees whose **generation** was replaced, in commit order.
+    ///
+    /// Trees reloaded in place are absent here on purpose: their ownership never
+    /// switched, no generation was staged and nothing was retired. They appear in
+    /// [`Self::tree_details`] with [`SceneTreeReloadClass::InPlace`] or
+    /// [`SceneTreeReloadClass::Migrated`].
     pub trees: Vec<SceneTreeKey>,
     /// Authoritative persistence snapshot the cell batch replayed, if any.
     pub persistence_snapshot: Option<u64>,
+    /// Trees reloaded in place with every slot keeping its layout.
+    pub in_place: usize,
+    /// Trees reloaded with at least one migrated slot, keeping every entity.
+    pub migrated: usize,
+    /// Trees whose previous generation was retired.
+    pub rebuilt: usize,
+    /// Per-tree detail, in candidate order.
+    pub tree_details: Vec<SceneTreeReloadDetail>,
+}
+
+impl SceneReloadOutcome {
+    /// The detail of one reloaded tree.
+    #[must_use]
+    pub fn detail(&self, key: SceneTreeKey) -> Option<&SceneTreeReloadDetail> {
+        self.tree_details.iter().find(|detail| detail.key == key)
+    }
+
+    /// Every entity whose identity survived this transaction, in candidate
+    /// order.
+    #[must_use]
+    pub fn preserved_entities(&self) -> Vec<Entity> {
+        self.tree_details
+            .iter()
+            .flat_map(|detail| detail.preserved.iter().copied())
+            .collect()
+    }
+
+    /// Whether the transaction retired no generation at all.
+    #[must_use]
+    pub fn kept_every_identity(&self) -> bool {
+        self.rebuilt == 0
+    }
 }
 
 /// Tree-side participant of a unified reload transaction.
@@ -239,7 +563,7 @@ impl SceneTreeLedger {
 
     /// Returns the live root entity of one registered tree.
     #[must_use]
-    pub fn root(&self, key: SceneTreeKey) -> Option<prism_ecs::entity::Entity> {
+    pub fn root(&self, key: SceneTreeKey) -> Option<Entity> {
         self.trees.get(&key).and_then(|tree| tree.root.root)
     }
 
@@ -481,6 +805,19 @@ impl SceneTreeLedger {
             .insert(key.id);
         self.trees.insert(key, tree);
     }
+
+    /// Settles the pending invalidation of templates reloaded outside the tree
+    /// batch.
+    ///
+    /// [`StagedTreeBatch::publish`] clears the templates it regenerated; a tree
+    /// reloaded in place was reloaded just as authoritatively, so its template
+    /// must stop being pending too — otherwise the same closure would be
+    /// replayed forever.
+    fn settle_invalidations(&mut self, templates: &[StableGuid]) {
+        for template in templates {
+            self.pending_invalidations.remove(template);
+        }
+    }
 }
 
 impl core::fmt::Debug for SceneTreeLedger {
@@ -536,7 +873,7 @@ impl StagedTreeBatch {
     /// additive window harmless, and it lets a caller assert that the staged
     /// generation exists beside the previous one.
     #[must_use]
-    pub fn staged_root(&self, key: SceneTreeKey) -> Option<prism_ecs::entity::Entity> {
+    pub fn staged_root(&self, key: SceneTreeKey) -> Option<Entity> {
         let index = self.keys.iter().position(|staged| *staged == key)?;
         self.stages
             .get(index)
@@ -644,21 +981,126 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
         limits: NestedSpawnLimits,
         log: Option<&AppendOnlyLog>,
     ) -> Result<SceneReloadOutcome, SceneReloadError<P::Error>> {
+        self.reload_cells_and_trees_with_updates_atomic(
+            sectors,
+            trees,
+            candidates,
+            SceneTreeUpdates::without_in_place(),
+            tree_provider,
+            limits,
+            log,
+        )
+    }
+
+    /// Reloads cells and nested scene trees as one atomic transaction, reloading
+    /// every tree whose request allows it **in place**.
+    ///
+    /// A candidate named in `updates` whose request declares no
+    /// [`CandidateKind::Rebuild`] is reloaded through
+    /// [`prism_scene::entity_update::prepare_scene_tree`] /
+    /// [`prism_scene::entity_update::apply_prepared_scene_tree`]: every slot
+    /// keeps its `Entity` identity, no generation is staged and no previous tree
+    /// is retired. Every other candidate — unnamed, or named with a request that
+    /// declares a rebuild — takes the previous stage/commit path and retires its
+    /// old generation. Both classes may appear in one transaction.
+    ///
+    /// The phases are, in order:
+    ///
+    /// 1. **validate** (no side effects): the candidate list, the update set
+    ///    (every named key must be a candidate of this transaction) and the
+    ///    in-place budget are checked. A budget rejection therefore happens
+    ///    before any staging.
+    /// 2. **cell staging** (the host's staged cell batch, fallible).
+    /// 3. **additive tree staging** for the regenerated candidates, which
+    ///    retires nothing (fallible).
+    /// 4. **in-place prepare** for every in-place tree, in ascending key order
+    ///    (fallible, **zero writes**): layouts are compared, migrations run and
+    ///    rebuilds would be staged, but every write is only *recorded*.
+    /// 5. **in-place apply**: the prepared writes land. Nothing is published
+    ///    yet, and the plan was proven acceptable in phase 4.
+    /// 6. **publication**, in a single point: cell ownership first, then the
+    ///    tree batch. Neither step can fail.
+    ///
+    /// Phase order is the whole argument for "a failed transaction changed
+    /// nothing": the only fallible in-place step is phase 4, which writes no
+    /// column, and phase 5 only runs once *every* tree of the batch has passed
+    /// it. A refusal in phase 4 therefore leaves the world bit-identical,
+    /// including the columns of trees whose plan had already been prepared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SceneReloadError::Cell`] when the cell half fails to stage, and
+    /// [`SceneReloadError::Tree`] when validation, the in-place budget, tree
+    /// staging or an in-place prepare fails. Every case restores all previous
+    /// cells, all previous trees and the whole pending invalidation closure.
+    pub fn reload_cells_and_trees_with_updates_atomic<T: NestedSceneProvider>(
+        &mut self,
+        sectors: &[SectorId],
+        trees: &mut SceneTreeLedger,
+        candidates: &[SceneTreeKey],
+        updates: SceneTreeUpdates,
+        tree_provider: &T,
+        limits: NestedSpawnLimits,
+        log: Option<&AppendOnlyLog>,
+    ) -> Result<SceneReloadOutcome, SceneReloadError<P::Error>> {
+        // Phase 1: validation. No world mutation, no cell staging.
         let ordered = trees
             .validate(self.world(), candidates)
             .map_err(SceneReloadError::Tree)?;
+        let SceneTreeUpdates {
+            mut requests,
+            budget,
+        } = updates;
+        for &key in requests.keys() {
+            if ordered.binary_search(&key).is_err() {
+                return Err(SceneReloadError::Tree(
+                    SceneTreeStageError::UpdateTreeNotSelected(key),
+                ));
+            }
+        }
+        let mut in_place: Vec<(SceneTreeKey, UpdateRequest)> = Vec::new();
+        let mut regenerated: Vec<SceneTreeKey> = Vec::new();
+        for &key in &ordered {
+            match requests.remove(&key) {
+                Some(request) if !declares_rebuild(&request) => in_place.push((key, request)),
+                _ => regenerated.push(key),
+            }
+        }
+        let declared: usize = in_place
+            .iter()
+            .map(|(_, request)| declared_slots(request))
+            .sum();
+        if in_place.len() > budget.max_trees() || declared > budget.max_slots() {
+            return Err(SceneReloadError::Tree(SceneTreeStageError::InPlaceBudget(
+                InPlaceBudgetExceeded {
+                    budget,
+                    trees: in_place.len(),
+                    slots: declared,
+                },
+            )));
+        }
+        let in_place_templates: Vec<StableGuid> = in_place
+            .iter()
+            .map(|(key, _)| key.template)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let invalidated: Vec<StableGuid> = ordered
             .iter()
             .map(|key| key.template)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+
+        // Phase 2: cell staging.
         let cells: StagedCellBatch = self
             .stage_cell_batch(sectors, log)
             .map_err(SceneReloadError::Cell)?;
+
+        // Phase 3: additive tree staging for the regenerated candidates only.
         let staged_trees = {
             let world = self.world_mut();
-            trees.stage_trees(world, &ordered, &invalidated, tree_provider, limits)
+            trees.stage_trees(world, &regenerated, &invalidated, tree_provider, limits)
         };
         let staged_trees = match staged_trees {
             Ok(staged) => staged,
@@ -667,21 +1109,55 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
                 return Err(SceneReloadError::Tree(error));
             }
         };
-        let outcome = SceneReloadOutcome {
-            cells: cells.sectors(),
-            trees: ordered,
-            persistence_snapshot: cells.snapshot(),
+
+        // Phase 4: in-place prepare. Fallible and, by construction, write-free.
+        let prepared = {
+            let world = self.world_mut();
+            prepare_in_place(world, trees, in_place, tree_provider, limits)
         };
-        // Cell ownership publishes first: the only observable intermediate state
-        // is then "new cells + previous trees", and the previous trees are still
-        // complete and still resolvable. Retiring the trees first would instead
-        // expose "previous cells + dead trees", where published cell ownership
-        // still names entities that were already freed. Freeing an entity is the
-        // one irreversible step, so it runs last.
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let world = self.world_mut();
+                staged_trees.discard(world, trees);
+                self.discard_staged_cell_batch(cells);
+                return Err(SceneReloadError::Tree(error));
+            }
+        };
+
+        // Phase 5: in-place apply. Every rejectable check already passed.
+        let reports = {
+            let world = self.world_mut();
+            apply_in_place(world, trees, prepared)
+        };
+        let reports = match reports {
+            Ok(reports) => reports,
+            Err(error) => {
+                let world = self.world_mut();
+                staged_trees.discard(world, trees);
+                self.discard_staged_cell_batch(cells);
+                return Err(SceneReloadError::Tree(error));
+            }
+        };
+
+        // Phase 6: single publication point, cells first, trees second.
+        let outcome_cells = cells.sectors();
+        let persistence_snapshot = cells.snapshot();
         self.publish_staged_cell_batch(cells);
         let world = self.world_mut();
-        staged_trees.publish(world, trees);
-        Ok(outcome)
+        let published = staged_trees.publish(world, trees);
+        // The tree batch only clears the templates it regenerated; the in-place
+        // half reloaded its templates too, so their pending invalidation is
+        // settled here instead of being replayed forever.
+        trees.settle_invalidations(&in_place_templates);
+        Ok(build_outcome(
+            outcome_cells,
+            published,
+            persistence_snapshot,
+            &ordered,
+            &reports,
+            trees,
+        ))
     }
 
     /// Reloads every pending invalidated tree together with a cell batch.
@@ -705,5 +1181,196 @@ impl<'world, P: SceneEcsProvider> SceneEcsHost<'world, P> {
         let pending = trees.pending_invalidations();
         let candidates = trees.candidates_for(&pending);
         self.reload_cells_and_trees_atomic(sectors, trees, &candidates, tree_provider, limits, log)
+    }
+}
+
+/// Whether a request declares a rebuild.
+///
+/// A request that declares one takes the stage/commit path for the whole tree:
+/// the in-place path is only chosen when the caller asked for identity
+/// preservation everywhere in that tree.
+fn declares_rebuild(request: &UpdateRequest) -> bool {
+    request
+        .candidates()
+        .iter()
+        .any(|candidate| matches!(candidate.kind(), CandidateKind::Rebuild { .. }))
+}
+
+/// Slots a request declares, which is what the in-place budget is charged for.
+fn declared_slots(request: &UpdateRequest) -> usize {
+    request
+        .candidates()
+        .iter()
+        .map(|candidate| match candidate.kind() {
+            CandidateKind::Update { update, .. } => update.len(),
+            CandidateKind::Rebuild { .. } => 0,
+        })
+        .sum()
+}
+
+/// Splits an in-place failure into the untouched previous tree and the reported
+/// cause.
+fn split_in_place_failure(
+    key: SceneTreeKey,
+    failure: EntityUpdateFailure,
+) -> (SceneTreeSpawn, InPlaceUpdateFailure) {
+    match failure {
+        EntityUpdateFailure::Refused { cause, previous } => {
+            (*previous, InPlaceUpdateFailure::Refused { key, cause })
+        }
+        EntityUpdateFailure::Rebuild { cause, previous } => {
+            (*previous, InPlaceUpdateFailure::Rebuild { key, cause })
+        }
+        EntityUpdateFailure::Invariant { cause, previous } => {
+            (*previous, InPlaceUpdateFailure::Invariant { key, cause })
+        }
+    }
+}
+
+/// Hands every prepared-but-abandoned tree back to the ledger, discarding any
+/// generation it staged and leaving every live column as it was.
+fn discard_prepared(
+    world: &mut World,
+    ledger: &mut SceneTreeLedger,
+    prepared: Vec<(SceneTreeKey, PreparedSceneTree)>,
+) {
+    for (key, plan) in prepared.into_iter().rev() {
+        let previous = plan.discard(world);
+        ledger.insert(key, previous);
+    }
+}
+
+/// Runs the write-free prepare phase of the in-place half.
+///
+/// Prepares every tree before the caller applies any of them, so a refused
+/// candidate cannot leave a sibling tree's columns rewritten. On failure every
+/// prepared plan is discarded in reverse order and the previous trees return to
+/// the ledger.
+fn prepare_in_place<T: NestedSceneProvider>(
+    world: &mut World,
+    ledger: &mut SceneTreeLedger,
+    in_place: Vec<(SceneTreeKey, UpdateRequest)>,
+    provider: &T,
+    limits: NestedSpawnLimits,
+) -> Result<Vec<(SceneTreeKey, PreparedSceneTree)>, SceneTreeStageError> {
+    let mut prepared: Vec<(SceneTreeKey, PreparedSceneTree)> = Vec::with_capacity(in_place.len());
+    for (key, request) in in_place {
+        let Some(previous) = ledger.take(key) else {
+            discard_prepared(world, ledger, prepared);
+            return Err(SceneTreeStageError::TreeNotRegistered(key));
+        };
+        match prepare_scene_tree(world, previous, request, provider, limits) {
+            Ok(plan) => prepared.push((key, plan)),
+            Err(failure) => {
+                let (previous, cause) = split_in_place_failure(key, failure);
+                ledger.insert(key, previous);
+                discard_prepared(world, ledger, prepared);
+                return Err(SceneTreeStageError::InPlace(cause));
+            }
+        }
+    }
+    Ok(prepared)
+}
+
+/// Applies every prepared tree and re-registers it under its own key.
+///
+/// The plans were proven acceptable by [`prepare_in_place`], so the only error
+/// left is the apply-time invariant documented on
+/// [`InPlaceUpdateFailure::Invariant`]; when it fires every remaining plan is
+/// discarded and the ledger is restored.
+fn apply_in_place(
+    world: &mut World,
+    ledger: &mut SceneTreeLedger,
+    prepared: Vec<(SceneTreeKey, PreparedSceneTree)>,
+) -> Result<BTreeMap<SceneTreeKey, EntityUpdateReport>, SceneTreeStageError> {
+    let mut reports: BTreeMap<SceneTreeKey, EntityUpdateReport> = BTreeMap::new();
+    let mut remaining = prepared.into_iter();
+    while let Some((key, plan)) = remaining.next() {
+        match apply_prepared_scene_tree(world, plan) {
+            Ok((tree, report)) => {
+                ledger.insert(key, tree);
+                reports.insert(key, report);
+            }
+            Err(failure) => {
+                let (previous, cause) = split_in_place_failure(key, failure);
+                ledger.insert(key, previous);
+                for (rest_key, rest) in remaining.rev() {
+                    let previous = rest.discard(world);
+                    ledger.insert(rest_key, previous);
+                }
+                return Err(SceneTreeStageError::InPlace(cause));
+            }
+        }
+    }
+    Ok(reports)
+}
+
+/// Assembles the outcome from the published keys and the in-place reports.
+fn build_outcome(
+    cells: Vec<SectorId>,
+    published: Vec<SceneTreeKey>,
+    persistence_snapshot: Option<u64>,
+    ordered: &[SceneTreeKey],
+    reports: &BTreeMap<SceneTreeKey, EntityUpdateReport>,
+    trees: &SceneTreeLedger,
+) -> SceneReloadOutcome {
+    let mut in_place = 0usize;
+    let mut migrated = 0usize;
+    let mut rebuilt = 0usize;
+    let mut tree_details: Vec<SceneTreeReloadDetail> = Vec::with_capacity(ordered.len());
+    for &key in ordered {
+        let instances = trees.get(key).map_or(0, SceneTreeSpawn::instance_count);
+        let root = trees.root(key);
+        if let Some(report) = reports.get(&key) {
+            let class = if report.rebuilt > 0 {
+                SceneTreeReloadClass::Rebuilt
+            } else if report.migrated > 0 {
+                SceneTreeReloadClass::Migrated
+            } else {
+                SceneTreeReloadClass::InPlace
+            };
+            let mut preserved: Vec<Entity> = Vec::new();
+            for detail in &report.trees {
+                for slot in &detail.slots {
+                    if !preserved.contains(&slot.entity) {
+                        preserved.push(slot.entity);
+                    }
+                }
+            }
+            match class {
+                SceneTreeReloadClass::InPlace => in_place = in_place.saturating_add(1),
+                SceneTreeReloadClass::Migrated => migrated = migrated.saturating_add(1),
+                SceneTreeReloadClass::Rebuilt => rebuilt = rebuilt.saturating_add(1),
+            }
+            tree_details.push(SceneTreeReloadDetail {
+                key,
+                class,
+                root,
+                preserved,
+                instances,
+                in_place_slots: report.in_place_slots,
+                migrated_slots: report.migrated_slots,
+            });
+        } else {
+            rebuilt = rebuilt.saturating_add(1);
+            tree_details.push(SceneTreeReloadDetail {
+                key,
+                class: SceneTreeReloadClass::Rebuilt,
+                root,
+                preserved: Vec::new(),
+                instances,
+                in_place_slots: 0,
+                migrated_slots: 0,
+            });
+        }
+    }
+    SceneReloadOutcome {
+        cells,
+        trees: published,
+        persistence_snapshot,
+        in_place,
+        migrated,
+        rebuilt,
+        tree_details,
     }
 }

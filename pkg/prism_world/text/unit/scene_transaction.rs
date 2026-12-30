@@ -1409,3 +1409,650 @@ fn no_path_abandons_a_staged_generation() {
     );
     assert_eq!(host.world().entity_count(), before);
 }
+
+// ---------------------------------------------------------------------------
+// In-place-first reload evidence.
+//
+// The four groups below pin what the in-place half buys and what it must not
+// cost: identity survives a layout-compatible template revision, a rebuild
+// candidate still retires its generation inside the same batch, a failure
+// anywhere leaves every column bit-identical (in particular a plan prepared
+// before the failing sibling is never landed), and the in-place budget refuses
+// before the first stage is touched.
+// ---------------------------------------------------------------------------
+
+use prism_scene::entity_update::{
+    live_layout, ComponentWrite, MigrateError, SlotLayout, SlotUpdate, TypedUpdate,
+    UpdateCandidate, UpdateRequest,
+};
+use prism_world::{
+    InPlaceBudgetExceeded, InPlaceUpdateBudget, InPlaceUpdateFailure, SceneReloadOutcome,
+    SceneTreeReloadClass, SceneTreeReloadDetail, SceneTreeUpdates,
+};
+
+/// Declared layouts of a tree's own root slots, in ascending local order.
+///
+/// A value-only template revision declares exactly the layouts the tree already
+/// has, which is what makes the tree an in-place candidate.
+fn root_layouts(world: &World, tree: &SceneTreeSpawn, locals: u32) -> Option<Vec<SlotLayout>> {
+    (0..locals)
+        .map(|local| live_layout(world, &tree.root, LocalEntityId::new(local)))
+        .collect()
+}
+
+/// Builds the request a value-only template revision produces.
+///
+/// Every root slot keeps its live layout and rewrites `TreeMarker`, so the tree
+/// qualifies as an in-place candidate: the entity identities are already the
+/// ones the new template wants.
+fn in_place_request(
+    world: &World,
+    tree: &SceneTreeSpawn,
+    locals: u32,
+    value: u32,
+) -> Option<UpdateRequest> {
+    let mut update = TypedUpdate::new();
+    for layout in root_layouts(world, tree, locals)? {
+        update =
+            update.with(SlotUpdate::new(
+                layout,
+                move |world, _entity| match ComponentWrite::insert(world, TreeMarker(value)) {
+                    Some(write) => Ok(alloc::vec![write]),
+                    None => Err(MigrateError::new(7)),
+                },
+            ));
+    }
+    let nested = tree
+        .children
+        .iter()
+        .map(|child| child.slot_root)
+        .collect::<Vec<_>>();
+    Some(UpdateRequest::new().with(UpdateCandidate::update(Vec::new(), update, nested)))
+}
+
+/// Builds an in-place request whose migration function declines the revision.
+///
+/// The request is shaped exactly like [`in_place_request`], so the rejection
+/// comes from the caller's own migration and not from a malformed path.
+fn refusing_request(world: &World, tree: &SceneTreeSpawn) -> Option<UpdateRequest> {
+    let layout = live_layout(world, &tree.root, LocalEntityId::new(0))?;
+    let update = TypedUpdate::new().with(SlotUpdate::new(layout, |_world, _entity| {
+        Err(MigrateError::new(11))
+    }));
+    let nested = tree
+        .children
+        .iter()
+        .map(|child| child.slot_root)
+        .collect::<Vec<_>>();
+    Some(UpdateRequest::new().with(UpdateCandidate::update(Vec::new(), update, nested)))
+}
+
+/// Builds a request that explicitly asks for a rebuilt generation.
+fn rebuild_request(template: StableGuid) -> UpdateRequest {
+    UpdateRequest::new().with(UpdateCandidate::rebuild(Vec::new(), template))
+}
+
+/// Observable marker state of every watched entity.
+///
+/// Comparing two snapshots proves a failed reload rewrote no column: a `bool`
+/// for liveness, the marker value for the column, and the entity id itself so a
+/// replacement cannot masquerade as an update.
+fn marker_snapshot(
+    host: &SceneEcsHost<'_, Cells>,
+    entities: &[Entity],
+) -> Vec<(Entity, bool, u32)> {
+    entities
+        .iter()
+        .map(|&entity| {
+            (
+                entity,
+                host.world().contains(entity),
+                host.world()
+                    .get::<TreeMarker>(entity)
+                    .map_or(u32::MAX, |marker| marker.0),
+            )
+        })
+        .collect()
+}
+
+/// The detail row of one tree, or `None` when the outcome has no row for it.
+fn detail_of(outcome: &SceneReloadOutcome, key: SceneTreeKey) -> Option<SceneTreeReloadDetail> {
+    outcome.detail(key).cloned()
+}
+
+#[test]
+fn in_place_update_keeps_entity_identity_across_template_evolution() {
+    let first = sector(200);
+    let second = sector(201);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    assert!(one.is_some(), "tree fixture must spawn");
+    let Some((key, old_entities)) = one else {
+        return;
+    };
+    let Some(&old_root) = old_entities.first() else {
+        return;
+    };
+    assert_eq!(ledger.admit_invalidations(&[guid(1)]), 1);
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for sector in [first, second] {
+        assert!(SceneHost::load_cell(&mut host, sector).is_ok());
+    }
+    let old_cells = [
+        host.loaded_cell(first).and_then(|cell| cell.root),
+        host.loaded_cell(second).and_then(|cell| cell.root),
+    ];
+    let before = host.world().entity_count();
+    let Some(tree) = ledger.get(key) else {
+        return;
+    };
+    let Some(request) = in_place_request(host.world(), tree, 2, 9) else {
+        return;
+    };
+    let updates = SceneTreeUpdates::new(InPlaceUpdateBudget::new(1, 2)).with(key, request);
+    let leaks = abandoned_nested_stage_leaks();
+
+    let result = host.reload_cells_and_trees_with_updates_atomic(
+        &[second, first],
+        &mut ledger,
+        &[key],
+        updates,
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(result.is_ok(), "in-place reload must commit: {result:?}");
+    let Ok(outcome) = result else {
+        return;
+    };
+
+    assert_eq!(outcome.cells, vec![first, second]);
+    assert!(
+        outcome.trees.is_empty(),
+        "an in-place tree replaces no generation, so no key is committed"
+    );
+    assert_eq!(
+        (outcome.in_place, outcome.migrated, outcome.rebuilt),
+        (1, 0, 0),
+        "the layout-compatible revision must be counted as in place"
+    );
+    assert!(outcome.kept_every_identity());
+    let Some(detail) = detail_of(&outcome, key) else {
+        return;
+    };
+    assert_eq!(detail.class, SceneTreeReloadClass::InPlace);
+    assert!(detail.preserves_identity());
+    assert_eq!(detail.root, Some(old_root));
+    assert_eq!(detail.in_place_slots, 2);
+    assert_eq!(detail.migrated_slots, 0);
+    assert_eq!(
+        detail.preserved.len(),
+        2,
+        "both updated root slots report their preserved identity"
+    );
+    assert!(
+        detail
+            .preserved
+            .iter()
+            .all(|entity| old_entities.contains(entity)),
+        "the preserved identities are the entities that were already live"
+    );
+
+    assert_eq!(
+        ledger.root(key),
+        Some(old_root),
+        "the tree keeps its root entity across the revision"
+    );
+    for entity in &old_entities {
+        assert!(
+            host.world().contains(*entity),
+            "in-place update must not retire {entity:?}"
+        );
+    }
+    assert_eq!(
+        host.world()
+            .get::<TreeMarker>(old_root)
+            .map(|marker| marker.0),
+        Some(9),
+        "the new template value is visible through the old entity"
+    );
+    assert_eq!(
+        host.world().entity_count(),
+        before,
+        "no staged generation was added to the world"
+    );
+    assert_eq!(
+        leak_delta(leaks),
+        (0, 0),
+        "the in-place path abandons no stage"
+    );
+    assert!(
+        ledger.pending_invalidations().is_empty(),
+        "an in-place reload settles the invalidation it answered"
+    );
+
+    let new_cells = [
+        host.loaded_cell(first).and_then(|cell| cell.root),
+        host.loaded_cell(second).and_then(|cell| cell.root),
+    ];
+    assert!(!new_cells.iter().any(|new| old_cells.contains(new)));
+    assert!(new_cells.iter().all(|root| match root {
+        Some(root) => host.world().contains(*root),
+        None => false,
+    }));
+}
+
+#[test]
+fn rebuild_candidate_keeps_the_stage_commit_path_in_a_mixed_batch() {
+    let first = sector(210);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, old_one)), Some((key_three, old_three))) = (one, three) else {
+        return;
+    };
+    let Some(&old_three_root) = old_three.first() else {
+        return;
+    };
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    assert!(SceneHost::load_cell(&mut host, first).is_ok());
+    let before = host.world().entity_count();
+    let in_place = ledger
+        .get(key_one)
+        .and_then(|tree| in_place_request(host.world(), tree, 2, 4));
+    assert!(in_place.is_some(), "the fixture tree must be updatable");
+    let Some(request) = in_place else {
+        return;
+    };
+    let updates = SceneTreeUpdates::new(InPlaceUpdateBudget::new(1, 2))
+        .with(key_one, request)
+        .with(key_three, rebuild_request(guid(3)));
+    let leaks = abandoned_nested_stage_leaks();
+
+    let result = host.reload_cells_and_trees_with_updates_atomic(
+        &[first],
+        &mut ledger,
+        &[key_three, key_one],
+        updates,
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(result.is_ok(), "mixed reload must commit: {result:?}");
+    let Ok(outcome) = result else {
+        return;
+    };
+
+    assert_eq!(
+        outcome.trees,
+        vec![key_three],
+        "only the explicit rebuild replaces its generation"
+    );
+    assert_eq!(
+        (outcome.in_place, outcome.migrated, outcome.rebuilt),
+        (1, 0, 1),
+        "the two classes are counted independently"
+    );
+    assert!(!outcome.kept_every_identity());
+
+    let Some(in_place_detail) = detail_of(&outcome, key_one) else {
+        return;
+    };
+    assert_eq!(in_place_detail.class, SceneTreeReloadClass::InPlace);
+    assert_eq!(in_place_detail.root, ledger.root(key_one));
+    assert_eq!(in_place_detail.preserved.len(), 2);
+    assert_eq!(in_place_detail.migrated_slots, 0);
+
+    let Some(rebuild_detail) = detail_of(&outcome, key_three) else {
+        return;
+    };
+    assert_eq!(rebuild_detail.class, SceneTreeReloadClass::Rebuilt);
+    assert!(!rebuild_detail.preserves_identity());
+    assert!(rebuild_detail.preserved.is_empty());
+    assert_eq!(rebuild_detail.in_place_slots, 0);
+    assert_ne!(rebuild_detail.root, Some(old_three_root));
+
+    assert_eq!(
+        ledger.root(key_one),
+        old_one.first().copied(),
+        "the in-place tree of the batch keeps its root"
+    );
+    for entity in &old_one {
+        assert!(host.world().contains(*entity));
+    }
+    for entity in &old_three {
+        assert!(
+            !host.world().contains(*entity),
+            "the rebuilt tree retires its old generation"
+        );
+    }
+    assert!(rebuild_detail
+        .root
+        .is_some_and(|root| host.world().contains(root)));
+    assert_eq!(
+        host.world().entity_count(),
+        before,
+        "one generation was retired for the one that replaced it"
+    );
+    assert_eq!(leak_delta(leaks), (0, 0));
+    assert!(ledger.pending_invalidations().is_empty());
+}
+
+#[test]
+fn refused_in_place_candidate_writes_no_column_of_a_prepared_sibling() {
+    let first = sector(220);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, old_one)), Some((key_three, old_three))) = (one, three) else {
+        return;
+    };
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    assert!(SceneHost::load_cell(&mut host, first).is_ok());
+    let watched = [old_one.clone(), old_three.clone()].concat();
+    let columns = marker_snapshot(&host, &watched);
+    let before = host.world().entity_count();
+    let accepted = ledger
+        .get(key_one)
+        .and_then(|tree| in_place_request(host.world(), tree, 2, 9));
+    let declined = ledger
+        .get(key_three)
+        .and_then(|tree| refusing_request(host.world(), tree));
+    assert!(accepted.is_some() && declined.is_some());
+    let (Some(accepted), Some(declined)) = (accepted, declined) else {
+        return;
+    };
+    // Keys order by template, so tree 1 is prepared before tree 3 declines: the
+    // sibling that *was* prepared is the one that proves nothing landed early.
+    let updates = SceneTreeUpdates::new(InPlaceUpdateBudget::new(2, 3))
+        .with(key_one, accepted)
+        .with(key_three, declined);
+    let leaks = abandoned_nested_stage_leaks();
+
+    let result = host.reload_cells_and_trees_with_updates_atomic(
+        &[first],
+        &mut ledger,
+        &[key_three, key_one],
+        updates,
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SceneReloadError::Tree(SceneTreeStageError::InPlace(
+                InPlaceUpdateFailure::Refused { key, .. }
+            ))) if key == key_three
+        ),
+        "the refusal must name the tree that declined: {result:?}"
+    );
+    assert_eq!(
+        marker_snapshot(&host, &watched),
+        columns,
+        "a prepared in-place plan must not be landed before the batch commits"
+    );
+    assert_eq!(host.world().entity_count(), before);
+    assert_eq!(ledger.root(key_one), old_one.first().copied());
+    assert_eq!(ledger.root(key_three), old_three.first().copied());
+    assert_eq!(ledger.pending_invalidations(), vec![guid(1), guid(3)]);
+    assert_eq!(leak_delta(leaks), (0, 0));
+    assert_eq!(host.provider().stage_attempts, 1);
+}
+
+#[test]
+fn cell_staging_failure_lands_no_in_place_write() {
+    let first = sector(230);
+    let second = sector(231);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    assert!(one.is_some(), "tree fixture must spawn");
+    let Some((key, old_entities)) = one else {
+        return;
+    };
+    assert_eq!(ledger.admit_invalidations(&[guid(1)]), 1);
+    let mut host = SceneEcsHost::new(
+        &mut world,
+        Cells {
+            fail_stage_on: Some(2),
+            ..Cells::default()
+        },
+    );
+    for sector in [first, second] {
+        assert!(SceneHost::load_cell(&mut host, sector).is_ok());
+    }
+    let columns = marker_snapshot(&host, &old_entities);
+    let before = host.world().entity_count();
+    let request = ledger
+        .get(key)
+        .and_then(|tree| in_place_request(host.world(), tree, 2, 9));
+    assert!(request.is_some());
+    let Some(request) = request else {
+        return;
+    };
+    let updates = SceneTreeUpdates::new(InPlaceUpdateBudget::new(1, 2)).with(key, request);
+    let leaks = abandoned_nested_stage_leaks();
+
+    let result = host.reload_cells_and_trees_with_updates_atomic(
+        &[first, second],
+        &mut ledger,
+        &[key],
+        updates,
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert_eq!(
+        result,
+        Err(SceneReloadError::Cell(SceneEcsHostError::Provider(())))
+    );
+    assert_eq!(
+        marker_snapshot(&host, &old_entities),
+        columns,
+        "the in-place half runs after cell staging, so a cell failure writes nothing"
+    );
+    assert_eq!(host.world().entity_count(), before);
+    assert_eq!(ledger.root(key), old_entities.first().copied());
+    assert_eq!(ledger.pending_invalidations(), vec![guid(1)]);
+    assert_eq!(leak_delta(leaks), (0, 0));
+}
+
+#[test]
+fn tree_staging_failure_lands_no_in_place_write() {
+    let first = sector(240);
+    let (mut world, mut trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, old_one)), Some((key_three, _))) = (one, three) else {
+        return;
+    };
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+    // Template 1 is an in-place candidate; template 3 fails while staging, which
+    // is the last failure point before the in-place half is prepared.
+    trees.fail_replay_for = Some(guid(3));
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    assert!(SceneHost::load_cell(&mut host, first).is_ok());
+    let columns = marker_snapshot(&host, &old_one);
+    let before = host.world().entity_count();
+    let accepted = ledger
+        .get(key_one)
+        .and_then(|tree| in_place_request(host.world(), tree, 2, 9));
+    assert!(accepted.is_some());
+    let Some(accepted) = accepted else {
+        return;
+    };
+    let updates = SceneTreeUpdates::new(InPlaceUpdateBudget::new(1, 2))
+        .with(key_one, accepted)
+        .with(key_three, rebuild_request(guid(3)));
+    let leaks = abandoned_nested_stage_leaks();
+
+    let result = host.reload_cells_and_trees_with_updates_atomic(
+        &[first],
+        &mut ledger,
+        &[key_one, key_three],
+        updates,
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SceneReloadError::Tree(SceneTreeStageError::Candidate(_)))
+        ),
+        "the rebuild must fail while staging: {result:?}"
+    );
+    assert_eq!(
+        marker_snapshot(&host, &old_one),
+        columns,
+        "no in-place write may precede the commit point"
+    );
+    assert_eq!(host.world().entity_count(), before);
+    assert_eq!(ledger.root(key_one), old_one.first().copied());
+    assert_eq!(ledger.len(), 2);
+    assert_eq!(ledger.pending_invalidations(), vec![guid(1), guid(3)]);
+    assert_eq!(leak_delta(leaks), (0, 0));
+}
+
+#[test]
+fn in_place_budget_fails_closed_before_any_staging() {
+    let first = sector(250);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    assert!(one.is_some(), "tree fixture must spawn");
+    let Some((key, old_entities)) = one else {
+        return;
+    };
+    assert_eq!(ledger.admit_invalidations(&[guid(1)]), 1);
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    assert!(SceneHost::load_cell(&mut host, first).is_ok());
+    let columns = marker_snapshot(&host, &old_entities);
+    let before = host.world().entity_count();
+    let declared = ledger
+        .get(key)
+        .and_then(|tree| in_place_request(host.world(), tree, 2, 9));
+    assert!(declared.is_some());
+    let Some(declared) = declared else {
+        return;
+    };
+    let leaks = abandoned_nested_stage_leaks();
+
+    // One slot short of the two the request declares.
+    let short = SceneTreeUpdates::new(InPlaceUpdateBudget::new(1, 1)).with(key, declared);
+    let result = host.reload_cells_and_trees_with_updates_atomic(
+        &[first],
+        &mut ledger,
+        &[key],
+        short,
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SceneReloadError::Tree(SceneTreeStageError::InPlaceBudget(
+                InPlaceBudgetExceeded {
+                    trees: 1,
+                    slots: 2,
+                    ..
+                }
+            )))
+        ),
+        "the in-place budget must reject one slot short: {result:?}"
+    );
+    assert_eq!(
+        host.provider().stage_attempts,
+        0,
+        "the budget is checked before any cell is staged"
+    );
+    assert_eq!(marker_snapshot(&host, &old_entities), columns);
+    assert_eq!(host.world().entity_count(), before);
+    assert_eq!(ledger.root(key), old_entities.first().copied());
+    assert_eq!(ledger.pending_invalidations(), vec![guid(1)]);
+    assert_eq!(leak_delta(leaks), (0, 0));
+
+    // No in-place tree allowed at all.
+    let none = ledger
+        .get(key)
+        .and_then(|tree| in_place_request(host.world(), tree, 2, 9));
+    assert!(none.is_some());
+    let Some(none) = none else {
+        return;
+    };
+    let result = host.reload_cells_and_trees_with_updates_atomic(
+        &[first],
+        &mut ledger,
+        &[key],
+        SceneTreeUpdates::new(InPlaceUpdateBudget::new(0, 8)).with(key, none),
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(
+            result,
+            Err(SceneReloadError::Tree(SceneTreeStageError::InPlaceBudget(
+                InPlaceBudgetExceeded {
+                    trees: 1,
+                    slots: 2,
+                    ..
+                }
+            )))
+        ),
+        "a tree count budget of zero must reject the request: {result:?}"
+    );
+    assert_eq!(host.provider().stage_attempts, 0);
+    assert_eq!(marker_snapshot(&host, &old_entities), columns);
+    assert_eq!(host.world().entity_count(), before);
+    assert_eq!(leak_delta(leaks), (0, 0));
+}
+
+#[test]
+fn update_for_a_tree_outside_the_candidate_list_is_rejected() {
+    let first = sector(260);
+    let (mut world, trees, mut ledger) = fixture();
+    let one = trees.install_all(&mut world, &mut ledger, 1);
+    let three = trees.install_all(&mut world, &mut ledger, 3);
+    assert!(one.is_some() && three.is_some(), "tree fixture must spawn");
+    let (Some((key_one, old_one)), Some((key_three, _))) = (one, three) else {
+        return;
+    };
+    assert_eq!(ledger.admit_invalidations(&[guid(1), guid(3)]), 2);
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    assert!(SceneHost::load_cell(&mut host, first).is_ok());
+    let columns = marker_snapshot(&host, &old_one);
+    let before = host.world().entity_count();
+    let request = ledger
+        .get(key_three)
+        .and_then(|tree| in_place_request(host.world(), tree, 2, 9));
+    assert!(request.is_some());
+    let Some(request) = request else {
+        return;
+    };
+
+    let result = host.reload_cells_and_trees_with_updates_atomic(
+        &[first],
+        &mut ledger,
+        &[key_one],
+        SceneTreeUpdates::new(InPlaceUpdateBudget::new(1, 2)).with(key_three, request),
+        &trees,
+        NestedSpawnLimits::default(),
+        None,
+    );
+    assert_eq!(
+        result,
+        Err(SceneReloadError::Tree(
+            SceneTreeStageError::UpdateTreeNotSelected(key_three)
+        ))
+    );
+    assert_eq!(host.provider().stage_attempts, 0);
+    assert_eq!(marker_snapshot(&host, &old_one), columns);
+    assert_eq!(host.world().entity_count(), before);
+    assert_eq!(ledger.pending_invalidations(), vec![guid(1), guid(3)]);
+}
