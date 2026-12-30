@@ -736,10 +736,11 @@ fn native_incident_stylized() -> RegisteredStylizedParams {
 
 // Area emitters reach the secondary hit as a four-sample quadrature. These
 // five functions and the accumulation loop below are copies of the composite
-// lane in `lighting_gpu.wesl` (`area_sample`:563, `area_measure`:594,
-// `composite_area_source_cosine`:1233, `basis_tangent`:548); they exist here
-// because the composite lane reads its own storage binding. Delete the copies
-// when the quadrature moves into a shared module.
+// lane's inline WGSL (`lighting_gpu.rs` `area_sample`:888, `area_measure`:919,
+// `composite_area_source_cosine`:1568, `basis_tangent`:873, sample loop in
+// `composite_evaluate_program`:1868); they exist here because the composite
+// lane reads its own storage binding. Delete the copies when the quadrature
+// moves into a shared module.
 const NATIVE_INCIDENT_PI: f32 = 3.141592653589793;
 
 fn native_incident_area_uv(sample:u32) -> vec2<f32> {

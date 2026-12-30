@@ -298,7 +298,7 @@ pub fn build_gi_candidates_reference_with_incident(
 /// `(1 - min(d²/range², 1)²)²` and, for spots, by `cone²` of
 /// `clamp(dot(spot_direction, -L), 0, 1)` scaled by `spot_scale` and offset.
 /// Areas contribute the four-sample quadrature the composite lane uses
-/// (`lighting_gpu.rs:1114-1141`):
+/// (`composite_evaluate_program`, `lighting_gpu.rs:1868` and `:2024`):
 /// `E = radiance · measure · 0.25 · cos_source / d²` per sample, then
 /// `E · max(N_hit·L, 0) · visibility`.
 pub fn gi_incident_diffuse_radiance(
@@ -403,13 +403,13 @@ pub fn gi_incident_diffuse_radiance(
     ])
 }
 
-// The three helpers below duplicate `crate::lighting::{area_sample,
-// area_measure, basis_tangent, basis_bitangent}` (`lighting.rs:1566`, `:1611`,
-// `:1627`), which are private to that module. They are reproduced verbatim in
+// The helpers below duplicate `crate::lighting::{area_sample, area_measure,
+// basis_tangent, basis_bitangent}` (`lighting.rs:1581`, `:1626`, `:1642`,
+// `:1652`), which are private to that module. They are reproduced verbatim in
 // sample order and constants so the oracle cannot drift from
 // `evaluate_area_direct`; delete them once those functions are shared.
 
-/// Mirrors `crate::lighting::area_sample` (`lighting.rs:1566`).
+/// Mirrors `crate::lighting::area_sample` (`lighting.rs:1581`).
 fn incident_area_sample(light: &LightingAreaInput, sample_index: u32) -> [f32; 3] {
     let index = sample_index as usize;
     let origin = truncate3(light.origin);
@@ -456,7 +456,7 @@ fn incident_area_sample(light: &LightingAreaInput, sample_index: u32) -> [f32; 3
     add(center, mul(radial, light.shape[0]))
 }
 
-/// Mirrors `crate::lighting::area_measure` (`lighting.rs:1611`).
+/// Mirrors `crate::lighting::area_measure` (`lighting.rs:1626`).
 fn incident_area_measure(light: &LightingAreaInput) -> f32 {
     let pi = core::f32::consts::PI;
     if light.shape_kind[0] == 0 {
@@ -470,7 +470,7 @@ fn incident_area_measure(light: &LightingAreaInput) -> f32 {
     2.0 * pi * light.shape[0] * length + 4.0 * pi * light.shape[0] * light.shape[0]
 }
 
-/// Mirrors `composite_area_source_cosine` (`lighting_gpu.rs:1233`).
+/// Mirrors `composite_area_source_cosine` (`lighting_gpu.rs:1568`).
 fn incident_area_source_cosine(
     light: &LightingAreaInput,
     point: [f32; 3],
@@ -493,7 +493,7 @@ fn incident_area_source_cosine(
     dot(radial, towards_light).max(0.0)
 }
 
-/// Mirrors `crate::lighting::basis_tangent` (`lighting.rs:1627`).
+/// Mirrors `crate::lighting::basis_tangent` (`lighting.rs:1642`).
 fn incident_basis_tangent(direction: [f32; 3]) -> [f32; 3] {
     let n = normalize_or(direction, [0.0, 1.0, 0.0]);
     let reference = if n[1].abs() > 0.9 {
@@ -504,7 +504,7 @@ fn incident_basis_tangent(direction: [f32; 3]) -> [f32; 3] {
     normalize_or(cross(reference, n), [1.0, 0.0, 0.0])
 }
 
-/// Mirrors `crate::lighting::basis_bitangent` (`lighting.rs:1638`).
+/// Mirrors `crate::lighting::basis_bitangent` (`lighting.rs:1652`).
 fn incident_basis_bitangent(direction: [f32; 3]) -> [f32; 3] {
     let n = normalize_or(direction, [0.0, 1.0, 0.0]);
     normalize_or(cross(n, incident_basis_tangent(n)), [0.0, 0.0, 1.0])
@@ -515,7 +515,7 @@ fn truncate3(value: [f32; 4]) -> [f32; 3] {
     [value[0], value[1], value[2]]
 }
 
-/// Mirrors `crate::lighting::normalize_or` (`lighting.rs:1726`).
+/// Mirrors `crate::lighting::normalize_or` (`lighting.rs:1741`).
 fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     let length_squared = dot(value, value);
     if length_squared.is_finite() && length_squared > 1.0e-12 {
