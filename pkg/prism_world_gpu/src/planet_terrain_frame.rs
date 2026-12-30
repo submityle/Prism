@@ -29,11 +29,27 @@
 //! 3. **LOD** — the candidate is finer/costlier than the frame policy admits
 //!    (`lod > max_lod` or `screen_error > max_screen_error`), counted in
 //!    [`PlanetTerrainFrameStats::culled_lod`].
+//! 4. **Occlusion** — the candidate's whole bounding sphere sits behind solid
+//!    terrain, counted in [`PlanetTerrainFrameStats::culled_occlusion`]. The rule
+//!    only runs when the caller supplies a
+//!    [`crate::terrain_occlusion::TerrainOcclusionPyramid`] built for this
+//!    frame's camera, and it culls on a proof only: one pyramid cell must contain
+//!    the sphere's entire angular rectangle and must know that a declared solid
+//!    body starts in front of the sphere's nearest point. Every uncertain answer
+//!    keeps the tile, because a wrongly drawn tile costs one frame's pixels while
+//!    a wrongly culled tile costs the world.
 //!
-//! Surviving candidates become the frame's selection. The planet gate runs
-//! *before* the per-candidate rules: a planet fully behind one frustum plane
-//! selects nothing at all, because no tile of it can contribute a pixel. All
-//! three "nothing to draw" shapes therefore stay legal frames:
+//! Surviving candidates become the frame's selection, and the counters partition
+//! the input exactly: `candidates == culled_frustum + culled_distance +
+//! culled_lod + culled_occlusion + admitted`. [`PlanetTerrainFrameStats::admitted`]
+//! is the selection rule's own count, which equals
+//! [`PlanetTerrainFrameStats::draws`] unless the seam policy dropped tiles — then
+//! `admitted == draws + dropped_tiles`. [`PlanetTerrainFrameStats::partitions`]
+//! exposes that statement as executable code.
+//!
+//! The planet gate runs *before* the per-candidate rules: a planet fully behind
+//! one frustum plane selects nothing at all, because no tile of it can contribute
+//! a pixel. All three "nothing to draw" shapes therefore stay legal frames:
 //!
 //! * no candidates at all,
 //! * candidates supplied but every one culled,
@@ -86,6 +102,7 @@ use crate::planet_terrain_render_graph::{
 };
 use crate::planet_terrain_rhi::PlanetTerrainDrawRange;
 use crate::terrain_lod_morph_residency::{TerrainLodMorphBandKey, TerrainLodMorphResidency};
+use crate::terrain_occlusion::TerrainOcclusionPyramid;
 
 /// One visibility candidate: a tile the caller believes may be visible.
 ///
@@ -184,16 +201,21 @@ pub struct PlanetTerrainFrameLimits {
     pub max_buffer_bytes: u64,
     /// Maximum resident morph-band bytes the frame's seams may require.
     pub max_morph_bytes: u64,
+    /// Maximum occlusion queries the selection rule may spend. Zero disables the
+    /// occlusion rule by rejecting the first query, which is the fail-closed
+    /// answer to "an occluder pyramid was supplied but nothing may test it".
+    pub max_occlusion_queries: usize,
 }
 
 impl PlanetTerrainFrameLimits {
-    /// Default budget: 65536 candidates, 4096 draws, 512 MiB of buffers and
-    /// 64 MiB of morph bands.
+    /// Default budget: 65536 candidates, 4096 draws, 512 MiB of buffers,
+    /// 64 MiB of morph bands and 262144 occlusion queries.
     pub const DEFAULT: Self = Self {
         max_selection_work: 1 << 16,
         max_draws: 4096,
         max_buffer_bytes: 512 * 1024 * 1024,
         max_morph_bytes: 64 * 1024 * 1024,
+        max_occlusion_queries: 1 << 18,
     };
 }
 
@@ -269,6 +291,14 @@ pub struct PlanetTerrainFrameStats {
     pub culled_distance: usize,
     /// Candidates rejected by the frame's LOD thresholds.
     pub culled_lod: usize,
+    /// Candidates rejected by the occlusion rule.
+    pub culled_occlusion: usize,
+    /// Occluder bodies the supplied pyramid was built from; zero without one.
+    pub occluders: usize,
+    /// Occlusion queries the selection rule spent.
+    pub occlusion_queries: usize,
+    /// Candidates admitted by the selection rule, before the seam policy ran.
+    pub admitted: usize,
     /// Whether the whole planet was rejected by one frustum plane. When set, no
     /// candidate was culled individually.
     pub planet_culled: bool,
@@ -287,6 +317,25 @@ pub struct PlanetTerrainFrameStats {
     /// Render commands the produced graph records: zero without a graph, and
     /// otherwise the lowering's exact `2 + 3 * draws` stream.
     pub command_count: usize,
+}
+
+impl PlanetTerrainFrameStats {
+    /// Returns how many candidates the per-candidate rules rejected in total.
+    #[must_use]
+    pub const fn rejected(&self) -> usize {
+        self.culled_frustum + self.culled_distance + self.culled_lod + self.culled_occlusion
+    }
+
+    /// Returns whether the counters partition the candidates.
+    ///
+    /// Every candidate is either rejected by exactly one rule or admitted, so
+    /// `candidates == rejected() + admitted`. A frame the planet gate
+    /// short-circuited counts nothing on purpose and is reported separately by
+    /// [`Self::planet_culled`], which is the only state that does not partition.
+    #[must_use]
+    pub const fn partitions(&self) -> bool {
+        self.planet_culled || self.candidates == self.rejected() + self.admitted
+    }
 }
 
 /// Why a plan was rejected.
@@ -366,6 +415,20 @@ pub enum PlanetTerrainFrameError {
     },
     /// A bounded allocation failed while assembling the plan.
     AllocationFailed,
+    /// The occlusion rule spent more queries than the frame budget allows.
+    OcclusionQueryBudgetExceeded {
+        /// Queries spent.
+        queries: usize,
+        /// Configured query budget.
+        limit: usize,
+    },
+    /// The supplied occlusion pyramid was built for a different camera.
+    OcclusionCameraMismatch {
+        /// Camera the pyramid was built for.
+        pyramid: [f32; 3],
+        /// Camera supplied by the caller.
+        camera: [f32; 3],
+    },
     /// The underlying graph lowering rejected the selected frame.
     Graph(PlanetTerrainRenderGraphError),
 }
@@ -422,6 +485,14 @@ impl fmt::Display for PlanetTerrainFrameError {
             Self::AllocationFailed => {
                 write!(f, "planet terrain frame plan allocation failed")
             }
+            Self::OcclusionQueryBudgetExceeded { queries, limit } => write!(
+                f,
+                "planet terrain frame spends {queries} occlusion queries but the query budget is {limit}"
+            ),
+            Self::OcclusionCameraMismatch { pyramid, camera } => write!(
+                f,
+                "planet terrain frame occlusion pyramid was built for camera {pyramid:?} but the frame camera is {camera:?}"
+            ),
             Self::Graph(error) => {
                 write!(f, "planet terrain frame graph lowering failed: {error}")
             }
@@ -525,6 +596,38 @@ pub fn plan_planet_terrain_frame(
     input: &PlanetTerrainFramePlanInput<'_>,
     residency: &TerrainLodMorphResidency,
 ) -> Result<PlanetTerrainFramePlan, PlanetTerrainFrameError> {
+    plan_frame(input, residency, None)
+}
+
+/// Plans one planetary terrain frame with the occlusion rule enabled.
+///
+/// `occlusion` is the occluder pyramid for this frame, built with
+/// [`crate::terrain_occlusion::TerrainOcclusionPyramid::build`] from the solid
+/// bodies of the terrain itself. Passing `None` is exactly
+/// [`plan_planet_terrain_frame`].
+///
+/// # Errors
+/// Every error of [`plan_planet_terrain_frame`], plus
+/// [`PlanetTerrainFrameError::OcclusionCameraMismatch`] when the pyramid was
+/// built for a different camera than [`PlanetTerrainFramePlanInput::camera`], and
+/// [`PlanetTerrainFrameError::OcclusionQueryBudgetExceeded`] when the frame needs
+/// more queries than [`PlanetTerrainFrameLimits::max_occlusion_queries`].
+///
+/// A pyramid aimed at another viewpoint would cull tiles that are visible from
+/// this one, so a stale pyramid is a rejected frame rather than a degraded one.
+pub fn plan_planet_terrain_frame_occluded(
+    input: &PlanetTerrainFramePlanInput<'_>,
+    residency: &TerrainLodMorphResidency,
+    occlusion: Option<&TerrainOcclusionPyramid>,
+) -> Result<PlanetTerrainFramePlan, PlanetTerrainFrameError> {
+    plan_frame(input, residency, occlusion)
+}
+
+fn plan_frame(
+    input: &PlanetTerrainFramePlanInput<'_>,
+    residency: &TerrainLodMorphResidency,
+    occlusion: Option<&TerrainOcclusionPyramid>,
+) -> Result<PlanetTerrainFramePlan, PlanetTerrainFrameError> {
     let limits = input.limits;
     if limits.max_draws == 0 {
         return Err(PlanetTerrainFrameError::DegenerateDrawBudget {
@@ -542,12 +645,21 @@ pub fn plan_planet_terrain_frame(
             camera: input.camera,
         });
     }
+    // A pyramid aimed at another viewpoint would cull tiles that are visible
+    // from this one, so a stale pyramid is a rejected frame, not a degraded one.
+    if let Some(stale) = occlusion.filter(|pyramid| pyramid.camera() != input.camera) {
+        return Err(PlanetTerrainFrameError::OcclusionCameraMismatch {
+            pyramid: stale.camera(),
+            camera: input.camera,
+        });
+    }
     validate_candidates(input.candidates)?;
     validate_resident(input.resident)?;
 
     let mut stats = PlanetTerrainFrameStats {
         candidates: input.candidates.len(),
         selection_work: input.candidates.len(),
+        occluders: occlusion.map_or(0, TerrainOcclusionPyramid::occluders),
         ..PlanetTerrainFrameStats::default()
     };
 
@@ -559,7 +671,7 @@ pub fn plan_planet_terrain_frame(
         return empty_plan(input, stats);
     }
 
-    let intended = select(input, &mut stats)?;
+    let intended = select(input, occlusion, &mut stats)?;
     let intended_draws = intended.len();
     if intended_draws > limits.max_draws {
         return Err(PlanetTerrainFrameError::DrawBudgetExceeded {
@@ -688,6 +800,7 @@ fn empty_plan(
 /// Applies the per-candidate selection rule, returning the admitted tiles.
 fn select(
     input: &PlanetTerrainFramePlanInput<'_>,
+    occlusion: Option<&TerrainOcclusionPyramid>,
     stats: &mut PlanetTerrainFrameStats,
 ) -> Result<Vec<PlanetTerrainSelectedTile>, PlanetTerrainFrameError> {
     let mut selection = Vec::new();
@@ -712,6 +825,25 @@ fn select(
             stats.culled_lod += 1;
             continue;
         }
+        if let Some(pyramid) = occlusion {
+            // The pyramid itself is the budget's first consumer: querying before
+            // charging the count keeps "zero queries" a hard refusal.
+            stats.occlusion_queries += 1;
+            if stats.occlusion_queries > input.limits.max_occlusion_queries {
+                return Err(PlanetTerrainFrameError::OcclusionQueryBudgetExceeded {
+                    queries: stats.occlusion_queries,
+                    limit: input.limits.max_occlusion_queries,
+                });
+            }
+            if pyramid
+                .occludes(candidate.center, candidate.radius)
+                .occluded
+            {
+                stats.culled_occlusion += 1;
+                continue;
+            }
+        }
+        stats.admitted += 1;
         selection.push(PlanetTerrainSelectedTile {
             tile: candidate.tile,
             lod: candidate.lod,

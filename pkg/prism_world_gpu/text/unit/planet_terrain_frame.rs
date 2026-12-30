@@ -746,3 +746,433 @@ fn an_unsorted_resident_list_fails_closed() {
         Err(PlanetTerrainFrameError::UnsortedResident { index: 1 })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Occlusion evidence
+//
+// The pyramid's promise is that it never hides a visible tile, so these cases
+// pair every cull with an independent proof of invisibility and keep the tile
+// that grazes the occluder's silhouette. The geometry is a wall of terrain in
+// front of the camera: a solid box over `x in [-200, 200]`, `z in [100, 400]`,
+// `y in [-250, -50]`, derived from a tile whose surface runs from `-50` to `0`.
+// ---------------------------------------------------------------------------
+
+use crate::terrain_occlusion::{
+    TerrainOccluderAabb, TerrainOccluderBody, TerrainOcclusionLimits, TerrainTileHeightExtremes,
+};
+
+/// A frustum wide enough to contain the wall fixture, and shallow enough on `Z`
+/// that a candidate beyond it is still a frustum rejection.
+fn occlusion_frustum() -> [FrustumPlane; 6] {
+    [
+        FrustumPlane::new([1.0, 0.0, 0.0], 5000.0),
+        FrustumPlane::new([-1.0, 0.0, 0.0], 5000.0),
+        FrustumPlane::new([0.0, 1.0, 0.0], 5000.0),
+        FrustumPlane::new([0.0, -1.0, 0.0], 5000.0),
+        FrustumPlane::new([0.0, 0.0, 1.0], 1000.0),
+        FrustumPlane::new([0.0, 0.0, -1.0], 1000.0),
+    ]
+}
+
+fn occlusion_frame() -> PlanetTerrainFrame {
+    PlanetTerrainFrame {
+        view_projection: buffer(0, 64),
+        planet: buffer(1, 32),
+        bounds: PlanetTerrainPlanetBounds {
+            center: [0.0, 0.0, 0.0],
+            radius: 10.0,
+        },
+        frustum: occlusion_frustum(),
+    }
+}
+
+/// The wall fixture's pyramid, or `None` when a helper refuses the fixture.
+fn occlusion_pyramid() -> Option<TerrainOcclusionPyramid> {
+    let body = TerrainOccluderBody::from_tile_column(
+        key(1, 0, 0),
+        TerrainOccluderAabb::new([-200.0, -50.0, 100.0], [200.0, 0.0, 400.0]),
+        TerrainTileHeightExtremes::new(-50.0, 0.0),
+        200.0,
+    )
+    .ok()?;
+    TerrainOcclusionPyramid::build([0.0, 0.0, 0.0], &[body], TerrainOcclusionLimits::DEFAULT).ok()
+}
+
+fn occlusion_input<'a>(
+    candidates: &'a [PlanetTerrainFrameCandidate],
+    resident: &'a [PlanetTerrainTileDraw],
+    frame: PlanetTerrainFrame,
+) -> PlanetTerrainFramePlanInput<'a> {
+    PlanetTerrainFramePlanInput {
+        extent: EXTENT,
+        targets: targets(),
+        stage: stage(),
+        frame,
+        camera: [0.0, 0.0, 0.0],
+        candidates,
+        resident,
+        selection: PlanetTerrainSelectionPolicy::UNLIMITED,
+        limits: PlanetTerrainFrameLimits::DEFAULT,
+        seam: PlanetTerrainSeamPolicy::RequireResidency,
+    }
+}
+
+/// The hidden candidate: it sits behind the wall from the camera's point of view.
+fn hidden_candidate(tile: TileKey) -> PlanetTerrainFrameCandidate {
+    PlanetTerrainFrameCandidate::new(tile, [60.0, -240.0, 640.0], 1.0, 1, 1.0, f32::INFINITY)
+}
+
+/// The grazing candidate: its centre looks just *over* the wall, so it is visible
+/// even though the pyramid cell behind it is claimed.
+fn grazing_candidate(tile: TileKey) -> PlanetTerrainFrameCandidate {
+    PlanetTerrainFrameCandidate::new(tile, [60.0, -70.0, 700.0], 1.0, 1, 1.0, f32::INFINITY)
+}
+
+/// An empty residency ledger, used when a case needs no morph bands.
+fn empty_residency() -> TerrainLodMorphResidency {
+    TerrainLodMorphResidency::new(TerrainLodMorphResidencyBudget::for_vertices(1 << 12, 8))
+}
+
+#[test]
+fn occlusion_culls_the_hidden_tile_and_keeps_the_grazing_tile() {
+    let Some(pyramid) = occlusion_pyramid() else {
+        return;
+    };
+    let candidates = sorted(vec![
+        hidden_candidate(key(1, 0, 0)),
+        grazing_candidate(key(1, 0, 1)),
+    ]);
+    let resident = vec![draw(key(1, 0, 0), 10, 11), draw(key(1, 0, 1), 12, 13)];
+    let residency = empty_residency();
+    let plan_input = occlusion_input(&candidates, &resident, occlusion_frame());
+    let planned = plan_planet_terrain_frame_occluded(&plan_input, &residency, Some(&pyramid));
+    let Some(mut plan) = must_plan(planned) else {
+        return;
+    };
+    assert_eq!(plan.outcome, PlanetTerrainFrameOutcome::Planned);
+    assert_eq!(plan.stats.candidates, 2);
+    assert_eq!(plan.stats.culled_occlusion, 1);
+    assert_eq!(plan.stats.occluders, 1);
+    assert_eq!(
+        plan.stats.occlusion_queries, 2,
+        "only the candidates that survive every earlier rule are queried"
+    );
+    assert_eq!(plan.stats.admitted, 1);
+    assert_eq!(plan.stats.draws, 1);
+    assert_eq!(plan.stats.rejected(), 1);
+    assert!(plan.stats.partitions());
+    assert_eq!(
+        plan.selection
+            .iter()
+            .map(|selected| selected.tile)
+            .collect::<Vec<_>>(),
+        vec![key(1, 0, 1)],
+        "the tile that looks over the wall must survive"
+    );
+    assert_one_pass(&mut plan, 1);
+}
+
+#[test]
+fn without_a_pyramid_the_hidden_tile_is_planned() {
+    let Some(pyramid) = occlusion_pyramid() else {
+        return;
+    };
+    let candidates = sorted(vec![
+        hidden_candidate(key(1, 0, 0)),
+        grazing_candidate(key(1, 0, 1)),
+    ]);
+    let resident = vec![draw(key(1, 0, 0), 10, 11), draw(key(1, 0, 1), 12, 13)];
+    let residency = empty_residency();
+    let plan_input = occlusion_input(&candidates, &resident, occlusion_frame());
+    let Some(mut plan) = must_plan(plan_planet_terrain_frame(&plan_input, &residency)) else {
+        return;
+    };
+    assert_eq!(plan.stats.culled_occlusion, 0);
+    assert_eq!(plan.stats.occluders, 0);
+    assert_eq!(plan.stats.occlusion_queries, 0);
+    assert_eq!(plan.stats.draws, 2);
+    assert!(plan.stats.partitions());
+    assert_one_pass(&mut plan, 2);
+    // The same candidates with the pyramid: exactly one tile goes away, and the
+    // counters name the rule that took it.
+    let occluded = plan_planet_terrain_frame_occluded(&plan_input, &residency, Some(&pyramid));
+    let Some(plan) = must_plan(occluded) else {
+        return;
+    };
+    assert_eq!(plan.stats.draws, 1);
+    assert_eq!(plan.stats.culled_occlusion, 1);
+}
+
+#[test]
+fn the_five_selection_counters_partition_the_candidates() {
+    let Some(pyramid) = occlusion_pyramid() else {
+        return;
+    };
+    let candidates = sorted(vec![
+        // Rejected by the frustum: beyond the `Z` plane at 1000.
+        PlanetTerrainFrameCandidate::new(
+            key(1, 0, 0),
+            [0.0, 0.0, 1200.0],
+            1.0,
+            1,
+            1.0,
+            f32::INFINITY,
+        ),
+        // Rejected by its own distance threshold.
+        PlanetTerrainFrameCandidate::new(key(1, 1, 0), [0.0, 600.0, 500.0], 1.0, 1, 1.0, 100.0),
+        // Rejected by the LOD policy: `lod 5` against `max_lod 4`.
+        PlanetTerrainFrameCandidate::new(
+            key(1, 0, 1),
+            [0.0, 0.0, 10.0],
+            1.0,
+            5,
+            1.0,
+            f32::INFINITY,
+        ),
+        // Rejected by occlusion.
+        hidden_candidate(key(1, 1, 1)),
+        // Admitted.
+        grazing_candidate(key(2, 0, 0)),
+    ]);
+    let resident = vec![draw(key(2, 0, 0), 10, 11)];
+    let residency = empty_residency();
+    let mut plan_input = occlusion_input(&candidates, &resident, occlusion_frame());
+    plan_input.selection = PlanetTerrainSelectionPolicy {
+        max_lod: 4,
+        max_screen_error: 2.0,
+    };
+    let planned = plan_planet_terrain_frame_occluded(&plan_input, &residency, Some(&pyramid));
+    let Some(mut plan) = must_plan(planned) else {
+        return;
+    };
+    assert_eq!(plan.stats.candidates, 5);
+    assert_eq!(plan.stats.culled_frustum, 1);
+    assert_eq!(plan.stats.culled_distance, 1);
+    assert_eq!(plan.stats.culled_lod, 1);
+    assert_eq!(plan.stats.culled_occlusion, 1);
+    assert_eq!(plan.stats.admitted, 1);
+    assert_eq!(plan.stats.rejected(), 4);
+    assert_eq!(plan.stats.draws, 1);
+    assert_eq!(
+        plan.stats.candidates,
+        plan.stats.culled_frustum
+            + plan.stats.culled_distance
+            + plan.stats.culled_lod
+            + plan.stats.culled_occlusion
+            + plan.stats.admitted,
+        "the five counters must partition the candidates exactly"
+    );
+    assert!(plan.stats.partitions());
+    assert_eq!(
+        plan.selection
+            .iter()
+            .map(|selected| selected.tile)
+            .collect::<Vec<_>>(),
+        vec![key(2, 0, 0)]
+    );
+    assert_one_pass(&mut plan, 1);
+
+    // The identity also holds for the frame shape with nothing to draw.
+    let vacant: Vec<PlanetTerrainFrameCandidate> = Vec::new();
+    let empty_input = occlusion_input(&vacant, &[], occlusion_frame());
+    let Some(empty) = must_plan(plan_planet_terrain_frame(&empty_input, &residency)) else {
+        return;
+    };
+    assert_eq!(empty.outcome, PlanetTerrainFrameOutcome::Empty);
+    assert_eq!(empty.stats.candidates, 0);
+    assert!(empty.stats.partitions());
+}
+
+#[test]
+fn an_occluded_plan_is_deterministic() {
+    let Some(pyramid) = occlusion_pyramid() else {
+        return;
+    };
+    let candidates = sorted(vec![
+        hidden_candidate(key(1, 0, 0)),
+        grazing_candidate(key(1, 0, 1)),
+    ]);
+    let resident = vec![draw(key(1, 0, 0), 10, 11), draw(key(1, 0, 1), 12, 13)];
+    let residency = empty_residency();
+    let plan_input = occlusion_input(&candidates, &resident, occlusion_frame());
+    let Some(first) = must_plan(plan_planet_terrain_frame_occluded(
+        &plan_input,
+        &residency,
+        Some(&pyramid),
+    )) else {
+        return;
+    };
+    let Some(second) = must_plan(plan_planet_terrain_frame_occluded(
+        &plan_input,
+        &residency,
+        Some(&pyramid),
+    )) else {
+        return;
+    };
+    assert_eq!(
+        first.stats, second.stats,
+        "stats must be field-for-field identical"
+    );
+    assert_eq!(first.outcome, second.outcome);
+    assert_eq!(first.missing_bands, second.missing_bands);
+    assert_eq!(first.dropped_tiles, second.dropped_tiles);
+    let shape = |plan: &PlanetTerrainFramePlan| {
+        plan.selection
+            .iter()
+            .map(|selected| {
+                (
+                    selected.tile,
+                    selected.lod,
+                    selected.screen_error.to_bits(),
+                    selected.surface_distance.to_bits(),
+                    selected.buffer_bytes,
+                    selected.range.indices.clone(),
+                    selected.range.vertices.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shape(&first), shape(&second));
+}
+
+#[test]
+fn an_occlusion_query_budget_one_short_fails_closed() {
+    let Some(pyramid) = occlusion_pyramid() else {
+        return;
+    };
+    let candidates = sorted(vec![
+        hidden_candidate(key(1, 0, 0)),
+        grazing_candidate(key(1, 0, 1)),
+    ]);
+    let resident = vec![draw(key(1, 0, 0), 10, 11), draw(key(1, 0, 1), 12, 13)];
+    let residency = empty_residency();
+    let before = ledger(&residency);
+    let mut plan_input = occlusion_input(&candidates, &resident, occlusion_frame());
+    // Exactly two queries are needed; one is not enough.
+    plan_input.limits.max_occlusion_queries = 1;
+    let rejected = plan_planet_terrain_frame_occluded(&plan_input, &residency, Some(&pyramid));
+    assert_eq!(
+        rejected.err(),
+        Some(PlanetTerrainFrameError::OcclusionQueryBudgetExceeded {
+            queries: 2,
+            limit: 1
+        })
+    );
+    assert_eq!(
+        ledger(&residency),
+        before,
+        "a rejected frame changes nothing"
+    );
+    plan_input.limits.max_occlusion_queries = 0;
+    let rejected = plan_planet_terrain_frame_occluded(&plan_input, &residency, Some(&pyramid));
+    assert_eq!(
+        rejected.err(),
+        Some(PlanetTerrainFrameError::OcclusionQueryBudgetExceeded {
+            queries: 1,
+            limit: 0
+        }),
+        "a zero budget refuses the first query instead of silently skipping"
+    );
+    assert_eq!(ledger(&residency), before);
+    plan_input.limits.max_occlusion_queries = 2;
+    let planned = plan_planet_terrain_frame_occluded(&plan_input, &residency, Some(&pyramid));
+    assert!(must_plan(planned).is_some());
+}
+
+#[test]
+fn an_occlusion_pyramid_for_another_camera_is_rejected() {
+    let Some(pyramid) = occlusion_pyramid() else {
+        return;
+    };
+    let candidates = sorted(vec![grazing_candidate(key(1, 0, 1))]);
+    let resident = vec![draw(key(1, 0, 1), 12, 13)];
+    let residency = empty_residency();
+    let mut plan_input = occlusion_input(&candidates, &resident, occlusion_frame());
+    plan_input.camera = [0.5, 0.0, 0.0];
+    let rejected = plan_planet_terrain_frame_occluded(&plan_input, &residency, Some(&pyramid));
+    assert_eq!(
+        rejected.err(),
+        Some(PlanetTerrainFrameError::OcclusionCameraMismatch {
+            pyramid: [0.0, 0.0, 0.0],
+            camera: [0.5, 0.0, 0.0]
+        }),
+        "a pyramid aimed at another viewpoint must never be trusted"
+    );
+}
+
+#[test]
+fn an_occluded_neighbour_still_owes_the_finer_side_its_morph_band() {
+    let Some(pyramid) = occlusion_pyramid() else {
+        return;
+    };
+    let fine = key(1, 0, 0);
+    let neighbour = key(1, 1, 0);
+    let coarse = TileKey::root(CubeFace::NegativeX);
+    let opposite = TileKey::root(CubeFace::PositiveX);
+    let candidates = sorted(vec![
+        PlanetTerrainFrameCandidate::new(opposite, [0.0, 0.0, 5.0], 0.25, 1, 1.0, f32::INFINITY),
+        PlanetTerrainFrameCandidate::new(coarse, [0.0, 0.0, 6.0], 0.25, 1, 1.0, f32::INFINITY),
+        grazing_candidate(fine),
+        hidden_candidate(neighbour),
+    ]);
+    let resident = vec![
+        draw(opposite, 10, 11),
+        draw(coarse, 12, 13),
+        draw(fine, 14, 15),
+    ];
+    // Only the finer tile's west band is resident: that is the band the coarse
+    // neighbour owes it either way.
+    let Some((residency, west_band)) = ledger_with_band() else {
+        return;
+    };
+    assert_eq!(west_band, TerrainLodMorphBandKey::new(fine, TileEdge::West));
+
+    // Without occlusion the equal-LOD neighbour is selected, so the east edge has
+    // no seam at all and no east band is required.
+    let plain = occlusion_input(&candidates, &resident, occlusion_frame());
+    let Some(plan) = must_plan(plan_planet_terrain_frame(&plain, &residency)) else {
+        return;
+    };
+    assert_eq!(plan.stats.draws, 4);
+    assert!(
+        !plan
+            .missing_bands
+            .contains(&TerrainLodMorphBandKey::new(fine, TileEdge::East)),
+        "an equal-LOD east seam needs no band"
+    );
+
+    // Occluding the neighbour removes that equal-LOD seam: the finer tile now
+    // faces the coarser neighbour alone across the edge and owes a band it does
+    // not have. RequireResidency must surface it, not draw the tile anyway.
+    let occluded = plan_planet_terrain_frame_occluded(&plain, &residency, Some(&pyramid));
+    let Some(plan) = must_plan(occluded) else {
+        return;
+    };
+    assert_eq!(plan.outcome, PlanetTerrainFrameOutcome::NeedResidency);
+    assert!(plan.graph.is_none());
+    assert_eq!(plan.stats.culled_occlusion, 1);
+    assert_eq!(plan.stats.draws, 3);
+    assert_eq!(
+        plan.missing_bands,
+        vec![TerrainLodMorphBandKey::new(fine, TileEdge::East)],
+        "the band the occluded neighbour used to make unnecessary is now required"
+    );
+    assert_eq!(plan.stats.missing_bands, 1);
+    assert_eq!(plan.stats.command_count, 0);
+
+    // The drop policy keeps the frame drawable and reports exactly which tile it
+    // lost to the unresolvable seam.
+    let mut dropped_input = occlusion_input(&candidates, &resident, occlusion_frame());
+    dropped_input.seam = PlanetTerrainSeamPolicy::DropUnmorphedTiles;
+    let dropped = plan_planet_terrain_frame_occluded(&dropped_input, &residency, Some(&pyramid));
+    let Some(mut plan) = must_plan(dropped) else {
+        return;
+    };
+    assert_eq!(plan.outcome, PlanetTerrainFrameOutcome::Degraded);
+    assert_eq!(plan.dropped_tiles, vec![fine]);
+    assert_eq!(plan.stats.dropped_tiles, 1);
+    assert_eq!(plan.stats.draws, 2);
+    assert!(plan.missing_bands.is_empty());
+    assert!(plan.stats.partitions());
+    assert_one_pass(&mut plan, 2);
+}
