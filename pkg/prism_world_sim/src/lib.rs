@@ -35,6 +35,9 @@ mod climate_evidence;
 #[cfg(test)]
 #[path = "../text/unit/coupling.rs"]
 mod coupling_evidence;
+#[cfg(test)]
+#[path = "../text/unit/weather_river.rs"]
+mod weather_river_evidence;
 
 mod biome;
 mod climate;
@@ -43,10 +46,12 @@ mod ecology;
 mod hydrology;
 #[cfg(feature = "persist")]
 mod persist;
+mod river_network;
 mod sim;
 mod types;
 mod vegetation;
 mod voxel;
+mod weather;
 
 pub use biome::{
     classify, Biome, BiomeSample, ALPINE_ALTITUDE_M, ALPINE_SLOPE_MILLI, BIOME_COUNT,
@@ -65,15 +70,20 @@ pub use codec::{
 };
 pub use ecology::{EcologyCell, EcologyConfig, EcologyDelta, EcologyField};
 pub use hydrology::{
-    plan_transport, retained_water, FlowDelta, HydrologyAnalysis, HydrologyAnalysisBudget,
-    HydrologyAnalysisCell, HydrologyAnalysisError, HydrologyCell, HydrologyDirection,
-    HydrologyField, HydrologyRiverSegment, NutrientDelta, SedimentConfig, SedimentDeposit,
-    SedimentExport, SedimentTransport,
+    plan_transport, plan_transport_with_channel, retained_water, ChannelSettle, FlowDelta,
+    HydrologyAnalysis, HydrologyAnalysisBudget, HydrologyAnalysisCell, HydrologyAnalysisError,
+    HydrologyCell, HydrologyDirection, HydrologyField, HydrologyRiverSegment, NutrientDelta,
+    SedimentConfig, SedimentDeposit, SedimentExport, SedimentTransport,
 };
 #[cfg(feature = "persist")]
 pub use persist::{
     simulation_delta_to_transaction, transaction_to_simulation_delta, SimulationPersistError,
     SIMULATION_DELTA_FIELD,
+};
+pub use river_network::{
+    RiverConfig, RiverConfluence, RiverNetwork, RiverNetworkError, RiverReach, WatershedBudget,
+    WatershedBudgetDimension, WatershedBudgetExceeded, WatershedRequirement,
+    ACCUMULATION_WORK_PER_CELL,
 };
 pub use sim::{
     BudgetUsage, SimulationApplyError, SimulationDelta, SimulationError, TickBudget, TickReport,
@@ -88,6 +98,10 @@ pub use vegetation::{
 };
 pub use voxel::{
     stable_fragment_key, FragmentDelta, FragmentField, VoxelCell, VoxelDelta, VoxelField,
+};
+pub use weather::{
+    WeatherCell, WeatherConfig, WeatherEvent, WeatherEventKind, WeatherEventSpec, WeatherField,
+    WeatherRatio,
 };
 
 #[cfg(test)]

@@ -9,8 +9,12 @@ use crate::ecology::{
     nutrient_after, nutrient_before, EcologyConfig, EcologyDelta, EcologyField, EcologyInputs,
 };
 use crate::hydrology::{
-    plan_transport, retained_water, FlowDelta, HydrologyField, RouteCoupling, SedimentConfig,
-    SedimentTransport,
+    plan_transport_with_channel, retained_water, ChannelSettle, FlowDelta, HydrologyField,
+    RouteCoupling, SedimentConfig, SedimentTransport,
+};
+use crate::river_network::{
+    RiverConfig, RiverNetwork, RiverNetworkError, WatershedBudget, WatershedBudgetDimension,
+    WatershedBudgetExceeded, WatershedRequirement,
 };
 use crate::types::{CellCoord, DirtyRegion, DirtyRegions, Region};
 use crate::vegetation::{
@@ -20,6 +24,7 @@ use crate::vegetation::{
 use crate::voxel::{
     stable_fragment_key, FragmentDelta, FragmentField, VoxelCell, VoxelDelta, VoxelField,
 };
+use crate::weather::{WeatherConfig, WeatherField};
 
 /// Per-tick admission limits shared by all simulation phases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +62,16 @@ pub struct TickBudget {
     /// that outgrows its own work or output allowance;
     /// [`TickBudget::with_vegetation_budget`] overrides them explicitly.
     pub vegetation: VegetationBudget,
+    /// Admission limits for the weather-event and river-network phase.
+    ///
+    /// The watershed phase is sampled once per tick and admitted as a whole
+    /// before any field is written: the active event count, the extracted reach
+    /// count, the extracted confluence count, and the accumulation work each
+    /// have their own limit. [`TickBudget::new`] derives the four limits from
+    /// `work_units` and `output_records`, so a budget can never admit a
+    /// watershed phase that outgrows the tick that owns it;
+    /// [`TickBudget::with_watershed_budget`] overrides them explicitly.
+    pub watershed: WatershedBudget,
 }
 
 impl TickBudget {
@@ -69,6 +84,7 @@ impl TickBudget {
             sediment_units: work_units,
             climate: ClimateBudget::from_work_units(work_units, output_records),
             vegetation: VegetationBudget::from_work_units(work_units, output_records),
+            watershed: WatershedBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -86,6 +102,7 @@ impl TickBudget {
             sediment_units,
             climate: ClimateBudget::from_work_units(work_units, output_records),
             vegetation: VegetationBudget::from_work_units(work_units, output_records),
+            watershed: WatershedBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -98,6 +115,12 @@ impl TickBudget {
     /// Creates a tick budget with an explicit vegetation admission limit.
     pub const fn with_vegetation_budget(mut self, vegetation: VegetationBudget) -> Self {
         self.vegetation = vegetation;
+        self
+    }
+
+    /// Creates a tick budget with explicit watershed admission limits.
+    pub const fn with_watershed_budget(mut self, watershed: WatershedBudget) -> Self {
+        self.watershed = watershed;
         self
     }
 }
@@ -115,11 +138,22 @@ pub struct BudgetUsage {
     pub climate: ClimateRequirement,
     /// Vegetation units consumed by the cover phase.
     pub vegetation: VegetationRequirement,
+    /// Watershed units consumed by the event and river phases.
+    pub watershed: WatershedRequirement,
 }
 
 pub(crate) struct BudgetLedger {
     limit: TickBudget,
     usage: BudgetUsage,
+}
+
+/// The per-tick rate fields that shape erosion at one cell.
+#[derive(Clone, Copy)]
+pub(crate) struct ErosionRates<'a> {
+    /// Seasonal erodibility field sampled at the tick.
+    pub(crate) climate: Option<&'a ClimateField>,
+    /// Event erosion multiplier of the tick; an empty layer is the identity.
+    pub(crate) weather: Option<&'a WeatherField>,
 }
 
 impl BudgetLedger {
@@ -132,6 +166,7 @@ impl BudgetLedger {
                 sediment_units: 0,
                 climate: ClimateRequirement::ZERO,
                 vegetation: VegetationRequirement::ZERO,
+                watershed: WatershedRequirement::ZERO,
             },
         }
     }
@@ -209,6 +244,22 @@ pub struct TickReport {
     /// of [`SimulationDelta`] either: replay derives the same field again from
     /// the same previous-tick state and pure function.
     pub vegetation: Option<VegetationField>,
+    /// Weather sample that steered this tick, or `None` without a schedule.
+    ///
+    /// The sample carries every active event with its resolved start and end
+    /// tick plus one multiplier set per sampled coordinate, so a caller can
+    /// assert on the atmosphere that produced the delta. It is not part of
+    /// [`SimulationDelta`] either: replay samples the same tick again from the
+    /// same pure function.
+    pub weather: Option<WeatherField>,
+    /// River network extracted for this tick, or `None` without a river config.
+    ///
+    /// The network carries the reaches, the confluences, and the channel
+    /// membership the transport coupling used. It is derived from the water
+    /// field as it stood at the end of the previous tick and is not part of
+    /// [`SimulationDelta`]: replay extracts the same network from the same
+    /// previous-tick state.
+    pub river: Option<RiverNetwork>,
 }
 
 /// Configuration for the simulation owner.
@@ -241,6 +292,19 @@ pub struct WorldSimConfig {
     /// needs the sampled temperature and precipitation; the growth gate then
     /// stays neutral.
     pub vegetation: Option<VegetationConfig>,
+    /// Optional deterministic weather-event schedule.
+    ///
+    /// `None` disables the event layer entirely. A configured schedule whose
+    /// tick holds no active event produces identity multipliers and every rate
+    /// stays bit-identical to the world without the layer. A schedule without a
+    /// climate is inert, because the events scale sampled climate rates.
+    pub weather: Option<WeatherConfig>,
+    /// Optional deterministic river-network extraction and channel coupling.
+    ///
+    /// `None` disables the extraction, and transport then settles with the
+    /// open-surface ratio everywhere, exactly as it did before the network
+    /// existed.
+    pub river: Option<RiverConfig>,
 }
 
 impl WorldSimConfig {
@@ -262,6 +326,8 @@ impl WorldSimConfig {
                 coupling: None,
                 climate: None,
                 vegetation: None,
+                weather: None,
+                river: None,
             })
         }
     }
@@ -283,6 +349,18 @@ impl WorldSimConfig {
         self.vegetation = Some(vegetation);
         self
     }
+
+    /// Enables the deterministic weather-event layer.
+    pub const fn with_weather(mut self, weather: WeatherConfig) -> Self {
+        self.weather = Some(weather);
+        self
+    }
+
+    /// Enables the deterministic river-network extraction.
+    pub const fn with_river(mut self, river: RiverConfig) -> Self {
+        self.river = Some(river);
+        self
+    }
 }
 
 impl Default for WorldSimConfig {
@@ -295,6 +373,8 @@ impl Default for WorldSimConfig {
             coupling: None,
             climate: None,
             vegetation: None,
+            weather: None,
+            river: None,
         }
     }
 }
@@ -348,6 +428,26 @@ pub enum SimulationError {
         /// Units the budget admits.
         limit: u64,
     },
+    /// The watershed phase needed more than the tick budget admits.
+    ///
+    /// The phase is rejected before any field changes, so a caller that retries
+    /// with a larger [`WatershedBudget`] observes the same state. The four
+    /// dimensions are the active event count, the extracted reach count, the
+    /// extracted confluence count, and the accumulation work.
+    WatershedBudgetExceeded {
+        /// Budget dimension the watershed phase overran.
+        dimension: WatershedBudgetDimension,
+        /// Units the phase requires.
+        required: u64,
+        /// Units the budget admits.
+        limit: u64,
+    },
+    /// The river network could not be extracted from the water field.
+    ///
+    /// The underlying D8 analysis failed, for example because an accumulation
+    /// did not fit the integer domain. The tick is rejected before any field
+    /// changes.
+    RiverNetworkRejected,
 }
 
 impl From<ClimateBudgetExceeded> for SimulationError {
@@ -366,6 +466,27 @@ impl From<VegetationBudgetExceeded> for SimulationError {
             dimension: error.dimension,
             required: error.required,
             limit: error.limit,
+        }
+    }
+}
+
+impl From<WatershedBudgetExceeded> for SimulationError {
+    fn from(error: WatershedBudgetExceeded) -> Self {
+        Self::WatershedBudgetExceeded {
+            dimension: error.dimension,
+            required: error.required,
+            limit: error.limit,
+        }
+    }
+}
+
+impl From<RiverNetworkError> for SimulationError {
+    fn from(error: RiverNetworkError) -> Self {
+        match error {
+            RiverNetworkError::Budget(exceeded) => exceeded.into(),
+            RiverNetworkError::Analysis(_) | RiverNetworkError::CountOverflow => {
+                Self::RiverNetworkRejected
+            }
         }
     }
 }
@@ -552,6 +673,12 @@ pub enum SimulationApplyError {
         /// Ecology coordinate whose fertility cannot be restored.
         coord: CellCoord,
     },
+    /// The river network of the replayed tick could not be reconstructed.
+    ///
+    /// Replay extracts the network from the receiver's own pre-tick water field.
+    /// A failure there means the receiver diverged from the sender before the
+    /// delta was applied, so the delta is refused.
+    RiverNetworkRejected,
 }
 
 /// Deterministic engine-neutral world simulation owner.
@@ -632,12 +759,22 @@ impl WorldSim {
     /// gates, and growth never depends on the cover derived from it, which
     /// keeps the vegetation feedback loop explicitly one tick wide.
     ///
+    /// The weather layer extends the same chain once more. The events of the
+    /// tick are selected by the tick phase alone, scales the sampled climate
+    /// rates by integer multipliers, and is admitted before any field write, so
+    /// it reads neither the water nor the mass it steers. The river network is
+    /// extracted from the water field as it stood at the end of the previous
+    /// tick, which makes the channel a tick deposits into a pure function of the
+    /// previous tick's end state instead of the current one.
+    ///
     /// A transport plan that does not fit [`TickBudget::sediment_units`] rejects
     /// the whole tick: the pre-tick state is restored before the error returns.
     pub fn step(&mut self, budget: TickBudget) -> Result<TickReport, SimulationError> {
         let rollback = if self.config.coupling.is_some()
             || self.config.climate.is_some()
             || self.config.vegetation.is_some()
+            || self.config.weather.is_some()
+            || self.config.river.is_some()
         {
             Some(self.clone())
         } else {
@@ -696,6 +833,31 @@ impl WorldSim {
             )?),
             _ => None,
         };
+        // The weather events of the tick are selected by the tick phase and
+        // scale the sampled climate rates by integer multipliers. The sample is
+        // admitted before the tick is published and before any field write, and
+        // an event-free sample is the exact identity multiplier.
+        let weather = match (climate.as_ref(), self.config.weather) {
+            (Some(field), Some(config)) => Some(WeatherField::try_build(
+                config,
+                tick,
+                field,
+                budget.watershed,
+            )?),
+            _ => None,
+        };
+        // The river network is extracted from the water field as it stood at the
+        // end of the previous tick, i.e. before routing moves any water of this
+        // tick, and its three dimensions are admitted before any field write.
+        let river = match self.config.river {
+            Some(config) => Some(RiverNetwork::try_extract(
+                &self.hydrology,
+                self.config.active_region,
+                config,
+                budget.watershed,
+            )?),
+            None => None,
+        };
         self.tick = tick;
         let mut ledger = BudgetLedger::new(budget);
         let mut dirty = DirtyRegions::new(budget.dirty_regions);
@@ -709,6 +871,7 @@ impl WorldSim {
                 ecology: &self.ecology,
                 config: self.config.coupling,
                 climate: climate.as_ref(),
+                weather: weather.as_ref(),
                 retained_water: &mut retained_water,
             },
             self.config.active_region,
@@ -722,11 +885,26 @@ impl WorldSim {
             &mut dirty,
             &mut delta.voxel_deltas,
             &mut delta.fragment_deltas,
-            climate.as_ref(),
+            ErosionRates {
+                climate: climate.as_ref(),
+                weather: weather.as_ref(),
+            },
         );
         let coupling = match self.config.coupling {
             Some(config) => {
-                let mut transport = plan_transport(&delta.flow_deltas, &delta.voxel_deltas, config);
+                let channel = match (river.as_ref(), self.config.river) {
+                    (Some(network), Some(river_config)) => Some(ChannelSettle {
+                        cells: network.cells(),
+                        settle_ratio: river_config.channel_settle_ratio,
+                    }),
+                    _ => None,
+                };
+                let mut transport = plan_transport_with_channel(
+                    &delta.flow_deltas,
+                    &delta.voxel_deltas,
+                    config,
+                    channel,
+                );
                 transport.retained_water = retained_water;
                 if transport.required_units > ledger.sediment_remaining() {
                     return Err(SimulationError::SedimentBudgetExceeded {
@@ -759,6 +937,14 @@ impl WorldSim {
         if let Some(field) = &vegetation {
             usage.vegetation = field.requirement();
         }
+        usage.watershed = weather
+            .as_ref()
+            .map_or(WatershedRequirement::ZERO, WeatherField::requirement)
+            .saturating_add(
+                river
+                    .as_ref()
+                    .map_or(WatershedRequirement::ZERO, RiverNetwork::requirement),
+            );
         Ok(TickReport {
             delta,
             dirty_regions: dirty.into_vec(),
@@ -766,6 +952,8 @@ impl WorldSim {
             coupling,
             climate,
             vegetation,
+            weather,
+            river,
         })
     }
 
@@ -825,6 +1013,26 @@ impl WorldSim {
                 &self.hydrology,
             )),
             _ => None,
+        };
+
+        // The weather of the replayed tick is sampled from the receiver's own
+        // climate and schedule through the same pure function the sender used, so
+        // replay reconstructs the multipliers instead of trusting a copy.
+        let weather = match (climate.as_ref(), self.config.weather) {
+            (Some(field), Some(config)) => Some(WeatherField::build(config, delta.tick, field)),
+            _ => None,
+        };
+
+        // The river network of the replayed tick is extracted from the receiver's
+        // own pre-tick water field, which is the same end state the sender read,
+        // so replay reconstructs the channel membership instead of trusting a
+        // copy of it.
+        let river = match self.config.river {
+            Some(config) => Some(
+                RiverNetwork::build(&self.hydrology, self.config.active_region, config)
+                    .map_err(|_| SimulationApplyError::RiverNetworkRejected)?,
+            ),
+            None => None,
         };
 
         let mut flow_adjustments = BTreeMap::<CellCoord, i64>::new();
@@ -901,6 +1109,10 @@ impl WorldSim {
             let available = available.saturating_sub(retained);
             let available = match climate.as_ref() {
                 Some(field) => apply_coefficient(available, field.coefficients(flow.from).runoff),
+                None => available,
+            };
+            let available = match weather.as_ref() {
+                Some(field) => field.runoff_at(flow.from).apply(available),
                 None => available,
             };
             let downhill = u32::try_from(
@@ -989,14 +1201,17 @@ impl WorldSim {
                 let erodibility = climate.as_ref().map_or(NEUTRAL_COEFFICIENT, |field| {
                     field.coefficients(voxel.coord).erodibility
                 });
+                let payable = u32::try_from(available)
+                    .map_err(|_| SimulationApplyError::ArithmeticOverflow)?
+                    / self.config.water_cost_per_mass;
+                let removable = apply_coefficient(payable, erodibility);
+                let removable = match weather.as_ref() {
+                    Some(field) => field.erosion_at(voxel.coord).apply(removable).min(payable),
+                    None => removable,
+                };
                 let expected_removed = current
                     .mass
-                    .min(apply_coefficient(
-                        u32::try_from(available)
-                            .map_err(|_| SimulationApplyError::ArithmeticOverflow)?
-                            / self.config.water_cost_per_mass,
-                        erodibility,
-                    ))
+                    .min(removable)
                     .min(self.config.max_erosion_mass)
                     .min(u32::from(current.hardness).saturating_add(1));
                 if voxel.removed_mass != expected_removed {
@@ -1037,7 +1252,19 @@ impl WorldSim {
         // delta. The ecology phase of the sender grew against these values.
         let mut nutrient_after_values = BTreeMap::<CellCoord, u16>::new();
         if let Some(config) = self.config.coupling {
-            let transport = plan_transport(&delta.flow_deltas, &delta.voxel_deltas, config);
+            let channel = match (river.as_ref(), self.config.river) {
+                (Some(network), Some(river_config)) => Some(ChannelSettle {
+                    cells: network.cells(),
+                    settle_ratio: river_config.channel_settle_ratio,
+                }),
+                _ => None,
+            };
+            let transport = plan_transport_with_channel(
+                &delta.flow_deltas,
+                &delta.voxel_deltas,
+                config,
+                channel,
+            );
             for nutrient in &transport.nutrients {
                 if let Some(cell) = self.ecology.get(nutrient.coord) {
                     nutrient_after_values.insert(
@@ -1360,7 +1587,29 @@ impl WorldSim {
 
         let mut nutrient_before_values = BTreeMap::<CellCoord, u16>::new();
         if let Some(config) = self.config.coupling {
-            let transport = plan_transport(&delta.flow_deltas, &delta.voxel_deltas, config);
+            // The network depends only on the cell elevations, never on the
+            // stored water, so the pre-tick network is reproduced here even
+            // though the water adjustments of the reversal are applied later.
+            let river = match self.config.river {
+                Some(river_config) => Some(
+                    RiverNetwork::build(&self.hydrology, self.config.active_region, river_config)
+                        .map_err(|_| SimulationApplyError::RiverNetworkRejected)?,
+                ),
+                None => None,
+            };
+            let channel = match (river.as_ref(), self.config.river) {
+                (Some(network), Some(river_config)) => Some(ChannelSettle {
+                    cells: network.cells(),
+                    settle_ratio: river_config.channel_settle_ratio,
+                }),
+                _ => None,
+            };
+            let transport = plan_transport_with_channel(
+                &delta.flow_deltas,
+                &delta.voxel_deltas,
+                config,
+                channel,
+            );
             for nutrient in &transport.nutrients {
                 let Some(cell) = self.ecology.get(nutrient.coord) else {
                     continue;
@@ -1448,7 +1697,7 @@ impl WorldSim {
         dirty: &mut DirtyRegions,
         voxel_output: &mut Vec<VoxelDelta>,
         fragment_output: &mut Vec<FragmentDelta>,
-        climate: Option<&ClimateField>,
+        rates: ErosionRates<'_>,
     ) {
         let coordinates = self.voxels.coordinates(region);
         for coord in coordinates {
@@ -1458,11 +1707,19 @@ impl WorldSim {
             let Some(water) = self.hydrology.get(coord) else {
                 continue;
             };
-            let erodibility = climate.map_or(NEUTRAL_COEFFICIENT, |field| {
+            let erodibility = rates.climate.map_or(NEUTRAL_COEFFICIENT, |field| {
                 field.coefficients(coord).erodibility
             });
-            let removable =
-                apply_coefficient(water.water / self.config.water_cost_per_mass, erodibility);
+            let payable = water.water / self.config.water_cost_per_mass;
+            let removable = apply_coefficient(payable, erodibility);
+            // The event layer scales the climate-driven erodibility; an
+            // event-free sample is the identity multiplier. A detached mass can
+            // never exceed what the remaining water pays for, otherwise the
+            // emitted `VoxelDelta` would spend water the cell does not hold.
+            let removable = match rates.weather {
+                Some(field) => field.erosion_at(coord).apply(removable).min(payable),
+                None => removable,
+            };
             let removed = before
                 .mass
                 .min(removable)

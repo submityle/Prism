@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::climate::{apply_coefficient, ClimateField};
@@ -6,6 +6,7 @@ use crate::ecology::EcologyField;
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
 use crate::voxel::VoxelDelta;
+use crate::weather::WeatherField;
 
 const D8_OFFSETS: [(HydrologyDirection, i32, i32); 8] = [
     (HydrologyDirection::North, 0, -1),
@@ -358,8 +359,36 @@ pub(crate) struct RouteCoupling<'a> {
     /// never reads the ecological state of this tick, so the runoff term stays
     /// feed-forward and the one-tick cover delay remains the only feedback.
     pub climate: Option<&'a ClimateField>,
+    /// Weather sample of this tick, or `None` when the event layer is disabled.
+    ///
+    /// Routing reads only the runoff multiplier of the source cell. The
+    /// multiplier is derived before the tick is published, so it cannot depend
+    /// on the water this same tick routes, and an event-free sample is the
+    /// identity multiplier, which leaves the routed amount untouched.
+    pub weather: Option<&'a WeatherField>,
     /// Running total of the water retained by vegetation in this tick.
     pub retained_water: &'a mut u64,
+}
+
+/// Channel substitution applied to one transport phase.
+///
+/// Transport settles `carry * ratio / 65535` at every receiving cell. A channel
+/// cell substitutes [`ChannelSettle::settle_ratio`] for the open-surface ratio
+/// of the [`SedimentConfig`], which models the lower carrying capacity of a
+/// confined reach: material that enters a river is trapped sooner than material
+/// crossing an open slope, so the same eroded mass reaches fewer downstream
+/// cells and deposits closer to where it was released.
+///
+/// The membership set comes from
+/// [`RiverNetwork::cells`](crate::RiverNetwork::cells) and is extracted from the
+/// previous tick's end state, so the substitution cannot open a feedback edge
+/// inside the tick that uses it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChannelSettle<'a> {
+    /// River cells whose deposition uses `settle_ratio`.
+    pub cells: &'a BTreeSet<CellCoord>,
+    /// In-channel settle ratio in `0..=65535`.
+    pub settle_ratio: u16,
 }
 
 /// Plans one water-borne transport phase without mutating any field.
@@ -381,10 +410,30 @@ pub(crate) struct RouteCoupling<'a> {
 /// Consequently `eroded_mass == deposited_mass + exported_mass` and, per cell,
 /// `eroded + inflow == deposited + outflow`, because every carried amount is
 /// split into exactly one settlement plus one remainder.
+///
+/// This form uses the open-surface settle ratio everywhere. Use
+/// [`plan_transport_with_channel`] to trap material faster inside a river
+/// network.
 pub fn plan_transport(
     flow_deltas: &[FlowDelta],
     voxel_deltas: &[VoxelDelta],
     config: SedimentConfig,
+) -> SedimentTransport {
+    plan_transport_with_channel(flow_deltas, voxel_deltas, config, None)
+}
+
+/// Plans one transport phase with an optional in-channel deposition ratio.
+///
+/// The rules are those of [`plan_transport`], with one substitution: when the
+/// receiving cell of a hop belongs to `channel`, the hop settles
+/// `carry * channel.settle_ratio / 65535` instead of the open-surface ratio.
+/// The split stays exact, so the conservation identity of [`plan_transport`]
+/// still holds for every choice of ratios.
+pub fn plan_transport_with_channel(
+    flow_deltas: &[FlowDelta],
+    voxel_deltas: &[VoxelDelta],
+    config: SedimentConfig,
+    channel: Option<ChannelSettle<'_>>,
 ) -> SedimentTransport {
     let mut edges = BTreeMap::<CellCoord, CellCoord>::new();
     for flow in flow_deltas {
@@ -422,7 +471,11 @@ pub fn plan_transport(
                 deposited_mass = deposited_mass.saturating_add(carried);
                 break;
             }
-            let settled = carried * u64::from(config.settle_ratio) / 65_535;
+            let settle_ratio = match channel {
+                Some(channel) if channel.cells.contains(&destination) => channel.settle_ratio,
+                _ => config.settle_ratio,
+            };
+            let settled = carried * u64::from(settle_ratio) / 65_535;
             if settled > 0 {
                 *deposits.entry(destination).or_insert(0) += settled;
                 deposited_mass = deposited_mass.saturating_add(settled);
@@ -774,6 +827,12 @@ impl HydrologyField {
             let available = available.saturating_sub(retained);
             let available = match coupling.climate {
                 Some(field) => apply_coefficient(available, field.coefficients(source).runoff),
+                None => available,
+            };
+            // The event layer scales the climate-driven runoff; an event-free
+            // sample is the identity multiplier and returns the value itself.
+            let available = match coupling.weather {
+                Some(field) => field.runoff_at(source).apply(available),
                 None => available,
             };
             let downhill = u32::try_from(
