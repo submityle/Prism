@@ -102,8 +102,9 @@ fn frictionless_cache(
     cache_with(bodies, 256, SdfContactMaterial::FRICTIONLESS)
 }
 
+/// Generous limits: the vertex budget is three per query, as the batch charges it.
 fn wide_limits() -> SdfTerrainBatchLimits {
-    SdfTerrainBatchLimits::new(16, 64, 4, 1024, 4096, 1_000_000)
+    SdfTerrainBatchLimits::new(16, 64, 4, 1024, 4096, 3 * 4096, 1_000_000)
 }
 
 /// A flat, two-triangle ground plane on `y = 0` whose diagonal runs through the
@@ -845,7 +846,8 @@ fn each_budget_reduced_by_one_rejects_without_state_change(
     assert!(baseline.queries >= 1 && baseline.work >= 1);
 
     // Contact budget, one short of the realised count.
-    let limits = SdfTerrainBatchLimits::new(16, 64, 4, baseline.contacts - 1, 4096, 1_000_000);
+    let limits =
+        SdfTerrainBatchLimits::new(16, 64, 4, baseline.contacts - 1, 4096, 3 * 4096, 1_000_000);
     let mut short = build(limits, single.clone())?;
     let mut output = Vec::new();
     let refused = short.generate(&world, &mut output);
@@ -856,7 +858,8 @@ fn each_budget_reduced_by_one_rejects_without_state_change(
     assert!(output.is_empty(), "a refused batch must publish nothing");
 
     // Query budget, one short of the realised count.
-    let limits = SdfTerrainBatchLimits::new(16, 64, 4, 1024, baseline.queries - 1, 1_000_000);
+    let limits =
+        SdfTerrainBatchLimits::new(16, 64, 4, 1024, baseline.queries - 1, 3 * 4096, 1_000_000);
     let mut short = build(limits, single.clone())?;
     let mut output = Vec::new();
     assert!(matches!(
@@ -865,8 +868,20 @@ fn each_budget_reduced_by_one_rejects_without_state_change(
     ));
     assert!(output.is_empty());
 
+    // Vertex budget, one short of the realised count: three per query.
+    let limits =
+        SdfTerrainBatchLimits::new(16, 64, 4, 1024, 4096, baseline.vertices - 1, 1_000_000);
+    let mut short = build(limits, single.clone())?;
+    let mut output = Vec::new();
+    assert!(matches!(
+        short.generate(&world, &mut output),
+        Err(SdfTerrainContactError::VertexLimitExceeded { .. })
+    ));
+    assert!(output.is_empty());
+    assert_eq!(baseline.vertices, 3 * baseline.queries);
+
     // Work budget, one short of the realised count.
-    let limits = SdfTerrainBatchLimits::new(16, 64, 4, 1024, 4096, baseline.work - 1);
+    let limits = SdfTerrainBatchLimits::new(16, 64, 4, 1024, 4096, 3 * 4096, baseline.work - 1);
     let mut short = build(limits, single.clone())?;
     let mut output = Vec::new();
     assert!(matches!(
@@ -880,14 +895,14 @@ fn each_budget_reduced_by_one_rejects_without_state_change(
     two.push(SdfTerrainBody::new(other, sphere_shape()));
     assert!(matches!(
         build(
-            SdfTerrainBatchLimits::new(1, 64, 4, 1024, 4096, 1_000_000),
+            SdfTerrainBatchLimits::new(1, 64, 4, 1024, 4096, 3 * 4096, 1_000_000),
             two
         ),
         Err(SdfTerrainContactError::BodyLimitExceeded { .. })
     ));
     assert!(matches!(
         build(
-            SdfTerrainBatchLimits::new(16, 1, 4, 1024, 4096, 1_000_000),
+            SdfTerrainBatchLimits::new(16, 1, 4, 1024, 4096, 3 * 4096, 1_000_000),
             single.clone()
         ),
         Err(SdfTerrainContactError::TriangleLimitExceeded { .. })
@@ -1056,5 +1071,848 @@ fn terrain_collision_export_adapts_without_copy() -> Result<(), Box<dyn std::err
     assert!(record.normal().y > 0.99);
     assert!((record.penetration() - 0.002).abs() < 1.0e-3);
     cache.end_tick()?;
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- */
+/* Box helpers: real inertia, angular integration, and geometry utilities.    */
+/* ------------------------------------------------------------------------- */
+
+/// Half extent of the box suites in metres, matching [`box_shape`].
+const BOX_HALF_M: f32 = 0.25;
+
+/// Unit mass with the inertia of a solid cube of side `2 * BOX_HALF_M`.
+///
+/// `I = m s^2 / 6 = 0.5^2 / 6`, so `1 / I = 24`. Unlike [`UNIT_MASS`] this box
+/// can tip, which is what makes the settling evidence meaningful.
+fn box_mass() -> MassProperties {
+    let side = 2.0 * BOX_HALF_M;
+    MassProperties {
+        inv_mass: 1.0,
+        inv_inertia: Vec3::splat(6.0 / (side * side)),
+    }
+}
+
+fn spawn_tipping_box(world: &mut PhysicsWorld, centre: Vec3, orientation: Quat) -> BodyHandle {
+    let body = world.spawn(BodyDesc::dynamic_at(centre).with_mass_properties(box_mass()));
+    let _ = world.bodies.set_orientation(body, orientation);
+    body
+}
+
+/// Advances the orientation by the angular velocity, exactly as a caller's
+/// integrator would.
+fn integrate_rotation(world: &mut PhysicsWorld, body: BodyHandle) {
+    let angular = world.bodies.angular_velocity(body).unwrap_or(Vec3::ZERO);
+    if angular == Vec3::ZERO {
+        return;
+    }
+    let orientation = world.bodies.orientation(body).unwrap_or(Quat::IDENTITY);
+    let step = Quat::from_scaled_axis(angular * DT);
+    let _ = world
+        .bodies
+        .set_orientation(body, (step * orientation).normalize());
+}
+
+fn tilt_angle(world: &PhysicsWorld, body: BodyHandle) -> f32 {
+    let orientation = world.bodies.orientation(body).unwrap_or(Quat::IDENTITY);
+    let up = orientation * Vec3::Y;
+    up.dot(Vec3::Y).clamp(-1.0, 1.0).acos()
+}
+
+fn angular_speed(world: &PhysicsWorld, body: BodyHandle) -> f32 {
+    world
+        .bodies
+        .angular_velocity(body)
+        .unwrap_or(Vec3::ZERO)
+        .length()
+}
+
+/// A flat `cells x cells` grid on `y = 0`, so a box can straddle a grid vertex.
+fn grid_ground(half: f32, cells: usize) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let step = 2.0 * half / cells as f32;
+    let stride = cells + 1;
+    let mut positions = Vec::with_capacity(stride * stride);
+    for row in 0..stride {
+        for column in 0..stride {
+            positions.push([-half + column as f32 * step, 0.0, -half + row as f32 * step]);
+        }
+    }
+    let mut indices = Vec::with_capacity(cells * cells * 2);
+    for row in 0..cells {
+        for column in 0..cells {
+            let a = (row * stride + column) as u32;
+            let b = a + 1;
+            let d = ((row + 1) * stride + column) as u32;
+            let c = d + 1;
+            indices.push([a, c, b]);
+            indices.push([a, d, c]);
+        }
+    }
+    (positions, indices)
+}
+
+/// Every published point as `(point_a, point_b, penetration)` bit patterns.
+///
+/// The terrain grouping and ordinal are deliberately excluded: a multiset of
+/// these tuples is the geometry a terrain triangle set produces, independent of
+/// how many triangles that set uses to describe the same plane.
+fn contact_points(mut contacts: Vec<SdfTerrainContact>) -> Vec<[u32; 7]> {
+    let mut points = Vec::new();
+    for contact in contacts.drain(..) {
+        for point in contact.manifold().points() {
+            points.push([
+                point.point_a.x.to_bits(),
+                point.point_a.y.to_bits(),
+                point.point_a.z.to_bits(),
+                point.point_b.x.to_bits(),
+                point.point_b.y.to_bits(),
+                point.point_b.z.to_bits(),
+                point.penetration.to_bits(),
+            ]);
+        }
+    }
+    points.sort_unstable();
+    points
+}
+
+/// A snapshot of the cache state a refused call must leave untouched.
+fn cache_state(cache: &SdfContactCache) -> Vec<[u32; 7]> {
+    cache
+        .contacts()
+        .iter()
+        .map(|record| {
+            let key = record.key();
+            [
+                key.sphere,
+                key.feature,
+                record.normal_impulse().to_bits(),
+                record.penetration().to_bits(),
+                record.tangent_impulse()[0].to_bits(),
+                record.tangent_impulse()[1].to_bits(),
+                record.is_active() as u32,
+            ]
+        })
+        .collect()
+}
+
+fn cache_tuned(
+    bodies: &[BodyHandle],
+    per_tick: usize,
+    material: SdfContactMaterial,
+    warm_start: f32,
+) -> Result<SdfContactCache, Box<dyn std::error::Error>> {
+    let limits = SdfContactCacheLimits::new(256, per_tick, 4, 8);
+    let solver = SdfContactSolverConfig {
+        velocity_iterations: 8,
+        position_rounds: 2,
+        max_iterations: 16,
+        warm_start,
+        ..SdfContactSolverConfig::default()
+    };
+    let mut cache = SdfContactCache::new(limits, solver, material)?;
+    for body in bodies {
+        cache.set_material(*body, material)?;
+    }
+    Ok(cache)
+}
+
+/* ------------------------------------------------------------------------- */
+/* A box settles flush on flat terrain: tilt and penetration converge.       */
+/* ------------------------------------------------------------------------- */
+
+#[test]
+fn box_settles_flush_on_flat_terrain() -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = flat_ground(2.0);
+    let mut world = empty_world();
+    let terrain = spawn_static(&mut world);
+    // 20 mm drop, 3 degree tilt: the box has to rotate onto its face.
+    let body = spawn_tipping_box(
+        &mut world,
+        Vec3::new(0.35, BOX_HALF_M + 0.02, 0.25),
+        Quat::from_rotation_z(3.0_f32.to_radians()),
+    );
+    let mut cache = friction_cache(&[terrain, body])?;
+    let mut batch = terrain_batch(
+        terrain,
+        &positions,
+        &indices,
+        &[],
+        vec![SdfTerrainBody::new(body, box_shape())],
+        wide_limits(),
+    )?;
+
+    let mut impact_depth = 0.0_f32;
+    let mut generated_depth = 0.0_f32;
+    let mut settled_depth = 0.0_f32;
+    let mut tallest_tilt = 0.0_f32;
+    let mut manifolds = 0_usize;
+    for tick in 0..240 {
+        cache.begin_tick()?;
+        apply_gravity(&mut world, body);
+        let report = cache.generate_terrain(&mut batch, &world)?;
+        manifolds = manifolds.max(report.manifolds);
+        impact_depth = impact_depth.max(report.max_penetration_m);
+        if tick >= 60 {
+            generated_depth = generated_depth.max(report.max_penetration_m);
+        }
+        cache.solve(&mut world, DT)?;
+        integrate(&mut world, body);
+        integrate_rotation(&mut world, body);
+        cache.end_tick()?;
+        settled_depth = settled_depth.max(active_penetration(&cache));
+        tallest_tilt = tallest_tilt.max(tilt_angle(&world, body));
+    }
+
+    let final_tilt = tilt_angle(&world, body);
+    let resting = position(&world, body);
+    let resting = position(&world, body);
+    assert_eq!(manifolds, 2, "a box on two triangles has two manifolds");
+    assert!(
+        generated_depth < 5.0e-3,
+        "steady generated penetration {generated_depth} must stay below 5 mm (impact {impact_depth})"
+    );
+    assert!(
+        settled_depth < 5.0e-4,
+        "post-solve penetration {settled_depth} must stay below 0.5 mm"
+    );
+    assert!(
+        final_tilt < 1.0e-2,
+        "final tilt {final_tilt} rad must be under 0.01 rad (0.57 deg)"
+    );
+    assert!(
+        tallest_tilt < 0.2,
+        "the box tipped {tallest_tilt} rad instead of settling"
+    );
+    assert!(
+        (resting.y - (BOX_HALF_M - 1.0e-3)).abs() < 5.0e-3,
+        "resting height {} vs analytic {}",
+        resting.y,
+        BOX_HALF_M - 1.0e-3
+    );
+    assert!(
+        velocity(&world, body).length() < 2.0e-3,
+        "residual speed {}",
+        velocity(&world, body).length()
+    );
+    assert!(
+        angular_speed(&world, body) < 2.0e-2,
+        "residual spin {}",
+        angular_speed(&world, body)
+    );
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- */
+/* Slope: frictionless slip against a Coulomb stop.                          */
+/* ------------------------------------------------------------------------- */
+
+#[test]
+fn box_slope_slip_versus_coulomb_stop() -> Result<(), Box<dyn std::error::Error>> {
+    const ANGLE: f32 = 20.0_f32.to_radians();
+    const SPEED: f32 = 0.4;
+    const TICKS: usize = 20;
+
+    // Runs one 20 tick slide on the slope, returning the downhill displacement
+    // and the final tangential speed.
+    let slide = |material: SdfContactMaterial| -> Result<(f32, f32), Box<dyn std::error::Error>> {
+        let (positions, indices) = incline(ANGLE, 3.0);
+        let mut world = empty_world();
+        let terrain = spawn_static(&mut world);
+        let normal = slope_normal(ANGLE);
+        let tangent = Quat::from_rotation_z(ANGLE) * Vec3::X;
+        let start = normal * (BOX_HALF_M - 0.002);
+        let body = spawn_tipping_box(&mut world, start, Quat::from_rotation_z(ANGLE));
+        let _ = world.bodies.set_linear_velocity(body, tangent * -SPEED);
+        let mut cache = cache_with(&[terrain, body], 256, material)?;
+        let mut batch = terrain_batch(
+            terrain,
+            &positions,
+            &indices,
+            &[],
+            vec![SdfTerrainBody::new(body, box_shape())],
+            wide_limits(),
+        )?;
+        for _ in 0..TICKS {
+            cache.begin_tick()?;
+            apply_gravity(&mut world, body);
+            cache.generate_terrain(&mut batch, &world)?;
+            cache.solve(&mut world, DT)?;
+            integrate(&mut world, body);
+            integrate_rotation(&mut world, body);
+            cache.end_tick()?;
+        }
+        let travel = (position(&world, body) - start).dot(tangent);
+        Ok((travel, velocity(&world, body).dot(tangent)))
+    };
+
+    let (slip_distance, slip_speed) = slide(SdfContactMaterial::FRICTIONLESS)?;
+    let (stop_distance, stop_speed) = slide(SdfContactMaterial::new(0.6, 0.5, 0.0))?;
+
+    // Frictionless: v t + g sin(t) t^2 / 2 over 1/3 s is about 0.32 m downhill.
+    assert!(
+        slip_distance < -0.25,
+        "frictionless box only travelled {slip_distance} m"
+    );
+    assert!(
+        slip_speed < -1.0,
+        "frictionless box should still be sliding, speed {slip_speed}"
+    );
+    // Coulomb with dynamic friction 0.5: decel g (mu cos - sin) = 1.26 m/s^2
+    // stops a 0.4 m/s slide in about 0.063 m and about 19 ticks.
+    assert!(
+        stop_distance > -0.09 && stop_distance < -0.04,
+        "Coulomb stop distance {stop_distance} m outside the analytic 0.04..0.09 m window"
+    );
+    assert!(
+        stop_speed.abs() < 0.01,
+        "friction must stop the box, residual speed {stop_speed}"
+    );
+    assert!(
+        slip_distance.abs() > 5.0 * stop_distance.abs(),
+        "friction must cut the slip distance by at least 5x: slip {slip_distance}, stop {stop_distance}"
+    );
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- */
+/* Two triangles describe the same plane as one big triangle.                */
+/* ------------------------------------------------------------------------- */
+
+#[test]
+fn box_spanning_two_triangles_matches_one_big_triangle() -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = flat_ground(2.0);
+    // One triangle that covers the box footprint, wound for a +Y normal.
+    let single_positions = vec![[-4.0, 0.0, -4.0], [0.0, 0.0, 4.0], [4.0, 0.0, -4.0]];
+    let single_indices = vec![[0, 1, 2]];
+
+    let run = |positions: &[[f32; 3]],
+               indices: &[[u32; 3]]|
+     -> Result<(Vec<[u32; 7]>, usize, usize), Box<dyn std::error::Error>> {
+        let mut world = empty_world();
+        let terrain = spawn_static(&mut world);
+        let body = spawn_tipping_box(
+            &mut world,
+            Vec3::new(0.0, BOX_HALF_M - 0.002, 0.0),
+            Quat::IDENTITY,
+        );
+        let mut cache = friction_cache(&[terrain, body])?;
+        let mut batch = terrain_batch(
+            terrain,
+            positions,
+            indices,
+            &[],
+            vec![SdfTerrainBody::new(body, box_shape())],
+            wide_limits(),
+        )?;
+        cache.begin_tick()?;
+        let mut output = Vec::new();
+        let report = batch.generate(&world, &mut output)?;
+        assert!(
+            output
+                .iter()
+                .all(|contact| contact.manifold().normal.y > 0.999),
+            "every manifold on a flat plane must carry a +Y normal"
+        );
+        cache.end_tick()?;
+        Ok((contact_points(output), report.manifolds, report.contacts))
+    };
+
+    // The box sits on the diagonal, so two corners land in each triangle.
+    let (split, split_manifolds, split_contacts) = run(&positions, &indices)?;
+    let (whole, whole_manifolds, whole_contacts) = run(&single_positions, &single_indices)?;
+
+    assert_eq!(
+        split_manifolds, 2,
+        "the diagonal must split the box over two triangles"
+    );
+    assert_eq!(split_contacts, 4, "four corners press on the plane");
+    assert_eq!(whole_manifolds, 1, "one triangle holds all four corners");
+    assert_eq!(whole_contacts, 4);
+    assert_eq!(
+        split, whole,
+        "a two-triangle plane must produce the same point set as one triangle"
+    );
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- */
+/* A grid vertex and a cliff edge are both handled explicitly.               */
+/* ------------------------------------------------------------------------- */
+
+#[test]
+fn box_at_grid_vertex_and_cliff_edge() -> Result<(), Box<dyn std::error::Error>> {
+    // Grid vertex: four triangles meet at the origin, one corner each.
+    let (positions, indices) = grid_ground(2.0, 2);
+    let mut world = empty_world();
+    let terrain = spawn_static(&mut world);
+    let body = spawn_tipping_box(
+        &mut world,
+        Vec3::new(0.0, BOX_HALF_M - 0.002, 0.0),
+        Quat::IDENTITY,
+    );
+    let mut cache = friction_cache(&[terrain, body])?;
+    let mut batch = terrain_batch(
+        terrain,
+        &positions,
+        &indices,
+        &[],
+        vec![SdfTerrainBody::new(body, box_shape())],
+        wide_limits(),
+    )?;
+    cache.begin_tick()?;
+    let mut output = Vec::new();
+    let report = batch.generate(&world, &mut output)?;
+    assert_eq!(
+        report.manifolds, 4,
+        "one manifold per triangle at the vertex"
+    );
+    // Four box corners press, one per quadrant, and the shared grid vertex is
+    // inside the box, so its four class-2 candidates dedupe into one point.
+    assert_eq!(
+        report.contacts, 5,
+        "four corners plus the deduped grid vertex"
+    );
+    let mut ordinals: Vec<u32> = output.iter().map(SdfTerrainContact::ordinal).collect();
+    ordinals.sort_unstable();
+    assert_eq!(ordinals.len(), 4);
+    assert!(
+        ordinals.windows(2).all(|pair| pair[0] < pair[1]),
+        "canonical ranks must be distinct and ordered: {ordinals:?}"
+    );
+    assert!(
+        ordinals.iter().all(
+            |&ordinal| (SDF_TERRAIN_ORDINAL_BASE..SDF_TERRAIN_ORDINAL_BASE + 8).contains(&ordinal)
+        ),
+        "every ordinal must name a triangle of the view: {ordinals:?}"
+    );
+    cache.end_tick()?;
+
+    // Cliff edge: half the box hangs past the patch, so only two corners press.
+    let patch_positions = vec![
+        [-0.5, 0.0, -0.5],
+        [0.5, 0.0, -0.5],
+        [0.5, 0.0, 0.5],
+        [-0.5, 0.0, 0.5],
+    ];
+    let patch_indices = vec![[0, 2, 1], [0, 3, 2]];
+    let mut cliff_world = empty_world();
+    let patch = spawn_static(&mut cliff_world);
+    let overhang = spawn_tipping_box(
+        &mut cliff_world,
+        Vec3::new(0.45, BOX_HALF_M - 0.002, 0.0),
+        Quat::IDENTITY,
+    );
+    let mut cliff_cache = friction_cache(&[patch, overhang])?;
+    let mut cliff_batch = terrain_batch(
+        patch,
+        &patch_positions,
+        &patch_indices,
+        &[],
+        vec![SdfTerrainBody::new(overhang, box_shape())],
+        wide_limits(),
+    )?;
+    cliff_cache.begin_tick()?;
+    apply_gravity(&mut cliff_world, overhang);
+    let mut cliff_output = Vec::new();
+    let cliff_report = cliff_batch.generate(&cliff_world, &mut cliff_output)?;
+    // Stage the same geometry through the cache so the solver has records.
+    let staged = cliff_cache.generate_terrain(&mut cliff_batch, &cliff_world)?;
+    assert_eq!(staged.contacts, cliff_report.contacts);
+    assert_eq!(
+        cliff_report.contacts, 2,
+        "only the two corners over the patch may press"
+    );
+    for contact in &cliff_output {
+        for point in contact.manifold().points() {
+            assert!(
+                point.point_a.x < 0.5 + 1.0e-4,
+                "witness {} must lie on the patch",
+                point.point_a.x
+            );
+        }
+    }
+    let cliff_solve = cliff_cache.solve(&mut cliff_world, DT)?;
+    cliff_cache.end_tick()?;
+    assert_eq!(
+        cliff_solve.contacts, 2,
+        "the solver must see both edge contacts: {cliff_solve:?}"
+    );
+    assert!(
+        angular_speed(&cliff_world, overhang) > 1.0e-3,
+        "an edge contact must tip the box, spin {} (impulse {})",
+        angular_speed(&cliff_world, overhang),
+        active_impulse(&cliff_cache)
+    );
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- */
+/* Degenerate geometry reports an explicit value or an explicit error.        */
+/* ------------------------------------------------------------------------- */
+
+#[test]
+fn box_degenerate_cases_are_explicit() -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = flat_ground(2.0);
+    // One terrain, one world, one batch per case: nothing is shared, so the
+    // observed behaviour is exactly the documented policy.
+    let probe = |height: f32,
+                 normals: &[[f32; 3]]|
+     -> Result<(usize, usize, f32), Box<dyn std::error::Error>> {
+        let mut world = empty_world();
+        let terrain = spawn_static(&mut world);
+        let body = spawn_tipping_box(&mut world, Vec3::new(0.0, height, 0.0), Quat::IDENTITY);
+        let mut cache = friction_cache(&[terrain, body])?;
+        let mut batch = SdfTerrainContactBatch::new(
+            terrain,
+            SdfTerrainTriangles::new(&positions, normals, &indices)?,
+            &[],
+            vec![SdfTerrainBody::new(body, box_shape())],
+            wide_limits(),
+        )?;
+        cache.begin_tick()?;
+        let mut output = Vec::new();
+        let report = batch.generate(&world, &mut output)?;
+        cache.end_tick()?;
+        let deepest = output
+            .iter()
+            .flat_map(|contact| contact.manifold().points())
+            .map(|point| point.penetration)
+            .fold(0.0_f32, f32::max);
+        Ok((report.contacts, report.boxes_below_terrain, deepest))
+    };
+
+    // Fully submerged but centre above the plane: contacts at real depth.    // Fully submerged but centre above the plane: contacts at real depth.
+    let (deep_contacts, deep_below, deep_penetration) = probe(0.10, &[])?;
+    assert_eq!(deep_contacts, 4, "a submerged box still has four corners");
+    assert_eq!(
+        deep_below, 0,
+        "a box whose centre is above the plane is not below it"
+    );
+    assert!(
+        (deep_penetration - 0.15).abs() < 2.0e-3,
+        "sink depth {deep_penetration} vs 0.15 m"
+    );
+
+    // Entirely beneath the terrain: no contact, counted, never pushed up.
+    let (below_contacts, below_count, _) = probe(-0.6, &[])?;
+    assert_eq!(
+        below_contacts, 0,
+        "a box under the terrain must not contact"
+    );
+    assert_eq!(
+        below_count, 1,
+        "the batch must report the below-terrain body instead of skipping it silently"
+    );
+
+    // Coplanar and tangent: the corner distance is exactly zero.
+    let (tangent_contacts, tangent_below, _) = probe(BOX_HALF_M, &[])?;
+    assert_eq!(
+        tangent_contacts, 0,
+        "exact tangency publishes no zero-depth contact"
+    );
+    assert_eq!(tangent_below, 0);
+
+    // Reversed vertex normals: contact generation trusts the supplied normal, so
+    // the whole upper half space counts as penetrating. That is the documented
+    // one-sided policy; the batch still reports it rather than silently skipping,
+    // and the deepest point is the box face furthest along the flipped normal.
+    let reversed = [[0.0, -1.0, 0.0]; 4];
+    let (flipped_contacts, flipped_below, flipped_depth) = probe(BOX_HALF_M - 0.002, &reversed)?;
+    assert_eq!(
+        flipped_contacts, 4,
+        "a reversed normal yields one point per cap corner"
+    );
+    assert_eq!(flipped_below, 0, "the centre is above the flipped plane");
+    assert!(
+        (flipped_depth - 0.498).abs() < 2.0e-2,
+        "the flipped normal measures the far face: {flipped_depth} vs 0.498"
+    );
+
+    // Zero area triangle: rejected when the batch is built, nothing staged.
+    let mut world = empty_world();
+    let terrain = spawn_static(&mut world);
+    let body = spawn_tipping_box(&mut world, Vec3::new(0.0, BOX_HALF_M, 0.0), Quat::IDENTITY);
+    let cache = friction_cache(&[terrain, body])?;
+    let degenerate = vec![[0_u32, 1, 1]];
+    let refused = SdfTerrainContactBatch::new(
+        terrain,
+        SdfTerrainTriangles::new(&positions, &[], &degenerate)?,
+        &[],
+        vec![SdfTerrainBody::new(body, box_shape())],
+        wide_limits(),
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(SdfTerrainContactError::DegenerateTriangle { triangle: 0 })
+        ),
+        "zero-area triangle must name itself"
+    );
+    assert!(cache.contacts().is_empty());
+    assert_eq!(cache.tick(), 0);
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- */
+/* A permuted triangle table produces bit-identical output.                  */
+/* ------------------------------------------------------------------------- */
+
+#[test]
+fn permuted_triangle_table_is_bitwise_identical() -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = grid_ground(2.0, 2);
+
+    let run = |order: &[usize]| -> Result<(Vec<[u32; 8]>, u64, usize, usize), Box<dyn std::error::Error>> {
+        let permuted: Vec<[u32; 3]> = order.iter().map(|&slot| indices[slot]).collect();
+        let mut world = empty_world();
+        let terrain = spawn_static(&mut world);
+        let body = spawn_tipping_box(
+            &mut world,
+            Vec3::new(0.0, BOX_HALF_M - 0.002, 0.0),
+            Quat::IDENTITY,
+        );
+        let mut cache = friction_cache(&[terrain, body])?;
+        let mut batch = terrain_batch(
+            terrain,
+            &positions,
+            &permuted,
+            &[],
+            vec![SdfTerrainBody::new(body, box_shape())],
+            wide_limits(),
+        )?;
+        cache.begin_tick()?;
+        let mut output: Vec<SdfTerrainContact> = Vec::new();
+        let report = batch.generate(&world, &mut output)?;
+        let staged = cache.generate_terrain(&mut batch, &world)?;
+        cache.end_tick()?;
+        assert_eq!(staged.contacts, report.contacts);
+        let mut bits = Vec::new();
+        for contact in &output {
+            for point in contact.manifold().points() {
+                bits.push([
+                    contact.ordinal(),
+                    point.point_a.x.to_bits(),
+                    point.point_a.y.to_bits(),
+                    point.point_a.z.to_bits(),
+                    point.point_b.x.to_bits(),
+                    point.point_b.y.to_bits(),
+                    point.point_b.z.to_bits(),
+                    point.penetration.to_bits(),
+                ]);
+            }
+        }
+        let mut fingerprint = 0_u64;
+        for record in cache.contacts() {
+            let key = record.key();
+            fingerprint = fingerprint
+                .wrapping_mul(31)
+                .wrapping_add(u64::from(key.sphere))
+                .wrapping_mul(31)
+                .wrapping_add(u64::from(key.feature));
+        }
+        Ok((bits, fingerprint, report.contacts, report.queries))
+    };
+
+    let identity: Vec<usize> = (0..indices.len()).collect();
+    let reversed: Vec<usize> = (0..indices.len()).rev().collect();
+    let rotated: Vec<usize> = (0..indices.len())
+        .map(|slot| (slot + 3) % indices.len())
+        .collect();
+
+    let (base_bits, base_keys, base_contacts, base_queries) = run(&identity)?;
+    assert_eq!(
+        base_contacts, 5,
+        "the reference run must publish the corners"
+    );
+    for (name, order) in [("reversed", &reversed), ("rotated", &rotated)] {
+        let (bits, keys, contacts, queries) = run(order)?;
+        assert_eq!(
+            bits, base_bits,
+            "{name} triangle order changed a contact bit"
+        );
+        assert_eq!(
+            keys, base_keys,
+            "{name} triangle order changed a contact key"
+        );
+        assert_eq!(
+            contacts, base_contacts,
+            "{name} triangle order changed the count"
+        );
+        assert_eq!(
+            queries, base_queries,
+            "{name} triangle order changed the queries"
+        );
+    }
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- */
+/* Each of the four named budgets fails closed one unit short.                */
+/* ------------------------------------------------------------------------- */
+
+#[test]
+fn four_budgets_reject_one_short_without_touching_the_cache(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (positions, indices) = flat_ground(2.0);
+    let mut world = empty_world();
+    let terrain = spawn_static(&mut world);
+    let body = spawn_tipping_box(
+        &mut world,
+        Vec3::new(0.0, BOX_HALF_M - 0.002, 0.0),
+        Quat::IDENTITY,
+    );
+    let mut cache = friction_cache(&[terrain, body])?;
+    let mut batch = terrain_batch(
+        terrain,
+        &positions,
+        &indices,
+        &[],
+        vec![SdfTerrainBody::new(body, box_shape())],
+        wide_limits(),
+    )?;
+    cache.begin_tick()?;
+    let mut output: Vec<SdfTerrainContact> = Vec::new();
+    let baseline = batch.generate(&world, &mut output)?;
+    cache.end_tick()?;
+    assert_eq!(baseline.contacts, 4);
+    assert_eq!(baseline.vertices, 3 * baseline.queries);
+    assert_eq!(baseline.contacts, 4);
+    assert_eq!(baseline.vertices, 3 * baseline.queries);
+
+    let state = cache_state(&cache);
+    let tick = cache.tick();
+
+    let build = |limits: SdfTerrainBatchLimits| {
+        terrain_batch(
+            terrain,
+            &positions,
+            &indices,
+            &[],
+            vec![SdfTerrainBody::new(body, box_shape())],
+            limits,
+        )
+    };
+
+    // One unit short of each named budget, with the other three untouched.
+    let cases: [(
+        &str,
+        SdfTerrainBatchLimits,
+        fn(&SdfTerrainContactError) -> bool,
+    ); 4] = [
+        (
+            "queries",
+            SdfTerrainBatchLimits::new(16, 64, 4, 1024, baseline.queries - 1, 3 * 4096, 1_000_000),
+            |error| matches!(error, SdfTerrainContactError::QueryLimitExceeded { .. }),
+        ),
+        (
+            "contacts",
+            SdfTerrainBatchLimits::new(16, 64, 4, baseline.contacts - 1, 4096, 3 * 4096, 1_000_000),
+            |error| matches!(error, SdfTerrainContactError::ContactLimitExceeded { .. }),
+        ),
+        (
+            "vertices",
+            SdfTerrainBatchLimits::new(16, 64, 4, 1024, 4096, 3 * baseline.queries - 1, 1_000_000),
+            |error| matches!(error, SdfTerrainContactError::VertexLimitExceeded { .. }),
+        ),
+        (
+            "work",
+            SdfTerrainBatchLimits::new(16, 64, 4, 1024, 4096, 3 * 4096, baseline.work - 1),
+            |error| matches!(error, SdfTerrainContactError::WorkLimitExceeded { .. }),
+        ),
+    ];
+
+    for (name, limits, expected) in cases {
+        let mut tight = build(limits)?;
+        let mut refused_output = Vec::new();
+        let refused = tight.generate(&world, &mut refused_output);
+        match refused {
+            Ok(report) => {
+                return Err(format!("{name} budget one short was accepted: {report:?}").into())
+            }
+            Err(error) => assert!(
+                expected(&error),
+                "{name} budget failed with the wrong error: {error:?} (baseline {baseline:?})"
+            ),
+        }
+        assert!(
+            refused_output.is_empty(),
+            "{name} budget published contacts despite failing closed"
+        );
+        assert_eq!(
+            cache_state(&cache),
+            state,
+            "{name} budget mutated the cache"
+        );
+        assert_eq!(cache.tick(), tick, "{name} budget advanced the cache tick");
+    }
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- */
+/* Warm starting beats a cold rebuild on depth and residual motion.          */
+/* ------------------------------------------------------------------------- */
+
+#[test]
+fn warm_starting_beats_a_cold_rebuild() -> Result<(), Box<dyn std::error::Error>> {
+    // One drop from 20 mm, 120 ticks, warm start on versus off.
+    let run = |warm_start: f32| -> Result<(f32, f32), Box<dyn std::error::Error>> {
+        let (positions, indices) = flat_ground(2.0);
+        let mut world = empty_world();
+        let terrain = spawn_static(&mut world);
+        let body = spawn_tipping_box(
+            &mut world,
+            Vec3::new(0.35, BOX_HALF_M + 0.02, 0.25),
+            Quat::from_rotation_z(3.0_f32.to_radians()),
+        );
+        let mut cache = cache_tuned(
+            &[terrain, body],
+            256,
+            SdfContactMaterial::new(0.9, 0.7, 0.0),
+            warm_start,
+        )?;
+        let mut batch = terrain_batch(
+            terrain,
+            &positions,
+            &indices,
+            &[],
+            vec![SdfTerrainBody::new(body, box_shape())],
+            wide_limits(),
+        )?;
+        let mut deepest = 0.0_f32;
+        for tick in 0..120 {
+            cache.begin_tick()?;
+            apply_gravity(&mut world, body);
+            let report = cache.generate_terrain(&mut batch, &world)?;
+            if tick >= 60 {
+                deepest = deepest.max(report.max_penetration_m);
+            }
+            cache.solve(&mut world, DT)?;
+            integrate(&mut world, body);
+            integrate_rotation(&mut world, body);
+            cache.end_tick()?;
+        }
+        Ok((
+            deepest,
+            velocity(&world, body).length() + angular_speed(&world, body),
+        ))
+    };
+
+    let (warm_depth, warm_residual) = run(0.8)?;
+    let (cold_depth, cold_residual) = run(0.0)?;
+    let (cold_depth, cold_residual) = run(0.0)?;
+
+    // Depth is already at the micron scale for both, so the warm-start win shows    // Depth is already at the micron scale for both, so the warm-start win shows
+    // up as residual motion: the reused impulses stop the box dead sooner.
+    assert!(
+        warm_depth <= cold_depth * 1.05,
+        "warm start must not sink deeper: warm {warm_depth} vs cold {cold_depth}"
+    );
+    assert!(
+        warm_residual <= 0.5 * cold_residual,
+        "warm start must cut residual motion by half: warm {warm_residual} vs cold {cold_residual}"
+    );
+    assert!(
+        warm_depth < 5.0e-3,
+        "warm start must keep the box out of the terrain, depth {warm_depth}"
+    );
     Ok(())
 }

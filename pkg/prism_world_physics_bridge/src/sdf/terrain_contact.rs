@@ -24,8 +24,15 @@
 //! # Key space
 //!
 //! Every staged contact lands in [`SdfContactKey`](crate::SdfContactKey) with
-//! `sphere = SDF_TERRAIN_ORDINAL_BASE + triangle` and `feature = point index
-//! inside the manifold`. The field, box, and pair channels all use `0..2^20`
+//! `sphere = SDF_TERRAIN_ORDINAL_BASE + rank` and `feature = point index
+//! inside the manifold`, where `rank` is the position of the triangle in the
+//! canonical geometry order the batch derives at build time (see
+//! [`SdfTerrainContactBatch::new`]). Deriving the ordinal from geometry rather
+//! than from the caller's triangle order makes two facts true at once: a
+//! permuted triangle table produces the same keys, so a terrain edit that only
+//! reorders triangles keeps warm-starting, and two runs over the same geometry
+//! staged in different orders remain bit-identical. The field, box, and pair
+//! channels all use `0..2^20`
 //! for their ordinal slot, since those ordinals are per-call counts bounded by
 //! the per-tick contact budget, so a terrain contact can never alias a field or
 //! pair contact. That matters because terrain reuses the cache's warm-starting,
@@ -86,6 +93,12 @@ const SDF_TERRAIN_DEDUPE_NORMAL_DOT: f64 = 0.9;
 
 /// Micrometre-to-metre conversion for the quantised shape parameters.
 const SDF_TERRAIN_UM_TO_M: f64 = 1.0e-6;
+
+/// One whole unit in the `Q16.16` fixed-point format the box path uses.
+const SDF_TERRAIN_ONE_Q16: i32 = 1 << 16;
+
+/// Millimetres per metre, for converting a box radius to micrometres.
+const SDF_TERRAIN_MM_TO_M: f64 = 1.0e-3;
 
 /// Barycentric slack when testing whether a projection lands inside a triangle.
 const SDF_TERRAIN_BARYCENTRIC_SLACK: f64 = 1.0e-9;
@@ -211,6 +224,13 @@ pub struct SdfTerrainBatchLimits {
     pub max_contacts: usize,
     /// Maximum triangle queries one `generate` call may run.
     pub max_queries: usize,
+    /// Maximum terrain vertices one `generate` call may read.
+    ///
+    /// Each triangle query reads three vertices, so this is three times the
+    /// query budget when the two are sized together; keeping them separate lets
+    /// a caller bound vertex traffic (cache lines touched) independently of the
+    /// triangle-query budget.
+    pub max_vertices: usize,
     /// Maximum work units one `generate` call may spend.
     pub max_work: usize,
 }
@@ -224,6 +244,7 @@ impl SdfTerrainBatchLimits {
         max_points_per_triangle: usize,
         max_contacts: usize,
         max_queries: usize,
+        max_vertices: usize,
         max_work: usize,
     ) -> Self {
         Self {
@@ -232,6 +253,7 @@ impl SdfTerrainBatchLimits {
             max_points_per_triangle,
             max_contacts,
             max_queries,
+            max_vertices,
             max_work,
         }
     }
@@ -239,7 +261,15 @@ impl SdfTerrainBatchLimits {
 
 impl Default for SdfTerrainBatchLimits {
     fn default() -> Self {
-        Self::new(64, 1 << 16, MAX_MANIFOLD_POINTS, 256, 1 << 14, 1 << 20)
+        Self::new(
+            64,
+            1 << 16,
+            MAX_MANIFOLD_POINTS,
+            256,
+            1 << 14,
+            3 * (1 << 14),
+            1 << 20,
+        )
     }
 }
 
@@ -346,6 +376,13 @@ pub enum SdfTerrainContactError {
         /// Maximum accepted.
         limit: usize,
     },
+    /// The batch would read more than [`SdfTerrainBatchLimits::max_vertices`].
+    VertexLimitExceeded {
+        /// Number of vertices required.
+        required: usize,
+        /// Maximum accepted.
+        limit: usize,
+    },
     /// The batch would spend more than [`SdfTerrainBatchLimits::max_work`].
     WorkLimitExceeded {
         /// Work units required.
@@ -397,7 +434,9 @@ pub struct SdfTerrainContact {
 impl SdfTerrainContact {
     /// The `sphere` slot this manifold must be staged under.
     ///
-    /// Always `SDF_TERRAIN_ORDINAL_BASE + triangle`.
+    /// Always `SDF_TERRAIN_ORDINAL_BASE + rank`, where `rank` is the triangle's
+    /// position in the canonical geometry order, so the slot is independent of
+    /// the order the caller listed the triangles in.
     #[must_use]
     pub const fn ordinal(&self) -> u32 {
         self.ordinal
@@ -433,12 +472,21 @@ pub struct SdfTerrainBatchReport {
     pub triangles_tested: usize,
     /// Triangles that reached the narrow phase.
     pub queries: usize,
+    /// Terrain vertices read by the narrow phase, three per query.
+    pub vertices: usize,
     /// Work units spent.
     pub work: usize,
     /// Duplicate points merged into a neighbour.
     pub deduped: usize,
     /// Deepest penetration published, in metres.
     pub max_penetration_m: f32,
+    /// Box bodies skipped because they sat entirely beneath the terrain.
+    ///
+    /// Terrain contact is one-sided, so a contact for such a body would push it
+    /// up through the surface. The batch suppresses those contacts, counts the
+    /// body here, and leaves the state visible to the caller instead of silently
+    /// publishing a wrong-direction manifolds.
+    pub boxes_below_terrain: usize,
 }
 
 /// Reusable terrain triangle contact generator.
@@ -492,6 +540,7 @@ impl SdfTerrainContactBatch {
             || limits.max_triangles == 0
             || limits.max_contacts == 0
             || limits.max_queries == 0
+            || limits.max_vertices == 0
             || limits.max_work == 0
         {
             return Err(SdfTerrainContactError::InvalidLimits);
@@ -540,24 +589,14 @@ impl SdfTerrainContactBatch {
             });
         }
 
-        let mut cached = Vec::new();
-        cached
+        let mut built = Vec::new();
+        built
             .try_reserve_exact(triangles.triangle_count())
             .map_err(|_| SdfTerrainContactError::AllocationFailed)?;
         for (index, corners) in triangles.indices().iter().enumerate() {
             let ordinal =
                 u32::try_from(index).map_err(|_| SdfTerrainContactError::ArithmeticOverflow)?;
             let triangle = build_triangle(ordinal, corners, &triangles)?;
-            cached.push(triangle);
-        }
-
-        let mut material_stream = Vec::new();
-        material_stream
-            .try_reserve_exact(cached.len())
-            .map_err(|_| SdfTerrainContactError::AllocationFailed)?;
-        for index in 0..cached.len() {
-            let triangle =
-                u32::try_from(index).map_err(|_| SdfTerrainContactError::ArithmeticOverflow)?;
             let entry = materials.get(index).copied().flatten();
             if let Some(material) = entry
                 && (!material.static_friction.is_finite()
@@ -567,9 +606,32 @@ impl SdfTerrainContactBatch {
                     || material.dynamic_friction < 0.0
                     || material.restitution < 0.0)
             {
-                return Err(SdfTerrainContactError::InvalidMaterial { triangle });
+                return Err(SdfTerrainContactError::InvalidMaterial { triangle: ordinal });
             }
-            material_stream.push(entry);
+            built.push(OrderedTriangle {
+                key: triangle_order_key(&triangle, entry),
+                triangle,
+                material: entry,
+            });
+        }
+
+        // Canonical geometry order. Every component of the key is derived from
+        // the triangle itself (its corners, its unit normal, and its material),
+        // never from the caller's index, so permuting the triangle table
+        // permutes `built` without changing the sorted sequence.
+        built.sort_unstable_by_key(|entry| entry.key);
+
+        let mut cached = Vec::new();
+        cached
+            .try_reserve_exact(built.len())
+            .map_err(|_| SdfTerrainContactError::AllocationFailed)?;
+        let mut material_stream = Vec::new();
+        material_stream
+            .try_reserve_exact(built.len())
+            .map_err(|_| SdfTerrainContactError::AllocationFailed)?;
+        for entry in built {
+            cached.push(entry.triangle);
+            material_stream.push(entry.material);
         }
 
         let mut sorted = bodies;
@@ -710,6 +772,10 @@ impl SdfTerrainContactBatch {
             let bounds = placed_bounds(&placed);
             let diagonal = bounds_diagonal(&bounds);
             let span_start = points.len();
+            let mut below = BelowTerrainProbe::new(match &placed {
+                SdfPairEndpoint::Box(shape) => quantise_um(box_radius_m(shape)),
+                _ => 0,
+            });
             for (index, triangle) in triangles.iter().enumerate() {
                 if cull {
                     charge(
@@ -730,6 +796,13 @@ impl SdfTerrainContactBatch {
                         limit: limits.max_queries,
                     });
                 }
+                report.vertices += 3;
+                if report.vertices > limits.max_vertices {
+                    return Err(SdfTerrainContactError::VertexLimitExceeded {
+                        required: report.vertices,
+                        limit: limits.max_vertices,
+                    });
+                }
                 charge(
                     &mut report.work,
                     SDF_TERRAIN_WORK_PER_QUERY,
@@ -745,7 +818,7 @@ impl SdfTerrainContactBatch {
                         capsule_triangle(capsule, triangle, ordinal, points);
                     }
                     SdfPairEndpoint::Box(shape) => {
-                        box_triangle(shape, triangle, ordinal, points)?;
+                        box_triangle(shape, triangle, ordinal, &mut below, points);
                     }
                 }
                 if points.len() > limits.max_contacts {
@@ -754,6 +827,12 @@ impl SdfTerrainContactBatch {
                         limit: limits.max_contacts,
                     });
                 }
+            }
+
+            if below.entirely_below() {
+                points.truncate(span_start);
+                report.boxes_below_terrain += 1;
+                continue;
             }
 
             let removed = {
@@ -812,6 +891,70 @@ struct TerrainPoint {
     point_a: [f64; 3],
     point_b: [f64; 3],
     penetration: f64,
+}
+
+/// A built triangle plus the geometry-only key that orders it.
+///
+/// The key deliberately excludes the caller's triangle index: it is the tuple
+/// compared by [`SdfTerrainContactBatch::new`] to derive the canonical rank the
+/// contact key uses, and excluding the index is what makes a permuted triangle
+/// table produce the same ranks.
+struct OrderedTriangle {
+    key: TriangleOrderKey,
+    triangle: TerrainTriangle,
+    material: Option<SdfContactMaterial>,
+}
+
+/// Total order over triangle geometry: quantised corners, unit normal, and the
+/// per-triangle material.
+///
+/// Corners are listed in winding order, so two triangles with the same corner
+/// set but opposite winding (and therefore opposite normals) order differently.
+/// The material is part of the key because two coincident triangles that carry
+/// different friction laws must still be ordered without consulting the input
+/// order.
+type TriangleOrderKey = ([i64; 9], [i32; 3], [u32; 4]);
+
+/// Orders a built triangle by geometry alone.
+fn triangle_order_key(
+    triangle: &TerrainTriangle,
+    material: Option<SdfContactMaterial>,
+) -> TriangleOrderKey {
+    let mut corners = [0i64; 9];
+    for (corner, position) in triangle.corners.iter().enumerate() {
+        for (axis, &value) in position.iter().enumerate() {
+            corners[corner * 3 + axis] = quantise_um(value);
+        }
+    }
+    let normal = [
+        quantise_q16(triangle.normal[0]),
+        quantise_q16(triangle.normal[1]),
+        quantise_q16(triangle.normal[2]),
+    ];
+    let material = match material {
+        Some(material) => [
+            1,
+            material.static_friction.to_bits(),
+            material.dynamic_friction.to_bits(),
+            material.restitution.to_bits(),
+        ],
+        None => [0; 4],
+    };
+    (corners, normal, material)
+}
+
+/// Rounds a metre value onto the micrometre grid, half away from zero.
+///
+/// This is the only place a terrain vertex leaves `f32`: every decision below
+/// reads the integer micrometre corners, so the contact geometry is a pure
+/// function of the quantised input.
+fn quantise_um(value: f64) -> i64 {
+    (value * 1.0e6).round() as i64
+}
+
+/// Quantises a unit-vector component to `Q16.16`, rounding half away from zero.
+fn quantise_q16(value: f64) -> i32 {
+    (value * f64::from(SDF_TERRAIN_ONE_Q16)).round() as i32
 }
 
 fn build_triangle(
@@ -1189,14 +1332,335 @@ fn capsule_triangle(
     });
 }
 
+/// A terrain triangle on the integer grid the box path decides on.
+///
+/// Corners are integer micrometres and the normal is `Q16.16`, the same
+/// quantisation [`SdfFixedBasis`](crate::SdfFixedBasis) uses for box
+/// orientation. Every box predicate below reads only these integers and keeps
+/// its intermediates in `i128`, so a box contact is a pure function of the
+/// quantised triangle geometry and the quantised box pose: no `f64` rounding
+/// takes part in a decision. The `f64` triangle is still used for the pre-filter
+/// bounds and for the published normal, which is copied through unchanged.
+struct TriangleI {
+    corners: [[i64; 3]; 3],
+    normal: [i32; 3],
+}
+
+impl TriangleI {
+    fn new(triangle: &TerrainTriangle) -> Self {
+        let mut corners = [[0i64; 3]; 3];
+        for (corner, position) in triangle.corners.iter().enumerate() {
+            for (axis, &value) in position.iter().enumerate() {
+                corners[corner][axis] = quantise_um(value);
+            }
+        }
+        Self {
+            corners,
+            normal: [
+                quantise_q16(triangle.normal[0]),
+                quantise_q16(triangle.normal[1]),
+                quantise_q16(triangle.normal[2]),
+            ],
+        }
+    }
+}
+
+/// Accumulates whether a box body sits entirely beneath the queried terrain.
+///
+/// Terrain contact is one-sided: the manifold normal is the triangle normal, so
+/// a box that has tunnelled below the surface would be pushed up *through* the
+/// terrain. The batch therefore recognises that state and reports it in
+/// [`SdfTerrainBatchReport::boxes_below_terrain`] instead of publishing the
+/// wrong-direction contacts. The predicate is exact and integer: the body is
+/// entirely below a triangle plane once its centre is below that plane by more
+/// than the box bounding radius, which puts every point of the box below the
+/// plane. The probe is only "entirely below" when that holds for *every*
+/// triangle the body queried, so a box that straddles a cliff edge still takes
+/// the normal path.
+struct BelowTerrainProbe {
+    radius_um: i64,
+    queried: usize,
+    any_shallow: bool,
+}
+
+impl BelowTerrainProbe {
+    fn new(radius_um: i64) -> Self {
+        Self {
+            radius_um,
+            queried: 0,
+            any_shallow: false,
+        }
+    }
+
+    fn observe(&mut self, triangle: &TriangleI, centre: [i64; 3]) {
+        self.queried += 1;
+        if signed_distance_um(triangle, centre) >= -self.radius_um {
+            self.any_shallow = true;
+        }
+    }
+
+    const fn entirely_below(&self) -> bool {
+        self.queried != 0 && !self.any_shallow
+    }
+}
+
+/// Rounds `value / divisor` to nearest, halves away from zero, with `divisor > 0`.
+fn div_round(value: i128, divisor: i128) -> i128 {
+    if value >= 0 {
+        (value + divisor / 2) / divisor
+    } else {
+        -((-value + divisor / 2) / divisor)
+    }
+}
+
+/// `Q16.16` dot product against a micrometre vector, in `Q16.16 * um`.
+fn dot_q16_um(direction: [i32; 3], vector: [i64; 3]) -> i128 {
+    let mut sum = 0i128;
+    for axis in 0..3 {
+        sum += i128::from(direction[axis]) * i128::from(vector[axis]);
+    }
+    sum
+}
+
+/// Signed distance from `point` to the triangle plane, in micrometres.
+///
+/// Positive is the side the normal points to, i.e. above the terrain.
+fn signed_distance_um(triangle: &TriangleI, point: [i64; 3]) -> i64 {
+    let relative = [
+        point[0] - triangle.corners[0][0],
+        point[1] - triangle.corners[0][1],
+        point[2] - triangle.corners[0][2],
+    ];
+    div_round(
+        dot_q16_um(triangle.normal, relative),
+        i128::from(SDF_TERRAIN_ONE_Q16),
+    ) as i64
+}
+
+/// Moves `point` onto the triangle plane along the unit normal, in micrometres.
+fn project_onto_plane_um(triangle: &TriangleI, point: [i64; 3]) -> [i64; 3] {
+    let signed = signed_distance_um(triangle, point);
+    let mut projected = point;
+    for axis in 0..3 {
+        let offset = div_round(
+            i128::from(triangle.normal[axis]) * i128::from(signed),
+            i128::from(SDF_TERRAIN_ONE_Q16),
+        );
+        projected[axis] = point[axis] - offset as i64;
+    }
+    projected
+}
+
+/// `true` when `point` projects inside the triangle, allowing 1 um of edge slack.
+///
+/// The test drops the dominant normal axis and runs three half-plane tests on
+/// the remaining two coordinates. The slack is one micrometre measured
+/// perpendicular to each edge, expressed as `|edge|_1` area units, so the answer
+/// is stable for a point sitting exactly on a shared edge without leaking far
+/// outside the triangle.
+fn point_in_triangle_um(point: [i64; 3], triangle: &TriangleI) -> bool {
+    let mut axis = 0;
+    let mut widest = triangle.normal[0].unsigned_abs();
+    for candidate in 1..3 {
+        let width = triangle.normal[candidate].unsigned_abs();
+        if width > widest {
+            widest = width;
+            axis = candidate;
+        }
+    }
+    let (first, second) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let corner = |index: usize| {
+        (
+            triangle.corners[index][first],
+            triangle.corners[index][second],
+        )
+    };
+    let a = corner(0);
+    let b = corner(1);
+    let c = corner(2);
+    let edge = |from: (i64, i64), to: (i64, i64)| (to.0 - from.0, to.1 - from.1);
+    let area = cross_2d(edge(a, b), edge(a, c));
+    if area == 0 {
+        return false;
+    }
+    let orientation = if area > 0 { 1 } else { -1 };
+    let origin = (point[first], point[second]);
+    for (from, to) in [(a, b), (b, c), (c, a)] {
+        let side = edge(from, to);
+        let offset = edge(from, origin);
+        let outside = cross_2d(side, offset) * orientation;
+        let slack = (side.0.abs() + side.1.abs()).max(1);
+        if outside < -i128::from(slack) {
+            return false;
+        }
+    }
+    true
+}
+
+fn cross_2d(first: (i64, i64), second: (i64, i64)) -> i128 {
+    i128::from(first.0) * i128::from(second.1) - i128::from(first.1) * i128::from(second.0)
+}
+
+/// Half extents of a box in metres.
+fn box_extents_m(shape: &SdfPairBox) -> [f64; 3] {
+    let half = shape.half_extents_mm();
+    [
+        f64::from(half[0]) * SDF_TERRAIN_MM_TO_M,
+        f64::from(half[1]) * SDF_TERRAIN_MM_TO_M,
+        f64::from(half[2]) * SDF_TERRAIN_MM_TO_M,
+    ]
+}
+
+/// Bounding radius of a box in metres.
+fn box_radius_m(shape: &SdfPairBox) -> f64 {
+    let extents = box_extents_m(shape);
+    (extents[0] * extents[0] + extents[1] * extents[1] + extents[2] * extents[2]).sqrt()
+}
+
+/// The eight box corners in metres, in `(-x,-y,-z)` to `(+x,+y,+z)` order.
+///
+/// The pre-filter needs the world-space AABB of the box, so this stays in
+/// `f64`; the narrow phase uses [`box_corners_um`] on the integer grid instead.
+fn box_corners(shape: &SdfPairBox, columns: &[[f64; 3]; 3], centre: [f64; 3]) -> [[f64; 3]; 8] {
+    let extents = box_extents_m(shape);
+    let mut corners = [[0.0f64; 3]; 8];
+    let mut index = 0;
+    for x in [extents[0], -extents[0]] {
+        for y in [extents[1], -extents[1]] {
+            for z in [extents[2], -extents[2]] {
+                let local = [x, y, z];
+                for axis in 0..3 {
+                    let mut corner = centre[axis];
+                    for column in 0..3 {
+                        corner += columns[column][axis] * local[column];
+                    }
+                    corners[index][axis] = corner;
+                }
+                index += 1;
+            }
+        }
+    }
+    corners
+}
+
+/// Box corners on the integer grid, in the same order as [`box_corners`].
+fn box_corners_um(shape: &SdfPairBox) -> [[i64; 3]; 8] {
+    let extents = shape.half_extents_um();
+    let centre = shape.center_um();
+    let columns = shape.basis().columns();
+    let mut corners = [[0i64; 3]; 8];
+    let mut index = 0;
+    for x in [extents[0], -extents[0]] {
+        for y in [extents[1], -extents[1]] {
+            for z in [extents[2], -extents[2]] {
+                let local = [x, y, z];
+                for axis in 0..3 {
+                    let mut corner = centre[axis];
+                    for column in 0..3 {
+                        corner += div_round(
+                            i128::from(columns[column][axis]) * i128::from(local[column]),
+                            i128::from(SDF_TERRAIN_ONE_Q16),
+                        ) as i64;
+                    }
+                    corners[index][axis] = corner;
+                }
+                index += 1;
+            }
+        }
+    }
+    corners
+}
+
+/// Box coordinates of `point`, in micrometres along each box axis.
+fn box_local_um(shape: &SdfPairBox, point: [i64; 3]) -> [i64; 3] {
+    let centre = shape.center_um();
+    let columns = shape.basis().columns();
+    let relative = [
+        point[0] - centre[0],
+        point[1] - centre[1],
+        point[2] - centre[2],
+    ];
+    let mut local = [0i64; 3];
+    for (axis, slot) in local.iter_mut().enumerate() {
+        *slot = div_round(
+            dot_q16_um(columns[axis], relative),
+            i128::from(SDF_TERRAIN_ONE_Q16),
+        ) as i64;
+    }
+    local
+}
+
+/// `true` when `local` lies strictly inside the box half extents.
+fn inside_box_um(shape: &SdfPairBox, local: [i64; 3]) -> bool {
+    let half = shape.half_extents_um();
+    (0..3).all(|axis| local[axis].abs() < half[axis])
+}
+
+/// Distance along a local box direction to the box face it leaves through.
+///
+/// The direction is `Q16.16` in box-local axes and the result is micrometres.
+/// `None` means the ray never leaves the box, which can only happen for a
+/// zero-length direction and is treated as "no class-2 point".
+fn box_exit_um(shape: &SdfPairBox, local: [i64; 3], direction: [i32; 3]) -> Option<i64> {
+    let half = shape.half_extents_um();
+    let mut distance: Option<i64> = None;
+    for axis in 0..3 {
+        let component = direction[axis];
+        if component.unsigned_abs() <= 1 {
+            continue;
+        }
+        let face = if component > 0 {
+            half[axis]
+        } else {
+            -half[axis]
+        };
+        let candidate = div_round(
+            i128::from(face - local[axis]) * i128::from(SDF_TERRAIN_ONE_Q16),
+            i128::from(component),
+        ) as i64;
+        if candidate <= 0 {
+            continue;
+        }
+        distance = Some(distance.map_or(candidate, |current| current.min(candidate)));
+    }
+    distance
+}
+
+/// Narrow phase between one oriented box and one terrain triangle.
+///
+/// Two candidate families are generated per triangle, and only these two:
+///
+/// * **Class 1, corner-on-face:** each of the eight box corners whose signed
+///   distance to the triangle plane is negative and whose projection lands
+///   inside the triangle contributes one point, with the projection as the
+///   terrain witness and the corner as the body witness. Penetration is the
+///   corner depth.
+/// * **Class 2, corner-in-box:** each of the three triangle corners strictly
+///   inside the box contributes one point, with the corner as the terrain
+///   witness and the point where the triangle normal leaves the box as the body
+///   witness. Penetration is the exit distance.
+///
+/// So the *sampling policy* is explicit and assertable: at most eight class-1
+/// candidates plus three class-2 candidates per triangle per box per tick, and
+/// the batch then keeps at most
+/// [`SdfTerrainBatchLimits::max_points_per_triangle`] of them by depth. A
+/// triangle whose plane the box does not cross produces no candidate at all,
+/// and a box corner exactly on the plane is *not* penetrating (the predicate is
+/// strict), so exact tangency publishes zero contacts instead of a zero-depth
+/// one.
 fn box_triangle(
     shape: &SdfPairBox,
     triangle: &TerrainTriangle,
     ordinal: u32,
+    probe: &mut BelowTerrainProbe,
     points: &mut Vec<TerrainPoint>,
-) -> Result<(), SdfTerrainContactError> {
-    let columns = shape.basis().to_f64();
-    let centre = shape.center_m();
+) {
+    let integer = TriangleI::new(triangle);
+    probe.observe(&integer, shape.center_um());
     let mut candidate = TerrainPoint {
         triangle: ordinal,
         normal: triangle.normal,
@@ -1205,104 +1669,66 @@ fn box_triangle(
         penetration: 0.0,
     };
 
-    // Class 1: a box corner pushed below the triangle plane.
-    for corner in box_corners(shape, &columns, centre) {
-        let signed = dot(sub(corner, triangle.corners[0]), triangle.normal);
-        if !signed.is_finite() || signed >= 0.0 {
+    for corner in box_corners_um(shape) {
+        let signed = signed_distance_um(&integer, corner);
+        if signed >= 0 {
             continue;
         }
-        let projection = sub(corner, scale(triangle.normal, signed));
-        if !point_in_triangle(projection, triangle) {
+        let projection = project_onto_plane_um(&integer, corner);
+        if !point_in_triangle_um(projection, &integer) {
             continue;
         }
-        candidate.point_a = projection;
-        candidate.point_b = corner;
-        candidate.penetration = -signed;
+        candidate.point_a = vec_um_to_m(projection);
+        candidate.point_b = vec_um_to_m(corner);
+        candidate.penetration = signed.unsigned_abs() as f64 * SDF_TERRAIN_UM_TO_M;
         points.push(candidate);
     }
 
-    // Class 2: a triangle corner buried inside the box.
-    for corner in triangle.corners {
-        let local = [
-            dot(corner, columns[0]) - dot(centre, columns[0]),
-            dot(corner, columns[1]) - dot(centre, columns[1]),
-            dot(corner, columns[2]) - dot(centre, columns[2]),
-        ];
-        if !inside_box(shape, &local) {
+    let columns = shape.basis().columns();
+    for corner in integer.corners {
+        let local = box_local_um(shape, corner);
+        if !inside_box_um(shape, local) {
             continue;
         }
-        let direction = [
-            -dot(triangle.normal, columns[0]),
-            -dot(triangle.normal, columns[1]),
-            -dot(triangle.normal, columns[2]),
-        ];
-        let Some(exit) = box_exit_distance(shape, &local, &direction) else {
+        let mut direction = [0i32; 3];
+        for axis in 0..3 {
+            direction[axis] = div_round(
+                -dot_q16_um(
+                    integer.normal,
+                    [
+                        i64::from(columns[axis][0]),
+                        i64::from(columns[axis][1]),
+                        i64::from(columns[axis][2]),
+                    ],
+                ),
+                i128::from(SDF_TERRAIN_ONE_Q16),
+            ) as i32;
+        }
+        let Some(exit) = box_exit_um(shape, local, direction) else {
             continue;
         };
-        if !exit.is_finite() || exit <= 0.0 {
-            continue;
+        let mut exit_point = corner;
+        for axis in 0..3 {
+            exit_point[axis] = corner[axis]
+                - div_round(
+                    i128::from(integer.normal[axis]) * i128::from(exit),
+                    i128::from(SDF_TERRAIN_ONE_Q16),
+                ) as i64;
         }
-        candidate.point_a = corner;
-        candidate.point_b = sub(corner, scale(triangle.normal, exit));
-        candidate.penetration = exit;
+        candidate.point_a = vec_um_to_m(corner);
+        candidate.point_b = vec_um_to_m(exit_point);
+        candidate.penetration = exit as f64 * SDF_TERRAIN_UM_TO_M;
         points.push(candidate);
     }
-    Ok(())
 }
 
-fn box_corners(shape: &SdfPairBox, columns: &[[f64; 3]; 3], centre: [f64; 3]) -> [[f64; 3]; 8] {
-    let half = shape.half_extents_mm();
-    let extents = [
-        f64::from(half[0]) * 1.0e-3,
-        f64::from(half[1]) * 1.0e-3,
-        f64::from(half[2]) * 1.0e-3,
-    ];
-    let mut corners = [[0.0f64; 3]; 8];
-    let mut index = 0;
-    for x in [extents[0], -extents[0]] {
-        for y in [extents[1], -extents[1]] {
-            for z in [extents[2], -extents[2]] {
-                let local = [x, y, z];
-                let mut corner = centre;
-                for axis in 0..3 {
-                    let offset = columns[0][axis] * local[0]
-                        + columns[1][axis] * local[1]
-                        + columns[2][axis] * local[2];
-                    corner[axis] += offset;
-                }
-                corners[index] = corner;
-                index += 1;
-            }
-        }
-    }
-    corners
-}
-
-fn inside_box(shape: &SdfPairBox, local: &[f64; 3]) -> bool {
-    let half = shape.half_extents_mm();
-    (0..3).all(|axis| {
-        let extent = f64::from(half[axis]) * 1.0e-3;
-        local[axis].abs() < extent
-    })
-}
-
-fn box_exit_distance(shape: &SdfPairBox, local: &[f64; 3], direction: &[f64; 3]) -> Option<f64> {
-    let half = shape.half_extents_mm();
-    let mut distance: Option<f64> = None;
-    for axis in 0..3 {
-        let component = direction[axis];
-        if component.abs() <= SDF_TERRAIN_TINY {
-            continue;
-        }
-        let extent = f64::from(half[axis]) * 1.0e-3;
-        let face = if component > 0.0 { extent } else { -extent };
-        let candidate = (face - local[axis]) / component;
-        if candidate <= SDF_TERRAIN_TINY {
-            continue;
-        }
-        distance = Some(distance.map_or(candidate, |current| current.min(candidate)));
-    }
-    distance
+/// Converts one integer micrometre point to metres.
+fn vec_um_to_m(point: [i64; 3]) -> [f64; 3] {
+    [
+        point[0] as f64 * SDF_TERRAIN_UM_TO_M,
+        point[1] as f64 * SDF_TERRAIN_UM_TO_M,
+        point[2] as f64 * SDF_TERRAIN_UM_TO_M,
+    ]
 }
 
 fn segment_triangle_crossing(
