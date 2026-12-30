@@ -28,6 +28,8 @@ mod crdt;
 #[cfg(feature = "std")]
 mod durable;
 mod hash;
+#[cfg(feature = "std")]
+mod journal_segments;
 mod log;
 mod scene;
 mod scene_codec;
@@ -52,6 +54,12 @@ pub use durable::{
     MAX_REPLAY_BATCH,
 };
 pub use hash::{checksum32, hash64};
+#[cfg(feature = "std")]
+pub use journal_segments::{
+    PruneOutcome, ReplayPlan, SegmentError, SegmentLimits, SegmentMeta, SegmentRecovery,
+    SegmentRecoveryReason, SegmentWorldReport, SegmentedJournal, SegmentedWorld,
+    DEFAULT_SEGMENT_LIMITS, SEGMENT_HEADER_LEN,
+};
 pub use log::{AppendOnlyLog, LogError, ObjectLogIter};
 pub use scene::{
     EntityBinding, InstanceVariant, LocalInstanceId, RestoredSceneResidency, SceneBudgetKind,

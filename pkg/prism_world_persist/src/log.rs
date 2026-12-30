@@ -75,6 +75,22 @@ impl AppendOnlyLog {
         }
     }
 
+    /// Creates an empty log whose first transaction must have `sequence`.
+    ///
+    /// Segmented recovery uses this to skip history a checkpoint already
+    /// covers: records below `sequence` are verified but never materialized,
+    /// and the first appended transaction must still follow the journal tail
+    /// exactly.
+    pub const fn starting_at(sequence: u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            object_index: BTreeMap::new(),
+            transaction_ids: BTreeSet::new(),
+            next_sequence: sequence,
+            last_clock: None,
+        }
+    }
+
     /// Appends a transaction after validating uniqueness, sequence, clock,
     /// and field data. No mutation occurs when validation fails.
     pub fn append(&mut self, transaction: Transaction) -> Result<(), LogError> {
