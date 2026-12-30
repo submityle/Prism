@@ -454,6 +454,22 @@ pub struct NestedSlot {
 
 证据（`pkg/prism_scene/text/unit/nested_cascade.rs`）：3 棵链式树逐棵 spawn 共 9 次 `provider.template()` 读，resolver 对 3 个唯一身份只读 3 次、二次 `resolve` 返回同一 `Arc`，用该产物刷新时模板读为 0；改写 tree1 的实例状态后 `variant_targets == [1]`，刷新后 `entity_count` 不变、tree0/tree2 的实体与组件快照逐位相等、tree1 旧实体全部消失且新根带新状态；批量在第 2 棵 stage 失败时（4 轮重复）三棵旧树逐个可解析、`entity_count` 不变、旧句柄仍可 `despawn_tree` 回收 18 个实体，串行运行时泄漏计数增量恰为 `(0, 0)`；`max_instances = 8 < 9` 与 `max_depth = 1` 都在 stage 前被拒且世界零改动。
 
+### 9.5 稳定实体原地更新与 typed component 迁移
+
+9.4 的级联刷新仍然是「重建」：新树的 `Entity` 全是新的。只要树的**形状**没变，这个代价就是不必要的 —— 模板改了列值、加了一个组件、删了一个组件，都不应该作废外部子系统手里那张 `Entity` 表。v0.8.0 补上第二条路径：
+
+- **原地更新**（`update_instance_in_place`）：声明布局必须就是 live 布局（组件集合逐 id 相等；声明了 `pairs` 时关系对逐项相等；archetype 无 shared binding），满足则逐 slot 改写列数据，`Entity` 的 id 与 generation 全部不变。
+- **typed 迁移**（`migrate_instance`）：允许布局变化。调用方按组件给迁移函数（`FnOnce(&World, Entity) -> Result<Vec<ComponentWrite>, MigrateError>`），函数只能读、不能写；写入集合必须恰好产出声明的目标布局（`(live ∪ produced) \ removed == declared`），少写或多写一个组件都会被 `LayoutNotProduced` 拒绝。
+- **树级批处理**（`update_scene_tree`）：按 slot 路径声明候选，一次调用同时产出 `InPlace` / `Migrated` / `Rebuilt` 三类结果与逐树明细（`EntityUpdateReport`），让上层能统计一次升级的代价。
+
+实现是 **prepare / apply 两段**：所有布局校验与所有迁移函数都在 `&World` 上跑完，之后才写第一个组件。因此「失败即世界零改动」不是靠回滚能力换来的，而是因为失败发生时世界根本没被写过 —— 旧树、旧实体、`entity_count()`、archetype 分配、`abandoned_nested_stage_leaks()` 全部逐位不变。apply 阶段在构造上不失败（写入返回值不被当作错误），只有 `LayoutNotApplied`（required components 顺带拉入了依赖组件）与 `ArchetypeMoved` 两条防御性断言会中断，并映射到 `EntityUpdateFailure::Invariant`、逆序 `discard` 已 stage 的世代。
+
+**结构不匹配一律拒绝，不「尽力而为」**：archetype 不同（`ArchetypeMismatch`）、组件集合不同（`ComponentSetMismatch`）、嵌套结构/深度不同（`NestedStructureMismatch` / `MissingNode`）都返回明确变体并把未改动的 `previous` 树交回。原因有三条，都不是保守：①重建会作废外部句柄，而这必须是**调用方**的决定 —— 静默重建等于在「成功」报告里混进一批死句柄，`rebuilt` 计数来自一个它没声明的操作；②缺组件时「补默认值」与「删掉旧值」两种自洽解释给出不同数据，模块没有信息选一个；③archetype 不同意味着兄弟集合或父子关系不同，按 local 顺序「尽量对上」地覆写列会写出类型合法但语义错位的数据，只能在很久以后表现为「树长得不对」。重建因此只在调用方显式声明 `CandidateKind::Rebuild` 时发生，且复用 9.4 之前的 stage-only 原语：同 guid 走 `stage_nested_replacement`（唯一 `commit` 顺带退休前代），换 guid 走 `stage_nested_tree` + `commit` + 显式退休旧子树，发布点仍是同一个 `commit`，所以「半新半旧」在时间轴上没有可观测点。重建后的新根用 `add_relation::<ChildOf>` 挂回**原来的父实体** —— 父实体因为同批的原地更新而身份不变，这正是把重建与更新放进同一批的价值。
+
+一个实现细节值得记下来：`ChildOf` 这类 fragmenting 关系**不在 `ComponentSet` 里**，只体现在 `archetype.relation_pairs()`。因此声明布局的组件列表不写 `ChildOf`，父子身份由 `pairs` 单独固定；反过来，迁移一个嵌套实例的根时声明布局必须包含 live 布局里的全部组件（`SceneInstance` 也在内），常规写法是 `live_layout(..).with_component(new_id)`。静默丢弃 `SceneInstance` 会让实例失去模板身份，所以 `LayoutNotProduced` 如实拒绝是对的。
+
+证据（`pkg/prism_scene/text/unit/entity_update.rs`，12 项）：原地更新后两 slot 的 `Entity::to_bits()` 与更新前逐位相同、`archetype_before == archetype_after`、外部表里的旧句柄仍取到新值（`Marker` 10→11 / 11→12）、`entity_count` 不变；迁移成功例 `Marker` 10→15、新增 `Health == 20`、`archetype_moved == 1` 而身份不变；迁移失败例（第二个 slot 返回 `MigrateError::new(7)`）第一个 slot 的合法改动也没落盘，两实体的 `to_bits()`、`archetype_id`、`entity_count`、泄漏计数逐项不变；三类不兼容各一例（组件集合 → `ComponentSetMismatch`、archetype 变体 → `ArchetypeMismatch`、候选声明 `[1,2,3]` vs live `[1,2]` → `NestedStructureMismatch`，另有 `[1,1]` → `MissingNode`）全部世界零改动；7 实体混合批次（根原地 / 子槽 1 迁移加 `Health` / 子槽 2 换 guid 重建）计数 `in_place=1, migrated=1, rebuilt=1`、`in_place_slots=1`、`migrated_slots=1`，旧重建子树 2 个实体全部退休、新根 `relation_targets::<ChildOf>` 恰为存活的父实体、`entity_count` 7→6、`instance_count() == 3`、泄漏计数不增长。
+
 ---
 
 ## 10. 序列化格式（架在 prism_asset 单文件资产包之上）
@@ -596,6 +612,8 @@ prism_asset 对 SceneTemplate 发 Modified:
 ### 13.3 变体与嵌套的级联热重载
 
 改基体 A → A 的变体 B、B 的实例、A 的嵌套引用方全部级联重建（按依赖图拓扑序，`prism_asset` 失效传播驱动）。单测对拍：改一个字段后，所有实例该字段更新、其余 override 字段不变。
+
+**形状未变的改法不必重建**：仅列值/组件集合演进时用 §9.5 的 `migrate_instance` / `update_scene_tree`，`Entity` 身份保留，外部持有的句柄继续有效；只有形状（archetype 变体、组件集合、嵌套结构）变了才转成重建，且必须由调用方显式声明。热重载路径「重建还是原地更新」的取舍由此变成一个可统计的决定：`EntityUpdateReport` 的 `in_place` / `migrated` / `rebuilt` 就是这次重载的升级代价账。
 
 ---
 

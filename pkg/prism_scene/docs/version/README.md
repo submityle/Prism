@@ -4,6 +4,7 @@
 
 | 版本 | 摘要 | 文档 |
 |---|---|---|
+| v0.8.0 | 稳定实体原地更新与 typed component 迁移：`update_instance_in_place` / `migrate_instance` / `update_scene_tree`；prepare(纯读)→apply(构造上不失败) 两段，迁移函数失败即世界零改动；`InPlace` / `Migrated` / `Rebuilt` 三类结果计数与逐树明细；结构不匹配一律显式拒绝，重建只在调用方声明 `CandidateKind::Rebuild` 时发生 | [v0.8.0.md](v0.8.0.md) |
 | v0.7.0 | 实例变体级联刷新：`ResolvedTemplate` / `NestedResolver` 一次解析、多棵同模板树复用；`CascadeScope` 三级判定；`variant_targets` 只挑出实例状态偏离的树；`refresh_cascade_tree(s)` 批量原子发布、跨树共享 budget 并在 stage 前 fail-closed | [v0.7.0.md](v0.7.0.md) |
 | v0.6.0 | stage-only 嵌套树原语：`stage_nested_tree` / `stage_nested_replacement` + `NestedTreeStage::commit` / `discard`；`replace_nested_typed` 与 `reload_invalidated_nested_trees` 改为内部复用该原语；`SceneTreeSpawn::instance_count`、`abandoned_nested_stage_leaks` 泄漏计数 | [v0.6.0.md](v0.6.0.md) |
 | v0.5.0 | PRST 模板列借用视图：`TemplateView` / `decode_template_view` / `spawn_from_view`；`decode_template` 与 `decode_plan` 退化为视图的 owned 物化薄封装；`InstantiateError` 新增 `InvalidTemplate` | [v0.5.0.md](v0.5.0.md) |

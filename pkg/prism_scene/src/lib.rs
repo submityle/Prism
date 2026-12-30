@@ -64,6 +64,8 @@ pub const SCENE_TEMPLATE_SCHEMA: u32 = 2;
 
 pub mod audio;
 pub mod cost;
+#[cfg(feature = "materialize")]
+pub mod entity_update;
 pub mod identity;
 pub mod identity_migration;
 pub mod instance;
@@ -101,6 +103,13 @@ pub mod template_view;
 
 pub use audio::AudioSourceNode;
 pub use cost::ScenePlanCost;
+#[cfg(feature = "materialize")]
+pub use entity_update::{
+    live_layout, migrate_instance, update_instance_in_place, update_scene_tree, CandidateKind,
+    ComponentWrite, EntityUpdateError, EntityUpdateFailure, EntityUpdateOutcome,
+    EntityUpdateReport, MigrateError, SlotClass, SlotDetail, SlotLayout, SlotUpdate,
+    TreeUpdateDetail, TypedUpdate, UpdateCandidate, UpdateClass, UpdateRequest,
+};
 pub use identity::{LocalEntityId, NameTable, PersistentId, PersistentIdBuilder};
 pub use identity_migration::{
     FieldIdentityMigration, FieldIdentityMigrationError, LocalEntityMigration,
@@ -262,6 +271,10 @@ mod audio_tests;
 #[cfg(test)]
 #[path = "../text/unit/cost.rs"]
 mod cost_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/entity_update.rs"]
+mod entity_update_tests;
 
 #[cfg(test)]
 #[path = "../text/unit/identity.rs"]
