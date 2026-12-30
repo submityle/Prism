@@ -31,6 +31,15 @@
 //!   subtree can then cross. Culling therefore never drops a light with a
 //!   positive contribution, which is what keeps the exact fallback bit-exact
 //!   and the sampled estimate unbiased.
+//! - **Area emitters.** [`LightTreeSource::for_area`] reduces a
+//!   [`AreaLightShape`] to the same four scalars: the bounding sphere covers the
+//!   whole emitter, `power` becomes the emitter's per-channel *emitted power*
+//!   (`max(r, g, b) * area`, the area-measured form of the punctual contract on
+//!   [`LightTreeSource::power`]), and the reach is [`UNBOUNDED_REACH`] because an
+//!   area emitter attenuates as `1/d²` with no cutoff. Neither alternative is
+//!   allowed: a finite window would let the traversal prune a light that still
+//!   contributes, and `influence_range == 0` would shrink the leaf to a point and
+//!   drop the light silently.
 //! - **Exact fallback.** The traversal collects the culled candidates first.
 //!   When at most `budget` survive, every light is returned once with weight
 //!   `1` — the many-light sum with zero variance, bit-for-bit the brute-force
@@ -52,12 +61,35 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::shadow_area::AreaLightShape;
+
 /// Maximum number of lights stored in one leaf block.
 ///
 /// This is the hierarchy's fan-out/leaf constant: splitting stops when a subset
 /// fits in one leaf. It is also the quantum the power-weighted median is
 /// snapped to, so `n` lights form about `n / 32` leaf blocks.
 pub const LIGHT_TREE_LEAF_SIZE: u32 = 32;
+
+/// Total reach recorded for a source that has no distance window at all.
+///
+/// An area emitter attenuates as `1/d²` with no cutoff, so there is no finite
+/// distance past which it stops contributing; [`LightTreeSource::for_area`]
+/// records this value as its `influence_range` instead of inventing one.
+///
+/// It is a finite sentinel rather than `f32::INFINITY` because everything the
+/// rest of the pipeline derives from a reach must stay finite: an AABB of
+/// `center ± UNBOUNDED_REACH` is still a finite box (the GPU twin rejects
+/// non-finite records), and the reach test `distance² > reach²` never fires
+/// because `UNBOUNDED_REACH²` overflows to `f32::INFINITY`. `f32` also drops the
+/// emitter radius when it is added to this value (`1e30 + 64 == 1e30`), which is
+/// exactly what [`LightTreeSource::has_bounded_reach`] tests for.
+///
+/// The one case this sentinel does not cover is a receiver further than
+/// `UNBOUNDED_REACH` from every light: there the AABB test culls again. That is
+/// not reachable for geometry a renderer holds in `f32` (eye space spans well
+/// under `1e15`), so the box is unbounded for every coordinate a scene can
+/// actually produce.
+pub const UNBOUNDED_REACH: f32 = 1.0e30;
 
 /// Floor on squared distance so a light (or a point on it) does not divide by
 /// zero. Same constant as [`super::stochastic`].
@@ -109,9 +141,160 @@ pub struct LightTreeSource {
     /// importance of a grazing light smaller than its un-attenuated
     /// contribution. A consumer that needs the bound must therefore query with
     /// a zero normal, which skips that factor (and the back-facing prune).
+    ///
+    /// **Area emitters.** An area emitter contributes an integral over its
+    /// surface, not a single `intensity / d²`, so the scalar that bounds any
+    /// channel's contribution is its per-channel *emitted power*:
+    /// `max(r, g, b) * area` ([`LightTreeSource::for_area`]). Multiplying by the
+    /// emitter's area is what keeps the contract: a delta emitter is the
+    /// area-1 case, and the evaluator's remaining factors (`cos_surface`,
+    /// `cos_source`, `visibility`, and the `1/N` sample weight summed over `N`
+    /// samples) are all `<= 1` per unit area. What the area form does *not*
+    /// preserve is the centre-distance form of the bound: with an extended
+    /// emitter the inverse square belongs to the distance to the *nearest point
+    /// of the emitter*, so [`LightTreeSource::radiance_bound`] subtracts the
+    /// emitter radius before dividing. [`light_importance`] keeps the centre
+    /// distance (a leaf cannot store two radii), which makes it a sampling
+    /// density for an area light rather than a bound; pruning stays sound
+    /// because an area source's reach is [`UNBOUNDED_REACH`].
     pub power: f32,
     /// Falloff reach beyond `radius` in world units, `>= 0`.
+    ///
+    /// `0` means "no falloff window beyond the light's own volume", i.e. the
+    /// reach *is* `radius` — the punctual case the app feeds in as
+    /// `light.range.max(0.0)`. [`UNBOUNDED_REACH`] means the opposite: the
+    /// light has no distance window at all and must never be pruned by
+    /// reachability ([`LightTreeSource::for_area`], and
+    /// [`LightTreeSource::has_bounded_reach`] to tell them apart).
     pub influence_range: f32,
+}
+
+impl LightTreeSource {
+    /// Source for an area emitter (`rect`, `disk` or `capsule`) that radiates
+    /// `radiance` per channel.
+    ///
+    /// The hierarchy stores one bounding sphere and one scalar per light, so an
+    /// area emitter has to be reduced to those without losing the upper-bound
+    /// property the punctual contract relies on:
+    ///
+    /// - **Sphere.** `center` is the midpoint of [`AreaLightShape::bounds`] and
+    ///   `radius` its half diagonal, so the sphere contains every point of the
+    ///   emitter (the box does, and a box fits in its own half-diagonal
+    ///   sphere). [`Self::radiance_bound`] subtracts that radius from the
+    ///   receiver's distance and is only sound because the sphere really
+    ///   contains the emitter.
+    /// - **Measure.** `power = max(r, g, b) * area`: the emitter's own
+    ///   per-channel emitted power, i.e. the punctual `max(r, g, b)` extended
+    ///   from a delta emitter (area 1) to an extended one. The evaluator
+    ///   accumulates `radiance * cos_surface * cos_source / d² * area / N` over
+    ///   `N` emitter samples, so `power / d_near²` bounds any channel.
+    /// - **Reach.** [`UNBOUNDED_REACH`]: an area emitter has no distance
+    ///   window, so a finite reach would let the traversal prune a light that
+    ///   still illuminates the point, and `influence_range == 0` would make the
+    ///   leaf reach exactly its centre and drop the light silently — the
+    ///   failure mode the app currently papers over by refusing a budget for any
+    ///   light with `range == 0`.
+    ///
+    /// Returns `None` when the shape is degenerate
+    /// ([`AreaLightShape::orthonormal`] rejects it), when `radiance` is
+    /// non-finite, or when the derived centre, radius or power would not be
+    /// finite — a build-time rejection the caller can report instead of a
+    /// hierarchy that silently mis-bounds a light. A fully dark emitter is
+    /// accepted with `f32::MIN_POSITIVE` power (the app's `source_for` does the
+    /// same for punctual lights) so a black light stays selectable rather than
+    /// disappearing from the tree.
+    ///
+    /// A capsule is measured as its axis segment: [`AreaLightShape`] has no tube
+    /// radius field, so both its bounds and its area ignore the tube (see
+    /// [`AreaLightShape::bounds`]). A caller whose capsule does carry a tube has
+    /// to expand the shape before handing it in; this type cannot express the
+    /// larger sphere.
+    #[must_use]
+    pub fn for_area(shape: &AreaLightShape, radiance: [f32; 3]) -> Option<Self> {
+        let shape = shape.orthonormal()?;
+        if !radiance.iter().all(|channel| channel.is_finite()) {
+            return None;
+        }
+        let (min, max) = shape.bounds();
+        let center = [
+            midpoint(min[0], max[0]),
+            midpoint(min[1], max[1]),
+            midpoint(min[2], max[2]),
+        ];
+        let half = [
+            (max[0] - min[0]) * 0.5,
+            (max[1] - min[1]) * 0.5,
+            (max[2] - min[2]) * 0.5,
+        ];
+        let radius = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt();
+        let peak = radiance[0].max(radiance[1]).max(radiance[2]).max(0.0);
+        let power = if peak > 0.0 {
+            peak * shape.area()
+        } else {
+            f32::MIN_POSITIVE
+        };
+        let finite = radius.is_finite()
+            && power.is_finite()
+            && center.iter().all(|value| value.is_finite());
+        if !finite {
+            return None;
+        }
+        Some(Self {
+            center,
+            radius,
+            power,
+            influence_range: UNBOUNDED_REACH,
+        })
+    }
+
+    /// Total reach: the radius of the sphere this source can illuminate.
+    ///
+    /// `radius + influence_range`, so a source with no distance window reads
+    /// back as [`UNBOUNDED_REACH`] (`f32` drops the emitter radius when it is
+    /// added to that value, which [`Self::has_bounded_reach`] relies on).
+    #[must_use]
+    pub fn light_extent(&self) -> f32 {
+        self.radius + self.influence_range
+    }
+
+    /// Whether this source stops illuminating at a finite distance.
+    ///
+    /// `false` means "no distance window": a traversal must not reject this
+    /// light by reachability and a consumer must not treat "outside the reach"
+    /// as "contributes nothing", because there is no outside.
+    #[must_use]
+    pub fn has_bounded_reach(&self) -> bool {
+        self.light_extent() < UNBOUNDED_REACH
+    }
+
+    /// Strict upper bound on any single channel's contribution at `point`,
+    /// for any receiver orientation.
+    ///
+    /// `power / max(d_near², 1e-4)` with `d_near = max(|p - center| - radius, 0)`,
+    /// the distance to the source's spherically bounded volume. For a punctual
+    /// source (`radius == 0`) this is exactly
+    /// `light_importance(point, [0, 0, 0], leaf)`, so the area contract is an
+    /// extension of the punctual one rather than a second rule.
+    ///
+    /// The `d_near` form is required, not cosmetic. An area emitter's
+    /// contribution is an integral over its surface, and near that surface the
+    /// inverse square diverges: no finite scalar `power` can bound
+    /// `power / d_centre²` there, because `d_centre / d_near` is unbounded. So
+    /// [`light_importance`] — which only knows the centre distance — is a
+    /// *sampling density* for an area light (positive everywhere the
+    /// contribution is, which is all an unbiased estimator needs) and this
+    /// method is the bound. Reachability pruning never needs the bound: an area
+    /// source's reach is [`UNBOUNDED_REACH`], so it is never culled, and the
+    /// bound only matters to a consumer that prunes on radiance instead.
+    #[must_use]
+    pub fn radiance_bound(&self, point: [f32; 3]) -> f32 {
+        let dx = point[0] - self.center[0];
+        let dy = point[1] - self.center[1];
+        let dz = point[2] - self.center[2];
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        let gap = (distance - self.radius).max(0.0);
+        self.power / (gap * gap).max(MIN_DISTANCE_SQ)
+    }
 }
 
 /// A light as stored in a leaf block.
@@ -126,6 +309,10 @@ pub struct LightTreeLeaf {
     /// Light center in world space.
     pub center: [f32; 3],
     /// Total influence radius (`radius + influence_range` of the source).
+    ///
+    /// [`UNBOUNDED_REACH`] when the source has no distance window
+    /// ([`LightTreeSource::has_bounded_reach`] is `false`), so a leaf alone
+    /// cannot tell the emitter radius back; the source is the record that can.
     pub radius: f32,
     /// Scalar power driving importance, `> 0`; `max(r, g, b)` of the emitter's
     /// radiance for a consumer that treats importance as a radiance bound (see
@@ -319,7 +506,16 @@ impl core::error::Error for LightTreeError {}
 
 /// Total reach of a source: its own radius plus its falloff range.
 fn light_extent(source: &LightTreeSource) -> f32 {
-    source.radius + source.influence_range
+    source.light_extent()
+}
+
+/// Midpoint that cannot overflow for finite endpoints.
+///
+/// `(min + max) * 0.5` can reach `f32::INFINITY` for two large same-sign
+/// corners; halving first keeps the result the same for every value the tree
+/// accepts.
+fn midpoint(min: f32, max: f32) -> f32 {
+    min * 0.5 + max * 0.5
 }
 
 fn validate_source(source: &LightTreeSource, light: u32) -> Result<(), LightTreeError> {

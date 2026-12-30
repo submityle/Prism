@@ -748,3 +748,356 @@ fn importance_uses_the_maximum_channel_not_the_luminance() {
         "a luminance power would under-bound the saturated channel"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Area emitters (rect / disk / capsule)
+// ---------------------------------------------------------------------------
+
+use crate::lighting::shadow_area::{
+    area_sample_position, area_sample_uv, AreaLightShape, AreaShapeKind,
+};
+
+/// The three emitter kinds, in declaration order.
+const AREA_KINDS: [AreaShapeKind; 3] = [
+    AreaShapeKind::Rect,
+    AreaShapeKind::Disk,
+    AreaShapeKind::Capsule,
+];
+
+/// A `AreaLightShape` with a deliberately sloppy basis.
+///
+/// `normal` and `right` are neither normalized nor orthogonal to each other, and
+/// `up` is garbage: [`AreaLightShape::orthonormal`] owns fixing that, and a test
+/// that pre-normalized its inputs would not notice if it stopped.
+fn area_shape(kind: AreaShapeKind) -> AreaLightShape {
+    AreaLightShape {
+        kind,
+        center: [1.5, -0.5, 2.0],
+        normal: [0.0, 2.0, 0.0],
+        right: [0.5, 0.0, 1.0],
+        up: [9.0, 9.0, 9.0],
+        half_extent: match kind {
+            AreaShapeKind::Rect => [0.75, 0.5],
+            AreaShapeKind::Disk => [0.6, 0.35],
+            AreaShapeKind::Capsule => [0.0, 0.0],
+        },
+        length: match kind {
+            AreaShapeKind::Capsule => 1.25,
+            _ => 0.0,
+        },
+    }
+}
+
+/// Spaced-out area sources of mixed kinds, for the mixed-hierarchy test.
+fn area_sources(count: u32) -> Vec<LightTreeSource> {
+    (0..count)
+        .map(|i| {
+            let f = i as f32;
+            let mut shape = area_shape(AREA_KINDS[(i % 3) as usize]);
+            shape.center = [
+                (f * 0.7) % 6.0 - 3.0,
+                (f * 0.3) % 4.0 - 2.0,
+                (f * 1.1) % 5.0 - 2.5,
+            ];
+            LightTreeSource::for_area(&shape, [0.5 + (f % 3.0), 1.0, 0.75]).expect("area source")
+        })
+        .collect()
+}
+
+fn distance(source: &LightTreeSource, point: [f32; 3]) -> f32 {
+    let mut total = 0.0_f32;
+    let mut axis = 0;
+    while axis < 3 {
+        let d = point[axis] - source.center[axis];
+        total += d * d;
+        axis += 1;
+    }
+    total.sqrt()
+}
+
+/// Worst-case per-channel contribution of an area emitter at `point`.
+///
+/// Mirrors `evaluate_area_direct`'s quadrature (deterministic stratified
+/// samples, each weighted `area / count`, samples at `d² <= 1e-8` skipped) but
+/// drops the factors the bound does not depend on: `cos_surface`/`cos_source`
+/// are `<= 1` for *every* receiver orientation and the visibility is `<= 1`, so
+/// forcing them to `1` is the worst case any orientation can reach. The
+/// engine's per-kind intensity clamp is also `<= 1`, so ignoring it is safe.
+fn evaluator_area_worst_case(
+    shape: AreaLightShape,
+    radiance: [f32; 3],
+    point: [f32; 3],
+    count: u32,
+) -> [f64; 3] {
+    let count = count.max(1);
+    let weight = f64::from(shape.area()) / f64::from(count);
+    let mut sum = [0.0_f64; 3];
+    for index in 0..count {
+        let position = area_sample_position(shape, area_sample_uv(index, count));
+        let mut distance_sq = 0.0_f64;
+        let mut axis = 0;
+        while axis < 3 {
+            let d = f64::from(position[axis]) - f64::from(point[axis]);
+            distance_sq += d * d;
+            axis += 1;
+        }
+        if distance_sq <= 1.0e-8 {
+            continue;
+        }
+        for channel in 0..3 {
+            sum[channel] += f64::from(radiance[channel]) * weight / distance_sq;
+        }
+    }
+    sum
+}
+
+#[test]
+fn an_area_source_sphere_contains_the_whole_emitter() {
+    // The bounding sphere is the only geometric record the tree keeps, and
+    // `radiance_bound` subtracts its radius from the receiver distance: if the
+    // sphere missed a single emitter point, that subtraction would under-bound
+    // the 1/d² term. Sample the emitter itself, not its box.
+    let count = 64u32;
+    for kind in AREA_KINDS {
+        let shape = area_shape(kind);
+        let orthonormal = shape.orthonormal().expect("shape");
+        let source = LightTreeSource::for_area(&shape, [1.0, 2.0, 3.0]).expect("area source");
+        for index in 0..count {
+            let position = area_sample_position(orthonormal, area_sample_uv(index, count));
+            let offset = distance(&source, position);
+            assert!(
+                offset <= source.radius * (1.0 + 1.0e-6),
+                "{kind:?}: sample {index} at {position:?} is {offset} from the centre, \
+                 outside the {} bounding sphere",
+                source.radius
+            );
+        }
+        // A half diagonal cannot be smaller than the emitter's own radius, and
+        // for a capsule the two coincide (the endpoints are on the sphere).
+        assert!(source.radius >= orthonormal.emitter_radius() * (1.0 - 1.0e-6));
+        if kind == AreaShapeKind::Capsule {
+            // Both endpoints sit on the sphere, so the half diagonal is the
+            // length itself (up to the rounding of the squared sum).
+            assert!(
+                (source.radius - orthonormal.length).abs() <= 1.0e-6 * orthonormal.length,
+                "{kind:?}: radius {} does not match the capsule length {}",
+                source.radius,
+                orthonormal.length
+            );
+        }
+        // No distance window: an area emitter attenuates at every distance.
+        assert_eq!(source.influence_range, UNBOUNDED_REACH);
+        assert!(!source.has_bounded_reach());
+        assert_eq!(source.light_extent(), UNBOUNDED_REACH);
+    }
+}
+
+#[test]
+fn area_power_is_the_maximum_channel_times_the_emitted_area() {
+    // The punctual contract is `power = max(r, g, b)` for a delta emitter; the
+    // area form multiplies by the measure the integral runs over. Both halves
+    // are asserted because dropping either one loses the bound.
+    for kind in AREA_KINDS {
+        let shape = area_shape(kind);
+        let orthonormal = shape.orthonormal().expect("shape");
+        let radiance = [0.5_f32, 2.0, 1.0];
+        let source = LightTreeSource::for_area(&shape, radiance).expect("area source");
+        assert_eq!(
+            source.power,
+            2.0 * orthonormal.area(),
+            "{kind:?}: power must be max(r, g, b) * area"
+        );
+        assert!(orthonormal.area() > 0.0);
+    }
+
+    // A dark emitter stays selectable (the app's punctual `source_for` does the
+    // same) instead of silently vanishing from the hierarchy.
+    let dark = LightTreeSource::for_area(&area_shape(AreaShapeKind::Rect), [0.0; 3])
+        .expect("a black emitter is a light, not an error");
+    assert_eq!(dark.power, f32::MIN_POSITIVE);
+    assert!(build_light_tree(&[dark]).is_ok());
+    let negative = LightTreeSource::for_area(&area_shape(AreaShapeKind::Rect), [-1.0, -2.0, -0.5])
+        .expect("a negative radiance is clamped to the power floor");
+    assert_eq!(negative.power, f32::MIN_POSITIVE);
+
+    // A radiance that cannot be bounded is rejected rather than passed on.
+    assert!(
+        LightTreeSource::for_area(&area_shape(AreaShapeKind::Rect), [f32::NAN, 1.0, 1.0]).is_none()
+    );
+    assert!(
+        LightTreeSource::for_area(&area_shape(AreaShapeKind::Rect), [f32::INFINITY, 1.0, 1.0])
+            .is_none()
+    );
+
+    // Degenerate emitters: no area, no emitter.
+    let mut flat = area_shape(AreaShapeKind::Rect);
+    flat.half_extent = [0.75, 0.0];
+    assert!(LightTreeSource::for_area(&flat, [1.0; 3]).is_none());
+    let mut empty = area_shape(AreaShapeKind::Capsule);
+    empty.length = 0.0;
+    assert!(LightTreeSource::for_area(&empty, [1.0; 3]).is_none());
+    let mut sideways = area_shape(AreaShapeKind::Disk);
+    sideways.normal = [0.0; 3];
+    assert!(LightTreeSource::for_area(&sideways, [1.0; 3]).is_none());
+}
+
+#[test]
+fn the_area_bound_covers_every_receiver_and_orientation() {
+    // D1: `radiance_bound` is the scalar a consumer may prune on. The receivers
+    // sit *outside* the bounding sphere on purpose — inside it the emitter's own
+    // 1/d² singularity is unbounded for any finite scalar (documented on
+    // `radiance_bound`), so no bound can exist there.
+    let radiance = [0.4_f32, 1.7, 0.9];
+    let peak = 1.7_f32;
+    let directions = [
+        [1.0_f32, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [-1.0, -1.0, 0.0],
+        [0.5, -0.5, 0.7],
+        [-0.2, 0.9, -0.4],
+    ];
+    let mut checked = 0_u32;
+    for kind in AREA_KINDS {
+        let shape = area_shape(kind);
+        let orthonormal = shape.orthonormal().expect("shape");
+        let source = LightTreeSource::for_area(&shape, radiance).expect("area source");
+        assert_eq!(source.power, peak * orthonormal.area());
+        let tree = build_light_tree(&[source]).expect("tree");
+        let leaf = tree.leaves[0];
+        assert_eq!(leaf.radius, UNBOUNDED_REACH);
+
+        for gap in [1.0e-3_f32, 1.0e-2, 0.1, 0.5, 1.0, 3.0, 25.0, 400.0, 5.0e3] {
+            for direction in directions {
+                let length = (direction[0] * direction[0]
+                    + direction[1] * direction[1]
+                    + direction[2] * direction[2])
+                    .sqrt();
+                let reach = source.radius + gap;
+                let point = [
+                    source.center[0] + direction[0] / length * reach,
+                    source.center[1] + direction[1] / length * reach,
+                    source.center[2] + direction[2] / length * reach,
+                ];
+                let bound = f64::from(source.radiance_bound(point));
+                assert!(bound > 0.0, "{kind:?}: the bound must not vanish");
+                let contribution = evaluator_area_worst_case(orthonormal, radiance, point, 4);
+                for (channel_index, channel) in contribution.iter().enumerate() {
+                    assert!(
+                        *channel <= bound + 1.0e-5 * bound.abs(),
+                        "{kind:?} gap {gap} direction {direction:?}: channel {channel_index} \
+                         contribution {channel} exceeds the bound {bound}"
+                    );
+                    checked += 1;
+                }
+                // The bound dominates the tree's own importance, which is why
+                // the importance can stay a sampling density: it is the same
+                // expression with the emitter radius *not* subtracted.
+                let importance = f64::from(light_importance(point, [0.0; 3], leaf));
+                assert!(
+                    importance > 0.0,
+                    "{kind:?} gap {gap}: an un-windowed light must stay selectable"
+                );
+                assert!(
+                    importance <= bound + 1.0e-6 * bound.abs(),
+                    "{kind:?} gap {gap}: importance {importance} must not exceed the bound {bound}"
+                );
+            }
+        }
+    }
+    assert_eq!(checked, 3 * 9 * 6 * 3);
+}
+
+#[test]
+fn an_area_source_without_a_distance_window_is_never_pruned_away() {
+    // The failure mode this forbids: recording an area emitter as a
+    // `range == 0` light leaves the leaf reach at the emitter radius, and a
+    // receiver a few hundred metres away is silently dropped.
+    let shape = area_shape(AreaShapeKind::Rect);
+    let area = LightTreeSource::for_area(&shape, [1.0; 3]).expect("area source");
+    assert_eq!(area.influence_range, UNBOUNDED_REACH);
+    assert!(!area.has_bounded_reach());
+
+    let far = [500.0_f32, 0.0, 0.0];
+    let tree = build_light_tree(&[area]).expect("tree");
+    assert_eq!(tree.leaves[0].radius, UNBOUNDED_REACH);
+    let selection = sample_light(&tree, far, [0.0; 3], 4, 7, u32::MAX);
+    assert_eq!(selection.outcome, LightTreeOutcome::Exact);
+    assert_eq!(selection.samples.len(), 1, "the far receiver must see the light");
+    assert_eq!(selection.samples[0].light, 0);
+
+    // The same scene recorded the forbidden way *is* culled, so the assertion
+    // above is testing the reach and not a traversal that ignores reach.
+    let misrecorded = LightTreeSource {
+        influence_range: 0.0,
+        ..area
+    };
+    assert!(misrecorded.has_bounded_reach());
+    let misrecorded_tree = build_light_tree(&[misrecorded]).expect("tree");
+    assert_eq!(misrecorded_tree.leaves[0].radius, misrecorded.radius);
+    assert_eq!(
+        sample_light(&misrecorded_tree, far, [0.0; 3], 4, 7, u32::MAX).outcome,
+        LightTreeOutcome::SkippedBudget(LightTreeSkipReason::NoLights)
+    );
+
+    // A finite window behaves the same way: this is what "no distance window"
+    // distinguishes itself from, and it keeps the two recordings from being
+    // conflated later.
+    let windowed = LightTreeSource {
+        center: area.center,
+        radius: 0.0,
+        power: 1.0,
+        influence_range: 0.5,
+    };
+    assert!(windowed.has_bounded_reach());
+    let windowed_tree = build_light_tree(&[windowed]).expect("tree");
+    assert_eq!(
+        sample_light(&windowed_tree, far, [0.0; 3], 4, 7, u32::MAX).outcome,
+        LightTreeOutcome::SkippedBudget(LightTreeSkipReason::NoLights)
+    );
+}
+
+#[test]
+fn area_and_punctual_lights_share_one_hierarchy() {
+    // The builder splits on the AABB, so an unbounded area light makes its
+    // ancestors cover everything and the punctual lights in those subtrees stop
+    // being AABB-cullable. That is conservative, not wrong — but only if the
+    // leaves still cover every light exactly once and the AABB stays the exact
+    // union of the leaves' reach boxes.
+    let punctual_count = 40u32;
+    let area_count = 24u32;
+    let mut sources = spread_scene(punctual_count);
+    sources.extend(area_sources(area_count));
+    let tree = build_light_tree(&sources).expect("tree");
+
+    assert_eq!(tree.stats.light_count, punctual_count + area_count);
+    assert_eq!(
+        leaf_lights(&tree),
+        (0..punctual_count + area_count).collect::<Vec<_>>()
+    );
+    check_bounds(&tree, 0);
+    check_containment(&tree, 0);
+
+    for leaf in &tree.leaves {
+        let source = sources[leaf.light as usize];
+        assert_eq!(leaf.radius, source.light_extent());
+        if leaf.light >= punctual_count {
+            assert_eq!(leaf.radius, UNBOUNDED_REACH, "area reach");
+            assert!(!source.has_bounded_reach());
+        } else {
+            assert!(source.has_bounded_reach(), "punctual reach stays finite");
+        }
+    }
+    // The root box now spans the unbounded reach on every axis, which is the
+    // only finite box that contains it.
+    assert_eq!(tree.nodes[0].min, [-UNBOUNDED_REACH; 3]);
+    assert_eq!(tree.nodes[0].max, [UNBOUNDED_REACH; 3]);
+
+    let selection = sample_light(&tree, [0.0; 3], [0.0; 3], 8, 3, u32::MAX);
+    assert_eq!(selection.outcome, LightTreeOutcome::Sampled);
+    for sample in &selection.samples {
+        let source = sources[sample.light as usize];
+        assert!(sample.weight > 0.0);
+        assert!(source.radiance_bound([0.0; 3]) > 0.0);
+    }
+}

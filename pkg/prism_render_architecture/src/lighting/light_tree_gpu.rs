@@ -17,8 +17,17 @@
 //! Node/leaf traversal itself stays on the GPU; this module only owns the
 //! packing, the WGSL declarations, and the validation that a buffer slice is
 //! big enough for a given node/leaf index.
+//!
+//! Both sides of the twin treat an area emitter's
+//! [`UNBOUNDED_REACH`](super::light_tree::UNBOUNDED_REACH) leaf the same way
+//! without a special case: `radius * radius` overflows to `f32::INFINITY`, so
+//! the `distance² > reach²` rejection never fires, the per-node plane test is
+//! dominated by `radius * |normal|` and never rejects, and the AABB
+//! `center ± reach` contains every query point. An area light is therefore
+//! never pruned on the GPU either — it only loses the fast path for the
+//! subtrees it shares with bounded lights.
 
-use core::mem::size_of_val;
+use core::mem::{size_of, size_of_val};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -71,7 +80,7 @@ pub const LIGHT_TREE_GPU_HEADER_WORDS: usize = 4;
 /// Bytes of the packed light-tree storage header; the node array starts at
 /// this byte offset and every node record is 16-byte aligned.
 pub const LIGHT_TREE_GPU_HEADER_BYTES: usize = LIGHT_TREE_GPU_HEADER_WORDS
-    * core::mem::size_of::<u32>();
+    * size_of::<u32>();
 
 /// WGSL declarations matching [`GpuLightTreeNode`], [`GpuLightTreeLeaf`] and
 /// [`GpuLightCandidate`], plus the traversal every GPU consumer shares.
@@ -166,6 +175,8 @@ fn lt_importance(point: vec3<f32>, normal: vec3<f32>, leaf: GpuLightTreeLeaf) ->
     let distance_sq = dot(delta, delta);
     let radius = leaf.radius_and_power.x;
     let power = leaf.radius_and_power.y;
+    // An area emitter's `UNBOUNDED_REACH` makes `radius * radius` overflow to
+    // infinity, so this rejection never fires for it (see the module docs).
     if distance_sq > radius * radius {
         return 0.0;
     }
@@ -519,8 +530,8 @@ impl GpuLightTree {
     /// [`Self::node_bytes`].
     #[must_use]
     pub const fn leaf_offset_words_for(node_count: u32) -> u32 {
-        let words_per_node = (LIGHT_TREE_GPU_NODE_BYTES / core::mem::size_of::<u32>()) as u32;
-        let alignment_words = (LIGHT_TREE_GPU_ALIGNMENT / core::mem::size_of::<u32>()) as u32;
+        let words_per_node = (LIGHT_TREE_GPU_NODE_BYTES / size_of::<u32>()) as u32;
+        let alignment_words = (LIGHT_TREE_GPU_ALIGNMENT / size_of::<u32>()) as u32;
         let raw = LIGHT_TREE_GPU_HEADER_WORDS as u32 + node_count * words_per_node;
         raw.div_ceil(alignment_words) * alignment_words
     }
@@ -534,13 +545,13 @@ impl GpuLightTree {
     /// Words the header plus both record arrays occupy.
     #[must_use]
     pub fn packed_words(&self) -> usize {
-        self.leaf_offset_words() as usize + self.leaf_bytes() / core::mem::size_of::<u32>()
+        self.leaf_offset_words() as usize + self.leaf_bytes() / size_of::<u32>()
     }
 
     /// Bytes the header plus both record arrays occupy.
     #[must_use]
     pub fn packed_bytes(&self) -> usize {
-        self.packed_words() * core::mem::size_of::<u32>()
+        self.packed_words() * size_of::<u32>()
     }
 
     /// Packs header, nodes and leaves into one `u32` word slice.
@@ -557,8 +568,8 @@ impl GpuLightTree {
         let required = self.packed_words();
         if destination.len() < required {
             return Err(GpuLightTreeError::DestinationTooSmall {
-                required: required * core::mem::size_of::<u32>(),
-                available: destination.len() * core::mem::size_of::<u32>(),
+                required: required * size_of::<u32>(),
+                available: size_of_val(destination),
             });
         }
         destination[..LIGHT_TREE_GPU_HEADER_WORDS].copy_from_slice(&header.words());
@@ -566,7 +577,7 @@ impl GpuLightTree {
         let leaf_words = self.leaf_offset_words() as usize;
         // The alignment gap between the node and leaf segments is part of the
         // buffer, so it must be deterministic instead of caller garbage.
-        destination[node_words + self.node_bytes() / core::mem::size_of::<u32>()..leaf_words]
+        destination[node_words + self.node_bytes() / size_of::<u32>()..leaf_words]
             .fill(0);
         bytemuck::cast_slice(&self.nodes)
             .iter()
@@ -713,6 +724,13 @@ pub fn gpu_light_draw(seed: u32, salt: u32, draw: u32) -> f32 {
 ///
 /// `center` is the leaf center and `radius_and_power` its packed reach/power,
 /// so a parity test can feed the packed record straight in.
+///
+/// A reach of [`UNBOUNDED_REACH`](super::light_tree::UNBOUNDED_REACH) — every
+/// area emitter — makes `radius * radius` overflow to `f32::INFINITY`, so the
+/// `distance² > reach²` rejection can never fire and the light stays selectable
+/// at any distance. The returned value is then the centre-distance density, not
+/// a bound; [`LightTreeSource::radiance_bound`](super::light_tree::LightTreeSource::radiance_bound)
+/// is the bound.
 #[must_use]
 pub fn gpu_light_importance(
     point: [f32; 3],

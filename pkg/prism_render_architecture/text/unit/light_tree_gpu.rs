@@ -550,3 +550,108 @@ fn an_overdeep_tree_is_rejected_before_it_reaches_the_gpu() {
     );
     assert_eq!(LIGHT_TREE_GPU_MAX_TREE_DEPTH, 62);
 }
+
+// ---------------------------------------------------------------------------
+// Area emitters: an unbounded reach must survive the GPU's own culling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_unbounded_leaf_survives_every_gpu_cull() {
+    // Area emitters carry `UNBOUNDED_REACH`, which reaches the shader as an
+    // ordinary `radius` field. Both culls have to degenerate to "no cull" for
+    // it: `distance² > radius²` because `radius²` overflows to infinity, and the
+    // plane test because `radius * |normal|` dominates the centre dot. The AABB
+    // test then has to contain the query point.
+    let radius = crate::lighting::light_tree::UNBOUNDED_REACH;
+    let leaf = LightTreeLeaf {
+        light: 3,
+        center: [0.0, 2.0, 0.0],
+        radius,
+        power: 6.0,
+    };
+    assert!(radius * radius > f32::MAX, "the reach cull must overflow");
+    let packed = [leaf.radius, leaf.power];
+    let mut checked = 0_u32;
+    for point in [
+        [0.0_f32, 2.0, 0.0],
+        [1.0e-3, 2.0, 0.0],
+        [500.0, 0.0, 0.0],
+        [-5.0e5, 5.0e5, 5.0e5],
+    ] {
+        // Unoriented: the plain inverse-square density, never zero.
+        let unoriented = gpu_light_importance(point, [0.0; 3], leaf.center, packed);
+        assert!(unoriented > 0.0, "unbounded leaf dropped at {point:?}");
+        // Oriented *away* from the light: the centre dot is negative, but the
+        // huge radius keeps `center_dot + radius * |normal|` positive.
+        let away = gpu_light_importance(point, [0.0, -1.0, 0.0], leaf.center, packed);
+        assert!(away > 0.0, "plane test culled an unbounded leaf at {point:?}");
+        let away_cpu = light_importance(point, [0.0, -1.0, 0.0], leaf);
+        assert_eq!(away.to_bits(), away_cpu.to_bits(), "gpu/cpu diverged at {point:?}");
+        checked += 1;
+    }
+    assert_eq!(checked, 4);
+
+    // The traversal-level version: an encoded area tree keeps the light for a
+    // receiver that is far outside the emitter but inside the AABB.
+    let source = LightTreeSource::for_area(
+        &crate::lighting::shadow_area::AreaLightShape {
+            kind: crate::lighting::shadow_area::AreaShapeKind::Rect,
+            center: [0.0, 2.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            half_extent: [0.5, 0.5],
+            length: 0.0,
+        },
+        [1.0, 1.0, 1.0],
+    )
+    .expect("area source");
+    let tree = build_light_tree(&[source]).expect("tree");
+    let (collect, candidates) = run_collection(&tree, [500.0, 0.0, 0.0], [0.0; 3], 8, 64);
+    assert_eq!(collect.count, 1, "the area light must survive the traversal");
+    assert!(!collect.candidate_overflow);
+    assert!(!collect.visit_overflow);
+    assert_eq!(candidates[0].light, 0);
+    assert!(candidates[0].importance > 0.0);
+    let cpu = light_importance([500.0, 0.0, 0.0], [0.0; 3], tree.leaves[0]);
+    assert_eq!(candidates[0].importance.to_bits(), cpu.to_bits());
+}
+
+#[test]
+fn the_packed_leaf_keeps_the_unbounded_reach_bit_exact() {
+    // The sentinel is only sound if it survives the byte round trip without
+    // being rounded to something finite, and if the non-finite validation does
+    // not reject it on the way through.
+    let source = LightTreeSource::for_area(
+        &crate::lighting::shadow_area::AreaLightShape {
+            kind: crate::lighting::shadow_area::AreaShapeKind::Capsule,
+            center: [3.0, -1.0, 0.5],
+            normal: [0.0, 0.0, 1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            half_extent: [0.0; 2],
+            length: 2.0,
+        },
+        [2.0, 0.5, 1.0],
+    )
+    .expect("area source");
+    assert_eq!(source.influence_range, crate::lighting::light_tree::UNBOUNDED_REACH);
+    let tree = build_light_tree(&[source]).expect("tree");
+    let gpu = GpuLightTree::encode(&tree).expect("encode");
+    assert_eq!(gpu.leaf_count(), 1);
+    let mut words = vec![0_u32; gpu.packed_words()];
+    let header = GpuLightTreeHeader::bound_without_selection(&gpu);
+    gpu.write_packed(header, &mut words).expect("packed");
+    let read_back = GpuLightTree::read_header(&words).expect("header");
+    assert_eq!(read_back.node_count, gpu.node_count());
+    assert_eq!(read_back.leaf_offset, gpu.leaf_offset_words());
+    let offset = gpu.leaf_offset_words() as usize;
+    let record = &words[offset..offset + LIGHT_TREE_GPU_LEAF_BYTES / 4];
+    // `GpuLightTreeLeaf` is `center: vec4<f32>`, then `radius_and_power`.
+    let radius = f32::from_bits(record[4]);
+    let power = f32::from_bits(record[5]);
+    assert_eq!(radius, crate::lighting::light_tree::UNBOUNDED_REACH);
+    assert!(radius.is_finite(), "the sentinel must stay a finite f32");
+    assert_eq!(power, source.power);
+    assert_eq!(tree.leaves[0].radius, radius);
+}
