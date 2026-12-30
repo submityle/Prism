@@ -530,9 +530,9 @@ fn wire_section_damage_fails_closed() {
     wire[offset + 4..offset + 8].copy_from_slice(&9u32.to_le_bytes());
     assert_both_reject(
         &wire,
-        TemplateCodecError::InvalidTemplate(TemplateError::InvalidNameTarget(
-            LocalEntityId::new(9),
-        )),
+        TemplateCodecError::InvalidTemplate(TemplateError::InvalidNameTarget(LocalEntityId::new(
+            9,
+        ))),
     );
 
     // Semantic damage: a dependency the nested slot needs is missing.
@@ -648,9 +648,9 @@ fn invalid_plan_bytes_are_rejected_by_both_decoders() {
             }),
             limits()
         ),
-        Err(TemplateCodecError::InvalidPlan(PlanCodecError::InvalidPlan(
-            PlanError::HierarchyCycle { .. }
-        )))
+        Err(TemplateCodecError::InvalidPlan(
+            PlanCodecError::InvalidPlan(PlanError::HierarchyCycle { .. })
+        ))
     ));
 
     // Bytes left over inside the embedded plan.
@@ -738,11 +738,17 @@ fn spawn_from_view_matches_spawn_plan() {
     for &(child, parent) in template.plan.hierarchy.iter() {
         let plan_child = from_plan.resolve(child).expect("plan child");
         let plan_parent = from_plan.resolve(parent).expect("plan parent");
-        assert_eq!(world.relation_targets::<ChildOf>(plan_child), &[plan_parent]);
+        assert_eq!(
+            world.relation_targets::<ChildOf>(plan_child),
+            &[plan_parent]
+        );
 
         let view_child = from_view.resolve(child).expect("view child");
         let view_parent = from_view.resolve(parent).expect("view parent");
-        assert_eq!(world.relation_targets::<ChildOf>(view_child), &[view_parent]);
+        assert_eq!(
+            world.relation_targets::<ChildOf>(view_child),
+            &[view_parent]
+        );
     }
 
     // Despawning is independent per instance.
@@ -754,13 +760,16 @@ fn spawn_from_view_matches_spawn_plan() {
 
 #[test]
 fn empty_view_spawns_nothing() {
-    let template = SceneTemplate::new(guid(0x44), InstantiationPlan {
-        entity_count: 0,
-        groups: Box::new([]),
-        entity_valued_fields: Box::new([]),
-        hierarchy: Box::new([]),
-        reserved_local_base: LocalEntityId::RESERVED_BASE,
-    });
+    let template = SceneTemplate::new(
+        guid(0x44),
+        InstantiationPlan {
+            entity_count: 0,
+            groups: Box::new([]),
+            entity_valued_fields: Box::new([]),
+            hierarchy: Box::new([]),
+            reserved_local_base: LocalEntityId::RESERVED_BASE,
+        },
+    );
     let encoded = encode_template(&template).expect("encode");
     let view = decode_template_view(&encoded, limits()).expect("view decode");
 

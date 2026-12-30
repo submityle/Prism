@@ -573,21 +573,30 @@ impl<'a> Reader<'a> {
     }
 
     fn u16(&mut self) -> Result<u16, PlanCodecError> {
-        Ok(u16::from_le_bytes(
-            self.take(2)?.try_into().expect("checked width"),
-        ))
+        Ok(u16::from_le_bytes(self.take_array::<2>()?))
     }
 
     fn u32(&mut self) -> Result<u32, PlanCodecError> {
-        Ok(u32::from_le_bytes(
-            self.take(4)?.try_into().expect("checked width"),
-        ))
+        Ok(u32::from_le_bytes(self.take_array::<4>()?))
     }
 
     fn u64(&mut self) -> Result<u64, PlanCodecError> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().expect("checked width"),
-        ))
+        Ok(u64::from_le_bytes(self.take_array::<8>()?))
+    }
+
+    /// Reads exactly `N` bytes into a fixed-size array.
+    ///
+    /// The length is re-checked defensively so that the conversion can never
+    /// panic, even if [`Reader::take`] were ever changed to return a short
+    /// slice.
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], PlanCodecError> {
+        let bytes = self.take(N)?;
+        let mut value = [0u8; N];
+        if bytes.len() != N {
+            return Err(PlanCodecError::Truncated);
+        }
+        value.copy_from_slice(bytes);
+        Ok(value)
     }
 }
 

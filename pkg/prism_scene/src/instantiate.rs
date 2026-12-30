@@ -348,13 +348,7 @@ pub fn spawn_plan(
     reject_opaque_plan(plan)?;
     let locals = plan_locals(plan);
     let typed = unit_constructors(&locals);
-    spawn_locals_core(
-        world,
-        plan.entity_count,
-        &locals,
-        &plan.hierarchy,
-        typed,
-    )
+    spawn_locals_core(world, plan.entity_count, &locals, &plan.hierarchy, typed)
 }
 
 /// Spawns a validated template view, borrowing its column metadata.
@@ -578,11 +572,7 @@ pub(crate) fn would_create_child_cycle(world: &World, child: Entity, parent: Ent
     }
 }
 
-fn rollback(
-    world: &mut World,
-    remap: &RemapTable,
-    hierarchy: &[(LocalEntityId, LocalEntityId)],
-) {
+fn rollback(world: &mut World, remap: &RemapTable, hierarchy: &[(LocalEntityId, LocalEntityId)]) {
     for &(child, parent) in hierarchy.iter() {
         if let (Some(child), Some(parent)) = (remap.get(child), remap.get(parent)) {
             world.remove_relation::<ChildOf>(child, parent);

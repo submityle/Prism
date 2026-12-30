@@ -88,9 +88,7 @@ impl TemplateView<'_> {
         if self.schema == 0 {
             return Err(TemplateError::InvalidSchema);
         }
-        self.plan
-            .validate()
-            .map_err(TemplateError::InvalidPlan)?;
+        self.plan.validate().map_err(TemplateError::InvalidPlan)?;
         for &(name, local) in self.names.iter() {
             if name.is_empty() || !self.contains_local(local) {
                 return Err(TemplateError::InvalidNameTarget(local));
@@ -255,7 +253,8 @@ pub fn decode_template_view<'a>(
     let schema = if wire_version == 1 { 1 } else { reader.u32()? };
     let plan_len = reader.count("plan bytes", limits.max_plan_bytes)?;
     let plan_bytes = reader.take(plan_len)?;
-    let plan = decode_plan_view(plan_bytes, limits.plan).map_err(TemplateCodecError::InvalidPlan)?;
+    let plan =
+        decode_plan_view(plan_bytes, limits.plan).map_err(TemplateCodecError::InvalidPlan)?;
 
     let name_count = reader.count("names", limits.max_names)?;
     let mut names = Vec::with_capacity(name_count);
