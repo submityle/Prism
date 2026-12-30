@@ -6,6 +6,7 @@ pub mod culling;
 pub mod debug;
 pub mod incremental_table;
 pub mod light_tree;
+pub mod light_tree_gpu;
 pub mod metrics;
 pub mod ocio;
 pub mod radiance_cascades;
