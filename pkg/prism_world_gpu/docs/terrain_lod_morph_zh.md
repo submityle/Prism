@@ -11,9 +11,12 @@
 （作为整数 `level`/`delta` 过 ABI）、单 workgroup-64 的 compute kernel、
 顶点/记录/读回三种预算、Apple M2/Metal 实卡读回与 CPU 阶梯逐位对照。
 
+已实现（驻留）：`terrain_lod_morph_residency` 把 morph 记录缓冲按"面 owner +
+边"驻留起来，同键重建不涨字节，驱逐后重插逐位还原（见"驻留与增量重建"）。
+
 未实现：产品渲染帧接线（`prism_render_*` 不改）、顶点着色器侧的 morph
 （本模块只产出位置记录）、法线/切线的 morph、cross-face 焊接的 GPU 侧等价、
-morph 目标位置的持久化烘焙（`wgpu::Buffer` 层面已就绪，但驻留策略不在本模块）。
+跨进程的烘焙结果缓存（只做进程内驻留，不落盘）。
 
 ## 为什么是 compute 预烘焙而不是 vertex-stage
 
@@ -154,6 +157,91 @@ CPU 参考实现没有第二份拷贝，测试用的就是产品代码。
 所有检查都在写入前完成：一个被拒绝的 band 不会给 batch 留下半个 band
 （`rejected_band_leaves_earlier_bands_intact` 断言已接受的 band 字节不变），
 一个被拒绝的 `new` 不会分配任何 buffer。
+
+## 驻留与增量重建
+
+`terrain_lod_morph_residency` 回答的是"每帧重算还是缓存"：一条 tile 边上的
+morph 带只随「owner tile、边、ladder 节点、模板版本、顶点字节」变化，所以可以
+驻留，并且只重建真正变了的那一条。
+
+### 键：owner + 边，不是 LOD 节点
+
+`TerrainLodMorphBandKey` 由 `TileKey`（面 + level + x + y）与 `TileEdge`
+（West/East/South/North）组成。LOD 变化必须**改键以外的东西**——把节点写进键
+会让每级 LOD 各留一份，驻留量随相机移动线性膨胀；本模块因此把 `level`/`delta`
+与 `template_version` 放在值里，重建时原地替换。
+
+`TileEdge` 没有 `Ord`（它的顺序是渲染顺序而非地址顺序），所以表用 `HashMap`，
+迭代顺序由 `edge_rank()`（West 0 / East 1 / South 2 / North 3）显式排序，
+`bands()` 因此是确定序，`encode_all` 的 dispatch 顺序也确定。
+
+### 两层：主机账本 + 设备缓存
+
+| 层 | 类型 | 职责 |
+|----|------|------|
+| 纯逻辑 | `TerrainLodMorphResidency` | 准入、字节记账、变更分类、顶点字节镜像；无 GPU、无 adapter 也能测 |
+| 设备 | `TerrainLodMorphCache` | 一条 pipeline、每 band 三个 buffer（顶点/记录/uniform）与一个 bind group |
+
+每 band 字节 = `vertices × (64 + 16) + 16`，即顶点缓冲 + 记录缓冲 + dispatch
+uniform，与 `GpuTerrainLodMorph::logical_bytes` 同口径，两层的账可以直接相加。
+
+每 band 独立 buffer 而不是一个大 slab：storage binding 的对齐是 256 字节，
+slab 会把"绑定偏移"变成 ABI 的一部分，且重建要重写整块；per-band 全在偏移 0，
+一次重建只写这一条。
+
+### 重建顺序：template → shape → ladder → geometry
+
+`insert` 与 `upload_band` 按此顺序比较，返回 `TerrainLodMorphChange`：
+
+1. `Rebuilt(TemplateChanged)`：模板版本变了，烘焙本身不同；
+2. `Rebuilt(ShapeChanged)`：顶点数变了，**唯一会重新分配**的重建；
+3. `Rebuilt(LadderChanged)`：同键同形，`level`/`delta` 变了，权重全动；
+4. `Rebuilt(GeometryChanged)`：同键同形同阶梯，只是顶点字节变了；
+5. `Unchanged`：不上传、不分配、不 bump generation、字节不涨。
+
+`ShapeChanged` 必须压过 `LadderChanged`：buffer 大小由顶点数决定，若让阶梯
+先命中，`needs_allocation()` 会是 false，重建就会写进一条尺寸不符的缓冲。
+`plan`/`commit` 拆开是为了让"先算、后改"：设备分配失败时账本还没动，
+所以失败的 `insert` 不会留下半个 band（`a_plan_that_loses_its_admission_is_rejected_at_commit`
+覆盖了并发式用法：plan 之后账本被别的插入推进，commit 会重新校验并拒绝）。
+
+### 预算
+
+| 项 | 字段 | 越界错误 |
+|----|------|----------|
+| band 数 | `max_bands` | `BandLimitExceeded` |
+| 单 band 顶点 | `max_band_vertices` | `BandVertexLimitExceeded` |
+| 单 band 字节 | `max_band_bytes` | `BandByteLimitExceeded` |
+| 驻留顶点 | `max_vertices` | `VertexBudgetExceeded` |
+| 驻留字节 | `max_bytes` | `ByteBudgetExceeded` |
+
+`TerrainLodMorphResidencyBudget::for_vertices(max_vertices, max_bands)` 按
+`v × 80 + 16` 推字节上限（饱和运算，不溢出）。`TerrainLodMorphCache::new` 额外
+把 `max_band_bytes` 对 `device.limits().max_buffer_size` 比一次，超了直接
+`DeviceBandLimit`——构造期失败好过运行期分配不出。
+
+所有上限都在变更之前检查：被拒绝的请求既不进表、也不动 `resident_bytes` 与
+`generation`（差一拒绝由 `byte_budget_one_short_rejects_without_mutating_the_set`
+与实卡 `byte_budget_minus_one_rejects_and_preserves_the_device_band` 钉住）。
+`remove` 返回 `TerrainLodMorphReleasedBand`（键、顶点数、字节、权重、模板版本），
+`clear` 在空集上是真空操作，不无故推进 `generation`。
+
+### 驻留证据
+
+```bash
+CARGO_TARGET_DIR=/private/tmp/prism-t-morphres \
+  cargo test -p prism_world_gpu --features terrain_scatter terrain_lod_morph_residency
+```
+
+- 主机 23 项（`text/unit/terrain_lod_morph_residency.rs`）：键与派生邻居、
+  `edge_rank` 稠密、首插脚印、重复插入零增长、三种原地重建、`ShapeChanged`
+  重新分配、`upload` 的未知键/改形拒绝、五种预算的差一拒绝、驱逐重插逐位还原、
+  `clear` 语义、跨阶梯 batch 拒绝、空 batch 拒绝、确定性迭代序、plan/commit
+  失效准入。
+- 实卡 6 项（`text/integration/terrain_lod_morph_residency_gpu.rs`，Metal 上
+  全部执行；无硬件适配器时跳过）：重复插入的字节与 generation 稳定、驱逐重插
+  读回逐位相同、band 数与字节预算差一拒绝且已驻留 band 仍可读回、generation 只在
+  记录或形状真变时前进、单条增量上传不扰动兄弟带。
 
 ## 验证
 

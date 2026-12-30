@@ -152,6 +152,17 @@ pub use terrain_lod_morph::{
     TERRAIN_LOD_MORPH_VERTEX_WORDS, TERRAIN_LOD_MORPH_WGSL, TERRAIN_LOD_MORPH_WORKGROUP,
 };
 
+#[cfg(any(feature = "terrain_scatter", feature = "planet_terrain_rhi"))]
+mod terrain_lod_morph_residency;
+
+#[cfg(any(feature = "terrain_scatter", feature = "planet_terrain_rhi"))]
+pub use terrain_lod_morph_residency::{
+    TerrainLodMorphBandKey, TerrainLodMorphCache, TerrainLodMorphChange, TerrainLodMorphGpuBand,
+    TerrainLodMorphPlan, TerrainLodMorphRebuildReason, TerrainLodMorphReleasedBand,
+    TerrainLodMorphResidency, TerrainLodMorphResidencyBudget, TerrainLodMorphResidencyError,
+    TerrainLodMorphResidentBand,
+};
+
 #[cfg(feature = "terrain_scatter")]
 mod planet_placement;
 

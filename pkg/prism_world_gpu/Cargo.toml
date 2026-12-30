@@ -54,6 +54,11 @@ path = "text/integration/terrain_lod_morph_gpu.rs"
 required-features = ["gpu"]
 
 [[test]]
+name = "terrain_lod_morph_residency_gpu"
+path = "text/integration/terrain_lod_morph_residency_gpu.rs"
+required-features = ["terrain_scatter"]
+
+[[test]]
 name = "density_visibility"
 path = "text/integration/density_visibility.rs"
 required-features = ["gpu"]
