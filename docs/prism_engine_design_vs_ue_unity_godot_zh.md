@@ -573,7 +573,7 @@ Prism 的扩展模型在「沙箱 + capability + 热更新」上是设计最完�
 | 2 | **仓库身份仍是 Bevy fork** | 根包 `name = "bevy"`、`version = "0.20.0-dev"`（`Cargo.toml:2`）；`crates/bevy_*` 62 个旧上游 crate 未删；无 crates.io 身份/发布渠道 | 第三方无法 `cargo add`，生态为零；「Prism 引擎」目前是仓库内的一个目标，不是可消费的产品 |
 | 3 | **设计数字普遍未验收** | scene §25 明写「本设计数字均为 target」；ECS 自承未证明严格 `O(change)`；App M3–M6 仍标 🚧 | 所有性能承诺都是目标值，不能当现状引用 |
 | 4 | **文档系统性超前于代码** | Reflect 的 const/零分配 `StaticTypeInfo` 只是附加 derive，默认仍是 `OnceLock` + 堆；设计 `TreePlan` ↔ 代码 `TreeDef`/`Plan` 命名漂移 | 读者会把「设计里写了」误当成「代码里有」 |
-| 5 | **「列块 mmap 零解析」未达成** | scene §27 自承 PRST「仍解码到 owned columns，并非列零拷贝」；reload diff 按整 archetype group 保守标记 | 这是 scene 全部性能主张的支点，支点没落地 |
+| 5 | **「列块 mmap 零解析」在映射路径上已达成，但覆盖面有限** | PRST 列已能借用（`TemplateView`），runtime bridge 于 2026-12-31 对 raw/恒等窗口映射载荷直接借用并给出页对齐指针证据；压缩 chunk、低 schema 迁移、非映射后端仍回退 owned 并计数；reload diff 仍按整 archetype group 保守标记 | 支点已上，但压缩载荷与非映射后端的冷加载仍是「解码 + 拷贝」，且行级 diff 缺失使大组局部改动仍整组标脏 |
 | 6 | **契约把最难的部分推给「上层基座」** | scene 只做实例化/卸载/覆盖，何时/在哪/按什么预算触发归世界系统；proxy⇄ECS、空间索引、CAS/mmap、GPU 上传都不在 crate 内 | 大世界主张目前是接口，不是实现 |
 | 7 | **无托管脚本/热重载语义** | 只有 `prism_wasm`（wasmtime 37 + WASI p2），`prism_visual_scripting` 0 正常依赖者，WASM 宿主在 `#[cfg(test)]`；无 C#/Lua 级脚本、无 GC | 与 Blueprint/C#/GDScript 是生态级差距，不是功能级 |
 | 8 | **验证口径脆弱 + 覆盖不均** | 测试数多为 crate 内 `#[test]` 静态计数；`prism_settings` core 仅 23 个测试；无端到端 demo、无基准回归、无跨平台证明；硬件测试默认静默 skip、CI 不设 `PRISM_REQUIRE_GPU` | 「47,661 个测试」不等于「引擎能跑」；测试海量与船没下水可以同时为真 |
