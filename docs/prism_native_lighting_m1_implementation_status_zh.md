@@ -429,3 +429,55 @@ D1：`-- shadow` **66 passed**（`shadow_area_mirror` 8 条含 policy 逐位 770
 2. 半影超过 512 texel（半张 atlas）的接收器仍会被钳成比物理更窄的阴影——诊断可见，无法避免。
 3. area map 在接收者处只覆盖 ±4 m；更大/更远的接收器斜坡会被 map 窗口截断（`uv` 越界走既有 `inside = false ⇒ 1.0`）。
 4. 16 tap 让覆盖率以 1/16 阶梯量化，圆盘与直线斜坡模型最多差 ~0.06（D1 容差 0.2，D2 单调断言 +1e-3）。
+
+## 16. 2026-12-30 检查点（六）：light tree 接进 GI evaluator（P0：接通但不剪枝）
+
+§13 交付的是「数据结构与遍历」，§12.4 的门是「接进 GI」。本节记录接通的第一级：树在管线里、被真实帧读到，但**不改变任何结果**。
+
+### 16.1 为什么挂在 material evaluator 而不是 trace
+
+- `lighting_trace_gpu` 的 compute shader 只有 5 个 storage buffer（`nodes`/`triangles`/`attributes`/`rays`/`hits`），**里面没有任何光照代码**：命中点的光源求和发生在 `shaders/native_gi_material_evaluator.wesl` 的两个循环里（`dc` 方向光、`pc` 点光）。
+- 在 trace 里加树只会得到一个没有读者的 buffer；而 evaluator 现在是 6 个 storage、上限基线 8 ⇒ 树挂 **group 2 binding 1**（6→7），bind group 数不变（3，上限 4）。
+- 树与视点无关（3072 灯 = 107,472 B），因此**不做 per-view**：一份 resident buffer，四个 view 共用。
+
+### 16.2 头信息走 storage，不走 uniform ABI
+
+`NativeGiMaterialEvaluatorConfig` 是已发布的 16 word 结构，`_padding: [u32; 2]` 还带 `ReservedWordsNonZero` 校验，扩它要动跨 crate 的适配器契约。因此头信息放在 buffer 自己的前 4 个 word（`[node_count, leaf_offset_words, select_capacity, visit_budget]`），shader 读 buffer 就知道这棵树有多大、叶从哪开始、允不允许剪枝——buffer 自描述，ABI 不动。
+
+### 16.3 P0 的不变性靠「三个 0」而不是靠断言
+
+`select_capacity = 0`、`visit_budget = 0`、`node_count` 由 header 读出。任何一个为 0，选择钩子直接返回未剪枝的灯数，`registered_light` 返回它今天返回的索引 ⇒ 求和顺序、乘法次数、累加顺序全部不变，因此帧**逐位相同**。降级路径全部绑 16 B 零值 dummy 而不报错：无 punctual、`build_light_tree` 拒绝、`encode` 深度超限、打包字节超绑定上限、`write_packed` 长度不足。
+
+证据（D2，真 Metal）：同一 publication + 同一 registered program 跑两次探针——一次绑真树、一次绑 dummy——比较 radiance/visibility/候选几何/selection draw 的 bit pattern；响应侧的整数（valid 灯数、索引和）在 host 直接算，不复算 shader 浮点。`PRISM_REQUIRE_GPU=1 ... -- light_tree_gi_tests` = **4 / 0**；`-- incident_lighting_tests` = **10 / 0**。
+
+### 16.4 两条写进代码的前置条件
+
+- **缓存前提**：树按 `light_scene_epoch` 缓存。这个 epoch 同时决定灯要不要重新提取（`lighting.rs:1255`/`:1262`），所以「同 epoch ⇒ 同灯集」是可依赖的；把这条写进 `light_tree_written` 的文档，是为了让以后改 epoch 语义的人先看到这个耦合。
+- **方位前提**：P0 的钩子以零向量朝向调用遍历。`lt_has_orientation(vec3(0.0)) == false`（`light_tree_gpu.rs:144-147`），于是 AABB 平面剔除被跳过、`lt_importance` 退化为 `power / falloff`——**不是变黑**，而是「背向不再是否决条件」，一旦真的剪枝就会不可预测地丢灯。所以 P1 的第一件事不是调 capacity，而是把着色法线送进这个钩子。
+
+### 16.5 仍然缺的那一半
+
+- **剪枝没有生效**：`select_capacity`/`visit_budget` 恒 0，3072 灯的场景仍然把每个 punctual 都加一遍（breakeven 估计 N ≈ 64）。
+- **没有与 forward+ 合并**：tile 剔除是「每像素遍历哪些灯」的宽相位，树是窄相位；今天的接线先做窄相位，两者还是互不知情。
+- **没有 area 光源**：`incident_lighting.validate()` 的 fail-closed 没放松，区域光仍不进 incident 表。
+- **没有 GPU 侧自检**：`candidate_overflow`/`visit_overflow` 的降级分支在 P0 下不可达，因此本轮没有覆盖到；P1 必须在**第一帧就有一条会让它们发生的用例**，否则「静默截断」这类缺陷会等到用户看见噪点才被发现。
+
+### 16.6 树绑定是可选的（否则基线适配器上 GI 会直接建不出管线）
+
+接线的第一版把树当成必选绑定，结果 `tests::physical_gpu_offscreen_host_graph_traces_builds_gi_and_composites` 立刻报出真实回归：
+
+```
+In Device::create_pipeline_layout, label = 'native-gi-material-evaluator-pipeline-layout'
+  Too many bindings of type StorageBuffers in Stage COMPUTE, limit is 8, count was 9
+```
+
+evaluator 在加树之前**恰好**用满可移植下限：group 0 两个（trace hits、evaluations）、group 1 五个（headers、parameters、texture rows、VT page table、VT config）、group 2 一个（执行表）= 8。树是第九个，于是「能渲染的设备」变成「建不出管线」。这条不能靠提高 device limit 解决——`max_storage_buffers_per_shader_stage` 是适配器事实，不是请求项。
+
+现在的形状：`lighting_trace_gpu` 先数出不含树的 storage buffer 数，再与 `device.capabilities().limits.max_storage_buffers_per_shader_stage` 比较；不够就把 group 2 的 layout 只留执行表、把带钩子的 shader 换成原 source、bind group 只绑一个 entry。也就是说**树在这里降级为「不存在」而不是报错**，与 `composite_bindless_admissible` 的处置一致。
+
+两条不变式（已写成合同测试 `evaluator_binding_contract_matches_portable_and_bindless_descriptors`，逐组合显式给出期望而不是重算规则，否则规则错了测试也会跟着错）：
+
+- 可移植下限 8、非 bindless ⇒ group 2 只有 `[执行表]`；
+- 上限 ≥9 ⇒ group 2 是 `[执行表, 树]`，bindless 同理（bindless 自己还要多一个 generation 表，因此它本来就需要更高的上限）。
+
+`NATIVE_GI_LIGHT_TREE_BINDING` 作为 ABI 常量放在 `native_material_evaluator` 里，和其余绑定号同处，并在文档里点明它是**唯一可选**的绑定。
