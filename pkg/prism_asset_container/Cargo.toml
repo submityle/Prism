@@ -32,6 +32,10 @@ name = "block_format"
 path = "text/integration/block_format.rs"
 
 [[test]]
+name = "incremental_patch"
+path = "text/integration/incremental_patch.rs"
+
+[[test]]
 name = "payload_view"
 path = "text/integration/payload_view.rs"
 required-features = ["mmap"]

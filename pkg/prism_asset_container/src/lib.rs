@@ -39,6 +39,8 @@ mod manifest;
 mod manifest_reader;
 mod overlay;
 mod patch;
+mod patch_apply;
+mod patch_writer;
 mod payload;
 mod range_batch;
 mod range_source;
@@ -77,6 +79,14 @@ pub use manifest_reader::{GpuResidentAssetRange, GpuResidentManifestAsset};
 pub use manifest_reader::{ManifestRangeRequest, ManifestReadError, ManifestReader};
 pub use overlay::{MountedContainer, OverlaySet};
 pub use patch::{PatchDescriptorError, RuntimePatchDescriptor, PATCH_MAGIC, PATCH_VERSION};
+pub use patch_apply::{
+    PatchKind, PatchLimits, PatchRecord, PatchView, INCREMENTAL_PATCH_HEADER_SIZE,
+    INCREMENTAL_PATCH_MAGIC, INCREMENTAL_PATCH_RECORD_SIZE, INCREMENTAL_PATCH_VERSION,
+    PATCH_CHUNK_ID,
+};
+pub use patch_writer::{
+    canonical_container, compact, IncrementalPatch, PatchCodec, PatchSegmentRecord, PatchUpdate,
+};
 pub use payload::{
     CellPayload, PayloadCacheLimits, PayloadCacheStats, PayloadDeliveryStats, PayloadKind,
     SharedChunk,

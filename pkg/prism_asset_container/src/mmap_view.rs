@@ -17,6 +17,9 @@ use crate::format::{
     read_u16, read_u32, read_u64, ChunkInfo, Codec, ContainerError, ContainerInfo, EntryInfo,
     CHUNK_FORMAT_VERSION, CHUNK_HEADER_SIZE, CHUNK_RECORD_SIZE, CHUNK_TABLE_RECORD_SIZE, MAGIC,
 };
+use crate::patch_apply::{
+    PatchLimits, PatchView, INCREMENTAL_PATCH_HEADER_SIZE, INCREMENTAL_PATCH_MAGIC,
+};
 use crate::{
     CellPayload, ContainerReadBudget, MmapRangeSource, PayloadCacheLimits, PayloadCacheStats,
     PayloadDeliveryStats, RangeSource, SharedChunk,
@@ -38,6 +41,7 @@ pub struct MmapV2DirectoryView {
     chunk_count: usize,
     metadata_bytes: u64,
     budget: ContainerReadBudget,
+    patch: Option<PatchView>,
     delivery: Arc<DeliveryCache>,
 }
 
@@ -339,6 +343,19 @@ impl MmapV2DirectoryView {
         source: Arc<MmapRangeSource>,
         budget: ContainerReadBudget,
     ) -> Result<Self, ContainerError> {
+        Self::from_source_with_patch_limits(source, budget, PatchLimits::default())
+    }
+
+    /// Fully validates an already-open immutable mapping under an explicit
+    /// incremental patch policy.
+    ///
+    /// Bytes trailing the v2 container are parsed as `PAP1` segments; a segment
+    /// that exceeds `patch_limits` is rejected before any payload is read.
+    pub fn from_source_with_patch_limits(
+        source: Arc<MmapRangeSource>,
+        budget: ContainerReadBudget,
+        patch_limits: PatchLimits,
+    ) -> Result<Self, ContainerError> {
         let bytes = source.mapped_bytes();
         let limits = budget.limits();
         let source_len = u64::try_from(bytes.len()).map_err(|_| ContainerError::IntegerOverflow)?;
@@ -394,13 +411,25 @@ impl MmapV2DirectoryView {
         if total_len > source_len {
             return Err(ContainerError::Truncated);
         }
+        if total_len < source_len {
+            // A trailing region must be an incremental patch segment; anything
+            // else means the declared container length does not match the file.
+            let tail = source_len - total_len;
+            let long_enough = tail >= INCREMENTAL_PATCH_HEADER_SIZE as u64;
+            let starts_with_magic = usize::try_from(total_len)
+                .ok()
+                .and_then(|start| bytes.get(start..))
+                .is_some_and(|rest| rest.starts_with(&INCREMENTAL_PATCH_MAGIC));
+            if !long_enough || !starts_with_magic {
+                return Err(ContainerError::InvalidHeader);
+            }
+        }
         if directory_offset_u64 != CHUNK_HEADER_SIZE as u64
             || directory_len != expected_directory_len
             || table_offset_u64 < directory_end
             || table_offset_u64 % 8 != 0
             || table_len != expected_table_len
             || payload_offset < table_end
-            || total_len != source_len
             || payload_offset > total_len
         {
             return Err(ContainerError::InvalidHeader);
@@ -686,30 +715,57 @@ impl MmapV2DirectoryView {
             return Err(ContainerError::InvalidDirectory);
         }
 
-        let content_hash = *blake3::hash(bytes).as_bytes();
+        // The identity covers the base container only, so a patched file keeps
+        // the digest of the bytes a patch was built against.
+        let base_len = usize::try_from(total_len).map_err(|_| ContainerError::IntegerOverflow)?;
+        let content_hash =
+            *blake3::hash(bytes.get(..base_len).ok_or(ContainerError::Truncated)?).as_bytes();
         let generation = u64::from_le_bytes(
             content_hash[..8]
                 .try_into()
                 .map_err(|_| ContainerError::InvalidHeader)?,
         );
+        let info = ContainerInfo {
+            version: CHUNK_FORMAT_VERSION,
+            entry_count: entry_count_u32,
+            chunk_count: chunk_count_u32,
+            total_len,
+            content_hash,
+            generation,
+        };
+        let directory_start =
+            usize::try_from(directory_offset_u64).map_err(|_| ContainerError::IntegerOverflow)?;
+        let patch = if source_len > total_len {
+            let extra = source_len - total_len;
+            match PatchView::parse_from_source(&*source, &info, patch_limits, &budget, &|guid| {
+                directory_contains(bytes, directory_start, entry_count, guid)
+            }) {
+                Ok(view) => view,
+                // A trailing region that cannot hold a segment header, or that
+                // starts with a foreign magic, means the declared total length
+                // is wrong rather than that a patch was applied.
+                Err(ContainerError::NotAPatchSegment) => {
+                    return Err(ContainerError::InvalidHeader);
+                }
+                Err(ContainerError::Truncated) if extra < INCREMENTAL_PATCH_HEADER_SIZE as u64 => {
+                    return Err(ContainerError::InvalidHeader);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         Ok(Self {
             source,
-            info: ContainerInfo {
-                version: CHUNK_FORMAT_VERSION,
-                entry_count: entry_count_u32,
-                chunk_count: chunk_count_u32,
-                total_len,
-                content_hash,
-                generation,
-            },
-            directory_offset: usize::try_from(directory_offset_u64)
-                .map_err(|_| ContainerError::IntegerOverflow)?,
+            info,
+            directory_offset: directory_start,
             entry_count,
             table_offset: usize::try_from(table_offset_u64)
                 .map_err(|_| ContainerError::IntegerOverflow)?,
             chunk_count,
             metadata_bytes,
             budget,
+            patch,
             delivery: Arc::new(DeliveryCache::default()),
         })
     }
@@ -723,6 +779,14 @@ impl MmapV2DirectoryView {
     /// Returns validated directory metadata for one GUID using binary search.
     #[must_use]
     pub fn entry(&self, guid: StableGuid) -> Option<EntryInfo> {
+        if let Some(patch) = &self.patch {
+            if let Some(entry) = patch.entry(guid) {
+                return Some(entry);
+            }
+            if patch.is_deleted(guid) {
+                return None;
+            }
+        }
         let bytes = self.source.mapped_bytes();
         let mut low = 0_usize;
         let mut high = self.entry_count;
@@ -744,6 +808,12 @@ impl MmapV2DirectoryView {
     #[must_use]
     pub fn contains(&self, guid: StableGuid) -> bool {
         self.entry(guid).is_some()
+    }
+
+    /// Returns the validated incremental patch view, if this file carries one.
+    #[must_use]
+    pub fn patch(&self) -> Option<&PatchView> {
+        self.patch.as_ref()
     }
 
     /// Delivers one validated entry as a borrowed window or an owned buffer.
@@ -795,6 +865,14 @@ impl MmapV2DirectoryView {
         guid: StableGuid,
         block_decode_backend: &dyn BlockDecodeBackend,
     ) -> Result<CellPayload, ContainerError> {
+        if let Some(patch) = &self.patch {
+            if let Some(payload) = patch.payload(guid) {
+                return Ok(CellPayload::Owned(payload.to_vec()));
+            }
+            if patch.is_deleted(guid) {
+                return Err(ContainerError::MissingAsset(guid));
+            }
+        }
         let entry = self.entry(guid).ok_or(ContainerError::MissingAsset(guid))?;
         let chunk = self
             .chunk(entry.chunk_id)
@@ -876,6 +954,19 @@ impl MmapV2DirectoryView {
     where
         F: FnMut(u64, &[u8]) -> Result<(), ContainerError>,
     {
+        if let Some(patch) = &self.patch {
+            if let Some(payload) = patch.payload(guid) {
+                consume(0, &payload)?;
+                DeliveryCounters::bump(&self.delivery.stats.streamed_entries);
+                return Ok(EntryStreamStatus::Streamed {
+                    bytes: payload.len() as u64,
+                    windows: 1,
+                });
+            }
+            if patch.is_deleted(guid) {
+                return Err(ContainerError::MissingAsset(guid));
+            }
+        }
         let entry = self.entry(guid).ok_or(ContainerError::MissingAsset(guid))?;
         let chunk = self
             .chunk(entry.chunk_id)
@@ -1328,6 +1419,27 @@ fn parse_chunk_record(record: &[u8], id: u32) -> Result<ChunkInfo, ContainerErro
             .try_into()
             .map_err(|_| ContainerError::InvalidDirectory)?,
     })
+}
+
+/// Reports whether the validated base directory holds `guid`.
+fn directory_contains(
+    bytes: &[u8],
+    directory_offset: usize,
+    entry_count: usize,
+    guid: StableGuid,
+) -> bool {
+    let Some(len) = entry_count.checked_mul(CHUNK_RECORD_SIZE) else {
+        return false;
+    };
+    let Some(end) = directory_offset.checked_add(len) else {
+        return false;
+    };
+    let Some(directory) = bytes.get(directory_offset..end) else {
+        return false;
+    };
+    directory
+        .chunks_exact(CHUNK_RECORD_SIZE)
+        .any(|record| matches!(read_guid(record), Ok(current) if current == guid))
 }
 
 fn read_guid(record: &[u8]) -> Result<StableGuid, ContainerError> {

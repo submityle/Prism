@@ -163,6 +163,27 @@ pub enum ContainerError {
         /// Requested allocation size.
         bytes: u64,
     },
+    /// Bytes trailing a container are not a valid incremental patch segment.
+    NotAPatchSegment,
+    /// An incremental patch segment declares an unsupported patch version.
+    PatchUnsupportedVersion(u16),
+    /// An incremental patch segment was built against different base bytes.
+    PatchBaseMismatch {
+        /// Base container digest recorded inside the patch segment.
+        expected: [u8; 32],
+        /// Base container digest of the container the patch is mounted on.
+        found: [u8; 32],
+    },
+    /// The base container layout cannot carry an incremental patch segment.
+    PatchBaseVersionUnsupported(u16),
+    /// A GUID appears more than once inside one incremental patch segment.
+    PatchDuplicateGuid(prism_asset::StableGuid),
+    /// A patch delete record names a GUID that is not in the patched view.
+    PatchDeleteMissing(prism_asset::StableGuid),
+    /// A patch record payload digest does not match the record.
+    PatchHashMismatch,
+    /// A chunk plan could not describe the compacted container.
+    ChunkPlan(String),
 }
 
 impl fmt::Display for ContainerError {
@@ -210,11 +231,48 @@ impl fmt::Display for ContainerError {
             Self::AllocationFailed { bytes } => {
                 write!(f, "container allocation of {bytes} bytes failed")
             }
+            Self::NotAPatchSegment => f.write_str("trailing bytes are not a patch segment"),
+            Self::PatchUnsupportedVersion(version) => {
+                write!(f, "unsupported incremental patch version {version}")
+            }
+            Self::PatchBaseMismatch { expected, found } => write!(
+                f,
+                "incremental patch base mismatch: patch expects {} but base is {}",
+                hex(expected),
+                hex(found)
+            ),
+            Self::PatchBaseVersionUnsupported(version) => {
+                write!(
+                    f,
+                    "base container version {version} cannot carry a patch segment"
+                )
+            }
+            Self::PatchDuplicateGuid(guid) => {
+                write!(f, "duplicate guid {guid:?} in incremental patch")
+            }
+            Self::PatchDeleteMissing(guid) => {
+                write!(f, "incremental patch deletes missing guid {guid:?}")
+            }
+            Self::PatchHashMismatch => f.write_str("incremental patch digest mismatch"),
+            Self::ChunkPlan(error) => write!(f, "chunk plan rejected: {error}"),
         }
     }
 }
 
 impl std::error::Error for ContainerError {}
+
+/// Lower-case hexadecimal rendering of a digest for diagnostics.
+fn hex(bytes: &[u8; 32]) -> String {
+    use core::fmt::Write as _;
+
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        if write!(out, "{byte:02x}").is_err() {
+            return String::from("unavailable");
+        }
+    }
+    out
+}
 
 pub(crate) fn read_u16(b: &[u8], at: usize) -> Result<u16, ContainerError> {
     let end = at.checked_add(2).ok_or(ContainerError::IntegerOverflow)?;

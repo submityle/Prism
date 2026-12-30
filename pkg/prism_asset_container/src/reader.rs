@@ -15,6 +15,9 @@ use crate::format::{
     CHUNK_FORMAT_VERSION, CHUNK_HEADER_SIZE, CHUNK_RECORD_SIZE, CHUNK_TABLE_RECORD_SIZE,
     FORMAT_VERSION, HEADER_SIZE, MAGIC, RECORD_SIZE,
 };
+use crate::patch_apply::{
+    PatchLimits, PatchView, INCREMENTAL_PATCH_HEADER_SIZE, INCREMENTAL_PATCH_MAGIC, PATCH_CHUNK_ID,
+};
 use crate::{CellPayload, ContainerReadBudget, RangeBatchPolicy, RangeRequest};
 
 const VALIDATION_CHUNK_SIZE: usize = 64 * 1024;
@@ -46,6 +49,7 @@ enum GuidIter<'a> {
     Parsed(core::iter::Copied<alloc::collections::btree_map::Keys<'a, StableGuid, EntryInfo>>),
     #[cfg(feature = "mmap")]
     Mmap(mmap_view::MmapGuidIter<'a>),
+    Merged(vec::IntoIter<StableGuid>),
 }
 
 impl Iterator for GuidIter<'_> {
@@ -56,6 +60,7 @@ impl Iterator for GuidIter<'_> {
             Self::Parsed(iter) => iter.next(),
             #[cfg(feature = "mmap")]
             Self::Mmap(iter) => iter.next(),
+            Self::Merged(iter) => iter.next(),
         }
     }
 
@@ -64,6 +69,7 @@ impl Iterator for GuidIter<'_> {
             Self::Parsed(iter) => iter.size_hint(),
             #[cfg(feature = "mmap")]
             Self::Mmap(iter) => iter.size_hint(),
+            Self::Merged(iter) => iter.size_hint(),
         }
     }
 }
@@ -149,6 +155,7 @@ pub struct ContainerReader {
     backing: Backing,
     info: ContainerInfo,
     directory: DirectoryIndex,
+    patch: Option<PatchView>,
     budget: ContainerReadBudget,
     block_decode_backend: Arc<dyn crate::block::BlockDecodeBackend>,
 }
@@ -159,6 +166,7 @@ impl core::fmt::Debug for ContainerReader {
             .field("backing", &self.backing)
             .field("info", &self.info)
             .field("directory", &self.directory)
+            .field("patch", &self.patch)
             .field("budget", &self.budget)
             .finish_non_exhaustive()
     }
@@ -169,6 +177,7 @@ struct ParsedContainer {
     info: ContainerInfo,
     entries: BTreeMap<StableGuid, EntryInfo>,
     chunks: BTreeMap<u32, ChunkInfo>,
+    patch: Option<PatchView>,
 }
 
 impl ContainerReader {
@@ -182,9 +191,42 @@ impl ContainerReader {
         bytes: impl Into<Arc<[u8]>>,
         budget: ContainerReadBudget,
     ) -> Result<Self, ContainerError> {
-        Self::with_budget_and_block_decode_backend(
+        Self::with_budget_patch_limits_and_block_decode_backend(
             bytes,
             budget,
+            PatchLimits::default(),
+            Arc::new(crate::block::CpuBlockDecodeBackend),
+        )
+    }
+
+    /// Validates memory-backed bytes under an explicit incremental patch policy.
+    ///
+    /// Trailing `PAP1` segments are parsed and validated while mounting; a
+    /// segment that exceeds `patch_limits` is rejected before any payload is
+    /// materialized.
+    pub fn new_with_patch_limits(
+        bytes: impl Into<Arc<[u8]>>,
+        patch_limits: PatchLimits,
+    ) -> Result<Self, ContainerError> {
+        Self::with_budget_patch_limits_and_block_decode_backend(
+            bytes,
+            ContainerReadBudget::default(),
+            patch_limits,
+            Arc::new(crate::block::CpuBlockDecodeBackend),
+        )
+    }
+
+    /// Validates memory-backed bytes under a shared budget and explicit patch
+    /// policy.
+    pub fn with_budget_and_patch_limits(
+        bytes: impl Into<Arc<[u8]>>,
+        budget: ContainerReadBudget,
+        patch_limits: PatchLimits,
+    ) -> Result<Self, ContainerError> {
+        Self::with_budget_patch_limits_and_block_decode_backend(
+            bytes,
+            budget,
+            patch_limits,
             Arc::new(crate::block::CpuBlockDecodeBackend),
         )
     }
@@ -196,9 +238,28 @@ impl ContainerReader {
         budget: ContainerReadBudget,
         block_decode_backend: Arc<dyn crate::block::BlockDecodeBackend>,
     ) -> Result<Self, ContainerError> {
+        Self::with_budget_patch_limits_and_block_decode_backend(
+            bytes,
+            budget,
+            PatchLimits::default(),
+            block_decode_backend,
+        )
+    }
+
+    fn with_budget_patch_limits_and_block_decode_backend(
+        bytes: impl Into<Arc<[u8]>>,
+        budget: ContainerReadBudget,
+        patch_limits: PatchLimits,
+        block_decode_backend: Arc<dyn crate::block::BlockDecodeBackend>,
+    ) -> Result<Self, ContainerError> {
         let bytes = bytes.into();
         let source = crate::MemoryRangeSource::new(bytes.clone());
-        let parsed = parse_source(&source, &budget, block_decode_backend.as_ref())?;
+        let parsed = parse_source(
+            &source,
+            &budget,
+            patch_limits,
+            block_decode_backend.as_ref(),
+        )?;
         Ok(Self {
             backing: Backing::Memory(bytes),
             info: parsed.info,
@@ -206,6 +267,7 @@ impl ContainerReader {
                 entries: parsed.entries,
                 chunks: parsed.chunks,
             },
+            patch: parsed.patch,
             budget,
             block_decode_backend,
         })
@@ -273,6 +335,37 @@ impl ContainerReader {
         budget: ContainerReadBudget,
         block_decode_backend: Arc<dyn crate::block::BlockDecodeBackend>,
     ) -> Result<Self, ContainerError> {
+        Self::from_range_source_budget_patch_limits_and_backend(
+            source,
+            budget,
+            PatchLimits::default(),
+            block_decode_backend,
+        )
+    }
+
+    /// Mounts a range source under an explicit incremental patch policy.
+    ///
+    /// Patch segments are streamed from the source and validated while mounting,
+    /// so a range-backed patched container never materializes its base bytes.
+    pub fn from_range_source_with_patch_limits(
+        source: Arc<dyn crate::RangeSource>,
+        budget: ContainerReadBudget,
+        patch_limits: PatchLimits,
+    ) -> Result<Self, ContainerError> {
+        Self::from_range_source_budget_patch_limits_and_backend(
+            source,
+            budget,
+            patch_limits,
+            Arc::new(crate::block::CpuBlockDecodeBackend),
+        )
+    }
+
+    fn from_range_source_budget_patch_limits_and_backend(
+        source: Arc<dyn crate::RangeSource>,
+        budget: ContainerReadBudget,
+        patch_limits: PatchLimits,
+        block_decode_backend: Arc<dyn crate::block::BlockDecodeBackend>,
+    ) -> Result<Self, ContainerError> {
         let maximum_read_bytes = source.maximum_read_bytes().get();
         let source: Arc<dyn crate::RangeSource> = if maximum_read_bytes < usize::MAX {
             Arc::new(BoundedSource {
@@ -282,7 +375,12 @@ impl ContainerReader {
         } else {
             source
         };
-        let parsed = parse_source(source.as_ref(), &budget, block_decode_backend.as_ref())?;
+        let parsed = parse_source(
+            source.as_ref(),
+            &budget,
+            patch_limits,
+            block_decode_backend.as_ref(),
+        )?;
         Ok(Self {
             backing: Backing::Range(source),
             info: parsed.info,
@@ -290,6 +388,7 @@ impl ContainerReader {
                 entries: parsed.entries,
                 chunks: parsed.chunks,
             },
+            patch: parsed.patch,
             budget,
             block_decode_backend,
         })
@@ -301,9 +400,10 @@ impl ContainerReader {
         source: Arc<dyn crate::RangeSource>,
         block_decode_backend: Arc<dyn crate::block::BlockDecodeBackend>,
     ) -> Result<Self, ContainerError> {
-        Self::from_range_source_with_budget_and_block_decode_backend(
+        Self::from_range_source_budget_patch_limits_and_backend(
             source,
             ContainerReadBudget::default(),
+            PatchLimits::default(),
             block_decode_backend,
         )
     }
@@ -342,6 +442,17 @@ impl ContainerReader {
         path: impl AsRef<std::path::Path>,
         budget: ContainerReadBudget,
     ) -> Result<Self, ContainerError> {
+        Self::from_mmap_file_with_budget_and_patch_limits(path, budget, PatchLimits::default())
+    }
+
+    /// Mounts a read-only memory-mapped file under a shared budget and explicit
+    /// incremental patch policy.
+    #[cfg(feature = "mmap")]
+    pub fn from_mmap_file_with_budget_and_patch_limits(
+        path: impl AsRef<std::path::Path>,
+        budget: ContainerReadBudget,
+        patch_limits: PatchLimits,
+    ) -> Result<Self, ContainerError> {
         let source = Arc::new(
             crate::MmapRangeSource::open(path)
                 .map_err(|error| ContainerError::Source(error.to_string()))?,
@@ -351,19 +462,26 @@ impl ContainerReader {
             .get(8..10)
             .and_then(|bytes| read_u16(bytes, 0).ok());
         if version == Some(CHUNK_FORMAT_VERSION) {
-            let view = MmapV2DirectoryView::from_source(Arc::clone(&source), budget.clone())?;
+            let view = MmapV2DirectoryView::from_source_with_patch_limits(
+                Arc::clone(&source),
+                budget.clone(),
+                patch_limits,
+            )?;
+            let patch = view.patch().cloned();
             return Ok(Self {
                 backing: Backing::Range(source),
                 info: view.info(),
                 directory: DirectoryIndex::Mmap(view),
+                patch,
                 budget,
                 block_decode_backend: Arc::new(crate::block::CpuBlockDecodeBackend),
             });
         }
         let source: Arc<dyn crate::RangeSource> = source;
-        Self::from_range_source_with_budget_and_block_decode_backend(
+        Self::from_range_source_budget_patch_limits_and_backend(
             source,
             budget,
+            patch_limits,
             Arc::new(crate::block::CpuBlockDecodeBackend),
         )
     }
@@ -376,12 +494,29 @@ impl ContainerReader {
     #[must_use]
     /// Returns whether this container contains the specified asset.
     pub fn contains(&self, guid: StableGuid) -> bool {
-        self.directory.contains(guid)
+        match &self.patch {
+            Some(patch) => patch.logical_contains(guid, &|guid| self.directory.contains(guid)),
+            None => self.directory.contains(guid),
+        }
     }
     #[must_use]
     /// Returns validated TOC metadata for an asset, if present.
+    ///
+    /// An entry supplied by an incremental patch reports [`PATCH_CHUNK_ID`] as
+    /// its chunk id and its offset inside the patch segment.
     pub fn entry(&self, guid: StableGuid) -> Option<EntryInfo> {
-        self.directory.entry(guid)
+        match &self.patch {
+            Some(patch) => {
+                if let Some(entry) = patch.entry(guid) {
+                    return Some(entry);
+                }
+                if patch.is_deleted(guid) {
+                    return None;
+                }
+                self.directory.entry(guid)
+            }
+            None => self.directory.entry(guid),
+        }
     }
 
     /// Returns validated metadata for one independently stored chunk.
@@ -390,9 +525,42 @@ impl ContainerReader {
         self.directory.chunk(id)
     }
 
+    /// Returns the validated incremental patch view, if one is mounted.
+    #[must_use]
+    pub fn patch(&self) -> Option<&PatchView> {
+        self.patch.as_ref()
+    }
+
+    /// Reports whether this container carries at least one patch segment.
+    #[must_use]
+    pub fn has_incremental_patch(&self) -> bool {
+        self.patch.is_some()
+    }
+
+    /// Returns every byte backing this container, including trailing segments.
+    ///
+    /// The snapshot is the exact input a patch is appended to, so it is also how
+    /// [`crate::IncrementalPatch::apply`] obtains its base bytes.
+    pub(crate) fn container_snapshot(&self) -> Result<Vec<u8>, ContainerError> {
+        match &self.backing {
+            Backing::Memory(bytes) => Ok(bytes.to_vec()),
+            Backing::Range(source) => {
+                let mut buffer = self.budget.buffer(source.len())?;
+                read_from_source(source.as_ref(), 0, &mut buffer)?;
+                Ok(buffer.into_vec())
+            }
+        }
+    }
+
     /// GUIDs in canonical on-disk order.
+    ///
+    /// A patched container returns the merged logical view: deleted GUIDs are
+    /// absent and upserted GUIDs are interleaved in ascending order.
     pub fn guids(&self) -> impl Iterator<Item = StableGuid> + '_ {
-        self.directory.guids()
+        match &self.patch {
+            Some(patch) => GuidIter::Merged(patch.merged_guids(self.directory.guids()).into_iter()),
+            None => self.directory.guids(),
+        }
     }
 
     /// Reads a byte range from a decoded payload. Raw payloads use direct
@@ -404,10 +572,7 @@ impl ContainerReader {
         offset: u64,
         out: &mut [u8],
     ) -> Result<(), ContainerError> {
-        let entry = self
-            .directory
-            .entry(guid)
-            .ok_or(ContainerError::MissingAsset(guid))?;
+        let entry = self.entry(guid).ok_or(ContainerError::MissingAsset(guid))?;
         let len = u64::try_from(out.len()).map_err(|_| ContainerError::IntegerOverflow)?;
         let end = offset
             .checked_add(len)
@@ -418,6 +583,23 @@ impl ContainerReader {
         let limits = self.budget.limits();
         limits.check("output bytes", len, limits.max_output_bytes)?;
         if out.is_empty() {
+            return Ok(());
+        }
+        if entry.chunk_id == PATCH_CHUNK_ID {
+            let payload = self
+                .patch
+                .as_ref()
+                .and_then(|patch| patch.payload(guid))
+                .ok_or(ContainerError::MissingAsset(guid))?;
+            let start = usize::try_from(offset).map_err(|_| ContainerError::IntegerOverflow)?;
+            let finish = start
+                .checked_add(out.len())
+                .ok_or(ContainerError::IntegerOverflow)?;
+            out.copy_from_slice(
+                payload
+                    .get(start..finish)
+                    .ok_or(ContainerError::OutOfBounds)?,
+            );
             return Ok(());
         }
         if self.info.version == CHUNK_FORMAT_VERSION {
@@ -524,6 +706,13 @@ impl ContainerReader {
                 .ok_or(ContainerError::IntegerOverflow)?;
         }
         limits.check("output bytes", total, limits.max_output_bytes)?;
+        if self.batch_touches_patch(requests) {
+            let mut outputs = Vec::with_capacity(requests.len());
+            for request in requests.iter().copied() {
+                outputs.push(self.read_range_owned(request.guid, request.offset, request.len)?);
+            }
+            return Ok(outputs);
+        }
         let _outputs_reservation = self.budget.reserve(total)?;
 
         if requests.iter().any(|request| {
@@ -744,6 +933,20 @@ impl ContainerReader {
                 .ok_or(ContainerError::IntegerOverflow)?;
         }
         limits.check("output bytes", total, limits.max_output_bytes)?;
+        if self.batch_touches_patch(requests) {
+            for (&request, &output_offset) in requests.iter().zip(output_offsets) {
+                let len =
+                    usize::try_from(request.len).map_err(|_| ContainerError::IntegerOverflow)?;
+                let end = output_offset
+                    .checked_add(len)
+                    .ok_or(ContainerError::IntegerOverflow)?;
+                let target = output
+                    .get_mut(output_offset..end)
+                    .ok_or(ContainerError::InvalidRange)?;
+                self.read_range(request.guid, request.offset, target)?;
+            }
+            return Ok(());
+        }
         let _outputs_reservation = self.budget.reserve(total)?;
 
         if requests.iter().any(|request| {
@@ -976,7 +1179,6 @@ impl ContainerReader {
         request: RangeRequest,
     ) -> Result<usize, ContainerError> {
         let entry = self
-            .directory
             .entry(request.guid)
             .ok_or(ContainerError::MissingAsset(request.guid))?;
         let end = request
@@ -987,6 +1189,19 @@ impl ContainerReader {
             return Err(ContainerError::InvalidRange);
         }
         usize::try_from(request.len).map_err(|_| ContainerError::IntegerOverflow)
+    }
+
+    /// Reports whether any request in a batch is answered by a patch segment.
+    ///
+    /// Patch entries live in a trailer instead of the base chunk table, so a
+    /// batch that touches one falls back to per-request delivery.
+    fn batch_touches_patch(&self, requests: &[RangeRequest]) -> bool {
+        match &self.patch {
+            Some(patch) => requests
+                .iter()
+                .any(|request| patch.kind(request.guid).is_some()),
+            None => false,
+        }
     }
 
     fn read_physical_range(&self, offset: u64, out: &mut [u8]) -> Result<(), ContainerError> {
@@ -1242,10 +1457,7 @@ impl ContainerReader {
 
     /// Reads and verifies the complete raw payload.
     pub fn read_all(&self, guid: StableGuid) -> Result<Vec<u8>, ContainerError> {
-        let entry = self
-            .directory
-            .entry(guid)
-            .ok_or(ContainerError::MissingAsset(guid))?;
+        let entry = self.entry(guid).ok_or(ContainerError::MissingAsset(guid))?;
         let limits = self.budget.limits();
         limits.check("output bytes", entry.raw_len, limits.max_output_bytes)?;
         let mut out = self.budget.buffer(entry.raw_len)?;
@@ -1274,6 +1486,14 @@ impl ContainerReader {
     /// ([`ContainerError::OutOfBounds`], [`ContainerError::Truncated`]) when a
     /// recorded range no longer fits the backing.
     pub fn entry_payload(&self, guid: StableGuid) -> Result<CellPayload, ContainerError> {
+        if let Some(patch) = &self.patch {
+            if let Some(payload) = patch.payload(guid) {
+                return Ok(CellPayload::Owned(payload.to_vec()));
+            }
+            if patch.is_deleted(guid) {
+                return Err(ContainerError::MissingAsset(guid));
+            }
+        }
         #[cfg(feature = "mmap")]
         if let DirectoryIndex::Mmap(view) = &self.directory {
             return view.entry_payload_with_backend(guid, self.block_decode_backend.as_ref());
@@ -1380,7 +1600,7 @@ impl PhysicalBatch {
     }
 }
 
-fn read_from_source(
+pub(crate) fn read_from_source(
     source: &dyn crate::RangeSource,
     offset: u64,
     out: &mut [u8],
@@ -1399,6 +1619,7 @@ fn read_from_source(
 fn parse_source(
     source: &dyn crate::RangeSource,
     budget: &ContainerReadBudget,
+    patch_limits: PatchLimits,
     block_decode_backend: &dyn crate::block::BlockDecodeBackend,
 ) -> Result<ParsedContainer, ContainerError> {
     let limits = budget.limits();
@@ -1410,7 +1631,34 @@ fn parse_source(
     }
     match read_u16(&prefix, 8)? {
         FORMAT_VERSION => parse_v1(source, budget),
-        CHUNK_FORMAT_VERSION => parse_v2(source, budget, block_decode_backend),
+        CHUNK_FORMAT_VERSION => {
+            let mut parsed = parse_v2(source, budget, block_decode_backend)?;
+            let entries = &parsed.entries;
+            let base_contains = move |guid: StableGuid| entries.contains_key(&guid);
+            let extra = source.len().saturating_sub(parsed.info.total_len);
+            let patch = match PatchView::parse_from_source(
+                source,
+                &parsed.info,
+                patch_limits,
+                budget,
+                &base_contains,
+            ) {
+                Ok(view) => view,
+                // A tail that is too short to hold a segment header or that
+                // carries a foreign magic cannot be an incremental patch, so
+                // the declared container length is simply wrong.
+                Err(ContainerError::NotAPatchSegment) => return Err(ContainerError::InvalidHeader),
+                Err(ContainerError::Truncated) if extra < INCREMENTAL_PATCH_HEADER_SIZE as u64 => {
+                    return Err(ContainerError::InvalidHeader);
+                }
+                Err(error) => return Err(error),
+            };
+            if extra > 0 && patch.is_none() {
+                return Err(ContainerError::InvalidHeader);
+            }
+            parsed.patch = patch;
+            Ok(parsed)
+        }
         version => Err(ContainerError::UnsupportedVersion(version)),
     }
 }
@@ -1576,6 +1824,7 @@ fn parse_v1(
         },
         entries,
         chunks: BTreeMap::new(),
+        patch: None,
     })
 }
 
@@ -1617,13 +1866,26 @@ fn parse_v2(
     if total_len > source.len() {
         return Err(ContainerError::Truncated);
     }
+    if total_len < source.len() {
+        // Everything past the declared container has to be an incremental patch
+        // segment. When the tail cannot be one, the declared length is wrong and
+        // the container is rejected before any payload field is interpreted.
+        let tail = source.len() - total_len;
+        if tail < INCREMENTAL_PATCH_HEADER_SIZE as u64 {
+            return Err(ContainerError::InvalidHeader);
+        }
+        let mut magic = [0_u8; 4];
+        read_from_source(source, total_len, &mut magic)?;
+        if magic != INCREMENTAL_PATCH_MAGIC {
+            return Err(ContainerError::InvalidHeader);
+        }
+    }
     if dir_off != CHUNK_HEADER_SIZE as u64
         || dir_len != expected_dir_len
         || table_off < dir_end
         || table_off % 8 != 0
         || table_len != expected_table_len
         || payload_off < table_end
-        || total_len != source.len()
         || payload_off > total_len
     {
         return Err(ContainerError::InvalidHeader);
@@ -1879,6 +2141,7 @@ fn parse_v2(
         },
         entries,
         chunks,
+        patch: None,
     })
 }
 
@@ -2003,7 +2266,7 @@ where
     Ok(())
 }
 
-fn decode_deflate(
+pub(crate) fn decode_deflate(
     stored: &[u8],
     raw_len: u64,
     budget: &ContainerReadBudget,
