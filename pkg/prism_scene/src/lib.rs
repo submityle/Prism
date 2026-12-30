@@ -121,9 +121,10 @@ pub use materialize::{
 };
 #[cfg(feature = "materialize")]
 pub use nested_runtime::{
-    reload_invalidated_nested_trees, replace_nested_typed, spawn_nested_typed,
-    NestedInstantiateError, NestedProviderError, NestedReloadBatchError, NestedReplaceError,
-    NestedSceneProvider, NestedSpawnLimits, SceneTreeChild, SceneTreeSpawn,
+    abandoned_nested_stage_leaks, reload_invalidated_nested_trees, replace_nested_typed,
+    spawn_nested_typed, stage_nested_replacement, stage_nested_tree, NestedInstantiateError,
+    NestedProviderError, NestedReloadBatchError, NestedReplaceError, NestedSceneProvider,
+    NestedSpawnLimits, NestedStageLeaks, NestedTreeStage, SceneTreeChild, SceneTreeSpawn,
 };
 #[cfg(feature = "materialize")]
 pub use override_replay::{
@@ -285,6 +286,10 @@ mod materialize_tests;
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/nested_runtime.rs"]
 mod nested_runtime_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/nested_stage.rs"]
+mod nested_stage_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/override_replay.rs"]

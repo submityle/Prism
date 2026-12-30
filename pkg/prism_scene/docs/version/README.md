@@ -4,6 +4,7 @@
 
 | 版本 | 摘要 | 文档 |
 |---|---|---|
+| v0.6.0 | stage-only 嵌套树原语：`stage_nested_tree` / `stage_nested_replacement` + `NestedTreeStage::commit` / `discard`；`replace_nested_typed` 与 `reload_invalidated_nested_trees` 改为内部复用该原语；`SceneTreeSpawn::instance_count`、`abandoned_nested_stage_leaks` 泄漏计数 | [v0.6.0.md](v0.6.0.md) |
 | v0.5.0 | PRST 模板列借用视图：`TemplateView` / `decode_template_view` / `spawn_from_view`；`decode_template` 与 `decode_plan` 退化为视图的 owned 物化薄封装；`InstantiateError` 新增 `InvalidTemplate` | [v0.5.0.md](v0.5.0.md) |
 | v0.4.0 | crate-local 可执行契约：事务化 typed 实例化、override replay、nested typed scene、residency 调度、PRST/PMNF codec、reload plan、PRSI v1 scene snapshot | [v0.4.0.md](v0.4.0.md) |
 | v0.2.0 | 历史快照：M0+M1+M2 垂直切片（plan 校验、确定性 remap、列物化、override 校验） | [v0.2.0.md](v0.2.0.md) |

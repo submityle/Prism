@@ -4,11 +4,24 @@
 //! opaque plan columns. It provides bounded nested-tree ownership, replacement,
 //! and rollback; callers that start from baked opaque columns must first use the
 //! scene materializer registry to produce typed constructors.
+//!
+//! Replacement is split into two primitives so a caller controls the exact
+//! point at which the old generation stops being authoritative:
+//!
+//! - [`stage_nested_tree`] / [`stage_nested_replacement`] build a complete new
+//!   tree and touch no old entity — staging is purely additive.
+//! - [`NestedTreeStage::commit`] is the single, infallible retirement point;
+//!   [`NestedTreeStage::discard`] unwinds the staged tree instead.
+//!
+//! [`replace_nested_typed`] and [`reload_invalidated_nested_trees`] are the
+//! ready-made compositions of those two steps.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
+
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::instance::SceneInstance;
 use crate::instantiate::{
@@ -17,6 +30,7 @@ use crate::instantiate::{
 };
 use crate::template::SceneTemplate;
 use prism_asset::StableGuid;
+use prism_ecs::entity::Entity;
 use prism_ecs::hierarchy::ChildOf;
 use prism_ecs::world::World;
 
@@ -116,6 +130,17 @@ impl SceneTreeSpawn {
         }
         removed + despawn_instance(world, &self.root)
     }
+
+    /// Counts the scene instances this tree owns, its root included.
+    #[must_use]
+    pub fn instance_count(&self) -> usize {
+        1usize.saturating_add(
+            self.children
+                .iter()
+                .map(|child| child.tree.instance_count())
+                .fold(0usize, usize::saturating_add),
+        )
+    }
 }
 
 /// Failure while building a nested scene tree.
@@ -185,11 +210,239 @@ pub fn spawn_nested_typed<P: NestedSceneProvider>(
     )
 }
 
+/// Diagnostic counters for staged trees that were never committed or discarded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NestedStageLeaks {
+    /// Stages dropped without [`NestedTreeStage::commit`] or
+    /// [`NestedTreeStage::discard`].
+    pub stages: usize,
+    /// Scene instances those abandoned stages left live in the world.
+    pub instances: usize,
+}
+
+static ABANDONED_STAGES: AtomicUsize = AtomicUsize::new(0);
+static ABANDONED_INSTANCES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the monotonic abandoned-stage counters.
+///
+/// `Drop` cannot reach a [`World`], so an abandoned [`NestedTreeStage`] cannot
+/// despawn its own instances. Instead it records itself here, which turns a
+/// silent leak into a countable one: a non-zero delta between two snapshots
+/// names a staged generation that no owner handle can reach any more. The
+/// counters are process-wide and never reset, so callers compare two snapshots
+/// instead of reading an absolute value.
+#[must_use]
+pub fn abandoned_nested_stage_leaks() -> NestedStageLeaks {
+    NestedStageLeaks {
+        stages: ABANDONED_STAGES.load(Ordering::Relaxed),
+        instances: ABANDONED_INSTANCES.load(Ordering::Relaxed),
+    }
+}
+
+/// Leak accounting for one stage that is neither committed nor discarded.
+#[derive(Debug)]
+struct StageLeakGuard {
+    instances: usize,
+    armed: bool,
+}
+
+impl StageLeakGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StageLeakGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        ABANDONED_STAGES.fetch_add(1, Ordering::Relaxed);
+        ABANDONED_INSTANCES.fetch_add(self.instances, Ordering::Relaxed);
+    }
+}
+
+/// One complete nested generation that is live but not yet authoritative.
+///
+/// Staging is additive: every staged entity exists before any old entity is
+/// touched, and no old entity is touched before [`Self::commit`]. A caller that
+/// can re-enter [`World`] during staging — a component or despawn hook, an
+/// observer, or a [`NestedSceneProvider`] callback — therefore always resolves
+/// the previous generation, never a half-retired one.
+///
+/// A replacement stage owns its own handle to the previous generation, so
+/// [`Self::commit`] is the only place where retirement happens and it cannot
+/// fail. A stage must end in exactly one of [`Self::commit`] or
+/// [`Self::discard`]; both consume it. Dropping it instead leaks the staged
+/// instances, which [`abandoned_nested_stage_leaks`] counts.
+#[derive(Debug)]
+#[must_use = "a staged generation must be committed or discarded; dropping it leaks its instances"]
+pub struct NestedTreeStage {
+    staged: SceneTreeSpawn,
+    previous: Option<SceneTreeSpawn>,
+    guard: StageLeakGuard,
+}
+
+impl NestedTreeStage {
+    fn new(staged: SceneTreeSpawn, previous: Option<SceneTreeSpawn>) -> Self {
+        let guard = StageLeakGuard {
+            instances: staged.instance_count(),
+            armed: true,
+        };
+        Self {
+            staged,
+            previous,
+            guard,
+        }
+    }
+
+    /// The live root entity of the staged generation.
+    ///
+    /// This is `None` only for the empty plan shape that a [`SceneTreeSpawn`]
+    /// also represents without a root; every successfully staged tree attaches
+    /// one.
+    #[must_use]
+    pub fn staged_root(&self) -> Option<Entity> {
+        self.staged.root.root
+    }
+
+    /// The generation this stage would retire, for replacement stages.
+    #[must_use]
+    pub fn previous(&self) -> Option<&SceneTreeSpawn> {
+        self.previous.as_ref()
+    }
+
+    /// Number of scene instances owned by the staged generation, root included.
+    #[must_use]
+    pub fn instance_count(&self) -> usize {
+        self.staged.instance_count()
+    }
+
+    /// Retires the previous generation and hands over the staged one.
+    ///
+    /// This is the only retirement point and it cannot fail: the staged
+    /// generation is complete and live before the first old entity is
+    /// despawned, so a re-entrant observer never sees a world that has lost both
+    /// generations. Despawn hooks still observe the old generation progressing
+    /// to death, which is the same exposure as any single-generation teardown.
+    ///
+    /// The caller's own handle to the previous tree, if it kept one, is stale
+    /// after this call and must not be despawned again.
+    pub fn commit(mut self, world: &mut World) -> SceneTreeSpawn {
+        self.guard.disarm();
+        let previous = self.previous.take();
+        let staged = self.staged;
+        if let Some(previous) = previous {
+            previous.despawn_tree(world);
+        }
+        staged
+    }
+
+    /// Destroys the staged generation and leaves the previous one authoritative.
+    ///
+    /// Returns the number of despawned staged entities.
+    pub fn discard(mut self, world: &mut World) -> usize {
+        self.guard.disarm();
+        self.previous = None;
+        self.staged.despawn_tree(world)
+    }
+}
+
+/// Builds a complete nested tree without touching any existing generation.
+///
+/// The returned stage is live but unowned: commit it to make it authoritative,
+/// or discard it to return the world to its previous state. Every failure is
+/// rolled back inside the call, so a returned [`Err`] leaves the world exactly
+/// as it was.
+pub fn stage_nested_tree<P: NestedSceneProvider>(
+    world: &mut World,
+    template: &SceneTemplate,
+    root_plan: TypedSpawnPlan,
+    provider: &P,
+    limits: NestedSpawnLimits,
+) -> Result<NestedTreeStage, NestedInstantiateError> {
+    template
+        .validate()
+        .map_err(NestedInstantiateError::InvalidTemplate)?;
+    if limits.max_instances == 0 {
+        return Err(NestedInstantiateError::InstanceLimit);
+    }
+    let mut active = vec![template.guid];
+    let mut count = 0;
+    let staged = spawn_tree(
+        world,
+        template,
+        root_plan,
+        provider,
+        limits,
+        0,
+        &mut active,
+        &mut count,
+        None,
+    )?;
+    Ok(NestedTreeStage::new(staged, None))
+}
+
+/// Builds a complete replacement tree while `previous` stays authoritative.
+///
+/// `previous` is only read, so no old entity is despawned and the caller keeps a
+/// usable generation until it commits. The stage takes its own handle to the
+/// previous tree, which is retired by [`NestedTreeStage::commit`]; a caller that
+/// also holds the borrowed handle must treat it as stale from then on.
+pub fn stage_nested_replacement<P: NestedSceneProvider>(
+    world: &mut World,
+    previous: &SceneTreeSpawn,
+    template: &SceneTemplate,
+    root_plan: TypedSpawnPlan,
+    provider: &P,
+    limits: NestedSpawnLimits,
+) -> Result<NestedTreeStage, NestedInstantiateError> {
+    let old_guid = previous
+        .root
+        .root
+        .and_then(|root| world.get::<SceneInstance>(root))
+        .map(|instance| instance.template);
+    if old_guid != Some(template.guid) {
+        return Err(NestedInstantiateError::TemplateIdentityMismatch {
+            previous: old_guid,
+            replacement: template.guid,
+        });
+    }
+    template
+        .validate()
+        .map_err(NestedInstantiateError::InvalidTemplate)?;
+    if limits.max_instances == 0 {
+        return Err(NestedInstantiateError::InstanceLimit);
+    }
+    let mut active = vec![template.guid];
+    let mut count = 0;
+    let staged = spawn_tree(
+        world,
+        template,
+        root_plan,
+        provider,
+        limits,
+        0,
+        &mut active,
+        &mut count,
+        Some(previous),
+    )?;
+    Ok(NestedTreeStage::new(
+        staged,
+        Some(clone_tree_handle(previous)),
+    ))
+}
+
 /// Rebuilds a live nested tree beside the old tree, then swaps ownership only
 /// after every replacement node and typed override replay succeeds. The world
 /// is exclusively borrowed throughout, so no observer can resolve a partial
 /// generation through this API. On failure, the old tree remains live and the
 /// completed staged replacement is destroyed.
+///
+/// This is [`stage_nested_replacement`] followed by an immediate
+/// [`NestedTreeStage::commit`]. Callers that must keep the window between
+/// "complete" and "authoritative" open — for example to publish the new trees in
+/// the same step as another subsystem — use the two primitives directly.
 pub fn replace_nested_typed<P: NestedSceneProvider>(
     world: &mut World,
     previous: SceneTreeSpawn,
@@ -198,18 +451,40 @@ pub fn replace_nested_typed<P: NestedSceneProvider>(
     provider: &P,
     limits: NestedSpawnLimits,
 ) -> Result<SceneTreeSpawn, NestedReplaceError> {
-    let replacement =
-        stage_nested_replacement(world, &previous, template, root_plan, provider, limits)?;
-    previous.despawn_tree(world);
-    Ok(replacement)
+    match stage_nested_replacement(world, &previous, template, root_plan, provider, limits) {
+        Ok(stage) => Ok(stage.commit(world)),
+        Err(cause) => Err(NestedReplaceError {
+            cause,
+            previous: Box::new(previous),
+        }),
+    }
 }
 
 /// Reloads every live tree whose root template is in the invalidated GUID set.
-/// All replacements are staged before any old tree is retired. `max_instances`
-/// bounds the total candidate instances across the batch. A failure destroys
-/// completed candidates and returns every old tree to the caller. The
-/// invalidation set should contain the cache's complete transitive `dependent`
-/// closure so a changed nested template reloads its live roots.
+///
+/// # Two-phase staging
+///
+/// A batch still needs both phases, and the stage primitive is what makes them
+/// sound rather than incidental:
+///
+/// 1. every candidate is staged additively, so the whole batch can still be
+///    abandoned — a later failure discards the completed stages and returns
+///    every old tree live;
+/// 2. only after the last candidate stages does the batch commit each stage,
+///    which is infallible and is the single point where old trees die.
+///
+/// Committing each tree as it is staged would make a mid-batch failure
+/// unrecoverable, because a committed generation has no rollback. The batch
+/// therefore keeps "stage all, then retire all", with the retire step reduced to
+/// a sequence of infallible commits. Callers that need the retirement to land in
+/// their own publication point — for example together with a cell ownership
+/// swap — drive [`stage_nested_replacement`] and [`NestedTreeStage::commit`]
+/// directly instead of calling this batch helper.
+///
+/// `max_instances` bounds the total candidate instances across the batch. A
+/// failure destroys completed candidates and returns every old tree to the
+/// caller. The invalidation set should contain the cache's complete transitive
+/// `dependent` closure so a changed nested template reloads its live roots.
 pub fn reload_invalidated_nested_trees<P: NestedSceneProvider>(
     world: &mut World,
     trees: Vec<SceneTreeSpawn>,
@@ -222,7 +497,7 @@ pub fn reload_invalidated_nested_trees<P: NestedSceneProvider>(
     }
     let invalidated: BTreeSet<_> = invalidated.iter().copied().collect();
     let mut previous = trees.into_iter();
-    let mut staged: Vec<(SceneTreeSpawn, Option<SceneTreeSpawn>)> = Vec::new();
+    let mut staged: Vec<(SceneTreeSpawn, Option<NestedTreeStage>)> = Vec::new();
     let mut staged_instances = 0usize;
     while let Some(tree) = previous.next() {
         let root_guid = tree
@@ -235,34 +510,24 @@ pub fn reload_invalidated_nested_trees<P: NestedSceneProvider>(
             continue;
         };
         let Some(template) = provider.template(guid) else {
-            for (_, candidate) in staged.iter_mut().rev() {
-                if let Some(candidate) = candidate.take() {
-                    candidate.despawn_tree(world);
-                }
-            }
-            let mut old = staged.into_iter().map(|(old, _)| old).collect::<Vec<_>>();
-            old.push(tree);
-            old.extend(previous);
-            return Err(NestedReloadBatchError {
-                cause: NestedInstantiateError::MissingTemplate(guid),
-                trees: old,
-            });
+            return Err(abort_batch(
+                world,
+                staged,
+                NestedInstantiateError::MissingTemplate(guid),
+                tree,
+                previous,
+            ));
         };
         let plan = match provider.typed_plan(guid) {
             Ok(plan) => plan,
             Err(cause) => {
-                for (_, candidate) in staged.iter_mut().rev() {
-                    if let Some(candidate) = candidate.take() {
-                        candidate.despawn_tree(world);
-                    }
-                }
-                let mut old = staged.into_iter().map(|(old, _)| old).collect::<Vec<_>>();
-                old.push(tree);
-                old.extend(previous);
-                return Err(NestedReloadBatchError {
-                    cause: NestedInstantiateError::Provider(cause),
-                    trees: old,
-                });
+                return Err(abort_batch(
+                    world,
+                    staged,
+                    NestedInstantiateError::Provider(cause),
+                    tree,
+                    previous,
+                ));
             }
         };
         let remaining = limits.max_instances.saturating_sub(staged_instances);
@@ -271,104 +536,42 @@ pub fn reload_invalidated_nested_trees<P: NestedSceneProvider>(
             max_instances: remaining,
         };
         match stage_nested_replacement(world, &tree, template, plan, provider, tree_limits) {
-            Ok(candidate) => {
-                staged_instances = staged_instances.saturating_add(tree_instance_count(&candidate));
-                staged.push((tree, Some(candidate)));
+            Ok(stage) => {
+                staged_instances = staged_instances.saturating_add(stage.instance_count());
+                staged.push((tree, Some(stage)));
             }
-            Err(error) => {
-                for (_, candidate) in staged.iter_mut().rev() {
-                    if let Some(candidate) = candidate.take() {
-                        candidate.despawn_tree(world);
-                    }
-                }
-                let mut old = staged.into_iter().map(|(old, _)| old).collect::<Vec<_>>();
-                old.push(*error.previous);
-                old.extend(previous);
-                return Err(NestedReloadBatchError {
-                    cause: error.cause,
-                    trees: old,
-                });
-            }
+            Err(cause) => return Err(abort_batch(world, staged, cause, tree, previous)),
         }
     }
 
     let mut replacements = Vec::with_capacity(staged.len());
     for (old, candidate) in staged {
-        if let Some(candidate) = candidate {
-            old.despawn_tree(world);
-            replacements.push(candidate);
-        } else {
-            replacements.push(old);
+        match candidate {
+            Some(candidate) => replacements.push(candidate.commit(world)),
+            None => replacements.push(old),
         }
     }
     Ok(replacements)
 }
 
-fn tree_instance_count(tree: &SceneTreeSpawn) -> usize {
-    1usize.saturating_add(
-        tree.children
-            .iter()
-            .map(|child| tree_instance_count(&child.tree))
-            .fold(0usize, usize::saturating_add),
-    )
-}
-
-fn stage_nested_replacement<P: NestedSceneProvider>(
+/// Discards every completed candidate and returns the whole batch live, in
+/// caller order.
+fn abort_batch(
     world: &mut World,
-    previous: &SceneTreeSpawn,
-    template: &SceneTemplate,
-    root_plan: TypedSpawnPlan,
-    provider: &P,
-    limits: NestedSpawnLimits,
-) -> Result<SceneTreeSpawn, NestedReplaceError> {
-    let old_guid = previous
-        .root
-        .root
-        .and_then(|root| world.get::<SceneInstance>(root))
-        .map(|instance| instance.template);
-    if old_guid != Some(template.guid) {
-        return Err(NestedReplaceError {
-            cause: NestedInstantiateError::TemplateIdentityMismatch {
-                previous: old_guid,
-                replacement: template.guid,
-            },
-            previous: Box::new(clone_tree_handle(previous)),
-        });
-    }
-    if let Err(error) = template.validate() {
-        return Err(NestedReplaceError {
-            cause: NestedInstantiateError::InvalidTemplate(error),
-            previous: Box::new(clone_tree_handle(previous)),
-        });
-    }
-    if limits.max_instances == 0 {
-        return Err(NestedReplaceError {
-            cause: NestedInstantiateError::InstanceLimit,
-            previous: Box::new(clone_tree_handle(previous)),
-        });
-    }
-    let mut active = vec![template.guid];
-    let mut count = 0;
-    let replacement = match spawn_tree(
-        world,
-        template,
-        root_plan,
-        provider,
-        limits,
-        0,
-        &mut active,
-        &mut count,
-        Some(previous),
-    ) {
-        Ok(replacement) => replacement,
-        Err(cause) => {
-            return Err(NestedReplaceError {
-                cause,
-                previous: Box::new(clone_tree_handle(previous)),
-            })
+    mut staged: Vec<(SceneTreeSpawn, Option<NestedTreeStage>)>,
+    cause: NestedInstantiateError,
+    current: SceneTreeSpawn,
+    rest: impl Iterator<Item = SceneTreeSpawn>,
+) -> NestedReloadBatchError {
+    for (_, candidate) in staged.iter_mut().rev() {
+        if let Some(candidate) = candidate.take() {
+            candidate.discard(world);
         }
-    };
-    Ok(replacement)
+    }
+    let mut trees = staged.into_iter().map(|(old, _)| old).collect::<Vec<_>>();
+    trees.push(current);
+    trees.extend(rest);
+    NestedReloadBatchError { cause, trees }
 }
 
 fn clone_tree_handle(tree: &SceneTreeSpawn) -> SceneTreeSpawn {
