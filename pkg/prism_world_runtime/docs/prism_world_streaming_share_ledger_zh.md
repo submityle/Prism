@@ -107,3 +107,36 @@ cargo clippy -p prism_world_runtime --features streaming_tick --all-targets --no
 ```
 
 `-D warnings` 在本条新增/改动文件（`src/streaming_io_adapter.rs`、`text/unit/streaming_io_adapter.rs`、`src/lib.rs` 的导出行）上零告警；仓库既有两条与本条无关（`src/lib.rs` 的 `submit_stream_request` 8 参数、`src/decoded_scene_host_tests.rs` 的十六进制分组），故复现命令带两个 `-A`。
+
+## 帧工作量预算的协作边界（v0.1.0 增量 2）
+
+`prism_world::streaming_tick` 新增了**帧工作量预算**（`StreamingFrameBudget` / `StreamingFrameSnapshot`，
+设计见 `pkg/prism_world/docs/streaming_tick_design_zh.md` §12）。它与本模块的分账是两套独立拒绝源，
+接触面只有一个方法：`StreamingCellIo::classify_submit_error`。
+
+- adapter 把 `StreamingCellIoAdapterError::ShareExceeded { .. }` 归类为 `StreamingIoDenial::LaneShare`，
+  其余一律 `Other`。驱动据此把分账拒绝记入 `StreamingTickStats::lane_share_denied` 与
+  `StreamingSectorDeferral.cause == LaneShare`，**不**计入任何 `frame.deferred_*`。
+- 提交失败（含分账拒绝）一律退款：被拒的读不占帧预算，`frame.used_of(Io)` 只等于本帧真正到达
+  provider 的读数量；反之帧预算推迟的读根本没进 adapter，因此不会增加 `share.rejected`。
+- 两侧各自的恒等式互不影响：分账侧 `granted - released == Σ charged + prefetch_charged`，
+  驱动侧 `submitted == completed + cancelled + failed + pending`；帧预算推迟的工作仍在
+  `demands`/`prefetch` 队列里，既不是分账泄漏，也不是 adapter 的 `pending`/`retained`。
+- 语义差异（如实暴露，不做归一）：分账拒绝是「本帧无字节额度」，帧预算推迟是「本帧无 work 单位」；
+  前者不抬 `budget_pressure()`，后者在对应维度上直接给 100。
+
+### 共存实测（`pkg/prism_world_runtime/text/unit/streaming_io_adapter.rs` 增量 2 项）
+
+`share_denials_and_frame_budget_deferrals_stay_independent`（5 个 sector，三相）：
+
+1. 分账四路额度全 0、帧 io 上限 1：连续 2 帧共 **10** 次 `LaneShare` 拒绝，`used_of(Io) == 0`
+   （每次拒绝都退款），`frame.deferred_demand_reads == 0`，`share.rejected == lane_share_denied`；
+2. 分账恢复 `StreamingShareBudget::DEFAULT`、帧 io 上限收到 1：每帧最多 1 个读、其余 4 条记为
+   `FrameBudget(Io)` 推迟，`budget_pressure() == 100`，`share.rejected` 停在 10 不再增长；
+3. 两者全部放开：5 个 sector 全部提交，`retained == 0`、`buffered == 0`、`pending == 0`。
+
+`a_frame_budget_deferral_is_not_a_share_leak_once_the_lane_recovers`：分账饿死 2 帧（6 次拒绝、
+`used_of(Io) == 0`、零帧推迟）后只 `set_budget(DEFAULT)`，不再额外驱动：队列在 8 帧内把 3 个 sector
+全部提交，`share.rejected` 恒为 6，全程 `share.is_balanced()`。
+
+两项测试共同证明：帧预算推迟的工作没有被分账当成泄漏，分账拒绝也没有被帧预算记成自己的推迟。

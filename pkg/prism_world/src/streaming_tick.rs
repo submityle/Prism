@@ -435,6 +435,16 @@ pub trait StreamingCellIo {
 
     /// Cancels `request`, returning whether it was still cancellable.
     fn cancel(&mut self, request: u64) -> bool;
+
+    /// Classifies a submission the provider rejected.
+    ///
+    /// The default is [`StreamingIoDenial::Other`], which is right for a
+    /// provider that only fails: a provider backed by a lane share ledger
+    /// overrides this so the driver can tell a *share* denial from a *failure*
+    /// and keep its own frame budget accounting out of the ledger's counters.
+    fn classify_submit_error(&self, _error: &Self::Error) -> StreamingIoDenial {
+        StreamingIoDenial::Other
+    }
 }
 
 /// The three demand lanes, from most to least urgent.
@@ -608,6 +618,458 @@ impl StreamingTickBudget {
 impl Default for StreamingTickBudget {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+/// One dimension of the per-frame work budget.
+///
+/// A frame budget is expressed in *estimated work units* and never in
+/// wall-clock time: a millisecond ceiling cannot be replayed, and the whole
+/// tick is specified to be a pure function of its inputs, so a budget that is
+/// itself timing-dependent would make the driver non-deterministic. Each
+/// dimension is priced in the units the corresponding phase can actually
+/// consume, and [`StreamingWorkDimension::Total`] is the weighted sum of the
+/// other five.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum StreamingWorkDimension {
+    /// Weighted total of every dimension, against
+    /// [`StreamingFrameBudget::max_work_units`].
+    Total,
+    /// One unit per read submitted in phase ②, demand or speculative.
+    Io,
+    /// One unit per payload byte published by phase ④.
+    Bytes,
+    /// One unit per cell published by phase ④.
+    Cells,
+    /// One unit per tree stage instance admitted into the phase ④ transaction.
+    Trees,
+    /// One physics contact per committed cell and per committed tree.
+    Physics,
+}
+
+impl StreamingWorkDimension {
+    /// Every dimension, in the order the budget checks them.
+    pub const ALL: [Self; 6] = [
+        Self::Total,
+        Self::Io,
+        Self::Bytes,
+        Self::Cells,
+        Self::Trees,
+        Self::Physics,
+    ];
+
+    /// Index of this dimension in [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Total => 0,
+            Self::Io => 1,
+            Self::Bytes => 2,
+            Self::Cells => 3,
+            Self::Trees => 4,
+            Self::Physics => 5,
+        }
+    }
+
+    /// Stable label, used in deferral reasons and in host-side reporting.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Io => "io",
+            Self::Bytes => "bytes",
+            Self::Cells => "cells",
+            Self::Trees => "trees",
+            Self::Physics => "physics",
+        }
+    }
+}
+
+/// Payload bytes that weigh one unit of [`StreamingWorkDimension::Total`].
+///
+/// Decoding is the expensive part of a streamed cell, so a byte contributes to
+/// the pooled ceiling at one unit per 64 KiB. The per-dimension
+/// [`StreamingFrameBudget::max_decode_bytes`] ceiling stays in bytes, so a host
+/// can also cap publication directly.
+pub const DECODE_BYTES_PER_UNIT: u64 = 64 * 1024;
+
+/// Estimated work one frame performs, dimension by dimension.
+///
+/// The units are estimates by construction: only the provider knows how long a
+/// decode really takes, so the driver prices work in units it can count exactly
+/// (submissions, bytes, cells, tree stages, hook contacts) instead of guessing
+/// a duration.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamingWorkUnits {
+    /// Reads submitted in phase ②.
+    pub io_units: u64,
+    /// Payload bytes published by phase ④.
+    pub decode_bytes: u64,
+    /// Cells published by phase ④.
+    pub cell_commits: u64,
+    /// Tree stage instances admitted into the phase ④ transaction.
+    pub tree_units: u64,
+    /// Physics hook contacts caused by the phase ④ commit.
+    pub physics_touches: u64,
+}
+
+impl StreamingWorkUnits {
+    /// No work at all.
+    pub const ZERO: Self = Self {
+        io_units: 0,
+        decode_bytes: 0,
+        cell_commits: 0,
+        tree_units: 0,
+        physics_touches: 0,
+    };
+
+    /// Builds a work amount from its five dimensions.
+    pub const fn new(
+        io_units: u64,
+        decode_bytes: u64,
+        cell_commits: u64,
+        tree_units: u64,
+        physics_touches: u64,
+    ) -> Self {
+        Self {
+            io_units,
+            decode_bytes,
+            cell_commits,
+            tree_units,
+            physics_touches,
+        }
+    }
+
+    /// Cost of submitting one read.
+    pub const fn io_read() -> Self {
+        Self {
+            io_units: 1,
+            ..Self::ZERO
+        }
+    }
+
+    /// Cost of publishing one cell with `bytes` of payload plus the physics
+    /// contact the publication causes.
+    pub const fn cell_commit(bytes: u64) -> Self {
+        Self {
+            decode_bytes: bytes,
+            cell_commits: 1,
+            physics_touches: 1,
+            ..Self::ZERO
+        }
+    }
+
+    /// Cost of staging one tree plus the physics contact the publication
+    /// causes.
+    pub const fn tree_stage() -> Self {
+        Self {
+            tree_units: 1,
+            physics_touches: 1,
+            ..Self::ZERO
+        }
+    }
+
+    /// Payload bytes expressed in pooled work units, rounded up.
+    ///
+    /// Rounding up keeps a single byte from being free, so a frame budget of
+    /// zero really admits no publication at all.
+    pub const fn decode_units(&self) -> u64 {
+        let unit = DECODE_BYTES_PER_UNIT;
+        self.decode_bytes.saturating_add(unit - 1) / unit
+    }
+
+    /// Weighted total of this amount in [`StreamingWorkDimension::Total`] units.
+    pub const fn total_weight(&self) -> u64 {
+        self.io_units
+            .saturating_add(self.decode_units())
+            .saturating_add(self.cell_commits)
+            .saturating_add(self.tree_units)
+            .saturating_add(self.physics_touches)
+    }
+
+    /// Amount of one dimension.
+    pub const fn dimension(&self, dimension: StreamingWorkDimension) -> u64 {
+        match dimension {
+            StreamingWorkDimension::Total => self.total_weight(),
+            StreamingWorkDimension::Io => self.io_units,
+            StreamingWorkDimension::Bytes => self.decode_bytes,
+            StreamingWorkDimension::Cells => self.cell_commits,
+            StreamingWorkDimension::Trees => self.tree_units,
+            StreamingWorkDimension::Physics => self.physics_touches,
+        }
+    }
+
+    /// Sum of two amounts without wrapping.
+    pub const fn saturating_add(&self, other: Self) -> Self {
+        Self {
+            io_units: self.io_units.saturating_add(other.io_units),
+            decode_bytes: self.decode_bytes.saturating_add(other.decode_bytes),
+            cell_commits: self.cell_commits.saturating_add(other.cell_commits),
+            tree_units: self.tree_units.saturating_add(other.tree_units),
+            physics_touches: self.physics_touches.saturating_add(other.physics_touches),
+        }
+    }
+
+    /// Difference of two amounts, saturating at zero.
+    pub const fn saturating_sub(&self, other: Self) -> Self {
+        Self {
+            io_units: self.io_units.saturating_sub(other.io_units),
+            decode_bytes: self.decode_bytes.saturating_sub(other.decode_bytes),
+            cell_commits: self.cell_commits.saturating_sub(other.cell_commits),
+            tree_units: self.tree_units.saturating_sub(other.tree_units),
+            physics_touches: self.physics_touches.saturating_sub(other.physics_touches),
+        }
+    }
+
+    /// Whether this amount is exactly [`Self::ZERO`].
+    pub const fn is_zero(&self) -> bool {
+        self.io_units == 0
+            && self.decode_bytes == 0
+            && self.cell_commits == 0
+            && self.tree_units == 0
+            && self.physics_touches == 0
+    }
+}
+
+/// Deterministic per-frame ceiling on the work one tick may perform.
+///
+/// Every field is a *work* ceiling, checked before the work happens: the driver
+/// never relies on aborting a submission or on rolling a commit back. The
+/// [`Self::DEFAULT`] is [`Self::UNBOUNDED`], so a driver that never sets a frame
+/// budget behaves exactly like one built before this budget existed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingFrameBudget {
+    /// Weighted ceiling over every dimension together.
+    pub max_work_units: u64,
+    /// Maximum reads submitted in one frame, demand and speculative.
+    pub max_io_units: u64,
+    /// Maximum payload bytes published in one frame.
+    pub max_decode_bytes: u64,
+    /// Maximum cells published in one frame.
+    pub max_cell_commits: u64,
+    /// Maximum tree stage instances admitted in one frame.
+    pub max_tree_units: u64,
+    /// Maximum physics contacts of one frame.
+    pub max_physics_touches: u64,
+}
+
+impl StreamingFrameBudget {
+    /// No ceiling on any dimension.
+    pub const UNBOUNDED: Self = Self {
+        max_work_units: u64::MAX,
+        max_io_units: u64::MAX,
+        max_decode_bytes: u64::MAX,
+        max_cell_commits: u64::MAX,
+        max_tree_units: u64::MAX,
+        max_physics_touches: u64::MAX,
+    };
+
+    /// No work at all: every unit is deferred, nothing is dropped.
+    pub const ZERO: Self = Self {
+        max_work_units: 0,
+        max_io_units: 0,
+        max_decode_bytes: 0,
+        max_cell_commits: 0,
+        max_tree_units: 0,
+        max_physics_touches: 0,
+    };
+
+    /// Builds a budget from its six ceilings.
+    pub const fn new(
+        max_work_units: u64,
+        max_io_units: u64,
+        max_decode_bytes: u64,
+        max_cell_commits: u64,
+        max_tree_units: u64,
+        max_physics_touches: u64,
+    ) -> Self {
+        Self {
+            max_work_units,
+            max_io_units,
+            max_decode_bytes,
+            max_cell_commits,
+            max_tree_units,
+            max_physics_touches,
+        }
+    }
+
+    /// Ceiling of one dimension.
+    ///
+    /// [`StreamingWorkDimension::Total`] reports
+    /// [`Self::max_work_units`]; every other dimension reports its own field.
+    pub const fn limit_of(&self, dimension: StreamingWorkDimension) -> u64 {
+        match dimension {
+            StreamingWorkDimension::Total => self.max_work_units,
+            StreamingWorkDimension::Io => self.max_io_units,
+            StreamingWorkDimension::Bytes => self.max_decode_bytes,
+            StreamingWorkDimension::Cells => self.max_cell_commits,
+            StreamingWorkDimension::Trees => self.max_tree_units,
+            StreamingWorkDimension::Physics => self.max_physics_touches,
+        }
+    }
+
+    /// Whether no dimension is bounded at all.
+    pub const fn is_unbounded(&self) -> bool {
+        let mut index = 0;
+        while index < StreamingWorkDimension::ALL.len() {
+            if self.limit_of(StreamingWorkDimension::ALL[index]) != u64::MAX {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+}
+
+impl Default for StreamingFrameBudget {
+    fn default() -> Self {
+        Self::UNBOUNDED
+    }
+}
+
+/// Budget usage and deterministic degradation of one frame.
+///
+/// The snapshot is plain data so that two frames can be compared with `==`,
+/// which is how the determinism evidence compares whole tick sequences: the
+/// deferral counters are part of the frame's *output*, not a debugging aid, so
+/// identical inputs must produce identical counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamingFrameSnapshot {
+    /// One-based tick index this record describes.
+    pub tick: u64,
+    /// Ceilings the frame ran under.
+    pub budget: StreamingFrameBudget,
+    /// Work the frame actually performed.
+    pub used: StreamingWorkUnits,
+    /// Demand reads the frame budget deferred to a later frame.
+    pub deferred_demand_reads: usize,
+    /// Speculative reads the frame budget deferred to a later frame.
+    pub deferred_prefetch_reads: usize,
+    /// Cells the frame budget deferred to a later frame.
+    pub deferred_commit_cells: usize,
+    /// Tree stages the frame budget deferred to a later frame.
+    pub deferred_commit_trees: usize,
+}
+
+impl StreamingFrameSnapshot {
+    /// Work used in one dimension.
+    pub const fn used_of(&self, dimension: StreamingWorkDimension) -> u64 {
+        self.used.dimension(dimension)
+    }
+
+    /// Ceiling of one dimension.
+    pub const fn limit_of(&self, dimension: StreamingWorkDimension) -> u64 {
+        self.budget.limit_of(dimension)
+    }
+
+    /// Deferred units attributed to one dimension.
+    ///
+    /// Bytes and physics have no queue of their own: a byte ceiling is only
+    /// ever hit by a cell commit, and a physics ceiling is only ever hit by the
+    /// commit that causes the contact, so both report the commit backlog they
+    /// are bound to. [`StreamingWorkDimension::Total`] reports every deferred
+    /// unit once.
+    pub const fn deferred_of(&self, dimension: StreamingWorkDimension) -> u64 {
+        let counts = match dimension {
+            StreamingWorkDimension::Total => self.deferred(),
+            StreamingWorkDimension::Io => self
+                .deferred_demand_reads
+                .saturating_add(self.deferred_prefetch_reads),
+            StreamingWorkDimension::Bytes | StreamingWorkDimension::Cells => {
+                self.deferred_commit_cells
+            }
+            StreamingWorkDimension::Trees => self.deferred_commit_trees,
+            StreamingWorkDimension::Physics => self
+                .deferred_commit_cells
+                .saturating_add(self.deferred_commit_trees),
+        };
+        counts as u64
+    }
+
+    /// Every deferred unit of the frame.
+    pub const fn deferred(&self) -> usize {
+        self.deferred_demand_reads
+            .saturating_add(self.deferred_prefetch_reads)
+            .saturating_add(self.deferred_commit_cells)
+            .saturating_add(self.deferred_commit_trees)
+    }
+
+    /// Usage of one dimension in basis points; `None` for an unbounded or empty
+    /// ceiling.
+    pub fn saturation(&self, dimension: StreamingWorkDimension) -> Option<u32> {
+        let limit = self.limit_of(dimension);
+        if limit == u64::MAX {
+            return None;
+        }
+        basis_points(self.used_of(dimension), limit)
+    }
+
+    /// Derived per-frame pressure, `0` (idle) to `100` (everything deferred).
+    ///
+    /// A dimension that deferred anything reports full pressure, because a
+    /// deferral is exactly the signal the ladder could not fit the work. A
+    /// dimension that fits reports its usage percentage, and an unbounded
+    /// dimension is never under pressure. The value is the maximum over every
+    /// dimension, so a host can gate its own frame pacing on one number.
+    pub fn budget_pressure(&self) -> u8 {
+        let mut pressure = 0u32;
+        for dimension in StreamingWorkDimension::ALL {
+            let limit = self.limit_of(dimension);
+            let candidate = if self.deferred_of(dimension) > 0 {
+                100
+            } else if limit == 0 || limit == u64::MAX {
+                0
+            } else {
+                let used = self.used_of(dimension);
+                u32::try_from(used.saturating_mul(100) / limit).unwrap_or(100)
+            };
+            pressure = pressure.max(candidate.min(100));
+        }
+        pressure as u8
+    }
+
+    /// Whether the frame performed no work and deferred none.
+    pub const fn is_idle(&self) -> bool {
+        self.used.is_zero() && self.deferred() == 0
+    }
+}
+
+/// Why one sector was deferred, in machine-checkable form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamingDeferralCause {
+    /// The IO provider rejected the submission, poll, or payload.
+    Provider,
+    /// The lane share ledger refused the bytes the lane asked for.
+    LaneShare,
+    /// A completion reported a sector that did not match its request.
+    PayloadMismatch,
+    /// The per-frame work budget could not fit the unit; the dimension names
+    /// the ceiling that blocked it.
+    FrameBudget(StreamingWorkDimension),
+    /// The unified transaction failed; nothing of it was published.
+    Commit,
+}
+
+/// How the IO provider classifies a rejected submission.
+///
+/// The driver needs this distinction to keep its own degradation counters and
+/// the lane share ledger's counters independent: a lane share denial is not a
+/// frame budget deferral, and refunding its frame unit must not look like a
+/// leak to either side.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StreamingIoDenial {
+    /// The lane share ledger denied the reservation.
+    LaneShare,
+    /// Anything else: the provider failed, or the request was malformed.
+    #[default]
+    Other,
+}
+
+impl StreamingIoDenial {
+    /// Deferral cause this denial maps to.
+    pub const fn deferral_cause(self) -> StreamingDeferralCause {
+        match self {
+            Self::LaneShare => StreamingDeferralCause::LaneShare,
+            Self::Other => StreamingDeferralCause::Provider,
+        }
     }
 }
 
@@ -839,12 +1301,14 @@ pub struct StreamingTickConfig {
     pub rules: StreamingDemandRules,
     /// Per-tick budgets.
     pub budget: StreamingTickBudget,
+    /// Deterministic per-frame work budget.
+    pub frame: StreamingFrameBudget,
     /// Speculative prefetch rules.
     pub prefetch: StreamingPrefetchConfig,
 }
 
 impl StreamingTickConfig {
-    /// Builds a config from its three parts.
+    /// Builds a config from its three parts, with an unbounded frame budget.
     pub const fn new(
         observer: ObserverPose,
         rules: StreamingDemandRules,
@@ -854,8 +1318,16 @@ impl StreamingTickConfig {
             observer,
             rules,
             budget,
+            frame: StreamingFrameBudget::UNBOUNDED,
             prefetch: StreamingPrefetchConfig::DEFAULT,
         }
+    }
+
+    /// Replaces the per-frame work budget.
+    #[must_use]
+    pub const fn with_frame(mut self, frame: StreamingFrameBudget) -> Self {
+        self.frame = frame;
+        self
     }
 
     /// Replaces the prefetch rules.
@@ -872,6 +1344,7 @@ impl Default for StreamingTickConfig {
             observer: ObserverPose::new(SectorId::new(0, 0, 0, 0)),
             rules: StreamingDemandRules::DEFAULT,
             budget: StreamingTickBudget::DEFAULT,
+            frame: StreamingFrameBudget::UNBOUNDED,
             prefetch: StreamingPrefetchConfig::DEFAULT,
         }
     }
@@ -895,6 +1368,8 @@ pub struct StreamingSectorDeferral {
     pub sector: SectorId,
     /// Phase that deferred it.
     pub phase: StreamingTickPhase,
+    /// Machine-checkable cause of the deferral.
+    pub cause: StreamingDeferralCause,
     /// Rendered cause, either the provider error or a driver invariant.
     pub reason: String,
     /// First tick the sector is eligible again.
@@ -987,6 +1462,15 @@ pub struct StreamingTickStats {
     pub prefetch_ready: usize,
     /// Cumulative prefetch counters plus the share usage of this tick.
     pub prefetch: StreamingPrefetchSnapshot,
+    /// Frame budget usage and deterministic degradation of this tick.
+    pub frame: StreamingFrameSnapshot,
+    /// Submissions the IO provider refused because the lane share ledger denied
+    /// them.
+    ///
+    /// Counted apart from [`StreamingFrameSnapshot::deferred_demand_reads`]:
+    /// the ledger and the frame budget explain different ceilings, and a host
+    /// that tunes one must be able to see the other's refusals.
+    pub lane_share_denied: usize,
 }
 
 /// What one streaming tick produced.
@@ -1228,6 +1712,7 @@ where
     trend: Vec<SectorId>,
     read_ranges: BTreeMap<SectorId, ByteRange>,
     tick: u64,
+    frame: FrameLedger,
 }
 
 impl<'world, 'state, P, I, T> StreamingTickDriver<'world, 'state, P, I, T>
@@ -1266,6 +1751,7 @@ where
             trend: Vec::new(),
             read_ranges: BTreeMap::new(),
             tick: 0,
+            frame: FrameLedger::new(config.frame),
         }
     }
 
@@ -1477,6 +1963,9 @@ where
     {
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
+        // The ledger is per frame: a budget is a ceiling on *this* tick, so it
+        // starts empty and never carries usage across frames.
+        self.frame = FrameLedger::new(self.config.frame);
         let mut stats = StreamingTickStats {
             tick,
             ..StreamingTickStats::default()
@@ -1487,6 +1976,11 @@ where
         self.derive_prefetch(tick, &mut stats);
         self.yield_prefetch_to_demands(tick, &mut stats);
         stats.phases.push(StreamingTickPhase::Demand);
+
+        // Planning runs between phase ① and phase ② and is not a phase: the
+        // canonical order stays five phases long. It reserves the commit rung
+        // before any read can spend the same units.
+        let plan = self.plan_frame(tick, candidates, &mut stats);
 
         self.admit_io(tick, &mut stats);
         self.admit_prefetch(tick, &mut stats);
@@ -1502,7 +1996,11 @@ where
             commit_error: None,
             physics_error: None,
         };
-        match self.commit(tick, candidates, limits, &mut report.stats) {
+        let outcome = self.commit(tick, plan, limits, &mut report.stats);
+        // Snapshot after the commit so `used` reflects the work that was really
+        // published, refunds included; the failing path gets the same snapshot.
+        report.stats.frame = self.frame.snapshot(tick);
+        match outcome {
             Ok(outcome) => report.committed = outcome,
             Err(error) => {
                 report.stats.phases.push(StreamingTickPhase::Commit);
@@ -1530,6 +2028,124 @@ where
             });
         }
         Ok(report)
+    }
+
+    /// Reserves this frame's commit rung, between phase ① and phase ②.
+    ///
+    /// The degradation ladder is fixed, and this is where it is applied:
+    ///
+    /// 1. cells already ready to commit (phase ④ work),
+    /// 2. the tree stages and the physics contacts that commit causes,
+    /// 3. demand reads (phase ② work),
+    /// 4. speculative prefetch (phase ② work, lowest rung).
+    ///
+    /// Rungs 3 and 4 are charged later, while they run, so planning only has to
+    /// claim rungs 1 and 2 first. That is exactly what keeps a commit from
+    /// losing its units to a speculative read in the same frame: the commit
+    /// reserves before any submission, and a read that does not fit is deferred
+    /// instead of starving the commit.
+    ///
+    /// Nothing is dropped. A blocked unit is counted as deferred, stays queued,
+    /// and is eligible again next frame; an item that is larger than its whole
+    /// dimension ceiling stalls that dimension (its deferral counter and
+    /// [`StreamingFrameSnapshot::budget_pressure`] report it) rather than being
+    /// silently skipped forever.
+    fn plan_frame(
+        &mut self,
+        tick: u64,
+        candidates: &[SceneTreeKey],
+        stats: &mut StreamingTickStats,
+    ) -> FramePlan {
+        let mut cells = Vec::new();
+        for sector in self.eligible(StreamingSectorState::Ready, tick) {
+            let bytes = match self.demands.get(&sector).and_then(|entry| entry.handle) {
+                Some(handle) => match self.io.payload(handle) {
+                    Ok(payload) if payload.sector == sector => payload.len() as u64,
+                    // The payload cannot be measured right now. Charge only the
+                    // countable part: phase ④ re-reads it and defers the sector
+                    // with the real reason, refunding this reservation.
+                    _ => 0,
+                },
+                None => 0,
+            };
+            match self
+                .frame
+                .try_charge(StreamingWorkUnits::cell_commit(bytes))
+            {
+                Ok(()) => cells.push((sector, bytes)),
+                Err(dimension) => self.defer_commit_cell(sector, tick, dimension, stats),
+            }
+        }
+
+        let mut ordered = candidates.to_vec();
+        ordered.sort_unstable();
+        ordered.truncate(self.config.budget.max_tree_commits);
+        let mut trees = Vec::new();
+        for tree in ordered {
+            match self.frame.try_charge(StreamingWorkUnits::tree_stage()) {
+                Ok(()) => trees.push(tree),
+                Err(_dimension) => {
+                    // A tree key has no sector of its own, so the batch counter
+                    // is the only place the deferral can be recorded; the key is
+                    // supplied again next frame by the host.
+                    self.frame.deferred_commit_trees =
+                        self.frame.deferred_commit_trees.saturating_add(1);
+                }
+            }
+        }
+        FramePlan { cells, trees }
+    }
+
+    /// Records a demand read the frame budget could not fit.
+    fn defer_demand_read(
+        &mut self,
+        sector: SectorId,
+        tick: u64,
+        dimension: StreamingWorkDimension,
+        stats: &mut StreamingTickStats,
+    ) {
+        self.frame.deferred_demand_reads = self.frame.deferred_demand_reads.saturating_add(1);
+        // A budget deferral is not a failure: the sector keeps its state and its
+        // failure counter, and is simply eligible again next frame.
+        let retry_at = tick.saturating_add(1);
+        if let Some(entry) = self.demands.get_mut(&sector) {
+            entry.retry_at = retry_at;
+        }
+        stats.deferrals.push(StreamingSectorDeferral {
+            sector,
+            phase: StreamingTickPhase::IoAdmission,
+            cause: StreamingDeferralCause::FrameBudget(dimension),
+            reason: format!(
+                "frame budget deferred this read: {} limit reached",
+                dimension.label()
+            ),
+            retry_at,
+        });
+    }
+
+    /// Records a cell commit the frame budget could not fit.
+    fn defer_commit_cell(
+        &mut self,
+        sector: SectorId,
+        tick: u64,
+        dimension: StreamingWorkDimension,
+        stats: &mut StreamingTickStats,
+    ) {
+        self.frame.deferred_commit_cells = self.frame.deferred_commit_cells.saturating_add(1);
+        let retry_at = tick.saturating_add(1);
+        if let Some(entry) = self.demands.get_mut(&sector) {
+            entry.retry_at = retry_at;
+        }
+        stats.deferrals.push(StreamingSectorDeferral {
+            sector,
+            phase: StreamingTickPhase::Commit,
+            cause: StreamingDeferralCause::FrameBudget(dimension),
+            reason: format!(
+                "frame budget deferred this cell: {} limit reached",
+                dimension.label()
+            ),
+            retry_at,
+        });
     }
 
     /// Phase ①: derive lanes and scores, age the queue and evict stale demands.
@@ -1630,6 +2246,11 @@ where
     /// Phase ②: submit at most one budget of reads in scheduler order.
     fn admit_io(&mut self, tick: u64, stats: &mut StreamingTickStats) {
         for sector in self.eligible(StreamingSectorState::Pending, tick) {
+            let charge = StreamingWorkUnits::io_read();
+            if let Err(dimension) = self.frame.try_charge(charge) {
+                self.defer_demand_read(sector, tick, dimension, stats);
+                continue;
+            }
             let request = self.cell_request(sector);
             match self.io.submit(request) {
                 Ok(token) => {
@@ -1641,11 +2262,20 @@ where
                     stats.submitted.push(sector);
                 }
                 Err(error) => {
+                    // Nothing was submitted, so the unit goes back to the frame
+                    // budget: a refused read must not consume the ceiling that
+                    // a later read could have used.
+                    self.frame.release(charge);
+                    let denial = self.io.classify_submit_error(&error);
+                    if matches!(denial, StreamingIoDenial::LaneShare) {
+                        stats.lane_share_denied = stats.lane_share_denied.saturating_add(1);
+                    }
                     let reason = format!("{error:?}");
                     self.defer_pending(
                         sector,
                         tick,
                         StreamingTickPhase::IoAdmission,
+                        denial.deferral_cause(),
                         reason,
                         stats,
                     );
@@ -1852,6 +2482,16 @@ where
                 // skipping instead of stopping stays deterministic.
                 continue;
             }
+            let charge = StreamingWorkUnits::io_read();
+            if let Err(_dimension) = self.frame.try_charge(charge) {
+                // Speculative work is the lowest rung of the ladder: once the
+                // frame cannot fit one speculative read, every remaining
+                // candidate waits. They are still counted one by one, so the
+                // reported backlog is the whole queue and not just its head.
+                self.frame.deferred_prefetch_reads =
+                    self.frame.deferred_prefetch_reads.saturating_add(1);
+                continue;
+            }
             match self.io.submit(self.prefetch_request(sector)) {
                 Ok(token) => {
                     if let Some(entry) = self.prefetch.get_mut(&sector) {
@@ -1870,6 +2510,8 @@ where
                     stats.prefetch_submitted.push(sector);
                 }
                 Err(_) => {
+                    // A refused submission never spent its unit.
+                    self.frame.release(charge);
                     // Fail-closed: a rejected prefetch gives its slot back
                     // immediately and is dropped instead of retried forever.
                     self.prefetch.remove(&sector);
@@ -1941,11 +2583,25 @@ where
                     );
                     // Bytes of a mismatched completion are never published.
                     self.io.release(completion.handle);
-                    self.defer_pending(sector, tick, StreamingTickPhase::Completion, reason, stats);
+                    self.defer_pending(
+                        sector,
+                        tick,
+                        StreamingTickPhase::Completion,
+                        StreamingDeferralCause::PayloadMismatch,
+                        reason,
+                        stats,
+                    );
                 }
                 Err(error) => {
                     let reason = format!("{error:?}");
-                    self.defer_pending(sector, tick, StreamingTickPhase::Completion, reason, stats);
+                    self.defer_pending(
+                        sector,
+                        tick,
+                        StreamingTickPhase::Completion,
+                        StreamingDeferralCause::Provider,
+                        reason,
+                        stats,
+                    );
                 }
             }
         }
@@ -1990,17 +2646,56 @@ where
     }
 
     /// Phase ④: publish the admitted cells and trees through one transaction.
+    ///
+    /// The cells planned before phase ② keep their reservation, and cells that
+    /// only became ready in phase ③ of this very tick join them while the frame
+    /// still has units: the count cap of [`StreamingTickBudget`] and the frame
+    /// budget both have to admit them. Every unit is refunded if the work then
+    /// does not happen (a payload that vanished, a transaction that failed), so
+    /// the frame reports published work and not attempted work.
     fn commit(
         &mut self,
         tick: u64,
-        candidates: &[SceneTreeKey],
+        plan: FramePlan,
         limits: NestedSpawnLimits,
         stats: &mut StreamingTickStats,
     ) -> Result<Option<SceneReloadOutcome>, SceneReloadError<P::Error>> {
-        let mut sectors = self.eligible(StreamingSectorState::Ready, tick);
-        let mut trees = candidates.to_vec();
-        trees.sort_unstable();
-        trees.truncate(self.config.budget.max_tree_commits);
+        let FramePlan {
+            cells: charged,
+            trees,
+        } = plan;
+        let mut charged = charged;
+        let mut sectors: Vec<SectorId> = charged.iter().map(|(sector, _)| *sector).collect();
+        // Cells whose payload arrived in phase ③ of this tick were not visible
+        // when the frame was planned, and an unbounded budget used to commit
+        // them in the same tick. They join in scheduler order while both the
+        // count cap and the frame budget admit them.
+        let cap = self.config.budget.max_cell_commits;
+        for sector in self.eligible(StreamingSectorState::Ready, tick) {
+            if sectors.contains(&sector) {
+                continue;
+            }
+            if sectors.len() >= cap {
+                break;
+            }
+            let bytes = match self.demands.get(&sector).and_then(|entry| entry.handle) {
+                Some(handle) => match self.io.payload(handle) {
+                    Ok(payload) if payload.sector == sector => payload.len() as u64,
+                    _ => 0,
+                },
+                None => 0,
+            };
+            match self
+                .frame
+                .try_charge(StreamingWorkUnits::cell_commit(bytes))
+            {
+                Ok(()) => {
+                    charged.push((sector, bytes));
+                    sectors.push(sector);
+                }
+                Err(dimension) => self.defer_commit_cell(sector, tick, dimension, stats),
+            }
+        }
         if sectors.is_empty() && trees.is_empty() {
             return Ok(None);
         }
@@ -2008,6 +2703,13 @@ where
         // the provider can no longer resolve defers its sector here, so a
         // published cell is never left without its byte accounting.
         let measured = self.measure_ready_payloads(&mut sectors, tick, stats);
+        // Refund the cells the measurement dropped: their units go back to the
+        // frame so they cannot look consumed by work that never happened.
+        for (sector, bytes) in &charged {
+            if !sectors.contains(sector) {
+                self.frame.release(StreamingWorkUnits::cell_commit(*bytes));
+            }
+        }
         if sectors.is_empty() && trees.is_empty() {
             return Ok(None);
         }
@@ -2044,12 +2746,22 @@ where
             Err(error) => {
                 // The unified transaction already discarded everything it
                 // staged, so the ready payloads stay valid for the retry.
+                // Refund the whole attempt: the frame published nothing.
+                for (sector, bytes) in &charged {
+                    if sectors.contains(sector) {
+                        self.frame.release(StreamingWorkUnits::cell_commit(*bytes));
+                    }
+                }
+                for _tree in &trees {
+                    self.frame.release(StreamingWorkUnits::tree_stage());
+                }
                 let reason = format!("{error:?}");
                 for sector in &sectors {
                     self.defer_ready(
                         *sector,
                         tick,
                         StreamingTickPhase::Commit,
+                        StreamingDeferralCause::Commit,
                         reason.clone(),
                         stats,
                     );
@@ -2084,12 +2796,16 @@ where
                             fnv1a64(seed.unwrap_or(FNV_OFFSET_BASIS), payload.bytes.as_ref());
                         Ok((len, folded))
                     }
-                    Ok(_) => Err(String::from(
-                        "payload sector does not match the ready sector",
+                    Ok(_) => Err((
+                        StreamingDeferralCause::PayloadMismatch,
+                        String::from("payload sector does not match the ready sector"),
                     )),
-                    Err(error) => Err(format!("{error:?}")),
+                    Err(error) => Err((StreamingDeferralCause::Provider, format!("{error:?}"))),
                 },
-                None => Err(String::from("ready sector has no payload handle")),
+                None => Err((
+                    StreamingDeferralCause::Commit,
+                    String::from("ready sector has no payload handle"),
+                )),
             };
             match measured {
                 Ok((len, folded)) => {
@@ -2097,13 +2813,20 @@ where
                     seed = Some(folded);
                     kept.push(sector);
                 }
-                Err(reason) => {
+                Err((cause, reason)) => {
                     // Release before the entry is dropped: a deferred sector must
                     // not leave a payload slot behind.
                     if let Some(handle) = self.demands.get(&sector).and_then(|entry| entry.handle) {
                         self.io.release(handle);
                     }
-                    self.defer_ready(sector, tick, StreamingTickPhase::Commit, reason, stats);
+                    self.defer_ready(
+                        sector,
+                        tick,
+                        StreamingTickPhase::Commit,
+                        cause,
+                        reason,
+                        stats,
+                    );
                 }
             }
         }
@@ -2143,6 +2866,7 @@ where
         sector: SectorId,
         tick: u64,
         phase: StreamingTickPhase,
+        cause: StreamingDeferralCause,
         reason: String,
         stats: &mut StreamingTickStats,
     ) {
@@ -2163,6 +2887,7 @@ where
         stats.deferrals.push(StreamingSectorDeferral {
             sector,
             phase,
+            cause,
             reason,
             retry_at,
         });
@@ -2174,6 +2899,7 @@ where
         sector: SectorId,
         tick: u64,
         phase: StreamingTickPhase,
+        cause: StreamingDeferralCause,
         reason: String,
         stats: &mut StreamingTickStats,
     ) {
@@ -2186,6 +2912,7 @@ where
         stats.deferrals.push(StreamingSectorDeferral {
             sector,
             phase,
+            cause,
             reason,
             retry_at: entry.retry_at,
         });
@@ -2221,6 +2948,96 @@ where
         }
         stats.prefetch = self.prefetch_snapshot();
     }
+}
+
+/// Per-frame work accounting, charged before the work happens.
+///
+/// The ledger is reset at the start of every tick and only holds work the frame
+/// really performs: a charge is refunded when the work it paid for turns out not
+/// to happen (a refused submission, a payload that vanished before the
+/// transaction, a transaction that failed). Without the refund the frame would
+/// report work it never did, and a host pacing on
+/// [`StreamingFrameSnapshot::budget_pressure`] would slow down for nothing.
+struct FrameLedger {
+    budget: StreamingFrameBudget,
+    used: StreamingWorkUnits,
+    deferred_demand_reads: usize,
+    deferred_prefetch_reads: usize,
+    deferred_commit_cells: usize,
+    deferred_commit_trees: usize,
+}
+
+impl FrameLedger {
+    /// An empty ledger under `budget`.
+    const fn new(budget: StreamingFrameBudget) -> Self {
+        Self {
+            budget,
+            used: StreamingWorkUnits::ZERO,
+            deferred_demand_reads: 0,
+            deferred_prefetch_reads: 0,
+            deferred_commit_cells: 0,
+            deferred_commit_trees: 0,
+        }
+    }
+
+    /// Charges `delta`, or reports the first dimension that blocks it.
+    ///
+    /// The check is `used + delta <= limit` in saturating arithmetic and covers
+    /// the pooled ceiling and every individual dimension, so `used <= limit`
+    /// holds by construction for every accepted charge.
+    fn try_charge(&mut self, delta: StreamingWorkUnits) -> Result<(), StreamingWorkDimension> {
+        if let Some(blocked) = self.blocking_dimension(delta) {
+            return Err(blocked);
+        }
+        self.used = self.used.saturating_add(delta);
+        Ok(())
+    }
+
+    /// First dimension, in [`StreamingWorkDimension::ALL`] order, that has no
+    /// room for `delta`.
+    fn blocking_dimension(&self, delta: StreamingWorkUnits) -> Option<StreamingWorkDimension> {
+        StreamingWorkDimension::ALL.into_iter().find(|dimension| {
+            let limit = self.budget.limit_of(*dimension);
+            if limit == u64::MAX {
+                return false;
+            }
+            self.used
+                .dimension(*dimension)
+                .saturating_add(delta.dimension(*dimension))
+                > limit
+        })
+    }
+
+    /// Returns charged units to the frame.
+    fn release(&mut self, delta: StreamingWorkUnits) {
+        self.used = self.used.saturating_sub(delta);
+    }
+
+    /// Observable view of the frame.
+    fn snapshot(&self, tick: u64) -> StreamingFrameSnapshot {
+        StreamingFrameSnapshot {
+            tick,
+            budget: self.budget,
+            used: self.used,
+            deferred_demand_reads: self.deferred_demand_reads,
+            deferred_prefetch_reads: self.deferred_prefetch_reads,
+            deferred_commit_cells: self.deferred_commit_cells,
+            deferred_commit_trees: self.deferred_commit_trees,
+        }
+    }
+}
+
+/// Work the frame budget reserved before phase ② ran.
+///
+/// Planned between phase ① and phase ② so the commit rung owns its units before
+/// any read can spend them; the phase order itself is untouched and stays five
+/// phases long.
+struct FramePlan {
+    /// Cells reserved for phase ④, in scheduler order, with their charged
+    /// payload bytes.
+    cells: Vec<(SectorId, u64)>,
+    /// Tree stages reserved for phase ④, ascending.
+    trees: Vec<SceneTreeKey>,
 }
 
 /// Sign of one axis of the observed movement.

@@ -550,3 +550,140 @@ StreamingCellHandle, StreamingCellPayload, StreamingCellRequest, …}`；`Cargo.
   `prefetch_*` 向量。
 
 runtime 侧的份额分账见 `pkg/prism_world_runtime/docs/prism_world_streaming_share_ledger_zh.md`。
+
+## 12. 帧工作量预算与确定性降级（v0.1.0 增量 2）
+
+§5.1 的 `StreamingTickBudget` 是**队列长度**预算（每帧最多提交几次 IO、提交几个 cell/树），它约束「参数」，
+不约束「一帧实际干了多少活」：一次 `submit` 背后可能是 4 KiB 也可能是 4 MiB，一棵树的数量取决于模板。
+本增量在它之上加一层**帧工作量预算**：一帧的流式工作量按可数的 work 单位设上限，超限时按固定优先级把
+剩余工作确定性推迟到下一帧，而不是让一帧无界膨胀。
+
+### 12.1 为什么是 work 单位而不是墙钟
+
+墙钟时间不能保证确定性：同输入两次运行耗时不同，降级点就会漂移，「同场景两遍逐字段相同」立即失效。
+因此预算只以 §12.2 的五个**可精确计数**的维度表达；provider 的解码耗时只在 `DECODE_BYTES_PER_UNIT`
+（64 KiB/单位）这一个固定换算里被近似，换算本身是常量，不随时钟变化。
+
+### 12.2 维度与单位
+
+| 维度 `StreamingWorkDimension` | `StreamingWorkUnits` 字段 | 一次工作 = |
+| --- | --- | --- |
+| `Io` | `io_units` | 一次 `submit`（需求读与预取读各算一次） |
+| `Bytes` | `decode_bytes` | 发布一个 cell 时实测的载荷字节（`io.payload(handle).len()`） |
+| `Cells` | `cell_commits` | 发布一个 cell |
+| `Trees` | `tree_units` | 进入事务的一棵候选树（口径是 stage 实例数，与 `NestedSpawnLimits` 一致） |
+| `Physics` | `physics_touches` | 提交触发的物理钩子接触（每个已发布 cell/tree 记一次） |
+| `Total` | `total_weight()` | `io + ceil(bytes/64KiB) + cells + trees + physics` |
+
+第三个常量是 `DECODE_BYTES_PER_UNIT = 64 * 1024`；`Total` 是**池化**上限，与逐维上限同时生效
+（逐维先判、再判池化，任一不过即拒绝）。`StreamingFrameBudget` 六字段与之对应，`UNBOUNDED`（全
+`u64::MAX`，也是 `Default`）表示沿用旧行为，`ZERO` 表示「本帧什么也不做，只推迟」。
+
+### 12.3 降级阶梯（固定顺序）
+
+超预算时按下面固定顺序保证，靠后者先被牺牲：
+
+1. **Commit 阶段要发布的 cell**（读者马上能看到的解析结果）；
+2. **Physics 接触**（提交的后果，因此物理上限反过来约束提交规模，见 §12.4）；
+3. **Demand 读**（下一帧还要用，但本帧已经不再产出可见结果）；
+4. **Speculative 预取**（纯猜测，最先让位）。
+
+实现上**没有新增 phase**：`plan_frame()` 在 phase ①（Demand）与 phase ②（IoAdmission）之间运行，
+只做记账与选批，`StreamingTickPhase::ORDER` 仍是 `[Demand, IoAdmission, Completion, Commit, Physics]`。
+选择「计划先行、记账在阶段内」而不是「新加一个 Budget 阶段」，因为新阶段会改变既有 `ORDER` 的可观察语义
+（`StreamingTickStats::phases` 逐帧比较），而预算只是「本帧少做一点」，不该是新的阶段。
+
+### 12.4 记账时机：只有真的做了才计
+
+- phase ① 之后 `plan_frame()` 按调度键顺序给候选 cell 逐条 `try_charge(cell + bytes + physics)`，
+  成功的进本帧提交批次；被拒的只记 `deferred_commit_cells`，`retry_at = tick + 1`，**不改**
+  `failures`/`state`（预算推迟不是错误，不能触发退避，否则预算一紧就永久降速）。树同理。
+- phase ② 每次 `submit` 前 `try_charge(io_read())`；提交失败（provider 拒）**退款**，因此
+  `used.io_units` 恒等于本帧**真正到达 provider** 的读数量。
+- phase ④ 提交时把同帧新完成、但没进计划的 cell 用剩余预算补进来（仍受 `max_cell_commits` 截断）；
+  若 `measure_ready_payloads` 在测量阶段淘汰了某个已计费 cell，或事务整体失败，则逐条 `release`
+  退款——**`used` 只统计真正发布出去的工作**。
+- 字节维度在**发布时**计费（实测载荷长度），不在回填时计费：回填阶段若因预算挡住已完成载荷，
+  就得把 provider 的 payload 槽位挂起等待，反而可能饿死 provider；预取字节另有
+  `StreamingPrefetchConfig::max_bytes_per_tick` 自己的上限，两个口径不重叠。
+- 物理接触是提交的**后果**：`max_physics_touches` 小于本帧提交足迹时，被拒的是那次提交本身
+  （阶梯第 1 级先于第 2 级失败），因此 `used <= limit` 在物理维度上不可能被突破。
+
+### 12.5 不变量
+
+1. `submitted == completed + cancelled + failed + pending`（`StreamingCellIoStats`，每帧断言）；
+2. `is_balanced()`（`StreamingCellIoStats` 与 `StreamingShareSnapshot` 各自）在排空后成立；
+3. 单帧不产生部分提交：`plan.cells` 与 `plan.trees` 仍走一次
+   `reload_cells_and_trees_with_updates_atomic`，cell/树依旧单点原子发布；
+4. `StreamingTickPhase::ORDER` 逐帧恒等（预算不新增阶段）；
+5. 确定性：延迟顺序只由 `sort_key`（`promoted↓, priority↓, age↓, sector↑`）与预取
+   `(distance↑, sector↑, token↑)` 决定，无哈希序、无时钟、无随机；同输入两遍 `StreamingTickStats`
+   逐字段相同，**含** `frame.deferred_*` 与 `deferrals` 的 cause 序列。
+6. 每个被推迟的实体都在 `demands`/`prefetch` 里保留，`retry_at` 只推一帧，因此「推迟」不吞工作：
+   预算放开后必然在有限帧内完成（实测见 §12.9）。
+
+### 12.6 极端配置
+
+- `StreamingFrameBudget::ZERO`（含 `max_io_units = 0`）：本帧零提交、零发布，`used.is_zero()`，
+  `deferred_demand_reads` 每帧等于需求数，`budget_pressure() == 100`，`commit_attempted == false`；
+  队列不丢（`queued_pending` 逐帧不变），放宽预算后全部完成。
+- **小于一个不可分单位**（例如池化上限 2 而单 cell 需要 3 单位）：不是「丢一半」，而是**整条卡住**——
+  `used.io_units == 1` 但 `deferred_commit_cells == 1`，此后每帧 `used.is_zero()`、
+  `queued_ready == 1`、`retained() == 1`，`budget_pressure() == 100` 明确暴露配置不可行；
+  上限升到 3 后一帧内提交，`used_of(Total) == 3`。这正是「不做部分提交」的代价，也是它可观测的方式。
+- `UNBOUNDED`：与未引入本能力时逐帧一致（`budget.is_unbounded()`、所有 `saturation()` 为 `None`、
+  `budget_pressure() == 0`、`deferred == 0`），既有 23 个 tick 测试零改动通过。
+
+### 12.7 可观测
+
+`StreamingTickStats` 新增 `frame: StreamingFrameSnapshot`（每帧刷新，`tick` 与 `stats.tick` 一致）：
+
+- `used_of(dim)` / `limit_of(dim)` / `deferred_of(dim)`（`Total` 聚合、`Io` 为需求+预取、
+  `Bytes`/`Cells` 取 `deferred_commit_cells`、`Trees` 取 `deferred_commit_trees`、`Physics` 取两者之和）；
+- `saturation(dim) -> Option<u32>`：基点（`used * 10000 / limit`），无界时 `None`；
+- `budget_pressure() -> u8`：该维度有推迟即 100，否则 `min(100, used*100/limit)`（`limit` 为 0 或无界记 0），
+  取六维最大值——一个 0..=100 的「本帧有多挤」标量，可直接进 HUD/遥测；
+- `deferred_demand_reads` / `deferred_prefetch_reads` / `deferred_commit_cells` / `deferred_commit_trees`；
+- `StreamingSectorDeferral` 新增 `cause: StreamingDeferralCause`
+  （`Provider` / `LaneShare` / `PayloadMismatch` / `FrameBudget(dim)` / `Commit`），
+  于是「为什么这帧没做完」可从 stats 直接分辨；`StreamingTickStats::lane_share_denied` 单列分账拒绝数。
+
+### 12.8 与 runtime lane 分账的协作
+
+帧预算与 `StreamingShareBudget` 是两套独立拒绝源，不能互相冒充：
+
+- `StreamingCellIo` 新增**带默认实现**的 `classify_submit_error(&self, &E) -> StreamingIoDenial`
+  （`LaneShare` / `Other`）。adapter 把 `StreamingCellIoAdapterError::ShareExceeded { .. }` 映射为
+  `LaneShare`，于是驱动能把「分账拒绝」记成 `LaneShare` + `lane_share_denied`，而不是帧预算推迟；
+- 提交失败一律**退款**：分账拒绝的读不占帧预算（`used_of(Io)` 不涨），帧预算推迟的读不产生分账
+  拒绝（`share.rejected` 不涨）。两侧各自的「已授予/已发布」恒等式因此都成立，分账不会把帧预算
+  推迟的工作当泄漏，帧预算也不会把分账拒绝记成自己的 `deferred_*`。
+- 量级差异被如实暴露：分账拒绝是**永久性**拒绝（本帧无额度，下帧看额度），帧预算推迟是**本帧**推迟
+  （下帧重试且优先级不变），两者在 `budget_pressure()` 上的表现也不同（前者不抬 pressure）。
+
+### 12.9 实测（`CARGO_TARGET_DIR=/private/tmp/prism-t-fb`，debug info/incremental 关闭，jobs=2）
+
+- 预算生效 + 无饥饿：6 个 sector 持续加压、`StreamingFrameBudget::new(u64::MAX, 2, 64, 2, 4, u64::MAX)`、
+  共 12 帧。每帧 `used_of(dim) <= limit_of(dim)`、`phases == ORDER`、`committed.len() <= 2`；
+  12 帧内 6 个 sector 全部至少提交一次（最坏首提交帧 ≤ 12，界内），排空后 `retained() == 0`、
+  `served_bytes == submitted * 4`（测试载荷 4 字节）。
+- 确定性：同一场景（预算 `new(u64::MAX, 2, 12, 2, 1, 3)`、5 帧）正序跑一遍、重复跑一遍、逆序跑一遍，
+  三份 `Vec<StreamingTickStats>` 逐字段相等（含 `deferred_*` 与 `deferrals` 的 `cause`）；所有 cause 均为
+  `FrameBudget(_)`，且至少一条 `FrameBudget(Io)`。
+- 不变量：`ZERO` / `new(3,1,4,1,1,1)` / `UNBOUNDED` 三种预算各 8 帧，每帧
+  `used <= limit`、`phases == ORDER`、`queued_pending + queued_in_flight + queued_ready ==
+  demand_count() + committed.len()`；`UNBOUNDED` 时全部提交且 `retained() == 0`。
+- `limit = 0`：3 帧内零提交、`deferred_demand_reads == 3`、`budget_pressure() == 100`、
+  `queued_pending == 3`、`submit_attempts` 为空；`set_config(UNBOUNDED)` 后 8 帧内 3 个 sector 全部提交。
+- 极限配置：`UNBOUNDED` 3 个 sector 首帧全部提交、`saturation()` 全 `None`、`pressure == 0`；
+  1 单位池化上限的 4 帧里 `reads == 4`、`served_bytes == 16`、`retained == 4`、`cell_commits == 0`、
+  `used_of(Total) <= 1`（只推迟、不吞、不部分提交）。
+- 与分账共存（world 侧）：同一驱动、同一队列，帧 1 让 `served` 读占满唯一 IO 槽；帧 2 只需求被分账拒绝的
+  sector → `lane_share_denied == 1`、`used_of(Io) == 0`（退款）、`deferred == 0`、`pressure == 0`、
+  cause 为 `LaneShare`；帧 3 两者同时需求 → `served` 抢到槽、`deferred_demand_reads == 1`、
+  cause 为 `FrameBudget(Io)`。
+- 与分账共存（runtime 侧，`pkg/prism_world_runtime/text/unit/streaming_io_adapter.rs` 增量 2 项）：
+  ①五个 sector、分账四路额度全 0 时连续 2 帧共 10 次 `LaneShare` 拒绝、`used_of(Io) == 0`、无帧推迟，
+  随后把帧 io 上限收到 1、分账恢复 `DEFAULT`：每帧 1 个读、4 条帧推迟、`budget_pressure() == 100`，
+  `share.rejected` 停在 10 不再增长；②两者全部放开后 5 个 sector 全部提交、`retained == 0`、
+  全程 `share.is_balanced()` 与 `submitted == completed + cancelled + failed + pending`。

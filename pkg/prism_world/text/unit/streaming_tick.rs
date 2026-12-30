@@ -24,9 +24,10 @@ use prism_world::{
     ScenePersistenceBatch, ScenePersistenceCapture, ScenePersistenceRestoreLayout,
     ScenePersistenceSchema, SceneTreeKey, SceneTreeLedger, StreamingCellCompletion,
     StreamingCellHandle, StreamingCellIo, StreamingCellPayload, StreamingCellRequest,
-    StreamingDemandRules, StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig,
-    StreamingSectorState, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
-    StreamingTickPhase, StreamingTickStats,
+    StreamingDeferralCause, StreamingDemandRules, StreamingFrameBudget, StreamingIoDenial,
+    StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig, StreamingSectorState,
+    StreamingTickBudget, StreamingTickConfig, StreamingTickDriver, StreamingTickPhase,
+    StreamingTickStats, StreamingWorkDimension,
 };
 use prism_world_persist::PersistentId as WorldPersistentId;
 use prism_world_persist::{
@@ -439,6 +440,9 @@ struct MemoryIo {
     reject_submit_for: Option<SectorId>,
     reject_poll_for: Option<SectorId>,
     wrong_sector_for: Option<SectorId>,
+    /// Sector whose rejection is a lane share denial rather than a provider
+    /// failure, so a test can prove the driver keeps the two apart.
+    lane_share_for: Option<SectorId>,
 }
 
 impl MemoryIo {
@@ -458,6 +462,7 @@ impl MemoryIo {
             reject_submit_for: None,
             reject_poll_for: None,
             wrong_sector_for: None,
+            lane_share_for: None,
         }
     }
 
@@ -564,6 +569,17 @@ impl StreamingCellIo for MemoryIo {
     fn cancel(&mut self, request: u64) -> bool {
         self.cancels.push(request);
         self.inflight.remove(&request).is_some()
+    }
+
+    /// Reports the configured sector as a lane share denial: the submission
+    /// failed because the lane had no bytes, not because the provider broke.
+    fn classify_submit_error(&self, error: &Self::Error) -> StreamingIoDenial {
+        match error {
+            MemoryIoError::SubmitRejected(sector) if self.lane_share_for == Some(*sector) => {
+                StreamingIoDenial::LaneShare
+            }
+            _ => StreamingIoDenial::Other,
+        }
     }
 }
 
@@ -2070,4 +2086,583 @@ fn prefetch_counters_are_deterministic_across_runs() {
     assert!(snapshot.issued > 0);
     assert!(snapshot.hits > 0);
     assert_eq!(snapshot.preempted, 0, "nothing competes in this trajectory");
+}
+
+/// Driver config that keeps the default lane budget but adds a frame ceiling.
+fn frame_config(frame: StreamingFrameBudget) -> StreamingTickConfig {
+    config(sector(0), rules(1, 4), default_budget()).with_frame(frame)
+}
+
+/// Asserts the frame stayed inside every bounded dimension.
+///
+/// This is the core budget invariant: a unit is charged before the work happens,
+/// so no dimension may ever report more used than its ceiling allows, in any
+/// frame and under any configuration.
+fn assert_within_frame_budget(stats: &StreamingTickStats) {
+    for dimension in StreamingWorkDimension::ALL {
+        let limit = stats.frame.limit_of(dimension);
+        if limit == u64::MAX {
+            continue;
+        }
+        let used = stats.frame.used_of(dimension);
+        assert!(
+            used <= limit,
+            "frame {} exceeded {dimension:?}: used {used} > limit {limit}",
+            stats.frame.tick,
+        );
+    }
+    assert_eq!(
+        stats.frame.tick, stats.tick,
+        "the frame reports its own tick"
+    );
+}
+
+#[test]
+fn frame_budget_caps_every_dimension_and_finishes_the_work() {
+    let sectors: Vec<SectorId> = (40..46).map(sector).collect();
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &sectors);
+    // Two reads and two cell commits per frame, with room for the bytes those
+    // commits publish: six reloads cannot fit one frame, so the ladder has to
+    // spread them deterministically and defer the rest.
+    let frame = StreamingFrameBudget::new(u64::MAX, 2, 64, 2, 4, u64::MAX);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        frame_config(frame),
+    );
+    let mut hook = CountingHook::default();
+    let mut first_commit: BTreeMap<SectorId, u64> = BTreeMap::new();
+    let mut pressured = 0usize;
+    let mut submitted = 0usize;
+
+    for _ in 0..12 {
+        let tick = driver.tick(&sectors, &[], NestedSpawnLimits::default(), &mut hook);
+        assert!(
+            tick.is_ok(),
+            "a budgeted frame must still succeed: {tick:?}"
+        );
+        let Ok(tick) = tick else {
+            return;
+        };
+        submitted += tick.stats.submitted.len();
+        assert_within_frame_budget(&tick.stats);
+        // Degrading work never reorders the phases: the frame still runs the
+        // five canonical phases, it only publishes less.
+        assert_eq!(tick.stats.phases, StreamingTickPhase::ORDER.to_vec());
+        assert!(
+            tick.stats.committed.len() <= 2,
+            "the cell ceiling holds: {:?}",
+            tick.stats.committed
+        );
+        if tick.stats.frame.deferred() > 0 {
+            pressured += 1;
+            assert_eq!(
+                tick.stats.frame.budget_pressure(),
+                100,
+                "a frame that defers anything reports full pressure"
+            );
+        }
+        for sector in &tick.stats.committed {
+            first_commit.entry(*sector).or_insert(tick.stats.tick);
+        }
+    }
+
+    assert!(
+        pressured > 0,
+        "the scenario must actually hit a frame ceiling: {first_commit:?}"
+    );
+    // Invariant (no starvation): deferred work is rescheduled, never dropped, so
+    // every demanded sector is still published, inside the finite frame bound the
+    // two-slot ladder implies.
+    assert_eq!(
+        first_commit.len(),
+        sectors.len(),
+        "every demanded sector must still commit: {first_commit:?}"
+    );
+    let worst = first_commit.values().copied().max().unwrap_or(0);
+    assert!(
+        worst <= 12,
+        "deferred sectors must still be served inside the starvation bound, worst was {worst}"
+    );
+    // A deferral returns its payload slot instead of leaking it, and no sector
+    // is read twice just because its commit was deferred.
+    assert_eq!(driver.io().retained(), 0);
+    assert_eq!(
+        driver.io().served_bytes,
+        submitted * 4,
+        "every accepted read produced exactly one payload"
+    );
+}
+
+/// Runs one budgeted six-sector scenario and returns its per-frame counters.
+fn frame_sequence(reverse: bool) -> Option<Vec<StreamingTickStats>> {
+    let sectors: Vec<SectorId> = (60..66).map(sector).collect();
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    for sector in &sectors {
+        SceneHost::load_cell(&mut host, *sector).ok()?;
+    }
+    // Every dimension is tight: two reads, two cells, three physics contacts and
+    // twelve bytes per frame against six reloads of four bytes each.
+    let frame = StreamingFrameBudget::new(u64::MAX, 2, 12, 2, 1, 3);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        frame_config(frame),
+    );
+    let mut hook = CountingHook::default();
+    let mut demands = sectors.clone();
+    if reverse {
+        demands.reverse();
+    }
+    let mut stats = Vec::new();
+    for _ in 0..5 {
+        let tick = driver
+            .tick(&demands, &[], NestedSpawnLimits::default(), &mut hook)
+            .ok()?;
+        stats.push(tick.stats);
+    }
+    Some(stats)
+}
+
+#[test]
+fn frame_budget_degradation_is_deterministic() {
+    let forward = frame_sequence(false);
+    let reversed = frame_sequence(true);
+    let repeated = frame_sequence(false);
+    assert!(forward.is_some(), "the budgeted scenario must run");
+    // Invariant: the whole frame report — usage, ceilings and the deferral
+    // counters — is a pure function of the inputs, so two runs agree field by
+    // field and the caller's input order does not matter either.
+    assert_eq!(
+        forward, repeated,
+        "two identical runs must agree on every field, deferred counters included"
+    );
+    assert_eq!(
+        forward, reversed,
+        "demand order must not change any field, deferred counters included"
+    );
+    let Some(stats) = forward else {
+        return;
+    };
+    assert_eq!(stats.len(), 5);
+    assert_eq!(
+        stats.iter().map(|tick| tick.tick).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    // The scenario has to exercise the degradation, or it proves nothing.
+    let deferred: usize = stats.iter().map(|tick| tick.frame.deferred()).sum();
+    assert!(deferred > 0, "the sequence must defer work: {stats:?}");
+    assert!(
+        stats
+            .iter()
+            .all(|tick| tick.frame.used_of(StreamingWorkDimension::Io)
+                <= tick.frame.limit_of(StreamingWorkDimension::Io)),
+        "the read ceiling holds in every frame"
+    );
+    // Deferred reads are attributed to the io rung, which is the rung the
+    // ladder starves first.
+    let frame_io_deferrals = stats
+        .iter()
+        .flat_map(|tick| tick.deferrals.iter())
+        .filter(|deferral| {
+            deferral.cause == StreamingDeferralCause::FrameBudget(StreamingWorkDimension::Io)
+        })
+        .count();
+    assert!(
+        frame_io_deferrals > 0,
+        "deferred reads must name the ceiling that blocked them"
+    );
+    assert!(
+        stats
+            .iter()
+            .flat_map(|tick| tick.deferrals.iter())
+            .all(|deferral| matches!(deferral.cause, StreamingDeferralCause::FrameBudget(_))),
+        "this scenario has no provider or transaction failure"
+    );
+}
+
+#[test]
+fn frame_budget_keeps_the_queue_and_phase_invariants() {
+    let budgets = [
+        StreamingFrameBudget::ZERO,
+        StreamingFrameBudget::new(3, 1, 4, 1, 1, 1),
+        StreamingFrameBudget::UNBOUNDED,
+    ];
+    for frame in budgets {
+        let sectors: Vec<SectorId> = (70..73).map(sector).collect();
+        let (mut world, trees, mut ledger) = fixture();
+        let mut host = SceneEcsHost::new(&mut world, Cells::default());
+        load(&mut host, &sectors);
+        let mut driver = StreamingTickDriver::new(
+            host,
+            &mut ledger,
+            trees,
+            MemoryIo::new(1, 4),
+            frame_config(frame),
+        );
+        let mut hook = CountingHook::default();
+        let mut committed: BTreeMap<SectorId, u64> = BTreeMap::new();
+
+        for _ in 0..8 {
+            let tick = driver.tick(&sectors, &[], NestedSpawnLimits::default(), &mut hook);
+            assert!(
+                tick.is_ok(),
+                "no budget configuration may fail a healthy tick: {tick:?}"
+            );
+            let Ok(tick) = tick else {
+                return;
+            };
+            assert_within_frame_budget(&tick.stats);
+            assert_eq!(tick.stats.phases, StreamingTickPhase::ORDER.to_vec());
+            // Invariant: every demand is in exactly one queue state, whatever
+            // the budget did with it. The queue is snapshotted at the end of
+            // phase ③, so the cells published in phase ④ are still counted
+            // there and have left the queue by the end of the frame.
+            assert_eq!(
+                tick.stats.queued_pending + tick.stats.queued_in_flight + tick.stats.queued_ready,
+                driver.demand_count() + tick.stats.committed.len(),
+                "every demand stays queued exactly once under {:?}",
+                frame
+            );
+            for sector in &tick.stats.committed {
+                committed.entry(*sector).or_insert(tick.stats.tick);
+            }
+        }
+        if frame.is_unbounded() {
+            assert_eq!(
+                committed.len(),
+                sectors.len(),
+                "an unbounded frame must publish everything"
+            );
+            assert_eq!(driver.io().retained(), 0);
+        } else {
+            assert!(
+                driver.demand_count() > 0 || committed.len() == sectors.len(),
+                "a bounded frame may only defer, never lose: {committed:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_zero_frame_budget_defers_everything_and_drops_nothing() {
+    let sectors: Vec<SectorId> = (80..83).map(sector).collect();
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &sectors);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        frame_config(StreamingFrameBudget::ZERO),
+    );
+    let mut hook = CountingHook::default();
+
+    for _ in 0..3 {
+        let tick = driver.tick(&sectors, &[], NestedSpawnLimits::default(), &mut hook);
+        let Ok(tick) = tick else {
+            return;
+        };
+        // A zero ceiling is a stall, not a deadlock: the frame succeeds, does no
+        // work, reports the backlog and leaves every demand queued.
+        assert!(tick.stats.submitted.is_empty());
+        assert!(tick.stats.committed.is_empty());
+        assert!(tick.stats.frame.used.is_zero());
+        assert_eq!(tick.stats.frame.deferred_demand_reads, sectors.len());
+        assert_eq!(tick.stats.frame.budget_pressure(), 100);
+        assert_eq!(tick.stats.queued_pending, sectors.len());
+        assert!(!tick.stats.commit_attempted);
+    }
+    assert_eq!(
+        driver.io().submit_attempts.len(),
+        0,
+        "nothing was submitted"
+    );
+    assert_eq!(driver.io().retained(), 0);
+    assert_eq!(driver.demand_count(), sectors.len());
+
+    // Raising the ceiling drains the same queue: the deferrals cost time, never
+    // work, so no demand has to be asked for again.
+    driver.set_config(frame_config(StreamingFrameBudget::UNBOUNDED));
+    let mut committed: BTreeMap<SectorId, u64> = BTreeMap::new();
+    for _ in 0..8 {
+        let tick = driver.tick(&sectors, &[], NestedSpawnLimits::default(), &mut hook);
+        let Ok(tick) = tick else {
+            return;
+        };
+        for sector in &tick.stats.committed {
+            committed.entry(*sector).or_insert(tick.stats.tick);
+        }
+    }
+    assert_eq!(
+        committed.len(),
+        sectors.len(),
+        "the stalled queue must finish: {committed:?}"
+    );
+    assert_eq!(driver.io().retained(), 0);
+}
+
+#[test]
+fn a_frame_budget_below_one_unit_stalls_instead_of_dropping() {
+    let target = sector(90);
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[target]);
+    // One cell commit weighs three units (one cell, one decode unit for four
+    // bytes, one physics contact) against a pooled ceiling of two: the unit is
+    // indivisible, so the commit waits instead of being split or dropped.
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        frame_config(StreamingFrameBudget::new(
+            2,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        )),
+    );
+    let mut hook = CountingHook::default();
+
+    let first = driver.tick(&[target], &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(first) = first else {
+        return;
+    };
+    // The read fits, the commit does not: the frame stopped at the rung it could
+    // pay for.
+    assert_eq!(first.stats.frame.used.io_units, 1);
+    assert_eq!(first.stats.committed.len(), 0);
+    assert_eq!(first.stats.frame.deferred_commit_cells, 1);
+
+    for _ in 0..2 {
+        let tick = driver.tick(&[target], &[], NestedSpawnLimits::default(), &mut hook);
+        let Ok(tick) = tick else {
+            return;
+        };
+        assert_within_frame_budget(&tick.stats);
+        assert!(tick.stats.committed.is_empty());
+        assert!(tick.stats.frame.used.is_zero(), "no unit is charged twice");
+        assert_eq!(tick.stats.frame.deferred_commit_cells, 1);
+        assert_eq!(tick.stats.queued_ready, 1);
+        assert_eq!(tick.stats.frame.budget_pressure(), 100);
+    }
+    // The completed payload is still retained, not released and not lost.
+    assert_eq!(driver.io().retained(), 1);
+
+    driver.set_config(frame_config(StreamingFrameBudget::new(
+        3,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+    )));
+    let tick = driver.tick(&[target], &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(tick) = tick else {
+        return;
+    };
+    assert_eq!(tick.stats.committed, vec![target]);
+    assert_eq!(
+        tick.stats.frame.used_of(StreamingWorkDimension::Total),
+        3,
+        "the frame charged exactly the commit it published"
+    );
+    assert_eq!(driver.io().retained(), 0);
+    assert_eq!(driver.demand_count(), 0);
+}
+
+#[test]
+fn extreme_frame_budgets_have_explicit_behaviour() {
+    // Both ends of the range: the largest possible ceiling must behave exactly
+    // like no ceiling, and a one-unit ceiling must still make progress one rung
+    // at a time.
+    let bounded = frame_sequence(false);
+    let Some(bounded) = bounded else {
+        return;
+    };
+    assert_eq!(
+        bounded
+            .iter()
+            .map(|tick| tick.frame.budget)
+            .collect::<Vec<_>>(),
+        vec![StreamingFrameBudget::new(u64::MAX, 2, 12, 2, 1, 3); 5],
+        "the ceiling is carried unchanged in every frame"
+    );
+    assert!(
+        bounded
+            .iter()
+            .all(|tick| tick.frame.saturation(StreamingWorkDimension::Io).is_some()),
+        "a bounded dimension reports its saturation"
+    );
+    // The other end: no ceiling at all publishes in the first frame, reports no
+    // saturation, no pressure and no deferral.
+    let sectors: Vec<SectorId> = (110..113).map(sector).collect();
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &sectors);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        frame_config(StreamingFrameBudget::UNBOUNDED),
+    );
+    let mut hook = CountingHook::default();
+    let tick = driver.tick(&sectors, &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(tick) = tick else {
+        return;
+    };
+    assert!(tick.stats.frame.budget.is_unbounded());
+    assert_eq!(
+        tick.stats.committed.len(),
+        sectors.len(),
+        "the largest ceiling must behave like no ceiling"
+    );
+    assert!(
+        StreamingWorkDimension::ALL.into_iter().all(|dimension| tick
+            .stats
+            .frame
+            .saturation(dimension)
+            .is_none()),
+        "an unbounded dimension reports no saturation"
+    );
+    assert_eq!(tick.stats.frame.budget_pressure(), 0);
+    assert_eq!(tick.stats.frame.deferred(), 0);
+
+    // A single-unit pooled ceiling with reads only: the frame pays for one read
+    // and defers the rest, so it never reports more than one unit of work.
+    let sectors: Vec<SectorId> = (100..104).map(sector).collect();
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &sectors);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        frame_config(StreamingFrameBudget::new(
+            1,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        )),
+    );
+    let mut hook = CountingHook::default();
+    let mut reads = 0usize;
+    for _ in 0..4 {
+        let tick = driver.tick(&sectors, &[], NestedSpawnLimits::default(), &mut hook);
+        let Ok(tick) = tick else {
+            return;
+        };
+        assert_within_frame_budget(&tick.stats);
+        assert!(
+            tick.stats.frame.used_of(StreamingWorkDimension::Total) <= 1,
+            "a one-unit frame can never do two units of work"
+        );
+        assert_eq!(tick.stats.frame.used.cell_commits, 0);
+        reads += tick.stats.submitted.len();
+    }
+    assert_eq!(reads, 4, "one read per frame, no read repeated or skipped");
+    assert_eq!(driver.io().served_bytes, 16);
+    // Every read completed but no cell could be published: the backlog is
+    // reported as deferred commits and nothing leaked.
+    assert_eq!(driver.demand_count(), 4);
+    assert_eq!(driver.io().retained(), 4);
+}
+
+#[test]
+fn a_lane_share_denial_is_not_a_frame_budget_deferral() {
+    let served = sector(50);
+    let denied = sector(51);
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[served, denied]);
+    let mut io = MemoryIo::new(0, 4);
+    io.reject_submit_for = Some(denied);
+    io.lane_share_for = Some(denied);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        io,
+        config(served, rules(1, 4), default_budget()).with_frame(StreamingFrameBudget::new(
+            u64::MAX,
+            1,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        )),
+    );
+    let mut hook = CountingHook::default();
+
+    // Frame one: the healthy demand owns the single read slot and publishes.
+    let first = driver.tick(&[served], &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(first) = first else {
+        return;
+    };
+    assert_eq!(first.stats.submitted, vec![served]);
+    assert_eq!(first.stats.committed, vec![served]);
+    assert_eq!(first.stats.frame.used_of(StreamingWorkDimension::Io), 1);
+    assert_eq!(first.stats.lane_share_denied, 0);
+
+    // Frame two: the only demand is the one whose lane has no bytes left. The
+    // frame refunds the unit it charged, so the refusal is counted once, with
+    // the lane share cause, and never as a frame budget deferral.
+    let second = driver.tick(&[denied], &[], NestedSpawnLimits::default(), &mut hook);
+    let Ok(second) = second else {
+        return;
+    };
+    assert!(second.stats.submitted.is_empty());
+    assert_eq!(second.stats.lane_share_denied, 1);
+    assert_eq!(second.stats.frame.used_of(StreamingWorkDimension::Io), 0);
+    assert_eq!(second.stats.frame.deferred_demand_reads, 0);
+    assert_eq!(second.stats.frame.deferred(), 0);
+    assert_eq!(second.stats.frame.budget_pressure(), 0);
+    assert_eq!(second.stats.deferrals.len(), 1);
+    assert_eq!(
+        second.stats.deferrals[0].cause,
+        StreamingDeferralCause::LaneShare,
+        "a share denial must keep its own cause"
+    );
+    assert_eq!(second.stats.deferrals[0].sector, denied);
+    assert!(second.stats.committed.is_empty());
+
+    // Frame three: both demands compete for the single slot again. The critical
+    // one wins the frame budget and the other is deferred by the ceiling, so the
+    // two counters that disagreed in frame two disagree the other way here.
+    let third = driver.tick(
+        &[served, denied],
+        &[],
+        NestedSpawnLimits::default(),
+        &mut hook,
+    );
+    let Ok(third) = third else {
+        return;
+    };
+    assert_eq!(third.stats.submitted, vec![served]);
+    assert_eq!(third.stats.frame.deferred_demand_reads, 1);
+    assert_eq!(third.stats.lane_share_denied, 0);
+    assert_eq!(
+        third.stats.frame.used_of(StreamingWorkDimension::Io),
+        1,
+        "one charged read, deferred backlogs are not charged"
+    );
+    assert_eq!(
+        third.stats.deferrals[0].cause,
+        StreamingDeferralCause::FrameBudget(StreamingWorkDimension::Io)
+    );
 }

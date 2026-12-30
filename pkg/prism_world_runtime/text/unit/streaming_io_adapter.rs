@@ -31,9 +31,10 @@ use prism_tasks::PriorityCell;
 use prism_world::{
     ByteRange, CellPersistenceState, NoopPhysicsHook, ObserverPose, SceneEcsHost, SceneEcsProvider,
     SceneHost, ScenePersistenceCapture, ScenePersistenceRestoreLayout, SceneTreeLedger,
-    StreamingCellCompletion, StreamingCellIo, StreamingCellRequest, StreamingDemandRules,
-    StreamingLane, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
-    StreamingTickStats,
+    StreamingCellCompletion, StreamingCellIo, StreamingCellRequest, StreamingDeferralCause,
+    StreamingDemandRules, StreamingFrameBudget, StreamingLane, StreamingTickBudget,
+    StreamingTickConfig, StreamingTickDriver, StreamingTickPhase, StreamingTickStats,
+    StreamingWorkDimension,
 };
 use prism_world_persist::PersistentId as WorldPersistentId;
 use prism_world_stream::{AabbI64, CellManifest, DataLayerMask, GlobalPos, SectorId};
@@ -1744,5 +1745,306 @@ fn share_accounting_is_deterministic_across_runs() -> Result<(), TestError> {
     assert!(snapshot.is_balanced());
     assert_eq!(first.2.submitted, 3);
     assert_eq!(first.2.share_rejected, 1);
+    Ok(())
+}
+
+/// Asserts a frame stayed inside every bounded work dimension.
+fn assert_within_frame_limits(stats: &StreamingTickStats) {
+    for dimension in StreamingWorkDimension::ALL {
+        let limit = stats.frame.limit_of(dimension);
+        if limit == u64::MAX {
+            continue;
+        }
+        assert!(
+            stats.frame.used_of(dimension) <= limit,
+            "frame {} exceeded {dimension:?}: used {} > limit {limit}",
+            stats.frame.tick,
+            stats.frame.used_of(dimension),
+        );
+    }
+}
+
+/// Drives one frame and asserts the accounting shared by both budgets.
+///
+/// Returns the frame report so a test can add scenario-specific assertions.
+fn coexistence_frame(
+    driver: &mut StreamingTickDriver<'_, '_, Cells, StreamingCellIoAdapter<MockCellIo>, Trees>,
+    sectors: &[SectorId],
+    hook: &mut NoopPhysicsHook,
+) -> Result<StreamingTickStats, TestError> {
+    let tick_index = driver.tick_index().saturating_add(1);
+    driver.io_mut().begin_tick(tick_index);
+    let report = driver
+        .tick(sectors, &[], NestedSpawnLimits::default(), hook)
+        .map_err(|_| TestError::Tick)?;
+    let stats = report.stats;
+    let adapter_stats = driver.io().stats();
+    let share = driver.io().share_snapshot().ok_or(TestError::Read)?;
+    assert!(
+        share.is_balanced(),
+        "the share ledger must stay balanced while the frame budget defers"
+    );
+    // A frame that defers the commit of a finished read still holds its
+    // payload slot, so only the completion identity holds on every frame; the
+    // full balance is asserted once the run has drained.
+    assert_eq!(
+        adapter_stats.submitted,
+        adapter_stats.completed
+            + adapter_stats.cancelled
+            + adapter_stats.failed
+            + adapter_stats.pending as u64,
+        "submitted == completed + cancelled + failed + pending"
+    );
+    assert_within_frame_limits(&stats);
+    // Only reads that actually reached the backend keep their io unit: a read
+    // the ledger refused is refunded and must not look like frame work.
+    assert_eq!(
+        stats.frame.used_of(StreamingWorkDimension::Io),
+        stats.submitted.len() as u64,
+        "a refunded read is not frame work"
+    );
+    assert_eq!(
+        stats.deferrals.len(),
+        stats.lane_share_denied + stats.frame.deferred_demand_reads,
+        "every refusal produces exactly one deferral record"
+    );
+    for deferral in &stats.deferrals {
+        match deferral.cause {
+            StreamingDeferralCause::LaneShare => assert_eq!(
+                deferral.phase,
+                StreamingTickPhase::IoAdmission,
+                "a share denial happens while admitting reads"
+            ),
+            StreamingDeferralCause::FrameBudget(StreamingWorkDimension::Io) => {}
+            other => assert_eq!(
+                other,
+                StreamingDeferralCause::FrameBudget(StreamingWorkDimension::Io),
+                "no other cause may appear in this scenario"
+            ),
+        }
+    }
+    Ok(stats)
+}
+
+#[test]
+fn share_denials_and_frame_budget_deferrals_stay_independent() -> Result<(), TestError> {
+    let sectors: Vec<SectorId> = (0..5).map(cell).collect();
+    let mut table = CellRequestTable::new();
+    for sector in &sectors {
+        table.insert(manifest(*sector, 96, 8)?);
+    }
+    let mut world = World::new();
+    let mut ledger = SceneTreeLedger::new();
+    let mut host = SceneEcsHost::new(&mut world, Cells);
+    for sector in &sectors {
+        if SceneHost::load_cell(&mut host, *sector).is_err() {
+            return Err(TestError::Load);
+        }
+    }
+    let base = StreamingTickConfig::new(
+        ObserverPose::new(cell(0)),
+        StreamingDemandRules::new(1, 4),
+        StreamingTickBudget::new(8, 4, 4),
+    );
+    let starved = StreamingShareBudget {
+        critical_bytes: 0,
+        near_bytes: 0,
+        speculative_bytes: 0,
+        prefetch_bytes: 0,
+    };
+    let adapter = StreamingCellIoAdapter::new(MockCellIo::new(0), table).with_share_budget(starved);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        Trees,
+        adapter,
+        base.with_frame(unbounded_io_frame()),
+    );
+    let mut hook = NoopPhysicsHook;
+    let mut lane_denials = 0usize;
+    let mut frame_deferrals = 0usize;
+    let mut reads = 0usize;
+
+    // Phase 1: the lanes are starved and the frame is wide open. Every read is
+    // refused by the ledger, and because a refusal is refunded the frame reports
+    // no work and no deferral of its own.
+    for _ in 0..2 {
+        let stats = coexistence_frame(&mut driver, &sectors, &mut hook)?;
+        lane_denials += stats.lane_share_denied;
+        frame_deferrals += stats.frame.deferred_demand_reads;
+        reads += stats.submitted.len();
+        assert_eq!(stats.lane_share_denied, sectors.len());
+        assert_eq!(stats.frame.deferred_demand_reads, 0);
+        assert_eq!(stats.frame.used_of(StreamingWorkDimension::Io), 0);
+        assert!(stats.submitted.is_empty());
+    }
+    assert_eq!(reads, 0);
+
+    // Phase 2: the lanes recover but the frame may pay for exactly one read, so
+    // the same queue now waits on the frame ceiling instead of the ledger.
+    if let Some(ledger) = driver.io_mut().share_ledger_mut() {
+        ledger.set_budget(StreamingShareBudget::DEFAULT);
+    }
+    driver.set_config(base.with_frame(one_io_frame()));
+    // A lane denial backs the demand off for a frame, so the queue needs a few
+    // frames before the capped budget can be observed biting.
+    for _ in 0..4 {
+        let stats = coexistence_frame(&mut driver, &sectors, &mut hook)?;
+        lane_denials += stats.lane_share_denied;
+        frame_deferrals += stats.frame.deferred_demand_reads;
+        assert_eq!(stats.lane_share_denied, 0, "the lanes admit again");
+        assert!(
+            stats.submitted.len() <= 1,
+            "the frame pays for at most one read: {:?}",
+            stats.submitted
+        );
+        assert!(stats.frame.used_of(StreamingWorkDimension::Io) <= 1);
+    }
+    assert!(frame_deferrals > 0, "the tight frame must defer reads");
+
+    // Phase 3: both limits relax, and the queue that each of them deferred
+    // finishes without the caller asking for it again.
+    driver.set_config(base.with_frame(unbounded_io_frame()));
+    let mut committed = BTreeSet::new();
+    for _ in 0..4 {
+        let stats = coexistence_frame(&mut driver, &sectors, &mut hook)?;
+        lane_denials += stats.lane_share_denied;
+        for sector in &stats.committed {
+            committed.insert(*sector);
+        }
+        assert_eq!(stats.frame.budget_pressure(), 0);
+    }
+
+    // The two refusals were booked by their own counters only: ten lane denials
+    // and eight frame deferrals, never the same event twice.
+    assert_eq!(
+        lane_denials, 10,
+        "five denials on each of two starved frames"
+    );
+    assert!(frame_deferrals > 0, "the tight frame must defer reads");
+    assert_eq!(reads, 0, "the starved phase admitted nothing");
+    assert_eq!(
+        committed.len(),
+        sectors.len(),
+        "no demand starves: {committed:?}"
+    );
+    // Demand stops and the driver drains: no read may still be in flight or
+    // hold a payload slot, which is what "the deferrals were not a leak" means.
+    for _ in 0..2 {
+        coexistence_frame(&mut driver, &[], &mut hook)?;
+    }
+    let share = driver.io().share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(share.rejected, lane_denials as u64);
+    assert_eq!(share.prefetch_rejected, 0, "no prefetch in this scenario");
+    assert!(share.is_balanced(), "every granted byte is attributable");
+    let stats = driver.io().stats();
+    assert!(stats.is_balanced());
+    assert_eq!(stats.share_rejected, lane_denials as u64);
+    assert_eq!(
+        stats.submitted,
+        stats.completed + stats.cancelled + stats.failed + stats.pending as u64
+    );
+    assert_eq!(stats.pending, 0, "the mock backend retires every read");
+    assert_eq!(stats.retained, 0, "no payload slot survives the run");
+    assert_eq!(stats.buffered, 0);
+    Ok(())
+}
+
+/// Frame budget that only bounds the io dimension.
+fn one_io_frame() -> StreamingFrameBudget {
+    StreamingFrameBudget::new(u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX, u64::MAX)
+}
+
+/// Frame budget that leaves the io dimension unbounded.
+fn unbounded_io_frame() -> StreamingFrameBudget {
+    StreamingFrameBudget::new(u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX)
+}
+
+/// Raising the share budget drains the queue the frame budget kept deferring:
+/// the two systems disagree about *why* work waits, not about *whether* it is
+/// still owed.
+#[test]
+fn a_frame_budget_deferral_is_not_a_share_leak_once_the_lane_recovers() -> Result<(), TestError> {
+    let sectors: Vec<SectorId> = (0..3).map(cell).collect();
+    let mut table = CellRequestTable::new();
+    for sector in &sectors {
+        table.insert(manifest(*sector, 96, 8)?);
+    }
+    let mut world = World::new();
+    let mut ledger = SceneTreeLedger::new();
+    let mut host = SceneEcsHost::new(&mut world, Cells);
+    for sector in &sectors {
+        if SceneHost::load_cell(&mut host, *sector).is_err() {
+            return Err(TestError::Load);
+        }
+    }
+    let starved = StreamingShareBudget {
+        critical_bytes: 0,
+        near_bytes: 0,
+        speculative_bytes: 0,
+        prefetch_bytes: 0,
+    };
+    let adapter = StreamingCellIoAdapter::new(MockCellIo::new(0), table).with_share_budget(starved);
+    let config = StreamingTickConfig::new(
+        ObserverPose::new(cell(0)),
+        StreamingDemandRules::new(1, 4),
+        StreamingTickBudget::new(4, 4, 4),
+    )
+    .with_frame(StreamingFrameBudget::new(
+        u64::MAX,
+        2,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+    ));
+    let mut driver = StreamingTickDriver::new(host, &mut ledger, Trees, adapter, config);
+    let mut hook = NoopPhysicsHook;
+
+    // A starved lane refuses every read, and the refund leaves the frame with
+    // all of its io units: nothing is deferred by the frame ceiling.
+    for _ in 0..2 {
+        let stats = coexistence_frame(&mut driver, &sectors, &mut hook)?;
+        assert!(
+            stats.submitted.is_empty(),
+            "the starved ledger admits nothing"
+        );
+        assert_eq!(stats.lane_share_denied, sectors.len());
+        assert_eq!(stats.frame.deferred_demand_reads, 0);
+        assert_eq!(stats.frame.used_of(StreamingWorkDimension::Io), 0);
+        assert_eq!(stats.frame.budget_pressure(), 0);
+    }
+    let starved = driver.io().share_snapshot().ok_or(TestError::Read)?;
+    assert_eq!(starved.rejected, 6, "three denials on each of two frames");
+    assert_eq!(starved.granted, 0);
+
+    // The lane recovers; the queue must drain without the demands being asked
+    // for again, and the share ledger must attribute every byte it now grants.
+    if let Some(ledger) = driver.io_mut().share_ledger_mut() {
+        ledger.set_budget(StreamingShareBudget::DEFAULT);
+    }
+    let mut committed = BTreeSet::new();
+    for _ in 0..8 {
+        let stats = coexistence_frame(&mut driver, &sectors, &mut hook)?;
+        for sector in &stats.committed {
+            committed.insert(*sector);
+        }
+        let share = driver.io().share_snapshot().ok_or(TestError::Read)?;
+        assert_eq!(share.rejected, 6, "no new denials after the recovery");
+    }
+    assert_eq!(
+        committed.len(),
+        sectors.len(),
+        "the deferred queue must finish once the lanes recover: {committed:?}"
+    );
+    let share = driver.io().share_snapshot().ok_or(TestError::Read)?;
+    assert!(share.is_balanced(), "every granted byte is attributable");
+    let stats = driver.io().stats();
+    assert!(stats.is_balanced());
+    assert_eq!(
+        stats.submitted,
+        stats.completed + stats.cancelled + stats.failed + stats.pending as u64
+    );
+    assert_eq!(stats.retained, 0, "no payload slot survives the run");
     Ok(())
 }

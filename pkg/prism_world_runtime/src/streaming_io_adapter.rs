@@ -130,7 +130,7 @@ use core::task::{Context, Poll, Waker};
 
 use prism_world::{
     ByteRange, StreamingCellCompletion, StreamingCellHandle, StreamingCellIo, StreamingCellPayload,
-    StreamingCellRequest, StreamingLane,
+    StreamingCellRequest, StreamingIoDenial, StreamingLane,
 };
 use prism_world_stream::SectorId;
 
@@ -1710,6 +1710,21 @@ where
 
     fn cancel(&mut self, token: u64) -> bool {
         self.cancel_token(token)
+    }
+
+    /// Reports a lane share denial as such, so the tick driver can keep its
+    /// frame budget accounting apart from the share ledger's counters.
+    ///
+    /// Only [`StreamingCellIoAdapterError::ShareExceeded`] is a share denial;
+    /// everything else is a provider or request failure and must keep counting
+    /// as a plain deferral. The ledger has already bumped its own `rejected`
+    /// counter by the time this runs, and the driver refunds the frame unit it
+    /// charged for the submission, so neither side sees the other's refusal.
+    fn classify_submit_error(&self, error: &Self::Error) -> StreamingIoDenial {
+        match error {
+            StreamingCellIoAdapterError::ShareExceeded { .. } => StreamingIoDenial::LaneShare,
+            _ => StreamingIoDenial::Other,
+        }
     }
 }
 

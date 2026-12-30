@@ -55,11 +55,13 @@ pub use scene_transaction::{
 #[cfg(feature = "scene_host")]
 pub use streaming_tick::{
     ByteRange, NoopPhysicsHook, ObserverPose, StreamingCellCompletion, StreamingCellHandle,
-    StreamingCellIo, StreamingCellPayload, StreamingCellRequest, StreamingDemandRules,
+    StreamingCellIo, StreamingCellPayload, StreamingCellRequest, StreamingDeferralCause,
+    StreamingDemandRules, StreamingFrameBudget, StreamingFrameSnapshot, StreamingIoDenial,
     StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig, StreamingPrefetchSnapshot,
     StreamingSectorDeferral, StreamingSectorDemand, StreamingSectorState, StreamingTickBudget,
     StreamingTickConfig, StreamingTickDriver, StreamingTickFailure, StreamingTickPhase,
-    StreamingTickReport, StreamingTickResult, StreamingTickStats,
+    StreamingTickReport, StreamingTickResult, StreamingTickStats, StreamingWorkDimension,
+    StreamingWorkUnits,
 };
 
 /// Per-frame budgets for the two hot policy paths.
