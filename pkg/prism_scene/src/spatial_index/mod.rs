@@ -33,13 +33,43 @@
 //! Floating point appears only at the boundary: [`Aabb3::from_f64_bounds`] and
 //! [`Ray3::from_f64`] quantize metres once, and nothing afterwards compares
 //! floats.
+//!
+//! # Incremental maintenance
+//!
+//! [`SpatialIndex::apply_changes`] maintains the hierarchy in place instead of
+//! rebuilding it: an insertion descends to the least-enlarging child and splits
+//! an overfull leaf, a bounds change rewrites one slot and refits the path to
+//! the root, and a removal drops the slot, prunes an emptied leaf and refits.
+//! One change costs `O(depth)` work instead of the `O(instances)` a rebuild
+//! costs, so a scene that moves a handful of entities per frame no longer pays
+//! the whole-tree price.
+//!
+//! Two properties keep the maintained index indistinguishable from a rebuilt
+//! one: [`SpatialIndex::same_contents`] asserts that both index the same
+//! `(scene path, local id, entity)` triples with the same bounds, and
+//! [`SpatialIndex::check_invariants`] asserts the tree is still a well-formed
+//! hierarchy (exact bounds, correct heights, one owner per slot, every live node
+//! reachable). [`SpatialIndex::version`] numbers each mutation so a consumer
+//! holding results from an older index can be rejected with
+//! [`SpatialIndexError::Stale`].
+//!
+//! The path table is append-only under incremental maintenance: a path first
+//! seen in the middle of an update is appended, and paths that lose their last
+//! instance stay in the table until the next rebuild compacts it. Path indices
+//! are therefore stable for the life of one index but are *not* comparable
+//! across indexes; compare instances by `(path, local id, entity)`.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::identity::LocalEntityId;
 use prism_ecs::entity::Entity;
+
+mod incremental;
+
+pub use incremental::{IndexChange, InvariantError, PreparedUpdate, UpdatePlan, UpdateReport};
 
 /// Largest coordinate magnitude the index accepts, in millimetres.
 ///
@@ -638,6 +668,39 @@ impl Default for SpatialIndexLimits {
     }
 }
 
+/// Monotonic revision of one [`SpatialIndex`].
+///
+/// The value names an index state, so a consumer that cached query results can
+/// have a later query refuse to answer them against a newer index
+/// ([`SpatialIndexError::Stale`]) instead of silently mixing two states.
+/// [`IndexVersion::initial`] is the version of an empty index; every mutation
+/// publishes the next one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IndexVersion(u64);
+
+impl IndexVersion {
+    /// The version of a freshly created, empty index.
+    #[must_use]
+    pub const fn initial() -> Self {
+        Self(0)
+    }
+
+    /// The raw counter value.
+    #[must_use]
+    pub const fn value(&self) -> u64 {
+        self.0
+    }
+
+    /// The version that follows this one.
+    ///
+    /// Saturating: a counter at [`u64::MAX`] keeps naming the same state rather
+    /// than wrapping into an older one.
+    #[must_use]
+    pub const fn next(&self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
 /// A fail-closed index error; a failed build yields no index at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpatialIndexError {
@@ -681,6 +744,19 @@ pub enum SpatialIndexError {
     InvalidSphere {
         /// Rejected radius in millimetres.
         radius_mm: i64,
+    },
+    /// A query, or a prepared update, named an index version this index no
+    /// longer holds.
+    Stale {
+        /// Version the caller accepted as current.
+        required: IndexVersion,
+        /// Version the index actually holds.
+        actual: IndexVersion,
+    },
+    /// An incremental change named an instance the index does not hold.
+    UnknownInstance {
+        /// The instance the change named.
+        instance: InstanceRef,
     },
 }
 
@@ -760,17 +836,62 @@ pub struct RayHit {
     pub t: RayParam,
 }
 
+/// No node: the parent of the root, and the parent of a detached node.
+const NO_NODE: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeKind {
-    Leaf { start: u32, len: u32 },
-    Branch { left: u32, right: u32 },
+    /// A leaf carrying the entry slots it owns inline.
+    ///
+    /// Inline payloads (rather than a `start`/`len` range into the entry array)
+    /// are what makes incremental maintenance cheap: inserting or removing one
+    /// instance rewrites at most [`LEAF_CAPACITY`] words plus the one leaf, and
+    /// no other leaf has to be renumbered.
+    Leaf {
+        slots: [u32; LEAF_CAPACITY],
+        len: u32,
+    },
+    Branch {
+        left: u32,
+        right: u32,
+    },
+}
+
+impl NodeKind {
+    /// The entry slots this node owns, empty for a branch.
+    fn payload(&self) -> &[u32] {
+        match self {
+            Self::Leaf { slots, len } => &slots[..(*len as usize).min(LEAF_CAPACITY)],
+            Self::Branch { .. } => &[],
+        }
+    }
+
+    /// The inline slot array, zero-padded past the payload.
+    fn slot_array(&self) -> [u32; LEAF_CAPACITY] {
+        match self {
+            Self::Leaf { slots, .. } => *slots,
+            Self::Branch { .. } => [0; LEAF_CAPACITY],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BvhNode {
     bounds: Aabb3,
+    /// Height in nodes: a leaf is `1`, a freed node is `0`.
+    height: u32,
     kind: NodeKind,
 }
+
+/// A freed node, kept in place so the node array stays bitwise reproducible.
+const TOMBSTONE: BvhNode = BvhNode {
+    bounds: Aabb3::origin(),
+    height: 0,
+    kind: NodeKind::Leaf {
+        slots: [0; LEAF_CAPACITY],
+        len: 0,
+    },
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IndexedInstance {
@@ -780,24 +901,59 @@ struct IndexedInstance {
 
 #[derive(Debug, Default)]
 struct IndexData {
-    /// Canonical path table; path indices are positions in this table.
+    /// Path table; [`InstanceRef::path_index`] indexes into it.
+    ///
+    /// A build fills it in sorted order. Incremental maintenance appends a path
+    /// the first time it appears and never renumbers, so the table may end up in
+    /// first-use order and may keep a path that no instance refers to.
     paths: Vec<SlotPath>,
-    /// Instances spatially ordered by the `BVH` build (leaf payload order).
+    /// Path table reverse index, so a path is appended at most once.
+    path_slots: BTreeMap<SlotPath, u32>,
+    /// Instances in `BVH` leaf payload order.
     entries: Vec<IndexedInstance>,
-    /// Instances in canonical key order.
-    keys: Vec<InstanceRef>,
-    /// Entry slot of each key, so `keys[i]` is `entries[key_slots[i]]`.
-    key_slots: Vec<u32>,
+    /// Canonical table: `(path index, local id)` to owning entity and slot.
+    keys: BTreeMap<(u32, LocalEntityId), (Entity, u32)>,
     nodes: Vec<BvhNode>,
+    /// Parent of each node; [`NO_NODE`] for the root and for freed nodes.
+    parents: Vec<u32>,
+    /// Leaf node that owns each entry slot.
+    owners: Vec<u32>,
+    /// Freed node indices, reused last-in-first-out.
+    spare_nodes: Vec<u32>,
 }
 
 impl IndexData {
     fn clear(&mut self) {
         self.paths.clear();
+        self.path_slots.clear();
         self.entries.clear();
         self.keys.clear();
-        self.key_slots.clear();
         self.nodes.clear();
+        self.parents.clear();
+        self.owners.clear();
+        self.spare_nodes.clear();
+    }
+
+    /// Live nodes: the node array minus the tombstones on the free list.
+    fn live_nodes(&self) -> usize {
+        self.nodes.len() - self.spare_nodes.len()
+    }
+
+    /// Entry slot of `(path, local, entity)`, or `None` when absent.
+    fn slot_of(&self, path: &SlotPath, local: LocalEntityId, entity: Entity) -> Option<u32> {
+        let path_index = *self.path_slots.get(path)?;
+        match self.keys.get(&(path_index, local)) {
+            Some(&(owner, slot)) if owner == entity => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// Entry slot of `reference`, or `None` when the index does not hold it.
+    fn slot_of_reference(&self, reference: InstanceRef) -> Option<u32> {
+        match self.keys.get(&(reference.path_index(), reference.local())) {
+            Some(&(owner, slot)) if owner == reference.entity() => Some(slot),
+            _ => None,
+        }
     }
 }
 
@@ -824,8 +980,8 @@ pub struct SpatialIndex {
     results: Vec<InstanceRef>,
     stack: Vec<u32>,
     stats: QueryStats,
-    depth: usize,
     build_work: usize,
+    version: IndexVersion,
 }
 
 impl SpatialIndex {
@@ -839,8 +995,8 @@ impl SpatialIndex {
             results: Vec::new(),
             stack: Vec::new(),
             stats: QueryStats::default(),
-            depth: 0,
             build_work: 0,
+            version: IndexVersion::initial(),
         }
     }
 
@@ -861,25 +1017,35 @@ impl SpatialIndex {
     /// Number of indexed instances.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.data.entries.len()
+        self.data.keys.len()
     }
 
     /// Whether the index holds no instance.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.data.entries.is_empty()
+        self.data.keys.is_empty()
     }
 
-    /// Number of `BVH` nodes.
+    /// Number of live `BVH` nodes.
+    ///
+    /// Nodes freed by an incremental removal are not counted and are reused by
+    /// later inserts, so the count never drifts upwards across a sequence of
+    /// updates. It can still exceed the count of a freshly built index over the
+    /// same instances: incremental maintenance splits only overflowing leaves
+    /// and prunes only leaves that empty, so it never re-balances an underfull
+    /// tree, while [`SpatialIndex::build`] partitions from scratch.
     #[must_use]
     pub fn node_count(&self) -> usize {
-        self.data.nodes.len()
+        self.data.live_nodes()
     }
 
     /// Tree depth in nodes; zero for an empty index.
     #[must_use]
     pub fn depth(&self) -> usize {
-        self.depth
+        self.data
+            .nodes
+            .first()
+            .map_or(0, |root| root.height as usize)
     }
 
     /// Work spent by the last build or rebuild.
@@ -888,13 +1054,52 @@ impl SpatialIndex {
         self.build_work
     }
 
+    /// The version this index currently holds.
+    ///
+    /// Every mutation — a build, a rebuild, a refit refresh, or a committed
+    /// batch of [`IndexChange`] values — publishes a new version, so a consumer
+    /// can name the state its results came from and have a later query reject
+    /// them. [`IndexVersion::initial`] is the version of an empty index.
+    #[must_use]
+    pub fn version(&self) -> IndexVersion {
+        self.version
+    }
+
+    /// Rejects the index unless it still holds `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`SpatialIndexError::Stale`] when the index moved past `expected`, which
+    /// is the "my cached result was computed against another index" signal.
+    pub fn check_version(&self, expected: IndexVersion) -> Result<(), SpatialIndexError> {
+        if self.version == expected {
+            Ok(())
+        } else {
+            Err(SpatialIndexError::Stale {
+                required: expected,
+                actual: self.version,
+            })
+        }
+    }
+
+    /// Publishes a new version after a mutation landed.
+    fn bump_version(&mut self) {
+        self.version = self.version.next();
+    }
+
     /// The budgets this index enforces.
     #[must_use]
     pub fn limits(&self) -> SpatialIndexLimits {
         self.limits
     }
 
-    /// The canonical path table; [`InstanceRef::path_index`] indexes into it.
+    /// The path table; [`InstanceRef::path_index`] indexes into it.
+    ///
+    /// A build fills it in sorted order. Incremental maintenance appends a path
+    /// the first time it appears and never renumbers, so after a sequence of
+    /// updates it is in first-use order and may retain a path whose last
+    /// instance was removed. A rebuild compacts it back to sorted order, which
+    /// is why path indices are only meaningful within one index.
     #[must_use]
     pub fn paths(&self) -> &[SlotPath] {
         &self.data.paths
@@ -902,7 +1107,14 @@ impl SpatialIndex {
 
     /// The indexed instances in canonical order.
     pub fn instances(&self) -> impl Iterator<Item = InstanceRef> + '_ {
-        self.data.keys.iter().copied()
+        self.data
+            .keys
+            .iter()
+            .map(|(&(path, local), &(entity, _))| InstanceRef {
+                path,
+                local,
+                entity,
+            })
     }
 
     /// The scene path of `instance`, or `None` when it is not indexed.
@@ -915,25 +1127,75 @@ impl SpatialIndex {
     #[must_use]
     pub fn bounds_of(&self, instance: InstanceRef) -> Option<Aabb3> {
         self.data
-            .keys
-            .binary_search(&instance)
-            .ok()
-            .map(|key| self.data.entries[self.data.key_slots[key] as usize].bounds)
+            .slot_of_reference(instance)
+            .map(|slot| self.data.entries[slot as usize].bounds)
+    }
+
+    /// The reference this index gives the instance identified by `path`,
+    /// `local` and `entity`, or `None` when it is not indexed.
+    ///
+    /// [`InstanceRef::path_index`] is an index-local numbering, so a caller that
+    /// keeps its own identity-keyed change log has to translate through this
+    /// method instead of remembering a reference across a rebuild.
+    #[must_use]
+    pub fn reference_of(
+        &self,
+        path: &SlotPath,
+        local: LocalEntityId,
+        entity: Entity,
+    ) -> Option<InstanceRef> {
+        let path_index = *self.data.path_slots.get(path)?;
+        self.data.slot_of(path, local, entity)?;
+        Some(InstanceRef {
+            path: path_index,
+            local,
+            entity,
+        })
     }
 
     /// Whether both indexes hold the same path table, keys, bounds and node
     /// layout.
     ///
     /// Query buffers and statistics are excluded, so this is the "bitwise
-    /// identical structure" assertion.
+    /// identical structure" assertion. Versions are excluded too: two indexes
+    /// can be structurally identical after a different number of mutations, so
+    /// use [`SpatialIndex::version`] to compare freshness.
     #[must_use]
     pub fn same_index(&self, other: &Self) -> bool {
         self.limits == other.limits
             && self.data.paths == other.data.paths
             && self.data.entries == other.data.entries
             && self.data.keys == other.data.keys
-            && self.data.key_slots == other.data.key_slots
             && self.data.nodes == other.data.nodes
+            && self.data.parents == other.data.parents
+            && self.data.owners == other.data.owners
+            && self.data.spare_nodes == other.data.spare_nodes
+    }
+
+    /// Whether both indexes answer for the same instances with the same bounds,
+    /// regardless of tree layout or path numbering.
+    ///
+    /// This is the "maintained in place equals rebuilt from scratch" assertion:
+    /// the two trees may be shaped differently and may number their path tables
+    /// differently, but every `(scene path, local id, entity)` triple is present
+    /// exactly once in both, with equal bounds.
+    #[must_use]
+    pub fn same_contents(&self, other: &Self) -> bool {
+        if self.data.keys.len() != other.data.keys.len() {
+            return false;
+        }
+        self.data
+            .keys
+            .iter()
+            .all(|(&(path_index, local), &(entity, slot))| {
+                let bounds = self.data.entries[slot as usize].bounds;
+                let path = &self.data.paths[path_index as usize];
+                other
+                    .data
+                    .slot_of(path, local, entity)
+                    .map(|other_slot| other.data.entries[other_slot as usize].bounds)
+                    == Some(bounds)
+            })
     }
 
     /// The result buffer of the last successful query.
@@ -958,6 +1220,10 @@ impl SpatialIndex {
     ///
     /// Fails closed with [`SpatialIndexError::QueryBudget`] when more than
     /// `max_query_results` instances match; the buffer is empty in that case.
+    ///
+    /// This query explicitly allows a stale index: it answers for the state the
+    /// index holds now. Call [`SpatialIndex::query_aabb_at`] to refuse an index
+    /// that moved past the version the caller accepted.
     pub fn query_aabb(&mut self, query: &Aabb3) -> Result<&[InstanceRef], SpatialIndexError> {
         self.stats.queries = self.stats.queries.saturating_add(1);
         self.results.clear();
@@ -968,11 +1234,30 @@ impl SpatialIndex {
         Ok(self.results.as_slice())
     }
 
+    /// [`SpatialIndex::query_aabb`], gated on the index still holding
+    /// `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`SpatialIndexError::Stale`] when the index moved past `expected`, plus
+    /// every error of [`SpatialIndex::query_aabb`].
+    pub fn query_aabb_at(
+        &mut self,
+        expected: IndexVersion,
+        query: &Aabb3,
+    ) -> Result<&[InstanceRef], SpatialIndexError> {
+        self.check_version(expected)?;
+        self.query_aabb(query)
+    }
+
     /// Returns every instance whose bounds come within `radius_mm` of `centre`,
     /// in ascending [`InstanceRef`] order.
     ///
     /// The test is exact: the squared distance from the centre to the instance
     /// box is compared against `radius_mm * radius_mm` in integers.
+    ///
+    /// This query explicitly allows a stale index; see
+    /// [`SpatialIndex::query_sphere_at`] for the gated form.
     pub fn query_sphere(
         &mut self,
         centre: [i64; 3],
@@ -986,6 +1271,23 @@ impl SpatialIndex {
         outcome?;
         self.results.sort_unstable();
         Ok(self.results.as_slice())
+    }
+
+    /// [`SpatialIndex::query_sphere`], gated on the index still holding
+    /// `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`SpatialIndexError::Stale`] when the index moved past `expected`, plus
+    /// every error of [`SpatialIndex::query_sphere`].
+    pub fn query_sphere_at(
+        &mut self,
+        expected: IndexVersion,
+        centre: [i64; 3],
+        radius_mm: i64,
+    ) -> Result<&[InstanceRef], SpatialIndexError> {
+        self.check_version(expected)?;
+        self.query_sphere(centre, radius_mm)
     }
 
     /// The influence set of a wind field or physics sphere at `centre`.
@@ -1005,8 +1307,26 @@ impl SpatialIndex {
     /// A hit at the ray origin reports [`RayParam::zero`]. Equal parameters are
     /// decided by the total order of [`InstanceRef`], so the answer never
     /// depends on traversal order.
+    ///
+    /// This query explicitly allows a stale index; see
+    /// [`SpatialIndex::raycast_at`] for the gated form.
     pub fn raycast(&mut self, ray: &Ray3) -> Result<Option<RayHit>, SpatialIndexError> {
         self.raycast_where(ray, |_, _| true)
+    }
+
+    /// [`SpatialIndex::raycast`], gated on the index still holding `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`SpatialIndexError::Stale`] when the index moved past `expected`, plus
+    /// every error of [`SpatialIndex::raycast`].
+    pub fn raycast_at(
+        &mut self,
+        expected: IndexVersion,
+        ray: &Ray3,
+    ) -> Result<Option<RayHit>, SpatialIndexError> {
+        self.check_version(expected)?;
+        self.raycast(ray)
     }
 
     /// The nearest instance hit by `ray` whose path `filter` accepts.
@@ -1032,6 +1352,26 @@ impl SpatialIndex {
         outcome
     }
 
+    /// [`SpatialIndex::raycast_where`], gated on the index still holding
+    /// `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`SpatialIndexError::Stale`] when the index moved past `expected`, plus
+    /// every error of [`SpatialIndex::raycast_where`].
+    pub fn raycast_where_at<F>(
+        &mut self,
+        expected: IndexVersion,
+        ray: &Ray3,
+        filter: F,
+    ) -> Result<Option<RayHit>, SpatialIndexError>
+    where
+        F: FnMut(InstanceRef, &SlotPath) -> bool,
+    {
+        self.check_version(expected)?;
+        self.raycast_where(ray, filter)
+    }
+
     fn collect_aabb(&mut self, query: &Aabb3) -> Result<(), SpatialIndexError> {
         if self.data.nodes.is_empty() {
             return Ok(());
@@ -1044,10 +1384,9 @@ impl SpatialIndex {
                 continue;
             }
             match node.kind {
-                NodeKind::Leaf { start, len } => {
-                    let end = start as usize + len as usize;
-                    for slot in start as usize..end {
-                        let instance = self.data.entries[slot];
+                NodeKind::Leaf { .. } => {
+                    for &slot in node.kind.payload() {
+                        let instance = self.data.entries[slot as usize];
                         self.stats.instance_tests = self.stats.instance_tests.saturating_add(1);
                         if instance.bounds.intersects(query) {
                             self.push_result(instance.reference)?;
@@ -1079,10 +1418,9 @@ impl SpatialIndex {
                 continue;
             }
             match node.kind {
-                NodeKind::Leaf { start, len } => {
-                    let end = start as usize + len as usize;
-                    for slot in start as usize..end {
-                        let instance = self.data.entries[slot];
+                NodeKind::Leaf { .. } => {
+                    for &slot in node.kind.payload() {
+                        let instance = self.data.entries[slot as usize];
                         self.stats.instance_tests = self.stats.instance_tests.saturating_add(1);
                         if instance.bounds.squared_distance_to_point(&centre) <= radius_squared {
                             self.push_result(instance.reference)?;
@@ -1123,10 +1461,9 @@ impl SpatialIndex {
                 continue;
             }
             match node.kind {
-                NodeKind::Leaf { start, len } => {
-                    let end = start as usize + len as usize;
-                    for slot in start as usize..end {
-                        let instance = self.data.entries[slot];
+                NodeKind::Leaf { .. } => {
+                    for &slot in node.kind.payload() {
+                        let instance = self.data.entries[slot as usize];
                         self.stats.instance_tests = self.stats.instance_tests.saturating_add(1);
                         let Some(parameter) = slab_entry(&instance.bounds, ray) else {
                             continue;
@@ -1178,8 +1515,8 @@ impl SpatialIndex {
             Ok(report) => {
                 core::mem::swap(&mut self.data, &mut candidate);
                 self.spare = candidate;
-                self.depth = report.depth;
                 self.build_work = report.work;
+                self.version = self.version.next();
                 Ok(BuildReport { skipped, ..report })
             }
             Err(error) => {
@@ -1191,15 +1528,15 @@ impl SpatialIndex {
 
     fn diff_counts(&self, entries: &[InstanceEntry]) -> DiffCounts {
         let mut counts = DiffCounts::default();
+        let old_rows = self.sorted_identity();
         let mut old_index = 0;
         let mut new_index = 0;
-        while old_index < self.data.keys.len() && new_index < entries.len() {
-            let key = self.data.keys[old_index];
-            let old_path = &self.data.paths[key.path_index() as usize];
+        while old_index < old_rows.len() && new_index < entries.len() {
+            let (old_path, old_local, old_entity) = &old_rows[old_index];
             let entry = &entries[new_index];
             let order = old_path
                 .cmp(&entry.path)
-                .then_with(|| key.local().cmp(&entry.local));
+                .then_with(|| old_local.cmp(&entry.local));
             match order {
                 Ordering::Less => {
                     counts.removed += 1;
@@ -1210,10 +1547,12 @@ impl SpatialIndex {
                     new_index += 1;
                 }
                 Ordering::Equal => {
-                    if key.entity() == entry.entity {
-                        let old_bounds =
-                            self.data.entries[self.data.key_slots[old_index] as usize].bounds;
-                        if old_bounds == entry.bounds {
+                    if old_entity == &entry.entity {
+                        let old_bounds = self
+                            .data
+                            .slot_of(old_path, *old_local, *old_entity)
+                            .map(|slot| self.data.entries[slot as usize].bounds);
+                        if old_bounds == Some(entry.bounds) {
                             counts.unchanged += 1;
                         } else {
                             counts.moved += 1;
@@ -1226,41 +1565,70 @@ impl SpatialIndex {
                 }
             }
         }
-        counts.removed += self.data.keys.len() - old_index;
+        counts.removed += old_rows.len() - old_index;
         counts.added += entries.len() - new_index;
         counts
     }
 
+    /// The canonical `(scene path, local id, entity)` rows of this index, sorted
+    /// by path value.
+    ///
+    /// Path indices are an index-local numbering, so every comparison against a
+    /// freshly built index has to go through this projection instead of the raw
+    /// [`InstanceRef`] order.
+    fn sorted_identity(&self) -> Vec<(SlotPath, LocalEntityId, Entity)> {
+        let mut rows: Vec<(SlotPath, LocalEntityId, Entity)> = self
+            .data
+            .keys
+            .iter()
+            .map(|(&(path_index, local), &(entity, _))| {
+                (self.data.paths[path_index as usize].clone(), local, entity)
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
     fn key_sequence_matches(&self, entries: &[InstanceEntry]) -> bool {
-        if entries.len() != self.data.keys.len() {
+        let rows = self.sorted_identity();
+        if entries.len() != rows.len() {
             return false;
         }
-        entries
-            .iter()
-            .zip(self.data.keys.iter())
-            .all(|(entry, key)| {
-                let path = &self.data.paths[key.path_index() as usize];
-                entry.path == *path && entry.local == key.local() && entry.entity == key.entity()
-            })
+        entries.iter().zip(rows.iter()).all(|(entry, row)| {
+            entry.path == row.0 && entry.local == row.1 && entry.entity == row.2
+        })
     }
 
     /// Refits every node from the leaf payload upwards.
     ///
     /// Children are always created after their parent, so a reverse scan is a
-    /// valid bottom-up order. Returns the number of nodes visited.
+    /// valid bottom-up order. Freed nodes are skipped, so the returned work
+    /// equals the live node count. Returns the number of nodes visited.
     fn refit(&mut self) -> usize {
         let mut work = 0;
         for index in (0..self.data.nodes.len()).rev() {
             let node = self.data.nodes[index];
-            let bounds = match node.kind {
-                NodeKind::Leaf { start, len } => {
-                    union_slice(&self.data.entries[start as usize..start as usize + len as usize])
+            if node.height == 0 {
+                continue;
+            }
+            let (bounds, height) = match node.kind {
+                NodeKind::Leaf { .. } => {
+                    (payload_bounds(&self.data.entries, node.kind.payload()), 1)
                 }
-                NodeKind::Branch { left, right } => self.data.nodes[left as usize]
-                    .bounds
-                    .union(&self.data.nodes[right as usize].bounds),
+                NodeKind::Branch { left, right } => {
+                    let left_node = self.data.nodes[left as usize];
+                    let right_node = self.data.nodes[right as usize];
+                    (
+                        left_node.bounds.union(&right_node.bounds),
+                        left_node.height.max(right_node.height).saturating_add(1),
+                    )
+                }
             };
-            self.data.nodes[index].bounds = bounds;
+            self.data.nodes[index] = BvhNode {
+                bounds,
+                height,
+                kind: node.kind,
+            };
             work += 1;
         }
         work
@@ -1315,13 +1683,31 @@ fn add_work(
     Ok(())
 }
 
-/// The union of a non-empty slice.
-fn union_slice(entries: &[IndexedInstance]) -> Aabb3 {
-    let mut bounds = entries[0].bounds;
-    for entry in &entries[1..] {
-        bounds = bounds.union(&entry.bounds);
+/// One build item: the entry slot an instance will occupy, carried through the
+/// canonical sort so a leaf can name its slots inline.
+type BuildItem = (u32, IndexedInstance);
+
+/// The union of a non-empty build slice.
+fn union_items(items: &[BuildItem]) -> Aabb3 {
+    let mut bounds = items[0].1.bounds;
+    for item in &items[1..] {
+        bounds = bounds.union(&item.1.bounds);
     }
     bounds
+}
+
+/// The union of the boxes named by a leaf payload; an empty payload is the
+/// origin, which only a freed node can have.
+fn payload_bounds(entries: &[IndexedInstance], payload: &[u32]) -> Aabb3 {
+    let mut bounds: Option<Aabb3> = None;
+    for &slot in payload {
+        let candidate = entries[slot as usize].bounds;
+        bounds = Some(match bounds {
+            Some(current) => current.union(&candidate),
+            None => candidate,
+        });
+    }
+    bounds.unwrap_or_else(Aabb3::origin)
 }
 
 fn build_into(
@@ -1357,6 +1743,8 @@ fn build_into(
         let same_as_last = data.paths.last().is_some_and(|last| last == &entry.path);
         if !same_as_last {
             data.paths.push(entry.path.clone());
+            data.path_slots
+                .insert(entry.path.clone(), (data.paths.len() - 1) as u32);
         }
         let path_index = data.paths.len() - 1;
         data.entries.push(IndexedInstance {
@@ -1371,31 +1759,43 @@ fn build_into(
     let mut work = 0;
     let mut depth = 0;
     if !data.entries.is_empty() {
-        let IndexData { entries, nodes, .. } = data;
-        let (_, built_depth) = build_nodes(entries.as_mut_slice(), 0, nodes, limits, &mut work)?;
+        let IndexData {
+            entries,
+            nodes,
+            parents,
+            ..
+        } = data;
+        let mut items: Vec<BuildItem> = entries
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(slot, entry)| (slot as u32, entry))
+            .collect();
+        let (_, built_depth) =
+            build_nodes(items.as_mut_slice(), nodes, parents, limits, &mut work)?;
         depth = built_depth;
     }
-    let mut slots: Vec<u32> = (0..data.entries.len() as u32).collect();
-    slots.sort_unstable_by(|&left, &right| {
-        data.entries[left as usize]
-            .reference
-            .cmp(&data.entries[right as usize].reference)
-    });
-    data.keys.extend(
-        slots
-            .iter()
-            .map(|&slot| data.entries[slot as usize].reference),
-    );
-    data.key_slots.extend_from_slice(&slots);
+    data.owners.resize(data.entries.len(), NO_NODE);
+    for (index, node) in data.nodes.iter().enumerate() {
+        for &slot in node.kind.payload() {
+            data.owners[slot as usize] = index as u32;
+        }
+    }
+    for (slot, entry) in data.entries.iter().enumerate() {
+        data.keys.insert(
+            (entry.reference.path_index(), entry.reference.local()),
+            (entry.reference.entity(), slot as u32),
+        );
+    }
     let leaves = data
         .nodes
         .iter()
-        .filter(|node| matches!(node.kind, NodeKind::Leaf { .. }))
+        .filter(|node| matches!(node.kind, NodeKind::Leaf { .. }) && node.height > 0)
         .count();
     Ok(BuildReport {
         instances: data.entries.len(),
         skipped: 0,
-        nodes: data.nodes.len(),
+        nodes: data.live_nodes(),
         leaves,
         depth,
         work,
@@ -1403,13 +1803,13 @@ fn build_into(
 }
 
 fn build_nodes(
-    entries: &mut [IndexedInstance],
-    offset: usize,
+    items: &mut [BuildItem],
     nodes: &mut Vec<BvhNode>,
+    parents: &mut Vec<u32>,
     limits: &SpatialIndexLimits,
     work: &mut usize,
 ) -> Result<(u32, usize), SpatialIndexError> {
-    let bounds = union_slice(entries);
+    let bounds = union_items(items);
     let index = nodes.len();
     if index >= limits.max_nodes {
         return Err(SpatialIndexError::NodeBudget {
@@ -1417,58 +1817,72 @@ fn build_nodes(
             count: index.saturating_add(1),
         });
     }
-    add_work(work, entries.len().saturating_add(1), limits)?;
-    if entries.len() <= LEAF_CAPACITY {
+    add_work(work, items.len().saturating_add(1), limits)?;
+    if items.len() <= LEAF_CAPACITY {
+        let mut slots = [0_u32; LEAF_CAPACITY];
+        for (slot, item) in slots.iter_mut().zip(items.iter()) {
+            *slot = item.0;
+        }
         nodes.push(BvhNode {
             bounds,
+            height: 1,
             kind: NodeKind::Leaf {
-                start: offset as u32,
-                len: entries.len() as u32,
+                slots,
+                len: items.len() as u32,
             },
         });
+        parents.push(NO_NODE);
         return Ok((index as u32, 1));
     }
     nodes.push(BvhNode {
         bounds,
+        height: 0,
         kind: NodeKind::Branch { left: 0, right: 0 },
     });
-    let axis = widest_centroid_axis(entries);
-    entries.sort_unstable_by(|left, right| {
-        left.bounds.centre()[axis]
-            .cmp(&right.bounds.centre()[axis])
-            .then_with(|| left.reference.cmp(&right.reference))
+    parents.push(NO_NODE);
+    let axis = widest_item_axis(items);
+    items.sort_unstable_by(|left, right| {
+        left.1.bounds.centre()[axis]
+            .cmp(&right.1.bounds.centre()[axis])
+            .then_with(|| left.1.reference.cmp(&right.1.reference))
     });
-    let mid = entries.len() / 2;
-    let (left_entries, right_entries) = entries.split_at_mut(mid);
-    let (left, left_depth) = build_nodes(left_entries, offset, nodes, limits, work)?;
-    let (right, right_depth) = build_nodes(right_entries, offset + mid, nodes, limits, work)?;
+    let mid = items.len() / 2;
+    let (left_items, right_items) = items.split_at_mut(mid);
+    let (left, left_depth) = build_nodes(left_items, nodes, parents, limits, work)?;
+    let (right, right_depth) = build_nodes(right_items, nodes, parents, limits, work)?;
+    let height = left_depth.max(right_depth) + 1;
     nodes[index] = BvhNode {
         bounds,
+        height: height as u32,
         kind: NodeKind::Branch { left, right },
     };
-    Ok((index as u32, left_depth.max(right_depth) + 1))
+    parents[left as usize] = index as u32;
+    parents[right as usize] = index as u32;
+    Ok((index as u32, height))
 }
 
 /// The axis with the widest centroid spread; ties pick the lowest axis.
-fn widest_centroid_axis(entries: &[IndexedInstance]) -> usize {
-    let first = entries[0].bounds.centre();
-    let mut min = first;
-    let mut max = first;
-    for entry in &entries[1..] {
-        let centre = entry.bounds.centre();
+fn widest_item_axis(items: &[BuildItem]) -> usize {
+    spread_axis(items.iter().map(|item| item.1.bounds.centre()))
+}
+
+fn spread_axis(centres: impl Iterator<Item = [i64; 3]>) -> usize {
+    let mut min = [i64::MAX; 3];
+    let mut max = [i64::MIN; 3];
+    for centre in centres {
         for axis in 0..3 {
             min[axis] = min[axis].min(centre[axis]);
             max[axis] = max[axis].max(centre[axis]);
         }
     }
     let mut best = 0;
-    let mut best_extent = max[0] - min[0];
-    if max[1] - min[1] > best_extent {
-        best = 1;
-        best_extent = max[1] - min[1];
-    }
-    if max[2] - min[2] > best_extent {
-        best = 2;
+    let mut best_extent = i128::MIN;
+    for axis in 0..3 {
+        let extent = i128::from(max[axis]) - i128::from(min[axis]);
+        if extent > best_extent {
+            best_extent = extent;
+            best = axis;
+        }
     }
     best
 }
@@ -1699,11 +2113,13 @@ impl SpatialIndex {
             return self.refresh_entries(entries, skipped);
         }
         let counts = self.diff_counts(&entries);
-        for (key_index, entry) in entries.iter().enumerate() {
-            let slot = self.data.key_slots[key_index] as usize;
-            self.data.entries[slot].bounds = entry.bounds;
+        for entry in &entries {
+            if let Some(slot) = self.data.slot_of(&entry.path, entry.local, entry.entity) {
+                self.data.entries[slot as usize].bounds = entry.bounds;
+            }
         }
         let work = self.refit();
+        self.version = self.version.next();
         let report = RefreshReport {
             added: counts.added,
             removed: counts.removed,
@@ -1711,8 +2127,8 @@ impl SpatialIndex {
             moved: counts.moved,
             unchanged: counts.unchanged,
             skipped,
-            nodes: self.data.nodes.len(),
-            depth: self.depth,
+            nodes: self.node_count(),
+            depth: self.depth(),
             work,
             mode: RefreshMode::Refit,
         };

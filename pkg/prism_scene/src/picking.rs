@@ -51,7 +51,8 @@
 use alloc::vec::Vec;
 
 use crate::spatial_index::{
-    Aabb3, InstanceRef, QueryStats, Ray3, RayParam, SlotPath, SpatialIndex, SpatialIndexError,
+    Aabb3, IndexChange, IndexVersion, InstanceRef, QueryStats, Ray3, RayParam, SlotPath,
+    SpatialIndex, SpatialIndexError, UpdateReport,
 };
 
 /// Largest number of half-spaces a [`PickFrustum`] may combine.
@@ -446,6 +447,20 @@ impl InstanceMasks {
         }
     }
 
+    /// Drops the mask of `instance`, returning the mask it carried.
+    ///
+    /// The incremental path uses this to forget instances the index removed, so
+    /// a recycled [`InstanceRef`] cannot inherit a stale mask.
+    pub fn remove(&mut self, instance: InstanceRef) -> Option<u32> {
+        match self
+            .entries
+            .binary_search_by(|probe| probe.0.cmp(&instance))
+        {
+            Ok(index) => Some(self.entries.remove(index).1),
+            Err(_) => None,
+        }
+    }
+
     /// Number of masked instances.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -654,6 +669,92 @@ impl Picker {
     /// affected masks.
     pub fn index_mut(&mut self) -> &mut SpatialIndex {
         &mut self.index
+    }
+
+    /// The version of the wrapped index.
+    ///
+    /// Pair it with [`Picker::pick_ray_at`] (or the other `_at` verbs) to have a
+    /// pick refuse results computed against a different index state.
+    #[must_use]
+    pub fn version(&self) -> IndexVersion {
+        self.index.version()
+    }
+
+    /// Applies an incremental batch to the wrapped index.
+    ///
+    /// This is the adapter that keeps incremental maintenance usable from
+    /// picking: the index is updated in place (no rebuild), and the masks of the
+    /// instances the batch removed are dropped so their [`InstanceRef`] values
+    /// cannot linger. A failure leaves both the index and the mask table
+    /// untouched, because the batch is validated before either is mutated.
+    ///
+    /// Masks of newly inserted instances stay absent, which reads as mask `0`
+    /// exactly like any other instance the caller did not mask.
+    ///
+    /// # Errors
+    ///
+    /// Every error of [`SpatialIndex::apply_changes`], wrapped in
+    /// [`PickError::Index`].
+    pub fn apply_changes(&mut self, changes: &[IndexChange]) -> Result<UpdateReport, PickError> {
+        let report = self.index.apply_changes(changes)?;
+        for change in changes {
+            if let IndexChange::Remove(instance) = change {
+                self.masks.remove(*instance);
+            }
+        }
+        Ok(report)
+    }
+
+    /// [`Picker::pick_ray`] against a named index version.
+    ///
+    /// # Errors
+    ///
+    /// [`SpatialIndexError::Stale`] (as [`PickError::Index`]) when the index
+    /// moved past `version`, plus every error of [`Picker::pick_ray`].
+    pub fn pick_ray_at(
+        &mut self,
+        version: IndexVersion,
+        ray: &Ray3,
+        filter: &PickFilter,
+    ) -> Result<Option<PickHit>, PickError> {
+        self.index.check_version(version)?;
+        self.pick_ray(ray, filter)
+    }
+
+    /// [`Picker::pick_rect`] against a named index version.
+    ///
+    /// # Errors
+    ///
+    /// [`SpatialIndexError::Stale`] (as [`PickError::Index`]) when the index
+    /// moved past `version`, plus every error of [`Picker::pick_rect`].
+    pub fn pick_rect_at(
+        &mut self,
+        version: IndexVersion,
+        frustum: &PickFrustum,
+        bounds: &Aabb3,
+        filter: &PickFilter,
+    ) -> Result<Vec<RectHit>, PickError> {
+        self.index.check_version(version)?;
+        self.pick_rect(frustum, bounds, filter)
+    }
+
+    /// [`Picker::drag_candidates`] against a named index version.
+    ///
+    /// # Errors
+    ///
+    /// [`SpatialIndexError::Stale`] (as [`PickError::Index`]) when the index
+    /// moved past `version`, plus every error of
+    /// [`Picker::drag_candidates`].
+    pub fn drag_candidates_at(
+        &mut self,
+        version: IndexVersion,
+        anchor: InstanceRef,
+        previous: [i64; 3],
+        current: [i64; 3],
+        filter: &PickFilter,
+    ) -> Result<Vec<DragCandidate>, PickError> {
+        self.index.check_version(version)?;
+        self.drag_candidates(anchor, previous, current, filter)
     }
 
     /// The instance mask table.

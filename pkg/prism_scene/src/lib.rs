@@ -214,8 +214,9 @@ pub use schema::{SchemaMigration, SchemaMigrationError, SchemaMigrationRegistry}
 #[cfg(feature = "materialize")]
 pub use spatial_index::{build_instance_index, build_tree_index, WorldBounds};
 pub use spatial_index::{
-    Aabb3, BuildReport, InstanceEntry, InstanceRef, QueryStats, Ray3, RayHit, RayParam,
-    RefreshMode, RefreshReport, SlotPath, SpatialIndex, SpatialIndexError, SpatialIndexLimits,
+    Aabb3, BuildReport, IndexChange, IndexVersion, InstanceEntry, InstanceRef, InvariantError,
+    PreparedUpdate, QueryStats, Ray3, RayHit, RayParam, RefreshMode, RefreshReport, SlotPath,
+    SpatialIndex, SpatialIndexError, SpatialIndexLimits, UpdatePlan, UpdateReport,
 };
 pub use streaming::{
     ResidencyAction, ResidencyBudget, ResidencyCommitError, ResidencyRequest, ResidencyScheduler,
@@ -451,6 +452,10 @@ mod template_hot_reload_tests;
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/spatial_index.rs"]
 mod spatial_index_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/spatial_index_incremental.rs"]
+mod spatial_index_incremental_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/row_diff.rs"]
