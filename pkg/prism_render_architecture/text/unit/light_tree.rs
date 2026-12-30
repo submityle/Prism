@@ -785,6 +785,9 @@ fn area_shape(kind: AreaShapeKind) -> AreaLightShape {
             AreaShapeKind::Capsule => 1.25,
             _ => 0.0,
         },
+        // The sloppy fixture is a *thin* capsule on purpose: its tube must not
+        // be the thing that makes the bounding sphere assertion pass.
+        tube_radius: 0.0,
     }
 }
 

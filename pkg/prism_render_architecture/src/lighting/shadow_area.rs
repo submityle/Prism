@@ -37,17 +37,29 @@ use prism_math::ops;
 
 /// Which emitter shape an area light has.
 ///
-/// The discriminator mirrors the renderer's `LightingAreaInput` kinds. A
-/// capsule is sampled along its axis; its tube radius only feeds
-/// [`penumbra_width`], not the quadrature (the tube is thin by construction —
-/// see the note on [`AreaLightShape::length`]).
+/// The discriminator mirrors the renderer's `LightingAreaInput` kinds
+/// (`shape_kind[0]`: 0 rect, 1 disk, 2 capsule).
+///
+/// The kinds do not share a single "radius" field, so each one names the fields
+/// it owns (see [`AreaLightShape`] for the full table):
+///
+/// - [`Self::Rect`] owns `half_extent` (half width/height). `length` and
+///   `tube_radius` are meaningless and ignored.
+/// - [`Self::Disk`] owns `half_extent` as the two radii of the ellipse.
+///   `length` and `tube_radius` are meaningless and ignored.
+/// - [`Self::Capsule`] owns `length` (half length along `right`) **and**
+///   `tube_radius` (the radius swept around that axis). `half_extent` is
+///   meaningless and ignored. A capsule is a *thick* line: its emitter surface
+///   is the tube around the axis, not the axis itself, which is exactly the
+///   thickness that makes its shadow softer than a line's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AreaShapeKind {
     /// Axis-aligned rectangle with half extents `half_extent`.
     Rect,
     /// Elliptical disk with radii `half_extent`.
     Disk,
-    /// Line segment of half length [`AreaLightShape::length`].
+    /// Thick line segment: half length [`AreaLightShape::length`] along
+    /// `right`, tube radius [`AreaLightShape::tube_radius`].
     Capsule,
 }
 
@@ -67,9 +79,26 @@ impl AreaShapeKind {
 ///
 /// `normal` points along the emitted direction (away from the emitter),
 /// `right`/`up` span the emitter plane, and the pair is orthonormalized by
-/// [`AreaLightShape::orthonormal`] before use. `half_extent` is the rectangle's
-/// half width/height or the disk's radii. `length` is the capsule's half length
-/// along `right` and is ignored by the other kinds.
+/// [`AreaLightShape::orthonormal`] before use.
+///
+/// Field ownership is per kind — a field that a kind does not own is ignored,
+/// never read, so a caller that leaves it at `0.0` cannot make the shape
+/// degenerate:
+///
+/// | field | rect | disk | capsule |
+/// | --- | --- | --- | --- |
+/// | `center` | yes | yes | yes (midpoint of the axis) |
+/// | `normal` | plane normal, emission side | plane normal, emission side | one emission side (`right` ⟂ `normal` always holds after orthonormalization) |
+/// | `right` | in-plane x axis | in-plane x axis (ellipse major/minor) | **axis** of the capsule |
+/// | `up` | in-plane y axis | in-plane y axis | second cross-section axis (⟂ `right` and `normal`) |
+/// | `half_extent` | half width/height | radii | ignored |
+/// | `length` | ignored | ignored | half length along `right` |
+/// | `tube_radius` | ignored | ignored | radius of the tube around `right` |
+///
+/// The capsule's cross-section plane is spanned by `up` and `normal` because
+/// `right` is its axis; a zero `tube_radius` therefore degenerates to the plain
+/// line segment of half length `length` (`area = 2 * length`, samples on the
+/// axis, see [`AreaLightShape::area`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AreaLightShape {
     /// Emitter kind.
@@ -86,6 +115,18 @@ pub struct AreaLightShape {
     pub half_extent: [f32; 2],
     /// Capsule half length along `right`.
     pub length: f32,
+    /// Capsule tube radius around the `right` axis.
+    ///
+    /// Ignored by every other kind. It is the radius of the cylinder the
+    /// capsule's axis is swept with, so it inflates [`Self::bounds`] in all
+    /// three axes, adds to [`Self::emitter_radius`] (and therefore widens
+    /// [`penumbra_width`]), and moves the quadrature samples off the axis onto
+    /// the tube's surface (see [`area_sample_position`]).
+    ///
+    /// `0.0` is legal and means "a line segment": the tube contributes nothing,
+    /// the samples collapse back onto the axis, and [`Self::area`] reports the
+    /// segment's one-dimensional measure.
+    pub tube_radius: f32,
 }
 
 /// A conservative axis-aligned box used as an occluder.
@@ -228,9 +269,15 @@ impl AreaLightShape {
     /// basis and a normalized `normal`.
     ///
     /// Returns `None` when the emitter is degenerate: a non-finite field, a
-    /// zero-length normal, a zero-area rectangle/disk, or a zero-length
-    /// capsule. Callers must treat that as "this light cannot cast shadows"
+    /// zero-length normal, a zero-area rectangle/disk, or a zero-length capsule
+    /// segment. Callers must treat that as "this light cannot cast shadows"
     /// rather than silently falling back to full visibility.
+    ///
+    /// A capsule with a positive `length` and `tube_radius == 0.0` is **not**
+    /// degenerate: it is a line segment and stays valid (see
+    /// [`Self::area`]). A capsule with `length == 0.0` is a sphere of radius
+    /// `tube_radius`, except that its quadrature measure degenerates to the
+    /// segment's, so it is rejected here as well.
     #[must_use]
     pub fn orthonormal(self) -> Option<Self> {
         if !self.is_finite() {
@@ -239,13 +286,13 @@ impl AreaLightShape {
         let normal = normalize(self.normal)?;
         let right = normalize(sub3(self.right, scale3(normal, dot3(self.right, normal))))?;
         let up = cross3(normal, right);
-        let area = match self.kind {
-            AreaShapeKind::Rect => 4.0 * self.half_extent[0] * self.half_extent[1],
-            AreaShapeKind::Disk => {
-                core::f32::consts::PI * self.half_extent[0] * self.half_extent[1]
-            }
-            AreaShapeKind::Capsule => 2.0 * self.length,
-        };
+        if self.kind == AreaShapeKind::Capsule && !(self.length > 0.0) {
+            // The capsule quadrature sweeps a *segment*; with no segment left it
+            // would sample a ring of the tube and no longer measure the emitter
+            // it claims to be.
+            return None;
+        }
+        let area = self.area();
         if area <= 0.0 {
             return None;
         }
@@ -259,9 +306,8 @@ impl AreaLightShape {
 
     /// Conservative world-space bounds of the emitter.
     ///
-    /// For a capsule the tube radius is not modelled, so the bounds cover the
-    /// sampled segment exactly; culling systems that need the tube must expand
-    /// by the light's radius themselves.
+    /// A capsule's bounds are its axis segment inflated by `tube_radius` on
+    /// every axis, so they contain the whole tube (not just the sampled axis).
     #[must_use]
     pub fn bounds(self) -> ([f32; 3], [f32; 3]) {
         let extent = match self.kind {
@@ -269,12 +315,30 @@ impl AreaLightShape {
                 abs3(scale3(self.right, self.half_extent[0])),
                 abs3(scale3(self.up, self.half_extent[1])),
             ),
-            AreaShapeKind::Capsule => abs3(scale3(self.right, self.length)),
+            AreaShapeKind::Capsule => {
+                let tube = self.tube_radius.max(0.0);
+                add3(abs3(scale3(self.right, self.length)), [tube, tube, tube])
+            }
         };
         (sub3(self.center, extent), add3(self.center, extent))
     }
 
     /// Area of the emitting surface in square metres.
+    ///
+    /// The capsule's measure is its silhouette: the `2 * length`-long axis
+    /// swept by the `2 * tube_radius` diameter, plus the `π * tube_radius²`
+    /// pair of half-disc ends, i.e.
+    /// `2 * length * 2 * tube_radius + π * tube_radius²`.
+    ///
+    /// A `tube_radius` of exactly `0.0` has no silhouette left, so the measure
+    /// degenerates to the segment's one-dimensional length `2 * length` — the
+    /// same value the pre-tube code reported. That branch is *deliberately*
+    /// discontinuous at `0.0`, because a length and an area are not comparable
+    /// quantities: a zero measure would make [`solid_angle_pdf`] reject every
+    /// sample and report an unlit receiver, so the degenerate case keeps its
+    /// segment measure instead. The jump cannot bias a result — the measure
+    /// appears only as one common factor of the quadrature's weights, so every
+    /// visibility ratio this module reports is independent of it.
     #[must_use]
     pub fn area(self) -> f32 {
         match self.kind {
@@ -282,18 +346,32 @@ impl AreaLightShape {
             AreaShapeKind::Disk => {
                 core::f32::consts::PI * self.half_extent[0] * self.half_extent[1]
             }
-            AreaShapeKind::Capsule => 2.0 * self.length,
+            AreaShapeKind::Capsule => {
+                let tube = self.tube_radius.max(0.0);
+                if tube > 0.0 {
+                    // `2 * length * 2 * tube` plus the pair of half discs.
+                    4.0 * self.length * tube + core::f32::consts::PI * tube * tube
+                } else {
+                    2.0 * self.length
+                }
+            }
         }
     }
 
     /// Largest in-plane radius, used as the PCSS emitter radius.
+    ///
+    /// A capsule reports its bounding radius `length + tube_radius`: the
+    /// farthest emitter point from the centre is an endpoint's rim, which is
+    /// `length` down the axis and `tube_radius` off it. Both terms widen the
+    /// penumbra, which is why [`penumbra_width`] grows monotonically with the
+    /// tube radius.
     #[must_use]
     pub fn emitter_radius(self) -> f32 {
         match self.kind {
             AreaShapeKind::Rect | AreaShapeKind::Disk => {
                 self.half_extent[0].max(self.half_extent[1])
             }
-            AreaShapeKind::Capsule => self.length,
+            AreaShapeKind::Capsule => self.length + self.tube_radius.max(0.0),
         }
     }
 }
@@ -325,10 +403,11 @@ pub fn area_sample_uv(index: u32, count: u32) -> [f32; 2] {
 
 /// World-space position of one emitter sample.
 ///
-/// The capsule kind samples the segment only: its tube radius contributes to
-/// [`penumbra_width`] via [`AreaLightShape::emitter_radius`] but not to the
-/// quadrature positions, which keeps the reference deterministic and keeps a
-/// capsule from behaving like a box.
+/// The capsule kind samples *the tube*, not the axis: `uv[0]` runs along the
+/// axis over `[-length, length]` and `uv[1]` sweeps the cross-section plane
+/// spanned by `up`/`normal`. A `tube_radius` of `0.0` collapses that sweep and
+/// leaves the plain segment, so the thick and thin capsule share one code path
+/// and cannot drift apart.
 #[must_use]
 pub fn area_sample_position(shape: AreaLightShape, uv: [f32; 2]) -> [f32; 3] {
     match shape.kind {
@@ -351,7 +430,22 @@ pub fn area_sample_position(shape: AreaLightShape, uv: [f32; 2]) -> [f32; 3] {
                 ),
             )
         }
-        AreaShapeKind::Capsule => add3(shape.center, scale3(shape.right, uv[0] * shape.length)),
+        AreaShapeKind::Capsule => {
+            let axis = scale3(shape.right, uv[0] * shape.length);
+            let tube = shape.tube_radius.max(0.0);
+            if tube <= 0.0 {
+                return add3(shape.center, axis);
+            }
+            // Sweep the whole cross-section: a single angle would only draw one
+            // line of the tube and make a thick capsule behave like a thin one
+            // rotated about its axis.
+            let angle = core::f32::consts::PI * uv[1];
+            let radial = add3(
+                scale3(shape.up, ops::cos(angle)),
+                scale3(shape.normal, ops::sin(angle)),
+            );
+            add3(add3(shape.center, axis), scale3(radial, tube))
+        }
     }
 }
 
@@ -603,6 +697,7 @@ impl AreaLightShape {
             && self.center.iter().all(|value| value.is_finite())
             && self.half_extent.iter().all(|value| value.is_finite())
             && self.length.is_finite()
+            && self.tube_radius.is_finite()
     }
 }
 

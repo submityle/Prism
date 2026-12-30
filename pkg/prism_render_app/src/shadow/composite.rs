@@ -440,15 +440,38 @@ pub struct ShadowDirectional {
 
 /// One area light, as the shadow planner needs it.
 ///
-/// The planner only needs the emitter's plane and size: the map is an
-/// orthographic view straight down [`Self::emission_normal`], so the emitter's
-/// rectangle, disc or capsule outline never enters the projection.
+/// The planner only needs the emitter's plane and size: the map is a
+/// perspective view from [`Self::center`] down [`Self::emission_normal`], so a
+/// rect, a disc and a capsule all reduce to the same three numbers. The shape
+/// enters twice, both times through [`Self::emitter_radius`]:
+///
+/// - the map's reach (`AREA_SHADOW_REACH_SCALE × radius`) and therefore its
+///   texel size, which is what keeps the whole emitter footprint inside the
+///   map's `±radius / depth` cone for any receiver at or past `radius`;
+/// - the PCSS blocker-search disc and penumbra width, which are sized by the
+///   emitter's angular footprint at the receiver.
+///
+/// Build one with [`Self::rect`], [`Self::disk`] or [`Self::capsule`] rather
+/// than by hand: those constructors are where each outline is reduced to
+/// (centre, radius) and where the reduction is documented — a hand-built light
+/// with a radius smaller than its own outline would let the outline fall
+/// outside its map and clip its own shadow.
+///
+/// **Slot policy.** One emitter owns one layer. Two emitters never share a
+/// layer, and one emitter never splits across layers: a layer is a single
+/// `view_proj`, so a "quadrant of a layer" would need a second projection that
+/// the atlas does not have. With [`AREA_SHADOW_SLOTS`] reserved layers that
+/// bounds the frame at eight area emitters, ranked by [`Self::importance`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowAreaLight {
     /// Emitter centre in world space.
     pub center: Vec3,
-    /// Direction the emitter radiates toward (the rect/disc normal, or the
-    /// capsule's axis of propagation).
+    /// Direction the emitter radiates toward.
+    ///
+    /// For a rect or a disc this is the plane normal. For a capsule it is the
+    /// direction of the hemisphere the map covers; [`Self::capsule`] projects
+    /// it perpendicular to the axis, so a caller may pass any non-parallel
+    /// direction.
     pub emission_normal: Vec3,
     /// Radius used both to size the map's reach and to grow the penumbra.
     pub emitter_radius: f32,
@@ -456,6 +479,162 @@ pub struct ShadowAreaLight {
     pub importance: f32,
     /// Whether this light asked for a shadow map.
     pub cast_shadows: bool,
+}
+
+impl ShadowAreaLight {
+    /// A rectangular emitter of `half_extent` (half width × half height).
+    ///
+    /// The radius is the half **diagonal** `hypot(half_x, half_y)`: the rect's
+    /// corners are the farthest emitter points, so the circle this radius draws
+    /// contains the whole rectangle and the map cannot clip a corner's shadow.
+    ///
+    /// Returns `None` for a non-finite input or a non-positive extent, which is
+    /// exactly what the planner would otherwise have to guess at.
+    #[must_use]
+    pub fn rect(
+        center: Vec3,
+        emission_normal: Vec3,
+        half_extent: [f32; 2],
+        importance: f32,
+        cast_shadows: bool,
+    ) -> Option<Self> {
+        let [half_x, half_y] = half_extent;
+        if !(half_x > 0.0 && half_y > 0.0) || !half_x.is_finite() || !half_y.is_finite() {
+            return None;
+        }
+        let radius = half_x.hypot(half_y);
+        Self::new(center, emission_normal, radius, importance, cast_shadows)
+    }
+
+    /// An elliptical disc emitter with `radii` (two semi-axes).
+    ///
+    /// The radius is the **larger** semi-axis, not the mean: the long axis is
+    /// what the map has to reach, and a mean radius would place the ellipse's
+    /// ends outside the map's own cone.
+    ///
+    /// Returns `None` for a non-finite input or a non-positive radius.
+    #[must_use]
+    pub fn disk(
+        center: Vec3,
+        emission_normal: Vec3,
+        radii: [f32; 2],
+        importance: f32,
+        cast_shadows: bool,
+    ) -> Option<Self> {
+        let [radius_x, radius_y] = radii;
+        if !(radius_x > 0.0 && radius_y > 0.0)
+            || !radius_x.is_finite()
+            || !radius_y.is_finite()
+        {
+            return None;
+        }
+        Self::new(
+            center,
+            emission_normal,
+            radius_x.max(radius_y),
+            importance,
+            cast_shadows,
+        )
+    }
+
+    /// A capsule emitter: the segment `a`..`b` swept by `tube_radius`.
+    ///
+    /// This is the fit the task's "two endpoints plus tube radius" rule asks
+    /// for. The emitter is reduced to its **bounding sphere around the segment
+    /// midpoint**:
+    ///
+    /// - `center = (a + b) / 2`;
+    /// - `emitter_radius = |b - a| / 2 + tube_radius`, i.e. half length plus
+    ///   tube, which is the distance from the midpoint to a rim point of either
+    ///   end disc.
+    ///
+    /// Both end discs are therefore inside the radius, so for any receiver at
+    /// distance `d ≥ emitter_radius` the whole capsule footprint projects
+    /// inside the map (`|x| ≤ radius ⇒ uv ∈ [0, 1]` at depth `d ≥ radius`, see
+    /// the `±radius / depth` cone of the perspective fit) and neither endpoint
+    /// can be clipped by a cone fitted to a single point.
+    ///
+    /// `emission_normal` names the hemisphere the single map covers; it is
+    /// projected perpendicular to the axis because a tube radiates *radially*
+    /// and has no propagation direction of its own. A normal parallel to the
+    /// axis (or a zero vector) is refused: it would fit a map down the tube's
+    /// own axis, which sees neither side of it.
+    ///
+    /// Returns `None` for a non-finite input, a zero-length segment with no
+    /// tube (a point, not an area), or a normal that cannot be made
+    /// perpendicular to the axis.
+    #[must_use]
+    pub fn capsule(
+        a: Vec3,
+        b: Vec3,
+        tube_radius: f32,
+        emission_normal: Vec3,
+        importance: f32,
+        cast_shadows: bool,
+    ) -> Option<Self> {
+        let segment = b - a;
+        let length_squared = segment.length_squared();
+        // Guards below stay explicit instead of `is_finite`-only so a NaN
+        // endpoint fails here rather than producing a NaN matrix later.
+        if !length_squared.is_finite()
+            || !tube_radius.is_finite()
+            || tube_radius < 0.0
+            || !(a.is_finite() && b.is_finite())
+        {
+            return None;
+        }
+        let half_length = 0.5 * length_squared.sqrt();
+        let radius = half_length + tube_radius;
+        if !(radius > 0.0) || !radius.is_finite() {
+            return None;
+        }
+        let center = (a + b) * 0.5;
+        let axis = if half_length > 0.0 {
+            segment / (2.0 * half_length)
+        } else {
+            // A tube with no length is all cross-section: "perpendicular to the
+            // axis" is vacuous, so only the tube's own radius decides whether
+            // this is an area at all.
+            Vec3::ZERO
+        };
+        let normal = emission_normal - axis * emission_normal.dot(axis);
+        let normal_length_squared = normal.length_squared();
+        if !normal_length_squared.is_finite() || normal_length_squared <= 1.0e-12 {
+            return None;
+        }
+        Self::new(
+            center,
+            normal,
+            radius,
+            importance,
+            cast_shadows,
+        )
+    }
+
+    /// Shared tail of the three shape constructors.
+    fn new(
+        center: Vec3,
+        emission_normal: Vec3,
+        emitter_radius: f32,
+        importance: f32,
+        cast_shadows: bool,
+    ) -> Option<Self> {
+        if !center.is_finite()
+            || !emission_normal.is_finite()
+            || !emitter_radius.is_finite()
+            || !importance.is_finite()
+            || emitter_radius <= 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            center,
+            emission_normal,
+            emitter_radius,
+            importance,
+            cast_shadows,
+        })
+    }
 }
 
 /// How far an area map reaches, as a multiple of the emitter radius.
@@ -1909,6 +2088,245 @@ mod tests {
         assert!(
             !source.contains("clamp(light.visibility, 0.0, 1.0),\n                );"),
             "no directional arm may still pass the artistic visibility alone"
+        );
+    }
+
+    #[test]
+    fn each_outline_reduces_to_its_bounding_circle() {
+        // The rect is reduced to its half *diagonal*: the corners are the
+        // farthest emitter points, so the map's cone has to reach them.
+        let rect = ShadowAreaLight::rect(Vec3::ZERO, Vec3::NEG_Y, [1.0, 1.0], 1.0, true)
+            .expect("a square emitter is well formed");
+        assert!(
+            (rect.emitter_radius - 2.0f32.sqrt()).abs() < 1.0e-6,
+            "{}",
+            rect.emitter_radius
+        );
+        // A disc is reduced to its *long* semi-axis, not its mean radius: the
+        // ellipse's ends are what must stay inside the map.
+        let disc = ShadowAreaLight::disk(Vec3::ZERO, Vec3::NEG_Y, [0.5, 2.0], 1.0, true)
+            .expect("an elliptical emitter is well formed");
+        assert_eq!(disc.emitter_radius, 2.0);
+        // A capsule is reduced to the sphere around its midpoint that reaches a
+        // rim point of either end disc: half the segment plus the tube.
+        let capsule = ShadowAreaLight::capsule(
+            Vec3::new(0.0, 3.0, -2.0),
+            Vec3::new(0.0, 3.0, 2.0),
+            0.5,
+            Vec3::NEG_Y,
+            1.0,
+            true,
+        )
+        .expect("a capsule emitter is well formed");
+        assert_eq!(capsule.center, Vec3::new(0.0, 3.0, 0.0));
+        assert_eq!(capsule.emitter_radius, 2.5);
+        assert_eq!(
+            capsule.emission_normal, Vec3::NEG_Y,
+            "a perpendicular normal is already the map's forward"
+        );
+        // The radius is what the slot publishes, so the uniform and the fit
+        // agree instead of drifting apart.
+        let fit = fit_area(&capsule, ShadowFramePolicy::default().config.resolution)
+            .expect("the fitted capsule fits");
+        assert_eq!(fit.emitter_radius, capsule.emitter_radius);
+        assert_eq!(fit.depth_span, capsule.emitter_radius * AREA_SHADOW_REACH_SCALE);
+    }
+
+    #[test]
+    fn a_capsule_fit_reaches_both_end_discs() {
+        let light = ShadowAreaLight::capsule(
+            Vec3::new(0.0, 3.0, -2.0),
+            Vec3::new(0.0, 3.0, 2.0),
+            0.5,
+            Vec3::NEG_Y,
+            1.0,
+            true,
+        )
+        .expect("well formed");
+        let fit = fit_area(&light, 1024).expect("fits");
+        // A perspective map is a cone: at distance `d` it covers `|x| <= d` on
+        // both axes (a right-angle field of view with a unit aspect). The claim
+        // is that the radius contains the *whole* capsule, so every rim point of
+        // both end discs taken to a receiver at `d >= radius` has to land inside
+        // `[-1, 1]`. Points on the emitter's own plane are at the horizon of a
+        // downward map (w = 0), which is why the outline is carried to a
+        // receiver distance instead of being projected where it sits.
+        let radius = light.emitter_radius;
+        let mut checked = 0;
+        for end in [-1.0f32, 1.0] {
+            for step in 0..8 {
+                let angle = core::f32::consts::TAU * step as f32 / 8.0;
+                let offset = Vec3::Z * 2.0 * end
+                    + (Vec3::X * angle.cos() + Vec3::Y * angle.sin()) * 0.5;
+                assert!(
+                    offset.length() <= radius + 1.0e-6,
+                    "the outline must fit inside the fitted radius: {} > {radius}",
+                    offset.length()
+                );
+                // Distances stay below the far plane: the outline's own forward
+                // component would otherwise push a rim point past the slab.
+                for distance in [radius, radius * 1.5, radius * 4.0] {
+                    let point = light.center + Vec3::NEG_Y * distance + offset;
+                    let clip = fit.view_proj * point.extend(1.0);
+                    let ndc = clip.truncate() / clip.w;
+                    assert!(
+                        ndc.x.abs() <= 1.0 + 1.0e-5 && ndc.y.abs() <= 1.0 + 1.0e-5,
+                        "the capsule outline left the map at end {end} step {step} \
+                         distance {distance}: {ndc:?}"
+                    );
+                    assert!(
+                        (-1.0e-5..=1.0 + 1.0e-5).contains(&ndc.z),
+                        "the capsule outline left the depth slab: {ndc:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 48, "sixteen outline points at three depths");
+    }
+
+    #[test]
+    fn degenerate_outlines_are_refused_by_their_constructors() {
+        // A point is not an area light: no silhouette, nothing to soften.
+        assert!(
+            ShadowAreaLight::capsule(Vec3::ZERO, Vec3::ZERO, 0.0, Vec3::NEG_Y, 1.0, true).is_none()
+        );
+        assert!(
+            ShadowAreaLight::capsule(Vec3::ZERO, Vec3::Z, 0.5, Vec3::NEG_Y, 1.0, true).is_some(),
+            "a short tube is still an area"
+        );
+        // A negative tube is a sign error, not a thin tube.
+        assert!(
+            ShadowAreaLight::capsule(Vec3::ZERO, Vec3::Z, -0.5, Vec3::NEG_Y, 1.0, true).is_none()
+        );
+        // A normal down the capsule's own axis sees neither side of the tube.
+        assert!(
+            ShadowAreaLight::capsule(
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                0.2,
+                Vec3::Z,
+                1.0,
+                true
+            )
+            .is_none()
+        );
+        // A normal that is *not* perpendicular is projected, not refused: the
+        // map only needs the perpendicular part.
+        let skewed = ShadowAreaLight::capsule(
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(0.0, 0.0, 2.0),
+            0.5,
+            Vec3::new(0.0, -1.0, 1.0),
+            1.0,
+            true,
+        )
+        .expect("the axis component is projected away");
+        assert!((skewed.emission_normal.dot(Vec3::Z)).abs() < 1.0e-6);
+        // Non-positive extents and non-finite inputs are refusals, not NaNs.
+        assert!(ShadowAreaLight::rect(Vec3::ZERO, Vec3::NEG_Y, [0.0, 1.0], 1.0, true).is_none());
+        assert!(ShadowAreaLight::rect(Vec3::ZERO, Vec3::NEG_Y, [1.0, -1.0], 1.0, true).is_none());
+        assert!(ShadowAreaLight::disk(Vec3::ZERO, Vec3::NEG_Y, [f32::NAN, 1.0], 1.0, true).is_none());
+        assert!(ShadowAreaLight::disk(Vec3::ZERO, Vec3::NEG_Y, [1.0, 0.0], 1.0, true).is_none());
+        assert!(ShadowAreaLight::rect(
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::NEG_Y,
+            [1.0, 1.0],
+            1.0,
+            true
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn three_shapes_take_three_layers_and_a_ninth_emitter_is_refused() {
+        let policy = ShadowFramePolicy::default();
+        let lights = [
+            ShadowAreaLight::rect(Vec3::new(0.0, 3.0, 0.0), Vec3::NEG_Y, [1.0, 1.0], 3.0, true)
+                .expect("rect"),
+            ShadowAreaLight::disk(Vec3::new(4.0, 3.0, 0.0), Vec3::NEG_Y, [0.5, 0.5], 2.0, true)
+                .expect("disk"),
+            ShadowAreaLight::capsule(
+                Vec3::new(-4.0, 3.0, -1.0),
+                Vec3::new(-4.0, 3.0, 1.0),
+                0.25,
+                Vec3::NEG_Y,
+                1.0,
+                true,
+            )
+            .expect("capsule"),
+        ];
+        let plan = policy.plan_with_areas(Vec3::ZERO, &[], &lights);
+        assert_eq!(plan.fallback, ShadowFallback::None);
+        assert_eq!(plan.uniforms.area_slot_count(), 3);
+        assert_eq!(plan.area_candidates, 3);
+        for (slot_index, light_index) in [0usize, 1, 2].into_iter().enumerate() {
+            let slot = plan
+                .uniforms
+                .area_slot(slot_index as u32)
+                .expect("fitted slot");
+            assert_eq!(slot.light_index, light_index as u32);
+            assert_eq!(
+                slot.layer,
+                SHADOW_CASCADE_SLOTS as u32 + slot_index as u32,
+                "one emitter owns one layer, in ranking order"
+            );
+            assert_eq!(slot.emitter_radius, lights[light_index].emitter_radius);
+            assert!(plan.layer_occupied(slot.layer));
+        }
+        // The extent covers the reserved cascade block, but only the fitted
+        // layers are actually rendered.
+        assert_eq!(
+            plan.layer_count,
+            (SHADOW_CASCADE_SLOTS + 3) as u32,
+            "the area block starts at the cascade reserve"
+        );
+        assert_eq!(plan.occupied_layer_count(), 3);
+        // Nine emitters: the atlas holds eight, so the ninth is refused rather
+        // than folded into another emitter's layer.
+        let many: Vec<ShadowAreaLight> = (0..9)
+            .map(|index| {
+                ShadowAreaLight::rect(
+                    Vec3::new(index as f32, 3.0, 0.0),
+                    Vec3::NEG_Y,
+                    [0.5, 0.5],
+                    9.0 - index as f32,
+                    true,
+                )
+                .expect("rect")
+            })
+            .collect();
+        let plan = policy.plan_with_areas(Vec3::ZERO, &[], &many);
+        assert_eq!(plan.uniforms.area_slot_count() as usize, AREA_SHADOW_SLOTS);
+        assert_eq!(plan.area_candidates, 9);
+        assert_eq!(
+            plan.layer_count,
+            SHADOW_TOTAL_SLOTS as u32,
+            "eight area layers fill the atlas exactly"
+        );
+        assert_eq!(plan.occupied_layer_count() as usize, AREA_SHADOW_SLOTS);
+        let layers: Vec<u32> = (0..AREA_SHADOW_SLOTS)
+            .map(|index| {
+                plan.uniforms
+                    .area_slot(index as u32)
+                    .expect("slot")
+                    .layer
+            })
+            .collect();
+        assert_eq!(
+            layers,
+            (0..AREA_SHADOW_SLOTS)
+                .map(|index| SHADOW_CASCADE_SLOTS as u32 + index as u32)
+                .collect::<Vec<_>>(),
+            "every emitter keeps its own layer, no layer is shared"
+        );
+        // The refused light keeps no layer at all: nothing samples it.
+        assert!(
+            plan.uniforms
+                .areas
+                .iter()
+                .all(|slot| slot.light_index != 8),
+            "the refused emitter owns no slot at all"
         );
     }
 }

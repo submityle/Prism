@@ -962,7 +962,10 @@ fn physical_gpu_area_light_shadow_darkens_its_receiver() {
     let far_hdr = read_hdr(&app, far_target);
     let far_pixel = far_hdr[linear_index(shadow_center)];
     let open_pixel = open_hdr[linear_index(shadow_center)];
-    for channel in 0..3 {
+    // All four channels, alpha included: the shadow term is multiplied into
+    // every lane the composite writes, so an out-of-slab sample that returned
+    // anything but exactly 1.0 would move at least one of them.
+    for channel in 0..4 {
         assert_eq!(
             far_pixel[channel].to_bits(),
             open_pixel[channel].to_bits(),
@@ -970,4 +973,362 @@ fn physical_gpu_area_light_shadow_darkens_its_receiver() {
              unshadowed frame, channel {channel}: far {far_pixel:?} vs open {open_pixel:?}"
         );
     }
+
+}
+
+/// The shared area-light fixture: a 16 m lit ground at y = 0, a 2.4 x 2.4
+/// blocker quad at y = 2, the acceptance camera, and one area emitter.
+///
+/// Returns the (blocked, open) HDR frames of the SAME scene, the open one after
+/// the blocker entity is despawned. Every shape acceptance measures those two
+/// frames the same way, which is what makes the disk and capsule numbers
+/// comparable to the rect baseline.
+fn area_shadow_pair(
+    app: &mut App,
+    light: LightRecord,
+    label: &str,
+) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+    let clip = camera_clip();
+    let ground_mesh = quad_mesh(
+        [
+            [-8.0, 0.0, 8.0],
+            [8.0, 0.0, 8.0],
+            [8.0, 0.0, -8.0],
+            [-8.0, 0.0, -8.0],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    let blocker_mesh = quad_mesh(
+        [
+            [-1.2, 2.0, 1.2],
+            [1.2, 2.0, 1.2],
+            [1.2, 2.0, -1.2],
+            [-1.2, 2.0, -1.2],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    let mut meshes = Assets::new();
+    let ground_mesh_id: AssetId<Mesh> = meshes.insert(ground_mesh).id();
+    let blocker_mesh_id: AssetId<Mesh> = meshes.insert(blocker_mesh).id();
+    app.world_mut().insert_resource(meshes);
+
+    app.insert_resource(LightingLightScene::default());
+    app.world_mut()
+        .resource_mut::<LightingLightScene>()
+        .scene
+        .insert(light, 1)
+        .expect("the area emitter publishes");
+
+    app.world_mut().spawn((
+        PrismCamera::new(clip, [0, 0, WIDTH, HEIGHT]),
+        broad_frustum(),
+        GlobalTransform::from_transform(&Transform::from_xyz(
+            CAMERA_EYE[0],
+            CAMERA_EYE[1],
+            CAMERA_EYE[2],
+        )),
+    ));
+
+    let ground_material = allocate_lit_material(app);
+    publish_quad(
+        app,
+        GeometryHandle::new(1, 1),
+        ground_material,
+        ground_mesh_id,
+        Vec3::ZERO,
+        Vec3::new(8.0, 0.01, 8.0),
+    );
+    let blocker_material = allocate_lit_material(app);
+    let blocker = publish_quad(
+        app,
+        GeometryHandle::new(2, 1),
+        blocker_material,
+        blocker_mesh_id,
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::new(1.2, 0.01, 1.2),
+    );
+
+    app.update();
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the material warm-up frame must complete"
+        );
+    }
+
+    app.update();
+    let (_, target) = snapshot(app);
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the blocked frame must complete"
+        );
+        let diagnostics = render
+            .world
+            .resource::<crate::lighting_gpu::LightingGpuState<WgpuInstance>>()
+            .shadow()
+            .diagnostics();
+        assert_eq!(
+            diagnostics.area_slots, 1,
+            "the {label} emitter must win an area slot: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.layer_count,
+            crate::shadow::SHADOW_CASCADE_SLOTS as u32 + 1,
+            "a {label}-only frame spans the reserved offset plus its slot: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.layer_passes, 1,
+            "only the {label} layer may be rendered: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.caster_skipped, 0,
+            "no caster item may be skipped in the {label} layer: {}",
+            diagnostics.summary()
+        );
+        assert!(
+            diagnostics.caster_draws >= 2,
+            "the ground and the blocker must be drawn into the {label} layer: {}",
+            diagnostics.summary()
+        );
+        assert!(
+            !diagnostics.composite_bound_to_fallback,
+            "the composite must sample the live {label} layer: {}",
+            diagnostics.summary()
+        );
+    }
+    let blocked = read_hdr(app, target);
+
+    app.world_mut().despawn(blocker);
+    app.update();
+    let (_, open_target) = snapshot(app);
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the open frame must complete"
+        );
+    }
+    let open = read_hdr(app, open_target);
+    (blocked, open)
+}
+
+/// The 5%-to-95% scan every shape acceptance runs over the ground, with the
+/// three assertions that are shape-independent: umbra, clear ground, monotone.
+fn area_shadow_profile(
+    clip: Mat4,
+    blocked: &[[f32; 4]],
+    open: &[[f32; 4]],
+    label: &str,
+) -> Vec<(f32, f32)> {
+    let mut profile = Vec::new();
+    for step in -2..=39 {
+        let x = step as f32 * 0.1;
+        profile.push((x, ground_ratio(clip, blocked, open, x)));
+    }
+    for (x, ratio) in &profile {
+        eprintln!("{label} area shadow profile x={x:.1} ratio={ratio:.4}");
+    }
+    profile
+}
+
+#[test]
+fn physical_gpu_disk_area_light_shadows_its_receiver() {
+    let Some(mut app) = hardware_app() else {
+        return;
+    };
+    let clip = camera_clip();
+    let emitter_radius = core::f32::consts::SQRT_2;
+    let light = LightRecord::new(
+        LightClassification {
+            class: LightClass::Disk,
+            mobility: LightMobility::Static,
+        },
+        LightEmission::new([1.0; 3], 8.0, LightUnit::Nits),
+        LightGeometry::Disk {
+            position: [0.0, 4.0, 0.0],
+            direction: [0.0, -1.0, 0.0],
+            radius: emitter_radius,
+        },
+    );
+    let (blocked_hdr, open_hdr) = area_shadow_pair(&mut app, light, "disk");
+
+    let shadow_center = pixel_of(clip, Vec3::ZERO);
+    let unshadowed_ground = pixel_of(clip, Vec3::new(0.0, 0.0, 3.0));
+    let blocked_lit = max_channel(blocked_hdr[linear_index(unshadowed_ground)]);
+    assert!(
+        blocked_lit > 0.02,
+        "the unoccluded ground must be lit by the disk emitter alone, got {blocked_lit}"
+    );
+    let shadowed_center = max_channel(blocked_hdr[linear_index(shadow_center)]);
+    let unshadowed_center = max_channel(open_hdr[linear_index(shadow_center)]);
+    assert!(
+        unshadowed_center > 0.02,
+        "the pixel under the blocker must be lit once it is gone, got {unshadowed_center}"
+    );
+    eprintln!(
+        "disk area shadow: blocked={shadowed_center} open={unshadowed_center} ratio={}",
+        shadowed_center / unshadowed_center
+    );
+    // Same geometry as the rect acceptance, so the same analytic numbers: the
+    // emitter's radius is 1.41 m, the penumbra is `1.41 * (4 - 2) / 2 = 1.41 m`,
+    // the silhouette is at 2.4 m, and the ramp runs 0.99 .. 3.81 m.
+    let profile = area_shadow_profile(clip, &blocked_hdr, &open_hdr, "disk");
+    for (x, ratio) in &profile {
+        if *x <= 0.7 {
+            assert!(
+                *ratio < 0.02,
+                "x={x} is inside the disk's umbra and must be dark, got {ratio}"
+            );
+        }
+    }
+    let (last_x, last_ratio) = *profile.last().expect("the scan has samples");
+    assert!(
+        last_ratio > 0.98,
+        "x={last_x} is outside the disk's footprint and must be clear, got {last_ratio}"
+    );
+    for window in profile.windows(2) {
+        assert!(
+            window[1].1 + 1.0e-3 >= window[0].1,
+            "the disk edge must brighten monotonically away from the shadow: {profile:?}"
+        );
+    }
+    let bandwidth = penumbra_bandwidth(&profile).expect("the profile must cross both ends");
+    // The D2 criterion: a same-size shape must soften by at least half the
+    // rect's measured width, and the rect's own width is its emitter radius
+    // here. A fixed kernel would land at ~0.3 m and fail this.
+    assert!(
+        bandwidth > 0.5 * emitter_radius,
+        "the disk penumbra must be at least half the rect's {emitter_radius} m, got {bandwidth} m"
+    );
+    let crossing = profile
+        .iter()
+        .find(|(_, ratio)| *ratio >= 0.5)
+        .map(|(x, _)| *x)
+        .expect("the ramp must cross one half");
+    assert!(
+        (crossing - 2.4).abs() < 0.3,
+        "the disk ramp must be centred on the silhouette at 2.4 m, crossed at {crossing}"
+    );
+    assert!(
+        shadowed_center < 0.5 * unshadowed_center,
+        "the disk blocker must darken the ground: blocked {shadowed_center} vs open {unshadowed_center}"
+    );
+}
+
+/// Physical-GPU acceptance for a **capsule** (tube) emitter.
+///
+/// CONTRACT: a tube is a single emitter and gets a single layer. The fit is the
+/// bounding sphere around the segment midpoint — `|b - a| / 2 + tube` — so both
+/// end discs are inside the map cone; the sampling stays the shared PCSS kernel
+/// because a tube has no separate silhouette. `emission_normal` names the
+/// hemisphere the one map covers.
+///
+/// IGNORED until the production mapping accepts the shape: `lighting_gpu.rs`'s
+/// `shadow_area_light_from` still returns `None` for `shape_kind[0] == 2`, so
+/// today this scene produces `area_slots == 0` and the assertion inside
+/// `area_shadow_pair` fires before any pixel is read. The fixture is complete
+/// and only waits for that five-line gate to be merged: deleting the `#[ignore]`
+/// below reproduces the gap (it fails with `area_slots=0 area_refused=0
+/// fallback=disabled`).
+#[test]
+#[ignore = "blocked on lighting_gpu::shadow_area_light_from accepting capsule (shape_kind 2); see task-37"]
+fn physical_gpu_capsule_area_light_shadows_its_receiver() {
+    let Some(mut app) = hardware_app() else {
+        return;
+    };
+    let clip = camera_clip();
+    // Two metres long, half a metre of tube: the fitted radius is 1.5 m and the
+    // silhouette in x is the tube's own 0.5 m cross-section, so the ramp runs
+    // from 1.9 m (all rays blocked) to 2.9 m (all clear) and crosses at 2.4 m.
+    let light = LightRecord::new(
+        LightClassification {
+            class: LightClass::Capsule,
+            mobility: LightMobility::Static,
+        },
+        LightEmission::new([1.0; 3], 8.0, LightUnit::Nits),
+        LightGeometry::Capsule {
+            a: [0.0, 4.0, -1.0],
+            b: [0.0, 4.0, 1.0],
+            radius: 0.5,
+        },
+    );
+    let (blocked_hdr, open_hdr) = area_shadow_pair(&mut app, light, "capsule");
+
+    let shadow_center = pixel_of(clip, Vec3::ZERO);
+    let unshadowed_ground = pixel_of(clip, Vec3::new(0.0, 0.0, 3.0));
+    let blocked_lit = max_channel(blocked_hdr[linear_index(unshadowed_ground)]);
+    assert!(
+        blocked_lit > 0.02,
+        "the unoccluded ground must be lit by the capsule emitter alone, got {blocked_lit}"
+    );
+    let shadowed_center = max_channel(blocked_hdr[linear_index(shadow_center)]);
+    let unshadowed_center = max_channel(open_hdr[linear_index(shadow_center)]);
+    assert!(
+        unshadowed_center > 0.02,
+        "the pixel under the blocker must be lit once it is gone, got {unshadowed_center}"
+    );
+    eprintln!(
+        "capsule area shadow: blocked={shadowed_center} open={unshadowed_center} ratio={}",
+        shadowed_center / unshadowed_center
+    );
+    let profile = area_shadow_profile(clip, &blocked_hdr, &open_hdr, "capsule");
+    for (x, ratio) in &profile {
+        if *x <= 1.5 {
+            assert!(
+                *ratio < 0.02,
+                "x={x} is inside the tube's umbra and must be dark, got {ratio}"
+            );
+        }
+    }
+    let (last_x, last_ratio) = *profile.last().expect("the scan has samples");
+    assert!(
+        last_ratio > 0.98,
+        "x={last_x} is outside the tube's footprint and must be clear, got {last_ratio}"
+    );
+    for window in profile.windows(2) {
+        assert!(
+            window[1].1 + 1.0e-3 >= window[0].1,
+            "the tube edge must brighten monotonically away from the shadow: {profile:?}"
+        );
+    }
+    let bandwidth = penumbra_bandwidth(&profile).expect("the profile must cross both ends");
+    let crossing = profile
+        .iter()
+        .find(|(_, ratio)| *ratio >= 0.5)
+        .map(|(x, _)| *x)
+        .expect("the ramp must cross one half");
+    assert!(
+        (crossing - 2.4).abs() < 0.35,
+        "the tube ramp must be centred on the silhouette at 2.4 m, crossed at {crossing}"
+    );
+    // The tube's own cross-section is 0.5 m, so the geometric ramp is ~1.0 m and
+    // the fitted radius (1.5 m) is not what sets the width. A width matching the
+    // radius instead would mean the kernel used the bounding sphere rather than
+    // the outline.
+    assert!(
+        bandwidth < 2.0,
+        "the tube penumbra must follow its cross-section, got {bandwidth} m"
+    );
+    assert!(
+        shadowed_center < 0.5 * unshadowed_center,
+        "the tube blocker must darken the ground: blocked {shadowed_center} vs open {unshadowed_center}"
+    );
 }

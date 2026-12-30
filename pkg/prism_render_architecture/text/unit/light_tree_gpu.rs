@@ -602,6 +602,7 @@ fn an_unbounded_leaf_survives_every_gpu_cull() {
             up: [0.0, 0.0, 1.0],
             half_extent: [0.5, 0.5],
             length: 0.0,
+            tube_radius: 0.0,
         },
         [1.0, 1.0, 1.0],
     )
@@ -631,6 +632,7 @@ fn the_packed_leaf_keeps_the_unbounded_reach_bit_exact() {
             up: [0.0, 0.0, 1.0],
             half_extent: [0.0; 2],
             length: 2.0,
+            tube_radius: 0.0,
         },
         [2.0, 0.5, 1.0],
     )

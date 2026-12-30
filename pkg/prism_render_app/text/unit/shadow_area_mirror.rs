@@ -680,4 +680,120 @@ mod tests {
             "the penumbra must span metres, got {bandwidth} m ({first}..{last})"
         );
     }
+
+    /// A capsule reaches the mirror only through its radius: the sampling
+    /// schedule never looks at the emitter's outline, so the tube has to be
+    /// carried by [`shadow_area::AreaLightShape::emitter_radius`] and nothing
+    /// else. This test pins that contract from both ends — the arch radius grows
+    /// with the tube, and the mirrored kernel widens with that radius.
+    #[test]
+    fn a_capsule_reaches_the_mirror_only_through_its_radius() {
+        let capsule = |tube_radius: f32| shadow_area::AreaLightShape {
+            kind: shadow_area::AreaShapeKind::Capsule,
+            center: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            right: [0.0, 0.0, 1.0],
+            up: [0.0, 0.0, 1.0],
+            half_extent: [0.0, 0.0],
+            length: 2.0,
+            tube_radius,
+        };
+        let thin = capsule(0.0)
+            .orthonormal()
+            .expect("a zero tube is the plain segment");
+        let thick = capsule(1.0)
+            .orthonormal()
+            .expect("a one metre tube is well formed");
+        assert!(
+            thick.emitter_radius() > thin.emitter_radius(),
+            "the tube must reach the radius: {} vs {}",
+            thick.emitter_radius(),
+            thin.emitter_radius()
+        );
+        // The kernel the mirror actually runs: blocker search disc and penumbra
+        // width, both sized at the receiver from the radius alone.
+        let far = 8.0f32;
+        let near = far / SHADOW_AREA_DEPTH_RATIO;
+        let receiver = 2.0f32;
+        let blocker = 1.0f32;
+        // 0.1 m texels at the far plane, i.e. 2.5 cm at this receiver: large
+        // enough that neither width clamps, so the comparison is the width's.
+        let texel_at_receiver = 0.1 * (receiver / far).max(1.0e-4);
+        let texels = |radius: f32| {
+            penumbra_kernel_texels(
+                penumbra_world(radius, blocker, receiver),
+                texel_at_receiver,
+                SHADOW_AREA_MAX_PCF_TEXELS,
+            )
+            .0
+        };
+        assert!(
+            texels(thick.emitter_radius()) > texels(thin.emitter_radius()),
+            "a thicker tube must widen the PCF disc: {} vs {}",
+            texels(thick.emitter_radius()),
+            texels(thin.emitter_radius())
+        );
+        // And the radius is what the planner publishes into the slot, so the
+        // mirror's `MirrorSlot` is the arch radius verbatim.
+        let slot = MirrorSlot {
+            emitter_radius: thick.emitter_radius(),
+            ..slot(0)
+        };
+        assert_eq!(slot.emitter_radius.to_bits(), thick.emitter_radius().to_bits());
+        assert!(near < receiver, "the receiver sits inside the slab");
+    }
+
+    /// Every way a projection can fail has to report the *neutral* element, not
+    /// a hard shadow: a slot exists, but the uv handed in is not a sample point.
+    /// The composite multiplies the opaque lanes by this term, so an
+    /// unreachable projector that returned `0.0` would blacken a lit surface.
+    #[test]
+    fn a_non_finite_or_out_of_slab_projection_is_unshadowed_bit_for_bit() {
+        let map = MirrorMap::flat(256, 0.5);
+        let slots = [slot(0)];
+        let unshadowed = 1.0f32.to_bits();
+        for uv_depth in [
+            [f32::NAN, 0.5, 0.5],
+            [0.5, f32::NAN, 0.5],
+            [0.5, 0.5, f32::NAN],
+            [f32::INFINITY, 0.5, 0.5],
+            [0.5, f32::NEG_INFINITY, 0.5],
+            [-0.5, 0.5, 0.5],
+            [0.5, 1.5, 0.5],
+            [0.5, 0.5, -1.0],
+            [0.5, 0.5, 2.0],
+        ] {
+            assert_eq!(
+                visibility(0, &slots, 1, &map, uv_depth).to_bits(),
+                unshadowed,
+                "a failed projection must be exactly 1.0, not a hard shadow: {uv_depth:?}"
+            );
+        }
+    }
+
+    /// A point-like emitter still asked for a map, so the planner floored its
+    /// radius and the kernel collapses onto the receiver's own texel. The result
+    /// must be the single comparison — `0.0` or `1.0`, never a fractional
+    /// average that would look like a soft edge that is not there.
+    #[test]
+    fn a_degenerate_emitter_keeps_a_hard_edge() {
+        let map = MirrorMap::flat(256, 0.5);
+        let light = MirrorSlot {
+            emitter_radius: 0.0,
+            ..slot(0)
+        };
+        let mut seen = [false; 2];
+        // The flat map stores depth 0.5; sweeping the receiver's own depth past
+        // that value crosses the comparison, so both outcomes must appear.
+        for step in 0..32 {
+            let uv = [0.5, 0.5, 0.2 + 0.02 * step as f32];
+            let value = visibility(0, &[light], 1, &map, uv);
+            assert!(
+                value == 0.0 || value == 1.0,
+                "a zero-radius emitter has no penumbra: {value} at {uv:?}"
+            );
+            seen[if value == 0.0 { 0 } else { 1 }] = true;
+        }
+        assert!(seen[0] && seen[1], "the sweep must straddle the hard edge");
+    }
 }
