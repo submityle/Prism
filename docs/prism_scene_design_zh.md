@@ -1377,3 +1377,12 @@ where F: FnMut(InstanceRef, &SlotPath) -> bool
 - **预算是拒绝而非分页**：想分页必须自己按路径/掩码切片多次调用。
 - **刷新会使掩码表失效**：`InstanceRef` 的 entity 归属随刷新改变，而 masks 以 `InstanceRef` 为键，刷新后必须重新喂表（`Picker::index_mut` 文档已写明）。
 - **报告值不是裁决值**：`PickHit::point` 四舍五入到毫米、`DragCandidate::distance_mm` 是截断平方根，精确裁决只用 `t` 与 `distance_squared`。
+
+## 30. 模板热重载（2026-12-31 追加，SHIPPED）
+
+§13 把「热重载与 override 保全传播」定在语义层，但没回答三件工程问题：模板内容变了以后每个存活实例该走哪条路、一条路径里失败怎么办、以及为什么可以不做回滚。`pkg/prism_scene/src/template_hot_reload.rs`（`materialize` feature）补齐这三点，模块级细节见 `pkg/prism_scene/docs/template_hot_reload_design_zh.md`。
+
+- **版本**：`TemplateVersion::of(&TemplateView)` 是输入字节的纯函数（FNV-1a 64 覆盖 wire version/guid/schema/plan 结构/名字表/嵌套槽/驻留提示/依赖表），`relate` 给出 `Unchanged | ContentChanged | DifferentTemplate`；guid 不同不是重载，计划阶段直接拒。
+- **计划**：`plan_hot_reload(&World, &[SceneTreeSpawn], &ReloadRequest)` 只持 `&World`，所以「先算热搜后落地」在签名层面就不可能写。`ReloadPlan` 自足（不借用两个视图），可存储、可打日志、可逐字段比对。分类判据只有一套：形状（locals 集合 / hierarchy 边集合 / 嵌套槽 root 集合）变化即 `Rebuilt`；否则在 `ComponentId` 空间做集合算术，`target == live` 为 `InPlace`、有增删为 `Migrated`。
+- **零改动**：`World` 不可 clone，因此不设计回滚而设计「一切可拒绝判断都在写入前」。`prepare_hot_reload` 把每个实例翻译成既有 `UpdateCandidate` 并交给 `prepare_scene_tree`，`ReloadValues::writes` 在这一阶段就把全部 `ComponentWrite` 算好再 move 进 `SlotUpdate`（值源失败全部落在写入前）；`required_closure` 沿 `ComponentInfo::required()` 求传递闭包，必须被「旧声明集 ∪ 非删除写入」覆盖，否则 `Rejected(RequiredComponents)` —— 正是这条堵住了「写入已落地后 `LayoutNotApplied`」的裂缝。`PreparedReload` 标 `#[must_use]`，`discard` 取回旧代。
+- 证据（`pkg/prism_scene/text/unit/template_hot_reload.rs` 12 项）：三类分类各一例、计划阶段与构造器失败两种零改动、必需组件闭包越界拒绝、四项预算减一被拒、同输入两遍计划与结果逐字段相等；`cargo test -p prism_scene` 244 passed + 1 ignored + 1 doctest（基线 232）。

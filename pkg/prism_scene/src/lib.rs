@@ -101,6 +101,8 @@ pub mod spatial_index;
 pub mod streaming;
 pub mod template;
 pub mod template_codec;
+#[cfg(feature = "materialize")]
+pub mod template_hot_reload;
 pub mod template_view;
 
 pub use audio::AudioSourceNode;
@@ -198,6 +200,14 @@ pub use template::{NestedSlot, SceneTemplate, TemplateError};
 pub use template_codec::{
     decode_template, decode_template_view, encode_template, TemplateCodecError,
     TemplateDecodeLimits, TemplateView,
+};
+#[cfg(feature = "materialize")]
+pub use template_hot_reload::{
+    apply_prepared_hot_reload, plan_hot_reload, prepare_hot_reload, reload_template,
+    ComponentChangePolicy, LocalDelta, PlannedLocal, PreparedReload, ReloadBudget,
+    ReloadBudgetScope, ReloadCost, ReloadFailure, ReloadFailureKind, ReloadInstanceDetail,
+    ReloadInstancePlan, ReloadLocalDetail, ReloadPlan, ReloadReject, ReloadRejectReason,
+    ReloadReport, ReloadRequest, ReloadSchema, ReloadValues, TemplateVersion, VersionRelation,
 };
 
 /// The common types most consumers import.
@@ -395,6 +405,10 @@ mod template_tests;
 #[cfg(test)]
 #[path = "../text/unit/template_codec.rs"]
 mod template_codec_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/template_hot_reload.rs"]
+mod template_hot_reload_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/spatial_index.rs"]
