@@ -45,3 +45,7 @@ path = "text/integration/terrain_collision_dc_integration_tests.rs"
 [[test]]
 name = "terrain_collision_lod_integration"
 path = "text/integration/terrain_collision_lod_integration_tests.rs"
+
+[[test]]
+name = "nav_integration"
+path = "text/integration/nav_integration_tests.rs"

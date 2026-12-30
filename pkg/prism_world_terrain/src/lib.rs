@@ -43,6 +43,10 @@ mod heightfield_surface;
 mod heightfield_surface_tests;
 mod lod;
 mod lod_seam;
+mod nav;
+#[cfg(test)]
+#[path = "../text/unit/nav_tests.rs"]
+mod nav_tests;
 #[cfg(feature = "scatter")]
 mod placement_deletion;
 mod planet_boundary;
@@ -150,6 +154,16 @@ pub use lod_seam::{
     HeightfieldLodSeamPlan, HeightfieldLodSeamState, LodSeamCost, LodSeamCoverage, LodSeamEdgeMode,
     LodSeamError, LodSeamLimits, LodSeamMorphVertex, LodSeamNeighbor, LodSeamNeighborMetadata,
     LodSeamTransitionEdge, LodSeamVertex, HEIGHTFIELD_LOD_SEAM_VERSION,
+};
+pub use nav::{
+    build_nav_grid, nav_build_bytes, nav_build_work, nav_height_mm_from_metres,
+    nav_query_scratch_bytes, path_on_grid, smooth_path, NavBuildLimits, NavBuildStats, NavCell,
+    NavError, NavGrid, NavInstallReceipt, NavLattice, NavPath, NavQueryLimits, NavRegion,
+    NavRequest, NavRuntime, NavSource, NAV_BUILD_WORK_PER_CELL, NAV_BUILD_WORK_PER_SAMPLE,
+    NAV_CELL_BYTES, NAV_DIAGONAL_COST, NAV_EXPAND_WORK, NAV_MAX_ABS_HEIGHT_MM, NAV_MAX_LEVEL,
+    NAV_MAX_SLOPE_Q10, NAV_MAX_SPACING_MM, NAV_NODE_BYTES, NAV_NO_COMPONENT, NAV_NO_PARENT,
+    NAV_PATH_CELL_BYTES, NAV_ROUGH_MULTIPLIER, NAV_SAMPLE_BYTES, NAV_SLOPE_SCALE,
+    NAV_STRAIGHT_COST, NAV_UNION_BYTES, NAV_VERSION,
 };
 #[cfg(feature = "scatter")]
 pub use placement_deletion::{
