@@ -133,6 +133,7 @@ mod file_provider;
 mod gpu_proxy_cell_host;
 #[cfg(feature = "std")]
 mod io_adapter;
+mod io_preempt;
 #[cfg(feature = "tasks")]
 mod priority_cell_io;
 #[cfg(feature = "proxy_host")]
@@ -154,6 +155,12 @@ mod asset_container_provider_tests;
 mod file_provider_tests;
 #[cfg(all(test, feature = "gpu_proxy"))]
 mod gpu_proxy_cell_host_tests;
+#[cfg(test)]
+#[path = "../text/unit/io_preempt_starvation.rs"]
+mod io_preempt_starvation_tests;
+#[cfg(test)]
+#[path = "../text/unit/io_preempt.rs"]
+mod io_preempt_tests;
 #[cfg(all(test, feature = "tasks"))]
 mod priority_cell_io_tests;
 #[cfg(all(test, feature = "proxy_host"))]
@@ -183,6 +190,9 @@ pub use file_provider::FileCellProvider;
 pub use gpu_proxy_cell_host::{GpuProxyCellHost, GpuProxyCellHostError};
 #[cfg(feature = "std")]
 pub use io_adapter::{IoAdapterEvent, IoByteLimits, IoRequestId, IoSchedulerAdapter};
+pub use io_preempt::{
+    IoLane, LaneThresholds, PreemptLimits, PreemptPolicy, PreemptStats, PreemptiveCellIo,
+};
 #[cfg(feature = "tasks")]
 pub use priority_cell_io::{PrioritizedCellIo, PriorityCellIo};
 /// Borrowed-or-owned cell payload delivered by
