@@ -566,3 +566,35 @@ max(N·L, MIN_FACING) >= body_factor
 - 通道仍是**逐像素平均标量**，无法回答「这盏灯被遮挡了多少」——要回答它需要每灯一个通道或一张可见度 AOV，属 ABI 决策。
 - 透射瓣按 `AREA_TRANSMISSION_LOBE_UNSHADOWED` 的既有口径不乘面积阴影，因此也不进这个通道。
 - 区域光阴影仍受 atlas 槽位与 `SHADOW_AREA_PIXEL_BUDGET` 限制，胶囊形发光体依旧不给阴影（§14 已记录理由：线光源的阴影不是一张正交板）。
+
+## 19. 2026-12-30 检查点（九）：区域光进 light tree（架构侧就绪，尚未接线）
+
+§17 让剪枝在一个「只有点光源」的层次上生效。区域光要参与，必须先能在树里表达——这一步在 `prism_render_architecture` 内完成，**app 侧还没调用**，原因写在 19.3。
+
+### 19.1 形状与上界
+
+- `LightTreeSource::for_area(&AreaLightShape, radiance) -> Option<Self>`：`orthonormal()` 失败返回 `None`；`center` 取 `bounds()` 中点，`radius` 取包围盒半对角（capsule 取轴段盒，两端落在球面上）；`power = max(r,g,b) * area()`，全黑给 `MIN_POSITIVE`，非有限或退化（矩形零高、胶囊零长）返回 `None`。
+- 上界写在**发光功率**测度下：evaluator 其余因子（`cos_surface`、`cos_source`、`visibility`、`Σ area/N`）逐单位面积都 ≤ 1，所以选择阶段不乘几何项也是安全的。
+- `radiance_bound(point) = power / max((|p−c| − radius).max(0)², 1e-4)`：**球内不存在有限上界**（1/d² 在表面附近发散），所以球内接收点只能靠 reach 剪枝，不能靠辐亮度上界。这条限制写进了文档，不是绕开。
+
+### 19.2 无距离窗的两种表达
+
+点光源的 `influence_range == 0` 语义是「reach 就是 radius」（3 条 bit-exact 采样测试依赖它，一个字符都没改）。区域光没有距离窗，用 `UNBOUNDED_REACH = 1.0e30` 表达，并配 `has_bounded_reach()` / `light_extent()`。
+
+GPU 侧的后果是「不剪也不丢」：`radius*radius` 溢出成 `inf` ⇒ reach 剪枝不触发；`radius*|normal|` 主导平面测试 ⇒ 不剪；AABB `center ± reach` 含所有查询点。也就是说区域光在树里**永不因为错误原因被剪掉**。
+
+因此 app 里「range ≤ 0 就撤销整帧预算」的规则对区域光不会触发——等真正接线时，那条规则必须改成按 `has_bounded_reach()` 判定，否则区域光会被当成有界光源静默截断。
+
+### 19.3 为什么还没接线
+
+GI 的命中点直射来自 `incident_lighting` 打包表，而 `NativeGiIncidentLighting::validate()` 仍 fail-closed 拒绝区域光（表里没有 area 记录，`mode` 也没有第三个值）。树里放区域光会产出反向——树给出候选索引，evaluator 却解析不到对应的灯。所以接线的前置条件是 incident 表 ABI 扩出 area 记录（`mode 3`），这属破坏性 ABI 变更，单独决策。
+
+### 19.4 证据
+
+- `-- light_tree`（architecture）= **47 / 0**（原 40 + 新 7）；`cargo test -p prism_render_architecture --lib` = **11965 / 0**。
+- 新测试覆盖：包围球含三种形状各 64 个发射体采样点、`power` 位精确等于 `max(r,g,b)*area`、三种形状 × 9 个距离 × 6 个方向 × 4 个采样共 486 次通道上界检查、无窗口区域光永不被剪（同时把「写成 `influence_range: 0` 会被剪掉」钉成回归）、点光与区域光共处一棵树、GPU 侧 `radius*radius` 溢出后仍然保留该灯且与 CPU 位相等、打包往返保持 `UNBOUNDED_REACH`。
+
+### 19.5 已知限制
+
+- **胶囊的管半径无法表达**：`AreaLightShape` 没有 tube radius，`bounds()`/`area()` 都按轴段算；带管半径的胶囊需要调用方先膨胀形状，否则包围球小于真实发光体、上界被破。类型上无法强制，只能写在 `for_area` 文档里。
+- GPU 侧没有 `radiance_bound` 的着色器对应物（当前也无消费方）。
