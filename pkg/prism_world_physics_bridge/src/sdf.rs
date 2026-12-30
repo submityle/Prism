@@ -57,11 +57,13 @@ pub use convex_support::{
 };
 mod contact_cache;
 pub use contact_cache::{
-    SdfBodySleep, SdfBoxGenerateReport, SdfBroadPhaseGenerateReport, SdfContactCache,
-    SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport, SdfContactGenerateReport,
-    SdfContactKey, SdfContactMaterial, SdfContactSolveReport, SdfContactSolverConfig,
-    SdfOrientedContactError, SdfPairGenerateReport, SdfPersistentContact, SdfRollingConfig,
-    SdfSleepConfig, SdfSleepReport, SdfSolveOrder, SdfTerrainCacheError, SdfTerrainGenerateReport,
+    SdfAnchorConfig, SdfBodySleep, SdfBoxGenerateReport, SdfBroadPhaseGenerateReport,
+    SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport,
+    SdfContactGenerateReport, SdfContactKey, SdfContactMaterial, SdfContactSolveReport,
+    SdfContactSolverConfig, SdfOrientedContactError, SdfPairGenerateReport, SdfPersistentContact,
+    SdfRollingConfig, SdfSleepConfig, SdfSleepReport, SdfSolveOrder, SdfTerrainCacheError,
+    SdfTerrainGenerateReport, SDF_ANCHOR_BYTES_PER_CONTACT, SDF_ANCHOR_MAX_REANCHOR_THRESHOLD_M,
+    SDF_ANCHOR_MIN_REANCHOR_THRESHOLD_M, SDF_CONTACT_CACHE_DEFAULT_MEMORY_BYTES,
 };
 mod terrain_contact;
 pub use terrain_contact::{

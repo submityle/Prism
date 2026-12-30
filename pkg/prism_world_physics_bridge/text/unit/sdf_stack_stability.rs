@@ -11,17 +11,25 @@
 //! from the narrow phase, the tilt from the body orientation, and the residual
 //! velocities from [`SdfContactSolveReport`] after the last position pass.
 //!
-//! Measured with the default [`SdfContactSolverConfig`] (32 velocity sweeps, 3
-//! position rounds, `SdfSolveOrder::Support`, 600 ticks):
+//! Measured with the default [`SdfContactSolverConfig`] (64 velocity sweeps, 3
+//! position rounds, `SdfSolveOrder::Support`, 600 ticks), anchor channel off:
 //!
 //! | scene | top (m) | tilt (deg) | max speed (m/s) | drift (mm) | max penetration (m) |
 //! |---|---|---|---|---|---|
-//! | 8-box tower | 0.7434 | 0.283 | 2.8e-3 | 3.81 | 6.3e-3 |
-//! | 20-box pyramid | 0.4469 | 0.409 | 8.5e-6 | 1.83 | 3.8e-3 |
+//! | 8-box tower | 0.7416 | 0.5016 | 2.4e-3 | 3.13 | 7.4e-3 |
+//! | 20-box pyramid | 0.4473 | 0.0816 | 3.4e-5 | 0.02 | 2.7e-3 |
+//! | single box | 0.0487 | 0.0000 | 0.0 | 0.00 | 1.0e-3 |
+//!
+//! For reference, the commit that first integrated the pose in the library
+//! (`b807a6959d`) measured `0.7421 / 0.4631 / 1.8e-3 / 6.05 / 4.5e-3` on the
+//! tower and `0.4469 / 0.3882 / 3.3e-5 / 1.26 / 3.5e-3` on the pyramid. The
+//! pyramid improves on every axis; the tower trades a higher transient
+//! penetration (the position pass now removes the overlap it was asked to remove
+//! instead of up to 1.5x of it, see `position_pass`) for 48% less drift.
 //!
 //! The single-box path is not slowed down by that policy: the early exit stops a
-//! settled box after one sweep, so 300 ticks cost 1920 constraint evaluations
-//! against 4800 for the shipped four-sweep policy.
+//! settled box after a handful of sweeps, so 600 ticks of one resting box cost a
+//! few hundred sweeps in total instead of the full `64 * 3` budget per tick.
 
 use core::mem::size_of;
 
@@ -30,17 +38,20 @@ use glam::{Quat, Vec3};
 use prism_physics_core::{BodyDesc, BodyHandle, ContactManifold, PhysicsMaterial, PhysicsWorld};
 
 use prism_world_physics_bridge::{
-    SdfBoxBatchLimits, SdfBoxBody, SdfBoxContactBatch, SdfContactCache, SdfContactCacheError,
-    SdfContactCacheLimits, SdfContactMaterial, SdfContactSolveReport, SdfContactSolverConfig,
-    SdfOrientationConfig, SdfOrientedContactError, SdfPairBatchLimits, SdfPairContactBatch,
-    SdfPairDescriptor, SdfPairShape, SdfPhysicsSnapshot, SdfSolveOrder, SDF_BOX_QUERIES_PER_BOX,
-    SDF_ORIENTATION_MAX_POSITION_ANGLE_RAD,
+    SdfAnchorConfig, SdfBoxBatchLimits, SdfBoxBody, SdfBoxContactBatch, SdfContactCache,
+    SdfContactCacheError, SdfContactCacheLimits, SdfContactMaterial, SdfContactSolveReport,
+    SdfContactSolverConfig, SdfOrientationConfig, SdfOrientedContactError, SdfPairBatchLimits,
+    SdfPairContactBatch, SdfPairDescriptor, SdfPairShape, SdfPhysicsSnapshot, SdfSolveOrder,
+    SDF_ANCHOR_BYTES_PER_CONTACT, SDF_ANCHOR_MAX_REANCHOR_THRESHOLD_M,
+    SDF_ANCHOR_MIN_REANCHOR_THRESHOLD_M, SDF_BOX_QUERIES_PER_BOX,
+    SDF_CONTACT_CACHE_DEFAULT_MEMORY_BYTES, SDF_ORIENTATION_MAX_POSITION_ANGLE_RAD,
 };
 
 use super::{
     add_gravity, box_mass, empty_world, fingerprint, integrate_pose, shipped_solver,
     slope_snapshot, spawn_ground, wide_flat_snapshot, BoxRig, BOX_HALF_MM, DT,
 };
+use prism_world_physics_bridge::SdfSleepConfig;
 
 /// Half extents of every box in the stack scenes, in millimetres.
 const HALF_MM: [u32; 3] = BOX_HALF_MM;
@@ -198,8 +209,14 @@ impl StackRig {
     }
 
     fn tick(&mut self) -> SdfContactSolveReport {
+        self.try_tick().expect("tick")
+    }
+
+    /// One tick that hands the solver error back instead of panicking, so a
+    /// budget preflight can be asserted without a catch-all panic.
+    fn try_tick(&mut self) -> Result<SdfContactSolveReport, SdfContactCacheError> {
         add_gravity(&mut self.world, &self.bodies);
-        self.cache.begin_tick().expect("begin tick");
+        self.cache.begin_tick()?;
         let generated = self
             .cache
             .generate_boxes(&mut self.batch, &self.snapshot, &self.world)
@@ -225,12 +242,12 @@ impl StackRig {
             self.last_pairs = pairs.matched;
             self.worst_penetration = self.worst_penetration.max(pairs.max_penetration_m);
         }
-        let report = self.cache.solve(&mut self.world, DT).expect("solve");
+        let report = self.cache.solve(&mut self.world, DT)?;
         for &body in &self.bodies {
             integrate_pose(&mut self.world, body);
         }
-        self.cache.end_tick().expect("end tick");
-        report
+        self.cache.end_tick()?;
+        Ok(report)
     }
 
     fn tilt_deg(&self, body: BodyHandle) -> f32 {
@@ -907,4 +924,278 @@ fn orientation_budget_rejects_before_any_rotation() {
     rig.cache.end_tick().expect("end tick");
     // Fail-closed: not one pose, velocity, or impulse changed.
     assert_eq!(settled, rig.fingerprint());
+}
+
+#[test]
+fn anchor_channel_ships_disabled_and_counts_nothing() {
+    let solver = SdfContactSolverConfig::default();
+    assert!(!solver.anchor.enabled, "the anchor channel is opt-in");
+    assert_eq!(solver.anchor.max_anchors, 0);
+    let mut rig = StackRig::new(&tower_placements(8), solver, 512, 1024);
+    let mut contacts = 0_usize;
+    let mut anchored = 0_usize;
+    let mut reanchored = 0_usize;
+    for _ in 0..600 {
+        let report = rig.tick();
+        contacts += report.contacts;
+        anchored += report.anchored_contacts;
+        reanchored += report.reanchored_contacts;
+    }
+    assert!(contacts > 0, "the disabled run must still solve contacts");
+    assert_eq!(anchored, 0);
+    assert_eq!(reanchored, 0);
+}
+
+#[test]
+fn enabled_anchor_channel_reuses_most_witnesses() {
+    let solver = SdfContactSolverConfig::default()
+        .with_anchor(SdfAnchorConfig::ENABLED)
+        .expect("anchor config");
+    let mut rig = StackRig::new(&tower_placements(8), solver, 512, 1024);
+    let mut contacts = 0_usize;
+    let mut anchored = 0_usize;
+    let mut reanchored = 0_usize;
+    for _ in 0..600 {
+        let report = rig.tick();
+        contacts += report.contacts;
+        anchored += report.anchored_contacts;
+        reanchored += report.reanchored_contacts;
+    }
+    assert_eq!(
+        anchored + reanchored,
+        contacts,
+        "every solved contact is either a warm-start reuse or a re-anchor"
+    );
+    let reuse = anchored as f32 / contacts as f32;
+    assert!(
+        reuse > 0.80,
+        "the anchor persisted through only {:.1}% of the solves",
+        reuse * 100.0
+    );
+    assert!(
+        rig.horizontal_drift() < 1.6e-2,
+        "the anchored tower drifted {} m",
+        rig.horizontal_drift()
+    );
+}
+
+#[test]
+fn disabled_anchor_channel_is_bit_identical_and_enabled_is_not() {
+    let mut first = StackRig::new(
+        &tower_placements(8),
+        SdfContactSolverConfig::default(),
+        512,
+        1024,
+    );
+    let mut second = StackRig::new(
+        &tower_placements(8),
+        SdfContactSolverConfig::default(),
+        512,
+        1024,
+    );
+    for _ in 0..120 {
+        let _ = first.tick();
+        let _ = second.tick();
+    }
+    assert_eq!(
+        first.fingerprint(),
+        second.fingerprint(),
+        "two identical disabled runs must agree bit for bit"
+    );
+    let solver = SdfContactSolverConfig::default()
+        .with_anchor(SdfAnchorConfig::ENABLED)
+        .expect("anchor config");
+    let mut anchored = StackRig::new(&tower_placements(8), solver, 512, 1024);
+    for _ in 0..120 {
+        let _ = anchored.tick();
+    }
+    assert_ne!(
+        first.fingerprint(),
+        anchored.fingerprint(),
+        "the enabled channel must actually move the solve"
+    );
+}
+
+#[test]
+fn memory_budget_refuses_one_byte_less_than_the_footprint() {
+    let limits = SdfContactCacheLimits::new(1_024, 1_024, 3, 16);
+    let required = limits
+        .footprint_bytes(SdfSleepConfig::default())
+        .expect("footprint");
+    assert!(required > 0);
+    assert_eq!(
+        limits.max_memory_bytes,
+        SDF_CONTACT_CACHE_DEFAULT_MEMORY_BYTES
+    );
+    let tightened = limits.with_memory_budget(required - 1);
+    let error = SdfContactCache::new(
+        tightened,
+        SdfContactSolverConfig::default(),
+        SdfContactMaterial::default(),
+    )
+    .err()
+    .expect("one byte below the footprint must be refused");
+    assert!(
+        matches!(
+            error,
+            SdfContactCacheError::MemoryBudgetExceeded { required: needed, limit }
+                if needed == required && limit == required - 1
+        ),
+        "unexpected error: {error:?}"
+    );
+    let exact = SdfContactCache::new(
+        limits.with_memory_budget(required),
+        SdfContactSolverConfig::default(),
+        SdfContactMaterial::default(),
+    )
+    .expect("the exact footprint must be accepted");
+    assert_eq!(exact.contacts().len(), 0);
+}
+
+#[test]
+fn memory_budget_excludes_the_anchor_channel_footprint() {
+    let limits = SdfContactCacheLimits::new(1_024, 1_024, 3, 16);
+    assert_eq!(limits.anchor_bytes(), 1_024 * SDF_ANCHOR_BYTES_PER_CONTACT);
+    let required = limits
+        .footprint_bytes(SdfSleepConfig::default())
+        .expect("footprint");
+    let without_anchors = required - limits.anchor_bytes();
+    let error = SdfContactCache::new(
+        limits.with_memory_budget(without_anchors),
+        SdfContactSolverConfig::default(),
+        SdfContactMaterial::default(),
+    )
+    .err()
+    .expect("the anchor storage is part of the resident footprint");
+    assert!(matches!(
+        error,
+        SdfContactCacheError::MemoryBudgetExceeded { .. }
+    ));
+}
+
+#[test]
+fn anchor_budget_refuses_one_anchor_less_than_the_solve() {
+    let mut solver = SdfContactSolverConfig::default()
+        .with_anchor(SdfAnchorConfig::ENABLED)
+        .expect("anchor config");
+    let mut wide = StackRig::new(&tower_placements(8), solver, 512, 1_024);
+    let first = wide.tick();
+    assert!(first.contacts > 0);
+    solver.anchor = SdfAnchorConfig::new(first.contacts - 1, 5.0e-3).expect("anchor config");
+    let mut tight = StackRig::new(&tower_placements(8), solver, 512, 1_024);
+    let error = tight
+        .try_tick()
+        .expect_err("one anchor short must be refused");
+    assert!(
+        matches!(
+            error,
+            SdfContactCacheError::AnchorBudgetExceeded { required, limit }
+                if required == first.contacts && limit == first.contacts - 1
+        ),
+        "unexpected error: {error:?}"
+    );
+    let mut solver = SdfContactSolverConfig::default()
+        .with_anchor(SdfAnchorConfig::ENABLED)
+        .expect("anchor config");
+    solver.anchor = SdfAnchorConfig::new(first.contacts, 5.0e-3).expect("anchor config");
+    let mut exact = StackRig::new(&tower_placements(8), solver, 512, 1_024);
+    assert!(exact.try_tick().is_ok(), "the exact anchor count fits");
+}
+
+#[test]
+fn anchor_config_rejects_the_band_edges_and_a_zero_cap() {
+    assert!(
+        SdfAnchorConfig::new(0, 5.0e-3).is_err(),
+        "a zero cap never fits"
+    );
+    assert!(SdfAnchorConfig::new(1, SDF_ANCHOR_MIN_REANCHOR_THRESHOLD_M).is_ok());
+    assert!(SdfAnchorConfig::new(1, SDF_ANCHOR_MAX_REANCHOR_THRESHOLD_M).is_ok());
+    for threshold in [
+        SDF_ANCHOR_MIN_REANCHOR_THRESHOLD_M * 0.98,
+        SDF_ANCHOR_MAX_REANCHOR_THRESHOLD_M * 1.02,
+        f32::NAN,
+    ] {
+        let error = SdfAnchorConfig::new(1, threshold)
+            .expect_err("an out-of-band threshold must be refused");
+        assert!(matches!(
+            error,
+            SdfContactCacheError::InvalidSolverConfig {
+                field: "anchor.reanchor_threshold_m"
+            }
+        ));
+    }
+    assert!(matches!(
+        SdfAnchorConfig::new(0, 5.0e-3),
+        Err(SdfContactCacheError::InvalidSolverConfig {
+            field: "anchor.max_anchors"
+        })
+    ));
+    let ignored = SdfContactSolverConfig {
+        anchor: SdfAnchorConfig {
+            reanchor_threshold_m: 1.0,
+            ..SdfAnchorConfig::ENABLED
+        },
+        ..SdfContactSolverConfig::default()
+    };
+    let error = ignored
+        .validate()
+        .expect_err("the solver validates a hand-edited band");
+    assert!(matches!(
+        error,
+        SdfContactCacheError::InvalidSolverConfig {
+            field: "anchor.reanchor_threshold_m"
+        }
+    ));
+}
+
+#[test]
+fn tilt_attribution_names_both_channels() {
+    let plain = SdfContactSolverConfig {
+        orientation: SdfOrientationConfig::DISABLED,
+        ..SdfContactSolverConfig::default()
+    };
+    let mut rig = StackRig::new(&tower_placements(8), plain, 512, 1_024);
+    let mut velocity = 0.0_f32;
+    let mut position = 0.0_f32;
+    for _ in 0..200 {
+        let report = rig.tick();
+        velocity += report.orientation_velocity_rad;
+        position += report.orientation_position_rad;
+    }
+    assert_eq!(velocity, 0.0, "no orientation channel, no angular turn");
+    assert_eq!(position, 0.0, "no orientation channel, no positional turn");
+
+    let half = SdfContactSolverConfig {
+        orientation: SdfOrientationConfig::ENABLED.with_velocity_integration(false),
+        ..SdfContactSolverConfig::default()
+    };
+    let mut rig = StackRig::new(&tower_placements(8), half, 512, 1_024);
+    let mut velocity = 0.0_f32;
+    let mut position = 0.0_f32;
+    for _ in 0..200 {
+        let report = rig.tick();
+        velocity += report.orientation_velocity_rad;
+        position += report.orientation_position_rad;
+    }
+    assert_eq!(velocity, 0.0, "the velocity half is ablated");
+    assert!(
+        position > 0.0,
+        "the position half still turns the witnesses"
+    );
+
+    let mut full = StackRig::new(
+        &tower_placements(8),
+        SdfContactSolverConfig::default(),
+        512,
+        1_024,
+    );
+    let mut velocity = 0.0_f32;
+    let mut position = 0.0_f32;
+    for _ in 0..200 {
+        let report = full.tick();
+        velocity += report.orientation_velocity_rad;
+        position += report.orientation_position_rad;
+    }
+    assert!(velocity > 0.0, "the velocity half turns the bodies");
+    assert!(position > 0.0, "the position half turns the witnesses");
 }

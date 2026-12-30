@@ -177,10 +177,24 @@ pub struct SdfContactCacheLimits {
     pub ttl_ticks: u32,
     /// Maximum per-body material overrides.
     pub max_materials: usize,
+    /// Maximum resident bytes of the tables the cache reserves, in bytes.
+    ///
+    /// [`SdfContactCache::new`] prices every reserved buffer with
+    /// [`SdfContactCacheLimits::footprint_bytes`] *before* the first
+    /// `try_reserve_exact`, and rejects the configuration with
+    /// [`SdfContactCacheError::MemoryBudgetExceeded`] when the sum does not fit.
+    /// The price includes the friction-anchor storage of every record
+    /// ([`SDF_ANCHOR_BYTES_PER_CONTACT`]), so enabling the channel can never grow
+    /// the cache past the ceiling unnoticed.
+    pub max_memory_bytes: usize,
 }
 
 impl SdfContactCacheLimits {
     /// Creates explicit limits. Values are validated when a cache is built.
+    ///
+    /// The memory ceiling defaults to
+    /// [`SDF_CONTACT_CACHE_DEFAULT_MEMORY_BYTES`]; use
+    /// [`Self::with_memory_budget`] to lower or raise it.
     #[must_use]
     pub const fn new(
         max_contacts: usize,
@@ -193,7 +207,66 @@ impl SdfContactCacheLimits {
             max_contacts_per_tick,
             ttl_ticks,
             max_materials,
+            max_memory_bytes: SDF_CONTACT_CACHE_DEFAULT_MEMORY_BYTES,
         }
+    }
+
+    /// Replaces the resident-byte ceiling.
+    ///
+    /// The resulting configuration is validated when the cache is built, because
+    /// the price of a table depends on the solver and sleep configuration too.
+    /// `0` is a legal ceiling only for a cache that reserves nothing; in practice
+    /// it rejects every configuration, which is the fail-closed direction.
+    #[must_use]
+    pub const fn with_memory_budget(mut self, max_memory_bytes: usize) -> Self {
+        self.max_memory_bytes = max_memory_bytes;
+        self
+    }
+
+    /// Returns the resident bytes this configuration would reserve.
+    ///
+    /// Every buffer [`SdfContactCache::new`] reserves is priced at its exact
+    /// capacity, so the sum is the number the memory ceiling is compared against.
+    /// The friction anchors are part of `size_of::<SdfPersistentContact>()`, and
+    /// [`Self::anchor_bytes`] reports their share separately.
+    pub fn footprint_bytes(&self, sleep: SdfSleepConfig) -> Result<usize, SdfContactCacheError> {
+        let staged = self.max_contacts_per_tick.max(MAX_MANIFOLD_POINTS);
+        let doubled = self.max_contacts.saturating_mul(2);
+        let terms = [
+            (self.max_contacts, size_of::<SdfPersistentContact>()),
+            (self.max_contacts, size_of::<SolvePoint>()),
+            (self.max_contacts, size_of::<ContactManifold>()),
+            (self.max_contacts, size_of::<usize>()),
+            (staged, size_of::<StagedContact>()),
+            (self.max_contacts_per_tick, size_of::<ContactManifold>()),
+            (self.max_contacts_per_tick, size_of::<SdfTerrainContact>()),
+            (
+                self.max_materials,
+                size_of::<(BodyHandle, SdfContactMaterial)>(),
+            ),
+            (sleep.max_sleeping_bodies, size_of::<SleepEntry>()),
+            (sleep.max_sleeping_bodies, size_of::<usize>()),
+            (sleep.max_sleeping_bodies, size_of::<u32>()),
+            (doubled, size_of::<SleepLink>()),
+            (doubled, size_of::<BodyContactStat>()),
+            (doubled, size_of::<BodyHandle>()),
+            (doubled, size_of::<Vec3>()),
+        ];
+        let mut total = 0usize;
+        for (count, width) in terms {
+            total = count
+                .checked_mul(width)
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+        }
+        Ok(total)
+    }
+
+    /// Returns the share of [`Self::footprint_bytes`] the friction anchors cost.
+    #[must_use]
+    pub const fn anchor_bytes(&self) -> usize {
+        self.max_contacts
+            .saturating_mul(SDF_ANCHOR_BYTES_PER_CONTACT)
     }
 }
 
@@ -207,6 +280,17 @@ pub enum SdfContactCacheError {
     },
     /// A required buffer could not be reserved.
     AllocationFailed,
+    /// The reserved tables would exceed the configured resident-byte ceiling.
+    ///
+    /// The price includes the friction-anchor storage of every record and is
+    /// computed before the first buffer is reserved, so an over-budget cache never
+    /// allocates anything.
+    MemoryBudgetExceeded {
+        /// Bytes the configuration would reserve.
+        required: usize,
+        /// Configured resident-byte ceiling.
+        limit: usize,
+    },
     /// A tick is already open.
     TickAlreadyOpen,
     /// No tick is open.
@@ -304,6 +388,17 @@ pub enum SdfContactCacheError {
         /// Configured bodies-per-solve limit.
         limit: usize,
     },
+    /// One solve would anchor more contacts than the anchor budget allows.
+    ///
+    /// The check is a preflight over the solved contact set, so an over-budget
+    /// tick fails closed before the warm-start impulse: the world, the cached
+    /// impulses, and the persisted anchors stay bit-identical.
+    AnchorBudgetExceeded {
+        /// Contacts that would carry an anchor this tick.
+        required: usize,
+        /// Configured anchors-per-solve limit.
+        limit: usize,
+    },
     /// The world rejected an impulse that the solver had already validated.
     SolverImpulseRejected(BodyHandle),
     /// The broad phase was queried for a different sphere count than the batch declares.
@@ -355,6 +450,10 @@ impl fmt::Display for SdfContactCacheError {
                 write!(formatter, "invalid contact cache limit: {field}")
             }
             Self::AllocationFailed => write!(formatter, "contact cache allocation failed"),
+            Self::MemoryBudgetExceeded { required, limit } => write!(
+                formatter,
+                "contact cache tables would hold {required} bytes, memory budget is {limit}"
+            ),
             Self::TickAlreadyOpen => write!(formatter, "a contact tick is already open"),
             Self::TickNotOpen => write!(formatter, "no contact tick is open"),
             Self::GenerateAlreadyPerformed => {
@@ -428,6 +527,10 @@ impl fmt::Display for SdfContactCacheError {
             Self::OrientationBudgetExceeded { required, limit } => write!(
                 formatter,
                 "solve would rotate {required} bodies, orientation budget is {limit}"
+            ),
+            Self::AnchorBudgetExceeded { required, limit } => write!(
+                formatter,
+                "solve would anchor {required} contacts, anchor budget is {limit}"
             ),
             Self::SolverImpulseRejected(body) => write!(
                 formatter,
@@ -622,6 +725,147 @@ impl Default for SdfRollingConfig {
     }
 }
 
+/// Smallest accepted friction-anchor drift before a witness snaps its anchor back.
+///
+/// The positional slop of the solver is 1 mm, so a threshold below half of it
+/// would re-anchor on every tick and could never measure the reuse it exists
+/// for. The bound is validated, which makes "one step below the floor" a
+/// rejected configuration instead of a silently useless one.
+pub const SDF_ANCHOR_MIN_REANCHOR_THRESHOLD_M: f32 = 5.0e-4;
+
+/// Largest accepted friction-anchor drift before a witness snaps its anchor back.
+///
+/// A millimetre-scale contact patch cannot be considered the same physical point
+/// once it has slid 20 mm across the face, so a larger threshold would keep
+/// anchoring friction to a point that no longer touches. The bound is validated
+/// like the floor.
+pub const SDF_ANCHOR_MAX_REANCHOR_THRESHOLD_M: f32 = 2.0e-2;
+
+/// Anchor storage one resident contact carries, in bytes.
+///
+/// A record stores the anchor of both witness points in the local frame of its
+/// body, six `f32` in total. The constant exists so the memory budget can price
+/// the channel explicitly instead of hiding it inside `size_of::<record>()`.
+pub const SDF_ANCHOR_BYTES_PER_CONTACT: usize = 6 * size_of::<f32>();
+
+/// Default ceiling on the resident bytes of one contact cache, in bytes.
+///
+/// 256 MiB covers the largest shipped configuration (`65_536` resident contacts,
+/// see the ECS runtime) with the record, solve-point, manifold, and staging
+/// tables, and anchor storage included. The budget is a fail-closed preflight:
+/// [`SdfContactCache::new`] prices the tables *before* it reserves the first
+/// buffer, so an over-budget configuration never allocates.
+pub const SDF_CONTACT_CACHE_DEFAULT_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Friction-anchor settings of the contact solver.
+///
+/// The tangential channel needs a *material* point, not a witness that is
+/// recomputed from scratch every tick: two bodies resting on each other produce
+/// a fresh witness inside the contact patch on every solve, so an impulse that
+/// anchors to the witness anchors to a slightly different point each time. The
+/// error is a torque about the patch, and a stack of eight boxes accumulates it
+/// into visible lean and horizontal creep.
+///
+/// This channel anchors the tangential impulse in the *local frame of the two
+/// bodies* instead. The anchor is stored as the lever `r_a` expressed in the
+/// frame of body A and `r_b` in the frame of body B, so it follows the bodies
+/// exactly: a body that translates or turns carries its anchor with it, and the
+/// anchor only snaps back when the world-space anchor has drifted away from the
+/// current witness by more than [`Self::reanchor_threshold_m`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdfAnchorConfig {
+    /// Whether the solver reuses a persisted anchor instead of the fresh witness.
+    ///
+    /// `false` reproduces the witness-anchored behaviour bit for bit, which is
+    /// the control that makes the effect of the channel measurable.
+    pub enabled: bool,
+    /// Hard cap on the anchored contacts one solve may build.
+    ///
+    /// The check is a preflight: an over-budget solve fails closed with
+    /// [`SdfContactCacheError::AnchorBudgetExceeded`] before the warm-start
+    /// impulse, so the world and the cache stay bit-identical.
+    pub max_anchors: usize,
+    /// Witness drift at which an anchor snaps back onto the current witness, in metres.
+    ///
+    /// Validated in `[SDF_ANCHOR_MIN_REANCHOR_THRESHOLD_M,
+    /// SDF_ANCHOR_MAX_REANCHOR_THRESHOLD_M]`.
+    pub reanchor_threshold_m: f32,
+}
+
+impl SdfAnchorConfig {
+    /// The witness-anchored behaviour: the channel is off.
+    pub const DISABLED: Self = Self {
+        enabled: false,
+        max_anchors: 0,
+        reanchor_threshold_m: 0.0,
+    };
+
+    /// The shipped configuration: anchors on, one solve per 4096 contacts,
+    /// re-anchoring at the 1 mm positional slop.
+    pub const ENABLED: Self = Self {
+        enabled: true,
+        max_anchors: 4096,
+        reanchor_threshold_m: 5.0e-3,
+    };
+
+    /// Returns the configuration with a different re-anchor threshold.
+    ///
+    /// The threshold is not validated here, so a value outside the documented
+    /// band is refused by [`Self::validate`] (and therefore by
+    /// [`SdfContactSolverConfig::with_anchor`]) instead of being clamped.
+    #[must_use]
+    pub const fn with_reanchor_threshold(mut self, reanchor_threshold_m: f32) -> Self {
+        self.reanchor_threshold_m = reanchor_threshold_m;
+        self
+    }
+
+    /// Creates a validated enabled anchor configuration.
+    ///
+    /// `max_anchors` must be positive and the threshold must lie inside the
+    /// documented band, so a configuration that could not anchor anything, or
+    /// that would re-anchor on every tick, is refused here rather than silently
+    /// degrading the solve.
+    pub fn new(
+        max_anchors: usize,
+        reanchor_threshold_m: f32,
+    ) -> Result<Self, SdfContactCacheError> {
+        let config = Self {
+            enabled: true,
+            max_anchors,
+            reanchor_threshold_m,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Checks the anchor budget and the drift threshold.
+    pub fn validate(&self) -> Result<(), SdfContactCacheError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.max_anchors == 0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "anchor.max_anchors",
+            });
+        }
+        if !self.reanchor_threshold_m.is_finite()
+            || !(SDF_ANCHOR_MIN_REANCHOR_THRESHOLD_M..=SDF_ANCHOR_MAX_REANCHOR_THRESHOLD_M)
+                .contains(&self.reanchor_threshold_m)
+        {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "anchor.reanchor_threshold_m",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for SdfAnchorConfig {
+    fn default() -> Self {
+        Self::ENABLED
+    }
+}
+
 /// Sequential-impulse settings for [`SdfContactCache::solve`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SdfContactSolverConfig {
@@ -671,6 +915,12 @@ pub struct SdfContactSolverConfig {
     pub solve_order: SdfSolveOrder,
     /// Rolling-resistance channel, disabled by default.
     pub rolling: SdfRollingConfig,
+    /// Friction-anchor channel, enabled by default.
+    ///
+    /// It decides whether the tangential impulse of one contact is attached to a
+    /// persisted material point or to the witness the narrow phase reports this
+    /// tick. See [`SdfAnchorConfig`].
+    pub anchor: SdfAnchorConfig,
     /// Orientation-integration channel, enabled by default.
     ///
     /// The velocity level of the solver has always produced angular velocity;
@@ -722,6 +972,7 @@ impl SdfContactSolverConfig {
             residual_tolerance_m_s: defaults.residual_tolerance_m_s,
             solve_order: defaults.solve_order,
             rolling: defaults.rolling,
+            anchor: defaults.anchor,
             orientation: defaults.orientation,
             max_work: defaults.max_work,
         };
@@ -755,6 +1006,16 @@ impl SdfContactSolverConfig {
     /// a finite non-negative coefficient and a finite impulse ceiling.
     pub fn with_rolling(mut self, rolling: SdfRollingConfig) -> Result<Self, SdfContactCacheError> {
         self.rolling = rolling;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Replaces the friction-anchor channel of an existing configuration.
+    ///
+    /// The channel is validated immediately, so an enabled model always carries a
+    /// non-zero anchor budget and a drift threshold inside the accepted band.
+    pub fn with_anchor(mut self, anchor: SdfAnchorConfig) -> Result<Self, SdfContactCacheError> {
+        self.anchor = anchor;
         self.validate()?;
         Ok(self)
     }
@@ -837,6 +1098,7 @@ impl SdfContactSolverConfig {
             return Err(SdfContactCacheError::InvalidSolverConfig { field: "max_work" });
         }
         self.rolling.validate()?;
+        self.anchor.validate()?;
         self.orientation.validate()?;
         let sweeps = u64::from(self.velocity_iterations) * u64::from(self.position_rounds);
         if sweeps > u64::from(self.max_iterations) {
@@ -859,13 +1121,14 @@ impl Default for SdfContactSolverConfig {
             max_correction_speed_m_s: 4.0,
             restitution_threshold_m_s: 0.5,
             warm_start: 1.0,
-            velocity_iterations: 32,
+            velocity_iterations: 64,
             position_rounds: 3,
-            max_iterations: 128,
+            max_iterations: 256,
             convergence_impulse_tolerance: 1.0e-4,
             residual_tolerance_m_s: 1.0e-3,
             solve_order: SdfSolveOrder::Support,
             rolling: SdfRollingConfig::DISABLED,
+            anchor: SdfAnchorConfig::DISABLED,
             orientation: SdfOrientationConfig::ENABLED,
             max_work: 1_048_576,
         }
@@ -1123,6 +1386,18 @@ pub struct SdfPersistentContact {
     tangent_impulse: [f32; 2],
     rolling_impulse: [f32; 2],
     basis: [Vec3; 2],
+    /// Lever from the centre of body A to the anchored material point, in the
+    /// local frame of body A.
+    anchor_a: Vec3,
+    /// Lever from the centre of body B to the anchored material point, in the
+    /// local frame of body B.
+    anchor_b: Vec3,
+    /// Whether [`Self::anchor_a`] and [`Self::anchor_b`] hold a usable anchor.
+    ///
+    /// A freshly inserted record has none yet: the anchor is written by the first
+    /// solve that visits the contact, which is also the only place that has both
+    /// the pose and the witness of the tick.
+    anchored: bool,
     unmatched_ticks: u32,
     matched: bool,
 }
@@ -1140,6 +1415,9 @@ impl SdfPersistentContact {
             tangent_impulse: [0.0, 0.0],
             rolling_impulse: [0.0, 0.0],
             basis: tangent_basis(staged.normal),
+            anchor_a: Vec3::ZERO,
+            anchor_b: Vec3::ZERO,
+            anchored: false,
             unmatched_ticks: 0,
             matched: false,
         }
@@ -1213,6 +1491,27 @@ impl SdfPersistentContact {
     #[must_use]
     pub const fn rolling_impulse(self) -> [f32; 2] {
         self.rolling_impulse
+    }
+
+    /// Returns the friction anchor lever of body A, in the local frame of body A.
+    ///
+    /// It is zero until the first solve of the contact writes it; see
+    /// [`Self::is_anchored`].
+    #[must_use]
+    pub const fn anchor_a(self) -> Vec3 {
+        self.anchor_a
+    }
+
+    /// Returns the friction anchor lever of body B, in the local frame of body B.
+    #[must_use]
+    pub const fn anchor_b(self) -> Vec3 {
+        self.anchor_b
+    }
+
+    /// Returns `true` once the contact carries a persisted friction anchor.
+    #[must_use]
+    pub const fn is_anchored(self) -> bool {
+        self.anchored
     }
 
     /// Returns `true` when the contact matched a manifold during the open tick.
@@ -1306,6 +1605,30 @@ pub struct SdfContactSolveReport {
     /// rotational position correction, so it is the single number that says how
     /// far any body turned during the tick.
     pub max_rotation_rad: f32,
+    /// Sum of the rotation magnitudes the velocity level applied this tick, in radians.
+    ///
+    /// [`Self::max_rotation_rad`] is the maximum over both halves; these two sums
+    /// are the attribution. They add up to the total turn every body received, so
+    /// a stack that leans can be read as "how much of the lean came from the
+    /// angular velocity the impulses produced" versus "how much came from the
+    /// positional correction turning the body to remove overlap".
+    pub orientation_velocity_rad: f32,
+    /// Sum of the rotation magnitudes the position passes applied this tick, in radians.
+    ///
+    /// See [`Self::orientation_velocity_rad`].
+    pub orientation_position_rad: f32,
+    /// Contacts that reused the anchor persisted by an earlier tick.
+    ///
+    /// With [`SdfAnchorConfig::enabled`] every solved contact is either anchored
+    /// or re-anchored, so `anchored_contacts + reanchored_contacts == contacts`.
+    pub anchored_contacts: usize,
+    /// Contacts whose anchor snapped back onto this tick's witness.
+    ///
+    /// A contact that is solved for the first time has no anchor yet and counts
+    /// here: the counter measures "anchors written or rewritten", which is the
+    /// quantity the reuse rate `anchored_contacts / (anchored_contacts +
+    /// reanchored_contacts)` is built from.
+    pub reanchored_contacts: usize,
     /// Velocity sweeps actually run, at most [`SdfContactSolverConfig::max_iterations`].
     pub iterations_run: u32,
     /// Position rounds actually run, at most [`SdfContactSolverConfig::position_rounds`].
@@ -1622,6 +1945,17 @@ impl SdfContactCache {
         solver.validate()?;
         let sleep_config = SdfSleepConfig::default();
         sleep_config.validate()?;
+        // Price the whole reservation before the first `try_reserve_exact`, so a
+        // configuration that would exceed the ceiling allocates nothing at all.
+        // The price already includes the anchor bytes of every record, which is
+        // what makes the anchor channel impossible to enable past the budget.
+        let required = limits.footprint_bytes(sleep_config)?;
+        if required > limits.max_memory_bytes {
+            return Err(SdfContactCacheError::MemoryBudgetExceeded {
+                required,
+                limit: limits.max_memory_bytes,
+            });
+        }
         let mut records = Vec::new();
         records
             .try_reserve_exact(limits.max_contacts)
@@ -1745,6 +2079,16 @@ impl SdfContactCache {
     /// [`Self::solve`] start counting quiet ticks.
     pub fn set_sleep_config(&mut self, config: SdfSleepConfig) -> Result<(), SdfContactCacheError> {
         config.validate()?;
+        // A larger sleeping registry changes the footprint, so the ceiling is
+        // re-priced before a single byte is reserved. A rejected config leaves
+        // both the buffers and the current sleep state untouched.
+        let required = self.limits.footprint_bytes(config)?;
+        if required > self.limits.max_memory_bytes {
+            return Err(SdfContactCacheError::MemoryBudgetExceeded {
+                required,
+                limit: self.limits.max_memory_bytes,
+            });
+        }
         let shortfall = config
             .max_sleeping_bodies
             .saturating_sub(self.sleep_entries.capacity());
@@ -2599,6 +2943,16 @@ impl SdfContactCache {
                 limit: self.solve_points.capacity(),
             });
         }
+        // The anchor preflight shares the position of the orientation preflight:
+        // after the wake pass selected the participants, before any impulse. The
+        // solved contact set is a subset of the matched records, so bounding the
+        // matched count bounds every anchor the tick can write.
+        if self.solver.anchor.enabled && active > self.solver.anchor.max_anchors {
+            return Err(SdfContactCacheError::AnchorBudgetExceeded {
+                required: active,
+                limit: self.solver.anchor.max_anchors,
+            });
+        }
         let planned_work = planned_work(active, self.solver)?;
         if planned_work > self.solver.max_work {
             return Err(SdfContactCacheError::WorkBudgetExceeded {
@@ -2630,6 +2984,13 @@ impl SdfContactCache {
             let mut point = build_solve_point(world, record, self.solver)?;
             point.record = index;
             report.contacts += 1;
+            if self.solver.anchor.enabled {
+                if point.reanchored {
+                    report.reanchored_contacts = report.reanchored_contacts.saturating_add(1);
+                } else {
+                    report.anchored_contacts = report.anchored_contacts.saturating_add(1);
+                }
+            }
             report.max_penetration_m = report.max_penetration_m.max(record.penetration);
             if !point.movable_a && !point.movable_b {
                 report.immovable += 1;
@@ -2702,6 +3063,11 @@ impl SdfContactCache {
             record.tangent_impulse = point.tangent_impulse;
             record.rolling_impulse = point.rolling_impulse;
             record.basis = point.basis;
+            if point.reanchored {
+                record.anchor_a = point.anchor_a;
+                record.anchor_b = point.anchor_b;
+                record.anchored = true;
+            }
             report.total_normal_impulse += point.normal_impulse;
             report.total_rolling_impulse += (point.rolling_impulse[0] * point.rolling_impulse[0]
                 + point.rolling_impulse[1] * point.rolling_impulse[1])
@@ -2985,8 +3351,12 @@ impl SdfContactCache {
         let slop = self.solver.penetration_slop_m;
         let baumgarte = self.solver.baumgarte;
         let budget = self.solver.max_correction_speed_m_s * dt;
-        let spinning = self.solver.orientation.enabled;
+        // `max_position_angle_rad == 0` is documented as pure translation, so the
+        // rotational half must be off with it: otherwise the compliance of the
+        // angular channel still splits the share and the pass translates less than
+        // the caller asked for.
         let max_angle = self.solver.orientation.max_position_angle_rad;
+        let spinning = self.solver.orientation.enabled && max_angle > 0.0;
         let mut corrected = false;
         self.position_bodies.clear();
         self.position_rotations.clear();
@@ -3023,10 +3393,10 @@ impl SdfContactCache {
             }
             let inv_a = if movable_a { point.inv_mass_a } else { 0.0 };
             let inv_b = if movable_b { point.inv_mass_b } else { 0.0 };
-            let compliance_a =
-                inv_a + point.rotational_a.max(0.0) * if spinning { 1.0 } else { 0.0 };
-            let compliance_b =
-                inv_b + point.rotational_b.max(0.0) * if spinning { 1.0 } else { 0.0 };
+            let rotational_a = point.rotational_a.max(0.0) * if spinning { 1.0 } else { 0.0 };
+            let rotational_b = point.rotational_b.max(0.0) * if spinning { 1.0 } else { 0.0 };
+            let compliance_a = inv_a + rotational_a;
+            let compliance_b = inv_b + rotational_b;
             let total = compliance_a + compliance_b;
             if total <= 0.0 {
                 continue;
@@ -3034,45 +3404,78 @@ impl SdfContactCache {
             let share_a = correction * compliance_a / total;
             let share_b = correction * compliance_b / total;
             if share_a > 0.0 {
+                // One body owns one displacement, so the pair of channel effects
+                // at its witness must add up to `share_a` -- not up to 1.5x it.
+                // The first cut charged the whole share to the translation and
+                // then *also* rotated, which pushes a manifold apart by up to 1.5x
+                // the overlap it was asked to remove; gravity re-closes it and the
+                // residue is the lean and the creep the stack test measures.
+                // So the rotation is asked for first, whatever it actually
+                // delivers at the witness is measured, and the translation carries
+                // only the remainder. That is exact under the position clamp: an
+                // angular channel that carries most of the correction leaves a
+                // small translation, and one the clamp chokes leaves it all.
+                let direction = -normal;
+                let rotation = if spinning {
+                    limited_rotation(inertia_a, r_a, direction * share_a, share_a)
+                } else {
+                    Vec3::ZERO
+                };
+                let delivered = rotation.cross(r_a).dot(direction).clamp(0.0, share_a);
                 let position = world
                     .bodies
                     .position(body_a)
                     .ok_or(SdfContactCacheError::InvalidBody(body_a))?;
                 if !world
                     .bodies
-                    .set_position(body_a, position - normal * share_a)
+                    .set_position(body_a, position + direction * (share_a - delivered))
                 {
                     return Err(SdfContactCacheError::InvalidBody(body_a));
                 }
-                // `theta = I^-1 (r x d)` is the rotation that moves the witness by
-                // `d`, so the rotational half removes its own share of the overlap
-                // instead of duplicating the translational half.
-                if spinning {
+                if rotation != Vec3::ZERO {
                     accumulate_rotation(
                         &mut self.position_bodies,
                         &mut self.position_rotations,
                         body_a,
-                        limited_rotation(inertia_a, r_a, -normal * share_a, share_a),
+                        rotation,
                     );
                 }
             }
             if share_b > 0.0 {
+                // One body owns one displacement, so the pair of channel effects
+                // at its witness must add up to `share_b` -- not up to 1.5x it.
+                // The first cut charged the whole share to the translation and
+                // then *also* rotated, which pushes a manifold apart by up to 1.5x
+                // the overlap it was asked to remove; gravity re-closes it and the
+                // residue is the lean and the creep the stack test measures.
+                // So the rotation is asked for first, whatever it actually
+                // delivers at the witness is measured, and the translation carries
+                // only the remainder. That is exact under the position clamp: an
+                // angular channel that carries most of the correction leaves a
+                // small translation, and one the clamp chokes leaves it all.
+                let direction = normal;
+                let rotation = if spinning {
+                    limited_rotation(inertia_b, r_b, direction * share_b, share_b)
+                } else {
+                    Vec3::ZERO
+                };
+                let delivered = rotation.cross(r_b).dot(direction).clamp(0.0, share_b);
                 let position = world
                     .bodies
                     .position(body_b)
                     .ok_or(SdfContactCacheError::InvalidBody(body_b))?;
                 if !world
                     .bodies
-                    .set_position(body_b, position + normal * share_b)
+                    .set_position(body_b, position + direction * (share_b - delivered))
                 {
                     return Err(SdfContactCacheError::InvalidBody(body_b));
                 }
-                if spinning {
+                if rotation != Vec3::ZERO {
                     accumulate_rotation(
                         &mut self.position_bodies,
                         &mut self.position_rotations,
                         body_b,
-                        limited_rotation(inertia_b, r_b, normal * share_b, share_b),
+                        rotation,
                     );
                 }
             }
@@ -3098,6 +3501,7 @@ impl SdfContactCache {
                 }
                 turn_body(world, body, rotation)?;
                 report.max_rotation_rad = report.max_rotation_rad.max(rotation.length());
+                report.orientation_position_rad += rotation.length();
             }
         }
         Ok(corrected)
@@ -3163,7 +3567,12 @@ impl SdfContactCache {
         dt: f32,
         report: &mut SdfContactSolveReport,
     ) -> Result<(), SdfContactCacheError> {
-        if !self.solver.orientation.enabled {
+        // The velocity half of the channel is ablatable on its own: with it off
+        // the solve still removes overlap through the position passes, but an
+        // angular velocity the impulses produced no longer turns the pose. That is
+        // the control which says how much of a stack's lean the velocity level
+        // alone is responsible for.
+        if !self.solver.orientation.enabled || !self.solver.orientation.velocity_integration {
             return Ok(());
         }
         let bodies = &mut self.rotation_bodies;
@@ -3210,7 +3619,9 @@ impl SdfContactCache {
                 return Err(SdfContactCacheError::InvalidBody(body));
             }
             report.orientation_bodies = report.orientation_bodies.saturating_add(1);
-            report.max_rotation_rad = report.max_rotation_rad.max((angular * dt).length());
+            let turn = (angular * dt).length();
+            report.max_rotation_rad = report.max_rotation_rad.max(turn);
+            report.orientation_velocity_rad += turn;
         }
         Ok(())
     }
@@ -3606,6 +4017,19 @@ struct SolvePoint {
     normal: Vec3,
     basis: [Vec3; 2],
     material: SdfContactMaterial,
+    /// Whether the tangential impulse must land on the anchored material point.
+    ///
+    /// `false` keeps the tangential impulse on [`Self::point_a`] / [`Self::point_b`]
+    /// bit for bit, which is what makes the anchors-off configuration a valid
+    /// control for the ablation.
+    tangent_anchored: bool,
+    /// Anchor lever of body A written back to the record when [`Self::reanchored`]
+    /// is set, in the local frame of body A.
+    anchor_a: Vec3,
+    /// Anchor lever of body B, in the local frame of body B.
+    anchor_b: Vec3,
+    /// Whether this point's anchor was (re)written this solve.
+    reanchored: bool,
     movable_a: bool,
     movable_b: bool,
     mass_normal: f32,
@@ -3873,6 +4297,111 @@ fn planned_work(
         .ok_or(SdfContactCacheError::ArithmeticOverflow)
 }
 
+/// Levers one contact uses this solve, and the anchor to persist for it.
+///
+/// The normal channel always acts on the witness the narrow phase reported,
+/// because that is the point the overlap was measured at; only the tangential
+/// channel is anchored. Applying the *normal* impulse at a displaced anchor was
+/// the first cut of this channel and it measurably hurt: the support line of a
+/// box moves with the anchor while gravity pulls on the box, which turns the
+/// stack and creeps it sideways. The friction impulse is different — it acts on a
+/// material point of the real surface, and holding it in the body frame is
+/// exactly the property that stops a resting stack from creeping.
+#[derive(Clone, Copy, Debug)]
+struct AnchorLevers {
+    /// Lever from the centre of body A to the tick's witness.
+    r_a: Vec3,
+    /// Lever from the centre of body B to the tick's witness.
+    r_b: Vec3,
+    /// Lever from the centre of body A to the anchored material point.
+    ///
+    /// Equal to [`Self::r_a`] whenever the anchor is not in use, so the disabled
+    /// path keeps the exact float value of the narrow phase and stays
+    /// bit-identical to the solver without the channel.
+    tangent_r_a: Vec3,
+    /// Lever from the centre of body B to the anchored material point.
+    tangent_r_b: Vec3,
+    /// Whether the tangential channel must act on the anchored levers.
+    tangent_anchored: bool,
+    /// Lever of the anchor in the local frame of body A.
+    anchor_a: Vec3,
+    /// Lever of the anchor in the local frame of body B.
+    anchor_b: Vec3,
+    /// Whether the anchor must be written back to the record.
+    reanchored: bool,
+}
+
+/// Resolves the levers of one contact, following the persisted anchor when it is still valid.
+///
+/// The witness the narrow phase reports is a *fresh* point of the contact patch
+/// every tick, so a tangential impulse that anchors to it anchors to a slightly
+/// different material point each time and leaves a residual torque about the
+/// patch. The persisted anchor is stored in the local frame of each body, so it
+/// follows translation and rotation exactly and only has to be re-derived when
+/// the world-space anchor has drifted away from the witness by more than
+/// [`SdfAnchorConfig::reanchor_threshold_m`].
+///
+/// The drift is measured in world space against the tick's witness, because that
+/// is the only place the two frames can actually disagree.
+fn anchor_levers(
+    config: SdfAnchorConfig,
+    record: &SdfPersistentContact,
+    position_a: Vec3,
+    position_b: Vec3,
+    orientation_a: Quat,
+    orientation_b: Quat,
+) -> AnchorLevers {
+    let witness_a = record.point_a - position_a;
+    let witness_b = record.point_b - position_b;
+    if !config.enabled {
+        // The control: the tangential channel acts on the fresh witness, exactly
+        // as before the channel existed. Nothing is written back, so a record that
+        // was anchored by an earlier tick keeps its (now unused) anchor.
+        return AnchorLevers {
+            r_a: witness_a,
+            r_b: witness_b,
+            tangent_r_a: witness_a,
+            tangent_r_b: witness_b,
+            tangent_anchored: false,
+            anchor_a: record.anchor_a,
+            anchor_b: record.anchor_b,
+            reanchored: false,
+        };
+    }
+    if record.anchored {
+        let tangent_r_a = orientation_a * record.anchor_a;
+        let tangent_r_b = orientation_b * record.anchor_b;
+        let drift = (tangent_r_a - witness_a)
+            .length()
+            .max((tangent_r_b - witness_b).length());
+        if drift <= config.reanchor_threshold_m {
+            return AnchorLevers {
+                r_a: witness_a,
+                r_b: witness_b,
+                tangent_r_a,
+                tangent_r_b,
+                tangent_anchored: true,
+                anchor_a: record.anchor_a,
+                anchor_b: record.anchor_b,
+                reanchored: false,
+            };
+        }
+    }
+    // Either the contact is new or the witness walked away from the anchor far
+    // enough that the two no longer describe the same material point. Both cases
+    // anchor on the witness of this tick.
+    AnchorLevers {
+        r_a: witness_a,
+        r_b: witness_b,
+        tangent_r_a: witness_a,
+        tangent_r_b: witness_b,
+        tangent_anchored: true,
+        anchor_a: orientation_a.inverse() * witness_a,
+        anchor_b: orientation_b.inverse() * witness_b,
+        reanchored: true,
+    }
+}
+
 fn build_solve_point(
     world: &PhysicsWorld,
     record: &SdfPersistentContact,
@@ -3935,8 +4464,20 @@ fn build_solve_point(
         return Err(SdfContactCacheError::NonFiniteState(body_b));
     }
 
-    let r_a = record.point_a - position_a;
-    let r_b = record.point_b - position_b;
+    let levers = anchor_levers(
+        config.anchor,
+        record,
+        position_a,
+        position_b,
+        orientation_a,
+        orientation_b,
+    );
+    let r_a = levers.r_a;
+    let r_b = levers.r_b;
+    // The tangential channel solves its effective mass with the anchored lever,
+    // because that is where its impulse will actually land.
+    let tangent_r_a = levers.tangent_r_a;
+    let tangent_r_b = levers.tangent_r_b;
     let inertia_a = inverse_inertia_world(orientation_a, properties_a.inv_inertia);
     let inertia_b = inverse_inertia_world(orientation_b, properties_b.inv_inertia);
     let basis = tangent_basis(record.normal);
@@ -3955,8 +4496,8 @@ fn build_solve_point(
             properties_b.inv_mass,
             inertia_a,
             inertia_b,
-            r_a,
-            r_b,
+            tangent_r_a,
+            tangent_r_b,
             basis[0],
         ),
         effective_mass(
@@ -3964,8 +4505,8 @@ fn build_solve_point(
             properties_b.inv_mass,
             inertia_a,
             inertia_b,
-            r_a,
-            r_b,
+            tangent_r_a,
+            tangent_r_b,
             basis[1],
         ),
     ];
@@ -4034,13 +4575,19 @@ fn build_solve_point(
         key: record.key,
         body_a,
         body_b,
+        // The normal impulse acts on the witness, which is where the overlap was
+        // measured; the tangential impulse acts on the anchored material point.
         point_a: record.point_a,
         point_b: record.point_b,
         r_a,
         r_b,
+        tangent_anchored: levers.tangent_anchored,
         normal: record.normal,
         basis,
         material: record.material,
+        anchor_a: levers.anchor_a,
+        anchor_b: levers.anchor_b,
+        reanchored: levers.reanchored,
         movable_a,
         movable_b,
         mass_normal,
@@ -4104,6 +4651,12 @@ fn turn_body(
 }
 
 fn relative_velocity(world: &PhysicsWorld, point: &SolvePoint) -> Vec3 {
+    relative_velocity_at(world, point, point.r_a, point.r_b)
+}
+
+/// Relative velocity with explicit levers, so the same formula serves the witness
+/// frame of the normal channel and the anchor frame of the tangential one.
+fn relative_velocity_at(world: &PhysicsWorld, point: &SolvePoint, r_a: Vec3, r_b: Vec3) -> Vec3 {
     let linear_a = world
         .bodies
         .linear_velocity(point.body_a)
@@ -4120,7 +4673,7 @@ fn relative_velocity(world: &PhysicsWorld, point: &SolvePoint) -> Vec3 {
         .bodies
         .angular_velocity(point.body_b)
         .unwrap_or_default();
-    linear_b + angular_b.cross(point.r_b) - linear_a - angular_a.cross(point.r_a)
+    linear_b + angular_b.cross(r_b) - linear_a - angular_a.cross(r_a)
 }
 
 fn apply_solve_impulse(
@@ -4129,19 +4682,54 @@ fn apply_solve_impulse(
     normal_impulse: f32,
     tangent_impulse: [f32; 2],
 ) -> Result<(), SdfContactCacheError> {
-    let impulse = point.normal * normal_impulse
-        + point.basis[0] * tangent_impulse[0]
-        + point.basis[1] * tangent_impulse[1];
-    if point.movable_b && !world.apply_impulse(point.body_b, impulse, point.point_b) {
-        return Err(SdfContactCacheError::SolverImpulseRejected(point.body_b));
+    if !point.tangent_anchored {
+        let impulse = point.normal * normal_impulse
+            + point.basis[0] * tangent_impulse[0]
+            + point.basis[1] * tangent_impulse[1];
+        if point.movable_b && !world.apply_impulse(point.body_b, impulse, point.point_b) {
+            return Err(SdfContactCacheError::SolverImpulseRejected(point.body_b));
+        }
+        if point.movable_a && !world.apply_impulse(point.body_a, -impulse, point.point_a) {
+            return Err(SdfContactCacheError::SolverImpulseRejected(point.body_a));
+        }
+        return Ok(());
     }
-    if point.movable_a && !world.apply_impulse(point.body_a, -impulse, point.point_a) {
+    // The anchored point is carried in the body frame and rebuilt from the pose it
+    // is applied with. That is the whole point of the channel: a position pass
+    // between two velocity sweeps turns the bodies, so a world point frozen when
+    // the solve points were built would no longer sit on the surface it belongs to.
+    let normal = point.normal * normal_impulse;
+    let tangential = point.basis[0] * tangent_impulse[0] + point.basis[1] * tangent_impulse[1];
+    let Some(position_a) = world.bodies.position(point.body_a) else {
+        return Err(SdfContactCacheError::InvalidBody(point.body_a));
+    };
+    let Some(orientation_a) = world.bodies.orientation(point.body_a) else {
+        return Err(SdfContactCacheError::InvalidBody(point.body_a));
+    };
+    let tangent_a = position_a + orientation_a * point.anchor_a;
+    if point.movable_b {
+        let Some(position_b) = world.bodies.position(point.body_b) else {
+            return Err(SdfContactCacheError::InvalidBody(point.body_b));
+        };
+        let Some(orientation_b) = world.bodies.orientation(point.body_b) else {
+            return Err(SdfContactCacheError::InvalidBody(point.body_b));
+        };
+        let tangent_b = position_b + orientation_b * point.anchor_b;
+        if !world.apply_impulse(point.body_b, normal, point.point_b)
+            || !world.apply_impulse(point.body_b, tangential, tangent_b)
+        {
+            return Err(SdfContactCacheError::SolverImpulseRejected(point.body_b));
+        }
+    }
+    if point.movable_a
+        && (!world.apply_impulse(point.body_a, -normal, point.point_a)
+            || !world.apply_impulse(point.body_a, -tangential, tangent_a))
+    {
         return Err(SdfContactCacheError::SolverImpulseRejected(point.body_a));
     }
     Ok(())
 }
 
-/// Returns the relative angular velocity `ω_b - ω_a` of one contact point.
 fn relative_angular_velocity(world: &PhysicsWorld, point: &SolvePoint) -> Vec3 {
     let angular_a = world
         .bodies

@@ -207,6 +207,17 @@ pub struct SdfOrientationConfig {
     /// `false` reproduces the v0.2.0 behaviour exactly: the velocity level still
     /// produces angular velocity, but the orientation never changes.
     pub enabled: bool,
+    /// Whether the velocity level of the solve advances the orientation.
+    ///
+    /// This is the first half of the channel: every tick, each movable body with
+    /// a solved contact turns by `omega * dt`. It is separate from
+    /// [`Self::max_position_angle_rad`] (the second half, the rotational position
+    /// correction) so an ablation can switch one half off and measure what the
+    /// other contributes. With both halves off the pose is frozen, which is what
+    /// [`Self::enabled`]` == false` already does; enabling this switch without the
+    /// other one keeps a body from settling onto a face but lets the velocity
+    /// level produce angular momentum, which is only useful as a control.
+    pub velocity_integration: bool,
     /// Hard cap on the bodies one solve may rotate, checked before the first write.
     ///
     /// The solver integrates one orientation per *distinct movable body* that has a
@@ -228,6 +239,7 @@ impl SdfOrientationConfig {
     /// The v0.2.0 behaviour: orientations never change.
     pub const DISABLED: Self = Self {
         enabled: false,
+        velocity_integration: false,
         max_bodies: 0,
         max_position_angle_rad: 0.0,
     };
@@ -235,6 +247,7 @@ impl SdfOrientationConfig {
     /// The shipped configuration: rotation on, bounded by a body budget and an angle cap.
     pub const ENABLED: Self = Self {
         enabled: true,
+        velocity_integration: true,
         max_bodies: 4096,
         max_position_angle_rad: SDF_ORIENTATION_MAX_POSITION_ANGLE_RAD,
     };
@@ -246,11 +259,23 @@ impl SdfOrientationConfig {
     ) -> Result<Self, SdfContactCacheError> {
         let config = Self {
             enabled: true,
+            velocity_integration: true,
             max_bodies,
             max_position_angle_rad,
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// Switches the velocity-level half of the channel on or off.
+    ///
+    /// The positional half keeps its own angle cap, so the two halves can be
+    /// ablated independently for measurement. See
+    /// [`Self::velocity_integration`].
+    #[must_use]
+    pub const fn with_velocity_integration(mut self, enabled: bool) -> Self {
+        self.velocity_integration = enabled;
+        self
     }
 
     /// Checks the budget and the angle cap; a disabled channel is always valid.
