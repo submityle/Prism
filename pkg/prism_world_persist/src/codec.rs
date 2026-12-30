@@ -194,6 +194,19 @@ fn unframe_prefix(bytes: &[u8], expected_kind: u8) -> Result<(&[u8], usize), Cod
     Ok((payload, reader.position))
 }
 
+/// Encodes the canonical payload of one materialized state.
+///
+/// The payload is exactly the state body embedded in a snapshot frame: object
+/// count, then every object in ascending id order with its fields in ascending
+/// id order. Hashing this payload therefore identifies the state itself, not the
+/// frame that happens to carry it, and re-encoding an identical state always
+/// produces identical bytes.
+pub(crate) fn encode_state_payload(state: &WorldState) -> Result<Vec<u8>, CodecError> {
+    let mut payload = Vec::new();
+    write_state(&mut payload, state)?;
+    Ok(payload)
+}
+
 fn write_state(output: &mut Vec<u8>, state: &WorldState) -> Result<(), CodecError> {
     put_count(output, state.len())?;
     for (object, object_state) in state.iter() {
@@ -272,7 +285,7 @@ pub(crate) fn read_delta(reader: &mut Reader<'_>) -> Result<OverrideDelta, Codec
     OverrideDelta::new(changes).map_err(CodecError::InvalidDelta)
 }
 
-fn write_value(output: &mut Vec<u8>, value: &OverrideValue) -> Result<(), CodecError> {
+pub(crate) fn write_value(output: &mut Vec<u8>, value: &OverrideValue) -> Result<(), CodecError> {
     value.validate().map_err(CodecError::InvalidValue)?;
     output.push(value.tag());
     match value {
@@ -289,7 +302,7 @@ fn write_value(output: &mut Vec<u8>, value: &OverrideValue) -> Result<(), CodecE
     Ok(())
 }
 
-fn read_value(reader: &mut Reader<'_>) -> Result<OverrideValue, CodecError> {
+pub(crate) fn read_value(reader: &mut Reader<'_>) -> Result<OverrideValue, CodecError> {
     let tag = reader.u8()?;
     match tag {
         1 => Ok(OverrideValue::Integer(reader.u64()? as i64)),
@@ -352,6 +365,11 @@ impl<'a> Reader<'a> {
         let value = &self.bytes[self.position..end];
         self.position = end;
         Ok(value)
+    }
+
+    /// Returns the number of bytes consumed so far.
+    pub(crate) const fn position(&self) -> usize {
+        self.position
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8, CodecError> {

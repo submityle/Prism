@@ -35,6 +35,7 @@ mod log;
 mod persistent;
 mod scene;
 mod scene_codec;
+mod snapshot_delta;
 mod timeline;
 mod types;
 
@@ -77,6 +78,11 @@ pub use scene::{
 pub use scene_codec::{
     decode_checkpoint_bundle, decode_scene_frame, encode_scene_frame, CheckpointBundle,
 };
+pub use snapshot_delta::{
+    state_hash, DeltaBudget, ObjectDelta, SnapshotDelta, SnapshotDeltaError, DELTA_MAGIC,
+    DELTA_VERSION, MAX_DELTA_BYTES, MAX_DELTA_CHAIN, MAX_DELTA_DECODE_WORK,
+    MAX_DELTA_RECOVERY_BYTES,
+};
 pub use timeline::{Snapshot, Timeline, TimelineError};
 pub use types::{
     ActorId, DeltaError, FieldId, FieldOverride, LogicalClock, ObjectState, OverrideDelta,
@@ -94,3 +100,7 @@ mod durable_tests;
 #[cfg(all(test, feature = "std"))]
 #[path = "../text/unit/scene_tests.rs"]
 mod scene_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[path = "../text/unit/snapshot_delta_tests.rs"]
+mod snapshot_delta_tests;

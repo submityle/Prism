@@ -224,8 +224,8 @@ fn checkpoint_replays_only_the_journal_tail_after_reopen() {
     assert_eq!(reopened.state(), &full);
 }
 
-/// Invariant: saving prunes outside a two-generation window, leaves no
-/// temporary file behind, and the newest generation wins on load.
+/// Invariant: saving prunes every generation the committed chain cannot use,
+/// leaves no temporary file behind, and the newest generation wins on load.
 #[test]
 fn checkpoint_saves_rotate_generations_and_retain_the_previous_one() {
     let scratch = Scratch::new("rotate");
@@ -240,9 +240,11 @@ fn checkpoint_saves_rotate_generations_and_retain_the_previous_one() {
     drop(world);
 
     let names = entries(&scratch);
+    // g2 is written as a delta of g1 and g3 as a delta of g2, so g1 is the only
+    // complete state the chain can be replayed from and must survive pruning.
     assert!(
-        !names.iter().any(|name| name == "world.ckpt.g1"),
-        "the generation outside the rollback window is pruned: {names:?}"
+        names.iter().any(|name| name == "world.ckpt.g1"),
+        "the complete generation the chain is replayed from is retained: {names:?}"
     );
     assert!(names.iter().any(|name| name == "world.ckpt.g2"));
     assert!(names.iter().any(|name| name == "world.ckpt.g3"));

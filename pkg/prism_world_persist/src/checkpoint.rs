@@ -38,10 +38,11 @@ use crate::scene::{
     RestoredSceneResidency, SceneGenerationExpectation, SceneResidencySnapshot, SceneSegmentBudget,
     SceneSegmentError, SceneTemplatePresence,
 };
-use crate::scene_codec::{decode_checkpoint_bundle, encode_scene_frame};
+use crate::scene_codec::{decode_checkpoint_bundle, decode_scene_frame, encode_scene_frame};
+use crate::snapshot_delta::{SnapshotDelta, SnapshotDeltaError, DELTA_MAGIC};
 use crate::{
-    encode_snapshot, CodecError, FileJournal, JournalError, JournalRecovery, Snapshot, Timeline,
-    TimelineError, Transaction, WorldState,
+    encode_snapshot, CodecError, DeltaBudget, FileJournal, JournalError, JournalRecovery, Snapshot,
+    Timeline, TimelineError, Transaction, WorldState,
 };
 
 const MANIFEST_MAGIC: [u8; 4] = *b"PWCM";
@@ -92,6 +93,8 @@ pub enum CheckpointFallback {
     InvalidSceneSegment,
     /// The scene segment covered a sequence the snapshot frame did not claim.
     SceneSequenceMismatch,
+    /// A generation in the delta chain was damaged or inconsistent.
+    DeltaCorrupt,
 }
 
 /// Details about a checkpoint generation that was skipped during recovery.
@@ -190,6 +193,8 @@ pub enum CheckpointError {
     Replay(TimelineError),
     /// The scene segment could not be encoded, validated, or restored.
     Scene(SceneSegmentError),
+    /// An incremental generation or its chain was rejected.
+    Delta(SnapshotDeltaError),
 }
 
 impl fmt::Display for CheckpointError {
@@ -216,6 +221,7 @@ impl fmt::Display for CheckpointError {
             ),
             Self::Replay(error) => write!(formatter, "checkpoint replay error: {error:?}"),
             Self::Scene(error) => write!(formatter, "checkpoint scene error: {error}"),
+            Self::Delta(error) => write!(formatter, "checkpoint delta error: {error}"),
         }
     }
 }
@@ -260,6 +266,12 @@ impl From<SceneSegmentError> for CheckpointError {
     }
 }
 
+impl From<SnapshotDeltaError> for CheckpointError {
+    fn from(error: SnapshotDeltaError) -> Self {
+        Self::Delta(error)
+    }
+}
+
 /// Fail-closed limits applied while recovering a checkpointed world.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveryBudget {
@@ -295,6 +307,7 @@ pub struct CheckpointStore {
     base: PathBuf,
     max_bytes: u64,
     scene_budget: SceneSegmentBudget,
+    delta_budget: DeltaBudget,
 }
 
 impl CheckpointStore {
@@ -304,6 +317,7 @@ impl CheckpointStore {
             base: base.into(),
             max_bytes: MAX_CHECKPOINT_BYTES,
             scene_budget: SceneSegmentBudget::DEFAULT,
+            delta_budget: DeltaBudget::default_limits(),
         }
     }
 
@@ -313,6 +327,7 @@ impl CheckpointStore {
             base: base.into(),
             max_bytes,
             scene_budget: SceneSegmentBudget::DEFAULT,
+            delta_budget: DeltaBudget::default_limits(),
         }
     }
 
@@ -334,6 +349,17 @@ impl CheckpointStore {
     /// Returns a store with a different scene-segment budget.
     pub fn with_scene_budget(mut self, budget: SceneSegmentBudget) -> Self {
         self.scene_budget = budget;
+        self
+    }
+
+    /// Returns the incremental-encoding budget applied to saves and loads.
+    pub const fn delta_budget(&self) -> DeltaBudget {
+        self.delta_budget
+    }
+
+    /// Returns a store with a different incremental-encoding budget.
+    pub const fn with_delta_budget(mut self, budget: DeltaBudget) -> Self {
+        self.delta_budget = budget;
         self
     }
 
@@ -365,11 +391,61 @@ impl CheckpointStore {
     }
 
     /// Encodes, validates, and commits one generation.
+    ///
+    /// The generation is incremental when the previously committed generation
+    /// can still be reconstructed and its chain has room for one more link;
+    /// otherwise it is a complete snapshot, which is also what a first save and
+    /// every `max_chain` overflow produces. Every budget is checked before the
+    /// checkpoint directory is touched, and pruning runs before the write with a
+    /// keep set that includes everything the new file depends on, so a rejected
+    /// save leaves the committed checkpoint and its chain exactly as they were.
     fn commit(
         &self,
         snapshot: &Snapshot,
         scene: Option<&SceneResidencySnapshot>,
     ) -> Result<u64, CheckpointError> {
+        // The complete encoding is only built when this generation needs it: an
+        // incremental generation never materializes the whole world, which is the
+        // point of the write-amplification change.
+        let existing = self.scan_generations()?;
+        let committed = match self.read_manifest()? {
+            ManifestRead::Valid(manifest) if existing.contains(&manifest.generation) => {
+                Some(manifest)
+            }
+            _ => None,
+        };
+        let generation = self.next_generation()?;
+        let previous = committed.map(|manifest| manifest.generation);
+        let (bytes, keep) = match self.incremental_plan(generation, committed, snapshot, scene)? {
+            Some(plan) => plan.into_parts(),
+            None => (
+                self.encode_generation(snapshot, scene)?,
+                self.full_keep(generation, previous),
+            ),
+        };
+        fs::create_dir_all(self.parent_directory())?;
+        self.prune_keep(&keep)?;
+        let manifest = CheckpointManifest {
+            generation,
+            sequence: snapshot.sequence(),
+            bytes_len: bytes.len() as u64,
+            bytes_crc32: checksum32(&bytes),
+        };
+        write_atomic(&self.generation_path(generation), &bytes)?;
+        write_atomic(&self.manifest_path(), &manifest.encode())?;
+        Ok(generation)
+    }
+
+    /// Encodes one complete generation: the snapshot frame plus its scene part.
+    ///
+    /// The scene must share the snapshot sequence and the whole file must fit
+    /// the generation byte budget, so an unacceptable generation is refused
+    /// before anything is written.
+    fn encode_generation(
+        &self,
+        snapshot: &Snapshot,
+        scene: Option<&SceneResidencySnapshot>,
+    ) -> Result<Vec<u8>, CheckpointError> {
         let mut bytes = encode_snapshot(snapshot)?;
         if let Some(scene) = scene {
             if scene.sequence() != snapshot.sequence() {
@@ -389,18 +465,140 @@ impl CheckpointStore {
                 max: self.max_bytes,
             });
         }
-        fs::create_dir_all(self.parent_directory())?;
+        Ok(bytes)
+    }
+
+    /// Builds an incremental generation when the delta budgets allow one.
+    ///
+    /// Returns `None` when a complete snapshot is required: there is no
+    /// committed generation to diff against, the committed generation cannot be
+    /// reconstructed, or its chain is already at `max_chain` links. A chain
+    /// overflow is therefore a normal full generation, never a failed save.
+    fn incremental_plan(
+        &self,
+        generation: u64,
+        committed: Option<CheckpointManifest>,
+        snapshot: &Snapshot,
+        scene: Option<&SceneResidencySnapshot>,
+    ) -> Result<Option<IncrementalPlan>, CheckpointError> {
+        let Some(committed) = committed else {
+            return Ok(None);
+        };
+        let base_generation = committed.generation;
+        if base_generation >= generation {
+            return Ok(None);
+        }
+        let reconstruction = match self.reconstruct(base_generation, Some(committed), u64::MAX) {
+            Ok(Ok(reconstruction)) => reconstruction,
+            // A damaged or truncated chain, or one that lost its base, is
+            // repaired by writing a complete generation instead of failing the
+            // save: the new file does not depend on the old bytes at all.
+            Ok(Err(_)) | Err(CheckpointError::Delta(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let links = reconstruction.delta_links();
+        if links >= self.delta_budget.max_chain() {
+            return Ok(None);
+        }
+        let delta = SnapshotDelta::between(base_generation, reconstruction.snapshot(), snapshot)?;
+        let mut bytes = delta.encode()?;
+        if let Some(scene) = scene {
+            if scene.sequence() != delta.target_sequence() {
+                return Err(CheckpointError::Scene(
+                    SceneSegmentError::SequenceMismatch {
+                        scene: scene.sequence(),
+                        checkpoint: delta.target_sequence(),
+                    },
+                ));
+            }
+            bytes.extend_from_slice(&encode_scene_frame(scene, self.scene_budget)?);
+        }
+        let length = bytes.len() as u64;
+        if length > self.delta_budget.max_bytes() {
+            return Err(CheckpointError::Delta(SnapshotDeltaError::DeltaTooLarge {
+                bytes: length,
+                max: self.delta_budget.max_bytes(),
+            }));
+        }
+        if length > self.max_bytes {
+            return Err(CheckpointError::SnapshotTooLarge {
+                bytes: length,
+                max: self.max_bytes,
+            });
+        }
+        let mut keep = reconstruction.chain().to_vec();
+        keep.push(generation);
+        keep.sort_unstable();
+        keep.dedup();
+        Ok(Some(IncrementalPlan { bytes, keep }))
+    }
+
+    /// Returns the generations to keep when `generation` is written in full.
+    ///
+    /// The window is the committed generation plus its rollback predecessor, so
+    /// a torn or bit-flipped newest generation still has a complete fallback.
+    fn full_keep(&self, generation: u64, previous: Option<u64>) -> Vec<u64> {
+        let mut keep = Vec::with_capacity(RETAINED_GENERATIONS as usize);
+        if RETAINED_GENERATIONS > 1
+            && let Some(previous) = previous
+        {
+            keep.push(previous);
+        }
+        keep.push(generation);
+        keep.sort_unstable();
+        keep.dedup();
+        keep
+    }
+
+    /// Folds the committed delta chain into a single complete generation.
+    ///
+    /// The rewritten file is exactly the bytes [`Self::save`] would write for the
+    /// recovered state, so a compacted checkpoint and a directly written one are
+    /// byte-identical for the same state. Returns `None` when no checkpoint
+    /// exists yet, and the new generation number otherwise.
+    pub fn compact(&self) -> Result<Option<u64>, CheckpointError> {
+        let Some(loaded) = self.load()? else {
+            return Ok(None);
+        };
+        let snapshot = loaded.snapshot().clone();
+        let scene = loaded.scene().cloned();
+        let bytes = self.encode_generation(&snapshot, scene.as_ref())?;
         let generation = self.next_generation()?;
-        self.prune_before(generation)?;
+        fs::create_dir_all(self.parent_directory())?;
+        self.prune_keep(&[generation])?;
         let manifest = CheckpointManifest {
             generation,
             sequence: snapshot.sequence(),
-            bytes_len: length,
+            bytes_len: bytes.len() as u64,
             bytes_crc32: checksum32(&bytes),
         };
         write_atomic(&self.generation_path(generation), &bytes)?;
         write_atomic(&self.manifest_path(), &manifest.encode())?;
-        Ok(generation)
+        Ok(Some(generation))
+    }
+
+    /// Compacts the chain and reloads the world from the single full generation.
+    ///
+    /// This is the path a maintenance task takes: after it returns, the
+    /// checkpoint directory holds one complete generation and no delta links, so
+    /// recovery needs no reconstruction. Returns `None` when no checkpoint
+    /// exists yet.
+    pub fn rebuild(&self) -> Result<Option<LoadedCheckpoint>, CheckpointError> {
+        let Some(generation) = self.compact()? else {
+            return Ok(None);
+        };
+        match self.reconstruct(generation, None, u64::MAX)? {
+            Ok(reconstruction) => {
+                let (snapshot, scene) = reconstruction.into_parts();
+                Ok(Some(LoadedCheckpoint {
+                    snapshot,
+                    scene,
+                    generation,
+                    rollback: None,
+                }))
+            }
+            Err(reason) => Err(CheckpointError::NoValidCheckpoint { generation, reason }),
+        }
     }
 
     /// Loads the newest complete generation.
@@ -461,16 +659,17 @@ impl CheckpointStore {
                 }
                 _ => None,
             };
-            match self.read_generation(generation, expected, sequence_limit)? {
-                Ok(decoded) => {
+            match self.reconstruct(generation, expected, sequence_limit)? {
+                Ok(reconstruction) => {
                     let skipped = start.saturating_sub(generation);
                     let rollback = reason.map(|reason| CheckpointRollback {
                         reason,
                         skipped_generations: skipped,
                     });
+                    let (snapshot, scene) = reconstruction.into_parts();
                     return Ok(Some(LoadedCheckpoint {
-                        snapshot: decoded.snapshot,
-                        scene: decoded.scene,
+                        snapshot,
+                        scene,
                         generation,
                         rollback,
                     }));
@@ -503,11 +702,15 @@ impl CheckpointStore {
             .ok_or(CheckpointError::GenerationExhausted)
     }
 
-    /// Removes generations outside the retained rollback window.
-    fn prune_before(&self, generation: u64) -> Result<(), CheckpointError> {
+    /// Removes every generation outside `keep`.
+    ///
+    /// The keep set always contains the committed generation and the whole
+    /// chain it needs, so pruning can never delete a file a load would require:
+    /// a delta generation keeps its base, its base keeps its own base, and the
+    /// rollback predecessor keeps its chain as well.
+    fn prune_keep(&self, keep: &[u64]) -> Result<(), CheckpointError> {
         for existing in self.scan_generations()? {
-            let keep_from = generation.saturating_sub(RETAINED_GENERATIONS - 1);
-            if existing >= keep_from {
+            if keep.contains(&existing) {
                 continue;
             }
             match fs::remove_file(self.generation_path(existing)) {
@@ -519,13 +722,11 @@ impl CheckpointStore {
         Ok(())
     }
 
-    /// Validates one generation against the optional manifest entry.
-    fn read_generation(
+    /// Reads one generation file, enforcing the generation byte budget first.
+    fn read_generation_bytes(
         &self,
         generation: u64,
-        expected: Option<CheckpointManifest>,
-        sequence_limit: u64,
-    ) -> Result<Result<LoadedGeneration, CheckpointFallback>, CheckpointError> {
+    ) -> Result<Result<Vec<u8>, CheckpointFallback>, CheckpointError> {
         let path = self.generation_path(generation);
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
@@ -537,12 +738,65 @@ impl CheckpointStore {
         if metadata.len() > self.max_bytes {
             return Ok(Err(CheckpointFallback::Oversized));
         }
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Ok(bytes)),
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Ok(Err(CheckpointFallback::MissingSnapshot));
+                Ok(Err(CheckpointFallback::MissingSnapshot))
             }
-            Err(error) => return Err(CheckpointError::Io(error)),
+            Err(error) => Err(CheckpointError::Io(error)),
+        }
+    }
+
+    /// Classifies one generation file as a complete snapshot or a delta.
+    ///
+    /// The marker decides the layout, so an older directory that holds only
+    /// `PWP1` generations keeps decoding through the unchanged bundle path and
+    /// an incremental generation is never guessed at from its length.
+    fn parse_generation(&self, bytes: &[u8]) -> Result<GenerationFrame, CheckpointFallback> {
+        if bytes.starts_with(&DELTA_MAGIC) {
+            let (delta, consumed) = SnapshotDelta::decode_prefix(bytes)
+                .map_err(|_| CheckpointFallback::DeltaCorrupt)?;
+            let scene = if consumed < bytes.len() {
+                match decode_scene_frame(&bytes[consumed..], self.scene_budget) {
+                    Ok(scene) => Some(scene),
+                    Err(_) => return Err(CheckpointFallback::InvalidSceneSegment),
+                }
+            } else {
+                None
+            };
+            return Ok(GenerationFrame::Delta { delta, scene });
+        }
+        let (snapshot, scene) = match decode_checkpoint_bundle(bytes, self.scene_budget) {
+            Ok(bundle) => bundle.into_parts(),
+            Err(SceneSegmentError::Codec(_)) => {
+                return Err(CheckpointFallback::InvalidEncoding);
+            }
+            Err(SceneSegmentError::SequenceMismatch { .. }) => {
+                return Err(CheckpointFallback::SceneSequenceMismatch);
+            }
+            Err(_) => return Err(CheckpointFallback::InvalidSceneSegment),
+        };
+        Ok(GenerationFrame::Full(LoadedGeneration { snapshot, scene }))
+    }
+
+    /// Reconstructs generation `generation` from disk, following its chain.
+    ///
+    /// A complete generation decodes directly. An incremental generation is
+    /// replayed from the nearest complete generation behind it, so the returned
+    /// state is the state the writer hashed, verified by the delta's own base
+    /// and target hashes. Damage inside the chain is a fallback (recovery should
+    /// try the previous complete generation), while a missing base is a hard
+    /// error: silently returning older data would hide real loss of committed
+    /// state.
+    fn reconstruct(
+        &self,
+        generation: u64,
+        expected: Option<CheckpointManifest>,
+        sequence_limit: u64,
+    ) -> Result<Result<Reconstruction, CheckpointFallback>, CheckpointError> {
+        let bytes = match self.read_generation_bytes(generation)? {
+            Ok(bytes) => bytes,
+            Err(fallback) => return Ok(Err(fallback)),
         };
         if let Some(manifest) = expected {
             if bytes.len() as u64 != manifest.bytes_len {
@@ -552,25 +806,156 @@ impl CheckpointStore {
                 return Ok(Err(CheckpointFallback::ChecksumMismatch));
             }
         }
-        let (snapshot, scene) = match decode_checkpoint_bundle(&bytes, self.scene_budget) {
-            Ok(bundle) => bundle.into_parts(),
-            Err(SceneSegmentError::Codec(_)) => {
-                return Ok(Err(CheckpointFallback::InvalidEncoding));
-            }
-            Err(SceneSegmentError::SequenceMismatch { .. }) => {
-                return Ok(Err(CheckpointFallback::SceneSequenceMismatch));
-            }
-            Err(_) => return Ok(Err(CheckpointFallback::InvalidSceneSegment)),
+        let frame = match self.parse_generation(&bytes) {
+            Ok(frame) => frame,
+            Err(fallback) => return Ok(Err(fallback)),
         };
-        if let Some(manifest) = expected
-            && snapshot.sequence() != manifest.sequence
-        {
-            return Ok(Err(CheckpointFallback::SequenceMismatch));
+        match frame {
+            GenerationFrame::Full(loaded) => {
+                if let Some(manifest) = expected
+                    && loaded.snapshot.sequence() != manifest.sequence
+                {
+                    return Ok(Err(CheckpointFallback::SequenceMismatch));
+                }
+                if loaded.snapshot.sequence() > sequence_limit {
+                    return Ok(Err(CheckpointFallback::AheadOfJournal));
+                }
+                Ok(Ok(Reconstruction {
+                    snapshot: loaded.snapshot,
+                    scene: loaded.scene,
+                    chain: vec![generation],
+                }))
+            }
+            GenerationFrame::Delta { delta, scene } => Ok(self.reconstruct_delta(
+                generation,
+                bytes.len() as u64,
+                delta,
+                scene,
+                sequence_limit,
+            )?),
         }
+    }
+
+    /// Replays one delta generation from the nearest complete generation behind it.
+    ///
+    /// The chain is read oldest-last: each link must name the generation before
+    /// it, so a link that points forward, repeats, or skips is treated as
+    /// corruption rather than followed. The four incremental budgets are
+    /// enforced while the chain is read and before any state is materialized.
+    fn reconstruct_delta(
+        &self,
+        generation: u64,
+        newest_len: u64,
+        newest: SnapshotDelta,
+        scene: Option<SceneResidencySnapshot>,
+        sequence_limit: u64,
+    ) -> Result<Result<Reconstruction, CheckpointFallback>, CheckpointError> {
+        let budget = self.delta_budget;
+        let mut stack: Vec<(u64, SnapshotDelta)> = vec![(generation, newest)];
+        let mut bytes_read = newest_len;
+        let mut work = 1 + stack[0].1.change_count() as u64;
+        let mut base = None;
+        while base.is_none() {
+            if stack.len() as u64 > budget.max_chain() {
+                return Err(CheckpointError::Delta(SnapshotDeltaError::ChainTooLong {
+                    generations: stack.len() as u64,
+                    max: budget.max_chain(),
+                }));
+            }
+            let index = stack.len() - 1;
+            let current = stack[index].0;
+            let base_generation = stack[index].1.base_generation();
+            let base_sequence = stack[index].1.base_sequence();
+            if base_generation == 0 || base_generation >= current {
+                return Ok(Err(CheckpointFallback::DeltaCorrupt));
+            }
+            if stack.iter().any(|(linked, _)| *linked == base_generation) {
+                return Ok(Err(CheckpointFallback::DeltaCorrupt));
+            }
+            let base_bytes = match self.read_generation_bytes(base_generation)? {
+                Ok(bytes) => bytes,
+                Err(CheckpointFallback::MissingSnapshot) => {
+                    return Err(CheckpointError::Delta(SnapshotDeltaError::MissingBase {
+                        generation: base_generation,
+                    }));
+                }
+                Err(fallback) => return Ok(Err(fallback)),
+            };
+            bytes_read = bytes_read.saturating_add(base_bytes.len() as u64);
+            if bytes_read > budget.max_recovery_bytes() {
+                return Err(CheckpointError::Delta(
+                    SnapshotDeltaError::RecoveryBytesExceeded {
+                        bytes: bytes_read,
+                        max: budget.max_recovery_bytes(),
+                    },
+                ));
+            }
+            let base_frame = match self.parse_generation(&base_bytes) {
+                Ok(frame) => frame,
+                Err(fallback) => return Ok(Err(fallback)),
+            };
+            match base_frame {
+                GenerationFrame::Full(loaded) => {
+                    if loaded.snapshot.sequence() != base_sequence {
+                        return Ok(Err(CheckpointFallback::DeltaCorrupt));
+                    }
+                    if work > budget.max_decode_work() {
+                        return Err(CheckpointError::Delta(
+                            SnapshotDeltaError::DecodeWorkExceeded {
+                                work,
+                                max: budget.max_decode_work(),
+                            },
+                        ));
+                    }
+                    base = Some((base_generation, loaded));
+                }
+                GenerationFrame::Delta { delta, .. } => {
+                    work = work.saturating_add(1 + delta.change_count() as u64);
+                    if work > budget.max_decode_work() {
+                        return Err(CheckpointError::Delta(
+                            SnapshotDeltaError::DecodeWorkExceeded {
+                                work,
+                                max: budget.max_decode_work(),
+                            },
+                        ));
+                    }
+                    stack.push((base_generation, delta));
+                }
+            }
+        }
+        let Some((base_generation, loaded)) = base else {
+            return Ok(Err(CheckpointFallback::DeltaCorrupt));
+        };
+        let mut chain = vec![base_generation];
+        let mut state = loaded.snapshot.state().clone();
+        let mut sequence = loaded.snapshot.sequence();
+        for (delta_generation, delta) in stack.iter().rev() {
+            if delta.base_generation() != chain[chain.len() - 1]
+                || delta.base_sequence() != sequence
+            {
+                return Ok(Err(CheckpointFallback::DeltaCorrupt));
+            }
+            state = match delta.replay(&state) {
+                Ok(state) => state,
+                Err(_) => return Ok(Err(CheckpointFallback::DeltaCorrupt)),
+            };
+            sequence = delta.target_sequence();
+            chain.push(*delta_generation);
+        }
+        let snapshot = Snapshot::new(sequence, state);
         if snapshot.sequence() > sequence_limit {
             return Ok(Err(CheckpointFallback::AheadOfJournal));
         }
-        Ok(Ok(LoadedGeneration { snapshot, scene }))
+        if let Some(scene) = scene.as_ref()
+            && scene.sequence() != snapshot.sequence()
+        {
+            return Ok(Err(CheckpointFallback::SceneSequenceMismatch));
+        }
+        Ok(Ok(Reconstruction {
+            snapshot,
+            scene,
+            chain,
+        }))
     }
 
     /// Reads and validates the commit manifest.
@@ -927,6 +1312,63 @@ impl CheckpointManifest {
 struct LoadedGeneration {
     snapshot: Snapshot,
     scene: Option<SceneResidencySnapshot>,
+}
+
+/// One parsed generation file: a complete snapshot or one delta link.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum GenerationFrame {
+    /// A `PWP1` generation that decodes to a complete state on its own.
+    Full(LoadedGeneration),
+    /// A `PWDF` generation that only decodes relative to its base generation.
+    Delta {
+        /// The field-level changes against the base generation.
+        delta: SnapshotDelta,
+        /// The scene segment stored after the delta frame, when present.
+        scene: Option<SceneResidencySnapshot>,
+    },
+}
+
+/// A generation reconstructed from disk together with the chain it came from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Reconstruction {
+    snapshot: Snapshot,
+    scene: Option<SceneResidencySnapshot>,
+    chain: Vec<u64>,
+}
+
+impl Reconstruction {
+    /// Returns the reconstructed snapshot.
+    const fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Returns the generations read to produce it, oldest first.
+    fn chain(&self) -> &[u64] {
+        &self.chain
+    }
+
+    /// Returns how many delta links the chain holds.
+    fn delta_links(&self) -> u64 {
+        self.chain.len().saturating_sub(1) as u64
+    }
+
+    /// Splits the reconstruction into the snapshot and its scene segment.
+    fn into_parts(self) -> (Snapshot, Option<SceneResidencySnapshot>) {
+        (self.snapshot, self.scene)
+    }
+}
+
+/// One planned incremental write: its encoded bytes and the generations it needs.
+struct IncrementalPlan {
+    bytes: Vec<u8>,
+    keep: Vec<u64>,
+}
+
+impl IncrementalPlan {
+    /// Splits the plan into the bytes to write and the generations to keep.
+    fn into_parts(self) -> (Vec<u8>, Vec<u64>) {
+        (self.bytes, self.keep)
+    }
 }
 
 /// Outcome of reading the manifest file.
