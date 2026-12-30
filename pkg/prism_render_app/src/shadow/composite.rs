@@ -175,8 +175,17 @@ pub struct ShadowCascadeSlot {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct ShadowAreaSlot {
+    /// Index into the composite's area table (`lights.areas[i]`) that owns this
+    /// layer, or `u32::MAX` when the slot is unused.
+    ///
+    /// The ownership is stored here instead of in the light table's
+    /// `shape_kind.z` because the light table is uploaded incrementally: a
+    /// per-frame slot number written into it would defeat the change detection
+    /// that keeps the upload small, and the shader can find its own slot by
+    /// scanning eight uniform words, which costs no texture read.
+    pub light_index: u32,
     /// Array layer holding this emitter's depth map.
-    pub layer: f32,
+    pub layer: u32,
     /// `1.0` when the layer was rendered this frame, `0.0` otherwise.
     pub enabled: f32,
     /// World size of one texel, for the penumbra radius and normal offset.
@@ -185,9 +194,8 @@ pub struct ShadowAreaSlot {
     pub depth_bias: f32,
     /// World-space normal-offset distance.
     pub normal_bias: f32,
-    /// Light-space depth of the map's near plane, in world units.
-    pub depth_near: f32,
-    /// Light-space depth spanned by the map, in world units.
+    /// Light-space depth spanned by the map, in world units. The near plane is
+    /// the emitter plane, so depth `d` is the world distance `d * depth_span`.
     pub depth_span: f32,
     /// Emitter radius, which sets how wide the penumbra may grow.
     pub emitter_radius: f32,
@@ -197,7 +205,13 @@ impl ShadowAreaSlot {
     /// Light-space distance, in world units, of a normalised map depth.
     #[must_use]
     pub fn distance_of(&self, depth: f32) -> f32 {
-        self.depth_near + depth * self.depth_span
+        depth * self.depth_span
+    }
+
+    /// Whether this slot is the one `light_index` owns.
+    #[must_use]
+    pub const fn is_owned_by(&self, light_index: u32) -> bool {
+        self.light_index == light_index
     }
 }
 
@@ -254,12 +268,12 @@ impl ShadowUniforms {
                 _pad: 0.0,
             }; SHADOW_CASCADE_SLOTS],
             areas: [ShadowAreaSlot {
-                layer: 0.0,
+                light_index: u32::MAX,
+                layer: 0,
                 enabled: 0.0,
                 texel_world_size: 0.0,
                 depth_bias: 0.0,
                 normal_bias: 0.0,
-                depth_near: 0.0,
                 depth_span: 0.0,
                 emitter_radius: 0.0,
             }; AREA_SHADOW_SLOTS],
@@ -355,6 +369,109 @@ pub struct ShadowDirectional {
     pub cast_shadows: bool,
 }
 
+/// One area light, as the shadow planner needs it.
+///
+/// The planner only needs the emitter's plane and size: the map is an
+/// orthographic view straight down [`Self::emission_normal`], so the emitter's
+/// rectangle, disc or capsule outline never enters the projection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowAreaLight {
+    /// Emitter centre in world space.
+    pub center: Vec3,
+    /// Direction the emitter radiates toward (the rect/disc normal, or the
+    /// capsule's axis of propagation).
+    pub emission_normal: Vec3,
+    /// Radius used both to size the map's reach and to grow the penumbra.
+    pub emitter_radius: f32,
+    /// Higher wins when more lights ask for a layer than the atlas has room for.
+    pub importance: f32,
+    /// Whether this light asked for a shadow map.
+    pub cast_shadows: bool,
+}
+
+/// How far an area map reaches, as a multiple of the emitter radius.
+///
+/// The reach is a *policy* number, not a derived one: an area map is a small
+/// slab around its emitter, and a receiver past the reach is reported
+/// unshadowed rather than sampled against a map that cannot see it. Eight
+/// radii covers the falloff region of a physically sized emitter (a 1 m wide
+/// window lights the floor several metres away) while keeping a texel at 1024
+/// resolution small enough for the penumbra kernel to be meaningful.
+pub const AREA_SHADOW_REACH_SCALE: f32 = 8.0;
+
+/// Smallest emitter radius the planner will build a map for.
+///
+/// A point-like emitter that still asked for area soft shadows would otherwise
+/// divide its whole reach by zero; the floor keeps the map finite and lets the
+/// penumbra collapse to a hard edge, which is the correct limit.
+pub const MIN_AREA_EMITTER_RADIUS: f32 = 1.0e-3;
+
+/// One area light's fitted map, before it is packed into the plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AreaFit {
+    view_proj: Mat4,
+    texel_world_size: f32,
+    depth_bias: f32,
+    normal_bias: f32,
+    depth_span: f32,
+    emitter_radius: f32,
+}
+
+/// Fits one area light's orthographic depth map.
+///
+/// Depth is linear here — the view sits on the emitter plane looking down the
+/// emission axis and the projection is orthographic with the near plane at the
+/// emitter — which is what lets the shader convert a depth difference into a
+/// world-space blocker distance with one multiply-add.
+fn fit_area(light: &ShadowAreaLight, resolution: u32) -> Option<AreaFit> {
+    if resolution == 0 {
+        return None;
+    }
+    let normal_length_squared = light.emission_normal.length_squared();
+    if !normal_length_squared.is_finite() || normal_length_squared <= 1.0e-12 {
+        return None;
+    }
+    let forward = light.emission_normal / normal_length_squared.sqrt();
+    let radius = if light.emitter_radius.is_finite() {
+        light.emitter_radius.max(MIN_AREA_EMITTER_RADIUS)
+    } else {
+        MIN_AREA_EMITTER_RADIUS
+    };
+    let reach = radius * AREA_SHADOW_REACH_SCALE;
+    if !reach.is_finite() || reach <= 0.0 {
+        return None;
+    }
+    let texel_world_size = 2.0 * reach / resolution as f32;
+    if !texel_world_size.is_finite() || texel_world_size <= 0.0 {
+        return None;
+    }
+    let view = prism_math::look_to_rh(light.center, forward, area_stable_up(forward));
+    let projection =
+        prism_math::orthographic_rh(-reach, reach, -reach, reach, 0.0, reach);
+    let view_proj = projection * view;
+    if !view_proj.to_cols_array().iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    Some(AreaFit {
+        view_proj,
+        texel_world_size,
+        depth_bias: cascade_depth_bias(texel_world_size, reach),
+        normal_bias: cascade_normal_bias(texel_world_size),
+        depth_span: reach,
+        emitter_radius: radius,
+    })
+}
+
+/// Up vector for an area map, chosen to stay well conditioned when the emitter
+/// faces straight up or down (the same rule as the cascade fit uses).
+fn area_stable_up(forward: Vec3) -> Vec3 {
+    if forward.dot(Vec3::Y).abs() > 0.999 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    }
+}
+
 /// What the caster pass must render and the composite must sample.
 ///
 /// The matrices are column-major `[f32; 16]` blocks so the storage buffer is a
@@ -392,9 +509,14 @@ impl ShadowFramePlan {
     }
 
     /// Whether any cascade set was fitted.
+    ///
+    /// A frame whose only shadowed lights are area lights is active too: the
+    /// atlas, the caster passes and the composite binding all follow this flag,
+    /// and an area-only frame still needs its layers rendered.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.uniforms.directional_count > 0 && self.uniforms.cascade_count > 0
+        (self.uniforms.directional_count > 0 && self.uniforms.cascade_count > 0)
+            || self.uniforms.area_slot_count() > 0
     }
 
     /// The uniform block as bytes for `write_buffer`.
@@ -439,14 +561,34 @@ impl Default for ShadowFramePolicy {
 }
 
 impl ShadowFramePolicy {
+    /// Fits the frame's directional lights and no area lights.
+    ///
+    /// Kept as the narrow entry point so callers that have no area lights (and
+    /// the tests that pin the directional contract) do not have to spell out an
+    /// empty slice.
+    #[must_use]
+    pub fn plan(&self, camera_position: Vec3, directionals: &[ShadowDirectional]) -> ShadowFramePlan {
+        self.plan_with_areas(camera_position, directionals, &[])
+    }
+
     /// Fits every shadow-casting directional light and packs the result.
     ///
     /// Set slots stay 1:1 with the directional light index the composite
     /// already uses, so a light that fails to fit leaves its own slot disabled
     /// instead of shifting every later light onto the wrong cascade layers. The
     /// cost of that choice is at most `CASCADE_COUNT` unused layers.
+    ///
+    /// Area lights come after the cascade layers and are allotted at most
+    /// [`AREA_SHADOW_SLOTS`] of them, most important first; a light that loses
+    /// the lottery keeps its scalar `visibility` and no shadow, which is the
+    /// documented degradation rather than a wrong shadow.
     #[must_use]
-    pub fn plan(&self, camera_position: Vec3, directionals: &[ShadowDirectional]) -> ShadowFramePlan {
+    pub fn plan_with_areas(
+        &self,
+        camera_position: Vec3,
+        directionals: &[ShadowDirectional],
+        areas: &[ShadowAreaLight],
+    ) -> ShadowFramePlan {
         if self.config.resolution == 0 {
             return ShadowFramePlan::empty(ShadowFallback::Unbound {
                 reason: "zero shadow resolution",
@@ -506,7 +648,68 @@ impl ShadowFramePolicy {
         }
         uniforms.directional_count = set_count;
         uniforms.cascade_count = cascade_count;
-        let fallback = if any_fit {
+        // Area layers start after the last cascade layer, so the atlas stays
+        // contiguous even when only one set was fitted.
+        let cascade_layers = set_count * cascade_count;
+        // Top-k by importance, without an allocation: at most
+        // `AREA_SHADOW_SLOTS` entries, insertion-sorted descending. A tie keeps
+        // the earlier light, so the choice is stable frame to frame.
+        let mut top_index = [0_usize; AREA_SHADOW_SLOTS];
+        let mut top_importance = [f32::NEG_INFINITY; AREA_SHADOW_SLOTS];
+        let mut top_count = 0_usize;
+        for (index, light) in areas.iter().enumerate() {
+            if !light.cast_shadows {
+                continue;
+            }
+            let importance = if light.importance.is_finite() {
+                light.importance
+            } else {
+                f32::NEG_INFINITY
+            };
+            let mut position = top_count.min(AREA_SHADOW_SLOTS);
+            while position > 0 && top_importance[position - 1] < importance {
+                if position < AREA_SHADOW_SLOTS {
+                    top_importance[position] = top_importance[position - 1];
+                    top_index[position] = top_index[position - 1];
+                }
+                position -= 1;
+            }
+            if position < AREA_SHADOW_SLOTS {
+                top_importance[position] = importance;
+                top_index[position] = index;
+                top_count = (top_count + 1).min(AREA_SHADOW_SLOTS);
+            }
+        }
+        let mut area_slot_count = 0_usize;
+        for index in top_index[..top_count].iter().copied() {
+            let Some(fit) = fit_area(&areas[index], self.config.resolution) else {
+                // A degenerate emitter keeps its layer unused rather than
+                // shifting the ranking: handing the layer to a light that did
+                // not win it would make the atlas contents depend on fit
+                // failures, and an unshadowed light is the documented
+                // degradation anyway.
+                continue;
+            };
+            let layer = cascade_layers + area_slot_count as u32;
+            if layer as usize >= SHADOW_TOTAL_SLOTS {
+                break;
+            }
+            uniforms.areas[area_slot_count] = ShadowAreaSlot {
+                light_index: index as u32,
+                layer,
+                enabled: 1.0,
+                texel_world_size: fit.texel_world_size,
+                depth_bias: fit.depth_bias,
+                normal_bias: fit.normal_bias,
+                depth_span: fit.depth_span,
+                emitter_radius: fit.emitter_radius,
+            };
+            matrices[layer as usize * 16..layer as usize * 16 + 16]
+                .copy_from_slice(&fit.view_proj.to_cols_array());
+            area_slot_count += 1;
+        }
+        uniforms.set_area_slot_count(area_slot_count as u32);
+        let fallback = if any_fit || area_slot_count > 0 {
             ShadowFallback::None
         } else if set_count == 0 {
             ShadowFallback::Disabled
@@ -519,7 +722,7 @@ impl ShadowFramePolicy {
             fallback,
             fit_failures: failures,
             last_fit_error: last_failure,
-            layer_count: set_count * cascade_count,
+            layer_count: cascade_layers + area_slot_count as u32,
         }
     }
 }
@@ -566,6 +769,8 @@ pub struct ShadowDiagnostics {
     pub resolution: u32,
     /// Array layers the map occupies.
     pub layer_count: u32,
+    /// Area-light layers that hold a rendered map this frame.
+    pub area_slots: u32,
     /// Number of directional lights whose fit failed this frame.
     pub fit_failures: u32,
     /// The last fit failure, if any.
@@ -586,6 +791,7 @@ impl Default for ShadowDiagnostics {
             cascades: 0,
             resolution: 0,
             layer_count: 0,
+            area_slots: 0,
             fit_failures: 0,
             last_fit_error: None,
             composite_bound_to_fallback: true,
@@ -605,6 +811,7 @@ impl ShadowDiagnostics {
             cascades: plan.uniforms.cascade_count,
             resolution: plan.uniforms.resolution,
             layer_count: plan.layer_count,
+            area_slots: plan.uniforms.area_slot_count(),
             fit_failures: plan.fit_failures,
             last_fit_error: plan.last_fit_error,
             ..Self::default()
@@ -620,13 +827,14 @@ impl ShadowDiagnostics {
         let mut summary = String::new();
         let _ = write!(
             summary,
-            "shadow fallback={} sets={} cascades={} res={} layers={} fit_failures={} \
-             composite_fallback={} caster_draws={} caster_skipped={}",
+            "shadow fallback={} sets={} cascades={} res={} layers={} area_slots={} \
+             fit_failures={} composite_fallback={} caster_draws={} caster_skipped={}",
             self.fallback,
             self.cascade_sets,
             self.cascades,
             self.resolution,
             self.layer_count,
+            self.area_slots,
             self.fit_failures,
             self.composite_bound_to_fallback,
             self.caster_draws,
@@ -673,16 +881,16 @@ struct ShadowCascadeSlot {
 };
 
 // One area light's dedicated layer. Light-space depth is linear here (the map
-// is orthographic down the emitter's emission axis), so `depth_near` and
-// `depth_span` turn a normalised depth back into a world distance without a
-// division.
+// is orthographic down the emitter's emission axis with its near plane on the
+// emitter), so `depth_span` alone turns a normalised depth back into a world
+// distance: `distance = depth * depth_span`.
 struct ShadowAreaSlot {
-    layer: f32,
+    light_index: u32,
+    layer: u32,
     enabled: f32,
     texel_world_size: f32,
     depth_bias: f32,
     normal_bias: f32,
-    depth_near: f32,
     depth_span: f32,
     emitter_radius: f32,
 };
@@ -832,11 +1040,11 @@ mod tests {
         // shader's `areas` field must land on that same offset.
         let areas_at = 16 + SHADOW_CASCADE_SLOTS * SHADOW_CASCADE_STRIDE;
         let mut marked = ShadowUniforms::disabled();
-        marked.areas[0].layer = 7.0;
+        marked.areas[0].layer = 7;
         let marked_bytes = bytemuck::bytes_of(&marked);
         assert_eq!(
-            &marked_bytes[areas_at..areas_at + 4],
-            &7.0f32.to_le_bytes()
+            &marked_bytes[areas_at + 4..areas_at + 8],
+            &7u32.to_le_bytes()
         );
     }
 
@@ -996,6 +1204,182 @@ mod tests {
         assert_eq!(cascade_depth_bias(1.0e9, 0.001), MAX_DEPTH_BIAS);
         assert_eq!(cascade_normal_bias(0.1), NORMAL_OFFSET_TEXELS * 0.1);
         assert_eq!(cascade_normal_bias(f32::NAN), 0.0);
+    }
+
+    fn area_light(radius: f32, importance: f32) -> ShadowAreaLight {
+        ShadowAreaLight {
+            center: Vec3::new(0.0, 3.0, 0.0),
+            emission_normal: Vec3::NEG_Y,
+            emitter_radius: radius,
+            importance,
+            cast_shadows: true,
+        }
+    }
+
+    #[test]
+    fn an_area_only_frame_renders_and_samples_its_own_layer() {
+        let policy = ShadowFramePolicy::default();
+        let plan = policy.plan_with_areas(
+            Vec3::new(0.0, 1.0, 0.0),
+            &[],
+            &[area_light(0.5, 1.0)],
+        );
+        assert_eq!(plan.fallback, ShadowFallback::None);
+        assert!(
+            plan.is_active(),
+            "an area-only frame still needs its layer cleared and filled"
+        );
+        assert_eq!(plan.uniforms.area_slot_count(), 1);
+        assert_eq!(plan.layer_count, 1);
+        let slot = plan.uniforms.area_slot(0).expect("first area slot");
+        assert_eq!(slot.light_index, 0);
+        assert_eq!(slot.layer, 0, "with no cascades the area layers start at zero");
+        let reach = 0.5 * AREA_SHADOW_REACH_SCALE;
+        assert_eq!(slot.emitter_radius, 0.5);
+        assert_eq!(slot.depth_span, reach);
+        assert_eq!(
+            slot.texel_world_size,
+            2.0 * reach / policy.config.resolution as f32
+        );
+        assert!(slot.depth_bias > 0.0 && slot.normal_bias > 0.0);
+        // The slot's matrix is the fitted projection, not a leftover zero.
+        let matrix = &plan.matrices[0..16];
+        assert!(matrix.iter().all(|value| value.is_finite()));
+        assert!(matrix.iter().any(|value| *value != 0.0));
+        let diagnostics = ShadowDiagnostics::from_plan(&plan);
+        assert_eq!(diagnostics.area_slots, 1);
+        assert!(
+            diagnostics.summary().contains("area_slots=1"),
+            "{}",
+            diagnostics.summary()
+        );
+    }
+
+    #[test]
+    fn area_layers_follow_the_cascade_layers_in_importance_order() {
+        let mut policy = ShadowFramePolicy::default();
+        policy.max_sets = 2;
+        let areas = [area_light(0.5, 1.0), area_light(0.25, 2.0)];
+        let plan = policy.plan_with_areas(
+            Vec3::ZERO,
+            &[light(0.0, 1.0, 0.0), light(0.4, 1.0, 0.3)],
+            &areas,
+        );
+        let cascade_layers = 2 * CASCADE_COUNT as u32;
+        assert_eq!(plan.uniforms.area_slot_count(), 2);
+        assert_eq!(plan.layer_count, cascade_layers + 2);
+        // Ranked by importance, not by table order.
+        let first = plan.uniforms.area_slot(0).expect("slot");
+        let second = plan.uniforms.area_slot(1).expect("slot");
+        assert_eq!(first.light_index, 1);
+        assert_eq!(first.layer, cascade_layers);
+        assert_eq!(second.light_index, 0);
+        assert_eq!(second.layer, cascade_layers + 1);
+        // The area matrices must not have overwritten a cascade matrix.
+        let cascade_matrix = &plan.matrices[0..16];
+        let area_start = cascade_layers as usize * 16;
+        assert!(cascade_matrix.iter().any(|value| *value != 0.0));
+        assert_ne!(cascade_matrix, &plan.matrices[area_start..area_start + 16]);
+    }
+
+    #[test]
+    fn a_full_cascade_atlas_still_holds_all_area_layers() {
+        let mut policy = ShadowFramePolicy::default();
+        policy.max_sets = MAX_SHADOW_DIRECTIONALS as u32;
+        let directionals: alloc::vec::Vec<_> = (0..MAX_SHADOW_DIRECTIONALS)
+            .map(|index| light(index as f32 * 0.1, 1.0, 0.2))
+            .collect();
+        let areas: alloc::vec::Vec<_> = (0..AREA_SHADOW_SLOTS)
+            .map(|index| area_light(0.25, index as f32))
+            .collect();
+        let plan = policy.plan_with_areas(Vec3::ZERO, &directionals, &areas);
+        assert_eq!(plan.uniforms.directional_count as usize, MAX_SHADOW_DIRECTIONALS);
+        assert_eq!(plan.uniforms.cascade_count as usize, CASCADE_COUNT);
+        assert_eq!(plan.uniforms.area_slot_count() as usize, AREA_SHADOW_SLOTS);
+        // Four sets of four cascades plus eight area layers is exactly the atlas.
+        assert_eq!(plan.layer_count as usize, SHADOW_TOTAL_SLOTS);
+        assert_eq!(
+            plan.uniforms.area_slot(AREA_SHADOW_SLOTS as u32 - 1).expect("last slot").layer,
+            SHADOW_TOTAL_SLOTS as u32 - 1
+        );
+        // Everything past the pool's capacity stays absent instead of aliasing.
+        assert!(plan.uniforms.area_slot(AREA_SHADOW_SLOTS as u32).is_none());
+    }
+
+    #[test]
+    fn only_the_most_important_area_lights_win_a_layer() {
+        let areas: alloc::vec::Vec<_> = (0..AREA_SHADOW_SLOTS * 2)
+            .map(|index| area_light(0.25, index as f32))
+            .collect();
+        let plan = ShadowFramePolicy::default().plan_with_areas(Vec3::ZERO, &[], &areas);
+        assert_eq!(plan.uniforms.area_slot_count() as usize, AREA_SHADOW_SLOTS);
+        // The winners are the eight greatest importances, descending.
+        for (order, slot_index) in (0..AREA_SHADOW_SLOTS as u32).enumerate() {
+            let slot = plan.uniforms.area_slot(slot_index).expect("slot");
+            let expected = AREA_SHADOW_SLOTS * 2 - 1 - order;
+            assert_eq!(slot.light_index as usize, expected);
+        }
+    }
+
+    #[test]
+    fn a_casting_area_light_without_a_fittable_emitter_keeps_no_shadow() {
+        let mut policy = ShadowFramePolicy::default();
+        policy.max_sets = 2;
+        let broken = ShadowAreaLight {
+            emission_normal: Vec3::ZERO,
+            ..area_light(0.5, 10.0)
+        };
+        let idle = ShadowAreaLight {
+            cast_shadows: false,
+            ..area_light(0.5, 9.0)
+        };
+        // A directional cascade still exists, so the frame stays active.
+        let plan = policy.plan_with_areas(
+            Vec3::ZERO,
+            &[light(0.0, 1.0, 0.0)],
+            &[broken, idle, area_light(0.5, 1.0)],
+        );
+        assert_eq!(plan.uniforms.area_slot_count(), 1);
+        assert_eq!(plan.uniforms.area_slot(0).expect("slot").light_index, 2);
+        assert_eq!(plan.uniforms.area_slot(0).expect("slot").layer, CASCADE_COUNT as u32);
+        assert_eq!(
+            plan.fallback,
+            ShadowFallback::None,
+            "the directional set still fits, so the frame is not a fallback"
+        );
+    }
+
+    #[test]
+    fn an_area_fit_is_a_linear_depth_slab_around_its_emitter() {
+        let policy = ShadowFramePolicy::default();
+        let radius = 2.0;
+        let center = Vec3::new(1.0, 4.0, -2.0);
+        let fit = fit_area(
+            &ShadowAreaLight {
+                center,
+                ..area_light(radius, 1.0)
+            },
+            policy.config.resolution,
+        )
+        .expect("a well formed emitter fits");
+        let reach = radius * AREA_SHADOW_REACH_SCALE;
+        assert_eq!(fit.depth_span, reach);
+        assert_eq!(fit.emitter_radius, radius);
+        // The emitter plane is the near plane: the emitter centre projects to
+        // zero depth, and the far plane to one.
+        let projected = fit.view_proj * center.extend(1.0);
+        let ndc = projected.truncate() / projected.w;
+        assert!(ndc.z.abs() < 1.0e-5, "emitter depth must be zero: {ndc:?}");
+        let far = fit.view_proj * (center + Vec3::NEG_Y * reach).extend(1.0);
+        let far_ndc = far.truncate() / far.w;
+        assert!((far_ndc.z - 1.0).abs() < 1.0e-4, "far plane depth must be one: {far_ndc:?}");
+        // ...which is what makes the shader's depth-to-distance a multiply.
+        assert!((far_ndc.z * fit.depth_span - reach).abs() < 1.0e-3);
+        // Degenerate emitters are refused instead of producing a NaN matrix.
+        assert!(fit_area(&ShadowAreaLight { emission_normal: Vec3::ZERO, ..area_light(radius, 1.0) }, 1024).is_none());
+        assert!(fit_area(&area_light(radius, 1.0), 0).is_none());
+        let tiny = fit_area(&area_light(0.0, 1.0), 1024).expect("the radius floor keeps it finite");
+        assert_eq!(tiny.emitter_radius, MIN_AREA_EMITTER_RADIUS);
     }
 
     #[test]

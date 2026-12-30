@@ -8018,6 +8018,41 @@ where
 struct ShadowPlannerInputs {
     epoch: u64,
     directionals: alloc::vec::Vec<crate::shadow::ShadowDirectional>,
+    areas: alloc::vec::Vec<crate::shadow::ShadowAreaLight>,
+}
+
+/// Maps one composite area light into the shadow planner's view of it.
+///
+/// Returns `None` for a capsule: a line emitter's shadow is not one
+/// orthographic slab, so a capsule keeps its scalar visibility and no shadow
+/// map rather than getting a map that would be wrong.
+fn shadow_area_light_from(
+    light: &crate::lighting::LightingAreaInput,
+) -> Option<crate::shadow::ShadowAreaLight> {
+    let kind = light.shape_kind[0];
+    let half_x = light.shape[0].max(0.0);
+    let half_y = light.shape[1].max(0.0);
+    // Rectangles and discs are the two shapes an orthographic slab can hold.
+    let (emitter_radius, measure) = match kind {
+        0 => (half_x.hypot(half_y), 4.0 * half_x * half_y),
+        1 => (half_x, core::f32::consts::PI * half_x * half_x),
+        _ => return None,
+    };
+    let radiance = prism_math::Vec3::new(light.radiance[0], light.radiance[1], light.radiance[2]);
+    Some(crate::shadow::ShadowAreaLight {
+        center: prism_math::Vec3::new(light.origin[0], light.origin[1], light.origin[2]),
+        emission_normal: prism_math::Vec3::new(
+            light.vector_a[0],
+            light.vector_a[1],
+            light.vector_a[2],
+        ),
+        emitter_radius,
+        // Rank by emitted power, so a big bright window wins its layer over a
+        // small dim one when the atlas runs out.
+        importance: radiance.length() * measure,
+        cast_shadows: light.shape_kind[1] != 0
+            && (radiance.x > 0.0 || radiance.y > 0.0 || radiance.z > 0.0),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -9053,6 +9088,14 @@ where
                         && light.illuminance.iter().any(|channel| *channel > 0.0),
                 }
             }));
+            // The same slice convention for the area table: slot `n` names the
+            // composite's `lights.areas[n]`, so both sides cut at `area_count`.
+            planner.areas.clear();
+            planner.areas.extend(
+                inputs.areas[..area_count]
+                    .iter()
+                    .filter_map(shadow_area_light_from),
+            );
             planner.epoch = planner.epoch.wrapping_add(1).max(1);
             self.shadow.begin_frame(planner.epoch);
         }
@@ -9763,12 +9806,13 @@ where
         // validated directional table at once. `prepare` never fails: an absent
         // map degrades to the 1x1 fallback group with a named reason, so the
         // composite stays admissible.
-        let directionals = self
-            .shadow_inputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .directionals
-            .clone();
+        let (directionals, areas) = {
+            let planner = self
+                .shadow_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (planner.directionals.clone(), planner.areas.clone())
+        };
         let shadow = self.shadow.prepare(
             &*device,
             runtime.queue(),
@@ -9779,6 +9823,7 @@ where
                 camera_view_position[2],
             ),
             &directionals,
+            &areas,
             &crate::shadow::ShadowFramePolicy::default(),
         );
         // Default to the neutral fallback. The map only becomes valid once the

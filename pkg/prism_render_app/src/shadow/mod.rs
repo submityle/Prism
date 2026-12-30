@@ -43,9 +43,9 @@ pub use cascade::{
 };
 pub use composite::{
     AREA_SHADOW_SLOTS, SHADOW_CASCADE_SLOTS, SHADOW_CASCADE_STRIDE, SHADOW_MATRIX_COUNT,
-    SHADOW_MATRIX_STRIDE, SHADOW_TOTAL_SLOTS, SHADOW_UNIFORM_BYTES, ShadowAreaSlot,
-    ShadowCascadeSlot, ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan,
-    ShadowFramePolicy, ShadowUniforms,
+    SHADOW_MATRIX_STRIDE, SHADOW_TOTAL_SLOTS, SHADOW_UNIFORM_BYTES, ShadowAreaLight,
+    ShadowAreaSlot, ShadowCascadeSlot, ShadowDiagnostics, ShadowDirectional, ShadowFallback,
+    ShadowFramePlan, ShadowFramePolicy, ShadowUniforms,
 };
 pub use caster::{ShadowCasterBatch, batch_shadow_casters, record_shadow_caster_batch};
 pub use frame::{ShadowGpuResources, ShadowPrepared};

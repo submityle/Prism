@@ -46,7 +46,8 @@ use super::caster::{
     batch_shadow_casters, record_shadow_casters,
 };
 use super::composite::{
-    ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan, ShadowFramePolicy,
+    ShadowAreaLight, ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan,
+    ShadowFramePolicy,
 };
 use super::composite::SHADOW_TOTAL_SLOTS;
 use super::map::ShadowMapPool;
@@ -166,6 +167,7 @@ impl ShadowGpuResources {
         generation: u64,
         camera_position: Vec3,
         directionals: &[ShadowDirectional],
+        areas: &[ShadowAreaLight],
         policy: &ShadowFramePolicy,
     ) -> ShadowPrepared {
         let mut state = self.lock();
@@ -209,7 +211,7 @@ impl ShadowGpuResources {
             return prepared;
         }
         state.claim = Some((epoch, camera));
-        let mut plan = policy.plan(camera_position, directionals);
+        let mut plan = policy.plan_with_areas(camera_position, directionals, areas);
 
         // `ensure` recreates the map when the shape changed and releases it when
         // the plan is inactive; either way the buffers stay resident so the
@@ -429,6 +431,7 @@ mod tests {
             7,
             Vec3::new(0.0, 1.0, 0.0),
             &directional(),
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(prepared.is_active());
@@ -457,6 +460,7 @@ mod tests {
             7,
             Vec3::ZERO,
             &directional(),
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(first.is_active());
@@ -466,6 +470,7 @@ mod tests {
             7,
             Vec3::new(5.0, 1.0, 0.0),
             &directional(),
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(!second.is_active(), "one shadow set per frame");
@@ -498,6 +503,7 @@ mod tests {
             7,
             Vec3::ZERO,
             &directional(),
+            &[],
             &ShadowFramePolicy::default(),
         );
         resources.begin_frame(2);
@@ -507,6 +513,7 @@ mod tests {
             7,
             Vec3::new(5.0, 1.0, 0.0),
             &directional(),
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(second.is_active(), "a new frame re-plans for its own camera");
@@ -527,6 +534,7 @@ mod tests {
                 direction_to_light: Vec3::Y,
                 cast_shadows: false,
             }],
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(!prepared.is_active());
@@ -546,6 +554,7 @@ mod tests {
             7,
             Vec3::ZERO,
             &directional(),
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(first.is_active());
@@ -557,6 +566,7 @@ mod tests {
             7,
             Vec3::ZERO,
             &directional(),
+            &[],
             &ShadowFramePolicy::default(),
         )
         .is_active());
@@ -572,6 +582,7 @@ mod tests {
             8,
             Vec3::ZERO,
             &directional(),
+            &[],
             &ShadowFramePolicy::default(),
         );
         assert!(rebuilt.is_active(), "recovery must rebuild, not latch off");
