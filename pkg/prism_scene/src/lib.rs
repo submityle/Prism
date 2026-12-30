@@ -73,6 +73,8 @@ pub mod manifest;
 #[cfg(feature = "materialize")]
 pub mod materialize;
 #[cfg(feature = "materialize")]
+pub mod nested_cascade;
+#[cfg(feature = "materialize")]
 pub mod nested_runtime;
 #[cfg(feature = "materialize")]
 pub mod override_replay;
@@ -118,6 +120,12 @@ pub use manifest::{
 pub use materialize::{
     materialize_plan, materialize_plan_with_limits, ComponentMaterializer, MaterializeError,
     MaterializeFailure, MaterializeLimits, MaterializerRegistry, RemappedEntityField, RowLayout,
+};
+#[cfg(feature = "materialize")]
+pub use nested_cascade::{
+    refresh_cascade_tree, refresh_cascade_trees, stage_cascade_replacement, variant_targets,
+    CascadeScope, InstanceVariant, NestedCascadeBatchError, NestedCascadeError, NestedResolver,
+    ResolvedChild, ResolvedTemplate,
 };
 #[cfg(feature = "materialize")]
 pub use nested_runtime::{
@@ -282,6 +290,10 @@ mod manifest_tests;
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/materialize.rs"]
 mod materialize_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/nested_cascade.rs"]
+mod nested_cascade_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/nested_runtime.rs"]

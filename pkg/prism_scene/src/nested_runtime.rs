@@ -284,7 +284,7 @@ pub struct NestedTreeStage {
 }
 
 impl NestedTreeStage {
-    fn new(staged: SceneTreeSpawn, previous: Option<SceneTreeSpawn>) -> Self {
+    pub(crate) fn new(staged: SceneTreeSpawn, previous: Option<SceneTreeSpawn>) -> Self {
         let guard = StageLeakGuard {
             instances: staged.instance_count(),
             armed: true,
@@ -574,7 +574,7 @@ fn abort_batch(
     NestedReloadBatchError { cause, trees }
 }
 
-fn clone_tree_handle(tree: &SceneTreeSpawn) -> SceneTreeSpawn {
+pub(crate) fn clone_tree_handle(tree: &SceneTreeSpawn) -> SceneTreeSpawn {
     SceneTreeSpawn {
         root: tree.root.clone(),
         children: tree
