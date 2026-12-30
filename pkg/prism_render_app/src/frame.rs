@@ -67,6 +67,14 @@ pub(crate) struct FrameGraphStages {
     /// Forward+ tile cull dispatches: `1` when the frame has more punctual
     /// lights than one tile can list, `0` otherwise.
     pub light_cull_passes: u32,
+    /// GI screen-cell build dispatches: `1` when the frame admits GI cells and
+    /// therefore has a cell-to-slot build pass, `0` otherwise.
+    ///
+    /// This is a term of `lighting_dispatches` for the same reason
+    /// `light_cull_passes` is: a pass that exists but is not counted makes the
+    /// receipt disagree with the graph. It reads
+    /// [`LightingGpuPass::gi_cell_build`], the flag the recording site uses.
+    pub gi_cell_build_passes: u32,
     pub lighting_dispatches: u32,
     /// Graph texture consumed by the final present pass (OCIO output for windows).
     pub present_source: prism_render_graph::TextureHandle,
@@ -106,13 +114,18 @@ impl FrameGraphStages {
         // Only frames that actually cull pay for the tile pass; the
         // at-or-below-cap frame inserts no pass and dispatches nothing extra.
         let light_cull_passes = u32::from(lighting.is_some_and(|pass| pass.light_cull.is_some()));
+        // Cell admission is off in this phase, so no cell-build pass is
+        // recorded; the flag is read rather than assumed so that enabling
+        // admission moves this receipt and the recorded pass together.
+        let gi_cell_build_passes = u32::from(lighting.is_some_and(|pass| pass.gi_cell_build));
         // Direct lighting is evaluated per pixel by composite. Surface
-        // identity is a separate compute pass, followed by optional GI and
-        // the composite dispatch.
+        // identity is a separate compute pass, followed by the optional GI
+        // cell build, optional GI, and the composite dispatch.
         let lighting_dispatches = surface_identity_passes
             + gi_recipes
             + u32::from(lighting.is_some())
-            + light_cull_passes;
+            + light_cull_passes
+            + gi_cell_build_passes;
         Self {
             scene_passes,
             trace_dispatches,
@@ -132,6 +145,7 @@ impl FrameGraphStages {
             ember_compute_passes: ember.map_or(0, |registry| registry.compute_pass_count() as u32),
             surface_identity_passes,
             light_cull_passes,
+            gi_cell_build_passes,
             lighting_dispatches,
             present_source,
         }
@@ -171,6 +185,10 @@ impl FrameGraphStages {
             "the tile cull pass only exists to feed a lighting composite"
         );
         assert!(
+            self.gi_cell_build_passes <= self.gi_recipes,
+            "the GI cell build only exists to feed an admitted GI recipe"
+        );
+        assert!(
             self.present_passes <= 1,
             "a frame has at most one presentation"
         );
@@ -189,7 +207,8 @@ impl FrameGraphStages {
             self.surface_identity_passes
                 + self.gi_recipes
                 + self.composite_passes
-                + self.light_cull_passes,
+                + self.light_cull_passes
+                + self.gi_cell_build_passes,
             "lighting dispatch accounting must match recorded passes"
         );
     }
@@ -784,6 +803,15 @@ fn append_target_graph(
     for owner in &external_views.external_owners {
         graph.retain_external_owner(owner.clone());
     }
+    // Cell admission is off in this phase, so this graph records no
+    // `prism-lighting-gi-cell-build` pass. Both stage aggregates derive their
+    // `gi_cell_build_passes` from this same flag, so a phase that turns
+    // admission on cannot slip past the receipt: it either records the pass
+    // here or trips this assert.
+    assert!(
+        !lighting.as_ref().is_some_and(|pass| pass.gi_cell_build),
+        "the GI cell build pass is admitted but not recorded in the frame graph"
+    );
     // Persistent camera queues carry physical IDs and owners, NEVER handles
     // from a previous output graph. Resolve on a local copy before splitting.
     let mut local_queues = queues.clone();
@@ -2245,6 +2273,12 @@ fn append_target_graph(
         && let (Some(candidate_output), Some(candidate_surfaces), Some(candidate_params)) =
             (trace.candidates, trace.surfaces, trace.params)
     {
+        // The GI screen-cell build belongs immediately here, before this pass:
+        // it is the step that would own `cell -> gi_output slot`, so it has to
+        // run before the candidate build fills the same slots. Nothing is
+        // recorded here yet — cell admission is off (`params.gi.z == 0`, written
+        // by `LightingGpuState::prepare`) — and `append_target_graph` refuses a
+        // pass that admits cells without recording dispatches for them.
         let radiance = trace.radiance.map(|radiance| {
             buffers.import(
                 graph,

@@ -26,7 +26,7 @@ use crate::lighting::{
     ExtractedLightingInputs, LightingAreaInput, LightingDirectionalInput, LightingGiCandidateInput,
     LightingPunctualInput, LightingSurfaceInput, NativeStylizedParams,
 };
-use crate::lighting_trace_gpu::{GiViewKey, TracePreparationError};
+use crate::lighting_trace_gpu::{GiViewKey, TracePreparationError, MAX_HOST_TRACE_RAYS};
 use crate::material::DEFAULT_TEXTURE_HEAP_CAPACITY as MATERIAL_TEXTURE_HEAP_CAPACITY;
 use crate::target::RenderTarget;
 
@@ -191,6 +191,127 @@ pub(crate) const GI_HISTORY_BYTES: u64 =
     (MAX_LIGHTING_SURFACES as u64) * GI_HISTORY_SLOT_BYTES;
 /// Bytes of the temporal blend parameters.
 pub(crate) const GI_TEMPORAL_PARAM_BYTES: u64 = 16;
+/// Largest number of GI screen cells one view may plan.
+///
+/// One cell owns one GI radiance slot, so a planned grid must stay inside the
+/// index space the shaders compute with. It is a ceiling, not the working bound:
+/// [`GiCellGrid::for_extent`] sizes the grid from the trace budget first (8K
+/// plans 167x94 = 15,698 cells, 4K the same), and a grid that would exceed this
+/// ceiling enlarges `cell_size` instead of truncating cells.
+pub(crate) const MAX_GI_CELLS: usize = 65_536;
+/// Rays one admitted GI cell traces per frame.
+///
+/// The cell grid is sized from the host trace budget, not the other way round:
+/// [`MAX_HOST_TRACE_RAYS`] stays at 65,536 and the grid is coarsened until
+/// `cell_count * GI_MAX_RAYS_PER_CELL` fits it, so 1080p admits 14,400 cells at
+/// 4 rays each (57,600 rays) and never re-plans the trace budget downward.
+pub(crate) const GI_MAX_RAYS_PER_CELL: u32 = 4;
+/// Cell index meaning "this pixel was not admitted to a GI cell".
+pub(crate) const GI_CELL_INVALID: u32 = u32::MAX;
+
+/// The screen-cell grid that maps a target pixel to a GI slot.
+///
+/// The GI slot of a pixel is `(y / cell_size) * cells_x + (x / cell_size)`, a
+/// pure function of the pixel and this record. That is what replaces "one GI
+/// slot per material": the mapping costs no pixel-to-slot texture, no extra
+/// predicate texture and no extra binding — it rides the existing `params`
+/// uniform as its `gi` word (`[cells_x, cells_y, cell_count, cell_size]`).
+///
+/// `cell_count` is the *planned* number of cells (`cells_x * cells_y`). Whether
+/// the shader may hand out cell slots at all is a separate, single word:
+/// `params.gi.z == 0` keeps the untouched per-material mapping, so a planned
+/// grid never changes a frame by itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GiCellGrid {
+    /// Cells across the target width.
+    pub cells_x: u32,
+    /// Cells down the target height.
+    pub cells_y: u32,
+    /// Edge of one cell in target pixels.
+    pub cell_size: u32,
+    /// Planned cell count (`cells_x * cells_y`), the cell index exclusive bound.
+    pub cell_count: u32,
+}
+
+impl GiCellGrid {
+    /// A grid that admits no cells (zero extent, or a pass with no target).
+    pub(crate) const NONE: Self = Self {
+        cells_x: 0,
+        cells_y: 0,
+        cell_size: 0,
+        cell_count: 0,
+    };
+
+    /// Plans the cell grid for one target extent.
+    ///
+    /// `cell_size` starts at the smallest edge whose *area* fits
+    /// `MAX_HOST_TRACE_RAYS / GI_MAX_RAYS_PER_CELL` cells (one trace budget per
+    /// frame) and is enlarged until the ceil-rounded grid really fits it. The
+    /// second step is not cosmetic: `ceil(w/k) * ceil(h/k)` can overshoot the
+    /// area bound by up to a row plus a column, which is exactly what happens at
+    /// 1440p (171x96 = 16,416 cells at `k = 15`), so honouring the trace budget
+    /// costs one more pixel of edge there (160x90 at `k = 16`). The remainder row
+    /// and column of a non-dividing grid are absorbed by the `cell < cell_count`
+    /// admission test rather than by a partial cell.
+    pub(crate) fn for_extent(width: u32, height: u32) -> Self {
+        if width == 0 || height == 0 {
+            return Self::NONE;
+        }
+        let texels = u64::from(width) * u64::from(height);
+        let cell_budget =
+            ((MAX_HOST_TRACE_RAYS / GI_MAX_RAYS_PER_CELL as usize) as u64).min(MAX_GI_CELLS as u64);
+        let mut cell_size = cell_edge_for(div_ceil_u64(texels, cell_budget));
+        loop {
+            let cells_x = div_ceil_u32(width, cell_size);
+            let cells_y = div_ceil_u32(height, cell_size);
+            if u64::from(cells_x) * u64::from(cells_y) <= cell_budget {
+                return Self {
+                    cells_x,
+                    cells_y,
+                    cell_size,
+                    cell_count: cells_x * cells_y,
+                };
+            }
+            cell_size += 1;
+        }
+    }
+
+    /// The GI slot a target pixel owns under this grid, or [`GI_CELL_INVALID`].
+    ///
+    /// This is the CPU mirror of `gi_cell_for_pixel` in
+    /// `shaders/surface_identity.wesl`; the two must agree word for word, which
+    /// is why the remainder row/column is rejected here by the same
+    /// `cell < cell_count` test the shader runs instead of by a separate extent
+    /// comparison.
+    pub(crate) fn cell_index(self, x: u32, y: u32, width: u32, height: u32) -> u32 {
+        if self.cell_size == 0 || self.cell_count == 0 || x >= width || y >= height {
+            return GI_CELL_INVALID;
+        }
+        let cell = (y / self.cell_size) * self.cells_x + (x / self.cell_size);
+        if cell >= self.cell_count {
+            return GI_CELL_INVALID;
+        }
+        cell
+    }
+}
+
+/// Smallest `k` with `k * k >= value` (the integer ceil-square-root).
+fn cell_edge_for(value: u64) -> u32 {
+    let mut edge = value.isqrt();
+    if edge * edge < value {
+        edge += 1;
+    }
+    u32::try_from(edge.max(1)).unwrap_or(u32::MAX)
+}
+
+fn div_ceil_u64(value: u64, divisor: u64) -> u64 {
+    value / divisor + u64::from(value % divisor != 0)
+}
+
+fn div_ceil_u32(value: u32, divisor: u32) -> u32 {
+    value / divisor + u32::from(value % divisor != 0)
+}
+
 const DIRECTIONAL_BYTES: u64 =
     (MAX_DIRECTIONALS * core::mem::size_of::<LightingDirectionalInput>()) as u64;
 const PUNCTUAL_BYTES: u64 = (MAX_PUNCTUALS * core::mem::size_of::<LightingPunctualInput>()) as u64;
@@ -252,6 +373,16 @@ struct GpuLightingParams {
     counts: [u32; 4],
     flags: [u32; 4],
     stylized: NativeStylizedParams,
+    /// GI screen-cell grid, mirrored by `Params.gi` in WGSL.
+    ///
+    /// `[cells_x, cells_y, cell_count, cell_size]` (see [`GiCellGrid`]).
+    /// `cell_count` is the admission word: `0` means "no cell is admitted", and
+    /// the identity pass then returns the untouched per-material GI slot, so a
+    /// planned grid on its own cannot move a pixel. It sits before `cull`
+    /// because the cull selector is addressed as the record's last word by the
+    /// forward+ tests, and it is a uniform word here rather than a new binding
+    /// because the composite lane is already on the eight-slot storage floor.
+    gi: [u32; 4],
     /// Forward+ light cull selector, mirrored by `Params.cull` in WGSL.
     ///
     /// `[active, cap, 0, 0]`: `active` is `1` exactly on the frames the cull
@@ -320,6 +451,7 @@ struct Params {
     counts: vec4<u32>,
     flags: vec4<u32>,
     stylized: NativeStylizedParams,
+    gi: vec4<u32>,
     cull: vec4<u32>,
 };
 
@@ -7565,6 +7697,14 @@ pub(crate) struct LightingGpuPass {
     composite_material_buffers: Option<LightingCompositeMaterialBuffers>,
     pub run_direct: bool,
     pub run_gi: bool,
+    /// Whether this frame records a `prism-lighting-gi-cell-build` pass.
+    ///
+    /// Always `false` today: the GI screen-cell grid is planned and published in
+    /// `params.gi`, but cell admission is off (`params.gi.z == 0`), so no pass
+    /// has a cell to build. The frame receipt and both stage aggregates read
+    /// this one flag, and the graph records the pass from it, so P2 cannot add
+    /// the dispatch without moving every accounting equation with it.
+    pub gi_cell_build: bool,
     pub candidate_source: GiCandidateSource,
     pub candidate_surface_count: u32,
     pub candidate_rays_per_surface: u32,
@@ -9013,6 +9153,12 @@ where
         // untouched loops, dispatches no cull pass and stays bit-identical.
         let light_cull =
             light_cull_active(execution_flags, punctual_count as u32, area_count as u32);
+        // Plan the GI screen-cell grid from the frame extent the graph resolves
+        // against. The grid is published but not admitted: `gi.z` stays `0`, so
+        // every pixel keeps its per-material GI slot exactly as before. Admission
+        // is P2's step, and it is one word precisely so that publishing the grid
+        // cannot move a pixel on its own.
+        let gi_cells = GiCellGrid::for_extent(runtime.extent().width, runtime.extent().height);
         let params = GpuLightingParams {
             counts: [
                 surface_count,
@@ -9030,6 +9176,7 @@ where
                     .map_or(0, |packed| packed.len() as u32),
             ],
             stylized: inputs.stylized,
+            gi: [gi_cells.cells_x, gi_cells.cells_y, 0, gi_cells.cell_size],
             cull: [u32::from(light_cull), LIGHT_CULL_TOKEN_CAP, 0, 0],
         };
         queue.write_buffer(bundle.params, 0, bytes_of(&params));
@@ -9293,6 +9440,7 @@ where
             composite_material_buffers: None,
             run_direct,
             run_gi,
+            gi_cell_build: false,
             candidate_source: plan.candidate_source,
             candidate_surface_count: surface_count,
             candidate_rays_per_surface: prepared.candidate_rays_per_surface,
@@ -12384,4 +12532,9 @@ mod gi_view_lane_tests {
 #[cfg(test)]
 mod gi_temporal_lane_tests {
     include!("../text/unit/lighting_gpu_gi_temporal.rs");
+}
+
+#[cfg(test)]
+mod gi_cell_tests {
+    include!("../text/unit/lighting_gpu_gi_cells.rs");
 }

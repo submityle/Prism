@@ -29,6 +29,16 @@ struct MaterialLightingSurface {
 struct LightingParams {
     counts: vec4<u32>,
     flags: vec4<u32>,
+    /// The stylized block of the shared lighting record: four vec4 words this
+    /// pass never reads. They are spelled out only so `gi` and `cull` land on
+    /// the bytes the CPU writes — the record is one uniform shared with the
+    /// composite, and WESL has no `@offset` to skip a member.
+    reserved_stylized: array<vec4<u32>, 4>,
+    /// GI screen-cell grid `[cells_x, cells_y, cell_count, cell_size]`.
+    /// `cell_count == 0` is the admission word: no cell is handed out.
+    gi: vec4<u32>,
+    /// Forward+ light cull selector, read by the composite only.
+    reserved_cull: vec4<u32>,
 };
 
 struct ExecutionPlanRow {
@@ -126,6 +136,42 @@ fn lighting_surface_for_material(material_index: u32) -> u32 {
         return material_lighting_surfaces[low].lighting_surface_index;
     }
     return 0xffffffffu;
+}
+
+/// The GI cell a target pixel owns, or `0xffffffff` when the grid rejects it.
+///
+/// This mirrors `GiCellGrid::cell_index` in `lighting_gpu.rs` word for word. The
+/// remainder column and row of a non-dividing grid are rejected by the
+/// `cell >= gi.z` test rather than by a second extent comparison, so a pixel can
+/// never alias into the next row of cells.
+fn gi_cell_for_pixel(pixel: vec2<u32>, extent: vec2<u32>) -> u32 {
+    let cell_size = lighting_params.gi.w;
+    if (cell_size == 0u || pixel.x >= extent.x || pixel.y >= extent.y) {
+        return 0xffffffffu;
+    }
+    let cell = (pixel.y / cell_size) * lighting_params.gi.x + (pixel.x / cell_size);
+    if (cell >= lighting_params.gi.z) {
+        return 0xffffffffu;
+    }
+    return cell;
+}
+
+/// The GI slot of one admitted pixel.
+///
+/// With `gi.z == 0` this returns exactly what `lighting_surface_for_material`
+/// returned before cells existed, so the default frame stays bit-identical: the
+/// only thing the new route adds is a read of one uniform word. With a cell
+/// count admitted, the material mapping degrades to a *predicate* — a material
+/// without a lighting surface still does not trace GI — and the slot a lit pixel
+/// owns is its screen cell.
+fn lighting_slot_for_pixel(pixel: vec2<u32>, extent: vec2<u32>, material_index: u32) -> u32 {
+    let material_slot = lighting_surface_for_material(material_index);
+    if (lighting_params.gi.z == 0u) {
+        return material_slot;
+    }
+    let admitted = material_slot != 0xffffffffu;
+    let cell = gi_cell_for_pixel(pixel, extent);
+    return select(0xffffffffu, cell, admitted && cell < lighting_params.gi.z);
 }
 
 fn execution_permutation_is_valid(
@@ -295,7 +341,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 header.revision,
                 header.execution_plan_index,
                 selected.kind,
-                lighting_surface_for_material(material_index),
+                lighting_slot_for_pixel(id.xy, extent, material_index),
                 plan.left,
                 plan.right,
                 left.kind,

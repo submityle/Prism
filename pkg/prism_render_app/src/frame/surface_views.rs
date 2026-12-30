@@ -51,6 +51,8 @@ pub(crate) struct SurfaceViewGraphStages {
     pub surface_identity_passes: u32,
     /// Forward+ tile cull dispatches across every view this frame records.
     pub light_cull_passes: u32,
+    /// GI screen-cell build dispatches across every view this frame records.
+    pub gi_cell_build_passes: u32,
     pub lighting_dispatches: u32,
     pub copy_passes: u32,
     pub upscale_passes: u32,
@@ -73,6 +75,7 @@ impl SurfaceViewGraphStages {
             ember_compute_passes: 0,
             surface_identity_passes: manual.surface_identity_passes,
             light_cull_passes: manual.light_cull_passes,
+            gi_cell_build_passes: manual.gi_cell_build_passes,
             lighting_dispatches: manual.lighting_dispatches,
             copy_passes: 0,
             upscale_passes: 0,
@@ -89,6 +92,7 @@ impl SurfaceViewGraphStages {
         self.composite_passes += stages.composite_passes;
         self.surface_identity_passes += stages.surface_identity_passes;
         self.light_cull_passes += stages.light_cull_passes;
+        self.gi_cell_build_passes += stages.gi_cell_build_passes;
         self.lighting_dispatches += stages.lighting_dispatches;
         self.upscale_passes += 1;
         self.cameras.push((camera, stages));
@@ -125,6 +129,7 @@ impl SurfaceViewGraphStages {
                 + self.gi_recipes
                 + self.composite_passes
                 + self.light_cull_passes
+                + self.gi_cell_build_passes
         );
         assert!(self.present_passes <= 1);
     }
