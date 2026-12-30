@@ -437,3 +437,6 @@ fn exhaustive_single_bit_mutations_are_canonical_or_rejected() {
         }
     }
 }
+
+#[path = "terrain_cell_collision.rs"]
+mod terrain_cell_collision;

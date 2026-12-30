@@ -10,6 +10,7 @@ use prism_world_terrain::{
     PlanarHeightfieldEmbedding, TileKey,
 };
 
+use crate::checksum::crc32;
 use crate::{
     DecodedTerrainHeightfield, TerrainCellDecoder, TerrainCellSnapshot, TerrainCellSnapshotError,
 };
@@ -722,18 +723,6 @@ fn decode_face(value: u8) -> Result<CubeFace, TerrainCellCodecError> {
         5 => Ok(CubeFace::NegativeZ),
         value => Err(TerrainCellCodecError::InvalidFace { value }),
     }
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = 0_u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 fn push_u16(bytes: &mut Vec<u8>, value: u16) {

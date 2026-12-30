@@ -405,3 +405,6 @@ fn same_coordinator_retries_a_repaired_file_without_losing_old_field() {
         1
     );
 }
+
+#[path = "terrain_cell_collision_runtime.rs"]
+mod terrain_cell_collision_runtime;

@@ -10,6 +10,7 @@ use prism_world_physics_bridge::{
 use prism_world_residency::{BrickCoord, SdfError, SparseSdfBrickGrid};
 use prism_world_stream::{CellManifest, SectorId};
 
+use crate::checksum::crc32;
 use crate::{SdfCellDecoder, SdfCellSnapshot};
 
 /// Stable `PSDC` sparse-SDF cell format revision.
@@ -484,28 +485,4 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 fn read_i64(bytes: &[u8], offset: usize) -> i64 {
     read_u64(bytes, offset) as i64
-}
-
-// A compile-time table keeps large derived-cell CRC scans to one lookup/byte.
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut value = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            value = (value >> 1) ^ if value & 1 != 0 { 0xedb8_8320 } else { 0 };
-            bit += 1;
-        }
-        table[i] = value;
-        i += 1;
-    }
-    table
-};
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for byte in bytes {
-        crc = (crc >> 8) ^ CRC_TABLE[((crc ^ u32::from(*byte)) & 255) as usize];
-    }
-    !crc
 }

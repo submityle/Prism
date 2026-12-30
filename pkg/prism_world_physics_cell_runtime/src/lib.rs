@@ -12,15 +12,27 @@
 //! a caller-owned pool and publishes only on explicit owner collection. Queries
 //! retain the previous revision while work is pending; successful reloads and
 //! evictions invalidate that cell's old work without waiting for its evaluator.
+//!
+//! Terrain-derived collision meshes use [`TerrainCollisionCellHost`] with
+//! [`TerrainCollisionCellCodec`]. They ride the same lifecycle: a `PTCC` payload
+//! is decoded and fully staged, one commit publishes the mesh, a downstream
+//! failure leaves the previous snapshot bit for bit unchanged, and
+//! [`TerrainCollisionCellHost::evict_derived_cell`] drops the derived mesh while
+//! leaving the authoritative cell and any SDF representation of the same sector
+//! resident. Queries borrow the decoded streams, so a contact batch is adapted
+//! without a copy, and every borrow is charged against a query budget.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;
 
+mod checksum;
 mod codec;
 mod sdf;
 mod sdf_codec;
+mod terrain_codec;
+mod terrain_collision;
 
 #[cfg(feature = "tasks")]
 pub use sdf::{
@@ -38,6 +50,18 @@ pub use sdf::{
 pub use sdf_codec::{
     SdfCellCodec, SdfCellCodecError, SdfCellCodecLimits, SdfCellCodecResource,
     SDF_CELL_CODEC_VERSION,
+};
+pub use terrain_codec::{
+    encode_cell_payload, TerrainCollisionCellCodec, TerrainCollisionCodecError,
+    TerrainCollisionCodecLimits, TerrainCollisionCodecResource, TERRAIN_COLLISION_CHECKSUM_BYTES,
+    TERRAIN_COLLISION_CODEC_VERSION, TERRAIN_COLLISION_HEADER_BYTES, TERRAIN_COLLISION_MAGIC,
+};
+pub use terrain_collision::{
+    TerrainCollisionCellDecoder, TerrainCollisionCellHost, TerrainCollisionCellHostError,
+    TerrainCollisionCellSnapshot, TerrainCollisionCellStats, TerrainCollisionCellView,
+    TerrainCollisionMesh, TerrainCollisionMeshError, TerrainCollisionPatch,
+    TerrainCollisionPatchView, TerrainCollisionQueryBudget, TerrainCollisionQueryError,
+    TerrainCollisionResidencyBudget, TerrainCollisionStream,
 };
 
 use alloc::collections::BTreeMap;
