@@ -50,7 +50,14 @@ pub use contact_cache::{
     SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport, SdfContactGenerateReport,
     SdfContactKey, SdfContactMaterial, SdfContactSolveReport, SdfContactSolverConfig,
     SdfOrientedContactError, SdfPairGenerateReport, SdfPersistentContact, SdfRollingConfig,
-    SdfSleepConfig, SdfSleepReport, SdfSolveOrder,
+    SdfSleepConfig, SdfSleepReport, SdfSolveOrder, SdfTerrainCacheError, SdfTerrainGenerateReport,
+};
+mod terrain_contact;
+pub use terrain_contact::{
+    SdfTerrainBatchLimits, SdfTerrainBatchReport, SdfTerrainBody, SdfTerrainContact,
+    SdfTerrainContactBatch, SdfTerrainContactError, SdfTerrainTriangles, SDF_TERRAIN_MAX_TRIANGLES,
+    SDF_TERRAIN_ORDINAL_BASE, SDF_TERRAIN_ORDINAL_LIMIT, SDF_TERRAIN_WORK_PER_QUERY,
+    SDF_TERRAIN_WORK_PER_TRIANGLE,
 };
 mod broad_phase;
 pub use broad_phase::{

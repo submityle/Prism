@@ -34,8 +34,12 @@ pub use sdf::{
     SdfRebakePoint, SdfRebakeRegion, SdfRebakeReport, SdfRebakeResource, SdfRebakeUpdate,
     SdfRebakeWork, SdfRollingConfig, SdfShapeError, SdfSleepConfig, SdfSleepReport, SdfSolveOrder,
     SdfSphereBatchError, SdfSphereBatchLimits, SdfSphereBatchReport, SdfSphereBody,
-    SdfSphereContactBatch, WorldSdfPhysicsBridge, WorldSdfSnapshot, WorldSdfTransform,
-    SDF_BOX_QUERIES_PER_BOX, SDF_CAPSULE_AXIS, SDF_MAX_HALF_EXTENT_MM, SDF_ORIENTATION_ONE,
+    SdfSphereContactBatch, SdfTerrainBatchLimits, SdfTerrainBatchReport, SdfTerrainBody,
+    SdfTerrainCacheError, SdfTerrainContact, SdfTerrainContactBatch, SdfTerrainContactError,
+    SdfTerrainGenerateReport, SdfTerrainTriangles, WorldSdfPhysicsBridge, WorldSdfSnapshot,
+    WorldSdfTransform, SDF_BOX_QUERIES_PER_BOX, SDF_CAPSULE_AXIS, SDF_MAX_HALF_EXTENT_MM,
+    SDF_ORIENTATION_ONE, SDF_TERRAIN_MAX_TRIANGLES, SDF_TERRAIN_ORDINAL_BASE,
+    SDF_TERRAIN_ORDINAL_LIMIT, SDF_TERRAIN_WORK_PER_QUERY, SDF_TERRAIN_WORK_PER_TRIANGLE,
     WORLD_SDF_BRICK_METADATA_BYTES, WORLD_SDF_HEADER_BYTES, WORLD_SDF_SAMPLE_BYTES,
 };
 #[cfg(feature = "tasks")]

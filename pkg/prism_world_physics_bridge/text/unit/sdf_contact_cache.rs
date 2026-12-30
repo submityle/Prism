@@ -5,6 +5,9 @@
 //! so the zero plane is `y = 0` and one millimetre of world space is one
 //! millimetre of distance) plus unit-mass spheres of radius 100 mm.
 
+#[path = "sdf_terrain_contact.rs"]
+mod sdf_terrain_contact;
+
 use core::mem::size_of;
 
 use glam::{Quat, Vec3};

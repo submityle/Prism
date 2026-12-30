@@ -149,8 +149,18 @@ use prism_world_residency::BrickCoord;
 use super::{
     SdfBoxContactBatch, SdfBridgeError, SdfBroadPhase, SdfDistanceGradient, SdfPairCacheError,
     SdfPairContactBatch, SdfPhysicsSnapshot, SdfSphereBatchError, SdfSphereBody,
-    SdfSphereContactBatch, WorldSdfTransform,
+    SdfSphereContactBatch, SdfTerrainContact, SdfTerrainContactBatch, SdfTerrainContactError,
+    WorldSdfTransform,
 };
+
+/// Generation channel bit for the SDF field (sphere batch) contacts.
+const CHANNEL_FIELD: u8 = 1 << 0;
+/// Generation channel bit for the oriented box contacts.
+const CHANNEL_BOX: u8 = 1 << 1;
+/// Generation channel bit for the body-pair contacts.
+const CHANNEL_PAIR: u8 = 1 << 2;
+/// Generation channel bit for the terrain triangle contacts.
+const CHANNEL_TERRAIN: u8 = 1 << 3;
 
 /// Hard limits for [`SdfContactCache`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1308,6 +1318,77 @@ pub struct SdfPairGenerateReport {
     pub max_penetration_m: f32,
 }
 
+/// Result of one [`SdfContactCache::generate_terrain`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SdfTerrainGenerateReport {
+    /// Bodies queried against the triangle set.
+    pub bodies: usize,
+    /// Triangles in the batch.
+    pub triangles: usize,
+    /// Manifolds published by the narrow phase.
+    pub manifolds: usize,
+    /// Contact points published by the narrow phase.
+    pub contacts: usize,
+    /// Bodies that produced at least one manifold.
+    pub bodies_with_contacts: usize,
+    /// Triangles whose bounds the pre-filter tested.
+    pub triangles_tested: usize,
+    /// Triangles that reached the narrow phase.
+    pub queries: usize,
+    /// Work units the narrow phase spent.
+    pub work: usize,
+    /// Points merged into a neighbouring duplicate.
+    pub deduped: usize,
+    /// Points that matched a resident contact.
+    pub matched: usize,
+    /// Points inserted as new resident contacts.
+    pub inserted: usize,
+    /// Resident contacts after the merge.
+    pub resident: usize,
+    /// Configured resident capacity.
+    pub capacity: usize,
+    /// Deepest penetration published, in metres.
+    pub max_penetration_m: f32,
+}
+
+/// Failure of one [`SdfContactCache::generate_terrain`] call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SdfTerrainCacheError {
+    /// The cache lifecycle rejected the call.
+    Cache(SdfContactCacheError),
+    /// The terrain narrow phase rejected the call.
+    Terrain(SdfTerrainContactError),
+    /// The batch worst case exceeds the per-tick contact budget.
+    ContactBudgetExceeded {
+        /// Points implied by the batch.
+        required: usize,
+        /// Maximum accepted points per tick.
+        limit: usize,
+    },
+    /// A staged manifold named a body the batch does not own.
+    UnknownBody(BodyHandle),
+}
+
+impl fmt::Display for SdfTerrainCacheError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "SDF terrain cache error: {self:?}")
+    }
+}
+
+impl std::error::Error for SdfTerrainCacheError {}
+
+impl From<SdfContactCacheError> for SdfTerrainCacheError {
+    fn from(error: SdfContactCacheError) -> Self {
+        Self::Cache(error)
+    }
+}
+
+impl From<SdfTerrainContactError> for SdfTerrainCacheError {
+    fn from(error: SdfTerrainContactError) -> Self {
+        Self::Terrain(error)
+    }
+}
+
 /// Persistent contact cache and minimal sequential-impulse solver.
 ///
 /// The cache owns every allocation; the hot path reuses reserved buffers.
@@ -1321,6 +1402,8 @@ pub struct SdfContactCache {
     records: Vec<SdfPersistentContact>,
     staged: Vec<StagedContact>,
     query: Vec<ContactManifold>,
+    /// Terrain manifolds of the current tick, staged before commit.
+    terrain_query: Vec<SdfTerrainContact>,
     manifolds: Vec<ContactManifold>,
     solve_points: Vec<SolvePoint>,
     sleep_config: SdfSleepConfig,
@@ -1334,7 +1417,13 @@ pub struct SdfContactCache {
     manifolds_dirty: bool,
     tick: u64,
     open: bool,
-    generated: bool,
+    /// Bit mask of the generation channels that already ran this tick.
+    ///
+    /// One bit per channel (`CHANNEL_FIELD`, `CHANNEL_BOX`, `CHANNEL_PAIR`,
+    /// `CHANNEL_TERRAIN`) means each channel runs at most once per tick while
+    /// all of them may run in the same tick. Their key spaces are disjoint, so
+    /// mixing them cannot alias a warm-start slot.
+    generated: u8,
     solved: bool,
 }
 
@@ -1379,6 +1468,10 @@ impl SdfContactCache {
         query
             .try_reserve_exact(limits.max_contacts_per_tick)
             .map_err(|_| SdfContactCacheError::AllocationFailed)?;
+        let mut terrain_query = Vec::new();
+        terrain_query
+            .try_reserve_exact(limits.max_contacts_per_tick)
+            .map_err(|_| SdfContactCacheError::AllocationFailed)?;
         let mut materials = Vec::new();
         materials
             .try_reserve_exact(limits.max_materials)
@@ -1415,6 +1508,7 @@ impl SdfContactCache {
             records,
             staged,
             query,
+            terrain_query,
             manifolds,
             solve_points,
             sleep_config,
@@ -1428,7 +1522,7 @@ impl SdfContactCache {
             manifolds_dirty: false,
             tick: 0,
             open: false,
-            generated: false,
+            generated: 0,
             solved: false,
         })
     }
@@ -1629,7 +1723,7 @@ impl SdfContactCache {
         }
         self.staged.clear();
         self.open = true;
-        self.generated = false;
+        self.generated = 0;
         self.solved = false;
         Ok(())
     }
@@ -1647,7 +1741,7 @@ impl SdfContactCache {
         if !self.open {
             return Err(SdfContactCacheError::TickNotOpen);
         }
-        if self.generated {
+        if self.generated & CHANNEL_FIELD != 0 {
             return Err(SdfContactCacheError::GenerateAlreadyPerformed);
         }
         let possible = batch.spheres().len();
@@ -1667,7 +1761,7 @@ impl SdfContactCache {
         }
 
         self.stage_generated(batch, world)?;
-        self.generated = true;
+        self.generated |= CHANNEL_FIELD;
         let committed = self.commit_staged()?;
         Ok(SdfContactGenerateReport {
             contacts: self.query.len(),
@@ -1738,7 +1832,7 @@ impl SdfContactCache {
         if !self.open {
             return Err(SdfContactCacheError::TickNotOpen);
         }
-        if self.generated {
+        if self.generated & CHANNEL_FIELD != 0 {
             return Err(SdfContactCacheError::GenerateAlreadyPerformed);
         }
         let spheres = batch.spheres();
@@ -1886,7 +1980,7 @@ impl SdfContactCache {
         }
 
         self.stage_generated(batch, world)?;
-        self.generated = true;
+        self.generated |= CHANNEL_FIELD;
         let committed = self.commit_staged()?;
         report.generate = SdfContactGenerateReport {
             contacts: self.query.len(),
@@ -1940,7 +2034,7 @@ impl SdfContactCache {
         if !self.open {
             return Err(SdfContactCacheError::TickNotOpen.into());
         }
-        if self.generated {
+        if self.generated & CHANNEL_BOX != 0 {
             return Err(SdfContactCacheError::GenerateAlreadyPerformed.into());
         }
         let worst = batch.worst_case_contacts();
@@ -1959,7 +2053,7 @@ impl SdfContactCache {
             });
         }
         self.stage_generated_boxes(batch, world)?;
-        self.generated = true;
+        self.generated |= CHANNEL_BOX;
         let committed = self.commit_staged()?;
         Ok(SdfBoxGenerateReport {
             boxes: narrow.boxes,
@@ -2037,7 +2131,7 @@ impl SdfContactCache {
         if !self.open {
             return Err(SdfContactCacheError::TickNotOpen.into());
         }
-        if self.generated {
+        if self.generated & CHANNEL_PAIR != 0 {
             return Err(SdfContactCacheError::GenerateAlreadyPerformed.into());
         }
         let worst = batch.worst_case_contacts();
@@ -2056,7 +2150,7 @@ impl SdfContactCache {
             });
         }
         self.stage_generated_pairs(batch, world)?;
-        self.generated = true;
+        self.generated |= CHANNEL_PAIR;
         let committed = self.commit_staged()?;
         Ok(SdfPairGenerateReport {
             pairs: narrow.pairs,
@@ -2068,6 +2162,141 @@ impl SdfContactCache {
             capacity: self.limits.max_contacts,
             max_penetration_m: narrow.max_penetration_m,
         })
+    }
+
+    /// Generates terrain triangle contacts and folds them into the persistent
+    /// cache.
+    ///
+    /// May run once per tick, and may run in the *same* tick as
+    /// [`Self::generate`], [`Self::generate_boxes`] and [`Self::generate_pairs`],
+    /// because each channel guards its own bit of the per-tick generation mask.
+    /// Staged contacts go through the same [`stage_manifold`] pipeline as the
+    /// field, box and pair paths, so warm starting, Coulomb and rolling
+    /// friction, sleeping and the impulse solver are reused verbatim; the only
+    /// difference is that the triangle's own material, when supplied, replaces
+    /// the per-body material combination.
+    ///
+    /// # Key space
+    ///
+    /// A terrain contact is keyed by the canonical body pair, the triangle
+    /// ordinal in the batch's triangle list offset by
+    /// `SDF_TERRAIN_ORDINAL_BASE` (in the `sphere` slot of
+    /// [`SdfContactKey`]) and the point index (the `feature` slot). The offset
+    /// keeps the space disjoint from the pair ordinals, which start at zero and
+    /// count a handful of descriptors, so a body touching terrain and another
+    /// rigid body in the same tick cannot alias a warm-start slot.
+    ///
+    /// # Budgets
+    ///
+    /// The batch enforces its own triangle, query, work and contact budgets
+    /// before publishing anything, and the realised point count is checked
+    /// against [`SdfContactCacheLimits::max_contacts_per_tick`] before a single
+    /// contact is staged, so a rejected call leaves the resident cache, the
+    /// tick state and the world untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SdfTerrainCacheError`] for a lifecycle violation, a
+    /// narrow-phase failure, an unknown body in a staged manifold, or an
+    /// exceeded contact budget.
+    pub fn generate_terrain(
+        &mut self,
+        batch: &mut SdfTerrainContactBatch,
+        world: &PhysicsWorld,
+    ) -> Result<SdfTerrainGenerateReport, SdfTerrainCacheError> {
+        self.generate_terrain_impl(batch, world, true)
+    }
+
+    /// [`Self::generate_terrain`] with the AABB pre-filter disabled.
+    ///
+    /// Every triangle of the batch reaches the narrow phase, which is only
+    /// useful as an oracle: the conservative pre-filter must produce exactly the
+    /// same contacts, so a caller can compare the two runs bit for bit.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::generate_terrain`].
+    pub fn generate_terrain_exhaustive(
+        &mut self,
+        batch: &mut SdfTerrainContactBatch,
+        world: &PhysicsWorld,
+    ) -> Result<SdfTerrainGenerateReport, SdfTerrainCacheError> {
+        self.generate_terrain_impl(batch, world, false)
+    }
+
+    /// Shared body of the terrain generation channel.
+    fn generate_terrain_impl(
+        &mut self,
+        batch: &mut SdfTerrainContactBatch,
+        world: &PhysicsWorld,
+        cull: bool,
+    ) -> Result<SdfTerrainGenerateReport, SdfTerrainCacheError> {
+        if !self.open {
+            return Err(SdfContactCacheError::TickNotOpen.into());
+        }
+        if self.generated & CHANNEL_TERRAIN != 0 {
+            return Err(SdfContactCacheError::GenerateAlreadyPerformed.into());
+        }
+        self.terrain_query.clear();
+        let narrow = if cull {
+            batch.generate(world, &mut self.terrain_query)?
+        } else {
+            batch.generate_exhaustive(world, &mut self.terrain_query)?
+        };
+        let points = self
+            .terrain_query
+            .iter()
+            .map(|contact| contact.manifold().len())
+            .sum::<usize>();
+        if points > self.limits.max_contacts_per_tick {
+            return Err(SdfTerrainCacheError::ContactBudgetExceeded {
+                required: points,
+                limit: self.limits.max_contacts_per_tick,
+            });
+        }
+        self.stage_terrain(batch, world)?;
+        self.generated |= CHANNEL_TERRAIN;
+        let committed = self.commit_staged()?;
+        Ok(SdfTerrainGenerateReport {
+            bodies: narrow.bodies,
+            triangles: narrow.triangles,
+            manifolds: narrow.manifolds,
+            contacts: narrow.contacts,
+            bodies_with_contacts: narrow.bodies_with_contacts,
+            triangles_tested: narrow.triangles_tested,
+            queries: narrow.queries,
+            work: narrow.work,
+            deduped: narrow.deduped,
+            matched: committed.matched,
+            inserted: committed.inserted,
+            resident: self.records.len(),
+            capacity: self.limits.max_contacts,
+            max_penetration_m: narrow.max_penetration_m,
+        })
+    }
+
+    /// Stages the terrain manifolds, validating each body against the batch.
+    fn stage_terrain(
+        &mut self,
+        batch: &SdfTerrainContactBatch,
+        world: &PhysicsWorld,
+    ) -> Result<(), SdfTerrainCacheError> {
+        for contact in &self.terrain_query {
+            let manifold = contact.manifold();
+            if !batch.contains_body(manifold.body_b) {
+                return Err(SdfTerrainCacheError::UnknownBody(manifold.body_b));
+            }
+            stage_manifold(
+                manifold,
+                contact.ordinal(),
+                world,
+                &self.materials,
+                self.default_material,
+                contact.material(),
+                &mut self.staged,
+            )?;
+        }
+        Ok(())
     }
 
     /// Stages the pair manifolds, validating both endpoints against the batch.
@@ -2093,6 +2322,7 @@ impl SdfContactCache {
                 world,
                 &self.materials,
                 self.default_material,
+                None,
                 &mut self.staged,
             )?;
         }
@@ -2119,6 +2349,7 @@ impl SdfContactCache {
             world,
             &self.materials,
             self.default_material,
+            None,
             &mut self.staged,
         )?;
         self.commit_staged()?;
@@ -2336,7 +2567,7 @@ impl SdfContactCache {
         self.staged.clear();
         self.tick = self.tick.saturating_add(1);
         self.open = false;
-        self.generated = false;
+        self.generated = 0;
         self.solved = false;
         Ok(SdfContactEndTickReport {
             matched,
@@ -3067,17 +3298,23 @@ where
     staged.clear();
     for manifold in query {
         let ordinal = ordinal_of(manifold.body_b)?;
-        stage_manifold(manifold, ordinal, world, materials, fallback, staged)?;
+        stage_manifold(manifold, ordinal, world, materials, fallback, None, staged)?;
     }
     Ok(())
 }
 
+/// Stages one manifold under the key `(body_a, body_b, sphere, point index)`.
+///
+/// `material_override` replaces the per-body material combination. The terrain
+/// channel uses it to hand each triangle its own material without registering a
+/// per-body entry that would also leak into the field and pair channels.
 fn stage_manifold(
     manifold: &ContactManifold,
     sphere: u32,
     world: &PhysicsWorld,
     materials: &[(BodyHandle, SdfContactMaterial)],
     fallback: SdfContactMaterial,
+    material_override: Option<SdfContactMaterial>,
     output: &mut Vec<StagedContact>,
 ) -> Result<(), SdfContactCacheError> {
     if manifold.body_a == BodyHandle::INVALID || manifold.body_b == BodyHandle::INVALID {
@@ -3096,9 +3333,14 @@ fn stage_manifold(
     }
     let normal = normal / length;
     let flip = body_order(manifold.body_a) > body_order(manifold.body_b);
-    let material_a = resolve_material(materials, fallback, manifold.body_a, world);
-    let material_b = resolve_material(materials, fallback, manifold.body_b, world);
-    let material = material_a.combine(material_b);
+    let material = match material_override {
+        Some(material) => material,
+        None => {
+            let material_a = resolve_material(materials, fallback, manifold.body_a, world);
+            let material_b = resolve_material(materials, fallback, manifold.body_b, world);
+            material_a.combine(material_b)
+        }
+    };
     for (feature, point) in manifold.points().iter().enumerate() {
         if !point.point_a.is_finite() || !point.point_b.is_finite() {
             return Err(SdfContactCacheError::InvalidContactPoint);
