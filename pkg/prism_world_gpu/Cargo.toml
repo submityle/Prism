@@ -169,6 +169,11 @@ path = "text/integration/sdf_gpu.rs"
 required-features = ["gpu"]
 
 [[test]]
+name = "sdf_sphere_solve_gpu"
+path = "text/integration/sdf_sphere_solve_gpu.rs"
+required-features = ["gpu"]
+
+[[test]]
 name = "sdf_toroidal_gpu"
 path = "text/integration/sdf_toroidal_gpu.rs"
 required-features = ["gpu"]

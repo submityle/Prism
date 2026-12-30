@@ -77,6 +77,24 @@ pub use sdf::{
 pub use sector_proxies::{GpuSectorProxies, GpuSectorProxyError, ProxyUploadStats};
 
 #[cfg(feature = "gpu")]
+mod sdf_sphere_solve;
+
+#[cfg(feature = "gpu")]
+pub use sdf_sphere_solve::{
+    check_contact_independence, encode_contacts, solve_routed, GpuSdfSphereSolve,
+    SdfSphereSolveBudget, SdfSphereSolveBytes, SdfSphereSolveConfig, SdfSphereSolveConfigError,
+    SdfSphereSolveContact, SdfSphereSolveContactRecord, SdfSphereSolveCounters,
+    SdfSphereSolveError, SdfSphereSolveFallbackReason, SdfSphereSolveOutcome, SdfSphereSolveResult,
+    SdfSphereSolveResultRecord, SdfSphereSolveTolerance, SdfSphereSolveWord,
+    SDF_SPHERE_SOLVE_ABI_VERSION, SDF_SPHERE_SOLVE_CONTACT_BYTES, SDF_SPHERE_SOLVE_CONTACT_ROWS,
+    SDF_SPHERE_SOLVE_ENTRY, SDF_SPHERE_SOLVE_FIXED_UNIT, SDF_SPHERE_SOLVE_FRACTION_BITS,
+    SDF_SPHERE_SOLVE_MAX_ITERATIONS, SDF_SPHERE_SOLVE_MAX_MAGNITUDE,
+    SDF_SPHERE_SOLVE_MAX_POSITION_ROUNDS, SDF_SPHERE_SOLVE_MAX_VELOCITY_ITERATIONS,
+    SDF_SPHERE_SOLVE_RESULT_BYTES, SDF_SPHERE_SOLVE_RESULT_ROWS, SDF_SPHERE_SOLVE_UNIFORM_BYTES,
+    SDF_SPHERE_SOLVE_WGSL, SDF_SPHERE_SOLVE_WORKGROUP,
+};
+
+#[cfg(feature = "gpu")]
 mod scatter;
 
 #[cfg(feature = "gpu")]
