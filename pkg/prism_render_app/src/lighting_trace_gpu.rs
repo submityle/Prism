@@ -23,6 +23,7 @@ use prism_render_architecture::ray_scene::{
     native_material_evaluator::native_gi_texture_row_is_valid, GpuBvhBuffers,
     NativeGiMaterialEvaluationRecord, NativeGiMaterialEvaluatorConfig, RayHitAttributeRecord,
     RayHitMaterialSnapshot, NATIVE_GI_MATERIAL_EVALUATOR_ABI_VERSION,
+    NATIVE_GI_EXECUTION_TABLE_BINDING, NATIVE_GI_LIGHT_TREE_BINDING,
     NATIVE_GI_MATERIAL_EVALUATOR_CONFIG_WORDS, NODE_WORDS, TRIANGLE_WORDS,
 };
 use prism_render_driver as rhi;
@@ -2301,6 +2302,13 @@ pub struct LightingTraceGpu {
     evaluator_dummy_vt_page_table: rhi::BufferId,
     evaluator_dummy_vt_config: rhi::BufferId,
     evaluator_dummy_light_tree: rhi::BufferId,
+    /// Whether the evaluator's pipeline layout carries the light-tree binding.
+    ///
+    /// The tree costs a ninth storage buffer against a portable floor of eight,
+    /// so the binding only exists on adapters that can afford it. Everything
+    /// downstream (bind group, uploads, header writes) has to agree with this
+    /// flag or the group and its layout stop matching.
+    evaluator_light_tree_admitted: bool,
     evaluator_dummy_vt_atlas: rhi::TextureId,
     evaluator_dummy_vt_atlas_view: rhi::TextureViewId,
     evaluator_dummy_vt_sampler: rhi::SamplerId,
@@ -2450,9 +2458,7 @@ impl LightingTraceGpu {
             module: candidate_shader,
             entry_point: "main".into(),
         });
-        let evaluator_layout = device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
-            label: Some("native-gi-material-evaluator-layout".into()),
-            entries: vec![
+        let evaluator_entries = vec![
                 rhi::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: rhi::ShaderStages::COMPUTE,
@@ -2495,7 +2501,10 @@ impl LightingTraceGpu {
                     },
                     count: None,
                 },
-            ],
+        ];
+        let evaluator_layout = device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
+            label: Some("native-gi-material-evaluator-layout".into()),
+            entries: evaluator_entries.clone(),
         });
         let bindless = device
             .capabilities()
@@ -2602,8 +2611,39 @@ impl LightingTraceGpu {
         let evaluator_vt_layout =
             device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
                 label: Some("native-gi-material-evaluator-vt-layout".into()),
-                entries: evaluator_vt_entries,
+                entries: evaluator_vt_entries.clone(),
             });
+        // The tree is the evaluator's only optional binding: it costs a ninth
+        // storage buffer while the portable floor is eight, so an adapter that
+        // cannot afford it must get a pipeline layout without this entry and a
+        // shader without the hook. Otherwise a device that renders today would
+        // fail `create_pipeline_layout` outright.
+        let storage_entries = |entries: &[rhi::BindGroupLayoutEntry]| -> u32 {
+            entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.ty,
+                        rhi::BindingType::Buffer {
+                            ty: rhi::BufferBindingType::Storage { .. },
+                            ..
+                        }
+                    )
+                })
+                .count() as u32
+        };
+        let evaluator_storage_without_tree =
+            storage_entries(&evaluator_entries) + storage_entries(&evaluator_vt_entries) + 1;
+        let max_storage_buffers = device
+            .capabilities()
+            .limits
+            .max_storage_buffers_per_shader_stage;
+        let light_tree_admitted = evaluator_storage_without_tree < max_storage_buffers;
+        let execution_bindings = if light_tree_admitted {
+            vec![NATIVE_GI_EXECUTION_TABLE_BINDING, NATIVE_GI_LIGHT_TREE_BINDING]
+        } else {
+            vec![NATIVE_GI_EXECUTION_TABLE_BINDING]
+        };
         let evaluator_execution_layout =
             device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
                 label: Some("native-gi-material-evaluator-execution-layout".into()),
@@ -2612,15 +2652,16 @@ impl LightingTraceGpu {
                 // has to be large enough to read that header, so an absent
                 // tree is a sixteen-byte zeroed buffer rather than a missing
                 // binding the pipeline layout would reject.
-                entries: [0, 1]
-                    .into_iter()
-                    .map(|binding| rhi::BindGroupLayoutEntry {
+                entries: execution_bindings
+                    .iter()
+                    .map(|&binding| rhi::BindGroupLayoutEntry {
                         binding,
                         visibility: rhi::ShaderStages::COMPUTE,
                         ty: rhi::BindingType::Buffer {
                             ty: rhi::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
-                            min_binding_size: (binding == 1).then_some(16),
+                            min_binding_size: (binding == NATIVE_GI_LIGHT_TREE_BINDING)
+                                .then_some(16),
                         },
                         count: None,
                     })
@@ -2647,11 +2688,14 @@ impl LightingTraceGpu {
                 "/native_gi_material_evaluator.wgsl"
             ))
         };
+        let evaluator_shader_source = if light_tree_admitted {
+            Cow::Owned(light_tree_upload::with_light_tree(evaluator_shader_source))
+        } else {
+            Cow::Borrowed(evaluator_shader_source)
+        };
         let evaluator_shader = device.create_shader_module(&rhi::ShaderModuleDescriptor {
             label: Some("native-gi-material-evaluator".into()),
-            source: rhi::ShaderSource::Wgsl(Cow::Owned(light_tree_upload::with_light_tree(
-                evaluator_shader_source,
-            ))),
+            source: rhi::ShaderSource::Wgsl(evaluator_shader_source),
         });
         let evaluator_pipeline = device.create_compute_pipeline(&rhi::ComputePipelineDescriptor {
             label: Some("native-gi-material-evaluator".into()),
@@ -2808,6 +2852,7 @@ impl LightingTraceGpu {
             evaluator_dummy_vt_page_table,
             evaluator_dummy_vt_config,
             evaluator_dummy_light_tree,
+            evaluator_light_tree_admitted: light_tree_admitted,
             evaluator_dummy_vt_atlas,
             evaluator_dummy_vt_atlas_view,
             evaluator_dummy_vt_sampler,
@@ -3968,6 +4013,14 @@ impl LightingTraceGpu {
             entries: buffers
                 .into_iter()
                 .zip(sizes)
+                // The tree entry only exists when the adapter could afford the
+                // ninth storage buffer, so the bound entries must match the
+                // layout that was actually built.
+                .take(if self.evaluator_light_tree_admitted {
+                    2
+                } else {
+                    1
+                })
                 .enumerate()
                 .map(|(binding, (buffer, size))| rhi::BindGroupEntry {
                     binding: binding as u32,

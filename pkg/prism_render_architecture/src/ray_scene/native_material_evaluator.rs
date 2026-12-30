@@ -50,6 +50,14 @@ pub const NATIVE_GI_MATERIAL_TEXTURE_ROWS_BINDING: u32 = 2;
 pub const NATIVE_GI_EXECUTION_TABLE_GROUP: u32 = 2;
 /// Consecutive plan/program rows share this single storage binding.
 pub const NATIVE_GI_EXECUTION_TABLE_BINDING: u32 = 0;
+/// Packed light-tree hierarchy (header, nodes, leaves) in the execution group.
+///
+/// This binding is the only one in the evaluator whose presence is optional: the
+/// light tree adds a ninth storage buffer, and the portable floor is eight, so a
+/// device that cannot afford it gets a pipeline layout without this entry and a
+/// shader that never mentions the tree. See
+/// `lighting_trace_gpu`'s evaluator construction for the admission test.
+pub const NATIVE_GI_LIGHT_TREE_BINDING: u32 = 1;
 /// VT page-table storage binding.
 pub const NATIVE_GI_VT_PAGE_TABLE_BINDING: u32 = 5;
 /// VT configuration storage binding.

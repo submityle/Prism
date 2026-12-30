@@ -120,7 +120,17 @@ fn hit_context_stride_and_evaluator_abi_have_one_current_version() {
 #[test]
 fn evaluator_binding_contract_matches_portable_and_bindless_descriptors() {
     use prism_render_architecture::ray_scene::native_material_evaluator as abi;
-    for bindless in [false, true] {
+    // The light tree is the evaluator's only optional binding. It costs one
+    // extra storage buffer, and the portable floor is eight (the evaluator
+    // already spends all eight), so the same pipeline is built with and
+    // without it depending on the adapter. Pin both shapes explicitly rather
+    // than recomputing the admission rule here: a test that re-derives the
+    // rule cannot catch the rule going wrong.
+    for (bindless, max_storage_buffers, tree) in [
+        (false, 8, false),
+        (false, 16, true),
+        (true, 16, true),
+    ] {
         let capabilities = rhi::DeviceCapabilities {
             backend: rhi::Backend::Noop,
             features: if bindless {
@@ -130,6 +140,7 @@ fn evaluator_binding_contract_matches_portable_and_bindless_descriptors() {
             },
             limits: rhi::Limits {
                 max_bindings_per_bind_group: MATERIAL_TEXTURE_HEAP_CAPACITY,
+                max_storage_buffers_per_shader_stage: max_storage_buffers,
                 ..rhi::Limits::baseline()
             },
         };
@@ -185,9 +196,17 @@ fn evaluator_binding_contract_matches_portable_and_bindless_descriptors() {
             }
         );
         assert_eq!(bindings("native-gi-material-evaluator-vt-layout"), material);
+        let execution = if tree {
+            vec![
+                abi::NATIVE_GI_EXECUTION_TABLE_BINDING,
+                abi::NATIVE_GI_LIGHT_TREE_BINDING,
+            ]
+        } else {
+            vec![abi::NATIVE_GI_EXECUTION_TABLE_BINDING]
+        };
         assert_eq!(
             bindings("native-gi-material-evaluator-execution-layout"),
-            [abi::NATIVE_GI_EXECUTION_TABLE_BINDING]
+            execution
         );
         assert_eq!(abi::NATIVE_GI_EVALUATOR_STATE_GROUP, 0);
         assert_eq!(abi::NATIVE_GI_MATERIAL_EVALUATOR_GROUP, 1);
