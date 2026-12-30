@@ -625,3 +625,22 @@ GI 的命中点直射来自 `incident_lighting` 打包表，而 `NativeGiInciden
 
 - 窗口呈现路径的读数与离屏路径共用同一条实现，但窗口帧没有硬件级用例（与 §14 记录的窗口路径缺口同源）。
 - 读数只有"退回的 tile 数"，没有"每 tile 被丢掉了多少灯"的分布；要看这个得让 cull 写更细的直方图。
+
+## 21. 2026-12-30 检查点（十一）：窗口呈现路径也有了硬件证据
+
+§14 与 §20.4 都把"窗口路径没有硬件用例"记为缺口：`cull` 与 `light_cull_overflow_tiles` 的读数在离屏路径上有真实 Metal 证据，在 `WindowRenderTargets::drive_with_surface_views` 上只有结构性覆盖。补上这条路径的代价是拿不到真窗口句柄（`WgpuInstance::create_surface` 需要 OS 句柄），所以测试用一个只替换 `Surface` 类型的包装实例（`pkg/prism_render_app/text/unit/window_path_evidence.rs` 的 `WindowlessSurface`，真 wgpu 纹理 + `RENDER_ATTACHMENT | COPY_SRC`）——swapchain 协商、composite、cull、回读全部是生产代码，唯一没覆盖的是"交给平台合成器上屏"这一步。
+
+### 21.1 三条断言与实测
+
+- **cull 真的派发**：`punctual` 65 盏（`LIGHT_CULL_TOKEN_CAP = 64` 的边界 +1）时同一帧同时成立三件事——`light_cull_passes_recorded` 增量 `+2`、`submission` 前进、`stats.execution_trace.outcome == Presented`（离屏路径只会是 `Submitted`）。跨帧累计 0 → 2 → 4，稳定。断言写成"增量 > 0 + 三件套归因"，不硬编码每帧 2 次。
+- **回读在窗口路径生效**：cull 帧 `light_cull_overflow_tiles` 为 `None`，`wait_idle()` + 再一帧 `app.update()` 之后为 `Some(0)` —— 正是 `presentation.rs` 里 `request_…` 与 `poll_…` 同帧调用造成的一帧延迟；值是 GPU 拷贝回来的真实计数，不是"非 `None` 就算过"。
+- **AOV 在窗口路径不捕获**：启用 `with_aov_output` 后逐帧断言 `AovStatus::Idle`（连 `Pending` 都不许出现）、`captures() == 0`、目标文件不存在；最后断言 capture 根目录存在（`AovCapture::new` 会建目录 ⇒ 证明 capture 真装进了 render world）且目录里 `read_dir` 为空。
+
+### 21.2 为什么 8×8
+
+`WindowlessSurface` 只声明 `Rgba8Unorm` + `Fifo`，协商结果是 `8x8`。8×8 恰好等于**一个 light-cull tile**，所以"没有 tile 超预算"是一个能被核对成 0 的真实数字，而不是"太小了所以没触发"。
+
+### 21.3 仍缺
+
+- 上屏本身（`present()` 在测试里直接 `Ok`）与 VSync 行为无覆盖——这在无头环境里不可观测。
+- `warm_native_execution_tables` 硬编码 `RenderRuntimeResource<WgpuInstance>`，包装实例用不了，夹具改为 16 帧预算轮询到 cull 帧出现（首帧冷材料发布会失败，属既有行为）。
