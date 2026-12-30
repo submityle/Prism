@@ -63,6 +63,8 @@ pub const SCENE_TEMPLATE_KIND: u128 = 0x5052_4953_4d5f_5343_454e_455f_544d_5031;
 pub const SCENE_TEMPLATE_SCHEMA: u32 = 2;
 
 pub mod audio;
+#[cfg(feature = "materialize")]
+pub mod cascade_rebuild;
 pub mod cost;
 #[cfg(feature = "materialize")]
 pub mod edit_history;
@@ -110,6 +112,13 @@ pub mod template_hot_reload;
 pub mod template_view;
 
 pub use audio::AudioSourceNode;
+#[cfg(feature = "materialize")]
+pub use cascade_rebuild::{
+    apply_cascade_rebuild, cascade_rebuild, plan_cascade_rebuild, CascadeBudget,
+    CascadeBudgetReject, CascadeBudgetScope, CascadeCause, CascadeCost, CascadeFailure,
+    CascadeInstanceDetail, CascadeKey, CascadeOutcome, CascadePlan, CascadeReport, CascadeTarget,
+    CascadeTreeDetail, RebuildReason, StalePlan, StalePlanCause, VariantDisposition,
+};
 pub use cost::ScenePlanCost;
 #[cfg(feature = "materialize")]
 pub use edit_history::{
@@ -310,6 +319,10 @@ mod typed_view_spawn_tests;
 #[cfg(test)]
 #[path = "../text/unit/audio.rs"]
 mod audio_tests;
+
+#[cfg(all(test, feature = "materialize"))]
+#[path = "../text/unit/cascade_rebuild.rs"]
+mod cascade_rebuild_tests;
 
 #[cfg(test)]
 #[path = "../text/unit/cost.rs"]
