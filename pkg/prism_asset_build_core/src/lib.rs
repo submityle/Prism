@@ -42,12 +42,16 @@ pub mod editable_settings;
 pub mod editable_storage;
 /// Executes a build graph through DDC/CAS into transactional publication.
 pub mod executor;
+/// Capacity management and crash-safe garbage collection for build outputs.
+pub mod gc;
 /// Deterministic dependency graph and serial processor execution.
 pub mod graph;
 /// Versioned deterministic artifact-key derivation.
 pub mod hash;
 /// Mature-library-backed source importers and canonical runtime artifacts.
 pub mod import;
+/// Deterministic byte inventory of one local build-output directory.
+pub mod inventory;
 /// Processor contracts and build-node declarations.
 pub mod job;
 /// Binds committed mesh-derived products to source keys and build revisions.
@@ -153,11 +157,20 @@ pub use executor::{
     NodeFailureKind, NodeOutcome, NodePhase, NodeReport, ObservedBuild, ObserverError,
     ObserverFailure, ReportOutcome, ReportedBuild, WaveReport,
 };
+pub use gc::{
+    apply, exclusive_usage, marker_path, plan, quarantine_path, recover, BuildInProgressGuard,
+    GcBudget, GcBudgetField, GcDeferral, GcDeletion, GcError, GcPlan, GcPolicy, GcReport,
+    GcRequirements,
+};
 pub use graph::{BuildError, BuildGraph, BuildOutputs};
 pub use hash::{derive_artifact_key, ArtifactKeyInputs, HashError};
 pub use import::{
     ImportSelector, ImporterDescriptor, ImporterHandle, ImporterPlugin, ImporterRegistry,
     ImporterRegistryError, ImporterSelectionError,
+};
+pub use inventory::{
+    blob_digests, blob_path, record_access, AccessSource, AssetInventory, BlobRecord,
+    InventoryError, InventoryPolicy, InventoryTotals, MarkerRecord, RevisionRecord,
 };
 pub use job::{BuildJob, JobId, Processor, ProcessorError};
 pub use package::{

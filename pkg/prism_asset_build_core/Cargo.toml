@@ -40,5 +40,13 @@ path = "text/integration/incremental_rebuild_evidence.rs"
 name = "parallel_determinism_evidence"
 path = "text/integration/parallel_determinism_evidence.rs"
 
+[[test]]
+name = "cache_gc_evidence"
+path = "text/integration/cache_gc_evidence.rs"
+
+[[test]]
+name = "cache_gc_crash_safety"
+path = "text/integration/cache_gc_crash_safety.rs"
+
 [lints]
 workspace = true

@@ -328,12 +328,20 @@ impl RevisionStore {
                 .root
                 .join("revisions")
                 .join(format!("{}.manifest", revision.0));
-            let bytes = fs::read(&path).map_err(|error| {
-                PublishError::Io(io::Error::new(
-                    error.kind(),
-                    format!("committed manifest is unavailable for CAS GC: {error}"),
-                ))
-            })?;
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                // A retention policy may have collected an old revision's
+                // metadata. Its blobs are then unreachable by construction, so
+                // skipping the revision is what makes them collectable here
+                // instead of failing the sweep.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(PublishError::Io(io::Error::new(
+                        error.kind(),
+                        format!("committed manifest is unavailable for CAS GC: {error}"),
+                    )));
+                }
+            };
             let manifest = decode_manifest(&bytes, revision)?;
             roots.extend(
                 manifest
