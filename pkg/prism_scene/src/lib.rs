@@ -110,6 +110,7 @@ pub mod template_codec;
 #[cfg(feature = "materialize")]
 pub mod template_hot_reload;
 pub mod template_view;
+pub mod transform;
 
 pub use audio::AudioSourceNode;
 #[cfg(feature = "materialize")]
@@ -234,6 +235,12 @@ pub use template_hot_reload::{
     ReloadInstancePlan, ReloadLocalDetail, ReloadPlan, ReloadReject, ReloadRejectReason,
     ReloadReport, ReloadRequest, ReloadSchema, ReloadValues, TemplateVersion, VersionRelation,
 };
+pub use transform::{
+    Affine3, Axis3, Children, FrameReport, HierarchyNode, SceneInstanceBounds, SceneTransforms,
+    TransformBudget, TransformBudgetReject, TransformBudgetScope, TransformError,
+    TransformHierarchy, TransformReport, BOUNDS_WORK, COMPOSE_WORK, FIXED_FRACTION_BITS, FIXED_ONE,
+    MAX_BASIS_Q16, VISIT_WORK,
+};
 
 /// The common types most consumers import.
 pub mod prelude {
@@ -302,6 +309,10 @@ pub mod prelude {
     pub use crate::template_codec::{
         decode_template, decode_template_view, encode_template, TemplateCodecError,
         TemplateDecodeLimits, TemplateView,
+    };
+    pub use crate::transform::{
+        Affine3, FrameReport, HierarchyNode, SceneInstanceBounds, SceneTransforms, TransformBudget,
+        TransformError, TransformHierarchy,
     };
 }
 
@@ -456,6 +467,10 @@ mod spatial_index_tests;
 #[cfg(test)]
 #[path = "../text/unit/spatial_index_incremental.rs"]
 mod spatial_index_incremental_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/transform.rs"]
+mod transform_tests;
 
 #[cfg(all(test, feature = "materialize"))]
 #[path = "../text/unit/row_diff.rs"]
