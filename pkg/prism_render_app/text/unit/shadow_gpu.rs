@@ -303,6 +303,35 @@ fn max_channel(pixel: [f32; 4]) -> f32 {
     pixel[0].max(pixel[1]).max(pixel[2])
 }
 
+/// The area shadow's visibility at one ground point, as blocked over open.
+///
+/// The open frame carries the light's own falloff, so dividing removes it and
+/// leaves the shadow term the composite multiplied in.
+fn ground_ratio(clip: Mat4, blocked: &[[f32; 4]], open: &[[f32; 4]], x: f32) -> f32 {
+    let index = linear_index(pixel_of(clip, Vec3::new(x, 0.0, 0.0)));
+    let unshadowed = max_channel(open[index]);
+    assert!(
+        unshadowed > 0.05,
+        "x={x} must be lit without the blocker, got {unshadowed}"
+    );
+    max_channel(blocked[index]) / unshadowed
+}
+
+/// The width of the transition between the first sample above 5% and the last
+/// below 95%, i.e. how wide the penumbra actually is on screen.
+fn penumbra_bandwidth(profile: &[(f32, f32)]) -> Option<f32> {
+    let first = profile
+        .iter()
+        .find(|(_, ratio)| *ratio > 0.05)
+        .map(|(x, _)| *x)?;
+    let last = profile
+        .iter()
+        .rev()
+        .find(|(_, ratio)| *ratio < 0.95)
+        .map(|(x, _)| *x)?;
+    Some(last - first)
+}
+
 #[test]
 fn physical_gpu_full_frame_shadow_casters_darken_and_cross_cascade_boundaries() {
     let Some(mut app) = hardware_app() else {
@@ -601,8 +630,13 @@ fn physical_gpu_area_light_shadow_darkens_its_receiver() {
                     direction: [0.0, -1.0, 0.0],
                     right: [1.0, 0.0, 0.0],
                     up: [0.0, 0.0, 1.0],
-                    width: 4.0,
-                    height: 4.0,
+                    // Two metres square, so the fitted emitter radius is the
+                    // half-diagonal (1.41 m) and the penumbra stays inside the
+                    // camera's view: the ramp runs from 0.99 m to 3.81 m, which
+                    // is the widest fixture the 128 px target can measure end to
+                    // end. The blocker is what sets the silhouette at 2.4 m.
+                    width: 2.0,
+                    height: 2.0,
                 },
             ),
             1,
@@ -753,52 +787,138 @@ fn physical_gpu_area_light_shadow_darkens_its_receiver() {
         "area shadow: blocked={shadowed_center} open={unshadowed_center} ratio={}",
         shadowed_center / unshadowed_center
     );
+    // The scan spans the whole footprint. The geometric truth for this fixture:
+    // the emitter's half-diagonal (1.41 m) makes the penumbra
+    // `1.41 * (4 - 2) / 2 = 1.41 m`, so the ramp is centred on the 2.4 m
+    // silhouette and runs from 0.99 m to 3.81 m, and `|x| <= 0.99` is umbra.
+    // The map covers -4..4 m at the receiver, so the whole ramp is inside it.
     let mut profile = Vec::new();
-    for step in 0..=15 {
-        let x = 1.8 + step as f32 * 0.1;
-        let pixel = pixel_of(clip, Vec3::new(x, 0.0, 0.0));
-        let index = linear_index(pixel);
-        let blocked = max_channel(blocked_hdr[index]);
-        let open = max_channel(open_hdr[index]);
-        assert!(open > 0.05, "x={x} must be lit without the blocker, got {open}");
-        let ratio = blocked / open;
-        eprintln!("area shadow edge x={x:.2} ratio={ratio:.3}");
-        profile.push((x, ratio));
+    for step in -2..=39 {
+        let x = step as f32 * 0.1;
+        profile.push((x, ground_ratio(clip, &blocked_hdr, &open_hdr, x)));
     }
     for (x, ratio) in &profile {
-        if *x <= 2.1 {
-            assert!(
-                *ratio < 0.02,
-                "x={x} is inside the shadow footprint and must be dark, got ratio {ratio}"
-            );
-        }
-        if *x >= 2.6 {
-            assert!(
-                *ratio > 0.98,
-                "x={x} is outside the shadow footprint and must be clear, got ratio {ratio}"
-            );
+        eprintln!("area shadow profile x={x:.1} ratio={ratio:.4}");
+    }
+    // Umbra: every tap is behind the blocker, so this must be zero, not merely
+    // "darker than the open frame". The analytic umbra ends at 0.99 m; 0.7 keeps
+    // a margin for the tap grid.
+    for (x, ratio) in &profile {
+        if *x <= 0.7 {
+            assert!(*ratio < 0.02, "x={x} is inside the umbra and must be dark, got {ratio}");
         }
     }
-    let banded = profile
-        .iter()
-        .filter(|(_, ratio)| *ratio > 0.02 && *ratio < 0.98)
-        .count();
+    // Clear ground: the ramp is spent by 3.81 m, so the last sample must be the
+    // unshadowed radiance again.
+    let (last_x, last_ratio) = *profile.last().expect("the scan has samples");
     assert!(
-        banded >= 2,
-        "the footprint edge must be a penumbra band, not a step: {profile:?}"
+        last_ratio > 0.98,
+        "x={last_x} is outside the footprint and must be clear, got {last_ratio}"
     );
+    // A penumbra is a ramp, not a step: monotone away from the shadow.
     for window in profile.windows(2) {
         assert!(
             window[1].1 + 1.0e-3 >= window[0].1,
             "the edge must brighten monotonically away from the shadow: {profile:?}"
         );
     }
+    let bandwidth = penumbra_bandwidth(&profile).expect("the profile must cross both ends");
+    assert!(
+        bandwidth > 0.9,
+        "the penumbra must be metres wide, not the 0.3 m the fixed kernel produced: {bandwidth} m"
+    );
+    // The half-way crossing is the geometry: the light's centre through the
+    // blocker's edge projects to x = 2.4 m on the ground.
+    let crossing = profile
+        .iter()
+        .find(|(_, ratio)| *ratio >= 0.5)
+        .map(|(x, _)| *x)
+        .expect("the ramp must cross one half");
+    assert!(
+        (crossing - 2.4).abs() < 0.3,
+        "the ramp must be centred on the silhouette at 2.4 m, crossed at {crossing}"
+    );
 
     assert!(
         shadowed_center < 0.5 * unshadowed_center,
         "the blocker must darken the ground under the area light: blocked \
          {shadowed_center} vs open {unshadowed_center}"
     );
+
+    // Frame two-b: the same blocker one metre off the ground instead of two. Its
+    // penumbra is `1.41 * (4 - 3) / 3 = 0.47 m`, a third of the two-metre
+    // frame's, so the ramp must be markedly narrower: that is the
+    // blocker-distance term of the kernel measured end to end, not assumed from
+    // the shader text.
+    let low_mesh = quad_mesh(
+        [
+            [-1.2, 1.0, 1.2],
+            [1.2, 1.0, 1.2],
+            [1.2, 1.0, -1.2],
+            [-1.2, 1.0, -1.2],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    let low_mesh_id: AssetId<Mesh> = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .insert(low_mesh)
+        .id();
+    let low_material = allocate_lit_material(&mut app);
+    let low_blocker = publish_quad(
+        &mut app,
+        GeometryHandle::new(4, 1),
+        low_material,
+        low_mesh_id,
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(1.2, 0.01, 1.2),
+    );
+    app.update();
+    let (low_key, low_target) = snapshot(&app);
+    assert_eq!((low_key.width, low_key.height), (WIDTH, HEIGHT));
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the near-blocker frame must complete"
+        );
+    }
+    let low_hdr = read_hdr(&app, low_target);
+    let mut low_profile = Vec::new();
+    for step in 0..=26 {
+        let x = step as f32 * 0.1;
+        low_profile.push((x, ground_ratio(clip, &low_hdr, &open_hdr, x)));
+    }
+    for (x, ratio) in &low_profile {
+        eprintln!("area shadow near blocker x={x:.1} ratio={ratio:.4}");
+    }
+    // Its silhouette projects to x = 1.6 m: the umbra ends at 1.6 - 0.47 = 1.13,
+    // and the ramp is spent by 2.07, so clear ground is measurable inside the
+    // slab (unlike the two-metre frame, whose ramp only just fits).
+    for (x, ratio) in &low_profile {
+        if *x <= 0.9 {
+            assert!(*ratio < 0.02, "x={x} is inside the near blocker's umbra, got {ratio}");
+        }
+        if *x >= 2.3 {
+            assert!(*ratio > 0.98, "x={x} is clear of the near blocker, got {ratio}");
+        }
+    }
+    let low_bandwidth =
+        penumbra_bandwidth(&low_profile).expect("the near profile must cross both ends");
+    assert!(
+        low_bandwidth < bandwidth - 0.5,
+        "a blocker further from the receiver must sharpen the edge, not widen it: \
+         {low_bandwidth} m at y = 1 vs {bandwidth} m at y = 2"
+    );
+    app.world_mut().despawn(low_blocker);
+    // Let the extract see the despawn before the next publish: a publish syncs
+    // the scene from its records, and a record the extract has not yet dropped
+    // comes back as a new entity.
+    app.update();
 
     // Frame three: the blocker is back, but far outside the emitter's slab
     // (|z| = 30 against a 16 metre slab half-extent), so the slot still exists

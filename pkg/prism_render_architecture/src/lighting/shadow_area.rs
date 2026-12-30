@@ -16,7 +16,9 @@
 //!    `receiver_distance` widens the light's radius by
 //!    `(receiver - blocker) / blocker`, which is zero when the blocker touches
 //!    the receiver (contact) and approaches the light's own radius at grazing
-//!    occlusion.
+//!    occlusion. [`penumbra_kernel`] converts that width into the map's texels
+//!    at the receiver and *reports* the clamp, so a sampler cannot hide a
+//!    penumbra it had to truncate.
 //! 2. [`area_visibility_reference`] is a deterministic quadrature over the
 //!    light's surface: it samples the emitter, weights each sample by its
 //!    cosine-corrected solid-angle contribution, and averages the occluded
@@ -135,6 +137,14 @@ pub const MIN_BLOCKER_DISTANCE: f32 = 1.0e-3;
 /// Smallest receiver distance the penumbra estimate accepts, in metres.
 pub const MIN_RECEIVER_DISTANCE: f32 = 1.0e-4;
 
+/// Smallest texel size the penumbra kernel will divide by, in metres.
+///
+/// A perspective area fit shrinks its texels linearly with distance, so the
+/// texel size at the receiver is a product of two ratios and can underflow to
+/// zero on a degenerate fit. Dividing by this floor instead keeps the kernel
+/// finite; the shader uses the same literal so the two stay bit-identical.
+pub const MIN_TEXEL_WORLD_SIZE: f32 = 1.0e-9;
+
 /// Widening factor applied to a contact shadow (blocker touching the receiver).
 pub const CONTACT_PENUMBRA: f32 = 0.0;
 
@@ -163,6 +173,54 @@ pub fn penumbra_width(radius: f32, blocker_distance: f32, receiver_distance: f32
         return CONTACT_PENUMBRA;
     }
     (radius * (receiver - blocker) / blocker).min(radius * 4.0)
+}
+
+/// A penumbra width converted into the shadow map's own sampling units.
+///
+/// [`penumbra_width`] answers in metres because that is what the geometry says;
+/// a sampler needs the same width in texels of the depth map, and the map's
+/// texels shrink with distance, so the conversion is a separate step that every
+/// sampler has to agree on. It is also the only place where the width can hit a
+/// hardware/logical limit, which is why the clamp is reported instead of being
+/// folded into the width: a caller that silently loses a wide penumbra produces
+/// a hard shadow with no record of why.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PenumbraKernel {
+    /// Penumbra half-width in world metres ([`penumbra_width`]).
+    pub width: f32,
+    /// The same half-width in texels of the map's texel size at the receiver.
+    pub texels: f32,
+    /// Whether [`Self::texels`] had to be reduced to the caller's limit.
+    pub clamped: bool,
+}
+
+/// Converts a penumbra into a texel-space kernel, clamping it to `max_texels`.
+///
+/// `texel_world_size` is the world size of one map texel *at the receiver*, not
+/// at the map's far plane. `max_texels` is the kernel limit the map imposes
+/// (the app passes half its atlas edge so a tap can never fold past the
+/// opposite side); it must be finite and positive, which the callers guarantee
+/// because they derive it from the same resolution they size the atlas with.
+///
+/// The clamp is not silent: [`PenumbraKernel::clamped`] reports it, so a caller
+/// can count how many receivers lost their penumbra to the limit instead of
+/// discovering it as a hard edge in the frame.
+#[must_use]
+pub fn penumbra_kernel(
+    radius: f32,
+    blocker_distance: f32,
+    receiver_distance: f32,
+    texel_world_size: f32,
+    max_texels: f32,
+) -> PenumbraKernel {
+    let width = penumbra_width(radius, blocker_distance, receiver_distance);
+    let texels = width / texel_world_size.max(MIN_TEXEL_WORLD_SIZE);
+    let clamped = texels > max_texels;
+    PenumbraKernel {
+        width,
+        texels: texels.min(max_texels),
+        clamped,
+    }
 }
 
 impl AreaLightShape {

@@ -100,6 +100,22 @@ pub struct RenderFrameStats {
     /// `luminance(radiance) * measure / d^2` — an upper bound of the composite's
     /// four sub-samples — is below it.
     pub light_cull_area_epsilon: f32,
+    /// Taps one pixel may spend on area-light soft shadows.
+    ///
+    /// [`crate::shadow::composite::SHADOW_AREA_TAP_BUDGET`]: one blocker search
+    /// plus one penumbra kernel for every shadowed area light inside the
+    /// per-pixel budget. It is the worst case the composite can reach, not a
+    /// measurement — the shader has no counter buffer to report per-pixel tap
+    /// counts — and it is the number that says what a wide penumbra costs.
+    pub area_shadow_tap_budget_per_pixel: u32,
+    /// Largest penumbra kernel the area shadow path may request, in texels.
+    ///
+    /// [`crate::shadow::composite::SHADOW_AREA_MAX_PCF_TEXELS`], further capped
+    /// inside the shader at half the live atlas resolution. A receiver whose
+    /// geometry-derived penumbra exceeds it renders a narrower shadow than its
+    /// light casts; the CPU mirror counts those clamps
+    /// (`PenumbraKernel::clamped`) because the GPU path has nowhere to.
+    pub area_shadow_penumbra_clamp_texels: f32,
     /// Ember graph inputs successfully uploaded during preparation.
     pub ember_graphs_updated: u64,
     /// Ember updates that kept an older valid graph resident.
@@ -238,6 +254,8 @@ impl Default for RenderFrameStats {
             light_cull_passes_recorded: 0,
             light_cull_overflow_tiles: None,
             light_cull_area_epsilon: 0.0,
+            area_shadow_tap_budget_per_pixel: crate::shadow::composite::SHADOW_AREA_TAP_BUDGET,
+            area_shadow_penumbra_clamp_texels: crate::shadow::composite::SHADOW_AREA_MAX_PCF_TEXELS,
             ember_graphs_updated: 0,
             ember_graphs_preserved: 0,
             ember_initial_failures: 0,

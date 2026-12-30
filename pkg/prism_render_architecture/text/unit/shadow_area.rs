@@ -76,6 +76,38 @@ fn penumbra_is_bounded_and_rejects_non_finite_input() {
     assert_eq!(penumbra_width(-1.0, 1.0, 2.0), 0.0);
 }
 
+/// The texel conversion is the shader's, and its clamp is reported instead of
+/// being folded into the width.
+#[test]
+fn penumbra_kernel_converts_to_texels_and_reports_its_clamp() {
+    // The acceptance scene: a 2 m emitter's half-diagonal, a blocker 2 m from it
+    // and the receiver at 4 m, on a map whose texel is 7.8 mm at the receiver.
+    let texel = 0.007_812_5;
+    let kernel = penumbra_kernel(2.0, 2.0, 4.0, texel, 512.0);
+    assert_eq!(kernel.width.to_bits(), 2.0f32.to_bits());
+    assert_eq!(kernel.texels.to_bits(), 256.0f32.to_bits());
+    assert!(!kernel.clamped);
+    // The width is the geometry and is never clamped; only the texel count is,
+    // and the clamp says so rather than silently sharpening the edge.
+    let wide = penumbra_kernel(2.0, 1.0e-3, 64.0, texel, 512.0);
+    assert!(wide.clamped);
+    assert_eq!(wide.texels.to_bits(), 512.0f32.to_bits());
+    assert!(wide.width > 512.0 * texel);
+    assert_eq!(
+        wide.width.to_bits(),
+        penumbra_width(2.0, 1.0e-3, 64.0).to_bits()
+    );
+    // A contact receiver has a zero-width kernel, and that is not a clamp.
+    let contact = penumbra_kernel(2.0, 2.0, 2.0, texel, 512.0);
+    assert_eq!(contact.width.to_bits(), 0.0f32.to_bits());
+    assert_eq!(contact.texels.to_bits(), 0.0f32.to_bits());
+    assert!(!contact.clamped);
+    // A degenerate texel size must not divide by zero.
+    let degenerate = penumbra_kernel(2.0, 2.0, 4.0, 0.0, 512.0);
+    assert_eq!(degenerate.texels.to_bits(), 512.0f32.to_bits());
+    assert!(degenerate.clamped);
+}
+
 #[test]
 fn unoccluded_light_is_exactly_fully_visible() {
     let visible = area_visibility_reference(RECEIVER, RECEIVER_NORMAL, rect([1.0, 1.0]), &[], 16);
