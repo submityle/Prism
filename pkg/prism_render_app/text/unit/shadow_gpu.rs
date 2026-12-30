@@ -68,13 +68,23 @@ fn camera_clip() -> Mat4 {
 }
 
 fn broad_frustum() -> PrismFrustum {
+    box_frustum(10.0)
+}
+
+/// A camera frustum that is a cube of half-extent `half`.
+///
+/// The area-light acceptance widens this so a blocker can be far enough to fall
+/// outside the emitter's slab while still reaching the shadow caster queue: a
+/// blocker culled before the queue would make "outside the slab is unshadowed"
+/// vacuously true.
+fn box_frustum(half: f32) -> PrismFrustum {
     PrismFrustum(Frustum::from_planes([
-        Plane::new(Vec3::X, 10.0),
-        Plane::new(-Vec3::X, 10.0),
-        Plane::new(Vec3::Y, 10.0),
-        Plane::new(-Vec3::Y, 10.0),
-        Plane::new(Vec3::Z, 10.0),
-        Plane::new(-Vec3::Z, 10.0),
+        Plane::new(Vec3::X, half),
+        Plane::new(-Vec3::X, half),
+        Plane::new(Vec3::Y, half),
+        Plane::new(-Vec3::Y, half),
+        Plane::new(Vec3::Z, half),
+        Plane::new(-Vec3::Z, half),
     ]))
 }
 
@@ -519,6 +529,325 @@ fn physical_gpu_full_frame_shadow_casters_darken_and_cross_cascade_boundaries() 
             shadowed < 0.02,
             "cascade boundary sample z={z} must stay shadowed: a bright band at the \
              cascade boundary means one cascade lost the caster, got {shadowed}"
+        );
+    }
+}
+
+/// Physical-GPU acceptance for the area-light shadow layer.
+///
+/// One 4x4 rect emitter hangs at (0, 4, 0) facing down, a 2.4x2.4 blocker quad
+/// floats at y = 2 and a unit-white `Lit` ground sits at y = 0. The emitter's
+/// slab reaches eight radii around its axis (16 metres for this emitter), so the
+/// blocker sits well inside it and casts a footprint roughly 4.8 x 4.8 around
+/// the origin: the ground pixel at (0, 0, 0) is in the middle of that footprint
+/// and faces the camera, which is what makes it samplable at all.
+///
+/// The same pixel is read from three frames: blocker present, blocker
+/// despawned, and blocker moved outside the slab. The first must be markedly
+/// darker than the second — a ratio, so a change in exposure or tone mapping
+/// cannot make the assertion vacuous — and the third must return to the open
+/// frame, because an area slot whose map sees no occluder is unshadowed rather
+/// than black.
+#[test]
+fn physical_gpu_area_light_shadow_darkens_its_receiver() {
+    let Some(mut app) = hardware_app() else {
+        return;
+    };
+    let clip = camera_clip();
+
+    // Corners wind counter-clockwise as seen from +Y, matching the directional
+    // acceptance: the blocker face is front-facing to the composite camera and
+    // to the emitter's slab camera, which looks straight down.
+    let ground_mesh = quad_mesh(
+        [
+            [-8.0, 0.0, 8.0],
+            [8.0, 0.0, 8.0],
+            [8.0, 0.0, -8.0],
+            [-8.0, 0.0, -8.0],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    let blocker_mesh = quad_mesh(
+        [
+            [-1.2, 2.0, 1.2],
+            [1.2, 2.0, 1.2],
+            [1.2, 2.0, -1.2],
+            [-1.2, 2.0, -1.2],
+        ],
+        [0.0, 1.0, 0.0],
+    );
+    let mut meshes = Assets::new();
+    let ground_mesh_id: AssetId<Mesh> = meshes.insert(ground_mesh).id();
+    let blocker_mesh_id: AssetId<Mesh> = meshes.insert(blocker_mesh).id();
+    app.world_mut().insert_resource(meshes);
+
+    // No directional light at all: this frame's whole shadow plan is the area
+    // light, which is the case the reserved-offset fix exists for.
+    app.insert_resource(LightingLightScene::default());
+    app.world_mut()
+        .resource_mut::<LightingLightScene>()
+        .scene
+        .insert(
+            LightRecord::new(
+                LightClassification {
+                    class: LightClass::Rect,
+                    mobility: LightMobility::Static,
+                },
+                // Nits, not Lux: an emitter with area carries radiance, and the
+                // scene extractor rejects `Lux` for it rather than guessing.
+                LightEmission::new([1.0; 3], 8.0, LightUnit::Nits),
+                LightGeometry::Rect {
+                    position: [0.0, 4.0, 0.0],
+                    direction: [0.0, -1.0, 0.0],
+                    right: [1.0, 0.0, 0.0],
+                    up: [0.0, 0.0, 1.0],
+                    width: 4.0,
+                    height: 4.0,
+                },
+            ),
+            1,
+        )
+        .expect("the area light publishes");
+
+    let camera = app.world_mut().spawn((
+        PrismCamera::new(clip, [0, 0, WIDTH, HEIGHT]),
+        broad_frustum(),
+        GlobalTransform::from_transform(&Transform::from_xyz(
+            CAMERA_EYE[0],
+            CAMERA_EYE[1],
+            CAMERA_EYE[2],
+        )),
+    ));
+
+    let ground_material = allocate_lit_material(&mut app);
+    publish_quad(
+        &mut app,
+        GeometryHandle::new(1, 1),
+        ground_material,
+        ground_mesh_id,
+        Vec3::ZERO,
+        Vec3::new(8.0, 0.01, 8.0),
+    );
+    let blocker_material = allocate_lit_material(&mut app);
+    let blocker = publish_quad(
+        &mut app,
+        GeometryHandle::new(2, 1),
+        blocker_material,
+        blocker_mesh_id,
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::new(1.2, 0.01, 1.2),
+    );
+
+    let shadow_center = pixel_of(clip, Vec3::new(0.0, 0.0, 0.0));
+    let unshadowed_ground = pixel_of(clip, Vec3::new(0.0, 0.0, 3.0));
+
+    // The canonical material snapshot is published by the first frame; measure
+    // after it, the same warm-up contract the directional acceptance uses.
+    app.update();
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        assert!(
+            render
+                .world
+                .resource::<RenderRuntimeResource<WgpuInstance>>()
+                .runtime()
+                .wait_idle(),
+            "the material warm-up frame must complete"
+        );
+    }
+
+    // Frame one: blocker present.
+    app.update();
+    let (key, target) = snapshot(&app);
+    assert_eq!((key.width, key.height), (WIDTH, HEIGHT));
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        let runtime = render
+            .world
+            .resource::<RenderRuntimeResource<WgpuInstance>>();
+        assert!(runtime.runtime().wait_idle(), "the blocked frame must complete");
+    }
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        let diagnostics = render
+            .world
+            .resource::<crate::lighting_gpu::LightingGpuState<WgpuInstance>>()
+            .shadow()
+            .diagnostics();
+        assert_eq!(
+            diagnostics.area_slots, 1,
+            "the rect emitter must win an area slot: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.layer_count,
+            crate::shadow::SHADOW_CASCADE_SLOTS as u32 + 1,
+            "an area-only frame spans the reserved offset plus its one slot: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.layer_passes, 1,
+            "only the area layer may be rendered, not the empty cascade reserve: {}",
+            diagnostics.summary()
+        );
+        assert_eq!(
+            diagnostics.caster_skipped, 0,
+            "no caster item may be skipped: {}",
+            diagnostics.summary()
+        );
+        assert!(
+            diagnostics.caster_draws >= 2,
+            "the ground and the blocker must be drawn into the area layer: {}",
+            diagnostics.summary()
+        );
+        assert!(
+            !diagnostics.composite_bound_to_fallback,
+            "the composite must sample the live area layer: {}",
+            diagnostics.summary()
+        );
+    }
+
+    let blocked_hdr = read_hdr(&app, target);
+    let normals = read_normals(&app, target);
+    assert!(
+        normals[linear_index(shadow_center)][1] > 0.9,
+        "the shadowed sample must be the +Y ground, got {:?}",
+        normals[linear_index(shadow_center)]
+    );
+    // The emitter is the only light, so any brightness here comes through the
+    // area path: an unlit frame would make the ratio assertion meaningless.
+    let blocked_lit = max_channel(blocked_hdr[linear_index(unshadowed_ground)]);
+    assert!(
+        blocked_lit > 0.02,
+        "the unoccluded ground must be lit by the area light alone, got {blocked_lit}"
+    );
+
+    // Frame two: the blocker is gone.
+    app.world_mut().despawn(blocker);
+    app.update();
+    let (open_key, open_target) = snapshot(&app);
+    assert_eq!((open_key.width, open_key.height), (WIDTH, HEIGHT));
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        let runtime = render
+            .world
+            .resource::<RenderRuntimeResource<WgpuInstance>>();
+        assert!(runtime.runtime().wait_idle(), "the open frame must complete");
+    }
+    let open_hdr = read_hdr(&app, open_target);
+
+    let shadowed_center = max_channel(blocked_hdr[linear_index(shadow_center)]);
+    let unshadowed_center = max_channel(open_hdr[linear_index(shadow_center)]);
+    assert!(
+        unshadowed_center > 0.02,
+        "the pixel under the blocker must be lit once it is gone, got {unshadowed_center}"
+    );
+    // The footprint has to match the geometry, not the blocker's straight-down
+    // column: a 2.4 x 2.4 blocker at y = 2 under a 4 x 4 emitter at y = 4 puts
+    // the halfway line at x = 2.4 on the ground (the ray from the emitter's
+    // centre through the blocker's edge), with a filtered band around it. An
+    // orthographic fit instead shadows only |x| <= 1.2 and calls everything
+    // beyond it lit, which is what a column map sees; the scan below is what
+    // separates the two.
+    eprintln!(
+        "area shadow: blocked={shadowed_center} open={unshadowed_center} ratio={}",
+        shadowed_center / unshadowed_center
+    );
+    let mut profile = Vec::new();
+    for step in 0..=15 {
+        let x = 1.8 + step as f32 * 0.1;
+        let pixel = pixel_of(clip, Vec3::new(x, 0.0, 0.0));
+        let index = linear_index(pixel);
+        let blocked = max_channel(blocked_hdr[index]);
+        let open = max_channel(open_hdr[index]);
+        assert!(open > 0.05, "x={x} must be lit without the blocker, got {open}");
+        let ratio = blocked / open;
+        eprintln!("area shadow edge x={x:.2} ratio={ratio:.3}");
+        profile.push((x, ratio));
+    }
+    for (x, ratio) in &profile {
+        if *x <= 2.1 {
+            assert!(
+                *ratio < 0.02,
+                "x={x} is inside the shadow footprint and must be dark, got ratio {ratio}"
+            );
+        }
+        if *x >= 2.6 {
+            assert!(
+                *ratio > 0.98,
+                "x={x} is outside the shadow footprint and must be clear, got ratio {ratio}"
+            );
+        }
+    }
+    let banded = profile
+        .iter()
+        .filter(|(_, ratio)| *ratio > 0.02 && *ratio < 0.98)
+        .count();
+    assert!(
+        banded >= 2,
+        "the footprint edge must be a penumbra band, not a step: {profile:?}"
+    );
+    for window in profile.windows(2) {
+        assert!(
+            window[1].1 + 1.0e-3 >= window[0].1,
+            "the edge must brighten monotonically away from the shadow: {profile:?}"
+        );
+    }
+
+    assert!(
+        shadowed_center < 0.5 * unshadowed_center,
+        "the blocker must darken the ground under the area light: blocked \
+         {shadowed_center} vs open {unshadowed_center}"
+    );
+
+    // Frame three: the blocker is back, but far outside the emitter's slab
+    // (|z| = 30 against a 16 metre slab half-extent), so the slot still exists
+    // and the map still sees no occluder for this pixel. The camera frustum is
+    // widened first: a blocker culled before the caster queue would satisfy the
+    // assertion below for the wrong reason.
+    app.world_mut().get_mut::<PrismFrustum>(camera).expect("camera frustum").0 =
+        box_frustum(40.0).0;
+    let far_material = allocate_lit_material(&mut app);
+    publish_quad(
+        &mut app,
+        GeometryHandle::new(3, 1),
+        far_material,
+        blocker_mesh_id,
+        Vec3::new(0.0, 2.0, 30.0),
+        Vec3::new(1.2, 0.01, 1.2),
+    );
+    app.update();
+    let (far_key, far_target) = snapshot(&app);
+    assert_eq!((far_key.width, far_key.height), (WIDTH, HEIGHT));
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        let runtime = render
+            .world
+            .resource::<RenderRuntimeResource<WgpuInstance>>();
+        assert!(runtime.runtime().wait_idle(), "the out-of-slab frame must complete");
+    }
+    {
+        let render = app.get_sub_app(RenderApp).expect("the render sub-app");
+        let diagnostics = render
+            .world
+            .resource::<crate::lighting_gpu::LightingGpuState<WgpuInstance>>()
+            .shadow()
+            .diagnostics();
+        assert_eq!(
+            diagnostics.area_slots, 1,
+            "the slot must still be live for the out-of-slab frame: {}",
+            diagnostics.summary()
+        );
+    }
+    let far_hdr = read_hdr(&app, far_target);
+    let far_pixel = far_hdr[linear_index(shadow_center)];
+    let open_pixel = open_hdr[linear_index(shadow_center)];
+    for channel in 0..3 {
+        assert_eq!(
+            far_pixel[channel].to_bits(),
+            open_pixel[channel].to_bits(),
+            "an occluder outside the slab must leave the pixel bit-identical to the \
+             unshadowed frame, channel {channel}: far {far_pixel:?} vs open {open_pixel:?}"
         );
     }
 }
