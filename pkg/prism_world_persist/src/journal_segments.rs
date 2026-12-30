@@ -2147,7 +2147,7 @@ fn encode_batch_image(
 }
 
 /// Serializes a segment header with a CRC-32 over its first 28 bytes.
-fn segment_header_at(
+pub(crate) fn segment_header_at(
     index: u64,
     start_sequence: u64,
     version: u32,
@@ -2288,7 +2288,7 @@ fn segment_prefix(base: &Path) -> Result<String, SegmentError> {
 }
 
 /// Returns the path of one segment file.
-fn segment_path(base: &Path, index: u64) -> PathBuf {
+pub(crate) fn segment_path(base: &Path, index: u64) -> PathBuf {
     parent_directory(base).join(std::format!("{}{}", file_name(base), suffix(index)))
 }
 

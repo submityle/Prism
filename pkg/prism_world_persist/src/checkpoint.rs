@@ -69,7 +69,7 @@ pub const MAX_RECOVERY_TAIL_TRANSACTIONS: usize = 1_048_576;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Why recovery could not use the newest checkpoint generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CheckpointFallback {
     /// The generation named by the manifest was not present on disk.
     MissingSnapshot,
@@ -1314,6 +1314,71 @@ struct LoadedGeneration {
     scene: Option<SceneResidencySnapshot>,
 }
 
+/// Raw fields of one commit record, as read back by the integrity scanner.
+///
+/// The scanner parses manifests itself so that a damaged manifest is reported
+/// as a diagnostic rather than hidden behind a private type, and so that a
+/// repaired manifest is byte-identical to the one [`CheckpointStore`] writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ManifestFields {
+    /// Generation file the record names.
+    pub(crate) generation: u64,
+    /// Highest sequence the named generation covers.
+    pub(crate) sequence: u64,
+    /// Byte length of the named generation file.
+    pub(crate) bytes_len: u64,
+    /// CRC-32 of the named generation file.
+    pub(crate) bytes_crc32: u32,
+}
+
+/// Parses a commit record, returning `None` for any length, magic, version, or
+/// CRC mismatch.
+pub(crate) fn decode_manifest(bytes: &[u8]) -> Option<ManifestFields> {
+    CheckpointManifest::decode(bytes).map(|manifest| ManifestFields {
+        generation: manifest.generation,
+        sequence: manifest.sequence,
+        bytes_len: manifest.bytes_len,
+        bytes_crc32: manifest.bytes_crc32,
+    })
+}
+
+/// Serializes a commit record exactly as the commit path does.
+pub(crate) fn encode_manifest(fields: ManifestFields) -> [u8; MANIFEST_LEN as usize] {
+    CheckpointManifest {
+        generation: fields.generation,
+        sequence: fields.sequence,
+        bytes_len: fields.bytes_len,
+        bytes_crc32: fields.bytes_crc32,
+    }
+    .encode()
+}
+
+/// Returns the file path of one generation.
+///
+/// Stays byte-identical to [`CheckpointStore::generation_path`] so a repair
+/// rewrites the file the store will read.
+pub(crate) fn generation_path(base: &Path, generation: u64) -> PathBuf {
+    sibling_path(base, &std::format!(".g{generation}"))
+}
+
+/// Returns the manifest file path, matching [`CheckpointStore::manifest_path`].
+pub(crate) fn manifest_path(base: &Path) -> PathBuf {
+    sibling_path(base, ".manifest")
+}
+
+/// Joins `suffix` onto the file name of `base`, inside its directory.
+fn sibling_path(base: &Path, suffix: &str) -> PathBuf {
+    let name = base
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent = base
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(std::format!("{name}{suffix}"))
+}
+
 /// One parsed generation file: a complete snapshot or one delta link.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum GenerationFrame {
@@ -1380,7 +1445,7 @@ enum ManifestRead {
 }
 
 /// Writes `bytes` through a synced sibling temporary file and an atomic rename.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = temporary_path(path)?;
     let result = (|| {
         let mut file = OpenOptions::new()

@@ -29,10 +29,14 @@ mod crdt;
 mod durable;
 mod hash;
 #[cfg(feature = "std")]
+mod integrity;
+#[cfg(feature = "std")]
 mod journal_segments;
 mod log;
 #[cfg(feature = "std")]
 mod persistent;
+#[cfg(feature = "std")]
+mod repair;
 mod scene;
 mod scene_codec;
 mod snapshot_delta;
@@ -58,6 +62,15 @@ pub use durable::{
 };
 pub use hash::{checksum32, hash64};
 #[cfg(feature = "std")]
+pub use integrity::{
+    ArtifactRef, ArtifactRole, BudgetKind, BudgetUsage, ChainFault, Diagnostic, DiagnosticKind,
+    GenerationFault, GenerationLayout, GenerationStatus, GenerationVerdict, HeaderFault,
+    IntegrityBudget, IntegrityError, IntegrityReport, IntegrityScanner, IssueClass, JournalStatus,
+    LogSegmentStatus, LogVerdict, ManifestRecord, ManifestStatus, RecordFault, RecoveryCandidate,
+    RecoveryPoint, RecoverySource, SequenceLoss, TemporaryArtifact, DEFAULT_MAX_REPAIR_OPS,
+    DEFAULT_MAX_SCAN_BYTES, DEFAULT_MAX_SCAN_FILES, DEFAULT_MAX_SCAN_WORK,
+};
+#[cfg(feature = "std")]
 pub use journal_segments::{
     PruneOutcome, ReplayPlan, SegmentError, SegmentLimits, SegmentMeta, SegmentRecovery,
     SegmentRecoveryReason, SegmentWorldReport, SegmentedJournal, SegmentedWorld,
@@ -68,6 +81,8 @@ pub use log::{AppendOnlyLog, LogError, ObjectLogIter};
 pub use persistent::{
     JournalLayout, PersistError, PersistentFault, PersistentReport, PersistentWorld,
 };
+#[cfg(feature = "std")]
+pub use repair::{plan_repair, RepairAction, RepairError, RepairItem, RepairPlan, RepairReceipt};
 pub use scene::{
     EntityBinding, InstanceVariant, LocalInstanceId, RestoredSceneResidency, SceneBudgetKind,
     SceneGenerationExpectation, SceneResidencySnapshot, SceneSegmentBudget, SceneSegmentError,
@@ -96,6 +111,10 @@ mod tests;
 #[cfg(all(test, feature = "std"))]
 #[path = "../text/unit/durable_tests.rs"]
 mod durable_tests;
+
+#[cfg(all(test, feature = "std"))]
+#[path = "../text/unit/integrity_repair_tests.rs"]
+mod integrity_repair_tests;
 
 #[cfg(all(test, feature = "std"))]
 #[path = "../text/unit/scene_tests.rs"]
