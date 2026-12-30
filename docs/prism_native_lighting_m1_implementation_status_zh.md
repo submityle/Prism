@@ -662,8 +662,8 @@ GI 的一次 trace 以 `LightingSurfaceInput`（世界位置/法线/albedo/ambie
 
 ### 22.3 容量与别名
 
-- cell 记录定在 48 B（位置 + 法线 + albedo + 有效位 + 稳定 id），16,384 cell = 768 KiB，单 buffer 远低于 128 MiB 绑定上限。
-- `GI_HISTORY_SLOT_BYTES` 现为 32（radiance + 世界稳定 id + samples + valid）。cell 是**屏幕空间**键，同一 cell 下一帧可能换了一个表面，所以历史必须再加世界位置守卫（或把量化后的位置并入身份），slot 会从 32 B 涨到 48 B；这是 P2 与 temporal 的交叉点，改之前要先把"相机不动时逐位不变"钉死。
+- cell 记录定在 48 B（位置 + 法线 + albedo + 有效位），16,384 cell = 768 KiB，单 buffer 远低于 128 MiB 绑定上限。**稳定 identity 不在记录里**（见 24.3）：它在 host 侧由世界位置派生，随 surface 一起上传。
+- `GI_HISTORY_SLOT_BYTES` 仍是 32（radiance + 世界稳定 id + samples + valid），**没有**涨到 48：cell 是屏幕空间键，但历史匹配用的是位置派生 identity（24.3），"同一 cell 下一帧换了表面"会被 id 不匹配直接拒绝，不需要额外的位置守卫字段。相机不动时的逐位不变由 `-- gi_temporal` 与默认关闭路径共同钉住。
 - 选中的 top-N 与 cell 的对应关系仍是**遍历序前缀**，因此任何 overflow 都必须回退全量循环，不能把前缀当样本集（与 light tree 同一条不变式）。
 
 ### 22.4 P3 才是肉眼可见的那一半
@@ -701,3 +701,54 @@ tree 的 `power = max(r,g,b)` 上界在 tile 剔除里也没有优势：cull 已
 
 - **区域光的逐灯阴影可见度 AOV**：现在 `ShadowVisibility` 通道是照度加权的标量，看不出"哪盏区域光被挡了"；要做需要每灯一条通道，EXR 契约会变（多 part 或更宽的通道表）。
 - **胶囊的区域光阴影**：`AreaLightShape` 没有 tube radius，阴影 atlas 也没给 capsule 分槽；要做先得让形状携带管半径（是 ABI 变更），再做切片。
+
+## 24. 2026-12-30 检查点（十四）：GI 真的有空间变化了（P2 接线）
+
+§22 把"GI 为什么平"归因到数据模型，这一节是接线结果：接收者从"每个材质一条"变成"每个屏幕 cell 一条"，且默认关闭、关闭时逐位不变。三笔提交：`aa0eed8ceb`（容量）、`aa51c52c10`（发布与接线）、`489b3781c4`（历史身份寻址修复）。
+
+### 24.1 容量：表按 cell 定尺，候选表按射线预算定尺
+
+`MAX_GI_SURFACES = MAX_GI_CELLS = 65_536`，`MAX_LIGHTING_SURFACES = 1024` 原义保留（材质准入表）。
+
+| 表 | 尺寸 | 变化 |
+| --- | --- | --- |
+| `OUTPUT_BYTES` | 65,536 × 16 = 1 MiB | 16 KiB → 1 MiB |
+| `GI_HISTORY_BYTES` | 65,536 × 32 = 2 MiB | 32 KiB → 2 MiB |
+| `SURFACE_BYTES` | 65,536 × 80 = 5 MiB | 80 KiB → 5 MiB |
+| `GI_CANDIDATE_BYTES` | 65,536 × 64 = **4 MiB，与改动前逐字节相同** | 不变 |
+
+候选表**没有**跟着 cell 涨：按 `MAX_GI_SURFACES × 64 条 × 64 B` 是 256 MiB，超过 `max_storage_buffer_binding_size`（128 MiB），`candidate_availability` 会每帧 `Rejected(DeviceLimits)`，GI 直接不可用。两种模式的候选总数本来就都恰好等于 `MAX_HOST_TRACE_RAYS = 65,536`（材质 1024×64、cell 14,400×4，步长 `GI_MAX_RAYS_PER_CELL = 4`），所以按射线预算定尺才是唯一自洽的写法，已用 `the_candidate_table_is_priced_by_rays_and_stays_bindable` 钉住。
+
+MiB 级 `ZERO_OUTPUT`/`ZERO_HISTORY` const 数组删掉，改为 `ZERO_CHUNK_BYTES = 64 KiB` + `zero_fill`/`zero_chunks`/`zero_history`。每帧零化**不按容量**而按 `max(本帧发布数, 上一帧发布数)`：材质帧仍只写 ≤16 KiB（与改动前逐字节相同），cell 帧写 `14,400 × 16 = 225 KiB`。取 max 是为了让"从 cell 切回材质"时不留下看起来像数据的尾巴。
+
+### 24.2 发布是稠密的，不能只发布有效 cell
+
+`surface_identity.wesl` 的 `lighting_slot_for_pixel` 直接返回 `cell`，所以 slot 必须等于 cell 索引：如果只把 valid cell 挤进前缀，像素会取到别人的 GI。因此 cell `i` 永远发布到 slot `i`，背景 cell 发布全零 surface（normal `[0,1,0]`、albedo 0）且 `GI_CELL_NO_SURFACE_ID = 0`。
+
+### 24.3 历史身份由世界位置派生，而不是槽位
+
+`gi_cell_surface_id(position)`：每轴 `round(value × 1000)`（1 mm 量化）→ 三个 i32 位模式做 FNV-1a 64 → 0 映射到 1。它只依赖世界位置，不依赖 slot、帧号或相机，所以：
+
+- 同一世界点在不同帧落到不同 cell 索引，id 相同 ⇒ 历史可以跨 cell 复用；
+- 同一个 cell 下一帧换了表面，id 不同 ⇒ 历史被拒绝；
+- 因此 §22.3 里担心的"位置守卫字段"不需要了，`GI_HISTORY_SLOT_BYTES` 保持 32。
+
+### 24.4 一个真缺陷：历史身份读的是 `position.z` 的位模式
+
+`GI_TEMPORAL_BLEND_WGSL` 原先把 80 B 的 `GpuLightingSurface` 声明成 `array<vec4<u32>>`（16 B 步长），`surfaces[index].zw` 落在偏移 8..16，读的是 `position.z/position.w` 的位模式，**不是**偏移 64..80 的 `candidate_range.zw`。材质路径之所以没炸，是因为它每帧发布同一 position，"拿 position.z 当身份"碰巧等价于"身份没变"；cell 路径下身份完全不参与，移动世界点也不会重启历史（实测 samples 从 3 继续涨到 4，`id_low/high` 恒为 `(0,0)`）。修复是 `struct SurfaceWords { words: array<vec4<u32>, 5> }` + `surfaces[index].words[4].zw`，并把 `GI_TEMPORAL_SHADER_VERSION` 1 → 2 让所有 lane 历史归零。**写这类代码时按记录步长寻址，不要假设记录是单个 vec4。**
+
+### 24.5 证据
+
+- 不同 cell 不再相等（真 GPU 16×16、cell_size=1、256 cell、候选 radiance `(1.0,0.5,0.25)`）：cell0（红 albedo）`[0.25433698, 0.03206418, 0.01603209, 1.0]`、cell1（绿）`[0.06412836, 0.12716849, 0.01603209, 1.0]`、背景 cell2 `[0,0,0,1]`；红/绿分量各差 0.19/0.095，远大于 1e-4。
+- 同一表面上 cell 与材质两条路径差 2.5e-5（`0.25433698` vs `0.25436231`），根因是 CPU `decode_srgb8` 精确公式与 shader `pow(2.4)` 解码不同，不是接线错误；跨路径断言用 2.0e-4、同路径 1.0e-4。
+- 默认关闭：不调用 `with_gi_cells()` 时 `GiCellOptIn` 缺席、不轮询/不请求回读、`params.gi.z` 仍为 0、`surfaces` 仍取自材质表、帧图不记录 `prism-lighting-gi-cell-build`；切回材质帧后 slot0/1 与首帧逐字节相等、slot2..255 全零。
+- temporal：同相机连跑 3 帧 `samples` = 1,2,3 且 id 匹配；把世界点移开后 `samples` 回 1、id 换新。
+- 定向：`-- gi_cell` 32/0、`-- gi_cell_publish_tests` 7/0、`-- gi_temporal` 14/0、`-- light_cull_` 27/0、`-- aov` 26/0、`-- lighting_gpu::composite_contract_tests` 21/0；全量 `--lib` **1381 passed / 0 failed / 1203.64s**。
+
+### 24.6 P3 才解决的部分（都是结构性的，不是 bug）
+
+- 每个 cell 内所有像素取同一条读数 ⇒ 1920×1080 下 14,400 个硬边界方块，斜面上尤其明显。
+- cell 中心落在背景时（细杆、头发、小物体）会丢掉该像素的 GI；中心在地面而像素在遮挡体上时会漏光到边缘。
+- normal/albedo 是"每 cell 一份"的常量，材质 ID 级的高频（金属、粗糙度跳变）必然被平均掉。
+
+P3 = temporal 之后的独立双边上采样 pass（4-cell 双线性 + `|Δz| > 0.05 m`、`dot < cos30°` 硬门），本轮**没有**偷偷加滤波，`GI_TEMPORAL_BLEND_WGSL` 里也不采样邻域。
