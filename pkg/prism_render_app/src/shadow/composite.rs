@@ -898,6 +898,9 @@ pub struct ShadowDiagnostics {
     /// Area lights that asked for a shadow but lost the slot cap, i.e. the
     /// lights that silently fall back to the scalar `visibility` term.
     pub area_refused: u32,
+    /// Whether the area transmission lobe is left unshadowed
+    /// ([`AREA_TRANSMISSION_LOBE_UNSHADOWED`]).
+    pub area_transmission_unshadowed: bool,
     /// Number of directional lights whose fit failed this frame.
     pub fit_failures: u32,
     /// The last fit failure, if any.
@@ -921,6 +924,7 @@ impl Default for ShadowDiagnostics {
             layer_passes: 0,
             area_slots: 0,
             area_refused: 0,
+            area_transmission_unshadowed: AREA_TRANSMISSION_LOBE_UNSHADOWED,
             fit_failures: 0,
             last_fit_error: None,
             composite_bound_to_fallback: true,
@@ -945,6 +949,7 @@ impl ShadowDiagnostics {
             area_refused: plan
                 .area_candidates
                 .saturating_sub(plan.uniforms.area_slot_count()),
+            area_transmission_unshadowed: AREA_TRANSMISSION_LOBE_UNSHADOWED,
             fit_failures: plan.fit_failures,
             last_fit_error: plan.last_fit_error,
             ..Self::default()
@@ -961,8 +966,8 @@ impl ShadowDiagnostics {
         let _ = write!(
             summary,
             "shadow fallback={} sets={} cascades={} res={} layers={} passes={} area_slots={} \
-             area_refused={} fit_failures={} composite_fallback={} caster_draws={} \
-             caster_skipped={}",
+             area_refused={} area_transmission_unshadowed={} fit_failures={} \
+             composite_fallback={} caster_draws={} caster_skipped={}",
             self.fallback,
             self.cascade_sets,
             self.cascades,
@@ -971,6 +976,7 @@ impl ShadowDiagnostics {
             self.layer_passes,
             self.area_slots,
             self.area_refused,
+            self.area_transmission_unshadowed,
             self.fit_failures,
             self.composite_bound_to_fallback,
             self.caster_draws,
@@ -1627,6 +1633,15 @@ mod tests {
             "{}",
             diagnostics.summary()
         );
+        // The transmission lobe is not shadowed, and the summary says so
+        // instead of letting a reader assume every lobe is covered.
+        assert_eq!(
+            diagnostics.area_transmission_unshadowed,
+            AREA_TRANSMISSION_LOBE_UNSHADOWED
+        );
+        assert!(diagnostics
+            .summary()
+            .contains("area_transmission_unshadowed=true"));
     }
 
     #[test]
