@@ -66,6 +66,25 @@ use super::SdfContactCacheError;
 /// small enough that a spurious lever arm cannot throw a resting body.
 pub const SDF_ORIENTATION_MAX_POSITION_ANGLE_RAD: f32 = 0.35;
 
+/// Largest number of per-witness positional rotations one solve may apply.
+///
+/// The positional channel used to accumulate the rotation of every witness of a
+/// body and turn the body once per round, so one body cost one write no matter
+/// how many witnesses it had. It now turns the body at the witness it is
+/// resolving, which is what makes the later witnesses of the same manifold see
+/// the orientation the earlier ones produced. That is one write per *witness
+/// side* instead of one per body, so the channel needs a cap of its own.
+///
+/// The bound is an upper limit and not a measurement: at most one rotation per
+/// movable witness side per position round, i.e.
+/// `matched_contacts * 2 * position_rounds`. It is checked before the wake pass
+/// writes anything, so an over-budget tick leaves every pose bit-identical.
+///
+/// `1_048_576` admits the shipped resident contact limit of 65 536 contacts with
+/// the shipped three position rounds (393 216 candidates) with room to spare,
+/// which is the same relationship `max_work` has to the sweep count.
+pub const SDF_ORIENTATION_MAX_POSITION_ROTATIONS: usize = 1_048_576;
+
 /// Applies one rotation vector to `orientation` and renormalizes the result.
 ///
 /// `rotation` is an axis-angle vector in the world frame, in radians, so the step
@@ -233,6 +252,19 @@ pub struct SdfOrientationConfig {
     /// integration, which is the configuration to use when a scene needs the
     /// position pass to stay a pure translation.
     pub max_position_angle_rad: f32,
+    /// Hard cap on the per-witness positional rotations one solve may apply.
+    ///
+    /// The position pass turns a body at the witness it is resolving instead of
+    /// batching the rotations of a whole manifold, so the number of rotations of
+    /// one tick is the number of movable witness sides times the position
+    /// rounds. That is a quantity the solver can compute from the contact set
+    /// before it writes anything, so the cap fails closed exactly like
+    /// [`Self::max_bodies`]: an over-budget tick leaves the world bit-identical.
+    ///
+    /// See [`SDF_ORIENTATION_MAX_POSITION_ROTATIONS`]. Zero is legal only while
+    /// [`Self::max_position_angle_rad`] is zero, because a zero cap would
+    /// otherwise reject every scene that has a single contact.
+    pub max_position_rotations: usize,
 }
 
 impl SdfOrientationConfig {
@@ -242,6 +274,7 @@ impl SdfOrientationConfig {
         velocity_integration: false,
         max_bodies: 0,
         max_position_angle_rad: 0.0,
+        max_position_rotations: 0,
     };
 
     /// The shipped configuration: rotation on, bounded by a body budget and an angle cap.
@@ -250,6 +283,7 @@ impl SdfOrientationConfig {
         velocity_integration: true,
         max_bodies: 4096,
         max_position_angle_rad: SDF_ORIENTATION_MAX_POSITION_ANGLE_RAD,
+        max_position_rotations: SDF_ORIENTATION_MAX_POSITION_ROTATIONS,
     };
 
     /// Creates a validated, enabled configuration.
@@ -262,9 +296,21 @@ impl SdfOrientationConfig {
             velocity_integration: true,
             max_bodies,
             max_position_angle_rad,
+            max_position_rotations: SDF_ORIENTATION_MAX_POSITION_ROTATIONS,
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// Replaces the per-witness positional-rotation cap.
+    ///
+    /// The value is validated when the solver runs, like every other field, so a
+    /// cap of `0` on a rotating channel is rejected by [`Self::validate`] rather
+    /// than here.
+    #[must_use]
+    pub const fn with_position_rotation_budget(mut self, max_position_rotations: usize) -> Self {
+        self.max_position_rotations = max_position_rotations;
+        self
     }
 
     /// Switches the velocity-level half of the channel on or off.
@@ -291,6 +337,13 @@ impl SdfOrientationConfig {
         if !self.max_position_angle_rad.is_finite() || self.max_position_angle_rad < 0.0 {
             return Err(SdfContactCacheError::InvalidSolverConfig {
                 field: "orientation.max_position_angle_rad",
+            });
+        }
+        // A zero cap is only meaningful while the rotational half of the position
+        // pass is off; otherwise the first contact of any scene would be rejected.
+        if self.max_position_angle_rad > 0.0 && self.max_position_rotations == 0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "orientation.max_position_rotations",
             });
         }
         Ok(())

@@ -30,6 +30,7 @@ mod orientation;
 pub use orientation::{
     clamp_rotation, integrate_orientation, position_rotation, raw_rotation, rotated,
     SdfOrientationConfig, SDF_ORIENTATION_MAX_POSITION_ANGLE_RAD,
+    SDF_ORIENTATION_MAX_POSITION_ROTATIONS,
 };
 mod box_contact;
 pub use box_contact::{

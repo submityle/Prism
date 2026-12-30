@@ -399,6 +399,20 @@ pub enum SdfContactCacheError {
         /// Configured anchors-per-solve limit.
         limit: usize,
     },
+    /// One solve would apply more per-witness positional rotations than the
+    /// orientation budget allows.
+    ///
+    /// The position pass turns a body at the witness it is resolving rather than
+    /// once per manifold, so its cost is one rotation per movable witness side per
+    /// round. That upper bound is known from the contact set, and the check runs
+    /// before the wake pass: an over-budget tick fails closed with the world, the
+    /// cached impulses, and every pose bit-identical.
+    PositionRotationBudgetExceeded {
+        /// Per-witness rotations this tick could apply.
+        required: usize,
+        /// Configured rotations-per-solve limit.
+        limit: usize,
+    },
     /// The world rejected an impulse that the solver had already validated.
     SolverImpulseRejected(BodyHandle),
     /// The broad phase was queried for a different sphere count than the batch declares.
@@ -531,6 +545,10 @@ impl fmt::Display for SdfContactCacheError {
             Self::AnchorBudgetExceeded { required, limit } => write!(
                 formatter,
                 "solve would anchor {required} contacts, anchor budget is {limit}"
+            ),
+            Self::PositionRotationBudgetExceeded { required, limit } => write!(
+                formatter,
+                "solve would apply {required} positional rotations, orientation budget is {limit}"
             ),
             Self::SolverImpulseRejected(body) => write!(
                 formatter,
@@ -1617,6 +1635,13 @@ pub struct SdfContactSolveReport {
     ///
     /// See [`Self::orientation_velocity_rad`].
     pub orientation_position_rad: f32,
+    /// Per-witness positional rotations applied this tick.
+    ///
+    /// One position pass turns a body at each movable witness side it resolves, so
+    /// this counts writes rather than bodies: a body with four witnesses that all
+    /// needed correcting contributes four, and it is the quantity
+    /// [`SdfOrientationConfig::max_position_rotations`] bounds.
+    pub position_rotations: usize,
     /// Contacts that reused the anchor persisted by an earlier tick.
     ///
     /// With [`SdfAnchorConfig::enabled`] every solved contact is either anchored
@@ -2960,6 +2985,18 @@ impl SdfContactCache {
                 limit: self.solver.max_work,
             });
         }
+        // The positional rotation is now a per-witness write instead of a per-body
+        // one, so it has a budget of its own. The bound is the exact upper limit of
+        // that cost, computed from the contact set like `planned_work`, and it is
+        // checked here -- after the participants are known and before the wake pass
+        // touches a pose -- so an over-budget tick changes nothing.
+        let planned_rotations = planned_position_rotations(active, self.solver)?;
+        if planned_rotations > self.solver.orientation.max_position_rotations {
+            return Err(SdfContactCacheError::PositionRotationBudgetExceeded {
+                required: planned_rotations,
+                limit: self.solver.orientation.max_position_rotations,
+            });
+        }
 
         self.wake_pass(world)?;
         // The orientation ceiling is checked here, after the wake pass has decided
@@ -3342,6 +3379,12 @@ impl SdfContactCache {
     /// module shipped with. `max_correction_speed_m_s` caps the *total* travel
     /// of one tick, not the travel of one round, so extra rounds refine the
     /// shape of the recovery without ever exceeding the configured speed.
+    ///
+    /// Both channels of one witness are applied as soon as they are computed, so
+    /// the pass is a Gauss-Seidel sweep over witnesses and not a batched sum: the
+    /// rotation a body receives at one witness is already part of the pose and the
+    /// lever the next witness of that body is resolved against. See
+    /// [`apply_position_share`].
     fn position_pass(
         &mut self,
         world: &mut PhysicsWorld,
@@ -3358,151 +3401,124 @@ impl SdfContactCache {
         let max_angle = self.solver.orientation.max_position_angle_rad;
         let spinning = self.solver.orientation.enabled && max_angle > 0.0;
         let mut corrected = false;
+        // The bodies this pass has already turned, and the rotation it turned them
+        // by. This is no longer a batch to apply once at the end: it is the state
+        // the loop reads to know how far each body has moved since the pass began.
         self.position_bodies.clear();
         self.position_rotations.clear();
         for slot in 0..self.order.len() {
             let index = self.order[slot];
-            // The split of one correction into translation and rotation is a
-            // property of the whole body, not of the witness: this loop walks the
-            // witnesses, translates each of them by its whole share, and records
-            // the rotation each share would need. The accumulated rotations are
-            // applied once, after the last witness of the round.
-            let (body_a, body_b, r_a, r_b, normal, movable_a, movable_b) = {
+            // The rotation of one witness is applied to its body immediately, so
+            // the next witness of that body is resolved against the pose the
+            // earlier ones produced. Summing the rotations of a whole manifold and
+            // turning the body once was a Jacobi step: the four corner rotations of
+            // a resting box cancel exactly only while the box is still flat, and a
+            // witness corrected against a pose that is several witnesses out of
+            // date asks for travel the body no longer needs.
+            //
+            // The body budget is not re-checked here. `check_orientation_budget`
+            // already rejected the tick when the movable bodies the solve may turn
+            // exceed `max_bodies`, and the bodies this pass can touch are a subset
+            // of those, so the list below can never grow past the ceiling.
+            let (
+                correction,
+                share_a,
+                share_b,
+                body_a,
+                body_b,
+                r_a,
+                r_b,
+                normal,
+                inertia_a,
+                inertia_b,
+            ) = {
                 let point = &self.solve_points[index];
+                let residual = (point.penetration - point.applied_correction).max(0.0);
+                let depth = (residual - slop).max(0.0);
+                let remaining = (budget - point.applied_correction).max(0.0);
+                let correction = (baumgarte * depth * point.correction_share).min(remaining);
+                if correction <= 0.0 {
+                    continue;
+                }
+                let inv_a = if point.movable_a {
+                    point.inv_mass_a
+                } else {
+                    0.0
+                };
+                let inv_b = if point.movable_b {
+                    point.inv_mass_b
+                } else {
+                    0.0
+                };
+                let rotational_a = point.rotational_a.max(0.0) * if spinning { 1.0 } else { 0.0 };
+                let rotational_b = point.rotational_b.max(0.0) * if spinning { 1.0 } else { 0.0 };
+                let compliance_a = inv_a + rotational_a;
+                let compliance_b = inv_b + rotational_b;
+                let total = compliance_a + compliance_b;
+                if total <= 0.0 {
+                    continue;
+                }
                 (
+                    correction,
+                    correction * compliance_a / total,
+                    correction * compliance_b / total,
                     point.body_a,
                     point.body_b,
                     point.r_a,
                     point.r_b,
                     point.normal,
-                    point.movable_a,
-                    point.movable_b,
+                    point.inertia_a,
+                    point.inertia_b,
                 )
             };
-            let (inertia_a, inertia_b) = {
-                let point = &self.solve_points[index];
-                (point.inertia_a, point.inertia_b)
-            };
-            let point = &mut self.solve_points[index];
-            let residual = (point.penetration - point.applied_correction).max(0.0);
-            let depth = (residual - slop).max(0.0);
-            let remaining = (budget - point.applied_correction).max(0.0);
-            let correction = (baumgarte * depth * point.correction_share).min(remaining);
-            if correction <= 0.0 {
-                continue;
-            }
-            let inv_a = if movable_a { point.inv_mass_a } else { 0.0 };
-            let inv_b = if movable_b { point.inv_mass_b } else { 0.0 };
-            let rotational_a = point.rotational_a.max(0.0) * if spinning { 1.0 } else { 0.0 };
-            let rotational_b = point.rotational_b.max(0.0) * if spinning { 1.0 } else { 0.0 };
-            let compliance_a = inv_a + rotational_a;
-            let compliance_b = inv_b + rotational_b;
-            let total = compliance_a + compliance_b;
-            if total <= 0.0 {
-                continue;
-            }
-            let share_a = correction * compliance_a / total;
-            let share_b = correction * compliance_b / total;
+            // One body owns one displacement, so the pair of channel effects at
+            // its witness must add up to its share -- not up to 1.5x it. The first
+            // cut charged the whole share to the translation and then *also*
+            // rotated, which pushes a manifold apart by up to 1.5x the overlap it
+            // was asked to remove; gravity re-closes it and the residue is the lean
+            // and the creep the stack test measures.
+            //
+            // So the rotation is asked for first, whatever it actually delivers at
+            // the witness is measured, and the translation carries only the
+            // remainder. That is exact under the position clamp: an angular channel
+            // that carries most of the correction leaves a small translation, and
+            // one the clamp chokes leaves it all.
             if share_a > 0.0 {
-                // One body owns one displacement, so the pair of channel effects
-                // at its witness must add up to `share_a` -- not up to 1.5x it.
-                // The first cut charged the whole share to the translation and
-                // then *also* rotated, which pushes a manifold apart by up to 1.5x
-                // the overlap it was asked to remove; gravity re-closes it and the
-                // residue is the lean and the creep the stack test measures.
-                // So the rotation is asked for first, whatever it actually
-                // delivers at the witness is measured, and the translation carries
-                // only the remainder. That is exact under the position clamp: an
-                // angular channel that carries most of the correction leaves a
-                // small translation, and one the clamp chokes leaves it all.
-                let direction = -normal;
-                let rotation = if spinning {
-                    limited_rotation(inertia_a, r_a, direction * share_a, share_a)
-                } else {
-                    Vec3::ZERO
-                };
-                let delivered = rotation.cross(r_a).dot(direction).clamp(0.0, share_a);
-                let position = world
-                    .bodies
-                    .position(body_a)
-                    .ok_or(SdfContactCacheError::InvalidBody(body_a))?;
-                if !world
-                    .bodies
-                    .set_position(body_a, position + direction * (share_a - delivered))
-                {
-                    return Err(SdfContactCacheError::InvalidBody(body_a));
-                }
-                if rotation != Vec3::ZERO {
-                    accumulate_rotation(
-                        &mut self.position_bodies,
-                        &mut self.position_rotations,
-                        body_a,
-                        rotation,
-                    );
-                }
+                apply_position_share(
+                    world,
+                    &mut self.position_bodies,
+                    &mut self.position_rotations,
+                    report,
+                    body_a,
+                    inertia_a,
+                    r_a,
+                    -normal,
+                    share_a,
+                    spinning,
+                    max_angle,
+                )?;
             }
             if share_b > 0.0 {
-                // One body owns one displacement, so the pair of channel effects
-                // at its witness must add up to `share_b` -- not up to 1.5x it.
-                // The first cut charged the whole share to the translation and
-                // then *also* rotated, which pushes a manifold apart by up to 1.5x
-                // the overlap it was asked to remove; gravity re-closes it and the
-                // residue is the lean and the creep the stack test measures.
-                // So the rotation is asked for first, whatever it actually
-                // delivers at the witness is measured, and the translation carries
-                // only the remainder. That is exact under the position clamp: an
-                // angular channel that carries most of the correction leaves a
-                // small translation, and one the clamp chokes leaves it all.
-                let direction = normal;
-                let rotation = if spinning {
-                    limited_rotation(inertia_b, r_b, direction * share_b, share_b)
-                } else {
-                    Vec3::ZERO
-                };
-                let delivered = rotation.cross(r_b).dot(direction).clamp(0.0, share_b);
-                let position = world
-                    .bodies
-                    .position(body_b)
-                    .ok_or(SdfContactCacheError::InvalidBody(body_b))?;
-                if !world
-                    .bodies
-                    .set_position(body_b, position + direction * (share_b - delivered))
-                {
-                    return Err(SdfContactCacheError::InvalidBody(body_b));
-                }
-                if rotation != Vec3::ZERO {
-                    accumulate_rotation(
-                        &mut self.position_bodies,
-                        &mut self.position_rotations,
-                        body_b,
-                        rotation,
-                    );
-                }
+                apply_position_share(
+                    world,
+                    &mut self.position_bodies,
+                    &mut self.position_rotations,
+                    report,
+                    body_b,
+                    inertia_b,
+                    r_b,
+                    normal,
+                    share_b,
+                    spinning,
+                    max_angle,
+                )?;
             }
+            let point = &mut self.solve_points[index];
             point.applied_correction += correction;
             corrected = true;
             report.max_correction_speed_m_s = report
                 .max_correction_speed_m_s
                 .max(point.applied_correction / dt);
-        }
-        let body_count = self.position_bodies.len();
-        if body_count > 0 {
-            if body_count > self.solver.orientation.max_bodies {
-                return Err(SdfContactCacheError::OrientationBudgetExceeded {
-                    required: body_count,
-                    limit: self.solver.orientation.max_bodies,
-                });
-            }
-            for index in 0..body_count {
-                let rotation = clamp_rotation(self.position_rotations[index], max_angle);
-                let body = self.position_bodies[index];
-                if rotation == Vec3::ZERO {
-                    continue;
-                }
-                turn_body(world, body, rotation)?;
-                report.max_rotation_rad = report.max_rotation_rad.max(rotation.length());
-                report.orientation_position_rad += rotation.length();
-            }
         }
         Ok(corrected)
     }
@@ -4297,6 +4313,36 @@ fn planned_work(
         .ok_or(SdfContactCacheError::ArithmeticOverflow)
 }
 
+/// Worst-case per-witness positional rotations of one solve.
+///
+/// The position pass rotates a body at the witness it resolves, so a solved
+/// contact can cost two rotations (one per movable side) in each position round.
+/// That is an upper bound on the writes, not a prediction of them: a witness with
+/// no penetration beyond the slop, an immovable side, and a body that already
+/// spent its angle budget all cost nothing. The bound is what makes the budget a
+/// preflight -- it can be computed from the contact count alone, before the first
+/// write of the tick.
+///
+/// A channel with a zero angle cap never rotates, so it plans no rotation at all
+/// and a zero cap is a legal configuration there.
+fn planned_position_rotations(
+    active: usize,
+    config: SdfContactSolverConfig,
+) -> Result<usize, SdfContactCacheError> {
+    let orientation = config.orientation;
+    if !orientation.enabled || orientation.max_position_angle_rad <= 0.0 {
+        return Ok(0);
+    }
+    let sides = active
+        .checked_mul(2)
+        .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+    let rounds = usize::try_from(config.position_rounds)
+        .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
+    sides
+        .checked_mul(rounds)
+        .ok_or(SdfContactCacheError::ArithmeticOverflow)
+}
+
 /// Levers one contact uses this solve, and the anchor to persist for it.
 ///
 /// The normal channel always acts on the witness the narrow phase reported,
@@ -4785,24 +4831,96 @@ fn limited_rotation(inertia: Mat3, lever: Vec3, displacement: Vec3, share: f32) 
     )
 }
 
-/// Adds `rotation` to the accumulator entry for `body`, opening one when needed.
+/// Moves one witness side by its whole share, turning the body on the way.
 ///
-/// Both buffers are reserved by [`SdfContactCache::new`], so this never allocates.
-fn accumulate_rotation(
+/// This is the per-witness half of the position pass: the body is translated and
+/// rotated here, before the next witness is looked at, so every later witness of
+/// the same body is resolved against the pose this call produced. `bodies` and
+/// `rotations` are the pass's running record of how far each body has turned; the
+/// entry is opened on the first rotation of a body and grown in place afterwards.
+///
+/// Three invariants make the step safe:
+///
+/// - The rotation applied here is the difference between the clamped *resultant*
+///   turn of this body and the turn it already received, so the cap
+///   [`SdfOrientationConfig::max_position_angle_rad`] bounds the whole pass and
+///   not one witness: a body whose witnesses disagree turns by their clamped
+///   resultant, exactly as the batched implementation ended up, while each step
+///   is still a real pose the next witness is resolved against. Bounding the
+///   resultant instead of each step is what keeps the cancellation a symmetric
+///   manifold relies on: clamping every witness on its own let a four-corner
+///   contact accumulate four times the cap (measured: the tower leaned 0.85°
+///   instead of 0.49°).
+/// - The translation carries only `share - delivered`, where `delivered` is the
+///   normal displacement the rotation actually produced at the witness. The two
+///   channels therefore add up to the share instead of up to 1.5x of it.
+/// - The lever is refreshed by the rotation this body has already received in this
+///   pass. Translation moves the centre of mass and the witness together, so it
+///   cannot change a lever; only the rotation can. A body that has not turned yet
+///   keeps the exact lever the narrow phase reported, which is what keeps a scene
+///   with one witness per body bit-identical to the batched implementation.
+///
+/// The world-space inverse inertia is the one the tick was built with, not one
+/// re-derived from the refreshed orientation: rotating it as well would make the
+/// step a function of the order the witnesses happen to be visited in for a body
+/// whose inertia ellipsoid is not a sphere, and the angle cap already bounds what
+/// the approximation can cost. This is the documented numeric layer of the channel
+/// (see [`super::orientation`]).
+fn apply_position_share(
+    world: &mut PhysicsWorld,
     bodies: &mut Vec<BodyHandle>,
     rotations: &mut Vec<Vec3>,
+    report: &mut SdfContactSolveReport,
     body: BodyHandle,
-    rotation: Vec3,
-) {
-    if rotation == Vec3::ZERO || !rotation.is_finite() {
-        return;
+    inertia: Mat3,
+    lever: Vec3,
+    direction: Vec3,
+    share: f32,
+    spinning: bool,
+    max_angle: f32,
+) -> Result<(), SdfContactCacheError> {
+    let slot = bodies.iter().position(|candidate| *candidate == body);
+    let applied = match slot {
+        Some(index) => rotations[index],
+        None => Vec3::ZERO,
+    };
+    let current = if applied == Vec3::ZERO {
+        lever
+    } else {
+        rotated(Quat::IDENTITY, applied) * lever
+    };
+    let rotation = if spinning {
+        let requested = limited_rotation(inertia, current, direction * share, share);
+        clamp_rotation(applied + requested, max_angle) - applied
+    } else {
+        Vec3::ZERO
+    };
+    let delivered = rotation.cross(current).dot(direction).clamp(0.0, share);
+    let position = world
+        .bodies
+        .position(body)
+        .ok_or(SdfContactCacheError::InvalidBody(body))?;
+    if !world
+        .bodies
+        .set_position(body, position + direction * (share - delivered))
+    {
+        return Err(SdfContactCacheError::InvalidBody(body));
     }
-    if let Some(existing) = bodies.iter().position(|candidate| *candidate == body) {
-        rotations[existing] += rotation;
-        return;
+    if rotation == Vec3::ZERO {
+        return Ok(());
     }
-    bodies.push(body);
-    rotations.push(rotation);
+    turn_body(world, body, rotation)?;
+    match slot {
+        Some(index) => rotations[index] += rotation,
+        None => {
+            bodies.push(body);
+            rotations.push(rotation);
+        }
+    }
+    report.position_rotations = report.position_rotations.saturating_add(1);
+    report.max_rotation_rad = report.max_rotation_rad.max(rotation.length());
+    report.orientation_position_rad += rotation.length();
+    Ok(())
 }
 
 /// Returns the inverse angular gain of the two rolling channels.

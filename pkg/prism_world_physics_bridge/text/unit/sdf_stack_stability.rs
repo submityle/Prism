@@ -16,9 +16,27 @@
 //!
 //! | scene | top (m) | tilt (deg) | max speed (m/s) | drift (mm) | max penetration (m) |
 //! |---|---|---|---|---|---|
-//! | 8-box tower | 0.7416 | 0.5016 | 2.4e-3 | 3.13 | 7.4e-3 |
-//! | 20-box pyramid | 0.4473 | 0.0816 | 3.4e-5 | 0.02 | 2.7e-3 |
-//! | single box | 0.0487 | 0.0000 | 0.0 | 0.00 | 1.0e-3 |
+//! | 8-box tower | 0.7391 | 0.4886 | 3.0e-3 | 9.72 | 7.4e-3 |
+//! | 20-box pyramid | 0.4473 | 0.0816 | 2.2e-5 | 0.03 | 2.7e-3 |
+//! | single box | 0.0487 | 0.0000 | 1.0e-9 | 0.00 | 1.0e-3 |
+//!
+//! These are the numbers of the per-witness position pass (the driver writes one
+//! rotation per witness instead of one per body and round, see
+//! `docs/prism_world_sdf_witness_rotation_design_zh.md`). Against the batched pass
+//! (`0.7416 / 0.5016 / 2.4e-3 / 3.13 / 7.4e-3`) the tower leans 2.6% less and the
+//! pyramid is unchanged, while the tower's residual speed rises 27% (still an
+//! order below the 5e-3 assertion) and its drift -- a chaotic sample of an
+//! exponentially sensitive column, see below -- rises 3.1x. The `max penetration`
+//! column cannot move: it is measured by the narrow phase before the solve, and
+//! its maximum is the first tick, where every variant is identical.
+//!
+//! Re-deriving the lever from the refreshed pose on top of the tick's
+//! narrow-phase depth is measurably worse than applying the same steps to the
+//! tick's levers: the ablation measures `0.4817 / 3.32 / 5.2e-5` on the tower and
+//! `0.0816 / 0.055 / 7.2e-6` on the pyramid, i.e. less drift and a residual speed
+//! two orders below this one. The shipped configuration keeps the refresh because
+//! that is the mechanism the slice specifies; the trade-off is recorded rather
+//! than tuned away.
 //!
 //! For reference, the commit that first integrated the pose in the library
 //! (`b807a6959d`) measured `0.7421 / 0.4631 / 1.8e-3 / 6.05 / 4.5e-3` on the
@@ -318,6 +336,45 @@ impl StackRig {
 
     fn fingerprint(&self) -> Vec<u64> {
         fingerprint(&self.world, &self.cache, &self.bodies)
+    }
+
+    /// Fingerprint of the stack with both velocity channels appended.
+    ///
+    /// [`Self::fingerprint`] covers the cached impulses and both halves of every
+    /// pose. The budget preflights sit before the wake pass, so a rejected tick
+    /// must not have touched a velocity either, and this is the comparison that
+    /// says so.
+    fn velocity_fingerprint(&self) -> Vec<u64> {
+        let mut values = self.fingerprint();
+        for &body in &self.bodies {
+            values.extend(
+                self.world
+                    .bodies
+                    .linear_velocity(body)
+                    .map(|velocity| {
+                        [
+                            u64::from(velocity.x.to_bits()),
+                            u64::from(velocity.y.to_bits()),
+                            u64::from(velocity.z.to_bits()),
+                        ]
+                    })
+                    .unwrap_or([0; 3]),
+            );
+            values.extend(
+                self.world
+                    .bodies
+                    .angular_velocity(body)
+                    .map(|velocity| {
+                        [
+                            u64::from(velocity.x.to_bits()),
+                            u64::from(velocity.y.to_bits()),
+                            u64::from(velocity.z.to_bits()),
+                        ]
+                    })
+                    .unwrap_or([0; 3]),
+            );
+        }
+        values
     }
 }
 
@@ -1198,4 +1255,199 @@ fn tilt_attribution_names_both_channels() {
     }
     assert!(velocity > 0.0, "the velocity half turns the bodies");
     assert!(position > 0.0, "the position half turns the witnesses");
+}
+
+#[test]
+fn the_position_pass_writes_once_per_witness() {
+    // A four-witness manifold used to cost one rotation write per body and pass:
+    // the rotations of the witnesses were accumulated and the body was turned once
+    // at the end of the round. The pass now turns the body at the witness it is
+    // resolving, so one box on the field is written up to `witnesses * rounds`
+    // times in a single tick. That count is the observable signature of the
+    // change, and it is why the channel needs a budget of its own.
+    let solver = SdfContactSolverConfig::default();
+    let rounds = solver.position_rounds as usize;
+    let witnesses = 4usize;
+    let mut rig = BoxRig::new(
+        BOX_HALF_MM,
+        Vec3::new(0.0, 0.0505, 0.0),
+        Quat::IDENTITY,
+        witnesses,
+        solver,
+        wide_flat_snapshot(),
+        16,
+    );
+    let mut worst = 0usize;
+    let mut total = 0u64;
+    for _ in 0..300 {
+        let report = rig.tick();
+        worst = worst.max(report.position_rotations);
+        total = total.saturating_add(report.position_rotations as u64);
+    }
+    assert!(
+        worst > rounds,
+        "the position pass wrote {worst} rotations for one body, which is not more \
+         than the {rounds} batched writes of one tick"
+    );
+    assert!(
+        worst <= witnesses * rounds,
+        "the position pass wrote {worst} rotations for one body, above the \
+         {witnesses} witnesses times {rounds} rounds it can visit"
+    );
+    assert!(total > 0, "the resting box needed no positional rotation");
+
+    // The ablation: with the channel off nothing is written and no angle is
+    // attributed to the position passes, so the counter cannot be an artefact of
+    // the harness.
+    let mut off = BoxRig::new(
+        BOX_HALF_MM,
+        Vec3::new(0.0, 0.0505, 0.0),
+        Quat::IDENTITY,
+        witnesses,
+        SdfContactSolverConfig {
+            orientation: SdfOrientationConfig::DISABLED,
+            ..SdfContactSolverConfig::default()
+        },
+        wide_flat_snapshot(),
+        16,
+    );
+    let mut total = 0u64;
+    for _ in 0..60 {
+        let report = off.tick();
+        total = total.saturating_add(report.position_rotations as u64);
+        assert_eq!(report.orientation_position_rad, 0.0);
+        assert_eq!(report.max_rotation_rad, 0.0);
+    }
+    assert_eq!(total, 0, "a frozen pose wrote {total} rotations");
+}
+
+#[test]
+fn position_rotation_budget_rejects_before_any_write() {
+    // The per-witness channel is bounded by `orientation.max_position_rotations`,
+    // and the bound is the worst case the contact set admits: two movable sides per
+    // solved contact, once per position round. A budget one below that worst case
+    // must reject the tick before the wake pass, leaving every position,
+    // orientation, velocity, and impulse bit where it was.
+    let placements = tower_placements(8);
+    let mut rig = StackRig::new(&placements, SdfContactSolverConfig::default(), 512, 1_024);
+    for _ in 0..3 {
+        rig.tick();
+    }
+    let rounds = u64::from(SdfContactSolverConfig::default().position_rounds);
+    rig.cache.begin_tick().expect("begin tick");
+    let generated = rig
+        .cache
+        .generate_boxes(&mut rig.batch, &rig.snapshot, &rig.world)
+        .expect("generate boxes");
+    let active = u64::try_from(generated.matched).expect("contact count");
+    let planned = active * 2 * rounds;
+    assert!(planned > 0, "the tower produced no contact to rotate at");
+    let admitted = usize::try_from(planned).expect("rotation count");
+    rig.cache
+        .set_solver_config(SdfContactSolverConfig {
+            orientation: SdfOrientationConfig::ENABLED.with_position_rotation_budget(admitted - 1),
+            ..SdfContactSolverConfig::default()
+        })
+        .expect("starved config");
+    let staged = rig.velocity_fingerprint();
+    let error = rig
+        .cache
+        .solve(&mut rig.world, DT)
+        .expect_err("the rotation budget was not enforced");
+    assert_eq!(
+        error,
+        SdfContactCacheError::PositionRotationBudgetExceeded {
+            required: admitted,
+            limit: admitted - 1,
+        }
+    );
+    assert_eq!(staged, rig.velocity_fingerprint());
+    rig.cache.end_tick().expect("end tick");
+
+    // The rejection is not sticky, and the restored budget admits the scene: the
+    // settled tower does apply positional rotations once it is penetrating again.
+    rig.cache
+        .set_solver_config(SdfContactSolverConfig::default())
+        .expect("restored config");
+    let mut written = 0u64;
+    for _ in 0..30 {
+        let report = rig.tick();
+        written = written.saturating_add(report.position_rotations as u64);
+    }
+    assert!(
+        written > 0,
+        "the restored budget admitted no positional rotation at all"
+    );
+}
+
+#[test]
+fn position_rotation_budget_rejects_a_zero_cap() {
+    // A zero cap on a rotating channel would reject every scene with one contact,
+    // so it is a configuration error and not a way to switch the channel off. It
+    // stays legal together with a zero angle cap, which is the documented way to
+    // ask for pure translation.
+    let error = SdfOrientationConfig::ENABLED
+        .with_position_rotation_budget(0)
+        .validate()
+        .expect_err("a rotating channel accepted a zero rotation budget");
+    assert!(matches!(
+        error,
+        SdfContactCacheError::InvalidSolverConfig {
+            field: "orientation.max_position_rotations"
+        }
+    ));
+    let translation_only = SdfOrientationConfig {
+        max_position_angle_rad: 0.0,
+        ..SdfOrientationConfig::ENABLED.with_position_rotation_budget(0)
+    };
+    translation_only
+        .validate()
+        .expect("a translation-only channel still needs no rotation budget");
+    // One rotation admitted is a legal, extremely tight cap.
+    SdfOrientationConfig::ENABLED
+        .with_position_rotation_budget(1)
+        .validate()
+        .expect("a budget of one rotation was rejected");
+}
+
+#[test]
+fn a_single_resting_box_never_drifts() {
+    // The per-witness pass rewrites the pose three times per tick for a four-point
+    // box. That repetition must not leak into the horizontal pose of a box that is
+    // resting on a flat field: its sideways position has to stay at the value it
+    // spawned with, to the five decimals the module table reports.
+    let start = Vec3::new(0.0, 0.0505, 0.0);
+    let mut rig = BoxRig::new(
+        BOX_HALF_MM,
+        start,
+        Quat::IDENTITY,
+        4,
+        SdfContactSolverConfig::default(),
+        wide_flat_snapshot(),
+        16,
+    );
+    for _ in 0..600 {
+        rig.tick();
+    }
+    let rest = rig.position();
+    let drift_mm = Vec3::new(rest.x - start.x, 0.0, rest.z - start.z).length() * 1_000.0;
+    assert!(
+        drift_mm < 5.0e-6,
+        "the resting box drifted {drift_mm:.6} mm, which no longer prints as 0.00000"
+    );
+    assert!(
+        rig.tilt_deg() < 1.0e-6,
+        "the resting box tilted {} degrees",
+        rig.tilt_deg()
+    );
+    assert!(
+        (rest.y - 0.048680).abs() < 1.0e-6,
+        "the resting box settled at {} m",
+        rest.y
+    );
+    assert!(
+        rig.max_penetration() < 1.1e-3,
+        "the resting box sank {} m",
+        rig.max_penetration()
+    );
 }
