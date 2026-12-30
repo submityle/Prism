@@ -144,6 +144,11 @@ path = "text/integration/scatter_brush_index.rs"
 required-features = ["gpu"]
 
 [[test]]
+name = "scatter_cull_gpu"
+path = "text/integration/scatter_cull_gpu.rs"
+required-features = ["gpu"]
+
+[[test]]
 name = "scatter_deletion"
 path = "text/integration/scatter_deletion.rs"
 required-features = ["gpu"]

@@ -666,3 +666,128 @@ fn terrain_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
         "the candidate block is four vec4 rows"
     );
 }
+
+/// The scatter cull kernel must be pure integer arithmetic with the exact eight
+/// binding set its Rust staging code declares: no float, no atomic, and a
+/// uniform that is nine `vec4<i32>` rows.
+#[cfg(feature = "gpu")]
+#[test]
+fn scatter_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
+    use prism_world_gpu::scatter_cull::{
+        SCATTER_CULL_CANDIDATE_BYTES, SCATTER_CULL_CANDIDATE_ENTRY, SCATTER_CULL_COMPACT_ENTRY,
+        SCATTER_CULL_COMPACT_WORKGROUP, SCATTER_CULL_UNIFORM_BYTES, SCATTER_CULL_WGSL,
+        SCATTER_CULL_WORKGROUP,
+    };
+    use wgpu::naga::{AddressSpace, StorageAccess};
+
+    let source = SCATTER_CULL_WGSL;
+    let module = wgpu::naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("scatter cull parse: {}", error.emit_to_string(source)));
+    wgpu::naga::valid::Validator::new(
+        wgpu::naga::valid::ValidationFlags::all(),
+        wgpu::naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .expect("the scatter cull kernel must need no optional capabilities");
+
+    // Two entries sharing one bind set: the per-instance candidate pass, and the
+    // single thread that compacts survivors into group-major indirect records.
+    assert_eq!(module.entry_points.len(), 2);
+    let candidates = module
+        .entry_points
+        .iter()
+        .find(|entry| entry.name == SCATTER_CULL_CANDIDATE_ENTRY)
+        .expect("the per-instance entry point");
+    assert_eq!(
+        candidates.workgroup_size,
+        [SCATTER_CULL_WORKGROUP, 1, 1],
+        "one thread per instance, {SCATTER_CULL_WORKGROUP} per workgroup"
+    );
+    let compact = module
+        .entry_points
+        .iter()
+        .find(|entry| entry.name == SCATTER_CULL_COMPACT_ENTRY)
+        .expect("the compaction entry point");
+    assert_eq!(
+        compact.workgroup_size,
+        [SCATTER_CULL_COMPACT_WORKGROUP, 1, 1],
+        "compaction must be a serial walk so the group order is deterministic"
+    );
+
+    // Zero float, zero atomic: either would make the records device dependent
+    // and the byte-for-byte comparison with the host twin meaningless.
+    for (_, ty) in module.types.iter() {
+        match ty.inner {
+            wgpu::naga::TypeInner::Scalar(scalar)
+            | wgpu::naga::TypeInner::Vector { scalar, .. } => {
+                assert_ne!(scalar.kind, wgpu::naga::ScalarKind::Float);
+                assert!(scalar.width <= 4);
+            }
+            wgpu::naga::TypeInner::Atomic(_) => {
+                panic!("the scatter cull kernel must not declare an atomic type")
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen = [false; 8];
+    for (_, variable) in module.global_variables.iter() {
+        let binding = variable.binding.expect("every resource is bound");
+        assert_eq!(binding.group, 0);
+        let slot = binding.binding as usize;
+        assert!(slot < seen.len(), "unexpected binding {slot}");
+        assert!(!seen[slot], "binding {slot} is declared twice");
+        seen[slot] = true;
+        let load = AddressSpace::Storage {
+            access: StorageAccess::LOAD,
+        };
+        let load_store = AddressSpace::Storage {
+            access: StorageAccess::LOAD | StorageAccess::STORE,
+        };
+        let expected = match slot {
+            0 => AddressSpace::Uniform,
+            1 | 2 | 3 => load,
+            4 | 5 | 6 | 7 => load_store,
+            _ => unreachable!(),
+        };
+        assert_eq!(variable.space, expected, "binding {slot} access");
+    }
+    assert!(seen.iter().all(|slot| *slot), "all eight bindings are used");
+
+    // The uniform is nine vec4<i32> rows and the candidate block is four.
+    let uniform = module
+        .global_variables
+        .iter()
+        .find(|(_, variable)| match variable.binding {
+            Some(binding) => binding.binding == 0,
+            None => false,
+        })
+        .map(|(handle, _)| handle)
+        .expect("the uniform binding");
+    let uniform = &module.types[module.global_variables[uniform].ty];
+    let wgpu::naga::TypeInner::Array {
+        base,
+        size: wgpu::naga::ArraySize::Constant(rows),
+        stride,
+    } = uniform.inner
+    else {
+        panic!("the uniform must be a fixed-size array");
+    };
+    assert_eq!(rows.get(), 9, "nine vec4 rows");
+    assert_eq!(stride, 16, "vec4<i32> stride");
+    assert_eq!(
+        u64::from(rows.get()) * u64::from(stride),
+        SCATTER_CULL_UNIFORM_BYTES
+    );
+    let wgpu::naga::TypeInner::Vector { size, scalar } = module.types[base].inner else {
+        panic!("the uniform element must be a vector");
+    };
+    assert_eq!(size, wgpu::naga::VectorSize::Quad);
+    assert_eq!(scalar.kind, wgpu::naga::ScalarKind::Sint);
+    assert_eq!(scalar.width, 4);
+    assert_eq!(
+        4 * 16,
+        SCATTER_CULL_CANDIDATE_BYTES,
+        "the candidate block is four vec4 rows"
+    );
+}

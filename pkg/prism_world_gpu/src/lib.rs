@@ -252,6 +252,29 @@ pub use terrain_cull::{
     TERRAIN_CULL_WORKGROUP,
 };
 
+#[cfg(feature = "gpu")]
+pub mod scatter_cull;
+
+#[cfg(feature = "gpu")]
+pub use scatter_cull::{
+    scatter_cull_plan_from_packed, scatter_cull_rejects, scatter_cull_routed,
+    scatter_cull_state_bytes, scatter_cull_verdicts, GpuScatterCull, ScatterBounds,
+    ScatterCullAdmission, ScatterCullBudget, ScatterCullCandidateWords, ScatterCullConfig,
+    ScatterCullCounters, ScatterCullError, ScatterCullFallbackReason, ScatterCullGroup,
+    ScatterCullGroupEntry, ScatterCullIndirectRecord, ScatterCullInstance, ScatterCullOutcome,
+    ScatterCullPacked, ScatterCullPlan, ScatterCullReadback, ScatterCullRect, ScatterCullUniform,
+    ScatterCullWord, SCATTER_CULL_ABI_VERSION, SCATTER_CULL_CANDIDATE_BYTES,
+    SCATTER_CULL_CANDIDATE_ENTRY, SCATTER_CULL_CANDIDATE_ROWS, SCATTER_CULL_CANDIDATE_WORDS,
+    SCATTER_CULL_COMPACT_ENTRY, SCATTER_CULL_COMPACT_WORKGROUP, SCATTER_CULL_COUNT_BYTES,
+    SCATTER_CULL_DEFAULT_CENTER_MAGNITUDE, SCATTER_CULL_DEFAULT_NORMAL_MAGNITUDE,
+    SCATTER_CULL_DEFAULT_PLANE_DISTANCE, SCATTER_CULL_DEPTH_FAR, SCATTER_CULL_FIXED_UNIT,
+    SCATTER_CULL_FLAG_OCCLUDER_RECT, SCATTER_CULL_FRACTION_BITS, SCATTER_CULL_GROUP_BYTES,
+    SCATTER_CULL_GROUP_STATE_BYTES, SCATTER_CULL_GROUP_WORDS, SCATTER_CULL_INDIRECT_BYTES,
+    SCATTER_CULL_INDIRECT_WORDS, SCATTER_CULL_MAX_MAGNITUDE, SCATTER_CULL_PLANE_COUNT,
+    SCATTER_CULL_ROUNDING_UNIT, SCATTER_CULL_UNIFORM_BYTES, SCATTER_CULL_UNIFORM_ROWS,
+    SCATTER_CULL_WGSL, SCATTER_CULL_WORKGROUP,
+};
+
 #[cfg(all(test, feature = "terrain_scatter"))]
 #[path = "planet_placement_fixed_math.rs"]
 mod planet_placement_fixed_math;

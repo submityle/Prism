@@ -2,4 +2,5 @@
 
 按时间倒序。新增版本追加在顶部，历史条目不改写（`docs/CODE_RULES.md` §5.2.4）。
 
+- [v0.1.0](./v0.1.0.md) — 2026-12-31 — 地形散布实例 GPU 剔除与 indirect 记录生成（`scatter_cull`）：两趟整数核（候选 64 线程 / 单线程组主序压缩）、两平面槽缓冲消除原地压缩别名、保守性半径余量 0.3751 与 -102/-102.3751 反例、四项预算差一即拒、Apple M2 实卡读回与金标孪生逐字节相同
 - [v0.1.0](./v0.1.0.md) — 2026-12-30 — 风场姿态 GPU side-band（`scatter_wind_placement`）、行星地形 indexed draw 渲染图（`planet_terrain_render_graph`）、地形 LOD 过渡顶点 morph（`terrain_lod_morph`）
