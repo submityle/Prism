@@ -58,3 +58,10 @@ pub use map::{SHADOW_GROUP, ShadowMapPool, ShadowMapPoolError};
 mod shadow_gpu {
     include!("../../text/unit/shadow_gpu.rs");
 }
+
+// The CPU mirror of the composite's area-shadow sampling schedule lives in
+// `text/unit` with the other acceptance bodies.
+#[cfg(test)]
+mod area_mirror {
+    include!("../../text/unit/shadow_area_mirror.rs");
+}
