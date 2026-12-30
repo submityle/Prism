@@ -335,3 +335,54 @@ CPU 树用 `[f32; 3]` 存包围盒与中心。WGSL 把聚合体对齐到 16 字�
 - **没有接进 GI**：`lighting_trace_gpu` 的 bind group 0 已经是 8~9 个 storage buffer（`rays`/`hits`/`triangles`/`attributes`/`outgoing`/`surfaces`/`candidates`/`evaluations`/`nodes`），`max_storage_buffers_per_shader_stage` 的可移植下限是 8。twin 要进 GI 必须先决定是复用 `attributes` 的打包槽，还是走能力门控（像 `composite_bindless_admissible` 那样按适配器 limit 决定）。
 - **D2 只覆盖候选收集**：同一棵树、同一查询点的候选集与权重已对拍（§13.4），但「采样 + 重采样后最终选中的光源」还没有对拍。
 - **没有和 forward+ 合并**：tile 剔除解决「每像素遍历多少光源」，light tree 解决「数千光源里选哪些」，两者今天互不知情；合并点是「tile 剔除后的超预算 tile 用 tree 采样」，不是简单叠加。
+
+## 14. 2026-12-30 检查点（六）：区域光阴影、GI 命中点直射、以及一条模型债
+
+本节记录 §12.4 里第 2、4 道门的落地，并诚实记下一条**不是 bug、但会吃掉容差预算**的模型债。
+
+### 14.1 区域光软阴影：复用 atlas 加层，零新增绑定
+
+设计前提是预算，不是性能：composite 的 4 个 bind group 已满（`max_bind_groups` 基线 4），storage buffer 8（bindless 9）已到基线，**sampled texture 已 15/16**。所以「每光源一张 RSM/深度图」不是"贵"，是"绑不上"——3 张颜色附件直接 18/16。
+
+采用的做法是复用现有 shadow atlas 的**机制**而不是它的层：同一张 `Depth32Float` D2Array、同一个 bind group、同一个 uniform 块，给 area 光源追加专用 layer，层矩阵是光源自身的投影。
+
+- `df47e2fef8` 扩 ABI：`AREA_SHADOW_SLOTS = 8`、`SHADOW_TOTAL_SLOTS = 24`、uniform 784 B、矩阵 24 项；`validate_shape` 的容量闸门同步（否则第 17 层就 `TooManyLayers`）。
+- `e33fa89483` 拟合发射面：rect/disk 生成 `ShadowAreaLight`，按发光功率取前 8 建槽。
+- `a47b93562e` 把拟合从**正交**改成**从发光体中心的透视锥**（FOV 90°、near = far/64），WGSL 用 `shadow_area_distance()` 反投影。这是本轮最值钱的一次修正：正交沿 -Y 采样的是接收者自己的"光柱"，不是"从光源出发的射线"，于是半影分界落在 1.2 m 而几何真值是 2.4 m，且中间一段被错误压暗——D2 的比值扫描（x=2.2/2.3/2.4 → 0.334/0.333/0.333，x≥2.5 → 1.000）把这件事钉死。
+- `1f191222d8` 修 layer 偏移：area 层原来紧接在已拟合 cascade 之后并报 `layer_count = cascade_layers + slot`，而 `frame.rs` 的 caster 循环遍历 layer 号 `0..pass_count`，于是纯 area 帧清/填 layer 0 而 composite 采 layer 16——**帧永远读不到自己的图**。现在 area 层固定落在保留偏移 `SHADOW_CASCADE_SLOTS + slot`，`ShadowFramePlan` 带 `layer_mask`/`occupied_layer_count`，空层不再付费。
+- `f8e8ec8dec` composite 采样：5 tap 黄金角 blocker 搜索 → `penumbra_width` 转 texel → 3×3 PCF；每像素最多 4 个带阴影 area 光源（`SHADOW_AREA_PIXEL_BUDGET`），其余走标量 visibility。
+- `a3b35208f7` 修退化投影：接收者正好在发光体平面上时 `w = 0`、uv 是 NaN，`[0,1]` 检查的两个比较都为 false 会漏过，比较结果被判成"被遮挡"——**与光源共面的网格会把自己刷黑**。现在面积路径先拒非有限投影并返回 1.0。
+
+证据：`PRISM_REQUIRE_GPU=1 ... -- shadow` = **63/0**（17.3s，真 Metal）；`-- area` = **30/0**（33.4s，含 `light_cull_area_path_is_bit_identical_to_the_full_loop`）。`physical_gpu_area_light_shadow_darkens_its_receiver` 实测中心像素 blocked `0.0000` vs open `1.7431641`；blocker 移出锥外那帧与「无 blocker」帧四通道 `to_bits()` 逐位相同。
+
+三条明确的政策性取舍（都不是静默近似）：
+1. **槽位归属走 `ShadowAreaSlot.light_index` 反查，不写进 `LightingAreaInput.shape_kind.z`**：composite 的光表是带变更检测的增量上传，每帧写一个变化的下标会废掉那套检测。
+2. **capsule 不给阴影槽**：线光源的阴影不是单张正交/透视层能表达的，计数进诊断，不给错的。
+3. **transmission 瓣不乘面积阴影**（`AREA_TRANSMISSION_LOBE_UNSHADOWED = true` + explain 输出）：单发射体深度图无法表达散射后是否被挡。
+
+已知限制：penumbra 带宽 ~0.3 m（3×3 kernel、`SHADOW_AREA_MAX_PCF_TEXELS=32`），几何真值 ~4 m ⇒ 要真宽度需要真正的 PCSS 变核，是独立一件活；AOV 的 shadow 通道仍只累积 directional（要收 area 必须先加"有槽/无槽"区分）。
+
+### 14.2 GI 命中点直射：WGSL 早就有，缺的是 CPU oracle
+
+任务本来假设消费侧没写。实际查下来 **`shaders/native_gi_material_evaluator.wesl:699 native_incident_context` + `:715 registered_light` 已经在命中点采样 incident 表**，候选侧读的是 `evaluations[ri*5]` 而不是 `outgoing`，生产接线在 `systems.rs:718 .with_scene_lighting(&inputs)`。真正的缺口是 CPU oracle 只把命中三角形的自发光当命中点辐射。
+
+- `b1efe0494c` 把公式收成唯一一处：`lighting_trace_gpu.rs:297 gi_incident_diffuse_radiance` = `albedo_hit/π · Σ E_i · max(N_hit·L_i, 0) · visibility_i`；方向光用 `direction_to_light` 归一化、点光 `1/max(d², 1e-4)` × range 窗 `(1 - min(d²/range², 1)²)²` × 聚光 `cone²`。
+- **运算分组与 composite 对齐**：`(E·vis)·cos` 而不是 `(E·cos)·vis`——两者差 ULP，这种不对称是本仓库反复踩过的坑（§13.4）。
+- 五条 D1 护栏，其中「只有自发光」那条是全字段 `to_bits()` 比较（`radiance`/`target_pdf`/`source_pdf`/`selection_u01`/`visibility`/`position`/`normal` 全等），不是 `|x| < ε`。
+- `d7a6e02644` 硬件对拍（Metal，`--test-threads=1`，**10 passed / 0 failed / 604.30s**）。
+
+### 14.3 模型债：oracle 是 Lambert，产品 BSDF 不是
+
+硬件的三方对拍暴露了一件必须写下来的事：
+
+| 比较 | 最差相对误差 |
+| --- | --- |
+| Metal 候选辐射 vs 产品 CPU OpenPBR | **2.38e-7**（几个 ULP） |
+| 纯 Lambert oracle vs 产品 CPU OpenPBR | **2.47e-3** |
+
+也就是说硬件实现是对的，偏差全在「oracle 与 OpenPBR 的 base diffuse 不是同一个模型」。机制查清了：`specular_weight = 0 / metallic = 0 / base_diffuse_roughness = 0` 时 OpenPBR 仍带一个**常数 albedo 平移** `ε ≈ 7.5e-4`（用 `(cpu − oracle)/oracle × albedo` 反解，三个 `base_color` 都得到 7.4~7.6e-4），等价 `cpu = (albedo + ε)·E/π`。
+
+后果与处置：
+- 这条差**已经吃掉 GI 直射类 D1 容差预算的 ~2.5e-3**，未来任何收紧都会先撞它。
+- 根治要 `RayHitAttributeRecord` 携带 specular 参数（ABI 改动），属于独立任务，不在本轮。
+- 因此 D2 的门拆成两半：**能精确成立的一侧**（Metal vs 产品 BSDF `≤1e-4`，实测 2.38e-7）+ **机制不变量**（偏移必须是白 offset：三通道 `hi/lo < 1.05` 且落在 `5e-4..1e-3`，天花板 3e-3）。有人动了 OpenPBR 的 base diffuse，不变量会先炸——**炸的时候不要放宽这两个界**。
