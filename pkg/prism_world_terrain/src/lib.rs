@@ -60,6 +60,10 @@ mod surface_query;
 mod surface_query_tests;
 #[cfg(test)]
 mod surface_tests;
+mod terrain_collision;
+#[cfg(test)]
+#[path = "../text/unit/terrain_collision_tests.rs"]
+mod terrain_collision_tests;
 mod terrain_representation_transition;
 #[cfg(test)]
 #[path = "../text/unit/terrain_representation_transition_tests.rs"]
@@ -172,6 +176,12 @@ pub use surface_query::{
     SurfaceQuery, SurfaceQueryError, SurfaceQueryLimits, SurfaceQueryWork, SurfaceRay,
     SurfaceRayHit, HEIGHT_INTERPOLATION_ULPS, LATTICE_UNIFORMITY_RELATIVE, RAY_EDGE_SLACK_ULPS,
     RAY_T_BUCKET_RELATIVE, SURFACE_QUERY_VERSION,
+};
+pub use terrain_collision::{
+    export_collision, CollisionExportLimits, CollisionExportStats, CollisionFormat,
+    CollisionHeightSample, CollisionHeightSource, CollisionHeightfieldPatch, CollisionRange,
+    CollisionRayHit, CollisionSeam, CollisionSeamKind, CollisionSeamReceipt, TerrainCollision,
+    TerrainCollisionError, TERRAIN_COLLISION_VERSION,
 };
 pub use terrain_representation_transition::{
     predict_transition, switch_representation, RegionRepresentation, RegionSurface,
