@@ -690,6 +690,31 @@ impl LightingTraceSceneInput {
         Ok(self)
     }
 
+    /// Retargets this snapshot's receiver description to the published cells.
+    ///
+    /// The packed BVH, the radiance table and the ray budget are receiver-set
+    /// agnostic, so a frame that publishes screen cells reuses them unchanged
+    /// and only swaps the identities and the per-receiver ray count.
+    ///
+    /// The footprint producer is *not* agnostic, so it is replaced rather than
+    /// carried over. A differential describes one material receiver's pixel
+    /// footprint in the old ordering; a screen cell is a different receiver with
+    /// a different footprint, and nothing in this snapshot can describe it.
+    /// Publishing "unknown" for every cell is the honest answer, is legal for the
+    /// trace, and selects the cone fallback instead of a differential measured on
+    /// the material receiver that used to occupy the slot.
+    #[must_use]
+    pub fn with_cell_receivers(&self, surface_ids: Vec<u64>, rays_per_surface: u32) -> Self {
+        let receiver_count = surface_ids.len();
+        let mut retargeted = self.clone();
+        retargeted.receiver_footprints = LightingReceiverFootprints::Explicit(std::sync::Arc::from(
+            vec![None::<SurfaceRayGenDifferential>; receiver_count],
+        ));
+        retargeted.surface_ids = surface_ids;
+        retargeted.rays_per_surface = rays_per_surface;
+        retargeted
+    }
+
     /// Creates an immutable trace snapshot and its revision-scoped upload cache.
     /// The caller must choose a footprint producer. As with the other scene
     /// fields, preparation validates this input; use

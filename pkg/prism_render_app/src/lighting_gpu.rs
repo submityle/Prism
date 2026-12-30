@@ -332,6 +332,15 @@ pub(crate) fn gi_cell_bytes(grid: GiCellGrid) -> u64 {
     u64::from(grid.cell_count) * GI_CELL_RECORD_BYTES
 }
 
+/// Per-world opt-in for screen-cell GI receivers.
+///
+/// Inserted by [`PrismRenderPlugin::with_gi_cells`](crate::PrismRenderPlugin::with_gi_cells)
+/// and absent otherwise, so a world that never asked for cells cannot reach the
+/// cell route by accident — the resource *is* the switch, and its absence is
+/// what makes the default frame byte-for-byte the frame it was before.
+#[derive(Clone, Copy, Debug, Default, Resource)]
+pub struct GiCellOptIn(pub bool);
+
 /// Decides from the published `params.gi` word whether cells are admitted.
 ///
 /// This is the single admission read the publisher (`prepare`, which writes the
@@ -359,6 +368,15 @@ pub(crate) fn gi_cell_admission(words: [u32; 4]) -> Option<GiCellGrid> {
         cell_size,
         cell_count,
     })
+}
+
+/// Re-runs the published admission rule over an already-built grid.
+///
+/// A dispatcher holds the grid, not the word it was published from, so this is
+/// the same check in the shape its caller has. Keeping one implementation is
+/// what stops the publisher and the dispatcher from disagreeing.
+fn gi_cell_grid_admission(grid: GiCellGrid) -> Option<GiCellGrid> {
+    gi_cell_admission([grid.cells_x, grid.cells_y, grid.cell_count, grid.cell_size])
 }
 
 /// The texel one cell samples: its centre, clamped into the target.
@@ -442,6 +460,124 @@ impl GiCellSample {
             albedo: self.albedo,
             ambient,
         }
+    }
+}
+
+/// One frame's GI receivers when the frame admits screen cells instead of
+/// materials.
+///
+/// The published order *is* the cell index order: slot `i` holds grid cell `i`,
+/// because `lighting_slot_for_pixel` in `surface_identity.wesl` maps an admitted
+/// pixel to `cell` directly. A background cell is therefore published as a
+/// zeroed receiver rather than dropped — compacting the table would shift every
+/// later cell onto its neighbour's slot.
+pub(crate) struct GiCellSurfaces {
+    /// Receivers in grid order, one per planned cell.
+    pub(crate) surfaces: Vec<LightingSurfaceInput>,
+    /// Stable identity of each receiver, derived from its world position.
+    pub(crate) surface_ids: Vec<u64>,
+    /// The grid these receivers were built for.
+    pub(crate) grid: GiCellGrid,
+}
+
+impl GiCellSurfaces {
+    /// One receiver per planned cell of `grid`, from a completed readback.
+    ///
+    /// Returns `None` when the reading does not describe this grid: a stale
+    /// table from a resize is not a receiver set, and publishing it would put
+    /// this frame's radiance on last frame's cells.
+    pub(crate) fn from_samples(samples: &[GiCellSample], grid: GiCellGrid) -> Option<Self> {
+        if grid.cell_count == 0
+            || grid.cell_count as usize > MAX_GI_CELLS
+            || samples.len() != grid.cell_count as usize
+        {
+            return None;
+        }
+        let mut surfaces = Vec::with_capacity(samples.len());
+        let mut surface_ids = Vec::with_capacity(samples.len());
+        for sample in samples {
+            // A background cell keeps its slot but contributes no reflectance
+            // and no identity of its own: it is the shader's "no surface here",
+            // not a receiver at the world origin.
+            let (surface, id) = if sample.valid {
+                (sample.surface_input([0.0; 3]), gi_cell_surface_id(sample.position))
+            } else {
+                (
+                    LightingSurfaceInput {
+                        position: [0.0; 3],
+                        normal: [0.0, 1.0, 0.0],
+                        albedo: [0.0; 3],
+                        ambient: [0.0; 3],
+                    },
+                    GI_CELL_NO_SURFACE_ID,
+                )
+            };
+            surfaces.push(surface);
+            surface_ids.push(id);
+        }
+        Some(Self {
+            surfaces,
+            surface_ids,
+            grid,
+        })
+    }
+}
+
+/// Identity published for a cell that carried no surface.
+///
+/// The temporal blend matches on this value, so a background cell reuses only
+/// other background cells' history — whose radiance is zero — and never a
+/// receiver's.
+const GI_CELL_NO_SURFACE_ID: u64 = 0;
+
+/// Millimetre the cell identity is quantised to.
+///
+/// A cell centre is a world position recomputed every frame from the camera, so
+/// its low-order bits move even when the camera stands still. One millimetre is
+/// far below a cell's world footprint (about 1 cm at 1080p for a 12-pixel cell)
+/// and far above that noise, so the same world point keeps one identity while a
+/// point a millimetre away gets another.
+const GI_CELL_ID_QUANTUM_MM: f32 = 1.0;
+
+/// The stable identity of the receiver at `position`.
+///
+/// This is what `GI_TEMPORAL_BLEND_WGSL` compares (`surfaces[index].zw`) to
+/// decide whether a history slot still belongs to the receiver in that slot.
+/// Deriving it from the *world position* rather than from the cell index or the
+/// material is the invariant P2 buys: a camera move, a resize or a cell-index
+/// shuffle keeps the identity of every receiver whose world point survived, so
+/// its accumulation survives with it, and a receiver that moved a millimetre or
+/// more is refused instead of blended into its neighbour.
+pub(crate) fn gi_cell_surface_id(position: [f32; 3]) -> u64 {
+    let quantise = |value: f32| -> u32 {
+        let scaled = (value * 1000.0 / GI_CELL_ID_QUANTUM_MM).round();
+        if !scaled.is_finite() {
+            return 0;
+        }
+        // ±2 097 km at 1 mm resolution; saturating keeps a runaway coordinate
+        // an identity instead of a NaN.
+        scaled.clamp(-2.0e9, 2.0e9) as i32 as u32
+    };
+    // FNV-1a over the three quantised words: cheap, deterministic, and spread
+    // over both halves so `id_low`/`id_high` are independent.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for word in [
+        quantise(position[0]),
+        quantise(position[1]),
+        quantise(position[2]),
+    ] {
+        for byte in word.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    // Never publish the background identity: a real receiver at the exact
+    // world point whose hash collided with it would otherwise reuse the
+    // background history.
+    if hash == GI_CELL_NO_SURFACE_ID {
+        1
+    } else {
+        hash
     }
 }
 
@@ -8035,18 +8171,39 @@ pub(crate) struct LightingGpuPass {
     composite_material_buffers: Option<LightingCompositeMaterialBuffers>,
     pub run_direct: bool,
     pub run_gi: bool,
-    /// Whether this frame records a `prism-lighting-gi-cell-build` pass.
+    /// This view's `prism-lighting-gi-cell-build` dispatch, when the frame
+    /// admits screen cells.
     ///
-    /// Always `false` today: the GI screen-cell grid is planned and published in
-    /// `params.gi`, but cell admission is off (`params.gi.z == 0`), so no pass
-    /// has a cell to build. The frame receipt and both stage aggregates read
-    /// this one flag, and the graph records the pass from it, so P2 cannot add
-    /// the dispatch without moving every accounting equation with it.
-    pub gi_cell_build: bool,
+    /// `None` is the default frame: `params.gi.z == 0`, every pixel keeps its
+    /// per-material GI slot and the graph records no cell pass. Both the graph
+    /// and the stage receipt read this one field, so a frame that builds cells
+    /// cannot record the pass without counting it.
+    pub(crate) gi_cell_build: Option<GiCellBuildDispatch>,
     pub candidate_source: GiCandidateSource,
     pub candidate_surface_count: u32,
     pub candidate_rays_per_surface: u32,
     pub workgroups: u32,
+}
+
+/// One frame's GI screen-cell build dispatch for a single target.
+///
+/// The frame graph records a compute pass that walks each planned cell, reads
+/// the centre texel of the G-buffer, and writes one record per cell. The host
+/// reads those records back a frame later and publishes them as GI receivers;
+/// that round trip is why this pass exists at all — it is the only way a screen
+/// cell acquires a world position.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GiCellBuildDispatch {
+    /// Cell-build pipeline from the current lighting bundle.
+    pub(crate) pipeline: prism_render_driver::ComputePipelineId,
+    /// Group-0 binding: params, light tables, six G-buffer planes, records.
+    pub(crate) bind_group: prism_render_driver::BindGroupId,
+    /// Record buffer this dispatch writes and the readback copies.
+    pub(crate) cells: prism_render_driver::BufferId,
+    /// Bytes of [`Self::cells`].
+    pub(crate) bytes: u64,
+    /// Dispatch size; `z` is always `1`.
+    pub(crate) dispatch: [u32; 3],
 }
 
 /// One frame's forward+ light-cull dispatch for a single target.
@@ -9200,6 +9357,12 @@ struct PreparedLightingFrame {
     punctual_count: u32,
     /// Area lights in the published table; they share the punctual token budget.
     area_count: u32,
+    /// The admitted cell grid, when this frame published cell receivers.
+    ///
+    /// The target pass reads it to decide whether the frame records a
+    /// `prism-lighting-gi-cell-build` dispatch; `None` is the material frame and
+    /// records no such pass.
+    gi_cells: Option<GiCellGrid>,
 }
 
 #[derive(Default)]
@@ -9336,38 +9499,52 @@ fn validate_radiance_capacity(
 fn stage_lighting_inputs(
     plan: &LightingPlan,
     inputs: &ExtractedLightingInputs,
+    cells: Option<&GiCellSurfaces>,
     radiance_capacity: usize,
 ) -> Result<StagedLightingInputs, LightingGpuPrepareError> {
-    let surface_count = inputs.surfaces.len();
-    if surface_count > MAX_LIGHTING_SURFACES {
+    // Cell receivers are sized by the cell capacity, material receivers by the
+    // material capacity: a frame that publishes cells must not be refused by
+    // the per-material bound, and a frame that does not must keep exactly the
+    // bound it had before cells existed.
+    let (surface_samples, capacity) = match cells {
+        Some(cells) => (&cells.surfaces[..], MAX_GI_SURFACES),
+        None => (&inputs.surfaces[..], MAX_LIGHTING_SURFACES),
+    };
+    let surface_count = surface_samples.len();
+    if surface_count > capacity {
         return Err(LightingGpuPrepareError::SurfaceCapacityExceeded {
             requested: surface_count,
-            capacity: MAX_LIGHTING_SURFACES,
+            capacity,
         });
     }
-    if !inputs.surface_material_indices.is_empty()
-        && inputs.surface_material_indices.len() != surface_count
-    {
+    // A cell receiver is resolved by its grid slot, not through the material
+    // table, so cell frames publish whatever mapping the frame still carries and
+    // never fail on a count they cannot satisfy.
+    let mapping = match cells {
+        Some(_) => &[][..],
+        None => &inputs.surface_material_indices[..],
+    };
+    if !mapping.is_empty() && mapping.len() != surface_count {
         return Err(
             LightingGpuPrepareError::SurfaceMaterialMappingCountMismatch {
                 surfaces: surface_count,
-                mappings: inputs.surface_material_indices.len(),
+                mappings: mapping.len(),
             },
         );
     }
     let mapping_required = plan.candidate_source != GiCandidateSource::Disabled
         && plan.recipes.contains(&RecipeId::WorldRestir)
-        && surface_count != 0;
-    if mapping_required && inputs.surface_material_indices.len() != surface_count {
+        && surface_count != 0
+        && cells.is_none();
+    if mapping_required && mapping.len() != surface_count {
         return Err(
             LightingGpuPrepareError::SurfaceMaterialMappingCountMismatch {
                 surfaces: surface_count,
-                mappings: inputs.surface_material_indices.len(),
+                mappings: mapping.len(),
             },
         );
     }
-    let mut material_lighting_surfaces = inputs
-        .surface_material_indices
+    let mut material_lighting_surfaces = mapping
         .iter()
         .copied()
         .enumerate()
@@ -9444,19 +9621,30 @@ fn stage_lighting_inputs(
         validate_radiance_capacity(packed.len(), radiance_capacity)?;
     }
     let rays_per_surface = trace.map_or(0, |trace| trace.rays_per_surface);
+    // One candidate run per receiver. The material path reserves the whole
+    // 64-candidate block per surface; the cell path reserves the cell ray budget
+    // so the table keeps exactly `MAX_HOST_TRACE_RAYS` runs (16 384 x 4) instead
+    // of 16 384 x 64, which would be an 59 MiB write into a 4 MiB table.
+    let candidate_stride = match cells {
+        Some(_) => GI_MAX_RAYS_PER_CELL as usize,
+        None => GI_CANDIDATES_PER_SURFACE,
+    };
+    debug_assert!(
+        surface_count.saturating_mul(candidate_stride) <= MAX_HOST_TRACE_RAYS,
+        "the published receivers must fit the candidate table",
+    );
     let mut candidates = Vec::new();
-    let surfaces = inputs
-        .surfaces
+    let surfaces = surface_samples
         .iter()
         .enumerate()
         .map(|(surface_index, surface)| {
-            let candidate_start = surface_index * GI_CANDIDATES_PER_SURFACE;
+            let candidate_start = surface_index * candidate_stride;
             let candidate_count = match plan.candidate_source {
                 GiCandidateSource::HostProvided => {
                     let batch = &inputs.gi_candidates[surface_index];
                     candidates.extend_from_slice(batch);
                     candidates.resize(
-                        candidate_start + GI_CANDIDATES_PER_SURFACE,
+                        candidate_start + candidate_stride,
                         LightingGiCandidateInput::default(),
                     );
                     batch.len() as u32
@@ -9651,10 +9839,41 @@ where
     where
         I::Queue: FrameSync,
     {
+        self.prepare_with_gi_cells(plan, inputs, None, frame_index, runtime)
+    }
+
+    /// Uploads a frame whose GI receivers are screen cells.
+    ///
+    /// `cells` is the previous frame's completed cell reading, rebuilt against
+    /// this frame's extent. Passing `None` — or a set the frame cannot admit —
+    /// leaves `params.gi.z == 0` and publishes the material table exactly as
+    /// [`Self::prepare`] does, so the cell path can never change a frame that
+    /// did not opt in.
+    pub(crate) fn prepare_with_gi_cells(
+        &self,
+        plan: &LightingPlan,
+        inputs: &ExtractedLightingInputs,
+        cells: Option<&GiCellSurfaces>,
+        frame_index: u64,
+        runtime: &RenderRuntime<I>,
+    ) -> Result<(), LightingGpuPrepareError>
+    where
+        I::Queue: FrameSync,
+    {
+        // Cells are only a receiver set when this frame also traces: the cell
+        // identity rides the trace's `surface_ids`, and a frame without a trace
+        // has nowhere to carry it.
+        let cells =
+            cells.filter(|cells| plan.candidate_source == GiCandidateSource::SoftwareBvhGpu);
         let mut prepared = self
             .prepared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The published prefix of the *previous* frame, read before it is
+        // overwritten: shrinking the set must clear the slots the old frame
+        // published, or a readback would find last frame's radiance where this
+        // frame has no cell.
+        let previous_surface_count = prepared.surface_count;
         prepared.bundle = None;
         // Counters are collected by the target passes of the frame that is
         // starting. A frame that failed before submission must not leave its
@@ -9677,6 +9896,7 @@ where
         let staged = stage_lighting_inputs(
             plan,
             inputs,
+            cells,
             TRACE_RADIANCE_BYTES as usize / core::mem::size_of::<[f32; 4]>(),
         )?;
         let bundle = self.bundle.current();
@@ -9723,7 +9943,14 @@ where
         // every pixel keeps its per-material GI slot exactly as before. Admission
         // is P2's step, and it is one word precisely so that publishing the grid
         // cannot move a pixel on its own.
-        let gi_cells = GiCellGrid::for_extent(runtime.extent().width, runtime.extent().height);
+        let gi_cells = cells.map_or_else(
+            || GiCellGrid::for_extent(runtime.extent().width, runtime.extent().height),
+            |cells| cells.grid,
+        );
+        // The admission word is the number of published cell receivers, which is
+        // the grid's own cell count: slot `i` is cell `i`. `0` keeps the
+        // per-material route.
+        let admitted_cells = cells.map_or(0, |cells| cells.surfaces.len() as u32);
         let params = GpuLightingParams {
             counts: [
                 surface_count,
@@ -9741,7 +9968,12 @@ where
                     .map_or(0, |packed| packed.len() as u32),
             ],
             stylized: inputs.stylized,
-            gi: [gi_cells.cells_x, gi_cells.cells_y, 0, gi_cells.cell_size],
+            gi: [
+                gi_cells.cells_x,
+                gi_cells.cells_y,
+                admitted_cells,
+                gi_cells.cell_size,
+            ],
             cull: [u32::from(light_cull), LIGHT_CULL_TOKEN_CAP, 0, 0],
         };
         queue.write_buffer(bundle.params, 0, bytes_of(&params));
@@ -9765,12 +9997,12 @@ where
         // Only the slots this frame publishes are cleared: a pixel's GI slot is
         // always below the published count, so a slot beyond it is never read,
         // and clearing the capacity would turn a 16 KiB write into a MiB one on
-        // the default path.
-        zero_fill(
-            queue,
-            bundle.gi_output,
-            (staged.surfaces.len() as u64) * GI_OUTPUT_SLOT_BYTES,
-        );
+        // the default path. A frame that *shrinks* the set also clears the span
+        // the previous frame published, so switching from cells back to
+        // materials cannot leave readable-looking cell radiance past the new
+        // count; when the two counts agree this is exactly the old write.
+        let zeroed_slots = (staged.surfaces.len() as u64).max(previous_surface_count as u64);
+        zero_fill(queue, bundle.gi_output, zeroed_slots * GI_OUTPUT_SLOT_BYTES);
         // Surface count, sample cap, and a clear reset word. Every view blends
         // the same published surface set, so the parameters are frame-global and
         // only the per-view history differs.
@@ -9790,6 +10022,7 @@ where
             execution_flags,
             punctual_count: punctual_count as u32,
             area_count: area_count as u32,
+            gi_cells: cells.map(|cells| cells.grid),
         };
         Ok(())
     }
@@ -10013,7 +10246,7 @@ where
             composite_material_buffers: None,
             run_direct,
             run_gi,
-            gi_cell_build: false,
+            gi_cell_build: None,
             candidate_source: plan.candidate_source,
             candidate_surface_count: surface_count,
             candidate_rays_per_surface: prepared.candidate_rays_per_surface,
@@ -10248,6 +10481,11 @@ where
             group
         };
         pass.composite_target_bind_group = Some(group);
+        // The cell build is resolved only after every cached group has been
+        // taken: `gi_cell_build_target` owns this same cache and would deadlock
+        // against a still-held guard.
+        drop(cache);
+        pass.gi_cell_build = self.gi_cell_build_dispatch(target, runtime);
         pass.light_cull = light_cull;
         pass.response_output = response_output;
         pass.response_output_size_bytes = response_output_size_bytes;
@@ -10664,6 +10902,45 @@ where
             // already correct, it just cannot report its own degradation.
             Err(_) => {}
         }
+    }
+
+    /// Resolves this frame's cell-build dispatch, if it publishes cells.
+    ///
+    /// The frame's prepared record carries the grid it published; a frame that
+    /// admitted no cell carries none and records no pass, so a half-published
+    /// plan can never build a partial table. The admission rule is re-run over
+    /// the same four words the publisher used, which keeps the publisher and the
+    /// dispatcher from disagreeing.
+    ///
+    /// The caller must not hold the composite-target cache: this method takes it
+    /// through [`Self::gi_cell_build_target`], which reuses the same cache.
+    pub(crate) fn gi_cell_build_dispatch(
+        &self,
+        target: &RenderTarget,
+        runtime: &RenderRuntime<I>,
+    ) -> Option<GiCellBuildDispatch>
+    where
+        I::Device: Send + Sync + 'static,
+    {
+        let admitted_grid = {
+            let prepared = self
+                .prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prepared.gi_cells
+        };
+        let cell = self.gi_cell_build_target(
+            target,
+            runtime,
+            admitted_grid.and_then(gi_cell_grid_admission)?,
+        )?;
+        Some(GiCellBuildDispatch {
+            pipeline: cell.pipeline,
+            bind_group: cell.bind_group,
+            cells: cell.cells,
+            bytes: cell.bytes,
+            dispatch: cell.dispatch,
+        })
     }
 
     /// Builds, or reuses, the cell records for one target under `grid`.
@@ -11691,7 +11968,7 @@ mod prepare_tests {
             if let Some(last) = inputs.gi_candidates[1].last_mut() {
                 last.radiance = [17.0, 19.0, 23.0];
             }
-            let staged = stage_lighting_inputs(&plan, &inputs, 0).unwrap();
+            let staged = stage_lighting_inputs(&plan, &inputs, None, 0).unwrap();
             assert_eq!(staged.candidates.len(), 3 * GI_CANDIDATES_PER_SURFACE);
             assert_eq!(staged.surfaces[0].candidate_range[..2], [0, 0]);
             assert_eq!(staged.surfaces[1].candidate_range[..2], [64, count as u32]);
@@ -11757,7 +12034,7 @@ mod prepare_tests {
         inputs.surface_material_indices = vec![42, 7, 19];
         inputs.gi_candidates = vec![vec![]; 3];
 
-        let staged = stage_lighting_inputs(&plan, &inputs, 0).unwrap();
+        let staged = stage_lighting_inputs(&plan, &inputs, None, 0).unwrap();
 
         assert_eq!(
             staged
@@ -11776,7 +12053,7 @@ mod prepare_tests {
         inputs.surface_material_indices.clear();
         inputs.gi_candidates = vec![Vec::new(); 2];
 
-        match stage_lighting_inputs(&plan, &inputs, 0) {
+        match stage_lighting_inputs(&plan, &inputs, None, 0) {
             Err(error) => assert_eq!(
                 error,
                 LightingGpuPrepareError::SurfaceMaterialMappingCountMismatch {
@@ -11794,7 +12071,7 @@ mod prepare_tests {
 
         let mut invalid = surfaces(1);
         invalid.surface_material_indices = vec![INVALID_LIGHTING_SURFACE_INDEX];
-        match stage_lighting_inputs(&plan, &invalid, 0) {
+        match stage_lighting_inputs(&plan, &invalid, None, 0) {
             Err(error) => assert_eq!(
                 error,
                 LightingGpuPrepareError::InvalidSurfaceMaterialMapping {
@@ -11807,7 +12084,7 @@ mod prepare_tests {
 
         let mut duplicate = surfaces(2);
         duplicate.surface_material_indices = vec![11, 11];
-        match stage_lighting_inputs(&plan, &duplicate, 0) {
+        match stage_lighting_inputs(&plan, &duplicate, None, 0) {
             Err(error) => assert_eq!(
                 error,
                 LightingGpuPrepareError::DuplicateSurfaceMaterialMapping { material_index: 11 }
@@ -11822,7 +12099,7 @@ mod prepare_tests {
         let (runtime, state) = setup();
         for rays in [1, 63, 64] {
             let inputs = trace_inputs(1, rays);
-            let staged = stage_lighting_inputs(&plan, &inputs, 1).unwrap();
+            let staged = stage_lighting_inputs(&plan, &inputs, None, 1).unwrap();
             assert_eq!(staged.surfaces[0].candidate_range, [0, rays, 0, 256]);
             state.prepare(&plan, &inputs, 1, &runtime).unwrap();
             assert_eq!(state.pass(&plan).unwrap().candidate_rays_per_surface, rays);
@@ -11943,20 +12220,20 @@ mod prepare_tests {
             .unwrap();
         assert!(Arc::ptr_eq(
             &packed,
-            stage_lighting_inputs(&plan, &inputs, 1)
+            stage_lighting_inputs(&plan, &inputs, None, 1)
                 .unwrap()
                 .radiance
                 .as_ref()
                 .unwrap()
         ));
         assert!(matches!(
-            stage_lighting_inputs(&plan, &inputs, 0),
+            stage_lighting_inputs(&plan, &inputs, None, 0),
             Err(LightingGpuPrepareError::RadianceCapacityExceeded {
                 requested: 1,
                 capacity: 0
             },)
         ));
-        assert!(stage_lighting_inputs(&plan, &inputs, 1).is_ok());
+        assert!(stage_lighting_inputs(&plan, &inputs, None, 1).is_ok());
     }
 
     #[test]
@@ -12886,10 +13163,13 @@ fn build_bundle<D: prism_render_driver::RenderDevice, Q: RenderQueue>(
         usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    // `COPY_SRC` exists so a test can read back the one word that decides
+    // whether the frame publishes cells or material slots (`params.gi`); it does
+    // not change what the pass writes.
     let params = device.create_buffer(&BufferDescriptor {
         label: Some("lighting-params".into()),
         size: PARAM_BYTES,
-        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let camera_view = device.create_buffer(&BufferDescriptor {
@@ -13420,4 +13700,9 @@ mod gi_cell_tests {
 #[cfg(test)]
 mod gi_cell_build_tests {
     include!("../text/unit/gi_cell_build.rs");
+}
+
+#[cfg(test)]
+mod gi_cell_publish_tests {
+    include!("../text/unit/lighting_gpu_gi_cell_publish.rs");
 }

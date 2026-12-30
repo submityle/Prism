@@ -87,6 +87,8 @@ pub struct PrismRenderPlugin<I> {
     pso_cache_persistence: Option<PipelineCachePersistenceConfig>,
     /// Optional AOV capture output path; `None` disables capture entirely.
     aov_output: Option<PathBuf>,
+    /// Publishes GI receivers as screen cells; off unless asked for.
+    gi_cells: bool,
 }
 
 impl<I: Instance> PrismRenderPlugin<I> {
@@ -104,6 +106,7 @@ impl<I: Instance> PrismRenderPlugin<I> {
             config,
             pso_cache_persistence: None,
             aov_output: None,
+            gi_cells: false,
         }
     }
 
@@ -132,6 +135,26 @@ impl<I: Instance> PrismRenderPlugin<I> {
     #[must_use]
     pub fn with_aov_output(mut self, path: impl Into<PathBuf>) -> Self {
         self.aov_output = Some(path.into());
+        self
+    }
+
+    /// Publishes GI receivers as screen cells instead of material surfaces.
+    ///
+    /// Opt-in and off by default: with this unset the renderer publishes the
+    /// per-material receiver table and records no cell build pass, so the frame
+    /// is bit-for-bit the frame it was before the cell route existed. With it
+    /// set, a frame publishes one receiver per GI screen cell, in grid order, and
+    /// every pixel's GI slot becomes its own cell — the mapping `params.gi.z`
+    /// admits. Cells are read back one frame late, so the first cell frame still
+    /// shades through the material table.
+    ///
+    /// The cell route publishes a receiver set an order of magnitude larger than
+    /// the material route (65 536 slots against 1 024), so it costs an extra
+    /// dispatch and readback per frame; the receiver set is bounded by the same
+    /// ray budget either way, which is why the candidate table does not grow.
+    #[must_use]
+    pub fn with_gi_cells(mut self) -> Self {
+        self.gi_cells = true;
         self
     }
 
@@ -538,6 +561,13 @@ where
         render
             .world
             .insert_resource(crate::ExtractedLightingInputs::default());
+        if self.gi_cells {
+            // The resource is the switch: a world without it cannot reach the
+            // cell route, which is what keeps the default frame unchanged.
+            render
+                .world
+                .insert_resource(crate::lighting_gpu::GiCellOptIn(true));
+        }
         render
             .world
             .insert_resource(crate::ExtractedVisibilityViews::default());

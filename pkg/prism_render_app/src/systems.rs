@@ -92,6 +92,9 @@ pub(crate) struct FrameExecutionResources<'w> {
     material_buffers: Res<'w, MaterialParameterBuffers>,
     execution_buffers: Res<'w, NativeExecutionTableBuffers>,
     material_texture_bindings: Res<'w, NativeMaterialTextureBindings>,
+    /// Opt-in for screen-cell GI receivers; absent on every frame that did not
+    /// ask for the cell route.
+    gi_cells: Option<Res<'w, crate::lighting_gpu::GiCellOptIn>>,
 }
 
 fn composite_material_buffers(
@@ -476,6 +479,10 @@ pub(crate) fn execute_frame<I>(
     let ember = execution.ember;
     let ember_external = execution.ember_external;
     let ember_status = execution.ember_status;
+    // Cell receivers are opt-in per world; without the flag the frame publishes
+    // the material table and records no cell pass, i.e. the path this system had
+    // before the cell route existed.
+    let gi_cells_enabled = execution.gi_cells.is_some_and(|admission| admission.0);
     native_frame.begin(record.frame_index);
     native_frame.observe_completion(runtime.runtime().completed_value());
     let material_admission = composite_material_buffers_with_vt(
@@ -681,7 +688,31 @@ pub(crate) fn execute_frame<I>(
         cameras.invalidate_after_execution_failure();
         return;
     }
-    if let Err(error) = lighting_gpu.prepare(&plan.plan, &inputs, record.frame_index, runtime) {
+    // Screen-cell receivers lag one frame by construction: this frame's cells are
+    // only readable after its submit, so the frame that *publishes* cells is the
+    // one after the frame that *built* them. A frame with no completed reading
+    // publishes the material table through the unchanged path.
+    let extent = runtime.extent();
+    let light_cells = gi_cells_enabled
+        .then(|| lighting_gpu.poll_gi_cells(runtime.device_generation()))
+        .flatten()
+        .and_then(|samples| {
+            crate::lighting_gpu::GiCellSurfaces::from_samples(
+                &samples,
+                crate::lighting_gpu::GiCellGrid::for_extent(extent.width, extent.height),
+            )
+        });
+    let prepared = match light_cells.as_ref() {
+        Some(cells) => lighting_gpu.prepare_with_gi_cells(
+            &plan.plan,
+            &inputs,
+            Some(cells),
+            record.frame_index,
+            runtime,
+        ),
+        None => lighting_gpu.prepare(&plan.plan, &inputs, record.frame_index, runtime),
+    };
+    if let Err(error) = prepared {
         stats.lighting_upload_error = Some(error);
         stats.frames_failed = stats.frames_failed.saturating_add(1);
         stats.execution_trace.outcome = FrameExecutionOutcome::Failed;
@@ -768,6 +799,38 @@ pub(crate) fn execute_frame<I>(
     let trace_scene = (plan.plan.candidate_source == GiCandidateSource::SoftwareBvhGpu)
         .then_some(inputs.trace_scene.as_ref())
         .flatten();
+    // A cell frame traces the same snapshot against a different receiver set: the
+    // packed BVH and the radiance table do not describe receivers, so only the
+    // identities and the per-receiver ray budget change. The footprint producer
+    // is replaced with "unknown" for every cell, because a differential measured
+    // on a material receiver does not describe a screen cell.
+    let cell_trace_scene = light_cells.as_ref().and_then(|cells| {
+        trace_scene.map(|scene| {
+            scene.with_cell_receivers(
+                cells.surface_ids.clone(),
+                crate::lighting_gpu::GI_MAX_RAYS_PER_CELL,
+            )
+        })
+    });
+    let trace_scene = cell_trace_scene.as_ref().or(trace_scene);
+    let trace_surfaces: &[crate::LightingSurfaceInput] = match &light_cells {
+        Some(cells) => &cells.surfaces,
+        None => &inputs.surfaces,
+    };
+    // A cell has no canonical material slot: the footprint producer only needs an
+    // index to complete its cache key, so every cell shares the default slot and
+    // its derivative comes from geometry, not from a material lookup.
+    let cell_material_indices: Vec<u32> = light_cells
+        .as_ref()
+        .map(|cells| vec![0; cells.surfaces.len()])
+        .unwrap_or_default();
+    let receiver_context = match light_cells.as_ref() {
+        Some(_) => receiver_context.map(|context| crate::LightingReceiverContext {
+            material_indices: &cell_material_indices,
+            ..context
+        }),
+        None => receiver_context,
+    };
     let candidate_target = lighting_plan_pass
         .filter(|pass| pass.run_gi)
         .map(crate::lighting_gpu::LightingGpuPass::gi_candidate_target);
@@ -776,7 +839,7 @@ pub(crate) fn execute_frame<I>(
         .map(|(_, key)| crate::lighting_trace_gpu::GiViewRequest {
             key: *key,
             input: trace_scene,
-            surfaces: &inputs.surfaces,
+            surfaces: trace_surfaces,
             candidate_target,
             receiver_context,
         })
@@ -789,7 +852,7 @@ pub(crate) fn execute_frame<I>(
         trace_requests.push(crate::lighting_trace_gpu::GiViewRequest {
             key: crate::lighting_trace_gpu::GiViewKey::IMPLICIT,
             input: trace_scene,
-            surfaces: &inputs.surfaces,
+            surfaces: trace_surfaces,
             candidate_target,
             receiver_context,
         });
@@ -1297,6 +1360,11 @@ pub(crate) fn execute_frame<I>(
         // The cull counters are GPU-written by this submission, so the copy is
         // requested after it and read on a later frame.
         lighting_gpu.request_light_cull_overflow_readback(runtime);
+        if gi_cells_enabled {
+            // Cell records are written by this submission too; the host reads
+            // them on a later frame and publishes them as GI receivers.
+            lighting_gpu.request_gi_cell_readback(runtime);
+        }
         stats.execution_trace.outcome = classify_window_outcome(
             stats.frames_submitted.saturating_sub(submitted_before),
             stats.frames_skipped.saturating_sub(skipped_before),
@@ -1623,6 +1691,9 @@ pub(crate) fn execute_frame<I>(
                 lighting_gpu.acknowledge_light_upload(submission);
             }
             lighting_gpu.request_light_cull_overflow_readback(runtime);
+            if gi_cells_enabled {
+                lighting_gpu.request_gi_cell_readback(runtime);
+            }
             offscreen
                 .output
                 .publish(crate::display_transform_gpu::OffscreenOutputFrame::new(

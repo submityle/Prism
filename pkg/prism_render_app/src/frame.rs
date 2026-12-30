@@ -114,10 +114,11 @@ impl FrameGraphStages {
         // Only frames that actually cull pay for the tile pass; the
         // at-or-below-cap frame inserts no pass and dispatches nothing extra.
         let light_cull_passes = u32::from(lighting.is_some_and(|pass| pass.light_cull.is_some()));
-        // Cell admission is off in this phase, so no cell-build pass is
-        // recorded; the flag is read rather than assumed so that enabling
-        // admission moves this receipt and the recorded pass together.
-        let gi_cell_build_passes = u32::from(lighting.is_some_and(|pass| pass.gi_cell_build));
+        // A cell-build pass is recorded only by a frame that admitted cells;
+        // the flag is read rather than assumed so that this receipt and the
+        // recorded pass always move together.
+        let gi_cell_build_passes =
+            u32::from(lighting.is_some_and(|pass| pass.gi_cell_build.is_some()));
         // Direct lighting is evaluated per pixel by composite. Surface
         // identity is a separate compute pass, followed by the optional GI
         // cell build, optional GI, and the composite dispatch.
@@ -803,15 +804,6 @@ fn append_target_graph(
     for owner in &external_views.external_owners {
         graph.retain_external_owner(owner.clone());
     }
-    // Cell admission is off in this phase, so this graph records no
-    // `prism-lighting-gi-cell-build` pass. Both stage aggregates derive their
-    // `gi_cell_build_passes` from this same flag, so a phase that turns
-    // admission on cannot slip past the receipt: it either records the pass
-    // here or trips this assert.
-    assert!(
-        !lighting.as_ref().is_some_and(|pass| pass.gi_cell_build),
-        "the GI cell build pass is admitted but not recorded in the frame graph"
-    );
     // Persistent camera queues carry physical IDs and owners, NEVER handles
     // from a previous output graph. Resolve on a local copy before splitting.
     let mut local_queues = queues.clone();
@@ -2474,6 +2466,51 @@ fn append_target_graph(
         }
     }
 
+    // GI screen-cell build. Registered only on a frame that admitted cells, so
+    // the graph of every other frame is byte-for-byte the graph it was before
+    // this pass existed — same passes, same dispatch counts. Both stage
+    // aggregates derive `gi_cell_build_passes` from the same `Option`, so a
+    // frame that builds cells records the pass here or does not count it.
+    //
+    // Ordering reason: the records are host state, not a graph resource — the
+    // composite reads `gi_output`, never this buffer — so the pass only has to
+    // follow the G-buffer writes it samples, which the builder edges below
+    // declare.
+    if let Some(cell) = lighting.gi_cell_build {
+        let records = buffers.import(
+            graph,
+            "prism-lighting-gi-cell-records",
+            BufferDesc::new(
+                cell.bytes,
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            ),
+            cell.cells,
+        );
+        let [workgroups_x, workgroups_y, _] = cell.dispatch;
+        let pipeline = cell.pipeline;
+        let bind_group = cell.bind_group;
+        graph.add_compute_pass(
+            "prism-lighting-gi-cell-build",
+            PassFlags::SIDE_EFFECT,
+            |builder| {
+                position_x = builder.sample(position_x);
+                position_y = builder.sample(position_y);
+                position_z = builder.sample(position_z);
+                normal = builder.sample(normal);
+                albedo = builder.sample(albedo);
+                surface_id = builder.sample(surface_id);
+                let _params = builder.read_uniform(params);
+                let _lights = builder.read_storage_buffer(lights);
+                let _records = builder.write_storage_buffer(records);
+                move |context| {
+                    context
+                        .set_compute_pipeline(pipeline)
+                        .set_compute_bind_group(0, bind_group, Vec::new())
+                        .dispatch(workgroups_x, workgroups_y, 1);
+                }
+            },
+        );
+    }
     // Forward+ light cull. It is registered only when the frame actually culls
     // (more punctual lights than one tile can list), so the graph of a frame at
     // or below the cap is byte-for-byte the graph it was before this pass
