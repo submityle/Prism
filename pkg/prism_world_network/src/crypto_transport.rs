@@ -294,7 +294,14 @@ impl ByteTransport for Aes256GcmTransport {
         if envelope[0] != ENVELOPE_VERSION {
             return Err(CryptoTransportError::UnsupportedVersion(envelope[0]));
         }
-        let sequence = u64::from_le_bytes(envelope[1..9].try_into().unwrap());
+        let Some(sequence_bytes) = envelope.get(1..ENVELOPE_HEADER_BYTES) else {
+            return Err(CryptoTransportError::TruncatedEnvelope);
+        };
+        let sequence = u64::from_le_bytes(
+            sequence_bytes
+                .try_into()
+                .map_err(|_| CryptoTransportError::TruncatedEnvelope)?,
+        );
         if sequence == 0 || !self.receive_window.would_accept(sequence) {
             return Err(CryptoTransportError::ReplayRejected(sequence));
         }

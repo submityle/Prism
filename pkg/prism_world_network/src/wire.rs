@@ -58,6 +58,11 @@ pub enum FrameDecoderError {
         /// Maximum retained bytes.
         limit: usize,
     },
+    /// The buffer is shorter than a complete frame header.
+    TruncatedHeader {
+        /// Bytes actually available.
+        available: usize,
+    },
     /// The frame marker is invalid.
     InvalidMagic,
     /// The frame version is not supported.
@@ -220,14 +225,18 @@ fn validate_stream(
 }
 
 fn validate_header(bytes: &[u8], max_frame_bytes: usize) -> Result<usize, FrameDecoderError> {
-    debug_assert!(bytes.len() >= HEADER_BYTES);
+    if bytes.len() < HEADER_BYTES {
+        return Err(FrameDecoderError::TruncatedHeader {
+            available: bytes.len(),
+        });
+    }
     if bytes[..4] != MAGIC {
         return Err(FrameDecoderError::InvalidMagic);
     }
     if bytes[4] != VERSION {
         return Err(FrameDecoderError::UnsupportedVersion(bytes[4]));
     }
-    let payload = u32::from_le_bytes(bytes[30..34].try_into().unwrap());
+    let payload = header_u32(bytes, 30)?;
     let payload_usize = payload as usize;
     if payload_usize > MAX_PAYLOAD {
         return Err(FrameDecoderError::PayloadTooLarge(payload));
@@ -439,6 +448,52 @@ pub fn encode_packet(packet: &TransportPacket) -> Result<Vec<u8>, WireCodecError
     Ok(frame)
 }
 
+/// Reads `N` bytes at `at`, failing instead of panicking on a short buffer.
+fn read_bytes<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], WireCodecError> {
+    let end = at.checked_add(N).ok_or(WireCodecError::InvalidLength)?;
+    let slice = bytes.get(at..end).ok_or(WireCodecError::UnexpectedEof)?;
+    let mut value = [0; N];
+    value.copy_from_slice(slice);
+    Ok(value)
+}
+
+/// Reads a little-endian `u32` at `at`.
+fn read_u32_le(bytes: &[u8], at: usize) -> Result<u32, WireCodecError> {
+    read_bytes::<4>(bytes, at).map(u32::from_le_bytes)
+}
+
+/// Reads a little-endian `u64` at `at`.
+fn read_u64_le(bytes: &[u8], at: usize) -> Result<u64, WireCodecError> {
+    read_bytes::<8>(bytes, at).map(u64::from_le_bytes)
+}
+
+/// Reads a little-endian `u128` at `at`.
+fn read_u128_le(bytes: &[u8], at: usize) -> Result<u128, WireCodecError> {
+    read_bytes::<16>(bytes, at).map(u128::from_le_bytes)
+}
+
+/// Reads a little-endian `i64` at `at`.
+fn read_i64_le(bytes: &[u8], at: usize) -> Result<i64, WireCodecError> {
+    read_bytes::<8>(bytes, at).map(i64::from_le_bytes)
+}
+
+/// Reads a little-endian `u32` header field, failing with the decoder error type.
+fn header_u32(bytes: &[u8], at: usize) -> Result<u32, FrameDecoderError> {
+    let end = at
+        .checked_add(4)
+        .ok_or(FrameDecoderError::TruncatedHeader {
+            available: bytes.len(),
+        })?;
+    let slice = bytes
+        .get(at..end)
+        .ok_or(FrameDecoderError::TruncatedHeader {
+            available: bytes.len(),
+        })?;
+    let mut value = [0; 4];
+    value.copy_from_slice(slice);
+    Ok(u32::from_le_bytes(value))
+}
+
 /// Decodes one complete frame and validates all lengths before allocation.
 pub fn decode_packet(bytes: &[u8]) -> Result<TransportPacket, WireCodecError> {
     if bytes.len() < HEADER_BYTES {
@@ -450,13 +505,13 @@ pub fn decode_packet(bytes: &[u8]) -> Result<TransportPacket, WireCodecError> {
     if bytes[4] != VERSION {
         return Err(WireCodecError::UnsupportedVersion(bytes[4]));
     }
-    let session = SessionId(u128::from_le_bytes(bytes[5..21].try_into().unwrap()));
-    let sequence = u64::from_le_bytes(bytes[21..29].try_into().unwrap());
+    let session = SessionId(read_u128_le(bytes, 5)?);
+    let sequence = read_u64_le(bytes, 21)?;
     if sequence == 0 || sequence == u64::MAX {
         return Err(WireCodecError::InvalidSequence(sequence));
     }
     let kind = bytes[29];
-    let length = u32::from_le_bytes(bytes[30..34].try_into().unwrap()) as usize;
+    let length = read_u32_le(bytes, 30)? as usize;
     if length > MAX_PAYLOAD {
         return Err(WireCodecError::PayloadTooLarge(length as u32));
     }
@@ -469,11 +524,14 @@ pub fn decode_packet(bytes: &[u8]) -> Result<TransportPacket, WireCodecError> {
     let payload = &bytes[HEADER_BYTES..end];
     let message = match kind {
         KIND_DELTA if payload.len() >= 25 => {
+            let Some(&sector_index) = payload.first() else {
+                return Err(WireCodecError::InvalidLength);
+            };
             let sector = SectorId::new(
-                payload[0],
-                i64::from_le_bytes(payload[1..9].try_into().unwrap()),
-                i64::from_le_bytes(payload[9..17].try_into().unwrap()),
-                i64::from_le_bytes(payload[17..25].try_into().unwrap()),
+                sector_index,
+                read_i64_le(payload, 1)?,
+                read_i64_le(payload, 9)?,
+                read_i64_le(payload, 17)?,
             );
             WorldMessage::Delta(DeltaEnvelope::new(
                 sector,
@@ -482,9 +540,9 @@ pub fn decode_packet(bytes: &[u8]) -> Result<TransportPacket, WireCodecError> {
         }
         KIND_DELTA => return Err(WireCodecError::InvalidLength),
         KIND_SUBSCRIBE => WorldMessage::Subscribe(decode_subscription(payload)?),
-        KIND_UNSUBSCRIBE if payload.len() == 16 => WorldMessage::Unsubscribe(SubscriptionId(
-            u128::from_le_bytes(payload.try_into().unwrap()),
-        )),
+        KIND_UNSUBSCRIBE if payload.len() == 16 => {
+            WorldMessage::Unsubscribe(SubscriptionId(read_u128_le(payload, 0)?))
+        }
         KIND_UNSUBSCRIBE => return Err(WireCodecError::InvalidLength),
         KIND_RESIDENCY => WorldMessage::Residency(
             decode_frame(payload, &ResidencyBudget::TRANSPORT_CEILING)
@@ -511,12 +569,12 @@ fn decode_subscription(payload: &[u8]) -> Result<AoiSubscription, WireCodecError
     if payload.len() != 80 {
         return Err(WireCodecError::InvalidLength);
     }
-    let id = SubscriptionId(u128::from_le_bytes(payload[..16].try_into().unwrap()));
-    let subscriber = ActorId(u128::from_le_bytes(payload[16..32].try_into().unwrap()));
+    let id = SubscriptionId(read_u128_le(payload, 0)?);
+    let subscriber = ActorId(read_u128_le(payload, 16)?);
     let mut values = [0_i64; 6];
     for (index, value) in values.iter_mut().enumerate() {
         let start = 32 + index * 8;
-        *value = i64::from_le_bytes(payload[start..start + 8].try_into().unwrap());
+        *value = read_i64_le(payload, start)?;
     }
     let min = GlobalPos::new(values[0], values[1], values[2]);
     let max = GlobalPos::new(values[3], values[4], values[5]);
@@ -694,3 +752,7 @@ mod tests {
         assert_eq!(decoder.next_frame().unwrap(), FrameDecodeStatus::NeedMore);
     }
 }
+
+#[cfg(test)]
+#[path = "../text/unit/wire_boundary_tests.rs"]
+mod wire_boundary_tests;

@@ -159,3 +159,52 @@ failure detection, leader election, clock synchronization, durable journal or
 provider recovery, state transfer, object streaming, or network partitions/
 reconciliation. A host must bind the values to its own authenticated channel,
 durable provider, failure detector, and world-state transfer protocol.
+
+## Adversarial hardening
+
+Five bounded constraints sit around the existing replication path. They are
+policy layers: they do not re-implement chunking, delta encoding, or the
+version-gated assembly that `delta_common.rs` already provides.
+
+- **Handshake replay** (`psk_handshake.rs`). The hello carries an explicit
+  `epoch` (v2 wire format, 93 bytes) and the server keeps a nonce memory keyed
+  on the nonce itself, so a replay at a different epoch is still detected.
+  Freshness is an inclusive window of +/-300 epochs around the acceptor's own
+  epoch; anything outside it is `ReplayTooOld`/`ReplayTooNew`, anything inside
+  and already seen is `ReplayDetected`. `HANDSHAKE_NONCE_WINDOW_EPOCHS = 3600`
+  makes every capture from the last hour a rejection: a fresh one as a
+  duplicate, a stale one as too old. The cache is pruned only once a hello
+  carrying that epoch can no longer be fresh, which keeps the "still fresh
+  implies still remembered" invariant true near epoch zero.
+  `ServerHandshake` is retained for hosts that terminate the handshake once;
+  networked servers must use `HandshakeAcceptor`.
+- **Response amplification** (`amplification.rs`). `Resync` is capped at 32:1,
+  `ChunkRetransmit` at 8:1, and `AoiFullSnapshot` at 16:1, each with its own
+  burst and per-tick byte ceiling. Request credit is booked **per class**, so
+  one request cannot fund all three classes. Over-limit responses are refused
+  as a whole rather than truncated, because a delta body is verified as a unit.
+- **Rate limiting and fairness** (`rate_limit.rs`). `TickQuota` bounds bytes,
+  frames, and chunks per tick, per connection and globally. A connection's
+  allowance is `min(per_connection, global / registered)`; the static even
+  split means one saturated stream cannot starve another (measured: 20/20
+  ticks of progress for the honest stream while the greedy one was dropped).
+  Over-limit work is dropped, not queued (`OVER_LIMIT_ACTION`): replication is
+  recomputed from the published baseline every tick, so a queued frame would
+  already be stale and would turn the byte ceiling into unbounded memory. A
+  drop should be followed by `mark_unknown()` and a refunded resync.
+- **Parse hardening** (`wire.rs`). Every length and count is read through a
+  checked reader before allocation; truncation is its own error
+  (`TruncatedHeader`); a rejected frame leaves `buffered_len()` untouched.
+- **Connection budgets** (`admission.rs`). Connection count, in-flight chunks
+  per connection, assembly bytes per connection, and global assembly bytes are
+  all enforced before any allocation, in that order, fail-closed.
+
+`ReplicationFirewall` (`firewall.rs`) composes the three per-connection layers
+in a fixed order: a non-consuming feasibility check first, then the rate
+decision, then the amplification commit, so a rate drop does not consume
+amplification credit and an amplification refusal does not consume quota.
+Every refusal is counted by reason in `ReplayStats`, `AmplificationStats`,
+`RateLimitStats`, `AdmissionStats`, and `FirewallStats`.
+
+See `docs/prism_world_network_hardening_zh.md` for the window constants, the
+rejection matrix, and the measured numbers.

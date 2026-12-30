@@ -12,13 +12,17 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod admission;
+mod amplification;
 mod aoi;
 mod bandwidth;
 #[cfg(feature = "crypto")]
 mod crypto_transport;
 mod delta_common;
+mod firewall;
 #[cfg(feature = "crypto")]
 mod psk_handshake;
+mod rate_limit;
 mod residency_delta;
 mod scene_tree_delta;
 mod server_mesh;
@@ -33,6 +37,14 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+pub use admission::{
+    AdmissionError as AssemblyAdmissionError, AdmissionStats, AssemblyLedger, ConnectionBudget,
+    ConnectionBudgetKind,
+};
+pub use amplification::{
+    AmplificationError, AmplificationGuard, AmplificationPolicy, AmplificationPolicyError,
+    AmplificationRefusal, AmplificationStats, ResponseClass,
+};
 pub use aoi::{
     classify_scene_instance, classify_tree, restrict_residency_state, restrict_scene_state,
     AoiChangeSet, AoiClass, AoiCone, AoiError, AoiFilter, AoiInterest, AoiObserver, AoiPreview,
@@ -47,6 +59,7 @@ pub use bandwidth::{
 pub use crypto_transport::{
     Aes256GcmTransport, CryptoTransportError, CryptoTransportErrorSource, ReplayWindow,
 };
+pub use firewall::{FirewallError, FirewallStats, FirewallVerdict, ReplicationFirewall};
 pub use prism_world_persist::{
     ActorId, CrdtError, FieldId, LogicalClock, LwwRegister, OverrideDelta, OverrideValue,
     PersistentId, Transaction, TransactionId,
@@ -54,7 +67,15 @@ pub use prism_world_persist::{
 pub use prism_world_stream::{AabbI64, GlobalPos, SectorId};
 #[cfg(feature = "crypto")]
 pub use psk_handshake::{
-    ClientHandshake, ClientHello, HandshakeError, SecureSessionConfig, ServerHandshake, ServerHello,
+    ClientHandshake, ClientHello, HandshakeAcceptor, HandshakeError, HandshakeReplayGuard,
+    ReplayStats, SecureSessionConfig, ServerHandshake, ServerHello,
+    HANDSHAKE_EPOCH_TICKS_PER_SECOND, HANDSHAKE_FRESHNESS_FUTURE_EPOCHS,
+    HANDSHAKE_FRESHNESS_PAST_EPOCHS, HANDSHAKE_MAX_REMEMBERED_NONCES,
+    HANDSHAKE_NONCE_WINDOW_EPOCHS,
+};
+pub use rate_limit::{
+    ConnectionRateStats, OverLimitAction, RateField, RateLimitError, RateLimitPolicy,
+    RateLimitStats, RateLimiter, RateScope, TickQuota, OVER_LIMIT_ACTION,
 };
 pub use residency_delta::{
     decode_frame, encode_frame, ResidencyApplyOutcome, ResidencyAssembly, ResidencyBudget,
