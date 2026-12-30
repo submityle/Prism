@@ -226,7 +226,31 @@ pub mod planet_terrain_render_graph;
 pub mod planet_terrain_frame;
 
 #[cfg(feature = "planet_terrain_rhi")]
+pub use planet_terrain_frame::{planet_terrain_candidate_verdict, PlanetTerrainRejection};
+
+#[cfg(feature = "planet_terrain_rhi")]
 pub mod terrain_occlusion;
+
+#[cfg(feature = "planet_terrain_rhi")]
+pub mod terrain_cull;
+
+#[cfg(feature = "planet_terrain_rhi")]
+pub use terrain_cull::{
+    terrain_cull_plan_from_packed, terrain_cull_reference, terrain_cull_rejects,
+    terrain_cull_routed, terrain_cull_verdicts, GpuTerrainCull, TerrainCullAdmission,
+    TerrainCullBudget, TerrainCullCandidate, TerrainCullCandidateWords, TerrainCullConfig,
+    TerrainCullCounters, TerrainCullError, TerrainCullFallbackReason, TerrainCullIndirectRecord,
+    TerrainCullOutcome, TerrainCullPacked, TerrainCullPlan, TerrainCullRect, TerrainCullUniform,
+    TerrainCullWord, TERRAIN_CULL_ABI_VERSION, TERRAIN_CULL_CANDIDATE_BYTES,
+    TERRAIN_CULL_CANDIDATE_ENTRY, TERRAIN_CULL_CANDIDATE_ROWS, TERRAIN_CULL_CANDIDATE_WORDS,
+    TERRAIN_CULL_COMPACT_ENTRY, TERRAIN_CULL_COMPACT_WORKGROUP, TERRAIN_CULL_COUNT_BYTES,
+    TERRAIN_CULL_DEFAULT_CENTER_MAGNITUDE, TERRAIN_CULL_DEFAULT_NORMAL_MAGNITUDE,
+    TERRAIN_CULL_DEFAULT_PLANE_DISTANCE, TERRAIN_CULL_DEPTH_FAR, TERRAIN_CULL_FIXED_UNIT,
+    TERRAIN_CULL_FRACTION_BITS, TERRAIN_CULL_INDIRECT_BYTES, TERRAIN_CULL_INDIRECT_WORDS,
+    TERRAIN_CULL_MAX_MAGNITUDE, TERRAIN_CULL_PLANE_COUNT, TERRAIN_CULL_ROUNDING_UNIT,
+    TERRAIN_CULL_UNIFORM_BYTES, TERRAIN_CULL_UNIFORM_ROWS, TERRAIN_CULL_WGSL,
+    TERRAIN_CULL_WORKGROUP,
+};
 
 #[cfg(all(test, feature = "terrain_scatter"))]
 #[path = "planet_placement_fixed_math.rs"]

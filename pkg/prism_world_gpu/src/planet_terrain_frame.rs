@@ -833,6 +833,49 @@ fn empty_plan(
     })
 }
 
+/// Why the host selection rejects a candidate.
+///
+/// These are the three rules that depend on nothing but the frame, the camera
+/// and the policy, so they are the ones a GPU cull can be compared against
+/// directly. Occlusion is evaluated after them, by whichever representation the
+/// caller has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlanetTerrainRejection {
+    /// The bounding sphere lies entirely outside one frustum plane.
+    Frustum,
+    /// The candidate's surface distance exceeds its own limit.
+    Distance,
+    /// The candidate's level of detail or screen error is outside the policy.
+    Lod,
+}
+
+/// Applies the three static host selection rules to one candidate.
+///
+/// This is the single definition of the host rule: [`select`] calls it, and the
+/// GPU cull's consistency tests compare against it, so the two cannot drift
+/// apart without a test noticing. Returns `None` when the candidate survives
+/// every rule evaluated here.
+#[must_use]
+pub fn planet_terrain_candidate_verdict(
+    frame: &PlanetTerrainFrame,
+    camera: [f32; 3],
+    policy: &PlanetTerrainSelectionPolicy,
+    candidate: &PlanetTerrainFrameCandidate,
+) -> Option<PlanetTerrainRejection> {
+    if culled_by_frustum(candidate, frame) {
+        return Some(PlanetTerrainRejection::Frustum);
+    }
+    let distance_squared = squared_distance(candidate.center, camera);
+    let surface_distance = surface_distance(distance_squared, candidate.radius);
+    if exceeds_distance(surface_distance, candidate.max_distance) {
+        return Some(PlanetTerrainRejection::Distance);
+    }
+    if !policy.admits(candidate.lod, candidate.screen_error) {
+        return Some(PlanetTerrainRejection::Lod);
+    }
+    None
+}
+
 /// Applies the per-candidate selection rule, returning the admitted tiles.
 fn select(
     input: &PlanetTerrainFramePlanInput<'_>,
@@ -844,23 +887,28 @@ fn select(
         .try_reserve_exact(input.candidates.len())
         .map_err(|_| PlanetTerrainFrameError::AllocationFailed)?;
     for candidate in input.candidates {
-        if culled_by_frustum(candidate, &input.frame) {
-            stats.culled_frustum += 1;
-            continue;
+        match planet_terrain_candidate_verdict(
+            &input.frame,
+            input.camera,
+            &input.selection,
+            candidate,
+        ) {
+            Some(PlanetTerrainRejection::Frustum) => {
+                stats.culled_frustum += 1;
+                continue;
+            }
+            Some(PlanetTerrainRejection::Distance) => {
+                stats.culled_distance += 1;
+                continue;
+            }
+            Some(PlanetTerrainRejection::Lod) => {
+                stats.culled_lod += 1;
+                continue;
+            }
+            None => {}
         }
         let distance_squared = squared_distance(candidate.center, input.camera);
         let surface_distance = surface_distance(distance_squared, candidate.radius);
-        if exceeds_distance(surface_distance, candidate.max_distance) {
-            stats.culled_distance += 1;
-            continue;
-        }
-        if !input
-            .selection
-            .admits(candidate.lod, candidate.screen_error)
-        {
-            stats.culled_lod += 1;
-            continue;
-        }
         if let Some(pyramid) = occlusion {
             // The pyramid itself is the budget's first consumer: querying before
             // charging the count keeps "zero queries" a hard refusal.
