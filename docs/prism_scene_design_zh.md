@@ -1299,3 +1299,81 @@ OFPA 每对象文件化（§15、world §11.1）让多人并行编辑同一世�
 - `RayParam::distance_millimetres` 是截断后的报告值，精确比较必须用 `RayParam::compare`。
 - 坐标为 `i64` 毫米且限制在 `±2^40`、方向分量限制在 `±2^31`；超界输入被拒绝而不是饱和。
 - 同一几何放在不同场景树里可能得到不同平局赢家——这是刻意的确定性选择（按 `InstanceRef` 全序），不是几何近似。
+
+## 29. 交互选取层（interactive picking）
+
+### 29.1 定位：索引的消费者，不是第二套几何
+
+§28 的空间索引回答的是「哪些实例的包围盒碰到这个形状」，而编辑器/工具真正要问的是三件更具体的事：光标下最近的是谁、框住的都有谁、拖动时该吸附到谁。这三件事需要的数学索引里已经具备（精确有理射线参数、AABB 粗筛、精确平方距离、`InstanceRef` 全序），所以选取层（`pkg/prism_scene/src/picking.rs`）**只消费**调用方建好的 `SpatialIndex`：不重写 BVH、不复制路径表、不产生第二套平局规则。`Picker { index, masks, limits }` 持有索引与调用方的掩码表，三个动词全部复用索引自己的遍历与排序。
+
+为了支持「在遍历中过滤」而不是「取回来再筛」，§28 的射线查询新增一个纯增量方法：
+
+```text
+SpatialIndex::raycast_where<F>(&Ray3, F) -> Result<Option<RayHit>, SpatialIndexError>
+where F: FnMut(InstanceRef, &SlotPath) -> bool
+```
+
+它在 `slab_entry` 命中之后、`consider_hit` 之前询问调用方；被拒绝的实例不参与最近命中的比较，因此剪枝上界只由**被接受**的命中推进。既有 `raycast` 退化为 `raycast_where(ray, |_, _| true)`，签名、答案与 `queries/node_tests/instance_tests` 计数逐位不变。这样「先过滤再取最近」与「取最近再过滤」不会给出不同答案，也避免了一次性物化全部命中。
+
+### 29.2 三个动词的语义
+
+- **射线** `pick_ray(ray, filter) -> Result<Option<PickHit>, PickError>`。最近命中按 `RayParam` 精确有理数比较（`i128` 交叉相乘），同参数由 `InstanceRef` 全序裁决。`PickHit { instance, t, point, face, bounds }`：`t` 是精确参数；`point` 是四舍五入到毫米的报告值；`face` 由**未四舍五入**的有理点判决（最低轴优先、同轴 `min` 面优先），所以擦棱射线有确定答案；起点位于盒内时 `t = 0/1` 且 `face = None`。
+- **框选** `pick_rect(frustum, bounds, filter) -> Result<Vec<RectHit>, PickError>`。调用方把屏幕矩形反投影成 4 个侧面半空间（可选加近/远两个 cap，`MAX_FRUSTUM_PLANES = 6`），并提供真实体积的**保守**世界包围盒 `bounds`。实现先用一次 `query_aabb(bounds)` 粗筛，再逐实例做平面判定：`contains_aabb`（每平面在盒上的最大值 `<= 0`，精确）给出 `FullyInside`，`intersects_aabb`（每平面在盒上的最小值 `<= 0`）给出 `Partial`。结果按 `InstanceRef` 升序，类别与集合都与暴力判定相同。
+- **拖拽吸附** `drag_candidates(anchor, previous, current, filter) -> Result<Vec<DragCandidate>, PickError>`。用 `query_sphere(current, snap_radius_mm)` 取候选（闭区间，与 `interaction_range` 同语义），排除 `anchor` 与拖拽平面之后的实例（`(box.centre - current) · (current - previous) >= 0`，方向为零时全部保留），排序键是 `(精确平方距离, InstanceRef)`；`snap` 是盒上离 `current` 最近的点（逐轴 clamp），`distance_mm` 只是截断平方根供显示，**从不参与排序**。
+
+### 29.3 filter 建模：路径前缀 + 调用方位掩码
+
+`prism_scene` 的实例没有渲染层或玩法标签——既有 `layers` 模块是 override 的分层栈，不是掩码；也没有 tag 组件。所以不做半成品抽象，filter 只组合本 crate 真正拥有的两样标记：
+
+| 子句 | 来源 | 语义 |
+|---|---|---|
+| `path_prefix: Option<SlotPath>` | 索引的路径表（根 = 空路径） | `path` 以 `prefix` 为前缀；天然选中整棵子树 |
+| `required: u32` | `InstanceMasks`（调用方喂入） | `mask & required == required`，必须全含 |
+| `any: u32` | 同上 | `any == 0` 或 `mask & any != 0`，至少一位重叠 |
+| `forbidden: u32` | 同上 | `mask & forbidden == 0`，一位都不能含 |
+
+所有非空子句取**交集**，全空即全选。位掩码的语义（可见层、可拾取组、gizmo 组、锁定的实例……）完全由调用方定义，crate 只保证「按位与」这一件事，不猜业务。`InstanceMasks` 内部按 `InstanceRef` 排序并二分查找，重复插入取最后一次，因此结果与插入顺序无关；缺省掩码为 `0`。
+
+### 29.4 确定性与平局
+
+- 所有裁决整数或精确有理数：平面符号在 `i128` 里求值（饱和），射线参数是 `RayParam` 比值、交叉相乘比较，距离是精确平方毫米。
+- 平局只由 `InstanceRef` 的全序（路径下标 → local id → entity）裁决，从不依赖遍历顺序、插入顺序或任何哈希容器；`InstanceMasks` 也刻意用排序数组而不是 map。
+- 同一 `Picker` 状态、同一输入跑两遍，三个动词的返回值逐位相等；两个独立构建的索引（相同插入序）给出相同答案。
+
+### 29.5 预算：拒绝，而不是截断
+
+`PickLimits { max_candidates, max_results, max_work, snap_radius_mm }`（默认 4 096 / 1 024 / 1 048 576 / 500）。语义是 **fail-closed**：要么完整答案，要么显式 `PickError`，绝不返回半份结果。零预算合法且拒绝任何需要它的选取。
+
+| 预算 | 检查点 | 错误 |
+|---|---|---|
+| `max_candidates` | 粗筛结果复制后、逐实例分类前 | `CandidateBudget { limit, count }` |
+| `max_results` | 每次 `push` 结果前 | `ResultBudget { limit, count = limit + 1 }` |
+| `max_work` | 查询与分类之后 | `WorkBudget { limit, work }` |
+| 索引 `max_query_results` | 索引遍历中 | `PickError::Index(QueryBudget { limit, count })` |
+
+`work` 的口径写死为「索引 `node_tests + instance_tests` 增量 + 被分类的候选数（射线另加 1 个报告单位）」，测试用 `max_work = 0` 断言这条口径确实开销为正。射线与拖拽的 work 是**查询后校验**（索引遍历本身无法中途打断），框选则连索引的 `max_query_results` 一起生效——这一点如实写在这里，不假装成了遍历内中断。
+
+### 29.6 可执行证据与真实数字
+
+`pkg/prism_scene/text/unit/picking.rs` 共 12 项（crate 测试 220 → **232 passed / 0 failed / 1 ignored**，另有 1 项 doctest 通过）：
+
+- **射线 vs 暴力**：12 实例（3×2×2 网格、800mm 立方、间距 3 000mm）× 60 条射线（6 条手写：正面/斜射/擦边/反向/上方未命中/起点在盒内；30 条 seed 随机；24 条瞄准盒内点），**28 命中 / 32 未命中**；每条射线的命中实例与精确有理参数都与独立写的有理数 slab 参考逐个相同。
+- **平局**：两实例共享同一盒 → 参数同为 `2000/1`，低 local 胜出，反转插入顺序答案相同；擦棱射线仍确定报 `MinX`。
+- **框选三类**：15 实例（5 全内 / 5 跨面 / 5 全外）+ 16 个 seed 随机盒 → 命中 10、升序、无重复、前 5 `FullyInside` 后 5 `Partial`，集合与标记都与逐轴暴力判定相同；7 平面与 3 平面被 `from_planes` 拒绝。
+- **保守超集**：4 平面锥体（内部 `x >= 2|y|`、`x >= 2|z|`）下 2 000mm 立方盒没有任何角点在内，仍被报 1 个 `Partial`，同时 `contains_aabb` 为假——即「可能多报、绝不漏报」；`with_caps` 补齐到 6 平面成功，第 7 平面被拒。
+- **拖拽**：200/400/500mm 三档严格升序，`distance_squared` 与逐轴重算一致、`snap` 为 clamp 点；同距 500mm 的两个实例按全序，501mm 落在闭区间外，拖拽平面之后的盒被剔除、零方向时重新出现，`anchor` 从不入选。
+- **filter**：路径前缀选中子树（根/`[1]`/`[1,3]`/`[2]`/缺失前缀→空）；`all` / `any` / `without` 子句各自正确；前缀与掩码组合时取交集（`prefix[1] + any(0b0001)` 为空，而 `any(0b0001)` 单独命中 `{0,2}`）。
+- **预算**：`CandidateBudget { 2, 5 }`、`ResultBudget { 1, 2 }` 与 `{ 0, 1 }`、`WorkBudget`（`work > 0`）、拖拽 `ResultBudget { 1, 2 }`、索引 `QueryBudget { 1, 2 }` 全部按变体与 `limit/count` 精确断言。
+- **两遍逐位相同**：两个独立索引上 `pick_ray` / `pick_rect` / `drag_candidates` 三组结果逐位相等；`InstanceMasks::from_pairs` 反转输入顺序仍相等。
+
+`cargo fmt -p prism_scene -- --check` 通过；`cargo clippy -p prism_scene --all-targets --no-deps --offline -- -D warnings` 通过（新增/改动文件零告警；`prism_ecs/src/reflect_bridge.rs` 既有的 dead-code 告警属依赖 crate，未修改）。
+
+### 29.7 边界
+
+- **实例没有朝向**：索引只存世界 AABB，因此命中只报 AABB 面法线与入射点（外加相对盒最小点的 `local_point`）；要得到实例空间法线必须由持有 transform 的调用方自行映射。这是数据结构后果，不是遗漏。
+- **框选是保守的**：对细长斜面实例会多报 `Partial`；需要精确可见性时调用方二次筛选。反过来，调用方给的 `bounds` 必须是真实体积的保守包围盒，否则粗筛会漏。
+- **平面数上限 6**（4 侧面 + 近远 cap）；更复杂的凸体应合成多次选取再并集。
+- **`pick_rect` 会分配**：返回带分类标记的 `Vec`，不复用索引内部缓冲；大批量框选时分配是主要成本。
+- **预算是拒绝而非分页**：想分页必须自己按路径/掩码切片多次调用。
+- **刷新会使掩码表失效**：`InstanceRef` 的 entity 归属随刷新改变，而 masks 以 `InstanceRef` 为键，刷新后必须重新喂表（`Picker::index_mut` 文档已写明）。
+- **报告值不是裁决值**：`PickHit::point` 四舍五入到毫米、`DragCandidate::distance_mm` 是截断平方根，精确裁决只用 `t` 与 `distance_squared`。

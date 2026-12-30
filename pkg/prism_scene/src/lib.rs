@@ -86,6 +86,7 @@ pub mod partition;
 pub mod path;
 pub mod persistence;
 pub mod persistence_codec;
+pub mod picking;
 pub mod plan;
 pub mod plan_codec;
 #[cfg(feature = "materialize")]
@@ -163,6 +164,10 @@ pub use persistence::{
 };
 pub use persistence_codec::{
     decode_persistence, encode_persistence, PersistenceCodecError, PersistenceDecodeLimits,
+};
+pub use picking::{
+    DragCandidate, InstanceMasks, PickError, PickFace, PickFilter, PickFrustum, PickHit,
+    PickLimits, Picker, Plane3, RectCoverage, RectHit, MAX_FRUSTUM_PLANES,
 };
 pub use plan::{ArchetypeGroup, Column, FieldSlot, InstantiationPlan, PlanError};
 pub use plan_codec::{
@@ -342,6 +347,10 @@ mod persistence_tests;
 #[cfg(test)]
 #[path = "../text/unit/persistence_codec.rs"]
 mod persistence_codec_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/picking.rs"]
+mod picking_tests;
 
 #[cfg(test)]
 #[path = "../text/unit/plan.rs"]

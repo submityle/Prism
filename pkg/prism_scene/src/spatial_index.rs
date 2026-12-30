@@ -1006,8 +1006,28 @@ impl SpatialIndex {
     /// decided by the total order of [`InstanceRef`], so the answer never
     /// depends on traversal order.
     pub fn raycast(&mut self, ray: &Ray3) -> Result<Option<RayHit>, SpatialIndexError> {
+        self.raycast_where(ray, |_, _| true)
+    }
+
+    /// The nearest instance hit by `ray` whose path `filter` accepts.
+    ///
+    /// Ranking is identical to [`SpatialIndex::raycast`]: the exact parameter
+    /// first, the total order of [`InstanceRef`] on ties. `filter` receives the
+    /// candidate's reference and scene path and is consulted *before* the hit is
+    /// ranked, so a rejected near instance never hides a farther accepted one.
+    /// The parameter stays exact; no hit is widened or approximated. A picker
+    /// that selects by mask or prefix is built on this without touching the
+    /// hierarchy.
+    pub fn raycast_where<F>(
+        &mut self,
+        ray: &Ray3,
+        filter: F,
+    ) -> Result<Option<RayHit>, SpatialIndexError>
+    where
+        F: FnMut(InstanceRef, &SlotPath) -> bool,
+    {
         self.stats.queries = self.stats.queries.saturating_add(1);
-        let outcome = self.collect_raycast(ray);
+        let outcome = self.collect_raycast_where(ray, filter);
         self.stack.clear();
         outcome
     }
@@ -1078,7 +1098,14 @@ impl SpatialIndex {
         Ok(())
     }
 
-    fn collect_raycast(&mut self, ray: &Ray3) -> Result<Option<RayHit>, SpatialIndexError> {
+    fn collect_raycast_where<F>(
+        &mut self,
+        ray: &Ray3,
+        mut filter: F,
+    ) -> Result<Option<RayHit>, SpatialIndexError>
+    where
+        F: FnMut(InstanceRef, &SlotPath) -> bool,
+    {
         let mut best: Option<RayHit> = None;
         if self.data.nodes.is_empty() {
             return Ok(None);
@@ -1104,6 +1131,12 @@ impl SpatialIndex {
                         let Some(parameter) = slab_entry(&instance.bounds, ray) else {
                             continue;
                         };
+                        if !filter(
+                            instance.reference,
+                            &self.data.paths[instance.reference.path_index() as usize],
+                        ) {
+                            continue;
+                        }
                         consider_hit(
                             &mut best,
                             RayHit {
