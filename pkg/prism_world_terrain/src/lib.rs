@@ -25,6 +25,10 @@ mod dc_lod_transition;
 #[path = "../text/unit/dc_lod_transition_tests.rs"]
 mod dc_lod_transition_tests;
 mod dual_contouring;
+mod face_geometry_seam;
+#[cfg(test)]
+#[path = "../text/unit/face_geometry_seam_tests.rs"]
+mod face_geometry_seam_tests;
 mod face_seam;
 mod face_seam_normal_band;
 #[cfg(test)]
@@ -103,6 +107,11 @@ pub use dc_lod_transition::{
 pub use dual_contouring::{
     DualContouringCellRegion, DualContouringError, DualContouringGeometry, DualContouringLimits,
     DualContouringMesh, DualContouringStats,
+};
+pub use face_geometry_seam::{
+    seam_band_shared_vertices, seam_band_triangles, seam_band_triangles_per_cell,
+    seam_band_vertices, seam_lattice, stitch_face_corner, stitch_face_seam, FaceGeometrySeamError,
+    FaceSeamCornerWeld, SeamAlignment, SeamAtlasUv, SeamLink, SeamSide,
 };
 pub use face_seam::{
     bridge_face_seam, face_seam_neighbor, weld_face_seam, FaceAxis, FaceEdge, FaceSeamError,

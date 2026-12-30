@@ -632,6 +632,34 @@ pub struct FaceSeamWeld {
 }
 
 impl FaceSeamWeld {
+    /// Assembles a weld from finished parts.
+    ///
+    /// Every caller in this module builds the pool, the two index maps and the
+    /// stats itself, so this constructor exists to let a sibling stitcher that
+    /// speaks the same wiring contract ([`crate::stitch_face_seam`] and
+    /// [`crate::stitch_face_corner`]) reuse the type and its accessors instead of
+    /// publishing a second pool type.
+    ///
+    /// The caller owns the invariants: `normals.len() == positions.len()`, both
+    /// maps index into `positions`, and `indices` index into the same pool.
+    pub(crate) fn assemble(
+        positions: Vec<[f32; 3]>,
+        normals: Vec<[f32; 3]>,
+        indices: Vec<u32>,
+        source_to_welded: Vec<u32>,
+        neighbor_to_welded: Vec<u32>,
+        stats: FaceSeamStats,
+    ) -> Self {
+        Self {
+            positions,
+            normals,
+            indices,
+            source_to_welded,
+            neighbor_to_welded,
+            stats,
+        }
+    }
+
     /// Pooled positions, in metres.
     pub fn positions(&self) -> &[[f32; 3]] {
         &self.positions
