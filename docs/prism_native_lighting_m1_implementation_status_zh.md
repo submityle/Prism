@@ -954,3 +954,38 @@ temporal 只做每 cell 的指数滑动平均（`GI_TEMPORAL_SAMPLE_CAP = 8`）�
 - cell 模式本身合成端 +6.0~6.5 ms（§27.2），denoise 再加三级 dispatch（每级 `cell_count/64` 个 workgroup），但**没有 GPU timer**，只有 tap/工作项计数，绝对帧时间仍不可声称；
 - 只做了一阶（3 级 à-trous），没有方差引导的自适应步长；
 - 与 AOV 的关系未验证：AOV 通道读的是 composite 的输出，滤波后语义不变，但没有专门的逐通道用例。
+
+## 30. 2026-12-30 检查点（二十）：区域光半影的形状
+
+§28 把区域光的半影**宽度**钉准了（capsule 0.60 m），但核仍是各向同性的 Vogel 盘，所以 capsule 沿轴方向的半影和横向一样宽——真实台灯的半影是沿灯管拉长的。这一节记录 tap 布局按形状铺开（提交 `6bc534e0f0`）。
+
+### 30.1 唯一布局源
+
+`penumbra_tap_frame` / `PenumbraTapFrame::scale_over` / `penumbra_tap_uv` 定义在 `pkg/prism_render_architecture/src/lighting/shadow_area.rs`，shader 是它的转写、镜像直接调用它——所以 D1 描述的是 shader 而不是一份副本。
+
+- rect：4×4 含端点网格（u 沿 `vector_b`·`half_extent.x`，v 沿 `vector_c`·`half_extent.y`）；
+- disk：Vogel 盘原样（scale `(1,1)` 时逐位不变）；
+- capsule：轴 × 截面 4×4（轴 = `vector_a - origin`）。
+
+### 30.2 两个必须的修正（都被测试当场抓住）
+
+1. `scale_over` 按**槽公布的 `emitter_radius`** 归一，不能按 frame 自身的 reach。胶囊的 reach 是 1.5 m（要盖住端盘）而横向只有 tube 0.5 m；按自身归一会把横向半影从 0.60 m 压到 **0.20 m**。
+2. `TAP_GRID_ROWS` 必须是 4。取 2 时 0.60 m 的 ramp 被量化成两档，50% 交点滑到 2.0 m，超出 0.35 m 容差。
+
+### 30.3 证据（真 Metal，capsule `L=2, tube=0.5`）
+
+`capsule penumbra anisotropy: across=0.59993577 m along=1.7999214 m ratio=3.0001903`
+
+比值 3.0 正是 `(length + tube) : tube = 2.5 : 0.5`，而旧各向同性核该比值恒为 1.0。回归面：rect 5–95% 带宽 **1.8 m**（§28.4 的 2.0 m 因方框核自然收窄）、disk **2.0 m**、capsule 横向 **0.60 m** 均未回退；50% 交点仍 2.4 / 2.3 m；umbra 仍位级 `0.0`；锥外帧四通道 `to_bits()` 仍全等；NaN/±∞/越界 9 组仍位级 1.0。
+
+### 30.4 账目
+
+- **槽布局与 ABI 一行未动**：`SHADOW_AREA_STRIDE = 32`、`SHADOW_UNIFORM_BYTES = 784`、`SHADOW_TOTAL_SLOTS = 24`、`@group/@binding`、`SHADOW_AREA_BLOCKER_TAPS = 8` / `SHADOW_AREA_PCF_TAPS = 16` 全部不变，三条 size/预算断言仍绿；
+- tap 数、预算（96/像素）与循环层数**一项没涨**；
+- 新增代价是每受影灯每像素 4 次 `lights.areas` storage load + 1 次 `mat4` 投影（1 m 步进求 uv 轴）——要拿形状就得读回来，32 B 槽里没有形状（动槽就破 ABI）。
+
+### 30.5 仍缺
+
+- 形状只从 composite 已绑定的 `lights.areas[slot.light_index]` 读，故 `slot.light_index` 必须继续是该表索引（现在是，未来加间接层时要一起改）；
+- 采样仍是固定 8+16 tap 的量级，形状只影响 tap 的**位置**，不改变 tap 的**数量**，所以极细长胶囊的中段仍会有 1/16 的量化阶梯；
+- 没有 GPU timer：`area_taps_per_pixel` 是计数器，不是耗时。
