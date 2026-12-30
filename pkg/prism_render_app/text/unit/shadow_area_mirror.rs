@@ -14,7 +14,7 @@
 
 use super::composite::{
     SHADOW_AREA_BLOCKER_RADIUS_TEXELS, SHADOW_AREA_BLOCKER_TAPS, SHADOW_AREA_DEPTH_RATIO,
-    SHADOW_AREA_GOLDEN_ANGLE, SHADOW_AREA_MAX_PCF_TEXELS, SHADOW_AREA_PCF_TAPS,
+    SHADOW_AREA_MAX_PCF_TEXELS, SHADOW_AREA_PCF_TAPS,
     SHADOW_AREA_PIXEL_BUDGET, SHADOW_AREA_TAP_BUDGET,
 };
 
@@ -27,7 +27,7 @@ use super::composite::{
 /// the area kernel has its own tap count.
 const SHADOW_PCF_RADIUS: i32 = 1;
 use alloc::vec::Vec;
-use prism_render_architecture::lighting::shadow_area;
+use prism_render_architecture::lighting::shadow_area::{self, PenumbraTapFrame, TapLayout};
 
 /// One area layer, reduced to the fields the sampling schedule reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +130,61 @@ fn compare(map: &MirrorMap, uv: [f32; 2], layer: u32, depth: f32, inside: bool) 
     }
 }
 
+/// The frame the penumbra kernel is laid out over: the shader's
+/// `ShadowAreaKernel`, minus the light table.
+///
+/// `axis` is the uv image of the emitter outline's first axis (unit length) and
+/// `scale` its two half extents as fractions of the *published* penumbra radius
+/// (`shadow_area::PenumbraTapFrame::scale_over`). The shader derives both from
+/// `lights.areas[slot.light_index]` and one extra projection of a metre step;
+/// the mirror takes them as inputs, because the projection needs the view matrix
+/// and this reference starts at `uv_depth`. The axis is geometry, the layout and
+/// the scale are the policy this file pins down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MirrorKernel {
+    layout: TapLayout,
+    axis: [f32; 2],
+    scale: [f32; 2],
+}
+
+impl MirrorKernel {
+    /// The kernel every slot had before the outline existed: a disc of
+    /// `emitter_radius` in the map's own axes. This is also the shader's
+    /// fallback when the slot's light index names nothing.
+    const fn disc() -> Self {
+        Self {
+            layout: TapLayout::Disc,
+            axis: [1.0, 0.0],
+            scale: [1.0, 1.0],
+        }
+    }
+
+    /// The kernel an emitter outline frames, with `axis` supplied by the caller.
+    fn of(frame: PenumbraTapFrame, radius: f32, axis: [f32; 2]) -> Self {
+        Self {
+            layout: frame.layout,
+            axis,
+            scale: frame.scale_over(radius),
+        }
+    }
+
+    /// The shader's `shadow_area_tap_offset`.
+    ///
+    /// `shadow_area::penumbra_tap_uv` is the one source of the unit layout; the
+    /// per-axis texel counts are already in uv units here. The second axis is
+    /// `axis` turned a quarter, which is how the shader gets the outline's
+    /// second direction out of one projected axis.
+    fn tap_offset(self, texels: [f32; 2], index: u32, count: u32) -> [f32; 2] {
+        let unit = shadow_area::penumbra_tap_uv(self.layout, index, count);
+        let along = unit[0] * texels[0];
+        let across = unit[1] * texels[1];
+        [
+            self.axis[0] * along - self.axis[1] * across,
+            self.axis[1] * along + self.axis[0] * across,
+        ]
+    }
+}
+
 /// The shader's `shadow_area_visibility` from `uv_depth` onwards.
 fn visibility(
     light_index: u32,
@@ -137,6 +192,29 @@ fn visibility(
     count: u32,
     map: &MirrorMap,
     uv_depth: [f32; 3],
+) -> f32 {
+    visibility_with_kernel(
+        light_index,
+        slots,
+        count,
+        map,
+        uv_depth,
+        MirrorKernel::disc(),
+    )
+}
+
+/// [`visibility`] with an explicit kernel frame.
+///
+/// The disc default is what the mirror's own fixtures use, so every assertion
+/// written against the isotropic kernel still describes the shader: an
+/// unidentified emitter is filtered exactly as it always was.
+fn visibility_with_kernel(
+    light_index: u32,
+    slots: &[MirrorSlot],
+    count: u32,
+    map: &MirrorMap,
+    uv_depth: [f32; 3],
+    kernel: MirrorKernel,
 ) -> f32 {
     let Some(index) = slot_index(light_index, slots, count) else {
         return 1.0;
@@ -174,13 +252,13 @@ fn visibility(
     .min(max_texels);
     let mut blocker_sum = 0.0;
     let mut blocker_taps = 0.0;
-    let search_radius = search_texels * texel;
+    let search_extent = [
+        search_texels * texel * kernel.scale[0],
+        search_texels * texel * kernel.scale[1],
+    ];
     for tap in 0..taps {
-        // The shader multiplies by a full turn too: the constant is the golden
-        // fraction, and without the turn the taps all fall on one side.
-        let angle = tap as f32 * SHADOW_AREA_GOLDEN_ANGLE * core::f32::consts::TAU;
-        let radius = search_radius * libm_sqrt((tap as f32 + 0.5) / taps as f32);
-        let sample_uv = [uv[0] + cos(angle) * radius, uv[1] + sin(angle) * radius];
+        let offset = kernel.tap_offset(search_extent, tap, taps);
+        let sample_uv = [uv[0] + offset[0], uv[1] + offset[1]];
         if sample_uv.iter().any(|c| *c < 0.0 || *c > 1.0) {
             continue;
         }
@@ -197,19 +275,18 @@ fn visibility(
     let penumbra_world = penumbra_world(slot.emitter_radius, blocker, receiver);
     let (penumbra_texels, _clamped) =
         penumbra_kernel_texels(penumbra_world, texel_at_receiver, max_texels);
-    // Vogel spiral over the penumbra disc: equal area per tap, so the soft edge
-    // resolves in `1 / SHADOW_AREA_PCF_TAPS` coverage steps instead of the old
-    // 3x3 grid's nine fixed positions. A zero penumbra collapses every tap onto
-    // the receiver, i.e. back to the single comparison.
+    // The same layout over the penumbra, so the soft edge resolves in
+    // `1 / SHADOW_AREA_PCF_TAPS` coverage steps. A zero penumbra collapses every
+    // tap onto the receiver, i.e. back to the single comparison.
+    let penumbra_extent = [
+        penumbra_texels * texel * kernel.scale[0],
+        penumbra_texels * texel * kernel.scale[1],
+    ];
     let taps = SHADOW_AREA_PCF_TAPS as u32;
     let mut sum = 0.0;
     for tap in 0..taps {
-        let angle = tap as f32 * SHADOW_AREA_GOLDEN_ANGLE * core::f32::consts::TAU;
-        let radius = penumbra_texels * libm_sqrt((tap as f32 + 0.5) / taps as f32);
-        let sample_uv = [
-            uv[0] + cos(angle) * radius * texel,
-            uv[1] + sin(angle) * radius * texel,
-        ];
+        let offset = kernel.tap_offset(penumbra_extent, tap, taps);
+        let sample_uv = [uv[0] + offset[0], uv[1] + offset[1]];
         let inside = sample_uv.iter().all(|c| *c >= 0.0 && *c <= 1.0);
         sum += compare(map, sample_uv, slot.layer, depth, inside);
     }
@@ -256,33 +333,6 @@ fn penumbra_kernel_texels(width: f32, texel_world_size: f32, max_texels: f32) ->
     let requested = width / texel_world_size.max(shadow_area::MIN_TEXEL_WORLD_SIZE);
     let clamped = requested > max_texels;
     (if clamped { max_texels } else { requested }, clamped)
-}
-
-fn cos(value: f32) -> f32 {
-    q32::cos(value)
-}
-
-fn sin(value: f32) -> f32 {
-    q32::sin(value)
-}
-
-fn libm_sqrt(value: f32) -> f32 {
-    q32::sqrt(value)
-}
-
-/// `cos`/`sin`/`sqrt` without pulling a dependency into the app crate.
-mod q32 {
-    pub(super) fn sqrt(value: f32) -> f32 {
-        value.sqrt()
-    }
-
-    pub(super) fn cos(value: f32) -> f32 {
-        value.cos()
-    }
-
-    pub(super) fn sin(value: f32) -> f32 {
-        value.sin()
-    }
 }
 
 #[cfg(test)]
@@ -683,13 +733,129 @@ mod tests {
         );
     }
 
-    /// A capsule reaches the mirror only through its radius: the sampling
-    /// schedule never looks at the emitter's outline, so the tube has to be
-    /// carried by [`shadow_area::AreaLightShape::emitter_radius`] and nothing
-    /// else. This test pins that contract from both ends — the arch radius grows
-    /// with the tube, and the mirrored kernel widens with that radius.
+    /// The kernel's frame is the emitter's outline: a square emitter stops
+    /// filtering at its own half extent, and a frame turned by a quarter leaves
+    /// only its thin axis across the edge.
+    ///
+    /// The scene is the acceptance fixture above, so the only difference between
+    /// the profiles is the frame. [`MirrorKernel::disc`] is the isotropic kernel
+    /// every slot used before the outline existed: it reaches the published 2 m
+    /// radius, while a 1 m half extent must reach only 1 m and a `[2 m, 0.5 m]`
+    /// outline must reach 0.5 m once it is turned across the edge.
     #[test]
-    fn a_capsule_reaches_the_mirror_only_through_its_radius() {
+    fn the_kernel_frame_is_the_outline_and_not_a_disc() {
+        let far = 16.0f32;
+        let near = far / SHADOW_AREA_DEPTH_RATIO;
+        let slot = MirrorSlot {
+            light_index: 0,
+            layer: 20,
+            texel_world_size: 0.031_25,
+            depth_bias: 0.0,
+            depth_span: far,
+            emitter_radius: 2.0,
+        };
+        let slots = [slot];
+        let depth_of = |d: f32| far * (1.0 - near / d) / (far - near);
+        let map = MirrorMap::band(1024, 205, 819, depth_of(2.0), 1.0);
+        let receiver_depth = depth_of(4.0);
+        // The silhouette's own edge: the blocker's half width 1.2 m projects to
+        // 2.4 m at the receiver, which the map covers as `-4..4 m` in `u`.
+        let edge = 2.4f32;
+        let at = |world_x: f32, kernel| {
+            visibility_with_kernel(
+                0,
+                &slots,
+                1,
+                &map,
+                [0.5 + world_x / 8.0, 0.5, receiver_depth],
+                kernel,
+            )
+        };
+        let rect = |half_extent: [f32; 2]| shadow_area::AreaLightShape {
+            kind: shadow_area::AreaShapeKind::Rect,
+            center: [0.0, 4.0, 0.0],
+            normal: [0.0, -1.0, 0.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            half_extent,
+            length: 0.0,
+            tube_radius: 0.0,
+        };
+
+        // A one-metre square: the frame is a grid, and its scale is the outline
+        // over the published radius — exactly one half on both axes.
+        let square = shadow_area::penumbra_tap_frame(rect([1.0, 1.0]));
+        assert_eq!(
+            square.layout,
+            TapLayout::Grid,
+            "a rectangle is a grid of taps, not a disc"
+        );
+        let narrow = MirrorKernel::of(square, slot.emitter_radius, [1.0, 0.0]);
+        assert_eq!(narrow.scale, [0.5, 0.5]);
+        let disc = MirrorKernel::disc();
+        // The filter stops at the outline: one metre past the silhouette the
+        // square is fully clear and one metre inside it fully dark, while the
+        // disc — which reaches twice as far — is still mid-ramp at both.
+        assert_eq!(
+            at(edge + 1.05, narrow).to_bits(),
+            1.0f32.to_bits(),
+            "a 1 m half extent must not filter 1.05 m past the silhouette"
+        );
+        assert_eq!(
+            at(edge - 1.05, narrow).to_bits(),
+            0.0f32.to_bits(),
+            "a 1 m half extent must be fully dark 1.05 m inside the silhouette"
+        );
+        assert!(
+            at(edge + 1.05, disc) < 0.95,
+            "the disc must still be filtering where the square has cleared: {}",
+            at(edge + 1.05, disc)
+        );
+        assert!(
+            at(edge - 1.05, disc) > 0.05,
+            "the disc must not be fully dark where the square is: {}",
+            at(edge - 1.05, disc)
+        );
+
+        // A `[2 m, 0.5 m]` outline: along the edge it reaches 2 m, across it only
+        // 0.5 m. Turning the frame by a quarter must swap which of the two the
+        // profile sees, so the same receiver goes clear where the long axis had
+        // it dark.
+        let wide = shadow_area::penumbra_tap_frame(rect([2.0, 0.5]));
+        let along = MirrorKernel::of(wide, slot.emitter_radius, [1.0, 0.0]);
+        let turned = MirrorKernel::of(wide, slot.emitter_radius, [0.0, 1.0]);
+        assert_eq!(along.scale, [1.0, 0.25]);
+        assert_eq!(turned.scale, along.scale);
+        assert!(
+            at(edge + 0.6, along) < 0.75,
+            "the long axis must still filter 0.6 m out: {}",
+            at(edge + 0.6, along)
+        );
+        assert_eq!(
+            at(edge + 0.6, turned).to_bits(),
+            1.0f32.to_bits(),
+            "turned across the edge the thin axis is 0.5 m and must have cleared"
+        );
+        assert!(
+            at(edge - 1.4, along) > 0.0,
+            "the long axis must reach 1.4 m inside the silhouette: {}",
+            at(edge - 1.4, along)
+        );
+        assert_eq!(
+            at(edge - 1.4, turned).to_bits(),
+            0.0f32.to_bits(),
+            "turned, the thin axis is only 0.5 m and the receiver sits in umbra"
+        );
+    }
+
+    /// The penumbra's width still reaches the mirror through the radius alone,
+    /// which is now the *scale*'s denominator rather than the whole kernel: the
+    /// outline decides the shape, the published radius decides how much of the
+    /// penumbra the frame spans. This test pins the radius half from both ends —
+    /// the arch radius grows with the tube, and the mirrored kernel widens with
+    /// that radius.
+    #[test]
+    fn a_capsule_reaches_the_mirror_through_its_radius() {
         let capsule = |tube_radius: f32| shadow_area::AreaLightShape {
             kind: shadow_area::AreaShapeKind::Capsule,
             center: [0.0, 0.0, 0.0],

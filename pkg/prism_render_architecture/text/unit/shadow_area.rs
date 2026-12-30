@@ -495,6 +495,117 @@ fn blocker_search_offsets_stay_inside_the_unit_disk() {
     }
 }
 
+/// The kernel's frame is the emitter's own outline, not its bounding circle.
+///
+/// This is the CPU half of "the penumbra keeps the emitter's shape": the frame
+/// names the outline's two extents per kind, and its `reach` is exactly the
+/// scalar `emitter_radius` the slot publishes, so the scalar and the frame
+/// cannot describe two different emitters.
+#[test]
+fn the_kernel_frame_is_the_emitters_own_outline() {
+    for (shape, layout, axis, cross) in [
+        (rect([1.0, 0.5]), TapLayout::Grid, 1.0f32, 0.5f32),
+        (disk([2.0, 1.0]), TapLayout::Disc, 2.0, 1.0),
+        (capsule_with_tube(1.0, 0.5), TapLayout::Grid, 1.5, 0.5),
+        (capsule(2.0), TapLayout::Grid, 2.0, 0.0),
+    ] {
+        let frame = penumbra_tap_frame(shape);
+        assert_eq!(frame.layout, layout, "{shape:?} layout");
+        assert_eq!(frame.half_axis.to_bits(), axis.to_bits(), "{shape:?} axis");
+        assert_eq!(frame.half_cross.to_bits(), cross.to_bits(), "{shape:?} cross");
+        // The scalar the slot carries and the frame's largest extent are the
+        // same number: a plan that publishes one and renders the other would
+        // filter an emitter it never fitted.
+        assert_eq!(
+            frame.reach().to_bits(),
+            shape.emitter_radius().to_bits(),
+            "{shape:?} reach"
+        );
+        let scale = frame.scale();
+        assert!(scale[0] <= 1.0 && scale[1] <= 1.0);
+        assert_eq!(scale[0].to_bits(), 1.0f32.to_bits());
+    }
+    // A square rectangle has no anisotropy to express; a capsule with a tube
+    // has three to one.
+    let square = penumbra_tap_frame(rect([1.0, 1.0])).scale();
+    assert_eq!(square, [1.0, 1.0]);
+    let capsule_scale = penumbra_tap_frame(capsule_with_tube(1.0, 0.5)).scale();
+    assert!(
+        capsule_scale[0] / capsule_scale[1] >= 2.5,
+        "a capsule's kernel must be anisotropic: {capsule_scale:?}"
+    );
+}
+
+/// The taps cover the frame they are given: the grid reaches both outlines,
+/// the disc never leaves its circle, and neither repeats a tap.
+#[test]
+fn the_kernel_taps_cover_their_frame() {
+    for count in [8u32, 16] {
+        // A grid lands on the outline's outermost extent, which is what makes
+        // the kernel's reach the emitter instead of a shrunken copy.
+        let grid: Vec<[f32; 2]> = (0..count)
+            .map(|index| penumbra_tap_uv(TapLayout::Grid, index, count))
+            .collect();
+        assert_eq!(grid.len(), count as usize);
+        for axis in 0..2 {
+            let reach = grid
+                .iter()
+                .map(|tap| tap[axis].abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                reach.to_bits(),
+                1.0f32.to_bits(),
+                "count {count} axis {axis} must reach the outline"
+            );
+        }
+        // A rectangle's taps have to reach its four corners, not only its axes:
+        // a grid that skipped a corner would round the outline off.
+        for corner in [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]] {
+            assert!(
+                grid.contains(&corner),
+                "count {count} must place a tap on the corner {corner:?}"
+            );
+        }
+        for (index, tap) in grid.iter().enumerate() {
+            assert!(tap[0].abs() <= 1.0 && tap[1].abs() <= 1.0, "{tap:?} outside the frame");
+            for other in &grid[index + 1..] {
+                assert_ne!(tap, other, "count {count} repeats a cell");
+            }
+            assert_eq!(
+                penumbra_tap_uv(TapLayout::Grid, index as u32, count),
+                *tap,
+                "the layout must be deterministic"
+            );
+        }
+        // The disc stays inside the unit circle and still fills it: the taps
+        // are area-uniform, so the outermost one approaches the rim.
+        let disc: Vec<[f32; 2]> = (0..count)
+            .map(|index| penumbra_tap_uv(TapLayout::Disc, index, count))
+            .collect();
+        let mut outermost = 0.0f32;
+        let mut quadrant = [false; 4];
+        for tap in &disc {
+            let radius = (tap[0] * tap[0] + tap[1] * tap[1]).sqrt();
+            assert!(radius < 1.0, "{tap:?} radius {radius}");
+            outermost = outermost.max(radius);
+            let corner = usize::from(tap[0] >= 0.0) + 2 * usize::from(tap[1] >= 0.0);
+            quadrant[corner] = true;
+        }
+        assert!(
+            outermost > 0.9,
+            "count {count} disc must fill its circle, reached {outermost}"
+        );
+        // A disc's own outline is its rim, and the rim is sampled uniformly by
+        // area, so the ellipse an anisotropic frame draws is covered all the way
+        // round instead of at four axis-aligned points: every quadrant carries
+        // taps, and the outermost one is within a tenth of the semi-axis.
+        assert!(
+            quadrant.iter().all(|hit| *hit),
+            "count {count} disc must cover all four quadrants, got {quadrant:?}"
+        );
+    }
+}
+
 #[test]
 fn orthonormal_removes_the_in_plane_normal_component() {
     let skewed = rect([1.0, 1.0]).with_right([1.0, -3.0, 0.5]);

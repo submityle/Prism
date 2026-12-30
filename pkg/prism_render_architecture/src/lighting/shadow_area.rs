@@ -381,6 +381,12 @@ impl AreaLightShape {
 /// `index` must be below `count`. The grid is a `ceil(sqrt(count))` square with
 /// a per-index golden-ratio jitter so the low sample counts used by the GPU
 /// (4, 8, 16) still spread over the emitter instead of forming a visible grid.
+///
+/// This is the *emitter quadrature*, not the penumbra kernel: its samples are
+/// weighted by [`solid_angle_pdf`] and integrated into a visibility, so it has
+/// to cover the emitter's surface. The kernel that reconstructs that visibility
+/// from a depth map is laid out by [`penumbra_tap_uv`], and the two are
+/// deliberately different: a quadrature wants area, a filter wants reach.
 #[must_use]
 pub fn area_sample_uv(index: u32, count: u32) -> [f32; 2] {
     let count = count.max(1);
@@ -399,6 +405,195 @@ pub fn area_sample_uv(index: u32, count: u32) -> [f32; 2] {
         -1.0 + cell * (column as f32 + 0.5) + jitter[0] * cell * 0.5,
         -1.0 + cell * (row as f32 + 0.5) + jitter[1] * cell * 0.5,
     ]
+}
+
+/// Which unit tap layout covers an emitter's outline.
+///
+/// The penumbra kernel has a fixed tap budget, so *how* the taps are
+/// distributed is a decision the GPU and the CPU reference have to share. It
+/// follows the emitter's outline: a rectangle and a capsule are rectangles in
+/// their own axes, which a grid covers (and reaches the corners of), while a
+/// disc is not — the corners of that grid would fall outside it — so it keeps
+/// the area-uniform Vogel disc it has always had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapLayout {
+    /// A grid over `[-1, 1]²` with [`TAP_GRID_ROWS`] rows.
+    Grid,
+    /// The Vogel disc: area-uniform taps inside the unit circle.
+    Disc,
+}
+
+/// Rows of [`TapLayout::Grid`]; the columns take the rest of the budget.
+///
+/// Four, so sixteen taps cover a `4 x 4` grid: the cross axis is the *short*
+/// side of a capsule's frame — the side whose ramp is steep — and it is the one
+/// that needs the rows. Two rows were tried first, on the theory that the long
+/// axis deserves the remaining columns, and the GPU profile rejected it: with
+/// eight columns and two rows the capsule's 0.6 m cross ramp quantises into two
+/// plateaus, so the first sample at or above half coverage lands 0.4 m off the
+/// 2.4 m silhouette and the acceptance bounds (±0.35 m) fail. Four rows put the
+/// crossing back within a quarter of a ramp step. The rows still sit at
+/// `v = ±1` after scaling, so the kernel's reach stays the emitter's own extent.
+pub const TAP_GRID_ROWS: u32 = 4;
+
+/// The emitter outline a penumbra kernel is laid out over.
+///
+/// [`Self::half_axis`] and [`Self::half_cross`] are world metres — the
+/// emitter's own half extent along the layout's two axes — so a tap at
+/// `(u, v)` in `[-1, 1]²` sits `u * half_axis` along the first axis and
+/// `v * half_cross` along the second. The kernel's reach in the shadow map is
+/// this frame divided by the map's texel size *at the receiver*, which is what
+/// keeps a wide emitter from being filtered as if it were round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PenumbraTapFrame {
+    /// How the taps are arranged inside the outline.
+    pub layout: TapLayout,
+    /// Half extent along the outline's first axis, in world metres.
+    pub half_axis: f32,
+    /// Half extent along the outline's second axis, in world metres.
+    pub half_cross: f32,
+}
+
+impl PenumbraTapFrame {
+    /// Largest extent: the frame's common scale.
+    #[must_use]
+    pub fn reach(self) -> f32 {
+        self.half_axis.max(self.half_cross)
+    }
+
+    /// Per-axis extent as a fraction of [`Self::reach`], each in `[0, 1]`.
+    ///
+    /// The penumbra width is a scalar ([`penumbra_width`]), so it is derived
+    /// once from the frame's largest extent and only *scaled down* per axis.
+    /// Folding the ratios here is what keeps the `4 × radius` clamp of the
+    /// width and the sampler's texel cap applying to the frame as a whole
+    /// instead of letting one axis ask for a kernel wider than the map.
+    #[must_use]
+    pub fn scale(self) -> [f32; 2] {
+        let reach = self.reach();
+        if !(reach > 0.0) {
+            // A degenerate emitter has no kernel: every tap lands on the
+            // receiver and the filter collapses to the single comparison.
+            return [0.0, 0.0];
+        }
+        [self.half_axis / reach, self.half_cross / reach]
+    }
+
+    /// Per-axis extent as a fraction of the published penumbra radius.
+    ///
+    /// This is the scale the filter actually uses, and it is *not* [`Self::scale`]:
+    /// the penumbra width the shader derives is
+    /// `penumbra_width(slot.emitter_radius, blocker, receiver)`, and the slot's
+    /// radius is not the frame's largest extent for every shape. A capsule
+    /// publishes its **tube** — the narrow side, because that is what sets the
+    /// penumbra across the tube — while its frame is `length + tube` along the
+    /// axis. Normalising by the frame's own reach would shrink the tube's
+    /// penumbra to `tube / (length + tube)` of the width already measured for it
+    /// (a factor of three on the acceptance fixture), which is exactly the bug
+    /// this function exists to avoid. Dividing by the published radius instead
+    /// keeps the narrow side bit-for-bit what the isotropic kernel produced and
+    /// grows only the long side, so a capsule's shadow is three times softer
+    /// along its axis than across it.
+    ///
+    /// `radius <= 0` falls back to [`Self::scale`]: with no published radius
+    /// there is no width to scale, and the frame's own proportions are the only
+    /// ones left to describe.
+    #[must_use]
+    pub fn scale_over(self, radius: f32) -> [f32; 2] {
+        let base = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            self.reach()
+        };
+        if !(base > 0.0) {
+            return [0.0, 0.0];
+        }
+        [self.half_axis / base, self.half_cross / base]
+    }
+}
+
+/// The penumbra kernel's frame for one emitter outline.
+///
+/// The mapping is the shape's own parameterisation, not its bounding circle:
+/// a rectangle contributes its two half extents, a disc its two radii, and a
+/// capsule its half length *plus* tube along the axis and the tube across it —
+/// the farthest emitter point from the centre is an endpoint's rim, which is
+/// how [`AreaLightShape::emitter_radius`] is already defined. The capsule
+/// therefore gets a kernel three times wider along its axis than across it for
+/// the acceptance fixture, which is the whole point of the frame.
+#[must_use]
+pub fn penumbra_tap_frame(shape: AreaLightShape) -> PenumbraTapFrame {
+    let half = |value: f32| if value.is_finite() { value.max(0.0) } else { 0.0 };
+    match shape.kind {
+        AreaShapeKind::Rect => PenumbraTapFrame {
+            layout: TapLayout::Grid,
+            half_axis: half(shape.half_extent[0]),
+            half_cross: half(shape.half_extent[1]),
+        },
+        AreaShapeKind::Disk => {
+            // A disc is stored as two radii; a missing second radius is a
+            // circle, not a zero-width sliver.
+            let cross = if shape.half_extent[1] > 0.0 {
+                half(shape.half_extent[1])
+            } else {
+                half(shape.half_extent[0])
+            };
+            PenumbraTapFrame {
+                layout: TapLayout::Disc,
+                half_axis: half(shape.half_extent[0]),
+                half_cross: cross,
+            }
+        }
+        AreaShapeKind::Capsule => {
+            let tube = half(shape.tube_radius);
+            PenumbraTapFrame {
+                layout: TapLayout::Grid,
+                half_axis: half(shape.length) + tube,
+                half_cross: tube,
+            }
+        }
+    }
+}
+
+/// One tap of the penumbra kernel, in `[-1, 1]²` frame units.
+///
+/// `index` must be below `count`. Multiplying the result by the frame's
+/// [`PenumbraTapFrame::half_axis`]/[`PenumbraTapFrame::half_cross`] gives the
+/// tap's offset in metres; the shader transcribes this function and the CPU
+/// mirror calls it, so the layout has exactly one source.
+///
+/// * [`TapLayout::Grid`] — `count / TAP_GRID_ROWS` columns and
+///   [`TAP_GRID_ROWS`] rows over the full `[-1, 1]` square with the endpoints
+///   included, so the outermost taps sit exactly on the outline and the
+///   kernel's reach is the emitter's extent rather than a fraction of it.
+/// * [`TapLayout::Disc`] — the Vogel spiral: the square root of the radial
+///   fraction, so the taps are area-uniform instead of crowding the centre.
+#[must_use]
+pub fn penumbra_tap_uv(layout: TapLayout, index: u32, count: u32) -> [f32; 2] {
+    let count = count.max(1);
+    match layout {
+        TapLayout::Disc => {
+            let radius = ops::sqrt((index as f32 + 0.5) / count as f32);
+            let angle = index as f32 * GOLDEN_ANGLE * core::f32::consts::TAU;
+            [radius * ops::cos(angle), radius * ops::sin(angle)]
+        }
+        TapLayout::Grid => {
+            let rows = TAP_GRID_ROWS.min(count).max(1);
+            let columns = (count / rows).max(1);
+            [
+                grid_axis(index % columns, columns),
+                grid_axis((index / columns).min(rows - 1), rows),
+            ]
+        }
+    }
+}
+
+/// One axis of [`TapLayout::Grid`], endpoints included.
+fn grid_axis(cell: u32, cells: u32) -> f32 {
+    if cells < 2 {
+        return 0.0;
+    }
+    2.0 * cell as f32 / (cells - 1) as f32 - 1.0
 }
 
 /// World-space position of one emitter sample.

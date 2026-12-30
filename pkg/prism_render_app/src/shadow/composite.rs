@@ -1353,6 +1353,23 @@ const SHADOW_AREA_PIXEL_BUDGET: u32 = 4u;
 const SHADOW_AREA_MIN_BLOCKER_DISTANCE: f32 = 1.0e-3;
 const SHADOW_AREA_MIN_RECEIVER_DISTANCE: f32 = 1.0e-4;
 const SHADOW_AREA_MIN_TEXEL_WORLD_SIZE: f32 = 1.0e-9;
+// The penumbra kernel's layout follows the emitter's own outline, which the
+// light table already carries (`shape_kind.x`: 0 rectangle, 1 disc, 2 capsule).
+// The slot has no room for it — it is eight words, all spoken for — and it does
+// not need it: `light_index` is the composite table index, so the outline is one
+// indexed load away.
+const SHADOW_AREA_LIGHT_CAPACITY: u32 = 1024u;
+const SHADOW_AREA_SHAPE_DISK: u32 = 1u;
+const SHADOW_AREA_SHAPE_CAPSULE: u32 = 2u;
+// `shadow_area::TapLayout` and `shadow_area::TAP_GRID_ROWS`: a rectangle and a
+// capsule are rectangles in their own axes, so a grid covers them and reaches
+// their corners; a disc is not, so it keeps its area-uniform spiral. Four rows
+// because the *short* side of a capsule's frame carries the steep ramp: two rows
+// quantised it into half-coverage plateaus and moved the measured silhouette by
+// 0.4 m.
+const SHADOW_AREA_TAP_GRID: u32 = 0u;
+const SHADOW_AREA_TAP_DISC: u32 = 1u;
+const SHADOW_AREA_TAP_GRID_ROWS: u32 = 4u;
 
 @group(3) @binding(0) var<uniform> shadow_uniforms: ShadowUniforms;
 @group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 24>;
@@ -1511,6 +1528,174 @@ fn shadow_area_compare(uv: vec2<f32>, layer: i32, depth: f32, inside: bool) -> f
     return select(0.0, 1.0, shadow_area_depth(uv, layer) >= depth);
 }
 
+// The emitter's outline, as a filter frame in the shadow map's own uv space.
+//
+// `axis` is the uv image of the outline's first in-plane axis, `scale` its two
+// half extents as fractions of its largest one (`<= 1` each). The second axis is
+// `axis` turned a quarter, which is the uv image of the outline's second axis up
+// to the fit's own foreshortening: an area fit is a circle around the emitter,
+// so its uv metric is a similarity on the receiver's plane and the two images
+// stay perpendicular.
+//
+// Everything a kernel needs to know about *shape* lives here, and all of it is
+// per-light-per-pixel: one extra `shadow_project` plus the light table's own
+// `shape`/`shape_kind`/`vector_*` words. The tap count is not part of it.
+struct ShadowAreaKernel {
+    pattern: u32,
+    axis: vec2<f32>,
+    scale: vec2<f32>,
+};
+
+// The per-axis extent fractions of an outline, against the width the penumbra
+// scalar already covers (`shadow_area::PenumbraTapFrame::scale_over`).
+//
+// The width is a scalar — `shadow_area_penumbra_width` is fed the slot's one
+// radius — so the frame is expressed as fractions of *that* radius and the
+// `4 * radius` clamp plus `SHADOW_AREA_MAX_PCF_TEXELS` keep bounding the frame
+// as a whole. For a rectangle and a disc the slot's radius is the frame's
+// largest extent, so the fractions are `<= 1` and the kernel only shrinks. For a
+// capsule it is the tube, the *narrow* side, so the cross fraction is exactly 1
+// (the tube's penumbra stays what it already measured) and the axis fraction is
+// `(length + tube) / tube` — the long side, which is the anisotropy.
+fn shadow_area_kernel_scale(half_axis: f32, half_cross: f32, radius: f32) -> vec2<f32> {
+    var base = max(half_axis, half_cross);
+    if (radius > 0.0) { base = radius; }
+    if (!(base > 0.0)) {
+        // Degenerate emitter: every tap lands on the receiver, so the filter is
+        // the single comparison. Same answer the isotropic kernel gave.
+        return vec2<f32>(0.0, 0.0);
+    }
+    return vec2<f32>(half_axis / base, half_cross / base);
+}
+
+// The kernel a slot falls back to when its outline cannot be read: a disc of
+// `emitter_radius` in the map's own uv axes. This is the kernel every slot had
+// before the outline was known, and a stale light index, a shape the table does
+// not describe, or a degenerate emitter must all degrade to it rather than to a
+// hard edge.
+fn shadow_area_kernel_default() -> ShadowAreaKernel {
+    return ShadowAreaKernel(
+        SHADOW_AREA_TAP_DISC,
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+}
+
+// The uv image of one world-space axis at `uv`, as a unit vector.
+//
+// The axis is projected as a unit step away from the receiver through the same
+// fit, and the difference of the two uv samples is its image; normalising makes
+// the frame independent of the step's length. A step that does not move (axis
+// into the emitter's own view direction) leaves the map's axes as the frame,
+// which is the circular case.
+fn shadow_area_axis_uv(
+    offset_position: vec3<f32>,
+    axis: vec3<f32>,
+    uv: vec2<f32>,
+    view_proj: mat4x4<f32>,
+) -> vec2<f32> {
+    let extent = length(axis);
+    if (!(extent > 0.0)) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let stepped = shadow_project(offset_position + axis / extent, view_proj);
+    if (!finite(stepped.x) || !finite(stepped.y)) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let delta = stepped.xy - uv;
+    let delta_length = length(delta);
+    if (!(delta_length > 1.0e-3)) {
+        return vec2<f32>(1.0, 0.0);
+    }
+    return delta / delta_length;
+}
+
+// The penumbra kernel's frame for the slot's emitter.
+fn shadow_area_kernel_frame(
+    slot: ShadowAreaSlot,
+    offset_position: vec3<f32>,
+    uv: vec2<f32>,
+    view_proj: mat4x4<f32>,
+) -> ShadowAreaKernel {
+    if (slot.light_index >= SHADOW_AREA_LIGHT_CAPACITY) {
+        return shadow_area_kernel_default();
+    }
+    let light = lights.areas[slot.light_index];
+    let kind = light.shape_kind.x;
+    if (kind == SHADOW_AREA_SHAPE_DISK) {
+        // A disc has no distinguished axis, so the map's own axes are its
+        // frame: this is exactly the kernel the disc had before, and an
+        // elliptical emitter only stretches it.
+        let radius = max(light.shape.x, 0.0);
+        let cross = select(radius, max(light.shape.y, 0.0), light.shape.y > 0.0);
+        return ShadowAreaKernel(
+            SHADOW_AREA_TAP_DISC,
+            vec2<f32>(1.0, 0.0),
+            shadow_area_kernel_scale(radius, cross, slot.emitter_radius),
+        );
+    }
+    // `vector_b` is the rectangle's right axis with `shape.xy` its half extents;
+    // the capsule's axis is its own segment, half of it plus the tube that the
+    // slot already publishes as the penumbra radius (the farthest emitter point
+    // is an endpoint's rim).
+    var outline = vec2<f32>(max(light.shape.x, 0.0), max(light.shape.y, 0.0));
+    var axis = light.vector_b.xyz;
+    if (kind == SHADOW_AREA_SHAPE_CAPSULE) {
+        let tube = max(slot.emitter_radius, 0.0);
+        let segment = light.vector_a.xyz - light.origin.xyz;
+        outline = vec2<f32>(0.5 * length(segment) + tube, tube);
+        axis = segment;
+    }
+    return ShadowAreaKernel(
+        SHADOW_AREA_TAP_GRID,
+        shadow_area_axis_uv(offset_position, axis, uv, view_proj),
+        shadow_area_kernel_scale(outline.x, outline.y, slot.emitter_radius),
+    );
+}
+
+// One axis of the grid layout, endpoints included.
+fn shadow_area_grid_axis(cell: u32, cells: u32) -> f32 {
+    if (cells < 2u) { return 0.0; }
+    return 2.0 * f32(cell) / f32(cells - 1u) - 1.0;
+}
+
+// One tap of the penumbra kernel, in uv units.
+//
+// This is `shadow_area::penumbra_tap_uv` spelled out: a `count / 2` by two grid
+// whose outermost taps sit exactly on the outline (so the kernel's reach is the
+// emitter, not a shrunken copy of it), or the Vogel spiral inside the outline's
+// disc. `texels` is the per-axis reach already converted to uv units, so a
+// capsule is filtered three times further along its tube than across it while
+// spending the same `count` taps.
+fn shadow_area_tap_offset(
+    kernel: ShadowAreaKernel,
+    texels: vec2<f32>,
+    index: u32,
+    count: u32,
+) -> vec2<f32> {
+    let cross = vec2<f32>(-kernel.axis.y, kernel.axis.x);
+    var unit = vec2<f32>(0.0, 0.0);
+    if (kernel.pattern == SHADOW_AREA_TAP_DISC) {
+        // `SHADOW_AREA_GOLDEN_ANGLE` is the golden *fraction*, so a full turn is
+        // what turns consecutive taps into a Vogel spiral instead of a line.
+        let angle = f32(index) * SHADOW_AREA_GOLDEN_ANGLE * 6.2831855;
+        // Square-root radial spacing: equal area per tap rather than crowding
+        // the centre of the disc.
+        let radius = sqrt((f32(index) + 0.5) / f32(max(count, 1u)));
+        unit = vec2<f32>(cos(angle), sin(angle)) * radius;
+    } else {
+        let rows = min(SHADOW_AREA_TAP_GRID_ROWS, max(count, 1u));
+        let columns = max(count / rows, 1u);
+        let column = index % columns;
+        let row = min(index / columns, rows - 1u);
+        unit = vec2<f32>(
+            shadow_area_grid_axis(column, columns),
+            shadow_area_grid_axis(row, rows),
+        );
+    }
+    return kernel.axis * (unit.x * texels.x) + cross * (unit.y * texels.y);
+}
+
 // Visibility of `world_position` from one area light, `1.0` when that light has
 // no layer (`light_index` is the composite table index, so the shader can find
 // its own slot without the light table holding a per-frame slot number).
@@ -1552,6 +1737,12 @@ fn shadow_area_visibility(
     if ((shadow_uniforms.flags & SHADOW_FLAG_PCF) == 0u) {
         return shadow_area_compare(uv_depth.xy, layer, depth, true);
     }
+    // The kernel's frame is the emitter's outline, read from the light table the
+    // slot's `light_index` names. It costs one extra projection per lit
+    // receiver and no taps at all: the two loops below spend exactly the taps
+    // `SHADOW_AREA_BLOCKER_TAPS` and `SHADOW_AREA_PCF_TAPS` they always did,
+    // only over the outline's shape instead of over a disc.
+    let kernel = shadow_area_kernel_frame(slot, offset_position, uv_depth.xy, shadow_matrices[slot.layer]);
     // Blocker search: the mean distance of the occluders inside the emitter's
     // own angular footprint. The light of radius `r` spans
     // `r / texel_at_receiver` texels at the receiver, and that disc is exactly
@@ -1572,17 +1763,10 @@ fn shadow_area_visibility(
     );
     var blocker_sum = 0.0;
     var blocker_taps = 0.0;
-    let search_radius = search_texels * texel;
+    let search_extent = vec2<f32>(search_texels, search_texels) * kernel.scale * texel;
     for (var tap = 0u; tap < SHADOW_AREA_BLOCKER_TAPS; tap += 1u) {
-        // `SHADOW_AREA_GOLDEN_ANGLE` is the golden *fraction*, so a full turn
-        // is what turns consecutive taps into a Vogel spiral over the disc.
-        // Without the turn the taps all land on one side of the receiver, which
-        // is a biased blocker search, not a kernel.
-        let angle = f32(tap) * SHADOW_AREA_GOLDEN_ANGLE * 6.2831855;
-        // Square-root radial spacing: equal area per tap instead of crowding
-        // the centre of the disc.
-        let radius = search_radius * sqrt((f32(tap) + 0.5) / f32(SHADOW_AREA_BLOCKER_TAPS));
-        let sample_uv = uv_depth.xy + vec2<f32>(cos(angle), sin(angle)) * radius;
+        let sample_uv = uv_depth.xy
+            + shadow_area_tap_offset(kernel, search_extent, tap, SHADOW_AREA_BLOCKER_TAPS);
         if (any(sample_uv < vec2<f32>(0.0)) || any(sample_uv > vec2<f32>(1.0))) { continue; }
         let stored = shadow_area_depth(sample_uv, layer);
         if (stored < depth) {
@@ -1599,15 +1783,15 @@ fn shadow_area_visibility(
     // reports. A silent `min` is how a wide penumbra turns into a hard edge with
     // nothing in the frame saying so.
     let penumbra_texels = select(requested_texels, max_texels, requested_texels > max_texels);
-    // Vogel spiral over the penumbra disc: equal area per tap, so the filter
-    // resolves the soft edge in `1 / SHADOW_AREA_PCF_TAPS` coverage steps. A zero
-    // penumbra (contact) collapses every tap onto the receiver, which degrades to
-    // the single comparison instead of to a wider kernel.
+    // The same layout, now over the penumbra: `1 / SHADOW_AREA_PCF_TAPS` coverage
+    // steps across the outline. A zero penumbra (contact) collapses every tap
+    // onto the receiver, which degrades to the single comparison instead of to a
+    // wider kernel.
+    let penumbra_extent = vec2<f32>(penumbra_texels, penumbra_texels) * kernel.scale * texel;
     var sum = 0.0;
     for (var tap = 0u; tap < SHADOW_AREA_PCF_TAPS; tap += 1u) {
-        let angle = f32(tap) * SHADOW_AREA_GOLDEN_ANGLE * 6.2831855;
-        let radius = penumbra_texels * sqrt((f32(tap) + 0.5) / f32(SHADOW_AREA_PCF_TAPS));
-        let sample_uv = uv_depth.xy + vec2<f32>(cos(angle), sin(angle)) * radius * texel;
+        let sample_uv = uv_depth.xy
+            + shadow_area_tap_offset(kernel, penumbra_extent, tap, SHADOW_AREA_PCF_TAPS);
         let inside = all(sample_uv >= vec2<f32>(0.0)) && all(sample_uv <= vec2<f32>(1.0));
         sum = sum + shadow_area_compare(sample_uv, layer, depth, inside);
     }

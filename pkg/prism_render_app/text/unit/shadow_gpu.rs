@@ -307,14 +307,69 @@ fn max_channel(pixel: [f32; 4]) -> f32 {
 ///
 /// The open frame carries the light's own falloff, so dividing removes it and
 /// leaves the shadow term the composite multiplied in.
-fn ground_ratio(clip: Mat4, blocked: &[[f32; 4]], open: &[[f32; 4]], x: f32) -> f32 {
-    let index = linear_index(pixel_of(clip, Vec3::new(x, 0.0, 0.0)));
+fn ground_ratio_at(clip: Mat4, blocked: &[[f32; 4]], open: &[[f32; 4]], at: [f32; 2]) -> f32 {
+    let index = linear_index(pixel_of(clip, Vec3::new(at[0], 0.0, at[1])));
     let unshadowed = max_channel(open[index]);
     assert!(
         unshadowed > 0.05,
-        "x={x} must be lit without the blocker, got {unshadowed}"
+        "({}, {}) must be lit without the blocker, got {unshadowed}",
+        at[0],
+        at[1]
     );
     max_channel(blocked[index]) / unshadowed
+}
+
+/// [`ground_ratio_at`] on the `x` axis through the origin.
+fn ground_ratio(clip: Mat4, blocked: &[[f32; 4]], open: &[[f32; 4]], x: f32) -> f32 {
+    ground_ratio_at(clip, blocked, open, [x, 0.0])
+}
+
+/// The ground visibility along one axis through the origin: `axis` picks `x`
+/// (`[1, 0]`) or `z` (`[0, 1]`), and `at` is the offset on the other axis.
+fn ground_profile(
+    clip: Mat4,
+    blocked: &[[f32; 4]],
+    open: &[[f32; 4]],
+    label: &str,
+    axis: [f32; 2],
+    other: f32,
+    from: f32,
+    to: f32,
+    step: f32,
+) -> Vec<(f32, f32)> {
+    let mut profile = Vec::new();
+    let steps = ((to - from) / step).round() as i32;
+    for index in 0..=steps {
+        let distance = from + index as f32 * step;
+        let at = [other + axis[0] * distance, other + axis[1] * distance];
+        profile.push((distance, ground_ratio_at(clip, blocked, open, at)));
+    }
+    for (distance, ratio) in &profile {
+        eprintln!("{label} penumbra profile at={distance:.2} ratio={ratio:.4}");
+    }
+    profile
+}
+
+/// Where the monotonically rising profile first reaches `level`, interpolated
+/// between the two samples that straddle it.
+///
+/// The profile is a staircase — a sixteen-tap kernel lands on a handful of
+/// coverage values — so the interpolated crossing is the honest position of the
+/// ramp's `level`, and comparing two of them measures a thickness without
+/// inheriting the plateau width.
+fn penumbra_crossing(profile: &[(f32, f32)], level: f32) -> Option<f32> {
+    for window in profile.windows(2) {
+        let (start, start_ratio) = window[0];
+        let (end, end_ratio) = window[1];
+        if start_ratio < level && end_ratio >= level {
+            let span = end_ratio - start_ratio;
+            if span <= 0.0 {
+                return Some(end);
+            }
+            return Some(start + (end - start) * ((level - start_ratio) / span));
+        }
+    }
+    None
 }
 
 /// The width of the transition between the first sample above 5% and the last
@@ -1337,5 +1392,99 @@ fn physical_gpu_capsule_area_light_shadows_its_receiver() {
     assert!(
         shadowed_center < 0.5 * unshadowed_center,
         "the tube blocker must darken the ground: blocked {shadowed_center} vs open {unshadowed_center}"
+    );
+}
+
+/// Physical-GPU acceptance for the **kernel following the outline** (D2).
+///
+/// The capsule fixture is two metres long along `z` and half a metre across, so
+/// its tap frame is three times taller than it is wide: sixteen taps cover
+/// `length + tube` along the axis and the tube across it. A kernel that ignores
+/// the outline — the Vogel disc every slot had before — softens both
+/// cross-sections identically, which is what this test rejects. Both profiles
+/// are measured on the same ground and at the same 25%-to-75% fractions of the
+/// ramp, so the ratio is the *shape* of the filter and not its width.
+#[test]
+fn physical_gpu_capsule_area_light_penumbra_stretches_along_its_axis() {
+    let Some(mut app) = hardware_app() else {
+        return;
+    };
+    let clip = camera_clip();
+    let light = LightRecord::new(
+        LightClassification {
+            class: LightClass::Capsule,
+            mobility: LightMobility::Static,
+        },
+        LightEmission::new([1.0; 3], 8.0, LightUnit::Nits),
+        LightGeometry::Capsule {
+            a: [0.0, 4.0, -1.0],
+            b: [0.0, 4.0, 1.0],
+            radius: 0.5,
+        },
+    );
+    let (blocked_hdr, open_hdr) = area_shadow_pair(&mut app, light, "capsule-anisotropy");
+
+    // Across the tube (`x`, the frame's short side) and along the segment (`z`,
+    // the long side). Both start inside the blocker's own footprint.
+    let across = ground_profile(
+        clip,
+        &blocked_hdr,
+        &open_hdr,
+        "capsule across",
+        [1.0, 0.0],
+        0.0,
+        -0.2,
+        3.9,
+        0.1,
+    );
+    // Along the segment, towards the camera. `+z` is the only side of this
+    // fixture that can be read: on `-z` the ground beyond the blocker's edge is
+    // hidden behind the blocker itself (the camera at `z = 6` looks through the
+    // caster's own footprint past `z = -1.2`) and it is the emitter's back
+    // hemisphere, so the light there is too dim to divide by. Towards the camera
+    // the same ramp is visible and lit — measured 0.27 at `z = 3.9`.
+    let along = ground_profile(
+        clip,
+        &blocked_hdr,
+        &open_hdr,
+        "capsule along",
+        [0.0, 1.0],
+        0.0,
+        0.2,
+        3.9,
+        0.1,
+    );
+    let thickness = |profile: &[(f32, f32)]| -> f32 {
+        let quarter = penumbra_crossing(profile, 0.25).expect("the ramp crosses a quarter");
+        let three_quarters =
+            penumbra_crossing(profile, 0.75).expect("the ramp crosses three quarters");
+        three_quarters - quarter
+    };
+    let across_m = thickness(&across);
+    let along_m = thickness(&along);
+    let ratio = along_m / across_m;
+    eprintln!(
+        "capsule penumbra anisotropy: across={across_m} m along={along_m} m ratio={ratio}"
+    );
+    // Measured on an M-series GPU: 0.60 m across and 1.80 m along, a ratio of
+    // 3.0 — the capsule's own `(length + tube) : tube` outline. The bounds below
+    // are the claim, not the measurement: a disc kernel lands at 1.0 (the two
+    // cross-sections are the same filter rotated) and the outline's own
+    // three-to-one lands where it says.
+    assert!(
+        (0.4..1.0).contains(&across_m),
+        "the tube's own cross-section must keep its ~0.6 m ramp, got {across_m} m"
+    );
+    assert!(
+        along_m > 1.5,
+        "the axial ramp must follow the two-metre segment, got {along_m} m"
+    );
+    assert!(
+        ratio > 2.0,
+        "the penumbra must stretch along the capsule's axis (three times its tube), got {ratio}"
+    );
+    assert!(
+        ratio < 4.5,
+        "the stretch must stay the outline's own three-to-one, got {ratio}"
     );
 }
