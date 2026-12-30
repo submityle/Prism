@@ -266,6 +266,17 @@ pub enum SdfContactCacheError {
         /// Configured total sweep budget per solve.
         limit: usize,
     },
+    /// One solve would spend more constraint evaluations than the work budget allows.
+    ///
+    /// The check is a worst-case preflight: it runs before the solver applies a
+    /// warm-start impulse, so an over-budget tick leaves the world and the
+    /// cached impulses untouched instead of running long and stopping midway.
+    WorkBudgetExceeded {
+        /// Worst-case evaluations implied by the active contact count.
+        required: u64,
+        /// Configured work budget per solve.
+        limit: u64,
+    },
     /// A sleeping-body configuration value is invalid.
     InvalidSleepConfig {
         /// Offending configuration field.
@@ -387,6 +398,10 @@ impl fmt::Display for SdfContactCacheError {
             Self::IterationBudgetExceeded { required, limit } => write!(
                 formatter,
                 "solve would run {required} velocity sweeps, iteration budget is {limit}"
+            ),
+            Self::WorkBudgetExceeded { required, limit } => write!(
+                formatter,
+                "solve would spend {required} constraint evaluations, work budget is {limit}"
             ),
             Self::InvalidSleepConfig { field } => {
                 write!(formatter, "invalid contact sleep setting: {field}")
@@ -624,10 +639,33 @@ pub struct SdfContactSolverConfig {
     /// `converged`. Zero or a negative value disables the early exit, which is
     /// the mode that reproduces the v0.1.0 sweep count exactly.
     pub convergence_impulse_tolerance: f32,
+    /// Largest residual contact speed that still counts as settled, in metres per second.
+    ///
+    /// [`SdfContactSolveReport::residual_settled`] compares the reported residual
+    /// normal and tangential speeds against this value. It is the second half of
+    /// the convergence criterion: a resting stack passes it even when the impulse
+    /// deltas of the last sweep are still above
+    /// [`Self::convergence_impulse_tolerance`], and a sliding contact does not pass
+    /// it, so the criterion never hides slip behind a quiet impulse trace.
+    pub residual_tolerance_m_s: f32,
     /// Order in which contact points are visited within one sweep.
     pub solve_order: SdfSolveOrder,
     /// Rolling-resistance channel, disabled by default.
     pub rolling: SdfRollingConfig,
+    /// Hard cap on constraint evaluations one solve may spend, checked before
+    /// a single impulse is applied.
+    ///
+    /// One evaluation is one contact point visited by one velocity sweep or one
+    /// position pass, which is exactly what
+    /// [`SdfContactSolveReport::work`] counts. The worst case of a tick,
+    /// `contacts * (velocity_iterations * position_rounds + position_rounds)`,
+    /// is checked against this cap after the contact set is known, so an
+    /// over-budget tick fails closed with
+    /// [`SdfContactCacheError::WorkBudgetExceeded`] instead of running for an
+    /// unbounded time. Because the bound is worst-case, a scene can be rejected
+    /// that would have converged early; raise the cap rather than relying on the
+    /// early exit.
+    pub max_work: u64,
 }
 
 impl SdfContactSolverConfig {
@@ -654,8 +692,10 @@ impl SdfContactSolverConfig {
             position_rounds: defaults.position_rounds,
             max_iterations: defaults.max_iterations,
             convergence_impulse_tolerance: defaults.convergence_impulse_tolerance,
+            residual_tolerance_m_s: defaults.residual_tolerance_m_s,
             solve_order: defaults.solve_order,
             rolling: defaults.rolling,
+            max_work: defaults.max_work,
         };
         config.validate()?;
         Ok(config)
@@ -691,6 +731,17 @@ impl SdfContactSolverConfig {
         Ok(self)
     }
 
+    /// Replaces the per-solve work budget.
+    ///
+    /// Zero is rejected: a budget that admits no evaluation could never solve a
+    /// tick, so it is treated as a configuration error rather than a scene that
+    /// fails closed on every tick.
+    pub fn with_work_budget(mut self, max_work: u64) -> Result<Self, SdfContactCacheError> {
+        self.max_work = max_work;
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Checks every field, including the iteration-budget consistency rule.
     pub fn validate(&self) -> Result<(), SdfContactCacheError> {
         if !self.baumgarte.is_finite() || !(0.0..=1.0).contains(&self.baumgarte) {
@@ -709,6 +760,11 @@ impl SdfContactSolverConfig {
         if !self.restitution_threshold_m_s.is_finite() || self.restitution_threshold_m_s < 0.0 {
             return Err(SdfContactCacheError::InvalidSolverConfig {
                 field: "restitution_threshold_m_s",
+            });
+        }
+        if !self.residual_tolerance_m_s.is_finite() || self.residual_tolerance_m_s < 0.0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig {
+                field: "residual_tolerance_m_s",
             });
         }
         if !self.warm_start.is_finite() || !(0.0..=1.0).contains(&self.warm_start) {
@@ -736,6 +792,9 @@ impl SdfContactSolverConfig {
                 field: "convergence_impulse_tolerance",
             });
         }
+        if self.max_work == 0 {
+            return Err(SdfContactCacheError::InvalidSolverConfig { field: "max_work" });
+        }
         self.rolling.validate()?;
         let sweeps = u64::from(self.velocity_iterations) * u64::from(self.position_rounds);
         if sweeps > u64::from(self.max_iterations) {
@@ -758,12 +817,14 @@ impl Default for SdfContactSolverConfig {
             max_correction_speed_m_s: 4.0,
             restitution_threshold_m_s: 0.5,
             warm_start: 1.0,
-            velocity_iterations: 4,
+            velocity_iterations: 32,
             position_rounds: 3,
-            max_iterations: 32,
+            max_iterations: 128,
             convergence_impulse_tolerance: 1.0e-4,
-            solve_order: SdfSolveOrder::Depth,
+            residual_tolerance_m_s: 1.0e-3,
+            solve_order: SdfSolveOrder::Support,
             rolling: SdfRollingConfig::DISABLED,
+            max_work: 1_048_576,
         }
     }
 }
@@ -778,7 +839,6 @@ pub enum SdfSolveOrder {
     ///
     /// This is the v0.1.0 order. It already propagates a stack correctly when
     /// bodies were spawned bottom-up, which is the common case.
-    #[default]
     Key,
     /// Visit the deepest penetration first, breaking ties by key.
     ///
@@ -786,6 +846,16 @@ pub enum SdfSolveOrder {
     /// any order converges in the same number of sweeps and does not depend on
     /// handle allocation order.
     Depth,
+    /// Visit the lowest contact point first, breaking ties by key.
+    ///
+    /// The witness height is `min(point_a.y, point_b.y)`, so the ground and the
+    /// bottom of a pile are solved before the load above them. That is the order
+    /// a vertical stack needs: every box sees the impulse of the box below it in
+    /// the same sweep, so the load reaches the ground in one pass instead of one
+    /// pass per level. Like [`Self::Depth`] it is a pure function of the contact
+    /// set, so it stays independent of handle allocation order.
+    #[default]
+    Support,
 }
 
 /// Deactivation state of one body in the contact cache.
@@ -1190,6 +1260,43 @@ pub struct SdfContactSolveReport {
     pub max_impulse_delta: f32,
     /// Whether the last sweep moved no contact by more than the convergence tolerance.
     pub converged: bool,
+    /// Whether the solve stopped because it ran out of iteration budget while
+    /// still unconverged.
+    ///
+    /// `true` is the explicit "exhausted" state: the tick is a legal,
+    /// deterministic result, but the contact set did not reach the convergence
+    /// criterion within [`SdfContactSolverConfig::max_iterations`]. Callers that
+    /// need a guarantee rather than a best effort can assert this is `false`,
+    /// and callers that need a bounded cost can assert it never reports more
+    /// work than the budget.
+    pub iteration_budget_exhausted: bool,
+    /// Largest closing speed still present at a contact after the solve, in
+    /// metres per second.
+    ///
+    /// This is the residual of the normal constraint: it is measured on the
+    /// relative velocity along the contact normal of every solved point after
+    /// the last position pass, so a converged stack reports a value at the noise
+    /// floor instead of the pre-solve approach speed.
+    pub max_residual_normal_speed_m_s: f32,
+    /// Largest tangential relative speed still present at a contact after the
+    /// solve, in metres per second.
+    ///
+    /// Together with [`Self::max_residual_normal_speed_m_s`] it is the residual
+    /// velocity check of the convergence criterion: a resting stack reports
+    /// millimetre-per-second values, while a sliding contact reports its slip
+    /// speed because Coulomb friction is a cone, not an equality.
+    pub max_residual_tangent_speed_m_s: f32,
+    /// Whether every contact was settled by the residual criterion.
+    ///
+    /// True when both [`Self::max_residual_normal_speed_m_s`] and
+    /// [`Self::max_residual_tangent_speed_m_s`] are within
+    /// [`SdfContactSolverConfig::residual_tolerance_m_s`]. Together with
+    /// [`Self::converged`] and [`Self::iteration_budget_exhausted`] it names the
+    /// state of one solve exactly: `converged` or `residual_settled` means the
+    /// tick converged, `iteration_budget_exhausted` means it ran out of sweeps
+    /// first. A sliding contact reports `residual_settled == false` because
+    /// Coulomb friction is a cone, not an equality.
+    pub residual_settled: bool,
     /// Constraint evaluations spent this tick: one per point per sweep and per position pass.
     pub work: u64,
     /// Deactivation outcome of this tick.
@@ -2408,6 +2515,13 @@ impl SdfContactCache {
                 limit: self.solve_points.capacity(),
             });
         }
+        let planned_work = planned_work(active, self.solver)?;
+        if planned_work > self.solver.max_work {
+            return Err(SdfContactCacheError::WorkBudgetExceeded {
+                required: planned_work,
+                limit: self.solver.max_work,
+            });
+        }
 
         self.wake_pass(world)?;
         self.solve_points.clear();
@@ -2446,6 +2560,7 @@ impl SdfContactCache {
             self.solve_points.push(point);
         }
         self.solved = true;
+        self.assign_correction_shares();
 
         self.build_order();
         let early_exit = self.solver.convergence_impulse_tolerance > 0.0;
@@ -2476,8 +2591,18 @@ impl SdfContactCache {
                 break;
             }
         }
+        report.iteration_budget_exhausted =
+            !report.converged && report.iterations_run >= self.solver.max_iterations;
 
         for point in &self.solve_points {
+            let velocity = relative_velocity(world, point);
+            let normal_speed = velocity.dot(point.normal);
+            report.max_residual_normal_speed_m_s = report
+                .max_residual_normal_speed_m_s
+                .max((-normal_speed).max(0.0));
+            report.max_residual_tangent_speed_m_s = report
+                .max_residual_tangent_speed_m_s
+                .max((velocity - point.normal * normal_speed).length());
             let record = &mut self.records[point.record];
             record.normal_impulse = point.normal_impulse;
             record.tangent_impulse = point.tangent_impulse;
@@ -2492,6 +2617,9 @@ impl SdfContactCache {
             }
         }
 
+        report.residual_settled = report.max_residual_normal_speed_m_s
+            <= self.solver.residual_tolerance_m_s
+            && report.max_residual_tangent_speed_m_s <= self.solver.residual_tolerance_m_s;
         self.sleep_pass(world)?;
         report.sleep = self.sleep_report;
         self.manifolds_dirty = true;
@@ -2601,16 +2729,58 @@ impl SdfContactCache {
     fn build_order(&mut self) {
         self.order.clear();
         self.order.extend(0..self.solve_points.len());
-        if self.solver.solve_order == SdfSolveOrder::Depth {
-            let points = &self.solve_points;
-            self.order.sort_unstable_by(|left, right| {
-                let first = &points[*left];
-                let second = &points[*right];
-                second
-                    .penetration
-                    .total_cmp(&first.penetration)
-                    .then_with(|| first.key.cmp(&second.key))
-            });
+        match self.solver.solve_order {
+            SdfSolveOrder::Key => {}
+            SdfSolveOrder::Depth => {
+                let points = &self.solve_points;
+                self.order.sort_unstable_by(|left, right| {
+                    let first = &points[*left];
+                    let second = &points[*right];
+                    second
+                        .penetration
+                        .total_cmp(&first.penetration)
+                        .then_with(|| first.key.cmp(&second.key))
+                });
+            }
+            SdfSolveOrder::Support => {
+                let points = &self.solve_points;
+                self.order.sort_unstable_by(|left, right| {
+                    let first = &points[*left];
+                    let second = &points[*right];
+                    support_height(first)
+                        .total_cmp(&support_height(second))
+                        .then_with(|| first.key.cmp(&second.key))
+                });
+            }
+        }
+    }
+
+    /// Assigns every solve point its share of the positional correction.
+    ///
+    /// Points are grouped by the body pair they constrain, because all witnesses
+    /// of one manifold share that pair and all of them describe the same
+    /// separation. The groups are found by sorting the point indices, so the
+    /// shares are a pure function of the contact set and do not depend on
+    /// iteration order anywhere else.
+    fn assign_correction_shares(&mut self) {
+        let mut keys: Vec<((u32, u32), (u32, u32), usize)> = self
+            .solve_points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (body_order(point.body_a), body_order(point.body_b), index))
+            .collect();
+        keys.sort_unstable();
+        let mut start = 0usize;
+        while start < keys.len() {
+            let mut end = start + 1;
+            while end < keys.len() && keys[end].0 == keys[start].0 && keys[end].1 == keys[start].1 {
+                end += 1;
+            }
+            let share = 1.0 / (end - start) as f32;
+            for entry in &keys[start..end] {
+                self.solve_points[entry.2].correction_share = share;
+            }
+            start = end;
         }
     }
 
@@ -2728,7 +2898,7 @@ impl SdfContactCache {
             let residual = (point.penetration - point.applied_correction).max(0.0);
             let depth = (residual - slop).max(0.0);
             let remaining = (budget - point.applied_correction).max(0.0);
-            let correction = (baumgarte * depth).min(remaining);
+            let correction = (baumgarte * depth * point.correction_share).min(remaining);
             if correction <= 0.0 {
                 continue;
             }
@@ -3190,6 +3360,13 @@ struct SolvePoint {
     rolling_ceiling: f32,
     /// Penetration already removed by the position passes of this solve.
     applied_correction: f32,
+    /// Share of the manifold's positional budget this point is allowed to spend.
+    ///
+    /// One manifold with `k` witnesses must not correct its penetration `k`
+    /// times: moving a body by the full depth once already resolves every point
+    /// of that manifold. The share is `1 / k`, so the points of one manifold
+    /// together spend exactly one manifold correction per pass.
+    correction_share: f32,
 }
 
 /// Registry entry of one movable body for deactivation bookkeeping.
@@ -3397,6 +3574,27 @@ fn resolve_material(
         .map_or(fallback, SdfContactMaterial::from_physics)
 }
 
+/// Worst-case constraint evaluations one solve of `active` contacts may spend.
+///
+/// The bound mirrors the iteration loop of [`SdfContactCache::solve`]: each of
+/// the `position_rounds` rounds runs `velocity_iterations` sweeps, and every
+/// sweep and every position pass visits each active point once, so the cap is
+/// `active * (velocity_iterations * position_rounds + position_rounds)`. It is
+/// evaluated before the solver touches the world, which makes the work budget a
+/// fail-closed preflight instead of a post-hoc report.
+fn planned_work(
+    active: usize,
+    config: SdfContactSolverConfig,
+) -> Result<u64, SdfContactCacheError> {
+    let per_point = u64::from(config.velocity_iterations)
+        .saturating_mul(u64::from(config.position_rounds))
+        .saturating_add(u64::from(config.position_rounds));
+    let contacts = u64::try_from(active).map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
+    contacts
+        .checked_mul(per_point)
+        .ok_or(SdfContactCacheError::ArithmeticOverflow)
+}
+
 fn build_solve_point(
     world: &PhysicsWorld,
     record: &SdfPersistentContact,
@@ -3590,6 +3788,7 @@ fn build_solve_point(
             0.0
         },
         applied_correction: 0.0,
+        correction_share: 1.0,
     })
 }
 
@@ -3751,6 +3950,17 @@ fn inverse_inertia_world(orientation: Quat, inv_inertia: Vec3) -> Mat3 {
 
 fn is_movable(properties: MassProperties) -> bool {
     properties.inv_mass != 0.0 || properties.inv_inertia != Vec3::ZERO
+}
+
+/// Height of a contact point used by [`SdfSolveOrder::Support`], in metres.
+fn support_height(point: &SolvePoint) -> f32 {
+    let a = point.point_a.y;
+    let b = point.point_b.y;
+    if a < b {
+        a
+    } else {
+        b
+    }
 }
 
 const fn body_order(body: BodyHandle) -> (u32, u32) {

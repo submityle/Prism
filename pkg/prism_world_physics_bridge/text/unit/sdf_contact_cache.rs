@@ -5,6 +5,8 @@
 //! so the zero plane is `y = 0` and one millimetre of world space is one
 //! millimetre of distance) plus unit-mass spheres of radius 100 mm.
 
+#[path = "sdf_stack_stability.rs"]
+mod sdf_stack_stability;
 #[path = "sdf_terrain_contact.rs"]
 mod sdf_terrain_contact;
 
