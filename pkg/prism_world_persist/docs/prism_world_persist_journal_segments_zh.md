@@ -4,7 +4,7 @@
 
 ## 1. 范围与依赖方向
 
-新模块 `src/journal_segments.rs`（`#[cfg(feature = "std")]`）是 `FileJournal`（`src/durable.rs`，单文件 v2 日志）之外的**独立**实现，不改动 `durable.rs`、`checkpoint.rs`，也不改 `Cargo.toml`/`Cargo.lock`。它复用既有能力：
+新模块 `src/journal_segments.rs`（`#[cfg(feature = "std")]`）是 `FileJournal`（`src/durable.rs`，单文件 v2 日志）之外的**独立**实现。第二轮接入时对 `durable.rs` 只做了「共享提交帧字节」的最小改动（`commit_payload`/`decode_commit`/`encode_raw_record`/`COMMIT_SEQUENCE` 提为 `pub(crate)`，恢复逻辑与 `RecoveryReason` 未动），`checkpoint.rs` 仍未改动；统一入口见 `src/persistent.rs`（§11）。不涉及 `Cargo.toml`/`Cargo.lock`。它复用既有能力：
 
 | 复用项 | 来源 | 用途 |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ segment file = header(32B) ‖ record*            record = payload_len u32le | s
 
 header(32B):
   0..4    magic        "PWJS"
-  4..8    version      u32le = 1
+  4..8    version      u32le  1 = 只装独立记录；2 = 还可能有提交帧（见 §11）
   8..16   index        u64le  段索引，必须等于文件名里的数字
   16..24  start_seq    u64le  段内第一条记录的 sequence
   24..28  reserved     0
@@ -33,6 +33,8 @@ header(32B):
 ```
 
 记录帧与 v2 日志完全一致（`12 + payload + 4`，CRC 覆盖 12B 头 + payload），所以 `encode_transaction` 的字节既可直接写进单文件日志，也可写进段文件；`MAX_RECORD_PAYLOAD = 16 MiB`。段头 CRC 让「段头被改写」和「段头被截断」都能区分出来：完整但 CRC 不符 → `InvalidHeader`/`CorruptSegment`，不足 32 字节 → 末段丢弃、非末段 `TruncatedHeader`。
+
+**版本策略**：新建段一律写 version 1，只有「必须装提交帧」时才升到 2 —— 空段原地重写段头（不留下空段，否则恢复会按非末段空段判错），非空段滚到新段再写。因此只做单条 `append` 的日志与改造前**逐字节相同**，既有 16 条段测试与 `journal_process_lock` 的字节断言零改动。
 
 ## 3. 滚动策略
 
@@ -143,3 +145,112 @@ fixture：`batch(n)` 生成 `sequence = 0..n`、`FieldId(1) → OverrideValue::I
 - **`SegmentedWorld::checkpoint` 用 `journal.cursor()` 作为快照 sequence**：即「第一个未覆盖的序号」，与 `Snapshot::new` 的既有约定一致；调用方若直接用 `CheckpointStore::save` 需自行保证 sequence 与日志尾对齐。
 - **重启后的段索引不回卷**：prune 只删前缀文件，索引继续递增；所以索引连续性是「无洞」判定，而不是「从 0 开始」。
 - 环境级偶发（与本模块无关，未修）：并行跑整套期间共观察到 3 次偶发失败，全部落在既有测试上，且都能单独重跑通过 —— `checkpoint::checkpoint_tests::journal_truncation_never_silently_drops_confirmed_writes` 1 次（`["cut 13: Journal(Locked)"]`，即 `File::try_lock` 拿到 `WouldBlock`）与 `durable::journal_fault_tests::append_faults_poison_even_when_rollback_succeeds_and_preserve_both_errors_when_it_fails` 2 次。同期的统计：`-- --skip journal_segments`（只跑既有 48 条）连续 4 轮全绿；含本模块的整套连续 16 轮全绿；`--test-threads=2` 与 `=16` 均绿。本模块不读写 `durable.rs` 的任何状态，16 条新测试在全部运行中 0 失败，因此判定为既有锁敏感测试在并行 I/O 负载下的抖动，未做改动（`tests/**` 与 `durable.rs` 不在写集内）。
+
+## 11. 批量提交帧（`PBAT`）与统一入口
+
+### 11.1 帧形状
+
+`SegmentedJournal::append_batch(&[Transaction])` 把一个批次写成**一段连续字节**，其中成员记录的 `payload_len` 最高位（`BATCH_MEMBER_FLAG = 1 << 31`）置 1 作为标记；`payload` 上限 16 MiB，远小于 `2^31`，所以标记位与真实长度不可能冲突。成员序列之后紧跟一条提交记录：
+
+```
+frame = member(0) ‖ … ‖ member(n-1) ‖ commit
+member = (payload_len | 1<<31) u32le | sequence u64le | payload | crc32 u32le
+commit = 20 u32le | COMMIT_SEQUENCE(= u64::MAX) u64le | payload | crc32 u32le
+commit.payload = "PBAT" | count u32le | start u64le | hash u32le      // 20 B，与 v2 日志同字节
+hash = checksum32(成员记录原始字节按序拼接)      // 覆盖每个成员的 16B 头 + payload + CRC
+```
+
+`member` 的 CRC 仍覆盖**原始** 12B 头字节（含被置位的标记位），所以标记位被改动同样会被 CRC 抓住。提交帧的编码/解码与 v2 单文件日志共用同一份实现（`durable.rs` 的 `commit_payload`/`decode_commit`），两边字节布局不会漂移。
+
+### 11.2 原子性论证
+
+写侧只有两次系统调用：一次 `write_all`（整帧）+ 一次 `sync_all`；帧从不跨段（写前一次性算好是否滚动，放不下直接 `BatchExceedsSegment`）。因此崩溃只可能把帧截断在任意字节位置，而不可能让它落进两个段。
+
+恢复侧的关键是**成员记录永不单独发布**：`scan_segment` 把成员累积进 `pending: PendingBatch`，只有遇到 commit 记录并同时通过
+
+1. `decode_commit` 可解（`PBAT | count | start | hash`），
+2. `count == 成员数`、`start == 批首 sequence`，
+3. `hash == checksum32(成员原始字节)`，
+4. 每条成员的 sequence 与期望序列逐条相等，
+
+才用 `log.append_batch(&batch.transactions)` 一次性物化整批，`records += members`。任一条件不成立，修复点退回**批首帧起始**（`repair_offset`），于是「半批」根本不存在：要么整批可见，要么一条都不可见。恢复原因细分三类：`BatchIncomplete`（末尾成员没有 commit）、`BatchChecksumMismatch`（hash 不符）、`BatchShapeMismatch`（count/start 不符、批内混入独立记录、或无成员的孤立 commit）。末段可修复并显式报告丢弃字节数；非末段一律 `CorruptSegment` fail-closed。
+
+### 11.3 统一入口（`src/persistent.rs`）
+
+```
+JournalLayout::Single              → PersistentWorld::Single(CheckpointedWorld)   // PWRJ 单文件
+JournalLayout::Segmented(limits)   → PersistentWorld::Segmented(SegmentedWorld)   // PWJS 分段
+```
+
+`PersistentWorld` 暴露同一组操作：`open` / `append` / `append_batch` / `checkpoint` / `checkpoint_and_prune` / `state` / `report`。`PersistentReport { layout, base_generation, base_sequence, replayed_transactions, replay_upper_bound, truncated_bytes, fault }` 把两种布局的恢复结果归一化，`PersistentFault` 用 v2 日志的词汇（`Truncated` / `ChecksumMismatch` / `InvalidPayload` / `SequenceMismatch` / `LogValidation` / `InvalidHeader`），映射关系：
+
+| 分段原因 | 单文件原因 | 归一化 |
+| --- | --- | --- |
+| `TruncatedRecord`、`BatchIncomplete` | `Truncated` | `Truncated` |
+| `ChecksumMismatch`、`BatchChecksumMismatch` | `ChecksumMismatch` | `ChecksumMismatch` |
+| `InvalidPayload`、`BatchShapeMismatch` | `InvalidPayload` | `InvalidPayload` |
+| `SequenceMismatch` | `SequenceMismatch` | `SequenceMismatch` |
+| `LogValidation` | `LogValidation` | `LogValidation` |
+| `TruncatedHeader`、`InvalidHeader` | —— | `InvalidHeader` |
+
+`PersistError` 是两个既有错误枚举的薄包装（`Single(CheckpointError)` / `Segmented(SegmentError)`），不新增失败语义，也不吞掉 `source`。
+
+### 11.4 兼容策略
+
+| 场景 | 行为 |
+| --- | --- |
+| 既有 v1 段（含旧版本写出的段） | 照旧读取与重放；单条 `append` 继续写独立记录，文件字节不变 |
+| v1 段上第一次 `append_batch` | 空段：原地重写 32B 段头升到 v2（不留空段）；非空段：滚到新 v2 段再写整帧 |
+| v2 段上的单条 `append` | 允许（v2 是 v1 的超集） |
+| 唯一入口未迁移的调用方 | `PersistentWorld` 是包装层，`FileJournal`/`CheckpointedWorld`/`SegmentedJournal` 的公开 API 与错误类型全部保留 |
+| `prune` 在 `Single` 布局 | 返回 `Ok((generation, None))`，明确表示「单文件没有可回收前缀」，而不是假装成功删了东西 |
+
+### 11.5 checkpoint 与 prune 的顺序证据
+
+`SegmentedWorld::checkpoint_and_prune()` 固定顺序：先 `CheckpointStore::save`（提交点 = manifest 的 `rename`），再 `prune_covered_segments()`（covered sequence 只从已提交 manifest 读）。因此：
+
+- **清单提交后崩溃**：恢复只看得到「多几个段」，重放从 manifest 的 sequence 起、`replayed_transactions == 0`，已确认写入一条不丢（`committing_before_pruning_can_only_leave_extra_segments` 用「只 checkpoint 不 prune」模拟这次崩溃）。
+- **段删除后崩溃**：prune 保留「第一个 `end_sequence > covered` 的段」，所以 manifest 指向的 sequence 所在段一定还在；`pruning_between_batches_keeps_later_writes_recoverable` 在 prune 之后继续写批量帧并再次恢复，状态覆盖全部已确认写入。
+
+### 11.6 预算（本轮新增两项，共六项）
+
+| 预算 | 越界错误 | 语义 |
+| --- | --- | --- |
+| `max_batch_records` | `BatchRecordsExceeded { transactions, max }` | 一次提交的成员条数（默认 65 536，与 v2 常量同值） |
+| `max_batch_bytes` | `BatchBytesExceeded { bytes, max }` | 一次提交的整帧字节（默认 64 MiB） |
+| `max_segment_bytes` | `BatchExceedsSegment { batch_bytes, max }` | 段头 + 整帧必须装进一个段 |
+| 其余四项 | 同 §7 | 段数 / 段字节 / 总字节 / 重放记录 |
+
+全部 fail-closed：任一越界都在写任何字节**之前**返回，目录字节保持零变化（`batch_budgets_are_inclusive_and_reject_without_writing` 逐项验证「恰好等于可接受、减一被拒、拒绝后目录零写入、句柄仍可用」）。`normalized()` 把 `max_batch_records` 夹到 `[1, 65 536]`（保证 `decode_commit` 的 count 一定可表示），`max_batch_bytes >= 1`。
+
+## 12. 本轮新增的可执行证据
+
+`text/unit/journal_batch_tests.rs`（7 项，挂在 `journal_segments.rs` 内，可直接访问私有项）：
+
+1. `a_batch_is_all_or_nothing_at_every_truncation_point`：量出一帧，对 `0..frame.len()` 每一个截断点重开一次 —— 要么整批 `n` 条全在，要么 0 条，且恢复原因与丢弃字节数精确（这一条就是「写一半崩溃」）。
+2. `a_missing_commit_frame_discards_the_whole_member_run`：删掉 commit 记录 → `BatchIncomplete`，成员一条不发布。
+3. `a_damaged_commit_frame_falls_back_to_the_previous_frame`：对第二批的成员 CRC / commit hash / count / start 各破坏一处 → 回退到上一完整帧（第一批 `n` 条仍在），恢复原因分别是 `ChecksumMismatch` / `BatchChecksumMismatch` / `BatchShapeMismatch` / `BatchShapeMismatch`，截断点 == 批首；随后重写第二批能完整恢复，证明恢复没丢写入。
+4. `a_batch_frame_never_spans_two_segments`：`with_rolling(1, …)` 下批帧整段落在新段，段头为 v2，段内记录数不计 commit。
+5. `a_legacy_segment_stays_readable_and_upgrades_only_for_batches`：手写 v1 段 → 可读、单条 `append` 不升版本；`append_batch` 后滚出新 v2 段，旧段字节不变。
+6. `batch_budgets_are_inclusive_and_reject_without_writing`：批内记录数 / 帧字节 / 段容量 / 段数 / 总字节 / 重放记录六项各「恰好通过、减一被拒」，拒绝后目录零写入。
+7. `an_empty_batch_writes_nothing`：空批不写任何字节、`cursor` 不变。
+
+`text/unit/persistent_entry_tests.rs`（6 项，挂在 `persistent.rs` 内）：
+
+1. `both_layouts_recover_the_same_world_bit_for_bit`：同一组「单条 + 批量 + 单条 + checkpoint + 批量」经两种布局写入，`encode_snapshot` 出来的世界状态**逐位相同**。
+2. `both_layouts_normalize_tail_damage_to_the_same_fault`：两种布局各自截尾 → `fault == Truncated`、丢弃的是整条记录（不是残缺字节）、恢复出的前缀状态逐位相同；字节数差异只来自两种记录帧的头/尾长度。
+3. `committing_before_pruning_can_only_leave_extra_segments`：清单提交后崩溃（只 checkpoint 不 prune）→ 多几个段、`replayed == 0`、状态完整；随后 `checkpoint_and_prune` 删掉被覆盖前缀，再恢复仍完整，且 `open` 自己从不 prune。
+4. `pruning_between_batches_keeps_later_writes_recoverable`：prune 之后继续写批量帧并恢复，状态覆盖全部已确认写入。
+5. `the_single_layout_reports_no_prunable_prefix`：`Single` 布局 `checkpoint_and_prune` 返回 `None` 且字节不变。
+6. `a_batch_that_does_not_fit_the_segment_budget_is_rejected_by_both_layouts`：同一超大批次在两种布局都被拒，且都不写字节（分段侧 `BatchExceedsSegment`）。
+
+## 13. 本轮验证（真实执行）
+
+`CARGO_TARGET_DIR=/private/tmp/prism-t-pint CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2`：
+
+- `cargo test -p prism_world_persist --features std --offline`：lib **77 passed**（既有 64 + 新增 13）+ `text/integration/checkpoint_recovery.rs` 2 + `tests/journal_process_lock.rs` 2，doc 0，全绿。
+- `cargo test -p prism_world_persist --offline`（默认 feature）：lib **7 passed**（与基线一致）。
+- `cargo fmt -p prism_world_persist -- --check`：干净。
+- `cargo clippy -p prism_world_persist --features std --all-targets --no-deps --offline -- -D warnings`：只剩既有告警 —— `src/log.rs:116` `explicit_counter_loop` 1 条、`tests/journal_process_lock.rs` `needless_borrow*` 8 条；本模块与两个新测试文件零告警（允许这三条 lint 后 `--lib --tests --all-targets` 全绿）。
+
+**既有测试零改动**：`text/unit/journal_segments_tests.rs`、`text/unit/durable_tests.rs`、`text/unit/durable/*`、`text/integration/*`、`tests/*` 全部未改一个字符，77 条 lib 测试里 64 条是原样通过的。

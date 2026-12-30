@@ -31,6 +31,8 @@ mod hash;
 #[cfg(feature = "std")]
 mod journal_segments;
 mod log;
+#[cfg(feature = "std")]
+mod persistent;
 mod scene;
 mod scene_codec;
 mod timeline;
@@ -61,6 +63,10 @@ pub use journal_segments::{
     DEFAULT_SEGMENT_LIMITS, SEGMENT_HEADER_LEN,
 };
 pub use log::{AppendOnlyLog, LogError, ObjectLogIter};
+#[cfg(feature = "std")]
+pub use persistent::{
+    JournalLayout, PersistError, PersistentFault, PersistentReport, PersistentWorld,
+};
 pub use scene::{
     EntityBinding, InstanceVariant, LocalInstanceId, RestoredSceneResidency, SceneBudgetKind,
     SceneGenerationExpectation, SceneResidencySnapshot, SceneSegmentBudget, SceneSegmentError,

@@ -13,12 +13,33 @@
 //! ```
 //!
 //! A segment header is 32 bytes, little-endian, checksummed over its first 28
-//! bytes: magic `"PWJS"`, version `1`, the segment index, the first sequence the
-//! segment holds, four reserved zero bytes, and a CRC-32 in the last four bytes.
-//! Records keep the version-2 layout
+//! bytes: magic `"PWJS"`, the segment version, the segment index, the first
+//! sequence the segment holds, four reserved zero bytes, and a CRC-32 in the
+//! last four bytes. Records keep the version-2 layout
 //! `payload_len u32 | sequence u64 | payload | crc32 u32` with the CRC covering
-//! the 12 header bytes and the payload, so every record is self-checking and a
-//! torn append is detectable without a commit marker.
+//! the 12 header bytes and the payload, so every record is self-checking.
+//!
+//! # Frame shapes
+//!
+//! A single append is one self-checking record and needs no commit marker: the
+//! record CRC plus the append-only sequence rule already make it atomic, so a
+//! torn append is detectable and discarded on its own.
+//!
+//! A multi-record batch cannot work that way, because atomicity must span every
+//! record of the batch. Batches therefore reuse the version-2 commit frame
+//! exactly: the high bit of each member record's length word is set to mark it
+//! as a batch member (payloads are capped at 16 MiB, so the bit is never part of
+//! a real length), and the member run is closed by one commit record whose
+//! sequence word is [`COMMIT_SEQUENCE`] and whose payload is
+//! `PBAT | count u32 | start u64 | hash u32`, with `hash` the CRC-32 of the
+//! member record bytes in order. Recovery publishes a batch only when the commit
+//! record is present and its count, start sequence, and hash all agree with the
+//! members it closes; anything else discards the whole member run, so a crash
+//! can never expose a half batch.
+//!
+//! Segment version `1` (no commit frames, one record per append) stays readable.
+//! The first batch append to a legacy journal rolls to a version-2 segment first,
+//! so a batch frame is never written into a header that does not announce it.
 //!
 //! # Rolling
 //!
@@ -29,6 +50,11 @@
 //! crash either leaves the previous segment alone or leaves one complete new
 //! header. A single-record segment is always allowed, so a record larger than
 //! the roll threshold still makes progress as long as it fits the byte budget.
+//!
+//! A batch frame never spans two segments: the roll decision is made for the
+//! whole frame before its first byte is written, so a frame is either entirely
+//! inside one segment or rejected with
+//! [`SegmentError::BatchExceedsSegment`].
 //!
 //! # Replay bound
 //!
@@ -65,6 +91,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::durable::{commit_payload, decode_commit, encode_raw_record, COMMIT_SEQUENCE};
 use crate::hash::checksum32;
 use crate::{
     decode_transaction, encode_transaction, AppendOnlyLog, CheckpointError, CheckpointFallback,
@@ -73,11 +100,19 @@ use crate::{
 };
 
 const SEGMENT_MAGIC: [u8; 4] = *b"PWJS";
-const SEGMENT_VERSION: u32 = 1;
+/// Layout version this crate writes for segments that hold batch frames.
+const SEGMENT_VERSION: u32 = 2;
+/// Layout version for segments that only ever hold independent records.
+///
+/// New segments start here so a journal that never batch-appends stays
+/// byte-identical to the original layout. A segment moves to
+/// [`SEGMENT_VERSION`] only when it must hold a commit frame.
+const SEGMENT_VERSION_BASE: u32 = 1;
 const HEADER_CRC_OFFSET: usize = 28;
 const RECORD_HEADER_LEN: u64 = 12;
 const RECORD_TRAILER_LEN: u64 = 4;
 const MAX_RECORD_PAYLOAD: u32 = 16 * 1024 * 1024;
+const BATCH_MEMBER_FLAG: u32 = 1 << 31;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -98,6 +133,8 @@ pub struct SegmentLimits {
     max_replay_records: usize,
     max_records_per_segment: usize,
     roll_bytes: u64,
+    max_batch_records: usize,
+    max_batch_bytes: u64,
 }
 
 impl SegmentLimits {
@@ -119,6 +156,8 @@ impl SegmentLimits {
                 max_replay_records
             },
             roll_bytes: max_segment_bytes,
+            max_batch_records: crate::durable::MAX_JOURNAL_BATCH_TRANSACTIONS,
+            max_batch_bytes: crate::durable::MAX_JOURNAL_BATCH_BYTES as u64,
         }
     }
 
@@ -132,6 +171,27 @@ impl SegmentLimits {
             max_replay_records: self.max_replay_records,
             max_records_per_segment,
             roll_bytes,
+            max_batch_records: self.max_batch_records,
+            max_batch_bytes: self.max_batch_bytes,
+        }
+    }
+
+    /// Returns limits that reject a batch frame holding more than
+    /// `max_batch_records` transactions or more than `max_batch_bytes` bytes.
+    ///
+    /// The defaults are the single-file journal's own batch limits
+    /// (`MAX_JOURNAL_BATCH_TRANSACTIONS` and `MAX_JOURNAL_BATCH_BYTES`), so both
+    /// layouts reject the same batches.
+    pub const fn with_batch_limits(self, max_batch_records: usize, max_batch_bytes: u64) -> Self {
+        Self {
+            max_segments: self.max_segments,
+            max_segment_bytes: self.max_segment_bytes,
+            max_total_bytes: self.max_total_bytes,
+            max_replay_records: self.max_replay_records,
+            max_records_per_segment: self.max_records_per_segment,
+            roll_bytes: self.roll_bytes,
+            max_batch_records,
+            max_batch_bytes,
         }
     }
 
@@ -165,6 +225,16 @@ impl SegmentLimits {
         self.roll_bytes
     }
 
+    /// Returns the maximum number of transactions one batch frame may hold.
+    pub const fn max_batch_records(self) -> usize {
+        self.max_batch_records
+    }
+
+    /// Returns the maximum byte length of one batch frame.
+    pub const fn max_batch_bytes(self) -> u64 {
+        self.max_batch_bytes
+    }
+
     /// Normalizes a caller-supplied limit set into one the journal can honor.
     fn normalized(self) -> Self {
         let max_segment_bytes = self.max_segment_bytes.max(SEGMENT_HEADER_LEN);
@@ -176,6 +246,12 @@ impl SegmentLimits {
             max_replay_records: self.max_replay_records,
             max_records_per_segment: self.max_records_per_segment.max(1),
             roll_bytes,
+            // The commit frame's record count must stay readable by
+            // `decode_commit`, which is shared with the single-file journal.
+            max_batch_records: self
+                .max_batch_records
+                .clamp(1, crate::durable::MAX_JOURNAL_BATCH_TRANSACTIONS),
+            max_batch_bytes: self.max_batch_bytes.max(1),
         }
     }
 }
@@ -202,6 +278,15 @@ pub enum SegmentRecoveryReason {
     SequenceMismatch,
     /// The decoded transaction violated append-only log rules.
     LogValidation,
+    /// A batch member run reached the end of the segment without its commit
+    /// frame, so the whole run is discarded.
+    BatchIncomplete,
+    /// A batch commit frame was present but its checksum disagreed with the
+    /// member records it closes.
+    BatchChecksumMismatch,
+    /// A batch commit frame disagreed with the members on count or start
+    /// sequence, or a member run was closed by an independent record.
+    BatchShapeMismatch,
 }
 
 /// Details of the tail repair performed while opening a segmented journal.
@@ -237,6 +322,7 @@ pub struct SegmentMeta {
     end_sequence: u64,
     records: usize,
     bytes: u64,
+    version: u32,
 }
 
 impl SegmentMeta {
@@ -263,6 +349,14 @@ impl SegmentMeta {
     /// Returns the byte length of this segment file.
     pub const fn bytes(self) -> u64 {
         self.bytes
+    }
+
+    /// Returns the on-disk layout version this segment declares.
+    ///
+    /// Version `1` segments predate batch commit frames. Reading one is fully
+    /// supported; the first batch append after one rolls to a version-2 segment.
+    pub const fn version(self) -> u32 {
+        self.version
     }
 }
 
@@ -469,6 +563,27 @@ pub enum SegmentError {
         /// Configured maximum.
         max: usize,
     },
+    /// A batch frame would exceed the per-frame transaction budget.
+    BatchRecordsExceeded {
+        /// Transactions the frame would hold.
+        transactions: usize,
+        /// Configured maximum.
+        max: usize,
+    },
+    /// A batch frame would exceed the per-frame byte budget.
+    BatchBytesExceeded {
+        /// Bytes the frame would hold.
+        bytes: u64,
+        /// Configured maximum.
+        max: u64,
+    },
+    /// A batch frame cannot fit in one segment, and a frame may not span two.
+    BatchExceedsSegment {
+        /// Bytes the frame would hold.
+        batch_bytes: u64,
+        /// Bytes one segment may hold.
+        max: u64,
+    },
     /// A checkpoint covers sequences the journal no longer holds.
     ManifestAheadOfJournal {
         /// Sequence covered by the checkpoint.
@@ -594,6 +709,18 @@ impl fmt::Display for SegmentError {
             Self::ReplayBudgetExceeded { records, max } => write!(
                 formatter,
                 "replay of {records} records exceeds the {max}-record recovery budget"
+            ),
+            Self::BatchRecordsExceeded { transactions, max } => write!(
+                formatter,
+                "batch frame would hold {transactions} transactions, over the {max}-transaction limit"
+            ),
+            Self::BatchBytesExceeded { bytes, max } => write!(
+                formatter,
+                "batch frame would hold {bytes} bytes, over the {max}-byte limit"
+            ),
+            Self::BatchExceedsSegment { batch_bytes, max } => write!(
+                formatter,
+                "batch frame holds {batch_bytes} bytes and cannot fit one {max}-byte segment"
             ),
             Self::ManifestAheadOfJournal { covered, end } => write!(
                 formatter,
@@ -727,7 +854,7 @@ impl SegmentedJournal {
                 });
             }
             check_initial_budgets(&limits)?;
-            let file = create_segment(&segment_path(&base, 0), 0, 0)?;
+            let file = create_segment(&segment_path(&base, 0), 0, 0, SEGMENT_VERSION_BASE)?;
             return Ok(Self {
                 base,
                 limits,
@@ -739,6 +866,7 @@ impl SegmentedJournal {
                     end_sequence: 0,
                     records: 0,
                     bytes: SEGMENT_HEADER_LEN,
+                    version: SEGMENT_VERSION_BASE,
                 }],
                 active: Some(file),
                 active_end: SEGMENT_HEADER_LEN,
@@ -772,7 +900,7 @@ impl SegmentedJournal {
             let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
             let header = read_segment_header(&mut file, file_len, index, is_last)?;
 
-            let Some((header_index, start_sequence)) = header else {
+            let Some((header_index, start_sequence, header_version)) = header else {
                 // Only the last segment may be discarded: its whole file is the
                 // invalid tail, recreated empty at the sequence it must start at.
                 let start = previous_end.unwrap_or(floor);
@@ -789,6 +917,8 @@ impl SegmentedJournal {
                     end_sequence: start,
                     records: 0,
                     bytes: SEGMENT_HEADER_LEN,
+                    // The repair rewrites the header at the current version.
+                    version: SEGMENT_VERSION_BASE,
                 });
                 files.push(file);
                 previous_end = Some(start);
@@ -865,6 +995,7 @@ impl SegmentedJournal {
                 } else {
                     file_len
                 },
+                version: header_version,
             });
             files.push(file);
             previous_index = Some(index);
@@ -885,7 +1016,11 @@ impl SegmentedJournal {
             )) => {
                 active.set_len(0)?;
                 active.seek(SeekFrom::Start(0))?;
-                active.write_all(&segment_header(index, start_sequence))?;
+                active.write_all(&segment_header_at(
+                    index,
+                    start_sequence,
+                    SEGMENT_VERSION_BASE,
+                ))?;
                 active.sync_all()?;
                 Some(SegmentRecovery {
                     segment_index: index,
@@ -907,7 +1042,12 @@ impl SegmentedJournal {
                 })
             }
             None => {
-                active.seek(SeekFrom::Start(SEGMENT_HEADER_LEN))?;
+                active.seek(SeekFrom::Start(
+                    segments
+                        .last()
+                        .map(|meta| meta.bytes())
+                        .unwrap_or(SEGMENT_HEADER_LEN),
+                ))?;
                 None
             }
         };
@@ -1072,7 +1212,7 @@ impl SegmentedJournal {
         }
 
         if roll {
-            self.roll(next_index, transaction.sequence())?;
+            self.roll(next_index, transaction.sequence(), SEGMENT_VERSION_BASE)?;
         }
         self.write_record(&record)?;
         self.log.append(transaction)?;
@@ -1084,6 +1224,156 @@ impl SegmentedJournal {
                 end_sequence: self.end_sequence,
                 records: meta.records().saturating_add(1),
                 bytes: self.active_end,
+                version: meta.version(),
+            };
+        }
+        Ok(())
+    }
+
+    /// Appends a batch of transactions as one commit frame.
+    ///
+    /// The whole batch is either durable and recoverable or absent: the member
+    /// records and their commit record are written with one `write_all` and one
+    /// `sync_all`, and recovery publishes members only after the commit record
+    /// validates, so a crash can never expose a prefix of the batch.
+    ///
+    /// A frame never spans two segments: the roll decision is made for the whole
+    /// frame before its first byte is written, and a frame that cannot fit one
+    /// segment is rejected with [`SegmentError::BatchExceedsSegment`]. An empty
+    /// batch is a no-op and writes nothing.
+    ///
+    /// Every budget is checked before the first byte reaches the disk, so a
+    /// rejected batch leaves the segment files unchanged and keeps the handle
+    /// usable.
+    pub fn append_batch(&mut self, transactions: &[Transaction]) -> Result<(), SegmentError> {
+        if self.poisoned {
+            return Err(SegmentError::Poisoned);
+        }
+        if transactions.is_empty() {
+            return Ok(());
+        }
+        let limits = self.limits;
+        if transactions.len() > limits.max_batch_records() {
+            return Err(SegmentError::BatchRecordsExceeded {
+                transactions: transactions.len(),
+                max: limits.max_batch_records(),
+            });
+        }
+        let Some(last) = self.segments.last().copied() else {
+            return Err(SegmentError::InvalidPath);
+        };
+
+        // Validate against a scratch copy so a rejected batch mutates nothing.
+        let mut probe = self.log.clone();
+        probe.append_batch(transactions)?;
+        let start_sequence = self.log.next_sequence();
+        let frame = encode_batch_image(transactions, start_sequence)?;
+        let frame_len = frame.len() as u64;
+        if frame_len > limits.max_batch_bytes() {
+            return Err(SegmentError::BatchBytesExceeded {
+                bytes: frame_len,
+                max: limits.max_batch_bytes(),
+            });
+        }
+        if SEGMENT_HEADER_LEN.saturating_add(frame_len) > limits.max_segment_bytes() {
+            return Err(SegmentError::BatchExceedsSegment {
+                batch_bytes: frame_len,
+                max: limits.max_segment_bytes(),
+            });
+        }
+
+        // A base-version segment cannot hold a commit frame. An empty one is
+        // upgraded in place, because rolling away from it would leave an empty
+        // non-active segment that recovery rightly rejects; a non-empty one
+        // rolls at the same thresholds as a single append.
+        let legacy = last.version() < SEGMENT_VERSION;
+        let upgrade = legacy && last.records() == 0;
+        let roll = (legacy && !upgrade)
+            || (last.records() > 0
+                && (last.records() >= limits.max_records_per_segment()
+                    || last.bytes().saturating_add(frame_len) > limits.roll_bytes()));
+        let next_index = last.index().saturating_add(1);
+
+        if roll && self.segments.len().saturating_add(1) > limits.max_segments() {
+            return Err(SegmentError::SegmentCountExceeded {
+                segments: self.segments.len().saturating_add(1),
+                max: limits.max_segments(),
+            });
+        }
+        let projected_total = self
+            .total_bytes()
+            .saturating_add(frame_len)
+            .saturating_add(if roll { SEGMENT_HEADER_LEN } else { 0 });
+        if projected_total > limits.max_total_bytes() {
+            return Err(SegmentError::TotalBytesExceeded {
+                bytes: projected_total,
+                max: limits.max_total_bytes(),
+            });
+        }
+        let projected_replay = self
+            .end_sequence
+            .saturating_add(transactions.len() as u64)
+            .saturating_sub(self.floor);
+        if projected_replay > limits.max_replay_records() as u64 {
+            return Err(SegmentError::ReplayBudgetExceeded {
+                records: usize::try_from(projected_replay).unwrap_or(usize::MAX),
+                max: limits.max_replay_records(),
+            });
+        }
+        if upgrade {
+            self.upgrade_active()?;
+        } else if roll {
+            self.roll(next_index, start_sequence, SEGMENT_VERSION)?;
+        }
+        self.write_record(&frame)?;
+        if let Err(error) = self.log.append_batch(transactions) {
+            // The frame is on disk but unpublishable in memory; the next open
+            // replays it, so the handle must not keep writing after this.
+            self.poisoned = true;
+            return Err(SegmentError::Log(error));
+        }
+        self.end_sequence = self.end_sequence.saturating_add(transactions.len() as u64);
+        if let Some(meta) = self.segments.last_mut() {
+            *meta = SegmentMeta {
+                index: meta.index(),
+                start_sequence: meta.start_sequence(),
+                end_sequence: self.end_sequence,
+                records: meta.records().saturating_add(transactions.len()),
+                bytes: self.active_end,
+                version: meta.version(),
+            };
+        }
+        Ok(())
+    }
+
+    /// Rewrites the active segment header at [`SEGMENT_VERSION`].
+    ///
+    /// Only called for an active segment that holds no records, so the rewrite
+    /// cannot invalidate anything already published. A torn rewrite is
+    /// recoverable too: the damaged header belongs to the last segment, whose
+    /// recovery path recreates the segment and keeps the handle poisoned until
+    /// then.
+    fn upgrade_active(&mut self) -> Result<(), SegmentError> {
+        let Some(meta) = self.segments.last().copied() else {
+            return Err(SegmentError::Poisoned);
+        };
+        let header = segment_header_at(meta.index(), meta.start_sequence(), SEGMENT_VERSION);
+        let Some(file) = self.active.as_mut() else {
+            return Err(SegmentError::Poisoned);
+        };
+        let written = (|| -> io::Result<()> {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&header)?;
+            file.sync_all()
+        })();
+        if let Err(error) = written {
+            self.poisoned = true;
+            return Err(SegmentError::Io(error));
+        }
+        if let Some(meta) = self.segments.last_mut() {
+            *meta = SegmentMeta {
+                version: SEGMENT_VERSION,
+                ..*meta
             };
         }
         Ok(())
@@ -1162,6 +1452,9 @@ impl SegmentedJournal {
         };
         let boundary = self.active_end;
         let written = (|| -> io::Result<()> {
+            // Seek explicitly: the handle's position after a scan or an upgrade
+            // is not the append boundary, and appending must never overwrite.
+            file.seek(SeekFrom::Start(boundary))?;
             file.write_all(record)?;
             file.sync_all()
         })();
@@ -1185,8 +1478,13 @@ impl SegmentedJournal {
     }
 
     /// Creates and adopts segment `index` starting at `start_sequence`.
-    fn roll(&mut self, index: u64, start_sequence: u64) -> Result<(), SegmentError> {
-        match create_segment(&segment_path(&self.base, index), index, start_sequence) {
+    fn roll(&mut self, index: u64, start_sequence: u64, version: u32) -> Result<(), SegmentError> {
+        match create_segment(
+            &segment_path(&self.base, index),
+            index,
+            start_sequence,
+            version,
+        ) {
             Ok(file) => {
                 self.active = Some(file);
                 self.active_end = SEGMENT_HEADER_LEN;
@@ -1196,6 +1494,7 @@ impl SegmentedJournal {
                     end_sequence: start_sequence,
                     records: 0,
                     bytes: SEGMENT_HEADER_LEN,
+                    version,
                 });
                 Ok(())
             }
@@ -1299,6 +1598,37 @@ impl SegmentedWorld {
     pub fn checkpoint(&self) -> Result<u64, SegmentError> {
         let snapshot = Snapshot::new(self.journal.cursor(), self.state.clone());
         self.store.save(&snapshot).map_err(SegmentError::Checkpoint)
+    }
+
+    /// Appends a batch atomically to the journal and the materialized state.
+    ///
+    /// The journal publishes the batch with one commit frame, so recovery either
+    /// replays all of it or none of it. The in-memory state is only advanced
+    /// after the frame is durable, which keeps the two in step across a crash:
+    /// a frame that reached the disk is replayed on the next open, and one that
+    /// did not was never applied here either.
+    pub fn append_batch(&mut self, transactions: &[Transaction]) -> Result<(), SegmentError> {
+        self.journal.append_batch(transactions)?;
+        for transaction in transactions {
+            self.state
+                .apply_delta(transaction.object(), transaction.delta());
+        }
+        Ok(())
+    }
+
+    /// Commits a checkpoint, then prunes the segments it covers.
+    ///
+    /// The order is the whole point and is enforced here rather than by the
+    /// caller: the generation file and the manifest are committed first, and
+    /// only then may segments be deleted. A crash between the two steps leaves
+    /// extra segments to remove later, which is harmless; the reverse order
+    /// could delete segments whose replacement was never committed, which would
+    /// lose confirmed writes. [`Self::prune_covered_segments`] also re-reads the
+    /// committed manifest, so even a direct call cannot prune ahead of it.
+    pub fn checkpoint_and_prune(&mut self) -> Result<(u64, PruneOutcome), SegmentError> {
+        let generation = self.checkpoint()?;
+        let outcome = self.prune_covered_segments()?;
+        Ok((generation, outcome))
     }
 
     /// Removes the segment prefix covered by the committed checkpoint.
@@ -1409,7 +1739,9 @@ fn stop_scan(
 enum RecordStep {
     Record {
         sequence: u64,
+        member: bool,
         payload: Vec<u8>,
+        raw: Vec<u8>,
         total_len: u64,
     },
     Defect(SegmentRecoveryReason),
@@ -1428,28 +1760,109 @@ fn scan_segment(
     let mut offset = SEGMENT_HEADER_LEN;
     let mut records = 0_usize;
     let mut expected = start_sequence;
+    let mut pending: Option<PendingBatch> = None;
     while offset < file_len {
         let record_start = offset;
-        let (sequence, payload, total_len) =
+        let (sequence, member, payload, raw, total_len) =
             match read_record(file, record_start, file_len.saturating_sub(record_start))? {
                 RecordStep::Record {
                     sequence,
+                    member,
                     payload,
+                    raw,
                     total_len,
-                } => (sequence, payload, total_len),
+                } => (sequence, member, payload, raw, total_len),
                 RecordStep::Defect(reason) => {
-                    return stop_scan(is_last, index, record_start, reason, records);
+                    // A defect inside an open member run invalidates the whole
+                    // run, so the repair point is the run's first byte.
+                    let repair_at = repair_offset(&pending, record_start);
+                    return stop_scan(is_last, index, repair_at, reason, records);
                 }
             };
+
+        if sequence == COMMIT_SEQUENCE {
+            let Some(batch) = pending.take() else {
+                return stop_scan(
+                    is_last,
+                    index,
+                    record_start,
+                    SegmentRecoveryReason::BatchShapeMismatch,
+                    records,
+                );
+            };
+            if let Err(reason) = validate_commit(&payload, &batch) {
+                return stop_scan(is_last, index, batch.start_offset, reason, records);
+            }
+            if !batch.transactions.is_empty()
+                && let Err(error) = log.append_batch(&batch.transactions)
+            {
+                return stop_scan(
+                    is_last,
+                    index,
+                    batch.start_offset,
+                    log_reason(error),
+                    records,
+                );
+            }
+            records = records.saturating_add(batch.members);
+            offset = offset.saturating_add(total_len);
+            continue;
+        }
+
+        let repair_at = repair_offset(&pending, record_start);
         if sequence != expected {
             return stop_scan(
                 is_last,
                 index,
-                record_start,
+                repair_at,
                 SegmentRecoveryReason::SequenceMismatch,
                 records,
             );
         }
+
+        if member {
+            let batch = pending.get_or_insert_with(|| PendingBatch {
+                start_sequence: sequence,
+                start_offset: record_start,
+                members: 0,
+                raw: Vec::new(),
+                transactions: Vec::new(),
+            });
+            batch.members = batch.members.saturating_add(1);
+            batch.raw.extend_from_slice(&raw);
+            if sequence >= floor {
+                match decode_transaction(&payload) {
+                    Ok(transaction) if transaction.sequence() == sequence => {
+                        batch.transactions.push(transaction);
+                    }
+                    _ => {
+                        return stop_scan(
+                            is_last,
+                            index,
+                            repair_at,
+                            SegmentRecoveryReason::InvalidPayload,
+                            records,
+                        );
+                    }
+                }
+            }
+            offset = offset.saturating_add(total_len);
+            expected = expected.saturating_add(1);
+            continue;
+        }
+
+        if pending.is_some() {
+            // An independent record closed a run that never got its commit
+            // frame, so the run was never committed.
+            return stop_scan(
+                is_last,
+                index,
+                repair_at,
+                SegmentRecoveryReason::BatchShapeMismatch,
+                records,
+            );
+        }
+
         if sequence >= floor {
             let transaction = match decode_transaction(&payload) {
                 Ok(transaction) => transaction,
@@ -1484,7 +1897,61 @@ fn scan_segment(
         expected = expected.saturating_add(1);
         records = records.saturating_add(1);
     }
+    if let Some(batch) = pending {
+        // The run reached the end of the segment without a commit frame.
+        return stop_scan(
+            is_last,
+            index,
+            batch.start_offset,
+            SegmentRecoveryReason::BatchIncomplete,
+            records,
+        );
+    }
     Ok((offset, records, None))
+}
+
+/// One member run being validated while scanning a segment.
+struct PendingBatch {
+    /// Sequence of the run's first member record.
+    start_sequence: u64,
+    /// Byte offset of the run's first member record.
+    start_offset: u64,
+    /// How many member records the run holds, including those below the floor.
+    members: usize,
+    /// The member record bytes exactly as stored, for the commit hash.
+    raw: Vec<u8>,
+    /// Members at or above the floor, decoded and ready to publish.
+    transactions: Vec<Transaction>,
+}
+
+/// Chooses where recovery must repair: the open run's start, else this record.
+const fn repair_offset(pending: &Option<PendingBatch>, record_start: u64) -> u64 {
+    match pending {
+        Some(batch) => batch.start_offset,
+        None => record_start,
+    }
+}
+
+/// Checks a commit frame against the member run it closes.
+fn validate_commit(payload: &[u8], batch: &PendingBatch) -> Result<(), SegmentRecoveryReason> {
+    let Some((count, start, hash)) = decode_commit(payload) else {
+        return Err(SegmentRecoveryReason::BatchShapeMismatch);
+    };
+    if count != batch.members || start != batch.start_sequence {
+        return Err(SegmentRecoveryReason::BatchShapeMismatch);
+    }
+    if checksum32(&batch.raw) != hash {
+        return Err(SegmentRecoveryReason::BatchChecksumMismatch);
+    }
+    Ok(())
+}
+
+/// Maps a log rejection onto the recovery vocabulary.
+fn log_reason(error: LogError) -> SegmentRecoveryReason {
+    match error {
+        LogError::InvalidTransaction(_) => SegmentRecoveryReason::InvalidPayload,
+        _ => SegmentRecoveryReason::LogValidation,
+    }
 }
 
 /// Reads one framed record at `offset`, reporting truncation as a defect.
@@ -1497,7 +1964,9 @@ fn read_record(file: &mut File, offset: u64, remaining: u64) -> Result<RecordSte
     if !read_full(file, &mut header)? {
         return Ok(RecordStep::Defect(SegmentRecoveryReason::TruncatedRecord));
     }
-    let payload_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let length_word = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let member = length_word & BATCH_MEMBER_FLAG != 0;
+    let payload_len = length_word & !BATCH_MEMBER_FLAG;
     if payload_len > MAX_RECORD_PAYLOAD {
         return Ok(RecordStep::Defect(SegmentRecoveryReason::InvalidPayload));
     }
@@ -1524,9 +1993,12 @@ fn read_record(file: &mut File, offset: u64, remaining: u64) -> Result<RecordSte
     if checksum32(&covered) != u32::from_le_bytes(trailer) {
         return Ok(RecordStep::Defect(SegmentRecoveryReason::ChecksumMismatch));
     }
+    covered.extend_from_slice(&trailer);
     Ok(RecordStep::Record {
         sequence,
+        member,
         payload,
+        raw: covered,
         total_len,
     })
 }
@@ -1537,7 +2009,7 @@ fn read_segment_header(
     file_len: u64,
     index: u64,
     is_last: bool,
-) -> Result<Option<(u64, u64)>, SegmentError> {
+) -> Result<Option<(u64, u64, u32)>, SegmentError> {
     if file_len < SEGMENT_HEADER_LEN {
         if is_last {
             return Ok(None);
@@ -1556,7 +2028,8 @@ fn read_segment_header(
         HeaderRead::Valid {
             index: stored,
             start_sequence,
-        } => Ok(Some((stored, start_sequence))),
+            version,
+        } => Ok(Some((stored, start_sequence, version))),
         HeaderRead::UnsupportedVersion(version) => {
             Err(SegmentError::UnsupportedVersion { index, version })
         }
@@ -1578,6 +2051,8 @@ enum HeaderRead {
         index: u64,
         /// First sequence stored in the header.
         start_sequence: u64,
+        /// On-disk layout version stored in the header.
+        version: u32,
     },
     /// The header names a version this crate cannot read.
     UnsupportedVersion(u32),
@@ -1591,7 +2066,7 @@ fn parse_segment_header(bytes: &[u8; SEGMENT_HEADER_LEN as usize]) -> HeaderRead
         return HeaderRead::Invalid;
     }
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != SEGMENT_VERSION {
+    if version != SEGMENT_VERSION && version != SEGMENT_VERSION_BASE {
         return HeaderRead::UnsupportedVersion(version);
     }
     let expected = u32::from_le_bytes([
@@ -1612,31 +2087,74 @@ fn parse_segment_header(bytes: &[u8; SEGMENT_HEADER_LEN as usize]) -> HeaderRead
     HeaderRead::Valid {
         index,
         start_sequence,
+        version,
     }
 }
 
 /// Encodes one self-checking record for `transaction`.
 fn encode_record(transaction: &Transaction) -> Result<Vec<u8>, SegmentError> {
+    encode_record_image(transaction, false)
+}
+
+/// Encodes one record, optionally flagging it as a batch member.
+///
+/// The flag is the high bit of the length word, which is free because payloads
+/// are capped at [`MAX_RECORD_PAYLOAD`]. An independent record keeps the plain
+/// length, so single appends stay byte-identical to the version-2 layout.
+fn encode_record_image(transaction: &Transaction, member: bool) -> Result<Vec<u8>, SegmentError> {
     let payload = encode_transaction(transaction)?;
     let payload_len =
         u32::try_from(payload.len()).map_err(|_| SegmentError::RecordTooLarge(u32::MAX))?;
     if payload_len > MAX_RECORD_PAYLOAD {
         return Err(SegmentError::RecordTooLarge(payload_len));
     }
+    let length_word = if member {
+        payload_len | BATCH_MEMBER_FLAG
+    } else {
+        payload_len
+    };
     let mut record =
         Vec::with_capacity((RECORD_HEADER_LEN + RECORD_TRAILER_LEN) as usize + payload.len());
-    record.extend_from_slice(&payload_len.to_le_bytes());
+    record.extend_from_slice(&length_word.to_le_bytes());
     record.extend_from_slice(&transaction.sequence().to_le_bytes());
     record.extend_from_slice(&payload);
     record.extend_from_slice(&checksum32(&record).to_le_bytes());
     Ok(record)
 }
 
+/// Encodes a complete batch frame: member records plus the commit record.
+///
+/// The commit record's hash covers the member record bytes exactly as written,
+/// so recovery can prove it is publishing the members that were committed.
+fn encode_batch_image(
+    transactions: &[Transaction],
+    start_sequence: u64,
+) -> Result<Vec<u8>, SegmentError> {
+    let mut bytes = Vec::new();
+    for (index, transaction) in transactions.iter().enumerate() {
+        let expected = start_sequence.saturating_add(index as u64);
+        if transaction.sequence() != expected || transaction.sequence() == COMMIT_SEQUENCE {
+            return Err(SegmentError::RecordSequenceMismatch {
+                record: expected,
+                transaction: transaction.sequence(),
+            });
+        }
+        bytes.extend_from_slice(&encode_record_image(transaction, true)?);
+    }
+    let commit = commit_payload(transactions.len(), start_sequence, checksum32(&bytes));
+    bytes.extend_from_slice(&encode_raw_record(COMMIT_SEQUENCE, &commit));
+    Ok(bytes)
+}
+
 /// Serializes a segment header with a CRC-32 over its first 28 bytes.
-fn segment_header(index: u64, start_sequence: u64) -> [u8; SEGMENT_HEADER_LEN as usize] {
+fn segment_header_at(
+    index: u64,
+    start_sequence: u64,
+    version: u32,
+) -> [u8; SEGMENT_HEADER_LEN as usize] {
     let mut header = [0_u8; SEGMENT_HEADER_LEN as usize];
     header[..4].copy_from_slice(&SEGMENT_MAGIC);
-    header[4..8].copy_from_slice(&SEGMENT_VERSION.to_le_bytes());
+    header[4..8].copy_from_slice(&version.to_le_bytes());
     header[8..16].copy_from_slice(&index.to_le_bytes());
     header[16..24].copy_from_slice(&start_sequence.to_le_bytes());
     let checksum = checksum32(&header[..HEADER_CRC_OFFSET]);
@@ -1645,14 +2163,19 @@ fn segment_header(index: u64, start_sequence: u64) -> [u8; SEGMENT_HEADER_LEN as
 }
 
 /// Creates a new segment through a synced temporary file and an atomic rename.
-fn create_segment(path: &Path, index: u64, start_sequence: u64) -> Result<File, SegmentError> {
+fn create_segment(
+    path: &Path,
+    index: u64,
+    start_sequence: u64,
+    version: u32,
+) -> Result<File, SegmentError> {
     let temporary = temporary_path(path)?;
     let result = (|| -> io::Result<File> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(&segment_header(index, start_sequence))?;
+        file.write_all(&segment_header_at(index, start_sequence, version))?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         sync_directory(parent_directory(path))?;
@@ -1825,3 +2348,7 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 #[path = "../text/unit/journal_segments_tests.rs"]
 mod journal_segments_tests;
+
+#[cfg(test)]
+#[path = "../text/unit/journal_batch_tests.rs"]
+mod journal_batch_tests;

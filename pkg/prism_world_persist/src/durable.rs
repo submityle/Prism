@@ -41,8 +41,8 @@ const MAX_RECORD_PAYLOAD: u32 = 16 * 1024 * 1024;
 pub const MAX_JOURNAL_BATCH_TRANSACTIONS: usize = 65_536;
 /// Maximum encoded transaction bytes in one crash-atomic journal batch.
 pub const MAX_JOURNAL_BATCH_BYTES: usize = 64 * 1024 * 1024;
-const COMMIT_SEQUENCE: u64 = u64::MAX;
-const COMMIT_MAGIC: [u8; 4] = *b"PBAT";
+pub(crate) const COMMIT_SEQUENCE: u64 = u64::MAX;
+pub(crate) const COMMIT_MAGIC: [u8; 4] = *b"PBAT";
 /// Maximum number of transactions returned by one replay call.
 pub const MAX_REPLAY_BATCH: usize = 4096;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -775,16 +775,28 @@ pub(super) fn encode_batch(
     if transactions.is_empty() {
         return Ok(bytes);
     }
-    let mut commit = Vec::with_capacity(16);
-    commit.extend_from_slice(&COMMIT_MAGIC);
-    commit.extend_from_slice(&(transactions.len() as u32).to_le_bytes());
-    commit.extend_from_slice(&start_sequence.to_le_bytes());
-    commit.extend_from_slice(&checksum32(&bytes).to_le_bytes());
+    let commit = commit_payload(transactions.len(), start_sequence, checksum32(&bytes));
     bytes.extend_from_slice(&encode_raw_record(COMMIT_SEQUENCE, &commit));
     Ok(bytes)
 }
 
-fn encode_raw_record(sequence: u64, payload: &[u8]) -> Vec<u8> {
+/// Encodes the commit-frame payload shared by the single-file journal and the
+/// segmented journal.
+///
+/// Both layouts must agree byte for byte, because a world written through one
+/// entry has to recover identically through the other. The payload is
+/// `PBAT | count u32 | start u64 | hash u32`, where `hash` is the CRC-32 of the
+/// member record bytes that the frame closes.
+pub(crate) fn commit_payload(count: usize, start_sequence: u64, hash: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(20);
+    payload.extend_from_slice(&COMMIT_MAGIC);
+    payload.extend_from_slice(&(count as u32).to_le_bytes());
+    payload.extend_from_slice(&start_sequence.to_le_bytes());
+    payload.extend_from_slice(&hash.to_le_bytes());
+    payload
+}
+
+pub(crate) fn encode_raw_record(sequence: u64, payload: &[u8]) -> Vec<u8> {
     let mut record = Vec::with_capacity(12 + payload.len() + 4);
     record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     record.extend_from_slice(&sequence.to_le_bytes());
@@ -793,7 +805,7 @@ fn encode_raw_record(sequence: u64, payload: &[u8]) -> Vec<u8> {
     record
 }
 
-fn decode_commit(payload: &[u8]) -> Option<(usize, u64, u32)> {
+pub(crate) fn decode_commit(payload: &[u8]) -> Option<(usize, u64, u32)> {
     if payload.len() != 20 || payload[..4] != COMMIT_MAGIC {
         return None;
     }
