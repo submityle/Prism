@@ -1,0 +1,900 @@
+//! The physics tick as a reusable ECS resource: mirror world, contact cache,
+//! tick buffers, and the write-back table.
+//!
+//! The runtime owns everything the tick touches, so the tick itself is one
+//! function with an explicit sequence and a single place where it can fail:
+//! `extract → budget → mirror sync → begin_tick → generate(pairs, terrain) →
+//!  budget → solve → budget → build write-back table → end_tick`.
+//!
+//! Nothing in that sequence writes to a component. The write-back table is
+//! built from the post-solve mirror and applied later by
+//! [`sdf_physics_writeback_system`](super::sdf_physics_writeback_system), which
+//! is the only component writer and cannot fail: a value it needs but cannot
+//! read is skipped and counted, never reported as an error.
+
+use glam::{Quat, Vec3};
+use prism_ecs::entity::Entity;
+use prism_ecs::resource::Resource;
+use prism_ecs::world::World;
+use prism_physics_core::{BodyDesc, BodyHandle, MassProperties, PhysicsWorld, WorldConfig};
+
+use crate::sdf::{
+    SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactMaterial,
+    SdfContactSolverConfig, SdfPairBatchLimits, SdfPairCacheError, SdfPairContactBatch,
+    SdfPairContactError, SdfPairDescriptor, SdfPairShape, SdfSleepConfig, SdfTerrainBatchLimits,
+    SdfTerrainBody, SdfTerrainCacheError, SdfTerrainContactBatch, SdfTerrainContactError,
+    SdfTerrainTriangles,
+};
+
+use super::component::{SdfBodyState, SdfColliderShape};
+use super::extract::{
+    signature_of, SdfBodySignature, SdfExtractError, SdfExtractPass, SdfExtractedBody,
+};
+use super::systems::SdfPhysicsCommitBarrier;
+
+/// One of the four fail-closed tick budgets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SdfPhysicsBudgetKind {
+    /// Bodies admitted by one tick.
+    Bodies,
+    /// Resident contacts admitted by one tick.
+    Contacts,
+    /// Narrow-phase queries admitted by one tick.
+    Queries,
+    /// Solver and narrow-phase work units admitted by one tick.
+    Work,
+}
+
+impl SdfPhysicsBudgetKind {
+    /// Stable lower-case name, used in diagnostics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bodies => "bodies",
+            Self::Contacts => "contacts",
+            Self::Queries => "queries",
+            Self::Work => "work",
+        }
+    }
+}
+
+/// The four hard ceilings of one tick.
+///
+/// Each ceiling is checked against a *measured* count and rejected before any
+/// component is written, so an over-budget tick is fully observable and leaves
+/// the ECS world untouched. The defaults are generous but finite on purpose: a
+/// scene that cannot fit them is a bug in the scene, not a reason to stall.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SdfPhysicsBudget {
+    /// Maximum bodies extracted in one tick.
+    pub max_bodies: u64,
+    /// Maximum resident contacts admitted by one tick.
+    pub max_contacts: u64,
+    /// Maximum narrow-phase queries admitted by one tick.
+    pub max_queries: u64,
+    /// Maximum work units admitted by one tick.
+    pub max_work: u64,
+}
+
+impl SdfPhysicsBudget {
+    /// Creates explicit ceilings.
+    #[must_use]
+    pub const fn new(max_bodies: u64, max_contacts: u64, max_queries: u64, max_work: u64) -> Self {
+        Self {
+            max_bodies,
+            max_contacts,
+            max_queries,
+            max_work,
+        }
+    }
+
+    /// Ceilings that accept any scene the contact cache itself can hold.
+    #[must_use]
+    pub const fn unlimited() -> Self {
+        Self {
+            max_bodies: u64::MAX,
+            max_contacts: u64::MAX,
+            max_queries: u64::MAX,
+            max_work: u64::MAX,
+        }
+    }
+}
+
+impl Default for SdfPhysicsBudget {
+    fn default() -> Self {
+        Self::new(4_096, 65_536, 1 << 20, 1 << 24)
+    }
+}
+
+/// Configuration of one physics tick.
+///
+/// The `dt` is the fixed step the tick integrates with, so the caller must
+/// author the schedule on the same fixed timestep; running the tick at a
+/// variable rate would make the result depend on wall-clock timing, which the
+/// determinism guarantees exclude.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdfPhysicsConfig {
+    /// Fixed timestep, in seconds.
+    pub dt: f32,
+    /// Gravity acceleration applied to every awake movable body, in metres per second squared.
+    pub gravity: [f32; 3],
+    /// Resident contact capacity of the persistent cache.
+    pub limits: SdfContactCacheLimits,
+    /// Sequential-impulse solver settings.
+    pub solver: SdfContactSolverConfig,
+    /// Default contact material.
+    pub material: SdfContactMaterial,
+    /// Deactivation thresholds; [`SdfSleepConfig::enabled`] is the default.
+    pub sleep: SdfSleepConfig,
+    /// The four fail-closed tick ceilings.
+    pub budget: SdfPhysicsBudget,
+}
+
+impl Default for SdfPhysicsConfig {
+    fn default() -> Self {
+        Self {
+            dt: 1.0 / 60.0,
+            gravity: [0.0, -9.81, 0.0],
+            limits: SdfContactCacheLimits::new(65_536, 8_192, 4, 64),
+            solver: SdfContactSolverConfig::default(),
+            material: SdfContactMaterial::default(),
+            sleep: SdfSleepConfig::enabled(),
+            budget: SdfPhysicsBudget::default(),
+        }
+    }
+}
+
+/// Why the configuration was rejected at construction time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SdfPhysicsError {
+    /// A configuration value is outside its valid domain.
+    InvalidConfig {
+        /// Offending field.
+        field: &'static str,
+    },
+    /// The persistent contact cache rejected its own limits or solver settings.
+    Cache(SdfContactCacheError),
+}
+
+impl core::fmt::Display for SdfPhysicsError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidConfig { field } => write!(formatter, "invalid physics config: {field}"),
+            Self::Cache(error) => write!(formatter, "contact cache rejected the config: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for SdfPhysicsError {}
+
+/// Why one physics tick stopped.
+///
+/// Every variant is a *report*, not a panic: the tick returns, the report
+/// resource carries the reason, and the ECS world keeps its previous component
+/// values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SdfPhysicsFailure {
+    /// No [`SdfPhysicsRuntime`] resource exists, so there is nothing to step.
+    NotInitialized,
+    /// No [`SdfPhysicsCommitBarrier`](super::SdfPhysicsCommitBarrier) resource
+    /// exists, so the tick cannot prove it runs after the commit.
+    MissingCommitBarrier,
+    /// The barrier shows the commit for this frame has not happened yet, which
+    /// means the system ran before the commit it must observe.
+    OrderingViolation {
+        /// Frame the tick tried to run.
+        frame: u64,
+        /// Frame the barrier reports as committed.
+        committed: Option<u64>,
+    },
+    /// Extraction rejected a body.
+    Extract(SdfExtractError),
+    /// A ceiling was exceeded; nothing was written.
+    BudgetExceeded {
+        /// Which ceiling.
+        kind: SdfPhysicsBudgetKind,
+        /// Measured value.
+        required: u64,
+        /// Configured ceiling.
+        limit: u64,
+    },
+    /// The contact cache rejected a lifecycle call.
+    Cache(SdfContactCacheError),
+    /// The body-pair channel rejected its batch or generation.
+    Pair(SdfPairCacheError),
+    /// A pair descriptor was rejected while building the batch.
+    PairBatch(SdfPairContactError),
+    /// The terrain channel rejected its batch or generation.
+    Terrain(SdfTerrainCacheError),
+    /// The terrain triangle view or batch was rejected.
+    TerrainBatch(SdfTerrainContactError),
+    /// The terrain resource names a body that was not extracted this tick.
+    TerrainBodyMissing {
+        /// The missing entity.
+        entity: Entity,
+    },
+}
+
+impl core::fmt::Display for SdfPhysicsFailure {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::NotInitialized => formatter.write_str("no physics runtime resource"),
+            Self::MissingCommitBarrier => formatter.write_str("no commit barrier resource"),
+            Self::OrderingViolation { frame, committed } => write!(
+                formatter,
+                "physics ran before the commit of frame {frame} (committed {committed:?})"
+            ),
+            Self::Extract(error) => write!(formatter, "extraction rejected a body: {error}"),
+            Self::BudgetExceeded {
+                kind,
+                required,
+                limit,
+            } => write!(
+                formatter,
+                "{} budget exceeded: {required} > {limit}",
+                kind.name()
+            ),
+            Self::Cache(error) => write!(formatter, "contact cache error: {error:?}"),
+            Self::Pair(error) => write!(formatter, "pair channel error: {error:?}"),
+            Self::PairBatch(error) => write!(formatter, "pair batch error: {error:?}"),
+            Self::Terrain(error) => write!(formatter, "terrain channel error: {error:?}"),
+            Self::TerrainBatch(error) => write!(formatter, "terrain batch error: {error:?}"),
+            Self::TerrainBodyMissing { entity } => {
+                write!(formatter, "terrain body {entity:?} is not a physics body")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SdfPhysicsFailure {}
+
+/// The observable outcome of one physics tick.
+///
+/// Installed as a resource by [`sdf_physics_step_system`](super::sdf_physics_step_system)
+/// and updated by [`sdf_physics_writeback_system`](super::sdf_physics_writeback_system)
+/// with the applied/skipped counts. An upper layer therefore reads one
+/// resource to decide whether the tick ran, what it cost, and whether it failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SdfPhysicsTickReport {
+    /// Whether the contact pipeline ran. `false` means the scene held no
+    /// physics bodies, in which case no work was done at all.
+    pub ran: bool,
+    /// Frame the tick ran for.
+    pub frame: u64,
+    /// Bodies extracted.
+    pub bodies: usize,
+    /// Body pairs sent to the narrow phase.
+    pub pairs: usize,
+    /// Resident contacts after generation.
+    pub contacts: usize,
+    /// Narrow-phase queries spent, summed over both channels.
+    pub queries: u64,
+    /// Work units spent, summed over the narrow phase and the solver.
+    pub work: u64,
+    /// Bodies asleep after this tick.
+    pub sleeping: usize,
+    /// Bodies that entered sleep during this tick.
+    pub fell_asleep: usize,
+    /// Bodies woken during this tick.
+    pub woke: usize,
+    /// Longest quiet-tick counter reached by an awake body.
+    pub quiet_ticks_max: u32,
+    /// Bodies whose components were written back.
+    pub applied: usize,
+    /// Bodies skipped by the write-back because their components vanished.
+    pub skipped: usize,
+    /// Mirror rebuilds performed so far, including this tick.
+    pub rebuilds: u64,
+    /// The failure that stopped the tick, if any.
+    pub failure: Option<SdfPhysicsFailure>,
+}
+
+impl SdfPhysicsTickReport {
+    /// Returns `true` when the tick completed without a failure.
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        self.failure.is_none()
+    }
+}
+
+impl Resource for SdfPhysicsTickReport {}
+
+/// Terrain triangle set the tick queries against.
+///
+/// `body` must be an entity that also carries the three physics components; it
+/// becomes the static body the terrain contacts are reported against, so the
+/// terrain surface itself is a body of the mirror world rather than a special
+/// case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SdfPhysicsTerrain {
+    /// Entity that owns the terrain surface.
+    pub body: Entity,
+    /// Vertex positions, in metres.
+    pub positions: Vec<[f32; 3]>,
+    /// Per-vertex normals, in metres; empty means "derive geometric normals".
+    pub normals: Vec<[f32; 3]>,
+    /// Triangle indices, three per triangle.
+    pub indices: Vec<[u32; 3]>,
+}
+
+impl SdfPhysicsTerrain {
+    /// Builds a terrain set.
+    #[must_use]
+    pub fn new(
+        body: Entity,
+        positions: Vec<[f32; 3]>,
+        normals: Vec<[f32; 3]>,
+        indices: Vec<[u32; 3]>,
+    ) -> Self {
+        Self {
+            body,
+            positions,
+            normals,
+            indices,
+        }
+    }
+
+    /// Number of triangles in the set.
+    #[must_use]
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len()
+    }
+}
+
+impl Resource for SdfPhysicsTerrain {}
+
+/// One row of the write-back table.
+///
+/// The row is fully resolved before the write-back system runs: it holds
+/// plain arrays, so applying it cannot fail and needs no borrow of the mirror
+/// world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SdfBodyWriteback {
+    /// Entity to write.
+    pub entity: Entity,
+    /// Solved position.
+    pub position: [f32; 3],
+    /// Solved orientation.
+    pub orientation: [f32; 4],
+    /// Solved linear velocity.
+    pub linear_velocity: [f32; 3],
+    /// Solved angular velocity.
+    pub angular_velocity: [f32; 3],
+    /// Whether the body is asleep after the solve.
+    pub sleeping: bool,
+}
+
+/// Capacities of every buffer the runtime owns.
+///
+/// This is the observable form of the "an empty tick allocates nothing" claim:
+/// all runtime scratch lives in these vectors, so comparing the tuple before
+/// and after a tick shows whether the tick grew any of them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SdfPhysicsCapacities {
+    /// Capacity of the extracted-body buffer.
+    pub bodies: usize,
+    /// Capacity of the mirror body-handle buffer.
+    pub handles: usize,
+    /// Capacity of the pair-descriptor buffer.
+    pub pairs: usize,
+    /// Capacity of the terrain-body buffer.
+    pub terrain_bodies: usize,
+    /// Capacity of the write-back table.
+    pub writeback: usize,
+    /// Capacity of the body-signature buffer.
+    pub signature: usize,
+}
+
+/// The ECS-side physics runtime.
+///
+/// Stored as a resource between ticks and taken out for the duration of the
+/// tick, so the systems can hand it `&mut World` without aliasing.
+pub struct SdfPhysicsRuntime {
+    config: SdfPhysicsConfig,
+    world: PhysicsWorld,
+    cache: SdfContactCache,
+    bodies: Vec<SdfExtractedBody>,
+    signature: Vec<(Entity, SdfBodySignature)>,
+    handles: Vec<BodyHandle>,
+    pairs: Vec<SdfPairDescriptor>,
+    terrain_bodies: Vec<SdfTerrainBody>,
+    writeback: Vec<SdfBodyWriteback>,
+    extract: SdfExtractPass,
+    report: SdfPhysicsTickReport,
+    rebuilds: u64,
+}
+
+impl Resource for SdfPhysicsRuntime {}
+
+impl SdfPhysicsRuntime {
+    /// Builds an empty runtime.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a non-finite or non-positive timestep, a non-finite gravity, and
+    /// any limit or solver setting the contact cache refuses.
+    pub fn new(config: SdfPhysicsConfig) -> Result<Self, SdfPhysicsError> {
+        if !config.dt.is_finite() || config.dt <= 0.0 {
+            return Err(SdfPhysicsError::InvalidConfig { field: "dt" });
+        }
+        if config.gravity.iter().any(|value| !value.is_finite()) {
+            return Err(SdfPhysicsError::InvalidConfig { field: "gravity" });
+        }
+        let mut cache = SdfContactCache::new(config.limits, config.solver, config.material)
+            .map_err(SdfPhysicsError::Cache)?;
+        cache
+            .set_sleep_config(config.sleep)
+            .map_err(SdfPhysicsError::Cache)?;
+        Ok(Self {
+            world: PhysicsWorld::new(WorldConfig::with_gravity(Vec3::from_array(config.gravity))),
+            config,
+            cache,
+            bodies: Vec::new(),
+            signature: Vec::new(),
+            handles: Vec::new(),
+            pairs: Vec::new(),
+            terrain_bodies: Vec::new(),
+            writeback: Vec::new(),
+            extract: SdfExtractPass::new(),
+            report: SdfPhysicsTickReport::default(),
+            rebuilds: 0,
+        })
+    }
+
+    /// The active configuration.
+    #[must_use]
+    pub const fn config(&self) -> &SdfPhysicsConfig {
+        &self.config
+    }
+
+    /// The report of the most recent tick.
+    #[must_use]
+    pub const fn report(&self) -> &SdfPhysicsTickReport {
+        &self.report
+    }
+
+    /// The write-back table produced by the most recent successful tick.
+    ///
+    /// Empty when the tick failed, which is what makes the write-back
+    /// all-or-nothing.
+    #[must_use]
+    pub fn writeback(&self) -> &[SdfBodyWriteback] {
+        &self.writeback
+    }
+
+    /// The mirror world the solver operated on.
+    #[must_use]
+    pub const fn world(&self) -> &PhysicsWorld {
+        &self.world
+    }
+
+    /// Number of mirror rebuilds performed so far.
+    #[must_use]
+    pub const fn rebuilds(&self) -> u64 {
+        self.rebuilds
+    }
+
+    /// Number of bodies the runtime tracks.
+    #[must_use]
+    pub fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Capacities of the runtime's own buffers.
+    ///
+    /// See [`SdfPhysicsCapacities`] for why this exists.
+    #[must_use]
+    pub fn capacities(&self) -> SdfPhysicsCapacities {
+        SdfPhysicsCapacities {
+            bodies: self.bodies.capacity(),
+            handles: self.handles.capacity(),
+            pairs: self.pairs.capacity(),
+            terrain_bodies: self.terrain_bodies.capacity(),
+            writeback: self.writeback.capacity(),
+            signature: self.signature.capacity(),
+        }
+    }
+
+    /// Runs one complete tick against `world`.
+    ///
+    /// `barrier` is the commit barrier observed at the start of the tick;
+    /// `terrain` is the optional triangle set. The method never panics: every
+    /// failure is recorded in the report and leaves the write-back table empty.
+    pub(crate) fn step(
+        &mut self,
+        world: &mut World,
+        barrier: Option<SdfPhysicsCommitBarrier>,
+        terrain: Option<&SdfPhysicsTerrain>,
+    ) {
+        self.report = SdfPhysicsTickReport::default();
+        self.writeback.clear();
+        let Some(barrier) = barrier else {
+            self.fail(SdfPhysicsFailure::MissingCommitBarrier);
+            return;
+        };
+        if barrier.committed() != Some(barrier.frame()) {
+            self.fail(SdfPhysicsFailure::OrderingViolation {
+                frame: barrier.frame(),
+                committed: barrier.committed(),
+            });
+            return;
+        }
+        self.report.frame = barrier.frame();
+
+        if let Err(error) = self.extract.run(world, &mut self.bodies) {
+            self.fail(SdfPhysicsFailure::Extract(error));
+            return;
+        }
+        let bodies = self.bodies.len();
+        if bodies == 0 {
+            // Zero-cost early exit: no mirror sync, no cache tick, no
+            // allocation, and `ran == false` distinguishes it from a tick that
+            // ran with an empty contact set.
+            return;
+        }
+        self.report.bodies = bodies;
+        if let Err(failure) = self.check_budget(SdfPhysicsBudgetKind::Bodies, bodies as u64) {
+            self.fail(failure);
+            return;
+        }
+        if let Err(error) = self.rebuild_if_needed() {
+            self.fail(error);
+            return;
+        }
+        self.sync_mirror();
+
+        if let Err(failure) = self.generate(terrain) {
+            self.fail(failure);
+            return;
+        }
+        if let Err(failure) = self.solve() {
+            self.abort_tick();
+            self.fail(failure);
+            return;
+        }
+        self.build_writeback();
+        if let Err(error) = self.cache.end_tick() {
+            self.writeback.clear();
+            self.fail(SdfPhysicsFailure::Cache(error));
+            return;
+        }
+        self.report.ran = true;
+        self.report.rebuilds = self.rebuilds;
+        self.report.applied = 0;
+        self.report.skipped = 0;
+    }
+
+    /// Records a failure and stops the tick.
+    fn fail(&mut self, failure: SdfPhysicsFailure) {
+        self.report.failure = Some(failure);
+        self.report.ran = false;
+        self.writeback.clear();
+    }
+
+    /// Rejects a measured count above its ceiling.
+    fn check_budget(
+        &self,
+        kind: SdfPhysicsBudgetKind,
+        required: u64,
+    ) -> Result<(), SdfPhysicsFailure> {
+        let limit = match kind {
+            SdfPhysicsBudgetKind::Bodies => self.config.budget.max_bodies,
+            SdfPhysicsBudgetKind::Contacts => self.config.budget.max_contacts,
+            SdfPhysicsBudgetKind::Queries => self.config.budget.max_queries,
+            SdfPhysicsBudgetKind::Work => self.config.budget.max_work,
+        };
+        if required > limit {
+            return Err(SdfPhysicsFailure::BudgetExceeded {
+                kind,
+                required,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the mirror world when the extracted body set changed.
+    ///
+    /// The mirror is only rebuilt on a scene change, so a steady scene keeps
+    /// its warm-start impulses and its sleep timers across ticks. A rebuild
+    /// resets both, which is the honest outcome: body handles are rank-based,
+    /// so a changed body set invalidates every cached contact key anyway.
+    fn rebuild_if_needed(&mut self) -> Result<(), SdfPhysicsFailure> {
+        let unchanged =
+            self.signature.len() == self.bodies.len()
+                && self.signature.iter().zip(self.bodies.iter()).all(
+                    |((entity, signature), body)| {
+                        *entity == body.entity && *signature == signature_of(body)
+                    },
+                );
+        if unchanged {
+            return Ok(());
+        }
+        let mut cache =
+            SdfContactCache::new(self.config.limits, self.config.solver, self.config.material)
+                .map_err(SdfPhysicsFailure::Cache)?;
+        cache
+            .set_sleep_config(self.config.sleep)
+            .map_err(SdfPhysicsFailure::Cache)?;
+        let mut mirror = PhysicsWorld::new(WorldConfig::with_gravity(Vec3::from_array(
+            self.config.gravity,
+        )));
+        self.handles.clear();
+        self.handles.reserve(self.bodies.len());
+        for body in &self.bodies {
+            let position = Vec3::from_array(body.state.position);
+            let mut description = if body.rigid.is_immovable() {
+                BodyDesc::static_at(position)
+            } else {
+                BodyDesc::dynamic_at(position).with_mass_properties(MassProperties {
+                    inv_mass: body.rigid.inv_mass,
+                    inv_inertia: Vec3::from_array(body.rigid.inv_inertia),
+                })
+            };
+            description.orientation = Quat::from_xyzw(
+                body.state.orientation[0],
+                body.state.orientation[1],
+                body.state.orientation[2],
+                body.state.orientation[3],
+            );
+            description.linear_velocity = Vec3::from_array(body.state.linear_velocity);
+            description.angular_velocity = Vec3::from_array(body.state.angular_velocity);
+            description.linear_damping = body.rigid.linear_damping;
+            description.angular_damping = body.rigid.angular_damping;
+            self.handles.push(mirror.spawn(description));
+        }
+        self.signature.clear();
+        self.signature.extend(
+            self.bodies
+                .iter()
+                .map(|body| (body.entity, signature_of(body))),
+        );
+        self.world = mirror;
+        self.cache = cache;
+        self.rebuilds = self.rebuilds.saturating_add(1);
+        Ok(())
+    }
+
+    /// Integrates one fixed step of gravity and copies the result into the mirror.
+    ///
+    /// Sleeping bodies and immovable bodies are not integrated: freezing a
+    /// sleeping body is what keeps it from sinking while the solver skips it.
+    /// Their authored pose and velocity are still copied, so a host that wakes
+    /// one by setting a velocity, or by teleporting it, is observed by the
+    /// wake pass of the very same tick.
+    fn sync_mirror(&mut self) {
+        let gravity = Vec3::from_array(self.config.gravity);
+        let dt = self.config.dt;
+        for (index, body) in self.bodies.iter().enumerate() {
+            let Some(handle) = self.handles.get(index).copied() else {
+                continue;
+            };
+            let state: SdfBodyState = body.state;
+            self.world.bodies.set_orientation(
+                handle,
+                Quat::from_xyzw(
+                    state.orientation[0],
+                    state.orientation[1],
+                    state.orientation[2],
+                    state.orientation[3],
+                ),
+            );
+            self.world
+                .bodies
+                .set_angular_velocity(handle, Vec3::from_array(state.angular_velocity));
+            let authored_position = Vec3::from_array(state.position);
+            let authored_velocity = Vec3::from_array(state.linear_velocity);
+            if body.rigid.is_immovable() || self.cache.is_sleeping(handle) {
+                self.world.bodies.set_position(handle, authored_position);
+                self.world
+                    .bodies
+                    .set_linear_velocity(handle, authored_velocity);
+            } else {
+                let velocity = authored_velocity + gravity * dt;
+                self.world.bodies.set_linear_velocity(handle, velocity);
+                self.world
+                    .bodies
+                    .set_position(handle, authored_position + velocity * dt);
+            }
+        }
+    }
+
+    /// Builds the pair descriptors and runs both narrow-phase channels.
+    fn generate(&mut self, terrain: Option<&SdfPhysicsTerrain>) -> Result<(), SdfPhysicsFailure> {
+        if let Err(error) = self.cache.begin_tick() {
+            return Err(SdfPhysicsFailure::Cache(error));
+        }
+        match self.generate_channels(terrain) {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                self.abort_tick();
+                Err(failure)
+            }
+        }
+    }
+
+    /// Runs pair generation, terrain generation, and the pre-solve ceilings.
+    fn generate_channels(
+        &mut self,
+        terrain: Option<&SdfPhysicsTerrain>,
+    ) -> Result<(), SdfPhysicsFailure> {
+        let terrain_rank = match terrain {
+            Some(set) => match self.bodies.iter().position(|body| body.entity == set.body) {
+                Some(rank) => Some(rank),
+                None => return Err(SdfPhysicsFailure::TerrainBodyMissing { entity: set.body }),
+            },
+            None => None,
+        };
+        self.build_pairs(terrain_rank)?;
+        let mut queries = 0u64;
+        let mut work = 0u64;
+        if !self.pairs.is_empty() {
+            let limits = SdfPairBatchLimits::new(
+                self.pairs.len(),
+                4,
+                self.config.limits.max_contacts,
+                usize::MAX,
+            );
+            let mut batch = SdfPairContactBatch::new(&self.pairs, None, limits)
+                .map_err(SdfPhysicsFailure::PairBatch)?;
+            let report = self
+                .cache
+                .generate_pairs(&mut batch, &self.world)
+                .map_err(SdfPhysicsFailure::Pair)?;
+            self.report.pairs = report.pairs;
+            queries = queries.saturating_add(report.pairs as u64);
+        }
+        if let (Some(set), Some(rank)) = (terrain, terrain_rank) {
+            let Some(body_a) = self.handles.get(rank).copied() else {
+                return Err(SdfPhysicsFailure::TerrainBodyMissing { entity: set.body });
+            };
+            self.terrain_bodies.clear();
+            for (index, body) in self.bodies.iter().enumerate() {
+                if index == rank {
+                    continue;
+                }
+                let Some(handle) = self.handles.get(index).copied() else {
+                    continue;
+                };
+                self.terrain_bodies
+                    .push(SdfTerrainBody::new(handle, pair_shape(body.shape)));
+            }
+            if !self.terrain_bodies.is_empty() && !set.indices.is_empty() {
+                let triangles =
+                    SdfTerrainTriangles::new(&set.positions, &set.normals, &set.indices)
+                        .map_err(SdfPhysicsFailure::TerrainBatch)?;
+                let limits = SdfTerrainBatchLimits::new(
+                    self.terrain_bodies.len(),
+                    set.indices.len(),
+                    4,
+                    self.config.limits.max_contacts,
+                    usize::MAX,
+                    set.positions.len(),
+                    usize::MAX,
+                );
+                let mut batch = SdfTerrainContactBatch::new(
+                    body_a,
+                    triangles,
+                    &[],
+                    self.terrain_bodies.clone(),
+                    limits,
+                )
+                .map_err(SdfPhysicsFailure::TerrainBatch)?;
+                let report = self
+                    .cache
+                    .generate_terrain(&mut batch, &self.world)
+                    .map_err(SdfPhysicsFailure::Terrain)?;
+                queries = queries.saturating_add(report.queries as u64);
+                work = work.saturating_add(report.work as u64);
+            }
+        }
+        let contacts = self.cache.contacts().len();
+        self.report.contacts = contacts;
+        self.report.queries = queries;
+        self.check_budget(SdfPhysicsBudgetKind::Contacts, contacts as u64)?;
+        self.check_budget(SdfPhysicsBudgetKind::Queries, queries)?;
+        self.check_budget(SdfPhysicsBudgetKind::Work, work)?;
+        self.report.work = work;
+        Ok(())
+    }
+
+    /// Builds one descriptor per unordered body pair, skipping wasted pairs.
+    fn build_pairs(&mut self, terrain_rank: Option<usize>) -> Result<(), SdfPhysicsFailure> {
+        self.pairs.clear();
+        for left in 0..self.bodies.len() {
+            if Some(left) == terrain_rank {
+                continue;
+            }
+            for right in (left + 1)..self.bodies.len() {
+                if Some(right) == terrain_rank {
+                    continue;
+                }
+                let first = &self.bodies[left];
+                let second = &self.bodies[right];
+                if first.rigid.is_immovable() && second.rigid.is_immovable() {
+                    continue;
+                }
+                let Some(body_a) = self.handles.get(left).copied() else {
+                    continue;
+                };
+                let Some(body_b) = self.handles.get(right).copied() else {
+                    continue;
+                };
+                let required = self.pairs.len() as u64 + 1;
+                self.check_budget(SdfPhysicsBudgetKind::Queries, required)?;
+                self.pairs.push(SdfPairDescriptor {
+                    body_a,
+                    body_b,
+                    shape_a: pair_shape(first.shape),
+                    shape_b: pair_shape(second.shape),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes a tick that failed part-way so the cache stays usable.
+    fn abort_tick(&mut self) {
+        if self.cache.is_tick_open() {
+            let _ = self.cache.end_tick();
+        }
+    }
+
+    /// Runs the solver and enforces the work ceiling before any write-back.
+    fn solve(&mut self) -> Result<(), SdfPhysicsFailure> {
+        let report = self
+            .cache
+            .solve(&mut self.world, self.config.dt)
+            .map_err(SdfPhysicsFailure::Cache)?;
+        let work = self.report.work.saturating_add(report.work);
+        self.check_budget(SdfPhysicsBudgetKind::Work, work)?;
+        self.report.work = work;
+        self.report.contacts = self.cache.contacts().len();
+        self.report.sleeping = report.sleep.sleeping;
+        self.report.fell_asleep = report.sleep.fell_asleep;
+        self.report.woke = report.sleep.woke;
+        self.report.quiet_ticks_max = report.sleep.quiet_ticks_max;
+        Ok(())
+    }
+
+    /// Resolves the whole write-back table from the post-solve mirror.
+    fn build_writeback(&mut self) {
+        self.writeback.clear();
+        for (index, body) in self.bodies.iter().enumerate() {
+            let Some(handle) = self.handles.get(index).copied() else {
+                continue;
+            };
+            let (Some(position), Some(orientation), Some(linear), Some(angular)) = (
+                self.world.bodies.position(handle),
+                self.world.bodies.orientation(handle),
+                self.world.bodies.linear_velocity(handle),
+                self.world.bodies.angular_velocity(handle),
+            ) else {
+                continue;
+            };
+            self.writeback.push(SdfBodyWriteback {
+                entity: body.entity,
+                position: position.to_array(),
+                orientation: orientation.to_array(),
+                linear_velocity: linear.to_array(),
+                angular_velocity: angular.to_array(),
+                sleeping: self.cache.is_sleeping(handle),
+            });
+        }
+    }
+}
+
+/// Maps an ECS collision shape onto the bridge's pair shape.
+fn pair_shape(shape: SdfColliderShape) -> SdfPairShape {
+    match shape {
+        SdfColliderShape::OrientedBox { half_extents_mm } => SdfPairShape::Box { half_extents_mm },
+        SdfColliderShape::SphereBatch { radius_mm } => SdfPairShape::Sphere { radius_mm },
+        SdfColliderShape::Capsule {
+            half_segment_mm,
+            radius_mm,
+        } => SdfPairShape::Capsule {
+            half_segment_mm,
+            radius_mm,
+        },
+    }
+}

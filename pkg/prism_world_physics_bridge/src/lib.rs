@@ -10,8 +10,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod ecs;
 mod sdf;
 
+pub use ecs::{
+    install_physics_schedule, sdf_physics_commit_system, sdf_physics_step_system,
+    sdf_physics_writeback_system, SdfBodySignature, SdfBodyState, SdfBodyWriteback,
+    SdfColliderShape, SdfExtractError, SdfExtractPass, SdfExtractedBody, SdfPhysicsBudget,
+    SdfPhysicsBudgetKind, SdfPhysicsCapacities, SdfPhysicsCommitBarrier, SdfPhysicsConfig,
+    SdfPhysicsError, SdfPhysicsFailure, SdfPhysicsRuntime, SdfPhysicsSet, SdfPhysicsTerrain,
+    SdfPhysicsTickReport, SdfRigidBody, SdfSleepFlag,
+};
 pub use sdf::{
     box_box_contacts, box_capsule_contacts, box_sphere_contacts, capsule_box_contacts,
     capsule_capsule_contacts, capsule_sphere_contacts, endpoint_contacts, sphere_box_contacts,

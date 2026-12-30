@@ -16,6 +16,7 @@ prism_physics_core = { path = "../prism_physics_core" }
 prism_physics_gpu = { path = "../prism_physics_gpu" }
 prism_world_residency = { path = "../prism_world_residency" }
 prism_world_terrain = { path = "../prism_world_terrain" }
+prism_ecs = { path = "../prism_ecs" }
 glam = { version = "0.33.2", default-features = false, features = ["std"] }
 
 [lints]
@@ -69,3 +70,11 @@ name = "sdf_rebake_task"
 path = "text/integration/sdf_rebake_task_bench.rs"
 harness = false
 required-features = ["tasks"]
+
+[[test]]
+name = "sdf_ecs_systems"
+path = "text/unit/sdf_ecs_systems.rs"
+
+[[test]]
+name = "sdf_ecs_schedule"
+path = "text/integration/sdf_ecs_schedule.rs"
