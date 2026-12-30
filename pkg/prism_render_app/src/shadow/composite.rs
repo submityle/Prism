@@ -549,6 +549,13 @@ pub struct ShadowFramePlan {
     /// occupied layers are not contiguous. Use [`Self::layer_count`] to size
     /// the map and [`Self::occupied_layer_count`] to count the passes.
     pub layer_count: u32,
+    /// Area lights that asked for a shadow this frame, before the top-k cap.
+    ///
+    /// The difference against the slot count is the number of lights that fell
+    /// back to the scalar `visibility` term: it is reported rather than hidden,
+    /// because "this light is unshadowed" is a decision the artist should be
+    /// able to see in `explain`.
+    pub area_candidates: u32,
     /// One bit per occupied array layer, indexed by layer.
     ///
     /// A layer is occupied when a cascade or an area light was fitted into it;
@@ -569,6 +576,7 @@ impl ShadowFramePlan {
             last_fit_error: None,
             layer_count: 0,
             layer_mask: 0,
+            area_candidates: 0,
         }
     }
 
@@ -754,10 +762,12 @@ impl ShadowFramePolicy {
         let mut top_index = [0_usize; AREA_SHADOW_SLOTS];
         let mut top_importance = [f32::NEG_INFINITY; AREA_SHADOW_SLOTS];
         let mut top_count = 0_usize;
+        let mut area_candidates = 0u32;
         for (index, light) in areas.iter().enumerate() {
             if !light.cast_shadows {
                 continue;
             }
+            area_candidates = area_candidates.saturating_add(1);
             let importance = if light.importance.is_finite() {
                 light.importance
             } else {
@@ -830,6 +840,7 @@ impl ShadowFramePolicy {
             last_fit_error: last_failure,
             layer_count: cascade_layers.max(area_extent),
             layer_mask,
+            area_candidates,
         }
     }
 }
@@ -884,6 +895,9 @@ pub struct ShadowDiagnostics {
     pub layer_passes: u32,
     /// Area-light layers that hold a rendered map this frame.
     pub area_slots: u32,
+    /// Area lights that asked for a shadow but lost the slot cap, i.e. the
+    /// lights that silently fall back to the scalar `visibility` term.
+    pub area_refused: u32,
     /// Number of directional lights whose fit failed this frame.
     pub fit_failures: u32,
     /// The last fit failure, if any.
@@ -906,6 +920,7 @@ impl Default for ShadowDiagnostics {
             layer_count: 0,
             layer_passes: 0,
             area_slots: 0,
+            area_refused: 0,
             fit_failures: 0,
             last_fit_error: None,
             composite_bound_to_fallback: true,
@@ -927,6 +942,9 @@ impl ShadowDiagnostics {
             layer_count: plan.layer_count,
             layer_passes: plan.occupied_layer_count(),
             area_slots: plan.uniforms.area_slot_count(),
+            area_refused: plan
+                .area_candidates
+                .saturating_sub(plan.uniforms.area_slot_count()),
             fit_failures: plan.fit_failures,
             last_fit_error: plan.last_fit_error,
             ..Self::default()
@@ -943,7 +961,8 @@ impl ShadowDiagnostics {
         let _ = write!(
             summary,
             "shadow fallback={} sets={} cascades={} res={} layers={} passes={} area_slots={} \
-             fit_failures={} composite_fallback={} caster_draws={} caster_skipped={}",
+             area_refused={} fit_failures={} composite_fallback={} caster_draws={} \
+             caster_skipped={}",
             self.fallback,
             self.cascade_sets,
             self.cascades,
@@ -951,6 +970,7 @@ impl ShadowDiagnostics {
             self.layer_count,
             self.layer_passes,
             self.area_slots,
+            self.area_refused,
             self.fit_failures,
             self.composite_bound_to_fallback,
             self.caster_draws,
@@ -1587,6 +1607,18 @@ mod tests {
             let expected = AREA_SHADOW_SLOTS * 2 - 1 - order;
             assert_eq!(slot.light_index as usize, expected);
         }
+        // The lights that lost the cap are counted, not silently dropped: the
+        // number is what tells an artist why their sixteenth light has no
+        // shadow while the fifteenth does.
+        assert_eq!(plan.area_candidates as usize, AREA_SHADOW_SLOTS * 2);
+        let diagnostics = ShadowDiagnostics::from_plan(&plan);
+        assert_eq!(diagnostics.area_slots as usize, AREA_SHADOW_SLOTS);
+        assert_eq!(diagnostics.area_refused as usize, AREA_SHADOW_SLOTS);
+        assert!(
+            diagnostics.summary().contains("area_refused=8"),
+            "{}",
+            diagnostics.summary()
+        );
     }
 
     #[test]
