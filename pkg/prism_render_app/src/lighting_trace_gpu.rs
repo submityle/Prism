@@ -198,8 +198,28 @@ pub enum GiCandidateReferenceError {
     RadianceCountMismatch { expected: usize, actual: usize },
     /// Outgoing radiance contains a negative or non-finite channel.
     InvalidRadiance(usize),
+    /// The incident-light publication is unavailable or fails its own validation.
+    InvalidIncidentLighting(TraceGpuError),
+    /// The hit-albedo table does not cover every packed triangle.
+    IncidentAlbedoCountMismatch { expected: usize, actual: usize },
+    /// A hit albedo contains a negative or non-finite channel.
+    InvalidIncidentAlbedo(usize),
     /// The packed BVH failed validation.
     InvalidScene(TraceGpuError),
+}
+
+/// Analytic incident light sampled at secondary hit points, plus the diffuse
+/// albedo of the surfaces those hit points belong to.
+///
+/// `albedo` is indexed by packed triangle record index, matching
+/// `outgoing_radiance`: a scene without a material table can still exercise the
+/// incident term by giving one diffuse albedo per packed triangle.
+#[derive(Clone, Copy, Debug)]
+pub struct GiHitIncident<'a> {
+    /// Diffuse albedo of the hit surface, one entry per packed triangle.
+    pub albedo: &'a [[f32; 3]],
+    /// Published analytic scene lights, sampled at the hit point.
+    pub lighting: NativeGiIncidentLighting<'a>,
 }
 
 /// Builds one solid-angle-measure RIS proposal batch per surface from trace results.
@@ -219,6 +239,146 @@ pub fn build_gi_candidates_reference(
     frame_index: u64,
     outgoing_radiance: &[[f32; 3]],
 ) -> Result<Vec<Vec<LightingGiCandidateInput>>, GiCandidateReferenceError> {
+    build_gi_candidates_reference_inner(
+        scene,
+        rays,
+        hits,
+        surfaces,
+        stable_surface_ids,
+        frame_index,
+        outgoing_radiance,
+        None,
+    )
+}
+
+/// [`build_gi_candidates_reference`] with the analytic incident term at every
+/// secondary hit included in the candidate radiance.
+///
+/// The candidate radiance becomes the hit point's one-bounce outgoing radiance
+/// `Le + albedo_hit/π · Σ_i E_i · max(N_hit·L_i, 0) · visibility_i`, where `Le`
+/// is the same `outgoing_radiance` table the emission-only reference takes and
+/// the sum is [`gi_incident_diffuse_radiance`]. Without `incident`, the emission
+/// -only reference stays bit-identical: it measures "light leaving the hit
+/// triangle on its own", never the light arriving at it.
+pub fn build_gi_candidates_reference_with_incident(
+    scene: &PackedTraceScene,
+    rays: &[TraceRay],
+    hits: &[TraceHit],
+    surfaces: &[LightingSurfaceInput],
+    stable_surface_ids: &[u64],
+    frame_index: u64,
+    outgoing_radiance: &[[f32; 3]],
+    incident: &GiHitIncident<'_>,
+) -> Result<Vec<Vec<LightingGiCandidateInput>>, GiCandidateReferenceError> {
+    build_gi_candidates_reference_inner(
+        scene,
+        rays,
+        hits,
+        surfaces,
+        stable_surface_ids,
+        frame_index,
+        outgoing_radiance,
+        Some(incident),
+    )
+}
+
+/// One-bounce diffuse response of a secondary hit point to the published
+/// analytic scene lights.
+///
+/// `albedo/π · Σ_i E_i · max(N_hit·L_i, 0) · visibility_i`, evaluated in the
+/// same order and with the same constants as the GPU evaluator and the direct
+/// lane: directionals contribute `illuminance` along their normalized
+/// `direction_to_light`; punctuals/spots contribute
+/// `intensity / max(d², 1e-4)` scaled by the range window
+/// `(1 - min(d²/range², 1)²)²` and, for spots, by `cone²` of
+/// `clamp(dot(spot_direction, -L), 0, 1)` scaled by `spot_scale` and offset.
+/// Area lights are rejected upstream by [`NativeGiIncidentLighting::validate`]
+/// and stay rejected here rather than silently contributing zero.
+pub fn gi_incident_diffuse_radiance(
+    albedo: [f32; 3],
+    position: [f32; 3],
+    normal: [f32; 3],
+    lighting: &NativeGiIncidentLighting<'_>,
+) -> Result<[f32; 3], TraceGpuError> {
+    if !albedo.into_iter().all(|v| v.is_finite() && v >= 0.0) {
+        return Err(TraceGpuError::InvalidIncidentLighting);
+    }
+    let inputs = match lighting {
+        NativeGiIncidentLighting::Analytic(inputs) => *inputs,
+        NativeGiIncidentLighting::Unavailable => {
+            return Err(TraceGpuError::IncidentLightingUnavailable);
+        }
+        #[cfg(test)]
+        NativeGiIncidentLighting::UnitNormalProbe => {
+            return Err(TraceGpuError::IncidentLightingUnavailable);
+        }
+    };
+    lighting.validate()?;
+    let mut irradiance = [0.0_f32; 3];
+    for light in &inputs.directionals {
+        let length = dot(light.direction_to_light, light.direction_to_light).sqrt();
+        let direction = mul(light.direction_to_light, length.recip());
+        let cosine = dot(normal, direction).max(0.0);
+        // `E = illuminance * visibility` first, then `E * cos`: the composite
+        // lane publishes `E` and multiplies the cosine inside the BSDF, and
+        // regrouping that product moves the last bits.
+        let illuminance = mul(light.illuminance, light.visibility);
+        for channel in 0..3 {
+            irradiance[channel] += illuminance[channel] * cosine;
+        }
+    }
+    for light in &inputs.punctuals {
+        let delta = [
+            light.position[0] - position[0],
+            light.position[1] - position[1],
+            light.position[2] - position[2],
+        ];
+        let distance_squared = dot(delta, delta);
+        if distance_squared <= 1.0e-8 {
+            // Coincident light and hit point: no defined direction.
+            return Err(TraceGpuError::InvalidIncidentLighting);
+        }
+        let direction = mul(delta, distance_squared.sqrt().recip());
+        let mut attenuation = distance_squared.max(1.0e-4).recip();
+        if light.range > 0.0 {
+            let ratio = (distance_squared / (light.range * light.range)).min(1.0);
+            let window = (1.0 - ratio * ratio).max(0.0);
+            attenuation *= window * window;
+        }
+        if light.spot_scale != 0.0 {
+            let cone = (dot(light.direction, [-direction[0], -direction[1], -direction[2]])
+                * light.spot_scale
+                + light.spot_offset)
+                .clamp(0.0, 1.0);
+            attenuation *= cone * cone;
+        }
+        let cosine = dot(normal, direction).max(0.0);
+        // Same grouping as `punctual_attenuation` in `lighting_gpu.rs`, which
+        // folds visibility into the attenuation before the BSDF sees `E`.
+        let attenuation = attenuation * light.visibility;
+        for channel in 0..3 {
+            irradiance[channel] += light.intensity[channel] * attenuation * cosine;
+        }
+    }
+    let pi = core::f32::consts::PI;
+    Ok([
+        albedo[0] * irradiance[0] / pi,
+        albedo[1] * irradiance[1] / pi,
+        albedo[2] * irradiance[2] / pi,
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gi_candidates_reference_inner(
+    scene: &PackedTraceScene,
+    rays: &[TraceRay],
+    hits: &[TraceHit],
+    surfaces: &[LightingSurfaceInput],
+    stable_surface_ids: &[u64],
+    frame_index: u64,
+    outgoing_radiance: &[[f32; 3]],
+    incident: Option<&GiHitIncident<'_>>,
+) -> Result<Vec<Vec<LightingGiCandidateInput>>, GiCandidateReferenceError> {
     scene
         .validate()
         .map_err(GiCandidateReferenceError::InvalidScene)?;
@@ -231,6 +391,23 @@ pub fn build_gi_candidates_reference(
             expected: triangle_count,
             actual: outgoing_radiance.len(),
         });
+    }
+    if let Some(incident) = incident {
+        incident
+            .lighting
+            .validate()
+            .map_err(GiCandidateReferenceError::InvalidIncidentLighting)?;
+        if incident.albedo.len() != triangle_count {
+            return Err(GiCandidateReferenceError::IncidentAlbedoCountMismatch {
+                expected: triangle_count,
+                actual: incident.albedo.len(),
+            });
+        }
+        for (index, albedo) in incident.albedo.iter().enumerate() {
+            if !albedo.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                return Err(GiCandidateReferenceError::InvalidIncidentAlbedo(index));
+            }
+        }
     }
     if surfaces.is_empty()
         || surfaces.len() != stable_surface_ids.len()
@@ -417,7 +594,20 @@ pub fn build_gi_candidates_reference(
                 if !attributes.tangent.into_iter().all(f32::is_finite) {
                     return Err(GiCandidateReferenceError::InvalidHitAttributes(ray_index));
                 }
-                let radiance = outgoing_radiance[triangle];
+                let mut radiance = outgoing_radiance[triangle];
+                if let Some(incident) = incident {
+                    let term = gi_incident_diffuse_radiance(
+                        incident.albedo[triangle],
+                        position,
+                        attributes.shading_normal,
+                        &incident.lighting,
+                    )
+                    .map_err(GiCandidateReferenceError::InvalidIncidentLighting)?;
+                    radiance = add(radiance, term);
+                    if !radiance.into_iter().all(|v| v.is_finite() && v >= 0.0) {
+                        return Err(GiCandidateReferenceError::InvalidRadiance(triangle));
+                    }
+                }
                 candidate.radiance = radiance;
                 candidate.visibility = 1.0;
                 let primary_normal = normalize(surface.normal);
@@ -4525,6 +4715,9 @@ mod tests {
     }
     mod incident_lighting_tests {
         include!("../text/unit/gi_incident_lighting.rs");
+    }
+    mod gi_incident_reference_tests {
+        include!("../text/unit/gi_incident_reference.rs");
     }
     mod packed_scene_tests {
         include!("../text/unit/lighting_trace_packed_scene.rs");
