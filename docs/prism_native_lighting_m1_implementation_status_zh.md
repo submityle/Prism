@@ -788,3 +788,38 @@ P3 的常见做法是"temporal 之后跑一个全屏滤波 pass，写一张全�
 
 - cell 模式下 composite 的读放大明显：4 tap × 3 张 position + 1 张 normal + GI 读数，外加每像素 2 个切向探针 ≈ 22 次 load/px。默认材质模式不受影响（第一行就返回）。若要压成本：探针可降为单轴，或把切向上限改成"到本 cell 中心的距离"（一次 load 就够）。
 - 没有几何楔体夹具：45° 用例是解析平面上的等距采样（法线与 z 跨度都是真的），因为测试夹具不建几何。它覆盖了旧门失效的充要条件，但不覆盖"自遮挡边界"的真实投影。
+
+## 26. 2026-12-30 检查点（十六）：区域光在每一条 incident 读取路径上都可见
+
+`ddf8c3f062` 把区域光接进了 builtin 材质的 GI 击点直射，但同时承认了三处"同一次发布、两条读取路径不一致"的洞。两笔提交 `db729b3d56`、`56dc01a178` 把它们收口。
+
+### 26.1 三条洞
+
+1. **自定义（registered）程序看不到区域光。** `registered_light` 的计数只有 `dc + pc`，区域行虽然写进了后缀，但对自定义 body 不可见。现在 `native_incident_context` 发布 `lighting.area_count = native_incident_area_count()`，并新增 `registered_area(index)`：按 `row = native_incident_area_base() + index * 28u` 解码，字段与 composite 的区域分支逐字段同构（pos、range=`shape.w`、color、intensity=`radiance.w`、axis_u/half_width、axis_v/half_height、shape、two_sided）。越界（`index >= area_count` 或 `row + 28u > arrayLength`）返回全零 + `shape = 0xffffffff` 的 invalid 记录 ⇒ 贡献恰好为 0，不产生 NaN。
+2. **风格化（NPR）分支没有区域光。** 抽出 `native_incident_area_direct_sample(...) -> DirectLightSample`（非有限、`d2 <= 1e-8`、`source_cosine <= 0` 时返回零照度），NPR 分支用同一个 4-sample 求积驱动 `stylized_direct`，LIT 循环也改用它但**表达式顺序不变**（`energy * (measure * 0.25 * source_cosine / d2)`）。选择"实现"而不是"声明为设计"
+   ——风格化本来就吃直接光，少一类光会让同一场景两套审美的亮度关系错位。
+3. **`lighting_mode = 3` 被折成 1。** `config_mode()` 删除，`with_scene_lighting` 与 `validate` 都用 `self.incident_lighting.mode()`，架构侧 `native_material_evaluator.rs:214` 接受 `1 | 2 | 3`（0/4/`u32::MAX` 仍是 `UnsupportedLightingMode`）。shader 的有效位从"粗粒度类"换成 `abi_mode != mode`，config 类与后缀 header 必须一致 ⇒ 区域行不能再藏在类 1 背后。
+
+### 26.2 无区域光时逐位不变
+
+打包侧零改动：header 仍是 `[MAGIC, mode, dc, pc, ac, 0, 0, 0]`，无区域光时 `mode` 与旧 `config_mode()` 同为 1，config 字与从前相同 ⇒ 上传字节完全一致。shader 侧 `area_count = 0` 让 `registered_area` 走 invalid 早退、两处区域循环 0 次迭代。`incident_mode_names_exactly_the_published_area_capability` 用位级断言把这两件事固定下来：无区域光 `[MAGIC, 1, 2, 2, 0]` 且长度 = `suffix_words(2,2,0)`；带区域光 `[MAGIC, 3, 2, 2, 1]`，且前 `plain.len()` 字节与无区域光版本逐字节相同、总长 +28。
+
+### 26.3 ABI 变更
+
+- 词布局：**不变**（header / stylized / directional 8 词 / punctual 20 词 / area 28 词）。
+- `NativeGiMaterialEvaluatorConfig::lighting_mode` 取值域 `1|2` → `1|2|3`（3 = 携带区域光的 analytic 发布）。
+- 语义收紧：config 现在携带"精确发布类"，必须与后缀 header 相等，"类 1 + header 3"不再合法。
+- 删除 `NativeGiIncidentLighting::config_mode()`（无外部调用者）。
+
+### 26.4 证据
+
+- 自定义程序读区域行：body 累加 `color * intensity * half_width * half_height` 并加 `vec3(1e6)` 哨兵（invalid 记录若被误认有效会立刻暴露）。双矩形场景候选值与解析值差 **0**（`<= 1e-6`）；空场景只剩自发光，哨兵未触发。
+- NPR 区域光对拍：`bands = 4` 让采样点落在 band 分数 0.01/0.19~0.21/0.91（避开 softstep 窗口），与 CPU `evaluate_stylized_direct` 最坏差 **2.9802322e-8**（断言 `<= 1e-6`）；LIT 路径仍是 9.23e-8（界 1e-4），未回归。
+- 定向：`-- incident_lighting` 16/0（297.97s）、`-- gi_incident` 5/0、`-- light_tree` 15/0（186s）、`-- composite_contract_tests` 21/0、`prism_render_architecture -- native_material_evaluator` 6/0。
+
+### 26.5 仍缺
+
+- 区域光是固定 4-sample 求积（与 composite 同口径），没有解析的矩形立体角积分。
+- 击点的区域光**没有阴影射线**，`visibility` 直接取发布值；`shape_kind[1]` 是整数位，半透可见度无法表达（已在测试注释与 §23.3 记过）。
+- 只发布矩形一档：盘形（disk）与线形（capsule）仍未进 incident 后缀。
+- `db729b3d56` 的 message 尾部误带了一行无关文字，按"不 amend"保留，仅在此记录。
