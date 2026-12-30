@@ -823,3 +823,46 @@ P3 的常见做法是"temporal 之后跑一个全屏滤波 pass，写一张全�
 - 击点的区域光**没有阴影射线**，`visibility` 直接取发布值；`shape_kind[1]` 是整数位，半透可见度无法表达（已在测试注释与 §23.3 记过）。
 - 只发布矩形一档：盘形（disk）与线形（capsule）仍未进 incident 后缀。
 - `db729b3d56` 的 message 尾部误带了一行无关文字，按"不 amend"保留，仅在此记录。
+
+## 27. 2026-12-30 检查点（十七）：cell 模式到底贵多少，以及它凭什么默认关
+
+P2/P3 让 GI 有了空间变化，但 cell 模式一直默认关着，理由只有"composite 读放大"这句话。这一节把它换成数字（提交 `b1518adfca`、`249aeee00b`）。
+
+### 27.1 实测（真 Metal，1080p，每次 dispatch 一次 `wait_idle`）
+
+装置：1920×1080 全屏 G-buffer，`GiCellGrid::for_extent(1920, 1080)` = **160×90、cell_size 12、14,400 cell**；同一已 prepare 的帧上 material / cell 交替采样（配对），200 对 × 两轮取中位数与 p95。
+
+| 场景 | material | cell | delta |
+| --- | --- | --- | --- |
+| flat | 64.08 / 61.76 ms | 71.28 / 68.68 ms | **+6.48 / +6.47 ms（+10.5% / +11.0%）** |
+| chequered | 64.58 / 60.72 ms | 71.24 / 66.38 ms | **+6.52 / +6.01 ms（+10.4% / +10.4%）** |
+
+8×8 校准用来量"每次提交的固定主机开销"（canonical 材质快照、执行表、bind group）：2.16 / 2.74 ms，两模式配对差 ≈ 0（−0.013 / −0.035 ms），即该开销对消，上表增量确实来自合成端。
+
+**局限（引用数字时必须带上）**：没有 GPU timer query，报的是"提交 + `wait_idle`"的墙钟，绝对值偏高，只有相对差是结论；跨运行绝对漂移实测 ±10%；夹具把 GI slot 表一次写死、只切 `params.gi`/`counts.x`，因此**只隔离合成端增量**——不含 cell-build pass、不含每帧 4×14,400 = 57,600 条 trace、不含 65,536 槽回读，端到端只会更贵。
+
+### 27.2 每像素 load 算式
+
+- 材质路径：`gi[fallback_slot]` = **1 次 storage read**。
+- cell 路径（改前）：切向探针 2 ×（1 normal + 3 position）= 8 次 texture；4 tap ×（1 normal + 3 position）= 16 次；4 tap × `gi[cell]` + fallback = 5 次 storage ⇒ **24 texture + 5 storage = 29 次/px**；全帧 2,073,600 px ≈ **60.1 M 次 load**。
+
+这就是 +6.4 ms 的唯一来源：两条路径的 identity pass、trace、composite 结构完全相同，唯一变化是两个字节（`params.gi`、`counts.x`）。
+
+### 27.3 只做"位级等价"的优化
+
+两处重排（全合取、无副作用，因此不改结果）：
+
+1. **fallback 惰性读**：入口不再无条件读 `gi[fallback_slot]`，5 个返回点就地读。材质路径仍恰好 1 次，cell 路径解析成功时 0 次。
+2. **邻居法线门前移到 position load 之前**：法线门只需要已经到手的 normal word；被门拒绝的 tap 从 4 次读降到 1 次。
+
+结果：最坏 29 → **28 次/px**，且被拒 tap 的带宽确定性下降。**帧时间收益不可声称**：预期 ≈0.2 ms，而 64 对的噪声底就有 ±1.8 ms。没有做的两条（切向探针改"到 cell 中心距离"、`textureGather` 取邻居 position）都会改数值，属于改语义而不是优化，不做。
+
+位级不变证据（改后）：`-- gi_bilateral` 20/0，默认帧 digest 仍 `8011148701657395269`，同 cell 相邻步进仍 `0.005004883`，断层仍严格 0，45° 面仍生效。
+
+### 27.4 默认关，且不加"自动开"条件
+
+判据（已写进 `plugin.rs` 的 `with_gi_cells` 文档）：**只在 cell 边界在画面上确实可见、且该帧有余量时手动开**。
+
+理由：+6.0~6.5 ms 是结构性的（4 个 cell 中心的 4 次读 + 每像素 8 次切线探针，tap 循环里没有可省的重复 load），且这只是合成端；cell 路线还额外付出 57,600 条 trace + cell-build pass + 回读。6.5 ms 在 1080p 60 fps 的 16.7 ms 预算里占 39%，没有任何"分辨率 / rays_per_cell"条件能让它变成白送。
+
+要让 cell 模式默认开，正确的方向不是找条件，而是**降采样**：cell 数由 `MAX_HOST_TRACE_RAYS`（65,536）而不是像素数决定，所以把 cell 数减半（K=17 → 约 7,200 cell）同时把 upsample 的 tap 从 4 降到 2× 一维，可以把合成端增量压到 3 ms 量级——但那要先证明视觉上没有回退，属下一轮。
