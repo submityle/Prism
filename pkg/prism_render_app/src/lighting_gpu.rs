@@ -1371,6 +1371,7 @@ fn composite_evaluate_program(
                 }
             }
 
+            var area_shadow_budget: u32 = SHADOW_AREA_PIXEL_BUDGET;
             let area_count = min(params.flags.y, 1024u);
             // Area lights come from the same record as the punctuals above, so
             // this loop walks the same token list and keeps only its own table;
@@ -1386,6 +1387,17 @@ fn composite_evaluate_program(
                 let light = lights.areas[index];
                 let measure = area_measure(light);
                 if (!finite(measure) || measure <= 0.0) { continue; }
+                // One shadowed area light per pixel off this budget: the rest keep
+                // their scalar visibility, which is the documented per-pixel cap
+                // rather than a silently wrong shadow.
+                var area_shadow = 1.0;
+                if (area_shadow_budget > 0u) {
+                    let area_slot = shadow_area_slot_index(index);
+                    if (area_slot >= 0) {
+                        area_shadow_budget = area_shadow_budget - 1u;
+                        area_shadow = shadow_area_visibility(index, world_position, frame.normal);
+                    }
+                }
                 for (var sample_index = 0u; sample_index < 4u; sample_index += 1u) {
                     let point = area_sample(light, sample_index);
                     let to_light = point - world_position;
@@ -1402,7 +1414,12 @@ fn composite_evaluate_program(
                     );
                     let channels = composite_evaluate_builtin_npr(surface, frame, sample, npr_modifiers);
                     if (!channels.valid) { return result; }
-                    direct = direct + channels.direct;
+                    // Only the opaque lanes are shadowed: the transmission lobe is
+                    // deliberately left at the artist's `visibility`, because a map of
+                    // one emitter cannot model whether light scattered through the
+                    // surface would have been blocked. `AREA_TRANSMISSION_LOBE_UNSHADOWED`
+                    // names that limitation on the CPU side.
+                    direct = direct + channels.direct * area_shadow;
                 }
             }
         }
@@ -1506,6 +1523,7 @@ fn composite_evaluate_program(
             }
         }
 
+        var area_shadow_budget: u32 = SHADOW_AREA_PIXEL_BUDGET;
         let area_count = min(params.flags.y, 1024u);
         // Principled twin of the NPR area loop.
         let area_visit_count = light_cull_visit_count(pixel, tile_extent, area_count);
@@ -1518,6 +1536,17 @@ fn composite_evaluate_program(
             let light = lights.areas[index];
             let measure = area_measure(light);
             if (!finite(measure) || measure <= 0.0) { continue; }
+            // One shadowed area light per pixel off this budget: the rest keep
+            // their scalar visibility, which is the documented per-pixel cap
+            // rather than a silently wrong shadow.
+            var area_shadow = 1.0;
+            if (area_shadow_budget > 0u) {
+                let area_slot = shadow_area_slot_index(index);
+                if (area_slot >= 0) {
+                    area_shadow_budget = area_shadow_budget - 1u;
+                    area_shadow = shadow_area_visibility(index, world_position, frame.normal);
+                }
+            }
             for (var sample_index = 0u; sample_index < 4u; sample_index += 1u) {
                 let point = area_sample(light, sample_index);
                 let to_light = point - world_position;
@@ -1534,7 +1563,12 @@ fn composite_evaluate_program(
                 );
                 let channels = composite_evaluate_builtin_direct(surface, frame, sample, pre);
                 if (!channels.valid) { return result; }
-                direct = direct + channels.direct;
+                // Only the opaque lanes are shadowed: the transmission lobe is
+                // deliberately left at the artist's `visibility`, because a map of
+                // one emitter cannot model whether light scattered through the
+                // surface would have been blocked. `AREA_TRANSMISSION_LOBE_UNSHADOWED`
+                // names that limitation on the CPU side.
+                direct = direct + channels.direct * area_shadow;
                 transmission = transmission + channels.transmission;
             }
         }

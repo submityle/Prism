@@ -117,6 +117,25 @@ pub const SHADOW_AREA_BLOCKER_RADIUS_TEXELS: f32 = 2.0;
 /// far-field edge, so the kernel stays small and the layer count stays sane.
 pub const SHADOW_AREA_MAX_PCF_TEXELS: f32 = 3.0;
 
+/// Shadowed area lights one pixel may sample before the rest degrade.
+///
+/// Each shadowed area light costs one blocker search plus a 3x3 PCF, so the
+/// budget caps the worst case at four of them per pixel. A light past the
+/// budget keeps its scalar `visibility`: it is lit as if unshadowed, which is
+/// the same degradation as a light that lost the layer lottery.
+pub const SHADOW_AREA_PIXEL_BUDGET: u32 = 4;
+
+/// Whether the transmission lobe of an area light is left unshadowed.
+///
+/// It is, and the reason is not laziness: a depth map of the emitter records
+/// where the direct light was blocked, not whether light that entered the
+/// surface at one point and left at another would have been blocked. The
+/// composite therefore multiplies only the opaque lanes by the area shadow and
+/// keeps the transmission lanes at the artist's `visibility`. This constant
+/// names that limitation so a caller can report it instead of implying a
+/// shadowed transmission term exists.
+pub const AREA_TRANSMISSION_LOBE_UNSHADOWED: bool = true;
+
 /// Slope-scaled depth bias, in shadow-map texels of world depth.
 ///
 /// One and a half texels is the smallest value that removes acne on a surface
@@ -913,6 +932,7 @@ const SHADOW_AREA_GOLDEN_ANGLE: f32 = 0.38196602;
 const SHADOW_AREA_BLOCKER_TAPS: u32 = 5u;
 const SHADOW_AREA_BLOCKER_RADIUS_TEXELS: f32 = 2.0;
 const SHADOW_AREA_MAX_PCF_TEXELS: f32 = 3.0;
+const SHADOW_AREA_PIXEL_BUDGET: u32 = 4u;
 
 @group(3) @binding(0) var<uniform> shadow_uniforms: ShadowUniforms;
 @group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 24>;
@@ -986,6 +1006,123 @@ fn shadow_visibility(
         for (var x = -SHADOW_PCF_RADIUS; x <= SHADOW_PCF_RADIUS; x += 1) {
             let offset = vec2<f32>(f32(x), f32(y)) * texel;
             sum = sum + shadow_compare(uv_depth.xy + offset, layer, depth);
+        }
+    }
+    return sum / 9.0;
+}
+
+// ---------------------------------------------------------------------------
+// Area-light maps (group 3, the layers after the cascades).
+//
+// An area map is orthographic down the emitter's emission axis with its near
+// plane on the emitter, so `depth * depth_span` is the distance from that plane
+// and the penumbra follows from the receiver-to-blocker distance alone. Every
+// fallback still yields 1.0: a light without a layer keeps its scalar
+// `visibility` instead of a shadow that cannot see it.
+// ---------------------------------------------------------------------------
+fn shadow_area_slot_index(light_index: u32) -> i32 {
+    let count = (shadow_uniforms.flags & SHADOW_AREA_COUNT_MASK) >> SHADOW_AREA_COUNT_SHIFT;
+    var slot = 0u;
+    loop {
+        if (slot >= count) { return -1; }
+        let entry = shadow_uniforms.areas[slot];
+        if (entry.enabled > 0.5 && entry.light_index == light_index) {
+            return i32(slot);
+        }
+        slot = slot + 1u;
+    }
+    return -1;
+}
+
+// One stored depth, clamped to the map. The area path loads texels instead of
+// using the comparison sampler so the blocker search, the PCF and the CPU
+// mirror in `shadow::area_reference` all evaluate the same arithmetic.
+fn shadow_area_depth(uv: vec2<f32>, layer: i32) -> f32 {
+    let resolution = i32(max(shadow_uniforms.resolution, 1u));
+    let coord = clamp(
+        vec2<i32>(uv * f32(resolution)),
+        vec2<i32>(0),
+        vec2<i32>(resolution - 1),
+    );
+    return textureLoad(shadow_map, coord, layer, 0);
+}
+
+// `1.0` when the receiver is not behind the stored depth: the comparison
+// sampler's `LessEqual`, spelled out because the area path reads texels.
+fn shadow_area_compare(uv: vec2<f32>, layer: i32, depth: f32, inside: bool) -> f32 {
+    if (!inside) { return 1.0; }
+    return select(0.0, 1.0, shadow_area_depth(uv, layer) >= depth);
+}
+
+// Visibility of `world_position` from one area light, `1.0` when that light has
+// no layer (`light_index` is the composite table index, so the shader can find
+// its own slot without the light table holding a per-frame slot number).
+fn shadow_area_visibility(
+    light_index: u32,
+    world_position: vec3<f32>,
+    normal: vec3<f32>,
+) -> f32 {
+    let slot_index = shadow_area_slot_index(light_index);
+    if (slot_index < 0) { return 1.0; }
+    let slot = shadow_uniforms.areas[u32(slot_index)];
+    let layer = i32(slot.layer);
+    var offset_position = world_position;
+    if ((shadow_uniforms.flags & SHADOW_FLAG_NORMAL_OFFSET) != 0u) {
+        offset_position = world_position + normal * slot.normal_bias;
+    }
+    let uv_depth = shadow_project(offset_position, shadow_matrices[slot.layer]);
+    if (any(uv_depth < vec3<f32>(0.0)) || any(uv_depth > vec3<f32>(1.0))) {
+        return 1.0;
+    }
+    let texel = 1.0 / f32(max(shadow_uniforms.resolution, 1u));
+    let receiver = uv_depth.z * slot.depth_span;
+    let depth = uv_depth.z - slot.depth_bias;
+    if ((shadow_uniforms.flags & SHADOW_FLAG_PCF) == 0u) {
+        return shadow_area_compare(uv_depth.xy, layer, depth, true);
+    }
+    // Blocker search: the mean distance of the occluders around the receiver.
+    // Only texels in front of the receiver count, so a lit neighbourhood cannot
+    // widen the penumbra.
+    var blocker_sum = 0.0;
+    var blocker_taps = 0.0;
+    let search_radius = SHADOW_AREA_BLOCKER_RADIUS_TEXELS * texel;
+    for (var tap = 0u; tap < SHADOW_AREA_BLOCKER_TAPS; tap += 1u) {
+        // `SHADOW_AREA_GOLDEN_ANGLE` is the golden *fraction*, so a full turn
+        // is what turns consecutive taps into a Vogel spiral over the disc.
+        // Without the turn the first five taps all land on one side of the
+        // receiver, which is a biased blocker search, not a kernel.
+        let angle = f32(tap) * SHADOW_AREA_GOLDEN_ANGLE * 6.2831855;
+        // Square-root radial spacing: equal area per tap instead of crowding
+        // the centre of the disc.
+        let radius = search_radius * sqrt((f32(tap) + 0.5) / f32(SHADOW_AREA_BLOCKER_TAPS));
+        let sample_uv = uv_depth.xy + vec2<f32>(cos(angle), sin(angle)) * radius;
+        if (any(sample_uv < vec2<f32>(0.0)) || any(sample_uv > vec2<f32>(1.0))) { continue; }
+        let stored = shadow_area_depth(sample_uv, layer);
+        if (stored < depth) {
+            blocker_sum = blocker_sum + stored * slot.depth_span;
+            blocker_taps = blocker_taps + 1.0;
+        }
+    }
+    if (blocker_taps <= 0.0) { return 1.0; }
+    let blocker = max(blocker_sum / blocker_taps, 1.0e-4);
+    // Penumbra width: an occluder at distance `blocker` sees the emitter of
+    // radius `r` as `r * (receiver - blocker) / blocker` at the receiver, which
+    // is why a contact shadow is sharp and a distant one is wide.
+    let penumbra_world = slot.emitter_radius * max(receiver - blocker, 0.0) / blocker;
+    let penumbra_texels = clamp(
+        penumbra_world / max(slot.texel_world_size, 1.0e-6),
+        0.0,
+        SHADOW_AREA_MAX_PCF_TEXELS,
+    );
+    // A zero penumbra collapses every tap onto the receiver, so this degrades to
+    // the single comparison rather than to a wider kernel.
+    let step = penumbra_texels * texel / f32(SHADOW_PCF_RADIUS);
+    var sum = 0.0;
+    for (var y = -SHADOW_PCF_RADIUS; y <= SHADOW_PCF_RADIUS; y += 1) {
+        for (var x = -SHADOW_PCF_RADIUS; x <= SHADOW_PCF_RADIUS; x += 1) {
+            let sample_uv = uv_depth.xy + vec2<f32>(f32(x), f32(y)) * step;
+            let inside = all(sample_uv >= vec2<f32>(0.0)) && all(sample_uv <= vec2<f32>(1.0));
+            sum = sum + shadow_area_compare(sample_uv, layer, depth, inside);
         }
     }
     return sum / 9.0;
@@ -1395,14 +1532,25 @@ mod tests {
                 "missing group 3 declaration: {binding}"
             );
         }
-        // Every unavailable path returns the documented unshadowed 1.0. Four
-        // early returns: no cascades, light without a set, past the last split,
-        // and outside the texel rectangle.
+        // Every unavailable path returns the documented unshadowed 1.0: four
+        // for the cascades (no cascades, light without a set, past the last
+        // split, outside the texel rectangle) and four for the area layers (no
+        // layer for this light, outside the slab, no blocker in front, and a
+        // PCF tap outside the map).
         assert_eq!(
             SHADOW_SAMPLING_WGSL.matches("return 1.0;").count(),
-            4,
+            8,
             "each documented fallback must return 1.0"
         );
+        // The area path loads texels instead of using the comparison sampler,
+        // which is what lets the CPU mirror repeat the arithmetic exactly.
+        assert!(SHADOW_SAMPLING_WGSL.contains("textureLoad(shadow_map, coord, layer, 0)"));
+        // The shader's constants must be the Rust ones, not copies that drift.
+        assert!(SHADOW_SAMPLING_WGSL.contains(if SHADOW_AREA_PIXEL_BUDGET == 4 {
+            "const SHADOW_AREA_PIXEL_BUDGET: u32 = 4u;"
+        } else {
+            "unreachable budget"
+        }));
         assert!(SHADOW_SAMPLING_WGSL.contains("textureSampleCompareLevel"));
         assert!(!SHADOW_SAMPLING_WGSL.contains("return 0.0;"));
         // The uniform array stride the shader assumes must match the Rust side.
