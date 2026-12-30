@@ -48,7 +48,7 @@ use super::caster::{
 use super::composite::{
     ShadowDiagnostics, ShadowDirectional, ShadowFallback, ShadowFramePlan, ShadowFramePolicy,
 };
-use super::composite::SHADOW_CASCADE_SLOTS;
+use super::composite::SHADOW_TOTAL_SLOTS;
 use super::map::ShadowMapPool;
 use crate::draw::MeshRecorder;
 use crate::{RenderPhase, RenderQueues};
@@ -65,7 +65,7 @@ pub struct ShadowPrepared {
     /// Per-cascade edge length in texels (`0` when inactive).
     pub resolution: u32,
     /// Single-layer views, indexed by `set * CASCADE_COUNT + cascade`.
-    pub layer_views: [Option<TextureViewId>; SHADOW_CASCADE_SLOTS],
+    pub layer_views: [Option<TextureViewId>; SHADOW_TOTAL_SLOTS],
     /// Structured state for `explain` and telemetry.
     pub diagnostics: ShadowDiagnostics,
 }
@@ -201,7 +201,7 @@ impl ShadowGpuResources {
                 bind_group: pool.bind_group(&plan),
                 texture: pool.texture(),
                 resolution: pool.resolution(),
-                layer_views: [None; SHADOW_CASCADE_SLOTS],
+                layer_views: [None; SHADOW_TOTAL_SLOTS],
                 diagnostics: *pool.diagnostics(),
             };
             state.pool = Some(pool);
@@ -230,8 +230,8 @@ impl ShadowGpuResources {
         };
         casters.upload(queue, &plan);
 
-        let mut layer_views = [None; SHADOW_CASCADE_SLOTS];
-        for layer in 0..plan.layer_count.min(SHADOW_CASCADE_SLOTS as u32) {
+        let mut layer_views = [None; SHADOW_TOTAL_SLOTS];
+        for layer in 0..plan.layer_count.min(SHADOW_TOTAL_SLOTS as u32) {
             layer_views[layer as usize] = pool.layer_view(layer);
         }
         let prepared = ShadowPrepared {

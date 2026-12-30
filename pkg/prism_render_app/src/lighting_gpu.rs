@@ -7499,7 +7499,7 @@ pub(crate) struct LightingGpuPass {
     pub shadow_resolution: u32,
     /// Single-layer attachment views, indexed `set * CASCADE_COUNT + cascade`.
     pub shadow_layer_views:
-        [Option<prism_render_driver::TextureViewId>; crate::shadow::SHADOW_CASCADE_SLOTS],
+        [Option<prism_render_driver::TextureViewId>; crate::shadow::SHADOW_TOTAL_SLOTS],
     pub composite_material_bindless: bool,
     pub composite_bind_group: prism_render_driver::BindGroupId,
     pub lobe_sample_budget: BufferId,
@@ -9199,7 +9199,7 @@ where
             ),
             shadow_texture: None,
             shadow_resolution: 0,
-            shadow_layer_views: [None; crate::shadow::SHADOW_CASCADE_SLOTS],
+            shadow_layer_views: [None; crate::shadow::SHADOW_TOTAL_SLOTS],
             composite_material_bindless: bundle.composite_material_bindless,
             composite_bind_group: bundle.composite_bind_group,
             lobe_sample_budget: bundle.lobe_sample_budget,

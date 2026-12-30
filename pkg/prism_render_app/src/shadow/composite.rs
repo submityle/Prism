@@ -36,17 +36,45 @@ use super::cascade::{
 /// `set * CASCADE_COUNT + cascade`.
 pub const SHADOW_CASCADE_SLOTS: usize = MAX_SHADOW_DIRECTIONALS * CASCADE_COUNT;
 
+/// Maximum number of dedicated area-light layers in the same atlas.
+///
+/// Area lights append their layers *after* the cascade layers, so this budget
+/// is spent on top of [`SHADOW_CASCADE_SLOTS`]. Eight is the smallest number
+/// that lets a room lit by a window plus a few fixtures keep more than one
+/// shadowed emitter: the composite gives each tile only the four nearest
+/// shadowed area lights, so two tiles rarely need the same eight.
+pub const AREA_SHADOW_SLOTS: usize = 8;
+
+/// Total number of array layers the shadow atlas can hold.
+///
+/// Cascade layers come first, area layers after them; the caster pass and the
+/// composite both walk this many layers.
+pub const SHADOW_TOTAL_SLOTS: usize = SHADOW_CASCADE_SLOTS + AREA_SHADOW_SLOTS;
+
 /// Byte stride of one [`ShadowCascadeSlot`] in the uniform block.
 ///
 /// The stride is 32 rather than the 28 bytes of payload so that the slot is a
 /// multiple of 16, which the uniform address space requires of array elements.
 pub const SHADOW_CASCADE_STRIDE: usize = 32;
 
+/// Byte stride of one [`ShadowAreaSlot`] in the uniform block.
+///
+/// Eight `f32` of payload, so 32 bytes already satisfies the 16-byte alignment
+/// rule and no padding field is needed.
+pub const SHADOW_AREA_STRIDE: usize = 32;
+
 /// Byte size of the shadow uniform block.
-pub const SHADOW_UNIFORM_BYTES: usize = 16 + SHADOW_CASCADE_SLOTS * SHADOW_CASCADE_STRIDE;
+///
+/// `16` bytes of header, then the cascade slots, then the area slots.
+pub const SHADOW_UNIFORM_BYTES: usize =
+    16 + SHADOW_CASCADE_SLOTS * SHADOW_CASCADE_STRIDE + AREA_SHADOW_SLOTS * SHADOW_AREA_STRIDE;
 
 /// Number of `mat4x4<f32>` matrices in the storage buffer.
-pub const SHADOW_MATRIX_COUNT: usize = SHADOW_CASCADE_SLOTS;
+///
+/// One per atlas layer: cascade layer `i` is also matrix `i`, and area layer
+/// `l` is matrix `l`, so the caster pass indexes both by array layer and needs
+/// no second table.
+pub const SHADOW_MATRIX_COUNT: usize = SHADOW_TOTAL_SLOTS;
 
 /// Byte stride of one matrix in the storage buffer (column-major `mat4x4`).
 pub const SHADOW_MATRIX_STRIDE: usize = 64;
@@ -56,6 +84,38 @@ pub const SHADOW_FLAG_PCF: u32 = 1;
 
 /// Normal-offset bias is enabled in this frame's uniform block.
 pub const SHADOW_FLAG_NORMAL_OFFSET: u32 = 2;
+
+/// `flags` bit shift of the area-slot count.
+///
+/// The count lives in the spare high half of `flags` rather than in a fifth
+/// header word: the header must stay 16 bytes so that the cascade array keeps
+/// its 16-byte alignment, and turning the header into 32 bytes would spend 16
+/// bytes of uniform budget on padding. `AREA_SHADOW_SLOTS` is 8, so four bits
+/// are enough and the low bits stay free for more flags.
+pub const SHADOW_AREA_COUNT_SHIFT: u32 = 8;
+
+/// Mask of the area-slot count inside `flags`.
+pub const SHADOW_AREA_COUNT_MASK: u32 = 0xf << SHADOW_AREA_COUNT_SHIFT;
+
+/// Golden-ratio fraction used by both the blocker search and the area PCF.
+///
+/// The same constant as [`prism_render_architecture::lighting::shadow_area`]'s
+/// `GOLDEN_ANGLE`; the CPU mirror next to it repeats this value so the two can
+/// be compared sample by sample.
+pub const SHADOW_AREA_GOLDEN_ANGLE: f32 = 0.381_966_02;
+
+/// Number of golden-angle taps the blocker search takes.
+pub const SHADOW_AREA_BLOCKER_TAPS: usize = 5;
+
+/// Texel radius of the blocker search kernel.
+pub const SHADOW_AREA_BLOCKER_RADIUS_TEXELS: f32 = 2.0;
+
+/// Largest penumbra the PCF kernel is allowed to grow to, in texels.
+///
+/// The kernel is a 3x3 grid, so a radius above three texels would undersample
+/// the penumbra and read as banding; the four emitter taps already soften the
+/// far-field edge, so the kernel stays small and the layer count stays sane.
+pub const SHADOW_AREA_MAX_PCF_TEXELS: f32 = 3.0;
 
 /// Slope-scaled depth bias, in shadow-map texels of world depth.
 ///
@@ -106,6 +166,42 @@ pub struct ShadowCascadeSlot {
 }
 
 /// The uniform block bound at `@group(3) @binding(0)` of the composite.
+/// One area light's dedicated atlas layer, as the shader sees it.
+///
+/// The projection is an orthographic view straight down the emitter's own
+/// emission axis, which makes light-space depth *linear*: the shader needs that
+/// to turn a depth difference into a world-space blocker distance without a
+/// division per tap, and the CPU mirror needs it to reproduce the same numbers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct ShadowAreaSlot {
+    /// Array layer holding this emitter's depth map.
+    pub layer: f32,
+    /// `1.0` when the layer was rendered this frame, `0.0` otherwise.
+    pub enabled: f32,
+    /// World size of one texel, for the penumbra radius and normal offset.
+    pub texel_world_size: f32,
+    /// Normalised depth bias at slope one.
+    pub depth_bias: f32,
+    /// World-space normal-offset distance.
+    pub normal_bias: f32,
+    /// Light-space depth of the map's near plane, in world units.
+    pub depth_near: f32,
+    /// Light-space depth spanned by the map, in world units.
+    pub depth_span: f32,
+    /// Emitter radius, which sets how wide the penumbra may grow.
+    pub emitter_radius: f32,
+}
+
+impl ShadowAreaSlot {
+    /// Light-space distance, in world units, of a normalised map depth.
+    #[must_use]
+    pub fn distance_of(&self, depth: f32) -> f32 {
+        self.depth_near + depth * self.depth_span
+    }
+}
+
+/// The uniform block bound at `@group(3) @binding(0)` of the composite.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct ShadowUniforms {
@@ -120,6 +216,9 @@ pub struct ShadowUniforms {
     pub flags: u32,
     /// Cascade slots, `set * CASCADE_COUNT + cascade`.
     pub cascades: [ShadowCascadeSlot; SHADOW_CASCADE_SLOTS],
+    /// Area-light slots, packed in importance order; slot `i`'s matrix and
+    /// layer are named by the slot itself.
+    pub areas: [ShadowAreaSlot; AREA_SHADOW_SLOTS],
 }
 
 impl Default for ShadowUniforms {
@@ -130,6 +229,7 @@ impl Default for ShadowUniforms {
             resolution: 0,
             flags: 0,
             cascades: [ShadowCascadeSlot::default(); SHADOW_CASCADE_SLOTS],
+            areas: [ShadowAreaSlot::default(); AREA_SHADOW_SLOTS],
         }
     }
 }
@@ -153,6 +253,16 @@ impl ShadowUniforms {
                 layer_base: 0.0,
                 _pad: 0.0,
             }; SHADOW_CASCADE_SLOTS],
+            areas: [ShadowAreaSlot {
+                layer: 0.0,
+                enabled: 0.0,
+                texel_world_size: 0.0,
+                depth_bias: 0.0,
+                normal_bias: 0.0,
+                depth_near: 0.0,
+                depth_span: 0.0,
+                emitter_radius: 0.0,
+            }; AREA_SHADOW_SLOTS],
         }
     }
 
@@ -163,6 +273,26 @@ impl ShadowUniforms {
             return None;
         }
         self.cascades.get(set as usize * CASCADE_COUNT + cascade as usize)
+    }
+
+    /// The area slot for `index`, if it holds a rendered layer.
+    #[must_use]
+    pub fn area_slot(&self, index: u32) -> Option<&ShadowAreaSlot> {
+        let slot = self.areas.get(index as usize)?;
+        (slot.enabled > 0.5).then_some(slot)
+    }
+
+    /// Number of area layers this frame filled.
+    #[must_use]
+    pub const fn area_slot_count(&self) -> u32 {
+        (self.flags & SHADOW_AREA_COUNT_MASK) >> SHADOW_AREA_COUNT_SHIFT
+    }
+
+    /// Store the area-layer count in the spare bits of `flags`.
+    pub fn set_area_slot_count(&mut self, count: u32) {
+        debug_assert!(count as usize <= AREA_SHADOW_SLOTS);
+        self.flags = (self.flags & !SHADOW_AREA_COUNT_MASK)
+            | ((count << SHADOW_AREA_COUNT_SHIFT) & SHADOW_AREA_COUNT_MASK);
     }
 }
 
@@ -542,20 +672,42 @@ struct ShadowCascadeSlot {
     _pad: f32,
 };
 
+// One area light's dedicated layer. Light-space depth is linear here (the map
+// is orthographic down the emitter's emission axis), so `depth_near` and
+// `depth_span` turn a normalised depth back into a world distance without a
+// division.
+struct ShadowAreaSlot {
+    layer: f32,
+    enabled: f32,
+    texel_world_size: f32,
+    depth_bias: f32,
+    normal_bias: f32,
+    depth_near: f32,
+    depth_span: f32,
+    emitter_radius: f32,
+};
+
 struct ShadowUniforms {
     directional_count: u32,
     cascade_count: u32,
     resolution: u32,
     flags: u32,
     cascades: array<ShadowCascadeSlot, 16>,
+    areas: array<ShadowAreaSlot, 8>,
 };
 
 const SHADOW_FLAG_PCF: u32 = 1u;
 const SHADOW_FLAG_NORMAL_OFFSET: u32 = 2u;
 const SHADOW_PCF_RADIUS: i32 = 1;
+const SHADOW_AREA_COUNT_SHIFT: u32 = 8u;
+const SHADOW_AREA_COUNT_MASK: u32 = 0xfu << SHADOW_AREA_COUNT_SHIFT;
+const SHADOW_AREA_GOLDEN_ANGLE: f32 = 0.38196602;
+const SHADOW_AREA_BLOCKER_TAPS: u32 = 5u;
+const SHADOW_AREA_BLOCKER_RADIUS_TEXELS: f32 = 2.0;
+const SHADOW_AREA_MAX_PCF_TEXELS: f32 = 3.0;
 
 @group(3) @binding(0) var<uniform> shadow_uniforms: ShadowUniforms;
-@group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 16>;
+@group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 24>;
 @group(3) @binding(2) var shadow_map: texture_depth_2d_array;
 @group(3) @binding(3) var shadow_sampler: sampler_comparison;
 
@@ -648,8 +800,15 @@ mod tests {
     fn uniform_layout_matches_the_shader_contract() {
         assert_eq!(size_of::<ShadowCascadeSlot>(), SHADOW_CASCADE_STRIDE);
         assert_eq!(align_of::<ShadowCascadeSlot>(), 4);
+        assert_eq!(size_of::<ShadowAreaSlot>(), SHADOW_AREA_STRIDE);
+        assert_eq!(align_of::<ShadowAreaSlot>(), 4);
         assert_eq!(size_of::<ShadowUniforms>(), SHADOW_UNIFORM_BYTES);
-        assert_eq!(SHADOW_UNIFORM_BYTES, 16 + 16 * 32);
+        // 16-byte header, 16 cascade slots, 8 area slots. The reported budget
+        // for the whole feature is this number, so it is asserted literally
+        // instead of being recomputed from the same constants it checks.
+        assert_eq!(SHADOW_UNIFORM_BYTES, 16 + 16 * 32 + 8 * 32);
+        assert_eq!(SHADOW_UNIFORM_BYTES, 784);
+        assert_eq!(SHADOW_TOTAL_SLOTS, 24);
         assert_eq!(SHADOW_MATRIX_STRIDE, 64);
         // The uniform block must stay far below the 64 KiB uniform limit even
         // after the driver rounds it up.
@@ -661,6 +820,7 @@ mod tests {
             resolution: 3,
             flags: 4,
             cascades: [ShadowCascadeSlot::default(); SHADOW_CASCADE_SLOTS],
+            areas: [ShadowAreaSlot::default(); AREA_SHADOW_SLOTS],
         };
         let bytes = bytemuck::bytes_of(&uniforms);
         assert_eq!(&bytes[0..4], &1u32.to_le_bytes());
@@ -668,6 +828,37 @@ mod tests {
         assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
         assert_eq!(&bytes[12..16], &4u32.to_le_bytes());
         assert_eq!(bytes.len(), SHADOW_UNIFORM_BYTES);
+        // The area slots start right after the last cascade slot, and the
+        // shader's `areas` field must land on that same offset.
+        let areas_at = 16 + SHADOW_CASCADE_SLOTS * SHADOW_CASCADE_STRIDE;
+        let mut marked = ShadowUniforms::disabled();
+        marked.areas[0].layer = 7.0;
+        let marked_bytes = bytemuck::bytes_of(&marked);
+        assert_eq!(
+            &marked_bytes[areas_at..areas_at + 4],
+            &7.0f32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn area_slot_count_shares_flags_without_disturbing_the_flags() {
+        let mut uniforms = ShadowUniforms::disabled();
+        uniforms.flags = SHADOW_FLAG_PCF | SHADOW_FLAG_NORMAL_OFFSET;
+        assert_eq!(uniforms.area_slot_count(), 0);
+        for count in 0..=AREA_SHADOW_SLOTS as u32 {
+            uniforms.set_area_slot_count(count);
+            assert_eq!(uniforms.area_slot_count(), count);
+            assert_eq!(
+                uniforms.flags & !SHADOW_AREA_COUNT_MASK,
+                SHADOW_FLAG_PCF | SHADOW_FLAG_NORMAL_OFFSET,
+                "packing the area count must not disturb the PCF or bias flags"
+            );
+        }
+        // A slot that was never rendered is not handed to the shader.
+        assert!(uniforms.area_slot(0).is_none());
+        uniforms.areas[0].enabled = 1.0;
+        assert!(uniforms.area_slot(0).is_some());
+        assert!(uniforms.area_slot(AREA_SHADOW_SLOTS as u32).is_none());
     }
 
     #[test]
@@ -811,7 +1002,7 @@ mod tests {
     fn wgsl_declares_the_group_three_contract() {
         for binding in [
             "@group(3) @binding(0) var<uniform> shadow_uniforms",
-            "@group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 16>",
+            "@group(3) @binding(1) var<uniform> shadow_matrices: array<mat4x4<f32>, 24>",
             "@group(3) @binding(2) var shadow_map: texture_depth_2d_array",
             "@group(3) @binding(3) var shadow_sampler: sampler_comparison",
         ] {
@@ -832,7 +1023,9 @@ mod tests {
         assert!(!SHADOW_SAMPLING_WGSL.contains("return 0.0;"));
         // The uniform array stride the shader assumes must match the Rust side.
         assert!(SHADOW_SAMPLING_WGSL.contains("array<ShadowCascadeSlot, 16>"));
+        assert!(SHADOW_SAMPLING_WGSL.contains("array<ShadowAreaSlot, 8>"));
         assert_eq!(SHADOW_CASCADE_SLOTS, 16);
+        assert_eq!(AREA_SHADOW_SLOTS, 8);
     }
 
     #[test]
