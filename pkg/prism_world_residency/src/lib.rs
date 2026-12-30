@@ -25,6 +25,7 @@ mod scatter;
 mod scatter_brush_index;
 mod scatter_deletion;
 mod scatter_field;
+mod scatter_wind;
 mod scheduler;
 mod sdf;
 
@@ -67,11 +68,22 @@ pub use scatter_field::{
     FieldScatterCacheKey, FieldScatterOutput, ScatterDensityField, ScatterFieldBuildBudget,
     ScatterFieldConfig, ScatterFieldError, ScatterFieldSample, SCATTER_FIELD_VERSION,
 };
+pub use scatter_wind::{
+    pose_scatter_instances, ScatterInteraction, ScatterInteractionSet, ScatterInteractionVolume,
+    ScatterWindBudget, ScatterWindCacheKey, ScatterWindConfig, ScatterWindError, ScatterWindField,
+    ScatterWindInstance, ScatterWindInstancePose, ScatterWindOutput, ScatterWindPose,
+    ScatterWindPoseConfig, WindSample, MILLI_DEGREES_PER_RADIAN, POSE_WORK_PER_INSTANCE,
+    SCATTER_WIND_VERSION,
+};
 pub use scheduler::{ResidencyAction, ResidencyKeepReason, ResidencyPlan, ResidencyScheduler};
 pub use sdf::{
     BrickCoord, SdfBounds, SdfBrickExport, SdfError, SdfExportBrick, SdfExportBudget,
     SdfExportResource, SdfQueryConsumer, SdfQueryResult, SparseSdfBrickGrid, SparseSdfQuery,
 };
+
+#[cfg(test)]
+#[path = "../text/unit/scatter_wind.rs"]
+mod scatter_wind_tests;
 
 #[cfg(test)]
 mod tests {
