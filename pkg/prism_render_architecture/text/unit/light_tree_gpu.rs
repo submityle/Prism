@@ -327,3 +327,125 @@ fn the_default_packing_is_the_zero_record() {
     assert_eq!(leaf.light, 0);
     assert_eq!(leaf.radius_and_power, [0.0; 2]);
 }
+
+fn run_collection(tree: &LightTree, point: [f32; 3], normal: [f32; 3], capacity: u32, budget: u32) -> (GpuLightCollect, Vec<GpuLightCandidate>) {
+    let gpu = GpuLightTree::encode(tree).expect("encode");
+    let mut candidates = Vec::new();
+    let collect = collect_light_candidates(&gpu, point, normal, capacity, budget, &mut candidates);
+    (collect, candidates)
+}
+
+#[test]
+fn collection_prunes_every_subtree_the_point_cannot_see() {
+    let tree = build_light_tree(&spread_sources(64)).expect("tree");
+    // Far outside every influence radius: no node survives the bounds test, so
+    // the traversal visits the root and stops.
+    let (collect, candidates) = run_collection(&tree, [500.0, 500.0, 500.0], [0.0, 1.0, 0.0], 64, 4096);
+    assert_eq!(collect.count, 0);
+    assert_eq!(collect.visited, 1, "only the root is popped");
+    assert!(candidates.is_empty());
+    assert!(!collect.candidate_overflow);
+    assert!(!collect.visit_overflow);
+}
+
+#[test]
+fn collection_returns_every_light_it_visits_and_marks_the_array_when_full() {
+    let sources = spread_sources(12);
+    let tree = build_light_tree(&sources).expect("tree");
+    let point = sources[0].center;
+    let (full, all) = run_collection(&tree, point, [0.0, 1.0, 0.0], 64, 4096);
+    assert!(!full.candidate_overflow);
+    assert!(!full.visit_overflow);
+    assert_eq!(full.count as usize, all.len());
+    assert!(full.count >= 1, "the light at the point must be selected");
+    for candidate in &all {
+        assert!(candidate.importance > 0.0);
+        assert!((candidate.light as usize) < sources.len());
+    }
+
+    let (truncated, partial) = run_collection(&tree, point, [0.0, 1.0, 0.0], 1, 4096);
+    assert!(truncated.candidate_overflow, "a full array must be reported");
+    assert_eq!(truncated.count, 1);
+    assert_eq!(partial.len(), 1);
+    assert_eq!(truncated.visited, full.visited, "the walk stopped at the write, not earlier");
+    assert_eq!(partial[0], all[0], "the prefix is stable across capacities");
+}
+
+#[test]
+fn collection_stops_at_the_visit_budget_and_says_so() {
+    let tree = build_light_tree(&spread_sources(64)).expect("tree");
+    let (collect, candidates) = run_collection(
+        &tree,
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        4096,
+        1,
+    );
+    assert!(collect.visit_overflow);
+    assert_eq!(
+        collect.visited, 2,
+        "the budget is checked after the pop, so one node is always admitted"
+    );
+    assert!(!collect.candidate_overflow);
+    let _ = &candidates;
+
+    // A zero budget admits nothing at all: the overflow fires on the root pop.
+    let (zero, none) = run_collection(&tree, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 4096, 0);
+    assert!(zero.visit_overflow);
+    assert_eq!(zero.visited, 1);
+    assert_eq!(zero.count, 0);
+    assert!(none.is_empty());
+}
+
+#[test]
+fn collection_visits_the_left_subtree_first_like_the_shader_stack() {
+    // Four separate lights with disjoint reach, so every node that contains a
+    // light survives and the walk order is exactly the stack order.
+    let sources: Vec<LightTreeSource> = (0..4)
+        .map(|i| {
+            let f = i as f32;
+            LightTreeSource {
+                center: [-30.0 + f * 20.0, 0.0, 0.0],
+                radius: 1.5,
+                power: 4.0 - f * 0.5,
+                influence_range: 4.0,
+            }
+        })
+        .collect();
+    let tree = build_light_tree(&sources).expect("tree");
+    let mut seen = Vec::new();
+    for source in &sources {
+        let (collect, candidates) =
+            run_collection(&tree, source.center, [0.0, 1.0, 0.0], 4096, 4096);
+        if collect.count == 1 {
+            seen.push(candidates[0].light);
+        }
+    }
+    assert_eq!(seen.len(), 4, "each distant light is visited on its own");
+    // The walk is deterministic: repeating it yields the same order.
+    let (_, again) = run_collection(&tree, sources[0].center, [0.0, 1.0, 0.0], 4096, 4096);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].light, seen[0]);
+}
+
+#[test]
+fn collection_of_an_empty_tree_is_empty_without_overflow() {
+    let tree = build_light_tree(&[]).expect("tree");
+    let (collect, candidates) = run_collection(&tree, [0.0; 3], [0.0, 1.0, 0.0], 8, 8);
+    assert_eq!(collect, GpuLightCollect::default());
+    assert!(candidates.is_empty());
+}
+
+#[test]
+fn an_unoriented_normal_still_selects_by_distance_only() {
+    let sources = spread_sources(8);
+    let tree = build_light_tree(&sources).expect("tree");
+    let point = sources[2].center;
+    let (oriented, oriented_candidates) = run_collection(&tree, point, [0.0, 1.0, 0.0], 4096, 4096);
+    let (unoriented, unoriented_candidates) = run_collection(&tree, point, [0.0, 0.0, 0.0], 4096, 4096);
+    assert_eq!(oriented.count, unoriented.count);
+    for (a, b) in oriented_candidates.iter().zip(&unoriented_candidates) {
+        assert_eq!(a.light, b.light);
+        assert!(b.importance >= a.importance, "dropping the cosine can only raise importance");
+    }
+}

@@ -269,6 +269,19 @@ pub struct GpuLightTreeLeaf {
     pub _pad: u32,
 }
 
+/// One gathered candidate, as the traversal writes it.
+///
+/// `importance` is the same value [`gpu_light_importance`] returns, so a
+/// consumer can rebuild the sampling weight without re-deriving the geometry.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuLightCandidate {
+    /// Index into the source light slice.
+    pub light: u32,
+    /// Selection importance at the query point.
+    pub importance: f32,
+}
+
 /// Why a GPU tree could not be produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuLightTreeError {
@@ -484,6 +497,148 @@ pub fn gpu_light_importance(
         1.0
     };
     power * facing / falloff
+}
+
+/// Outcome of one GPU-twin candidate collection.
+///
+/// Mirrors the WGSL `GpuLightCollect`. Both overflow flags are returned
+/// rather than raised as errors because the shader cannot abort the dispatch,
+/// and both mean the caller must **not** treat the returned list as complete:
+/// `candidate_overflow` says the array was full, `visit_overflow` says the
+/// traversal stopped early. A partial list silently reused as if it were
+/// complete biases every `1 / (K · p)` estimate downstream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuLightCollect {
+    /// Number of candidates written.
+    pub count: u32,
+    /// Nodes popped from the stack, including pruned subtrees.
+    pub visited: u32,
+    /// The candidate array filled before the traversal finished.
+    pub candidate_overflow: bool,
+    /// The traversal popped more nodes than the visit budget allowed.
+    pub visit_overflow: bool,
+}
+
+/// CPU mirror of the WGSL `lt_collect_candidates`.
+///
+/// The pop order (left child pushed last, so it is visited first), the pruning
+/// tests and the importance evaluation are copied operation for operation from
+/// the shader; the D2 parity test compares the two candidate lists bit for bit,
+/// so any divergence here is a real behaviour change rather than a refactor.
+///
+/// `candidates` is overwritten with the collected set. An overflow leaves the
+/// partial set in place, exactly like the shader leaves its partial writes.
+pub fn collect_light_candidates(
+    tree: &GpuLightTree,
+    point: [f32; 3],
+    normal: [f32; 3],
+    capacity: u32,
+    visit_budget: u32,
+    candidates: &mut Vec<GpuLightCandidate>,
+) -> GpuLightCollect {
+    candidates.clear();
+    let mut result = GpuLightCollect::default();
+    if tree.nodes.is_empty() {
+        return result;
+    }
+    let oriented = has_orientation(normal);
+    let max_depth = LIGHT_TREE_GPU_MAX_DEPTH as usize;
+    let mut stack = [0_u32; LIGHT_TREE_GPU_MAX_DEPTH as usize];
+    let mut depth = 1_usize;
+    stack[0] = 0;
+    while depth > 0 {
+        depth -= 1;
+        let index = stack[depth] as usize;
+        result.visited = result.visited.saturating_add(1);
+        if result.visited > visit_budget {
+            result.visit_overflow = true;
+            return result;
+        }
+        let node = tree.nodes[index];
+        if !node_is_relevant(&node, point, normal, oriented) {
+            continue;
+        }
+        if node.count > 0 {
+            let end = node.first_child + node.count;
+            let mut leaf_index = node.first_child;
+            while leaf_index < end {
+                let leaf = tree.leaves[leaf_index as usize];
+                let importance = gpu_light_importance(
+                    point,
+                    normal,
+                    [leaf.center[0], leaf.center[1], leaf.center[2]],
+                    leaf.radius_and_power,
+                );
+                if importance > 0.0 {
+                    if result.count >= capacity {
+                        result.candidate_overflow = true;
+                        return result;
+                    }
+                    candidates.push(GpuLightCandidate {
+                        light: leaf.light,
+                        importance,
+                    });
+                    result.count += 1;
+                }
+                leaf_index += 1;
+            }
+        } else {
+            if depth + 2 > max_depth {
+                result.candidate_overflow = true;
+                return result;
+            }
+            stack[depth] = node.first_child + 1;
+            depth += 1;
+            stack[depth] = node.first_child;
+            depth += 1;
+        }
+    }
+    result
+}
+
+fn has_orientation(normal: [f32; 3]) -> bool {
+    let length_sq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    length_sq > 0.0 && length_sq < f32::MAX
+}
+
+fn distance_sq_point_aabb(point: [f32; 3], bounds_min: [f32; 4], bounds_max: [f32; 4]) -> f32 {
+    let mut distance_sq = 0.0_f32;
+    for axis in 0..3 {
+        let clamped = point[axis].clamp(bounds_min[axis], bounds_max[axis]);
+        let delta = point[axis] - clamped;
+        distance_sq += delta * delta;
+    }
+    distance_sq
+}
+
+fn max_plane_dot(
+    bounds_min: [f32; 4],
+    bounds_max: [f32; 4],
+    point: [f32; 3],
+    normal: [f32; 3],
+) -> f32 {
+    let mut total = 0.0_f32;
+    for axis in 0..3 {
+        let low = normal[axis] * (bounds_min[axis] - point[axis]);
+        let high = normal[axis] * (bounds_max[axis] - point[axis]);
+        total += low.max(high);
+    }
+    total
+}
+
+fn node_is_relevant(
+    node: &GpuLightTreeNode,
+    point: [f32; 3],
+    normal: [f32; 3],
+    oriented: bool,
+) -> bool {
+    if distance_sq_point_aabb(point, node.bounds_min, node.bounds_max) > 0.0 {
+        return false;
+    }
+    if oriented && max_plane_dot(node.bounds_min, node.bounds_max, point, normal) <= 0.0 {
+        return false;
+    }
+    true
 }
 
 fn encode_node(node: &LightTreeNode, index: usize) -> Result<GpuLightTreeNode, GpuLightTreeError> {
