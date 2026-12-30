@@ -5,10 +5,12 @@
 //! record sizes, the padding, the round-trip bit-exactness and the failure
 //! paths a producer must handle rather than ignore.
 
-use core::mem::size_of;
+use core::mem::{align_of, size_of};
 
 use super::*;
-use crate::lighting::light_tree::{build_light_tree, LightTreeSource};
+use crate::lighting::light_tree::{
+    build_light_tree, light_importance, LightTreeLeaf, LightTreeSource,
+};
 
 fn spread_sources(count: u32) -> Vec<LightTreeSource> {
     (0..count)
@@ -30,22 +32,10 @@ fn spread_sources(count: u32) -> Vec<LightTreeSource> {
 
 #[test]
 fn record_sizes_match_the_wgsl_declarations() {
-    assert_eq!(
-        size_of::<GpuLightTreeNode>(),
-        LIGHT_TREE_GPU_NODE_BYTES
-    );
-    assert_eq!(
-        size_of::<GpuLightTreeLeaf>(),
-        LIGHT_TREE_GPU_LEAF_BYTES
-    );
-    assert_eq!(
-        core::mem::align_of::<GpuLightTreeNode>(),
-        LIGHT_TREE_GPU_ALIGNMENT
-    );
-    assert_eq!(
-        core::mem::align_of::<GpuLightTreeLeaf>(),
-        LIGHT_TREE_GPU_ALIGNMENT
-    );
+    assert_eq!(size_of::<GpuLightTreeNode>(), LIGHT_TREE_GPU_NODE_BYTES);
+    assert_eq!(size_of::<GpuLightTreeLeaf>(), LIGHT_TREE_GPU_LEAF_BYTES);
+    assert_eq!(align_of::<GpuLightTreeNode>(), LIGHT_TREE_GPU_ALIGNMENT);
+    assert_eq!(align_of::<GpuLightTreeLeaf>(), LIGHT_TREE_GPU_ALIGNMENT);
     assert_eq!(LIGHT_TREE_GPU_NODE_BYTES % LIGHT_TREE_GPU_ALIGNMENT, 0);
     assert_eq!(LIGHT_TREE_GPU_LEAF_BYTES % LIGHT_TREE_GPU_ALIGNMENT, 0);
 }
@@ -54,7 +44,173 @@ fn record_sizes_match_the_wgsl_declarations() {
 fn the_wgsl_snippet_declares_both_record_types() {
     assert!(LIGHT_TREE_GPU_WGSL.contains("struct GpuLightTreeNode"));
     assert!(LIGHT_TREE_GPU_WGSL.contains("struct GpuLightTreeLeaf"));
+    assert!(LIGHT_TREE_GPU_WGSL.contains("struct GpuLightCandidate"));
     assert!(LIGHT_TREE_GPU_WGSL.contains("node.count > 0u"));
+    assert!(LIGHT_TREE_GPU_WGSL.contains("LT_MAX_DEPTH: u32 = 64u"));
+    assert_eq!(LIGHT_TREE_GPU_MAX_DEPTH, 64);
+}
+
+#[test]
+fn the_candidate_record_matches_its_packed_size() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Candidate {
+        light: u32,
+        importance: f32,
+    }
+    assert_eq!(
+        size_of::<Candidate>(),
+        LIGHT_TREE_GPU_CANDIDATE_BYTES,
+        "the WGSL GpuLightCandidate is {{ light: u32, importance: f32 }}"
+    );
+}
+
+fn shader_module() -> naga::Module {
+    let source = format!(
+        "{LIGHT_TREE_GPU_WGSL}\n\
+         @group(0) @binding(0) var<storage, read> lt_nodes: array<GpuLightTreeNode>;\n\
+         @group(0) @binding(1) var<storage, read> lt_leaves: array<GpuLightTreeLeaf>;\n\
+         @group(0) @binding(2) var<storage, read_write> lt_candidates: array<GpuLightCandidate>;\n\
+         @compute @workgroup_size(1) fn lt_probe() {{\n\
+             var result = lt_collect_candidates(\n\
+                 vec3<f32>(0.0), vec3<f32>(1.0), 64u, 128u);\n\
+             let draw = lt_draw(result.visited, result.count, lt_leaves[0u].light);\n\
+             if (result.candidate_overflow || result.visit_overflow) {{\n\
+                 lt_candidates[0u] = GpuLightCandidate(result.count, draw);\n\
+             }}\n\
+         }}\n"
+    );
+    naga::front::wgsl::parse_str(&source).expect("the traversal snippet must parse as WGSL")
+}
+
+#[test]
+fn the_traversal_snippet_type_checks_as_wgsl() {
+    let module = shader_module();
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator
+        .validate(&module)
+        .expect("the traversal must validate");
+}
+
+#[test]
+fn the_wgsl_record_sizes_equal_the_packed_ones() {
+    let module = shader_module();
+    let mut layouter = naga::proc::Layouter::default();
+    layouter.update(module.to_ctx()).expect("layout");
+    for (name, expected, alignment) in [
+        ("GpuLightTreeNode", LIGHT_TREE_GPU_NODE_BYTES, 16),
+        ("GpuLightTreeLeaf", LIGHT_TREE_GPU_LEAF_BYTES, 16),
+        ("GpuLightCandidate", LIGHT_TREE_GPU_CANDIDATE_BYTES, 4),
+    ] {
+        let (handle, _) = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some(name))
+            .expect("struct is declared");
+        assert_eq!(
+            layouter[handle].size as usize, expected,
+            "{name} must have the same size on both sides"
+        );
+        assert_eq!(
+            // `Alignment` only exposes arithmetic; rounding 1 up yields the
+            // alignment itself.
+            layouter[handle].alignment.round_up(1) as usize,
+            alignment,
+            "{name} alignment follows the packed records"
+        );
+    }
+}
+
+#[test]
+fn the_gpu_draws_are_deterministic_and_uniform() {
+    let mut first = gpu_light_draw(7, 11, 0);
+    assert!((0.0..1.0).contains(&first));
+    assert_eq!(first.to_bits(), gpu_light_draw(7, 11, 0).to_bits());
+    assert_ne!(first, gpu_light_draw(7, 11, 1));
+
+    let mut bins = [0usize; 8];
+    for draw in 0..4096u32 {
+        let value = gpu_light_draw(7, 11, draw);
+        assert!((0.0..1.0).contains(&value), "draw {draw} left [0, 1)");
+        bins[(value * 8.0) as usize] += 1;
+    }
+    let expected = 4096 / 8;
+    for (bin, count) in bins.into_iter().enumerate() {
+        let deviation = count.abs_diff(expected);
+        assert!(
+            deviation < expected / 4,
+            "bin {bin} has {count} draws, expected about {expected}"
+        );
+    }
+    first = gpu_light_draw(0, 0, 0);
+    assert!((0.0..1.0).contains(&first));
+}
+
+#[test]
+fn the_gpu_salt_keys_draws_to_the_point_and_normal() {
+    let point = [0.25, -0.5, 1.0];
+    let normal = [0.0, 1.0, 0.0];
+    let salt = gpu_light_salt(point, normal);
+    assert_eq!(salt, gpu_light_salt(point, normal));
+    assert_ne!(
+        salt,
+        gpu_light_salt([point[0] + 1.0e-3, point[1], point[2]], normal)
+    );
+    assert_ne!(salt, gpu_light_salt(point, [0.0, 0.0, 1.0]));
+}
+
+#[test]
+fn the_gpu_importance_matches_the_cpu_oracle() {
+    let leaf = LightTreeLeaf {
+        light: 9,
+        center: [1.0, 2.0, -1.0],
+        radius: 4.0,
+        power: 12.5,
+    };
+    let packed = [leaf.radius, leaf.power];
+    for point in [
+        [0.0, 0.0, 0.0],
+        [0.75, 1.5, -0.5],
+        [10.0, 0.0, 0.0],
+        [-3.0, 2.0, -1.0],
+    ] {
+        for normal in [
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ] {
+            let gpu = gpu_light_importance(point, normal, leaf.center, packed);
+            let cpu = light_importance(point, normal, leaf);
+            assert_eq!(
+                gpu.to_bits(),
+                cpu.to_bits(),
+                "importance diverged at point {point:?} normal {normal:?}: gpu {gpu} cpu {cpu}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_gpu_importance_is_zero_outside_the_reach_and_behind_the_plane() {
+    let center = [0.0, 5.0, 0.0];
+    let packed = [2.0, 1.0];
+    // Outside the influence sphere.
+    assert_eq!(
+        gpu_light_importance([10.0, 0.0, 0.0], [0.0, 1.0, 0.0], center, packed),
+        0.0
+    );
+    // Inside the sphere but entirely behind the surface plane.
+    assert_eq!(
+        gpu_light_importance([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], center, packed),
+        0.0
+    );
+    // Unoriented normal keeps the plain inverse-square weight.
+    let unoriented = gpu_light_importance([0.0, 3.5, 0.0], [0.0, 0.0, 0.0], center, packed);
+    assert!(unoriented > 0.0);
 }
 
 #[test]
@@ -63,8 +219,6 @@ fn encoding_preserves_every_field_of_a_large_tree() {
     let gpu = GpuLightTree::encode(&tree).expect("encode");
     assert_eq!(gpu.node_count() as usize, tree.nodes.len());
     assert_eq!(gpu.leaf_count() as usize, tree.leaves.len());
-    assert_eq!(gpu.nodes.len(), gpu.node_count() as usize);
-    assert_eq!(gpu.leaves.len(), gpu.leaf_count() as usize);
 
     for (packed, cpu) in gpu.nodes.iter().zip(&tree.nodes) {
         assert_eq!(&packed.bounds_min[..3], &cpu.min[..]);
@@ -104,7 +258,6 @@ fn the_written_buffers_match_the_record_strides() {
     assert_eq!(leaves.len() % LIGHT_TREE_GPU_LEAF_BYTES, 0);
     let decoded: &[GpuLightTreeNode] = bytemuck::cast_slice(&nodes);
     assert_eq!(decoded, gpu.nodes.as_slice());
-    assert_eq!(decoded[0], gpu.nodes[0]);
     let decoded: &[GpuLightTreeLeaf] = bytemuck::cast_slice(&leaves);
     assert_eq!(decoded, gpu.leaves.as_slice());
 }

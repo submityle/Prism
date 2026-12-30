@@ -30,15 +30,35 @@ pub const LIGHT_TREE_GPU_NODE_BYTES: usize = 48;
 /// Bytes per packed leaf record (`GpuLightTreeLeaf`).
 pub const LIGHT_TREE_GPU_LEAF_BYTES: usize = 32;
 
+/// Bytes per gathered candidate (`GpuLightCandidate`).
+pub const LIGHT_TREE_GPU_CANDIDATE_BYTES: usize = 8;
+
 /// Alignment every packed record satisfies, matching WGSL's `vec4<f32>`.
 pub const LIGHT_TREE_GPU_ALIGNMENT: usize = 16;
 
-/// WGSL declarations matching [`GpuLightTreeNode`] and [`GpuLightTreeLeaf`].
+/// Deepest hierarchy a GPU consumer may walk.
+///
+/// The WGSL traversal keeps a fixed-size stack, so a producer must reject a
+/// deeper tree instead of letting the twin stop early and bias the estimate.
+pub const LIGHT_TREE_GPU_MAX_DEPTH: u32 = 64;
+
+/// WGSL declarations matching [`GpuLightTreeNode`], [`GpuLightTreeLeaf`] and
+/// [`GpuLightCandidate`], plus the traversal every GPU consumer shares.
 ///
 /// The snippet carries no bindings: the caller decides which group/binding the
 /// node and leaf arrays occupy, because the light table's slot budget is owned
 /// by the render pass that consumes it.
+///
+/// The traversal mirrors `light_tree::sample_light`'s culling and importance
+/// exactly, so the CPU oracle and the GPU twin agree on which lights survive
+/// and what each one weighs. It reports overflow instead of truncating: a
+/// truncated candidate list would bias the estimate.
 pub const LIGHT_TREE_GPU_WGSL: &str = r#"
+const LT_MIN_DISTANCE_SQ: f32 = 1.0e-4;
+const LT_MIN_FACING: f32 = 1.0e-3;
+const LT_DRAW_SCALE: f32 = 1.0 / 16777216.0;
+const LT_MAX_DEPTH: u32 = 64u;
+
 struct GpuLightTreeNode {
     bounds_min: vec4<f32>,
     bounds_max: vec4<f32>,
@@ -50,11 +70,21 @@ struct GpuLightTreeNode {
 
 struct GpuLightTreeLeaf {
     center: vec4<f32>,
-    radius_and_power: vec4<f32>,
+    radius_and_power: vec2<f32>,
     light: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    _pad: u32,
+};
+
+struct GpuLightCandidate {
+    light: u32,
+    importance: f32,
+};
+
+struct GpuLightCollect {
+    count: u32,
+    visited: u32,
+    candidate_overflow: bool,
+    visit_overflow: bool,
 };
 
 // A node with count > 0 is a leaf block over `count` consecutive leaf records
@@ -64,8 +94,141 @@ fn light_tree_is_leaf(node: GpuLightTreeNode) -> bool {
     return node.count > 0u;
 }
 
-fn light_tree_leaf_at(leaves: ptr<storage, array<GpuLightTreeLeaf>, read>, index: u32) -> GpuLightTreeLeaf {
-    return (*leaves)[index];
+fn lt_hash(value: u32) -> u32 {
+    var v = value;
+    v = v ^ (v >> 16u);
+    v = v * 0x7feb352du;
+    v = v ^ (v >> 15u);
+    v = v * 0x846ca68bu;
+    v = v ^ (v >> 16u);
+    return v;
+}
+
+// Draw mapping shared with `gpu_light_draw`: 24 mantissa bits of the mixed
+// hash, so a host and the GPU replay the identical sequence.
+fn lt_draw(seed: u32, salt: u32, draw: u32) -> f32 {
+    let mixed = lt_hash(seed ^ lt_hash(salt ^ lt_hash(draw)));
+    return f32(mixed >> 8u) * LT_DRAW_SCALE;
+}
+
+fn lt_has_orientation(normal: vec3<f32>) -> bool {
+    let length_sq = dot(normal, normal);
+    return length_sq > 0.0 && length_sq < 3.4028235e38;
+}
+
+fn lt_distance_sq_point_aabb(point: vec3<f32>, bounds_min: vec4<f32>, bounds_max: vec4<f32>) -> f32 {
+    let clamped = clamp(point, bounds_min.xyz, bounds_max.xyz);
+    let delta = point - clamped;
+    return dot(delta, delta);
+}
+
+// `dot` is linear per axis, so the maximum over a box is the per-axis maximum
+// of the two endpoint products.
+fn lt_max_plane_dot(bounds_min: vec4<f32>, bounds_max: vec4<f32>, point: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let low = normal * (bounds_min.xyz - point);
+    let high = normal * (bounds_max.xyz - point);
+    return dot(max(low, high), vec3<f32>(1.0, 1.0, 1.0));
+}
+
+fn lt_importance(point: vec3<f32>, normal: vec3<f32>, leaf: GpuLightTreeLeaf) -> f32 {
+    let delta = leaf.center.xyz - point;
+    let distance_sq = dot(delta, delta);
+    let radius = leaf.radius_and_power.x;
+    let power = leaf.radius_and_power.y;
+    if distance_sq > radius * radius {
+        return 0.0;
+    }
+    let falloff = max(distance_sq, LT_MIN_DISTANCE_SQ);
+    if !lt_has_orientation(normal) {
+        return power / falloff;
+    }
+    let center_dot = dot(normal, delta);
+    let abs_normal = dot(abs(normal), vec3<f32>(1.0, 1.0, 1.0));
+    if center_dot + radius * abs_normal <= 0.0 {
+        return 0.0;
+    }
+    let distance = sqrt(distance_sq);
+    var facing = 1.0;
+    if distance > 0.0 {
+        facing = max(dot(normal, delta / distance), LT_MIN_FACING);
+    }
+    return power * facing / falloff;
+}
+
+fn lt_node_relevant(node: GpuLightTreeNode, point: vec3<f32>, normal: vec3<f32>, oriented: bool) -> bool {
+    if lt_distance_sq_point_aabb(point, node.bounds_min, node.bounds_max) > 0.0 {
+        return false;
+    }
+    if oriented && lt_max_plane_dot(node.bounds_min, node.bounds_max, point, normal) <= 0.0 {
+        return false;
+    }
+    return true;
+}
+
+// Depth-first, left-subtree-first, matching the CPU oracle's pop order. The
+// stack is fixed size because WGSL has no dynamic allocation; a tree deeper
+// than LT_MAX_DEPTH must be rejected by the producer, not silently walked.
+//
+// The consumer declares the three storage bindings this reads, at whatever
+// group/binding its pass owns:
+//
+//     @group(0) @binding(N) var<storage, read> lt_nodes: array<GpuLightTreeNode>;
+//     @group(0) @binding(N) var<storage, read> lt_leaves: array<GpuLightTreeLeaf>;
+//     @group(0) @binding(N) var<storage, read_write> lt_candidates: array<GpuLightCandidate>;
+fn lt_collect_candidates(
+    point: vec3<f32>,
+    normal: vec3<f32>,
+    capacity: u32,
+    visit_budget: u32,
+) -> GpuLightCollect {
+    var result = GpuLightCollect(0u, 0u, false, false);
+    if (arrayLength(&lt_nodes) == 0u) {
+        return result;
+    }
+    let oriented = lt_has_orientation(normal);
+    var stack: array<u32, LT_MAX_DEPTH>;
+    var depth = 1u;
+    stack[0] = 0u;
+    while (depth > 0u) {
+        depth = depth - 1u;
+        let index = stack[depth];
+        result.visited = result.visited + 1u;
+        if (result.visited > visit_budget) {
+            result.visit_overflow = true;
+            return result;
+        }
+        let node = lt_nodes[index];
+        if (!lt_node_relevant(node, point, normal, oriented)) {
+            continue;
+        }
+        if (node.count > 0u) {
+            let end = node.first_child + node.count;
+            var leaf_index = node.first_child;
+            while (leaf_index < end) {
+                let leaf = lt_leaves[leaf_index];
+                let importance = lt_importance(point, normal, leaf);
+                if (importance > 0.0) {
+                    if (result.count >= capacity) {
+                        result.candidate_overflow = true;
+                        return result;
+                    }
+                    lt_candidates[result.count] = GpuLightCandidate(leaf.light, importance);
+                    result.count = result.count + 1u;
+                }
+                leaf_index = leaf_index + 1u;
+            }
+        } else {
+            if (depth + 2u > LT_MAX_DEPTH) {
+                result.candidate_overflow = true;
+                return result;
+            }
+            stack[depth] = node.first_child + 1u;
+            depth = depth + 1u;
+            stack[depth] = node.first_child;
+            depth = depth + 1u;
+        }
+    }
+    return result;
 }
 "#;
 
@@ -239,6 +402,88 @@ impl GpuLightTree {
     pub fn write_leaves(&self, destination: &mut [u8]) -> Result<(), GpuLightTreeError> {
         write_records(&self.leaves, destination)
     }
+}
+
+/// Deterministic 32-bit hash the WGSL traversal uses (`lt_hash`).
+///
+/// This is a separate function from `light_tree`'s `splitmix64` on purpose:
+/// WGSL has no 64-bit integers, so the GPU twin needs a 32-bit derivation. The
+/// two are never mixed — a caller either replays the CPU oracle's draws or the
+/// GPU twin's, and [`gpu_light_salt`]/[`gpu_light_draw`] mirror the latter
+/// bit-for-bit.
+#[must_use]
+pub fn gpu_light_hash(value: u32) -> u32 {
+    let mut v = value;
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x7feb_352d);
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x846c_a68b);
+    v ^= v >> 16;
+    v
+}
+
+/// Salt that keys the GPU twin's draws to a shaded point and orientation.
+///
+/// Mirrors the `lt_draw` call chain: the six components are folded through
+/// [`gpu_light_hash`] in the same order the WGSL traversal would see them.
+#[must_use]
+pub fn gpu_light_salt(point: [f32; 3], normal: [f32; 3]) -> u32 {
+    let mut hash = gpu_light_hash(point[0].to_bits());
+    for component in [point[1], point[2], normal[0], normal[1], normal[2]] {
+        hash = gpu_light_hash(hash ^ component.to_bits());
+    }
+    hash
+}
+
+/// Draw `draw` of the GPU twin's sequence, uniform in `[0, 1)`.
+///
+/// Floor of 24 mantissa bits, identical to the WGSL `lt_draw`, so a host can
+/// reproduce a shader's draws exactly.
+#[must_use]
+pub fn gpu_light_draw(seed: u32, salt: u32, draw: u32) -> f32 {
+    let mixed = gpu_light_hash(seed ^ gpu_light_hash(salt ^ gpu_light_hash(draw)));
+    ((mixed >> 8) as f32) * (1.0 / 16_777_216.0)
+}
+
+/// Selection importance of one light, mirroring the WGSL `lt_importance`.
+///
+/// `center` is the leaf center and `radius_and_power` its packed reach/power,
+/// so a parity test can feed the packed record straight in.
+#[must_use]
+pub fn gpu_light_importance(
+    point: [f32; 3],
+    normal: [f32; 3],
+    center: [f32; 3],
+    radius_and_power: [f32; 2],
+) -> f32 {
+    let [radius, power] = radius_and_power;
+    let mut delta = [0.0_f32; 3];
+    let mut distance_sq = 0.0_f32;
+    for axis in 0..3 {
+        delta[axis] = center[axis] - point[axis];
+        distance_sq += delta[axis] * delta[axis];
+    }
+    if distance_sq > radius * radius {
+        return 0.0;
+    }
+    let falloff = distance_sq.max(1.0e-4);
+    let length_sq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    if !(length_sq > 0.0 && length_sq < f32::MAX) {
+        return power / falloff;
+    }
+    let center_dot = normal[0] * delta[0] + normal[1] * delta[1] + normal[2] * delta[2];
+    let abs_normal = normal[0].abs() + normal[1].abs() + normal[2].abs();
+    if center_dot + radius * abs_normal <= 0.0 {
+        return 0.0;
+    }
+    let distance = distance_sq.sqrt();
+    let facing = if distance > 0.0 {
+        let cosine = center_dot / distance;
+        cosine.max(1.0e-3)
+    } else {
+        1.0
+    };
+    power * facing / falloff
 }
 
 fn encode_node(node: &LightTreeNode, index: usize) -> Result<GpuLightTreeNode, GpuLightTreeError> {
