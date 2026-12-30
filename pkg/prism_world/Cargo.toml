@@ -28,6 +28,11 @@ name = "scene_transaction"
 path = "text/unit/scene_transaction.rs"
 required-features = ["scene_host"]
 
+[[test]]
+name = "streaming_tick"
+path = "text/unit/streaming_tick.rs"
+required-features = ["scene_host"]
+
 [[bench]]
 name = "world_tick"
 harness = false

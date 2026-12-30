@@ -18,6 +18,9 @@ pub mod scene_host;
 #[cfg(feature = "scene_host")]
 pub mod scene_transaction;
 
+#[cfg(feature = "scene_host")]
+pub mod streaming_tick;
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use prism_world_persist::{AppendOnlyLog, LogError, Transaction};
@@ -47,6 +50,14 @@ pub use scene_host::{
 pub use scene_transaction::{
     SceneReloadError, SceneReloadOutcome, SceneTreeKey, SceneTreeLedger, SceneTreeReloadFailure,
     SceneTreeStageError, StagedTreeBatch,
+};
+#[cfg(feature = "scene_host")]
+pub use streaming_tick::{
+    NoopPhysicsHook, ObserverPose, StreamingCellIo, StreamingCellPayload, StreamingDemandRules,
+    StreamingLane, StreamingPhysicsHook, StreamingSectorDeferral, StreamingSectorDemand,
+    StreamingSectorState, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
+    StreamingTickFailure, StreamingTickPhase, StreamingTickReport, StreamingTickResult,
+    StreamingTickStats,
 };
 
 /// Per-frame budgets for the two hot policy paths.
