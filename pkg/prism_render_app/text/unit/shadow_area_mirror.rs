@@ -292,6 +292,36 @@ mod tests {
         );
     }
 
+    /// A receiver on the emitter plane has no finite projection (the fit puts
+    /// the near plane `far / 64` away), and the emitter itself must never
+    /// shadow its own surface: the degenerate case has to answer "unshadowed",
+    /// not "black", which is also what keeps a mesh coplanar with the emitter
+    /// off the shadow path.
+    #[test]
+    fn the_emitter_plane_never_shadows_its_own_receiver() {
+        let slots = [slot(0)];
+        let blocked = MirrorMap::flat(512, 0.0);
+        for uv_depth in [
+            [f32::NAN, 0.5, 0.5],
+            [0.5, f32::INFINITY, 0.5],
+            [0.5, 0.5, f32::NEG_INFINITY],
+        ] {
+            assert_eq!(
+                visibility(0, &slots, 1, &blocked, uv_depth).to_bits(),
+                1.0f32.to_bits(),
+                "a degenerate projection must read as unshadowed: {uv_depth:?}"
+            );
+        }
+        // The shader has the same guard; without it a non-finite uv slips past
+        // the range test and the comparison reports an occlusion that is not
+        // there.
+        assert!(
+            super::super::composite::SHADOW_SAMPLING_WGSL
+                .contains("if (!finite(uv_depth.x) || !finite(uv_depth.y) || !finite(uv_depth.z))"),
+            "the shader must reject a non-finite projection before it samples"
+        );
+    }
+
     /// A blocked neighbourhood reads as fully shadowed, a clear one as fully
     /// lit, and the boundary between them as something in between.
     #[test]

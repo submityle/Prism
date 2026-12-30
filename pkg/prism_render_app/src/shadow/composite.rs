@@ -1200,6 +1200,14 @@ fn shadow_area_visibility(
         offset_position = world_position + normal * slot.normal_bias;
     }
     let uv_depth = shadow_project(offset_position, shadow_matrices[slot.layer]);
+    // A receiver exactly on the emitter plane has `w = 0` in the fit, so its
+    // uv is not a number. That is not an occlusion: nothing can sit between the
+    // emitter and itself, and a NaN would otherwise fall through the `[0, 1]`
+    // test (both comparisons are false) and read as a black tap. The honest
+    // answer for the degenerate case is the unshadowed one.
+    if (!finite(uv_depth.x) || !finite(uv_depth.y) || !finite(uv_depth.z)) {
+        return 1.0;
+    }
     if (any(uv_depth < vec3<f32>(0.0)) || any(uv_depth > vec3<f32>(1.0))) {
         return 1.0;
     }
@@ -1719,12 +1727,12 @@ mod tests {
         }
         // Every unavailable path returns the documented unshadowed 1.0: four
         // for the cascades (no cascades, light without a set, past the last
-        // split, outside the texel rectangle) and four for the area layers (no
-        // layer for this light, outside the slab, no blocker in front, and a
-        // PCF tap outside the map).
+        // split, outside the texel rectangle) and five for the area layers (no
+        // layer for this light, a non-finite projection, outside the slab, no
+        // blocker in front, and a PCF tap outside the map).
         assert_eq!(
             SHADOW_SAMPLING_WGSL.matches("return 1.0;").count(),
-            8,
+            9,
             "each documented fallback must return 1.0"
         );
         // The area path loads texels instead of using the comparison sampler,
