@@ -1176,3 +1176,114 @@ fn an_occluded_neighbour_still_owes_the_finer_side_its_morph_band() {
     assert!(plan.stats.partitions());
     assert_one_pass(&mut plan, 2);
 }
+
+/// The three pooled draws a full pool publishes: one vertex pool, one index
+/// pool, and one contiguous span per tile.
+fn pooled_triple() -> Vec<PlanetTerrainTileDraw> {
+    let mut draws = Vec::new();
+    for (ordinal, tile) in [key(1, 0, 0), key(1, 0, 1), key(1, 1, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let ordinal = u32::try_from(ordinal).unwrap_or(0);
+        let first_index = ordinal.saturating_mul(6);
+        let first_vertex = ordinal.saturating_mul(4);
+        draws.push(PlanetTerrainTileDraw {
+            tile,
+            vertex: buffer(30, 3 * VERTEX_BYTES),
+            index: buffer(31, 3 * INDEX_BYTES),
+            range: PlanetTerrainDrawRange::pooled(
+                tile,
+                first_index..first_index.saturating_add(6),
+                first_vertex..first_vertex.saturating_add(4),
+                3 * INDEX_BYTES,
+            ),
+        });
+    }
+    draws
+}
+
+#[test]
+fn chained_budgets_bind_batching_and_reject_one_below_admission() {
+    let candidates = sorted(vec![
+        candidate(key(1, 0, 0)),
+        candidate(key(1, 0, 1)),
+        candidate(key(1, 1, 0)),
+    ]);
+    let resident = pooled_triple();
+    let residency =
+        TerrainLodMorphResidency::new(TerrainLodMorphResidencyBudget::for_vertices(1 << 12, 8));
+    let before = ledger(&residency);
+
+    // Admission: the three tiles share one pool, so the frame pays one group, one
+    // draw and five commands instead of three groups and eleven commands.
+    let mut plan_input = input(&candidates, &resident);
+    let Some(mut admitted) = must_plan(plan_planet_terrain_frame(&plan_input, &residency)) else {
+        return;
+    };
+    assert_eq!(admitted.stats.draws, 3);
+    assert_eq!(admitted.stats.batch_groups, 1, "one contiguous pooled run");
+    assert_eq!(admitted.stats.indirect_records, 3, "one record per tile");
+    assert_eq!(admitted.stats.command_count, 5, "2 + 2 * 1 + 1");
+    let Some((passes, streams)) = recorded_shape(&mut admitted) else {
+        return;
+    };
+    assert_eq!(passes, 1);
+    assert_eq!(streams, vec![5], "the recorded stream is the closed form");
+    assert_eq!(ledger(&residency), before);
+
+    // Draw budget: one below the three admitted tiles.
+    plan_input.limits.max_draws = 2;
+    assert!(matches!(
+        plan_planet_terrain_frame(&plan_input, &residency),
+        Err(PlanetTerrainFrameError::DrawBudgetExceeded { draws: 3, limit: 2 })
+    ));
+    assert_eq!(
+        ledger(&residency),
+        before,
+        "a rejected frame changes nothing"
+    );
+    plan_input.limits.max_draws = PlanetTerrainFrameLimits::DEFAULT.max_draws;
+
+    // Unique buffer budget: the pool is two physical buffers, so one is short.
+    plan_input.limits.max_unique_buffers = 1;
+    assert!(matches!(
+        plan_planet_terrain_frame(&plan_input, &residency),
+        Err(PlanetTerrainFrameError::Graph(
+            PlanetTerrainRenderGraphError::UniqueBufferBudgetExceeded {
+                buffers: 2,
+                limit: 1
+            }
+        ))
+    ));
+    assert_eq!(ledger(&residency), before);
+    plan_input.limits.max_unique_buffers = 2;
+    let Some(re_admitted) = must_plan(plan_planet_terrain_frame(&plan_input, &residency)) else {
+        return;
+    };
+    assert_eq!(
+        re_admitted.stats.command_count, 5,
+        "two buffers is the floor"
+    );
+    assert_eq!(ledger(&residency), before);
+
+    // Indirect record budget: one record per tile, so two is short.
+    plan_input.limits.max_unique_buffers = PlanetTerrainFrameLimits::DEFAULT.max_unique_buffers;
+    plan_input.limits.max_indirect_records = 2;
+    assert!(matches!(
+        plan_planet_terrain_frame(&plan_input, &residency),
+        Err(PlanetTerrainFrameError::Graph(
+            PlanetTerrainRenderGraphError::IndirectRecordBudgetExceeded {
+                records: 3,
+                limit: 2
+            }
+        ))
+    ));
+    assert_eq!(ledger(&residency), before);
+    plan_input.limits.max_indirect_records = 3;
+    let Some(re_admitted) = must_plan(plan_planet_terrain_frame(&plan_input, &residency)) else {
+        return;
+    };
+    assert_eq!(re_admitted.stats.indirect_records, 3, "three is the floor");
+    assert_eq!(ledger(&residency), before);
+}

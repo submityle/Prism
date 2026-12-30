@@ -12,8 +12,8 @@ morph 驻留账本与预算，输出 `PlanetTerrainFramePlan`（选择集 + 图 
 **复用**既有 lowering，不复制任何命令流逻辑。
 
 已实现：显式且确定性的选择规则（视锥 / 距离 / LOD / 遮挡四级剔除，逐条计数）、三类
-合法空帧、morph 接缝准入与两种降级语义、五项预算在建图之前 fail-closed、命令流
-恒为 `0` 或 `2 + 3N`、同输入两遍逐字段相同。第四级遮挡是可选的：只有调用方提供为本帧
+合法空帧、morph 接缝准入与两种降级语义、七项预算在建图之前 fail-closed、命令流
+恒为 `0` 或闭式 `2 + 2·G + D`（未池化时即 `2 + 3N`）、同输入两遍逐字段相同。第四级遮挡是可选的：只有调用方提供为本帧
 相机构建的 `TerrainOcclusionPyramid` 时才运行，见
 [`terrain_occlusion_zh.md`](terrain_occlusion_zh.md)。
 
@@ -79,12 +79,17 @@ plan_planet_terrain_frame_occluded(input, residency, Option<&TerrainOcclusionPyr
 
 ```
 SetPipeline, SetBindGroup(0)
-后接每 tile 3 条：SetVertexBuffer, SetIndexBuffer, DrawIndexed
+后接每 group 2 条：SetVertexBuffer, SetIndexBuffer
+然后该组 merged 组 1 条 DrawIndexed，否则每 tile 1 条 DrawIndexed
 ```
 
-`stats.command_count` 直接取 lowering 的结果语义：`graph.pass_count() == 0` 时为 `0`，
-否则 `2 + 3 * selection.len()`；`NeedResidency` 时无图，计数为 `0`，但
-`stats.draws` 仍报告**意图**（将被绘制的 tile 数），便于调用方决定补哪些 band。
+同一段连续 tile 若 vertex 与 index 两个 BufferId 都相同就合并成一个 group，
+所以未池化选择集仍是 `2 + 3N`，全池化连续选择集只需 `5` 条。`stats.command_count`
+取自 `planet_terrain_batch_plan(&draws)` 的 `command_count`（`graph.pass_count() == 0`
+时为 `0`），`stats.batch_groups` 与 `stats.indirect_records` 同时给出组数与间接
+记录数（= 各共享组的 tile 总数），调用方可据此判断池化是否生效；`NeedResidency`
+时无图，计数为 `0`，但 `stats.draws` 仍报告**意图**（将被绘制的 tile 数），便于
+调用方决定补哪些 band。
 
 ## 驻留联动与降级语义
 
@@ -114,6 +119,8 @@ SetPipeline, SetBindGroup(0)
 | 顺序 | 条件 | 错误 |
 | --- | --- | --- |
 | 1 | `max_draws == 0` | `DegenerateDrawBudget { max_draws }` |
+| 1b | `max_unique_buffers == 0` | `Graph(DegenerateBufferBudget { max_unique_buffers })` |
+| 1c | `max_indirect_records == 0` | `Graph(DegenerateIndirectBudget { max_indirect_records })` |
 | 2 | `candidates.len() > max_selection_work` | `SelectionWorkExceeded { candidates, limit }` |
 | 3 | 相机任一轴非有限 | `InvalidCamera { camera }` |
 | 3b | 金字塔相机与帧相机不等 | `OcclusionCameraMismatch { pyramid, camera }` |
@@ -124,21 +131,28 @@ SetPipeline, SetBindGroup(0)
 | 7b | 意图绘制数 `> max_draws` | `DrawBudgetExceeded { draws, limit }` |
 | 8 | 需要驻留（`RequireResidency`） | 非错误：`NeedResidency` |
 | 9 | 需要 band 字节 `> max_morph_bytes` | `MorphBudgetExceeded { bytes, limit }` |
-| 10 | `64 + 32 + Σ(vertex + index)` 字节 `> max_buffer_bytes` | `BufferBudgetExceeded { bytes, limit }` |
+| 10 | `64 + 32 + Σ(vertex + index)`（每个唯一物理缓冲只计一次）字节 `> max_buffer_bytes` | `BufferBudgetExceeded { bytes, limit }` |
+| 10b | 唯一物理缓冲数 `> max_unique_buffers`，或间接记录数 `> max_indirect_records`（两种 lowering 形式都检查） | `Graph(UniqueBufferBudgetExceeded { .. })` / `Graph(IndirectRecordBudgetExceeded { .. })` |
 | 11 | lowering 自身的全部校验 | `Graph(PlanetTerrainRenderGraphError)` |
 
 候选字段合法性：`center` 三轴有限、`radius` 有限且 `>= 0`、`screen_error` 非 NaN 且
 `>= 0`、`max_distance` 非 NaN 且 `>= 0`。`max_distance = f32::INFINITY` 合法，表示
 "无距离上限"；只有 NaN 与负数会让比较失去确定性，因此只有它们被判非法。
 
-字节口径与 lowering 完全一致（`view_projection` 64 B + `planet` 32 B + 每 tile
-`vertex.bytes + index.bytes`），否则计划里的预算会与图里的预算成为第二套真相。
+字节口径与 lowering 完全一致（`view_projection` 64 B + `planet` 32 B + 每个**唯一**
+物理缓冲的 `bytes` 一次），否则计划里的预算会与图里的预算成为第二套真相；池化帧
+因此只为一份池付费，而不是每个 tile 付一次。
 
 ## 验证
 
 纯主机（null driver，`text/unit/planet_terrain_frame.rs`，14 项）：
 
 - 满帧：1 pass、`2 + 3N` 命令、preamble 与 per-tile 三元组的 handle/slot/range 逐项断言。
+- 池化满帧（`chained_budgets_bind_batching_and_reject_one_below_admission`）：
+  3 个共享池的 tile → `batch_groups = 1`、`indirect_records = 3`、`command_count = 5`
+  且录制流恰 5 条；`max_draws` / `max_unique_buffers` / `max_indirect_records`
+  各取"准入值 − 1"被拒（后两者以 `Graph(..)` 呈现），每次拒绝后
+  `(generation, resident_bytes, band_count)` 与拒绝前完全相同。
 - 空候选 / 全剔除 / 行星单平面外：0 pass、0 命令、0 字节，`outcome = Empty`。
 - 同输入两遍：`outcome` / `selection` / `missing_bands` / `dropped_tiles` / `stats`
   及录制后的 `(pass_count, 每 pass 命令数)` 全等。

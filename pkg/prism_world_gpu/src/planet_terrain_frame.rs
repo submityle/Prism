@@ -91,14 +91,14 @@
 use core::fmt;
 use std::vec::Vec;
 
-use prism_render_driver::Extent3d;
+use prism_render_driver::{BufferId, Extent3d};
 use prism_render_graph::RenderGraph;
 use prism_world_terrain::{TileEdge, TileKey};
 
 use crate::planet_terrain_render_graph::{
-    build_planet_terrain_render_graph, planet_outside_frustum, PlanetTerrainDrawStage,
-    PlanetTerrainFrame, PlanetTerrainGraphLimits, PlanetTerrainRenderGraphError,
-    PlanetTerrainTargets, PlanetTerrainTileDraw,
+    build_planet_terrain_render_graph, planet_outside_frustum, planet_terrain_batch_plan,
+    PlanetTerrainDrawStage, PlanetTerrainFrame, PlanetTerrainGraphLimits,
+    PlanetTerrainRenderGraphError, PlanetTerrainTargets, PlanetTerrainTileDraw,
 };
 use crate::planet_terrain_rhi::PlanetTerrainDrawRange;
 use crate::terrain_lod_morph_residency::{TerrainLodMorphBandKey, TerrainLodMorphResidency};
@@ -196,6 +196,16 @@ pub struct PlanetTerrainFrameLimits {
     /// Maximum tiles the plan may draw. Zero is rejected: it can never satisfy a
     /// visible frame and would hide a configuration mistake.
     pub max_draws: usize,
+    /// Maximum distinct tile buffers the plan may bind. Zero is rejected: a
+    /// visible frame always binds at least one vertex and one index buffer.
+    ///
+    /// A pooled frame binds each physical buffer once no matter how many tiles it
+    /// serves, so this ceiling prices the pool rather than the tile count.
+    pub max_unique_buffers: usize,
+    /// Maximum indirect argument records the plan may need. Zero is rejected: the
+    /// ceiling must admit at least one batched tile, and a caller that never
+    /// records indirectly still pays nothing for it.
+    pub max_indirect_records: usize,
     /// Maximum combined imported buffer bytes (frame uniforms plus visible tile
     /// data), matching the lowering's own accounting.
     pub max_buffer_bytes: u64,
@@ -208,11 +218,18 @@ pub struct PlanetTerrainFrameLimits {
 }
 
 impl PlanetTerrainFrameLimits {
-    /// Default budget: 65536 candidates, 4096 draws, 512 MiB of buffers,
-    /// 64 MiB of morph bands and 262144 occlusion queries.
+    /// Default budget: 65536 candidates, 4096 draws, 8192 distinct buffers, 4096
+    /// indirect records, 512 MiB of buffers, 64 MiB of morph bands and 262144
+    /// occlusion queries.
+    ///
+    /// The buffer and record ceilings default to twice and once the draw ceiling:
+    /// a fully unpooled frame binds two buffers per tile, so the defaults never
+    /// reject a frame the draw ceiling admits.
     pub const DEFAULT: Self = Self {
         max_selection_work: 1 << 16,
         max_draws: 4096,
+        max_unique_buffers: 8192,
+        max_indirect_records: 4096,
         max_buffer_bytes: 512 * 1024 * 1024,
         max_morph_bytes: 64 * 1024 * 1024,
         max_occlusion_queries: 1 << 18,
@@ -313,9 +330,21 @@ pub struct PlanetTerrainFrameStats {
     /// Tiles dropped because their seam bands are not resident.
     pub dropped_tiles: usize,
     /// Imported buffer bytes the selection contributes, frame uniforms included.
+    ///
+    /// Each distinct physical buffer is counted once, so tiles sharing a pool pay
+    /// for the pool rather than for every slice of it.
     pub buffer_bytes: u64,
+    /// Distinct buffers the produced graph binds.
+    pub batch_groups: usize,
+    /// Indirect argument records the selection would need if it were recorded
+    /// indirectly; zero when no group has two tiles.
+    pub indirect_records: usize,
     /// Render commands the produced graph records: zero without a graph, and
-    /// otherwise the lowering's exact `2 + 3 * draws` stream.
+    /// otherwise the lowering's exact batched stream `2 + 2 * batch_groups +
+    /// draws`.
+    ///
+    /// A frame whose tiles share no buffers has one group per tile, so the stream
+    /// is exactly the per-tile `2 + 3 * draws` and batching is invisible.
     pub command_count: usize,
 }
 
@@ -713,13 +742,14 @@ fn plan_frame(
         });
     }
 
+    let draws = resident_draws(input.resident, &selection)?;
     // An empty selection imports nothing, so the graph it lowers to declares no
     // pass and owns no bytes: pricing the two frame uniforms here would report a
     // cost the graph never pays.
-    let buffer_bytes = if selection.is_empty() {
+    let buffer_bytes = if draws.is_empty() {
         0
     } else {
-        planned_bytes(&input.frame, &selection)?
+        planned_bytes(&input.frame, &draws)?
     };
     if buffer_bytes > limits.max_buffer_bytes {
         return Err(PlanetTerrainFrameError::BufferBudgetExceeded {
@@ -730,7 +760,9 @@ fn plan_frame(
     stats.draws = selection.len();
     stats.buffer_bytes = buffer_bytes;
 
-    let draws = resident_draws(input.resident, &selection)?;
+    let batch = planet_terrain_batch_plan(&draws)?;
+    stats.batch_groups = batch.groups;
+    stats.indirect_records = batch.indirect_records;
     let graph = build_planet_terrain_render_graph(
         input.extent,
         input.targets.clone(),
@@ -739,13 +771,15 @@ fn plan_frame(
         &draws,
         PlanetTerrainGraphLimits {
             max_draws: limits.max_draws,
+            max_unique_buffers: limits.max_unique_buffers,
+            max_indirect_records: limits.max_indirect_records,
             max_buffer_bytes: limits.max_buffer_bytes,
         },
     )?;
     stats.command_count = if graph.pass_count() == 0 {
         0
     } else {
-        2 + 3 * selection.len()
+        batch.command_count
     };
     let outcome = if dropped.is_empty() {
         if selection.is_empty() {
@@ -784,6 +818,8 @@ fn empty_plan(
         &[],
         PlanetTerrainGraphLimits {
             max_draws: input.limits.max_draws,
+            max_unique_buffers: input.limits.max_unique_buffers,
+            max_indirect_records: input.limits.max_indirect_records,
             max_buffer_bytes: input.limits.max_buffer_bytes,
         },
     )?;
@@ -998,14 +1034,32 @@ fn find_resident(
         .and_then(|index| resident.get(index))
 }
 
-/// Frame uniforms plus every selected tile's imported vertex and index bytes.
+/// Frame uniforms plus every distinct physical buffer the draws import.
+///
+/// Pooled tiles name the same buffers, so the sum counts each one once; the
+/// result therefore matches the lowering's own resident-byte accounting and a
+/// pool is priced by its size, not by the number of tiles it serves.
 fn planned_bytes(
     frame: &PlanetTerrainFrame,
-    selection: &[PlanetTerrainSelectedTile],
+    draws: &[PlanetTerrainTileDraw],
 ) -> Result<u64, PlanetTerrainFrameError> {
+    let mut slots = Vec::new();
+    slots
+        .try_reserve_exact(2 * draws.len())
+        .map_err(|_| PlanetTerrainFrameError::AllocationFailed)?;
+    for draw in draws {
+        slots.push((draw.vertex.imported.buffer, draw.vertex.bytes));
+        slots.push((draw.index.imported.buffer, draw.index.bytes));
+    }
+    slots.sort_unstable();
     let mut total = frame.view_projection.bytes.checked_add(frame.planet.bytes);
-    for selected in selection {
-        total = total.and_then(|sum| sum.checked_add(selected.buffer_bytes));
+    let mut previous: Option<BufferId> = None;
+    for (buffer, bytes) in slots {
+        if previous == Some(buffer) {
+            continue;
+        }
+        total = total.and_then(|sum| sum.checked_add(bytes));
+        previous = Some(buffer);
     }
     total.ok_or(PlanetTerrainFrameError::BufferBudgetExceeded {
         bytes: u64::MAX,

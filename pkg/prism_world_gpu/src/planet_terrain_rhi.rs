@@ -68,8 +68,36 @@ pub struct PlanetTerrainDrawRange {
     pub indices: Range<u32>,
     /// Vertex range addressed by `indices`.
     pub vertices: Range<u32>,
-    /// Payload bytes of this tile's vertex and index buffers.
+    /// Payload bytes of the vertex and index buffers this range addresses.
     pub bytes: u64,
+}
+
+impl PlanetTerrainDrawRange {
+    /// Returns the draw range of one member of a shared vertex/index pool.
+    ///
+    /// `indices` and `vertices` are absolute spans inside the pool buffers, not
+    /// offsets relative to this tile, so two members never claim the same span.
+    /// `bytes` is the pool's payload size: every member imports the same physical
+    /// buffers and must therefore agree on their size.
+    ///
+    /// A pool member is only drawable together with the rest of its pool: the
+    /// lowering binds a pool once and folds the contiguous spans of one group into
+    /// a single draw, so a caller must admit a pool's members as one contiguous
+    /// run of the draw list.
+    #[must_use]
+    pub const fn pooled(
+        key: TileKey,
+        indices: Range<u32>,
+        vertices: Range<u32>,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            key,
+            indices,
+            vertices,
+            bytes,
+        }
+    }
 }
 
 /// A borrowed, read-only view of one resident tile's GPU buffers.
@@ -145,6 +173,19 @@ impl<'a> PlanetTerrainTile<'a> {
             vertices: 0..self.vertex_count,
             bytes: self.bytes,
         }
+    }
+
+    /// Returns the range of one span of this tile's buffers inside a shared pool.
+    ///
+    /// The spans are pool-absolute, so a pool member addresses its own slice while
+    /// every member imports the pool's single vertex and index buffer.
+    #[must_use]
+    pub fn pooled_draw_range(
+        &self,
+        indices: Range<u32>,
+        vertices: Range<u32>,
+    ) -> PlanetTerrainDrawRange {
+        PlanetTerrainDrawRange::pooled(self.key, indices, vertices, self.bytes)
     }
 }
 

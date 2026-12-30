@@ -744,3 +744,412 @@ fn cache_owned_buffers_feed_the_graph() {
     }
     assert_eq!(bindings, 2, "one vertex and one index binding per tile");
 }
+
+/// Renders one terrain lowering through Metal and returns the 64² RGBA8 pixels
+/// plus the number of recorded commands it took.
+///
+/// The colour and depth targets are created here so two lowerings can be
+/// compared pixel for pixel under identical device state; only the tile buffers
+/// and the recorded stream differ between them.
+fn render_pixels(
+    gpu: &GpuContext,
+    tiles: &[PlanetTerrainTileDraw],
+    native: &BTreeMap<BufferId, wgpu::Buffer>,
+    color_id: u32,
+    depth_id: u32,
+) -> Result<(Vec<u8>, usize), String> {
+    let device = gpu.device();
+    let queue = gpu.queue();
+
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("terrain batch colour"),
+        size: wgpu::Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("terrain batch depth"),
+        size: wgpu::Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+    let depth_view = depth.create_view(&Default::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("terrain batch readback"),
+        size: u64::from(ROW_BYTES * SIDE),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("terrain batch replay"),
+        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+    });
+    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("terrain batch replay"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: u64::from(STRIDE),
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attributes,
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("terrain batch replay"),
+        layout: &device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain batch replay"),
+            entries: &[],
+        }),
+        entries: &[],
+    });
+
+    let graph = build_planet_terrain_render_graph(
+        Extent3d::new_2d(SIDE, SIDE),
+        PlanetTerrainTargets {
+            color: color_target(color_id),
+            depth: depth_target(depth_id),
+        },
+        PlanetTerrainDrawStage {
+            pipeline: PIPELINE,
+            bind_group: BIND_GROUP,
+        },
+        PlanetTerrainFrame {
+            view_projection: imported(0, 64),
+            planet: imported(1, 32),
+            bounds: PlanetTerrainPlanetBounds {
+                center: [0.0, 0.0, 0.0],
+                radius: 10.0,
+            },
+            frustum: visible_frustum(),
+        },
+        tiles,
+        PlanetTerrainGraphLimits::default(),
+    )
+    .map_err(|error| format!("graph declaration: {error}"))?;
+    let recorded = graph
+        .record(&null_device())
+        .map_err(|error| format!("null recording: {error:?}"))?;
+    let Some(Pass::Render {
+        descriptor,
+        commands,
+    }) = recorded.commands().passes.first()
+    else {
+        return Err("expected a single raster pass".to_string());
+    };
+
+    let frame_view_projection = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("batch view projection uniform"),
+        size: 64,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let frame_planet = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("batch planet uniform"),
+        size: 32,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let mut buffers = native.clone();
+    buffers.insert(BufferId::from_parts(0, 1), frame_view_projection);
+    buffers.insert(BufferId::from_parts(1, 1), frame_planet);
+    let mut pipelines = BTreeMap::new();
+    pipelines.insert(PIPELINE, pipeline);
+    let mut bind_groups = BTreeMap::new();
+    bind_groups.insert(BIND_GROUP, bind_group);
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("batch depth pre-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+    }
+    replay(
+        &mut encoder,
+        &ReplayFixture {
+            descriptor,
+            commands,
+            color_view: &color_view,
+            depth_view: &depth_view,
+            pipelines: &pipelines,
+            bind_groups: &bind_groups,
+            buffers: &buffers,
+        },
+    );
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &color,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ROW_BYTES),
+                rows_per_image: Some(SIDE),
+            },
+        },
+        wgpu::Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    readback.map_async(wgpu::MapMode::Read, .., move |result| {
+        let _ = sender.send(result);
+    });
+    gpu.wait();
+    let result = receiver
+        .recv()
+        .map_err(|error| format!("readback callback: {error}"))?;
+    result.map_err(|error| format!("readback mapping: {error:?}"))?;
+    let pixels = readback
+        .get_mapped_range(..)
+        .map_err(|error| format!("mapped readback range: {error:?}"))?
+        .to_vec();
+    readback.unmap();
+    Ok((pixels, commands.len()))
+}
+
+#[test]
+fn pooled_tiles_batch_byte_identically_on_metal() -> Result<(), String> {
+    let Some(gpu) = gpu_or_skip("pooled_tiles_batch_byte_identically_on_metal") else {
+        return Ok(());
+    };
+    let device = gpu.device();
+    let queue = gpu.queue();
+
+    // The same scene, drawn two ways: near quad (green, centre) then far quad
+    // (red, full screen). Depth decides the overlap in both.
+    let (near_vertices, near_indices) = quad(0.5, 0.25, 1.0);
+    let (far_vertices, far_indices) = quad(1.0, 0.75, 0.0);
+    let near_key = TileKey::new(CubeFace::PositiveZ, 1, 0, 0)
+        .map_err(|error| format!("near key: {error:?}"))?;
+    let far_key = TileKey::new(CubeFace::PositiveZ, 1, 1, 0)
+        .map_err(|error| format!("far key: {error:?}"))?;
+
+    // Per-tile baseline: each tile owns one vertex and one index buffer.
+    let mut per_tile_buffers = BTreeMap::new();
+    per_tile_buffers.insert(
+        BufferId::from_parts(10, 1),
+        device_buffer(
+            device,
+            queue,
+            "near terrain vertices",
+            &near_vertices,
+            wgpu::BufferUsages::VERTEX,
+        ),
+    );
+    per_tile_buffers.insert(
+        BufferId::from_parts(11, 1),
+        device_buffer(
+            device,
+            queue,
+            "near terrain indices",
+            &u32_bytes(&near_indices),
+            wgpu::BufferUsages::INDEX,
+        ),
+    );
+    per_tile_buffers.insert(
+        BufferId::from_parts(12, 1),
+        device_buffer(
+            device,
+            queue,
+            "far terrain vertices",
+            &far_vertices,
+            wgpu::BufferUsages::VERTEX,
+        ),
+    );
+    per_tile_buffers.insert(
+        BufferId::from_parts(13, 1),
+        device_buffer(
+            device,
+            queue,
+            "far terrain indices",
+            &u32_bytes(&far_indices),
+            wgpu::BufferUsages::INDEX,
+        ),
+    );
+    let per_tile = vec![
+        PlanetTerrainTileDraw {
+            tile: near_key,
+            vertex: imported(10, 4 * u64::from(STRIDE)),
+            index: imported(11, 6 * 4),
+            range: prism_world_gpu::planet_terrain_rhi::PlanetTerrainDrawRange {
+                key: near_key,
+                indices: 0..6,
+                vertices: 0..4,
+                bytes: 0,
+            },
+        },
+        PlanetTerrainTileDraw {
+            tile: far_key,
+            vertex: imported(12, 4 * u64::from(STRIDE)),
+            index: imported(13, 6 * 4),
+            range: prism_world_gpu::planet_terrain_rhi::PlanetTerrainDrawRange {
+                key: far_key,
+                indices: 0..6,
+                vertices: 0..4,
+                bytes: 0,
+            },
+        },
+    ];
+
+    // Batched: both quads live in one vertex pool and one index pool, and the
+    // two index spans touch, so the lowering folds them into a single draw.
+    let mut pool_vertices = Vec::new();
+    pool_vertices.extend_from_slice(&near_vertices);
+    pool_vertices.extend_from_slice(&far_vertices);
+    let mut pool_indices = near_indices.to_vec();
+    pool_indices.extend(far_indices.iter().map(|index| index + 4));
+    let pool_vertex_bytes = u64::try_from(pool_vertices.len()).unwrap_or(u64::MAX);
+    let pool_index_bytes =
+        u64::try_from(pool_indices.len() * core::mem::size_of::<u32>()).unwrap_or(u64::MAX);
+    let mut pooled_buffers = BTreeMap::new();
+    pooled_buffers.insert(
+        BufferId::from_parts(30, 1),
+        device_buffer(
+            device,
+            queue,
+            "terrain vertex pool",
+            &pool_vertices,
+            wgpu::BufferUsages::VERTEX,
+        ),
+    );
+    pooled_buffers.insert(
+        BufferId::from_parts(31, 1),
+        device_buffer(
+            device,
+            queue,
+            "terrain index pool",
+            &u32_bytes(&pool_indices),
+            wgpu::BufferUsages::INDEX,
+        ),
+    );
+    let pooled = vec![
+        PlanetTerrainTileDraw {
+            tile: near_key,
+            vertex: imported(30, pool_vertex_bytes),
+            index: imported(31, pool_index_bytes),
+            range: prism_world_gpu::planet_terrain_rhi::PlanetTerrainDrawRange::pooled(
+                near_key,
+                0..6,
+                0..4,
+                pool_index_bytes,
+            ),
+        },
+        PlanetTerrainTileDraw {
+            tile: far_key,
+            vertex: imported(30, pool_vertex_bytes),
+            index: imported(31, pool_index_bytes),
+            range: prism_world_gpu::planet_terrain_rhi::PlanetTerrainDrawRange::pooled(
+                far_key,
+                6..12,
+                4..8,
+                pool_index_bytes,
+            ),
+        },
+    ];
+
+    let (per_tile_pixels, per_tile_commands) =
+        render_pixels(&gpu, &per_tile, &per_tile_buffers, 20, 21)?;
+    let (pooled_pixels, pooled_commands) = render_pixels(&gpu, &pooled, &pooled_buffers, 40, 41)?;
+
+    assert_eq!(
+        per_tile_commands, 8,
+        "the per-tile lowering pays 2 + 3 * 2 commands"
+    );
+    assert_eq!(
+        pooled_commands, 5,
+        "the batched lowering pays 2 + 2 * 1 + 1 commands"
+    );
+    assert_eq!(
+        pooled_commands,
+        per_tile_commands - 3,
+        "batching must save exactly the second binding pair plus one draw"
+    );
+    assert_eq!(
+        pooled_pixels, per_tile_pixels,
+        "the batched frame must be byte-identical to the per-tile frame"
+    );
+
+    // Both frames really rendered the same geometry: the near tile wins the
+    // centre and the far tile covers the corners, in both readbacks.
+    for pixels in [&pooled_pixels, &per_tile_pixels] {
+        let centre = pixel(pixels, SIDE / 2, SIDE / 2);
+        assert!(
+            centre[1] > 200 && centre[0] < 60,
+            "the near quad must win the centre pixels, got {centre:?}"
+        );
+        for (x, y) in [(2, 2), (SIDE - 3, 2), (2, SIDE - 3), (SIDE - 3, SIDE - 3)] {
+            let corner = pixel(pixels, x, y);
+            assert!(
+                corner[0] > 200 && corner[1] < 60,
+                "the far quad must cover the corners, got {corner:?} at ({x},{y})"
+            );
+        }
+    }
+
+    Ok(())
+}
