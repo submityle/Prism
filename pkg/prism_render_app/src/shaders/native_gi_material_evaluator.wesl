@@ -661,15 +661,40 @@ fn native_incident_punctual_count() -> u32 {
     if evaluator_config.lighting_mode==2u {return 0u;}
     return execution_table[native_incident_base()+3u];
 }
+fn native_incident_area_count() -> u32 {
+    if evaluator_config.lighting_mode==2u {return 0u;}
+    return execution_table[native_incident_base()+4u];
+}
+// Row bases are rebuilt from the header counts, not from
+// `native_incident_directional_count`, because the oracle branch overrides
+// those counts while the packed rows stay empty.
+fn native_incident_directional_base() -> u32 {
+    return native_incident_base()+24u;
+}
+fn native_incident_punctual_base() -> u32 {
+    return native_incident_directional_base()+execution_table[native_incident_base()+2u]*8u;
+}
+fn native_incident_area_base() -> u32 {
+    return native_incident_punctual_base()+execution_table[native_incident_base()+3u]*20u;
+}
 fn native_incident_lighting_is_valid() -> bool {
     let base=native_incident_base();let words=arrayLength(&execution_table);
-    if base>words || words-base<20u {return false;}
+    if base>words || words-base<24u {return false;}
     let mode=execution_table[base+1u];let dc=execution_table[base+2u];let pc=execution_table[base+3u];
-    if execution_table[base]!=0x50474931u || mode!=evaluator_config.lighting_mode
-        || (mode!=1u && mode!=2u) || dc>1024u || pc>1024u
-        || (mode==2u && (dc!=0u || pc!=0u)) || words-base<20u+dc*8u+pc*20u {return false;}
-    if execution_table[base+4u]==0u {return false;}
-    for(var i=5u;i<20u+dc*8u+pc*20u;i++) {if !finite(native_incident_f32(base+i)) {return false;}}
+    let ac=execution_table[base+4u];
+    // Mode 1 is the analytic publication without areas, mode 3 is the same
+    // publication carrying area emitters, and mode 2 is the oracle. The config
+    // ABI only names 1 and 2, so class 1 accepts header 1 or 3 and class 2
+    // requires the oracle.
+    let abi_mode=evaluator_config.lighting_mode;
+    if execution_table[base]!=0x50474931u || dc>1024u || pc>1024u || ac>1024u
+        || (mode!=1u && mode!=2u && mode!=3u) || ((mode==3u)!=(ac!=0u))
+        || (abi_mode==2u && mode!=2u) || (abi_mode!=2u && mode==2u)
+        || (mode==2u && (dc!=0u || pc!=0u || ac!=0u))
+        || execution_table[base+5u]!=0u || execution_table[base+6u]!=0u || execution_table[base+7u]!=0u
+        || words-base<24u+dc*8u+pc*20u+ac*28u {return false;}
+    if execution_table[base+8u]==0u {return false;}
+    for(var i=5u;i<24u+dc*8u+pc*20u+ac*28u;i++) {if !finite(native_incident_f32(base+i)) {return false;}}
     let style=native_incident_stylized();
     if style.wrap<0.0||style.wrap>1.0||style.ramp_softness<0.0||style.ramp_softness>1.0
         ||style.shadow_threshold<0.0||style.shadow_threshold>1.0||style.shadow_softness<0.0||style.shadow_softness>1.0
@@ -677,24 +702,121 @@ fn native_incident_lighting_is_valid() -> bool {
         ||style.specular_softness<0.0||style.specular_softness>1.0||any(style.specular_color<vec3<f32>(0.0))
         ||style.rim_intensity<0.0||any(style.rim_color<vec3<f32>(0.0))||style.rim_power<0.0 {return false;}
     for(var i=0u;i<dc;i++) {
-        let b=base+20u+i*8u;let d=native_incident_vec3(b);let energy=native_incident_vec3(b+4u);
+        let b=base+24u+i*8u;let d=native_incident_vec3(b);let energy=native_incident_vec3(b+4u);
         let len=dot(d,d);let visibility=native_incident_f32(b+3u);
         if !finite(len)||len<=1e-12||any(energy<vec3<f32>(0.0))||visibility<0.0||visibility>1.0||execution_table[b+7u]!=0u {return false;}
     }
     for(var i=0u;i<pc;i++) {
-        let b=base+20u+dc*8u+i*20u;let scale=native_incident_f32(b+7u);
+        let b=base+24u+dc*8u+i*20u;let scale=native_incident_f32(b+7u);
         let d=native_incident_vec3(b+8u);let len=dot(d,d);let visibility=native_incident_f32(b+12u);
         if native_incident_f32(b+3u)<0.0||scale<0.0||any(native_incident_vec3(b+4u)<vec3<f32>(0.0))||visibility<0.0||visibility>1.0
             || (scale!=0.0 && (!finite(len)||abs(len-1.0)>0.001)) {return false;}
         for(var pad=13u;pad<20u;pad++) {if execution_table[b+pad]!=0u {return false;}}
     }
+    for(var i=0u;i<ac;i++) {
+        let b=base+24u+dc*8u+pc*20u+i*28u;let kind=execution_table[b+24u];
+        let visibility=f32(execution_table[b+25u]);
+        if kind>2u||visibility<0.0||visibility>1.0
+            || execution_table[b+26u]!=0u || execution_table[b+27u]!=0u
+            || any(native_incident_vec3(b+16u)<vec3<f32>(0.0))
+            || native_incident_f32(b+20u)<0.0 || native_incident_f32(b+21u)<0.0 {return false;}
+        if kind!=2u {
+            let d=native_incident_vec3(b+4u);let len=dot(d,d);
+            if !finite(len)||abs(len-1.0)>0.001 {return false;}
+        }
+    }
     return true;
 }
 fn native_incident_stylized() -> RegisteredStylizedParams {
-    let b=native_incident_base()+4u;
+    let b=native_incident_base()+8u;
     return RegisteredStylizedParams(execution_table[b],native_incident_f32(b+1u),native_incident_f32(b+2u),native_incident_f32(b+3u),
         native_incident_f32(b+4u),native_incident_f32(b+5u),native_incident_f32(b+6u),native_incident_f32(b+7u),
         native_incident_vec3(b+8u),native_incident_f32(b+11u),native_incident_vec3(b+12u),native_incident_f32(b+15u));
+}
+
+// Area emitters reach the secondary hit as a four-sample quadrature. These
+// five functions and the accumulation loop below are copies of the composite
+// lane in `lighting_gpu.wesl` (`area_sample`:563, `area_measure`:594,
+// `composite_area_source_cosine`:1233, `basis_tangent`:548); they exist here
+// because the composite lane reads its own storage binding. Delete the copies
+// when the quadrature moves into a shared module.
+const NATIVE_INCIDENT_PI: f32 = 3.141592653589793;
+
+fn native_incident_area_uv(sample:u32) -> vec2<f32> {
+    if sample==1u {return vec2<f32>(0.57735026,-0.57735026);}
+    if sample==2u {return vec2<f32>(-0.57735026,0.57735026);}
+    if sample==3u {return vec2<f32>(0.57735026,0.57735026);}
+    return vec2<f32>(-0.57735026,-0.57735026);
+}
+fn native_incident_area_disk_offset(sample:u32) -> vec2<f32> {
+    if sample==1u {return vec2<f32>(-0.5,0.0);}
+    if sample==2u {return vec2<f32>(0.0,0.5);}
+    if sample==3u {return vec2<f32>(0.0,-0.5);}
+    return vec2<f32>(0.5,0.0);
+}
+fn native_incident_area_capsule_t(sample:u32) -> f32 {
+    if sample==1u {return 0.375;}
+    if sample==2u {return 0.625;}
+    if sample==3u {return 0.875;}
+    return 0.125;
+}
+fn native_incident_area_capsule_angle(sample:u32) -> f32 {
+    if sample==1u {return 1.5707963;}
+    if sample==2u {return 3.1415927;}
+    if sample==3u {return 4.712389;}
+    return 0.0;
+}
+fn native_incident_area_tangent(direction:vec3<f32>) -> vec3<f32> {
+    let n=native_normalize_or(direction,vec3<f32>(0.0,1.0,0.0));
+    let reference=select(vec3<f32>(0.0,1.0,0.0),vec3<f32>(1.0,0.0,0.0),abs(n.y)>0.9);
+    return native_normalize_or(cross(reference,n),vec3<f32>(1.0,0.0,0.0));
+}
+fn native_incident_area_bitangent(direction:vec3<f32>) -> vec3<f32> {
+    let n=native_normalize_or(direction,vec3<f32>(0.0,1.0,0.0));
+    return native_normalize_or(cross(n,native_incident_area_tangent(n)),vec3<f32>(0.0,0.0,1.0));
+}
+fn native_incident_area_sample(row:u32,sample:u32) -> vec3<f32> {
+    let kind=execution_table[row+24u];
+    let origin=native_incident_vec3(row);
+    let radius=native_incident_f32(row+20u);
+    if kind==0u {
+        let uv=native_incident_area_uv(sample);
+        return origin+native_incident_vec3(row+8u)*(radius*uv.x)
+            +native_incident_vec3(row+12u)*(native_incident_f32(row+21u)*uv.y);
+    }
+    let vector_a=native_incident_vec3(row+4u);
+    if kind==1u {
+        let offset=native_incident_area_disk_offset(sample);
+        return origin+native_incident_area_tangent(vector_a)*(radius*offset.x)
+            +native_incident_area_bitangent(vector_a)*(radius*offset.y);
+    }
+    let span=vector_a-origin;
+    let axis=native_normalize_or(span,vec3<f32>(0.0,1.0,0.0));
+    let center=origin+span*native_incident_area_capsule_t(sample);
+    let angle=native_incident_area_capsule_angle(sample);
+    let radial=native_incident_area_tangent(axis)*cos(angle)+native_incident_area_bitangent(axis)*sin(angle);
+    return center+radial*radius;
+}
+fn native_incident_area_measure(row:u32) -> f32 {
+    let kind=execution_table[row+24u];
+    if kind==0u {return 4.0*native_incident_f32(row+20u)*native_incident_f32(row+21u);}
+    let radius=native_incident_f32(row+20u);
+    if kind==1u {return NATIVE_INCIDENT_PI*radius*radius;}
+    let span=native_incident_vec3(row+4u)-native_incident_vec3(row);
+    return 2.0*NATIVE_INCIDENT_PI*radius*sqrt(dot(span,span))
+        +4.0*NATIVE_INCIDENT_PI*radius*radius;
+}
+fn native_incident_area_source_cosine(row:u32,point:vec3<f32>,direction:vec3<f32>) -> f32 {
+    let kind=execution_table[row+24u];
+    let towards_light=-direction;
+    if kind==0u || kind==1u {
+        return max(dot(native_normalize_or(native_incident_vec3(row+4u),vec3<f32>(0.0,-1.0,0.0)),towards_light),0.0);
+    }
+    let origin=native_incident_vec3(row);
+    let axis=native_normalize_or(native_incident_vec3(row+4u)-origin,vec3<f32>(0.0,1.0,0.0));
+    let center=(origin+native_incident_vec3(row+4u))*0.5;
+    let radial=native_normalize_or(point-center,native_incident_area_tangent(axis));
+    return max(dot(radial,towards_light),0.0);
 }
 const NATIVE_INCIDENT_NO_PUNCTUAL: u32 = 0xFFFFFFFFu;
 
@@ -730,7 +852,7 @@ fn registered_light(lighting: RegisteredLightingContext, index: u32) -> Register
     if evaluator_config.lighting_mode==2u {
         return RegisteredLight(native_normalize_or(lighting.frame.normal,vec3<f32>(0.0,1.0,0.0)),vec3<f32>(1.0),1.0,1.0);
     }
-    let base=native_incident_base()+20u;
+    let base=native_incident_directional_base();
     if index<lighting.directional_count {
         let b=base+index*8u;
         return RegisteredLight(normalize(native_incident_vec3(b)),native_incident_vec3(b+4u),native_incident_f32(b+3u),1.0);
@@ -1189,6 +1311,29 @@ fn native_builtin_response(
         let incident=registered_light(lighting,i);if incident.valid==0.0 {continue;}
         let channels=principled_direct_channels_with(surface,frame,DirectLightSample(incident.direction,incident.illuminance,incident.visibility),pre);
         out.direct+=channels.direct;out.transmission+=channels.transmission;
+    }
+    // Area emitters are not registered lights, but each quadrature sample is
+    // exactly one `DirectLightSample`: the composite lane multiplies the same
+    // `measure*0.25*cos_source/d²` irradiance by the same OpenPBR response, so
+    // the hit point must not fall back to plain Lambert here.
+    for(var i=0u;i<native_incident_area_count();i++) {
+        let row=native_incident_area_base()+i*28u;
+        let measure=native_incident_area_measure(row);
+        if !finite(measure)||measure<=0.0 {continue;}
+        let visibility=clamp(f32(execution_table[row+25u]),0.0,1.0);
+        let energy=native_incident_vec3(row+16u);
+        for(var s=0u;s<4u;s++) {
+            let point=native_incident_area_sample(row,s);
+            let delta=point-world_position;let d2=dot(delta,delta);
+            if !finite(d2)||d2<=1e-8 {continue;}
+            let direction=delta*inverseSqrt(d2);
+            let source_cosine=native_incident_area_source_cosine(row,point,direction);
+            if source_cosine<=0.0 {continue;}
+            let illuminance=energy*(measure*0.25*source_cosine/d2);
+            let channels=principled_direct_channels_with(
+                surface,frame,DirectLightSample(direction,illuminance,visibility),pre);
+            out.direct+=channels.direct;out.transmission+=channels.transmission;
+        }
     }
     out.emission = surface.emissive;
     out.alpha = alpha;

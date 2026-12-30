@@ -4,7 +4,9 @@
 // `albedo_hit/π · Σ E_i · max(N_hit·L_i, 0) · visibility_i` and its guards.
 
 use super::*;
-use crate::lighting::{ExtractedLightingInputs, LightingDirectionalInput, LightingPunctualInput};
+use crate::lighting::{
+    ExtractedLightingInputs, LightingAreaInput, LightingDirectionalInput, LightingPunctualInput,
+};
 
 const PI: f32 = core::f32::consts::PI;
 
@@ -235,12 +237,30 @@ fn unavailable_or_malformed_incident_is_rejected_not_zero() {
         }),
         GiCandidateReferenceError::InvalidIncidentLighting(TraceGpuError::IncidentLightingUnavailable)
     );
-    // Area lights stay rejected: they are the next capability gate.
+    // Area emitters are a supported publication, but a malformed one is still
+    // rejected at capture instead of being skipped sample by sample.
     let mut inputs = ExtractedLightingInputs::default();
-    inputs.areas.push(Default::default());
+    inputs.areas.push(LightingAreaInput {
+        shape_kind: [3, 1, 0, 0],
+        ..Default::default()
+    });
     assert_eq!(
         run(&analytic(&inputs, &albedo)),
         GiCandidateReferenceError::InvalidIncidentLighting(TraceGpuError::UnsupportedIncidentLighting)
+    );
+    // A well-formed emitter with zero measure contributes exactly nothing, and
+    // an area publication is no longer a hard error.
+    let mut flat = ExtractedLightingInputs::default();
+    flat.areas.push(Default::default());
+    let (with_flat, _) = single_candidate(Some(&analytic(&flat, &albedo)));
+    let (without, _) = single_candidate(Some(&analytic(
+        &ExtractedLightingInputs::default(),
+        &albedo,
+    )));
+    assert_eq!(
+        with_flat.radiance.map(f32::to_bits),
+        without.radiance.map(f32::to_bits),
+        "a zero-measure emitter must not add energy"
     );
     let empty = ExtractedLightingInputs::default();
     assert_eq!(

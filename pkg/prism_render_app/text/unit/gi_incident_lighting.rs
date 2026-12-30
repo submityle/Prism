@@ -2,7 +2,9 @@
 // explicitly chosen by old fixtures and cannot stand in for a production scene.
 
 use super::*;
-use crate::lighting::{ExtractedLightingInputs, LightingDirectionalInput, LightingPunctualInput};
+use crate::lighting::{
+    ExtractedLightingInputs, LightingAreaInput, LightingDirectionalInput, LightingPunctualInput,
+};
 use core::mem::size_of;
 use prism_render_shading::{DirectLightSample, ShadingFrame};
 
@@ -124,6 +126,33 @@ pub(super) fn cpu_samples(
             visibility: 1.0,
         });
     }
+    for light in &input.areas {
+        let measure = incident_area_measure(light);
+        if !measure.is_finite() || measure <= 0.0 {
+            continue;
+        }
+        // The production quadrature is reused here so the CPU lane cannot drift
+        // from the packed oracle; `incident_area_quadrature_matches_analytic_
+        // emitters` pins its four sample points against closed-form values.
+        let visibility = (light.shape_kind[1] as f32).clamp(0.0, 1.0);
+        for sample_index in 0..4 {
+            let point = incident_area_sample(light, sample_index);
+            let delta: [f32; 3] = core::array::from_fn(|c| point[c] - position[c]);
+            let d2 = delta.iter().map(|v| v * v).sum::<f32>();
+            if !d2.is_finite() || d2 <= 1e-8 {
+                continue;
+            }
+            let direction = delta.map(|v| v / d2.sqrt());
+            let source_cosine = incident_area_source_cosine(light, point, direction);
+            samples.push(DirectLightSample {
+                direction,
+                illuminance: core::array::from_fn(|c| {
+                    light.radiance[c] * measure * 0.25 * source_cosine / d2
+                }),
+                visibility,
+            });
+        }
+    }
     samples
 }
 
@@ -135,15 +164,39 @@ fn incident_publication_is_explicit_bounded_and_transactional() {
         NativeGiIncidentLighting::Unavailable.validate(),
         Err(TraceGpuError::IncidentLightingUnavailable)
     );
-    for variant in 0..6 {
+    for variant in 0..11 {
         let mut input = scene();
         match variant {
             0 => input.directionals[0].illuminance[0] = f32::NAN,
             1 => input.punctuals[0].visibility = -0.1,
             2 => input.punctuals[1].direction = [0.0; 3],
-            3 => input.areas.push(Default::default()),
+            // An unknown area kind is not a silently skippable emitter.
+            3 => input.areas.push(LightingAreaInput {
+                shape_kind: [3, 1, 0, 0],
+                ..Default::default()
+            }),
             4 => input.directionals.resize(1025, Default::default()),
-            _ => input.stylized.bands = 0,
+            5 => input.stylized.bands = 0,
+            // Visibility is published as a count, so 2 is out of range.
+            6 => input.areas.push(LightingAreaInput {
+                shape_kind: [0, 2, 0, 0],
+                ..Default::default()
+            }),
+            7 => input.areas.push(LightingAreaInput {
+                shape_kind: [0, 1, 1, 0],
+                ..Default::default()
+            }),
+            8 => input.areas.push(LightingAreaInput {
+                radiance: [-1.0, 0.0, 0.0, 0.0],
+                ..Default::default()
+            }),
+            // A rectangle/disk carries a propagation direction that must be
+            // normalized, exactly like a spot.
+            9 => input.areas.push(LightingAreaInput {
+                vector_a: [0.0, 0.5, 0.0, 0.0],
+                ..Default::default()
+            }),
+            _ => input.areas.resize(1025, Default::default()),
         }
         let mut packed = vec![3, 7, 9];
         assert!(NativeGiIncidentLighting::Analytic(&input)
@@ -168,22 +221,171 @@ fn incident_suffix_preserves_empty_scene_and_reuses_warm_storage() {
             .append(&mut packed)
             .unwrap();
         assert_eq!(packed.as_ptr(), pointer);
-        assert_eq!(&packed[..4], &[incident_lighting::MAGIC, 1, 2, 2]);
-        assert_eq!(packed.len(), 20 + 2 * 8 + 2 * 20);
+        // `[MAGIC, mode, directional, punctual, area, 0, 0, 0]`.
+        assert_eq!(&packed[..5], &[incident_lighting::MAGIC, 1, 2, 2, 0]);
+        assert_eq!(&packed[5..8], &[0, 0, 0]);
+        assert_eq!(packed.len(), 24 + 2 * 8 + 2 * 20);
         if let Some(first) = baseline {
             if step > 0 {
-                assert_ne!(packed[24], first);
+                // First directional illuminance: 24 header words + 4 row words.
+                assert_ne!(packed[28], first);
             }
         } else {
-            baseline = Some(packed[24]);
+            baseline = Some(packed[28]);
         }
     }
     packed.clear();
     NativeGiIncidentLighting::Analytic(&ExtractedLightingInputs::default())
         .append(&mut packed)
         .unwrap();
-    assert_eq!(&packed[..4], &[incident_lighting::MAGIC, 1, 0, 0]);
-    assert_eq!(packed.len(), 20);
+    assert_eq!(&packed[..5], &[incident_lighting::MAGIC, 1, 0, 0, 0]);
+    assert_eq!(packed.len(), 24);
+}
+
+/// The rig every analytic area expectation below uses: the receiver sits at
+/// the origin facing `+z` and the emitter is two units away on `+z`. For a
+/// rectangle of half extent 0.5 the four corner samples sit at
+/// `|p|² = 4 + 1/6`, so the receiver and source cosines are both `2/|p|` and
+/// the four-sample irradiance of a `radiance = π` emitter is `4π/r⁴`.
+fn rect_light() -> LightingAreaInput {
+    LightingAreaInput {
+        origin: [0.0, 0.0, 2.0, 0.0],
+        vector_a: [0.0, 0.0, -1.0, 0.0],
+        vector_b: [1.0, 0.0, 0.0, 0.0],
+        vector_c: [0.0, 1.0, 0.0, 0.0],
+        radiance: [core::f32::consts::PI; 4],
+        shape: [0.5, 0.5, 0.0, 0.0],
+        shape_kind: [0, 1, 0, 0],
+    }
+}
+
+fn disk_light() -> LightingAreaInput {
+    LightingAreaInput {
+        origin: [0.0, 0.0, 2.0, 0.0],
+        vector_a: [0.0, 0.0, -1.0, 0.0],
+        radiance: [1.0; 4],
+        shape: [0.5, 0.0, 0.0, 0.0],
+        shape_kind: [1, 1, 0, 0],
+        ..Default::default()
+    }
+}
+
+/// Capsule endpoint A to endpoint B carries the segment, not a direction.
+fn capsule_light() -> LightingAreaInput {
+    LightingAreaInput {
+        origin: [-1.0, 0.0, 2.0, 0.0],
+        vector_a: [1.0, 0.0, 2.0, 0.0],
+        radiance: [1.0; 4],
+        shape: [0.4, 0.0, 0.0, 0.0],
+        shape_kind: [2, 1, 0, 0],
+        ..Default::default()
+    }
+}
+
+fn area_scene(light: LightingAreaInput) -> ExtractedLightingInputs {
+    let mut input = ExtractedLightingInputs::default();
+    input.areas = vec![light];
+    input
+}
+
+fn area_hit(light: LightingAreaInput) -> [f32; 3] {
+    let input = area_scene(light);
+    gi_incident_diffuse_radiance(
+        [1.0; 3],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        &NativeGiIncidentLighting::Analytic(&input),
+    )
+    .expect("the analytic area rig is a valid incident publication")
+}
+
+/// Areas use one fixed 28-word record per emitter and their own mode, so the
+/// evaluator can tell a publication with emitters from one without.
+#[test]
+fn incident_area_suffix_publishes_one_fixed_record_per_emitter() {
+    let plain = scene();
+    let mut with_area = scene();
+    with_area.areas.push(rect_light());
+
+    let mut plain_packed = Vec::new();
+    NativeGiIncidentLighting::Analytic(&plain)
+        .append(&mut plain_packed)
+        .unwrap();
+    let mut packed = Vec::new();
+    NativeGiIncidentLighting::Analytic(&with_area)
+        .append(&mut packed)
+        .unwrap();
+
+    // `[MAGIC, mode, directional, punctual, area, 0, 0, 0]`: the presence of an
+    // emitter is the only difference between the two modes.
+    assert_eq!(&plain_packed[..5], &[incident_lighting::MAGIC, 1, 2, 2, 0]);
+    assert_eq!(&packed[..5], &[incident_lighting::MAGIC, 3, 2, 2, 1]);
+    assert_eq!(&packed[5..8], &[0, 0, 0]);
+    assert_eq!(
+        packed.len(),
+        incident_lighting::suffix_words(2, 2, 1),
+        "the append length must be the published layout"
+    );
+    assert_eq!(packed.len(), plain_packed.len() + 28);
+    // Everything before the area record is byte-identical to the area-less
+    // publication, so adding an emitter cannot move a directional or punctual.
+    assert_eq!(&packed[8..plain_packed.len()], &plain_packed[8..]);
+
+    // `LightingAreaInput` order: origin, vector_a, vector_b, vector_c,
+    // radiance, shape, shape_kind.
+    let base = plain_packed.len();
+    assert_eq!(packed[base + 2], 2.0f32.to_bits());
+    assert_eq!(packed[base + 6], (-1.0f32).to_bits());
+    assert_eq!(packed[base + 8], 1.0f32.to_bits());
+    assert_eq!(packed[base + 13], 1.0f32.to_bits());
+    assert_eq!(packed[base + 16], core::f32::consts::PI.to_bits());
+    assert_eq!(packed[base + 20], 0.5f32.to_bits());
+    assert_eq!(packed[base + 21], 0.5f32.to_bits());
+    assert_eq!(packed[base + 24], 0);
+    assert_eq!(packed[base + 25], 1);
+    assert_eq!(&packed[base + 26..base + 28], &[0, 0]);
+}
+
+/// D1: the CPU oracle integrates the composite lane's four-sample quadrature.
+/// Every expectation below is analytic, not a copy of the implementation.
+#[test]
+fn incident_area_quadrature_matches_analytic_emitters() {
+    // Rectangle: `albedo * 4/r⁴` with `r⁴ = (25/6)²`.
+    let rect = area_hit(rect_light());
+    for (channel, value) in rect.iter().enumerate() {
+        assert!(
+            (value - 144.0 / 625.0).abs() <= 1.0e-6,
+            "rect channel {channel}: {value} != 144/625"
+        );
+    }
+    // A rectangle that propagates away from the hit point has a zero source
+    // cosine, so it contributes nothing rather than a negative lobe.
+    let mut backwards = rect_light();
+    backwards.vector_a = [0.0, 0.0, 1.0, 0.0];
+    assert_eq!(area_hit(backwards), [0.0; 3]);
+    // Disk: `measure = πr²` and every sample sits at `|p|² = 4.0625`, so the
+    // response is `albedo * π/r⁴ / π = albedo/r⁴`.
+    let disk = area_hit(disk_light());
+    let r4 = 4.0625f32 * 4.0625f32;
+    for (channel, value) in disk.iter().enumerate() {
+        assert!(
+            (value - 1.0 / r4).abs() <= 1.0e-6,
+            "disk channel {channel}: {value} != 1/{r4}"
+        );
+    }
+    // Capsule A(-1,0,2) -> B(1,0,2) with r = 0.4, `measure = 2.24π`. Only the
+    // first sample faces the receiver: p = (-0.75, 0, 1.6), |p|² = 3.1225, the
+    // receiver cosine is `1.6/|p| = 0.905455`, the source cosine is
+    // `dot(normalize(p - (0,0,2)), -p/|p|) = 0.0516167` and the response is
+    // `0.56 * 0.0516167 * 0.905455 / 3.1225 = 0.008378878`. The other three
+    // samples face away from the receiver.
+    let capsule = area_hit(capsule_light());
+    for (channel, value) in capsule.iter().enumerate() {
+        assert!(
+            (value - 0.008378878).abs() <= 1.0e-6,
+            "capsule channel {channel}: {value} != 0.008378878"
+        );
+    }
 }
 
 /// Light-count/value edits within an allocation reuse the actual pipeline,
@@ -271,7 +473,7 @@ fn incident_light_edits_reuse_the_prepared_execution_allocation_and_binding() {
             assert_eq!(identity, previous);
         }
         previous = Some(identity);
-        assert_eq!(pass.packed_execution_table.len(), 13 + 20 + count * 8);
+        assert_eq!(pass.packed_execution_table.len(), 13 + 24 + count * 8);
     }
     drop(pass);
     device.destroy_buffer(buffer);
@@ -435,12 +637,19 @@ fn hardware_scene_lights_drive_textured_runtime_layers_and_parameter_blends() {
 fn hardware_corrupt_incident_publications_clear_evaluation_and_candidates() {
     let input = scene();
     for corruption in [
+        // magic, mode, directional count, area count past the packed tail
         (0, 0),
         (1, 2),
         (2, 1025),
-        (24, f32::NAN.to_bits()),
-        (27, 1),
-        (5, (-0.1f32).to_bits()),
+        (4, 1),
+        // reserved header words must stay zero
+        (5, 1),
+        (6, 1),
+        // stylized.wrap is the first scalar after the band count
+        (9, (-0.1f32).to_bits()),
+        // first directional illuminance and its reserved word
+        (28, f32::NAN.to_bits()),
+        (31, 1),
     ] {
         run_hardware_material_evaluator_geometry_probe(
             material(),
@@ -461,77 +670,21 @@ fn hardware_corrupt_incident_publications_clear_evaluation_and_candidates() {
     }
 }
 
-/// Real hit evaluation must apply the same material-class and dissolve cut
-/// as raster; a rejected hit must not publish radiance or a valid candidate.
-#[test]
-fn hardware_material_coverage_rejects_masked_and_dissolved_secondary_responses() {
-    use prism_render_material::MaterialRenderClass::*;
-    let input = scene();
-    for (class, alpha, opacity, dissolve, cutoff) in [
-        (Masked, 0.49, 1.0, 0.0, 0.5),
-        (Masked, 0.5, 1.0, 0.0, 0.5),
-        (MaskedTwoSided, 0.8, 0.5, 0.0, 0.5),
-        (Opaque, 0.0, 0.0, 0.0, 0.5),
-        (Opaque, 1.0, 1.0, 1.0, 0.0),
-        (Masked, 1.0, 1.0, 1.0, 0.0),
-        (Masked, 1.0, 1.0, f32::NAN, 0.5),
-    ] {
-        let mut surface = material();
-        surface.base_color[3] = alpha;
-        surface.geometry_opacity = opacity;
-        surface.alpha_cutoff = cutoff;
-        let coverage = prism_render_shading::evaluate_material_coverage(
-            class, alpha, opacity, 1.0, cutoff, dissolve, [0.25, 0.5],
-        );
-        let visibility = match coverage {
-            None => -1.0,
-            Some(sample) if sample.coverage == 0.0 => 0.0,
-            Some(_) => 1.0,
-        };
-        let expected = expected(&input, Arm::Lit);
-        run_hardware_material_evaluator_geometry_probe(
-            surface,
-            1 << prism_render_material::ClosureKind::Emission as u32,
-            String::new(), &expected, false, None, None, None,
-            Some(SceneProbe {
-                inputs: &input, arm: Arm::Lit, corruption: None,
-                coverage: Some(CoverageProbe { render_class: class as u32, dissolve, visibility }),
-            }),
-        );
-    }
-}
-
-/// D2: the GPU candidate radiance must equal the CPU oracle that integrates the
-/// same analytic lights at the hit point. A diffuse-only material removes the
-/// dielectric specular lobe, so the oracle's Lambert integrand *is* the whole
-/// GPU response instead of only its diffuse part.
-#[test]
-fn hardware_hit_point_direct_term_matches_the_cpu_oracle() {
-    use crate::lighting::LightingSurfaceInput;
+/// One triangle per variant at `z = -1` with a ray from `(3i, 0, 0)` along
+/// `-z`, so every hit is exactly `(3i, 0, -1)` with the shading normal
+/// `(0, 0, 1)` the evaluator probe uploads.
+fn hit_point_oracle_rig(
+    count: usize,
+) -> (
+    PackedTraceScene,
+    Vec<TraceRay>,
+    Vec<TraceHit>,
+    Vec<LightingSurfaceInput>,
+    Vec<u64>,
+) {
     use prism_render_architecture::ray_scene::{
         Bvh, GpuBvhBuffers, RayHitAttributeRecord, RayHitIdentity, Triangle,
     };
-
-    // Lambert only: no specular/metal/coat/fuzz/subsurface/transmission lobe and
-    // no emission, so `direct` is exactly `base_color / PI * E * cos`.
-    let surface = prism_render_material::GpuSurfaceParameters {
-        base_color: [0.3, 0.5, 0.7, 1.0],
-        base_weight: 1.0,
-        base_metalness: 0.0,
-        base_diffuse_roughness: 0.0,
-        specular_weight: 0.0,
-        specular_roughness: 1.0,
-        emission_color: [0.0; 4],
-        emission_luminance: 0.0,
-        coat_weight: 0.0,
-        fuzz_weight: 0.0,
-        subsurface_weight: 0.0,
-        transmission_weight: 0.0,
-        thin_film_weight: 0.0,
-        ..Default::default()
-    };
-    let lighting_inputs = scene();
-    let count = 3usize;
 
     // Mirror of the evaluator probe geometry: one triangle per variant at
     // z = -1, ray from (3i, 0, 0) along -z, so every hit is exactly (3i, 0, -1).
@@ -621,6 +774,77 @@ fn hardware_hit_point_direct_term_matches_the_cpu_oracle() {
         });
         stable_ids.push(42);
     }
+    (scene, rays, hits, surfaces, stable_ids)
+}
+
+/// Real hit evaluation must apply the same material-class and dissolve cut
+/// as raster; a rejected hit must not publish radiance or a valid candidate.
+#[test]
+fn hardware_material_coverage_rejects_masked_and_dissolved_secondary_responses() {
+    use prism_render_material::MaterialRenderClass::*;
+    let input = scene();
+    for (class, alpha, opacity, dissolve, cutoff) in [
+        (Masked, 0.49, 1.0, 0.0, 0.5),
+        (Masked, 0.5, 1.0, 0.0, 0.5),
+        (MaskedTwoSided, 0.8, 0.5, 0.0, 0.5),
+        (Opaque, 0.0, 0.0, 0.0, 0.5),
+        (Opaque, 1.0, 1.0, 1.0, 0.0),
+        (Masked, 1.0, 1.0, 1.0, 0.0),
+        (Masked, 1.0, 1.0, f32::NAN, 0.5),
+    ] {
+        let mut surface = material();
+        surface.base_color[3] = alpha;
+        surface.geometry_opacity = opacity;
+        surface.alpha_cutoff = cutoff;
+        let coverage = prism_render_shading::evaluate_material_coverage(
+            class, alpha, opacity, 1.0, cutoff, dissolve, [0.25, 0.5],
+        );
+        let visibility = match coverage {
+            None => -1.0,
+            Some(sample) if sample.coverage == 0.0 => 0.0,
+            Some(_) => 1.0,
+        };
+        let expected = expected(&input, Arm::Lit);
+        run_hardware_material_evaluator_geometry_probe(
+            surface,
+            1 << prism_render_material::ClosureKind::Emission as u32,
+            String::new(), &expected, false, None, None, None,
+            Some(SceneProbe {
+                inputs: &input, arm: Arm::Lit, corruption: None,
+                coverage: Some(CoverageProbe { render_class: class as u32, dissolve, visibility }),
+            }),
+        );
+    }
+}
+
+/// D2: the GPU candidate radiance must equal the CPU oracle that integrates the
+/// same analytic lights at the hit point. A diffuse-only material removes the
+/// dielectric specular lobe, so the oracle's Lambert integrand *is* the whole
+/// GPU response instead of only its diffuse part.
+#[test]
+fn hardware_hit_point_direct_term_matches_the_cpu_oracle() {
+    // Lambert only: no specular/metal/coat/fuzz/subsurface/transmission lobe and
+    // no emission, so `direct` is exactly `base_color / PI * E * cos`.
+    let surface = prism_render_material::GpuSurfaceParameters {
+        base_color: [0.3, 0.5, 0.7, 1.0],
+        base_weight: 1.0,
+        base_metalness: 0.0,
+        base_diffuse_roughness: 0.0,
+        specular_weight: 0.0,
+        specular_roughness: 1.0,
+        emission_color: [0.0; 4],
+        emission_luminance: 0.0,
+        coat_weight: 0.0,
+        fuzz_weight: 0.0,
+        subsurface_weight: 0.0,
+        transmission_weight: 0.0,
+        thin_film_weight: 0.0,
+        ..Default::default()
+    };
+    let lighting_inputs = scene();
+    let count = 3usize;
+
+    let (scene, rays, hits, surfaces, stable_ids) = hit_point_oracle_rig(count);
 
     let hit_albedo: Vec<[f32; 3]> = (0..count)
         .map(|_| {
@@ -727,6 +951,143 @@ fn hardware_hit_point_direct_term_matches_the_cpu_oracle() {
     }
     eprintln!(
         "D2: hardware vs CPU OpenPBR worst {worst_hardware:e}; \
+         plain-Lambert oracle vs OpenPBR worst {worst_oracle:e} (documented offset)"
+    );
+}
+
+/// D2 for emitters: an area light published into the incident suffix must land
+/// on the hardware hit point with exactly the energy the composite lane applies,
+/// i.e. the packed four-sample quadrature times OpenPBR's diffuse response. The
+/// emitter sits two units in front of the triangle hit at `(0, 0, -1)`, whose
+/// shading normal is `(0, 0, 1)`, so the closed form from D1 applies unchanged.
+#[test]
+fn hardware_area_hit_point_direct_term_matches_the_cpu_oracle() {
+    let surface = prism_render_material::GpuSurfaceParameters {
+        base_color: [0.3, 0.5, 0.7, 1.0],
+        base_weight: 1.0,
+        base_metalness: 0.0,
+        base_diffuse_roughness: 0.0,
+        specular_weight: 0.0,
+        specular_roughness: 1.0,
+        emission_color: [0.0; 4],
+        emission_luminance: 0.0,
+        coat_weight: 0.0,
+        fuzz_weight: 0.0,
+        subsurface_weight: 0.0,
+        transmission_weight: 0.0,
+        thin_film_weight: 0.0,
+        ..Default::default()
+    };
+    // `rect_light()` sits at `z = 2` for a receiver at the origin; the probe
+    // hit is at `(0, 0, -1)`, so move the emitter to `z = 1` to keep the same
+    // two-unit rig the D1 closed form is written for.
+    let mut emitter = rect_light();
+    emitter.origin = [0.0, 0.0, 1.0, 0.0];
+    let mut lighting_inputs = ExtractedLightingInputs::default();
+    lighting_inputs.areas = vec![emitter];
+    let count = 1usize;
+
+    let (scene, rays, hits, surfaces, stable_ids) = hit_point_oracle_rig(count);
+    let hit_albedo: Vec<[f32; 3]> = (0..count)
+        .map(|_| {
+            [
+                surface.base_color[0],
+                surface.base_color[1],
+                surface.base_color[2],
+            ]
+        })
+        .collect();
+    let emission = vec![[0.0f32; 3]; count];
+    let oracle = build_gi_candidates_reference_with_incident(
+        &scene,
+        &rays,
+        &hits,
+        &surfaces,
+        &stable_ids,
+        0,
+        &emission,
+        &GiHitIncident {
+            albedo: &hit_albedo,
+            lighting: NativeGiIncidentLighting::Analytic(&lighting_inputs),
+        },
+    )
+    .expect("the oracle accepts an area-only scene");
+    let expected: Vec<[f32; 3]> = oracle.iter().map(|batch| batch[0].radiance).collect();
+
+    // The oracle must be the D1 closed form at this hit point, not merely some
+    // positive number, or the hardware comparison below proves nothing.
+    for c in 0..3 {
+        let closed_form = surface.base_color[c] * 144.0 / 625.0;
+        assert!(
+            (expected[0][c] - closed_form).abs() <= 1.0e-6,
+            "oracle {c}: {} != albedo*144/625 = {closed_form}",
+            expected[0][c]
+        );
+    }
+
+    let candidates = run_hardware_material_evaluator_geometry_probe(
+        surface,
+        1 << prism_render_material::ClosureKind::Emission as u32,
+        String::new(),
+        &expected,
+        false,
+        None,
+        None,
+        None,
+        Some(SceneProbe {
+            inputs: &lighting_inputs,
+            arm: Arm::Lit,
+            corruption: None,
+            coverage: None,
+        }),
+    );
+    assert_eq!(candidates.len(), count);
+
+    let cpu_surface = prism_render_shading::surface_sample_from_parameters(&surface);
+    let mut cpu = [0.0f32; 3];
+    for light in cpu_samples(&lighting_inputs, [0.0, 0.0, -1.0]) {
+        let pre = prism_render_shading::principled_pre(&cpu_surface, &frame());
+        let channels = prism_render_shading::evaluate_principled_direct_channels_with_budget(
+            cpu_surface,
+            frame(),
+            light,
+            &pre,
+            &prism_render_shading::LobeSampleBudget::default(),
+        );
+        for c in 0..3 {
+            cpu[c] += channels.direct[c] + channels.transmission[c];
+        }
+    }
+    assert_eq!(candidates[0].visibility, 1.0, "the area hit must be valid");
+    let mut worst_hardware = 0.0f32;
+    let mut worst_oracle = 0.0f32;
+    for c in 0..3 {
+        assert!(cpu[c] > 1.0e-3, "CPU channel {c} must be lit, got {}", cpu[c]);
+        let hardware = (candidates[0].radiance[c] - cpu[c]).abs() / cpu[c];
+        worst_hardware = worst_hardware.max(hardware);
+        assert!(
+            hardware <= 1.0e-4,
+            "candidate {c}: {} vs CPU OpenPBR {} (relative {hardware:e})",
+            candidates[0].radiance[c],
+            cpu[c]
+        );
+        // Same documented gap as the analytic-light D2: OpenPBR's base diffuse
+        // is Lambert plus an angle-dependent term that survives
+        // `specular_weight = 0`, so the plain-Lambert oracle cannot match it
+        // inside 1e-4.
+        // The quadrature samples arrive at `cos ~ 0.49`, where OpenPBR's
+        // angle-dependent diffuse term is larger than on the analytic rig
+        // (5e-4..1e-3 there), so this budget is wider on purpose.
+        let oracle_gap = (cpu[c] - expected[0][c]).abs() / expected[0][c];
+        worst_oracle = worst_oracle.max(oracle_gap);
+        assert!(
+            oracle_gap <= 5.0e-3,
+            "oracle {c}: {oracle_gap:e} from CPU OpenPBR exceeds the documented \
+             base-diffuse offset budget"
+        );
+    }
+    eprintln!(
+        "D2 areas: hardware vs CPU OpenPBR worst {worst_hardware:e}; \
          plain-Lambert oracle vs OpenPBR worst {worst_oracle:e} (documented offset)"
     );
 }

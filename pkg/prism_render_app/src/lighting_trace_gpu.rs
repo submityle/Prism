@@ -7,7 +7,8 @@
 use std::{borrow::Cow, sync::Arc};
 
 use crate::lighting::{
-    ExtractedLightingInputs, LightingGiCandidateInput, LightingMaterialProof, LightingSurfaceInput,
+    ExtractedLightingInputs, LightingAreaInput, LightingGiCandidateInput,
+    LightingMaterialProof, LightingSurfaceInput,
 };
 use crate::lighting_gpu::LightingGiCandidateTarget;
 use crate::material::DEFAULT_TEXTURE_HEAP_CAPACITY as MATERIAL_TEXTURE_HEAP_CAPACITY;
@@ -296,8 +297,10 @@ pub fn build_gi_candidates_reference_with_incident(
 /// `intensity / max(d², 1e-4)` scaled by the range window
 /// `(1 - min(d²/range², 1)²)²` and, for spots, by `cone²` of
 /// `clamp(dot(spot_direction, -L), 0, 1)` scaled by `spot_scale` and offset.
-/// Area lights are rejected upstream by [`NativeGiIncidentLighting::validate`]
-/// and stay rejected here rather than silently contributing zero.
+/// Areas contribute the four-sample quadrature the composite lane uses
+/// (`lighting_gpu.rs:1114-1141`):
+/// `E = radiance · measure · 0.25 · cos_source / d²` per sample, then
+/// `E · max(N_hit·L, 0) · visibility`.
 pub fn gi_incident_diffuse_radiance(
     albedo: [f32; 3],
     position: [f32; 3],
@@ -364,12 +367,162 @@ pub fn gi_incident_diffuse_radiance(
             irradiance[channel] += light.intensity[channel] * attenuation * cosine;
         }
     }
+    for light in &inputs.areas {
+        let measure = incident_area_measure(light);
+        if !measure.is_finite() || measure <= 0.0 {
+            continue;
+        }
+        let visibility = (light.shape_kind[1] as f32).clamp(0.0, 1.0);
+        for sample_index in 0..4_u32 {
+            let point = incident_area_sample(light, sample_index);
+            let to_light = sub(point, position);
+            let distance_squared = dot(to_light, to_light);
+            if !distance_squared.is_finite() || distance_squared <= 1.0e-8 {
+                continue;
+            }
+            let direction = mul(to_light, distance_squared.sqrt().recip());
+            let cosine = dot(normal, direction).max(0.0);
+            let cosine_source = incident_area_source_cosine(light, point, direction);
+            // Same grouping as the composite loop: the quadrature weight and
+            // the four-sample average are folded into `E`, and visibility is
+            // applied with the cosine afterwards.
+            let illuminance = mul(
+                truncate3(light.radiance),
+                measure * 0.25 * cosine_source / distance_squared,
+            );
+            for channel in 0..3 {
+                irradiance[channel] += illuminance[channel] * cosine * visibility;
+            }
+        }
+    }
     let pi = core::f32::consts::PI;
     Ok([
         albedo[0] * irradiance[0] / pi,
         albedo[1] * irradiance[1] / pi,
         albedo[2] * irradiance[2] / pi,
     ])
+}
+
+// The three helpers below duplicate `crate::lighting::{area_sample,
+// area_measure, basis_tangent, basis_bitangent}` (`lighting.rs:1566`, `:1611`,
+// `:1627`), which are private to that module. They are reproduced verbatim in
+// sample order and constants so the oracle cannot drift from
+// `evaluate_area_direct`; delete them once those functions are shared.
+
+/// Mirrors `crate::lighting::area_sample` (`lighting.rs:1566`).
+fn incident_area_sample(light: &LightingAreaInput, sample_index: u32) -> [f32; 3] {
+    let index = sample_index as usize;
+    let origin = truncate3(light.origin);
+    let vector_a = truncate3(light.vector_a);
+    if light.shape_kind[0] == 0 {
+        let uv = [
+            [-0.57735026, -0.57735026],
+            [0.57735026, -0.57735026],
+            [-0.57735026, 0.57735026],
+            [0.57735026, 0.57735026],
+        ][index];
+        return add(
+            add(
+                origin,
+                mul(truncate3(light.vector_b), light.shape[0] * uv[0]),
+            ),
+            mul(truncate3(light.vector_c), light.shape[1] * uv[1]),
+        );
+    }
+    if light.shape_kind[0] == 1 {
+        let offsets = [[0.5, 0.0], [-0.5, 0.0], [0.0, 0.5], [0.0, -0.5]][index];
+        return add(
+            add(
+                origin,
+                mul(
+                    incident_basis_tangent(vector_a),
+                    light.shape[0] * offsets[0],
+                ),
+            ),
+            mul(
+                incident_basis_bitangent(vector_a),
+                light.shape[0] * offsets[1],
+            ),
+        );
+    }
+    let axis = normalize_or(sub(vector_a, origin), [0.0, 1.0, 0.0]);
+    let t = [0.125, 0.375, 0.625, 0.875][index];
+    let angle: f32 = [0.0, 1.5707963, 3.1415927, 4.712389][index];
+    let center = add(origin, mul(sub(vector_a, origin), t));
+    let radial = add(
+        mul(incident_basis_tangent(axis), angle.cos()),
+        mul(incident_basis_bitangent(axis), angle.sin()),
+    );
+    add(center, mul(radial, light.shape[0]))
+}
+
+/// Mirrors `crate::lighting::area_measure` (`lighting.rs:1611`).
+fn incident_area_measure(light: &LightingAreaInput) -> f32 {
+    let pi = core::f32::consts::PI;
+    if light.shape_kind[0] == 0 {
+        return 4.0 * light.shape[0] * light.shape[1];
+    }
+    if light.shape_kind[0] == 1 {
+        return pi * light.shape[0] * light.shape[0];
+    }
+    let span = sub(truncate3(light.vector_a), truncate3(light.origin));
+    let length = dot(span, span).sqrt();
+    2.0 * pi * light.shape[0] * length + 4.0 * pi * light.shape[0] * light.shape[0]
+}
+
+/// Mirrors `composite_area_source_cosine` (`lighting_gpu.rs:1233`).
+fn incident_area_source_cosine(
+    light: &LightingAreaInput,
+    point: [f32; 3],
+    direction: [f32; 3],
+) -> f32 {
+    let towards_light = mul(direction, -1.0);
+    if light.shape_kind[0] == 0 || light.shape_kind[0] == 1 {
+        return dot(
+            normalize_or(truncate3(light.vector_a), [0.0, -1.0, 0.0]),
+            towards_light,
+        )
+        .max(0.0);
+    }
+    let axis = normalize_or(
+        sub(truncate3(light.vector_a), truncate3(light.origin)),
+        [0.0, 1.0, 0.0],
+    );
+    let center = mul(add(truncate3(light.origin), truncate3(light.vector_a)), 0.5);
+    let radial = normalize_or(sub(point, center), incident_basis_tangent(axis));
+    dot(radial, towards_light).max(0.0)
+}
+
+/// Mirrors `crate::lighting::basis_tangent` (`lighting.rs:1627`).
+fn incident_basis_tangent(direction: [f32; 3]) -> [f32; 3] {
+    let n = normalize_or(direction, [0.0, 1.0, 0.0]);
+    let reference = if n[1].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    normalize_or(cross(reference, n), [1.0, 0.0, 0.0])
+}
+
+/// Mirrors `crate::lighting::basis_bitangent` (`lighting.rs:1638`).
+fn incident_basis_bitangent(direction: [f32; 3]) -> [f32; 3] {
+    let n = normalize_or(direction, [0.0, 1.0, 0.0]);
+    normalize_or(cross(n, incident_basis_tangent(n)), [0.0, 0.0, 1.0])
+}
+
+/// First three lanes of a packed light row.
+fn truncate3(value: [f32; 4]) -> [f32; 3] {
+    [value[0], value[1], value[2]]
+}
+
+/// Mirrors `crate::lighting::normalize_or` (`lighting.rs:1726`).
+fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let length_squared = dot(value, value);
+    if length_squared.is_finite() && length_squared > 1.0e-12 {
+        mul(value, length_squared.sqrt().recip())
+    } else {
+        fallback
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -909,7 +1062,9 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
         inputs: &'a crate::lighting::ExtractedLightingInputs,
     ) -> Self {
         self.incident_lighting = NativeGiIncidentLighting::Analytic(inputs);
-        self.config.lighting_mode = self.incident_lighting.mode();
+        // The config ABI only names modes 1 and 2, so it carries the capability
+        // class while the packed suffix header carries the finer mode.
+        self.config.lighting_mode = self.incident_lighting.config_mode();
         self
     }
 
@@ -959,7 +1114,7 @@ impl<'a> NativeGiMaterialEvaluatorInput<'a> {
         // Common metadata admission is followed by the actual resource/owner
         // checks below; a logical heap count alone never proves a binding.
         if self.config.validate().is_err()
-            || self.config.lighting_mode != self.incident_lighting.mode()
+            || self.config.lighting_mode != self.incident_lighting.config_mode()
         {
             return Err(TraceGpuError::InvalidMaterialEvaluator);
         }
