@@ -2,7 +2,7 @@
 
 - 版本：v0.1.0（`prism_world_physics_bridge` 0.1.0）
 - 适用引擎：Prism workspace（Rust edition 2024，验证工具链 rustc 1.96.0 / clippy 1.96.0）
-- 状态：SHIPPED（CPU 网格哈希宽相位、单测/集成测试与墙钟基准均真实通过；尚未接入窄相位内部裁剪与 ECS 自动注册）
+- 状态：SHIPPED（CPU 网格哈希宽相位、单测/集成测试与墙钟基准均真实通过；v0.2 起已接入窄相位 cell 循环，仍缺 ECS 自动注册）
 - 日期：2026-12-30
 - 关联：`docs/prism_world_system_implementation_zh.md` §M7；`pkg/prism_world_physics_bridge/src/sdf/broad_phase.rs`
 
@@ -17,10 +17,13 @@ cell 数线性膨胀，且没有任何可复现的候选收缩口径。
 构建均匀网格哈希，查询每球返回**按稳定顺序排序的候选 cell 列表**，把「每球 × 每 cell」降为
 「每球 × 空间哈希候选」。
 
-不在本切片范围内（`PLANNED`）：
+`v0.2` 把候选真正接进窄相位：`SdfContactCache::generate_with_broad_phase` 在缓存层内部跑「每球 ×
+候选 cell」的循环，未覆盖的 `(球, cell)` 组合完全不查询（见 §4.1、§4.2）。全量语义没有任何改动——
+`SdfContactCache::generate` 仍是唯一的全量入口，新路径只在它之外增加一个入口。
 
-- 不把候选直接接进某一 narrow phase 实现内部做 cell 循环裁剪；`src/sdf/contact_cache.rs` 语义零改动。
-- 不实现 ECS 自动注册/自动收集 resident cell。
+仍不在本切片范围内（`PLANNED`）：
+
+- 不实现 ECS 自动注册/自动收集 resident cell；cell 毫米 AABB 仍由调用方构造。
 - 不做 GPU、后台线程、并行分桶或 SIMD 版本。
 - 不给 `--release` P50/P95/P99 帧预算证据（见 §8 未覆盖项）。
 
@@ -35,6 +38,7 @@ cell 数线性膨胀，且没有任何可复现的候选收缩口径。
 | `SdfBroadPhaseLimits::new(max_cells, max_grid_cells, max_candidates_per_sphere, max_work, max_temp_bytes)` | 五项显式预算 |
 | `SdfBroadPhaseError` | 见 §5 的 fail-closed 枚举 |
 | `SdfBroadPhase` | `new(config, limits)` / `update(&[cell])` / `query(&[sphere])` / `cells()` / `grid_cells()` / `candidates()` / `candidates_for(sphere)` / `report()` / `fingerprint()` / `config()` / `limits()` |
+| `SdfBroadPhaseGenerateReport { spheres, spheres_admitted, spheres_skipped, spheres_unknown, candidates, cell_probes, sample_fetches, generate }` | 窄相位候选路径的真实计数：brick 访问次数（`cell_probes`）、brick 切片读取次数（`sample_fetches`）、球分类计数与内层 `SdfContactGenerateReport` |
 
 主要签名：
 
@@ -44,6 +48,22 @@ pub fn update(&mut self, cells: &[SdfBroadPhaseCell]) -> Result<(), SdfBroadPhas
 pub fn query(&mut self, spheres: &[SdfBroadPhaseSphere]) -> Result<&[SdfBroadPhaseCandidate], SdfBroadPhaseError>;
 pub fn candidates_for(&self, sphere: u32) -> &[SdfBroadPhaseCandidate]; // 空切片表示该球无候选
 pub fn fingerprint(&self) -> u64;
+
+// 窄相位接入（`impl SdfContactCache`）
+pub fn generate_with_broad_phase(
+    &mut self,
+    broad: &SdfBroadPhase,
+    batch: &SdfSphereContactBatch,
+    snapshot: &SdfPhysicsSnapshot,
+    world: &PhysicsWorld,
+) -> Result<SdfBroadPhaseGenerateReport, SdfContactCacheError>;
+pub fn generate_exhaustive_cells(
+    &mut self,
+    broad: &SdfBroadPhase,
+    batch: &SdfSphereContactBatch,
+    snapshot: &SdfPhysicsSnapshot,
+    world: &PhysicsWorld,
+) -> Result<SdfBroadPhaseGenerateReport, SdfContactCacheError>;
 ```
 
 `SdfBroadPhaseReport` 记录 `cells / grid_cells / buckets / spheres / probes / scanned / work / candidates`，
@@ -102,8 +122,61 @@ brick 0，padding 100 mm 得 brick 0 与 1；同时用「只有 brick 0 的 snap
    全量路径也不会有 contact。集成测试 `culled_spheres_contribute_no_manifolds` 在真实
    snapshot/PhysicsWorld 上证明：全量批次的 manifold 集合与被裁剪后的集合**逐位相等**，且被跳过的球确实
    没有 manifold。
-3. cell 级收缩留给未来 narrow phase：届时把 `candidates_for` 的 cell 列表传入，把「逐 cell 距离查询」
-   限定在候选集内；由于宽相位只做保守过滤（不漏报），结果仍与全量一致。
+3. cell 级收缩由缓存层自己执行（`v0.2`）：`generate_with_broad_phase` 把 cell 循环搬进
+   `contact_cache.rs`，只对候选 `(sphere, cell, brick)` 取样本；因为宽相位只做保守过滤（不漏报），
+   结果与全量逐位一致（§4.2 给证据，§4.1 给机制）。
+
+## 4.1 候选感知生成（`generate_with_broad_phase`）
+
+`SdfSphereContactBatch::generate` 本身是「每球一次球心梯度查询」，笛卡尔积只在消费方按 resident cell
+驱动时出现。因此 cell 循环落在缓存层，admitted 路径与全量路径**共用同一套几何**，区别只在「取哪些
+brick 的格点」：
+
+1. 球心由 `SdfSphereBody` 的世界位置换算出毫米格点（与 `sphere_batch::position_to_world_mm` 同一公式：
+   `f64 → ×1000 → round`，再 checked 加 `physics_origin_mm`）。
+2. `bracket_corners` 把 mip 三线性括号的 8 个格点算出来：每轴分数 `f`、两个整数格点、以及每个格点所在
+   的 `(brick, offset)`。格点与 brick 的换算只用整数（`edge_mm = mip_voxel_mm × brick_size`），负数向下取整。
+3. 逐候选 `(sphere, cell, brick)`：`collect_brick` 把该 brick 的切片一次性拷进 64 槽 scratch（
+   `sample_fetches += 1`、`cell_probes += 1`），按 `offsets` 把命中括号的格点填进 `samples[8]`。
+4. 八个角全部填满后，`interpolate_gradient` 用与 `sampling.rs` 完全相同的三线性权重算出距离与梯度，
+   `manifold_from_gradient` 用与 `contact.rs::sphere_contact_manifold` 完全相同的规则（`distance > radius`
+   ⇒ 无接触；法线、`point_a/point_b`、穿透深度、`ContactManifold::new`）构造 manifold。
+5. 输出顺序 = `self.spheres` 顺序（构造期已按 `(index, generation)` 排序），与 `generate` 一致；staging 逻辑
+   原样复用（抽成 `stage_generated`），所以 `SdfContactKey.sphere` 仍然是批次内 ordinal，key 逐位不变。
+
+`generate_exhaustive_cells` 共用同一套 admission 机制，但把「每个球 × 每条 cell」全部走一遍，作为
+「同样的取数方式、不裁剪」的对照基准：任何差异都只能来自裁剪，不可能来自实现细节。
+
+## 4.2 逐位等价证据
+
+`text/integration/sdf_broad_phase_narrow_phase.rs` 的 `admitted_path_is_bit_identical_to_the_plain_path`
+在真实 `SdfPhysicsSnapshot` + `PhysicsWorld` 上让两条路径产出 `Vec<ContactManifold>`，逐元素逐字段
+（`body_a/body_b/child_indices/leaf_materials/leaf_self_collision/normal/point_a/point_b/penetration`，浮点用
+`to_bits()` 比较）断言相等，而不是只比数量。`candidate_gate_matches_the_exhaustive_cell_sweep` 再把
+admitted 与 exhaustive 两条 cell 循环对齐：`exhaustive_report.cell_probes == 1600 × 球数`、
+`admitted_report.cell_probes == candidates`，且两者 manifold 逐位相等。
+
+`SdfBroadPhaseGenerateReport` 的计数是**真实计数**，不是估算：`cell_probes` 只在 `collect_brick` 入口自增，
+`sample_fetches` 还包含「未覆盖角需要确认 brick 是否 resident」的那一次查询。
+
+## 4.3 fail-closed 条件
+
+候选集可能漏报，因此分两层设防：
+
+1. **前置错配校验（任何采样之前）** `verify_admission` 要求：`broad.report().spheres == batch.spheres().len()`；
+   `broad.report().cells == snapshot.grid().brick_count()`；每条 cell 的 `brick.mip == batch.mip()`，且
+   `min_mm`/`max_mm` 恰好等于 `brick_origin + [0, edge_mm - 1]`。任一不符即返回
+   `BroadPhaseSphereCountMismatch` / `BroadPhaseCoverageMismatch` / `BroadPhaseCellBoundsMismatch`——防止
+   「换了 snapshot 或换了球批却沿用旧宽相位」这种必然漏报的错配。
+2. **运行期覆盖判定** 某个括号格点没有被任何候选 brick 填上时，用 `grid.brick_samples(brick)` 判断该
+   brick 是否仍 resident：resident ⇒ 宽相位漏报了它，立刻返回
+   `BroadPhaseCandidateMissing { sphere, brick }`（绝不静默跳过）；不 resident ⇒ 该格点数据在 snapshot 里
+   根本不存在，全量路径同样拿不到，记 `spheres_unknown` 后按「未知」语义跳过。
+
+由此得到可证明的健全前提：**只要 `padding_mm >= mip_voxel_mm`，括号的 8 个格点都落在球心 ±1 voxel 内，
+宽相位的保守 AABB 一定覆盖它们**；反过来，`padding_mm = 0` 在 brick 缝上必然漏报，集成测试
+`under_padded_candidate_set_fails_closed_at_a_seam` 就是把这个反例变成可执行证据（既证明它漏，也证明
+程序报错而不是给出错误结果）。
 
 ## 5. 预算、错误与原子发布
 
@@ -151,10 +224,31 @@ cargo fmt -p prism_world_physics_bridge -- --check
 cargo clippy -p prism_world_physics_bridge --all-targets --no-deps -- -D warnings
 ```
 
-结果：75 个测试通过（lib 23 + `sdf_broad_phase` 12 + `sdf_broad_phase_contacts` 2 + `sdf_contact_cache` 10 +
-`sdf_rebake` 18 + `sdf_sampling` 10）+ 1 个 doctest 通过，1 个基准 `#[ignore]`。其中本切片新增
-`text/unit/sdf_broad_phase.rs` 12 项、`text/integration/sdf_broad_phase_contacts.rs` 2 项、
-`text/integration/sdf_broad_phase_bench.rs` 1 项（ignored）。
+结果（`v0.2`，真实执行）：80 个测试通过（lib 23 + `sdf_broad_phase` 12 + `sdf_broad_phase_contacts` 2 +
+`sdf_contact_cache` 10 + `sdf_rebake` 18 + `sdf_sampling` 10 + `sdf_broad_phase_narrow_phase` 5）+ 1 个
+doctest 通过，1 个基准 `#[ignore]`。其中 `v0.1` 新增 `text/unit/sdf_broad_phase.rs` 12 项、
+`text/integration/sdf_broad_phase_contacts.rs` 2 项、`text/integration/sdf_broad_phase_bench.rs` 1 项
+（ignored）；`v0.2` 新增 `text/integration/sdf_broad_phase_narrow_phase.rs` 5 项：
+`admitted_path_is_bit_identical_to_the_plain_path`、`candidate_gate_matches_the_exhaustive_cell_sweep`、
+`under_padded_candidate_set_fails_closed_at_a_seam`、`stale_candidate_sets_are_rejected`、
+`candidate_gate_cuts_narrow_phase_probes_on_a_large_scene`。
+
+**窄相位采样次数对比（真实计数，非估算）**，同场景 1600 cell（20×4×20 brick、200 mm brick）× 512 球
+（8×8×8 晶格、半径 200 mm、padding 100 mm）：
+
+```text
+exhaustive cell_probes : 819200   (= 1600 cells x 512 spheres)
+candidate  cell_probes :  21600   (37.9x fewer brick visits)
+candidate  candidates  :  21600   (each admitted pair costs exactly one visit)
+candidate  sample_fetches: 21856  (21600 visits + 256 resident checks for uncovered corners)
+spheres_admitted       :    448
+spheres_skipped + unknown:   64
+manifolds              :    192   (bit-identical to the exhaustive sweep)
+```
+
+这条数字链由测试断言，不是文档里的观测值：`candidate_gate_cuts_narrow_phase_probes_on_a_large_scene`
+断言 `cell_probes == 21600`、`cell_probes * 32 < exhaustive.cell_probes`、三类球计数之和 == 512、
+`sample_fetches >= cell_probes` 且两边 manifold 逐位相等。
 
 基准（`cargo test -p prism_world_physics_bridge --offline --test sdf_broad_phase_bench -- --ignored --nocapture`，
 **未优化 test profile**，best of 3，真实墙钟，非估计）：
@@ -181,7 +275,10 @@ soundness 检查而非仅计时。build 只在 resident cell 变化时发生；�
 
 - `--release` / P50/P95/P99 与真实帧预算未测；上面的数字只能作为「同 profile 下相对关系」证据。
 - 未接 ECS 自动注册，也未提供 resident cell 收集器；cell AABB 仍由调用方构造。
-- 未接 narrow phase 内部 cell 循环裁剪（当前只支持整球跳过）。
+- 候选路径只在 `SdfContactCache` 这一个窄相位实现里落地；`SdfSphereContactBatch::generate` 仍是
+  「每球一次球心查询」，没有 cell 循环可裁。
+- 未做「候选集按球合并成一次 brick 批量取数」的优化：同一 brick 被多球命中时仍逐球拷贝一次切片
+  （以 `sample_fetches` 可观测），换取实现与全量路径的逐字对应。
 - 未做多线程/GPU 分桶；单实例串行。
 - 未在超大 resident 集合（>10⁵ cell）上测桶长分布与尾延迟。
 
@@ -189,13 +286,13 @@ soundness 检查而非仅计时。build 只在 resident cell 变化时发生；�
 
 | 维度 | 现状 | 依据与取舍 |
 |---|---|---|
-| 性能 | 部分满足 | 热路径零分配（staged buffer 复用）、无锁、无 panic；同 profile 下 query 约 26× 于全量扫描，候选对 346.2× 收缩。release 与延迟分位数未测，故只算部分。 |
-| 效果 | 满足 | 与穷举谓词逐位一致（2366）；端到端 manifold 集合相等；seam padding 反例证明保守性契约必要。 |
+| 性能 | 部分满足 | 热路径零分配（staged buffer 复用）、无锁、无 panic；同 profile 下 query 约 26× 于全量扫描，候选对 346.2× 收缩；窄相位 brick 访问从 819200 降到 21600（37.9×）。release 与延迟分位数未测，故只算部分。 |
+| 效果 | 满足 | 与穷举谓词逐位一致（2366）；端到端 manifold **逐位**相等（不只数量），候选路径 vs 全量路径与 vs 穷尽 cell 循环各一组；seam padding 反例同时证明保守性契约必要与漏报必报错。 |
 | 易用性 | 部分满足 | 全整型、显式预算、`candidates_for` 直取；但调用方必须自己算 cell AABB 与 mip voxel padding，易错点靠文档与测试兜底。 |
 | 易维护性 | 满足 | 单文件、单一职责（只做候选过滤）、注释讲 why（2 的幂、双桶、padding、原子发布），无跨 crate 耦合，无 `unsafe`。 |
 | 易拓展性 | 满足 | 候选以不透明 `cell` id 回显，可接任意 resident 表；无 ABI 承诺，纯 Rust 类型；后续可换桶函数或加 cell 级裁剪而不改公开签名。 |
-| 易迭代性 | 满足 | 新增独立模块 + 独立 `[[test]]` 目标，不改既有 `contact_cache` 语义；本文件即增量文档。 |
-| 健壮性 | 满足 | 全部 `Result`，无静默吞错；五类预算 + 非法输入 fail-closed；失败原子回滚有逐字段测试；输入顺序无关且有 fingerprint。 |
+| 易迭代性 | 满足 | 新增独立模块 + 独立 `[[test]]` 目标；`contact_cache.rs` 只增加入口、把既有 staging 抽成 `stage_generated`，全量语义零改动；本文件即增量文档。 |
+| 健壮性 | 满足 | 全部 `Result`，无静默吞错；五类预算 + 非法输入 fail-closed；候选路径另加前置错配校验与运行期覆盖判定（§4.3），漏报一定报错；失败原子回滚有逐字段测试；输入顺序无关且有 fingerprint。 |
 | 安全 | 满足 | `#![forbid(unsafe_code)]` 继承自 crate；无新 `unsafe`；全整型 checked 算术；无 `unwrap/expect/panic` 于 src。 |
 
 **关键取舍。** 偏向确定性与可证伪性：用 2 的幂网格换掉任意边长（拒绝非 2 的幂而不是悄悄取整），
@@ -216,3 +313,13 @@ soundness 检查而非仅计时。build 只在 resident cell 变化时发生；�
 4. **闭区间 AABB**：cell 边界共享毫米点时两侧都报，保守不漏报；去重把重复压掉。
 5. **`fingerprint` 不覆盖 report 的 probes/scanned**：查询统计随球数变化，若纳入会让「同 cell 集不同球」
    的指纹不同；指纹只承诺「配置 + 已发布候选」。
+6. **cell 循环放进 `contact_cache.rs` 而不是 `sphere_batch.rs`**：批次层只有「每球一次球心查询」，没有
+   cell 维度；硬塞进去会同时改公开签名与既有 75 项测试的语义。放在缓存层则能复用 `stage_manifold` 与
+   `SdfContactKey` 规则，key 与顺序自动不变。
+7. **admitted 路径自己算三线性梯度，而不是复用 `sampling.rs`**：全量路径的插值在 `SdfPhysicsSnapshot::
+   sphere_contact_manifold` 内部，无法只喂「部分格点」。因此把同一套权重在 `interpolate_gradient` 里重写一遍，
+   并用 `to_bits()` 逐字段等价测试锁死两边的数值一致性——重写的正确性由测试而非注释保证。
+8. **未覆盖格点分「resident」与「absent」两种处理**：resident 说明宽相位漏报，必须 fail-closed；absent 说明
+   snapshot 里本来就没有这块数据，全量路径也是 `Unknown`。混为一谈会把漏报变成静默的错误结果。
+9. **提供 `generate_exhaustive_cells` 作为对照**：同一套取数代码跑满「每球 × 每 cell」，使「逐位相等」可以
+   分别对全量 API 与对穷尽 cell 循环两组断言，把「裁剪是否改变数值」与「取数实现是否有 bug」区分开。

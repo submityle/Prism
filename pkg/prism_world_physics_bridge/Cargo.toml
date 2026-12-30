@@ -38,6 +38,10 @@ name = "sdf_broad_phase_contacts"
 path = "text/integration/sdf_broad_phase_contacts.rs"
 
 [[test]]
+name = "sdf_broad_phase_narrow_phase"
+path = "text/integration/sdf_broad_phase_narrow_phase.rs"
+
+[[test]]
 name = "sdf_broad_phase_bench"
 path = "text/integration/sdf_broad_phase_bench.rs"
 

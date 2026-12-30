@@ -62,6 +62,22 @@
 //! [`SdfContactCache::new`], record insertion keeps the cache sorted by key, and
 //! every arithmetic step runs in a fixed order, so replaying the same call
 //! sequence produces bit-identical state.
+//!
+//! # Broad-phase admission
+//!
+//! [`SdfContactCache::generate_with_broad_phase`] drives the same narrow phase
+//! through a per-`(sphere, cell)` admission gate. Only the pairs the broad phase
+//! published are sampled, so a consumer that walks the resident cells stops
+//! paying for the sphere-by-cell cross product. The admitted path must stay
+//! bit-identical to [`SdfContactCache::generate`]: the gate changes which bricks
+//! are read, never the trilinear bracket, the manifold order, or the contact
+//! key. Sphere ordinals are batch ordinals, so culling cannot renumber a key.
+//!
+//! The gate fails closed. A resident brick the trilinear bracket needs, but the
+//! candidate set did not publish, is reported as
+//! [`SdfContactCacheError::BroadPhaseCandidateMissing`] instead of silently
+//! dropping the contact, which is what an under-padded query box would
+//! otherwise cause.
 
 use core::cmp::Ordering;
 use std::fmt;
@@ -72,8 +88,12 @@ use prism_physics_core::{
     BodyHandle, ContactManifold, ContactPoint, MassProperties, PhysicsMaterial, PhysicsWorld,
     MAX_MANIFOLD_POINTS,
 };
+use prism_world_residency::BrickCoord;
 
-use super::{SdfPhysicsSnapshot, SdfSphereBatchError, SdfSphereContactBatch};
+use super::{
+    SdfBridgeError, SdfBroadPhase, SdfDistanceGradient, SdfPhysicsSnapshot, SdfSphereBatchError,
+    SdfSphereBody, SdfSphereContactBatch, WorldSdfTransform,
+};
 
 /// Hard limits for [`SdfContactCache`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,6 +194,46 @@ pub enum SdfContactCacheError {
     },
     /// The world rejected an impulse that the solver had already validated.
     SolverImpulseRejected(BodyHandle),
+    /// The broad phase was queried for a different sphere count than the batch declares.
+    BroadPhaseSphereCountMismatch {
+        /// Spheres in the most recent broad-phase query.
+        queried: usize,
+        /// Spheres declared by the batch.
+        batch: usize,
+    },
+    /// The declared cell set does not cover exactly the resident bricks.
+    BroadPhaseCoverageMismatch {
+        /// Cell records the broad phase published.
+        cells: usize,
+        /// Bricks resident in the snapshot grid.
+        bricks: usize,
+    },
+    /// A cell's declared bounds do not match its brick's world extent.
+    BroadPhaseCellBoundsMismatch {
+        /// Offending cell identity.
+        cell: u32,
+    },
+    /// A candidate names a brick that is not resident in the snapshot.
+    BroadPhaseCandidateNotResident {
+        /// Sphere ordinal that received the candidate.
+        sphere: u32,
+        /// Brick named by the candidate.
+        brick: BrickCoord,
+    },
+    /// A resident brick the trilinear bracket needs was never admitted as a candidate.
+    BroadPhaseCandidateMissing {
+        /// Sphere ordinal whose bracket needs the brick.
+        sphere: u32,
+        /// Missing bracket brick.
+        brick: BrickCoord,
+    },
+    /// A brick slice was shorter than its own lattice address.
+    GridSampleOutOfRange {
+        /// Brick whose slice was too short.
+        brick: BrickCoord,
+    },
+    /// The snapshot rejected a read-only transform or grid operation.
+    Bridge(SdfBridgeError),
 }
 
 impl fmt::Display for SdfContactCacheError {
@@ -244,6 +304,34 @@ impl fmt::Display for SdfContactCacheError {
                 body.index(),
                 body.generation()
             ),
+            Self::BroadPhaseSphereCountMismatch { queried, batch } => write!(
+                formatter,
+                "broad phase was queried for {queried} spheres but the batch declares {batch}"
+            ),
+            Self::BroadPhaseCoverageMismatch { cells, bricks } => write!(
+                formatter,
+                "broad phase declares {cells} cells but the snapshot holds {bricks} bricks"
+            ),
+            Self::BroadPhaseCellBoundsMismatch { cell } => write!(
+                formatter,
+                "broad phase cell {cell} bounds do not match its brick extent"
+            ),
+            Self::BroadPhaseCandidateNotResident { sphere, brick } => write!(
+                formatter,
+                "sphere {sphere} candidate brick {}.{}.{} is not resident",
+                brick.x, brick.y, brick.z
+            ),
+            Self::BroadPhaseCandidateMissing { sphere, brick } => write!(
+                formatter,
+                "sphere {sphere} needs resident brick {}.{}.{} that the broad phase did not admit",
+                brick.x, brick.y, brick.z
+            ),
+            Self::GridSampleOutOfRange { brick } => write!(
+                formatter,
+                "brick {}.{}.{} is shorter than its lattice address",
+                brick.x, brick.y, brick.z
+            ),
+            Self::Bridge(error) => write!(formatter, "SDF snapshot query failed: {error}"),
         }
     }
 }
@@ -252,6 +340,7 @@ impl std::error::Error for SdfContactCacheError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Batch(error) => Some(error),
+            Self::Bridge(error) => Some(error),
             _ => None,
         }
     }
@@ -588,6 +677,33 @@ pub struct SdfContactGenerateReport {
     pub capacity: usize,
 }
 
+/// Result of one broad-phase-admitted narrow-phase pass.
+///
+/// The counters make the culling gain measurable: [`Self::cell_probes`] is the
+/// number of bricks actually visited, which is the quantity the gate is
+/// supposed to reduce. [`Self::generate`] carries the same fields a plain
+/// [`SdfContactCache::generate`] call would have reported, so both paths can be
+/// compared without recomputing anything.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SdfBroadPhaseGenerateReport {
+    /// Spheres supplied by the batch.
+    pub spheres: usize,
+    /// Spheres that had at least one admitted `(sphere, cell)` pair.
+    pub spheres_admitted: usize,
+    /// Spheres skipped entirely because no candidate covered them.
+    pub spheres_skipped: usize,
+    /// Spheres whose bracket left the resident field, matching the plain path.
+    pub spheres_unknown: usize,
+    /// Admitted `(sphere, cell)` pairs; equal to [`Self::cell_probes`] on the exhaustive path.
+    pub candidates: usize,
+    /// Brick visits performed during the narrow phase.
+    pub cell_probes: usize,
+    /// Brick slice reads performed; one per visit plus one per unsatisfied corner check.
+    pub sample_fetches: usize,
+    /// Persistent-contact outcome of the pass.
+    pub generate: SdfContactGenerateReport,
+}
+
 /// Result of one [`SdfContactCache::solve`] call.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SdfContactSolveReport {
@@ -827,7 +943,7 @@ impl SdfContactCache {
             });
         }
         self.query.clear();
-        let batch_report = batch.generate(snapshot, world, &mut self.query)?;
+        batch.generate(snapshot, world, &mut self.query)?;
         if self.query.len() > self.limits.max_contacts_per_tick {
             return Err(SdfContactCacheError::GenerateBudgetExceeded {
                 required: self.query.len(),
@@ -835,6 +951,247 @@ impl SdfContactCache {
             });
         }
 
+        self.stage_generated(batch, world)?;
+        self.generated = true;
+        let committed = self.commit_staged()?;
+        Ok(SdfContactGenerateReport {
+            contacts: self.query.len(),
+            matched: committed.matched,
+            inserted: committed.inserted,
+            resident: self.records.len(),
+            capacity: self.limits.max_contacts,
+        })
+    }
+
+    /// Generates SDF sphere contacts through a broad-phase candidate gate.
+    ///
+    /// `broad` must have been updated with exactly the resident brick set of
+    /// `snapshot` (one cell per brick, bounds equal to that brick's world
+    /// extent) and queried with the batch's sphere ordinals. The narrow phase
+    /// then visits only the `(sphere, cell)` pairs that query published, so a
+    /// cell-driven consumer stops paying for the sphere-by-cell cross product.
+    ///
+    /// The emitted manifolds are bit-identical to [`Self::generate`]: the gate
+    /// selects bricks, never a different interpolation, a different point, or a
+    /// different order. Sphere ordinals stay the batch ordinals, so a culled
+    /// pair can never renumber a [`SdfContactKey`] and cross-tick identity is
+    /// preserved.
+    ///
+    /// Fails closed. A resident brick that the trilinear bracket needs but the
+    /// candidate set did not publish is reported as
+    /// [`SdfContactCacheError::BroadPhaseCandidateMissing`] instead of silently
+    /// dropping a contact; a stale, misaligned, or under-covering candidate set
+    /// is rejected before any narrow-phase work starts. May run once per tick.
+    pub fn generate_with_broad_phase(
+        &mut self,
+        broad: &SdfBroadPhase,
+        batch: &SdfSphereContactBatch,
+        snapshot: &SdfPhysicsSnapshot,
+        world: &PhysicsWorld,
+    ) -> Result<SdfBroadPhaseGenerateReport, SdfContactCacheError> {
+        self.generate_admitted(Admission::Candidates(broad), batch, snapshot, world)
+    }
+
+    /// Generates the same contacts by probing every sphere against every cell.
+    ///
+    /// This is the reference side of [`Self::generate_with_broad_phase`]: it
+    /// performs the full sphere-by-cell cross product over `broad`'s declared
+    /// cells, so the admitted path can be compared against a real full path
+    /// rather than an estimate. Both paths must emit bit-identical manifolds;
+    /// only [`SdfBroadPhaseGenerateReport::cell_probes`] differs.
+    pub fn generate_exhaustive_cells(
+        &mut self,
+        broad: &SdfBroadPhase,
+        batch: &SdfSphereContactBatch,
+        snapshot: &SdfPhysicsSnapshot,
+        world: &PhysicsWorld,
+    ) -> Result<SdfBroadPhaseGenerateReport, SdfContactCacheError> {
+        self.generate_admitted(Admission::Exhaustive(broad), batch, snapshot, world)
+    }
+
+    /// Shared narrow phase for both admission strategies.
+    ///
+    /// The two paths run the same per-sphere code and differ only in which
+    /// bricks they visit, which is what makes their outputs comparable.
+    fn generate_admitted(
+        &mut self,
+        admission: Admission<'_>,
+        batch: &SdfSphereContactBatch,
+        snapshot: &SdfPhysicsSnapshot,
+        world: &PhysicsWorld,
+    ) -> Result<SdfBroadPhaseGenerateReport, SdfContactCacheError> {
+        if !self.open {
+            return Err(SdfContactCacheError::TickNotOpen);
+        }
+        if self.generated {
+            return Err(SdfContactCacheError::GenerateAlreadyPerformed);
+        }
+        let spheres = batch.spheres();
+        if spheres.len() > self.limits.max_contacts_per_tick {
+            return Err(SdfContactCacheError::GenerateBudgetExceeded {
+                required: spheres.len(),
+                limit: self.limits.max_contacts_per_tick,
+            });
+        }
+
+        let broad = admission.phase();
+        let transform = snapshot.transform();
+        let mip = batch.mip();
+        let spacing = transform
+            .mip_voxel_size_mm(mip)
+            .map_err(SdfContactCacheError::Bridge)?;
+        let grid = snapshot.grid();
+        let edge_voxels = i32::from(grid.brick_size());
+        verify_admission(broad, batch, snapshot, spacing, edge_voxels)?;
+        let scale = f64::from(transform.distance_scale_mm());
+        let derivative_scale = scale / spacing as f64;
+
+        // Validate the world body before the narrow phase so a movable or
+        // missing body fails before it can stage a partial contact set.
+        let Some(properties) = world.bodies.mass_properties(batch.world_body()) else {
+            return Err(SdfContactCacheError::Batch(
+                SdfSphereBatchError::InvalidWorldBody,
+            ));
+        };
+        if properties.inv_mass != 0.0 || properties.inv_inertia != Vec3::ZERO {
+            return Err(SdfContactCacheError::Batch(
+                SdfSphereBatchError::WorldBodyMovable,
+            ));
+        }
+
+        self.query.clear();
+        let mut report = SdfBroadPhaseGenerateReport {
+            spheres: spheres.len(),
+            ..SdfBroadPhaseGenerateReport::default()
+        };
+
+        for (ordinal, sphere) in spheres.iter().enumerate() {
+            let Some(position) = world.bodies.position(sphere.body) else {
+                return Err(SdfContactCacheError::Batch(
+                    SdfSphereBatchError::InvalidSphereBody(sphere.body),
+                ));
+            };
+            if !position.is_finite() {
+                return Err(SdfContactCacheError::Batch(
+                    SdfSphereBatchError::InvalidPosition(sphere.body),
+                ));
+            }
+            let Some(center) = position_to_world_mm(position, batch.physics_origin_mm()) else {
+                return Err(SdfContactCacheError::Batch(
+                    SdfSphereBatchError::PositionOutOfRange(sphere.body),
+                ));
+            };
+            let Ok(ordinal) = u32::try_from(ordinal) else {
+                return Err(SdfContactCacheError::ArithmeticOverflow);
+            };
+
+            let bracket = bracket_corners(center, transform, spacing, mip, edge_voxels)?;
+            let mut samples = [0.0_f64; BRACKET_CORNERS];
+            let mut filled = [false; BRACKET_CORNERS];
+            let mut visited = 0usize;
+
+            if admission.exhaustive() {
+                for cell in broad.cells() {
+                    report.cell_probes += 1;
+                    report.sample_fetches += 1;
+                    collect_brick(
+                        snapshot,
+                        cell.brick,
+                        ordinal,
+                        &bracket,
+                        &mut samples,
+                        &mut filled,
+                    )?;
+                    visited += 1;
+                }
+            } else {
+                let rows = broad.candidates_for(ordinal);
+                if rows.is_empty() {
+                    report.spheres_skipped += 1;
+                    continue;
+                }
+                for candidate in rows {
+                    report.cell_probes += 1;
+                    report.sample_fetches += 1;
+                    collect_brick(
+                        snapshot,
+                        candidate.brick,
+                        ordinal,
+                        &bracket,
+                        &mut samples,
+                        &mut filled,
+                    )?;
+                    visited += 1;
+                }
+            }
+            report.candidates += visited;
+
+            // A corner the gate never delivered is either resident (the gate
+            // admitted too little: fail closed) or absent (the field is
+            // unknown, which the plain path also reports as missing).
+            let mut unknown = false;
+            for (&brick, &is_filled) in bracket.bricks.iter().zip(filled.iter()) {
+                if is_filled {
+                    continue;
+                }
+                report.sample_fetches += 1;
+                let resident = grid
+                    .brick_samples(brick)
+                    .map_err(|error| {
+                        SdfContactCacheError::Bridge(SdfBridgeError::GridQuery(error))
+                    })?
+                    .is_some();
+                if resident {
+                    return Err(SdfContactCacheError::BroadPhaseCandidateMissing {
+                        sphere: ordinal,
+                        brick,
+                    });
+                }
+                unknown = true;
+            }
+            if unknown {
+                report.spheres_unknown += 1;
+                continue;
+            }
+            report.spheres_admitted += 1;
+
+            let gradient =
+                interpolate_gradient(&samples, bracket.fractions, scale, derivative_scale);
+            let Some(manifold) = manifold_from_gradient(batch, sphere, center, gradient)? else {
+                continue;
+            };
+            self.query.push(manifold);
+        }
+
+        if self.query.len() > self.limits.max_contacts_per_tick {
+            return Err(SdfContactCacheError::GenerateBudgetExceeded {
+                required: self.query.len(),
+                limit: self.limits.max_contacts_per_tick,
+            });
+        }
+
+        self.stage_generated(batch, world)?;
+        self.generated = true;
+        let committed = self.commit_staged()?;
+        report.generate = SdfContactGenerateReport {
+            contacts: self.query.len(),
+            matched: committed.matched,
+            inserted: committed.inserted,
+            resident: self.records.len(),
+            capacity: self.limits.max_contacts,
+        };
+        Ok(report)
+    }
+
+    /// Folds the staged manifold list into persistent contacts.
+    ///
+    /// Sphere ordinals are recovered from the batch's sorted sphere list, so
+    /// the caching path reuses exactly the ordinals the narrow phase used.
+    fn stage_generated(
+        &mut self,
+        batch: &SdfSphereContactBatch,
+        world: &PhysicsWorld,
+    ) -> Result<(), SdfContactCacheError> {
         self.staged.clear();
         {
             let materials = &self.materials;
@@ -858,15 +1215,7 @@ impl SdfContactCache {
                 )?;
             }
         }
-        self.generated = true;
-        let committed = self.commit_staged()?;
-        Ok(SdfContactGenerateReport {
-            contacts: batch_report.contacts,
-            matched: committed.matched,
-            inserted: committed.inserted,
-            resident: self.records.len(),
-            capacity: self.limits.max_contacts,
-        })
+        Ok(())
     }
 
     /// Ingests one narrow-phase manifold, folding its points into the cache.
@@ -1535,4 +1884,310 @@ fn finite_or_zero(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Number of trilinear bracket corners.
+const BRACKET_CORNERS: usize = 8;
+
+/// Admission strategy for one narrow-phase pass.
+///
+/// The two variants exist so both sides of the culling comparison run the same
+/// code: only the set of visited bricks differs.
+#[derive(Clone, Copy, Debug)]
+enum Admission<'a> {
+    /// Visit only the pairs the broad phase published.
+    Candidates(&'a SdfBroadPhase),
+    /// Visit every sphere against every declared cell.
+    Exhaustive(&'a SdfBroadPhase),
+}
+
+impl<'a> Admission<'a> {
+    /// Returns the broad phase that supplies the cells.
+    const fn phase(self) -> &'a SdfBroadPhase {
+        match self {
+            Self::Candidates(phase) | Self::Exhaustive(phase) => phase,
+        }
+    }
+
+    /// Reports whether this strategy ignores the candidate set.
+    const fn exhaustive(self) -> bool {
+        matches!(self, Self::Exhaustive(_))
+    }
+}
+
+/// Lattice address of the eight samples around one sphere centre.
+///
+/// The brick and in-brick offset of every corner are precomputed once, so
+/// visiting a brick and filling the bracket are both `O(1)` and the sampling
+/// order is fixed by corner index rather than by brick order.
+struct Bracket {
+    fractions: [f64; 3],
+    bricks: [BrickCoord; BRACKET_CORNERS],
+    offsets: [usize; BRACKET_CORNERS],
+}
+
+/// Rejects a candidate set that could silently under-report contacts.
+///
+/// Checks, in order: the broad phase was queried with this batch's sphere
+/// count, it declares exactly the resident brick set, and every declared cell
+/// bounds equals its brick's world extent. A mismatch means the gate cannot
+/// stand in for the full path, so it is refused before any sampling happens.
+fn verify_admission(
+    broad: &SdfBroadPhase,
+    batch: &SdfSphereContactBatch,
+    snapshot: &SdfPhysicsSnapshot,
+    spacing: i128,
+    edge_voxels: i32,
+) -> Result<i128, SdfContactCacheError> {
+    let report = broad.report();
+    let spheres = batch.spheres().len();
+    if report.spheres != spheres {
+        return Err(SdfContactCacheError::BroadPhaseSphereCountMismatch {
+            queried: report.spheres,
+            batch: spheres,
+        });
+    }
+    let bricks = snapshot.grid().brick_count();
+    if report.cells != bricks {
+        return Err(SdfContactCacheError::BroadPhaseCoverageMismatch {
+            cells: report.cells,
+            bricks,
+        });
+    }
+    let edge_mm = spacing
+        .checked_mul(i128::from(edge_voxels))
+        .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+    let transform = snapshot.transform();
+    let mip = batch.mip();
+    for cell in broad.cells() {
+        if cell.brick.mip != mip {
+            return Err(SdfContactCacheError::BroadPhaseCellBoundsMismatch { cell: cell.cell });
+        }
+        let origin = brick_origin_mm(transform, cell.brick, edge_mm)?;
+        for ((&lattice, &min), &max) in origin
+            .iter()
+            .zip(cell.min_mm.iter())
+            .zip(cell.max_mm.iter())
+        {
+            let expected_min = i128::from(lattice);
+            let expected_max = expected_min + edge_mm - 1;
+            let matches = i128::from(min) == expected_min && i128::from(max) == expected_max;
+            if !matches {
+                return Err(SdfContactCacheError::BroadPhaseCellBoundsMismatch { cell: cell.cell });
+            }
+        }
+    }
+    Ok(edge_mm)
+}
+
+/// Maps a brick's lattice origin to world millimetres.
+fn brick_origin_mm(
+    transform: WorldSdfTransform,
+    brick: BrickCoord,
+    edge_mm: i128,
+) -> Result<[i64; 3], SdfContactCacheError> {
+    let coordinates = [
+        i128::from(brick.x),
+        i128::from(brick.y),
+        i128::from(brick.z),
+    ];
+    let mut origin = [0_i64; 3];
+    for axis in 0..3 {
+        let offset = coordinates[axis]
+            .checked_mul(edge_mm)
+            .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+        let value = i128::from(transform.origin_mm()[axis])
+            .checked_add(offset)
+            .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+        origin[axis] =
+            i64::try_from(value).map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
+    }
+    Ok(origin)
+}
+
+/// Derives the eight bracket corners of one sphere centre.
+///
+/// This mirrors the private narrow-phase lattice decomposition exactly, so the
+/// admitted path interpolates the identical eight samples.
+fn bracket_corners(
+    center: [i64; 3],
+    transform: WorldSdfTransform,
+    spacing: i128,
+    mip: u8,
+    edge_voxels: i32,
+) -> Result<Bracket, SdfContactCacheError> {
+    let mut fractions = [0.0_f64; 3];
+    let mut corners = [[0_i32; 2]; 3];
+    for axis in 0..3 {
+        let delta = i128::from(center[axis]) - i128::from(transform.origin_mm()[axis]);
+        let lower = i32::try_from(delta.div_euclid(spacing))
+            .map_err(|_| SdfContactCacheError::Bridge(SdfBridgeError::VoxelCoordinateOutOfRange))?;
+        let upper = lower
+            .checked_add(1)
+            .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+        fractions[axis] = delta.rem_euclid(spacing) as f64 / spacing as f64;
+        corners[axis] = [lower, upper];
+    }
+    let width =
+        usize::try_from(edge_voxels).map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
+    let mut bricks = [BrickCoord::new(0, 0, 0, 0); BRACKET_CORNERS];
+    let mut offsets = [0_usize; BRACKET_CORNERS];
+    for index in 0..BRACKET_CORNERS {
+        let voxel = [
+            corners[0][index & 1],
+            corners[1][(index >> 1) & 1],
+            corners[2][index >> 2],
+        ];
+        let mut coordinates = [0_i32; 3];
+        let mut local = [0_usize; 3];
+        for axis in 0..3 {
+            coordinates[axis] = voxel[axis].div_euclid(edge_voxels);
+            local[axis] = usize::try_from(voxel[axis].rem_euclid(edge_voxels))
+                .map_err(|_| SdfContactCacheError::ArithmeticOverflow)?;
+        }
+        bricks[index] = BrickCoord::new(coordinates[0], coordinates[1], coordinates[2], mip);
+        let offset = local[2]
+            .checked_mul(width)
+            .and_then(|row| row.checked_add(local[1]))
+            .and_then(|row| row.checked_mul(width))
+            .and_then(|row| row.checked_add(local[0]))
+            .ok_or(SdfContactCacheError::ArithmeticOverflow)?;
+        offsets[index] = offset;
+    }
+    Ok(Bracket {
+        fractions,
+        bricks,
+        offsets,
+    })
+}
+
+/// Fills every bracket corner that this brick owns.
+///
+/// A candidate whose brick is not resident is a stale gate and fails closed:
+/// the plain path would have read that brick, so skipping it would change the
+/// result.
+fn collect_brick(
+    snapshot: &SdfPhysicsSnapshot,
+    brick: BrickCoord,
+    sphere: u32,
+    bracket: &Bracket,
+    samples: &mut [f64; BRACKET_CORNERS],
+    filled: &mut [bool; BRACKET_CORNERS],
+) -> Result<(), SdfContactCacheError> {
+    let values = snapshot
+        .grid()
+        .brick_samples(brick)
+        .map_err(|error| SdfContactCacheError::Bridge(SdfBridgeError::GridQuery(error)))?
+        .ok_or(SdfContactCacheError::BroadPhaseCandidateNotResident { sphere, brick })?;
+    for index in 0..BRACKET_CORNERS {
+        if filled[index] || bracket.bricks[index] != brick {
+            continue;
+        }
+        let value = values
+            .get(bracket.offsets[index])
+            .ok_or(SdfContactCacheError::GridSampleOutOfRange { brick })?;
+        samples[index] = f64::from(*value);
+        filled[index] = true;
+    }
+    Ok(())
+}
+
+/// Trilinear distance and derivative from eight ordered corner samples.
+///
+/// Corner index is `x | y << 1 | z << 2`, matching the narrow-phase sampling.
+fn interpolate_gradient(
+    samples: &[f64; BRACKET_CORNERS],
+    fractions: [f64; 3],
+    scale: f64,
+    derivative_scale: f64,
+) -> SdfDistanceGradient {
+    let [x, y, z] = fractions;
+    let [a, b, c, d, e, f, g, h] = *samples;
+    let lower = lerp(lerp(a, b, x), lerp(c, d, x), y);
+    let upper = lerp(lerp(e, f, x), lerp(g, h, x), y);
+    let gradient = [
+        lerp(lerp(b - a, d - c, y), lerp(f - e, h - g, y), z),
+        lerp(lerp(c - a, d - b, x), lerp(g - e, h - f, x), z),
+        lerp(lerp(e - a, f - b, x), lerp(g - c, h - d, x), y),
+    ];
+    SdfDistanceGradient {
+        distance_mm: lerp(lower, upper, z) * scale,
+        gradient: gradient.map(|value| value * derivative_scale),
+    }
+}
+
+/// Turns one interpolated bracket into a manifold, or `None` when separated.
+///
+/// This is the narrow-phase manifold construction verbatim: the admitted path
+/// must not introduce a second, subtly different, assembly.
+fn manifold_from_gradient(
+    batch: &SdfSphereContactBatch,
+    sphere: &SdfSphereBody,
+    center_mm: [i64; 3],
+    gradient: SdfDistanceGradient,
+) -> Result<Option<ContactManifold>, SdfContactCacheError> {
+    let radius_m = f64::from(sphere.radius_mm) / 1_000.0;
+    let distance_m = gradient.distance_mm / 1_000.0;
+    if distance_m > radius_m {
+        return Ok(None);
+    }
+    let normal = gradient.unit_normal().ok_or(SdfContactCacheError::Bridge(
+        SdfBridgeError::InvalidContactData,
+    ))?;
+    let origin_mm = batch.physics_origin_mm();
+    let mut local_center_m = [0.0_f32; 3];
+    let mut normal_m = [0.0_f32; 3];
+    for axis in 0..3 {
+        let local = (i128::from(center_mm[axis]) - i128::from(origin_mm[axis])) as f64 / 1_000.0;
+        local_center_m[axis] = local as f32;
+        normal_m[axis] = normal[axis] as f32;
+    }
+    let position = Vec3::new(local_center_m[0], local_center_m[1], local_center_m[2]);
+    let normal = Vec3::new(normal_m[0], normal_m[1], normal_m[2]);
+    let distance = distance_m as f32;
+    let radius = radius_m as f32;
+    let penetration = radius - distance;
+    let point_a = position - normal * distance;
+    let point_b = position - normal * radius;
+    let usable = penetration.is_finite()
+        && normal.is_finite()
+        && point_a.is_finite()
+        && point_b.is_finite()
+        && penetration >= 0.0;
+    if !usable {
+        return Err(SdfContactCacheError::Bridge(
+            SdfBridgeError::InvalidContactData,
+        ));
+    }
+    let mut manifold = ContactManifold::new(batch.world_body(), sphere.body, normal);
+    let pushed = manifold.push(ContactPoint::new(point_a, point_b, penetration));
+    if !pushed {
+        return Err(SdfContactCacheError::Bridge(
+            SdfBridgeError::InvalidContactData,
+        ));
+    }
+    Ok(Some(manifold))
+}
+
+/// Converts a body position in metres to world millimetres.
+///
+/// Mirrors the narrow-phase conversion so both paths derive the same centre.
+fn position_to_world_mm(position: Vec3, origin_mm: [i64; 3]) -> Option<[i64; 3]> {
+    if !position.is_finite() {
+        return None;
+    }
+    let mut result = [0_i64; 3];
+    for axis in 0..3 {
+        let local_mm = (f64::from(position[axis]) * 1_000.0).round();
+        if !local_mm.is_finite() || local_mm < i128::MIN as f64 || local_mm >= i128::MAX as f64 {
+            return None;
+        }
+        let global = i128::from(origin_mm[axis]).checked_add(local_mm as i128)?;
+        result[axis] = i64::try_from(global).ok()?;
+    }
+    Some(result)
+}
+
+fn lerp(lower: f64, upper: f64, fraction: f64) -> f64 {
+    lower + (upper - lower) * fraction
 }
