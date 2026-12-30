@@ -1367,13 +1367,29 @@ mod tests {
 
     #[test]
     fn optical_resources_preserve_existing_surface_resource_identities() {
-        assert_eq!(SURFACE_LIGHTING_MAP_RESOURCE, ResourceKey::of(SURFACE_FEATURE_ID, 5));
-        assert_eq!(SURFACE_PARAMS_RESOURCE, ResourceKey::of(SURFACE_FEATURE_ID, 6));
-        assert_eq!(SURFACE_IDENTITY_RESOURCE, ResourceKey::of(SURFACE_FEATURE_ID, 7));
-        let legacy = [SURFACE_LIGHTING_MAP_RESOURCE, SURFACE_PARAMS_RESOURCE, SURFACE_IDENTITY_RESOURCE];
+        assert_eq!(
+            SURFACE_LIGHTING_MAP_RESOURCE,
+            ResourceKey::of(SURFACE_FEATURE_ID, 5)
+        );
+        assert_eq!(
+            SURFACE_PARAMS_RESOURCE,
+            ResourceKey::of(SURFACE_FEATURE_ID, 6)
+        );
+        assert_eq!(
+            SURFACE_IDENTITY_RESOURCE,
+            ResourceKey::of(SURFACE_FEATURE_ID, 7)
+        );
+        let legacy = [
+            SURFACE_LIGHTING_MAP_RESOURCE,
+            SURFACE_PARAMS_RESOURCE,
+            SURFACE_IDENTITY_RESOURCE,
+        ];
         assert!(!legacy.contains(&SURFACE_OPTICAL_PROGRAMS_RESOURCE));
         assert!(!legacy.contains(&SURFACE_OPTICAL_NODES_RESOURCE));
-        assert_ne!(SURFACE_OPTICAL_PROGRAMS_RESOURCE, SURFACE_OPTICAL_NODES_RESOURCE);
+        assert_ne!(
+            SURFACE_OPTICAL_PROGRAMS_RESOURCE,
+            SURFACE_OPTICAL_NODES_RESOURCE
+        );
     }
     use crate::render_fabric::{
         FeatureSelection, PassDescriptorIdentity, RenderQualityTier, ShaderBindingCache,

@@ -342,16 +342,8 @@ impl SlabMedium {
         budgeted.check()?;
         let draws = budgeted.draws();
         Ok(SlabTransport {
-            reflected: Vec3::new(
-                stats[0][0].mean(),
-                stats[1][0].mean(),
-                stats[2][0].mean(),
-            ),
-            transmitted: Vec3::new(
-                stats[0][1].mean(),
-                stats[1][1].mean(),
-                stats[2][1].mean(),
-            ),
+            reflected: Vec3::new(stats[0][0].mean(), stats[1][0].mean(), stats[2][0].mean()),
+            transmitted: Vec3::new(stats[0][1].mean(), stats[1][1].mean(), stats[2][1].mean()),
             reflected_error: Vec3::new(
                 stats[0][0].standard_error(),
                 stats[1][0].standard_error(),
@@ -467,7 +459,11 @@ impl SlabMedium {
         let sigma_a = config.sigma_a.to_array()[channel];
         let sigma_s = config.sigma_s.to_array()[channel];
         let sigma_t = sigma_a + sigma_s;
-        let albedo = if sigma_t > 0.0 { sigma_s / sigma_t } else { 0.0 };
+        let albedo = if sigma_t > 0.0 {
+            sigma_s / sigma_t
+        } else {
+            0.0
+        };
         let thickness = config.thickness;
         let mut reflected = 0.0f32;
         let mut transmitted = 0.0f32;
@@ -531,7 +527,11 @@ impl SlabMedium {
             let leaving = match config.interfaces {
                 SlabInterfaces::NonReflecting => 1.0,
                 SlabInterfaces::Fresnel => {
-                    1.0 - fresnel_dielectric(direction.dot(face_normal), config.ior, config.exterior_ior)
+                    1.0 - fresnel_dielectric(
+                        direction.dot(face_normal),
+                        config.ior,
+                        config.exterior_ior,
+                    )
                 }
             };
             let booked = weight * leaving;
@@ -676,7 +676,8 @@ fn sample_phase(direction: Vec3, anisotropy: f32, source: &mut impl SampleSource
     let cos_theta = if anisotropy.abs() < HG_ISOTROPIC_EPS {
         1.0 - 2.0 * sample
     } else {
-        let square = (1.0 - anisotropy * anisotropy) / (1.0 - anisotropy + 2.0 * anisotropy * sample);
+        let square =
+            (1.0 - anisotropy * anisotropy) / (1.0 - anisotropy + 2.0 * anisotropy * sample);
         ((1.0 + anisotropy * anisotropy - square * square) / (2.0 * anisotropy)).clamp(-1.0, 1.0)
     };
     let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();

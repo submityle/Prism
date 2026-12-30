@@ -105,7 +105,10 @@ fn physical_gpu_capture_exports_the_planes_the_composite_produced() {
     capture.after_submit(fixture.runtime.device(), fixture.runtime.queue());
     let written = drive_capture(&fixture, &mut capture);
 
-    assert_eq!(written, output, "the capture must write its configured path");
+    assert_eq!(
+        written, output,
+        "the capture must write its configured path"
+    );
     assert_eq!(capture.captures(), 1);
     match capture.status() {
         AovStatus::Written { path, .. } => assert_eq!(path, &output),
@@ -228,7 +231,11 @@ fn physical_gpu_capture_rebuilds_the_stack_on_resize() {
         (WIDTH * 2, HEIGHT),
         "the resized capture must export the new extent"
     );
-    assert_eq!(capture.captures(), 2, "both captures must have been written");
+    assert_eq!(
+        capture.captures(),
+        2,
+        "both captures must have been written"
+    );
     assert!(
         !matches!(capture.status(), AovStatus::Unavailable { .. }),
         "a resize must not degrade capture: {:?}",
@@ -257,7 +264,10 @@ fn physical_gpu_capture_rebuilds_the_stack_on_resize() {
         let layer = second_set.layer(channel);
         assert_eq!(layer.len(), (WIDTH * 2 * HEIGHT) as usize);
         assert!(
-            layer.iter().flat_map(|sample| sample.iter()).all(|value| value.is_finite()),
+            layer
+                .iter()
+                .flat_map(|sample| sample.iter())
+                .all(|value| value.is_finite()),
             "channel {} must be finite after the stack was rebuilt",
             channel.name()
         );
@@ -310,7 +320,11 @@ fn physical_gpu_switch_off_binds_and_renders_the_historical_pass() {
     let through_helper = fixture.dispatch_combined(off);
     let through_history = fixture.dispatch_combined(fixture.plain);
     let mut compared = 0_usize;
-    for (index, (left, right)) in through_helper.iter().zip(through_history.iter()).enumerate() {
+    for (index, (left, right)) in through_helper
+        .iter()
+        .zip(through_history.iter())
+        .enumerate()
+    {
         for component in 0..4 {
             assert_eq!(
                 left[component].to_bits(),

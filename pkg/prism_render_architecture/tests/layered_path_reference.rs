@@ -6,9 +6,7 @@
 
 use prism_render_architecture::reference_pt::{
     bsdf::Bsdf,
-    layered_path::{
-        LayeredPath, LayeredPathBudget, PathLayer, ReflectiveSubstrate,
-    },
+    layered_path::{LayeredPath, LayeredPathBudget, PathLayer, ReflectiveSubstrate},
     sampler::Rng,
     Vec3,
 };
@@ -32,7 +30,11 @@ fn layer(ior: f32, roughness: f32, absorption: Vec3, thickness: f32) -> PathLaye
 fn direction(theta_deg: f32, phi_deg: f32) -> Vec3 {
     let theta = theta_deg.to_radians();
     let phi = phi_deg.to_radians();
-    Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos())
+    Vec3::new(
+        theta.sin() * phi.cos(),
+        theta.sin() * phi.sin(),
+        theta.cos(),
+    )
 }
 
 fn budget(walks: u32) -> LayeredPathBudget {
@@ -137,12 +139,7 @@ fn analytic_smooth_slab_lambert(
 }
 
 /// Independent stream estimates of `evaluate` -> (mean, standard error).
-fn evaluate_stats(
-    material: &LayeredPath,
-    wo: Vec3,
-    wi: Vec3,
-    seeds: &[u64],
-) -> (Vec3, Vec3) {
+fn evaluate_stats(material: &LayeredPath, wo: Vec3, wi: Vec3, seeds: &[u64]) -> (Vec3, Vec3) {
     let mut sums = [0.0f64; 3];
     let mut sq = [0.0f64; 3];
     for &seed in seeds {
@@ -178,7 +175,14 @@ fn rel_error(actual: Vec3, expected: Vec3) -> f32 {
 #[test]
 fn smooth_slab_over_lambert_matches_analytic_internal_reflection_series() {
     let rho = Vec3::splat(0.6);
-    let pairs = [(0.0, 0.0), (30.0, 0.0), (0.0, 45.0), (50.0, 65.0), (70.0, 20.0), (85.0, 40.0)];
+    let pairs = [
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (0.0, 45.0),
+        (50.0, 65.0),
+        (70.0, 20.0),
+        (85.0, 40.0),
+    ];
     let stacks = [
         (1.2, Vec3::ZERO, 0.05),
         (1.5, Vec3::ZERO, 0.05),
@@ -241,9 +245,7 @@ fn smooth_slab_internal_reflection_factor_is_what_single_pass_omits() {
         let t_l = interface_transmission(cos_l, ior);
         let single_pass = t_v * t_l * rho.x / (ior * ior) / PI;
         let ratio = mean.x / single_pass;
-        eprintln!(
-            "single-pass ratio view={tv} light={tl}: {ratio} (analytic {expected_factor})"
-        );
+        eprintln!("single-pass ratio view={tv} light={tl}: {ratio} (analytic {expected_factor})");
         assert!(
             (ratio - expected_factor).abs() <= 0.03 * expected_factor,
             "internal-reflection series factor drifted: ratio={ratio} expected={expected_factor}"
@@ -272,8 +274,8 @@ fn lossless_smooth_stacks_preserve_white_furnace_energy() {
     let seeds = [5u64, 7, 11, 13, 17, 19, 23, 29];
     let samples = 20_000u32;
     for (name, layers) in stacks {
-        let material = LayeredPath::new(1.0, layers, diffuse(Vec3::ONE), budget(8))
-            .expect("valid stack");
+        let material =
+            LayeredPath::new(1.0, layers, diffuse(Vec3::ONE), budget(8)).expect("valid stack");
         let mut sum = 0.0f64;
         let mut sum_sq = 0.0f64;
         let mut delta_sum = 0.0f64;
@@ -305,7 +307,10 @@ fn lossless_smooth_stacks_preserve_white_furnace_energy() {
              non_delta={:.5} max_weight={max_weight} returned={count}/{total}",
             mean - delta_mean
         );
-        assert!(max_weight <= 1.0 + 1.0e-4, "{name}: weight above one: {max_weight}");
+        assert!(
+            max_weight <= 1.0 + 1.0e-4,
+            "{name}: weight above one: {max_weight}"
+        );
         assert!(
             (mean - 1.0).abs() <= 4.0 * se + 0.004,
             "{name}: lossless white furnace should be one: mean={mean} se={se}"
@@ -337,8 +342,14 @@ fn lossless_rough_stack_never_exceeds_unit_energy() {
     }
     let mean = sum / f64::from(count);
     eprintln!("rough white furnace (single scatter): mean={mean:.5} max={max_weight}");
-    assert!(max_weight <= 1.0 + 1.0e-4, "rough sample weight above one: {max_weight}");
-    assert!(mean <= 1.0, "rough stack must not create energy: mean={mean}");
+    assert!(
+        max_weight <= 1.0 + 1.0e-4,
+        "rough sample weight above one: {max_weight}"
+    );
+    assert!(
+        mean <= 1.0,
+        "rough stack must not create energy: mean={mean}"
+    );
 }
 
 #[test]
@@ -361,7 +372,10 @@ fn continuous_evaluation_energy_matches_non_delta_sample_energy() {
         let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
         let wi = Vec3::new(sin_theta, 0.0, cos_theta);
         let mut rng = Rng::with_stream(0xE0 + i as u64, 1);
-        let f = material.evaluate(wo, wi, N, &mut rng).expect("valid evaluate").x;
+        let f = material
+            .evaluate(wo, wi, N, &mut rng)
+            .expect("valid evaluate")
+            .x;
         // domega = 2*pi * d(cos_theta); integrand f * cos_theta.
         integral += f64::from(f * cos_theta * 2.0 * PI) * (1.0 / THETA_STEPS as f64);
     }
@@ -496,7 +510,10 @@ fn rough_dielectric_sample_matches_evaluate_and_pdf_on_both_sides() {
         eprintln!(
             "rough dielectric wo={wo:?}: reflected={reflected} transmitted={transmitted} rejected={rejected} worst_rel={worst:.6}"
         );
-        assert!(reflected > 0 && transmitted > 0, "both branches must be sampled on both sides");
+        assert!(
+            reflected > 0 && transmitted > 0,
+            "both branches must be sampled on both sides"
+        );
         assert!(
             worst <= 2.0e-3,
             "sample/value/pdf mismatch on wo={wo:?}: worst relative error {worst}"
@@ -515,8 +532,16 @@ fn rough_dielectric_evaluate_is_reciprocal_on_both_sides() {
     // the BSDF carries the radiance-transport factor (n_t/n_i)^2 by design,
     // so a transmitted pair is not expected to be symmetric.
     let cases = [
-        (N, Vec3::new(0.5, 0.0, 0.86).normalize_or_zero(), "above reflect"),
-        (N.negate(), Vec3::new(0.5, 0.0, -0.86).normalize_or_zero(), "below reflect"),
+        (
+            N,
+            Vec3::new(0.5, 0.0, 0.86).normalize_or_zero(),
+            "above reflect",
+        ),
+        (
+            N.negate(),
+            Vec3::new(0.5, 0.0, -0.86).normalize_or_zero(),
+            "below reflect",
+        ),
         (above_a, above_b, "oblique above"),
         (below_a, below_b, "oblique below"),
     ];
@@ -525,8 +550,14 @@ fn rough_dielectric_evaluate_is_reciprocal_on_both_sides() {
         let backward = bsdf.evaluate(wi, wo, N);
         let scale = forward.x.abs().max(backward.x.abs()).max(1.0e-5);
         let rel = (forward.x - backward.x).abs() / scale;
-        eprintln!("rough dielectric reciprocity {label}: f={} r={} rel={rel:.6}", forward.x, backward.x);
-        assert!(rel <= 1.0e-4, "non-reciprocal rough dielectric {label}: {forward:?} vs {backward:?}");
+        eprintln!(
+            "rough dielectric reciprocity {label}: f={} r={} rel={rel:.6}",
+            forward.x, backward.x
+        );
+        assert!(
+            rel <= 1.0e-4,
+            "non-reciprocal rough dielectric {label}: {forward:?} vs {backward:?}"
+        );
     }
 }
 
@@ -538,7 +569,11 @@ fn rough_dielectric_multiscatter_stays_consistent_on_both_sides() {
         transmittance: Vec3::ONE,
         roughness: 0.6,
     };
-    for wo in [N, N.negate(), Vec3::new(0.35, 0.0, -0.94).normalize_or_zero()] {
+    for wo in [
+        N,
+        N.negate(),
+        Vec3::new(0.35, 0.0, -0.94).normalize_or_zero(),
+    ] {
         let mut rng = Rng::seed(0xD1_00 + 7);
         let mut worst = 0.0f32;
         let mut rejected = 0u32;

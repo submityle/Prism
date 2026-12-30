@@ -74,7 +74,12 @@ fn non_scattering_slab_matches_the_internal_reflection_series() {
     //   R = 0.04 + 0.96^2 * 0.04 * E^2 / (1 - 0.04^2 * E^2) = 0.053569
     let slab = absorbing_slab(SlabInterfaces::Fresnel, SlabExit::Transmissive);
     let analytic = slab.analytic(normal_incidence()).expect("analytic");
-    close(analytic.interface_reflectance, 0.04, 1.0e-6, "F at normal incidence");
+    close(
+        analytic.interface_reflectance,
+        0.04,
+        1.0e-6,
+        "F at normal incidence",
+    );
     close(analytic.cosine_inside, 1.0, 1.0e-6, "cosine inside");
     close(analytic.optical_depth.x, 0.5, 1.0e-6, "optical depth");
     close(analytic.transmittance.x, 0.559_308, 1.0e-5, "analytic T");
@@ -86,10 +91,21 @@ fn non_scattering_slab_matches_the_internal_reflection_series() {
     // A standard error of a 0.56-probability estimator over 16384 walks is
     // about 0.004, so a 0.01 tolerance is roughly 2.5 sigma and the walk must
     // also agree with its own error bar.
-    close(transport.transmitted.x, analytic.transmittance.x, 0.01, "walked T");
-    close(transport.reflected.x, analytic.reflectance.x, 0.01, "walked R");
+    close(
+        transport.transmitted.x,
+        analytic.transmittance.x,
+        0.01,
+        "walked T",
+    );
+    close(
+        transport.reflected.x,
+        analytic.reflectance.x,
+        0.01,
+        "walked R",
+    );
     assert!(
-        (transport.transmitted.x - analytic.transmittance.x).abs() <= 5.0 * transport.transmitted_error.x,
+        (transport.transmitted.x - analytic.transmittance.x).abs()
+            <= 5.0 * transport.transmitted_error.x,
         "walked T {} vs error bar {}",
         transport.transmitted.x,
         transport.transmitted_error.x
@@ -107,7 +123,12 @@ fn oblique_response_matches_the_series_at_sixty_percent_cosine() {
     let slab = absorbing_slab(SlabInterfaces::Fresnel, SlabExit::Transmissive);
     let analytic = slab.analytic(incident_at(0.6)).expect("analytic");
     close(analytic.cosine_inside, 0.845_905, 1.0e-5, "cosine inside");
-    close(analytic.interface_reflectance, 0.064_525, 1.0e-5, "F at 0.6");
+    close(
+        analytic.interface_reflectance,
+        0.064_525,
+        1.0e-5,
+        "F at 0.6",
+    );
     close(
         analytic.optical_depth.x,
         0.591_083,
@@ -122,8 +143,18 @@ fn oblique_response_matches_the_series_at_sixty_percent_cosine() {
     let transport = slab
         .evaluate(incident_at(0.6), budget(16_384), &mut Rng::seed(12))
         .expect("evaluation");
-    close(transport.transmitted.x, analytic.transmittance.x, 0.012, "walked T");
-    close(transport.reflected.x, analytic.reflectance.x, 0.012, "walked R");
+    close(
+        transport.transmitted.x,
+        analytic.transmittance.x,
+        0.012,
+        "walked T",
+    );
+    close(
+        transport.reflected.x,
+        analytic.reflectance.x,
+        0.012,
+        "walked R",
+    );
 }
 
 #[test]
@@ -177,7 +208,8 @@ fn white_furnace_conserves_energy_with_scattering() {
         let total = transport.total();
         close(total.x, 1.0, 0.01, "white furnace R+T (g)");
         assert!(
-            (total.x - 1.0).abs() <= 5.0 * (transport.reflected_error.x + transport.transmitted_error.x),
+            (total.x - 1.0).abs()
+                <= 5.0 * (transport.reflected_error.x + transport.transmitted_error.x),
             "energy {total:?} outside the error bars for g = {anisotropy}"
         );
     }
@@ -264,7 +296,12 @@ fn absorbing_exit_is_not_a_mirror_while_scattering_can_turn_light_back() {
         "volume backscatter should exceed F = 0.04, got {}",
         transport.reflected.x
     );
-    close(transport.transmitted.x, 0.0, 0.0, "no transmission past an absorber");
+    close(
+        transport.transmitted.x,
+        0.0,
+        0.0,
+        "no transmission past an absorber",
+    );
     assert!(
         transport.reflected.x + transport.transmitted.x < 1.0,
         "an absorbing exit cannot conserve energy, got {:?}",
@@ -403,7 +440,10 @@ fn overrunning_the_event_budget_is_a_structured_error() {
         )
         .expect_err("one event cannot resolve a scattering slab");
     assert_eq!(error, MediumReferenceError::EventBudgetExceeded);
-    assert_eq!(error.to_string(), "medium reference failed: EventBudgetExceeded");
+    assert_eq!(
+        error.to_string(),
+        "medium reference failed: EventBudgetExceeded"
+    );
 }
 
 #[test]
