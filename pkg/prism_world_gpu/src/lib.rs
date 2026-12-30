@@ -275,6 +275,32 @@ pub use scatter_cull::{
     SCATTER_CULL_WGSL, SCATTER_CULL_WORKGROUP,
 };
 
+// The merged frame draw plan spans both classes, so it needs the module that
+// owns the terrain tile kernel, exactly as `terrain_cull` itself does.
+#[cfg(feature = "planet_terrain_rhi")]
+pub mod frame_draw_plan;
+
+#[cfg(feature = "planet_terrain_rhi")]
+pub use frame_draw_plan::{
+    frame_draw_group_state_bytes, frame_draw_group_table_bytes, frame_draw_instance_rejects,
+    frame_draw_plan, frame_draw_plan_from_packed, frame_draw_plan_from_packed_classes,
+    frame_draw_plan_pack, frame_draw_plan_routed, frame_draw_record_bytes,
+    frame_draw_slot_plane_bytes, frame_draw_tile_rejects, FrameDrawClasses,
+    FrameDrawFallbackReason, FrameDrawFrame, FrameDrawLayout, FrameDrawPlan,
+    FrameDrawPlanAdmission, FrameDrawPlanBudget, FrameDrawPlanCounters, FrameDrawPlanError,
+    FrameDrawPlanOutcome, FrameDrawPlanPacked, FrameDrawPlanReadback, FrameDrawRecord,
+    FrameDrawUniform, FrameDrawWord, FrameView, GpuFrameDrawPlan, FRAME_DRAW_PLAN_ABI_VERSION,
+    FRAME_DRAW_PLAN_BINDING_COUNT, FRAME_DRAW_PLAN_CANDIDATE_BYTES,
+    FRAME_DRAW_PLAN_CANDIDATE_WORDS, FRAME_DRAW_PLAN_CLEAR_ENTRY,
+    FRAME_DRAW_PLAN_COMPACT_WORKGROUP, FRAME_DRAW_PLAN_COUNT_BYTES, FRAME_DRAW_PLAN_COUNT_WORDS,
+    FRAME_DRAW_PLAN_GROUP_BYTES, FRAME_DRAW_PLAN_GROUP_STATE_BYTES, FRAME_DRAW_PLAN_GROUP_WORDS,
+    FRAME_DRAW_PLAN_INDIRECT_BYTES, FRAME_DRAW_PLAN_INSTANCE_BYTES, FRAME_DRAW_PLAN_RECORD_WORDS,
+    FRAME_DRAW_PLAN_SCATTER_COMPACT_ENTRY, FRAME_DRAW_PLAN_SCATTER_ENTRY,
+    FRAME_DRAW_PLAN_SHARED_INDIRECT_BYTES, FRAME_DRAW_PLAN_SLOT_PLANES, FRAME_DRAW_PLAN_TILE_BYTES,
+    FRAME_DRAW_PLAN_TILE_COMPACT_ENTRY, FRAME_DRAW_PLAN_TILE_ENTRY, FRAME_DRAW_PLAN_UNIFORM_BYTES,
+    FRAME_DRAW_PLAN_UNIFORM_ROWS, FRAME_DRAW_PLAN_WGSL, FRAME_DRAW_PLAN_WORKGROUP,
+};
+
 #[cfg(all(test, feature = "terrain_scatter"))]
 #[path = "planet_placement_fixed_math.rs"]
 mod planet_placement_fixed_math;
