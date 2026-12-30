@@ -19,6 +19,7 @@ use super::{
     TerrainCullConfig, TerrainCullError, TerrainCullPacked, TerrainCullPlan,
 };
 use crate::gpu::GpuContext;
+use crate::terrain_hzb::{TerrainHzbBudget, TerrainHzbCounters, TerrainHzbLayout};
 
 /// Why a cull was routed to the CPU.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,4 +187,98 @@ fn fallback(
     };
     counters.record(&outcome);
     outcome
+}
+
+/// The two ledgers a hierarchical-Z route keeps.
+///
+/// A route records into both — the cull outcome into the terrain cull counters
+/// and the chain build into the HZB counters — so they travel together. Bundling
+/// them keeps [`terrain_cull_routed_with_hzb`] inside the argument budget a
+/// reviewer can hold in their head.
+#[derive(Debug)]
+pub struct TerrainCullHzbLedgers<'a> {
+    /// Counts whole-batch device culls and CPU fallbacks.
+    pub cull: &'a mut TerrainCullCounters,
+    /// Counts chain stages built and refused.
+    pub hzb: &'a mut TerrainHzbCounters,
+}
+
+/// Culls one batch against a hierarchical Z buffer, exactly as
+/// [`terrain_cull_routed`] culls it against the single-level grid.
+///
+/// The chain is built from the *same* `occluders` slice: level 0 is the caller's
+/// single-level pyramid, so the two routes consume one depth source and a fixture
+/// can be dispatched down either path from one pack. The HZB budget is admitted
+/// on every route — including the fallback routes — so an oversized chain is a
+/// hard error whether or not a device exists, and a refusal bumps
+/// [`TerrainHzbCounters::stages_refused`] without the caller having created a
+/// single device resource.
+///
+/// # Errors
+///
+/// Returns the budget variants of [`TerrainCullBudget::admit`] and
+/// [`TerrainHzbBudget::admit`], every packing variant of
+/// [`TerrainCullConfig::pack`], and [`TerrainCullError::Hzb`] when the layout is
+/// illegal. None of those fall back.
+pub fn terrain_cull_routed_with_hzb(
+    context: Option<&GpuContext>,
+    config: &TerrainCullConfig,
+    candidates: &[TerrainCullCandidate],
+    occluders: &[u32],
+    budget: &TerrainCullBudget,
+    hzb_budget: &TerrainHzbBudget,
+    ledgers: &mut TerrainCullHzbLedgers<'_>,
+) -> Result<TerrainCullOutcome, TerrainCullError> {
+    let counters = &mut *ledgers.cull;
+    let hzb_counters = &mut *ledgers.hzb;
+    let count =
+        u32::try_from(candidates.len()).map_err(|_| TerrainCullError::ArithmeticOverflow)?;
+    if count > i32::MAX as u32 {
+        return Err(TerrainCullError::ArithmeticOverflow);
+    }
+    let occluder_cells = occluders.len() as u64;
+    budget.admit(count, count, occluder_cells)?;
+    let layout = TerrainHzbLayout::new(config.occluder_cells).map_err(TerrainCullError::Hzb)?;
+    let hzb_admission = hzb_budget.admit(count, &layout).map_err(|error| {
+        hzb_counters.record_refusal();
+        TerrainCullError::Hzb(error)
+    })?;
+    let packed = config.pack(candidates, occluders)?;
+    let Some(context) = context else {
+        return Ok(fallback(
+            counters,
+            TerrainCullFallbackReason::NoAdapter,
+            &packed,
+        ));
+    };
+    if !context.evidence().is_hardware() {
+        return Ok(fallback(
+            counters,
+            TerrainCullFallbackReason::SoftwareAdapter,
+            &packed,
+        ));
+    }
+    if count == 0 {
+        let outcome = TerrainCullOutcome::Gpu {
+            plan: TerrainCullPlan::default(),
+        };
+        counters.record(&outcome);
+        return Ok(outcome);
+    }
+    let stage =
+        GpuTerrainCull::new_with_hzb(context, count, occluder_cells, layout, budget, hzb_budget)?;
+    hzb_counters.record_build(&hzb_admission);
+    match stage.dispatch_packed_hzb(context, &packed) {
+        Ok(plan) => {
+            let outcome = TerrainCullOutcome::Gpu { plan };
+            counters.record(&outcome);
+            Ok(outcome)
+        }
+        Err(TerrainCullError::DeviceFault { stage, .. }) => Ok(fallback(
+            counters,
+            TerrainCullFallbackReason::DeviceFault { stage },
+            &packed,
+        )),
+        Err(error) => Err(error),
+    }
 }

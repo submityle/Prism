@@ -77,7 +77,8 @@ mod stage;
 
 #[cfg(feature = "gpu")]
 pub use dispatch::{
-    terrain_cull_routed, TerrainCullCounters, TerrainCullFallbackReason, TerrainCullOutcome,
+    terrain_cull_routed, terrain_cull_routed_with_hzb, TerrainCullCounters,
+    TerrainCullFallbackReason, TerrainCullHzbLedgers, TerrainCullOutcome,
 };
 #[cfg(feature = "gpu")]
 pub use stage::GpuTerrainCull;
@@ -85,6 +86,7 @@ pub use stage::GpuTerrainCull;
 use core::fmt;
 use std::vec::Vec;
 
+use crate::terrain_hzb::TerrainHzbError;
 use crate::FrustumPlane;
 
 /// Version of the integer ABI below. Bumped whenever a row or a word moves.
@@ -143,6 +145,13 @@ pub const TERRAIN_CULL_CANDIDATE_ENTRY: &str = "terrain_cull_candidates_main";
 
 /// Entry point of the compaction pass, matching the shader.
 pub const TERRAIN_CULL_COMPACT_ENTRY: &str = "terrain_cull_compact_main";
+
+/// The candidate entry that reads the hierarchical Z buffer instead of the
+/// single-level occluder grid.
+///
+/// Same records, same compaction, same rules 1–3; only the occlusion rule's
+/// evidence changes, from one folded level to the chain's per-level extremes.
+pub const TERRAIN_CULL_HZB_ENTRY: &str = "terrain_cull_candidates_hzb_main";
 
 /// WGSL source of the cull kernel.
 pub const TERRAIN_CULL_WGSL: &str = include_str!("shaders/terrain_cull.wgsl");
@@ -1231,6 +1240,12 @@ pub enum TerrainCullError {
         /// The device message.
         detail: String,
     },
+    /// The hierarchical Z buffer refused the chain it was asked to build.
+    ///
+    /// The HZB keeps its own budget — its level count, query count and bytes are
+    /// not part of this stage's byte model — so its refusals travel here
+    /// unflattened and a caller can still tell which limit fired.
+    Hzb(TerrainHzbError),
 }
 
 impl fmt::Display for TerrainCullError {
@@ -1287,7 +1302,14 @@ impl fmt::Display for TerrainCullError {
             Self::DeviceFault { stage, detail } => {
                 write!(formatter, "device fault in `{stage}`: {detail}")
             }
+            Self::Hzb(error) => write!(formatter, "hierarchical Z buffer refused: {error}"),
         }
+    }
+}
+
+impl From<TerrainHzbError> for TerrainCullError {
+    fn from(error: TerrainHzbError) -> Self {
+        Self::Hzb(error)
     }
 }
 

@@ -63,11 +63,20 @@
 //   rows 0..5 (plane.normal.x, plane.normal.y, plane.normal.z, plane.distance)
 //   row 6     (candidate_count, max_lod, max_screen_error, occlusion_enabled)
 //   row 7     (occluder_cells_x, occluder_cells_y, 0, 0)
-//   row 8     (0, 0, 0, 0)
+//   row 8     (hzb_base_x, hzb_base_y, hzb_levels, 0)   -- 0 when there is no chain
 //
 // Plane distances are pre-folded by the host so that the planes are expressed in
 // the same camera-at-origin frame as the centers; the kernel never needs the
 // camera position.
+//
+// # Two candidate entries
+//
+// `terrain_cull_candidates_main` reads the single-level occluder grid at binding
+// 3. `terrain_cull_candidates_hzb_main` reads the hierarchical Z buffer at
+// binding 5 instead, and differs in nothing else: same four rules, same 20-byte
+// records, same compaction. The host picks the entry when it builds the pipeline,
+// so the two never share a bind group and the legacy stage keeps its exact
+// five-binding layout and byte model.
 
 const CANDIDATE_ROWS: u32 = 4u;
 const RECORD_WORDS: u32 = 5u;
@@ -76,6 +85,9 @@ const PLANE_COUNT: u32 = 6u;
 // A pyramid cell with no recorded occluder. Larger than any real depth, so it
 // loses the "worst cell" reduction and can never cause a cull.
 const DEPTH_FAR: u32 = 4294967295u;
+
+// Most level cells one hierarchical query may fold.
+const HZB_QUERY_CELLS: u32 = 4u;
 
 // Saturation bounds. The symmetric range keeps negation total.
 const I32_MAX: i32 = 2147483647;
@@ -86,6 +98,7 @@ const I32_MIN: i32 = -2147483647;
 @group(0) @binding(2) var<storage, read_write> records: array<u32>;
 @group(0) @binding(3) var<storage, read> occluders: array<u32>;
 @group(0) @binding(4) var<storage, read_write> draw_counts: array<u32>;
+@group(0) @binding(5) var<storage, read> hzb_chain: array<u32>;
 
 // ---------------------------------------------------------------------------
 // Fixed-point primitives
@@ -273,7 +286,9 @@ fn fully_occluded(index: u32, cells_x: u32, cells_y: u32) -> bool {
     return worst < near_depth;
 }
 
-fn culls(index: u32) -> bool {
+// Rules 1..3: frustum, distance, LOD. Shared by both candidate entries, because
+// the hierarchy only ever changes the occlusion rule's evidence.
+fn culls_without_occlusion(index: u32) -> bool {
     let center = vec3<i32>(
         candidate_word(index, 4u),
         candidate_word(index, 5u),
@@ -303,10 +318,13 @@ fn culls(index: u32) -> bool {
     if (candidate_word(index, 3u) > uniforms[6].y) {
         return true;
     }
-    if (screen_error > uniforms[6].z) {
+    return screen_error > uniforms[6].z;
+}
+
+fn culls(index: u32) -> bool {
+    if (culls_without_occlusion(index)) {
         return true;
     }
-
     if (uniforms[6].w != 0) {
         let cells_x = bitcast<u32>(uniforms[7].x);
         let cells_y = bitcast<u32>(uniforms[7].y);
@@ -318,18 +336,112 @@ fn culls(index: u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Hierarchical Z buffer query
+// ---------------------------------------------------------------------------
+
+// `ceil(base / 2^depth)`, matching `TerrainHzbLayout::level_cells`.
+fn hzb_level_cells(base: u32, depth: u32) -> u32 {
+    return (base + ((1u << depth) - 1u)) >> depth;
+}
+
+// The first word of `depth`, matching `TerrainHzbLayout::level_offset`: the sum
+// of every lower level's two-words-per-cell range. Recomputed rather than stored,
+// so the chain buffer is the only state the kernel needs.
+fn hzb_level_offset(base: vec2<u32>, depth: u32) -> u32 {
+    var offset = 0u;
+    for (var lower = 0u; lower < depth; lower = lower + 1u) {
+        offset = offset + 2u * hzb_level_cells(base.x, lower) * hzb_level_cells(base.y, lower);
+    }
+    return offset;
+}
+
+// Whether the candidate's rectangle is entirely covered by recorded geometry
+// nearer than its own nearest point, decided from the chain.
+//
+// The rule is one inequality, evaluated at the finest level whose covering cells
+// fit the fold budget:
+//
+//   nearest = min(near(cover cells))   nearest recorded occluder under the rect
+//   farthest = max(far(cover cells))   farthest recorded occluder under the rect
+//
+//   nearest >= near_depth  ->  not occluded (the min tree proved it visible)
+//   occluded               =  farthest < near_depth
+//
+// Comparing the two extremes instead of the single worst cell is what keeps the
+// answer conservative: a rectangle that spans recorded rock and untouched space
+// has `farthest == DEPTH_FAR` (the untouched child poisons every ancestor's
+// maximum), so it can never be culled on incomplete coverage. A wrong
+// implementation that folded the *minimum* extreme would cull it, which is the
+// counterexample the unit tests pin.
+//
+// The level is the finest one that fits, and the count is non-increasing in
+// `depth`, so the first fit is the tightest bound the chain can give. If no level
+// fits -- impossible, the top is `1x1` -- the rule refuses.
+fn hzb_fully_occluded(index: u32) -> bool {
+    let base = vec2<u32>(bitcast<u32>(uniforms[8].x), bitcast<u32>(uniforms[8].y));
+    let levels = bitcast<u32>(uniforms[8].z);
+    let min_x = bitcast<u32>(candidate_word(index, 10u));
+    let min_y = bitcast<u32>(candidate_word(index, 11u));
+    let max_x = bitcast<u32>(candidate_word(index, 12u));
+    let max_y = bitcast<u32>(candidate_word(index, 13u));
+    if (min_x > max_x || min_y > max_y) {
+        return false;
+    }
+    if (max_x >= base.x || max_y >= base.y) {
+        return false;
+    }
+    let near_depth = bitcast<u32>(candidate_word(index, 14u));
+    for (var level = 0u; level < levels; level = level + 1u) {
+        let x0 = min_x >> level;
+        let x1 = max_x >> level;
+        let y0 = min_y >> level;
+        let y1 = max_y >> level;
+        if ((x1 - x0 + 1u) * (y1 - y0 + 1u) > HZB_QUERY_CELLS) {
+            continue;
+        }
+        let cells_x = hzb_level_cells(base.x, level);
+        let offset = hzb_level_offset(base, level);
+        var nearest = DEPTH_FAR;
+        var farthest = 0u;
+        for (var y = y0; y <= y1; y = y + 1u) {
+            for (var x = x0; x <= x1; x = x + 1u) {
+                let at = offset + 2u * (y * cells_x + x);
+                let cell_near = hzb_chain[at];
+                let cell_far = hzb_chain[at + 1u];
+                if (cell_near < nearest) {
+                    nearest = cell_near;
+                }
+                if (cell_far > farthest) {
+                    farthest = cell_far;
+                }
+            }
+        }
+        if (nearest >= near_depth) {
+            return false;
+        }
+        return farthest < near_depth;
+    }
+    return false;
+}
+
+fn culls_hzb(index: u32) -> bool {
+    if (culls_without_occlusion(index)) {
+        return true;
+    }
+    if (uniforms[6].w != 0) {
+        return hzb_fully_occluded(index);
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // Entries
 // ---------------------------------------------------------------------------
 
-@compute @workgroup_size(64)
-fn terrain_cull_candidates_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
-    let index = invocation.x;
-    let count = bitcast<u32>(uniforms[6].x);
-    if (index >= count) {
-        return;
-    }
+// Writes one 20-byte record for `index`, zeroed when the tile is culled.
+fn emit_record(index: u32, culled: bool) {
     let base = index * RECORD_WORDS;
-    if (culls(index)) {
+    if (culled) {
         records[base + 0u] = 0u;
         records[base + 1u] = 0u;
         records[base + 2u] = 0u;
@@ -342,6 +454,26 @@ fn terrain_cull_candidates_main(@builtin(global_invocation_id) invocation: vec3<
     records[base + 2u] = bitcast<u32>(candidate_word(index, 1u));
     records[base + 3u] = bitcast<u32>(candidate_word(index, 2u));
     records[base + 4u] = index;
+}
+
+@compute @workgroup_size(64)
+fn terrain_cull_candidates_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let index = invocation.x;
+    let count = bitcast<u32>(uniforms[6].x);
+    if (index >= count) {
+        return;
+    }
+    emit_record(index, culls(index));
+}
+
+@compute @workgroup_size(64)
+fn terrain_cull_candidates_hzb_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let index = invocation.x;
+    let count = bitcast<u32>(uniforms[6].x);
+    if (index >= count) {
+        return;
+    }
+    emit_record(index, culls_hzb(index));
 }
 
 @compute @workgroup_size(1)

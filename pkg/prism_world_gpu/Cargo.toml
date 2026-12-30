@@ -69,6 +69,11 @@ path = "text/integration/terrain_cull_gpu.rs"
 required-features = ["planet_terrain_rhi"]
 
 [[test]]
+name = "terrain_hzb_gpu"
+path = "text/integration/terrain_hzb_gpu.rs"
+required-features = ["planet_terrain_rhi"]
+
+[[test]]
 name = "frame_draw_plan_gpu"
 path = "text/integration/frame_draw_plan_gpu.rs"
 required-features = ["planet_terrain_rhi"]

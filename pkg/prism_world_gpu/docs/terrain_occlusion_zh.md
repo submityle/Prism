@@ -72,6 +72,13 @@ cos 收窄半宽。从最细层到最粗层找**整格包含该矩形**的 cell�
 `nearest >= blocked_depth` 立即剔除；整条链没有命中就保留，`cell_tests` 记录测过的
 层数。跨极、跨地平线、半径非正、球包住相机——一律直接可见，且不计 `cell_tests`。
 
+这段球→角空间矩形的几何自 v0.1.0 起收在私有 `fn cap` 里（`occludes` 与它共用同一份
+实现，行为逐字不变），并对外多出 `TerrainOcclusionPyramid::footprint(center, radius)
+-> Option<TerrainOcclusionFootprint { min_cell, max_cell, nearest }>`：同一个 cap 的
+level-0 矩形。它是给「GPU 侧剔除与主机侧剔除必须看同一格」的对照用的——对照方如果再
+自己推一遍角度公式，两边比的就是两份量化而不是两条规则。`footprint` 只读，不参与
+`cell_tests` 记账，也不放宽任何界。
+
 `occludes` 的查询次数由调用方计入 `PlanetTerrainFrameStats::occlusion_queries`，预算
 `PlanetTerrainFrameLimits::max_occlusion_queries` 逐次累加后比较，超限即整帧拒绝。
 

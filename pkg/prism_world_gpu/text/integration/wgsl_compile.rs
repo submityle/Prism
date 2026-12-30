@@ -551,8 +551,8 @@ fn world_shaders_validate_and_match_declared_binding_counts() {
 fn terrain_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
     use prism_world_gpu::terrain_cull::{
         TERRAIN_CULL_CANDIDATE_BYTES, TERRAIN_CULL_CANDIDATE_ENTRY, TERRAIN_CULL_COMPACT_ENTRY,
-        TERRAIN_CULL_COMPACT_WORKGROUP, TERRAIN_CULL_UNIFORM_BYTES, TERRAIN_CULL_WGSL,
-        TERRAIN_CULL_WORKGROUP,
+        TERRAIN_CULL_COMPACT_WORKGROUP, TERRAIN_CULL_HZB_ENTRY, TERRAIN_CULL_UNIFORM_BYTES,
+        TERRAIN_CULL_WGSL, TERRAIN_CULL_WORKGROUP,
     };
     use wgpu::naga::{AddressSpace, StorageAccess};
 
@@ -566,9 +566,11 @@ fn terrain_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
     .validate(&module)
     .expect("the terrain cull kernel must need no optional capabilities");
 
-    // Two entries sharing one bind set: the per-candidate pass, and the single
-    // thread that compacts the survivors into ascending indirect records.
-    assert_eq!(module.entry_points.len(), 2);
+    // Three entries sharing one bind set: the per-candidate pass, the
+    // hierarchical-Z per-candidate pass, and the single thread that compacts the
+    // survivors into ascending indirect records. The two candidate entries differ
+    // only in the occlusion rule they apply, so they share the whole prefix.
+    assert_eq!(module.entry_points.len(), 3);
     let candidates = module
         .entry_points
         .iter()
@@ -578,6 +580,16 @@ fn terrain_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
         candidates.workgroup_size,
         [TERRAIN_CULL_WORKGROUP, 1, 1],
         "one thread per candidate, {TERRAIN_CULL_WORKGROUP} per workgroup"
+    );
+    let hzb = module
+        .entry_points
+        .iter()
+        .find(|entry| entry.name == TERRAIN_CULL_HZB_ENTRY)
+        .expect("the hierarchical-Z per-candidate entry point");
+    assert_eq!(
+        hzb.workgroup_size,
+        [TERRAIN_CULL_WORKGROUP, 1, 1],
+        "the hierarchy pass walks one candidate per thread"
     );
     let compact = module
         .entry_points
@@ -606,7 +618,7 @@ fn terrain_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
         }
     }
 
-    let mut seen = [false; 5];
+    let mut seen = [false; 6];
     for (_, variable) in module.global_variables.iter() {
         let binding = variable.binding.expect("every resource is bound");
         assert_eq!(binding.group, 0);
@@ -616,7 +628,7 @@ fn terrain_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
         seen[slot] = true;
         let expected = match slot {
             0 => AddressSpace::Uniform,
-            1 | 3 => AddressSpace::Storage {
+            1 | 3 | 5 => AddressSpace::Storage {
                 access: StorageAccess::LOAD,
             },
             2 | 4 => AddressSpace::Storage {
@@ -626,7 +638,7 @@ fn terrain_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
         };
         assert_eq!(variable.space, expected, "binding {slot} access");
     }
-    assert!(seen.iter().all(|slot| *slot), "all five bindings are used");
+    assert!(seen.iter().all(|slot| *slot), "all six bindings are used");
 
     // The uniform is nine vec4<i32> rows and the candidate block is four, which
     // is what the Rust side packs and what the size asserts claim.
@@ -746,8 +758,8 @@ fn scatter_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi() {
         };
         let expected = match slot {
             0 => AddressSpace::Uniform,
-            1 | 2 | 3 => load,
-            4 | 5 | 6 | 7 => load_store,
+            1..=3 => load,
+            4..=7 => load_store,
             _ => unreachable!(),
         };
         assert_eq!(variable.space, expected, "binding {slot} access");

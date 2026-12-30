@@ -502,6 +502,31 @@ impl TerrainOcclusionVerdict {
     };
 }
 
+/// A bounding sphere mapped onto the level-0 cell grid of a pyramid.
+///
+/// The rectangle covers the sphere's whole angular cap, so a kernel that culls
+/// the rectangle is at least as conservative as the pyramid answering on the cap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainOcclusionFootprint {
+    /// Inclusive level-0 cell range, `[azimuth, elevation]`.
+    pub min_cell: [u32; 2],
+    /// Inclusive level-0 cell range, `[azimuth, elevation]`.
+    pub max_cell: [u32; 2],
+    /// Distance from the camera to the sphere's nearest point.
+    pub nearest: f32,
+}
+
+/// The angular cap a bounding sphere covers, before it is mapped to cells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TerrainCap {
+    /// Azimuth range, `[low, high]`.
+    azimuth: [f32; 2],
+    /// Elevation range, `[low, high]`.
+    elevation: [f32; 2],
+    /// Distance from the camera to the sphere's nearest point.
+    nearest: f32,
+}
+
 /// A camera's angular depth pyramid over declared terrain occluders.
 ///
 /// The pyramid is built for one camera and remembers it; a frame whose camera
@@ -666,54 +691,24 @@ impl TerrainOcclusionPyramid {
     /// Every other answer is `false`, including "the pyramid is empty".
     #[must_use]
     pub fn occludes(&self, center: [f32; 3], radius: f32) -> TerrainOcclusionVerdict {
-        if !radius.is_finite() || radius < 0.0 {
+        let Some(cap) = self.cap(center, radius) else {
             return TerrainOcclusionVerdict::VISIBLE;
-        }
-        let offset = [
-            center[0] - self.camera[0],
-            center[1] - self.camera[1],
-            center[2] - self.camera[2],
-        ];
-        let distance = length(offset);
-        if !distance.is_finite() || distance <= radius || distance <= 0.0 {
-            return TerrainOcclusionVerdict::VISIBLE;
-        }
-        let half_angle = arcsine((radius / distance).clamp(0.0, 1.0));
-        let elevation = elevation_of(offset);
-        let azimuth = arctangent2(offset[0], offset[2]);
-        let elevation_low = elevation - half_angle - ANGLE_SLACK;
-        let elevation_high = elevation + half_angle + ANGLE_SLACK;
-        if elevation_low <= -QUARTER_TURN || elevation_high >= QUARTER_TURN {
-            // The cap crosses a pole; the rectangular grid cannot describe it.
-            return TerrainOcclusionVerdict::VISIBLE;
-        }
-        let widest = elevation_low.abs().max(elevation_high.abs());
-        let widest_cosine = cosine(widest);
-        if widest_cosine <= 0.0 {
-            return TerrainOcclusionVerdict::VISIBLE;
-        }
-        let azimuth_half = arcsine((sine(half_angle) / widest_cosine).clamp(0.0, 1.0));
-        let azimuth_low = azimuth - azimuth_half - ANGLE_SLACK;
-        let azimuth_high = azimuth + azimuth_half + ANGLE_SLACK;
-        if azimuth_low <= -QUARTER_TURN || azimuth_high >= QUARTER_TURN {
-            // The cap crosses the horizon; the near plane is not modelled here.
-            return TerrainOcclusionVerdict::VISIBLE;
-        }
-        let nearest = distance - radius;
+        };
         let mut cell_tests = 0_usize;
         for level in &self.levels {
             cell_tests += 1;
-            let Some(azimuth_cell) = single_cell(azimuth_low, azimuth_high, level.azimuth_cells)
+            let Some(azimuth_cell) =
+                single_cell(cap.azimuth[0], cap.azimuth[1], level.azimuth_cells)
             else {
                 continue;
             };
             let Some(elevation_cell) =
-                single_cell(elevation_low, elevation_high, level.elevation_cells)
+                single_cell(cap.elevation[0], cap.elevation[1], level.elevation_cells)
             else {
                 continue;
             };
             let blocked = level.depth(azimuth_cell, elevation_cell);
-            if blocked > 0.0 && nearest >= blocked {
+            if blocked > 0.0 && cap.nearest >= blocked {
                 return TerrainOcclusionVerdict {
                     occluded: true,
                     cell_tests,
@@ -724,6 +719,79 @@ impl TerrainOcclusionPyramid {
             occluded: false,
             cell_tests,
         }
+    }
+
+    /// Maps a bounding sphere onto the level-0 cell grid this pyramid is built on.
+    ///
+    /// The rectangle covers the sphere's whole angular cap and `nearest` is the
+    /// distance to the sphere's nearest point, so a culling kernel working in the
+    /// same cell space can query this pyramid's own evidence directly. Because
+    /// the rectangle is at least as wide as the cap, a kernel that culls the
+    /// rectangle is strictly more conservative than [`Self::occludes`] answering
+    /// on the cap — which is exactly the containment a hierarchy must satisfy.
+    ///
+    /// Returns `None` when the pyramid is empty, the sphere is degenerate, or the
+    /// cap crosses a pole or the horizon.
+    #[must_use]
+    pub fn footprint(&self, center: [f32; 3], radius: f32) -> Option<TerrainOcclusionFootprint> {
+        let cap = self.cap(center, radius)?;
+        let (azimuth_cells, elevation_cells) = self.cell_counts(0)?;
+        let min_cell = [
+            cell_index(cap.azimuth[0], azimuth_cells)?,
+            cell_index(cap.elevation[0], elevation_cells)?,
+        ];
+        let max_cell = [
+            cell_index(cap.azimuth[1], azimuth_cells)?,
+            cell_index(cap.elevation[1], elevation_cells)?,
+        ];
+        Some(TerrainOcclusionFootprint {
+            min_cell,
+            max_cell,
+            nearest: cap.nearest,
+        })
+    }
+
+    /// Returns the angular cap a bounding sphere covers, or `None` when it cannot
+    /// be described by a rectangle on the grid.
+    fn cap(&self, center: [f32; 3], radius: f32) -> Option<TerrainCap> {
+        if !radius.is_finite() || radius < 0.0 {
+            return None;
+        }
+        let offset = [
+            center[0] - self.camera[0],
+            center[1] - self.camera[1],
+            center[2] - self.camera[2],
+        ];
+        let distance = length(offset);
+        if !distance.is_finite() || distance <= radius || distance <= 0.0 {
+            return None;
+        }
+        let half_angle = arcsine((radius / distance).clamp(0.0, 1.0));
+        let elevation = elevation_of(offset);
+        let azimuth = arctangent2(offset[0], offset[2]);
+        let elevation_low = elevation - half_angle - ANGLE_SLACK;
+        let elevation_high = elevation + half_angle + ANGLE_SLACK;
+        if elevation_low <= -QUARTER_TURN || elevation_high >= QUARTER_TURN {
+            // The cap crosses a pole; the rectangular grid cannot describe it.
+            return None;
+        }
+        let widest = elevation_low.abs().max(elevation_high.abs());
+        let widest_cosine = cosine(widest);
+        if widest_cosine <= 0.0 {
+            return None;
+        }
+        let azimuth_half = arcsine((sine(half_angle) / widest_cosine).clamp(0.0, 1.0));
+        let azimuth_low = azimuth - azimuth_half - ANGLE_SLACK;
+        let azimuth_high = azimuth + azimuth_half + ANGLE_SLACK;
+        if azimuth_low <= -QUARTER_TURN || azimuth_high >= QUARTER_TURN {
+            // The cap crosses the horizon; the near plane is not modelled here.
+            return None;
+        }
+        Some(TerrainCap {
+            azimuth: [azimuth_low, azimuth_high],
+            elevation: [elevation_low, elevation_high],
+            nearest: distance - radius,
+        })
     }
 }
 
