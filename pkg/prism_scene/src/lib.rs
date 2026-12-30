@@ -35,6 +35,8 @@
 //!   internal references pointing inside *its own* instance (design §6.1).
 //! - [`template`] — the immutable [`SceneTemplate`] descriptor and its nested
 //!   instance [`NestedSlot`]s (design §5.1, §9).
+//! - [`template_view`] — the zero-copy [`TemplateView`] that borrows PRST column
+//!   payloads straight out of the wire buffer (design §22.1).
 //! - [`runtime`] — transactional scene spawn, including typed structural replay
 //!   when the `materialize` feature is enabled.
 //! - [`streaming`] — deterministic residency admission and frame budgets.
@@ -93,6 +95,7 @@ pub mod schema;
 pub mod streaming;
 pub mod template;
 pub mod template_codec;
+pub mod template_view;
 
 pub use audio::AudioSourceNode;
 pub use cost::ScenePlanCost;
@@ -103,8 +106,8 @@ pub use identity_migration::{
 };
 pub use instance::SceneInstance;
 pub use instantiate::{
-    despawn_instance, spawn_plan, spawn_typed_plan, InstantiateError, SceneAttachError, SceneSpawn,
-    SpawnContext, SpawnContextError, TypedSpawnError, TypedSpawnPlan,
+    despawn_instance, spawn_from_view, spawn_plan, spawn_typed_plan, InstantiateError,
+    SceneAttachError, SceneSpawn, SpawnContext, SpawnContextError, TypedSpawnError, TypedSpawnPlan,
 };
 pub use layers::{compose_layers, OrphanKey, OverrideComposition, OverrideCompositionError};
 pub use manifest::{
@@ -142,7 +145,10 @@ pub use persistence_codec::{
     decode_persistence, encode_persistence, PersistenceCodecError, PersistenceDecodeLimits,
 };
 pub use plan::{ArchetypeGroup, Column, FieldSlot, InstantiationPlan, PlanError};
-pub use plan_codec::{decode_plan, encode_plan, PlanCodecError, PlanDecodeLimits};
+pub use plan_codec::{
+    decode_plan, decode_plan_view, encode_plan, ArchetypeGroupView, ColumnView, PlanCodecError,
+    PlanDecodeLimits, PlanView,
+};
 #[cfg(feature = "materialize")]
 pub use property_apply::{apply_property_override, apply_property_overrides, PropertyApplyError};
 pub use reload::{
@@ -159,7 +165,8 @@ pub use streaming::{
 };
 pub use template::{NestedSlot, SceneTemplate, TemplateError};
 pub use template_codec::{
-    decode_template, encode_template, TemplateCodecError, TemplateDecodeLimits,
+    decode_template, decode_template_view, encode_template, TemplateCodecError,
+    TemplateDecodeLimits, TemplateView,
 };
 
 /// The common types most consumers import.
@@ -202,7 +209,10 @@ pub mod prelude {
         decode_persistence, encode_persistence, PersistenceCodecError, PersistenceDecodeLimits,
     };
     pub use crate::plan::{ArchetypeGroup, Column, FieldSlot, InstantiationPlan, PlanError};
-    pub use crate::plan_codec::{decode_plan, encode_plan, PlanCodecError, PlanDecodeLimits};
+    pub use crate::plan_codec::{
+        decode_plan, decode_plan_view, encode_plan, ArchetypeGroupView, ColumnView, PlanCodecError,
+        PlanDecodeLimits, PlanView,
+    };
     pub use crate::reload::{
         plan_reload, HierarchyChange, ReloadDiagnostic, ReloadError, ReloadOrphanReason,
         SceneReloadPlan, TemplateDelta,
@@ -217,9 +227,14 @@ pub mod prelude {
     };
     pub use crate::template::{NestedSlot, SceneTemplate, TemplateError};
     pub use crate::template_codec::{
-        decode_template, encode_template, TemplateCodecError, TemplateDecodeLimits,
+        decode_template, decode_template_view, encode_template, TemplateCodecError,
+        TemplateDecodeLimits, TemplateView,
     };
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../text/unit/template_view.rs"]
+mod template_view_tests;

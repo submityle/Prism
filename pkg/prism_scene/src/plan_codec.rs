@@ -4,7 +4,17 @@
 //! validated structural data and opaque component column bytes; decoding never
 //! reinterprets those bytes as Rust values.  A materializer remains responsible
 //! for component-specific decoding at the ECS boundary.
+//!
+//! Two decoders share one wire grammar:
+//!
+//! - [`decode_plan_view`] returns a [`PlanView`] that borrows every column
+//!   payload straight out of the input buffer, so an mmap-backed plan can be
+//!   inspected and spawned without materializing per-column allocations.
+//! - [`decode_plan`] returns the owned [`InstantiationPlan`] and is a thin
+//!   wrapper over the view, so both paths accept and reject exactly the same
+//!   bytes.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::{
@@ -115,11 +125,267 @@ fn checked_len(len: usize, kind: &'static str) -> Result<u32, PlanCodecError> {
     u32::try_from(len).map_err(|_| PlanCodecError::ResourceLimit(kind))
 }
 
-/// Decodes and validates a plan from the stable version-1 binary format.
-pub fn decode_plan(
-    bytes: &[u8],
+/// One component column borrowed directly from the encoded plan bytes.
+///
+/// The payload is never copied while the owning [`PlanView`] is alive, which is
+/// what makes mmap-backed decoding free of per-column allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnView<'a> {
+    /// Which component this column stores.
+    pub component: ComponentTypeId,
+    /// The column's opaque rows, borrowed from the wire buffer and laid out
+    /// consecutively, one row per entity in the owning group.
+    pub bytes: &'a [u8],
+}
+
+impl ColumnView<'_> {
+    /// Byte length of the whole column.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// A run of entities that share one archetype, borrowed from the wire buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchetypeGroupView<'a> {
+    /// The component set shared by every entity in the group.
+    pub signature: ArchetypeSignature,
+    /// The group's entities, in column order.
+    pub locals: Box<[LocalEntityId]>,
+    /// One borrowed column per component in `signature`.
+    pub columns: Box<[ColumnView<'a>]>,
+}
+
+impl ArchetypeGroupView<'_> {
+    /// Number of entities in the group.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.locals.len()
+    }
+
+    /// Whether the group is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.locals.is_empty()
+    }
+}
+
+/// A validated instantiation plan that borrows its column payloads.
+///
+/// The structural metadata (signature, local ids, hierarchy, field slots) is
+/// owned because it is small and index-shaped; only the opaque column bytes are
+/// borrowed. [`PlanView::validate`] enforces exactly the same invariants as the
+/// owned plan, so a view can never describe a structural state the runtime
+/// would refuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanView<'a> {
+    /// Total number of base-segment entities the plan instantiates.
+    pub entity_count: u32,
+    /// Entities grouped by archetype, each with borrowed column payloads.
+    pub groups: Box<[ArchetypeGroupView<'a>]>,
+    /// Entity-valued field positions to remap.
+    pub entity_valued_fields: Box<[FieldSlot]>,
+    /// Flat `(child, parent)` hierarchy to re-link.
+    pub hierarchy: Box<[(LocalEntityId, LocalEntityId)]>,
+    /// First `LocalEntityId` a structural override may allocate.
+    pub reserved_local_base: u32,
+}
+
+impl PlanView<'_> {
+    /// Validates every structural invariant the runtime relies on, returning the
+    /// first defect found.
+    ///
+    /// This is the borrowed counterpart of
+    /// [`InstantiationPlan::validate`](crate::InstantiationPlan). The checks and
+    /// their order are identical, so a view and an owned plan decoded from the
+    /// same bytes accept and reject exactly the same input.
+    pub fn validate(&self) -> Result<(), PlanError> {
+        if self.reserved_local_base != LocalEntityId::RESERVED_BASE {
+            return Err(PlanError::ReservedBaseMismatch {
+                found: self.reserved_local_base,
+            });
+        }
+
+        let entity_count = self.entity_count as usize;
+        let mut local_groups: Vec<Option<u32>> = filled(entity_count, None)?;
+        let mut local_count = 0usize;
+        for (group_index, group) in self.groups.iter().enumerate() {
+            for &local in group.locals.iter() {
+                if local.is_reserved() || local.index() >= self.entity_count {
+                    return Err(PlanError::LocalOutOfRange { local });
+                }
+                let owner = &mut local_groups[local.index() as usize];
+                if owner.replace(group_index as u32).is_some() {
+                    return Err(PlanError::DuplicateLocal { local });
+                }
+                local_count += 1;
+            }
+            for column in group.columns.iter() {
+                if !group.signature.contains(column.component) {
+                    return Err(PlanError::ColumnNotInSignature {
+                        group: group_index as u32,
+                        component: column.component,
+                    });
+                }
+            }
+            if group.columns.len() != group.signature.len() {
+                return Err(PlanError::ColumnCountMismatch {
+                    group: group_index as u32,
+                    expected: group.signature.len() as u32,
+                    found: group.columns.len() as u32,
+                });
+            }
+            for (column_index, column) in group.columns.iter().enumerate() {
+                let expected = group.signature.components()[column_index];
+                if column.component != expected {
+                    return Err(PlanError::ColumnOrderMismatch {
+                        group: group_index as u32,
+                        column: column_index as u32,
+                        expected,
+                        found: column.component,
+                    });
+                }
+            }
+        }
+
+        if local_count as u32 != self.entity_count {
+            return Err(PlanError::LocalCountMismatch {
+                expected: self.entity_count,
+                found: local_count as u32,
+            });
+        }
+
+        if self.entity_count != 0 && local_groups[0].is_none() {
+            return Err(PlanError::MissingRoot);
+        }
+
+        for &slot in self.entity_valued_fields.iter() {
+            let Some(group) = self.groups.get(slot.group as usize) else {
+                return Err(PlanError::FieldSlotOutOfRange { slot });
+            };
+            if slot.column as usize >= group.columns.len()
+                || local_groups
+                    .get(slot.local.index() as usize)
+                    .copied()
+                    .flatten()
+                    != Some(slot.group)
+            {
+                return Err(PlanError::FieldSlotOutOfRange { slot });
+            }
+        }
+
+        let mut parents: Vec<Option<LocalEntityId>> = filled(entity_count, None)?;
+        for &(child, parent) in self.hierarchy.iter() {
+            if child.is_reserved()
+                || local_groups
+                    .get(child.index() as usize)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
+                return Err(PlanError::HierarchyUnknownLocal { local: child });
+            }
+            if parent.is_reserved()
+                || local_groups
+                    .get(parent.index() as usize)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            {
+                return Err(PlanError::HierarchyUnknownLocal { local: parent });
+            }
+            if child == LocalEntityId::new(0) {
+                return Err(PlanError::RootHasParent);
+            }
+            if parents[child.index() as usize].replace(parent).is_some() {
+                return Err(PlanError::DuplicateHierarchyChild { child });
+            }
+        }
+
+        if self.entity_count != 0 {
+            let mut colors: Vec<u8> = filled(entity_count, 0u8)?;
+            colors[0] = 2;
+            for index in 1..self.entity_count as usize {
+                if colors[index] == 2 {
+                    continue;
+                }
+                let start = LocalEntityId::new(index as u32);
+                let mut path = Vec::new();
+                let mut cursor = start;
+                loop {
+                    let cursor_index = cursor.index() as usize;
+                    match colors[cursor_index] {
+                        2 => break,
+                        1 => return Err(PlanError::HierarchyCycle { local: cursor }),
+                        _ => {}
+                    }
+                    colors[cursor_index] = 1;
+                    path.push(cursor);
+                    let Some(parent) = parents[cursor_index] else {
+                        return Err(PlanError::DisconnectedLocal { local: start });
+                    };
+                    cursor = parent;
+                }
+                for local in path {
+                    colors[local.index() as usize] = 2;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Materializes an owned plan, copying every column payload into its own
+    /// shared buffer.
+    ///
+    /// This is the bridge for callers that need a [`InstantiationPlan`] to
+    /// outlive the wire buffer; it performs exactly one copy per column.
+    #[must_use]
+    pub fn to_plan(&self) -> InstantiationPlan {
+        InstantiationPlan {
+            entity_count: self.entity_count,
+            groups: self
+                .groups
+                .iter()
+                .map(|group| {
+                    ArchetypeGroup::new(
+                        group.signature.clone(),
+                        group.locals.clone(),
+                        group
+                            .columns
+                            .iter()
+                            .map(|column| Column::new(column.component, column.bytes))
+                            .collect(),
+                    )
+                })
+                .collect(),
+            entity_valued_fields: self.entity_valued_fields.clone(),
+            hierarchy: self.hierarchy.clone(),
+            reserved_local_base: self.reserved_local_base,
+        }
+    }
+
+    /// The group index owning `local`, if any.
+    #[must_use]
+    pub fn group_of(&self, local: LocalEntityId) -> Option<u32> {
+        self.groups
+            .iter()
+            .position(|group| group.locals.contains(&local))
+            .map(|index| index as u32)
+    }
+}
+
+/// Decodes and validates a plan from the stable version-1 binary format while
+/// borrowing every column payload from `bytes`.
+///
+/// Column data is never copied: each [`ColumnView::bytes`] is a sub-slice of
+/// `bytes`. Only the small structural tables (signatures, local ids, field
+/// slots, hierarchy) are owned.
+pub fn decode_plan_view<'a>(
+    bytes: &'a [u8],
     limits: PlanDecodeLimits,
-) -> Result<InstantiationPlan, PlanCodecError> {
+) -> Result<PlanView<'a>, PlanCodecError> {
     if bytes.len() > limits.max_bytes {
         return Err(PlanCodecError::ResourceLimit("bytes"));
     }
@@ -174,23 +440,16 @@ pub fn decode_plan(
         for _ in 0..columns_len {
             let component = ComponentTypeId::from_raw(reader.u64()?);
             let byte_len = reader.count("column bytes", limits.max_column_bytes)?;
-            let source = reader.take(byte_len)?;
-            let mut blob = Vec::new();
-            blob.try_reserve_exact(byte_len)
-                .map_err(|_| PlanCodecError::AllocationFailed)?;
-            blob.extend_from_slice(source);
-            push_checked(
-                &mut columns,
-                Column::new(component, blob.into_boxed_slice()),
-            )?;
+            let bytes = reader.take(byte_len)?;
+            push_checked(&mut columns, ColumnView { component, bytes })?;
         }
         push_checked(
             &mut groups,
-            ArchetypeGroup::new(
+            ArchetypeGroupView {
                 signature,
-                locals.into_boxed_slice(),
-                columns.into_boxed_slice(),
-            ),
+                locals: locals.into_boxed_slice(),
+                columns: columns.into_boxed_slice(),
+            },
         )?;
     }
 
@@ -223,7 +482,7 @@ pub fn decode_plan(
         return Err(PlanCodecError::TrailingBytes);
     }
 
-    let plan = InstantiationPlan {
+    let plan = PlanView {
         entity_count,
         groups: groups.into_boxed_slice(),
         entity_valued_fields: slots.into_boxed_slice(),
@@ -232,6 +491,26 @@ pub fn decode_plan(
     };
     plan.validate().map_err(PlanCodecError::InvalidPlan)?;
     Ok(plan)
+}
+
+/// Decodes and validates a plan from the stable version-1 binary format.
+///
+/// This is the owned counterpart of [`decode_plan_view`]: it validates the
+/// borrowed view and then copies each column payload into its own buffer.
+pub fn decode_plan(
+    bytes: &[u8],
+    limits: PlanDecodeLimits,
+) -> Result<InstantiationPlan, PlanCodecError> {
+    Ok(decode_plan_view(bytes, limits)?.to_plan())
+}
+
+fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, PlanError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| PlanError::AllocationFailed)?;
+    values.resize(len, value);
+    Ok(values)
 }
 
 struct Writer(Vec<u8>);

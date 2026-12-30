@@ -4,19 +4,27 @@
 //! store these bytes under the template's stable GUID; decoding remains bounded,
 //! deterministic, and validates the complete descriptor before publication.
 //! The PRST wire version is independent of the template's content schema.
+//!
+//! Two decoding entry points share one validated grammar:
+//!
+//! - [`decode_template_view`] returns a [`TemplateView`](crate::TemplateView)
+//!   that borrows every column payload out of the input buffer, so an
+//!   mmap-backed template needs no per-column copy;
+//! - [`decode_template`] returns the owned [`SceneTemplate`] and materializes it
+//!   from that view, so both paths accept and reject exactly the same bytes.
 
-use alloc::string::String;
+pub use crate::template_view::{decode_template_view, TemplateView};
+
 use alloc::vec::Vec;
 
 use prism_asset::StableGuid;
 
-use crate::identity::{LocalEntityId, NameTable};
-use crate::plan_codec::{decode_plan, encode_plan, PlanCodecError, PlanDecodeLimits};
-use crate::residency::{ResidencyPlan, ResidencyTier};
-use crate::template::{NestedSlot, SceneTemplate, TemplateError};
+use crate::plan_codec::{encode_plan, PlanCodecError, PlanDecodeLimits};
+use crate::residency::ResidencyTier;
+use crate::template::{SceneTemplate, TemplateError};
 
-const MAGIC: &[u8; 4] = b"PRST";
-const VERSION: u16 = 2;
+pub(crate) const MAGIC: &[u8; 4] = b"PRST";
+pub(crate) const VERSION: u16 = 2;
 
 /// Bounds applied while decoding an untrusted baked template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,79 +123,23 @@ pub fn encode_template(template: &SceneTemplate) -> Result<Vec<u8>, TemplateCode
 }
 
 /// Decodes and validates version-1 or version-2 template wire data.
+///
+/// This is the owned counterpart of [`decode_template_view`]: it decodes the
+/// borrowed view (which performs every wire and semantic validation) and then
+/// copies each column payload exactly once through
+/// [`TemplateView::to_template`](crate::TemplateView::to_template).
+///
+/// # Errors
+///
+/// Returns [`TemplateCodecError`] for malformed, truncated, oversized or
+/// semantically invalid input. No partially decoded template is returned.
 pub fn decode_template(
     bytes: &[u8],
     limits: TemplateDecodeLimits,
 ) -> Result<SceneTemplate, TemplateCodecError> {
-    if bytes.len() > limits.max_bytes {
-        return Err(TemplateCodecError::ResourceLimit("template bytes"));
-    }
-    let mut reader = Reader::new(bytes);
-    if reader.take(4)? != MAGIC {
-        return Err(TemplateCodecError::BadMagic);
-    }
-    let version = reader.u16()?;
-    if version != 1 && version != VERSION {
-        return Err(TemplateCodecError::UnsupportedVersion(version));
-    }
-    let guid = reader.guid()?;
-    let schema = if version == 1 { 1 } else { reader.u32()? };
-    let plan_len = reader.count("plan bytes", limits.max_plan_bytes)?;
-    let plan_bytes = reader.take(plan_len)?;
-    let plan = decode_plan(plan_bytes, limits.plan).map_err(TemplateCodecError::InvalidPlan)?;
-
-    let name_count = reader.count("names", limits.max_names)?;
-    let mut names = NameTable::new();
-    for _ in 0..name_count {
-        let name = reader.string(limits.max_name_bytes)?;
-        let local = LocalEntityId::new(reader.u32()?);
-        if names.insert(name, local).is_some() {
-            return Err(TemplateCodecError::InvalidValue("duplicate name"));
-        }
-    }
-    let nested_count = reader.count("nested", limits.max_nested)?;
-    let mut nested = Vec::with_capacity(nested_count);
-    for _ in 0..nested_count {
-        nested.push(NestedSlot::new(
-            LocalEntityId::new(reader.u32()?),
-            reader.guid()?,
-        ));
-    }
-    let tier_count = reader.count("tiers", limits.max_tiers)?;
-    let mut tiers = ResidencyPlan::new();
-    for _ in 0..tier_count {
-        let local = LocalEntityId::new(reader.u32()?);
-        let tier = match reader.u8()? {
-            0 => ResidencyTier::Interactive,
-            1 => ResidencyTier::Streamed,
-            2 => ResidencyTier::Proxy,
-            _ => return Err(TemplateCodecError::InvalidValue("residency tier")),
-        };
-        if tiers.set(local, tier).is_some() {
-            return Err(TemplateCodecError::InvalidValue("duplicate tier"));
-        }
-    }
-    let dependency_count = reader.count("dependencies", limits.max_dependencies)?;
-    let mut deps = Vec::with_capacity(dependency_count);
-    for _ in 0..dependency_count {
-        deps.push(reader.guid()?);
-    }
-    if !reader.is_empty() {
-        return Err(TemplateCodecError::TrailingBytes);
-    }
-    let template = SceneTemplate {
-        guid,
-        schema,
-        plan,
-        names,
-        nested: nested.into_boxed_slice(),
-        tiers,
-        deps: deps.into_boxed_slice(),
-    };
-    template
-        .validate()
-        .map_err(TemplateCodecError::InvalidTemplate)?;
-    Ok(template)
+    decode_template_view(bytes, limits)?
+        .to_template()
+        .map_err(TemplateCodecError::InvalidTemplate)
 }
 
 fn checked_len(len: usize, kind: &'static str) -> Result<u32, TemplateCodecError> {
@@ -219,62 +171,13 @@ impl Writer {
     }
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
-    }
-    fn take(&mut self, len: usize) -> Result<&'a [u8], TemplateCodecError> {
-        let end = self
-            .offset
-            .checked_add(len)
-            .ok_or(TemplateCodecError::Truncated)?;
-        if end > self.bytes.len() {
-            return Err(TemplateCodecError::Truncated);
-        }
-        let value = &self.bytes[self.offset..end];
-        self.offset = end;
-        Ok(value)
-    }
-    fn u8(&mut self) -> Result<u8, TemplateCodecError> {
-        Ok(*self.take(1)?.first().unwrap())
-    }
-    fn u16(&mut self) -> Result<u16, TemplateCodecError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-    fn u32(&mut self) -> Result<u32, TemplateCodecError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn guid(&mut self) -> Result<StableGuid, TemplateCodecError> {
-        Ok(StableGuid::from_u128(u128::from_le_bytes(
-            self.take(16)?.try_into().unwrap(),
-        )))
-    }
-    fn count(&mut self, kind: &'static str, max: usize) -> Result<usize, TemplateCodecError> {
-        let value = self.u32()? as usize;
-        if value > max {
-            return Err(TemplateCodecError::ResourceLimit(kind));
-        }
-        Ok(value)
-    }
-    fn string(&mut self, max: usize) -> Result<String, TemplateCodecError> {
-        let len = self.count("name bytes", max)?;
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| TemplateCodecError::InvalidValue("name utf8"))
-    }
-    fn is_empty(&self) -> bool {
-        self.offset == self.bytes.len()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::LocalEntityId;
     use crate::overrides::ArchetypeSignature;
     use crate::plan::{ArchetypeGroup, InstantiationPlan};
+    use crate::template::NestedSlot;
     use alloc::boxed::Box;
 
     fn template() -> SceneTemplate {

@@ -10,6 +10,8 @@ use crate::instance::SceneInstance;
 use crate::plan::{InstantiationPlan, PlanError};
 use crate::remap::RemapTable;
 use crate::residency::ResidencyTier;
+use crate::template::TemplateError;
+use crate::template_view::TemplateView;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use prism_asset::StableGuid;
@@ -333,6 +335,8 @@ pub enum InstantiateError {
         /// The parent local id.
         parent: LocalEntityId,
     },
+    /// The borrowed template view failed semantic validation.
+    InvalidTemplate(TemplateError),
 }
 
 /// Spawns a plan with no opaque component payloads or entity-reference slots.
@@ -341,6 +345,47 @@ pub fn spawn_plan(
     plan: &InstantiationPlan,
 ) -> Result<SceneSpawn, InstantiateError> {
     plan.validate().map_err(InstantiateError::InvalidPlan)?;
+    reject_opaque_plan(plan)?;
+    let locals = plan_locals(plan);
+    let typed = unit_constructors(&locals);
+    spawn_locals_core(
+        world,
+        plan.entity_count,
+        &locals,
+        &plan.hierarchy,
+        typed,
+    )
+}
+
+/// Spawns a validated template view, borrowing its column metadata.
+///
+/// This is the mmap-friendly counterpart of [`spawn_plan`]: it consumes
+/// [`TemplateView`] directly, so no owned [`SceneTemplate`](crate::SceneTemplate)
+/// intermediate is built and no column payload is copied. Only the structural
+/// tables (locals, hierarchy) are materialized.
+///
+/// Transactional semantics are identical to [`spawn_plan`]: every instance
+/// entity is reserved up front, any failure rolls the whole instance back, and
+/// no partially instantiated subtree is observable afterwards.
+///
+/// # Scope
+///
+/// A view whose plan carries opaque column payloads or entity-valued byte slots
+/// is rejected with [`InstantiateError::TypedSpawnRequired`] or
+/// [`InstantiateError::TypedFieldRemapRequired`], exactly like [`spawn_plan`].
+/// Turning borrowed column bytes into typed components needs a materializer that
+/// owns the row layout, which is outside this crate slice.
+///
+/// # Errors
+///
+/// Returns [`InstantiateError::InvalidTemplate`] when the view fails semantic
+/// validation, and the same structural errors [`spawn_plan`] reports.
+pub fn spawn_from_view(
+    world: &mut World,
+    view: &TemplateView<'_>,
+) -> Result<SceneSpawn, InstantiateError> {
+    view.validate().map_err(InstantiateError::InvalidTemplate)?;
+    let plan = &view.plan;
     if let Some(column) = plan
         .groups
         .iter()
@@ -354,32 +399,17 @@ pub fn spawn_plan(
     if !plan.entity_valued_fields.is_empty() {
         return Err(InstantiateError::TypedFieldRemapRequired);
     }
-    let mut typed = TypedSpawnPlan::new();
-    for local in plan
+    let locals: Vec<LocalEntityId> = plan
         .groups
         .iter()
         .flat_map(|group| group.locals.iter().copied())
-    {
-        typed.entries.push((
-            local,
-            Box::new(|context, entity, _| {
-                context
-                    .spawn_at(entity, ())
-                    .map_err(|_| TypedSpawnError { code: u32::MAX })
-            }),
-        ));
-    }
-    spawn_typed_plan(world, plan, typed)
+        .collect();
+    let typed = unit_constructors(&locals);
+    spawn_locals_core(world, plan.entity_count, &locals, &plan.hierarchy, typed)
 }
 
-/// Spawns typed bundles deterministically. All entities are reserved first, so
-/// constructors can remap references even when their targets are later locals.
-pub fn spawn_typed_plan(
-    world: &mut World,
-    plan: &InstantiationPlan,
-    mut typed: TypedSpawnPlan,
-) -> Result<SceneSpawn, InstantiateError> {
-    plan.validate().map_err(InstantiateError::InvalidPlan)?;
+/// Rejects plans whose payload this spawner cannot materialize generically.
+fn reject_opaque_plan(plan: &InstantiationPlan) -> Result<(), InstantiateError> {
     // The current materializer is deliberately typed-only: accepting a plan
     // with opaque columns or entity-valued byte slots here would silently drop
     // payloads and references. Keep that contract explicit at this boundary.
@@ -396,17 +426,64 @@ pub fn spawn_typed_plan(
     if !plan.entity_valued_fields.is_empty() {
         return Err(InstantiateError::TypedFieldRemapRequired);
     }
+    Ok(())
+}
+
+/// Every base local the plan declares, in group order.
+fn plan_locals(plan: &InstantiationPlan) -> Vec<LocalEntityId> {
+    plan.groups
+        .iter()
+        .flat_map(|group| group.locals.iter().copied())
+        .collect()
+}
+
+/// One empty-bundle constructor per local, which materializes structure only.
+fn unit_constructors(locals: &[LocalEntityId]) -> TypedSpawnPlan {
+    let mut typed = TypedSpawnPlan::new();
+    for &local in locals {
+        typed.entries.push((
+            local,
+            Box::new(|context, entity, _| {
+                context
+                    .spawn_at(entity, ())
+                    .map_err(|_| TypedSpawnError { code: u32::MAX })
+            }),
+        ));
+    }
+    typed
+}
+
+/// Spawns typed bundles deterministically. All entities are reserved first, so
+/// constructors can remap references even when their targets are later locals.
+pub fn spawn_typed_plan(
+    world: &mut World,
+    plan: &InstantiationPlan,
+    typed: TypedSpawnPlan,
+) -> Result<SceneSpawn, InstantiateError> {
+    plan.validate().map_err(InstantiateError::InvalidPlan)?;
+    reject_opaque_plan(plan)?;
+    let locals = plan_locals(plan);
+    spawn_locals_core(world, plan.entity_count, &locals, &plan.hierarchy, typed)
+}
+
+/// Reserves the whole instance range, then runs constructors and hierarchy.
+///
+/// Both the owned-plan and borrowed-view entry points funnel through this
+/// single transaction so their failure behavior cannot drift apart.
+fn spawn_locals_core(
+    world: &mut World,
+    entity_count: u32,
+    locals: &[LocalEntityId],
+    hierarchy: &[(LocalEntityId, LocalEntityId)],
+    mut typed: TypedSpawnPlan,
+) -> Result<SceneSpawn, InstantiateError> {
     if world.entities().has_outstanding_reservations() {
         return Err(InstantiateError::OutstandingReservations);
     }
-    let mut locals: Vec<_> = plan
-        .groups
-        .iter()
-        .flat_map(|group| group.locals.iter().copied())
-        .collect();
-    locals.sort_unstable();
+    let mut planned_locals = locals.to_vec();
+    planned_locals.sort_unstable();
     typed.entries.sort_unstable_by_key(|(id, _)| *id);
-    let mut planned = locals.iter().copied();
+    let mut planned = planned_locals.iter().copied();
     let mut provided = typed.entries.iter().map(|(id, _)| *id);
     loop {
         match (planned.next(), provided.next()) {
@@ -422,15 +499,15 @@ pub fn spawn_typed_plan(
             (None, None) => break,
         }
     }
-    let mut remap = RemapTable::with_base_capacity(plan.entity_count as usize);
-    for _ in 0..plan.entity_count {
+    let mut remap = RemapTable::with_base_capacity(entity_count as usize);
+    for _ in 0..entity_count {
         remap.push_base(world.entities().reserve_entity());
     }
     world.flush_reserved();
 
     for (local, constructor) in typed.entries {
         let Some(entity) = remap.get(local) else {
-            rollback(world, &remap, plan);
+            rollback(world, &remap, hierarchy);
             return Err(InstantiateError::TypedSpawnFailed {
                 local,
                 code: u32::MAX,
@@ -445,7 +522,7 @@ pub fn spawn_typed_plan(
             constructor(&mut context, entity, &remap)
         };
         if let Err(error) = result {
-            rollback(world, &remap, plan);
+            rollback(world, &remap, hierarchy);
             return Err(InstantiateError::TypedSpawnFailed {
                 local,
                 code: error.code,
@@ -457,7 +534,7 @@ pub fn spawn_typed_plan(
                 .location(entity)
                 .is_none_or(prism_ecs::entity::EntityLocation::is_empty)
         {
-            rollback(world, &remap, plan);
+            rollback(world, &remap, hierarchy);
             return Err(InstantiateError::TypedSpawnFailed {
                 local,
                 code: u32::MAX,
@@ -465,16 +542,16 @@ pub fn spawn_typed_plan(
         }
     }
     world.register_child_of();
-    for &(child, parent) in plan.hierarchy.iter() {
+    for &(child, parent) in hierarchy.iter() {
         let (Some(child_entity), Some(parent_entity)) = (remap.get(child), remap.get(parent))
         else {
-            rollback(world, &remap, plan);
+            rollback(world, &remap, hierarchy);
             return Err(InstantiateError::InvalidPlan(
                 PlanError::HierarchyUnknownLocal { local: child },
             ));
         };
         if would_create_child_cycle(world, child_entity, parent_entity) {
-            rollback(world, &remap, plan);
+            rollback(world, &remap, hierarchy);
             return Err(InstantiateError::DynamicHierarchyCycle { child, parent });
         }
         world.add_relation::<ChildOf>(child_entity, parent_entity);
@@ -501,8 +578,12 @@ pub(crate) fn would_create_child_cycle(world: &World, child: Entity, parent: Ent
     }
 }
 
-fn rollback(world: &mut World, remap: &RemapTable, plan: &InstantiationPlan) {
-    for &(child, parent) in plan.hierarchy.iter() {
+fn rollback(
+    world: &mut World,
+    remap: &RemapTable,
+    hierarchy: &[(LocalEntityId, LocalEntityId)],
+) {
+    for &(child, parent) in hierarchy.iter() {
         if let (Some(child), Some(parent)) = (remap.get(child), remap.get(parent)) {
             world.remove_relation::<ChildOf>(child, parent);
         }
