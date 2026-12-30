@@ -16,7 +16,9 @@
 // reflection and GBuffer acceptance tests.
 
 use crate::aov::{AovChannel, AovSet, AovTarget};
-use crate::lighting::{ExtractedLightingInputs, LightingDirectionalInput, LightingSurfaceInput};
+use crate::lighting::{
+    ExtractedLightingInputs, LightingAreaInput, LightingDirectionalInput, LightingSurfaceInput,
+};
 use crate::lighting_gpu::{
     LightingCompositeMaterialBuffers, LightingCompositeMaterialResourceIds, LightingGpuPass,
     LightingGpuState, MATERIAL_OPTICAL_NODE_ROW_BYTES, MATERIAL_OPTICAL_PROGRAM_ROW_BYTES,
@@ -220,6 +222,27 @@ pub(crate) fn aov_fixture(
     light_visibility: f32,
     environment: Option<BakedEnvironment>,
 ) -> Option<AovFixture> {
+    aov_fixture_with_areas(
+        authored,
+        sampled_roughness,
+        light_visibility,
+        environment,
+        Vec::new(),
+    )
+}
+
+/// [`aov_fixture`] with area emitters published alongside the directional.
+///
+/// The shadow plane is a luminance-weighted average over *every* emitter the
+/// frame shades, so this is the fixture that can tell an area-aware composite
+/// from one that only ever weights the directional.
+pub(crate) fn aov_fixture_with_areas(
+    authored: GpuSurfaceParameters,
+    sampled_roughness: f32,
+    light_visibility: f32,
+    environment: Option<BakedEnvironment>,
+    areas: Vec<LightingAreaInput>,
+) -> Option<AovFixture> {
     let extent = Extent3d::new_2d(WIDTH, HEIGHT);
     let mut runtime = match RenderRuntime::headless(WgpuInstance::new(), extent) {
         Ok(runtime) => runtime,
@@ -279,6 +302,10 @@ pub(crate) fn aov_fixture(
                     })
                     .collect(),
                 surface_material_indices: vec![1],
+                area_handles: (0..areas.len())
+                    .map(|index| LightSceneHandle::new(0, index as u32 + 1))
+                    .collect(),
+                areas,
                 ..Default::default()
             },
             1,
@@ -763,5 +790,71 @@ fn aov_pass_is_unavailable_without_the_aov_pipeline() {
             .target_pass_with_aov(&plan, &target, &runtime, CAMERA, buffers, None, &aov)
             .is_none(),
         "a state built without the AOV pipeline must not hand out an AOV pass"
+    );
+}
+
+/// A rectangle emitter two units above the authored surface.
+fn rect_area(radiance: f32) -> LightingAreaInput {
+    LightingAreaInput {
+        origin: [0.0, 2.0, 0.0, 1.0],
+        vector_a: [0.0, -1.0, 0.0, 0.0],
+        vector_b: [1.0, 0.0, 0.0, 0.0],
+        vector_c: [0.0, 0.0, 1.0, 0.0],
+        radiance: [radiance, radiance, radiance, 1.0],
+        shape: [1.0, 1.0, 0.0, 0.0],
+        shape_kind: [0, 1, 0, 0],
+    }
+}
+
+/// The shadow plane must weight area emitters, not only the directional.
+///
+/// The composite resolves the plane as a luminance-weighted average over every
+/// emitter it shades. An unshadowed area light therefore *lifts* a
+/// half-occluded directional's 0.5 towards full visibility, and more area
+/// radiance lifts it further. Before area lights were accumulated, the plane
+/// stayed pinned at exactly the directional's visibility no matter how bright
+/// the area light was — this is the assertion that catches that regression.
+#[test]
+fn physical_gpu_shadow_plane_weights_area_lights_with_the_directional() {
+    let authored = GpuSurfaceParameters {
+        base_color: [1.0; 4],
+        specular_roughness: 0.4,
+        ..GpuSurfaceParameters::default()
+    };
+    let Some(dim) = aov_fixture_with_areas(authored, 0.4, 0.5, None, vec![rect_area(1.0)])
+    else {
+        return;
+    };
+    let Some(bright) = aov_fixture_with_areas(authored, 0.4, 0.5, None, vec![rect_area(4.0)])
+    else {
+        return;
+    };
+    let (_, dim_channels) = dim.capture_channels();
+    let (_, bright_channels) = bright.capture_channels();
+    let dim_visibility = dim_channels.layer(AovChannel::ShadowVisibility)[0][0];
+    let bright_visibility = bright_channels.layer(AovChannel::ShadowVisibility)[0][0];
+    assert!(
+        dim_visibility > 0.5 && dim_visibility < 1.0,
+        "an unshadowed area light must lift the half-occluded directional strictly between \
+         0.5 and 1.0, got {dim_visibility}"
+    );
+    assert!(
+        bright_visibility > dim_visibility && bright_visibility < 1.0,
+        "more area radiance must raise the weighted visibility further and stay below 1.0, \
+         got {bright_visibility} after {dim_visibility}"
+    );
+    // The lift must come from light the frame actually shaded, not from a
+    // weight without radiance behind it.
+    let direct: f32 = dim_channels.layer(AovChannel::DirectDiffuse)[0]
+        .iter()
+        .take(3)
+        .sum::<f32>()
+        + dim_channels.layer(AovChannel::DirectSpecular)[0]
+            .iter()
+            .take(3)
+            .sum::<f32>();
+    assert!(
+        direct > 0.0,
+        "the area light must reach the direct planes, got {direct}"
     );
 }

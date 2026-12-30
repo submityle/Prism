@@ -1539,6 +1539,13 @@ fn composite_evaluate_program(
                     let source_cosine = composite_area_source_cosine(light, point, direction);
                     let illuminance = light.radiance.xyz
                         * (measure * 0.25 * source_cosine / distance_squared);
+                    // The shadow plane reports what the frame actually shadowed,
+                    // so an area light contributes its shared per-light
+                    // visibility weighted by the illuminance that reached this
+                    // pixel. A light the per-pixel budget left unshadowed
+                    // contributes `1.0`, which is the same thing the direct
+                    // lane did with it.
+                    aov_accumulate_shadow_visibility(area_shadow, illuminance);
                     let sample = composite_make_direct_light(
                         direction,
                         illuminance,
@@ -1688,6 +1695,13 @@ fn composite_evaluate_program(
                 let source_cosine = composite_area_source_cosine(light, point, direction);
                 let illuminance = light.radiance.xyz
                     * (measure * 0.25 * source_cosine / distance_squared);
+                // The shadow plane reports what the frame actually shadowed,
+                // so an area light contributes its shared per-light
+                // visibility weighted by the illuminance that reached this
+                // pixel. A light the per-pixel budget left unshadowed
+                // contributes `1.0`, which is the same thing the direct
+                // lane did with it.
+                aov_accumulate_shadow_visibility(area_shadow, illuminance);
                 let sample = composite_make_direct_light(
                     direction,
                     illuminance,
