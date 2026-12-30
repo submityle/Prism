@@ -216,7 +216,7 @@ fn journal_exclusive_lock_rejects_second_handle_until_drop() {
     drop(journal);
 
     let mut reopened = FileJournal::open(&path).expect("lock released on drop");
-    assert_eq!(reopened.log().as_slice(), &[first.clone()]);
+    assert_eq!(reopened.log().as_slice(), std::slice::from_ref(&first));
     reopened.append(second.clone()).expect("second append");
     drop(reopened);
     let reopened = FileJournal::open(&path).expect("restart");

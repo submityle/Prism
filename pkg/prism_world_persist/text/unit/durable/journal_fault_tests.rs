@@ -181,7 +181,7 @@ fn append_faults_poison_even_when_rollback_succeeds_and_preserve_both_errors_whe
                 assert_original_error(&error);
                 assert_eq!(read_journal_bytes(&mut journal), before);
             }
-            assert_eq!(journal.log().as_slice(), &[first.clone()]);
+            assert_eq!(journal.log().as_slice(), std::slice::from_ref(&first));
             assert_poisoned_without_io(&mut journal);
             drop(journal);
 
@@ -191,7 +191,7 @@ fn append_faults_poison_even_when_rollback_succeeds_and_preserve_both_errors_whe
             if complete_failed_record {
                 assert_eq!(reopened.log().as_slice(), &[first.clone(), second.clone()]);
             } else {
-                assert_eq!(reopened.log().as_slice(), &[first.clone()]);
+                assert_eq!(reopened.log().as_slice(), std::slice::from_ref(&first));
                 reopened
                     .append(second.clone())
                     .expect("new handle is not poisoned");
@@ -227,7 +227,7 @@ fn failed_sync_with_failed_truncate_can_recover_the_complete_committed_batch() {
             .expect_err("injected sync and rollback failures must be reported")
     };
     assert!(matches!(error, JournalError::RollbackFailed { .. }));
-    assert_eq!(journal.log().as_slice(), &[first.clone()]);
+    assert_eq!(journal.log().as_slice(), std::slice::from_ref(&first));
     drop(journal);
 
     let reopened = FileJournal::open(&path).unwrap();
@@ -270,7 +270,7 @@ fn failed_batch_rollback_recovers_complete_prefix_before_allowing_more_appends()
             matches!(error, JournalError::RollbackFailed { .. }),
             rollback_fails
         );
-        assert_eq!(journal.log().as_slice(), &[first.clone()]);
+        assert_eq!(journal.log().as_slice(), std::slice::from_ref(&first));
         if rollback_fails {
             assert_eq!(
                 fs::metadata(&path).unwrap().len(),
@@ -284,7 +284,7 @@ fn failed_batch_rollback_recovers_complete_prefix_before_allowing_more_appends()
 
         let mut reopened = FileJournal::open(&path).unwrap();
         if rollback_fails {
-            assert_eq!(reopened.log().as_slice(), &[first.clone()]);
+            assert_eq!(reopened.log().as_slice(), std::slice::from_ref(&first));
             let recovery = reopened.recovery().expect("recover partial final record");
             assert_eq!(recovery.reason(), RecoveryReason::Truncated);
             assert_eq!(recovery.truncated_bytes(), bytes_to_write as u64);

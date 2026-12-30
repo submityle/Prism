@@ -21,3 +21,8 @@ harness = false
 name = "journal_process_lock"
 path = "tests/journal_process_lock.rs"
 required-features = ["std"]
+
+[[test]]
+name = "checkpoint_recovery"
+path = "text/integration/checkpoint_recovery.rs"
+required-features = ["std"]

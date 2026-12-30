@@ -25,8 +25,10 @@ mod journal_write;
 use journal_write::JournalWriter;
 
 #[cfg(test)]
+#[path = "../text/unit/durable/journal_fault_tests.rs"]
 mod journal_fault_tests;
 #[cfg(test)]
+#[path = "../text/unit/durable/test_support.rs"]
 pub(crate) mod test_support;
 
 const JOURNAL_MAGIC: [u8; 4] = *b"PWRJ";

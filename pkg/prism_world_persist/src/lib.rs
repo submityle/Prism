@@ -16,6 +16,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "std")]
+mod checkpoint;
 mod codec;
 mod crdt;
 #[cfg(feature = "std")]
@@ -25,6 +27,12 @@ mod log;
 mod timeline;
 mod types;
 
+#[cfg(feature = "std")]
+pub use checkpoint::{
+    CheckpointError, CheckpointFallback, CheckpointReport, CheckpointRollback, CheckpointStore,
+    CheckpointedWorld, LoadedCheckpoint, RecoveryBudget, MAX_CHECKPOINT_BYTES,
+    MAX_RECOVERY_TAIL_TRANSACTIONS,
+};
 pub use codec::{
     decode_delta, decode_log, decode_snapshot, decode_transaction, encode_delta, encode_log,
     encode_snapshot, encode_transaction, CodecError,
@@ -45,7 +53,9 @@ pub use types::{
 };
 
 #[cfg(test)]
+#[path = "../text/unit/tests.rs"]
 mod tests;
 
 #[cfg(all(test, feature = "std"))]
+#[path = "../text/unit/durable_tests.rs"]
 mod durable_tests;
