@@ -161,6 +161,11 @@ fn records_one_pass_over_the_cache_draw_ranges() {
         .as_ref()
         .expect("colour attachment");
     assert_eq!(color.view, TextureViewId::from_parts(20, 1));
+    assert_eq!(
+        color.load,
+        prism_render_driver::LoadOp::Load,
+        "terrain composes into the frame colour target; clearing here would wipe every pass before it"
+    );
     let depth = descriptor
         .depth_stencil_attachment
         .as_ref()

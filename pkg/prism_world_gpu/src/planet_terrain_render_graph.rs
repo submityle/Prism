@@ -53,8 +53,8 @@ use std::collections::BTreeMap;
 use std::vec::Vec;
 
 use prism_render_driver::{
-    BindGroupId, BufferId, BufferUsages, DepthLoadOp, Extent3d, IndexFormat, RenderPipelineId,
-    TextureDimension, TextureUsages, DRAW_INDEXED_INDIRECT_ARGS_SIZE,
+    BindGroupId, BufferId, BufferUsages, DepthLoadOp, Extent3d, IndexFormat, LoadOp,
+    RenderPipelineId, TextureDimension, TextureUsages, DRAW_INDEXED_INDIRECT_ARGS_SIZE,
 };
 use prism_render_graph::{
     BufferDesc, BufferHandle, CompileError, ExecuteContext, ImportedBuffer, ImportedTexture,
@@ -888,7 +888,10 @@ fn lower_terrain_graph(
             // Terrain composes into the frame's existing depth: loading retains
             // occlusion recorded by earlier opaque passes instead of clearing it.
             let _ = builder.depth_attachment_load(depth, DepthLoadOp::Load);
-            let _ = builder.color_attachment(color);
+            // Composes into the frame's colour target: the builder's plain
+            // `color_attachment` defaults to `LoadOp::Clear`, which would wipe
+            // whatever earlier opaque passes already shaded.
+            let _ = builder.color_attachment_load(color, LoadOp::Load);
             move |commands: &mut ExecuteContext<'_>| {
                 commands
                     .set_render_pipeline(stage.pipeline)
