@@ -13,6 +13,13 @@
 //! the ecological transfer then closes the tick. The feedback from cover back
 //! to runoff is therefore delayed by exactly one tick, which keeps the causal
 //! graph of a tick acyclic and makes the coupling replayable and bounded.
+//!
+//! A deterministic integer climate samples every participating coordinate once
+//! per tick from the coordinate, the explicit tick counter and a configuration;
+//! it never reads a clock or a random source. The sampled precipitation,
+//! temperature and vegetation suitability scale runoff, erosion and growth as
+//! feed-forward coefficients, so the climate cannot observe the state of the
+//! same tick and the one-tick cover delay stays the only feedback edge.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -20,9 +27,13 @@
 extern crate alloc;
 
 #[cfg(test)]
+#[path = "../text/unit/climate.rs"]
+mod climate_evidence;
+#[cfg(test)]
 #[path = "../text/unit/coupling.rs"]
 mod coupling_evidence;
 
+mod climate;
 mod codec;
 mod ecology;
 mod hydrology;
@@ -32,6 +43,12 @@ mod sim;
 mod types;
 mod voxel;
 
+pub use climate::{
+    annual_cosine, apply_coefficient, phase_for_tick, ClimateBudget, ClimateBudgetDimension,
+    ClimateBudgetExceeded, ClimateCell, ClimateCoefficients, ClimateConfig, ClimateField,
+    ClimateRequirement, Season, ANNUAL_PHASE_MDEG, CLIMATE_SEASON_WORK, CLIMATE_WORK_PER_CELL,
+    NEUTRAL_COEFFICIENT,
+};
 pub use codec::{
     decode_delta, decode_delta_with_limits, encode_delta, CodecError, DeltaDecodeLimits,
 };

@@ -1,7 +1,13 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use crate::ecology::{nutrient_after, nutrient_before, EcologyConfig, EcologyDelta, EcologyField};
+use crate::climate::{
+    apply_coefficient, ClimateBudget, ClimateBudgetExceeded, ClimateConfig, ClimateField,
+    ClimateRequirement, ANNUAL_PHASE_MDEG, NEUTRAL_COEFFICIENT,
+};
+use crate::ecology::{
+    nutrient_after, nutrient_before, EcologyConfig, EcologyDelta, EcologyField, EcologyInputs,
+};
 use crate::hydrology::{
     plan_transport, retained_water, FlowDelta, HydrologyField, RouteCoupling, SedimentConfig,
     SedimentTransport,
@@ -29,6 +35,15 @@ pub struct TickBudget {
     /// `work_units`, while [`TickBudget::with_sediment_units`] admits the phase
     /// explicitly.
     pub sediment_units: u32,
+    /// Admission limits for the climate phase of one tick.
+    ///
+    /// The climate is sampled once per tick over the coordinate domain of the
+    /// tick, and the sample is admitted as a whole before any field is written.
+    /// [`TickBudget::new`] derives the three limits from `work_units` and
+    /// `output_records`, so a budget can never admit a climate that outgrows its
+    /// own work or output allowance; [`TickBudget::with_climate_budget`]
+    /// overrides them explicitly.
+    pub climate: ClimateBudget,
 }
 
 impl TickBudget {
@@ -39,6 +54,7 @@ impl TickBudget {
             output_records,
             dirty_regions,
             sediment_units: work_units,
+            climate: ClimateBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -54,7 +70,14 @@ impl TickBudget {
             output_records,
             dirty_regions,
             sediment_units,
+            climate: ClimateBudget::from_work_units(work_units, output_records),
         }
+    }
+
+    /// Creates a tick budget with an explicit climate admission limit.
+    pub const fn with_climate_budget(mut self, climate: ClimateBudget) -> Self {
+        self.climate = climate;
+        self
     }
 }
 
@@ -67,6 +90,8 @@ pub struct BudgetUsage {
     pub output_records: u32,
     /// Admission units consumed by the water-borne transport phase.
     pub sediment_units: u32,
+    /// Climate units consumed by the seasonal phase.
+    pub climate: ClimateRequirement,
 }
 
 pub(crate) struct BudgetLedger {
@@ -82,6 +107,7 @@ impl BudgetLedger {
                 work_units: 0,
                 output_records: 0,
                 sediment_units: 0,
+                climate: ClimateRequirement::ZERO,
             },
         }
     }
@@ -144,6 +170,14 @@ pub struct TickReport {
     /// here. The record is not part of [`SimulationDelta`], so replay derives it
     /// again from the flow and voxel records instead of trusting a second copy.
     pub coupling: Option<SedimentTransport>,
+    /// Climate sample that steered this tick, or `None` without a climate.
+    ///
+    /// The sample carries the mean temperature, the total precipitation and the
+    /// season index of the tick, plus one entry per sampled coordinate, so a
+    /// caller can assert on the atmosphere that produced the delta. It is not
+    /// part of [`SimulationDelta`] either: replay samples the same tick again
+    /// from the same pure function.
+    pub climate: Option<ClimateField>,
 }
 
 /// Configuration for the simulation owner.
@@ -162,6 +196,12 @@ pub struct WorldSimConfig {
     /// `None` disables the coupling, which keeps hydrology, erosion, and
     /// ecology exactly as they were before the coupling existed.
     pub coupling: Option<SedimentConfig>,
+    /// Optional deterministic climate fed into runoff, erosion and growth.
+    ///
+    /// `None` disables the climate entirely. A configured climate with zero
+    /// gains still samples and reports the atmosphere but scales every rate by
+    /// [`crate::NEUTRAL_COEFFICIENT`], which is the identity.
+    pub climate: Option<ClimateConfig>,
 }
 
 impl WorldSimConfig {
@@ -181,6 +221,7 @@ impl WorldSimConfig {
                 max_erosion_mass,
                 ecology,
                 coupling: None,
+                climate: None,
             })
         }
     }
@@ -188,6 +229,12 @@ impl WorldSimConfig {
     /// Enables the erosion, transport, and runoff coupling.
     pub const fn with_coupling(mut self, coupling: SedimentConfig) -> Self {
         self.coupling = Some(coupling);
+        self
+    }
+
+    /// Enables the deterministic climate field.
+    pub const fn with_climate(mut self, climate: ClimateConfig) -> Self {
+        self.climate = Some(climate);
         self
     }
 }
@@ -200,6 +247,7 @@ impl Default for WorldSimConfig {
             max_erosion_mass: 8,
             ecology: EcologyConfig::default(),
             coupling: None,
+            climate: None,
         }
     }
 }
@@ -215,6 +263,8 @@ pub enum SimulationError {
     InvalidEcologyConfig,
     /// The coupling configuration contained a zero settle fraction or hop limit.
     InvalidCouplingConfig,
+    /// The climate configuration advanced the phase by more than one year.
+    InvalidClimateConfig,
     /// The simulation tick would wrap past the largest representable value.
     TickOverflow,
     /// The transport phase needed more admission units than the tick allows.
@@ -227,6 +277,28 @@ pub enum SimulationError {
         /// Admission units the tick budget provides.
         limit: u32,
     },
+    /// The climate phase needed more than the tick budget admits.
+    ///
+    /// The tick is rejected before any field changes, so a caller that retries
+    /// with a larger [`ClimateBudget`] observes the same state.
+    ClimateBudgetExceeded {
+        /// Budget dimension the climate sample overran.
+        dimension: crate::climate::ClimateBudgetDimension,
+        /// Units the sample requires.
+        required: u64,
+        /// Units the budget admits.
+        limit: u64,
+    },
+}
+
+impl From<ClimateBudgetExceeded> for SimulationError {
+    fn from(error: ClimateBudgetExceeded) -> Self {
+        Self::ClimateBudgetExceeded {
+            dimension: error.dimension,
+            required: error.required,
+            limit: error.limit,
+        }
+    }
 }
 
 /// Failure while applying one persisted simulation delta.
@@ -445,6 +517,11 @@ impl WorldSim {
         {
             return Err(SimulationError::InvalidCouplingConfig);
         }
+        if let Some(climate) = config.climate
+            && climate.phase_step_mdeg > ANNUAL_PHASE_MDEG
+        {
+            return Err(SimulationError::InvalidClimateConfig);
+        }
         Ok(Self {
             voxels: VoxelField::new(),
             hydrology: HydrologyField::new(),
@@ -481,7 +558,11 @@ impl WorldSim {
     /// A transport plan that does not fit [`TickBudget::sediment_units`] rejects
     /// the whole tick: the pre-tick state is restored before the error returns.
     pub fn step(&mut self, budget: TickBudget) -> Result<TickReport, SimulationError> {
-        let rollback = self.config.coupling.map(|_| self.clone());
+        let rollback = if self.config.coupling.is_some() || self.config.climate.is_some() {
+            Some(self.clone())
+        } else {
+            None
+        };
         match self.run_tick(budget) {
             Ok(report) => Ok(report),
             Err(error) => {
@@ -493,8 +574,36 @@ impl WorldSim {
         }
     }
 
+    /// Coordinates the climate must sample: every cell the tick can touch.
+    ///
+    /// The domain is the union of the three sparse fields inside the active
+    /// region. It is a pure function of the stored state and the configuration,
+    /// so a replay that starts from the same state samples the same cells.
+    fn climate_domain(&self) -> Vec<CellCoord> {
+        let region = self.config.active_region;
+        let mut coordinates = self.hydrology.coordinates(region);
+        coordinates.extend(self.voxels.coordinates(region));
+        coordinates.extend(self.ecology.coordinates(region));
+        coordinates
+    }
+
     fn run_tick(&mut self, budget: TickBudget) -> Result<TickReport, SimulationError> {
-        self.tick = self.next_tick()?;
+        let tick = self.next_tick()?;
+        // The climate is a pure function of the tick and the stored domain, so it
+        // is admitted before the tick is published and before any field write.
+        let climate = match self.config.climate {
+            Some(config) => {
+                let coordinates = self.climate_domain();
+                Some(ClimateField::try_build(
+                    config,
+                    tick,
+                    &coordinates,
+                    budget.climate,
+                )?)
+            }
+            None => None,
+        };
+        self.tick = tick;
         let mut ledger = BudgetLedger::new(budget);
         let mut dirty = DirtyRegions::new(budget.dirty_regions);
         let mut delta = SimulationDelta {
@@ -506,6 +615,7 @@ impl WorldSim {
             RouteCoupling {
                 ecology: &self.ecology,
                 config: self.config.coupling,
+                climate: climate.as_ref(),
                 retained_water: &mut retained_water,
             },
             self.config.active_region,
@@ -519,6 +629,7 @@ impl WorldSim {
             &mut dirty,
             &mut delta.voxel_deltas,
             &mut delta.fragment_deltas,
+            climate.as_ref(),
         );
         let coupling = match self.config.coupling {
             Some(config) => {
@@ -538,17 +649,25 @@ impl WorldSim {
         };
         self.ecology.update(
             self.config.ecology,
-            &self.hydrology,
+            EcologyInputs {
+                hydrology: &self.hydrology,
+                climate: climate.as_ref(),
+            },
             self.config.active_region,
             &mut ledger,
             &mut dirty,
             &mut delta.ecology_deltas,
         );
+        let mut usage = ledger.usage();
+        if let Some(field) = &climate {
+            usage.climate = field.requirement();
+        }
         Ok(TickReport {
             delta,
             dirty_regions: dirty.into_vec(),
-            budget: ledger.usage(),
+            budget: usage,
             coupling,
+            climate,
         })
     }
 
@@ -587,6 +706,14 @@ impl WorldSim {
                 actual: delta.tick,
             });
         }
+
+        // The climate of the replayed tick is sampled from the receiver's own
+        // pre-tick state through the same pure function the sender used, so the
+        // replay reconstructs the coefficients instead of trusting a copy.
+        let climate = self.config.climate.map(|config| {
+            let coordinates = self.climate_domain();
+            ClimateField::build(config, delta.tick, &coordinates)
+        });
 
         let mut flow_adjustments = BTreeMap::<CellCoord, i64>::new();
         let mut flow_sources = BTreeSet::new();
@@ -660,6 +787,10 @@ impl WorldSim {
                 None => 0,
             };
             let available = available.saturating_sub(retained);
+            let available = match climate.as_ref() {
+                Some(field) => apply_coefficient(available, field.coefficients(flow.from).runoff),
+                None => available,
+            };
             let downhill = u32::try_from(
                 i64::from(source.elevation) - i64::from(expected_destination_cell.elevation),
             )
@@ -743,13 +874,17 @@ impl WorldSim {
                     .removed_mass
                     .checked_mul(self.config.water_cost_per_mass)
                     .ok_or(SimulationApplyError::ArithmeticOverflow)?;
+                let erodibility = climate.as_ref().map_or(NEUTRAL_COEFFICIENT, |field| {
+                    field.coefficients(voxel.coord).erodibility
+                });
                 let expected_removed = current
                     .mass
-                    .min(
+                    .min(apply_coefficient(
                         u32::try_from(available)
                             .map_err(|_| SimulationApplyError::ArithmeticOverflow)?
                             / self.config.water_cost_per_mass,
-                    )
+                        erodibility,
+                    ))
                     .min(self.config.max_erosion_mass)
                     .min(u32::from(current.hardness).saturating_add(1));
                 if voxel.removed_mass != expected_removed {
@@ -876,6 +1011,12 @@ impl WorldSim {
                 .unwrap_or(current.fertility);
             let potential = (u64::from(fertility) * u64::from(moisture) / 65_535) as u32
                 / u32::from(self.config.ecology.growth_divisor);
+            let potential = match climate.as_ref() {
+                Some(field) => {
+                    apply_coefficient(potential, field.coefficients(ecology.coord).suitability)
+                }
+                None => potential,
+            };
             let crowding_loss = neighbor_average.saturating_sub(current.biomass) / 32;
             let stress_loss = u32::from(stress) / u32::from(self.config.ecology.stress_divisor);
             let growth = potential.min(current.capacity.saturating_sub(current.biomass));
@@ -1191,6 +1332,7 @@ impl WorldSim {
         dirty: &mut DirtyRegions,
         voxel_output: &mut Vec<VoxelDelta>,
         fragment_output: &mut Vec<FragmentDelta>,
+        climate: Option<&ClimateField>,
     ) {
         let coordinates = self.voxels.coordinates(region);
         for coord in coordinates {
@@ -1200,7 +1342,11 @@ impl WorldSim {
             let Some(water) = self.hydrology.get(coord) else {
                 continue;
             };
-            let removable = water.water / self.config.water_cost_per_mass;
+            let erodibility = climate.map_or(NEUTRAL_COEFFICIENT, |field| {
+                field.coefficients(coord).erodibility
+            });
+            let removable =
+                apply_coefficient(water.water / self.config.water_cost_per_mass, erodibility);
             let removed = before
                 .mass
                 .min(removable)

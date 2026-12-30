@@ -1,6 +1,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use crate::climate::{apply_coefficient, ClimateField};
 use crate::ecology::EcologyField;
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
@@ -350,6 +351,13 @@ pub(crate) struct RouteCoupling<'a> {
     pub ecology: &'a EcologyField,
     /// Transport parameters, or `None` when the coupling is disabled.
     pub config: Option<SedimentConfig>,
+    /// Climate sample of this tick, or `None` when the climate is disabled.
+    ///
+    /// Routing reads only the runoff coefficient of the source cell, which the
+    /// sampling derived from the coordinate, the tick and the configuration. It
+    /// never reads the ecological state of this tick, so the runoff term stays
+    /// feed-forward and the one-tick cover delay remains the only feedback.
+    pub climate: Option<&'a ClimateField>,
     /// Running total of the water retained by vegetation in this tick.
     pub retained_water: &'a mut u64,
 }
@@ -764,6 +772,10 @@ impl HydrologyField {
                     coupling.retained_water.saturating_add(u64::from(retained));
             }
             let available = available.saturating_sub(retained);
+            let available = match coupling.climate {
+                Some(field) => apply_coefficient(available, field.coefficients(source).runoff),
+                None => available,
+            };
             let downhill = u32::try_from(
                 i64::from(source_cell.elevation) - i64::from(destination_cell.elevation),
             )

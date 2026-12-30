@@ -104,6 +104,7 @@ fn tick(sim: &mut WorldSim, budget: TickBudget) -> TickReport {
         dirty_regions: Vec::new(),
         budget: BudgetUsage::default(),
         coupling: None,
+        climate: None,
     })
 }
 

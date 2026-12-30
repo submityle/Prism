@@ -1,6 +1,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use crate::climate::{apply_coefficient, ClimateField};
 use crate::hydrology::{HydrologyField, NutrientDelta};
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
@@ -92,6 +93,19 @@ pub struct EcologyField {
     cells: BTreeMap<CellCoord, EcologyCell>,
 }
 
+/// Borrowed per-tick inputs the ecology phase reads.
+///
+/// The hydrology state is the previous tick's end state, which is what makes
+/// the moisture chain explicitly delayed by one tick. The climate sample is the
+/// one built for the tick being simulated; it is a pure function of the tick
+/// and the coordinate, so it never depends on the state it steers.
+pub(crate) struct EcologyInputs<'a> {
+    /// Hydrology state the moisture of each cell is read from.
+    pub hydrology: &'a HydrologyField,
+    /// Climate sample applied as a vegetation-suitability coefficient.
+    pub climate: Option<&'a ClimateField>,
+}
+
 impl EcologyField {
     /// Creates an empty ecological field.
     pub const fn new() -> Self {
@@ -150,7 +164,7 @@ impl EcologyField {
     pub(crate) fn update(
         &mut self,
         config: EcologyConfig,
-        hydrology: &HydrologyField,
+        inputs: EcologyInputs<'_>,
         region: Option<Region>,
         budget: &mut BudgetLedger,
         dirty: &mut DirtyRegions,
@@ -162,7 +176,8 @@ impl EcologyField {
             let Some(cell) = snapshot.get(&coord).copied() else {
                 continue;
             };
-            let moisture = hydrology
+            let moisture = inputs
+                .hydrology
                 .get(coord)
                 .map(|water| {
                     if water.capacity == 0 {
@@ -186,6 +201,10 @@ impl EcologyField {
             let neighbor_average = (neighbor_sum / 4).min(u64::from(cell.capacity)) as u32;
             let potential = (u64::from(cell.fertility) * u64::from(moisture) / 65_535) as u32
                 / u32::from(config.growth_divisor);
+            let potential = match inputs.climate {
+                Some(field) => apply_coefficient(potential, field.coefficients(coord).suitability),
+                None => potential,
+            };
             let crowding_loss = neighbor_average.saturating_sub(cell.biomass) / 32;
             let stress_loss = u32::from(stress) / u32::from(config.stress_divisor);
             let growth = potential.min(cell.capacity.saturating_sub(cell.biomass));
