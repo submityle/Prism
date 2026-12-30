@@ -13,6 +13,9 @@ extern crate alloc;
 extern crate std;
 
 #[cfg(feature = "scene_host")]
+pub mod hlod_tick;
+
+#[cfg(feature = "scene_host")]
 pub mod scene_host;
 
 #[cfg(feature = "scene_host")]
@@ -38,6 +41,13 @@ use prism_world_persist::{ActorId, LogicalClock};
 #[cfg(feature = "simulation")]
 use prism_world_sim::{simulation_delta_to_transaction, SimulationDelta, SimulationPersistError};
 
+#[cfg(feature = "scene_host")]
+pub use hlod_tick::{
+    HlodLoadEntry, HlodLoadState, HlodTickConfig, HlodTickInput, HlodTickSection, HlodTickStats,
+    HlodTickTotals, TickAdmission, TickAdmissionBudget, TickAdmissionDecision, TickAdmissionRecord,
+    TickDeferralCause, TickDeferralTotals, TickPool, TickPoolSnapshot, TickRequestId,
+    TickRequestSource,
+};
 #[cfg(feature = "scene_host")]
 pub use scene_host::{
     CellPersistenceState, ResidencyBinding, SceneEcsHost, SceneEcsHostConfigError,

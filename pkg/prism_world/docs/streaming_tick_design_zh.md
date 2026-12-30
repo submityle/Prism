@@ -1,11 +1,13 @@
 # prism_world 确定性世界流式 tick 驱动设计
 
-- 版本：v0.2（v0.1 的三处接口缺口已补齐：借用载荷、区间读、逐 tick lane 优先级）
+- 版本：v0.3（v0.1 补齐借用载荷/区间读/逐 tick lane 优先级；v0.2 补预取分账与帧工作量预算；v0.3 把 HLOD 层级选择接进同一 tick，见 §13）
 - 适用引擎：Prism（脱离 Bevy 后的独立引擎，`edition 2024`，`no_std + alloc`，纯 CPU、无 GPU、无 runtime 依赖）
-- 状态：**SHIPPED**（实现 + 16 项专项测试 + 既有回归通过；见 §7 验证）。
+- 状态：**SHIPPED**（实现 + 专项测试 + 既有回归通过；`--test streaming_tick` 现 37 项、合计 110 passed；
+  §7 是 v0.1 切片的历史记录，当前数字见 §13.8）。
   `prism_world_runtime` 侧的 `StreamingCellIoAdapter` / `AssetContainerStreamingIo` 适配**已落地**（见 §8.1）。
 - 关联：`pkg/prism_world/docs/scene_unified_reload_transaction_zh.md`、`docs/prism_world_system_implementation_zh.md` M1–M3
-- 回链模块：`pkg/prism_world/src/streaming_tick.rs`、`pkg/prism_world/text/unit/streaming_tick.rs`
+- 回链模块：`pkg/prism_world/src/streaming_tick.rs`、`pkg/prism_world/src/hlod_tick.rs`、
+  `pkg/prism_world/text/unit/streaming_tick.rs`
 
 ## 1. 缺口与目标
 
@@ -687,3 +689,187 @@ runtime 侧的份额分账见 `pkg/prism_world_runtime/docs/prism_world_streamin
   随后把帧 io 上限收到 1、分账恢复 `DEFAULT`：每帧 1 个读、4 条帧推迟、`budget_pressure() == 100`，
   `share.rejected` 停在 10 不再增长；②两者全部放开后 5 个 sector 全部提交、`retained == 0`、
   全程 `share.is_balanced()` 与 `submitted == completed + cancelled + failed + pending`。
+
+## 13. HLOD 层级与 cell 的统一调度（v0.2 增量 3）
+
+### 13.1 缺口：两个请求域，一个提交入口
+
+在这一切片之前，世界流式里有两套互不相识的请求：
+
+- `StreamingTickDriver` 只认 `SectorId`：需求派生 → IO 准入 → 完成回填 → 提交 → 物理；
+- `HlodStreamingSelector::plan` 只产 `HlodStreamingRequest`（`HlodUrgency` 四级、`deadline_tick`、`work`），
+  自己算完四项预算就把结论写进 `HlodStreamingState`，没有任何人消费它的请求集合。
+
+于是同一帧里两个域各自花自己的预算、各自说自己「做完了」，但**只有一个真正的提交点**
+（`reload_cells_and_trees_atomic`）——两个域都要落在这个点上，否则一帧会有两次资源发布，
+失败原子性随之失效。
+
+本切片把两域合成**一次准入**：一个池、一个排序、一份准入记录、一个提交点。公开入口是
+`StreamingTickDriver::tick_with_hlod(demanded, candidates, HlodTickInput { view, clusters }, limits, hook)`；
+旧入口 `tick(demanded, candidates, limits, hook)` 等价于传入 `HlodTickInput::EMPTY`，签名与语义都不变。
+
+### 13.2 数据流与阶段映射（不新增阶段）
+
+HLOD 完全骑在既有五阶段上，**没有新阶段**，理由是 `StreamingTickPhase::ORDER` 是已发布契约
+（既有测试 `tick_runs_the_five_phases_in_order` 断言 `stats.phases == ORDER`），而 HLOD 不引入新的
+失败点：它唯一的副作用（账本采纳）挂在既有 `commit` 的原子性上，不需要自己的提交阶段。
+
+| 阶段 | sector 侧 | HLOD 侧（本切片） |
+|---|---|---|
+| ① `Demand` | 趋势外推、需求派生、预取让位 | `HlodTickSection::draft(tick, input)`：**克隆**已发布账本 → 应用上一帧登记的完成事件（`mark_ready`）→ 在克隆上跑 `selector.plan` → 把计划里的 `Load` 合并进重试队列、`Release` 出队 → 重算 `promoted` |
+| ② `IoAdmission` | 需求读 + 预取的准入 | `admit_unified`：sector 报价与 cluster 报价**同池同排序**一次过；切换信用先于任何读预留 |
+| ③ `Completion` | 完成回填、队列计数 | `count_hlod`：按**已发布**账本统计 `ready_levels` / `displayed_clusters` / `gap_frames` |
+| ④ `Commit` | 一次 `reload_cells_and_trees_atomic` | 提交成功后 `publish_hlod(draft)`（draft 升为已发布账本、`epoch += 1`）；失败则 `release_hlod_switch` 退款，draft 丢弃 |
+| ⑤ `Physics` | 物理钩子 | 不变 |
+
+关键点有三个：
+
+1. **draft 只在 ④ 之后落地**。①②③ 摸到的都是克隆；任何阶段失败（含 ② 的 Strict 拒绝、④ 的
+   `SceneReloadError`）都不改 `HlodTickSection` 的状态、队列与累计量。这就是「一帧要么全做、要么全不做」
+   在树侧的对应物，也是 cell 与树同点提交的前提。
+2. **上一帧的完成事件在下一帧 ① 才被采纳**。provider 报「这个 level 已就绪」时本帧已经提交过，所以
+   事件入 `completions`（有序去重、二分插入），下一帧 ① 生效；若把 `mark_ready` 直接写进已发布账本，
+   ③ 的计数就会与④的提交不一致。
+3. **被拒的 load 进专属重试队列**。`plan()` 视 `HlodAssetState::Requested` 为「已请求」不再重复请求，
+   所以外层池拒绝掉的 load 若只丢掉报价就会永久泄漏；`HlodTickSection::queue`（`BTreeMap<(cluster_id, level), HlodLoadEntry>`）
+   每帧重新报价，直到被准入或计划撤销。
+
+### 13.3 统一优先级与截止期
+
+两个域折算到同一个排序元组，一个元组定一切：
+
+```
+sort_key = ( Reverse(promoted), Reverse(priority), deadline_tick, TickRequestId )
+```
+
+- `priority`：sector 取 `StreamingLane::rank()`（Critical 3 / Near 2 / Speculative 1）；cluster 取
+  `HlodUrgency::priority()`（Critical 3 / Crossfade 2 / Prefetch 1 / Release 0）。两个域都落在 `0..=3`，
+  于是「谁更急」跨域可比，不需要人为换算表。
+- `deadline_tick`：sector 取 `retry_at`（被推迟的读自带重试帧），cluster 取 `request.deadline_tick`
+  （`tick + config.grace_ticks(urgency)`，释放为 `tick`）。截止期早的先走。
+- `promoted`：两个域都用**饥饿标记**——等待超过 `starvation_deadline`（sector 用
+  `StreamingDemandRules::starvation_deadline`，cluster 用 `HlodTickConfig::starvation_deadline`）就置位，
+  置位者排在所有未置位者之前。这是无饥饿的有界证明：任何请求最多被抢「非置位者」有限次。
+- `TickRequestId` 的 `Ord` 就是跨域同分时的**身份破平**，且**变体顺序即策略**：`Sector` 排在 `Cluster` 之前。
+  理由写在类型上——sector 读已经进了 IO 管线，丢掉要付一次取消往返；cluster load 还只是账本里的一条意图。
+  于是「Critical 读 vs Critical load」有确定答案，而不是靠谁先被构造。
+
+### 13.4 共享总池的记账规则
+
+一个 `TickPool`，容量 `TickAdmissionBudget::capacity_units`，单位成本
+`with_unit_costs(sector_read_units, load_units, switch_units)`（默认 1/1/1）。记账规则（与 `retained()==0`
+这条断言一一对应）：
+
+| 事件 | `spent` | `retained` | 其它 |
+|---|---|---|---|
+| 准入（`try_reserve` 成功） | `+= units` | `+= 1` | `granted += 1` |
+| 拒绝（`try_reserve` 失败） | 不变 | 不变 | `denied += 1`，只记 `denied` |
+| 读被提交（`consume`） | 不变 | `-= 1` | 该单位本帧已消费 |
+| 读被帧预算/提交错误推迟（`release`） | `-= units` | `-= 1` | 全额退款 |
+| load 交接（无后续动作） | 不变 | 保持占用 | 本帧信用覆盖交接窗口 |
+| 切换已提交（`consume`） | 不变 | `-= 1` | 切换完成 |
+| 提交失败（`release(credit)`） | `-= credit` | `-= 1` | 切换未发生 |
+| `rollback`（仅 Strict） | `= 0` | `= 0` | `rolled_back += 原 retained` |
+
+三条不变量：
+
+1. **切换信用先预留**。`hlod_switch_credit = switches * switch_units` 在任何 sector 读之前占池，否则一帧
+   里几十个读会把切换挤掉，而切换失败意味着「要显示的 level 没显示」——比读晚一帧严重得多。
+2. **拒绝只动 `denied`**。`try_reserve` 失败路径不写 `spent`/`retained`，于是「被拒前后账本逐位不变」
+   是结构性的，不靠调用方记得回滚。
+3. **谁消费谁记账**。`admit_io` 按**准入顺序**（不是 `BTreeSet` 顺序）遍历被准入的 sector，成功即
+   `consume`、帧预算或提交失败即 `release(units)`；这条曾经被 `BTreeSet` 迭代顺序破坏过
+   （`frame_budget_caps_every_dimension_and_finishes_the_work` 因读序变化而红），所以 `AdmissionOutcome.sectors`
+   是 `Vec<SectorId>` 而非集合。
+
+`TickAdmission::Strict` 与 `Defer` 的区别只在越界时：`Defer` 把越界项记为
+`TickDeferralCause::PoolExhausted { required, remaining }` 继续走完报价表（尽量多做事）；
+`Strict` 立刻 `rollback()` 并让本帧在 ② 失败（`StreamingTickFailure { phase: IoAdmission }`），
+一次 IO 都不提交。两者共用同一个池与同一份报价表，所以「宽松时能做完的事，严格时一行都不做」是可测的。
+
+### 13.5 不变量与证据
+
+四个不变量在本切片都有可执行证据（`pkg/prism_world/text/unit/streaming_tick.rs`，新增 7 项）：
+
+1. **每帧一次统一提交入口**。`sector_and_cluster_share_one_admission_order`：同一帧里一个 cell 需求与
+   一个 cluster load 竞争，`stats.admission.len() == 2`、两项都 `Admitted`、`stats.submitted == vec![sector(0)]`
+   （IO 提交只有一条）、`stats.hlod.loads_admitted == 1`（load 是同一次准入的交接，不是第二次提交）。
+2. **被推迟的请求可解释**。`TickDeferralCause`（`PoolExhausted { required, remaining }` / `InFlight` /
+   `Backoff { retry_at }`）+ 逐条 `TickAdmissionRecord` + `TickDeferralTotals { pool, in_flight, backoff }`，
+   并镜像到 `stats.hlod.deferred`；sector 侧另有 `StreamingDeferralCause::SharedPool`。
+   `a_pool_that_fits_one_request_admits_exactly_one`：容量 1、两项各 1 单位 → 恰好一个 GO，
+   另一个 `Deferred(PoolExhausted { required: 1, remaining: 0 })`，`admission_deferrals.pool == 1`、
+   `hlod.deferred.pool == 1`、`pool.spent == 1`、`pool.retained == 0`，且被拒的 load 仍在队里
+   （`queue.len() == 1`、`state == Pending`）——拒绝不等于丢失。
+   `a_deferred_read_is_explained_by_the_load_that_won_the_pool`：同一个池的反方向，读被换成
+   `StreamingDeferralCause::SharedPool`、`retry_at == 2`、`submitted` 为空、`queued_pending == 1`。
+3. **HLOD 降级不空档在 driver 层仍成立**。`hlod_keeps_a_ready_level_on_every_driver_frame`：先种子化
+   level 0，三帧分别「不做事 / 请求 level 1 但保持显示 level 0 / 完成事件到达后切换」，
+   每帧 `hlod.gap_frames == 0` 且 `ready_levels >= 1`；切换后 `ready_levels(11) == vec![0, 1]`
+   （level 0 作为淡出伙伴被保留）、`hlod_totals().switches == 1`、`gap_frames == 0`。
+   注意第三帧 `ready_levels == 1` 与 `switches == 1` 同帧出现：③ 数的是**已发布**账本（仍是 level 0），
+   ④ 之后才换成 level 1——两句话说的是同一帧，渲染器全程没有空隙。
+4. **总预算 fail-closed**。`strict_admission_fails_closed_before_the_first_submission`：容量 1 + Strict →
+   帧失败于 `IoAdmission`，`phases == [Demand, IoAdmission]`、`submitted`/`committed`/`committed_trees` 全空、
+   `pool.retained == 0`、`pool.spent == 0`、`pool.rolled_back == pool.granted == 1`、
+   `driver.pool()` 与快照一致、`driver.io().submit_attempts.is_empty()`（一次都没提交）、
+   `driver.hlod().state()` 与 `hlod_totals()` 逐字段不变、`hlod_display_level(7) == None`、
+   `hlod_queue()` 为空、`hook.calls == 0`（⑤ 没跑）。
+5. **确定性**。`unified_tick_is_replay_identical_and_input_order_independent`：两张 cluster 表（id 3 与 9）
+   与两条需求，正序跑 3 帧、重放 3 帧、把 cluster 表和需求表**都逆序**再跑 3 帧，三份
+   `Vec<StreamingTickStats>` **逐字段相等**（`StreamingTickStats` 是 `Eq`，比较含 `admission` 记录、
+   `deferrals` 的 cause、`hlod` 的 digest 与计数）；同时断言这份相等不是空的（每帧
+   `admission.len() >= 2`、至少一帧 `loads_admitted > 0`、至少一帧 `plan_adopted`）。
+   实现侧只用 `BTreeMap`/`BTreeSet`，报价表显式 `sort_unstable_by_key(sort_key)`，无 `HashMap` 迭代、
+   无时钟、无随机数。
+
+### 13.6 公开 API 增补
+
+| 项 | 语义 |
+|---|---|
+| `StreamingTickDriver::tick_with_hlod(demanded, candidates, HlodTickInput, limits, hook)` | 统一入口；`tick(..)` 传 `HlodTickInput::EMPTY` |
+| `HlodTickInput { view: HlodView, clusters: &[HlodStreamingCluster] }` / `EMPTY` | 本帧的 HLOD 视图与簇表（借用，零拷贝） |
+| `HlodTickConfig { enabled, selector: HlodStreamingConfig, load_units, starvation_deadline }` | HLOD 侧策略；`DISABLED` 为默认 |
+| `TickAdmissionBudget { capacity_units, sector_read_units, load_units, switch_units, admission }` | 共享总池；`UNBOUNDED` 为默认（不改变既有行为） |
+| `TickPool` / `TickPoolSnapshot` | 池本体与逐帧快照（`spent`/`retained`/`granted`/`denied`/`rolled_back`） |
+| `TickAdmissionRecord { source, id, priority, promoted, deadline_tick, units, decision }` | 逐项准入记录（`stats.admission`） |
+| `TickAdmissionDecision` / `TickDeferralCause` / `TickDeferralTotals` | 决策与拒绝原因、聚合计数 |
+| `HlodTickStats` / `HlodTickTotals` | 逐帧与累计 HLOD 统计（`plan_digest`、`switches`、`gap_frames`、`loads_*`、`queued`/`in_flight`、`deferred`） |
+| `HlodTickSection` / `HlodLoadEntry` / `HlodLoadState` | 已发布账本 + 重试队列（`hlod()`/`hlod_mut()`/`hlod_queue()`/`hlod_display_level()`/`hlod_totals()`） |
+| `StreamingDeferralCause::SharedPool` | 新增变体：读被 HLOD load/切换拿走最后一个单位 |
+
+### 13.7 已知边界与取舍
+
+1. **HLOD 侧的 `HlodAdmission::Strict` 与池的 `TickAdmission::Strict` 是两个开关**。前者在 `plan()` 内
+   拒绝并让 `draft` 带 `plan_error`（本帧不采纳计划，但仍可提交 cell），后者在池越界时让整帧失败。
+   两者语义不同，故意不合并：一个是「计划不可信」，一个是「预算不成立」。
+2. **load 的信用在本帧不回收**。交接语义下驱动不知道 provider 何时持有它，所以单位占用到帧末；
+   严格说这是「本帧已花费」，而不是泄漏——下一帧重新开池。
+3. **`HlodTickSection::seed_ready` 是宿主入口**。首帧之前谁把初始 level 置为就绪由宿主决定（测试里直接调），
+   驱动不替宿主猜初始显示级别；不种子化时首帧会按 `Critical` 请求，表现仍是「先加载再显示」。
+4. **`gap_frames` 只数「显示中但零就绪」**。未显示过的簇不算空档（它还没开始显示，谈不上空隙）。
+5. **一个提交点仍是硬约束**。HLOD 的树提交与 cell 提交共用 `reload_cells_and_trees_atomic`，所以
+   本切片没有引入独立的树提交路径——代价是 HLOD 的切换必须等 cell 侧同一帧的提交结论。
+
+### 13.8 实测（`CARGO_TARGET_DIR=/private/tmp/prism-t-hlodic`，debug info/incremental 关闭，jobs=2）
+
+- `cargo test -p prism_world --offline`（默认特性）：`--lib` **6 passed / 0 failed**，doc-tests 0。
+- `cargo test -p prism_world --features scene_host --offline`：`--lib` **52 passed**、`--test scene_transaction`
+  **21 passed**、`--test streaming_tick` **37 passed**（既有 30 + 本次 7），合计 **110 passed / 0 failed**。
+- 7 项新测试：`sector_and_cluster_share_one_admission_order`、`a_critical_cluster_load_outranks_a_speculative_read`、
+  `a_pool_that_fits_one_request_admits_exactly_one`、`a_deferred_read_is_explained_by_the_load_that_won_the_pool`、
+  `hlod_keeps_a_ready_level_on_every_driver_frame`、`strict_admission_fails_closed_before_the_first_submission`、
+  `unified_tick_is_replay_identical_and_input_order_independent`。
+- `cargo fmt -p prism_world -- --check`：通过。
+- `cargo clippy -p prism_world --all-targets --no-deps --offline --features scene_host -- -D warnings`：
+  本切片改动文件（`src/hlod_tick.rs`、`src/streaming_tick.rs`、`text/unit/streaming_tick.rs`、
+  `src/lib.rs` 的两段导出）**零告警**；仍失败的是**写集之外的既有告警**（如实列出、未修）：
+  `src/lib.rs:663` 与 `src/lib.rs:729` `unnecessary_qualification`（既有内联 `mod tests` 内）、
+  `src/scene_host/persistence_bridge.rs:543` `items_after_test_module`、
+  `src/scene_host/regression_tests.rs:239` `field_reassign_with_default`、
+  `src/scene_host.rs:1227` `collapsible_if`；不带 `scene_host` 时另有 `benches/world_tick.rs:35`
+  `undocumented_unsafe_blocks`。
+- `cargo check -p prism_world_runtime --offline --all-targets`：通过——新增的公开变体与字段没有破坏下游 crate。
+- `cargo doc -p prism_world --no-deps --features scene_host`（`RUSTDOCFLAGS=-D warnings`）：本切片新增的
+  公开项链接全部可解析；仍失败的一处是**既有**断链 `src/streaming_tick.rs` 里
+  ``[`Self::DEFAULT`]``（`StreamingFrameBudget` 无此关联项，HEAD 上即存在，非本切片新增；如实列出、未修）。

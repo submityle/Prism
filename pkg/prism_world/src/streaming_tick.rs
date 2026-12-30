@@ -111,8 +111,15 @@ use core::cmp::Reverse;
 use prism_ecs::world::World;
 use prism_scene::{NestedSceneProvider, NestedSpawnLimits};
 use prism_world_persist::AppendOnlyLog;
+use prism_world_residency::HlodStreamingPlan;
 use prism_world_stream::SectorId;
 
+use crate::hlod_tick::{
+    HlodDraft, HlodLoadEntry, HlodLoadState, HlodTickConfig, HlodTickInput, HlodTickSection,
+    HlodTickStats, HlodTickTotals, Offer, TickAdmission, TickAdmissionBudget,
+    TickAdmissionDecision, TickAdmissionRecord, TickDeferralTotals, TickPool, TickPoolSnapshot,
+    TickRequestId,
+};
 use crate::scene_host::{SceneEcsHost, SceneEcsProvider};
 use crate::scene_transaction::{
     SceneReloadError, SceneReloadOutcome, SceneTreeKey, SceneTreeLedger,
@@ -1044,6 +1051,13 @@ pub enum StreamingDeferralCause {
     /// The per-frame work budget could not fit the unit; the dimension names
     /// the ceiling that blocked it.
     FrameBudget(StreamingWorkDimension),
+    /// The shared admission pool had less credit than the request cost.
+    ///
+    /// A frame budget is a per-dimension ceiling that only ever sees one
+    /// domain; this is the *shared* pool a cell read and a cluster load draw
+    /// from together, so a cell can be deferred because an HLOD load took the
+    /// last unit of the frame.
+    SharedPool,
     /// The unified transaction failed; nothing of it was published.
     Commit,
 }
@@ -1303,6 +1317,8 @@ pub struct StreamingTickConfig {
     pub budget: StreamingTickBudget,
     /// Deterministic per-frame work budget.
     pub frame: StreamingFrameBudget,
+    /// Shared per-frame admission pool both request domains draw from.
+    pub admission: TickAdmissionBudget,
     /// Speculative prefetch rules.
     pub prefetch: StreamingPrefetchConfig,
 }
@@ -1319,6 +1335,7 @@ impl StreamingTickConfig {
             rules,
             budget,
             frame: StreamingFrameBudget::UNBOUNDED,
+            admission: TickAdmissionBudget::UNBOUNDED,
             prefetch: StreamingPrefetchConfig::DEFAULT,
         }
     }
@@ -1336,6 +1353,17 @@ impl StreamingTickConfig {
         self.prefetch = prefetch;
         self
     }
+
+    /// Replaces the shared admission pool.
+    ///
+    /// The pool is the only ceiling that spans both request domains: a
+    /// [`TickAdmissionBudget::UNBOUNDED`] pool (the default) makes a driver
+    /// behave exactly as if HLOD were not wired in at all.
+    #[must_use]
+    pub const fn with_admission(mut self, admission: TickAdmissionBudget) -> Self {
+        self.admission = admission;
+        self
+    }
 }
 
 impl Default for StreamingTickConfig {
@@ -1345,6 +1373,7 @@ impl Default for StreamingTickConfig {
             rules: StreamingDemandRules::DEFAULT,
             budget: StreamingTickBudget::DEFAULT,
             frame: StreamingFrameBudget::UNBOUNDED,
+            admission: TickAdmissionBudget::UNBOUNDED,
             prefetch: StreamingPrefetchConfig::DEFAULT,
         }
     }
@@ -1471,6 +1500,18 @@ pub struct StreamingTickStats {
     /// the ledger and the frame budget explain different ceilings, and a host
     /// that tunes one must be able to see the other's refusals.
     pub lane_share_denied: usize,
+    /// Unified admission decision list of this tick, in priority order.
+    ///
+    /// Both request domains appear here: a cell read and an HLOD cluster load
+    /// are ranked by the same key, and the entry order *is* the order the pool
+    /// considered them in. A deferred entry carries the cause that explains it.
+    pub admission: Vec<TickAdmissionRecord>,
+    /// How many requests of each class the shared pool deferred this tick.
+    pub admission_deferrals: TickDeferralTotals,
+    /// Shared admission pool usage and outcome of this tick.
+    pub pool: TickPoolSnapshot,
+    /// HLOD half of this tick: plan, switches, queue and deferrals.
+    pub hlod: HlodTickStats,
 }
 
 /// What one streaming tick produced.
@@ -1713,6 +1754,8 @@ where
     read_ranges: BTreeMap<SectorId, ByteRange>,
     tick: u64,
     frame: FrameLedger,
+    pool: TickPool,
+    hlod: HlodTickSection,
 }
 
 impl<'world, 'state, P, I, T> StreamingTickDriver<'world, 'state, P, I, T>
@@ -1752,6 +1795,8 @@ where
             read_ranges: BTreeMap::new(),
             tick: 0,
             frame: FrameLedger::new(config.frame),
+            pool: TickPool::new(config.admission),
+            hlod: HlodTickSection::new(HlodTickConfig::DISABLED),
         }
     }
 
@@ -1759,6 +1804,49 @@ where
     pub fn with_log(mut self, log: Option<&'state AppendOnlyLog>) -> Self {
         self.log = log;
         self
+    }
+
+    /// Enables the HLOD half of the tick.
+    ///
+    /// Without this call the driver only streams cell sectors, which is
+    /// exactly what [`Self::tick`] did before HLOD existed: the section starts
+    /// disabled and [`HlodTickInput::EMPTY`] is its input.
+    #[must_use]
+    pub fn with_hlod(mut self, config: HlodTickConfig) -> Self {
+        self.hlod = HlodTickSection::new(config);
+        self
+    }
+
+    /// Returns the HLOD half's published ledger and queue.
+    pub fn hlod(&self) -> &HlodTickSection {
+        &self.hlod
+    }
+
+    /// Mutable HLOD access, for seeding and completion reports between ticks.
+    pub fn hlod_mut(&mut self) -> &mut HlodTickSection {
+        &mut self.hlod
+    }
+
+    /// Returns the cumulative HLOD totals, which only advanced on published
+    /// frames.
+    pub fn hlod_totals(&self) -> HlodTickTotals {
+        self.hlod.totals()
+    }
+
+    /// Returns the published HLOD display level of `cluster_id`.
+    pub fn hlod_display_level(&self, cluster_id: u64) -> Option<u32> {
+        self.hlod.display_level(cluster_id)
+    }
+
+    /// Returns the published HLOD load queue, in stable `(cluster, level)`
+    /// order.
+    pub fn hlod_queue(&self) -> Vec<HlodLoadEntry> {
+        self.hlod.queue()
+    }
+
+    /// Returns the shared admission pool of the last tick.
+    pub const fn pool(&self) -> TickPool {
+        self.pool
     }
 
     /// Scene host the driver publishes through.
@@ -1951,10 +2039,43 @@ where
     /// published nothing; the report still lists every deferred sector so the
     /// next tick can retry. Phase ⑤ aborts the tick on error without rolling
     /// back the commit.
+    ///
+    /// This is [`Self::tick_with_hlod`] with no cluster input: a driver that
+    /// never calls that method streams exactly the cell sectors it always did.
     pub fn tick<H>(
         &mut self,
         demanded: &[SectorId],
         candidates: &[SceneTreeKey],
+        limits: NestedSpawnLimits,
+        hook: &mut H,
+    ) -> StreamingTickResult<P::Error, H::Error>
+    where
+        H: StreamingPhysicsHook,
+    {
+        self.tick_with_hlod(demanded, candidates, HlodTickInput::EMPTY, limits, hook)
+    }
+
+    /// Runs one fixed five-phase tick over both request domains.
+    ///
+    /// No phase is added. HLOD rides the five that exist, because the phase
+    /// order is the published contract of this driver and every phase already
+    /// has exactly the responsibility the cluster path needs:
+    ///
+    /// * **① Demand** — the selector plans on a *draft* clone of the published
+    ///   ledger, so nothing it decides is visible yet.
+    /// * **② IO admission** — cell reads and cluster loads are merged into one
+    ///   priority order and admitted from one shared pool.
+    /// * **③ Completion** — the published (previous) ledger is counted, which
+    ///   is the state the renderer is actually displaying this frame.
+    /// * **④ Unified commit** — the cell/tree transaction runs first; only if
+    ///   it returned `Ok` does the HLOD draft reach the published ledger, so a
+    ///   failed transaction cannot advance a displayed level.
+    /// * **⑤ Physics** — unchanged; it observes the already published frame.
+    pub fn tick_with_hlod<H>(
+        &mut self,
+        demanded: &[SectorId],
+        candidates: &[SceneTreeKey],
+        hlod: HlodTickInput<'_>,
         limits: NestedSpawnLimits,
         hook: &mut H,
     ) -> StreamingTickResult<P::Error, H::Error>
@@ -1966,6 +2087,7 @@ where
         // The ledger is per frame: a budget is a ceiling on *this* tick, so it
         // starts empty and never carries usage across frames.
         self.frame = FrameLedger::new(self.config.frame);
+        self.pool = TickPool::new(self.config.admission);
         let mut stats = StreamingTickStats {
             tick,
             ..StreamingTickStats::default()
@@ -1975,6 +2097,25 @@ where
         self.derive_demands(demanded, tick, &mut stats);
         self.derive_prefetch(tick, &mut stats);
         self.yield_prefetch_to_demands(tick, &mut stats);
+        // Derived, not published: the draft only becomes visible in phase ④.
+        let mut draft = self.hlod.draft(tick, hlod);
+        stats.hlod = HlodTickStats {
+            tracked_clusters: draft.present.len(),
+            switches: draft.switches,
+            loads_requested: draft
+                .plan
+                .as_ref()
+                .map_or(0, |plan| plan.requests.len() as u32)
+                .saturating_sub(draft.releases),
+            releases: draft.releases,
+            plan_digest: draft.plan.as_ref().map(HlodStreamingPlan::digest),
+            work_used: draft.plan.as_ref().map_or(0, |plan| plan.work_used),
+            plan_error: draft.error,
+            stale_completions: draft.stale_completions,
+            completed: draft.applied_completions,
+            queued: draft.queue.len(),
+            ..HlodTickStats::default()
+        };
         stats.phases.push(StreamingTickPhase::Demand);
 
         // Planning runs between phase ① and phase ② and is not a phase: the
@@ -1982,12 +2123,31 @@ where
         // before any read can spend the same units.
         let plan = self.plan_frame(tick, candidates, &mut stats);
 
-        self.admit_io(tick, &mut stats);
+        // Unified admission happens before the first submission, which is what
+        // makes a strict overflow fail closed with nothing submitted.
+        let Ok(admission) = self.admit_unified(tick, &draft, &mut stats) else {
+            stats.phases.push(StreamingTickPhase::IoAdmission);
+            stats.frame = self.frame.snapshot(tick);
+            stats.pool = self.pool.snapshot(tick);
+            let report = StreamingTickReport {
+                stats,
+                committed: None,
+                commit_error: None,
+                physics_error: None,
+            };
+            return Err(StreamingTickFailure {
+                phase: StreamingTickPhase::IoAdmission,
+                report: Box::new(report),
+            });
+        };
+        self.admit_io(tick, &admission.sectors, &mut stats);
         self.admit_prefetch(tick, &mut stats);
+        self.hand_off_hlod(&mut draft, &admission, &mut stats);
         stats.phases.push(StreamingTickPhase::IoAdmission);
 
         self.backfill(tick, &mut stats);
         self.count_queues(&mut stats);
+        self.count_hlod(hlod, &mut stats);
         stats.phases.push(StreamingTickPhase::Completion);
 
         let mut report = StreamingTickReport {
@@ -1997,9 +2157,17 @@ where
             physics_error: None,
         };
         let outcome = self.commit(tick, plan, limits, &mut report.stats);
+        if outcome.is_ok() {
+            self.publish_hlod(draft, &admission, &mut report.stats);
+        } else {
+            // Nothing was published, so the HLOD draft is discarded and its
+            // switch reservation returns to the frame pool.
+            self.release_hlod_switch(&admission, &mut report.stats);
+        }
         // Snapshot after the commit so `used` reflects the work that was really
         // published, refunds included; the failing path gets the same snapshot.
         report.stats.frame = self.frame.snapshot(tick);
+        report.stats.pool = self.pool.snapshot(tick);
         match outcome {
             Ok(outcome) => report.committed = outcome,
             Err(error) => {
@@ -2243,12 +2411,216 @@ where
         }
     }
 
-    /// Phase ②: submit at most one budget of reads in scheduler order.
-    fn admit_io(&mut self, tick: u64, stats: &mut StreamingTickStats) {
+    /// Phase ②, first half: one admission pass over both request domains.
+    ///
+    /// Cell reads and cluster loads are put in one order — promoted first,
+    /// then priority (`HlodUrgency::priority` for loads, lane rank for reads),
+    /// then deadline, then identity, where a sector identity sorts before a
+    /// cluster identity because a cell read that is already in the IO pipeline
+    /// costs a cancel round trip to drop — and then offered the same credit
+    /// from one pool. The pool is what makes the two budgets one budget: a load
+    /// that takes the last unit is visible in the report of the read it
+    /// deferred, and vice versa.
+    ///
+    /// Under [`TickAdmission::Strict`] the first refusal fails the frame: the
+    /// reservation set is rolled back before this returns, so the caller can
+    /// return a failure with nothing submitted and nothing retained.
+    fn admit_unified(
+        &mut self,
+        tick: u64,
+        draft: &HlodDraft,
+        stats: &mut StreamingTickStats,
+    ) -> Result<AdmissionOutcome, ()> {
+        let budget = self.config.admission;
+        let mut offers = Vec::new();
         for sector in self.eligible(StreamingSectorState::Pending, tick) {
+            let Some(entry) = self.demands.get(&sector) else {
+                continue;
+            };
+            offers.push(Offer {
+                id: TickRequestId::Sector(sector),
+                priority: entry.lane.rank() as u8,
+                promoted: entry.promoted,
+                deadline_tick: entry.retry_at,
+                units: budget.sector_read_units,
+            });
+        }
+        let (mut cluster_offers, mut settled) = self.hlod.offers(draft, tick);
+
+        // A displayed-level switch is the frame's publication act, so its credit
+        // is taken before any load competes: the cluster keeps its level instead
+        // of half-loading the next one. Losing that credit drops the whole plan
+        // and is reported against every load it would have requested.
+        let mut switch_credit = self.hlod_switch_credit(draft);
+        if switch_credit > 0 {
+            match self.pool.try_reserve(switch_credit) {
+                Ok(()) => {}
+                Err(cause) => {
+                    switch_credit = 0;
+                    for offer in cluster_offers.drain(..) {
+                        settled.push((offer, cause));
+                    }
+                }
+            }
+        }
+        offers.append(&mut cluster_offers);
+        offers.sort_unstable_by_key(|offer| offer.sort_key());
+
+        let mut outcome = AdmissionOutcome {
+            sectors: Vec::new(),
+            clusters: Vec::new(),
+            switch_credit,
+        };
+        let mut records = Vec::with_capacity(offers.len());
+        let mut refused = false;
+        for offer in &offers {
+            match self.pool.try_reserve(offer.units) {
+                Ok(()) => {
+                    match offer.id {
+                        TickRequestId::Sector(sector) => outcome.sectors.push(sector),
+                        TickRequestId::Cluster { .. } => outcome.clusters.push(offer.id),
+                    }
+                    records.push(offer.record(TickAdmissionDecision::Admitted));
+                }
+                Err(cause) => {
+                    refused = true;
+                    stats.admission_deferrals.record(cause);
+                    records.push(offer.record(TickAdmissionDecision::Deferred(cause)));
+                    if let TickRequestId::Sector(sector) = offer.id {
+                        self.defer_pool_sector(sector, tick, stats);
+                    }
+                    if matches!(budget.admission, TickAdmission::Strict) {
+                        // Fail closed. The rollback is what makes the refusal
+                        // inert: the pool returns to zero retained and zero
+                        // spent, and no request below was ever offered credit.
+                        self.pool.rollback();
+                        outcome.switch_credit = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        for (offer, cause) in settled {
+            stats.admission_deferrals.record(cause);
+            records.push(offer.record(TickAdmissionDecision::Deferred(cause)));
+        }
+        stats.admission = records;
+        stats.hlod.deferred = stats.admission_deferrals;
+        if refused && matches!(budget.admission, TickAdmission::Strict) {
+            return Err(());
+        }
+        Ok(outcome)
+    }
+
+    /// Defers a pending sector because the shared pool refused its read.
+    ///
+    /// The read is not counted as a failure: the sector was fit to submit and
+    /// only lost the credit to a higher-priority request, so it retries on the
+    /// next tick without paying an exponential backoff it did not earn.
+    fn defer_pool_sector(&mut self, sector: SectorId, tick: u64, stats: &mut StreamingTickStats) {
+        let retry_at = tick.saturating_add(1);
+        if let Some(entry) = self.demands.get_mut(&sector) {
+            entry.state = StreamingSectorState::Pending;
+            entry.retry_at = retry_at;
+        }
+        stats.deferrals.push(StreamingSectorDeferral {
+            sector,
+            phase: StreamingTickPhase::IoAdmission,
+            cause: StreamingDeferralCause::SharedPool,
+            reason: String::from("shared admission pool exhausted"),
+            retry_at,
+        });
+    }
+
+    /// Units the displayed-level switches of `draft` reserve from the pool.
+    fn hlod_switch_credit(&self, draft: &HlodDraft) -> u64 {
+        (draft.switches as u64).saturating_mul(self.config.admission.switch_units)
+    }
+
+    /// Phase ②, second half: hands the admitted cluster loads to the queue.
+    ///
+    /// The hand-off is the cluster twin of `io.submit`: it happens in phase ②
+    /// and is not undone by a phase ④ failure, because a load the host started
+    /// is an IO fact, exactly like a read it already served. The draft's queue
+    /// carries the in-flight mark into the ledger, so the next frame reports the
+    /// load as settled instead of offering it again.
+    fn hand_off_hlod(
+        &mut self,
+        draft: &mut HlodDraft,
+        outcome: &AdmissionOutcome,
+        stats: &mut StreamingTickStats,
+    ) {
+        stats.hlod.loads_admitted = outcome.clusters.len() as u32;
+        if outcome.clusters.is_empty() {
+            return;
+        }
+        self.hlod.mark_admitted(draft, &outcome.clusters);
+    }
+
+    /// Phase ③: counts the *published* HLOD ledger, which is what the renderer
+    /// is displaying during this frame.
+    fn count_hlod(&mut self, input: HlodTickInput<'_>, stats: &mut StreamingTickStats) {
+        let (tracked, displayed, ready, gapped) = self.hlod.count(input);
+        stats.hlod.tracked_clusters = tracked;
+        stats.hlod.displayed_clusters = displayed;
+        stats.hlod.ready_levels = ready;
+        stats.hlod.gap_frames = u32::from(gapped);
+        let queued = self.hlod.queue();
+        let pending = queued
+            .iter()
+            .filter(|entry| entry.state == HlodLoadState::Pending)
+            .count();
+        stats.hlod.queued = pending;
+        stats.hlod.in_flight = queued.len().saturating_sub(pending);
+    }
+
+    /// Phase ④: adopts the draft, its switch charge and its counters.
+    ///
+    /// Called only after the unified cell/tree transaction returned `Ok`, so
+    /// the displayed-level advance is published in the same phase as the cells
+    /// it crossfades with — one frame, one publication point.
+    fn publish_hlod(
+        &mut self,
+        draft: HlodDraft,
+        outcome: &AdmissionOutcome,
+        stats: &mut StreamingTickStats,
+    ) {
+        if outcome.switch_credit > 0 {
+            self.pool.consume();
+        }
+        let completed = stats.hlod.completed;
+        self.hlod.note_completed(completed);
+        self.hlod.note_admitted(outcome.clusters.len() as u64);
+        self.hlod.note_deferred(stats.admission_deferrals);
+        self.hlod.note_gap(stats.hlod.gap_frames > 0);
+        stats.hlod.plan_adopted = true;
+        self.hlod.publish(draft);
+    }
+
+    /// Returns the switch charge of a discarded plan to the frame pool.
+    ///
+    /// A failed phase ④ published nothing, so the reservation that bought the
+    /// displayed-level advance is refunded: the ledger, the queue, the totals
+    /// and the pool all end the frame exactly as they began it.
+    fn release_hlod_switch(&mut self, outcome: &AdmissionOutcome, stats: &mut StreamingTickStats) {
+        stats.hlod.plan_adopted = false;
+        if outcome.switch_credit > 0 {
+            self.pool.release(outcome.switch_credit);
+        }
+    }
+
+    /// Phase ②: submit at most one budget of reads in scheduler order.
+    ///
+    /// Only sectors `admitted` cleared are submitted; the rest were deferred by
+    /// the shared pool and already have their explanation in the report.
+    fn admit_io(&mut self, tick: u64, admitted: &[SectorId], stats: &mut StreamingTickStats) {
+        let units = self.config.admission.sector_read_units;
+        for sector in admitted.iter().copied() {
             let charge = StreamingWorkUnits::io_read();
             if let Err(dimension) = self.frame.try_charge(charge) {
                 self.defer_demand_read(sector, tick, dimension, stats);
+                // The read will not happen, so its pool credit goes back.
+                self.pool.release(units);
                 continue;
             }
             let request = self.cell_request(sector);
@@ -2260,12 +2632,14 @@ where
                         entry.failures = 0;
                     }
                     stats.submitted.push(sector);
+                    self.pool.consume();
                 }
                 Err(error) => {
                     // Nothing was submitted, so the unit goes back to the frame
                     // budget: a refused read must not consume the ceiling that
                     // a later read could have used.
                     self.frame.release(charge);
+                    self.pool.release(units);
                     let denial = self.io.classify_submit_error(&error);
                     if matches!(denial, StreamingIoDenial::LaneShare) {
                         stats.lane_share_denied = stats.lane_share_denied.saturating_add(1);
@@ -3038,6 +3412,22 @@ struct FramePlan {
     cells: Vec<(SectorId, u64)>,
     /// Tree stages reserved for phase ④, ascending.
     trees: Vec<SceneTreeKey>,
+}
+
+/// What unified admission granted for one frame.
+///
+/// The outcome is the only thing phases ②–④ need from the admission pass: the
+/// set of reads cleared to submit, the cluster loads cleared for hand-off, and
+/// the units the displayed-level switch already holds. Keeping it a value
+/// instead of driver fields is what lets a failed frame be indistinguishable
+/// from a frame that never ran.
+struct AdmissionOutcome {
+    /// Sector reads cleared to submit in phase ②, in admission order.
+    sectors: Vec<SectorId>,
+    /// Cluster loads cleared for hand-off, in admission order.
+    clusters: Vec<TickRequestId>,
+    /// Units the displayed-level switch reserved, `0` when it was refused.
+    switch_credit: u64,
 }
 
 /// Sign of one axis of the observed movement.

@@ -20,19 +20,25 @@ use prism_scene::{
     TypedSpawnPlan,
 };
 use prism_world::{
-    ByteRange, CellPersistenceState, ObserverPose, SceneEcsHost, SceneEcsProvider, SceneHost,
-    ScenePersistenceBatch, ScenePersistenceCapture, ScenePersistenceRestoreLayout,
-    ScenePersistenceSchema, SceneTreeKey, SceneTreeLedger, StreamingCellCompletion,
-    StreamingCellHandle, StreamingCellIo, StreamingCellPayload, StreamingCellRequest,
-    StreamingDeferralCause, StreamingDemandRules, StreamingFrameBudget, StreamingIoDenial,
-    StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig, StreamingSectorState,
-    StreamingTickBudget, StreamingTickConfig, StreamingTickDriver, StreamingTickPhase,
-    StreamingTickStats, StreamingWorkDimension,
+    ByteRange, CellPersistenceState, HlodLoadState, HlodTickConfig, HlodTickInput, ObserverPose,
+    SceneEcsHost, SceneEcsProvider, SceneHost, ScenePersistenceBatch, ScenePersistenceCapture,
+    ScenePersistenceRestoreLayout, ScenePersistenceSchema, SceneTreeKey, SceneTreeLedger,
+    StreamingCellCompletion, StreamingCellHandle, StreamingCellIo, StreamingCellPayload,
+    StreamingCellRequest, StreamingDeferralCause, StreamingDemandRules, StreamingFrameBudget,
+    StreamingIoDenial, StreamingLane, StreamingPhysicsHook, StreamingPrefetchConfig,
+    StreamingSectorState, StreamingTickBudget, StreamingTickConfig, StreamingTickDriver,
+    StreamingTickPhase, StreamingTickStats, StreamingWorkDimension, TickAdmission,
+    TickAdmissionBudget, TickAdmissionDecision, TickDeferralCause, TickRequestId,
+    TickRequestSource,
 };
 use prism_world_persist::PersistentId as WorldPersistentId;
 use prism_world_persist::{
     ActorId, AppendOnlyLog, FieldId, LogicalClock, OverrideDelta, OverrideValue, Transaction,
     TransactionId,
+};
+use prism_world_residency::{
+    HlodCluster, HlodLevel, HlodStreamingBudget, HlodStreamingCluster, HlodStreamingConfig,
+    HlodView,
 };
 use prism_world_stream::SectorId;
 
@@ -2665,4 +2671,485 @@ fn a_lane_share_denial_is_not_a_frame_budget_deferral() {
         third.stats.deferrals[0].cause,
         StreamingDeferralCause::FrameBudget(StreamingWorkDimension::Io)
     );
+}
+
+// ---------------------------------------------------------------------------
+// HLOD ⇄ cell unified admission
+//
+// These tests drive both request domains through the same tick: a sector
+// demand (a cell read) and an HLOD cluster load (a level the selector wants
+// resident). Nothing below inspects internals; every claim is read off the
+// report the driver publishes, off the live pool it exposes, or off the HLOD
+// ledger it keeps.
+// ---------------------------------------------------------------------------
+
+/// One two-level HLOD cluster: level 0 covers distance `0..40`, level 1 covers
+/// everything beyond it, with a four-unit cross-fade band on each boundary.
+///
+/// Two levels are the smallest declaration that can move a displayed level, so
+/// every switch test needs exactly this much fixture.
+fn hlod_pair(id: u64, x: i32) -> Option<HlodStreamingCluster> {
+    let levels = vec![
+        HlodLevel {
+            asset_key: id.saturating_mul(10),
+            enter_distance: 0,
+            transition_width: 4,
+        },
+        HlodLevel {
+            asset_key: id.saturating_mul(10).saturating_add(1),
+            enter_distance: 40,
+            transition_width: 4,
+        },
+    ];
+    let cluster = HlodCluster::new(id, vec![id], levels).ok()?;
+    HlodStreamingCluster::new(cluster, [x, 0, 0], vec![3, 1]).ok()
+}
+
+/// HLOD policy of the admission tests: no prefetch margin, so the selector asks
+/// for exactly the level the view needs, and zero grace, so every load deadline
+/// is the tick that requested it.
+fn hlod_config() -> HlodTickConfig {
+    HlodTickConfig::new(HlodStreamingConfig::new(
+        HlodStreamingBudget::new(8, 8, 8, 64),
+        0,
+        0,
+        0,
+    ))
+}
+
+/// Runs one unified tick and returns its statistics.
+fn hlod_tick(
+    driver: &mut StreamingTickDriver<'_, '_, Cells, MemoryIo, Trees>,
+    demanded: &[SectorId],
+    origin: [i32; 3],
+    clusters: &[HlodStreamingCluster],
+) -> Option<StreamingTickStats> {
+    let mut hook = CountingHook::default();
+    let result = driver.tick_with_hlod(
+        demanded,
+        &[],
+        HlodTickInput {
+            view: HlodView::new(origin),
+            clusters,
+        },
+        NestedSpawnLimits::default(),
+        &mut hook,
+    );
+    result.ok().map(|report| report.stats)
+}
+
+#[test]
+fn sector_and_cluster_share_one_admission_order() {
+    let demanded = sector(0);
+    let Some(cluster) = hlod_pair(7, 0) else {
+        return;
+    };
+    let clusters = vec![cluster];
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[demanded]);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()),
+    )
+    .with_hlod(hlod_config());
+
+    let frame = hlod_tick(&mut driver, &[demanded], [0, 0, 0], &clusters);
+    assert!(
+        frame.is_some(),
+        "an unbounded pool must admit every request"
+    );
+    let Some(stats) = frame else {
+        return;
+    };
+
+    // Both requests are critical: the observer is on the demanded sector, and
+    // the cluster is at distance zero with no ready level. Equal priority means
+    // the identity tie-break decides, and a sector identity sorts first because
+    // an already-issued read costs a cancel round trip to drop.
+    assert_eq!(stats.admission.len(), 2);
+    assert_eq!(stats.admission[0].source, TickRequestSource::Sector);
+    assert_eq!(stats.admission[0].id, TickRequestId::Sector(demanded));
+    assert_eq!(stats.admission[0].priority, 3);
+    assert_eq!(stats.admission[1].source, TickRequestSource::Cluster);
+    assert_eq!(
+        stats.admission[1].id,
+        TickRequestId::Cluster {
+            cluster_id: 7,
+            level: 0
+        }
+    );
+    assert!(stats
+        .admission
+        .iter()
+        .all(|record| record.decision.is_admitted()));
+    // One IO submission — the cell read. The load is a hand-off to the provider
+    // and was admitted in the same pass, which is what "one decision" means.
+    assert_eq!(stats.submitted, vec![demanded]);
+    assert_eq!(stats.hlod.loads_admitted, 1);
+    assert_eq!(stats.hlod.deferred.total(), 0);
+    assert_eq!(stats.admission_deferrals.total(), 0);
+}
+
+#[test]
+fn a_critical_cluster_load_outranks_a_speculative_read() {
+    let demanded = sector(30);
+    let Some(cluster) = hlod_pair(7, 0) else {
+        return;
+    };
+    let clusters = vec![cluster];
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[demanded]);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()),
+    )
+    .with_hlod(hlod_config());
+
+    let frame = hlod_tick(&mut driver, &[demanded], [0, 0, 0], &clusters);
+    assert!(
+        frame.is_some(),
+        "an unbounded pool must admit every request"
+    );
+    let Some(stats) = frame else {
+        return;
+    };
+
+    // The read is thirty sectors away, so it is speculative while the first
+    // load of a cluster is critical; priority decides before identity does.
+    assert_eq!(stats.admission.len(), 2);
+    assert_eq!(stats.admission[0].source, TickRequestSource::Cluster);
+    assert_eq!(stats.admission[0].priority, 3);
+    assert_eq!(stats.admission[1].source, TickRequestSource::Sector);
+    assert_eq!(stats.admission[1].priority, 1);
+    assert_eq!(stats.submitted, vec![demanded]);
+    assert_eq!(stats.hlod.loads_admitted, 1);
+}
+
+#[test]
+fn a_pool_that_fits_one_request_admits_exactly_one() {
+    let demanded = sector(0);
+    let Some(cluster) = hlod_pair(7, 0) else {
+        return;
+    };
+    let clusters = vec![cluster];
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[demanded]);
+    // One unit of capacity, and every request costs one unit: the pool can fit
+    // exactly one of the two requests.
+    let admission = TickAdmissionBudget::new(1, TickAdmission::Defer).with_unit_costs(1, 1, 1);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()).with_admission(admission),
+    )
+    .with_hlod(hlod_config());
+
+    let frame = hlod_tick(&mut driver, &[demanded], [0, 0, 0], &clusters);
+    assert!(
+        frame.is_some(),
+        "a deferred request must not fail the frame"
+    );
+    let Some(stats) = frame else {
+        return;
+    };
+
+    assert_eq!(stats.admission.len(), 2);
+    assert!(stats.admission[0].decision.is_admitted());
+    assert_eq!(stats.admission[0].source, TickRequestSource::Sector);
+    assert_eq!(
+        stats.admission[1].decision,
+        TickAdmissionDecision::Deferred(TickDeferralCause::PoolExhausted {
+            required: 1,
+            remaining: 0,
+        })
+    );
+    assert_eq!(stats.admission[1].source, TickRequestSource::Cluster);
+    // The grant is real: the read was submitted and the load was not handed to
+    // the provider, so the two reports cannot disagree about who won.
+    assert_eq!(stats.submitted, vec![demanded]);
+    assert_eq!(stats.hlod.loads_admitted, 0);
+    assert_eq!(stats.admission_deferrals.pool, 1);
+    assert_eq!(stats.hlod.deferred.pool, 1);
+    // One unit was spent and then consumed by the submission that used it.
+    assert_eq!(stats.pool.spent, 1);
+    assert_eq!(stats.pool.retained, 0);
+    // The deferral did not leak: the load is still queued for the next tick.
+    assert_eq!(driver.hlod_display_level(7), None);
+    let queue = driver.hlod_queue();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].state, HlodLoadState::Pending);
+    assert_eq!(queue[0].level, 0);
+}
+
+#[test]
+fn a_deferred_read_is_explained_by_the_load_that_won_the_pool() {
+    let demanded = sector(30);
+    let Some(cluster) = hlod_pair(7, 0) else {
+        return;
+    };
+    let clusters = vec![cluster];
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[demanded]);
+    let admission = TickAdmissionBudget::new(1, TickAdmission::Defer).with_unit_costs(1, 1, 1);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()).with_admission(admission),
+    )
+    .with_hlod(hlod_config());
+
+    let frame = hlod_tick(&mut driver, &[demanded], [0, 0, 0], &clusters);
+    assert!(
+        frame.is_some(),
+        "a deferred request must not fail the frame"
+    );
+    let Some(stats) = frame else {
+        return;
+    };
+
+    // Same pool, other direction: the critical load takes the unit, and the
+    // read it starved says so in its own deferral record.
+    assert_eq!(stats.admission[0].source, TickRequestSource::Cluster);
+    assert!(stats.admission[0].decision.is_admitted());
+    assert_eq!(
+        stats.admission[1].decision,
+        TickAdmissionDecision::Deferred(TickDeferralCause::PoolExhausted {
+            required: 1,
+            remaining: 0,
+        })
+    );
+    assert_eq!(stats.admission[1].source, TickRequestSource::Sector);
+    assert!(stats.submitted.is_empty());
+    assert_eq!(stats.hlod.loads_admitted, 1);
+    assert_eq!(stats.deferrals.len(), 1);
+    assert_eq!(stats.deferrals[0].sector, demanded);
+    assert_eq!(stats.deferrals[0].cause, StreamingDeferralCause::SharedPool);
+    assert_eq!(stats.deferrals[0].retry_at, 2);
+    // The sector is untouched: it is still queued, not failed, so the next
+    // tick offers it again with the credit this frame did not have.
+    assert_eq!(stats.queued_pending, 1);
+    assert_eq!(stats.committed, Vec::new());
+}
+
+#[test]
+fn hlod_keeps_a_ready_level_on_every_driver_frame() {
+    let demanded = sector(0);
+    let Some(cluster) = hlod_pair(11, 0) else {
+        return;
+    };
+    let clusters = vec![cluster.clone()];
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[demanded]);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()),
+    )
+    .with_hlod(hlod_config());
+    assert!(driver.hlod_mut().seed_ready(&cluster, 0).is_ok());
+    assert_eq!(driver.hlod_display_level(11), Some(0));
+
+    // The view sits inside the band: level zero is the right level, so the
+    // frame neither loads nor switches and simply keeps what it has.
+    let frame = hlod_tick(&mut driver, &[demanded], [0, 0, 0], &clusters);
+    assert!(frame.is_some(), "a settled frame must succeed");
+    let Some(first) = frame else {
+        return;
+    };
+    assert_eq!(first.hlod.loads_requested, 0);
+    assert_eq!(first.hlod.switches, 0);
+    assert_eq!(first.hlod.ready_levels, 1);
+    assert_eq!(first.hlod.gap_frames, 0);
+
+    // The view moves past the boundary: the selector wants level one, cannot
+    // switch to it yet, and therefore keeps displaying level zero. The frame
+    // must still hold at least one ready level — the no-gap gate at driver
+    // level is exactly this: a load is admitted, nothing is released.
+    let frame = hlod_tick(&mut driver, &[demanded], [100, 0, 0], &clusters);
+    assert!(frame.is_some(), "a cross-fading frame must succeed");
+    let Some(second) = frame else {
+        return;
+    };
+    assert_eq!(second.hlod.loads_requested, 1);
+    assert_eq!(second.hlod.loads_admitted, 1);
+    assert_eq!(second.hlod.switches, 0);
+    assert_eq!(second.hlod.ready_levels, 1);
+    assert_eq!(second.hlod.gap_frames, 0);
+    assert_eq!(driver.hlod_display_level(11), Some(0));
+
+    // The provider reports the load, so the next frame can commit the switch.
+    driver.hlod_mut().complete(11, 1);
+    let frame = hlod_tick(&mut driver, &[demanded], [100, 0, 0], &clusters);
+    assert!(frame.is_some(), "a switching frame must succeed");
+    let Some(third) = frame else {
+        return;
+    };
+    assert_eq!(third.hlod.completed, 1);
+    assert_eq!(third.hlod.switches, 1);
+    // Phase ③ counts the *published* ledger, which is level zero while the
+    // switch is still a draft; the frame's own report therefore says one ready
+    // level before it says one switch. Both numbers are the same frame: the
+    // renderer keeps a level for the whole of it.
+    assert_eq!(third.hlod.ready_levels, 1);
+    assert_eq!(third.hlod.gap_frames, 0);
+    assert!(third.hlod.plan_adopted);
+    assert_eq!(driver.hlod_display_level(11), Some(1));
+    // Level zero is the cross-fade partner, so the switch kept it: no frame of
+    // this sequence ever left the cluster without a ready level.
+    assert_eq!(driver.hlod().ready_levels(11), vec![0, 1]);
+    assert_eq!(driver.hlod_totals().switches, 1);
+    assert_eq!(driver.hlod_totals().gap_frames, 0);
+}
+
+#[test]
+fn strict_admission_fails_closed_before_the_first_submission() {
+    let demanded = sector(0);
+    let Some(cluster) = hlod_pair(7, 0) else {
+        return;
+    };
+    let clusters = vec![cluster];
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, &[demanded]);
+    let admission = TickAdmissionBudget::new(1, TickAdmission::Strict).with_unit_costs(1, 1, 1);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()).with_admission(admission),
+    )
+    .with_hlod(hlod_config());
+    let before_totals = driver.hlod_totals();
+    let before_state = driver.hlod().state().clone();
+
+    let mut hook = CountingHook::default();
+    let result = driver.tick_with_hlod(
+        &[demanded],
+        &[],
+        HlodTickInput {
+            view: HlodView::new([0, 0, 0]),
+            clusters: &clusters,
+        },
+        NestedSpawnLimits::default(),
+        &mut hook,
+    );
+
+    // Fail closed: the refusal is reported, and it happened before the first
+    // submission, because a strict overflow is decided in one admission pass.
+    assert!(
+        result.is_err(),
+        "a strict overflow must fail the frame: {result:?}"
+    );
+    let Err(failure) = result else {
+        return;
+    };
+    assert_eq!(failure.phase, StreamingTickPhase::IoAdmission);
+    assert_eq!(
+        failure.report.stats.phases,
+        vec![StreamingTickPhase::Demand, StreamingTickPhase::IoAdmission]
+    );
+    assert!(failure.report.stats.submitted.is_empty());
+    assert!(failure.report.stats.committed.is_empty());
+    assert!(failure.report.stats.committed_trees.is_empty());
+    let stats = &failure.report.stats;
+    // The pool ledger is back to zero: nothing retained, nothing spent, and
+    // every grant of the frame was rolled back.
+    assert_eq!(stats.pool.retained, 0);
+    assert_eq!(stats.pool.spent, 0);
+    assert_eq!(stats.pool.rolled_back, stats.pool.granted);
+    assert_eq!(stats.pool.granted, 1);
+    // The live pool agrees with the snapshot the report published.
+    assert_eq!(driver.pool().retained(), 0);
+    assert_eq!(driver.pool().spent(), 0);
+    assert_eq!(driver.pool().rolled_back(), 1);
+    // Nothing reached the provider, so no read can be served later.
+    assert!(driver.io().submit_attempts.is_empty());
+    // The HLOD ledger, its queue and its cumulative totals are bit-identical:
+    // a refused frame published nothing at all.
+    assert_eq!(driver.hlod().state(), &before_state);
+    assert_eq!(driver.hlod_totals(), before_totals);
+    assert_eq!(driver.hlod_display_level(7), None);
+    assert!(driver.hlod_queue().is_empty());
+    // The physics hook never ran, so phase ⑤ cannot have observed a commit.
+    assert_eq!(hook.calls, 0);
+    assert_eq!(stats.frame.deferred(), 0);
+}
+
+#[test]
+fn unified_tick_is_replay_identical_and_input_order_independent() {
+    let Some(alpha) = hlod_pair(3, 0) else {
+        return;
+    };
+    let Some(beta) = hlod_pair(9, 90) else {
+        return;
+    };
+    let forward = vec![alpha.clone(), beta.clone()];
+    let reversed = vec![beta, alpha];
+    let demanded = [sector(0), sector(31)];
+
+    let first = unified_run(&forward, &demanded);
+    let replay = unified_run(&forward, &demanded);
+    let permuted = unified_run(&reversed, &[demanded[1], demanded[0]]);
+
+    // Three ticks each: the view walks away from both clusters, so levels,
+    // urgencies and deadlines all change between frames.
+    assert_eq!(first.len(), 3);
+    assert_eq!(first, replay, "the same input must replay identically");
+    assert_eq!(
+        first, permuted,
+        "permuting the cluster table and the demand list must not change a field"
+    );
+    // Guard against a vacuous comparison: the sequence really did admit both
+    // domains and really did switch a displayed level.
+    assert!(first.iter().all(|stats| stats.admission.len() >= 2));
+    assert!(first.iter().any(|stats| stats.hlod.loads_admitted > 0));
+    assert!(first.iter().any(|stats| stats.hlod.plan_adopted));
+    assert_eq!(first, replay);
+}
+
+/// Runs the same three-frame script in a fresh fixture and returns the
+/// statistics of each frame.
+fn unified_run(
+    clusters: &[HlodStreamingCluster],
+    demanded: &[SectorId],
+) -> Vec<StreamingTickStats> {
+    let (mut world, trees, mut ledger) = fixture();
+    let mut host = SceneEcsHost::new(&mut world, Cells::default());
+    load(&mut host, demanded);
+    let mut driver = StreamingTickDriver::new(
+        host,
+        &mut ledger,
+        trees,
+        MemoryIo::new(0, 4),
+        config(sector(0), rules(1, 4), default_budget()),
+    )
+    .with_hlod(hlod_config());
+    let mut frames = Vec::new();
+    for origin in [[0, 0, 0], [50, 0, 0], [95, 0, 0]] {
+        let frame = hlod_tick(&mut driver, demanded, origin, clusters);
+        assert!(frame.is_some(), "every scripted frame must succeed");
+        let Some(stats) = frame else {
+            return frames;
+        };
+        frames.push(stats);
+    }
+    frames
 }
