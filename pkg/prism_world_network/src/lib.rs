@@ -14,9 +14,11 @@ extern crate std;
 
 #[cfg(feature = "crypto")]
 mod crypto_transport;
+mod delta_common;
 #[cfg(feature = "crypto")]
 mod psk_handshake;
 mod residency_delta;
+mod scene_tree_delta;
 mod server_mesh;
 mod session;
 #[cfg(feature = "std")]
@@ -46,6 +48,15 @@ pub use residency_delta::{
     ResidencyDeltaSections, ResidencyError, ResidencyFrame, ResidencyGate, ResidencyKey,
     ResidencyResyncRequest, ResidencyState, ResidencyVersion, ResidentTree, ResyncCause,
     TreeRebinding, TreeVariantUpdate, MAX_RESIDENCY_CHUNKS, RESIDENCY_PROTOCOL_VERSION,
+};
+pub use scene_tree_delta::{
+    decode_frame as decode_scene_tree_frame, encode_frame as encode_scene_tree_frame,
+    ComponentUpdate, InstanceAddition, InstanceRef, InstanceState, InstanceVariantState,
+    SceneTreeApplyOutcome, SceneTreeAssembly, SceneTreeBudget, SceneTreeBudgetKind,
+    SceneTreeChunkAssembler, SceneTreeDelta, SceneTreeDeltaChunk, SceneTreeDeltaSections,
+    SceneTreeEntry, SceneTreeError, SceneTreeFrame, SceneTreeGate, SceneTreeListKey,
+    SceneTreeOpTag, SceneTreeResyncCause, SceneTreeResyncRequest, SceneTreeState, SceneTreeVersion,
+    VariantUpdate, MAX_SCENE_TREE_CHUNKS, SCENE_TREE_PROTOCOL_VERSION,
 };
 pub use server_mesh::{
     AbortOutcome, AdmissionError, ApplyOutcome, AuthorityEpoch, AuthorityLease, AuthorityLoad,

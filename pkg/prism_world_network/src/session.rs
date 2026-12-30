@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use crate::residency_delta::ResidencyFrame;
+use crate::scene_tree_delta::SceneTreeFrame;
 use crate::wire::{
     decode_packet, encode_packet, ByteFrameDecoder, ByteTransport, FrameDecodeStatus,
     FrameDecoderError, WireCodecError,
@@ -60,6 +61,9 @@ pub enum WorldMessage {
     /// A residency replication frame: a chunked resident-set delta or a
     /// request for a full snapshot.
     Residency(ResidencyFrame),
+    /// A scene tree replication frame: a chunked scene-tree delta or a request
+    /// for a full snapshot.
+    SceneTree(SceneTreeFrame),
 }
 
 /// A packet exchanged through a host-provided transport.
@@ -759,19 +763,21 @@ impl Session {
             }
             WorldMessage::Subscribe(_)
             | WorldMessage::Unsubscribe(_)
-            | WorldMessage::Residency(ResidencyFrame::ResyncRequest(_)) => Ok(()),
-            WorldMessage::Residency(ResidencyFrame::DeltaChunk(_)) => {
-                self.authorize_residency_publish()
+            | WorldMessage::Residency(ResidencyFrame::ResyncRequest(_))
+            | WorldMessage::SceneTree(SceneTreeFrame::ResyncRequest(_)) => Ok(()),
+            WorldMessage::Residency(ResidencyFrame::DeltaChunk(_))
+            | WorldMessage::SceneTree(SceneTreeFrame::DeltaChunk(_)) => {
+                self.authorize_replication_publish()
             }
         }
     }
 
-    /// Checks that this session's actor may publish resident-set deltas.
+    /// Checks that this session's actor may publish replication deltas.
     ///
-    /// A residency delta states the server's authoritative resident set, so the
-    /// same actor that owns world authority must be the one publishing it; a
-    /// read-only policy never publishes.
-    fn authorize_residency_publish(&self) -> Result<(), SessionError> {
+    /// A residency or scene tree delta states the server's authoritative
+    /// replicated state, so the same actor that owns world authority must be the
+    /// one publishing it; a read-only policy never publishes.
+    fn authorize_replication_publish(&self) -> Result<(), SessionError> {
         if self.config.authority.replication() == ReplicationPolicy::ReadOnly {
             return Err(SessionError::Permission(PermissionError::ReadOnly));
         }
@@ -787,11 +793,11 @@ impl Session {
 
     /// Validates an inbound message against this session's local policy.
     ///
-    /// Inbound residency frames carry no actor field: a `PWN1` frame names only
+    /// Inbound replication frames carry no actor field: a `PWN1` frame names only
     /// the session, so which peer sent it is the host transport's authenticated
-    /// business. The message itself is structurally validated by the residency
+    /// business. The message itself is structurally validated by its delta
     /// codec, is version-gated on application, and cannot be *answered* without
-    /// [`Self::authorize_residency_publish`] on the send path.
+    /// [`Self::authorize_replication_publish`] on the send path.
     fn validate_incoming(&self, message: &WorldMessage) -> Result<(), SessionError> {
         let WorldMessage::Delta(envelope) = message else {
             return Ok(());

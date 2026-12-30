@@ -36,6 +36,11 @@ use prism_world_persist::{
     LocalInstanceId, OverrideDelta, PersistentId, SceneSegmentError, SceneTreeKey,
 };
 
+use crate::delta_common::{
+    self, put_tree_key, put_u128, put_u16, put_u32, put_u64, read_tree_key, ByteReader,
+    ChunkAccept, ChunkBuffer, ChunkFrameHeader, ChunkHeaderKey, DeltaFrameError, Envelope,
+    GateDecision, ResyncReason, SharedFrame,
+};
 use crate::SectorId;
 
 /// Version of the residency wire protocol implemented by this module.
@@ -50,18 +55,19 @@ const MAGIC: [u8; 4] = *b"PWR1";
 const KIND_DELTA_CHUNK: u8 = 1;
 /// Frame kind: a client request for a full residency snapshot.
 const KIND_RESYNC_REQUEST: u8 = 2;
-/// Fixed header bytes of a delta chunk frame, up to the chunk payload.
-const DELTA_HEADER_BYTES: usize = 38;
-/// Trailing checksum bytes of a delta chunk frame.
-const CHUNK_TRAILER_BYTES: usize = 4;
 /// Fixed overhead of one delta chunk frame.
-const DELTA_FRAME_OVERHEAD: usize = DELTA_HEADER_BYTES + CHUNK_TRAILER_BYTES;
-/// Total bytes of a resync request frame.
-const RESYNC_REQUEST_BYTES: usize = 18;
+const DELTA_FRAME_OVERHEAD: usize = delta_common::CHUNK_FRAME_OVERHEAD;
+/// The residency namespace of the shared chunk framing.
+const ENVELOPE: Envelope = Envelope {
+    magic: MAGIC,
+    version: RESIDENCY_PROTOCOL_VERSION,
+    chunk_kind: KIND_DELTA_CHUNK,
+    resync_kind: KIND_RESYNC_REQUEST,
+};
 /// Encoded bytes of one sector key.
 const SECTOR_BYTES: usize = 25;
 /// Encoded bytes of one tree key.
-const TREE_BYTES: usize = 24;
+const TREE_BYTES: usize = delta_common::TREE_KEY_BYTES;
 /// Encoded bytes of one entity binding.
 const BINDING_BYTES: usize = 16;
 /// Number of `u16` counts at the front of a delta body.
@@ -549,30 +555,17 @@ impl ResidencyState {
     /// The gate distinguishes every outcome the caller must be able to act on:
     /// apply, replay, stale, and "obtain a full snapshot".
     pub fn gate(&self, delta: &ResidencyDelta) -> ResidencyGate {
-        let current = self.version;
-        let base = delta.base();
-        let target = delta.target();
-        if current == target {
-            return ResidencyGate::AlreadyCurrent;
-        }
-        if base.is_empty() {
-            // A full snapshot replaces the client copy, so any older client
-            // generation is acceptable and no resync is required.
-            if current < target {
-                return ResidencyGate::Apply;
+        match delta_common::gate_decision(self.version.0, delta.base().0, delta.target().0) {
+            GateDecision::Apply => ResidencyGate::Apply,
+            GateDecision::AlreadyCurrent => ResidencyGate::AlreadyCurrent,
+            GateDecision::Stale => ResidencyGate::Stale,
+            GateDecision::RequiresFullResync(ResyncReason::BehindBase) => {
+                ResidencyGate::RequiresFullResync(ResyncCause::BehindBase)
             }
-            return ResidencyGate::Stale;
+            GateDecision::RequiresFullResync(ResyncReason::CrossGeneration) => {
+                ResidencyGate::RequiresFullResync(ResyncCause::CrossGeneration)
+            }
         }
-        if current == base {
-            return ResidencyGate::Apply;
-        }
-        if current < base {
-            return ResidencyGate::RequiresFullResync(ResyncCause::BehindBase);
-        }
-        if current > target {
-            return ResidencyGate::Stale;
-        }
-        ResidencyGate::RequiresFullResync(ResyncCause::CrossGeneration)
     }
 
     /// Applies one validated delta atomically.
@@ -1118,15 +1111,19 @@ impl ResidencyDelta {
             let start = usize::from(chunk_index - 1) * capacity;
             let end = body.len().min(start + capacity);
             let payload = body.get(start..end).ok_or(ResidencyError::InvalidLength)?;
-            let frame = encode_chunk_frame(ChunkHeader {
-                base: self.base,
-                target: self.target,
-                total: chunk_total,
-                index: chunk_index,
-                body_bytes: body.len(),
-                body_checksum: checksum,
-                payload,
-            })?;
+            let frame = delta_common::encode_chunk(
+                &ENVELOPE,
+                ChunkFrameHeader {
+                    base: self.base.0,
+                    target: self.target.0,
+                    total: chunk_total,
+                    index: chunk_index,
+                    body_bytes: body.len(),
+                    body_checksum: checksum,
+                    payload,
+                },
+                MAX_RESIDENCY_CHUNKS,
+            )?;
             if frame.len() > budget.max_message_bytes {
                 return Err(ResidencyError::MessageTooLarge {
                     bytes: frame.len(),
@@ -1170,13 +1167,13 @@ impl ResidencyDelta {
             put_sector(&mut body, *sector);
         }
         for key in &self.sections.tree_removals {
-            put_tree(&mut body, *key);
+            put_tree_key(&mut body, *key);
         }
         for key in &self.sections.tree_registrations {
-            put_tree(&mut body, *key);
+            put_tree_key(&mut body, *key);
         }
         for rebinding in &self.sections.tree_rebindings {
-            put_tree(&mut body, rebinding.key);
+            put_tree_key(&mut body, rebinding.key);
             put_u16(
                 &mut body,
                 u16::try_from(rebinding.bindings.len())
@@ -1188,7 +1185,7 @@ impl ResidencyDelta {
             }
         }
         for update in &self.sections.variant_updates {
-            put_tree(&mut body, update.key);
+            put_tree_key(&mut body, update.key);
             match &update.variant {
                 None => body.push(0),
                 Some(variant) => {
@@ -1247,7 +1244,7 @@ impl ResidencyDelta {
         target: ResidencyVersion,
         budget: &ResidencyBudget,
     ) -> Result<Self, ResidencyError> {
-        let mut reader = Reader::new(body);
+        let mut reader = ByteReader::new(body);
         let mut counts = [0_u16; BODY_SECTION_COUNT];
         for (index, count) in counts.iter_mut().enumerate() {
             *count = reader.u16()?;
@@ -1450,18 +1447,6 @@ pub enum ResidencyFrame {
     ResyncRequest(ResidencyResyncRequest),
 }
 
-/// A header shared by every chunk of one delta message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ChunkHeader<'a> {
-    base: ResidencyVersion,
-    target: ResidencyVersion,
-    total: u16,
-    index: u16,
-    body_bytes: usize,
-    body_checksum: u32,
-    payload: &'a [u8],
-}
-
 /// Encodes one residency frame.
 ///
 /// The frame is self-describing: marker, protocol version, frame kind, delta
@@ -1477,45 +1462,31 @@ pub fn encode_frame(
     frame: &ResidencyFrame,
     budget: &ResidencyBudget,
 ) -> Result<Vec<u8>, ResidencyError> {
-    match frame {
-        ResidencyFrame::DeltaChunk(chunk) => encode_chunk_frame(ChunkHeader {
-            base: chunk.base,
-            target: chunk.target,
-            total: chunk.total,
-            index: chunk.index,
-            body_bytes: chunk.body_bytes,
-            body_checksum: chunk.body_checksum,
-            payload: &chunk.payload,
-        })
-        .and_then(|bytes| {
-            if bytes.len() > budget.max_message_bytes() {
-                return Err(ResidencyError::MessageTooLarge {
-                    bytes: bytes.len(),
-                    limit: budget.max_message_bytes(),
-                });
-            }
-            Ok(bytes)
-        }),
+    let bytes = match frame {
+        ResidencyFrame::DeltaChunk(chunk) => delta_common::encode_chunk(
+            &ENVELOPE,
+            ChunkFrameHeader {
+                base: chunk.base.0,
+                target: chunk.target.0,
+                total: chunk.total,
+                index: chunk.index,
+                body_bytes: chunk.body_bytes,
+                body_checksum: chunk.body_checksum,
+                payload: &chunk.payload,
+            },
+            MAX_RESIDENCY_CHUNKS,
+        )?,
         ResidencyFrame::ResyncRequest(request) => {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(RESYNC_REQUEST_BYTES)
-                .map_err(|_| ResidencyError::AllocationFailed)?;
-            bytes.extend_from_slice(&MAGIC);
-            bytes.push(RESIDENCY_PROTOCOL_VERSION);
-            bytes.push(KIND_RESYNC_REQUEST);
-            put_u64(&mut bytes, request.have.0);
-            let checksum = checksum32(&bytes);
-            put_u32(&mut bytes, checksum);
-            if bytes.len() > budget.max_message_bytes() {
-                return Err(ResidencyError::MessageTooLarge {
-                    bytes: bytes.len(),
-                    limit: budget.max_message_bytes(),
-                });
-            }
-            Ok(bytes)
+            delta_common::encode_resync(&ENVELOPE, request.have.0)?
         }
+    };
+    if bytes.len() > budget.max_message_bytes() {
+        return Err(ResidencyError::MessageTooLarge {
+            bytes: bytes.len(),
+            limit: budget.max_message_bytes(),
+        });
     }
+    Ok(bytes)
 }
 
 /// Decodes one residency frame under the given budget.
@@ -1531,162 +1502,61 @@ pub fn decode_frame(
     bytes: &[u8],
     budget: &ResidencyBudget,
 ) -> Result<ResidencyFrame, ResidencyError> {
-    if bytes.len() > budget.max_message_bytes() {
-        return Err(ResidencyError::MessageTooLarge {
-            bytes: bytes.len(),
-            limit: budget.max_message_bytes(),
-        });
-    }
-    if bytes.len() < 6 {
-        return Err(ResidencyError::UnexpectedEof);
-    }
-    let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
-    if magic != MAGIC {
-        return Err(ResidencyError::InvalidMagic(magic));
-    }
-    if bytes[4] != RESIDENCY_PROTOCOL_VERSION {
-        return Err(ResidencyError::UnsupportedVersion(bytes[4]));
-    }
-    match bytes[5] {
-        KIND_DELTA_CHUNK => decode_chunk_frame(bytes, budget),
-        KIND_RESYNC_REQUEST => decode_resync_request(bytes),
-        other => Err(ResidencyError::UnsupportedKind(other)),
+    match delta_common::decode_frame(
+        &ENVELOPE,
+        bytes,
+        budget.max_message_bytes(),
+        MAX_RESIDENCY_CHUNKS,
+    )? {
+        SharedFrame::Chunk(chunk) => Ok(ResidencyFrame::DeltaChunk(ResidencyDeltaChunk::new(
+            ResidencyVersion(chunk.base),
+            ResidencyVersion(chunk.target),
+            chunk.index,
+            chunk.total,
+            chunk.body_bytes,
+            chunk.body_checksum,
+            chunk.payload,
+        )?)),
+        SharedFrame::Resync { have } => Ok(ResidencyFrame::ResyncRequest(
+            ResidencyResyncRequest::new(ResidencyVersion(have)),
+        )),
     }
 }
 
-fn decode_resync_request(bytes: &[u8]) -> Result<ResidencyFrame, ResidencyError> {
-    if bytes.len() != RESYNC_REQUEST_BYTES {
-        return Err(ResidencyError::InvalidLength);
+impl From<DeltaFrameError> for ResidencyError {
+    fn from(error: DeltaFrameError) -> Self {
+        match error {
+            DeltaFrameError::UnexpectedEof => Self::UnexpectedEof,
+            DeltaFrameError::InvalidMagic(magic) => Self::InvalidMagic(magic),
+            DeltaFrameError::UnsupportedVersion(version) => Self::UnsupportedVersion(version),
+            DeltaFrameError::UnsupportedKind(kind) => Self::UnsupportedKind(kind),
+            DeltaFrameError::InvalidLength => Self::InvalidLength,
+            DeltaFrameError::LengthOverflow => Self::LengthOverflow,
+            DeltaFrameError::MessageTooLarge { bytes, limit } => {
+                Self::MessageTooLarge { bytes, limit }
+            }
+            DeltaFrameError::InvalidVersionSpan { base, target } => Self::InvalidVersionSpan {
+                base: ResidencyVersion(base),
+                target: ResidencyVersion(target),
+            },
+            DeltaFrameError::InvalidChunkCount(total) => Self::InvalidChunkCount(total),
+            DeltaFrameError::InvalidChunkIndex { index, total } => {
+                Self::InvalidChunkIndex { index, total }
+            }
+            DeltaFrameError::ChunkChecksumMismatch { expected, actual } => {
+                Self::ChunkChecksumMismatch { expected, actual }
+            }
+            DeltaFrameError::ChunkHeaderMismatch { field } => Self::ChunkHeaderMismatch { field },
+            DeltaFrameError::ConflictingChunk(index) => Self::ConflictingChunk(index),
+            DeltaFrameError::BodyLengthMismatch { expected, actual } => {
+                Self::BodyLengthMismatch { expected, actual }
+            }
+            DeltaFrameError::BodyChecksumMismatch { expected, actual } => {
+                Self::BodyChecksumMismatch { expected, actual }
+            }
+            DeltaFrameError::AllocationFailed => Self::AllocationFailed,
+        }
     }
-    let expected = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
-    let actual = checksum32(&bytes[..14]);
-    if expected != actual {
-        return Err(ResidencyError::ChunkChecksumMismatch { expected, actual });
-    }
-    let have = ResidencyVersion(u64::from_le_bytes(
-        bytes[6..14]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    ));
-    Ok(ResidencyFrame::ResyncRequest(ResidencyResyncRequest::new(
-        have,
-    )))
-}
-
-fn decode_chunk_frame(
-    bytes: &[u8],
-    budget: &ResidencyBudget,
-) -> Result<ResidencyFrame, ResidencyError> {
-    if bytes.len() < DELTA_FRAME_OVERHEAD {
-        return Err(ResidencyError::UnexpectedEof);
-    }
-    let trailer = bytes.len() - CHUNK_TRAILER_BYTES;
-    let expected = u32::from_le_bytes(
-        bytes[trailer..]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    );
-    let actual = checksum32(&bytes[..trailer]);
-    if expected != actual {
-        return Err(ResidencyError::ChunkChecksumMismatch { expected, actual });
-    }
-    let base = ResidencyVersion(u64::from_le_bytes(
-        bytes[6..14]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    ));
-    let target = ResidencyVersion(u64::from_le_bytes(
-        bytes[14..22]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    ));
-    let total = u16::from_le_bytes(
-        bytes[22..24]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    );
-    let index = u16::from_le_bytes(
-        bytes[24..26]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    );
-    let body_bytes = u32::from_le_bytes(
-        bytes[26..30]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    );
-    let body_checksum = u32::from_le_bytes(
-        bytes[30..34]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    );
-    let chunk_len = u32::from_le_bytes(
-        bytes[34..38]
-            .try_into()
-            .map_err(|_| ResidencyError::InvalidLength)?,
-    );
-    let chunk_len = usize::try_from(chunk_len).map_err(|_| ResidencyError::LengthOverflow)?;
-    if chunk_len != trailer - DELTA_HEADER_BYTES {
-        return Err(ResidencyError::InvalidLength);
-    }
-    let body_bytes = usize::try_from(body_bytes).map_err(|_| ResidencyError::LengthOverflow)?;
-    if body_bytes > budget.max_message_bytes() {
-        return Err(ResidencyError::MessageTooLarge {
-            bytes: body_bytes,
-            limit: budget.max_message_bytes(),
-        });
-    }
-    let payload = bytes
-        .get(DELTA_HEADER_BYTES..trailer)
-        .ok_or(ResidencyError::InvalidLength)?;
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(payload.len())
-        .map_err(|_| ResidencyError::AllocationFailed)?;
-    owned.extend_from_slice(payload);
-    let chunk =
-        ResidencyDeltaChunk::new(base, target, index, total, body_bytes, body_checksum, owned)?;
-    Ok(ResidencyFrame::DeltaChunk(chunk))
-}
-
-fn encode_chunk_frame(header: ChunkHeader<'_>) -> Result<Vec<u8>, ResidencyError> {
-    if header.total == 0 || header.total > MAX_RESIDENCY_CHUNKS {
-        return Err(ResidencyError::InvalidChunkCount(header.total));
-    }
-    if header.index == 0 || header.index > header.total {
-        return Err(ResidencyError::InvalidChunkIndex {
-            index: header.index,
-            total: header.total,
-        });
-    }
-    if header.target <= header.base {
-        return Err(ResidencyError::InvalidVersionSpan {
-            base: header.base,
-            target: header.target,
-        });
-    }
-    let body_bytes =
-        u32::try_from(header.body_bytes).map_err(|_| ResidencyError::LengthOverflow)?;
-    let chunk_len =
-        u32::try_from(header.payload.len()).map_err(|_| ResidencyError::LengthOverflow)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(DELTA_FRAME_OVERHEAD + header.payload.len())
-        .map_err(|_| ResidencyError::AllocationFailed)?;
-    bytes.extend_from_slice(&MAGIC);
-    bytes.push(RESIDENCY_PROTOCOL_VERSION);
-    bytes.push(KIND_DELTA_CHUNK);
-    put_u64(&mut bytes, header.base.0);
-    put_u64(&mut bytes, header.target.0);
-    put_u16(&mut bytes, header.total);
-    put_u16(&mut bytes, header.index);
-    put_u32(&mut bytes, body_bytes);
-    put_u32(&mut bytes, header.body_checksum);
-    put_u32(&mut bytes, chunk_len);
-    bytes.extend_from_slice(header.payload);
-    let checksum = checksum32(&bytes);
-    put_u32(&mut bytes, checksum);
-    Ok(bytes)
 }
 
 /// Result of feeding one chunk into a [`ResidencyChunkAssembler`].
@@ -1721,18 +1591,7 @@ pub enum ResidencyAssembly {
 #[derive(Clone, Debug)]
 pub struct ResidencyChunkAssembler {
     budget: ResidencyBudget,
-    header: Option<ChunkHeaderKey>,
-    chunks: BTreeMap<u16, ResidencyDeltaChunk>,
-    payload_bytes: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ChunkHeaderKey {
-    base: ResidencyVersion,
-    target: ResidencyVersion,
-    total: u16,
-    body_bytes: usize,
-    body_checksum: u32,
+    buffer: ChunkBuffer,
 }
 
 impl ResidencyChunkAssembler {
@@ -1740,25 +1599,18 @@ impl ResidencyChunkAssembler {
     pub const fn new(budget: ResidencyBudget) -> Self {
         Self {
             budget,
-            header: None,
-            chunks: BTreeMap::new(),
-            payload_bytes: 0,
+            buffer: ChunkBuffer::new(),
         }
     }
 
     /// Returns how many chunks are currently held.
     pub fn received(&self) -> usize {
-        self.chunks.len()
+        self.buffer.received()
     }
 
     /// Returns the one-based indexes still missing, in ascending order.
     pub fn missing(&self) -> Vec<u16> {
-        let Some(header) = self.header else {
-            return Vec::new();
-        };
-        (1..=header.total)
-            .filter(|index| !self.chunks.contains_key(index))
-            .collect()
+        self.buffer.missing()
     }
 
     /// Feeds one chunk.
@@ -1776,107 +1628,41 @@ impl ResidencyChunkAssembler {
         chunk: ResidencyDeltaChunk,
     ) -> Result<ResidencyAssembly, ResidencyError> {
         let key = ChunkHeaderKey {
-            base: chunk.base,
-            target: chunk.target,
+            base: chunk.base.0,
+            target: chunk.target.0,
             total: chunk.total,
             body_bytes: chunk.body_bytes,
             body_checksum: chunk.body_checksum,
         };
-        if key.body_bytes > self.budget.max_message_bytes() {
-            return Err(ResidencyError::MessageTooLarge {
-                bytes: key.body_bytes,
-                limit: self.budget.max_message_bytes(),
-            });
-        }
-        match self.header {
-            None => self.header = Some(key),
-            Some(expected) => {
-                let mismatch = if expected.base != key.base {
-                    Some("base_version")
-                } else if expected.target != key.target {
-                    Some("target_version")
-                } else if expected.total != key.total {
-                    Some("chunk_total")
-                } else if expected.body_bytes != key.body_bytes {
-                    Some("body_bytes")
-                } else if expected.body_checksum != key.body_checksum {
-                    Some("body_checksum")
-                } else {
-                    None
-                };
-                if let Some(field) = mismatch {
-                    return Err(ResidencyError::ChunkHeaderMismatch { field });
-                }
-            }
-        }
-        if let Some(existing) = self.chunks.get(&chunk.index) {
-            if *existing == chunk {
-                return Ok(ResidencyAssembly::Duplicate { index: chunk.index });
-            }
-            return Err(ResidencyError::ConflictingChunk(chunk.index));
-        }
-        self.payload_bytes = self
-            .payload_bytes
-            .checked_add(chunk.payload.len())
-            .ok_or(ResidencyError::LengthOverflow)?;
-        if self.payload_bytes > key.body_bytes {
-            return Err(ResidencyError::BodyLengthMismatch {
-                expected: key.body_bytes,
-                actual: self.payload_bytes,
-            });
-        }
-        self.chunks.insert(chunk.index, chunk);
-        if self.chunks.len() < usize::from(key.total) {
-            return Ok(ResidencyAssembly::NeedMore {
-                received: self.chunks.len(),
+        let accepted = self.buffer.accept(
+            key,
+            chunk.index,
+            chunk.payload(),
+            self.budget.max_message_bytes(),
+        )?;
+        match accepted {
+            ChunkAccept::NeedMore => Ok(ResidencyAssembly::NeedMore {
+                received: self.buffer.received(),
                 total: key.total,
-                missing: self.missing(),
-            });
+                missing: self.buffer.missing(),
+            }),
+            ChunkAccept::Duplicate { index } => Ok(ResidencyAssembly::Duplicate { index }),
+            ChunkAccept::Complete => {
+                let body = self.buffer.assemble()?;
+                let delta = ResidencyDelta::decode_body(
+                    &body,
+                    ResidencyVersion(key.base),
+                    ResidencyVersion(key.target),
+                    &self.budget,
+                )?;
+                self.buffer.reset();
+                Ok(ResidencyAssembly::Complete(delta))
+            }
         }
-        let body = self.assemble()?;
-        let delta = ResidencyDelta::decode_body(&body, key.base, key.target, &self.budget)?;
-        self.reset();
-        Ok(ResidencyAssembly::Complete(delta))
-    }
-
-    fn assemble(&self) -> Result<Vec<u8>, ResidencyError> {
-        let Some(header) = self.header else {
-            return Err(ResidencyError::UnexpectedEof);
-        };
-        let mut body = Vec::new();
-        body.try_reserve_exact(header.body_bytes)
-            .map_err(|_| ResidencyError::AllocationFailed)?;
-        for index in 1..=header.total {
-            let chunk = self
-                .chunks
-                .get(&index)
-                .ok_or(ResidencyError::UnexpectedEof)?;
-            body.extend_from_slice(&chunk.payload);
-        }
-        if body.len() != header.body_bytes {
-            return Err(ResidencyError::BodyLengthMismatch {
-                expected: header.body_bytes,
-                actual: body.len(),
-            });
-        }
-        let actual = checksum32(&body);
-        if actual != header.body_checksum {
-            return Err(ResidencyError::BodyChecksumMismatch {
-                expected: header.body_checksum,
-                actual,
-            });
-        }
-        Ok(body)
-    }
-
-    fn reset(&mut self) {
-        self.header = None;
-        self.chunks.clear();
-        self.payload_bytes = 0;
     }
 }
 
-fn read_variant(reader: &mut Reader<'_>) -> Result<InstanceVariant, ResidencyError> {
+fn read_variant(reader: &mut ByteReader<'_>) -> Result<InstanceVariant, ResidencyError> {
     let persistent = match reader.u8()? {
         0 => None,
         1 => Some(PersistentId(reader.u128()?)),
@@ -1890,7 +1676,7 @@ fn read_variant(reader: &mut Reader<'_>) -> Result<InstanceVariant, ResidencyErr
     InstanceVariant::new(persistent, tier, overrides).map_err(ResidencyError::Scene)
 }
 
-fn read_sectors(reader: &mut Reader<'_>, count: u16) -> Result<Vec<SectorId>, ResidencyError> {
+fn read_sectors(reader: &mut ByteReader<'_>, count: u16) -> Result<Vec<SectorId>, ResidencyError> {
     let mut sectors = Vec::new();
     sectors
         .try_reserve_exact(usize::from(count))
@@ -1906,7 +1692,10 @@ fn read_sectors(reader: &mut Reader<'_>, count: u16) -> Result<Vec<SectorId>, Re
     Ok(sectors)
 }
 
-fn read_trees(reader: &mut Reader<'_>, count: u16) -> Result<Vec<SceneTreeKey>, ResidencyError> {
+fn read_trees(
+    reader: &mut ByteReader<'_>,
+    count: u16,
+) -> Result<Vec<SceneTreeKey>, ResidencyError> {
     let mut trees = Vec::new();
     trees
         .try_reserve_exact(usize::from(count))
@@ -1917,14 +1706,8 @@ fn read_trees(reader: &mut Reader<'_>, count: u16) -> Result<Vec<SceneTreeKey>, 
     Ok(trees)
 }
 
-fn read_tree(reader: &mut Reader<'_>) -> Result<SceneTreeKey, ResidencyError> {
-    let template = reader.u128()?;
-    let id = reader.u64()?;
-    Ok(tree_key(template, id))
-}
-
-fn tree_key(template: u128, id: u64) -> SceneTreeKey {
-    SceneTreeKey::new(prism_world_persist::TemplateId(template), id)
+fn read_tree(reader: &mut ByteReader<'_>) -> Result<SceneTreeKey, ResidencyError> {
+    Ok(read_tree_key(reader)?)
 }
 
 fn check_sector_order(sectors: &[SectorId]) -> Result<(), ResidencyError> {
@@ -1959,100 +1742,9 @@ fn check_tree_order(trees: &[SceneTreeKey]) -> Result<(), ResidencyError> {
 
 fn put_sector(bytes: &mut Vec<u8>, sector: SectorId) {
     bytes.push(sector.level);
-    put_i64(bytes, sector.x);
-    put_i64(bytes, sector.y);
-    put_i64(bytes, sector.z);
-}
-
-fn put_tree(bytes: &mut Vec<u8>, key: SceneTreeKey) {
-    put_u128(bytes, key.template.0);
-    put_u64(bytes, key.id);
-}
-
-fn put_u16(bytes: &mut Vec<u8>, value: u16) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_u32(bytes: &mut Vec<u8>, value: u32) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(bytes: &mut Vec<u8>, value: u64) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_u128(bytes: &mut Vec<u8>, value: u128) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_i64(bytes: &mut Vec<u8>, value: i64) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Reader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8], ResidencyError> {
-        let end = self
-            .position
-            .checked_add(len)
-            .ok_or(ResidencyError::LengthOverflow)?;
-        let slice = self
-            .bytes
-            .get(self.position..end)
-            .ok_or(ResidencyError::UnexpectedEof)?;
-        self.position = end;
-        Ok(slice)
-    }
-
-    fn u8(&mut self) -> Result<u8, ResidencyError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, ResidencyError> {
-        let mut buffer = [0_u8; 2];
-        buffer.copy_from_slice(self.take(2)?);
-        Ok(u16::from_le_bytes(buffer))
-    }
-
-    fn u32(&mut self) -> Result<u32, ResidencyError> {
-        let mut buffer = [0_u8; 4];
-        buffer.copy_from_slice(self.take(4)?);
-        Ok(u32::from_le_bytes(buffer))
-    }
-
-    fn u64(&mut self) -> Result<u64, ResidencyError> {
-        let mut buffer = [0_u8; 8];
-        buffer.copy_from_slice(self.take(8)?);
-        Ok(u64::from_le_bytes(buffer))
-    }
-
-    fn i64(&mut self) -> Result<i64, ResidencyError> {
-        let mut buffer = [0_u8; 8];
-        buffer.copy_from_slice(self.take(8)?);
-        Ok(i64::from_le_bytes(buffer))
-    }
-
-    fn u128(&mut self) -> Result<u128, ResidencyError> {
-        let mut buffer = [0_u8; 16];
-        buffer.copy_from_slice(self.take(16)?);
-        Ok(u128::from_le_bytes(buffer))
-    }
-
-    fn finish(&self) -> Result<(), ResidencyError> {
-        if self.position == self.bytes.len() {
-            Ok(())
-        } else {
-            Err(ResidencyError::InvalidLength)
-        }
-    }
+    delta_common::put_i64(bytes, sector.x);
+    delta_common::put_i64(bytes, sector.y);
+    delta_common::put_i64(bytes, sector.z);
 }
 
 #[cfg(test)]
