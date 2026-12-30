@@ -644,3 +644,35 @@ GI 的命中点直射来自 `incident_lighting` 打包表，而 `NativeGiInciden
 
 - 上屏本身（`present()` 在测试里直接 `Ok`）与 VSync 行为无覆盖——这在无头环境里不可观测。
 - `warm_native_execution_tables` 硬编码 `RenderRuntimeResource<WgpuInstance>`，包装实例用不了，夹具改为 16 帧预算轮询到 cull 帧出现（首帧冷材料发布会失败，属既有行为）。
+
+## 22. 2026-12-30 检查点（十二）：GI 为什么没有空间变化，以及 P2 的取舍
+
+### 22.1 数据模型决定了 GI 的"分辨率"
+
+GI 的一次 trace 以 `LightingSurfaceInput`（世界位置/法线/albedo/ambient）为单位，而这张表是**每材质一条**：`surface_identity.wesl` 的 `lighting_surface_for_material` 做像素→材质槽的映射，`lighting_gpu.rs` 在准入阶段就拒绝"两个材质映射到同一个 surface"。所以一个只有一种材质的地面，整块地面共享**一个** GI 采样点：屏幕上的 GI 只能是常数，只有材质边界才会出现变化。这不是采样数不够，是数据模型的粒度。
+
+`MAX_LIGHTING_SURFACES = 1024` 与 `MAX_GI_CELLS = 65_536` 现在是两套并存的容量；P1（`b1439ed403`）已经把屏幕 cell 的算术与准入钩子放进去了（`GiCellGrid::for_extent`、`params.gi = [cells_x, cells_y, cell_count, cell_size]`、`gi_cell_build` 标志），但默认 `gi.z == 0`，走旧路径。
+
+### 22.2 P2 的取舍
+
+- **不在 GPU 上生成射线**。trace 的 `rays` 缓冲是 host 构建的（`build_gi_candidates_reference` 与 GPU 侧同构的候选构造都在 CPU），改成 GPU 生成射线等于重写整条 trace 的调度，不是一轮能验证的改动。
+- **不抬 `MAX_HOST_TRACE_RAYS`**（`lighting_trace_gpu.rs:76` 的 65,536，每 view 每帧）。显存不是瓶颈（单 buffer 上限 128 MiB，5 MiB 的量级还有 25 倍余量），真正的硬约束是 host 每帧能构建/评估多少条射线。
+- 因此采用"少 cell、多 ray"：`GI_MAX_RAYS_PER_CELL = 4`，cell 数 ≤ 65,536/4 = 16,384。1080p 落在 K=12（160×90 = 14,400），1440p K=16、4K K=23。cell 变粗带来的块状感由 P3 的双边上采样补。
+- 每 cell 的表面**来自 GBuffer 回读**：一个独立 compute pass 在 cell 中心采样位置 x/y/z（三个 `R32Float`，直接是世界坐标，不需要从深度重建）、法线（`Rgba16Float`）、albedo（`Rgba8UnormSrgb`），写进一张 cell 表；host 用与 cull 溢出计数同一套非阻塞回读把它取回来（一帧延迟，GI temporal 本来是时间累积，可以容忍）。回读失败/尚未完成时**保持上一条**，而不是切回 per-material（切换会造成 GI 数值跳变）。
+
+### 22.3 容量与别名
+
+- cell 记录定在 48 B（位置 + 法线 + albedo + 有效位 + 稳定 id），16,384 cell = 768 KiB，单 buffer 远低于 128 MiB 绑定上限。
+- `GI_HISTORY_SLOT_BYTES` 现为 32（radiance + 世界稳定 id + samples + valid）。cell 是**屏幕空间**键，同一 cell 下一帧可能换了一个表面，所以历史必须再加世界位置守卫（或把量化后的位置并入身份），slot 会从 32 B 涨到 48 B；这是 P2 与 temporal 的交叉点，改之前要先把"相机不动时逐位不变"钉死。
+- 选中的 top-N 与 cell 的对应关系仍是**遍历序前缀**，因此任何 overflow 都必须回退全量循环，不能把前缀当样本集（与 light tree 同一条不变式）。
+
+### 22.4 P3 才是肉眼可见的那一半
+
+cell 表本身不可见：composite 仍按像素读自己 cell 的 `gi`，画面会变成 K×K 的方块。P3 要在 temporal **之后**加一个独立滤波 pass（temporal 是原地读改写，别名会竞态，也会污染 `samples` 语义），composite 改成 4-cell 双线性 + 深度/法线权重（硬门：`|Δz| > 0.05 m` 或 `dot(n_p,n_q) < cos30°` 时权重严格 0）。所以 P2 的验收只能是"数据正确 + 默认关闭逐位不变"，画面改善归 P3。
+
+### 22.5 已知会踩到的四处
+
+- `FrameGraphStages::for_graph` 与 `SurfaceViewGraphStages::assert_contract` 的 `lighting_dispatches` 等式：新增 pass 必须同批加计数器，否则 panic（P1 已经为此加了 `gi_cell_build_passes`）。
+- `ZERO_OUTPUT`/`ZERO_HISTORY` 是 const 数组，容量涨到 MiB 级后必须改成运行时 `zero_fill(len)`。
+- `lighting.rs` 的容量检查从未乘 `MAX_TRACED_VIEWS`，而 `prepare_view_lanes` 不校验就直接建 lane buffer——容量变大后这是第一个漏网点。
+- `GI_TEMPORAL_SHADER_VERSION` 必须在 P2/P3 各抬一次，`reconcile_gi_history_epochs` 会自动把所有 lane 的 history 归零，避免新旧语义混用。
