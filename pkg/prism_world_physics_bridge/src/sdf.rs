@@ -20,6 +20,12 @@ pub use sphere_batch::{
     SdfSphereBatchError, SdfSphereBatchLimits, SdfSphereBatchReport, SdfSphereBody,
     SdfSphereContactBatch,
 };
+mod contact_cache;
+pub use contact_cache::{
+    SdfContactCache, SdfContactCacheError, SdfContactCacheLimits, SdfContactEndTickReport,
+    SdfContactGenerateReport, SdfContactKey, SdfContactMaterial, SdfContactSolveReport,
+    SdfContactSolverConfig, SdfPersistentContact,
+};
 mod rebake;
 pub use rebake::{
     SdfRebakeError, SdfRebakeLimits, SdfRebakePoint, SdfRebakeRegion, SdfRebakeReport,

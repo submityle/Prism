@@ -231,6 +231,24 @@ impl SdfSphereContactBatch {
         &self.spheres
     }
 
+    /// Returns the static world body that owns the SDF surface.
+    #[must_use]
+    pub const fn world_body(&self) -> BodyHandle {
+        self.world_body
+    }
+
+    /// Returns the millimetre offset from world space to SDF physics space.
+    #[must_use]
+    pub const fn physics_origin_mm(&self) -> [i64; 3] {
+        self.physics_origin_mm
+    }
+
+    /// Returns the SDF mip level used for sphere queries.
+    #[must_use]
+    pub const fn mip(&self) -> u8 {
+        self.mip
+    }
+
     /// Returns the configured logical scratch requirement in bytes.
     #[must_use]
     pub const fn required_scratch_bytes(&self) -> usize {
