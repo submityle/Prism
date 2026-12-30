@@ -252,3 +252,36 @@
 
 - `pkg/prism_render_app/tests/lighting_m1_acceptance.rs` 在 HEAD 上 4/4 红，全部是**期望值与现行设计脱节**：去重纹理数仍写 6（现为 8，三张 position 平面各一张独立 `R32Float`）、`assert_target_group` 仍假设 group 1 全是 texture view（现有 13 个 entry，binding 6 是 buffer、7/8 是 HDR/AOV 视图）、且 fixture 从不发布材质（冷帧 `MaterialSnapshotUnavailable` ⇒ 没有 lighting pass ⇒ `target_groups()` 为空）。修复中，判据见 `tests/native_nonempty_lifecycle_acceptance.rs:480-510` 的发布与预热写法。
 - 结论性提醒：`cargo test -p prism_render_app --lib`（1239 用例）一直是本轮的验收口径，`tests/` 下的集成目标不在这条命令里，因此它们会静默腐烂；下一阶段门之一是把集成目标也纳入常规回归。
+
+## 12. 2026-12-30 检查点（四）：forward+ 分块光源剔除、集成测试进入常态
+
+本节记录 many-light 的 GPU 主干与「集成目标也能全绿」这件事，并明确它们的边界。
+
+### 12.1 composite 不再是「每像素遍历全部光源」
+
+- `aadcefcd29` 增加 `prism-lighting-light-cull-compute`：每 **16×16** 像素一块，把**有 range 的 punctual** 光源按块剔除，命中块按「重要性 = 亮度 / max(d², 1e-4)」排序取前 `LIGHT_CULL_TOKEN_CAP = 64`；`256f024ec8` 把它作为 `prism-lighting-light-cull` 图 pass 排在 composite 之前。
+- 布局：**没有新增 storage buffer、没有第五个 bind group**（composite 已用满 4 组，`Limits::baseline()` 的 `max_bind_groups = 4`）。剔除索引写进 group 1 的 `binding 13`：`texture_storage_2d<r32uint, read_write>`，`word = tile * 65 + slot`（slot 0 是计数），cull 写、composite `textureLoad` 读。实测 limit（Apple M2 / Metal）：`max_storage_textures_per_shader_stage = 32`（wgpu 可移植下限 4，当前用 3：HDR、AOV、tile 列表）、`max_storage_buffers_per_shader_stage = 29`（可移植下限 8，composite 仍 8）。
+- 保守性：**不用相机 tile 视锥**，而用 GBuffer position 平面的实际像素 AABB。原因有二：composite 这条缝只带相机 position、没有 view-projection；且引擎有 transmission/subsurface/specular lane，视锥外的光源仍可能贡献。无覆盖像素的 tile 保留全部光源，无法定界（非有限位置）的 tile 直接 `FULL` 回落全量循环。
+- 精确性证据：`punctual_count <= 64` 时**不建 target、不派发 cull pass**（`params.cull.x = 0`），composite 走原循环；`light_cull_composite_path_is_bit_identical_to_the_full_loop` 在真 GPU 上对 9×7 fixture 的全部 63 像素 × 4 通道做 `to_bits()` 比对。
+- 正确性证据：`light_cull_drops_only_lights_below_the_contribution_limit` 用 200 个伪随机灯 × 3 个 tile，断言每个被剔除光源对块内**每个**覆盖像素的贡献 < 1e-6，且所有重要光源都被保留。
+- 本轮抓到的真 bug：cull pass 先注册、composite 后注册，但图调度把 composite 排在 cull 之前 ⇒ composite 读到未写入的 tile word（count = 0）⇒ 65 灯帧退化成「零灯」图像。根因是 `frame.rs` 给 composite 传的是**导入时的原始 handle**（version 0、无生产者），而非 cull pass `write_storage_texture` 铸出的新版本，SSA 调度器因此画不出依赖边。修复前 `gpu = [0.09075928]` vs oracle `[1.1252029]`，修复后 `[1.1240234]`。
+- 边界（必须当作未完成）：**directional 与 area 光源不参与剔除**（前者无限远、后者无 range，都无法证明零贡献），因此 3000 个 area 光源仍是逐像素线性；`RenderFrameStats::light_cull_overflow_tiles` 已声明但未填充（计数器在 GPU 上，host 读回是自愿行为）；窗口呈现路径接了 `light_cull_passes` 计数与断言，但没有窗口帧真跑过 cull；AOV + cull 只有结构性覆盖。
+
+### 12.2 集成目标不再是「静默腐烂」的那一半
+
+- `cargo test -p prism_render_app --tests` 全部二进制的当前数字：`aov_frame_export` 2、`ecs_columns` 18、`ecs_columns_incremental` 16、`ember_graph_compile` 13、`lighting_m1_acceptance` 4、`material_performance_evidence` 6（2 ignored）、`material_texture_view_gpu` 3、`native_draw_evidence` 4、`native_full_frame_acceptance` 1、`native_nonempty_lifecycle_acceptance` 34、`native_particle_full_frame_acceptance` 1、`native_performance_evidence` 3、`native_rhi_probe` 1（1 ignored）、`native_shader_ownership` 1、`offscreen_output` 2、`texture_target_gpu` 1，全部 0 failed；`--lib` 同步 **1291 / 0**。
+- `da70440b5c` 把 `lighting_m1_acceptance` 从 0/4 修到 4/4，顺带把口径改得更严：group 计数从「全局 1 个」改为「**每个被复合的 offscreen target 各 1 个**」，并用 `destroyed_bind_groups` 过滤已退休的 group（探针只记录不删除，旧写法会数到退休 group）；fixture 补了「发布 canonical `BuiltinProgram::Lit` 材质 + 必须有相机」，因为零相机时 `manual_view_position` 是 NaN 且 `target_pass` 静默返回 `None`（`frames_failed` 也是 0）。
+- `c52b5c2e44` 让 registered-output 验收期望 **5** 个 compute dispatch（新增的是 `prism-lighting-gi-temporal-blend`），取证方式是把 `CompletionGate` 扩展为记录 `ComputePipelineId` 与 pass label，逐项比对顺序。
+
+### 12.3 一个真实的产品回归（不是测试债务）
+
+- `c30a133142` 修掉：`fabric_frame::append_native_surface_identity` 用**整帧 items** 去编译一个只含 `SURFACE_IDENTITY_PASS` 的切片，而 `validate_payload` 要求 feature 声明的 payload 被图中某个 pass 引用 ⇒ 只要真实 app 帧含 particle item 且带 surface identity view，图编译必然 `PayloadNotReferenced(PARTICLE_FEATURE_ID)`、帧不提交。修复是把递交项过滤到 `RenderDomain::Surface`（`compile_active` 的文档本来就写明「只递交本切片真实的 import」），编译器契约未放宽（`render_fabric` 217/0 仍守）。
+- 该缺陷自 `44a39963cb`（native particle fabric 相位下放）起存在，暴露方式是新增的 `native_particle_full_frame_acceptance`。
+
+### 12.4 下一阶段门（按顺序）
+
+1. **area 光源进入 tile 剔除**：需要可证明的 epsilon 截断预算（area 无 range，逆平方不为零），并保持「≤ cap 时不派发、输出逐位不变」。
+2. **area 光源阴影的 GPU 实现**：面光源深度图 + PCSS 核，D1 对拍 `shadow_area::area_visibility_reference`。
+3. **light tree 的 GPU twin 与 GI 候选接线**：`visit_budget` 超限时的 fallback 也必须显式（回落 `stochastic::select_tile_lights` 或命中集 exact）。
+4. **GI 命中点的直射能量**：当前 trace 的候选辐射只积分自发光 `Le`（`albedo * Le * cos / π`），命中点的光源直射完全缺失；落点在 `prism_render_architecture::ray_scene::native_material_evaluator`，该目录目前有第三方未提交改动，必须先避让。
+5. **窗口路径的 cull / AOV 覆盖**与 **temporal 降噪**（今天只有按 stable surface id 的 EMA，没有空域降噪）。
