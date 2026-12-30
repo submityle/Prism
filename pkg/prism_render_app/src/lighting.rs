@@ -1048,7 +1048,7 @@ impl ExtractedLightingInputs {
     ) -> GiCandidateAvailability {
         use crate::lighting_gpu::{
             GI_CANDIDATES_PER_SURFACE, GI_CANDIDATE_BUFFER_BYTES, LIGHTING_PARAMS_BYTES,
-            LIGHTING_SURFACE_BUFFER_BYTES, MAX_LIGHTING_SURFACES, OUTPUT_BYTES,
+            GI_HISTORY_BYTES, LIGHTING_SURFACE_BUFFER_BYTES, MAX_LIGHTING_SURFACES, OUTPUT_BYTES,
             TRACE_RADIANCE_BYTES,
         };
         use GiCandidateAvailability::{HostProvided, Missing, Rejected, SoftwareBvhGpu};
@@ -1082,6 +1082,19 @@ impl ExtractedLightingInputs {
         {
             return Rejected(TraceBackendUnavailable);
         }
+        // Every traced view owns its own radiance output and its own history
+        // lane, so the frame's GI footprint is one lane per view plus the shared
+        // tables. Checking only one lane understates the footprint by the view
+        // count, which is the gap `docs/...` §22.5 records: at four views the
+        // lanes alone are 4 x (1 MiB output + 2 MiB history).
+        let gi_lane_bytes = OUTPUT_BYTES.saturating_add(GI_HISTORY_BYTES);
+        // The view ceiling comes from the trace budget the frame graph enforces,
+        // not from a second constant that could drift away from it.
+        let view_lanes = crate::lighting_trace_gpu::GiViewBudget::default().max_views as u64;
+        let gi_frame_bytes = gi_lane_bytes
+            .saturating_mul(view_lanes)
+            .saturating_add(GI_CANDIDATE_BUFFER_BYTES)
+            .saturating_add(LIGHTING_SURFACE_BUFFER_BYTES);
         if [
             GI_CANDIDATE_BUFFER_BYTES,
             LIGHTING_SURFACE_BUFFER_BYTES,
@@ -1089,6 +1102,8 @@ impl ExtractedLightingInputs {
         ]
         .iter()
         .any(|bytes| *bytes > limits.max_storage_buffer_binding_size)
+            || gi_lane_bytes > limits.max_buffer_size
+            || gi_frame_bytes > limits.max_storage_buffer_binding_size
             || LIGHTING_PARAMS_BYTES > limits.max_uniform_buffer_binding_size
             || (self.surfaces.len() as u32).div_ceil(64)
                 > limits.max_compute_workgroups_per_dimension
@@ -1743,7 +1758,13 @@ pub(crate) const GI_TEMPORAL_SAMPLE_CAP: u32 = 8;
 ///
 /// Bumping this discards every accumulated history slot, which is what keeps a
 /// change to the blend from silently mixing two different estimators.
-pub(crate) const GI_TEMPORAL_SHADER_VERSION: u32 = 1;
+///
+/// `2`: the slot's identity stopped being "the material's stable id" and became
+/// "the receiver's (cell's) world-point id". The two are not interchangeable —
+/// a slot accumulated under a material id describes a whole material, one
+/// accumulated under a cell id describes one screen cell's surface — so a v1
+/// history must not be blended by v2.
+pub(crate) const GI_TEMPORAL_SHADER_VERSION: u32 = 2;
 
 /// The history epochs that force a GI history reset.
 ///

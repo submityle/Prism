@@ -58,6 +58,17 @@ const MAX_AREAS: usize = 1024;
 pub(crate) const LIGHTING_QUEUE_DOMAIN: u64 = 0;
 pub(crate) const GI_CANDIDATES_PER_SURFACE: usize = 64;
 pub(crate) const MAX_LIGHTING_SURFACES: usize = 1024;
+/// Largest number of GI surface slots one view may publish.
+///
+/// A GI slot is one *shading receiver*, not one material: with the per-material
+/// mapping it is a material slot ([`MAX_LIGHTING_SURFACES`]), and with the
+/// screen-cell mapping it is a cell of [`GiCellGrid`]. The two capacities are
+/// deliberately separate. A material table is bounded by how many distinct
+/// material surfaces the plan admits (1024, an admission decision), while a cell
+/// table is bounded by what the trace can afford: every cell owns
+/// [`GI_MAX_RAYS_PER_CELL`] rays out of [`MAX_HOST_TRACE_RAYS`], so the real
+/// ceiling is `cell_budget` and [`GiCellGrid::for_extent`] never exceeds it.
+pub(crate) const MAX_GI_SURFACES: usize = MAX_GI_CELLS;
 pub(crate) const INVALID_LIGHTING_SURFACE_INDEX: u32 = u32::MAX;
 const WORKGROUP_SIZE: u32 = 64;
 /// X dimension of the per-target screen-space composite workgroup.
@@ -176,8 +187,9 @@ pub(crate) const LIGHT_CULL_TILE_FORMAT: TextureFormat = TextureFormat::R32Uint;
 pub(crate) const COMPOSITE_SURFACE_DATA_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// The scene-linear HDR format written by the composite.
 pub(crate) const COMPOSITE_HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
-pub(crate) const OUTPUT_BYTES: u64 =
-    (MAX_LIGHTING_SURFACES * core::mem::size_of::<[f32; 4]>()) as u64;
+/// Bytes of one GI radiance slot (`vec4<f32>`).
+pub(crate) const GI_OUTPUT_SLOT_BYTES: u64 = core::mem::size_of::<[f32; 4]>() as u64;
+pub(crate) const OUTPUT_BYTES: u64 = (MAX_GI_SURFACES as u64) * GI_OUTPUT_SLOT_BYTES;
 /// Bytes of one GI temporal history slot.
 ///
 /// The layout mirrors `GI_TEMPORAL_BLEND_WGSL`'s `HistorySlot`: accumulated
@@ -187,8 +199,7 @@ pub(crate) const OUTPUT_BYTES: u64 =
 /// identity `0`, which a real surface can have.
 pub(crate) const GI_HISTORY_SLOT_BYTES: u64 = 32;
 /// Bytes of one view's whole GI history (one slot per lighting surface).
-pub(crate) const GI_HISTORY_BYTES: u64 =
-    (MAX_LIGHTING_SURFACES as u64) * GI_HISTORY_SLOT_BYTES;
+pub(crate) const GI_HISTORY_BYTES: u64 = (MAX_GI_SURFACES as u64) * GI_HISTORY_SLOT_BYTES;
 /// Bytes of the temporal blend parameters.
 pub(crate) const GI_TEMPORAL_PARAM_BYTES: u64 = 16;
 /// Largest number of GI screen cells one view may plan.
@@ -460,9 +471,22 @@ const AREA_LIGHTS_OFFSET: u64 = DIRECTIONAL_BYTES + PUNCTUAL_BYTES;
 pub(crate) const LIGHT_TABLES_BYTES: u64 = DIRECTIONAL_BYTES + PUNCTUAL_BYTES + AREA_BYTES;
 pub(crate) const CAMERA_VIEW_BYTES: u64 = core::mem::size_of::<GpuCameraView>() as u64;
 pub(crate) const LOBE_SAMPLE_BUDGET_BYTES: u64 = 8 * core::mem::size_of::<u32>() as u64;
-const GI_CANDIDATE_BYTES: u64 = (MAX_LIGHTING_SURFACES
-    * GI_CANDIDATES_PER_SURFACE
-    * core::mem::size_of::<LightingGiCandidateInput>()) as u64;
+/// Bytes of one GI candidate record.
+const GI_CANDIDATE_SLOT_BYTES: u64 = core::mem::size_of::<LightingGiCandidateInput>() as u64;
+/// Bytes of the whole candidate table: exactly one host trace budget of records.
+///
+/// The table is sized by the *ray* budget, not by [`MAX_GI_SURFACES`], because
+/// that is what both candidate producers fill. A per-material surface owns
+/// [`GI_CANDIDATES_PER_SURFACE`] candidates and there are at most
+/// [`MAX_LIGHTING_SURFACES`] of them, so the material path fills
+/// `1024 * 64 == MAX_HOST_TRACE_RAYS` records; a screen cell owns
+/// [`GI_MAX_RAYS_PER_CELL`] candidates and `GiCellGrid::for_extent` sizes the grid
+/// from the same budget, so the cell path fills `16_384 * 4 ==
+/// MAX_HOST_TRACE_RAYS` records. Sizing it this way is also what keeps the
+/// binding under `max_storage_buffer_binding_size`: `MAX_GI_SURFACES *
+/// GI_CANDIDATES_PER_SURFACE` records would be 256 MiB, which every device
+/// rejects, while the real table is 4 MiB.
+const GI_CANDIDATE_BYTES: u64 = (MAX_HOST_TRACE_RAYS as u64) * GI_CANDIDATE_SLOT_BYTES;
 pub(crate) const GI_CANDIDATE_BUFFER_BYTES: u64 = GI_CANDIDATE_BYTES;
 pub(crate) const TRACE_RADIANCE_BYTES: u64 = (2_000_000 * core::mem::size_of::<[f32; 4]>()) as u64;
 
@@ -487,7 +511,7 @@ pub(crate) const MATERIAL_LIGHTING_SURFACE_BYTES: u64 =
     (MAX_LIGHTING_SURFACES * core::mem::size_of::<GpuMaterialLightingSurface>()) as u64;
 
 const SURFACE_BYTES: u64 =
-    (MAX_LIGHTING_SURFACES * core::mem::size_of::<GpuLightingSurface>()) as u64;
+    (MAX_GI_SURFACES * core::mem::size_of::<GpuLightingSurface>()) as u64;
 pub(crate) const LIGHTING_SURFACE_BUFFER_BYTES: u64 = SURFACE_BYTES;
 pub(crate) const LIGHTING_PARAMS_BYTES: u64 = PARAM_BYTES;
 
@@ -583,7 +607,51 @@ pub(crate) const MATERIAL_PLAN_ROW_BYTES: u64 =
     (prism_render_material::EXECUTION_PLAN_ROW_WORDS * core::mem::size_of::<u32>()) as u64;
 pub(crate) const MATERIAL_PROGRAM_ROW_BYTES: u64 = (5 * core::mem::size_of::<u32>()) as u64;
 const MATERIAL_PARAMETER_WORD_BYTES: u64 = core::mem::size_of::<u32>() as u64;
-const ZERO_OUTPUT: [u8; OUTPUT_BYTES as usize] = [0; OUTPUT_BYTES as usize];
+/// The only zero bytes this module keeps.
+///
+/// Zeroing used to be a `const [u8; OUTPUT_BYTES]`, which was fine at 16 KiB and
+/// is not at [`MAX_GI_SURFACES`]: a const array that size lands in the binary and
+/// is copied on every use. Instead one bounded chunk is written repeatedly, so
+/// neither a MiB-scale static nor a per-frame allocation exists.
+const ZERO_CHUNK_BYTES: usize = 64 * 1024;
+const ZERO_CHUNK: [u8; ZERO_CHUNK_BYTES] = [0; ZERO_CHUNK_BYTES];
+
+/// Writes `bytes` zeroes at the start of `buffer`, in bounded chunks.
+///
+/// The length is always the *published* extent of the frame, never the buffer
+/// capacity: a per-material frame publishes at most
+/// [`MAX_LIGHTING_SURFACES`] slots, so it zeroes at most
+/// `MAX_LIGHTING_SURFACES * GI_OUTPUT_SLOT_BYTES` — the same bytes it wrote
+/// before the capacity grew — while a cell frame zeroes exactly the slots its
+/// grid admits. Zeroing the capacity instead would add MiB per frame to the
+/// default path, which is the one thing the capacity switch must not do.
+fn zero_fill(
+    queue: &dyn prism_render_driver::RenderQueue,
+    buffer: prism_render_driver::BufferId,
+    bytes: u64,
+) {
+    for (offset, length) in zero_chunks(bytes) {
+        queue.write_buffer(buffer, offset, &ZERO_CHUNK[..length]);
+    }
+}
+
+/// The `(offset, length)` writes [`zero_fill`] issues for `bytes` zeroes.
+///
+/// Split out so the write shape is testable without a device: the properties
+/// that matter are that an empty span issues no write at all, that no write
+/// exceeds [`ZERO_CHUNK_BYTES`] and that the spans tile the range exactly.
+fn zero_chunks(bytes: u64) -> impl Iterator<Item = (u64, usize)> {
+    let mut written = 0_u64;
+    core::iter::from_fn(move || {
+        if written >= bytes {
+            return None;
+        }
+        let chunk = (bytes - written).min(ZERO_CHUNK_BYTES as u64) as usize;
+        let offset = written;
+        written += chunk as u64;
+        Some((offset, chunk))
+    })
+}
 
 const DIRECT_LIGHTING_COMMON_WGSL: &str = r#"
 struct Params {
@@ -806,9 +874,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-/// The number of GI history slots that the CPU zeroes when an epoch invalidates
-/// every surface.
-const ZERO_HISTORY: [u8; GI_HISTORY_BYTES as usize] = [0; GI_HISTORY_BYTES as usize];
+/// Bytes of one GI history slot range that an epoch invalidation clears.
+///
+/// An invalidation cannot know how many slots the *next* frame publishes, and a
+/// stale slot must not survive it, so this is the one place that clears the full
+/// capacity. It runs when an epoch moves, not every frame, which is why it does
+/// not affect the steady-state byte count.
+fn zero_history(queue: &dyn prism_render_driver::RenderQueue, history: prism_render_driver::BufferId) {
+    zero_fill(queue, history, GI_HISTORY_BYTES);
+}
 
 const GI_SHADER: &str = r#"
 struct GiCandidate {
@@ -837,8 +911,12 @@ var<storage, read_write> output: array<vec4<f32>>;
 var<uniform> params: Params;
 @group(0) @binding(2)
 var<storage, read> candidates: array<GiCandidate>;
+// A runtime-sized array, not `array<Surface, 1024>`: a GI slot is a receiver
+// slot, and with the screen-cell mapping one view publishes up to
+// `MAX_GI_SURFACES` of them. The dispatch is bounded by `params.counts.x` and the
+// bind group's declared size, so the length needs no shader-side constant.
 @group(0) @binding(3)
-var<storage, read> surfaces: array<Surface, 1024>;
+var<storage, read> surfaces: array<Surface>;
 
 fn normalize_or(value: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let length_squared = dot(value, value);
@@ -9684,7 +9762,15 @@ where
             0,
             cast_slice(&material_lighting_surfaces),
         );
-        queue.write_buffer(bundle.gi_output, 0, &ZERO_OUTPUT);
+        // Only the slots this frame publishes are cleared: a pixel's GI slot is
+        // always below the published count, so a slot beyond it is never read,
+        // and clearing the capacity would turn a 16 KiB write into a MiB one on
+        // the default path.
+        zero_fill(
+            queue,
+            bundle.gi_output,
+            (staged.surfaces.len() as u64) * GI_OUTPUT_SLOT_BYTES,
+        );
         // Surface count, sample cap, and a clear reset word. Every view blends
         // the same published surface set, so the parameters are frame-global and
         // only the per-view history differs.
@@ -10807,6 +10893,14 @@ where
         I::Device: Send + Sync + 'static,
         I::Queue: FrameSync,
     {
+        // One lane per view, each with its own output and history buffer: the
+        // capacity arithmetic in `lighting::candidate_availability` multiplies
+        // one lane by this same ceiling, so a caller that exceeded it here would
+        // make that check a lie (`docs/...` §22.5).
+        debug_assert!(
+            views.len() <= crate::lighting_trace_gpu::GiViewBudget::default().max_views,
+            "one GI lane per view, at most the trace view ceiling",
+        );
         let bundle = self.bundle.current();
         let device_dyn: Arc<dyn RenderDevice + Send + Sync> = runtime.device_handle();
         let generation = runtime.device_generation();
@@ -10856,7 +10950,10 @@ where
                 OUTPUT_BYTES,
                 BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             ));
-            runtime.queue().write_buffer(output, 0, &ZERO_OUTPUT);
+            // A lane is created before its first frame publishes anything, so
+            // there is no published extent to bound the clear by: this is the
+            // one-shot full-capacity case, and it happens once per lane.
+            zero_fill(runtime.queue(), output, OUTPUT_BYTES);
             let bind_group = device_dyn.create_bind_group(&BindGroupDescriptor {
                 label: Some("lighting-gi-view-bind-group".into()),
                 layout: Some(bundle.gi_layout),
@@ -10871,7 +10968,7 @@ where
                 GI_HISTORY_BYTES,
                 BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             ));
-            runtime.queue().write_buffer(history, 0, &ZERO_HISTORY);
+            zero_history(runtime.queue(), history);
             let blend_bind_group = device_dyn.create_bind_group(&BindGroupDescriptor {
                 label: Some("lighting-gi-temporal-bind-group".into()),
                 layout: Some(bundle.gi_temporal_layout),
@@ -10985,7 +11082,7 @@ where
             let Some(lane) = cache.lanes.get(key) else {
                 continue;
             };
-            runtime.queue().write_buffer(lane.history, 0, &ZERO_HISTORY);
+            zero_history(runtime.queue(), lane.history);
         }
     }
 
@@ -11014,7 +11111,7 @@ where
                 continue;
             };
             if !crate::lighting::gi_history_is_current(epochs, lane.epochs, lane.shader_version) {
-                runtime.queue().write_buffer(lane.history, 0, &ZERO_HISTORY);
+                zero_history(runtime.queue(), lane.history);
             }
             lane.epochs = epochs;
             lane.shader_version = crate::lighting::GI_TEMPORAL_SHADER_VERSION;
