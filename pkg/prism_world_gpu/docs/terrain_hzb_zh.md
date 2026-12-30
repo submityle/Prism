@@ -25,6 +25,13 @@
 `terrain_cull::{GpuTerrainCull::new_with_hzb, dispatch_packed_hzb, terrain_cull_routed_with_hzb}`、
 `text/reference/terrain_hzb.rs` 整数孪生、`text/unit/terrain_hzb.rs` 24 项、
 `text/integration/terrain_hzb_gpu.rs` 6 项（Apple M2 实卡）。
+
+帧计划侧：`src/planet_terrain_hzb.rs`（米制↔深度字换算、逐 tile 矩形、feed、
+帧内计数）与 `planet_terrain_frame::plan_planet_terrain_frame_with_hzb`
+（消费上一帧读回的链，主机角空间金字塔作回退）；既有
+`plan_planet_terrain_frame` / `plan_planet_terrain_frame_occluded` 的签名与行为不变。
+`text/unit/planet_terrain_hzb.rs` 12 项、`text/unit/planet_terrain_hzb_frame.rs` 15 项、
+`text/integration/planet_terrain_hzb_frame_gpu.rs` 3 项（Apple M2 实卡）。
 未实现见「未完成边界」。
 
 ## 布局
@@ -186,12 +193,88 @@ pub fn terrain_cull_routed_with_hzb(
 `TerrainCullHzbLedgers { cull, hzb }`：一次路由两边都要记账，绑在一起传既让调用方
 看得出「这两个计数器必须一起给」，也把参数个数留在可读范围内。
 
+## 帧计划接线（一帧延迟 + 回退）
+
+`planet_terrain_frame` 现在有两个遮挡来源：既有
+`plan_planet_terrain_frame_occluded` 保持原签名与原行为（只吃角空间金字塔），
+新增入口 `plan_planet_terrain_frame_with_hzb(input, residency, frame_index, hzb)`。
+
+`src/planet_terrain_hzb.rs` 是这条接线唯一的胶水：
+
+- `TerrainHzbDepthScale::new(units_per_meter)`：把米制深度换算成链深度字的**唯一**
+  声明。`depth_word` 用 `f64::from(meters) * f64::from(units_per_meter)` 再
+  **向下取整**，对 `<= 0` 与非有限输入返回 0，并把结果钳在
+  `TERRAIN_HZB_DEPTH_FAR - 1`（绝不给空单元哨兵）。
+- `PlanetTerrainHzbTile { tile, min, max, nearest_meters }`：一个 tile 在本帧链里的
+  level-0 cell 闭区间，以及它的**最近**米制深度下界。
+- `PlanetTerrainHzbFeed<'a>`：`chain` + `depth` + `rendered_frame` +
+  `rendered_camera` + `tiles`（按 `TileKey` 升序）+ `host`（主机先验，可缺）。
+- `PlanetTerrainHzbStats { queries, answered, occluded, degraded, level }`：本帧两项
+  可校验信息——`level` 是**产生证明的最细层级**（本帧没有证明时为 `None`），
+  `degraded` 是「因为 HZB 过期/缺失而退回主机先验」的候选数。
+
+### 一帧延迟
+
+链是**上一帧**的深度。`is_fresh_for(frame_index, camera)` 要求
+`rendered_frame.checked_add(1) == Some(frame_index)` 且 `rendered_camera == camera`，
+两个判据都按相等比较：早一帧、晚一帧、跳帧、换相机、计数器回绕全部判 stale。
+不满足就**不查询**（`queries == 0`），每个进入遮挡规则的候选 `degraded += 1`。
+
+### 回退（只可能漏剔）
+
+降级只在「链无法回答」时发生：stale、候选没有矩形、或 `occludes` 找不到能折叠的
+级别。降级后按 `feed.host` 回答；`host` 为 `None` 时**保留**该 tile。
+
+反过来，链一旦回答就**是权威**：链给出 `proved_visible` 时不再问主机先验，即使
+主机先验会剔。这是保守性的核心——两份证据取「更保留」的一侧，而不是取并集。
+主机先验的相机不匹配仍是硬错（`OcclusionCameraMismatch`，调用方矛盾）；链的相机
+不匹配只降级（正常的一帧延迟）。
+
+### 为什么这样换算是保守的
+
+`occludes` 的判据是 `farthest < near_depth`（严格小于）。`near_depth` 由
+`nearest_meters` 换算而来，向下取整保证 `near_depth <= units_per_meter * nearest`：
+
+- 真值落在 `[near, near+1)` 字区间内，取 `near` 只让阈值**更小**，
+  `farthest < near_depth` 更难成立 → 只可能漏剔。
+- 若改成向上取整，一个深度恰好等于阈值的 tile 会被判成「严格更远」而误杀。
+  `text/unit/planet_terrain_hzb.rs::rounding_up_would_cull_a_tile_the_floor_keeps`
+  钉住反例（8.8 → 8 不剔，9 剔），帧级同样有
+  `the_floored_depth_word_is_what_keeps_an_equally_near_tile`。
+- 钳到 `FAR - 1` 而不是 `FAR`：`FAR` 是「这一格没有几何」的哨兵，把真实远深度
+  写成它会与「无几何」混淆；宁可少一位。
+- 矩形本身也是保守的：`min`/`max` 允许放大（覆盖更多格），`occludes` 用 `far` 的
+  max 折叠，放大只会让 `farthest` 更大或不变，仍然不会误剔。
+
+### 预算与不变式
+
+- 每个进入遮挡规则的候选恰好计 1 次 `occlusion_queries`，**与最终由谁回答无关**：
+  降级不会白拿第二次查询。`max_occlusion_queries` 差一即
+  `OcclusionQueryBudgetExceeded { queries, limit }`，拒绝时不产出任何图。
+- 既有不变量不变：`candidates == culled_frustum + culled_distance + culled_lod +
+  culled_occlusion + admitted`（`stats.partitions()`）；`hzb.*` 是纯计数器，不参与分账。
+- 同一输入两遍调用逐字段相同：`tiles` 的二分查找只读，`hzb.level` 取 min 可交换，
+  `feed` 的全部状态都在 `&` 后面。
+- 空帧合法：`candidates` 为空时 `hzb` 全零、0 pass。
+
+### 校验与失败关闭
+
+`plan_frame` 在消费 `feed` 之前先 `validate_hzb_feed`：每项 `is_well_formed()`
+（`min <= max`，`nearest_meters` 有限且非负），`tiles` 严格按 `TileKey` 升序且不重复。
+乱序会让二分查找静默漏格，把「查不到」变成错的结论，所以是硬错
+（`UnsortedHzbTiles` / `DuplicateHzbTile` / `InvalidHzbTile`），不是降级。
+
 ## 验证证据
 
 - `cargo test -p prism_world_gpu --features planet_terrain_rhi --offline`：
-  **544 passed / 0 failed / 29 个 target**（基线 **513 / 28 个 target**，净 +31
-  全部为新增：lib 内 `terrain_hzb` 24 项、集成 target `terrain_hzb_gpu` 7 项）。
-  `PRISM_REQUIRE_GPU=1` 下同一条命令同为 **544 passed / 0 failed**。既有 target 计数未变；
+  **574 passed / 0 failed / 30 个 target**（上一版 **544 / 29 个 target**，本切片
+  净 +30 全部为新增：`planet_terrain_hzb` 12 项、`planet_terrain_hzb_frame` 15 项、
+  集成 target `planet_terrain_hzb_frame_gpu` 3 项）。
+  `PRISM_REQUIRE_GPU=1` 下同一条命令同为 **574 passed / 0 failed**。既有 target 计数未变；
+  对既有代码的改动只有 `src/planet_terrain_frame.rs` 的加法（`stats.hzb`、三个错误
+  变体、新入口，既有字段与两入口语义不变）、`src/lib.rs` 的模块声明与重导出、
+  `Cargo.toml` 的一个新 `[[test]]`；`cargo fmt --check` 与 clippy 对本切片四个文件
+  零诊断。
   `wgsl_compile::terrain_cull_uses_only_integer_arithmetic_and_the_declared_binding_abi`
   随新入口把入口数从 2 改成 3、绑定集从 5 扩到 6（binding 5 只读），其余断言不动。
 - `PRISM_REQUIRE_GPU=1 cargo test ... --features planet_terrain_rhi --offline`
@@ -237,6 +320,29 @@ pub fn terrain_cull_routed_with_hzb(
 - 全整数：两个 naga 门禁（`text/unit/terrain_hzb.rs` 内）断言规约核与 cull 核
   零 f32/f64 标量、零矩阵、零原子、零浮点字面量，且绑定集/入口名/workgroup 与
   Rust 侧常量一致。
+- **证据 7（帧计划：设备链 vs 主机先验）**：Apple M2 / Metal 真机，`[8,8]` 链
+  （第 0 行深度 10，其余 900）经 `GpuTerrainCull::new_with_hzb` +
+  `dispatch_packed_hzb_raw` 写出后读回，四个候选各带一格 level-0 矩形
+  （`near_depth = 300`，`units_per_meter = 1.0`）：帧计划
+  `queries = 4 / answered = 4 / occluded = 2 / degraded = 0 / level = Some(0)`，
+  `culled_occlusion = 2`、`admitted = 2`，且与用 `TerrainHzbChain::build` 在主机上
+  重建的同一条链给出的 `stats` 与 `selection` 逐字段相同
+  （`the_frame_plan_consumes_the_words_a_device_reduction_wrote`）。同一条链规划两遍，
+  `stats` 与 `selection` 全等（`two_plans_from_one_device_chain_are_identical`）。
+- **证据 8（帧计划：过期降级）**：同一条 frame-0 链用来规划 frame 4 →
+  `degraded = 4`、`queries = 0`、`occluded = 0`、`culled_occlusion = 0`、
+  `admitted = 4`；与不带遮挡源的 `plan_planet_terrain_frame` 相比
+  `admitted / draws / command_count / buffer_bytes / selection` 全等，而
+  `occlusion_queries` 后者为 0、前者为 4——降级不解费
+  （`a_stale_device_chain_is_never_trusted`）。单元侧另有「HZB 与 host 先验结论
+  相同」「host 会剔而设备不剔（保守反例）」「设备已证明可见时不采信 host 剔除」
+  「无 host 先验时过期链一个都不剔」四组，见 `text/unit/planet_terrain_hzb_frame.rs`。
+- **证据 9（预算与不变式，帧侧）**：`max_occlusion_queries` 差一即
+  `OcclusionQueryBudgetExceeded { queries: 2, limit: 1 }`，再差一到
+  `{ queries: 1, limit: 0 }`；拒绝走 `Err`，帧计划不做任何写入，与既有 host 路径
+  的失败关闭语义一致。空帧（`candidates` 为空 + 有链）`command_count == 0`、仍然
+  是 0 pass；`stats.partitions()` 在有 feed / 无 feed / 空帧三类新单元测试里都被
+  直接断言。
 
 ## 未完成边界
 
@@ -247,5 +353,13 @@ pub fn terrain_cull_routed_with_hzb(
   格子及其祖先），但增量更新会引入跨帧状态与「何时失效」的判定，留给下一阶段。
 - **多级同时查询未做**。当前查询在第一个「覆盖格数 ≤4」的级别就返回；更聪明的
   做法是比较多个级别的证据强度，但那需要一个代价模型，本阶段不做。
-- **与 `planet_terrain_frame` 的接线未做**。本切片只做到 `terrain_cull_routed_with_hzb`
-  这一层，`plan_planet_terrain_frame_occluded` 仍走角空间金字塔。
+- **不做重投影**。链不按新相机重新投影：换相机即降级，没有「用上一帧的深度重投影
+  到这一帧」的近似。
+- **不做跨帧老化**。只有「恰好上一帧」可用，`frame_index - 1` 之外一律降级；没有
+  多帧混合、没有 TAA 式复用、没有「链最多旧 N 帧仍可信」的松弛。
+- **不做设备侧逐 tile 查询**。判定在主机上对读回的字做，没有再发一次 compute；
+  几十万 tile 时的带宽账还没算。
+- **未利用多级**。每个 tile 用第一个「覆盖格数 ≤4」的级别，`level` 目前只是报告值，
+  还不参与查询预算或 LOD 决策。
+- **矩形由调用方提供**。从 LOD 选择 / 瓦片覆盖直接生成 `feed.tiles` 的那一步在调用
+  方，本模块只校验、不推导。

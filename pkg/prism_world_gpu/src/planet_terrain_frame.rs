@@ -87,6 +87,29 @@
 //! including [`PlanetTerrainFrameStats`]. `selection` is in ascending [`TileKey`]
 //! order, which is exactly the order the lowering records, so the plan's own
 //! ordering *is* the draw order.
+//!
+//! ## Device hierarchical Z
+//!
+//! [`plan_planet_terrain_frame_occluded`] consumes the host angular-space
+//! pyramid. [`plan_planet_terrain_frame_with_hzb`] consumes the previous frame's
+//! device chain instead, through a [`PlanetTerrainHzbFeed`], and keeps the host
+//! pyramid as its fallback:
+//!
+//! * the chain is trusted only when it was rendered for `frame_index - 1` from
+//!   exactly this camera ([`PlanetTerrainHzbFeed::is_fresh_for`]), because its
+//!   cells are screen-space: a stale or differently-projected chain describes a
+//!   different rectangle than the one being tested;
+//! * a candidate the chain cannot answer for — stale chain, no rectangle for its
+//!   tile, or a rectangle no reduction level can fold into few enough cells — is
+//!   counted in [`PlanetTerrainHzbStats::degraded`] and then decided by the host
+//!   prior, or kept when no host prior was supplied;
+//! * an answered query is authoritative for that tile, so a frame never mixes a
+//!   second opinion into one tile's decision.
+//!
+//! Both representations are conservative in the same direction — they cull only
+//! on a depth proof — but their proofs differ, so the device path may keep a tile
+//! the host prior would have culled. That is the documented direction: a kept
+//! tile costs one frame's pixels, a wrongly culled tile costs the world.
 
 use core::fmt;
 use std::vec::Vec;
@@ -95,6 +118,7 @@ use prism_render_driver::{BufferId, Extent3d};
 use prism_render_graph::RenderGraph;
 use prism_world_terrain::{TileEdge, TileKey};
 
+use crate::planet_terrain_hzb::{PlanetTerrainHzbFeed, PlanetTerrainHzbStats};
 use crate::planet_terrain_render_graph::{
     build_planet_terrain_render_graph, planet_outside_frustum, planet_terrain_batch_plan,
     PlanetTerrainDrawStage, PlanetTerrainFrame, PlanetTerrainGraphLimits,
@@ -313,7 +337,20 @@ pub struct PlanetTerrainFrameStats {
     /// Occluder bodies the supplied pyramid was built from; zero without one.
     pub occluders: usize,
     /// Occlusion queries the selection rule spent.
+    ///
+    /// One unit is charged per candidate that reaches the occlusion rule,
+    /// whichever source answers it: the host prior, the device chain, or the
+    /// fallback from the chain to the prior. A device query that the chain cannot
+    /// answer still costs its unit, so a frame cannot buy extra device work by
+    /// degrading.
     pub occlusion_queries: usize,
+    /// What the device hierarchical Z chain contributed to this frame.
+    ///
+    /// All zero on a frame planned without a device chain. A frame with a chain
+    /// reports how many tiles it asked about, how many of those it answered, how
+    /// many it proved hidden, how many fell back to the host prior, and the finest
+    /// level that produced a proof.
+    pub hzb: PlanetTerrainHzbStats,
     /// Candidates admitted by the selection rule, before the seam policy ran.
     pub admitted: usize,
     /// Whether the whole planet was rejected by one frustum plane. When set, no
@@ -458,6 +495,21 @@ pub enum PlanetTerrainFrameError {
         /// Camera supplied by the caller.
         camera: [f32; 3],
     },
+    /// Device HZB tile rectangles were supplied out of ascending [`TileKey`] order.
+    UnsortedHzbTiles {
+        /// Position of the first out-of-order rectangle.
+        index: usize,
+    },
+    /// The same device HZB tile rectangle was supplied twice.
+    DuplicateHzbTile {
+        /// Repeated tile.
+        tile: TileKey,
+    },
+    /// A device HZB tile rectangle or its near depth is malformed.
+    InvalidHzbTile {
+        /// Offending tile.
+        tile: TileKey,
+    },
     /// The underlying graph lowering rejected the selected frame.
     Graph(PlanetTerrainRenderGraphError),
 }
@@ -521,6 +573,17 @@ impl fmt::Display for PlanetTerrainFrameError {
             Self::OcclusionCameraMismatch { pyramid, camera } => write!(
                 f,
                 "planet terrain frame occlusion pyramid was built for camera {pyramid:?} but the frame camera is {camera:?}"
+            ),
+            Self::UnsortedHzbTiles { index } => write!(
+                f,
+                "planet terrain frame device HZB rectangle {index} breaks strictly ascending tile order"
+            ),
+            Self::DuplicateHzbTile { tile } => {
+                write!(f, "planet terrain frame device HZB tile {tile:?} was supplied twice")
+            }
+            Self::InvalidHzbTile { tile } => write!(
+                f,
+                "planet terrain frame device HZB tile {tile:?} has a reversed rectangle or a non-finite near depth"
             ),
             Self::Graph(error) => {
                 write!(f, "planet terrain frame graph lowering failed: {error}")
@@ -625,7 +688,7 @@ pub fn plan_planet_terrain_frame(
     input: &PlanetTerrainFramePlanInput<'_>,
     residency: &TerrainLodMorphResidency,
 ) -> Result<PlanetTerrainFramePlan, PlanetTerrainFrameError> {
-    plan_frame(input, residency, None)
+    plan_frame(input, residency, OcclusionSource::None)
 }
 
 /// Plans one planetary terrain frame with the occlusion rule enabled.
@@ -649,13 +712,100 @@ pub fn plan_planet_terrain_frame_occluded(
     residency: &TerrainLodMorphResidency,
     occlusion: Option<&TerrainOcclusionPyramid>,
 ) -> Result<PlanetTerrainFramePlan, PlanetTerrainFrameError> {
-    plan_frame(input, residency, occlusion)
+    plan_frame(
+        input,
+        residency,
+        occlusion.map_or(OcclusionSource::None, OcclusionSource::Host),
+    )
+}
+
+/// Plans one planetary terrain frame against the previous frame's device chain.
+///
+/// `frame_index` is the frame being planned, and `hzb` is the chain that frame
+/// `frame_index - 1` rendered, read back with
+/// [`crate::terrain_hzb::GpuTerrainHzbChain::readback`] and rebuilt with
+/// [`crate::terrain_hzb::TerrainHzbChain::from_words`]. The per-tile occlusion
+/// decision then comes from that chain, and the host angular-space pyramid in
+/// [`PlanetTerrainHzbFeed::host`] answers whenever the chain cannot.
+///
+/// Passing `None` is exactly [`plan_planet_terrain_frame`]; passing a feed with
+/// no host prior differs from [`plan_planet_terrain_frame_occluded`] only in that
+/// a tile the chain cannot answer for is kept instead of culled.
+///
+/// # Errors
+/// Every error of [`plan_planet_terrain_frame`], plus
+/// [`PlanetTerrainFrameError::OcclusionCameraMismatch`] when the feed's host prior
+/// was built for a different camera than [`PlanetTerrainFramePlanInput::camera`],
+/// [`PlanetTerrainFrameError::UnsortedHzbTiles`],
+/// [`PlanetTerrainFrameError::DuplicateHzbTile`] and
+/// [`PlanetTerrainFrameError::InvalidHzbTile`] for a malformed feed, and
+/// [`PlanetTerrainFrameError::OcclusionQueryBudgetExceeded`] when the frame needs
+/// more queries than [`PlanetTerrainFrameLimits::max_occlusion_queries`].
+///
+/// A chain rendered for another frame or another camera is **not** an error: it
+/// is stale evidence, so every candidate it cannot answer for is counted in
+/// [`PlanetTerrainHzbStats::degraded`] and decided by the host prior.
+pub fn plan_planet_terrain_frame_with_hzb<'a>(
+    input: &PlanetTerrainFramePlanInput<'_>,
+    residency: &TerrainLodMorphResidency,
+    frame_index: u64,
+    hzb: Option<&'a PlanetTerrainHzbFeed<'a>>,
+) -> Result<PlanetTerrainFramePlan, PlanetTerrainFrameError> {
+    plan_frame(
+        input,
+        residency,
+        hzb.map_or(OcclusionSource::None, |feed| OcclusionSource::Device {
+            feed,
+            frame_index,
+        }),
+    )
+}
+
+/// Where a frame's occlusion evidence comes from.
+#[derive(Clone, Copy)]
+enum OcclusionSource<'a> {
+    /// The occlusion rule does not run.
+    None,
+    /// The host angular-space pyramid, built for this frame's camera.
+    Host(&'a TerrainOcclusionPyramid),
+    /// The previous frame's device chain, with the host prior as its fallback.
+    Device {
+        /// The chain, its scale, its rectangles and its host prior.
+        feed: &'a PlanetTerrainHzbFeed<'a>,
+        /// The frame being planned, which the chain must be exactly one behind.
+        frame_index: u64,
+    },
+}
+
+impl OcclusionSource<'_> {
+    /// Whether the occlusion rule runs at all.
+    const fn is_enabled(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Occluder bodies the frame's host prior was built from, if any.
+    fn occluders(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Host(pyramid) => pyramid.occluders(),
+            Self::Device { feed, .. } => feed.host.map_or(0, |host| host.occluders()),
+        }
+    }
+
+    /// The host pyramid this source can fall back to.
+    fn host_prior(&self) -> Option<&TerrainOcclusionPyramid> {
+        match self {
+            Self::None => None,
+            Self::Host(pyramid) => Some(*pyramid),
+            Self::Device { feed, .. } => feed.host,
+        }
+    }
 }
 
 fn plan_frame(
     input: &PlanetTerrainFramePlanInput<'_>,
     residency: &TerrainLodMorphResidency,
-    occlusion: Option<&TerrainOcclusionPyramid>,
+    occlusion: OcclusionSource<'_>,
 ) -> Result<PlanetTerrainFramePlan, PlanetTerrainFrameError> {
     let limits = input.limits;
     if limits.max_draws == 0 {
@@ -676,11 +826,17 @@ fn plan_frame(
     }
     // A pyramid aimed at another viewpoint would cull tiles that are visible
     // from this one, so a stale pyramid is a rejected frame, not a degraded one.
-    if let Some(stale) = occlusion.filter(|pyramid| pyramid.camera() != input.camera) {
-        return Err(PlanetTerrainFrameError::OcclusionCameraMismatch {
-            pyramid: stale.camera(),
-            camera: input.camera,
-        });
+    // A device chain is held to the same camera, but a mismatch there is expected
+    // staleness rather than a contradiction: it degrades instead of rejecting.
+    match &occlusion {
+        OcclusionSource::None => {}
+        OcclusionSource::Host(pyramid) => validate_pyramid_camera(pyramid, input.camera)?,
+        OcclusionSource::Device { feed, .. } => {
+            if let Some(host) = feed.host {
+                validate_pyramid_camera(host, input.camera)?;
+            }
+            validate_hzb_feed(feed)?;
+        }
     }
     validate_candidates(input.candidates)?;
     validate_resident(input.resident)?;
@@ -688,7 +844,7 @@ fn plan_frame(
     let mut stats = PlanetTerrainFrameStats {
         candidates: input.candidates.len(),
         selection_work: input.candidates.len(),
-        occluders: occlusion.map_or(0, TerrainOcclusionPyramid::occluders),
+        occluders: occlusion.occluders(),
         ..PlanetTerrainFrameStats::default()
     };
 
@@ -700,7 +856,7 @@ fn plan_frame(
         return empty_plan(input, stats);
     }
 
-    let intended = select(input, occlusion, &mut stats)?;
+    let intended = select(input, &occlusion, &mut stats)?;
     let intended_draws = intended.len();
     if intended_draws > limits.max_draws {
         return Err(PlanetTerrainFrameError::DrawBudgetExceeded {
@@ -879,7 +1035,7 @@ pub fn planet_terrain_candidate_verdict(
 /// Applies the per-candidate selection rule, returning the admitted tiles.
 fn select(
     input: &PlanetTerrainFramePlanInput<'_>,
-    occlusion: Option<&TerrainOcclusionPyramid>,
+    occlusion: &OcclusionSource<'_>,
     stats: &mut PlanetTerrainFrameStats,
 ) -> Result<Vec<PlanetTerrainSelectedTile>, PlanetTerrainFrameError> {
     let mut selection = Vec::new();
@@ -909,9 +1065,11 @@ fn select(
         }
         let distance_squared = squared_distance(candidate.center, input.camera);
         let surface_distance = surface_distance(distance_squared, candidate.radius);
-        if let Some(pyramid) = occlusion {
-            // The pyramid itself is the budget's first consumer: querying before
-            // charging the count keeps "zero queries" a hard refusal.
+        if occlusion.is_enabled() {
+            // The source itself is the budget's first consumer: charging before
+            // the lookup keeps "zero queries" a hard refusal. One unit is charged
+            // per candidate rather than per lookup, so a degraded candidate cannot
+            // buy a second query for free.
             stats.occlusion_queries += 1;
             if stats.occlusion_queries > input.limits.max_occlusion_queries {
                 return Err(PlanetTerrainFrameError::OcclusionQueryBudgetExceeded {
@@ -919,10 +1077,7 @@ fn select(
                     limit: input.limits.max_occlusion_queries,
                 });
             }
-            if pyramid
-                .occludes(candidate.center, candidate.radius)
-                .occluded
-            {
+            if occluded(occlusion, input.camera, candidate, stats) {
                 stats.culled_occlusion += 1;
                 continue;
             }
@@ -943,6 +1098,110 @@ fn select(
         });
     }
     Ok(selection)
+}
+
+/// Rejects an occlusion pyramid built for a camera other than this frame's.
+fn validate_pyramid_camera(
+    pyramid: &TerrainOcclusionPyramid,
+    camera: [f32; 3],
+) -> Result<(), PlanetTerrainFrameError> {
+    if pyramid.camera() == camera {
+        Ok(())
+    } else {
+        Err(PlanetTerrainFrameError::OcclusionCameraMismatch {
+            pyramid: pyramid.camera(),
+            camera,
+        })
+    }
+}
+
+/// Rejects a device feed whose rectangles cannot be searched or trusted.
+///
+/// The order is what makes [`PlanetTerrainHzbFeed::tile`] a binary search, so a
+/// feed that breaks it is a caller bug and never evidence: an out-of-order list
+/// would silently miss rectangles and turn a "no answer" into a wrong one.
+fn validate_hzb_feed(feed: &PlanetTerrainHzbFeed<'_>) -> Result<(), PlanetTerrainFrameError> {
+    let mut previous: Option<TileKey> = None;
+    for (index, query) in feed.tiles.iter().enumerate() {
+        if !query.is_well_formed() {
+            return Err(PlanetTerrainFrameError::InvalidHzbTile { tile: query.tile });
+        }
+        if let Some(last) = previous {
+            if last == query.tile {
+                return Err(PlanetTerrainFrameError::DuplicateHzbTile { tile: query.tile });
+            }
+            if last > query.tile {
+                return Err(PlanetTerrainFrameError::UnsortedHzbTiles { index });
+            }
+        }
+        previous = Some(query.tile);
+    }
+    Ok(())
+}
+
+/// Returns whether this frame's occlusion source proves `candidate` hidden.
+///
+/// The host path is the free function the pyramid supplies; the device path adds
+/// the audit counters and the fallback, so a caller can always tell from the plan
+/// which evidence decided a tile.
+fn occluded(
+    source: &OcclusionSource<'_>,
+    camera: [f32; 3],
+    candidate: &PlanetTerrainFrameCandidate,
+    stats: &mut PlanetTerrainFrameStats,
+) -> bool {
+    let OcclusionSource::Device { feed, frame_index } = *source else {
+        return host_prior_occludes(source.host_prior(), candidate);
+    };
+    device_occludes(feed, frame_index, camera, candidate, stats)
+}
+
+/// Returns whether the host prior, when present, proves `candidate` hidden.
+fn host_prior_occludes(
+    prior: Option<&TerrainOcclusionPyramid>,
+    candidate: &PlanetTerrainFrameCandidate,
+) -> bool {
+    prior.is_some_and(|pyramid| {
+        pyramid
+            .occludes(candidate.center, candidate.radius)
+            .occluded
+    })
+}
+
+/// Returns whether the device chain proves `candidate` hidden, auditing the path.
+///
+/// A stale chain, a tile with no rectangle and a rectangle no level can fold are
+/// all "the chain cannot answer", which is the only case that consults the host
+/// prior and the only case counted as degraded.
+fn device_occludes(
+    feed: &PlanetTerrainHzbFeed<'_>,
+    frame_index: u64,
+    camera: [f32; 3],
+    candidate: &PlanetTerrainFrameCandidate,
+    stats: &mut PlanetTerrainFrameStats,
+) -> bool {
+    if !feed.is_fresh_for(frame_index, camera) {
+        stats.hzb.degraded += 1;
+        return host_prior_occludes(feed.host, candidate);
+    }
+    let Some(query) = feed.tile(candidate.tile) else {
+        stats.hzb.degraded += 1;
+        return host_prior_occludes(feed.host, candidate);
+    };
+    stats.hzb.queries += 1;
+    let near_depth = feed.depth.depth_word(query.nearest_meters);
+    let verdict = feed.chain.occludes(query.min, query.max, near_depth);
+    let Some(level) = verdict.level else {
+        stats.hzb.degraded += 1;
+        return host_prior_occludes(feed.host, candidate);
+    };
+    stats.hzb.answered += 1;
+    if !verdict.occluded {
+        return false;
+    }
+    stats.hzb.occluded += 1;
+    stats.hzb.level = Some(stats.hzb.level.map_or(level, |used| used.min(level)));
+    true
 }
 
 /// Attaches the resident draw range and byte cost of every selected tile.
@@ -1205,3 +1464,7 @@ fn validate_resident(draws: &[PlanetTerrainTileDraw]) -> Result<(), PlanetTerrai
 #[cfg(test)]
 #[path = "../text/unit/planet_terrain_frame.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../text/unit/planet_terrain_hzb_frame.rs"]
+mod hzb_frame_tests;

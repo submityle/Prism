@@ -242,6 +242,14 @@ pub mod planet_terrain_frame;
 pub use planet_terrain_frame::{planet_terrain_candidate_verdict, PlanetTerrainRejection};
 
 #[cfg(feature = "planet_terrain_rhi")]
+pub mod planet_terrain_hzb;
+
+#[cfg(feature = "planet_terrain_rhi")]
+pub use planet_terrain_hzb::{
+    PlanetTerrainHzbFeed, PlanetTerrainHzbStats, PlanetTerrainHzbTile, TerrainHzbDepthScale,
+};
+
+#[cfg(feature = "planet_terrain_rhi")]
 pub mod terrain_occlusion;
 
 #[cfg(feature = "planet_terrain_rhi")]
