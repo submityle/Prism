@@ -6,7 +6,9 @@
 
 use std::{borrow::Cow, sync::Arc};
 
-use crate::lighting::{LightingGiCandidateInput, LightingMaterialProof, LightingSurfaceInput};
+use crate::lighting::{
+    ExtractedLightingInputs, LightingGiCandidateInput, LightingMaterialProof, LightingSurfaceInput,
+};
 use crate::lighting_gpu::LightingGiCandidateTarget;
 use crate::material::DEFAULT_TEXTURE_HEAP_CAPACITY as MATERIAL_TEXTURE_HEAP_CAPACITY;
 use crate::material::{
@@ -49,6 +51,7 @@ mod resource_lifetime;
 use resource_lifetime::TraceResourceLifetime;
 mod upload_state;
 use upload_state::TraceUploadState;
+mod light_tree_upload;
 mod scene_snapshot;
 use scene_snapshot::NativeSceneCache;
 mod gi_views;
@@ -2297,11 +2300,18 @@ pub struct LightingTraceGpu {
     scene_layout: Option<PackedSceneLayout>,
     evaluator_dummy_vt_page_table: rhi::BufferId,
     evaluator_dummy_vt_config: rhi::BufferId,
+    evaluator_dummy_light_tree: rhi::BufferId,
     evaluator_dummy_vt_atlas: rhi::TextureId,
     evaluator_dummy_vt_atlas_view: rhi::TextureViewId,
     evaluator_dummy_vt_sampler: rhi::SamplerId,
     bindless: bool,
     packed_execution_table: Vec<u32>,
+    /// Latest packed light tree for `light_tree_epoch`'s publication.
+    packed_light_tree: Vec<u32>,
+    /// Publication epoch `packed_light_tree` was built from.
+    light_tree_epoch: Option<u64>,
+    /// Whether `packed_light_tree` is a publishable hierarchy.
+    light_tree_available: bool,
     packed_rays: Vec<u32>,
     allocations: u64,
     scene_uploads: u64,
@@ -2597,16 +2607,24 @@ impl LightingTraceGpu {
         let evaluator_execution_layout =
             device.create_bind_group_layout(&rhi::BindGroupLayoutDescriptor {
                 label: Some("native-gi-material-evaluator-execution-layout".into()),
-                entries: vec![rhi::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: rhi::ShaderStages::COMPUTE,
-                    ty: rhi::BindingType::Buffer {
-                        ty: rhi::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
+                // 0 is the execution table; 1 is the packed light tree, whose
+                // first four words are its own header. The tree binding only
+                // has to be large enough to read that header, so an absent
+                // tree is a sixteen-byte zeroed buffer rather than a missing
+                // binding the pipeline layout would reject.
+                entries: [0, 1]
+                    .into_iter()
+                    .map(|binding| rhi::BindGroupLayoutEntry {
+                        binding,
+                        visibility: rhi::ShaderStages::COMPUTE,
+                        ty: rhi::BindingType::Buffer {
+                            ty: rhi::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: (binding == 1).then_some(16),
+                        },
+                        count: None,
+                    })
+                    .collect(),
             });
         let evaluator_pipeline_layout =
             device.create_pipeline_layout(&rhi::PipelineLayoutDescriptor {
@@ -2631,7 +2649,9 @@ impl LightingTraceGpu {
         };
         let evaluator_shader = device.create_shader_module(&rhi::ShaderModuleDescriptor {
             label: Some("native-gi-material-evaluator".into()),
-            source: rhi::ShaderSource::Wgsl(Cow::Borrowed(evaluator_shader_source)),
+            source: rhi::ShaderSource::Wgsl(Cow::Owned(light_tree_upload::with_light_tree(
+                evaluator_shader_source,
+            ))),
         });
         let evaluator_pipeline = device.create_compute_pipeline(&rhi::ComputePipelineDescriptor {
             label: Some("native-gi-material-evaluator".into()),
@@ -2643,6 +2663,10 @@ impl LightingTraceGpu {
             device.create_buffer(&rhi::BufferDescriptor::new(16, rhi::BufferUsages::STORAGE));
         let evaluator_dummy_vt_config =
             device.create_buffer(&rhi::BufferDescriptor::new(32, rhi::BufferUsages::STORAGE));
+        // "No tree" needs no extra state: a zeroed header has node_count 0 and
+        // select_capacity 0, which is exactly the documented inert header.
+        let evaluator_dummy_light_tree =
+            device.create_buffer(&rhi::BufferDescriptor::new(16, rhi::BufferUsages::STORAGE));
         let evaluator_dummy_vt_atlas = device.create_texture(&rhi::TextureDescriptor {
             label: Some("native-gi-evaluator-disabled-vt-atlas".into()),
             size: rhi::Extent3d {
@@ -2783,14 +2807,38 @@ impl LightingTraceGpu {
             bindless,
             evaluator_dummy_vt_page_table,
             evaluator_dummy_vt_config,
+            evaluator_dummy_light_tree,
             evaluator_dummy_vt_atlas,
             evaluator_dummy_vt_atlas_view,
             evaluator_dummy_vt_sampler,
             packed_rays: Vec::new(),
             packed_execution_table: Vec::new(),
+            packed_light_tree: Vec::new(),
+            light_tree_epoch: None,
+            light_tree_available: false,
             allocations: 0,
             scene_uploads: 0,
         }
+    }
+
+    /// Repacks the published hierarchy when the light scene changes.
+    ///
+    /// The epoch identifies the published light set (see
+    /// [`TraceUploadState::light_tree_written`]), so an unchanged epoch means
+    /// the retained words already describe this publication.
+    ///
+    /// Returns whether `packed_light_tree` holds words worth binding. A
+    /// publication the layout cannot represent (a tree too deep, a non-finite
+    /// extent) binds the zeroed dummy instead: the unpruned loop needs no
+    /// tree, so this degrades to today's shading rather than failing a frame.
+    fn pack_light_tree(&mut self, inputs: &ExtractedLightingInputs) -> bool {
+        if self.light_tree_epoch == Some(inputs.light_scene_epoch) {
+            return self.light_tree_available;
+        }
+        self.light_tree_epoch = Some(inputs.light_scene_epoch);
+        self.light_tree_available =
+            light_tree_upload::pack_scene_lighting(&mut self.packed_light_tree, inputs);
+        self.light_tree_available
     }
 
     fn ensure_evaluator_pipeline(&mut self, response_link: &str) {
@@ -2811,7 +2859,9 @@ impl LightingTraceGpu {
         if self.evaluator_link_source.as_ref() == requested.as_ref() {
             return;
         }
-        let source = native_registered_evaluator_shader_source(&normalized_link, self.bindless);
+        let source = light_tree_upload::with_light_tree(
+            native_registered_evaluator_shader_source(&normalized_link, self.bindless),
+        );
         let shader = self
             .device
             .create_shader_module(&rhi::ShaderModuleDescriptor {
@@ -3112,6 +3162,45 @@ impl LightingTraceGpu {
             } else {
                 (None, 0)
             };
+        // The light tree is packed from the same publication the execution
+        // suffix above was packed from, so one snapshot describes both. When
+        // there is no hierarchy to publish the evaluator keeps its zeroed
+        // dummy, whose header already means "no tree, do not prune".
+        let (light_tree_buffer, light_tree_size_bytes) =
+            if let Some(evaluator) = material_evaluator.as_ref() {
+                let published = match evaluator.incident_lighting.analytic() {
+                    Some(inputs) => self.pack_light_tree(inputs).then_some(inputs.light_scene_epoch),
+                    None => None,
+                };
+                if let Some(epoch) = published {
+                    let tree_size = byte_size(self.packed_light_tree.len(), 4)?;
+                    if tree_size > limit {
+                        return Err(TraceGpuError::StorageBindingLimit);
+                    }
+                    let tree = ensure_resident_buffer_with_usages(
+                        &*self.device,
+                        &mut self.upload.light_tree,
+                        &mut self.upload.retired_buffers,
+                        &mut self.allocations,
+                        tree_size.max(16),
+                        limit,
+                        rhi::BufferUsages::STORAGE | rhi::BufferUsages::COPY_DST,
+                    );
+                    // The hierarchy only changes when the publication does, so
+                    // a slot that still holds this epoch's words stays warm
+                    // while the execution suffix is rewritten every frame.
+                    if self.upload.light_tree_written != Some((tree, epoch)) {
+                        queue.write_buffer(tree, 0, bytemuck::cast_slice(&self.packed_light_tree));
+                        self.upload.light_tree_written = Some((tree, epoch));
+                    }
+                    (tree, tree_size.max(16))
+                } else {
+                    self.upload.light_tree_written = None;
+                    (self.evaluator_dummy_light_tree, 16)
+                }
+            } else {
+                (self.evaluator_dummy_light_tree, 16)
+            };
         let (evaluation_buffer, evaluator_config_buffer) =
             if let Some(evaluator) = material_evaluator.as_ref() {
                 let evaluation_bytes = byte_size(
@@ -3402,19 +3491,23 @@ impl LightingTraceGpu {
             };
             let execution_buffer =
                 execution_table_buffer.expect("execution table was ensured for the evaluator");
-            let execution_buffers = [execution_buffer];
+            let execution_buffers = [execution_buffer, light_tree_buffer];
             // Bind the retained allocation, then delimit the live suffix with
             // its checked counts. A light-count edit within capacity must not
-            // create and retain another bind group every frame.
-            let execution_sizes = [self
-                .upload
-                .execution_table
-                .expect("execution allocation exists")
-                .capacity_bytes];
-            let execution_group = if let Some((group, previous, previous_size)) =
+            // create and retain another bind group every frame. The tree's
+            // bound size is its live packed length, not its capacity, so a
+            // grown allocation still exposes exactly one tree.
+            let execution_sizes = [
+                self.upload
+                    .execution_table
+                    .expect("execution allocation exists")
+                    .capacity_bytes,
+                light_tree_size_bytes,
+            ];
+            let execution_group = if let Some((group, previous, previous_sizes)) =
                 self.upload.evaluator_execution_bind_group
             {
-                if previous == execution_buffers && previous_size == execution_sizes[0] {
+                if previous == execution_buffers && previous_sizes == execution_sizes {
                     group
                 } else {
                     self.upload
@@ -3423,14 +3516,14 @@ impl LightingTraceGpu {
                     let group = self
                         .create_evaluator_execution_bind_group(execution_buffers, execution_sizes);
                     self.upload.evaluator_execution_bind_group =
-                        Some((group, execution_buffers, execution_sizes[0]));
+                        Some((group, execution_buffers, execution_sizes));
                     group
                 }
             } else {
                 let group =
                     self.create_evaluator_execution_bind_group(execution_buffers, execution_sizes);
                 self.upload.evaluator_execution_bind_group =
-                    Some((group, execution_buffers, execution_sizes[0]));
+                    Some((group, execution_buffers, execution_sizes));
                 group
             };
             if let Some(vt) = evaluator.vt.as_ref() {
@@ -3866,8 +3959,8 @@ impl LightingTraceGpu {
 
     fn create_evaluator_execution_bind_group(
         &self,
-        buffers: [rhi::BufferId; 1],
-        sizes: [u64; 1],
+        buffers: [rhi::BufferId; 2],
+        sizes: [u64; 2],
     ) -> rhi::BindGroupId {
         self.device.create_bind_group(&rhi::BindGroupDescriptor {
             label: Some("native-gi-material-evaluator-execution-bind-group".into()),
@@ -4002,6 +4095,7 @@ impl Drop for LightingTraceGpu {
         let buffers = [
             self.evaluator_dummy_vt_page_table,
             self.evaluator_dummy_vt_config,
+            self.evaluator_dummy_light_tree,
         ];
         let (texture, view, sampler) = (
             self.evaluator_dummy_vt_atlas,

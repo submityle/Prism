@@ -45,8 +45,19 @@ pub(super) struct TraceUploadState {
         [u64; 5],
     )>,
     pub(super) retired_evaluator_vt_bind_groups: Vec<rhi::BindGroupId>,
-    pub(super) evaluator_execution_bind_group: Option<(rhi::BindGroupId, [rhi::BufferId; 1], u64)>,
+    pub(super) evaluator_execution_bind_group:
+        Option<(rhi::BindGroupId, [rhi::BufferId; 2], [u64; 2])>,
     pub(super) retired_evaluator_execution_bind_groups: Vec<rhi::BindGroupId>,
+    pub(super) light_tree: Option<ResidentBuffer>,
+    /// Buffer id and publication epoch the packed tree was last written for.
+    ///
+    /// The epoch is a function of the light scene's content upstream
+    /// (`light_scene_epoch` is the extracted scene's own epoch, the same value
+    /// that decides whether the lights are re-extracted at all), so two
+    /// publications with the same epoch cannot describe different light sets.
+    /// A rewrite is therefore only needed when the buffer id or the epoch
+    /// changes, not on every frame.
+    pub(super) light_tree_written: Option<(rhi::BufferId, u64)>,
     pub(super) evaluator_texture_owner: Option<Arc<NativeMaterialTextureBindingOwner>>,
     pub(super) retired_evaluator_texture_owners: Vec<Arc<NativeMaterialTextureBindingOwner>>,
     pub(super) evaluator_vt_leases: Option<MaterialVtLeaseSnapshot>,
@@ -75,6 +86,8 @@ impl TraceUploadState {
             retired_evaluator_vt_bind_groups: Default::default(),
             evaluator_execution_bind_group: Default::default(),
             retired_evaluator_execution_bind_groups: Default::default(),
+            light_tree: Default::default(),
+            light_tree_written: Default::default(),
             evaluator_texture_owner: Default::default(),
             retired_evaluator_texture_owners: Default::default(),
             evaluator_vt_leases: Default::default(),
@@ -93,6 +106,7 @@ impl TraceUploadState {
             self.evaluator_config,
             self.evaluations,
             self.execution_table,
+            self.light_tree,
         ]
         .into_iter()
         .flatten()
@@ -172,6 +186,7 @@ impl Drop for TraceUploadState {
             self.evaluator_config,
             self.evaluations,
             self.execution_table,
+            self.light_tree,
         ]
         .into_iter()
         .flatten()

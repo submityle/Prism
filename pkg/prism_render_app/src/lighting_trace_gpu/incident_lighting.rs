@@ -29,7 +29,19 @@ pub enum NativeGiIncidentLighting<'a> {
     UnitNormalProbe,
 }
 
-impl NativeGiIncidentLighting<'_> {
+impl<'a> NativeGiIncidentLighting<'a> {
+    /// The published sources this snapshot was captured from, when there are
+    /// any. The light tree is packed from the same publication the execution
+    /// suffix is packed from, so both describe one snapshot instead of two.
+    pub(super) fn analytic(self) -> Option<&'a ExtractedLightingInputs> {
+        match self {
+            Self::Analytic(inputs) => Some(inputs),
+            Self::Unavailable => None,
+            #[cfg(test)]
+            Self::UnitNormalProbe => None,
+        }
+    }
+
     pub(super) fn mode(self) -> u32 {
         match self {
             Self::Unavailable => 0,

@@ -696,10 +696,23 @@ fn native_incident_stylized() -> RegisteredStylizedParams {
         native_incident_f32(b+4u),native_incident_f32(b+5u),native_incident_f32(b+6u),native_incident_f32(b+7u),
         native_incident_vec3(b+8u),native_incident_f32(b+11u),native_incident_vec3(b+12u),native_incident_f32(b+15u));
 }
+const NATIVE_INCIDENT_NO_PUNCTUAL: u32 = 0xFFFFFFFFu;
+
+// The light-tree seam. A build that binds a hierarchy replaces both bodies
+// below with the pruning traversal; a build without one keeps these
+// pass-throughs, which report exactly the unpruned counts and indices.
+fn native_incident_selection_count(lighting: RegisteredLightingContext) -> u32 {
+    return lighting.punctual_count;
+}
+fn native_incident_selection_punctual(lighting: RegisteredLightingContext, local: u32) -> u32 {
+    return local;
+}
+
 fn native_incident_context(frame:RegisteredFrame,position:vec3<f32>) -> RegisteredLightingContext {
     var lighting:RegisteredLightingContext;
     lighting.frame=frame;lighting.world_position=position;
     lighting.directional_count=native_incident_directional_count();lighting.punctual_count=native_incident_punctual_count();
+    lighting.punctual_count=native_incident_selection_count(lighting);
     lighting.specular_weight=vec3<f32>(1.0);lighting.environment.exposure=1.0;
     lighting.environment.directional_count=lighting.directional_count;
     lighting.environment.punctual_count=lighting.punctual_count;
@@ -722,7 +735,9 @@ fn registered_light(lighting: RegisteredLightingContext, index: u32) -> Register
         let b=base+index*8u;
         return RegisteredLight(normalize(native_incident_vec3(b)),native_incident_vec3(b+4u),native_incident_f32(b+3u),1.0);
     }
-    let b=base+lighting.directional_count*8u+(index-lighting.directional_count)*20u;
+    let local=native_incident_selection_punctual(lighting,index-lighting.directional_count);
+    if local==NATIVE_INCIDENT_NO_PUNCTUAL {return invalid;}
+    let b=base+lighting.directional_count*8u+local*20u;
     let delta=native_incident_vec3(b)-lighting.world_position;let d2=dot(delta,delta);
     if !finite(d2)||d2<=1e-8 {return invalid;}
     let direction=delta*inverseSqrt(d2);var attenuation=1.0/max(d2,1e-4);
