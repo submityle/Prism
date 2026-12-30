@@ -2,6 +2,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::climate::{apply_coefficient, ClimateField};
+use crate::cryosphere::{drain_coefficient, settle_ratio_with_ice, IceConfig};
 use crate::ecology::EcologyField;
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
@@ -179,6 +180,13 @@ pub struct HydrologyCell {
     pub elevation: i32,
     /// Water volume in fixed integer units.
     pub water: u32,
+    /// Frozen water volume in the same units as [`HydrologyCell::water`].
+    ///
+    /// The phase identity `total = water + ice` holds for every cell: freezing
+    /// moves a volume from the liquid side to the frozen side and thawing moves
+    /// it back, so neither direction creates or destroys water. A cell whose
+    /// ice is zero is exactly the pre-phase cell.
+    pub ice: u32,
     /// Maximum water volume retained by this cell.
     pub capacity: u32,
     /// Permeability in the range 0..=65535.
@@ -191,9 +199,21 @@ impl HydrologyCell {
         Self {
             elevation,
             water,
+            ice: 0,
             capacity,
             permeability,
         }
+    }
+
+    /// Creates a hydrology cell that already holds the given ice volume.
+    pub const fn with_ice(mut self, ice: u32) -> Self {
+        self.ice = ice;
+        self
+    }
+
+    /// Total stored water, `liquid + ice`.
+    pub const fn total_water(self) -> u32 {
+        self.water.saturating_add(self.ice)
     }
 }
 
@@ -366,6 +386,15 @@ pub(crate) struct RouteCoupling<'a> {
     /// on the water this same tick routes, and an event-free sample is the
     /// identity multiplier, which leaves the routed amount untouched.
     pub weather: Option<&'a WeatherField>,
+    /// Water-phase parameters, or `None` when the phase layer is disabled.
+    ///
+    /// Routing reads only the drainage coefficient of the source cell, which is
+    /// derived from the ice that cell held at the *start* of the tick. The
+    /// freeze phase itself runs after transmission, so the phase-to-flow
+    /// feedback is delayed by exactly one tick and cannot close inside the tick
+    /// that uses it. An ice-free cell yields the identity coefficient, which
+    /// leaves the routed amount untouched.
+    pub ice: Option<IceConfig>,
     /// Running total of the water retained by vegetation in this tick.
     pub retained_water: &'a mut u64,
 }
@@ -389,6 +418,30 @@ pub struct ChannelSettle<'a> {
     pub cells: &'a BTreeSet<CellCoord>,
     /// In-channel settle ratio in `0..=65535`.
     pub settle_ratio: u16,
+}
+
+/// Ice-cover substitution applied to one transport phase.
+///
+/// Transport settles a fraction of the carried load at every receiving cell.
+/// Ice locks the surface of a cell, which lowers its carrying capacity, so the
+/// settling fraction of an iced receiving cell is raised by an integer share of
+/// [`IceConfig::settle_gain`] proportional to its ice coverage. The substitution
+/// reads the ice the cell held at the start of the tick, so the phase-to-deposit
+/// feedback is delayed by exactly one tick.
+///
+/// A cell without ice, or a field without any ice at all, keeps the ratio it
+/// would have used without the layer: the empty case is the exact identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IceSettle<'a> {
+    /// Ice coverage of every receiving cell, in `0..=65535`.
+    ///
+    /// The caller samples the coverage from the water and ice volumes the tick
+    /// routed with, so a replay validating the same records samples the same
+    /// shares from its own reconstructed water instead of re-deriving them from
+    /// a field that moved on. A coordinate absent from the map is ice-free.
+    pub coverage: &'a BTreeMap<CellCoord, u16>,
+    /// Fraction of the substitution gain one fully covered cell applies.
+    pub gain: u16,
 }
 
 /// Plans one water-borne transport phase without mutating any field.
@@ -435,6 +488,23 @@ pub fn plan_transport_with_channel(
     config: SedimentConfig,
     channel: Option<ChannelSettle<'_>>,
 ) -> SedimentTransport {
+    plan_transport_with_covers(flow_deltas, voxel_deltas, config, channel, None)
+}
+
+/// Plans one transport phase with an optional in-channel ratio and ice cover.
+///
+/// The rules are those of [`plan_transport_with_channel`], with one further
+/// substitution: the receiving cell of a hop raises its settle ratio by the
+/// integer share of [`IceConfig::settle_gain`] its ice coverage admits. Both
+/// substitutions are pure functions of the start-of-tick state, so replay
+/// derives the same plan from the same records and the same stored ice.
+pub fn plan_transport_with_covers(
+    flow_deltas: &[FlowDelta],
+    voxel_deltas: &[VoxelDelta],
+    config: SedimentConfig,
+    channel: Option<ChannelSettle<'_>>,
+    ice: Option<IceSettle<'_>>,
+) -> SedimentTransport {
     let mut edges = BTreeMap::<CellCoord, CellCoord>::new();
     for flow in flow_deltas {
         edges.insert(flow.from, flow.to);
@@ -474,6 +544,14 @@ pub fn plan_transport_with_channel(
             let settle_ratio = match channel {
                 Some(channel) if channel.cells.contains(&destination) => channel.settle_ratio,
                 _ => config.settle_ratio,
+            };
+            let settle_ratio = match ice {
+                Some(ice) => settle_ratio_with_ice(
+                    settle_ratio,
+                    ice.coverage.get(&destination).copied().unwrap_or(0),
+                    ice.gain,
+                ),
+                None => settle_ratio,
             };
             let settled = carried * u64::from(settle_ratio) / 65_535;
             if settled > 0 {
@@ -847,6 +925,17 @@ impl HydrologyField {
                 .saturating_sub(destination_cell.water)
                 .saturating_sub(incoming.get(&destination).copied().unwrap_or(0));
             let amount = available.min(quarter).min(slope_limit).min(free_space);
+            // Ice locks the surface, so the routed share shrinks by an integer
+            // coefficient derived from the ice this cell held at the start of
+            // the tick. An ice-free cell yields the identity coefficient and
+            // the routed amount is returned untouched.
+            let amount = match coupling.ice {
+                Some(config) => apply_coefficient(
+                    amount,
+                    drain_coefficient(source_cell.water, source_cell.ice, config.lock_gain),
+                ),
+                None => amount,
+            };
             if amount == 0 {
                 if budget.can_take(1, 0) {
                     budget.take(1, 0);

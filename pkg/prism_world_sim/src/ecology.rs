@@ -2,6 +2,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::climate::{apply_coefficient, ClimateField};
+use crate::cryosphere::{ice_suitability_at, IceConfig, SnowField};
 use crate::hydrology::{HydrologyField, NutrientDelta};
 use crate::sim::BudgetLedger;
 use crate::types::{CellCoord, DirtyRegions, Region};
@@ -113,6 +114,18 @@ pub(crate) struct EcologyInputs<'a> {
     pub climate: Option<&'a ClimateField>,
     /// Vegetation sample applied as a growth-gate coefficient.
     pub vegetation: Option<&'a VegetationField>,
+    /// Snow pack applied as a growth-reduction coefficient.
+    ///
+    /// The pack is the one the tick started with, so the reduction cannot
+    /// depend on the growth it reduces. An empty pack reports the identity
+    /// coefficient, which leaves the potential untouched.
+    pub snow: Option<&'a SnowField>,
+    /// Water-phase parameters applied as a growth-reduction coefficient.
+    ///
+    /// The ice side of a cell is not touched by routing, so reading it here
+    /// reads the volume the tick started with. A cell without ice yields the
+    /// identity coefficient.
+    pub ice: Option<IceConfig>,
 }
 
 impl EcologyField {
@@ -217,6 +230,20 @@ impl EcologyField {
             let potential = match inputs.vegetation {
                 Some(field) => apply_coefficient(potential, field.growth_gate_at(coord)),
                 None => potential,
+            };
+            // A snow pack covers the ground and a frozen surface locks it, so
+            // both reduce the growth potential by an integer coefficient. Each
+            // is the exact identity for an empty pack or an ice-free cell.
+            let potential = match inputs.snow {
+                Some(field) => apply_coefficient(potential, field.suitability_at(coord)),
+                None => potential,
+            };
+            let potential = match (inputs.ice, inputs.hydrology.get(coord)) {
+                (Some(config), Some(cell)) => apply_coefficient(
+                    potential,
+                    ice_suitability_at(cell.water, cell.ice, config.suitability_gain),
+                ),
+                _ => potential,
             };
             let crowding_loss = neighbor_average.saturating_sub(cell.biomass) / 32;
             let stress_loss = u32::from(stress) / u32::from(config.stress_divisor);

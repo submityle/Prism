@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 
+use crate::cryosphere::{IceDelta, SnowDelta};
 use crate::ecology::EcologyDelta;
 use crate::hydrology::FlowDelta;
 use crate::sim::SimulationDelta;
@@ -8,7 +9,7 @@ use crate::types::CellCoord;
 use crate::voxel::{FragmentDelta, VoxelDelta};
 
 const MAGIC: [u8; 4] = *b"PWSM";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
 /// Stable binary codec failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +55,8 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
         delta.fragment_deltas.len(),
         delta.flow_deltas.len(),
         delta.ecology_deltas.len(),
+        delta.snow_deltas.len(),
+        delta.ice_deltas.len(),
     ];
     for count in counts {
         u32::try_from(count).map_err(|_| CodecError::CountOverflow)?;
@@ -75,6 +78,13 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
             return Err(CodecError::InvalidRecord);
         }
     }
+    for item in &delta.ice_deltas {
+        if item.before_water.saturating_add(item.before_ice)
+            != item.after_water.saturating_add(item.after_ice)
+        {
+            return Err(CodecError::InvalidRecord);
+        }
+    }
     let mut output = Vec::new();
     output.extend_from_slice(&MAGIC);
     put_u16(&mut output, VERSION);
@@ -83,6 +93,8 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
     put_u32(&mut output, delta.fragment_deltas.len() as u32);
     put_u32(&mut output, delta.flow_deltas.len() as u32);
     put_u32(&mut output, delta.ecology_deltas.len() as u32);
+    put_u32(&mut output, delta.snow_deltas.len() as u32);
+    put_u32(&mut output, delta.ice_deltas.len() as u32);
     for item in &delta.voxel_deltas {
         put_coord(&mut output, item.coord);
         put_u16(&mut output, item.material);
@@ -112,6 +124,23 @@ pub fn encode_delta(delta: &SimulationDelta) -> Result<Vec<u8>, CodecError> {
         put_u16(&mut output, item.moisture);
         put_u16(&mut output, item.stress);
     }
+    for item in &delta.snow_deltas {
+        put_coord(&mut output, item.coord);
+        put_u32(&mut output, item.before_depth_mm);
+        put_u32(&mut output, item.after_depth_mm);
+        put_u32(&mut output, item.accumulated_mm);
+        put_u32(&mut output, item.melted_mm);
+        put_u32(&mut output, item.melt_water);
+    }
+    for item in &delta.ice_deltas {
+        put_coord(&mut output, item.coord);
+        put_u32(&mut output, item.before_water);
+        put_u32(&mut output, item.after_water);
+        put_u32(&mut output, item.before_ice);
+        put_u32(&mut output, item.after_ice);
+        put_u32(&mut output, item.frozen);
+        put_u32(&mut output, item.thawed);
+    }
     Ok(output)
 }
 
@@ -140,10 +169,14 @@ pub fn decode_delta_with_limits(
     let fragment_count = reader.count(32)?;
     let flow_count = reader.count(28)?;
     let ecology_count = reader.count(24)?;
+    let snow_count = reader.count(32)?;
+    let ice_count = reader.count(36)?;
     let total = voxel_count
         .checked_add(fragment_count)
         .and_then(|count| count.checked_add(flow_count))
         .and_then(|count| count.checked_add(ecology_count))
+        .and_then(|count| count.checked_add(snow_count))
+        .and_then(|count| count.checked_add(ice_count))
         .ok_or(CodecError::CountOverflow)?;
     if total > limits.max_records {
         return Err(CodecError::SizeLimit);
@@ -154,6 +187,8 @@ pub fn decode_delta_with_limits(
         fragment_deltas: Vec::with_capacity(fragment_count),
         flow_deltas: Vec::with_capacity(flow_count),
         ecology_deltas: Vec::with_capacity(ecology_count),
+        snow_deltas: Vec::with_capacity(snow_count),
+        ice_deltas: Vec::with_capacity(ice_count),
     };
     for _ in 0..voxel_count {
         let coord = reader.coord()?;
@@ -212,6 +247,43 @@ pub fn decode_delta_with_limits(
             after_biomass,
             moisture,
             stress,
+        });
+    }
+    for _ in 0..snow_count {
+        let coord = reader.coord()?;
+        let before_depth_mm = reader.u32()?;
+        let after_depth_mm = reader.u32()?;
+        let accumulated_mm = reader.u32()?;
+        let melted_mm = reader.u32()?;
+        let melt_water = reader.u32()?;
+        delta.snow_deltas.push(SnowDelta {
+            coord,
+            before_depth_mm,
+            after_depth_mm,
+            accumulated_mm,
+            melted_mm,
+            melt_water,
+        });
+    }
+    for _ in 0..ice_count {
+        let coord = reader.coord()?;
+        let before_water = reader.u32()?;
+        let after_water = reader.u32()?;
+        let before_ice = reader.u32()?;
+        let after_ice = reader.u32()?;
+        let frozen = reader.u32()?;
+        let thawed = reader.u32()?;
+        if before_water.saturating_add(before_ice) != after_water.saturating_add(after_ice) {
+            return Err(CodecError::InvalidRecord);
+        }
+        delta.ice_deltas.push(IceDelta {
+            coord,
+            before_water,
+            after_water,
+            before_ice,
+            after_ice,
+            frozen,
+            thawed,
         });
     }
     if reader.offset != input.len() {
@@ -328,6 +400,7 @@ fn put_coord(output: &mut Vec<u8>, value: CellCoord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cryosphere::{IceDelta, SnowDelta};
     use crate::sim::SimulationDelta;
     use alloc::vec;
 
@@ -361,6 +434,23 @@ mod tests {
                 after_biomass: 5,
                 moisture: 100,
                 stress: 20,
+            }],
+            snow_deltas: vec![SnowDelta {
+                coord: CellCoord::new(0, 0, 0),
+                before_depth_mm: 10,
+                after_depth_mm: 20,
+                accumulated_mm: 15,
+                melted_mm: 5,
+                melt_water: 1,
+            }],
+            ice_deltas: vec![IceDelta {
+                coord: CellCoord::new(0, 0, 0),
+                before_water: 8,
+                after_water: 6,
+                before_ice: 2,
+                after_ice: 4,
+                frozen: 2,
+                thawed: 0,
             }],
         };
         let encoded = encode_delta(&delta).unwrap();

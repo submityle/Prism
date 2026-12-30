@@ -5,12 +5,18 @@ use crate::climate::{
     apply_coefficient, ClimateBudget, ClimateBudgetExceeded, ClimateConfig, ClimateField,
     ClimateRequirement, ANNUAL_PHASE_MDEG, NEUTRAL_COEFFICIENT,
 };
+use crate::cryosphere::{
+    apply_ice, drain_coefficient, ice_coverage, ice_report, ice_suitability_at, plan_ice,
+    plan_snow, snow_protection, snow_report, snow_suitability, CryosphereBudget,
+    CryosphereBudgetExceeded, CryosphereRequirement, IceConfig, IceDelta, IceReport, SnowCell,
+    SnowConfig, SnowDelta, SnowField, SnowReport, SNOW_DENSITY_Q16,
+};
 use crate::ecology::{
     nutrient_after, nutrient_before, EcologyConfig, EcologyDelta, EcologyField, EcologyInputs,
 };
 use crate::hydrology::{
-    plan_transport_with_channel, retained_water, ChannelSettle, FlowDelta, HydrologyField,
-    RouteCoupling, SedimentConfig, SedimentTransport,
+    plan_transport_with_covers, retained_water, ChannelSettle, FlowDelta, HydrologyCell,
+    HydrologyField, IceSettle, RouteCoupling, SedimentConfig, SedimentTransport,
 };
 use crate::river_network::{
     RiverConfig, RiverNetwork, RiverNetworkError, WatershedBudget, WatershedBudgetDimension,
@@ -72,6 +78,23 @@ pub struct TickBudget {
     /// watershed phase that outgrows the tick that owns it;
     /// [`TickBudget::with_watershed_budget`] overrides them explicitly.
     pub watershed: WatershedBudget,
+    /// Admission limits for the snow phase of one tick.
+    ///
+    /// The snow pack is sampled once per tick over the coordinate domain of the
+    /// tick, and the sample is admitted as a whole before the pack or the water
+    /// field is written. [`TickBudget::new`] derives the three limits from
+    /// `work_units` and `output_records`, so a budget can never admit a pack
+    /// that outgrows the tick that owns it; [`TickBudget::with_snow_budget`]
+    /// overrides them explicitly.
+    pub snow: CryosphereBudget,
+    /// Admission limits for the water-phase (ice) stage of one tick.
+    ///
+    /// Freezing and thawing are sampled once per tick after every consumer has
+    /// run, and the sample is admitted as a whole before the water field is
+    /// written. [`TickBudget::new`] derives the three limits from `work_units`
+    /// and `output_records`; [`TickBudget::with_ice_budget`] overrides them
+    /// explicitly.
+    pub ice: CryosphereBudget,
 }
 
 impl TickBudget {
@@ -85,6 +108,8 @@ impl TickBudget {
             climate: ClimateBudget::from_work_units(work_units, output_records),
             vegetation: VegetationBudget::from_work_units(work_units, output_records),
             watershed: WatershedBudget::from_work_units(work_units, output_records),
+            snow: CryosphereBudget::from_work_units(work_units, output_records),
+            ice: CryosphereBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -103,6 +128,8 @@ impl TickBudget {
             climate: ClimateBudget::from_work_units(work_units, output_records),
             vegetation: VegetationBudget::from_work_units(work_units, output_records),
             watershed: WatershedBudget::from_work_units(work_units, output_records),
+            snow: CryosphereBudget::from_work_units(work_units, output_records),
+            ice: CryosphereBudget::from_work_units(work_units, output_records),
         }
     }
 
@@ -123,6 +150,18 @@ impl TickBudget {
         self.watershed = watershed;
         self
     }
+
+    /// Creates a tick budget with explicit snow admission limits.
+    pub const fn with_snow_budget(mut self, snow: CryosphereBudget) -> Self {
+        self.snow = snow;
+        self
+    }
+
+    /// Creates a tick budget with explicit water-phase admission limits.
+    pub const fn with_ice_budget(mut self, ice: CryosphereBudget) -> Self {
+        self.ice = ice;
+        self
+    }
 }
 
 /// Work and output actually consumed by one tick.
@@ -140,6 +179,10 @@ pub struct BudgetUsage {
     pub vegetation: VegetationRequirement,
     /// Watershed units consumed by the event and river phases.
     pub watershed: WatershedRequirement,
+    /// Snow units consumed by the accumulation and melt stage.
+    pub snow: CryosphereRequirement,
+    /// Water-phase units consumed by the freeze and thaw stage.
+    pub ice: CryosphereRequirement,
 }
 
 pub(crate) struct BudgetLedger {
@@ -154,6 +197,13 @@ pub(crate) struct ErosionRates<'a> {
     pub(crate) climate: Option<&'a ClimateField>,
     /// Event erosion multiplier of the tick; an empty layer is the identity.
     pub(crate) weather: Option<&'a WeatherField>,
+    /// Per-cell erosion-protection coefficient of the snow pack.
+    ///
+    /// The pack is the one the tick accumulated and melted, i.e. the pack that
+    /// covers the ground while erosion runs, so the protection can never depend
+    /// on the mass it protects. A coordinate absent from the map reports the
+    /// identity coefficient, which is exactly the uncoupled erosion rate.
+    pub(crate) snow: Option<&'a BTreeMap<CellCoord, u16>>,
 }
 
 impl BudgetLedger {
@@ -167,6 +217,8 @@ impl BudgetLedger {
                 climate: ClimateRequirement::ZERO,
                 vegetation: VegetationRequirement::ZERO,
                 watershed: WatershedRequirement::ZERO,
+                snow: CryosphereRequirement::ZERO,
+                ice: CryosphereRequirement::ZERO,
             },
         }
     }
@@ -211,6 +263,23 @@ pub struct SimulationDelta {
     pub flow_deltas: Vec<FlowDelta>,
     /// Biomass changes.
     pub ecology_deltas: Vec<EcologyDelta>,
+    /// Snow pack changes.
+    ///
+    /// The pack is stateful, so its transition is carried by the delta instead
+    /// of being derived again: replay validates each `before_depth_mm` against
+    /// the stored pack, applies `after_depth_mm`, and credits `melt_water` back
+    /// to the liquid side. Reversal validates `after_depth_mm` and restores
+    /// `before_depth_mm`. An empty list is exactly the pre-snow delta.
+    pub snow_deltas: Vec<SnowDelta>,
+    /// Water-phase changes.
+    ///
+    /// Freezing and thawing are stateful, so both directions are carried by the
+    /// delta. Replay validates `before_water`/`before_ice` against the stored
+    /// cell and applies `after_water`/`after_ice`; reversal validates the after
+    /// pair and restores the before pair. The identity `liquid + ice` is
+    /// invariant across both directions. An empty list is exactly the
+    /// pre-phase delta.
+    pub ice_deltas: Vec<IceDelta>,
 }
 
 /// Result of one deterministic simulation tick.
@@ -260,6 +329,19 @@ pub struct TickReport {
     /// [`SimulationDelta`]: replay extracts the same network from the same
     /// previous-tick state.
     pub river: Option<RiverNetwork>,
+    /// Snow pack after this tick's accumulation and melt, or `None`.
+    ///
+    /// The record reports the accumulated depth, the melted depth, the melt
+    /// water that entered the liquid side, and the closing pack totals. It is
+    /// not part of [`SimulationDelta`]: the transition that produced it is, and
+    /// the totals are recomputed from that transition.
+    pub snow: Option<SnowReport>,
+    /// Water phases after this tick's freeze and thaw, or `None`.
+    ///
+    /// The record reports the frozen and thawed volumes and the closing liquid
+    /// and ice totals, so a caller can assert `liquid + ice` was preserved. It
+    /// is not part of [`SimulationDelta`]: the transition that produced it is.
+    pub ice: Option<IceReport>,
 }
 
 /// Configuration for the simulation owner.
@@ -305,6 +387,20 @@ pub struct WorldSimConfig {
     /// open-surface ratio everywhere, exactly as it did before the network
     /// existed.
     pub river: Option<RiverConfig>,
+    /// Optional deterministic snow pack fed into erosion, runoff and growth.
+    ///
+    /// `None` disables the pack entirely, and accumulation, erosion
+    /// protection, snowmelt supply and the growth reduction then all collapse
+    /// to the identity: the tick is bit-identical to the world without the
+    /// pack. [`SnowConfig::frozen`] keeps the pack stored and reported while
+    /// making every depth zero, which is the same identity by construction.
+    pub snow: Option<SnowConfig>,
+    /// Optional deterministic water phases fed into routing and transport.
+    ///
+    /// `None` disables freezing and thawing entirely. A configured phase with
+    /// zero ratios freezes and thaws nothing, so the ice volume of every cell
+    /// stays zero and the drainage and settle coefficients stay identities.
+    pub ice: Option<IceConfig>,
 }
 
 impl WorldSimConfig {
@@ -328,6 +424,8 @@ impl WorldSimConfig {
                 vegetation: None,
                 weather: None,
                 river: None,
+                snow: None,
+                ice: None,
             })
         }
     }
@@ -361,6 +459,18 @@ impl WorldSimConfig {
         self.river = Some(river);
         self
     }
+
+    /// Enables the deterministic snow pack.
+    pub const fn with_snow(mut self, snow: SnowConfig) -> Self {
+        self.snow = Some(snow);
+        self
+    }
+
+    /// Enables the deterministic water phases.
+    pub const fn with_ice(mut self, ice: IceConfig) -> Self {
+        self.ice = Some(ice);
+        self
+    }
 }
 
 impl Default for WorldSimConfig {
@@ -375,6 +485,8 @@ impl Default for WorldSimConfig {
             vegetation: None,
             weather: None,
             river: None,
+            snow: None,
+            ice: None,
         }
     }
 }
@@ -448,6 +560,30 @@ pub enum SimulationError {
     /// did not fit the integer domain. The tick is rejected before any field
     /// changes.
     RiverNetworkRejected,
+    /// The snow phase needed more than the tick budget admits.
+    ///
+    /// The phase is rejected before any field changes, so a caller that retries
+    /// with a larger [`CryosphereBudget`] observes the same state.
+    SnowBudgetExceeded {
+        /// Budget dimension the snow sample overran.
+        dimension: crate::cryosphere::CryosphereBudgetDimension,
+        /// Units the sample requires.
+        required: u64,
+        /// Units the budget admits.
+        limit: u64,
+    },
+    /// The water-phase stage needed more than the tick budget admits.
+    ///
+    /// The stage is rejected before any field changes, so a caller that retries
+    /// with a larger [`CryosphereBudget`] observes the same state.
+    IceBudgetExceeded {
+        /// Budget dimension the phase sample overran.
+        dimension: crate::cryosphere::CryosphereBudgetDimension,
+        /// Units the sample requires.
+        required: u64,
+        /// Units the budget admits.
+        limit: u64,
+    },
 }
 
 impl From<ClimateBudgetExceeded> for SimulationError {
@@ -487,6 +623,16 @@ impl From<RiverNetworkError> for SimulationError {
             RiverNetworkError::Analysis(_) | RiverNetworkError::CountOverflow => {
                 Self::RiverNetworkRejected
             }
+        }
+    }
+}
+
+impl From<CryosphereBudgetExceeded> for SimulationError {
+    fn from(error: CryosphereBudgetExceeded) -> Self {
+        Self::SnowBudgetExceeded {
+            dimension: error.dimension,
+            required: error.required,
+            limit: error.limit,
         }
     }
 }
@@ -679,6 +825,35 @@ pub enum SimulationApplyError {
     /// A failure there means the receiver diverged from the sender before the
     /// delta was applied, so the delta is refused.
     RiverNetworkRejected,
+    /// A snow record does not describe the stored pack.
+    ///
+    /// Either the stored depth differs from `before_depth_mm`, or the record's
+    /// own accumulation and melt do not add up to `after_depth_mm`.
+    SnowTransitionMismatch {
+        /// Cell whose pack cannot be reproduced.
+        coord: CellCoord,
+        /// Depth the record requires.
+        expected: u32,
+        /// Depth actually stored.
+        actual: u32,
+    },
+    /// Two snow records address the same cell.
+    DuplicateSnowCoordinate(CellCoord),
+    /// A water-phase record does not describe the stored cell.
+    ///
+    /// The record must name the liquid and ice volumes the tick started from,
+    /// and freezing or thawing must move exactly the recorded volume between
+    /// the two phases.
+    IceTransitionMismatch {
+        /// Cell whose phases cannot be reproduced.
+        coord: CellCoord,
+        /// Liquid volume the record requires.
+        expected_water: u32,
+        /// Liquid volume actually stored.
+        actual_water: u32,
+    },
+    /// A pair of water-phase records addresses the same cell more than once.
+    DuplicateIceCoordinate(CellCoord),
 }
 
 /// Deterministic engine-neutral world simulation owner.
@@ -690,6 +865,11 @@ pub struct WorldSim {
     pub hydrology: HydrologyField,
     /// Sparse ecological state.
     pub ecology: EcologyField,
+    /// Sparse snow pack state.
+    ///
+    /// The pack is frozen while [`WorldSimConfig::snow`] is `None`, which keeps
+    /// every depth at zero and makes the whole layer the exact identity.
+    pub snow: SnowField,
     /// Sparse fragments emitted by destructive simulation.
     pub fragments: FragmentField,
     config: WorldSimConfig,
@@ -718,10 +898,14 @@ impl WorldSim {
         {
             return Err(SimulationError::InvalidClimateConfig);
         }
+        // A world without a configured pack stores a frozen one, so the pack
+        // can never accumulate and every depth stays zero.
+        let snow = SnowField::new(config.snow.unwrap_or_else(SnowConfig::frozen));
         Ok(Self {
             voxels: VoxelField::new(),
             hydrology: HydrologyField::new(),
             ecology: EcologyField::new(),
+            snow,
             fragments: FragmentField::new(),
             config,
             tick: 0,
@@ -775,6 +959,8 @@ impl WorldSim {
             || self.config.vegetation.is_some()
             || self.config.weather.is_some()
             || self.config.river.is_some()
+            || self.config.snow.is_some()
+            || self.config.ice.is_some()
         {
             Some(self.clone())
         } else {
@@ -858,12 +1044,68 @@ impl WorldSim {
             )?),
             None => None,
         };
+        // The snow pack of the tick is derived from this tick's climate and from
+        // the pack and water field at the end of the previous tick, and it is
+        // admitted before the tick is published and before any field write. The
+        // pack feeds forward from the climate alone, so it can never depend on
+        // the erosion it protects or on the water its melt joins.
+        let snow_plan = match (self.config.snow, climate.as_ref()) {
+            (Some(config), Some(field)) => Some(plan_snow(
+                config,
+                field,
+                &self.snow,
+                &self.hydrology,
+                self.config.active_region,
+            )),
+            _ => None,
+        };
+        if let Some(plan) = &snow_plan {
+            budget.snow.admit(plan.requirement)?;
+        }
         self.tick = tick;
         let mut ledger = BudgetLedger::new(budget);
         let mut dirty = DirtyRegions::new(budget.dirty_regions);
         let mut delta = SimulationDelta {
             tick: self.tick,
             ..SimulationDelta::default()
+        };
+        let snow = match snow_plan {
+            Some(plan) => {
+                // Melt water is credited to the liquid side of its cell before
+                // routing, so the melt is routable in the tick that produced it
+                // and the water identity stays exact. The credit is clamped by
+                // the cell capacity, which the plan already respected, so the
+                // clamp only guards against rounding.
+                let mut touched: Option<Region> = None;
+                for entry in &plan.entries {
+                    touch(&mut touched, entry.coord);
+                    if entry.melt_water == 0 {
+                        continue;
+                    }
+                    if let Some(cell) = self.hydrology.get(entry.coord) {
+                        self.hydrology.set(
+                            entry.coord,
+                            HydrologyCell {
+                                water: cell
+                                    .water
+                                    .saturating_add(entry.melt_water)
+                                    .min(cell.capacity),
+                                ..cell
+                            },
+                        );
+                    }
+                }
+                self.snow.apply(&plan);
+                // The report describes the pack the tick leaves behind, so it is
+                // sampled after the transition is written.
+                let report = snow_report(&self.snow, &plan);
+                delta.snow_deltas = plan.entries;
+                if let Some(region) = touched {
+                    let _ = dirty.try_insert(region.expand(1));
+                }
+                Some(report)
+            }
+            None => None,
         };
         let mut retained_water = 0u64;
         self.hydrology.route(
@@ -872,6 +1114,7 @@ impl WorldSim {
                 config: self.config.coupling,
                 climate: climate.as_ref(),
                 weather: weather.as_ref(),
+                ice: self.config.ice,
                 retained_water: &mut retained_water,
             },
             self.config.active_region,
@@ -879,6 +1122,16 @@ impl WorldSim {
             &mut dirty,
             &mut delta.flow_deltas,
         );
+        // The protection of each covered cell is read once, before erosion
+        // mutates any field, so the coefficient cannot depend on the mass it
+        // protects and the borrow of the pack stays disjoint from the write.
+        let snow_protection_map = self.config.snow.map(|_| {
+            self.snow
+                .coordinates(None)
+                .into_iter()
+                .map(|coord| (coord, self.snow.protection_at(coord)))
+                .collect::<BTreeMap<CellCoord, u16>>()
+        });
         self.erode(
             self.config.active_region,
             &mut ledger,
@@ -888,6 +1141,7 @@ impl WorldSim {
             ErosionRates {
                 climate: climate.as_ref(),
                 weather: weather.as_ref(),
+                snow: snow_protection_map.as_ref(),
             },
         );
         let coupling = match self.config.coupling {
@@ -899,11 +1153,36 @@ impl WorldSim {
                     }),
                     _ => None,
                 };
-                let mut transport = plan_transport_with_channel(
+                // Ice locks the bed of a receiving cell, so the settling
+                // fraction of that cell grows by an integer share of its ice
+                // coverage. The coverage is sampled once, from the water the
+                // tick routed with and the ice the cell held at the start of
+                // the tick, because the freeze stage runs after transport; an
+                // ice-free world substitutes nothing.
+                let ice_coverage_map = self.config.ice.map(|_| {
+                    self.hydrology
+                        .coordinates(None)
+                        .into_iter()
+                        .filter_map(|coord| {
+                            let cell = self.hydrology.get(coord)?;
+                            let share = ice_coverage(cell.water, cell.ice);
+                            (share > 0).then_some((coord, share))
+                        })
+                        .collect::<BTreeMap<CellCoord, u16>>()
+                });
+                let ice = match (self.config.ice, ice_coverage_map.as_ref()) {
+                    (Some(config), Some(coverage)) => Some(IceSettle {
+                        coverage,
+                        gain: config.settle_gain,
+                    }),
+                    _ => None,
+                };
+                let mut transport = plan_transport_with_covers(
                     &delta.flow_deltas,
                     &delta.voxel_deltas,
                     config,
                     channel,
+                    ice,
                 );
                 transport.retained_water = retained_water;
                 if transport.required_units > ledger.sediment_remaining() {
@@ -924,12 +1203,44 @@ impl WorldSim {
                 hydrology: &self.hydrology,
                 climate: climate.as_ref(),
                 vegetation: vegetation.as_ref(),
+                snow: self.config.snow.map(|_| &self.snow),
+                ice: self.config.ice,
             },
             self.config.active_region,
             &mut ledger,
             &mut dirty,
             &mut delta.ecology_deltas,
         );
+        // Freezing and thawing run last, after every consumer has read the
+        // liquid water and the start-of-tick ice, so the phase feedback closes
+        // over exactly one tick. The plan is admitted as a whole before the
+        // water field is written; a rejected plan restores the pre-tick state
+        // through the rollback snapshot.
+        let ice = match (self.config.ice, climate.as_ref()) {
+            (Some(config), Some(field)) => {
+                let plan = plan_ice(config, field, &self.hydrology, self.config.active_region);
+                budget.ice.admit(plan.requirement).map_err(|error| {
+                    SimulationError::IceBudgetExceeded {
+                        dimension: error.dimension,
+                        required: error.required,
+                        limit: error.limit,
+                    }
+                })?;
+                apply_ice(&plan, &mut self.hydrology);
+                // The report describes the phases the tick leaves behind.
+                let report = ice_report(&self.hydrology, &plan);
+                let mut touched: Option<Region> = None;
+                for entry in &plan.entries {
+                    touch(&mut touched, entry.coord);
+                }
+                if let Some(region) = touched {
+                    let _ = dirty.try_insert(region.expand(1));
+                }
+                delta.ice_deltas = plan.entries;
+                Some(report)
+            }
+            _ => None,
+        };
         let mut usage = ledger.usage();
         if let Some(field) = &climate {
             usage.climate = field.requirement();
@@ -945,6 +1256,12 @@ impl WorldSim {
                     .as_ref()
                     .map_or(WatershedRequirement::ZERO, RiverNetwork::requirement),
             );
+        usage.snow = snow
+            .as_ref()
+            .map_or(CryosphereRequirement::ZERO, |report| report.requirement);
+        usage.ice = ice
+            .as_ref()
+            .map_or(CryosphereRequirement::ZERO, |report| report.requirement);
         Ok(TickReport {
             delta,
             dirty_regions: dirty.into_vec(),
@@ -954,6 +1271,8 @@ impl WorldSim {
             vegetation,
             weather,
             river,
+            snow,
+            ice,
         })
     }
 
@@ -1035,6 +1354,54 @@ impl WorldSim {
             None => None,
         };
 
+        // Snow is stateful, so its transition is validated against the stored
+        // pack and its melt water is reconstructed from the record instead of
+        // from a second copy of the field. A record whose stored depth or whose
+        // own accumulation and melt do not close the transition is refused.
+        let mut snow_coordinates = BTreeSet::new();
+        let mut snow_after = BTreeMap::<CellCoord, u32>::new();
+        let mut melt_supply = BTreeMap::<CellCoord, u32>::new();
+        for entry in &delta.snow_deltas {
+            if !snow_coordinates.insert(entry.coord) {
+                return Err(SimulationApplyError::DuplicateSnowCoordinate(entry.coord));
+            }
+            let stored = self.snow.depth_at(entry.coord);
+            if stored != entry.before_depth_mm {
+                return Err(SimulationApplyError::SnowTransitionMismatch {
+                    coord: entry.coord,
+                    expected: entry.before_depth_mm,
+                    actual: stored,
+                });
+            }
+            let closed = entry
+                .before_depth_mm
+                .saturating_add(entry.accumulated_mm)
+                .saturating_sub(entry.melted_mm);
+            if closed != entry.after_depth_mm {
+                return Err(SimulationApplyError::SnowTransitionMismatch {
+                    coord: entry.coord,
+                    expected: entry.after_depth_mm,
+                    actual: closed,
+                });
+            }
+            snow_after.insert(entry.coord, entry.after_depth_mm);
+            if entry.melt_water > 0 {
+                let cell = self
+                    .hydrology
+                    .get(entry.coord)
+                    .ok_or(SimulationApplyError::MissingHydrologyCell(entry.coord))?;
+                // The sender credited the melt before routing and could not
+                // exceed the cell capacity, so the replay rebuilds the same
+                // effective supply from the same headroom.
+                let supplied = entry
+                    .melt_water
+                    .min(cell.capacity.saturating_sub(cell.water));
+                if supplied > 0 {
+                    melt_supply.insert(entry.coord, supplied);
+                }
+            }
+        }
+
         let mut flow_adjustments = BTreeMap::<CellCoord, i64>::new();
         let mut flow_sources = BTreeSet::new();
         let mut outgoing = BTreeMap::<CellCoord, u32>::new();
@@ -1063,8 +1430,12 @@ impl WorldSim {
             self.hydrology
                 .get(flow.to)
                 .ok_or(SimulationApplyError::MissingHydrologyCell(flow.to))?;
+            let melted_in = melt_supply.get(&flow.from).copied().unwrap_or(0);
             let source_water = i64::from(source.water)
-                .checked_sub(i64::from(outgoing.get(&flow.from).copied().unwrap_or(0)))
+                .checked_add(i64::from(melted_in))
+                .and_then(|value| {
+                    value.checked_sub(i64::from(outgoing.get(&flow.from).copied().unwrap_or(0)))
+                })
                 .ok_or(SimulationApplyError::ArithmeticOverflow)?;
             if source_water < i64::from(flow.amount) {
                 return Err(SimulationApplyError::WaterUnderflow {
@@ -1123,11 +1494,24 @@ impl WorldSim {
             let slope_limit = downhill
                 .saturating_add(1)
                 .saturating_add(u32::from(source.permeability) / 16);
+            let melted_to = melt_supply.get(&flow.to).copied().unwrap_or(0);
             let free_space = expected_destination_cell
                 .capacity
                 .saturating_sub(expected_destination_cell.water)
+                .saturating_sub(melted_to)
                 .saturating_sub(incoming.get(&flow.to).copied().unwrap_or(0));
             let expected_amount = available.min(quarter).min(slope_limit).min(free_space);
+            let expected_amount = match self.config.ice {
+                Some(config) => apply_coefficient(
+                    expected_amount,
+                    drain_coefficient(
+                        source.water.saturating_add(melted_in),
+                        source.ice,
+                        config.lock_gain,
+                    ),
+                ),
+                None => expected_amount,
+            };
             if flow.amount != expected_amount {
                 return Err(SimulationApplyError::FlowTransitionMismatch {
                     from: flow.from,
@@ -1148,6 +1532,12 @@ impl WorldSim {
             let incoming = i64::from(flow.amount);
             adjust_water(&mut flow_adjustments, flow.from, -incoming)?;
             adjust_water(&mut flow_adjustments, flow.to, incoming)?;
+        }
+        // The melt water the sender credited before routing is part of the same
+        // water arithmetic, so it joins the accumulating adjustment and every
+        // later stage reads the water the tick actually routed with.
+        for (coord, water) in &melt_supply {
+            adjust_water(&mut flow_adjustments, *coord, i64::from(*water))?;
         }
 
         let mut voxel_coordinates = BTreeSet::new();
@@ -1209,6 +1599,22 @@ impl WorldSim {
                     Some(field) => field.erosion_at(voxel.coord).apply(removable).min(payable),
                     None => removable,
                 };
+                // The pack that covered the ground during the tick is the one the
+                // records carry, so the protection is rebuilt from the planned
+                // depth and falls back to the stored depth for an uncovered cell.
+                let removable = match self.config.snow {
+                    Some(config) => apply_coefficient(
+                        removable,
+                        snow_protection(
+                            snow_after
+                                .get(&voxel.coord)
+                                .copied()
+                                .unwrap_or_else(|| self.snow.depth_at(voxel.coord)),
+                            config.protection_gain,
+                        ),
+                    ),
+                    None => removable,
+                };
                 let expected_removed = current
                     .mass
                     .min(removable)
@@ -1259,11 +1665,38 @@ impl WorldSim {
                 }),
                 _ => None,
             };
-            let transport = plan_transport_with_channel(
+            // The coverage of a receiving cell is rebuilt from the water the
+            // replay reconstructed and the ice the cell held at the start of the
+            // tick, which is exactly what the sender's transport read.
+            let ice_coverage_map = self.config.ice.map(|_| {
+                self.hydrology
+                    .coordinates(None)
+                    .into_iter()
+                    .filter_map(|coord| {
+                        let cell = self.hydrology.get(coord)?;
+                        let water = adjusted_water(
+                            cell.water,
+                            flow_adjustments.get(&coord).copied().unwrap_or(0),
+                        )
+                        .ok()?;
+                        let share = ice_coverage(u32::try_from(water).ok()?, cell.ice);
+                        (share > 0).then_some((coord, share))
+                    })
+                    .collect::<BTreeMap<CellCoord, u16>>()
+            });
+            let ice = match (self.config.ice, ice_coverage_map.as_ref()) {
+                (Some(config), Some(coverage)) => Some(IceSettle {
+                    coverage,
+                    gain: config.settle_gain,
+                }),
+                _ => None,
+            };
+            let transport = plan_transport_with_covers(
                 &delta.flow_deltas,
                 &delta.voxel_deltas,
                 config,
                 channel,
+                ice,
             );
             for nutrient in &transport.nutrients {
                 if let Some(cell) = self.ecology.get(nutrient.coord) {
@@ -1360,6 +1793,36 @@ impl WorldSim {
                 Some(field) => apply_coefficient(potential, field.growth_gate_at(ecology.coord)),
                 None => potential,
             };
+            // The pack the sender grew against is the one the records carry, and
+            // the ice side is the volume the cell held at the start of the tick.
+            let potential = match self.config.snow {
+                Some(config) => apply_coefficient(
+                    potential,
+                    snow_suitability(
+                        snow_after
+                            .get(&ecology.coord)
+                            .copied()
+                            .unwrap_or_else(|| self.snow.depth_at(ecology.coord)),
+                        config.suitability_gain,
+                    ),
+                ),
+                None => potential,
+            };
+            let potential = match (self.config.ice, self.hydrology.get(ecology.coord)) {
+                (Some(config), Some(cell)) => {
+                    let water = adjusted_water(
+                        cell.water,
+                        flow_adjustments.get(&ecology.coord).copied().unwrap_or(0),
+                    )?;
+                    let water = u32::try_from(water)
+                        .map_err(|_| SimulationApplyError::ArithmeticOverflow)?;
+                    apply_coefficient(
+                        potential,
+                        ice_suitability_at(water, cell.ice, config.suitability_gain),
+                    )
+                }
+                _ => potential,
+            };
             let crowding_loss = neighbor_average.saturating_sub(current.biomass) / 32;
             let stress_loss = u32::from(stress) / u32::from(self.config.ecology.stress_divisor);
             let growth = potential.min(current.capacity.saturating_sub(current.biomass));
@@ -1376,6 +1839,56 @@ impl WorldSim {
             }
         }
 
+        // The water phase is validated last because it reads the liquid volume
+        // the tick ended routing with, which is only known once every water
+        // adjustment is accumulated. Freezing and thawing move exactly the
+        // recorded volume between the phases, so `liquid + ice` is invariant.
+        let mut ice_coordinates = BTreeSet::new();
+        for entry in &delta.ice_deltas {
+            if !ice_coordinates.insert(entry.coord) {
+                return Err(SimulationApplyError::DuplicateIceCoordinate(entry.coord));
+            }
+            let cell = self
+                .hydrology
+                .get(entry.coord)
+                .ok_or(SimulationApplyError::MissingHydrologyCell(entry.coord))?;
+            let liquid = adjusted_water(
+                cell.water,
+                flow_adjustments.get(&entry.coord).copied().unwrap_or(0),
+            )?;
+            let liquid =
+                u32::try_from(liquid).map_err(|_| SimulationApplyError::ArithmeticOverflow)?;
+            if liquid != entry.before_water || cell.ice != entry.before_ice {
+                return Err(SimulationApplyError::IceTransitionMismatch {
+                    coord: entry.coord,
+                    expected_water: entry.before_water,
+                    actual_water: liquid,
+                });
+            }
+            if (entry.frozen == 0) == (entry.thawed == 0) {
+                return Err(SimulationApplyError::IceTransitionMismatch {
+                    coord: entry.coord,
+                    expected_water: entry.before_water,
+                    actual_water: liquid,
+                });
+            }
+            let closed_water = entry
+                .before_water
+                .saturating_add(entry.thawed)
+                .saturating_sub(entry.frozen);
+            let closed_ice = entry
+                .before_ice
+                .saturating_add(entry.frozen)
+                .saturating_sub(entry.thawed);
+            if closed_water != entry.after_water || closed_ice != entry.after_ice {
+                return Err(SimulationApplyError::IceTransitionMismatch {
+                    coord: entry.coord,
+                    expected_water: entry.after_water,
+                    actual_water: closed_water,
+                });
+            }
+        }
+
         for (coord, adjustment) in flow_adjustments {
             let cell = self
                 .hydrology
@@ -1385,6 +1898,19 @@ impl WorldSim {
             let water = adjusted_water(cell.water, adjustment)?;
             cell.water =
                 u32::try_from(water).map_err(|_| SimulationApplyError::ArithmeticOverflow)?;
+        }
+        for entry in &delta.ice_deltas {
+            if let Some(cell) = self.hydrology.cells_mut().get_mut(&entry.coord) {
+                cell.water = entry.after_water;
+                cell.ice = entry.after_ice;
+            }
+        }
+        for entry in &delta.snow_deltas {
+            self.snow.set(SnowCell::new(
+                entry.coord,
+                entry.after_depth_mm,
+                SNOW_DENSITY_Q16,
+            ));
         }
         for voxel in &delta.voxel_deltas {
             let current = self
@@ -1540,6 +2066,85 @@ impl WorldSim {
             adjust_water(&mut water_adjustments, voxel.coord, i64::from(water_cost))?;
         }
 
+        // The phase change and the melt the tick credited are part of the same
+        // water arithmetic as the flows, so reversing them here restores the
+        // liquid volume the tick started from in a single pass. `liquid + ice`
+        // is invariant across a phase change, and the melt only ever moved a
+        // volume the pack record carries, so neither can invent water.
+        let mut ice_coordinates = BTreeSet::new();
+        for entry in &delta.ice_deltas {
+            if !ice_coordinates.insert(entry.coord) {
+                return Err(SimulationApplyError::DuplicateIceCoordinate(entry.coord));
+            }
+            let cell = self
+                .hydrology
+                .get(entry.coord)
+                .ok_or(SimulationApplyError::MissingHydrologyCell(entry.coord))?;
+            if cell.water != entry.after_water || cell.ice != entry.after_ice {
+                return Err(SimulationApplyError::IceTransitionMismatch {
+                    coord: entry.coord,
+                    expected_water: entry.after_water,
+                    actual_water: cell.water,
+                });
+            }
+            if (entry.frozen == 0) == (entry.thawed == 0) {
+                return Err(SimulationApplyError::IceTransitionMismatch {
+                    coord: entry.coord,
+                    expected_water: entry.after_water,
+                    actual_water: cell.water,
+                });
+            }
+            let closed_water = entry
+                .before_water
+                .saturating_add(entry.thawed)
+                .saturating_sub(entry.frozen);
+            let closed_ice = entry
+                .before_ice
+                .saturating_add(entry.frozen)
+                .saturating_sub(entry.thawed);
+            if closed_water != entry.after_water || closed_ice != entry.after_ice {
+                return Err(SimulationApplyError::IceTransitionMismatch {
+                    coord: entry.coord,
+                    expected_water: entry.after_water,
+                    actual_water: closed_water,
+                });
+            }
+            let shift = i64::from(entry.frozen) - i64::from(entry.thawed);
+            adjust_water(&mut water_adjustments, entry.coord, shift)?;
+        }
+        let mut snow_coordinates = BTreeSet::new();
+        for entry in &delta.snow_deltas {
+            if !snow_coordinates.insert(entry.coord) {
+                return Err(SimulationApplyError::DuplicateSnowCoordinate(entry.coord));
+            }
+            let stored = self.snow.depth_at(entry.coord);
+            if stored != entry.after_depth_mm {
+                return Err(SimulationApplyError::SnowTransitionMismatch {
+                    coord: entry.coord,
+                    expected: entry.after_depth_mm,
+                    actual: stored,
+                });
+            }
+            let closed = entry
+                .after_depth_mm
+                .saturating_sub(entry.accumulated_mm)
+                .saturating_add(entry.melted_mm);
+            if closed != entry.before_depth_mm {
+                return Err(SimulationApplyError::SnowTransitionMismatch {
+                    coord: entry.coord,
+                    expected: entry.before_depth_mm,
+                    actual: closed,
+                });
+            }
+            if entry.melt_water != 0 {
+                adjust_water(
+                    &mut water_adjustments,
+                    entry.coord,
+                    -i64::from(entry.melt_water),
+                )?;
+            }
+        }
+
         let mut fragment_keys = BTreeSet::new();
         for fragment in &delta.fragment_deltas {
             if fragment.mass == 0 {
@@ -1604,11 +2209,44 @@ impl WorldSim {
                 }),
                 _ => None,
             };
-            let transport = plan_transport_with_channel(
+            // The sender's transport read the ice each cell held at the start of
+            // the tick, which the phase records carry; a cell without a record
+            // never changed phase, so its stored ice is that same volume.
+            let ice_by_coord = delta
+                .ice_deltas
+                .iter()
+                .map(|entry| (entry.coord, (entry.before_water, entry.before_ice)))
+                .collect::<BTreeMap<CellCoord, (u32, u32)>>();
+            let ice_coverage_map = self.config.ice.map(|_| {
+                self.hydrology
+                    .coordinates(None)
+                    .into_iter()
+                    .filter_map(|coord| {
+                        let (water, ice) = match ice_by_coord.get(&coord) {
+                            Some(pair) => *pair,
+                            None => {
+                                let cell = self.hydrology.get(coord)?;
+                                (cell.water, cell.ice)
+                            }
+                        };
+                        let share = ice_coverage(water, ice);
+                        (share > 0).then_some((coord, share))
+                    })
+                    .collect::<BTreeMap<CellCoord, u16>>()
+            });
+            let ice = match (self.config.ice, ice_coverage_map.as_ref()) {
+                (Some(config), Some(coverage)) => Some(IceSettle {
+                    coverage,
+                    gain: config.settle_gain,
+                }),
+                _ => None,
+            };
+            let transport = plan_transport_with_covers(
                 &delta.flow_deltas,
                 &delta.voxel_deltas,
                 config,
                 channel,
+                ice,
             );
             for nutrient in &transport.nutrients {
                 let Some(cell) = self.ecology.get(nutrient.coord) else {
@@ -1646,6 +2284,22 @@ impl WorldSim {
                 .ok_or(SimulationApplyError::MissingHydrologyCell(coord))?;
             cell.water = u32::try_from(adjusted_water(cell.water, adjustment)?)
                 .map_err(|_| SimulationApplyError::ArithmeticOverflow)?;
+        }
+        // The ice side is restored from the record once every water adjustment
+        // above has been folded in; the liquid side is already back at its
+        // pre-tick value, because the phase shift was one of those adjustments
+        // and `liquid + ice` never changed across the phase change itself.
+        for entry in &delta.ice_deltas {
+            if let Some(cell) = self.hydrology.cells_mut().get_mut(&entry.coord) {
+                cell.ice = entry.before_ice;
+            }
+        }
+        for entry in &delta.snow_deltas {
+            self.snow.set(SnowCell::new(
+                entry.coord,
+                entry.before_depth_mm,
+                SNOW_DENSITY_Q16,
+            ));
         }
         for voxel in &delta.voxel_deltas {
             self.voxels.set(
@@ -1718,6 +2372,21 @@ impl WorldSim {
             // emitted `VoxelDelta` would spend water the cell does not hold.
             let removable = match rates.weather {
                 Some(field) => field.erosion_at(coord).apply(removable).min(payable),
+                None => removable,
+            };
+            // A snow pack covers the surface and shields it from detachment, so
+            // the erodible mass shrinks by the integer coefficient of the pack.
+            // A coordinate without a pack reports the identity coefficient and
+            // the previously computed mass is returned untouched, which keeps a
+            // snow-free world bit-identical to the world without the layer.
+            let removable = match rates.snow {
+                Some(protection) => apply_coefficient(
+                    removable,
+                    protection
+                        .get(&coord)
+                        .copied()
+                        .unwrap_or(NEUTRAL_COEFFICIENT),
+                ),
                 None => removable,
             };
             let removed = before

@@ -111,7 +111,9 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::{CellCoord, EcologyDelta, FlowDelta, FragmentDelta, VoxelDelta};
+    use crate::{
+        CellCoord, EcologyDelta, FlowDelta, FragmentDelta, IceDelta, SnowDelta, VoxelDelta,
+    };
 
     fn sample_delta() -> SimulationDelta {
         SimulationDelta {
@@ -142,6 +144,23 @@ mod tests {
                 after_biomass: 5,
                 moisture: 100,
                 stress: 20,
+            }],
+            snow_deltas: vec![SnowDelta {
+                coord: CellCoord::new(0, 0, 0),
+                before_depth_mm: 10,
+                after_depth_mm: 20,
+                accumulated_mm: 15,
+                melted_mm: 5,
+                melt_water: 1,
+            }],
+            ice_deltas: vec![IceDelta {
+                coord: CellCoord::new(0, 0, 0),
+                before_water: 8,
+                after_water: 6,
+                before_ice: 2,
+                after_ice: 4,
+                frozen: 2,
+                thawed: 0,
             }],
         }
     }

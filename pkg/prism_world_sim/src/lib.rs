@@ -36,12 +36,16 @@ mod climate_evidence;
 #[path = "../text/unit/coupling.rs"]
 mod coupling_evidence;
 #[cfg(test)]
+#[path = "../text/unit/cryosphere.rs"]
+mod cryosphere_evidence;
+#[cfg(test)]
 #[path = "../text/unit/weather_river.rs"]
 mod weather_river_evidence;
 
 mod biome;
 mod climate;
 mod codec;
+mod cryosphere;
 mod ecology;
 mod hydrology;
 #[cfg(feature = "persist")]
@@ -68,12 +72,23 @@ pub use climate::{
 pub use codec::{
     decode_delta, decode_delta_with_limits, encode_delta, CodecError, DeltaDecodeLimits,
 };
+pub use cryosphere::{
+    apply_ice, drain_coefficient, ice_coverage, ice_report, ice_suitability_at, plan_ice,
+    plan_snow, settle_ratio_with_ice, snow_protection, snow_report, snow_suitability,
+    CryosphereBudget, CryosphereBudgetDimension, CryosphereBudgetExceeded, CryosphereRequirement,
+    IceConfig, IceDelta, IcePlan, IceReport, SnowCell, SnowConfig, SnowDelta, SnowField, SnowPlan,
+    SnowReport, ICE_FREEZE_RATIO, ICE_LOCK_GAIN, ICE_SETTLE_GAIN, ICE_SUITABILITY_GAIN,
+    ICE_THAW_RATIO, SNOW_DENSITY_Q16, SNOW_DEPTH_PER_PRECIPITATION, SNOW_MELT_ABOVE_MDEG_C,
+    SNOW_MELT_PER_TICK, SNOW_MELT_SPAN_MDEG_C, SNOW_PROTECTION_DEPTH, SNOW_PROTECTION_GAIN,
+    SNOW_SUITABILITY_DEPTH, SNOW_SUITABILITY_GAIN,
+};
 pub use ecology::{EcologyCell, EcologyConfig, EcologyDelta, EcologyField};
 pub use hydrology::{
-    plan_transport, plan_transport_with_channel, retained_water, ChannelSettle, FlowDelta,
-    HydrologyAnalysis, HydrologyAnalysisBudget, HydrologyAnalysisCell, HydrologyAnalysisError,
-    HydrologyCell, HydrologyDirection, HydrologyField, HydrologyRiverSegment, NutrientDelta,
-    SedimentConfig, SedimentDeposit, SedimentExport, SedimentTransport,
+    plan_transport, plan_transport_with_channel, plan_transport_with_covers, retained_water,
+    ChannelSettle, FlowDelta, HydrologyAnalysis, HydrologyAnalysisBudget, HydrologyAnalysisCell,
+    HydrologyAnalysisError, HydrologyCell, HydrologyDirection, HydrologyField,
+    HydrologyRiverSegment, IceSettle, NutrientDelta, SedimentConfig, SedimentDeposit,
+    SedimentExport, SedimentTransport,
 };
 #[cfg(feature = "persist")]
 pub use persist::{
