@@ -1295,10 +1295,49 @@ impl ContainerReader {
         None
     }
 
-    /// Releases the mapped directory's cached decoded chunk, if any.
+    /// Returns the decoded-chunk cache occupancy of the mapped directory, if any.
     ///
-    /// This drops the chunk-sized in-flight budget reservation that the cache
-    /// slot holds on behalf of later peers. Payloads already handed out keep
+    /// A reader without a mapping has no decoded-chunk cache, so it reports
+    /// `None` rather than a table of zeros.
+    #[must_use]
+    pub fn payload_cache_stats(&self) -> Option<crate::PayloadCacheStats> {
+        #[cfg(feature = "mmap")]
+        if let DirectoryIndex::Mmap(view) = &self.directory {
+            return Some(view.payload_cache_stats());
+        }
+        None
+    }
+
+    /// Returns the decoded-chunk cache ceilings of the mapped directory, if any.
+    #[must_use]
+    pub fn payload_cache_limits(&self) -> Option<crate::PayloadCacheLimits> {
+        #[cfg(feature = "mmap")]
+        if let DirectoryIndex::Mmap(view) = &self.directory {
+            return Some(view.payload_cache_limits());
+        }
+        None
+    }
+
+    /// Replaces the decoded-chunk cache ceilings of the mapped directory.
+    ///
+    /// Call this before the reader delivers its first payload: the ceilings live
+    /// in the cache that clones share, so applying them later would leave clones
+    /// created earlier on the previous cache. Only a mapped v2 directory has a
+    /// decoded-chunk cache, which is why this builder exists on the mapped path
+    /// only.
+    #[cfg(feature = "mmap")]
+    #[must_use]
+    pub fn with_payload_cache_limits(mut self, limits: crate::PayloadCacheLimits) -> Self {
+        if let DirectoryIndex::Mmap(view) = self.directory {
+            self.directory = DirectoryIndex::Mmap(view.with_payload_cache_limits(limits));
+        }
+        self
+    }
+
+    /// Releases the mapped directory's cached decoded chunks, if any.
+    ///
+    /// This drops the chunk-sized in-flight budget reservations that the cache
+    /// slots hold on behalf of later peers. Payloads already handed out keep
     /// their own reference and stay valid.
     pub fn clear_payload_cache(&self) {
         #[cfg(feature = "mmap")]

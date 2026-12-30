@@ -1,5 +1,6 @@
 //! Zero-copy v2 directory lookup over a validated read-only mapping.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -7,7 +8,7 @@ use core::mem::size_of;
 use core::ops::Range;
 use core::slice::ChunksExact;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use prism_asset::StableGuid;
 
@@ -17,8 +18,8 @@ use crate::format::{
     CHUNK_FORMAT_VERSION, CHUNK_HEADER_SIZE, CHUNK_RECORD_SIZE, CHUNK_TABLE_RECORD_SIZE, MAGIC,
 };
 use crate::{
-    CellPayload, ContainerReadBudget, MmapRangeSource, PayloadDeliveryStats, RangeSource,
-    SharedChunk,
+    CellPayload, ContainerReadBudget, MmapRangeSource, PayloadCacheLimits, PayloadCacheStats,
+    PayloadDeliveryStats, RangeSource, SharedChunk,
 };
 
 use super::decode_chunk_source;
@@ -69,37 +70,191 @@ impl DeliveryCounters {
     }
 }
 
-/// One-slot reuse cache for the chunk this view most recently served.
+/// Bounded multi-slot reuse cache with one decode per chunk in flight.
 ///
-/// Entries of a chunk are normally delivered in sequence, so a single slot turns
-/// a per-entry decode into one decode plus cheap slices. The slot also retains
-/// the parsed `BlockDeflate` index, which keeps the identity-window
-/// classification independent of delivery order: a raw block is still borrowed
-/// after a peer entry forced that chunk to be decoded.
+/// Slots are kept in least-recently-used order, oldest first, so serving a chunk
+/// interleaved with unrelated chunks keeps every decode warm until the slot or
+/// byte budget forces the oldest one out. Eviction therefore depends only on the
+/// access sequence: no hash iteration, no timestamps, no thread identity.
 ///
-/// Both retained values own budget reservations, so the cache is bounded by one
-/// chunk and is released by [`MmapV2DirectoryView::clear_payload_cache`], when a
-/// different chunk displaces it, or when the last clone of the view drops.
-#[derive(Default)]
+/// A slot also retains the parsed `BlockDeflate` index, which keeps the
+/// identity-window classification independent of delivery order: a raw block is
+/// still borrowed after a peer entry forced that chunk to be decoded. Retained
+/// values own their budget reservations, so the cache is released by
+/// [`MmapV2DirectoryView::clear_payload_cache`], by eviction, or when the last
+/// clone of the view drops.
+///
+/// Concurrent requests for one chunk find an [`Inflight`] entry and wait on its
+/// condition variable instead of decoding a second copy. The leader publishes
+/// its result before any waiter wakes, so every waiter observes exactly the
+/// bytes or the error of that one decode.
 struct DeliveryCache {
-    slot: Mutex<Option<CachedChunk>>,
+    limits: PayloadCacheLimits,
+    state: Mutex<CacheState>,
     stats: DeliveryCounters,
 }
 
-struct CachedChunk {
+/// Slots, accounting, and in-flight decodes, guarded by the cache mutex.
+///
+/// Every field is updated under the same lock as the slots it describes, so a
+/// snapshot can never observe a byte count that disagrees with the slot list.
+#[derive(Default)]
+struct CacheState {
+    slots: Vec<CacheSlot>,
+    inflight: BTreeMap<u32, Arc<Inflight>>,
+    cached_bytes: u64,
+    evictions: u64,
+    waiters: u32,
+}
+
+/// One retained chunk, either decoded, index-only, or both.
+struct CacheSlot {
     chunk_id: u32,
     index: Option<Arc<BlockIndex>>,
     decoded: Option<Arc<SharedChunk>>,
 }
 
-impl CachedChunk {
-    fn new(chunk_id: u32) -> Self {
+/// One decode in progress, shared by the leader and every waiter.
+struct Inflight {
+    outcome: Mutex<InflightState>,
+    published: Condvar,
+}
+
+/// State of an [`Inflight`] decode.
+enum InflightState {
+    Decoding,
+    Ready(Result<Arc<SharedChunk>, ContainerError>),
+}
+
+impl Default for DeliveryCache {
+    fn default() -> Self {
+        Self::new(PayloadCacheLimits::default())
+    }
+}
+
+impl DeliveryCache {
+    fn new(limits: PayloadCacheLimits) -> Self {
         Self {
-            chunk_id,
-            index: None,
-            decoded: None,
+            limits,
+            state: Mutex::new(CacheState::default()),
+            stats: DeliveryCounters::default(),
         }
     }
+
+    fn lock_state(&self) -> MutexGuard<'_, CacheState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            // A panic elsewhere cannot corrupt this state: it only ever holds
+            // owned, validated buffers and counters, so recovering the guard
+            // keeps every accessor panic-free.
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn snapshot(&self) -> PayloadCacheStats {
+        let state = self.lock_state();
+        PayloadCacheStats {
+            cached_chunks: u32::try_from(state.slots.len()).unwrap_or(u32::MAX),
+            cached_bytes: state.cached_bytes,
+            evictions: state.evictions,
+            waiters: state.waiters,
+            cached_chunk_ids: state.slots.iter().map(|slot| slot.chunk_id).collect(),
+        }
+    }
+}
+
+impl CacheState {
+    fn position(&self, chunk_id: u32) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.chunk_id == chunk_id)
+    }
+
+    fn cached_decoded(&self, chunk_id: u32) -> Option<Arc<SharedChunk>> {
+        let position = self.position(chunk_id)?;
+        self.slots
+            .get(position)
+            .and_then(|slot| slot.decoded.as_ref())
+            .map(Arc::clone)
+    }
+
+    /// Marks the slot at `position` as most recently used.
+    fn touch(&mut self, position: usize) {
+        if position + 1 >= self.slots.len() {
+            return;
+        }
+        if let Some(slot) = self.take(position) {
+            self.slots.push(slot);
+        }
+    }
+
+    fn take(&mut self, position: usize) -> Option<CacheSlot> {
+        if position >= self.slots.len() {
+            return None;
+        }
+        Some(self.slots.remove(position))
+    }
+
+    /// Drops the least recently used slot, charging back its decoded bytes.
+    fn evict_oldest(&mut self) -> bool {
+        let Some(slot) = self.take(0) else {
+            return false;
+        };
+        self.cached_bytes = self.cached_bytes.saturating_sub(slot.decoded_bytes());
+        self.evictions = self.evictions.saturating_add(1);
+        true
+    }
+}
+
+impl CacheSlot {
+    fn decoded_bytes(&self) -> u64 {
+        self.decoded.as_ref().map_or(0, |decoded| {
+            u64::try_from(decoded.len()).unwrap_or(u64::MAX)
+        })
+    }
+}
+
+impl Inflight {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(InflightState::Decoding),
+            published: Condvar::new(),
+        }
+    }
+
+    fn lock_outcome(&self) -> MutexGuard<'_, InflightState> {
+        match self.outcome.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Stores the decode outcome and wakes every waiter.
+    fn publish(&self, decoded: Result<Arc<SharedChunk>, ContainerError>) {
+        *self.lock_outcome() = InflightState::Ready(decoded);
+        self.published.notify_all();
+    }
+
+    /// Blocks until the leader publishes, then shares its exact outcome.
+    fn await_outcome(&self) -> Result<Arc<SharedChunk>, ContainerError> {
+        let mut state = self.lock_outcome();
+        loop {
+            match &*state {
+                InflightState::Ready(decoded) => return decoded.clone(),
+                InflightState::Decoding => {
+                    state = match self.published.wait(state) {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// How one chunk cache request was admitted.
+enum CacheAdmission {
+    Hit(Arc<SharedChunk>),
+    Waiter(Arc<Inflight>),
+    Leader(Arc<Inflight>),
 }
 
 /// How [`MmapV2DirectoryView::stream_entry_payload`] served one entry.
@@ -605,9 +760,11 @@ impl MmapV2DirectoryView {
     ///    without decoding anything. Incompressible `BlockDeflate` blocks take
     ///    this path, including blocks that follow a compressed one.
     /// 3. Any other compressed entry genuinely needs decoding. The chunk is
-    ///    decoded at most once and shared: the entry becomes
-    ///    [`CellPayload::Shared`], one window of that buffer, so peers cost a
-    ///    slice instead of another decode or another cell-sized copy.
+    ///    decoded at most once, retained in a bounded multi-slot cache, and
+    ///    shared: the entry becomes [`CellPayload::Shared`], one window of that
+    ///    buffer, so peers cost a slice instead of another decode or another
+    ///    cell-sized copy. A concurrent request for the same chunk joins the
+    ///    decode already in flight instead of starting a second one.
     ///
     /// Every path re-hashes the delivered bytes against the directory checksum,
     /// so a wrong classification can only fail closed, never hand out bad bytes.
@@ -654,9 +811,8 @@ impl MmapV2DirectoryView {
                 range,
             });
         }
-        let mut slot = self.lock_slot();
         if chunk.codec == Codec::BlockDeflate {
-            let index = self.cached_index(&mut slot, chunk)?;
+            let index = self.block_index(chunk)?;
             if let Some(stored_offset) = index.identity_window(entry.raw_offset, entry.raw_len)? {
                 let start = chunk
                     .offset
@@ -670,7 +826,7 @@ impl MmapV2DirectoryView {
                 });
             }
         }
-        let decoded = self.decoded_chunk(&mut slot, chunk, block_decode_backend)?;
+        let decoded = self.decoded_chunk(chunk, block_decode_backend)?;
         let start =
             usize::try_from(entry.raw_offset).map_err(|_| ContainerError::IntegerOverflow)?;
         let end = usize::try_from(
@@ -744,10 +900,7 @@ impl MmapV2DirectoryView {
                 })
             }
             Codec::BlockDeflate => {
-                let index = {
-                    let mut slot = self.lock_slot();
-                    self.cached_index(&mut slot, chunk)?
-                };
+                let index = self.block_index(chunk)?;
                 if let Some(stored_offset) =
                     index.identity_window(entry.raw_offset, entry.raw_len)?
                 {
@@ -804,23 +957,43 @@ impl MmapV2DirectoryView {
         self.delivery.stats.snapshot()
     }
 
-    /// Drops the cached decoded chunk and its parsed block index.
-    ///
-    /// This releases the in-flight budget reservation held on behalf of the cache
-    /// slot. Payloads already delivered keep their own reference to the decoded
-    /// chunk, and therefore keep its bytes alive and accounted for.
-    pub fn clear_payload_cache(&self) {
-        *self.lock_slot() = None;
+    /// Returns the cache ceilings this view enforces.
+    #[must_use]
+    pub fn payload_cache_limits(&self) -> PayloadCacheLimits {
+        self.delivery.limits
     }
 
-    fn lock_slot(&self) -> MutexGuard<'_, Option<CachedChunk>> {
-        match self.delivery.slot.lock() {
-            Ok(guard) => guard,
-            // A panic in another thread cannot corrupt the cached bytes: the
-            // slot only ever holds owned, validated buffers, so recovering the
-            // guard is safe and keeps this accessor panic-free.
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    /// Replaces the cache ceilings of a fresh view.
+    ///
+    /// Call this before the view delivers its first entry or hands out clones:
+    /// the ceilings live in the cache that clones share, so replacing them on a
+    /// view that is already in use would leave its clones on the old cache.
+    #[must_use]
+    pub fn with_payload_cache_limits(mut self, limits: PayloadCacheLimits) -> Self {
+        self.delivery = Arc::new(DeliveryCache::new(limits));
+        self
+    }
+
+    /// Returns the current cache occupancy and eviction history.
+    ///
+    /// The snapshot is consistent with concurrent deliveries and is fully
+    /// reproducible: the same access sequence over a fresh view reports the same
+    /// slots, bytes, and evictions.
+    #[must_use]
+    pub fn payload_cache_stats(&self) -> PayloadCacheStats {
+        self.delivery.snapshot()
+    }
+
+    /// Drops every cached decoded chunk and parsed block index.
+    ///
+    /// This releases the in-flight budget reservation held on behalf of the cache
+    /// slots. Payloads already delivered keep their own reference to the decoded
+    /// chunk, and therefore keep its bytes alive and accounted for. A decode
+    /// already in flight still completes and may retain its result afterwards.
+    pub fn clear_payload_cache(&self) {
+        let mut state = self.delivery.lock_state();
+        state.slots.clear();
+        state.cached_bytes = 0;
     }
 
     /// Validates and returns the mapping window for one entry.
@@ -840,25 +1013,14 @@ impl MmapV2DirectoryView {
         Ok(range)
     }
 
-    /// Points the cache slot at `chunk`, discarding another chunk's leftovers.
-    fn install_slot(slot: &mut Option<CachedChunk>, chunk_id: u32) {
-        if slot
-            .as_ref()
-            .is_none_or(|cached| cached.chunk_id != chunk_id)
-        {
-            *slot = Some(CachedChunk::new(chunk_id));
-        }
-    }
-
     /// Returns the parsed `BlockDeflate` index of `chunk`, parsing it once.
-    fn cached_index(
-        &self,
-        slot: &mut Option<CachedChunk>,
-        chunk: ChunkInfo,
-    ) -> Result<Arc<BlockIndex>, ContainerError> {
-        Self::install_slot(slot, chunk.id);
-        if let Some(index) = slot.as_ref().and_then(|cached| cached.index.as_ref()) {
-            return Ok(Arc::clone(index));
+    ///
+    /// The index is retained in the chunk's slot, so repeated classification of
+    /// one chunk reads the index record at most once even when the decoded bytes
+    /// were evicted in between.
+    fn block_index(&self, chunk: ChunkInfo) -> Result<Arc<BlockIndex>, ContainerError> {
+        if let Some(index) = self.cached_index(chunk.id) {
+            return Ok(index);
         }
         let index = parse_index(
             self.source.as_ref(),
@@ -871,27 +1033,152 @@ impl MmapV2DirectoryView {
             return Err(ContainerError::LengthMismatch);
         }
         let index = Arc::new(index);
-        if let Some(cached) = slot.as_mut() {
-            cached.index = Some(Arc::clone(&index));
-        }
+        self.retain_index(chunk.id, Arc::clone(&index));
         Ok(index)
     }
 
+    /// Returns the retained index of `chunk_id` and marks the slot as used.
+    fn cached_index(&self, chunk_id: u32) -> Option<Arc<BlockIndex>> {
+        let mut state = self.delivery.lock_state();
+        let position = state.position(chunk_id)?;
+        let index = state
+            .slots
+            .get(position)
+            .and_then(|slot| slot.index.as_ref())
+            .map(Arc::clone)?;
+        state.touch(position);
+        Some(index)
+    }
+
+    /// Retains `index` for `chunk_id`, evicting the oldest slot when full.
+    fn retain_index(&self, chunk_id: u32, index: Arc<BlockIndex>) {
+        let max_chunks = usize::try_from(self.delivery.limits.max_chunks).unwrap_or(usize::MAX);
+        let mut state = self.delivery.lock_state();
+        if let Some(position) = state.position(chunk_id) {
+            if let Some(slot) = state.slots.get_mut(position) {
+                slot.index = Some(index);
+                state.touch(position);
+            }
+            return;
+        }
+        while state.slots.len() >= max_chunks {
+            if !state.evict_oldest() {
+                return;
+            }
+        }
+        state.slots.push(CacheSlot {
+            chunk_id,
+            index: Some(index),
+            decoded: None,
+        });
+    }
+
+    /// Retains `decoded` for `chunk_id`, charging its bytes and evicting as needed.
+    ///
+    /// The byte count is adjusted by exactly what the slot gained and lost, so a
+    /// slot that is replaced in place stays truthful instead of double counting.
+    /// Admission already guaranteed that one chunk fits, so the eviction loop
+    /// always terminates with room for the new slot.
+    fn retain_decoded(&self, chunk_id: u32, decoded: Arc<SharedChunk>) {
+        let limits = self.delivery.limits;
+        let bytes = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
+        let max_chunks = usize::try_from(limits.max_chunks).unwrap_or(usize::MAX);
+        let mut state = self.delivery.lock_state();
+        if let Some(position) = state.position(chunk_id) {
+            let previous = state
+                .slots
+                .get_mut(position)
+                .and_then(|slot| slot.decoded.replace(Arc::clone(&decoded)));
+            let previous_bytes = previous.map_or(0, |previous| {
+                u64::try_from(previous.len()).unwrap_or(u64::MAX)
+            });
+            state.cached_bytes = state
+                .cached_bytes
+                .saturating_sub(previous_bytes)
+                .saturating_add(bytes);
+            state.touch(position);
+            return;
+        }
+        while state.slots.len() >= max_chunks
+            || state.cached_bytes.saturating_add(bytes) > limits.max_bytes
+        {
+            if !state.evict_oldest() {
+                break;
+            }
+        }
+        state.slots.push(CacheSlot {
+            chunk_id,
+            index: None,
+            decoded: Some(decoded),
+        });
+        state.cached_bytes = state.cached_bytes.saturating_add(bytes);
+    }
+
     /// Returns the one decoded buffer shared by every entry of `chunk`.
+    ///
+    /// A retained buffer is served directly. Otherwise this request either joins
+    /// a decode already in flight for the same chunk, inheriting that decode's
+    /// bytes or its error, or becomes the single leader that decodes and
+    /// publishes. Every ceiling is checked in [`Self::admit`] before any state
+    /// changes, so a refused request leaves the cache exactly as it was.
     fn decoded_chunk(
         &self,
-        slot: &mut Option<CachedChunk>,
         chunk: ChunkInfo,
         block_decode_backend: &dyn BlockDecodeBackend,
     ) -> Result<Arc<SharedChunk>, ContainerError> {
-        Self::install_slot(slot, chunk.id);
-        if let Some(decoded) = slot.as_ref().and_then(|cached| cached.decoded.as_ref()) {
-            DeliveryCounters::bump(&self.delivery.stats.chunk_cache_hits);
-            return Ok(Arc::clone(decoded));
+        match self.admit(chunk)? {
+            CacheAdmission::Hit(decoded) => {
+                DeliveryCounters::bump(&self.delivery.stats.chunk_cache_hits);
+                Ok(decoded)
+            }
+            CacheAdmission::Waiter(inflight) => {
+                let outcome = inflight.await_outcome();
+                self.release_waiter();
+                // A waiter is served by the decode that was already running, so
+                // it counts as a cache hit exactly like a retained slot does.
+                if outcome.is_ok() {
+                    DeliveryCounters::bump(&self.delivery.stats.chunk_cache_hits);
+                }
+                outcome
+            }
+            CacheAdmission::Leader(inflight) => {
+                self.lead_decode(chunk, block_decode_backend, inflight.as_ref())
+            }
         }
+    }
+
+    /// Decodes one chunk as the leader and publishes the result to every waiter.
+    ///
+    /// The decode runs without holding the cache lock, so unrelated chunks keep
+    /// flowing. The result is retained before the in-flight entry is retired:
+    /// a request arriving in between finds the cached buffer instead of starting
+    /// a second decode. `chunk_decodes` counts the attempt, so a failed decode
+    /// still reports exactly one attempt for all of its waiters.
+    fn lead_decode(
+        &self,
+        chunk: ChunkInfo,
+        block_decode_backend: &dyn BlockDecodeBackend,
+        inflight: &Inflight,
+    ) -> Result<Arc<SharedChunk>, ContainerError> {
+        DeliveryCounters::bump(&self.delivery.stats.chunk_decodes);
+        let outcome = self.decode_chunk_unit(chunk, block_decode_backend);
+        if let Ok(decoded) = &outcome {
+            self.retain_decoded(chunk.id, Arc::clone(decoded));
+        }
+        self.delivery.lock_state().inflight.remove(&chunk.id);
+        inflight.publish(outcome.clone());
+        outcome
+    }
+
+    /// Decodes one complete chunk without touching cache bookkeeping.
+    fn decode_chunk_unit(
+        &self,
+        chunk: ChunkInfo,
+        block_decode_backend: &dyn BlockDecodeBackend,
+    ) -> Result<Arc<SharedChunk>, ContainerError> {
         let decoded = match chunk.codec {
             Codec::BlockDeflate => {
-                let index = self.cached_index(slot, chunk)?;
+                let index = self.block_index(chunk)?;
                 let mut buffer = self.budget.buffer(chunk.raw_len)?;
                 index.decode_range_with_backend(
                     self.source.as_ref(),
@@ -913,12 +1200,62 @@ impl MmapV2DirectoryView {
         if blake3::hash(&decoded).as_bytes() != &chunk.hash {
             return Err(ContainerError::HashMismatch);
         }
-        let decoded = Arc::new(SharedChunk::new(decoded));
-        if let Some(cached) = slot.as_mut() {
-            cached.decoded = Some(Arc::clone(&decoded));
+        Ok(Arc::new(SharedChunk::new(decoded)))
+    }
+
+    /// Admits one cache request against every ceiling, or refuses it untouched.
+    fn admit(&self, chunk: ChunkInfo) -> Result<CacheAdmission, ContainerError> {
+        let limits = self.delivery.limits;
+        let mut state = self.delivery.lock_state();
+        if let Some(decoded) = state.cached_decoded(chunk.id) {
+            if let Some(position) = state.position(chunk.id) {
+                state.touch(position);
+            }
+            return Ok(CacheAdmission::Hit(decoded));
         }
-        DeliveryCounters::bump(&self.delivery.stats.chunk_decodes);
-        Ok(decoded)
+        let existing = state.inflight.get(&chunk.id).map(Arc::clone);
+        if let Some(inflight) = existing {
+            let requested = state.waiters.saturating_add(1);
+            if requested > limits.max_waiters {
+                return Err(ContainerError::ResourceLimit {
+                    resource: "payload cache waiters",
+                    requested: u64::from(requested),
+                    limit: u64::from(limits.max_waiters),
+                });
+            }
+            state.waiters = requested;
+            return Ok(CacheAdmission::Waiter(inflight));
+        }
+        if limits.max_chunks == 0 {
+            return Err(ContainerError::ResourceLimit {
+                resource: "payload cache chunks",
+                requested: 1,
+                limit: 0,
+            });
+        }
+        if chunk.raw_len > limits.max_bytes {
+            return Err(ContainerError::ResourceLimit {
+                resource: "payload cache bytes",
+                requested: chunk.raw_len,
+                limit: limits.max_bytes,
+            });
+        }
+        if chunk.raw_len > limits.max_decode_bytes {
+            return Err(ContainerError::ResourceLimit {
+                resource: "payload decode bytes",
+                requested: chunk.raw_len,
+                limit: limits.max_decode_bytes,
+            });
+        }
+        let inflight = Arc::new(Inflight::new());
+        state.inflight.insert(chunk.id, Arc::clone(&inflight));
+        Ok(CacheAdmission::Leader(inflight))
+    }
+
+    /// Releases one waiter slot after its decode finished.
+    fn release_waiter(&self) {
+        let mut state = self.delivery.lock_state();
+        state.waiters = state.waiters.saturating_sub(1);
     }
 
     /// Returns validated chunk metadata by its canonical ordinal.

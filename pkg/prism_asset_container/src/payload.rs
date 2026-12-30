@@ -96,10 +96,11 @@ pub enum PayloadKind {
 ///   including windows inside `BlockDeflate` chunks whose covering blocks store
 ///   raw bytes concatenated in mapping order.
 /// - `shared_slices` counts deliveries served from one shared decoded chunk.
-/// - `chunk_decodes` counts full-chunk decodes, and `chunk_cache_hits` counts
-///   the peer deliveries served from a decode that already happened. A chunk
-///   with `n` entries therefore reports one decode and `n - 1` cache hits
-///   instead of `n` decodes.
+/// - `chunk_decodes` counts full-chunk decode attempts, and `chunk_cache_hits`
+///   counts the peer deliveries served from a decode that already happened. A
+///   chunk with `n` entries therefore reports one decode and `n - 1` cache hits
+///   instead of `n` decodes. A decode that fails is still one attempt, which
+///   every concurrent waiter inherits rather than repeating.
 /// - `streamed_entries` counts entries handed to a block-granular streaming
 ///   consumer instead of being materialised as one payload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,12 +109,89 @@ pub struct PayloadDeliveryStats {
     pub mapped_windows: u64,
     /// Deliveries served as a window of a shared decoded chunk.
     pub shared_slices: u64,
-    /// Full-chunk decodes performed while serving entries.
+    /// Full-chunk decode attempts made while serving entries.
     pub chunk_decodes: u64,
     /// Deliveries served from an already decoded chunk.
     pub chunk_cache_hits: u64,
     /// Entries streamed block by block instead of being materialised.
     pub streamed_entries: u64,
+}
+
+/// Ceilings applied to one view's shared decoded-chunk cache.
+///
+/// The cache holds several decoded chunks at once in least-recently-used
+/// order, so interleaved access to different chunks stays warm instead of
+/// throwing the previous decode away. `max_chunks` and `max_bytes` are the two
+/// capacity budgets; a chunk that does not fit evicts the least recently used
+/// chunk first, which makes eviction a pure function of the access sequence.
+///
+/// `max_decode_bytes` and `max_waiters` are admission limits rather than
+/// capacity. Because eviction is least-recently-used, letting an oversized or
+/// over-subscribed request in would either discard useful slots or park an
+/// unbounded crowd, so such a request is refused with
+/// [`ContainerError::ResourceLimit`] and leaves the cache untouched: nothing is
+/// evicted, nothing is partially installed. A zero budget likewise denies the
+/// resource instead of silently caching nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PayloadCacheLimits {
+    /// Maximum chunks retained at once. Zero denies caching.
+    pub max_chunks: u32,
+    /// Maximum decoded bytes retained across all cached chunks.
+    pub max_bytes: u64,
+    /// Maximum decoded length of one chunk admitted for caching.
+    pub max_decode_bytes: u64,
+    /// Maximum requests waiting on one in-flight decode of the same chunk.
+    pub max_waiters: u32,
+}
+
+impl Default for PayloadCacheLimits {
+    fn default() -> Self {
+        Self {
+            max_chunks: 8,
+            max_bytes: 512 * 1024 * 1024,
+            // Matches the default decoded-unit ceiling, so every chunk the
+            // default read budget admits is also cacheable.
+            max_decode_bytes: 256 * 1024 * 1024,
+            max_waiters: 64,
+        }
+    }
+}
+
+impl PayloadCacheLimits {
+    /// Creates explicit cache ceilings.
+    #[must_use]
+    pub const fn new(
+        max_chunks: u32,
+        max_bytes: u64,
+        max_decode_bytes: u64,
+        max_waiters: u32,
+    ) -> Self {
+        Self {
+            max_chunks,
+            max_bytes,
+            max_decode_bytes,
+            max_waiters,
+        }
+    }
+}
+
+/// Snapshot of one view's shared decoded-chunk cache.
+///
+/// The snapshot is taken under the cache lock, so it never reports a
+/// half-installed slot or a byte count that disagrees with the retained slots.
+/// Running the same access sequence over a fresh view reproduces every field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PayloadCacheStats {
+    /// Chunks retained right now, decoded or index-only.
+    pub cached_chunks: u32,
+    /// Decoded bytes retained right now.
+    pub cached_bytes: u64,
+    /// Chunks evicted since the view was created.
+    pub evictions: u64,
+    /// Requests waiting on an in-flight decode right now.
+    pub waiters: u32,
+    /// Retained chunk ordinals, least recently used first.
+    pub cached_chunk_ids: Vec<u32>,
 }
 
 /// One validated container entry delivered without an avoidable copy.
@@ -122,6 +200,10 @@ pub struct PayloadDeliveryStats {
 /// checksums, header parsing, and decoding operate on one borrowed slice. The
 /// mapped and shared forms keep the underlying bytes alive for as long as the
 /// payload exists.
+///
+/// The shared form is served by a bounded multi-slot cache: several decoded
+/// chunks are retained at once, and concurrent requests for the same chunk
+/// join one decode instead of each performing their own.
 pub enum CellPayload {
     /// Exactly-sized owned bytes.
     Owned(Vec<u8>),

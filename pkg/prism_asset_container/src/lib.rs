@@ -77,7 +77,10 @@ pub use manifest_reader::{GpuResidentAssetRange, GpuResidentManifestAsset};
 pub use manifest_reader::{ManifestRangeRequest, ManifestReadError, ManifestReader};
 pub use overlay::{MountedContainer, OverlaySet};
 pub use patch::{PatchDescriptorError, RuntimePatchDescriptor, PATCH_MAGIC, PATCH_VERSION};
-pub use payload::{CellPayload, PayloadDeliveryStats, PayloadKind, SharedChunk};
+pub use payload::{
+    CellPayload, PayloadCacheLimits, PayloadCacheStats, PayloadDeliveryStats, PayloadKind,
+    SharedChunk,
+};
 pub use range_batch::{RangeBatchPolicy, RangeRequest};
 #[cfg(feature = "mmap")]
 pub use range_source::MmapRangeSource;
